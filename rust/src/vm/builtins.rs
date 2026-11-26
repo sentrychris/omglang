@@ -507,10 +507,7 @@ pub fn call_builtin(
         // === Pseudo-terminal (pty) primitives =================
         //
         // Together these five builtins are enough to embed an
-        // interactive shell inside an OMG program — see
-        // tools/edit.omg's integrated terminal. The master fd is
-        // always non-blocking, so pty_read can poll without
-        // stalling the main loop.
+        // interactive shell inside an OMG program.
         //
         //   pty_spawn(argv)    fork + forkpty + execvp; -> master fd
         //   pty_read(fd)       -> str (may be empty)  or  false on EOF

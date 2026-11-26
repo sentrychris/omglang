@@ -110,8 +110,7 @@ fn builtin_names() -> &'static [&'static str] {
         "stdin_set_raw",
         "stdin_read_key",
         // Pseudo-terminal primitives — spawn a child connected via a
-        // pty, then non-blocking read/write its master fd. Used by
-        // tools/edit.omg's integrated terminal pane.
+        // pty, then non-blocking read/write its master fd.
         "pty_spawn",
         "pty_read",
         "pty_write",
