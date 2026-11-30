@@ -1,0 +1,153 @@
+# Pitfalls
+
+Mistakes that agents (and people) make in OMG, roughly in the order
+they bite. Each one was reproduced with `bin/omg`. The rules behind
+them are in [language.md](language.md).
+
+## Habits from other languages
+
+| You write | What happens | Write instead |
+| --------- | ------------ | ------------- |
+| `x = 1` or `let x = 1` | SyntaxError | `alloc x := 1` the first time, `x := 1` after |
+| `x += 1` | SyntaxError | `x := x + 1` |
+| `while c { }` | SyntaxError | `loop c { }` |
+| `} else if c {` | SyntaxError | `} elif c {` |
+| `}` newline `else {` | SyntaxError | `} else {` on one line |
+| `!done` | SyntaxError | `not done` |
+| `2 ** 8` | SyntaxError | `pow(2, 8)` |
+| `'text'` | SyntaxError | `"text"` |
+| `xs[:3]` | SyntaxError | `xs[0:3]` |
+| `return` with no value | SyntaxError | `return false` (or any value) |
+| `print(x)` for a line | `print` takes a string and adds no newline | `emit x` |
+| `0xff` | `0` followed by an undefined name `xff` | `255`, or `0b11111111` |
+| `null`, `None`, `nil` | UndefinedIdentError | a proc that ends without `return` gives none; usually use `false` |
+| `s.length`, `xs.push(v)`, `s.split(",")` | TypeError ("is not indexable"): only dicts have attributes, and values have no methods | `length(s)`, `append(xs, v)`, a loop |
+| `for k in d` over a dict | KeyError | `for k in dict_keys(d)` |
+| `f = lambda x: ...`, `proc(x) { }` as a value | SyntaxError | a named nested `proc` |
+| `{1: "a"}` | SyntaxError (Invalid dict key) | `{"1": "a"}`, or a list |
+| `a < b < c` | TypeError (a Bool ordered against a number) | `a < b and b < c` |
+
+## Builtin names
+
+- **A proc named like a builtin is never called.** `proc length(x)
+  { return 99 }` compiles, and `length([1])` still calls the builtin.
+  With a different argument count it fails far from the cause, with an
+  arity TypeError. The usual victims are `hex`, `log`, `pow`, `round`,
+  `print`, `append`, `length`. Pick another name (`hx`, `lg`, `pw`).
+- A *variable* named like a builtin is fine until you call it.
+- Builtins are not values: `alloc f := length` raises
+  UndefinedIdentError. Wrap one: `proc len(x) { return length(x) }`.
+- `panic` and `raise` are not values either.
+
+## Scope and closures
+
+- No block scope. An `alloc` inside an `if` is visible after it, and
+  a second `alloc` of the same name in a proc silently rebinds.
+- At the top level, `alloc` of a name twice is a SyntaxError, even in
+  two separate loops. Declare once above both, or move the code into
+  a proc.
+- A nested proc may only use enclosing locals declared above it.
+  Put all `alloc` state first, then the nested procs.
+- Closures created in a loop at the **top level** all share one global;
+  inside a proc each turn gets its own variable. Build closures inside
+  a proc.
+- Sibling nested procs cannot be mutually recursive. Lift one to the
+  top level.
+
+## Modules
+
+- `m.value` is a snapshot taken at import. If the module reassigns
+  `value` later, importers never see it. Export a getter proc, or keep
+  state inside a list or dict and mutate it.
+- Import paths are relative to the importing file, not to the current
+  directory. Runtime file paths (`read_file`, `file_open`) are relative
+  to the current directory.
+- Calls through an alias cost several times a direct call. A hot
+  inner loop should call procs in its own file; this is why large
+  programs in `tools/` keep their core in one module.
+
+## Numbers
+
+- Ints are signed 64-bit. `+ - *` overflow raises ValueError on the VM
+  and in machine code, and silently wraps in C and JavaScript output.
+  `<<` wraps everywhere. An Int literal of 2^63 or more does not
+  compile.
+- `/` always gives a Float. Use `//` for Int division.
+- `round(2.5)` is 2 (half to even).
+- `int(" 12 ")` and `int("0x10")` raise TypeError: trim first, parse
+  hex yourself.
+- `"5" - 2` is 3 and `"5" + 2` is `"52"`: `+` with a string is always
+  concatenation.
+
+## Values and types
+
+- Tell kinds apart with `type_of(v)` (0 none, 1 bool, 2 int, 3 float,
+  4 string, 5 list or byte list, 6 dict, 7 proc). Old code uses
+  `v[0:0] == ""` to spot strings and `x == false` to tell `false` from
+  `[]`; `type_of` is clearer.
+- `false`, `0`, `""`, `[]`, `{}` and none are all falsy. A function
+  that returns `false` on failure and `[]` on "nothing found" needs
+  `r == false`, not `not r`.
+- `==` is structural and a byte list equals a list with the same
+  numbers. The only way to tell them apart is to store 256 in one.
+- Dict keys are always strings: `d[1]` and `d["1"]` are the same entry.
+  `d[k]` uses the value of `k`; `d.k` is the literal key `"k"`.
+- Keys cannot be removed from a dict, and a list cannot shrink in
+  place. Rebuild (`xs := xs[0:n]`), or mark entries dead and keep a
+  count.
+- `freeze` is shallow: lists inside a frozen dict can still change.
+- Lists and dicts are shared references: `alloc y := x` does not copy.
+  `x[0:]` copies a list.
+- `for x in xs` sees items appended during the loop.
+
+## Strings and bytes
+
+- Strings index by code point; `length("héllo")` is 5. Once a string
+  holds any non-ASCII character, `s[i]` walks from the start: indexing
+  every character of a 20,000-character string takes about 0.9 s, built
+  or not (an ASCII string: under 1 ms built). For heavy text work
+  convert once with `string_bytes(s)` and work on the byte list.
+- `chr(n)` is for 0..255. For other characters use
+  `bytes_to_string(utf8_bytes)`.
+- `s := s + piece` in a loop is quadratic: 100,000 one-character
+  appends take about 140 ms built and 260 ms on the VM. Collect pieces
+  with `append` and join them pairwise (see
+  [writing-programs.md](writing-programs.md#building-strings)), or fill
+  a byte list and call `bytes_to_string` once.
+- `xs := xs + [v]` copies the whole list every time: 20,000 of them
+  take over a second. Use `append(xs, v)`.
+
+## Files and I/O
+
+- `read_file(path)` on a missing file raises ModuleImportError (it
+  does not return `false`). Check `file_exists` first, or `try`.
+- There is no `write_file`, and `read_file` takes only a path. Use
+  `file_open(path, "wb")`, `file_write`, `file_close`; for binary data
+  `file_open(path, "rb")` and `file_read(h)` give a byte list.
+- `stdin_readline()` returns `false` at end of input, so loop with
+  `loop true { alloc line := stdin_readline() if line == false { break } ... }`.
+- `emit` adds a newline; `print` does not and takes only a string.
+
+## Errors
+
+- The caught error is a string `"Kind: message"`. Compare the prefix,
+  never the message: wording differs between back ends.
+- A call to an undefined proc compiles, and only fails when reached.
+  Code paths your test never takes can hide typos.
+
+## Toolchain traps
+
+- `omg --build` into a file that is still running fails with "Text file
+  busy". Kill the old process first.
+- Recursion depth differs: the VM is limited by memory, machine code
+  manages about a million small frames, C-built programs about 15,000
+  (under 2,000 on macOS), JavaScript depends on the engine. Keep tests
+  under a few hundred levels deep.
+- In machine-code and C builds, memory is reference counted. A cycle
+  (a child that points back at its parent) is never freed. Keep trees
+  pointing one way, or use indexes into a list.
+- `scripts/build.sh` rewrites `bin/omg.exe` even when no source
+  changed. Do not commit that noise: `git checkout bin/`.
+- A change to `src/` that uses a feature added in the same change
+  cannot be built by the checked-in `bin/omg`. See the bootstrap rule
+  in [changing-omg.md](changing-omg.md#the-bootstrap-rule).

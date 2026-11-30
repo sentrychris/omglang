@@ -1,0 +1,215 @@
+# Changing the language or the toolchain
+
+Rules, checklists and commands for agents who improve OMG itself. How
+the parts work is in [toolchain.md](toolchain.md). The worked examples
+with code for each step are in
+[`docs/05-extending.md`](../05-extending.md); this page is the
+checklist that goes with them.
+
+## Before you start
+
+- `bin/omg` must run (`bin/omg --version`). If it does not, nothing
+  else works; see [Bootstrapping](#bootstrapping-from-nothing).
+- `scripts/check-bin.sh` tells you whether `bin/` was built from the
+  `src/` you have.
+- Decide which kind of change it is: a program in `tools/` or
+  `examples/` (no lockstep, no rebuild), a fix inside one back end or
+  runtime, a new builtin, a new opcode, or new syntax.
+
+## The lockstep rule
+
+There is one compiler and four things that execute its output: the VM,
+the x86-64 back end with its runtime, the C back end with `omg_rt.h`,
+and the JS back end with `omg_rt.js`. A change to what programs can do
+lands in all four in one change, with a test that runs on all four.
+
+### A new builtin
+
+1. `src/compiler.omg`: add the name to `cc_builtins`.
+2. `src/runtime/x64/builtins.omg`: a raw-mode proc `bi_<name>` (or
+   `bi_<name>_<argc>` per argument count when it is overloaded), **and**
+   an `rt_bi_add("<name>", bi_<name>, argc)` line in `rt_bi_init`.
+   Without that line the VM (`omg f.omg`) cannot reach it. If it needs
+   the system, add `os_*` procs to both `linux.omg` and `windows.omg`.
+3. `src/runtime/omg_rt.h`: the C function, **and** its entry in
+   `omg_call_builtin`; then a case in `emit_builtin` in
+   `src/backends/native-c.omg`.
+4. `src/runtime/omg_rt.js`: the function and its entry in the builtin
+   table; then a case in `emit_builtin` in
+   `src/backends/native-js.omg`. If it cannot work in JavaScript, make
+   it raise a clear RuntimeError there.
+5. Nothing in `native-x64.omg` (it finds `bi_<name>` by name) or
+   `vm.omg` (it uses `call_builtin`).
+6. Up to five arguments are wired through every route, `call_builtin`
+   included.
+7. The editor: an entry in `vscode/server/src/builtins.ts` and the name
+   in the builtin list of `vscode/syntaxes/omg.tmLanguage.json`. CI's
+   *VS Code extension* job fails until both match `cc_builtins`.
+8. Docs: the README's builtin table, and the builtin tables in
+   [language.md](language.md).
+9. A test: a line in a `tests/conformance/*.omg` program and its
+   `.expected` (or a new pair). Builtins that touch processes, files or
+   sockets also get a check in `tests/builtins.sh`.
+
+### A new opcode
+
+1. `OP_<NAME>` with the next free number (56 is the first free one) in
+   the tables of `src/compiler.omg`, `src/vm.omg` and
+   `src/bytecode.omg`. `tests/driver.sh` fails if they disagree.
+2. `compiler.omg`: emit it, and give it a case in `encode_instr`.
+3. `vm.omg`: `step_inner`, `decode_one`, `OPNAME_TO_INT`.
+4. `bytecode.omg`: `decode_one`. `omg.omg`: `disasm_op_name`.
+5. `native-x64.omg`: `pp_depths` (its stack effect, or the back end
+   refuses the program) and `mg_body`; `rw_body` too if the runtime's
+   own source will use it.
+6. `native-c.omg`: `emit_c_for_instr` and `stack_need`.
+   `native-js.omg`: `emit_js_for_instr`.
+7. If the file format changes, bump `BC_VERSION` in all three tables.
+8. Prefer lowering a new construct to existing opcodes; it touches one
+   file instead of nine.
+
+### New syntax
+
+`src/compiler.omg` only (lexer, parser, code generator), lowered to
+existing opcodes where possible. Then the editor grammar in
+`vscode/syntaxes/`, the docs ([language.md](language.md), the README,
+`docs/03-language-tour.md`), and conformance cases, including a
+`tests/syntax.sh` check if it adds a new syntax error.
+
+### Shared code
+
+Name resolution for generated code lives once, in
+`src/backends/backend.omg`; reading `.omgb` for the back ends lives
+once, in `src/bytecode.omg`. Change them there only.
+
+## The bootstrap rule
+
+`scripts/build.sh` builds the new `omg` with the `omg` already in
+`bin/`. So the toolchain's own source (`src/*.omg`, `src/backends/`,
+`src/runtime/x64/`, `src/browser/`) may only use what the checked-in
+binary understands.
+
+- Adding a feature and using it inside `src/` takes two commits: add
+  it, rebuild, commit `src/` and `bin/`; then use it.
+- Making the compiler *emit* a new opcode for constructs `src/` already
+  uses is the same: first teach the VM and back ends, rebuild, commit;
+  then switch the compiler over.
+- `src/compiler.omg` keeps its own stricter rules: no `import`, no
+  `try`, no nested procs, no negative slice bounds.
+- The x64 runtime is raw mode: no lists, dicts, indexing, builtins,
+  closures, `emit` or `try` there (see
+  [toolchain.md](toolchain.md#the-x64-runtime-srcruntimex64)).
+
+## Rust is frozen
+
+`rust/` is the original Rust runtime. Since the toolchain became self
+hosting it is frozen: not built or tested by CI, not part of the
+lockstep, never given new features. Do not edit it. It is kept so OMG
+can be rebuilt from source alone: build it with `cargo build --release
+--manifest-path rust/Cargo.toml`, delete `bin/omg` and `bin/omg.exe`,
+run `scripts/build.sh` (it says "Bootstrapping from the Rust
+runtime"). That only works while `src/` stays within the language the
+Rust front end knows; past that point, bootstrap at an older commit and
+walk forward. `rust/README.md` has the recipe; `tests/smoke.sh` is its
+own check, run by hand.
+
+## Build, test, commit
+
+```sh
+scripts/build.sh                 # about 6 s: stage 1, then the installed omg and omg.exe
+bin/omg /tmp/try.omg             # try the change
+tests/run.sh conformance syntax  # the suites closest to your change first
+tests/run.sh                     # everything, before you commit
+scripts/check-bin.sh             # bin/ matches src/
+```
+
+Suites, run as `tests/run.sh NAME...` (in this order when run whole):
+
+| Suite | Checks |
+| ----- | ------ |
+| `builtins` | process, file, stdin and socket builtins, interpreted and built |
+| `driver` | every `omg` mode, opcode tables agree |
+| `repl` | the REPL |
+| `syntax` | bad programs give one SyntaxError line, exit 1, no output file |
+| `regression` | specific old bugs |
+| `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
+| `tools` | the programs in `tools/`, interpreted and built |
+| `http` | the HTTP server library against real requests |
+| `db` | omgdb results and its file format |
+| `video` | H.264/AAC decoders against ffmpeg checksums; window and sound when Xvfb / PulseAudio exist |
+| `browser` | the web browser's parts, offline; the JavaScript engine against Node's output |
+| `web` | the browser bundles, loaded as the site loads them (needs node) |
+| `parity` | compiler compiled vs interpreted, examples every way, self-rebuild twice |
+
+`tests/standalone.sh` (not in `run.sh`) checks the toolchain with no
+compiler installed. Checks that need `node` or a C compiler are skipped
+when those are missing; say so when you report results. Suites use
+fixed ports (19876 to 19882): do not run two copies at once.
+
+### The conformance corpus
+
+- `tests/conformance/NAME.omg` must exit 0 and print exactly
+  `NAME.expected`.
+- `tests/conformance/fail/NAME.omg` has a `# expect: Kind` line, must
+  print `NAME.expected` and then die with that error kind. An optional
+  `NAME.traceback` lists the `File "...", line N, in PROC` frames it
+  must show (leave it out when tail calls are involved).
+- Only error kinds are compared, never wording.
+- The driver is `tests/conformance/check.sh`, sourced by
+  `tests/conformance.sh`. Write `.expected` by hand from what the
+  program must print, not by copying a run.
+
+### Committing
+
+- `bin/` is generated and committed: `bin/omg`, `bin/omg.exe`,
+  `bin/x64/*.omg`, `bin/omg_rt.h`, `bin/omg_rt.js`,
+  `bin/SOURCES.sha256`, `bin/SOURCES-windows.sha256`. Commit it in its
+  own commit after the source commit (`bin: rebuild with ...`). CI's
+  `check-bin.sh` fails on a stale stamp. Comment-only changes to
+  `src/` still change the stamp.
+- If you changed nothing under `src/`, do not commit `bin/` (a rebuild
+  still rewrites `bin/omg.exe`, because built files embed absolute
+  source paths): `git checkout bin/`.
+- The web bundles are never committed. After a change that affects
+  them, the product site is refreshed by the maintainer with
+  `scripts/update-site.sh` (the site lives in another repository).
+- Commit messages: a subject with an optional area prefix (`tests:`,
+  `browser:`, `x64:`, `docs:`), a body that says why.
+
+## CI (`.github/workflows/ci.yml`)
+
+| Job | What it does |
+| --- | ------------ |
+| `seed-c` | `bin/omg --emit-c src/omg.omg omg.c`, the seed for systems without an x64 `omg` |
+| `native` (ubuntu, macos, windows) | `check-bin.sh`; on macOS builds `omg` from `omg.c` with `cc`; rebuilds with `build.sh` (and `build.ps1` on Windows); runs `tests/run.sh` |
+| `standalone-linux`, `standalone-windows` | `tests/standalone.sh` with every compiler removed from `PATH` |
+| `editor` | the VS Code extension's tests and package |
+
+No job installs Rust. `codeql.yml` scans the code, Rust included; leave
+it alone.
+
+## Testing Windows and other systems from Linux
+
+- `bin/omg --build f.omg f.exe --target windows-x64` cross-builds.
+  Run it with Wine (`apt-get install -y wine`, then
+  `WINEDEBUG=-all wine f.exe`). `tests/lib.sh` honours `OMG_NATIVE`, so
+  a wrapper that runs `bin/omg.exe` under Wine can drive most suites.
+- C on macOS or clang: `bin/omg --emit-c f.omg f.c` and
+  `clang -O1 -w -I bin f.c -o f -lm` reproduces most macOS-only C
+  failures (C strings stop at `chr(0)`, stack limits).
+- A window without a screen: `Xvfb :99 -screen 0 1280x900x24 &` and
+  `DISPLAY=:99`. More in [big-programs.md](big-programs.md).
+- Raw-mode keyboard input on a real Windows console cannot be tested
+  automatically; say so instead of claiming it works.
+
+## Bootstrapping from nothing
+
+- Linux or Windows x86-64: the checked-in `bin/omg` / `bin/omg.exe`
+  are the seed. Never commit a `bin/` that cannot rebuild the `src/`
+  next to it.
+- Other systems: on Linux, `bin/omg --emit-c src/omg.omg omg.c`; on
+  the target, `cc -O3 -w omg.c -o bin/omg -lm`, then
+  `scripts/build.sh` (it goes through C on systems the x64 back end
+  does not cover). Such a binary is for that machine only; never
+  commit it.
+- From source alone: the frozen Rust runtime ([above](#rust-is-frozen)).
