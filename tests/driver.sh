@@ -176,6 +176,7 @@ section "Driver: --help / unknown args"
 help_out=$("$OMG_NATIVE" --help)
 assert_contains "--help mentions REPL"      "REPL"      "$help_out"
 assert_contains "--help mentions --compile" "--compile" "$help_out"
+assert_contains "--help mentions --check"   "--check"   "$help_out"
 assert_contains "--help mentions --build"   "--build"   "$help_out"
 
 assert_exit_code "--help exits 0" 0 "$OMG_NATIVE" --help
@@ -308,6 +309,104 @@ assert_eq "--disasm of .omg prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omg" | tr -d '\r')"
 assert_eq "--disasm of .omgb prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omgb" | tr -d '\r')"
+
+# === Static module calls in --disasm =====================================
+section "Driver: static module calls"
+
+cat > "$TMPDIR_TEST/smod.omg" <<'EOF'
+;;;omg
+proc add(a, b) { return a + b }
+proc step(n) { return n - 1 }
+EOF
+
+cat > "$TMPDIR_TEST/smain.omg" <<'EOF'
+;;;omg
+import "smod.omg" as m
+proc tail_step(n) { return m.step(n) }
+emit m.add(2, 3)
+emit tail_step(10)
+EOF
+
+static_disasm=$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/smain.omg" | tr -d '\r')
+assert_contains "static import emits direct Call" 'Call("__mod_1__add")' "$static_disasm"
+assert_contains "static import emits direct TailCall" 'TailCall("__mod_1__step")' "$static_disasm"
+
+# Reassigned alias must NOT use direct Call/TailCall.
+cat > "$TMPDIR_TEST/sre.omg" <<'EOF'
+;;;omg
+import "smod.omg" as m
+m := {}
+emit m.add(2, 3)
+EOF
+re_disasm=$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/sre.omg" | tr -d '\r')
+assert_contains "reassigned import keeps Attr lookup" 'Attr("add")' "$re_disasm"
+case "$re_disasm" in
+    *'Call("__mod_1__add")'*) fail "reassigned import must not emit direct Call" "$re_disasm" ;;
+    *) pass "reassigned import does not emit direct Call" ;;
+esac
+
+# === omg --check =========================================================
+section "Driver: omg --check"
+
+assert_exit_code "--check with no args → exit 1" 1 \
+    "$OMG_NATIVE" --check
+
+check_ok_out=$("$OMG_NATIVE" --check "$REPO_ROOT/examples/hello_world.omg" 2>&1) && check_ok_rc=0 || check_ok_rc=$?
+assert_eq "--check passes on valid example" "0" "$check_ok_rc"
+assert_eq "--check prints nothing on clean program" "" "$check_ok_out"
+
+assert_exit_code "--check passes on src/omg.omg" 0 \
+    "$OMG_NATIVE" --check "$REPO_ROOT/src/omg.omg"
+
+# Undefined proc call in an untaken branch.
+cat > "$TMPDIR_TEST/chk-undef-fn.omg" <<'EOF'
+;;;omg
+if false {
+    typo_fn(1)
+}
+EOF
+chk_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-undef-fn.omg" 2>&1) && chk_rc=0 || chk_rc=$?
+assert_eq "--check fails on undefined proc call" "1" "$chk_rc"
+assert_contains "--check names undefined proc" "typo_fn" "$chk_out"
+assert_contains "--check reports line of undefined proc" "line 3" "$chk_out"
+
+# Undefined variable read and store.
+cat > "$TMPDIR_TEST/chk-undef-var.omg" <<'EOF'
+;;;omg
+if false {
+    emit ghost_read
+    ghost_write := 5
+}
+EOF
+chk_var_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-undef-var.omg" 2>&1) && chk_var_rc=0 || chk_var_rc=$?
+assert_eq "--check fails on undefined variable read/store" "1" "$chk_var_rc"
+assert_contains "--check names undefined variable read" "ghost_read" "$chk_var_out"
+assert_contains "--check names undefined variable store" "ghost_write" "$chk_var_out"
+
+# Missing module export (call & bare attribute) and wrong module proc arity.
+cat > "$TMPDIR_TEST/chk-mod-bad.omg" <<'EOF'
+;;;omg
+import "smod.omg" as m
+if false {
+    emit m.missing_fn(1)
+    emit m.MISSING_CONST
+    emit m.add(1, 2, 3)
+}
+EOF
+chk_mod_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-mod-bad.omg" 2>&1) && chk_mod_rc=0 || chk_mod_rc=$?
+assert_eq "--check fails on missing export and wrong arity" "1" "$chk_mod_rc"
+assert_contains "--check names missing export" "missing_fn" "$chk_mod_out"
+assert_contains "--check names missing bare attribute export" "MISSING_CONST" "$chk_mod_out"
+assert_contains "--check names wrong-arity module proc" "m.add" "$chk_mod_out"
+
+# Syntax error in --check.
+cat > "$TMPDIR_TEST/chk-syntax.omg" <<'EOF'
+;;;omg
+emit [1 2]
+EOF
+chk_syn_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-syntax.omg" 2>&1) && chk_syn_rc=0 || chk_syn_rc=$?
+assert_eq "--check fails on syntax error" "1" "$chk_syn_rc"
+assert_contains "--check reports SyntaxError" "SyntaxError" "$chk_syn_out"
 
 # === The opcode tables agree =============================================
 # compiler.omg writes opcodes, vm.omg dispatches on them, and

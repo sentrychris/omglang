@@ -100,66 +100,32 @@ alloc BC_VERSION := 512
 
 # === Byte-buffer writer =====================================================
 #
-# The .omgb writer uses a globally-tracked byte buffer with amortised-
-# doubling growth instead of `buf := buf + [b]` per byte. The old
-# functional style was O(n²) total: each call allocated a fresh list
-# and copied all existing bytes. The new style is O(1) amortised per
-# byte — the buffer grows by doubling its capacity on demand, and
-# every grow is followed by enough writes to pay for it.
-#
-# `wb_buf` is the backing list (pre-filled with zero sentinels);
-# `wb_buf_top` is the live byte count. `bytes_append` overwrites the
-# slot at the top, growing the buffer when full via `list_repeat`
-# (the runtime builtin that pre-allocates a list in O(n)).
-# `write_bytecode` calls `wb_reset()` at entry and returns
-# `wb_buf[0:wb_buf_top]` to discard the unused tail.
-#
-# Building a ~50 KB .omgb used to dominate compiling compiler.omg — it
-# was ~60% of total compile time. The new approach makes it
-# proportional to output size.
+# The .omgb writer appends directly into a compact byte list (`to_bytes([])`)
+# using `append(wb_buf, b)`, which grows by doubling in the runtime in O(1)
+# amortised time at 1 byte per element instead of 16 bytes per tagged Value.
+# `write_bytecode` resets `wb_buf` at entry and returns the populated byte
+# list, dropping the global reference so long-running processes (REPL, driver)
+# do not retain the largest output ever built.
 
-alloc wb_buf := []
-alloc wb_buf_top := 0
+alloc wb_buf := to_bytes([])
 
 proc wb_reset() {
     # Drop the backing buffer between distinct compiles so a long-
     # running process (REPL, in-process driver) doesn't permanently
     # hold onto the largest output ever produced.
-    wb_buf := []
-    wb_buf_top := 0
-}
-
-# Grow wb_buf in place by allocating a fresh, zero-filled list of
-# `new_cap` size and copying the live prefix. Called by bytes_append
-# when the buffer is full. `new_cap` is chosen by the caller —
-# typically max(16, 2 * current capacity) for amortised O(1).
-proc wb_grow(new_cap) {
-    alloc fresh := list_repeat(0, new_cap)
-    alloc i := 0
-    loop i < wb_buf_top {
-        fresh[i] := wb_buf[i]
-        i := i + 1
-    }
-    wb_buf := fresh
+    wb_buf := to_bytes([])
 }
 
 proc bytes_append(b) {
-    if wb_buf_top >= length(wb_buf) {
-        alloc cur := length(wb_buf)
-        alloc nc := cur * 2
-        if nc < 16 { nc := 16 }
-        wb_grow(nc)
-    }
-    wb_buf[wb_buf_top] := b
-    wb_buf_top := wb_buf_top + 1
+    append(wb_buf, b)
 }
 
 # Write a u32 in little-endian order.
 proc emit_u32(n) {
-    bytes_append(n & 255)
-    bytes_append((n >> 8) & 255)
-    bytes_append((n >> 16) & 255)
-    bytes_append((n >> 24) & 255)
+    append(wb_buf, n & 255)
+    append(wb_buf, (n >> 8) & 255)
+    append(wb_buf, (n >> 16) & 255)
+    append(wb_buf, (n >> 24) & 255)
 }
 
 # Write an i64 in little-endian order. Negative values use two's complement
@@ -169,7 +135,7 @@ proc emit_i64(n) {
     alloc x := n
     alloc i := 0
     loop i < 8 {
-        bytes_append(x & 255)
+        append(wb_buf, x & 255)
         x := x >> 8
         i := i + 1
     }
@@ -182,11 +148,11 @@ proc emit_i64(n) {
 # `└──` or `╳`.
 proc emit_str(s) {
     alloc bytes := string_bytes(s)
-    emit_u32(length(bytes))
-    alloc i := 0
     alloc n := length(bytes)
+    emit_u32(n)
+    alloc i := 0
     loop i < n {
-        bytes_append(bytes[i])
+        append(wb_buf, bytes[i])
         i := i + 1
     }
 }
@@ -257,31 +223,64 @@ proc strip_header(b) {
 # identifier text for identifiers, "" for everything else. Final token is
 # ["EOF", "", line].
 
+alloc CC_KEYWORDS := freeze({
+    "if": "IF",
+    "elif": "ELIF",
+    "else": "ELSE",
+    "loop": "LOOP",
+    "break": "BREAK",
+    "for": "FOR",
+    "in": "IN",
+    "continue": "CONTINUE",
+    "not": "NOT",
+    "emit": "EMIT",
+    "import": "IMPORT",
+    "as": "AS",
+    "facts": "FACTS",
+    "proc": "FUNC",
+    "return": "RETURN",
+    "and": "AND",
+    "or": "OR",
+    "alloc": "ALLOC",
+    "try": "TRY",
+    "except": "EXCEPT",
+    "true": "TRUE",
+    "false": "FALSE"
+})
+
 proc keyword_kind(word) {
-    if word == "if"     { return "IF"     }
-    if word == "elif"   { return "ELIF"   }
-    if word == "else"   { return "ELSE"   }
-    if word == "loop"   { return "LOOP"   }
-    if word == "break"  { return "BREAK"  }
-    if word == "for"    { return "FOR"    }
-    if word == "in"     { return "IN"     }
-    if word == "continue" { return "CONTINUE" }
-    if word == "not"    { return "NOT"    }
-    if word == "emit"   { return "EMIT"   }
-    if word == "import" { return "IMPORT" }
-    if word == "as"     { return "AS"     }
-    if word == "facts"  { return "FACTS"  }
-    if word == "proc"   { return "FUNC"   }
-    if word == "return" { return "RETURN" }
-    if word == "and"    { return "AND"    }
-    if word == "or"     { return "OR"     }
-    if word == "alloc"  { return "ALLOC"  }
-    if word == "try"    { return "TRY"    }
-    if word == "except" { return "EXCEPT" }
-    if word == "true"   { return "TRUE"   }
-    if word == "false"  { return "FALSE"  }
+    if has_key(CC_KEYWORDS, word) {
+        return CC_KEYWORDS[word]
+    }
     return ""
 }
+
+proc cc_build_single_char_toks() {
+    alloc t := list_repeat("", 128)
+    t[123] := "LBRACE"
+    t[125] := "RBRACE"
+    t[40]  := "LPAREN"
+    t[41]  := "RPAREN"
+    t[91]  := "LBRACK"
+    t[93]  := "RBRACK"
+    t[44]  := "COMMA"
+    t[46]  := "DOT"
+    t[58]  := "COLON"
+    t[43]  := "PLUS"
+    t[45]  := "MINUS"
+    t[42]  := "STAR"
+    t[47]  := "SLASH"
+    t[37]  := "PERCENT"
+    t[38]  := "AMP"
+    t[124] := "PIPE"
+    t[94]  := "CARET"
+    t[126] := "TILDE"
+    t[60]  := "LT"
+    t[62]  := "GT"
+    return t
+}
+
+alloc CC_SINGLE_CHAR_TOKS := cc_build_single_char_toks()
 
 # The bytes a backslash escape stands for, given the byte after the
 # backslash.
@@ -453,7 +452,7 @@ proc tokenize(src, file) {
         } elif c == 34 {
             # "string literal"
             i := i + 1
-            alloc sb := []
+            alloc sb := to_bytes([])
             loop i < n and b[i] != 34 {
                 if b[i] == 92 and i + 1 < n {
                     alloc esc := decode_escape(b[i + 1])
@@ -513,26 +512,9 @@ proc tokenize(src, file) {
             i := i + 2
         } else {
             alloc kind := ""
-            if c == 123 { kind := "LBRACE" }
-            if c == 125 { kind := "RBRACE" }
-            if c == 40 { kind := "LPAREN" }
-            if c == 41 { kind := "RPAREN" }
-            if c == 91 { kind := "LBRACK" }
-            if c == 93 { kind := "RBRACK" }
-            if c == 44 { kind := "COMMA" }
-            if c == 46 { kind := "DOT" }
-            if c == 58 { kind := "COLON" }
-            if c == 43 { kind := "PLUS" }
-            if c == 45 { kind := "MINUS" }
-            if c == 42 { kind := "STAR" }
-            if c == 47 { kind := "SLASH" }
-            if c == 37 { kind := "PERCENT" }
-            if c == 38 { kind := "AMP" }
-            if c == 124 { kind := "PIPE" }
-            if c == 94 { kind := "CARET" }
-            if c == 126 { kind := "TILDE" }
-            if c == 60 { kind := "LT" }
-            if c == 62 { kind := "GT" }
+            if c < 128 {
+                kind := CC_SINGLE_CHAR_TOKS[c]
+            }
             if kind == "" {
                 panic("SyntaxError: Unexpected character '" + char_at(b, i) + "' on line " + line + " in " + file)
             }
@@ -797,12 +779,12 @@ proc parse_postfix(i) {
             alloc args := []
             if tok_kind(j) != "RPAREN" {
                 alloc a := parse_expr(j)
-                args := args + [a[0]]
+                append(args, a[0])
                 j := skip_newlines(a[1])
                 loop tok_kind(j) == "COMMA" {
                     j := skip_newlines(j + 1)
                     a := parse_expr(j)
-                    args := args + [a[0]]
+                    append(args, a[0])
                     j := skip_newlines(a[1])
                 }
             }
@@ -870,7 +852,7 @@ proc parse_primary(i) {
         alloc elems := []
         loop tok_kind(j) != "RBRACK" {
             alloc r := parse_expr(j)
-            elems := elems + [r[0]]
+            append(elems, r[0])
             j := skip_newlines(r[1])
             if tok_kind(j) == "COMMA" {
                 j := skip_newlines(j + 1)
@@ -900,7 +882,7 @@ proc parse_primary(i) {
             j := expect("COLON", j)
             j := skip_newlines(j)
             alloc v := parse_expr(j)
-            pairs := pairs + [[key, v[0]]]
+            append(pairs, [key, v[0]])
             j := skip_newlines(v[1])
             if tok_kind(j) == "COMMA" {
                 j := skip_newlines(j + 1)
@@ -924,7 +906,7 @@ proc parse_block(i) {
     alloc stmts := []
     loop tok_kind(j) != "RBRACE" {
         alloc r := parse_stmt(j)
-        stmts := stmts + [r[0]]
+        append(stmts, r[0])
         j := skip_newlines(r[1])
     }
     return [["block", stmts, line], j + 1]
@@ -1001,7 +983,7 @@ proc parse_stmt(i) {
             alloc e_line := tok_line(j)
             alloc ec := parse_expr(j + 1)
             alloc eb := parse_block(ec[1])
-            elif_cases := elif_cases + [[ec[0], eb[0], e_line]]
+            append(elif_cases, [ec[0], eb[0], e_line])
             j := eb[1]
         }
         if tok_kind(j) == "ELSE" {
@@ -1054,14 +1036,14 @@ proc parse_stmt(i) {
             if tok_kind(j) != "ID" {
                 syntax_error("Expected parameter name", j)
             }
-            params := params + [tok_val(j)]
+            append(params, tok_val(j))
             j := skip_newlines(j + 1)
             loop tok_kind(j) == "COMMA" {
                 j := skip_newlines(j + 1)
                 if tok_kind(j) != "ID" {
                     syntax_error("Expected parameter name", j)
                 }
-                params := params + [tok_val(j)]
+                append(params, tok_val(j))
                 j := skip_newlines(j + 1)
             }
         }
@@ -1118,7 +1100,7 @@ proc parse_program(file, tokens) {
     alloc stmts := []
     loop tok_kind(i) != "EOF" {
         alloc r := parse_stmt(i)
-        stmts := stmts + [r[0]]
+        append(stmts, r[0])
         i := skip_newlines(r[1])
     }
     return stmts
@@ -1141,6 +1123,7 @@ alloc cc_lines := []
 # All source files ever loaded by this compile, in the order they
 # were first seen. Entry-point is always index 0.
 alloc cc_src_files := []
+alloc cc_src_file_idx_map := {}
 # Path index of the file currently being compiled. Swapped when
 # entering / leaving an imported module body so traceback frames
 # inside an import resolve to the imported file's path, not the entry's.
@@ -1168,7 +1151,7 @@ alloc cc_loop_starts := []
 # How many `for` loops enclose the statement being compiled, in the
 # current proc. Numbers each loop's hidden variables.
 alloc cc_for_depth := 0
-alloc cc_local_scopes := [[]]  # stack of name lists
+alloc cc_local_scopes := [{}]  # stack of name dicts {name: true}
 alloc cc_module_counter := 0
 alloc cc_current_prefix := ""
 alloc cc_current_file := ""
@@ -1179,23 +1162,36 @@ alloc cc_current_file := ""
 # on the bare name — they get distinct prefixes (`__mod_3__i`,
 # `__mod_4__i`, ...) and only a real same-module duplicate trips the
 # check.
-alloc cc_top_level_declared := []
+alloc cc_top_level_declared := {}
 
-# Cache of compiled imports: each entry is [resolved_path, prefix, exports]
-# where `exports` is a list of [name, kind] pairs.  Subsequent imports of
+# Cache of compiled imports: dict mapping resolved_path ->
+# [prefix, exports, func_exports_dict, all_exports_dict]
+# where `exports` is a list of [name, kind] pairs. Subsequent imports of
 # the same module reuse the cached prefix and exports without re-inlining
 # the module body — matching the Rust compiler's behaviour and keeping
 # bytecode size proportional to the number of *distinct* modules rather
 # than the number of import sites.
-alloc cc_loaded_modules := []
+alloc cc_loaded_modules := {}
 
-# Direct-call arity table: list of [mangled_name, param_count] pairs.
+# Direct-call arity table: dict mapping mangled_name -> param_count.
 # Populated by a pre-pass over each AST's top-level statements before the
 # bodies are compiled, so forward references (caller above callee in
-# source) can still be checked.  Direct `Call`/`TCALL` emit sites consult
+# source) can still be checked. Direct `Call`/`TCALL` emit sites consult
 # this to reject mismatched argument counts at compile time — preventing
 # operand-stack leaks at the cost of catching the bug where it lives.
-alloc cc_proc_arity := []
+alloc cc_proc_arity := {}
+
+# Safe static import aliases in the current file (dict: alias -> "always"
+# or "top_only"), and the active static imports already initialized in
+# the current file (dict: alias -> [prefix, func_exports_dict, mode]).
+# Both are saved/restored per file around `compile_import`.
+alloc cc_safe_aliases := {}
+alloc cc_static_imports := {}
+
+# Opt-in AST capture for `check_file` (`omg --check`). Left false during
+# normal compilation so ASTs are never retained unnecessarily.
+alloc cc_record_asts := false
+alloc cc_parsed_units := []
 
 # Stack of paths currently being inlined.  Used to reject cyclic imports
 # before they recurse infinitely.
@@ -1238,7 +1234,7 @@ alloc cc_later_decls := []
 # file, or the module currently being inlined). A nested proc may
 # legitimately mean one of these even when an enclosing proc declares
 # the same name further down. Mirrors `file_top_names`.
-alloc cc_file_top_names := []
+alloc cc_file_top_names := {}
 
 # Builtin names: calls to these become BUILTIN.
 alloc cc_builtins := [
@@ -1269,16 +1265,21 @@ alloc cc_builtins := [
     "fork"
 ]
 
-proc cc_is_builtin(name) {
+proc cc_make_set(xs) {
+    alloc d := {}
     alloc i := 0
-    alloc n := length(cc_builtins)
+    alloc n := length(xs)
     loop i < n {
-        if cc_builtins[i] == name {
-            return true
-        }
+        d[xs[i]] := true
         i := i + 1
     }
-    return false
+    return freeze(d)
+}
+
+alloc cc_builtins_set := cc_make_set(cc_builtins)
+
+proc cc_is_builtin(name) {
+    return has_key(cc_builtins_set, name)
 }
 
 # RAISE-helper names map to ErrorKind codes.
@@ -1322,7 +1323,7 @@ proc cc_enclosing_nested_key(name) {
             alloc depth := cc_nested_procs[i][2]
             alloc n := length(cc_local_scopes)
             loop depth < n {
-                if list_contains_name(cc_local_scopes[depth], name) {
+                if has_key(cc_local_scopes[depth], name) {
                     return false
                 }
                 depth := depth + 1
@@ -1334,46 +1335,52 @@ proc cc_enclosing_nested_key(name) {
     return false
 }
 
-# Add to `acc` every name that `node` declares at its own function
-# level, and return the result. Descends into blocks and if/loop/try
-# bodies, but not into nested proc bodies (those are a different scope).
+# Add to dict `acc` every name that `node` declares at its own function
+# level, and return `acc`. Descends into blocks and if/loop/try bodies,
+# but not into nested proc bodies (those are a different scope).
 proc cc_collect_declared(node, acc) {
     alloc kind := node[0]
     if kind == "decl" or kind == "func" {
-        return acc + [node[1]]
+        acc[node[1]] := true
+        return acc
     }
     if kind == "import" {
-        return acc + [node[2]]
+        acc[node[2]] := true
+        return acc
     }
     if kind == "block" {
         alloc stmts := node[1]
         alloc i := 0
         alloc n := length(stmts)
         loop i < n {
-            acc := cc_collect_declared(stmts[i], acc)
+            cc_collect_declared(stmts[i], acc)
             i := i + 1
         }
         return acc
     }
     if kind == "if" {
-        acc := cc_collect_declared(node[2], acc)
+        cc_collect_declared(node[2], acc)
         if node[3] != false {
-            acc := cc_collect_declared(node[3], acc)
+            cc_collect_declared(node[3], acc)
         }
         return acc
     }
     if kind == "loop" {
-        return cc_collect_declared(node[2], acc)
+        cc_collect_declared(node[2], acc)
+        return acc
     }
     if kind == "for" {
-        return cc_collect_declared(node[3], acc + [node[1]])
+        acc[node[1]] := true
+        cc_collect_declared(node[3], acc)
+        return acc
     }
     if kind == "try" {
-        acc := cc_collect_declared(node[1], acc)
+        cc_collect_declared(node[1], acc)
         if node[2] != false {
-            acc := acc + [node[2]]
+            acc[node[2]] := true
         }
-        return cc_collect_declared(node[3], acc)
+        cc_collect_declared(node[3], acc)
+        return acc
     }
     return acc
 }
@@ -1392,12 +1399,12 @@ proc cc_check_not_declared_later(name) {
     if n < 2 or cc_is_reserved(name) {
         return false
     }
-    if list_contains_name(cc_file_top_names, name) or list_contains_name(cc_local_scopes[0], name) {
+    if has_key(cc_file_top_names, name) or has_key(cc_local_scopes[0], name) {
         return false
     }
     alloc i := 0
     loop i < n - 1 {
-        if list_contains_name(cc_later_decls[i], name) {
+        if has_key(cc_later_decls[i], name) {
             panic("SyntaxError: '" + name + "' is used in a nested proc before the enclosing proc declares it on line " + cc_current_line + " in " + cc_current_file)
         }
         i := i + 1
@@ -1406,20 +1413,14 @@ proc cc_check_not_declared_later(name) {
 }
 
 proc cc_in_function_scope(name) {
-    if length(cc_local_scopes) <= 1 {
+    alloc n := length(cc_local_scopes)
+    if n <= 1 {
         return false
     }
     alloc i := 1
-    alloc n := length(cc_local_scopes)
     loop i < n {
-        alloc scope := cc_local_scopes[i]
-        alloc j := 0
-        alloc m := length(scope)
-        loop j < m {
-            if scope[j] == name {
-                return true
-            }
-            j := j + 1
+        if has_key(cc_local_scopes[i], name) {
+            return true
         }
         i := i + 1
     }
@@ -1430,14 +1431,8 @@ proc cc_is_value_binding(name) {
     alloc i := 0
     alloc n := length(cc_local_scopes)
     loop i < n {
-        alloc scope := cc_local_scopes[i]
-        alloc j := 0
-        alloc m := length(scope)
-        loop j < m {
-            if scope[j] == name {
-                return true
-            }
-            j := j + 1
+        if has_key(cc_local_scopes[i], name) {
+            return true
         }
         i := i + 1
     }
@@ -1447,21 +1442,7 @@ proc cc_is_value_binding(name) {
 proc cc_declare_local(name) {
     alloc top := length(cc_local_scopes) - 1
     alloc scope := cc_local_scopes[top]
-    cc_local_scopes[top] := scope + [name]
-}
-
-# Linear scan: is `name` in the list of names? Used by the alloc
-# duplicate-declaration check.
-proc list_contains_name(xs, name) {
-    alloc i := 0
-    alloc n := length(xs)
-    loop i < n {
-        if xs[i] == name {
-            return true
-        }
-        i := i + 1
-    }
-    return false
+    scope[name] := true
 }
 
 proc cc_resolve_load(name) {
@@ -1498,8 +1479,8 @@ proc cc_resolve_store(name) {
 # Instructions are 2-element lists ["KIND", payload].
 
 proc cc_emit(instr) {
-    cc_code := cc_code + [instr]
-    cc_lines := cc_lines + [[cc_current_file_idx, cc_current_line]]
+    append(cc_code, instr)
+    append(cc_lines, [cc_current_file_idx, cc_current_line])
 }
 
 proc cc_emit_simple(opname) {
@@ -1509,16 +1490,13 @@ proc cc_emit_simple(opname) {
 # Intern a source-file path into cc_src_files, returning its index.
 # Used by the entry-point setup and by import handling.
 proc cc_intern_file(path) {
-    alloc i := 0
-    alloc n := length(cc_src_files)
-    loop i < n {
-        if cc_src_files[i] == path {
-            return i
-        }
-        i := i + 1
+    if has_key(cc_src_file_idx_map, path) {
+        return cc_src_file_idx_map[path]
     }
-    cc_src_files := cc_src_files + [path]
-    return n
+    alloc idx := length(cc_src_files)
+    append(cc_src_files, path)
+    cc_src_file_idx_map[path] := idx
+    return idx
 }
 
 # Every AST node carries its originating source line as its last element.
@@ -1548,6 +1526,26 @@ proc cc_placeholder(opname) {
 proc cc_patch(idx, target) {
     cc_code[idx] := [cc_code[idx][0], target]
 }
+
+alloc CC_BIN_OPS := freeze({
+    add: "ADD",
+    sub: "SUB",
+    mul: "MUL",
+    div: "DIV",
+    floor_div: "FLOOR_DIV",
+    mod: "MOD",
+    eq: "EQ",
+    ne: "NE",
+    lt: "LT",
+    le: "LE",
+    gt: "GT",
+    ge: "GE",
+    band: "BAND",
+    bor: "BOR",
+    bxor: "BXOR",
+    shl: "SHL",
+    shr: "SHR"
+})
 
 # Walk over the AST node and emit code; expressions push exactly one value.
 
@@ -1683,6 +1681,18 @@ proc compile_expr(node) {
             cc_emit(["CALL", resolved_call_name])
             return false
         }
+        alloc static_target := cc_resolve_static_import_call(callee, length(args))
+        if static_target != false {
+            alloc i := 0
+            alloc n := length(args)
+            loop i < n {
+                compile_expr(args[i])
+                i := i + 1
+            }
+            cc_current_line := cc_node_line(node)
+            cc_emit(["CALL", static_target])
+            return false
+        }
         compile_expr(callee)
         alloc i := 0
         alloc n := length(args)
@@ -1743,73 +1753,9 @@ proc compile_expr(node) {
         }
         compile_expr(node[2])
         compile_expr(node[3])
-        if op == "add"  {
-            cc_emit_simple("ADD")
-             return false
-        }
-        if op == "sub"  {
-            cc_emit_simple("SUB")
-             return false
-        }
-        if op == "mul"  {
-            cc_emit_simple("MUL")
-             return false
-        }
-        if op == "div"  {
-            cc_emit_simple("DIV")
-             return false
-        }
-        if op == "floor_div" {
-            cc_emit_simple("FLOOR_DIV")
+        if has_key(CC_BIN_OPS, op) {
+            cc_emit_simple(CC_BIN_OPS[op])
             return false
-        }
-        if op == "mod"  {
-            cc_emit_simple("MOD")
-             return false
-        }
-        if op == "eq"   {
-            cc_emit_simple("EQ")
-              return false
-        }
-        if op == "ne"   {
-            cc_emit_simple("NE")
-              return false
-        }
-        if op == "lt"   {
-            cc_emit_simple("LT")
-              return false
-        }
-        if op == "le"   {
-            cc_emit_simple("LE")
-              return false
-        }
-        if op == "gt"   {
-            cc_emit_simple("GT")
-              return false
-        }
-        if op == "ge"   {
-            cc_emit_simple("GE")
-              return false
-        }
-        if op == "band" {
-            cc_emit_simple("BAND")
-            return false
-        }
-        if op == "bor"  {
-            cc_emit_simple("BOR")
-             return false
-        }
-        if op == "bxor" {
-            cc_emit_simple("BXOR")
-            return false
-        }
-        if op == "shl"  {
-            cc_emit_simple("SHL")
-             return false
-        }
-        if op == "shr"  {
-            cc_emit_simple("SHR")
-             return false
         }
         panic("unknown binary op " + op)
     }
@@ -1939,7 +1885,7 @@ proc path_normalize(p) {
         alloc ch := p[i]
         if path_is_sep(ch) {
             if length(cur) > 0 {
-                parts := parts + [cur]
+                append(parts, cur)
             }
             cur := ""
         } else {
@@ -1948,7 +1894,7 @@ proc path_normalize(p) {
         i := i + 1
     }
     if length(cur) > 0 {
-        parts := parts + [cur]
+        append(parts, cur)
     }
     # Walk segments: `.` drops; `..` pops a prior non-`..` segment if
     # there is one. With nothing left to pop, a rooted path stays at
@@ -1966,10 +1912,10 @@ proc path_normalize(p) {
             if top >= 0 and stack[top] != ".." {
                 stack := stack[0:top]
             } elif rooted == false {
-                stack := stack + [seg]
+                append(stack, seg)
             }
         } else {
-            stack := stack + [seg]
+            append(stack, seg)
         }
         j := j + 1
     }
@@ -2002,15 +1948,13 @@ proc path_absolute_normalised(path, cwd) {
     return path_normalize(cwd + "/" + path)
 }
 
-# Look up a previously-compiled module by its resolved path.  Returns the
-# cached entry [path, prefix, exports] or false.
-# Every name the top-level statements of `ast` declare.
+# Every name the top-level statements of `ast` declare (as a dict {name: true}).
 proc cc_collect_top_names(ast) {
-    alloc names := []
+    alloc names := {}
     alloc i := 0
     alloc n := length(ast)
     loop i < n {
-        names := cc_collect_declared(ast[i], names)
+        cc_collect_declared(ast[i], names)
         i := i + 1
     }
     return names
@@ -2026,23 +1970,18 @@ proc cc_collect_proc_arity(ast) {
     loop i < n {
         alloc s := ast[i]
         if s[0] == "func" {
-            cc_proc_arity := cc_proc_arity + [[cc_mangle(s[1]), length(s[2])]]
+            cc_proc_arity[cc_mangle(s[1])] := length(s[2])
         }
         i := i + 1
     }
 }
 
-# Linear-search lookup. Returns the parameter count, or -1 if `mangled`
+# O(1) dict lookup. Returns the parameter count, or -1 if `mangled`
 # isn't a known top-level proc (e.g. the call is a builtin or value
 # binding, both of which are handled before the direct-Call path).
 proc cc_lookup_proc_arity(mangled) {
-    alloc i := 0
-    alloc n := length(cc_proc_arity)
-    loop i < n {
-        if cc_proc_arity[i][0] == mangled {
-            return cc_proc_arity[i][1]
-        }
-        i := i + 1
+    if has_key(cc_proc_arity, mangled) {
+        return cc_proc_arity[mangled]
     }
     return -1
 }
@@ -2060,13 +1999,8 @@ proc cc_check_direct_call_arity(bare_name, resolved, got, line) {
 }
 
 proc cc_find_loaded(resolved) {
-    alloc i := 0
-    alloc n := length(cc_loaded_modules)
-    loop i < n {
-        if cc_loaded_modules[i][0] == resolved {
-            return cc_loaded_modules[i]
-        }
-        i := i + 1
+    if has_key(cc_loaded_modules, resolved) {
+        return cc_loaded_modules[resolved]
     }
     return false
 }
@@ -2084,6 +2018,325 @@ proc cc_is_loading(resolved) {
     return false
 }
 
+# Count every top-level declaration of a name in `node` (descending into
+# blocks / if / loop / for / try, but NOT into proc bodies). Used to
+# guarantee that a safe static import alias is declared only once at
+# top level.
+proc cc_bump_count(counts, name) {
+    if has_key(counts, name) {
+        counts[name] := counts[name] + 1
+    } else {
+        counts[name] := 1
+    }
+}
+
+proc cc_count_top_decls(node, counts) {
+    alloc kind := node[0]
+    if kind == "decl" or kind == "func" {
+        cc_bump_count(counts, node[1])
+        return false
+    }
+    if kind == "import" {
+        cc_bump_count(counts, node[2])
+        return false
+    }
+    if kind == "block" {
+        alloc stmts := node[1]
+        alloc i := 0
+        alloc n := length(stmts)
+        loop i < n {
+            cc_count_top_decls(stmts[i], counts)
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "if" {
+        cc_count_top_decls(node[2], counts)
+        if node[3] != false {
+            cc_count_top_decls(node[3], counts)
+        }
+        return false
+    }
+    if kind == "loop" {
+        cc_count_top_decls(node[2], counts)
+        return false
+    }
+    if kind == "for" {
+        cc_bump_count(counts, node[1])
+        cc_count_top_decls(node[3], counts)
+        return false
+    }
+    if kind == "try" {
+        cc_count_top_decls(node[1], counts)
+        if node[2] != false {
+            cc_bump_count(counts, node[2])
+        }
+        cc_count_top_decls(node[3], counts)
+        return false
+    }
+    return false
+}
+
+# Record every identifier reassigned (`name := expr`) anywhere in `node`,
+# including inside procs, nested procs, loops, and try/except blocks.
+proc cc_collect_assigns(node, assigned) {
+    alloc kind := node[0]
+    if kind == "assign" {
+        assigned[node[1]] := true
+        return false
+    }
+    if kind == "block" {
+        alloc stmts := node[1]
+        alloc i := 0
+        alloc n := length(stmts)
+        loop i < n {
+            cc_collect_assigns(stmts[i], assigned)
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "if" {
+        cc_collect_assigns(node[2], assigned)
+        if node[3] != false {
+            cc_collect_assigns(node[3], assigned)
+        }
+        return false
+    }
+    if kind == "loop" {
+        cc_collect_assigns(node[2], assigned)
+        return false
+    }
+    if kind == "for" {
+        cc_collect_assigns(node[3], assigned)
+        return false
+    }
+    if kind == "try" {
+        cc_collect_assigns(node[1], assigned)
+        cc_collect_assigns(node[3], assigned)
+        return false
+    }
+    if kind == "func" {
+        cc_collect_assigns(node[3], assigned)
+        return false
+    }
+    return false
+}
+
+# True iff expression `node` contains a call.
+proc cc_expr_has_call(node) {
+    alloc kind := node[0]
+    if kind == "call" {
+        return true
+    }
+    if kind == "list" {
+        alloc elems := node[1]
+        alloc i := 0
+        alloc n := length(elems)
+        loop i < n {
+            if cc_expr_has_call(elems[i]) {
+                return true
+            }
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "dict" {
+        alloc pairs := node[1]
+        alloc i := 0
+        alloc n := length(pairs)
+        loop i < n {
+            if cc_expr_has_call(pairs[i][1]) {
+                return true
+            }
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "index" {
+        return cc_expr_has_call(node[1]) or cc_expr_has_call(node[2])
+    }
+    if kind == "slice" {
+        if cc_expr_has_call(node[1]) or cc_expr_has_call(node[2]) {
+            return true
+        }
+        if node[3] != false {
+            return cc_expr_has_call(node[3])
+        }
+        return false
+    }
+    if kind == "dot" {
+        return cc_expr_has_call(node[1])
+    }
+    if kind == "unary" {
+        return cc_expr_has_call(node[2])
+    }
+    if kind == "bin" {
+        return cc_expr_has_call(node[2]) or cc_expr_has_call(node[3])
+    }
+    return false
+}
+
+# True iff executing top-level statement `stmt` could invoke a proc
+# defined later in the same file. Does not descend into `"func"` bodies
+# because defining a proc does not execute it.
+proc cc_stmt_has_call(stmt) {
+    alloc kind := stmt[0]
+    if kind == "func" or kind == "import" or kind == "break" or kind == "continue" {
+        return false
+    }
+    if kind == "decl" or kind == "assign" {
+        return cc_expr_has_call(stmt[2])
+    }
+    if kind == "emit" or kind == "facts" or kind == "expr_stmt" or kind == "return" {
+        return cc_expr_has_call(stmt[1])
+    }
+    if kind == "attr_assign" {
+        return cc_expr_has_call(stmt[1]) or cc_expr_has_call(stmt[3])
+    }
+    if kind == "index_assign" {
+        return cc_expr_has_call(stmt[1]) or cc_expr_has_call(stmt[2]) or cc_expr_has_call(stmt[3])
+    }
+    if kind == "block" {
+        alloc stmts := stmt[1]
+        alloc i := 0
+        alloc n := length(stmts)
+        loop i < n {
+            if cc_stmt_has_call(stmts[i]) {
+                return true
+            }
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "if" {
+        if cc_expr_has_call(stmt[1]) or cc_stmt_has_call(stmt[2]) {
+            return true
+        }
+        if stmt[3] != false {
+            return cc_stmt_has_call(stmt[3])
+        }
+        return false
+    }
+    if kind == "loop" {
+        return cc_expr_has_call(stmt[1]) or cc_stmt_has_call(stmt[2])
+    }
+    if kind == "for" {
+        return cc_expr_has_call(stmt[2]) or cc_stmt_has_call(stmt[3])
+    }
+    if kind == "try" {
+        return cc_stmt_has_call(stmt[1]) or cc_stmt_has_call(stmt[3])
+    }
+    return false
+}
+
+# Return a dict {alias: mode} of aliases in `ast` that are:
+#   1. Declared by an unconditional direct top-level `import` statement,
+#   2. Declared only once across all top-level statements,
+#   3. Never reassigned (`alias := ...`) anywhere in the file, and
+#   4. Not a reserved global name.
+# `mode` is "always" if no top-level call appears before this `import`
+# (so no proc defined below can be forward-called before the import runs),
+# or "top_only" if an earlier top-level statement contains a call (so
+# only top-level code after the import may use direct CALL).
+proc cc_find_safe_import_aliases(ast) {
+    alloc counts := {}
+    alloc assigned := {}
+    alloc i := 0
+    alloc n := length(ast)
+    loop i < n {
+        cc_count_top_decls(ast[i], counts)
+        cc_collect_assigns(ast[i], assigned)
+        i := i + 1
+    }
+    alloc safe := {}
+    alloc seen_call := false
+    i := 0
+    loop i < n {
+        alloc s := ast[i]
+        if s[0] == "import" {
+            alloc alias := s[2]
+            if counts[alias] == 1 and has_key(assigned, alias) == false and cc_is_reserved(alias) == false {
+                if seen_call {
+                    safe[alias] := "top_only"
+                } else {
+                    safe[alias] := "always"
+                }
+            }
+        } elif seen_call == false {
+            if cc_stmt_has_call(s) {
+                seen_call := true
+            }
+        }
+        i := i + 1
+    }
+    return safe
+}
+
+# Compute [func_exports_dict, all_exports_dict] from an export list.
+# `func_exports_dict` maps name -> true ONLY when the name's final
+# top-level declaration in the module is a `proc` (if a later `alloc`
+# overwrites the dict slot with a value, it is excluded).
+proc cc_build_export_dicts(exports) {
+    alloc last_kind := {}
+    alloc all_dict := {}
+    alloc i := 0
+    alloc n := length(exports)
+    loop i < n {
+        alloc ex := exports[i]
+        last_kind[ex[0]] := ex[1]
+        all_dict[ex[0]] := true
+        i := i + 1
+    }
+    alloc func_dict := {}
+    alloc keys := dict_keys(last_kind)
+    i := 0
+    n := length(keys)
+    loop i < n {
+        alloc k := keys[i]
+        if last_kind[k] == "func" {
+            func_dict[k] := true
+        }
+        i := i + 1
+    }
+    return [func_dict, all_dict]
+}
+
+# If `callee` is `alias.member` referring to an active, unshadowed safe
+# static import's exported proc whose arity matches `argc`, return the
+# mangled function-table key; otherwise return false so the caller falls
+# back to dynamic `ATTR` + `CALL_VALUE` (preserving runtime errors for
+# missing attributes and wrong-arity calls).
+proc cc_resolve_static_import_call(callee, argc) {
+    if callee[0] != "dot" {
+        return false
+    }
+    alloc target := callee[1]
+    if target[0] != "id" {
+        return false
+    }
+    alloc alias := target[1]
+    if has_key(cc_static_imports, alias) == false {
+        return false
+    }
+    if cc_in_function_scope(alias) or cc_enclosing_nested_key(alias) != false {
+        return false
+    }
+    alloc info := cc_static_imports[alias]
+    if info[2] != "always" and length(cc_local_scopes) > 1 {
+        return false
+    }
+    alloc member := callee[2]
+    if has_key(info[1], member) == false {
+        return false
+    }
+    alloc mangled := info[0] + member
+    alloc expected := cc_lookup_proc_arity(mangled)
+    if expected == -1 or argc != expected {
+        return false
+    }
+    return mangled
+}
+
 # Compile an `import "path" as alias`.  Each distinct module is inlined
 # at most once across the whole compilation; subsequent imports of the
 # same path reuse the cached prefix and exports to emit only the
@@ -2097,13 +2350,15 @@ proc compile_import(path, alias, line) {
 
     alloc prefix := ""
     alloc exports := []
+    alloc func_exports := {}
     alloc cached := cc_find_loaded(resolved)
     if cached != false {
         # Reuse the cached prefix + export list.  No re-inlining: the
         # module's procs are already in the function table and its
         # `alloc`s already executed at the original import site.
-        prefix := cached[1]
-        exports := cached[2]
+        prefix := cached[0]
+        exports := cached[1]
+        func_exports := cached[2]
     } else {
         cc_module_counter := cc_module_counter + 1
         prefix := "__mod_" + cc_module_counter + "__"
@@ -2113,23 +2368,29 @@ proc compile_import(path, alias, line) {
         }
         alloc tokens := tokenize(src, resolved)
         alloc ast := parse_program(resolved, tokens)
+        if cc_record_asts {
+            append(cc_parsed_units, [resolved, ast])
+        }
         # Collect exports first so we can emit them in declaration order.
         alloc i := 0
         alloc n := length(ast)
         loop i < n {
             alloc s := ast[i]
             if s[0] == "decl" {
-                exports := exports + [[s[1], "value"]]
+                append(exports, [s[1], "value"])
             }
             if s[0] == "func" {
-                exports := exports + [[s[1], "func"]]
+                append(exports, [s[1], "func"])
             }
             i := i + 1
         }
+        alloc ed := cc_build_export_dicts(exports)
+        func_exports := ed[0]
+        alloc all_exports := ed[1]
         # Insert into the cache *before* recursing so a cycle sees the
         # partially-built entry rather than re-inlining.
-        cc_loaded_modules := cc_loaded_modules + [[resolved, prefix, exports]]
-        cc_loading := cc_loading + [resolved]
+        cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports]
+        append(cc_loading, resolved)
         # Compile the imported module's top-level statements inline at
         # this import site, with all globals prefixed. The file_idx swap
         # is what lets traceback frames inside this module's body show
@@ -2137,26 +2398,51 @@ proc compile_import(path, alias, line) {
         alloc saved_prefix := cc_current_prefix
         alloc saved_file   := cc_current_file
         alloc saved_file_idx := cc_current_file_idx
+        alloc saved_scopes := cc_local_scopes
+        alloc saved_static_imports := cc_static_imports
+        alloc saved_safe_aliases := cc_safe_aliases
+        alloc saved_nested := cc_nested_procs
+        alloc saved_later := cc_later_decls
+        alloc saved_top_names := cc_file_top_names
+        alloc saved_breaks := cc_break_stack
+        alloc saved_try_depth := cc_try_depth
+        alloc saved_loop_try := cc_loop_try_depth
+        alloc saved_loop_starts := cc_loop_starts
+        alloc saved_for_depth := cc_for_depth
         cc_current_prefix := prefix
         cc_current_file   := resolved
         cc_current_file_idx := cc_intern_file(resolved)
-        # The module is its own lexical world: a call inside it must
-        # never resolve to a nested proc of whoever is importing it.
-        alloc saved_nested := cc_nested_procs
+        # The module is its own lexical world: fresh top-level scope,
+        # own static imports, and isolated from the importer's procs,
+        # loops, and try blocks.
+        cc_local_scopes := [{}]
+        cc_static_imports := {}
+        cc_safe_aliases := cc_find_safe_import_aliases(ast)
         cc_nested_procs := []
-        alloc saved_later := cc_later_decls
         cc_later_decls := []
-        alloc saved_top_names := cc_file_top_names
         cc_file_top_names := cc_collect_top_names(ast)
+        cc_break_stack := []
+        cc_try_depth := 0
+        cc_loop_try_depth := []
+        cc_loop_starts := []
+        cc_for_depth := 0
         cc_collect_proc_arity(ast)
         i := 0
         loop i < n {
             compile_stmt(ast[i])
             i := i + 1
         }
-        cc_nested_procs := saved_nested
-        cc_later_decls := saved_later
+        cc_for_depth := saved_for_depth
+        cc_loop_starts := saved_loop_starts
+        cc_loop_try_depth := saved_loop_try
+        cc_try_depth := saved_try_depth
+        cc_break_stack := saved_breaks
         cc_file_top_names := saved_top_names
+        cc_later_decls := saved_later
+        cc_nested_procs := saved_nested
+        cc_safe_aliases := saved_safe_aliases
+        cc_static_imports := saved_static_imports
+        cc_local_scopes := saved_scopes
         cc_current_prefix := saved_prefix
         cc_current_file   := saved_file
         cc_current_file_idx := saved_file_idx
@@ -2164,6 +2450,11 @@ proc compile_import(path, alias, line) {
         alloc top := length(cc_loading) - 1
         cc_loading := cc_loading[0:top]
     }
+
+    # Restore the importer's import-statement line so the namespace-dict
+    # instructions carry the import site's line, not the imported module's
+    # last line.
+    cc_current_line := line
 
     # Build the namespace dict using the prefix + exports we either
     # cached or just produced.  The dict-build is emitted at every
@@ -2188,6 +2479,9 @@ proc compile_import(path, alias, line) {
     cc_emit(["BUILTIN", ["freeze", 1]])
     cc_declare_local(alias)
     cc_emit(["STORE_LOCAL", cc_resolve_store(alias)])
+    if length(cc_local_scopes) == 1 and has_key(cc_safe_aliases, alias) {
+        cc_static_imports[alias] := [prefix, func_exports, cc_safe_aliases[alias]]
+    }
 }
 
 proc compile_stmt(stmt) {
@@ -2209,10 +2503,10 @@ proc compile_stmt(stmt) {
         # extend the rule into procs.
         if length(cc_local_scopes) == 1 {
             alloc dn_mangled := cc_resolve_store(stmt[1])
-            if list_contains_name(cc_top_level_declared, dn_mangled) {
+            if has_key(cc_top_level_declared, dn_mangled) {
                 panic("SyntaxError: '" + stmt[1] + "' is already declared at the top level on line " + stmt[3] + " in " + cc_current_file)
             }
-            cc_top_level_declared := cc_top_level_declared + [dn_mangled]
+            cc_top_level_declared[dn_mangled] := true
         }
         compile_expr(stmt[2])
         # Declare before resolving the storage name so resolve_store sees
@@ -2269,7 +2563,7 @@ proc compile_stmt(stmt) {
             if cur_tail == false {
                 done := true
             } elif cur_tail[0] == "if" {
-                cases := cases + [[cur_tail[1], cur_tail[2]]]
+                append(cases, [cur_tail[1], cur_tail[2]])
                 cur_tail := cur_tail[3]
             } else {
                 else_block := cur_tail
@@ -2285,7 +2579,7 @@ proc compile_stmt(stmt) {
             alloc jf := cc_placeholder("JUMP_IF_FALSE")
             compile_block_node(c[1])
             alloc tmp_jp := cc_placeholder("JUMP")
-            end_jumps := end_jumps + [tmp_jp]
+            append(end_jumps, tmp_jp)
             cc_patch(jf, length(cc_code))
             i := i + 1
         }
@@ -2388,14 +2682,14 @@ proc compile_stmt(stmt) {
         if nested {
             cc_module_counter := cc_module_counter + 1
             mangled := "__mod_" + cc_module_counter + "__" + name
-            cc_proc_arity := cc_proc_arity + [[mangled, length(params)]]
+            cc_proc_arity[mangled] := length(params)
             # Declared in the enclosing scope *before* the body is
             # compiled, so the proc's own name is a value binding inside
             # its body: a recursive call becomes LOAD + CALL_VALUE and
             # goes through the closure (keeping its captured variables),
             # not a direct CALL that would start from an empty frame.
             cc_declare_local(name)
-            cc_nested_procs := cc_nested_procs + [[name, mangled, length(cc_local_scopes)]]
+            append(cc_nested_procs, [name, mangled, length(cc_local_scopes)])
         }
         alloc body_pair := compile_function_body(params, body)
         if nested {
@@ -2404,7 +2698,7 @@ proc compile_stmt(stmt) {
         alloc body_code := body_pair[0]
         alloc body_lines := body_pair[1]
         alloc fn_file_idx := cc_current_file_idx
-        cc_pending_funcs := cc_pending_funcs + [[mangled, params, body_code, body_lines, fn_file_idx]]
+        append(cc_pending_funcs, [mangled, params, body_code, body_lines, fn_file_idx])
         cc_emit(["MAKE_FUNC", mangled])
         return false
     }
@@ -2451,6 +2745,21 @@ proc compile_stmt(stmt) {
                 return false
             }
         }
+        if expr[0] == "call" and cc_try_depth == 0 {
+            alloc static_tcall := cc_resolve_static_import_call(expr[1], length(expr[2]))
+            if static_tcall != false {
+                alloc args := expr[2]
+                alloc i := 0
+                alloc n := length(args)
+                loop i < n {
+                    compile_expr(args[i])
+                    i := i + 1
+                }
+                cc_current_line := cc_node_line(stmt)
+                cc_emit(["TCALL", static_tcall])
+                return false
+            }
+        }
         compile_expr(expr)
         cc_emit_pop_blocks(cc_try_depth)
         cc_emit_simple("RET")
@@ -2468,7 +2777,7 @@ proc compile_stmt(stmt) {
         cc_emit_pop_blocks(cc_try_depth - saved)
         alloc top := length(cc_break_stack) - 1
         alloc j := cc_placeholder("JUMP")
-        cc_break_stack[top] := cc_break_stack[top] + [j]
+        append(cc_break_stack[top], j)
         return false
     }
     if kind == "continue" {
@@ -2493,9 +2802,9 @@ proc compile_stmt(stmt) {
 # test starts at `start` and leaves through the JUMP_IF_FALSE at `jf`,
 # then close the loop and patch every `break` in it.
 proc cc_compile_loop_body(body, start, jf) {
-    cc_break_stack := cc_break_stack + [[]]
-    cc_loop_try_depth := cc_loop_try_depth + [cc_try_depth]
-    cc_loop_starts := cc_loop_starts + [start]
+    append(cc_break_stack, [])
+    append(cc_loop_try_depth, cc_try_depth)
+    append(cc_loop_starts, start)
     compile_block_node(body)
     cc_emit(["JUMP", start])
     alloc here := length(cc_code)
@@ -2531,15 +2840,15 @@ proc compile_function_body(params, body) {
     cc_break_stack := []
     cc_try_depth := 0
     cc_loop_try_depth := []
-    alloc new_scope := []
+    alloc new_scope := {}
     alloc i := 0
     alloc n := length(params)
     loop i < n {
-        new_scope := new_scope + [params[i]]
+        new_scope[params[i]] := true
         i := i + 1
     }
-    cc_local_scopes := cc_local_scopes + [new_scope]
-    cc_later_decls := cc_later_decls + [cc_collect_declared(body, [])]
+    append(cc_local_scopes, new_scope)
+    append(cc_later_decls, cc_collect_declared(body, {}))
     compile_block_node(body)
     cc_later_decls := cc_later_decls[0:length(cc_later_decls) - 1]
     # Implicit return for procs that fall off the end. PUSH_NONE ensures
@@ -2572,9 +2881,9 @@ proc cc_rebase(body, base) {
         alloc instr := body[i]
         alloc op := instr[0]
         if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" {
-            out := out + [[op, instr[1] + base]]
+            append(out, [op, instr[1] + base])
         } else {
-            out := out + [instr]
+            append(out, instr)
         }
         i := i + 1
     }
@@ -2597,26 +2906,41 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_pending_funcs := []
     cc_funcs := []
     cc_break_stack := []
-    # Copy the seed list so subsequent mutations of cc_local_scopes
-    # don't bleed back to the caller's `known_globals`.
-    cc_local_scopes := [known_globals[0:length(known_globals)]]
+    # Seed the top-level scope dict from `known_globals` without mutating
+    # the caller's list.
+    alloc top_scope := {}
+    alloc kg_i := 0
+    alloc kg_n := length(known_globals)
+    loop kg_i < kg_n {
+        top_scope[known_globals[kg_i]] := true
+        kg_i := kg_i + 1
+    }
+    cc_local_scopes := [top_scope]
     cc_module_counter := 0
     cc_current_prefix := ""
     cc_current_file := file
     cc_src_files := [file]
+    cc_src_file_idx_map := {}
+    cc_src_file_idx_map[file] := 0
     cc_current_file_idx := 0
     cc_current_line := 0
-    cc_loaded_modules := []
+    cc_loaded_modules := {}
     cc_loading := []
-    cc_proc_arity := []
+    cc_proc_arity := {}
     # Everything below is per-compilation state too. Leaving it set
     # leaked one compile into the next when the compiler is used as a
     # library (the REPL): `alloc x` in a second turn was rejected as
     # "already declared".
-    cc_top_level_declared := []
+    cc_top_level_declared := {}
     cc_nested_procs := []
     cc_later_decls := []
     cc_file_top_names := cc_collect_top_names(ast)
+    cc_static_imports := {}
+    if length(known_globals) == 0 and file != "<repl>" {
+        cc_safe_aliases := cc_find_safe_import_aliases(ast)
+    } else {
+        cc_safe_aliases := {}
+    }
     cc_try_depth := 0
     cc_loop_try_depth := []
     cc_loop_starts := []
@@ -2637,9 +2961,22 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     loop i < n {
         alloc f := pf[i]
         alloc addr := length(final_code)
-        cc_funcs := cc_funcs + [[f[0], f[1], addr, f[4]]]
-        final_code := final_code + cc_rebase(f[2], addr)
-        final_lines := final_lines + f[3]
+        append(cc_funcs, [f[0], f[1], addr, f[4]])
+        alloc fcode := f[2]
+        alloc flines := f[3]
+        alloc j := 0
+        alloc m := length(fcode)
+        loop j < m {
+            alloc instr := fcode[j]
+            alloc op := instr[0]
+            if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" {
+                append(final_code, [op, instr[1] + addr])
+            } else {
+                append(final_code, instr)
+            }
+            append(final_lines, flines[j])
+            j := j + 1
+        }
         i := i + 1
     }
     return [final_code, cc_funcs, cc_src_files, final_lines]
@@ -2647,105 +2984,151 @@ proc compile_program_node_seeded(ast, file, known_globals) {
 
 # === Bytecode writer =======================================================
 
+alloc CC_OP_SIMPLE := freeze({
+    ADD: OP_ADD,
+    SUB: OP_SUB,
+    MUL: OP_MUL,
+    DIV: OP_DIV,
+    FLOOR_DIV: OP_FLOOR_DIV,
+    MOD: OP_MOD,
+    EQ: OP_EQ,
+    NE: OP_NE,
+    LT: OP_LT,
+    LE: OP_LE,
+    GT: OP_GT,
+    GE: OP_GE,
+    BAND: OP_BAND,
+    BOR: OP_BOR,
+    BXOR: OP_BXOR,
+    SHL: OP_SHL,
+    SHR: OP_SHR,
+    AND: OP_AND,
+    OR: OP_OR,
+    NOT: OP_NOT,
+    NEG: OP_NEG,
+    INDEX: OP_INDEX,
+    SLICE: OP_SLICE,
+    POP: OP_POP,
+    PUSH_NONE: OP_PUSH_NONE,
+    RET: OP_RET,
+    EMIT: OP_EMIT,
+    HALT: OP_HALT,
+    STORE_INDEX: OP_STORE_INDEX,
+    ASSERT: OP_ASSERT,
+    POP_BLOCK: OP_POP_BLOCK
+})
+
+alloc CC_OP_STR := freeze({
+    PUSH_STR: OP_PUSH_STR,
+    LOAD: OP_LOAD,
+    STORE: OP_STORE,
+    STORE_LOCAL: OP_STORE_LOCAL,
+    CALL: OP_CALL,
+    TCALL: OP_TCALL,
+    ATTR: OP_ATTR,
+    STORE_ATTR: OP_STORE_ATTR,
+    MAKE_FUNC: OP_MAKE_FUNC
+})
+
+alloc CC_OP_U32 := freeze({
+    BUILD_LIST: OP_BUILD_LIST,
+    BUILD_DICT: OP_BUILD_DICT,
+    JUMP: OP_JUMP,
+    JUMP_IF_FALSE: OP_JUMP_IF_FALSE,
+    CALL_VALUE: OP_CALL_VALUE,
+    SETUP_EXCEPT: OP_SETUP_EXCEPT
+})
+
 # Encode one compiled instruction tuple ["KIND", payload] into the
 # global wb_buf via the mutation-style emit_* helpers.
 proc encode_instr(instr) {
     alloc op := instr[0]
     alloc arg := instr[1]
-    if op == "PUSH_INT"        { bytes_append(OP_PUSH_INT)        emit_i64(arg) return false }
-    if op == "PUSH_FLOAT"      {
-        # `arg` is already the IEEE-754 bit pattern as an i64.
-        bytes_append(OP_PUSH_FLOAT)
+    if has_key(CC_OP_SIMPLE, op) {
+        append(wb_buf, CC_OP_SIMPLE[op])
+        return false
+    }
+    if has_key(CC_OP_STR, op) {
+        append(wb_buf, CC_OP_STR[op])
+        emit_str(arg)
+        return false
+    }
+    if has_key(CC_OP_U32, op) {
+        append(wb_buf, CC_OP_U32[op])
+        emit_u32(arg)
+        return false
+    }
+    if op == "PUSH_INT" {
+        append(wb_buf, OP_PUSH_INT)
         emit_i64(arg)
         return false
     }
-    if op == "PUSH_STR"        { bytes_append(OP_PUSH_STR)        emit_str(arg) return false }
-    if op == "PUSH_BOOL" {
-        bytes_append(OP_PUSH_BOOL)
-        if arg == true { bytes_append(1) } else { bytes_append(0) }
+    if op == "PUSH_FLOAT" {
+        # `arg` is already the IEEE-754 bit pattern as an i64.
+        append(wb_buf, OP_PUSH_FLOAT)
+        emit_i64(arg)
         return false
     }
-    if op == "BUILD_LIST"      { bytes_append(OP_BUILD_LIST)      emit_u32(arg) return false }
-    if op == "BUILD_DICT"      { bytes_append(OP_BUILD_DICT)      emit_u32(arg) return false }
-    if op == "LOAD"            { bytes_append(OP_LOAD)            emit_str(arg) return false }
-    if op == "STORE"           { bytes_append(OP_STORE)           emit_str(arg) return false }
-    if op == "ADD"             { bytes_append(OP_ADD)             return false }
-    if op == "SUB"             { bytes_append(OP_SUB)             return false }
-    if op == "MUL"             { bytes_append(OP_MUL)             return false }
-    if op == "DIV"             { bytes_append(OP_DIV)             return false }
-    if op == "FLOOR_DIV"       { bytes_append(OP_FLOOR_DIV)       return false }
-    if op == "MOD"             { bytes_append(OP_MOD)             return false }
-    if op == "EQ"              { bytes_append(OP_EQ)              return false }
-    if op == "NE"              { bytes_append(OP_NE)              return false }
-    if op == "LT"              { bytes_append(OP_LT)              return false }
-    if op == "LE"              { bytes_append(OP_LE)              return false }
-    if op == "GT"              { bytes_append(OP_GT)              return false }
-    if op == "GE"              { bytes_append(OP_GE)              return false }
-    if op == "BAND"            { bytes_append(OP_BAND)            return false }
-    if op == "BOR"             { bytes_append(OP_BOR)             return false }
-    if op == "BXOR"            { bytes_append(OP_BXOR)            return false }
-    if op == "SHL"             { bytes_append(OP_SHL)             return false }
-    if op == "SHR"             { bytes_append(OP_SHR)             return false }
-    if op == "AND"             { bytes_append(OP_AND)             return false }
-    if op == "OR"              { bytes_append(OP_OR)              return false }
-    if op == "NOT"             { bytes_append(OP_NOT)             return false }
-    if op == "NEG"             { bytes_append(OP_NEG)             return false }
-    if op == "INDEX"           { bytes_append(OP_INDEX)           return false }
-    if op == "SLICE"           { bytes_append(OP_SLICE)           return false }
-    if op == "JUMP"            { bytes_append(OP_JUMP)            emit_u32(arg) return false }
-    if op == "JUMP_IF_FALSE"   { bytes_append(OP_JUMP_IF_FALSE)   emit_u32(arg) return false }
-    if op == "CALL"            { bytes_append(OP_CALL)            emit_str(arg) return false }
-    if op == "TCALL"           { bytes_append(OP_TCALL)           emit_str(arg) return false }
+    if op == "PUSH_BOOL" {
+        append(wb_buf, OP_PUSH_BOOL)
+        if arg == true { append(wb_buf, 1) } else { append(wb_buf, 0) }
+        return false
+    }
     if op == "BUILTIN" {
-        bytes_append(OP_BUILTIN)
+        append(wb_buf, OP_BUILTIN)
         emit_str(arg[0])
         emit_u32(arg[1])
         return false
     }
-    if op == "POP"             { bytes_append(OP_POP)             return false }
-    if op == "PUSH_NONE"       { bytes_append(OP_PUSH_NONE)       return false }
-    if op == "RET"             { bytes_append(OP_RET)             return false }
-    if op == "EMIT"            { bytes_append(OP_EMIT)            return false }
-    if op == "HALT"            { bytes_append(OP_HALT)            return false }
-    if op == "STORE_INDEX"     { bytes_append(OP_STORE_INDEX)     return false }
-    if op == "ATTR"            { bytes_append(OP_ATTR)            emit_str(arg) return false }
-    if op == "STORE_ATTR"      { bytes_append(OP_STORE_ATTR)      emit_str(arg) return false }
-    if op == "ASSERT"          { bytes_append(OP_ASSERT)          return false }
-    if op == "CALL_VALUE"      { bytes_append(OP_CALL_VALUE)      emit_u32(arg) return false }
-    if op == "SETUP_EXCEPT"    { bytes_append(OP_SETUP_EXCEPT)    emit_u32(arg) return false }
-    if op == "POP_BLOCK"       { bytes_append(OP_POP_BLOCK)       return false }
     if op == "RAISE" {
-        bytes_append(OP_RAISE)
-        bytes_append(arg)
+        append(wb_buf, OP_RAISE)
+        append(wb_buf, arg)
         return false
     }
-    if op == "MAKE_FUNC"       { bytes_append(OP_MAKE_FUNC)       emit_str(arg) return false }
-    if op == "STORE_LOCAL"     { bytes_append(OP_STORE_LOCAL)     emit_str(arg) return false }
     panic("unknown instruction: " + op)
 }
 
-# Sort the function table by name so the emitted bytes are deterministic
-# regardless of declaration order. Insertion sort — N is small (a few
-# hundred entries at most for realistic programs).
-proc sort_funcs(funcs) {
+# Stable deterministic O(F log F) merge sort of the function table by
+# function name f[0], so emitted bytes are deterministic regardless of
+# declaration order.
+proc sort_funcs_merge(a, b) {
     alloc out := []
     alloc i := 0
-    alloc n := length(funcs)
-    loop i < n {
-        alloc cur := funcs[i]
-        alloc j := length(out) - 1
-        loop j >= 0 and out[j][0] > cur[0] {
-            j := j - 1
+    alloc j := 0
+    alloc na := length(a)
+    alloc nb := length(b)
+    loop i < na and j < nb {
+        if a[i][0] <= b[j][0] {
+            append(out, a[i])
+            i := i + 1
+        } else {
+            append(out, b[j])
+            j := j + 1
         }
-        alloc head := out[0:j + 1]
-        alloc tail := out[j + 1:length(out)]
-        out := head + [cur] + tail
+    }
+    loop i < na {
+        append(out, a[i])
         i := i + 1
+    }
+    loop j < nb {
+        append(out, b[j])
+        j := j + 1
     }
     return out
 }
 
-# Build the full .omgb byte string. The v2 layout adds two sections:
+proc sort_funcs(funcs) {
+    alloc n := length(funcs)
+    if n <= 1 {
+        return funcs
+    }
+    alloc mid := n >> 1
+    alloc left := sort_funcs(funcs[0:mid])
+    alloc right := sort_funcs(funcs[mid:n])
+    return sort_funcs_merge(left, right)
+}
+
+# Build the full .omgb byte list. The v2 layout adds two sections:
 # a source-file table (right after the version) and a per-instruction
 # source map (right after the code blob). Both are what give runtime
 # errors their `File "foo.omg", line N, in <fn>` traceback context.
@@ -2756,10 +3139,10 @@ proc write_bytecode(code, funcs, src_files, src_lines) {
     # multiple times across a process lifetime (each `--compile`
     # invocation, REPL turns that AOT-build, etc).
     wb_reset()
-    bytes_append(ascii("O"))
-    bytes_append(ascii("M"))
-    bytes_append(ascii("G"))
-    bytes_append(ascii("B"))
+    append(wb_buf, ascii("O"))
+    append(wb_buf, ascii("M"))
+    append(wb_buf, ascii("G"))
+    append(wb_buf, ascii("B"))
     emit_u32(BC_VERSION)
     # Source-file table.
     emit_u32(length(src_files))
@@ -2807,10 +3190,9 @@ proc write_bytecode(code, funcs, src_files, src_lines) {
         emit_u32(src_lines[i][1])
         i := i + 1
     }
-    # Slice down to the live portion of wb_buf — the backing buffer
-    # is grown to a power of two via doubling and has stale zeros
-    # past wb_buf_top that the caller must not see.
-    return wb_buf[0:wb_buf_top]
+    alloc result := wb_buf
+    wb_buf := to_bytes([])
+    return result
 }
 
 # === Entry point ===========================================================
@@ -2829,6 +3211,8 @@ proc compile_file(in_path) {
     alloc abs_path := cc_absolute_normalised(in_path)
     alloc tokens := tokenize(src, abs_path)
     alloc ast := parse_program(abs_path, tokens)
+    cc_record_asts := false
+    cc_parsed_units := []
     alloc compiled := compile_program_node(ast, abs_path)
     return write_bytecode(compiled[0], compiled[1], compiled[2], compiled[3])
 }
@@ -2873,6 +3257,8 @@ proc compile_source(text, file_path) {
 proc compile_source_with_globals(text, file_path, known_globals) {
     alloc tokens := tokenize(text, file_path)
     alloc ast := parse_program(file_path, tokens)
+    cc_record_asts := false
+    cc_parsed_units := []
     alloc compiled := compile_program_node_seeded(ast, file_path, known_globals)
     # Pass the source-file table + per-instruction line map through to
     # the caller alongside the code/funcs so the OMG-native driver
@@ -2887,9 +3273,9 @@ proc cc_decode_floats(code) {
     loop i < n {
         alloc instr := code[i]
         if instr[0] == "PUSH_FLOAT" {
-            out := out + [["PUSH_FLOAT", bits_to_float(instr[1])]]
+            append(out, ["PUSH_FLOAT", bits_to_float(instr[1])])
         } else {
-            out := out + [instr]
+            append(out, instr)
         }
         i := i + 1
     }
@@ -2903,26 +3289,36 @@ proc compile_reset() {
     cc_code := []
     cc_lines := []
     cc_src_files := []
+    cc_src_file_idx_map := {}
     cc_current_file_idx := 0
     cc_current_line := 0
     cc_pending_funcs := []
     cc_funcs := []
     cc_break_stack := []
-    cc_local_scopes := [[]]
+    cc_local_scopes := [{}]
     cc_module_counter := 0
     cc_current_prefix := ""
     cc_current_file := ""
-    cc_loaded_modules := []
+    cc_loaded_modules := {}
     cc_loading := []
     cc_try_depth := 0
     cc_loop_try_depth := []
     cc_loop_starts := []
     cc_for_depth := 0
-    cc_top_level_declared := []
-    cc_proc_arity := []
+    cc_top_level_declared := {}
+    cc_proc_arity := {}
     cc_nested_procs := []
     cc_later_decls := []
-    cc_file_top_names := []
+    cc_file_top_names := {}
+    cc_safe_aliases := {}
+    cc_static_imports := {}
+    cc_record_asts := false
+    cc_parsed_units := []
+    chk_diags := []
+    chk_file := ""
+    chk_scopes := [{}]
+    chk_file_top_names := {}
+    chk_static_imports := {}
 }
 
 # Seed the outermost scope with names that exist in the VM's globals
@@ -2936,12 +3332,361 @@ proc compile_reset() {
 #
 # Mirror of `compile_source_with_globals` in rust/src/compiler.rs.
 proc cc_seed_globals(names) {
+    alloc scope := cc_local_scopes[0]
     alloc i := 0
     alloc n := length(names)
     loop i < n {
-        cc_local_scopes[0] := cc_local_scopes[0] + [names[i]]
+        scope[names[i]] := true
         i := i + 1
     }
+}
+
+# === Opt-in static checker (`omg --check`) =================================
+#
+# Walks the entry file and every imported module after normal compilation
+# succeeds, reporting static diagnostics for:
+#   1. Undefined identifier loads or assignments,
+#   2. Calls to undefined proc names,
+#   3. Calls to static module alias procs where the export does not exist
+#      or an exported proc is called with the wrong argument count.
+
+alloc chk_diags := []
+alloc chk_file := ""
+alloc chk_scopes := [{}]
+alloc chk_file_top_names := {}
+alloc chk_static_imports := {}
+
+proc chk_error(line, msg) {
+    append(chk_diags, "File \"" + chk_file + "\", line " + line + ": " + msg)
+}
+
+proc chk_in_function_scope(name) {
+    alloc n := length(chk_scopes)
+    if n <= 1 {
+        return false
+    }
+    alloc i := 1
+    loop i < n {
+        if has_key(chk_scopes[i], name) {
+            return true
+        }
+        i := i + 1
+    }
+    return false
+}
+
+proc chk_is_defined(name) {
+    alloc n := length(chk_scopes)
+    alloc i := 0
+    loop i < n {
+        if has_key(chk_scopes[i], name) {
+            return true
+        }
+        i := i + 1
+    }
+    if n > 1 and has_key(chk_file_top_names, name) {
+        return true
+    }
+    if cc_is_reserved(name) {
+        return true
+    }
+    return false
+}
+
+proc chk_declare(name) {
+    alloc top := chk_scopes[length(chk_scopes) - 1]
+    top[name] := true
+}
+
+proc chk_expr(node) {
+    alloc kind := node[0]
+    if kind == "num" or kind == "fnum" or kind == "str" or kind == "bool" {
+        return false
+    }
+    if kind == "id" {
+        alloc name := node[1]
+        if chk_is_defined(name) == false {
+            chk_error(node[2], "undefined identifier '" + name + "'")
+        }
+        return false
+    }
+    if kind == "list" {
+        alloc elems := node[1]
+        alloc i := 0
+        alloc n := length(elems)
+        loop i < n {
+            chk_expr(elems[i])
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "dict" {
+        alloc pairs := node[1]
+        alloc i := 0
+        alloc n := length(pairs)
+        loop i < n {
+            chk_expr(pairs[i][1])
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "index" {
+        chk_expr(node[1])
+        chk_expr(node[2])
+        return false
+    }
+    if kind == "slice" {
+        chk_expr(node[1])
+        chk_expr(node[2])
+        if node[3] != false {
+            chk_expr(node[3])
+        }
+        return false
+    }
+    if kind == "dot" {
+        alloc target := node[1]
+        alloc member := node[2]
+        alloc line := node[3]
+        if target[0] == "id" {
+            alloc alias := target[1]
+            if chk_is_defined(alias) == false {
+                chk_error(target[2], "undefined identifier '" + alias + "'")
+                return false
+            }
+            if has_key(chk_static_imports, alias) and chk_in_function_scope(alias) == false {
+                alloc info := chk_static_imports[alias]
+                if has_key(info[2], member) == false {
+                    chk_error(line, "module '" + alias + "' has no export '" + member + "'")
+                }
+            }
+            return false
+        }
+        chk_expr(target)
+        return false
+    }
+    if kind == "unary" {
+        chk_expr(node[2])
+        return false
+    }
+    if kind == "bin" {
+        chk_expr(node[2])
+        chk_expr(node[3])
+        return false
+    }
+    if kind == "call" {
+        alloc callee := node[1]
+        alloc args := node[2]
+        alloc line := node[3]
+        alloc i := 0
+        alloc n := length(args)
+        loop i < n {
+            chk_expr(args[i])
+            i := i + 1
+        }
+        if callee[0] == "id" {
+            alloc cname := callee[1]
+            if cc_is_builtin(cname) or cc_raise_kind(cname) != -1 or chk_is_defined(cname) {
+                return false
+            }
+            chk_error(line, "undefined function '" + cname + "'")
+            return false
+        }
+        if callee[0] == "dot" and callee[1][0] == "id" {
+            alloc alias := callee[1][1]
+            alloc member := callee[2]
+            if chk_is_defined(alias) == false {
+                chk_error(callee[1][2], "undefined identifier '" + alias + "'")
+                return false
+            }
+            if has_key(chk_static_imports, alias) and chk_in_function_scope(alias) == false {
+                alloc info := chk_static_imports[alias]
+                if has_key(info[2], member) == false {
+                    chk_error(line, "module '" + alias + "' has no export '" + member + "'")
+                    return false
+                }
+                if has_key(info[1], member) {
+                    alloc expected := cc_lookup_proc_arity(info[0] + member)
+                    if expected != -1 and n != expected {
+                        alloc plural := "s"
+                        if expected == 1 { plural := "" }
+                        chk_error(line, "'" + alias + "." + member + "' expects " + expected + " argument" + plural + ", got " + n)
+                    }
+                }
+            }
+            return false
+        }
+        chk_expr(callee)
+        return false
+    }
+    return false
+}
+
+proc chk_block(block) {
+    if block[0] == "block" {
+        alloc stmts := block[1]
+        alloc i := 0
+        alloc n := length(stmts)
+        loop i < n {
+            chk_stmt(stmts[i])
+            i := i + 1
+        }
+        return false
+    }
+    chk_stmt(block)
+    return false
+}
+
+proc chk_stmt(stmt) {
+    alloc kind := stmt[0]
+    if kind == "decl" {
+        chk_expr(stmt[2])
+        chk_declare(stmt[1])
+        return false
+    }
+    if kind == "assign" {
+        chk_expr(stmt[2])
+        if chk_is_defined(stmt[1]) == false {
+            chk_error(stmt[3], "undefined identifier '" + stmt[1] + "'")
+        }
+        return false
+    }
+    if kind == "attr_assign" {
+        chk_expr(stmt[1])
+        chk_expr(stmt[3])
+        return false
+    }
+    if kind == "index_assign" {
+        chk_expr(stmt[1])
+        chk_expr(stmt[2])
+        chk_expr(stmt[3])
+        return false
+    }
+    if kind == "emit" or kind == "facts" or kind == "expr_stmt" or kind == "return" {
+        chk_expr(stmt[1])
+        return false
+    }
+    if kind == "import" {
+        chk_declare(stmt[2])
+        return false
+    }
+    if kind == "if" {
+        chk_expr(stmt[1])
+        chk_block(stmt[2])
+        if stmt[3] != false {
+            chk_block(stmt[3])
+        }
+        return false
+    }
+    if kind == "loop" {
+        chk_expr(stmt[1])
+        chk_block(stmt[2])
+        return false
+    }
+    if kind == "for" {
+        chk_expr(stmt[2])
+        chk_declare(stmt[1])
+        chk_block(stmt[3])
+        return false
+    }
+    if kind == "try" {
+        chk_block(stmt[1])
+        if stmt[2] != false {
+            chk_declare(stmt[2])
+        }
+        chk_block(stmt[3])
+        return false
+    }
+    if kind == "func" {
+        alloc name := stmt[1]
+        alloc params := stmt[2]
+        alloc body := stmt[3]
+        chk_declare(name)
+        alloc fn_scope := {}
+        alloc i := 0
+        alloc n := length(params)
+        loop i < n {
+            fn_scope[params[i]] := true
+            i := i + 1
+        }
+        append(chk_scopes, fn_scope)
+        chk_block(body)
+        chk_scopes := chk_scopes[0:length(chk_scopes) - 1]
+        return false
+    }
+    if kind == "block" {
+        chk_block(stmt)
+        return false
+    }
+    return false
+}
+
+proc chk_unit(file_path, ast) {
+    chk_file := file_path
+    chk_file_top_names := cc_collect_top_names(ast)
+    alloc top_scope := {}
+    alloc safe_aliases := cc_find_safe_import_aliases(ast)
+    chk_static_imports := {}
+    alloc base_dir := path_dirname(file_path)
+    alloc i := 0
+    alloc n := length(ast)
+    loop i < n {
+        alloc s := ast[i]
+        if s[0] == "func" {
+            top_scope[s[1]] := true
+        }
+        if s[0] == "import" {
+            alloc alias := s[2]
+            if has_key(safe_aliases, alias) {
+                alloc resolved := path_join(base_dir, s[1])
+                if has_key(cc_loaded_modules, resolved) {
+                    alloc mod_entry := cc_loaded_modules[resolved]
+                    chk_static_imports[alias] := [mod_entry[0], mod_entry[2], mod_entry[3]]
+                }
+            }
+        }
+        i := i + 1
+    }
+    chk_scopes := [top_scope]
+    i := 0
+    loop i < n {
+        chk_stmt(ast[i])
+        i := i + 1
+    }
+}
+
+# Run full compilation checks plus static name/arity verification across
+# `in_path` and all of its imported modules. Returns a list of formatted
+# diagnostic strings (empty when clean).
+proc check_file(in_path) {
+    alloc src := read_file(in_path)
+    if src == false {
+        panic("ModuleImportError: cannot read '" + in_path + "'")
+    }
+    alloc abs_path := cc_absolute_normalised(in_path)
+    alloc tokens := tokenize(src, abs_path)
+    alloc ast := parse_program(abs_path, tokens)
+    compile_reset()
+    cc_record_asts := true
+    cc_parsed_units := []
+    compile_program_node(ast, abs_path)
+    cc_record_asts := false
+    chk_diags := []
+    chk_unit(abs_path, ast)
+    alloc i := 0
+    alloc n := length(cc_parsed_units)
+    loop i < n {
+        alloc u := cc_parsed_units[i]
+        chk_unit(u[0], u[1])
+        i := i + 1
+    }
+    cc_parsed_units := []
+    alloc out := chk_diags
+    chk_diags := []
+    chk_file := ""
+    chk_scopes := [{}]
+    chk_file_top_names := {}
+    chk_static_imports := {}
+    return out
 }
 
 # Small helper for the gate below. Avoids needing to expose cc_ends_with
