@@ -1933,6 +1933,231 @@ static Value omg_dict_keys(Value v) {
     return out;
 }
 
+/* === Collection & string mutation/search builtins ======================= */
+
+/* list_pop(xs) — remove and return the last item of a list or byte list. */
+static Value omg_builtin_list_pop1(Value xs) {
+    if (xs.tag == OMG_LIST) {
+        OmgList *l = xs.v.l;
+        if (l->len == 0) {
+            omg_panic("IndexError", "list_pop() from empty list");
+        }
+        Value item = l->items[l->len - 1];
+        l->len--;
+        return item;
+    }
+    if (xs.tag == OMG_BYTES) {
+        OmgBytes *b = xs.v.y;
+        if (b->len == 0) {
+            omg_panic("IndexError", "list_pop() from empty list");
+        }
+        unsigned char byte = b->data[b->len - 1];
+        b->len--;
+        return omg_int((int64_t)byte);
+    }
+    omg_panic("TypeError", "list_pop() expects a list");
+    return omg_none(); /* unreachable */
+}
+
+/* list_pop(xs, idx) — remove and return item at `idx` (negative from end). */
+static Value omg_builtin_list_pop2(Value xs, Value idx) {
+    if (xs.tag != OMG_LIST && xs.tag != OMG_BYTES) {
+        omg_panic("TypeError", "list_pop() expects (list[, int])");
+    }
+    if (idx.tag != OMG_INT) {
+        omg_panic("TypeError", "list_pop() index must be an int");
+    }
+    if (xs.tag == OMG_LIST) {
+        OmgList *l = xs.v.l;
+        int64_t real = idx.v.i < 0 ? idx.v.i + (int64_t)l->len : idx.v.i;
+        if (real < 0 || real >= (int64_t)l->len) {
+            omg_panicf("IndexError", "list_pop() index %lld out of range for length %d",
+                       (long long)idx.v.i, l->len);
+        }
+        int pos = (int)real;
+        Value item = l->items[pos];
+        if (pos < l->len - 1) {
+            memmove(&l->items[pos], &l->items[pos + 1],
+                    (size_t)(l->len - 1 - pos) * sizeof(Value));
+        }
+        l->len--;
+        return item;
+    }
+    OmgBytes *b = xs.v.y;
+    int64_t real = idx.v.i < 0 ? idx.v.i + (int64_t)b->len : idx.v.i;
+    if (real < 0 || real >= (int64_t)b->len) {
+        omg_panicf("IndexError", "list_pop() index %lld out of range for length %d",
+                   (long long)idx.v.i, b->len);
+    }
+    int pos = (int)real;
+    unsigned char byte = b->data[pos];
+    if (pos < b->len - 1) {
+        memmove(&b->data[pos], &b->data[pos + 1], (size_t)(b->len - 1 - pos));
+    }
+    b->len--;
+    return omg_int((int64_t)byte);
+}
+
+/* list_truncate(xs, n) — shrink list or byte list to at most `n` items. */
+static Value omg_builtin_list_truncate(Value xs, Value n) {
+    if (xs.tag != OMG_LIST && xs.tag != OMG_BYTES) {
+        omg_panic("TypeError", "list_truncate() expects (list, int)");
+    }
+    if (n.tag != OMG_INT) {
+        omg_panic("TypeError", "list_truncate() expects (list, int)");
+    }
+    if (n.v.i < 0) {
+        omg_panicf("ValueError", "list_truncate() length must be non-negative, got %lld",
+                   (long long)n.v.i);
+    }
+    if (xs.tag == OMG_LIST) {
+        OmgList *l = xs.v.l;
+        if (n.v.i < (int64_t)l->len) {
+            int new_len = (int)n.v.i;
+            int old_len = l->len;
+            l->len = new_len;
+            for (int i = new_len; i < old_len; i++) {
+                omg_dec(l->items[i]);
+            }
+        }
+    } else {
+        OmgBytes *b = xs.v.y;
+        if (n.v.i < (int64_t)b->len) {
+            b->len = (int)n.v.i;
+        }
+    }
+    return omg_none();
+}
+
+/* dict_delete(d, k) — remove key `k` from `d`, preserving order; returns
+ * true if the key existed, false otherwise. Rejects frozen dicts first. */
+static Value omg_builtin_dict_delete(Value d, Value k) {
+    if (d.tag != OMG_DICT) {
+        omg_panic("TypeError", "dict_delete() expects (dict, key)");
+    }
+    OmgDict *dict = d.v.d;
+    if (dict->frozen) {
+        omg_panic("FrozenWriteError", "Cannot delete from a frozen dict");
+    }
+    char kbuf[64];
+    size_t klen = 0;
+    const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
+    int idx = omg_dict_find_n(dict, ks, klen);
+    if (k.tag == OMG_LIST || k.tag == OMG_BYTES || k.tag == OMG_DICT) {
+        free((void *)ks);
+    }
+    if (idx < 0) {
+        return omg_bool(0);
+    }
+    free(dict->keys[idx]);
+    Value old_val = dict->vals[idx];
+    int tail = dict->len - 1 - idx;
+    if (tail > 0) {
+        memmove(&dict->keys[idx], &dict->keys[idx + 1], (size_t)tail * sizeof(char *));
+        memmove(&dict->key_lens[idx], &dict->key_lens[idx + 1], (size_t)tail * sizeof(size_t));
+        memmove(&dict->hashes[idx], &dict->hashes[idx + 1], (size_t)tail * sizeof(uint32_t));
+        memmove(&dict->vals[idx], &dict->vals[idx + 1], (size_t)tail * sizeof(Value));
+    }
+    dict->len--;
+    omg_dec(old_val);
+    return omg_bool(1);
+}
+
+/* str_find(s, sub[, start]) — first code-point index of `sub` in `s` at
+ * or after `start` (negative from end, clamped to 0), or -1 if not found. */
+static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
+    if (s.tag != OMG_STR || sub.tag != OMG_STR || start_v.tag != OMG_INT) {
+        omg_panic("TypeError", "str_find() expects (str, str[, int])");
+    }
+    OmgStr *hay = s.v.s;
+    OmgStr *needle = sub.v.s;
+    int64_t n = (int64_t)omg_str_char_count(hay);
+    int64_t start = start_v.v.i;
+    if (start < 0) start += n;
+    if (start < 0) start = 0;
+    if (start > n) return omg_int(-1);
+    size_t sub_len = needle->len;
+    if (sub_len == 0) return omg_int(start);
+    if (start == n) return omg_int(-1);
+    size_t slen = hay->len;
+    size_t start_byte = (size_t)omg_str_byte_offset(hay, start);
+    if (sub_len > slen - start_byte) return omg_int(-1);
+    const char *sdata = hay->data;
+    const char *subdata = needle->data;
+    char first = subdata[0];
+    size_t limit = slen - sub_len;
+    if ((size_t)n == slen) {
+        for (size_t pos = start_byte; pos <= limit; pos++) {
+            if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)) {
+                return omg_int((int64_t)pos);
+            }
+        }
+        return omg_int(-1);
+    }
+    size_t pos = start_byte;
+    int64_t cp = start;
+    while (pos <= limit) {
+        if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)) {
+            return omg_int(cp);
+        }
+        pos += omg_utf8_advance(sdata + pos, slen - pos);
+        cp++;
+    }
+    return omg_int(-1);
+}
+
+static Value omg_builtin_str_find2(Value s, Value sub) {
+    return omg_builtin_str_find3(s, sub, omg_int(0));
+}
+
+/* list_join(parts, sep) — join a list of strings with `sep` in O(total). */
+static Value omg_builtin_list_join(Value parts, Value sep) {
+    if (parts.tag != OMG_LIST || sep.tag != OMG_STR) {
+        omg_panic("TypeError", "list_join() expects (list, str)");
+    }
+    OmgList *l = parts.v.l;
+    if (l->len == 0) {
+        return omg_str_n_chars("", 0, 0);
+    }
+    OmgStr *sep_s = sep.v.s;
+    size_t sep_len = sep_s->len;
+    size_t total_bytes = 0;
+    for (int i = 0; i < l->len; i++) {
+        if (l->items[i].tag != OMG_STR) {
+            omg_panic("TypeError", "list_join() expects a list of strings");
+        }
+        if (__builtin_add_overflow(total_bytes, l->items[i].v.s->len, &total_bytes)) {
+            omg_panic("ValueError", "list_join() result too large");
+        }
+    }
+    if (l->len > 1) {
+        size_t gaps = (size_t)(l->len - 1);
+        size_t sep_bytes = 0;
+        if (__builtin_mul_overflow(gaps, sep_len, &sep_bytes) ||
+            __builtin_add_overflow(total_bytes, sep_bytes, &total_bytes)) {
+            omg_panic("ValueError", "list_join() result too large");
+        }
+    }
+    if (total_bytes > SIZE_MAX - sizeof(OmgStr) - 1) {
+        omg_panic("ValueError", "list_join() result too large");
+    }
+    char *buf;
+    OmgStr *out = omg_str_alloc_raw(total_bytes, OMG_STR_CHARS_UNSET, &buf);
+    size_t off = 0;
+    for (int i = 0; i < l->len; i++) {
+        if (i > 0 && sep_len > 0) {
+            memcpy(buf + off, sep_s->data, sep_len);
+            off += sep_len;
+        }
+        OmgStr *p = l->items[i].v.s;
+        if (p->len > 0) {
+            memcpy(buf + off, p->data, p->len);
+            off += p->len;
+        }
+    }
+    return omg_str_from_obj(out);
+}
+
 /* === Print compound values ============================================== */
 
 /* Containers on the path from the value being printed down to the one
@@ -4424,6 +4649,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "ascii") == 0)           return omg_ascii(a[0]);
         if (strcmp(n, "freeze") == 0)          return omg_dict_freeze(a[0]);
         if (strcmp(n, "dict_keys") == 0)       return omg_dict_keys(a[0]);
+        if (strcmp(n, "list_pop") == 0)        return omg_builtin_list_pop1(a[0]);
         if (strcmp(n, "int") == 0)             return omg_builtin_int(a[0]);
         if (strcmp(n, "float") == 0)           return omg_builtin_float(a[0]);
         if (strcmp(n, "floor") == 0)           return omg_builtin_floor(a[0]);
@@ -4494,6 +4720,11 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "list_repeat") == 0) return omg_list_repeat(a[0], a[1]);
         if (strcmp(n, "bytes_repeat") == 0) return omg_builtin_bytes_repeat(a[0], a[1]);
         if (strcmp(n, "append") == 0)     return omg_builtin_append(a[0], a[1]);
+        if (strcmp(n, "list_pop") == 0)   return omg_builtin_list_pop2(a[0], a[1]);
+        if (strcmp(n, "list_truncate") == 0) return omg_builtin_list_truncate(a[0], a[1]);
+        if (strcmp(n, "dict_delete") == 0) return omg_builtin_dict_delete(a[0], a[1]);
+        if (strcmp(n, "str_find") == 0)   return omg_builtin_str_find2(a[0], a[1]);
+        if (strcmp(n, "list_join") == 0)  return omg_builtin_list_join(a[0], a[1]);
         if (strcmp(n, "chmod") == 0)      return omg_builtin_chmod(a[0], a[1]);
         if (strcmp(n, "file_open") == 0)  return omg_builtin_file_open(a[0], a[1]);
         if (strcmp(n, "file_write") == 0) return omg_builtin_file_write(a[0], a[1]);
@@ -4519,6 +4750,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_open") == 0) return omg_builtin_window_open(a[0], a[1], a[2]);
         if (strcmp(n, "window_draw") == 0) return omg_builtin_window_draw(a[0], a[1], a[2]);
         if (strcmp(n, "audio_write") == 0) return omg_builtin_audio_write(a[0], a[1], a[2]);
+        if (strcmp(n, "str_find") == 0)    return omg_builtin_str_find3(a[0], a[1], a[2]);
     }
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);

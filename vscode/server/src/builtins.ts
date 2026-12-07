@@ -114,6 +114,24 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['string_bytes', 'chr']
     }),
     b({
+        name: 'str_find',
+        category: 'Strings and collections',
+        signatures: ['str_find(s, sub)', 'str_find(s, sub, start)'],
+        params: [
+            { name: 's', doc: 'The string to search in.' },
+            { name: 'sub', doc: 'The substring to look for.' },
+            { name: 'start', doc: 'Character index to start searching from. Negative values count from the end.' }
+        ],
+        minArgs: 2, maxArgs: 3,
+        summary: 'First character index where `sub` appears in `s`, or `-1` if not found.',
+        details: 'Indexes are counted in Unicode characters (code points), matching `length` and indexing. An empty `sub` matches at `start` (clamped to `0` when negative) as long as `start <= length(s)`.',
+        returns: 'An int character index, or `-1`.',
+        returnType: 'int',
+        raises: ['TypeError: `s` or `sub` is not a string, or `start` is not an int.'],
+        example: 'emit str_find("banana", "an")      # → 1\nemit str_find("banana", "an", 2)   # → 3\nemit str_find("banana", "xy")      # → -1',
+        see: ['length', 'list_join']
+    }),
+    b({
         name: 'hex',
         category: 'Strings and collections',
         signatures: ['hex(n)'],
@@ -345,6 +363,63 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['list_repeat', 'bytes_repeat']
     }),
     b({
+        name: 'list_pop',
+        category: 'Strings and collections',
+        signatures: ['list_pop(xs)', 'list_pop(xs, index)'],
+        params: [
+            { name: 'xs', doc: 'The list or byte list to remove an item from.' },
+            { name: 'index', doc: 'Position of the item to remove; defaults to the last item. Negative values count from the end.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'Removes and returns an item from a list or byte list, in place.',
+        details: 'With one argument, pops the last item in O(1). With an index, removes that slot and shifts later items down.',
+        returns: 'The removed item (an int for a byte list).',
+        returnType: 'any',
+        raises: [
+            'IndexError: the list is empty, or `index` is out of range.',
+            'TypeError: `xs` is not a list or byte list, or `index` is not an int.'
+        ],
+        example: 'alloc xs := [10, 20, 30]\nemit list_pop(xs)             # → 30\nemit list_pop(xs, 0)          # → 10\nemit xs                       # → [20]',
+        see: ['append', 'list_truncate']
+    }),
+    b({
+        name: 'list_truncate',
+        category: 'Strings and collections',
+        signatures: ['list_truncate(xs, n)'],
+        params: [
+            { name: 'xs', doc: 'The list or byte list to shorten.' },
+            { name: 'n', doc: 'The new length. Zero or more.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Shortens a list or byte list in place to at most `n` items.',
+        details: 'If `n` is greater than or equal to `length(xs)`, the list is left unchanged.',
+        returns: 'Nothing.',
+        returnType: 'none',
+        raises: [
+            'ValueError: `n` is negative.',
+            'TypeError: `xs` is not a list or byte list, or `n` is not an int.'
+        ],
+        example: 'alloc xs := [1, 2, 3, 4]\nlist_truncate(xs, 2)\nemit xs                       # → [1, 2]',
+        see: ['list_pop', 'append']
+    }),
+    b({
+        name: 'list_join',
+        category: 'Strings and collections',
+        signatures: ['list_join(parts, sep)'],
+        params: [
+            { name: 'parts', doc: 'A list of strings to join.' },
+            { name: 'sep', doc: 'The separator string placed between items.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Joins a list of strings into one string with `sep` between items.',
+        details: 'Computes the total length up front so joining many pieces runs in linear time instead of copying on every `+`. Byte lists are not accepted.',
+        returns: 'A string.',
+        returnType: 'string',
+        raises: ['TypeError: `parts` is not a plain list of strings, or `sep` is not a string.'],
+        example: 'emit list_join(["a", "b", "c"], ", ")    # → a, b, c\nemit list_join(["x", "y"], "")           # → xy',
+        see: ['str_find', 'append']
+    }),
+    b({
         name: 'list_repeat',
         category: 'Strings and collections',
         signatures: ['list_repeat(item, count)'],
@@ -451,6 +526,26 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'bool',
         example: 'alloc d := {a: 1}\nemit has_key(d, "a")          # → true\nemit has_key(d, "b")          # → false',
         see: ['dict_keys']
+    }),
+    b({
+        name: 'dict_delete',
+        category: 'Strings and collections',
+        signatures: ['dict_delete(d, k)'],
+        params: [
+            { name: 'd', doc: 'The dict to remove an entry from.' },
+            { name: 'k', doc: 'The key to remove. Turned into a string, like every dict key.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Removes a key from a dict in place, preserving the order of the rest.',
+        details: 'Returns `true` if the key was present and removed, or `false` if it was not in the dict.',
+        returns: 'A bool.',
+        returnType: 'bool',
+        raises: [
+            'TypeError: `d` is not a dict.',
+            'FrozenWriteError: `d` is a frozen dict.'
+        ],
+        example: 'alloc d := {a: 1, b: 2}\nemit dict_delete(d, "a")      # → true\nemit dict_delete(d, "z")      # → false\nemit dict_keys(d)             # → [b]',
+        see: ['dict_keys', 'has_key', 'freeze']
     }),
     b({
         name: 'freeze',
