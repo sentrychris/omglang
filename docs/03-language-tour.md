@@ -316,7 +316,7 @@ present or `false` if absent (`FrozenWriteError` on a frozen dict).
 
 ```omg
 try {
-    alloc result := 10 / 0
+    alloc result := 10 // 0
 } except err {
     emit "caught: " + err   # caught: ZeroDivisionError: integer division or modulo by zero
 }
@@ -469,11 +469,10 @@ emit "count: " + length(args)
 `args[0]` is your "argv[0]"; user-supplied args start at `args[1]`. What
 exactly `args[0]` is depends on how you invoke the program:
 
-| Invocation                              | `args[0]` is             |
-| --------------------------------------- | ------------------------ |
-| `rust/target/release/omg foo.omg a b`| `foo.omg` (user-typed)   |
-| `bin/omg foo.omg a b`      | a `/tmp/.../a.omgb` tempfile |
-| `./foo a b` (after `omg --build`)       | `./foo` (the binary)     |
+| Invocation                              | `args[0]` is                  |
+| --------------------------------------- | ----------------------------- |
+| `bin/omg foo.omg a b`                   | absolute path of `foo.omg`    |
+| `./foo a b` (after `omg --build`)       | `./foo` (the binary)          |
 
 Most programs only care that `args[1..]` are their user-supplied arguments;
 `args[0]` is mainly useful in usage messages.

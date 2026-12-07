@@ -10,7 +10,7 @@ VM, the back ends and the runtimes are put together.
 | If you want to...                                  | Read                          |
 | -------------------------------------------------- | ----------------------------- |
 | ...write and run your first program in 5 minutes   | [01-quickstart.md](01-quickstart.md) |
-| ...know what each part is for, on one page         | [../toolchain.md](toolchain.md) |
+| ...know what each part is for, on one page         | [toolchain.md](toolchain.md) |
 | ...understand how the pieces fit together          | [02-architecture.md](02-architecture.md) |
 | ...learn the language itself                       | [03-language-tour.md](03-language-tour.md) |
 | ...see what happens between `.omg` and `./foo`     | [04-pipeline.md](04-pipeline.md) |
@@ -27,6 +27,7 @@ VM, the back ends and the runtimes are put together.
 
 ```sh
 # Linux and Windows (x86-64): nothing to install, nothing to build
+bin/omg --check foo.omg      # static-check names and module calls (no run)
 bin/omg foo.omg              # compile and run
 bin/omg --build foo.omg foo  # a small native executable (from about 23 KB)
 ./foo
@@ -46,14 +47,14 @@ One program for each system, and the runtime files it reads:
 
 | File        | Role                                                        |
 | ----------- | ----------------------------------------------------------- |
-| `omg`, `omg.exe` | The whole toolchain, for Linux and for Windows: run / REPL / `--compile` / `--build` / `--emit-c` / `--emit-js` / `--disasm` |
+| `omg`, `omg.exe` | The whole toolchain, for Linux and for Windows: run / REPL / `--check` / `--compile` / `--build` / `--emit-c` / `--emit-js` / `--disasm` |
 | `x64/*.omg` | The runtime for machine code, as OMG source (compiled into every executable `--build` writes) |
 | `omg_rt.h`  | C runtime header (pasted into every `.c` that `omg` generates) |
 | `omg_rt.js` | JS runtime (pasted into every `.js` that `omg` generates)   |
 
 `omg` is a native executable built from OMG source by itself. It
 imports the compiler, the VM and the three back ends directly, so
-compile, run, REPL, `omg foo.omgb` (running precompiled bytecode) and
+check, compile, run, REPL, `omg foo.omgb` (running precompiled bytecode) and
 `--build` all happen in-process. No other program is started, unless
 you ask for `--target c`, which runs `cc`.
 

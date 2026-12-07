@@ -56,13 +56,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 - The web explorer shows compile errors as
   `RuntimeError: SyntaxError: ...` (a doubled prefix).
-- `tools/test-all.omg` keeps its samples in `/tmp`, so `tests/tools.sh`
-  skips it on Windows.
-- `README.md` says `read_file` returns `false` on error; it raises
-  ModuleImportError for a missing file and returns an empty string for
-  a directory.
-- `tools/README.md` lists `tools/unix/wc.omg` and an `edit` tool; there
-  is no `wc.omg`, and the editor is `tools/nano.omg`.
 
 ## Behaviour that is intended
 

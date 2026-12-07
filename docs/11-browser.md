@@ -594,10 +594,6 @@ is under [What has been run](#what-has-been-run).
   units, and dates are in UTC. A proxy of a function traps calls and
   `new` only. `eval` runs its text at the top level and does not see
   the variables of the function that calls it.
-- **Built through C** (`--target c`, and macOS, where that is how
-  `omg --build` works): a string of a script cannot hold the character
-  with code 0, because a string of the C runtime cannot
-  ([06-runtime.md](06-runtime.md#what-about-strings)).
 - **For scripts in a page**: no canvas, WebSocket, workers, service
   workers or IndexedDB. A `MutationObserver` is never told anything,
   and custom elements are noted but not made. Scripts run when the

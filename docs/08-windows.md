@@ -2,15 +2,15 @@
 
 The native `omg` runs on Windows as an ordinary program, `omg.exe`. It
 is the same toolchain as on Linux (the same OMG source, built by its
-own x86-64 back end), with every command: run, REPL, `--compile`,
-`--build`, `--emit-c`, `--emit-js`, `--disasm`. No WSL, no Cygwin, no
-C compiler, no Rust.
+own x86-64 back end), with every command: run, REPL, `--check`,
+`--compile`, `--build`, `--emit-c`, `--emit-js`, `--disasm`. No WSL, no
+Cygwin, no C compiler, no Rust.
 
 ## What you need
 
 | To do this                                  | You need |
 | ------------------------------------------- | -------- |
-| Run programs, use the REPL, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing: `bin\omg.exe` is checked in |
+| Run programs, use the REPL, `--check`, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing: `bin\omg.exe` is checked in |
 | `--build` (make an `.exe` out of a program) | nothing: `omg.exe` writes the executable itself |
 | Rebuild `omg.exe` itself                    | nothing |
 | `--build --target c` (go through C instead) | a C compiler: GCC or Clang from MinGW-w64, on `PATH` |
@@ -38,9 +38,10 @@ is not supported: the C runtime uses GNU C (`__builtin_frame_address`,
 git clone https://github.com/sentrychris/omglang
 cd omglang
 
-bin\omg.exe examples\prime_sieve.omg      # run
-bin\omg.exe                               # REPL
-bin\omg.exe --build hello.omg             # writes hello.exe
+bin\omg.exe --check examples\prime_sieve.omg  # static-check (no run)
+bin\omg.exe examples\prime_sieve.omg          # run
+bin\omg.exe                                   # REPL
+bin\omg.exe --build hello.omg                 # writes hello.exe
 .\hello.exe
 bin\omg.exe --build hello.omg hello --target linux-x64   # a Linux program, from Windows
 bin\omg.exe --emit-js hello.omg hello.js  # then: node hello.js
@@ -153,12 +154,13 @@ and the program run on a 64 MiB thread.
 ## Testing
 
 CI runs two jobs on `windows-latest` on every push. One runs the whole
-of `tests/run.sh` against `omg.exe` under Git Bash: it first checks
-that the checked-in `omg.exe` runs and builds a program, then rebuilds
-it from its own source with `build.sh` and again with `build.ps1`. The
-other takes every compiler off `PATH` and runs `tests/standalone.sh`:
-the self-rebuild, byte for byte, and the conformance corpus,
-interpreted and built.
+of `tests/run.sh` against `omg.exe` under Git Bash — including
+`tools/test-all.omg` (both interpreted and built, using a cross-platform
+scratch directory): it first checks that the checked-in `omg.exe` runs
+and builds a program, then rebuilds it from its own source with
+`build.sh` and again with `build.ps1`. The other takes every compiler
+off `PATH` and runs `tests/standalone.sh`: the self-rebuild, byte for
+byte, and the conformance corpus, interpreted and built.
 
 To run the suite yourself, use Git Bash:
 

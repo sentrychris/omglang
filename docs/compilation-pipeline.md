@@ -24,7 +24,9 @@ three are inside `bin/omg` as machine code:
 
 The driver imports the other two as modules (`import "compiler.omg" as
 cc`, `import "vm.omg" as vm`). When `omg` was built, all of them were
-compiled together into one executable.
+compiled together into one executable, and unconditional top-level module
+calls (`cc.compile_source(...)`, `vm.run()`) lower directly to `CALL`/`TCALL`
+with no dict-lookup overhead.
 
 ## Run time: `omg foo.omg`
 
@@ -100,6 +102,7 @@ the driver prints it and exits with 1.
 | ------- | ------------ |
 | `omg <script.omg>`             | Compile in memory, run on the VM. |
 | `omg <script.omgb>`            | Decode, run on the VM. |
+| `omg --check <file.omg>`       | Static-check undefined names and static-module exports/arities without running. |
 | `omg --compile <in> <out>`     | Compile, write the bytecode to a file. |
 | `omg --disasm <file>`          | Compile if needed, print the instructions. |
 | `omg --build <in> [<out>]`     | Compile, then hand the bytecode to a back end, which writes an executable. The VM is not involved. |
@@ -108,15 +111,17 @@ the driver prints it and exits with 1.
 
 ## How fast is it?
 
-`omg` is the compiler and the VM as machine code, so starting it and
-compiling a small program takes a couple of milliseconds:
+`omg` is the compiler and the VM as machine code, and the compiler uses a
+byte-list bytecode writer, dict-backed tables, and `O(F log F)` merge sort
+(~11× faster than the earlier quadratic writer), so compiling even large
+programs takes a fraction of a second:
 
 | What | Time |
 | ---- | ---- |
 | `omg examples/hello_world.omg` (compile and run) | ~2 ms |
-| Compile `tools/test-all.omg` and the 14 tools it imports | ~0.15 s |
-| Compile `src/compiler.omg` (3000 lines) | ~0.1 s |
-| Compile `src/omg.omg` and everything it imports (the toolchain) | ~0.9 s |
+| Compile `tools/test-all.omg` and the 14 tools it imports | ~40 ms |
+| Compile `src/compiler.omg` (~4,600 lines) | ~60 ms |
+| Compile `src/omg.omg` and everything it imports (the toolchain) | ~0.1 s |
 
 Running a program on the VM is slower than running it built, by a
 factor that depends on the program; tight integer loops show the
@@ -142,7 +147,7 @@ cmp /tmp/a.omgb /tmp/b.omgb && echo byte-identical
 Now the VM is interpreting the driver and the compiler (about thirty
 seconds instead of a tenth of one), and the two outputs must be the
 same file. One compiler, executed two different ways, by a back end
-and by the VM, has to reach the same answer for a 3000-line input.
+and by the VM, has to reach the same answer for a ~4,600-line input.
 `tests/parity.sh` checks it on every run.
 
 The bigger version of the same check is the build itself.
@@ -180,8 +185,13 @@ is then run every way there is.
 
 **Check implementations against each other.** The VM, the
 machine-code back end, the C back end and the JavaScript back end all
-consume the same bytecode. A bug in one of them shows up as a
-disagreement with the other three, not as silent mis-execution.
+consume the same bytecode and enforce the same semantics: NUL-safe
+UTF-8 strings (including length-tracked `OmgStr` in C), full Unicode
+`chr`/`ascii`, checked 64-bit integer overflow, x64 `try`/`except`
+managed-frame unwind cleanup, and the full builtin set (`list_pop`,
+`list_truncate`, `dict_delete`, `str_find`, `list_join`, and the rest).
+A bug in one of them shows up as a disagreement with the other three,
+not as silent mis-execution.
 
 ## History of the implicit-return bug
 

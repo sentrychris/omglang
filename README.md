@@ -710,11 +710,11 @@ Read a file as text in one shot:
 ```omg
 ;;;omg
 
-alloc text := read_file("notes.txt")
-if text == false {
+if not file_exists("notes.txt") {
     emit "couldn't read notes.txt"
 } else {
-    emit "got " + length(text) + " characters"
+    alloc text := read_file("notes.txt")
+    emit f"got {length(text)} characters"
 }
 ```
 
@@ -854,7 +854,7 @@ Always available, no import needed.
 | `to_bytes(x)`                  | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
 | `bytes_copy(src, from, dst, to, count)` | copy `count` bytes of byte list `src`, from index `from`, into byte list `dst` at index `to` |
 | **File I/O**                   |                                                       |
-| `read_file(path)`              | read a text file in one shot, or `false` on error     |
+| `read_file(path)`              | read a whole text file as a string (raises `ModuleImportError` if missing) |
 | `file_open(path, mode)`        | open and return a handle (`r`, `rb`, `w`, `wb`, `a`, `ab`) |
 | `file_read(handle)`            | read everything remaining from a handle: a string, or a byte list in binary mode |
 | `file_read(handle, max)`       | read at most `max` bytes: for going through a large file a piece at a time |

@@ -21,11 +21,11 @@ Windows, and then the C runtime in detail.
 
 | File | Lines | What is in it |
 | ---- | ----: | ------------- |
-| `core.omg`     | ~1900 | Memory, reference counts, strings, output, errors and tracebacks, closures, lists, dicts, equality, arithmetic, indexing, start-up |
-| `float.omg`    | ~750  | Floats to text and back, exactly, using its own big-number arithmetic |
-| `builtins.omg` | ~2150 | Every builtin, one `bi_` proc each, and the table `call_builtin` uses |
-| `linux.omg`    | ~2100 | The `os_*` procs on Linux system calls, a window by speaking X11 to the display's socket, and sound by speaking to the sound server's |
-| `windows.omg`  | ~1550 | The same `os_*` procs on `kernel32.dll` and `ws2_32.dll`, a window through `user32.dll` and `gdi32.dll`, and sound through `winmm.dll` |
+| `core.omg`     | ~2280 | Memory, reference counts, NUL-safe strings, output, errors, frame unwinding and tracebacks, closures, lists, dicts, equality, checked arithmetic, indexing, start-up |
+| `float.omg`    | ~740  | Floats to text and back, exactly, using its own big-number arithmetic |
+| `builtins.omg` | ~2640 | Every builtin, one `bi_` proc each, and the table `call_builtin` uses |
+| `linux.omg`    | ~2720 | The `os_*` procs on Linux system calls, a window by speaking X11 to the display's socket, and sound by speaking to the sound server's |
+| `windows.omg`  | ~1740 | The same `os_*` procs on `kernel32.dll` and `ws2_32.dll`, a window through `user32.dll` and `gdi32.dll`, and sound through `winmm.dll` |
 
 `omg` joins `core`, `float`, `builtins` and one of the system files
 into a single unit, compiles it with the ordinary compiler, and hands
@@ -104,17 +104,29 @@ with its reference count. The layouts (offsets in bytes) are at the
 top of `core.omg`:
 
 - **String**: count, length in characters, length in bytes, cached
-  hash, then the UTF-8 data and a NUL.
+  hash, then the UTF-8 data and a trailing NUL. Because both lengths are
+  stored, strings preserve embedded NUL bytes (`\0` / `chr(0)`), and
+  `chr` / `ascii` cover the full Unicode scalar range `0..0x10FFFF`
+  (excluding UTF-16 surrogates).
 - **List**: count, length, capacity, pointer to the items (16 bytes
-  each: payload, tag).
+  each: payload, tag). Supports in-place `append`, `list_pop`, and
+  `list_truncate` (dropping reference counts of truncated slots).
 - **Byte list**: the same four words, and the pointer is to one byte
   per item. Having the length and the pointer where a list has them
-  lets compiled code share the bounds check between the two.
+  lets compiled code share the bounds check between the two. Also
+  supports in-place `append`, `list_pop`, and `list_truncate`.
 - **Dict**: count, length, capacity, entries (key, hash, value), and
   an index of 32-bit slots for hashing. Small dicts are scanned and
-  have no index. Entries keep insertion order.
+  have no index. Entries keep insertion order. `dict_delete`
+  (`rt_dict_delete`) removes an entry in place, shifts trailing entries
+  to preserve insertion order, rebuilds the hash index when present,
+  and drops the removed key and value.
 - **Closure**: count, code address, name, number of parameters, and
   one cell pointer per captured variable.
+
+Signed 64-bit integer arithmetic (`+`, `-`, `*`, unary `-`, `abs`, `//`,
+`pow`) is overflow-checked across all four runtimes: overflow raises
+`ValueError` (`rt_err_overflow` here), and `INT64_MIN % -1` is `0`.
 
 Runtime procs take a value as two arguments (`t, v`) and return a
 payload in RAX, leaving the tag in the global `rt_tag` when the type
@@ -139,9 +151,16 @@ cycle (a list that contains itself) is never freed.
 ## Errors and tracebacks
 
 An error is a string, `"Kind: message"`. `try` pushes a handler
-(address, stack pointer, frame pointer) onto a small stack;
-raising pops the top handler, resets the two registers and jumps. With
-no handler left, the runtime prints a traceback and exits with 1.
+(address, stack pointer, frame pointer) onto a small stack. Before
+jumping to the handler, `rt_throw` calls `rt_unwind_frames(__rbp(),
+target_bp)`, which walks the chain of saved frame pointers up to the
+catching frame, looks up each unwound managed frame's parameter and
+local slot layout (`np`, `nslots`, `locals_base`) in the executable's
+function table, and calls `rt_drop` on every owned parameter and local
+slot. Only transient operand-stack values and raw-runtime intermediates
+may still leak on an unwind. Raising then resets the stack and frame
+pointers and jumps to the handler; with no handler left, the runtime
+prints a traceback and exits with 1.
 
 Nothing is recorded while the program runs to make tracebacks
 possible. When an error goes uncaught, the runtime walks the chain of
@@ -220,7 +239,7 @@ in `args`, `module_file` and `current_dir`.
 # Part 2: the C runtime (`omg_rt.h`)
 
 `src/runtime/omg_rt.h` is what a program built with `--target c`
-carries. About 3,700 lines of C (C99 plus a few GNU extensions that
+carries. About 4,860 lines of C (C99 plus a few GNU extensions that
 GCC and Clang share), inlined into every generated C file. It compiles
 for Linux, macOS and other Unixes, and for Windows with MinGW-w64; the
 Windows side is described in [08-windows.md](08-windows.md).
@@ -229,15 +248,16 @@ Windows side is described in [08-windows.md](08-windows.md).
 
 | Layer                 | Examples                                  |
 | --------------------- | ----------------------------------------- |
-| Value representation  | `Value`, `omg_int`, `omg_str`, `omg_none` |
-| Heap structures       | `OmgList`, `OmgDict`, `OmgClosure`        |
+| Value representation  | `Value`, `omg_int`, `omg_str_n`, `omg_none` |
+| Heap structures       | `OmgStr`, `OmgList`, `OmgBytes`, `OmgDict`, `OmgClosure` |
 | Refcounting           | `omg_inc`, `omg_dec`, `omg_assign`        |
-| Operators             | `omg_add`, `omg_mul`, `omg_eq`, `omg_index` |
-| String operations     | `omg_str_concat`, `omg_str_index`, `omg_str_slice` |
+| Operators             | `omg_add`, `omg_mul`, `omg_eq`, `omg_index` (checked int64 overflow) |
+| String operations     | `omg_str_concat`, `omg_str_index`, `omg_str_slice`, `omg_builtin_str_find2`, `omg_builtin_list_join` |
+| Collection mutations  | `omg_builtin_append`, `omg_builtin_list_pop1`, `omg_builtin_list_truncate`, `omg_builtin_dict_delete` |
 | Closure cells         | `omg_cell_new`, `omg_cell_get`, `omg_cell_set` |
 | Exception handling    | `OmgBlock`, `omg_panic`, `omg_raise`      |
 | Source map + frames   | `omg_src_files`, `omg_frame_stack`, `omg_emit_traceback` |
-| Builtins              | `omg_builtin_int`, `omg_builtin_file_open`, etc. |
+| Builtins              | `omg_builtin_int`, `omg_builtin_chr`, `omg_builtin_file_open`, etc. |
 | Process control       | `omg_builtin_subprocess`, `omg_builtin_exit`, `omg_builtin_getpid` |
 | I/O                   | `omg_emit`, file table                    |
 | Platform layer        | `omg_os_fopen`, `omg_os_getcwd`, `omg_os_time_ms`, `omg_start` |
@@ -248,6 +268,7 @@ Windows side is described in [08-windows.md](08-windows.md).
 typedef enum {
     OMG_INT, OMG_STR, OMG_BOOL, OMG_NONE,
     OMG_CLOSURE, OMG_LIST, OMG_DICT, OMG_FLOAT,
+    OMG_BYTES,
     OMG_UNSET   /* a variable slot nothing has been stored into */
 } omg_tag;
 
@@ -255,11 +276,12 @@ typedef struct {
     omg_tag tag;
     union {
         int64_t i;
-        const char *s;
+        struct OmgStr *s;
         int b;
         struct OmgClosure *c;
         struct OmgList *l;
         struct OmgDict *d;
+        struct OmgBytes *y;
         double f;
     } v;
 } Value;
@@ -268,14 +290,16 @@ typedef struct {
 A tagged union, 16 bytes on x86-64 (8-byte tag + 8-byte payload).
 
 Primitives (`int`, `float`, `bool`, `none`) are stored inline.
-Heap types (`str`, `closure`, `list`, `dict`) are pointers — the actual
-data lives on the heap.
+Heap types (`str`, `closure`, `list`, `bytes`, `dict`) are pointers —
+the actual data lives on the heap.
 
-**Strings are special**: they're a `const char *` and not refcounted.
-String literals point into static storage; results from `omg_str_concat`
-etc. are heap-allocated and leaked. Strings are typically small and rarely
-deeply duplicated, so the leak is bounded; we may add string refcounting
-in a future iteration.
+**Strings are `OmgStr` values**: length-tracked, NUL-safe structs
+(`size_t len`, cached UTF-8 code-point count `size_t chars`, and
+`const char *data` with a trailing `data[len] == '\0'` for OS APIs).
+Generated string literals use zero-allocation static `OmgStr` wrappers
+(`omg_str_lit`); dynamic strings are heap-allocated (`omg_str_alloc_raw`)
+and not refcounted, so their leak stays bounded while keeping string
+operations fast.
 
 ## Refcounting
 
@@ -315,21 +339,28 @@ half its refcount traffic is a significant win.
 ### What about strings?
 
 `omg_inc`/`omg_dec` are no-ops for `OMG_STR`, `OMG_INT`, `OMG_BOOL`,
-`OMG_NONE`, `OMG_FLOAT`. Only the heap-allocated tags (`LIST`, `DICT`,
-`CLOSURE`) actually count.
+`OMG_NONE`, `OMG_FLOAT`. Only the refcounted heap tags (`OMG_LIST`,
+`OMG_BYTES`, `OMG_DICT`, `OMG_CLOSURE`) actually count.
 
-A string is a C string: a pointer to its bytes, ended by a NUL, with
-no length kept beside it. So a string here cannot hold the character
-with code 0. `chr(0)` is the empty string, and `bytes_to_string` of
-bytes with a zero among them stops there. The x86-64 runtime and the
-JavaScript one keep the length and have no such limit. Programs that
-need the character (the browser's JavaScript engine, for `"\0"` in a
-script) lose it when built through C, which is what
-`tests/browser/js/char-zero.js` checks where it can.
+```c
+typedef struct OmgStr {
+    size_t len;
+    size_t chars;       /* cached UTF-8 codepoint count */
+    const char *data;   /* always NUL-terminated at data[len] */
+} OmgStr;
+```
+
+Because `OmgStr` tracks its byte length explicitly and all string
+operations compare and copy by `len` (`memcmp` / `memcpy`), embedded NUL
+bytes (`\0` / `chr(0)`) are preserved across strings, slices, dict keys,
+`str_find`, `list_join`, and binary/text I/O — matching the VM, x86-64,
+and JavaScript runtimes. `chr(n)` and `ascii(c)` support the full
+Unicode scalar range `0..0x10FFFF` (excluding UTF-16 surrogates
+`0xD800..0xDFFF`) across all four runtimes.
 
 ## Heap structures
 
-### Lists
+### Lists and byte lists
 
 ```c
 typedef struct OmgList {
@@ -338,10 +369,21 @@ typedef struct OmgList {
     int cap;
     Value *items;
 } OmgList;
+
+typedef struct OmgBytes {
+    int rc;
+    int len;
+    int cap;
+    unsigned char *data;
+} OmgBytes;
 ```
 
-Dynamic array. Doubles capacity on push. Each `items[i]` is an owning slot —
-`omg_dec`'d when the list is freed.
+Dynamic arrays that double capacity on push. Each `OmgList` slot
+`items[i]` is an owning slot — `omg_dec`'d when the list is freed or
+shrunk in place by `list_truncate` (`list_pop` transfers the removed
+element's ownership to the caller). `OmgBytes` packs integers `0..255`
+at one byte each and supports the same in-place `append`, `list_pop`,
+and `list_truncate` operations.
 
 ### Dicts
 
@@ -350,19 +392,21 @@ typedef struct OmgDict {
     int rc;
     int len, cap;
     char **keys;
-    uint32_t *hashes;   // FNV-1a 32-bit prefix; lookup gates strcmp on a match
+    size_t *key_lens;   // explicit key byte lengths (NUL-safe)
+    uint32_t *hashes;   // FNV-1a 32-bit over key_lens; memcmp gated by hash + len match
     Value *vals;
     int frozen;         // set by freeze() — forbids further writes
 } OmgDict;
 ```
 
-Linear-scan lookup, but with a hash-prefix filter (`omg_dict_find` compares
-the FNV-1a of the key against `d->hashes[i]` before falling through to
-strcmp). Practically O(N) but with the strcmp constant cut by an order of
-magnitude — enough to make per-LOAD env lookups in the OMG-in-OMG VM
-tolerable for procs with ~25 locals. For huge dicts a true open-addressed
-hashtable would still win; this is a step on the way without paying for
-rehash-on-resize. Keys are owned heap copies; values are owning slots.
+Linear-scan lookup with an FNV-1a hash-prefix and length filter
+(`omg_dict_find_n` checks hash and `key_lens[i]` before `memcmp`, so
+keys containing embedded NUL bytes stay distinct). Keys are owned heap
+copies; values are owning slots. `dict_delete`
+(`omg_builtin_dict_delete`) removes an entry in place by shifting
+trailing entries down (preserving insertion order), freeing the key, and
+calling `omg_dec` on the removed value; frozen dicts raise
+`FrozenWriteError`.
 
 ### Closures
 
@@ -561,12 +605,29 @@ C and JavaScript output always agree on what a name refers to.
 
 ### Caveats
 
-- **C stack frames leak through longjmp.** If a panic happens deep inside
-  several function calls, the locals in those frames don't get `omg_dec`'d.
-  In practice this is rare (most try/except is shallow) and the leak is
-  proportional to the panic frequency, not program duration.
+- **C stack frames leak through longjmp.** Unlike the x86-64 runtime
+  (which walks unwound managed frames in `rt_unwind_frames`), if a panic
+  happens deep inside several C function calls, the locals in those
+  unwound C frames don't get `omg_dec`'d. In practice this is rare (most
+  `try`/`except` is shallow) and the leak is proportional to the panic
+  frequency, not program duration.
 - **Operand stack is restored** to `saved_sp`. Anything on top is discarded
   without dec — it leaks. Same trade-off.
+
+## Checked integer arithmetic and comparisons
+
+All four runtimes (VM, x86-64, C, and JavaScript) enforce identical
+64-bit signed integer overflow and comparison semantics:
+
+- `omg_add`, `omg_sub`, `omg_mul`, `omg_neg`, `abs`, floor division
+  (`INT64_MIN // -1`), and integer `pow` use checked arithmetic
+  (`__builtin_add_overflow`, `__builtin_sub_overflow`,
+  `__builtin_mul_overflow`, and `INT64_MIN` guards) and raise
+  `ValueError` on overflow; `INT64_MIN % -1` evaluates to `0`.
+- Cross-type Int/Float equality and ordering compare exact mathematical
+  values even above `2^53`, Booleans are rejected by ordering operators
+  with `TypeError`, and IEEE `NaN` evaluates `false` for `< <= > >= ==`
+  and `true` for `!=`.
 
 ## File I/O and path resolution
 
@@ -624,7 +685,7 @@ The same programs, built both ways on Linux:
 | ------------------------ | ------------: | -----------: |
 | Three lines, one `emit`  | 22 KB         | 22 KB (plus libc) |
 | `examples/maze_solver.omg` (80 lines) | 42 KB | 64 KB |
-| `src/compiler.omg` (3000 lines) | 431 KB | 924 KB |
+| `src/compiler.omg` (~4,600 lines) | ~450 KB | ~950 KB |
 | `omg.omg` and its imports (the whole toolchain) | 2.4 MB | |
 
 A machine-code executable is static and complete: its 22 KB floor is

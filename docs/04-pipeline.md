@@ -78,6 +78,11 @@ Program
 
 Also memory-only. The parser is the second part of `compiler.omg`.
 
+Running `omg --check foo.omg` stops after parsing and runs the static
+checker (`check_file` in `compiler.omg`) across the entry file and every
+imported module, reporting undefined names and static-module export or
+argument-count mismatches without executing the program.
+
 ## Stage 3 — Bytecode (`.omgb`)
 
 The compiler walks the AST and emits a flat instruction stream:
@@ -118,7 +123,24 @@ The `.omgb` file format is read by
 function carries a `source_file_idx`), instruction stream, then a
 per-instruction source map (`(file_idx, line)` parallel to the code).
 The last two sections are what give runtime errors their
-`File "foo.omg", line 12, in <fn>` traceback context.
+`File "foo.omg", line 12, in <fn>` traceback context. `write_bytecode`
+writes into a byte-list buffer using dict-backed tables and an
+`O(F log F)` merge sort (~11× faster than the earlier quadratic writer).
+
+Two compiler lowering rules are worth knowing when reading `--disasm`:
+
+- **Syntax ergonomics lower to existing opcodes.** `none`,
+  hex/octal/binary literals, `_` digit separators, `f"..."` interpolated
+  strings, compound assignment (`+=`, etc., evaluating index/attribute
+  targets once), `for k, v in ...`, `else if`, and anonymous inline
+  `proc(...) { ... }` expressions all lower in `compiler.omg` without
+  adding opcodes or bumping `BC_VERSION`.
+- **Static top-level import calls compile directly to `CALL`/`TCALL`.**
+  When an import alias is unconditional at the top level, never
+  reassigned, and not shadowed, `mod.fn(...)` with matching arity emits
+  a direct `CALL` (or `TCALL` in tail position) instead of a dict lookup
+  and `CALL_VALUE`. Reassigned, shadowed, conditional, or wrong-arity
+  calls fall back to `ATTR` + `CALL_VALUE`.
 
 ## Stage 4 (option A) — Run via VM
 
@@ -179,8 +201,14 @@ treatment, with a one-byte load or store and a check that the value
 stored is from 0 to 255; that code sits after the proc's body, a jump
 away, so that the list case stays the straight path. A negative
 index, a dict, a string or an error takes the call.
-Anything bigger (string concatenation, dictionaries, builtins) is
-always a call into the runtime.
+Anything bigger (string concatenation, dictionaries, builtins such as
+`list_pop`, `list_truncate`, `dict_delete`, `str_find`, `list_join`) is
+always a call into the runtime. Checked 64-bit integer overflow (`jo slow`),
+NUL-safe UTF-8 strings, and full Unicode `chr`/`ascii` are enforced
+consistently across all four execution paths. On `try`/`except`,
+`rt_unwind_frames` walks the frame-pointer chain and releases owned
+parameter and local slots of unwound managed frames before transferring
+control to the handler ([06-runtime.md](06-runtime.md#errors-and-tracebacks)).
 
 **Each proc is compiled twice.** Those checks cost more than the work
 they guard: `acc := acc + xs[i]` in a loop asks, every time round,
@@ -344,9 +372,11 @@ head -200 /tmp/trace.c
 (`--emit-c` takes the `.omg` source directly too. `--emit-js` is the
 same thing through the JavaScript back end.)
 
-You'll see `omg_rt.h` inlined at the top, then runtime-injected
-globals (`args`, `module_file`, `current_dir`), then your program — one
-straight-line block of C:
+You'll see `omg_rt.h` inlined at the top (providing length-tracked,
+NUL-safe `OmgStr` strings, checked 64-bit integer arithmetic, and full
+Unicode `chr`/`ascii` matching the VM and x86-64 back ends), then
+runtime-injected globals (`args`, `module_file`, `current_dir`), then
+your program — one straight-line block of C:
 
 ```c
 int main(int argc, char **argv) {
@@ -390,18 +420,19 @@ For an 80-line program (`examples/maze_solver.omg`):
 | `omg --build`              | ~0.2 s  | 42 KB       |
 | `omg --build --target c`   | ~1.1 s  | 64 KB       |
 
-For the 3000-line `compiler.omg`:
+For the ~4,600-line `compiler.omg`:
 
 | Stage                      | Time    | Output size |
 | -------------------------- | ------- | ----------- |
-| `.omg` → `.omgb`           | ~0.1 s  | 149 KB      |
-| `omg --build`              | ~0.35 s | 431 KB      |
-| `--emit-c`, then `cc -O3`  | ~23 s   | 924 KB      |
+| `.omg` → `.omgb`           | ~60 ms  | ~200 KB     |
+| `omg --build`              | ~0.35 s | ~450 KB     |
+| `--emit-c`, then `cc -O3`  | ~23 s   | ~950 KB     |
 
 And for the whole toolchain, `omg --build src/omg.omg`: about 1.4
-seconds, against more than two minutes through C. Most of the 0.2 s
-floor of a small build is compiling the runtime's source, which
-happens every time.
+seconds (of which `.omg` → `.omgb` takes ~0.1 s after the ~11× speedup
+from the linear-time bytecode writer), against more than two minutes
+through C. Most of the 0.2 s floor of a small build is compiling the
+runtime's source, which happens every time.
 
 ## Why bytecode at all?
 

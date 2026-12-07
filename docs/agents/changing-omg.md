@@ -196,7 +196,7 @@ it alone.
   a wrapper that runs `bin/omg.exe` under Wine can drive most suites.
 - C on macOS or clang: `bin/omg --emit-c f.omg f.c` and
   `clang -O1 -w -I bin f.c -o f -lm` reproduces most macOS-only C
-  failures (C strings stop at `chr(0)`, stack limits).
+  failures (stack limits, clang strictness).
 - A window without a screen: `Xvfb :99 -screen 0 1280x900x24 &` and
   `DISPLAY=:99`. More in [big-programs.md](big-programs.md).
 - Raw-mode keyboard input on a real Windows console cannot be tested

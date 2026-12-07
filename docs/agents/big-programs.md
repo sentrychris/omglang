@@ -13,22 +13,25 @@ General rules for all of them:
   but hundreds of times slower.
 - A built program that is still running blocks a rebuild of the same
   file ("Text file busy"): `pkill -x <name>` first.
-- Keep hot code in one module; calls through an import alias are
-  slow. That is why `h264.omg` and `native-x64.omg` are single large
-  files.
+- Unconditional, unreassigned, unshadowed top-level import calls
+  (`mod.fn(...)` with matching arity) compile directly to `CALL`/`TCALL`
+  with no dict-lookup overhead; only dynamic, reassigned, or shadowed
+  aliases still pay dict lookup + `CALL_VALUE`. (`h264.omg` and
+  `native-x64.omg` remain single large files for locality and to avoid
+  cross-module state-snapshot friction.)
 - See [pitfalls.md](pitfalls.md) before writing a lot of OMG.
 
 ## Small tools
 
 | Path | What |
 | ---- | ---- |
-| `tools/unix/` | `grep`, `head`, `tail`, `sort`, `uniq`, `hex` |
+| `tools/unix/` | `wc`, `grep`, `head`, `tail`, `sort`, `uniq`, `hex` |
 | `tools/json.omg`, `base64.omg`, `tmpl.omg`, `md2html.omg` | format tools |
 | `tools/nano.omg` | a terminal editor (raw-mode keyboard, a sidebar) |
 | `tools/dev/omg-fmt.omg`, `omg-bundle.omg`, `omg-deps.omg` | formatter, import inliner, import tree |
 | `tools/dev/http-bench.omg` | HTTP load generator |
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
-| `tools/test-all.omg` | runs each tool once |
+| `tools/test-all.omg` | runs all 14 tools once, cross-platform on Linux and Windows (cleans up its scratch dir) |
 
 Suite: `tests/run.sh tools`. More in `tools/README.md`.
 
@@ -43,10 +46,9 @@ About 45,000 requests a second built, about 800 on the VM.
 ```omg
 import "tools/lib/http.omg" as http     # path relative to this file
 alloc app := http.server({port: 8080})
-proc hello(req) {
-    return http.text(200, "hello, " + req.params.name + "\n")
-}
-app.get("/hello/:name", hello)
+app.get("/hello/:name", proc(req) {
+    return http.text(200, f"hello, {req.params.name}\n")
+})
 app.listen()
 ```
 
@@ -131,8 +133,6 @@ Things to know before changing it:
   reference vectors; TLS against `openssl s_server` when present.
   `tests/browser/check.omg` exposes each part on the command line;
   `tests/browser/README.md` says where every fixture came from.
-- On the C back end a string stops at `chr(0)`, so tests that need
-  NUL characters skip there.
 - Docs, including the full list of what is and is not supported:
   [`docs/11-browser.md`](../11-browser.md).
 

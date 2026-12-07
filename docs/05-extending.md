@@ -74,7 +74,9 @@ Add to the `cc_builtins` list in [src/compiler.omg](../src/compiler.omg)
 alloc cc_builtins := [
     "chr", "ascii", "hex", "binary", "length", "read_file",
     ...
-    "exit_with_error", "square"
+    "dict_delete", "list_pop", "list_truncate", "list_join", "str_find",
+    ...
+    "square"
 ]
 ```
 
@@ -105,8 +107,9 @@ proc bi_square(t, v) {
 
 The name is the contract: for `BUILTIN("square", 1)` the back end
 looks for a proc called `bi_square` (or `bi_square_1`, when a builtin
-takes a varying number of arguments). Nothing needs adding to
-`native-x64.omg`.
+takes a varying number of arguments — see `bi_list_pop_1` /
+`bi_list_pop_2` or `bi_str_find_2` / `bi_str_find_3` in `builtins.omg`).
+Nothing needs adding to `native-x64.omg`.
 
 Then register it in `rt_bi_init`, in the same file, so that
 `call_builtin("square", ...)` finds it. That is how the VM reaches it:
@@ -130,6 +133,10 @@ static Value omg_builtin_square(Value v) {
     return omg_none(); /* unreachable */
 }
 ```
+
+(As in Step B, a real integer builtin would check for signed 64-bit
+overflow with `__builtin_mul_overflow` and raise `ValueError`, matching
+the other three runtimes.)
 
 Also add it to `omg_call_builtin`'s switch (used by reflective dispatch):
 
@@ -329,7 +336,7 @@ Add an `Unless(cond, body)` AST node, and have the statement parser in
 ### Step C — Compiler
 
 Lower `Unless` to existing bytecode. `unless cond { body }` is just
-`if !cond { body }`, so emit:
+`if not cond { body }`, so emit:
 
 ```
 <compile cond>
@@ -342,7 +349,10 @@ end_label:
 Because this uses only opcodes that already exist, nothing downstream
 changes: the VM and all three back ends run it as it is. That is the
 payoff of the bytecode layer, and the reason to prefer lowering to
-existing opcodes over inventing one.
+existing opcodes over inventing one — `none`, hex/octal/binary literals,
+`f"..."` strings, compound assignment, `for k, v`, `else if`, and
+anonymous inline `proc` expressions all landed in `compiler.omg` alone
+without adding a single opcode.
 
 ### Step D — The editor and the web
 

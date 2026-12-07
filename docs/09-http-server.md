@@ -55,17 +55,16 @@ import "tools/lib/http.omg" as http     # a path from this file to the library
 
 alloc app := http.server({port: 8080})
 
-proc hello(req) {
-    return http.text(200, "hello, " + req.params.name + "\n")
-}
-
-app.get("/hello/:name", hello)
+app.get("/hello/:name", proc(req) {
+    return http.text(200, f"hello, {req.params.name}\n")
+})
 app.files("/", "public", {})
 app.listen()
 ```
 
-A handler is a proc that takes a request and returns a response.
-`app.listen()` runs until the server is stopped.
+A handler is a proc (named or inline `proc(req) { ... }`) that takes a
+request and returns a response. `app.listen()` runs until the server is
+stopped.
 
 `tools/site/demo_app.omg` is a longer example: a page, a small
 collection kept in memory with `GET` and `POST`, an answer that comes
@@ -203,7 +202,7 @@ To send one file from a route, with all of the above:
 
 ```omg
 proc download(req) {
-    return http.send_file(req, "reports/" + req.params.name + ".pdf")
+    return http.send_file(req, f"reports/{req.params.name}.pdf")
 }
 ```
 
@@ -216,10 +215,9 @@ everyone else.
 
 ```omg
 proc slow(req) {
-    proc answer() {
+    app.timer(2000, proc() {
         app.respond(req, http.text(200, "worth the wait\n"))
-    }
-    app.timer(2000, answer)
+    })
     return http.pending()
 }
 ```
@@ -238,8 +236,8 @@ proc countdown(req) {
     alloc n := 3
     alloc id := 0
     proc tick() {
-        app.send(req, n + "\n")
-        n := n - 1
+        app.send(req, f"{n}\n")
+        n -= 1
         if n == 0 {
             app.cancel(id)
             app.finish(req)

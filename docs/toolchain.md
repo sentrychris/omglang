@@ -32,7 +32,7 @@ the territory.
 |                                   | Linux, Windows (x86-64)        | macOS, Linux on ARM, others |
 | --------------------------------- | ------------------------------ | --------------------------- |
 | Where it is                       | `bin/omg`, `bin\omg.exe`, checked in | built once from generated C (see below) |
-| Run a program, REPL, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing | nothing |
+| Run a program, REPL, `--check`, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing | nothing |
 | `--build` (native executable)     | nothing                        | a C compiler (`cc`)         |
 | Rebuild `omg` itself              | nothing                        | a C compiler (`cc`)         |
 
@@ -92,15 +92,15 @@ Everything is in `src/`:
 | File            | What it is                                  | Used by |
 | --------------- | ------------------------------------------- | ------- |
 | `omg.omg`       | The `omg` command. Imports everything below and decides what to do with its arguments. | becomes `bin/omg` |
-| `compiler.omg`  | Source text to bytecode: lexer, parser, code generator, `.omgb` writer. One file, no imports, so it can be embedded anywhere. | `omg.omg`, both web drivers |
+| `compiler.omg`  | Source text to bytecode: lexer, parser, static checker (`--check`), code generator (lowering modern syntax to existing opcodes and safe top-level import calls directly to `CALL`/`TCALL`), and a linear-time (~11× faster) `.omgb` writer. One file, no imports, so it can be embedded anywhere. | `omg.omg`, both web drivers |
 | `vm.omg`        | Runs bytecode. This is what `omg foo.omg` uses. | `omg.omg`, both web drivers |
 | `bytecode.omg`  | Reads a `.omgb` file back into instructions. | `omg.omg` |
 | `backends/native-x64.omg` | The machine-code back end: bytecode to x86-64, wrapped as an ELF file (Linux) or a PE file (Windows). Encoder, code generator and linker in one. | `omg.omg` (`--build`) |
 | `backends/native-c.omg`  | The C back end: bytecode to one C file. | `omg.omg` (`--build --target c`, `--emit-c`), the explorer |
 | `backends/native-js.omg` | The JS back end: bytecode to one JavaScript file. | `omg.omg` (`--emit-js`), the explorer |
 | `backends/backend.omg`   | What the back ends have in common: working out, for every name in every proc, whether it is a parameter, a local, captured from an enclosing proc, or a global. | all three back ends |
-| `runtime/x64/*.omg` | The runtime for machine code, written in OMG: values, memory, strings, floats, builtins, errors (`core`, `float`, `builtins`), and one file per system for talking to it (`linux`, `windows`). Compiled into every executable `--build` writes. | everything `native-x64.omg` produces |
-| `runtime/omg_rt.h`  | The same job in C. Pasted at the top of every generated C file. | everything `native-c.omg` produces |
+| `runtime/x64/*.omg` | The runtime for machine code, written in OMG: values, memory, NUL-safe UTF-8 strings, full Unicode `chr`/`ascii`, checked 64-bit integer math, floats, builtins (including `list_pop`, `list_truncate`, `dict_delete`, `str_find`, `list_join`), errors and `try`/`except` frame-unwind cleanup (`core`, `float`, `builtins`), and one file per system for talking to it (`linux`, `windows`). Compiled into every executable `--build` writes. | everything `native-x64.omg` produces |
+| `runtime/omg_rt.h`  | The same job in C (including length-tracked NUL-safe `OmgStr`, checked 64-bit overflow, and full Unicode `chr`/`ascii`). Pasted at the top of every generated C file. | everything `native-c.omg` produces |
 | `runtime/omg_rt.js` | The same job for JavaScript. | everything `native-js.omg` produces |
 | `browser/omg-web.omg` | The playground's driver: compiler + VM, for the browser. | `omg-web.js`, on the site |
 | `browser/omg-explorer.omg` | The compiler explorer's driver: compiler + VM + the C and JS back ends, so the page can show every stage. | `omg-explorer.js`, on the site |

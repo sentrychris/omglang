@@ -58,6 +58,7 @@ omg --build foo.omg foo   # Build a standalone executable
 
 | Mode      | What happens                              | Output         | When to use            |
 | --------- | ----------------------------------------- | -------------- | ---------------------- |
+| `omg --check foo.omg` | Static-check names and module calls (no run) | diagnostics | catch typos before running |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |
 | `omg --compile foo.omg foo.omgb` | Save bytecode             | `.omgb` file   | distribute portable bc |
 | `omg --build foo.omg foo`        | Full AOT                  | native executable | ship a binary       |
@@ -74,14 +75,14 @@ proc calc(a, op, b) {
     if op == "*"  { return a * b }
     if op == "/"  { return a / b }
     if op == "**" { return pow(a, b) }
-    panic("unknown operator: " + op)
+    panic(f"unknown operator: {op}")
 }
 
 if length(args) < 4 {
-    emit "usage: " + args[0] + " <a> <op> <b>"
+    emit f"usage: {args[0]} <a> <op> <b>"
 } else {
     alloc r := calc(int(args[1]), args[2], int(args[3]))
-    emit "" + args[1] + " " + args[2] + " " + args[3] + " = " + r
+    emit f"{args[1]} {args[2]} {args[3]} = {r}"
 }
 ```
 
@@ -117,6 +118,9 @@ back end does not cover, and a second opinion on it where it does.
 ## Cheat sheet
 
 ```sh
+# Static-check without running (undefined names, static-module exports/arity)
+omg --check foo.omg
+
 # Run without building
 omg foo.omg [args...]
 
@@ -126,6 +130,10 @@ omg --build foo.omg [out_name] --target windows-x64
 
 # Just compile to bytecode (skip execution)
 omg --compile foo.omg foo.omgb
+
+# Emit C or JavaScript source
+omg --emit-c  foo.omg foo.c
+omg --emit-js foo.omg foo.js
 
 # Disassemble bytecode or .omg source
 omg --disasm foo.omgb

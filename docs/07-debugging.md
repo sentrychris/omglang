@@ -8,6 +8,7 @@ problems second.
 | Stage         | How to peek                                          |
 | ------------- | ---------------------------------------------------- |
 | Source        | `cat foo.omg`                                        |
+| Static check  | `omg --check foo.omg`                                |
 | Tokens / AST  | (no dump tool yet — read the parser if needed)       |
 | Bytecode      | `omg --disasm foo.omgb` (or `foo.omg`)               |
 | The same program another way | `omg foo.omg` against `omg --build foo.omg`, `--target c`, `--emit-js` |
@@ -22,6 +23,20 @@ agree. If two of them disagree, the bug is in one of the back ends or
 runtimes and you already know which side to look at. If they all agree
 with each other and not with you, the bug is in the program or in the
 compiler.
+
+### Static checking
+
+Before running a program, run the static checker:
+
+```sh
+omg --check foo.omg
+```
+
+`--check` lexes, parses, and analyzes the entry file and every imported
+module without executing anything. It catches typos in variable or
+function names (`UndefinedIdentError` candidates that would otherwise
+surface only if a branch is reached at run time) as well as missing
+exports or wrong argument counts on static top-level module calls.
 
 ### Disassembling bytecode
 
@@ -141,7 +156,8 @@ referenced `foo` — start there.
 
 Every way of running raises this, built executables included. A name that is only declared on a
 path that did not run, such as an `alloc` inside an `if`, is undefined
-too.
+too. Run `omg --check foo.omg` to catch typos and undefined names
+statically across every branch before executing the program.
 
 ### `SyntaxError: 'foo' is used in a nested proc before the enclosing proc declares it`
 
@@ -321,7 +337,8 @@ procs are compiled in line and are cheap.
 
 | Pattern                    | Better                                  |
 | -------------------------- | --------------------------------------- |
-| Lots of `emit` in a loop   | accumulate to a string, emit once       |
+| Lots of `emit` in a loop   | collect lines in a list, `list_join(lines, "\n")`, emit once |
+| `s += piece` in a loop     | `append(parts, piece)` and join once with `list_join(parts, "")` |
 | Deep recursion             | rewrite as `loop` if the call isn't tail-recursive |
 | Tail-recursive function    | already optimized — make sure the recursive call is the last thing in the function |
 | A dict used as an array    | use a list; integer keys are turned into strings |

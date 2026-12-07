@@ -58,10 +58,10 @@ loop open {
     loop y < h {
         alloc x := 0
         loop x < w {
-            pixels[y * w + x] := (((x + t) & 255) << 16) | ((y & 255) << 8) | 128
-            x := x + 1
+            pixels[y * w + x] := (((x + t) & 0xff) << 16) | ((y & 0xff) << 8) | 0x80
+            x += 1
         }
-        y := y + 1
+        y += 1
     }
     window_draw(win, pixels, w)
 
@@ -74,7 +74,7 @@ loop open {
         ev := window_poll(win)
     }
     sleep_ms(20)
-    t := t + 4
+    t += 4
 }
 window_close(win)
 ```
@@ -191,13 +191,13 @@ alloc samples := list_repeat(0, rate)
 alloc i := 0
 loop i < rate {
     samples[i] := ((i % 100) * 200 - 10000) * (rate - i) // rate
-    i := i + 1
+    i += 1
 }
 
 # hand it over a piece at a time, until all of it has been heard
 alloc at := 0
 loop audio_played(out) < rate {
-    at := at + audio_write(out, samples, at)
+    at += audio_write(out, samples, at)
     sleep_ms(10)
 }
 audio_close(out)
@@ -354,7 +354,7 @@ loop i < m.count {
         window_draw(win, rgb, info.width)
         h264.release(pic)
     }
-    i := i + 1
+    i += 1
 }
 ```
 
