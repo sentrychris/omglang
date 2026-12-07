@@ -852,6 +852,20 @@ function omg_has_key(d, k) {
     return d.has(key_str);
 }
 
+function omg_dict_delete(d, k) {
+    if (arguments.length !== 2) {
+        omg_panic('TypeError', 'dict_delete() expects 2 arguments');
+    }
+    if (!(d instanceof Map)) {
+        omg_panic('TypeError', 'dict_delete() expects a dict');
+    }
+    if (d.__omg_frozen) {
+        omg_panic('FrozenWriteError', 'cannot delete from a frozen dict');
+    }
+    const key = (typeof k === 'string') ? k : omg_to_string(k);
+    return d.delete(key);
+}
+
 // list_repeat(item, count) — pre-allocate a list of `count` copies
 // of `item`. Mirrors the Rust runtime's builtin and the C runtime's
 // `omg_list_repeat`. Bridges the gap to amortised-doubling buffer
@@ -876,6 +890,141 @@ function omg_append(list, item) {
     if (!Array.isArray(list)) omg_panic('TypeError', 'append() expects (list, any)');
     list.push(item);
     return null;
+}
+
+function omg_list_pop(xs, idx) {
+    if (arguments.length !== 1 && arguments.length !== 2) {
+        omg_panic('TypeError', 'list_pop() expects 1 or 2 arguments');
+    }
+    const isBytes = xs instanceof OmgBytes;
+    if (!Array.isArray(xs) && !isBytes) {
+        omg_panic('TypeError', 'list_pop() expects a list');
+    }
+    const len = isBytes ? xs.n : xs.length;
+    if (arguments.length === 1) {
+        if (len === 0) omg_panic('IndexError', 'pop from empty list');
+        if (isBytes) {
+            xs.n--;
+            return _omg_byte_ints[xs.a[xs.n]];
+        }
+        return xs.pop();
+    }
+    if (typeof idx !== 'bigint') {
+        omg_panic('TypeError', 'list_pop() index must be int');
+    }
+    const i = _norm_idx(idx, len, 'list');
+    if (isBytes) {
+        const val = _omg_byte_ints[xs.a[i]];
+        if (i < xs.n - 1) xs.a.copyWithin(i, i + 1, xs.n);
+        xs.n--;
+        return val;
+    }
+    if (i === len - 1) return xs.pop();
+    return xs.splice(i, 1)[0];
+}
+
+function omg_list_truncate(xs, n) {
+    if (arguments.length !== 2) {
+        omg_panic('TypeError', 'list_truncate() expects 2 arguments');
+    }
+    const isBytes = xs instanceof OmgBytes;
+    if (!Array.isArray(xs) && !isBytes) {
+        omg_panic('TypeError', 'list_truncate() expects a list');
+    }
+    if (typeof n !== 'bigint') {
+        omg_panic('TypeError', 'list_truncate() length must be int');
+    }
+    if (n < 0n) {
+        omg_panic('ValueError', 'list_truncate() length must be non-negative, got ' + n);
+    }
+    const len = isBytes ? xs.n : xs.length;
+    if (n < BigInt(len)) {
+        if (isBytes) xs.n = Number(n);
+        else xs.length = Number(n);
+    }
+    return null;
+}
+
+function omg_str_find(s, sub, start) {
+    if (arguments.length !== 2 && arguments.length !== 3) {
+        omg_panic('TypeError', 'str_find() expects 2 or 3 arguments');
+    }
+    if (typeof s !== 'string' || typeof sub !== 'string') {
+        omg_panic('TypeError', 'str_find() expects strings');
+    }
+    let st = 0n;
+    if (arguments.length === 3) {
+        if (typeof start !== 'bigint') {
+            omg_panic('TypeError', 'str_find() start index must be int');
+        }
+        st = start;
+    }
+    if (!_OMG_SURROGATE_RE.test(s) && !_OMG_SURROGATE_RE.test(sub)) {
+        const n = BigInt(s.length);
+        if (st < 0n) {
+            st = n + st;
+            if (st < 0n) st = 0n;
+        }
+        if (st > n) return -1n;
+        if (sub.length === 0) return st;
+        const idx = s.indexOf(sub, Number(st));
+        return idx === -1 ? -1n : BigInt(idx);
+    }
+    let cpLen = 0;
+    for (let i = 0; i < s.length; i++) {
+        const cu = s.charCodeAt(i);
+        if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < s.length) {
+            const lo = s.charCodeAt(i + 1);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) i++;
+        }
+        cpLen++;
+    }
+    const n = BigInt(cpLen);
+    if (st < 0n) {
+        st = n + st;
+        if (st < 0n) st = 0n;
+    }
+    if (st > n) return -1n;
+    if (sub.length === 0) return st;
+    const target = Number(st);
+    let utf16Start = 0;
+    let cp = 0;
+    while (cp < target && utf16Start < s.length) {
+        const cu = s.charCodeAt(utf16Start);
+        if (cu >= 0xD800 && cu <= 0xDBFF && utf16Start + 1 < s.length) {
+            const lo = s.charCodeAt(utf16Start + 1);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) utf16Start++;
+        }
+        utf16Start++;
+        cp++;
+    }
+    const found = s.indexOf(sub, utf16Start);
+    if (found === -1) return -1n;
+    let delta = 0;
+    for (let i = utf16Start; i < found; i++) {
+        const cu = s.charCodeAt(i);
+        if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < found) {
+            const lo = s.charCodeAt(i + 1);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) i++;
+        }
+        delta++;
+    }
+    return BigInt(target + delta);
+}
+
+function omg_list_join(parts, sep) {
+    if (arguments.length !== 2) {
+        omg_panic('TypeError', 'list_join() expects 2 arguments');
+    }
+    if (!Array.isArray(parts) || typeof sep !== 'string') {
+        omg_panic('TypeError', 'list_join() expects (list of strings, string)');
+    }
+    for (let i = 0; i < parts.length; i++) {
+        if (typeof parts[i] !== 'string') {
+            omg_panic('TypeError', 'list_join() expects a list of strings');
+        }
+    }
+    return parts.join(sep);
 }
 
 function omg_string_bytes(s) {
@@ -1215,11 +1364,16 @@ const _omg_builtins = {
     freeze: omg_freeze,
     dict_keys: omg_dict_keys,
     has_key: omg_has_key,
+    dict_delete: omg_dict_delete,
     list_repeat: omg_list_repeat,
     bytes_repeat: omg_bytes_repeat,
     to_bytes: omg_to_bytes,
     bytes_copy: omg_bytes_copy,
     append: omg_append,
+    list_pop: omg_list_pop,
+    list_truncate: omg_list_truncate,
+    str_find: omg_str_find,
+    list_join: omg_list_join,
     chmod: omg_chmod,
     string_bytes: omg_string_bytes,
     bytes_to_string: omg_bytes_to_string,
@@ -1469,7 +1623,10 @@ function omg_pty_resize(_fd, _r, _c) {
 }
 
 function omg_call_builtin(name, args) {
-    const fn = _omg_builtins[name];
+    if (typeof name !== 'string' || !Array.isArray(args)) {
+        omg_panic('TypeError', 'call_builtin() expects a name and argument list');
+    }
+    const fn = Object.prototype.hasOwnProperty.call(_omg_builtins, name) ? _omg_builtins[name] : null;
     if (!fn) omg_panic('TypeError', 'unknown builtin: ' + name);
     return fn(...args);
 }
