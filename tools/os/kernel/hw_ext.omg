@@ -1,0 +1,997 @@
+# tools/os/kernel/hw_ext.omg
+#
+# OMG-OS Extended Bare-Metal Hardware Drivers (raw-mode x86-64):
+#   - Real CPUID identification, feature flags, and PIT/RDTSC MHz calibration
+#   - Real PCI Configuration Space bus enumerator (ports 0xCF8 / 0xCFC)
+#   - Real Sound Blaster 16 ISA DMA Ch. 1 audio driver (base 0x220, IRQ 5)
+#   - 4-voice polyphonic wavetable synthesizer with live 128-sample oscilloscope
+#     and seamless PC speaker fallback when SB16 hardware is absent.
+
+# === CPUID & Calibrated MHz Globals =========================================
+
+alloc cpu_vendor_str    := 0              # 16 B NUL-terminated vendor ID
+alloc cpu_brand_str     := 0              # 64 B NUL-terminated brand string
+alloc cpu_max_leaf      := 0
+alloc cpu_max_ext       := 0
+alloc cpu_feat_edx      := 0              # CPUID leaf 1 EDX
+alloc cpu_feat_ecx      := 0              # CPUID leaf 1 ECX
+alloc cpu_ext7_ebx      := 0              # CPUID leaf 7 subleaf 0 EBX
+alloc cpu_mhz           := 0              # Calibrated TSC frequency in MHz
+
+# === PCI Configuration Space Constants & Globals ============================
+
+alloc PCI_CFG_ADDR      := 0xCF8
+alloc PCI_CFG_DATA      := 0xCFC
+alloc PCI_MAX_DEVS      := 32
+alloc PCI_ENTRY_SIZE    := 32
+
+alloc PCI_OFF_BUS       := 0              # u8
+alloc PCI_OFF_DEV       := 1              # u8
+alloc PCI_OFF_FN        := 2              # u8
+alloc PCI_OFF_IRQ       := 3              # u8
+alloc PCI_OFF_VENDOR    := 4              # u16
+alloc PCI_OFF_DEVICE    := 6              # u16
+alloc PCI_OFF_CLASS     := 8              # u8
+alloc PCI_OFF_SUBCLASS  := 9              # u8
+alloc PCI_OFF_PROGIF    := 10             # u8
+alloc PCI_OFF_REV       := 11             # u8
+alloc PCI_OFF_BAR0      := 12             # u32
+alloc PCI_OFF_BAR1      := 16             # u32
+alloc PCI_OFF_HDRTYPE   := 20             # u8
+
+alloc pci_table         := 0
+alloc pci_dev_count     := 0
+
+# === Sound Blaster 16 & 4-Voice Polyphonic Synth Constants ==================
+
+alloc SB_MIXER_ADDR     := 0x224
+alloc SB_MIXER_DATA     := 0x225
+alloc SB_RESET          := 0x226
+alloc SB_READ           := 0x22A
+alloc SB_WRITE          := 0x22C
+alloc SB_RSTAT          := 0x22E
+
+alloc SB_DMA_ADDR       := 0x00030000     # 4 KiB low RAM (page 0x03, off 0x0000)
+alloc SB_DMA_BYTES      := 4096           # Two 2,048-byte auto-init half-buffers
+alloc SB_HALF_BYTES     := 2048
+alloc SB_RATE           := 11025          # 11,025 Hz unsigned 8-bit mono
+
+alloc SYNTH_VOICES      := 4
+alloc SYNTH_VOICE_SIZE  := 48
+alloc SYNTH_SCOPE_LEN   := 128
+
+alloc WAVE_SINE         := 0
+alloc WAVE_SQUARE       := 1
+alloc WAVE_SAW          := 2
+alloc WAVE_TRI          := 3
+
+alloc SV_ACTIVE         := 0              # u32: 0 or 1
+alloc SV_WAVE           := 4              # u32: WAVE_* (0..3)
+alloc SV_VOL            := 8              # u32: 0..100
+alloc SV_HZ             := 12             # u32: frequency in Hz
+alloc SV_PHASE          := 16             # u64: 0..65535 phase accumulator
+alloc SV_PHASE_INC      := 24             # u64: per-sample phase step
+alloc SV_SAMPLES_LEFT   := 32             # u64: remaining samples
+alloc SV_TOTAL_SAMP     := 40             # u64: initial total samples
+
+# === Sound Blaster 16 & Synth Globals =======================================
+
+alloc sb16_present      := 0
+alloc sb16_ver_maj      := 0
+alloc sb16_ver_min      := 0
+alloc sb16_half         := 0
+alloc sb16_irqs         := 0
+
+alloc synth_voices      := 0              # 4 x 48-byte voice table
+alloc synth_sine_tbl    := 0              # 256 B biased (+128) sine table
+alloc synth_scope_buf   := 0              # 128 signed bytes (-128..+127)
+alloc synth_mix_buf     := 0              # 2,048 x i64 mix scratch buffer
+alloc synth_scope_seq   := 0              # Monotonic scope update counter
+
+# === Real CPUID & Calibrated MHz ============================================
+
+proc cpu_init() {
+    if cpu_vendor_str == 0 {
+        cpu_vendor_str := kcalloc(16)
+    }
+    if cpu_brand_str == 0 {
+        cpu_brand_str := kcalloc(64)
+    }
+    alloc regs := kcalloc(16)
+    if cpu_vendor_str == 0 or cpu_brand_str == 0 or regs == 0 {
+        if regs != 0 {
+            kfree(regs)
+        }
+        return 0
+    }
+
+    cpu_max_leaf := 0
+    cpu_max_ext  := 0
+    cpu_feat_edx := 0
+    cpu_feat_ecx := 0
+    cpu_ext7_ebx := 0
+    cpu_mhz      := 0
+
+    # Leaf 0: maximum basic leaf and 12-byte vendor ID (EBX, EDX, ECX).
+    __cpuid(0, 0, regs)
+    cpu_max_leaf := __peek32(regs + 0)
+    __poke32(cpu_vendor_str + 0, __peek32(regs + 4))
+    __poke32(cpu_vendor_str + 4, __peek32(regs + 12))
+    __poke32(cpu_vendor_str + 8, __peek32(regs + 8))
+    __poke8(cpu_vendor_str + 12, 0)
+
+    # Leaf 1: standard feature bits in ECX and EDX.
+    if cpu_max_leaf >= 1 {
+        __cpuid(1, 0, regs)
+        cpu_feat_ecx := __peek32(regs + 8)
+        cpu_feat_edx := __peek32(regs + 12)
+    }
+
+    # Leaf 7 subleaf 0: structured extended feature bits in EBX (e.g. AVX2).
+    if cpu_max_leaf >= 7 {
+        __cpuid(7, 0, regs)
+        cpu_ext7_ebx := __peek32(regs + 4)
+    }
+
+    # Extended leaves 0x80000000..0x80000004: 48-byte processor brand string.
+    __cpuid(0x80000000, 0, regs)
+    cpu_max_ext := __peek32(regs + 0)
+    if cpu_max_ext >= 0x80000004 {
+        alloc raw := kcalloc(64)
+        if raw != 0 {
+            alloc k := 0
+            loop k < 3 {
+                __cpuid(0x80000002 + k, 0, regs)
+                alloc dst := raw + k * 16
+                __poke32(dst + 0,  __peek32(regs + 0))
+                __poke32(dst + 4,  __peek32(regs + 4))
+                __poke32(dst + 8,  __peek32(regs + 8))
+                __poke32(dst + 12, __peek32(regs + 12))
+                k += 1
+            }
+            __poke8(raw + 48, 0)
+            # Trim leading whitespace and trailing spaces.
+            alloc start := 0
+            loop start < 48 {
+                alloc c := __peek8(raw + start)
+                if c != 32 and c != 9 {
+                    break
+                }
+                start += 1
+            }
+            alloc blen := cstr_len(raw + start)
+            loop blen > 0 and __peek8(raw + start + blen - 1) == 32 {
+                blen -= 1
+            }
+            if blen > 0 {
+                __memcpy(cpu_brand_str, raw + start, blen)
+                __poke8(cpu_brand_str + blen, 0)
+            } else {
+                cstr_copy(cpu_brand_str, cpu_vendor_str, 64)
+            }
+            kfree(raw)
+        } else {
+            cstr_copy(cpu_brand_str, cpu_vendor_str, 64)
+        }
+    } else {
+        cstr_copy(cpu_brand_str, cpu_vendor_str, 64)
+    }
+
+    kfree(regs)
+    return 1
+}
+
+proc cpu_calibrate_mhz() {
+    # Requires PIT interrupts enabled so pit_ticks advances at pit_hz (100 Hz).
+    if (__get_rflags() & 0x200) == 0 {
+        return cpu_mhz
+    }
+
+    # Synchronize to a fresh PIT tick boundary.
+    alloc s0 := pit_ticks
+    alloc guard := 1000
+    loop pit_ticks == s0 and guard > 0 {
+        __hlt()
+        guard -= 1
+    }
+    if pit_ticks == s0 {
+        return cpu_mhz
+    }
+
+    # Measure TSC delta across 10 PIT ticks (100 ms at 100 Hz = 100,000 us).
+    alloc base_tick := pit_ticks
+    alloc target_tick := base_tick + 10
+    alloc t0 := __rdtsc()
+    guard := 10_000
+    loop pit_ticks < target_tick and guard > 0 {
+        __hlt()
+        guard -= 1
+    }
+    alloc t1 := __rdtsc()
+
+    alloc elapsed_ticks := pit_ticks - base_tick
+    if elapsed_ticks <= 0 {
+        return cpu_mhz
+    }
+    if __ult(t1, t0) or t1 == t0 {
+        return cpu_mhz
+    }
+
+    alloc dt := t1 - t0
+    alloc hz := pit_hz
+    if hz <= 0 {
+        hz := 100
+    }
+    alloc elapsed_us := __udiv(elapsed_ticks * 1_000_000, hz)
+    if elapsed_us == 0 {
+        return cpu_mhz
+    }
+    alloc mhz := __udiv(dt, elapsed_us)
+    if mhz > 0 {
+        cpu_mhz := mhz
+    }
+    return cpu_mhz
+}
+
+proc cpu_append_feat(buf, max_len, name_omg) {
+    if cstr_len(buf) > 0 {
+        cstr_cat_omg(buf, " ", max_len)
+    }
+    return cstr_cat_omg(buf, name_omg, max_len)
+}
+
+proc cpu_has_feat_str(buf, max_len) {
+    if buf == 0 or max_len <= 0 {
+        return 0
+    }
+    __poke8(buf, 0)
+    if (cpu_feat_edx & 0x00000010) != 0 { cpu_append_feat(buf, max_len, "TSC") }
+    if (cpu_feat_edx & 0x00000200) != 0 { cpu_append_feat(buf, max_len, "APIC") }
+    if (cpu_feat_edx & 0x00800000) != 0 { cpu_append_feat(buf, max_len, "MMX") }
+    if (cpu_feat_edx & 0x02000000) != 0 { cpu_append_feat(buf, max_len, "SSE") }
+    if (cpu_feat_edx & 0x04000000) != 0 { cpu_append_feat(buf, max_len, "SSE2") }
+    if (cpu_feat_ecx & 0x00000001) != 0 { cpu_append_feat(buf, max_len, "SSE3") }
+    if (cpu_feat_ecx & 0x00000200) != 0 { cpu_append_feat(buf, max_len, "SSSE3") }
+    if (cpu_feat_ecx & 0x00080000) != 0 { cpu_append_feat(buf, max_len, "SSE4.1") }
+    if (cpu_feat_ecx & 0x00100000) != 0 { cpu_append_feat(buf, max_len, "SSE4.2") }
+    if (cpu_feat_ecx & 0x00800000) != 0 { cpu_append_feat(buf, max_len, "POPCNT") }
+    if (cpu_feat_ecx & 0x02000000) != 0 { cpu_append_feat(buf, max_len, "AES") }
+    if (cpu_feat_ecx & 0x10000000) != 0 { cpu_append_feat(buf, max_len, "AVX") }
+    if (cpu_ext7_ebx & 0x00000020) != 0 { cpu_append_feat(buf, max_len, "AVX2") }
+    if (cpu_feat_ecx & 0x40000000) != 0 { cpu_append_feat(buf, max_len, "RDRAND") }
+    return cstr_len(buf)
+}
+
+# === Real PCI Bus Enumerator (Configuration Mechanism #1) ===================
+
+proc pci_read32(bus, dev, fn, off) {
+    alloc addr := 0x80000000 | ((bus & 0xFF) << 16) | ((dev & 0x1F) << 11) | ((fn & 0x07) << 8) | (off & 0xFC)
+    alloc flags := hal_irq_save()
+    __outl(PCI_CFG_ADDR, addr)
+    alloc val := __inl(PCI_CFG_DATA)
+    hal_irq_restore(flags)
+    return val
+}
+
+proc pci_record_fn(bus, dev, fn, id_reg) {
+    if pci_dev_count >= PCI_MAX_DEVS {
+        return 0
+    }
+    alloc vid := id_reg & 0xFFFF
+    alloc did := __lsr(id_reg, 16) & 0xFFFF
+    alloc cls_reg := pci_read32(bus, dev, fn, 0x08)
+    alloc hdr_reg := pci_read32(bus, dev, fn, 0x0C)
+    alloc bar0 := pci_read32(bus, dev, fn, 0x10)
+    alloc bar1 := pci_read32(bus, dev, fn, 0x14)
+    alloc irq_reg := pci_read32(bus, dev, fn, 0x3C)
+
+    alloc ent := pci_table + pci_dev_count * PCI_ENTRY_SIZE
+    __poke8(ent + PCI_OFF_BUS, bus & 0xFF)
+    __poke8(ent + PCI_OFF_DEV, dev & 0xFF)
+    __poke8(ent + PCI_OFF_FN, fn & 0xFF)
+    __poke8(ent + PCI_OFF_IRQ, irq_reg & 0xFF)
+    __poke16(ent + PCI_OFF_VENDOR, vid)
+    __poke16(ent + PCI_OFF_DEVICE, did)
+    __poke8(ent + PCI_OFF_CLASS, __lsr(cls_reg, 24) & 0xFF)
+    __poke8(ent + PCI_OFF_SUBCLASS, __lsr(cls_reg, 16) & 0xFF)
+    __poke8(ent + PCI_OFF_PROGIF, __lsr(cls_reg, 8) & 0xFF)
+    __poke8(ent + PCI_OFF_REV, cls_reg & 0xFF)
+    __poke32(ent + PCI_OFF_BAR0, bar0)
+    __poke32(ent + PCI_OFF_BAR1, bar1)
+    __poke8(ent + PCI_OFF_HDRTYPE, __lsr(hdr_reg, 16) & 0xFF)
+    pci_dev_count += 1
+    return 1
+}
+
+proc pci_init() {
+    pci_dev_count := 0
+    if pci_table == 0 {
+        pci_table := kcalloc(PCI_MAX_DEVS * PCI_ENTRY_SIZE)
+    } else {
+        __memset(pci_table, 0, PCI_MAX_DEVS * PCI_ENTRY_SIZE)
+    }
+    if pci_table == 0 {
+        return 0
+    }
+
+    alloc bus := 0
+    loop bus < 8 {
+        alloc dev := 0
+        loop dev < 32 {
+            if pci_dev_count >= PCI_MAX_DEVS {
+                return pci_dev_count
+            }
+            alloc id0 := pci_read32(bus, dev, 0, 0x00)
+            alloc vid0 := id0 & 0xFFFF
+            if vid0 != 0xFFFF and vid0 != 0x0000 {
+                pci_record_fn(bus, dev, 0, id0)
+                alloc hdr0 := __lsr(pci_read32(bus, dev, 0, 0x0C), 16) & 0xFF
+                if (hdr0 & 0x80) != 0 {
+                    alloc fn := 1
+                    loop fn < 8 {
+                        if pci_dev_count >= PCI_MAX_DEVS {
+                            return pci_dev_count
+                        }
+                        alloc idf := pci_read32(bus, dev, fn, 0x00)
+                        alloc vidf := idf & 0xFFFF
+                        if vidf != 0xFFFF and vidf != 0x0000 {
+                            pci_record_fn(bus, dev, fn, idf)
+                        }
+                        fn += 1
+                    }
+                }
+            }
+            dev += 1
+        }
+        bus += 1
+    }
+    return pci_dev_count
+}
+
+proc pci_entry_ptr(idx) {
+    if pci_table == 0 or idx < 0 or idx >= pci_dev_count {
+        return 0
+    }
+    return pci_table + idx * PCI_ENTRY_SIZE
+}
+
+proc pci_vendor_omg(vid) {
+    if vid == 0x8086 { return "Intel" }
+    if vid == 0x80EE { return "VirtualBox" }
+    if vid == 0x1234 { return "QEMU/Bochs" }
+    if vid == 0x1AF4 { return "VirtIO" }
+    if vid == 0x1022 { return "AMD" }
+    if vid == 0x10DE { return "NVIDIA" }
+    if vid == 0x1002 { return "ATI/AMD" }
+    if vid == 0x1B36 { return "QEMU" }
+    if vid == 0x10EC { return "Realtek" }
+    if vid == 0x15AD { return "VMware" }
+    if vid == 0x1274 { return "Ensoniq" }
+    if vid == 0x106B { return "Apple" }
+    return "Unknown"
+}
+
+proc pci_class_omg(cls, sub) {
+    if cls == 0x01 {
+        if sub == 0x01 { return "IDE Controller" }
+        if sub == 0x06 { return "SATA/AHCI" }
+        if sub == 0x08 { return "NVMe Controller" }
+        if sub == 0x00 { return "SCSI Controller" }
+        return "Storage Ctrl"
+    }
+    if cls == 0x02 {
+        if sub == 0x00 { return "Ethernet NIC" }
+        return "Network Device"
+    }
+    if cls == 0x03 {
+        if sub == 0x00 { return "VGA Display" }
+        return "Display Ctrl"
+    }
+    if cls == 0x04 {
+        if sub == 0x01 or sub == 0x03 { return "Audio Device" }
+        return "Multimedia"
+    }
+    if cls == 0x05 {
+        return "Memory Ctrl"
+    }
+    if cls == 0x06 {
+        if sub == 0x00 { return "Host Bridge" }
+        if sub == 0x01 { return "ISA Bridge" }
+        if sub == 0x04 or sub == 0x09 { return "PCI Bridge" }
+        return "System Bridge"
+    }
+    if cls == 0x07 {
+        return "Serial/Comm"
+    }
+    if cls == 0x08 {
+        return "System Device"
+    }
+    if cls == 0x09 {
+        return "Input Device"
+    }
+    if cls == 0x0C {
+        if sub == 0x03 { return "USB Controller" }
+        if sub == 0x05 { return "SMBus Ctrl" }
+        return "Serial Bus"
+    }
+    return "PCI Device"
+}
+
+# === 4-Voice Polyphonic Synthesizer & Live Oscilloscope =====================
+
+proc synth_init() {
+    if synth_voices == 0 {
+        synth_voices := kcalloc(SYNTH_VOICES * SYNTH_VOICE_SIZE)
+    } else {
+        __memset(synth_voices, 0, SYNTH_VOICES * SYNTH_VOICE_SIZE)
+    }
+    if synth_sine_tbl == 0 {
+        synth_sine_tbl := kcalloc(256)
+    }
+    if synth_scope_buf == 0 {
+        synth_scope_buf := kcalloc(SYNTH_SCOPE_LEN)
+    } else {
+        __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
+    }
+    if synth_mix_buf == 0 {
+        synth_mix_buf := kcalloc(SB_HALF_BYTES * 8)
+    }
+    synth_scope_seq := 0
+
+    # Precompute 256-entry signed sine wave (-120..+120, stored biased +128)
+    # using Bhaskara's pure-integer approximation (max error < 0.2 LSB).
+    if synth_sine_tbl != 0 {
+        alloc i := 0
+        loop i < 256 {
+            alloc t := i
+            alloc neg := 0
+            if t >= 128 {
+                t -= 128
+                neg := 1
+            }
+            alloc p := t * (128 - t)
+            alloc num := 1920 * p
+            alloc den := 81920 - 4 * p
+            alloc v := __udiv(num + __lsr(den, 1), den)
+            if neg != 0 {
+                v := 0 - v
+            }
+            __poke8(synth_sine_tbl + i, (128 + v) & 0xFF)
+            i += 1
+        }
+    }
+    return 1
+}
+
+proc synth_wave_sample(wave, idx) {
+    if wave == WAVE_SINE {
+        return __peek8(synth_sine_tbl + idx) - 128
+    }
+    if wave == WAVE_SQUARE {
+        if idx < 128 {
+            return 96
+        }
+        return -96
+    }
+    if wave == WAVE_SAW {
+        return __lsr(idx * 240, 8) - 120
+    }
+    # WAVE_TRI (triangle wave -120..+120)
+    if idx < 64 {
+        return __lsr(idx * 120, 6)
+    }
+    if idx < 192 {
+        return 120 - __lsr((idx - 64) * 240, 7)
+    }
+    return __lsr((idx - 192) * 120, 6) - 120
+}
+
+proc synth_preview_scope(hz, wave, vol) {
+    if synth_scope_buf == 0 or synth_sine_tbl == 0 {
+        return 0
+    }
+    alloc phase_inc := __udiv(hz * 65536, SB_RATE)
+    alloc phase := 0
+    alloc flags := hal_irq_save()
+    alloc s := 0
+    loop s < SYNTH_SCOPE_LEN {
+        alloc idx := __lsr(phase, 8) & 0xFF
+        alloc raw := synth_wave_sample(wave, idx)
+        alloc m := (raw * vol * 3) >> 9
+        if m > 127 { m := 127 }
+        if m < -127 { m := -127 }
+        __poke8(synth_scope_buf + s, m & 0xFF)
+        phase := (phase + phase_inc) & 0xFFFF
+        s += 1
+    }
+    synth_scope_seq += 1
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc synth_preview_chord_scope(h1, h2, h3, wave, vol) {
+    if synth_scope_buf == 0 or synth_sine_tbl == 0 {
+        return 0
+    }
+    alloc inc1 := 0
+    alloc inc2 := 0
+    alloc inc3 := 0
+    if h1 > 0 { inc1 := __udiv(h1 * 65536, SB_RATE) }
+    if h2 > 0 { inc2 := __udiv(h2 * 65536, SB_RATE) }
+    if h3 > 0 { inc3 := __udiv(h3 * 65536, SB_RATE) }
+    alloc p1 := 0
+    alloc p2 := 0
+    alloc p3 := 0
+    alloc flags := hal_irq_save()
+    alloc s := 0
+    loop s < SYNTH_SCOPE_LEN {
+        alloc acc := 0
+        if inc1 != 0 {
+            acc += (synth_wave_sample(wave, __lsr(p1, 8) & 0xFF) * vol * 3) >> 9
+            p1 := (p1 + inc1) & 0xFFFF
+        }
+        if inc2 != 0 {
+            acc += (synth_wave_sample(wave, __lsr(p2, 8) & 0xFF) * vol * 3) >> 9
+            p2 := (p2 + inc2) & 0xFFFF
+        }
+        if inc3 != 0 {
+            acc += (synth_wave_sample(wave, __lsr(p3, 8) & 0xFF) * vol * 3) >> 9
+            p3 := (p3 + inc3) & 0xFFFF
+        }
+        if acc > 127 { acc := 127 }
+        if acc < -127 { acc := -127 }
+        __poke8(synth_scope_buf + s, acc & 0xFF)
+        s += 1
+    }
+    synth_scope_seq += 1
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc synth_mix_voice(v) {
+    if __peek32(v + SV_ACTIVE) == 0 {
+        return 0
+    }
+    alloc left := __peek64(v + SV_SAMPLES_LEFT)
+    if left <= 0 {
+        __poke32(v + SV_ACTIVE, 0)
+        return 0
+    }
+    alloc total := __peek64(v + SV_TOTAL_SAMP)
+    if total <= 0 {
+        total := 1
+    }
+    alloc wave := __peek32(v + SV_WAVE)
+    alloc vol := __peek32(v + SV_VOL)
+    alloc phase := __peek64(v + SV_PHASE)
+    alloc inc := __peek64(v + SV_PHASE_INC)
+
+    alloc count := left
+    if count > SB_HALF_BYTES {
+        count := SB_HALF_BYTES
+    }
+    alloc s := 0
+    loop s < count {
+        alloc idx := __lsr(phase, 8) & 0xFF
+        alloc raw := synth_wave_sample(wave, idx)
+        # Decay envelope across note duration + smooth 128-sample linear attack.
+        alloc env := __udiv(vol * left, total)
+        alloc played := total - left
+        if played < 128 {
+            env := __lsr(env * played, 7)
+        }
+        alloc sample := (raw * env * 3) >> 9
+        alloc slot := synth_mix_buf + s * 8
+        __poke64(slot, __peek64(slot) + sample)
+        phase := (phase + inc) & 0xFFFF
+        left -= 1
+        s += 1
+    }
+    __poke64(v + SV_PHASE, phase)
+    __poke64(v + SV_SAMPLES_LEFT, left)
+    if left <= 0 {
+        __poke32(v + SV_ACTIVE, 0)
+    }
+    return 1
+}
+
+proc synth_mix_half(dst) {
+    if synth_voices == 0 or synth_mix_buf == 0 or synth_sine_tbl == 0 {
+        __memset(dst, 0x80, SB_HALF_BYTES)
+        return 0
+    }
+
+    # Fast path when all voices are silent.
+    alloc has_any := 0
+    alloc i := 0
+    loop i < SYNTH_VOICES {
+        alloc v := synth_voices + i * SYNTH_VOICE_SIZE
+        if __peek32(v + SV_ACTIVE) != 0 and __peek64(v + SV_SAMPLES_LEFT) > 0 {
+            has_any := 1
+            break
+        }
+        i += 1
+    }
+    if has_any == 0 {
+        __memset(dst, 0x80, SB_HALF_BYTES)
+        if synth_scope_buf != 0 {
+            __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
+            synth_scope_seq += 1
+        }
+        return 0
+    }
+
+    __memset(synth_mix_buf, 0, SB_HALF_BYTES * 8)
+    i := 0
+    loop i < SYNTH_VOICES {
+        synth_mix_voice(synth_voices + i * SYNTH_VOICE_SIZE)
+        i += 1
+    }
+
+    # Clamp mixed signal to signed [-127, +127], bias to unsigned 8-bit PCM
+    # (128 = silence), and capture 128 contiguous samples into the scope buffer.
+    alloc s := 0
+    loop s < SB_HALF_BYTES {
+        alloc m := __peek64(synth_mix_buf + s * 8)
+        if m > 127 { m := 127 }
+        if m < -127 { m := -127 }
+        __poke8(dst + s, (128 + m) & 0xFF)
+        if synth_scope_buf != 0 and s >= 64 and s < 192 {
+            __poke8(synth_scope_buf + (s - 64), m & 0xFF)
+        }
+        s += 1
+    }
+    synth_scope_seq += 1
+    return 1
+}
+
+# === Sound Blaster 16 ISA DMA Hardware Driver (0x220, DMA Ch 1, IRQ 5) ======
+
+proc sb16_dsp_write(val) {
+    alloc spins := 100_000
+    loop spins > 0 {
+        if (__inb(SB_WRITE) & 0x80) == 0 {
+            __outb(SB_WRITE, val & 0xFF)
+            return 1
+        }
+        __pause()
+        spins -= 1
+    }
+    return 0
+}
+
+proc sb16_dsp_read() {
+    alloc spins := 100_000
+    loop spins > 0 {
+        if (__inb(SB_RSTAT) & 0x80) != 0 {
+            return __inb(SB_READ)
+        }
+        __pause()
+        spins -= 1
+    }
+    return -1
+}
+
+proc sb16_reset() {
+    __outb(SB_RESET, 1)
+    alloc w := 0
+    loop w < 12 {
+        __io_wait()
+        w += 1
+    }
+    __outb(SB_RESET, 0)
+
+    # Bounded probe: missing ISA hardware reads 0xFF on 0x22E/0x22A, never 0xAA.
+    alloc tries := 0
+    loop tries < 16 {
+        alloc spins := 10_000
+        alloc ready := 0
+        loop spins > 0 {
+            if (__inb(SB_RSTAT) & 0x80) != 0 {
+                ready := 1
+                break
+            }
+            __pause()
+            spins -= 1
+        }
+        if ready == 0 {
+            return 0
+        }
+        if __inb(SB_READ) == 0xAA {
+            return 1
+        }
+        tries += 1
+    }
+    return 0
+}
+
+proc sb16_dma_setup() {
+    alloc page := __lsr(SB_DMA_ADDR, 16) & 0xFF
+    alloc off := SB_DMA_ADDR & 0xFFFF
+    alloc cnt := SB_DMA_BYTES - 1
+
+    __outb(0x0A, 0x05)                    # Mask ISA DMA Channel 1
+    __outb(0x0C, 0x00)                    # Clear byte pointer flip-flop
+    __outb(0x0B, 0x59)                    # Ch 1, single mode, auto-init, RAM->device
+    __outb(0x83, page)                    # Ch 1 DMA page register (0x03)
+    __outb(0x02, off & 0xFF)              # Ch 1 start offset low byte
+    __outb(0x02, __lsr(off, 8) & 0xFF)    # Ch 1 start offset high byte
+    __outb(0x03, cnt & 0xFF)              # Ch 1 transfer count low byte (4095)
+    __outb(0x03, __lsr(cnt, 8) & 0xFF)    # Ch 1 transfer count high byte
+    __outb(0x0A, 0x01)                    # Unmask ISA DMA Channel 1
+    return 0
+}
+
+proc sb16_init() {
+    sb16_present := 0
+    sb16_ver_maj := 0
+    sb16_ver_min := 0
+    sb16_half    := 0
+    sb16_irqs    := 0
+
+    synth_init()
+    # Fill full 4 KiB ISA DMA buffer with unsigned 8-bit silence (0x80).
+    __memset(SB_DMA_ADDR, 0x80, SB_DMA_BYTES)
+
+    if sb16_reset() == 0 {
+        return 0
+    }
+
+    # Query DSP version (0xE1).
+    if sb16_dsp_write(0xE1) == 0 {
+        return 0
+    }
+    alloc maj := sb16_dsp_read()
+    alloc min := sb16_dsp_read()
+    if maj < 0 or min < 0 {
+        return 0
+    }
+    sb16_ver_maj := maj
+    sb16_ver_min := min
+
+    # Set comfortable SBPro/SB16 mixer master and voice DAC levels.
+    __outb(SB_MIXER_ADDR, 0x22)
+    __outb(SB_MIXER_DATA, 0xEE)
+    __outb(SB_MIXER_ADDR, 0x04)
+    __outb(SB_MIXER_DATA, 0xEE)
+
+    # Turn on DSP speaker output.
+    sb16_dsp_write(0xD1)
+
+    # Program ISA DMA Ch 1 and start continuous 8-bit auto-init DMA playback.
+    alloc flags := hal_irq_save()
+    sb16_dma_setup()
+    alloc half_cnt := SB_HALF_BYTES - 1
+    sb16_present := 1
+    if sb16_ver_maj >= 4 {
+        # SB16 DSP 4.xx: 0x41 sets output rate (hi, lo); 0xC6 starts 8-bit auto-init.
+        sb16_dsp_write(0x41)
+        sb16_dsp_write(__lsr(SB_RATE, 8) & 0xFF)
+        sb16_dsp_write(SB_RATE & 0xFF)
+        sb16_dsp_write(0xC6)
+        sb16_dsp_write(0x00)
+        sb16_dsp_write(half_cnt & 0xFF)
+        sb16_dsp_write(__lsr(half_cnt, 8) & 0xFF)
+    } else {
+        # Legacy SB 2.0 / Pro: time constant 165 (~11,025 Hz) + block size + 0x1C.
+        sb16_dsp_write(0x40)
+        sb16_dsp_write(165)
+        sb16_dsp_write(0x48)
+        sb16_dsp_write(half_cnt & 0xFF)
+        sb16_dsp_write(__lsr(half_cnt, 8) & 0xFF)
+        sb16_dsp_write(0x1C)
+    }
+    hal_irq_restore(flags)
+    return 1
+}
+
+proc sb16_on_irq() {
+    if sb16_present == 0 {
+        return 0
+    }
+    # Acknowledge 8-bit SB16 DSP interrupt.
+    __inb(SB_RSTAT)
+    sb16_irqs += 1
+    alloc dst := SB_DMA_ADDR + sb16_half * SB_HALF_BYTES
+    sb16_half := sb16_half ^ 1
+    synth_mix_half(dst)
+    return 0
+}
+
+# === High-Level Synthesizer & Sound Effects API =============================
+
+proc synth_note_vol(hz, ms, wave, vol) {
+    if hz < 20 or hz > 5000 or ms <= 0 {
+        return 0
+    }
+    alloc dur := ms
+    if dur > 10_000 {
+        dur := 10_000
+    }
+    if synth_voices == 0 {
+        synth_init()
+    }
+    alloc w := wave & 3
+    alloc vvol := vol
+    if vvol < 1 { vvol := 1 }
+    if vvol > 100 { vvol := 100 }
+
+    if sb16_present == 0 {
+        alloc ticks := __udiv(dur + 9, 10)
+        if ticks < 1 {
+            ticks := 1
+        }
+        beep_start(hz, ticks)
+        synth_preview_scope(hz, w, vvol)
+        return 1
+    }
+
+    if synth_voices == 0 {
+        return 0
+    }
+
+    alloc phase_inc := __udiv(hz * 65536, SB_RATE)
+    alloc total := __udiv(dur * SB_RATE, 1000)
+    if total < 64 {
+        total := 64
+    }
+
+    alloc flags := hal_irq_save()
+    alloc chosen := -1
+    alloc prev_active := 0
+    alloc quiet_idx := 0
+    alloc quiet_score := 0
+    alloc i := 0
+    loop i < SYNTH_VOICES {
+        alloc v := synth_voices + i * SYNTH_VOICE_SIZE
+        alloc act := __peek32(v + SV_ACTIVE)
+        alloc rem := __peek64(v + SV_SAMPLES_LEFT)
+        if act == 0 or rem <= 0 {
+            if chosen < 0 {
+                chosen := i
+            }
+        } else {
+            prev_active += 1
+            alloc score := rem * __peek32(v + SV_VOL)
+            if prev_active == 1 or score < quiet_score {
+                quiet_score := score
+                quiet_idx := i
+            }
+        }
+        i += 1
+    }
+    if chosen < 0 {
+        chosen := quiet_idx
+    }
+
+    alloc slot := synth_voices + chosen * SYNTH_VOICE_SIZE
+    __poke32(slot + SV_ACTIVE, 1)
+    __poke32(slot + SV_WAVE, w)
+    __poke32(slot + SV_VOL, vvol)
+    __poke32(slot + SV_HZ, hz)
+    __poke64(slot + SV_PHASE, 0)
+    __poke64(slot + SV_PHASE_INC, phase_inc)
+    __poke64(slot + SV_SAMPLES_LEFT, total)
+    __poke64(slot + SV_TOTAL_SAMP, total)
+    hal_irq_restore(flags)
+
+    if prev_active == 0 {
+        synth_preview_scope(hz, w, vvol)
+    }
+    return 1
+}
+
+proc synth_note(hz, ms, wave) {
+    return synth_note_vol(hz, ms, wave, 90)
+}
+
+proc synth_chord(h1, h2, h3, ms, wave) {
+    if ms <= 0 {
+        return 0
+    }
+    alloc dur := ms
+    if dur > 10_000 {
+        dur := 10_000
+    }
+    if synth_voices == 0 {
+        synth_init()
+    }
+    alloc w := wave & 3
+    if sb16_present == 0 {
+        alloc lead := h1
+        if lead <= 0 { lead := h2 }
+        if lead <= 0 { lead := h3 }
+        if lead > 0 {
+            alloc ticks := __udiv(dur + 9, 10)
+            if ticks < 1 { ticks := 1 }
+            beep_start(lead, ticks)
+        }
+        synth_preview_chord_scope(h1, h2, h3, w, 72)
+        return 1
+    }
+    if h1 > 0 { synth_note_vol(h1, dur, w, 72) }
+    if h2 > 0 { synth_note_vol(h2, dur, w, 72) }
+    if h3 > 0 { synth_note_vol(h3, dur, w, 72) }
+    return 1
+}
+
+proc synth_stop() {
+    alloc flags := hal_irq_save()
+    if synth_voices != 0 {
+        __memset(synth_voices, 0, SYNTH_VOICES * SYNTH_VOICE_SIZE)
+    }
+    if synth_scope_buf != 0 {
+        __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
+        synth_scope_seq += 1
+    }
+    hal_irq_restore(flags)
+    beep_off()
+    return 0
+}
+
+proc synth_boot_chime() {
+    # Lush rising C-major startup chord (C4=262, E4=330, G4=392, C5=523 Hz).
+    if sb16_present == 0 {
+        synth_preview_chord_scope(262, 392, 523, WAVE_SINE, 72)
+        beep_start(523, 12)
+        return 1
+    }
+    synth_note_vol(262, 950, WAVE_SINE, 68)
+    synth_note_vol(330, 850, WAVE_TRI,  64)
+    synth_note_vol(392, 760, WAVE_SINE, 64)
+    synth_note_vol(523, 680, WAVE_TRI,  68)
+    return 1
+}
+
+proc synth_sfx(kind) {
+    # 0=UI click, 1=window open, 2=save chime, 3=snake eat, 4=snake crash
+    if kind == 0 {
+        return synth_note_vol(1200, 28, WAVE_TRI, 48)
+    }
+    if kind == 1 {
+        if sb16_present != 0 {
+            synth_note_vol(440, 110, WAVE_SINE, 55)
+        }
+        return synth_note_vol(659, 130, WAVE_TRI, 52)
+    }
+    if kind == 2 {
+        return synth_chord(523, 659, 784, 240, WAVE_SINE)
+    }
+    if kind == 3 {
+        if sb16_present != 0 {
+            synth_note_vol(880, 75, WAVE_SQUARE, 55)
+        }
+        return synth_note_vol(1319, 95, WAVE_TRI, 52)
+    }
+    if kind == 4 {
+        if sb16_present != 0 {
+            synth_note_vol(140, 280, WAVE_SAW, 82)
+        }
+        return synth_note_vol(98, 320, WAVE_SQUARE, 68)
+    }
+    return synth_note_vol(660, 60, WAVE_SINE, 55)
+}
+
+proc synth_active_voices() {
+    if sb16_present == 0 {
+        if beep_active != 0 {
+            return 1
+        }
+        return 0
+    }
+    if synth_voices == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc cnt := 0
+    alloc i := 0
+    loop i < SYNTH_VOICES {
+        alloc v := synth_voices + i * SYNTH_VOICE_SIZE
+        if __peek32(v + SV_ACTIVE) != 0 and __peek64(v + SV_SAMPLES_LEFT) > 0 {
+            cnt += 1
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return cnt
+}

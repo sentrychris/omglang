@@ -14,4 +14,5 @@ exec qemu-system-x86_64 \
     -drive "format=raw,file=$IMG" \
     -serial stdio \
     -vga std \
+    -device sb16 \
     "$@"

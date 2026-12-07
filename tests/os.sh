@@ -1,5 +1,5 @@
 #!/bin/bash
-# OMG-OS bare-metal 64-bit OS build & disk-image verification suite (tools/os/).
+# OMG-OS 2.0 bare-metal 64-bit OS build & disk-image verification suite (tools/os/).
 #
 # 1. Static-checks tools/os/build_os.omg with `omg --check`.
 # 2. AOT-builds tools/os/build_os.omg and builds default omgos.{img,vhd}.
@@ -7,13 +7,15 @@
 #    exact 16 MiB / 16 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS v1 superblock at
-#    LBA 2048, all 6 starter files in LBA 2049..2063 & their data slots, and
-#    Microsoft Fixed VHD footer + one's-complement checksum.
+#    LBA 2048, all 10 starter files in slots 0..9 of LBA 2049..2063 & their
+#    data slots (LBA 2048 + 16 + slot * 128), and Microsoft Fixed VHD footer +
+#    one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
 #    valid custom.{img,vhd} images with a distinct kernel-derived VHD UUID.
-# 5. Syntax-checks tools/os/run-qemu.sh via `bash -n`.
+# 5. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies `-device sb16`.
 # 6. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
-#    on Windows (verifies COM1 self-test, OMG-VM fib(15)=610, Desktop ready).
+#    on Windows (verifies COM1 self-test: CPUID/MHz, PCI scan, PIT preemption,
+#    OMG-VM fib(15)=610 & sysinfo.omg, SB16 DMA audio, Desktop ready, PNG).
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -65,9 +67,9 @@ assert_contains "build_os reports kernel_main & isr_dispatch @ 0x100000" "Kernel
 
 omgos_ksize=$(printf '%s\n' "$img_out" | sed -n 's/.*image=\([0-9][0-9]*\) B.*/\1/p' | head -n 1)
 if [ -n "$omgos_ksize" ] && [ "$omgos_ksize" -gt 0 ] && [ "$omgos_ksize" -lt 1040384 ]; then
-    pass "default kernel image size within 1,016 KiB budget (${omgos_ksize} B)"
+    pass "OMG-OS 2.0 kernel image size within 1,016 KiB budget (${omgos_ksize} B / 1,040,384 B)"
 else
-    fail "default kernel image size within 1,016 KiB budget" "ksize='$omgos_ksize' out=$img_out"
+    fail "OMG-OS 2.0 kernel image size within 1,016 KiB budget (< 1,040,384 B)" "ksize='$omgos_ksize' out=$img_out"
 fi
 
 # === Pure-OMG Binary Verification of omgos.img & omgos.vhd ===================
@@ -234,17 +236,21 @@ proc main() {
         bad("superblock", f"magic={sb_magic} nul={sb_nul} ver={sb_ver} max={sb_max} drel={sb_drel} tsec={sb_tsec}")
     }
 
-    # 6. All 6 starter files in LBA 2049..2063 directory entries & data slots
+    # 6. All 10 starter files at slots 0..9 in LBA 2049..2063 & data at 2048 + 16 + slot * 128
     alloc dir := read_at(hi, (FS_LBA_START + 1) * SECTOR_SIZE, 15 * SECTOR_SIZE)
-    alloc expected := {
-        "readme.txt": "Welcome to OMG-OS",
-        "hello.omg": "Hello from OMG-OS!",
-        "fib.omg": "fib(15)",
-        "primes.omg": "is_prime",
-        "melody.omg": "beep(",
-        "notes.txt": "OMGFS v1",
-    }
-    alloc found := {}
+    alloc expected := [
+        ["readme.txt", "Welcome to OMG-OS 2.0"],
+        ["hello.omg", "Hello from OMG-OS!"],
+        ["fib.omg", "fib(15)"],
+        ["primes.omg", "is_prime"],
+        ["melody.omg", "beep("],
+        ["notes.txt", "OMGFS v1"],
+        ["plasma.omg", "OMG Plasma"],
+        ["mandelbrot.omg", "Mandelbrot"],
+        ["bounce.omg", "Neon Orbs"],
+        ["sysinfo.omg", "cpu_mhz()"],
+    ]
+    alloc expected_cnt := length(expected)
     alloc active_cnt := 0
     alloc fs_err := ""
 
@@ -252,7 +258,13 @@ proc main() {
     loop slot < FS_MAX_FILES {
         alloc ent := slot * 64
         alloc flags := u32_le(dir, ent + 32)
-        if flags != 0 {
+        if slot < expected_cnt {
+            alloc exp_name := expected[slot][0]
+            alloc exp_marker := expected[slot][1]
+            if flags != 1 {
+                fs_err := f"slot {slot} ({exp_name}) expected flags=1, got {flags}"
+                break
+            }
             active_cnt += 1
             alloc fname := cstr_from_bytes(dir, ent, 32)
             alloc start_rel := u32_le(dir, ent + 36)
@@ -260,8 +272,8 @@ proc main() {
             alloc mtime := u32_le(dir, ent + 44)
             alloc want_rel := FS_DATA_REL + slot * FS_SLOT_SECTORS
 
-            if flags != 1 {
-                fs_err := f"slot {slot} ({fname}) bad flags={flags}"
+            if fname != exp_name {
+                fs_err := f"slot {slot} expected filename '{exp_name}', got '{fname}'"
                 break
             }
             if start_rel != want_rel {
@@ -277,32 +289,30 @@ proc main() {
                 break
             }
             alloc fdata := read_at(hi, (FS_LBA_START + start_rel) * SECTOR_SIZE, fsize)
-            alloc ftext := bytes_to_string(fdata)
-            if has_key(expected, fname) {
-                alloc marker := expected[fname]
-                if str_find(ftext, marker) < 0 {
-                    fs_err := f"file {fname} missing marker '{marker}'"
-                    break
-                }
+            if length(fdata) != fsize or count_nonzero(fdata) == 0 {
+                fs_err := f"slot {slot} ({fname}) empty/short payload at LBA {FS_LBA_START + start_rel}"
+                break
             }
-            found[fname] := fsize
+            alloc ftext := bytes_to_string(fdata)
+            if str_find(ftext, exp_marker) < 0 {
+                fs_err := f"slot {slot} ({fname}) missing marker '{exp_marker}'"
+                break
+            }
+        } else {
+            if flags != 0 {
+                alloc extra_name := cstr_from_bytes(dir, ent, 32)
+                fs_err := f"unexpected active slot {slot} ({extra_name}) flags={flags}"
+                break
+            }
         }
         slot += 1
     }
 
-    if fs_err == "" {
-        for req_name in expected {
-            if has_key(found, req_name) == false {
-                fs_err := f"missing starter file '{req_name}'"
-                break
-            }
-        }
-    }
-    if fs_err == "" and active_cnt != 6 {
-        fs_err := f"expected 6 active files, got {active_cnt}"
+    if fs_err == "" and active_cnt != expected_cnt {
+        fs_err := f"expected {expected_cnt} active files, got {active_cnt}"
     }
     if fs_err == "" {
-        ok("omgfs_files", f"6/6 starter files verified (active={active_cnt})")
+        ok("omgfs_files", f"{expected_cnt}/{expected_cnt} starter files verified at slots 0..9 (active={active_cnt})")
     } else {
         bad("omgfs_files", fs_err)
     }
@@ -390,9 +400,9 @@ check_verify_tag() {
 check_verify_tag sizes       "omgos.img is 16,777,216 B & omgos.vhd is 16,777,728 B" "$verify_out"
 check_verify_tag mbr         "MBR signature 0x55 0xAA & active OMGFS partition 1 (LBA 2048, 30720 sectors)" "$verify_out"
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
-check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB" "$verify_out"
+check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS v1 superblock at LBA 2048 (OMGFS01, v1, 120 files, rel=16, 30720 secs)" "$verify_out"
-check_verify_tag omgfs_files "All 6 starter files present in LBA 2049..2063 with valid data slots" "$verify_out"
+check_verify_tag omgfs_files "All 10 starter files present at slots 0..9 in LBA 2049..2063 with valid data slots" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 481/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 assert_eq "Pure-OMG image verifier exits 0" "0" "$verify_rc"
@@ -446,6 +456,9 @@ else
     fail "tools/os/run-qemu.sh passes bash -n syntax check" "$qemu_chk"
 fi
 
+qemu_src=$(cat tools/os/run-qemu.sh)
+assert_contains "tools/os/run-qemu.sh configures Sound Blaster 16 audio (-device sb16)" "-device sb16" "$qemu_src"
+
 # === Optional Live Hypervisor Boot Check (OMG_OS_LIVE_BOOT=1) ================
 if [ "${OMG_OS_LIVE_BOOT:-0}" = "1" ] && [ -n "$OMG_WINDOWS" ]; then
     vbox_found=0
@@ -478,8 +491,12 @@ if [ "${OMG_OS_LIVE_BOOT:-0}" = "1" ] && [ -n "$OMG_WINDOWS" ]; then
 
         if [ -f "$live_log" ]; then
             ser_log=$(tr -d '\r' < "$live_log")
+            assert_contains "COM1 log verifies real CPUID & calibrated MHz" "[SELFTEST] CPU:" "$ser_log"
+            assert_contains "COM1 log verifies real PCI bus enumeration" "[SELFTEST] PCI:" "$ser_log"
             assert_contains "COM1 log verifies PIT preemptive ticks" "[SELFTEST] PIT ticks=" "$ser_log"
             assert_contains "COM1 log verifies OMG-VM fib.omg -> fib(15) = 610" "[SELFTEST] OMG-VM fib.omg (rc=0) -> fib(15) = 610" "$ser_log"
+            assert_contains "COM1 log verifies OMG-VM 2.0 sysinfo.omg (rc=0)" "[SELFTEST] OMG-VM sysinfo.omg (rc=0)" "$ser_log"
+            assert_contains "COM1 log verifies Sound Blaster 16 ISA DMA presence" "[SELFTEST] SB16: present=1" "$ser_log"
             assert_contains "COM1 log verifies Desktop ready" "[OMG-OS] Desktop ready" "$ser_log"
         else
             fail "VirtualBox headless boot produced COM1 serial log" "$vbox_out"

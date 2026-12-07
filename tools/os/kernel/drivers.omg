@@ -2,7 +2,7 @@
 #
 # OMG-OS Hardware Device Drivers & Persistent Filesystem (raw-mode x86-64):
 #   - PS/2 Keyboard (IRQ 1, Scancode Set 1 + E0 extended keys + modifiers)
-#   - PS/2 Mouse (IRQ 12, 3-byte packet sync & screen-clamped pointer)
+#   - PS/2 Mouse (IRQ 12, 3/4-byte IntelliMouse scroll wheel & screen-clamped pointer)
 #   - ATA PIO Primary Master (LBA28 sector read/write + cache flush)
 #   - OMGFS v1 persistent disk filesystem (120 files x 64 KiB max)
 
@@ -89,6 +89,9 @@ alloc mouse_ready       := 0
 alloc mouse_cycle       := 0
 alloc mouse_b0          := 0
 alloc mouse_b1          := 0
+alloc mouse_b2          := 0
+alloc mouse_has_wheel   := 0
+alloc mouse_wheel       := 0
 
 # === ATA & Filesystem Globals ===============================================
 
@@ -358,6 +361,22 @@ proc mouse_read() {
     return __inb(KBD_DATA_PORT)
 }
 
+proc mouse_set_rate(rate) {
+    mouse_write(0xF3)
+    mouse_read()
+    mouse_write(rate)
+    mouse_read()
+    return 0
+}
+
+proc mouse_take_wheel() {
+    alloc flags := hal_irq_save()
+    alloc w := mouse_wheel
+    mouse_wheel := 0
+    hal_irq_restore(flags)
+    return w
+}
+
 proc mouse_init() {
     # Flush any pending output bytes before configuring the auxiliary port.
     alloc spins := 64
@@ -383,9 +402,26 @@ proc mouse_init() {
     mouse_wait_write()
     __outb(KBD_DATA_PORT, st)
 
-    # Set default parameters and enable packet streaming.
+    # Set default parameters, probe Microsoft IntelliMouse scroll wheel, then stream.
     mouse_write(0xF6)
     mouse_read()
+
+    # IntelliMouse magic sample-rate sequence: 200, 100, 80 -> device ID 3 enables 4-byte packets.
+    mouse_has_wheel := 0
+    mouse_wheel     := 0
+    mouse_set_rate(200)
+    mouse_set_rate(100)
+    mouse_set_rate(80)
+    mouse_write(0xF2)
+    alloc ack := mouse_read()
+    alloc dev_id := ack
+    if ack == 0xFA {
+        dev_id := mouse_read()
+    }
+    if dev_id == 3 {
+        mouse_has_wheel := 1
+    }
+
     mouse_write(0xF4)
     mouse_read()
 
@@ -404,6 +440,7 @@ proc mouse_init() {
     mouse_cycle     := 0
     mouse_b0        := 0
     mouse_b1        := 0
+    mouse_b2        := 0
     mouse_dirty     := 1
     mouse_ready     := 1
     return 0
@@ -430,6 +467,16 @@ proc mouse_on_irq() {
         mouse_cycle := 2
         return 0
     }
+    alloc b3 := 0
+    if mouse_cycle == 2 {
+        mouse_b2 := d
+        if mouse_has_wheel != 0 {
+            mouse_cycle := 3
+            return 0
+        }
+    } else {
+        b3 := d
+    }
 
     mouse_cycle := 0
     # Drop packets with X or Y overflow set.
@@ -441,9 +488,26 @@ proc mouse_on_irq() {
     if (mouse_b0 & 0x10) != 0 {
         dx -= 256
     }
-    alloc dy := d
+    alloc dy := mouse_b2
     if (mouse_b0 & 0x20) != 0 {
         dy -= 256
+    }
+
+    # IntelliMouse Z-axis scroll wheel (signed low 4 bits of byte 3):
+    # PS/2 sends dz < 0 for scroll UP and dz > 0 for scroll DOWN, so
+    # subtracting dz accumulates positive (+1) for UP and negative (-1) for DOWN.
+    # Require valid 8-bit sign-extended 4-bit delta (-8..+7 => 0..7 or 248..255)
+    # so any transient 1-packet desync never injects a spurious jump.
+    if mouse_has_wheel != 0 {
+        if b3 <= 7 or b3 >= 248 {
+            alloc dz := b3 & 0x0F
+            if dz >= 8 {
+                dz -= 16
+            }
+            if dz != 0 {
+                mouse_wheel -= dz
+            }
+        }
     }
 
     alloc max_x := bi_fb_w - 1
@@ -899,6 +963,88 @@ proc fs_delete(name_cstr) {
     __memset(ent, 0, FS_ENTRY_SIZE)
     if fs_disk_ok != 0 {
         if ata_write_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
+            return 0
+        }
+    }
+    return 1
+}
+
+proc fs_used_bytes() {
+    if fs_dir_buf == 0 {
+        return 0
+    }
+    alloc total := 0
+    alloc i := 0
+    loop i < FS_MAX_FILES {
+        alloc ent := fs_slot_ptr(i)
+        if __peek32(ent + FSE_FLAGS) != 0 {
+            total += __peek32(ent + FSE_SIZE)
+        }
+        i += 1
+    }
+    return total
+}
+
+proc fs_copy(src_cstr, dst_cstr) {
+    if fs_mounted == 0 or fs_disk_ok == 0 or fs_dir_buf == 0 or src_cstr == 0 or dst_cstr == 0 {
+        return 0
+    }
+    alloc dlen := cstr_len(dst_cstr)
+    if dlen == 0 or dlen > 31 {
+        return 0
+    }
+    alloc src_idx := fs_find(src_cstr)
+    if src_idx < 0 {
+        return 0
+    }
+    alloc fsize := __peek32(fs_slot_ptr(src_idx) + FSE_SIZE)
+    if fsize > FS_MAX_FILE_BYTES {
+        fsize := FS_MAX_FILE_BYTES
+    }
+    if fsize == 0 {
+        return fs_write(dst_cstr, 0, 0)
+    }
+
+    alloc buf := kmalloc(fsize)
+    if buf == 0 {
+        return 0
+    }
+    alloc rd := fs_read(src_cstr, buf, fsize)
+    alloc ok := 0
+    if rd >= 0 {
+        ok := fs_write(dst_cstr, buf, rd)
+    }
+    kfree(buf)
+    return ok
+}
+
+proc fs_rename(old_cstr, new_cstr) {
+    if fs_mounted == 0 or fs_dir_buf == 0 or old_cstr == 0 or new_cstr == 0 {
+        return 0
+    }
+    alloc nlen := cstr_len(new_cstr)
+    if nlen == 0 or nlen > 31 {
+        return 0
+    }
+    alloc idx := fs_find(old_cstr)
+    if idx < 0 {
+        return 0
+    }
+    if fs_find(new_cstr) >= 0 {
+        return 0
+    }
+
+    alloc ent := fs_slot_ptr(idx)
+    if fs_io_buf != 0 {
+        __memcpy(fs_io_buf, ent + FSE_NAME, 32)
+    }
+    __memset(ent + FSE_NAME, 0, 32)
+    cstr_copy(ent + FSE_NAME, new_cstr, 32)
+    if fs_disk_ok != 0 {
+        if ata_write_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
+            if fs_io_buf != 0 {
+                __memcpy(ent + FSE_NAME, fs_io_buf, 32)
+            }
             return 0
         }
     }

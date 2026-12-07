@@ -104,6 +104,25 @@ alloc VM_MAX_DEPTH      := 32
 alloc VM_MAX_EXPR_DEPTH := 64
 alloc VM_MAX_BRACES     := 128
 alloc VM_STEP_LIMIT     := 200000
+alloc VM_MAX_STEPS      := 2000000  # Per-frame step limit when gfx canvas is active
+
+# === Dynamic Integer Array Arena Constants ==================================
+
+alloc VM_MAX_ARRAYS     := 64
+alloc VM_ARR_HDR_SIZE   := 16       # +0 base_off (slot index), +8 len
+alloc VM_ARR_OFF_BASE   := 0
+alloc VM_ARR_OFF_LEN    := 8
+alloc VM_ARR_POOL_SLOTS := 32768    # 256 KiB of i64 values
+alloc VM_ARR_MAX_LEN    := 16384
+
+# === Shared Graphical App Canvas Constants ==================================
+
+alloc VM_GFX_MAX_W      := 384
+alloc VM_GFX_MAX_H      := 260
+alloc VM_GFX_BUF_BYTES  := 399360   # 384 * 260 * 4 (u32 0x00RRGGBB pixels)
+alloc VM_GFX_MIN_W      := 64
+alloc VM_GFX_MIN_H      := 64
+alloc VM_GFX_TITLE_SIZE := 64
 
 # === Interpreter Globals ====================================================
 
@@ -115,6 +134,31 @@ alloc vm_procs          := 0
 alloc vm_arg_stack      := 0
 alloc vm_tmp_buf        := 0
 alloc vm_int64_min      := 0
+
+alloc vm_arr_hdrs       := 0
+alloc vm_arr_pool       := 0
+alloc vm_arr_count      := 0
+alloc vm_arr_pool_used  := 0
+
+alloc vm_sin_tbl        := 0
+alloc vm_rng_state      := 0
+
+# === Shared Graphical Canvas State (read/updated by gui.omg / apps_ext.omg) =
+
+alloc vm_gfx_buf        := 0
+alloc vm_gfx_w          := 384
+alloc vm_gfx_h          := 260
+alloc vm_gfx_active     := 0
+alloc vm_gfx_dirty      := 0
+alloc vm_gfx_open_req   := 0
+alloc vm_gfx_title      := 0
+alloc vm_gfx_mx         := 0
+alloc vm_gfx_my         := 0
+alloc vm_gfx_mbtn       := 0
+alloc vm_gfx_last_key   := 0
+alloc vm_gfx_stop       := 0
+alloc vm_gfx_present_cb := 0
+alloc vm_gfx_text_cb    := 0
 
 alloc vm_tok_count      := 0
 alloc vm_str_used       := 0
@@ -132,6 +176,7 @@ alloc vm_steps          := 0
 alloc vm_dry_run        := 0
 
 alloc vm_err            := 0
+alloc vm_stopped        := 0
 alloc vm_ret_flag       := 0
 alloc vm_ret_type       := 3
 alloc vm_ret_val        := 0
@@ -226,6 +271,20 @@ proc vm_step_exceeded() {
 
 proc vm_tick_step() {
     vm_steps += 1
+    if vm_gfx_active != 0 {
+        if (vm_steps & 1023) == 0 {
+            if vm_gfx_stop != 0 {
+                vm_stopped := 1
+                vm_err := 1
+                return 0
+            }
+        }
+        if vm_steps > VM_MAX_STEPS {
+            vm_step_exceeded()
+            return 0
+        }
+        return 1
+    }
     if vm_steps > VM_STEP_LIMIT {
         vm_step_exceeded()
         return 0
@@ -1416,7 +1475,606 @@ proc vm_builtin_check_arity(argc, want, line) {
     return 1
 }
 
+proc vm_arg_int(idx, line) {
+    return vm_as_int(vm_arg_type(idx), vm_arg_val(idx), line)
+}
+
+# === Dynamic Integer Arrays, Math/PRNG & Graphical Canvas Helpers ===========
+
+proc vm_init_sin_table() {
+    # Exact quarter-wave lookup table: round(256 * sin(deg * pi / 180)) for 0..90.
+    # Packed 4 x u16 little-endian values per 64-bit store (184 bytes total).
+    __poke64(vm_sin_tbl + 0,   0x000D000900040000)
+    __poke64(vm_sin_tbl + 8,   0x001F001B00160012)
+    __poke64(vm_sin_tbl + 16,  0x0031002C00280024)
+    __poke64(vm_sin_tbl + 24,  0x0042003E003A0035)
+    __poke64(vm_sin_tbl + 32,  0x0053004F004B0047)
+    __poke64(vm_sin_tbl + 40,  0x00640060005C0058)
+    __poke64(vm_sin_tbl + 48,  0x00740070006C0068)
+    __poke64(vm_sin_tbl + 56,  0x00840080007C0078)
+    __poke64(vm_sin_tbl + 64,  0x0093008F008B0088)
+    __poke64(vm_sin_tbl + 72,  0x00A1009E009A0096)
+    __poke64(vm_sin_tbl + 80,  0x00AF00AB00A800A5)
+    __poke64(vm_sin_tbl + 88,  0x00BB00B800B500B2)
+    __poke64(vm_sin_tbl + 96,  0x00C700C400C100BE)
+    __poke64(vm_sin_tbl + 104, 0x00D200CF00CC00CA)
+    __poke64(vm_sin_tbl + 112, 0x00DB00D900D700D4)
+    __poke64(vm_sin_tbl + 120, 0x00E400E200E000DE)
+    __poke64(vm_sin_tbl + 128, 0x00EC00EA00E800E6)
+    __poke64(vm_sin_tbl + 136, 0x00F200F100EF00ED)
+    __poke64(vm_sin_tbl + 144, 0x00F700F600F500F3)
+    __poke64(vm_sin_tbl + 152, 0x00FB00FA00F900F8)
+    __poke64(vm_sin_tbl + 160, 0x00FE00FE00FD00FC)
+    __poke64(vm_sin_tbl + 168, 0x010000FF00FF00FF)
+    __poke64(vm_sin_tbl + 176, 0x0000010001000100)
+    return 0
+}
+
+proc vm_rand_next() {
+    alloc s := vm_rng_state
+    if s == 0 {
+        s := __rdtsc() | 1
+    }
+    s := s ^ (s << 13)
+    s := s ^ __lsr(s, 7)
+    s := s ^ (s << 17)
+    vm_rng_state := s
+    return s
+}
+
+proc vm_sin256(deg) {
+    if vm_sin_tbl == 0 {
+        return 0
+    }
+    alloc d := deg
+    if d >= 360 and d < 720 {
+        d -= 360
+    } elif d < 0 and d >= -360 {
+        d += 360
+    } elif d < 0 or d >= 360 {
+        d := vm_floor_mod(d, 360)
+    }
+    alloc neg := 0
+    if d >= 180 {
+        d -= 180
+        neg := 1
+    }
+    if d > 90 {
+        d := 180 - d
+    }
+    alloc v := __peek16(vm_sin_tbl + d * 2)
+    if neg != 0 {
+        return 0 - v
+    }
+    return v
+}
+
+proc vm_clamp_u8(v) {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v
+}
+
+proc vm_isqrt(n) {
+    if n <= 0 {
+        return 0
+    }
+    if n < 4 {
+        return 1
+    }
+    alloc x := n
+    alloc y := __lsr(x + 1, 1)
+    loop y < x {
+        x := y
+        y := __lsr(x + __udiv(n, x), 1)
+    }
+    return x
+}
+
+proc vm_arr_new(n, line) {
+    if n < 0 or n > VM_ARR_MAX_LEN {
+        vm_error_omg(line, "arr_new() length out of range (0..16384)")
+        return 0
+    }
+    if vm_arr_count >= VM_MAX_ARRAYS {
+        vm_error_omg(line, "arr_new() array table limit (64) exceeded")
+        return 0
+    }
+    if vm_arr_pool_used + n > VM_ARR_POOL_SLOTS {
+        vm_error_omg(line, "arr_new() array pool exhausted")
+        return 0
+    }
+    alloc id := vm_arr_count
+    alloc base_off := vm_arr_pool_used
+    vm_arr_count += 1
+    vm_arr_pool_used += n
+    alloc hdr := vm_arr_hdrs + id * VM_ARR_HDR_SIZE
+    __poke64(hdr + VM_ARR_OFF_BASE, base_off)
+    __poke64(hdr + VM_ARR_OFF_LEN, n)
+    if n > 0 {
+        __memset(vm_arr_pool + base_off * 8, 0, n * 8)
+    }
+    return id
+}
+
+proc vm_arr_len(id) {
+    if id < 0 or id >= vm_arr_count {
+        return 0
+    }
+    return __peek64(vm_arr_hdrs + id * VM_ARR_HDR_SIZE + VM_ARR_OFF_LEN)
+}
+
+proc vm_arr_get(id, idx) {
+    if id < 0 or id >= vm_arr_count or idx < 0 {
+        return 0
+    }
+    alloc hdr := vm_arr_hdrs + id * VM_ARR_HDR_SIZE
+    alloc alen := __peek64(hdr + VM_ARR_OFF_LEN)
+    if idx >= alen {
+        return 0
+    }
+    alloc base_off := __peek64(hdr + VM_ARR_OFF_BASE)
+    return __peek64(vm_arr_pool + (base_off + idx) * 8)
+}
+
+proc vm_arr_set(id, idx, val) {
+    if id >= 0 and id < vm_arr_count and idx >= 0 {
+        alloc hdr := vm_arr_hdrs + id * VM_ARR_HDR_SIZE
+        alloc alen := __peek64(hdr + VM_ARR_OFF_LEN)
+        if idx < alen {
+            alloc base_off := __peek64(hdr + VM_ARR_OFF_BASE)
+            __poke64(vm_arr_pool + (base_off + idx) * 8, val)
+        }
+    }
+    return val
+}
+
+proc vm_gfx_open(title_cstr, w, h) {
+    alloc cw := w
+    alloc ch := h
+    if cw < VM_GFX_MIN_W { cw := VM_GFX_MIN_W }
+    if cw > VM_GFX_MAX_W { cw := VM_GFX_MAX_W }
+    if ch < VM_GFX_MIN_H { ch := VM_GFX_MIN_H }
+    if ch > VM_GFX_MAX_H { ch := VM_GFX_MAX_H }
+
+    vm_gfx_w := cw
+    vm_gfx_h := ch
+    if vm_gfx_title != 0 {
+        cstr_copy(vm_gfx_title, title_cstr, VM_GFX_TITLE_SIZE)
+    }
+    if vm_gfx_buf != 0 {
+        __memset32(vm_gfx_buf, 0x00101420, cw * ch)
+    }
+    vm_gfx_active := 1
+    vm_gfx_open_req := 1
+    vm_gfx_dirty := 1
+    vm_gfx_stop := 0
+    vm_gfx_last_key := 0
+    return 1
+}
+
+proc vm_gfx_clear(col) {
+    if vm_gfx_buf != 0 and vm_gfx_w > 0 and vm_gfx_h > 0 {
+        __memset32(vm_gfx_buf, col & 0xFFFFFF, vm_gfx_w * vm_gfx_h)
+    }
+    return 0
+}
+
+proc vm_gfx_plot(x, y, col) {
+    if vm_gfx_buf == 0 {
+        return 0
+    }
+    if x >= 0 and x < vm_gfx_w and y >= 0 and y < vm_gfx_h {
+        __poke32(vm_gfx_buf + (y * vm_gfx_w + x) * 4, col & 0xFFFFFF)
+    }
+    return 0
+}
+
+proc vm_gfx_fill_rect(x, y, w, h, col) {
+    if vm_gfx_buf == 0 or w <= 0 or h <= 0 {
+        return 0
+    }
+    if x >= vm_gfx_w or y >= vm_gfx_h {
+        return 0
+    }
+    alloc x0 := x
+    alloc y0 := y
+    alloc x1 := x + w
+    alloc y1 := y + h
+    if x0 < 0 { x0 := 0 }
+    if y0 < 0 { y0 := 0 }
+    if x1 > vm_gfx_w { x1 := vm_gfx_w }
+    if y1 > vm_gfx_h { y1 := vm_gfx_h }
+    alloc cw := x1 - x0
+    if cw <= 0 or y0 >= y1 {
+        return 0
+    }
+    alloc c := col & 0xFFFFFF
+    alloc row := y0
+    loop row < y1 {
+        __memset32(vm_gfx_buf + (row * vm_gfx_w + x0) * 4, c, cw)
+        row += 1
+    }
+    return 0
+}
+
+proc vm_gfx_draw_line(x0, y0, x1, y1, col) {
+    if vm_gfx_buf == 0 {
+        return 0
+    }
+    if (x0 < 0 and x1 < 0) or (x0 >= vm_gfx_w and x1 >= vm_gfx_w) {
+        return 0
+    }
+    if (y0 < 0 and y1 < 0) or (y0 >= vm_gfx_h and y1 >= vm_gfx_h) {
+        return 0
+    }
+    alloc c := col & 0xFFFFFF
+    alloc cx := x0
+    alloc cy := y0
+    alloc dx := x1 - x0
+    alloc sx := 1
+    if dx < 0 {
+        dx := 0 - dx
+        sx := -1
+    }
+    alloc dy := y1 - y0
+    alloc sy := 1
+    if dy < 0 {
+        dy := 0 - dy
+        sy := -1
+    }
+    alloc err := dx - dy
+    alloc guard := 0
+    loop guard < 4096 {
+        if cx >= 0 and cx < vm_gfx_w and cy >= 0 and cy < vm_gfx_h {
+            __poke32(vm_gfx_buf + (cy * vm_gfx_w + cx) * 4, c)
+        }
+        if cx == x1 and cy == y1 {
+            break
+        }
+        alloc e2 := err + err
+        if e2 > (0 - dy) {
+            err -= dy
+            cx += sx
+        }
+        if e2 < dx {
+            err += dx
+            cy += sy
+        }
+        guard += 1
+    }
+    return 0
+}
+
+proc vm_gfx_fill_circle(cx, cy, r, col) {
+    if vm_gfx_buf == 0 or r < 0 {
+        return 0
+    }
+    if cx < -10000000 or cx > 10000000 or cy < -10000000 or cy > 10000000 {
+        return 0
+    }
+    alloc c := col & 0xFFFFFF
+    if r == 0 {
+        return vm_gfx_plot(cx, cy, c)
+    }
+    alloc rr := r
+    if rr > 1000000 {
+        rr := 1000000
+    }
+    alloc y_lo := cy - rr
+    alloc y_hi := cy + rr
+    if y_lo < 0 { y_lo := 0 }
+    if y_hi >= vm_gfx_h { y_hi := vm_gfx_h - 1 }
+    if y_lo > y_hi {
+        return 0
+    }
+    alloc r2 := rr * rr
+    alloc row := y_lo
+    loop row <= y_hi {
+        alloc dy := row - cy
+        alloc rem := r2 - dy * dy
+        if rem >= 0 {
+            alloc span := vm_isqrt(rem)
+            alloc x_lo := cx - span
+            alloc x_hi := cx + span
+            if x_lo < 0 { x_lo := 0 }
+            if x_hi >= vm_gfx_w { x_hi := vm_gfx_w - 1 }
+            if x_lo < vm_gfx_w and x_hi >= 0 and x_lo <= x_hi {
+                alloc cnt := x_hi - x_lo + 1
+                __memset32(vm_gfx_buf + (row * vm_gfx_w + x_lo) * 4, c, cnt)
+            }
+        }
+        row += 1
+    }
+    return 0
+}
+
+proc vm_gfx_draw_text(x, y, vtype, vval, col) {
+    if vm_gfx_text_cb == 0 {
+        return 0
+    }
+    alloc cstr := omg_cstr("")
+    if vtype == VM_T_STR {
+        if vval != 0 {
+            cstr := vval
+        }
+    } elif vtype == VM_T_INT {
+        if vm_tmp_buf != 0 {
+            fmt_dec(vm_tmp_buf, vval)
+            cstr := vm_tmp_buf
+        }
+    } elif vtype == VM_T_BOOL {
+        if vval != 0 {
+            cstr := omg_cstr("true")
+        } else {
+            cstr := omg_cstr("false")
+        }
+    } else {
+        cstr := omg_cstr("none")
+    }
+    __icall4(vm_gfx_text_cb, x, y, cstr, col & 0xFFFFFF)
+    return 0
+}
+
+proc vm_gfx_present() {
+    vm_gfx_dirty := 1
+    if vm_gfx_present_cb != 0 {
+        __icall0(vm_gfx_present_cb)
+    }
+    if vm_gfx_stop != 0 {
+        vm_stopped := 1
+        vm_err := 1
+        return 0
+    }
+    vm_steps := 0
+    return 1
+}
+
+proc vm_call_array_builtin(name_ptr, name_len, arg_base, argc, line) {
+    if vm_name_eq_omg(name_ptr, name_len, "arr_get") != 0 {
+        if vm_builtin_check_arity(argc, 2, line) == 0 { return 1 }
+        alloc gid := vm_arg_int(arg_base, line)
+        alloc gidx := vm_arg_int(arg_base + 1, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_arr_get(gid, gidx)
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "arr_set") != 0 {
+        if vm_builtin_check_arity(argc, 3, line) == 0 { return 1 }
+        alloc sid := vm_arg_int(arg_base, line)
+        alloc sidx := vm_arg_int(arg_base + 1, line)
+        alloc sval := vm_arg_int(arg_base + 2, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_arr_set(sid, sidx, sval)
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "arr_len") != 0 {
+        if vm_builtin_check_arity(argc, 1, line) == 0 { return 1 }
+        alloc lid := vm_arg_int(arg_base, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_arr_len(lid)
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "arr_new") != 0 {
+        if vm_builtin_check_arity(argc, 1, line) == 0 { return 1 }
+        alloc nlen := vm_arg_int(arg_base, line)
+        if vm_err != 0 { return 1 }
+        alloc nid := vm_arr_new(nlen, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := nid
+        return 1
+    }
+    return 0
+}
+
+proc vm_call_gfx_builtin(name_ptr, name_len, arg_base, argc, line) {
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_pixel") != 0 {
+        if vm_builtin_check_arity(argc, 3, line) == 0 { return 1 }
+        alloc px := vm_arg_int(arg_base, line)
+        alloc py := vm_arg_int(arg_base + 1, line)
+        alloc pc := vm_arg_int(arg_base + 2, line)
+        if vm_err != 0 { return 1 }
+        vm_gfx_plot(px, py, pc)
+        vm_res_type := VM_T_INT
+        vm_res_val := 0
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_rect") != 0 {
+        if vm_builtin_check_arity(argc, 5, line) == 0 { return 1 }
+        alloc rx := vm_arg_int(arg_base, line)
+        alloc ry := vm_arg_int(arg_base + 1, line)
+        alloc rw := vm_arg_int(arg_base + 2, line)
+        alloc rh := vm_arg_int(arg_base + 3, line)
+        alloc rc := vm_arg_int(arg_base + 4, line)
+        if vm_err != 0 { return 1 }
+        vm_gfx_fill_rect(rx, ry, rw, rh, rc)
+        vm_res_type := VM_T_INT
+        vm_res_val := 0
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_circle") != 0 {
+        if vm_builtin_check_arity(argc, 4, line) == 0 { return 1 }
+        alloc cx := vm_arg_int(arg_base, line)
+        alloc cy := vm_arg_int(arg_base + 1, line)
+        alloc cr := vm_arg_int(arg_base + 2, line)
+        alloc cc := vm_arg_int(arg_base + 3, line)
+        if vm_err != 0 { return 1 }
+        vm_gfx_fill_circle(cx, cy, cr, cc)
+        vm_res_type := VM_T_INT
+        vm_res_val := 0
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_line") != 0 {
+        if vm_builtin_check_arity(argc, 5, line) == 0 { return 1 }
+        alloc lx0 := vm_arg_int(arg_base, line)
+        alloc ly0 := vm_arg_int(arg_base + 1, line)
+        alloc lx1 := vm_arg_int(arg_base + 2, line)
+        alloc ly1 := vm_arg_int(arg_base + 3, line)
+        alloc lc := vm_arg_int(arg_base + 4, line)
+        if vm_err != 0 { return 1 }
+        vm_gfx_draw_line(lx0, ly0, lx1, ly1, lc)
+        vm_res_type := VM_T_INT
+        vm_res_val := 0
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_clear") != 0 {
+        if vm_builtin_check_arity(argc, 1, line) == 0 { return 1 }
+        alloc col := vm_arg_int(arg_base, line)
+        if vm_err != 0 { return 1 }
+        vm_gfx_clear(col)
+        vm_res_type := VM_T_INT
+        vm_res_val := 0
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_present") != 0 {
+        if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_gfx_present()
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_text") != 0 {
+        if vm_builtin_check_arity(argc, 4, line) == 0 { return 1 }
+        alloc tx := vm_arg_int(arg_base, line)
+        alloc ty := vm_arg_int(arg_base + 1, line)
+        alloc tc := vm_arg_int(arg_base + 3, line)
+        if vm_err != 0 { return 1 }
+        vm_gfx_draw_text(tx, ty, vm_arg_type(arg_base + 2), vm_arg_val(arg_base + 2), tc)
+        vm_res_type := VM_T_INT
+        vm_res_val := 0
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_open") != 0 {
+        if vm_builtin_check_arity(argc, 3, line) == 0 { return 1 }
+        alloc title_s := vm_val_to_cstr(vm_arg_type(arg_base), vm_arg_val(arg_base), line)
+        alloc ow := vm_arg_int(arg_base + 1, line)
+        alloc oh := vm_arg_int(arg_base + 2, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_gfx_open(title_s, ow, oh)
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_key") != 0 {
+        if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
+        alloc kv := vm_gfx_last_key
+        vm_gfx_last_key := 0
+        vm_res_type := VM_T_INT
+        vm_res_val := kv
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_mouse_x") != 0 {
+        if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_gfx_mx
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_mouse_y") != 0 {
+        if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_gfx_my
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "gfx_mouse_btn") != 0 {
+        if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_gfx_mbtn
+        return 1
+    }
+    return 0
+}
+
+proc vm_call_math_hw_builtin(name_ptr, name_len, arg_base, argc, line) {
+    if vm_name_eq_omg(name_ptr, name_len, "sin256") != 0 {
+        if vm_builtin_check_arity(argc, 1, line) == 0 { return 1 }
+        alloc deg := vm_arg_int(arg_base, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_sin256(deg)
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "cos256") != 0 {
+        if vm_builtin_check_arity(argc, 1, line) == 0 { return 1 }
+        alloc cdeg := vm_arg_int(arg_base, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := vm_sin256(cdeg + 90)
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "rgb") != 0 {
+        if vm_builtin_check_arity(argc, 3, line) == 0 { return 1 }
+        alloc cr := vm_clamp_u8(vm_arg_int(arg_base, line))
+        alloc cg := vm_clamp_u8(vm_arg_int(arg_base + 1, line))
+        alloc cb := vm_clamp_u8(vm_arg_int(arg_base + 2, line))
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := (cr << 16) | (cg << 8) | cb
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "rand") != 0 {
+        if vm_builtin_check_arity(argc, 1, line) == 0 { return 1 }
+        alloc hi := vm_arg_int(arg_base, line)
+        if vm_err != 0 { return 1 }
+        vm_res_type := VM_T_INT
+        if hi <= 0 {
+            vm_res_val := 0
+        } else {
+            vm_res_val := __umod(vm_rand_next(), hi)
+        }
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "cpu_mhz") != 0 {
+        if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := cpu_mhz
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "pci_count") != 0 {
+        if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
+        vm_res_type := VM_T_INT
+        vm_res_val := pci_dev_count
+        return 1
+    }
+    if vm_name_eq_omg(name_ptr, name_len, "synth_play") != 0 {
+        if vm_builtin_check_arity(argc, 3, line) == 0 { return 1 }
+        alloc shz := vm_arg_int(arg_base, line)
+        alloc sms := vm_arg_int(arg_base + 1, line)
+        alloc swave := vm_arg_int(arg_base + 2, line)
+        if vm_err != 0 { return 1 }
+        alloc sok := synth_note(shz, sms, swave)
+        vm_res_type := VM_T_INT
+        vm_res_val := sok
+        return 1
+    }
+    return 0
+}
+
 proc vm_call_os_builtin(name_ptr, name_len, arg_base, argc, line) {
+    if name_len > 0 {
+        alloc c0 := __peek8(name_ptr)
+        if c0 == 103 {
+            # Fast dispatch for `gfx_*` canvas builtins.
+            if vm_call_gfx_builtin(name_ptr, name_len, arg_base, argc, line) != 0 {
+                return 1
+            }
+        } elif c0 == 97 {
+            # Fast dispatch for `arr_*` dynamic array builtins before `abs`.
+            if vm_call_array_builtin(name_ptr, name_len, arg_base, argc, line) != 0 {
+                return 1
+            }
+        } elif c0 == 115 or c0 == 99 or c0 == 114 or c0 == 112 {
+            # Fast dispatch for `sin256`, `cos256`, `rgb`, `rand`, `cpu_mhz`, `pci_count`, `synth_play`.
+            if vm_call_math_hw_builtin(name_ptr, name_len, arg_base, argc, line) != 0 {
+                return 1
+            }
+        }
+    }
     if vm_name_eq_omg(name_ptr, name_len, "ticks") != 0 {
         if vm_builtin_check_arity(argc, 0, line) == 0 { return 1 }
         vm_res_type := VM_T_INT
@@ -2285,11 +2943,31 @@ proc omg_vm_init() {
     vm_procs     := kcalloc(VM_MAX_PROCS * VM_PROC_STRIDE)
     vm_arg_stack := kcalloc(VM_ARG_STACK_MAX * VM_VAL_SIZE)
     vm_tmp_buf   := kcalloc(VM_TMP_BUF_SIZE)
+    vm_arr_hdrs  := kcalloc(VM_MAX_ARRAYS * VM_ARR_HDR_SIZE)
+    vm_arr_pool  := kcalloc(VM_ARR_POOL_SLOTS * 8)
+    vm_sin_tbl   := kcalloc(184)
+    vm_gfx_buf   := kcalloc(VM_GFX_BUF_BYTES)
+    vm_gfx_title := kcalloc(VM_GFX_TITLE_SIZE)
 
     if vm_toks == 0 or vm_str_pool == 0 or vm_vars == 0 or vm_procs == 0 or vm_arg_stack == 0 or vm_tmp_buf == 0 {
         vm_ready := 0
         return 0
     }
+    if vm_arr_hdrs == 0 or vm_arr_pool == 0 or vm_sin_tbl == 0 or vm_gfx_buf == 0 or vm_gfx_title == 0 {
+        vm_ready := 0
+        return 0
+    }
+
+    vm_init_sin_table()
+    vm_rng_state    := __rdtsc() | 1
+    vm_gfx_w        := VM_GFX_MAX_W
+    vm_gfx_h        := VM_GFX_MAX_H
+    vm_gfx_active   := 0
+    vm_gfx_dirty    := 0
+    vm_gfx_open_req := 0
+    vm_gfx_stop     := 0
+    cstr_copy_omg(vm_gfx_title, "OMG App", VM_GFX_TITLE_SIZE)
+
     vm_ready := 1
     return 1
 }
@@ -2310,30 +2988,36 @@ proc omg_vm_eval(src_cstr, out_buf, out_max) {
     }
 
     # Reset all arena cursors and execution state (zero leaks per run).
-    vm_tok_count    := 0
-    vm_str_used     := 0
-    vm_var_count    := 0
-    vm_global_count := 0
-    vm_frame_base   := 0
-    vm_proc_count   := 0
-    vm_arg_sp       := 0
+    vm_tok_count     := 0
+    vm_str_used      := 0
+    vm_var_count     := 0
+    vm_global_count  := 0
+    vm_frame_base    := 0
+    vm_proc_count    := 0
+    vm_arg_sp        := 0
+    vm_arr_count     := 0
+    vm_arr_pool_used := 0
 
-    vm_pos          := 0
-    vm_depth        := 0
-    vm_expr_depth   := 0
-    vm_loop_depth   := 0
-    vm_steps        := 0
-    vm_dry_run      := 0
+    vm_pos           := 0
+    vm_depth         := 0
+    vm_expr_depth    := 0
+    vm_loop_depth    := 0
+    vm_steps         := 0
+    vm_dry_run       := 0
 
-    vm_err          := 0
-    vm_ret_flag     := 0
-    vm_ret_type     := VM_T_NONE
-    vm_ret_val      := 0
-    vm_brk_flag     := 0
-    vm_cont_flag    := 0
+    vm_err           := 0
+    vm_stopped       := 0
+    vm_gfx_active    := 0
+    vm_gfx_open_req  := 0
+    vm_gfx_stop      := 0
+    vm_ret_flag      := 0
+    vm_ret_type      := VM_T_NONE
+    vm_ret_val       := 0
+    vm_brk_flag      := 0
+    vm_cont_flag     := 0
 
-    vm_res_type     := VM_T_NONE
-    vm_res_val      := 0
+    vm_res_type      := VM_T_NONE
+    vm_res_val       := 0
 
     if src_cstr == 0 {
         return 0
@@ -2358,7 +3042,8 @@ proc omg_vm_eval(src_cstr, out_buf, out_max) {
     if out_buf != 0 and out_max > 0 {
         __poke8(out_buf + vm_out_pos, 0)
     }
-    if vm_err != 0 {
+    vm_gfx_active := 0
+    if vm_err != 0 and vm_stopped == 0 {
         return -1
     }
     return 0

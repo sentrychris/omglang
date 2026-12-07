@@ -180,6 +180,8 @@ Invoke-VBox -VBoxExe $vbox -VBoxArgs @("createvm", "--name", $VmName, "--ostype"
 $vmCreated = $true
 
 try {
+    $audioDriver = if ($Headless) { "null" } else { "default" }
+
     Invoke-VBox -VBoxExe $vbox -VBoxArgs @(
         "modifyvm", $VmName,
         "--memory", "128",
@@ -190,6 +192,10 @@ try {
         "--rtcuseutc", "on",
         "--mouse", "ps2",
         "--keyboard", "ps2",
+        "--audio-enabled", "on",
+        "--audio-driver", $audioDriver,
+        "--audio-controller", "sb16",
+        "--audio-out", "on",
         "--boot1", "disk",
         "--boot2", "none",
         "--boot3", "none",

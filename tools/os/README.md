@@ -1,10 +1,10 @@
-# OMG-OS
+# OMG-OS 2.0
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with starter OMG scripts, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from 8 modular kernel files, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 10 starter OMG scripts and docs, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
-Inside the booted desktop, OMG-OS runs a preemptive hardware-timer multitasking kernel, PS/2 keyboard & mouse drivers, ATA PIO disk persistence, an in-kernel **OMG-VM** scripting engine, and six interactive graphical desktop applications in crisp `1024×768×32bpp` color.
+Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, ATA PIO disk persistence, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
 ---
 
@@ -39,13 +39,13 @@ bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--
 
 ### 2. Boot in Oracle VirtualBox (Windows)
 
-Launch an interactive graphical VM (128 MiB RAM, VBoxVGA, PS/2 keyboard/mouse, PIIX4 IDE):
+Launch an interactive graphical VM (`128 MiB` RAM, VBoxVGA, PS/2 keyboard/mouse, PIIX4 IDE, and **Sound Blaster 16** hardware audio via `--audio-controller sb16`):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd
 ```
 
-Run an automated headless boot verification capturing COM1 serial telemetry and a framebuffer PNG screenshot (automatically powers off and unregisters the temporary VM without touching `omgos.vhd`):
+Run an automated headless boot verification capturing COM1 serial telemetry and a framebuffer PNG screenshot (uses `--audio-driver null` with `--audio-controller sb16` so SB16 ISA DMA IRQs remain live in headless mode, and automatically powers off and unregisters the temporary VM without touching `omgos.vhd`):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `
@@ -58,15 +58,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `
 ./tools/os/run-qemu.sh omgos.img
 ```
 
-Extra arguments are forwarded directly to `qemu-system-x86_64` (for example `./tools/os/run-qemu.sh omgos.img -enable-kvm` on Linux). Or invoke QEMU directly:
+`run-qemu.sh` enables hardware **Sound Blaster 16** audio (`-device sb16`) out of the box and forwards any extra arguments directly to `qemu-system-x86_64` (for example `./tools/os/run-qemu.sh omgos.img -enable-kvm` on Linux). Or invoke QEMU directly:
 
 ```sh
-qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std
+qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std -device sb16
 ```
 
 ### 4. Boot on Real x86-64 Hardware
 
-`omgos.img` is a standard legacy-BIOS MBR raw disk image. On an x86-64 machine configured for Legacy BIOS / CSM boot with VESA VBE 32bpp graphics, PS/2 (or BIOS USB legacy emulation) input, and IDE/ATA compatibility mode, write `omgos.img` directly to a spare USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!).
+`omgos.img` is a standard legacy-BIOS MBR raw disk image. On an x86-64 machine configured for Legacy BIOS / CSM boot with VESA VBE 32bpp graphics, PS/2 (or BIOS USB legacy emulation) input, and IDE/ATA compatibility mode, write `omgos.img` directly to a spare USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
 
 ---
 
@@ -74,17 +74,21 @@ qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga s
 
 ### Source Layout
 
+OMG-OS 2.0 compiles 8 bare-metal kernel modules (`hal`, `mem_sched`, `drivers`, `hw_ext`, `omg_vm`, `apps_ext`, `gui`, `main`) into a single flat 64-bit binary loaded at `0x0010_0000`:
+
 | File | Role |
 | ---- | ---- |
-| [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), OMGFS v1 formatter, and Fixed VHD writer |
+| [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), OMGFS v1 formatter (10 starter files), and Fixed VHD writer |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 48-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (up to 16 tasks, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`) |
-| [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and **OMGFS v1** persistent filesystem |
-| [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel OMG scripting interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas with 256 KiB string pool, 200,000-step runaway guard, and OS builtins) |
-| [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Double-buffered `1024×768×32bpp` graphical desktop (adaptive to `800×600` / `640×480`), pre-rendered cosmic gradient wallpaper, built-in 8×12 ASCII bitmap font, draggable Z-ordered window manager, taskbar, OMG Start Menu, cursor, and all 6 built-in apps |
-| [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (CPU exception dump + spurious-IRQ-safe PIC dispatch for IRQ 0/1/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), and automated COM1 boot self-test |
-| [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows (interactive GUI and automated `-Headless` boot/screenshot/serial capture with safe VM teardown) |
-| [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA) |
+| [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and **OMGFS v1** persistent filesystem (read/write/delete/copy/rename) |
+| [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, up to 32 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
+| [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
+| [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
+| [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
+| [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (CPU exception dump + spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
+| [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
+| [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
 
 ### Physical Memory Map (64-Bit Identity Mapped, 0–4 GiB)
 
@@ -100,10 +104,11 @@ qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga s
 | `0x0002_0000` – `0x0002_5FFF` | 24 KiB | 64-bit page tables: PML4 (`0x20000`), PDPT (`0x21000`), 4× PD (`0x22000`–`0x25FFF` → 2,048 × 2 MiB identity pages = 4 GiB) |
 | `0x0002_8000` – `0x0002_8039` | 58 B | Persistent 64-bit GDT (`0x28000`) & 10-byte GDTR (`0x28030`) |
 | `0x0002_9000` – `0x0002_940F` | ~1 KiB | 48-entry 64-bit IDT (`0x29000`) & IDTR (`0x29400`) |
+| `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
 | `0x0009_F000` (grows down) | — | Initial kernel stack (`RSP`) |
-| `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` |
+| `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000` – `0x0040_3FFF` | 16 KiB | PMM 4 KiB page allocation bitmap (131,072 pages = 512 MiB tracked) |
-| `0x0041_0000`+ | dynamic | PMM-allocated physical pages: coalescing kernel heap (4–16 MiB), GUI double-buffer & pre-rendered wallpaper, task stacks |
+| `0x0041_0000`+ | dynamic | PMM-allocated physical pages: coalescing kernel heap (4–16 MiB), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
 | MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer (identity-mapped within 0–4 GiB) |
 
 ### 16 MiB Disk & Fixed VHD Map
@@ -121,73 +126,116 @@ qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga s
 
 ---
 
-## Built-In Desktop Applications
+## Performance & Desktop UX Highlights
 
-The desktop boots directly into a dark-mode `1024×768×32bpp` window manager (adapting cleanly to `800×600` or `640×480`) with clickable desktop icons, draggable windows with minimize/close buttons, a taskbar with live window tabs and CMOS RTC clock, and an **OMG Start Menu** (`Esc` dismisses the menu, and it includes **Reboot** and **Shutdown** actions).
+- **Hardware-Accelerated Dirty-Rect Compositor:** Uses raw x86-64 `__memset32` (`rep stosd`) fills and `__memcpy64` (`rep movsq`) / `__memcpy32` scanline blits with scissor-clipped dirty rectangles so only changed regions are re-rendered and blitted to VRAM. When idle, the desktop loop executes `__hlt` to minimize host CPU usage.
+- **14×18 Direct-VRAM Cursor Fast Path:** The backbuffer stays 100% cursor-free; pointer movement restores the old `14×18` cursor patch from the backbuffer and stamps the arrow directly into VRAM without triggering a full-screen redraw.
+- **Modern Window Management:** Draggable Z-ordered windows with **Minimize**, **Maximize/Restore** (titlebar button or double-click), a `14×14` **bottom-right corner resize grip**, **Tile Windows**, **Cascade Windows**, and **`Ctrl+Tab`** window cycling.
+- **4 Live-Switchable Wallpaper Themes:** **0** *Midnight Nebula*, **1** *Synthwave Sunset*, **2** *Emerald Matrix*, and **3** *Solar Amber* — switchable anytime via the Start Menu, right-click context menu, or `theme 0..3` in Terminal.
+- **Right-Click Desktop Context Menu & Upgraded Taskbar:** Right-clicking empty desktop opens a floating context menu (*Open Terminal*, *Open OMG Synth*, *Open OMG 3D*, *Next Wallpaper*, *Tile Windows*, *Cascade Windows*, *About OMG-OS*); the taskbar shows open window tabs, a live **RAM % | Tasks** pill, CMOS RTC clock (`HH:MM:SS`), and the **OMG Start Menu** (`Esc` dismisses menus).
+- **IntelliMouse Scroll Wheel & Shared Clipboard:** Automatic Microsoft IntelliMouse 4-byte wheel detection scrolls Terminal, OMG Edit, OMG Files, and SysMon's PCI/E820 views. A 2 KiB shared desktop clipboard (`Ctrl+C` / `Ctrl+V`) copies and pastes text seamlessly between OMG Terminal and OMG Edit.
 
-### 1. OMG Terminal (`omgshell`)
+---
 
-Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Down`), scrollback (`PageUp`/`PageDown`), `Ctrl+L` to clear, and `Ctrl+C` to cancel the current line.
+## Built-In Desktop Applications (10 Apps)
+
+### 1. OMG Terminal (`omgshell 2.0`)
+
+Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Down`), scrollback (`PageUp`/`PageDown` or mouse wheel), shared clipboard (`Ctrl+C` copies current input or last output line and clears the prompt; `Ctrl+V` pastes), and `Ctrl+L` to clear.
 
 | Command | Description |
 | ------- | ----------- |
-| `help` | List all built-in shell commands |
+| `help` | List all built-in shell commands and starter demos |
 | `ls` | List files stored on persistent OMGFS v1 storage with byte sizes |
 | `cat <file>` | Print the contents of a file |
 | `write <file> <text>` | Create or overwrite a file persistently via ATA PIO |
+| `cp <src> <dst>` | Copy a file persistently on OMGFS |
+| `mv <old> <new>` | Rename a file persistently on OMGFS |
+| `touch <file>` | Create an empty file on OMGFS if it does not already exist |
 | `rm <file>` | Delete a file from OMGFS |
-| `edit <file>` | Open (or create) `<file>` in **OMG Edit** |
-| `run <file.omg>` | Execute an OMG script from OMGFS on the in-kernel **OMG-VM** |
-| `eval <code>` | Evaluate an inline OMG snippet directly on the in-kernel **OMG-VM** |
+| `df` | Show OMGFS v1 slot usage and payload capacity |
+| `edit [file]` | Open **OMG Edit** (optionally loading or creating `<file>`) |
+| `run <file.omg>` | Execute an OMG script from OMGFS on **OMG-VM 2.0** (CLI or live **OMG App** canvas) |
+| `eval <code>` | Evaluate an inline OMG snippet directly on **OMG-VM 2.0** |
 | `ps` | Show all preemptive kernel tasks (`PID`, state, ticks, name) |
 | `kill <pid>` | Terminate a background task (PID 0 `kernel/wm` is protected) |
 | `mem` | Inspect E820 physical RAM pages and coalescing kernel heap stats |
-| `cpu` / `info` | Display CPU, VBE framebuffer, ATA, and OS info |
-| `date` | Show current CMOS RTC date/time and PIT uptime |
-| `beep [hz]` | Play a PC speaker tone (default `660` Hz, clamped to `100`–`4000` Hz) |
+| `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
+| `lspci` | List all PCI devices discovered on buses 0–7 (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
+| `e820` | Dump the BIOS INT 15h E820 physical memory map |
+| `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
+| `uptime` | Show formatted uptime (`h m s`), PIT ticks, and preemptive context switches |
+| `date` | Show current CMOS RTC date and time |
+| `audio` | Show Sound Blaster 16 DSP version & DMA IRQ count (or PC speaker fallback) and play a polyphonic C-major test chord |
+| `beep [hz]` | Play a tone via the synth/speaker (default `660` Hz, clamped to `100`–`4000` Hz) |
+| `theme [0..3]` | Switch desktop wallpaper theme (`0` Nebula, `1` Synthwave, `2` Matrix, `3` Solar; cycles if omitted) |
+| `synth` / `calc` / `3d` / `paint` / `snake` / `files` / `sysmon` | Launch desktop apps directly from the shell |
 | `clear` | Clear terminal output |
 | `reboot` | Reboot the machine |
 | `shutdown` / `halt` | Power off / halt the machine |
 
 ### 2. OMG Edit
 
-Multi-line code and text editor (up to 4 KiB per file) with line numbers, mouse click-to-position cursor, `Arrow` / `Home` / `End` / `Tab` (4 spaces) / `Backspace` / `Delete` editing, and a live output console at the bottom:
+Syntax-highlighted multi-line code and text editor (up to 4 KiB per file) highlighting OMG keywords, string literals, numeric literals, and `#` comments, with line numbers, live `Ln, Col` indicator, mouse click-to-position cursor, IntelliMouse wheel scrolling, `Ctrl+C` (copy current line) / `Ctrl+V` (paste from shared clipboard), `Arrow` / `Home` / `End` / `Tab` (4 spaces) / `Backspace` / `Delete` editing, and a live output pane at the bottom:
 
 - **Save (`Ctrl+S`)** — flushes the buffer to persistent ATA PIO **OMGFS v1** storage (survives reboot!) and plays a confirmation chime.
-- **Run (`Ctrl+R`)** — executes the open buffer directly in the in-kernel **OMG-VM** and streams `emit` output into the bottom pane.
+- **Run (`Ctrl+R`)** — executes the open buffer directly in **OMG-VM 2.0** (streaming `emit` output into the bottom pane or opening the live **OMG App** canvas for `gfx_*` scripts).
 - **New** — opens a fresh `untitled.omg` template.
 
 ### 3. OMG Files
 
-Visual file browser for persistent **OMGFS v1** storage showing color-coded `OMG` / `TXT` badges, filenames, and byte sizes. Select any file and click **Edit** (opens in OMG Edit), **Run** (executes in OMG Terminal), **Delete**, or **Refresh**.
+Visual file manager for persistent **OMGFS v1** storage showing color-coded `OMG` / `TXT` badges, filenames, and byte sizes, with mouse wheel and keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Enter`). Select any file and click **Edit** (opens in OMG Edit), **Run** (executes in OMG Terminal / OMG App), **Delete**, or **Refresh**.
 
 ### 4. System Monitor (`SysMon`)
 
-Real-time hardware and kernel telemetry dashboard driven by the preemptive `sys/sysmond` background daemon:
+Real-time 3-tab hardware and kernel telemetry dashboard driven by the preemptive `sys/sysmond` background daemon:
 
-- **E820 Physical RAM** usage bar (`used / total MiB`)
-- **Kernel Heap** usage bar (`used / total KiB`)
-- **Uptime** and **preemptive context-switch** counters
-- **64-sample live scheduler activity sparkline**
-- **Live kernel task table** (`PID`, `RUN`/`RDY`/`SLP`/`DED`, tick count, task name)
+- **Overview** — real CPUID processor model + calibrated MHz, `SB16 DMA` / `PC Spkr` audio badge, **E820 Physical RAM** and **Kernel Heap** gauges, uptime & preemptive context-switch counters, 64-sample live activity sparkline, and the live kernel task table (`PID`, `RUN`/`RDY`/`SLP`/`DED`, ticks, task name).
+- **PCI Bus** — scrollable inventory of all discovered PCI devices (`B:D.F`, `VID:DID`, vendor name, class description, IRQ).
+- **E820 Map** — scrollable BIOS physical memory map (`BASE`, `SIZE`, `Usable`/`Reserved`/`ACPI`/`Other`).
 
 ### 5. OMG Paint
 
-Interactive `320×220` pixel-art studio featuring a 16-color retro palette, **1px / 3px / 6px** brush sizes with smooth line interpolation across drag events, and a **Clear** button.
+Interactive `320×220` pixel-art studio featuring a 16-color retro palette, 5 drawing tools (**Pen** freehand with smooth line interpolation, iterative heap-stack 4-way **Flood Fill**, **Line**, **Rect**, and **Circ** with live drag previews), **1px / 3px / 6px** brush sizes, **Clear**, and persistent **Save / Load** to `art.pic` on OMGFS (compact 4-bit indexed `"OPIC"` format, `35,208` bytes — survives reboot!).
 
 ### 6. OMG Snake
 
-Playable `22×16` arcade game with live **SCORE** and **BEST** counters, progressive speed scaling, and PC speaker sound effects when eating apples or colliding. Control with **Arrow keys** or **WASD**, and restart with **R**, **Enter** (on game over), or the **Restart** button.
+Playable `22×16` arcade game with live **SCORE** and **BEST** counters (high scores persist across reboots in `snake.hi` on OMGFS), progressive speed scaling, and Sound Blaster 16 / PC speaker sound effects when eating apples or crashing. Control with **Arrow keys** or **WASD**, and restart with **R**, **Enter** (on game over), or the **Restart** button.
+
+### 7. OMG Synth
+
+4-voice polyphonic Sound Blaster 16 wavetable synthesizer (with automatic PC speaker fallback) featuring:
+
+- **Waveforms:** **Sine**, **Square**, **Saw**, and **Triangle** (clickable or keys `1`–`4`)
+- **Built-in Sequencer Presets:** **Chime**, **Ode**, **Space**, and **Arcade**, plus **Stop** (`Space`)
+- **Live 128-Sample Oscilloscope:** real-time `11 kHz` waveform display and active voice readout (`Voices: N/4`) with `SB16 DMA` / `PC Spkr` hardware status badge
+- **Interactive 2-Octave Piano Keyboard:** `C4`–`B5` (14 white + 10 black keys), clickable with the mouse or playable on the computer keyboard (`A W S E D F T G Y H U J K O L P`)
+
+### 8. OMG Calc
+
+Programmer calculator with a simultaneous multi-base LCD readout showing **Decimal**, **32-bit Hexadecimal (`0x...`)**, and **16-bit nibble-grouped Binary**, controlled via a 5×5 clickable button grid or keyboard (`0`–`9`, `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<` for `<<`, `>` for `>>`, `=`/`Enter`, `Backspace`, `C`/`Esc`).
+
+### 9. OMG 3D
+
+Real-time bare-metal fixed-point software 3D renderer featuring:
+
+- **3 Interactive Meshes:** **Cube**, **Octahedron**, and **Hexagonal Prism** (toolbar buttons or keys `1`–`3`)
+- **Solid & Wireframe Modes:** backface-culled, directional-lit, painter's-algorithm depth-sorted scanline triangles or glowing neon wireframe (`W`)
+- **3D Perspective Starfield & Controls:** 48-star moving starfield, live **FPS** counter, **Auto-spin** toggle (`Space`), and smooth click-drag or arrow-key orbit rotation
+
+### 10. OMG App (`OMG App Canvas`)
+
+Live graphical application host (`64×64` up to `384×260×32bpp`) automatically opened whenever an OMG-VM 2.0 script invokes `gfx_open(...)`. Displays the script title, canvas dimensions, and a red **Stop** button, blits each frame with hardware-accelerated scanline copies, forwards live mouse coordinates/buttons and keyboard input back to the running script, and stops cleanly on **Stop**, `[X]`, or **`Esc`**.
 
 ---
 
-## Embedded OMG-VM Scripting & OS Builtins
+## Embedded OMG-VM 2.0 Scripting & 36 OS Builtins
 
-OMG-OS includes a zero-leak, arena-backed **OMG-VM** interpreter (`tools/os/kernel/omg_vm.omg`) that executes OMG scripts directly inside the kernel — runnable from `OMG Terminal` (`run` / `eval`), `OMG Edit` (`Ctrl+R`), and `OMG Files` (**Run**).
+OMG-OS 2.0 includes a zero-leak, arena-backed **OMG-VM 2.0** interpreter (`tools/os/kernel/omg_vm.omg`) that executes OMG scripts directly inside the kernel — runnable from `OMG Terminal` (`run` / `eval`), `OMG Edit` (`Ctrl+R`), and `OMG Files` (**Run**).
 
-**Supported language subset:** `;;;omg` header, `alloc`, `proc` (recursion up to depth 32), `return`, `if`/`elif`/`else`, `loop`, `break`, `continue`, `emit`, `true`/`false`/`none`, `and`/`or`/`not`, integers/booleans/strings, `:=`, `+=`, `-=`, `*=`, arithmetic (`+`, `-`, `*`, `/`, `//`, `%`), bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), and a 200,000-step guard against runaway loops.
+**Supported language subset:** `;;;omg` header, `alloc`, `proc` (recursion up to depth 32), `return`, `if`/`elif`/`else`, `loop`, `break`, `continue`, `emit`, `true`/`false`/`none`, `and`/`or`/`not`, decimal/hex (`0x...`)/binary (`0b...`)/octal (`0o...`) integers with `_` digit separators, booleans, strings, `:=`, `+=`, `-=`, `*=`, arithmetic (`+`, `-`, `*`, `/`, `//`, `%`), bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), a 200,000-step guard for CLI scripts, and a 2,000,000-step per-frame budget for graphical canvas scripts (reset on every `gfx_present()`).
 
-### OMG-VM Builtins
+### System, I/O & Utility Builtins (13)
 
 | Builtin | Description |
 | ------- | ----------- |
@@ -198,35 +246,81 @@ OMG-OS includes a zero-leak, arena-backed **OMG-VM** interpreter (`tools/os/kern
 | `tasks()` | Number of active scheduler tasks |
 | `files()` | Number of active files on OMGFS |
 | `beep(hz, ms)` | Play a PC speaker tone and sleep for its duration (`ms`, capped at 2 s) |
-| `sleep(ms)` | Sleep preemptively via the kernel scheduler |
+| `sleep(ms)` | Sleep preemptively via the kernel scheduler (capped at 5 s) |
 | `read_file(name)` | Read a file from persistent OMGFS (`""` if not found) |
 | `write_file(name, text)` | Write text persistently to OMGFS (`1` on success, `0` on failure) |
 | `abs(x)` | Absolute value of integer `x` |
 | `str(x)` | Convert integer, boolean, or string to string |
 | `length(s)` | Length of string `s` in bytes |
 
-### Pre-Installed Starter Files (OMGFS v1)
+### Dynamic Integer Array Builtins (4)
 
-Every freshly built image ships with six files pre-populated on OMGFS:
+Arena-backed arrays (up to 64 arrays per eval, 32,768 total `i64` slots, zero heap leaks):
 
-- `readme.txt` — quick-reference welcome guide
-- `hello.omg` — prints live uptime ticks and free RAM
-- `fib.omg` — recursive Fibonacci (`fib(15) = 610`, also verified during boot self-test)
-- `primes.omg` — prime sieve up to 100
-- `melody.omg` — retro PC speaker chiptune melody
-- `notes.txt` — scratchpad for testing ATA PIO disk persistence across reboots
+| Builtin | Description |
+| ------- | ----------- |
+| `arr_new(n)` | Allocate a zero-initialized `i64` array of length `n` (`0..16384`) and return its handle ID |
+| `arr_len(id)` | Return the length of array `id` |
+| `arr_get(id, idx)` | Read element `idx` of array `id` (`0` if out of bounds) |
+| `arr_set(id, idx, val)` | Write `val` to element `idx` of array `id` and return `val` |
+
+### Math, Color, Hardware & Audio Builtins (7)
+
+| Builtin | Description |
+| ------- | ----------- |
+| `rand(hi)` | Pseudo-random integer in `0 .. hi-1` (xorshift64 seeded from RDTSC; `0` if `hi <= 0`) |
+| `sin256(deg)` | Fixed-point sine of `deg` (degrees), scaled by `256` (`-256..+256`) |
+| `cos256(deg)` | Fixed-point cosine of `deg` (degrees), scaled by `256` (`-256..+256`) |
+| `rgb(r, g, b)` | Pack clamped `0..255` RGB channels into a `0x00RRGGBB` 24-bit color integer |
+| `cpu_mhz()` | PIT/RDTSC calibrated CPU speed in MHz |
+| `pci_count()` | Number of PCI devices discovered during boot bus scan |
+| `synth_play(hz, ms, wave)` | Trigger a non-blocking polyphonic note (`wave`: `0`=Sine, `1`=Square, `2`=Saw, `3`=Tri) on SB16 (or PC speaker fallback) |
+
+### Live Graphical Canvas Builtins (12)
+
+Hosted in the **OMG App** window (`64×64` up to `384×260×32bpp`):
+
+| Builtin | Description |
+| ------- | ----------- |
+| `gfx_open(title, w, h)` | Open/resize the live **OMG App** canvas window (`64..384` × `64..260`) |
+| `gfx_clear(col)` | Fill the entire canvas with `0x00RRGGBB` color `col` |
+| `gfx_pixel(x, y, col)` | Plot a single pixel at `(x, y)` |
+| `gfx_rect(x, y, w, h, col)` | Draw a clipped filled rectangle (`__memset32` accelerated) |
+| `gfx_line(x0, y0, x1, y1, col)` | Draw a clipped Bresenham line |
+| `gfx_circle(cx, cy, r, col)` | Draw a clipped filled circle |
+| `gfx_text(x, y, val, col)` | Draw text (or formatted integer/bool) using the 8×12 bitmap font |
+| `gfx_present()` | Blit the canvas to the desktop, poll mouse/keyboard events, sleep 1 tick, and reset per-frame step budget (`1` running, `0` stopped) |
+| `gfx_key()` | Pop the latest key code (`0` if none; `27` for `Esc`) |
+| `gfx_mouse_x()` | Current mouse X coordinate relative to the canvas |
+| `gfx_mouse_y()` | Current mouse Y coordinate relative to the canvas |
+| `gfx_mouse_btn()` | Current mouse button bitmask (bit 0 = left, bit 1 = right) |
+
+### Pre-Installed Starter Files (10 Files on OMGFS v1)
+
+Every freshly built image ships with 10 files pre-populated in slots `0..9` on OMGFS:
+
+1. `readme.txt` — OMG-OS 2.0 welcome guide and command quick-reference
+2. `hello.omg` — prints live uptime ticks and free physical RAM
+3. `fib.omg` — recursive Fibonacci (`fib(15) = 610`, verified during boot self-test)
+4. `primes.omg` — prime sieve up to 100
+5. `melody.omg` — retro PC speaker chiptune melody
+6. `notes.txt` — scratchpad for testing ATA PIO disk persistence across reboots
+7. `plasma.omg` — animated `240×160` retro plasma wave in the **OMG App** live canvas (`sin256`, `cos256`, `rgb`, `gfx_*`)
+8. `mandelbrot.omg` — fixed-point (`scale = 256`) multi-color `240×180` Mandelbrot fractal renderer
+9. `bounce.omg` — interactive `320×220` neon bouncing orbs with `arr_*` physics, mouse magnet attraction (`gfx_mouse_*`), and SB16 `synth_play` chimes
+10. `sysinfo.omg` — full hardware/OS telemetry report (`cpu_mhz()`, `pci_count()`, RAM, tasks, OMGFS, uptime — also verified during boot self-test)
 
 ---
 
 ## Running the Test Suite
 
-Run the fast OMG-OS build and binary disk-image verification suite (~2 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & size budget, OMGFS v1 superblock & all 6 starter files, Fixed VHD footer & checksum, and `run-qemu.sh` syntax):
+Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~2 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS v1 superblock & all 10 starter files at slots `0..9`, Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
 
 ```sh
 tests/run.sh os
 ```
 
-On Windows with Oracle VirtualBox installed, enable the optional live headless hypervisor boot check (boots `omgos.vhd` via `run-vbox.ps1 -Headless`, verifies COM1 self-test output for PIT preemption, `OMG-VM fib.omg (rc=0) -> fib(15) = 610`, `Desktop ready`, and valid framebuffer PNG capture):
+On Windows with Oracle VirtualBox installed, enable the optional live headless hypervisor boot check (boots `omgos.vhd` via `run-vbox.ps1 -Headless`, verifies COM1 self-test output for real CPUID/MHz, PCI enumeration, PIT preemption, `OMG-VM fib.omg (rc=0) -> fib(15) = 610`, `OMG-VM sysinfo.omg (rc=0)`, `SB16: present=1`, `Desktop ready`, and valid framebuffer PNG capture):
 
 ```sh
 OMG_OS_LIVE_BOOT=1 tests/run.sh os
