@@ -27,8 +27,9 @@ mkdir -p "$OS_W"
 # === Static Check & Default Image Build ======================================
 section "OMG-OS: build_os.omg static check & 16 MiB disk image build (tools/os)"
 
-chk_out=$("$OMG_NATIVE" --check tools/os/build_os.omg 2>&1 | tr -d '\r')
+chk_raw=$("$OMG_NATIVE" --check tools/os/build_os.omg 2>&1)
 chk_rc=$?
+chk_out=$(printf '%s' "$chk_raw" | tr -d '\r')
 if [ "$chk_rc" = 0 ] && [ -z "$chk_out" ]; then
     pass "tools/os/build_os.omg passes --check with 0 diagnostics"
 else
@@ -55,8 +56,9 @@ run_build_os() {
     fi
 }
 
-img_out=$(run_build_os "$OS_W/omgos" 2>&1 | tr -d '\r')
+img_raw=$(run_build_os "$OS_W/omgos" 2>&1)
 img_rc=$?
+img_out=$(printf '%s' "$img_raw" | tr -d '\r')
 assert_eq "build_os builds default omgos.{img,vhd} (exit 0)" "0" "$img_rc"
 assert_contains "build_os reports build completion" "OMG-OS Image Build Complete" "$img_out"
 assert_contains "build_os reports kernel_main & isr_dispatch @ 0x100000" "Kernel entry: kernel_main | ISR: isr_dispatch @ 0x100000" "$img_out"
@@ -170,7 +172,7 @@ proc main() {
     }
     alloc img_path := args[1]
     alloc vhd_path := args[2]
-    alloc ksize := parse_int(args[3])
+    alloc ksize := int(args[3])
 
     # 1. Exact image sizes
     alloc img_sz := file_size(img_path)
@@ -369,8 +371,9 @@ proc main() {
 main()
 EOF
 
-verify_out=$("$OMG_NATIVE" "$OS_W/verify_os.omg" "$OS_W/omgos.img" "$OS_W/omgos.vhd" "${omgos_ksize:-0}" 2>&1 | tr -d '\r')
+verify_raw=$("$OMG_NATIVE" "$OS_W/verify_os.omg" "$OS_W/omgos.img" "$OS_W/omgos.vhd" "${omgos_ksize:-0}" 2>&1)
 verify_rc=$?
+verify_out=$(printf '%s' "$verify_raw" | tr -d '\r')
 
 check_verify_tag() {
     local tag="$1" label="$2" out="$3" line
@@ -411,18 +414,21 @@ proc kernel_main() {
 }
 EOF
 
-custom_out=$(run_build_os --kernel "$OS_W/custom_kernel.omg" "$OS_W/custom" 2>&1 | tr -d '\r')
+custom_raw=$(run_build_os --kernel "$OS_W/custom_kernel.omg" "$OS_W/custom" 2>&1)
 custom_rc=$?
+custom_out=$(printf '%s' "$custom_raw" | tr -d '\r')
 assert_eq "build_os --kernel builds minimal bare-metal kernel (exit 0)" "0" "$custom_rc"
 assert_contains "build_os --kernel reports kernel_main with no ISR" "Kernel entry: kernel_main | ISR: (none) @ 0x100000" "$custom_out"
 
 custom_ksize=$(printf '%s\n' "$custom_out" | sed -n 's/.*image=\([0-9][0-9]*\) B.*/\1/p' | head -n 1)
-custom_verify=$("$OMG_NATIVE" "$OS_W/verify_os.omg" "$OS_W/custom.img" "$OS_W/custom.vhd" "${custom_ksize:-0}" 2>&1 | tr -d '\r')
+custom_vraw=$("$OMG_NATIVE" "$OS_W/verify_os.omg" "$OS_W/custom.img" "$OS_W/custom.vhd" "${custom_ksize:-0}" 2>&1)
 custom_vrc=$?
-if [ "$custom_vrc" = 0 ]; then
-    pass "custom --kernel images pass all binary layout & VHD checksum checks"
+custom_verify=$(printf '%s' "$custom_vraw" | tr -d '\r')
+custom_pass_cnt=$(printf '%s\n' "$custom_verify" | grep -c '^PASS ')
+if [ "$custom_vrc" = 0 ] && [ "$custom_pass_cnt" = 8 ]; then
+    pass "custom --kernel images pass all 8 binary layout & VHD checksum checks"
 else
-    fail "custom --kernel images pass all binary layout & VHD checksum checks" "$custom_verify"
+    fail "custom --kernel images pass all 8 binary layout & VHD checksum checks" "rc=$custom_vrc pass_cnt=$custom_pass_cnt out=$custom_verify"
 fi
 
 custom_uuid=$(printf '%s\n' "$custom_verify" | sed -n 's/^PASS vhd_footer .*uuid=\([0-9a-f]*\).*/\1/p' | head -n 1)
@@ -458,15 +464,16 @@ if [ "${OMG_OS_LIVE_BOOT:-0}" = "1" ] && [ -n "$OMG_WINDOWS" ]; then
         live_png="$OS_W/vbox-boot.png"
         rm -f "$live_log" "$live_png"
 
-        vbox_out=$(powershell.exe -NoProfile -ExecutionPolicy Bypass \
+        vbox_raw=$(powershell.exe -NoProfile -ExecutionPolicy Bypass \
             -File tools/os/run-vbox.ps1 \
             -VhdPath "$OS_W/omgos.vhd" \
             -Headless \
             -SerialLog "$live_log" \
             -Screenshot "$live_png" \
             -WaitSec 10 \
-            -VmName "OMG-OS-Test-$$" 2>&1 | tr -d '\r')
+            -VmName "OMG-OS-Test-$$" 2>&1)
         vbox_rc=$?
+        vbox_out=$(printf '%s' "$vbox_raw" | tr -d '\r')
         assert_eq "VirtualBox headless boot completes cleanly (exit 0)" "0" "$vbox_rc"
 
         if [ -f "$live_log" ]; then
