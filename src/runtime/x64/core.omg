@@ -742,7 +742,11 @@ proc rt_throw(kind, msg) {
     if rt_try_top > 0 {
         rt_try_top := rt_try_top - 1
         alloc e := rt_try_base + rt_try_top * 24
-        __unwind(__peek64(e + 8), __peek64(e + 16), __peek64(e), T_STR, full)
+        alloc sp := __peek64(e + 8)
+        alloc target_bp := __peek64(e + 16)
+        alloc handler := __peek64(e)
+        rt_unwind_frames(__rbp(), target_bp)
+        __unwind(sp, target_bp, handler, T_STR, full)
     }
     rt_out_flush()
     rt_traceback(__rbp())
@@ -860,12 +864,12 @@ proc rt_trace_line(pc) {
     if off < 0 or off >= __peek32(__sym("program") + 96) {
         return 0
     }
-    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 8, off)
+    alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, off)
     alloc li := rt_table_find(rt_prog_table(9), rt_prog(8), 12, off)
     if fi < 0 or li < 0 {
         return 0
     }
-    alloc name := __sym("data") + __peek32(rt_prog_table(7) + fi * 8 + 4)
+    alloc name := __sym("data") + __peek32(rt_prog_table(7) + fi * 20 + 4)
     alloc lrow := rt_prog_table(9) + li * 12
     alloc file := __sym("data") + __peek32(rt_prog_table(11) + __peek32(lrow + 4) * 4)
     alloc b := rt_buf_new()
@@ -905,6 +909,58 @@ proc rt_traceback(bp) {
             printed := printed + rt_trace_line(__peek64(pcs + i * 8))
         }
         i := i - 1
+    }
+    return 0
+}
+
+# Drop the owned parameter and local slots of every managed frame between
+# `bp` and `target_bp` (stopping before `target_bp`, whose locals remain
+# live in its `except` block).
+proc rt_unwind_frames(bp, target_bp) {
+    alloc code_base := __sym("code")
+    alloc code_end := __peek32(__sym("program") + 96)
+    alloc fntab := rt_prog_table(7)
+    alloc fncount := rt_prog(6)
+    alloc cur_bp := bp
+    alloc slot := 0
+    alloc tag := 0
+    loop cur_bp != 0 {
+        alloc caller_bp := __peek64(cur_bp)
+        if caller_bp == 0 or caller_bp == target_bp or __ult(cur_bp, caller_bp) == 0 {
+            break
+        }
+        if target_bp != 0 and __ult(target_bp, caller_bp) {
+            break
+        }
+        alloc off := (__peek64(cur_bp + 8) - 1) - code_base
+        if __ult(off, code_end) {
+            alloc fi := rt_table_find(fntab, fncount, 20, off)
+            if fi >= 0 {
+                alloc row := fntab + fi * 20
+                alloc np := __peek32(row + 8)
+                alloc nslots := __peek32(row + 12)
+                alloc lbase := __peek32(row + 16)
+                alloc k := 0
+                loop k < np {
+                    slot := caller_bp + 16 + k * 16
+                    tag := __peek64(slot + 8)
+                    if tag >= T_STR {
+                        rt_drop(tag, __peek64(slot))
+                    }
+                    k := k + 1
+                }
+                k := 0
+                loop k < nslots {
+                    slot := caller_bp - lbase - (k + 1) * 16
+                    tag := __peek64(slot + 8)
+                    if tag >= T_STR {
+                        rt_drop(tag, __peek64(slot))
+                    }
+                    k := k + 1
+                }
+            }
+        }
+        cur_bp := caller_bp
     }
     return 0
 }
@@ -1486,13 +1542,44 @@ proc rt_truthy(tag, v) {
     return 0
 }
 
+# Exact comparison of a signed 64-bit int `i` against an IEEE-754 double `f`
+# (bits). Returns -1 (i < f), 0 (i == f), 1 (i > f), or 2 (f is NaN).
+proc rt_cmp_int_float(i, f) {
+    if __feq(f, f) == 0 {
+        return 2
+    }
+    alloc lim_hi := 1086 << 52            # +2**63 (exact, > INT64_MAX)
+    if __fle(lim_hi, f) {
+        return -1
+    }
+    alloc lim_lo := (1 << 63) | lim_hi    # -2**63 (exact, == INT64_MIN)
+    if __flt(f, lim_lo) {
+        return 1
+    }
+    alloc fi := __f2i(f)
+    if i < fi {
+        return -1
+    }
+    if i > fi {
+        return 1
+    }
+    alloc ff := __i2f(fi)
+    if __flt(ff, f) {
+        return -1
+    }
+    if __flt(f, ff) {
+        return 1
+    }
+    return 0
+}
+
 proc rt_values_equal(at, a, bt, b) {
     if at != bt {
         if at == T_INT and bt == T_FLOAT {
-            return __feq(__i2f(a), b)
+            return rt_cmp_int_float(a, b) == 0
         }
         if at == T_FLOAT and bt == T_INT {
-            return __feq(a, __i2f(b))
+            return rt_cmp_int_float(b, a) == 0
         }
         if at == T_BYTES and bt == T_LIST {
             return rt_bytes_eq_list(a, b)
@@ -1808,7 +1895,8 @@ proc rt_mod(at, a, bt, b) {
     }
     alloc x := rt_as_int(at, a)
     if x == INT_MIN - 1 and y == -1 {
-        rt_err_overflow("modulo")
+        rt_tag := T_INT
+        return 0
     }
     alloc r := x % y
     if r != 0 and (r < 0) != (y < 0) {
@@ -1898,12 +1986,18 @@ proc rt_compare(at, a, bt, b) {
         if a < b { return -1 }
         return a > b
     }
-    if (at == T_INT or at == T_FLOAT) and (bt == T_INT or bt == T_FLOAT) {
-        alloc x := rt_as_float(at, a)
-        alloc y := rt_as_float(bt, b)
-        if __flt(x, y) { return -1 }
-        if __flt(y, x) { return 1 }
-        if __feq(x, y) { return 0 }
+    if at == T_INT and bt == T_FLOAT {
+        return rt_cmp_int_float(a, b)
+    }
+    if at == T_FLOAT and bt == T_INT {
+        alloc c := rt_cmp_int_float(b, a)
+        if c == 2 { return 2 }
+        return 0 - c
+    }
+    if at == T_FLOAT and bt == T_FLOAT {
+        if __flt(a, b) { return -1 }
+        if __flt(b, a) { return 1 }
+        if __feq(a, b) { return 0 }
         # Unordered (a NaN): every ordering test is false.
         return 2
     }
