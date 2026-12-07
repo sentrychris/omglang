@@ -120,6 +120,35 @@ function omg_to_bytes(x) {
 
 // === Coercion (mirror of omg_as_int / omg_as_double in omg_rt.h) ==========
 
+const OMG_I64_MIN = -9223372036854775808n;
+const OMG_I64_MAX =  9223372036854775807n;
+
+function omg_check_i64(v, what) {
+    if (v < OMG_I64_MIN || v > OMG_I64_MAX) {
+        omg_panic('ValueError', 'integer overflow in ' + what);
+    }
+    return v;
+}
+
+const _OMG_SURROGATE_RE = /[\uD800-\uDFFF]/;
+
+function _omg_str_cmp(a, b) {
+    if (a === b) return 0;
+    if (!_OMG_SURROGATE_RE.test(a) && !_OMG_SURROGATE_RE.test(b)) {
+        return a < b ? -1 : 1;
+    }
+    let i = 0, j = 0;
+    const la = a.length, lb = b.length;
+    while (i < la && j < lb) {
+        const ca = a.codePointAt(i);
+        const cb = b.codePointAt(j);
+        if (ca !== cb) return ca < cb ? -1 : 1;
+        i += ca > 0xFFFF ? 2 : 1;
+        j += cb > 0xFFFF ? 2 : 1;
+    }
+    return i < la ? 1 : (j < lb ? -1 : 0);
+}
+
 function omg_as_int(v) {
     if (typeof v === 'bigint') return v;
     if (typeof v === 'boolean') return v ? 1n : 0n;
@@ -128,7 +157,7 @@ function omg_as_int(v) {
             throw new OmgError('ValueError',
                 'cannot convert non-finite float to int: ' + v);
         }
-        if (v < -9223372036854775808 || v > 9223372036854775807) {
+        if (v < -9223372036854775808 || v >= 9223372036854775808) {
             throw new OmgError('ValueError',
                 'float ' + v + ' is outside the i64 range');
         }
@@ -137,11 +166,16 @@ function omg_as_int(v) {
     if (typeof v === 'string') {
         // Match Rust's Value::as_int and omg_rt.h's omg_as_int:
         // strict integer parse, no whitespace, no junk tail.
-        if (!/^-?\d+$/.test(v)) {
+        if (!/^[+-]?\d+$/.test(v)) {
             throw new OmgError('TypeError',
                 "Invalid literal for int(): '" + v + "'");
         }
-        return BigInt(v);
+        const n = BigInt(v);
+        if (n < OMG_I64_MIN || n > OMG_I64_MAX) {
+            throw new OmgError('TypeError',
+                "Invalid literal for int(): '" + v + "'");
+        }
+        return n;
     }
     if (Array.isArray(v) || v instanceof OmgBytes) {
         throw new OmgError('TypeError',
@@ -383,21 +417,21 @@ function omg_add(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
         return omg_as_float(a) + omg_as_float(b);
     }
-    return omg_as_int(a) + omg_as_int(b);
+    return omg_check_i64(omg_as_int(a) + omg_as_int(b), 'addition');
 }
 
 function omg_sub(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
         return omg_as_float(a) - omg_as_float(b);
     }
-    return omg_as_int(a) - omg_as_int(b);
+    return omg_check_i64(omg_as_int(a) - omg_as_int(b), 'subtraction');
 }
 
 function omg_mul(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
         return omg_as_float(a) * omg_as_float(b);
     }
-    return omg_as_int(a) * omg_as_int(b);
+    return omg_check_i64(omg_as_int(a) * omg_as_int(b), 'multiplication');
 }
 
 // `/`: true division. Always returns a Number (float), matching Python 3
@@ -419,7 +453,7 @@ function omg_floor_div(a, b) {
     if (y === 0n) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
     let q = x / y;
     if ((x % y !== 0n) && ((x < 0n) !== (y < 0n))) q -= 1n;
-    return q;
+    return omg_check_i64(q, 'division');
 }
 
 function omg_mod(a, b) {
@@ -438,16 +472,16 @@ function omg_mod(a, b) {
 
 function omg_neg(a) {
     if (typeof a === 'number') return -a;
-    return -omg_as_int(a);
+    return omg_check_i64(-omg_as_int(a), 'negation');
 }
 
 // === Comparisons ===========================================================
 
 function omg_values_equal(a, b) {
-    // Cross-type numeric: int↔float compare by value (matches Rust).
+    // Cross-type numeric: int↔float compare by exact mathematical value.
     if ((typeof a === 'bigint' && typeof b === 'number') ||
         (typeof a === 'number' && typeof b === 'bigint')) {
-        return omg_as_float(a) === omg_as_float(b);
+        return a == b;
     }
     if (a instanceof OmgBytes || b instanceof OmgBytes) {
         // A byte list equals a byte list, or a list, that holds the
@@ -492,21 +526,21 @@ function omg_eq(a, b) { return omg_values_equal(a, b); }
 function omg_ne(a, b) { return !omg_values_equal(a, b); }
 
 function omg_compare(a, b) {
-    if (typeof a === 'string' && typeof b === 'string') {
+    const ta = typeof a, tb = typeof b;
+    if (ta === 'string' && tb === 'string') {
+        return _omg_str_cmp(a, b);
+    }
+    if ((ta === 'bigint' || ta === 'number') &&
+        (tb === 'bigint' || tb === 'number')) {
+        if ((ta === 'number' && Number.isNaN(a)) ||
+            (tb === 'number' && Number.isNaN(b))) {
+            return NaN;
+        }
         if (a < b) return -1;
         if (a > b) return 1;
         return 0;
     }
-    if (typeof a === 'number' || typeof b === 'number') {
-        const x = omg_as_float(a), y = omg_as_float(b);
-        if (x < y) return -1;
-        if (x > y) return 1;
-        return 0;
-    }
-    const x = omg_as_int(a), y = omg_as_int(b);
-    if (x < y) return -1;
-    if (x > y) return 1;
-    return 0;
+    omg_panic('TypeError', 'cannot order-compare these values');
 }
 
 function omg_lt(a, b) { return omg_compare(a, b) <  0; }
@@ -545,7 +579,7 @@ function omg_bnot(a) { _reject_float(a, '~'); return ~omg_as_int(a); }
 // === Indexing / slicing ====================================================
 
 function _norm_idx(i, n, what) {
-    let r = (i < 0) ? i + BigInt(n) : i;
+    let r = (i < 0n) ? i + BigInt(n) : i;
     if (r < 0n || r >= BigInt(n)) {
         omg_panic('IndexError', 'index ' + i + ' out of range for length ' + n);
     }
@@ -555,8 +589,13 @@ function _norm_idx(i, n, what) {
 function omg_index(base, idx) {
     if (typeof base === 'string') {
         if (typeof idx !== 'bigint') omg_panic('TypeError', 'string index must be int');
-        const r = _norm_idx(idx, base.length, 'string');
-        return base[r];
+        if (!_OMG_SURROGATE_RE.test(base)) {
+            const r = _norm_idx(idx, base.length, 'string');
+            return base[r];
+        }
+        const chars = Array.from(base);
+        const r = _norm_idx(idx, chars.length, 'string');
+        return chars[r];
     }
     if (Array.isArray(base)) {
         if (typeof idx !== 'bigint') omg_panic('TypeError', 'list index must be int');
@@ -599,19 +638,33 @@ function omg_index_set(base, idx, val) {
 }
 
 function omg_slice(base, start_v, end_v) {
+    let chars = null;
     let n;
-    if (typeof base === 'string') n = base.length;
-    else if (Array.isArray(base)) n = base.length;
-    else if (base instanceof OmgBytes) n = base.n;
-    else omg_panic('TypeError', 'cannot slice value');
+    if (typeof base === 'string') {
+        if (_OMG_SURROGATE_RE.test(base)) {
+            chars = Array.from(base);
+            n = chars.length;
+        } else {
+            n = base.length;
+        }
+    } else if (Array.isArray(base)) {
+        n = base.length;
+    } else if (base instanceof OmgBytes) {
+        n = base.n;
+    } else {
+        omg_panic('TypeError', 'cannot slice value');
+    }
 
     let start = (start_v === null) ? 0 : Number(omg_as_int(start_v));
     let end   = (end_v   === null) ? n : Number(omg_as_int(end_v));
     if (start < 0) start += n;
     if (end   < 0) end   += n;
     if (start < 0) start = 0;
+    if (end   < 0) end   = 0;
+    if (start > n) start = n;
     if (end   > n) end   = n;
     if (start > end) start = end;
+    if (chars !== null) return chars.slice(start, end).join('');
     if (base instanceof OmgBytes) return new OmgBytes(base.a.slice(start, end), end - start);
     return base.slice(start, end);
 }
@@ -637,12 +690,17 @@ function omg_attr_set(base, name, val) {
 
 function omg_length(v) {
     if (typeof v === 'string') {
-        // OMG strings are byte-counted? Actually OMG uses code-point
-        // count for strings (see omg_rt.h's omg_str_char_count). For
-        // ASCII-only text these match; for now just use JS string
-        // length which counts UTF-16 code units. Refine if a parity
-        // test surfaces a divergence on multi-byte text.
-        return BigInt(v.length);
+        if (!_OMG_SURROGATE_RE.test(v)) return BigInt(v.length);
+        let count = 0;
+        for (let i = 0; i < v.length; i++) {
+            const cu = v.charCodeAt(i);
+            if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < v.length) {
+                const lo = v.charCodeAt(i + 1);
+                if (lo >= 0xDC00 && lo <= 0xDFFF) i++;
+            }
+            count++;
+        }
+        return BigInt(count);
     }
     if (Array.isArray(v)) return BigInt(v.length);
     if (v instanceof Map)  return BigInt(v.size);
@@ -651,33 +709,69 @@ function omg_length(v) {
 }
 
 function omg_chr(n) {
-    const i = Number(omg_as_int(n));
-    return String.fromCharCode(i);
+    if (typeof n !== 'bigint') {
+        omg_panic('TypeError', 'chr() expects an integer');
+    }
+    if (n < 0n || n > 0x10FFFFn || (n >= 0xD800n && n <= 0xDFFFn)) {
+        omg_panic('ValueError', 'chr() code point out of range: ' + n);
+    }
+    return String.fromCodePoint(Number(n));
 }
 function omg_ascii(s) {
-    if (typeof s !== 'string' || s.length !== 1) {
+    if (typeof s !== 'string' || s.length === 0) {
         omg_panic('TypeError', 'ascii() expects a one-character string');
     }
-    return BigInt(s.charCodeAt(0));
+    const cp = s.codePointAt(0);
+    const cpLen = cp > 0xFFFF ? 2 : 1;
+    if (s.length !== cpLen) {
+        omg_panic('TypeError', 'ascii() expects a one-character string');
+    }
+    return BigInt(cp);
 }
-function omg_int(v)   { return omg_as_int(v); }
-function omg_float(v) { return omg_as_float(v); }
-function omg_floor(v) { return BigInt(Math.floor(omg_as_float(v))); }
-function omg_ceil(v)  { return BigInt(Math.ceil (omg_as_float(v))); }
+function omg_int(v)   { return v === null ? 0n : omg_as_int(v); }
+function omg_float(v) { return v === null ? 0  : omg_as_float(v); }
+function omg_floor(v) {
+    if (typeof v === 'bigint') return v;
+    if (typeof v !== 'number') omg_panic('TypeError', 'floor() expects one number');
+    const r = Math.floor(v);
+    if (!Number.isFinite(r) || r < -9223372036854775808 || r >= 9223372036854775808) {
+        omg_panic('ValueError', 'floor() result ' + r + ' is outside the i64 range');
+    }
+    return BigInt(r);
+}
+function omg_ceil(v) {
+    if (typeof v === 'bigint') return v;
+    if (typeof v !== 'number') omg_panic('TypeError', 'ceil() expects one number');
+    const r = Math.ceil(v);
+    if (!Number.isFinite(r) || r < -9223372036854775808 || r >= 9223372036854775808) {
+        omg_panic('ValueError', 'ceil() result ' + r + ' is outside the i64 range');
+    }
+    return BigInt(r);
+}
 function omg_round(v) {
     // Banker's rounding (ties to even), matching the Rust VM. A tie is
     // a fractional part of exactly one half. Math.round on its own
     // sends every tie towards +infinity (2.5 -> 3, -3.5 -> -3), which
     // is the even neighbour only half the time.
-    const x = omg_as_float(v);
-    const t = Math.trunc(x);
-    if (Math.abs(x - t) === 0.5) {
-        return BigInt(t % 2 === 0 ? t : t + Math.sign(x));
+    if (typeof v === 'bigint') return v;
+    if (typeof v !== 'number') omg_panic('TypeError', 'round() expects one number');
+    if (!Number.isFinite(v)) {
+        omg_panic('ValueError', 'round() of a non-finite float: ' + v);
     }
-    return BigInt(Math.round(x));
+    const t = Math.trunc(v);
+    let r;
+    if (Math.abs(v - t) === 0.5) {
+        r = (t % 2 === 0 ? t : t + Math.sign(v));
+    } else {
+        r = Math.round(v);
+    }
+    if (r < -9223372036854775808 || r >= 9223372036854775808) {
+        omg_panic('ValueError', 'round() result ' + r + ' is outside the i64 range');
+    }
+    return BigInt(r);
 }
 function omg_abs(v) {
-    if (typeof v === 'bigint') return v < 0n ? -v : v;
+    if (typeof v === 'bigint') return omg_check_i64(v < 0n ? -v : v, 'abs');
     if (typeof v === 'number') return Math.abs(v);
     omg_panic('TypeError', 'abs() expects a number');
 }
@@ -688,7 +782,21 @@ function omg_sqrt(v) {
 }
 function omg_pow(a, b) {
     if (typeof a === 'bigint' && typeof b === 'bigint' && b >= 0n) {
-        return a ** b;
+        if (b === 0n || a === 1n) return 1n;
+        if (a === 0n) return 0n;
+        if (a === -1n) return (b & 1n) === 0n ? 1n : -1n;
+        if (b >= 64n) omg_panic('ValueError', 'integer overflow in pow');
+        let res = 1n, base = a, exp = b;
+        while (exp > 0n) {
+            if ((exp & 1n) !== 0n) {
+                res = omg_check_i64(res * base, 'pow');
+            }
+            exp >>= 1n;
+            if (exp > 0n) {
+                base = omg_check_i64(base * base, 'pow');
+            }
+        }
+        return res;
     }
     return Math.pow(omg_as_float(a), omg_as_float(b));
 }

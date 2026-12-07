@@ -104,6 +104,7 @@ typedef enum {
 } omg_tag;
 
 /* Forward-declared so Value can hold pointers. */
+struct OmgStr;
 struct OmgClosure;
 struct OmgList;
 struct OmgDict;
@@ -113,7 +114,7 @@ typedef struct {
     omg_tag tag;
     union {
         int64_t i;
-        const char *s;
+        struct OmgStr *s;
         int b;
         struct OmgClosure *c;
         struct OmgList *l;
@@ -122,6 +123,18 @@ typedef struct {
         double f;
     } v;
 } Value;
+
+/* Length-tracked, NUL-safe string. `data` is always NUL-terminated at
+ * `data[len] == '\0'` so OS APIs can read `data` as a C string, while
+ * OMG semantics always use `len`. `chars` caches the UTF-8 codepoint
+ * count (OMG_STR_CHARS_UNSET until first needed). */
+#define OMG_STR_CHARS_UNSET ((size_t)-1)
+
+typedef struct OmgStr {
+    size_t len;
+    size_t chars;
+    const char *data;
+} OmgStr;
 
 /* Every OMG proc compiles to a C function with this signature. Args are
  * passed inline rather than through a pointer-array so cc can sibling-
@@ -167,11 +180,82 @@ static inline Value omg_int(int64_t i) {
     return v;
 }
 
-static inline Value omg_str(const char *s) {
+static inline Value omg_str_from_obj(OmgStr *s) {
     Value v;
     v.tag = OMG_STR;
     v.v.s = s;
     return v;
+}
+
+static inline const char *omg_str_data(Value v) { return v.v.s->data; }
+static inline size_t omg_str_len(Value v) { return v.v.s->len; }
+
+/* Allocate an OmgStr + inline NUL-terminated byte buffer in one malloc. */
+static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
+    OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr) + len + 1);
+    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    char *buf = (char *)(s + 1);
+    buf[len] = '\0';
+    s->len = len;
+    s->chars = chars;
+    s->data = buf;
+    if (out_buf) *out_buf = buf;
+    return s;
+}
+
+/* Copy `len` bytes (may contain embedded NULs) into a fresh OmgStr. */
+static Value omg_str_n(const char *data, size_t len) {
+    char *buf;
+    OmgStr *s = omg_str_alloc_raw(len, OMG_STR_CHARS_UNSET, &buf);
+    if (len > 0) memcpy(buf, data, len);
+    return omg_str_from_obj(s);
+}
+
+/* Copy `len` bytes into a fresh OmgStr with a known codepoint count. */
+static Value omg_str_n_chars(const char *data, size_t len, size_t chars) {
+    char *buf;
+    OmgStr *s = omg_str_alloc_raw(len, chars, &buf);
+    if (len > 0) memcpy(buf, data, len);
+    return omg_str_from_obj(s);
+}
+
+/* Wrap an already-allocated NUL-terminated buffer (`data[len] == '\0'`)
+ * without copying its contents. */
+static Value omg_str_take(const char *data, size_t len) {
+    OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
+    if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    s->len = len;
+    s->chars = OMG_STR_CHARS_UNSET;
+    s->data = data;
+    return omg_str_from_obj(s);
+}
+
+static Value omg_str(const char *s) {
+    if (!s) s = "";
+    return omg_str_n(s, strlen(s));
+}
+
+/* Zero-allocation wrapper for generated C string literals (NUL-safe). */
+#define omg_str_lit(lit, n) __extension__({ \
+    static OmgStr _omg_lit = { (size_t)(n), OMG_STR_CHARS_UNSET, (lit) }; \
+    omg_str_from_obj(&_omg_lit); \
+})
+
+static inline int omg_str_cmp_raw(const char *a, size_t la, const char *b, size_t lb) {
+    size_t min_len = la < lb ? la : lb;
+    if (min_len > 0) {
+        int c = memcmp(a, b, min_len);
+        if (c != 0) return c < 0 ? -1 : 1;
+    }
+    if (la < lb) return -1;
+    if (la > lb) return 1;
+    return 0;
+}
+
+static inline int omg_str_eq_raw(const OmgStr *a, const OmgStr *b) {
+    if (a == b) return 1;
+    if (a->len != b->len) return 0;
+    return a->len == 0 || memcmp(a->data, b->data, a->len) == 0;
 }
 
 static inline Value omg_bool(int b) {
@@ -237,8 +321,9 @@ static int omg_list_len(struct OmgList *l);
 static int omg_dict_len(struct OmgDict *d);
 static int omg_bytes_len(struct OmgBytes *b);
 
-/* Forward declaration so omg_raise can stringify any Value. Defined
+/* Forward declarations so omg_raise can stringify any Value. Defined
  * later, alongside the rest of the string utilities. */
+static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t *out_len);
 static const char *omg_value_to_cstr(Value v, char *buf, size_t bufsize);
 
 /* === Source map + call-frame stack ========================================
@@ -402,29 +487,28 @@ static OmgBlock *omg_block_take(void) {
     return NULL;
 }
 
-/* Build "<prefix>: <msg>" on the heap. Leaked — exception messages are
- * rare enough that this isn't worth tracking. */
-static const char *omg_format_error(const char *prefix, const char *msg) {
-    size_t lp = strlen(prefix), lm = strlen(msg);
-    char *buf = (char *)malloc(lp + 2 + lm + 1);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+/* Build "<prefix>: <msg>" as an OmgStr on the heap. Leaked — exception
+ * messages are rare enough that this isn't worth tracking. */
+static OmgStr *omg_format_error_n(const char *prefix, const char *msg, size_t lm) {
+    size_t lp = strlen(prefix);
+    char *buf;
+    OmgStr *s = omg_str_alloc_raw(lp + 2 + lm, OMG_STR_CHARS_UNSET, &buf);
     memcpy(buf, prefix, lp);
     buf[lp] = ':';
     buf[lp + 1] = ' ';
-    memcpy(buf + lp + 2, msg, lm);
-    buf[lp + 2 + lm] = 0;
-    return buf;
+    if (lm > 0) memcpy(buf + lp + 2, msg, lm);
+    return s;
 }
 
-/* Centralised "raise this error" routine. If a try block is active,
- * longjmp to its handler; otherwise print the formatted message to
- * stderr and exit with status 1 (mirroring the OMG VM's main-loop
- * failure path). All recoverable errors in this runtime go through
- * here, so they're catchable from OMG. */
-static void omg_panic(const char *prefix, const char *msg) {
-    const char *full = omg_format_error(prefix, msg);
+/* Centralised "raise this error" routine (length-aware, NUL-safe). If a
+ * try block is active, longjmp to its handler; otherwise print the
+ * formatted message to stderr and exit with status 1 (mirroring the OMG
+ * VM's main-loop failure path). All recoverable errors in this runtime
+ * go through here, so they're catchable from OMG. */
+static void omg_panic_n(const char *prefix, const char *msg, size_t lm) {
+    OmgStr *full = omg_format_error_n(prefix, msg, lm);
     if (omg_block_top > 0) {
-        omg_pending_error = omg_str(full);
+        omg_pending_error = omg_str_from_obj(full);
         OmgBlock *b = omg_block_stack[--omg_block_top];
         /* Restore the frame stack to its depth at SETUP_EXCEPT so a
          * later uncaught panic doesn't include frames pushed inside
@@ -439,11 +523,16 @@ static void omg_panic(const char *prefix, const char *msg) {
      * work with, otherwise fall back to the bare "Kind: msg" line so
      * harness/test programs without source data stay readable. */
     if (omg_src_files != NULL) {
-        omg_emit_traceback(full);
+        omg_emit_traceback(full->data);
     } else {
-        fprintf(stderr, "%s\n", full);
+        if (full->len > 0) fwrite(full->data, 1, full->len, stderr);
+        fputc('\n', stderr);
     }
     exit(1);
+}
+
+static void omg_panic(const char *prefix, const char *msg) {
+    omg_panic_n(prefix, msg, strlen(msg));
 }
 
 /* Convenience wrapper: format with printf-style args, then panic. */
@@ -537,8 +626,9 @@ static const char *omg_kind_prefix(int kind) {
  * caller-supplied error-kind prefix. Doesn't return. */
 static void omg_raise(int kind, Value msg) {
     char buf[64];
-    const char *m = omg_value_to_cstr(msg, buf, sizeof(buf));
-    omg_panic(omg_kind_prefix(kind), m);
+    size_t mlen = 0;
+    const char *m = omg_value_to_bytes(msg, buf, sizeof(buf), &mlen);
+    omg_panic_n(omg_kind_prefix(kind), m, mlen);
 }
 
 /* === Reference counting ===================================================
@@ -583,7 +673,7 @@ static inline int omg_truthy(Value v) {
     switch (v.tag) {
         case OMG_INT:     return v.v.i != 0;
         case OMG_FLOAT:   return v.v.f != 0.0;
-        case OMG_STR:     return v.v.s[0] != '\0';
+        case OMG_STR:     return v.v.s->len != 0;
         case OMG_BOOL:    return v.v.b;
         case OMG_NONE:    return 0;
         case OMG_CLOSURE: return 1;
@@ -652,7 +742,10 @@ static void omg_emit(Value v) {
     switch (v.tag) {
         case OMG_INT:     printf("%lld\n", (long long)v.v.i); break;
         case OMG_FLOAT:   puts(omg_float_format(v.v.f, fbuf, sizeof(fbuf))); break;
-        case OMG_STR:     puts(v.v.s); break;
+        case OMG_STR:
+            if (v.v.s->len > 0) fwrite(v.v.s->data, 1, v.v.s->len, stdout);
+            putchar('\n');
+            break;
         case OMG_BOOL:    puts(v.v.b ? "true" : "false"); break;
         case OMG_NONE:    putchar('\n'); break;
         case OMG_CLOSURE: printf("<proc>\n"); break;
@@ -698,23 +791,27 @@ static inline int64_t omg_as_int(Value v) {
         case OMG_BOOL: return v.v.b ? 1 : 0;
         case OMG_FLOAT: {
             double f = v.v.f;
-            if (!isfinite(f)) {
+            if (isnan(f) || isinf(f)) {
                 omg_panicf("ValueError",
                            "cannot convert non-finite float to int: %g", f);
             }
-            if (f < (double)INT64_MIN || f > (double)INT64_MAX) {
+            if (f < -9223372036854775808.0 || f >= 9223372036854775808.0) {
                 omg_panicf("ValueError",
                            "float %g is outside the i64 range", f);
             }
             return (int64_t)f;   /* truncation toward zero */
         }
         case OMG_STR: {
-            const char *s = v.v.s;
+            const char *s = v.v.s->data;
+            size_t slen = v.v.s->len;
+            if (slen == 0 || memchr(s, '\0', slen) != NULL) {
+                omg_panicf("TypeError", "Invalid literal for int(): '%.*s'", (int)slen, s);
+            }
             char *end = NULL;
             errno = 0;
             long long n = strtoll(s, &end, 10);
-            if (s == end || *end != '\0' || errno == ERANGE) {
-                omg_panicf("TypeError", "Invalid literal for int(): '%s'", s);
+            if (s == end || (size_t)(end - s) != slen || errno == ERANGE) {
+                omg_panicf("TypeError", "Invalid literal for int(): '%.*s'", (int)slen, s);
             }
             return (int64_t)n;
         }
@@ -741,13 +838,18 @@ static inline double omg_as_double(Value v) {
         case OMG_FLOAT: return v.v.f;
         case OMG_BOOL: return v.v.b ? 1.0 : 0.0;
         case OMG_STR: {
-            const char *s = v.v.s;
+            const char *s = v.v.s->data;
+            size_t slen = v.v.s->len;
+            if (slen == 0 || memchr(s, '\0', slen) != NULL) {
+                omg_panicf("TypeError",
+                           "Invalid literal for float(): '%.*s'", (int)slen, s);
+            }
             char *end = NULL;
             errno = 0;
             double d = strtod(s, &end);
-            if (s == end || *end != '\0' || errno == ERANGE) {
+            if (s == end || (size_t)(end - s) != slen || errno == ERANGE) {
                 omg_panicf("TypeError",
-                           "Invalid literal for float(): '%s'", s);
+                           "Invalid literal for float(): '%.*s'", (int)slen, s);
             }
             return d;
         }
@@ -772,11 +874,19 @@ static inline double omg_as_double(Value v) {
 
 static inline Value omg_sub(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) return omg_float(omg_as_double(a) - omg_as_double(b));
-    return omg_int(omg_as_int(a) - omg_as_int(b));
+    int64_t x = omg_as_int(a), y = omg_as_int(b), r;
+    if (__builtin_sub_overflow(x, y, &r)) {
+        omg_panic("ValueError", "integer overflow in subtraction");
+    }
+    return omg_int(r);
 }
 static inline Value omg_mul(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) return omg_float(omg_as_double(a) * omg_as_double(b));
-    return omg_int(omg_as_int(a) * omg_as_int(b));
+    int64_t x = omg_as_int(a), y = omg_as_int(b), r;
+    if (__builtin_mul_overflow(x, y, &r)) {
+        omg_panic("ValueError", "integer overflow in multiplication");
+    }
+    return omg_int(r);
 }
 
 /* `/` is true division: always returns a float, matching Python 3 and
@@ -798,6 +908,9 @@ static inline Value omg_floor_div(Value a, Value b) {
     }
     int64_t x = omg_as_int(a), y = omg_as_int(b);
     if (y == 0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
+    if (x == INT64_MIN && y == -1) {
+        omg_panic("ValueError", "integer overflow in division");
+    }
     int64_t q = x / y;
     if ((x % y != 0) && ((x < 0) != (y < 0))) q -= 1;
     return omg_int(q);
@@ -813,6 +926,7 @@ static inline Value omg_mod(Value a, Value b) {
     }
     int64_t x = omg_as_int(a), y = omg_as_int(b);
     if (y == 0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
+    if (x == INT64_MIN && y == -1) return omg_int(0);
     int64_t r = x % y;
     if (r != 0 && ((r < 0) != (y < 0))) r += y;
     return omg_int(r);
@@ -820,7 +934,11 @@ static inline Value omg_mod(Value a, Value b) {
 
 static inline Value omg_neg(Value a) {
     if (a.tag == OMG_FLOAT) return omg_float(-a.v.f);
-    return omg_int(-omg_as_int(a));
+    int64_t x = omg_as_int(a);
+    if (x == INT64_MIN) {
+        omg_panic("ValueError", "integer overflow in negation");
+    }
+    return omg_int(-x);
 }
 
 /* === Comparisons ==========================================================
@@ -835,11 +953,25 @@ static int omg_dict_eq(struct OmgDict *a, struct OmgDict *b);
 static int omg_bytes_eq(struct OmgBytes *a, struct OmgBytes *b);
 static int omg_bytes_eq_list(struct OmgBytes *b, struct OmgList *l);
 
+#define OMG_CMP_UNORDERED 2
+
+/* Exact comparison of int64_t against double without rounding i to double.
+ * Returns -1 (i < f), 0 (i == f), 1 (i > f), or OMG_CMP_UNORDERED (NaN). */
+static inline int omg_cmp_int_double(int64_t i, double f) {
+    if (isnan(f)) return OMG_CMP_UNORDERED;
+    if (f < -9223372036854775808.0) return 1;
+    if (f >= 9223372036854775808.0) return -1;
+    double tf = floor(f);
+    int64_t fi = (int64_t)tf;
+    if (i < fi) return -1;
+    if (i > fi) return 1;
+    return (f > tf) ? -1 : 0;
+}
+
 static int omg_values_equal(Value a, Value b) {
-    /* Cross-type numeric: int ↔ float compare by value. Mirrors the
-     * OMG VM, where `5 == 5.0` is true. */
-    if (a.tag == OMG_INT && b.tag == OMG_FLOAT) return ((double)a.v.i) == b.v.f;
-    if (a.tag == OMG_FLOAT && b.tag == OMG_INT) return a.v.f == ((double)b.v.i);
+    /* Cross-type numeric: int ↔ float compare exactly by mathematical value. */
+    if (a.tag == OMG_INT && b.tag == OMG_FLOAT) return omg_cmp_int_double(a.v.i, b.v.f) == 0;
+    if (a.tag == OMG_FLOAT && b.tag == OMG_INT) return omg_cmp_int_double(b.v.i, a.v.f) == 0;
     /* A byte list and a list are equal when they hold the same numbers. */
     if (a.tag == OMG_BYTES && b.tag == OMG_LIST) return omg_bytes_eq_list(a.v.y, b.v.l);
     if (a.tag == OMG_LIST && b.tag == OMG_BYTES) return omg_bytes_eq_list(b.v.y, a.v.l);
@@ -847,7 +979,7 @@ static int omg_values_equal(Value a, Value b) {
     switch (a.tag) {
         case OMG_INT:     return a.v.i == b.v.i;
         case OMG_FLOAT:   return a.v.f == b.v.f;
-        case OMG_STR:     return strcmp(a.v.s, b.v.s) == 0;
+        case OMG_STR:     return omg_str_eq_raw(a.v.s, b.v.s);
         case OMG_BOOL:    return a.v.b == b.v.b;
         case OMG_NONE:    return 1;
         case OMG_CLOSURE: return a.v.c == b.v.c;
@@ -863,25 +995,35 @@ static inline Value omg_eq(Value a, Value b) { return omg_bool(omg_values_equal(
 static inline Value omg_ne(Value a, Value b) { return omg_bool(!omg_values_equal(a, b)); }
 
 static int omg_compare(Value a, Value b) {
-    if (a.tag == OMG_STR && b.tag == OMG_STR) return strcmp(a.v.s, b.v.s);
-    /* Numeric comparisons: anything that can be cast to a double goes
-     * through a single double compare; an int operand promotes to
-     * double for the test, matching the OMG VM's promote-on-float
-     * rule for ordered comparisons. */
-    if ((a.tag == OMG_INT || a.tag == OMG_FLOAT) &&
-        (b.tag == OMG_INT || b.tag == OMG_FLOAT)) {
-        double ad = a.tag == OMG_INT ? (double)a.v.i : a.v.f;
-        double bd = b.tag == OMG_INT ? (double)b.v.i : b.v.f;
-        return (ad > bd) - (ad < bd);
+    if (a.tag == OMG_STR && b.tag == OMG_STR) {
+        return omg_str_cmp_raw(a.v.s->data, a.v.s->len, b.v.s->data, b.v.s->len);
+    }
+    if (a.tag == OMG_INT && b.tag == OMG_INT) {
+        if (a.v.i < b.v.i) return -1;
+        if (a.v.i > b.v.i) return 1;
+        return 0;
+    }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) {
+        if (a.v.f < b.v.f) return -1;
+        if (a.v.f > b.v.f) return 1;
+        if (a.v.f == b.v.f) return 0;
+        return OMG_CMP_UNORDERED;
+    }
+    if (a.tag == OMG_INT && b.tag == OMG_FLOAT) {
+        return omg_cmp_int_double(a.v.i, b.v.f);
+    }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_INT) {
+        int c = omg_cmp_int_double(b.v.i, a.v.f);
+        return c == OMG_CMP_UNORDERED ? OMG_CMP_UNORDERED : -c;
     }
     omg_panic("TypeError", "cannot order-compare these values");
     return 0; /* unreachable */
 }
 
-static inline Value omg_lt(Value a, Value b) { return omg_bool(omg_compare(a, b) <  0); }
-static inline Value omg_le(Value a, Value b) { return omg_bool(omg_compare(a, b) <= 0); }
-static inline Value omg_gt(Value a, Value b) { return omg_bool(omg_compare(a, b) >  0); }
-static inline Value omg_ge(Value a, Value b) { return omg_bool(omg_compare(a, b) >= 0); }
+static inline Value omg_lt(Value a, Value b) { return omg_bool(omg_compare(a, b) == -1); }
+static inline Value omg_le(Value a, Value b) { int c = omg_compare(a, b); return omg_bool(c == -1 || c == 0); }
+static inline Value omg_gt(Value a, Value b) { return omg_bool(omg_compare(a, b) ==  1); }
+static inline Value omg_ge(Value a, Value b) { int c = omg_compare(a, b); return omg_bool(c ==  1 || c == 0); }
 
 /* === Bitwise / shift / logical ===========================================
  * Bitwise ops are integer-only: floats are explicitly rejected (silent
@@ -913,7 +1055,7 @@ static inline Value omg_shl(Value a, Value b) {
     if (bi < 0 || bi >= 64) {
         omg_panicf("ValueError", "shift count out of range: %lld", (long long)bi);
     }
-    return omg_int(ai << bi);
+    return omg_int((int64_t)((uint64_t)ai << bi));
 }
 static inline Value omg_shr(Value a, Value b) {
     omg_reject_float(a, ">>"); omg_reject_float(b, ">>");
@@ -944,105 +1086,135 @@ static inline Value omg_or (Value a, Value b) { return omg_bool(omg_truthy(a) ||
  */
 
 /* Forward declaration. */
-static char *omg_compound_to_cstr(Value v);
+static char *omg_compound_to_bytes(Value v, size_t *out_len);
 
-/* Stringify any Value; result lives in `buf` (for short forms) or in a
- * dedicated string's storage. Caller treats result as read-only. For
- * lists/dicts we leak a fresh malloc'd buffer, since they don't fit in
- * a fixed-size scratch. */
-static const char *omg_value_to_cstr(Value v, char *buf, size_t bufsize) {
+/* Stringify any Value, returning both a pointer and exact byte length
+ * (preserving embedded NUL bytes in strings and compound values). */
+static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t *out_len) {
     switch (v.tag) {
-        case OMG_STR:     return v.v.s;
-        case OMG_INT:
-            snprintf(buf, bufsize, "%lld", (long long)v.v.i);
+        case OMG_STR:
+            *out_len = v.v.s->len;
+            return v.v.s->data;
+        case OMG_INT: {
+            int n = snprintf(buf, bufsize, "%lld", (long long)v.v.i);
+            *out_len = n > 0 ? (size_t)n : 0;
             return buf;
-        case OMG_FLOAT:   return omg_float_format(v.v.f, buf, bufsize);
-        case OMG_BOOL:    return v.v.b ? "true" : "false";
-        case OMG_NONE:    return "";
-        case OMG_CLOSURE: return "<proc>";
+        }
+        case OMG_FLOAT: {
+            const char *s = omg_float_format(v.v.f, buf, bufsize);
+            *out_len = strlen(s);
+            return s;
+        }
+        case OMG_BOOL:
+            if (v.v.b) { *out_len = 4; return "true"; }
+            *out_len = 5; return "false";
+        case OMG_NONE:
+            *out_len = 0; return "";
+        case OMG_CLOSURE:
+            *out_len = 6; return "<proc>";
         case OMG_LIST:
         case OMG_BYTES:
-        case OMG_DICT:    return omg_compound_to_cstr(v);
+        case OMG_DICT:
+            return omg_compound_to_bytes(v, out_len);
         default: break;
     }
+    *out_len = 0;
     return "";
 }
 
-/* Allocate a fresh char buffer (caller leaks it). */
-static char *omg_str_alloc(size_t n) {
-    char *p = (char *)malloc(n);
-    if (!p) { fprintf(stderr, "out of memory\n"); exit(1); }
-    return p;
+static const char *omg_value_to_cstr(Value v, char *buf, size_t bufsize) {
+    size_t len = 0;
+    return omg_value_to_bytes(v, buf, bufsize, &len);
 }
 
 static Value omg_str_concat(Value a, Value b) {
     char abuf[64], bbuf[64];
-    const char *as = omg_value_to_cstr(a, abuf, sizeof(abuf));
-    const char *bs = omg_value_to_cstr(b, bbuf, sizeof(bbuf));
-    size_t la = strlen(as), lb = strlen(bs);
-    char *buf = omg_str_alloc(la + lb + 1);
-    memcpy(buf, as, la);
-    memcpy(buf + la, bs, lb);
-    buf[la + lb] = 0;
-    return omg_str(buf);
+    size_t la = 0, lb = 0;
+    const char *as = omg_value_to_bytes(a, abuf, sizeof(abuf), &la);
+    const char *bs = omg_value_to_bytes(b, bbuf, sizeof(bbuf), &lb);
+    char *buf;
+    OmgStr *r = omg_str_alloc_raw(la + lb, OMG_STR_CHARS_UNSET, &buf);
+    if (la > 0) memcpy(buf, as, la);
+    if (lb > 0) memcpy(buf + la, bs, lb);
+    return omg_str_from_obj(r);
 }
 
-/* Walk past one UTF-8 code point starting at `s`. Returns the byte
- * length of that code point (1..4), or 0 at end-of-string. */
-static int omg_utf8_advance(const char *s) {
-    unsigned char b = (unsigned char)*s;
-    if (b == 0)         return 0;
-    if (b < 0x80)       return 1;
-    if ((b & 0xE0) == 0xC0) return 2;
-    if ((b & 0xF0) == 0xE0) return 3;
-    if ((b & 0xF8) == 0xF0) return 4;
+/* Walk past one UTF-8 code point starting at `s` with `rem` bytes left.
+ * Returns 0 iff rem == 0; otherwise 1..4 (including 1 for NUL 0x00). */
+static inline size_t omg_utf8_advance(const char *s, size_t rem) {
+    if (rem == 0) return 0;
+    unsigned char b = (unsigned char)s[0];
+    if (b < 0x80) return 1;
+    if ((b & 0xE0) == 0xC0) {
+        return (rem >= 2 && ((unsigned char)s[1] & 0xC0) == 0x80) ? 2 : 1;
+    }
+    if ((b & 0xF0) == 0xE0) {
+        if (rem >= 3 && ((unsigned char)s[1] & 0xC0) == 0x80 &&
+            ((unsigned char)s[2] & 0xC0) == 0x80) return 3;
+        return 1;
+    }
+    if ((b & 0xF8) == 0xF0) {
+        if (rem >= 4 && ((unsigned char)s[1] & 0xC0) == 0x80 &&
+            ((unsigned char)s[2] & 0xC0) == 0x80 &&
+            ((unsigned char)s[3] & 0xC0) == 0x80) return 4;
+        return 1;
+    }
     return 1;            /* malformed; advance one byte */
 }
 
-/* Count code points in a UTF-8 string. Matches `length(s)` semantics. */
-static size_t omg_str_char_count(const char *s) {
-    size_t n = 0;
-    while (*s) {
-        s += omg_utf8_advance(s);
+/* Count code points in an OmgStr (cached on first call). */
+static size_t omg_str_char_count(OmgStr *s) {
+    if (s->chars != OMG_STR_CHARS_UNSET) return s->chars;
+    size_t n = 0, off = 0;
+    while (off < s->len) {
+        off += omg_utf8_advance(s->data + off, s->len - off);
         n++;
     }
+    s->chars = n;
     return n;
 }
 
-/* Compute byte offset of the `idx`-th code point. Negative `idx` counts
- * from the end. Returns -1 if out of range. */
-static int omg_str_byte_offset(const char *s, int64_t idx) {
+/* Compute byte offset of the `idx`-th code point (0 <= real <= total).
+ * Negative `idx` counts from the end. Returns -1 if out of range. */
+static int64_t omg_str_byte_offset(OmgStr *s, int64_t idx) {
     int64_t total = (int64_t)omg_str_char_count(s);
     if (idx < 0) idx += total;
     if (idx < 0 || idx > total) return -1;
-    int off = 0;
+    if ((size_t)total == s->len) return idx; /* pure single-byte fast path */
+    size_t off = 0;
     int64_t i = 0;
-    while (i < idx && s[off]) {
-        off += omg_utf8_advance(s + off);
+    while (i < idx && off < s->len) {
+        off += omg_utf8_advance(s->data + off, s->len - off);
         i++;
     }
-    return off;
+    return (int64_t)off;
 }
 
 static Value omg_str_index(Value base, int64_t idx) {
-    int off = omg_str_byte_offset(base.v.s, idx);
-    if (off < 0) {
-        omg_panicf("IndexError", "index %lld out of range for length %zu",
-                   (long long)idx, omg_str_char_count(base.v.s));
+    OmgStr *s = base.v.s;
+    int64_t total = (int64_t)omg_str_char_count(s);
+    int64_t real = idx < 0 ? idx + total : idx;
+    if (real < 0 || real >= total) {
+        omg_panicf("IndexError", "index %lld out of range for length %lld",
+                   (long long)idx, (long long)total);
     }
-    int len = omg_utf8_advance(base.v.s + off);
-    char *buf = omg_str_alloc(len + 1);
-    memcpy(buf, base.v.s + off, len);
-    buf[len] = 0;
-    return omg_str(buf);
+    int64_t off = omg_str_byte_offset(s, real);
+    size_t clen = omg_utf8_advance(s->data + off, s->len - (size_t)off);
+    return omg_str_n_chars(s->data + off, clen, 1);
 }
 
 /* Slice s[start:end]. start/end may be OMG_NONE meaning "default"
  * (0 / length). Out-of-range bounds clamp into [0, len], matching
  * Python and the OMG VM. */
 static Value omg_str_slice(Value base, Value start_v, Value end_v) {
-    const char *s = base.v.s;
+    OmgStr *s = base.v.s;
     int64_t total = (int64_t)omg_str_char_count(s);
+    if (start_v.tag != OMG_NONE && start_v.tag != OMG_INT) {
+        omg_panic("TypeError", "slice bounds must be integers");
+    }
+    if (end_v.tag != OMG_NONE && end_v.tag != OMG_INT) {
+        omg_panic("TypeError", "slice bounds must be integers");
+    }
     int64_t start = start_v.tag == OMG_NONE ? 0     : start_v.v.i;
     int64_t end   = end_v.tag   == OMG_NONE ? total : end_v.v.i;
     if (start < 0) start += total;
@@ -1052,44 +1224,66 @@ static Value omg_str_slice(Value base, Value start_v, Value end_v) {
     if (start > total) start = total;
     if (end   > total) end   = total;
     if (end   < start) end   = start;
-    int start_off = omg_str_byte_offset(s, start);
-    int end_off   = omg_str_byte_offset(s, end);
-    int len = end_off - start_off;
-    char *buf = omg_str_alloc(len + 1);
-    memcpy(buf, s + start_off, len);
-    buf[len] = 0;
-    return omg_str(buf);
+    int64_t start_off = omg_str_byte_offset(s, start);
+    int64_t end_off   = omg_str_byte_offset(s, end);
+    size_t blen = (size_t)(end_off - start_off);
+    return omg_str_n_chars(s->data + start_off, blen, (size_t)(end - start));
 }
 
-/* `chr(i)` — single-character string for byte value `i` (Latin-1).
- * Codepoints 0x80..0xFF expand to 2 UTF-8 bytes (matching the OMG VM,
- * which uses Rust's `char::to_string` for the same input). */
+/* `chr(cp)` — single-character UTF-8 string for Unicode scalar value `cp`
+ * (0 <= cp <= 0x10FFFF, excluding UTF-16 surrogates 0xD800..0xDFFF). */
 static Value omg_chr(Value vi) {
-    int64_t i = vi.v.i & 0xFF;
-    if (i < 0x80) {
-        char *buf = omg_str_alloc(2);
-        buf[0] = (char)i;
-        buf[1] = 0;
-        return omg_str(buf);
+    if (vi.tag != OMG_INT) {
+        omg_panic("TypeError", "chr() expects one integer");
     }
-    char *buf = omg_str_alloc(3);
-    buf[0] = (char)(0xC0 | (i >> 6));
-    buf[1] = (char)(0x80 | (i & 0x3F));
-    buf[2] = 0;
-    return omg_str(buf);
+    int64_t cp = vi.v.i;
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        omg_panicf("ValueError", "chr() code point out of range: %lld", (long long)cp);
+    }
+    char buf[4];
+    size_t len;
+    if (cp < 0x80) {
+        buf[0] = (char)cp;
+        len = 1;
+    } else if (cp < 0x800) {
+        buf[0] = (char)(0xC0 | (cp >> 6));
+        buf[1] = (char)(0x80 | (cp & 0x3F));
+        len = 2;
+    } else if (cp < 0x10000) {
+        buf[0] = (char)(0xE0 | (cp >> 12));
+        buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (cp & 0x3F));
+        len = 3;
+    } else {
+        buf[0] = (char)(0xF0 | (cp >> 18));
+        buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[3] = (char)(0x80 | (cp & 0x3F));
+        len = 4;
+    }
+    return omg_str_n_chars(buf, len, 1);
 }
 
-/* `ascii(c)` — codepoint of a single-character string. Decodes UTF-8. */
+/* `ascii(c)` — code point of a single-character string. Decodes 1..4-byte UTF-8. */
 static Value omg_ascii(Value vs) {
-    const unsigned char *s = (const unsigned char *)vs.v.s;
-    if (s[0] == 0) {
+    if (vs.tag != OMG_STR || omg_str_char_count(vs.v.s) != 1) {
         omg_panic("TypeError", "ascii() expects a single character");
     }
-    if (s[0] < 0x80) return omg_int(s[0]);
-    if ((s[0] & 0xE0) == 0xC0) return omg_int(((s[0] & 0x1F) << 6) | (s[1] & 0x3F));
-    if ((s[0] & 0xF0) == 0xE0) return omg_int(((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F));
-    if ((s[0] & 0xF8) == 0xF0) return omg_int(((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6) | (s[3] & 0x3F));
-    return omg_int(s[0]);
+    const unsigned char *s = (const unsigned char *)vs.v.s->data;
+    size_t len = vs.v.s->len;
+    if (len == 1) {
+        return omg_int((int64_t)s[0]);
+    }
+    if (len == 2 && (s[0] & 0xE0) == 0xC0) {
+        return omg_int((int64_t)(((s[0] & 0x1F) << 6) | (s[1] & 0x3F)));
+    }
+    if (len == 3 && (s[0] & 0xF0) == 0xE0) {
+        return omg_int((int64_t)(((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F)));
+    }
+    if (len == 4 && (s[0] & 0xF8) == 0xF0) {
+        return omg_int((int64_t)(((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6) | (s[3] & 0x3F)));
+    }
+    return omg_int((int64_t)s[0]);
 }
 
 /* === Lists ===============================================================
@@ -1445,7 +1639,7 @@ static Value omg_builtin_bytes_repeat(Value item, Value count) {
  * UTF-8 bytes of a string, or a copy of another byte list. */
 static Value omg_builtin_to_bytes(Value x) {
     if (x.tag == OMG_BYTES) return omg_bytes_from(x.v.y->data, (size_t)x.v.y->len);
-    if (x.tag == OMG_STR)   return omg_bytes_from(x.v.s, strlen(x.v.s));
+    if (x.tag == OMG_STR)   return omg_bytes_from(x.v.s->data, x.v.s->len);
     if (x.tag != OMG_LIST) {
         omg_panic("TypeError", "to_bytes() expects a list, a string or a byte list");
     }
@@ -1492,17 +1686,17 @@ typedef struct OmgDict {
     int len;
     int cap;
     char **keys;
-    uint32_t *hashes;   /* FNV-1a of each key — strcmp gated by hash match */
+    size_t *key_lens;
+    uint32_t *hashes;   /* FNV-1a of each key — memcmp gated by hash + len match */
     Value *vals;
     int frozen;
 } OmgDict;
 
-/* FNV-1a 32-bit. Hot path: vm.omg's local-env lookup runs this on
- * variable names per LOAD; keep it inlineable and branch-free. */
-static inline uint32_t omg_str_hash(const char *s) {
+/* FNV-1a 32-bit over explicit byte length (NUL-safe). */
+static inline uint32_t omg_str_hash_n(const char *s, size_t len) {
     uint32_t h = 2166136261u;
-    while (*s) {
-        h ^= (unsigned char)*s++;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char)s[i];
         h *= 16777619u;
     }
     return h;
@@ -1515,6 +1709,7 @@ static OmgDict *omg_dict_alloc(void) {
     d->len = 0;
     d->cap = 0;
     d->keys = NULL;
+    d->key_lens = NULL;
     d->hashes = NULL;
     d->vals = NULL;
     d->frozen = 0;
@@ -1559,6 +1754,7 @@ static void omg_dec(Value v) {
                     omg_dec(d->vals[i]);
                 }
                 free(d->keys);
+                free(d->key_lens);
                 free(d->hashes);
                 free(d->vals);
                 free(d);
@@ -1595,43 +1791,39 @@ static void omg_assign(Value *slot, Value v) {
     omg_dec(old);
 }
 
-/* Hash-gated find: comparing 4 bytes of hash before strcmp filters out
- * 99%+ of mismatches in one branch, so larger dicts (procs with many
- * locals, big global tables) no longer pay full strcmp per slot. */
-static int omg_dict_find(OmgDict *d, const char *key) {
-    uint32_t h = omg_str_hash(key);
+/* Hash-and-length-gated find (NUL-safe). */
+static int omg_dict_find_nh(OmgDict *d, const char *key, size_t klen, uint32_t h) {
     for (int i = 0; i < d->len; i++) {
-        if (d->hashes[i] == h && strcmp(d->keys[i], key) == 0) return i;
+        if (d->hashes[i] == h && d->key_lens[i] == klen &&
+            (klen == 0 || memcmp(d->keys[i], key, klen) == 0)) {
+            return i;
+        }
     }
     return -1;
 }
 
-/* Variant taking the precomputed hash. omg_dict_set already hashed the
- * key for the find, so the same value can be reused for the eventual
- * insert without re-hashing. */
-static int omg_dict_find_h(OmgDict *d, const char *key, uint32_t h) {
-    for (int i = 0; i < d->len; i++) {
-        if (d->hashes[i] == h && strcmp(d->keys[i], key) == 0) return i;
-    }
-    return -1;
+static int omg_dict_find_n(OmgDict *d, const char *key, size_t klen) {
+    return omg_dict_find_nh(d, key, klen, omg_str_hash_n(key, klen));
 }
 
 static void omg_dict_grow(OmgDict *d) {
     if (d->len < d->cap) return;
     int newcap = d->cap < 4 ? 4 : d->cap * 2;
     char **nk = (char **)realloc(d->keys, newcap * sizeof(char *));
+    size_t *nl = (size_t *)realloc(d->key_lens, newcap * sizeof(size_t));
     uint32_t *nh = (uint32_t *)realloc(d->hashes, newcap * sizeof(uint32_t));
     Value *nv = (Value *)realloc(d->vals, newcap * sizeof(Value));
-    if (!nk || !nh || !nv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (!nk || !nl || !nh || !nv) { fprintf(stderr, "out of memory\n"); exit(1); }
     d->keys = nk;
+    d->key_lens = nl;
     d->hashes = nh;
     d->vals = nv;
     d->cap = newcap;
 }
 
-static void omg_dict_set(OmgDict *d, const char *key, Value v) {
-    uint32_t h = omg_str_hash(key);
-    int idx = omg_dict_find_h(d, key, h);
+static void omg_dict_set_n(OmgDict *d, const char *key, size_t klen, Value v) {
+    uint32_t h = omg_str_hash_n(key, klen);
+    int idx = omg_dict_find_nh(d, key, klen, h);
     if (idx >= 0) {
         if (d->frozen) {
             omg_panic("FrozenWriteError", "Imported modules are read-only");
@@ -1645,25 +1837,41 @@ static void omg_dict_set(OmgDict *d, const char *key, Value v) {
     }
     omg_dict_grow(d);
     /* keys are owned: copy so caller's storage can be temporary. */
-    size_t klen = strlen(key);
     char *kc = (char *)malloc(klen + 1);
     if (!kc) { fprintf(stderr, "out of memory\n"); exit(1); }
-    memcpy(kc, key, klen + 1);
+    if (klen > 0) memcpy(kc, key, klen);
+    kc[klen] = '\0';
     d->keys[d->len] = kc;
+    d->key_lens[d->len] = klen;
     d->hashes[d->len] = h;
     d->vals[d->len] = v;  /* transferred — no inc */
     d->len++;
 }
 
-static Value omg_dict_get(OmgDict *d, const char *key) {
-    int idx = omg_dict_find(d, key);
+static void omg_dict_set(OmgDict *d, const char *key, Value v) {
+    omg_dict_set_n(d, key, strlen(key), v);
+}
+
+static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
+    char buf[64];
+    size_t klen = 0;
+    const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
+    omg_dict_set_n(d, k, klen, v);
+}
+
+static Value omg_dict_get_n(OmgDict *d, const char *key, size_t klen) {
+    int idx = omg_dict_find_n(d, key, klen);
     if (idx < 0) {
-        omg_panicf("KeyError", "\"Key '%s' not found\"", key);
+        omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
     }
     /* Caller takes ownership; dict's slot keeps its own. */
     Value v = d->vals[idx];
     omg_inc(v);
     return v;
+}
+
+static Value omg_dict_get(OmgDict *d, const char *key) {
+    return omg_dict_get_n(d, key, strlen(key));
 }
 
 static Value omg_dict_freeze(Value v) {
@@ -1676,7 +1884,7 @@ static Value omg_dict_freeze(Value v) {
         /* dict_set takes ownership of the value, so inc src's so it
          * stays alive after freeze() returns. */
         omg_inc(src->vals[i]);
-        omg_dict_set(dst, src->keys[i], src->vals[i]);
+        omg_dict_set_n(dst, src->keys[i], src->key_lens[i], src->vals[i]);
     }
     dst->frozen = 1;
     Value out;
@@ -1690,30 +1898,13 @@ static int omg_dict_eq(OmgDict *a, OmgDict *b) {
     if (!a || !b) return 0;
     if (a->len != b->len) return 0;
     for (int i = 0; i < a->len; i++) {
-        int j = omg_dict_find(b, a->keys[i]);
+        int j = omg_dict_find_nh(b, a->keys[i], a->key_lens[i], a->hashes[i]);
         if (j < 0) return 0;
         if (!omg_values_equal(a->vals[i], b->vals[j])) return 0;
     }
     return 1;
 }
 
-/* dict_keys(d) — returns a list of the dict's keys as strings.
- * Mirrors the runtime builtin.
- *
- * Each returned string is a *fresh heap copy* of the dict's key, not
- * an alias. The dict frees its `keys[i]` storage when the dict's
- * refcount drops to zero (see OMG_DICT in omg_dec); if we returned
- * aliases the list's OMG_STR pointers would dangle as soon as the
- * dict went out of scope — and OMG_STR has no refcount, so list-held
- * strings can outlive their source. The cost is one strdup per key
- * per call, which leaks per the rest of omg_rt.h's string story
- * (strings are immutable, malloc'd, never explicitly freed). */
-/* has_key(d, k) -> bool. Non-throwing key probe; the OMG-on-OMG VM's
- * lookup hot path used to call `try { d[k] }` per access. The key is
- * stringified (matching OMG's d[i] dict-index behaviour for int keys),
- * and non-dict containers cleanly return false (so `is_vm_none` /
- * `is_vm_closure` can probe arbitrary values without a try/except
- * wrapper). */
 static Value omg_has_key(Value v, Value k) {
     Value r;
     r.tag = OMG_BOOL;
@@ -1722,8 +1913,9 @@ static Value omg_has_key(Value v, Value k) {
         return r;
     }
     char kbuf[64];
-    const char *ks = omg_value_to_cstr(k, kbuf, sizeof(kbuf));
-    r.v.b = (omg_dict_find(v.v.d, ks) >= 0) ? 1 : 0;
+    size_t klen = 0;
+    const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
+    r.v.b = (omg_dict_find_n(v.v.d, ks, klen) >= 0) ? 1 : 0;
     return r;
 }
 
@@ -1736,14 +1928,7 @@ static Value omg_dict_keys(Value v) {
     out.tag = OMG_LIST;
     out.v.l = omg_list_alloc(d->len);
     for (int i = 0; i < d->len; i++) {
-        size_t klen = strlen(d->keys[i]);
-        char *kc = (char *)malloc(klen + 1);
-        if (!kc) { fprintf(stderr, "out of memory\n"); exit(1); }
-        memcpy(kc, d->keys[i], klen + 1);
-        Value s;
-        s.tag = OMG_STR;
-        s.v.s = kc;
-        omg_list_push(out.v.l, s);
+        omg_list_push(out.v.l, omg_str_n(d->keys[i], d->key_lens[i]));
     }
     return out;
 }
@@ -1807,7 +1992,7 @@ static void omg_out_value(OmgOut *out, Value v) {
             omg_out_puts(out, buf);
             break;
         case OMG_FLOAT:   omg_out_puts(out, omg_float_format(v.v.f, buf, sizeof(buf))); break;
-        case OMG_STR:     omg_out_puts(out, v.v.s); break;
+        case OMG_STR:     omg_out_write(out, v.v.s->data, v.v.s->len); break;
         case OMG_BOOL:    omg_out_puts(out, v.v.b ? "true" : "false"); break;
         case OMG_NONE:    break;
         case OMG_CLOSURE: omg_out_puts(out, "<proc>"); break;
@@ -1837,7 +2022,7 @@ static void omg_out_value(OmgOut *out, Value v) {
             omg_out_write(out, "{", 1);
             for (int i = 0; i < v.v.d->len; i++) {
                 if (i) omg_out_write(out, ", ", 2);
-                omg_out_puts(out, v.v.d->keys[i]);
+                omg_out_write(out, v.v.d->keys[i], v.v.d->key_lens[i]);
                 omg_out_write(out, ": ", 2);
                 omg_out_value(out, v.v.d->vals[i]);
             }
@@ -1858,12 +2043,12 @@ static void omg_print_value(Value v) {
     omg_fprint_value(stdout, v);
 }
 
-/* Stringify a list/dict for use in a string-concat context. Allocates a
- * fresh malloc'd buffer; leaked along with the rest of phase-5 storage. */
-static char *omg_compound_to_cstr(Value v) {
+/* Stringify a list/dict for use in a string-concat context (NUL-safe). */
+static char *omg_compound_to_bytes(Value v, size_t *out_len) {
     OmgOut o = {NULL, NULL, 0, 0};
     omg_out_write(&o, "", 0);   /* allocate, so the result is never NULL */
     omg_out_value(&o, v);
+    if (out_len) *out_len = o.len;
     return o.p;
 }
 
@@ -1879,8 +2064,9 @@ static Value omg_index(Value base, Value idx) {
     }
     if (base.tag == OMG_DICT) {
         char buf[64];
-        const char *k = omg_value_to_cstr(idx, buf, sizeof(buf));
-        return omg_dict_get(base.v.d, k);
+        size_t klen = 0;
+        const char *k = omg_value_to_bytes(idx, buf, sizeof(buf), &klen);
+        return omg_dict_get_n(base.v.d, k, klen);
     }
     {
         /* Same wording as the Rust VM ("<value> is not indexable"). */
@@ -1948,9 +2134,7 @@ static void omg_store_index(Value base, Value idx, Value v) {
         return;
     }
     if (base.tag == OMG_DICT) {
-        char buf[64];
-        const char *k = omg_value_to_cstr(idx, buf, sizeof(buf));
-        omg_dict_set(base.v.d, k, v);
+        omg_dict_set_val(base.v.d, idx, v);
         return;
     }
     omg_panic("TypeError", "cannot index-assign this value");
@@ -1999,74 +2183,56 @@ static inline Value omg_add(Value a, Value b) {
         return omg_mixed_concat(a, b);
     }
     if (omg_is_float(a) || omg_is_float(b)) return omg_float(omg_as_double(a) + omg_as_double(b));
-    return omg_int(a.v.i + b.v.i);
+    int64_t x = omg_as_int(a), y = omg_as_int(b), r;
+    if (__builtin_add_overflow(x, y, &r)) {
+        omg_panic("ValueError", "integer overflow in addition");
+    }
+    return omg_int(r);
 }
 
 /* === Numeric / math builtins ============================================= */
 
 /* int(x) — truncate float toward zero, parse string, pass-through int. */
 static Value omg_builtin_int(Value v) {
-    switch (v.tag) {
-        case OMG_INT:  return v;
-        case OMG_BOOL: return omg_int(v.v.b ? 1 : 0);
-        case OMG_FLOAT: {
-            if (!isfinite(v.v.f)) {
-                omg_panic("ValueError", "cannot convert non-finite float to int");
-            }
-            return omg_int((int64_t)v.v.f);
-        }
-        case OMG_STR: {
-            char *end;
-            long long val = strtoll(v.v.s, &end, 10);
-            if (*end != '\0') {
-                omg_panicf("TypeError", "Invalid literal for int(): '%s'", v.v.s);
-            }
-            return omg_int((int64_t)val);
-        }
-        case OMG_NONE: return omg_int(0);
-        default:
-            omg_panic("TypeError", "cannot convert to int");
-            return omg_none(); /* unreachable */
-    }
+    if (v.tag == OMG_NONE) return omg_int(0);
+    return omg_int(omg_as_int(v));
 }
 
 /* float(x) — widen int, parse string, pass-through float. */
 static Value omg_builtin_float(Value v) {
-    switch (v.tag) {
-        case OMG_FLOAT: return v;
-        case OMG_INT:   return omg_float((double)v.v.i);
-        case OMG_BOOL:  return omg_float(v.v.b ? 1.0 : 0.0);
-        case OMG_STR: {
-            char *end;
-            double val = strtod(v.v.s, &end);
-            if (*end != '\0') {
-                omg_panicf("TypeError", "Invalid literal for float(): '%s'", v.v.s);
-            }
-            return omg_float(val);
-        }
-        case OMG_NONE: return omg_float(0.0);
-        default:
-            omg_panic("TypeError", "cannot convert to float");
-            return omg_none(); /* unreachable */
+    if (v.tag == OMG_NONE) return omg_float(0.0);
+    return omg_float(omg_as_double(v));
+}
+
+static inline int64_t omg_float_to_i64_checked(double f, const char *what) {
+    if (isnan(f) || isinf(f)) {
+        omg_panicf("ValueError", "%s() of a non-finite float: %g", what, f);
     }
+    if (f < -9223372036854775808.0 || f >= 9223372036854775808.0) {
+        omg_panicf("ValueError", "%s() result %g is outside the i64 range", what, f);
+    }
+    return (int64_t)f;
 }
 
 /* floor / ceil / round return int. round uses banker's rounding (ties
  * to even) to match Python 3 / the OMG VM. */
 static Value omg_builtin_floor(Value v) {
     if (v.tag == OMG_INT) return v;
-    if (v.tag == OMG_FLOAT) return omg_int((int64_t)floor(v.v.f));
+    if (v.tag == OMG_FLOAT) return omg_int(omg_float_to_i64_checked(floor(v.v.f), "floor"));
     omg_panic("TypeError", "floor() expects one number"); return omg_none();
 }
 static Value omg_builtin_ceil(Value v) {
     if (v.tag == OMG_INT) return v;
-    if (v.tag == OMG_FLOAT) return omg_int((int64_t)ceil(v.v.f));
+    if (v.tag == OMG_FLOAT) return omg_int(omg_float_to_i64_checked(ceil(v.v.f), "ceil"));
     omg_panic("TypeError", "ceil() expects one number"); return omg_none();
 }
 static Value omg_builtin_round(Value v) {
     if (v.tag == OMG_INT) return v;
     if (v.tag == OMG_FLOAT) {
         double f = v.v.f;
+        if (isnan(f) || isinf(f)) {
+            omg_panicf("ValueError", "round() of a non-finite float: %g", f);
+        }
         double r = round(f);                    /* half away from zero */
         double down = trunc(f);
         /* A tie is a fractional part of *exactly* one half, which is
@@ -2076,12 +2242,17 @@ static Value omg_builtin_round(Value v) {
             double up = f >= 0.0 ? down + 1.0 : down - 1.0;
             r = (fmod(down, 2.0) == 0.0) ? down : up;
         }
-        return omg_int((int64_t)r);
+        return omg_int(omg_float_to_i64_checked(r, "round"));
     }
     omg_panic("TypeError", "round() expects one number"); return omg_none();
 }
 static Value omg_builtin_abs(Value v) {
-    if (v.tag == OMG_INT)   return omg_int(v.v.i < 0 ? -v.v.i : v.v.i);
+    if (v.tag == OMG_INT) {
+        if (v.v.i == INT64_MIN) {
+            omg_panic("ValueError", "integer overflow in abs()");
+        }
+        return omg_int(v.v.i < 0 ? -v.v.i : v.v.i);
+    }
     if (v.tag == OMG_FLOAT) return omg_float(fabs(v.v.f));
     omg_panic("TypeError", "abs() expects one number"); return omg_none();
 }
@@ -2094,10 +2265,27 @@ static Value omg_builtin_sqrt(Value v) {
 }
 static Value omg_builtin_pow(Value a, Value b) {
     /* int**non_negative_int returns int (overflow-checked); else float. */
-    if (a.tag == OMG_INT && b.tag == OMG_INT && b.v.i >= 0 && b.v.i <= 62) {
-        int64_t base = a.v.i, exp = b.v.i, r = 1;
-        for (int64_t k = 0; k < exp; k++) r *= base;  /* may overflow silently — phase 6 simplifies */
-        return omg_int(r);
+    if (a.tag == OMG_INT && b.tag == OMG_INT && b.v.i >= 0) {
+        int64_t base = a.v.i, exp = b.v.i;
+        if (exp == 0) return omg_int(1);
+        if (base == 0) return omg_int(0);
+        if (base == 1) return omg_int(1);
+        if (base == -1) return omg_int((exp & 1) ? -1 : 1);
+        int64_t result = 1;
+        while (exp > 0) {
+            if (exp & 1) {
+                if (__builtin_mul_overflow(result, base, &result)) {
+                    omg_panic("ValueError", "integer overflow in pow()");
+                }
+            }
+            exp >>= 1;
+            if (exp > 0) {
+                if (__builtin_mul_overflow(base, base, &base)) {
+                    omg_panic("ValueError", "integer overflow in pow()");
+                }
+            }
+        }
+        return omg_int(result);
     }
     return omg_float(pow(omg_as_double(a), omg_as_double(b)));
 }
@@ -2117,13 +2305,12 @@ static Value omg_builtin_hex(Value v) {
     if (v.tag != OMG_INT) omg_panic("TypeError", "hex() expects one integer (arity mismatch)");
     char buf[32];
     if (v.v.i < 0) {
-        snprintf(buf, sizeof(buf), "-%llx", (long long)(-v.v.i));
+        snprintf(buf, sizeof(buf), "-%llx", (unsigned long long)(0ULL - (uint64_t)v.v.i));
     } else {
-        snprintf(buf, sizeof(buf), "%llx", (long long)v.v.i);
+        snprintf(buf, sizeof(buf), "%llx", (unsigned long long)v.v.i);
     }
-    char *out = omg_str_alloc(strlen(buf) + 1);
-    memcpy(out, buf, strlen(buf) + 1);
-    return omg_str(out);
+    size_t len = strlen(buf);
+    return omg_str_n_chars(buf, len, len);
 }
 
 /* binary(n[, width]) -> binary string. With width, mask & zero-pad. */
@@ -2136,29 +2323,29 @@ static Value omg_binary_format(int64_t n, int has_width, int64_t width) {
          * undefined in C, so bits past 63 are written as zeros. */
         uint64_t masked = (uint64_t)n;
         if (width < 64) masked &= (((uint64_t)1 << width) - 1);
-        char *buf = omg_str_alloc((size_t)width + 1);
+        char *buf;
+        OmgStr *s = omg_str_alloc_raw((size_t)width, (size_t)width, &buf);
         for (int64_t i = 0; i < width; i++) {
             buf[width - 1 - i] = (i < 64 && ((masked >> i) & 1)) ? '1' : '0';
         }
-        buf[width] = 0;
-        return omg_str(buf);
+        return omg_str_from_obj(s);
     }
     /* No width: print as Rust's `{:b}` (no leading zeros, but `-` for negatives). */
     int negative = n < 0;
-    uint64_t u = negative ? (uint64_t)(-n) : (uint64_t)n;
+    uint64_t u = negative ? (0ULL - (uint64_t)n) : (uint64_t)n;
     if (u == 0) {
-        char *buf = omg_str_alloc(2); buf[0] = '0'; buf[1] = 0;
-        return omg_str(buf);
+        return omg_str_n_chars("0", 1, 1);
     }
     char tmp[65];
     int len = 0;
     while (u > 0) { tmp[len++] = (u & 1) ? '1' : '0'; u >>= 1; }
-    char *buf = omg_str_alloc((size_t)len + (negative ? 2 : 1));
+    size_t total = (size_t)len + (negative ? 1 : 0);
+    char *buf;
+    OmgStr *s = omg_str_alloc_raw(total, total, &buf);
     int o = 0;
     if (negative) buf[o++] = '-';
     for (int i = 0; i < len; i++) buf[o++] = tmp[len - 1 - i];
-    buf[o] = 0;
-    return omg_str(buf);
+    return omg_str_from_obj(s);
 }
 
 static Value omg_builtin_binary1(Value v) {
@@ -2172,42 +2359,51 @@ static Value omg_builtin_binary2(Value n, Value w) {
     return omg_binary_format(n.v.i, 1, w.v.i);
 }
 
-/* string_bytes(s) -> byte list of the UTF-8 byte values. */
+/* string_bytes(s) -> byte list of the UTF-8 byte values (NUL-safe). */
 static Value omg_builtin_string_bytes(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "string_bytes() expects a string");
-    return omg_bytes_from(v.v.s, strlen(v.v.s));
+    return omg_bytes_from(v.v.s->data, v.v.s->len);
 }
 
-/* bytes_to_string([bytes]) -> string. */
+/* bytes_to_string([bytes]) -> string (NUL-safe). */
 static Value omg_builtin_bytes_to_string(Value v) {
     if (v.tag == OMG_BYTES) {
-        char *text = omg_str_alloc((size_t)v.v.y->len + 1);
-        if (v.v.y->len > 0) memcpy(text, v.v.y->data, (size_t)v.v.y->len);
-        text[v.v.y->len] = 0;
-        return omg_str(text);
+        return omg_str_n((const char *)v.v.y->data, (size_t)v.v.y->len);
     }
     if (v.tag != OMG_LIST) omg_panic("TypeError", "bytes_to_string() expects a list of bytes");
     OmgList *l = v.v.l;
-    char *buf = omg_str_alloc((size_t)l->len + 1);
+    char *buf;
+    OmgStr *s = omg_str_alloc_raw((size_t)l->len, OMG_STR_CHARS_UNSET, &buf);
     for (int i = 0; i < l->len; i++) {
         if (l->items[i].tag != OMG_INT || l->items[i].v.i < 0 || l->items[i].v.i > 255) {
+            free(s);
             omg_panic("TypeError", "bytes_to_string() expects a list of bytes (0-255)");
         }
         buf[i] = (char)(unsigned char)l->items[i].v.i;
     }
-    buf[l->len] = 0;
-    return omg_str(buf);
+    return omg_str_from_obj(s);
 }
 
 /* float_bits("3.14") -> i64 of IEEE-754 bits. */
 static Value omg_builtin_float_bits(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "float_bits() expects a numeric string");
-    char *end;
-    double f = strtod(v.v.s, &end);
+    const char *s = v.v.s->data;
+    size_t slen = v.v.s->len;
+    if (slen == 0 || memchr(s, '\0', slen) != NULL) {
+        omg_panicf("ValueError", "float_bits(): invalid literal '%.*s'", (int)slen, s);
+    }
+    char *end = NULL;
+    double f = strtod(s, &end);
+    if (end == s) {
+        omg_panicf("ValueError", "float_bits(): invalid literal '%.*s'", (int)slen, s);
+    }
     /* Skip trailing whitespace as a courtesy (matches Rust's str::parse). */
-    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
-    if (*end != '\0') {
-        omg_panicf("ValueError", "float_bits(): invalid literal '%s'", v.v.s);
+    while ((size_t)(end - s) < slen &&
+           (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) {
+        end++;
+    }
+    if ((size_t)(end - s) != slen) {
+        omg_panicf("ValueError", "float_bits(): invalid literal '%.*s'", (int)slen, s);
     }
     int64_t bits;
     memcpy(&bits, &f, sizeof(double));
@@ -2224,13 +2420,13 @@ static Value omg_builtin_bits_to_float(Value v) {
 
 static Value omg_builtin_panic(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "panic() expects a string (type mismatch)");
-    omg_panic("RuntimeError", v.v.s);
+    omg_panic_n("RuntimeError", v.v.s->data, v.v.s->len);
     return omg_none(); /* unreachable */
 }
 
 static Value omg_builtin_raise(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "raise() expects a string (type mismatch)");
-    omg_panic("RuntimeError", v.v.s);
+    omg_panic_n("RuntimeError", v.v.s->data, v.v.s->len);
     return omg_none(); /* unreachable */
 }
 
@@ -2240,7 +2436,8 @@ static Value omg_builtin_raise(Value v) {
 static Value omg_builtin_exit_with_error(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "exit_with_error() expects a string");
     fflush(stdout);
-    fprintf(stderr, "%s\n", v.v.s);
+    if (v.v.s->len > 0) fwrite(v.v.s->data, 1, v.v.s->len, stderr);
+    fputc('\n', stderr);
     fflush(stderr);
     exit(1);
     return omg_none(); /* unreachable */
@@ -2481,16 +2678,12 @@ static Value omg_builtin_executable_path(void) {
     if (n == 0 || n >= sizeof(wbuf) / sizeof(wbuf[0])) return omg_bool(0);
     char *out = omg_os_utf8(wbuf);
     if (!out) return omg_bool(0);
-    return omg_str(out);
+    return omg_str_take(out, strlen(out));
 #elif defined(__linux__)
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n < 0) return omg_bool(0);
-    buf[n] = 0;
-    char *out = (char *)malloc((size_t)n + 1);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
-    memcpy(out, buf, (size_t)n + 1);
-    return omg_str(out);
+    return omg_str_n(buf, (size_t)n);
 #elif defined(__APPLE__)
     char buf[4096];
     uint32_t size = (uint32_t)sizeof(buf);
@@ -2499,11 +2692,7 @@ static Value omg_builtin_executable_path(void) {
      * directory holding omg_rt.h. Fall back to the raw path. */
     char resolved[4096];
     const char *src = realpath(buf, resolved) ? resolved : buf;
-    size_t n = strlen(src);
-    char *out = (char *)malloc(n + 1);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
-    memcpy(out, src, n + 1);
-    return omg_str(out);
+    return omg_str_n(src, strlen(src));
 #else
     return omg_bool(0);
 #endif
@@ -2537,17 +2726,13 @@ static Value omg_builtin_stdin_readline(void) {
     /* Strip trailing \r if present (Windows line endings). */
     if (len > 0 && buf[len - 1] == '\r') len--;
     buf[len] = 0;
-    return omg_str(buf);
+    return omg_str_take(buf, len);
 }
 
 /* stdin_read(): slurp all of stdin to EOF as a UTF-8 string. The
  * pipe-friendly counterpart to read_file() — `cat input | tool` works
  * once the tool calls stdin_read(). Returns the empty string when stdin
- * is already at EOF (no input piped in).
- *
- * Buffer ownership matches stdin_readline / omg_str: the heap
- * allocation is handed to the Value and not freed (OMG_STR is a bare
- * `const char *` with no refcount). */
+ * is already at EOF (no input piped in). */
 static Value omg_builtin_stdin_read(void) {
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
@@ -2563,7 +2748,7 @@ static Value omg_builtin_stdin_read(void) {
         buf[len++] = (char)c;
     }
     buf[len] = 0;
-    return omg_str(buf);
+    return omg_str_take(buf, len);
 }
 
 /* stdin_read_bytes(): slurp all of stdin to EOF as a list of byte
@@ -2583,7 +2768,7 @@ static Value omg_builtin_stdin_read_bytes(void) {
 /* print(s): like emit, but no trailing newline. Used for REPL prompts. */
 static Value omg_builtin_print(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "print() expects a string");
-    fputs(v.v.s, stdout);
+    if (v.v.s->len > 0) fwrite(v.v.s->data, 1, v.v.s->len, stdout);
     fflush(stdout);
     return omg_none();
 }
@@ -2786,11 +2971,8 @@ static int omg_con_read_byte(void) {
 static Value omg_builtin_stdin_read_key(void) {
     int b = omg_con_read_byte();
     if (b < 0) return omg_bool(0);
-    char *out = (char *)malloc(2);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
-    out[0] = (char)b;
-    out[1] = 0;
-    return omg_str(out);
+    char ch = (char)b;
+    return omg_str_n(&ch, 1);
 }
 #else
 /* stdin_set_raw(on): toggle cbreak / no-echo on the controlling TTY.
@@ -2827,11 +3009,8 @@ static Value omg_builtin_stdin_read_key(void) {
     unsigned char buf;
     ssize_t n = read(0, &buf, 1);
     if (n != 1) return omg_bool(0);
-    char *out = (char *)malloc(2);
-    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
-    out[0] = (char)buf;
-    out[1] = 0;
-    return omg_str(out);
+    char ch = (char)buf;
+    return omg_str_n(&ch, 1);
 }
 
 #endif /* _WIN32 */
@@ -2893,7 +3072,7 @@ static Value omg_builtin_pty_spawn(Value v) {
             free(argv);
             omg_panic("TypeError", "pty_spawn() argv must be all strings");
         }
-        argv[i] = (char *)l->items[i].v.s;
+        argv[i] = (char *)l->items[i].v.s->data;
     }
     argv[l->len] = NULL;
 
@@ -2926,20 +3105,13 @@ static Value omg_builtin_pty_read(Value fd_v) {
     char buf[4096];
     ssize_t n = read((int)fd_v.v.i, buf, sizeof(buf));
     if (n > 0) {
-        char *s = (char *)malloc(n + 1);
-        if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
-        memcpy(s, buf, n);
-        s[n] = 0;
-        return omg_str(s);
+        return omg_str_n(buf, (size_t)n);
     }
     if (n == 0) {
         return omg_bool(0);
     }
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        char *empty = (char *)malloc(1);
-        if (!empty) { fprintf(stderr, "out of memory\n"); exit(1); }
-        empty[0] = 0;
-        return omg_str(empty);
+        return omg_str_n_chars("", 0, 0);
     }
     return omg_bool(0);
 }
@@ -2949,7 +3121,7 @@ static Value omg_builtin_pty_read(Value fd_v) {
 static Value omg_builtin_pty_write(Value fd_v, Value s_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_write() fd must be int");
     if (s_v.tag != OMG_STR)  omg_panic("TypeError", "pty_write() data must be string");
-    ssize_t n = write((int)fd_v.v.i, s_v.v.s, strlen(s_v.v.s));
+    ssize_t n = write((int)fd_v.v.i, s_v.v.s->data, s_v.v.s->len);
     return omg_int((int64_t)n);
 }
 
@@ -3032,10 +3204,10 @@ static Value omg_builtin_subprocess(Value v) {
         if (l->items[i].tag != OMG_STR) omg_panic("TypeError", "subprocess() expects a list of strings");
     }
     OmgCmdBuf cmd = {NULL, 0, 0};
-    for (int i = 0; i < l->len; i++) omg_cmd_arg(&cmd, l->items[i].v.s);
+    for (int i = 0; i < l->len; i++) omg_cmd_arg(&cmd, l->items[i].v.s->data);
     wchar_t *wcmd = omg_os_wide(cmd.p);
     free(cmd.p);
-    if (!wcmd) omg_panicf("ValueError", "subprocess: cannot exec '%s': invalid UTF-8", l->items[0].v.s);
+    if (!wcmd) omg_panicf("ValueError", "subprocess: cannot exec '%s': invalid UTF-8", l->items[0].v.s->data);
 
     fflush(stdout);
     fflush(stderr);
@@ -3064,7 +3236,7 @@ static Value omg_builtin_subprocess(Value v) {
             else strcat(text, " ");
         }
         omg_panicf("ValueError", "subprocess: cannot exec '%s': %s(os error %lu)",
-                   l->items[0].v.s, text, (unsigned long)err);
+                   l->items[0].v.s->data, text, (unsigned long)err);
     }
     free(wcmd);
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -3090,7 +3262,7 @@ static Value omg_builtin_subprocess(Value v) {
             free(argv);
             omg_panic("TypeError", "subprocess() expects a list of strings");
         }
-        argv[i] = (char *)l->items[i].v.s;
+        argv[i] = (char *)l->items[i].v.s->data;
     }
     argv[l->len] = NULL;
 
@@ -3226,7 +3398,10 @@ static Value omg_builtin_file_open(Value path, Value mode) {
     if (path.tag != OMG_STR || mode.tag != OMG_STR) {
         omg_panic("TypeError", "file_open() expects path and mode");
     }
-    const char *m = mode.v.s;
+    const char *m = mode.v.s->data;
+    if (memchr(m, '\0', mode.v.s->len) != NULL) {
+        omg_panic("ValueError", "invalid file mode");
+    }
     int binary = strchr(m, 'b') != NULL;
     const char *fm = NULL;
     if (strcmp(m, "r") == 0 || strcmp(m, "rb") == 0) fm = binary ? "rb" : "r";
@@ -3238,7 +3413,7 @@ static Value omg_builtin_file_open(Value path, Value mode) {
     else if (strcmp(m, "rb+") == 0) fm = "rb+";
     else if (strcmp(m, "wb+") == 0) fm = "wb+";
     else omg_panic("ValueError", "invalid file mode");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     FILE *fp = omg_os_fopen(full, fm);
     if (!fp) {
         omg_panicf("ValueError", "cannot open '%s': %s (os error %d)",
@@ -3284,7 +3459,7 @@ static Value omg_builtin_file_read(Value h) {
         free(buf);
         return out;
     }
-    return omg_str(buf);
+    return omg_str_take(buf, len);
 }
 
 /* file_read(h, max): at most max bytes from where the handle stands;
@@ -3321,12 +3496,12 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     }
     buf[len] = 0;
-    return omg_str(buf);
+    return omg_str_take(buf, len);
 }
 
 static Value omg_builtin_file_size(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "file_size() expects a path");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     int64_t size = 0, mtime = 0;
     if (omg_os_stat(full, &size, &mtime) != 0) {
         omg_panicf("ValueError", "cannot stat '%s': %s (os error %d)", full, strerror(errno), errno);
@@ -3336,7 +3511,7 @@ static Value omg_builtin_file_size(Value path) {
 
 static Value omg_builtin_file_mtime(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "file_mtime() expects a path");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     int64_t size = 0, mtime = 0;
     if (omg_os_stat(full, &size, &mtime) != 0) {
         omg_panicf("ValueError", "cannot stat '%s': %s (os error %d)", full, strerror(errno), errno);
@@ -3372,8 +3547,8 @@ static Value omg_builtin_file_write(Value h, Value data) {
         return omg_int((int64_t)wrote);
     }
     if (data.tag != OMG_STR) omg_panic("TypeError", "file_write() text handle expects string");
-    size_t n = strlen(data.v.s);
-    size_t wrote = fwrite(data.v.s, 1, n, e->fp);
+    size_t n = data.v.s->len;
+    size_t wrote = n > 0 ? fwrite(data.v.s->data, 1, n, e->fp) : 0;
     return omg_int((int64_t)wrote);
 }
 
@@ -3416,7 +3591,7 @@ static Value omg_builtin_file_tell(Value h) {
 
 static Value omg_builtin_read_file(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "read_file() expects a file path");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     FILE *fp = omg_os_fopen(full, "r");
     if (!fp) {
         omg_panicf("ModuleImportError", "failed to read '%s': %s (os error %d)",
@@ -3426,24 +3601,24 @@ static Value omg_builtin_read_file(Value path) {
     size_t len;
     omg_slurp_file(fp, &buf, &len);
     fclose(fp);
-    return omg_str(buf);
+    return omg_str_take(buf, len);
 }
 
 static Value omg_builtin_file_exists(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "file_exists() expects a path");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     return omg_bool(omg_os_exists(full));
 }
 
 static Value omg_builtin_is_dir(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "is_dir() expects a path");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     return omg_bool(omg_os_is_dir(full));
 }
 
 static Value omg_builtin_read_dir(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "read_dir() expects a directory path");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     Value out;
 #ifdef _WIN32
     /* FindFirstFile wants a pattern: "<dir>\*". */
@@ -3470,7 +3645,7 @@ static Value omg_builtin_read_dir(Value path) {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         char *copy = omg_os_utf8(fd.cFileName);
         if (!copy) { fprintf(stderr, "out of memory\n"); exit(1); }
-        omg_list_push(out.v.l, omg_str(copy));
+        omg_list_push(out.v.l, omg_str_take(copy, strlen(copy)));
     } while (FindNextFileW(find, &fd));
     FindClose(find);
 #else
@@ -3484,11 +3659,7 @@ static Value omg_builtin_read_dir(Value path) {
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        size_t nlen = strlen(de->d_name);
-        char *copy = (char *)malloc(nlen + 1);
-        if (!copy) { fprintf(stderr, "out of memory\n"); exit(1); }
-        memcpy(copy, de->d_name, nlen + 1);
-        omg_list_push(out.v.l, omg_str(copy));
+        omg_list_push(out.v.l, omg_str_n(de->d_name, strlen(de->d_name)));
     }
     closedir(dir);
 #endif
@@ -3497,7 +3668,8 @@ static Value omg_builtin_read_dir(Value path) {
     for (int i = 1; i < n; i++) {
         Value cur = out.v.l->items[i];
         int j = i;
-        while (j > 0 && strcmp(out.v.l->items[j - 1].v.s, cur.v.s) > 0) {
+        while (j > 0 && omg_str_cmp_raw(out.v.l->items[j - 1].v.s->data, out.v.l->items[j - 1].v.s->len,
+                                        cur.v.s->data, cur.v.s->len) > 0) {
             out.v.l->items[j] = out.v.l->items[j - 1];
             j--;
         }
@@ -3511,7 +3683,7 @@ static Value omg_call_builtin(Value name, Value args);
 
 static Value omg_builtin_make_dir(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "make_dir() expects a path");
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
     size_t len = strlen(full);
     if (len + 1 > 1024) omg_panic("ValueError", "path too long");
     char buf[1024];
@@ -3542,7 +3714,7 @@ static Value omg_builtin_chmod(Value path, Value mode) {
     if (path.tag != OMG_STR || mode.tag != OMG_INT) {
         omg_panic("TypeError", "chmod() expects (path, int)");
     }
-    const char *full = omg_resolve_path(path.v.s);
+    const char *full = omg_resolve_path(path.v.s->data);
 #ifdef _WIN32
     if (!omg_os_exists(full)) {
         omg_panicf("ValueError", "cannot chmod '%s': no such file", full);
@@ -3691,9 +3863,9 @@ static Value omg_builtin_tcp_listen(Value host, Value port) {
         omg_panicf("ValueError", "tcp_listen: port %lld out of range 0..65535",
                    (long long)port.v.i);
     }
-    struct addrinfo *res = omg_resolve_addr(host.v.s, (int)port.v.i, 1);
+    struct addrinfo *res = omg_resolve_addr(host.v.s->data, (int)port.v.i, 1);
     if (!res) {
-        omg_panicf("ValueError", "tcp_listen: cannot resolve '%s'", host.v.s);
+        omg_panicf("ValueError", "tcp_listen: cannot resolve '%s'", host.v.s->data);
     }
     omg_sock_t fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (OMG_SOCK_BAD(fd)) {
@@ -3755,9 +3927,9 @@ static Value omg_builtin_tcp_connect(Value host, Value port) {
         omg_panicf("ValueError", "tcp_connect: port %lld out of range 0..65535",
                    (long long)port.v.i);
     }
-    struct addrinfo *res = omg_resolve_addr(host.v.s, (int)port.v.i, 0);
+    struct addrinfo *res = omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
     if (!res) {
-        omg_panicf("ValueError", "tcp_connect: cannot resolve '%s'", host.v.s);
+        omg_panicf("ValueError", "tcp_connect: cannot resolve '%s'", host.v.s->data);
     }
     omg_sock_t fd = 0;
     int connected = 0;
@@ -3772,7 +3944,7 @@ static Value omg_builtin_tcp_connect(Value host, Value port) {
     freeaddrinfo(res);
     if (!connected) {
         omg_panicf("ValueError", "tcp_connect: cannot connect to '%s': %s",
-                   host.v.s, why);
+                   host.v.s->data, why);
     }
     omg_sock_prepare(fd);
     return omg_int((int64_t)omg_tcp_alloc(fd, 0));
@@ -3823,9 +3995,9 @@ static Value omg_builtin_tcp_write3(Value h, Value data, Value offset) {
     unsigned char *owned = NULL;
     int64_t off = offset.v.i;
     if (data.tag == OMG_STR) {
-        size_t all = strlen(data.v.s);
+        size_t all = data.v.s->len;
         if (off < 0 || (size_t)off > all) omg_panic("ValueError", "tcp_write: offset is outside the data");
-        buf = (const unsigned char *)data.v.s + off;
+        buf = (const unsigned char *)data.v.s->data + off;
         len = all - (size_t)off;
     } else if (data.tag == OMG_BYTES) {
         size_t all = (size_t)data.v.y->len;
@@ -3932,14 +4104,14 @@ static Value omg_builtin_tcp_peer(Value h) {
                                (unsigned)(b[i * 2] * 256 + b[i * 2 + 1]));
             }
             snprintf(out + at, 64 - (size_t)at, "]:%d", port);
-            return omg_str(out);
+            return omg_str_take(out, strlen(out));
         }
     } else {
         free(out);
         omg_panic("ValueError", "tcp_peer: the connection has no peer");
     }
     snprintf(out, 64, "%d.%d.%d.%d:%d", v4[0], v4[1], v4[2], v4[3], port);
-    return omg_str(out);
+    return omg_str_take(out, strlen(out));
 }
 
 /* --- requests to stop ----------------------------------------------------
@@ -4238,7 +4410,10 @@ static Value omg_call_builtin(Value name, Value args) {
     if (name.tag != OMG_STR || args.tag != OMG_LIST) {
         omg_panic("TypeError", "call_builtin() expects a name and argument list");
     }
-    const char *n = name.v.s;
+    const char *n = name.v.s->data;
+    if (memchr(n, '\0', name.v.s->len) != NULL) {
+        omg_panicf("TypeError", "unknown builtin: %.*s", (int)name.v.s->len, n);
+    }
     OmgList *l = args.v.l;
     int argc = l->len;
     Value *a = l->items;
