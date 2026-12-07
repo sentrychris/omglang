@@ -88,13 +88,42 @@ function Remove-VmAndCloseMedium {
             }
         }
         # Detach disk BEFORE unregistervm --delete so the external .vhd file is NEVER deleted!
-        Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @(
-            "storageattach", $Name,
-            "--storagectl", "IDE",
-            "--port", "0", "--device", "0",
-            "--medium", "none"
-        ) -IgnoreError | Out-Null
-        Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("unregistervm", $Name, "--delete") -IgnoreError | Out-Null
+        $detached = $false
+        $normVhd = if ($AbsVhd) { $AbsVhd.Replace('\', '/').ToLowerInvariant() } else { "" }
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            $res = Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @(
+                "storageattach", $Name,
+                "--storagectl", "IDE",
+                "--port", "0", "--device", "0",
+                "--type", "hdd",
+                "--medium", "none"
+            ) -IgnoreError
+            $info = Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("showvminfo", $Name, "--machinereadable") -IgnoreError
+            $detachOk = ($res.Code -eq 0) -or ($res.Output -match 'No storage device attached')
+            if ($detachOk -and $info.Code -eq 0) {
+                $stillRefsVhd = $false
+                if ($normVhd) {
+                    $normOut = $info.Output.Replace('\', '/').ToLowerInvariant()
+                    if ($normOut.Contains($normVhd)) {
+                        $stillRefsVhd = $true
+                    }
+                }
+                if ($info.Output -match '(?m)^"IDE-0-0"="[^"]+\.vhd"$') {
+                    $stillRefsVhd = $true
+                }
+                if (-not $stillRefsVhd) {
+                    $detached = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($detached) {
+            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("unregistervm", $Name, "--delete") -IgnoreError | Out-Null
+        } else {
+            Write-Warning "Failed to confirm VHD detach from VM '$Name'; unregistering WITHOUT --delete to protect '$AbsVhd'."
+            Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("unregistervm", $Name) -IgnoreError | Out-Null
+        }
     }
     if ($AbsVhd) {
         Invoke-VBox -VBoxExe $VBoxExe -VBoxArgs @("closemedium", "disk", $AbsVhd) -IgnoreError | Out-Null
