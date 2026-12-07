@@ -200,6 +200,31 @@ for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
 Docs: `tools/os/README.md`.
 
+## Anbernic RG35XXSP handheld OS & emulator: `tools/rg35xxsp/`
+
+`omgos_sp.omg` is **OMG-OS Handheld Edition** (`640×480` IPS), a native
+ARM64 Linux (`aarch64-linux-gnu`) handheld shell and integrated **OMG Boy**
+GB/GBC/GBA emulator built via `bin/omg --emit-c` and compiled with
+`-DOMG_SDL2_HAL="omg_sdl_hal.h"` (which plugs into `src/runtime/omg_rt.h`'s
+optional `#ifndef OMG_SDL2_HAL` hook to provide hardware-accelerated SDL2
+video, 44.1 kHz stereo audio, and native `ANBERNIC-keys` gamepad support
+without affecting default `--target c` builds). Includes an animated
+cosmic boot splash + C-major9 chime, `--gen-assets` (`640×480` 24-bit
+`bootlogo.bmp`, `bootlogo.png`, `240×180` App Center PNG icons, and
+bundled `STAR BOY.gbc` / `HYPER STAR ADVANCE.gba`), `--smoke-test`
+(live SDL2 HAL, UI PNG, GB/GBC & GBA emulation, and deterministic save
+states), `OMG-OS.sh` and VFAT-safe reversible `OMG-OS_Boot_Logo.sh`
+App Center scripts, and `build_and_install.ps1` (fast host-native Docker
+`aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a53` cross-compile + live ARM64
+verification + optional non-destructive `-InstallDrive` SD deployment).
+
+```sh
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/rg35xxsp/build_and_install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/rg35xxsp/build_and_install.ps1 -InstallDrive I:
+```
+
+Docs: `tools/rg35xxsp/README.md`.
+
 ## Games and examples
 
 `examples/games/` (`snake`, `tetris`, `pong`, `rogue`) use
