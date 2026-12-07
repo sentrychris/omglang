@@ -42,13 +42,13 @@ bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--
 Launch an interactive graphical VM (128 MiB RAM, VBoxVGA, PS/2 keyboard/mouse, PIIX4 IDE):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd
 ```
 
 Run an automated headless boot verification capturing COM1 serial telemetry and a framebuffer PNG screenshot (automatically powers off and unregisters the temporary VM without touching `omgos.vhd`):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `
     -VhdPath omgos.vhd -Headless -SerialLog boot.log -Screenshot screen.png -WaitSec 8
 ```
 

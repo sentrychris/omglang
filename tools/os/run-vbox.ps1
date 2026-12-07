@@ -135,7 +135,7 @@ function Resolve-OutPath {
     if ([string]::IsNullOrWhiteSpace($PathStr)) {
         return ""
     }
-    $full = [System.IO.Path]::GetFullPath($PathStr)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathStr)
     $dir = Split-Path -Parent $full
     if ($dir -and -not (Test-Path $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -143,11 +143,25 @@ function Resolve-OutPath {
     return $full
 }
 
-$vbox = Find-VBoxManage
-if (-not (Test-Path $VhdPath)) {
-    throw "VHD image not found: $VhdPath"
+function Resolve-VhdPath {
+    param([string]$PathStr)
+    if (Test-Path $PathStr) {
+        return (Resolve-Path $PathStr).Path
+    }
+    if (-not [System.IO.Path]::IsPathRooted($PathStr)) {
+        $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+        foreach ($base in @($repoRoot, $PSScriptRoot)) {
+            $cand = Join-Path $base $PathStr
+            if (Test-Path $cand) {
+                return (Resolve-Path $cand).Path
+            }
+        }
+    }
+    throw "VHD image not found: $PathStr (cwd: $((Get-Location).Path)). Build it first with: bin\omg.exe tools\os\build_os.omg omgos"
 }
-$absVhd = (Resolve-Path $VhdPath).Path
+
+$vbox = Find-VBoxManage
+$absVhd = Resolve-VhdPath $VhdPath
 $absSerial = Resolve-OutPath $SerialLog
 $absShot = Resolve-OutPath $Screenshot
 
