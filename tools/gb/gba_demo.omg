@@ -1,0 +1,3393 @@
+;;;omg
+# "HYPER STAR ADVANCE" — Playable 240x160 Game Boy Advance Arcade Shooter
+#
+# Assembled dynamically on the fly into a genuine .gba ROM via tools/gb/gba_asm.omg.
+#
+# GBA Hardware Showcase:
+#   - Mode 1 (240x160):
+#       * BG0 (4bpp regular, prio 0): Crisp HUD (SCORE, HI, WAVE, SHIELD pips, LIVES)
+#         + Title / Pause / Game Over overlays using a custom 8x8 pixel font
+#       * BG1 (4bpp regular, prio 1): Smooth-scrolling multi-layer cosmic starfield
+#       * BG2 (8bpp AFFINE, prio 2): Rotating & breathing 128x128 deep-space spiral
+#         nebula vortex updated every VBlank via SWI 0x0E (BgAffineSet)
+#   - OAM Hardware Sprites (4bpp, 1D mapping, shadow buffer uploaded via SWI 0x0C):
+#       * 16x16 AFFINE Player Starfighter (Matrix 0, SWI 0x0F ObjAffineSet) with
+#         banking tilt and L/R 360-degree barrel-roll side-dodge!
+#       * 16x16 Semi-Transparent Alpha-Blended Energy Shield (B button, BLDCNT/BLDALPHA)
+#       * Twin plasma lasers (A button), flickering thruster, animated alien waves,
+#         16x16 AFFINE spinning mega-asteroids (Matrix 1), multi-frame explosions,
+#         and twinkling gold star pickups
+#   - Audio:
+#       * Direct Sound FIFO A via DMA1 + Timer 0 (16384 Hz) playing a synthesized
+#         8-bit signed PCM retro drum & synth-bass groove loop
+#       * PSG CH1 & CH2 space-arcade chiptune melody + CH1 laser & CH4 explosion SFX
+#   - System:
+#       * Real ARM IRQ handler at 0x03007FFC, SWI 0x05 (VBlankIntrWait),
+#         SWI 0x0C (CpuFastSet), ARM <-> THUMB interworking (HUD renderer in THUMB),
+#         and byte-only SRAM high-score persistence at 0x0E000000 ("SRAM_V113").
+#
+# Exports:
+#   build_demo_rom() -> complete valid .gba ROM (T_BYTES, cached after first build)
+
+import "gba_asm.omg" as gba
+
+alloc _ROM_CACHE := {rom: none}
+
+# --- GBA RGB555, Palette, Tile & PCM Data Builders ---
+
+proc rgb555(r, g, b) {
+    return ((b & 31) << 10) | ((g & 31) << 5) | (r & 31)
+}
+
+proc hex_u32(v) {
+    return f"0x{hex(v & 0xFFFFFFFF)}"
+}
+
+proc hex_u16(v) {
+    return f"0x{hex(v & 0xFFFF)}"
+}
+
+proc emit_words_asm(label, words) {
+    alloc lines := [".align 2", f"{label}:"]
+    alloc n := length(words)
+    alloc i := 0
+    loop i < n {
+        alloc row := []
+        alloc j := 0
+        loop j < 12 and i < n {
+            append(row, hex_u32(words[i]))
+            i += 1
+            j += 1
+        }
+        append(lines, "    .word " + list_join(row, ", "))
+    }
+    return list_join(lines, "\n")
+}
+
+proc emit_hwords_asm(label, hwords) {
+    alloc lines := [".align 2", f"{label}:"]
+    alloc n := length(hwords)
+    alloc i := 0
+    loop i < n {
+        alloc row := []
+        alloc j := 0
+        loop j < 16 and i < n {
+            append(row, hex_u16(hwords[i]))
+            i += 1
+            j += 1
+        }
+        append(lines, "    .hword " + list_join(row, ", "))
+    }
+    return list_join(lines, "\n")
+}
+
+proc bytes_to_words(bs) {
+    alloc n := length(bs)
+    alloc words := []
+    alloc i := 0
+    loop i < n {
+        alloc b0 := bs[i] & 0xFF
+        alloc b1 := 0
+        alloc b2 := 0
+        alloc b3 := 0
+        if i + 1 < n { b1 := bs[i + 1] & 0xFF }
+        if i + 2 < n { b2 := bs[i + 2] & 0xFF }
+        if i + 3 < n { b3 := bs[i + 3] & 0xFF }
+        append(words, b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        i += 4
+    }
+    return words
+}
+
+proc hwords_to_words(hw) {
+    alloc n := length(hw)
+    alloc words := []
+    alloc i := 0
+    loop i < n {
+        alloc lo := hw[i] & 0xFFFF
+        alloc hi := 0
+        if i + 1 < n { hi := hw[i + 1] & 0xFFFF }
+        append(words, lo | (hi << 16))
+        i += 2
+    }
+    return words
+}
+
+proc char_to_nibble(ch) {
+    if ch == 46 or ch == 32 { return 0 }      # '.' or ' '
+    if ch >= 48 and ch <= 57 { return ch - 48 } # '0'..'9'
+    if ch >= 97 and ch <= 102 { return ch - 87 } # 'a'..'f'
+    if ch >= 65 and ch <= 70 { return ch - 55 }  # 'A'..'F'
+    if ch == 35 { return 3 }                  # '#' (font foreground = color 3)
+    return 0
+}
+
+# Encode an 8x8 ASCII-art tile into 32 GBA 4bpp bytes (low nibble = left pixel)
+proc encode_tile_4bpp(rows, out_bytes) {
+    for row in rows {
+        alloc rbs := string_bytes(row)
+        alloc x := 0
+        loop x < 8 {
+            alloc p0 := char_to_nibble(rbs[x])
+            alloc p1 := char_to_nibble(rbs[x + 1])
+            append(out_bytes, (p1 << 4) | p0)
+            x += 2
+        }
+    }
+    return none
+}
+
+# Encode a 16x16 ASCII-art sprite into 4 consecutive GBA 1D 4bpp tiles (128 bytes)
+proc encode_sprite16_4bpp(rows16, out_bytes) {
+    alloc q := [[0, 0], [8, 0], [0, 8], [8, 8]]
+    for off in q {
+        alloc ox := off[0]
+        alloc oy := off[1]
+        alloc y := 0
+        loop y < 8 {
+            alloc rbs := string_bytes(rows16[oy + y])
+            alloc x := 0
+            loop x < 8 {
+                alloc p0 := char_to_nibble(rbs[ox + x])
+                alloc p1 := char_to_nibble(rbs[ox + x + 1])
+                append(out_bytes, (p1 << 4) | p0)
+                x += 2
+            }
+            y += 1
+        }
+    }
+    return none
+}
+
+# --- Palette Builder (BG 256 colors + OBJ 256 colors) ---
+
+proc lerp_rgb(c0, c1, t, steps) {
+    alloc r := c0[0] + ((c1[0] - c0[0]) * t) // steps
+    alloc g := c0[1] + ((c1[1] - c0[1]) * t) // steps
+    alloc b := c0[2] + ((c1[2] - c0[2]) * t) // steps
+    return rgb555(r, g, b)
+}
+
+proc build_palettes_asm() {
+    # 256-entry BG palette
+    alloc bg := list_repeat(rgb555(1, 1, 5), 256)
+
+    # Bank 0 (0..15): BG1 Starfield
+    alloc b0 := [
+        [1, 1, 5],    # 0: deep midnight cosmos backdrop
+        [4, 6, 15],   # 1: distant indigo dust
+        [6, 15, 24],  # 2: cool nebula blue
+        [10, 28, 31], # 3: electric cyan star
+        [31, 31, 31], # 4: pure starlight white
+        [28, 15, 4],  # 5: warm amber star
+        [31, 27, 8],  # 6: gleaming gold star
+        [14, 5, 22],  # 7: soft violet nebula
+        [30, 10, 28], # 8: radiant magenta star
+        [8, 30, 20],  # 9: emerald sparkle star
+        [18, 22, 31], # 10: ice blue
+        [31, 20, 18], # 11: rose star
+        [24, 31, 14], # 12: chartreuse star
+        [12, 16, 28], # 13: soft blue
+        [26, 26, 31], # 14: bright pale blue
+        [31, 31, 24], # 15: warm white
+    ]
+    for i, c in b0 { bg[i] := rgb555(c[0], c[1], c[2]) }
+
+    # Bank 1 (16..31): BG0 Crisp HUD Bar (pal 1)
+    alloc b1 := [
+        [0, 0, 0],    # 0: transparent
+        [2, 4, 11],   # 1: HUD dark navy backdrop
+        [7, 25, 31],  # 2: HUD glowing cyan border / labels
+        [31, 31, 31], # 3: HUD pure white font
+        [31, 27, 5],  # 4: HUD gleaming gold digits
+        [30, 4, 8],   # 5: HUD crimson heart body
+        [31, 20, 22], # 6: HUD heart highlight
+        [9, 3, 7],    # 7: HUD empty heart
+        [6, 31, 24],  # 8: HUD shield pip full (neon aqua)
+        [3, 9, 12],   # 9: HUD shield pip empty
+        [4, 11, 22],  # 10: HUD navy accent
+        [31, 14, 2],  # 11: HUD orange highlight
+        [31, 8, 24],  # 12: HUD magenta highlight
+        [12, 31, 14], # 13: HUD emerald
+        [22, 26, 31], # 14: HUD ice
+        [31, 31, 20], # 15: HUD cream
+    ]
+    for i, c in b1 { bg[16 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Bank 2 (32..47): BG0 Gold/Orange/Cyan Title Banner (pal 2)
+    alloc b2 := [
+        [0, 0, 0],    # 0: transparent
+        [2, 2, 9],    # 1: shadow
+        [31, 18, 3],  # 2: golden orange
+        [31, 28, 6],  # 3: bright arcade gold
+        [31, 31, 24], # 4: sunlit cream
+        [8, 29, 31],  # 5: neon cyan
+        [31, 9, 25],  # 6: hot magenta
+        [12, 31, 16], # 7: neon emerald
+    ]
+    for i, c in b2 { bg[32 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Bank 3 (48..63): BG0 Cyan Subtitle / Prompt (pal 3)
+    alloc b3 := [
+        [0, 0, 0],
+        [2, 5, 12],
+        [6, 20, 28],
+        [10, 30, 31],
+        [31, 31, 31],
+    ]
+    for i, c in b3 { bg[48 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Indices 64..159 (96 smooth colors!) — BG2 8bpp Affine Cosmic Spiral Vortex
+    # 64..95:  Deep cosmos midnight -> dark indigo -> royal violet (rich & high-contrast)
+    alloc k := 0
+    loop k < 16 {
+        bg[64 + k] := lerp_rgb([1, 1, 5], [5, 2, 13], k, 15)
+        bg[80 + k] := lerp_rgb([5, 2, 13], [15, 4, 21], k, 15)
+        k += 1
+    }
+    # 96..127: Deep midnight -> glowing cosmic sapphire -> electric nebula cyan
+    k := 0
+    loop k < 16 {
+        bg[96 + k] := lerp_rgb([1, 1, 5], [3, 10, 20], k, 15)
+        bg[112 + k] := lerp_rgb([3, 10, 20], [10, 24, 30], k, 15)
+        k += 1
+    }
+    # 128..159: Deep indigo -> soft magenta-violet -> radiant starlight core
+    k := 0
+    loop k < 16 {
+        bg[128 + k] := lerp_rgb([5, 2, 13], [16, 6, 23], k, 15)
+        bg[144 + k] := lerp_rgb([16, 6, 23], [27, 20, 31], k, 15)
+        k += 1
+    }
+
+    # 256-entry OBJ palette (16 banks of 16 colors)
+    alloc obj := list_repeat(0, 256)
+    # Pal 0: Hero Starfighter (Emerald/Cyan/White/Gold)
+    alloc o0 := [
+        [0, 0, 0], [2, 8, 13], [5, 16, 23], [6, 28, 22],
+        [12, 31, 31], [31, 31, 31], [31, 24, 4], [31, 10, 4],
+    ]
+    for i, c in o0 { obj[i] := rgb555(c[0], c[1], c[2]) }
+
+    # Pal 1: Crimson-Orange Alien Interceptor
+    alloc o1 := [
+        [0, 0, 0], [10, 2, 4], [22, 3, 5], [31, 10, 3],
+        [31, 20, 4], [31, 31, 12], [31, 31, 31], [16, 4, 12],
+    ]
+    for i, c in o1 { obj[16 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Pal 2: Neon-Magenta Alien Sweeper
+    alloc o2 := [
+        [0, 0, 0], [10, 2, 14], [20, 4, 24], [31, 8, 26],
+        [31, 18, 30], [12, 31, 10], [31, 31, 31], [8, 22, 31],
+    ]
+    for i, c in o2 { obj[32 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Pal 3: Plasma Lasers, Thruster Flame & Explosions
+    alloc o3 := [
+        [0, 0, 0], [18, 3, 2], [31, 12, 2], [31, 26, 4],
+        [8, 29, 31], [31, 31, 31], [31, 20, 28], [6, 18, 28],
+    ]
+    for i, c in o3 { obj[48 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Pal 4: Semi-Transparent Energy Shield (Alpha-Blended!)
+    alloc o4 := [
+        [0, 0, 0], [4, 18, 26], [8, 28, 31], [18, 31, 31],
+        [31, 31, 31], [10, 31, 24], [6, 22, 31], [24, 31, 31],
+    ]
+    for i, c in o4 { obj[64 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Pal 5: Spinning Boss / Mega-Asteroid
+    alloc o5 := [
+        [0, 0, 0], [7, 5, 10], [14, 11, 17], [24, 15, 7],
+        [31, 14, 3], [31, 28, 8], [31, 31, 28], [28, 6, 16],
+    ]
+    for i, c in o5 { obj[80 + i] := rgb555(c[0], c[1], c[2]) }
+
+    # Pal 6: Glowing Gold Star Pickups & Bright Flash
+    alloc o6 := [
+        [0, 0, 0], [22, 12, 2], [31, 22, 4], [31, 30, 12],
+        [31, 31, 31], [31, 31, 31], [31, 31, 31], [31, 28, 20],
+    ]
+    for i, c in o6 { obj[96 + i] := rgb555(c[0], c[1], c[2]) }
+
+    return emit_words_asm("bg_palette_data", hwords_to_words(bg)) + "\n" + emit_words_asm("obj_palette_data", hwords_to_words(obj))
+}
+
+# --- BG0 / BG1 4bpp Tileset (Stars, HUD Icons, Full 0-9 / A-Z Font) ---
+
+proc build_bg_tiles_asm() {
+    alloc tiles := [
+        # 0: Transparent blank
+        [
+            "........", "........", "........", "........",
+            "........", "........", "........", "........",
+        ],
+        # 1: Tiny cyan star
+        [
+            "........", "........", "........", "...3....",
+            "........", "........", "........", "........",
+        ],
+        # 2: Warm gold 2x2 star
+        [
+            "........", "........", "..56....", "..64....",
+            "........", "........", "........", "........",
+        ],
+        # 3: 4-point electric cyan cross star
+        [
+            "........", "...2....", "...3....", ".23432..",
+            "...3....", "...2....", "........", "........",
+        ],
+        # 4: Magenta diagonal sparkle star
+        [
+            "........", ".7...7..", "..8.8...", "...4....",
+            "..8.8...", ".7...7..", "........", "........",
+        ],
+        # 5: Emerald & indigo stardust cluster
+        [
+            "........", ".1......", "...9.1..", "........",
+            "..1...9.", "........", "....1...", "........",
+        ],
+        # 6: HUD solid dark navy fill tile (color 1)
+        [
+            "11111111", "11111111", "11111111", "11111111",
+            "11111111", "11111111", "11111111", "11111111",
+        ],
+        # 7: HUD glowing cyan divider bar (top 2px navy, 1px cyan, 1px blue glow)
+        [
+            "11111111", "22222222", "aaaaaaaa", "........",
+            "........", "........", "........", "........",
+        ],
+        # 8: HUD Full Heart (navy bg = 1, crimson = 5, shine = 6)
+        [
+            "11111111", "15511551", "56555555", "56555555",
+            "15555551", "11555511", "11155111", "11111111",
+        ],
+        # 9: HUD Empty Heart
+        [
+            "11111111", "17711771", "71177117", "71111117",
+            "17111171", "11711711", "11177111", "11111111",
+        ],
+        # 10: HUD Shield Pip Full (neon aqua = 8, white shine = 3)
+        [
+            "11111111", "18888881", "18338881", "18888881",
+            "18888881", "18888881", "11111111", "11111111",
+        ],
+        # 11: HUD Shield Pip Empty (dim teal = 9)
+        [
+            "11111111", "19999991", "19111191", "19111191",
+            "19111191", "19999991", "11111111", "11111111",
+        ],
+        # 12: Punctuation ':'
+        [
+            "........", "...##...", "...##...", "........",
+            "...##...", "...##...", "........", "........",
+        ],
+        # 13: Punctuation '*' (bright arcade star emblem)
+        [
+            "...##...", "...##...", ".######.", "..####..",
+            ".######.", "...##...", "...##...", "........",
+        ],
+        # 14: Punctuation '/'
+        [
+            ".....##.", "....##..", "...##...", "..##....",
+            ".##.....", "##......", "........", "........",
+        ],
+        # 15: Punctuation '!'
+        [
+            "...##...", "...##...", "...##...", "...##...",
+            "...##...", "........", "...##...", "........",
+        ],
+        # 16..25: Digits '0'..'9'
+        [
+            ".#####..", "##...##.", "##..###.", "##.#.##.",
+            "###..##.", "##...##.", ".#####..", "........",
+        ],
+        [
+            "...##...", "..###...", "...##...", "...##...",
+            "...##...", "...##...", ".######.", "........",
+        ],
+        [
+            ".#####..", "##...##.", ".....##.", "..####..",
+            ".##.....", "##......", "#######.", "........",
+        ],
+        [
+            ".#####..", "##...##.", ".....##.", "..####..",
+            ".....##.", "##...##.", ".#####..", "........",
+        ],
+        [
+            "...###..", "..####..", ".##.##..", "##..##..",
+            "#######.", "....##..", "....##..", "........",
+        ],
+        [
+            "#######.", "##......", "######..", ".....##.",
+            ".....##.", "##...##.", ".#####..", "........",
+        ],
+        [
+            "..####..", ".##.....", "##......", "######..",
+            "##...##.", "##...##.", ".#####..", "........",
+        ],
+        [
+            "#######.", ".....##.", "....##..", "...##...",
+            "..##....", "..##....", "..##....", "........",
+        ],
+        [
+            ".#####..", "##...##.", "##...##.", ".#####..",
+            "##...##.", "##...##.", ".#####..", "........",
+        ],
+        [
+            ".#####..", "##...##.", "##...##.", ".######.",
+            ".....##.", "....##..", ".####...", "........",
+        ],
+        # 26..51: Letters 'A'..'Z'
+        # A (26)
+        [
+            "..###...", ".##.##..", "##...##.", "##...##.",
+            "#######.", "##...##.", "##...##.", "........",
+        ],
+        # B (27)
+        [
+            "######..", "##...##.", "##...##.", "######..",
+            "##...##.", "##...##.", "######..", "........",
+        ],
+        # C (28)
+        [
+            ".#####..", "##...##.", "##......", "##......",
+            "##......", "##...##.", ".#####..", "........",
+        ],
+        # D (29)
+        [
+            "#####...", "##..##..", "##...##.", "##...##.",
+            "##...##.", "##..##..", "#####...", "........",
+        ],
+        # E (30)
+        [
+            "#######.", "##......", "##......", "#####...",
+            "##......", "##......", "#######.", "........",
+        ],
+        # F (31)
+        [
+            "#######.", "##......", "##......", "#####...",
+            "##......", "##......", "##......", "........",
+        ],
+        # G (32)
+        [
+            ".#####..", "##...##.", "##......", "##..###.",
+            "##...##.", "##...##.", ".#####..", "........",
+        ],
+        # H (33)
+        [
+            "##...##.", "##...##.", "##...##.", "#######.",
+            "##...##.", "##...##.", "##...##.", "........",
+        ],
+        # I (34)
+        [
+            ".#####..", "...##...", "...##...", "...##...",
+            "...##...", "...##...", ".#####..", "........",
+        ],
+        # J (35)
+        [
+            "..#####.", "....##..", "....##..", "....##..",
+            "##..##..", "##..##..", ".####...", "........",
+        ],
+        # K (36)
+        [
+            "##...##.", "##..##..", "##.##...", "####....",
+            "##.##...", "##..##..", "##...##.", "........",
+        ],
+        # L (37)
+        [
+            "##......", "##......", "##......", "##......",
+            "##......", "##......", "#######.", "........",
+        ],
+        # M (38)
+        [
+            "##...##.", "###.###.", "#######.", "##.#.##.",
+            "##...##.", "##...##.", "##...##.", "........",
+        ],
+        # N (39)
+        [
+            "##...##.", "###..##.", "####.##.", "##.####.",
+            "##..###.", "##...##.", "##...##.", "........",
+        ],
+        # O (40)
+        [
+            ".#####..", "##...##.", "##...##.", "##...##.",
+            "##...##.", "##...##.", ".#####..", "........",
+        ],
+        # P (41)
+        [
+            "######..", "##...##.", "##...##.", "######..",
+            "##......", "##......", "##......", "........",
+        ],
+        # Q (42)
+        [
+            ".#####..", "##...##.", "##...##.", "##...##.",
+            "##.#.##.", "##..##..", ".####.#.", "........",
+        ],
+        # R (43)
+        [
+            "######..", "##...##.", "##...##.", "######..",
+            "##..##..", "##...##.", "##...##.", "........",
+        ],
+        # S (44)
+        [
+            ".#####..", "##...##.", "##......", ".#####..",
+            ".....##.", "##...##.", ".#####..", "........",
+        ],
+        # T (45)
+        [
+            "######..", "..##....", "..##....", "..##....",
+            "..##....", "..##....", "..##....", "........",
+        ],
+        # U (46)
+        [
+            "##...##.", "##...##.", "##...##.", "##...##.",
+            "##...##.", "##...##.", ".#####..", "........",
+        ],
+        # V (47)
+        [
+            "##...##.", "##...##.", "##...##.", "##...##.",
+            ".##.##..", "..###...", "...#....", "........",
+        ],
+        # W (48)
+        [
+            "##...##.", "##...##.", "##...##.", "##.#.##.",
+            "#######.", "###.###.", "##...##.", "........",
+        ],
+        # X (49)
+        [
+            "##...##.", "##...##.", ".##.##..", "..###...",
+            ".##.##..", "##...##.", "##...##.", "........",
+        ],
+        # Y (50)
+        [
+            "##...##.", "##...##.", ".##.##..", "..###...",
+            "...##...", "...##...", "...##...", "........",
+        ],
+        # Z (51)
+        [
+            "#######.", ".....##.", "....##..", "...##...",
+            "..##....", ".##.....", "#######.", "........",
+        ],
+    ]
+
+    # Also build opaque HUD-backed versions of ':' (52), '0'..'9' (53..62), 'S'(63), 'C'(64), 'H'(65), 'I'(66), 'W'(67)
+    # with navy backdrop (color 1), gold digits (color 4), cyan letters (color 2)!
+    alloc hud_glyphs := [
+        [tiles[12], 2], # 52: HUD ':' (cyan)
+        [tiles[16], 4], # 53: HUD '0' (gold)
+        [tiles[17], 4], # 54: HUD '1'
+        [tiles[18], 4], # 55: HUD '2'
+        [tiles[19], 4], # 56: HUD '3'
+        [tiles[20], 4], # 57: HUD '4'
+        [tiles[21], 4], # 58: HUD '5'
+        [tiles[22], 4], # 59: HUD '6'
+        [tiles[23], 4], # 60: HUD '7'
+        [tiles[24], 4], # 61: HUD '8'
+        [tiles[25], 4], # 62: HUD '9'
+        [tiles[44], 2], # 63: HUD 'S' (cyan)
+        [tiles[28], 2], # 64: HUD 'C'
+        [tiles[33], 2], # 65: HUD 'H'
+        [tiles[34], 2], # 66: HUD 'I'
+        [tiles[48], 2], # 67: HUD 'W'
+    ]
+
+    alloc out := to_bytes([])
+    for t in tiles {
+        encode_tile_4bpp(t, out)
+    }
+    for hg in hud_glyphs {
+        alloc rows := hg[0]
+        alloc fg := hg[1]
+        for row in rows {
+            alloc rbs := string_bytes(row)
+            alloc x := 0
+            loop x < 8 {
+                alloc p0 := 1
+                if rbs[x] == 35 { p0 := fg }
+                alloc p1 := 1
+                if rbs[x + 1] == 35 { p1 := fg }
+                append(out, (p1 << 4) | p0)
+                x += 2
+            }
+        }
+    }
+    # Pad total byte length to multiple of 32 bytes (already 68 * 32 = 2176 bytes = 544 words, mult of 8 words!)
+    return emit_words_asm("bg_tiles_data", bytes_to_words(out))
+}
+
+# --- BG1 32x32 Starfield Tilemap (2048 bytes = 512 words) ---
+
+proc build_starfield_map_asm() {
+    alloc hw := []
+    alloc seed := 0x13579BDF
+    alloc y := 0
+    loop y < 32 {
+        alloc x := 0
+        loop x < 32 {
+            seed := (seed * 1664525 + 1013904223) & 0xFFFFFFFF
+            alloc r := (seed >> 16) & 0xFF
+            alloc tid := 0
+            if r < 14 { tid := 1 }
+            elif r < 22 { tid := 2 }
+            elif r < 27 { tid := 3 }
+            elif r < 31 { tid := 4 }
+            elif r < 36 { tid := 5 }
+            append(hw, tid)
+            x += 1
+        }
+        y += 1
+    }
+    return emit_words_asm("bg1_starfield_map", hwords_to_words(hw))
+}
+
+# --- BG2 128x128 8bpp Affine Cosmic Spiral Nebula Vortex (256 tiles = 16384 bytes) ---
+
+proc build_vortex_asm() {
+    # Fast 64-entry LUTs for atan2/sin approximation -> blazing fast & gorgeous spiral galaxy!
+    alloc TWO_PI := 6.283185307179586
+    alloc out := bytes_repeat(64, 16384)
+
+    alloc ty := 0
+    loop ty < 16 {
+        alloc tx := 0
+        loop tx < 16 {
+            alloc tile_idx := ty * 16 + tx
+            alloc tile_off := tile_idx * 64
+            alloc py := 0
+            loop py < 8 {
+                alloc y := ty * 8 + py
+                alloc dy := (y - 63.5) / 64.0
+                alloc px := 0
+                loop px < 8 {
+                    alloc x := tx * 8 + px
+                    alloc dx := (x - 63.5) / 64.0
+                    alloc r2 := dx * dx + dy * dy
+                    alloc r := sqrt(r2)
+
+                    # Compute angle theta in [0, 2*pi) without atan2 builtin
+                    alloc theta := 0.0
+                    if r > 0.0001 {
+                        alloc cx := dx / r
+                        alloc sy := dy / r
+                        # Accurate quadrant-safe angle via polynomial acos/asin
+                        alloc ax := abs(cx)
+                        alloc ay := abs(sy)
+                        alloc a := 0.0
+                        if ax >= ay {
+                            alloc z := ay / ax
+                            a := z / (1.0 + 0.28 * z * z)
+                        } else {
+                            alloc z := ax / ay
+                            a := 1.57079632679 - z / (1.0 + 0.28 * z * z)
+                        }
+                        if cx < 0.0 and sy >= 0.0 { theta := 3.14159265359 - a }
+                        elif cx < 0.0 and sy < 0.0 { theta := 3.14159265359 + a }
+                        elif cx >= 0.0 and sy < 0.0 { theta := TWO_PI - a }
+                        else { theta := a }
+                    }
+
+                    # Periodic edge envelope so wraparound is seamless at x/y = 0..127
+                    alloc ex := sin(x * 3.14159265359 / 128.0)
+                    alloc ey := sin(y * 3.14159265359 / 128.0)
+                    alloc env := ex * ey
+
+                    # 4-arm smooth cosmic spiral + concentric glowing nebula star-ring
+                    alloc arm := 0.5 + 0.5 * sin(theta * 4.0 + r * 10.5)
+                    alloc arm2 := 0.5 + 0.5 * cos(theta * 2.0 - r * 6.5)
+                    alloc ring := 1.0 - abs(r - 0.55) * 4.0
+                    if ring < 0.0 { ring := 0.0 }
+                    alloc core := 1.0 - r * 2.5
+                    if core < 0.0 { core := 0.0 }
+
+                    alloc col := 64
+                    if core > 0.05 {
+                        alloc lv := floor(core * (0.65 + 0.35 * arm) * 31.0)
+                        if lv > 31 { lv := 31 }
+                        col := 128 + lv
+                    } elif ring > 0.05 and arm > 0.25 {
+                        alloc lv := floor((ring * 0.60 + arm * 0.40) * env * 30.0)
+                        if lv > 31 { lv := 31 }
+                        col := 96 + lv
+                    } else {
+                        alloc intens := (arm * 0.65 + arm2 * 0.35) * (0.20 + 0.80 * env)
+                        if arm > 0.55 and arm2 > 0.45 {
+                            alloc lv := floor(intens * 28.0)
+                            if lv > 31 { lv := 31 }
+                            col := 96 + lv
+                        } else {
+                            alloc lv := floor(intens * 30.0)
+                            if lv > 31 { lv := 31 }
+                            col := 64 + lv
+                        }
+                    }
+
+                    # Subtle deterministic nebula starlight pinpoints along the rings
+                    alloc h := ((x * 73856093) ^ (y * 19349663)) & 0xFF
+                    if h == 7 and (ring > 0.1 or arm > 0.72) {
+                        col := 158
+                    } elif h == 19 and env > 0.25 {
+                        col := 125
+                    }
+
+                    out[tile_off + py * 8 + px] := col
+                    px += 1
+                }
+                py += 1
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+
+    # Affine tilemap: 16x16 = 256 bytes -> tile indices 0..255
+    alloc amap := bytes_repeat(0, 256)
+    alloc i := 0
+    loop i < 256 {
+        amap[i] := i
+        i += 1
+    }
+
+    return emit_words_asm("bg2_vortex_tiles", bytes_to_words(out)) + "\n" + emit_words_asm("bg2_vortex_map", bytes_to_words(amap))
+}
+
+# --- OAM 4bpp 1D Hardware Sprites ---
+
+proc build_obj_tiles_asm() {
+    alloc out := to_bytes([])
+
+    # Tiles 0..3: Hero Starfighter (16x16, Pal 0)
+    encode_sprite16_4bpp([
+        ".......77.......",
+        "......7557......",
+        "......5555......",
+        ".....454454.....",
+        ".....456654.....",
+        "....34566543....",
+        "...2345555432...",
+        "..123455554321..",
+        ".12334555543321.",
+        "1234325555234321",
+        "1243215445123421",
+        "12321.4554.12321",
+        "1121..3443..1211",
+        ".11...2662...11.",
+        "......1221......",
+        "................",
+    ], out)
+
+    # Tiles 4..7: Semi-Transparent Energy Shield Ring (16x16, Pal 4, Alpha-Blended!)
+    encode_sprite16_4bpp([
+        "....23444432....",
+        "..234322223432..",
+        ".24321111112342.",
+        ".33211122111233.",
+        "2421122112211242",
+        "3311211111121133",
+        "4211211111121124",
+        "4212111111112124",
+        "4212111111112124",
+        "4211211111121124",
+        "3311211111121133",
+        "2421122112211242",
+        ".33211122111233.",
+        ".24321111112342.",
+        "..234322223432..",
+        "....23444432....",
+    ], out)
+
+    # Tiles 8..11: Enemy Alien Fighter Frame 0 (16x16, Pal 1 or 2)
+    encode_sprite16_4bpp([
+        "....11....11....",
+        "...1221..1221...",
+        "..123321123321..",
+        ".12344322344321.",
+        "1234554334554321",
+        "1234565445654321",
+        "1223444444443221",
+        ".12233455433221.",
+        "..122334433221..",
+        ".12321233212321.",
+        "12342.1221.24321",
+        "12321..11..12321",
+        ".121........121.",
+        "..1..........1..",
+        "................",
+        "................",
+    ], out)
+
+    # Tiles 12..15: Enemy Alien Fighter Frame 1 (16x16, wing pulse)
+    encode_sprite16_4bpp([
+        "...11......11...",
+        "..1221....1221..",
+        ".123321..123321.",
+        "1234432112344321",
+        "1234554334554321",
+        "1234565445654321",
+        ".12344455444321.",
+        "..123345543321..",
+        "...1233443321...",
+        "..123212212321..",
+        ".123421..124321.",
+        "..1221....1221..",
+        "...11......11...",
+        "................",
+        "................",
+        "................",
+    ], out)
+
+    # Tiles 16..19: Spinning Space Boss / Mega-Asteroid (16x16, Affine Matrix 1, Pal 5)
+    encode_sprite16_4bpp([
+        ".....12221......",
+        "...123332221....",
+        "..12334543221...",
+        ".1234556543221..",
+        ".1234543454221..",
+        "123334323453321.",
+        "123443212344321.",
+        "123564212465321.",
+        "123454323454321.",
+        "122344333443221.",
+        ".1233455543321..",
+        ".1223456543221..",
+        "..12234443221...",
+        "...122333221....",
+        ".....12221......",
+        "................",
+    ], out)
+
+    # Tiles 20..23: Explosion Frame 0 (bright compact core, 16x16, Pal 3)
+    encode_sprite16_4bpp([
+        "................",
+        "................",
+        "......232.......",
+        "....2345432.....",
+        "...235555532....",
+        "...345555543....",
+        "..24555555542...",
+        "..35555555553...",
+        "..24555555542...",
+        "...345555543....",
+        "...235555532....",
+        "....2345432.....",
+        "......232.......",
+        "................",
+        "................",
+        "................",
+    ], out)
+
+    # Tiles 24..27: Explosion Frame 1 (expanding fiery burst, 16x16, Pal 3)
+    encode_sprite16_4bpp([
+        ".....12..21.....",
+        "...1234..4321...",
+        "..123553355321..",
+        ".12355322355321.",
+        ".235431..134532.",
+        "124531....135421",
+        "23531..55..13532",
+        "23531..55..13532",
+        "124531....135421",
+        ".235431..134532.",
+        ".12355322355321.",
+        "..123553355321..",
+        "...1234..4321...",
+        ".....12..21.....",
+        "................",
+        "................",
+    ], out)
+
+    # Tiles 28..31: Explosion Frame 2 (dissipating sparks, 16x16, Pal 3)
+    encode_sprite16_4bpp([
+        ".1....2..2....1.",
+        "..2..1....1..2..",
+        "....1......1....",
+        "1..2........2..1",
+        "..1..........1..",
+        "....2......2....",
+        "2..............2",
+        "................",
+        "2..............2",
+        "....2......2....",
+        "..1..........1..",
+        "1..2........2..1",
+        "....1......1....",
+        "..2..1....1..2..",
+        ".1....2..2....1.",
+        "................",
+    ], out)
+
+    # Tile 32: Plasma Laser Bolt (8x8, Pal 3)
+    encode_tile_4bpp([
+        "...44...",
+        "..4554..",
+        "..4554..",
+        "..4554..",
+        "..4334..",
+        "...33...",
+        "...22...",
+        "........",
+    ], out)
+
+    # Tile 33: Thruster Flame Frame 0 (8x8, Pal 3)
+    encode_tile_4bpp([
+        "..4554..",
+        "..3443..",
+        "...23...",
+        "...12...",
+        "...1....",
+        "........",
+        "........",
+        "........",
+    ], out)
+
+    # Tile 34: Thruster Flame Frame 1 (blazing, 8x8, Pal 3)
+    encode_tile_4bpp([
+        ".345543.",
+        "..4554..",
+        "..3443..",
+        "..2332..",
+        "...22...",
+        "...11...",
+        "...1....",
+        "........",
+    ], out)
+
+    # Tile 35: Gold Score Star Pickup Frame 0 (8x8, Pal 6)
+    encode_tile_4bpp([
+        "...22...",
+        "...34...",
+        "..2342..",
+        "12344321",
+        "12344321",
+        "..2342..",
+        "...23...",
+        "...11...",
+    ], out)
+
+    # Tile 36: Gold Score Star Pickup Frame 1 (sparkle, 8x8, Pal 6)
+    encode_tile_4bpp([
+        "...1....",
+        "..121...",
+        ".12421..",
+        "1244421.",
+        ".12421..",
+        "..121...",
+        "...1....",
+        "........",
+    ], out)
+
+    # Pad to multiple of 4 tiles (40 tiles = 1280 bytes = 320 words, exact mult of 8 words!)
+    alloc empty := [
+        "........", "........", "........", "........",
+        "........", "........", "........", "........",
+    ]
+    encode_tile_4bpp(empty, out)
+    encode_tile_4bpp(empty, out)
+    encode_tile_4bpp(empty, out)
+
+    return emit_words_asm("obj_tiles_data", bytes_to_words(out))
+}
+
+# --- Direct Sound 8-bit Signed PCM Groove Loop (8256 bytes @ 16384 Hz > 30 GBA frames) ---
+
+proc build_pcm_groove_asm() {
+    # 30 GBA frames @ 59.7275 Hz consume ~8229.4 samples; 8256 = 4 * 2064 (16-byte aligned)
+    alloc N := 8256
+    alloc BEAT_LEN := 2064
+    alloc TWO_PI := 6.283185307179586
+    alloc out := bytes_repeat(0, N)
+    alloc lfsr := 0xACE1
+    alloc kick_ph := 0.0
+    alloc i := 0
+    loop i < N {
+        alloc t := i / 16384.0
+        alloc sub := i % BEAT_LEN # 4 sixteenth-note slots of 2064 samples each
+        alloc beat := i // BEAT_LEN
+
+        # Pulsing synth bassline (C2 -> C2 -> G2 -> A#1)
+        alloc bfreq := 65.41
+        if beat == 2 { bfreq := 98.00 }
+        elif beat == 3 { bfreq := 58.27 }
+        alloc bph := (t * bfreq) - floor(t * bfreq)
+        alloc bass_raw := (bph * 2.0 - 1.0)
+        alloc bass_env := 1.0 - (sub / 2064.0) * 0.55
+        alloc sig := bass_raw * bass_env * 22.0
+
+        # Beat 0: Punchy retro kick drum (sweeping 148Hz -> 44Hz)
+        if beat == 0 {
+            alloc env := 1.0 - (sub / 1800.0)
+            if env < 0.0 { env := 0.0 }
+            alloc kfreq := 44.0 + 104.0 * env * env
+            kick_ph += TWO_PI * kfreq / 16384.0
+            sig += sin(kick_ph) * env * 44.0
+        } else {
+            kick_ph := 0.0
+        }
+
+        # Beat 2: Crisp snare (body + LFSR noise burst)
+        if beat == 2 {
+            alloc senv := 1.0 - (sub / 1400.0)
+            if senv < 0.0 { senv := 0.0 }
+            alloc bit := ((lfsr ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1)
+            lfsr := (lfsr >> 1) | (bit << 15)
+            alloc noise := 1.0
+            if (lfsr & 1) == 0 { noise := -1.0 }
+            sig += (sin(t * TWO_PI * 195.0) * 0.4 + noise * 0.6) * senv * 34.0
+        }
+
+        # Beat 1 & 3: Metallic crisp hi-hat tick
+        if (beat == 1 or beat == 3) and sub < 520 {
+            alloc henv := 1.0 - (sub / 520.0)
+            alloc bit := ((lfsr ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1)
+            lfsr := (lfsr >> 1) | (bit << 15)
+            alloc noise := 1.0
+            if (lfsr & 1) == 0 { noise := -1.0 }
+            sig += noise * henv * henv * 18.0
+        }
+
+        alloc smp := round(sig)
+        if smp > 72 { smp := 72 }
+        if smp < -72 { smp := -72 }
+        out[i] := smp & 0xFF
+        i += 1
+    }
+    return emit_words_asm("pcm_groove_data", bytes_to_words(out))
+}
+
+# --- PSG Chiptune Melody & Arpeggio Tables (32 steps) ---
+
+alloc NOTE_SEMITONES := freeze({
+    C: 0, Cs: 1, D: 2, Ds: 3, E: 4, F: 5,
+    Fs: 6, G: 7, Gs: 8, A: 9, As: 10, B: 11,
+})
+
+proc psg_freq(note_str) {
+    if note_str == "." { return 0 }
+    alloc n := length(note_str)
+    alloc oct := ascii(note_str[n - 1]) - 48
+    alloc name := note_str[:n - 1]
+    alloc midi := (oct + 1) * 12 + NOTE_SEMITONES[name]
+    alloc hz := 440.0 * pow(2.0, (midi - 69) / 12.0)
+    alloc reg := 2048 - round(131072.0 / hz)
+    if reg < 0 { reg := 0 }
+    if reg > 2047 { reg := 2047 }
+    return reg
+}
+
+proc build_tables_asm() {
+    # 64-entry signed sine table (-127..+127) for smooth enemy swoops & vortex breathing
+    alloc sin_hw := []
+    alloc i := 0
+    loop i < 64 {
+        alloc v := round(sin(i * 6.283185307179586 / 64.0) * 127.0)
+        append(sin_hw, v & 0xFFFF)
+        i += 1
+    }
+
+    # Heroic upbeat space-arcade 32-step PSG melody (CH1) & sparkling arpeggio (CH2)
+    alloc lead_notes := [
+        "C5", ".", "G5", "E5", "A5", ".", "G5", "E5",
+        "F5", ".", "A5", "G5", "E5", ".", "D5", ".",
+        "C5", ".", "G5", "A5", "C6", ".", "B5", "G5",
+        "A5", "G5", "F5", "E5", "D5", ".", "G5", ".",
+    ]
+    alloc arp_notes := [
+        "C4", "E4", "G4", "C5", "A3", "C4", "E4", "A4",
+        "F3", "A3", "C4", "F4", "G3", "B3", "D4", "G4",
+        "C4", "E4", "G4", "C5", "G3", "B3", "D4", "G4",
+        "F3", "A3", "C4", "F4", "G3", "D4", "G4", "B4",
+    ]
+
+    alloc lead_hw := []
+    for n in lead_notes { append(lead_hw, psg_freq(n)) }
+    alloc arp_hw := []
+    for n in arp_notes { append(arp_hw, psg_freq(n)) }
+
+    # Overlay text lines (each 30 BG0 tile entries, palette encoded in upper nibble)
+    proc text_row_hwords(str30, pal_bank) {
+        alloc bs := string_bytes(str30)
+        alloc out := []
+        alloc pal := (pal_bank & 15) << 12
+        alloc idx := 0
+        loop idx < 30 {
+            alloc ch := 32
+            if idx < length(bs) { ch := bs[idx] }
+            alloc tid := 0
+            if ch >= 48 and ch <= 57 { tid := 16 + (ch - 48) }
+            elif ch >= 65 and ch <= 90 { tid := 26 + (ch - 65) }
+            elif ch == 58 { tid := 12 }
+            elif ch == 42 { tid := 13 }
+            elif ch == 47 { tid := 14 }
+            elif ch == 33 { tid := 15 }
+            if tid == 0 {
+                append(out, 0)
+            } else {
+                append(out, pal | tid)
+            }
+            idx += 1
+        }
+        return out
+    }
+
+    alloc parts := [
+        emit_hwords_asm("sin64_table", sin_hw),
+        emit_hwords_asm("psg_lead_table", lead_hw),
+        emit_hwords_asm("psg_arp_table", arp_hw),
+        emit_hwords_asm("txt_title_line1", text_row_hwords("    * HYPER STAR ADVANCE *    ", 2)),
+        emit_hwords_asm("txt_title_line2", text_row_hwords("      A:FIRE   B:SHIELD       ", 3)),
+        emit_hwords_asm("txt_title_line3", text_row_hwords("       L/R:BARREL ROLL        ", 3)),
+        emit_hwords_asm("txt_press_start", text_row_hwords("        PRESS  START!         ", 2)),
+        emit_hwords_asm("txt_paused",      text_row_hwords("           PAUSED             ", 2)),
+        emit_hwords_asm("txt_gameover1",   text_row_hwords("         GAME  OVER!          ", 2)),
+        emit_hwords_asm("txt_gameover2",   text_row_hwords("     PRESS START TO RETRY     ", 3)),
+    ]
+    return list_join(parts, "\n")
+}
+
+# --- Main ARM7TDMI + THUMB Assembly Source Builder ---
+
+proc build_demo_source() {
+    alloc palettes_sec := build_palettes_asm()
+    alloc bg_tiles_sec := build_bg_tiles_asm()
+    alloc star_map_sec := build_starfield_map_asm()
+    alloc vortex_sec := build_vortex_asm()
+    alloc obj_tiles_sec := build_obj_tiles_asm()
+    alloc pcm_sec := build_pcm_groove_asm()
+    alloc tables_sec := build_tables_asm()
+
+    alloc code := [
+        "; =====================================================================",
+        "; HYPER STAR ADVANCE — Game Boy Advance ARM7TDMI + THUMB Game Engine",
+        "; =====================================================================",
+        ".arm",
+        "",
+        "; --- Hardware Register Addresses ---",
+        ".equ IO_BASE,       0x04000000",
+        ".equ REG_DISPCNT,   0x04000000",
+        ".equ REG_DISPSTAT,  0x04000004",
+        ".equ REG_BG0CNT,    0x04000008",
+        ".equ REG_BG1CNT,    0x0400000A",
+        ".equ REG_BG2CNT,    0x0400000C",
+        ".equ REG_BG0HOFS,   0x04000010",
+        ".equ REG_BG0VOFS,   0x04000012",
+        ".equ REG_BG1HOFS,   0x04000014",
+        ".equ REG_BG1VOFS,   0x04000016",
+        ".equ REG_BG2PA,     0x04000020",
+        ".equ REG_BLDCNT,    0x04000050",
+        ".equ REG_BLDALPHA,  0x04000052",
+        ".equ REG_SND1CNT_L, 0x04000060",
+        ".equ REG_SND1CNT_H, 0x04000062",
+        ".equ REG_SND1CNT_X, 0x04000064",
+        ".equ REG_SND2CNT_L, 0x04000068",
+        ".equ REG_SND2CNT_H, 0x0400006C",
+        ".equ REG_SND4CNT_L, 0x04000078",
+        ".equ REG_SND4CNT_H, 0x0400007C",
+        ".equ REG_SOUNDCNT_L,0x04000080",
+        ".equ REG_SOUNDCNT_H,0x04000082",
+        ".equ REG_SOUNDCNT_X,0x04000084",
+        ".equ REG_SOUNDBIAS, 0x04000088",
+        ".equ REG_FIFO_A,    0x040000A0",
+        ".equ REG_DMA1SAD,   0x040000BC",
+        ".equ REG_DMA1DAD,   0x040000C0",
+        ".equ REG_DMA1CNT_L, 0x040000C4",
+        ".equ REG_DMA1CNT_H, 0x040000C6",
+        ".equ REG_TM0CNT_L,  0x04000100",
+        ".equ REG_TM0CNT_H,  0x04000102",
+        ".equ REG_KEYINPUT,  0x04000130",
+        ".equ REG_IE,        0x04000200",
+        ".equ REG_IF,        0x04000202",
+        ".equ REG_IME,       0x04000208",
+        "",
+        "; --- Memory Regions ---",
+        ".equ PAL_BG,        0x05000000",
+        ".equ PAL_OBJ,       0x05000200",
+        ".equ VRAM_BG0_CHAR, 0x06000000",
+        ".equ VRAM_BG2_CHAR, 0x06004000",
+        ".equ VRAM_BG0_MAP,  0x0600E000",
+        ".equ VRAM_BG1_MAP,  0x0600E800",
+        ".equ VRAM_BG2_MAP,  0x0600F000",
+        ".equ VRAM_OBJ_CHAR, 0x06010000",
+        ".equ OAM_HW,        0x07000000",
+        ".equ SRAM_BASE,     0x0E000000",
+        ".equ BIOS_IF,       0x03007FF8",
+        ".equ USER_IRQ_VEC,  0x03007FFC",
+        "",
+        "; --- GBA BIOS SWI Numbers (ARM mode bits 23..16) ---",
+        ".equ SWI_VBLANK,    0x050000",
+        ".equ SWI_CPUFAST,   0x0C0000",
+        ".equ SWI_BGAFF,     0x0E0000",
+        ".equ SWI_OBJAFF,    0x0F0000",
+        "",
+        "; --- Keypad Bit Masks (after inversion) ---",
+        ".equ KEY_A,         0x0001",
+        ".equ KEY_B,         0x0002",
+        ".equ KEY_SELECT,    0x0004",
+        ".equ KEY_START,     0x0008",
+        ".equ KEY_RIGHT,     0x0010",
+        ".equ KEY_LEFT,      0x0020",
+        ".equ KEY_UP,        0x0040",
+        ".equ KEY_DOWN,      0x0080",
+        ".equ KEY_R,         0x0100",
+        ".equ KEY_L,         0x0200",
+        "",
+        "; --- IWRAM Game State Layout (0x03000000) ---",
+        ".equ WRAM_BASE,     0x03000000",
+        ".equ W_FRAME,       0x00",
+        ".equ W_RNG,         0x04",
+        ".equ W_KEYS_CUR,    0x08",
+        ".equ W_KEYS_PREV,   0x0A",
+        ".equ W_KEYS_TRIG,   0x0C",
+        ".equ W_STATE,       0x0E",
+        ".equ W_SCORE,       0x10",
+        ".equ W_HISCORE,     0x14",
+        ".equ W_WAVE,        0x18",
+        ".equ W_LIVES,       0x1A",
+        ".equ W_KILLS,       0x1C",
+        ".equ W_INVULN,      0x1E",
+        ".equ W_PX,          0x20",
+        ".equ W_PY,          0x22",
+        ".equ W_SHIP_ANG,    0x24",
+        ".equ W_SHIP_SCALE,  0x26",
+        ".equ W_ROLL_TIMER,  0x28",
+        ".equ W_ROLL_DIR,    0x2A",
+        ".equ W_FIRE_CD,     0x2C",
+        ".equ W_SHIELD_EN,   0x2E",
+        ".equ W_SHIELD_ON,   0x30",
+        ".equ W_VORTEX_ANG,  0x32",
+        ".equ W_BOSS_ANG,    0x34",
+        ".equ W_BG1_X,       0x36",
+        ".equ W_BG1_Y,       0x38",
+        ".equ W_MUS_STEP,    0x3A",
+        ".equ W_MUS_TICK,    0x3C",
+        ".equ W_SFX_CH1,     0x3E",
+        ".equ W_DMA_TICK,    0x40",
+        ".equ W_SPAWN_CD,    0x42",
+        ".equ W_BOSS_CD,     0x44",
+        ".equ W_FLASH,       0x46",
+        ".equ W_HUD_DIRTY,   0x48",
+        "",
+        ".equ W_BGAFF_SRC,   0x03000100",
+        ".equ W_BGAFF_DST,   0x03000118",
+        ".equ W_OBJAFF_SRC,  0x03000128",
+        ".equ W_LASERS,      0x03000200",
+        ".equ W_ENEMIES,     0x03000280",
+        ".equ W_BOSSES,      0x03000300",
+        ".equ W_EXPLOSIONS,  0x03000340",
+        ".equ W_STARS,       0x030003C0",
+        ".equ OAM_SHADOW,    0x03000800",
+        "",
+        ".equ MAX_LASERS,    8",
+        ".equ MAX_ENEMIES,   8",
+        ".equ MAX_BOSSES,    2",
+        ".equ MAX_EXPLOSIONS,6",
+        ".equ MAX_STARS,     6",
+        "",
+        "; =====================================================================",
+        "; Boot Entry Point (0x080000C0)",
+        "; =====================================================================",
+        "entry:",
+        "    ; Set up IRQ & System stacks cleanly",
+        "    msr cpsr_c, #0xD2          ; IRQ mode, IRQs disabled",
+        "    ldr sp, =0x03007FA0",
+        "    msr cpsr_c, #0xDF          ; System mode, IRQs disabled",
+        "    ldr sp, =0x03007F00",
+        "",
+        "    ; Force blank while initializing VRAM/Palettes/OAM",
+        "    mov r4, #IO_BASE",
+        "    mov r0, #0x80",
+        "    strh r0, [r4, #0x00]       ; DISPCNT = forced blank",
+        "    add r3, r4, #0x200",
+        "    mov r0, #0",
+        "    strh r0, [r3, #0x08]       ; IME = 0",
+        "",
+        "    ; Clear IWRAM state & OAM shadow (0x03000000 .. 0x03000BFF = 3072 bytes = 768 words)",
+        "    ldr r0, =const_zero",
+        "    ldr r1, =WRAM_BASE",
+        "    ldr r2, =(0x01000000 | 768)",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Clear BG0 tilemap (2048 bytes = 512 words)",
+        "    ldr r0, =const_zero",
+        "    ldr r1, =VRAM_BG0_MAP",
+        "    ldr r2, =(0x01000000 | 512)",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Upload BG & OBJ palettes (1024 bytes = 256 words via CpuFastSet)",
+        "    ldr r0, =bg_palette_data",
+        "    ldr r1, =PAL_BG",
+        "    mov r2, #128",
+        "    swi #SWI_CPUFAST",
+        "    ldr r0, =obj_palette_data",
+        "    ldr r1, =PAL_OBJ",
+        "    mov r2, #128",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Upload BG0/BG1 4bpp tiles (2176 bytes = 544 words)",
+        "    ldr r0, =bg_tiles_data",
+        "    ldr r1, =VRAM_BG0_CHAR",
+        "    ldr r2, =544",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Upload BG1 starfield map (2048 bytes = 512 words)",
+        "    ldr r0, =bg1_starfield_map",
+        "    ldr r1, =VRAM_BG1_MAP",
+        "    ldr r2, =512",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Upload BG2 8bpp affine spiral vortex tiles (16384 bytes = 4096 words)",
+        "    ldr r0, =bg2_vortex_tiles",
+        "    ldr r1, =VRAM_BG2_CHAR",
+        "    ldr r2, =4096",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Upload BG2 16x16 affine tilemap (256 bytes = 64 words)",
+        "    ldr r0, =bg2_vortex_map",
+        "    ldr r1, =VRAM_BG2_MAP",
+        "    mov r2, #64",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Upload OBJ 4bpp 1D sprite tiles (1280 bytes = 320 words)",
+        "    ldr r0, =obj_tiles_data",
+        "    ldr r1, =VRAM_OBJ_CHAR",
+        "    ldr r2, =320",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Hide all 128 OAM shadow entries initially",
+        "    bl oam_hide_all",
+        "",
+        "    ; Initialize RNG, load High Score from SRAM, setup Attract/Title mode",
+        "    ldr r5, =WRAM_BASE",
+        "    ldr r0, =0x2025ABCD",
+        "    str r0, [r5, #W_RNG]",
+        "    bl sram_load_hiscore",
+        "    bl init_hud_frame",
+        "    bl start_attract_mode",
+        "",
+        "    ; Configure Display Mode 1: BG0(HUD) + BG1(Stars) + BG2(Affine Vortex) + OBJ(1D)",
+        "    mov r4, #IO_BASE",
+        "    ldr r0, =0x1C00            ; BG0: prio 0, char 0, map 28, 4bpp, 256x256",
+        "    strh r0, [r4, #0x08]",
+        "    ldr r0, =0x1D01            ; BG1: prio 1, char 0, map 29, 4bpp, 256x256",
+        "    strh r0, [r4, #0x0A]",
+        "    ldr r0, =0x3E86            ; BG2: prio 2, char 1, map 30, 8bpp, wrap, 128x128",
+        "    strh r0, [r4, #0x0C]",
+        "    mov r0, #0",
+        "    strh r0, [r4, #0x10]       ; BG0HOFS = 0",
+        "    strh r0, [r4, #0x12]       ; BG0VOFS = 0",
+        "    strh r0, [r4, #0x14]       ; BG1HOFS = 0",
+        "    strh r0, [r4, #0x16]       ; BG1VOFS = 0",
+        "",
+        "    ; Configure Alpha Blending for Semi-Transparent Energy Shield (BLDCNT + BLDALPHA)",
+        "    ldr r0, =0x3F00            ; 2nd targets = all BGs + OBJ + BD; effect=0 (semi-trans OBJ only)",
+        "    strh r0, [r4, #0x50]",
+        "    ldr r0, =0x0A0B            ; EVA = 11/16, EVB = 10/16",
+        "    strh r0, [r4, #0x52]",
+        "",
+        "    ; Compute initial BG2 & OBJ affine transforms & HUD before unblanking",
+        "    ldr r0, =thumb_update_hud + 1",
+        "    mov lr, pc",
+        "    bx r0",
+        "    mov r0, #0",
+        "    strh r0, [r5, #W_HUD_DIRTY]",
+        "    bl update_affine_params",
+        "    bl build_oam_sprites",
+        "    bl upload_vblank_hw",
+        "",
+        "    ; Initialize Direct Sound FIFO A (DMA1 + Timer 0) & PSG Audio",
+        "    bl audio_init",
+        "",
+        "    ; Install real ARM IRQ handler at 0x03007FFC & enable VBlank IRQ",
+        "    ldr r0, =irq_handler",
+        "    ldr r1, =USER_IRQ_VEC",
+        "    str r0, [r1]",
+        "    mov r0, #0x0008            ; DISPSTAT: VBlank IRQ enable",
+        "    strh r0, [r4, #0x04]",
+        "    add r3, r4, #0x200",
+        "    mov r0, #0x0001            ; IE: VBlank",
+        "    strh r0, [r3, #0x00]       ; IE",
+        "    strh r0, [r3, #0x02]       ; Clear pending IF",
+        "    strh r0, [r3, #0x08]       ; IME = 1",
+        "    msr cpsr_c, #0x1F          ; System mode, IRQ enabled!",
+        "",
+        "    ; Unblank screen: Mode 1 | 1D OBJ | BG0 | BG1 | BG2 | OBJ = 0x1741",
+        "    ldr r0, =0x1741",
+        "    strh r0, [r4, #0x00]",
+        "",
+        "; =====================================================================",
+        "; Main 60 FPS Game Loop",
+        "; =====================================================================",
+        "main_loop:",
+        "    swi #SWI_VBLANK            ; Wait cleanly for VBlank IRQ via BIOS!",
+        "",
+        "    ; Upload OAM shadow, BG1 scroll, and BG2 affine params during VBlank",
+        "    bl upload_vblank_hw",
+        "",
+        "    ; Update HUD in THUMB mode via ARM -> THUMB interworking!",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrh r0, [r5, #W_HUD_DIRTY]",
+        "    cmp r0, #0",
+        "    beq .skip_hud",
+        "    mov r0, #0",
+        "    strh r0, [r5, #W_HUD_DIRTY]",
+        "    ldr r0, =thumb_update_hud + 1",
+        "    mov lr, pc",
+        "    bx r0",
+        ".skip_hud:",
+        "",
+        "    ; Increment frame counter & read keypad",
+        "    ldr r5, =WRAM_BASE",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    add r0, r0, #1",
+        "    str r0, [r5, #W_FRAME]",
+        "    bl read_keys",
+        "",
+        "    ; Update music & Direct Sound DMA1 loop every frame",
+        "    bl audio_tick",
+        "",
+        "    ; Dispatch current game state (0=Title/Attract, 1=Play, 2=Pause, 3=GameOver)",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrh r0, [r5, #W_STATE]",
+        "    cmp r0, #0",
+        "    beq .st_title",
+        "    cmp r0, #1",
+        "    beq .st_play",
+        "    cmp r0, #2",
+        "    beq .st_pause",
+        "    b .st_gameover",
+        "",
+        ".st_title:",
+        "    ; Blink PRESS START prompt on row 17",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    and r1, r0, #0x1F",
+        "    cmp r1, #0",
+        "    bne .st_title_chk_clr",
+        "    bl draw_title_prompt",
+        "    b .st_title_keys",
+        ".st_title_chk_clr:",
+        "    cmp r1, #20",
+        "    bleq clear_title_prompt",
+        ".st_title_keys:",
+        "    ; Press START or A to begin real game",
+        "    ldrh r0, [r5, #W_KEYS_TRIG]",
+        "    tst r0, #(KEY_START | KEY_A)",
+        "    beq .title_sim",
+        "    bl start_new_game",
+        "    b .frame_render",
+        ".title_sim:",
+        "    bl step_attract_ai",
+        "    bl step_gameplay_world",
+        "    b .frame_render",
+        "",
+        ".st_play:",
+        "    ldrh r0, [r5, #W_KEYS_TRIG]",
+        "    tst r0, #KEY_START",
+        "    beq .play_step",
+        "    mov r0, #2",
+        "    strh r0, [r5, #W_STATE]",
+        "    ldr r0, =txt_paused",
+        "    mov r1, #9",
+        "    bl copy_bg0_row",
+        "    b .frame_render",
+        ".play_step:",
+        "    bl step_player_input",
+        "    bl step_gameplay_world",
+        "    b .frame_render",
+        "",
+        ".st_pause:",
+        "    ldrh r0, [r5, #W_KEYS_TRIG]",
+        "    tst r0, #KEY_START",
+        "    beq .frame_render",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_STATE]",
+        "    mov r0, #9",
+        "    bl clear_bg0_row",
+        "    b .frame_render",
+        "",
+        ".st_gameover:",
+        "    ldrh r0, [r5, #W_KEYS_TRIG]",
+        "    tst r0, #(KEY_START | KEY_A)",
+        "    beq .go_bg",
+        "    bl start_new_game",
+        "    b .frame_render",
+        ".go_bg:",
+        "    bl step_explosions",
+        "    b .frame_render",
+        "",
+        ".frame_render:",
+        "    ; Scroll BG1 starfield & rotate BG2 affine vortex + affine sprites",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrh r0, [r5, #W_STATE]",
+        "    cmp r0, #2                 ; Freeze motion while paused",
+        "    beq .skip_scroll",
+        "    ldrh r0, [r5, #W_BG1_Y]",
+        "    sub r0, r0, #1",
+        "    strh r0, [r5, #W_BG1_Y]",
+        "    ldr r1, [r5, #W_FRAME]",
+        "    tst r1, #3",
+        "    ldreqh r0, [r5, #W_BG1_X]",
+        "    addeq r0, r0, #1",
+        "    streqh r0, [r5, #W_BG1_X]",
+        "    ldrh r0, [r5, #W_VORTEX_ANG]",
+        "    add r0, r0, #0x00A0",
+        "    strh r0, [r5, #W_VORTEX_ANG]",
+        "    ldrh r0, [r5, #W_BOSS_ANG]",
+        "    add r0, r0, #0x0340",
+        "    strh r0, [r5, #W_BOSS_ANG]",
+        ".skip_scroll:",
+        "    bl update_affine_params",
+        "    bl build_oam_sprites",
+        "    b main_loop",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Real GBA ARM IRQ Handler (installed at 0x03007FFC)",
+        "; =====================================================================",
+        "irq_handler:",
+        "    mov r0, #IO_BASE",
+        "    add r0, r0, #0x200",
+        "    ldrh r1, [r0, #0x02]       ; Read IF (0x04000202)",
+        "    strh r1, [r0, #0x02]       ; Acknowledge IF",
+        "    ldr r2, =BIOS_IF",
+        "    ldrh r3, [r2]",
+        "    orr r3, r3, r1",
+        "    strh r3, [r2]              ; Set BIOS VBlankIntrWait flags",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; VBlank Hardware Upload (OAM Shadow + BG1 Scroll + BG2 Affine Regs)",
+        "; =====================================================================",
+        "upload_vblank_hw:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    ; Copy 1024-byte OAM shadow buffer -> Hardware OAM via CpuFastSet",
+        "    ldr r0, =OAM_SHADOW",
+        "    ldr r1, =OAM_HW",
+        "    mov r2, #256",
+        "    swi #SWI_CPUFAST",
+        "",
+        "    ; Update BG1 scroll offsets",
+        "    mov r4, #IO_BASE",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrh r0, [r5, #W_BG1_X]",
+        "    strh r0, [r4, #0x14]",
+        "    ldrh r0, [r5, #W_BG1_Y]",
+        "    strh r0, [r4, #0x16]",
+        "",
+        "    ; Write computed BG2 affine matrix (PA..PD + BG2X + BG2Y)",
+        "    ldr r1, =W_BGAFF_DST",
+        "    ldrh r0, [r1, #0]",
+        "    strh r0, [r4, #0x20]",
+        "    ldrh r0, [r1, #2]",
+        "    strh r0, [r4, #0x22]",
+        "    ldrh r0, [r1, #4]",
+        "    strh r0, [r4, #0x24]",
+        "    ldrh r0, [r1, #6]",
+        "    strh r0, [r4, #0x26]",
+        "    ldr r0, [r1, #8]",
+        "    str r0, [r4, #0x28]",
+        "    ldr r0, [r1, #12]",
+        "    str r0, [r4, #0x2C]",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Affine Transform Updates via SWI 0x0E (BgAffineSet) & SWI 0x0F (ObjAffineSet)",
+        "; =====================================================================",
+        "update_affine_params:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "",
+        "    ; Compute gentle breathing scale for BG2 vortex: 0x00B8 + (sin >> 3)",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    mov r0, r0, lsr #2",
+        "    and r0, r0, #63",
+        "    ldr r1, =sin64_table",
+        "    mov r0, r0, lsl #1",
+        "    ldrsh r2, [r1, r0]",
+        "    mov r2, r2, asr #3         ; -16..+15",
+        "    add r2, r2, #0x00B8        ; ~0.72x (zoomed in ~1.4x)",
+        "",
+        "    ; Populate BgAffineSet source struct (20 bytes)",
+        "    ldr r0, =W_BGAFF_SRC",
+        "    mov r3, #0x4000            ; bg_x = 64 << 8 (center of 128x128)",
+        "    str r3, [r0, #0]",
+        "    str r3, [r0, #4]           ; bg_y = 64 << 8",
+        "    mov r3, #120               ; disp_x = 120",
+        "    strh r3, [r0, #8]",
+        "    mov r3, #84                ; disp_y = 84",
+        "    strh r3, [r0, #10]",
+        "    strh r2, [r0, #12]         ; scale_x",
+        "    strh r2, [r0, #14]         ; scale_y",
+        "    ldrh r3, [r5, #W_VORTEX_ANG]",
+        "    strh r3, [r0, #16]         ; angle",
+        "    mov r3, #0",
+        "    strh r3, [r0, #18]",
+        "",
+        "    ; Call SWI 0x0E (BgAffineSet)",
+        "    ldr r1, =W_BGAFF_DST",
+        "    mov r2, #1",
+        "    swi #SWI_BGAFF",
+        "",
+        "    ; Populate ObjAffineSet source structs (Matrix 0: Player, Matrix 1: Boss)",
+        "    ldr r0, =W_OBJAFF_SRC",
+        "    ldrh r1, [r5, #W_SHIP_SCALE]",
+        "    strh r1, [r0, #0]          ; Matrix 0 scale_x",
+        "    strh r1, [r0, #2]          ; Matrix 0 scale_y",
+        "    ldrh r1, [r5, #W_SHIP_ANG]",
+        "    strh r1, [r0, #4]          ; Matrix 0 angle (bank / barrel roll)",
+        "    mov r1, #0",
+        "    strh r1, [r0, #6]",
+        "",
+        "    mov r1, #0x0100",
+        "    strh r1, [r0, #8]          ; Matrix 1 scale_x = 1.0x",
+        "    strh r1, [r0, #10]         ; Matrix 1 scale_y = 1.0x",
+        "    ldrh r1, [r5, #W_BOSS_ANG]",
+        "    strh r1, [r0, #12]         ; Matrix 1 angle (spinning boss)",
+        "    mov r1, #0",
+        "    strh r1, [r0, #14]",
+        "",
+        "    ; Call SWI 0x0F (ObjAffineSet): 2 matrices into OAM_SHADOW+6, stride 8",
+        "    ldr r1, =(OAM_SHADOW + 6)",
+        "    mov r2, #2",
+        "    mov r3, #8",
+        "    swi #SWI_OBJAFF",
+        "",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Keypad Input Reader (Active-Low -> Active-High + Rising Edge)",
+        "; =====================================================================",
+        "read_keys:",
+        "    ldr r0, =WRAM_BASE",
+        "    ldrh r1, [r0, #W_KEYS_CUR]",
+        "    strh r1, [r0, #W_KEYS_PREV]",
+        "    mov r2, #IO_BASE",
+        "    add r2, r2, #0x100",
+        "    ldrh r3, [r2, #0x30]       ; REG_KEYINPUT (0x04000130)",
+        "    mvn r3, r3",
+        "    ldr r2, =0x03FF",
+        "    and r3, r3, r2",
+        "    strh r3, [r0, #W_KEYS_CUR]",
+        "    bic r2, r3, r1             ; newly pressed = cur & ~prev",
+        "    strh r2, [r0, #W_KEYS_TRIG]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; 32-bit LCG PRNG (returns 0..0xFFFF in r0)",
+        "; =====================================================================",
+        "next_rand:",
+        "    ldr r1, =WRAM_BASE",
+        "    ldr r0, [r1, #W_RNG]",
+        "    ldr r2, =1664525",
+        "    ldr r3, =1013904223",
+        "    mla r0, r2, r0, r3",
+        "    str r0, [r1, #W_RNG]",
+        "    mov r0, r0, lsr #16",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Game Mode Initialization (Attract / New Game)",
+        "; =====================================================================",
+        "clear_all_entities:",
+        "    stmfd sp!, {lr}",
+        "    ldr r0, =const_zero",
+        "    ldr r1, =W_LASERS",
+        "    ldr r2, =(0x01000000 | 144) ; 576 bytes covers lasers..stars",
+        "    swi #SWI_CPUFAST",
+        "    ldmfd sp!, {pc}",
+        "    .pool",
+        "",
+        "start_attract_mode:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    bl clear_all_entities",
+        "    ldr r5, =WRAM_BASE",
+        "    mov r0, #0",
+        "    strh r0, [r5, #W_STATE]",
+        "    str r0, [r5, #W_SCORE]",
+        "    strh r0, [r5, #W_KILLS]",
+        "    strh r0, [r5, #W_INVULN]",
+        "    strh r0, [r5, #W_SHIP_ANG]",
+        "    strh r0, [r5, #W_ROLL_TIMER]",
+        "    strh r0, [r5, #W_FIRE_CD]",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_WAVE]",
+        "    strh r0, [r5, #W_HUD_DIRTY]",
+        "    mov r0, #3",
+        "    strh r0, [r5, #W_LIVES]",
+        "    mov r0, #120",
+        "    strh r0, [r5, #W_PX]",
+        "    mov r0, #126",
+        "    strh r0, [r5, #W_PY]",
+        "    mov r0, #0x0100",
+        "    strh r0, [r5, #W_SHIP_SCALE]",
+        "    mov r0, #255",
+        "    strh r0, [r5, #W_SHIELD_EN]",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_SHIELD_ON]",
+        "    mov r0, #24",
+        "    strh r0, [r5, #W_SPAWN_CD]",
+        "    mov r0, #70",
+        "    strh r0, [r5, #W_BOSS_CD]",
+        "",
+        "    ; Draw vibrant Title Overlay on BG0",
+        "    ldr r0, =txt_title_line1",
+        "    mov r1, #4",
+        "    bl copy_bg0_row",
+        "    ldr r0, =txt_title_line2",
+        "    mov r1, #6",
+        "    bl copy_bg0_row",
+        "    ldr r0, =txt_title_line3",
+        "    mov r1, #7",
+        "    bl copy_bg0_row",
+        "    bl draw_title_prompt",
+        "",
+        "    ; Pre-populate a lively opening space scene so frame 1..60 look rich!",
+        "    bl seed_opening_wave",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "start_new_game:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    bl clear_all_entities",
+        "    bl clear_bg0_playfield",
+        "    ldr r5, =WRAM_BASE",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_STATE]",
+        "    strh r0, [r5, #W_WAVE]",
+        "    strh r0, [r5, #W_HUD_DIRTY]",
+        "    mov r0, #0",
+        "    str r0, [r5, #W_SCORE]",
+        "    strh r0, [r5, #W_KILLS]",
+        "    strh r0, [r5, #W_SHIP_ANG]",
+        "    strh r0, [r5, #W_ROLL_TIMER]",
+        "    strh r0, [r5, #W_FIRE_CD]",
+        "    strh r0, [r5, #W_SHIELD_ON]",
+        "    mov r0, #0",
+        "    strh r0, [r5, #W_INVULN]",
+        "    mov r0, #3",
+        "    strh r0, [r5, #W_LIVES]",
+        "    mov r0, #120",
+        "    strh r0, [r5, #W_PX]",
+        "    mov r0, #128",
+        "    strh r0, [r5, #W_PY]",
+        "    mov r0, #0x0100",
+        "    strh r0, [r5, #W_SHIP_SCALE]",
+        "    mov r0, #255",
+        "    strh r0, [r5, #W_SHIELD_EN]",
+        "    mov r0, #20",
+        "    strh r0, [r5, #W_SPAWN_CD]",
+        "    mov r0, #90",
+        "    strh r0, [r5, #W_BOSS_CD]",
+        "    bl seed_opening_wave",
+        "    bl sfx_pickup",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "seed_opening_wave:",
+        "    stmfd sp!, {r4, lr}",
+        "    ; Spawn 4 colorful alien interceptors + 1 spinning mega-asteroid + 2 gold stars",
+        "    ldr r4, =W_ENEMIES",
+        "    mov r0, #1",
+        "    strb r0, [r4, #0]          ; active",
+        "    mov r0, #0",
+        "    strb r0, [r4, #1]          ; crimson",
+        "    mov r0, #1",
+        "    strb r0, [r4, #2]          ; hp",
+        "    mov r0, #0",
+        "    strb r0, [r4, #3]          ; phase",
+        "    mov r0, #46",
+        "    strh r0, [r4, #4]          ; x",
+        "    mov r0, #36",
+        "    strh r0, [r4, #6]          ; y",
+        "    mov r0, #1",
+        "    strh r0, [r4, #10]         ; vy",
+        "",
+        "    add r4, r4, #16",
+        "    mov r0, #1",
+        "    strb r0, [r4, #0]",
+        "    strb r0, [r4, #1]          ; magenta",
+        "    strb r0, [r4, #2]",
+        "    mov r0, #16",
+        "    strb r0, [r4, #3]",
+        "    mov r0, #192",
+        "    strh r0, [r4, #4]",
+        "    mov r0, #42",
+        "    strh r0, [r4, #6]",
+        "    mov r0, #1",
+        "    strh r0, [r4, #10]",
+        "",
+        "    add r4, r4, #16",
+        "    mov r0, #1",
+        "    strb r0, [r4, #0]",
+        "    mov r0, #0",
+        "    strb r0, [r4, #1]",
+        "    mov r0, #1",
+        "    strb r0, [r4, #2]",
+        "    mov r0, #32",
+        "    strb r0, [r4, #3]",
+        "    mov r0, #92",
+        "    strh r0, [r4, #4]",
+        "    mov r0, #28",
+        "    strh r0, [r4, #6]",
+        "    mov r0, #1",
+        "    strh r0, [r4, #10]",
+        "",
+        "    add r4, r4, #16",
+        "    mov r0, #1",
+        "    strb r0, [r4, #0]",
+        "    strb r0, [r4, #1]",
+        "    strb r0, [r4, #2]",
+        "    mov r0, #48",
+        "    strb r0, [r4, #3]",
+        "    mov r0, #152",
+        "    strh r0, [r4, #4]",
+        "    mov r0, #54",
+        "    strh r0, [r4, #6]",
+        "    mov r0, #1",
+        "    strh r0, [r4, #10]",
+        "",
+        "    ; Spawn 1 spinning affine mega-asteroid",
+        "    ldr r4, =W_BOSSES",
+        "    mov r0, #1",
+        "    strb r0, [r4, #0]",
+        "    mov r0, #4",
+        "    strb r0, [r4, #2]          ; hp = 4",
+        "    mov r0, #122",
+        "    strh r0, [r4, #4]          ; x",
+        "    mov r0, #70",
+        "    strh r0, [r4, #6]          ; y",
+        "    mov r0, #1",
+        "    strh r0, [r4, #8]          ; vx",
+        "    strh r0, [r4, #10]         ; vy",
+        "",
+        "    ; Spawn 2 twinkling gold star pickups",
+        "    mov r0, #68",
+        "    mov r1, #88",
+        "    bl spawn_star",
+        "    mov r0, #176",
+        "    mov r1, #78",
+        "    bl spawn_star",
+        "    ldmfd sp!, {r4, pc}",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; BG0 HUD Frame & Overlay Helpers",
+        "; =====================================================================",
+        "init_hud_frame:",
+        "    stmfd sp!, {r4, lr}",
+        "    ldr r4, =VRAM_BG0_MAP",
+        "    ; Fill row 0 with HUD solid dark navy (tile 6, pal 1 -> 0x1006)",
+        "    mov r3, r4",
+        "    ldr r1, =0x1006",
+        "    mov r2, #30",
+        ".hf0:",
+        "    strh r1, [r3], #2",
+        "    subs r2, r2, #1",
+        "    bne .hf0",
+        "    ; Fill row 1 with glowing cyan divider (tile 7, pal 1 -> 0x1007)",
+        "    add r3, r4, #64",
+        "    ldr r1, =0x1007",
+        "    mov r2, #30",
+        ".hf1:",
+        "    strh r1, [r3], #2",
+        "    subs r2, r2, #1",
+        "    bne .hf1",
+        "    ; Write static HUD labels: SC: (col 0..2), HI: (col 9..11), W (col 18)",
+        "    ldr r0, =0x103F            ; HUD 'S' (tile 63)",
+        "    strh r0, [r4, #0]",
+        "    ldr r0, =0x1040            ; HUD 'C' (tile 64)",
+        "    strh r0, [r4, #2]",
+        "    ldr r0, =0x1034            ; HUD ':' (tile 52)",
+        "    strh r0, [r4, #4]",
+        "    ldr r0, =0x1041            ; HUD 'H' (tile 65)",
+        "    strh r0, [r4, #18]",
+        "    ldr r0, =0x1042            ; HUD 'I' (tile 66)",
+        "    strh r0, [r4, #20]",
+        "    ldr r0, =0x1034            ; HUD ':' (tile 52)",
+        "    strh r0, [r4, #22]",
+        "    ldr r0, =0x1043            ; HUD 'W' (tile 67)",
+        "    strh r0, [r4, #36]",
+        "    ldmfd sp!, {r4, pc}",
+        "    .pool",
+        "",
+        "; copy_bg0_row(r0 = src_hwords_30, r1 = row_index)",
+        "copy_bg0_row:",
+        "    ldr r2, =VRAM_BG0_MAP",
+        "    add r2, r2, r1, lsl #6     ; row * 64 bytes",
+        "    mov r3, #30",
+        ".cbr_loop:",
+        "    ldrh r1, [r0], #2",
+        "    strh r1, [r2], #2",
+        "    subs r3, r3, #1",
+        "    bne .cbr_loop",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; clear_bg0_row(r0 = row_index)",
+        "clear_bg0_row:",
+        "    ldr r2, =VRAM_BG0_MAP",
+        "    add r2, r2, r0, lsl #6",
+        "    mov r1, #0",
+        "    mov r3, #30",
+        ".clr_loop:",
+        "    strh r1, [r2], #2",
+        "    subs r3, r3, #1",
+        "    bne .clr_loop",
+        "    bx lr",
+        "    .pool",
+        "",
+        "clear_bg0_playfield:",
+        "    stmfd sp!, {r4, lr}",
+        "    mov r4, #2",
+        ".cpf_loop:",
+        "    mov r0, r4",
+        "    bl clear_bg0_row",
+        "    add r4, r4, #1",
+        "    cmp r4, #20",
+        "    blt .cpf_loop",
+        "    ldmfd sp!, {r4, pc}",
+        "",
+        "draw_title_prompt:",
+        "    ldr r0, =txt_press_start",
+        "    mov r1, #17",
+        "    b copy_bg0_row",
+        "    .pool",
+        "",
+        "clear_title_prompt:",
+        "    mov r0, #17",
+        "    b clear_bg0_row",
+        "",
+        "; =====================================================================",
+        "; Player Controls & Attract Mode Auto-Pilot",
+        "; =====================================================================",
+        "step_attract_ai:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "    ldr r4, [r5, #W_FRAME]",
+        "",
+        "    ; Smooth sinusoidal X patrol across screen center (48..192)",
+        "    mov r0, r4, lsr #1",
+        "    and r0, r0, #63",
+        "    ldr r1, =sin64_table",
+        "    mov r0, r0, lsl #1",
+        "    ldrsh r2, [r1, r0]         ; -127..+127",
+        "    mov r2, r2, asr #1         ; -64..+63",
+        "    add r2, r2, #120           ; 56..183",
+        "    ldrsh r3, [r5, #W_PX]",
+        "    strh r2, [r5, #W_PX]",
+        "    sub r4, r2, r3             ; dx for banking in attract mode",
+        "    ldr r0, [r5, #W_FRAME]",
+        "",
+        "    ; Gentle Y bob around y=124",
+        "    and r0, r0, #63",
+        "    mov r0, r0, lsl #1",
+        "    ldrsh r0, [r1, r0]",
+        "    mov r0, r0, asr #4         ; -8..+7",
+        "    add r0, r0, #124",
+        "    strh r0, [r5, #W_PY]",
+        "",
+        "    ; Trigger showcase barrel roll periodically (every 128 frames)",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    and r0, r0, #0x7F",
+        "    cmp r0, #44",
+        "    bne .ai_roll_chk",
+        "    mov r0, #24",
+        "    strh r0, [r5, #W_ROLL_TIMER]",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_ROLL_DIR]",
+        ".ai_roll_chk:",
+        "    bl step_ship_roll_and_bank",
+        "    ; Apply gentle banking tilt during attract patrol when not rolling",
+        "    ldrh r0, [r5, #W_ROLL_TIMER]",
+        "    cmp r0, #0",
+        "    bne .ai_shield",
+        "    mov r0, #0",
+        "    cmp r4, #0",
+        "    ldrlt r0, =0x0A00          ; Bank left",
+        "    ldrgt r0, =0xF600          ; Bank right",
+        "    strh r0, [r5, #W_SHIP_ANG]",
+        ".ai_shield:",
+        "    ldr r4, [r5, #W_FRAME]",
+        "",
+        "    ; Showcase alpha-blended energy shield periodically",
+        "    and r0, r4, #0x3F",
+        "    cmp r0, #28",
+        "    movlt r1, #1",
+        "    movge r1, #0",
+        "    strh r1, [r5, #W_SHIELD_ON]",
+        "",
+        "    ; Auto-fire twin plasma lasers every 16 frames",
+        "    and r0, r4, #0x0F",
+        "    cmp r0, #4",
+        "    bleq fire_twin_lasers",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "step_player_input:",
+        "    stmfd sp!, {r4, r5, r6, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrh r4, [r5, #W_KEYS_CUR]",
+        "    ldrh r6, [r5, #W_KEYS_TRIG]",
+        "",
+        "    ; Start barrel-roll on L or R press",
+        "    ldrh r0, [r5, #W_ROLL_TIMER]",
+        "    cmp r0, #0",
+        "    bne .in_move",
+        "    tst r6, #KEY_L",
+        "    beq .chk_r_btn",
+        "    mov r0, #24",
+        "    strh r0, [r5, #W_ROLL_TIMER]",
+        "    mvn r0, #0                 ; -1",
+        "    strh r0, [r5, #W_ROLL_DIR]",
+        "    bl sfx_roll",
+        "    b .in_move",
+        ".chk_r_btn:",
+        "    tst r6, #KEY_R",
+        "    beq .in_move",
+        "    mov r0, #24",
+        "    strh r0, [r5, #W_ROLL_TIMER]",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_ROLL_DIR]",
+        "    bl sfx_roll",
+        "",
+        ".in_move:",
+        "    ; 8-way D-pad movement (speed = 2 px/frame)",
+        "    ldrsh r0, [r5, #W_PX]",
+        "    tst r4, #KEY_LEFT",
+        "    subne r0, r0, #2",
+        "    tst r4, #KEY_RIGHT",
+        "    addne r0, r0, #2",
+        "    cmp r0, #16",
+        "    movlt r0, #16",
+        "    cmp r0, #224",
+        "    movgt r0, #224",
+        "    strh r0, [r5, #W_PX]",
+        "",
+        "    ldrsh r0, [r5, #W_PY]",
+        "    tst r4, #KEY_UP",
+        "    subne r0, r0, #2",
+        "    tst r4, #KEY_DOWN",
+        "    addne r0, r0, #2",
+        "    cmp r0, #28",
+        "    movlt r0, #28",
+        "    cmp r0, #146",
+        "    movgt r0, #146",
+        "    strh r0, [r5, #W_PY]",
+        "",
+        "    bl step_ship_roll_and_bank",
+        "",
+        "    ; Energy Shield (B button) with recharge & HUD update",
+        "    ldrh r1, [r5, #W_SHIELD_EN]",
+        "    mov r2, #0",
+        "    tst r4, #KEY_B",
+        "    beq .sh_regen",
+        "    cmp r1, #4",
+        "    blt .sh_store",
+        "    sub r1, r1, #2",
+        "    mov r2, #1",
+        "    b .sh_store",
+        ".sh_regen:",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    tst r0, #1",
+        "    bne .sh_store",
+        "    cmp r1, #255",
+        "    addlt r1, r1, #1",
+        ".sh_store:",
+        "    ldrh r3, [r5, #W_SHIELD_EN]",
+        "    strh r1, [r5, #W_SHIELD_EN]",
+        "    strh r2, [r5, #W_SHIELD_ON]",
+        "    eor r0, r3, r1",
+        "    tst r0, #0xC0              ; Did 64-step pip bucket change?",
+        "    bne .sh_dirty",
+        "    cmp r3, #8                 ; Did empty-pip threshold (< 8) cross?",
+        "    movlt r3, #0",
+        "    movge r3, #1",
+        "    cmp r1, #8",
+        "    movlt r1, #0",
+        "    movge r1, #1",
+        "    cmp r3, r1",
+        "    beq .sh_clean",
+        ".sh_dirty:",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_HUD_DIRTY]",
+        ".sh_clean:",
+        "",
+        "    ; Plasma Laser fire (A button, auto-repeat every 9 frames)",
+        "    ldrh r0, [r5, #W_FIRE_CD]",
+        "    cmp r0, #0",
+        "    subgt r0, r0, #1",
+        "    strh r0, [r5, #W_FIRE_CD]",
+        "    cmp r0, #0",
+        "    bne .in_done",
+        "    tst r4, #KEY_A",
+        "    beq .in_done",
+        "    mov r0, #9",
+        "    strh r0, [r5, #W_FIRE_CD]",
+        "    bl fire_twin_lasers",
+        ".in_done:",
+        "    ldmfd sp!, {r4, r5, r6, pc}",
+        "    .pool",
+        "",
+        "; Update player affine angle & scale (barrel-roll or banking tilt)",
+        "step_ship_roll_and_bank:",
+        "    ldr r12, =WRAM_BASE",
+        "    ldrh r0, [r12, #W_ROLL_TIMER]",
+        "    cmp r0, #0",
+        "    beq .bank_normal",
+        "    sub r0, r0, #1",
+        "    strh r0, [r12, #W_ROLL_TIMER]",
+        "    ldrsh r1, [r12, #W_ROLL_DIR]",
+        "    ; Side-dodge shift during barrel roll",
+        "    ldrsh r2, [r12, #W_PX]",
+        "    add r2, r2, r1, lsl #1",
+        "    cmp r2, #16",
+        "    movlt r2, #16",
+        "    cmp r2, #224",
+        "    movgt r2, #224",
+        "    strh r2, [r12, #W_PX]",
+        "    ; Spin 360 degrees over 24 frames (~2730 units/frame)",
+        "    ldrh r2, [r12, #W_SHIP_ANG]",
+        "    ldr r3, =2730",
+        "    cmp r1, #0",
+        "    addgt r2, r2, r3",
+        "    sublt r2, r2, r3",
+        "    cmp r0, #0",
+        "    moveq r2, #0",
+        "    strh r2, [r12, #W_SHIP_ANG]",
+        "    mov r3, #0x00DC            ; Slight zoom-pop during barrel roll!",
+        "    cmp r0, #0",
+        "    moveq r3, #0x0100",
+        "    strh r3, [r12, #W_SHIP_SCALE]",
+        "    bx lr",
+        ".bank_normal:",
+        "    mov r0, #0x0100",
+        "    strh r0, [r12, #W_SHIP_SCALE]",
+        "    ldrh r1, [r12, #W_KEYS_CUR]",
+        "    mov r0, #0",
+        "    tst r1, #KEY_LEFT",
+        "    ldrne r0, =0x0C00          ; Bank left",
+        "    tst r1, #KEY_RIGHT",
+        "    ldrne r0, =0xF400          ; Bank right",
+        "    strh r0, [r12, #W_SHIP_ANG]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Spawners: Twin Plasma Lasers, Enemies, Bosses, Explosions, Stars",
+        "; =====================================================================",
+        "fire_twin_lasers:",
+        "    stmfd sp!, {r4-r6, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrsh r4, [r5, #W_PX]",
+        "    ldrsh r6, [r5, #W_PY]",
+        "    sub r6, r6, #8",
+        "    sub r0, r4, #6",
+        "    mov r1, r6",
+        "    bl spawn_one_laser",
+        "    add r0, r4, #6",
+        "    mov r1, r6",
+        "    bl spawn_one_laser",
+        "    bl sfx_laser",
+        "    ldmfd sp!, {r4-r6, pc}",
+        "",
+        "spawn_one_laser:",
+        "    ldr r12, =W_LASERS",
+        "    mov r3, #0",
+        ".sol_find:",
+        "    ldrb r2, [r12, #0]",
+        "    cmp r2, #0",
+        "    beq .sol_put",
+        "    add r12, r12, #12",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_LASERS",
+        "    blt .sol_find",
+        "    bx lr",
+        ".sol_put:",
+        "    mov r2, #1",
+        "    strb r2, [r12, #0]",
+        "    strh r0, [r12, #2]         ; x",
+        "    strh r1, [r12, #4]         ; y",
+        "    mov r2, #0",
+        "    strh r2, [r12, #6]         ; vx",
+        "    mvn r2, #3                 ; vy = -4",
+        "    strh r2, [r12, #8]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "spawn_explosion:",
+        "    ldr r12, =W_EXPLOSIONS",
+        "    mov r3, #0",
+        ".sexp_find:",
+        "    ldrb r2, [r12, #0]",
+        "    cmp r2, #0",
+        "    beq .sexp_put",
+        "    add r12, r12, #12",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_EXPLOSIONS",
+        "    blt .sexp_find",
+        "    bx lr",
+        ".sexp_put:",
+        "    mov r2, #1",
+        "    strb r2, [r12, #0]",
+        "    mov r2, #18                ; 3 frames x 6 ticks",
+        "    strb r2, [r12, #1]",
+        "    strh r0, [r12, #2]",
+        "    strh r1, [r12, #4]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "spawn_star:",
+        "    ldr r12, =W_STARS",
+        "    mov r3, #0",
+        ".sstr_find:",
+        "    ldrb r2, [r12, #0]",
+        "    cmp r2, #0",
+        "    beq .sstr_put",
+        "    add r12, r12, #12",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_STARS",
+        "    blt .sstr_find",
+        "    bx lr",
+        ".sstr_put:",
+        "    mov r2, #1",
+        "    strb r2, [r12, #0]",
+        "    mov r2, #0",
+        "    strb r2, [r12, #1]",
+        "    strh r0, [r12, #2]",
+        "    strh r1, [r12, #4]",
+        "    mov r2, #1",
+        "    strh r2, [r12, #6]         ; vy = +1",
+        "    bx lr",
+        "    .pool",
+        "",
+        "spawn_enemy:",
+        "    stmfd sp!, {r4, lr}",
+        "    ldr r4, =W_ENEMIES",
+        "    mov r3, #0",
+        ".sen_find:",
+        "    ldrb r2, [r4, #0]",
+        "    cmp r2, #0",
+        "    beq .sen_put",
+        "    add r4, r4, #16",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_ENEMIES",
+        "    blt .sen_find",
+        "    ldmfd sp!, {r4, pc}",
+        ".sen_put:",
+        "    bl next_rand",
+        "    mov r1, #1",
+        "    strb r1, [r4, #0]          ; active",
+        "    and r2, r0, #1",
+        "    strb r2, [r4, #1]          ; kind 0 or 1",
+        "    mov r2, #1",
+        "    strb r2, [r4, #2]          ; hp = 1",
+        "    and r2, r0, #63",
+        "    strb r2, [r4, #3]          ; random swoop phase",
+        "    mov r2, r0, lsr #8",
+        "    and r2, r2, #0x7F",
+        "    add r2, r2, #48            ; x = 48..175",
+        "    strh r2, [r4, #4]",
+        "    mov r2, #16",
+        "    strh r2, [r4, #6]          ; y = 16 (just below HUD)",
+        "    mov r2, #0",
+        "    strh r2, [r4, #8]",
+        "    mov r2, #1",
+        "    strh r2, [r4, #10]         ; vy = 1",
+        "    mov r2, #0",
+        "    strh r2, [r4, #12]         ; flash = 0",
+        "    ldmfd sp!, {r4, pc}",
+        "    .pool",
+        "",
+        "spawn_boss:",
+        "    stmfd sp!, {r4, lr}",
+        "    ldr r4, =W_BOSSES",
+        "    mov r3, #0",
+        ".sb_find:",
+        "    ldrb r2, [r4, #0]",
+        "    cmp r2, #0",
+        "    beq .sb_put",
+        "    add r4, r4, #16",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_BOSSES",
+        "    blt .sb_find",
+        "    ldmfd sp!, {r4, pc}",
+        ".sb_put:",
+        "    bl next_rand",
+        "    mov r1, #1",
+        "    strb r1, [r4, #0]",
+        "    mov r1, #4",
+        "    strb r1, [r4, #2]          ; hp = 4",
+        "    and r2, r0, #0x7F",
+        "    add r2, r2, #52            ; x = 52..179",
+        "    strh r2, [r4, #4]",
+        "    mov r2, #18",
+        "    strh r2, [r4, #6]",
+        "    tst r0, #0x100",
+        "    moveq r2, #1",
+        "    mvnne r2, #0               ; vx = +1 or -1",
+        "    strh r2, [r4, #8]",
+        "    mov r2, #1",
+        "    strh r2, [r4, #10]",
+        "    mov r2, #0",
+        "    strh r2, [r4, #12]",
+        "    ldmfd sp!, {r4, pc}",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Score, Wave Progression & Player Hit Handler",
+        "; =====================================================================",
+        "; add_score(r0 = points)",
+        "add_score:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrh r1, [r5, #W_STATE]",
+        "    cmp r1, #1                 ; Only count real score while PLAYING",
+        "    bne .as_done",
+        "    ldr r2, [r5, #W_SCORE]",
+        "    add r2, r2, r0",
+        "    ldr r3, =99999",
+        "    cmp r2, r3",
+        "    movgt r2, r3",
+        "    str r2, [r5, #W_SCORE]",
+        "    ldr r3, [r5, #W_HISCORE]",
+        "    cmp r2, r3",
+        "    ble .as_dirty",
+        "    str r2, [r5, #W_HISCORE]",
+        "    bl sram_save_hiscore",
+        ".as_dirty:",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_HUD_DIRTY]",
+        ".as_done:",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "record_kill:",
+        "    ldr r1, =WRAM_BASE",
+        "    ldrh r0, [r1, #W_KILLS]",
+        "    add r0, r0, #1",
+        "    cmp r0, #10",
+        "    blt .rk_store",
+        "    mov r0, #0",
+        "    ldrh r2, [r1, #W_WAVE]",
+        "    add r2, r2, #1",
+        "    cmp r2, #99",
+        "    movgt r2, #99",
+        "    strh r2, [r1, #W_WAVE]",
+        "    mov r3, #1",
+        "    strh r3, [r1, #W_HUD_DIRTY]",
+        ".rk_store:",
+        "    strh r0, [r1, #W_KILLS]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "damage_player:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "    ldrh r0, [r5, #W_STATE]",
+        "    cmp r0, #1",
+        "    bne .dp_done               ; Invincible in attract mode",
+        "    ldrh r0, [r5, #W_INVULN]",
+        "    cmp r0, #0",
+        "    bne .dp_done",
+        "    ldrh r0, [r5, #W_ROLL_TIMER]",
+        "    cmp r0, #0",
+        "    bne .dp_done               ; Barrel roll dodges hits!",
+        "",
+        "    ; If energy shield is active, absorb the hit!",
+        "    ldrh r0, [r5, #W_SHIELD_ON]",
+        "    cmp r0, #0",
+        "    beq .dp_hurt",
+        "    ldrh r1, [r5, #W_SHIELD_EN]",
+        "    subs r1, r1, #48",
+        "    movlt r1, #0",
+        "    strh r1, [r5, #W_SHIELD_EN]",
+        "    mov r0, #20",
+        "    strh r0, [r5, #W_INVULN]",
+        "    mov r0, #1",
+        "    strh r0, [r5, #W_HUD_DIRTY]",
+        "    bl sfx_roll",
+        "    b .dp_done",
+        "",
+        ".dp_hurt:",
+        "    ldrsh r0, [r5, #W_PX]",
+        "    ldrsh r1, [r5, #W_PY]",
+        "    bl spawn_explosion",
+        "    bl sfx_explosion",
+        "    mov r0, #90",
+        "    strh r0, [r5, #W_INVULN]",
+        "    ldrh r0, [r5, #W_LIVES]",
+        "    subs r0, r0, #1",
+        "    movlt r0, #0",
+        "    strh r0, [r5, #W_LIVES]",
+        "    mov r1, #1",
+        "    strh r1, [r5, #W_HUD_DIRTY]",
+        "    cmp r0, #0",
+        "    bne .dp_done",
+        "    ; Transition to GAME OVER",
+        "    mov r0, #3",
+        "    strh r0, [r5, #W_STATE]",
+        "    bl sram_save_hiscore",
+        "    ldr r0, =txt_gameover1",
+        "    mov r1, #8",
+        "    bl copy_bg0_row",
+        "    ldr r0, =txt_gameover2",
+        "    mov r1, #10",
+        "    bl copy_bg0_row",
+        ".dp_done:",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Gameplay World Simulation (Spawns, Movement, Collisions)",
+        "; =====================================================================",
+        "step_gameplay_world:",
+        "    stmfd sp!, {r4-r9, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "",
+        "    ; Tick player invulnerability",
+        "    ldrh r0, [r5, #W_INVULN]",
+        "    cmp r0, #0",
+        "    subgt r0, r0, #1",
+        "    strh r0, [r5, #W_INVULN]",
+        "",
+        "    ; Periodic enemy & boss spawners (faster at higher waves)",
+        "    ldrh r0, [r5, #W_SPAWN_CD]",
+        "    subs r0, r0, #1",
+        "    bgt .sp_en_ok",
+        "    bl spawn_enemy",
+        "    ldrh r1, [r5, #W_WAVE]",
+        "    mov r0, #46",
+        "    sub r0, r0, r1, lsl #1",
+        "    cmp r0, #18",
+        "    movlt r0, #18",
+        ".sp_en_ok:",
+        "    strh r0, [r5, #W_SPAWN_CD]",
+        "",
+        "    ldrh r0, [r5, #W_BOSS_CD]",
+        "    subs r0, r0, #1",
+        "    bgt .sp_bs_ok",
+        "    bl spawn_boss",
+        "    mov r0, #150",
+        ".sp_bs_ok:",
+        "    strh r0, [r5, #W_BOSS_CD]",
+        "",
+        "    ; --- Move Lasers ---",
+        "    ldr r4, =W_LASERS",
+        "    mov r6, #0",
+        ".mv_las:",
+        "    ldrb r0, [r4, #0]",
+        "    cmp r0, #0",
+        "    beq .mv_las_next",
+        "    ldrsh r1, [r4, #4]",
+        "    ldrsh r2, [r4, #8]",
+        "    add r1, r1, r2",
+        "    cmp r1, #14",
+        "    movlt r0, #0",
+        "    strltb r0, [r4, #0]",
+        "    strgeh r1, [r4, #4]",
+        ".mv_las_next:",
+        "    add r4, r4, #12",
+        "    add r6, r6, #1",
+        "    cmp r6, #MAX_LASERS",
+        "    blt .mv_las",
+        "",
+        "    ; --- Move Enemies & Check Laser / Player Collisions ---",
+        "    ldr r4, =W_ENEMIES",
+        "    mov r6, #0",
+        ".mv_en:",
+        "    ldrb r0, [r4, #0]",
+        "    cmp r0, #0",
+        "    beq .mv_en_next",
+        "    ; Advance phase & sinusoidal X swoop",
+        "    ldrb r1, [r4, #3]",
+        "    add r1, r1, #1",
+        "    and r1, r1, #63",
+        "    strb r1, [r4, #3]",
+        "    ldr r2, =sin64_table",
+        "    mov r3, r1, lsl #1",
+        "    ldrsh r3, [r2, r3]",
+        "    add r3, r3, #32            ; Zero-bias symmetric swoop (-2..+2)",
+        "    mov r3, r3, asr #6",
+        "    ldrsh r7, [r4, #4]         ; ex",
+        "    add r7, r7, r3",
+        "    cmp r7, #16",
+        "    movlt r7, #16",
+        "    cmp r7, #224",
+        "    movgt r7, #224",
+        "    strh r7, [r4, #4]",
+        "    ldrsh r8, [r4, #6]         ; ey",
+        "    ldrsh r2, [r4, #10]",
+        "    add r8, r8, r2",
+        "    cmp r8, #168",
+        "    blt .en_on_scr",
+        "    mov r0, #0",
+        "    strb r0, [r4, #0]",
+        "    b .mv_en_next",
+        ".en_on_scr:",
+        "    strh r8, [r4, #6]",
+        "",
+        "    ; Check collision against all active lasers",
+        "    ldr r9, =W_LASERS",
+        "    mov r3, #0",
+        ".en_las_chk:",
+        "    ldrb r0, [r9, #0]",
+        "    cmp r0, #0",
+        "    beq .en_las_nx",
+        "    ldrsh r1, [r9, #2]",
+        "    subs r1, r1, r7",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #12",
+        "    bge .en_las_nx",
+        "    ldrsh r1, [r9, #4]",
+        "    subs r1, r1, r8",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #12",
+        "    bge .en_las_nx",
+        "    ; HIT! Deactivate laser & enemy, spawn explosion + gold star",
+        "    mov r0, #0",
+        "    strb r0, [r9, #0]",
+        "    strb r0, [r4, #0]",
+        "    mov r0, r7",
+        "    mov r1, r8",
+        "    bl spawn_explosion",
+        "    bl next_rand",
+        "    tst r0, #1",
+        "    moveq r0, r7",
+        "    moveq r1, r8",
+        "    bleq spawn_star",
+        "    bl sfx_explosion",
+        "    mov r0, #25",
+        "    bl add_score",
+        "    bl record_kill",
+        "    b .mv_en_next",
+        ".en_las_nx:",
+        "    add r9, r9, #12",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_LASERS",
+        "    blt .en_las_chk",
+        "",
+        "    ; Check collision against player",
+        "    ldrsh r1, [r5, #W_PX]",
+        "    subs r1, r1, r7",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #11",
+        "    bge .mv_en_next",
+        "    ldrsh r1, [r5, #W_PY]",
+        "    subs r1, r1, r8",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #11",
+        "    bge .mv_en_next",
+        "    mov r0, #0",
+        "    strb r0, [r4, #0]",
+        "    mov r0, r7",
+        "    mov r1, r8",
+        "    bl spawn_explosion",
+        "    bl damage_player",
+        ".mv_en_next:",
+        "    add r4, r4, #16",
+        "    add r6, r6, #1",
+        "    cmp r6, #MAX_ENEMIES",
+        "    blt .mv_en",
+        "",
+        "    ; --- Move Spinning Bosses / Mega-Asteroids & Check Collisions ---",
+        "    ldr r4, =W_BOSSES",
+        "    mov r6, #0",
+        ".mv_bs:",
+        "    ldrb r0, [r4, #0]",
+        "    cmp r0, #0",
+        "    beq .mv_bs_next",
+        "    ldrh r0, [r4, #12]",
+        "    cmp r0, #0",
+        "    subgt r0, r0, #1",
+        "    strh r0, [r4, #12]",
+        "    ldrsh r7, [r4, #4]         ; bx",
+        "    ldrsh r2, [r4, #8]         ; vx",
+        "    add r7, r7, r2",
+        "    cmp r7, #22",
+        "    movlt r7, #22",
+        "    movlt r2, #1",
+        "    cmp r7, #218",
+        "    movgt r7, #218",
+        "    mvngt r2, #0               ; -1",
+        "    strh r7, [r4, #4]",
+        "    strh r2, [r4, #8]",
+        "    ldrsh r8, [r4, #6]         ; by",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    tst r0, #1",
+        "    addeq r8, r8, #1           ; stately 0.5 px/frame descent",
+        "    cmp r8, #170",
+        "    blt .bs_on_scr",
+        "    mov r0, #0",
+        "    strb r0, [r4, #0]",
+        "    b .mv_bs_next",
+        ".bs_on_scr:",
+        "    strh r8, [r4, #6]",
+        "",
+        "    ; Check boss vs lasers",
+        "    ldr r9, =W_LASERS",
+        "    mov r3, #0",
+        ".bs_las_chk:",
+        "    ldrb r0, [r9, #0]",
+        "    cmp r0, #0",
+        "    beq .bs_las_nx",
+        "    ldrsh r1, [r9, #2]",
+        "    subs r1, r1, r7",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #14",
+        "    bge .bs_las_nx",
+        "    ldrsh r1, [r9, #4]",
+        "    subs r1, r1, r8",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #14",
+        "    bge .bs_las_nx",
+        "    ; Boss hit!",
+        "    mov r0, #0",
+        "    strb r0, [r9, #0]",
+        "    mov r0, #5",
+        "    strh r0, [r4, #12]         ; white hit flash!",
+        "    ldrb r0, [r4, #2]",
+        "    subs r0, r0, #1",
+        "    strb r0, [r4, #2]",
+        "    bgt .bs_las_nx",
+        "    ; Boss destroyed! Big explosion + dual star drop + 100 pts",
+        "    mov r0, #0",
+        "    strb r0, [r4, #0]",
+        "    mov r0, r7",
+        "    mov r1, r8",
+        "    bl spawn_explosion",
+        "    sub r0, r7, #8",
+        "    mov r1, r8",
+        "    bl spawn_star",
+        "    add r0, r7, #8",
+        "    mov r1, r8",
+        "    bl spawn_star",
+        "    bl sfx_explosion",
+        "    mov r0, #100",
+        "    bl add_score",
+        "    bl record_kill",
+        "    b .mv_bs_next",
+        ".bs_las_nx:",
+        "    add r9, r9, #12",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_LASERS",
+        "    blt .bs_las_chk",
+        "",
+        "    ; Check boss vs player",
+        "    ldrsh r1, [r5, #W_PX]",
+        "    subs r1, r1, r7",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #13",
+        "    bge .mv_bs_next",
+        "    ldrsh r1, [r5, #W_PY]",
+        "    subs r1, r1, r8",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #13",
+        "    bge .mv_bs_next",
+        "    bl damage_player",
+        ".mv_bs_next:",
+        "    add r4, r4, #16",
+        "    add r6, r6, #1",
+        "    cmp r6, #MAX_BOSSES",
+        "    blt .mv_bs",
+        "",
+        "    ; --- Move Gold Star Pickups & Check Player Collection ---",
+        "    ldr r4, =W_STARS",
+        "    mov r6, #0",
+        ".mv_st:",
+        "    ldrb r0, [r4, #0]",
+        "    cmp r0, #0",
+        "    beq .mv_st_next",
+        "    ldrsh r7, [r4, #2]",
+        "    ldrsh r8, [r4, #4]",
+        "    add r8, r8, #1",
+        "    cmp r8, #166",
+        "    blt .st_on_scr",
+        "    mov r0, #0",
+        "    strb r0, [r4, #0]",
+        "    b .mv_st_next",
+        ".st_on_scr:",
+        "    strh r8, [r4, #4]",
+        "    ldrsh r1, [r5, #W_PX]",
+        "    subs r1, r1, r7",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #14",
+        "    bge .mv_st_next",
+        "    ldrsh r1, [r5, #W_PY]",
+        "    subs r1, r1, r8",
+        "    rsblt r1, r1, #0",
+        "    cmp r1, #14",
+        "    bge .mv_st_next",
+        "    ; Collected star!",
+        "    mov r0, #0",
+        "    strb r0, [r4, #0]",
+        "    mov r0, #50",
+        "    bl add_score",
+        "    bl sfx_pickup",
+        ".mv_st_next:",
+        "    add r4, r4, #12",
+        "    add r6, r6, #1",
+        "    cmp r6, #MAX_STARS",
+        "    blt .mv_st",
+        "",
+        "    bl step_explosions",
+        "    ldmfd sp!, {r4-r9, pc}",
+        "    .pool",
+        "",
+        "step_explosions:",
+        "    ldr r12, =W_EXPLOSIONS",
+        "    mov r3, #0",
+        ".se_loop:",
+        "    ldrb r0, [r12, #0]",
+        "    cmp r0, #0",
+        "    beq .se_next",
+        "    ldrb r1, [r12, #1]",
+        "    subs r1, r1, #1",
+        "    strb r1, [r12, #1]",
+        "    movle r0, #0",
+        "    strleb r0, [r12, #0]",
+        ".se_next:",
+        "    add r12, r12, #12",
+        "    add r3, r3, #1",
+        "    cmp r3, #MAX_EXPLOSIONS",
+        "    blt .se_loop",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; OAM Shadow Sprite Builder (Preserves Attr3 Affine Matrix Params!)",
+        "; =====================================================================",
+        "oam_hide_all:",
+        "    ldr r0, =OAM_SHADOW",
+        "    mov r1, #0x0200            ; OBJ disabled (hidden)",
+        "    mov r2, #0",
+        ".oha_loop:",
+        "    strh r1, [r0, #0]          ; Only write Attr0, never touch Attr3 (+6)!",
+        "    add r0, r0, #8",
+        "    add r2, r2, #1",
+        "    cmp r2, #128",
+        "    blt .oha_loop",
+        "    bx lr",
+        "    .pool",
+        "",
+        "build_oam_sprites:",
+        "    stmfd sp!, {r4-r8, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "    ldr r4, =OAM_SHADOW",
+        "",
+        "    ; Hide slots 0..32 (Attr0 = 0x0200, preserving Attr3 affine params!)",
+        "    mov r0, r4",
+        "    mov r1, #0x0200",
+        "    mov r2, #33",
+        ".bos_clr:",
+        "    strh r1, [r0], #8",
+        "    subs r2, r2, #1",
+        "    bne .bos_clr",
+        "",
+        "    ; --- OAM 0: Player Starfighter (16x16 AFFINE Double-Size, Matrix 0, Pal 0) ---",
+        "    ldrh r0, [r5, #W_STATE]",
+        "    cmp r0, #3                 ; Hide player on Game Over",
+        "    beq .bos_lasers",
+        "    ldrh r0, [r5, #W_INVULN]",
+        "    tst r0, #4                 ; Blink when invulnerable",
+        "    bne .bos_shield",
+        "    ldrsh r6, [r5, #W_PX]",
+        "    ldrsh r7, [r5, #W_PY]",
+        "    ; Double-size 16x16 sprite draws centered at (x+16, y+16)",
+        "    sub r0, r7, #16",
+        "    and r0, r0, #0xFF",
+        "    orr r0, r0, #0x0300        ; Affine + Double-Size!",
+        "    strh r0, [r4, #0]",
+        "    sub r1, r6, #16",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    orr r1, r1, #0x4000        ; Size=1 (16x16), Matrix=0",
+        "    strh r1, [r4, #2]",
+        "    mov r2, #0x0400            ; Tile 0, Prio 1, Pal 0",
+        "    strh r2, [r4, #4]",
+        "",
+        "    ; --- OAM 1: Animated Thruster Flame (8x8, Pal 3) ---",
+        "    ldrh r0, [r5, #W_ROLL_TIMER]",
+        "    cmp r0, #0",
+        "    bne .bos_shield            ; Hide straight flame during barrel roll",
+        "    add r0, r7, #7",
+        "    and r0, r0, #0xFF",
+        "    strh r0, [r4, #8]",
+        "    sub r1, r6, #4",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    strh r1, [r4, #10]",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    mov r0, r0, lsr #2",
+        "    and r0, r0, #1",
+        "    add r0, r0, #33            ; Tile 33 or 34",
+        "    orr r0, r0, #0x3400        ; Pal 3, Prio 1",
+        "    strh r0, [r4, #12]",
+        "",
+        ".bos_shield:",
+        "    ; --- OAM 2: Semi-Transparent Energy Shield (16x16, Alpha-Blended, Pal 4) ---",
+        "    ldrh r0, [r5, #W_SHIELD_ON]",
+        "    cmp r0, #0",
+        "    beq .bos_lasers",
+        "    ldrsh r6, [r5, #W_PX]",
+        "    ldrsh r7, [r5, #W_PY]",
+        "    sub r0, r7, #8",
+        "    and r0, r0, #0xFF",
+        "    orr r0, r0, #0x0400        ; Semi-Transparent OBJ (BLDCNT/BLDALPHA)!",
+        "    strh r0, [r4, #16]",
+        "    sub r1, r6, #8",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    orr r1, r1, #0x4000        ; Size=1 (16x16)",
+        "    strh r1, [r4, #18]",
+        "    ldr r2, =0x4404            ; Pal 4, Prio 1, Tile 4",
+        "    strh r2, [r4, #20]",
+        "",
+        ".bos_lasers:",
+        "    ; --- OAM 3..10: Twin Plasma Laser Bolts (8x8, Tile 32, Pal 3) ---",
+        "    ldr r6, =W_LASERS",
+        "    add r7, r4, #(3 * 8)",
+        "    mov r8, #0",
+        ".bos_l_lp:",
+        "    ldrb r0, [r6, #0]",
+        "    cmp r0, #0",
+        "    beq .bos_l_nx",
+        "    ldrsh r0, [r6, #4]",
+        "    sub r0, r0, #4",
+        "    and r0, r0, #0xFF",
+        "    strh r0, [r7, #0]",
+        "    ldrsh r1, [r6, #2]",
+        "    sub r1, r1, #4",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    strh r1, [r7, #2]",
+        "    ldr r2, =0x3420            ; Pal 3, Prio 1, Tile 32",
+        "    strh r2, [r7, #4]",
+        ".bos_l_nx:",
+        "    add r6, r6, #12",
+        "    add r7, r7, #8",
+        "    add r8, r8, #1",
+        "    cmp r8, #MAX_LASERS",
+        "    blt .bos_l_lp",
+        "",
+        "    ; --- OAM 11..18: Alien Wave Fighters (16x16, Tiles 8/12, Pal 1/2) ---",
+        "    ldr r6, =W_ENEMIES",
+        "    add r7, r4, #(11 * 8)",
+        "    mov r8, #0",
+        ".bos_e_lp:",
+        "    ldrb r0, [r6, #0]",
+        "    cmp r0, #0",
+        "    beq .bos_e_nx",
+        "    ldrsh r0, [r6, #6]",
+        "    sub r0, r0, #8",
+        "    and r0, r0, #0xFF",
+        "    strh r0, [r7, #0]",
+        "    ldrsh r1, [r6, #4]",
+        "    sub r1, r1, #8",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    orr r1, r1, #0x4000        ; 16x16",
+        "    strh r1, [r7, #2]",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    tst r0, #8",
+        "    moveq r2, #8",
+        "    movne r2, #12",
+        "    ldrb r3, [r6, #1]          ; kind 0 -> Pal 1, kind 1 -> Pal 2",
+        "    add r3, r3, #1",
+        "    orr r2, r2, r3, lsl #12",
+        "    orr r2, r2, #0x0400        ; Prio 1",
+        "    strh r2, [r7, #4]",
+        ".bos_e_nx:",
+        "    add r6, r6, #16",
+        "    add r7, r7, #8",
+        "    add r8, r8, #1",
+        "    cmp r8, #MAX_ENEMIES",
+        "    blt .bos_e_lp",
+        "",
+        "    ; --- OAM 19..20: Spinning Bosses (16x16 AFFINE Double-Size, Matrix 1, Tile 16) ---",
+        "    ldr r6, =W_BOSSES",
+        "    add r7, r4, #(19 * 8)",
+        "    mov r8, #0",
+        ".bos_b_lp:",
+        "    ldrb r0, [r6, #0]",
+        "    cmp r0, #0",
+        "    beq .bos_b_nx",
+        "    ldrsh r0, [r6, #6]",
+        "    sub r0, r0, #16            ; Double-size center offset",
+        "    and r0, r0, #0xFF",
+        "    orr r0, r0, #0x0300        ; Affine + Double-Size!",
+        "    strh r0, [r7, #0]",
+        "    ldrsh r1, [r6, #4]",
+        "    sub r1, r1, #16",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    ldr r2, =0x4200            ; Size=1 (16x16) | Matrix 1 (bit 9)!",
+        "    orr r1, r1, r2",
+        "    strh r1, [r7, #2]",
+        "    ldrh r0, [r6, #12]         ; Hit flash -> Pal 6, normal -> Pal 5",
+        "    cmp r0, #0",
+        "    ldreq r2, =0x5410          ; Pal 5, Prio 1, Tile 16",
+        "    ldrne r2, =0x6410          ; Pal 6 (gold/white flash)",
+        "    strh r2, [r7, #4]",
+        ".bos_b_nx:",
+        "    add r6, r6, #16",
+        "    add r7, r7, #8",
+        "    add r8, r8, #1",
+        "    cmp r8, #MAX_BOSSES",
+        "    blt .bos_b_lp",
+        "",
+        "    ; --- OAM 21..26: Multi-frame Explosions (16x16, Tiles 20/24/28, Pal 3) ---",
+        "    ldr r6, =W_EXPLOSIONS",
+        "    add r7, r4, #(21 * 8)",
+        "    mov r8, #0",
+        ".bos_x_lp:",
+        "    ldrb r0, [r6, #0]",
+        "    cmp r0, #0",
+        "    beq .bos_x_nx",
+        "    ldrsh r0, [r6, #4]",
+        "    sub r0, r0, #8",
+        "    and r0, r0, #0xFF",
+        "    strh r0, [r7, #0]",
+        "    ldrsh r1, [r6, #2]",
+        "    sub r1, r1, #8",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    orr r1, r1, #0x4000",
+        "    strh r1, [r7, #2]",
+        "    ldrb r0, [r6, #1]          ; timer 18..1 -> frame 0/1/2",
+        "    mov r2, #28",
+        "    cmp r0, #6",
+        "    movgt r2, #24",
+        "    cmp r0, #12",
+        "    movgt r2, #20",
+        "    orr r2, r2, #0x3400        ; Pal 3, Prio 1",
+        "    strh r2, [r7, #4]",
+        ".bos_x_nx:",
+        "    add r6, r6, #12",
+        "    add r7, r7, #8",
+        "    add r8, r8, #1",
+        "    cmp r8, #MAX_EXPLOSIONS",
+        "    blt .bos_x_lp",
+        "",
+        "    ; --- OAM 27..32: Glowing Gold Star Pickups (8x8, Tiles 35/36, Pal 6) ---",
+        "    ldr r6, =W_STARS",
+        "    add r7, r4, #(27 * 8)",
+        "    mov r8, #0",
+        ".bos_s_lp:",
+        "    ldrb r0, [r6, #0]",
+        "    cmp r0, #0",
+        "    beq .bos_s_nx",
+        "    ldrsh r0, [r6, #4]",
+        "    sub r0, r0, #4",
+        "    and r0, r0, #0xFF",
+        "    strh r0, [r7, #0]",
+        "    ldrsh r1, [r6, #2]",
+        "    sub r1, r1, #4",
+        "    ldr r2, =0x01FF",
+        "    and r1, r1, r2",
+        "    strh r1, [r7, #2]",
+        "    ldr r0, [r5, #W_FRAME]",
+        "    mov r0, r0, lsr #3",
+        "    and r0, r0, #1",
+        "    add r2, r0, #35            ; Tile 35 or 36",
+        "    orr r2, r2, #0x6400        ; Pal 6, Prio 1",
+        "    strh r2, [r7, #4]",
+        ".bos_s_nx:",
+        "    add r6, r6, #12",
+        "    add r7, r7, #8",
+        "    add r8, r8, #1",
+        "    cmp r8, #MAX_STARS",
+        "    blt .bos_s_lp",
+        "",
+        "    ldmfd sp!, {r4-r8, pc}",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Audio Engine: Direct Sound FIFO A (DMA1 + Timer 0) + PSG CH1/CH2/CH4",
+        "; =====================================================================",
+        "audio_init:",
+        "    mov r2, #IO_BASE",
+        "    mov r0, #0x0080",
+        "    strh r0, [r2, #0x84]       ; SOUNDCNT_X: Master Enable",
+        "    ldr r0, =0x0200",
+        "    strh r0, [r2, #0x88]       ; SOUNDBIAS default",
+        "    ldr r0, =0xFF77",
+        "    strh r0, [r2, #0x80]       ; SOUNDCNT_L: PSG CH1..4 L+R vol 7",
+        "    ldr r0, =0x0B06",
+        "    strh r0, [r2, #0x82]       ; SOUNDCNT_H: DS-A L+R 100%, Timer0, Reset FIFO, PSG 100%",
+        "",
+        "    ; Start Timer 0 at 16384 Hz (16777216 / 1024 -> reload 0xFC00)",
+        "    add r3, r2, #0x100",
+        "    mov r0, #0",
+        "    strh r0, [r3, #0x02]       ; Stop Timer 0 (TM0CNT_H)",
+        "    ldr r0, =0xFC00",
+        "    strh r0, [r3, #0x00]       ; TM0CNT_L",
+        "    mov r0, #0x0080",
+        "    strh r0, [r3, #0x02]       ; TM0CNT_H: Enable",
+        "",
+        "    ; Start DMA1 -> FIFO_A (Direct Sound A)",
+        "    b audio_restart_dma1",
+        "    .pool",
+        "",
+        "audio_restart_dma1:",
+        "    mov r2, #IO_BASE",
+        "    mov r0, #0",
+        "    strh r0, [r2, #0xC6]       ; DMA1CNT_H = 0 (stop)",
+        "    ldr r0, =pcm_groove_data",
+        "    str r0, [r2, #0xBC]        ; DMA1SAD = PCM loop in ROM",
+        "    ldr r0, =REG_FIFO_A",
+        "    str r0, [r2, #0xC0]        ; DMA1DAD = FIFO_A",
+        "    mov r0, #0",
+        "    strh r0, [r2, #0xC4]       ; DMA1CNT_L = 0",
+        "    ldr r0, =0xB640            ; Enable | Special FIFO | 32-bit | Repeat | Dest Fixed",
+        "    strh r0, [r2, #0xC6]       ; DMA1CNT_H",
+        "    bx lr",
+        "    .pool",
+        "",
+        "audio_tick:",
+        "    stmfd sp!, {r4, r5, lr}",
+        "    ldr r5, =WRAM_BASE",
+        "    mov r4, #IO_BASE",
+        "",
+        "    ; Loop Direct Sound DMA1 cleanly every 30 frames (8256 bytes > ~8229 samples @ 59.73 Hz)",
+        "    ldrh r0, [r5, #W_DMA_TICK]",
+        "    add r0, r0, #1",
+        "    cmp r0, #30",
+        "    blt .at_dma_ok",
+        "    mov r0, #0",
+        "    strh r0, [r5, #W_DMA_TICK]",
+        "    bl audio_restart_dma1",
+        "    b .at_sfx",
+        ".at_dma_ok:",
+        "    strh r0, [r5, #W_DMA_TICK]",
+        "",
+        ".at_sfx:",
+        "    ; Tick CH1 laser SFX override timer",
+        "    ldrh r0, [r5, #W_SFX_CH1]",
+        "    cmp r0, #0",
+        "    subgt r0, r0, #1",
+        "    strh r0, [r5, #W_SFX_CH1]",
+        "",
+        "    ; Advance PSG CH1/CH2 soundtrack every 8 frames",
+        "    ldrh r0, [r5, #W_MUS_TICK]",
+        "    add r0, r0, #1",
+        "    cmp r0, #8",
+        "    blt .at_mus_wait",
+        "    mov r0, #0",
+        "    strh r0, [r5, #W_MUS_TICK]",
+        "    ldrh r1, [r5, #W_MUS_STEP]",
+        "    mov r2, r1, lsl #1",
+        "    add r1, r1, #1",
+        "    and r1, r1, #31",
+        "    strh r1, [r5, #W_MUS_STEP]",
+        "",
+        "    ; CH1 Melody (unless laser SFX is playing)",
+        "    ldrh r0, [r5, #W_SFX_CH1]",
+        "    cmp r0, #0",
+        "    bne .at_ch2",
+        "    ldr r3, =psg_lead_table",
+        "    ldrh r0, [r3, r2]",
+        "    cmp r0, #0",
+        "    beq .at_ch2",
+        "    mov r1, #0",
+        "    strh r1, [r4, #0x60]       ; SOUND1CNT_L: no sweep",
+        "    ldr r1, =0xA280            ; Env vol=10 dec=2, Duty 50%",
+        "    strh r1, [r4, #0x62]       ; SOUND1CNT_H",
+        "    orr r0, r0, #0x8000        ; Trigger CH1",
+        "    strh r0, [r4, #0x64]       ; SOUND1CNT_X",
+        "",
+        ".at_ch2:",
+        "    ; CH2 Arpeggio Harmony",
+        "    ldr r3, =psg_arp_table",
+        "    ldrh r0, [r3, r2]",
+        "    cmp r0, #0",
+        "    beq .at_done",
+        "    ldr r1, =0x7240            ; Env vol=7 dec=2, Duty 25%",
+        "    strh r1, [r4, #0x68]       ; SOUND2CNT_L",
+        "    orr r0, r0, #0x8000        ; Trigger CH2",
+        "    strh r0, [r4, #0x6C]       ; SOUND2CNT_H",
+        "    b .at_done",
+        ".at_mus_wait:",
+        "    strh r0, [r5, #W_MUS_TICK]",
+        ".at_done:",
+        "    ldmfd sp!, {r4, r5, pc}",
+        "    .pool",
+        "",
+        "sfx_laser:",
+        "    ldr r1, =WRAM_BASE",
+        "    mov r0, #7",
+        "    strh r0, [r1, #W_SFX_CH1]",
+        "    mov r2, #IO_BASE",
+        "    mov r0, #0x1A              ; Fast downward frequency sweep",
+        "    strh r0, [r2, #0x60]",
+        "    ldr r0, =0xC140            ; Crisp 25% pulse, vol 12",
+        "    strh r0, [r2, #0x62]",
+        "    ldr r0, =0x8750            ; High bright laser pitch + trigger",
+        "    strh r0, [r2, #0x64]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "sfx_pickup:",
+        "    ldr r1, =WRAM_BASE",
+        "    mov r0, #8",
+        "    strh r0, [r1, #W_SFX_CH1]",
+        "    mov r2, #IO_BASE",
+        "    mov r0, #0x12              ; Bright upward sparkle sweep",
+        "    strh r0, [r2, #0x60]",
+        "    ldr r0, =0xD280",
+        "    strh r0, [r2, #0x62]",
+        "    ldr r0, =0x8760",
+        "    strh r0, [r2, #0x64]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "sfx_roll:",
+        "    mov r2, #IO_BASE",
+        "    ldr r0, =0xA200            ; Short crisp swoosh on CH4",
+        "    strh r0, [r2, #0x78]",
+        "    ldr r0, =0x8032",
+        "    strh r0, [r2, #0x7C]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "sfx_explosion:",
+        "    mov r2, #IO_BASE",
+        "    ldr r0, =0xF300            ; Punchy LFSR noise boom on CH4",
+        "    strh r0, [r2, #0x78]",
+        "    ldr r0, =0x8065",
+        "    strh r0, [r2, #0x7C]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; SRAM High Score Persistence (0x0E000000, strictly 8-bit ldrb/strb!)",
+        "; =====================================================================",
+        "sram_load_hiscore:",
+        "    ldr r0, =SRAM_BASE",
+        "    ldrb r1, [r0, #0]",
+        "    cmp r1, #'H'",
+        "    bxne lr",
+        "    ldrb r1, [r0, #1]",
+        "    cmp r1, #'S'",
+        "    bxne lr",
+        "    ldrb r1, [r0, #2]",
+        "    cmp r1, #'T'",
+        "    bxne lr",
+        "    ldrb r1, [r0, #3]",
+        "    cmp r1, #'A'",
+        "    bxne lr",
+        "    ldrb r1, [r0, #4]          ; lo",
+        "    ldrb r2, [r0, #5]          ; mid",
+        "    ldrb r3, [r0, #6]          ; hi",
+        "    ldrb r12, [r0, #7]         ; checksum",
+        "    eor r0, r1, r2",
+        "    eor r0, r0, r3",
+        "    eor r0, r0, #0x5A",
+        "    and r0, r0, #0xFF",
+        "    cmp r0, r12",
+        "    bxne lr",
+        "    orr r1, r1, r2, lsl #8",
+        "    orr r1, r1, r3, lsl #16",
+        "    ldr r2, =99999",
+        "    cmp r1, r2",
+        "    movgt r1, r2",
+        "    ldr r0, =WRAM_BASE",
+        "    str r1, [r0, #W_HISCORE]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "sram_save_hiscore:",
+        "    ldr r0, =WRAM_BASE",
+        "    ldr r1, [r0, #W_HISCORE]",
+        "    ldr r0, =SRAM_BASE",
+        "    mov r2, #'H'",
+        "    strb r2, [r0, #0]",
+        "    mov r2, #'S'",
+        "    strb r2, [r0, #1]",
+        "    mov r2, #'T'",
+        "    strb r2, [r0, #2]",
+        "    mov r2, #'A'",
+        "    strb r2, [r0, #3]",
+        "    and r2, r1, #0xFF",
+        "    strb r2, [r0, #4]",
+        "    mov r3, r1, lsr #8",
+        "    and r3, r3, #0xFF",
+        "    strb r3, [r0, #5]",
+        "    mov r12, r1, lsr #16",
+        "    and r12, r12, #0xFF",
+        "    strb r12, [r0, #6]",
+        "    eor r2, r2, r3",
+        "    eor r2, r2, r12",
+        "    eor r2, r2, #0x5A",
+        "    strb r2, [r0, #7]",
+        "    bx lr",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; THUMB HUD Renderer (Demonstrates Real ARM7TDMI ARM <-> THUMB Interworking!)",
+        "; Draws 5-digit SCORE, 5-digit HI, 2-digit WAVE, 4 SHIELD pips, 3 HEARTS",
+        "; =====================================================================",
+        ".align 2",
+        ".thumb",
+        "thumb_update_hud:",
+        "    push {r4-r7, lr}",
+        "    ldr r4, =WRAM_BASE",
+        "    ldr r5, =VRAM_BG0_MAP",
+        "",
+        "    ; Draw 5-digit SCORE at BG0 col 3..7 (offset +6)",
+        "    ldr r0, [r4, #W_SCORE]",
+        "    movs r1, r5",
+        "    add r1, #6",
+        "    bl thumb_draw_5digits",
+        "",
+        "    ; Draw 5-digit HI score at BG0 col 12..16 (offset +24)",
+        "    ldr r0, [r4, #W_HISCORE]",
+        "    movs r1, r5",
+        "    add r1, #24",
+        "    bl thumb_draw_5digits",
+        "",
+        "    ; Draw 2-digit WAVE at BG0 col 19..20 (offset +38)",
+        "    ldrh r0, [r4, #W_WAVE]",
+        "    mov r2, #0",
+        ".tw_tens:",
+        "    cmp r0, #10",
+        "    blt .tw_done",
+        "    sub r0, #10",
+        "    add r2, #1",
+        "    b .tw_tens",
+        ".tw_done:",
+        "    ldr r3, =0x1035            ; Pal 1 | HUD digit '0' (tile 53)",
+        "    add r2, r2, r3",
+        "    strh r2, [r5, #38]",
+        "    add r0, r0, r3",
+        "    strh r0, [r5, #40]",
+        "",
+        "    ; Draw 4 Shield Energy Pips at BG0 col 22..25 (offset +44..+50)",
+        "    ldrh r6, [r4, #W_SHIELD_EN]",
+        "    lsr r6, r6, #6             ; 0..3 -> check >= 1..4",
+        "    ldrh r0, [r4, #W_SHIELD_EN]",
+        "    cmp r0, #8",
+        "    blt .tp_zero",
+        "    add r6, #1",
+        "    cmp r6, #4",
+        "    ble .tp_draw",
+        "    mov r6, #4",
+        "    b .tp_draw",
+        ".tp_zero:",
+        "    mov r6, #0",
+        ".tp_draw:",
+        "    mov r1, #0",
+        "    movs r2, r5",
+        "    add r2, #44",
+        ".tp_loop:",
+        "    cmp r1, r6",
+        "    bge .tp_empty",
+        "    ldr r3, =0x100A            ; Full Shield Pip (tile 10, pal 1)",
+        "    b .tp_put",
+        ".tp_empty:",
+        "    ldr r3, =0x100B            ; Empty Shield Pip (tile 11, pal 1)",
+        ".tp_put:",
+        "    strh r3, [r2, #0]",
+        "    add r2, #2",
+        "    add r1, #1",
+        "    cmp r1, #4",
+        "    blt .tp_loop",
+        "",
+        "    ; Draw 3 Lives Hearts at BG0 col 27..29 (offset +54..+58)",
+        "    ldrh r6, [r4, #W_LIVES]",
+        "    mov r1, #0",
+        "    movs r2, r5",
+        "    add r2, #54",
+        ".tl_loop:",
+        "    cmp r1, r6",
+        "    bge .tl_empty",
+        "    ldr r3, =0x1008            ; Full Crimson Heart (tile 8, pal 1)",
+        "    b .tl_put",
+        ".tl_empty:",
+        "    ldr r3, =0x1009            ; Empty Heart (tile 9, pal 1)",
+        ".tl_put:",
+        "    strh r3, [r2, #0]",
+        "    add r2, #2",
+        "    add r1, #1",
+        "    cmp r1, #3",
+        "    blt .tl_loop",
+        "",
+        "    ; Return cleanly to ARM caller (ARMv4T interworking: pop {r3}; bx r3)",
+        "    pop {r4-r7}",
+        "    pop {r3}",
+        "    bx r3",
+        "    .pool",
+        "",
+        "; thumb_draw_5digits(r0 = value 0..99999, r1 = BG0 dest ptr)",
+        "thumb_draw_5digits:",
+        "    push {r4-r6, lr}",
+        "    ldr r4, =0x1035            ; Pal 1 | HUD digit '0' (tile 53)",
+        "    ldr r5, =pow10_table",
+        "    mov r6, #0",
+        ".d5_col:",
+        "    ldr r2, [r5, #0]",
+        "    mov r3, #0",
+        ".d5_sub:",
+        "    cmp r0, r2",
+        "    blt .d5_emit",
+        "    sub r0, r0, r2",
+        "    add r3, #1",
+        "    b .d5_sub",
+        ".d5_emit:",
+        "    add r3, r3, r4",
+        "    strh r3, [r1, #0]",
+        "    add r1, #2",
+        "    add r5, #4",
+        "    add r6, #1",
+        "    cmp r6, #4",
+        "    blt .d5_col",
+        "    add r0, r0, r4             ; Final units digit",
+        "    strh r0, [r1, #0]",
+        "    pop {r4-r6, pc}",
+        "    .pool",
+        "",
+        "; =====================================================================",
+        "; Read-Only Constants, Tables, Graphics & PCM Audio Data",
+        "; =====================================================================",
+        ".arm",
+        ".align 2",
+        "const_zero:",
+        "    .word 0",
+        "pow10_table:",
+        "    .word 10000, 1000, 100, 10",
+        "",
+        palettes_sec,
+        "",
+        bg_tiles_sec,
+        "",
+        star_map_sec,
+        "",
+        vortex_sec,
+        "",
+        obj_tiles_sec,
+        "",
+        pcm_sec,
+        "",
+        tables_sec,
+    ]
+    return list_join(code, "\n")
+}
+
+proc build_demo_rom() {
+    if _ROM_CACHE.rom != none {
+        return _ROM_CACHE.rom
+    }
+    alloc src := build_demo_source()
+    alloc rom := gba.assemble_gba_rom(src, {
+        title: "HYPER STAR",
+        game_code: "HSTA",
+        maker_code: "OG",
+        save_tag: "SRAM_V113",
+        min_size: 32768,
+    })
+    _ROM_CACHE.rom := rom
+    return rom
+}

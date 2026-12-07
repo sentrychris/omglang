@@ -1,0 +1,3689 @@
+;;;omg
+# Comprehensive Game Boy Advance (GBA) Hardware Verification Suite
+#
+# Assembles real ARM7TDMI (ARM + THUMB) ROMs on the fly via tools/gb/gba_asm.omg,
+# executes them on tools/gb/gba_core.omg, and verifies every GBA subsystem with
+# exact hardware assertions.
+#
+# Usage:
+#   omg tests/gb/verify_gba.omg <subcommand>
+#   Subcommands:
+#     arm_alu | arm_mem | thumb | bios | dma_timer |
+#     ppu | apu | save_state | demo | all
+
+import "../../tools/gb/gba_core.omg" as gba
+import "../../tools/gb/gba_asm.omg" as asm
+import "../../tools/gb/gba_demo.omg" as demo
+import "../../tools/gb/png.omg" as png
+
+# === Assertion & Harness Helpers =============================================
+
+alloc pass_cnt := 0
+alloc fail_cnt := 0
+alloc fail_msgs := []
+alloc total_pass_cnt := 0
+alloc total_fail_cnt := 0
+
+alloc OUT_BASE := 0x03000000
+alloc DONE_ADDR := 0x03007000
+alloc DONE_MAGIC := 0x55AA1234
+
+proc reset_counts() {
+    pass_cnt := 0
+    fail_cnt := 0
+    list_truncate(fail_msgs, 0)
+    return none
+}
+
+proc check_eq(label, got, want) {
+    if got == want {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: got={got} want={want}")
+    }
+    return none
+}
+
+proc check_ne(label, got, bad) {
+    if got != bad {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: unexpectedly equal to {bad}")
+    }
+    return none
+}
+
+proc check_hex(label, got, want) {
+    if got == want {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: got=0x{hex(got)} want=0x{hex(want)}")
+    }
+    return none
+}
+
+proc check_true(label, cond) {
+    if cond {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}")
+    }
+    return none
+}
+
+proc report_suite(name) {
+    total_pass_cnt += pass_cnt
+    total_fail_cnt += fail_cnt
+    if fail_cnt == 0 {
+        emit f"PASS {name} ({pass_cnt} checks)"
+        return true
+    }
+    for msg in fail_msgs {
+        emit msg
+    }
+    emit f"FAIL {name} ({fail_cnt} failed, {pass_cnt} passed)"
+    return false
+}
+
+proc run_rom_steps(rom_bytes, max_steps) {
+    gba.load_rom(rom_bytes)
+    alloc n := 0
+    loop n < max_steps {
+        gba.step_instruction()
+        n += 1
+        if gba.peek32(DONE_ADDR) == DONE_MAGIC {
+            return true
+        }
+    }
+    return gba.peek32(DONE_ADDR) == DONE_MAGIC
+}
+
+proc run_rom_frames(rom_bytes, max_frames) {
+    gba.load_rom(rom_bytes)
+    alloc f := 0
+    loop f < max_frames {
+        gba.step_frame()
+        f += 1
+        if gba.peek32(DONE_ADDR) == DONE_MAGIC {
+            return true
+        }
+    }
+    return gba.peek32(DONE_ADDR) == DONE_MAGIC
+}
+
+proc out_w(idx) {
+    return gba.peek32(OUT_BASE + (idx << 2))
+}
+
+proc rgb555(r, g, b) {
+    return ((b & 31) << 10) | ((g & 31) << 5) | (r & 31)
+}
+
+proc rgb555_to_raw(c) {
+    alloc r5 := c & 31
+    alloc g5 := (c >> 5) & 31
+    alloc b5 := (c >> 10) & 31
+    alloc rr := (r5 << 3) | (r5 >> 2)
+    alloc gg := (g5 << 3) | (g5 >> 2)
+    alloc bb := (b5 << 3) | (b5 >> 2)
+    return (rr << 16) | (gg << 8) | bb
+}
+
+# === 1. ARM7TDMI ARM ALU, Barrel Shifter, 64-bit Multiply, MRS/MSR & Modes ===
+
+proc test_arm_alu() {
+    # Part A: All 16 Data Processing ops, rotated immediates, barrel shifter
+    # (imm & reg shifts incl. #0/#32/>32/RRX carry-out), ADC/SBC/RSC C/V flags,
+    # condition codes, and 32/64-bit multiplies (MUL/MLA/UMULL/UMLAL/SMULL/SMLAL).
+    alloc src_a := list_join([
+        ".arm",
+        ".equ OUT, 0x03000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r12, =OUT",
+
+        # --- All 16 ARM ALU opcodes ---
+        # [0] AND
+        "    ldr r0, =0xF0F0A5A5",
+        "    ldr r1, =0x0FF00F0F",
+        "    and r2, r0, r1",
+        "    str r2, [r12], #4",               # [0] = 0x00F00505
+
+        # [1] EOR
+        "    eor r2, r0, r1",
+        "    str r2, [r12], #4",               # [1] = 0xFF00AAAA
+
+        # [2] ORR
+        "    orr r2, r0, r1",
+        "    str r2, [r12], #4",               # [2] = 0xFFF0AFAF
+
+        # [3] BIC
+        "    bic r2, r0, r1",
+        "    str r2, [r12], #4",               # [3] = 0xF000A0A0
+
+        # [4] MOV + rotated immediate
+        "    mov r2, #0xFF000000",
+        "    str r2, [r12], #4",               # [4] = 0xFF000000
+
+        # [5] MVN + rotated immediate
+        "    mvn r2, #0x000003FC",
+        "    str r2, [r12], #4",               # [5] = 0xFFFFFC03
+
+        # [6..7] Rotated immediate carry-out:
+        #   rot != 0 sets C = bit31(imm); rot == 0 preserves C!
+        "    msr cpsr_f, #0x00000000",         # clear NZCV
+        "    movs r2, #0x80000000",            # rot=2, bit31=1 -> N=1, Z=0, C=1
+        "    mrs r3, cpsr",
+        "    str r3, [r12], #4",               # [6] top nibble = 0xA (N,C)
+        "    movs r2, #0x0000007F",            # rot=0 -> C preserved (=1)!
+        "    mrs r3, cpsr",
+        "    str r3, [r12], #4",               # [7] top nibble = 0x2 (C)
+
+        # [8..9] SUB & RSB + flags
+        "    mov r0, #10",
+        "    mov r1, #25",
+        "    subs r2, r0, r1",                 # 10 - 25 = -15 (N=1, C=0, V=0)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [8] = 0xFFFFFFF1
+        "    str r3, [r12], #4",               # [9] flags = N (0x8)
+        "    rsbs r2, r0, r1",                 # 25 - 10 = 15 (N=0, C=1, V=0)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [10] = 15
+        "    str r3, [r12], #4",               # [11] flags = C (0x2)
+
+        # [12..15] TST, TEQ, CMP, CMN
+        "    mov r0, #0x55",
+        "    tst r0, #0xAA",                   # 0 -> Z=1
+        "    mrs r3, cpsr",
+        "    str r3, [r12], #4",               # [12] Z=1 (C preserved=1 -> 0x6)
+        "    teq r0, #0x55",                   # 0 -> Z=1
+        "    mrs r3, cpsr",
+        "    str r3, [r12], #4",               # [13] Z=1 (0x6)
+        "    ldr r0, =0x7FFFFFFF",
+        "    cmn r0, #1",                      # 0x80000000 -> N=1, Z=0, C=0, V=1 (0x9)
+        "    mrs r3, cpsr",
+        "    str r3, [r12], #4",               # [14] 0x9
+        "    ldr r0, =0x80000000",
+        "    cmp r0, #1",                      # 0x7FFFFFFF -> N=0, Z=0, C=1, V=1 (0x3)
+        "    mrs r3, cpsr",
+        "    str r3, [r12], #4",               # [15] 0x3
+
+        # [16..27] ADD / ADC / SBC / RSC C & V edge cases
+        "    ldr r0, =0x7FFFFFFF",
+        "    adds r2, r0, #1",                 # 0x80000000: N=1, Z=0, C=0, V=1 (0x9)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [16] = 0x80000000
+        "    str r3, [r12], #4",               # [17] = 0x9
+        "    msr cpsr_f, #0x20000000",         # C=1
+        "    ldr r0, =0xFFFFFFFF",
+        "    adcs r2, r0, #0",                 # 0xFFFFFFFF + 0 + 1 = 0: Z=1, C=1, V=0 (0x6)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [18] = 0
+        "    str r3, [r12], #4",               # [19] = 0x6
+        "    msr cpsr_f, #0x20000000",         # C=1
+        "    ldr r0, =0x80000000",
+        "    adcs r2, r0, r0",                 # 0x80000000+0x80000000+1 = 1: N=0, Z=0, C=1, V=1 (0x3)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [20] = 1
+        "    str r3, [r12], #4",               # [21] = 0x3
+        "    msr cpsr_f, #0x00000000",         # C=0 (borrow)
+        "    mov r0, #5",
+        "    sbcs r2, r0, #5",                 # 5 - 5 - 1 = -1: N=1, Z=0, C=0, V=0 (0x8)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [22] = 0xFFFFFFFF
+        "    str r3, [r12], #4",               # [23] = 0x8
+        "    msr cpsr_f, #0x00000000",         # C=0
+        "    ldr r0, =0x80000000",
+        "    sbcs r2, r0, #0",                 # 0x80000000 - 0 - 1 = 0x7FFFFFFF: C=1, V=1 (0x3)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [24] = 0x7FFFFFFF
+        "    str r3, [r12], #4",               # [25] = 0x3
+        "    msr cpsr_f, #0x00000000",         # C=0
+        "    mov r0, #1",
+        "    ldr r1, =0x80000000",
+        "    rscs r2, r0, r1",                 # r1 - r0 - 1 = 0x7FFFFFFE: C=1, V=1 (0x3)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [26] = 0x7FFFFFFE
+        "    str r3, [r12], #4",               # [27] = 0x3
+
+        # --- Barrel Shifter: Immediate Shifts (#0, #n, #32, RRX) ---
+        "    ldr r0, =0x80000005",
+        "    msr cpsr_f, #0x20000000",         # C=1
+        "    movs r2, r0, lsl #0",             # preserves C=1, N=1 -> 0xA
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [28] = 0x80000005
+        "    str r3, [r12], #4",               # [29] = 0xA
+        "    movs r2, r0, lsl #1",             # 0x0000000A, C=1 -> 0x2
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [30] = 0x0000000A
+        "    str r3, [r12], #4",               # [31] = 0x2
+        "    movs r2, r0, lsr #32",            # 0, C=bit31=1 -> Z=1, C=1 (0x6)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [32] = 0
+        "    str r3, [r12], #4",               # [33] = 0x6
+        "    movs r2, r0, asr #32",            # 0xFFFFFFFF, C=1 -> N=1, C=1 (0xA)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [34] = 0xFFFFFFFF
+        "    str r3, [r12], #4",               # [35] = 0xA
+        "    mov r1, #0x7F000000",
+        "    movs r2, r1, asr #32",            # 0, C=0 -> Z=1 (0x4)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [36] = 0
+        "    str r3, [r12], #4",               # [37] = 0x4
+        "    ldr r0, =0x12345678",
+        "    movs r2, r0, ror #4",             # 0x81234567, C=bit3=1 -> N=1, C=1 (0xA)
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [38] = 0x81234567
+        "    str r3, [r12], #4",               # [39] = 0xA
+        "    msr cpsr_f, #0x20000000",         # C=1
+        "    mov r0, #0x00000003",
+        "    movs r2, r0, rrx",                # (1<<31) | 1 = 0x80000001, C=bit0=1 -> 0xA
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [40] = 0x80000001
+        "    str r3, [r12], #4",               # [41] = 0xA
+        "    msr cpsr_f, #0x00000000",         # C=0
+        "    mov r0, #0x00000002",
+        "    movs r2, r0, rrx",                # 0x00000001, C=bit0=0 -> 0x0
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [42] = 1
+        "    str r3, [r12], #4",               # [43] = 0x0
+
+        # --- Barrel Shifter: Register Shifts (0, 32, >32, 0x100) ---
+        "    ldr r0, =0x80000001",
+        "    msr cpsr_f, #0x20000000",         # C=1
+        "    mov r1, #0",
+        "    movs r2, r0, lsl r1",             # s=0 -> res=r0, C preserved=1 -> 0xA
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [44] = 0x80000001
+        "    str r3, [r12], #4",               # [45] = 0xA
+        "    mov r1, #32",
+        "    movs r2, r0, lsl r1",             # s=32 -> res=0, C=bit0=1 -> 0x6
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [46] = 0
+        "    str r3, [r12], #4",               # [47] = 0x6
+        "    mov r1, #33",
+        "    movs r2, r0, lsl r1",             # s>32 -> res=0, C=0 -> 0x4
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [48] = 0
+        "    str r3, [r12], #4",               # [49] = 0x4
+        "    mov r1, #32",
+        "    movs r2, r0, lsr r1",             # s=32 -> res=0, C=bit31=1 -> 0x6
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [50] = 0
+        "    str r3, [r12], #4",               # [51] = 0x6
+        "    mov r1, #40",
+        "    movs r2, r0, lsr r1",             # s>32 -> res=0, C=0 -> 0x4
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [52] = 0
+        "    str r3, [r12], #4",               # [53] = 0x4
+        "    mov r1, #35",
+        "    movs r2, r0, asr r1",             # s>=32 neg -> 0xFFFFFFFF, C=1 -> 0xA
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [54] = 0xFFFFFFFF
+        "    str r3, [r12], #4",               # [55] = 0xA
+        "    mov r1, #32",
+        "    movs r2, r0, ror r1",             # s=32 -> res=r0, C=bit31=1 -> 0xA
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [56] = 0x80000001
+        "    str r3, [r12], #4",               # [57] = 0xA
+        "    msr cpsr_f, #0x00000000",         # C=0
+        "    mov r1, #0x100",                  # low 8 bits == 0!
+        "    movs r2, r0, lsl r1",             # s&0xFF==0 -> res=r0, C preserved=0 -> 0x8
+        "    mrs r3, cpsr",
+        "    str r2, [r12], #4",               # [58] = 0x80000001
+        "    str r3, [r12], #4",               # [59] = 0x8
+
+        # --- Condition Codes (all 14 active conditions) ---
+        "    mov r4, #0",
+        "    msr cpsr_f, #0x40000000",         # Z=1
+        "    orreq r4, r4, #0x01",
+        "    orrne r4, r4, #0x02",
+        "    msr cpsr_f, #0x20000000",         # C=1, Z=0
+        "    orrhi r4, r4, #0x04",
+        "    orrls r4, r4, #0x08",
+        "    msr cpsr_f, #0x90000000",         # N=1, V=1 -> GE true, GT true, LT false
+        "    orrge r4, r4, #0x10",
+        "    orrgt r4, r4, #0x20",
+        "    orrlt r4, r4, #0x40",
+        "    msr cpsr_f, #0x80000000",         # N=1, V=0 -> LT true, LE true
+        "    orrlt r4, r4, #0x80",
+        "    orrle r4, r4, #0x100",
+        "    str r4, [r12], #4",               # [60] = 0x01B5
+
+        # --- MUL / MLA / UMULL / UMLAL / SMULL / SMLAL (64-bit overflow-free!) ---
+        "    ldr r0, =123456",
+        "    ldr r1, =7890",
+        "    muls r2, r0, r1",                 # 974067840 = 0x3A0F4C80
+        "    str r2, [r12], #4",               # [61] = 0x3A0F4C80
+        "    mov r3, #42",
+        "    mla r2, r0, r1, r3",
+        "    str r2, [r12], #4",               # [62] = 0x3A0F4CAA
+
+        # UMULL: 0xFFFFFFFF * 0xFFFFFFFF = 0xFFFFFFFE_00000001
+        "    ldr r0, =0xFFFFFFFF",
+        "    ldr r1, =0xFFFFFFFF",
+        "    umulls r2, r3, r0, r1",
+        "    mrs r4, cpsr",
+        "    str r2, [r12], #4",               # [63] lo = 0x00000001
+        "    str r3, [r12], #4",               # [64] hi = 0xFFFFFFFE
+        "    str r4, [r12], #4",               # [65] N=1, Z=0
+
+        # UMLAL: (0x00000001_FFFFFFFF) + (0x10000000 * 0x20) = 0x00000004_FFFFFFFF
+        "    ldr r2, =0xFFFFFFFF",
+        "    mov r3, #1",
+        "    ldr r0, =0x10000000",
+        "    mov r1, #0x20",
+        "    umlal r2, r3, r0, r1",            # prod = 0x2_00000000 -> 0x3_FFFFFFFF
+        "    str r2, [r12], #4",               # [66] lo = 0xFFFFFFFF
+        "    str r3, [r12], #4",               # [67] hi = 0x00000003
+        # Carry across lo->hi boundary: (0x00000005_FFFFFFF0) + (0x10 * 0x2) = 0x00000006_00000010
+        "    ldr r2, =0xFFFFFFF0",
+        "    mov r3, #5",
+        "    mov r0, #0x10",
+        "    mov r1, #2",
+        "    umlal r2, r3, r0, r1",
+        "    str r2, [r12], #4",               # [68] lo = 0x00000010
+        "    str r3, [r12], #4",               # [69] hi = 0x00000006
+
+        # SMULL: (-0x80000000) * (-0x80000000) = +0x40000000_00000000
+        "    ldr r0, =0x80000000",
+        "    ldr r1, =0x80000000",
+        "    smulls r2, r3, r0, r1",
+        "    mrs r4, cpsr",
+        "    str r2, [r12], #4",               # [70] lo = 0x00000000
+        "    str r3, [r12], #4",               # [71] hi = 0x40000000
+        "    str r4, [r12], #4",               # [72] N=0, Z=0
+
+        # SMULL: (-2) * 3 = -6 = 0xFFFFFFFF_FFFFFFFA
+        "    mvn r0, #1",                      # -2
+        "    mov r1, #3",
+        "    smulls r2, r3, r0, r1",
+        "    mrs r4, cpsr",
+        "    str r2, [r12], #4",               # [73] lo = 0xFFFFFFFA
+        "    str r3, [r12], #4",               # [74] hi = 0xFFFFFFFF
+        "    str r4, [r12], #4",               # [75] N=1, Z=0
+
+        # SMLAL: (-6) + (+10) = +4 = 0x00000000_00000004 (carries lo->hi!)
+        "    mov r0, #2",
+        "    mov r1, #5",
+        "    smlals r2, r3, r0, r1",
+        "    mrs r4, cpsr",
+        "    str r2, [r12], #4",               # [76] lo = 0x00000004
+        "    str r3, [r12], #4",               # [77] hi = 0x00000000
+        "    str r4, [r12], #4",               # [78] N=0, Z=0
+
+        # SMULLS zero check: 0 * -1 = 0 -> Z=1, N=0
+        "    mov r0, #0",
+        "    mvn r1, #0",
+        "    smulls r2, r3, r0, r1",
+        "    mrs r4, cpsr",
+        "    str r4, [r12], #4",               # [79] Z=1, N=0
+
+        # Done sentinel
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_a:",
+        "    b halt_a",
+        "    .pool",
+    ], "\n")
+
+    alloc rom_a := asm.assemble_gba_rom(src_a, {title: "ARM ALU A"})
+    check_true("arm_alu_a finished", run_rom_steps(rom_a, 2000))
+    check_hex("AND", out_w(0), 0x00F00505)
+    check_hex("EOR", out_w(1), 0xFF00AAAA)
+    check_hex("ORR", out_w(2), 0xFFF0AFAF)
+    check_hex("BIC", out_w(3), 0xF000A0A0)
+    check_hex("MOV rot imm", out_w(4), 0xFF000000)
+    check_hex("MVN rot imm", out_w(5), 0xFFFFFC03)
+    check_hex("MOVS rot!=0 carry-out", (out_w(6) >> 28) & 0xF, 0xA)
+    check_hex("MOVS rot==0 preserves C", (out_w(7) >> 28) & 0xF, 0x2)
+    check_hex("SUBS result", out_w(8), 0xFFFFFFF1)
+    check_hex("SUBS flags", (out_w(9) >> 28) & 0xF, 0x8)
+    check_hex("RSBS result", out_w(10), 15)
+    check_hex("RSBS flags", (out_w(11) >> 28) & 0xF, 0x2)
+    check_hex("TST flags", (out_w(12) >> 28) & 0xF, 0x6)
+    check_hex("TEQ flags", (out_w(13) >> 28) & 0xF, 0x6)
+    check_hex("CMN overflow flags", (out_w(14) >> 28) & 0xF, 0x9)
+    check_hex("CMP overflow flags", (out_w(15) >> 28) & 0xF, 0x3)
+    check_hex("ADDS overflow res", out_w(16), 0x80000000)
+    check_hex("ADDS overflow flags", (out_w(17) >> 28) & 0xF, 0x9)
+    check_hex("ADCS carry wrap res", out_w(18), 0)
+    check_hex("ADCS carry wrap flags", (out_w(19) >> 28) & 0xF, 0x6)
+    check_hex("ADCS C+V res", out_w(20), 1)
+    check_hex("ADCS C+V flags", (out_w(21) >> 28) & 0xF, 0x3)
+    check_hex("SBCS borrow res", out_w(22), 0xFFFFFFFF)
+    check_hex("SBCS borrow flags", (out_w(23) >> 28) & 0xF, 0x8)
+    check_hex("SBCS V res", out_w(24), 0x7FFFFFFF)
+    check_hex("SBCS V flags", (out_w(25) >> 28) & 0xF, 0x3)
+    check_hex("RSCS V res", out_w(26), 0x7FFFFFFE)
+    check_hex("RSCS V flags", (out_w(27) >> 28) & 0xF, 0x3)
+
+    check_hex("LSL #0 res", out_w(28), 0x80000005)
+    check_hex("LSL #0 flags", (out_w(29) >> 28) & 0xF, 0xA)
+    check_hex("LSL #1 res", out_w(30), 0x0000000A)
+    check_hex("LSL #1 flags", (out_w(31) >> 28) & 0xF, 0x2)
+    check_hex("LSR #32 res", out_w(32), 0)
+    check_hex("LSR #32 flags", (out_w(33) >> 28) & 0xF, 0x6)
+    check_hex("ASR #32 neg res", out_w(34), 0xFFFFFFFF)
+    check_hex("ASR #32 neg flags", (out_w(35) >> 28) & 0xF, 0xA)
+    check_hex("ASR #32 pos res", out_w(36), 0)
+    check_hex("ASR #32 pos flags", (out_w(37) >> 28) & 0xF, 0x4)
+    check_hex("ROR #4 res", out_w(38), 0x81234567)
+    check_hex("ROR #4 flags", (out_w(39) >> 28) & 0xF, 0xA)
+    check_hex("RRX C=1 res", out_w(40), 0x80000001)
+    check_hex("RRX C=1 flags", (out_w(41) >> 28) & 0xF, 0xA)
+    check_hex("RRX C=0 res", out_w(42), 1)
+    check_hex("RRX C=0 flags", (out_w(43) >> 28) & 0xF, 0x0)
+
+    check_hex("reg LSL 0 res", out_w(44), 0x80000001)
+    check_hex("reg LSL 0 flags", (out_w(45) >> 28) & 0xF, 0xA)
+    check_hex("reg LSL 32 res", out_w(46), 0)
+    check_hex("reg LSL 32 flags", (out_w(47) >> 28) & 0xF, 0x6)
+    check_hex("reg LSL 33 res", out_w(48), 0)
+    check_hex("reg LSL 33 flags", (out_w(49) >> 28) & 0xF, 0x4)
+    check_hex("reg LSR 32 res", out_w(50), 0)
+    check_hex("reg LSR 32 flags", (out_w(51) >> 28) & 0xF, 0x6)
+    check_hex("reg LSR 40 res", out_w(52), 0)
+    check_hex("reg LSR 40 flags", (out_w(53) >> 28) & 0xF, 0x4)
+    check_hex("reg ASR 35 res", out_w(54), 0xFFFFFFFF)
+    check_hex("reg ASR 35 flags", (out_w(55) >> 28) & 0xF, 0xA)
+    check_hex("reg ROR 32 res", out_w(56), 0x80000001)
+    check_hex("reg ROR 32 flags", (out_w(57) >> 28) & 0xF, 0xA)
+    check_hex("reg LSL 0x100 res", out_w(58), 0x80000001)
+    check_hex("reg LSL 0x100 flags", (out_w(59) >> 28) & 0xF, 0x8)
+
+    check_hex("ARM condition codes mask", out_w(60), 0x01B5)
+    check_hex("MUL", out_w(61), 0x3A0F1880)
+    check_hex("MLA", out_w(62), 0x3A0F18AA)
+    check_hex("UMULL lo", out_w(63), 0x00000001)
+    check_hex("UMULL hi", out_w(64), 0xFFFFFFFE)
+    check_hex("UMULLS N/Z", (out_w(65) >> 30) & 3, 2)
+    check_hex("UMLAL lo", out_w(66), 0xFFFFFFFF)
+    check_hex("UMLAL hi", out_w(67), 0x00000003)
+    check_hex("UMLAL carry lo", out_w(68), 0x00000010)
+    check_hex("UMLAL carry hi", out_w(69), 0x00000006)
+    check_hex("SMULL min*min lo", out_w(70), 0x00000000)
+    check_hex("SMULL min*min hi", out_w(71), 0x40000000)
+    check_hex("SMULLS pos N/Z", (out_w(72) >> 30) & 3, 0)
+    check_hex("SMULL neg lo", out_w(73), 0xFFFFFFFA)
+    check_hex("SMULL neg hi", out_w(74), 0xFFFFFFFF)
+    check_hex("SMULLS neg N/Z", (out_w(75) >> 30) & 3, 2)
+    check_hex("SMLAL carry lo", out_w(76), 0x00000004)
+    check_hex("SMLAL carry hi", out_w(77), 0x00000000)
+    check_hex("SMLALS pos N/Z", (out_w(78) >> 30) & 3, 0)
+    check_hex("SMULLS zero N/Z", (out_w(79) >> 30) & 3, 1)
+
+    # Part B: MRS / MSR, Mode Banking (System / FIQ / IRQ / SVC), and User Privilege Restriction
+    alloc src_b := list_join([
+        ".arm",
+        ".equ OUT, 0x03000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r1, =OUT",
+
+        # Populate System mode r8..r14
+        "    ldr r8,  =0x11110008",
+        "    ldr r9,  =0x11110009",
+        "    ldr r10, =0x1111000A",
+        "    ldr r11, =0x1111000B",
+        "    ldr r12, =0x1111000C",
+        "    ldr r13, =0x03007E00",
+        "    ldr r14, =0x1111000E",
+
+        # Switch to FIQ (0x11): set FIQ-banked r8..r14 & SPSR_fiq
+        "    msr cpsr_c, #0xD1",
+        "    ldr r8,  =0x22220008",
+        "    ldr r9,  =0x22220009",
+        "    ldr r10, =0x2222000A",
+        "    ldr r11, =0x2222000B",
+        "    ldr r12, =0x2222000C",
+        "    ldr r13, =0x2222000D",
+        "    ldr r14, =0x2222000E",
+        "    ldr r0,  =0xA000001F",
+        "    msr spsr_fc, r0",
+
+        # Switch to IRQ (0x12): set IRQ-banked r13, r14, SPSR_irq
+        "    msr cpsr_c, #0xD2",
+        "    str r8,  [r1], #4",               # [0] = System r8 (0x11110008)
+        "    ldr r13, =0x3333000D",
+        "    ldr r14, =0x3333000E",
+        "    ldr r0,  =0x5000001F",
+        "    msr spsr_fc, r0",
+
+        # Switch to SVC (0x13): set SVC-banked r13, r14, SPSR_svc
+        "    msr cpsr_c, #0xD3",
+        "    ldr r13, =0x4444000D",
+        "    ldr r14, =0x4444000E",
+        "    ldr r0,  =0xC0000010",
+        "    msr spsr_fc, r0",
+
+        # Return to System (0x1F) and verify all System r8..r14 intact
+        "    msr cpsr_c, #0x1F",
+        "    str r8,  [r1], #4",               # [1] = 0x11110008
+        "    str r12, [r1], #4",               # [2] = 0x1111000C
+        "    str r13, [r1], #4",               # [3] = 0x03007E00
+        "    str r14, [r1], #4",               # [4] = 0x1111000E
+
+        # Re-enter FIQ and verify FIQ r8, r12, r13, r14, SPSR_fiq
+        "    msr cpsr_c, #0xD1",
+        "    str r8,  [r1], #4",               # [5] = 0x22220008
+        "    str r12, [r1], #4",               # [6] = 0x2222000C
+        "    str r13, [r1], #4",               # [7] = 0x2222000D
+        "    str r14, [r1], #4",               # [8] = 0x2222000E
+        "    mrs r0, spsr",
+        "    str r0,  [r1], #4",               # [9] = 0xA000001F
+
+        # Re-enter IRQ and verify IRQ r13, r14, SPSR_irq
+        "    msr cpsr_c, #0xD2",
+        "    str r13, [r1], #4",               # [10] = 0x3333000D
+        "    str r14, [r1], #4",               # [11] = 0x3333000E
+        "    mrs r0, spsr",
+        "    str r0,  [r1], #4",               # [12] = 0x5000001F
+
+        # Re-enter SVC and verify SVC r13, r14, SPSR_svc
+        "    msr cpsr_c, #0xD3",
+        "    str r13, [r1], #4",               # [13] = 0x4444000D
+        "    str r14, [r1], #4",               # [14] = 0x4444000E
+        "    mrs r0, spsr",
+        "    str r0,  [r1], #4",               # [15] = 0xC0000010
+
+        # Switch to User mode (0x10) with I=0, F=0, flags=0
+        "    msr cpsr_fc, #0x00000010",
+        "    mrs r0, cpsr",
+        "    str r0,  [r1], #4",               # [16] = 0x00000010
+
+        # In User mode, MSR cpsr_c must be IGNORED, while MSR cpsr_f MUST succeed!
+        "    msr cpsr_c, #0xDF",               # try to become System + disable I/F
+        "    mrs r0, cpsr",
+        "    str r0,  [r1], #4",               # [17] still 0x00000010!
+        "    ldr r2, =0xB00000DF",
+        "    msr cpsr_fc, r2",                 # flags -> 0xB, ctrl ignored!
+        "    mrs r0, cpsr",
+        "    str r0,  [r1], #4",               # [18] = 0xB0000010!
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r2, =DONE_ADDR",
+        "    str r0, [r2]",
+        "halt_b:",
+        "    b halt_b",
+        "    .pool",
+    ], "\n")
+
+    alloc rom_b := asm.assemble_gba_rom(src_b, {title: "ARM MODES"})
+    check_true("arm_alu_b finished", run_rom_steps(rom_b, 2000))
+    check_hex("IRQ sees System r8", out_w(0), 0x11110008)
+    check_hex("System r8 preserved", out_w(1), 0x11110008)
+    check_hex("System r12 preserved", out_w(2), 0x1111000C)
+    check_hex("System r13 preserved", out_w(3), 0x03007E00)
+    check_hex("System r14 preserved", out_w(4), 0x1111000E)
+    check_hex("FIQ r8 banked", out_w(5), 0x22220008)
+    check_hex("FIQ r12 banked", out_w(6), 0x2222000C)
+    check_hex("FIQ r13 banked", out_w(7), 0x2222000D)
+    check_hex("FIQ r14 banked", out_w(8), 0x2222000E)
+    check_hex("FIQ SPSR banked", out_w(9), 0xA000001F)
+    check_hex("IRQ r13 banked", out_w(10), 0x3333000D)
+    check_hex("IRQ r14 banked", out_w(11), 0x3333000E)
+    check_hex("IRQ SPSR banked", out_w(12), 0x5000001F)
+    check_hex("SVC r13 banked", out_w(13), 0x4444000D)
+    check_hex("SVC r14 banked", out_w(14), 0x4444000E)
+    check_hex("SVC SPSR banked", out_w(15), 0xC0000010)
+    check_hex("User mode entered", out_w(16), 0x00000010)
+    check_hex("User MSR cpsr_c ignored", out_w(17), 0x00000010)
+    check_hex("User MSR cpsr_fc updates flags only", out_w(18), 0xB0000010)
+    return none
+}
+
+# === 2. ARM Memory, Unaligned Loads, SWP, LDM/STM, Interworking & Undef ======
+
+proc test_arm_mem() {
+    alloc src := list_join([
+        ".arm",
+        ".equ OUT, 0x03000000",
+        ".equ SCRATCH, 0x03001000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r12, =OUT",
+        "    ldr r4, =SCRATCH",
+
+        # --- LDR / STR / LDRB / STRB: pre, post, writeback, shifted reg ---
+        "    ldr r0, =0x11223344",
+        "    str r0, [r4, #0]",
+        "    ldr r1, =0x55667788",
+        "    str r1, [r4, #4]!",               # r4 -> SCRATCH+4
+        "    str r4, [r12], #4",               # [0] = SCRATCH+4
+        "    ldr r2, [r4], #-4",               # loads 0x55667788, r4 -> SCRATCH
+        "    str r2, [r12], #4",               # [1] = 0x55667788
+        "    str r4, [r12], #4",               # [2] = SCRATCH
+
+        # Shifted register offset: [r4, r3, lsl #2] with r3=1 -> SCRATCH+4
+        "    mov r3, #1",
+        "    ldr r2, [r4, r3, lsl #2]",
+        "    str r2, [r12], #4",               # [3] = 0x55667788
+
+        # Unaligned LDR rotation (SCRATCH+0 holds 0x11223344)
+        "    ldr r2, [r4, #0]",
+        "    str r2, [r12], #4",               # [4] = 0x11223344
+        "    ldr r2, [r4, #1]",
+        "    str r2, [r12], #4",               # [5] = 0x44112233
+        "    ldr r2, [r4, #2]",
+        "    str r2, [r12], #4",               # [6] = 0x33441122
+        "    ldr r2, [r4, #3]",
+        "    str r2, [r12], #4",               # [7] = 0x22334411
+
+        # STRB / LDRB / LDRSB
+        "    mov r0, #0xFE",
+        "    strb r0, [r4, #16]",
+        "    mov r0, #0x7E",
+        "    strb r0, [r4, #17]",
+        "    ldrb r2, [r4, #16]",
+        "    str r2, [r12], #4",               # [8] = 0x000000FE
+        "    ldrsb r2, [r4, #16]",
+        "    str r2, [r12], #4",               # [9] = 0xFFFFFFFE
+        "    ldrsb r2, [r4, #17]",
+        "    str r2, [r12], #4",               # [10] = 0x0000007E
+
+        # STRH / LDRH (aligned + odd-addr rotation!) / LDRSH (aligned + odd-addr signed byte!)
+        "    ldr r0, =0xAABB",
+        "    strh r0, [r4, #20]",
+        "    ldrh r2, [r4, #20]",
+        "    str r2, [r12], #4",               # [11] = 0x0000AABB
+        "    ldrh r2, [r4, #21]",              # odd address: ROR 8 -> 0xBB0000AA!
+        "    str r2, [r12], #4",               # [12] = 0xBB0000AA
+        "    ldr r0, =0x857F",                 # [24]=0x7F, [25]=0x85
+        "    strh r0, [r4, #24]",
+        "    ldrsh r2, [r4, #24]",             # aligned signed halfword: 0xFFFF857F
+        "    str r2, [r12], #4",               # [13] = 0xFFFF857F
+        "    ldrsh r2, [r4, #25]",             # odd address: signed byte [25] = 0xFFFFFF85!
+        "    str r2, [r12], #4",               # [14] = 0xFFFFFF85
+        "    ldr r0, =0x7F85",                 # [26]=0x85, [27]=0x7F
+        "    strh r0, [r4, #26]",
+        "    ldrsh r2, [r4, #27]",             # odd address: signed byte [27] = 0x0000007F!
+        "    str r2, [r12], #4",               # [15] = 0x0000007F
+
+        # Halfword post-index & pre-index writeback
+        "    add r5, r4, #32",
+        "    ldr r0, =0x1357",
+        "    strh r0, [r5, #2]!",              # writes SCRATCH+34, r5 = SCRATCH+34
+        "    ldrh r2, [r5], #-2",              # reads 0x1357, r5 = SCRATCH+32
+        "    str r2, [r12], #4",               # [16] = 0x1357
+        "    str r5, [r12], #4",               # [17] = SCRATCH+32
+
+        # --- SWP / SWPB ---
+        "    add r5, r4, #48",
+        "    ldr r0, =0xCAFEBABE",
+        "    str r0, [r5]",
+        "    ldr r1, =0xDEADBEEF",
+        "    swp r2, r1, [r5]",
+        "    str r2, [r12], #4",               # [18] old = 0xCAFEBABE
+        "    ldr r3, [r5]",
+        "    str r3, [r12], #4",               # [19] new = 0xDEADBEEF
+        "    add r6, r5, #1",                  # unaligned SWP rotates old value!
+        "    ldr r1, =0x11223344",
+        "    swp r2, r1, [r6]",
+        "    str r2, [r12], #4",               # [20] = ROR8(0xDEADBEEF) = 0xEFDEADBE
+        "    ldr r3, [r5]",
+        "    str r3, [r12], #4",               # [21] = 0x11223344
+        "    mov r1, #0x99",
+        "    swpb r2, r1, [r6]",               # swaps byte at +1 (0x33 -> 0x99)
+        "    str r2, [r12], #4",               # [22] = 0x33
+        "    ldr r3, [r5]",
+        "    str r3, [r12], #4",               # [23] = 0x11229944
+
+        # --- LDM / STM (IA / IB / DA / DB + writeback) ---
+        "    add r5, r4, #0x100",
+        "    mov r0, #0x10",
+        "    mov r1, #0x20",
+        "    mov r2, #0x30",
+        "    stmia r5!, {r0-r2}",              # stores at +0x100, +0x104, +0x108; r5=+0x10C
+        "    str r5, [r12], #4",               # [24] = SCRATCH+0x10C
+        "    ldmdb r5!, {r6-r8}",              # loads +0x100..+0x108; r5=+0x100
+        "    str r6, [r12], #4",               # [25] = 0x10
+        "    str r7, [r12], #4",               # [26] = 0x20
+        "    str r8, [r12], #4",               # [27] = 0x30
+        "    str r5, [r12], #4",               # [28] = SCRATCH+0x100
+        "    stmib r5!, {r0, r2}",             # stores at +0x104, +0x108; r5=+0x108
+        "    str r5, [r12], #4",               # [29] = SCRATCH+0x108
+        "    ldmda r5!, {r6, r7}",             # loads +0x104, +0x108; r5=+0x100
+        "    str r6, [r12], #4",               # [30] = 0x10
+        "    str r7, [r12], #4",               # [31] = 0x30
+        "    str r5, [r12], #4",               # [32] = SCRATCH+0x100
+
+        # --- LDM/STM '^' user bank transfer from FIQ mode ---
+        "    ldr r8, =0xAAAA0008",
+        "    ldr r9, =0xAAAA0009",
+        "    add r5, r4, #0x140",
+        "    msr cpsr_c, #0xD1",               # enter FIQ mode
+        "    ldr r8, =0xBBBB0008",
+        "    ldr r9, =0xBBBB0009",
+        "    stmia r5, {r8, r9}^",             # must store USER r8/r9, NOT FIQ!
+        "    ldr r0, =0xCCCC0008",
+        "    ldr r1, =0xCCCC0009",
+        "    add r6, r4, #0x150",
+        "    stmia r6, {r0, r1}",
+        "    ldmia r6, {r8, r9}^",             # must load USER r8/r9, leaving FIQ intact!
+        "    str r8, [r4, #0x160]",            # save FIQ r8 via unbanked r4 (r12 is FIQ-banked!)
+        "    str r9, [r4, #0x164]",            # save FIQ r9 via unbanked r4
+        "    msr cpsr_c, #0x1F",               # back to System mode
+        "    ldr r0, [r4, #0x160]",
+        "    ldr r1, [r4, #0x164]",
+        "    str r0, [r12], #4",               # [33] FIQ r8 still 0xBBBB0008
+        "    str r1, [r12], #4",               # [34] FIQ r9 still 0xBBBB0009
+        "    ldr r0, [r5, #0]",
+        "    ldr r1, [r5, #4]",
+        "    str r0, [r12], #4",               # [35] stored user r8 = 0xAAAA0008
+        "    str r1, [r12], #4",               # [36] stored user r9 = 0xAAAA0009
+        "    str r8, [r12], #4",               # [37] loaded user r8 = 0xCCCC0008
+        "    str r9, [r12], #4",               # [38] loaded user r9 = 0xCCCC0009
+
+        # --- LDM {... , pc}^ CPSR restore from SPSR ---
+        "    msr cpsr_c, #0xD3",               # enter SVC mode
+        "    ldr sp, =0x03007FC0",
+        "    ldr r0, =0x6000001F",             # Z=1, C=1, System mode (0x1F)
+        "    msr spsr_fc, r0",
+        "    ldr r0, =0x778899AA",
+        "    ldr r1, =after_ldm_s",
+        "    stmfd sp!, {r0, r1}",
+        "    ldmfd sp!, {r6, pc}^",            # restores r6, jumps to after_ldm_s, restores CPSR!
+        "after_ldm_s:",
+        "    mrs r0, cpsr",
+        "    str r6, [r12], #4",               # [39] = 0x778899AA
+        "    str r0, [r12], #4",               # [40] = 0x6000001F
+
+        # --- B / BL / BX ARM <-> THUMB Interworking ---
+        "    mov r0, #10",
+        "    bl arm_helper",                   # adds 7 -> 17
+        "    str r0, [r12], #4",               # [41] = 17
+        "    ldr r1, =thumb_helper + 1",
+        "    mov lr, pc",
+        "    bx r1",                           # enters THUMB, adds 25 -> 42, BX lr back to ARM!
+        "    str r0, [r12], #4",               # [42] = 42
+        "    mrs r1, cpsr",
+        "    str r1, [r12], #4",               # [43] T bit (0x20) == 0
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_m:",
+        "    b halt_m",
+        "arm_helper:",
+        "    add r0, r0, #7",
+        "    bx lr",
+        "    .pool",
+        ".align 2",
+        ".thumb",
+        "thumb_helper:",
+        "    add r0, #25",
+        "    bx lr",
+    ], "\n")
+
+    alloc rom := asm.assemble_gba_rom(src, {title: "ARM MEM"})
+    check_true("arm_mem finished", run_rom_steps(rom, 2000))
+    check_hex("STR pre-wb addr", out_w(0), 0x03001004)
+    check_hex("LDR post-idx val", out_w(1), 0x55667788)
+    check_hex("LDR post-idx addr", out_w(2), 0x03001000)
+    check_hex("LDR shifted reg", out_w(3), 0x55667788)
+    check_hex("LDR +0 aligned", out_w(4), 0x11223344)
+    check_hex("LDR +1 rotated", out_w(5), 0x44112233)
+    check_hex("LDR +2 rotated", out_w(6), 0x33441122)
+    check_hex("LDR +3 rotated", out_w(7), 0x22334411)
+    check_hex("LDRB unsigned", out_w(8), 0x000000FE)
+    check_hex("LDRSB negative", out_w(9), 0xFFFFFFFE)
+    check_hex("LDRSB positive", out_w(10), 0x0000007E)
+    check_hex("LDRH aligned", out_w(11), 0x0000AABB)
+    check_hex("LDRH odd rotated", out_w(12), 0xBB0000AA)
+    check_hex("LDRSH aligned neg", out_w(13), 0xFFFF857F)
+    check_hex("LDRSH odd signed neg byte", out_w(14), 0xFFFFFF85)
+    check_hex("LDRSH odd signed pos byte", out_w(15), 0x0000007F)
+    check_hex("STRH/LDRH wb val", out_w(16), 0x00001357)
+    check_hex("STRH/LDRH wb addr", out_w(17), 0x03001020)
+    check_hex("SWP old", out_w(18), 0xCAFEBABE)
+    check_hex("SWP new", out_w(19), 0xDEADBEEF)
+    check_hex("SWP unaligned old rot", out_w(20), 0xEFDEADBE)
+    check_hex("SWP unaligned new", out_w(21), 0x11223344)
+    check_hex("SWPB old byte", out_w(22), 0x33)
+    check_hex("SWPB word preserved", out_w(23), 0x11229944)
+    check_hex("STMIA! addr", out_w(24), 0x0300110C)
+    check_hex("LDMDB! r6", out_w(25), 0x10)
+    check_hex("LDMDB! r7", out_w(26), 0x20)
+    check_hex("LDMDB! r8", out_w(27), 0x30)
+    check_hex("LDMDB! addr", out_w(28), 0x03001100)
+    check_hex("STMIB! addr", out_w(29), 0x03001108)
+    check_hex("LDMDA! r6", out_w(30), 0x10)
+    check_hex("LDMDA! r7", out_w(31), 0x30)
+    check_hex("LDMDA! addr", out_w(32), 0x03001100)
+    check_hex("LDM^ keeps FIQ r8", out_w(33), 0xBBBB0008)
+    check_hex("LDM^ keeps FIQ r9", out_w(34), 0xBBBB0009)
+    check_hex("STM^ wrote user r8", out_w(35), 0xAAAA0008)
+    check_hex("STM^ wrote user r9", out_w(36), 0xAAAA0009)
+    check_hex("LDM^ loaded user r8", out_w(37), 0xCCCC0008)
+    check_hex("LDM^ loaded user r9", out_w(38), 0xCCCC0009)
+    check_hex("LDM pc^ reg", out_w(39), 0x778899AA)
+    check_hex("LDM pc^ CPSR restored", out_w(40), 0x6000001F)
+    check_eq("ARM BL helper", out_w(41), 17)
+    check_eq("ARM->THUMB->ARM BX", out_w(42), 42)
+    check_eq("ARM T-bit cleared after BX", out_w(43) & 0x20, 0)
+
+    # Part B: ARM Undefined instruction vector (0x00000004, UND mode 0x1B)
+    alloc src_u := list_join([
+        ".arm",
+        ".equ OUT, 0x03000000",
+        "entry:",
+        "    msr cpsr_f, #0xA0000000",         # N=1, C=1 in System mode (0x1F)
+        "undef_here:",
+        "    .word 0xE7F000F0",                # ARMv4T Undefined instruction
+        "after_undef:",
+        "    mov r0, #0x42",
+        "    ldr r1, =OUT",
+        "    str r0, [r1]",
+        "    b after_undef",
+        "    .pool",
+    ], "\n")
+    alloc rom_u := asm.assemble_gba_rom(src_u, {title: "ARM UNDEF"})
+    gba.load_rom(rom_u)
+    # 0x08000000: B entry -> 0x080000C0
+    gba.step_instruction()
+    # 0x080000C0: msr cpsr_f, #0xA0000000
+    gba.step_instruction()
+    alloc undef_pc := gba.get_pc()
+    alloc pre_cpsr := gba.get_cpsr()
+    check_hex("undef PC at 0x080000C4", undef_pc, 0x080000C4)
+    # Execute Undefined instruction!
+    gba.step_instruction()
+    check_hex("undef vectors to 0x00000004", gba.get_pc(), 0x00000004)
+    check_hex("undef enters UND mode 0x1B", gba.get_cpsr() & 0x1F, 0x1B)
+    check_eq("undef disables IRQ", (gba.get_cpsr() & 0x80) != 0, true)
+    check_eq("undef forces ARM state", gba.get_thumb(), false)
+    check_hex("undef LR_und = pc+4", gba.get_regs()[14], undef_pc + 4)
+    check_hex("undef SPSR_und saved", gba.get_spsr(), pre_cpsr)
+    # Execute HLE BIOS Undef stub at 0x00000004 (MOVS pc, lr)
+    gba.step_instruction()
+    check_hex("undef returns to pc+4", gba.get_pc(), undef_pc + 4)
+    check_hex("undef restores CPSR", gba.get_cpsr(), pre_cpsr)
+    # Step 3 instructions to write 0x42 to OUT
+    gba.step_instruction()
+    gba.step_instruction()
+    gba.step_instruction()
+    check_hex("post-undef instruction ran", gba.peek32(OUT_BASE), 0x42)
+    return none
+}
+
+# === 3. ARM7TDMI THUMB Execution (All 19 Instruction Formats) ================
+
+proc test_thumb() {
+    alloc src := list_join([
+        ".arm",
+        ".equ OUT, 0x03000000",
+        ".equ SCRATCH, 0x03001000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr sp, =0x03007E00",
+        "    ldr r0, =thumb_main + 1",
+        "    bx r0",
+        "    .pool",
+
+        ".align 2",
+        ".thumb",
+        "thumb_main:",
+        "    ldr r7, =OUT",                    # Format 6: PC-relative LDR (pool)
+
+        # --- Format 1: LSL / LSR / ASR imm5 (incl. #32) ---
+        "    mov r0, #1",                      # Format 3: MOV imm8
+        "    lsl r1, r0, #31",                 # 0x80000000
+        "    str r1, [r7, #0]",                # [0] = 0x80000000 (Format 9)
+        "    lsr r2, r1, #4",                  # 0x08000000
+        "    str r2, [r7, #4]",                # [1] = 0x08000000
+        "    asr r3, r1, #4",                  # 0xF8000000
+        "    str r3, [r7, #8]",                # [2] = 0xF8000000
+        "    lsr r2, r1, #32",                 # 0, C=1
+        "    mov r4, #0",
+        "    adc r4, r4",                      # captures C=1 -> 1
+        "    str r2, [r7, #12]",               # [3] = 0
+        "    str r4, [r7, #16]",               # [4] = 1 (LSR #32 C=1)
+        "    asr r2, r1, #32",                 # 0xFFFFFFFF, C=1
+        "    str r2, [r7, #20]",               # [5] = 0xFFFFFFFF
+
+        # --- Format 2 & 3: ADD/SUB reg & imm3, MOV/CMP/ADD/SUB imm8 ---
+        "    mov r0, #200",
+        "    add r1, r0, #5",                  # Format 2 imm3: 205
+        "    sub r2, r1, #7",                  # Format 2 imm3: 198
+        "    add r3, r1, r2",                  # Format 2 reg: 403
+        "    sub r4, r1, r2",                  # Format 2 reg: 7
+        "    add r0, #55",                     # Format 3 imm8: 255
+        "    sub r0, #100",                    # Format 3 imm8: 155
+        "    str r3, [r7, #24]",               # [6] = 403
+        "    str r4, [r7, #28]",               # [7] = 7
+        "    str r0, [r7, #32]",               # [8] = 155
+
+        # --- Format 4: ALL 16 THUMB ALU Operations ---
+        "    ldr r0, =0xF0F00F0F",
+        "    ldr r1, =0x0FF0F00F",
+        "    movs r2, r0",
+        "    and r2, r1",                      # 0: AND -> 0x00F0000F
+        "    str r2, [r7, #36]",               # [9]
+        "    movs r2, r0",
+        "    eor r2, r1",                      # 1: EOR -> 0xFF00FF00
+        "    str r2, [r7, #40]",               # [10]
+        "    movs r2, r0",
+        "    orr r2, r1",                      # 12: ORR -> 0xFFF0FF0F
+        "    str r2, [r7, #44]",               # [11]
+        "    movs r2, r0",
+        "    bic r2, r1",                      # 14: BIC -> 0xF0000F00
+        "    str r2, [r7, #48]",               # [12]
+        "    mvn r2, r0",                      # 15: MVN -> 0x0F0FF0F0
+        "    str r2, [r7, #52]",               # [13]
+
+        # Format 4: LSL/LSR/ASR/ROR register shifts
+        "    ldr r0, =0x80000003",
+        "    mov r1, #4",
+        "    movs r2, r0",
+        "    lsl r2, r1",                      # 2: LSL reg -> 0x00000030
+        "    str r2, [r7, #56]",               # [14]
+        "    movs r2, r0",
+        "    lsr r2, r1",                      # 3: LSR reg -> 0x08000000
+        "    str r2, [r7, #60]",               # [15]
+        "    movs r2, r0",
+        "    asr r2, r1",                      # 4: ASR reg -> 0xF8000000
+        "    str r2, [r7, #64]",               # [16]
+        "    movs r2, r0",
+        "    ror r2, r1",                      # 7: ROR reg -> 0x38000000
+        "    str r2, [r7, #68]",               # [17]
+        # Format 4: ROR by 32 -> returns original & C=bit31
+        "    mov r1, #32",
+        "    movs r2, r0",
+        "    ror r2, r1",
+        "    mov r3, #0",
+        "    adc r3, r3",                      # C=1 -> 1
+        "    str r2, [r7, #72]",               # [18] = 0x80000003
+        "    str r3, [r7, #76]",               # [19] = 1
+
+        # Format 4: ADC, SBC, NEG, MUL, TST, CMP, CMN
+        "    ldr r0, =0xFFFFFFFF",
+        "    mov r1, #1",
+        "    add r0, r0, r1",                  # sets C=1, Z=1
+        "    mov r2, #10",
+        "    mov r3, #20",
+        "    adc r2, r3",                      # 5: ADC -> 10 + 20 + 1 = 31, C=0
+        "    str r2, [r7, #80]",               # [20] = 31
+        "    mov r2, #50",
+        "    mov r3, #10",
+        "    sbc r2, r3",                      # 6: SBC with C=0 -> 50 - 10 - 1 = 39, C=1
+        "    str r2, [r7, #84]",               # [21] = 39
+        "    mov r1, #42",
+        "    neg r2, r1",                      # 9: NEG -> -42 = 0xFFFFFFD6, C=0
+        "    str r2, [r7, #88]",               # [22] = 0xFFFFFFD6
+        "    mov r1, #0",
+        "    neg r2, r1",                      # NEG 0 -> 0, C=1!
+        "    mov r3, #0",
+        "    adc r3, r3",                      # captures C=1 -> 1
+        "    str r3, [r7, #92]",               # [23] = 1
+        "    ldr r0, =1234",
+        "    ldr r1, =5678",
+        "    mul r0, r1",                      # 13: MUL -> 7006652 = 0x006AE9BC
+        "    str r0, [r7, #96]",               # [24] = 0x006AE9BC
+
+        # TST (8), CMP (10), CMN (11) + Format 16 Conditional Branches
+        "    mov r4, #0",
+        "    mov r0, #0x55",
+        "    mov r1, #0xAA",
+        "    tst r0, r1",                      # Z=1
+        "    bne .bad_tst",
+        "    add r4, #1",
+        ".bad_tst:",
+        "    mov r0, #10",
+        "    mov r1, #20",
+        "    cmp r0, r1",                      # 10 < 20 -> LT, CC, NE, LE, LS
+        "    bge .bad_lt",
+        "    blt .ok_lt",
+        ".bad_lt:",
+        "    add r4, #128",
+        ".ok_lt:",
+        "    add r4, #2",
+        "    ldr r0, =0x7FFFFFFF",
+        "    mov r1, #1",
+        "    cmn r0, r1",                      # N=1, V=1 -> VS, MI, GE!
+        "    bvc .bad_vs",
+        "    add r4, #4",
+        ".bad_vs:",
+        "    cmn r0, r1",                      # refresh N=1 (THUMB add imm8 updates flags!)
+        "    bpl .bad_mi",
+        "    add r4, #8",
+        ".bad_mi:",
+        "    mov r0, #5",
+        "    cmp r0, #5",                      # Format 3 CMP imm8 -> EQ, CS, GE, LE
+        "    beq .ok_eq",
+        "    b .after_eq",                     # Format 18: unconditional B
+        ".ok_eq:",
+        "    add r4, #16",
+        ".after_eq:",
+        "    str r4, [r7, #100]",              # [25] = 1+2+4+8+16 = 31
+
+        # --- Format 5: Hi-register MOV / ADD / CMP ---
+        "    ldr r0, =0x12340000",
+        "    mov r8, r0",
+        "    mov r1, #0x56",
+        "    add r8, r1",                      # r8 = 0x12340056
+        "    mov r2, r8",
+        "    str r2, [r7, #104]",              # [26] = 0x12340056
+        "    mov r9, r2",
+        "    cmp r8, r9",                      # hi-reg CMP -> EQ!
+        "    mov r3, #0",
+        "    bne .hi_ne",
+        "    mov r3, #1",
+        ".hi_ne:",
+        "    str r3, [r7, #108]",              # [27] = 1
+
+        # Advance r7 by 112 so offsets fit Format 9 imm5*4 (0..124)!
+        "    add r7, #112",
+
+        # --- Formats 7, 8, 9, 10: Reg & Imm Loads/Stores (W, B, H, SB, SH) ---
+        "    ldr r5, =SCRATCH",
+        "    mov r6, #4",
+        "    ldr r0, =0xDEADBEEF",
+        "    str r0, [r5, r6]",                # Format 7: STR [Rb, Ro]
+        "    ldr r1, [r5, r6]",                # Format 7: LDR [Rb, Ro]
+        "    str r1, [r7, #0]",                # [28] = 0xDEADBEEF
+        "    mov r0, #0xA5",
+        "    strb r0, [r5, #1]",               # Format 9: STRB [Rb, #imm]
+        "    ldrb r1, [r5, #1]",               # Format 9: LDRB [Rb, #imm]
+        "    str r1, [r7, #4]",                # [29] = 0xA5
+        "    mov r6, #1",
+        "    ldrsb r2, [r5, r6]",              # Format 8: LDSB [Rb, Ro] -> 0xFFFFFFA5
+        "    str r2, [r7, #8]",                # [30] = 0xFFFFFFA5
+        "    mov r6, #2",
+        "    strb r0, [r5, r6]",               # Format 7: STRB [Rb, Ro]
+        "    ldrb r1, [r5, r6]",               # Format 7: LDRB [Rb, Ro]
+        "    str r1, [r7, #12]",               # [31] = 0xA5
+
+        "    ldr r0, =0x89AB",
+        "    strh r0, [r5, #16]",              # Format 10: STRH [Rb, #imm*2]
+        "    ldrh r1, [r5, #16]",              # Format 10: LDRH [Rb, #imm*2]
+        "    str r1, [r7, #16]",               # [32] = 0x89AB
+        "    mov r6, #16",
+        "    ldrsh r2, [r5, r6]",              # Format 8: LDSH aligned -> 0xFFFF89AB
+        "    str r2, [r7, #20]",               # [33] = 0xFFFF89AB
+        "    mov r6, #17",
+        "    ldrsh r2, [r5, r6]",              # Format 8: LDSH odd -> signed byte 0xFFFFFF89!
+        "    str r2, [r7, #24]",               # [34] = 0xFFFFFF89
+        "    mov r6, #18",
+        "    ldr r0, =0x4321",
+        "    strh r0, [r5, r6]",               # Format 8: STRH [Rb, Ro]
+        "    ldrh r1, [r5, r6]",               # Format 8: LDRH [Rb, Ro]
+        "    str r1, [r7, #28]",               # [35] = 0x4321
+
+        # --- Formats 11, 12, 13: SP-rel STR/LDR, ADD Rd PC/SP, ADD SP ±imm ---
+        "    sub sp, #16",                     # Format 13: SUB SP, #16
+        "    ldr r0, =0x13572468",
+        "    str r0, [sp, #8]",                # Format 11: STR [SP, #8]
+        "    ldr r1, [sp, #8]",                # Format 11: LDR [SP, #8]
+        "    str r1, [r7, #32]",               # [36] = 0x13572468
+        "    add r2, sp, #8",                  # Format 12: ADD Rd, SP, #8
+        "    ldr r3, [r2, #0]",
+        "    str r3, [r7, #36]",               # [37] = 0x13572468
+        "    add sp, #16",                     # Format 13: ADD SP, #16
+        "    adr r2, thumb_pc_data",           # Format 12: ADD Rd, PC, #imm
+        "    ldr r3, [r2, #0]",
+        "    str r3, [r7, #40]",               # [38] = 0xABCD9876
+
+        # --- Format 14 (PUSH/POP {pc}) & Format 19 (BL) ---
+        "    mov r0, #13",
+        "    mov r4, #99",
+        "    bl thumb_sub",                    # Format 19: BL (r0 = 13*3 + 5 = 44, preserves r4)
+        "    str r0, [r7, #44]",               # [39] = 44
+        "    str r4, [r7, #48]",               # [40] = 99
+
+        # --- Format 15: STMIA / LDMIA ---
+        "    ldr r5, =SCRATCH + 0x80",
+        "    mov r0, #0x11",
+        "    mov r1, #0x22",
+        "    mov r2, #0x33",
+        "    stmia r5!, {r0-r2}",
+        "    str r5, [r7, #52]",               # [41] = SCRATCH + 0x8C
+        "    ldr r5, =SCRATCH + 0x80",
+        "    ldmia r5!, {r3, r4, r6}",
+        "    str r3, [r7, #56]",               # [42] = 0x11
+        "    str r4, [r7, #60]",               # [43] = 0x22
+        "    str r6, [r7, #64]",               # [44] = 0x33
+        "    str r5, [r7, #68]",               # [45] = SCRATCH + 0x8C
+
+        # --- Format 17: THUMB SWI ---
+        "    mov r0, #100",
+        "    mov r1, #7",
+        "    swi #0x06",                       # Div(100, 7) -> q=14, rem=2
+        "    str r0, [r7, #72]",               # [46] = 14
+        "    str r1, [r7, #76]",               # [47] = 2
+        "    swi #0x0D",                       # GetBiosChecksum -> 0xBAAE187F
+        "    str r0, [r7, #80]",               # [48] = 0xBAAE187F
+
+        # Return to ARM via Format 5 BX to finish!
+        "    ldr r0, =arm_finish",
+        "    bx r0",
+        "    .pool",
+
+        "thumb_sub:",
+        "    push {r4, lr}",                   # Format 14 PUSH
+        "    mov r4, #3",
+        "    mul r0, r4",
+        "    add r0, #5",
+        "    pop {r4, pc}",                    # Format 14 POP {pc}
+
+        ".align 2",
+        "thumb_pc_data:",
+        "    .word 0xABCD9876",
+
+        ".align 2",
+        ".arm",
+        "arm_finish:",
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_t:",
+        "    b halt_t",
+        "    .pool",
+    ], "\n")
+
+    alloc rom := asm.assemble_gba_rom(src, {title: "THUMB 19"})
+    check_true("thumb finished", run_rom_steps(rom, 3000))
+    check_hex("F1 LSL #31", out_w(0), 0x80000000)
+    check_hex("F1 LSR #4", out_w(1), 0x08000000)
+    check_hex("F1 ASR #4", out_w(2), 0xF8000000)
+    check_hex("F1 LSR #32 res", out_w(3), 0)
+    check_eq("F1 LSR #32 C", out_w(4), 1)
+    check_hex("F1 ASR #32 neg", out_w(5), 0xFFFFFFFF)
+    check_eq("F2 ADD reg", out_w(6), 403)
+    check_eq("F2 SUB reg", out_w(7), 7)
+    check_eq("F3 ADD/SUB imm8", out_w(8), 155)
+    check_hex("F4 AND", out_w(9), 0x00F0000F)
+    check_hex("F4 EOR", out_w(10), 0xFF00FF00)
+    check_hex("F4 ORR", out_w(11), 0xFFF0FF0F)
+    check_hex("F4 BIC", out_w(12), 0xF0000F00)
+    check_hex("F4 MVN", out_w(13), 0x0F0FF0F0)
+    check_hex("F4 LSL reg", out_w(14), 0x00000030)
+    check_hex("F4 LSR reg", out_w(15), 0x08000000)
+    check_hex("F4 ASR reg", out_w(16), 0xF8000000)
+    check_hex("F4 ROR reg", out_w(17), 0x38000000)
+    check_hex("F4 ROR 32 res", out_w(18), 0x80000003)
+    check_eq("F4 ROR 32 C", out_w(19), 1)
+    check_eq("F4 ADC", out_w(20), 31)
+    check_eq("F4 SBC", out_w(21), 39)
+    check_hex("F4 NEG -42", out_w(22), 0xFFFFFFD6)
+    check_eq("F4 NEG 0 sets C=1", out_w(23), 1)
+    check_hex("F4 MUL", out_w(24), 0x006AE9BC)
+    check_eq("F4 TST/CMP/CMN + F16/F18 branches", out_w(25), 31)
+    check_hex("F5 hi-reg MOV/ADD", out_w(26), 0x12340056)
+    check_eq("F5 hi-reg CMP", out_w(27), 1)
+    check_hex("F7 STR/LDR reg", out_w(28), 0xDEADBEEF)
+    check_hex("F9 STRB/LDRB imm", out_w(29), 0xA5)
+    check_hex("F8 LDSB reg", out_w(30), 0xFFFFFFA5)
+    check_hex("F7 STRB/LDRB reg", out_w(31), 0xA5)
+    check_hex("F10 STRH/LDRH imm", out_w(32), 0x89AB)
+    check_hex("F8 LDSH aligned", out_w(33), 0xFFFF89AB)
+    check_hex("F8 LDSH odd signed byte", out_w(34), 0xFFFFFF89)
+    check_hex("F8 STRH/LDRH reg", out_w(35), 0x4321)
+    check_hex("F11/13 SP-rel STR/LDR", out_w(36), 0x13572468)
+    check_hex("F12 ADD Rd, SP, #imm", out_w(37), 0x13572468)
+    check_hex("F12 ADD Rd, PC (ADR)", out_w(38), 0xABCD9876)
+    check_eq("F14/F19 BL + PUSH/POP {pc}", out_w(39), 44)
+    check_eq("F14 callee-saved r4", out_w(40), 99)
+    check_hex("F15 STMIA! wb", out_w(41), 0x0300108C)
+    check_hex("F15 LDMIA! r3", out_w(42), 0x11)
+    check_hex("F15 LDMIA! r4", out_w(43), 0x22)
+    check_hex("F15 LDMIA! r6", out_w(44), 0x33)
+    check_hex("F15 LDMIA! wb", out_w(45), 0x0300108C)
+    check_eq("F17 THUMB SWI Div q", out_w(46), 14)
+    check_eq("F17 THUMB SWI Div rem", out_w(47), 2)
+    check_hex("F17 THUMB SWI BiosChecksum", out_w(48), 0xBAAE187F)
+    check_eq("F5 BX back to ARM", gba.get_thumb(), false)
+    return none
+}
+
+# === 4. HLE BIOS SWIs, VBlankIntrWait IRQ & BIOS Read Protection =============
+
+proc test_bios() {
+    # Part A: Math, CpuSet/FastSet, BitUnPack, LZ77 (WRAM & VRAM disp==1),
+    #         RLUnComp (WRAM & VRAM), HuffUnComp (8-bit, 4-bit, cyclic non-hang),
+    #         Diff8/16 UnFilter, BgAffineSet, ObjAffineSet, MidiKey2Freq,
+    #         BIOS read protection before IRQ.
+    alloc src_a := list_join([
+        ".arm",
+        ".equ OUT, 0x03000000",
+        ".equ WORK, 0x03001000",
+        ".equ VRAM, 0x06000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r12, =OUT",
+
+        # [0..1] BIOS read protection (PC >= 0x4000 must return bios_last_read = 0xE129F000)
+        "    mov r0, #0x00000000",
+        "    ldr r1, [r0]",
+        "    str r1, [r12], #4",               # [0] = 0xE129F000 (not 0xEA000000)
+        "    ldr r1, [r0, #0x18]",
+        "    str r1, [r12], #4",               # [1] = 0xE129F000 (not 0xE92D500F)
+
+        # [2] GetBiosChecksum (SWI 0x0D)
+        "    swi #0x0D0000",
+        "    str r0, [r12], #4",               # [2] = 0xBAAE187F
+
+        # [3..11] Div (SWI 0x06) & DivArm (SWI 0x07)
+        "    mov r0, #100",
+        "    mov r1, #7",
+        "    swi #0x060000",
+        "    str r0, [r12], #4",               # [3] q = 14
+        "    str r1, [r12], #4",               # [4] rem = 2
+        "    str r3, [r12], #4",               # [5] abs = 14
+
+        "    mvn r0, #99",                     # -100
+        "    mov r1, #7",
+        "    swi #0x060000",
+        "    str r0, [r12], #4",               # [6] q = -14 (0xFFFFFFF2)
+        "    str r1, [r12], #4",               # [7] rem = -2 (0xFFFFFFFE)
+        "    str r3, [r12], #4",               # [8] abs = 14
+
+        "    mov r0, #7",                      # DivArm: den in r0, num in r1
+        "    mvn r1, #99",                     # -100
+        "    swi #0x070000",
+        "    str r0, [r12], #4",               # [9] q = -14
+        "    str r1, [r12], #4",               # [10] rem = -2
+        "    str r3, [r12], #4",               # [11] abs = 14
+
+        # [12..15] Sqrt (SWI 0x08)
+        "    mov r0, #0",
+        "    swi #0x080000",
+        "    str r0, [r12], #4",               # [12] = 0
+        "    mov r0, #144",
+        "    swi #0x080000",
+        "    str r0, [r12], #4",               # [13] = 12
+        "    mov r0, #143",
+        "    swi #0x080000",
+        "    str r0, [r12], #4",               # [14] = 11
+        "    mvn r0, #0",                      # 0xFFFFFFFF
+        "    swi #0x080000",
+        "    str r0, [r12], #4",               # [15] = 0xFFFF
+
+        # [16..23] ArcTan (SWI 0x09) & ArcTan2 (SWI 0x0A)
+        "    mov r0, #0x4000",                 # tan(pi/4) = 1.0
+        "    swi #0x090000",
+        "    str r0, [r12], #4",               # [16] ~ 0x2000
+        "    ldr r0, =0xC000",                 # -0x4000 (s16)
+        "    swi #0x090000",
+        "    str r0, [r12], #4",               # [17] ~ -0x2000 (0xFFFFE000)
+
+        "    mov r0, #1",
+        "    mov r1, #0",
+        "    swi #0x0A0000",
+        "    str r0, [r12], #4",               # [18] = 0x0000
+        "    mov r0, #0",
+        "    mov r1, #1",
+        "    swi #0x0A0000",
+        "    str r0, [r12], #4",               # [19] = 0x4000
+        "    mvn r0, #0",                      # -1
+        "    mov r1, #0",
+        "    swi #0x0A0000",
+        "    str r0, [r12], #4",               # [20] = 0x8000
+        "    mov r0, #0",
+        "    mvn r1, #0",                      # -1
+        "    swi #0x0A0000",
+        "    str r0, [r12], #4",               # [21] = 0xC000
+        "    mov r0, #0x4000",
+        "    mov r1, #0x4000",
+        "    swi #0x0A0000",
+        "    str r0, [r12], #4",               # [22] ~ 0x2000
+        "    ldr r0, =0xC000",
+        "    ldr r1, =0xC000",
+        "    swi #0x0A0000",
+        "    str r0, [r12], #4",               # [23] ~ 0xA000
+
+        # [24..28] CpuSet (SWI 0x0B) & CpuFastSet (SWI 0x0C)
+        "    ldr r0, =cpuset_src",
+        "    ldr r1, =WORK",
+        "    mov r2, #4",                      # 4 halfwords copy
+        "    swi #0x0B0000",
+        "    ldr r0, [r1, #0]",
+        "    ldr r3, [r1, #4]",
+        "    str r0, [r12], #4",               # [24] = 0x22221111
+        "    str r3, [r12], #4",               # [25] = 0x44443333
+
+        "    ldr r0, =cpuset_fill32",
+        "    ldr r1, =WORK + 0x20",
+        "    ldr r2, =(0x05000000 | 3)",       # 32-bit fill, 3 words
+        "    swi #0x0B0000",
+        "    ldr r0, [r1, #8]",
+        "    str r0, [r12], #4",               # [26] = 0xCAFEBABE
+
+        # CpuFastSet: count=5 must round up to 8 words!
+        "    ldr r0, =cpufast_fill",
+        "    ldr r1, =WORK + 0x40",
+        "    ldr r2, =(0x01000000 | 5)",       # fill 5 -> rounds up to 8 words!
+        "    swi #0x0C0000",
+        "    ldr r0, [r1, #28]",               # word 7 (8th word!)
+        "    str r0, [r12], #4",               # [27] = 0x13579BDF
+
+        # [28..29] BitUnPack (SWI 0x10): zflag=0 and zflag=1
+        "    ldr r0, =bup_src",
+        "    ldr r1, =WORK + 0x80",
+        "    ldr r2, =bup_info_z0",
+        "    swi #0x100000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [28] = 0x30300303
+
+        "    ldr r0, =bup_src",
+        "    ldr r1, =WORK + 0x90",
+        "    ldr r2, =bup_info_z1",
+        "    swi #0x100000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [29] = 0x32322323
+
+        # [30..33] LZ77UnCompWram (0x11) & LZ77UnCompVram (0x12, incl. disp==1!)
+        "    ldr r0, =lz77_data",
+        "    ldr r1, =WORK + 0x100",
+        "    swi #0x110000",
+        "    ldr r0, [r1, #0]",
+        "    ldr r3, [r1, #8]",
+        "    str r0, [r12], #4",               # [30] = 0xABABABAB
+        "    str r3, [r12], #4",               # [31] = 0xEFCD_EFCD
+
+        "    ldr r0, =lz77_data",
+        "    ldr r1, =VRAM",
+        "    swi #0x120000",
+        "    ldr r0, [r1, #0]",
+        "    ldr r3, [r1, #8]",
+        "    str r0, [r12], #4",               # [32] = 0xABABABAB (disp==1 in VRAM!)
+        "    str r3, [r12], #4",               # [33] = 0xEFCDEFCD (disp==2 in VRAM!)
+
+        # [34..35] RLUnCompWram (0x14) & RLUnCompVram (0x15)
+        "    ldr r0, =rle_data",
+        "    ldr r1, =WORK + 0x140",
+        "    swi #0x140000",
+        "    ldr r0, [r1, #0]",
+        "    str r0, [r12], #4",               # [34] = 0x55555511 (11 + 55*3)
+        "    ldr r0, =rle_data",
+        "    ldr r1, =VRAM + 0x100",
+        "    swi #0x150000",
+        "    ldr r0, [r1, #4]",
+        "    str r0, [r12], #4",               # [35] = 0x44332255 (55 + 22 33 44)
+
+        # [36..38] HuffUnComp (0x13): valid 8-bit, valid 4-bit, cyclic non-hang!
+        "    ldr r0, =huff8_data",
+        "    ldr r1, =WORK + 0x180",
+        "    swi #0x130000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [36] = 0x41434241 ("ABCA")
+
+        "    ldr r0, =huff4_data",
+        "    ldr r1, =WORK + 0x190",
+        "    swi #0x130000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [37] = 0xF5F55F5F
+
+        "    ldr r0, =huff_bad_cyclic",
+        "    ldr r1, =WORK + 0x1A0",
+        "    swi #0x130000",                   # Must NOT hang!
+        "    mov r0, #0x77",
+        "    str r0, [r12], #4",               # [38] = 0x77 (survived cyclic tree!)
+
+        # [39..41] Diff8bitUnFilterWram (0x16), Vram (0x17), Diff16bitUnFilter (0x18)
+        "    ldr r0, =diff8_data",
+        "    ldr r1, =WORK + 0x1C0",
+        "    swi #0x160000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [39] = 0x1E140F0A (10,15,20,30)
+        "    ldr r0, =diff8_data",
+        "    ldr r1, =VRAM + 0x200",
+        "    swi #0x170000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [40] = 0x1E140F0A
+        "    ldr r0, =diff16_data",
+        "    ldr r1, =WORK + 0x1D0",
+        "    swi #0x180000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [41] = 0x03000100 (0x0100, 0x0300)
+
+        # [42..47] BgAffineSet (0x0E) & ObjAffineSet (0x0F)
+        "    ldr r0, =bg_aff_src",
+        "    ldr r1, =WORK + 0x200",
+        "    mov r2, #2",
+        "    swi #0x0E0000",
+        "    ldr r0, [r1, #0]",                # id: PA=0x100, PB=0 -> 0x00000100
+        "    ldr r2, [r1, #8]",                # id: RX = 0x0C00
+        "    ldr r3, [r1, #12]",               # id: RY = 0x0600
+        "    str r0, [r12], #4",               # [42] = 0x00000100
+        "    str r2, [r12], #4",               # [43] = 0x00000C00
+        "    str r3, [r12], #4",               # [44] = 0x00000600
+        "    ldr r0, [r1, #16]",               # rot90: PA=0, PB=-0x100 -> 0xFF000000
+        "    ldr r2, [r1, #20]",               # rot90: PC=0x100, PD=0 -> 0x00000100
+        "    str r0, [r12], #4",               # [45] = 0xFF000000
+        "    str r2, [r12], #4",               # [46] = 0x00000100
+
+        "    ldr r0, =obj_aff_src",
+        "    ldr r1, =WORK + 0x240",
+        "    mov r2, #1",
+        "    mov r3, #8",                      # OAM stride 8
+        "    swi #0x0F0000",
+        "    ldrh r0, [r1, #0]",               # PA = 0x0200
+        "    ldrh r2, [r1, #24]",              # PD = 0x0200 (at +3*8)
+        "    orr r0, r0, r2, lsl #16",
+        "    str r0, [r12], #4",               # [47] = 0x02000200
+
+        # [48..50] MidiKey2Freq (0x1F)
+        "    ldr r0, =midi_wave",
+        "    mov r1, #180",
+        "    mov r2, #0",
+        "    swi #0x1F0000",
+        "    str r0, [r12], #4",               # [48] = 0x01000000
+        "    ldr r0, =midi_wave",
+        "    mov r1, #168",                    # 1 octave down -> /2
+        "    mov r2, #0",
+        "    swi #0x1F0000",
+        "    str r0, [r12], #4",               # [49] = 0x00800000
+        "    ldr r0, =midi_wave",
+        "    mov r1, #192",                    # 1 octave up -> *2
+        "    mov r2, #0",
+        "    swi #0x1F0000",
+        "    str r0, [r12], #4",               # [50] = 0x02000000
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_ba:",
+        "    b halt_ba",
+        "    .pool",
+
+        ".align 2",
+        "cpuset_src:",
+        "    .hword 0x1111, 0x2222, 0x3333, 0x4444",
+        "cpuset_fill32:",
+        "    .word 0xCAFEBABE",
+        "cpufast_fill:",
+        "    .word 0x13579BDF",
+        "bup_src:",
+        "    .byte 0xA5, 0x00, 0x00, 0x00",
+        "bup_info_z0:",
+        "    .hword 1",
+        "    .byte 1, 4",
+        "    .word 0x00000002",
+        "bup_info_z1:",
+        "    .hword 1",
+        "    .byte 1, 4",
+        "    .word 0x80000002",
+
+        # LZ77: 16 bytes -> AB*8, CD, EF, CD, EF, CD, EF, CD, EF
+        # Flag 0x48 (0100_1000): lit AB, back(disp=1,cnt=7), lit CD, lit EF, back(disp=2,cnt=6)
+        "lz77_data:",
+        "    .word 0x00001010",
+        "    .byte 0x48, 0xAB, 0x40, 0x00, 0xCD, 0xEF, 0x30, 0x01",
+
+        # RLE: 8 bytes -> lit(1) 0x11, run(4) 0x55, lit(3) 0x22 0x33 0x44
+        ".align 2",
+        "rle_data:",
+        "    .word 0x00000830",
+        "    .byte 0x00, 0x11, 0x81, 0x55, 0x02, 0x22, 0x33, 0x44",
+
+        # Huffman 8-bit: "ABCA" (0->'A', 10->'B', 11->'C')
+        ".align 2",
+        "huff8_data:",
+        "    .word 0x00000428",
+        "    .byte 0x03, 0x80, 0x41, 0xC0, 0x42, 0x43, 0x00, 0x00",
+        "    .word 0x58000000",
+
+        # Huffman 4-bit: 8 nibbles -> 5, F, 5, F, F, 5, F, 5 -> 0x5F5FF5F5? LSB-first:
+        # 0->0x5, 1->0xF, bits=1010_0101... -> nibbles: F,5,F,5,5,F,5,F -> 0xF5F55F5F!
+        ".align 2",
+        "huff4_data:",
+        "    .word 0x00000424",
+        "    .byte 0x01, 0xC0, 0x05, 0x0F",
+        "    .word 0xA5000000",
+
+        # Malformed non-leaf tree (depth > 64 guard must abort without hang!)
+        ".align 2",
+        "huff_bad_cyclic:",
+        "    .word 0x00001028",
+        "    .byte 0x01, 0x00, 0x00, 0x00",
+        "    .space 256, 0",
+
+        ".align 2",
+        "diff8_data:",
+        "    .word 0x00000481",
+        "    .byte 10, 5, 5, 10",
+        ".align 2",
+        "diff16_data:",
+        "    .word 0x00000482",
+        "    .hword 0x0100, 0x0200",
+
+        ".align 2",
+        "bg_aff_src:",
+        "    .word 0x00001000, 0x00000800",
+        "    .hword 4, 2, 0x0100, 0x0100, 0x0000, 0",
+        "    .word 0x00001000, 0x00000800",
+        "    .hword 4, 2, 0x0100, 0x0100, 0x4000, 0",
+        "obj_aff_src:",
+        "    .hword 0x0200, 0x0200, 0x0000, 0",
+        "midi_wave:",
+        "    .word 0, 0x01000000",
+    ], "\n")
+
+    alloc rom_a := asm.assemble_gba_rom(src_a, {title: "BIOS SWI A"})
+    check_true("bios_a finished", run_rom_steps(rom_a, 4000))
+    check_hex("BIOS read protection [0x00]", out_w(0), 0xE129F000)
+    check_hex("BIOS read protection [0x18]", out_w(1), 0xE129F000)
+    check_hex("SWI GetBiosChecksum", out_w(2), 0xBAAE187F)
+    check_eq("SWI Div pos q", out_w(3), 14)
+    check_eq("SWI Div pos rem", out_w(4), 2)
+    check_eq("SWI Div pos abs", out_w(5), 14)
+    check_hex("SWI Div neg q", out_w(6), 0xFFFFFFF2)
+    check_hex("SWI Div neg rem", out_w(7), 0xFFFFFFFE)
+    check_eq("SWI Div neg abs", out_w(8), 14)
+    check_hex("SWI DivArm q", out_w(9), 0xFFFFFFF2)
+    check_hex("SWI DivArm rem", out_w(10), 0xFFFFFFFE)
+    check_eq("SWI DivArm abs", out_w(11), 14)
+    check_eq("SWI Sqrt(0)", out_w(12), 0)
+    check_eq("SWI Sqrt(144)", out_w(13), 12)
+    check_eq("SWI Sqrt(143)", out_w(14), 11)
+    check_hex("SWI Sqrt(0xFFFFFFFF)", out_w(15), 0xFFFF)
+    check_true("SWI ArcTan(+1) ~ 0x2000", out_w(16) >= 0x1FF0 and out_w(16) <= 0x2010)
+    check_true("SWI ArcTan(-1) ~ -0x2000", out_w(17) >= 0xFFFFDFF0 and out_w(17) <= 0xFFFFE010)
+    check_hex("SWI ArcTan2(1,0)", out_w(18), 0x0000)
+    check_hex("SWI ArcTan2(0,1)", out_w(19), 0x4000)
+    check_hex("SWI ArcTan2(-1,0)", out_w(20), 0x8000)
+    check_hex("SWI ArcTan2(0,-1)", out_w(21), 0xC000)
+    check_true("SWI ArcTan2(Q1) ~ 0x2000", out_w(22) >= 0x1FF0 and out_w(22) <= 0x2010)
+    check_true("SWI ArcTan2(Q3) ~ 0xA000", out_w(23) >= 0x9FF0 and out_w(23) <= 0xA010)
+    check_hex("SWI CpuSet 16b copy w0", out_w(24), 0x22221111)
+    check_hex("SWI CpuSet 16b copy w1", out_w(25), 0x44443333)
+    check_hex("SWI CpuSet 32b fill", out_w(26), 0xCAFEBABE)
+    check_hex("SWI CpuFastSet round-up 8w", out_w(27), 0x13579BDF)
+    check_hex("SWI BitUnPack zflag=0", out_w(28), 0x30300303)
+    check_hex("SWI BitUnPack zflag=1", out_w(29), 0x32322323)
+    check_hex("SWI LZ77Wram disp==1", out_w(30), 0xABABABAB)
+    check_hex("SWI LZ77Wram disp==2", out_w(31), 0xEFCDEFCD)
+    check_hex("SWI LZ77Vram disp==1", out_w(32), 0xABABABAB)
+    check_hex("SWI LZ77Vram disp==2", out_w(33), 0xEFCDEFCD)
+    check_hex("SWI RLUnCompWram", out_w(34), 0x55555511)
+    check_hex("SWI RLUnCompVram", out_w(35), 0x44332255)
+    check_hex("SWI HuffUnComp 8-bit", out_w(36), 0x41434241)
+    check_hex("SWI HuffUnComp 4-bit", out_w(37), 0xF5F55F5F)
+    check_hex("SWI HuffUnComp cyclic non-hang", out_w(38), 0x77)
+    check_hex("SWI Diff8Wram", out_w(39), 0x1E140F0A)
+    check_hex("SWI Diff8Vram", out_w(40), 0x1E140F0A)
+    check_hex("SWI Diff16", out_w(41), 0x03000100)
+    check_hex("SWI BgAffineSet id PA/PB", out_w(42), 0x00000100)
+    check_hex("SWI BgAffineSet id RX", out_w(43), 0x00000C00)
+    check_hex("SWI BgAffineSet id RY", out_w(44), 0x00000600)
+    check_hex("SWI BgAffineSet 90deg PA/PB", out_w(45), 0xFF000000)
+    check_hex("SWI BgAffineSet 90deg PC/PD", out_w(46), 0x00000100)
+    check_hex("SWI ObjAffineSet stride 8", out_w(47), 0x02000200)
+    check_hex("SWI MidiKey2Freq base", out_w(48), 0x01000000)
+    check_hex("SWI MidiKey2Freq -1 oct", out_w(49), 0x00800000)
+    check_hex("SWI MidiKey2Freq +1 oct", out_w(50), 0x02000000)
+
+    # Part B: RegisterRamReset (SWI 0x01) + VBlankIntrWait (SWI 0x05) with real ARM IRQ handler
+    #         + BIOS read protection after BIOS execution.
+    alloc src_b := list_join([
+        ".arm",
+        ".equ IO, 0x04000000",
+        ".equ OUT, 0x03000000",
+        ".equ CANARY_HI, 0x03007E20",
+        ".equ IRQ_CNT, 0x03000100",
+        ".equ BIOS_IF, 0x03007FF8",
+        ".equ IRQ_VEC, 0x03007FFC",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    mov r4, #IO",
+        # Pre-fill EWRAM, IWRAM (lo & hi >= 0x7E00), PRAM, VRAM, OAM, DISPCNT
+        "    ldr r0, =0xDEADBEEF",
+        "    ldr r1, =0x02000010",
+        "    str r0, [r1]",
+        "    ldr r1, =0x03000400",
+        "    str r0, [r1]",
+        "    ldr r1, =CANARY_HI",
+        "    str r0, [r1]",
+        "    ldr r1, =0x05000000",
+        "    str r0, [r1]",
+        "    ldr r1, =0x06000000",
+        "    str r0, [r1]",
+        "    ldr r1, =0x07000000",
+        "    str r0, [r1]",
+        "    ldr r0, =0x0403",
+        "    strh r0, [r4, #0]",               # DISPCNT = Mode 3 | BG2
+
+        # SWI 0x01 flags = 0x1F (EWRAM + IWRAM<0x7E00 + PRAM + VRAM + OAM) + 0x80 (I/O)
+        "    mov r0, #0x9F",
+        "    swi #0x010000",
+
+        # Record post-RegisterRamReset state into OUT
+        "    ldr r12, =OUT",
+        "    ldrh r0, [r4, #0]",               # DISPCNT must be forced 0x0080!
+        "    str r0, [r12], #4",               # [0] = 0x0080
+        "    ldr r1, =0x02000010",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [1] EWRAM cleared = 0
+        "    ldr r1, =0x03000400",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [2] IWRAM<0x7E00 cleared = 0
+        "    ldr r1, =CANARY_HI",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [3] IWRAM>=0x7E00 preserved = 0xDEADBEEF
+        "    ldr r1, =0x05000000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [4] PRAM cleared = 0
+        "    ldr r1, =0x06000000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [5] VRAM cleared = 0
+        "    ldr r1, =0x07000000",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [6] OAM cleared = 0
+
+        # Install real ARM IRQ handler at 0x03007FFC & test VBlankIntrWait (SWI 0x05)
+        "    mov r0, #0",
+        "    ldr r1, =IRQ_CNT",
+        "    str r0, [r1]",
+        "    ldr r1, =BIOS_IF",
+        "    strh r0, [r1]",
+        "    ldr r0, =irq_vbl",
+        "    ldr r1, =IRQ_VEC",
+        "    str r0, [r1]",
+        "    mov r0, #0x0008",                 # DISPSTAT: VBlank IRQ enable
+        "    strh r0, [r4, #0x04]",
+        "    add r5, r4, #0x200",
+        "    mov r0, #0x0001",                 # IE = VBlank
+        "    strh r0, [r5, #0x00]",
+        "    strh r0, [r5, #0x02]",            # clear IF
+        "    strh r0, [r5, #0x08]",            # IME = 1
+
+        "    mov r6, #3",
+        ".vbl_lp:",
+        "    swi #0x050000",                   # VBlankIntrWait!
+        "    subs r6, r6, #1",
+        "    bne .vbl_lp",
+
+        "    ldr r1, =IRQ_CNT",
+        "    ldr r0, [r1]",
+        "    str r0, [r12], #4",               # [7] VBlank IRQ count == 3
+        "    ldrh r0, [r4, #0x06]",            # VCOUNT right after VBlankIntrWait
+        "    str r0, [r12], #4",               # [8] >= 160
+
+        # BIOS read protection AFTER BIOS VBlankIntrWait/IRQ ran:
+        # reading 0x00000000 from ROM must return bios_last_read (0xE1B0F00E), NOT 0xEA000000!
+        "    mov r0, #0",
+        "    ldr r1, [r0]",
+        "    str r1, [r12], #4",               # [9] = 0xE1B0F00E (MOVS pc, lr at 0x00CC)
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_bb:",
+        "    b halt_bb",
+
+        "irq_vbl:",
+        "    mov r0, #IO",
+        "    add r0, r0, #0x200",
+        "    ldrh r1, [r0, #0x02]",
+        "    strh r1, [r0, #0x02]",            # ack IF
+        "    ldr r2, =BIOS_IF",
+        "    ldrh r3, [r2]",
+        "    orr r3, r3, r1",
+        "    strh r3, [r2]",                   # notify VBlankIntrWait
+        "    ldr r2, =IRQ_CNT",
+        "    ldr r3, [r2]",
+        "    add r3, r3, #1",
+        "    str r3, [r2]",
+        "    bx lr",
+        "    .pool",
+    ], "\n")
+
+    alloc rom_b := asm.assemble_gba_rom(src_b, {title: "BIOS VBL"})
+    check_true("bios_b finished", run_rom_frames(rom_b, 8))
+    check_hex("RegisterRamReset DISPCNT=0x80", out_w(0), 0x0080)
+    check_hex("RegisterRamReset EWRAM=0", out_w(1), 0)
+    check_hex("RegisterRamReset IWRAM<7E00=0", out_w(2), 0)
+    check_hex("RegisterRamReset IWRAM>=7E00 kept", out_w(3), 0xDEADBEEF)
+    check_hex("RegisterRamReset PRAM=0", out_w(4), 0)
+    check_hex("RegisterRamReset VRAM=0", out_w(5), 0)
+    check_hex("RegisterRamReset OAM=0", out_w(6), 0)
+    check_eq("VBlankIntrWait 3 IRQs", out_w(7), 3)
+    check_true("VBlankIntrWait returns in VBlank", out_w(8) >= 160)
+    check_hex("BIOS read protection post-SWI", out_w(9), 0xE1B0F00E)
+    return none
+}
+
+# === 5. Timers 0..3 & DMA 0..3 (Cascade, HBlank Raster Split, HALTCNT) =======
+
+proc test_dma_timer() {
+    # Part A: All 4 Timers (prescalers 1/64/256/1024, live reads, reload,
+    #         cascade TM0->TM1->TM2, cascade->prescaler switch, Timer IRQs)
+    #         + DMA0..DMA3 immediate 16/32 + VBlank DMA + write-only REG_DMAxCNT & REG_IME 32-bit reads.
+    alloc src_a := list_join([
+        ".arm",
+        ".equ IO, 0x04000000",
+        ".equ OUT, 0x03000000",
+        ".equ WORK, 0x03001000",
+        ".equ EWRAM, 0x02000000",
+        ".equ IRQ_MASK, 0x03000200",
+        ".equ IRQ_VEC, 0x03007FFC",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    mov r4, #IO",
+        "    ldr r12, =OUT",
+
+        # --- Write-only REG_DMAxCNT & REG_IME 32-bit read checks ---
+        "    ldr r0, =0x04001234",             # CNT_L=0x1234 (WO), CNT_H=0x0400 (disabled, 32-bit)
+        "    str r0, [r4, #0xB8]",             # DMA0CNT
+        "    str r0, [r4, #0xC4]",             # DMA1CNT
+        "    str r0, [r4, #0xD0]",             # DMA2CNT
+        "    str r0, [r4, #0xDC]",             # DMA3CNT
+        "    ldr r1, [r4, #0xB8]",
+        "    str r1, [r12], #4",               # [0] = 0x04000000 (CNT_L reads 0!)
+        "    ldr r1, [r4, #0xDC]",
+        "    str r1, [r12], #4",               # [1] = 0x04000000
+
+        "    add r5, r4, #0x200",
+        "    ldr r0, =0xFFFF1235",             # write noisy bits to IME (0x208)
+        "    str r0, [r5, #0x08]",
+        "    ldr r1, [r5, #0x08]",             # 32-bit read of REG_IME
+        "    str r1, [r12], #4",               # [2] = 0x00000001
+        "    mov r0, #0",
+        "    strh r0, [r5, #0x08]",            # IME = 0
+
+        # --- All 4 Timers: prescalers 1 / 64 / 256 / 1024 + live TMxCNT_L ---
+        "    add r6, r4, #0x100",
+        "    mov r0, #0",
+        "    strh r0, [r6, #0x00]",            # TM0 reload = 0
+        "    strh r0, [r6, #0x04]",            # TM1 reload = 0
+        "    strh r0, [r6, #0x08]",            # TM2 reload = 0
+        "    strh r0, [r6, #0x0C]",            # TM3 reload = 0
+        "    mov r0, #0x0080",                 # en, div 1
+        "    strh r0, [r6, #0x02]",
+        "    mov r0, #0x0081",                 # en, div 64
+        "    strh r0, [r6, #0x06]",
+        "    mov r0, #0x0082",                 # en, div 256
+        "    strh r0, [r6, #0x0A]",
+        "    mov r0, #0x0083",                 # en, div 1024
+        "    strh r0, [r6, #0x0E]",
+        # Burn ~8192 cycles
+        "    ldr r7, =1400",
+        ".burn1:",
+        "    subs r7, r7, #1",
+        "    bne .burn1",
+        "    ldrh r0, [r6, #0x00]",            # live TM0
+        "    ldrh r1, [r6, #0x04]",            # live TM1
+        "    ldrh r2, [r6, #0x08]",            # live TM2
+        "    ldrh r3, [r6, #0x0C]",            # live TM3
+        "    str r0, [r12], #4",               # [3] TM0 (div 1)
+        "    str r1, [r12], #4",               # [4] TM1 (div 64)
+        "    str r2, [r12], #4",               # [5] TM2 (div 256)
+        "    str r3, [r12], #4",               # [6] TM3 (div 1024)
+        # Stop all 4 timers
+        "    mov r0, #0",
+        "    strh r0, [r6, #0x02]",
+        "    strh r0, [r6, #0x06]",
+        "    strh r0, [r6, #0x0A]",
+        "    strh r0, [r6, #0x0E]",
+
+        # --- Reload + Cascade chaining (TM0 -> TM1 -> TM2) ---
+        "    ldr r0, =0xFFE0",                 # TM0 period = 32 cycles
+        "    strh r0, [r6, #0x00]",
+        "    ldr r0, =0xFFF0",                 # TM1 period = 16 TM0 overflows
+        "    strh r0, [r6, #0x04]",
+        "    mov r0, #0",
+        "    strh r0, [r6, #0x08]",            # TM2 counts TM1 overflows
+        "    mov r0, #0x0084",                 # enable + cascade
+        "    strh r0, [r6, #0x0A]",            # TM2 cascade
+        "    strh r0, [r6, #0x06]",            # TM1 cascade
+        "    mov r0, #0x0080",
+        "    strh r0, [r6, #0x02]",            # TM0 start
+        "    ldr r7, =600",
+        ".burn2:",
+        "    subs r7, r7, #1",
+        "    bne .burn2",
+        "    ldrh r0, [r6, #0x00]",            # TM0 >= 0xFFE0 (reloaded)
+        "    ldrh r1, [r6, #0x04]",            # TM1 >= 0xFFF0 (reloaded)
+        "    ldrh r2, [r6, #0x08]",            # TM2 > 0 (cascaded!)
+        "    str r0, [r12], #4",               # [7]
+        "    str r1, [r12], #4",               # [8]
+        "    str r2, [r12], #4",               # [9]
+
+        # --- Cascade -> Prescaler switch WITHOUT disabling bit 7 ---
+        # Stop TM0/TM1 so TM2 (reload=0x0000) stops incrementing in cascade mode,
+        # burn ~12000 cycles, then switch TM2 from 0x84 (cascade) to 0x80 (div 1)
+        # while staying enabled, and verify NO stale jump + smooth counting!
+        "    mov r0, #0",
+        "    strh r0, [r6, #0x02]",            # stop TM0
+        "    strh r0, [r6, #0x06]",            # stop TM1
+        "    ldrh r8, [r6, #0x08]",            # TM2 count frozen
+        "    ldr r7, =2000",                   # burn ~12000 cycles while TM2 is in cascade
+        ".burn3:",
+        "    subs r7, r7, #1",
+        "    bne .burn3",
+        "    mov r0, #0x0080",                 # switch TM2 cascade -> div 1 (stay enabled!)
+        "    strh r0, [r6, #0x0A]",
+        "    ldrh r9, [r6, #0x08]",            # read immediately after switch
+        "    mov r7, #150",
+        ".burn4:",
+        "    subs r7, r7, #1",
+        "    bne .burn4",
+        "    ldrh r10, [r6, #0x08]",           # read after ~900 cycles
+        "    mov r0, #0",
+        "    strh r0, [r6, #0x0A]",            # stop TM2
+        "    str r8,  [r12], #4",              # [10] before switch
+        "    str r9,  [r12], #4",              # [11] immediately after (no stale jump!)
+        "    str r10, [r12], #4",              # [12] counting smoothly now
+
+        # --- Timer 0..3 IRQ test via real ARM IRQ handler ---
+        "    mov r0, #0",
+        "    ldr r1, =IRQ_MASK",
+        "    str r0, [r1]",
+        "    ldr r0, =irq_tmr_dma",
+        "    ldr r1, =IRQ_VEC",
+        "    str r0, [r1]",
+        "    ldr r0, =0x0F78",                 # IE = TM0..3 (0x78) | DMA0..3 (0x0F00)
+        "    strh r0, [r5, #0x00]",
+        "    strh r0, [r5, #0x02]",            # clear IF
+        "    mov r0, #1",
+        "    strh r0, [r5, #0x08]",            # IME = 1
+
+        "    ldr r0, =0xFC00",                 # period = 1024 cycles (plenty of time to ack IRQ!)
+        "    strh r0, [r6, #0x00]",
+        "    strh r0, [r6, #0x04]",
+        "    strh r0, [r6, #0x08]",
+        "    strh r0, [r6, #0x0C]",
+        "    mov r0, #0x00C0",                 # en + IRQ + div 1
+        "    strh r0, [r6, #0x02]",
+        "    strh r0, [r6, #0x06]",
+        "    strh r0, [r6, #0x0A]",
+        "    strh r0, [r6, #0x0E]",
+        "    mov r7, #300",
+        ".burn5:",
+        "    subs r7, r7, #1",
+        "    bne .burn5",
+        "    mov r0, #0",
+        "    strh r0, [r6, #0x02]",
+        "    strh r0, [r6, #0x06]",
+        "    strh r0, [r6, #0x0A]",
+        "    strh r0, [r6, #0x0E]",
+
+        # --- DMA0..DMA3 Immediate 16-bit & 32-bit + IRQ ---
+        # Seed WORK with 0x11223344, 0x55667788
+        "    ldr r1, =WORK",
+        "    ldr r0, =0x11223344",
+        "    str r0, [r1, #0]",
+        "    ldr r0, =0x55667788",
+        "    str r0, [r1, #4]",
+
+        # DMA0: 32-bit IWRAM -> IWRAM (+0x20), IRQ
+        "    str r1, [r4, #0xB0]",             # DMA0SAD
+        "    add r2, r1, #0x20",
+        "    str r2, [r4, #0xB4]",             # DMA0DAD
+        "    mov r0, #2",
+        "    strh r0, [r4, #0xB8]",            # count=2
+        "    ldr r0, =0xC400",                 # en | IRQ | 32-bit | imm
+        "    strh r0, [r4, #0xBA]",
+
+        # DMA1: 16-bit fixed-source fill -> EWRAM, IRQ
+        "    str r1, [r4, #0xBC]",             # DMA1SAD (halfword 0x3344)
+        "    ldr r2, =EWRAM",
+        "    str r2, [r4, #0xC0]",             # DMA1DAD
+        "    mov r0, #4",
+        "    strh r0, [r4, #0xC4]",            # count=4 halfwords
+        "    ldr r0, =0xC100",                 # en | IRQ | 16-bit | src_fixed | imm
+        "    strh r0, [r4, #0xC6]",
+
+        # DMA2: 32-bit ROM -> EWRAM+0x20, IRQ
+        "    ldr r0, =dma_rom_pat",
+        "    str r0, [r4, #0xC8]",             # DMA2SAD
+        "    ldr r2, =EWRAM + 0x20",
+        "    str r2, [r4, #0xCC]",             # DMA2DAD
+        "    mov r0, #2",
+        "    strh r0, [r4, #0xD0]",
+        "    ldr r0, =0xC400",
+        "    strh r0, [r4, #0xD2]",
+
+        # DMA3: 32-bit VBlank DMA (ROM -> WORK+0x40), IRQ
+        "    ldr r0, =dma_vbl_pat",
+        "    str r0, [r4, #0xD4]",             # DMA3SAD
+        "    add r2, r1, #0x40",
+        "    mov r0, #0",
+        "    str r0, [r2]",                    # clear target first
+        "    str r2, [r4, #0xD8]",             # DMA3DAD
+        "    mov r0, #1",
+        "    strh r0, [r4, #0xDC]",
+        "    ldr r0, =0xD400",                 # en | IRQ | timing=VBlank(1) | 32-bit
+        "    strh r0, [r4, #0xDE]",
+
+        # Read DMA3 target BEFORE VBlank (must still be 0!)
+        "    ldr r0, [r2]",
+        "    str r0, [r12], #4",               # [13] = 0 (not fired before VBlank)
+
+        # Wait for VBlank so DMA3 VBlank triggers!
+        ".wait_vbl:",
+        "    ldrh r0, [r4, #0x06]",
+        "    cmp r0, #161",
+        "    blt .wait_vbl",
+
+        "    ldr r0, [r1, #0x24]",             # DMA0 copied word 1
+        "    str r0, [r12], #4",               # [14] = 0x55667788
+        "    ldr r2, =EWRAM",
+        "    ldr r0, [r2, #4]",                # DMA1 fixed-src 16-bit fill
+        "    str r0, [r12], #4",               # [15] = 0x33443344
+        "    ldr r0, [r2, #0x24]",             # DMA2 ROM->EWRAM word 1
+        "    str r0, [r12], #4",               # [16] = 0xFEDCBA98
+        "    ldr r0, [r1, #0x40]",             # DMA3 VBlank target NOW populated!
+        "    str r0, [r12], #4",               # [17] = 0xBEEF2025
+        "    ldr r2, =IRQ_MASK",
+        "    ldr r0, [r2]",
+        "    str r0, [r12], #4",               # [18] = 0x0F78 (all 4 timers + all 4 DMAs!)
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_dt:",
+        "    b halt_dt",
+
+        "irq_tmr_dma:",
+        "    mov r0, #IO",
+        "    add r0, r0, #0x200",
+        "    ldrh r1, [r0, #0x02]",
+        "    strh r1, [r0, #0x02]",            # ack IF
+        "    ldr r2, =IRQ_MASK",
+        "    ldr r3, [r2]",
+        "    orr r3, r3, r1",
+        "    str r3, [r2]",
+        "    bx lr",
+        "    .pool",
+
+        ".align 2",
+        "dma_rom_pat:",
+        "    .word 0x01234567, 0xFEDCBA98",
+        "dma_vbl_pat:",
+        "    .word 0xBEEF2025",
+    ], "\n")
+
+    alloc rom_a := asm.assemble_gba_rom(src_a, {title: "DMA TIMER"})
+    check_true("dma_timer_a finished", run_rom_frames(rom_a, 4))
+    check_hex("DMA0CNT 32b read (CNT_L WO=0)", out_w(0), 0x04000000)
+    check_hex("DMA3CNT 32b read (CNT_L WO=0)", out_w(1), 0x04000000)
+    check_hex("REG_IME 32b read masks bit 0", out_w(2), 0x00000001)
+    alloc t0 := out_w(3)
+    alloc t1 := out_w(4)
+    alloc t2 := out_w(5)
+    alloc t3 := out_w(6)
+    check_true("TM0(1) > TM1(64) > TM2(256) > TM3(1024) > 0", t0 > t1 and t1 > t2 and t2 > t3 and t3 > 0)
+    check_true("TM0/TM1 ~ 64", (t0 // t1) >= 60 and (t0 // t1) <= 68)
+    check_true("TM1/TM2 ~ 4", (t1 // t2) >= 3 and (t1 // t2) <= 5)
+    check_true("TM2/TM3 ~ 4", (t2 // t3) >= 3 and (t2 // t3) <= 5)
+    check_true("TM0 reload >= 0xFFE0", out_w(7) >= 0xFFE0)
+    check_true("TM1 cascade reload >= 0xFFF0", out_w(8) >= 0xFFF0)
+    check_true("TM2 cascade count > 0", out_w(9) > 0)
+    alloc sw_before := out_w(10)
+    alloc sw_imm := out_w(11)
+    alloc sw_after := out_w(12)
+    alloc d_imm := (sw_imm - sw_before) & 0xFFFF
+    alloc d_run := (sw_after - sw_imm) & 0xFFFF
+    check_true("cascade->prescaler no stale jump", d_imm < 64)
+    check_true("cascade->prescaler resumes counting", d_run > 200 and d_run < 4000)
+    check_hex("DMA3 VBlank not early", out_w(13), 0)
+    check_hex("DMA0 32-bit copy", out_w(14), 0x55667788)
+    check_hex("DMA1 16-bit fixed-src fill", out_w(15), 0x33443344)
+    check_hex("DMA2 ROM->EWRAM 32-bit", out_w(16), 0xFEDCBA98)
+    check_hex("DMA3 VBlank triggered", out_w(17), 0xBEEF2025)
+    check_hex("All 4 Timer + all 4 DMA IRQs fired", out_w(18), 0x0F78)
+
+    # Part B: HBlank DMA per-scanline raster split + large immediate DMA + HALTCNT monotonicity
+    alloc src_b := list_join([
+        ".arm",
+        ".equ IO, 0x04000000",
+        ".equ EWRAM, 0x02000000",
+        ".equ PRAM, 0x05000000",
+        ".equ OUT, 0x03000000",
+        ".equ IRQ_VEC, 0x03007FFC",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    mov r4, #IO",
+
+        # Build 160-entry RGB555 backdrop color table in EWRAM (4 distinct bands of 40 lines!)
+        "    ldr r5, =EWRAM",
+        "    mov r9, r5",
+        "    mov r6, #0",
+        ".fill_tbl:",
+        "    ldr r0, =0x001F",                 # Red (0..39)
+        "    cmp r6, #40",
+        "    ldrge r0, =0x03E0",               # Green (40..79)
+        "    cmp r6, #80",
+        "    ldrge r0, =0x7C00",               # Blue (80..119)
+        "    cmp r6, #120",
+        "    ldrge r0, =0x03FF",               # Yellow (120..159)
+        "    strh r0, [r9], #2",
+        "    add r6, r6, #1",
+        "    cmp r6, #164",
+        "    blt .fill_tbl",
+
+        # Wait for VBlank (VCOUNT == 160), set initial PRAM[0]=Red, unblank Mode 0,
+        # and arm DMA0 HBlank repeat transfer (1 halfword per HBlank -> PRAM[0])!
+        "    mov r0, #0x0000",                 # Mode 0, backdrop only, unblanked
+        "    strh r0, [r4, #0x00]",
+        ".wait_vb0:",
+        "    ldrh r0, [r4, #0x06]",
+        "    cmp r0, #160",
+        "    bne .wait_vb0",
+        "    ldr r1, =PRAM",
+        "    mov r0, #0x001F",                 # Red for scanline 0
+        "    strh r0, [r1]",
+        "    add r0, r5, #2",                  # table[1] for scanline 1..159
+        "    str r0, [r4, #0xB0]",             # DMA0SAD
+        "    str r1, [r4, #0xB4]",             # DMA0DAD = PRAM[0]
+        "    mov r0, #1",
+        "    strh r0, [r4, #0xB8]",            # count = 1 halfword
+        "    ldr r0, =0xA240",                 # en | timing=HBlank(2) | repeat | dst=fixed | 16-bit
+        "    strh r0, [r4, #0xBA]",
+
+        # Wait until scanline 160 of the rendered frame (next VBlank)
+        ".wait_end_vb:",
+        "    ldrh r0, [r4, #0x06]",
+        "    cmp r0, #160",
+        "    bge .wait_end_vb",
+        ".wait_vb1:",
+        "    ldrh r0, [r4, #0x06]",
+        "    cmp r0, #160",
+        "    blt .wait_vb1",
+        # Disable DMA0 HBlank now that frame is captured
+        "    mov r0, #0",
+        "    strh r0, [r4, #0xBA]",
+
+        # Large immediate DMA3 (4096 x 32-bit = 8194 cycles!) followed by HALTCNT wake on VBlank IRQ
+        "    ldr r0, =irq_halt_ok",
+        "    ldr r1, =IRQ_VEC",
+        "    str r0, [r1]",
+        "    mov r0, #0x0008",
+        "    strh r0, [r4, #0x04]",            # DISPSTAT VBlank IRQ
+        "    add r7, r4, #0x200",
+        "    mov r0, #0x0001",
+        "    strh r0, [r7, #0x00]",            # IE = VBlank
+        "    strh r0, [r7, #0x02]",            # clear IF
+        "    strh r0, [r7, #0x08]",            # IME = 1
+
+        "    ldr r0, =EWRAM + 0x1000",
+        "    str r0, [r4, #0xD4]",
+        "    ldr r0, =EWRAM + 0x8000",
+        "    str r0, [r4, #0xD8]",
+        "    ldr r0, =4096",
+        "    strh r0, [r4, #0xDC]",
+        "    ldr r0, =0x8400",                 # immediate 32-bit DMA3 (4096 words!)
+        "    strh r0, [r4, #0xDE]",
+
+        "    add r8, r4, #0x300",
+        "    mov r0, #0",
+        "    strb r0, [r8, #0x01]",            # HALTCNT = 0 -> wakes on next VBlank IRQ!
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_hb:",
+        "    b halt_hb",
+
+        "irq_halt_ok:",
+        "    mov r0, #IO",
+        "    add r0, r0, #0x200",
+        "    ldrh r1, [r0, #0x02]",
+        "    strh r1, [r0, #0x02]",
+        "    ldr r2, =OUT",
+        "    mov r3, #1",
+        "    str r3, [r2]",
+        "    bx lr",
+        "    .pool",
+    ], "\n")
+
+    alloc rom_b := asm.assemble_gba_rom(src_b, {title: "HBLANK DMA"})
+    gba.set_palette(1)
+    gba.load_rom(rom_b)
+    # Step frame-by-frame checking cycle monotonicity and capturing raster-split frame!
+    alloc prev_cyc := 0
+    alloc mono_ok := true
+    alloc got_split := false
+    alloc f := 0
+    loop f < 5 {
+        gba.step_frame()
+        alloc cur_cyc := gba.get_cycle_count()
+        if cur_cyc <= prev_cyc {
+            mono_ok := false
+        }
+        prev_cyc := cur_cyc
+        alloc fb := gba.get_fb()
+        alloc c10 := fb[10 * 240 + 120]
+        alloc c50 := fb[50 * 240 + 120]
+        alloc c90 := fb[90 * 240 + 120]
+        alloc c130 := fb[130 * 240 + 120]
+        if c10 == 0xFF0000 and c50 == 0x00FF00 and c90 == 0x0000FF and c130 == 0xFFFF00 {
+            got_split := true
+        }
+        f += 1
+    }
+    check_true("HBlank DMA raster split 4 bands", got_split)
+    check_true("Large DMA + HALTCNT cycle monotonicity", mono_ok)
+    check_eq("Large DMA + HALTCNT woke via VBlank IRQ", out_w(0), 1)
+    check_hex("Large DMA + HALTCNT completed", gba.peek32(DONE_ADDR), DONE_MAGIC)
+    gba.set_palette(0)
+    return none
+}
+
+# === 6. Full 240x160 PPU Verification ========================================
+
+proc test_ppu() {
+    # Use Raw palette for exact pixel RGB assertions, then explicitly test LCD vs Raw!
+    gba.set_palette(1)
+
+    # --- Test 6A: Mode 0 (BG0 4bpp + BG1 8bpp + scroll + H/V flip + priority)
+    #              + Windows (WIN0 > WIN1 > OBJWIN > WINOUT)
+    #              + Alpha Blending (BG0 over BG1, backdrop non-self-blending,
+    #                semi-transparent OBJ, Brightness Increase & Decrease)
+    #              + Mosaic (BG + OBJ) + 8-bit VRAM/PRAM/OAM write rules ---
+    alloc src_m0 := list_join([
+        ".arm",
+        ".equ IO, 0x04000000",
+        ".equ PRAM, 0x05000000",
+        ".equ VRAM, 0x06000000",
+        ".equ OAM, 0x07000000",
+        ".equ OUT, 0x03000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    mov r4, #IO",
+        "    ldr r5, =PRAM",
+        "    ldr r6, =VRAM",
+        "    ldr r7, =OAM",
+        "    ldr r12, =OUT",
+
+        # --- 8-bit VRAM / PRAM / OAM write rules ---
+        "    mov r0, #0x0000",                 # Mode 0
+        "    strh r0, [r4, #0x00]",
+        "    mov r0, #0x5A",
+        "    strb r0, [r5, #2]",               # PRAM 8-bit write -> duplicates 0x5A5A
+        "    ldrh r1, [r5, #2]",
+        "    str r1, [r12], #4",               # [0] = 0x5A5A
+        "    mov r0, #0x3C",
+        "    strb r0, [r6, #0]",               # BG VRAM 8-bit write -> duplicates 0x3C3C
+        "    ldrh r1, [r6, #0]",
+        "    str r1, [r12], #4",               # [1] = 0x3C3C
+        "    ldr r0, =0x1234",
+        "    add r8, r6, #0x10000",            # OBJ VRAM
+        "    strh r0, [r8, #0]",
+        "    mov r1, #0xFF",
+        "    strb r1, [r8, #0]",               # OBJ VRAM 8-bit write -> IGNORED!
+        "    ldrh r2, [r8, #0]",
+        "    str r2, [r12], #4",               # [2] = 0x1234
+        "    strh r0, [r7, #0]",
+        "    strb r1, [r7, #0]",               # OAM 8-bit write -> IGNORED!
+        "    ldrh r2, [r7, #0]",
+        "    str r2, [r12], #4",               # [3] = 0x1234
+        "    mov r0, #0",
+        "    strh r0, [r6, #0]",
+        "    strh r0, [r8, #0]",
+        "    strh r0, [r7, #0]",
+
+        # Hide all 128 OAM entries
+        "    mov r0, #0x0200",
+        "    mov r1, #0",
+        ".hide_oam:",
+        "    strh r0, [r7, r1]",
+        "    add r1, r1, #8",
+        "    cmp r1, #1024",
+        "    blt .hide_oam",
+
+        # Palettes (RGB555):
+        # BG[0]=Blue(0x7C00), BG[1]=Red(0x001F), BG[2]=Green(0x03E0), BG[3]=White(0x7FFF)
+        # OBJ[1]=Red(0x001F), OBJ[2]=Green(0x03E0), OBJ[3]=Yellow(0x03FF)
+        "    ldr r0, =0x7C00",
+        "    strh r0, [r5, #0]",
+        "    ldr r0, =0x001F",
+        "    strh r0, [r5, #2]",
+        "    ldr r0, =0x03E0",
+        "    strh r0, [r5, #4]",
+        "    ldr r0, =0x7FFF",
+        "    strh r0, [r5, #6]",
+        "    add r8, r5, #0x200",
+        "    ldr r0, =0x001F",
+        "    strh r0, [r8, #2]",
+        "    ldr r0, =0x03E0",
+        "    strh r0, [r8, #4]",
+        "    ldr r0, =0x03FF",
+        "    strh r0, [r8, #6]",
+
+        # BG0 4bpp tiles (CBB 0 = 0x06000000):
+        #   Tile 1: solid color 1 (Red, 0x11111111)
+        #   Tile 2: left pixel color 1, rest color 2 (tests H-flip!)
+        "    add r1, r6, #32",                 # Tile 1
+        "    ldr r0, =0x11111111",
+        "    mov r2, #8",
+        ".t1:",
+        "    str r0, [r1], #4",
+        "    subs r2, r2, #1",
+        "    bne .t1",
+        "    add r1, r6, #64",                 # Tile 2: px0=1, px1..7=2 -> 0x22222221
+        "    ldr r0, =0x22222221",
+        "    mov r2, #8",
+        ".t2:",
+        "    str r0, [r1], #4",
+        "    subs r2, r2, #1",
+        "    bne .t2",
+
+        # BG1 8bpp tile 1 (CBB 1 = 0x06004000): solid color 2 (Green, 0x02020202)
+        "    ldr r1, =VRAM + 0x4040",          # CBB 1 + tile 1 (64 bytes/tile)
+        "    ldr r0, =0x02020202",
+        "    mov r2, #16",
+        ".t1_8:",
+        "    str r0, [r1], #4",
+        "    subs r2, r2, #1",
+        "    bne .t1_8",
+
+        # BG0 map (SBB 28 = 0x0600E000):
+        #   (0,0) = tile 1 (Red), (1,0) = tile 2 H-flipped (0x0402), (2,0) = tile 1 (Red)
+        "    add r1, r6, #0xE000",
+        "    mov r0, #1",
+        "    strh r0, [r1, #0]",               # x=0..7: Red
+        "    ldr r0, =0x0402",                 # x=8..15: tile 2 H-flipped (px7=Red, px0..6=Green!)
+        "    strh r0, [r1, #2]",
+        "    mov r0, #1",
+        "    strh r0, [r1, #4]",               # x=16..23: Red
+
+        # BG1 map (SBB 29 = 0x0600E800): fill row 0..3 with tile 1 (Green)
+        "    add r1, r6, #0xE800",
+        "    mov r0, #1",
+        "    mov r2, #128",
+        ".m1:",
+        "    strh r0, [r1], #2",
+        "    subs r2, r2, #1",
+        "    bne .m1",
+
+        # OBJ tiles (0x06010000):
+        #   Tile 1 (4bpp): solid color 3 (Yellow, 0x33333333)
+        #   Tile 2 (8bpp): solid color 1 (Red, 0x01010101)
+        "    ldr r1, =VRAM + 0x10020",         # Tile 1 (4bpp)
+        "    ldr r0, =0x33333333",
+        "    mov r2, #8",
+        ".ot1:",
+        "    str r0, [r1], #4",
+        "    subs r2, r2, #1",
+        "    bne .ot1",
+        "    ldr r1, =VRAM + 0x10040",         # Tile 2 (8bpp = 64 bytes)
+        "    ldr r0, =0x01010101",
+        "    mov r2, #16",
+        ".ot2:",
+        "    str r0, [r1], #4",
+        "    subs r2, r2, #1",
+        "    bne .ot2",
+
+        # OAM[0]: Regular 4bpp 8x8 Yellow sprite at (40, 0), prio 0
+        "    mov r0, #0",
+        "    strh r0, [r7, #0]",
+        "    mov r0, #40",
+        "    strh r0, [r7, #2]",
+        "    mov r0, #1",                      # tile 1, prio 0
+        "    strh r0, [r7, #4]",
+
+        # OAM[1]: Semi-transparent 8bpp 8x8 Red sprite at (56, 0), prio 0 (obj_mode=1)
+        "    ldr r0, =0x2400",                 # 8bpp | semi-transparent(0x0400) | y=0
+        "    strh r0, [r7, #8]",
+        "    mov r0, #56",
+        "    strh r0, [r7, #10]",
+        "    mov r0, #2",                      # tile 2, prio 0
+        "    strh r0, [r7, #12]",
+
+        # OAM[2]: Affine double-size 4bpp 8x8 (16x16 bbox!) Yellow sprite at (80, 0), Matrix 0 (2x zoom = PA=0x80, PD=0x80)
+        "    ldr r0, =0x0300",                 # affine(0x100) | double-size(0x200) | y=0
+        "    strh r0, [r7, #16]",
+        "    mov r0, #80",                     # x=80..95, matrix 0
+        "    strh r0, [r7, #18]",
+        "    mov r0, #1",                      # tile 1
+        "    strh r0, [r7, #20]",
+        "    mov r0, #0x0080",                 # PA = 0.5 (2x zoom!), PB = 0, PC = 0, PD = 0.5
+        "    strh r0, [r7, #6]",
+        "    mov r1, #0",
+        "    strh r1, [r7, #14]",
+        "    strh r1, [r7, #22]",
+        "    strh r0, [r7, #30]",
+
+        # OAM[3]: OBJWIN mask sprite (obj_mode=2) at (120, 0), 8x8
+        "    ldr r0, =0x0800",                 # obj_mode=2 (OBJWIN), y=0
+        "    strh r0, [r7, #24]",
+        "    mov r0, #120",
+        "    strh r0, [r7, #26]",
+        "    mov r0, #1",
+        "    strh r0, [r7, #28]",
+
+        # Configure BG0 (prio 0, CBB 0, SBB 28, 4bpp), BG1 (prio 1, CBB 1, SBB 29, 8bpp)
+        "    ldr r0, =0x1C00",
+        "    strh r0, [r4, #0x08]",
+        "    ldr r0, =0x1D85",                 # prio 1 | CBB 1 (0x04) | 8bpp (0x80) | SBB 29 (0x1D00)
+        "    strh r0, [r4, #0x0A]",
+
+        # Semi-transparent OBJ blend target2 = BG1 (0x0200), BLDCNT mode 0, EVA=8, EVB=8
+        "    ldr r0, =0x0200",
+        "    strh r0, [r4, #0x50]",
+        "    ldr r0, =0x0808",
+        "    strh r0, [r4, #0x52]",
+
+        # DISPCNT = Mode 0 | 1D OBJ | BG0 | BG1 | OBJ (0x1340)
+        "    ldr r0, =0x1340",
+        "    strh r0, [r4, #0x00]",
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "halt_p0:",
+        "    b halt_p0",
+        "    .pool",
+    ], "\n")
+
+    alloc rom_m0 := asm.assemble_gba_rom(src_m0, {title: "PPU MODE0"})
+    check_true("ppu_m0 init done", run_rom_frames(rom_m0, 2))
+    gba.step_frame() # Render one complete visible frame (y=0..159) after init finishes
+    # Verify 8-bit write rules
+    check_hex("PRAM 8-bit dup", out_w(0), 0x5A5A)
+    check_hex("BG VRAM 8-bit dup", out_w(1), 0x3C3C)
+    check_hex("OBJ VRAM 8-bit ignored", out_w(2), 0x1234)
+    check_hex("OAM 8-bit ignored", out_w(3), 0x1234)
+
+    alloc fb := gba.get_fb()
+    check_hex("Mode0 BG0 4bpp Red (0,0)", fb[0], 0xFF0000)
+    check_hex("Mode0 BG0 H-flip px0 Green (8,0)", fb[8], 0x00FF00)
+    check_hex("Mode0 BG0 H-flip px7 Red (15,0)", fb[15], 0xFF0000)
+    check_hex("Mode0 BG1 8bpp Green (32,0)", fb[32], 0x00FF00)
+    check_hex("Mode0 Backdrop Blue (0,40)", fb[40 * 240], 0x0000FF)
+    check_hex("Mode0 Regular 4bpp OBJ Yellow (42,2)", fb[2 * 240 + 42], 0xFFFF00)
+    # Semi-transparent Red (0xFF0000) over Green BG1 (0x00FF00), EVA=8, EVB=8 -> (127, 127, 0) = 0x7F7F00!
+    check_hex("Mode0 Semi-trans 8bpp OBJ blend", fb[2 * 240 + 58], 0x7F7F00)
+    # Affine double-size 2x zoom sprite at x=80..95, y=0..15 -> yellow across entire 16x16!
+    check_hex("Mode0 Affine double-size OBJ (81,1)", fb[1 * 240 + 81], 0xFFFF00)
+    check_hex("Mode0 Affine double-size OBJ (94,14)", fb[14 * 240 + 94], 0xFFFF00)
+
+    # Test OBJ priority behind BG1 (OAM[0] prio=2 behind BG1 prio=1) & 1D vs 2D 16x16 OBJ mapping!
+    alloc oi := 0
+    loop oi < 8 {
+        gba.poke32(0x060100C0 + (oi << 2), 0x11111111) # OBJ tile 6 (1D row 1): Red
+        gba.poke32(0x06010480 + (oi << 2), 0x33333333) # OBJ tile 36 (2D row 1): Yellow
+        oi += 1
+    }
+    gba.poke16(0x07000020, 0x0000)            # OAM[4]: 16x16 square, y=0
+    gba.poke16(0x07000022, 0x4000 | 140)      # size=1 (16x16), x=140
+    gba.poke16(0x07000024, 0x0004)            # base tile 4, prio 0
+    gba.poke16(0x07000004, 0x0801)            # OAM[0] prio=2 (behind BG1 prio=1!)
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Mode0 OBJ prio 2 behind BG1 prio 1", fb[2 * 240 + 42], 0x00FF00)
+    check_hex("Mode0 1D 16x16 OBJ row 1 uses tile 6 (Red)", fb[10 * 240 + 142], 0xFF0000)
+    gba.poke16(0x04000000, 0x1300)            # Switch to 2D OBJ mapping (bit 6 = 0)
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Mode0 2D 16x16 OBJ row 1 uses tile 36 (Yellow)", fb[10 * 240 + 142], 0xFFFF00)
+    gba.poke16(0x07000004, 0x0001)            # Restore OAM[0] prio 0
+    gba.poke16(0x07000020, 0x0200)            # Hide OAM[4]
+    gba.poke16(0x04000000, 0x1340)            # Restore 1D OBJ mapping
+
+    # Test BG0 scroll (HOFS=8 -> x=0 now shows tile 2 H-flipped Green!)
+    gba.poke16(0x04000010, 8)
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Mode0 BG0 HOFS=8 scroll", fb[0], 0x00FF00)
+    gba.poke16(0x04000010, 0)
+
+    # Test Windows: WIN0 (x=0..8, y=0..8) hides BG0 (shows BG1 Green);
+    # WIN1 (x=0..16, y=0..8) shows BG0 (lower prio than WIN0!);
+    # OBJWIN (sprite at x=120..128) hides BG1 (shows Backdrop Blue);
+    # WINOUT shows BG1 only (hides BG0 -> x=16..24 becomes Green)!
+    gba.poke16(0x04000040, (0 << 8) | 8)      # WIN0H = 0..8
+    gba.poke16(0x04000044, (0 << 8) | 8)      # WIN0V = 0..8
+    gba.poke16(0x04000042, (0 << 8) | 16)     # WIN1H = 0..16
+    gba.poke16(0x04000046, (0 << 8) | 8)      # WIN1V = 0..8
+    gba.poke16(0x04000048, (0x03 << 8) | 0x02) # WININ: WIN0=BG1 only, WIN1=BG0+BG1
+    gba.poke16(0x0400004A, (0x00 << 8) | 0x02) # WINOUT: OBJWIN=none(BD), WINOUT=BG1 only
+    gba.poke16(0x04000000, 0xF340)            # enable WIN0 + WIN1 + OBJWIN
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("WIN0 > WIN1 hides BG0 (2,2)", fb[2 * 240 + 2], 0x00FF00)
+    check_hex("WIN1 shows BG0 H-flip Red (15,2)", fb[2 * 240 + 15], 0xFF0000)
+    check_hex("WINOUT hides BG0 (18,2)", fb[2 * 240 + 18], 0x00FF00)
+    check_hex("OBJWIN hides BG1 -> Backdrop (122,2)", fb[2 * 240 + 122], 0x0000FF)
+
+    # Disable windows, test Alpha Blend (BG0 over BG1) + Backdrop non-self-blending + Brightness up/down!
+    gba.poke16(0x04000000, 0x1340)
+    # Alpha blend: tgt1 = BG0|BD (0x21), tgt2 = BG1|BD (0x22), mode = 1 (0x0040), EVA=8, EVB=8
+    gba.poke16(0x04000050, 0x2261)
+    gba.poke16(0x04000052, 0x0808)
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Alpha Blend BG0(Red)+BG1(Green)", fb[0], 0x7F7F00)
+    # Backdrop (Blue 0x0000FF) with tgt1=BD & tgt2=BD MUST NOT self-blend!
+    check_hex("Backdrop non-self-blending", fb[40 * 240], 0x0000FF)
+
+    # Brightness Increase (mode 2, tgt1=BG0|BD=0x21, EVY=8): Red(255,0,0) -> (255, 127, 127)
+    gba.poke16(0x04000050, 0x00A1)
+    gba.poke16(0x04000054, 8)
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Brightness Increase Red->Pink", fb[0], 0xFF7F7F)
+
+    # Brightness Decrease (mode 3, tgt1=BG0|BD=0x21, EVY=8): Red(255,0,0) -> (128, 0, 0)
+    gba.poke16(0x04000050, 0x00E1)
+    gba.poke16(0x04000054, 8)
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Brightness Decrease Red->DarkRed", fb[0], 0x800000)
+
+    # BG Mosaic + OBJ Mosaic: enable mosaic on BG0 (bit 6) and OAM[0] (bit 12), 4x4 (0x3333)
+    gba.poke16(0x04000050, 0)                 # blend off
+    gba.poke16(0x04000008, 0x1C40)            # BG0 mosaic enable
+    # Put tile 2 (px0=Red, px1..7=Green) at BG0 (0,0) -> with H-mosaic 4, px 0..3 all become Red!
+    gba.poke16(0x0600E000, 2)
+    gba.poke16(0x0400004C, 0x3333)            # BG 4x4, OBJ 4x4
+    # Put striped pattern in OBJ tile 1 (px0=3 Yellow, px1..7=1 Red) and enable OBJ mosaic on OAM[0]
+    gba.poke32(0x06010020, 0x11111113)
+    gba.poke16(0x07000000, 0x1000)            # OAM[0] mosaic bit 12
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("BG Mosaic 4x4 holds px0 at px3", fb[3], 0xFF0000)
+    check_hex("BG Mosaic 4x4 switches at px4", fb[4], 0x00FF00)
+    check_hex("OBJ Mosaic 4x4 holds px0 at px3", fb[43], 0xFFFF00)
+    check_hex("OBJ Mosaic 4x4 switches at px4", fb[44], 0xFF0000)
+
+    # Forced Blank (DISPCNT bit 7 = 0x0080) -> solid white 0xFFFFFF
+    gba.poke16(0x04000000, 0x0080)
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Forced Blank (0,0) white", fb[0], 0xFFFFFF)
+    check_hex("Forced Blank (120,80) white", fb[80 * 240 + 120], 0xFFFFFF)
+
+    # --- Test 6B: Modes 1, 2 (Affine BG2/BG3 + PA..PD + BG2X/Y stepping + wrap),
+    #              Modes 3, 4 (pages 0 & 1), 5 (pages 0 & 1) + LCD vs Raw palette ---
+    gba.poke16(0x04000008, 0x1C00)            # BG0 prio 0, SBB 28
+    gba.poke16(0x0400000C, 0x3F01)            # BG2: prio 1, CBB 0, wrap(0x2000), SBB 31(0x1F00), 128x128
+    gba.poke16(0x0400000E, 0x1F02)            # BG3: prio 2, CBB 0, no-wrap, SBB 31, 128x128
+    # Write 8bpp affine tiles at CBB 0: tile 1 = color 1 (Red), tile 2 = color 2 (Green)
+    alloc ti := 0
+    loop ti < 16 {
+        gba.poke32(0x06000040 + (ti << 2), 0x01010101)
+        gba.poke32(0x06000080 + (ti << 2), 0x02020202)
+        ti += 1
+    }
+    # BG2/BG3 16x16 affine map at SBB 31 (0x0600F800):
+    #   (0,0) = tile 1 (Red), (1,0) = tile 2 (Green), (0,1) = tile 2 (Green), rest = 0
+    gba.poke16(0x0600F800, 0x0201)            # tile(0,0)=1, tile(1,0)=2
+    gba.poke16(0x0600F810, 0x0002)            # tile(0,1)=2
+    # Mode 1: BG0 + Affine BG2 (90-degree rotation / 2x scale: PA=0, PB=0x100, PC=0x100, PD=0)
+    #   tex_x = 0*x + 1*y = y, tex_y = 1*x + 0*y = x!
+    #   So screen (10, 2) samples tex (2, 10) -> tile(0,1) = Green!
+    #   And screen (2, 10) samples tex (10, 2) -> tile(1,0) = Green!
+    #   And screen (2, 2) samples tex (2, 2) -> tile(0,0) = Red!
+    gba.poke16(0x0600E000, 0)                 # clear BG0 (0,0) so BG2 shows through
+    gba.poke16(0x0600E002, 0)
+    gba.poke16(0x04000020, 0x0000)            # BG2PA = 0
+    gba.poke16(0x04000022, 0x0100)            # BG2PB = 1.0 (steps tex_x by +1 per scanline!)
+    gba.poke16(0x04000024, 0x0100)            # BG2PC = 1.0 (steps tex_y by +1 per pixel!)
+    gba.poke16(0x04000026, 0x0000)            # BG2PD = 0
+    gba.poke32(0x04000028, 0)                 # BG2X = 0
+    gba.poke32(0x0400002C, 0)                 # BG2Y = 0
+    gba.poke16(0x04000000, 0x0501)            # Mode 1 | BG0 | BG2
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Mode1 Affine BG2 (2,2)->tile(0,0) Red", fb[2 * 240 + 2], 0xFF0000)
+    check_hex("Mode1 Affine BG2 (10,2)->tile(0,1) Green", fb[2 * 240 + 10], 0x00FF00)
+    check_hex("Mode1 Affine BG2 (2,10)->tile(1,0) Green", fb[10 * 240 + 2], 0x00FF00)
+    # Wraparound at x=130 (130 & 127 = 2), y=2 -> tile(0,0) Red!
+    check_hex("Mode1 Affine BG2 wraparound (130,2)", fb[2 * 240 + 130], 0xFF0000)
+
+    # Mode 2: Affine BG2 (wrap) + Affine BG3 (no-wrap, 2x zoom: PA=0x80, PD=0x80, BG3X=0, BG3Y=0)
+    gba.poke16(0x04000030, 0x0080)            # BG3PA = 0.5 (2x zoom!)
+    gba.poke16(0x04000032, 0x0000)
+    gba.poke16(0x04000034, 0x0000)
+    gba.poke16(0x04000036, 0x0080)            # BG3PD = 0.5
+    gba.poke32(0x04000038, 0)
+    gba.poke32(0x0400003C, 0)
+    gba.poke16(0x04000000, 0x0802)            # Mode 2 | BG3 only
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Mode2 Affine BG3 2x zoom (14,14) Red", fb[14 * 240 + 14], 0xFF0000)
+    check_hex("Mode2 Affine BG3 2x zoom (20,2) Green", fb[2 * 240 + 20], 0x00FF00)
+    # Out-of-bounds (no wrap) at x=200, y=100 -> Backdrop Blue
+    check_hex("Mode2 Affine BG3 no-wrap backdrop", fb[100 * 240 + 200], 0x0000FF)
+
+    # Restore identity BG2 affine matrix for bitmap modes 3, 4, 5
+    gba.poke16(0x04000020, 0x0100)
+    gba.poke16(0x04000022, 0x0000)
+    gba.poke16(0x04000024, 0x0000)
+    gba.poke16(0x04000026, 0x0100)
+    gba.poke32(0x04000028, 0)
+    gba.poke32(0x0400002C, 0)
+
+    # Mode 3: 240x160 15-bit direct bitmap
+    alloc mid_c5 := rgb555(16, 20, 10)
+    gba.poke16(0x06000000 + ((5 * 240 + 10) << 1), mid_c5)
+    gba.poke16(0x04000000, 0x0403)            # Mode 3 | BG2
+    gba.step_frame()
+    fb := gba.get_fb()
+    alloc raw_px := rgb555_to_raw(mid_c5)
+    check_hex("Mode3 direct RGB555 (Raw)", fb[5 * 240 + 10], raw_px)
+
+    # LCD vs Raw palette toggle!
+    gba.set_palette(0)
+    gba.step_frame()
+    alloc lcd_px := gba.get_fb()[5 * 240 + 10]
+    check_ne("LCD palette differs from Raw on mid-tone", lcd_px, raw_px)
+    check_true("LCD palette non-black", lcd_px != 0)
+    gba.set_palette(1)
+
+    # Mode 4: 240x160 8bpp paletted bitmap, page 0 (0x06000000) & page 1 (0x0600A000)
+    gba.poke16(0x06000000 + 2 * 240 + 4, 0x0101)     # page 0: color 1 (Red)
+    gba.poke16(0x0600A000 + 2 * 240 + 4, 0x0202)     # page 1: color 2 (Green)
+    gba.poke16(0x04000000, 0x0404)                   # Mode 4 page 0
+    gba.step_frame()
+    check_hex("Mode4 page 0 Red", gba.get_fb()[2 * 240 + 4], 0xFF0000)
+    gba.poke16(0x04000000, 0x0414)                   # Mode 4 page 1
+    gba.step_frame()
+    check_hex("Mode4 page 1 Green", gba.get_fb()[2 * 240 + 4], 0x00FF00)
+
+    # Mode 5: 160x128 15-bit bitmap, page 0 & page 1 + out-of-bounds backdrop!
+    gba.poke16(0x06000000 + ((3 * 160 + 6) << 1), 0x001F) # page 0: Red
+    gba.poke16(0x0600A000 + ((3 * 160 + 6) << 1), 0x03E0) # page 1: Green
+    gba.poke16(0x04000000, 0x0405)                   # Mode 5 page 0
+    gba.step_frame()
+    fb := gba.get_fb()
+    check_hex("Mode5 page 0 Red (6,3)", fb[3 * 240 + 6], 0xFF0000)
+    check_hex("Mode5 out-of-bounds x=200 backdrop", fb[3 * 240 + 200], 0x0000FF)
+    check_hex("Mode5 out-of-bounds y=140 backdrop", fb[140 * 240 + 10], 0x0000FF)
+    gba.poke16(0x04000000, 0x0415)                   # Mode 5 page 1
+    gba.step_frame()
+    check_hex("Mode5 page 1 Green (6,3)", gba.get_fb()[3 * 240 + 6], 0x00FF00)
+
+    # Restore default LCD palette mode for subsequent suites!
+    gba.set_palette(0)
+    return none
+}
+
+# === 7. Stereo APU (Direct Sound FIFO A/B + PSG CH1..4 + SOUNDBIAS + CRC) ====
+
+proc test_apu() {
+    # Part A: Direct Sound FIFO A (DMA1 + Timer 0, Left) & FIFO B (DMA2 + Timer 1, Right)
+    #         + deterministic crc32_audio() + SWI 0x19 SoundBias!
+    alloc src_ds := list_join([
+        ".arm",
+        ".equ IO, 0x04000000",
+        ".equ OUT, 0x03000000",
+        "entry:",
+        "    mov r4, #IO",
+        "    ldr r12, =OUT",
+
+        # Check default SOUNDBIAS (0x0200) & SWI 0x19 SoundBias
+        "    ldrh r0, [r4, #0x88]",
+        "    str r0, [r12], #4",               # [0] default = 0x0200
+        "    mov r0, #0",
+        "    swi #0x190000",                   # SoundBias(0) -> 0x0000
+        "    ldrh r0, [r4, #0x88]",
+        "    str r0, [r12], #4",               # [1] = 0x0000
+        "    mov r0, #1",
+        "    swi #0x190000",                   # SoundBias(1) -> 0x0200
+        "    ldrh r0, [r4, #0x88]",
+        "    str r0, [r12], #4",               # [2] = 0x0200
+
+        # Master enable
+        "    mov r0, #0x0080",
+        "    strh r0, [r4, #0x84]",            # SOUNDCNT_X
+        # SOUNDCNT_H: DS-A 100% Left Timer0 Reset | DS-B 100% Right Timer1 Reset = 0xDA0C
+        "    ldr r0, =0xDA0C",
+        "    strh r0, [r4, #0x82]",
+
+        # DMA1 -> FIFO_A (0x040000A0), special FIFO timing, src=pcm_pos
+        "    ldr r0, =pcm_pos",
+        "    str r0, [r4, #0xBC]",
+        "    add r1, r4, #0xA0",
+        "    str r1, [r4, #0xC0]",
+        "    mov r0, #0",
+        "    strh r0, [r4, #0xC4]",
+        "    ldr r0, =0xB640",                 # en | FIFO | 32b | repeat | dst fixed
+        "    strh r0, [r4, #0xC6]",
+
+        # DMA2 -> FIFO_B (0x040000A4), special FIFO timing, src=pcm_neg
+        "    ldr r0, =pcm_neg",
+        "    str r0, [r4, #0xC8]",
+        "    add r1, r4, #0xA4",
+        "    str r1, [r4, #0xCC]",
+        "    mov r0, #0",
+        "    strh r0, [r4, #0xD0]",
+        "    ldr r0, =0xB640",
+        "    strh r0, [r4, #0xD2]",
+
+        # Timer 0 & Timer 1 at 16384 Hz (reload 0xFC00)
+        "    add r5, r4, #0x100",
+        "    ldr r0, =0xFC00",
+        "    strh r0, [r5, #0x00]",
+        "    strh r0, [r5, #0x04]",
+        "    mov r0, #0x0080",
+        "    strh r0, [r5, #0x02]",
+        "    strh r0, [r5, #0x06]",
+
+        "loop_ds:",
+        "    b loop_ds",
+        "    .pool",
+
+        ".align 2",
+        "pcm_pos:",
+        "    .space 2048, 0x3C",               # +60 signed PCM
+        "pcm_neg:",
+        "    .space 2048, 0xC4",               # -60 signed PCM
+    ], "\n")
+
+    alloc rom_ds := asm.assemble_gba_rom(src_ds, {title: "APU DS"})
+    gba.load_rom(rom_ds)
+    gba.step_frame()
+    gba.step_frame()
+    check_hex("SOUNDBIAS default", out_w(0), 0x0200)
+    check_hex("SWI SoundBias(0)", out_w(1), 0x0000)
+    check_hex("SWI SoundBias(1)", out_w(2), 0x0200)
+
+    alloc al := gba.get_audio_len()
+    alloc ab := gba.get_audio_buf()
+    check_true("APU frame produces ~1476 stereo ints", al >= 1400 and (al & 1) == 0)
+    alloc pos_l := 0
+    alloc neg_r := 0
+    alloc i := 0
+    loop i < al {
+        if ab[i] > 1000 { pos_l += 1 }
+        if ab[i + 1] < -1000 { neg_r += 1 }
+        i += 2
+    }
+    check_true("Direct Sound FIFO A Left positive samples", pos_l > 500)
+    check_true("Direct Sound FIFO B Right negative samples", neg_r > 500)
+    alloc crc_ds_1 := gba.crc32_audio()
+    check_ne("Direct Sound crc32_audio non-zero", crc_ds_1, 0)
+
+    # Determinism check: second fresh run must yield bit-exact same audio CRC!
+    gba.load_rom(rom_ds)
+    gba.step_frame()
+    gba.step_frame()
+    alloc crc_ds_2 := gba.crc32_audio()
+    check_hex("crc32_audio deterministic across runs", crc_ds_2, crc_ds_1)
+
+    # Part B: Legacy PSG CH1 (sweep + pulse), CH2 (pulse + panning),
+    #         CH3 (2-bank 64-sample Wave RAM + 75% vol), CH4 (LFSR noise)
+    alloc src_idle := list_join([
+        ".arm",
+        "entry:",
+        "    b entry",
+    ], "\n")
+    alloc rom_idle := asm.assemble_gba_rom(src_idle, {title: "APU PSG"})
+    gba.load_rom(rom_idle)
+
+    # Master enable + PSG 100% (SOUNDCNT_H=2) + all L+R vol 7 (SOUNDCNT_L=0xFF77)
+    gba.poke8(0x04000084, 0x80)
+    gba.poke16(0x04000082, 0x0002)
+    gba.poke16(0x04000080, 0xFF77)
+
+    # --- CH1: Pulse + upward sweep -> active then silences on overflow ---
+    gba.poke8(0x04000060, 0x12)               # NR10: period=1, inc, shift=2 (*1.25/step)
+    gba.poke8(0x04000062, 0x80)               # NR11: 50% duty
+    gba.poke8(0x04000063, 0xF0)               # NR12: vol=15
+    gba.poke8(0x04000064, 0x00)               # NR13: freq lo
+    gba.poke8(0x04000065, 0x82)               # NR14: trigger, freq=0x200 (512)
+    gba.step_frame()
+    check_eq("PSG CH1 active in SOUNDCNT_X", gba.peek8(0x04000084) & 1, 1)
+    al := gba.get_audio_len()
+    ab := gba.get_audio_buf()
+    alloc ch1_nz := 0
+    i := 0
+    loop i < al {
+        if ab[i] != 0 { ch1_nz += 1 }
+        i += 2
+    }
+    check_true("PSG CH1 produces non-zero audio", ch1_nz > 500)
+    alloc f := 0
+    loop f < 16 {
+        gba.step_frame()
+        f += 1
+    }
+    check_eq("PSG CH1 sweep overflow silences channel", gba.peek8(0x04000084) & 1, 0)
+
+    # --- CH2: Pulse panned Left only ---
+    gba.poke16(0x04000080, 0x2077)            # CH2 Left ONLY!
+    gba.poke8(0x04000068, 0x80)               # NR21: 50% duty
+    gba.poke8(0x04000069, 0xF0)               # NR22: vol=15
+    gba.poke8(0x0400006C, 0x00)               # NR23
+    gba.poke8(0x0400006D, 0x85)               # NR24: trigger, freq=0x500
+    gba.step_frame()
+    check_eq("PSG CH2 active in SOUNDCNT_X", gba.peek8(0x04000084) & 2, 2)
+    al := gba.get_audio_len()
+    ab := gba.get_audio_buf()
+    alloc ch2_l_nz := 0
+    alloc ch2_r_nz := 0
+    i := 0
+    loop i < al {
+        if ab[i] != 0 { ch2_l_nz += 1 }
+        if ab[i + 1] != 0 { ch2_r_nz += 1 }
+        i += 2
+    }
+    check_true("PSG CH2 Left non-zero", ch2_l_nz > 500)
+    check_eq("PSG CH2 Right silent when panned Left", ch2_r_nz, 0)
+    gba.poke8(0x04000069, 0x00)               # silence CH2
+
+    # --- CH3: 2-bank 64-sample Wave RAM + GBA 75% force volume ---
+    gba.poke16(0x04000080, 0x4477)            # CH3 L+R
+    # Write Bank 1 (ch3_bank=0 -> CPU accesses bank 1): all 0x00 (min)
+    gba.poke8(0x04000070, 0x00)
+    i := 0
+    loop i < 16 {
+        gba.poke8(0x04000090 + i, 0x00)
+        i += 1
+    }
+    # Write Bank 0 (ch3_bank=1 -> CPU accesses bank 0): all 0xFF (max)
+    gba.poke8(0x04000070, 0x40)
+    i := 0
+    loop i < 16 {
+        gba.poke8(0x04000090 + i, 0xFF)
+        i += 1
+    }
+    # Enable 2-bank 64-sample mode (NR30 = 0xE0: DAC | bank=1 | dim=1) + 75% vol (NR32 = 0x80)
+    gba.poke8(0x04000070, 0xE0)
+    gba.poke8(0x04000073, 0x80)               # 75% force volume!
+    gba.poke8(0x04000074, 0x00)
+    gba.poke8(0x04000075, 0x87)               # trigger, freq=0x700
+    gba.step_frame()
+    check_eq("PSG CH3 active in SOUNDCNT_X", gba.peek8(0x04000084) & 4, 4)
+    al := gba.get_audio_len()
+    ab := gba.get_audio_buf()
+    alloc max75 := -99999
+    alloc min75 := 99999
+    i := 0
+    loop i < al {
+        if ab[i] > max75 { max75 := ab[i] }
+        if ab[i] < min75 { min75 := ab[i] }
+        i += 2
+    }
+    check_true("PSG CH3 2-bank alternates positive (bank0) & negative (bank1)", max75 > 0 and min75 < 0)
+    # Switch to 100% vol (NR32 = 0x20) -> positive peak must exceed 75% peak!
+    gba.poke8(0x04000073, 0x20)
+    gba.step_frame()
+    al := gba.get_audio_len()
+    ab := gba.get_audio_buf()
+    alloc max100 := -99999
+    i := 0
+    loop i < al {
+        if ab[i] > max100 { max100 := ab[i] }
+        i += 2
+    }
+    check_true("PSG CH3 100% peak > 75% peak > 0", max100 > max75 and max75 > 0)
+    gba.poke8(0x04000070, 0x00)               # silence CH3
+
+    # --- CH4: LFSR noise ---
+    gba.poke16(0x04000080, 0x8877)            # CH4 L+R
+    gba.poke8(0x04000079, 0xF0)               # NR42: vol=15
+    gba.poke8(0x0400007C, 0x21)               # NR43: poly clock
+    gba.poke8(0x0400007D, 0x80)               # NR44: trigger
+    gba.step_frame()
+    check_eq("PSG CH4 active in SOUNDCNT_X", gba.peek8(0x04000084) & 8, 8)
+    al := gba.get_audio_len()
+    ab := gba.get_audio_buf()
+    alloc flips := 0
+    alloc prev_s := ab[0]
+    i := 2
+    loop i < al {
+        if (ab[i] > 0 and prev_s < 0) or (ab[i] < 0 and prev_s > 0) {
+            flips += 1
+        }
+        prev_s := ab[i]
+        i += 2
+    }
+    check_true("PSG CH4 LFSR noise toggles pseudorandomly", flips > 20)
+    return none
+}
+
+# === 8. Save Media (SRAM/Flash64/128/EEPROM), RTC, KEYCNT & Save States ======
+
+proc test_save_state() {
+    # --- 8A: SRAM 32K ---
+    alloc src_sram := list_join([
+        ".arm",
+        ".equ SRAM, 0x0E000000",
+        ".equ OUT, 0x03000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r4, =SRAM",
+        "    ldr r12, =OUT",
+        "    mov r0, #0x42",
+        "    strb r0, [r4, #0]",
+        "    mov r0, #0x99",
+        "    ldr r1, =0x7FFF",
+        "    strb r0, [r4, r1]",
+        "    ldrb r2, [r4, #0]",
+        "    str r2, [r12], #4",               # [0] = 0x42
+        "    ldr r1, =0x8000",                 # 32K mirror of 0x0E000000
+        "    ldrb r2, [r4, r1]",
+        "    str r2, [r12], #4",               # [1] = 0x42
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "hsram:",
+        "    b hsram",
+        "    .pool",
+    ], "\n")
+    alloc rom_sram := asm.assemble_gba_rom(src_sram, {title: "SRAM TEST", save_tag: "SRAM_V113"})
+    check_true("SRAM 32K ran", run_rom_steps(rom_sram, 1000))
+    alloc si := gba.get_save_info()
+    check_eq("SRAM save_kind", si.save_kind, 1)
+    check_eq("SRAM save_size", si.save_size, 32768)
+    check_hex("SRAM readback", out_w(0), 0x42)
+    check_hex("SRAM 32K mirror", out_w(1), 0x42)
+    check_eq("SRAM dirty flag set", gba.sram_dirty(), true)
+    alloc saved_sram := gba.get_sram()
+    check_eq("SRAM dump size", length(saved_sram), 32768)
+    check_hex("SRAM dump[0]", saved_sram[0], 0x42)
+    check_hex("SRAM dump[0x7FFF]", saved_sram[0x7FFF], 0x99)
+    gba.clear_sram_dirty()
+    check_eq("SRAM clear_sram_dirty", gba.sram_dirty(), false)
+    gba.load_rom(rom_sram)
+    check_eq("load_sram returns true", gba.load_sram(saved_sram), true)
+    check_hex("load_sram restored [0x7FFF]", gba.peek8(0x0E007FFF), 0x99)
+
+    # --- 8B: Flash 64K (Panasonic 0x32/0x1B, byte write, 4K sector erase, chip erase) ---
+    alloc src_fl64 := list_join([
+        ".arm",
+        ".equ FL, 0x0E000000",
+        ".equ OUT, 0x03000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r4, =FL",
+        "    ldr r5, =0x0E005555",
+        "    ldr r6, =0x0E002AAA",
+        "    ldr r12, =OUT",
+
+        # Enter ID mode: 0xAA @ 5555, 0x55 @ 2AAA, 0x90 @ 5555
+        "    mov r0, #0xAA",
+        "    mov r1, #0x55",
+        "    mov r2, #0x90",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    ldrb r3, [r4, #0]",               # manufacturer = 0x32
+        "    str r3, [r12], #4",               # [0]
+        "    ldrb r3, [r4, #1]",               # device = 0x1B
+        "    str r3, [r12], #4",               # [1]
+        "    mov r2, #0xF0",                   # exit ID mode
+        "    strb r2, [r5]",
+
+        # Byte program 0x42 @ 0x1005 and 0x77 @ 0x2005
+        "    mov r2, #0xA0",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    ldr r7, =0x0E001005",
+        "    mov r3, #0x42",
+        "    strb r3, [r7]",
+
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    ldr r8, =0x0E002005",
+        "    mov r3, #0x77",
+        "    strb r3, [r8]",
+
+        "    ldrb r3, [r7]",
+        "    str r3, [r12], #4",               # [2] = 0x42
+        "    ldrb r3, [r8]",
+        "    str r3, [r12], #4",               # [3] = 0x77
+
+        # 4 KB Sector erase at 0x0E001000: AA, 55, 80, AA, 55, 30 @ sector
+        "    mov r2, #0x80",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    ldr r9, =0x0E001000",
+        "    mov r2, #0x30",
+        "    strb r2, [r9]",
+        "    ldrb r3, [r7]",                   # erased -> 0xFF!
+        "    str r3, [r12], #4",               # [4] = 0xFF
+        "    ldrb r3, [r8]",                   # sector 2 untouched -> 0x77!
+        "    str r3, [r12], #4",               # [5] = 0x77
+
+        # Full chip erase: AA, 55, 80, AA, 55, 10 @ 5555
+        "    mov r2, #0x80",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    mov r2, #0x10",
+        "    strb r2, [r5]",
+        "    ldrb r3, [r8]",                   # chip erased -> 0xFF!
+        "    str r3, [r12], #4",               # [6] = 0xFF
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "hfl64:",
+        "    b hfl64",
+        "    .pool",
+    ], "\n")
+    alloc rom_fl64 := asm.assemble_gba_rom(src_fl64, {title: "FLASH64", save_tag: "FLASH512_V131"})
+    check_true("Flash 64K ran", run_rom_steps(rom_fl64, 2000))
+    si := gba.get_save_info()
+    check_eq("Flash 64K save_kind", si.save_kind, 2)
+    check_eq("Flash 64K save_size", si.save_size, 65536)
+    check_hex("Flash 64K mfr ID 0x32", out_w(0), 0x32)
+    check_hex("Flash 64K dev ID 0x1B", out_w(1), 0x1B)
+    check_hex("Flash 64K byte write s1", out_w(2), 0x42)
+    check_hex("Flash 64K byte write s2", out_w(3), 0x77)
+    check_hex("Flash 64K sector erase clears s1", out_w(4), 0xFF)
+    check_hex("Flash 64K sector erase keeps s2", out_w(5), 0x77)
+    check_hex("Flash 64K chip erase clears s2", out_w(6), 0xFF)
+
+    # --- 8C: Flash 128K (Sanyo 0x62/0x13, bank 0/1 switching) ---
+    alloc src_fl128 := list_join([
+        ".arm",
+        ".equ FL, 0x0E000000",
+        ".equ OUT, 0x03000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r4, =FL",
+        "    ldr r5, =0x0E005555",
+        "    ldr r6, =0x0E002AAA",
+        "    ldr r12, =OUT",
+        "    mov r0, #0xAA",
+        "    mov r1, #0x55",
+
+        # ID check: 0x62 / 0x13
+        "    mov r2, #0x90",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    ldrb r3, [r4, #0]",
+        "    str r3, [r12], #4",               # [0] = 0x62
+        "    ldrb r3, [r4, #1]",
+        "    str r3, [r12], #4",               # [1] = 0x13
+        "    mov r2, #0xF0",
+        "    strb r2, [r5]",
+
+        # Write 0xA1 to Bank 0 offset 0x100
+        "    mov r2, #0xA0",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    mov r3, #0xA1",
+        "    strb r3, [r4, #0x100]",
+
+        # Switch to Bank 1: AA, 55, B0, then write 1 @ 0x0E000000
+        "    mov r2, #0xB0",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    mov r3, #1",
+        "    strb r3, [r4, #0]",
+
+        # Write 0xB2 to Bank 1 offset 0x100
+        "    mov r2, #0xA0",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    mov r3, #0xB2",
+        "    strb r3, [r4, #0x100]",
+        "    ldrb r3, [r4, #0x100]",
+        "    str r3, [r12], #4",               # [2] bank 1 = 0xB2
+
+        # Switch back to Bank 0 & verify 0xA1 still intact!
+        "    mov r2, #0xB0",
+        "    strb r0, [r5]",
+        "    strb r1, [r6]",
+        "    strb r2, [r5]",
+        "    mov r3, #0",
+        "    strb r3, [r4, #0]",
+        "    ldrb r3, [r4, #0x100]",
+        "    str r3, [r12], #4",               # [3] bank 0 = 0xA1
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "hfl128:",
+        "    b hfl128",
+        "    .pool",
+    ], "\n")
+    alloc rom_fl128 := asm.assemble_gba_rom(src_fl128, {title: "FLASH128", save_tag: "FLASH1M_V103"})
+    check_true("Flash 128K ran", run_rom_steps(rom_fl128, 2000))
+    si := gba.get_save_info()
+    check_eq("Flash 128K save_kind", si.save_kind, 3)
+    check_eq("Flash 128K save_size", si.save_size, 131072)
+    check_hex("Flash 128K mfr ID 0x62", out_w(0), 0x62)
+    check_hex("Flash 128K dev ID 0x13", out_w(1), 0x13)
+    check_hex("Flash 128K bank 1 write", out_w(2), 0xB2)
+    check_hex("Flash 128K bank 0 preserved", out_w(3), 0xA1)
+    alloc fl128_dump := gba.get_sram()
+    check_hex("Flash 128K dump bank0[0x100]", fl128_dump[0x100], 0xA1)
+    check_hex("Flash 128K dump bank1[0x100]", fl128_dump[0x10100], 0xB2)
+
+    # --- 8D: EEPROM 512 B (6-bit) & 8 KB (14-bit) via DMA3 ---
+    alloc src_ee := list_join([
+        ".arm",
+        ".equ IO, 0x04000000",
+        ".equ EE, 0x0D000000",
+        ".equ WR_BUF, 0x03001000",             # pre-populated by harness
+        ".equ RD_REQ, 0x03001200",
+        ".equ RD_BUF, 0x03001400",
+        ".equ PARAM, 0x03001600",              # [0]=wr_cnt, [4]=req_cnt
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    mov r4, #IO",
+        "    ldr r5, =EE",
+        "    ldr r6, =PARAM",
+        "    ldr r7, [r6, #0]",                # wr_cnt (73 or 81)
+        "    ldr r8, [r6, #4]",                # req_cnt (9 or 17)
+        # Wait until harness signals params ready (wr_cnt != 0)
+        "    cmp r7, #0",
+        "    beq entry",
+
+        # DMA3 Write bitstream -> EEPROM
+        "    ldr r0, =WR_BUF",
+        "    str r0, [r4, #0xD4]",
+        "    str r5, [r4, #0xD8]",
+        "    strh r7, [r4, #0xDC]",
+        "    ldr r0, =0x8000",                 # en | 16-bit | immediate
+        "    strh r0, [r4, #0xDE]",
+
+        # DMA3 Read-request bitstream -> EEPROM
+        "    ldr r0, =RD_REQ",
+        "    str r0, [r4, #0xD4]",
+        "    str r5, [r4, #0xD8]",
+        "    strh r8, [r4, #0xDC]",
+        "    ldr r0, =0x8000",
+        "    strh r0, [r4, #0xDE]",
+
+        # DMA3 Read 68 halfwords EEPROM -> RD_BUF
+        "    str r5, [r4, #0xD4]",
+        "    ldr r0, =RD_BUF",
+        "    str r0, [r4, #0xD8]",
+        "    mov r0, #68",
+        "    strh r0, [r4, #0xDC]",
+        "    ldr r0, =0x8000",
+        "    strh r0, [r4, #0xDE]",
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "hee:",
+        "    b hee",
+        "    .pool",
+    ], "\n")
+    alloc rom_ee := asm.assemble_gba_rom(src_ee, {title: "EEPROM", save_tag: "EEPROM_V124"})
+
+    # Helper inline tests for both 512 B (abits=6, blk=5) and 8 KB (abits=14, blk=291)
+    alloc ee_cases := [
+        {abits: 6, blk: 5, want_sz: 512, bytes: [0xBE, 0xBA, 0xFE, 0xCA, 0xEF, 0xBE, 0xAD, 0xDE]},
+        {abits: 14, blk: 291, want_sz: 8192, bytes: [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]},
+    ]
+    for ec in ee_cases {
+        gba.load_rom(rom_ee)
+        alloc abits := ec.abits
+        alloc blk := ec.blk
+        alloc eb := ec.bytes
+        # Build write bitstream at 0x03001000: [1, 0, addr(abits MSB-first), 64 data bits (byte 7..0 MSB-first), 0]
+        alloc p := 0
+        gba.poke16(0x03001000 + (p << 1), 1) p += 1
+        gba.poke16(0x03001000 + (p << 1), 0) p += 1
+        alloc bi := abits - 1
+        loop bi >= 0 {
+            gba.poke16(0x03001000 + (p << 1), (blk >> bi) & 1)
+            p += 1
+            bi -= 1
+        }
+        alloc by := 7
+        loop by >= 0 {
+            alloc k := 7
+            loop k >= 0 {
+                gba.poke16(0x03001000 + (p << 1), (eb[by] >> k) & 1)
+                p += 1
+                k -= 1
+            }
+            by -= 1
+        }
+        gba.poke16(0x03001000 + (p << 1), 0) p += 1
+        alloc wr_cnt := p
+
+        # Build read request at 0x03001200: [1, 1, addr(abits MSB-first), 0]
+        p := 0
+        gba.poke16(0x03001200 + (p << 1), 1) p += 1
+        gba.poke16(0x03001200 + (p << 1), 1) p += 1
+        bi := abits - 1
+        loop bi >= 0 {
+            gba.poke16(0x03001200 + (p << 1), (blk >> bi) & 1)
+            p += 1
+            bi -= 1
+        }
+        gba.poke16(0x03001200 + (p << 1), 0) p += 1
+        alloc req_cnt := p
+
+        gba.poke32(0x03001600, wr_cnt)
+        gba.poke32(0x03001604, req_cnt)
+        alloc s := 0
+        loop s < 500 and gba.peek32(DONE_ADDR) != DONE_MAGIC {
+            gba.step_instruction()
+            s += 1
+        }
+        check_hex(f"EEPROM {ec.want_sz}B DMA3 completed", gba.peek32(DONE_ADDR), DONE_MAGIC)
+        si := gba.get_save_info()
+        check_eq(f"EEPROM {ec.want_sz}B eeprom_bits", si.eeprom_bits, abits)
+        check_eq(f"EEPROM {ec.want_sz}B save_size", si.save_size, ec.want_sz)
+        # Reconstruct 8 bytes from RD_BUF bits 4..67
+        alloc dbit := 0
+        alloc ok_ee := true
+        by := 7
+        loop by >= 0 {
+            alloc v := 0
+            alloc k := 0
+            loop k < 8 {
+                v := (v << 1) | (gba.peek16(0x03001400 + ((4 + dbit) << 1)) & 1)
+                dbit += 1
+                k += 1
+            }
+            if v != eb[by] { ok_ee := false }
+            by -= 1
+        }
+        check_true(f"EEPROM {ec.want_sz}B readback matches all 8 bytes", ok_ee)
+    }
+
+    # --- 8E: GPIO Seiko S-3511A RTC live readout ---
+    alloc src_rtc := list_join([
+        ".arm",
+        ".equ GPIO_DATA, 0x080000C4",
+        ".equ GPIO_DIR,  0x080000C6",
+        ".equ GPIO_CTRL, 0x080000C8",
+        ".equ OUT, 0x03000000",
+        ".equ DONE_ADDR, 0x03007000",
+        "entry:",
+        "    ldr r4, =GPIO_DATA",
+        "    ldr r12, =OUT",
+        "    mov r0, #1",
+        "    strh r0, [r4, #4]",               # GPIO_CTRL = 1 (read/write enabled)
+
+        # Read RTC Status (cmd 0x63)
+        "    mov r0, #0x63",
+        "    bl rtc_send_cmd",
+        "    bl rtc_read_byte",
+        "    str r0, [r12], #4",               # [0] status = 0x40 (24h mode)
+        "    mov r0, #0",
+        "    strh r0, [r4, #0]",               # CS low
+
+        # Read RTC DateTime (cmd 0x65 -> 7 BCD bytes: yy, mm, dd, dow, hh, min, sec)
+        "    mov r0, #0x65",
+        "    bl rtc_send_cmd",
+        "    mov r7, #7",
+        ".dt_lp:",
+        "    bl rtc_read_byte",
+        "    str r0, [r12], #4",               # [1..7] yy..sec
+        "    subs r7, r7, #1",
+        "    bne .dt_lp",
+        "    mov r0, #0",
+        "    strh r0, [r4, #0]",               # CS low
+
+        "    ldr r0, =0x55AA1234",
+        "    ldr r1, =DONE_ADDR",
+        "    str r0, [r1]",
+        "hrtc:",
+        "    b hrtc",
+
+        # rtc_send_cmd(r0 = 8-bit cmd, MSB-first)
+        "rtc_send_cmd:",
+        "    mov r1, #7",                      # dir: SCK/SIO/CS all outputs
+        "    strh r1, [r4, #2]",
+        "    mov r1, #0",                      # CS=0, SCK=0
+        "    strh r1, [r4, #0]",
+        "    mov r1, #4",                      # CS=1 rising edge -> rtc_state=1
+        "    strh r1, [r4, #0]",
+        "    mov r2, #7",
+        ".cmd_bit:",
+        "    mov r3, r0, lsr r2",
+        "    and r3, r3, #1",
+        "    mov r3, r3, lsl #1",
+        "    orr r1, r3, #4",                  # CS=1, SCK=0, SIO=bit
+        "    strh r1, [r4, #0]",
+        "    orr r1, r1, #1",                  # CS=1, SCK=1 rising edge!
+        "    strh r1, [r4, #0]",
+        "    subs r2, r2, #1",
+        "    bge .cmd_bit",
+        "    mov r1, #5",                      # dir: SCK=out, SIO=in, CS=out
+        "    strh r1, [r4, #2]",
+        "    bx lr",
+
+        # rtc_read_byte() -> r0 (8 bits LSB-first)
+        "rtc_read_byte:",
+        "    mov r0, #0",
+        "    mov r2, #0",
+        ".rd_bit:",
+        "    mov r1, #4",                      # CS=1, SCK=0
+        "    strh r1, [r4, #0]",
+        "    mov r1, #5",                      # CS=1, SCK=1 rising edge -> shifts out bit
+        "    strh r1, [r4, #0]",
+        "    ldrh r3, [r4, #0]",
+        "    mov r3, r3, lsr #1",
+        "    and r3, r3, #1",
+        "    orr r0, r0, r3, lsl r2",
+        "    add r2, r2, #1",
+        "    cmp r2, #8",
+        "    blt .rd_bit",
+        "    bx lr",
+        "    .pool",
+    ], "\n")
+    alloc rom_rtc := asm.assemble_gba_rom(src_rtc, {title: "RTC TEST", save_tag: "SIIRTC_V001"})
+    alloc hdr_rtc := gba.parse_header(rom_rtc)
+    check_eq("RTC header has_rtc", hdr_rtc.has_rtc, true)
+    check_true("RTC readout finished", run_rom_steps(rom_rtc, 2000))
+    check_hex("RTC status 0x40 (24-hr mode)", out_w(0), 0x40)
+    alloc rtc_yr := out_w(1)
+    alloc rtc_mo := out_w(2)
+    alloc rtc_dy := out_w(3)
+    alloc rtc_dw := out_w(4)
+    alloc rtc_hr := out_w(5)
+    alloc rtc_mn := out_w(6)
+    alloc rtc_sc := out_w(7)
+    check_true("RTC BCD month 0x01..0x12", rtc_mo >= 0x01 and rtc_mo <= 0x12 and (rtc_mo & 0x0F) <= 9)
+    check_true("RTC BCD day 0x01..0x31", rtc_dy >= 0x01 and rtc_dy <= 0x31 and (rtc_dy & 0x0F) <= 9)
+    check_true("RTC dow 0..6", rtc_dw <= 6)
+    check_true("RTC BCD hour 0x00..0x23", rtc_hr <= 0x23 and (rtc_hr & 0x0F) <= 9)
+    check_true("RTC BCD min 0x00..0x59", rtc_mn <= 0x59 and (rtc_mn & 0x0F) <= 9)
+    check_true("RTC BCD sec 0x00..0x59", rtc_sc <= 0x59 and (rtc_sc & 0x0F) <= 9)
+    check_true("RTC BCD year valid", (rtc_yr & 0x0F) <= 9 and ((rtc_yr >> 4) & 0x0F) <= 9)
+
+    # --- 8F: KEYCNT AND/OR IRQ (both button press & register write) ---
+    alloc src_key := list_join([
+        ".arm",
+        ".equ IO, 0x04000000",
+        ".equ IRQ_CNT, 0x03000000",
+        ".equ IRQ_VEC, 0x03007FFC",
+        "entry:",
+        "    mov r4, #IO",
+        "    mov r0, #0",
+        "    ldr r1, =IRQ_CNT",
+        "    str r0, [r1]",
+        "    ldr r0, =irq_key",
+        "    ldr r1, =IRQ_VEC",
+        "    str r0, [r1]",
+        "    add r5, r4, #0x200",
+        "    mov r0, #0x1000",                 # IE = Keypad IRQ (bit 12)
+        "    strh r0, [r5, #0x00]",
+        "    strh r0, [r5, #0x02]",            # clear IF
+        "    mov r0, #1",
+        "    strh r0, [r5, #0x08]",            # IME = 1
+        "spin_key:",
+        "    b spin_key",
+
+        "irq_key:",
+        "    mov r0, #IO",
+        "    add r0, r0, #0x200",
+        "    ldrh r1, [r0, #0x02]",
+        "    strh r1, [r0, #0x02]",            # ack IF
+        "    ldr r2, =IRQ_CNT",
+        "    ldr r3, [r2]",
+        "    add r3, r3, #1",
+        "    str r3, [r2]",
+        "    bx lr",
+        "    .pool",
+    ], "\n")
+    alloc rom_key := asm.assemble_gba_rom(src_key, {title: "KEYCNT IRQ"})
+    gba.load_rom(rom_key)
+    gba.clear_buttons()
+    alloc kstep := 0
+    loop kstep < 40 { gba.step_instruction() kstep += 1 }
+    check_eq("KEYCNT initial IRQ count=0", out_w(0), 0)
+
+    # OR mode: enable | OR | A | B (0x4003)
+    gba.poke16(0x04000132, 0x4003)
+    kstep := 0
+    loop kstep < 10 { gba.step_instruction() kstep += 1 }
+    check_eq("KEYCNT OR no buttons -> 0", out_w(0), 0)
+    gba.set_button(0, true)                   # Press A -> triggers OR IRQ!
+    kstep := 0
+    loop kstep < 20 { gba.step_instruction() kstep += 1 }
+    check_true("KEYCNT OR button press fires IRQ", out_w(0) >= 1)
+    gba.clear_buttons()
+    gba.poke32(OUT_BASE, 0)
+
+    # AND mode: enable | AND | A | B (0xC003)
+    gba.poke16(0x04000132, 0xC003)
+    gba.set_button(0, true)                   # Only A pressed -> must NOT fire!
+    kstep := 0
+    loop kstep < 20 { gba.step_instruction() kstep += 1 }
+    check_eq("KEYCNT AND partial press -> 0", out_w(0), 0)
+    gba.set_button(1, true)                   # Now A + B pressed -> MUST fire!
+    kstep := 0
+    loop kstep < 20 { gba.step_instruction() kstep += 1 }
+    check_true("KEYCNT AND full press fires IRQ", out_w(0) >= 1)
+
+    # Register-write trigger: hold A+B while KEYCNT=0, reset counter, then write KEYCNT=0xC003!
+    gba.poke16(0x04000132, 0x0000)
+    gba.poke32(OUT_BASE, 0)
+    gba.poke16(0x04000132, 0xC003)            # triggers immediately on register write!
+    kstep := 0
+    loop kstep < 20 { gba.step_instruction() kstep += 1 }
+    check_true("KEYCNT register write triggers IRQ", out_w(0) >= 1)
+    gba.clear_buttons()
+
+    # --- 8G: Bit-exact "OGAS" save-state determinism & atomic corruption rejection ---
+    alloc drom := demo.build_demo_rom()
+    gba.load_rom(drom)
+    alloc f := 0
+    loop f < 15 { gba.step_frame() f += 1 }
+    alloc st := gba.save_state()
+    check_eq("OGAS magic[0] 'O'", st[0], 0x4F)
+    check_eq("OGAS magic[1] 'G'", st[1], 0x47)
+    check_eq("OGAS magic[2] 'A'", st[2], 0x41)
+    check_eq("OGAS magic[3] 'S'", st[3], 0x53)
+    check_eq("OGAS version 1", st[4], 1)
+
+    # Advance 10 frames and capture reference checksums + CPU state
+    f := 0
+    loop f < 10 { gba.step_frame() f += 1 }
+    alloc ref_fb_crc := gba.crc32_fb()
+    alloc ref_au_crc := gba.crc32_audio()
+    alloc ref_pc := gba.get_pc()
+    alloc ref_cyc := gba.get_cycle_count()
+    alloc ref_regs := gba.get_regs()
+
+    # Scramble emulator state with extra frames & input
+    gba.set_button(3, true)
+    f := 0
+    loop f < 6 { gba.step_frame() f += 1 }
+    gba.clear_buttons()
+    check_ne("scrambled state differs from ref", gba.crc32_fb(), ref_fb_crc)
+
+    # Restore snapshot and advance 10 frames -> must match bit-for-bit!
+    check_eq("load_state(valid) returns true", gba.load_state(st), true)
+    f := 0
+    loop f < 10 { gba.step_frame() f += 1 }
+    check_hex("save_state bit-exact fb_crc", gba.crc32_fb(), ref_fb_crc)
+    check_hex("save_state bit-exact audio_crc", gba.crc32_audio(), ref_au_crc)
+    check_hex("save_state bit-exact PC", gba.get_pc(), ref_pc)
+    check_eq("save_state bit-exact cycles", gba.get_cycle_count(), ref_cyc)
+    check_hex("save_state bit-exact r13", gba.get_regs()[13], ref_regs[13])
+
+    # Atomic rejection of malformed state payloads (live state must remain untouched!)
+    alloc guard_pc := gba.get_pc()
+    alloc guard_cyc := gba.get_cycle_count()
+    alloc guard_w0 := gba.peek32(0x03000000)
+
+    # 1. Empty payload
+    check_eq("reject empty state", gba.load_state(to_bytes([])), false)
+    # 2. Bad magic
+    alloc bad_magic := st[:]
+    bad_magic[0] := 0x00
+    check_eq("reject bad magic", gba.load_state(bad_magic), false)
+    # 3. Bad version
+    alloc bad_ver := st[:]
+    bad_ver[4] := 99
+    check_eq("reject bad version", gba.load_state(bad_ver), false)
+    # 4. Bad header length
+    alloc bad_hlen := st[:]
+    bad_hlen[5] := 100
+    bad_hlen[6] := 0
+    check_eq("reject bad hdr_len", gba.load_state(bad_hlen), false)
+    # 5. Truncated payload
+    check_eq("reject truncated state", gba.load_state(st[:length(st) - 1]), false)
+    # 6. Oversized payload
+    alloc oversized := bytes_repeat(0, length(st) + 4)
+    bytes_copy(st, 0, oversized, 0, length(st))
+    check_eq("reject oversized state", gba.load_state(oversized), false)
+    # 7. Invalid save_kind / save_size mismatch
+    alloc bad_sk := st[:]
+    bad_sk[662] := 9
+    check_eq("reject invalid save_kind", gba.load_state(bad_sk), false)
+    # 8. Negative cycle count (bytes 194..201 = -1)
+    alloc bad_cyc := st[:]
+    alloc ci := 0
+    loop ci < 8 {
+        bad_cyc[194 + ci] := 0xFF
+        ci += 1
+    }
+    check_eq("reject negative cpu_cyc", gba.load_state(bad_cyc), false)
+
+    # Verify atomicity: live state completely unchanged after all 8 rejected loads!
+    check_hex("atomic rejection preserved PC", gba.get_pc(), guard_pc)
+    check_eq("atomic rejection preserved cycles", gba.get_cycle_count(), guard_cyc)
+    check_hex("atomic rejection preserved IWRAM", gba.peek32(0x03000000), guard_w0)
+    return none
+}
+
+# === 9. HYPER STAR ADVANCE Demo ROM & 240x160 PNG Encoder ====================
+
+proc test_demo() {
+    alloc rom := demo.build_demo_rom()
+    check_true("HYPER STAR ROM >= 32768 bytes", length(rom) >= 32768)
+    check_eq("is_gba_rom true", gba.is_gba_rom(rom), true)
+
+    alloc hdr := gba.parse_header(rom)
+    check_eq("header title", hdr.title, "HYPER STAR")
+    check_eq("header game_code", hdr.game_code, "HSTA")
+    check_eq("header maker_code", hdr.maker_code, "OG")
+    check_hex("header fixed 0x96", hdr.fixed_96, 0x96)
+    check_eq("header logo_ok", hdr.logo_ok, true)
+    check_eq("header checksum ok", hdr.header_ok, true)
+    check_eq("header save_kind SRAM", hdr.save_kind, 1)
+    check_eq("header save_type_name", hdr.save_type_name, "SRAM 32K")
+    check_eq("header save_size", hdr.save_size, 32768)
+
+    # Attract animation: run 30 frames, verify live animation & non-zero CRCs
+    gba.set_palette(0)
+    gba.load_rom(rom)
+    gba.clear_buttons()
+    alloc f := 0
+    loop f < 30 {
+        gba.step_frame()
+        f += 1
+    }
+    alloc crc_fb_30 := gba.crc32_fb()
+    alloc crc_au_30 := gba.crc32_audio()
+    check_ne("attract 30f fb_crc != 0", crc_fb_30, 0)
+    check_ne("attract 30f audio_crc != 0", crc_au_30, 0)
+    check_eq("attract state == 0 (Title)", gba.peek16(0x0300000E), 0)
+    check_true("attract frame counter advanced", gba.peek32(0x03000000) >= 28)
+
+    f := 0
+    loop f < 15 {
+        gba.step_frame()
+        f += 1
+    }
+    check_ne("attract animation updates framebuffer", gba.crc32_fb(), crc_fb_30)
+
+    # Start -> Play transition (START = btn 3)
+    gba.set_button(3, true)
+    gba.step_frame()
+    gba.step_frame()
+    gba.set_button(3, false)
+    gba.step_frame()
+    gba.step_frame()
+    check_eq("START transitions to Play state (1)", gba.peek16(0x0300000E), 1)
+    check_eq("new game starts with 3 lives", gba.peek16(0x0300001A), 3)
+    check_eq("new game starts on wave 1", gba.peek16(0x03000018), 1)
+
+    # D-pad movement (RIGHT=4, LEFT=5, UP=6, DOWN=7)
+    alloc px0 := gba.peek16(0x03000020)
+    alloc py0 := gba.peek16(0x03000022)
+    gba.set_button(4, true)
+    gba.set_button(6, true)
+    f := 0
+    loop f < 10 { gba.step_frame() f += 1 }
+    gba.set_button(4, false)
+    gba.set_button(6, false)
+    alloc px1 := gba.peek16(0x03000020)
+    alloc py1 := gba.peek16(0x03000022)
+    check_true("D-pad RIGHT moves ship right", px1 > px0)
+    check_true("D-pad UP moves ship up", py1 < py0)
+
+    gba.set_button(5, true)
+    gba.set_button(7, true)
+    f := 0
+    loop f < 10 { gba.step_frame() f += 1 }
+    gba.set_button(5, false)
+    gba.set_button(7, false)
+    check_true("D-pad LEFT moves ship left", gba.peek16(0x03000020) < px1)
+    check_true("D-pad DOWN moves ship down", gba.peek16(0x03000022) > py1)
+
+    # A plasma fire (A = btn 0) -> spawns twin plasma lasers in W_LASERS (0x03000200, stride 12)
+    gba.set_button(0, true)
+    gba.step_frame()
+    gba.step_frame()
+    gba.set_button(0, false)
+    alloc active_lasers := 0
+    alloc li := 0
+    loop li < 8 {
+        if gba.peek8(0x03000200 + li * 12) != 0 {
+            active_lasers += 1
+        }
+        li += 1
+    }
+    check_true("A button fires twin plasma lasers (>= 2)", active_lasers >= 2)
+
+    # B alpha-blended energy shield + THUMB HUD pip update (B = btn 1)
+    alloc sh_en0 := gba.peek16(0x0300002E)
+    alloc pip4_before := gba.peek16(0x0600E000 + 50) # BG0 col 25 (4th shield pip)
+    check_hex("HUD 4th shield pip initially full (0x100A)", pip4_before, 0x100A)
+    gba.set_button(1, true)
+    f := 0
+    loop f < 35 { gba.step_frame() f += 1 }
+    check_eq("B button activates energy shield (W_SHIELD_ON)", gba.peek16(0x03000030), 1)
+    alloc sh_en1 := gba.peek16(0x0300002E)
+    check_true("B shield drains energy across pip boundary", sh_en1 < sh_en0 and sh_en1 < 192)
+    gba.set_button(1, false)
+    gba.step_frame()
+    gba.step_frame()
+    alloc pip4_after := gba.peek16(0x0600E000 + 50)
+    check_hex("THUMB HUD updates 4th shield pip to empty (0x100B)", pip4_after, 0x100B)
+
+    # R & L affine barrel-roll (R = btn 8, L = btn 9)
+    gba.set_button(8, true)
+    gba.step_frame()
+    gba.step_frame()
+    gba.set_button(8, false)
+    check_true("R triggers barrel-roll timer", gba.peek16(0x03000028) > 0)
+    check_ne("R barrel-roll rotates ship angle", gba.peek16(0x03000024), 0)
+    check_hex("R barrel-roll zoom-pop scale 0x00DC", gba.peek16(0x03000026), 0x00DC)
+    # Wait for R roll to finish
+    f := 0
+    loop f < 26 { gba.step_frame() f += 1 }
+    check_eq("R barrel-roll completes cleanly", gba.peek16(0x03000028), 0)
+    check_hex("ship scale returns to 0x0100", gba.peek16(0x03000026), 0x0100)
+
+    gba.set_button(9, true)
+    gba.step_frame()
+    gba.step_frame()
+    gba.set_button(9, false)
+    check_true("L triggers barrel-roll timer", gba.peek16(0x03000028) > 0)
+    check_hex("L barrel-roll direction == -1 (0xFFFF)", gba.peek16(0x0300002A), 0xFFFF)
+
+    # Pause toggle (START = btn 3)
+    gba.set_button(3, true)
+    gba.step_frame()
+    gba.step_frame()
+    gba.set_button(3, false)
+    check_eq("START enters Pause state (2)", gba.peek16(0x0300000E), 2)
+    alloc vang_p0 := gba.peek16(0x03000032)
+    f := 0
+    loop f < 5 { gba.step_frame() f += 1 }
+    check_eq("Pause freezes BG2 vortex angle", gba.peek16(0x03000032), vang_p0)
+
+    # Resume from Pause
+    gba.set_button(3, true)
+    gba.step_frame()
+    gba.step_frame()
+    gba.set_button(3, false)
+    f := 0
+    loop f < 5 { gba.step_frame() f += 1 }
+    check_eq("START resumes Play state (1)", gba.peek16(0x0300000E), 1)
+    check_ne("Resume advances BG2 vortex angle", gba.peek16(0x03000032), vang_p0)
+
+    # PNG encoder verification (240x160 valid PNG signature, IHDR, IDAT, IEND)
+    alloc png_data := png.encode_png(gba.get_fb(), gba.get_width(), gba.get_height())
+    alloc plen := length(png_data)
+    check_true("PNG size > 115200 bytes for 240x160 RGB", plen > 115200)
+    alloc sig_ok := png_data[0] == 0x89 and png_data[1] == 0x50 and png_data[2] == 0x4E and png_data[3] == 0x47
+    alloc sig_ok2 := png_data[4] == 0x0D and png_data[5] == 0x0A and png_data[6] == 0x1A and png_data[7] == 0x0A
+    check_true("PNG 8-byte signature valid", sig_ok and sig_ok2)
+    # IHDR chunk at offset 12..28
+    alloc ihdr_ok := png_data[12] == 0x49 and png_data[13] == 0x48 and png_data[14] == 0x44 and png_data[15] == 0x52
+    check_true("PNG IHDR tag valid", ihdr_ok)
+    alloc pw := (png_data[16] << 24) | (png_data[17] << 16) | (png_data[18] << 8) | png_data[19]
+    alloc ph := (png_data[20] << 24) | (png_data[21] << 16) | (png_data[22] << 8) | png_data[23]
+    check_eq("PNG IHDR width == 240", pw, 240)
+    check_eq("PNG IHDR height == 160", ph, 160)
+    check_eq("PNG IHDR bit depth == 8", png_data[24], 8)
+    check_eq("PNG IHDR color type == 2 (RGB)", png_data[25], 2)
+    # IDAT tag at offset 37..40
+    alloc idat_ok := png_data[37] == 0x49 and png_data[38] == 0x44 and png_data[39] == 0x41 and png_data[40] == 0x54
+    check_true("PNG IDAT tag valid", idat_ok)
+    # IEND chunk (last 12 bytes: len=0, "IEND", CRC 0xAE426082)
+    alloc iend_tag := png_data[plen - 8] == 0x49 and png_data[plen - 7] == 0x45 and png_data[plen - 6] == 0x4E and png_data[plen - 5] == 0x44
+    alloc iend_crc := png_data[plen - 4] == 0xAE and png_data[plen - 3] == 0x42 and png_data[plen - 2] == 0x60 and png_data[plen - 1] == 0x82
+    check_true("PNG IEND tag & CRC valid", iend_tag and iend_crc)
+
+    # Deterministic 30-frame CRC check from fresh boot
+    gba.load_rom(rom)
+    gba.clear_buttons()
+    f := 0
+    loop f < 30 {
+        gba.step_frame()
+        f += 1
+    }
+    check_hex("HYPER STAR deterministic 30f fb_crc", gba.crc32_fb(), crc_fb_30)
+    check_hex("HYPER STAR deterministic 30f audio_crc", gba.crc32_audio(), crc_au_30)
+    return none
+}
+
+# === CLI Dispatch ============================================================
+
+proc run_subcommand(cmd) {
+    reset_counts()
+    if cmd == "arm_alu" {
+        test_arm_alu()
+    } else if cmd == "arm_mem" {
+        test_arm_mem()
+    } else if cmd == "thumb" {
+        test_thumb()
+    } else if cmd == "bios" {
+        test_bios()
+    } else if cmd == "dma_timer" {
+        test_dma_timer()
+    } else if cmd == "ppu" {
+        test_ppu()
+    } else if cmd == "apu" {
+        test_apu()
+    } else if cmd == "save_state" {
+        test_save_state()
+    } else if cmd == "demo" {
+        test_demo()
+    } else {
+        emit f"Unknown subcommand: {cmd}"
+        exit(2)
+    }
+    return report_suite(cmd)
+}
+
+if length(args) < 2 {
+    emit "Usage: verify_gba.omg <arm_alu|arm_mem|thumb|bios|dma_timer|ppu|apu|save_state|demo|all>"
+    exit(2)
+}
+
+alloc sub := args[1]
+if sub == "all" {
+    alloc subs := [
+        "arm_alu", "arm_mem", "thumb", "bios", "dma_timer",
+        "ppu", "apu", "save_state", "demo",
+    ]
+    alloc all_ok := true
+    for s in subs {
+        if not run_subcommand(s) {
+            all_ok := false
+        }
+    }
+    if all_ok {
+        emit f"PASS all ({total_pass_cnt} total checks across 9 suites)"
+        exit(0)
+    }
+    emit f"FAIL all ({total_fail_cnt} failed, {total_pass_cnt} passed)"
+    exit(1)
+}
+
+if not run_subcommand(sub) {
+    exit(1)
+}

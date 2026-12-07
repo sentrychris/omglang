@@ -30,6 +30,7 @@ SUITES=(
     video
     browser
     gb
+    gba
     web
     parity
 )
