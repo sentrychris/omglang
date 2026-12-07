@@ -32,7 +32,7 @@ export function formatLines(
     const endsInString = new Uint8Array(lineCount);
     const lineOf = (offset: number): number => positionAt(lineStarts, offset).line;
     for (const t of file.lex.tokens) {
-        if (t.kind !== 'STR') continue;
+        if (t.kind !== 'STR' && t.kind !== 'FSTR') continue;
         const a = lineOf(t.start);
         const z = lineOf(Math.max(t.start, t.end - 1));
         for (let l = a + 1; l <= z; l++) verbatim[l] = 1;

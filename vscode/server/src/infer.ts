@@ -3,7 +3,7 @@
 // that `add5` is the closure `add(x)`. It never guesses: when it cannot
 // tell, it says nothing.
 
-import { DictExpr, Expr, FuncStmt, Stmt, isBlock } from './ast';
+import { DictExpr, Expr, Stmt, isBlock } from './ast';
 import { FileAnalysis, Field, Occurrence, Sym, Target, classifyFree } from './analysis';
 import {
     BuiltinDoc, GlobalDoc, RawOpDoc, ValueType, builtin, raiser, rawOp, reservedGlobal
@@ -143,6 +143,14 @@ export class Inference {
                 this.busy.add(sym);
                 try {
                     const it = this.valueOf(sym.file, sym.iter, depth + 1);
+                    if (sym.loopVarIndex === 0) {
+                        if (it && it.k === 'dict') return { k: 'type', type: 'string' };
+                        if (it && it.k === 'type' && (it.type === 'list' || it.type === 'string')) return { k: 'type', type: 'int' };
+                        return undefined;
+                    }
+                    if (sym.loopVarIndex === undefined && it && it.k === 'dict') {
+                        return { k: 'type', type: 'string' };
+                    }
                     if (it && it.k === 'type' && it.type === 'string') return { k: 'type', type: 'string' };
                     if (sym.iter.type === 'list' && sym.iter.elems.length > 0) {
                         const kinds = sym.iter.elems.map((e) => this.valueOf(sym.file, e, depth + 1));
@@ -183,9 +191,16 @@ export class Inference {
             case 'num':
                 return { k: 'type', type: e.float ? 'float' : 'int' };
             case 'str':
+            case 'fstr':
                 return { k: 'type', type: 'string' };
             case 'bool':
                 return { k: 'type', type: 'bool' };
+            case 'none':
+                return { k: 'type', type: 'none' };
+            case 'anon_func': {
+                const info = file.procInfo(e);
+                return info ? { k: 'proc', sym: info.sym } : undefined;
+            }
             case 'list':
                 return { k: 'type', type: 'list' };
             case 'dict':
@@ -291,12 +306,12 @@ export class Inference {
     /** What a proc hands back, when every `return` that says anything agrees. */
     returnOf(sym: Sym, depth: number): Value | undefined {
         if (this.returnCache.has(sym)) return this.returnCache.get(sym);
-        if (depth > MAX_DEPTH || this.busy.has(sym) || !sym.node || sym.node.type !== 'func') return undefined;
+        if (depth > MAX_DEPTH || this.busy.has(sym) || !sym.node || (sym.node.type !== 'func' && sym.node.type !== 'anon_func')) return undefined;
         this.busy.add(sym);
         let result: Value | undefined;
         try {
             const returns: Expr[] = [];
-            collectReturns((sym.node as FuncStmt).body.stmts, returns);
+            collectReturns(sym.node.body.stmts, returns);
             let agreed = true;
             for (const e of returns) {
                 const v = this.valueOf(sym.file, e, depth + 1);

@@ -6,14 +6,21 @@
 // and an error does not stop the scan.
 
 export type TokKind =
-    | 'NUM' | 'FNUM' | 'STR' | 'ID'
-    | 'TRUE' | 'FALSE' | 'IF' | 'ELIF' | 'ELSE' | 'LOOP' | 'BREAK'
+    | 'NUM' | 'FNUM' | 'STR' | 'FSTR' | 'ID'
+    | 'TRUE' | 'FALSE' | 'NONE' | 'IF' | 'ELIF' | 'ELSE' | 'LOOP' | 'BREAK'
     | 'FOR' | 'IN' | 'CONTINUE' | 'NOT' | 'EMIT' | 'IMPORT' | 'AS'
     | 'FACTS' | 'FUNC' | 'RETURN' | 'AND' | 'OR' | 'ALLOC' | 'TRY' | 'EXCEPT'
-    | 'ASSIGN' | 'LBRACE' | 'RBRACE' | 'LPAREN' | 'RPAREN' | 'LBRACK' | 'RBRACK'
+    | 'ASSIGN'
+    | 'PLUS_ASSIGN' | 'MINUS_ASSIGN' | 'STAR_ASSIGN' | 'SLASH_ASSIGN' | 'DSLASH_ASSIGN'
+    | 'PERCENT_ASSIGN' | 'AMP_ASSIGN' | 'PIPE_ASSIGN' | 'CARET_ASSIGN' | 'SHL_ASSIGN' | 'SHR_ASSIGN'
+    | 'LBRACE' | 'RBRACE' | 'LPAREN' | 'RPAREN' | 'LBRACK' | 'RBRACK'
     | 'COMMA' | 'DOT' | 'COLON' | 'PLUS' | 'MINUS' | 'STAR' | 'PERCENT'
     | 'SLASH' | 'DSLASH' | 'SHL' | 'SHR' | 'AMP' | 'PIPE' | 'CARET' | 'TILDE'
     | 'GE' | 'LE' | 'EQ' | 'NE' | 'GT' | 'LT' | 'NL' | 'EOF';
+
+export type FStrPart =
+    | { kind: 'lit'; value: string; start: number; end: number }
+    | { kind: 'expr'; text: string; start: number; end: number; line: number };
 
 export interface Token {
     kind: TokKind;
@@ -21,6 +28,8 @@ export interface Token {
     text: string;
     /** Decoded value of a string literal; the integer of a NUM. */
     value?: string | bigint;
+    /** Structured segments of an `f"..."` interpolated string. */
+    fparts?: FStrPart[];
     start: number;
     end: number;
     /** 1-based line, counted the way the compiler counts it. */
@@ -64,7 +73,7 @@ const KEYWORD_KINDS: Record<string, TokKind> = {
     for: 'FOR', in: 'IN', continue: 'CONTINUE', not: 'NOT', emit: 'EMIT',
     import: 'IMPORT', as: 'AS', facts: 'FACTS', proc: 'FUNC',
     return: 'RETURN', and: 'AND', or: 'OR', alloc: 'ALLOC', try: 'TRY',
-    except: 'EXCEPT', true: 'TRUE', false: 'FALSE'
+    except: 'EXCEPT', true: 'TRUE', false: 'FALSE', none: 'NONE'
 };
 
 /** Every reserved word, in the order the compiler lists them. */
@@ -81,15 +90,40 @@ const SINGLE: Record<string, TokKind> = {
     '&': 'AMP', '|': 'PIPE', '^': 'CARET', '~': 'TILDE', '<': 'LT', '>': 'GT'
 };
 
+const TRIPLE: Record<string, TokKind> = {
+    '//=': 'DSLASH_ASSIGN', '<<=': 'SHL_ASSIGN', '>>=': 'SHR_ASSIGN'
+};
+
 const DOUBLE: Record<string, TokKind> = {
     ':=': 'ASSIGN', '==': 'EQ', '!=': 'NE', '<=': 'LE', '>=': 'GE',
-    '<<': 'SHL', '>>': 'SHR', '//': 'DSLASH'
+    '<<': 'SHL', '>>': 'SHR', '//': 'DSLASH',
+    '+=': 'PLUS_ASSIGN', '-=': 'MINUS_ASSIGN', '*=': 'STAR_ASSIGN',
+    '/=': 'SLASH_ASSIGN', '%=': 'PERCENT_ASSIGN', '&=': 'AMP_ASSIGN',
+    '|=': 'PIPE_ASSIGN', '^=': 'CARET_ASSIGN'
 };
 
 const I64_MAX = 9223372036854775807n;
 
 function isDigit(c: number): boolean {
     return c >= 48 && c <= 57;
+}
+
+function isBinDigit(c: number): boolean {
+    return c === 48 || c === 49;
+}
+
+function isOctDigit(c: number): boolean {
+    return c >= 48 && c <= 55;
+}
+
+function isHexDigit(c: number): boolean {
+    return (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70);
+}
+
+function hexVal(c: number): number {
+    if (c >= 48 && c <= 57) return c - 48;
+    if (c >= 97 && c <= 102) return c - 87;
+    return c - 55;
 }
 
 function isAlpha(c: number): boolean {
@@ -114,11 +148,10 @@ function decodeEscape(c: string): string {
     }
 }
 
-export const KNOWN_ESCAPES = 'ntr\\"0\'';
+export const KNOWN_ESCAPES = 'ntr\\"0\'xu';
 
 function unexpectedCharHint(src: string, i: number): string | undefined {
     const c = src[i];
-    const prev = i > 0 ? src[i - 1] : '';
     switch (c) {
         case '!':
             return 'OMG has no `!`. Write `not x`, or `!=` to compare.';
@@ -127,9 +160,6 @@ function unexpectedCharHint(src: string, i: number): string | undefined {
         case ';':
             return 'Statements are not ended with `;`. Just start the next one.';
         case '=':
-            if ('+-*/%&|^'.includes(prev) && prev !== '') {
-                return 'OMG has no compound assignment. Write `x := x ' + prev + ' 1`.';
-            }
             return 'Use `:=` to assign and `==` to compare.';
         case '?':
             return 'OMG has no `?:`. Use `if` / `else`.';
@@ -143,8 +173,15 @@ function unexpectedCharHint(src: string, i: number): string | undefined {
     }
 }
 
-export function tokenize(src: string): LexResult {
+export interface TokenizeOptions {
+    offset?: number;
+    startLine?: number;
+    stripHeader?: boolean;
+}
+
+export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
     const n = src.length;
+    const baseOffset = opts?.offset ?? 0;
     const tokens: Token[] = [];
     const comments: Comment[] = [];
     const errors: SyntaxIssue[] = [];
@@ -156,11 +193,11 @@ export function tokenize(src: string): LexResult {
     }
 
     let i = 0;
-    let line = 1;
+    let line = opts?.startLine ?? 1;
     let header: LexResult['header'];
 
     // The `;;;omg` header: optional, and only on the first non-blank line.
-    {
+    if (opts?.stripHeader !== false) {
         let j = 0;
         let l = 1;
         while (j < n) {
@@ -171,7 +208,7 @@ export function tokenize(src: string): LexResult {
             const hs = j;
             j += 6;
             while (j < n && src.charCodeAt(j) !== 10) j++;
-            header = { start: hs, end: j };
+            header = { start: baseOffset + hs, end: baseOffset + j };
             if (j < n) { j++; l++; }
             i = j;
             line = l;
@@ -179,8 +216,175 @@ export function tokenize(src: string): LexResult {
     }
 
     const push = (kind: TokKind, start: number, end: number, value?: string | bigint): void => {
-        tokens.push({ kind, text: src.slice(start, end), value, start, end, line });
+        tokens.push({ kind, text: src.slice(start, end), value, start: baseOffset + start, end: baseOffset + end, line });
     };
+
+    /** Decode a backslash escape starting at `i` (where `src[i] === '\\'` and `i + 1 < n`). */
+    function readStringEscape(): string {
+        const esc = src.charCodeAt(i + 1);
+        if (esc === 120) {
+            if (i + 3 < n && isHexDigit(src.charCodeAt(i + 2)) && isHexDigit(src.charCodeAt(i + 3))) {
+                const cp = (hexVal(src.charCodeAt(i + 2)) << 4) | hexVal(src.charCodeAt(i + 3));
+                i += 4;
+                return String.fromCodePoint(cp);
+            }
+            errors.push({
+                message: 'Invalid \\x escape sequence',
+                hint: 'Write two hex digits after `\\x`, as in `\\x41`.',
+                start: baseOffset + i, end: baseOffset + Math.min(n, i + 2), line
+            });
+            i += 2;
+            return '';
+        }
+        if (esc === 117) {
+            if (i + 2 < n && src.charCodeAt(i + 2) === 123) {
+                let k = i + 3;
+                let cp = 0;
+                let count = 0;
+                while (k < n && isHexDigit(src.charCodeAt(k)) && count < 6) {
+                    cp = cp * 16 + hexVal(src.charCodeAt(k));
+                    k++;
+                    count++;
+                }
+                if (count >= 1 && k < n && src.charCodeAt(k) === 125 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+                    i = k + 1;
+                    return String.fromCodePoint(cp);
+                }
+                const errEnd = k < n && src.charCodeAt(k) === 125 ? k + 1 : k;
+                const nextI = Math.max(i + 2, errEnd);
+                errors.push({
+                    message: 'Invalid \\u escape sequence',
+                    hint: 'Write `\\uNNNN` (4 hex digits) or `\\u{H...}` (1 to 6 hex digits, valid Unicode scalar value).',
+                    start: baseOffset + i, end: baseOffset + Math.min(n, nextI), line
+                });
+                i = nextI;
+                return '';
+            }
+            if (
+                i + 5 < n &&
+                isHexDigit(src.charCodeAt(i + 2)) &&
+                isHexDigit(src.charCodeAt(i + 3)) &&
+                isHexDigit(src.charCodeAt(i + 4)) &&
+                isHexDigit(src.charCodeAt(i + 5))
+            ) {
+                const cp =
+                    (hexVal(src.charCodeAt(i + 2)) << 12) |
+                    (hexVal(src.charCodeAt(i + 3)) << 8) |
+                    (hexVal(src.charCodeAt(i + 4)) << 4) |
+                    hexVal(src.charCodeAt(i + 5));
+                if (cp >= 0xd800 && cp <= 0xdfff) {
+                    errors.push({
+                        message: 'Invalid \\u escape sequence',
+                        hint: 'UTF-16 surrogates (`\\uD800`–`\\uDFFF`) are not valid Unicode scalar values.',
+                        start: baseOffset + i, end: baseOffset + i + 6, line
+                    });
+                    i += 6;
+                    return '';
+                }
+                i += 6;
+                return String.fromCodePoint(cp);
+            }
+            errors.push({
+                message: 'Invalid \\u escape sequence',
+                hint: 'Write `\\uNNNN` (4 hex digits) or `\\u{H...}` (1 to 6 hex digits).',
+                start: baseOffset + i, end: baseOffset + Math.min(n, i + 2), line
+            });
+            i += 2;
+            return '';
+        }
+        const decoded = decodeEscape(src[i + 1]);
+        i += 2;
+        return decoded;
+    }
+
+    /** Skip a nested `"..."` or `f"..."` inside an f-string `{...}` expression. */
+    function skipNestedString(isFStr: boolean): void {
+        i += isFStr ? 2 : 1;
+        while (i < n) {
+            const ch = src.charCodeAt(i);
+            if (ch === 34) {
+                i++;
+                return;
+            }
+            if (ch === 92 && i + 1 < n) {
+                i += 2;
+                continue;
+            }
+            if (isFStr && ch === 123) {
+                if (i + 1 < n && src.charCodeAt(i + 1) === 123) {
+                    i += 2;
+                    continue;
+                }
+                i++;
+                if (skipBalancedFExpr()) i++;
+                continue;
+            }
+            if (isFStr && ch === 125 && i + 1 < n && src.charCodeAt(i + 1) === 125) {
+                i += 2;
+                continue;
+            }
+            if (ch === 10) line++;
+            i++;
+        }
+    }
+
+    /**
+     * Advance `i` past the body of an f-string `{...}` expression (starting
+     * right after `{`). Stops with `i` pointing at the matching `}` and
+     * returns true, or at `n` and returns false if unterminated.
+     */
+    function skipBalancedFExpr(): boolean {
+        let braceDepth = 0;
+        let parenDepth = 0;
+        let brackDepth = 0;
+        while (i < n) {
+            const ec = src.charCodeAt(i);
+            if (ec === 10) {
+                line++;
+                i++;
+            } else if (ec === 35) {
+                while (i < n && src.charCodeAt(i) !== 10) i++;
+            } else if (ec === 47 && i + 1 < n && src.charCodeAt(i + 1) === 42) {
+                i += 2;
+                while (i + 1 < n && (src.charCodeAt(i) !== 42 || src.charCodeAt(i + 1) !== 47)) {
+                    if (src.charCodeAt(i) === 10) line++;
+                    i++;
+                }
+                if (i + 1 < n) {
+                    i += 2;
+                } else {
+                    if (i < n && src.charCodeAt(i) === 10) line++;
+                    i = n;
+                }
+            } else if (ec === 102 && i + 1 < n && src.charCodeAt(i + 1) === 34 && (i === 0 || !isAlnum(src.charCodeAt(i - 1)))) {
+                skipNestedString(true);
+            } else if (ec === 34) {
+                skipNestedString(false);
+            } else if (ec === 123) {
+                braceDepth++;
+                i++;
+            } else if (ec === 125) {
+                if (braceDepth === 0 && parenDepth === 0 && brackDepth === 0) return true;
+                if (braceDepth > 0) braceDepth--;
+                i++;
+            } else if (ec === 40) {
+                parenDepth++;
+                i++;
+            } else if (ec === 41) {
+                if (parenDepth > 0) parenDepth--;
+                i++;
+            } else if (ec === 91) {
+                brackDepth++;
+                i++;
+            } else if (ec === 93) {
+                if (brackDepth > 0) brackDepth--;
+                i++;
+            } else {
+                i++;
+            }
+        }
+        return false;
+    }
 
     while (i < n) {
         const c = src.charCodeAt(i);
@@ -195,7 +399,7 @@ export function tokenize(src: string): LexResult {
         } else if (c === 35) {
             const start = i;
             while (i < n && src.charCodeAt(i) !== 10) i++;
-            comments.push({ start, end: i, block: false, startLine: line - 1, endLine: line - 1 });
+            comments.push({ start: baseOffset + start, end: baseOffset + i, block: false, startLine: line - 1, endLine: line - 1 });
         } else if (c === 47 && d === 42) {
             const start = i;
             const startLine = line;
@@ -212,73 +416,190 @@ export function tokenize(src: string): LexResult {
                 errors.push({
                     message: 'Unterminated block comment starting',
                     hint: 'Close it with `*/`.',
-                    start,
-                    end: start + 2,
+                    start: baseOffset + start,
+                    end: baseOffset + start + 2,
                     line: startLine
                 });
             }
-            comments.push({ start, end: i, block: true, startLine: startLine - 1, endLine: line - 1 });
+            comments.push({ start: baseOffset + start, end: baseOffset + i, block: true, startLine: startLine - 1, endLine: line - 1 });
         } else if (c === 48 && (d === 98 || d === 66)) {
             const start = i;
             i += 2;
-            const binStart = i;
+            let clean = '';
             let sig = 0;
             let tooLarge = false;
-            while (i < n && (src.charCodeAt(i) === 48 || src.charCodeAt(i) === 49)) {
-                if (sig > 0 || src.charCodeAt(i) === 49) sig++;
-                if (sig > 63) tooLarge = true;
-                i++;
+            while (i < n) {
+                const ch = src.charCodeAt(i);
+                if (isBinDigit(ch)) {
+                    if (sig > 0 || ch === 49) sig++;
+                    if (sig > 63) tooLarge = true;
+                    clean += src[i];
+                    i++;
+                } else if (ch === 95 && clean.length > 0 && i + 1 < n && isBinDigit(src.charCodeAt(i + 1))) {
+                    i++;
+                } else {
+                    break;
+                }
             }
             if (tooLarge) {
                 errors.push({
                     message: 'Invalid binary literal',
                     hint: 'An integer holds 64 bits with a sign, so at most 63 binary digits.',
-                    start, end: i, line
+                    start: baseOffset + start, end: baseOffset + i, line
                 });
                 push('NUM', start, i, 0n);
-            } else if (i === binStart) {
-                errors.push({ message: 'Empty binary literal', hint: 'Write the bits after `0b`, as in `0b1010`.', start, end: i, line });
+            } else if (clean.length === 0) {
+                errors.push({ message: 'Empty binary literal', hint: 'Write the bits after `0b`, as in `0b1010`.', start: baseOffset + start, end: baseOffset + i, line });
                 push('NUM', start, i, 0n);
             } else {
-                push('NUM', start, i, BigInt('0b' + src.slice(binStart, i)));
+                push('NUM', start, i, BigInt('0b' + clean));
+            }
+            noteGluedName(start);
+        } else if (c === 48 && (d === 120 || d === 88)) {
+            const start = i;
+            i += 2;
+            let clean = '';
+            let sig = 0;
+            let firstSig = 0;
+            let tooLarge = false;
+            while (i < n) {
+                const ch = src.charCodeAt(i);
+                if (isHexDigit(ch)) {
+                    const v = hexVal(ch);
+                    if (sig > 0 || v !== 0) {
+                        if (sig === 0) firstSig = v;
+                        sig++;
+                    }
+                    if (sig > 16 || (sig === 16 && firstSig >= 8)) tooLarge = true;
+                    clean += src[i];
+                    i++;
+                } else if (ch === 95 && clean.length > 0 && i + 1 < n && isHexDigit(src.charCodeAt(i + 1))) {
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            if (tooLarge) {
+                errors.push({
+                    message: 'Invalid hex literal',
+                    hint: 'An integer holds 64 bits with a sign, so the largest hex literal is 0x7fffffffffffffff.',
+                    start: baseOffset + start, end: baseOffset + i, line
+                });
+                push('NUM', start, i, 0n);
+            } else if (clean.length === 0) {
+                errors.push({ message: 'Empty hex literal', hint: 'Write hex digits after `0x`, as in `0xff`.', start: baseOffset + start, end: baseOffset + i, line });
+                push('NUM', start, i, 0n);
+            } else {
+                push('NUM', start, i, BigInt('0x' + clean));
+            }
+            noteGluedName(start);
+        } else if (c === 48 && (d === 111 || d === 79)) {
+            const start = i;
+            i += 2;
+            let clean = '';
+            let sig = 0;
+            let tooLarge = false;
+            while (i < n) {
+                const ch = src.charCodeAt(i);
+                if (isOctDigit(ch)) {
+                    if (sig > 0 || ch !== 48) sig++;
+                    if (sig > 21) tooLarge = true;
+                    clean += src[i];
+                    i++;
+                } else if (ch === 95 && clean.length > 0 && i + 1 < n && isOctDigit(src.charCodeAt(i + 1))) {
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            if (tooLarge) {
+                errors.push({
+                    message: 'Invalid octal literal',
+                    hint: 'An integer holds 64 bits with a sign, so at most 21 octal digits.',
+                    start: baseOffset + start, end: baseOffset + i, line
+                });
+                push('NUM', start, i, 0n);
+            } else if (clean.length === 0) {
+                errors.push({ message: 'Empty octal literal', hint: 'Write octal digits (0-7) after `0o`, as in `0o755`.', start: baseOffset + start, end: baseOffset + i, line });
+                push('NUM', start, i, 0n);
+            } else {
+                push('NUM', start, i, BigInt('0o' + clean));
             }
             noteGluedName(start);
         } else if (isDigit(c)) {
             const start = i;
-            while (i < n && isDigit(src.charCodeAt(i))) i++;
+            let clean = '';
+            while (i < n) {
+                const ch = src.charCodeAt(i);
+                if (isDigit(ch)) {
+                    clean += src[i];
+                    i++;
+                } else if (ch === 95 && i + 1 < n && isDigit(src.charCodeAt(i + 1))) {
+                    i++;
+                } else {
+                    break;
+                }
+            }
             const intEnd = i;
             const floatDot = i + 1 < n && src.charCodeAt(i) === 46 && isDigit(src.charCodeAt(i + 1));
             const floatExp = i < n && (src.charCodeAt(i) === 101 || src.charCodeAt(i) === 69);
             if (floatDot || floatExp) {
                 let bad = false;
+                let fclean = clean;
                 if (floatDot) {
+                    fclean += '.';
                     i++;
-                    while (i < n && isDigit(src.charCodeAt(i))) i++;
+                    while (i < n) {
+                        const ch = src.charCodeAt(i);
+                        if (isDigit(ch)) {
+                            fclean += src[i];
+                            i++;
+                        } else if (ch === 95 && i + 1 < n && isDigit(src.charCodeAt(i + 1))) {
+                            i++;
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 if (i < n && (src.charCodeAt(i) === 101 || src.charCodeAt(i) === 69)) {
+                    fclean += src[i];
                     i++;
-                    if (i < n && (src.charCodeAt(i) === 43 || src.charCodeAt(i) === 45)) i++;
+                    if (i < n && (src.charCodeAt(i) === 43 || src.charCodeAt(i) === 45)) {
+                        fclean += src[i];
+                        i++;
+                    }
                     const expStart = i;
-                    while (i < n && isDigit(src.charCodeAt(i))) i++;
+                    let expDigits = 0;
+                    while (i < n) {
+                        const ch = src.charCodeAt(i);
+                        if (isDigit(ch)) {
+                            fclean += src[i];
+                            expDigits++;
+                            i++;
+                        } else if (ch === 95 && expDigits > 0 && i + 1 < n && isDigit(src.charCodeAt(i + 1))) {
+                            i++;
+                        } else {
+                            break;
+                        }
+                    }
                     if (expStart === i) {
                         bad = true;
                         errors.push({
                             message: "Float exponent has no digits in '" + src.slice(start, i) + "'",
                             hint: 'A number directly followed by `e` is read as a float with an exponent, as in `1e3`.',
-                            start, end: i, line
+                            start: baseOffset + start, end: baseOffset + i, line
                         });
                     }
                 }
-                push('FNUM', start, i, src.slice(start, i));
+                push('FNUM', start, i, fclean);
                 if (!bad) noteGluedName(start);
             } else {
-                const text = src.slice(start, intEnd);
-                const value = BigInt(text);
+                const value = BigInt(clean);
                 if (value > I64_MAX) {
                     errors.push({
-                        message: "Invalid integer literal '" + text + "'",
+                        message: "Invalid integer literal '" + clean + "'",
                         hint: 'The largest integer is 9223372036854775807.',
-                        start, end: intEnd, line
+                        start: baseOffset + start, end: baseOffset + intEnd, line
                     });
                     push('NUM', start, intEnd, 0n);
                 } else {
@@ -293,8 +614,7 @@ export function tokenize(src: string): LexResult {
             let out = '';
             while (i < n && src.charCodeAt(i) !== 34) {
                 if (src.charCodeAt(i) === 92 && i + 1 < n) {
-                    out += decodeEscape(src[i + 1]);
-                    i += 2;
+                    out += readStringEscape();
                 } else {
                     if (src.charCodeAt(i) === 10) line++;
                     out += src[i];
@@ -307,14 +627,113 @@ export function tokenize(src: string): LexResult {
                 errors.push({
                     message: 'Unterminated string starting',
                     hint: 'This string is opened on line ' + startLine + ' and never closed.',
-                    start,
-                    end: Math.min(n, start + 1),
+                    start: baseOffset + start,
+                    end: baseOffset + Math.min(n, start + 1),
                     line
                 });
-                tokens.push({ kind: 'STR', text: src.slice(start, n), value: out, start, end: n, line });
+                tokens.push({ kind: 'STR', text: src.slice(start, n), value: out, start: baseOffset + start, end: baseOffset + n, line });
             } else {
                 i++;
-                tokens.push({ kind: 'STR', text: src.slice(start, i), value: out, start, end: i, line });
+                tokens.push({ kind: 'STR', text: src.slice(start, i), value: out, start: baseOffset + start, end: baseOffset + i, line });
+            }
+        } else if (c === 102 && d === 34) {
+            const start = i;
+            const startLine = line;
+            i += 2;
+            const parts: FStrPart[] = [];
+            let lit = '';
+            let litStart = i;
+            let unterminatedExpr = false;
+            const flushLit = (endIdx: number): void => {
+                if (lit.length > 0) {
+                    parts.push({ kind: 'lit', value: lit, start: baseOffset + litStart, end: baseOffset + endIdx });
+                    lit = '';
+                }
+            };
+            while (i < n && src.charCodeAt(i) !== 34) {
+                const ch = src.charCodeAt(i);
+                if (ch === 92 && i + 1 < n) {
+                    lit += readStringEscape();
+                } else if (ch === 123 && i + 1 < n && src.charCodeAt(i + 1) === 123) {
+                    lit += '{';
+                    i += 2;
+                } else if (ch === 125 && i + 1 < n && src.charCodeAt(i + 1) === 125) {
+                    lit += '}';
+                    i += 2;
+                } else if (ch === 125) {
+                    errors.push({
+                        message: "Single '}' in f-string",
+                        hint: 'Write `}}` for a literal `}` inside an f-string.',
+                        start: baseOffset + i, end: baseOffset + i + 1, line
+                    });
+                    i++;
+                } else if (ch === 123) {
+                    flushLit(i);
+                    const braceStart = i;
+                    const exprLine = line;
+                    i++;
+                    const exprStart = i;
+                    if (!skipBalancedFExpr()) {
+                        unterminatedExpr = true;
+                        errors.push({
+                            message: 'Unterminated expression in f-string',
+                            hint: 'Close the `{` expression with `}`.',
+                            start: baseOffset + braceStart, end: baseOffset + braceStart + 1, line: exprLine
+                        });
+                        parts.push({
+                            kind: 'expr',
+                            text: src.slice(exprStart, n),
+                            start: baseOffset + exprStart,
+                            end: baseOffset + n,
+                            line: exprLine
+                        });
+                        break;
+                    }
+                    const exprEnd = i;
+                    i++;
+                    const exprText = src.slice(exprStart, exprEnd);
+                    if (/^[ \t\r\n]*$/.test(exprText)) {
+                        errors.push({
+                            message: 'Empty expression in f-string',
+                            hint: 'Put an expression inside `{...}`, or write `{{}}` for literal braces.',
+                            start: baseOffset + braceStart, end: baseOffset + exprEnd + 1, line: exprLine
+                        });
+                    }
+                    parts.push({
+                        kind: 'expr',
+                        text: exprText,
+                        start: baseOffset + exprStart,
+                        end: baseOffset + exprEnd,
+                        line: exprLine
+                    });
+                    litStart = i;
+                } else {
+                    if (ch === 10) line++;
+                    lit += src[i];
+                    i++;
+                }
+            }
+            flushLit(i);
+            if (i >= n) {
+                if (!unterminatedExpr) {
+                    errors.push({
+                        message: 'Unterminated string starting',
+                        hint: 'This f-string is opened on line ' + startLine + ' and never closed.',
+                        start: baseOffset + start,
+                        end: baseOffset + Math.min(n, start + 2),
+                        line
+                    });
+                }
+                tokens.push({
+                    kind: 'FSTR', text: src.slice(start, n), fparts: parts,
+                    start: baseOffset + start, end: baseOffset + n, line
+                });
+            } else {
+                i++;
+                tokens.push({
+                    kind: 'FSTR', text: src.slice(start, i), fparts: parts,
+                    start: baseOffset + start, end: baseOffset + i, line
+                });
             }
         } else if (isAlpha(c)) {
             const start = i;
@@ -323,36 +742,40 @@ export function tokenize(src: string): LexResult {
             const kind = KEYWORD_KINDS[word];
             push(Object.prototype.hasOwnProperty.call(KEYWORD_KINDS, word) ? kind : 'ID', start, i, word);
         } else {
-            const two = src.substr(i, 2);
-            if (Object.prototype.hasOwnProperty.call(DOUBLE, two)) {
-                push(DOUBLE[two], i, i + 2);
-                i += 2;
+            const three = src.slice(i, i + 3);
+            if (Object.prototype.hasOwnProperty.call(TRIPLE, three)) {
+                push(TRIPLE[three], i, i + 3);
+                i += 3;
             } else {
-                const one = src[i];
-                if (Object.prototype.hasOwnProperty.call(SINGLE, one)) {
-                    push(SINGLE[one], i, i + 1);
-                    i++;
+                const two = src.slice(i, i + 2);
+                if (Object.prototype.hasOwnProperty.call(DOUBLE, two)) {
+                    push(DOUBLE[two], i, i + 2);
+                    i += 2;
                 } else {
-                    const cp = src.codePointAt(i) ?? c;
-                    const ch = String.fromCodePoint(cp);
-                    errors.push({
-                        message: "Unexpected character '" + ch + "'",
-                        hint: unexpectedCharHint(src, i),
-                        start: i,
-                        end: i + ch.length,
-                        line
-                    });
-                    i += ch.length;
+                    const one = src[i];
+                    if (Object.prototype.hasOwnProperty.call(SINGLE, one)) {
+                        push(SINGLE[one], i, i + 1);
+                        i++;
+                    } else {
+                        const cp = src.codePointAt(i) ?? c;
+                        const ch = String.fromCodePoint(cp);
+                        errors.push({
+                            message: "Unexpected character '" + ch + "'",
+                            hint: unexpectedCharHint(src, i),
+                            start: baseOffset + i,
+                            end: baseOffset + i + ch.length,
+                            line
+                        });
+                        i += ch.length;
+                    }
                 }
             }
         }
     }
-    tokens.push({ kind: 'EOF', text: '', start: n, end: n, line });
+    tokens.push({ kind: 'EOF', text: '', start: baseOffset + n, end: baseOffset + n, line });
 
     return { tokens, comments, errors, warnings, lineStarts, header };
 
-    // `0xff` is not a hex literal: it is the number 0 and then the name
-    // `xff`, which compiles and then fails at run time. Say so early.
     function noteGluedName(start: number): void {
         if (i >= n || !isAlpha(src.charCodeAt(i))) return;
         let j = i;
@@ -360,17 +783,11 @@ export function tokenize(src: string): LexResult {
         const num = src.slice(start, i);
         const word = src.slice(i, j);
         if (isKeyword(word)) return;
-        let hint = 'Put a space or an operator between them.';
-        if (num === '0' && /^[xX][0-9a-fA-F]+$/.test(word)) {
-            hint = 'OMG has no hex literals. Write ' + parseInt(word.slice(1), 16) + ', or use a binary literal such as 0b1010.';
-        } else if (num === '0' && /^[oO][0-7]+$/.test(word)) {
-            hint = 'OMG has no octal literals. Write ' + parseInt(word.slice(1), 8) + '.';
-        }
         warnings.push({
             message: "'" + num + word + "' is read as the number " + num + " followed by the name '" + word + "'",
-            hint,
-            start,
-            end: j,
+            hint: 'Put a space or an operator between them.',
+            start: baseOffset + start,
+            end: baseOffset + j,
             line,
             severity: 'warning'
         });

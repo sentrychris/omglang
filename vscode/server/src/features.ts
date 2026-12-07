@@ -11,7 +11,7 @@ import { FileAnalysis, Sym } from './analysis';
 import { BUILTINS, BuiltinDoc, RAISERS, RAW_OPS, RESERVED_GLOBALS, callable, rawOp } from './builtins';
 import { Inference, Resolved, Value } from './infer';
 import { HEADER_DOC, OPERATOR_DOCS, keywordDoc } from './language';
-import { Token, isKeyword, offsetAt, positionAt } from './lexer';
+import { Token, isKeyword, offsetAt, positionAt, tokenize } from './lexer';
 import {
     builtinMarkdown, globalMarkdown, intLiteralMarkdown, keywordMarkdown, operatorMarkdown,
     paramDocOf, rawOpMarkdown, resolvedMarkdown, signatureOf, symbolMarkdown
@@ -32,6 +32,49 @@ function md(value: string): { kind: 'markdown'; value: string } {
 
 // ---- Hover ------------------------------------------------------------------
 
+function tokenAtIn(toks: Token[], offset: number): Token | undefined {
+    let lo = 0;
+    let hi = toks.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const t = toks[mid];
+        if (offset < t.start) hi = mid - 1;
+        else if (offset >= t.end) lo = mid + 1;
+        else return t;
+    }
+    return undefined;
+}
+
+function tokenIndexBeforeIn(toks: Token[], offset: number): number {
+    let lo = 0;
+    let hi = toks.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (toks[mid].start < offset) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return ans;
+}
+
+/** Drill into nested `f"{...}"` expressions to the innermost token stream covering `offset`. */
+function fstrSubTokens(file: FileAnalysis, offset: number): { toks: Token[]; inLiteral: boolean } | undefined {
+    const fstr = file.fstrAt(offset);
+    if (!fstr) return undefined;
+    if (!fstr.part) return { toks: [], inLiteral: true };
+    let part = fstr.part;
+    for (;;) {
+        const sub = tokenize(part.text, { offset: part.start, startLine: part.line, stripHeader: false });
+        const subTok = tokenAtIn(sub.tokens, offset) ?? tokenAtIn(sub.tokens, offset - 1);
+        if (subTok && subTok.kind === 'FSTR' && offset > subTok.start && offset < subTok.end) {
+            const inner = (subTok.fparts ?? []).find((p) => p.kind === 'expr' && offset >= p.start && offset <= p.end);
+            if (!inner || inner.kind !== 'expr') return { toks: [], inLiteral: true };
+            part = inner;
+            continue;
+        }
+        return { toks: sub.tokens, inLiteral: false };
+    }
+}
+
 export function hover(ws: Workspace, file: FileAnalysis, pos: Position): Hover | null {
     const offset = toOffset(file, pos);
     const header = file.lex.header;
@@ -50,8 +93,16 @@ export function hover(ws: Workspace, file: FileAnalysis, pos: Position): Hover |
         if (occ.target.t !== 'unresolved' && occ.target.t !== 'member') return null;
     }
 
-    const tok = file.tokenAt(offset) ?? file.tokenAt(offset - 1);
+    let toks = file.lex.tokens;
+    let tok = file.tokenAt(offset) ?? file.tokenAt(offset - 1);
     if (!tok) return null;
+    if (tok.kind === 'FSTR') {
+        const sub = fstrSubTokens(file, offset);
+        if (!sub || sub.inLiteral) return null;
+        toks = sub.toks;
+        tok = tokenAtIn(toks, offset) ?? tokenAtIn(toks, offset - 1);
+        if (!tok) return null;
+    }
     const range = toRange(file, tok.start, tok.end);
     if (tok.kind === 'STR') {
         // The path of an import says what the alias does.
@@ -65,10 +116,10 @@ export function hover(ws: Workspace, file: FileAnalysis, pos: Position): Hover |
     }
     if (tok.kind === 'ID') {
         // Code that did not parse: fall back to the name alone.
-        const i = file.lex.tokens.indexOf(tok);
-        const afterDot = i > 0 && file.lex.tokens[i - 1].kind === 'DOT';
+        const i = toks.indexOf(tok);
+        const afterDot = i > 0 && toks[i - 1].kind === 'DOT';
         if (afterDot) {
-            const names = chainBefore(file, i);
+            const names = chainBeforeTokens(toks, i);
             if (names) {
                 const got = ws.infer.chain(file, names, offset);
                 const text = got.resolved ? resolvedMarkdown(ws.infer, got.resolved, file) : undefined;
@@ -93,8 +144,7 @@ export function hover(ws: Workspace, file: FileAnalysis, pos: Position): Hover |
 }
 
 /** The names of `a.b.c` ending at token `i` (an ID), or undefined when it is not a plain chain. */
-function chainBefore(file: FileAnalysis, i: number): string[] | undefined {
-    const toks = file.lex.tokens;
+function chainBeforeTokens(toks: Token[], i: number): string[] | undefined {
     const names: string[] = [toks[i].text];
     let j = i - 1;
     while (j >= 1 && toks[j].kind === 'DOT') {
@@ -108,7 +158,7 @@ function chainBefore(file: FileAnalysis, i: number): string[] | undefined {
 // ---- Completion -------------------------------------------------------------
 
 const STATEMENT_KEYWORDS = ['alloc', 'proc', 'if', 'loop', 'for', 'try', 'import', 'emit', 'facts', 'return', 'break', 'continue'];
-const EXPRESSION_KEYWORDS = ['true', 'false', 'not', 'and', 'or'];
+const EXPRESSION_KEYWORDS = ['true', 'false', 'none', 'not', 'and', 'or', 'proc'];
 const DECLARING: ReadonlySet<string> = new Set(['ALLOC', 'FUNC', 'FOR', 'EXCEPT', 'AS']);
 
 export function completion(ws: Workspace, file: FileAnalysis, pos: Position): CompletionItem[] {
@@ -116,7 +166,9 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     if (file.commentAt(offset)) return [];
     const header = file.lex.header;
     if (header && offset > header.start && offset <= header.end) return [];
-    const toks = file.lex.tokens;
+
+    let toks = file.lex.tokens;
+    let inFStrExpr = false;
 
     const str = file.stringAt(offset);
     if (str) {
@@ -125,8 +177,15 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
         return [];
     }
 
+    const fsub = fstrSubTokens(file, offset);
+    if (fsub) {
+        if (fsub.inLiteral) return [];
+        toks = fsub.toks;
+        inFStrExpr = true;
+    }
+
     // `before`: the last whole token to the left of whatever is being typed.
-    let bi = file.tokenIndexBefore(offset);
+    let bi = tokenIndexBeforeIn(toks, offset);
     if (bi >= 0) {
         const t = toks[bi];
         const word = t.kind === 'ID' || isKeyword(t.text);
@@ -137,7 +196,7 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
 
     if (kind === 'DOT') {
         if (bi < 1 || toks[bi - 1].kind !== 'ID') return [];
-        const names = chainBefore(file, bi - 1);
+        const names = chainBeforeTokens(toks, bi - 1);
         if (!names) return [];
         const got = ws.infer.chain(file, names, offset);
         return memberItems(ws.infer, got.value, file);
@@ -153,12 +212,22 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     if (kind === 'ID' && bi >= 1 && toks[bi - 1].kind === 'FOR') {
         return [{ label: 'in', kind: CompletionItemKind.Keyword, documentation: md(keywordMarkdown(keywordDoc('in')!)) }];
     }
+    if (kind === 'COMMA' && bi >= 2 && toks[bi - 1].kind === 'ID' && toks[bi - 2].kind === 'FOR') {
+        return [];
+    }
+    if (kind === 'ID' && bi >= 3 && toks[bi - 1].kind === 'COMMA' && toks[bi - 2].kind === 'ID' && toks[bi - 3].kind === 'FOR') {
+        return [{ label: 'in', kind: CompletionItemKind.Keyword, documentation: md(keywordMarkdown(keywordDoc('in')!)) }];
+    }
     if (inParameterList(toks, bi)) return [];
 
     const out: CompletionItem[] = [];
-    const atStatement = before === undefined || kind === 'NL' || kind === 'LBRACE' || kind === 'RBRACE';
+    const atStatement = !inFStrExpr && (before === undefined || kind === 'NL' || kind === 'LBRACE' || kind === 'RBRACE');
     const keywords = atStatement ? STATEMENT_KEYWORDS.slice() : EXPRESSION_KEYWORDS.slice();
-    if (kind === 'RBRACE') keywords.push('elif', 'else', 'except');
+    if (atStatement) {
+        let prevSig = bi;
+        while (prevSig >= 0 && toks[prevSig].kind === 'NL') prevSig--;
+        if (prevSig >= 0 && toks[prevSig].kind === 'RBRACE') keywords.push('elif', 'else', 'except');
+    }
     for (const kw of keywords) {
         const doc = keywordDoc(kw);
         out.push({
@@ -200,11 +269,13 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     return out;
 }
 
-/** Inside `proc name(a, b|`: these are new names. */
+/** Inside `proc name(a, b|` or `proc(a, b|`: these are new names. */
 function inParameterList(toks: Token[], bi: number): boolean {
     let j = bi;
     while (j >= 0 && (toks[j].kind === 'ID' || toks[j].kind === 'COMMA' || toks[j].kind === 'NL')) j--;
-    return j >= 2 && toks[j].kind === 'LPAREN' && toks[j - 1].kind === 'ID' && toks[j - 2].kind === 'FUNC';
+    if (j < 1 || toks[j].kind !== 'LPAREN') return false;
+    if (toks[j - 1].kind === 'FUNC') return true;
+    return j >= 2 && toks[j - 1].kind === 'ID' && toks[j - 2].kind === 'FUNC';
 }
 
 function builtinItem(b: BuiltinDoc, sort: string): CompletionItem {
@@ -324,19 +395,21 @@ function importPathItems(file: FileAnalysis, str: Token, offset: number): Comple
 
 const STATEMENT_STARTERS: ReadonlySet<string> = new Set([
     'ALLOC', 'EMIT', 'FACTS', 'IMPORT', 'IF', 'ELIF', 'ELSE', 'LOOP', 'FOR', 'BREAK', 'CONTINUE',
-    'FUNC', 'RETURN', 'TRY', 'EXCEPT', 'ASSIGN', 'EOF'
+    'FUNC', 'RETURN', 'TRY', 'EXCEPT', 'ASSIGN',
+    'PLUS_ASSIGN', 'MINUS_ASSIGN', 'STAR_ASSIGN', 'SLASH_ASSIGN', 'DSLASH_ASSIGN',
+    'PERCENT_ASSIGN', 'AMP_ASSIGN', 'PIPE_ASSIGN', 'CARET_ASSIGN', 'SHL_ASSIGN', 'SHR_ASSIGN',
+    'EOF'
 ]);
 
 /** The call the offset is inside of: where its `(` is and how many commas precede the offset. */
-function enclosingCall(file: FileAnalysis, offset: number): { paren: number; commas: number } | undefined {
-    const toks = file.lex.tokens;
+function enclosingCall(toks: Token[], offset: number): { paren: number; commas: number } | undefined {
     let depth = 0;
     let commas = 0;
     let steps = 0;
-    for (let j = file.tokenIndexBefore(offset); j >= 0 && steps < 2000; j--, steps++) {
+    for (let j = tokenIndexBeforeIn(toks, offset); j >= 0 && steps < 2000; j--, steps++) {
         const t = toks[j];
         // A closer the cursor sits right after still encloses nothing.
-        if (t.end > offset && t.kind !== 'STR') continue;
+        if (t.end > offset && t.kind !== 'STR' && t.kind !== 'FSTR') continue;
         switch (t.kind) {
             case 'RPAREN': case 'RBRACK': case 'RBRACE':
                 depth++;
@@ -361,13 +434,19 @@ function enclosingCall(file: FileAnalysis, offset: number): { paren: number; com
 export function signatureHelp(ws: Workspace, file: FileAnalysis, pos: Position): SignatureHelp | null {
     const offset = toOffset(file, pos);
     if (file.commentAt(offset)) return null;
-    const found = enclosingCall(file, offset);
+    let toks = file.lex.tokens;
+    let found: { paren: number; commas: number } | undefined;
+    const fsub = fstrSubTokens(file, offset);
+    if (fsub && !fsub.inLiteral) {
+        found = enclosingCall(fsub.toks, offset);
+        if (found) toks = fsub.toks;
+    }
+    if (!found) found = enclosingCall(toks, offset);
     if (!found) return null;
-    const toks = file.lex.tokens;
     const ci = found.paren - 1;
     if (ci < 0 || toks[ci].kind !== 'ID') return null;
     if (ci >= 1 && toks[ci - 1].kind === 'FUNC') return null;
-    const names = chainBefore(file, ci);
+    const names = chainBeforeTokens(toks, ci);
     if (!names) return null;
     const active = found.commas;
 

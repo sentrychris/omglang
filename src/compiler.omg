@@ -172,6 +172,36 @@ proc is_digit(c) {
     return c >= 48 and c <= 57
 }
 
+proc is_bin_digit(c) {
+    return c == 48 or c == 49
+}
+
+proc is_oct_digit(c) {
+    return c >= 48 and c <= 55
+}
+
+proc is_hex_digit(c) {
+    return (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+}
+
+proc hex_val(c) {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return c - 55
+}
+
+proc strip_underscores(b, start, end) {
+    alloc out := to_bytes([])
+    alloc j := start
+    loop j < end {
+        if b[j] != 95 {
+            append(out, b[j])
+        }
+        j := j + 1
+    }
+    return bytes_to_string(out)
+}
+
 proc is_alpha(c) {
     return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
 }
@@ -245,7 +275,8 @@ alloc CC_KEYWORDS := freeze({
     "try": "TRY",
     "except": "EXCEPT",
     "true": "TRUE",
-    "false": "FALSE"
+    "false": "FALSE",
+    "none": "NONE"
 })
 
 proc keyword_kind(word) {
@@ -297,6 +328,209 @@ proc decode_escape(c) {
     return [92, c]
 }
 
+# Encode Unicode scalar value `cp` (0..0x10FFFF) as UTF-8 bytes into `sb`.
+proc append_utf8_cp(sb, cp) {
+    if cp <= 127 {
+        append(sb, cp)
+    } elif cp <= 2047 {
+        append(sb, 192 | (cp >> 6))
+        append(sb, 128 | (cp & 63))
+    } elif cp <= 65535 {
+        append(sb, 224 | (cp >> 12))
+        append(sb, 128 | ((cp >> 6) & 63))
+        append(sb, 128 | (cp & 63))
+    } else {
+        append(sb, 240 | (cp >> 18))
+        append(sb, 128 | ((cp >> 12) & 63))
+        append(sb, 128 | ((cp >> 6) & 63))
+        append(sb, 128 | (cp & 63))
+    }
+}
+
+# Decode a backslash escape starting at b[i] == 92 (with i + 1 < n),
+# appending its UTF-8 bytes to `sb` and returning the next byte index.
+proc decode_string_escape(b, i, n, sb, line, file) {
+    alloc c := b[i + 1]
+    if c == 120 {
+        # \xNN
+        if i + 3 < n and is_hex_digit(b[i + 2]) and is_hex_digit(b[i + 3]) {
+            alloc cp := hex_val(b[i + 2]) * 16 + hex_val(b[i + 3])
+            append_utf8_cp(sb, cp)
+            return i + 4
+        }
+        panic("SyntaxError: Invalid \\x escape sequence on line " + line + " in " + file)
+    }
+    if c == 117 {
+        # \u{H...} or \uNNNN
+        if i + 2 < n and b[i + 2] == 123 {
+            alloc j := i + 3
+            alloc cp := 0
+            alloc nd := 0
+            loop j < n and is_hex_digit(b[j]) {
+                if nd < 7 {
+                    cp := cp * 16 + hex_val(b[j])
+                }
+                nd := nd + 1
+                j := j + 1
+            }
+            if nd == 0 or nd > 6 or j >= n or b[j] != 125 or cp > 1114111 or (cp >= 55296 and cp <= 57343) {
+                panic("SyntaxError: Invalid \\u escape sequence on line " + line + " in " + file)
+            }
+            append_utf8_cp(sb, cp)
+            return j + 1
+        }
+        if i + 5 < n and is_hex_digit(b[i + 2]) and is_hex_digit(b[i + 3]) and is_hex_digit(b[i + 4]) and is_hex_digit(b[i + 5]) {
+            alloc cp := ((hex_val(b[i + 2]) * 16 + hex_val(b[i + 3])) * 16 + hex_val(b[i + 4])) * 16 + hex_val(b[i + 5])
+            if cp >= 55296 and cp <= 57343 {
+                panic("SyntaxError: Invalid \\u escape sequence on line " + line + " in " + file)
+            }
+            append_utf8_cp(sb, cp)
+            return i + 6
+        }
+        panic("SyntaxError: Invalid \\u escape sequence on line " + line + " in " + file)
+    }
+    alloc esc := decode_escape(c)
+    append(sb, esc[0])
+    if length(esc) > 1 {
+        append(sb, esc[1])
+    }
+    return i + 2
+}
+
+# Skip over a "..." string starting at b[i] == 34 while scanning an f-string
+# interpolation expression. Returns [new_i, new_line].
+proc skip_quoted_str(b, i, n, line) {
+    i := i + 1
+    loop i < n and b[i] != 34 {
+        if b[i] == 92 and i + 1 < n {
+            i := i + 2
+        } else {
+            if b[i] == 10 {
+                line := line + 1
+            }
+            i := i + 1
+        }
+    }
+    if i < n {
+        i := i + 1
+    }
+    return [i, line]
+}
+
+# Skip over a nested f"..." string starting at b[i] == 102, b[i + 1] == 34.
+# Returns [new_i, new_line].
+proc skip_nested_fstr(b, i, n, line) {
+    i := i + 2
+    loop i < n and b[i] != 34 {
+        if b[i] == 92 and i + 1 < n {
+            i := i + 2
+        } elif b[i] == 123 {
+            if i + 1 < n and b[i + 1] == 123 {
+                i := i + 2
+            } else {
+                alloc er := scan_fstr_expr(b, i + 1, n, line)
+                if er[0] < 0 {
+                    return [n, er[1]]
+                }
+                i := er[0] + 1
+                line := er[1]
+            }
+        } else {
+            if b[i] == 10 {
+                line := line + 1
+            }
+            i := i + 1
+        }
+    }
+    if i < n {
+        i := i + 1
+    }
+    return [i, line]
+}
+
+# Scan balanced expression bytes starting just after `{` inside an f-string
+# until the matching `}`. Returns [rbrace_pos, new_line], or [-1, new_line]
+# if EOF is reached first.
+proc scan_fstr_expr(b, i, n, line) {
+    alloc brace_depth := 0
+    alloc paren_depth := 0
+    alloc brack_depth := 0
+    loop i < n {
+        alloc ch := b[i]
+        if ch == 10 {
+            line := line + 1
+            i := i + 1
+        } elif ch == 35 {
+            loop i < n and b[i] != 10 {
+                i := i + 1
+            }
+        } elif ch == 47 and i + 1 < n and b[i + 1] == 42 {
+            i := i + 2
+            loop i + 1 < n and (b[i] != 42 or b[i + 1] != 47) {
+                if b[i] == 10 {
+                    line := line + 1
+                }
+                i := i + 1
+            }
+            if i + 1 < n {
+                i := i + 2
+            } else {
+                i := n
+            }
+        } elif ch == 102 and i + 1 < n and b[i + 1] == 34 and (i == 0 or is_alnum(b[i - 1]) == false) {
+            alloc sr := skip_nested_fstr(b, i, n, line)
+            i := sr[0]
+            line := sr[1]
+        } elif ch == 34 {
+            alloc sr := skip_quoted_str(b, i, n, line)
+            i := sr[0]
+            line := sr[1]
+        } elif ch == 123 {
+            brace_depth := brace_depth + 1
+            i := i + 1
+        } elif ch == 125 {
+            if brace_depth == 0 and paren_depth == 0 and brack_depth == 0 {
+                return [i, line]
+            }
+            if brace_depth > 0 {
+                brace_depth := brace_depth - 1
+            }
+            i := i + 1
+        } elif ch == 40 {
+            paren_depth := paren_depth + 1
+            i := i + 1
+        } elif ch == 41 {
+            if paren_depth > 0 {
+                paren_depth := paren_depth - 1
+            }
+            i := i + 1
+        } elif ch == 91 {
+            brack_depth := brack_depth + 1
+            i := i + 1
+        } elif ch == 93 {
+            if brack_depth > 0 {
+                brack_depth := brack_depth - 1
+            }
+            i := i + 1
+        } else {
+            i := i + 1
+        }
+    }
+    return [-1, line]
+}
+
+proc fstr_expr_is_blank(b, lo, hi) {
+    alloc k := lo
+    loop k < hi {
+        alloc ch := b[k]
+        if ch != 32 and ch != 9 and ch != 13 and ch != 10 {
+            return false
+        }
+        k := k + 1
+    }
+    return true
+}
+
 # The character that starts at byte `i`, as a string (for error
 # messages: a stray character can be any UTF-8 sequence).
 proc char_at(b, i) {
@@ -344,8 +578,12 @@ proc parse_int_literal(text, line, file) {
 proc tokenize(src, file) {
     alloc b := string_bytes(src)
     alloc res := strip_header(b)
-    alloc i := res[0]
-    alloc line := res[1]
+    return tokenize_at(b, file, res[0], res[1])
+}
+
+proc tokenize_at(b, file, start_i, start_line) {
+    alloc i := start_i
+    alloc line := start_line
     alloc n := length(b)
     alloc tokens := []
     loop i < n {
@@ -386,29 +624,104 @@ proc tokenize(src, file) {
         } elif c == 48 and (d == 98 or d == 66) {
             # 0b... binary literal
             i := i + 2
-            alloc bin_start := i
+            alloc bin_digits := 0
             alloc bin_num := 0
             # Leading zeros carry no value; after them at most 63 bits
             # fit in a signed 64-bit integer.
             alloc bin_sig := 0
-            loop i < n and (b[i] == 48 or b[i] == 49) {
-                if bin_sig > 0 or b[i] == 49 {
-                    bin_sig := bin_sig + 1
+            loop i < n {
+                if is_bin_digit(b[i]) {
+                    bin_digits := bin_digits + 1
+                    if bin_sig > 0 or b[i] == 49 {
+                        bin_sig := bin_sig + 1
+                    }
+                    if bin_sig > 63 {
+                        panic("SyntaxError: Invalid binary literal on line " + line + " in " + file + ": number too large to fit in target type")
+                    }
+                    bin_num := bin_num * 2 + (b[i] - 48)
+                    i := i + 1
+                } elif bin_digits > 0 and b[i] == 95 and i + 1 < n and is_bin_digit(b[i + 1]) {
+                    i := i + 1
+                } else {
+                    break
                 }
-                if bin_sig > 63 {
-                    panic("SyntaxError: Invalid binary literal on line " + line + " in " + file + ": number too large to fit in target type")
-                }
-                bin_num := bin_num * 2 + (b[i] - 48)
-                i := i + 1
             }
-            if i == bin_start {
+            if bin_digits == 0 {
                 panic("SyntaxError: Empty binary literal on line " + line + " in " + file)
             }
             append(tokens, ["NUM", bin_num, line])
+        } elif c == 48 and (d == 120 or d == 88) {
+            # 0x... hexadecimal literal
+            i := i + 2
+            alloc hex_digits := 0
+            alloc hex_num := 0
+            alloc hex_sig := 0
+            alloc hex_first := 0
+            loop i < n {
+                if is_hex_digit(b[i]) {
+                    alloc hv := hex_val(b[i])
+                    hex_digits := hex_digits + 1
+                    if hex_sig > 0 or hv > 0 {
+                        if hex_sig == 0 {
+                            hex_first := hv
+                        }
+                        hex_sig := hex_sig + 1
+                    }
+                    if hex_sig > 16 or (hex_sig == 16 and hex_first >= 8) {
+                        panic("SyntaxError: Invalid hex literal on line " + line + " in " + file)
+                    }
+                    hex_num := hex_num * 16 + hv
+                    i := i + 1
+                } elif hex_digits > 0 and b[i] == 95 and i + 1 < n and is_hex_digit(b[i + 1]) {
+                    i := i + 1
+                } else {
+                    break
+                }
+            }
+            if hex_digits == 0 {
+                panic("SyntaxError: Empty hex literal on line " + line + " in " + file)
+            }
+            append(tokens, ["NUM", hex_num, line])
+        } elif c == 48 and (d == 111 or d == 79) {
+            # 0o... octal literal
+            i := i + 2
+            alloc oct_digits := 0
+            alloc oct_num := 0
+            alloc oct_sig := 0
+            loop i < n {
+                if is_oct_digit(b[i]) {
+                    alloc ov := b[i] - 48
+                    oct_digits := oct_digits + 1
+                    if oct_sig > 0 or ov > 0 {
+                        oct_sig := oct_sig + 1
+                    }
+                    if oct_sig > 21 {
+                        panic("SyntaxError: Invalid octal literal on line " + line + " in " + file)
+                    }
+                    oct_num := oct_num * 8 + ov
+                    i := i + 1
+                } elif oct_digits > 0 and b[i] == 95 and i + 1 < n and is_oct_digit(b[i + 1]) {
+                    i := i + 1
+                } else {
+                    break
+                }
+            }
+            if oct_digits == 0 {
+                panic("SyntaxError: Empty octal literal on line " + line + " in " + file)
+            }
+            append(tokens, ["NUM", oct_num, line])
         } elif is_digit(c) {
             alloc start := i
-            loop i < n and is_digit(b[i]) {
-                i := i + 1
+            alloc has_sep := false
+            loop i < n {
+                if is_digit(b[i]) {
+                    i := i + 1
+                } elif i > start and b[i] == 95 and i + 1 < n and is_digit(b[i + 1]) {
+                    has_sep := true
+                    i := i + 1
+                } else {
+                    break
+                }
             }
             alloc int_end := i
             # Promote to float if followed by `.<digit>` or `[eE][+-]?<digit>`.
@@ -425,8 +738,16 @@ proc tokenize(src, file) {
             if is_float_dot or is_float_exp {
                 if is_float_dot {
                     i := i + 1
-                    loop i < n and is_digit(b[i]) {
-                        i := i + 1
+                    alloc frac_start := i
+                    loop i < n {
+                        if is_digit(b[i]) {
+                            i := i + 1
+                        } elif i > frac_start and b[i] == 95 and i + 1 < n and is_digit(b[i + 1]) {
+                            has_sep := true
+                            i := i + 1
+                        } else {
+                            break
+                        }
                     }
                 }
                 if i < n and (b[i] == 101 or b[i] == 69) {
@@ -435,8 +756,15 @@ proc tokenize(src, file) {
                         i := i + 1
                     }
                     alloc exp_start := i
-                    loop i < n and is_digit(b[i]) {
-                        i := i + 1
+                    loop i < n {
+                        if is_digit(b[i]) {
+                            i := i + 1
+                        } elif i > exp_start and b[i] == 95 and i + 1 < n and is_digit(b[i + 1]) {
+                            has_sep := true
+                            i := i + 1
+                        } else {
+                            break
+                        }
                     }
                     if exp_start == i {
                         panic("SyntaxError: Float exponent has no digits in '" + bytes_to_string(b[start:i]) + "' on line " + line + " in " + file)
@@ -445,9 +773,21 @@ proc tokenize(src, file) {
                 # Slice the literal text out so the runtime can convert it
                 # to IEEE-754 bits via `float_bits`. The compiler itself
                 # never does float math.
-                append(tokens, ["FNUM", bytes_to_string(b[start:i]), line])
+                alloc ftext := ""
+                if has_sep {
+                    ftext := strip_underscores(b, start, i)
+                } else {
+                    ftext := bytes_to_string(b[start:i])
+                }
+                append(tokens, ["FNUM", ftext, line])
             } else {
-                append(tokens, ["NUM", parse_int_literal(bytes_to_string(b[start:int_end]), line, file), line])
+                alloc itext := ""
+                if has_sep {
+                    itext := strip_underscores(b, start, int_end)
+                } else {
+                    itext := bytes_to_string(b[start:int_end])
+                }
+                append(tokens, ["NUM", parse_int_literal(itext, line, file), line])
             }
         } elif c == 34 {
             # "string literal"
@@ -455,12 +795,7 @@ proc tokenize(src, file) {
             alloc sb := to_bytes([])
             loop i < n and b[i] != 34 {
                 if b[i] == 92 and i + 1 < n {
-                    alloc esc := decode_escape(b[i + 1])
-                    append(sb, esc[0])
-                    if length(esc) > 1 {
-                        append(sb, esc[1])
-                    }
-                    i := i + 2
+                    i := decode_string_escape(b, i, n, sb, line, file)
                 } else {
                     if b[i] == 10 {
                         line := line + 1
@@ -474,6 +809,60 @@ proc tokenize(src, file) {
             }
             i := i + 1
             append(tokens, ["STR", bytes_to_string(sb), line])
+        } elif c == 102 and d == 34 {
+            # f"interpolated string"
+            i := i + 2
+            alloc parts := []
+            alloc sb := to_bytes([])
+            loop i < n and b[i] != 34 {
+                if b[i] == 92 and i + 1 < n {
+                    i := decode_string_escape(b, i, n, sb, line, file)
+                } elif b[i] == 123 {
+                    if i + 1 < n and b[i + 1] == 123 {
+                        append(sb, 123)
+                        i := i + 2
+                    } else {
+                        if length(sb) > 0 {
+                            append(parts, ["lit", bytes_to_string(sb)])
+                            sb := to_bytes([])
+                        }
+                        alloc expr_start := i + 1
+                        alloc expr_line := line
+                        alloc er := scan_fstr_expr(b, expr_start, n, line)
+                        if er[0] < 0 {
+                            panic("SyntaxError: Unterminated expression in f-string on line " + expr_line + " in " + file)
+                        }
+                        alloc expr_end := er[0]
+                        if fstr_expr_is_blank(b, expr_start, expr_end) {
+                            panic("SyntaxError: Empty expression in f-string on line " + expr_line + " in " + file)
+                        }
+                        append(parts, ["expr", bytes_to_string(b[expr_start:expr_end]), expr_line])
+                        i := expr_end + 1
+                        line := er[1]
+                    }
+                } elif b[i] == 125 {
+                    if i + 1 < n and b[i + 1] == 125 {
+                        append(sb, 125)
+                        i := i + 2
+                    } else {
+                        panic("SyntaxError: Single '}' in f-string on line " + line + " in " + file)
+                    }
+                } else {
+                    if b[i] == 10 {
+                        line := line + 1
+                    }
+                    append(sb, b[i])
+                    i := i + 1
+                }
+            }
+            if i >= n {
+                panic("SyntaxError: Unterminated string starting on line " + line + " in " + file)
+            }
+            if length(sb) > 0 {
+                append(parts, ["lit", bytes_to_string(sb)])
+            }
+            i := i + 1
+            append(tokens, ["FSTR", parts, line])
         } elif is_alpha(c) {
             alloc start := i
             loop i < n and is_alnum(b[i]) {
@@ -502,13 +891,52 @@ proc tokenize(src, file) {
             append(tokens, ["GE", "", line])
             i := i + 2
         } elif c == 60 and d == 60 {
-            append(tokens, ["SHL", "", line])
-            i := i + 2
+            if i + 2 < n and b[i + 2] == 61 {
+                append(tokens, ["SHL_ASSIGN", "", line])
+                i := i + 3
+            } else {
+                append(tokens, ["SHL", "", line])
+                i := i + 2
+            }
         } elif c == 62 and d == 62 {
-            append(tokens, ["SHR", "", line])
-            i := i + 2
+            if i + 2 < n and b[i + 2] == 61 {
+                append(tokens, ["SHR_ASSIGN", "", line])
+                i := i + 3
+            } else {
+                append(tokens, ["SHR", "", line])
+                i := i + 2
+            }
         } elif c == 47 and d == 47 {
-            append(tokens, ["DSLASH", "", line])
+            if i + 2 < n and b[i + 2] == 61 {
+                append(tokens, ["DSLASH_ASSIGN", "", line])
+                i := i + 3
+            } else {
+                append(tokens, ["DSLASH", "", line])
+                i := i + 2
+            }
+        } elif c == 43 and d == 61 {
+            append(tokens, ["PLUS_ASSIGN", "", line])
+            i := i + 2
+        } elif c == 45 and d == 61 {
+            append(tokens, ["MINUS_ASSIGN", "", line])
+            i := i + 2
+        } elif c == 42 and d == 61 {
+            append(tokens, ["STAR_ASSIGN", "", line])
+            i := i + 2
+        } elif c == 47 and d == 61 {
+            append(tokens, ["SLASH_ASSIGN", "", line])
+            i := i + 2
+        } elif c == 37 and d == 61 {
+            append(tokens, ["PERCENT_ASSIGN", "", line])
+            i := i + 2
+        } elif c == 38 and d == 61 {
+            append(tokens, ["AMP_ASSIGN", "", line])
+            i := i + 2
+        } elif c == 124 and d == 61 {
+            append(tokens, ["PIPE_ASSIGN", "", line])
+            i := i + 2
+        } elif c == 94 and d == 61 {
+            append(tokens, ["CARET_ASSIGN", "", line])
             i := i + 2
         } else {
             alloc kind := ""
@@ -580,19 +1008,44 @@ proc skip_newlines(i) {
 # `TokKind::describe` in rust/src/lexer.rs, so both frontends report
 # a syntax error in the same words.
 alloc TOK_DESCRIPTIONS := freeze({
-    NUM: "number", FNUM: "float", STR: "string", ID: "identifier",
-    TRUE: "true", FALSE: "false", IF: "if", ELIF: "elif", ELSE: "else",
+    NUM: "number", FNUM: "float", STR: "string", FSTR: "f-string", ID: "identifier",
+    TRUE: "true", FALSE: "false", NONE: "none", IF: "if", ELIF: "elif", ELSE: "else",
     LOOP: "loop", BREAK: "break", EMIT: "emit", IMPORT: "import",
     FOR: "for", IN: "in", CONTINUE: "continue", NOT: "not",
     AS: "as", FACTS: "facts", FUNC: "proc", RETURN: "return",
     AND: "and", OR: "or", ALLOC: "alloc", TRY: "try", EXCEPT: "except",
-    ASSIGN: ":=", LBRACE: "{", RBRACE: "}", LPAREN: "(", RPAREN: ")",
+    ASSIGN: ":=", PLUS_ASSIGN: "+=", MINUS_ASSIGN: "-=", STAR_ASSIGN: "*=",
+    SLASH_ASSIGN: "/=", DSLASH_ASSIGN: "//=", PERCENT_ASSIGN: "%=",
+    AMP_ASSIGN: "&=", PIPE_ASSIGN: "|=", CARET_ASSIGN: "^=",
+    SHL_ASSIGN: "<<=", SHR_ASSIGN: ">>=",
+    LBRACE: "{", RBRACE: "}", LPAREN: "(", RPAREN: ")",
     LBRACK: "[", RBRACK: "]", COMMA: ",", DOT: ".", COLON: ":",
     PLUS: "+", MINUS: "-", STAR: "*", PERCENT: "%", SLASH: "/",
     DSLASH: "//", SHL: "<<", SHR: ">>", AMP: "&", PIPE: "|",
     CARET: "^", TILDE: "~", GE: ">=", LE: "<=", EQ: "==", NE: "!=",
     GT: ">", LT: "<", NL: "newline", EOF: "<eof>"
 })
+
+alloc CC_AUG_OPS := freeze({
+    PLUS_ASSIGN: "add",
+    MINUS_ASSIGN: "sub",
+    STAR_ASSIGN: "mul",
+    SLASH_ASSIGN: "div",
+    DSLASH_ASSIGN: "floor_div",
+    PERCENT_ASSIGN: "mod",
+    AMP_ASSIGN: "band",
+    PIPE_ASSIGN: "bor",
+    CARET_ASSIGN: "bxor",
+    SHL_ASSIGN: "shl",
+    SHR_ASSIGN: "shr"
+})
+
+proc aug_assign_op(kind) {
+    if has_key(CC_AUG_OPS, kind) {
+        return CC_AUG_OPS[kind]
+    }
+    return ""
+}
 
 proc tok_describe(kind) {
     if has_key(TOK_DESCRIPTIONS, kind) {
@@ -769,6 +1222,32 @@ proc parse_unary(i) {
     return parse_postfix(i)
 }
 
+proc parse_params(i) {
+    alloc j := expect("LPAREN", i)
+    j := skip_newlines(j)
+    alloc params := []
+    if tok_kind(j) != "RPAREN" {
+        if tok_kind(j) != "ID" {
+            syntax_error("Expected parameter name", j)
+        }
+        append(params, tok_val(j))
+        j := skip_newlines(j + 1)
+        loop tok_kind(j) == "COMMA" {
+            j := skip_newlines(j + 1)
+            if tok_kind(j) == "RPAREN" {
+                break
+            }
+            if tok_kind(j) != "ID" {
+                syntax_error("Expected parameter name", j)
+            }
+            append(params, tok_val(j))
+            j := skip_newlines(j + 1)
+        }
+    }
+    j := expect("RPAREN", j)
+    return [params, j]
+}
+
 proc parse_postfix(i) {
     alloc r := parse_primary(i)
     loop true {
@@ -783,6 +1262,9 @@ proc parse_postfix(i) {
                 j := skip_newlines(a[1])
                 loop tok_kind(j) == "COMMA" {
                     j := skip_newlines(j + 1)
+                    if tok_kind(j) == "RPAREN" {
+                        break
+                    }
                     a := parse_expr(j)
                     append(args, a[0])
                     j := skip_newlines(a[1])
@@ -793,20 +1275,32 @@ proc parse_postfix(i) {
         } elif k == "LBRACK" {
             alloc line := tok_line(r[1])
             alloc j := r[1] + 1
-            alloc start := parse_expr(j)
-            if tok_kind(start[1]) == "COLON" {
-                alloc end_idx := start[1] + 1
+            if tok_kind(j) == "COLON" {
+                alloc zero_node := ["num", 0, line]
+                alloc end_idx := j + 1
                 if tok_kind(end_idx) == "RBRACK" {
-                    end_idx := end_idx + 1
-                    r := [["slice", r[0], start[0], false, line], end_idx]
+                    r := [["slice", r[0], zero_node, false, line], end_idx + 1]
                 } else {
                     alloc e := parse_expr(end_idx)
                     end_idx := expect("RBRACK", e[1])
-                    r := [["slice", r[0], start[0], e[0], line], end_idx]
+                    r := [["slice", r[0], zero_node, e[0], line], end_idx]
                 }
             } else {
-                j := expect("RBRACK", start[1])
-                r := [["index", r[0], start[0], line], j]
+                alloc start := parse_expr(j)
+                if tok_kind(start[1]) == "COLON" {
+                    alloc end_idx := start[1] + 1
+                    if tok_kind(end_idx) == "RBRACK" {
+                        end_idx := end_idx + 1
+                        r := [["slice", r[0], start[0], false, line], end_idx]
+                    } else {
+                        alloc e := parse_expr(end_idx)
+                        end_idx := expect("RBRACK", e[1])
+                        r := [["slice", r[0], start[0], e[0], line], end_idx]
+                    }
+                } else {
+                    j := expect("RBRACK", start[1])
+                    r := [["index", r[0], start[0], line], j]
+                }
             }
         } elif k == "DOT" {
             alloc line := tok_line(r[1])
@@ -834,11 +1328,52 @@ proc parse_primary(i) {
     if k == "STR" {
         return [["str", tok_val(i), line], i + 1]
     }
+    if k == "FSTR" {
+        alloc parts := tok_val(i)
+        alloc nodes := []
+        alloc saved_state := parse_state
+        alloc pi := 0
+        alloc pn := length(parts)
+        loop pi < pn {
+            alloc part := parts[pi]
+            if part[0] == "lit" {
+                append(nodes, ["str", part[1], line])
+            } else {
+                alloc expr_src := part[1]
+                alloc expr_line := part[2]
+                alloc sub_toks := tokenize_at(string_bytes(expr_src), saved_state[0], 0, expr_line)
+                set_parse_state(saved_state[0], sub_toks)
+                alloc sj := skip_newlines(0)
+                if tok_kind(sj) == "EOF" {
+                    parse_state := saved_state
+                    panic("SyntaxError: Empty expression in f-string on line " + expr_line + " in " + saved_state[0])
+                }
+                alloc er := parse_expr(sj)
+                alloc after := skip_newlines(er[1])
+                if tok_kind(after) != "EOF" {
+                    syntax_error("Unexpected token '" + tok_describe(tok_kind(after)) + "'", after)
+                }
+                append(nodes, er[0])
+                parse_state := saved_state
+            }
+            pi := pi + 1
+        }
+        parse_state := saved_state
+        return [["fstr", nodes, line], i + 1]
+    }
     if k == "TRUE" {
         return [["bool", true, line], i + 1]
     }
     if k == "FALSE" {
         return [["bool", false, line], i + 1]
+    }
+    if k == "NONE" {
+        return [["none", line], i + 1]
+    }
+    if k == "FUNC" {
+        alloc pr := parse_params(i + 1)
+        alloc body := parse_block(pr[1])
+        return [["anon_func", pr[0], body[0], line], body[1]]
     }
     if k == "ID" {
         return [["id", tok_val(i), line], i + 1]
@@ -979,15 +1514,21 @@ proc parse_stmt(i) {
         alloc elif_cases := []
         alloc else_block := false
         alloc j := bb[1]
-        loop tok_kind(j) == "ELIF" {
-            alloc e_line := tok_line(j)
-            alloc ec := parse_expr(j + 1)
+        alloc j_next := skip_newlines(j)
+        loop tok_kind(j_next) == "ELIF" or (tok_kind(j_next) == "ELSE" and tok_kind(j_next + 1) == "IF") {
+            alloc e_line := tok_line(j_next)
+            alloc cond_start := j_next + 1
+            if tok_kind(j_next) == "ELSE" {
+                cond_start := j_next + 2
+            }
+            alloc ec := parse_expr(cond_start)
             alloc eb := parse_block(ec[1])
             append(elif_cases, [ec[0], eb[0], e_line])
             j := eb[1]
+            j_next := skip_newlines(j)
         }
-        if tok_kind(j) == "ELSE" {
-            alloc eb := parse_block(j + 1)
+        if tok_kind(j_next) == "ELSE" {
+            alloc eb := parse_block(j_next + 1)
             else_block := eb[0]
             j := eb[1]
         }
@@ -1012,10 +1553,20 @@ proc parse_stmt(i) {
             syntax_error("Expected identifier after 'for'", j)
         }
         alloc name := tok_val(j)
-        j := expect("IN", j + 1)
+        alloc name2 := false
+        j := j + 1
+        if tok_kind(j) == "COMMA" {
+            j := j + 1
+            if tok_kind(j) != "ID" {
+                syntax_error("Expected identifier after ','", j)
+            }
+            name2 := tok_val(j)
+            j := j + 1
+        }
+        j := expect("IN", j)
         alloc r := parse_expr(j)
         alloc body := parse_block(r[1])
-        return [["for", name, r[0], body[0], line], body[1]]
+        return [["for", name, r[0], body[0], name2, line], body[1]]
     }
     if k == "BREAK" {
         return [["break", line], i + 1]
@@ -1029,27 +1580,9 @@ proc parse_stmt(i) {
             syntax_error("Expected function name after 'proc'", j)
         }
         alloc name := tok_val(j)
-        j := expect("LPAREN", j + 1)
-        j := skip_newlines(j)
-        alloc params := []
-        if tok_kind(j) != "RPAREN" {
-            if tok_kind(j) != "ID" {
-                syntax_error("Expected parameter name", j)
-            }
-            append(params, tok_val(j))
-            j := skip_newlines(j + 1)
-            loop tok_kind(j) == "COMMA" {
-                j := skip_newlines(j + 1)
-                if tok_kind(j) != "ID" {
-                    syntax_error("Expected parameter name", j)
-                }
-                append(params, tok_val(j))
-                j := skip_newlines(j + 1)
-            }
-        }
-        j := expect("RPAREN", j)
-        alloc body := parse_block(j)
-        return [["func", name, params, body[0], line], body[1]]
+        alloc pr := parse_params(j + 1)
+        alloc body := parse_block(pr[1])
+        return [["func", name, pr[0], body[0], line], body[1]]
     }
     if k == "RETURN" {
         alloc r := parse_expr(i + 1)
@@ -1057,7 +1590,7 @@ proc parse_stmt(i) {
     }
     if k == "TRY" {
         alloc tb := parse_block(i + 1)
-        alloc j := expect("EXCEPT", tb[1])
+        alloc j := expect("EXCEPT", skip_newlines(tb[1]))
         alloc exc_name := false
         if tok_kind(j) == "ID" {
             exc_name := tok_val(j)
@@ -1067,15 +1600,23 @@ proc parse_stmt(i) {
         return [["try", tb[0], exc_name, eb[0], line], eb[1]]
     }
     if k == "ID" {
-        # Reassignment fast path: ID := expr
-        if tok_kind(i + 1) == "ASSIGN" {
+        # Reassignment fast path: ID := expr or ID op= expr
+        alloc next_k := tok_kind(i + 1)
+        if next_k == "ASSIGN" {
             alloc name := tok_val(i)
             alloc r := parse_expr(i + 2)
             return [["assign", name, r[0], line], r[1]]
         }
-        # lvalue := expr (attr or index assign), or expression statement.
+        alloc aug_op := aug_assign_op(next_k)
+        if aug_op != "" {
+            alloc name := tok_val(i)
+            alloc r := parse_expr(i + 2)
+            return [["aug_assign", name, aug_op, r[0], line], r[1]]
+        }
+        # lvalue := expr or lvalue op= expr (attr or index assign), or expression statement.
         alloc lv := parse_lvalue(i)
-        if tok_kind(lv[1]) == "ASSIGN" {
+        alloc lv_k := tok_kind(lv[1])
+        if lv_k == "ASSIGN" {
             alloc r := parse_expr(lv[1] + 1)
             alloc target := lv[0]
             if target[0] == "dot" {
@@ -1083,6 +1624,18 @@ proc parse_stmt(i) {
             }
             if target[0] == "index" {
                 return [["index_assign", target[1], target[2], r[0], line], r[1]]
+            }
+            return [["expr_stmt", target, line], lv[1]]
+        }
+        alloc lv_aug := aug_assign_op(lv_k)
+        if lv_aug != "" {
+            alloc r := parse_expr(lv[1] + 1)
+            alloc target := lv[0]
+            if target[0] == "dot" {
+                return [["aug_attr_assign", target[1], target[2], lv_aug, r[0], line], r[1]]
+            }
+            if target[0] == "index" {
+                return [["aug_index_assign", target[1], target[2], lv_aug, r[0], line], r[1]]
             }
             return [["expr_stmt", target, line], lv[1]]
         }
@@ -1153,6 +1706,8 @@ alloc cc_loop_starts := []
 alloc cc_for_depth := 0
 alloc cc_local_scopes := [{}]  # stack of name dicts {name: true}
 alloc cc_module_counter := 0
+alloc cc_aug_counter := 0
+alloc cc_anon_counter := 0
 alloc cc_current_prefix := ""
 alloc cc_current_file := ""
 
@@ -1372,6 +1927,9 @@ proc cc_collect_declared(node, acc) {
     }
     if kind == "for" {
         acc[node[1]] := true
+        if node[4] != false {
+            acc[node[4]] := true
+        }
         cc_collect_declared(node[3], acc)
         return acc
     }
@@ -1570,6 +2128,64 @@ proc compile_expr(node) {
     }
     if kind == "bool" {
         cc_emit(["PUSH_BOOL", node[1]])
+        return false
+    }
+    if kind == "none" {
+        cc_emit_simple("PUSH_NONE")
+        return false
+    }
+    if kind == "fstr" {
+        alloc parts := node[1]
+        alloc n := length(parts)
+        if n == 0 {
+            cc_emit(["PUSH_STR", ""])
+            return false
+        }
+        if n == 1 and parts[0][0] == "str" {
+            cc_emit(["PUSH_STR", parts[0][1]])
+            return false
+        }
+        alloc i := 0
+        if parts[0][0] == "str" {
+            compile_expr(parts[0])
+            i := 1
+        } else {
+            cc_emit(["PUSH_STR", ""])
+        }
+        loop i < n {
+            compile_expr(parts[i])
+            cc_current_line := node[2]
+            cc_emit_simple("ADD")
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "anon_func" {
+        alloc params := node[1]
+        alloc body := node[2]
+        alloc nested := length(cc_local_scopes) > 1
+        cc_anon_counter := cc_anon_counter + 1
+        loop has_key(cc_local_scopes[0], "__anon_" + cc_anon_counter) {
+            cc_anon_counter := cc_anon_counter + 1
+        }
+        alloc anon_name := "__anon_" + cc_anon_counter
+        alloc mangled := cc_mangle(anon_name)
+        if nested {
+            cc_module_counter := cc_module_counter + 1
+            mangled := "__mod_" + cc_module_counter + "__" + anon_name
+        }
+        cc_proc_arity[mangled] := length(params)
+        alloc body_pair := compile_function_body(params, body)
+        alloc body_code := body_pair[0]
+        alloc body_lines := body_pair[1]
+        alloc fn_file_idx := cc_current_file_idx
+        append(cc_pending_funcs, [mangled, params, body_code, body_lines, fn_file_idx])
+        if nested {
+            cc_declare_local(anon_name)
+        }
+        cc_current_line := node[3]
+        cc_emit(["MAKE_FUNC", mangled])
+        cc_emit(["LOAD", cc_resolve_load(anon_name)])
         return false
     }
     if kind == "id" {
@@ -2064,6 +2680,9 @@ proc cc_count_top_decls(node, counts) {
     }
     if kind == "for" {
         cc_bump_count(counts, node[1])
+        if node[4] != false {
+            cc_bump_count(counts, node[4])
+        }
         cc_count_top_decls(node[3], counts)
         return false
     }
@@ -2078,12 +2697,116 @@ proc cc_count_top_decls(node, counts) {
     return false
 }
 
-# Record every identifier reassigned (`name := expr`) anywhere in `node`,
-# including inside procs, nested procs, loops, and try/except blocks.
+# Walk expressions to find reassignments inside anonymous procs.
+proc cc_collect_assigns_expr(node, assigned) {
+    alloc kind := node[0]
+    if kind == "anon_func" {
+        cc_collect_assigns(node[2], assigned)
+        return false
+    }
+    if kind == "list" or kind == "fstr" {
+        alloc elems := node[1]
+        alloc i := 0
+        alloc n := length(elems)
+        loop i < n {
+            cc_collect_assigns_expr(elems[i], assigned)
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "dict" {
+        alloc pairs := node[1]
+        alloc i := 0
+        alloc n := length(pairs)
+        loop i < n {
+            cc_collect_assigns_expr(pairs[i][1], assigned)
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "index" {
+        cc_collect_assigns_expr(node[1], assigned)
+        cc_collect_assigns_expr(node[2], assigned)
+        return false
+    }
+    if kind == "slice" {
+        cc_collect_assigns_expr(node[1], assigned)
+        cc_collect_assigns_expr(node[2], assigned)
+        if node[3] != false {
+            cc_collect_assigns_expr(node[3], assigned)
+        }
+        return false
+    }
+    if kind == "dot" {
+        cc_collect_assigns_expr(node[1], assigned)
+        return false
+    }
+    if kind == "call" {
+        cc_collect_assigns_expr(node[1], assigned)
+        alloc args := node[2]
+        alloc i := 0
+        alloc n := length(args)
+        loop i < n {
+            cc_collect_assigns_expr(args[i], assigned)
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "unary" {
+        cc_collect_assigns_expr(node[2], assigned)
+        return false
+    }
+    if kind == "bin" {
+        cc_collect_assigns_expr(node[2], assigned)
+        cc_collect_assigns_expr(node[3], assigned)
+        return false
+    }
+    return false
+}
+
+# Record every identifier reassigned (`name := expr` or `name op= expr`)
+# anywhere in `node`, including inside procs, nested/anonymous procs,
+# loops, and try/except blocks.
 proc cc_collect_assigns(node, assigned) {
     alloc kind := node[0]
     if kind == "assign" {
         assigned[node[1]] := true
+        cc_collect_assigns_expr(node[2], assigned)
+        return false
+    }
+    if kind == "aug_assign" {
+        assigned[node[1]] := true
+        cc_collect_assigns_expr(node[3], assigned)
+        return false
+    }
+    if kind == "decl" {
+        cc_collect_assigns_expr(node[2], assigned)
+        return false
+    }
+    if kind == "attr_assign" {
+        cc_collect_assigns_expr(node[1], assigned)
+        cc_collect_assigns_expr(node[3], assigned)
+        return false
+    }
+    if kind == "index_assign" {
+        cc_collect_assigns_expr(node[1], assigned)
+        cc_collect_assigns_expr(node[2], assigned)
+        cc_collect_assigns_expr(node[3], assigned)
+        return false
+    }
+    if kind == "aug_attr_assign" {
+        cc_collect_assigns_expr(node[1], assigned)
+        cc_collect_assigns_expr(node[4], assigned)
+        return false
+    }
+    if kind == "aug_index_assign" {
+        cc_collect_assigns_expr(node[1], assigned)
+        cc_collect_assigns_expr(node[2], assigned)
+        cc_collect_assigns_expr(node[4], assigned)
+        return false
+    }
+    if kind == "emit" or kind == "facts" or kind == "expr_stmt" or kind == "return" {
+        cc_collect_assigns_expr(node[1], assigned)
         return false
     }
     if kind == "block" {
@@ -2097,6 +2820,7 @@ proc cc_collect_assigns(node, assigned) {
         return false
     }
     if kind == "if" {
+        cc_collect_assigns_expr(node[1], assigned)
         cc_collect_assigns(node[2], assigned)
         if node[3] != false {
             cc_collect_assigns(node[3], assigned)
@@ -2104,10 +2828,12 @@ proc cc_collect_assigns(node, assigned) {
         return false
     }
     if kind == "loop" {
+        cc_collect_assigns_expr(node[1], assigned)
         cc_collect_assigns(node[2], assigned)
         return false
     }
     if kind == "for" {
+        cc_collect_assigns_expr(node[2], assigned)
         cc_collect_assigns(node[3], assigned)
         return false
     }
@@ -2129,7 +2855,10 @@ proc cc_expr_has_call(node) {
     if kind == "call" {
         return true
     }
-    if kind == "list" {
+    if kind == "none" or kind == "anon_func" {
+        return false
+    }
+    if kind == "list" or kind == "fstr" {
         alloc elems := node[1]
         alloc i := 0
         alloc n := length(elems)
@@ -2188,6 +2917,9 @@ proc cc_stmt_has_call(stmt) {
     if kind == "decl" or kind == "assign" {
         return cc_expr_has_call(stmt[2])
     }
+    if kind == "aug_assign" {
+        return cc_expr_has_call(stmt[3])
+    }
     if kind == "emit" or kind == "facts" or kind == "expr_stmt" or kind == "return" {
         return cc_expr_has_call(stmt[1])
     }
@@ -2196,6 +2928,12 @@ proc cc_stmt_has_call(stmt) {
     }
     if kind == "index_assign" {
         return cc_expr_has_call(stmt[1]) or cc_expr_has_call(stmt[2]) or cc_expr_has_call(stmt[3])
+    }
+    if kind == "aug_attr_assign" {
+        return cc_expr_has_call(stmt[1]) or cc_expr_has_call(stmt[4])
+    }
+    if kind == "aug_index_assign" {
+        return cc_expr_has_call(stmt[1]) or cc_expr_has_call(stmt[2]) or cc_expr_has_call(stmt[4])
     }
     if kind == "block" {
         alloc stmts := stmt[1]
@@ -2538,6 +3276,64 @@ proc compile_stmt(stmt) {
         cc_emit_simple("STORE_INDEX")
         return false
     }
+    if kind == "aug_assign" {
+        if cc_in_function_scope(stmt[1]) == false {
+            cc_check_not_declared_later(stmt[1])
+        }
+        cc_emit(["LOAD", cc_resolve_load(stmt[1])])
+        compile_expr(stmt[3])
+        cc_current_line := stmt[4]
+        cc_emit_simple(CC_BIN_OPS[stmt[2]])
+        cc_emit(["STORE", cc_resolve_store(stmt[1])])
+        return false
+    }
+    if kind == "aug_attr_assign" {
+        cc_aug_counter := cc_aug_counter + 1
+        alloc t_obj := "__aug_o_" + cc_aug_counter
+        alloc t_val := "__aug_v_" + cc_aug_counter
+        compile_expr(stmt[1])
+        cc_current_line := stmt[5]
+        cc_declare_local(t_obj)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(t_obj)])
+        cc_emit(["LOAD", cc_resolve_load(t_obj)])
+        cc_emit(["ATTR", stmt[2]])
+        compile_expr(stmt[4])
+        cc_current_line := stmt[5]
+        cc_emit_simple(CC_BIN_OPS[stmt[3]])
+        cc_declare_local(t_val)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(t_val)])
+        cc_emit(["LOAD", cc_resolve_load(t_obj)])
+        cc_emit(["LOAD", cc_resolve_load(t_val)])
+        cc_emit(["STORE_ATTR", stmt[2]])
+        return false
+    }
+    if kind == "aug_index_assign" {
+        cc_aug_counter := cc_aug_counter + 1
+        alloc t_obj := "__aug_o_" + cc_aug_counter
+        alloc t_idx := "__aug_i_" + cc_aug_counter
+        alloc t_val := "__aug_v_" + cc_aug_counter
+        compile_expr(stmt[1])
+        cc_current_line := stmt[5]
+        cc_declare_local(t_obj)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(t_obj)])
+        compile_expr(stmt[2])
+        cc_current_line := stmt[5]
+        cc_declare_local(t_idx)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(t_idx)])
+        cc_emit(["LOAD", cc_resolve_load(t_obj)])
+        cc_emit(["LOAD", cc_resolve_load(t_idx)])
+        cc_emit_simple("INDEX")
+        compile_expr(stmt[4])
+        cc_current_line := stmt[5]
+        cc_emit_simple(CC_BIN_OPS[stmt[3]])
+        cc_declare_local(t_val)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(t_val)])
+        cc_emit(["LOAD", cc_resolve_load(t_obj)])
+        cc_emit(["LOAD", cc_resolve_load(t_idx)])
+        cc_emit(["LOAD", cc_resolve_load(t_val)])
+        cc_emit_simple("STORE_INDEX")
+        return false
+    }
     if kind == "expr_stmt" {
         compile_expr(stmt[1])
         cc_emit_simple("POP")
@@ -2604,45 +3400,109 @@ proc compile_stmt(stmt) {
         return false
     }
     if kind == "for" {
-        # `for x in xs { body }` is sugar for a counted loop over two
-        # hidden variables, numbered by how deeply `for` loops are
-        # nested in this proc:
-        #
-        #     __for_seq_N := xs
-        #     __for_idx_N := 0
-        #     loop __for_idx_N < length(__for_seq_N) {
-        #         alloc x := __for_seq_N[__for_idx_N]
-        #         __for_idx_N := __for_idx_N + 1
-        #         body
-        #     }
-        #
-        # The index moves on before the body runs, so `continue` can
-        # jump straight back to the test.
+        # `for x in xs { body }` iterates keys for dicts and elements for
+        # sequences; `for a, b in xs { body }` iterates (key, value) for
+        # dicts and (index, element) for sequences. The index moves on
+        # before the body runs so `continue` jumps straight back to the test.
+        alloc name1 := stmt[1]
+        alloc name2 := stmt[4]
+        alloc for_line := stmt[5]
         alloc seq_name := "__for_seq_" + cc_for_depth
         alloc idx_name := "__for_idx_" + cc_for_depth
+        if name2 == false {
+            compile_expr(stmt[2])
+            cc_current_line := for_line
+            cc_declare_local(seq_name)
+            cc_emit(["STORE_LOCAL", cc_resolve_store(seq_name)])
+            cc_emit(["LOAD", cc_resolve_load(seq_name)])
+            cc_emit(["BUILTIN", ["type_of", 1]])
+            cc_emit(["PUSH_INT", 6])
+            cc_emit_simple("EQ")
+            alloc jf_not_dict := cc_placeholder("JUMP_IF_FALSE")
+            cc_emit(["LOAD", cc_resolve_load(seq_name)])
+            cc_emit(["BUILTIN", ["dict_keys", 1]])
+            cc_emit(["STORE", cc_resolve_store(seq_name)])
+            cc_patch(jf_not_dict, length(cc_code))
+            cc_emit(["PUSH_INT", 0])
+            cc_declare_local(idx_name)
+            cc_emit(["STORE_LOCAL", cc_resolve_store(idx_name)])
+            alloc start := length(cc_code)
+            cc_emit(["LOAD", cc_resolve_load(idx_name)])
+            cc_emit(["LOAD", cc_resolve_load(seq_name)])
+            cc_emit(["BUILTIN", ["length", 1]])
+            cc_emit_simple("LT")
+            alloc jf := cc_placeholder("JUMP_IF_FALSE")
+            cc_emit(["LOAD", cc_resolve_load(seq_name)])
+            cc_emit(["LOAD", cc_resolve_load(idx_name)])
+            cc_emit_simple("INDEX")
+            cc_declare_local(name1)
+            cc_emit(["STORE_LOCAL", cc_resolve_store(name1)])
+            cc_emit(["LOAD", cc_resolve_load(idx_name)])
+            cc_emit(["PUSH_INT", 1])
+            cc_emit_simple("ADD")
+            cc_emit(["STORE", cc_resolve_store(idx_name)])
+            cc_for_depth := cc_for_depth + 1
+            cc_compile_loop_body(stmt[3], start, jf)
+            cc_for_depth := cc_for_depth - 1
+            return false
+        }
+        alloc raw_name := "__for_raw_" + cc_for_depth
+        alloc isd_name := "__for_isd_" + cc_for_depth
         compile_expr(stmt[2])
+        cc_current_line := for_line
+        cc_declare_local(raw_name)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(raw_name)])
+        cc_emit(["LOAD", cc_resolve_load(raw_name)])
+        cc_emit(["BUILTIN", ["type_of", 1]])
+        cc_emit(["PUSH_INT", 6])
+        cc_emit_simple("EQ")
+        cc_declare_local(isd_name)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(isd_name)])
+        cc_emit(["LOAD", cc_resolve_load(raw_name)])
         cc_declare_local(seq_name)
         cc_emit(["STORE_LOCAL", cc_resolve_store(seq_name)])
+        cc_emit(["LOAD", cc_resolve_load(isd_name)])
+        alloc jf_not_dict2 := cc_placeholder("JUMP_IF_FALSE")
+        cc_emit(["LOAD", cc_resolve_load(raw_name)])
+        cc_emit(["BUILTIN", ["dict_keys", 1]])
+        cc_emit(["STORE", cc_resolve_store(seq_name)])
+        cc_patch(jf_not_dict2, length(cc_code))
         cc_emit(["PUSH_INT", 0])
         cc_declare_local(idx_name)
         cc_emit(["STORE_LOCAL", cc_resolve_store(idx_name)])
-        alloc start := length(cc_code)
+        alloc start2 := length(cc_code)
         cc_emit(["LOAD", cc_resolve_load(idx_name)])
         cc_emit(["LOAD", cc_resolve_load(seq_name)])
         cc_emit(["BUILTIN", ["length", 1]])
         cc_emit_simple("LT")
-        alloc jf := cc_placeholder("JUMP_IF_FALSE")
+        alloc jf2 := cc_placeholder("JUMP_IF_FALSE")
+        cc_emit(["LOAD", cc_resolve_load(isd_name)])
+        alloc jf_seq := cc_placeholder("JUMP_IF_FALSE")
         cc_emit(["LOAD", cc_resolve_load(seq_name)])
         cc_emit(["LOAD", cc_resolve_load(idx_name)])
         cc_emit_simple("INDEX")
-        cc_declare_local(stmt[1])
-        cc_emit(["STORE_LOCAL", cc_resolve_store(stmt[1])])
+        cc_declare_local(name1)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(name1)])
+        cc_emit(["LOAD", cc_resolve_load(raw_name)])
+        cc_emit(["LOAD", cc_resolve_load(name1)])
+        cc_emit_simple("INDEX")
+        cc_declare_local(name2)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(name2)])
+        alloc jmp_done := cc_placeholder("JUMP")
+        cc_patch(jf_seq, length(cc_code))
+        cc_emit(["LOAD", cc_resolve_load(idx_name)])
+        cc_emit(["STORE_LOCAL", cc_resolve_store(name1)])
+        cc_emit(["LOAD", cc_resolve_load(seq_name)])
+        cc_emit(["LOAD", cc_resolve_load(idx_name)])
+        cc_emit_simple("INDEX")
+        cc_emit(["STORE_LOCAL", cc_resolve_store(name2)])
+        cc_patch(jmp_done, length(cc_code))
         cc_emit(["LOAD", cc_resolve_load(idx_name)])
         cc_emit(["PUSH_INT", 1])
         cc_emit_simple("ADD")
         cc_emit(["STORE", cc_resolve_store(idx_name)])
         cc_for_depth := cc_for_depth + 1
-        cc_compile_loop_body(stmt[3], start, jf)
+        cc_compile_loop_body(stmt[3], start2, jf2)
         cc_for_depth := cc_for_depth - 1
         return false
     }
@@ -2918,6 +3778,8 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     }
     cc_local_scopes := [top_scope]
     cc_module_counter := 0
+    cc_aug_counter := 0
+    cc_anon_counter := 0
     cc_current_prefix := ""
     cc_current_file := file
     cc_src_files := [file]
@@ -3298,6 +4160,8 @@ proc compile_reset() {
     cc_break_stack := []
     cc_local_scopes := [{}]
     cc_module_counter := 0
+    cc_aug_counter := 0
+    cc_anon_counter := 0
     cc_current_prefix := ""
     cc_current_file := ""
     cc_loaded_modules := {}
@@ -3401,7 +4265,32 @@ proc chk_declare(name) {
 
 proc chk_expr(node) {
     alloc kind := node[0]
-    if kind == "num" or kind == "fnum" or kind == "str" or kind == "bool" {
+    if kind == "num" or kind == "fnum" or kind == "str" or kind == "bool" or kind == "none" {
+        return false
+    }
+    if kind == "fstr" {
+        alloc parts := node[1]
+        alloc i := 0
+        alloc n := length(parts)
+        loop i < n {
+            chk_expr(parts[i])
+            i := i + 1
+        }
+        return false
+    }
+    if kind == "anon_func" {
+        alloc params := node[1]
+        alloc body := node[2]
+        alloc fn_scope := {}
+        alloc i := 0
+        alloc n := length(params)
+        loop i < n {
+            fn_scope[params[i]] := true
+            i := i + 1
+        }
+        append(chk_scopes, fn_scope)
+        chk_block(body)
+        chk_scopes := chk_scopes[0:length(chk_scopes) - 1]
         return false
     }
     if kind == "id" {
@@ -3562,6 +4451,24 @@ proc chk_stmt(stmt) {
         chk_expr(stmt[3])
         return false
     }
+    if kind == "aug_assign" {
+        chk_expr(stmt[3])
+        if chk_is_defined(stmt[1]) == false {
+            chk_error(stmt[4], "undefined identifier '" + stmt[1] + "'")
+        }
+        return false
+    }
+    if kind == "aug_attr_assign" {
+        chk_expr(stmt[1])
+        chk_expr(stmt[4])
+        return false
+    }
+    if kind == "aug_index_assign" {
+        chk_expr(stmt[1])
+        chk_expr(stmt[2])
+        chk_expr(stmt[4])
+        return false
+    }
     if kind == "emit" or kind == "facts" or kind == "expr_stmt" or kind == "return" {
         chk_expr(stmt[1])
         return false
@@ -3586,6 +4493,9 @@ proc chk_stmt(stmt) {
     if kind == "for" {
         chk_expr(stmt[2])
         chk_declare(stmt[1])
+        if stmt[4] != false {
+            chk_declare(stmt[4])
+        }
         chk_block(stmt[3])
         return false
     }

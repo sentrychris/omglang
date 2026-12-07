@@ -54,7 +54,19 @@ bad_program "duplicate top-level alloc" 'alloc x := 1\nalloc x := 2\n' "already 
 bad_program "list without commas"       'emit [1 2 3]\n'              "Expected ']'"
 bad_program "dict without commas"       'emit {a: 1 b: 2}\n'          "Expected '}'"
 bad_program "call without commas"       'emit pow(2 3)\n'             "Expected ')'"
-bad_program "slice without a start"     'emit "abc"[:2]\n'            "Unexpected token ':'"
+bad_program "slice with step"           'emit "abc"[0:2:1]\n'          "Expected ']'"
+# Numeric literals, escapes, and f-string errors.
+bad_program "empty hex literal"         'emit 0x\n'                    "Empty hex literal"
+bad_program "empty octal literal"       'emit 0o\n'                    "Empty octal literal"
+bad_program "hex literal out of range"  'emit 0x8000000000000000\n'    "Invalid hex literal"
+bad_program "octal literal out of range" 'emit 0o1000000000000000000000\n' "Invalid octal literal"
+bad_program "invalid hex escape"        'emit "\\xZZ"\n'               "Invalid \\x escape sequence"
+bad_program "invalid unicode surrogate" 'emit "\\uD800"\n'             "Invalid \\u escape sequence"
+bad_program "invalid braced unicode"    'emit "\\u{110000}"\n'         "Invalid \\u escape sequence"
+bad_program "lone rbrace in f-string"   'emit f"a } b"\n'              "Single '}' in f-string"
+bad_program "empty f-string expr"       'emit f"{}"\n'                 "Empty expression in f-string"
+bad_program "unterminated f-string expr" 'emit f"{1'                   "Unterminated expression in f-string"
+bad_program "for missing second ident"  'for k, in [1] {}\n'           "Expected identifier after ','"
 # A nested proc cannot use a variable that its enclosing proc declares
 # further down: the closure is built before that variable exists.
 bad_program "nested proc reads a later local" \

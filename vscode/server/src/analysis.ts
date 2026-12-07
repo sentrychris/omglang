@@ -9,11 +9,11 @@
 // warning.
 
 import {
-    CallExpr, DictExpr, Expr, FuncStmt, IdExpr, Name, Span, Stmt, isBlock
+    AnonFuncExpr, CallExpr, DictExpr, Expr, FuncStmt, IdExpr, Name, Span, Stmt, isBlock
 } from './ast';
 import { builtin, isBuiltin, isInternalRaiser, raiser, rawOp, reservedGlobal } from './builtins';
 import { FOREIGN_WORDS } from './language';
-import { Comment, LexResult, SyntaxIssue, Token, tokenize } from './lexer';
+import { Comment, FStrPart, LexResult, SyntaxIssue, Token, tokenize } from './lexer';
 import { parse } from './parser';
 
 export type SymKind = 'proc' | 'var' | 'param' | 'import' | 'loopvar' | 'except';
@@ -45,11 +45,13 @@ export interface Sym {
     file: FileAnalysis;
     /** The proc this is local to. */
     owner?: Sym;
-    node?: Stmt;
+    node?: Stmt | AnonFuncExpr;
     params?: Name[];
     init?: Expr;
     /** For a loop variable: what it walks. */
     iter?: Expr;
+    /** For a 2-var `for a, b in iter` loop: 0 for `a`, 1 for `b`. */
+    loopVarIndex?: 0 | 1;
     importPath?: string;
     doc?: string;
     refs: Ref[];
@@ -92,7 +94,7 @@ export interface Diag extends Span {
 
 export interface ProcInfo {
     sym: Sym;
-    node: FuncStmt;
+    node: FuncStmt | AnonFuncExpr;
     parent?: ProcInfo;
     /** Every name the proc declares at its own level. */
     locals: Map<string, Sym>;
@@ -123,7 +125,7 @@ export class FileAnalysis {
     /** Uses the reserved low-level names: a file of the x86-64 runtime. */
     rawMode = false;
 
-    private readonly procByNode = new Map<FuncStmt, ProcInfo>();
+    private readonly procByNode = new Map<FuncStmt | AnonFuncExpr, ProcInfo>();
 
     constructor(readonly uri: string, readonly text: string) {
         this.lex = tokenize(text);
@@ -155,7 +157,7 @@ export class FileAnalysis {
         this.procByNode.set(info.node, info);
     }
 
-    procInfo(node: FuncStmt): ProcInfo | undefined {
+    procInfo(node: FuncStmt | AnonFuncExpr): ProcInfo | undefined {
         return this.procByNode.get(node);
     }
 
@@ -218,6 +220,22 @@ export class FileAnalysis {
         const closed = t.end - t.start >= 2 && this.text[t.end - 1] === '"';
         if (offset < t.end || (!closed && offset <= t.end)) return t;
         return undefined;
+    }
+
+    /** If `offset` is inside an `f"..."` token, returns it and (if inside `{...}`) the expr part. */
+    fstrAt(offset: number): { tok: Token; part?: Extract<FStrPart, { kind: 'expr' }> } | undefined {
+        const i = this.tokenIndexBefore(offset);
+        if (i < 0) return undefined;
+        const t = this.lex.tokens[i];
+        if (t.kind !== 'FSTR') return undefined;
+        const closed = t.end - t.start >= 3 && this.text[t.end - 1] === '"';
+        if (!(offset < t.end || (!closed && offset <= t.end))) return undefined;
+        for (const p of t.fparts ?? []) {
+            if (p.kind === 'expr' && offset >= p.start && offset <= p.end) {
+                return { tok: t, part: p };
+            }
+        }
+        return { tok: t };
     }
 
     /** Index of the last token that starts before `offset`, or -1. */
@@ -369,7 +387,17 @@ class Walker {
                     break;
                 case 'for': {
                     const sym = this.declareIn(scope, owner, s.name, 'loopvar', s, false);
-                    if (sym.node === s) sym.iter = s.iter;
+                    if (sym.node === s) {
+                        sym.iter = s.iter;
+                        if (s.name2) sym.loopVarIndex = 0;
+                    }
+                    if (s.name2) {
+                        const sym2 = this.declareIn(scope, owner, s.name2, 'loopvar', s, false);
+                        if (sym2.node === s) {
+                            sym2.iter = s.iter;
+                            sym2.loopVarIndex = 1;
+                        }
+                    }
                     this.predeclare(s.body.stmts, scope, owner, false);
                     break;
                 }
@@ -404,7 +432,7 @@ class Walker {
         return sym;
     }
 
-    private newParam(owner: ProcInfo, p: Name, node: FuncStmt): Sym {
+    private newParam(owner: ProcInfo, p: Name, node: FuncStmt | AnonFuncExpr): Sym {
         const sym: Sym = {
             name: p.name, kind: 'param', global: false,
             start: p.start, end: p.end, declStart: p.start, declEnd: p.end,
@@ -487,8 +515,12 @@ class Walker {
                 this.expr(s.value);
                 const target = this.resolve(s.name, false);
                 this.note(s.name, target, { write: true });
+                if (s.augOp && target.t === 'sym') {
+                    // Compound assignment reads the variable before writing it back.
+                    target.sym.reads++;
+                }
                 if (target.t !== 'sym') {
-                    this.undeclaredStore(s.name, target);
+                    this.undeclaredStore(s.name, target, Boolean(s.augOp));
                 }
                 break;
             }
@@ -500,14 +532,14 @@ class Walker {
                     target: { t: 'member', obj: s.obj, name: s.attr.name },
                     call: false, decl: false, write: true
                 });
-                this.recordField(s.obj, s.attr.name, s.attr, s.value);
+                if (!s.augOp) this.recordField(s.obj, s.attr.name, s.attr, s.value);
                 break;
             }
             case 'index_assign':
                 this.expr(s.obj);
                 this.expr(s.index);
                 this.expr(s.value);
-                if (s.index.type === 'str' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(s.index.value)) {
+                if (!s.augOp && s.index.type === 'str' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(s.index.value)) {
                     this.recordField(s.obj, s.index.value, { start: s.index.start + 1, end: s.index.end - 1 }, s.value);
                 }
                 break;
@@ -536,6 +568,7 @@ class Walker {
             case 'for':
                 this.expr(s.iter);
                 this.declare(s.name);
+                if (s.name2) this.declare(s.name2);
                 this.scope.loopDepth++;
                 this.block(s.body.stmts);
                 this.scope.loopDepth--;
@@ -637,6 +670,35 @@ class Walker {
         if (nested) this.nested.pop();
     }
 
+    private anonFunc(e: AnonFuncExpr): void {
+        const f = this.f;
+        const enclosing = this.scope;
+        const parentInfo = enclosing.info;
+        const procSym: Sym = {
+            name: '<anonymous>', kind: 'proc', global: false,
+            start: e.start, end: e.headEnd, declStart: e.start, declEnd: e.end,
+            file: f, owner: parentInfo?.sym, node: e, params: e.params,
+            refs: [], reads: 1, writes: 0, exported: false
+        };
+        const info: ProcInfo = { sym: procSym, node: e, parent: parentInfo, locals: new Map() };
+        f.registerProc(info);
+
+        const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
+        for (const p of e.params) {
+            const ps = this.newParam(info, p, e);
+            ps.refs.push({ start: p.start, end: p.end, write: true, decl: true });
+            f.occurrences.push({ start: p.start, end: p.end, target: { t: 'sym', sym: ps }, call: false, decl: true, write: true });
+            scope.declared.set(p.name, ps);
+            scope.all.set(p.name, ps);
+        }
+        this.predeclare(e.body.stmts, scope, info, false);
+        for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
+
+        this.scopes.push(scope);
+        this.block(e.body.stmts);
+        this.scopes.pop();
+    }
+
     /** `alloc`, `for`, `except` and `import` all bind a name in the current body. */
     private declare(name: Name): void {
         const scope = this.scope;
@@ -728,9 +790,11 @@ class Walker {
         }
     }
 
-    private undeclaredStore(name: Name, target: Target): void {
+    private undeclaredStore(name: Name, target: Target, aug = false): void {
         if (this.f.rawMode) return;
-        let message = "'" + name.name + "' has not been declared. Write `alloc " + name.name + ' := ...` to create it.';
+        let message = aug
+            ? "'" + name.name + "' is not defined. Declare it with `alloc " + name.name + ' := ...` first.'
+            : "'" + name.name + "' has not been declared. Write `alloc " + name.name + ' := ...` to create it.';
         if (target.t === 'builtin' || target.t === 'raiser') {
             message = "'" + name.name + "' is a builtin, not a variable. Declare your own with `alloc`.";
         } else if (target.t === 'reserved' || target.t === 'raw') {
@@ -775,6 +839,13 @@ class Walker {
             case 'num':
             case 'str':
             case 'bool':
+            case 'none':
+                break;
+            case 'fstr':
+                for (const p of e.parts) this.expr(p);
+                break;
+            case 'anon_func':
+                this.anonFunc(e);
                 break;
             case 'id': {
                 const target = this.resolve(e, false);
@@ -802,7 +873,7 @@ class Walker {
                 break;
             case 'slice':
                 this.expr(e.obj);
-                this.expr(e.from);
+                if (e.from) this.expr(e.from);
                 if (e.to) this.expr(e.to);
                 break;
             case 'dot':

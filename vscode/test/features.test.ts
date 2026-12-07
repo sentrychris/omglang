@@ -384,3 +384,219 @@ test('formatting: leaves strings, block comments and hand-aligned lines alone', 
     assert.equal(formatted(keep), keep);
     assert.equal(formatted(';;;omg\nemit "never closed\n  x\n'), ';;;omg\nemit "never closed\n  x\n', 'no guessing in a broken file');
 });
+
+// ---- Wave 4 syntax & LSP features ------------------------------------------
+
+test('wave 4: none literal, hex/octal/binary & digit separators', () => {
+    const src = ';;;omg\nalloc empty := none\nalloc mask := 0xDEAD_BEEF\nalloc perms := 0o7_5_5\nalloc bits := 0b1010_0101\nalloc big := 1_000_000\nalloc flt := 1_000.25_0e+1_0\nemit [empty, mask, perms, bits, big, flt]\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    // Hover on `none`, variable holding `none`, and new numeric literals.
+    const posOf = (needle: string, delta = 0) => positionAt(c.file.lex.lineStarts, src.indexOf(needle) + delta);
+    assert.match((hover(ws, c.file, posOf('none'))?.contents as { value: string }).value, /absence of a value/);
+    assert.match((hover(ws, c.file, posOf('empty'))?.contents as { value: string }).value, /global variable · none/);
+    assert.match((hover(ws, c.file, posOf('0xDEAD_BEEF'))?.contents as { value: string }).value, /decimal \| `3735928559`/);
+    assert.match((hover(ws, c.file, posOf('0o7_5_5'))?.contents as { value: string }).value, /decimal \| `493`/);
+    assert.match((hover(ws, c.file, posOf('0b1010_0101'))?.contents as { value: string }).value, /decimal \| `165`/);
+    assert.match((hover(ws, c.file, posOf('1_000_000'))?.contents as { value: string }).value, /decimal \| `1000000`/);
+
+    // Completion in expression position includes `none`.
+    assert.ok(labels(';;;omg\nalloc x := |\n').includes('none'));
+
+    // Exact compiler error messages for invalid literals.
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('emit 0x\n'), 'Empty hex literal');
+    assert.equal(errOf('emit 0x_1\n'), 'Empty hex literal');
+    assert.equal(errOf('emit 0x8000000000000000\n'), 'Invalid hex literal');
+    assert.equal(errOf('emit 0x7fff_ffff_ffff_ffff\n'), undefined);
+    assert.equal(errOf('emit 0o\n'), 'Empty octal literal');
+    assert.equal(errOf('emit 0o_7\n'), 'Empty octal literal');
+    assert.equal(errOf('emit 0o1000000000000000000000\n'), 'Invalid octal literal');
+    assert.equal(errOf('emit 0o777777777777777777777\n'), undefined);
+    assert.equal(errOf('emit 0b\n'), 'Empty binary literal');
+    assert.equal(errOf('emit 0b_1\n'), 'Empty binary literal');
+    assert.equal(errOf('emit 0b' + '1'.repeat(64) + '\n'), 'Invalid binary literal');
+    assert.equal(errOf('emit 0b' + '1'.repeat(63) + '\n'), undefined);
+});
+
+test('wave 4: compound assignment', () => {
+    const src = ';;;omg\nproc calc(n) {\n    alloc x := n\n    x += 1\n    x -= 2\n    x *= 3\n    x /= 2\n    x //= 1\n    x %= 5\n    x &= 7\n    x |= 8\n    x ^= 1\n    x <<= 2\n    x >>= 1\n    alloc d := {v: 1}\n    d.v += 4\n    alloc xs := [10]\n    xs[0] *= 2\n    return d.v + xs[0]\n}\nemit calc(5)\n';
+    const uri = pathToUri(path.join(dir, 'compound.omg'));
+    ws.open(uri, src);
+    const file = ws.get(uri) as FileAnalysis;
+    // `x` is read & written by compound assignments (not flagged unused).
+    assert.deepEqual(diagnose(ws, file, DEFAULT_DIAGNOSTICS), []);
+
+    // Hover on compound assignment operators (including `|=`).
+    const h = hover(ws, file, positionAt(file.lex.lineStarts, src.indexOf('+=')));
+    assert.match((h?.contents as { value: string }).value, /Add and assign/);
+    const hPipe = hover(ws, file, positionAt(file.lex.lineStarts, src.indexOf('|=')));
+    assert.match((hPipe?.contents as { value: string }).value, /Bitwise OR and assign/);
+
+    // Undeclared variable warns without offering broken `alloc x += 1` fix.
+    assert.deepEqual(problems(';;;omg\ncount += 1\n'), ['2 undeclared-assignment 2']);
+    assert.deepEqual(fixed(';;;omg\ncount += 1\n'), []);
+
+    // Frozen module write via compound assignment is still caught.
+    assert.deepEqual(problems(';;;omg\nimport "./shapes.omg" as shapes\nshapes.PI += 1\n'), ['3 frozen-write 2']);
+});
+
+test('wave 4: omitted slice start, trailing commas, else if and newlines before else/elif/except', () => {
+    const src = ';;;omg\nproc add(\n    a,\n    b,\n) {\n    return a + b\n}\nalloc xs := [1, 2, 3, 4]\nemit xs[:2]\nemit xs[:]\nemit add(\n    1,\n    2,\n)\nif xs[0] == 0 {\n    emit "a"\n}\nelse if xs[0] == 1 {\n    emit "b"\n}\nelif xs[0] == 2 {\n    emit "c"\n}\nelse {\n    emit "d"\n}\ntry {\n    emit xs[0]\n}\nexcept err {\n    emit err\n}\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    // Completion on line after `}` offers `else`, `elif`, `except`.
+    const afterBrace = labels(';;;omg\nif true {\n    emit 1\n}\n|\n');
+    for (const kw of ['else', 'elif', 'except']) assert.ok(afterBrace.includes(kw), kw);
+});
+
+test('wave 4: string escapes \\xNN, \\uNNNN, \\u{H...}', () => {
+    const a = new FileAnalysis('file:///esc.omg', ';;;omg\nalloc s := "\\x41\\u00e9\\u{1F600}"\nemit s\n');
+    assert.deepEqual(a.syntaxErrors, []);
+    const strTok = a.lex.tokens.find((t) => t.kind === 'STR');
+    assert.equal(strTok?.value, 'Aé😀');
+
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('emit "\\x4"\n'), 'Invalid \\x escape sequence');
+    assert.equal(errOf('emit "\\xGG"\n'), 'Invalid \\x escape sequence');
+    assert.equal(errOf('emit "\\u123"\n'), 'Invalid \\u escape sequence');
+    assert.equal(errOf('emit "\\uD800"\n'), 'Invalid \\u escape sequence');
+    assert.equal(errOf('emit "\\uDFFF"\n'), 'Invalid \\u escape sequence');
+    assert.equal(errOf('emit "\\u{}"\n'), 'Invalid \\u escape sequence');
+    assert.equal(errOf('emit "\\u{110000}"\n'), 'Invalid \\u escape sequence');
+    assert.equal(errOf('emit "\\u{D800}"\n'), 'Invalid \\u escape sequence');
+    assert.equal(errOf('emit "\\u{1234567}"\n'), 'Invalid \\u escape sequence');
+});
+
+test('wave 4: f-strings parsing, navigation, hover, completion, rename and errors', () => {
+    const src = ';;;omg\nalloc who := "Ada"\nalloc cfg := {port: 8080}\nalloc msg := f"hi {who}, port={cfg.port}, hex={0xff}, braces={{ok}}, nested={f"inner {who}"}"\nemit msg\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx);
+    };
+
+    // Inferred string type on `msg`.
+    assert.match((hover(ws, c.file, posOf('msg'))?.contents as { value: string }).value, /global variable · string/);
+    // Nothing on hover inside literal text of f-string.
+    assert.equal(hover(ws, c.file, posOf('port', 2)), null);
+    // Hover on variable, dict field, and hex literal inside f-string.
+    assert.match((hover(ws, c.file, posOf('who', 2))?.contents as { value: string }).value, /alloc who := "Ada"/);
+    assert.match((hover(ws, c.file, posOf('port', 3))?.contents as { value: string }).value, /port: 8080/);
+    assert.match((hover(ws, c.file, posOf('0xff'))?.contents as { value: string }).value, /decimal \| `255`/);
+    // Go-to-definition from inside f-string (including nested f-string).
+    assert.equal(definition(ws, c.file, posOf('who', 2))?.range.start.line, 1);
+    assert.equal(definition(ws, c.file, posOf('who', 3))?.range.start.line, 1);
+    // Rename updates declaration and both f-string references.
+    const ren = rename(ws, c.file, posOf('who', 2), 'person');
+    assert.ok(typeof ren !== 'string');
+    assert.equal(ren.changes?.[c.uri].length, 3);
+    // Semantic tokens include occurrences inside f-string expressions.
+    assert.ok(semanticTokens(c.file).length >= 5 * 8);
+
+    // Completion inside `{...}` vs literal part of f-string (including empty `{|}` and unclosed `{cfg.|`).
+    assert.deepEqual(labels(';;;omg\nalloc cfg := {port: 8080}\nemit f"hi | {cfg.port}"\n'), []);
+    assert.deepEqual(labels(';;;omg\nalloc cfg := {port: 8080}\nemit f"port={cfg.|}"\n'), ['port']);
+    assert.deepEqual(labels(';;;omg\nalloc cfg := {port: 8080}\nemit f"port={cfg.|\n'), ['port']);
+    assert.ok(labels(';;;omg\nalloc who := "Ada"\nemit f"hi {|}"\n').includes('who'));
+
+    // Undefined name inside f-string is reported at exact offset.
+    assert.deepEqual(problems(';;;omg\nemit f"hi {missing}"\n'), ['2 undefined-name 2']);
+
+    // Exact f-string syntax errors.
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0];
+    assert.equal(errOf('emit f"bad }"\n')?.message, "Single '}' in f-string");
+    assert.equal(errOf('emit f"empty {}"\n')?.message, 'Empty expression in f-string');
+    assert.equal(errOf('emit f"empty {   }"\n')?.message, 'Empty expression in f-string');
+    assert.equal(errOf('emit f"{ /* comment */ }"\n')?.message, 'Empty expression in f-string');
+    assert.equal(errOf('emit f"{ # hi\n }"\n')?.message, 'Empty expression in f-string');
+    assert.equal(errOf('emit f"{\u00a0}"\n')?.message, "Unexpected character '\u00a0'");
+    assert.equal(errOf('emit f"unclosed {x"\n')?.message, 'Unterminated expression in f-string');
+    assert.equal(errOf('emit f"{(1}}"\n')?.message, 'Unterminated expression in f-string');
+    assert.equal(errOf('emit f"{ {a: 1) }"\n')?.message, 'Unterminated expression in f-string');
+    assert.equal(errOf('emit f"{if"{"}"\n')?.message, "Unexpected token 'if'");
+    assert.equal(errOf('emit f"unclosed\n')?.message, 'Unterminated string starting');
+    assert.equal(errOf('emit f"{1 2}"\n')?.message, "Unexpected token 'number'");
+    assert.equal(errOf('emit f"\n{@}"\n')?.line, 2);
+    // Invalid `\u{}` inside f-string reports only the escape error, not a spurious empty-expr error.
+    const uEmpty = new FileAnalysis('file:///t.omg', 'emit f"\\u{}"\n');
+    assert.deepEqual(uEmpty.syntaxErrors.map((e) => e.message), ['Invalid \\u escape sequence']);
+});
+
+test('wave 4: for over dicts and 2-variable for loops', () => {
+    const src = ';;;omg\nalloc d := {a: 1, b: 2}\nfor k in d {\n    emit k\n}\nfor key, val in d {\n    emit f"{key}={val}"\n}\nfor idx, ch in "hi" {\n    emit f"{idx}:{ch}"\n}\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx);
+    };
+    assert.match((hover(ws, c.file, posOf('k', 2))?.contents as { value: string }).value, /loop variable · string/);
+    assert.match((hover(ws, c.file, posOf('key', 2))?.contents as { value: string }).value, /loop variable · string/);
+    assert.match((hover(ws, c.file, posOf('idx', 2))?.contents as { value: string }).value, /loop variable · int/);
+    assert.match((hover(ws, c.file, posOf('ch', 2))?.contents as { value: string }).value, /loop variable · string/);
+
+    // Completion after `for a, |` and `for a, b |`.
+    assert.deepEqual(labels(';;;omg\nfor k, |\n'), []);
+    assert.deepEqual(labels(';;;omg\nfor k, v |\n'), ['in']);
+
+    // Missing second identifier after comma.
+    assert.equal(new FileAnalysis('file:///t.omg', 'for k, in d {}\n').syntaxErrors[0]?.message, "Expected identifier after ','");
+});
+
+test('wave 4: anonymous proc expressions', () => {
+    const src = ';;;omg\nproc make_adder(base) {\n    alloc offset := base\n    return proc(x, y,) {\n        alloc sum := offset + x + y\n        return sum\n    }\n}\nalloc add5 := make_adder(5)\nemit add5(1, 2)\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx);
+    };
+    // Hover on closure variable, param, and local of anonymous proc.
+    assert.match((hover(ws, c.file, posOf('add5'))?.contents as { value: string }).value, /closure `proc\(x, y\)`/);
+    assert.match((hover(ws, c.file, posOf('x', 2))?.contents as { value: string }).value, /parameter of `proc\(x, y\)`/);
+    assert.match((hover(ws, c.file, posOf('sum', 2))?.contents as { value: string }).value, /local variable of `proc\(x, y\)`/);
+
+    // Signature help on variable holding anonymous proc.
+    const sig = cursor(';;;omg\nalloc f := proc(a, b) {\n    return a + b\n}\nemit f(1, |)\n');
+    const sh = signatureHelp(ws, sig.file, sig.pos);
+    assert.equal(sh?.signatures[0].label, 'f(a, b)');
+    assert.equal(sh?.activeParameter, 1);
+
+    // Arity check on variable holding anonymous proc.
+    assert.deepEqual(problems(';;;omg\nalloc f := proc(a, b) {\n    return a + b\n}\nemit f(1)\n'), ['5 arity 2']);
+
+    // Forward-reference capture check inside anonymous proc.
+    assert.deepEqual(
+        problems(';;;omg\nproc outer() {\n    alloc f := proc() {\n        return later\n    }\n    alloc later := 1\n    return f\n}\nemit outer()\n'),
+        ['4 captured-before-declared 1']
+    );
+
+    // `break` inside anonymous proc does not see outer loop.
+    assert.deepEqual(
+        problems(';;;omg\nloop true {\n    alloc f := proc() {\n        break\n    }\n    emit f\n}\n'),
+        ['4 break-outside-loop 1']
+    );
+
+    // Completion inside anonymous proc sees params and outer locals, not inside param list.
+    assert.deepEqual(labels(';;;omg\nalloc f := proc(a, |)\n'), []);
+    const bodyComp = labels(';;;omg\nproc outer(p) {\n    alloc f := proc(q) {\n        return |\n    }\n    return f\n}\n');
+    assert.ok(bodyComp.includes('p') && bodyComp.includes('q') && bodyComp.includes('none'));
+
+    // Rename param inside anonymous proc.
+    const ren = rename(ws, c.file, posOf('x', 2), 'dx');
+    assert.ok(typeof ren !== 'string');
+    assert.equal(ren.changes?.[c.uri].length, 2);
+});

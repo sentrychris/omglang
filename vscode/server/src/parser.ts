@@ -8,18 +8,22 @@
 // the ones after it are kept apart, since they are often its echo.
 
 import {
-    Block, CallExpr, DictPair, Expr, FuncStmt, IfStmt, Name, Stmt
+    AnonFuncExpr, Block, CallExpr, DictPair, Expr, FuncStmt, IfStmt, Name, Stmt
 } from './ast';
-import { LexResult, SyntaxIssue, TokKind, Token } from './lexer';
+import { LexResult, SyntaxIssue, TokKind, Token, tokenize } from './lexer';
 
 const DESCRIPTIONS: Partial<Record<TokKind, string>> = {
-    NUM: 'number', FNUM: 'float', STR: 'string', ID: 'identifier',
-    TRUE: 'true', FALSE: 'false', IF: 'if', ELIF: 'elif', ELSE: 'else',
+    NUM: 'number', FNUM: 'float', STR: 'string', FSTR: 'f-string', ID: 'identifier',
+    TRUE: 'true', FALSE: 'false', NONE: 'none', IF: 'if', ELIF: 'elif', ELSE: 'else',
     LOOP: 'loop', BREAK: 'break', EMIT: 'emit', IMPORT: 'import',
     FOR: 'for', IN: 'in', CONTINUE: 'continue', NOT: 'not',
     AS: 'as', FACTS: 'facts', FUNC: 'proc', RETURN: 'return',
     AND: 'and', OR: 'or', ALLOC: 'alloc', TRY: 'try', EXCEPT: 'except',
-    ASSIGN: ':=', LBRACE: '{', RBRACE: '}', LPAREN: '(', RPAREN: ')',
+    ASSIGN: ':=',
+    PLUS_ASSIGN: '+=', MINUS_ASSIGN: '-=', STAR_ASSIGN: '*=', SLASH_ASSIGN: '/=',
+    DSLASH_ASSIGN: '//=', PERCENT_ASSIGN: '%=', AMP_ASSIGN: '&=', PIPE_ASSIGN: '|=',
+    CARET_ASSIGN: '^=', SHL_ASSIGN: '<<=', SHR_ASSIGN: '>>=',
+    LBRACE: '{', RBRACE: '}', LPAREN: '(', RPAREN: ')',
     LBRACK: '[', RBRACK: ']', COMMA: ',', DOT: '.', COLON: ':',
     PLUS: '+', MINUS: '-', STAR: '*', PERCENT: '%', SLASH: '/',
     DSLASH: '//', SHL: '<<', SHR: '>>', AMP: '&', PIPE: '|',
@@ -49,11 +53,20 @@ const ADD_OPS: Partial<Record<TokKind, string>> = { PLUS: 'add', MINUS: 'sub' };
 const MUL_OPS: Partial<Record<TokKind, string>> = {
     STAR: 'mul', SLASH: 'div', DSLASH: 'floor_div', PERCENT: 'mod'
 };
+const AUG_OPS: Partial<Record<TokKind, string>> = {
+    PLUS_ASSIGN: 'add', MINUS_ASSIGN: 'sub', STAR_ASSIGN: 'mul', SLASH_ASSIGN: 'div',
+    DSLASH_ASSIGN: 'floor_div', PERCENT_ASSIGN: 'mod', AMP_ASSIGN: 'band', PIPE_ASSIGN: 'bor',
+    CARET_ASSIGN: 'bxor', SHL_ASSIGN: 'shl', SHR_ASSIGN: 'shr'
+};
 
 type R<T> = [T, number];
 
 export function parse(lex: LexResult): ParseResult {
-    const toks = lex.tokens;
+    const res = runParser(lex.tokens, 'program');
+    return { stmts: res.stmts, errors: res.errors };
+}
+
+function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; expr?: Expr; errors: SyntaxIssue[] } {
     const errors: SyntaxIssue[] = [];
     // `{` that an error made us step over: their `}` will turn up later
     // and must not close a block they never opened.
@@ -81,16 +94,15 @@ export function parse(lex: LexResult): ParseResult {
     function expectHint(want: TokKind, i: number): string | undefined {
         const got = kind(i);
         if (want === 'LBRACE') {
-            if (got === 'IF' && i > 0 && kind(i - 1) === 'ELSE') return 'OMG spells it `elif`.';
             if (got === 'NL') return 'The `{` has to be on the same line.';
             if (got === 'COLON') return 'Blocks are wrapped in `{ }`, not opened with `:`.';
         }
         if (want === 'RBRACK' && got !== 'COLON') return 'Separate list elements with commas.';
-        if (want === 'RBRACK' && got === 'COLON') return 'Slices take a start and an optional end: `xs[a:b]`. There is no step.';
+        if (want === 'RBRACK' && got === 'COLON') return 'Slices take an optional start and optional end: `xs[a:b]`. There is no step.';
         if (want === 'RBRACE') return 'Separate dict entries with commas.';
         if (want === 'RPAREN' && got !== 'NL' && got !== 'EOF') return 'Separate arguments with commas.';
         if (want === 'ASSIGN') return 'Declare a variable with `alloc name := value`.';
-        if (want === 'EXCEPT') return 'A `try` block needs an `except` block right after its `}`.';
+        if (want === 'EXCEPT') return 'A `try` block needs an `except` block after its `}`.';
         if (want === 'AS') return 'Imports are written `import "file.omg" as name`.';
         if (want === 'IN') return 'Write `for item in sequence { ... }`.';
         return undefined;
@@ -101,39 +113,27 @@ export function parse(lex: LexResult): ParseResult {
         let hint: string | undefined;
         const prev = i > 0 ? kind(i - 1) : 'NL';
         if (prev === 'RETURN' && (k === 'NL' || k === 'RBRACE' || k === 'EOF')) {
-            hint = '`return` needs a value. Write `return false` to leave a proc early.';
+            hint = '`return` needs a value. Write `return none` or `return false` to leave a proc early.';
         } else if (k === 'STAR' && prev === 'STAR') {
             hint = 'OMG has no `**`. Use `pow(a, b)`.';
         } else if (k === 'AMP' && prev === 'AMP') {
             hint = 'Use `and`.';
         } else if (k === 'PIPE' && prev === 'PIPE') {
             hint = 'Use `or`.';
-        } else if (k === 'COLON' && prev === 'LBRACK') {
-            hint = 'A slice needs a start: write `xs[0:n]`.';
-        } else if ((k === 'ELSE' || k === 'ELIF') && prevSignificant(i) === 'RBRACE') {
-            hint = '`' + describeToken(k) + '` has to follow the closing `}` on the same line: `} ' + describeToken(k) + ' {`.';
         } else if (k === 'ELSE' || k === 'ELIF') {
             hint = '`' + describeToken(k) + '` only follows the `}` of an `if` block.';
         } else if (k === 'EXCEPT') {
-            hint = '`except` has to follow the closing `}` of a `try` block on the same line.';
-        } else if (k === 'ASSIGN') {
+            hint = '`except` only follows the `}` of a `try` block.';
+        } else if (k === 'ASSIGN' || AUG_OPS[k]) {
             hint = 'Only a name, `name.key` or `name[index]` can be assigned to.';
         } else if (k === 'RBRACE') {
             hint = 'There is no open `{` for this `}`.';
-        } else if (k === 'NUM' || k === 'FNUM' || k === 'STR' || k === 'LPAREN' || k === 'LBRACK' || k === 'MINUS') {
+        } else if (k === 'NUM' || k === 'FNUM' || k === 'STR' || k === 'FSTR' || k === 'LPAREN' || k === 'LBRACK' || k === 'MINUS') {
             if (atStatementStart(i)) hint = 'A statement starts with a keyword or a name. To print a value, use `emit`.';
-        } else if (k === 'FUNC') {
-            hint = 'OMG has no anonymous procs. Define the proc with a name, then pass the name.';
         } else if (k === 'EOF') {
             hint = 'The file ends in the middle of something. Check for a missing `}`.';
         }
         fail("Unexpected token '" + describeToken(k) + "'", i, hint);
-    }
-
-    function prevSignificant(i: number): TokKind {
-        let j = i - 1;
-        while (j >= 0 && toks[j].kind === 'NL') j--;
-        return j >= 0 ? toks[j].kind : 'NL';
     }
 
     function atStatementStart(i: number): boolean {
@@ -231,6 +231,7 @@ export function parse(lex: LexResult): ParseResult {
                     p = skipNewlines(a[1]);
                     while (kind(p) === 'COMMA') {
                         p = skipNewlines(p + 1);
+                        if (kind(p) === 'RPAREN') break;
                         a = parseExpr(p);
                         args.push(a[0]);
                         p = skipNewlines(a[1]);
@@ -245,22 +246,35 @@ export function parse(lex: LexResult): ParseResult {
                 node = call;
                 j = p;
             } else if (k === 'LBRACK') {
-                const from = parseExpr(j + 1);
-                if (kind(from[1]) === 'COLON') {
-                    let e = from[1] + 1;
+                if (kind(j + 1) === 'COLON') {
+                    let e = j + 2;
                     if (kind(e) === 'RBRACK') {
-                        node = { type: 'slice', obj: node, from: from[0], to: null, start: node.start, end: tok(e).end };
+                        node = { type: 'slice', obj: node, from: null, to: null, start: node.start, end: tok(e).end };
                         j = e + 1;
                     } else {
                         const to = parseExpr(e);
                         e = expect('RBRACK', to[1]);
-                        node = { type: 'slice', obj: node, from: from[0], to: to[0], start: node.start, end: tok(e - 1).end };
+                        node = { type: 'slice', obj: node, from: null, to: to[0], start: node.start, end: tok(e - 1).end };
                         j = e;
                     }
                 } else {
-                    const e = expect('RBRACK', from[1]);
-                    node = { type: 'index', obj: node, index: from[0], start: node.start, end: tok(e - 1).end };
-                    j = e;
+                    const from = parseExpr(j + 1);
+                    if (kind(from[1]) === 'COLON') {
+                        let e = from[1] + 1;
+                        if (kind(e) === 'RBRACK') {
+                            node = { type: 'slice', obj: node, from: from[0], to: null, start: node.start, end: tok(e).end };
+                            j = e + 1;
+                        } else {
+                            const to = parseExpr(e);
+                            e = expect('RBRACK', to[1]);
+                            node = { type: 'slice', obj: node, from: from[0], to: to[0], start: node.start, end: tok(e - 1).end };
+                            j = e;
+                        }
+                    } else {
+                        const e = expect('RBRACK', from[1]);
+                        node = { type: 'index', obj: node, index: from[0], start: node.start, end: tok(e - 1).end };
+                        j = e;
+                    }
                 }
             } else if (k === 'DOT') {
                 if (kind(j + 1) !== 'ID') {
@@ -289,9 +303,69 @@ export function parse(lex: LexResult): ParseResult {
                 return [{ type: 'num', float: true, text: t.text, start: t.start, end: t.end }, i + 1];
             case 'STR':
                 return [{ type: 'str', value: t.value as string, start: t.start, end: t.end }, i + 1];
+            case 'FSTR': {
+                const parts: Expr[] = [];
+                for (const part of t.fparts ?? []) {
+                    if (part.kind === 'lit') {
+                        parts.push({ type: 'str', value: part.value, start: part.start, end: part.end });
+                    } else if (!/^[ \t\r\n]*$/.test(part.text)) {
+                        const subLex = tokenize(part.text, { offset: part.start, startLine: part.line, stripHeader: false });
+                        if (subLex.errors.length > 0) {
+                            errors.push(subLex.errors[0]);
+                        } else {
+                            let si = 0;
+                            while (si < subLex.tokens.length && subLex.tokens[si].kind === 'NL') si++;
+                            if (si >= subLex.tokens.length || subLex.tokens[si].kind === 'EOF') {
+                                errors.push({
+                                    message: 'Empty expression in f-string',
+                                    hint: 'Put an expression inside `{...}`, or write `{{}}` for literal braces.',
+                                    start: part.start,
+                                    end: part.end,
+                                    line: part.line
+                                });
+                            } else {
+                                const sub = runParser(subLex.tokens, 'expr');
+                                for (const err of sub.errors) errors.push(err);
+                                if (sub.expr) parts.push(sub.expr);
+                            }
+                        }
+                    }
+                }
+                return [{ type: 'fstr', parts, start: t.start, end: t.end }, i + 1];
+            }
             case 'TRUE':
             case 'FALSE':
                 return [{ type: 'bool', value: k === 'TRUE', start: t.start, end: t.end }, i + 1];
+            case 'NONE':
+                return [{ type: 'none', start: t.start, end: t.end }, i + 1];
+            case 'FUNC': {
+                let j = expect('LPAREN', i + 1);
+                j = skipNewlines(j);
+                const params: Name[] = [];
+                if (kind(j) !== 'RPAREN') {
+                    if (kind(j) !== 'ID') fail('Expected parameter name', j);
+                    params.push(name(j));
+                    j = skipNewlines(j + 1);
+                    while (kind(j) === 'COMMA') {
+                        j = skipNewlines(j + 1);
+                        if (kind(j) === 'RPAREN') break;
+                        if (kind(j) !== 'ID') fail('Expected parameter name', j);
+                        params.push(name(j));
+                        j = skipNewlines(j + 1);
+                    }
+                }
+                if (kind(j) === 'ASSIGN' || kind(j) === 'COLON') {
+                    fail(
+                        "Expected ')' but got '" + describeToken(kind(j)) + "'", j,
+                        'Parameters are plain names: no default values and no types.'
+                    );
+                }
+                j = expect('RPAREN', j);
+                const headEnd = tok(j - 1).end;
+                const [body, e] = parseBlock(j);
+                const fn: AnonFuncExpr = { type: 'anon_func', params, body, headEnd, start: t.start, end: body.end, line: t.line };
+                return [fn, e];
+            }
             case 'ID':
                 return [{ type: 'id', name: t.text, start: t.start, end: t.end }, i + 1];
             case 'LPAREN': {
@@ -501,10 +575,17 @@ export function parse(lex: LexResult): ParseResult {
             case 'FOR': {
                 if (kind(i + 1) !== 'ID') fail("Expected identifier after 'for'", i + 1, 'Write `for item in sequence { ... }`.');
                 const nm = name(i + 1);
-                const j = expect('IN', i + 2);
+                let j = i + 2;
+                let nm2: Name | null = null;
+                if (kind(j) === 'COMMA') {
+                    if (kind(j + 1) !== 'ID') fail("Expected identifier after ','", j + 1);
+                    nm2 = name(j + 1);
+                    j += 2;
+                }
+                j = expect('IN', j);
                 const [iter, b] = parseExpr(j);
                 const [body, e] = parseBlock(b);
-                return [{ type: 'for', name: nm, iter, body, start, end: body.end, line }, e];
+                return [{ type: 'for', name: nm, name2: nm2, iter, body, start, end: body.end, line }, e];
             }
             case 'BREAK':
                 return [{ type: 'break', start, end: first.end, line }, i + 1];
@@ -514,7 +595,7 @@ export function parse(lex: LexResult): ParseResult {
                 if (kind(i + 1) !== 'ID') {
                     fail(
                         "Expected function name after 'proc'", i + 1,
-                        kind(i + 1) === 'LPAREN' ? 'OMG has no anonymous procs. Give it a name, then pass the name.' : undefined
+                        kind(i + 1) === 'LPAREN' ? 'An anonymous proc is an expression: assign it with `alloc f := proc(...) { ... }` or pass it to a call.' : undefined
                     );
                 }
                 const nm = name(i + 1);
@@ -527,6 +608,7 @@ export function parse(lex: LexResult): ParseResult {
                     j = skipNewlines(j + 1);
                     while (kind(j) === 'COMMA') {
                         j = skipNewlines(j + 1);
+                        if (kind(j) === 'RPAREN') break;
                         if (kind(j) !== 'ID') fail('Expected parameter name', j);
                         params.push(name(j));
                         j = skipNewlines(j + 1);
@@ -550,7 +632,7 @@ export function parse(lex: LexResult): ParseResult {
             }
             case 'TRY': {
                 const [body, b] = parseBlock(i + 1);
-                let j = expect('EXCEPT', b);
+                let j = expect('EXCEPT', skipNewlines(b));
                 let excName: Name | null = null;
                 if (kind(j) === 'ID') {
                     excName = name(j);
@@ -560,18 +642,26 @@ export function parse(lex: LexResult): ParseResult {
                 return [{ type: 'try', body, excName, handler, start, end: handler.end, line }, e];
             }
             case 'ID': {
-                if (kind(i + 1) === 'ASSIGN') {
+                const nextK = kind(i + 1);
+                if (nextK === 'ASSIGN') {
                     const [value, e] = parseExpr(i + 2);
                     return [{ type: 'assign', name: name(i), value, start, end: value.end, line }, e];
                 }
+                const aug1 = AUG_OPS[nextK];
+                if (aug1) {
+                    const [value, e] = parseExpr(i + 2);
+                    return [{ type: 'assign', name: name(i), value, augOp: aug1, start, end: value.end, line }, e];
+                }
                 const [target, j] = parseLvalue(i);
-                if (kind(j) === 'ASSIGN') {
+                const k2 = kind(j);
+                const aug2 = AUG_OPS[k2];
+                if (k2 === 'ASSIGN' || aug2) {
                     const [value, e] = parseExpr(j + 1);
                     if (target.type === 'dot') {
-                        return [{ type: 'attr_assign', obj: target.obj, attr: target.attr, value, start, end: value.end, line }, e];
+                        return [{ type: 'attr_assign', obj: target.obj, attr: target.attr, value, augOp: aug2, start, end: value.end, line }, e];
                     }
                     if (target.type === 'index') {
-                        return [{ type: 'index_assign', obj: target.obj, index: target.index, value, start, end: value.end, line }, e];
+                        return [{ type: 'index_assign', obj: target.obj, index: target.index, value, augOp: aug2, start, end: value.end, line }, e];
                     }
                     return [{ type: 'expr', expr: target, start, end: target.end, line }, j];
                 }
@@ -592,18 +682,42 @@ export function parse(lex: LexResult): ParseResult {
             start: first.start, end: then.end, line: first.line
         };
         let j = t;
-        if (kind(j) === 'ELIF') {
-            const [rest, e] = parseIf(j, true);
+        const jNext = skipNewlines(j);
+        if (kind(jNext) === 'ELIF') {
+            const [rest, e] = parseIf(jNext, true);
             node.otherwise = rest;
             node.end = rest.end;
             j = e;
-        } else if (kind(j) === 'ELSE') {
-            const [blk, e] = parseBlock(j + 1);
-            node.otherwise = blk;
-            node.end = blk.end;
-            j = e;
+        } else if (kind(jNext) === 'ELSE') {
+            if (kind(jNext + 1) === 'IF') {
+                const [rest, e] = parseIf(jNext + 1, true);
+                node.otherwise = rest;
+                node.end = rest.end;
+                j = e;
+            } else {
+                const [blk, e] = parseBlock(jNext + 1);
+                node.otherwise = blk;
+                node.end = blk.end;
+                j = e;
+            }
         }
         return [node, j];
+    }
+
+    if (mode === 'expr') {
+        const start = skipNewlines(0);
+        try {
+            const [expr, after] = parseExpr(start);
+            const end = skipNewlines(after);
+            if (kind(end) !== 'EOF') {
+                unexpected(end);
+            }
+            return { stmts: [], expr, errors };
+        } catch (e) {
+            if (!(e instanceof ParseFail)) throw e;
+            note(e);
+            return { stmts: [], errors };
+        }
     }
 
     const stmts: Stmt[] = [];

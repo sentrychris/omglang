@@ -93,7 +93,9 @@ test('header, comments and doc tags', () => {
 
 test('strings and escapes', () => {
     has('emit "hi"', 'hi', 'string.quoted.double');
-    for (const esc of ['\\n', '\\t', '\\r', '\\\\', '\\"', '\\0', "\\'"]) has('emit "a' + esc + 'b"', esc, 'constant.character.escape');
+    for (const esc of ['\\n', '\\t', '\\r', '\\\\', '\\"', '\\0', "\\'", '\\x41', '\\xff', '\\u00e9', '\\u{1F600}', '\\u{41}']) {
+        has('emit "a' + esc + 'b"', esc, 'constant.character.escape');
+    }
     hasNot('emit "a\\qb"', '\\q', 'constant.character.escape');
     hasNot('emit "a\\qb"', '\\q', 'invalid');
     has('emit "a \\" still"', ' still', 'string');
@@ -102,14 +104,53 @@ test('strings and escapes', () => {
     has('emit "x" + y', 'y', 'variable.other.readwrite');
 });
 
+test('f-strings and interpolations', () => {
+    has('emit f"hi {name}!"', 'f', 'storage.type.string');
+    has('emit f"hi {name}!"', 'hi ', 'string.interpolated');
+    has('emit f"hi {name}!"', '{', 'punctuation.section.interpolation.begin');
+    has('emit f"hi {name}!"', 'name', 'variable.other.readwrite');
+    has('emit f"hi {name}!"', '}', 'punctuation.section.interpolation.end');
+    has('emit f"hi {name}!"', '!', 'string.interpolated');
+    hasNot('emit f"hi {name}!"', '!', 'invalid');
+    has('emit f"{{lit}}"', '{{', 'constant.character.escape');
+    has('emit f"{{lit}}"', '}}', 'constant.character.escape');
+    has('emit f"\\x41 {0xff}"', '\\x41', 'constant.character.escape');
+    has('emit f"\\x41 {0xff}"', '0xff', 'constant.numeric.hex');
+    has('emit f"{ {a: 1}.a }"', 'a', 'variable.other.property');
+    has('emit f"bad }"', '}', 'invalid.illegal');
+    // Multi-level nested braces inside f-strings must never be marked invalid.
+    for (const nested of [
+        'emit f"{ {a: {b: 1}}.a.b }"',
+        'emit f"{ (proc() { if true { return 1 } return 0 })() }"',
+        'emit f"{ [{a: {b: 1}}][0].a.b }"'
+    ]) {
+        const bad = tokenize(nested).filter((t) => t.scopes.includes('invalid.'));
+        assert.deepEqual(bad, [], nested);
+    }
+    // Word ending in `f` before a quote is not an f-string.
+    has('if"hi"', 'if', 'keyword.control.conditional');
+    has('if"hi"', 'hi', 'string.quoted.double');
+});
+
 test('numbers', () => {
     has('emit 42', '42', 'constant.numeric.integer');
+    has('emit 1_000_000', '1_000_000', 'constant.numeric.integer');
     has('emit 3.14', '3.14', 'constant.numeric.float');
+    has('emit 1_000.25_5e-1_0', '1_000.25_5e-1_0', 'constant.numeric.float');
     has('emit 1.5e-3', '1.5e-3', 'constant.numeric.float');
     has('emit 2e9', '2e9', 'constant.numeric.float');
     has('emit 0b1010', '0b1010', 'constant.numeric.binary');
-    has('emit 0xff', '0xff', 'invalid.illegal');
+    has('emit 0b1010_0101', '0b1010_0101', 'constant.numeric.binary');
+    has('emit 0xff', '0xff', 'constant.numeric.hex');
+    has('emit 0XDEAD_BEEF', '0XDEAD_BEEF', 'constant.numeric.hex');
+    has('emit 0o755', '0o755', 'constant.numeric.octal');
+    has('emit 0O7_5_5', '0O7_5_5', 'constant.numeric.octal');
     has('emit 0b102', '0b102', 'invalid.illegal');
+    has('emit 0xG', '0xG', 'invalid.illegal');
+    has('emit 0x_ff', '0x_ff', 'invalid.illegal');
+    has('emit 0o8', '0o8', 'invalid.illegal');
+    has('emit 1__0', '1__0', 'invalid.illegal');
+    has('emit 100_', '100_', 'invalid.illegal');
     has('emit xs[1].y', '1', 'constant.numeric.integer');
     has('emit x1', 'x1', 'variable.other.readwrite');
 });
@@ -125,6 +166,7 @@ test('keywords', () => {
     for (const k of ['and', 'or', 'not']) has('emit a ' + k + ' b', k, 'keyword.operator.expression');
     has('emit true', 'true', 'constant.language.boolean');
     has('emit false', 'false', 'constant.language.boolean');
+    has('emit none', 'none', 'constant.language');
     hasNot('alloc format := 1', 'format', 'keyword');
     hasNot('alloc info := 1', 'info', 'keyword');
     hasNot('emit loops', 'loops', 'keyword');
@@ -135,6 +177,11 @@ test('declarations', () => {
     has(src, 'greet', 'entity.name.function');
     has(src, 'name', 'variable.parameter');
     has(src, 'times', 'variable.parameter');
+    const anon = 'alloc f := proc(a, b) { return a + b }';
+    has(anon, 'proc', 'storage.type.function');
+    has(anon, 'a', 'variable.parameter');
+    has(anon, 'b', 'variable.parameter');
+    has('alloc fs := [proc(x) { return x }]', 'x', 'variable.parameter');
     has('import "./lib/util.omg" as util', 'util', 'entity.name.namespace');
     has('import "./lib/util.omg" as util', './lib/util.omg', 'string.quoted.double');
     has('import "./lib/util.omg" as util', 'as', 'keyword.control.import');
@@ -190,6 +237,10 @@ test('operators', () => {
     for (const op of ['==', '!=', '<', '>', '<=', '>=']) has('emit a ' + op + ' b', op, 'keyword.operator.comparison');
     for (const op of ['&', '|', '^', '<<', '>>']) has('emit a ' + op + ' b', op, 'keyword.operator.bitwise');
     has('emit ~a', '~', 'keyword.operator.bitwise');
+    for (const op of [':=', '+=', '-=', '*=', '/=', '//=', '%=', '&=', '|=', '^=', '<<=', '>>=']) {
+        has('x ' + op + ' 1', op, 'keyword.operator.assignment');
+        hasNot('x ' + op + ' 1', op, 'invalid.illegal');
+    }
 });
 
 test('what OMG does not have is marked', () => {

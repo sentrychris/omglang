@@ -113,7 +113,17 @@ function groupBits(bits: string): string {
 // ---- Things the user wrote ---------------------------------------------------
 
 export function signatureOf(sym: Sym): string {
-    return 'proc ' + sym.name + '(' + (sym.params ?? []).map((p) => p.name).join(', ') + ')';
+    const name = sym.node?.type === 'anon_func' ? '' : ' ' + sym.name;
+    return 'proc' + name + '(' + (sym.params ?? []).map((p) => p.name).join(', ') + ')';
+}
+
+function callableLabel(sym: Sym): string {
+    return sym.node?.type === 'anon_func' ? signatureOf(sym) : signatureOf(sym).slice(5);
+}
+
+function ownerLabel(owner: Sym | undefined): string {
+    if (!owner) return '?';
+    return owner.node?.type === 'anon_func' ? signatureOf(owner) : owner.name;
 }
 
 function fileLabel(file: FileAnalysis): string {
@@ -133,7 +143,7 @@ function valueNote(infer: Inference, v: Value | undefined): string | undefined {
     if (!v) return undefined;
     switch (v.k) {
         case 'proc':
-            return 'Holds the ' + (v.sym.global ? 'proc' : 'closure') + ' `' + signatureOf(v.sym).slice(5) + '`.';
+            return 'Holds the ' + (v.sym.global ? 'proc' : 'closure') + ' `' + callableLabel(v.sym) + '`.';
         case 'module':
             return undefined;
         case 'dict': {
@@ -174,7 +184,7 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
             if (sym.global) {
                 out.push('*proc' + elsewhere + '*');
             } else {
-                out.push('*nested proc in `' + (sym.owner?.name ?? '?') + '`, a closure' + elsewhere + '*');
+                out.push('*nested proc in `' + ownerLabel(sym.owner) + '`, a closure' + elsewhere + '*');
             }
             if (sym.doc) out.push('', prose(sym.doc));
             const ret = infer.returnOf(sym, 0);
@@ -183,7 +193,7 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
                     const note = valueNote(infer, ret);
                     out.push('', '**Returns** a ' + (ret.frozen ? 'frozen dict' : 'dict') + (note ? '. ' + note : ''));
                 } else if (ret.k === 'proc') {
-                    out.push('', '**Returns** the ' + (ret.sym.global ? 'proc' : 'closure') + ' `' + signatureOf(ret.sym).slice(5) + '`');
+                    out.push('', '**Returns** the ' + (ret.sym.global ? 'proc' : 'closure') + ' `' + callableLabel(ret.sym) + '`');
                 } else if (ret.k === 'type') {
                     out.push('', '**Returns** ' + ret.type);
                 }
@@ -195,7 +205,7 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
             out.push(omg('alloc ' + sym.name + ' := ' + oneLine(init)));
             const v = infer.valueOfSym(sym, 0);
             const t = describeValue(v);
-            const where = sym.global ? 'global variable' : 'local variable of `' + (sym.owner?.name ?? '?') + '`';
+            const where = sym.global ? 'global variable' : 'local variable of `' + ownerLabel(sym.owner) + '`';
             out.push('*' + where + (t && t !== 'proc' ? ' · ' + t : '') + elsewhere + '*');
             if (sym.doc) out.push('', prose(sym.doc));
             const note = valueNote(infer, v);
@@ -206,7 +216,7 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
         case 'param': {
             out.push(omg(sym.name));
             const owner = sym.owner;
-            out.push('*parameter of `' + (owner ? signatureOf(owner).slice(5) : '?') + '`*');
+            out.push('*parameter of `' + (owner ? callableLabel(owner) : '?') + '`*');
             const d = owner ? paramDoc(owner.doc, sym.name) : undefined;
             if (d) out.push('', d);
             break;
@@ -232,7 +242,10 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
         }
         case 'loopvar': {
             const iter = sym.iter ? oneLine(file.text.slice(sym.iter.start, sym.iter.end), 48) : '…';
-            out.push(omg('for ' + sym.name + ' in ' + iter));
+            const head = sym.node && sym.node.type === 'for' && sym.node.name2
+                ? 'for ' + sym.node.name.name + ', ' + sym.node.name2.name + ' in ' + iter
+                : 'for ' + sym.name + ' in ' + iter;
+            out.push(omg(head));
             const t = describeValue(infer.valueOfSym(sym, 0));
             out.push('*loop variable' + (t ? ' · ' + t : '') + '*', '', 'Declared by the `for` loop; like any variable it stays visible after the loop ends.');
             break;

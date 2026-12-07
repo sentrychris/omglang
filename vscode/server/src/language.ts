@@ -27,11 +27,11 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'proc',
-        syntax: 'proc name(a, b) { ... }',
+        syntax: 'proc name(a, b) { ... }\nproc(a, b) { ... }',
         summary: 'Defines a function.',
         details:
-            'Parameters are plain names: no types, no defaults, and a call must pass exactly as many arguments. A proc that ends without `return` gives back nothing.\n\n' +
-            'Procs are values: pass them around by name. A proc written inside another proc is a closure and shares the variables the outer proc had declared *above* it.',
+            'Parameters are plain names: no types, no defaults, and a call must pass exactly as many arguments. A proc that ends without `return` gives back `none`.\n\n' +
+            'Procs are values: pass them around by name, or write an anonymous `proc(a, b) { ... }` expression. A proc written inside another proc is a closure and shares the variables the outer proc had declared *above* it.',
         example: 'proc make_counter() {\n    alloc n := 0\n    proc tick() {\n        n := n + 1\n        return n\n    }\n    return tick\n}\n\nalloc next := make_counter()\nemit next()                   # → 1\nemit next()                   # → 2'
     },
     {
@@ -39,7 +39,7 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
         syntax: 'return value',
         summary: 'Leaves the proc and hands a value back to the caller.',
         details:
-            'The value is required: to leave early with nothing to say, write `return false`. Only allowed inside a proc.\n\n' +
+            'The value is required: to leave early with nothing to say, write `return none` or `return false`. Only allowed inside a proc.\n\n' +
             '`return f(x)` to a top-level proc is a true tail call, so recursion written that way can go as deep as it likes.',
         example: 'proc sign(n) {\n    if n < 0 {\n        return -1\n    }\n    return 1\n}\nemit sign(-5)                 # → -1'
     },
@@ -48,22 +48,22 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
         syntax: 'if condition { ... } elif condition { ... } else { ... }',
         summary: 'Runs a block when a condition is truthy.',
         details:
-            'Falsy values are `false`, `0`, `0.0`, `""`, `[]`, `{}` and the nothing a proc returns when it has no `return`. Everything else is truthy.\n\n' +
-            'The `{` goes on the same line as the condition, and `elif` / `else` on the same line as the `}` before them.',
+            'Falsy values are `false`, `none`, `0`, `0.0`, `""`, `[]` and `{}`. Everything else is truthy.\n\n' +
+            'The `{` goes on the same line as the condition. `elif`, `else if` and `else` may follow the `}` on the same line or the next.',
         example: 'alloc score := 75\nif score >= 90 {\n    emit "A"\n} elif score >= 70 {\n    emit "C"                  # → C\n} else {\n    emit "F"\n}'
     },
     {
         word: 'elif',
         syntax: '} elif condition { ... }',
         summary: 'Another condition to try when the ones before it were falsy.',
-        details: 'Must follow the closing `}` on the same line. OMG has no `else if`.',
+        details: 'Also accepted as `else if`. May follow the closing `}` on the same line or the next.',
         example: 'alloc n := 0\nif n < 0 {\n    emit "negative"\n} elif n == 0 {\n    emit "zero"               # → zero\n} else {\n    emit "positive"\n}'
     },
     {
         word: 'else',
         syntax: '} else { ... }',
         summary: 'The block to run when no condition before it held.',
-        details: 'Must follow the closing `}` on the same line.',
+        details: 'May follow the closing `}` on the same line or the next. `else if condition { ... }` is equivalent to `elif`.',
         example: 'if length(args) > 5 {\n    emit "many"\n} else {\n    emit "few"                # → few\n}'
     },
     {
@@ -75,10 +75,12 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'for',
-        syntax: 'for item in sequence { ... }',
-        summary: 'Walks the items of a list or the characters of a string.',
+        syntax: 'for item in sequence { ... }\nfor k, v in dict_or_seq { ... }',
+        summary: 'Walks the items of a list, the characters of a string, or the keys of a dict.',
         details:
-            'The sequence is evaluated once, before the first turn. The loop variable is declared for you and, like any `alloc`, stays visible after the loop.\n\nA dict cannot be walked directly: walk its keys with `for k in dict_keys(d) { ... }`. For a count, use `loop` with a counter.',
+            'The sequence is evaluated once, before the first turn. Loop variables are declared for you and, like any `alloc`, stay visible after the loop.\n\n' +
+            'With one variable: yields items of a list, characters of a string, or keys of a dict.\n' +
+            'With two variables (`for a, b in x`): yields `(index, item)` for a list or string, and `(key, value)` for a dict.',
         example: 'alloc total := 0\nfor n in [1, 2, 3] {\n    total := total + n\n}\nemit total                    # → 6'
     },
     {
@@ -178,6 +180,12 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
         syntax: 'false',
         summary: 'The bool false.',
         details: 'Also what several builtins return to say "nothing there" (`stdin_readline` at the end of input, a non-blocking `tcp_read`). Test for it with `== false`: an empty list or string is falsy too, but is not equal to `false`.'
+    },
+    {
+        word: 'none',
+        syntax: 'none',
+        summary: 'The absence of a value.',
+        details: 'Falsy, and equal only to `none`. Also what a proc returns when it ends without a `return` statement.'
     }
 ];
 
@@ -208,6 +216,17 @@ export const OPERATOR_DOCS: Record<string, OperatorDoc> = {
         summary: 'Gives a variable, a dict entry or a list slot a new value. After `alloc` it declares the variable; on its own the name must already exist, otherwise the program stops with an UndefinedIdentError.',
         example: 'alloc xs := [1, 2]\nxs[0] := 9\nalloc d := {}\nd.name := "omg"\nemit xs                       # → [9, 2]'
     },
+    PLUS_ASSIGN: { symbol: '+=', name: 'Add and assign', summary: 'Shorthand for `target := target + value`, evaluating the target once.' },
+    MINUS_ASSIGN: { symbol: '-=', name: 'Subtract and assign', summary: 'Shorthand for `target := target - value`, evaluating the target once.' },
+    STAR_ASSIGN: { symbol: '*=', name: 'Multiply and assign', summary: 'Shorthand for `target := target * value`, evaluating the target once.' },
+    SLASH_ASSIGN: { symbol: '/=', name: 'Divide and assign', summary: 'Shorthand for `target := target / value`, evaluating the target once.' },
+    DSLASH_ASSIGN: { symbol: '//=', name: 'Floor divide and assign', summary: 'Shorthand for `target := target // value`, evaluating the target once.' },
+    PERCENT_ASSIGN: { symbol: '%=', name: 'Remainder and assign', summary: 'Shorthand for `target := target % value`, evaluating the target once.' },
+    AMP_ASSIGN: { symbol: '&=', name: 'Bitwise AND and assign', summary: 'Shorthand for `target := target & value`, evaluating the target once.' },
+    PIPE_ASSIGN: { symbol: '|=', name: 'Bitwise OR and assign', summary: 'Shorthand for `target := target | value`, evaluating the target once.' },
+    CARET_ASSIGN: { symbol: '^=', name: 'Bitwise XOR and assign', summary: 'Shorthand for `target := target ^ value`, evaluating the target once.' },
+    SHL_ASSIGN: { symbol: '<<=', name: 'Shift left and assign', summary: 'Shorthand for `target := target << value`, evaluating the target once.' },
+    SHR_ASSIGN: { symbol: '>>=', name: 'Shift right and assign', summary: 'Shorthand for `target := target >> value`, evaluating the target once.' },
     PLUS: {
         symbol: '+',
         name: 'Add, or join',
@@ -275,7 +294,7 @@ export const OPERATOR_DOCS: Record<string, OperatorDoc> = {
     COLON: {
         symbol: ':',
         name: 'Key separator, or slice',
-        summary: 'Separates a key from its value in a dict literal, and the start from the end in a slice: `xs[a:b]` takes items `a` up to, not including, `b`; `xs[a:]` runs to the end. A slice needs a start, and has no step.',
+        summary: 'Separates a key from its value in a dict literal, and the start from the end in a slice: `xs[a:b]` takes items `a` up to, not including, `b`; `xs[a:]` runs to the end, `xs[:b]` starts from 0, and `xs[:]` copies the whole sequence. There is no step.',
         example: 'emit "hello"[1:4]             # → ell\nemit [1, 2, 3, 4][2:]         # → [3, 4]'
     }
 };
@@ -319,10 +338,10 @@ export const FOREIGN_WORDS: Record<string, string> = {
     end: 'Blocks end with `}`.',
     then: 'Blocks are wrapped in `{ }`.',
     do: 'Blocks are wrapped in `{ }`.',
-    null: 'OMG has no `null`. Use `false`.',
-    nil: 'OMG has no `nil`. Use `false`.',
-    None: 'OMG has no `None` literal. Use `false`.',
-    undefined: 'OMG has no `undefined`. Use `false`.',
+    null: 'OMG has no `null`. Use `none` or `false`.',
+    nil: 'OMG has no `nil`. Use `none` or `false`.',
+    None: 'OMG spells this lowercase: `none`.',
+    undefined: 'OMG has no `undefined`. Use `none` or `false`.',
     True: 'Booleans are lowercase: `true`.',
     False: 'Booleans are lowercase: `false`.'
 };

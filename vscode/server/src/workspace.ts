@@ -306,9 +306,10 @@ export class Workspace implements ModuleSource {
             const want = v.sym.params.length;
             const got = site.call.args.length;
             if (want === got) continue;
+            const label = v.sym.node?.type === 'anon_func' ? 'this proc' : "proc '" + v.sym.name + "'";
             out.push({
                 severity: 'warning', code: 'arity',
-                message: "proc '" + v.sym.name + "' takes " + want + ' argument' + (want === 1 ? '' : 's') + ', got ' + got + '. This raises a TypeError when it runs.',
+                message: label + ' takes ' + want + ' argument' + (want === 1 ? '' : 's') + ', got ' + got + '. This raises a TypeError when it runs.',
                 start: site.call.callee.start, end: site.call.rparen
             });
         }
