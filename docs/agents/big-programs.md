@@ -139,6 +139,9 @@ Things to know before changing it:
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
+`ui.omg` (zero-dependency desktop GUI: top menu bar, `File > Open ROM` /
+`Load BIOS` file browser, 5-slot save-state menus, DMG palette swatches,
+ROM Info/Controls/About modals, status bar, integer/LUT viewport blitter),
 `core.omg` (full Sharp SM83 CPU — all 512 opcodes, `DAA`, `EI` delay,
 `HALT` bug, GBC double speed — MBC0/1/2/3+RTC/5, Timer, DMA/GDMA/HDMA,
 DMG+GBC scanline PPU, 4-channel stereo 44.1 kHz APU, `"OGBS"` save states),
