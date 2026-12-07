@@ -94,6 +94,7 @@ and otherwise one of:
 | Value | Meaning |
 | ----- | ------- |
 | `["key", name, held]` | A key went down. |
+| `["keyup", name, held]` | A key came up again. |
 | `["move", x, y]` | The pointer moved over the window. |
 | `["down", x, y, button]` | A mouse button went down: 1 the left one, 2 the middle, 3 the right. |
 | `["up", x, y, button]` | It came up again. |

@@ -136,6 +136,26 @@ Things to know before changing it:
 - Docs, including the full list of what is and is not supported:
   [`docs/11-browser.md`](../11-browser.md).
 
+## Game Boy & Game Boy Color emulator: `tools/gb/`
+
+`omggb.omg` (CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
+`core.omg` (full Sharp SM83 CPU — all 512 opcodes, `DAA`, `EI` delay,
+`HALT` bug, GBC double speed — MBC0/1/2/3+RTC/5, Timer, DMA/GDMA/HDMA,
+DMG+GBC scanline PPU, 4-channel stereo 44.1 kHz APU, save states),
+`asm.omg` (two-pass SM83 assembler), `demo.omg` (bundled playable GBC
+arcade game **"STAR BOY"**), and `png.omg` (standalone PNG encoder).
+
+```sh
+bin/omg --build tools/gb/omggb.omg omggb
+./omggb --demo                                     # play bundled STAR BOY
+./omggb game.gbc                                   # play a real .gb / .gbc ROM
+./omggb --demo --frames 60 --screenshot shot.png   # headless screenshot + CRC
+```
+
+Suite: `tests/run.sh gb` (assembles SM83 hardware test ROMs on the fly
+via `tests/gb/verify.omg`, tests all subsystems + STAR BOY + two-process
+TCP Game Link Cable). Docs: `tools/gb/README.md`.
+
 ## Games and examples
 
 `examples/games/` (`snake`, `tetris`, `pong`, `rogue`) use
