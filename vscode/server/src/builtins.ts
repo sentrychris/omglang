@@ -1238,7 +1238,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         minArgs: 1, maxArgs: 1,
         summary: 'The next thing that happened to the window, without waiting.',
         details: 'Call it until it returns `false`, every few milliseconds: it is also what keeps the window alive. Keys are named by their character (`"a"`, `"A"`, `"."`), or `"space"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"left"`, `"right"`, `"up"`, `"down"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"`, `"f1"` to `"f12"`.',
-        returns: '`false` when nothing happened, or a list: `["key", name, held]` (`held` adds up 1 for Shift, 2 for Ctrl, 4 for Alt), `["move", x, y]`, `["down", x, y, button]` and `["up", x, y, button]` (button 1 left, 2 middle, 3 right), `["wheel", x, y, turn]` (1 a notch away from the user, -1 towards), `["resize", width, height]`, or `["close"]` when the user closed the window.',
+        returns: '`false` when nothing happened, or a list: `["key", name, held]` / `["keyup", name, held]` (`held` adds up 1 for Shift, 2 for Ctrl, 4 for Alt), `["move", x, y]`, `["down", x, y, button]` and `["up", x, y, button]` (button 1 left, 2 middle, 3 right), `["wheel", x, y, turn]` (1 a notch away from the user, -1 towards), `["resize", width, height]`, or `["close"]` when the user closed the window.',
         example: 'alloc win := window_open("press q", 200, 100)\nalloc open := true\nloop open {\n    alloc ev := window_poll(win)\n    loop ev != false {\n        if ev[0] == "close" or (ev[0] == "key" and ev[1] == "q") {\n            open := false\n        }\n        ev := window_poll(win)\n    }\n    sleep_ms(10)\n}\nwindow_close(win)',
         runnable: false,
         see: ['window_open', 'window_draw']
