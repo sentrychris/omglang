@@ -11,7 +11,7 @@ lists, dicts, file I/O (text and binary), imports, closures and more.
 ```
 tools/
 ├── unix/        wc, grep, sort, uniq, head, tail, hex
-├── *.omg        json, base64, tmpl, md2html, edit (the terminal editor)
+├── *.omg        json, base64, tmpl, md2html, nano.omg (the terminal editor)
 ├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, http-bench
 ├── db/          omgdb, a small SQL database
 ├── site/        a static-site generator, an HTTP server, an example web app and a sample site
@@ -70,15 +70,15 @@ that's a *compile-time* path concern, not a runtime one.)
 |---------------|-------------------------|--------------|
 | `tmpl.omg`    | `envsubst` / `m4 -P`    | Render a `{{name}}` template using values from a `key=value` data file. |
 | `base64.omg`  | `base64`                | Encode binary files to base64 text, or decode base64 text to binary. Streams output to a file in decode mode (no in-memory byte list). |
-| `json.omg`    | `jq -c` / `jq .`        | Pretty-print or `--minify` a JSON file. Operates on the token stream, so it preserves number formats (including floats and exponents) without needing OMG-native floats. |
+| `json.omg`    | `jq -c` / `jq .`        | Pretty-print or `--minify` a JSON file. Operates on the token stream, so it preserves exact number formatting (including arbitrary-precision decimals and exponents). |
 | `md2html.omg` | `pandoc -f md -t html`  | Convert a useful subset of Markdown to HTML: ATX headers, paragraphs, ` ``` ` fenced code blocks, `**bold**` / `*italic*` / `` `code` ``, `[text](url)` links, ordered/unordered lists, horizontal rules. HTML-escapes `< > & "`. |
 
 ### OMG dev tools (dogfooding)
 
 | Tool             | What it does |
 |------------------|--------------|
-| `dev/omg-fmt.omg`    | Minimal formatter: re-indents every line using 4-space units sized by accumulated `{ } ( ) [ ]` depth, strips trailing whitespace, preserves blank lines and the contents of strings/docblocks. Idempotent. |
-| `dev/omg-bundle.omg` | Inlines `import` statements into a single self-contained `.omg` file. Top-level names from each imported module are mangled to `__alias__name` and exposed via a `freeze({ ... })` namespace dict; calls like `math.is_prime(97)` continue to work because the dict holds first-class closures. |
+| `dev/omg-fmt.omg`    | Minimal formatter: re-indents every line using 4-space units sized by accumulated `{ } ( ) [ ]` depth, strips trailing whitespace, preserves blank lines and the contents of strings, `f"..."` interpolated strings, and block comments. Idempotent. |
+| `dev/omg-bundle.omg` | Inlines `import` statements into a single self-contained `.omg` file. Top-level names from each imported module are mangled to `__alias__name` (including inside `f"..."` interpolations) and exposed via a `freeze({ ... })` namespace dict; calls like `math.is_prime(97)` continue to work because the dict holds first-class closures. |
 | `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree. Detects cycles, marks unreadable files. |
 | `dev/http-bench.omg` | A load generator for HTTP servers (`-c` connections, `-n` requests or `-t` seconds): requests a second, failures, and how long answers took. A non-blocking client in one loop around `tcp_poll`. |
 
@@ -101,15 +101,15 @@ Larger, demo-quality programs that compose the smaller tools.
 
 `lib/lib.omg` collects helpers shared between the tools:
 
-- `split_lines(text)`, `contains(haystack, needle)`
+- `split_lines(text)` (linear-time using `str_find` + `append`), `contains(haystack, needle)` (via `str_find`)
 - `sort_strings(xs)` — in-place insertion sort
 - `trim(s)`, `starts_with(s, prefix)`
 - `hex_pad(n, width)`, `printable(byte)`, `parse_int(s)`
-- `is_ident_start(c)`, `is_ident_char(c)` — used by `omg-fmt`/`omg-bundle`
+- `is_ident_start(c)`, `is_ident_char(c)` — used by `omg-fmt`/`omg-bundle`/`omg-deps`
 - `path_split(p)` — split into `[dir, base]`
 - `list_contains(xs, word)` — exact membership
 
-Each tool imports it as `lib`.
+Most tools import it as `lib`.
 
 ## Verifying parity
 
@@ -155,26 +155,13 @@ OK
 
 ## Performance notes
 
-These are demos, not optimised utilities. OMG strings are immutable and
-list `+` allocates a new list, so anything that builds output one
-character at a time is `O(n²)`:
+These are demos rather than heavily tuned utilities, though they use
+in-place `append()`, `str_find()`, and linear-time `list_join()` to
+avoid quadratic string and list copying:
 
-- All tools handle text files up to a few thousand lines comfortably.
-- `sort.omg` uses in-place insertion sort: `O(N²)` swaps with `O(L)`
-  comparisons. Quick for hundreds of lines, slow for tens of thousands.
-- `hex.omg` allocates a `string + char` per byte. Fine for files up to a
-  few hundred KB; large binaries will grind.
-- `base64.omg` decode mode streams bytes straight to the output file
-  (3 bytes per `file_write` call), so it scales to MB-sized files; encode
-  mode builds the full base64 string in memory and is `O(n²)` in input
-  size — good up to a few hundred KB.
-- `md2html.omg` and `json.omg` keep the rendered output in a single
-  growing string. Fine for typical README/config-sized files; will get
-  slow over a few hundred KB.
-- `omg-fmt.omg` and `omg-bundle.omg` keep their output in a single growing
-  string (same caveat as above) and process source files line-by-line, so
-  performance scales linearly with line count for typical programs.
-
-If/when the runtime grows mutable string builders or persistent
-collections, these tools should pick up the speedup automatically — the
-algorithms are right, it's the data structures that are pricey.
+- All text and format utilities (`hex.omg`, `base64.omg`, `json.omg`,
+  `md2html.omg`, `tmpl.omg`, `omg-fmt.omg`, `omg-bundle.omg`, `ssg.omg`)
+  accumulate output pieces in a list and join them in linear time with
+  `list_join()`. `base64.omg` decode mode streams directly to disk.
+- `sort.omg` uses in-place insertion sort: `O(N²)` comparisons and swaps.
+  Quick for hundreds or a few thousand lines; slow for tens of thousands.

@@ -13,18 +13,55 @@ cd "$REPO_ROOT"
 section "Tools: tools/test-all.omg"
 
 # It runs all 14 command-line tools against sample input and prints a
-# summary line. Its sample files go in /tmp, so not on Windows.
-if [ -n "$OMG_WINDOWS" ]; then
-    echo "  (skipped on Windows: test-all.omg keeps its samples in /tmp)"
+# summary line, using a cross-platform scratch directory that it cleans up.
+want="RESULTS: 14 passed, 0 failed (14 total)"
+interp_out=$("$OMG_NATIVE" tools/test-all.omg 2>&1 | tr -d '\r')
+assert_contains "every tool passes (interpreted)" "$want" "$interp_out"
+"$OMG_NATIVE" --build tools/test-all.omg "$TMPDIR_TEST/test-all" >/dev/null 2>&1
+built_out=$("$TMPDIR_TEST/test-all" 2>&1 | tr -d '\r')
+assert_contains "every tool passes (built)" "$want" "$built_out"
+assert_eq "interpreted and built print the same" "$interp_out" "$built_out"
+
+# === Dev tools on modern syntax ===========================================
+section "Tools: dev tools (omg-fmt, omg-bundle, omg-deps)"
+
+# omg-fmt formats Wave 4 syntax idempotently and produces valid OMG.
+dev_dir="$TMPDIR_TEST/dev-tools"
+mkdir -p "$dev_dir"
+"$OMG_NATIVE" tools/dev/omg-fmt.omg tests/conformance/syntax_ergonomics.omg "$dev_dir/fmt1.omg" >/dev/null 2>&1
+"$OMG_NATIVE" tools/dev/omg-fmt.omg "$dev_dir/fmt1.omg" "$dev_dir/fmt2.omg" >/dev/null 2>&1
+if cmp -s "$dev_dir/fmt1.omg" "$dev_dir/fmt2.omg"; then
+    pass "omg-fmt formats syntax_ergonomics.omg idempotently"
 else
-    want="RESULTS: 14 passed, 0 failed (14 total)"
-    interp_out=$("$OMG_NATIVE" tools/test-all.omg 2>&1)
-    assert_contains "every tool passes (interpreted)" "$want" "$interp_out"
-    "$OMG_NATIVE" --build tools/test-all.omg "$TMPDIR_TEST/test-all" >/dev/null 2>&1
-    built_out=$("$TMPDIR_TEST/test-all" 2>&1)
-    assert_contains "every tool passes (built)" "$want" "$built_out"
-    assert_eq "interpreted and built print the same" "$interp_out" "$built_out"
+    fail "omg-fmt formats syntax_ergonomics.omg idempotently"
 fi
+assert_exit_code "omg-fmt output passes --check" 0 "$OMG_NATIVE" --check "$dev_dir/fmt1.omg"
+
+# omg-bundle inlines a module using f-strings, dicts, and hex literals.
+cat > "$dev_dir/mod.omg" <<'EOF'
+;;;omg
+alloc mask := 0xff
+alloc meta := {tag: "ok"}
+proc describe(n) {
+    return f"{meta.tag}:{n & mask}"
+}
+EOF
+cat > "$dev_dir/main.omg" <<'EOF'
+;;;omg
+import "./mod.omg" as m
+emit m.describe(0x12a)
+emit f"mask={m.mask}"
+EOF
+orig_out=$("$OMG_NATIVE" "$dev_dir/main.omg" 2>&1 | tr -d '\r')
+"$OMG_NATIVE" tools/dev/omg-bundle.omg "$dev_dir/main.omg" "$dev_dir/bundled.omg" >/dev/null 2>&1
+assert_exit_code "omg-bundle output passes --check" 0 "$OMG_NATIVE" --check "$dev_dir/bundled.omg"
+bundled_out=$("$OMG_NATIVE" "$dev_dir/bundled.omg" 2>&1 | tr -d '\r')
+assert_eq "omg-bundle output matches original" "$orig_out" "$bundled_out"
+
+# omg-deps prints the import tree of examples/import_modules.omg.
+deps_out=$("$OMG_NATIVE" tools/dev/omg-deps.omg examples/import_modules.omg 2>&1 | tr -d '\r')
+assert_contains "omg-deps lists root file" "examples/import_modules.omg" "$deps_out"
+assert_contains "omg-deps lists imported module" "modules/math.omg" "$deps_out"
 
 # === The HTTP server answers a request ====================================
 # The command-line server, started the way a person would start it.
