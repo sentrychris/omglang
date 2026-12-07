@@ -1,0 +1,252 @@
+# How the toolchain works
+
+A map of the compiler, the bytecode, the VM, the three back ends and
+their runtimes, for agents who will change them. The rules for
+changing them are in [changing-omg.md](changing-omg.md). Longer
+explanations for people: [`docs/02-architecture.md`](../02-architecture.md),
+[`docs/04-pipeline.md`](../04-pipeline.md),
+[`docs/06-runtime.md`](../06-runtime.md),
+[`docs/07-debugging.md`](../07-debugging.md),
+[`docs/toolchain.md`](../toolchain.md).
+
+## The pipeline
+
+```
+foo.omg ──compiler.omg──► bytecode (.omgb) ──┬─► vm.omg              run now (omg foo.omg, REPL)
+                                             ├─► native-x64.omg      ELF or PE, x64 runtime linked in
+                                             ├─► native-c.omg + cc   C with omg_rt.h pasted in
+                                             └─► native-js.omg       JS with omg_rt.js pasted in
+```
+
+All of it is one program, `src/omg.omg`, which imports the modules
+below and runs every stage in its own process. Only `--target c`
+starts another program (`cc`).
+
+## `src/omg.omg`: the driver
+
+| Mode | Procs |
+| ---- | ----- |
+| `omg f.omg` | `run_omg_source`: `cc.compile_source`, then the VM |
+| `omg f.omgb` | `run_omgb` |
+| REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
+| `--compile` | `compile_only` |
+| `--build` | `build_aot` → `build_x64` (x64 runtime from `x64_runtime(os)`, then `nx.generate`) or the C route through `run_c_compiler` |
+| `--emit-c`, `--emit-js` | `emit_c`, `emit_js` (accept `.omg` or `.omgb`: `bytecode_for`) |
+| `--disasm` | `disasm`, `disasm_op_name` |
+
+`default_target()` asks `call_builtin("platform", [])`, which only an
+x64-built program answers (`linux-x64` / `windows-x64`); elsewhere the
+default is `c`. `read_runtime(name)` looks for runtime files beside
+the executable (`bin/x64/`, `bin/omg_rt.h`, `bin/omg_rt.js`), then in
+`<dir>/runtime/` (when `omg.omg` itself runs from source). The version
+string is `VERSION` near the top of the file.
+
+## `src/compiler.omg`: source to bytecode
+
+One file, no imports, no `try`, no closures, no negative slice bounds,
+on purpose: it must build with every older `omg` and stay embeddable.
+State lives in `cc_*` globals; `compile_reset` clears them.
+
+- **Lexer** `tokenize(src, file)`: tokens are `[KIND, value, line]`.
+  `strip_header` drops the optional `;;;omg`. `keyword_kind` lists the
+  keywords; `decode_escape` the string escapes.
+- **Parser** `parse_program` → `parse_stmt`, and expressions by
+  precedence: `parse_expr` → `parse_or` → `parse_and` → `parse_not` →
+  `parse_cmp` → `parse_bor` → `parse_bxor` → `parse_band` →
+  `parse_shift` → `parse_add` → `parse_mul` → `parse_unary` →
+  `parse_postfix` → `parse_primary`. Each returns `[node, next_index]`.
+- **AST**: lists tagged by their first element, line last. Expressions
+  `num fnum str bool id list dict bin unary call index slice dot`;
+  statements `decl assign index_assign attr_assign emit if loop for
+  break continue func return try facts import expr_stmt block`.
+- **Code generation** `compile_stmt`, `compile_expr`,
+  `compile_function_body`, `compile_import`. Instructions are
+  `[OPNAME, payload]`. Name resolution: `cc_resolve_load`,
+  `cc_resolve_store`; builtins: `cc_builtins`, `cc_is_builtin`;
+  `panic`/`raise` → `cc_raise_kind`; reserved globals `args`,
+  `module_file`, `current_dir` → `cc_is_reserved`.
+- **Writer** `encode_instr`, `write_bytecode`. Entry points:
+  `compile_file(path)` → bytes, `do_compile(in, out)`,
+  `compile_source(text, path)`,
+  `compile_source_with_globals(text, path, known)`.
+
+Compile-time checks the language relies on: duplicate top-level
+`alloc`, arity of direct calls to top-level procs
+(`cc_check_direct_call_arity`), a nested proc using an enclosing local
+declared later (`cc_check_not_declared_later`), `return` outside a
+proc.
+
+## The bytecode (`.omgb`)
+
+Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`
+(numeric dispatch) and `src/bytecode.omg` (string-tagged reader for the
+back ends). `tests/driver.sh` checks the three opcode tables agree.
+`BC_VERSION` is 512 (0.2.0).
+
+Container, little-endian:
+
+```
+"OMGB"  u32 version
+u32 file_count   { u32 len, utf8 path }...
+u32 func_count   { str name, u32 nparams, str param..., u32 address, u32 file_index }...   sorted by name
+u32 code_length  { u8 opcode, operands }...
+u32 map_length   { u32 file_index, u32 line }...      one per instruction
+```
+
+Strings are `u32 len + UTF-8` inline; there is no constant pool.
+
+| # | Opcode | Operand | | # | Opcode | Operand |
+| - | ------ | ------- |-| - | ------ | ------- |
+| 0 | PUSH_INT | i64 | | 28 | SLICE | |
+| 1 | PUSH_STR | str | | 29 | JUMP | u32 target |
+| 2 | PUSH_BOOL | u8 | | 30 | JUMP_IF_FALSE | u32 target |
+| 3 | BUILD_LIST | u32 n | | 31 | CALL | str name |
+| 4 | BUILD_DICT | u32 n | | 32 | TCALL | str name |
+| 5 | LOAD | str | | 33 | BUILTIN | str name, u32 argc |
+| 6 | STORE | str | | 34 | POP | |
+| 7-11 | ADD SUB MUL DIV MOD | | | 35 | PUSH_NONE | |
+| 12-17 | EQ NE LT LE GT GE | | | 36 | RET | |
+| 18-22 | BAND BOR BXOR SHL SHR | | | 37 | EMIT | |
+| 23 | AND | | | 38 | HALT | |
+| 24 | OR | | | 39 | STORE_INDEX | |
+| 25 | NOT (bitwise `~`) | | | 40 | ATTR | str |
+| 26 | NEG | | | 41 | STORE_ATTR | str |
+| 27 | INDEX | | | 42 | ASSERT | |
+| 43 | CALL_VALUE | u32 argc | | 52 | MAKE_FUNC | str |
+| 44 | SETUP_EXCEPT | u32 handler | | 53 | STORE_LOCAL | str |
+| 45 | POP_BLOCK | | | 54 | PUSH_FLOAT | f64 bits |
+| 46 | RAISE | u8 kind | | 55 | FLOOR_DIV | |
+
+47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
+2 type, 3 undefined identifier, 4 value, 5 module import.
+
+Layout and conventions (see them with `bin/omg --disasm f.omg`):
+
+- Top-level code first, ending in HALT; proc bodies after it. Jump
+  targets are absolute instruction indexes. Every body ends
+  `PUSH_NONE, RET`.
+- `alloc` → STORE_LOCAL, `:=` → STORE.
+- `and`/`or`: JUMP_IF_FALSE, PUSH_BOOL and AND/OR, so the result is
+  always a Bool. Logical `not x` is `(x or false) == false`; opcode
+  NOT is bitwise `~`.
+- `try` → SETUP_EXCEPT handler, body, POP_BLOCK, JUMP end; the handler
+  starts with STORE_LOCAL of the error name. `return`, `break` and tail
+  calls inside `try` emit POP_BLOCKs first.
+- A call to a top-level proc is CALL (arity checked at compile time);
+  `return f(...)` outside `try` is TCALL. A call to anything else (a
+  nested proc, a value, a module member) is LOAD/ATTR then CALL_VALUE.
+- MAKE_FUNC binds a proc where it is defined (top-level procs at the
+  start of the program). A nested proc's function-table name is
+  `__mod_N__name`, stripped by the runtimes when binding.
+- `import`: the module's code is inlined, then PUSH_STR/LOAD pairs,
+  BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias.
+
+## `src/vm.omg`: the interpreter
+
+The same machine written in OMG and run by whatever runtime `omg` was
+built on. Operand stack, globals dict, a flat env per call whose cells
+are one-element lists (so closures can share them), a block stack for
+`try`, frames for tracebacks. Dispatch is an `if op == OP_X` chain in
+`step_inner`; `decode_one` and `OPNAME_TO_INT` turn bytes into
+instructions. Stacks grow by doubling (`vm_grown`). Closures are dicts
+`{__omg_closure__: [name, captured, bare_name]}`. Guest arithmetic is
+host arithmetic, and the VM has no builtins of its own: BUILTIN goes
+through `call_builtin` to the host runtime. That is why a new builtin
+needs `rt_bi_add` in the x64 runtime to work under `omg f.omg`.
+
+## The back ends
+
+All take parsed bytecode from `src/bytecode.omg` and share
+`src/backends/backend.omg`: scope analysis (each name is a parameter,
+a local, a captured cell or a global: `analyze_all_functions`,
+`resolve_function`), `strip_mod_prefix`, and the `buf_*` output
+builder.
+
+### x86-64: `src/backends/native-x64.omg`
+
+One module on purpose (cross-module calls are slow). Entry point
+`generate(program, runtime, os, source_path)` → list of bytes.
+
+- `x_*`: the instruction encoder. `pp_*`: a pre-pass (stack depths in
+  `pp_depths`, and/or/not patterns, jump threading). `rw_*`: raw mode,
+  for the runtime. `mg_*`: managed mode, for user programs.
+  `elf_image`, `pe_image`: the file writers. `symbols()`: proc
+  addresses, for profiling.
+- Managed values are two words (tag, payload). Tags:
+  `T_INT 0, T_FLOAT 1, T_BOOL 2, T_NONE 3, T_UNSET 4`, heap tags from 8:
+  `T_STR 8, T_LIST 9, T_DICT 10, T_CLOSURE 11, T_CELL 12, T_BYTES 13`.
+  Heap objects are reference counted.
+- A virtual operand stack keeps most values out of memory; Int
+  arithmetic and comparisons are in line with a deferred call to the
+  runtime as fallback; `return f(...)` replaces the frame.
+- Every proc is compiled twice (`mg_body` runs `mg_run` twice): a fast
+  version that guesses Int operands and in-range Int indexes, and the
+  careful version. A wrong guess jumps (`mg_deopt`) to the same point
+  in the careful version; loop heads can jump back. Top-level code gets
+  only the careful version. `mg_opt := false` turns the fast version
+  off, which is the first thing to try when a built program misbehaves
+  and the VM does not.
+- `BUILTIN name` calls the runtime proc `bi_<name>` (or
+  `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
+- Output is position independent with no relocations; 64 MiB stack.
+  Linux: raw syscalls, no libc. Windows: imports only the kernel32 and
+  ws2_32 functions the program reaches.
+- Tracebacks: nothing is recorded at run time; the frame-pointer chain
+  is walked and return addresses looked up in tables in the image.
+
+### The x64 runtime: `src/runtime/x64/`
+
+`core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
+(parsing and printing floats, x87 maths), `builtins.omg` (every
+`bi_*` and `rt_bi_init`), and one system layer, `linux.omg` or
+`windows.omg` (`os_*` procs). They are joined and compiled on every
+`--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
+value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
+constants, memory and system calls through reserved names (`__peek64`,
+`__poke8`, `__memcpy`, `__syscall`, `__fadd`, `__import`,
+`__wincallN`, ...), and no lists, dicts, indexing, builtins, closures,
+`emit` or `try`. A builtin receives each argument as two words (tag,
+payload), returns the payload and sets the global `rt_tag`. A raw proc
+may not have 500 or more locals. Only procs the program reaches are
+linked.
+
+### C: `src/backends/native-c.omg` + `src/runtime/omg_rt.h`
+
+`generate(code, funcs, src_files, src_lines, runtime_header,
+source_path)` writes one C file with `omg_rt.h` pasted at the top.
+`emit_c_for_instr` translates each instruction; `stack_need` sizes each
+proc's value stack; `emit_builtin` maps builtins to `omg_builtin_*`
+functions. Reference counting through `omg_assign`; `try` is
+`setjmp`/`longjmp` (procs with `try` keep locals `volatile`). Needs a
+GNU-compatible C compiler. It is the route for macOS and other
+systems, and the bootstrap for them.
+
+### JavaScript: `src/backends/native-js.omg` + `src/runtime/omg_rt.js`
+
+Same shape: `generate(...)`, `emit_js_for_instr`, `emit_builtin`. Runs
+under node and in browsers. No sockets, ptys, windows or sound; no tail
+calls. The web bundles (`scripts/build-web.sh`: `src/browser/omg-web.omg`
+is compiler + VM, `omg-explorer.omg` adds the C and JS back ends) are
+the toolchain itself compiled through this back end, so it must keep
+working. The product site rewrites five `let` header lines of
+`omg_rt.js`; `tests/web.sh` fails if they change.
+
+## Fixed points the tests hold
+
+- The compiler compiled and the compiler interpreted produce the same
+  bytecode for the compiler's own source (`tests/parity.sh`).
+- `scripts/build.sh` builds twice (the old `bin/omg` builds stage 1,
+  stage 1 builds the result), and `tests/standalone.sh` checks that a
+  further rebuild is byte-identical.
+
+## Debugging a wrong answer
+
+1. Run it on the VM: `bin/omg f.omg`. If the VM is right and a build is
+   wrong, the bug is in a back end or its runtime.
+2. `bin/omg --disasm f.omg` shows the bytecode.
+3. Compare all four ways (script in
+   [writing-programs.md](writing-programs.md#checking-a-program-on-every-back-end)).
+4. For x64-only bugs, rebuild `omg` with `mg_opt := false` in a scratch
+   copy to see whether the fast version is at fault.
+5. `bin/omg --emit-c f.omg f.c` gives readable C for the same program.
+6. More in [`docs/07-debugging.md`](../07-debugging.md).

@@ -1,0 +1,135 @@
+# AGENTS.md: working in the OMG repository
+
+This file is for coding agents (Claude Code, Codex, Copilot and the
+like). Read it before you change anything. The human manual is
+[`docs/`](docs/README.md); the pages written for you are in
+[`docs/agents/`](docs/agents/), listed at the bottom.
+
+## What OMG is
+
+OMG is a small, dynamically typed language made for fun and for
+learning how languages are put together. Its whole toolchain is
+written in OMG: a compiler to bytecode, a bytecode VM, and three back
+ends (x86-64 machine code, C, JavaScript). One program,
+[`src/omg.omg`](src/omg.omg), holds all of it. It is checked in already
+built as `bin/omg` (Linux x86-64) and `bin/omg.exe` (Windows x86-64),
+and it rebuilds itself in a few seconds with no C compiler and no Rust.
+
+The language is not Python, JavaScript or Go, even where it looks like
+them. Do not guess its syntax: read
+[`docs/agents/language.md`](docs/agents/language.md) first. The most
+common mistakes are listed in
+[`docs/agents/pitfalls.md`](docs/agents/pitfalls.md).
+
+```omg
+;;;omg
+proc greet(name) {
+    return "Hello, " + name
+}
+
+alloc names := ["Ada", "Linus"]
+for n in names {
+    emit greet(n)
+}
+```
+
+## Commands
+
+Run them from the repository root. Nothing needs installing on Linux
+or Windows x86-64.
+
+```sh
+bin/omg foo.omg [args...]           # compile and run (on the VM)
+bin/omg                             # REPL
+bin/omg --build foo.omg foo         # native executable (ELF here)
+bin/omg --build foo.omg foo.exe --target windows-x64
+bin/omg --build foo.omg foo --target c   # through cc
+bin/omg --emit-c foo.omg foo.c      # C source
+bin/omg --emit-js foo.omg foo.js    # JavaScript (node foo.js)
+bin/omg --compile foo.omg foo.omgb  # bytecode only
+bin/omg --disasm foo.omg            # bytecode listing
+
+scripts/build.sh                    # rebuild bin/ after changing src/ (about 6 s)
+scripts/check-bin.sh                # is bin/ current for src/?
+tests/run.sh                        # every suite (several minutes)
+tests/run.sh conformance syntax     # chosen suites
+tests/standalone.sh                 # the toolchain with no compilers installed
+```
+
+On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
+
+## Rules that are easy to break
+
+1. **`rust/` is frozen.** It is the historical Rust runtime, kept only
+   to bootstrap from scratch. Do not edit it, build it in CI, or add
+   features to it. Language changes go into `src/` only.
+   ([details](docs/agents/changing-omg.md#rust-is-frozen))
+2. **Lockstep.** One compiler, four things that run its output: the VM
+   (`src/vm.omg`), the x86-64 back end and its runtime, the C back end
+   and `omg_rt.h`, the JS back end and `omg_rt.js`. A new builtin or
+   opcode lands in all of them in the same change, with a conformance
+   test. ([checklists](docs/agents/changing-omg.md#the-lockstep-rule))
+3. **Bootstrap.** `bin/omg` builds the next `bin/omg`, so the
+   toolchain's own source (`src/`) may only use features the checked-in
+   binary already understands. Add a feature, rebuild, commit `bin/`;
+   only then use it inside `src/`.
+4. **`bin/` is generated and committed.** After any change under
+   `src/`, run `scripts/build.sh` and commit `bin/` in a commit of its
+   own. CI fails if the stamps in `bin/SOURCES*.sha256` do not match
+   `src/`. Never commit a `bin/` that cannot rebuild the `src/` beside
+   it. A rebuild that changed no source still rewrites `bin/omg.exe`
+   (built files embed absolute paths); `git checkout bin/` drops that.
+5. **Tests compare error kinds, never wording.** The text after
+   `ValueError:` differs between back ends on purpose.
+6. **Leave the VS Code extension (`vscode/`) alone** unless the task is
+   about it, except for the two lists a new builtin must be added to
+   ([below](docs/agents/changing-omg.md#a-new-builtin)).
+7. **Not to bring back:** the `omgc`, `omgcc` and `omgjs` binaries,
+   `package.sh`, the `omglang-native` repository, committed web
+   bundles. Their jobs are `omg --compile`, `--emit-c`, `--emit-js` and
+   `scripts/build-web.sh`.
+
+## Repository map
+
+| Path | What it is |
+| ---- | ---------- |
+| `src/omg.omg` | The `omg` command: driver, REPL, `--build` and friends |
+| `src/compiler.omg` | Lexer, parser, code generator, `.omgb` writer. One file, no imports, no `try`, no closures, by design |
+| `src/vm.omg` | The bytecode interpreter behind `omg foo.omg` and the REPL |
+| `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis) |
+| `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js` |
+| `src/browser/` | Entry points of the two web bundles (playground, explorer) |
+| `bin/` | The built toolchain and installed runtime copies. Generated |
+| `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh` |
+| `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
+| `examples/` | Small programs, `games/` (terminal games) |
+| `tools/` | Large programs in OMG: unix tools, HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
+| `docs/` | The human manual, numbered `01` to `11` |
+| `rust/` | Frozen Rust runtime. Do not touch |
+| `vscode/` | VS Code extension (TypeScript) |
+| `web/` | Two pages that forward to the playground on the product site |
+
+## Read next
+
+| You want to... | Read |
+| -------------- | ---- |
+| learn the language exactly (syntax, values, every builtin) | [docs/agents/language.md](docs/agents/language.md) |
+| avoid the traps that catch everyone | [docs/agents/pitfalls.md](docs/agents/pitfalls.md) |
+| write a program in OMG: idioms, modules, building, testing it | [docs/agents/writing-programs.md](docs/agents/writing-programs.md) |
+| understand the compiler, bytecode, VM, back ends and runtimes | [docs/agents/toolchain.md](docs/agents/toolchain.md) |
+| change the language or the toolchain, and test it | [docs/agents/changing-omg.md](docs/agents/changing-omg.md) |
+| work on the big programs in `tools/` | [docs/agents/big-programs.md](docs/agents/big-programs.md) |
+| know what is broken or differs between back ends | [docs/agents/known-issues.md](docs/agents/known-issues.md) |
+
+## Delivering work
+
+- Commit style: an imperative or descriptive subject with an optional
+  `area:` prefix (`tests:`, `browser:`, `docs:`, `bin:`), and a body
+  that says why. Regenerated `bin/` goes in its own commit, usually
+  `bin: rebuild with <what>`.
+- Main's history is linear. Rebase, do not merge.
+- Behaviour changes need a test, normally a case in
+  `tests/conformance/` that runs on every back end.
+- When you change something these pages describe, update the page in
+  the same change.
