@@ -170,26 +170,34 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
-six raw-mode OMG kernel modules (`kernel/hal.omg`, `mem_sched.omg`,
-`drivers.omg`, `omg_vm.omg`, `gui.omg`, `main.omg`) via
-`native-x64.generate_bare()`, formats a persistent OMGFS v1 partition,
-and writes bootable `.img` (QEMU / real hardware) and Microsoft Fixed
-`.vhd` (VirtualBox / Hyper-V) disk images with zero external tools.
-The kernel runs 4-level 4 GiB paging, 8259A PIC + 48-vector IDT + 100 Hz
-PIT preemptive multitasking, E820 PMM + coalescing heap, PS/2 keyboard &
-mouse, CMOS RTC, PC speaker, ATA PIO disk + OMGFS, an in-kernel OMG-VM
-interpreter, and a 1024×768×32bpp desktop with 6 apps (`Terminal`,
-`OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`).
+eight raw-mode OMG kernel modules (`kernel/hal.omg`, `mem_sched.omg`,
+`drivers.omg`, `hw_ext.omg`, `omg_vm.omg`, `apps_ext.omg`, `gui.omg`,
+`main.omg`) via `native-x64.generate_bare()`, formats a persistent
+OMGFS v1 partition pre-loaded with 10 starter files, and writes bootable
+`.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
+Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
+4-level 4 GiB paging, 8259A PIC + 48-vector IDT + 100 Hz PIT preemptive
+multitasking, E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
+calibration, PCI bus scanner, Sound Blaster 16 ISA DMA 4-voice polyphonic
+audio (+ PC speaker fallback), PS/2 keyboard & IntelliMouse scroll-wheel
+mouse, CMOS RTC, ATA PIO disk + OMGFS, an in-kernel OMG-VM 2.0
+interpreter (36 builtins incl. arrays & live `gfx_*` canvas), and a
+hardware-accelerated dirty-rect 64-bit `1024×768×32bpp` desktop with 4
+wallpaper themes and 10 built-in apps (`Terminal`, `OMG Edit`, `Files`,
+`SysMon`, `Paint`, `Snake`, `OMG Synth`, `OMG Calc`, `OMG 3D`, `OMG App
+Canvas`).
 
 ```sh
 bin/omg tools/os/build_os.omg omgos                    # builds omgos.img + omgos.vhd
-tools/os/run-qemu.sh omgos.img                         # boot in QEMU
-powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox
+tools/os/run-qemu.sh omgos.img                         # boot in QEMU (with -device sb16)
+powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox (with SB16)
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS v1, VHD checksum & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on
-Windows with VirtualBox for a live headless boot + COM1 self-test check).
+OMGFS v1 + all 10 starter files, VHD checksum, `run-qemu.sh -device sb16`
+& custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
+for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
+PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
 Docs: `tools/os/README.md`.
 
 ## Games and examples
