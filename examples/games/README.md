@@ -10,10 +10,10 @@ compile them but not run them (no controlling terminal).
 
 | Game            | Size           | Highlights |
 |-----------------|----------------|------------|
-| [`snake.omg`](snake.omg)   | ~250 lines | Walls, self-collision, fruit spawning via LCG, speed-up per apple. Hjkl / wasd / arrows. |
-| [`pong.omg`](pong.omg)     | ~300 lines | Single-player vs CPU, edge-of-paddle deflection, first to 7. CPU's max speed is tuned to be beatable. |
-| [`rogue.omg`](rogue.omg)   | ~850 lines | Procgen rooms + corridors, Bresenham FOV (visible/explored/dark), 6 monster types with depth-scaled spawns, bump combat, potions + gold, infinite descent. First game in the repo to use ANSI colour. |
-| [`tetris.omg`](tetris.omg) | ~450 lines | 7 tetrominoes with 4 rotation states each, line clearing, level/score, hard + soft drop, pause. |
+| [`snake.omg`](snake.omg)   | ~230 lines | Walls, self-collision, fruit spawning via LCG, speed-up per apple. Hjkl / wasd / arrows. |
+| [`pong.omg`](pong.omg)     | ~290 lines | Single-player vs CPU, edge-of-paddle deflection, first to 7. CPU's max speed is tuned to be beatable. |
+| [`rogue.omg`](rogue.omg)   | ~800 lines | Procgen rooms + corridors, Bresenham FOV (visible/explored/dark), 6 monster types with depth-scaled spawns, bump combat, potions + gold, infinite descent. First game in the repo to use ANSI colour. |
+| [`tetris.omg`](tetris.omg) | ~420 lines | 7 tetrominoes with 4 rotation states each, line clearing, level/score, hard + soft drop, pause. |
 
 ## How to play
 
