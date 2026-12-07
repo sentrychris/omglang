@@ -29,6 +29,7 @@ SUITES=(
     db
     video
     browser
+    gb
     web
     parity
 )

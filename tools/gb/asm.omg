@@ -1,0 +1,1718 @@
+;;;omg
+# Two-pass Sharp SM83 (Game Boy / Game Boy Color) assembler & ROM builder
+#
+# Exports:
+#   assemble(src)           -> {bytes, labels, size, origin}
+#   assemble_rom(src, opts) -> complete .gb / .gbc ROM byte list (T_BYTES)
+
+alloc NINTENDO_LOGO := [
+    0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B,
+    0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
+    0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E,
+    0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
+    0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC,
+    0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+]
+
+alloc REG8_MAP := freeze({
+    b: 0,
+    c: 1,
+    d: 2,
+    e: 3,
+    h: 4,
+    l: 5,
+    a: 7,
+})
+
+alloc REG16_MAP := freeze({
+    bc: 0,
+    de: 1,
+    hl: 2,
+    sp: 3,
+    af: 4,
+})
+
+alloc COND_MAP := freeze({
+    nz: 0,
+    z: 1,
+    nc: 2,
+    c: 3,
+})
+
+alloc ALU_MAP := freeze({
+    add: 0,
+    adc: 1,
+    sub: 2,
+    sbc: 3,
+    "and": 4,
+    xor: 5,
+    "or": 6,
+    cp: 7,
+})
+
+alloc CB_ROT_MAP := freeze({
+    rlc: 0,
+    rrc: 1,
+    rl: 2,
+    rr: 3,
+    sla: 4,
+    sra: 5,
+    swap: 6,
+    srl: 7,
+})
+
+alloc CB_BIT_MAP := freeze({
+    bit: 1,
+    res: 2,
+    set: 3,
+})
+
+alloc SINGLE_OPS := freeze({
+    nop: 0x00,
+    rlca: 0x07,
+    rrca: 0x0F,
+    rla: 0x17,
+    rra: 0x1F,
+    daa: 0x27,
+    cpl: 0x2F,
+    scf: 0x37,
+    ccf: 0x3F,
+    halt: 0x76,
+    reti: 0xD9,
+    di: 0xF3,
+    ei: 0xFB,
+})
+
+# --- ASCII / String helpers ---
+
+proc is_ws(ch) {
+    return ch == 32 or ch == 9 or ch == 13 or ch == 10
+}
+
+proc is_digit(ch) {
+    return ch >= 48 and ch <= 57
+}
+
+proc is_hex_digit(ch) {
+    return (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 70) or (ch >= 97 and ch <= 102)
+}
+
+proc hex_digit_val(ch) {
+    if ch >= 48 and ch <= 57 { return ch - 48 }
+    if ch >= 65 and ch <= 70 { return ch - 55 }
+    if ch >= 97 and ch <= 102 { return ch - 87 }
+    return -1
+}
+
+proc is_ident_start(ch) {
+    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95 or ch == 46
+}
+
+proc is_ident_cont(ch) {
+    return is_ident_start(ch) or is_digit(ch)
+}
+
+proc to_lower_ascii(s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc out := bytes_repeat(0, n)
+    alloc i := 0
+    loop i < n {
+        alloc ch := bs[i]
+        if ch >= 65 and ch <= 90 {
+            ch += 32
+        }
+        out[i] := ch
+        i += 1
+    }
+    return bytes_to_string(out)
+}
+
+proc trim_str(s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc a := 0
+    loop a < n and is_ws(bs[a]) {
+        a += 1
+    }
+    alloc b := n
+    loop b > a and is_ws(bs[b - 1]) {
+        b -= 1
+    }
+    if a == 0 and b == n {
+        return s
+    }
+    return bytes_to_string(bs[a:b])
+}
+
+proc strip_spaces(s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < n {
+        alloc ch := bs[i]
+        if ch != 32 and ch != 9 {
+            append(out, ch)
+        }
+        i += 1
+    }
+    return bytes_to_string(out)
+}
+
+proc split_lines(src) {
+    alloc bs := string_bytes(src)
+    alloc n := length(bs)
+    alloc lines := []
+    alloc start := 0
+    alloc i := 0
+    loop i < n {
+        if bs[i] == 10 {
+            alloc end := i
+            if end > start and bs[end - 1] == 13 {
+                end -= 1
+            }
+            append(lines, bytes_to_string(bs[start:end]))
+            start := i + 1
+        }
+        i += 1
+    }
+    if start <= n {
+        alloc end := n
+        if end > start and bs[end - 1] == 13 {
+            end -= 1
+        }
+        append(lines, bytes_to_string(bs[start:end]))
+    }
+    return lines
+}
+
+proc strip_comment(line) {
+    alloc bs := string_bytes(line)
+    alloc n := length(bs)
+    alloc in_dq := false
+    alloc in_sq := false
+    alloc i := 0
+    loop i < n {
+        alloc ch := bs[i]
+        if in_dq {
+            if ch == 92 and i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 34 {
+                in_dq := false
+            }
+        } elif in_sq {
+            if ch == 92 and i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 39 {
+                in_sq := false
+            }
+        } else {
+            if ch == 34 {
+                in_dq := true
+            } elif ch == 39 {
+                in_sq := true
+            } elif ch == 59 or ch == 35 {
+                return bytes_to_string(bs[:i])
+            }
+        }
+        i += 1
+    }
+    return line
+}
+
+proc split_operands(s) {
+    alloc trimmed := trim_str(s)
+    if trimmed == "" {
+        return []
+    }
+    alloc bs := string_bytes(trimmed)
+    alloc n := length(bs)
+    alloc parts := []
+    alloc start := 0
+    alloc pdepth := 0
+    alloc bdepth := 0
+    alloc in_dq := false
+    alloc in_sq := false
+    alloc i := 0
+    loop i < n {
+        alloc ch := bs[i]
+        if in_dq {
+            if ch == 92 and i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 34 { in_dq := false }
+        } elif in_sq {
+            if ch == 92 and i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 39 { in_sq := false }
+        } else {
+            if ch == 34 { in_dq := true }
+            elif ch == 39 { in_sq := true }
+            elif ch == 40 { pdepth += 1 }
+            elif ch == 41 { pdepth -= 1 }
+            elif ch == 91 { bdepth += 1 }
+            elif ch == 93 { bdepth -= 1 }
+            elif ch == 44 and pdepth == 0 and bdepth == 0 {
+                append(parts, trim_str(bytes_to_string(bs[start:i])))
+                start := i + 1
+            }
+        }
+        i += 1
+    }
+    append(parts, trim_str(bytes_to_string(bs[start:n])))
+    return parts
+}
+
+proc is_wrapped_pair(s, open_b, close_b) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    if n < 2 or bs[0] != open_b or bs[n - 1] != close_b {
+        return false
+    }
+    alloc depth := 0
+    alloc in_dq := false
+    alloc in_sq := false
+    alloc i := 0
+    loop i < n {
+        alloc ch := bs[i]
+        if in_dq {
+            if ch == 92 and i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 34 { in_dq := false }
+        } elif in_sq {
+            if ch == 92 and i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == 39 { in_sq := false }
+        } else {
+            if ch == 34 { in_dq := true }
+            elif ch == 39 { in_sq := true }
+            elif ch == open_b { depth += 1 }
+            elif ch == close_b {
+                depth -= 1
+                if depth == 0 and i < n - 1 {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    return depth == 0
+}
+
+proc is_string_lit(s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    if n < 2 or bs[0] != 34 or bs[n - 1] != 34 {
+        return false
+    }
+    alloc i := 1
+    loop i < n - 1 {
+        if bs[i] == 92 and i + 1 < n - 1 {
+            i += 2
+            continue
+        }
+        if bs[i] == 34 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+proc decode_string_lit(s, line) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc out := to_bytes([])
+    alloc i := 1
+    loop i < n - 1 {
+        alloc ch := bs[i]
+        if ch == 92 {
+            i += 1
+            if i >= n - 1 {
+                panic(f"asm line {line}: unterminated string escape")
+            }
+            alloc esc := bs[i]
+            if esc == 110 { append(out, 10) }
+            elif esc == 114 { append(out, 13) }
+            elif esc == 116 { append(out, 9) }
+            elif esc == 48 { append(out, 0) }
+            elif esc == 92 { append(out, 92) }
+            elif esc == 34 { append(out, 34) }
+            elif esc == 39 { append(out, 39) }
+            elif esc == 120 {
+                if i + 2 >= n - 1 {
+                    panic(f"asm line {line}: short \\x escape in string")
+                }
+                alloc h1 := hex_digit_val(bs[i + 1])
+                alloc h2 := hex_digit_val(bs[i + 2])
+                if h1 < 0 or h2 < 0 {
+                    panic(f"asm line {line}: invalid \\x escape in string")
+                }
+                append(out, (h1 << 4) | h2)
+                i += 2
+            } else {
+                append(out, esc)
+            }
+        } else {
+            append(out, ch)
+        }
+        i += 1
+    }
+    return out
+}
+
+# --- Recursive-descent expression evaluator ---
+
+proc expr_skip_ws(st) {
+    alloc bs := st.bs
+    alloc n := st.n
+    alloc p := st.pos
+    loop p < n and is_ws(bs[p]) {
+        p += 1
+    }
+    st.pos := p
+    return none
+}
+
+proc expr_parse_primary(st) {
+    expr_skip_ws(st)
+    alloc bs := st.bs
+    alloc n := st.n
+    alloc p := st.pos
+    if p >= n {
+        panic(f"asm line {st.line}: unexpected end of expression '{st.text}'")
+    }
+    alloc ch := bs[p]
+
+    # Parenthesized expression
+    if ch == 40 {
+        st.pos := p + 1
+        alloc v := expr_parse_or(st)
+        expr_skip_ws(st)
+        if st.pos >= n or bs[st.pos] != 41 {
+            panic(f"asm line {st.line}: expected ')' in expression '{st.text}'")
+        }
+        st.pos += 1
+        return v
+    }
+
+    # Character literal: 'A' or '\n'
+    if ch == 39 {
+        p += 1
+        if p >= n {
+            panic(f"asm line {st.line}: unterminated char literal")
+        }
+        alloc val := bs[p]
+        if val == 92 {
+            p += 1
+            if p >= n {
+                panic(f"asm line {st.line}: unterminated char escape")
+            }
+            alloc esc := bs[p]
+            if esc == 110 { val := 10 }
+            elif esc == 114 { val := 13 }
+            elif esc == 116 { val := 9 }
+            elif esc == 48 { val := 0 }
+            elif esc == 92 { val := 92 }
+            elif esc == 39 { val := 39 }
+            elif esc == 34 { val := 34 }
+            else { val := esc }
+        }
+        p += 1
+        if p >= n or bs[p] != 39 {
+            panic(f"asm line {st.line}: expected closing quote in char literal")
+        }
+        st.pos := p + 1
+        return val
+    }
+
+    # Hex literal $FF or current PC $
+    if ch == 36 {
+        if p + 1 < n and is_hex_digit(bs[p + 1]) {
+            p += 1
+            alloc v := 0
+            loop p < n and (is_hex_digit(bs[p]) or bs[p] == 95) {
+                if bs[p] != 95 {
+                    v := (v << 4) | hex_digit_val(bs[p])
+                }
+                p += 1
+            }
+            st.pos := p
+            return v
+        }
+        st.pos := p + 1
+        st.used_label := true
+        return st.pc
+    }
+
+    # Current PC @
+    if ch == 64 {
+        st.pos := p + 1
+        st.used_label := true
+        return st.pc
+    }
+
+    # Binary literal %1010
+    if ch == 37 {
+        p += 1
+        alloc v := 0
+        alloc cnt := 0
+        loop p < n and (bs[p] == 48 or bs[p] == 49 or bs[p] == 95) {
+            if bs[p] != 95 {
+                v := (v << 1) | (bs[p] - 48)
+                cnt += 1
+            }
+            p += 1
+        }
+        if cnt == 0 {
+            panic(f"asm line {st.line}: invalid binary literal in '{st.text}'")
+        }
+        st.pos := p
+        return v
+    }
+
+    # Numeric literal: 0x.., 0b.., 0o.., or decimal
+    if is_digit(ch) {
+        if ch == 48 and p + 1 < n and (bs[p + 1] == 120 or bs[p + 1] == 88) {
+            p += 2
+            alloc v := 0
+            alloc cnt := 0
+            loop p < n and (is_hex_digit(bs[p]) or bs[p] == 95) {
+                if bs[p] != 95 {
+                    v := (v << 4) | hex_digit_val(bs[p])
+                    cnt += 1
+                }
+                p += 1
+            }
+            if cnt == 0 {
+                panic(f"asm line {st.line}: invalid hex literal in '{st.text}'")
+            }
+            st.pos := p
+            return v
+        }
+        if ch == 48 and p + 1 < n and (bs[p + 1] == 98 or bs[p + 1] == 66) {
+            p += 2
+            alloc v := 0
+            alloc cnt := 0
+            loop p < n and (bs[p] == 48 or bs[p] == 49 or bs[p] == 95) {
+                if bs[p] != 95 {
+                    v := (v << 1) | (bs[p] - 48)
+                    cnt += 1
+                }
+                p += 1
+            }
+            if cnt == 0 {
+                panic(f"asm line {st.line}: invalid binary literal in '{st.text}'")
+            }
+            st.pos := p
+            return v
+        }
+        if ch == 48 and p + 1 < n and (bs[p + 1] == 111 or bs[p + 1] == 79) {
+            p += 2
+            alloc v := 0
+            alloc cnt := 0
+            loop p < n and ((bs[p] >= 48 and bs[p] <= 55) or bs[p] == 95) {
+                if bs[p] != 95 {
+                    v := (v << 3) | (bs[p] - 48)
+                    cnt += 1
+                }
+                p += 1
+            }
+            if cnt == 0 {
+                panic(f"asm line {st.line}: invalid octal literal in '{st.text}'")
+            }
+            st.pos := p
+            return v
+        }
+        alloc v := 0
+        loop p < n and (is_digit(bs[p]) or bs[p] == 95) {
+            if bs[p] != 95 {
+                v := v * 10 + (bs[p] - 48)
+            }
+            p += 1
+        }
+        st.pos := p
+        return v
+    }
+
+    # Identifier, local label (.foo), or built-in function lo()/low()/hi()/high()
+    if is_ident_start(ch) {
+        alloc start := p
+        p += 1
+        loop p < n and is_ident_cont(bs[p]) {
+            p += 1
+        }
+        alloc name := bytes_to_string(bs[start:p])
+        st.pos := p
+        expr_skip_ws(st)
+        if st.pos < n and bs[st.pos] == 40 {
+            alloc lname := to_lower_ascii(name)
+            st.pos += 1
+            alloc arg := expr_parse_or(st)
+            expr_skip_ws(st)
+            if st.pos >= n or bs[st.pos] != 41 {
+                panic(f"asm line {st.line}: expected ')' after {name}(...)")
+            }
+            st.pos += 1
+            if lname == "lo" or lname == "low" {
+                return arg & 0xFF
+            }
+            if lname == "hi" or lname == "high" {
+                return (arg >> 8) & 0xFF
+            }
+            panic(f"asm line {st.line}: unknown expression function '{name}'")
+        }
+
+        alloc full := name
+        if bs[start] == 46 {
+            full := st.scope + name
+        }
+        if has_key(st.labels, full) {
+            if has_key(st.is_label, full) {
+                st.used_label := true
+            }
+            return st.labels[full]
+        }
+        if st.allow_undef {
+            st.undef := true
+            return 0
+        }
+        panic(f"asm line {st.line}: undefined symbol '{full}'")
+    }
+
+    panic(f"asm line {st.line}: unexpected character in expression '{st.text}'")
+}
+
+proc expr_parse_unary(st) {
+    expr_skip_ws(st)
+    if st.pos < st.n {
+        alloc ch := st.bs[st.pos]
+        if ch == 45 {
+            st.pos += 1
+            return 0 - expr_parse_unary(st)
+        }
+        if ch == 43 {
+            st.pos += 1
+            return expr_parse_unary(st)
+        }
+        if ch == 126 {
+            st.pos += 1
+            return ~expr_parse_unary(st)
+        }
+    }
+    return expr_parse_primary(st)
+}
+
+proc expr_parse_mul(st) {
+    alloc v := expr_parse_unary(st)
+    loop true {
+        expr_skip_ws(st)
+        if st.pos >= st.n { break }
+        alloc ch := st.bs[st.pos]
+        if ch == 42 {
+            st.pos += 1
+            v *= expr_parse_unary(st)
+        } elif ch == 47 {
+            st.pos += 1
+            alloc rhs := expr_parse_unary(st)
+            if st.undef and rhs == 0 {
+                v := 0
+            } else {
+                if rhs == 0 {
+                    panic(f"asm line {st.line}: division by zero in '{st.text}'")
+                }
+                v //= rhs
+            }
+        } elif ch == 37 {
+            st.pos += 1
+            alloc rhs := expr_parse_unary(st)
+            if st.undef and rhs == 0 {
+                v := 0
+            } else {
+                if rhs == 0 {
+                    panic(f"asm line {st.line}: modulo by zero in '{st.text}'")
+                }
+                v %= rhs
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+proc expr_parse_add(st) {
+    alloc v := expr_parse_mul(st)
+    loop true {
+        expr_skip_ws(st)
+        if st.pos >= st.n { break }
+        alloc ch := st.bs[st.pos]
+        if ch == 43 {
+            st.pos += 1
+            v += expr_parse_mul(st)
+        } elif ch == 45 {
+            st.pos += 1
+            v -= expr_parse_mul(st)
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+proc expr_parse_shift(st) {
+    alloc v := expr_parse_add(st)
+    loop true {
+        expr_skip_ws(st)
+        if st.pos + 1 >= st.n { break }
+        alloc c0 := st.bs[st.pos]
+        alloc c1 := st.bs[st.pos + 1]
+        if c0 == 60 and c1 == 60 {
+            st.pos += 2
+            alloc rhs := expr_parse_add(st)
+            if st.undef and (rhs < 0 or rhs > 63) {
+                v := 0
+            } else {
+                v <<= rhs
+            }
+        } elif c0 == 62 and c1 == 62 {
+            st.pos += 2
+            alloc rhs := expr_parse_add(st)
+            if st.undef and (rhs < 0 or rhs > 63) {
+                v := 0
+            } else {
+                v >>= rhs
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+proc expr_parse_and(st) {
+    alloc v := expr_parse_shift(st)
+    loop true {
+        expr_skip_ws(st)
+        if st.pos >= st.n { break }
+        if st.bs[st.pos] == 38 {
+            st.pos += 1
+            v &= expr_parse_shift(st)
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+proc expr_parse_xor(st) {
+    alloc v := expr_parse_and(st)
+    loop true {
+        expr_skip_ws(st)
+        if st.pos >= st.n { break }
+        if st.bs[st.pos] == 94 {
+            st.pos += 1
+            v ^= expr_parse_and(st)
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+proc expr_parse_or(st) {
+    alloc v := expr_parse_xor(st)
+    loop true {
+        expr_skip_ws(st)
+        if st.pos >= st.n { break }
+        if st.bs[st.pos] == 124 {
+            st.pos += 1
+            v |= expr_parse_xor(st)
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+proc eval_expr(text, labels, is_label, pc, scope, line, allow_undef) {
+    alloc bs := string_bytes(text)
+    alloc st := {
+        bs: bs,
+        n: length(bs),
+        pos: 0,
+        text: text,
+        labels: labels,
+        is_label: is_label,
+        pc: pc,
+        scope: scope,
+        line: line,
+        allow_undef: allow_undef,
+        used_label: false,
+        undef: false,
+    }
+    alloc val := expr_parse_or(st)
+    expr_skip_ws(st)
+    if st.pos < st.n {
+        panic(f"asm line {line}: unexpected trailing tokens in expression '{text}'")
+    }
+    return {ok: not st.undef, val: val, used_label: st.used_label}
+}
+
+# --- Operand classification & instruction encoder ---
+
+proc classify_op(raw) {
+    alloc s := trim_str(raw)
+    alloc is_br := is_wrapped_pair(s, 91, 93)
+    alloc is_pr := false
+    if not is_br {
+        is_pr := is_wrapped_pair(s, 40, 41)
+    }
+    if is_br or is_pr {
+        alloc inner := trim_str(s[1:length(s) - 1])
+        alloc ns := strip_spaces(to_lower_ascii(inner))
+        if ns == "hl" { return {kind: "mem_hl", raw: s, inner: inner, is_paren: is_pr} }
+        if ns == "bc" { return {kind: "mem_bc", raw: s, inner: inner, is_paren: is_pr} }
+        if ns == "de" { return {kind: "mem_de", raw: s, inner: inner, is_paren: is_pr} }
+        if ns == "hl+" or ns == "hli" { return {kind: "mem_hli", raw: s, inner: inner, is_paren: is_pr} }
+        if ns == "hl-" or ns == "hld" { return {kind: "mem_hld", raw: s, inner: inner, is_paren: is_pr} }
+        if ns == "c" or ns == "0xff00+c" or ns == "$ff00+c" or ns == "c+0xff00" or ns == "c+$ff00" {
+            return {kind: "mem_c", raw: s, inner: inner, is_paren: is_pr}
+        }
+        return {kind: "mem_expr", raw: s, inner: inner, is_paren: is_pr}
+    }
+
+    alloc low := to_lower_ascii(s)
+    if has_key(REG8_MAP, low) {
+        return {kind: "reg8", reg: REG8_MAP[low], name: low, raw: s}
+    }
+    if has_key(REG16_MAP, low) {
+        return {kind: "reg16", reg: REG16_MAP[low], name: low, raw: s}
+    }
+
+    # Check sp+e8 / sp-e8
+    alloc bs := string_bytes(low)
+    alloc n := length(bs)
+    if n >= 3 and bs[0] == 115 and bs[1] == 112 {
+        alloc k := 2
+        loop k < n and (bs[k] == 32 or bs[k] == 9) {
+            k += 1
+        }
+        if k < n and (bs[k] == 43 or bs[k] == 45) {
+            alloc orig_bs := string_bytes(s)
+            alloc off_text := ""
+            if bs[k] == 43 {
+                off_text := trim_str(bytes_to_string(orig_bs[k + 1:n]))
+            } else {
+                off_text := trim_str(bytes_to_string(orig_bs[k:n]))
+            }
+            return {kind: "sp_off", expr: off_text, raw: s}
+        }
+    }
+
+    return {kind: "expr", raw: s}
+}
+
+proc parse_cond(raw, line) {
+    alloc low := to_lower_ascii(trim_str(raw))
+    if has_key(COND_MAP, low) {
+        return COND_MAP[low]
+    }
+    panic(f"asm line {line}: invalid condition code '{raw}'")
+}
+
+proc get_r8_or_hl(op) {
+    if op.kind == "reg8" { return op.reg }
+    if op.kind == "mem_hl" { return 6 }
+    return -1
+}
+
+proc get_stk_rr(op) {
+    if op.kind != "reg16" { return -1 }
+    if op.name == "bc" { return 0 }
+    if op.name == "de" { return 1 }
+    if op.name == "hl" { return 2 }
+    if op.name == "af" { return 3 }
+    return -1
+}
+
+proc get_imm_expr_text(op) {
+    if op.kind == "expr" { return op.raw }
+    if op.kind == "mem_expr" and op.is_paren { return op.raw }
+    return none
+}
+
+proc check_s8(val, line, ctx) {
+    if val < -128 or val > 127 {
+        panic(f"asm line {line}: {ctx} signed 8-bit offset out of range ({val})")
+    }
+    return val & 0xFF
+}
+
+proc check_ldh_addr(val, line) {
+    if val >= 0xFF00 and val <= 0xFFFF {
+        return val & 0xFF
+    }
+    if val >= 0x00 and val <= 0xFF {
+        return val
+    }
+    panic(f"asm line {line}: ldh address out of range (0x{hex(val)})")
+}
+
+proc eval_jr_offset(raw, labels, is_label, pc, scope, line, pass2) {
+    if not pass2 {
+        return 0
+    }
+    alloc ev := eval_expr(raw, labels, is_label, pc, scope, line, false)
+    alloc delta := 0
+    if ev.used_label or ev.val > 127 {
+        delta := ev.val - (pc + 2)
+    } else {
+        delta := ev.val
+    }
+    return check_s8(delta, line, "jr")
+}
+
+proc encode_inst(mnem, raw_ops, line, pc, scope, labels, is_label, pass2) {
+    alloc nops := length(raw_ops)
+    alloc allow_u := not pass2
+
+    # 0-operand single-byte instructions
+    if has_key(SINGLE_OPS, mnem) {
+        if nops != 0 {
+            panic(f"asm line {line}: '{mnem}' takes no operands")
+        }
+        return [SINGLE_OPS[mnem]]
+    }
+
+    # stop [n8]
+    if mnem == "stop" {
+        if nops == 0 {
+            return [0x10, 0x00]
+        }
+        if nops == 1 {
+            alloc ev := eval_expr(raw_ops[0], labels, is_label, pc, scope, line, allow_u)
+            return [0x10, ev.val & 0xFF]
+        }
+        panic(f"asm line {line}: 'stop' takes 0 or 1 operand")
+    }
+
+    # ret [cc]
+    if mnem == "ret" {
+        if nops == 0 {
+            return [0xC9]
+        }
+        if nops == 1 {
+            alloc cc := parse_cond(raw_ops[0], line)
+            return [0xC0 | (cc << 3)]
+        }
+        panic(f"asm line {line}: 'ret' takes 0 or 1 operand")
+    }
+
+    # rst vec
+    if mnem == "rst" {
+        if nops != 1 {
+            panic(f"asm line {line}: 'rst' expects 1 operand")
+        }
+        if not pass2 {
+            return [0xC7]
+        }
+        alloc ev := eval_expr(raw_ops[0], labels, is_label, pc, scope, line, false)
+        alloc vec := ev.val
+        if vec < 0 or vec > 0x38 or (vec & 7) != 0 {
+            panic(f"asm line {line}: invalid rst vector 0x{hex(vec)}")
+        }
+        return [0xC7 | vec]
+    }
+
+    # push / pop
+    if mnem == "push" or mnem == "pop" {
+        if nops != 1 {
+            panic(f"asm line {line}: '{mnem}' expects 1 operand")
+        }
+        alloc op0 := classify_op(raw_ops[0])
+        alloc rr := get_stk_rr(op0)
+        if rr < 0 {
+            panic(f"asm line {line}: invalid register pair '{raw_ops[0]}' for '{mnem}'")
+        }
+        if mnem == "push" {
+            return [0xC5 | (rr << 4)]
+        }
+        return [0xC1 | (rr << 4)]
+    }
+
+    # inc / dec
+    if mnem == "inc" or mnem == "dec" {
+        if nops != 1 {
+            panic(f"asm line {line}: '{mnem}' expects 1 operand")
+        }
+        alloc op0 := classify_op(raw_ops[0])
+        alloc r8 := get_r8_or_hl(op0)
+        if r8 >= 0 {
+            if mnem == "inc" {
+                return [0x04 | (r8 << 3)]
+            }
+            return [0x05 | (r8 << 3)]
+        }
+        if op0.kind == "reg16" and op0.reg <= 3 {
+            if mnem == "inc" {
+                return [0x03 | (op0.reg << 4)]
+            }
+            return [0x0B | (op0.reg << 4)]
+        }
+        panic(f"asm line {line}: invalid operand '{raw_ops[0]}' for '{mnem}'")
+    }
+
+    # jp
+    if mnem == "jp" {
+        if nops == 1 {
+            alloc op0 := classify_op(raw_ops[0])
+            if (op0.kind == "reg16" and op0.name == "hl") or op0.kind == "mem_hl" {
+                return [0xE9]
+            }
+            alloc ev := eval_expr(raw_ops[0], labels, is_label, pc, scope, line, allow_u)
+            return [0xC3, ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+        }
+        if nops == 2 {
+            alloc cc := parse_cond(raw_ops[0], line)
+            alloc ev := eval_expr(raw_ops[1], labels, is_label, pc, scope, line, allow_u)
+            return [0xC2 | (cc << 3), ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+        }
+        panic(f"asm line {line}: 'jp' expects 1 or 2 operands")
+    }
+
+    # jr
+    if mnem == "jr" {
+        if nops == 1 {
+            alloc rel := eval_jr_offset(raw_ops[0], labels, is_label, pc, scope, line, pass2)
+            return [0x18, rel]
+        }
+        if nops == 2 {
+            alloc cc := parse_cond(raw_ops[0], line)
+            alloc rel := eval_jr_offset(raw_ops[1], labels, is_label, pc, scope, line, pass2)
+            return [0x20 | (cc << 3), rel]
+        }
+        panic(f"asm line {line}: 'jr' expects 1 or 2 operands")
+    }
+
+    # call
+    if mnem == "call" {
+        if nops == 1 {
+            alloc ev := eval_expr(raw_ops[0], labels, is_label, pc, scope, line, allow_u)
+            return [0xCD, ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+        }
+        if nops == 2 {
+            alloc cc := parse_cond(raw_ops[0], line)
+            alloc ev := eval_expr(raw_ops[1], labels, is_label, pc, scope, line, allow_u)
+            return [0xC4 | (cc << 3), ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+        }
+        panic(f"asm line {line}: 'call' expects 1 or 2 operands")
+    }
+
+    # ALU: add, adc, sub, sbc, and, xor, or, cp
+    if has_key(ALU_MAP, mnem) {
+        alloc alu_idx := ALU_MAP[mnem]
+        if mnem == "add" and nops == 2 {
+            alloc dst := classify_op(raw_ops[0])
+            alloc src := classify_op(raw_ops[1])
+            if dst.kind == "reg16" and dst.name == "hl" {
+                if src.kind == "reg16" and src.reg <= 3 {
+                    return [0x09 | (src.reg << 4)]
+                }
+                panic(f"asm line {line}: invalid operand '{raw_ops[1]}' for 'add hl, ...'")
+            }
+            if dst.kind == "reg16" and dst.name == "sp" {
+                alloc ev := eval_expr(raw_ops[1], labels, is_label, pc, scope, line, allow_u)
+                alloc off := 0
+                if pass2 {
+                    off := check_s8(ev.val, line, "add sp")
+                }
+                return [0xE8, off]
+            }
+        }
+        alloc src_raw := ""
+        if nops == 1 {
+            src_raw := raw_ops[0]
+        } elif nops == 2 {
+            alloc dst := classify_op(raw_ops[0])
+            if dst.kind != "reg8" or dst.name != "a" {
+                panic(f"asm line {line}: expected 'a' as destination for '{mnem}'")
+            }
+            src_raw := raw_ops[1]
+        } else {
+            panic(f"asm line {line}: '{mnem}' expects 1 or 2 operands")
+        }
+        alloc src := classify_op(src_raw)
+        alloc r8 := get_r8_or_hl(src)
+        if r8 >= 0 {
+            return [0x80 | (alu_idx << 3) | r8]
+        }
+        alloc imm_txt := get_imm_expr_text(src)
+        if imm_txt != none {
+            alloc ev := eval_expr(imm_txt, labels, is_label, pc, scope, line, allow_u)
+            return [0xC6 | (alu_idx << 3), ev.val & 0xFF]
+        }
+        panic(f"asm line {line}: invalid operand '{src_raw}' for '{mnem}'")
+    }
+
+    # ldi / ldd
+    if mnem == "ldi" or mnem == "ldd" {
+        if nops != 2 {
+            panic(f"asm line {line}: '{mnem}' expects 2 operands")
+        }
+        alloc dst := classify_op(raw_ops[0])
+        alloc src := classify_op(raw_ops[1])
+        if dst.kind == "mem_hl" and src.kind == "reg8" and src.name == "a" {
+            if mnem == "ldi" { return [0x22] }
+            return [0x32]
+        }
+        if dst.kind == "reg8" and dst.name == "a" and src.kind == "mem_hl" {
+            if mnem == "ldi" { return [0x2A] }
+            return [0x3A]
+        }
+        panic(f"asm line {line}: invalid operands for '{mnem}'")
+    }
+
+    # ldhl sp, e8 (classic alias for ld hl, sp+e8)
+    if mnem == "ldhl" {
+        if nops != 2 {
+            panic(f"asm line {line}: 'ldhl' expects 2 operands")
+        }
+        alloc op0 := classify_op(raw_ops[0])
+        if op0.kind != "reg16" or op0.name != "sp" {
+            panic(f"asm line {line}: expected 'sp' as first operand of 'ldhl'")
+        }
+        alloc ev := eval_expr(raw_ops[1], labels, is_label, pc, scope, line, allow_u)
+        alloc off := 0
+        if pass2 {
+            off := check_s8(ev.val, line, "ldhl")
+        }
+        return [0xF8, off]
+    }
+
+    # ldh
+    if mnem == "ldh" {
+        if nops != 2 {
+            panic(f"asm line {line}: 'ldh' expects 2 operands")
+        }
+        alloc dst := classify_op(raw_ops[0])
+        alloc src := classify_op(raw_ops[1])
+        if dst.kind == "mem_c" and src.kind == "reg8" and src.name == "a" {
+            return [0xE2]
+        }
+        if dst.kind == "reg8" and dst.name == "a" and src.kind == "mem_c" {
+            return [0xF2]
+        }
+        if dst.kind == "mem_expr" and src.kind == "reg8" and src.name == "a" {
+            alloc ev := eval_expr(dst.inner, labels, is_label, pc, scope, line, allow_u)
+            alloc a8 := 0
+            if pass2 { a8 := check_ldh_addr(ev.val, line) }
+            return [0xE0, a8]
+        }
+        if dst.kind == "reg8" and dst.name == "a" and src.kind == "mem_expr" {
+            alloc ev := eval_expr(src.inner, labels, is_label, pc, scope, line, allow_u)
+            alloc a8 := 0
+            if pass2 { a8 := check_ldh_addr(ev.val, line) }
+            return [0xF0, a8]
+        }
+        panic(f"asm line {line}: invalid operands for 'ldh'")
+    }
+
+    # ld (all forms)
+    if mnem == "ld" {
+        if nops != 2 {
+            panic(f"asm line {line}: 'ld' expects 2 operands")
+        }
+        alloc dst := classify_op(raw_ops[0])
+        alloc src := classify_op(raw_ops[1])
+
+        # ld r, r'
+        if dst.kind == "reg8" and src.kind == "reg8" {
+            return [0x40 | (dst.reg << 3) | src.reg]
+        }
+        # ld r, [hl]
+        if dst.kind == "reg8" and src.kind == "mem_hl" {
+            return [0x40 | (dst.reg << 3) | 6]
+        }
+        # ld [hl], r
+        if dst.kind == "mem_hl" and src.kind == "reg8" {
+            return [0x70 | src.reg]
+        }
+        # ld [hl], n8
+        if dst.kind == "mem_hl" {
+            alloc imm_txt := get_imm_expr_text(src)
+            if imm_txt != none {
+                alloc ev := eval_expr(imm_txt, labels, is_label, pc, scope, line, allow_u)
+                return [0x36, ev.val & 0xFF]
+            }
+            panic(f"asm line {line}: invalid source '{raw_ops[1]}' for 'ld [hl], ...'")
+        }
+
+        # ld a, [bc]/[de]/[hl+]/[hl-]/[c]/[a16]
+        if dst.kind == "reg8" and dst.name == "a" {
+            if src.kind == "mem_bc" { return [0x0A] }
+            if src.kind == "mem_de" { return [0x1A] }
+            if src.kind == "mem_hli" { return [0x2A] }
+            if src.kind == "mem_hld" { return [0x3A] }
+            if src.kind == "mem_c" { return [0xF2] }
+            if src.kind == "mem_expr" {
+                alloc ev := eval_expr(src.inner, labels, is_label, pc, scope, line, allow_u)
+                return [0xFA, ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+            }
+        }
+
+        # ld [bc]/[de]/[hl+]/[hl-]/[c]/[a16], a
+        if src.kind == "reg8" and src.name == "a" {
+            if dst.kind == "mem_bc" { return [0x02] }
+            if dst.kind == "mem_de" { return [0x12] }
+            if dst.kind == "mem_hli" { return [0x22] }
+            if dst.kind == "mem_hld" { return [0x32] }
+            if dst.kind == "mem_c" { return [0xE2] }
+            if dst.kind == "mem_expr" {
+                alloc ev := eval_expr(dst.inner, labels, is_label, pc, scope, line, allow_u)
+                return [0xEA, ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+            }
+        }
+
+        # ld [a16], sp
+        if dst.kind == "mem_expr" and src.kind == "reg16" and src.name == "sp" {
+            alloc ev := eval_expr(dst.inner, labels, is_label, pc, scope, line, allow_u)
+            return [0x08, ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+        }
+
+        # ld r, n8
+        if dst.kind == "reg8" {
+            alloc imm_txt := get_imm_expr_text(src)
+            if imm_txt != none {
+                alloc ev := eval_expr(imm_txt, labels, is_label, pc, scope, line, allow_u)
+                return [0x06 | (dst.reg << 3), ev.val & 0xFF]
+            }
+        }
+
+        # ld sp, hl
+        if dst.kind == "reg16" and dst.name == "sp" and src.kind == "reg16" and src.name == "hl" {
+            return [0xF9]
+        }
+
+        # ld hl, sp+e8 / ld hl, sp
+        if dst.kind == "reg16" and dst.name == "hl" {
+            if src.kind == "sp_off" {
+                alloc ev := eval_expr(src.expr, labels, is_label, pc, scope, line, allow_u)
+                alloc off := 0
+                if pass2 { off := check_s8(ev.val, line, "ld hl, sp+e8") }
+                return [0xF8, off]
+            }
+            if src.kind == "reg16" and src.name == "sp" {
+                return [0xF8, 0x00]
+            }
+        }
+
+        # ld rr, n16
+        if dst.kind == "reg16" and dst.reg <= 3 {
+            alloc imm_txt := get_imm_expr_text(src)
+            if imm_txt != none {
+                alloc ev := eval_expr(imm_txt, labels, is_label, pc, scope, line, allow_u)
+                return [0x01 | (dst.reg << 4), ev.val & 0xFF, (ev.val >> 8) & 0xFF]
+            }
+        }
+
+        panic(f"asm line {line}: invalid ld operands '{raw_ops[0]}, {raw_ops[1]}'")
+    }
+
+    # CB rotate/shift/swap ops
+    if has_key(CB_ROT_MAP, mnem) {
+        if nops != 1 {
+            panic(f"asm line {line}: '{mnem}' expects 1 operand")
+        }
+        alloc op0 := classify_op(raw_ops[0])
+        alloc r8 := get_r8_or_hl(op0)
+        if r8 < 0 {
+            panic(f"asm line {line}: invalid operand '{raw_ops[0]}' for '{mnem}'")
+        }
+        return [0xCB, (CB_ROT_MAP[mnem] << 3) | r8]
+    }
+
+    # CB bit / res / set
+    if has_key(CB_BIT_MAP, mnem) {
+        if nops != 2 {
+            panic(f"asm line {line}: '{mnem}' expects 2 operands")
+        }
+        alloc op1 := classify_op(raw_ops[1])
+        alloc r8 := get_r8_or_hl(op1)
+        if r8 < 0 {
+            panic(f"asm line {line}: invalid target '{raw_ops[1]}' for '{mnem}'")
+        }
+        alloc b := 0
+        if pass2 {
+            alloc ev := eval_expr(raw_ops[0], labels, is_label, pc, scope, line, false)
+            b := ev.val
+            if b < 0 or b > 7 {
+                panic(f"asm line {line}: bit index out of range ({b}) for '{mnem}'")
+            }
+        }
+        return [0xCB, (CB_BIT_MAP[mnem] << 6) | (b << 3) | r8]
+    }
+
+    panic(f"asm line {line}: unknown instruction or directive '{mnem}'")
+}
+
+# --- Line parser & two-pass assembler core ---
+
+proc rom_offset_of(bank, pc) {
+    if bank == 0 {
+        return pc
+    }
+    if pc >= 0x4000 {
+        return bank * 0x4000 + (pc - 0x4000)
+    }
+    return bank * 0x4000 + pc
+}
+
+proc assemble_core(src, default_pc) {
+    alloc lines := split_lines(src)
+    alloc labels := {}
+    alloc is_label := {}
+    alloc equ_pending := []
+    alloc items := []
+
+    alloc cur_bank := 0
+    alloc cur_pc := default_pc
+    alloc cur_scope := ""
+
+    # --- Pass 1: collect labels, constants, directives, and compute sizes ---
+    for li, raw_line in lines {
+        alloc line_no := li + 1
+        alloc s := trim_str(strip_comment(raw_line))
+        if s == "" {
+            continue
+        }
+
+        # Strip zero or more leading label definitions ("name:")
+        loop true {
+            alloc bs := string_bytes(s)
+            alloc n := length(bs)
+            if n == 0 or not is_ident_start(bs[0]) {
+                break
+            }
+            alloc k := 1
+            loop k < n and is_ident_cont(bs[k]) {
+                k += 1
+            }
+            if k < n and bs[k] == 58 {
+                alloc lbl := bytes_to_string(bs[:k])
+                alloc full := lbl
+                if bs[0] == 46 {
+                    full := cur_scope + lbl
+                } else {
+                    cur_scope := lbl
+                }
+                if has_key(labels, full) {
+                    panic(f"asm line {line_no}: duplicate label '{full}'")
+                }
+                labels[full] := cur_pc
+                is_label[full] := true
+                s := trim_str(bytes_to_string(bs[k + 1:n]))
+                if s == "" {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
+        if s == "" {
+            continue
+        }
+
+        # Split first token (up to whitespace or '=')
+        alloc sbs := string_bytes(s)
+        alloc sn := length(sbs)
+        alloc tok_end := 0
+        loop tok_end < sn and not is_ws(sbs[tok_end]) and sbs[tok_end] != 61 {
+            tok_end += 1
+        }
+        alloc first := bytes_to_string(sbs[:tok_end])
+        alloc after := trim_str(bytes_to_string(sbs[tok_end:sn]))
+
+        # Check for "NAME equ EXPR" or "NAME = EXPR"
+        alloc is_equ := false
+        alloc equ_expr := ""
+        if after != "" {
+            alloc abs_b := string_bytes(after)
+            alloc an := length(abs_b)
+            if abs_b[0] == 61 {
+                is_equ := true
+                equ_expr := trim_str(bytes_to_string(abs_b[1:an]))
+            } elif an >= 4 {
+                alloc w3 := to_lower_ascii(bytes_to_string(abs_b[:3]))
+                if w3 == "equ" and is_ws(abs_b[3]) {
+                    is_equ := true
+                    equ_expr := trim_str(bytes_to_string(abs_b[4:an]))
+                }
+            }
+        }
+
+        if is_equ {
+            alloc eq_name := first
+            if string_bytes(eq_name)[0] == 46 {
+                eq_name := cur_scope + eq_name
+            }
+            alloc ev := eval_expr(equ_expr, labels, is_label, cur_pc, cur_scope, line_no, true)
+            if ev.ok {
+                labels[eq_name] := ev.val
+                if ev.used_label {
+                    is_label[eq_name] := true
+                }
+            } else {
+                append(equ_pending, {
+                    name: eq_name,
+                    expr: equ_expr,
+                    pc: cur_pc,
+                    scope: cur_scope,
+                    line: line_no,
+                })
+            }
+            continue
+        }
+
+        alloc mnem := to_lower_ascii(first)
+
+        # Directive: bank N
+        if mnem == "bank" {
+            alloc ev := eval_expr(after, labels, is_label, cur_pc, cur_scope, line_no, false)
+            if ev.val < 0 {
+                panic(f"asm line {line_no}: bank index cannot be negative")
+            }
+            cur_bank := ev.val
+            if cur_bank == 0 {
+                cur_pc := 0x0000
+            } else {
+                cur_pc := 0x4000
+            }
+            continue
+        }
+
+        # Directive: org EXPR
+        if mnem == "org" {
+            alloc ev := eval_expr(after, labels, is_label, cur_pc, cur_scope, line_no, false)
+            if ev.val < 0 or ev.val > 0xFFFF {
+                panic(f"asm line {line_no}: org address out of range (0x{hex(ev.val)})")
+            }
+            cur_pc := ev.val
+            continue
+        }
+
+        # Directive: db / .db / defb
+        if mnem == "db" or mnem == ".db" or mnem == "defb" {
+            alloc ops := split_operands(after)
+            if length(ops) == 0 {
+                panic(f"asm line {line_no}: 'db' requires at least one operand")
+            }
+            alloc sz := 0
+            for op in ops {
+                if is_string_lit(op) {
+                    sz += length(decode_string_lit(op, line_no))
+                } else {
+                    sz += 1
+                }
+            }
+            append(items, {
+                kind: "db",
+                ops: ops,
+                line: line_no,
+                bank: cur_bank,
+                pc: cur_pc,
+                scope: cur_scope,
+                size: sz,
+            })
+            cur_pc += sz
+            continue
+        }
+
+        # Directive: dw / .dw / defw
+        if mnem == "dw" or mnem == ".dw" or mnem == "defw" {
+            alloc ops := split_operands(after)
+            if length(ops) == 0 {
+                panic(f"asm line {line_no}: 'dw' requires at least one operand")
+            }
+            alloc sz := length(ops) * 2
+            append(items, {
+                kind: "dw",
+                ops: ops,
+                line: line_no,
+                bank: cur_bank,
+                pc: cur_pc,
+                scope: cur_scope,
+                size: sz,
+            })
+            cur_pc += sz
+            continue
+        }
+
+        # Directive: ds COUNT[, FILL]
+        if mnem == "ds" or mnem == ".ds" or mnem == "defs" {
+            alloc ops := split_operands(after)
+            if length(ops) < 1 or length(ops) > 2 {
+                panic(f"asm line {line_no}: 'ds' expects COUNT[, FILL]")
+            }
+            alloc cnt_ev := eval_expr(ops[0], labels, is_label, cur_pc, cur_scope, line_no, false)
+            if cnt_ev.val < 0 {
+                panic(f"asm line {line_no}: 'ds' count cannot be negative")
+            }
+            alloc fill_expr := "0"
+            if length(ops) == 2 {
+                fill_expr := ops[1]
+            }
+            append(items, {
+                kind: "ds",
+                count: cnt_ev.val,
+                fill: fill_expr,
+                line: line_no,
+                bank: cur_bank,
+                pc: cur_pc,
+                scope: cur_scope,
+                size: cnt_ev.val,
+            })
+            cur_pc += cnt_ev.val
+            continue
+        }
+
+        # SM83 instruction
+        alloc ops := split_operands(after)
+        alloc dry := encode_inst(mnem, ops, line_no, cur_pc, cur_scope, labels, is_label, false)
+        alloc sz := length(dry)
+        append(items, {
+            kind: "inst",
+            mnem: mnem,
+            ops: ops,
+            line: line_no,
+            bank: cur_bank,
+            pc: cur_pc,
+            scope: cur_scope,
+            size: sz,
+        })
+        cur_pc += sz
+    }
+
+    # Resolve any forward-referenced equ constants
+    alloc tries := 0
+    loop length(equ_pending) > 0 and tries < 16 {
+        alloc next_pending := []
+        alloc progressed := false
+        for eq in equ_pending {
+            alloc ev := eval_expr(eq.expr, labels, is_label, eq.pc, eq.scope, eq.line, true)
+            if ev.ok {
+                labels[eq.name] := ev.val
+                if ev.used_label {
+                    is_label[eq.name] := true
+                }
+                progressed := true
+            } else {
+                append(next_pending, eq)
+            }
+        }
+        equ_pending := next_pending
+        if not progressed {
+            break
+        }
+        tries += 1
+    }
+    if length(equ_pending) > 0 {
+        alloc bad := equ_pending[0]
+        eval_expr(bad.expr, labels, is_label, bad.pc, bad.scope, bad.line, false)
+    }
+
+    # --- Pass 2: emit exact machine code bytes ---
+    alloc chunks := []
+    for item in items {
+        alloc off := rom_offset_of(item.bank, item.pc)
+        if item.kind == "inst" {
+            alloc bs := encode_inst(item.mnem, item.ops, item.line, item.pc, item.scope, labels, is_label, true)
+            if length(bs) != item.size {
+                panic(f"asm line {item.line}: internal pass1/pass2 size mismatch")
+            }
+            append(chunks, {off: off, data: to_bytes(bs)})
+        } elif item.kind == "db" {
+            alloc out := to_bytes([])
+            for op in item.ops {
+                if is_string_lit(op) {
+                    alloc sbs := decode_string_lit(op, item.line)
+                    for b in sbs {
+                        append(out, b)
+                    }
+                } else {
+                    alloc ev := eval_expr(op, labels, is_label, item.pc, item.scope, item.line, false)
+                    append(out, ev.val & 0xFF)
+                }
+            }
+            append(chunks, {off: off, data: out})
+        } elif item.kind == "dw" {
+            alloc out := to_bytes([])
+            for op in item.ops {
+                alloc ev := eval_expr(op, labels, is_label, item.pc, item.scope, item.line, false)
+                append(out, ev.val & 0xFF)
+                append(out, (ev.val >> 8) & 0xFF)
+            }
+            append(chunks, {off: off, data: out})
+        } elif item.kind == "ds" {
+            alloc fev := eval_expr(item.fill, labels, is_label, item.pc, item.scope, item.line, false)
+            append(chunks, {off: off, data: bytes_repeat(fev.val & 0xFF, item.count)})
+        }
+    }
+
+    return {chunks: chunks, labels: labels}
+}
+
+proc assemble(src) {
+    alloc res := assemble_core(src, 0x0000)
+    alloc chunks := res.chunks
+    if length(chunks) == 0 {
+        return {bytes: to_bytes([]), labels: res.labels, size: 0, origin: 0}
+    }
+
+    alloc min_off := chunks[0].off
+    alloc max_off := chunks[0].off + length(chunks[0].data)
+    for ch in chunks {
+        if ch.off < min_off { min_off := ch.off }
+        alloc end := ch.off + length(ch.data)
+        if end > max_off { max_off := end }
+    }
+
+    alloc out := bytes_repeat(0, max_off - min_off)
+    for ch in chunks {
+        alloc n := length(ch.data)
+        if n > 0 {
+            bytes_copy(ch.data, 0, out, ch.off - min_off, n)
+        }
+    }
+    return {bytes: out, labels: res.labels, size: length(out), origin: min_off}
+}
+
+proc assemble_rom(src, opts) {
+    if opts == none {
+        opts := {}
+    }
+    alloc title := "OMG BOY"
+    alloc cgb := 0x80
+    alloc cart_type := 0x00
+    alloc rom_banks := 2
+    alloc ram_code := 0x00
+
+    if has_key(opts, "title") { title := opts.title }
+    if has_key(opts, "cgb") { cgb := opts.cgb }
+    if has_key(opts, "cart_type") { cart_type := opts.cart_type }
+    if has_key(opts, "rom_banks") { rom_banks := opts.rom_banks }
+    if has_key(opts, "ram_code") { ram_code := opts.ram_code }
+
+    alloc res := assemble_core(src, 0x0150)
+    alloc chunks := res.chunks
+
+    alloc max_end := 0x0150
+    for ch in chunks {
+        alloc end := ch.off + length(ch.data)
+        if end > max_end { max_end := end }
+    }
+
+    alloc nb := 2
+    loop nb < rom_banks or nb * 0x4000 < max_end {
+        nb *= 2
+    }
+    rom_banks := nb
+
+    alloc rom_size := rom_banks * 0x4000
+    alloc rom := bytes_repeat(0, rom_size)
+    alloc wrote_entry := false
+
+    for ch in chunks {
+        alloc n := length(ch.data)
+        if n > 0 {
+            bytes_copy(ch.data, 0, rom, ch.off, n)
+            if ch.off <= 0x0103 and ch.off + n > 0x0100 {
+                wrote_entry := true
+            }
+        }
+    }
+
+    # Default entry point 0x0100: nop; jp start (or jp 0x0150)
+    if not wrote_entry {
+        alloc entry := 0x0150
+        if has_key(res.labels, "start") {
+            entry := res.labels["start"]
+        }
+        rom[0x0100] := 0x00
+        rom[0x0101] := 0xC3
+        rom[0x0102] := entry & 0xFF
+        rom[0x0103] := (entry >> 8) & 0xFF
+    }
+
+    # Authentic 48-byte Nintendo logo (0x0104..0x0133)
+    for i, b in NINTENDO_LOGO {
+        rom[0x0104 + i] := b
+    }
+
+    # Title (0x0134..0x0142, 15 bytes max)
+    alloc tbs := string_bytes(title)
+    alloc ti := 0
+    loop ti < 15 {
+        if ti < length(tbs) {
+            rom[0x0134 + ti] := tbs[ti]
+        } else {
+            rom[0x0134 + ti] := 0
+        }
+        ti += 1
+    }
+
+    # CGB flag, licensee, SGB, cart type, ROM size code, RAM size code
+    rom[0x0143] := cgb & 0xFF
+    rom[0x0144] := 0x00
+    rom[0x0145] := 0x00
+    rom[0x0146] := 0x00
+    rom[0x0147] := cart_type & 0xFF
+
+    alloc rom_code := 0
+    alloc bcnt := 2
+    loop bcnt < rom_banks {
+        bcnt *= 2
+        rom_code += 1
+    }
+    rom[0x0148] := rom_code
+    rom[0x0149] := ram_code & 0xFF
+    rom[0x014A] := 0x01 # Overseas
+    rom[0x014B] := 0x33 # New licensee code
+    rom[0x014C] := 0x00 # Version 0
+
+    # Header checksum at 0x014D: x = (x - b - 1) & 0xFF over 0x0134..0x014C
+    alloc hchk := 0
+    alloc hi := 0x0134
+    loop hi <= 0x014C {
+        hchk := (hchk - rom[hi] - 1) & 0xFF
+        hi += 1
+    }
+    rom[0x014D] := hchk
+
+    # Global 16-bit big-endian checksum at 0x014E..0x014F
+    rom[0x014E] := 0
+    rom[0x014F] := 0
+    alloc gchk := 0
+    alloc gi := 0
+    loop gi < rom_size {
+        gchk := (gchk + rom[gi]) & 0xFFFF
+        gi += 1
+    }
+    rom[0x014E] := (gchk >> 8) & 0xFF
+    rom[0x014F] := gchk & 0xFF
+
+    return rom
+}

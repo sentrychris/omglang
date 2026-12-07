@@ -1,0 +1,3538 @@
+;;;omg
+# Comprehensive Game Boy / Game Boy Color Hardware Verification Suite
+#
+# Assembles real Sharp SM83 ROMs on the fly via tools/gb/asm.omg, executes them
+# on tools/gb/core.omg, and verifies every hardware subsystem with exact checks.
+#
+# Usage:
+#   omg tests/gb/verify.omg <subcommand>
+#   Subcommands:
+#     cpu_alu | cpu_cb | cpu_ctrl | timer | mappers |
+#     ppu_dmg | ppu_gbc | apu | joypad_serial_state | demo_game |
+#     link_rom <master|slave> <out_path> | all
+
+import "../../tools/gb/core.omg" as gb
+import "../../tools/gb/asm.omg" as asm
+import "../../tools/gb/demo.omg" as demo
+import "../../tools/gb/png.omg" as png
+
+# === Assertion & Harness Helpers =============================================
+
+alloc pass_cnt := 0
+alloc fail_cnt := 0
+alloc fail_msgs := []
+
+proc reset_counts() {
+    pass_cnt := 0
+    fail_cnt := 0
+    list_truncate(fail_msgs, 0)
+    return none
+}
+
+proc check_eq(label, got, want) {
+    if got == want {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: got={got} want={want}")
+    }
+    return none
+}
+
+proc check_hex(label, got, want) {
+    if got == want {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: got=0x{hex(got)} want=0x{hex(want)}")
+    }
+    return none
+}
+
+proc check_true(label, cond) {
+    if cond {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}")
+    }
+    return none
+}
+
+proc report_suite(name) {
+    if fail_cnt == 0 {
+        emit f"PASS {name} ({pass_cnt} checks)"
+        return true
+    }
+    for msg in fail_msgs {
+        emit msg
+    }
+    emit f"FAIL {name} ({fail_cnt} failed, {pass_cnt} passed)"
+    return false
+}
+
+proc run_until_done(rom_bytes, max_cycles) {
+    gb.init(rom_bytes)
+    alloc ran := 0
+    loop ran < max_cycles {
+        gb.step_cycles(4096)
+        ran += 4096
+        if gb.read_mem(0xCFFF) == 0xAA {
+            return true
+        }
+    }
+    return gb.read_mem(0xCFFF) == 0xAA
+}
+
+proc rgb555_pair(r, g, b) {
+    alloc v := ((b & 31) << 10) | ((g & 31) << 5) | (r & 31)
+    return [v & 0xFF, (v >> 8) & 0xFF]
+}
+
+proc rgb555_lcd(r5, g5, b5) {
+    alloc lr := ((r5 * 26 + g5 * 4 + b5 * 2) * 255) // 992
+    alloc lg := ((g5 * 24 + b5 * 8) * 255) // 992
+    alloc lb := ((r5 * 6 + g5 * 4 + b5 * 22) * 255) // 992
+    return (lr << 16) | (lg << 8) | lb
+}
+
+proc rgb555_raw(r5, g5, b5) {
+    alloc rr := (r5 << 3) | (r5 >> 2)
+    alloc gg := (g5 << 3) | (g5 >> 2)
+    alloc bb := (b5 << 3) | (b5 >> 2)
+    return (rr << 16) | (gg << 8) | bb
+}
+
+# === 1. CPU ALU, Loads, Flags, & Exhaustive 4096-Case DAA ====================
+
+proc ref_daa(a_in, f_in) {
+    alloc a := a_in & 0xFF
+    alloc n_flag := (f_in & 0x40) != 0
+    alloc h_flag := (f_in & 0x20) != 0
+    alloc c_flag := (f_in & 0x10) != 0
+
+    if not n_flag {
+        if c_flag or a > 0x99 {
+            a := (a + 0x60) & 0xFF
+            c_flag := true
+        }
+        if h_flag or (a & 0x0F) > 0x09 {
+            a := (a + 0x06) & 0xFF
+        }
+    } else {
+        if c_flag {
+            a := (a - 0x60) & 0xFF
+        }
+        if h_flag {
+            a := (a - 0x06) & 0xFF
+        }
+    }
+
+    alloc f_out := 0
+    if a == 0 { f_out |= 0x80 }
+    if n_flag { f_out |= 0x40 }
+    if c_flag { f_out |= 0x10 }
+    return (a << 8) | f_out
+}
+
+proc test_cpu_alu() {
+    # --- Part A: LD variants, ALU ops, INC/DEC, ADD HL, ADD SP, LD HL SP+e8,
+    #             rotates, CPL/SCF/CCF, POP AF low-nibble masking ---
+    alloc src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+        "    ld de, 0xC000",
+
+        # 0..5: LD [hl+], LD [hl-], ldh [a8], ld [c], ld sp hl, ld [a16] sp
+        "    ld hl, 0xC200",
+        "    ld a, 0x12",
+        "    ld [hl+], a",
+        "    ld a, 0x34",
+        "    ld [hl+], a",
+        "    ld a, h",
+        "    call store_a",          # [0] = 0xC2
+        "    ld a, l",
+        "    call store_a",          # [1] = 0x02
+        "    dec hl",
+        "    ld a, [hl-]",
+        "    call store_a",          # [2] = 0x34
+        "    ld a, [hl-]",
+        "    call store_a",          # [3] = 0x12
+        "    ld a, l",
+        "    call store_a",          # [4] = 0xFF (HL = 0xC1FF)
+        "    ld a, h",
+        "    call store_a",          # [5] = 0xC1
+
+        # 6..9: ldh [a8] / ldh a,[a8] / ld [c],a / ld a,[c] / ld [bc] / ld [de]
+        "    ld a, 0x6B",
+        "    ldh [0x85], a",
+        "    xor a",
+        "    ldh a, [0x85]",
+        "    call store_a",          # [6] = 0x6B
+        "    ld c, 0x86",
+        "    ld a, 0x7E",
+        "    ld [c], a",
+        "    xor a",
+        "    ld a, [c]",
+        "    call store_a",          # [7] = 0x7E
+        "    ld bc, 0xC210",
+        "    ld a, 0x5A",
+        "    ld [bc], a",
+        "    xor a",
+        "    ld a, [bc]",
+        "    call store_a",          # [8] = 0x5A
+
+        # 9..10: ld sp, hl and ld [a16], sp
+        "    ld hl, 0xD234",
+        "    ld sp, hl",
+        "    ld [0xC220], sp",
+        "    ld sp, 0xDFF0",
+        "    ld a, [0xC220]",
+        "    call store_a",          # [9] = 0x34
+        "    ld a, [0xC221]",
+        "    call store_a",          # [10] = 0xD2
+
+        # 11..14: POP AF low-nibble masking
+        "    ld bc, 0xABFF",
+        "    push bc",
+        "    pop af",
+        "    call store_af",         # [11]=0xAB, [12]=0xF0
+        "    ld bc, 0x120F",
+        "    push bc",
+        "    pop af",
+        "    call store_af",         # [13]=0x12, [14]=0x00
+
+        # 15..22: ADD
+        "    ld a, 0x0F",
+        "    add a, 0x01",
+        "    call store_af",         # [15]=0x10, [16]=0x20 (H)
+        "    ld a, 0xFF",
+        "    add a, 0x01",
+        "    call store_af",         # [17]=0x00, [18]=0xB0 (Z,H,C)
+        "    ld a, 0x80",
+        "    ld b, 0x80",
+        "    add a, b",
+        "    call store_af",         # [19]=0x00, [20]=0x90 (Z,C)
+        "    ld a, 0x10",
+        "    add a, 0x20",
+        "    call store_af",         # [21]=0x30, [22]=0x00
+
+        # 23..28: ADC
+        "    scf",
+        "    ld a, 0x0F",
+        "    adc a, 0x00",
+        "    call store_af",         # [23]=0x10, [24]=0x20 (H)
+        "    scf",
+        "    ld a, 0xFE",
+        "    adc a, 0x01",
+        "    call store_af",         # [25]=0x00, [26]=0xB0 (Z,H,C)
+        "    scf",
+        "    ld a, 0xFF",
+        "    ld c, 0xFF",
+        "    adc a, c",
+        "    call store_af",         # [27]=0xFF, [28]=0x30 (H,C)
+
+        # 29..36: SUB
+        "    ld a, 0x10",
+        "    sub 0x01",
+        "    call store_af",         # [29]=0x0F, [30]=0x60 (N,H)
+        "    ld a, 0x00",
+        "    sub 0x01",
+        "    call store_af",         # [31]=0xFF, [32]=0x70 (N,H,C)
+        "    ld a, 0x42",
+        "    sub 0x42",
+        "    call store_af",         # [33]=0x00, [34]=0xC0 (Z,N)
+        "    ld a, 0x25",
+        "    sub 0x13",
+        "    call store_af",         # [35]=0x12, [36]=0x40 (N)
+
+        # 37..44: SBC
+        "    scf",
+        "    ld a, 0x10",
+        "    sbc a, 0x00",
+        "    call store_af",         # [37]=0x0F, [38]=0x60 (N,H)
+        "    scf",
+        "    ld a, 0x00",
+        "    sbc a, 0x00",
+        "    call store_af",         # [39]=0xFF, [40]=0x70 (N,H,C)
+        "    scf",
+        "    ld a, 0x05",
+        "    sbc a, 0x04",
+        "    call store_af",         # [41]=0x00, [42]=0xC0 (Z,N)
+        "    scf",
+        "    ld a, 0x00",
+        "    sbc a, 0xFF",
+        "    call store_af",         # [43]=0x00, [44]=0xF0 (Z,N,H,C)
+
+        # 45..56: AND / OR / XOR / CP
+        "    ld a, 0xF0",
+        "    and 0x0F",
+        "    call store_af",         # [45]=0x00, [46]=0xA0 (Z,H)
+        "    ld a, 0xAA",
+        "    and 0x0F",
+        "    call store_af",         # [47]=0x0A, [48]=0x20 (H)
+        "    xor a",
+        "    or 0x00",
+        "    call store_af",         # [49]=0x00, [50]=0x80 (Z)
+        "    ld a, 0xA0",
+        "    or 0x05",
+        "    call store_af",         # [51]=0xA5, [52]=0x00
+        "    ld a, 0x55",
+        "    xor 0xAA",
+        "    call store_af",         # [53]=0xFF, [54]=0x00
+        "    ld a, 0x10",
+        "    cp 0x11",
+        "    call store_af",         # [55]=0x10, [56]=0x70 (N,H,C)
+
+        # 57..68: INC / DEC preserving C (reg and [hl])
+        "    scf",
+        "    ld b, 0x0F",
+        "    inc b",
+        "    ld a, b",
+        "    call store_af",         # [57]=0x10, [58]=0x30 (H,C)
+        "    scf",
+        "    ld b, 0xFF",
+        "    inc b",
+        "    ld a, b",
+        "    call store_af",         # [59]=0x00, [60]=0xB0 (Z,H,C)
+        "    and a",
+        "    ld b, 0xFF",
+        "    inc b",
+        "    ld a, b",
+        "    call store_af",         # [61]=0x00, [62]=0xA0 (Z,H,C=0)
+        "    scf",
+        "    ld c, 0x10",
+        "    dec c",
+        "    ld a, c",
+        "    call store_af",         # [63]=0x0F, [64]=0x70 (N,H,C)
+        "    or a",
+        "    ld c, 0x01",
+        "    dec c",
+        "    ld a, c",
+        "    call store_af",         # [65]=0x00, [66]=0xC0 (Z,N,C=0)
+        "    ld hl, 0xC230",
+        "    ld [hl], 0x00",
+        "    scf",
+        "    dec [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [67]=0xFF, [68]=0x70 (N,H,C)
+
+        # 69..77: ADD HL, rr preserving Z
+        "    xor a",                 # Z=1
+        "    ld hl, 0x0FFF",
+        "    ld bc, 0x0001",
+        "    add hl, bc",
+        "    call store_hlf",        # [69]=0x10, [70]=0x00, [71]=0xA0 (Z=1,H=1)
+        "    ld a, 1",
+        "    or a",                  # Z=0
+        "    ld hl, 0xF000",
+        "    ld bc, 0x1000",
+        "    add hl, bc",
+        "    call store_hlf",        # [72]=0x00, [73]=0x00, [74]=0x10 (Z=0,C=1)
+        "    xor a",                 # Z=1
+        "    ld hl, 0x8800",
+        "    add hl, hl",
+        "    call store_hlf",        # [75]=0x10, [76]=0x00, [77]=0xB0 (Z=1,H=1,C=1)
+
+        # 78..95: ADD SP, e8 & LD HL, SP+e8 (H & C on low byte, Z=0, N=0)
+        # Note: cannot call subroutines while SP is modified, so save SP/HL/F manually!
+        "    xor a",                 # Z=1 (must be cleared!)
+        "    ld sp, 0xD00F",
+        "    add sp, 1",             # SP=0xD010, F=0x20 (H=1,C=0)
+        "    ld [0xC240], sp",
+        "    ld sp, 0xDFF0",
+        "    push af",
+        "    pop bc",                # C = F
+        "    ld a, [0xC241]",
+        "    call store_a",          # [78]=0xD0
+        "    ld a, [0xC240]",
+        "    call store_a",          # [79]=0x10
+        "    ld a, c",
+        "    call store_a",          # [80]=0x20
+
+        "    xor a",
+        "    ld sp, 0xD0FF",
+        "    add sp, 1",             # SP=0xD100, F=0x30 (H=1,C=1)
+        "    ld [0xC240], sp",
+        "    ld sp, 0xDFF0",
+        "    push af",
+        "    pop bc",
+        "    ld a, [0xC241]",
+        "    call store_a",          # [81]=0xD1
+        "    ld a, [0xC240]",
+        "    call store_a",          # [82]=0x00
+        "    ld a, c",
+        "    call store_a",          # [83]=0x30
+
+        "    xor a",
+        "    ld sp, 0xD000",
+        "    add sp, -1",            # SP=0xCFFF, 0x00+0xFF -> H=0,C=0 -> F=0x00
+        "    ld [0xC240], sp",
+        "    ld sp, 0xDFF0",
+        "    push af",
+        "    pop bc",
+        "    ld a, [0xC241]",
+        "    call store_a",          # [84]=0xCF
+        "    ld a, [0xC240]",
+        "    call store_a",          # [85]=0xFF
+        "    ld a, c",
+        "    call store_a",          # [86]=0x00
+
+        "    xor a",
+        "    ld sp, 0xD001",
+        "    add sp, -1",            # SP=0xD000, 0x01+0xFF -> H=1,C=1 -> F=0x30
+        "    ld [0xC240], sp",
+        "    ld sp, 0xDFF0",
+        "    push af",
+        "    pop bc",
+        "    ld a, [0xC241]",
+        "    call store_a",          # [87]=0xD0
+        "    ld a, [0xC240]",
+        "    call store_a",          # [88]=0x00
+        "    ld a, c",
+        "    call store_a",          # [89]=0x30
+
+        "    xor a",
+        "    ld sp, 0xD008",
+        "    ld hl, sp-8",           # HL=0xD000, 0x08+0xF8 -> H=1,C=1 -> F=0x30
+        "    ld sp, 0xDFF0",
+        "    call store_hlf",        # [90]=0xD0, [91]=0x00, [92]=0x30
+
+        "    xor a",
+        "    ld sp, 0xD0F0",
+        "    ld hl, sp+0x10",        # HL=0xD100, 0xF0+0x10 -> H=0,C=1 -> F=0x10
+        "    ld sp, 0xDFF0",
+        "    call store_hlf",        # [93]=0xD1, [94]=0x00, [95]=0x10
+
+        # 96..107: RLCA / RRCA / RLA / RRA (always clear Z!)
+        "    xor a",                 # A=0, Z=1
+        "    rlca",
+        "    call store_af",         # [96]=0x00, [97]=0x00 (Z=0!)
+        "    ld a, 0x81",
+        "    rlca",
+        "    call store_af",         # [98]=0x03, [99]=0x10 (C=1,Z=0)
+        "    xor a",
+        "    rrca",
+        "    call store_af",         # [100]=0x00, [101]=0x00 (Z=0!)
+        "    ld a, 0x81",
+        "    rrca",
+        "    call store_af",         # [102]=0xC0, [103]=0x10 (C=1,Z=0)
+        "    ld a, 0x80",
+        "    and a",                 # C=0
+        "    rla",
+        "    call store_af",         # [104]=0x00, [105]=0x10 (Z=0 even when A=0!)
+        "    ld a, 0x01",
+        "    and a",                 # C=0
+        "    rra",
+        "    call store_af",         # [106]=0x00, [107]=0x10 (Z=0 even when A=0!)
+
+        # 108..115: CPL / SCF / CCF
+        "    xor a",                 # Z=1, C=0
+        "    ld a, 0x5A",
+        "    cpl",
+        "    call store_af",         # [108]=0xA5, [109]=0xE0 (Z=1,N=1,H=1,C=0)
+        "    scf",
+        "    call store_af",         # [110]=0xA5, [111]=0x90 (Z=1,N=0,H=0,C=1)
+        "    ccf",
+        "    call store_af",         # [112]=0xA5, [113]=0x80 (Z=1,N=0,H=0,C=0)
+        "    ccf",
+        "    call store_af",         # [114]=0xA5, [115]=0x90 (Z=1,N=0,H=0,C=1)
+
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+
+        "store_a:",
+        "    ld [de], a",
+        "    inc de",
+        "    ret",
+
+        "store_af:",
+        "    push af",
+        "    pop bc",
+        "    ld a, b",
+        "    ld [de], a",
+        "    inc de",
+        "    ld a, c",
+        "    ld [de], a",
+        "    inc de",
+        "    push bc",
+        "    pop af",
+        "    ret",
+
+        "store_hlf:",
+        "    push af",
+        "    pop bc",
+        "    ld a, h",
+        "    ld [de], a",
+        "    inc de",
+        "    ld a, l",
+        "    ld [de], a",
+        "    inc de",
+        "    ld a, c",
+        "    ld [de], a",
+        "    inc de",
+        "    ret",
+    ], "\n")
+
+    alloc rom := asm.assemble_rom(src, {title: "ALU TEST", cgb: 0x00})
+    check_true("cpu_alu core ROM completed", run_until_done(rom, 500_000))
+
+    alloc expected := [
+        # LD variants
+        0xC2, 0x02, 0x34, 0x12, 0xFF, 0xC1,
+        0x6B, 0x7E, 0x5A, 0x34, 0xD2,
+        # POP AF masking
+        0xAB, 0xF0, 0x12, 0x00,
+        # ADD
+        0x10, 0x20, 0x00, 0xB0, 0x00, 0x90, 0x30, 0x00,
+        # ADC
+        0x10, 0x20, 0x00, 0xB0, 0xFF, 0x30,
+        # SUB
+        0x0F, 0x60, 0xFF, 0x70, 0x00, 0xC0, 0x12, 0x40,
+        # SBC
+        0x0F, 0x60, 0xFF, 0x70, 0x00, 0xC0, 0x00, 0xF0,
+        # AND / OR / XOR / CP
+        0x00, 0xA0, 0x0A, 0x20, 0x00, 0x80, 0xA5, 0x00, 0xFF, 0x00, 0x10, 0x70,
+        # INC / DEC preserving C
+        0x10, 0x30, 0x00, 0xB0, 0x00, 0xA0, 0x0F, 0x70, 0x00, 0xC0, 0xFF, 0x70,
+        # ADD HL, rr preserving Z
+        0x10, 0x00, 0xA0, 0x00, 0x00, 0x10, 0x10, 0x00, 0xB0,
+        # ADD SP, e8 & LD HL, SP+e8
+        0xD0, 0x10, 0x20,
+        0xD1, 0x00, 0x30,
+        0xCF, 0xFF, 0x00,
+        0xD0, 0x00, 0x30,
+        0xD0, 0x00, 0x30,
+        0xD1, 0x00, 0x10,
+        # RLCA / RRCA / RLA / RRA
+        0x00, 0x00, 0x03, 0x10, 0x00, 0x00, 0xC0, 0x10, 0x00, 0x10, 0x00, 0x10,
+        # CPL / SCF / CCF
+        0xA5, 0xE0, 0xA5, 0x90, 0xA5, 0x80, 0xA5, 0x90,
+    ]
+    for idx, want in expected {
+        check_hex(f"cpu_alu[{idx}]", gb.read_mem(0xC000 + idx), want)
+    }
+
+    # --- Part B: Exhaustive 4,096-case DAA verification (256 A x 16 F) ---
+    # Stores (A_out, F_out) pairs directly into VRAM 0x8000..0x9FFF (LCD off).
+    alloc daa_src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+        "    ld hl, 0x8000",
+        "    ld c, 0x00",            # F_in: 0x00, 0x10, ..., 0xF0
+        ".f_loop:",
+        "    ld b, 0x00",            # A_in: 0x00 .. 0xFF
+        ".a_loop:",
+        "    push bc",
+        "    pop af",
+        "    daa",
+        "    push af",
+        "    pop de",
+        "    ld a, d",
+        "    ld [hl+], a",
+        "    ld a, e",
+        "    ld [hl+], a",
+        "    inc b",
+        "    jr nz, .a_loop",
+        "    ld a, c",
+        "    add a, 0x10",
+        "    ld c, a",
+        "    jr nz, .f_loop",
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+    ], "\n")
+
+    alloc daa_rom := asm.assemble_rom(daa_src, {title: "DAA 4096", cgb: 0x00})
+    check_true("cpu_alu DAA 4096 ROM completed", run_until_done(daa_rom, 1_500_000))
+
+    alloc daa_bad := 0
+    alloc fi := 0
+    loop fi < 16 {
+        alloc f_in := fi << 4
+        alloc ai := 0
+        loop ai < 256 {
+            alloc off := ((fi << 8) | ai) << 1
+            alloc got_a := gb.read_mem(0x8000 + off)
+            alloc got_f := gb.read_mem(0x8000 + off + 1)
+            alloc ref_af := ref_daa(ai, f_in)
+            alloc want_a := (ref_af >> 8) & 0xFF
+            alloc want_f := ref_af & 0xFF
+            if got_a != want_a or got_f != want_f {
+                if daa_bad < 5 {
+                    append(fail_msgs, f"FAIL DAA(A=0x{hex(ai)}, F=0x{hex(f_in)}): got=(0x{hex(got_a)},0x{hex(got_f)}) want=(0x{hex(want_a)},0x{hex(want_f)})")
+                }
+                daa_bad += 1
+            }
+            ai += 1
+        }
+        fi += 1
+    }
+    check_eq("exhaustive 4096-case DAA mismatches", daa_bad, 0)
+    return none
+}
+
+# === 2. CPU CB-Prefixed Instructions =========================================
+
+proc test_cpu_cb() {
+    alloc src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+        "    ld de, 0xC000",
+
+        # RLC reg & [hl]
+        "    ld b, 0x85",
+        "    rlc b",
+        "    ld a, b",
+        "    call store_af",         # [0]=0x0B, [1]=0x10
+        "    ld b, 0x00",
+        "    rlc b",
+        "    ld a, b",
+        "    call store_af",         # [2]=0x00, [3]=0x80
+        "    ld hl, 0xC200",
+        "    ld [hl], 0x85",
+        "    rlc [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [4]=0x0B, [5]=0x10
+
+        # RRC reg & [hl]
+        "    ld c, 0x81",
+        "    rrc c",
+        "    ld a, c",
+        "    call store_af",         # [6]=0xC0, [7]=0x10
+        "    ld c, 0x00",
+        "    rrc c",
+        "    ld a, c",
+        "    call store_af",         # [8]=0x00, [9]=0x80
+        "    ld [hl], 0x01",
+        "    rrc [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [10]=0x80, [11]=0x10
+
+        # RL reg & [hl] (sets Z unlike RLA!)
+        "    scf",
+        "    ld b, 0x80",
+        "    rl b",
+        "    ld a, b",
+        "    call store_af",         # [12]=0x01, [13]=0x10
+        "    and a",
+        "    ld b, 0x80",
+        "    rl b",
+        "    ld a, b",
+        "    call store_af",         # [14]=0x00, [15]=0x90 (Z,C)
+        "    scf",
+        "    ld [hl], 0x40",
+        "    rl [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [16]=0x81, [17]=0x00
+
+        # RR reg & [hl]
+        "    scf",
+        "    ld c, 0x01",
+        "    rr c",
+        "    ld a, c",
+        "    call store_af",         # [18]=0x80, [19]=0x10
+        "    and a",
+        "    ld c, 0x01",
+        "    rr c",
+        "    ld a, c",
+        "    call store_af",         # [20]=0x00, [21]=0x90 (Z,C)
+        "    scf",
+        "    ld [hl], 0x00",
+        "    rr [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [22]=0x80, [23]=0x00
+
+        # SLA reg & [hl]
+        "    ld b, 0x81",
+        "    sla b",
+        "    ld a, b",
+        "    call store_af",         # [24]=0x02, [25]=0x10
+        "    ld b, 0x80",
+        "    sla b",
+        "    ld a, b",
+        "    call store_af",         # [26]=0x00, [27]=0x90
+        "    ld [hl], 0x40",
+        "    sla [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [28]=0x80, [29]=0x00
+
+        # SRA reg & [hl] (preserves bit 7!)
+        "    ld c, 0x81",
+        "    sra c",
+        "    ld a, c",
+        "    call store_af",         # [30]=0xC0, [31]=0x10
+        "    ld c, 0x01",
+        "    sra c",
+        "    ld a, c",
+        "    call store_af",         # [32]=0x00, [33]=0x90
+        "    ld [hl], 0x80",
+        "    sra [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [34]=0xC0, [35]=0x00
+
+        # SWAP reg & [hl] (always clears C)
+        "    scf",
+        "    ld a, 0xA3",
+        "    swap a",
+        "    call store_af",         # [36]=0x3A, [37]=0x00
+        "    scf",
+        "    ld [hl], 0x00",
+        "    swap [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [38]=0x00, [39]=0x80
+
+        # SRL reg & [hl] (shifts 0 into bit 7)
+        "    ld a, 0x81",
+        "    srl a",
+        "    call store_af",         # [40]=0x40, [41]=0x10
+        "    ld [hl], 0x01",
+        "    srl [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [42]=0x00, [43]=0x90
+
+        # BIT b, r and BIT b, [hl] (sets H=1, N=0, preserves C!)
+        "    ld b, 0x81",
+        "    scf",
+        "    bit 0, b",
+        "    call store_f",          # [44]=0x30 (Z=0,N=0,H=1,C=1)
+        "    bit 1, b",
+        "    call store_f",          # [45]=0xB0 (Z=1,N=0,H=1,C=1)
+        "    and a",                 # C=0
+        "    bit 7, b",
+        "    call store_f",          # [46]=0x20 (Z=0,N=0,H=1,C=0)
+        "    ld [hl], 0x10",
+        "    scf",
+        "    bit 4, [hl]",
+        "    call store_f",          # [47]=0x30 (Z=0,H=1,C=1)
+        "    bit 5, [hl]",
+        "    call store_f",          # [48]=0xB0 (Z=1,H=1,C=1)
+
+        # SET & RES on reg & [hl] (flags untouched!)
+        "    ld bc, 0x00F0",         # F = 0xF0
+        "    push bc",
+        "    pop af",
+        "    ld b, 0x00",
+        "    set 0, b",
+        "    set 7, b",
+        "    ld a, b",
+        "    call store_af",         # [49]=0x81, [50]=0xF0
+        "    res 0, b",
+        "    ld a, b",
+        "    call store_af",         # [51]=0x80, [52]=0xF0
+        "    ld [hl], 0xFF",
+        "    res 3, [hl]",
+        "    res 6, [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [53]=0xB7, [54]=0xF0
+        "    set 3, [hl]",
+        "    ld a, [hl]",
+        "    call store_af",         # [55]=0xBF, [56]=0xF0
+
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+
+        "store_af:",
+        "    push af",
+        "    pop bc",
+        "    ld a, b",
+        "    ld [de], a",
+        "    inc de",
+        "    ld a, c",
+        "    ld [de], a",
+        "    inc de",
+        "    push bc",
+        "    pop af",
+        "    ret",
+
+        "store_f:",
+        "    push bc",
+        "    push af",
+        "    pop bc",
+        "    ld a, c",
+        "    ld [de], a",
+        "    inc de",
+        "    push bc",
+        "    pop af",
+        "    pop bc",
+        "    ret",
+    ], "\n")
+
+    alloc rom := asm.assemble_rom(src, {title: "CB TEST", cgb: 0x00})
+    check_true("cpu_cb ROM completed", run_until_done(rom, 500_000))
+
+    alloc expected := [
+        # RLC
+        0x0B, 0x10, 0x00, 0x80, 0x0B, 0x10,
+        # RRC
+        0xC0, 0x10, 0x00, 0x80, 0x80, 0x10,
+        # RL
+        0x01, 0x10, 0x00, 0x90, 0x81, 0x00,
+        # RR
+        0x80, 0x10, 0x00, 0x90, 0x80, 0x00,
+        # SLA
+        0x02, 0x10, 0x00, 0x90, 0x80, 0x00,
+        # SRA
+        0xC0, 0x10, 0x00, 0x90, 0xC0, 0x00,
+        # SWAP
+        0x3A, 0x00, 0x00, 0x80,
+        # SRL
+        0x40, 0x10, 0x00, 0x90,
+        # BIT
+        0x30, 0xB0, 0x20, 0x30, 0xB0,
+        # SET / RES
+        0x81, 0xF0, 0x80, 0xF0, 0xB7, 0xF0, 0xBF, 0xF0,
+    ]
+    for idx, want in expected {
+        check_hex(f"cpu_cb[{idx}]", gb.read_mem(0xC000 + idx), want)
+    }
+    return none
+}
+
+# === 3. CPU Control Flow, EI Delay, HALT Wakeup, HALT Bug, IRQ Priority ======
+
+proc test_cpu_ctrl() {
+    alloc src := list_join([
+        # RST vectors 0x00..0x38: each sets a distinct bit in B and returns
+        "org 0x0000",
+        "    set 0, b",
+        "    ret",
+        "org 0x0008",
+        "    set 1, b",
+        "    ret",
+        "org 0x0010",
+        "    set 2, b",
+        "    ret",
+        "org 0x0018",
+        "    set 3, b",
+        "    ret",
+        "org 0x0020",
+        "    set 4, b",
+        "    ret",
+        "org 0x0028",
+        "    set 5, b",
+        "    ret",
+        "org 0x0030",
+        "    set 6, b",
+        "    ret",
+        "org 0x0038",
+        "    set 7, b",
+        "    ret",
+
+        # Interrupt vectors 0x40..0x60
+        "org 0x0040",
+        "    jp isr_vblank",
+        "org 0x0048",
+        "    jp isr_stat",
+        "org 0x0050",
+        "    jp isr_timer",
+        "org 0x0058",
+        "    jp isr_serial",
+        "org 0x0060",
+        "    jp isr_joypad",
+
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",          # LCD off (no spurious VBlank/STAT)
+        "    ld sp, 0xDFF0",
+
+        # --- Test A: JR / JP / CALL / RET / RST / PUSH / POP ---
+        "    ld b, 0",
+        "    rst 0x00",
+        "    rst 0x08",
+        "    rst 0x10",
+        "    rst 0x18",
+        "    rst 0x20",
+        "    rst 0x28",
+        "    rst 0x30",
+        "    rst 0x38",
+        "    ld a, b",
+        "    ld [0xC000], a",        # expect 0xFF (all 8 RST vectors ran)
+
+        # Conditional branches: JR/JP/CALL/RET
+        "    ld c, 0",
+        "    xor a",                 # Z=1, C=0
+        "    jr nz, .bad_jr1",
+        "    set 0, c",
+        "    jr z, .ok_jr1",
+        ".bad_jr1:",
+        "    ld c, 0xFF",
+        ".ok_jr1:",
+        "    scf",                   # Z=1, C=1
+        "    jp nc, .bad_jp1",
+        "    set 1, c",
+        "    jp c, .ok_jp1",
+        ".bad_jp1:",
+        "    ld c, 0xFF",
+        ".ok_jp1:",
+        "    ld hl, .via_jphl",
+        "    jp hl",
+        "    ld c, 0xFF",
+        ".via_jphl:",
+        "    set 2, c",
+        "    call z, sub_ret_c",     # Z=1, C=1 -> call taken, returns via ret c
+        "    call nz, sub_bad",      # Z=1 -> NOT taken
+        "    ld a, c",
+        "    ld [0xC001], a",        # expect 0x0F (bits 0..3 set)
+
+        # PUSH / POP round-trip across BC, DE, HL
+        "    ld bc, 0x1234",
+        "    ld de, 0x5678",
+        "    ld hl, 0x9ABC",
+        "    push bc",
+        "    push de",
+        "    push hl",
+        "    pop bc",                # BC = 0x9ABC
+        "    pop hl",                # HL = 0x5678
+        "    pop de",                # DE = 0x1234
+        "    ld a, b",
+        "    ld [0xC002], a",        # 0x9A
+        "    ld a, c",
+        "    ld [0xC003], a",        # 0xBC
+        "    ld a, h",
+        "    ld [0xC004], a",        # 0x56
+        "    ld a, e",
+        "    ld [0xC005], a",        # 0x34
+
+        # --- Test B: EI 1-instruction delay + RETI re-enabling IME ---
+        # Mode 0 for timer ISR: record A into [0xC010], inc [0xC011]
+        "    xor a",
+        "    ld [0xC020], a",        # timer_mode = 0
+        "    ld [0xC010], a",
+        "    ld [0xC011], a",
+        "    ld a, 0x04",
+        "    ldh [0xFF], a",         # IE = Timer
+        "    ldh [0x0F], a",         # IF = Timer pending NOW!
+        "    ld a, 0x11",
+        "    ei",
+        "    ld a, 0x22",            # MUST execute BEFORE timer ISR!
+        "    nop",                   # Timer ISR fires BEFORE this nop!
+        # RETI just re-enabled IME -> trigger Timer IRQ again to prove RETI set IME=1
+        "    ld a, 0x33",
+        "    ld b, 0x04",
+        "    ld a, b",
+        "    ldh [0x0F], a",         # IF = Timer pending again!
+        "    nop",                   # Timer ISR fires a 2nd time!
+        "    di",
+
+        # --- Test C: HALT wakeup with IME=1 ---
+        "    ld a, 1",
+        "    ld [0xC020], a",        # timer_mode = 1 (sets [0xC012]=0x55)
+        "    xor a",
+        "    ld [0xC012], a",
+        "    ld [0xC013], a",
+        "    ldh [0x07], a",         # stop timer
+        "    ldh [0x0F], a",         # clear IF
+        "    ld a, 0xF8",
+        "    ldh [0x05], a",         # TIMA = 0xF8
+        "    xor a",
+        "    ldh [0x06], a",         # TMA = 0
+        "    ld a, 0x04",
+        "    ldh [0xFF], a",         # IE = Timer
+        "    ld a, 0x05",
+        "    ldh [0x07], a",         # TAC = 262144 Hz (overflows quickly)
+        "    ei",
+        "    halt",
+        "    nop",
+        "    di",
+        "    xor a",
+        "    ldh [0x07], a",         # stop timer
+        "    ld a, [0xC012]",
+        "    ld [0xC019], a",        # preserve Test C ISR marker (expect 0x55)
+        "    ld a, 0x66",
+        "    ld [0xC013], a",        # resumed after HALT+ISR
+
+        # --- Test D: HALT wakeup with IME=0 (wakes without calling ISR) ---
+        "    ld a, 1",
+        "    ld [0xC020], a",
+        "    xor a",
+        "    ld [0xC012], a",        # clear ISR marker (must stay 0!)
+        "    ldh [0x0F], a",         # IF = 0 (so HALT sleeps cleanly)
+        "    ld a, 0xF8",
+        "    ldh [0x05], a",
+        "    ld a, 0x04",
+        "    ldh [0xFF], a",         # IE = Timer
+        "    ld a, 0x05",
+        "    ldh [0x07], a",         # start timer
+        "    halt",                  # IME=0, IE&IF==0 -> sleeps until TIMA overflow!
+        "    nop",
+        "    ldh a, [0x0F]",
+        "    and 0x1F",
+        "    ld [0xC014], a",        # IF bit 2 must still be set (0x04)!
+        "    ld a, [0xC012]",
+        "    ld [0xC015], a",        # ISR did NOT run -> must be 0x00!
+        "    xor a",
+        "    ldh [0x07], a",
+
+        # --- Test E: HALT bug (IME=0, pending IE&IF != 0 -> next byte fetched twice!) ---
+        # Case E1: 1-byte instruction (inc b) executes TWICE!
+        "    di",
+        "    ld a, 0x04",
+        "    ldh [0xFF], a",         # IE = Timer
+        "    ldh [0x0F], a",         # IF = Timer (pending!)
+        "    ld b, 0",
+        "    halt",                  # triggers HALT bug!
+        "    inc b",                 # 0x04 fetched TWICE -> B becomes 2!
+        "    ld a, b",
+        "    ld [0xC016], a",        # expect 2
+
+        # Case E2: 2-byte instruction (ld c, 0x3C = bytes 0x0E, 0x3C)
+        # First fetch: opcode 0x0E (PC stays at 0x0E); operand fetch: 0x0E (C=0x0E, PC->0x3C);
+        # Next instruction: executes 0x3C (inc a)!
+        "    ld a, 0x40",
+        "    ld c, 0x00",
+        "    halt",                  # triggers HALT bug again (IE&IF still 0x04)!
+        "    ld c, 0x3C",            # C becomes 0x0E, then 0x3C executes as `inc a` -> A=0x41!
+        "    ld [0xC017], a",        # expect 0x41
+        "    ld a, c",
+        "    ld [0xC018], a",        # expect 0x0E
+
+        # --- Test F: Interrupt priority order (VBlank > STAT > Timer > Serial > Joypad) ---
+        "    di",
+        "    ld a, 2",
+        "    ld [0xC020], a",        # timer_mode = 2 (log ID into [hl+])
+        "    ld hl, 0xC030",
+        "    ld a, 0x1F",
+        "    ldh [0xFF], a",         # IE = all 5 interrupts
+        "    ldh [0x0F], a",         # IF = all 5 interrupts pending at once!
+        "    ei",
+        "    nop",
+        "    nop",
+        "    nop",
+        "    nop",
+        "    nop",
+        "    nop",
+        "    di",
+        "    ldh a, [0x0F]",
+        "    and 0x1F",
+        "    ld [0xC035], a",        # all 5 IF bits must now be cleared (0x00)
+
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+
+        "sub_ret_c:",
+        "    set 3, c",
+        "    ret c",
+        "    ld c, 0xFF",
+        "    ret",
+
+        "sub_bad:",
+        "    ld c, 0xFF",
+        "    ret",
+
+        "isr_vblank:",
+        "    ld a, 1",
+        "    ld [hl+], a",
+        "    reti",
+
+        "isr_stat:",
+        "    ld a, 2",
+        "    ld [hl+], a",
+        "    reti",
+
+        "isr_timer:",
+        "    push af",
+        "    ld a, [0xC020]",
+        "    or a",
+        "    jr z, .t_mode0",
+        "    cp 1",
+        "    jr z, .t_mode1",
+        "    pop af",
+        "    ld a, 3",
+        "    ld [hl+], a",
+        "    reti",
+        ".t_mode0:",
+        "    pop af",
+        "    push hl",
+        "    ld hl, 0xC011",
+        "    inc [hl]",
+        "    ld l, 0x10",
+        "    ld h, 0xC0",
+        "    ; record A on first entry only",
+        "    push af",
+        "    ld a, [0xC011]",
+        "    cp 1",
+        "    jr nz, .skip_save_a",
+        "    pop af",
+        "    ld [0xC010], a",
+        "    pop hl",
+        "    reti",
+        ".skip_save_a:",
+        "    pop af",
+        "    pop hl",
+        "    reti",
+        ".t_mode1:",
+        "    pop af",
+        "    push af",
+        "    ld a, 0x55",
+        "    ld [0xC012], a",
+        "    pop af",
+        "    reti",
+
+        "isr_serial:",
+        "    ld a, 4",
+        "    ld [hl+], a",
+        "    reti",
+
+        "isr_joypad:",
+        "    ld a, 5",
+        "    ld [hl+], a",
+        "    reti",
+    ], "\n")
+
+    alloc rom := asm.assemble_rom(src, {title: "CTRL TEST", cgb: 0x00})
+    check_true("cpu_ctrl ROM completed", run_until_done(rom, 500_000))
+
+    # RST / JR / JP / CALL / RET / PUSH / POP
+    check_hex("all 8 RST vectors", gb.read_mem(0xC000), 0xFF)
+    check_hex("JR/JP/JP HL/CALL/RET cond", gb.read_mem(0xC001), 0x0F)
+    check_hex("PUSH/POP B", gb.read_mem(0xC002), 0x9A)
+    check_hex("PUSH/POP C", gb.read_mem(0xC003), 0xBC)
+    check_hex("PUSH/POP H", gb.read_mem(0xC004), 0x56)
+    check_hex("PUSH/POP E", gb.read_mem(0xC005), 0x34)
+
+    # EI 1-instruction delay + RETI
+    check_hex("EI 1-instruction delay (A=0x22 in ISR)", gb.read_mem(0xC010), 0x22)
+    check_eq("RETI re-enabled IME (2 timer IRQs)", gb.read_mem(0xC011), 2)
+
+    # HALT wakeup IME=1
+    check_hex("HALT IME=1 ISR ran", gb.read_mem(0xC019), 0x55)
+    check_hex("HALT IME=1 resumed after halt", gb.read_mem(0xC013), 0x66)
+
+    # HALT wakeup IME=0
+    check_hex("HALT IME=0 woke with IF=0x04", gb.read_mem(0xC014), 0x04)
+    check_hex("HALT IME=0 did not invoke ISR", gb.read_mem(0xC015), 0x00)
+
+    # HALT bug
+    check_eq("HALT bug double-fetched 1-byte inc b", gb.read_mem(0xC016), 2)
+    check_hex("HALT bug 2-byte ld c,0x3C executed 0x3C (inc a)", gb.read_mem(0xC017), 0x41)
+    check_hex("HALT bug 2-byte ld c,0x3C loaded opcode 0x0E into C", gb.read_mem(0xC018), 0x0E)
+
+    # Interrupt priority order
+    check_eq("IRQ priority 1 = VBlank", gb.read_mem(0xC030), 1)
+    check_eq("IRQ priority 2 = STAT", gb.read_mem(0xC031), 2)
+    check_eq("IRQ priority 3 = Timer", gb.read_mem(0xC032), 3)
+    check_eq("IRQ priority 4 = Serial", gb.read_mem(0xC033), 4)
+    check_eq("IRQ priority 5 = Joypad", gb.read_mem(0xC034), 5)
+    check_hex("IRQ priority IF cleared", gb.read_mem(0xC035), 0x00)
+    return none
+}
+
+# === 4. Timer (DIV, All 4 TAC Rates, TIMA->TMA Reload, Timer IRQ) ============
+
+proc test_timer() {
+    alloc src := list_join([
+        "org 0x0050",
+        "    jp timer_isr",
+
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+
+        # --- Test A: DIV reset to 0 on write & increment over known cycles ---
+        "    ld a, 0x77",
+        "    ldh [0x04], a",         # write to DIV resets sys_div to 0
+        "    ldh a, [0x04]",         # immediately read -> 0
+        "    ld [0xC000], a",
+        "    ld b, 128",             # 128 * 16 = 2048 T-cycles -> DIV += 8
+        ".div_wait:",
+        "    dec b",
+        "    jr nz, .div_wait",
+        "    ldh a, [0x04]",
+        "    ld [0xC001], a",        # expect 8
+        "    ld a, 0x42",
+        "    ldh [0x04], a",         # reset DIV again
+        "    ldh a, [0x04]",
+        "    ld [0xC002], a",        # expect 0
+
+        # --- Test B: All 4 TAC clock rates (exact 2 : 8 : 32 : 128 ticks) ---
+        "    ld a, 0x04",            # 4096 Hz (1024 T/tick)
+        "    call measure_tac",
+        "    ld [0xC003], a",        # expect 2
+
+        "    ld a, 0x07",            # 16384 Hz (256 T/tick)
+        "    call measure_tac",
+        "    ld [0xC004], a",        # expect 8
+
+        "    ld a, 0x06",            # 65536 Hz (64 T/tick)
+        "    call measure_tac",
+        "    ld [0xC005], a",        # expect 32
+
+        "    ld a, 0x05",            # 262144 Hz (16 T/tick)
+        "    call measure_tac",
+        "    ld [0xC006], a",        # expect 128
+
+        # Disabled TAC (0x00): TIMA stays 0 while DIV advances
+        "    ld a, 0x00",
+        "    call measure_tac",
+        "    ld [0xC007], a",        # expect 0
+
+        # --- Test C: TIMA overflow -> TMA reload + Timer IRQ exact count ---
+        "    xor a",
+        "    ldh [0x07], a",
+        "    ldh [0x04], a",
+        "    ldh [0x0F], a",
+        "    ld [0xC010], a",        # irq count = 0
+        "    ld [0xC011], a",        # captured TIMA
+        "    ld a, 0xFA",
+        "    ldh [0x06], a",         # TMA = 0xFA (6 ticks per overflow)
+        "    ldh [0x05], a",         # TIMA = 0xFA
+        "    ld a, 0x04",
+        "    ldh [0xFF], a",         # IE = Timer
+        "    ld a, 0x07",            # 16384 Hz (256 T/tick -> ISR reads exact TMA!)
+        "    ldh [0x07], a",
+        "    ei",
+        "    ld b, 5",
+        ".wait5:",
+        "    halt",
+        "    nop",
+        "    dec b",
+        "    jr nz, .wait5",
+        "    di",
+        "    xor a",
+        "    ldh [0x07], a",
+
+        # Second burst at 262144 Hz: 10 more IRQs (total 15)
+        "    ld a, 0xF0",
+        "    ldh [0x06], a",         # TMA = 0xF0
+        "    ldh [0x05], a",
+        "    xor a",
+        "    ldh [0x0F], a",
+        "    ld a, 0x05",            # 262144 Hz
+        "    ldh [0x07], a",
+        "    ei",
+        "    ld b, 10",
+        ".wait10:",
+        "    halt",
+        "    nop",
+        "    dec b",
+        "    jr nz, .wait10",
+        "    di",
+        "    xor a",
+        "    ldh [0x07], a",
+
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+
+        # Measure TIMA ticks over an aligned 2048-T-cycle window for TAC in A.
+        "measure_tac:",
+        "    ld c, a",
+        "    xor a",
+        "    ldh [0x07], a",         # stop timer
+        "    ldh [0x05], a",         # TIMA = 0
+        "    ldh [0x06], a",         # TMA = 0
+        "    ldh [0x04], a",         # sys_div = 12
+        "    nop",                   # sys_div = 16
+        "    ld b, 128",             # sys_div = 24
+        "    ld a, c",               # sys_div = 28
+        "    nop",                   # sys_div = 32
+        "    ldh [0x07], a",         # enable TAC at sys_div = 32 -> 44
+        ".mloop:",
+        "    dec b",                 # 4T
+        "    jr nz, .mloop",         # 12T (last 8T) -> +2044T -> sys_div = 2088
+        "    nop",                   # sys_div = 2092
+        "    ldh a, [0x05]",         # reads TIMA at sys_div = 2092
+        "    push af",
+        "    xor a",
+        "    ldh [0x07], a",
+        "    pop af",
+        "    ret",
+
+        "timer_isr:",
+        "    push af",
+        "    push hl",
+        "    ld hl, 0xC010",
+        "    inc [hl]",
+        "    ld a, [hl]",
+        "    cp 1",
+        "    jr nz, .skip_cap",
+        "    ldh a, [0x05]",
+        "    ld [0xC011], a",
+        ".skip_cap:",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+    ], "\n")
+
+    alloc rom := asm.assemble_rom(src, {title: "TIMER TEST", cgb: 0x00})
+    check_true("timer ROM completed", run_until_done(rom, 500_000))
+
+    check_eq("DIV zero right after reset", gb.read_mem(0xC000), 0)
+    check_eq("DIV incremented to 8 after 2048 T-cycles", gb.read_mem(0xC001), 8)
+    check_eq("DIV reset to 0 on second write", gb.read_mem(0xC002), 0)
+
+    check_eq("TAC 4096 Hz ticks (2)", gb.read_mem(0xC003), 2)
+    check_eq("TAC 16384 Hz ticks (8)", gb.read_mem(0xC004), 8)
+    check_eq("TAC 65536 Hz ticks (32)", gb.read_mem(0xC005), 32)
+    check_eq("TAC 262144 Hz ticks (128)", gb.read_mem(0xC006), 128)
+    check_eq("TAC disabled ticks (0)", gb.read_mem(0xC007), 0)
+
+    check_eq("Timer IRQ exact total count (5 + 10 = 15)", gb.read_mem(0xC010), 15)
+    check_hex("TIMA reloaded from TMA (0xFA)", gb.read_mem(0xC011), 0xFA)
+    return none
+}
+
+# === 5. Cartridge Mappers (MBC0, MBC1, MBC2, MBC3+RTC, MBC5) =================
+
+proc test_mappers() {
+    # --- MBC0 (ROM ONLY, 32 KB) ---
+    alloc mbc0_src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC000], a",        # 0x21
+        "    ld a, 0x02",
+        "    ld [0x2000], a",        # ignored on MBC0
+        "    ld a, [0x4000]",
+        "    ld [0xC001], a",        # still 0x21
+        "    ld a, [0xA000]",
+        "    ld [0xC002], a",        # 0xFF (no ERAM)
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+        "bank 1",
+        "    db 0x21",
+    ], "\n")
+    alloc mbc0_rom := asm.assemble_rom(mbc0_src, {
+        title: "MBC0 TEST", cgb: 0x00, cart_type: 0x00, rom_banks: 2, ram_code: 0x00,
+    })
+    alloc hdr0 := gb.parse_header(mbc0_rom)
+    check_eq("MBC0 header mbc_name", hdr0.mbc_name, "ROM ONLY")
+    check_true("MBC0 header_ok", hdr0.header_ok)
+    check_true("MBC0 global_ok", hdr0.global_ok)
+    check_true("MBC0 ROM completed", run_until_done(mbc0_rom, 200_000))
+    check_hex("MBC0 bank 1 read", gb.read_mem(0xC000), 0x21)
+    check_hex("MBC0 ignores bank write", gb.read_mem(0xC001), 0x21)
+    check_hex("MBC0 no ERAM reads 0xFF", gb.read_mem(0xC002), 0xFF)
+
+    # --- MBC1 (64 KB / 4 ROM banks + 32 KB / 4 RAM banks) ---
+    alloc mbc1_src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        # Default bank 1
+        "    ld a, [0x4000]",
+        "    ld [0xC000], a",        # 0xB1
+        # Switch to bank 2, bank 3, then bank 0 (0->1 quirk!)
+        "    ld a, 2",
+        "    ld [0x2000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC001], a",        # 0xB2
+        "    ld a, 3",
+        "    ld [0x2000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC002], a",        # 0xB3
+        "    xor a",
+        "    ld [0x2000], a",        # bank 0 -> mapped to bank 1!
+        "    ld a, [0x4000]",
+        "    ld [0xC003], a",        # 0xB1
+        # RAM disabled by default
+        "    ld a, [0xA000]",
+        "    ld [0xC004], a",        # 0xFF
+        "    ld a, 0x55",
+        "    ld [0xA000], a",        # ignored while disabled
+        # Enable RAM
+        "    ld a, 0x0A",
+        "    ld [0x0000], a",
+        "    ld a, [0xA000]",
+        "    ld [0xC005], a",        # 0x00 (prior write ignored)
+        # Mode 1: write distinct bytes into RAM banks 0..3
+        "    ld a, 1",
+        "    ld [0x6000], a",
+        "    ld b, 0",
+        ".wram_b:",
+        "    ld a, b",
+        "    ld [0x4000], a",
+        "    add a, 0x11",
+        "    ld [0xA000], a",
+        "    inc b",
+        "    ld a, b",
+        "    cp 4",
+        "    jr nz, .wram_b",
+        # Read back RAM banks 0..3 in Mode 1
+        "    ld hl, 0xC006",
+        "    ld b, 0",
+        ".rram_b:",
+        "    ld a, b",
+        "    ld [0x4000], a",
+        "    ld a, [0xA000]",
+        "    ld [hl+], a",           # [6..9] = 0x11, 0x12, 0x13, 0x14
+        "    inc b",
+        "    ld a, b",
+        "    cp 4",
+        "    jr nz, .rram_b",
+        # Switch to Mode 0 while rom_hi == 3 -> RAM must map to bank 0!
+        "    xor a",
+        "    ld [0x6000], a",
+        "    ld a, [0xA000]",
+        "    ld [0xC00A], a",        # 0x11 (bank 0)
+        # Disable RAM -> reads 0xFF
+        "    xor a",
+        "    ld [0x0000], a",
+        "    ld a, [0xA000]",
+        "    ld [0xC00B], a",        # 0xFF
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+        "bank 1",
+        "    db 0xB1",
+        "bank 2",
+        "    db 0xB2",
+        "bank 3",
+        "    db 0xB3",
+    ], "\n")
+    alloc mbc1_rom := asm.assemble_rom(mbc1_src, {
+        title: "MBC1 TEST", cgb: 0x00, cart_type: 0x03, rom_banks: 4, ram_code: 0x03,
+    })
+    check_true("MBC1 ROM completed", run_until_done(mbc1_rom, 200_000))
+    check_hex("MBC1 default bank 1", gb.read_mem(0xC000), 0xB1)
+    check_hex("MBC1 bank 2", gb.read_mem(0xC001), 0xB2)
+    check_hex("MBC1 bank 3", gb.read_mem(0xC002), 0xB3)
+    check_hex("MBC1 bank 0->1 quirk", gb.read_mem(0xC003), 0xB1)
+    check_hex("MBC1 RAM disabled reads 0xFF", gb.read_mem(0xC004), 0xFF)
+    check_hex("MBC1 write while disabled ignored", gb.read_mem(0xC005), 0x00)
+    check_hex("MBC1 Mode 1 RAM bank 0", gb.read_mem(0xC006), 0x11)
+    check_hex("MBC1 Mode 1 RAM bank 1", gb.read_mem(0xC007), 0x12)
+    check_hex("MBC1 Mode 1 RAM bank 2", gb.read_mem(0xC008), 0x13)
+    check_hex("MBC1 Mode 1 RAM bank 3", gb.read_mem(0xC009), 0x14)
+    check_hex("MBC1 Mode 0 locks RAM to bank 0", gb.read_mem(0xC00A), 0x11)
+    check_hex("MBC1 RAM re-disabled reads 0xFF", gb.read_mem(0xC00B), 0xFF)
+
+    # --- MBC2 (4-bit built-in RAM, upper nibble 0xF0, addr bit 8 select) ---
+    alloc mbc2_src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        # Addr bit 8 == 0 -> RAM enable; addr bit 8 == 1 -> ROM bank
+        "    ld a, 0x0A",
+        "    ld [0x0000], a",        # enable RAM (bit 8 = 0)
+        "    ld a, 0x02",
+        "    ld [0x0100], a",        # ROM bank 2 (bit 8 = 1)
+        "    ld a, [0x4000]",
+        "    ld [0xC000], a",        # 0xC2
+        "    xor a",
+        "    ld [0x0100], a",        # ROM bank 0 -> 1 quirk (bit 8 = 1)
+        "    ld a, [0x4000]",
+        "    ld [0xC001], a",        # 0xC1
+        # Write 4-bit values into built-in 512x4 RAM + verify 0xF0 upper nibble & echo
+        "    ld a, 0x3A",
+        "    ld [0xA000], a",
+        "    ld a, [0xA000]",
+        "    ld [0xC002], a",        # 0xFA
+        "    ld a, [0xA200]",        # 512-byte echo!
+        "    ld [0xC003], a",        # 0xFA
+        "    ld a, 0x75",
+        "    ld [0xA1FF], a",
+        "    ld a, [0xA1FF]",
+        "    ld [0xC004], a",        # 0xF5
+        # Write 0x03 to 0x0000 (bit 8 == 0) disables RAM without changing ROM bank
+        "    ld a, 0x03",
+        "    ld [0x0000], a",
+        "    ld a, [0xA000]",
+        "    ld [0xC005], a",        # 0xFF (RAM disabled)
+        "    ld a, [0x4000]",
+        "    ld [0xC006], a",        # still 0xC1!
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+        "bank 1",
+        "    db 0xC1",
+        "bank 2",
+        "    db 0xC2",
+        "bank 3",
+        "    db 0xC3",
+    ], "\n")
+    alloc mbc2_rom := asm.assemble_rom(mbc2_src, {
+        title: "MBC2 TEST", cgb: 0x00, cart_type: 0x06, rom_banks: 4, ram_code: 0x00,
+    })
+    check_true("MBC2 ROM completed", run_until_done(mbc2_rom, 200_000))
+    check_hex("MBC2 addr bit8=1 ROM bank 2", gb.read_mem(0xC000), 0xC2)
+    check_hex("MBC2 ROM bank 0->1 quirk", gb.read_mem(0xC001), 0xC1)
+    check_hex("MBC2 4-bit RAM upper nibble 0xF0", gb.read_mem(0xC002), 0xFA)
+    check_hex("MBC2 512-byte RAM echo", gb.read_mem(0xC003), 0xFA)
+    check_hex("MBC2 RAM end 0xA1FF", gb.read_mem(0xC004), 0xF5)
+    check_hex("MBC2 addr bit8=0 disables RAM", gb.read_mem(0xC005), 0xFF)
+    check_hex("MBC2 addr bit8=0 keeps ROM bank", gb.read_mem(0xC006), 0xC1)
+
+    # --- MBC3 + RTC + SRAM persistence ---
+    alloc mbc3_src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        # ROM banks 1, 2, 3, and 0->1 quirk
+        "    ld a, 2",
+        "    ld [0x2000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC000], a",        # 0xD2
+        "    xor a",
+        "    ld [0x2000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC001], a",        # 0xD1
+        # Enable RAM & RTC
+        "    ld a, 0x0A",
+        "    ld [0x0000], a",
+        # Write 4 RAM banks (0..3)
+        "    ld b, 0",
+        ".w3:",
+        "    ld a, b",
+        "    ld [0x4000], a",
+        "    add a, 0xC0",
+        "    ld [0xA000], a",
+        "    inc b",
+        "    ld a, b",
+        "    cp 4",
+        "    jr nz, .w3",
+        # Program RTC registers (halted via DH bit 6 for exact readback)
+        "    ld a, 0x0C",
+        "    ld [0x4000], a",
+        "    ld a, 0x41",            # halt=1, day_hi=1
+        "    ld [0xA000], a",
+        "    ld a, 0x08",
+        "    ld [0x4000], a",
+        "    ld a, 25",              # S = 25
+        "    ld [0xA000], a",
+        "    ld a, 0x09",
+        "    ld [0x4000], a",
+        "    ld a, 42",              # M = 42
+        "    ld [0xA000], a",
+        "    ld a, 0x0A",
+        "    ld [0x4000], a",
+        "    ld a, 13",              # H = 13
+        "    ld [0xA000], a",
+        "    ld a, 0x0B",
+        "    ld [0x4000], a",
+        "    ld a, 0x34",            # DL = 0x34
+        "    ld [0xA000], a",
+        # Latch RTC: 0x00 -> 0x01 to 0x6000
+        "    xor a",
+        "    ld [0x6000], a",
+        "    ld a, 1",
+        "    ld [0x6000], a",
+        # Read latched S, M, H, DL, DH
+        "    ld hl, 0xC002",
+        "    ld b, 0x08",
+        ".rrtc:",
+        "    ld a, b",
+        "    ld [0x4000], a",
+        "    ld a, [0xA000]",
+        "    ld [hl+], a",           # [2..6] = 25, 42, 13, 0x34, 0x41
+        "    inc b",
+        "    ld a, b",
+        "    cp 0x0D",
+        "    jr nz, .rrtc",
+        # Switch back to RAM bank 2 and read back
+        "    ld a, 2",
+        "    ld [0x4000], a",
+        "    ld a, [0xA000]",
+        "    ld [0xC007], a",        # 0xC2
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+        "bank 1",
+        "    db 0xD1",
+        "bank 2",
+        "    db 0xD2",
+        "bank 3",
+        "    db 0xD3",
+    ], "\n")
+    alloc mbc3_rom := asm.assemble_rom(mbc3_src, {
+        title: "MBC3 TEST", cgb: 0x00, cart_type: 0x10, rom_banks: 4, ram_code: 0x03,
+    })
+    alloc hdr3 := gb.parse_header(mbc3_rom)
+    check_true("MBC3 has_rtc", hdr3.has_rtc)
+    check_true("MBC3 has_battery", hdr3.has_battery)
+    check_true("MBC3 ROM completed", run_until_done(mbc3_rom, 200_000))
+    check_hex("MBC3 ROM bank 2", gb.read_mem(0xC000), 0xD2)
+    check_hex("MBC3 ROM bank 0->1 quirk", gb.read_mem(0xC001), 0xD1)
+    check_eq("MBC3 RTC S latched", gb.read_mem(0xC002), 25)
+    check_eq("MBC3 RTC M latched", gb.read_mem(0xC003), 42)
+    check_eq("MBC3 RTC H latched", gb.read_mem(0xC004), 13)
+    check_hex("MBC3 RTC DL latched", gb.read_mem(0xC005), 0x34)
+    check_hex("MBC3 RTC DH latched", gb.read_mem(0xC006), 0x41)
+    check_hex("MBC3 RAM bank 2 readback", gb.read_mem(0xC007), 0xC2)
+
+    # SRAM dirty & persistence round-trip
+    check_true("MBC3 sram_dirty after ERAM write", gb.sram_dirty())
+    alloc saved_sram := gb.get_sram()
+    check_eq("MBC3 SRAM length 32768", length(saved_sram), 32768)
+    check_hex("MBC3 SRAM bank 0 persisted byte", saved_sram[0], 0xC0)
+    check_hex("MBC3 SRAM bank 1 persisted byte", saved_sram[8192], 0xC1)
+    check_hex("MBC3 SRAM bank 2 persisted byte", saved_sram[16384], 0xC2)
+    check_hex("MBC3 SRAM bank 3 persisted byte", saved_sram[24576], 0xC3)
+    gb.clear_sram_dirty()
+    check_true("MBC3 clear_sram_dirty works", not gb.sram_dirty())
+
+    # Reload ROM fresh (ERAM cleared) -> load_sram -> verify via reader ROM
+    alloc mbc3_read_src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld a, 0x0A",
+        "    ld [0x0000], a",
+        "    ld hl, 0xC000",
+        "    ld b, 0",
+        ".rd:",
+        "    ld a, b",
+        "    ld [0x4000], a",
+        "    ld a, [0xA000]",
+        "    ld [hl+], a",
+        "    inc b",
+        "    ld a, b",
+        "    cp 4",
+        "    jr nz, .rd",
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+    ], "\n")
+    alloc mbc3_read_rom := asm.assemble_rom(mbc3_read_src, {
+        title: "MBC3 READ", cgb: 0x00, cart_type: 0x10, rom_banks: 4, ram_code: 0x03,
+    })
+    gb.init(mbc3_read_rom)
+    check_hex("fresh init SRAM bank 0 zeroed", gb.get_sram()[0], 0x00)
+    check_true("load_sram returns true", gb.load_sram(saved_sram))
+    check_true("load_sram clears dirty flag", not gb.sram_dirty())
+    alloc ran3 := 0
+    loop ran3 < 200_000 {
+        gb.step_cycles(4096)
+        ran3 += 4096
+        if gb.read_mem(0xCFFF) == 0xAA { break }
+    }
+    check_hex("MBC3 loaded SRAM bank 0", gb.read_mem(0xC000), 0xC0)
+    check_hex("MBC3 loaded SRAM bank 1", gb.read_mem(0xC001), 0xC1)
+    check_hex("MBC3 loaded SRAM bank 2", gb.read_mem(0xC002), 0xC2)
+    check_hex("MBC3 loaded SRAM bank 3", gb.read_mem(0xC003), 0xC3)
+
+    # --- MBC5 (bank 0 selectable WITHOUT +1 quirk, 9-bit ROM bank, 4-bit RAM bank) ---
+    alloc mbc5_src := list_join([
+        "org 0x0000",
+        "    db 0x77",               # Bank 0 byte 0 signature
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        # Select ROM bank 0 in 0x4000..0x7FFF (NO +1 quirk on MBC5!)
+        "    xor a",
+        "    ld [0x2000], a",
+        "    ld [0x3000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC000], a",        # MUST be 0x77 (bank 0!)
+        # Select ROM bank 1
+        "    ld a, 1",
+        "    ld [0x2000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC001], a",        # 0xE1
+        # Select 9-bit ROM bank 0x100 (256)
+        "    xor a",
+        "    ld [0x2000], a",
+        "    ld a, 1",
+        "    ld [0x3000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC002], a",        # 0xE8
+        # Select 9-bit ROM bank 0x101 (257)
+        "    ld a, 1",
+        "    ld [0x2000], a",
+        "    ld a, 1",
+        "    ld [0x3000], a",
+        "    ld a, [0x4000]",
+        "    ld [0xC003], a",        # 0xE9
+        # Enable RAM & exercise all 16 (4-bit) RAM banks 0..15
+        "    ld a, 0x0A",
+        "    ld [0x0000], a",
+        "    ld b, 0",
+        ".w5:",
+        "    ld a, b",
+        "    ld [0x4000], a",
+        "    add a, 0xA0",
+        "    ld [0xA000], a",
+        "    inc b",
+        "    ld a, b",
+        "    cp 16",
+        "    jr nz, .w5",
+        "    ld hl, 0xC010",
+        "    ld b, 0",
+        ".r5:",
+        "    ld a, b",
+        "    ld [0x4000], a",
+        "    ld a, [0xA000]",
+        "    ld [hl+], a",
+        "    inc b",
+        "    ld a, b",
+        "    cp 16",
+        "    jr nz, .r5",
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+        "bank 1",
+        "    db 0xE1",
+        "bank 256",
+        "    db 0xE8",
+        "bank 257",
+        "    db 0xE9",
+    ], "\n")
+    alloc mbc5_rom := asm.assemble_rom(mbc5_src, {
+        title: "MBC5 TEST", cgb: 0x00, cart_type: 0x1B, rom_banks: 512, ram_code: 0x04,
+    })
+    check_true("MBC5 ROM completed", run_until_done(mbc5_rom, 300_000))
+    check_hex("MBC5 bank 0 in 0x4000 (no +1 quirk)", gb.read_mem(0xC000), 0x77)
+    check_hex("MBC5 bank 1", gb.read_mem(0xC001), 0xE1)
+    check_hex("MBC5 9-bit bank 256", gb.read_mem(0xC002), 0xE8)
+    check_hex("MBC5 9-bit bank 257", gb.read_mem(0xC003), 0xE9)
+    alloc rb := 0
+    loop rb < 16 {
+        check_hex(f"MBC5 4-bit RAM bank {rb}", gb.read_mem(0xC010 + rb), 0xA0 + rb)
+        rb += 1
+    }
+    return none
+}
+
+# === 6. DMG PPU (BG, SCX/SCY, STAT Raster Split, Window, DMA, Sprites, Palettes) ===
+
+proc test_ppu_dmg() {
+    # --- ROM A: BG, SCY=8, mid-frame SCX raster split via LYC=16 STAT IRQ,
+    #            Window (WY=100, WX=23 + Window Line Counter), OAM DMA,
+    #            8x8 sprites, DMG X-priority, BG-over-OBJ, OBP1, 10-sprite limit ---
+    alloc src := list_join([
+        "org 0x0040",
+        "    jp vblank_isr",
+        "org 0x0048",
+        "    jp stat_isr",
+
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",          # LCD off
+        "    ld sp, 0xDFF0",
+
+        # Load 6 tiles at 0x8000..0x805F (VRAM is zero-initialized by reset)
+        "    ld hl, tile_gfx",
+        "    ld de, 0x8000",
+        "    ld bc, tile_gfx_end - tile_gfx",
+        "    call memcpy",
+
+        # BG Row 1 (visible at LY=0..7 because SCY=8): Tile 4 (left c1, right c3)
+        "    ld hl, 0x9820",
+        "    ld bc, 32",
+        "    ld a, 4",
+        "    call memset",
+
+        # BG Rows 2..5 (visible at LY=8..39): alternating Tile 1 (even) / Tile 2 (odd)
+        "    ld hl, 0x9840",
+        "    ld d, 4",
+        ".alt_row:",
+        "    ld b, 16",
+        ".alt_col:",
+        "    ld a, 1",
+        "    ld [hl+], a",
+        "    ld a, 2",
+        "    ld [hl+], a",
+        "    dec b",
+        "    jr nz, .alt_col",
+        "    dec d",
+        "    jr nz, .alt_row",
+
+        # BG Row 6 (visible at LY=40..47, where SCX=8 -> bg_x = X + 8):
+        # Put Tile 1 (c1 != 0) at col 5 (screen X=32..39), Tile 0 (c0) at col 6 (screen X=40..47)
+        "    ld a, 1",
+        "    ld [0x98C5], a",
+
+        # Window map 0x9C00: Row 0 = Tile 5 (top 4 rows c2, bottom 4 rows c3), Row 1 = Tile 1 (c1)
+        "    ld hl, 0x9C00",
+        "    ld bc, 32",
+        "    ld a, 5",
+        "    call memset",
+        "    ld hl, 0x9C20",
+        "    ld bc, 32",
+        "    ld a, 1",
+        "    call memset",
+
+        # Build Shadow OAM at 0xC000 (WRAM is zero-initialized by reset)
+        "    ld hl, oam_data",
+        "    ld de, 0xC000",
+        "    ld bc, oam_data_end - oam_data",
+        "    call memcpy",
+
+        # Copy Shadow OAM -> Hardware OAM via OAM DMA (0xFF46)
+        "    ld a, 0xC0",
+        "    ldh [0x46], a",
+
+        # Palettes: BGP=0xE4 (0->0,1->1,2->2,3->3), OBP0=0xE4, OBP1=0x9C (c3->shade2!)
+        "    ld a, 0xE4",
+        "    ldh [0x47], a",
+        "    ldh [0x48], a",
+        "    ld a, 0x9C",
+        "    ldh [0x49], a",
+
+        # Scroll & Window: SCY=8, SCX=0, WY=100, WX=23 (screen X=16)
+        "    ld a, 8",
+        "    ldh [0x42], a",
+        "    xor a",
+        "    ldh [0x43], a",
+        "    ld a, 100",
+        "    ldh [0x4A], a",
+        "    ld a, 23",
+        "    ldh [0x4B], a",
+
+        # LYC=16, STAT LYC=LY IRQ enabled (bit 6 = 0x40)
+        "    ld a, 16",
+        "    ldh [0x45], a",
+        "    ld a, 0x40",
+        "    ldh [0x41], a",
+
+        # Enable LCD: LCD(80) + WinMap9C00(40) + WinOn(20) + Tiles8000(10) + OBJ(02) + BG(01) = 0xF3
+        "    ld a, 0xF3",
+        "    ldh [0x40], a",
+
+        # Enable VBlank (0x01) + STAT (0x02) IRQs
+        "    xor a",
+        "    ldh [0x0F], a",
+        "    ld a, 0x03",
+        "    ldh [0xFF], a",
+        "    ei",
+
+        "main_loop:",
+        "    halt",
+        "    nop",
+        "    jr main_loop",
+
+        "vblank_isr:",
+        "    push af",
+        "    xor a",
+        "    ldh [0x43], a",          # reset SCX=0 for top of next frame
+        "    pop af",
+        "    reti",
+
+        "stat_isr:",
+        "    push af",
+        "    ld a, 8",
+        "    ldh [0x43], a",          # mid-frame raster split: SCX=8 at LY=16!
+        "    pop af",
+        "    reti",
+
+        "memcpy:",
+        "    ld a, [hl+]",
+        "    ld [de], a",
+        "    inc de",
+        "    dec bc",
+        "    ld a, b",
+        "    or c",
+        "    jr nz, memcpy",
+        "    ret",
+
+        "memset:",
+        "    ld [hl+], a",
+        "    dec bc",
+        "    push af",
+        "    ld a, b",
+        "    or c",
+        "    jr z, .ms_done",
+        "    pop af",
+        "    jr memset",
+        ".ms_done:",
+        "    pop af",
+        "    ret",
+
+        "tile_gfx:",
+        # Tile 0: solid c0
+        "    ds 16, 0x00",
+        # Tile 1: solid c1 (lo=0xFF, hi=0x00)
+        "    db 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00",
+        # Tile 2: solid c2 (lo=0x00, hi=0xFF)
+        "    db 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF",
+        # Tile 3: solid c3 (lo=0xFF, hi=0xFF)
+        "    ds 16, 0xFF",
+        # Tile 4: left 4 px c1, right 4 px c3 (lo=0xFF, hi=0x0F)
+        "    db 0xFF,0x0F, 0xFF,0x0F, 0xFF,0x0F, 0xFF,0x0F, 0xFF,0x0F, 0xFF,0x0F, 0xFF,0x0F, 0xFF,0x0F",
+        # Tile 5: top 4 rows c2, bottom 4 rows c3
+        "    db 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0xFF,0xFF, 0xFF,0xFF, 0xFF,0xFF, 0xFF,0xFF",
+        "tile_gfx_end:",
+
+        "oam_data:",
+        # Slot 0: DMG X-prio test — higher X (screen X=12..19), Tile 3 (c3), OBP0
+        "    db 56, 20, 3, 0x00",
+        # Slot 1: DMG X-prio test — LOWER X (screen X=8..15), Tile 2 (c2), OBP0 -> MUST WIN at X=12..15!
+        "    db 56, 16, 2, 0x00",
+        # Slot 2: BG-over-OBJ (0x80) + OBP1 (0x10), screen X=36..43 (straddles BG c1 @32..39 & BG c0 @40..47)
+        "    db 56, 44, 3, 0x90",
+        # Slots 3..13: 11 sprites all on LY=64..71 (Y=80), screen X = 0,10,20,...,100
+        "    db 80,   8, 3, 0x00",
+        "    db 80,  18, 3, 0x00",
+        "    db 80,  28, 3, 0x00",
+        "    db 80,  38, 3, 0x00",
+        "    db 80,  48, 3, 0x00",
+        "    db 80,  58, 3, 0x00",
+        "    db 80,  68, 3, 0x00",
+        "    db 80,  78, 3, 0x00",
+        "    db 80,  88, 3, 0x00",
+        "    db 80,  98, 3, 0x00",
+        "    db 80, 108, 3, 0x00",   # 11th sprite -> MUST be dropped!
+        "oam_data_end:",
+    ], "\n")
+
+    alloc rom := asm.assemble_rom(src, {title: "PPU DMG", cgb: 0x00})
+    gb.init(rom)
+    gb.set_palette(0)
+    gb.step_frame()
+    gb.step_frame()
+
+    alloc fb := gb.get_fb()
+    alloc s0 := 0xE0F8D0
+    alloc s1 := 0x88C070
+    alloc s2 := 0x346856
+    alloc s3 := 0x081820
+
+    # SCY=8 + BG Tile 4 rendering at LY=0..7
+    check_hex("DMG SCY=8 BG left half (2, 2)", fb[2 * 160 + 2], s1)
+    check_hex("DMG SCY=8 BG right half (6, 2)", fb[2 * 160 + 6], s3)
+
+    # Mid-frame SCX raster split via LYC=16 STAT IRQ
+    check_hex("DMG pre-split SCX=0 at (2, 10)", fb[10 * 160 + 2], s1)
+    check_hex("DMG post-split SCX=8 at (2, 20)", fb[20 * 160 + 2], s2)
+
+    # DMG Sprite X-priority (lower X wins even with higher OAM index)
+    check_hex("DMG sprite X-prio overlap (14, 42) = slot 1 (s2)", fb[42 * 160 + 14], s2)
+    check_hex("DMG sprite non-overlap (18, 42) = slot 0 (s3)", fb[42 * 160 + 18], s3)
+
+    # BG-over-OBJ priority & OBP1 palette
+    check_hex("DMG BG-over-OBJ behind BG c1 (37, 42) = BG s1", fb[42 * 160 + 37], s1)
+    check_hex("DMG BG-over-OBJ over BG c0 (42, 42) = OBP1 s2", fb[42 * 160 + 42], s2)
+
+    # 10-sprite-per-line limit
+    check_hex("DMG 1st sprite drawn (2, 66)", fb[66 * 160 + 2], s3)
+    check_hex("DMG 10th sprite drawn (92, 66)", fb[66 * 160 + 92], s3)
+    check_hex("DMG 11th sprite dropped (102, 66)", fb[66 * 160 + 102], s0)
+
+    # Window layer (WY=100, WX=23 -> X=16) + Window Line Counter (100%8==4 != 0!)
+    check_hex("DMG left of window shows BG (10, 102)", fb[102 * 160 + 10], s0)
+    check_hex("DMG window line 2 -> Tile 5 top half (20, 102)", fb[102 * 160 + 20], s2)
+    check_hex("DMG window line 6 -> Tile 5 bottom half (20, 106)", fb[106 * 160 + 20], s3)
+    check_hex("DMG window line 10 -> row 1 Tile 1 (20, 110)", fb[110 * 160 + 20], s1)
+
+    # All 5 selectable DMG palettes
+    alloc dmg_pals := [
+        [0xE0F8D0, 0x88C070, 0x346856, 0x081820],
+        [0xF8F8F8, 0xA8A8A8, 0x585858, 0x101010],
+        [0xE8F8E0, 0x90C890, 0x407860, 0x102820],
+        [0xFFF0B0, 0xD89830, 0x884810, 0x281000],
+        [0xF8E8C8, 0xD89058, 0x884830, 0x201818],
+    ]
+    alloc pi := 0
+    loop pi < 5 {
+        gb.set_palette(pi)
+        gb.step_frame()
+        alloc pfb := gb.get_fb()
+        check_hex(f"DMG palette {pi} shade 0", pfb[66 * 160 + 102], dmg_pals[pi][0])
+        check_hex(f"DMG palette {pi} shade 1", pfb[2 * 160 + 2], dmg_pals[pi][1])
+        check_hex(f"DMG palette {pi} shade 2", pfb[20 * 160 + 2], dmg_pals[pi][2])
+        check_hex(f"DMG palette {pi} shade 3", pfb[2 * 160 + 6], dmg_pals[pi][3])
+        pi += 1
+    }
+    gb.set_palette(0)
+
+    # --- ROM B: 8x16 sprites (bit 0 masked + Y-flip across both halves) ---
+    alloc src16 := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        # Tile 2 (0x8020): solid c1 (VRAM & OAM are zero-initialized by reset)
+        "    ld hl, 0x8020",
+        "    ld b, 8",
+        ".t2:",
+        "    ld a, 0xFF",
+        "    ld [hl+], a",
+        "    xor a",
+        "    ld [hl+], a",
+        "    dec b",
+        "    jr nz, .t2",
+        # Tile 3 (0x8030): solid c3
+        "    ld hl, 0x8030",
+        "    ld b, 16",
+        "    ld a, 0xFF",
+        ".t3:",
+        "    ld [hl+], a",
+        "    dec b",
+        "    jr nz, .t3",
+        # OAM: sprite 0 at (16,16) tile=3 (odd -> masked to 2!), sprite 1 at (32,16) tile=2 Y-flip
+        "    ld hl, 0xFE00",
+        "    ld a, 32",
+        "    ld [hl+], a",
+        "    ld a, 24",
+        "    ld [hl+], a",
+        "    ld a, 3",               # odd tile index -> bit 0 masked to 2!
+        "    ld [hl+], a",
+        "    xor a",
+        "    ld [hl+], a",
+        "    ld a, 32",
+        "    ld [hl+], a",
+        "    ld a, 40",
+        "    ld [hl+], a",
+        "    ld a, 2",
+        "    ld [hl+], a",
+        "    ld a, 0x40",            # Y-flip!
+        "    ld [hl+], a",
+        "    ld a, 0xE4",
+        "    ldh [0x47], a",
+        "    ldh [0x48], a",
+        # LCDC = 0x97 (LCD + Tiles8000 + 8x16 OBJ + OBJ + BG)
+        "    ld a, 0x97",
+        "    ldh [0x40], a",
+        "done:",
+        "    jr done",
+    ], "\n")
+    alloc rom16 := asm.assemble_rom(src16, {title: "DMG 8X16", cgb: 0x00})
+    gb.init(rom16)
+    gb.set_palette(0)
+    gb.step_frame()
+    gb.step_frame()
+    alloc fb16 := gb.get_fb()
+    check_hex("DMG 8x16 odd tile top half = Tile 2 (s1)", fb16[18 * 160 + 18], s1)
+    check_hex("DMG 8x16 odd tile bottom half = Tile 3 (s3)", fb16[28 * 160 + 18], s3)
+    check_hex("DMG 8x16 Y-flip top half = Tile 3 (s3)", fb16[18 * 160 + 34], s3)
+    check_hex("DMG 8x16 Y-flip bottom half = Tile 2 (s1)", fb16[28 * 160 + 34], s1)
+    return none
+}
+
+# === 7. GBC PPU, Double Speed, WRAM/VRAM Banks, Palettes, Attrs, GDMA/HDMA ===
+
+proc test_ppu_gbc() {
+    alloc c_black := rgb555_pair(0, 0, 0)
+    alloc c_red := rgb555_pair(31, 0, 0)
+    alloc c_green := rgb555_pair(0, 31, 0)
+    alloc c_blue := rgb555_pair(0, 0, 31)
+    alloc c_white := rgb555_pair(31, 31, 31)
+    alloc c_yellow := rgb555_pair(31, 31, 0)
+    alloc c_cyan := rgb555_pair(0, 31, 31)
+    alloc c_magenta := rgb555_pair(31, 0, 31)
+    alloc c_orange := rgb555_pair(31, 15, 0)
+    alloc c_purple := rgb555_pair(20, 0, 31)
+    alloc c_lime := rgb555_pair(10, 31, 0)
+
+    alloc src := list_join([
+        "org 0x0040",
+        "    jp vbl_isr",
+
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",          # LCD off
+        "    ld sp, 0xCFF0",          # stack in fixed WRAM bank 0!
+
+        # --- 1. GBC Double Speed (KEY1 + STOP) ---
+        "    ldh a, [0x4D]",
+        "    ld [0xC000], a",        # before switch: bit 7 == 0 (0x7E)
+        "    ld a, 0x01",
+        "    ldh [0x4D], a",         # prepare speed switch
+        "    stop 0",                # enter double speed!
+        "    ldh a, [0x4D]",
+        "    ld [0xC001], a",        # after switch: bit 7 == 1, bit 0 == 0 (0xFE)
+
+        # --- 2. WRAM Banking (SVBK 0xFF70) ---
+        "    ld a, 0xAA",
+        "    ld [0xC010], a",        # fixed bank 0 sentinel
+        "    ld b, 1",
+        ".w_wram:",
+        "    ld a, b",
+        "    ldh [0x70], a",
+        "    add a, 0x10",
+        "    ld [0xD000], a",
+        "    inc b",
+        "    ld a, b",
+        "    cp 8",
+        "    jr nz, .w_wram",
+        # SVBK=0 maps to bank 1!
+        "    xor a",
+        "    ldh [0x70], a",
+        "    ld a, [0xD000]",
+        "    ld [0xC018], a",        # expect 0x11
+        # Read back banks 1..7
+        "    ld hl, 0xC011",
+        "    ld b, 1",
+        ".r_wram:",
+        "    ld a, b",
+        "    ldh [0x70], a",
+        "    ld a, [0xD000]",
+        "    ld [hl+], a",           # [0xC011..0xC017] = 0x11..0x17
+        "    inc b",
+        "    ld a, b",
+        "    cp 8",
+        "    jr nz, .r_wram",
+
+        # --- 3. VRAM Banking (VBK 0xFF4F) ---
+        # VRAM Bank 0: Tile 1 = solid c1; Tile 2 = asymmetric corners (TL=c3, TR=c1, BL=c2, BR=c0)
+        "    xor a",
+        "    ldh [0x4F], a",
+        "    ld hl, tile_b0",
+        "    ld de, 0x8010",
+        "    ld bc, 32",
+        "    call memcpy_gbc",
+
+        # VRAM Bank 1: Tile 1 = solid c2
+        "    ld a, 1",
+        "    ldh [0x4F], a",
+        "    ld hl, tile_b1",
+        "    ld de, 0x8010",
+        "    ld bc, 16",
+        "    call memcpy_gbc",
+
+        # Verify VRAM bank isolation via readback
+        "    xor a",
+        "    ldh [0x4F], a",
+        "    ld a, [0x8010]",
+        "    ld [0xC020], a",        # 0xFF (bank 0 lo)
+        "    ld a, [0x8011]",
+        "    ld [0xC021], a",        # 0x00 (bank 0 hi)
+        "    ld a, 1",
+        "    ldh [0x4F], a",
+        "    ld a, [0x8010]",
+        "    ld [0xC022], a",        # 0x00 (bank 1 lo)
+        "    ld a, [0x8011]",
+        "    ld [0xC023], a",        # 0xFF (bank 1 hi)
+
+        # --- 4. GDMA (32 bytes = 2 blocks from 0xC200 -> VRAM bank 0 0x8050) ---
+        "    xor a",
+        "    ldh [0x4F], a",
+        "    ld hl, 0xC200",
+        "    ld b, 32",
+        "    ld a, 0x30",
+        ".fill_gdma:",
+        "    ld [hl+], a",
+        "    inc a",
+        "    dec b",
+        "    jr nz, .fill_gdma",
+        "    ld a, 0xC2",
+        "    ldh [0x51], a",
+        "    ld a, 0x00",
+        "    ldh [0x52], a",
+        "    ld a, 0x00",            # dst = 0x8050
+        "    ldh [0x53], a",
+        "    ld a, 0x50",
+        "    ldh [0x54], a",
+        "    ld a, 0x01",            # bit7=0 (GDMA), len=1 => 2 blocks (32 bytes)
+        "    ldh [0x55], a",
+        "    ldh a, [0x55]",
+        "    ld [0xC024], a",        # 0xFF (completed immediately)
+
+        # --- 5. GBC BG & OBJ Palettes via BCPS/BCPD & OCPS/OCPD auto-increment ---
+        "    ld a, 0x80",
+        "    ldh [0x68], a",
+        "    ld hl, gbc_bg_pals",
+        "    ld b, 16",
+        ".ld_bgp:",
+        "    ld a, [hl+]",
+        "    ldh [0x69], a",
+        "    dec b",
+        "    jr nz, .ld_bgp",
+        "    ldh a, [0x68]",
+        "    and 0x3F",
+        "    ld [0xC025], a",        # auto-incremented to 16!
+
+        "    ld a, 0x80",
+        "    ldh [0x6A], a",
+        "    ld hl, gbc_obj_pals",
+        "    ld b, 8",
+        ".ld_obp:",
+        "    ld a, [hl+]",
+        "    ldh [0x6B], a",
+        "    dec b",
+        "    jr nz, .ld_obp",
+        "    ldh a, [0x6A]",
+        "    and 0x3F",
+        "    ld [0xC026], a",        # auto-incremented to 8!
+
+        # --- 6. Tilemap (Bank 0) + Tile Attributes (Bank 1) ---
+        "    xor a",
+        "    ldh [0x4F], a",
+        "    ld hl, 0x9800",
+        "    ld a, 1",
+        "    ld [hl+], a",           # col 0: Tile 1 (pal 0, bank 0 -> Red)
+        "    ld [hl+], a",           # col 1: Tile 1 (pal 0, bank 1 -> Green)
+        "    ld [hl+], a",           # col 2: Tile 1 (pal 1, bank 0 -> Yellow)
+        "    ld a, 2",
+        "    ld [hl+], a",           # col 3: Tile 2 (X-flip)
+        "    ld [hl+], a",           # col 4: Tile 2 (Y-flip)
+        "    ld a, 1",
+        "    ld [hl+], a",           # col 5: Tile 1 (BG-over-OBJ attr 0x80)
+
+        "    ld a, 1",
+        "    ldh [0x4F], a",
+        "    ld hl, 0x9800",
+        "    ld a, 0x00",
+        "    ld [hl+], a",           # col 0: pal 0, bank 0
+        "    ld a, 0x08",
+        "    ld [hl+], a",           # col 1: pal 0, VRAM bank 1!
+        "    ld a, 0x01",
+        "    ld [hl+], a",           # col 2: pal 1, bank 0
+        "    ld a, 0x20",
+        "    ld [hl+], a",           # col 3: X-flip
+        "    ld a, 0x40",
+        "    ld [hl+], a",           # col 4: Y-flip
+        "    ld a, 0x80",
+        "    ld [hl+], a",           # col 5: BG-over-OBJ priority!
+
+        # Reset VBK to 0 for HBlank HDMA destination
+        "    xor a",
+        "    ldh [0x4F], a",
+
+        # --- 7. OAM Sprites (OAM is zero-initialized by reset) ---
+        # Sprite 0: over col 5 (screen X=40, Y=0), Tile 1 (c1 -> Orange), OBJ pal 0, bank 0
+        "    ld hl, 0xFE00",
+        "    ld a, 16",
+        "    ld [hl+], a",
+        "    ld a, 48",              # X=40+8
+        "    ld [hl+], a",
+        "    ld a, 1",
+        "    ld [hl+], a",
+        "    ld a, 0x00",
+        "    ld [hl+], a",
+        # Sprite 1: at (screen X=56, Y=0), Tile 1 from VRAM BANK 1 (flags=0x08 -> c2 -> Purple)
+        "    ld a, 16",
+        "    ld [hl+], a",
+        "    ld a, 64",              # X=56+8
+        "    ld [hl+], a",
+        "    ld a, 1",
+        "    ld [hl+], a",
+        "    ld a, 0x08",            # VRAM bank 1!
+        "    ld [hl+], a",
+
+        # --- 8. Prepare HBlank HDMA (32 bytes = 2 blocks from 0xC240 -> VRAM bank 0 0x8070) ---
+        "    ld hl, 0xC240",
+        "    ld b, 32",
+        "    ld a, 0x70",
+        ".fill_hdma:",
+        "    ld [hl+], a",
+        "    inc a",
+        "    dec b",
+        "    jr nz, .fill_hdma",
+
+        # Turn LCD ON with LCDC = 0x93 (LCD + Tiles8000 + OBJ + BG master priority ON)
+        "    ld a, 0x93",
+        "    ldh [0x40], a",
+
+        # Kick off HBlank HDMA (bit 7 = 1, 2 blocks = 0x81)
+        "    ld a, 0xC2",
+        "    ldh [0x51], a",
+        "    ld a, 0x40",
+        "    ldh [0x52], a",
+        "    ld a, 0x00",
+        "    ldh [0x53], a",
+        "    ld a, 0x70",
+        "    ldh [0x54], a",
+        "    ld a, 0x81",            # HBlank HDMA, 2 blocks
+        "    ldh [0x55], a",
+
+        # Enable VBlank IRQ; on frame 2 switch LCDC bit 0 OFF (0x92) to test master OBJ priority!
+        "    xor a",
+        "    ld [0xC030], a",        # vblank counter
+        "    ldh [0x0F], a",
+        "    ld a, 0x01",
+        "    ldh [0xFF], a",
+        "    ei",
+
+        "main_loop:",
+        "    halt",
+        "    nop",
+        "    jr main_loop",
+
+        "vbl_isr:",
+        "    push af",
+        "    push hl",
+        "    ld hl, 0xC030",
+        "    inc [hl]",
+        "    ld a, [hl]",
+        "    cp 1",
+        "    jr nz, .chk_f2",
+        "    ldh a, [0x55]",
+        "    ld [0xC027], a",        # HDMA finished -> 0xFF!
+        "    ; On next frame clear LCDC bit 0 (master OBJ priority)",
+        "    ld a, 0x92",
+        "    ldh [0x40], a",
+        ".chk_f2:",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+
+        "memcpy_gbc:",
+        "    ld a, [hl+]",
+        "    ld [de], a",
+        "    inc de",
+        "    dec bc",
+        "    ld a, b",
+        "    or c",
+        "    jr nz, memcpy_gbc",
+        "    ret",
+
+        "memset_gbc:",
+        "    ld [hl+], a",
+        "    dec bc",
+        "    push af",
+        "    ld a, b",
+        "    or c",
+        "    jr z, .mgd",
+        "    pop af",
+        "    jr memset_gbc",
+        ".mgd:",
+        "    pop af",
+        "    ret",
+
+        "tile_b0:",
+        # Tile 1 (bank 0): solid c1
+        "    db 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00, 0xFF,0x00",
+        # Tile 2 (bank 0): row 0 has TL(bit7)=c3 & TR(bit0)=c1; row 7 has BL(bit7)=c2 & BR(bit0)=c0
+        "    db 0x81,0x80, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x80",
+
+        "tile_b1:",
+        # Tile 1 (bank 1): solid c2
+        "    db 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF, 0x00,0xFF",
+
+        "gbc_bg_pals:",
+        f"    db {c_black[0]},{c_black[1]}, {c_red[0]},{c_red[1]}, {c_green[0]},{c_green[1]}, {c_blue[0]},{c_blue[1]}",
+        f"    db {c_white[0]},{c_white[1]}, {c_yellow[0]},{c_yellow[1]}, {c_cyan[0]},{c_cyan[1]}, {c_magenta[0]},{c_magenta[1]}",
+
+        "gbc_obj_pals:",
+        f"    db {c_black[0]},{c_black[1]}, {c_orange[0]},{c_orange[1]}, {c_purple[0]},{c_purple[1]}, {c_lime[0]},{c_lime[1]}",
+    ], "\n")
+
+    alloc rom := asm.assemble_rom(src, {title: "PPU GBC", cgb: 0xC0})
+    gb.init(rom)
+    gb.set_palette(0) # even -> LCD-corrected LUT
+
+    # Frame 1: renders with LCDC = 0x93 (BG-over-OBJ active) and completes HBlank HDMA!
+    gb.step_frame()
+
+    alloc regs := gb.get_regs()
+    check_true("GBC is_gbc == true", regs.is_gbc)
+    check_true("GBC double_speed == true", regs.double_speed)
+    check_hex("GBC KEY1 before STOP (bit7=0)", gb.read_mem(0xC000), 0x7E)
+    check_hex("GBC KEY1 after STOP (bit7=1)", gb.read_mem(0xC001), 0xFE)
+
+    # WRAM banking
+    check_hex("GBC WRAM bank 0 fixed", gb.read_mem(0xC010), 0xAA)
+    check_hex("GBC SVBK=0 maps bank 1", gb.read_mem(0xC018), 0x11)
+    alloc wb := 1
+    loop wb <= 7 {
+        check_hex(f"GBC WRAM bank {wb}", gb.read_mem(0xC010 + wb), 0x10 + wb)
+        wb += 1
+    }
+
+    # VRAM banking isolation
+    check_hex("GBC VRAM bank 0 [0x8010]", gb.read_mem(0xC020), 0xFF)
+    check_hex("GBC VRAM bank 0 [0x8011]", gb.read_mem(0xC021), 0x00)
+    check_hex("GBC VRAM bank 1 [0x8010]", gb.read_mem(0xC022), 0x00)
+    check_hex("GBC VRAM bank 1 [0x8011]", gb.read_mem(0xC023), 0xFF)
+
+    # GDMA & HBlank HDMA contents in VRAM bank 0
+    check_hex("GBC GDMA HDMA5 done == 0xFF", gb.read_mem(0xC024), 0xFF)
+    check_hex("GBC HBlank HDMA5 live == 0xFF", gb.read_mem(0xFF55), 0xFF)
+    alloc gi := 0
+    loop gi < 32 {
+        check_hex(f"GBC GDMA byte {gi}", gb.read_mem(0x8050 + gi), 0x30 + gi)
+        check_hex(f"GBC HDMA byte {gi}", gb.read_mem(0x8070 + gi), 0x70 + gi)
+        gi += 1
+    }
+
+    # BCPS/OCPS auto-increment
+    check_eq("GBC BCPS auto-increment == 16", gb.read_mem(0xC025), 16)
+    check_eq("GBC OCPS auto-increment == 8", gb.read_mem(0xC026), 8)
+
+    # Exact LCD-corrected pixel colors on Frame 1
+    alloc fb1 := gb.get_fb()
+    alloc px_red := rgb555_lcd(31, 0, 0)
+    alloc px_green := rgb555_lcd(0, 31, 0)
+    alloc px_blue := rgb555_lcd(0, 0, 31)
+    alloc px_yellow := rgb555_lcd(31, 31, 0)
+    alloc px_orange := rgb555_lcd(31, 15, 0)
+    alloc px_purple := rgb555_lcd(20, 0, 31)
+
+    check_hex("GBC BG pal0 bank0 Red (2,2)", fb1[2 * 160 + 2], px_red)
+    check_hex("GBC BG pal0 bank1 Green (10,2)", fb1[2 * 160 + 10], px_green)
+    check_hex("GBC BG pal1 bank0 Yellow (18,2)", fb1[2 * 160 + 18], px_yellow)
+    check_hex("GBC BG X-flip TL<-TR Red (24,0)", fb1[0 * 160 + 24], px_red)
+    check_hex("GBC BG X-flip TR<-TL Blue (31,0)", fb1[0 * 160 + 31], px_blue)
+    check_hex("GBC BG Y-flip TL<-BL Green (32,0)", fb1[0 * 160 + 32], px_green)
+    check_hex("GBC BG Y-flip BL<-TL Blue (32,7)", fb1[7 * 160 + 32], px_blue)
+    check_hex("GBC BG-over-OBJ with LCDC.0=1 shows BG Red (42,2)", fb1[2 * 160 + 42], px_red)
+    check_hex("GBC OBJ VRAM bank1 Purple (58,2)", fb1[2 * 160 + 58], px_purple)
+
+    # Frame 2: VBlank ISR cleared LCDC bit 0 (0x92) -> master OBJ priority overrides BG attr 0x80!
+    # Also switch to raw RGB LUT (set_palette(1)) to verify raw GBC palette mode too!
+    gb.set_palette(1)
+    gb.step_frame()
+    alloc fb2 := gb.get_fb()
+    check_hex("GBC LCDC.0=0 master OBJ prio shows OBJ Orange (42,2)", fb2[2 * 160 + 42], rgb555_raw(31, 15, 0))
+    check_hex("GBC raw LUT Red (2,2)", fb2[2 * 160 + 2], rgb555_raw(31, 0, 0))
+    check_hex("GBC VBlank ISR observed HDMA5 == 0xFF", gb.read_mem(0xC027), 0xFF)
+    gb.set_palette(0)
+    return none
+}
+
+# === 8. APU (CH1+Sweep, CH2, CH3 Wave, CH4 15/7-bit LFSR, Panning, Length, CRC) ===
+
+proc make_apu_rom(body_lines) {
+    alloc lines := [
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",          # LCD off
+        "    ld a, 0x80",
+        "    ldh [0x26], a",          # NR52 power on
+        "    ld a, 0x77",
+        "    ldh [0x24], a",          # NR50 max vol L+R
+    ]
+    for ln in body_lines {
+        append(lines, ln)
+    }
+    append(lines, "done:")
+    append(lines, "    jr done")
+    return asm.assemble_rom(list_join(lines, "\n"), {title: "APU TEST", cgb: 0x00})
+}
+
+proc measure_audio_lr() {
+    alloc buf := gb.get_audio()
+    alloc n := gb.get_audio_len()
+    alloc max_l := 0
+    alloc max_r := 0
+    alloc diff_lr := 0
+    alloc i := 0
+    loop i + 1 < n {
+        alloc sl := buf[i]
+        alloc sr := buf[i + 1]
+        alloc al := sl
+        if al < 0 { al := -al }
+        alloc ar := sr
+        if ar < 0 { ar := -ar }
+        if al > max_l { max_l := al }
+        if ar > max_r { max_r := ar }
+        if sl != sr { diff_lr += 1 }
+        i += 2
+    }
+    return {len: n, max_l: max_l, max_r: max_r, diff_lr: diff_lr}
+}
+
+proc test_apu() {
+    # 1. CH1 (Pulse + Sweep overflow auto-off)
+    alloc r_ch1 := make_apu_rom([
+        "    ld a, 0x11",
+        "    ldh [0x25], a",          # NR51: CH1 L+R
+        "    ld a, 0x12",
+        "    ldh [0x10], a",          # NR10: pace=1, add, shift=2
+        "    ld a, 0x80",
+        "    ldh [0x11], a",          # NR11: 50% duty
+        "    ld a, 0xF0",
+        "    ldh [0x12], a",          # NR12: vol=15
+        "    ld a, 0x00",
+        "    ldh [0x13], a",
+        "    ld a, 0x84",             # freq=0x400 (1024), trigger
+        "    ldh [0x14], a",
+    ])
+    gb.init(r_ch1)
+    gb.step_frame()
+    alloc m1 := measure_audio_lr()
+    check_true("APU CH1 sample count > 1400", m1.len > 1400)
+    check_true("APU CH1 L non-zero", m1.max_l > 500)
+    check_true("APU CH1 R non-zero", m1.max_r > 500)
+    check_hex("APU CH1 NR52 bit 0 active", gb.read_mem(0xFF26), 0xF1)
+    # Advance 10 frames so upward sweep overflows > 2047 and turns CH1 OFF!
+    alloc f1 := 0
+    loop f1 < 10 {
+        gb.step_frame()
+        f1 += 1
+    }
+    check_hex("APU CH1 sweep overflow auto-off", gb.read_mem(0xFF26), 0xF0)
+
+    # 2. CH2 (Pulse) + Stereo Panning (L-only, R-only, Both)
+    alloc r_ch2_l := make_apu_rom([
+        "    ld a, 0x20",
+        "    ldh [0x25], a",          # L-only!
+        "    ld a, 0x80",
+        "    ldh [0x16], a",
+        "    ld a, 0xF0",
+        "    ldh [0x17], a",
+        "    ld a, 0x00",
+        "    ldh [0x18], a",
+        "    ld a, 0x86",
+        "    ldh [0x19], a",
+    ])
+    gb.init(r_ch2_l)
+    gb.step_frame()
+    gb.step_frame()
+    alloc ml := measure_audio_lr()
+    check_hex("APU CH2 NR52 bit 1 active", gb.read_mem(0xFF26), 0xF2)
+    check_true("APU NR51 L-only: L non-zero", ml.max_l > 500)
+    check_eq("APU NR51 L-only: R silent", ml.max_r, 0)
+
+    alloc r_ch2_r := make_apu_rom([
+        "    ld a, 0x02",
+        "    ldh [0x25], a",          # R-only!
+        "    ld a, 0x80",
+        "    ldh [0x16], a",
+        "    ld a, 0xF0",
+        "    ldh [0x17], a",
+        "    ld a, 0x00",
+        "    ldh [0x18], a",
+        "    ld a, 0x86",
+        "    ldh [0x19], a",
+    ])
+    gb.init(r_ch2_r)
+    gb.step_frame()
+    gb.step_frame()
+    alloc mr := measure_audio_lr()
+    check_eq("APU NR51 R-only: L silent", mr.max_l, 0)
+    check_true("APU NR51 R-only: R non-zero", mr.max_r > 500)
+
+    alloc r_ch2_lr := make_apu_rom([
+        "    ld a, 0x22",
+        "    ldh [0x25], a",          # Both L+R!
+        "    ld a, 0x80",
+        "    ldh [0x16], a",
+        "    ld a, 0xF0",
+        "    ldh [0x17], a",
+        "    ld a, 0x00",
+        "    ldh [0x18], a",
+        "    ld a, 0x86",
+        "    ldh [0x19], a",
+    ])
+    gb.init(r_ch2_lr)
+    gb.step_frame()
+    gb.step_frame()
+    alloc mb := measure_audio_lr()
+    check_true("APU NR51 Both: L non-zero", mb.max_l > 500)
+    check_true("APU NR51 Both: R non-zero", mb.max_r > 500)
+    check_eq("APU NR51 Both: L == R exact", mb.diff_lr, 0)
+
+    # 3. Length counter auto-off (CH2 with 8 length ticks ~ 31.25ms = ~2 frames)
+    alloc r_len := make_apu_rom([
+        "    ld a, 0x22",
+        "    ldh [0x25], a",
+        "    ld a, 0xB8",             # duty 50%, len = 64 - 56 = 8 ticks (~31.25ms)
+        "    ldh [0x16], a",
+        "    ld a, 0xF0",
+        "    ldh [0x17], a",
+        "    ld a, 0x00",
+        "    ldh [0x18], a",
+        "    ld a, 0xC6",             # trigger + length enable (bit 6)!
+        "    ldh [0x19], a",
+    ])
+    gb.init(r_len)
+    gb.step_frame()
+    check_hex("APU length counter still ON after 1 frame", gb.read_mem(0xFF26), 0xF2)
+    gb.step_frame()
+    gb.step_frame()
+    gb.step_frame()
+    check_hex("APU length counter auto-OFF after 4 frames", gb.read_mem(0xFF26), 0xF0)
+
+    # 4. CH3 (Wave RAM)
+    alloc r_ch3 := make_apu_rom([
+        "    ld a, 0x44",
+        "    ldh [0x25], a",
+        "    ld hl, 0xFF30",
+        "    ld b, 8",
+        ".w3_hi:",
+        "    ld a, 0xFF",
+        "    ld [hl+], a",
+        "    dec b",
+        "    jr nz, .w3_hi",
+        "    ld b, 8",
+        ".w3_lo:",
+        "    xor a",
+        "    ld [hl+], a",
+        "    dec b",
+        "    jr nz, .w3_lo",
+        "    ld a, 0x80",
+        "    ldh [0x1A], a",          # NR30 DAC on
+        "    ld a, 0x20",
+        "    ldh [0x1C], a",          # NR32 100% volume
+        "    ld a, 0x00",
+        "    ldh [0x1D], a",
+        "    ld a, 0x86",
+        "    ldh [0x1E], a",          # trigger
+    ])
+    gb.init(r_ch3)
+    gb.step_frame()
+    gb.step_frame()
+    alloc m3 := measure_audio_lr()
+    check_hex("APU CH3 NR52 bit 2 active", gb.read_mem(0xFF26), 0xF4)
+    check_true("APU CH3 Wave RAM non-zero", m3.max_l > 500)
+
+    # 5. CH4 (15-bit vs 7-bit LFSR noise)
+    alloc r_ch4_15 := make_apu_rom([
+        "    ld a, 0x88",
+        "    ldh [0x25], a",
+        "    ld a, 0xF0",
+        "    ldh [0x21], a",
+        "    ld a, 0x31",             # 15-bit LFSR (bit 3 = 0)
+        "    ldh [0x22], a",
+        "    ld a, 0x80",
+        "    ldh [0x23], a",
+    ])
+    gb.init(r_ch4_15)
+    gb.step_frame()
+    gb.step_frame()
+    alloc m4_15 := measure_audio_lr()
+    alloc crc4_15 := gb.audio_crc32()
+    check_hex("APU CH4 15-bit NR52 bit 3 active", gb.read_mem(0xFF26), 0xF8)
+    check_true("APU CH4 15-bit non-zero", m4_15.max_l > 500)
+
+    alloc r_ch4_7 := make_apu_rom([
+        "    ld a, 0x88",
+        "    ldh [0x25], a",
+        "    ld a, 0xF0",
+        "    ldh [0x21], a",
+        "    ld a, 0x39",             # 7-bit LFSR (bit 3 = 1)
+        "    ldh [0x22], a",
+        "    ld a, 0x80",
+        "    ldh [0x23], a",
+    ])
+    gb.init(r_ch4_7)
+    gb.step_frame()
+    gb.step_frame()
+    alloc m4_7 := measure_audio_lr()
+    alloc crc4_7 := gb.audio_crc32()
+    check_hex("APU CH4 7-bit NR52 bit 3 active", gb.read_mem(0xFF26), 0xF8)
+    check_true("APU CH4 7-bit non-zero", m4_7.max_l > 500)
+    check_true("APU CH4 7-bit differs from 15-bit", crc4_7 != crc4_15)
+
+    # 6. All 4 channels together + deterministic audio_crc32()
+    alloc r_all := make_apu_rom([
+        "    ld a, 0xFF",
+        "    ldh [0x25], a",          # all 4 channels L+R
+        # CH1
+        "    xor a",
+        "    ldh [0x10], a",
+        "    ld a, 0x80",
+        "    ldh [0x11], a",
+        "    ld a, 0xC0",
+        "    ldh [0x12], a",
+        "    ld a, 0x40",
+        "    ldh [0x13], a",
+        "    ld a, 0x85",
+        "    ldh [0x14], a",
+        # CH2
+        "    ld a, 0x40",
+        "    ldh [0x16], a",
+        "    ld a, 0xA0",
+        "    ldh [0x17], a",
+        "    ld a, 0x20",
+        "    ldh [0x18], a",
+        "    ld a, 0x86",
+        "    ldh [0x19], a",
+        # CH3
+        "    ld a, 0x80",
+        "    ldh [0x1A], a",
+        "    ld a, 0x20",
+        "    ldh [0x1C], a",
+        "    ld a, 0x80",
+        "    ldh [0x1D], a",
+        "    ld a, 0x84",
+        "    ldh [0x1E], a",
+        # CH4
+        "    ld a, 0x90",
+        "    ldh [0x21], a",
+        "    ld a, 0x42",
+        "    ldh [0x22], a",
+        "    ld a, 0x80",
+        "    ldh [0x23], a",
+    ])
+    gb.init(r_all)
+    alloc fi := 0
+    loop fi < 5 {
+        gb.step_frame()
+        fi += 1
+    }
+    check_hex("APU all 4 channels active in NR52", gb.read_mem(0xFF26), 0xFF)
+    alloc crc_a := gb.audio_crc32()
+    check_true("APU all-4 audio_crc32 non-zero", crc_a != 0)
+
+    gb.init(r_all)
+    fi := 0
+    loop fi < 5 {
+        gb.step_frame()
+        fi += 1
+    }
+    alloc crc_b := gb.audio_crc32()
+    check_hex("APU audio_crc32 deterministic across runs", crc_b, crc_a)
+    return none
+}
+
+# === 9. Joypad, Serial (Standalone + Link API), & Save States ================
+
+proc test_joypad_serial_state() {
+    # --- Part A: Joypad 0xFF00 matrix & Joypad IRQ (0x60) ---
+    alloc joy_src := list_join([
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+        "poll:",
+        "    ld a, 0x20",            # select D-pad (P14=0)
+        "    ldh [0x00], a",
+        "    ldh a, [0x00]",
+        "    and 0x0F",
+        "    ld [0xC001], a",
+        "    ld a, 0x10",            # select Buttons (P15=0)
+        "    ldh [0x00], a",
+        "    ldh a, [0x00]",
+        "    and 0x0F",
+        "    ld [0xC002], a",
+        "    ld a, 0x30",            # deselect both
+        "    ldh [0x00], a",
+        "    ldh a, [0x00]",
+        "    and 0x0F",
+        "    ld [0xC003], a",
+        "    jr poll",
+    ], "\n")
+    alloc joy_rom := asm.assemble_rom(joy_src, {title: "JOY TEST", cgb: 0x00})
+    gb.init(joy_rom)
+    gb.clear_buttons()
+    gb.step_frame()
+    check_hex("Joypad idle D-pad = 0x0F", gb.read_mem(0xC001), 0x0F)
+    check_hex("Joypad idle Buttons = 0x0F", gb.read_mem(0xC002), 0x0F)
+    check_hex("Joypad deselected = 0x0F", gb.read_mem(0xC003), 0x0F)
+
+    gb.set_button("right", true)
+    gb.set_button("up", true)
+    gb.step_frame()
+    check_hex("Joypad Right+Up active-low = 0x0A", gb.read_mem(0xC001), 0x0A)
+    check_hex("Joypad Buttons unaffected = 0x0F", gb.read_mem(0xC002), 0x0F)
+
+    gb.set_button("a", true)
+    gb.set_button("start", true)
+    gb.step_frame()
+    check_hex("Joypad A+Start active-low = 0x06", gb.read_mem(0xC002), 0x06)
+    check_hex("Joypad deselected still 0x0F", gb.read_mem(0xC003), 0x0F)
+
+    gb.clear_buttons()
+    gb.step_frame()
+    check_hex("Joypad cleared D-pad = 0x0F", gb.read_mem(0xC001), 0x0F)
+    check_hex("Joypad cleared Buttons = 0x0F", gb.read_mem(0xC002), 0x0F)
+
+    # Authentic Joypad IRQ (0x60): select P14/P15 low (0x00) and wake HALT on press
+    alloc jirq_src := list_join([
+        "org 0x0060",
+        "    jp joy_isr",
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+        "    ld [0xC000], a",
+        "    ldh [0x00], a",         # P1 = 0x00 (select both D-pad & Buttons!)
+        "    ldh [0x0F], a",
+        "    ld a, 0x10",            # IE = Joypad IRQ
+        "    ldh [0xFF], a",
+        "    ei",
+        "wait_joy:",
+        "    halt",
+        "    nop",
+        "    jr wait_joy",
+        "joy_isr:",
+        "    push hl",
+        "    ld hl, 0xC000",
+        "    inc [hl]",
+        "    pop hl",
+        "    reti",
+    ], "\n")
+    alloc jirq_rom := asm.assemble_rom(jirq_src, {title: "JOY IRQ", cgb: 0x00})
+    gb.init(jirq_rom)
+    gb.clear_buttons()
+    gb.step_cycles(4096)
+    check_eq("Joypad idle IRQ count = 0", gb.read_mem(0xC000), 0)
+    check_true("Joypad CPU halted waiting for input", gb.get_regs().halted)
+    gb.set_button("right", true)
+    gb.step_cycles(4096)
+    check_eq("Joypad IRQ 0x60 fired on D-pad press", gb.read_mem(0xC000), 1)
+    gb.set_button("a", true)
+    gb.step_cycles(4096)
+    check_eq("Joypad IRQ 0x60 fired on Button press", gb.read_mem(0xC000), 2)
+    gb.clear_buttons()
+
+    # --- Part B: Standalone Serial + Link-Mode Serial API ---
+    alloc ser_src := list_join([
+        "org 0x0058",
+        "    jp ser_isr",
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+        "    ld [0xC010], a",        # irq count
+        "    ldh [0x0F], a",
+        "    ld a, 0x08",            # IE = Serial IRQ
+        "    ldh [0xFF], a",
+        "    ei",
+        # Send 'O' (0x4F)
+        "    ld a, 0x4F",
+        "    ldh [0x01], a",
+        "    ld a, 0x81",
+        "    ldh [0x02], a",
+        ".w1:",
+        "    ldh a, [0x02]",
+        "    bit 7, a",
+        "    jr nz, .w1",
+        # Send 'K' (0x4B)
+        "    ld a, 0x4B",
+        "    ldh [0x01], a",
+        "    ld a, 0x81",
+        "    ldh [0x02], a",
+        ".w2:",
+        "    ldh a, [0x02]",
+        "    bit 7, a",
+        "    jr nz, .w2",
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    jr done",
+        "ser_isr:",
+        "    push af",
+        "    push hl",
+        "    ld hl, 0xC010",
+        "    inc [hl]",
+        "    ld a, [hl]",
+        "    cp 1",
+        "    jr nz, .s2",
+        "    ldh a, [0x01]",
+        "    ld [0xC011], a",
+        "    jr .sdone",
+        ".s2:",
+        "    ldh a, [0x01]",
+        "    ld [0xC012], a",
+        ".sdone:",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+    ], "\n")
+    alloc ser_rom := asm.assemble_rom(ser_src, {title: "SER TEST", cgb: 0x00})
+
+    # Standalone mode
+    gb.set_link_mode(false)
+    check_true("Serial standalone ROM completed", run_until_done(ser_rom, 200_000))
+    alloc sout := gb.serial_take_out()
+    check_eq("Serial standalone take_out == 'OK'", bytes_to_string(sout), "OK")
+    check_eq("Serial take_out drained log", length(gb.serial_take_out()), 0)
+    check_eq("Serial standalone IRQ fired twice", gb.read_mem(0xC010), 2)
+    check_hex("Serial standalone reply 0 == 0xFF", gb.read_mem(0xC011), 0xFF)
+    check_hex("Serial standalone reply 1 == 0xFF", gb.read_mem(0xC012), 0xFF)
+
+    # Link mode: Master API (serial_pending_out / serial_complete_master)
+    gb.init(ser_rom)
+    gb.set_link_mode(true)
+    alloc steps := 0
+    loop steps < 50 and gb.serial_pending_out() < 0 {
+        gb.step_cycles(1024)
+        steps += 1
+    }
+    check_hex("Serial link master pending byte 0 = 'O'", gb.serial_pending_out(), 0x4F)
+    gb.serial_complete_master(0x6F)
+    check_eq("Serial link pending cleared after complete", gb.serial_pending_out(), -1)
+
+    steps := 0
+    loop steps < 50 and gb.serial_pending_out() < 0 {
+        gb.step_cycles(1024)
+        steps += 1
+    }
+    check_hex("Serial link master pending byte 1 = 'K'", gb.serial_pending_out(), 0x4B)
+    gb.serial_complete_master(0x6B)
+
+    steps := 0
+    loop steps < 50 and gb.read_mem(0xCFFF) != 0xAA {
+        gb.step_cycles(1024)
+        steps += 1
+    }
+    check_eq("Serial link master IRQ count == 2", gb.read_mem(0xC010), 2)
+    check_hex("Serial link master received 'o'", gb.read_mem(0xC011), 0x6F)
+    check_hex("Serial link master received 'k'", gb.read_mem(0xC012), 0x6B)
+    gb.set_link_mode(false)
+
+    # Link mode: Slave API (serial_receive)
+    alloc slv_src := list_join([
+        "org 0x0058",
+        "    jp slv_isr",
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    xor a",
+        "    ldh [0x40], a",
+        "    ld sp, 0xDFF0",
+        "    ld [0xC020], a",
+        "    ld [0xC021], a",
+        "    ldh [0x0F], a",
+        "    ld a, 0x5A",
+        "    ldh [0x01], a",         # preload SB = 0x5A
+        "    ld a, 0x80",
+        "    ldh [0x02], a",         # arm external clock SC = 0x80
+        "    ld a, 0x08",
+        "    ldh [0xFF], a",         # IE = Serial
+        "    ei",
+        "wait:",
+        "    halt",
+        "    nop",
+        "    jr wait",
+        "slv_isr:",
+        "    push af",
+        "    push hl",
+        "    ldh a, [0x01]",
+        "    ld [0xC020], a",
+        "    ld hl, 0xC021",
+        "    inc [hl]",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+    ], "\n")
+    alloc slv_rom := asm.assemble_rom(slv_src, {title: "SLV TEST", cgb: 0x00})
+    gb.init(slv_rom)
+    gb.step_cycles(2048)
+    alloc prev_sb := gb.serial_receive(0xA5)
+    check_hex("Serial slave returned preloaded 0x5A", prev_sb, 0x5A)
+    gb.step_cycles(2048)
+    check_eq("Serial slave IRQ fired once", gb.read_mem(0xC021), 1)
+    check_hex("Serial slave received 0xA5", gb.read_mem(0xC020), 0xA5)
+    check_hex("Serial slave idle returns 0xFF", gb.serial_receive(0x99), 0xFF)
+
+    # --- Part C: Save States ("OGBS" v1) bit-exact determinism ---
+    alloc drom := demo.build_demo_rom()
+    gb.init(drom)
+    gb.clear_buttons()
+    alloc fi := 0
+    loop fi < 20 {
+        gb.step_frame()
+        fi += 1
+    }
+    alloc snap := gb.save_state()
+    check_true("Save state magic OGBS v1",
+        snap[0] == 0x4F and snap[1] == 0x47 and snap[2] == 0x42 and snap[3] == 0x53 and snap[4] == 1)
+
+    # Reference: advance 10 frames (frames 21..30) with no input
+    fi := 0
+    loop fi < 10 {
+        gb.step_frame()
+        fi += 1
+    }
+    alloc ref_fb := gb.fb_crc32()
+    alloc ref_au := gb.audio_crc32()
+
+    # Load snapshot, diverge for 30 frames with button input
+    check_true("load_state #1 succeeds", gb.load_state(snap))
+    gb.set_button("right", true)
+    gb.set_button("a", true)
+    fi := 0
+    loop fi < 15 {
+        gb.step_frame()
+        fi += 1
+    }
+    gb.clear_buttons()
+    gb.set_button("up", true)
+    fi := 0
+    loop fi < 15 {
+        gb.step_frame()
+        fi += 1
+    }
+    alloc div_fb := gb.fb_crc32()
+    check_true("State diverged after 30 frames with input", div_fb != ref_fb)
+
+    # Restore snapshot, clear buttons, advance 10 frames -> bit-exact match!
+    gb.clear_buttons()
+    check_true("load_state #2 succeeds", gb.load_state(snap))
+    fi := 0
+    loop fi < 10 {
+        gb.step_frame()
+        fi += 1
+    }
+    check_hex("Save state bit-exact fb_crc32 match", gb.fb_crc32(), ref_fb)
+    check_hex("Save state bit-exact audio_crc32 match", gb.audio_crc32(), ref_au)
+    check_true("load_state rejects corrupt buffer", not gb.load_state(to_bytes([1, 2, 3, 4])))
+    return none
+}
+
+# === 10. STAR BOY Built-In Demo ROM + PNG Encoder ============================
+
+proc count_unique_colors(fb) {
+    alloc seen := {}
+    alloc i := 0
+    alloc n := length(fb)
+    loop i < n {
+        alloc k := f"{fb[i]}"
+        if not has_key(seen, k) {
+            seen[k] := true
+        }
+        i += 1
+    }
+    return length(dict_keys(seen))
+}
+
+proc read_be32(buf, off) {
+    return (buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]
+}
+
+proc test_demo_game() {
+    alloc rom := demo.build_demo_rom()
+    check_eq("STAR BOY ROM size == 32768", length(rom), 32768)
+
+    alloc hdr := gb.parse_header(rom)
+    check_eq("STAR BOY title", hdr.title, "STAR BOY")
+    check_hex("STAR BOY cgb_flag == 0x80 (dual)", hdr.cgb_flag, 0x80)
+    check_true("STAR BOY is_gbc", hdr.is_gbc)
+    check_true("STAR BOY header checksum OK", hdr.header_ok)
+    check_true("STAR BOY global checksum OK", hdr.global_ok)
+    check_hex("STAR BOY Nintendo logo start", rom[0x0104], 0xCE)
+    check_hex("STAR BOY Nintendo logo byte 1", rom[0x0105], 0xED)
+    check_hex("STAR BOY Nintendo logo end", rom[0x0133], 0x3E)
+
+    # --- GBC Mode: 30 frames ---
+    gb.init(rom)
+    gb.clear_buttons()
+    check_true("STAR BOY booted in GBC mode", gb.get_regs().is_gbc)
+
+    alloc max_amp := 0
+    alloc fi := 0
+    loop fi < 30 {
+        gb.step_frame()
+        alloc m := measure_audio_lr()
+        if m.max_l > max_amp { max_amp := m.max_l }
+        if m.max_r > max_amp { max_amp := m.max_r }
+        fi += 1
+    }
+
+    alloc gbc_fb := gb.get_fb()[:]
+    alloc gbc_colors := count_unique_colors(gbc_fb)
+    check_eq("STAR BOY framebuffer size", length(gbc_fb), 160 * 144)
+    check_true("STAR BOY GBC colorful (>= 8 unique colors)", gbc_colors >= 8)
+    check_true("STAR BOY GBC fb_crc32 non-zero", gb.fb_crc32() != 0)
+    check_true("STAR BOY GBC chiptune audio non-zero", max_amp > 500)
+
+    # --- Joypad movement + Pause / Unpause ---
+    check_eq("STAR BOY initial state == 0 (playing)", gb.read_mem(0xC103), 0)
+    alloc ship_x0 := gb.read_mem(0xC109)
+    gb.set_button("right", true)
+    fi := 0
+    loop fi < 10 {
+        gb.step_frame()
+        fi += 1
+    }
+    alloc ship_x1 := gb.read_mem(0xC109)
+    check_true("STAR BOY ship moved right", ship_x1 > ship_x0)
+
+    gb.set_button("right", false)
+    gb.set_button("left", true)
+    fi := 0
+    loop fi < 10 {
+        gb.step_frame()
+        fi += 1
+    }
+    alloc ship_x2 := gb.read_mem(0xC109)
+    check_true("STAR BOY ship moved left", ship_x2 < ship_x1)
+    gb.clear_buttons()
+    gb.step_frame()
+    gb.step_frame()
+
+    # Press Start -> Pause
+    gb.set_button("start", true)
+    gb.step_frame()
+    gb.step_frame()
+    gb.set_button("start", false)
+    check_eq("STAR BOY Start pauses game (state=1)", gb.read_mem(0xC103), 1)
+    alloc scy_p0 := gb.read_mem(0xC102)
+    fi := 0
+    loop fi < 5 {
+        gb.step_frame()
+        fi += 1
+    }
+    check_eq("STAR BOY scroll frozen while paused", gb.read_mem(0xC102), scy_p0)
+
+    # Press Start again -> Unpause
+    gb.set_button("start", true)
+    gb.step_frame()
+    gb.step_frame()
+    gb.set_button("start", false)
+    check_eq("STAR BOY Start unpauses game (state=0)", gb.read_mem(0xC103), 0)
+    fi := 0
+    loop fi < 5 {
+        gb.step_frame()
+        fi += 1
+    }
+    check_true("STAR BOY scroll resumed after unpause", gb.read_mem(0xC102) != scy_p0)
+    gb.clear_buttons()
+
+    # --- DMG Mode: 30 frames (patch CGB flag 0x0143 -> 0x00) ---
+    alloc dmg_rom := rom[:]
+    dmg_rom[0x0143] := 0x00
+    alloc hchk := 0
+    alloc hi := 0x0134
+    loop hi <= 0x014C {
+        hchk := (hchk - dmg_rom[hi] - 1) & 0xFF
+        hi += 1
+    }
+    dmg_rom[0x014D] := hchk
+
+    gb.init(dmg_rom)
+    gb.set_palette(0)
+    check_true("STAR BOY DMG mode is_gbc == false", not gb.get_regs().is_gbc)
+    alloc dmg_amp := 0
+    fi := 0
+    loop fi < 30 {
+        gb.step_frame()
+        alloc m := measure_audio_lr()
+        if m.max_l > dmg_amp { dmg_amp := m.max_l }
+        fi += 1
+    }
+    alloc dmg_colors := count_unique_colors(gb.get_fb())
+    check_true("STAR BOY DMG 3..4 shades rendered", dmg_colors >= 3 and dmg_colors <= 4)
+    check_true("STAR BOY DMG audio non-zero", dmg_amp > 500)
+
+    # --- PNG Encoding Verification ---
+    alloc png_data := png.encode_png(gbc_fb, 160, 144)
+    alloc plen := length(png_data)
+    check_true("PNG size > 69000 bytes", plen > 69000)
+
+    # 8-byte PNG signature
+    alloc sig_hi := png_data[0] == 0x89 and png_data[1] == 0x50 and png_data[2] == 0x4E and png_data[3] == 0x47
+    alloc sig_lo := png_data[4] == 0x0D and png_data[5] == 0x0A and png_data[6] == 0x1A and png_data[7] == 0x0A
+    check_true("PNG magic signature valid", sig_hi and sig_lo)
+
+    # Walk chunks: IHDR -> IDAT -> IEND
+    alloc pos := 8
+    alloc ihdr_ok := false
+    alloc idat_ok := false
+    alloc iend_ok := false
+    loop pos + 12 <= plen {
+        alloc clen := read_be32(png_data, pos)
+        alloc tag := bytes_to_string(png_data[pos + 4:pos + 8])
+        if tag == "IHDR" {
+            alloc w := read_be32(png_data, pos + 8)
+            alloc h := read_be32(png_data, pos + 12)
+            ihdr_ok := clen == 13 and w == 160 and h == 144 and png_data[pos + 16] == 8 and png_data[pos + 17] == 2
+        } elif tag == "IDAT" {
+            idat_ok := clen > 0 and png_data[pos + 8] == 0x78 and png_data[pos + 9] == 0x01
+        } elif tag == "IEND" {
+            alloc crc := read_be32(png_data, pos + 8)
+            iend_ok := clen == 0 and crc == 0xAE426082
+        }
+        pos += 12 + clen
+    }
+    check_true("PNG IHDR chunk valid (160x144 8-bit RGB)", ihdr_ok)
+    check_true("PNG IDAT chunk valid (zlib header)", idat_ok)
+    check_true("PNG IEND chunk valid (CRC 0xAE426082)", iend_ok)
+    check_eq("PNG chunk stream ends cleanly at EOF", pos, plen)
+    return none
+}
+
+# === 11. Game Link Cable Test ROM Generator (Master & Slave) =================
+
+proc build_link_master_rom() {
+    # Sends 'A', 'B', 'C' via internal clock (SC=0x81) spaced a few frames apart,
+    # records each received reply byte from the peer into WRAM 0xC000..0xC002,
+    # then emits ":<r0><r1><r2>\n" over serial so --serial prints "ABC:abc\n".
+    alloc src := list_join([
+        "org 0x0040",
+        "    jp vbl_isr",
+        "org 0x0058",
+        "    jp ser_isr",
+
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    ld sp, 0xDFF0",
+        "    xor a",
+        "    ld [0xC000], a",
+        "    ld [0xC001], a",
+        "    ld [0xC002], a",
+        "    ld [0xC010], a",        # frame counter
+        "    ld [0xC011], a",        # rx count
+        "    ld [0xC012], a",        # serial done flag
+        "    ldh [0x0F], a",
+        "    ld a, 0x91",            # LCD on (for VBlank frame pacing)
+        "    ldh [0x40], a",
+        "    ld a, 0x09",            # IE = VBlank + Serial
+        "    ldh [0xFF], a",
+        "    ei",
+
+        # Wait 10 frames so Slave is booted & armed
+        "    ld b, 10",
+        "    call wait_frames",
+
+        # Exchange 3 bytes: 'A' (0x41), 'B' (0x42), 'C' (0x43)
+        "    ld a, 0x41",
+        "    call xfer_byte",
+        "    ld b, 5",
+        "    call wait_frames",
+
+        "    ld a, 0x42",
+        "    call xfer_byte",
+        "    ld b, 5",
+        "    call wait_frames",
+
+        "    ld a, 0x43",
+        "    call xfer_byte",
+        "    ld b, 5",
+        "    call wait_frames",
+
+        # Emit ":<rx0><rx1><rx2>\n" on serial log
+        "    ld a, 0x01",            # VBlank only during report
+        "    ldh [0xFF], a",
+        "    ld a, 0x3A",            # ':'
+        "    call emit_byte",
+        "    ld a, [0xC000]",
+        "    call emit_byte",
+        "    ld a, [0xC001]",
+        "    call emit_byte",
+        "    ld a, [0xC002]",
+        "    call emit_byte",
+        "    ld a, 0x0A",            # '\n'
+        "    call emit_byte",
+
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    halt",
+        "    nop",
+        "    jr done",
+
+        "wait_frames:",
+        "    ld a, [0xC010]",
+        "    ld c, a",
+        ".wf_wait:",
+        "    halt",
+        "    nop",
+        "    ld a, [0xC010]",
+        "    cp c",
+        "    jr z, .wf_wait",
+        "    dec b",
+        "    jr nz, wait_frames",
+        "    ret",
+
+        "xfer_byte:",
+        "    ld d, a",
+        "    xor a",
+        "    ld [0xC012], a",
+        "    ld a, d",
+        "    ldh [0x01], a",
+        "    ld a, 0x81",
+        "    ldh [0x02], a",
+        "    ld b, 30",              # up to 30-frame timeout
+        ".xf_wait:",
+        "    ld a, [0xC012]",
+        "    or a",
+        "    ret nz",
+        "    ld a, [0xC010]",
+        "    ld c, a",
+        ".xf_tick:",
+        "    halt",
+        "    nop",
+        "    ld a, [0xC012]",
+        "    or a",
+        "    ret nz",
+        "    ld a, [0xC010]",
+        "    cp c",
+        "    jr z, .xf_tick",
+        "    dec b",
+        "    jr nz, .xf_wait",
+        "    ret",
+
+        "emit_byte:",
+        "    ldh [0x01], a",
+        "    ld a, 0x81",
+        "    ldh [0x02], a",
+        "    ld b, 3",
+        "    call wait_frames",
+        "    ret",
+
+        "vbl_isr:",
+        "    push af",
+        "    push hl",
+        "    ld hl, 0xC010",
+        "    inc [hl]",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+
+        "ser_isr:",
+        "    push af",
+        "    push hl",
+        "    ld a, [0xC011]",
+        "    cp 3",
+        "    jr nc, .si_skip",
+        "    ld h, 0xC0",
+        "    ld l, a",
+        "    inc a",
+        "    ld [0xC011], a",
+        "    ldh a, [0x01]",
+        "    ld [hl], a",
+        ".si_skip:",
+        "    ld a, 1",
+        "    ld [0xC012], a",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+    ], "\n")
+    return asm.assemble_rom(src, {title: "LINK MASTER", cgb: 0x00})
+}
+
+proc build_link_slave_rom() {
+    # Pre-loads SB='a' (0x61), arms SC=0x80 (external clock), receives 3 bytes
+    # from Master via Serial IRQ (0x58) while replying 'a', 'b', 'c', then after
+    # Master's report finishes, emits ":<rx0><rx1><rx2>\n" (":ABC\n") on serial.
+    alloc src := list_join([
+        "org 0x0040",
+        "    jp vbl_isr",
+        "org 0x0058",
+        "    jp ser_isr",
+
+        "org 0x0150",
+        "start:",
+        "    di",
+        "    ld sp, 0xDFF0",
+        "    xor a",
+        "    ld [0xC000], a",
+        "    ld [0xC001], a",
+        "    ld [0xC002], a",
+        "    ld [0xC010], a",        # frame counter
+        "    ld [0xC011], a",        # rx count
+        "    ld [0xC012], a",        # all-3-received flag
+        "    ldh [0x0F], a",
+        "    ld a, 0x91",            # LCD on (for VBlank frame pacing)
+        "    ldh [0x40], a",
+        # Pre-load first reply 'a' (0x61) and arm external clock (SC=0x80)
+        "    ld a, 0x61",
+        "    ldh [0x01], a",
+        "    ld a, 0x80",
+        "    ldh [0x02], a",
+        "    ld a, 0x09",            # IE = VBlank + Serial
+        "    ldh [0xFF], a",
+        "    ei",
+
+        # Wait until all 3 bytes are received from Master
+        ".wait_rx:",
+        "    halt",
+        "    nop",
+        "    ld a, [0xC012]",
+        "    or a",
+        "    jr z, .wait_rx",
+
+        # Wait 25 frames so Master finishes emitting its summary cleanly
+        "    ld a, 0x01",            # VBlank only now
+        "    ldh [0xFF], a",
+        "    ld b, 25",
+        "    call wait_frames",
+
+        # Emit ":<rx0><rx1><rx2>\n" on serial log
+        "    ld a, 0x3A",            # ':'
+        "    call emit_byte",
+        "    ld a, [0xC000]",
+        "    call emit_byte",
+        "    ld a, [0xC001]",
+        "    call emit_byte",
+        "    ld a, [0xC002]",
+        "    call emit_byte",
+        "    ld a, 0x0A",            # '\n'
+        "    call emit_byte",
+
+        "    ld a, 0xAA",
+        "    ld [0xCFFF], a",
+        "done:",
+        "    halt",
+        "    nop",
+        "    jr done",
+
+        "wait_frames:",
+        "    ld a, [0xC010]",
+        "    ld c, a",
+        ".wf_wait:",
+        "    halt",
+        "    nop",
+        "    ld a, [0xC010]",
+        "    cp c",
+        "    jr z, .wf_wait",
+        "    dec b",
+        "    jr nz, wait_frames",
+        "    ret",
+
+        "emit_byte:",
+        "    ldh [0x01], a",
+        "    ld a, 0x81",
+        "    ldh [0x02], a",
+        "    ld b, 3",
+        "    call wait_frames",
+        "    ret",
+
+        "vbl_isr:",
+        "    push af",
+        "    push hl",
+        "    ld hl, 0xC010",
+        "    inc [hl]",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+
+        "ser_isr:",
+        "    push af",
+        "    push hl",
+        "    ld a, [0xC011]",
+        "    cp 3",
+        "    jr nc, .si_done",
+        "    ld h, 0xC0",
+        "    ld l, a",
+        "    inc a",
+        "    ld [0xC011], a",
+        "    ldh a, [0x01]",
+        "    ld [hl], a",
+        "    ; Arm next reply byte: count 1 -> 'b', count 2 -> 'c', count 3 -> done",
+        "    ld a, [0xC011]",
+        "    cp 1",
+        "    jr z, .arm_b",
+        "    cp 2",
+        "    jr z, .arm_c",
+        "    ld a, 1",
+        "    ld [0xC012], a",
+        "    jr .si_done",
+        ".arm_b:",
+        "    ld a, 0x62",
+        "    ldh [0x01], a",
+        "    ld a, 0x80",
+        "    ldh [0x02], a",
+        "    jr .si_done",
+        ".arm_c:",
+        "    ld a, 0x63",
+        "    ldh [0x01], a",
+        "    ld a, 0x80",
+        "    ldh [0x02], a",
+        ".si_done:",
+        "    pop hl",
+        "    pop af",
+        "    reti",
+    ], "\n")
+    return asm.assemble_rom(src, {title: "LINK SLAVE", cgb: 0x00})
+}
+
+proc cmd_link_rom(role, out_path) {
+    alloc rom := to_bytes([])
+    if role == "master" {
+        rom := build_link_master_rom()
+    } elif role == "slave" {
+        rom := build_link_slave_rom()
+    } else {
+        emit f"Unknown link_rom role: {role} (expected master or slave)"
+        exit(1)
+    }
+    alloc fh := file_open(out_path, "wb")
+    file_write(fh, rom)
+    file_close(fh)
+    emit f"Wrote {role} link ROM ({length(rom)} bytes) to {out_path}"
+    return none
+}
+
+# === CLI Dispatch ============================================================
+
+proc run_subcommand(cmd) {
+    reset_counts()
+    if cmd == "cpu_alu" {
+        test_cpu_alu()
+    } elif cmd == "cpu_cb" {
+        test_cpu_cb()
+    } elif cmd == "cpu_ctrl" {
+        test_cpu_ctrl()
+    } elif cmd == "timer" {
+        test_timer()
+    } elif cmd == "mappers" {
+        test_mappers()
+    } elif cmd == "ppu_dmg" {
+        test_ppu_dmg()
+    } elif cmd == "ppu_gbc" {
+        test_ppu_gbc()
+    } elif cmd == "apu" {
+        test_apu()
+    } elif cmd == "joypad_serial_state" {
+        test_joypad_serial_state()
+    } elif cmd == "demo_game" {
+        test_demo_game()
+    } else {
+        emit f"Unknown subcommand: {cmd}"
+        exit(2)
+    }
+    return report_suite(cmd)
+}
+
+if length(args) < 2 {
+    emit "Usage: verify.omg <cpu_alu|cpu_cb|cpu_ctrl|timer|mappers|ppu_dmg|ppu_gbc|apu|joypad_serial_state|demo_game|link_rom|all>"
+    exit(2)
+}
+
+alloc sub := args[1]
+if sub == "link_rom" {
+    if length(args) < 4 {
+        emit "Usage: verify.omg link_rom <master|slave> <out_path>"
+        exit(2)
+    }
+    cmd_link_rom(args[2], args[3])
+    exit(0)
+}
+
+if sub == "all" {
+    alloc subs := [
+        "cpu_alu", "cpu_cb", "cpu_ctrl", "timer", "mappers",
+        "ppu_dmg", "ppu_gbc", "apu", "joypad_serial_state", "demo_game",
+    ]
+    alloc all_ok := true
+    for s in subs {
+        if not run_subcommand(s) {
+            all_ok := false
+        }
+    }
+    if not all_ok {
+        exit(1)
+    }
+    exit(0)
+}
+
+if not run_subcommand(sub) {
+    exit(1)
+}

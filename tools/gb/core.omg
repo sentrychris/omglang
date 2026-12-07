@@ -1,0 +1,3732 @@
+;;;omg
+
+# tools/gb/core.omg
+#
+# Hardware-accurate Game Boy (DMG) + Game Boy Color (GBC) emulation core.
+#
+# Single-module design so all hot CPU, MMU, Timer, PPU, and APU calls compile
+# to direct intra-module CALLs with zero per-frame allocations.
+
+# === Lookup Tables ===========================================================
+
+# Five selectable DMG palettes (4 RGB888 shades each, lightest to darkest).
+alloc DMG_PALETTES := [
+    # 0: Classic Olive
+    0xE0F8D0, 0x88C070, 0x346856, 0x081820,
+    # 1: Pocket Gray
+    0xF8F8F8, 0xA8A8A8, 0x585858, 0x101010,
+    # 2: Mint
+    0xE8F8E0, 0x90C890, 0x407860, 0x102820,
+    # 3: Amber
+    0xFFF0B0, 0xD89830, 0x884810, 0x281000,
+    # 4: SGB Warm
+    0xF8E8C8, 0xD89058, 0x884830, 0x201818,
+]
+
+# APU pulse duty waveforms (4 duty modes x 8 steps).
+alloc DUTY_TBL := to_bytes([
+    0, 0, 0, 0, 0, 0, 0, 1,
+    1, 0, 0, 0, 0, 0, 0, 1,
+    1, 0, 0, 0, 0, 1, 1, 1,
+    0, 1, 1, 1, 1, 1, 1, 0,
+])
+
+# CH4 noise base divisors indexed by NR43 bits 2..0.
+alloc NOISE_DIV := [8, 16, 32, 48, 64, 80, 96, 112]
+
+# Timer TAC clock select -> sys_div bit index and falling-edge shift (bit + 1).
+alloc TAC_BIT   := [9, 3, 5, 7]
+alloc TAC_SHIFT := [10, 4, 6, 8]
+
+# Precomputed RGB555 -> RGB888 lookup tables for GBC (raw and LCD-corrected).
+alloc cgb_lut_raw := list_repeat(0, 32768)
+alloc cgb_lut_lcd := list_repeat(0, 32768)
+alloc cgb_luts_ready := false
+alloc cgb_active_lut := cgb_lut_lcd
+
+# Standard IEEE 802.3 CRC-32 table (lazily built once).
+alloc crc32_tbl := list_repeat(0, 256)
+alloc crc32_ready := false
+
+# === Memory Buffers & Pre-Allocated Scratch ==================================
+
+alloc rom := bytes_repeat(0, 32768)
+alloc vram := bytes_repeat(0, 16384)
+alloc wram := bytes_repeat(0, 32768)
+alloc eram := bytes_repeat(0, 0)
+alloc oam := bytes_repeat(0, 160)
+alloc hram := bytes_repeat(0, 128)
+alloc io := bytes_repeat(0, 128)
+alloc bg_cram := bytes_repeat(0, 64)
+alloc obj_cram := bytes_repeat(0, 64)
+alloc wave_ram := bytes_repeat(0, 16)
+
+# Framebuffer (160x144 RGB888 ints) and stereo PCM buffer (reused every frame).
+alloc fb := list_repeat(0, 160 * 144)
+alloc audio_buf := list_repeat(0, 4096)
+alloc audio_len := 0
+
+# PPU per-scanline scratch buffers (zero per-frame allocations).
+alloc bg_color_idx := bytes_repeat(0, 160)
+alloc bg_prio := bytes_repeat(0, 160)
+alloc oam_idx_buf := list_repeat(0, 10)
+alloc oam_x_buf := list_repeat(0, 10)
+alloc obj_drawn := list_repeat(0, 160)
+alloc obj_stamp := 0
+
+# Pre-decoded RGB palette caches (updated on palette register writes).
+alloc dmg_bgp_rgb := [0xE0F8D0, 0x88C070, 0x346856, 0x081820]
+alloc dmg_obp0_rgb := [0xE0F8D0, 0x88C070, 0x346856, 0x081820]
+alloc dmg_obp1_rgb := [0xE0F8D0, 0x88C070, 0x346856, 0x081820]
+alloc dmg_shade0_rgb := 0xE0F8D0
+alloc bg_pal_rgb := list_repeat(0xFFFFFF, 32)
+alloc obj_pal_rgb := list_repeat(0xFFFFFF, 32)
+alloc dmg_palette_idx := 0
+alloc cgb_use_lcd := true
+
+# === Cartridge / MBC / RTC State =============================================
+
+alloc is_gbc := false
+alloc cart_type := 0
+alloc mbc_kind := 0
+alloc rom_banks := 2
+alloc ram_banks := 0
+alloc ram_size := 0
+alloc has_battery := false
+alloc has_rtc := false
+alloc sram_dirty_flag := false
+
+alloc mbc_ram_enable := false
+alloc mbc_rom_lo := 1
+alloc mbc_rom_hi := 0
+alloc mbc_mode := 0
+alloc mbc_ram_reg := 0
+alloc mbc_rtc_sel := 0
+alloc mbc_rtc_latch := 0
+
+alloc rom0_bank := 0
+alloc romx_bank := 1
+alloc eram_bank := 0
+
+# Precomputed base offsets for fast memory reads/writes.
+alloc rom0_base := 0
+alloc romx_off := 0
+alloc vram_off := -0x8000
+alloc wramx_off := 4096 - 0xD000
+alloc eram_off := -0xA000
+
+# MBC3 Real-Time Clock (live and latched registers).
+alloc rtc_s := 0
+alloc rtc_m := 0
+alloc rtc_h := 0
+alloc rtc_dl := 0
+alloc rtc_dh := 0
+alloc rtc_lat_s := 0
+alloc rtc_lat_m := 0
+alloc rtc_lat_h := 0
+alloc rtc_lat_dl := 0
+alloc rtc_lat_dh := 0
+alloc rtc_last_ms := 0
+
+# === CPU State ===============================================================
+
+alloc reg_a := 0x01
+alloc reg_f := 0xB0
+alloc reg_b := 0x00
+alloc reg_c := 0x13
+alloc reg_d := 0x00
+alloc reg_e := 0xD8
+alloc reg_h := 0x01
+alloc reg_l := 0x4D
+alloc reg_sp := 0xFFFE
+alloc reg_pc := 0x0100
+
+alloc ime := 0
+alloc ime_delay := 0
+alloc halted := false
+alloc halt_bug := false
+alloc double_speed := false
+alloc speed_switch := false
+alloc total_cycles := 0
+
+# === Interrupts, Joypad, Serial, Timer =======================================
+
+alloc reg_ie := 0x00
+alloc reg_if := 0x01
+
+alloc reg_p1 := 0x30
+alloc joy_dpad := 0x0F
+alloc joy_btns := 0x0F
+
+alloc reg_sb := 0x00
+alloc reg_sc := 0x7E
+alloc serial_active := false
+alloc serial_timer := 0
+alloc serial_link_mode := false
+alloc serial_pending_byte := -1
+alloc serial_out_log := to_bytes([])
+
+alloc sys_div := 0xABCC
+alloc reg_tima := 0x00
+alloc reg_tma := 0x00
+alloc reg_tac := 0x00
+
+# === PPU & GBC Banking / HDMA ================================================
+
+alloc vram_bank := 0
+alloc wram_bank_reg := 0
+alloc wram_bank := 1
+
+alloc hdma_src := 0x0000
+alloc hdma_dst := 0x8000
+alloc hdma_remain := 0
+alloc hdma_active := false
+
+alloc reg_bcps := 0x00
+alloc reg_ocps := 0x00
+alloc reg_opri := 0x00
+
+alloc reg_lcdc := 0x91
+alloc reg_stat := 0x00
+alloc reg_scy := 0x00
+alloc reg_scx := 0x00
+alloc reg_ly := 0x00
+alloc reg_lyc := 0x00
+alloc reg_bgp := 0xFC
+alloc reg_obp0 := 0xFF
+alloc reg_obp1 := 0xFF
+alloc reg_wy := 0x00
+alloc reg_wx := 0x00
+
+alloc ppu_dot := 0
+alloc ppu_mode := 2
+alloc ppu_next_event := 80
+alloc win_line := 0
+alloc wy_triggered := false
+alloc stat_irq_line := false
+alloc frame_vblank_hit := false
+
+# === APU State ===============================================================
+
+alloc apu_power := true
+alloc apu_pending := 0
+alloc apu_fs_timer := 8192
+alloc apu_fs_step := 0
+alloc apu_sample_acc := 0
+alloc apu_cap_l := 0
+alloc apu_cap_r := 0
+
+alloc nr10 := 0x80
+alloc nr11 := 0xBF
+alloc nr12 := 0xF3
+alloc nr13 := 0xFF
+alloc nr14 := 0xBF
+alloc nr21 := 0x3F
+alloc nr22 := 0x00
+alloc nr23 := 0xFF
+alloc nr24 := 0xBF
+alloc nr30 := 0x7F
+alloc nr31 := 0xFF
+alloc nr32 := 0x9F
+alloc nr33 := 0xFF
+alloc nr34 := 0xBF
+alloc nr41 := 0xFF
+alloc nr42 := 0x00
+alloc nr43 := 0x00
+alloc nr44 := 0xBF
+alloc nr50 := 0x77
+alloc nr51 := 0xF3
+
+# CH1 (Pulse + Sweep)
+alloc ch1_on := false
+alloc ch1_freq := 0
+alloc ch1_period := 8192
+alloc ch1_timer := 8192
+alloc ch1_duty := 2
+alloc ch1_duty_pos := 0
+alloc ch1_vol := 0
+alloc ch1_env_timer := 0
+alloc ch1_len := 0
+alloc ch1_len_en := false
+alloc ch1_sweep_shadow := 0
+alloc ch1_sweep_timer := 0
+alloc ch1_sweep_en := false
+alloc ch1_sweep_neg_used := false
+
+# CH2 (Pulse)
+alloc ch2_on := false
+alloc ch2_freq := 0
+alloc ch2_period := 8192
+alloc ch2_timer := 8192
+alloc ch2_duty := 0
+alloc ch2_duty_pos := 0
+alloc ch2_vol := 0
+alloc ch2_env_timer := 0
+alloc ch2_len := 0
+alloc ch2_len_en := false
+
+# CH3 (Wave)
+alloc ch3_on := false
+alloc ch3_freq := 0
+alloc ch3_period := 4096
+alloc ch3_timer := 4096
+alloc ch3_pos := 0
+alloc ch3_len := 0
+alloc ch3_len_en := false
+
+# CH4 (Noise)
+alloc ch4_on := false
+alloc ch4_period := 8
+alloc ch4_timer := 8
+alloc ch4_lfsr := 0x7FFF
+alloc ch4_vol := 0
+alloc ch4_env_timer := 0
+alloc ch4_len := 0
+alloc ch4_len_en := false
+
+# === Initialization Helpers (LUTs, CRC32, Palettes) ==========================
+
+proc init_cgb_luts() {
+    if cgb_luts_ready {
+        return none
+    }
+    alloc c := 0
+    loop c < 32768 {
+        alloc r5 := c & 0x1F
+        alloc g5 := (c >> 5) & 0x1F
+        alloc b5 := (c >> 10) & 0x1F
+        alloc rr := (r5 << 3) | (r5 >> 2)
+        alloc gg := (g5 << 3) | (g5 >> 2)
+        alloc bb := (b5 << 3) | (b5 >> 2)
+        cgb_lut_raw[c] := (rr << 16) | (gg << 8) | bb
+
+        alloc lr := ((r5 * 26 + g5 * 4 + b5 * 2) * 255) // 992
+        alloc lg := ((g5 * 24 + b5 * 8) * 255) // 992
+        alloc lb := ((r5 * 6 + g5 * 4 + b5 * 22) * 255) // 992
+        cgb_lut_lcd[c] := (lr << 16) | (lg << 8) | lb
+        c += 1
+    }
+    cgb_luts_ready := true
+    if cgb_use_lcd {
+        cgb_active_lut := cgb_lut_lcd
+    } else {
+        cgb_active_lut := cgb_lut_raw
+    }
+}
+
+proc init_crc32_table() {
+    if crc32_ready {
+        return none
+    }
+    alloc i := 0
+    loop i < 256 {
+        alloc v := i
+        alloc k := 0
+        loop k < 8 {
+            if (v & 1) != 0 {
+                v := (v >> 1) ^ 0xEDB88320
+            } else {
+                v := v >> 1
+            }
+            k += 1
+        }
+        crc32_tbl[i] := v
+        i += 1
+    }
+    crc32_ready := true
+}
+
+proc rebuild_dmg_palettes() {
+    alloc base := dmg_palette_idx * 4
+    alloc s0 := DMG_PALETTES[base]
+    alloc s1 := DMG_PALETTES[base + 1]
+    alloc s2 := DMG_PALETTES[base + 2]
+    alloc s3 := DMG_PALETTES[base + 3]
+    dmg_shade0_rgb := s0
+
+    alloc i := 0
+    loop i < 4 {
+        alloc sh := (reg_bgp >> (i * 2)) & 3
+        if sh == 0 { dmg_bgp_rgb[i] := s0 }
+        else if sh == 1 { dmg_bgp_rgb[i] := s1 }
+        else if sh == 2 { dmg_bgp_rgb[i] := s2 }
+        else { dmg_bgp_rgb[i] := s3 }
+
+        alloc o0 := (reg_obp0 >> (i * 2)) & 3
+        if o0 == 0 { dmg_obp0_rgb[i] := s0 }
+        else if o0 == 1 { dmg_obp0_rgb[i] := s1 }
+        else if o0 == 2 { dmg_obp0_rgb[i] := s2 }
+        else { dmg_obp0_rgb[i] := s3 }
+
+        alloc o1 := (reg_obp1 >> (i * 2)) & 3
+        if o1 == 0 { dmg_obp1_rgb[i] := s0 }
+        else if o1 == 1 { dmg_obp1_rgb[i] := s1 }
+        else if o1 == 2 { dmg_obp1_rgb[i] := s2 }
+        else { dmg_obp1_rgb[i] := s3 }
+        i += 1
+    }
+}
+
+proc rebuild_cgb_palettes() {
+    alloc p := 0
+    loop p < 32 {
+        alloc bi := p << 1
+        alloc bc15 := ((bg_cram[bi + 1] & 0x7F) << 8) | bg_cram[bi]
+        bg_pal_rgb[p] := cgb_active_lut[bc15]
+        alloc oc15 := ((obj_cram[bi + 1] & 0x7F) << 8) | obj_cram[bi]
+        obj_pal_rgb[p] := cgb_active_lut[oc15]
+        p += 1
+    }
+}
+
+proc update_mbc_offsets() {
+    if mbc_kind == 1 {
+        alloc lo := mbc_rom_lo & 0x1F
+        if lo == 0 {
+            lo := 1
+        }
+        alloc full := ((mbc_rom_hi & 3) << 5) | lo
+        romx_bank := full % rom_banks
+        if mbc_mode == 1 {
+            rom0_bank := ((mbc_rom_hi & 3) << 5) % rom_banks
+            if ram_banks > 0 {
+                eram_bank := (mbc_rom_hi & 3) % ram_banks
+            } else {
+                eram_bank := 0
+            }
+        } else {
+            rom0_bank := 0
+            eram_bank := 0
+        }
+    } else if mbc_kind == 2 {
+        rom0_bank := 0
+        alloc b2 := mbc_rom_lo & 0x0F
+        if b2 == 0 {
+            b2 := 1
+        }
+        romx_bank := b2 % rom_banks
+        eram_bank := 0
+    } else if mbc_kind == 3 {
+        rom0_bank := 0
+        alloc mask := 0x7F
+        if rom_banks > 128 {
+            mask := 0xFF
+        }
+        alloc b3 := mbc_rom_lo & mask
+        if b3 == 0 {
+            b3 := 1
+        }
+        romx_bank := b3 % rom_banks
+        if mbc_rtc_sel == 0 and ram_banks > 0 {
+            eram_bank := (mbc_ram_reg & 0x07) % ram_banks
+        } else {
+            eram_bank := 0
+        }
+    } else if mbc_kind == 5 {
+        rom0_bank := 0
+        alloc b5 := ((mbc_rom_hi & 1) << 8) | (mbc_rom_lo & 0xFF)
+        romx_bank := b5 % rom_banks
+        if ram_banks > 0 {
+            alloc rmask := 0x0F
+            if cart_type >= 0x1C and cart_type <= 0x1E {
+                rmask := 0x07
+            }
+            eram_bank := (mbc_ram_reg & rmask) % ram_banks
+        } else {
+            eram_bank := 0
+        }
+    } else {
+        rom0_bank := 0
+        romx_bank := 1 % rom_banks
+        eram_bank := 0
+    }
+
+    rom0_base := rom0_bank * 16384
+    romx_off := (romx_bank * 16384) - 0x4000
+    eram_off := (eram_bank * 8192) - 0xA000
+}
+
+# === ROM Header Parser =======================================================
+
+proc parse_header(rom_bytes) {
+    alloc n := length(rom_bytes)
+    alloc cgb_flag := 0
+    if n > 0x0143 {
+        cgb_flag := rom_bytes[0x0143]
+    }
+    alloc gbc := (cgb_flag & 0x80) != 0
+    alloc cgb_only := cgb_flag == 0xC0
+
+    alloc title_end := 0x0143
+    if gbc {
+        title_end := 0x013F
+    } else if n > 0x0143 and rom_bytes[0x0143] >= 0x20 and rom_bytes[0x0143] <= 0x7E {
+        title_end := 0x0144
+    }
+    if title_end > n {
+        title_end := n
+    }
+    alloc title_bytes := to_bytes([])
+    alloc ti := 0x0134
+    loop ti < title_end {
+        alloc ch := rom_bytes[ti]
+        if ch == 0 {
+            break
+        }
+        if ch >= 0x20 and ch <= 0x7E {
+            append(title_bytes, ch)
+        }
+        ti += 1
+    }
+    alloc title := bytes_to_string(title_bytes)
+
+    alloc ct := 0
+    if n > 0x0147 {
+        ct := rom_bytes[0x0147]
+    }
+    alloc mbc_name := "UNKNOWN"
+    alloc batt := false
+    alloc rtc := false
+
+    if ct == 0x00 { mbc_name := "ROM ONLY" }
+    else if ct == 0x01 { mbc_name := "MBC1" }
+    else if ct == 0x02 { mbc_name := "MBC1+RAM" }
+    else if ct == 0x03 { mbc_name := "MBC1+RAM+BATTERY" batt := true }
+    else if ct == 0x05 { mbc_name := "MBC2" }
+    else if ct == 0x06 { mbc_name := "MBC2+BATTERY" batt := true }
+    else if ct == 0x08 { mbc_name := "ROM+RAM" }
+    else if ct == 0x09 { mbc_name := "ROM+RAM+BATTERY" batt := true }
+    else if ct == 0x0B { mbc_name := "MMM01" }
+    else if ct == 0x0C { mbc_name := "MMM01+RAM" }
+    else if ct == 0x0D { mbc_name := "MMM01+RAM+BATTERY" batt := true }
+    else if ct == 0x0F { mbc_name := "MBC3+TIMER+BATTERY" batt := true rtc := true }
+    else if ct == 0x10 { mbc_name := "MBC3+TIMER+RAM+BATTERY" batt := true rtc := true }
+    else if ct == 0x11 { mbc_name := "MBC3" }
+    else if ct == 0x12 { mbc_name := "MBC3+RAM" }
+    else if ct == 0x13 { mbc_name := "MBC3+RAM+BATTERY" batt := true }
+    else if ct == 0x19 { mbc_name := "MBC5" }
+    else if ct == 0x1A { mbc_name := "MBC5+RAM" }
+    else if ct == 0x1B { mbc_name := "MBC5+RAM+BATTERY" batt := true }
+    else if ct == 0x1C { mbc_name := "MBC5+RUMBLE" }
+    else if ct == 0x1D { mbc_name := "MBC5+RUMBLE+RAM" }
+    else if ct == 0x1E { mbc_name := "MBC5+RUMBLE+RAM+BATTERY" batt := true }
+    else if ct == 0x20 { mbc_name := "MBC6" }
+    else if ct == 0x22 { mbc_name := "MBC7+SENSOR+RUMBLE+RAM+BATTERY" batt := true }
+    else if ct == 0xFE { mbc_name := "HuC3" }
+    else if ct == 0xFF { mbc_name := "HuC1+RAM+BATTERY" batt := true }
+
+    alloc rom_code := 0
+    if n > 0x0148 {
+        rom_code := rom_bytes[0x0148]
+    }
+    alloc rbanks := 2
+    if rom_code <= 8 {
+        rbanks := 2 << rom_code
+    } else if rom_code == 0x52 {
+        rbanks := 72
+    } else if rom_code == 0x53 {
+        rbanks := 80
+    } else if rom_code == 0x54 {
+        rbanks := 96
+    }
+    alloc rsize := rbanks * 16384
+
+    alloc ram_code := 0
+    if n > 0x0149 {
+        ram_code := rom_bytes[0x0149]
+    }
+    alloc er_size := 0
+    alloc er_banks := 0
+    if ram_code == 1 { er_size := 2048 er_banks := 1 }
+    else if ram_code == 2 { er_size := 8192 er_banks := 1 }
+    else if ram_code == 3 { er_size := 32768 er_banks := 4 }
+    else if ram_code == 4 { er_size := 131072 er_banks := 16 }
+    else if ram_code == 5 { er_size := 65536 er_banks := 8 }
+
+    if ct == 0x05 or ct == 0x06 {
+        er_size := 512
+        er_banks := 1
+    }
+
+    alloc hdr_chk := 0
+    if n > 0x014D {
+        hdr_chk := rom_bytes[0x014D]
+    }
+    alloc exp_chk := 0
+    alloc ci := 0x0134
+    loop ci <= 0x014C and ci < n {
+        exp_chk := (exp_chk - rom_bytes[ci] - 1) & 0xFF
+        ci += 1
+    }
+
+    alloc glb_chk := 0
+    if n > 0x014F {
+        glb_chk := (rom_bytes[0x014E] << 8) | rom_bytes[0x014F]
+    }
+    alloc exp_glb := 0
+    alloc gi := 0
+    loop gi < n {
+        if gi != 0x014E and gi != 0x014F {
+            exp_glb := (exp_glb + rom_bytes[gi]) & 0xFFFF
+        }
+        gi += 1
+    }
+
+    return {
+        title: title,
+        cgb_flag: cgb_flag,
+        is_gbc: gbc,
+        cgb_only: cgb_only,
+        cart_type: ct,
+        mbc_name: mbc_name,
+        rom_banks: rbanks,
+        rom_size: rsize,
+        ram_size: er_size,
+        ram_banks: er_banks,
+        has_battery: batt,
+        has_rtc: rtc,
+        header_checksum: hdr_chk,
+        expected_checksum: exp_chk,
+        header_ok: hdr_chk == exp_chk,
+        global_checksum: glb_chk,
+        expected_global: exp_glb,
+        global_ok: glb_chk == exp_glb,
+    }
+}
+
+# === MBC3 Real-Time Clock ====================================================
+
+proc rtc_advance() {
+    alloc now := time_ms()
+    if (rtc_dh & 0x40) != 0 {
+        rtc_last_ms := now
+        return none
+    }
+    alloc elapsed := (now - rtc_last_ms) // 1000
+    if elapsed <= 0 {
+        return none
+    }
+    rtc_last_ms += elapsed * 1000
+    alloc secs := rtc_s + elapsed
+    rtc_s := secs % 60
+    alloc mins := rtc_m + (secs // 60)
+    rtc_m := mins % 60
+    alloc hrs := rtc_h + (mins // 60)
+    rtc_h := hrs % 24
+    alloc days := ((rtc_dh & 1) << 8) | rtc_dl
+    days += hrs // 24
+    if days >= 512 {
+        rtc_dh |= 0x80
+        days := days % 512
+    }
+    rtc_dl := days & 0xFF
+    rtc_dh := (rtc_dh & 0xFE) | ((days >> 8) & 1)
+}
+
+# === Timer ===================================================================
+
+proc timer_inc_tima() {
+    reg_tima += 1
+    if reg_tima > 0xFF {
+        reg_tima := reg_tma
+        reg_if |= 0x04
+    }
+}
+
+proc timer_write_div() {
+    if (reg_tac & 4) != 0 {
+        alloc bit := TAC_BIT[reg_tac & 3]
+        if ((sys_div >> bit) & 1) != 0 {
+            timer_inc_tima()
+        }
+    }
+    sys_div := 0
+}
+
+proc timer_write_tac(val) {
+    alloc old_en := (reg_tac & 4) != 0
+    alloc old_bit := TAC_BIT[reg_tac & 3]
+    alloc old_sig := old_en and (((sys_div >> old_bit) & 1) != 0)
+
+    reg_tac := val & 0x07
+    alloc new_en := (reg_tac & 4) != 0
+    alloc new_bit := TAC_BIT[reg_tac & 3]
+    alloc new_sig := new_en and (((sys_div >> new_bit) & 1) != 0)
+
+    if old_sig and not new_sig {
+        timer_inc_tima()
+    }
+}
+
+# === APU =====================================================================
+
+proc apu_clock_length() {
+    if ch1_len_en and ch1_len > 0 {
+        ch1_len -= 1
+        if ch1_len == 0 {
+            ch1_on := false
+        }
+    }
+    if ch2_len_en and ch2_len > 0 {
+        ch2_len -= 1
+        if ch2_len == 0 {
+            ch2_on := false
+        }
+    }
+    if ch3_len_en and ch3_len > 0 {
+        ch3_len -= 1
+        if ch3_len == 0 {
+            ch3_on := false
+        }
+    }
+    if ch4_len_en and ch4_len > 0 {
+        ch4_len -= 1
+        if ch4_len == 0 {
+            ch4_on := false
+        }
+    }
+}
+
+proc apu_calc_sweep() {
+    alloc shift := nr10 & 7
+    alloc delta := ch1_sweep_shadow >> shift
+    if (nr10 & 8) != 0 {
+        ch1_sweep_neg_used := true
+        return ch1_sweep_shadow - delta
+    }
+    return ch1_sweep_shadow + delta
+}
+
+proc apu_clock_sweep() {
+    ch1_sweep_timer -= 1
+    if ch1_sweep_timer > 0 {
+        return none
+    }
+    alloc pace := (nr10 >> 4) & 7
+    if pace == 0 {
+        ch1_sweep_timer := 8
+    } else {
+        ch1_sweep_timer := pace
+    }
+    if ch1_sweep_en and pace != 0 {
+        alloc nf := apu_calc_sweep()
+        if nf > 2047 {
+            ch1_on := false
+        } else if (nr10 & 7) != 0 {
+            ch1_sweep_shadow := nf
+            ch1_freq := nf
+            ch1_period := (2048 - nf) * 4
+            if apu_calc_sweep() > 2047 {
+                ch1_on := false
+            }
+        }
+    }
+}
+
+proc apu_clock_envelope() {
+    alloc p1 := nr12 & 7
+    if ch1_on and p1 != 0 {
+        ch1_env_timer -= 1
+        if ch1_env_timer <= 0 {
+            ch1_env_timer := p1
+            if (nr12 & 8) != 0 {
+                if ch1_vol < 15 { ch1_vol += 1 }
+            } else {
+                if ch1_vol > 0 { ch1_vol -= 1 }
+            }
+        }
+    }
+    alloc p2 := nr22 & 7
+    if ch2_on and p2 != 0 {
+        ch2_env_timer -= 1
+        if ch2_env_timer <= 0 {
+            ch2_env_timer := p2
+            if (nr22 & 8) != 0 {
+                if ch2_vol < 15 { ch2_vol += 1 }
+            } else {
+                if ch2_vol > 0 { ch2_vol -= 1 }
+            }
+        }
+    }
+    alloc p4 := nr42 & 7
+    if ch4_on and p4 != 0 {
+        ch4_env_timer -= 1
+        if ch4_env_timer <= 0 {
+            ch4_env_timer := p4
+            if (nr42 & 8) != 0 {
+                if ch4_vol < 15 { ch4_vol += 1 }
+            } else {
+                if ch4_vol > 0 { ch4_vol -= 1 }
+            }
+        }
+    }
+}
+
+proc apu_emit_sample() {
+    alloc in_l := 0
+    alloc in_r := 0
+
+    if apu_power {
+        alloc s1 := 0
+        if ch1_on {
+            alloc amp1 := 0
+            if DUTY_TBL[(ch1_duty << 3) | ch1_duty_pos] != 0 {
+                amp1 := ch1_vol
+            }
+            s1 := (amp1 << 1) - 15
+        }
+        alloc s2 := 0
+        if ch2_on {
+            alloc amp2 := 0
+            if DUTY_TBL[(ch2_duty << 3) | ch2_duty_pos] != 0 {
+                amp2 := ch2_vol
+            }
+            s2 := (amp2 << 1) - 15
+        }
+        alloc s3 := 0
+        if ch3_on {
+            alloc lvl := (nr32 >> 5) & 3
+            alloc amp3 := 0
+            if lvl != 0 {
+                alloc wb := wave_ram[ch3_pos >> 1]
+                alloc nib := wb & 0x0F
+                if (ch3_pos & 1) == 0 {
+                    nib := (wb >> 4) & 0x0F
+                }
+                if lvl == 1 { amp3 := nib }
+                else if lvl == 2 { amp3 := nib >> 1 }
+                else { amp3 := nib >> 2 }
+            }
+            s3 := (amp3 << 1) - 15
+        }
+        alloc s4 := 0
+        if ch4_on {
+            alloc amp4 := 0
+            if (ch4_lfsr & 1) == 0 {
+                amp4 := ch4_vol
+            }
+            s4 := (amp4 << 1) - 15
+        }
+
+        alloc ml := 0
+        alloc mr := 0
+        if (nr51 & 0x10) != 0 { ml += s1 }
+        if (nr51 & 0x20) != 0 { ml += s2 }
+        if (nr51 & 0x40) != 0 { ml += s3 }
+        if (nr51 & 0x80) != 0 { ml += s4 }
+        if (nr51 & 0x01) != 0 { mr += s1 }
+        if (nr51 & 0x02) != 0 { mr += s2 }
+        if (nr51 & 0x04) != 0 { mr += s3 }
+        if (nr51 & 0x08) != 0 { mr += s4 }
+
+        alloc vl := ((nr50 >> 4) & 7) + 1
+        alloc vr := (nr50 & 7) + 1
+        in_l := ml * vl * 48
+        in_r := mr * vr * 48
+    }
+
+    # First-order integer DC-blocking high-pass filter (~13.7 Hz cutoff).
+    alloc out_l := in_l - (apu_cap_l >> 9)
+    apu_cap_l += out_l
+    alloc out_r := in_r - (apu_cap_r >> 9)
+    apu_cap_r += out_r
+
+    if out_l > 32767 { out_l := 32767 }
+    else if out_l < -32768 { out_l := -32768 }
+    if out_r > 32767 { out_r := 32767 }
+    else if out_r < -32768 { out_r := -32768 }
+
+    if audio_len < 4094 {
+        audio_buf[audio_len] := out_l
+        audio_buf[audio_len + 1] := out_r
+        audio_len += 2
+    }
+}
+
+proc apu_sync() {
+    alloc rem := apu_pending
+    if rem <= 0 {
+        return none
+    }
+    apu_pending := 0
+
+    loop rem > 0 {
+        alloc need := ((4194304 - apu_sample_acc) + 44099) // 44100
+        alloc chunk := rem
+        if need < chunk {
+            chunk := need
+        }
+        if chunk <= 0 {
+            chunk := 1
+        }
+
+        if apu_power {
+            if ch1_on {
+                ch1_timer -= chunk
+                if ch1_timer <= 0 {
+                    alloc st1 := ((-ch1_timer) // ch1_period) + 1
+                    ch1_timer += st1 * ch1_period
+                    ch1_duty_pos := (ch1_duty_pos + st1) & 7
+                }
+            }
+            if ch2_on {
+                ch2_timer -= chunk
+                if ch2_timer <= 0 {
+                    alloc st2 := ((-ch2_timer) // ch2_period) + 1
+                    ch2_timer += st2 * ch2_period
+                    ch2_duty_pos := (ch2_duty_pos + st2) & 7
+                }
+            }
+            if ch3_on {
+                ch3_timer -= chunk
+                if ch3_timer <= 0 {
+                    alloc st3 := ((-ch3_timer) // ch3_period) + 1
+                    ch3_timer += st3 * ch3_period
+                    ch3_pos := (ch3_pos + st3) & 31
+                }
+            }
+            if ch4_on and ((nr43 >> 4) & 0x0F) < 14 {
+                ch4_timer -= chunk
+                alloc w7 := (nr43 & 8) != 0
+                loop ch4_timer <= 0 {
+                    ch4_timer += ch4_period
+                    alloc xb := (ch4_lfsr ^ (ch4_lfsr >> 1)) & 1
+                    ch4_lfsr := (ch4_lfsr >> 1) | (xb << 14)
+                    if w7 {
+                        ch4_lfsr := (ch4_lfsr & 0x7FBF) | (xb << 6)
+                    }
+                }
+            }
+
+            apu_fs_timer -= chunk
+            loop apu_fs_timer <= 0 {
+                apu_fs_timer += 8192
+                alloc step := apu_fs_step
+                if (step & 1) == 0 {
+                    apu_clock_length()
+                }
+                if step == 2 or step == 6 {
+                    apu_clock_sweep()
+                }
+                if step == 7 {
+                    apu_clock_envelope()
+                }
+                apu_fs_step := (step + 1) & 7
+            }
+        }
+
+        apu_sample_acc += chunk * 44100
+        if apu_sample_acc >= 4194304 {
+            apu_sample_acc -= 4194304
+            apu_emit_sample()
+        }
+        rem -= chunk
+    }
+}
+
+proc apu_read(addr) {
+    apu_sync()
+    if addr >= 0xFF30 {
+        return wave_ram[addr - 0xFF30]
+    }
+    if addr == 0xFF10 { return nr10 | 0x80 }
+    if addr == 0xFF11 { return nr11 | 0x3F }
+    if addr == 0xFF12 { return nr12 }
+    if addr == 0xFF14 { return nr14 | 0xBF }
+    if addr == 0xFF16 { return nr21 | 0x3F }
+    if addr == 0xFF17 { return nr22 }
+    if addr == 0xFF19 { return nr24 | 0xBF }
+    if addr == 0xFF1A { return nr30 | 0x7F }
+    if addr == 0xFF1C { return nr32 | 0x9F }
+    if addr == 0xFF1E { return nr34 | 0xBF }
+    if addr == 0xFF21 { return nr42 }
+    if addr == 0xFF22 { return nr43 }
+    if addr == 0xFF23 { return nr44 | 0xBF }
+    if addr == 0xFF24 { return nr50 }
+    if addr == 0xFF25 { return nr51 }
+    if addr == 0xFF26 {
+        alloc st := 0x70
+        if apu_power { st |= 0x80 }
+        if ch1_on { st |= 0x01 }
+        if ch2_on { st |= 0x02 }
+        if ch3_on { st |= 0x04 }
+        if ch4_on { st |= 0x08 }
+        return st
+    }
+    return 0xFF
+}
+
+proc apu_write(addr, val) {
+    apu_sync()
+    if addr >= 0xFF30 {
+        wave_ram[addr - 0xFF30] := val
+        return none
+    }
+    if addr == 0xFF26 {
+        alloc en := (val & 0x80) != 0
+        if not en and apu_power {
+            apu_power := false
+            nr10 := 0 nr11 := 0 nr12 := 0 nr13 := 0 nr14 := 0
+            nr21 := 0 nr22 := 0 nr23 := 0 nr24 := 0
+            nr30 := 0 nr31 := 0 nr32 := 0 nr33 := 0 nr34 := 0
+            nr41 := 0 nr42 := 0 nr43 := 0 nr44 := 0
+            nr50 := 0 nr51 := 0
+            ch1_on := false ch2_on := false ch3_on := false ch4_on := false
+            ch1_freq := 0 ch1_period := 8192 ch1_len_en := false
+            ch1_duty := 0 ch1_duty_pos := 0 ch1_vol := 0 ch1_env_timer := 0
+            ch1_sweep_shadow := 0 ch1_sweep_timer := 0 ch1_sweep_en := false ch1_sweep_neg_used := false
+            ch2_freq := 0 ch2_period := 8192 ch2_len_en := false
+            ch2_duty := 0 ch2_duty_pos := 0 ch2_vol := 0 ch2_env_timer := 0
+            ch3_freq := 0 ch3_period := 4096 ch3_pos := 0 ch3_len_en := false
+            ch4_period := 8 ch4_vol := 0 ch4_env_timer := 0 ch4_len_en := false
+            if is_gbc {
+                ch1_len := 0 ch2_len := 0 ch3_len := 0 ch4_len := 0
+            }
+        } else if en and not apu_power {
+            apu_power := true
+            apu_fs_step := 0
+            apu_fs_timer := 8192
+        }
+        return none
+    }
+    if not apu_power {
+        if not is_gbc {
+            if addr == 0xFF11 { ch1_len := 64 - (val & 0x3F) }
+            else if addr == 0xFF16 { ch2_len := 64 - (val & 0x3F) }
+            else if addr == 0xFF1B { ch3_len := 256 - val }
+            else if addr == 0xFF20 { ch4_len := 64 - (val & 0x3F) }
+        }
+        return none
+    }
+
+    if addr == 0xFF10 {
+        if ch1_sweep_neg_used and (val & 8) == 0 {
+            ch1_on := false
+        }
+        nr10 := val & 0x7F
+    } else if addr == 0xFF11 {
+        nr11 := val
+        ch1_duty := (val >> 6) & 3
+        ch1_len := 64 - (val & 0x3F)
+    } else if addr == 0xFF12 {
+        nr12 := val
+        if (val & 0xF8) == 0 {
+            ch1_on := false
+        }
+    } else if addr == 0xFF13 {
+        nr13 := val
+        ch1_freq := (ch1_freq & 0x700) | val
+        ch1_period := (2048 - ch1_freq) * 4
+    } else if addr == 0xFF14 {
+        nr14 := val
+        ch1_freq := (ch1_freq & 0xFF) | ((val & 7) << 8)
+        ch1_period := (2048 - ch1_freq) * 4
+        ch1_len_en := (val & 0x40) != 0
+        if (val & 0x80) != 0 {
+            if ch1_len == 0 { ch1_len := 64 }
+            ch1_timer := ch1_period
+            ch1_vol := (nr12 >> 4) & 0x0F
+            ch1_env_timer := nr12 & 7
+            ch1_sweep_shadow := ch1_freq
+            alloc pace := (nr10 >> 4) & 7
+            if pace == 0 { ch1_sweep_timer := 8 } else { ch1_sweep_timer := pace }
+            ch1_sweep_en := pace != 0 or (nr10 & 7) != 0
+            ch1_sweep_neg_used := false
+            ch1_on := (nr12 & 0xF8) != 0
+            if (nr10 & 7) != 0 {
+                if apu_calc_sweep() > 2047 {
+                    ch1_on := false
+                }
+            }
+        }
+    } else if addr == 0xFF16 {
+        nr21 := val
+        ch2_duty := (val >> 6) & 3
+        ch2_len := 64 - (val & 0x3F)
+    } else if addr == 0xFF17 {
+        nr22 := val
+        if (val & 0xF8) == 0 {
+            ch2_on := false
+        }
+    } else if addr == 0xFF18 {
+        nr23 := val
+        ch2_freq := (ch2_freq & 0x700) | val
+        ch2_period := (2048 - ch2_freq) * 4
+    } else if addr == 0xFF19 {
+        nr24 := val
+        ch2_freq := (ch2_freq & 0xFF) | ((val & 7) << 8)
+        ch2_period := (2048 - ch2_freq) * 4
+        ch2_len_en := (val & 0x40) != 0
+        if (val & 0x80) != 0 {
+            if ch2_len == 0 { ch2_len := 64 }
+            ch2_timer := ch2_period
+            ch2_vol := (nr22 >> 4) & 0x0F
+            ch2_env_timer := nr22 & 7
+            ch2_on := (nr22 & 0xF8) != 0
+        }
+    } else if addr == 0xFF1A {
+        nr30 := val
+        if (val & 0x80) == 0 {
+            ch3_on := false
+        }
+    } else if addr == 0xFF1B {
+        nr31 := val
+        ch3_len := 256 - val
+    } else if addr == 0xFF1C {
+        nr32 := val
+    } else if addr == 0xFF1D {
+        nr33 := val
+        ch3_freq := (ch3_freq & 0x700) | val
+        ch3_period := (2048 - ch3_freq) * 2
+    } else if addr == 0xFF1E {
+        nr34 := val
+        ch3_freq := (ch3_freq & 0xFF) | ((val & 7) << 8)
+        ch3_period := (2048 - ch3_freq) * 2
+        ch3_len_en := (val & 0x40) != 0
+        if (val & 0x80) != 0 {
+            if ch3_len == 0 { ch3_len := 256 }
+            ch3_timer := ch3_period + 6
+            ch3_pos := 0
+            ch3_on := (nr30 & 0x80) != 0
+        }
+    } else if addr == 0xFF20 {
+        nr41 := val
+        ch4_len := 64 - (val & 0x3F)
+    } else if addr == 0xFF21 {
+        nr42 := val
+        if (val & 0xF8) == 0 {
+            ch4_on := false
+        }
+    } else if addr == 0xFF22 {
+        nr43 := val
+        alloc sh := (val >> 4) & 0x0F
+        if sh < 14 {
+            ch4_period := NOISE_DIV[val & 7] << sh
+        } else {
+            ch4_period := 8192
+        }
+    } else if addr == 0xFF23 {
+        nr44 := val
+        ch4_len_en := (val & 0x40) != 0
+        if (val & 0x80) != 0 {
+            if ch4_len == 0 { ch4_len := 64 }
+            ch4_vol := (nr42 >> 4) & 0x0F
+            ch4_env_timer := nr42 & 7
+            ch4_lfsr := 0x7FFF
+            ch4_timer := ch4_period
+            ch4_on := (nr42 & 0xF8) != 0
+        }
+    } else if addr == 0xFF24 {
+        nr50 := val
+    } else if addr == 0xFF25 {
+        nr51 := val
+    }
+}
+
+# === PPU & HDMA ==============================================================
+
+proc ppu_update_stat_irq() {
+    if (reg_lcdc & 0x80) == 0 {
+        stat_irq_line := false
+        return none
+    }
+    alloc line := false
+    if (reg_stat & 0x40) != 0 and reg_ly == reg_lyc {
+        line := true
+    } else if (reg_stat & 0x20) != 0 and ppu_mode == 2 {
+        line := true
+    } else if (reg_stat & 0x10) != 0 and ppu_mode == 1 {
+        line := true
+    } else if (reg_stat & 0x08) != 0 and ppu_mode == 0 {
+        line := true
+    }
+    if line and not stat_irq_line {
+        reg_if |= 0x02
+    }
+    stat_irq_line := line
+}
+
+proc hdma_copy_block() {
+    alloc i := 0
+    loop i < 16 {
+        alloc b := read8((hdma_src + i) & 0xFFFF)
+        vram[vram_off + (0x8000 | ((hdma_dst + i) & 0x1FFF))] := b
+        i += 1
+    }
+    hdma_src := (hdma_src + 16) & 0xFFFF
+    alloc next_dst := hdma_dst + 16
+    hdma_remain -= 1
+    if next_dst >= 0xA000 or hdma_remain <= 0 {
+        hdma_dst := 0x8000 | (next_dst & 0x1FFF)
+        hdma_remain := 0
+        hdma_active := false
+    } else {
+        hdma_dst := next_dst
+    }
+}
+
+proc render_scanline(ly) {
+    alloc line_off := ly * 160
+    alloc lcdc := reg_lcdc
+    alloc signed_tiles := (lcdc & 0x10) == 0
+
+    # --- 1. Background -------------------------------------------------------
+    if is_gbc or (lcdc & 0x01) != 0 {
+        alloc map_base := 0x1800
+        if (lcdc & 0x08) != 0 {
+            map_base := 0x1C00
+        }
+        alloc bg_y := (ly + reg_scy) & 0xFF
+        alloc row_base := map_base + ((bg_y >> 3) << 5)
+        alloc fine_y := bg_y & 7
+
+        alloc x := 0
+        if is_gbc {
+            loop x < 160 {
+                alloc bg_x := (x + reg_scx) & 0xFF
+                alloc map_idx := row_base + (bg_x >> 3)
+                alloc tid := vram[map_idx]
+                alloc attr := vram[8192 + map_idx]
+                alloc taddr := 0
+                if signed_tiles {
+                    if tid >= 128 {
+                        taddr := 0x1000 + (tid - 256) * 16
+                    } else {
+                        taddr := 0x1000 + tid * 16
+                    }
+                } else {
+                    taddr := tid * 16
+                }
+                alloc ty := fine_y
+                if (attr & 0x40) != 0 {
+                    ty := 7 - fine_y
+                }
+                alloc vbase := ((attr >> 3) & 1) * 8192 + taddr + (ty << 1)
+                alloc lo := vram[vbase]
+                alloc hi := vram[vbase + 1]
+                alloc pal_off := (attr & 7) << 2
+                alloc prio := 0
+                if (attr & 0x80) != 0 {
+                    prio := 1
+                }
+                alloc xflip := (attr & 0x20) != 0
+                alloc col_px := bg_x & 7
+                alloc count := 8 - col_px
+                if x + count > 160 {
+                    count := 160 - x
+                }
+                alloc bpos := 7 - col_px
+                alloc bstep := -1
+                if xflip {
+                    bpos := col_px
+                    bstep := 1
+                }
+                alloc k := 0
+                loop k < count {
+                    alloc cidx := ((lo >> bpos) & 1) | (((hi >> bpos) & 1) << 1)
+                    bg_color_idx[x] := cidx
+                    bg_prio[x] := prio
+                    fb[line_off + x] := bg_pal_rgb[pal_off | cidx]
+                    x += 1
+                    bpos += bstep
+                    k += 1
+                }
+            }
+        } else {
+            loop x < 160 {
+                alloc bg_x := (x + reg_scx) & 0xFF
+                alloc tid := vram[row_base + (bg_x >> 3)]
+                alloc taddr := 0
+                if signed_tiles {
+                    if tid >= 128 {
+                        taddr := 0x1000 + (tid - 256) * 16
+                    } else {
+                        taddr := 0x1000 + tid * 16
+                    }
+                } else {
+                    taddr := tid * 16
+                }
+                alloc vbase := taddr + (fine_y << 1)
+                alloc lo := vram[vbase]
+                alloc hi := vram[vbase + 1]
+                alloc col_px := bg_x & 7
+                alloc count := 8 - col_px
+                if x + count > 160 {
+                    count := 160 - x
+                }
+                alloc bpos := 7 - col_px
+                alloc k := 0
+                loop k < count {
+                    alloc cidx := ((lo >> bpos) & 1) | (((hi >> bpos) & 1) << 1)
+                    bg_color_idx[x] := cidx
+                    fb[line_off + x] := dmg_bgp_rgb[cidx]
+                    x += 1
+                    bpos -= 1
+                    k += 1
+                }
+            }
+        }
+    } else {
+        # DMG BG/Window disabled -> blank lightest shade, bg_color_idx = 0.
+        alloc x := 0
+        loop x < 160 {
+            bg_color_idx[x] := 0
+            fb[line_off + x] := dmg_shade0_rgb
+            x += 1
+        }
+    }
+
+    # --- 2. Window -----------------------------------------------------------
+    if (lcdc & 0x20) != 0 and (is_gbc or (lcdc & 0x01) != 0) and wy_triggered and reg_wx <= 166 {
+        alloc wmap_base := 0x1800
+        if (lcdc & 0x40) != 0 {
+            wmap_base := 0x1C00
+        }
+        alloc wrow_base := wmap_base + ((win_line >> 3) << 5)
+        alloc wfine_y := win_line & 7
+        alloc start_x := 0
+        alloc win_x := 7 - reg_wx
+        if reg_wx >= 7 {
+            start_x := reg_wx - 7
+            win_x := 0
+        }
+        alloc x := start_x
+        if is_gbc {
+            loop x < 160 {
+                alloc map_idx := wrow_base + (win_x >> 3)
+                alloc tid := vram[map_idx]
+                alloc attr := vram[8192 + map_idx]
+                alloc taddr := 0
+                if signed_tiles {
+                    if tid >= 128 {
+                        taddr := 0x1000 + (tid - 256) * 16
+                    } else {
+                        taddr := 0x1000 + tid * 16
+                    }
+                } else {
+                    taddr := tid * 16
+                }
+                alloc ty := wfine_y
+                if (attr & 0x40) != 0 {
+                    ty := 7 - wfine_y
+                }
+                alloc vbase := ((attr >> 3) & 1) * 8192 + taddr + (ty << 1)
+                alloc lo := vram[vbase]
+                alloc hi := vram[vbase + 1]
+                alloc pal_off := (attr & 7) << 2
+                alloc prio := 0
+                if (attr & 0x80) != 0 {
+                    prio := 1
+                }
+                alloc xflip := (attr & 0x20) != 0
+                alloc col_px := win_x & 7
+                alloc count := 8 - col_px
+                if x + count > 160 {
+                    count := 160 - x
+                }
+                alloc bpos := 7 - col_px
+                alloc bstep := -1
+                if xflip {
+                    bpos := col_px
+                    bstep := 1
+                }
+                alloc k := 0
+                loop k < count {
+                    alloc cidx := ((lo >> bpos) & 1) | (((hi >> bpos) & 1) << 1)
+                    bg_color_idx[x] := cidx
+                    bg_prio[x] := prio
+                    fb[line_off + x] := bg_pal_rgb[pal_off | cidx]
+                    x += 1
+                    win_x += 1
+                    bpos += bstep
+                    k += 1
+                }
+            }
+        } else {
+            loop x < 160 {
+                alloc tid := vram[wrow_base + (win_x >> 3)]
+                alloc taddr := 0
+                if signed_tiles {
+                    if tid >= 128 {
+                        taddr := 0x1000 + (tid - 256) * 16
+                    } else {
+                        taddr := 0x1000 + tid * 16
+                    }
+                } else {
+                    taddr := tid * 16
+                }
+                alloc vbase := taddr + (wfine_y << 1)
+                alloc lo := vram[vbase]
+                alloc hi := vram[vbase + 1]
+                alloc col_px := win_x & 7
+                alloc count := 8 - col_px
+                if x + count > 160 {
+                    count := 160 - x
+                }
+                alloc bpos := 7 - col_px
+                alloc k := 0
+                loop k < count {
+                    alloc cidx := ((lo >> bpos) & 1) | (((hi >> bpos) & 1) << 1)
+                    bg_color_idx[x] := cidx
+                    fb[line_off + x] := dmg_bgp_rgb[cidx]
+                    x += 1
+                    win_x += 1
+                    bpos -= 1
+                    k += 1
+                }
+            }
+        }
+        win_line += 1
+    }
+
+    # --- 3. Sprites (OBJ) ----------------------------------------------------
+    if (lcdc & 0x02) == 0 {
+        return none
+    }
+    alloc sh := 8
+    if (lcdc & 0x04) != 0 {
+        sh := 16
+    }
+    alloc scount := 0
+    alloc oi := 0
+    loop oi < 40 {
+        alloc sy := oam[oi << 2] - 16
+        if ly >= sy and ly < sy + sh {
+            oam_idx_buf[scount] := oi
+            oam_x_buf[scount] := oam[(oi << 2) + 1]
+            scount += 1
+            if scount == 10 {
+                break
+            }
+        }
+        oi += 1
+    }
+    if scount == 0 {
+        return none
+    }
+
+    # DMG priority: lower X wins, tie broken by lower OAM index.
+    # GBC priority (OPRI == 0): lower OAM index already wins (pre-sorted).
+    alloc use_dmg_prio := (not is_gbc) or ((reg_opri & 1) != 0)
+    if use_dmg_prio and scount > 1 {
+        alloc i := 1
+        loop i < scount {
+            alloc key_x := oam_x_buf[i]
+            alloc key_idx := oam_idx_buf[i]
+            alloc j := i - 1
+            loop j >= 0 and (oam_x_buf[j] > key_x or (oam_x_buf[j] == key_x and oam_idx_buf[j] > key_idx)) {
+                oam_x_buf[j + 1] := oam_x_buf[j]
+                oam_idx_buf[j + 1] := oam_idx_buf[j]
+                j -= 1
+            }
+            oam_x_buf[j + 1] := key_x
+            oam_idx_buf[j + 1] := key_idx
+            i += 1
+        }
+    }
+
+    obj_stamp += 1
+    alloc stamp := obj_stamp
+    alloc bg_master := (lcdc & 0x01) != 0
+
+    alloc s := 0
+    loop s < scount {
+        alloc idx := oam_idx_buf[s]
+        alloc obase := idx << 2
+        alloc sy := oam[obase] - 16
+        alloc sx := oam[obase + 1] - 8
+        alloc tile := oam[obase + 2]
+        alloc flags := oam[obase + 3]
+
+        if sx > -8 and sx < 160 {
+            if sh == 16 {
+                tile := tile & 0xFE
+            }
+            alloc row := ly - sy
+            if (flags & 0x40) != 0 {
+                row := (sh - 1) - row
+            }
+            alloc vbank := 0
+            if is_gbc {
+                vbank := ((flags >> 3) & 1) * 8192
+            }
+            alloc vbase := vbank + tile * 16 + (row << 1)
+            alloc lo := vram[vbase]
+            alloc hi := vram[vbase + 1]
+            alloc xflip := (flags & 0x20) != 0
+            alloc obj_behind := (flags & 0x80) != 0
+            alloc pal_off := (flags & 7) << 2
+            alloc use_obp1 := (flags & 0x10) != 0
+
+            alloc px := 0
+            loop px < 8 {
+                alloc screen_x := sx + px
+                if screen_x >= 0 and screen_x < 160 {
+                    alloc bpos := 7 - px
+                    if xflip {
+                        bpos := px
+                    }
+                    alloc cidx := ((lo >> bpos) & 1) | (((hi >> bpos) & 1) << 1)
+                    if cidx != 0 and obj_drawn[screen_x] != stamp {
+                        obj_drawn[screen_x] := stamp
+                        alloc behind := false
+                        if is_gbc {
+                            if bg_master and bg_color_idx[screen_x] != 0 {
+                                if bg_prio[screen_x] != 0 or obj_behind {
+                                    behind := true
+                                }
+                            }
+                        } else {
+                            if obj_behind and bg_color_idx[screen_x] != 0 {
+                                behind := true
+                            }
+                        }
+                        if not behind {
+                            if is_gbc {
+                                fb[line_off + screen_x] := obj_pal_rgb[pal_off | cidx]
+                            } else if use_obp1 {
+                                fb[line_off + screen_x] := dmg_obp1_rgb[cidx]
+                            } else {
+                                fb[line_off + screen_x] := dmg_obp0_rgb[cidx]
+                            }
+                        }
+                    }
+                }
+                px += 1
+            }
+        }
+        s += 1
+    }
+}
+
+proc ppu_step() {
+    if (reg_lcdc & 0x80) == 0 {
+        ppu_dot := 0
+        ppu_next_event := 456
+        return none
+    }
+    loop ppu_dot >= ppu_next_event {
+        if ppu_mode == 2 {
+            ppu_mode := 3
+            ppu_next_event := 252
+            ppu_update_stat_irq()
+        } else if ppu_mode == 3 {
+            ppu_mode := 0
+            ppu_next_event := 456
+            render_scanline(reg_ly)
+            ppu_update_stat_irq()
+            if hdma_active {
+                hdma_copy_block()
+            }
+        } else if ppu_mode == 0 {
+            ppu_dot -= 456
+            reg_ly += 1
+            if reg_ly == 144 {
+                ppu_mode := 1
+                ppu_next_event := 456
+                win_line := 0
+                wy_triggered := false
+                frame_vblank_hit := true
+                reg_if |= 0x01
+                ppu_update_stat_irq()
+            } else {
+                ppu_mode := 2
+                ppu_next_event := 80
+                if reg_ly == reg_wy {
+                    wy_triggered := true
+                }
+                ppu_update_stat_irq()
+            }
+        } else {
+            # Mode 1 (VBlank, LY 144..153)
+            ppu_dot -= 456
+            reg_ly += 1
+            if reg_ly >= 154 {
+                reg_ly := 0
+                ppu_mode := 2
+                ppu_next_event := 80
+                win_line := 0
+                wy_triggered := reg_ly == reg_wy
+                ppu_update_stat_irq()
+            } else {
+                ppu_next_event := 456
+                ppu_update_stat_irq()
+            }
+        }
+    }
+}
+
+# === Serial ==================================================================
+
+proc serial_step(cyc) {
+    if not serial_active {
+        return none
+    }
+    serial_timer -= cyc
+    if serial_timer > 0 {
+        return none
+    }
+    append(serial_out_log, reg_sb & 0xFF)
+    if serial_link_mode {
+        serial_pending_byte := reg_sb & 0xFF
+        serial_active := false
+    } else {
+        reg_sb := 0xFF
+        reg_sc &= 0x7F
+        reg_if |= 0x08
+        serial_active := false
+    }
+}
+
+# === Memory Bus (MMU) ========================================================
+
+proc io_read(addr) {
+    if addr >= 0xFF10 and addr <= 0xFF3F {
+        return apu_read(addr)
+    }
+    if addr == 0xFF00 {
+        alloc res := 0xC0 | (reg_p1 & 0x30) | 0x0F
+        if (reg_p1 & 0x10) == 0 {
+            res &= (0xF0 | joy_dpad)
+        }
+        if (reg_p1 & 0x20) == 0 {
+            res &= (0xF0 | joy_btns)
+        }
+        return res
+    }
+    if addr == 0xFF01 { return reg_sb }
+    if addr == 0xFF02 {
+        if is_gbc { return reg_sc | 0x7C }
+        return reg_sc | 0x7E
+    }
+    if addr == 0xFF04 { return (sys_div >> 8) & 0xFF }
+    if addr == 0xFF05 { return reg_tima }
+    if addr == 0xFF06 { return reg_tma }
+    if addr == 0xFF07 { return reg_tac | 0xF8 }
+    if addr == 0xFF0F { return reg_if | 0xE0 }
+
+    if addr == 0xFF40 { return reg_lcdc }
+    if addr == 0xFF41 {
+        alloc st := 0x80 | (reg_stat & 0x78)
+        if reg_ly == reg_lyc {
+            st |= 0x04
+        }
+        if (reg_lcdc & 0x80) != 0 {
+            st |= (ppu_mode & 3)
+        }
+        return st
+    }
+    if addr == 0xFF42 { return reg_scy }
+    if addr == 0xFF43 { return reg_scx }
+    if addr == 0xFF44 { return reg_ly }
+    if addr == 0xFF45 { return reg_lyc }
+    if addr == 0xFF46 { return io[0x46] }
+    if addr == 0xFF47 { return reg_bgp }
+    if addr == 0xFF48 { return reg_obp0 }
+    if addr == 0xFF49 { return reg_obp1 }
+    if addr == 0xFF4A { return reg_wy }
+    if addr == 0xFF4B { return reg_wx }
+
+    if is_gbc {
+        if addr == 0xFF4D {
+            alloc k1 := 0x7E
+            if double_speed { k1 |= 0x80 }
+            if speed_switch { k1 |= 0x01 }
+            return k1
+        }
+        if addr == 0xFF4F { return 0xFE | vram_bank }
+        if addr == 0xFF55 {
+            if hdma_active {
+                return (hdma_remain - 1) & 0x7F
+            }
+            if hdma_remain > 0 {
+                return 0x80 | ((hdma_remain - 1) & 0x7F)
+            }
+            return 0xFF
+        }
+        if addr == 0xFF56 { return (io[0x56] & 0xC1) | 0x3E }
+        if addr == 0xFF68 { return reg_bcps | 0x40 }
+        if addr == 0xFF69 { return bg_cram[reg_bcps & 0x3F] }
+        if addr == 0xFF6A { return reg_ocps | 0x40 }
+        if addr == 0xFF6B { return obj_cram[reg_ocps & 0x3F] }
+        if addr == 0xFF6C { return 0xFE | (reg_opri & 1) }
+        if addr == 0xFF70 { return 0xF8 | (wram_bank_reg & 7) }
+        if addr >= 0xFF72 and addr <= 0xFF75 { return io[addr - 0xFF00] }
+    }
+    return 0xFF
+}
+
+proc io_write(addr, val) {
+    if addr >= 0xFF10 and addr <= 0xFF3F {
+        apu_write(addr, val)
+        return none
+    }
+    if addr == 0xFF00 {
+        reg_p1 := val & 0x30
+        return none
+    }
+    if addr == 0xFF01 {
+        reg_sb := val
+        return none
+    }
+    if addr == 0xFF02 {
+        if is_gbc {
+            reg_sc := val & 0x83
+        } else {
+            reg_sc := val & 0x81
+        }
+        if (reg_sc & 0x81) == 0x81 {
+            serial_active := true
+            if is_gbc and (reg_sc & 2) != 0 {
+                serial_timer := 128
+            } else {
+                serial_timer := 4096
+            }
+        } else {
+            serial_active := false
+        }
+        return none
+    }
+    if addr == 0xFF04 {
+        timer_write_div()
+        return none
+    }
+    if addr == 0xFF05 {
+        reg_tima := val
+        return none
+    }
+    if addr == 0xFF06 {
+        reg_tma := val
+        return none
+    }
+    if addr == 0xFF07 {
+        timer_write_tac(val)
+        return none
+    }
+    if addr == 0xFF0F {
+        reg_if := val & 0x1F
+        return none
+    }
+
+    if addr == 0xFF40 {
+        alloc was_on := (reg_lcdc & 0x80) != 0
+        alloc now_on := (val & 0x80) != 0
+        reg_lcdc := val
+        if was_on and not now_on {
+            reg_ly := 0
+            ppu_dot := 0
+            ppu_mode := 0
+            ppu_next_event := 456
+            win_line := 0
+            wy_triggered := false
+            stat_irq_line := false
+        } else if not was_on and now_on {
+            reg_ly := 0
+            ppu_dot := 0
+            ppu_mode := 2
+            ppu_next_event := 80
+            win_line := 0
+            wy_triggered := reg_ly == reg_wy
+            ppu_update_stat_irq()
+        }
+        return none
+    }
+    if addr == 0xFF41 {
+        reg_stat := val & 0x78
+        ppu_update_stat_irq()
+        return none
+    }
+    if addr == 0xFF42 { reg_scy := val return none }
+    if addr == 0xFF43 { reg_scx := val return none }
+    if addr == 0xFF44 { return none }
+    if addr == 0xFF45 {
+        reg_lyc := val
+        ppu_update_stat_irq()
+        return none
+    }
+    if addr == 0xFF46 {
+        io[0x46] := val
+        alloc src := val << 8
+        alloc i := 0
+        loop i < 160 {
+            oam[i] := read8((src + i) & 0xFFFF)
+            i += 1
+        }
+        return none
+    }
+    if addr == 0xFF47 {
+        reg_bgp := val
+        if not is_gbc { rebuild_dmg_palettes() }
+        return none
+    }
+    if addr == 0xFF48 {
+        reg_obp0 := val
+        if not is_gbc { rebuild_dmg_palettes() }
+        return none
+    }
+    if addr == 0xFF49 {
+        reg_obp1 := val
+        if not is_gbc { rebuild_dmg_palettes() }
+        return none
+    }
+    if addr == 0xFF4A { reg_wy := val return none }
+    if addr == 0xFF4B { reg_wx := val return none }
+
+    if is_gbc {
+        if addr == 0xFF4D {
+            speed_switch := (val & 1) != 0
+            return none
+        }
+        if addr == 0xFF4F {
+            vram_bank := val & 1
+            vram_off := (vram_bank * 8192) - 0x8000
+            return none
+        }
+        if addr == 0xFF51 {
+            hdma_src := (hdma_src & 0x00F0) | (val << 8)
+            return none
+        }
+        if addr == 0xFF52 {
+            hdma_src := (hdma_src & 0xFF00) | (val & 0xF0)
+            return none
+        }
+        if addr == 0xFF53 {
+            hdma_dst := 0x8000 | ((hdma_dst & 0x00F0) | ((val & 0x1F) << 8))
+            return none
+        }
+        if addr == 0xFF54 {
+            hdma_dst := 0x8000 | ((hdma_dst & 0x1F00) | (val & 0xF0))
+            return none
+        }
+        if addr == 0xFF55 {
+            if hdma_active and (val & 0x80) == 0 {
+                hdma_active := false
+            } else if (val & 0x80) == 0 {
+                # General-purpose DMA (GDMA): transfer immediately.
+                hdma_remain := (val & 0x7F) + 1
+                hdma_active := false
+                loop hdma_remain > 0 {
+                    hdma_copy_block()
+                }
+            } else {
+                # HBlank DMA (HDMA): 16 bytes per scanline Mode 3 -> 0.
+                hdma_remain := (val & 0x7F) + 1
+                hdma_active := true
+                if (reg_lcdc & 0x80) == 0 or ppu_mode == 0 {
+                    hdma_copy_block()
+                }
+            }
+            return none
+        }
+        if addr == 0xFF68 {
+            reg_bcps := val & 0xBF
+            return none
+        }
+        if addr == 0xFF69 {
+            alloc idx := reg_bcps & 0x3F
+            bg_cram[idx] := val
+            alloc p := idx >> 1
+            alloc bi := p << 1
+            bg_pal_rgb[p] := cgb_active_lut[((bg_cram[bi + 1] & 0x7F) << 8) | bg_cram[bi]]
+            if (reg_bcps & 0x80) != 0 {
+                reg_bcps := (reg_bcps & 0x80) | ((idx + 1) & 0x3F)
+            }
+            return none
+        }
+        if addr == 0xFF6A {
+            reg_ocps := val & 0xBF
+            return none
+        }
+        if addr == 0xFF6B {
+            alloc idx := reg_ocps & 0x3F
+            obj_cram[idx] := val
+            alloc p := idx >> 1
+            alloc bi := p << 1
+            obj_pal_rgb[p] := cgb_active_lut[((obj_cram[bi + 1] & 0x7F) << 8) | obj_cram[bi]]
+            if (reg_ocps & 0x80) != 0 {
+                reg_ocps := (reg_ocps & 0x80) | ((idx + 1) & 0x3F)
+            }
+            return none
+        }
+        if addr == 0xFF6C {
+            reg_opri := val & 1
+            return none
+        }
+        if addr == 0xFF70 {
+            wram_bank_reg := val & 7
+            if wram_bank_reg == 0 {
+                wram_bank := 1
+            } else {
+                wram_bank := wram_bank_reg
+            }
+            wramx_off := (wram_bank * 4096) - 0xD000
+            return none
+        }
+        if addr >= 0xFF72 and addr <= 0xFF75 {
+            io[addr - 0xFF00] := val
+            return none
+        }
+    }
+    io[addr - 0xFF00] := val
+}
+
+proc mbc_write(addr, val) {
+    if mbc_kind == 1 {
+        if addr < 0x2000 {
+            mbc_ram_enable := (val & 0x0F) == 0x0A
+        } else if addr < 0x4000 {
+            mbc_rom_lo := val & 0x1F
+            update_mbc_offsets()
+        } else if addr < 0x6000 {
+            mbc_rom_hi := val & 0x03
+            update_mbc_offsets()
+        } else {
+            mbc_mode := val & 0x01
+            update_mbc_offsets()
+        }
+    } else if mbc_kind == 2 {
+        if addr < 0x4000 {
+            if (addr & 0x0100) == 0 {
+                mbc_ram_enable := (val & 0x0F) == 0x0A
+            } else {
+                mbc_rom_lo := val & 0x0F
+                update_mbc_offsets()
+            }
+        }
+    } else if mbc_kind == 3 {
+        if addr < 0x2000 {
+            mbc_ram_enable := (val & 0x0F) == 0x0A
+        } else if addr < 0x4000 {
+            mbc_rom_lo := val
+            update_mbc_offsets()
+        } else if addr < 0x6000 {
+            alloc r := val & 0x0F
+            mbc_ram_reg := r
+            if r <= 0x07 {
+                mbc_rtc_sel := 0
+            } else {
+                mbc_rtc_sel := r
+            }
+            update_mbc_offsets()
+        } else {
+            if mbc_rtc_latch == 0 and val == 1 {
+                rtc_advance()
+                rtc_lat_s := rtc_s
+                rtc_lat_m := rtc_m
+                rtc_lat_h := rtc_h
+                rtc_lat_dl := rtc_dl
+                rtc_lat_dh := rtc_dh
+            }
+            mbc_rtc_latch := val
+        }
+    } else if mbc_kind == 5 {
+        if addr < 0x2000 {
+            mbc_ram_enable := (val & 0x0F) == 0x0A
+        } else if addr < 0x3000 {
+            mbc_rom_lo := val
+            update_mbc_offsets()
+        } else if addr < 0x4000 {
+            mbc_rom_hi := val & 0x01
+            update_mbc_offsets()
+        } else if addr < 0x6000 {
+            mbc_ram_reg := val
+            update_mbc_offsets()
+        }
+    }
+}
+
+proc eram_read(addr) {
+    if mbc_kind == 0 {
+        if ram_size == 0 { return 0xFF }
+        if ram_size == 2048 { return eram[(addr - 0xA000) & 0x07FF] }
+        return eram[addr - 0xA000]
+    }
+    if not mbc_ram_enable {
+        return 0xFF
+    }
+    if mbc_kind == 2 {
+        return 0xF0 | (eram[addr & 0x01FF] & 0x0F)
+    }
+    if mbc_kind == 3 and mbc_rtc_sel >= 0x08 {
+        if mbc_rtc_sel == 0x08 { return rtc_lat_s }
+        if mbc_rtc_sel == 0x09 { return rtc_lat_m }
+        if mbc_rtc_sel == 0x0A { return rtc_lat_h }
+        if mbc_rtc_sel == 0x0B { return rtc_lat_dl }
+        if mbc_rtc_sel == 0x0C { return rtc_lat_dh }
+        return 0xFF
+    }
+    if ram_size == 0 {
+        return 0xFF
+    }
+    if ram_size == 2048 {
+        return eram[(addr - 0xA000) & 0x07FF]
+    }
+    return eram[eram_off + addr]
+}
+
+proc eram_write(addr, val) {
+    if mbc_kind == 0 {
+        if ram_size == 0 { return none }
+        if ram_size == 2048 {
+            eram[(addr - 0xA000) & 0x07FF] := val
+        } else {
+            eram[addr - 0xA000] := val
+        }
+        sram_dirty_flag := true
+        return none
+    }
+    if not mbc_ram_enable {
+        return none
+    }
+    if mbc_kind == 2 {
+        eram[addr & 0x01FF] := val & 0x0F
+        sram_dirty_flag := true
+        return none
+    }
+    if mbc_kind == 3 and mbc_rtc_sel >= 0x08 {
+        if mbc_rtc_sel <= 0x0C {
+            rtc_advance()
+            if mbc_rtc_sel == 0x08 { rtc_s := val & 0x3F }
+            else if mbc_rtc_sel == 0x09 { rtc_m := val & 0x3F }
+            else if mbc_rtc_sel == 0x0A { rtc_h := val & 0x1F }
+            else if mbc_rtc_sel == 0x0B { rtc_dl := val }
+            else if mbc_rtc_sel == 0x0C { rtc_dh := val & 0xC1 }
+            rtc_last_ms := time_ms()
+        }
+        return none
+    }
+    if ram_size == 0 {
+        return none
+    }
+    if ram_size == 2048 {
+        eram[(addr - 0xA000) & 0x07FF] := val
+    } else {
+        eram[eram_off + addr] := val
+    }
+    sram_dirty_flag := true
+}
+
+proc read8(addr) {
+    if addr < 0x4000 {
+        return rom[rom0_base + addr]
+    }
+    if addr < 0x8000 {
+        return rom[romx_off + addr]
+    }
+    if addr >= 0xFF80 {
+        if addr == 0xFFFF {
+            return reg_ie
+        }
+        return hram[addr - 0xFF80]
+    }
+    if addr >= 0xC000 and addr < 0xE000 {
+        if addr < 0xD000 {
+            return wram[addr - 0xC000]
+        }
+        return wram[wramx_off + addr]
+    }
+    if addr < 0xA000 {
+        return vram[vram_off + addr]
+    }
+    if addr < 0xC000 {
+        return eram_read(addr)
+    }
+    if addr < 0xFE00 {
+        alloc m := addr - 0x2000
+        if m < 0xD000 {
+            return wram[m - 0xC000]
+        }
+        return wram[wramx_off + m]
+    }
+    if addr < 0xFEA0 {
+        return oam[addr - 0xFE00]
+    }
+    if addr >= 0xFF00 {
+        return io_read(addr)
+    }
+    return 0xFF
+}
+
+proc write8(addr, val) {
+    alloc v := val & 0xFF
+    if addr >= 0xFF80 {
+        if addr == 0xFFFF {
+            reg_ie := v
+        } else {
+            hram[addr - 0xFF80] := v
+        }
+        return none
+    }
+    if addr >= 0xC000 and addr < 0xE000 {
+        if addr < 0xD000 {
+            wram[addr - 0xC000] := v
+        } else {
+            wram[wramx_off + addr] := v
+        }
+        return none
+    }
+    if addr < 0x8000 {
+        mbc_write(addr, v)
+        return none
+    }
+    if addr < 0xA000 {
+        vram[vram_off + addr] := v
+        return none
+    }
+    if addr < 0xC000 {
+        eram_write(addr, v)
+        return none
+    }
+    if addr < 0xFE00 {
+        alloc m := addr - 0x2000
+        if m < 0xD000 {
+            wram[m - 0xC000] := v
+        } else {
+            wram[wramx_off + m] := v
+        }
+        return none
+    }
+    if addr < 0xFEA0 {
+        oam[addr - 0xFE00] := v
+        return none
+    }
+    if addr >= 0xFF00 {
+        io_write(addr, v)
+    }
+}
+
+# === Sharp SM83 CPU ==========================================================
+
+proc fetch8() {
+    alloc pc := reg_pc
+    reg_pc := (pc + 1) & 0xFFFF
+    if pc < 0x4000 {
+        return rom[rom0_base + pc]
+    }
+    if pc < 0x8000 {
+        return rom[romx_off + pc]
+    }
+    if pc >= 0xFF80 and pc < 0xFFFF {
+        return hram[pc - 0xFF80]
+    }
+    if pc >= 0xC000 and pc < 0xD000 {
+        return wram[pc - 0xC000]
+    }
+    if pc >= 0xD000 and pc < 0xE000 {
+        return wram[wramx_off + pc]
+    }
+    return read8(pc)
+}
+
+proc fetch16() {
+    alloc lo := fetch8()
+    alloc hi := fetch8()
+    return lo | (hi << 8)
+}
+
+proc push16(v) {
+    reg_sp := (reg_sp - 1) & 0xFFFF
+    write8(reg_sp, (v >> 8) & 0xFF)
+    reg_sp := (reg_sp - 1) & 0xFFFF
+    write8(reg_sp, v & 0xFF)
+}
+
+proc pop16() {
+    alloc lo := read8(reg_sp)
+    reg_sp := (reg_sp + 1) & 0xFFFF
+    alloc hi := read8(reg_sp)
+    reg_sp := (reg_sp + 1) & 0xFFFF
+    return lo | (hi << 8)
+}
+
+proc get_r8(r) {
+    if r == 7 { return reg_a }
+    if r == 0 { return reg_b }
+    if r == 1 { return reg_c }
+    if r == 2 { return reg_d }
+    if r == 3 { return reg_e }
+    if r == 4 { return reg_h }
+    if r == 5 { return reg_l }
+    return read8((reg_h << 8) | reg_l)
+}
+
+proc set_r8(r, v) {
+    if r == 7 { reg_a := v }
+    else if r == 0 { reg_b := v }
+    else if r == 1 { reg_c := v }
+    else if r == 2 { reg_d := v }
+    else if r == 3 { reg_e := v }
+    else if r == 4 { reg_h := v }
+    else if r == 5 { reg_l := v }
+    else { write8((reg_h << 8) | reg_l, v) }
+}
+
+proc check_cc(cc) {
+    if cc == 0 { return (reg_f & 0x80) == 0 } # NZ
+    if cc == 1 { return (reg_f & 0x80) != 0 } # Z
+    if cc == 2 { return (reg_f & 0x10) == 0 } # NC
+    return (reg_f & 0x10) != 0                # C
+}
+
+proc alu_op(kind, v) {
+    alloc a := reg_a
+    if kind == 0 {
+        # ADD A, v
+        alloc res := a + v
+        alloc nf := 0
+        if (res & 0xFF) == 0 { nf |= 0x80 }
+        if ((a & 0x0F) + (v & 0x0F)) > 0x0F { nf |= 0x20 }
+        if res > 0xFF { nf |= 0x10 }
+        reg_a := res & 0xFF
+        reg_f := nf
+    } else if kind == 1 {
+        # ADC A, v
+        alloc c := (reg_f >> 4) & 1
+        alloc res := a + v + c
+        alloc nf := 0
+        if (res & 0xFF) == 0 { nf |= 0x80 }
+        if ((a & 0x0F) + (v & 0x0F) + c) > 0x0F { nf |= 0x20 }
+        if res > 0xFF { nf |= 0x10 }
+        reg_a := res & 0xFF
+        reg_f := nf
+    } else if kind == 2 {
+        # SUB v
+        alloc res := a - v
+        alloc nf := 0x40
+        if (res & 0xFF) == 0 { nf |= 0x80 }
+        if (a & 0x0F) < (v & 0x0F) { nf |= 0x20 }
+        if a < v { nf |= 0x10 }
+        reg_a := res & 0xFF
+        reg_f := nf
+    } else if kind == 3 {
+        # SBC A, v
+        alloc c := (reg_f >> 4) & 1
+        alloc res := a - v - c
+        alloc nf := 0x40
+        if (res & 0xFF) == 0 { nf |= 0x80 }
+        if (a & 0x0F) < ((v & 0x0F) + c) { nf |= 0x20 }
+        if a < (v + c) { nf |= 0x10 }
+        reg_a := res & 0xFF
+        reg_f := nf
+    } else if kind == 4 {
+        # AND v
+        alloc res := a & v
+        reg_a := res
+        if res == 0 { reg_f := 0xA0 } else { reg_f := 0x20 }
+    } else if kind == 5 {
+        # XOR v
+        alloc res := a ^ v
+        reg_a := res
+        if res == 0 { reg_f := 0x80 } else { reg_f := 0x00 }
+    } else if kind == 6 {
+        # OR v
+        alloc res := a | v
+        reg_a := res
+        if res == 0 { reg_f := 0x80 } else { reg_f := 0x00 }
+    } else {
+        # CP v
+        alloc nf := 0x40
+        if a == v { nf |= 0x80 }
+        if (a & 0x0F) < (v & 0x0F) { nf |= 0x20 }
+        if a < v { nf |= 0x10 }
+        reg_f := nf
+    }
+}
+
+proc exec_cb() {
+    alloc cb := fetch8()
+    alloc r := cb & 7
+    alloc grp := cb >> 6
+    alloc op := (cb >> 3) & 7
+
+    if grp == 0 {
+        alloc v := get_r8(r)
+        alloc res := 0
+        alloc c := 0
+        if op == 0 {
+            # RLC
+            c := (v >> 7) & 1
+            res := ((v << 1) | c) & 0xFF
+        } else if op == 1 {
+            # RRC
+            c := v & 1
+            res := (v >> 1) | (c << 7)
+        } else if op == 2 {
+            # RL
+            c := (v >> 7) & 1
+            res := ((v << 1) | ((reg_f >> 4) & 1)) & 0xFF
+        } else if op == 3 {
+            # RR
+            c := v & 1
+            res := (v >> 1) | (((reg_f >> 4) & 1) << 7)
+        } else if op == 4 {
+            # SLA
+            c := (v >> 7) & 1
+            res := (v << 1) & 0xFF
+        } else if op == 5 {
+            # SRA (preserves bit 7)
+            c := v & 1
+            res := (v >> 1) | (v & 0x80)
+        } else if op == 6 {
+            # SWAP
+            c := 0
+            res := ((v & 0x0F) << 4) | (v >> 4)
+        } else {
+            # SRL
+            c := v & 1
+            res := v >> 1
+        }
+        set_r8(r, res)
+        alloc nf := 0
+        if res == 0 { nf |= 0x80 }
+        if c != 0 { nf |= 0x10 }
+        reg_f := nf
+        if r == 6 { return 16 }
+        return 8
+    }
+
+    if grp == 1 {
+        # BIT op, r
+        alloc v := get_r8(r)
+        alloc nf := (reg_f & 0x10) | 0x20
+        if (v & (1 << op)) == 0 {
+            nf |= 0x80
+        }
+        reg_f := nf
+        if r == 6 { return 12 }
+        return 8
+    }
+
+    if grp == 2 {
+        # RES op, r
+        alloc v := get_r8(r)
+        set_r8(r, v & (0xFF ^ (1 << op)))
+        if r == 6 { return 16 }
+        return 8
+    }
+
+    # grp == 3: SET op, r
+    alloc v := get_r8(r)
+    set_r8(r, v | (1 << op))
+    if r == 6 { return 16 }
+    return 8
+}
+
+proc cpu_step() {
+    # 1. HALT wake-up & pending interrupts
+    alloc pending := reg_ie & reg_if & 0x1F
+    if halted {
+        if pending != 0 {
+            halted := false
+        } else {
+            return 4
+        }
+    }
+
+    if ime != 0 and pending != 0 {
+        alloc bit := 0
+        if (pending & 0x01) != 0 { bit := 0 }
+        else if (pending & 0x02) != 0 { bit := 1 }
+        else if (pending & 0x04) != 0 { bit := 2 }
+        else if (pending & 0x08) != 0 { bit := 3 }
+        else { bit := 4 }
+
+        ime := 0
+        ime_delay := 0
+        reg_if &= (0x1F ^ (1 << bit))
+        push16(reg_pc)
+        reg_pc := 0x40 + (bit << 3)
+        return 20
+    }
+
+    # 2. Fetch opcode (respecting HALT bug)
+    alloc pc := reg_pc
+    alloc op := 0
+    if pc < 0x4000 {
+        op := rom[rom0_base + pc]
+    } else if pc < 0x8000 {
+        op := rom[romx_off + pc]
+    } else if pc >= 0xFF80 and pc < 0xFFFF {
+        op := hram[pc - 0xFF80]
+    } else if pc >= 0xC000 and pc < 0xD000 {
+        op := wram[pc - 0xC000]
+    } else if pc >= 0xD000 and pc < 0xE000 {
+        op := wram[wramx_off + pc]
+    } else {
+        op := read8(pc)
+    }
+    if halt_bug {
+        halt_bug := false
+    } else {
+        reg_pc := (pc + 1) & 0xFFFF
+    }
+
+    alloc cyc := 4
+
+    # 3. Quadrant dispatch (all 256 base opcodes in <= 5 comparisons)
+    if op < 0x40 {
+        alloc col := op & 7
+        if col == 0 {
+            if op == 0x00 {
+                # NOP
+                cyc := 4
+            } else if op == 0x08 {
+                # LD (a16), SP
+                alloc a := fetch16()
+                write8(a, reg_sp & 0xFF)
+                write8((a + 1) & 0xFFFF, (reg_sp >> 8) & 0xFF)
+                cyc := 20
+            } else if op == 0x10 {
+                # STOP 0 (+ GBC double-speed switch)
+                reg_pc := (reg_pc + 1) & 0xFFFF
+                if is_gbc and speed_switch {
+                    double_speed := not double_speed
+                    speed_switch := false
+                    timer_write_div()
+                }
+                cyc := 4
+            } else if op == 0x18 {
+                # JR e8
+                alloc e := fetch8()
+                if e >= 128 { e -= 256 }
+                reg_pc := (reg_pc + e) & 0xFFFF
+                cyc := 12
+            } else {
+                # JR cc, e8 (0x20, 0x28, 0x30, 0x38)
+                alloc e := fetch8()
+                if check_cc((op >> 3) & 3) {
+                    if e >= 128 { e -= 256 }
+                    reg_pc := (reg_pc + e) & 0xFFFF
+                    cyc := 12
+                } else {
+                    cyc := 8
+                }
+            }
+        } else if col == 1 {
+            alloc p := (op >> 4) & 3
+            if (op & 8) == 0 {
+                # LD rr, d16
+                alloc imm := fetch16()
+                if p == 0 { reg_b := imm >> 8 reg_c := imm & 0xFF }
+                else if p == 1 { reg_d := imm >> 8 reg_e := imm & 0xFF }
+                else if p == 2 { reg_h := imm >> 8 reg_l := imm & 0xFF }
+                else { reg_sp := imm }
+                cyc := 12
+            } else {
+                # ADD HL, rr
+                alloc hl := (reg_h << 8) | reg_l
+                alloc rr := 0
+                if p == 0 { rr := (reg_b << 8) | reg_c }
+                else if p == 1 { rr := (reg_d << 8) | reg_e }
+                else if p == 2 { rr := hl }
+                else { rr := reg_sp }
+                alloc res := hl + rr
+                alloc nf := reg_f & 0x80
+                if ((hl & 0x0FFF) + (rr & 0x0FFF)) > 0x0FFF { nf |= 0x20 }
+                if res > 0xFFFF { nf |= 0x10 }
+                reg_h := (res >> 8) & 0xFF
+                reg_l := res & 0xFF
+                reg_f := nf
+                cyc := 8
+            }
+        } else if col == 2 {
+            alloc p := (op >> 4) & 3
+            if (op & 8) == 0 {
+                # LD (BC/DE/HL+/HL-), A
+                if p == 0 {
+                    write8((reg_b << 8) | reg_c, reg_a)
+                } else if p == 1 {
+                    write8((reg_d << 8) | reg_e, reg_a)
+                } else if p == 2 {
+                    alloc hl := (reg_h << 8) | reg_l
+                    write8(hl, reg_a)
+                    hl := (hl + 1) & 0xFFFF
+                    reg_h := hl >> 8
+                    reg_l := hl & 0xFF
+                } else {
+                    alloc hl := (reg_h << 8) | reg_l
+                    write8(hl, reg_a)
+                    hl := (hl - 1) & 0xFFFF
+                    reg_h := hl >> 8
+                    reg_l := hl & 0xFF
+                }
+                cyc := 8
+            } else {
+                # LD A, (BC/DE/HL+/HL-)
+                if p == 0 {
+                    reg_a := read8((reg_b << 8) | reg_c)
+                } else if p == 1 {
+                    reg_a := read8((reg_d << 8) | reg_e)
+                } else if p == 2 {
+                    alloc hl := (reg_h << 8) | reg_l
+                    reg_a := read8(hl)
+                    hl := (hl + 1) & 0xFFFF
+                    reg_h := hl >> 8
+                    reg_l := hl & 0xFF
+                } else {
+                    alloc hl := (reg_h << 8) | reg_l
+                    reg_a := read8(hl)
+                    hl := (hl - 1) & 0xFFFF
+                    reg_h := hl >> 8
+                    reg_l := hl & 0xFF
+                }
+                cyc := 8
+            }
+        } else if col == 3 {
+            alloc p := (op >> 4) & 3
+            if (op & 8) == 0 {
+                # INC rr
+                if p == 0 {
+                    alloc v := (((reg_b << 8) | reg_c) + 1) & 0xFFFF
+                    reg_b := v >> 8 reg_c := v & 0xFF
+                } else if p == 1 {
+                    alloc v := (((reg_d << 8) | reg_e) + 1) & 0xFFFF
+                    reg_d := v >> 8 reg_e := v & 0xFF
+                } else if p == 2 {
+                    alloc v := (((reg_h << 8) | reg_l) + 1) & 0xFFFF
+                    reg_h := v >> 8 reg_l := v & 0xFF
+                } else {
+                    reg_sp := (reg_sp + 1) & 0xFFFF
+                }
+            } else {
+                # DEC rr
+                if p == 0 {
+                    alloc v := (((reg_b << 8) | reg_c) - 1) & 0xFFFF
+                    reg_b := v >> 8 reg_c := v & 0xFF
+                } else if p == 1 {
+                    alloc v := (((reg_d << 8) | reg_e) - 1) & 0xFFFF
+                    reg_d := v >> 8 reg_e := v & 0xFF
+                } else if p == 2 {
+                    alloc v := (((reg_h << 8) | reg_l) - 1) & 0xFFFF
+                    reg_h := v >> 8 reg_l := v & 0xFF
+                } else {
+                    reg_sp := (reg_sp - 1) & 0xFFFF
+                }
+            }
+            cyc := 8
+        } else if col == 4 {
+            # INC r8
+            alloc r := (op >> 3) & 7
+            alloc v := get_r8(r)
+            alloc res := (v + 1) & 0xFF
+            set_r8(r, res)
+            alloc nf := reg_f & 0x10
+            if res == 0 { nf |= 0x80 }
+            if (v & 0x0F) == 0x0F { nf |= 0x20 }
+            reg_f := nf
+            if r == 6 { cyc := 12 } else { cyc := 4 }
+        } else if col == 5 {
+            # DEC r8
+            alloc r := (op >> 3) & 7
+            alloc v := get_r8(r)
+            alloc res := (v - 1) & 0xFF
+            set_r8(r, res)
+            alloc nf := (reg_f & 0x10) | 0x40
+            if res == 0 { nf |= 0x80 }
+            if (v & 0x0F) == 0x00 { nf |= 0x20 }
+            reg_f := nf
+            if r == 6 { cyc := 12 } else { cyc := 4 }
+        } else if col == 6 {
+            # LD r8, d8
+            alloc r := (op >> 3) & 7
+            set_r8(r, fetch8())
+            if r == 6 { cyc := 12 } else { cyc := 8 }
+        } else {
+            # col == 7: RLCA, RRCA, RLA, RRA, DAA, CPL, SCF, CCF
+            if op == 0x07 {
+                # RLCA (Z=0, N=0, H=0)
+                alloc c := (reg_a >> 7) & 1
+                reg_a := ((reg_a << 1) | c) & 0xFF
+                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+            } else if op == 0x0F {
+                # RRCA (Z=0, N=0, H=0)
+                alloc c := reg_a & 1
+                reg_a := (reg_a >> 1) | (c << 7)
+                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+            } else if op == 0x17 {
+                # RLA (Z=0, N=0, H=0)
+                alloc c := (reg_a >> 7) & 1
+                reg_a := ((reg_a << 1) | ((reg_f >> 4) & 1)) & 0xFF
+                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+            } else if op == 0x1F {
+                # RRA (Z=0, N=0, H=0)
+                alloc c := reg_a & 1
+                reg_a := (reg_a >> 1) | (((reg_f >> 4) & 1) << 7)
+                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+            } else if op == 0x27 {
+                # DAA
+                alloc a := reg_a
+                alloc f := reg_f
+                alloc adj := 0
+                alloc c_out := (f & 0x10) != 0
+                if (f & 0x40) == 0 {
+                    if (f & 0x20) != 0 or (a & 0x0F) > 0x09 {
+                        adj |= 0x06
+                    }
+                    if c_out or a > 0x99 {
+                        adj |= 0x60
+                        c_out := true
+                    }
+                    a := (a + adj) & 0xFF
+                } else {
+                    if (f & 0x20) != 0 {
+                        adj |= 0x06
+                    }
+                    if c_out {
+                        adj |= 0x60
+                    }
+                    a := (a - adj) & 0xFF
+                }
+                reg_a := a
+                alloc nf := f & 0x40
+                if a == 0 { nf |= 0x80 }
+                if c_out { nf |= 0x10 }
+                reg_f := nf
+            } else if op == 0x2F {
+                # CPL
+                reg_a := reg_a ^ 0xFF
+                reg_f := (reg_f & 0x90) | 0x60
+            } else if op == 0x37 {
+                # SCF
+                reg_f := (reg_f & 0x80) | 0x10
+            } else {
+                # 0x3F: CCF
+                reg_f := (reg_f & 0x80) | ((reg_f ^ 0x10) & 0x10)
+            }
+            cyc := 4
+        }
+    } else if op < 0x80 {
+        # Quadrant 1: LD r, r and HALT
+        if op == 0x76 {
+            if ime == 0 and ime_delay == 0 and (reg_ie & reg_if & 0x1F) != 0 {
+                halt_bug := true
+            } else {
+                halted := true
+            }
+            cyc := 4
+        } else {
+            alloc dst := (op >> 3) & 7
+            alloc src := op & 7
+            set_r8(dst, get_r8(src))
+            if dst == 6 or src == 6 { cyc := 8 } else { cyc := 4 }
+        }
+    } else if op < 0xC0 {
+        # Quadrant 2: ALU A, r8
+        alloc src := op & 7
+        alu_op((op >> 3) & 7, get_r8(src))
+        if src == 6 { cyc := 8 } else { cyc := 4 }
+    } else {
+        # Quadrant 3: 0xC0..0xFF
+        alloc col := op & 7
+        if col == 0 {
+            if op < 0xE0 {
+                # RET cc (0xC0, 0xC8, 0xD0, 0xD8)
+                if check_cc((op >> 3) & 3) {
+                    reg_pc := pop16()
+                    cyc := 20
+                } else {
+                    cyc := 8
+                }
+            } else if op == 0xE0 {
+                # LDH (a8), A
+                write8(0xFF00 | fetch8(), reg_a)
+                cyc := 12
+            } else if op == 0xE8 {
+                # ADD SP, e8
+                alloc u := fetch8()
+                alloc s := u
+                if s >= 128 { s -= 256 }
+                alloc sp := reg_sp
+                alloc nf := 0
+                if ((sp & 0x0F) + (u & 0x0F)) > 0x0F { nf |= 0x20 }
+                if ((sp & 0xFF) + u) > 0xFF { nf |= 0x10 }
+                reg_sp := (sp + s) & 0xFFFF
+                reg_f := nf
+                cyc := 16
+            } else if op == 0xF0 {
+                # LDH A, (a8)
+                reg_a := read8(0xFF00 | fetch8())
+                cyc := 12
+            } else {
+                # 0xF8: LD HL, SP+e8
+                alloc u := fetch8()
+                alloc s := u
+                if s >= 128 { s -= 256 }
+                alloc sp := reg_sp
+                alloc nf := 0
+                if ((sp & 0x0F) + (u & 0x0F)) > 0x0F { nf |= 0x20 }
+                if ((sp & 0xFF) + u) > 0xFF { nf |= 0x10 }
+                alloc res := (sp + s) & 0xFFFF
+                reg_h := res >> 8
+                reg_l := res & 0xFF
+                reg_f := nf
+                cyc := 12
+            }
+        } else if col == 1 {
+            if (op & 8) == 0 {
+                # POP rr (0xC1, 0xD1, 0xE1, 0xF1)
+                alloc p := (op >> 4) & 3
+                alloc v := pop16()
+                if p == 0 { reg_b := v >> 8 reg_c := v & 0xFF }
+                else if p == 1 { reg_d := v >> 8 reg_e := v & 0xFF }
+                else if p == 2 { reg_h := v >> 8 reg_l := v & 0xFF }
+                else { reg_a := v >> 8 reg_f := v & 0xF0 }
+                cyc := 12
+            } else if op == 0xC9 {
+                # RET
+                reg_pc := pop16()
+                cyc := 16
+            } else if op == 0xD9 {
+                # RETI
+                reg_pc := pop16()
+                ime := 1
+                ime_delay := 0
+                cyc := 16
+            } else if op == 0xE9 {
+                # JP HL
+                reg_pc := (reg_h << 8) | reg_l
+                cyc := 4
+            } else {
+                # 0xF9: LD SP, HL
+                reg_sp := (reg_h << 8) | reg_l
+                cyc := 8
+            }
+        } else if col == 2 {
+            if op < 0xE0 {
+                # JP cc, a16
+                alloc a := fetch16()
+                if check_cc((op >> 3) & 3) {
+                    reg_pc := a
+                    cyc := 16
+                } else {
+                    cyc := 12
+                }
+            } else if op == 0xE2 {
+                # LD (C), A
+                write8(0xFF00 | reg_c, reg_a)
+                cyc := 8
+            } else if op == 0xEA {
+                # LD (a16), A
+                write8(fetch16(), reg_a)
+                cyc := 16
+            } else if op == 0xF2 {
+                # LD A, (C)
+                reg_a := read8(0xFF00 | reg_c)
+                cyc := 8
+            } else {
+                # 0xFA: LD A, (a16)
+                reg_a := read8(fetch16())
+                cyc := 16
+            }
+        } else if col == 3 {
+            if op == 0xC3 {
+                # JP a16
+                reg_pc := fetch16()
+                cyc := 16
+            } else if op == 0xCB {
+                # CB prefix
+                cyc := exec_cb()
+            } else if op == 0xF3 {
+                # DI
+                ime := 0
+                ime_delay := 0
+                cyc := 4
+            } else if op == 0xFB {
+                # EI (takes effect after the following instruction)
+                if ime == 0 and ime_delay == 0 {
+                    ime_delay := 2
+                }
+                cyc := 4
+            } else {
+                cyc := 4
+            }
+        } else if col == 4 {
+            if op < 0xE0 {
+                # CALL cc, a16
+                alloc a := fetch16()
+                if check_cc((op >> 3) & 3) {
+                    push16(reg_pc)
+                    reg_pc := a
+                    cyc := 24
+                } else {
+                    cyc := 12
+                }
+            } else {
+                cyc := 4
+            }
+        } else if col == 5 {
+            if (op & 8) == 0 {
+                # PUSH rr (0xC5, 0xD5, 0xE5, 0xF5)
+                alloc p := (op >> 4) & 3
+                if p == 0 { push16((reg_b << 8) | reg_c) }
+                else if p == 1 { push16((reg_d << 8) | reg_e) }
+                else if p == 2 { push16((reg_h << 8) | reg_l) }
+                else { push16((reg_a << 8) | (reg_f & 0xF0)) }
+                cyc := 16
+            } else if op == 0xCD {
+                # CALL a16
+                alloc a := fetch16()
+                push16(reg_pc)
+                reg_pc := a
+                cyc := 24
+            } else {
+                cyc := 4
+            }
+        } else if col == 6 {
+            # ALU A, d8 (0xC6, 0xCE, 0xD6, 0xDE, 0xE6, 0xEE, 0xF6, 0xFE)
+            alu_op((op >> 3) & 7, fetch8())
+            cyc := 8
+        } else {
+            # col == 7: RST vec (0xC7..0xFF)
+            push16(reg_pc)
+            reg_pc := op & 0x38
+            cyc := 16
+        }
+    }
+
+    # 4. EI 1-instruction delay countdown
+    if ime_delay > 0 {
+        ime_delay -= 1
+        if ime_delay == 0 {
+            ime := 1
+        }
+    }
+
+    return cyc
+}
+
+# === Public Lifecycle & Execution API ========================================
+
+proc reset() {
+    # Clear internal RAMs (preserve battery-backed eram).
+    vram := bytes_repeat(0, 16384)
+    wram := bytes_repeat(0, 32768)
+    oam := bytes_repeat(0, 160)
+    hram := bytes_repeat(0, 128)
+    io := bytes_repeat(0, 128)
+    bg_cram := bytes_repeat(0xFF, 64)
+    obj_cram := bytes_repeat(0xFF, 64)
+    wave_ram := bytes_repeat(0, 16)
+    if is_gbc {
+        alloc wi := 0
+        loop wi < 16 {
+            if (wi & 1) == 0 { wave_ram[wi] := 0x00 } else { wave_ram[wi] := 0xFF }
+            wi += 1
+        }
+    } else {
+        alloc dmg_wave := [0x84, 0x40, 0x43, 0xAA, 0x2D, 0x78, 0x92, 0x3C, 0x60, 0x59, 0x59, 0xB0, 0x34, 0xB8, 0x2E, 0xDA]
+        alloc wi := 0
+        loop wi < 16 {
+            wave_ram[wi] := dmg_wave[wi]
+            wi += 1
+        }
+    }
+
+    # Post-boot CPU register values (Pan Docs power-up sequence).
+    if is_gbc {
+        reg_a := 0x11
+        reg_f := 0x80
+        reg_b := 0x00
+        reg_c := 0x00
+        reg_d := 0xFF
+        reg_e := 0x56
+        reg_h := 0x00
+        reg_l := 0x0D
+    } else {
+        reg_a := 0x01
+        reg_f := 0xB0
+        reg_b := 0x00
+        reg_c := 0x13
+        reg_d := 0x00
+        reg_e := 0xD8
+        reg_h := 0x01
+        reg_l := 0x4D
+    }
+    reg_sp := 0xFFFE
+    reg_pc := 0x0100
+    ime := 0
+    ime_delay := 0
+    halted := false
+    halt_bug := false
+    double_speed := false
+    speed_switch := false
+    total_cycles := 0
+
+    # MBC banking registers.
+    mbc_ram_enable := false
+    mbc_rom_lo := 1
+    mbc_rom_hi := 0
+    mbc_mode := 0
+    mbc_ram_reg := 0
+    mbc_rtc_sel := 0
+    mbc_rtc_latch := 0
+    update_mbc_offsets()
+
+    rtc_s := 0 rtc_m := 0 rtc_h := 0 rtc_dl := 0 rtc_dh := 0
+    rtc_lat_s := 0 rtc_lat_m := 0 rtc_lat_h := 0 rtc_lat_dl := 0 rtc_lat_dh := 0
+    rtc_last_ms := time_ms()
+
+    # Interrupts, joypad, serial, timer.
+    reg_ie := 0x00
+    reg_if := 0x01
+    reg_p1 := 0x30
+    joy_dpad := 0x0F
+    joy_btns := 0x0F
+    reg_sb := 0x00
+    if is_gbc { reg_sc := 0x7F } else { reg_sc := 0x7E }
+    serial_active := false
+    serial_timer := 0
+    serial_pending_byte := -1
+    list_truncate(serial_out_log, 0)
+
+    sys_div := 0xABCC
+    reg_tima := 0x00
+    reg_tma := 0x00
+    reg_tac := 0x00
+
+    # PPU & GBC banking / HDMA.
+    vram_bank := 0
+    vram_off := -0x8000
+    wram_bank_reg := 0
+    wram_bank := 1
+    wramx_off := 4096 - 0xD000
+    hdma_src := 0x0000
+    hdma_dst := 0x8000
+    hdma_remain := 0
+    hdma_active := false
+    reg_bcps := 0xC0
+    reg_ocps := 0xC0
+    reg_opri := 0x00
+
+    reg_lcdc := 0x91
+    reg_stat := 0x00
+    reg_scy := 0x00
+    reg_scx := 0x00
+    reg_ly := 0x00
+    reg_lyc := 0x00
+    reg_bgp := 0xFC
+    reg_obp0 := 0xFF
+    reg_obp1 := 0xFF
+    reg_wy := 0x00
+    reg_wx := 0x00
+    io[0x46] := 0xFF
+
+    ppu_dot := 0
+    ppu_mode := 2
+    ppu_next_event := 80
+    win_line := 0
+    wy_triggered := reg_ly == reg_wy
+    stat_irq_line := false
+    frame_vblank_hit := false
+
+    # APU post-boot state (powered on, channels quiet until triggered).
+    apu_power := true
+    apu_pending := 0
+    apu_fs_timer := 8192
+    apu_fs_step := 0
+    apu_sample_acc := 0
+    apu_cap_l := 0
+    apu_cap_r := 0
+    audio_len := 0
+
+    nr10 := 0x80 nr11 := 0xBF nr12 := 0xF3 nr13 := 0xFF nr14 := 0xBF
+    nr21 := 0x3F nr22 := 0x00 nr23 := 0xFF nr24 := 0xBF
+    nr30 := 0x7F nr31 := 0xFF nr32 := 0x9F nr33 := 0xFF nr34 := 0xBF
+    nr41 := 0xFF nr42 := 0x00 nr43 := 0x00 nr44 := 0xBF
+    nr50 := 0x77 nr51 := 0xF3
+
+    ch1_on := false ch1_freq := 0 ch1_period := 8192 ch1_timer := 8192
+    ch1_duty := 2 ch1_duty_pos := 0 ch1_vol := 0 ch1_env_timer := 0
+    ch1_len := 0 ch1_len_en := false
+    ch1_sweep_shadow := 0 ch1_sweep_timer := 0 ch1_sweep_en := false ch1_sweep_neg_used := false
+
+    ch2_on := false ch2_freq := 0 ch2_period := 8192 ch2_timer := 8192
+    ch2_duty := 0 ch2_duty_pos := 0 ch2_vol := 0 ch2_env_timer := 0
+    ch2_len := 0 ch2_len_en := false
+
+    ch3_on := false ch3_freq := 0 ch3_period := 4096 ch3_timer := 4096
+    ch3_pos := 0 ch3_len := 0 ch3_len_en := false
+
+    ch4_on := false ch4_period := 8 ch4_timer := 8 ch4_lfsr := 0x7FFF
+    ch4_vol := 0 ch4_env_timer := 0 ch4_len := 0 ch4_len_en := false
+
+    rebuild_dmg_palettes()
+    rebuild_cgb_palettes()
+
+    # Clear framebuffer to white / shade 0.
+    alloc clear_col := dmg_shade0_rgb
+    if is_gbc { clear_col := 0xFFFFFF }
+    alloc fi := 0
+    loop fi < 23040 {
+        fb[fi] := clear_col
+        fi += 1
+    }
+    return none
+}
+
+proc init(rom_bytes) {
+    init_cgb_luts()
+    alloc hdr := parse_header(rom_bytes)
+
+    alloc raw := to_bytes(rom_bytes)
+    alloc raw_len := length(raw)
+    alloc padded_len := raw_len
+    if padded_len < 32768 {
+        padded_len := 32768
+    }
+    if (padded_len % 16384) != 0 {
+        padded_len := ((padded_len // 16384) + 1) * 16384
+    }
+    rom := bytes_repeat(0xFF, padded_len)
+    if raw_len > 0 {
+        bytes_copy(raw, 0, rom, 0, raw_len)
+    }
+    rom_banks := padded_len // 16384
+
+    is_gbc := hdr.is_gbc
+    cart_type := hdr.cart_type
+    has_battery := hdr.has_battery
+    has_rtc := hdr.has_rtc
+
+    if cart_type >= 0x01 and cart_type <= 0x03 {
+        mbc_kind := 1
+    } else if cart_type == 0x05 or cart_type == 0x06 {
+        mbc_kind := 2
+    } else if cart_type >= 0x0F and cart_type <= 0x13 {
+        mbc_kind := 3
+    } else if cart_type >= 0x19 and cart_type <= 0x1E {
+        mbc_kind := 5
+    } else if cart_type >= 0x0B and cart_type <= 0x0D {
+        mbc_kind := 1
+    } else {
+        mbc_kind := 0
+    }
+
+    ram_size := hdr.ram_size
+    ram_banks := hdr.ram_banks
+    if (cart_type == 0x08 or cart_type == 0x09) and ram_size == 0 {
+        ram_size := 8192
+        ram_banks := 1
+    }
+    eram := bytes_repeat(0, ram_size)
+    sram_dirty_flag := false
+
+    reset()
+    return hdr
+}
+
+proc step_cycles(max_tcycles) {
+    alloc ran := 0
+    loop ran < max_tcycles {
+        alloc cyc := cpu_step()
+        ran += cyc
+        total_cycles += cyc
+
+        # Timer (O(1) falling-edge counter on sys_div).
+        alloc old_div := sys_div
+        alloc new_div := old_div + cyc
+        sys_div := new_div & 0xFFFF
+        if (reg_tac & 4) != 0 {
+            alloc sh := TAC_SHIFT[reg_tac & 3]
+            alloc ticks := (new_div >> sh) - (old_div >> sh)
+            if ticks > 0 {
+                reg_tima += ticks
+                loop reg_tima > 0xFF {
+                    reg_tima := (reg_tima - 256) + reg_tma
+                    reg_if |= 0x04
+                }
+            }
+        }
+
+        # PPU & APU run at base 4.19 MHz even in GBC double-speed mode.
+        alloc dots := cyc
+        if double_speed {
+            dots := cyc >> 1
+        }
+
+        if (reg_lcdc & 0x80) != 0 {
+            ppu_dot += dots
+            if ppu_dot >= ppu_next_event {
+                ppu_step()
+            }
+        }
+
+        apu_pending += dots
+        if apu_pending >= 95 {
+            apu_sync()
+        }
+
+        if serial_active {
+            serial_step(cyc)
+        }
+    }
+    apu_sync()
+    return ran
+}
+
+proc step_frame() {
+    audio_len := 0
+    frame_vblank_hit := false
+    alloc dots_run := 0
+
+    loop dots_run < 70224 {
+        alloc cyc := cpu_step()
+        total_cycles += cyc
+
+        # Timer (O(1) falling-edge counter on sys_div).
+        alloc old_div := sys_div
+        alloc new_div := old_div + cyc
+        sys_div := new_div & 0xFFFF
+        if (reg_tac & 4) != 0 {
+            alloc sh := TAC_SHIFT[reg_tac & 3]
+            alloc ticks := (new_div >> sh) - (old_div >> sh)
+            if ticks > 0 {
+                reg_tima += ticks
+                loop reg_tima > 0xFF {
+                    reg_tima := (reg_tima - 256) + reg_tma
+                    reg_if |= 0x04
+                }
+            }
+        }
+
+        alloc dots := cyc
+        if double_speed {
+            dots := cyc >> 1
+        }
+        dots_run += dots
+
+        alloc vbl_done := false
+        if (reg_lcdc & 0x80) != 0 {
+            ppu_dot += dots
+            if ppu_dot >= ppu_next_event {
+                ppu_step()
+                if frame_vblank_hit and dots_run >= 456 {
+                    vbl_done := true
+                }
+            }
+        }
+
+        apu_pending += dots
+        if apu_pending >= 95 {
+            apu_sync()
+        }
+
+        if serial_active {
+            serial_step(cyc)
+        }
+
+        if vbl_done {
+            break
+        }
+    }
+
+    apu_sync()
+    return dots_run
+}
+
+# === Input, Palette, Video, Audio, SRAM API ==================================
+
+proc set_button(btn, pressed) {
+    alloc code := -1
+    if type_of(btn) == 2 {
+        code := btn
+    } else if type_of(btn) == 4 {
+        if btn == "right" or btn == "RIGHT" { code := 0 }
+        else if btn == "left" or btn == "LEFT" { code := 1 }
+        else if btn == "up" or btn == "UP" { code := 2 }
+        else if btn == "down" or btn == "DOWN" { code := 3 }
+        else if btn == "a" or btn == "A" { code := 4 }
+        else if btn == "b" or btn == "B" { code := 5 }
+        else if btn == "select" or btn == "SELECT" { code := 6 }
+        else if btn == "start" or btn == "START" { code := 7 }
+    }
+    if code < 0 or code > 7 {
+        return none
+    }
+
+    alloc is_down := not (not pressed)
+    if code < 4 {
+        alloc mask := 1 << code
+        alloc was_up := (joy_dpad & mask) != 0
+        if is_down {
+            joy_dpad &= (0x0F ^ mask)
+            if was_up and (reg_p1 & 0x10) == 0 {
+                reg_if |= 0x10
+            }
+        } else {
+            joy_dpad |= mask
+        }
+    } else {
+        alloc mask := 1 << (code - 4)
+        alloc was_up := (joy_btns & mask) != 0
+        if is_down {
+            joy_btns &= (0x0F ^ mask)
+            if was_up and (reg_p1 & 0x20) == 0 {
+                reg_if |= 0x10
+            }
+        } else {
+            joy_btns |= mask
+        }
+    }
+}
+
+proc clear_buttons() {
+    joy_dpad := 0x0F
+    joy_btns := 0x0F
+}
+
+proc set_palette(idx) {
+    dmg_palette_idx := ((idx % 5) + 5) % 5
+    cgb_use_lcd := (idx & 1) == 0
+    if cgb_luts_ready {
+        if cgb_use_lcd {
+            cgb_active_lut := cgb_lut_lcd
+        } else {
+            cgb_active_lut := cgb_lut_raw
+        }
+        rebuild_cgb_palettes()
+    }
+    rebuild_dmg_palettes()
+}
+
+proc get_fb() {
+    return fb
+}
+
+proc get_audio() {
+    return audio_buf
+}
+
+proc get_audio_len() {
+    return audio_len
+}
+
+proc get_sram() {
+    if ram_size == 0 {
+        return bytes_repeat(0, 0)
+    }
+    return eram[:]
+}
+
+proc load_sram(data) {
+    if ram_size == 0 {
+        return false
+    }
+    alloc src := to_bytes(data)
+    alloc n := length(src)
+    if n > ram_size {
+        n := ram_size
+    }
+    if n > 0 {
+        bytes_copy(src, 0, eram, 0, n)
+    }
+    sram_dirty_flag := false
+    return true
+}
+
+proc sram_dirty() {
+    return sram_dirty_flag
+}
+
+proc clear_sram_dirty() {
+    sram_dirty_flag := false
+}
+
+# === Serial / Link Cable API =================================================
+
+proc set_link_mode(enabled) {
+    serial_link_mode := not (not enabled)
+    if not serial_link_mode and serial_pending_byte >= 0 {
+        reg_sb := 0xFF
+        reg_sc &= 0x7F
+        reg_if |= 0x08
+        serial_pending_byte := -1
+    }
+}
+
+proc serial_take_out() {
+    alloc out := serial_out_log[:]
+    list_truncate(serial_out_log, 0)
+    return out
+}
+
+proc serial_receive(byte_val) {
+    if (reg_sc & 0x81) == 0x80 {
+        alloc prev := reg_sb & 0xFF
+        reg_sb := byte_val & 0xFF
+        reg_sc &= 0x7F
+        reg_if |= 0x08
+        return prev
+    }
+    return 0xFF
+}
+
+proc serial_pending_out() {
+    return serial_pending_byte
+}
+
+proc serial_complete_master(reply_byte) {
+    if serial_pending_byte >= 0 {
+        reg_sb := reply_byte & 0xFF
+        reg_sc &= 0x7F
+        reg_if |= 0x08
+        serial_pending_byte := -1
+        serial_active := false
+    }
+}
+
+# === Save States ("OGBS" v1) =================================================
+
+proc ss_put_u8(buf, v) {
+    append(buf, v & 0xFF)
+}
+
+proc ss_put_bool(buf, b) {
+    if b { append(buf, 1) } else { append(buf, 0) }
+}
+
+proc ss_put_u16(buf, v) {
+    append(buf, v & 0xFF)
+    append(buf, (v >> 8) & 0xFF)
+}
+
+proc ss_put_i32(buf, v) {
+    append(buf, v & 0xFF)
+    append(buf, (v >> 8) & 0xFF)
+    append(buf, (v >> 16) & 0xFF)
+    append(buf, (v >> 24) & 0xFF)
+}
+
+proc ss_put_i64(buf, v) {
+    alloc i := 0
+    loop i < 8 {
+        append(buf, (v >> (i * 8)) & 0xFF)
+        i += 1
+    }
+}
+
+proc ss_get_u16(data, pos) {
+    return data[pos] | (data[pos + 1] << 8)
+}
+
+proc ss_get_i32(data, pos) {
+    alloc v := data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)
+    if v >= 0x80000000 {
+        v -= 0x100000000
+    }
+    return v
+}
+
+proc ss_get_i64(data, pos) {
+    alloc lo := data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)
+    alloc hi := data[pos + 4] | (data[pos + 5] << 8) | (data[pos + 6] << 16) | (data[pos + 7] << 24)
+    if hi >= 0x80000000 {
+        hi -= 0x100000000
+    }
+    return (hi << 32) | lo
+}
+
+proc save_state() {
+    apu_sync()
+    alloc hdr := to_bytes([])
+
+    # Magic "OGBS" + version 1
+    ss_put_u8(hdr, 0x4F)
+    ss_put_u8(hdr, 0x47)
+    ss_put_u8(hdr, 0x42)
+    ss_put_u8(hdr, 0x53)
+    ss_put_u8(hdr, 1)
+
+    # CPU
+    ss_put_u8(hdr, reg_a)
+    ss_put_u8(hdr, reg_f)
+    ss_put_u8(hdr, reg_b)
+    ss_put_u8(hdr, reg_c)
+    ss_put_u8(hdr, reg_d)
+    ss_put_u8(hdr, reg_e)
+    ss_put_u8(hdr, reg_h)
+    ss_put_u8(hdr, reg_l)
+    ss_put_u16(hdr, reg_sp)
+    ss_put_u16(hdr, reg_pc)
+    ss_put_u8(hdr, ime)
+    ss_put_u8(hdr, ime_delay)
+    ss_put_bool(hdr, halted)
+    ss_put_bool(hdr, halt_bug)
+    ss_put_bool(hdr, double_speed)
+    ss_put_bool(hdr, speed_switch)
+    ss_put_i64(hdr, total_cycles)
+
+    # Interrupts, joypad, serial, timer
+    ss_put_u8(hdr, reg_ie)
+    ss_put_u8(hdr, reg_if)
+    ss_put_u8(hdr, reg_p1)
+    ss_put_u8(hdr, reg_sb)
+    ss_put_u8(hdr, reg_sc)
+    ss_put_bool(hdr, serial_active)
+    ss_put_i32(hdr, serial_timer)
+    ss_put_i32(hdr, serial_pending_byte)
+    ss_put_u16(hdr, sys_div)
+    ss_put_u8(hdr, reg_tima)
+    ss_put_u8(hdr, reg_tma)
+    ss_put_u8(hdr, reg_tac)
+
+    # MBC & RTC
+    ss_put_bool(hdr, mbc_ram_enable)
+    ss_put_u8(hdr, mbc_rom_lo)
+    ss_put_u8(hdr, mbc_rom_hi)
+    ss_put_u8(hdr, mbc_mode)
+    ss_put_u8(hdr, mbc_ram_reg)
+    ss_put_u8(hdr, mbc_rtc_sel)
+    ss_put_u8(hdr, mbc_rtc_latch)
+    ss_put_u8(hdr, rtc_s)
+    ss_put_u8(hdr, rtc_m)
+    ss_put_u8(hdr, rtc_h)
+    ss_put_u8(hdr, rtc_dl)
+    ss_put_u8(hdr, rtc_dh)
+    ss_put_u8(hdr, rtc_lat_s)
+    ss_put_u8(hdr, rtc_lat_m)
+    ss_put_u8(hdr, rtc_lat_h)
+    ss_put_u8(hdr, rtc_lat_dl)
+    ss_put_u8(hdr, rtc_lat_dh)
+    ss_put_i64(hdr, rtc_last_ms)
+
+    # GBC banking & HDMA
+    ss_put_u8(hdr, vram_bank)
+    ss_put_u8(hdr, wram_bank_reg)
+    ss_put_u16(hdr, hdma_src)
+    ss_put_u16(hdr, hdma_dst)
+    ss_put_u8(hdr, hdma_remain)
+    ss_put_bool(hdr, hdma_active)
+    ss_put_u8(hdr, reg_bcps)
+    ss_put_u8(hdr, reg_ocps)
+    ss_put_u8(hdr, reg_opri)
+
+    # PPU
+    ss_put_u8(hdr, reg_lcdc)
+    ss_put_u8(hdr, reg_stat)
+    ss_put_u8(hdr, reg_scy)
+    ss_put_u8(hdr, reg_scx)
+    ss_put_u8(hdr, reg_ly)
+    ss_put_u8(hdr, reg_lyc)
+    ss_put_u8(hdr, reg_bgp)
+    ss_put_u8(hdr, reg_obp0)
+    ss_put_u8(hdr, reg_obp1)
+    ss_put_u8(hdr, reg_wy)
+    ss_put_u8(hdr, reg_wx)
+    ss_put_i32(hdr, ppu_dot)
+    ss_put_u8(hdr, ppu_mode)
+    ss_put_i32(hdr, ppu_next_event)
+    ss_put_u8(hdr, win_line)
+    ss_put_bool(hdr, wy_triggered)
+    ss_put_bool(hdr, stat_irq_line)
+
+    # APU
+    ss_put_bool(hdr, apu_power)
+    ss_put_i32(hdr, apu_pending)
+    ss_put_i32(hdr, apu_fs_timer)
+    ss_put_u8(hdr, apu_fs_step)
+    ss_put_i32(hdr, apu_sample_acc)
+    ss_put_i32(hdr, apu_cap_l)
+    ss_put_i32(hdr, apu_cap_r)
+
+    ss_put_u8(hdr, nr10) ss_put_u8(hdr, nr11) ss_put_u8(hdr, nr12) ss_put_u8(hdr, nr13) ss_put_u8(hdr, nr14)
+    ss_put_u8(hdr, nr21) ss_put_u8(hdr, nr22) ss_put_u8(hdr, nr23) ss_put_u8(hdr, nr24)
+    ss_put_u8(hdr, nr30) ss_put_u8(hdr, nr31) ss_put_u8(hdr, nr32) ss_put_u8(hdr, nr33) ss_put_u8(hdr, nr34)
+    ss_put_u8(hdr, nr41) ss_put_u8(hdr, nr42) ss_put_u8(hdr, nr43) ss_put_u8(hdr, nr44)
+    ss_put_u8(hdr, nr50) ss_put_u8(hdr, nr51)
+
+    ss_put_bool(hdr, ch1_on) ss_put_u16(hdr, ch1_freq) ss_put_i32(hdr, ch1_period) ss_put_i32(hdr, ch1_timer)
+    ss_put_u8(hdr, ch1_duty) ss_put_u8(hdr, ch1_duty_pos) ss_put_u8(hdr, ch1_vol) ss_put_u8(hdr, ch1_env_timer)
+    ss_put_u16(hdr, ch1_len) ss_put_bool(hdr, ch1_len_en)
+    ss_put_u16(hdr, ch1_sweep_shadow) ss_put_u8(hdr, ch1_sweep_timer)
+    ss_put_bool(hdr, ch1_sweep_en) ss_put_bool(hdr, ch1_sweep_neg_used)
+
+    ss_put_bool(hdr, ch2_on) ss_put_u16(hdr, ch2_freq) ss_put_i32(hdr, ch2_period) ss_put_i32(hdr, ch2_timer)
+    ss_put_u8(hdr, ch2_duty) ss_put_u8(hdr, ch2_duty_pos) ss_put_u8(hdr, ch2_vol) ss_put_u8(hdr, ch2_env_timer)
+    ss_put_u16(hdr, ch2_len) ss_put_bool(hdr, ch2_len_en)
+
+    ss_put_bool(hdr, ch3_on) ss_put_u16(hdr, ch3_freq) ss_put_i32(hdr, ch3_period) ss_put_i32(hdr, ch3_timer)
+    ss_put_u8(hdr, ch3_pos) ss_put_u16(hdr, ch3_len) ss_put_bool(hdr, ch3_len_en)
+
+    ss_put_bool(hdr, ch4_on) ss_put_i32(hdr, ch4_period) ss_put_i32(hdr, ch4_timer) ss_put_u16(hdr, ch4_lfsr)
+    ss_put_u8(hdr, ch4_vol) ss_put_u8(hdr, ch4_env_timer) ss_put_u16(hdr, ch4_len) ss_put_bool(hdr, ch4_len_en)
+
+    ss_put_i32(hdr, ram_size)
+
+    # Combine scalar header + bulk memory regions using O(1) bytes_copy.
+    alloc hdr_len := length(hdr)
+    alloc mem_total := 16384 + 32768 + 160 + 128 + 128 + 64 + 64 + 16 + ram_size
+    alloc out := bytes_repeat(0, hdr_len + mem_total)
+    bytes_copy(hdr, 0, out, 0, hdr_len)
+    alloc pos := hdr_len
+    bytes_copy(vram, 0, out, pos, 16384) pos += 16384
+    bytes_copy(wram, 0, out, pos, 32768) pos += 32768
+    bytes_copy(oam, 0, out, pos, 160) pos += 160
+    bytes_copy(hram, 0, out, pos, 128) pos += 128
+    bytes_copy(io, 0, out, pos, 128) pos += 128
+    bytes_copy(bg_cram, 0, out, pos, 64) pos += 64
+    bytes_copy(obj_cram, 0, out, pos, 64) pos += 64
+    bytes_copy(wave_ram, 0, out, pos, 16) pos += 16
+    if ram_size > 0 {
+        bytes_copy(eram, 0, out, pos, ram_size)
+    }
+    return out
+}
+
+proc load_state(state_bytes) {
+    alloc HDR_LEN := 227
+    alloc MEM_FIXED := 49712
+    alloc data := to_bytes(state_bytes)
+    alloc n := length(data)
+    if n < HDR_LEN + MEM_FIXED {
+        return false
+    }
+    if data[0] != 0x4F or data[1] != 0x47 or data[2] != 0x42 or data[3] != 0x53 or data[4] != 1 {
+        return false
+    }
+    alloc saved_ram_size := ss_get_i32(data, HDR_LEN - 4)
+    if saved_ram_size < 0 or HDR_LEN + MEM_FIXED + saved_ram_size > n {
+        return false
+    }
+    alloc pos := 5
+
+    # CPU
+    reg_a := data[pos] pos += 1
+    reg_f := data[pos] & 0xF0 pos += 1
+    reg_b := data[pos] pos += 1
+    reg_c := data[pos] pos += 1
+    reg_d := data[pos] pos += 1
+    reg_e := data[pos] pos += 1
+    reg_h := data[pos] pos += 1
+    reg_l := data[pos] pos += 1
+    reg_sp := ss_get_u16(data, pos) pos += 2
+    reg_pc := ss_get_u16(data, pos) pos += 2
+    ime := data[pos] pos += 1
+    ime_delay := data[pos] pos += 1
+    halted := data[pos] != 0 pos += 1
+    halt_bug := data[pos] != 0 pos += 1
+    double_speed := data[pos] != 0 pos += 1
+    speed_switch := data[pos] != 0 pos += 1
+    total_cycles := ss_get_i64(data, pos) pos += 8
+
+    # Interrupts, joypad, serial, timer
+    reg_ie := data[pos] pos += 1
+    reg_if := data[pos] & 0x1F pos += 1
+    reg_p1 := data[pos] & 0x30 pos += 1
+    reg_sb := data[pos] pos += 1
+    reg_sc := data[pos] pos += 1
+    serial_active := data[pos] != 0 pos += 1
+    serial_timer := ss_get_i32(data, pos) pos += 4
+    serial_pending_byte := ss_get_i32(data, pos) pos += 4
+    sys_div := ss_get_u16(data, pos) pos += 2
+    reg_tima := data[pos] pos += 1
+    reg_tma := data[pos] pos += 1
+    reg_tac := data[pos] & 0x07 pos += 1
+
+    # MBC & RTC
+    mbc_ram_enable := data[pos] != 0 pos += 1
+    mbc_rom_lo := data[pos] pos += 1
+    mbc_rom_hi := data[pos] pos += 1
+    mbc_mode := data[pos] pos += 1
+    mbc_ram_reg := data[pos] pos += 1
+    mbc_rtc_sel := data[pos] pos += 1
+    mbc_rtc_latch := data[pos] pos += 1
+    rtc_s := data[pos] pos += 1
+    rtc_m := data[pos] pos += 1
+    rtc_h := data[pos] pos += 1
+    rtc_dl := data[pos] pos += 1
+    rtc_dh := data[pos] pos += 1
+    rtc_lat_s := data[pos] pos += 1
+    rtc_lat_m := data[pos] pos += 1
+    rtc_lat_h := data[pos] pos += 1
+    rtc_lat_dl := data[pos] pos += 1
+    rtc_lat_dh := data[pos] pos += 1
+    rtc_last_ms := ss_get_i64(data, pos) pos += 8
+
+    # GBC banking & HDMA
+    vram_bank := data[pos] & 1 pos += 1
+    wram_bank_reg := data[pos] & 7 pos += 1
+    hdma_src := ss_get_u16(data, pos) pos += 2
+    hdma_dst := 0x8000 | (ss_get_u16(data, pos) & 0x1FF0) pos += 2
+    hdma_remain := data[pos] pos += 1
+    hdma_active := data[pos] != 0 pos += 1
+    reg_bcps := data[pos] pos += 1
+    reg_ocps := data[pos] pos += 1
+    reg_opri := data[pos] & 1 pos += 1
+
+    # PPU
+    reg_lcdc := data[pos] pos += 1
+    reg_stat := data[pos] & 0x78 pos += 1
+    reg_scy := data[pos] pos += 1
+    reg_scx := data[pos] pos += 1
+    reg_ly := data[pos] pos += 1
+    reg_lyc := data[pos] pos += 1
+    reg_bgp := data[pos] pos += 1
+    reg_obp0 := data[pos] pos += 1
+    reg_obp1 := data[pos] pos += 1
+    reg_wy := data[pos] pos += 1
+    reg_wx := data[pos] pos += 1
+    ppu_dot := ss_get_i32(data, pos) pos += 4
+    ppu_mode := data[pos] & 3 pos += 1
+    ppu_next_event := ss_get_i32(data, pos) pos += 4
+    win_line := data[pos] pos += 1
+    wy_triggered := data[pos] != 0 pos += 1
+    stat_irq_line := data[pos] != 0 pos += 1
+
+    # APU
+    apu_power := data[pos] != 0 pos += 1
+    apu_pending := ss_get_i32(data, pos) pos += 4
+    apu_fs_timer := ss_get_i32(data, pos) pos += 4
+    apu_fs_step := data[pos] & 7 pos += 1
+    apu_sample_acc := ss_get_i32(data, pos) pos += 4
+    apu_cap_l := ss_get_i32(data, pos) pos += 4
+    apu_cap_r := ss_get_i32(data, pos) pos += 4
+
+    nr10 := data[pos] pos += 1 nr11 := data[pos] pos += 1 nr12 := data[pos] pos += 1 nr13 := data[pos] pos += 1 nr14 := data[pos] pos += 1
+    nr21 := data[pos] pos += 1 nr22 := data[pos] pos += 1 nr23 := data[pos] pos += 1 nr24 := data[pos] pos += 1
+    nr30 := data[pos] pos += 1 nr31 := data[pos] pos += 1 nr32 := data[pos] pos += 1 nr33 := data[pos] pos += 1 nr34 := data[pos] pos += 1
+    nr41 := data[pos] pos += 1 nr42 := data[pos] pos += 1 nr43 := data[pos] pos += 1 nr44 := data[pos] pos += 1
+    nr50 := data[pos] pos += 1 nr51 := data[pos] pos += 1
+
+    ch1_on := data[pos] != 0 pos += 1
+    ch1_freq := ss_get_u16(data, pos) pos += 2
+    ch1_period := ss_get_i32(data, pos) pos += 4
+    ch1_timer := ss_get_i32(data, pos) pos += 4
+    ch1_duty := data[pos] & 3 pos += 1
+    ch1_duty_pos := data[pos] & 7 pos += 1
+    ch1_vol := data[pos] pos += 1
+    ch1_env_timer := data[pos] pos += 1
+    ch1_len := ss_get_u16(data, pos) pos += 2
+    ch1_len_en := data[pos] != 0 pos += 1
+    ch1_sweep_shadow := ss_get_u16(data, pos) pos += 2
+    ch1_sweep_timer := data[pos] pos += 1
+    ch1_sweep_en := data[pos] != 0 pos += 1
+    ch1_sweep_neg_used := data[pos] != 0 pos += 1
+
+    ch2_on := data[pos] != 0 pos += 1
+    ch2_freq := ss_get_u16(data, pos) pos += 2
+    ch2_period := ss_get_i32(data, pos) pos += 4
+    ch2_timer := ss_get_i32(data, pos) pos += 4
+    ch2_duty := data[pos] & 3 pos += 1
+    ch2_duty_pos := data[pos] & 7 pos += 1
+    ch2_vol := data[pos] pos += 1
+    ch2_env_timer := data[pos] pos += 1
+    ch2_len := ss_get_u16(data, pos) pos += 2
+    ch2_len_en := data[pos] != 0 pos += 1
+
+    ch3_on := data[pos] != 0 pos += 1
+    ch3_freq := ss_get_u16(data, pos) pos += 2
+    ch3_period := ss_get_i32(data, pos) pos += 4
+    ch3_timer := ss_get_i32(data, pos) pos += 4
+    ch3_pos := data[pos] & 31 pos += 1
+    ch3_len := ss_get_u16(data, pos) pos += 2
+    ch3_len_en := data[pos] != 0 pos += 1
+
+    ch4_on := data[pos] != 0 pos += 1
+    ch4_period := ss_get_i32(data, pos) pos += 4
+    ch4_timer := ss_get_i32(data, pos) pos += 4
+    ch4_lfsr := ss_get_u16(data, pos) pos += 2
+    ch4_vol := data[pos] pos += 1
+    ch4_env_timer := data[pos] pos += 1
+    ch4_len := ss_get_u16(data, pos) pos += 2
+    ch4_len_en := data[pos] != 0 pos += 1
+
+    pos += 4 # saved_ram_size already validated atomically above
+
+    bytes_copy(data, pos, vram, 0, 16384) pos += 16384
+    bytes_copy(data, pos, wram, 0, 32768) pos += 32768
+    bytes_copy(data, pos, oam, 0, 160) pos += 160
+    bytes_copy(data, pos, hram, 0, 128) pos += 128
+    bytes_copy(data, pos, io, 0, 128) pos += 128
+    bytes_copy(data, pos, bg_cram, 0, 64) pos += 64
+    bytes_copy(data, pos, obj_cram, 0, 64) pos += 64
+    bytes_copy(data, pos, wave_ram, 0, 16) pos += 16
+    if saved_ram_size > 0 and ram_size > 0 {
+        alloc copy_n := saved_ram_size
+        if copy_n > ram_size {
+            copy_n := ram_size
+        }
+        bytes_copy(data, pos, eram, 0, copy_n)
+        sram_dirty_flag := true
+    }
+
+    if ch1_period <= 0 { ch1_period := 4 }
+    if ch2_period <= 0 { ch2_period := 4 }
+    if ch3_period <= 0 { ch3_period := 2 }
+    if ch4_period <= 0 { ch4_period := 8 }
+
+    # Recompute derived offsets & RGB palette caches.
+    vram_off := (vram_bank * 8192) - 0x8000
+    if wram_bank_reg == 0 { wram_bank := 1 } else { wram_bank := wram_bank_reg }
+    wramx_off := (wram_bank * 4096) - 0xD000
+    update_mbc_offsets()
+    rebuild_dmg_palettes()
+    rebuild_cgb_palettes()
+    return true
+}
+
+# === Inspection & CRC-32 Helpers =============================================
+
+proc get_regs() {
+    return {
+        a: reg_a,
+        f: reg_f,
+        b: reg_b,
+        c: reg_c,
+        d: reg_d,
+        e: reg_e,
+        h: reg_h,
+        l: reg_l,
+        af: (reg_a << 8) | reg_f,
+        bc: (reg_b << 8) | reg_c,
+        de: (reg_d << 8) | reg_e,
+        hl: (reg_h << 8) | reg_l,
+        sp: reg_sp,
+        pc: reg_pc,
+        ime: ime,
+        halted: halted,
+        ly: reg_ly,
+        lcdc: reg_lcdc,
+        stat: reg_stat,
+        ie: reg_ie,
+        if_reg: reg_if,
+        rom_bank: romx_bank,
+        ram_bank: eram_bank,
+        wram_bank: wram_bank,
+        vram_bank: vram_bank,
+        double_speed: double_speed,
+        is_gbc: is_gbc,
+        total_cycles: total_cycles,
+    }
+}
+
+proc read_mem(addr) {
+    return read8(addr & 0xFFFF)
+}
+
+proc fb_crc32() {
+    init_crc32_table()
+    alloc crc := 0xFFFFFFFF
+    alloc i := 0
+    loop i < 23040 {
+        alloc p := fb[i]
+        crc := crc32_tbl[(crc ^ ((p >> 16) & 0xFF)) & 0xFF] ^ (crc >> 8)
+        crc := crc32_tbl[(crc ^ ((p >> 8) & 0xFF)) & 0xFF] ^ (crc >> 8)
+        crc := crc32_tbl[(crc ^ (p & 0xFF)) & 0xFF] ^ (crc >> 8)
+        i += 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+proc audio_crc32() {
+    init_crc32_table()
+    alloc crc := 0xFFFFFFFF
+    alloc i := 0
+    loop i < audio_len {
+        alloc s := audio_buf[i]
+        crc := crc32_tbl[(crc ^ (s & 0xFF)) & 0xFF] ^ (crc >> 8)
+        crc := crc32_tbl[(crc ^ ((s >> 8) & 0xFF)) & 0xFF] ^ (crc >> 8)
+        i += 1
+    }
+    return crc ^ 0xFFFFFFFF
+}

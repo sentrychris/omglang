@@ -1,0 +1,198 @@
+;;;omg
+# Standalone fast PNG encoder (8-bit truecolor RGB, uncompressed zlib DEFLATE)
+#
+# Exports:
+#   encode_png(pixels, w, h) -> byte list (T_BYTES)
+#   write_png(path, pixels, w, h) -> bytes written
+
+proc make_crc_table() {
+    alloc tbl := list_repeat(0, 256)
+    alloc n := 0
+    loop n < 256 {
+        alloc c := n
+        alloc k := 0
+        loop k < 8 {
+            if (c & 1) != 0 {
+                c := 0xEDB88320 ^ (c >> 1)
+            } else {
+                c >>= 1
+            }
+            k += 1
+        }
+        tbl[n] := c
+        n += 1
+    }
+    return tbl
+}
+
+alloc CRC_TABLE := make_crc_table()
+
+proc crc32_range(buf, start, count) {
+    alloc c := 0xFFFFFFFF
+    alloc i := start
+    alloc end := start + count
+    loop i < end {
+        c := CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >> 8)
+        i += 1
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+proc put_be32(buf, off, v) {
+    buf[off] := (v >> 24) & 0xFF
+    buf[off + 1] := (v >> 16) & 0xFF
+    buf[off + 2] := (v >> 8) & 0xFF
+    buf[off + 3] := v & 0xFF
+    return none
+}
+
+proc put_tag(buf, off, a, b, c, d) {
+    buf[off] := a
+    buf[off + 1] := b
+    buf[off + 2] := c
+    buf[off + 3] := d
+    return none
+}
+
+proc encode_png(pixels, w, h) {
+    if w <= 0 or h <= 0 {
+        panic("png: image dimensions must be positive")
+    }
+    if length(pixels) < w * h {
+        panic("png: pixel buffer smaller than w * h")
+    }
+
+    alloc row_stride := 1 + w * 3
+    alloc raw_len := h * row_stride
+    alloc raw := bytes_repeat(0, raw_len)
+
+    # Pack RGB scanlines (filter type 0 = None) and compute Adler-32 in one pass
+    alloc s1 := 1
+    alloc s2 := 0
+    alloc pi := 0
+    alloc ri := 0
+    alloc y := 0
+    loop y < h {
+        # Filter byte is already 0
+        s2 += s1
+        ri += 1
+        alloc x := 0
+        loop x < w {
+            alloc px := pixels[pi]
+            alloc r := (px >> 16) & 0xFF
+            alloc g := (px >> 8) & 0xFF
+            alloc b := px & 0xFF
+            raw[ri] := r
+            raw[ri + 1] := g
+            raw[ri + 2] := b
+            s1 += r
+            s2 += s1
+            s1 += g
+            s2 += s1
+            s1 += b
+            s2 += s1
+            pi += 1
+            ri += 3
+            x += 1
+        }
+        s1 %= 65521
+        s2 %= 65521
+        y += 1
+    }
+    alloc adler := (s2 << 16) | s1
+
+    # Stored DEFLATE blocks (max 65535 bytes each) wrapped in zlib header + Adler-32
+    alloc max_blk := 65535
+    alloc num_blks := 1
+    if raw_len > 0 {
+        num_blks := (raw_len + max_blk - 1) // max_blk
+    }
+    alloc idat_len := 2 + num_blks * 5 + raw_len + 4
+    alloc total_len := 8 + 25 + (12 + idat_len) + 12
+    alloc out := bytes_repeat(0, total_len)
+
+    # PNG signature: 89 50 4E 47 0D 0A 1A 0A
+    out[0] := 0x89
+    out[1] := 0x50
+    out[2] := 0x4E
+    out[3] := 0x47
+    out[4] := 0x0D
+    out[5] := 0x0A
+    out[6] := 0x1A
+    out[7] := 0x0A
+
+    # IHDR chunk (offset 8..32)
+    alloc pos := 8
+    put_be32(out, pos, 13)
+    put_tag(out, pos + 4, 0x49, 0x48, 0x44, 0x52)
+    put_be32(out, pos + 8, w)
+    put_be32(out, pos + 12, h)
+    out[pos + 16] := 8 # bit depth: 8
+    out[pos + 17] := 2 # color type: 2 (truecolor RGB)
+    out[pos + 18] := 0 # compression: deflate
+    out[pos + 19] := 0 # filter: adaptive
+    out[pos + 20] := 0 # interlace: none
+    put_be32(out, pos + 21, crc32_range(out, pos + 4, 17))
+    pos += 25
+
+    # IDAT chunk
+    put_be32(out, pos, idat_len)
+    alloc idat_type_pos := pos + 4
+    put_tag(out, idat_type_pos, 0x49, 0x44, 0x41, 0x54)
+    alloc p := pos + 8
+
+    # Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits)
+    out[p] := 0x78
+    out[p + 1] := 0x01
+    p += 2
+
+    if raw_len == 0 {
+        out[p] := 0x01
+        out[p + 1] := 0x00
+        out[p + 2] := 0x00
+        out[p + 3] := 0xFF
+        out[p + 4] := 0xFF
+        p += 5
+    } else {
+        alloc src_off := 0
+        loop src_off < raw_len {
+            alloc rem := raw_len - src_off
+            alloc blen := rem
+            alloc bfinal := 1
+            if blen > max_blk {
+                blen := max_blk
+                bfinal := 0
+            }
+            alloc nlen := blen ^ 0xFFFF
+            out[p] := bfinal
+            out[p + 1] := blen & 0xFF
+            out[p + 2] := (blen >> 8) & 0xFF
+            out[p + 3] := nlen & 0xFF
+            out[p + 4] := (nlen >> 8) & 0xFF
+            p += 5
+            bytes_copy(raw, src_off, out, p, blen)
+            p += blen
+            src_off += blen
+        }
+    }
+
+    put_be32(out, p, adler)
+    p += 4
+    put_be32(out, p, crc32_range(out, idat_type_pos, 4 + idat_len))
+    p += 4
+
+    # IEND chunk (length 0, CRC 0xAE426082)
+    put_be32(out, p, 0)
+    put_tag(out, p + 4, 0x49, 0x45, 0x4E, 0x44)
+    put_be32(out, p + 8, crc32_range(out, p + 4, 4))
+
+    return out
+}
+
+proc write_png(path, pixels, w, h) {
+    alloc data := encode_png(pixels, w, h)
+    alloc fh := file_open(path, "wb")
+    file_write(fh, data)
+    file_close(fh)
+    return length(data)
+}
