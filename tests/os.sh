@@ -1,0 +1,487 @@
+#!/bin/bash
+# OMG-OS bare-metal 64-bit OS build & disk-image verification suite (tools/os/).
+#
+# 1. Static-checks tools/os/build_os.omg with `omg --check`.
+# 2. AOT-builds tools/os/build_os.omg and builds default omgos.{img,vhd}.
+# 3. Verifies disk layout using pure OMG (zero Python/Node dependency):
+#    exact 16 MiB / 16 MiB + 512 B image sizes, MBR boot signature & active
+#    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
+#    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS v1 superblock at
+#    LBA 2048, all 6 starter files in LBA 2049..2063 & their data slots, and
+#    Microsoft Fixed VHD footer + one's-complement checksum.
+# 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
+#    valid custom.{img,vhd} images with a distinct kernel-derived VHD UUID.
+# 5. Syntax-checks tools/os/run-qemu.sh via `bash -n`.
+# 6. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
+#    on Windows (verifies COM1 self-test, OMG-VM fib(15)=610, Desktop ready).
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+OS_W="$TMPDIR_TEST/os"
+mkdir -p "$OS_W"
+
+# === Static Check & Default Image Build ======================================
+section "OMG-OS: build_os.omg static check & 16 MiB disk image build (tools/os)"
+
+chk_out=$("$OMG_NATIVE" --check tools/os/build_os.omg 2>&1 | tr -d '\r')
+chk_rc=$?
+if [ "$chk_rc" = 0 ] && [ -z "$chk_out" ]; then
+    pass "tools/os/build_os.omg passes --check with 0 diagnostics"
+else
+    fail "tools/os/build_os.omg passes --check with 0 diagnostics" "rc=$chk_rc out=$chk_out"
+fi
+
+# Copy kernel sources beside the temporary AOT-built builder so module_file
+# resolution finds kernel/*.omg without writing build artifacts into tools/os/.
+rm -rf "$OS_W/kernel"
+cp -r tools/os/kernel "$OS_W/kernel"
+
+build_tool_out=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OS_W/build_os" 2>&1 | tr -d '\r')
+if is_executable "$OS_W/build_os"; then
+    pass "tools/os/build_os.omg builds to native executable"
+else
+    fail "tools/os/build_os.omg builds to native executable" "$build_tool_out"
+fi
+
+run_build_os() {
+    if is_executable "$OS_W/build_os"; then
+        "$OS_W/build_os" "$@"
+    else
+        "$OMG_NATIVE" tools/os/build_os.omg "$@"
+    fi
+}
+
+img_out=$(run_build_os "$OS_W/omgos" 2>&1 | tr -d '\r')
+img_rc=$?
+assert_eq "build_os builds default omgos.{img,vhd} (exit 0)" "0" "$img_rc"
+assert_contains "build_os reports build completion" "OMG-OS Image Build Complete" "$img_out"
+assert_contains "build_os reports kernel_main & isr_dispatch @ 0x100000" "Kernel entry: kernel_main | ISR: isr_dispatch @ 0x100000" "$img_out"
+
+omgos_ksize=$(printf '%s\n' "$img_out" | sed -n 's/.*image=\([0-9][0-9]*\) B.*/\1/p' | head -n 1)
+if [ -n "$omgos_ksize" ] && [ "$omgos_ksize" -gt 0 ] && [ "$omgos_ksize" -lt 1040384 ]; then
+    pass "default kernel image size within 1,016 KiB budget (${omgos_ksize} B)"
+else
+    fail "default kernel image size within 1,016 KiB budget" "ksize='$omgos_ksize' out=$img_out"
+fi
+
+# === Pure-OMG Binary Verification of omgos.img & omgos.vhd ===================
+section "OMG-OS: Pure-OMG binary verification (MBR, Stage 2, Kernel, OMGFS, VHD)"
+
+cat <<'EOF' > "$OS_W/verify_os.omg"
+;;;omg
+
+# Pure-OMG binary verifier for OMG-OS raw (.img) and Fixed VHD (.vhd) images.
+# Usage: omg verify_os.omg <img_path> <vhd_path> <reported_kernel_bytes>
+
+alloc SECTOR_SIZE := 512
+alloc DISK_BYTES := 16_777_216
+alloc VHD_BYTES := 16_777_728
+alloc KERNEL_LBA := 16
+alloc KERNEL_MAX_BYTES := 2032 * 512      # 1,040,384 B (1,016 KiB)
+alloc FS_LBA_START := 2048
+alloc FS_SECTORS := 30_720
+alloc FS_MAX_FILES := 120
+alloc FS_DATA_REL := 16
+alloc FS_SLOT_SECTORS := 128
+
+alloc failures := 0
+
+proc ok(tag, msg) {
+    emit f"PASS {tag} {msg}"
+    return none
+}
+
+proc bad(tag, msg) {
+    failures += 1
+    emit f"FAIL {tag} {msg}"
+    return none
+}
+
+proc u16_be(b, o) {
+    return (b[o] << 8) | b[o + 1]
+}
+
+proc u32_le(b, o) {
+    return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)
+}
+
+proc u32_be(b, o) {
+    return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]
+}
+
+proc u64_be(b, o) {
+    return (u32_be(b, o) << 32) | u32_be(b, o + 4)
+}
+
+proc read_at(h, off, n) {
+    file_seek(h, off)
+    return file_read(h, n)
+}
+
+proc count_nonzero(b) {
+    alloc c := 0
+    for x in b {
+        if x != 0 {
+            c += 1
+        }
+    }
+    return c
+}
+
+proc bytes_equal(a, b) {
+    if length(a) != length(b) {
+        return false
+    }
+    for i, x in a {
+        if x != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+proc cstr_from_bytes(b, off, maxlen) {
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < maxlen {
+        alloc ch := b[off + i]
+        if ch == 0 {
+            break
+        }
+        append(out, ch)
+        i += 1
+    }
+    return bytes_to_string(out)
+}
+
+proc hex_byte(v) {
+    alloc digits := "0123456789abcdef"
+    return digits[(v >> 4) & 0xF] + digits[v & 0xF]
+}
+
+proc main() {
+    if length(args) < 4 {
+        emit "FAIL usage expected <img_path> <vhd_path> <kernel_bytes>"
+        exit(2)
+    }
+    alloc img_path := args[1]
+    alloc vhd_path := args[2]
+    alloc ksize := parse_int(args[3])
+
+    # 1. Exact image sizes
+    alloc img_sz := file_size(img_path)
+    alloc vhd_sz := file_size(vhd_path)
+    if img_sz == DISK_BYTES and vhd_sz == VHD_BYTES {
+        ok("sizes", f"img={img_sz} vhd={vhd_sz}")
+    } else {
+        bad("sizes", f"img={img_sz} (want {DISK_BYTES}), vhd={vhd_sz} (want {VHD_BYTES})")
+    }
+
+    alloc hi := file_open(img_path, "rb")
+    alloc hv := file_open(vhd_path, "rb")
+
+    # 2. MBR boot signature (0x55 0xAA) & active partition entry 1
+    alloc mbr := read_at(hi, 0, SECTOR_SIZE)
+    alloc sig_ok := mbr[510] == 0x55 and mbr[511] == 0xAA
+    alloc p1_boot := mbr[446]
+    alloc p1_type := mbr[450]
+    alloc p1_lba := u32_le(mbr, 454)
+    alloc p1_secs := u32_le(mbr, 458)
+    if sig_ok and p1_boot == 0x80 and p1_type == 0x83 and p1_lba == FS_LBA_START and p1_secs == FS_SECTORS {
+        ok("mbr", "sig=0x55AA boot=0x80 type=0x83 lba=2048 secs=30720")
+    } else {
+        bad("mbr", f"sig={mbr[510]},{mbr[511]} boot={p1_boot} type={p1_type} lba={p1_lba} secs={p1_secs}")
+    }
+
+    # 3. Stage 2 non-empty code at LBA 1..8
+    alloc s2 := read_at(hi, 1 * SECTOR_SIZE, 8 * SECTOR_SIZE)
+    alloc s2_nz := count_nonzero(s2)
+    alloc s2_str := bytes_to_string(s2)
+    if s2[0] == 0xFA and s2_nz > 512 and str_find(s2_str, "[BOOT] Stage 2") >= 0 and str_find(s2_str, "Long Mode 64-bit OK") >= 0 {
+        ok("stage2", f"entry=0xFA nonzero={s2_nz}/4096")
+    } else {
+        bad("stage2", f"entry=0x{hex(s2[0])} nonzero={s2_nz}")
+    }
+
+    # 4. Kernel binary at LBA 16: starts with 0xFC (cld) and fits < 1,016 KiB
+    alloc khead := read_at(hi, KERNEL_LBA * SECTOR_SIZE, SECTOR_SIZE)
+    alloc ksecs := (ksize + SECTOR_SIZE - 1) // SECTOR_SIZE
+    alloc after_sec := read_at(hi, (KERNEL_LBA + ksecs) * SECTOR_SIZE, SECTOR_SIZE)
+    alloc last_ksec := read_at(hi, (FS_LBA_START - 1) * SECTOR_SIZE, SECTOR_SIZE)
+    if khead[0] == 0xFC and count_nonzero(khead) > 16 and ksize > 0 and ksize < KERNEL_MAX_BYTES and count_nonzero(after_sec) == 0 and count_nonzero(last_ksec) == 0 {
+        ok("kernel", f"entry=0xFC size={ksize}B sectors={ksecs}/2032")
+    } else {
+        bad("kernel", f"entry=0x{hex(khead[0])} size={ksize} after_nz={count_nonzero(after_sec)} last_nz={count_nonzero(last_ksec)}")
+    }
+
+    # 5. OMGFS v1 superblock at LBA 2048
+    alloc sb := read_at(hi, FS_LBA_START * SECTOR_SIZE, SECTOR_SIZE)
+    alloc sb_magic := bytes_to_string(sb[:7])
+    alloc sb_nul := sb[7]
+    alloc sb_ver := u32_le(sb, 8)
+    alloc sb_max := u32_le(sb, 12)
+    alloc sb_drel := u32_le(sb, 16)
+    alloc sb_tsec := u32_le(sb, 20)
+    if sb_magic == "OMGFS01" and sb_nul == 0 and sb_ver == 1 and sb_max == FS_MAX_FILES and sb_drel == FS_DATA_REL and sb_tsec == FS_SECTORS {
+        ok("superblock", "OMGFS01 v1 max=120 data_rel=16 secs=30720")
+    } else {
+        bad("superblock", f"magic={sb_magic} nul={sb_nul} ver={sb_ver} max={sb_max} drel={sb_drel} tsec={sb_tsec}")
+    }
+
+    # 6. All 6 starter files in LBA 2049..2063 directory entries & data slots
+    alloc dir := read_at(hi, (FS_LBA_START + 1) * SECTOR_SIZE, 15 * SECTOR_SIZE)
+    alloc expected := {
+        "readme.txt": "Welcome to OMG-OS",
+        "hello.omg": "Hello from OMG-OS!",
+        "fib.omg": "fib(15)",
+        "primes.omg": "is_prime",
+        "melody.omg": "beep(",
+        "notes.txt": "OMGFS v1",
+    }
+    alloc found := {}
+    alloc active_cnt := 0
+    alloc fs_err := ""
+
+    alloc slot := 0
+    loop slot < FS_MAX_FILES {
+        alloc ent := slot * 64
+        alloc flags := u32_le(dir, ent + 32)
+        if flags != 0 {
+            active_cnt += 1
+            alloc fname := cstr_from_bytes(dir, ent, 32)
+            alloc start_rel := u32_le(dir, ent + 36)
+            alloc fsize := u32_le(dir, ent + 40)
+            alloc mtime := u32_le(dir, ent + 44)
+            alloc want_rel := FS_DATA_REL + slot * FS_SLOT_SECTORS
+
+            if flags != 1 {
+                fs_err := f"slot {slot} ({fname}) bad flags={flags}"
+                break
+            }
+            if start_rel != want_rel {
+                fs_err := f"slot {slot} ({fname}) start_rel={start_rel} want {want_rel}"
+                break
+            }
+            if fsize <= 0 or fsize > FS_SLOT_SECTORS * SECTOR_SIZE {
+                fs_err := f"slot {slot} ({fname}) bad size={fsize}"
+                break
+            }
+            if mtime <= 0 {
+                fs_err := f"slot {slot} ({fname}) bad mtime={mtime}"
+                break
+            }
+            alloc fdata := read_at(hi, (FS_LBA_START + start_rel) * SECTOR_SIZE, fsize)
+            alloc ftext := bytes_to_string(fdata)
+            if has_key(expected, fname) {
+                alloc marker := expected[fname]
+                if str_find(ftext, marker) < 0 {
+                    fs_err := f"file {fname} missing marker '{marker}'"
+                    break
+                }
+            }
+            found[fname] := fsize
+        }
+        slot += 1
+    }
+
+    if fs_err == "" {
+        for req_name in expected {
+            if has_key(found, req_name) == false {
+                fs_err := f"missing starter file '{req_name}'"
+                break
+            }
+        }
+    }
+    if fs_err == "" and active_cnt != 6 {
+        fs_err := f"expected 6 active files, got {active_cnt}"
+    }
+    if fs_err == "" {
+        ok("omgfs_files", f"6/6 starter files verified (active={active_cnt})")
+    } else {
+        bad("omgfs_files", fs_err)
+    }
+
+    # 7. Microsoft Fixed VHD footer at offset 16,777,216
+    alloc vhd_f := read_at(hv, DISK_BYTES, SECTOR_SIZE)
+    alloc cookie := bytes_to_string(vhd_f[:8])
+    alloc feats := u32_be(vhd_f, 8)
+    alloc fmt_ver := u32_be(vhd_f, 12)
+    alloc doff_ok := true
+    alloc dk := 16
+    loop dk < 24 {
+        if vhd_f[dk] != 0xFF {
+            doff_ok := false
+        }
+        dk += 1
+    }
+    alloc orig_sz := u64_be(vhd_f, 40)
+    alloc cur_sz := u64_be(vhd_f, 48)
+    alloc cyls := u16_be(vhd_f, 56)
+    alloc heads := vhd_f[58]
+    alloc spt := vhd_f[59]
+    alloc dtype := u32_be(vhd_f, 60)
+    alloc stored_crc := u32_be(vhd_f, 64)
+    alloc sum := 0
+    for idx, b in vhd_f {
+        if idx < 64 or idx >= 68 {
+            sum += b
+        }
+    }
+    alloc calc_crc := (~sum) & 0xFFFF_FFFF
+    alloc uuid_parts := []
+    alloc uk := 68
+    loop uk < 84 {
+        append(uuid_parts, hex_byte(vhd_f[uk]))
+        uk += 1
+    }
+    alloc uuid_hex := list_join(uuid_parts, "")
+
+    if cookie == "conectix" and feats == 0x0000_0002 and fmt_ver == 0x0001_0000 and doff_ok and orig_sz == DISK_BYTES and cur_sz == DISK_BYTES and cyls == 481 and heads == 4 and spt == 17 and dtype == 2 and stored_crc == calc_crc {
+        ok("vhd_footer", f"conectix fixed CHS=481/4/17 crc=0x{hex(stored_crc)} uuid={uuid_hex}")
+    } else {
+        bad("vhd_footer", f"cookie={cookie} feats=0x{hex(feats)} fmt=0x{hex(fmt_ver)} doff={doff_ok} sz={orig_sz}/{cur_sz} chs={cyls}/{heads}/{spt} type={dtype} crc=0x{hex(stored_crc)}!=0x{hex(calc_crc)}")
+    }
+
+    # 8. VHD disk payload matches raw .img across key regions
+    alloc v_mbr := read_at(hv, 0, SECTOR_SIZE)
+    alloc v_s2 := read_at(hv, 1 * SECTOR_SIZE, 8 * SECTOR_SIZE)
+    alloc v_kh := read_at(hv, KERNEL_LBA * SECTOR_SIZE, SECTOR_SIZE)
+    alloc v_sb := read_at(hv, FS_LBA_START * SECTOR_SIZE, SECTOR_SIZE)
+    if bytes_equal(mbr, v_mbr) and bytes_equal(s2, v_s2) and bytes_equal(khead, v_kh) and bytes_equal(sb, v_sb) {
+        ok("vhd_sync", "VHD payload matches raw image (MBR, Stage 2, kernel, OMGFS)")
+    } else {
+        bad("vhd_sync", "VHD payload differs from raw .img")
+    }
+
+    file_close(hi)
+    file_close(hv)
+
+    if failures > 0 {
+        exit(1)
+    }
+    return none
+}
+
+main()
+EOF
+
+verify_out=$("$OMG_NATIVE" "$OS_W/verify_os.omg" "$OS_W/omgos.img" "$OS_W/omgos.vhd" "${omgos_ksize:-0}" 2>&1 | tr -d '\r')
+verify_rc=$?
+
+check_verify_tag() {
+    local tag="$1" label="$2" out="$3" line
+    line=$(printf '%s\n' "$out" | grep "^PASS $tag " | head -n 1)
+    if [ -n "$line" ]; then
+        pass "$label"
+    else
+        local fline
+        fline=$(printf '%s\n' "$out" | grep "^FAIL $tag " | head -n 1)
+        fail "$label" "${fline:-$out}"
+    fi
+}
+
+check_verify_tag sizes       "omgos.img is 16,777,216 B & omgos.vhd is 16,777,728 B" "$verify_out"
+check_verify_tag mbr         "MBR signature 0x55 0xAA & active OMGFS partition 1 (LBA 2048, 30720 sectors)" "$verify_out"
+check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
+check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB" "$verify_out"
+check_verify_tag superblock  "OMGFS v1 superblock at LBA 2048 (OMGFS01, v1, 120 files, rel=16, 30720 secs)" "$verify_out"
+check_verify_tag omgfs_files "All 6 starter files present in LBA 2049..2063 with valid data slots" "$verify_out"
+check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 481/4/17, CRC match)" "$verify_out"
+check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
+assert_eq "Pure-OMG image verifier exits 0" "0" "$verify_rc"
+
+omgos_uuid=$(printf '%s\n' "$verify_out" | sed -n 's/^PASS vhd_footer .*uuid=\([0-9a-f]*\).*/\1/p' | head -n 1)
+
+# === Custom --kernel Mode & Launcher Scripts =================================
+section "OMG-OS: Custom --kernel mode & launcher script validation"
+
+cat <<'EOF' > "$OS_W/custom_kernel.omg"
+;;;omg
+
+# Minimal custom raw-mode x86-64 kernel for testing build_os.omg --kernel.
+proc kernel_main() {
+    __outb(0x3F8, 79)
+    __outb(0x3F8, 75)
+    __outb(0x3F8, 10)
+    return 0
+}
+EOF
+
+custom_out=$(run_build_os --kernel "$OS_W/custom_kernel.omg" "$OS_W/custom" 2>&1 | tr -d '\r')
+custom_rc=$?
+assert_eq "build_os --kernel builds minimal bare-metal kernel (exit 0)" "0" "$custom_rc"
+assert_contains "build_os --kernel reports kernel_main with no ISR" "Kernel entry: kernel_main | ISR: (none) @ 0x100000" "$custom_out"
+
+custom_ksize=$(printf '%s\n' "$custom_out" | sed -n 's/.*image=\([0-9][0-9]*\) B.*/\1/p' | head -n 1)
+custom_verify=$("$OMG_NATIVE" "$OS_W/verify_os.omg" "$OS_W/custom.img" "$OS_W/custom.vhd" "${custom_ksize:-0}" 2>&1 | tr -d '\r')
+custom_vrc=$?
+if [ "$custom_vrc" = 0 ]; then
+    pass "custom --kernel images pass all binary layout & VHD checksum checks"
+else
+    fail "custom --kernel images pass all binary layout & VHD checksum checks" "$custom_verify"
+fi
+
+custom_uuid=$(printf '%s\n' "$custom_verify" | sed -n 's/^PASS vhd_footer .*uuid=\([0-9a-f]*\).*/\1/p' | head -n 1)
+if [ -n "$omgos_uuid" ] && [ -n "$custom_uuid" ] && [ "$omgos_uuid" != "$custom_uuid" ]; then
+    pass "VHD UUID is kernel-dependent (omgos=$omgos_uuid != custom=$custom_uuid)"
+else
+    fail "VHD UUID is kernel-dependent" "omgos='$omgos_uuid' custom='$custom_uuid'"
+fi
+
+qemu_chk=$(bash -n tools/os/run-qemu.sh 2>&1)
+qemu_rc=$?
+if [ "$qemu_rc" = 0 ]; then
+    pass "tools/os/run-qemu.sh passes bash -n syntax check"
+else
+    fail "tools/os/run-qemu.sh passes bash -n syntax check" "$qemu_chk"
+fi
+
+# === Optional Live Hypervisor Boot Check (OMG_OS_LIVE_BOOT=1) ================
+if [ "${OMG_OS_LIVE_BOOT:-0}" = "1" ] && [ -n "$OMG_WINDOWS" ]; then
+    vbox_found=0
+    if command -v VBoxManage >/dev/null 2>&1 || \
+       command -v VBoxManage.exe >/dev/null 2>&1 || \
+       [ -f "/c/Program Files/Oracle/VirtualBox/VBoxManage.exe" ] || \
+       [ -f "/c/Program Files (x86)/Oracle/VirtualBox/VBoxManage.exe" ]; then
+        vbox_found=1
+    elif [ -n "${VBOX_MSI_INSTALL_PATH:-}" ] && [ -f "$VBOX_MSI_INSTALL_PATH/VBoxManage.exe" ]; then
+        vbox_found=1
+    fi
+
+    if [ "$vbox_found" = 1 ]; then
+        section "OMG-OS: Live VirtualBox headless boot & COM1 self-test"
+        live_log="$OS_W/vbox-boot.log"
+        live_png="$OS_W/vbox-boot.png"
+        rm -f "$live_log" "$live_png"
+
+        vbox_out=$(powershell.exe -NoProfile -ExecutionPolicy Bypass \
+            -File tools/os/run-vbox.ps1 \
+            -VhdPath "$OS_W/omgos.vhd" \
+            -Headless \
+            -SerialLog "$live_log" \
+            -Screenshot "$live_png" \
+            -WaitSec 10 \
+            -VmName "OMG-OS-Test-$$" 2>&1 | tr -d '\r')
+        vbox_rc=$?
+        assert_eq "VirtualBox headless boot completes cleanly (exit 0)" "0" "$vbox_rc"
+
+        if [ -f "$live_log" ]; then
+            ser_log=$(tr -d '\r' < "$live_log")
+            assert_contains "COM1 log verifies PIT preemptive ticks" "[SELFTEST] PIT ticks=" "$ser_log"
+            assert_contains "COM1 log verifies OMG-VM fib.omg -> fib(15) = 610" "[SELFTEST] OMG-VM fib.omg (rc=0) -> fib(15) = 610" "$ser_log"
+            assert_contains "COM1 log verifies Desktop ready" "[OMG-OS] Desktop ready" "$ser_log"
+        else
+            fail "VirtualBox headless boot produced COM1 serial log" "$vbox_out"
+        fi
+
+        if [ -f "$live_png" ] && [ "$(file_magic "$live_png")" = "89504e47" ]; then
+            pass "VirtualBox headless boot captured valid framebuffer PNG"
+        else
+            fail "VirtualBox headless boot captured valid framebuffer PNG" "$vbox_out"
+        fi
+    fi
+fi

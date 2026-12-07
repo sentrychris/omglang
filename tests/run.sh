@@ -31,6 +31,7 @@ SUITES=(
     browser
     gb
     gba
+    os
     web
     parity
 )
