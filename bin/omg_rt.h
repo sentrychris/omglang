@@ -4389,6 +4389,7 @@ static Value omg_builtin_interrupted(void) {
  * itself. Doing the same here would mean a second copy of that, or a
  * dependency on a windowing library, so a program built through C has
  * no windows: the calls raise, and the program can catch that. */
+#ifndef OMG_SDL2_HAL
 static Value omg_builtin_window_unavailable(const char *name) {
     char msg[160];
     snprintf(msg, sizeof msg, "%s is not available in a program built through C; build it with omg --build (target linux-x64 or windows-x64)", name);
@@ -4427,6 +4428,7 @@ static Value omg_builtin_clipboard_set(Value win, Value text) {
     (void)win; (void)text;
     return omg_builtin_window_unavailable("clipboard_set");
 }
+#endif
 
 /* type_of(v): what kind of value v is: 0 none, 1 bool, 2 int,
  * 3 float, 4 string, 5 list (a byte list too), 6 dict, 7 proc. */
@@ -4476,6 +4478,7 @@ static Value omg_builtin_random_bytes(Value n) {
 /* audio_open / audio_write / audio_played / audio_pause / audio_close:
  * sound, like the window, comes from OMG's own runtime, which speaks
  * to the sound server itself. A program built through C has none. */
+#ifndef OMG_SDL2_HAL
 static Value omg_builtin_audio_open(Value rate, Value channels) {
     (void)rate; (void)channels;
     return omg_builtin_window_unavailable("audio_open");
@@ -4496,6 +4499,9 @@ static Value omg_builtin_audio_close(Value a) {
     (void)a;
     return omg_builtin_window_unavailable("audio_close");
 }
+#else
+#include OMG_SDL2_HAL
+#endif
 
 /* tcp_poll(reads, writes, timeout_ms): wait until a socket in `reads`
  * has something to take (data, the end of the stream, or for a
