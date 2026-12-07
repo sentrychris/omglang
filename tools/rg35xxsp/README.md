@@ -1,0 +1,160 @@
+# OMG-OS SP — Native OMG Handheld OS for Anbernic RG35XXSP
+
+**OMG-OS SP** runs the pure-OMG Game Boy (`DMG`), Game Boy Color (`GBC`), and Game Boy Advance (`GBA`) emulator suite (`tools/gb/`) natively on the **Anbernic RG35XXSP** (Allwinner H700 ARM64 Linux) via a custom zero-overhead **SDL2 Hardware Abstraction Layer** (`omg_sdl_hal.h`).
+
+Everything — the launcher UI, ROM scanner, save-state manager, boot logo asset generator, and the GB/GBC/GBA CPU/PPU/APU emulators — is written in **OMG** and compiled to an optimized Cortex-A53 AArch64 native binary via `omg --emit-c` + `aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a53`.
+
+---
+
+## Hardware & Software Requirements
+
+- **Console**: Anbernic RG35XXSP (Allwinner H700 ARM64, 640×480 IPS display, `ANBERNIC-keys` gamepad) running **Stock OS** or **Modified Stock OS** (`GLIBC >= 2.31`, `libSDL2-2.0.so.0`). Works on both the internal 640×480 IPS screen and external HDMI output.
+- **Host build machine**: Windows (PowerShell 5.1 / 7+), `bin\omg.exe`, and **Docker Desktop** with ARM64 emulation enabled (standard on Docker Desktop).
+
+---
+
+## Controls
+
+OMG-OS SP binds directly to the RG35XXSP's `ANBERNIC-keys` SDL2 joystick (no `gptokeyb` wrapper needed) and also supports USB/Bluetooth keyboards.
+
+| RG35XXSP Physical Control | SDL2 Input (`ANBERNIC-keys`) | OMG HAL Key | Home / Launcher Action | In-Game (GB / GBC / GBA) |
+| ------------------------- | ---------------------------- | ----------- | ---------------------- | ------------------------ |
+| **D-Pad** | Hat 0 (`h0`) / Analog (`a0`/`a1`) | `up` / `down` / `left` / `right` | Navigate games & menus | D-Pad |
+| **A** (East) | Button `1` (`b1`) | `z` | Launch / Confirm | **A** |
+| **B** (South) | Button `0` (`b0`) | `x` | Back / Cancel | **B** |
+| **X** (North) | Button `2` (`b2`) | `f3` | Cycle System Filter | Quick Save State (`F3`) |
+| **Y** (West) | Button `3` (`b3`) | `f4` | Cycle Wallpaper Theme | Quick Load State (`F4`) |
+| **L1** | Button `4` (`b4`) | `q` | Switch Tab (Previous) | GBA **L** |
+| **R1** | Button `5` (`b5`) | `e` | Switch Tab (Next) | GBA **R** |
+| **L2** | Button `9` (`b9`) | `p` | — | Cycle Palette / Color (`P`) |
+| **R2** | Button `10` (`b10`) | `tab` | — | Hold Fast-Forward (`Tab`) |
+| **Select** | Button `8` (`b8`) | `backspace` | — | **Select** |
+| **Start** | Button `7` (`b7`) | `enter` | Rescan ROMs | **Start** |
+| **Menu / F** | Button `6` (`b6`) | `f1` | — | Quick Menu (`F1`) |
+| **Menu + Start** (Combo) | `b6 + b7` held together | `escape` | Exit OMG-OS to Stock OS | Save & Exit to Launcher |
+
+> **Runtime environment toggles**:
+> - `OMG_WINDOWED=1` — run in a resizable desktop window instead of `SDL_WINDOW_FULLSCREEN_DESKTOP`. All standard keyboard arrows, `Z`/`X`/`Q`/`E`/`P`/`Tab`/`Enter`/`Backspace`/`Escape`/`F1`–`F12` work identically.
+> - `OMG_VSYNC=0` — disable `SDL_RENDERER_PRESENTVSYNC` so demanding GBA titles on Cortex-A53 are not locked to 30 FPS if a frame runs slightly past 16.7 ms.
+
+---
+
+## Files in `tools/rg35xxsp/`
+
+| File | Purpose |
+| ---- | ------- |
+| `omgos_sp.omg` | Pure-OMG handheld launcher, ROM scanner, emulator host, settings & asset generator |
+| `omg_sdl_hal.h` | C SDL2 HAL included via `-DOMG_SDL2_HAL="omg_sdl_hal.h"` implementing all 13 OMG window/clipboard/audio builtins |
+| `OMG-OS.sh` | Stock OS App Center launcher (Unix LF): configures `ANBERNIC-keys`, internal IPS vs HDMI audio/SDL2 preload, logs to `omgos.log` |
+| `OMG-OS_Boot_Logo.sh` | Safe, reversible hardware boot logo installer/restorer with automatic `.stock_bak` backups |
+| `build_and_install.ps1` | End-to-end Docker ARM64 cross-compiler, ELF/GLIBC ABI verifier, ARM64 smoke runner, and optional SD card deployer |
+
+---
+
+## Building the ARM64 Binary (via Docker)
+
+Run from the repository root:
+
+```powershell
+.\tools\rg35xxsp\build_and_install.ps1
+```
+
+What the script does:
+1. Runs `bin\omg.exe --check` and `bin\omg.exe --emit-c` on `tools/rg35xxsp/omgos_sp.omg`.
+2. Builds (once) and caches two local Ubuntu 20.04 Docker images:
+   - `omgos-rg35xxsp-builder:20.04` (`linux/arm64`): provides the exact Ubuntu 20.04 ARM64 SDL2/GLIBC 2.31 sysroot and executes live ARM64 runtime verification.
+   - `omgos-rg35xxsp-cross:20.04` (host-native `$BUILDPLATFORM`): bundles `gcc-aarch64-linux-gnu` + the copied ARM64 sysroot so full C cross-compilation runs at native host speed (~seconds instead of QEMU emulation).
+3. Cross-compiles `tools/rg35xxsp/dist/omgos-arm64` with `aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a53 -DOMG_SDL2_HAL="omg_sdl_hal.h"` linked directly against the ARM64 sysroot's `libSDL2-2.0.so.0`, `libm.so.6`, `libpthread.so.0`, and `libutil.so.1`.
+4. Verifies the resulting binary with `aarch64-linux-gnu-readelf`:
+   - ELF architecture is **AArch64**
+   - Dynamically linked to `libSDL2-2.0.so.0`
+   - Maximum required `GLIBC` version is `<= 2.31` (matching RG35XXSP Stock OS)
+5. Executes `omgos-arm64 --gen-assets` and `omgos-arm64 --smoke-test` **live on ARM64 inside `omgos-rg35xxsp-builder:20.04`** using `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`.
+6. Exports the bundled original homebrew showcase ROMs `STAR BOY.gbc` and `HYPER STAR ADVANCE.gba` into `tools/rg35xxsp/dist/roms/`.
+
+Optional switches:
+- `-OutDir <path>` — write build artifacts to a custom directory.
+- `-SkipTest` — skip `--smoke-test` (assets are still generated).
+- `-RebuildImage` — force rebuilding both cached Docker images (`omgos-rg35xxsp-builder:20.04` and `omgos-rg35xxsp-cross:20.04`).
+
+---
+
+## Installing to an RG35XXSP SD Card
+
+Insert your RG35XXSP SD card (e.g. mounted as `I:`) and pass `-InstallDrive`:
+
+```powershell
+.\tools\rg35xxsp\build_and_install.ps1 -InstallDrive I:
+```
+
+Safety checks built into the installer:
+- Validates a strict single drive letter (`^[A-Za-z]:$`), checks the drive is ready/mounted, and refuses to write to `C:\` or `%SystemDrive%`.
+- Refuses to write unless `<Drive>\Roms\APPS` already exists on the target drive.
+- Never modifies partitions 2–7, Stock OS system files, or existing ROMs and saves.
+- Forces strict **Unix LF (`\n`)** line endings on `.sh` scripts.
+
+Installed layout on the SD card:
+
+```text
+<Drive>\
+├── anbernic\
+│   └── bootlogo\
+│       └── omg-os.bmp               # Copy of OMG-OS 640x480 boot logo
+└── Roms\
+    ├── APPS\
+    │   ├── OMG-OS.sh                # Launch OMG-OS from App Center
+    │   ├── OMG-OS_Boot_Logo.sh      # One-tap boot logo install / restore toggle
+    │   ├── Imgs\
+    │   │   ├── OMG-OS.png           # App Center icon
+    │   │   └── OMG-OS_Boot_Logo.png # Boot logo app icon
+    │   └── omgos\
+    │       ├── omgos-arm64          # Native AArch64 OMG-OS SP binary
+    │       └── assets\
+    │           ├── bootlogo.bmp     # Hardware boot splash (BMP)
+    │           └── bootlogo.png     # Secondary Stock OS splash (PNG)
+    ├── GBC\
+    │   └── STAR BOY.gbc             # Bundled original GBC demo (never overwrites)
+    └── GBA\
+        └── HYPER STAR ADVANCE.gba   # Bundled original GBA demo (never overwrites)
+```
+
+Safely eject the SD card, insert it into TF1/TF2 on your RG35XXSP, and open **App Center → OMG-OS**!
+
+---
+
+## Applying & Restoring the OMG-OS Boot Logo
+
+The RG35XXSP displays a hardware splash image (`bootlogo.bmp` on the boot partition and optionally `/mnt/vendor/res1/boot/logo.png`) on power-on.
+
+- **One-tap toggle in Stock OS**: Open **App Center → OMG-OS_Boot_Logo**.
+  - First run: backs up the original factory `bootlogo.bmp` to `bootlogo.bmp.stock_bak` (and `logo.png` to `logo.png.stock_bak`, plus a copy under `omgos/backups/`), installs the OMG-OS splash, calls `sync`, and displays a 3-second confirmation screen.
+  - Second run: restores the `.stock_bak` files cleanly and removes the installed marker.
+- **From OMG-OS Settings or SSH**:
+  ```bash
+  /mnt/mmc/Roms/APPS/OMG-OS_Boot_Logo.sh --install
+  /mnt/mmc/Roms/APPS/OMG-OS_Boot_Logo.sh --restore
+  /mnt/mmc/Roms/APPS/OMG-OS_Boot_Logo.sh --status
+  ```
+
+Original `.stock_bak` backups are never overwritten by subsequent installs, so you can toggle back and forth safely at any time.
+
+---
+
+## Adding Your Own ROMs & BIOS
+
+Drop your legally obtained ROM files into the standard RG35XXSP folders on the SD card (TF1 `/mnt/mmc/Roms/` or TF2 `/mnt/sdcard/Roms/`):
+
+- **Game Boy (DMG)**: `Roms\GB\*.gb`
+- **Game Boy Color (GBC)**: `Roms\GBC\*.gbc`
+- **Game Boy Advance (GBA)**: `Roms\GBA\*.gba`
+- **Optional GBA BIOS**: `bios\gba_bios.bin` (if absent, OMG-OS uses its built-in HLE GBA BIOS automatically).
+
+Battery SRAM saves (`.sav`) and quick-save states are stored alongside your ROMs or in the OMG-OS saves directory and flushed with `sync` on exit.
+
+---
+
+## Troubleshooting
+
+- **App returns immediately to Stock OS**: Inspect `/mnt/mmc/Roms/APPS/omgos/omgos.log` on the SD card (or via SSH) for runtime output or SDL2 errors.
+- **No sound over HDMI**: Ensure the HDMI cable is connected before launching `OMG-OS` so `OMG-OS.sh` detects `display_id == 1` and sets `AUDIODEV=hw:2,0`.
+- **Stuck in a game**: Hold **Menu (F) + Start** together to emit `escape` and safely exit back to the launcher / Stock OS.
