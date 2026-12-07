@@ -1,0 +1,899 @@
+# tools/os/kernel/drivers.omg
+#
+# OMG-OS Hardware Device Drivers & Persistent Filesystem (raw-mode x86-64):
+#   - PS/2 Keyboard (IRQ 1, Scancode Set 1 + E0 extended keys + modifiers)
+#   - PS/2 Mouse (IRQ 12, 3-byte packet sync & screen-clamped pointer)
+#   - ATA PIO Primary Master (LBA28 sector read/write + cache flush)
+#   - OMGFS v1 persistent disk filesystem (120 files x 64 KiB max)
+
+# === PS/2 Keyboard Constants ================================================
+
+alloc KBD_DATA_PORT     := 0x60
+alloc KBD_STAT_PORT     := 0x64
+alloc KBD_BUF_SIZE      := 128
+
+alloc KEY_UP            := 0x101
+alloc KEY_DOWN          := 0x102
+alloc KEY_LEFT          := 0x103
+alloc KEY_RIGHT         := 0x104
+alloc KEY_HOME          := 0x105
+alloc KEY_END           := 0x106
+alloc KEY_PGUP          := 0x107
+alloc KEY_PGDN          := 0x108
+alloc KEY_DEL           := 0x109
+alloc KEY_ESC           := 27
+alloc KEY_BS            := 8
+alloc KEY_TAB           := 9
+alloc KEY_ENTER         := 10
+alloc KEY_CTRL_MASK     := 0x200
+
+# === ATA PIO Constants ======================================================
+
+alloc ATA_DATA          := 0x1F0
+alloc ATA_ERR           := 0x1F1
+alloc ATA_SECCNT        := 0x1F2
+alloc ATA_LBA0          := 0x1F3
+alloc ATA_LBA1          := 0x1F4
+alloc ATA_LBA2          := 0x1F5
+alloc ATA_DRV           := 0x1F6
+alloc ATA_STAT          := 0x1F7
+alloc ATA_CMD           := 0x1F7
+alloc ATA_CTRL          := 0x3F6
+
+alloc ATA_SR_ERR        := 0x01
+alloc ATA_SR_DRQ        := 0x08
+alloc ATA_SR_DF         := 0x20
+alloc ATA_SR_BSY        := 0x80
+
+# === OMGFS v1 Constants =====================================================
+
+alloc FS_MAX_FILES      := 120
+alloc FS_ENTRY_SIZE     := 64
+alloc FS_DIR_SECTORS    := 15            # 15 * 512 = 7,680 = 120 * 64
+alloc FS_DIR_BYTES      := 7680
+alloc FS_DATA_REL       := 16            # Sector 0 superblock, 1..15 dir, 16+ data
+alloc FS_SLOT_SECTORS   := 128           # 128 * 512 = 65,536 bytes per file
+alloc FS_MAX_FILE_BYTES := 65536
+
+alloc FSE_NAME          := 0             # 32 bytes (max 31 chars + NUL)
+alloc FSE_FLAGS         := 32            # u32: 0 = free, 1 = active
+alloc FSE_START         := 36            # u32: start sector relative to bi_fs_lba
+alloc FSE_SIZE          := 40            # u32: size in bytes (0..65536)
+alloc FSE_MTIME         := 44            # u32: unix-approx mtime in seconds
+
+# === Keyboard Globals =======================================================
+
+alloc kbd_buf           := 0
+alloc kbd_head          := 0
+alloc kbd_tail          := 0
+alloc kbd_shift         := 0
+alloc kbd_ctrl          := 0
+alloc kbd_alt           := 0
+alloc kbd_caps          := 0
+alloc kbd_lshift        := 0
+alloc kbd_rshift        := 0
+alloc kbd_lctrl         := 0
+alloc kbd_rctrl         := 0
+alloc kbd_lalt          := 0
+alloc kbd_ralt          := 0
+alloc kbd_e0            := 0
+
+# === Mouse Globals ==========================================================
+
+alloc mouse_x           := 0
+alloc mouse_y           := 0
+alloc mouse_btns        := 0
+alloc mouse_prev_btns   := 0
+alloc mouse_dirty       := 0
+alloc mouse_ready       := 0
+alloc mouse_cycle       := 0
+alloc mouse_b0          := 0
+alloc mouse_b1          := 0
+
+# === ATA & Filesystem Globals ===============================================
+
+alloc ata_present       := 0
+alloc ata_lock          := 0
+
+alloc fs_mounted        := 0
+alloc fs_dir_buf        := 0
+alloc fs_io_buf         := 0
+alloc fs_disk_ok        := 0
+
+# === PS/2 Keyboard Driver (IRQ 1) ===========================================
+
+proc kbd_init() {
+    kbd_buf    := kcalloc(KBD_BUF_SIZE * 4)
+    kbd_head   := 0
+    kbd_tail   := 0
+    kbd_shift  := 0
+    kbd_ctrl   := 0
+    kbd_alt    := 0
+    kbd_caps   := 0
+    kbd_lshift := 0
+    kbd_rshift := 0
+    kbd_lctrl  := 0
+    kbd_rctrl  := 0
+    kbd_lalt   := 0
+    kbd_ralt   := 0
+    kbd_e0     := 0
+
+    # Drain any stale keyboard bytes sitting in the 8042 output buffer.
+    alloc spins := 64
+    loop spins > 0 {
+        alloc st := __inb(KBD_STAT_PORT)
+        if (st & 0x01) == 0 or (st & 0x20) != 0 {
+            break
+        }
+        __inb(KBD_DATA_PORT)
+        spins -= 1
+    }
+    return 0
+}
+
+proc kbd_push(code) {
+    if kbd_buf == 0 or code == 0 {
+        return 0
+    }
+    alloc nxt := (kbd_head + 1) & (KBD_BUF_SIZE - 1)
+    if nxt != kbd_tail {
+        __poke32(kbd_buf + kbd_head * 4, code)
+        kbd_head := nxt
+    }
+    return 0
+}
+
+proc kbd_has_key() {
+    return kbd_head != kbd_tail
+}
+
+proc kbd_pop_key() {
+    if kbd_buf == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    if kbd_head == kbd_tail {
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc k := __peek32(kbd_buf + kbd_tail * 4)
+    kbd_tail := (kbd_tail + 1) & (KBD_BUF_SIZE - 1)
+    hal_irq_restore(flags)
+    return k
+}
+
+proc kbd_map_nav(code) {
+    if code == 0x48 { return KEY_UP }
+    if code == 0x50 { return KEY_DOWN }
+    if code == 0x4B { return KEY_LEFT }
+    if code == 0x4D { return KEY_RIGHT }
+    if code == 0x47 { return KEY_HOME }
+    if code == 0x4F { return KEY_END }
+    if code == 0x49 { return KEY_PGUP }
+    if code == 0x51 { return KEY_PGDN }
+    if code == 0x53 { return KEY_DEL }
+    return 0
+}
+
+proc kbd_map_scancode(code, shifted) {
+    if code == 0x01 { return KEY_ESC }
+    if code == 0x0E { return KEY_BS }
+    if code == 0x0F { return KEY_TAB }
+    if code == 0x1C { return KEY_ENTER }
+    if code == 0x39 { return 32 }
+    if code == 0x37 { return 42 }
+
+    alloc ch := 0
+    if code >= 0x02 and code <= 0x0D {
+        alloc row1 := omg_cstr("1234567890-=")
+        if shifted != 0 {
+            row1 := omg_cstr("!@#$%^&*()_+")
+        }
+        return __peek8(row1 + (code - 0x02))
+    }
+    if code >= 0x10 and code <= 0x1B {
+        alloc row2 := omg_cstr("qwertyuiop[]")
+        if shifted != 0 {
+            row2 := omg_cstr("QWERTYUIOP{}")
+        }
+        ch := __peek8(row2 + (code - 0x10))
+    } elif code >= 0x1E and code <= 0x28 {
+        alloc row3 := omg_cstr("asdfghjkl;'")
+        if shifted != 0 {
+            row3 := omg_cstr("ASDFGHJKL:\"")
+        }
+        ch := __peek8(row3 + (code - 0x1E))
+    } elif code == 0x29 {
+        if shifted != 0 { return 126 }
+        return 96
+    } elif code == 0x2B {
+        if shifted != 0 { return 124 }
+        return 92
+    } elif code >= 0x2C and code <= 0x35 {
+        alloc row4 := omg_cstr("zxcvbnm,./")
+        if shifted != 0 {
+            row4 := omg_cstr("ZXCVBNM<>?")
+        }
+        ch := __peek8(row4 + (code - 0x2C))
+    }
+
+    # CapsLock toggles case on ASCII letters only.
+    if kbd_caps != 0 {
+        if ch >= 97 and ch <= 122 {
+            ch -= 32
+        } elif ch >= 65 and ch <= 90 {
+            ch += 32
+        }
+    }
+    return ch
+}
+
+proc kbd_on_irq() {
+    alloc st := __inb(KBD_STAT_PORT)
+    if (st & 0x01) == 0 or (st & 0x20) != 0 {
+        return 0
+    }
+    alloc sc := __inb(KBD_DATA_PORT)
+    if sc == 0xE0 {
+        kbd_e0 := 1
+        return 0
+    }
+    if sc == 0xE1 {
+        return 0
+    }
+
+    alloc is_e0 := kbd_e0
+    kbd_e0 := 0
+    alloc released := (sc & 0x80) != 0
+    alloc code := sc & 0x7F
+
+    # Track left/right modifier states accurately.
+    if code == 0x2A and is_e0 == 0 {
+        kbd_lshift := released == 0
+        kbd_shift  := (kbd_lshift != 0) or (kbd_rshift != 0)
+        return 0
+    }
+    if code == 0x36 and is_e0 == 0 {
+        kbd_rshift := released == 0
+        kbd_shift  := (kbd_lshift != 0) or (kbd_rshift != 0)
+        return 0
+    }
+    if code == 0x1D {
+        if is_e0 != 0 {
+            kbd_rctrl := released == 0
+        } else {
+            kbd_lctrl := released == 0
+        }
+        kbd_ctrl := (kbd_lctrl != 0) or (kbd_rctrl != 0)
+        return 0
+    }
+    if code == 0x38 {
+        if is_e0 != 0 {
+            kbd_ralt := released == 0
+        } else {
+            kbd_lalt := released == 0
+        }
+        kbd_alt := (kbd_lalt != 0) or (kbd_ralt != 0)
+        return 0
+    }
+    if code == 0x3A and is_e0 == 0 {
+        if released == 0 {
+            kbd_caps := kbd_caps ^ 1
+        }
+        return 0
+    }
+
+    if released != 0 {
+        return 0
+    }
+
+    alloc key := 0
+    if is_e0 != 0 {
+        if code == 0x1C {
+            key := KEY_ENTER
+        } elif code == 0x35 {
+            key := 47
+        } else {
+            key := kbd_map_nav(code)
+        }
+    } else {
+        if code >= 0x47 {
+            key := kbd_map_nav(code)
+        } else {
+            key := kbd_map_scancode(code, kbd_shift)
+        }
+    }
+
+    if key == 0 {
+        return 0
+    }
+    if kbd_ctrl != 0 {
+        if key >= 65 and key <= 90 {
+            key += 32
+        }
+        key := key | KEY_CTRL_MASK
+    }
+    kbd_push(key)
+    return 0
+}
+
+# === PS/2 Mouse Driver (IRQ 12) =============================================
+
+proc mouse_wait_write() {
+    alloc spins := 100_000
+    loop spins > 0 {
+        if (__inb(KBD_STAT_PORT) & 0x02) == 0 {
+            return 1
+        }
+        __pause()
+        spins -= 1
+    }
+    return 0
+}
+
+proc mouse_wait_read() {
+    alloc spins := 100_000
+    loop spins > 0 {
+        if (__inb(KBD_STAT_PORT) & 0x01) != 0 {
+            return 1
+        }
+        __pause()
+        spins -= 1
+    }
+    return 0
+}
+
+proc mouse_write(cmd) {
+    mouse_wait_write()
+    __outb(KBD_STAT_PORT, 0xD4)
+    mouse_wait_write()
+    __outb(KBD_DATA_PORT, cmd & 0xFF)
+    return 0
+}
+
+proc mouse_read() {
+    if mouse_wait_read() == 0 {
+        return 0
+    }
+    return __inb(KBD_DATA_PORT)
+}
+
+proc mouse_init() {
+    # Flush any pending output bytes before configuring the auxiliary port.
+    alloc spins := 64
+    loop spins > 0 {
+        if (__inb(KBD_STAT_PORT) & 0x01) == 0 {
+            break
+        }
+        __inb(KBD_DATA_PORT)
+        spins -= 1
+    }
+
+    # Enable auxiliary PS/2 port.
+    mouse_wait_write()
+    __outb(KBD_STAT_PORT, 0xA8)
+
+    # Read Compaq status byte, enable IRQ12 (bit 1), enable mouse clock (clear bit 5).
+    mouse_wait_write()
+    __outb(KBD_STAT_PORT, 0x20)
+    alloc st := mouse_read()
+    st := (st | 0x02) & 0xDF
+    mouse_wait_write()
+    __outb(KBD_STAT_PORT, 0x60)
+    mouse_wait_write()
+    __outb(KBD_DATA_PORT, st)
+
+    # Set default parameters and enable packet streaming.
+    mouse_write(0xF6)
+    mouse_read()
+    mouse_write(0xF4)
+    mouse_read()
+
+    if bi_fb_w > 0 {
+        mouse_x := __udiv(bi_fb_w, 2)
+    } else {
+        mouse_x := 512
+    }
+    if bi_fb_h > 0 {
+        mouse_y := __udiv(bi_fb_h, 2)
+    } else {
+        mouse_y := 384
+    }
+    mouse_btns      := 0
+    mouse_prev_btns := 0
+    mouse_cycle     := 0
+    mouse_b0        := 0
+    mouse_b1        := 0
+    mouse_dirty     := 1
+    mouse_ready     := 1
+    return 0
+}
+
+proc mouse_on_irq() {
+    alloc st := __inb(KBD_STAT_PORT)
+    if (st & 0x01) == 0 or (st & 0x20) == 0 {
+        return 0
+    }
+    alloc d := __inb(KBD_DATA_PORT)
+
+    if mouse_cycle == 0 {
+        # Byte 0 must have always-1 sync bit (bit 3) set.
+        if (d & 0x08) == 0 {
+            return 0
+        }
+        mouse_b0 := d
+        mouse_cycle := 1
+        return 0
+    }
+    if mouse_cycle == 1 {
+        mouse_b1 := d
+        mouse_cycle := 2
+        return 0
+    }
+
+    mouse_cycle := 0
+    # Drop packets with X or Y overflow set.
+    if (mouse_b0 & 0xC0) != 0 {
+        return 0
+    }
+
+    alloc dx := mouse_b1
+    if (mouse_b0 & 0x10) != 0 {
+        dx -= 256
+    }
+    alloc dy := d
+    if (mouse_b0 & 0x20) != 0 {
+        dy -= 256
+    }
+
+    alloc max_x := bi_fb_w - 1
+    if max_x < 0 {
+        max_x := 1023
+    }
+    alloc max_y := bi_fb_h - 1
+    if max_y < 0 {
+        max_y := 767
+    }
+
+    alloc nx := mouse_x + dx
+    if nx < 0 { nx := 0 }
+    if nx > max_x { nx := max_x }
+
+    alloc ny := mouse_y - dy
+    if ny < 0 { ny := 0 }
+    if ny > max_y { ny := max_y }
+
+    mouse_x     := nx
+    mouse_y     := ny
+    mouse_btns  := mouse_b0 & 7
+    mouse_dirty := 1
+    return 0
+}
+
+# === ATA PIO Primary Master Driver (LBA28) ==================================
+
+proc ata_delay400() {
+    __inb(ATA_CTRL)
+    __inb(ATA_CTRL)
+    __inb(ATA_CTRL)
+    __inb(ATA_CTRL)
+    return 0
+}
+
+proc ata_wait_not_bsy() {
+    alloc spins := 500_000
+    loop spins > 0 {
+        if (__inb(ATA_STAT) & ATA_SR_BSY) == 0 {
+            return 1
+        }
+        __pause()
+        spins -= 1
+    }
+    return 0
+}
+
+proc ata_wait_drq() {
+    alloc spins := 500_000
+    loop spins > 0 {
+        alloc st := __inb(ATA_STAT)
+        if (st & ATA_SR_BSY) != 0 {
+            __pause()
+            spins -= 1
+            continue
+        }
+        if (st & (ATA_SR_ERR | ATA_SR_DF)) != 0 {
+            return 0
+        }
+        if (st & ATA_SR_DRQ) != 0 {
+            return 1
+        }
+        __pause()
+        spins -= 1
+    }
+    return 0
+}
+
+proc ata_acquire() {
+    loop 1 {
+        alloc flags := hal_irq_save()
+        if ata_lock == 0 {
+            ata_lock := 1
+            hal_irq_restore(flags)
+            return 0
+        }
+        hal_irq_restore(flags)
+        sched_yield()
+        __pause()
+    }
+    return 0
+}
+
+proc ata_release() {
+    alloc flags := hal_irq_save()
+    ata_lock := 0
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc ata_init() {
+    ata_present := 0
+    ata_lock    := 0
+    alloc st := __inb(ATA_STAT)
+    if st == 0xFF {
+        return 0
+    }
+    # Mask ATA IRQ (nIEN=1) since we use polling PIO.
+    __outb(ATA_CTRL, 0x02)
+    __outb(ATA_DRV, 0xE0)
+    ata_delay400()
+    st := __inb(ATA_STAT)
+    if st == 0xFF or st == 0x00 {
+        return 0
+    }
+    if ata_wait_not_bsy() == 0 {
+        return 0
+    }
+    ata_present := 1
+    return 1
+}
+
+proc ata_read_sectors(lba, count, buf) {
+    if ata_present == 0 or count <= 0 or buf == 0 {
+        return 0
+    }
+    ata_acquire()
+    alloc cur_lba := lba
+    alloc rem := count
+    alloc dst := buf
+
+    loop rem > 0 {
+        alloc chunk := rem
+        if chunk > 128 {
+            chunk := 128
+        }
+        if ata_wait_not_bsy() == 0 {
+            ata_release()
+            return 0
+        }
+        __outb(ATA_DRV, 0xE0 | (__lsr(cur_lba, 24) & 0x0F))
+        ata_delay400()
+        __outb(ATA_ERR, 0)
+        __outb(ATA_SECCNT, chunk & 0xFF)
+        __outb(ATA_LBA0, cur_lba & 0xFF)
+        __outb(ATA_LBA1, __lsr(cur_lba, 8) & 0xFF)
+        __outb(ATA_LBA2, __lsr(cur_lba, 16) & 0xFF)
+        __outb(ATA_CMD, 0x20)
+
+        alloc s := 0
+        loop s < chunk {
+            ata_delay400()
+            if ata_wait_drq() == 0 {
+                ata_release()
+                return 0
+            }
+            alloc w := 0
+            loop w < 256 {
+                __poke16(dst + w * 2, __inw(ATA_DATA))
+                w += 1
+            }
+            dst += 512
+            s += 1
+        }
+        cur_lba += chunk
+        rem -= chunk
+    }
+
+    ata_release()
+    return 1
+}
+
+proc ata_write_sectors(lba, count, buf) {
+    if ata_present == 0 or count <= 0 or buf == 0 {
+        return 0
+    }
+    ata_acquire()
+    alloc cur_lba := lba
+    alloc rem := count
+    alloc src := buf
+
+    loop rem > 0 {
+        alloc chunk := rem
+        if chunk > 128 {
+            chunk := 128
+        }
+        if ata_wait_not_bsy() == 0 {
+            ata_release()
+            return 0
+        }
+        __outb(ATA_DRV, 0xE0 | (__lsr(cur_lba, 24) & 0x0F))
+        ata_delay400()
+        __outb(ATA_ERR, 0)
+        __outb(ATA_SECCNT, chunk & 0xFF)
+        __outb(ATA_LBA0, cur_lba & 0xFF)
+        __outb(ATA_LBA1, __lsr(cur_lba, 8) & 0xFF)
+        __outb(ATA_LBA2, __lsr(cur_lba, 16) & 0xFF)
+        __outb(ATA_CMD, 0x30)
+
+        alloc s := 0
+        loop s < chunk {
+            ata_delay400()
+            if ata_wait_drq() == 0 {
+                ata_release()
+                return 0
+            }
+            alloc w := 0
+            loop w < 256 {
+                __outw(ATA_DATA, __peek16(src + w * 2))
+                w += 1
+            }
+            src += 512
+            s += 1
+        }
+
+        if ata_wait_not_bsy() == 0 {
+            ata_release()
+            return 0
+        }
+        __outb(ATA_CMD, 0xE7)        # Flush write cache
+        ata_delay400()
+        if ata_wait_not_bsy() == 0 {
+            ata_release()
+            return 0
+        }
+
+        cur_lba += chunk
+        rem -= chunk
+    }
+
+    ata_release()
+    return 1
+}
+
+# === OMGFS v1 Persistent Disk Filesystem ====================================
+
+proc fs_slot_ptr(idx) {
+    return fs_dir_buf + idx * FS_ENTRY_SIZE
+}
+
+proc fs_init() {
+    fs_mounted := 0
+    fs_disk_ok := 0
+    fs_dir_buf := kcalloc(FS_DIR_BYTES)
+    fs_io_buf  := kcalloc(512)
+    if fs_dir_buf == 0 or fs_io_buf == 0 {
+        return 0
+    }
+
+    if ata_present != 0 {
+        if ata_read_sectors(bi_fs_lba, 1, fs_io_buf) != 0 {
+            if __memcmp(fs_io_buf, omg_cstr("OMGFS01"), 8) == 0 {
+                if ata_read_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) != 0 {
+                    fs_disk_ok := 1
+                    fs_mounted := 1
+                    return 1
+                }
+            }
+        }
+    }
+
+    # Disk unavailable or unformatted: start with a clean empty directory.
+    __memset(fs_dir_buf, 0, FS_DIR_BYTES)
+    fs_mounted := 1
+    return 1
+}
+
+proc fs_find(name_cstr) {
+    if fs_dir_buf == 0 or name_cstr == 0 {
+        return -1
+    }
+    alloc i := 0
+    loop i < FS_MAX_FILES {
+        alloc ent := fs_slot_ptr(i)
+        if __peek32(ent + FSE_FLAGS) != 0 {
+            if cstr_eq(ent + FSE_NAME, name_cstr) != 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+proc fs_slot_active(idx) {
+    if fs_dir_buf == 0 or idx < 0 or idx >= FS_MAX_FILES {
+        return 0
+    }
+    return __peek32(fs_slot_ptr(idx) + FSE_FLAGS) != 0
+}
+
+proc fs_slot_name(idx) {
+    if fs_dir_buf == 0 or idx < 0 or idx >= FS_MAX_FILES {
+        return 0
+    }
+    return fs_slot_ptr(idx) + FSE_NAME
+}
+
+proc fs_slot_size(idx) {
+    if fs_dir_buf == 0 or idx < 0 or idx >= FS_MAX_FILES {
+        return 0
+    }
+    return __peek32(fs_slot_ptr(idx) + FSE_SIZE)
+}
+
+proc fs_slot_mtime(idx) {
+    if fs_dir_buf == 0 or idx < 0 or idx >= FS_MAX_FILES {
+        return 0
+    }
+    return __peek32(fs_slot_ptr(idx) + FSE_MTIME)
+}
+
+proc fs_active_count() {
+    if fs_dir_buf == 0 {
+        return 0
+    }
+    alloc cnt := 0
+    alloc i := 0
+    loop i < FS_MAX_FILES {
+        if __peek32(fs_slot_ptr(i) + FSE_FLAGS) != 0 {
+            cnt += 1
+        }
+        i += 1
+    }
+    return cnt
+}
+
+proc fs_read(name_cstr, out_buf, max_len) {
+    if fs_mounted == 0 or out_buf == 0 or max_len < 0 {
+        return -1
+    }
+    alloc idx := fs_find(name_cstr)
+    if idx < 0 {
+        return -1
+    }
+    alloc ent := fs_slot_ptr(idx)
+    alloc fsize := __peek32(ent + FSE_SIZE)
+    alloc start_rel := __peek32(ent + FSE_START)
+    if fsize > FS_MAX_FILE_BYTES {
+        fsize := FS_MAX_FILE_BYTES
+    }
+
+    alloc to_read := fsize
+    if to_read > max_len {
+        to_read := max_len
+    }
+    if to_read == 0 {
+        if max_len > 0 {
+            __poke8(out_buf, 0)
+        }
+        return 0
+    }
+    if fs_disk_ok == 0 {
+        return -1
+    }
+
+    alloc full_secs := __lsr(to_read, 9)
+    alloc rem_bytes := to_read & 511
+    alloc lba := bi_fs_lba + start_rel
+    if full_secs > 0 {
+        if ata_read_sectors(lba, full_secs, out_buf) == 0 {
+            return -1
+        }
+    }
+    if rem_bytes > 0 {
+        if ata_read_sectors(lba + full_secs, 1, fs_io_buf) == 0 {
+            return -1
+        }
+        __memcpy(out_buf + full_secs * 512, fs_io_buf, rem_bytes)
+    }
+    if to_read < max_len {
+        __poke8(out_buf + to_read, 0)
+    }
+    return to_read
+}
+
+proc fs_write(name_cstr, data_ptr, data_len) {
+    if fs_mounted == 0 or fs_dir_buf == 0 or name_cstr == 0 {
+        return 0
+    }
+    if __peek8(name_cstr) == 0 {
+        return 0
+    }
+
+    alloc nbytes := data_len
+    if nbytes < 0 {
+        nbytes := 0
+    }
+    if nbytes > FS_MAX_FILE_BYTES {
+        nbytes := FS_MAX_FILE_BYTES
+    }
+    if nbytes > 0 and data_ptr == 0 {
+        return 0
+    }
+
+    alloc idx := fs_find(name_cstr)
+    if idx < 0 {
+        alloc i := 0
+        loop i < FS_MAX_FILES {
+            if __peek32(fs_slot_ptr(i) + FSE_FLAGS) == 0 {
+                idx := i
+                break
+            }
+            i += 1
+        }
+        if idx < 0 {
+            return 0
+        }
+    }
+
+    alloc start_rel := FS_DATA_REL + idx * FS_SLOT_SECTORS
+    if fs_disk_ok != 0 and nbytes > 0 {
+        alloc full_secs := __lsr(nbytes, 9)
+        alloc rem_bytes := nbytes & 511
+        alloc lba := bi_fs_lba + start_rel
+        if full_secs > 0 {
+            if ata_write_sectors(lba, full_secs, data_ptr) == 0 {
+                return 0
+            }
+        }
+        if rem_bytes > 0 {
+            __memset(fs_io_buf, 0, 512)
+            __memcpy(fs_io_buf, data_ptr + full_secs * 512, rem_bytes)
+            if ata_write_sectors(lba + full_secs, 1, fs_io_buf) == 0 {
+                return 0
+            }
+        }
+    }
+
+    alloc ent := fs_slot_ptr(idx)
+    __memset(ent, 0, FS_ENTRY_SIZE)
+    cstr_copy(ent + FSE_NAME, name_cstr, 32)
+    __poke32(ent + FSE_FLAGS, 1)
+    __poke32(ent + FSE_START, start_rel)
+    __poke32(ent + FSE_SIZE, nbytes)
+    __poke32(ent + FSE_MTIME, rtc_unix_approx() & 0xFFFFFFFF)
+
+    if fs_disk_ok != 0 {
+        if ata_write_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
+            return 0
+        }
+    }
+    return 1
+}
+
+proc fs_delete(name_cstr) {
+    if fs_mounted == 0 or fs_dir_buf == 0 or name_cstr == 0 {
+        return 0
+    }
+    alloc idx := fs_find(name_cstr)
+    if idx < 0 {
+        return 0
+    }
+    alloc ent := fs_slot_ptr(idx)
+    __memset(ent, 0, FS_ENTRY_SIZE)
+    if fs_disk_ok != 0 {
+        if ata_write_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
+            return 0
+        }
+    }
+    return 1
+}

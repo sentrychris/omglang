@@ -1,0 +1,785 @@
+;;;omg
+
+# tools/os/kernel/hal.omg
+#
+# OMG-OS Hardware Abstraction Layer (raw-mode 64-bit x86-64 kernel).
+# Provides BootInfo parsing, COM1 serial logging, C-string and formatting
+# utilities, 8259A dual PIC, 64-bit IDT, 100 Hz PIT timer, CMOS RTC,
+# non-blocking PC speaker, and reboot/shutdown control.
+
+# === BootInfo & System Memory Map Constants =================================
+
+alloc BOOT_INFO        := 0x6000
+alloc BOOT_MAGIC       := 0x3436534F474D4F21   # "!OMGOS64"
+alloc E820_ADDR        := 0x5004
+alloc E820_ENTRY_SIZE  := 24
+alloc IDT_ADDR         := 0x00029000
+alloc IDTR_ADDR        := 0x00029400
+alloc IDT_ENTRIES      := 48
+
+# === 176-Byte Interrupt Frame Layout (matches native-x64.omg isr_common) ====
+
+alloc IFRAME_R15       := 0
+alloc IFRAME_R14       := 8
+alloc IFRAME_R13       := 16
+alloc IFRAME_R12       := 24
+alloc IFRAME_R11       := 32
+alloc IFRAME_R10       := 40
+alloc IFRAME_R9        := 48
+alloc IFRAME_R8        := 56
+alloc IFRAME_RBP       := 64
+alloc IFRAME_RDI       := 72
+alloc IFRAME_RSI       := 80
+alloc IFRAME_RDX       := 88
+alloc IFRAME_RCX       := 96
+alloc IFRAME_RBX       := 104
+alloc IFRAME_RAX       := 112
+alloc IFRAME_VEC       := 120
+alloc IFRAME_ERR       := 128
+alloc IFRAME_RIP       := 136
+alloc IFRAME_CS        := 144
+alloc IFRAME_RFLAGS    := 152
+alloc IFRAME_RSP       := 160
+alloc IFRAME_SS        := 168
+alloc IFRAME_SIZE      := 176
+
+# === Legacy x86 Hardware I/O Ports ==========================================
+
+alloc COM1_PORT        := 0x3F8
+alloc PIC1_CMD         := 0x20
+alloc PIC1_DATA        := 0x21
+alloc PIC2_CMD         := 0xA0
+alloc PIC2_DATA        := 0xA1
+alloc PIT_CH0          := 0x40
+alloc PIT_CH2          := 0x42
+alloc PIT_CMD          := 0x43
+alloc PIT_BASE_HZ      := 1_193_182
+alloc CMOS_ADDR        := 0x70
+alloc CMOS_DATA        := 0x71
+alloc SPKR_PORT        := 0x61
+alloc PS2_CMD_PORT     := 0x64
+
+# === BootInfo Globals (populated by hal_init) ===============================
+
+alloc bi_magic         := 0
+alloc bi_fb_addr       := 0
+alloc bi_fb_w          := 0
+alloc bi_fb_h          := 0
+alloc bi_fb_pitch      := 0
+alloc bi_fb_bpp        := 0
+alloc bi_e820_count    := 0
+alloc bi_boot_drive    := 0
+alloc bi_kernel_size   := 0
+alloc bi_bss_size      := 0
+alloc bi_fs_lba        := 2048
+alloc bi_fs_sectors    := 30720
+alloc bi_red_pos       := 16
+alloc bi_green_pos     := 8
+alloc bi_blue_pos      := 0
+
+# === Timer, RTC, and Speaker Globals ========================================
+
+alloc pit_ticks        := 0
+alloc pit_hz           := 100
+
+alloc rtc_year         := 2026
+alloc rtc_mon          := 1
+alloc rtc_day          := 1
+alloc rtc_hour         := 0
+alloc rtc_min          := 0
+alloc rtc_sec          := 0
+
+alloc beep_end_tick    := 0
+alloc beep_active      := 0
+
+# === IRQ Save / Restore Helpers =============================================
+
+proc hal_irq_save() {
+    alloc flags := __get_rflags()
+    __cli()
+    return flags
+}
+
+proc hal_irq_restore(flags) {
+    if (flags & 0x200) != 0 {
+        __sti()
+    }
+    return 0
+}
+
+# === BootInfo Initialization ================================================
+
+proc hal_init() {
+    bi_magic       := __peek64(BOOT_INFO + 0x00)
+    bi_fb_addr     := __peek64(BOOT_INFO + 0x08)
+    bi_fb_w        := __peek32(BOOT_INFO + 0x10)
+    bi_fb_h        := __peek32(BOOT_INFO + 0x14)
+    bi_fb_pitch    := __peek32(BOOT_INFO + 0x18)
+    bi_fb_bpp      := __peek32(BOOT_INFO + 0x1C)
+    bi_e820_count  := __peek32(BOOT_INFO + 0x20)
+    bi_boot_drive  := __peek32(BOOT_INFO + 0x24)
+    bi_kernel_size := __peek64(BOOT_INFO + 0x28)
+    bi_bss_size    := __peek64(BOOT_INFO + 0x30)
+    bi_fs_lba      := __peek64(BOOT_INFO + 0x38)
+    bi_fs_sectors  := __peek64(BOOT_INFO + 0x40)
+    bi_red_pos     := __peek8(BOOT_INFO + 0x48)
+    bi_green_pos   := __peek8(BOOT_INFO + 0x49)
+    bi_blue_pos    := __peek8(BOOT_INFO + 0x4A)
+
+    if bi_fs_lba == 0 {
+        bi_fs_lba := 2048
+    }
+    if bi_fs_sectors == 0 {
+        bi_fs_sectors := 30720
+    }
+    if bi_red_pos == 0 and bi_green_pos == 0 and bi_blue_pos == 0 {
+        bi_red_pos := 16
+        bi_green_pos := 8
+        bi_blue_pos := 0
+    }
+
+    ser_init()
+    rtc_read()
+    return 0
+}
+
+# === COM1 Serial Driver (0x3F8) =============================================
+
+proc ser_init() {
+    __outb(COM1_PORT + 1, 0x00)   # Disable interrupts
+    __outb(COM1_PORT + 3, 0x80)   # Enable DLAB (baud rate divisor)
+    __outb(COM1_PORT + 0, 0x03)   # 38400 baud (divisor = 3)
+    __outb(COM1_PORT + 1, 0x00)
+    __outb(COM1_PORT + 3, 0x03)   # 8 bits, no parity, 1 stop bit
+    __outb(COM1_PORT + 2, 0xC7)   # Enable FIFO, clear, 14-byte threshold
+    __outb(COM1_PORT + 4, 0x0B)   # IRQs enabled, RTS/DSR set
+    return 0
+}
+
+proc ser_putc(ch) {
+    alloc spins := 100_000
+    loop spins > 0 {
+        if (__inb(COM1_PORT + 5) & 0x20) != 0 {
+            break
+        }
+        __pause()
+        spins -= 1
+    }
+    __outb(COM1_PORT, ch & 0xFF)
+    return 0
+}
+
+proc ser_puts_cstr(ptr) {
+    if ptr == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop 1 {
+        alloc b := __peek8(ptr + i)
+        if b == 0 {
+            break
+        }
+        ser_putc(b)
+        i += 1
+    }
+    return 0
+}
+
+proc ser_puts(omg_s) {
+    if omg_s == 0 {
+        return 0
+    }
+    ser_puts_cstr(omg_s + 32)
+    return 0
+}
+
+proc ser_nl() {
+    ser_putc(10)
+    return 0
+}
+
+proc ser_dec(n) {
+    if n == 0 {
+        ser_putc(48)
+        return 0
+    }
+    alloc u := n
+    if n < 0 {
+        ser_putc(45)
+        u := 0 - n
+    }
+    alloc div := 1
+    loop __ult(div, 1_000_000_000_000_000_001) {
+        alloc next_d := div * 10
+        if __ult(u, next_d) {
+            break
+        }
+        div := next_d
+    }
+    loop div != 0 {
+        alloc q := __udiv(u, div)
+        ser_putc(48 + q)
+        u := __umod(u, div)
+        div := __udiv(div, 10)
+    }
+    return 0
+}
+
+proc ser_hex(n) {
+    if n == 0 {
+        ser_putc(48)
+        return 0
+    }
+    alloc tbl := omg_cstr("0123456789ABCDEF")
+    alloc started := 0
+    alloc shift := 60
+    loop shift >= 0 {
+        alloc d := __lsr(n, shift) & 0xF
+        if d != 0 or started != 0 {
+            ser_putc(__peek8(tbl + d))
+            started := 1
+        }
+        shift -= 4
+    }
+    return 0
+}
+
+# === String & Number Utilities ==============================================
+
+proc omg_cstr(s) {
+    if s == 0 {
+        return 0
+    }
+    return s + 32
+}
+
+proc omg_slen(s) {
+    if s == 0 {
+        return 0
+    }
+    return __peek64(s + 16)
+}
+
+proc cstr_len(p) {
+    if p == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop __peek8(p + i) != 0 {
+        i += 1
+    }
+    return i
+}
+
+proc cstr_eq(a, b) {
+    if a == b {
+        return 1
+    }
+    if a == 0 or b == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop 1 {
+        alloc ca := __peek8(a + i)
+        alloc cb := __peek8(b + i)
+        if ca != cb {
+            return 0
+        }
+        if ca == 0 {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc cstr_eq_omg(cstr, omg_s) {
+    if cstr == 0 or omg_s == 0 {
+        return 0
+    }
+    return cstr_eq(cstr, omg_s + 32)
+}
+
+proc cstr_starts_omg(cstr, omg_s) {
+    if cstr == 0 or omg_s == 0 {
+        return 0
+    }
+    alloc plen := __peek64(omg_s + 16)
+    alloc p := omg_s + 32
+    alloc i := 0
+    loop i < plen {
+        alloc c := __peek8(cstr + i)
+        if c == 0 or c != __peek8(p + i) {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+proc cstr_copy(dst, src, max_len) {
+    if dst == 0 or max_len <= 0 {
+        return 0
+    }
+    if src == 0 {
+        __poke8(dst, 0)
+        return 0
+    }
+    alloc lim := max_len - 1
+    alloc i := 0
+    loop i < lim {
+        alloc b := __peek8(src + i)
+        if b == 0 {
+            break
+        }
+        __poke8(dst + i, b)
+        i += 1
+    }
+    __poke8(dst + i, 0)
+    return i
+}
+
+proc cstr_copy_omg(dst, omg_s, max_len) {
+    if omg_s == 0 {
+        return cstr_copy(dst, 0, max_len)
+    }
+    return cstr_copy(dst, omg_s + 32, max_len)
+}
+
+proc cstr_cat(dst, src, max_len) {
+    if dst == 0 or max_len <= 0 {
+        return 0
+    }
+    alloc cur := cstr_len(dst)
+    alloc lim := max_len - 1
+    if cur >= lim {
+        __poke8(dst + lim, 0)
+        return lim
+    }
+    if src == 0 {
+        return cur
+    }
+    alloc i := 0
+    loop cur < lim {
+        alloc b := __peek8(src + i)
+        if b == 0 {
+            break
+        }
+        __poke8(dst + cur, b)
+        cur += 1
+        i += 1
+    }
+    __poke8(dst + cur, 0)
+    return cur
+}
+
+proc cstr_cat_omg(dst, omg_s, max_len) {
+    if omg_s == 0 {
+        return cstr_len(dst)
+    }
+    return cstr_cat(dst, omg_s + 32, max_len)
+}
+
+proc cstr_append_char(dst, ch, max_len) {
+    if dst == 0 or max_len <= 1 {
+        return 0
+    }
+    alloc cur := cstr_len(dst)
+    if cur + 1 < max_len {
+        __poke8(dst + cur, ch & 0xFF)
+        cur += 1
+        __poke8(dst + cur, 0)
+    }
+    return cur
+}
+
+proc fmt_dec(buf, val) {
+    if buf == 0 {
+        return 0
+    }
+    if val == 0 {
+        __poke8(buf, 48)
+        __poke8(buf + 1, 0)
+        return 1
+    }
+    alloc pos := 0
+    alloc u := val
+    if val < 0 {
+        __poke8(buf, 45)
+        pos := 1
+        u := 0 - val
+    }
+    alloc div := 1
+    loop __ult(div, 1_000_000_000_000_000_001) {
+        alloc next_d := div * 10
+        if __ult(u, next_d) {
+            break
+        }
+        div := next_d
+    }
+    loop div != 0 {
+        alloc q := __udiv(u, div)
+        __poke8(buf + pos, 48 + q)
+        pos += 1
+        u := __umod(u, div)
+        div := __udiv(div, 10)
+    }
+    __poke8(buf + pos, 0)
+    return pos
+}
+
+proc fmt_hex(buf, val, digits) {
+    if buf == 0 {
+        return 0
+    }
+    alloc tbl := omg_cstr("0123456789ABCDEF")
+    if digits <= 0 {
+        if val == 0 {
+            __poke8(buf, 48)
+            __poke8(buf + 1, 0)
+            return 1
+        }
+        alloc pos := 0
+        alloc started := 0
+        alloc shift := 60
+        loop shift >= 0 {
+            alloc d := __lsr(val, shift) & 0xF
+            if d != 0 or started != 0 {
+                __poke8(buf + pos, __peek8(tbl + d))
+                pos += 1
+                started := 1
+            }
+            shift -= 4
+        }
+        __poke8(buf + pos, 0)
+        return pos
+    }
+    alloc i := 0
+    loop i < digits {
+        alloc sh := (digits - 1 - i) * 4
+        alloc nib := 0
+        if sh < 64 {
+            nib := __lsr(val, sh) & 0xF
+        }
+        __poke8(buf + i, __peek8(tbl + nib))
+        i += 1
+    }
+    __poke8(buf + digits, 0)
+    return digits
+}
+
+proc parse_dec(cstr) {
+    if cstr == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop 1 {
+        alloc ws := __peek8(cstr + i)
+        if ws != 32 and ws != 9 {
+            break
+        }
+        i += 1
+    }
+    alloc neg := 0
+    alloc first := __peek8(cstr + i)
+    if first == 45 {
+        neg := 1
+        i += 1
+    } elif first == 43 {
+        i += 1
+    }
+    alloc acc := 0
+    loop 1 {
+        alloc b := __peek8(cstr + i)
+        if b < 48 or b > 57 {
+            break
+        }
+        acc := acc * 10 + (b - 48)
+        i += 1
+    }
+    if neg != 0 {
+        return 0 - acc
+    }
+    return acc
+}
+
+# === 8259A Dual Programmable Interrupt Controller ===========================
+
+proc pic_init() {
+    __outb(PIC1_CMD, 0x11)
+    __io_wait()
+    __outb(PIC2_CMD, 0x11)
+    __io_wait()
+
+    __outb(PIC1_DATA, 0x20)       # Master PIC vectors 32..39
+    __io_wait()
+    __outb(PIC2_DATA, 0x28)       # Slave PIC vectors 40..47
+    __io_wait()
+
+    __outb(PIC1_DATA, 0x04)       # Slave connected on IRQ2
+    __io_wait()
+    __outb(PIC2_DATA, 0x02)       # Slave cascade identity = 2
+    __io_wait()
+
+    __outb(PIC1_DATA, 0x01)       # 8086/88 mode
+    __io_wait()
+    __outb(PIC2_DATA, 0x01)
+    __io_wait()
+
+    # Enable IRQ0 (PIT), IRQ1 (PS/2 kbd), IRQ2 (cascade), IRQ12 (PS/2 mouse).
+    __outb(PIC1_DATA, 0xF8)
+    __outb(PIC2_DATA, 0xEF)
+    return 0
+}
+
+proc pic_eoi(irq) {
+    if irq >= 8 {
+        __outb(PIC2_CMD, 0x20)
+    }
+    __outb(PIC1_CMD, 0x20)
+    return 0
+}
+
+# === 64-Bit Interrupt Descriptor Table (IDT) ================================
+
+proc idt_set_gate(vec, handler_addr) {
+    alloc gate := IDT_ADDR + vec * 16
+    __poke16(gate + 0, handler_addr & 0xFFFF)
+    __poke16(gate + 2, 0x08)                       # 64-bit kernel code segment
+    __poke8(gate + 4, 0)                           # IST = 0
+    __poke8(gate + 5, 0x8E)                        # Present | DPL0 | Interrupt Gate
+    __poke16(gate + 6, __lsr(handler_addr, 16) & 0xFFFF)
+    __poke32(gate + 8, __lsr(handler_addr, 32) & 0xFFFFFFFF)
+    __poke32(gate + 12, 0)
+    return 0
+}
+
+proc idt_init() {
+    __memset(IDT_ADDR, 0, IDT_ENTRIES * 16)
+    alloc tbl := __sym("isr_table")
+    alloc v := 0
+    loop v < IDT_ENTRIES {
+        alloc stub := __peek64(tbl + v * 8)
+        idt_set_gate(v, stub)
+        v += 1
+    }
+    __poke16(IDTR_ADDR + 0, IDT_ENTRIES * 16 - 1)
+    __poke64(IDTR_ADDR + 2, IDT_ADDR)
+    __lidt(IDTR_ADDR)
+    return 0
+}
+
+# === 8253/8254 PIT Timer ====================================================
+
+proc pit_init(hz) {
+    alloc rate := hz
+    if rate < 19 {
+        rate := 19
+    }
+    if rate > 10_000 {
+        rate := 10_000
+    }
+    pit_hz := rate
+    alloc div := __udiv(PIT_BASE_HZ, rate)
+    __outb(PIT_CMD, 0x36)
+    __outb(PIT_CH0, div & 0xFF)
+    __outb(PIT_CH0, __lsr(div, 8) & 0xFF)
+    return 0
+}
+
+proc pit_on_tick() {
+    pit_ticks += 1
+    beep_check()
+    return 0
+}
+
+proc pit_uptime_sec() {
+    if pit_hz <= 0 {
+        return __udiv(pit_ticks, 100)
+    }
+    return __udiv(pit_ticks, pit_hz)
+}
+
+# === CMOS Real-Time Clock (RTC) =============================================
+
+proc cmos_read(reg) {
+    __outb(CMOS_ADDR, reg)
+    __io_wait()
+    return __inb(CMOS_DATA)
+}
+
+proc bcd_to_bin(v) {
+    return (v & 0x0F) + __lsr(v, 4) * 10
+}
+
+proc rtc_read() {
+    alloc sec  := 0
+    alloc min  := 0
+    alloc hour := 0
+    alloc day  := 0
+    alloc mon  := 0
+    alloc yr   := 0
+    alloc regb := 0
+
+    # Wait for UIP clear and read until two consecutive samples match (bounded).
+    alloc tries := 0
+    loop tries < 8 {
+        alloc spins := 100_000
+        loop spins > 0 {
+            if (cmos_read(0x0A) & 0x80) == 0 {
+                break
+            }
+            __pause()
+            spins -= 1
+        }
+        alloc s1 := cmos_read(0x00)
+        alloc m1 := cmos_read(0x02)
+        alloc h1 := cmos_read(0x04)
+        alloc d1 := cmos_read(0x07)
+        alloc o1 := cmos_read(0x08)
+        alloc y1 := cmos_read(0x09)
+        regb := cmos_read(0x0B)
+        if tries > 0 and s1 == sec and m1 == min and h1 == hour and d1 == day and o1 == mon and y1 == yr {
+            break
+        }
+        sec  := s1
+        min  := m1
+        hour := h1
+        day  := d1
+        mon  := o1
+        yr   := y1
+        tries += 1
+    }
+
+    alloc pm := hour & 0x80
+    alloc hv := hour & 0x7F
+    if (regb & 0x04) == 0 {
+        sec := bcd_to_bin(sec)
+        min := bcd_to_bin(min)
+        hv  := bcd_to_bin(hv)
+        day := bcd_to_bin(day)
+        mon := bcd_to_bin(mon)
+        yr  := bcd_to_bin(yr)
+    }
+    if (regb & 0x02) == 0 {
+        if pm != 0 {
+            if hv != 12 {
+                hv += 12
+            }
+        } else {
+            if hv == 12 {
+                hv := 0
+            }
+        }
+    }
+
+    rtc_year := 2000 + yr
+    rtc_mon  := mon
+    rtc_day  := day
+    rtc_hour := hv
+    rtc_min  := min
+    rtc_sec  := sec
+    return 0
+}
+
+proc rtc_unix_approx() {
+    rtc_read()
+    alloc y := rtc_year - 1970
+    if y < 0 {
+        y := 0
+    }
+    alloc m := rtc_mon - 1
+    if m < 0 {
+        m := 0
+    }
+    alloc d := rtc_day - 1
+    if d < 0 {
+        d := 0
+    }
+    alloc days := y * 365 + (y + 1) // 4 + m * 30 + d
+    return days * 86_400 + rtc_hour * 3600 + rtc_min * 60 + rtc_sec
+}
+
+# === PC Speaker (Timer-Tracked Non-Blocking) ================================
+
+proc beep_on(hz) {
+    if hz < 20 or hz > 20_000 {
+        return 0
+    }
+    alloc div := __udiv(PIT_BASE_HZ, hz)
+    __outb(PIT_CMD, 0xB6)
+    __outb(PIT_CH2, div & 0xFF)
+    __outb(PIT_CH2, __lsr(div, 8) & 0xFF)
+    alloc cur := __inb(SPKR_PORT)
+    if (cur & 3) != 3 {
+        __outb(SPKR_PORT, cur | 3)
+    }
+    beep_active := 1
+    beep_end_tick := 0
+    return 0
+}
+
+proc beep_off() {
+    alloc cur := __inb(SPKR_PORT) & 0xFC
+    __outb(SPKR_PORT, cur)
+    beep_active := 0
+    beep_end_tick := 0
+    return 0
+}
+
+proc beep_check() {
+    if beep_active != 0 and beep_end_tick != 0 {
+        if pit_ticks >= beep_end_tick {
+            beep_off()
+        }
+    }
+    return 0
+}
+
+proc beep_start(hz, ticks) {
+    if ticks <= 0 {
+        beep_off()
+        return 0
+    }
+    beep_on(hz)
+    beep_end_tick := pit_ticks + ticks
+    return 0
+}
+
+proc beep_ticks(hz, ticks) {
+    return beep_start(hz, ticks)
+}
+
+# === System Reboot & Shutdown ===============================================
+
+proc sys_reboot() {
+    __cli()
+    alloc spins := 100_000
+    loop spins > 0 {
+        if (__inb(PS2_CMD_PORT) & 0x02) == 0 {
+            break
+        }
+        __pause()
+        spins -= 1
+    }
+    __outb(PS2_CMD_PORT, 0xFE)
+    # Fallback: load a null IDT and trigger an interrupt to force triple-fault reset.
+    __memset(IDTR_ADDR, 0, 10)
+    __lidt(IDTR_ADDR)
+    __yield()
+    loop 1 {
+        __hlt()
+    }
+    return 0
+}
+
+proc sys_shutdown() {
+    __outw(0x4004, 0x3400)        # VirtualBox ACPI poweroff
+    __outw(0x604, 0x2000)         # QEMU ACPI poweroff
+    __outw(0xB004, 0x2000)        # Bochs / older QEMU poweroff
+    __cli()
+    loop 1 {
+        __hlt()
+    }
+    return 0
+}

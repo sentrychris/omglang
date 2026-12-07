@@ -1,0 +1,713 @@
+# tools/os/kernel/mem_sched.omg
+#
+# OMG-OS Physical Memory Manager (PMM), Coalescing Kernel Heap, and
+# Preemptive Hardware-Timer Multitasking Scheduler (raw-mode x86-64).
+
+# === Physical Memory Manager (PMM) Constants ================================
+
+alloc PAGE_SIZE           := 4096
+alloc PMM_MIN_ADDR        := 0x00400000    # 4 MiB (bitmap lives here)
+alloc PMM_BITMAP_ADDR     := 0x00400000    # 16,384 bytes = 131,072 pages (512 MiB)
+alloc PMM_BITMAP_BYTES    := 16384
+alloc PMM_FIRST_FREE_ADDR := 0x00410000    # First allocatable page (safely past bitmap)
+alloc PMM_FIRST_FREE_PAGE := 1040          # 0x00410000 >> 12
+alloc PMM_MAX_PAGES       := 131072        # 512 MiB / 4 KiB
+alloc PMM_CAP_ADDR        := 0x20000000    # 512 MiB physical cap
+
+# === Kernel Heap Constants ==================================================
+
+alloc HEAP_HDR_SIZE       := 32            # 24-byte header + 8-byte magic, 16-byte aligned
+alloc HEAP_OFF_SIZE       := 0
+alloc HEAP_OFF_FREE       := 8
+alloc HEAP_OFF_NEXT       := 16
+alloc HEAP_OFF_MAGIC      := 24
+alloc HEAP_MAGIC          := 0x48454150424C4B31   # "HEAPBLK1"
+
+# === Preemptive Scheduler Constants =========================================
+
+alloc TASK_MAX            := 16
+alloc TASK_STRIDE         := 96
+alloc TASK_STACK_SIZE     := 16384
+
+alloc TASK_FREE           := 0
+alloc TASK_READY          := 1
+alloc TASK_RUNNING        := 2
+alloc TASK_SLEEPING       := 3
+alloc TASK_DEAD           := 4
+
+alloc TASK_PID            := 0
+alloc TASK_STATE          := 8
+alloc TASK_RSP            := 16
+alloc TASK_STACK          := 24
+alloc TASK_TICKS          := 32
+alloc TASK_WAKE           := 40
+alloc TASK_NAME           := 48            # 24-byte NUL-terminated name (+48..+71)
+
+# === PMM Globals ============================================================
+
+alloc pmm_total_pages     := 0
+alloc pmm_used_pages      := 0
+alloc pmm_free_pages      := 0
+alloc pmm_max_page        := 0
+alloc pmm_hint            := 1040
+
+# === Kernel Heap Globals ====================================================
+
+alloc heap_base           := 0
+alloc heap_end            := 0
+alloc heap_head           := 0
+alloc heap_total_bytes    := 0
+alloc heap_used_bytes     := 0
+alloc heap_alloc_count    := 0
+
+# === Scheduler Globals ======================================================
+
+alloc sched_table         := 0
+alloc sched_enabled       := 0
+alloc sched_cur           := 0
+alloc sched_next_pid      := 1
+alloc sched_quantum       := 0
+alloc sched_switches      := 0
+alloc sched_force         := 0
+
+# === PMM Bitmap Helpers (1 = used/reserved, 0 = free) =======================
+
+proc pmm_bit_test(pg) {
+    alloc b := __peek8(PMM_BITMAP_ADDR + __lsr(pg, 3))
+    return (b & (1 << (pg & 7))) != 0
+}
+
+proc pmm_bit_set(pg) {
+    alloc off := PMM_BITMAP_ADDR + __lsr(pg, 3)
+    alloc b := __peek8(off) | (1 << (pg & 7))
+    __poke8(off, b)
+    return 0
+}
+
+proc pmm_bit_clear(pg) {
+    alloc off := PMM_BITMAP_ADDR + __lsr(pg, 3)
+    alloc mask := (1 << (pg & 7)) ^ 0xFF
+    alloc b := __peek8(off) & mask
+    __poke8(off, b)
+    return 0
+}
+
+# === PMM Initialization & Allocation ========================================
+
+proc pmm_init() {
+    # Mark every page reserved initially; free only verified E820 usable RAM.
+    __memset(PMM_BITMAP_ADDR, 0xFF, PMM_BITMAP_BYTES)
+    pmm_total_pages := 0
+    pmm_used_pages  := 0
+    pmm_free_pages  := 0
+    pmm_max_page    := 0
+
+    alloc count := bi_e820_count
+    if count > 128 {
+        count := 128
+    }
+
+    alloc i := 0
+    loop i < count {
+        alloc ent := E820_ADDR + i * E820_ENTRY_SIZE
+        alloc base := __peek64(ent + 0)
+        alloc rlen := __peek64(ent + 8)
+        alloc etype := __peek32(ent + 16)
+        i += 1
+        if etype != 1 or rlen == 0 {
+            continue
+        }
+        alloc rend := base + rlen
+        if __ult(rend, base) {
+            rend := PMM_CAP_ADDR
+        }
+        if __ult(base, PMM_CAP_ADDR) == 0 {
+            continue
+        }
+        if __ult(PMM_FIRST_FREE_ADDR, rend) == 0 {
+            continue
+        }
+        alloc lo := base
+        if __ult(lo, PMM_FIRST_FREE_ADDR) {
+            lo := PMM_FIRST_FREE_ADDR
+        }
+        alloc hi := rend
+        if __ult(PMM_CAP_ADDR, hi) {
+            hi := PMM_CAP_ADDR
+        }
+        alloc p_lo := __lsr(lo + 4095, 12)
+        alloc p_hi := __lsr(hi, 12)
+        alloc pg := p_lo
+        loop pg < p_hi {
+            if pmm_bit_test(pg) != 0 {
+                pmm_bit_clear(pg)
+                pmm_free_pages += 1
+                if pg + 1 > pmm_max_page {
+                    pmm_max_page := pg + 1
+                }
+            }
+            pg += 1
+        }
+    }
+
+    # Defensive guard: if framebuffer falls inside tracked RAM, mark it reserved.
+    if bi_fb_addr != 0 and __ult(bi_fb_addr, PMM_CAP_ADDR) {
+        alloc fb_sz := bi_fb_pitch * bi_fb_h
+        if fb_sz > 0 {
+            alloc fb_lo := __lsr(bi_fb_addr, 12)
+            alloc fb_hi := __lsr(bi_fb_addr + fb_sz + 4095, 12)
+            if fb_hi > PMM_MAX_PAGES {
+                fb_hi := PMM_MAX_PAGES
+            }
+            alloc fb_pg := fb_lo
+            loop fb_pg < fb_hi {
+                if pmm_bit_test(fb_pg) == 0 {
+                    pmm_bit_set(fb_pg)
+                    pmm_free_pages -= 1
+                }
+                fb_pg += 1
+            }
+        }
+    }
+
+    # Fallback when E820 is absent: assume 64 MiB physical RAM.
+    if pmm_free_pages == 0 {
+        alloc fall_pg := PMM_FIRST_FREE_PAGE
+        loop fall_pg < 16384 {
+            pmm_bit_clear(fall_pg)
+            pmm_free_pages += 1
+            fall_pg += 1
+        }
+        pmm_max_page := 16384
+    }
+
+    pmm_total_pages := pmm_free_pages + PMM_FIRST_FREE_PAGE
+    pmm_used_pages  := pmm_total_pages - pmm_free_pages
+    pmm_hint        := PMM_FIRST_FREE_PAGE
+    return 0
+}
+
+proc pmm_alloc_page() {
+    alloc flags := hal_irq_save()
+    alloc pg := pmm_hint
+    if pg < PMM_FIRST_FREE_PAGE or pg >= pmm_max_page {
+        pg := PMM_FIRST_FREE_PAGE
+    }
+    alloc found := 0
+    alloc i := pg
+    loop i < pmm_max_page {
+        if pmm_bit_test(i) == 0 {
+            found := i
+            break
+        }
+        i += 1
+    }
+    if found == 0 {
+        i := PMM_FIRST_FREE_PAGE
+        loop i < pg {
+            if pmm_bit_test(i) == 0 {
+                found := i
+                break
+            }
+            i += 1
+        }
+    }
+    if found == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    pmm_bit_set(found)
+    pmm_free_pages -= 1
+    pmm_used_pages += 1
+    pmm_hint := found + 1
+    hal_irq_restore(flags)
+
+    alloc addr := found << 12
+    __memset(addr, 0, PAGE_SIZE)
+    return addr
+}
+
+proc pmm_alloc_pages(n) {
+    if n <= 0 {
+        return 0
+    }
+    if n == 1 {
+        return pmm_alloc_page()
+    }
+    alloc flags := hal_irq_save()
+    alloc run := 0
+    alloc start := PMM_FIRST_FREE_PAGE
+    alloc pg := PMM_FIRST_FREE_PAGE
+    alloc found := 0
+    loop pg < pmm_max_page {
+        if pmm_bit_test(pg) == 0 {
+            if run == 0 {
+                start := pg
+            }
+            run += 1
+            if run == n {
+                found := start
+                break
+            }
+        } else {
+            run := 0
+        }
+        pg += 1
+    }
+    if found == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc k := 0
+    loop k < n {
+        pmm_bit_set(found + k)
+        k += 1
+    }
+    pmm_free_pages -= n
+    pmm_used_pages += n
+    hal_irq_restore(flags)
+
+    alloc addr := found << 12
+    __memset(addr, 0, n * PAGE_SIZE)
+    return addr
+}
+
+proc pmm_free_page(addr) {
+    alloc pg := __lsr(addr, 12)
+    if pg < PMM_FIRST_FREE_PAGE or pg >= pmm_max_page {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    if pmm_bit_test(pg) != 0 {
+        pmm_bit_clear(pg)
+        pmm_free_pages += 1
+        pmm_used_pages -= 1
+        if pg < pmm_hint {
+            pmm_hint := pg
+        }
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc pmm_free_range(addr, n) {
+    alloc i := 0
+    loop i < n {
+        pmm_free_page(addr + i * PAGE_SIZE)
+        i += 1
+    }
+    return 0
+}
+
+# === Coalescing Kernel Heap =================================================
+
+proc heap_init() {
+    # Claim roughly half of free RAM, clamped to [4 MiB, 16 MiB].
+    alloc pages := __lsr(pmm_free_pages, 1)
+    if pages > 4096 {
+        pages := 4096
+    }
+    if pages < 1024 and pmm_free_pages >= 1280 {
+        pages := 1024
+    }
+    if pages < 64 {
+        pages := 64
+    }
+
+    alloc base := pmm_alloc_pages(pages)
+    if base == 0 {
+        pages := 1024
+        base := pmm_alloc_pages(pages)
+    }
+    if base == 0 {
+        pages := 256
+        base := pmm_alloc_pages(pages)
+    }
+    if base == 0 {
+        return 0
+    }
+
+    alloc bytes_total := pages * PAGE_SIZE
+    heap_base        := base
+    heap_end         := base + bytes_total
+    heap_head        := base
+    heap_total_bytes := bytes_total - HEAP_HDR_SIZE
+    heap_used_bytes  := 0
+    heap_alloc_count := 0
+
+    __poke64(base + HEAP_OFF_SIZE, heap_total_bytes)
+    __poke64(base + HEAP_OFF_FREE, 1)
+    __poke64(base + HEAP_OFF_NEXT, 0)
+    __poke64(base + HEAP_OFF_MAGIC, HEAP_MAGIC)
+    return 1
+}
+
+proc kmalloc(n) {
+    if heap_head == 0 {
+        return 0
+    }
+    alloc req := n
+    if req <= 0 {
+        req := 16
+    }
+    alloc need := (req + 15) & (-16)
+
+    alloc flags := hal_irq_save()
+    alloc cur := heap_head
+    loop cur != 0 {
+        alloc is_free := __peek64(cur + HEAP_OFF_FREE)
+        alloc csz := __peek64(cur + HEAP_OFF_SIZE)
+        if is_free != 0 and csz >= need {
+            if csz >= need + HEAP_HDR_SIZE + 16 {
+                alloc rem := cur + HEAP_HDR_SIZE + need
+                alloc rem_sz := csz - need - HEAP_HDR_SIZE
+                alloc old_next := __peek64(cur + HEAP_OFF_NEXT)
+                __poke64(rem + HEAP_OFF_SIZE, rem_sz)
+                __poke64(rem + HEAP_OFF_FREE, 1)
+                __poke64(rem + HEAP_OFF_NEXT, old_next)
+                __poke64(rem + HEAP_OFF_MAGIC, HEAP_MAGIC)
+                __poke64(cur + HEAP_OFF_SIZE, need)
+                __poke64(cur + HEAP_OFF_NEXT, rem)
+                csz := need
+            }
+            __poke64(cur + HEAP_OFF_FREE, 0)
+            heap_used_bytes += csz
+            heap_alloc_count += 1
+            hal_irq_restore(flags)
+            return cur + HEAP_HDR_SIZE
+        }
+        cur := __peek64(cur + HEAP_OFF_NEXT)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc kcalloc(n) {
+    alloc p := kmalloc(n)
+    if p != 0 and n > 0 {
+        __memset(p, 0, n)
+    }
+    return p
+}
+
+proc kfree(p) {
+    if p == 0 or heap_head == 0 {
+        return 0
+    }
+    alloc blk := p - HEAP_HDR_SIZE
+    if __ult(blk, heap_base) or __ult(blk, heap_end) == 0 {
+        return 0
+    }
+
+    alloc flags := hal_irq_save()
+    if __peek64(blk + HEAP_OFF_MAGIC) != HEAP_MAGIC {
+        hal_irq_restore(flags)
+        return 0
+    }
+    if __peek64(blk + HEAP_OFF_FREE) != 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+
+    alloc sz := __peek64(blk + HEAP_OFF_SIZE)
+    __poke64(blk + HEAP_OFF_FREE, 1)
+    heap_used_bytes -= sz
+    heap_alloc_count -= 1
+
+    # Forward coalesce with subsequent free blocks.
+    loop 1 {
+        alloc nxt := __peek64(blk + HEAP_OFF_NEXT)
+        if nxt == 0 or __peek64(nxt + HEAP_OFF_FREE) == 0 {
+            break
+        }
+        alloc nsz := __peek64(nxt + HEAP_OFF_SIZE)
+        alloc nnxt := __peek64(nxt + HEAP_OFF_NEXT)
+        __poke64(blk + HEAP_OFF_SIZE, __peek64(blk + HEAP_OFF_SIZE) + HEAP_HDR_SIZE + nsz)
+        __poke64(blk + HEAP_OFF_NEXT, nnxt)
+    }
+
+    # Backward coalesce with immediate predecessor if free.
+    alloc prev := 0
+    alloc scan := heap_head
+    loop scan != 0 and scan != blk {
+        prev := scan
+        scan := __peek64(scan + HEAP_OFF_NEXT)
+    }
+    if scan == blk and prev != 0 and __peek64(prev + HEAP_OFF_FREE) != 0 {
+        alloc bsz := __peek64(blk + HEAP_OFF_SIZE)
+        alloc bnxt := __peek64(blk + HEAP_OFF_NEXT)
+        __poke64(prev + HEAP_OFF_SIZE, __peek64(prev + HEAP_OFF_SIZE) + HEAP_HDR_SIZE + bsz)
+        __poke64(prev + HEAP_OFF_NEXT, bnxt)
+    }
+
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === Preemptive Hardware-Timer Multitasking Scheduler =======================
+
+proc sched_slot_ptr(idx) {
+    return sched_table + idx * TASK_STRIDE
+}
+
+proc sched_task_count() {
+    if sched_table == 0 {
+        return 0
+    }
+    alloc cnt := 0
+    alloc i := 0
+    loop i < TASK_MAX {
+        alloc st := __peek64(sched_slot_ptr(i) + TASK_STATE)
+        if st != TASK_FREE and st != TASK_DEAD {
+            cnt += 1
+        }
+        i += 1
+    }
+    return cnt
+}
+
+proc sched_init() {
+    sched_table := kcalloc(TASK_MAX * TASK_STRIDE)
+    if sched_table == 0 {
+        sched_enabled := 0
+        return 0
+    }
+    alloc s0 := sched_slot_ptr(0)
+    __poke64(s0 + TASK_PID, 0)
+    __poke64(s0 + TASK_STATE, TASK_RUNNING)
+    __poke64(s0 + TASK_RSP, 0)
+    __poke64(s0 + TASK_STACK, 0)
+    __poke64(s0 + TASK_TICKS, 0)
+    __poke64(s0 + TASK_WAKE, 0)
+    cstr_copy_omg(s0 + TASK_NAME, "kernel/wm", 24)
+
+    sched_cur      := 0
+    sched_next_pid := 1
+    sched_quantum  := 0
+    sched_switches := 0
+    sched_force    := 0
+    sched_enabled  := 1
+    return 1
+}
+
+proc sched_reap() {
+    if sched_table == 0 {
+        return 0
+    }
+    alloc i := 1
+    loop i < TASK_MAX {
+        alloc flags := hal_irq_save()
+        alloc st_addr := 0
+        if i != sched_cur {
+            alloc s := sched_slot_ptr(i)
+            if __peek64(s + TASK_STATE) == TASK_DEAD {
+                st_addr := __peek64(s + TASK_STACK)
+                __memset(s, 0, TASK_STRIDE)
+            }
+        }
+        hal_irq_restore(flags)
+        if st_addr != 0 {
+            kfree(st_addr)
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc sched_task_exit() {
+    __cli()
+    if sched_enabled != 0 and sched_table != 0 {
+        alloc s := sched_slot_ptr(sched_cur)
+        __poke64(s + TASK_STATE, TASK_DEAD)
+    }
+    __sti()
+    loop 1 {
+        __yield()
+        __hlt()
+    }
+    return 0
+}
+
+proc sched_spawn_cstr(name_cstr, entry_fn) {
+    if sched_table == 0 or entry_fn == 0 {
+        return -1
+    }
+    sched_reap()
+
+    alloc stack := kmalloc(TASK_STACK_SIZE)
+    if stack == 0 {
+        return -1
+    }
+
+    # Place sched_task_exit at sp_top as the return guard; build 176-byte IFRAME below it.
+    alloc sp_top := stack + TASK_STACK_SIZE - 8
+    __poke64(sp_top, sched_task_exit)
+
+    alloc fr := sp_top - IFRAME_SIZE
+    __memset(fr, 0, IFRAME_SIZE)
+    __poke64(fr + IFRAME_RIP, entry_fn)
+    __poke64(fr + IFRAME_CS, 0x08)
+    __poke64(fr + IFRAME_RFLAGS, 0x202)
+    __poke64(fr + IFRAME_RSP, sp_top)
+    __poke64(fr + IFRAME_SS, 0x10)
+
+    alloc flags := hal_irq_save()
+    alloc idx := -1
+    alloc i := 1
+    loop i < TASK_MAX {
+        if __peek64(sched_slot_ptr(i) + TASK_STATE) == TASK_FREE {
+            idx := i
+            break
+        }
+        i += 1
+    }
+    if idx < 0 {
+        hal_irq_restore(flags)
+        kfree(stack)
+        return -1
+    }
+
+    alloc pid := sched_next_pid
+    sched_next_pid += 1
+    alloc s := sched_slot_ptr(idx)
+    __memset(s, 0, TASK_STRIDE)
+    __poke64(s + TASK_PID, pid)
+    __poke64(s + TASK_RSP, fr)
+    __poke64(s + TASK_STACK, stack)
+    __poke64(s + TASK_TICKS, 0)
+    __poke64(s + TASK_WAKE, 0)
+    cstr_copy(s + TASK_NAME, name_cstr, 24)
+    __poke64(s + TASK_STATE, TASK_READY)
+
+    hal_irq_restore(flags)
+    return pid
+}
+
+proc sched_spawn(name_omg_s, entry_fn) {
+    return sched_spawn_cstr(omg_cstr(name_omg_s), entry_fn)
+}
+
+proc sched_on_tick(frame_ptr, force_switch) {
+    beep_check()
+    if sched_enabled == 0 or sched_table == 0 {
+        return frame_ptr
+    }
+
+    alloc cur_slot := sched_slot_ptr(sched_cur)
+    __poke64(cur_slot + TASK_TICKS, __peek64(cur_slot + TASK_TICKS) + 1)
+    sched_quantum += 1
+
+    # Wake any sleeping tasks whose timer has expired.
+    alloc i := 0
+    loop i < TASK_MAX {
+        alloc s := sched_slot_ptr(i)
+        if __peek64(s + TASK_STATE) == TASK_SLEEPING {
+            if pit_ticks >= __peek64(s + TASK_WAKE) {
+                __poke64(s + TASK_STATE, TASK_READY)
+            }
+        }
+        i += 1
+    }
+
+    alloc forced := 0
+    if force_switch != 0 or sched_force != 0 {
+        forced := 1
+    }
+    sched_force := 0
+
+    alloc cur_state := __peek64(cur_slot + TASK_STATE)
+    if forced == 0 and cur_state == TASK_RUNNING and sched_quantum < 2 {
+        return frame_ptr
+    }
+
+    __poke64(cur_slot + TASK_RSP, frame_ptr)
+    if cur_state == TASK_RUNNING {
+        __poke64(cur_slot + TASK_STATE, TASK_READY)
+    }
+
+    # Round-robin scan for the next TASK_READY slot.
+    alloc step := 1
+    loop step <= TASK_MAX {
+        alloc cand := (sched_cur + step) & (TASK_MAX - 1)
+        alloc cs := sched_slot_ptr(cand)
+        if __peek64(cs + TASK_STATE) == TASK_READY {
+            __poke64(cs + TASK_STATE, TASK_RUNNING)
+            sched_quantum := 0
+            if cand != sched_cur {
+                sched_cur := cand
+                sched_switches += 1
+                return __peek64(cs + TASK_RSP)
+            }
+            return frame_ptr
+        }
+        step += 1
+    }
+
+    # No runnable task found (e.g. all tasks sleeping): stay on current frame.
+    return frame_ptr
+}
+
+proc sched_sleep(ticks) {
+    if ticks <= 0 {
+        return 0
+    }
+    alloc target := pit_ticks + ticks
+    if sched_enabled == 0 or sched_table == 0 {
+        loop pit_ticks < target {
+            __sti()
+            __hlt()
+        }
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc s := sched_slot_ptr(sched_cur)
+    __poke64(s + TASK_WAKE, target)
+    __poke64(s + TASK_STATE, TASK_SLEEPING)
+    hal_irq_restore(flags)
+    __yield()
+
+    loop pit_ticks < target {
+        __sti()
+        __hlt()
+    }
+    flags := hal_irq_save()
+    s := sched_slot_ptr(sched_cur)
+    if __peek64(s + TASK_STATE) == TASK_SLEEPING {
+        __poke64(s + TASK_STATE, TASK_RUNNING)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc sched_yield() {
+    if sched_enabled == 0 or sched_table == 0 {
+        return 0
+    }
+    sched_force := 1
+    __yield()
+    return 0
+}
+
+proc sched_kill(pid) {
+    if pid <= 0 or sched_table == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc i := 1
+    loop i < TASK_MAX {
+        alloc s := sched_slot_ptr(i)
+        alloc st := __peek64(s + TASK_STATE)
+        if st != TASK_FREE and st != TASK_DEAD and __peek64(s + TASK_PID) == pid {
+            __poke64(s + TASK_STATE, TASK_DEAD)
+            alloc is_self := i == sched_cur
+            hal_irq_restore(flags)
+            if is_self {
+                __yield()
+            }
+            return 1
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return 0
+}

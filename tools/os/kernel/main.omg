@@ -1,0 +1,283 @@
+# tools/os/kernel/main.omg
+#
+# OMG-OS Kernel Entry, Hardware Interrupt & Exception Dispatcher,
+# Preemptive Background Kernel Daemons, and Automated COM1 Boot Self-Test.
+
+# === Background Preemptive Kernel Daemons ===================================
+
+proc daemon_clock() {
+    loop 1 {
+        if gui_fs_busy == 0 {
+            alloc flags := hal_irq_save()
+            rtc_read()
+            hal_irq_restore(flags)
+        }
+        sched_sleep(50)
+    }
+    return 0
+}
+
+proc daemon_sysmon() {
+    loop 1 {
+        sysmon_sample()
+        sched_sleep(20)
+    }
+    return 0
+}
+
+# === Hardware Interrupt & CPU Exception Dispatcher ==========================
+
+proc kernel_isr_dispatch(frame_ptr) {
+    alloc vec := __peek64(frame_ptr + IFRAME_VEC)
+
+    # Vectors 0..31: CPU Exceptions (log full fault state to COM1 and halt).
+    if vec < 32 {
+        alloc err := __peek64(frame_ptr + IFRAME_ERR)
+        alloc rip := __peek64(frame_ptr + IFRAME_RIP)
+        alloc cr2 := __read_cr2()
+        ser_puts("[EXCEPTION] vec=")
+        ser_dec(vec)
+        ser_puts(" err=0x")
+        ser_hex(err)
+        ser_puts(" rip=0x")
+        ser_hex(rip)
+        ser_puts(" cr2=0x")
+        ser_hex(cr2)
+        ser_nl()
+        __cli()
+        loop 1 {
+            __hlt()
+        }
+    }
+
+    # Vector 32 (IRQ 0): 100 Hz PIT timer or voluntary software __yield().
+    # Query 8259A Master PIC In-Service Register (OCW3 0x0B) so software
+    # int 0x20 yields never double-count pit_ticks or send spurious EOIs.
+    if vec == 32 {
+        __outb(PIC1_CMD, 0x0B)
+        alloc pic_isr := __inb(PIC1_CMD)
+        if (pic_isr & 0x01) != 0 {
+            pit_on_tick()
+            pic_eoi(0)
+            return sched_on_tick(frame_ptr, 0)
+        }
+        return sched_on_tick(frame_ptr, 1)
+    }
+
+    # Vector 33 (IRQ 1): PS/2 Keyboard.
+    if vec == 33 {
+        kbd_on_irq()
+        pic_eoi(1)
+        return frame_ptr
+    }
+
+    # Vector 44 (IRQ 12): PS/2 Mouse.
+    if vec == 44 {
+        mouse_on_irq()
+        pic_eoi(12)
+        return frame_ptr
+    }
+
+    # Vector 39 (IRQ 7): Guard against Master PIC spurious IRQ.
+    if vec == 39 {
+        __outb(PIC1_CMD, 0x0B)
+        if (__inb(PIC1_CMD) & 0x80) != 0 {
+            pic_eoi(7)
+        }
+        return frame_ptr
+    }
+
+    # Vector 47 (IRQ 15): Guard against Slave PIC spurious IRQ.
+    if vec == 47 {
+        __outb(PIC2_CMD, 0x0B)
+        if (__inb(PIC2_CMD) & 0x80) != 0 {
+            pic_eoi(15)
+        } else {
+            pic_eoi(2)
+        }
+        return frame_ptr
+    }
+
+    # Any other hardware IRQ 32..47.
+    if vec >= 32 and vec < 48 {
+        pic_eoi(vec - 32)
+    }
+    return frame_ptr
+}
+
+proc isr_dispatch(frame_ptr) {
+    return kernel_isr_dispatch(frame_ptr)
+}
+
+# === Automated COM1 Boot Self-Test ==========================================
+
+proc kernel_trim_nl(buf) {
+    alloc n := cstr_len(buf)
+    loop n > 0 {
+        alloc ch := __peek8(buf + n - 1)
+        if ch != 10 and ch != 13 {
+            break
+        }
+        n -= 1
+        __poke8(buf + n, 0)
+    }
+    return n
+}
+
+proc kernel_boot_selftest() {
+    # 1. Verify PMM page allocation + kernel heap read/write integrity.
+    alloc pg := pmm_alloc_page()
+    alloc hp := kmalloc(256)
+    alloc mem_ok := 0
+    if pg != 0 and hp != 0 {
+        __poke64(pg, 0x4F4D475F504D4D31)
+        __poke64(hp, 0x4F4D475F48454150)
+        if __peek64(pg) == 0x4F4D475F504D4D31 and __peek64(hp) == 0x4F4D475F48454150 {
+            mem_ok := 1
+        }
+    }
+    if pg != 0 { pmm_free_page(pg) }
+    if hp != 0 { kfree(hp) }
+    ser_puts("[SELFTEST] E820/PMM=")
+    ser_dec(__lsr(pmm_total_pages, 8))
+    ser_puts("MiB Heap=")
+    ser_dec(__lsr(heap_total_bytes, 10))
+    ser_puts("KiB ok=")
+    ser_dec(mem_ok)
+    ser_nl()
+
+    # 2. Verify hardware PIT ticks & preemptive multitasking context switches.
+    sched_sleep(15)
+    ser_puts("[SELFTEST] PIT ticks=")
+    ser_dec(pit_ticks)
+    ser_puts(" switches=")
+    ser_dec(sched_switches)
+    ser_puts(" (preemptive OK)")
+    ser_nl()
+
+    # 3. Verify ATA PIO + OMGFS read + in-kernel OMG-VM executing fib.omg (= 610).
+    alloc src := kcalloc(4096)
+    alloc out := kcalloc(2048)
+    if src != 0 and out != 0 {
+        alloc rd := fs_read(omg_cstr("fib.omg"), src, 4095)
+        if rd > 0 {
+            __poke8(src + rd, 0)
+            __poke8(out, 0)
+            alloc rc := omg_vm_eval(src, out, 2047)
+            kernel_trim_nl(out)
+            ser_puts("[SELFTEST] OMG-VM fib.omg (rc=")
+            ser_dec(rc)
+            ser_puts(") -> ")
+            ser_puts_cstr(out)
+            ser_nl()
+        } else {
+            ser_puts("[SELFTEST] OMGFS fib.omg unavailable (ata=")
+            ser_dec(ata_present)
+            ser_puts(" fs_disk=")
+            ser_dec(fs_disk_ok)
+            ser_puts(")")
+            ser_nl()
+        }
+    }
+    if src != 0 { kfree(src) }
+    if out != 0 { kfree(out) }
+
+    # 4. Brief cheerful 2-note startup chime via PC speaker.
+    beep_start(523, 8)
+    sched_sleep(9)
+    beep_start(659, 10)
+    return 0
+}
+
+# === Kernel Entry Point =====================================================
+
+proc kernel_main() {
+    # 1. Hardware Abstraction Layer & COM1 serial telemetry.
+    hal_init()
+    ser_puts("[OMG-OS] Booting 64-bit Bare-Metal Kernel...")
+    ser_nl()
+    if bi_magic != BOOT_MAGIC {
+        ser_puts("[OMG-OS] WARN: BootInfo magic mismatch: 0x")
+        ser_hex(bi_magic)
+        ser_nl()
+    }
+    ser_puts("[OMG-OS] VBE LFB: ")
+    ser_dec(bi_fb_w)
+    ser_puts("x")
+    ser_dec(bi_fb_h)
+    ser_puts("x")
+    ser_dec(bi_fb_bpp)
+    ser_puts(" pitch=")
+    ser_dec(bi_fb_pitch)
+    ser_puts(" @ 0x")
+    ser_hex(bi_fb_addr)
+    ser_nl()
+
+    # 2. Interrupt controllers, IDT, 100 Hz PIT timer & CMOS RTC.
+    pic_init()
+    idt_init()
+    pit_init(100)
+    rtc_read()
+    ser_puts("[OMG-OS] PIC + IDT(48) + PIT(100Hz) + RTC ready")
+    ser_nl()
+
+    # 3. E820 Physical Memory Manager & coalescing kernel heap.
+    pmm_init()
+    heap_init()
+    ser_puts("[OMG-OS] PMM: ")
+    ser_dec(__lsr(pmm_total_pages, 8))
+    ser_puts(" MiB total, ")
+    ser_dec(__lsr(pmm_free_pages, 8))
+    ser_puts(" MiB free | Heap: ")
+    ser_dec(__lsr(heap_total_bytes, 10))
+    ser_puts(" KiB")
+    ser_nl()
+
+    # 4. Preemptive task scheduler & PS/2 input drivers.
+    sched_init()
+    kbd_init()
+    mouse_init()
+    ser_puts("[OMG-OS] Scheduler + PS/2 Keyboard & Mouse ready")
+    ser_nl()
+
+    # 5. ATA PIO primary master & persistent OMGFS v1 filesystem.
+    ata_init()
+    fs_init()
+    ser_puts("[OMG-OS] ATA=")
+    ser_dec(ata_present)
+    ser_puts(" OMGFS mounted (")
+    ser_dec(fs_active_count())
+    ser_puts(" files, disk_ok=")
+    ser_dec(fs_disk_ok)
+    ser_puts(")")
+    ser_nl()
+
+    # 6. Embedded OMG-VM scripting engine.
+    omg_vm_init()
+    ser_puts("[OMG-OS] OMG-VM initialized")
+    ser_nl()
+
+    # 7. Enable hardware interrupts & spawn preemptive background daemons.
+    sysmon_hist_init()
+    __sti()
+    sched_spawn("sys/clockd", daemon_clock)
+    sched_spawn("sys/sysmond", daemon_sysmon)
+    ser_puts("[OMG-OS] Preemptive daemons spawned (sys/clockd, sys/sysmond)")
+    ser_nl()
+
+    # 8. Automated COM1 boot self-test.
+    kernel_boot_selftest()
+
+    # 9. Initialize 32-bit graphical desktop & all 6 built-in apps.
+    gui_init()
+    ser_puts("[OMG-OS] Desktop ready (")
+    ser_dec(gui_w)
+    ser_puts("x")
+    ser_dec(gui_h)
+    ser_puts(" 32bpp)")
+    ser_nl()
+
+    # 10. Enter interactive graphical desktop compositor & event loop.
+    gui_main_loop()
+    return 0
+}

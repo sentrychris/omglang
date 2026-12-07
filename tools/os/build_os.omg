@@ -1,0 +1,1560 @@
+;;;omg
+
+# tools/os/build_os.omg
+#
+# Zero-dependency OMG-OS image builder:
+#   1. Compiles the 64-bit bare-metal OMG kernel via src/backends/native-x64.omg
+#      (`generate_bare` at physical address 0x00100000).
+#   2. Emits a 2-stage x86-64 BIOS bootloader from scratch (Stage 1 MBR @ 0x7C00,
+#      Stage 2 Real Mode -> VESA VBE LFB -> Unreal Mode kernel loader -> PM32 ->
+#      4 GiB identity paging -> 64-bit Long Mode @ 0x7E00).
+#   3. Formats a persistent 15 MiB OMGFS v1 filesystem at LBA 2048..32767 with
+#      starter OMG scripts and documentation.
+#   4. Writes both a raw 16 MiB disk image (<prefix>.img) and a Microsoft Fixed
+#      VHD image (<prefix>.vhd) ready for VirtualBox or QEMU.
+#
+# Usage:
+#   bin/omg tools/os/build_os.omg [out_prefix]
+#   bin/omg tools/os/build_os.omg --kernel <file.omg> [out_prefix]
+
+import "../../src/compiler.omg" as cc
+import "../../src/bytecode.omg" as bc
+import "../../src/backends/native-x64.omg" as nx
+
+# === Disk & Boot Layout Constants ==========================================
+
+alloc SECTOR_SIZE := 512
+alloc TOTAL_SECTORS := 32_768
+alloc DISK_BYTES := TOTAL_SECTORS * SECTOR_SIZE      # 16,777,216 (16 MiB)
+
+alloc STAGE1_LBA := 0
+alloc STAGE2_LBA := 1
+alloc STAGE2_SECTORS := 8                            # 4,096 B @ 0x7E00
+alloc KERNEL_LBA := 16
+alloc KERNEL_MAX_SECTORS := 2032                     # LBA 16..2047 = 1,016 KiB
+alloc KERNEL_LOAD_ADDR := 0x0010_0000
+
+alloc FS_LBA_START := 2048
+alloc FS_SECTORS := TOTAL_SECTORS - FS_LBA_START     # 30,720 (15 MiB)
+alloc FS_MAX_FILES := 120
+alloc FS_DATA_LBA_REL := 16
+alloc FS_SLOT_SECTORS := 128                         # 64 KiB per file slot
+alloc FS_SLOT_BYTES := FS_SLOT_SECTORS * SECTOR_SIZE
+
+alloc BOOT_INFO_ADDR := 0x6000
+alloc BOOT_MAGIC_LO := 0x474D_4F21                   # "!OMG"
+alloc BOOT_MAGIC_HI := 0x3436_534F                   # "OS64"
+
+alloc DEFAULT_KERNEL_PARTS := ["hal", "mem_sched", "drivers", "omg_vm", "gui", "main"]
+
+# === Byte & Path Helpers ===================================================
+
+proc path_dirname(path) {
+    alloc i := length(path) - 1
+    loop i >= 0 {
+        if path[i] == "/" or path[i] == "\\" {
+            return path[:i]
+        }
+        i -= 1
+    }
+    return "."
+}
+
+proc put_le16(buf, off, v) {
+    buf[off] := v & 0xFF
+    buf[off + 1] := (v >> 8) & 0xFF
+    return none
+}
+
+proc put_le32(buf, off, v) {
+    buf[off] := v & 0xFF
+    buf[off + 1] := (v >> 8) & 0xFF
+    buf[off + 2] := (v >> 16) & 0xFF
+    buf[off + 3] := (v >> 24) & 0xFF
+    return none
+}
+
+proc put_be16(buf, off, v) {
+    buf[off] := (v >> 8) & 0xFF
+    buf[off + 1] := v & 0xFF
+    return none
+}
+
+proc put_be32(buf, off, v) {
+    buf[off] := (v >> 24) & 0xFF
+    buf[off + 1] := (v >> 16) & 0xFF
+    buf[off + 2] := (v >> 8) & 0xFF
+    buf[off + 3] := v & 0xFF
+    return none
+}
+
+proc put_be64(buf, off, v) {
+    put_be32(buf, off, (v >> 32) & 0xFFFF_FFFF)
+    put_be32(buf, off + 4, v & 0xFFFF_FFFF)
+    return none
+}
+
+proc put_ascii(buf, off, s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    if n > 0 {
+        bytes_copy(bs, 0, buf, off, n)
+    }
+    return none
+}
+
+proc strip_omg_header(src) {
+    alloc bs := string_bytes(src)
+    alloc n := length(bs)
+    alloc i := 0
+    loop i < n and (bs[i] == 32 or bs[i] == 9 or bs[i] == 13 or bs[i] == 10) {
+        i += 1
+    }
+    if i + 6 <= n and bs[i] == 59 and bs[i + 1] == 59 and bs[i + 2] == 59 and bs[i + 3] == 111 and bs[i + 4] == 109 and bs[i + 5] == 103 {
+        i += 6
+        loop i < n and bs[i] != 10 {
+            i += 1
+        }
+        if i < n {
+            i += 1
+        }
+        return bytes_to_string(bs[i:])
+    }
+    return src
+}
+
+# === Tiny x86 / x86-64 Machine Code Assembler ==============================
+
+proc asm_new(origin) {
+    return {
+        origin: origin,
+        buf: to_bytes([]),
+        labels: {},
+        fixups: [],
+    }
+}
+
+proc em_u8(a, v) {
+    append(a.buf, v & 0xFF)
+    return none
+}
+
+proc em_u16(a, v) {
+    append(a.buf, v & 0xFF)
+    append(a.buf, (v >> 8) & 0xFF)
+    return none
+}
+
+proc em_u32(a, v) {
+    append(a.buf, v & 0xFF)
+    append(a.buf, (v >> 8) & 0xFF)
+    append(a.buf, (v >> 16) & 0xFF)
+    append(a.buf, (v >> 24) & 0xFF)
+    return none
+}
+
+proc em_bytes(a, xs) {
+    for b in xs {
+        append(a.buf, b & 0xFF)
+    }
+    return none
+}
+
+proc em_strz(a, s) {
+    alloc bs := string_bytes(s)
+    for b in bs {
+        append(a.buf, b)
+    }
+    append(a.buf, 0)
+    return none
+}
+
+proc em_align(a, align) {
+    loop (length(a.buf) % align) != 0 {
+        append(a.buf, 0)
+    }
+    return none
+}
+
+proc em_label(a, name) {
+    if has_key(a.labels, name) {
+        panic(f"asm: duplicate label '{name}'")
+    }
+    a.labels[name] := length(a.buf)
+    return none
+}
+
+proc em_rel8(a, target) {
+    append(a.fixups, [length(a.buf), "rel8", target, 0])
+    em_u8(a, 0)
+    return none
+}
+
+proc em_rel16(a, target) {
+    append(a.fixups, [length(a.buf), "rel16", target, 0])
+    em_u16(a, 0)
+    return none
+}
+
+proc em_rel32(a, target) {
+    append(a.fixups, [length(a.buf), "rel32", target, 0])
+    em_u32(a, 0)
+    return none
+}
+
+proc em_abs16(a, target, addend) {
+    append(a.fixups, [length(a.buf), "abs16", target, addend])
+    em_u16(a, 0)
+    return none
+}
+
+proc em_abs32(a, target, addend) {
+    append(a.fixups, [length(a.buf), "abs32", target, addend])
+    em_u32(a, 0)
+    return none
+}
+
+proc em_fixup(a) {
+    for fx in a.fixups {
+        alloc off := fx[0]
+        alloc kind := fx[1]
+        alloc target := fx[2]
+        alloc addend := fx[3]
+        if has_key(a.labels, target) == false {
+            panic(f"asm: undefined label '{target}'")
+        }
+        alloc toff := a.labels[target] + addend
+        if kind == "rel8" {
+            alloc d := toff - (off + 1)
+            if d < -128 or d > 127 {
+                panic(f"asm: rel8 out of range ({d}) to '{target}'")
+            }
+            a.buf[off] := d & 0xFF
+        } elif kind == "rel16" {
+            alloc d := toff - (off + 2)
+            if d < -32_768 or d > 32_767 {
+                panic(f"asm: rel16 out of range ({d}) to '{target}'")
+            }
+            put_le16(a.buf, off, d)
+        } elif kind == "rel32" {
+            alloc d := toff - (off + 4)
+            put_le32(a.buf, off, d)
+        } elif kind == "abs16" {
+            alloc addr := a.origin + toff
+            if addr < 0 or addr > 0xFFFF {
+                panic(f"asm: abs16 out of range ({addr}) for '{target}'")
+            }
+            put_le16(a.buf, off, addr)
+        } elif kind == "abs32" {
+            put_le32(a.buf, off, a.origin + toff)
+        } else {
+            panic(f"asm: unknown fixup kind '{kind}'")
+        }
+    }
+    return a.buf
+}
+
+# Small readable 16-bit Real Mode emission helpers
+proc em_out_imm16(a, port, val) {
+    em_u8(a, 0xBA)              # mov dx, port
+    em_u16(a, port)
+    em_bytes(a, [0xB0, val])    # mov al, val
+    em_u8(a, 0xEE)              # out dx, al
+    return none
+}
+
+proc em_print16(a, msg_lbl) {
+    em_u8(a, 0xBE)              # mov si, msg_lbl
+    em_abs16(a, msg_lbl, 0)
+    em_u8(a, 0xE8)              # call s2_puts16
+    em_rel16(a, "s2_puts16")
+    return none
+}
+
+# === Stage 1: MBR Boot Sector (LBA 0, 512 B @ 0x0000:0x7C00) ===============
+
+proc build_stage1() {
+    alloc a := asm_new(0x7C00)
+
+    # Canonicalize CS:IP = 0x0000:s1_start (handles BIOSes entering at 07C0:0000).
+    em_u8(a, 0xEA)
+    em_abs16(a, "s1_start", 0)
+    em_u16(a, 0x0000)
+
+    em_label(a, "s1_start")
+    em_bytes(a, [
+        0xFA,                   # cli
+        0x31, 0xC0,             # xor ax, ax
+        0x8E, 0xD8,             # mov ds, ax
+        0x8E, 0xC0,             # mov es, ax
+        0x8E, 0xD0,             # mov ss, ax
+        0xBC, 0x00, 0x7C,       # mov sp, 0x7C00
+        0xFC,                   # cld
+        0x88, 0x16, 0x00, 0x05, # mov [0x0500], dl  (save BIOS boot drive)
+        0xFB,                   # sti
+    ])
+
+    # Load Stage 2 (LBA 1, 8 sectors -> 0x0000:0x7E00) via INT 13h AH=42h (LBA).
+    em_bytes(a, [
+        0xB4, 0x42,             # mov ah, 0x42
+        0x8A, 0x16, 0x00, 0x05, # mov dl, [0x0500]
+        0xBE,                   # mov si, s1_dap
+    ])
+    em_abs16(a, "s1_dap", 0)
+    em_bytes(a, [0xCD, 0x13])   # int 0x13
+    em_u8(a, 0x73)              # jnc s1_loaded
+    em_rel8(a, "s1_loaded")
+
+    # Fallback: reset disk & load via CHS INT 13h AH=02h (cyl 0, head 0, sec 2).
+    em_bytes(a, [
+        0x31, 0xC0,             # xor ax, ax
+        0x8A, 0x16, 0x00, 0x05, # mov dl, [0x0500]
+        0xCD, 0x13,             # int 0x13
+        0xB8, STAGE2_SECTORS, 0x02,  # mov ax, 0x0208
+        0xB9, 0x02, 0x00,       # mov cx, 0x0002 (CH=0, CL=2)
+        0xB6, 0x00,             # mov dh, 0
+        0x8A, 0x16, 0x00, 0x05, # mov dl, [0x0500]
+        0xBB, 0x00, 0x7E,       # mov bx, 0x7E00
+        0xCD, 0x13,             # int 0x13
+        0x73,                   # jnc s1_loaded
+    ])
+    em_rel8(a, "s1_loaded")
+
+    # Fatal disk error: print 'E' via BIOS teletype and halt.
+    em_bytes(a, [
+        0x31, 0xDB,             # xor bx, bx
+        0xB8, 0x45, 0x0E,       # mov ax, 0x0E45 ('E')
+        0xCD, 0x10,             # int 0x10
+        0xFA, 0xF4, 0xEB, 0xFC, # cli; hlt; jmp -4
+    ])
+
+    em_label(a, "s1_loaded")
+    # Print "B1" via BIOS teletype, then far jump to Stage 2 at 0x0000:0x7E00.
+    em_bytes(a, [
+        0x31, 0xDB,             # xor bx, bx
+        0xB8, 0x42, 0x0E,       # mov ax, 0x0E42 ('B')
+        0xCD, 0x10,             # int 0x10
+        0xB8, 0x31, 0x0E,       # mov ax, 0x0E31 ('1')
+        0xCD, 0x10,             # int 0x10
+        0xEA, 0x00, 0x7E, 0x00, 0x00,  # jmp 0x0000:0x7E00
+    ])
+
+    # 16-byte INT 13h Disk Address Packet for Stage 2.
+    em_align(a, 4)
+    em_label(a, "s1_dap")
+    em_bytes(a, [0x10, 0x00])               # size=16, reserved=0
+    em_u16(a, STAGE2_SECTORS)               # sector count = 8
+    em_u16(a, 0x7E00)                       # offset = 0x7E00
+    em_u16(a, 0x0000)                       # segment = 0x0000
+    em_u32(a, STAGE2_LBA)                   # LBA low = 1
+    em_u32(a, 0)                            # LBA high = 0
+
+    alloc code := em_fixup(a)
+    if length(code) > 446 {
+        panic(f"stage1 overflow: {length(code)} bytes (max 446)")
+    }
+
+    alloc sector := bytes_repeat(0, SECTOR_SIZE)
+    bytes_copy(code, 0, sector, 0, length(code))
+
+    # MBR Partition Entry #1 at offset 446: active OMGFS partition LBA 2048..32767.
+    sector[446] := 0x80                     # active / bootable
+    sector[447] := 0x00                     # CHS start head (LBA 2048 @ 16H/63S)
+    sector[448] := 0x21                     # CHS start sector 33
+    sector[449] := 0x02                     # CHS start cyl 2
+    sector[450] := 0x83                     # partition type 0x83
+    sector[451] := 0x08                     # CHS end head (LBA 32767 @ 16H/63S)
+    sector[452] := 0x08                     # CHS end sector 8
+    sector[453] := 0x20                     # CHS end cyl 32
+    put_le32(sector, 454, FS_LBA_START)     # starting LBA = 2048
+    put_le32(sector, 458, FS_SECTORS)       # sector count = 30720
+
+    # Standard MBR boot signature.
+    sector[510] := 0x55
+    sector[511] := 0xAA
+    return sector
+}
+
+# === Stage 2: Real Mode -> VBE -> Unreal Kernel Load -> PM32 -> LM64 =======
+
+proc build_stage2(kernel_file_size, kernel_bss_size) {
+    alloc kernel_sectors := (kernel_file_size + SECTOR_SIZE - 1) // SECTOR_SIZE
+    if kernel_sectors < 1 {
+        kernel_sectors := 1
+    }
+    if kernel_sectors > KERNEL_MAX_SECTORS {
+        panic(f"kernel too large: {kernel_sectors} sectors (max {KERNEL_MAX_SECTORS})")
+    }
+
+    alloc a := asm_new(0x7E00)
+
+    # --- 16-bit Real Mode Entry --------------------------------------------
+    em_label(a, "s2_entry")
+    em_bytes(a, [
+        0xFA,                   # cli
+        0x31, 0xC0,             # xor ax, ax
+        0x8E, 0xD8,             # mov ds, ax
+        0x8E, 0xC0,             # mov es, ax
+        0x8E, 0xD0,             # mov ss, ax
+        0xBC, 0x00, 0x7C,       # mov sp, 0x7C00
+        0xFC,                   # cld
+        0xFB,                   # sti
+    ])
+
+    # Initialize COM1 (0x3F8) to 115200 baud, 8N1, FIFO enabled.
+    em_out_imm16(a, 0x03F9, 0x00)
+    em_out_imm16(a, 0x03FB, 0x80)
+    em_out_imm16(a, 0x03F8, 0x01)
+    em_out_imm16(a, 0x03F9, 0x00)
+    em_out_imm16(a, 0x03FB, 0x03)
+    em_out_imm16(a, 0x03FA, 0xC7)
+    em_out_imm16(a, 0x03FC, 0x0B)
+    em_print16(a, "msg_stage2")
+
+    # --- Enable A20 Gate (BIOS INT 15h + Fast A20 port 0x92) ---------------
+    em_bytes(a, [
+        0xB8, 0x01, 0x24,       # mov ax, 0x2401
+        0xCD, 0x15,             # int 0x15
+        0xE4, 0x92,             # in al, 0x92
+        0x0C, 0x02,             # or al, 0x02
+        0x24, 0xFE,             # and al, 0xFE (never trigger fast reset!)
+        0xE6, 0x92,             # out 0x92, al
+    ])
+
+    # --- E820 Memory Map (count @ 0x5000, entries @ 0x5004) ----------------
+    em_bytes(a, [
+        0x66, 0xC7, 0x06, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, # mov dword [0x5000], 0
+        0x66, 0x31, 0xDB,       # xor ebx, ebx
+        0xBF, 0x04, 0x50,       # mov di, 0x5004
+        0x31, 0xED,             # xor bp, bp
+    ])
+
+    em_label(a, "e820_loop")
+    em_bytes(a, [0x81, 0xFD, 0x80, 0x00])           # cmp bp, 128
+    em_u8(a, 0x73)                                  # jae e820_done
+    em_rel8(a, "e820_done")
+    em_bytes(a, [
+        0x66, 0xC7, 0x45, 0x14, 0x01, 0x00, 0x00, 0x00, # mov dword [di+20], 1
+        0x66, 0xB8, 0x20, 0xE8, 0x00, 0x00,         # mov eax, 0xE820
+        0x66, 0xBA, 0x50, 0x41, 0x4D, 0x53,         # mov edx, "SMAP"
+        0x66, 0xB9, 0x18, 0x00, 0x00, 0x00,         # mov ecx, 24
+        0xCD, 0x15,                                 # int 0x15
+        0x72,                                       # jc e820_done
+    ])
+    em_rel8(a, "e820_done")
+    em_bytes(a, [
+        0x66, 0x3D, 0x50, 0x41, 0x4D, 0x53,         # cmp eax, "SMAP"
+        0x75,                                       # jne e820_done
+    ])
+    em_rel8(a, "e820_done")
+    em_bytes(a, [
+        0x83, 0xC7, 0x18,       # add di, 24
+        0x45,                   # inc bp
+        0x66, 0x85, 0xDB,       # test ebx, ebx
+        0x75,                   # jnz e820_loop
+    ])
+    em_rel8(a, "e820_loop")
+
+    em_label(a, "e820_done")
+    em_bytes(a, [0x89, 0x2E, 0x00, 0x50])           # mov [0x5000], bp
+
+    # --- Zero BOOT_INFO (0x6000, 256 B) & Query VESA VBE (0x0600, 512 B) ---
+    em_bytes(a, [0x31, 0xC0, 0xBF])                     # xor ax, ax; mov di, BOOT_INFO_ADDR
+    em_u16(a, BOOT_INFO_ADDR)
+    em_bytes(a, [
+        0xB9, 0x80, 0x00,       # mov cx, 128
+        0xF3, 0xAB,             # rep stosw
+        0x31, 0xC0,             # xor ax, ax
+        0xBF, 0x00, 0x06,       # mov di, 0x0600
+        0xB9, 0x00, 0x01,       # mov cx, 256
+        0xF3, 0xAB,             # rep stosw
+        0x66, 0xC7, 0x06, 0x00, 0x06, 0x56, 0x42, 0x45, 0x32, # "VBE2" @ 0x0600
+        0xB8, 0x00, 0x4F,       # mov ax, 0x4F00
+        0xBF, 0x00, 0x06,       # mov di, 0x0600
+        0xCD, 0x10,             # int 0x10
+        0x3D, 0x4F, 0x00,       # cmp ax, 0x004F
+        0x0F, 0x85,             # jne vbe_fail
+    ])
+    em_rel16(a, "vbe_fail")
+
+    # Initialize best mode state & load far VideoModePtr into FS:SI.
+    em_bytes(a, [0xC7, 0x06])
+    em_abs16(a, "s2_best_mode", 0)
+    em_u16(a, 0)
+    em_bytes(a, [0xC6, 0x06])
+    em_abs16(a, "s2_best_rank", 0)
+    em_u8(a, 0)
+    em_bytes(a, [
+        0x8B, 0x36, 0x0E, 0x06, # mov si, [0x060E]
+        0xA1, 0x10, 0x06,       # mov ax, [0x0610]
+        0x8E, 0xE0,             # mov fs, ax
+    ])
+
+    em_label(a, "vbe_scan")
+    em_bytes(a, [
+        0x64, 0x8B, 0x0C,       # mov cx, fs:[si]
+        0x83, 0xF9, 0xFF,       # cmp cx, 0xFFFF
+        0x0F, 0x84,             # je vbe_scan_done
+    ])
+    em_rel16(a, "vbe_scan_done")
+    em_bytes(a, [
+        0x83, 0xC6, 0x02,       # add si, 2
+        0x0F, 0xA0,             # push fs
+        0x56,                   # push si
+        0x51,                   # push cx
+        0x31, 0xC0,             # xor ax, ax
+        0xBF, 0x00, 0x08,       # mov di, 0x0800
+        0xB9, 0x80, 0x00,       # mov cx, 128
+        0xF3, 0xAB,             # rep stosw
+        0x59,                   # pop cx
+        0x51,                   # push cx
+        0xB8, 0x01, 0x4F,       # mov ax, 0x4F01
+        0xBF, 0x00, 0x08,       # mov di, 0x0800
+        0xCD, 0x10,             # int 0x10
+        0x59,                   # pop cx
+        0x5E,                   # pop si
+        0x0F, 0xA1,             # pop fs
+        0x3D, 0x4F, 0x00,       # cmp ax, 0x004F
+        0x0F, 0x85,             # jne vbe_scan
+    ])
+    em_rel16(a, "vbe_scan")
+
+    # Require supported + graphics + LFB ((attr & 0x91) == 0x91), 32bpp, direct color, LFB != 0.
+    em_bytes(a, [
+        0xA1, 0x00, 0x08,       # mov ax, [0x0800]
+        0x25, 0x91, 0x00,       # and ax, 0x0091
+        0x3D, 0x91, 0x00,       # cmp ax, 0x0091
+        0x0F, 0x85,             # jne vbe_scan
+    ])
+    em_rel16(a, "vbe_scan")
+    em_bytes(a, [
+        0x80, 0x3E, 0x19, 0x08, 0x20,   # cmp byte [0x0819], 32
+        0x0F, 0x85,                     # jne vbe_scan
+    ])
+    em_rel16(a, "vbe_scan")
+    em_bytes(a, [
+        0x80, 0x3E, 0x1B, 0x08, 0x06,   # cmp byte [0x081B], 6 (direct color)
+        0x0F, 0x85,                     # jne vbe_scan
+    ])
+    em_rel16(a, "vbe_scan")
+    em_bytes(a, [
+        0x66, 0x83, 0x3E, 0x28, 0x08, 0x00, # cmp dword [0x0828], 0
+        0x0F, 0x84,                         # je vbe_scan
+    ])
+    em_rel16(a, "vbe_scan")
+
+    # Rank candidate resolution: 4=1024x768, 3=800x600, 2=640x480, 1=other>=640x480.
+    em_bytes(a, [
+        0xA1, 0x12, 0x08,       # mov ax, [0x0812] (width)
+        0x8B, 0x16, 0x14, 0x08, # mov dx, [0x0814] (height)
+        0x3D, 0x00, 0x04,       # cmp ax, 1024
+        0x75,                   # jne vbe_chk_800
+    ])
+    em_rel8(a, "vbe_chk_800")
+    em_bytes(a, [
+        0x81, 0xFA, 0x00, 0x03, # cmp dx, 768
+        0x75,                   # jne vbe_chk_800
+    ])
+    em_rel8(a, "vbe_chk_800")
+    em_bytes(a, [0xB3, 0x04, 0xEB])     # mov bl, 4; jmp vbe_cmp_rank
+    em_rel8(a, "vbe_cmp_rank")
+
+    em_label(a, "vbe_chk_800")
+    em_bytes(a, [
+        0x3D, 0x20, 0x03,       # cmp ax, 800
+        0x75,                   # jne vbe_chk_640
+    ])
+    em_rel8(a, "vbe_chk_640")
+    em_bytes(a, [
+        0x81, 0xFA, 0x58, 0x02, # cmp dx, 600
+        0x75,                   # jne vbe_chk_640
+    ])
+    em_rel8(a, "vbe_chk_640")
+    em_bytes(a, [0xB3, 0x03, 0xEB])     # mov bl, 3; jmp vbe_cmp_rank
+    em_rel8(a, "vbe_cmp_rank")
+
+    em_label(a, "vbe_chk_640")
+    em_bytes(a, [
+        0x3D, 0x80, 0x02,       # cmp ax, 640
+        0x75,                   # jne vbe_chk_any
+    ])
+    em_rel8(a, "vbe_chk_any")
+    em_bytes(a, [
+        0x81, 0xFA, 0xE0, 0x01, # cmp dx, 480
+        0x75,                   # jne vbe_chk_any
+    ])
+    em_rel8(a, "vbe_chk_any")
+    em_bytes(a, [0xB3, 0x02, 0xEB])     # mov bl, 2; jmp vbe_cmp_rank
+    em_rel8(a, "vbe_cmp_rank")
+
+    em_label(a, "vbe_chk_any")
+    em_bytes(a, [0x3D, 0x80, 0x02, 0x0F, 0x82])     # cmp ax, 640; jb vbe_scan
+    em_rel16(a, "vbe_scan")
+    em_bytes(a, [0x81, 0xFA, 0xE0, 0x01, 0x0F, 0x82]) # cmp dx, 480; jb vbe_scan
+    em_rel16(a, "vbe_scan")
+    em_bytes(a, [0xB3, 0x01])                       # mov bl, 1
+
+    em_label(a, "vbe_cmp_rank")
+    em_bytes(a, [0x3A, 0x1E])                       # cmp bl, [s2_best_rank]
+    em_abs16(a, "s2_best_rank", 0)
+    em_bytes(a, [0x0F, 0x86])                       # jbe vbe_scan
+    em_rel16(a, "vbe_scan")
+    em_bytes(a, [0x88, 0x1E])                       # mov [s2_best_rank], bl
+    em_abs16(a, "s2_best_rank", 0)
+    em_bytes(a, [0x89, 0x0E])                       # mov [s2_best_mode], cx
+    em_abs16(a, "s2_best_mode", 0)
+    em_bytes(a, [0x80, 0xFB, 0x04, 0x0F, 0x84])     # cmp bl, 4; je vbe_scan_done
+    em_rel16(a, "vbe_scan_done")
+    em_u8(a, 0xE9)                                  # jmp vbe_scan
+    em_rel16(a, "vbe_scan")
+
+    em_label(a, "vbe_scan_done")
+    em_bytes(a, [0x8B, 0x0E])                       # mov cx, [s2_best_mode]
+    em_abs16(a, "s2_best_mode", 0)
+    em_bytes(a, [0x85, 0xC9, 0x0F, 0x84])           # test cx, cx; jz vbe_fail
+    em_rel16(a, "vbe_fail")
+
+    # Re-fetch ModeInfoBlock for chosen mode into 0x0800.
+    em_bytes(a, [
+        0x31, 0xC0,             # xor ax, ax
+        0xBF, 0x00, 0x08,       # mov di, 0x0800
+        0xB9, 0x80, 0x00,       # mov cx, 128
+        0xF3, 0xAB,             # rep stosw
+        0x8B, 0x0E,             # mov cx, [s2_best_mode]
+    ])
+    em_abs16(a, "s2_best_mode", 0)
+    em_bytes(a, [
+        0xB8, 0x01, 0x4F,       # mov ax, 0x4F01
+        0xBF, 0x00, 0x08,       # mov di, 0x0800
+        0xCD, 0x10,             # int 0x10
+        0x3D, 0x4F, 0x00,       # cmp ax, 0x004F
+        0x0F, 0x85,             # jne vbe_fail
+    ])
+    em_rel16(a, "vbe_fail")
+
+    # --- Populate BOOT_INFO @ 0x6000 (upper bytes already zeroed) ----------
+    # +0x00: magic = "!OMGOS64" (0x3436534F474D4F21)
+    em_bytes(a, [0x66, 0xC7, 0x06, 0x00, 0x60])
+    em_u32(a, BOOT_MAGIC_LO)
+    em_bytes(a, [0x66, 0xC7, 0x06, 0x04, 0x60])
+    em_u32(a, BOOT_MAGIC_HI)
+    # +0x08: fb_addr, +0x10: width, +0x14: height, +0x18: pitch, +0x1C: bpp=32
+    em_bytes(a, [
+        0x66, 0xA1, 0x28, 0x08, 0x66, 0xA3, 0x08, 0x60, # fb_addr
+        0xA1, 0x12, 0x08, 0xA3, 0x10, 0x60,             # fb_width
+        0xA1, 0x14, 0x08, 0xA3, 0x14, 0x60,             # fb_height
+        0xA1, 0x10, 0x08, 0xA3, 0x18, 0x60,             # fb_pitch
+        0x66, 0xC7, 0x06, 0x1C, 0x60, 0x20, 0x00, 0x00, 0x00, # fb_bpp = 32
+        0x66, 0xA1, 0x00, 0x50, 0x66, 0xA3, 0x20, 0x60, # e820_count
+        0xA0, 0x00, 0x05, 0xA2, 0x24, 0x60,             # boot_drive
+    ])
+    # +0x28: kernel_file_size, +0x30: kernel_bss_size
+    em_bytes(a, [0x66, 0xC7, 0x06, 0x28, 0x60])
+    em_u32(a, kernel_file_size)
+    em_bytes(a, [0x66, 0xC7, 0x06, 0x30, 0x60])
+    em_u32(a, kernel_bss_size)
+    # +0x38: fs_lba_start, +0x40: fs_sectors
+    em_bytes(a, [0x66, 0xC7, 0x06, 0x38, 0x60])
+    em_u32(a, FS_LBA_START)
+    em_bytes(a, [0x66, 0xC7, 0x06, 0x40, 0x60])
+    em_u32(a, FS_SECTORS)
+    # +0x48..+0x4A: RGB field positions (ModeInfo +32, +34, +36)
+    em_bytes(a, [
+        0xA0, 0x20, 0x08, 0xA2, 0x48, 0x60,             # fb_red_pos
+        0xA0, 0x22, 0x08, 0xA2, 0x49, 0x60,             # fb_green_pos
+        0xA0, 0x24, 0x08, 0xA2, 0x4A, 0x60,             # fb_blue_pos
+    ])
+
+    # Log chosen VBE resolution & linear framebuffer address to COM1.
+    em_print16(a, "msg_vbe_pfx")
+    em_bytes(a, [0xA0])                         # mov al, [s2_best_rank]
+    em_abs16(a, "s2_best_rank", 0)
+    em_bytes(a, [0x3C, 0x04, 0x75])             # cmp al, 4; jne vbe_log_3
+    em_rel8(a, "vbe_log_3")
+    em_print16(a, "msg_res_1024")
+    em_u8(a, 0xEB)
+    em_rel8(a, "vbe_log_fb")
+    em_label(a, "vbe_log_3")
+    em_bytes(a, [0x3C, 0x03, 0x75])             # cmp al, 3; jne vbe_log_2
+    em_rel8(a, "vbe_log_2")
+    em_print16(a, "msg_res_800")
+    em_u8(a, 0xEB)
+    em_rel8(a, "vbe_log_fb")
+    em_label(a, "vbe_log_2")
+    em_bytes(a, [0x3C, 0x02, 0x75])             # cmp al, 2; jne vbe_log_1
+    em_rel8(a, "vbe_log_1")
+    em_print16(a, "msg_res_640")
+    em_u8(a, 0xEB)
+    em_rel8(a, "vbe_log_fb")
+    em_label(a, "vbe_log_1")
+    em_print16(a, "msg_res_other")
+    em_label(a, "vbe_log_fb")
+    em_bytes(a, [0x66, 0xA1, 0x08, 0x60])       # mov eax, [0x6008] (fb_addr)
+    em_u8(a, 0xE8)                              # call s2_puthex32_16
+    em_rel16(a, "s2_puthex32_16")
+    em_print16(a, "msg_crlf")
+
+    # Activate chosen VBE mode with Linear Framebuffer bit (0x4000).
+    em_bytes(a, [0xB8, 0x02, 0x4F, 0x8B, 0x1E]) # mov ax, 0x4F02; mov bx, [s2_best_mode]
+    em_abs16(a, "s2_best_mode", 0)
+    em_bytes(a, [
+        0x81, 0xCB, 0x00, 0x40,                 # or bx, 0x4000
+        0xCD, 0x10,                             # int 0x10
+        0x3D, 0x4F, 0x00,                       # cmp ax, 0x004F
+        0x0F, 0x85,                             # jne vbe_fail
+    ])
+    em_rel16(a, "vbe_fail")
+
+    # --- Load Kernel from LBA 16.. to 0x00100000 via Bounce + Unreal Mode --
+    em_label(a, "kload_loop")
+    em_bytes(a, [0x66, 0xA1])                   # mov eax, [s2_rem_secs]
+    em_abs16(a, "s2_rem_secs", 0)
+    em_bytes(a, [0x66, 0x85, 0xC0, 0x0F, 0x84]) # test eax, eax; jz kload_done
+    em_rel16(a, "kload_done")
+    em_bytes(a, [0x66, 0x83, 0xF8, 0x20, 0x76]) # cmp eax, 32; jbe kload_chunk_ok
+    em_rel8(a, "kload_chunk_ok")
+    em_bytes(a, [0x66, 0xB8, 0x20, 0x00, 0x00, 0x00]) # mov eax, 32
+
+    em_label(a, "kload_chunk_ok")
+    em_u8(a, 0xA3)                              # mov [s2_chunk_secs], ax
+    em_abs16(a, "s2_chunk_secs", 0)
+    em_u8(a, 0xA3)                              # mov [s2_dap + 2], ax
+    em_abs16(a, "s2_dap", 2)
+    em_bytes(a, [0x66, 0x8B, 0x16])             # mov edx, [s2_cur_lba]
+    em_abs16(a, "s2_cur_lba", 0)
+    em_bytes(a, [0x66, 0x89, 0x16])             # mov [s2_dap + 8], edx
+    em_abs16(a, "s2_dap", 8)
+
+    em_bytes(a, [
+        0xFB,                                   # sti
+        0xB4, 0x42,                             # mov ah, 0x42
+        0x8A, 0x16, 0x00, 0x05,                 # mov dl, [0x0500]
+        0xBE,                                   # mov si, s2_dap
+    ])
+    em_abs16(a, "s2_dap", 0)
+    em_bytes(a, [0xCD, 0x13, 0x0F, 0x82])       # int 0x13; jc disk_fail
+    em_rel16(a, "disk_fail")
+
+    # Enter Unreal Mode (CLI + 4 GiB cached DS & ES limits) and copy chunk above 1 MiB.
+    em_u8(a, 0xE8)                              # call s2_enter_unreal
+    em_rel16(a, "s2_enter_unreal")
+    em_bytes(a, [0x66, 0x0F, 0xB7, 0x0E])       # movzx ecx, word [s2_chunk_secs]
+    em_abs16(a, "s2_chunk_secs", 0)
+    em_bytes(a, [
+        0x66, 0xC1, 0xE1, 0x07,                 # shl ecx, 7 (sectors * 128 dwords)
+        0x66, 0xBE, 0x00, 0x00, 0x01, 0x00,     # mov esi, 0x00010000
+        0x66, 0x8B, 0x3E,                       # mov edi, [s2_dst_addr]
+    ])
+    em_abs16(a, "s2_dst_addr", 0)
+    em_bytes(a, [
+        0xFC,                                   # cld
+        0x67, 0x66, 0xF3, 0xA5,                 # a32 o32 rep movsd
+    ])
+
+    # Advance LBA, remaining sectors, and destination physical address.
+    em_bytes(a, [0x66, 0x0F, 0xB7, 0x06])       # movzx eax, word [s2_chunk_secs]
+    em_abs16(a, "s2_chunk_secs", 0)
+    em_bytes(a, [0x66, 0x01, 0x06])             # add [s2_cur_lba], eax
+    em_abs16(a, "s2_cur_lba", 0)
+    em_bytes(a, [0x66, 0x29, 0x06])             # sub [s2_rem_secs], eax
+    em_abs16(a, "s2_rem_secs", 0)
+    em_bytes(a, [0x66, 0xC1, 0xE0, 0x09])       # shl eax, 9 (sectors * 512)
+    em_bytes(a, [0x66, 0x01, 0x06])             # add [s2_dst_addr], eax
+    em_abs16(a, "s2_dst_addr", 0)
+    em_u8(a, 0xE9)                              # jmp kload_loop
+    em_rel16(a, "kload_loop")
+
+    em_label(a, "kload_done")
+    em_u8(a, 0xFB)                              # sti
+    em_print16(a, "msg_kloaded")
+
+    # --- Transition 16-bit Real Mode -> 32-bit Protected Mode --------------
+    em_bytes(a, [
+        0xFA,                                   # cli
+        0x66, 0x0F, 0x01, 0x16,                 # o32 lgdt [s2_gdtr32]
+    ])
+    em_abs16(a, "s2_gdtr32", 0)
+    em_bytes(a, [
+        0x0F, 0x20, 0xC0,                       # mov eax, cr0
+        0x0C, 0x01,                             # or al, 1
+        0x0F, 0x22, 0xC0,                       # mov cr0, eax
+        0x66, 0xEA,                             # jmp dword 0x08:pm32_entry
+    ])
+    em_abs32(a, "pm32_entry", 0)
+    em_u16(a, 0x0008)
+
+    # --- Real Mode Error Handlers ------------------------------------------
+    em_label(a, "vbe_fail")
+    em_print16(a, "msg_vbe_err")
+    em_bytes(a, [0xFA, 0xF4, 0xEB, 0xFC])
+
+    em_label(a, "disk_fail")
+    em_print16(a, "msg_disk_err")
+    em_bytes(a, [0xFA, 0xF4, 0xEB, 0xFC])
+
+    # --- 16-bit Real Mode Helper Subroutines -------------------------------
+    # s2_enter_unreal: sets DS=ES=0 with 4 GiB cached descriptor limits (IF=0).
+    em_label(a, "s2_enter_unreal")
+    em_bytes(a, [
+        0xFA,                                   # cli
+        0x66, 0x0F, 0x01, 0x16,                 # o32 lgdt [s2_gdtr32]
+    ])
+    em_abs16(a, "s2_gdtr32", 0)
+    em_bytes(a, [
+        0x0F, 0x20, 0xC0,                       # mov eax, cr0
+        0x0C, 0x01,                             # or al, 1
+        0x0F, 0x22, 0xC0,                       # mov cr0, eax
+        0xEB, 0x00,                             # jmp short $+2
+        0xBB, 0x10, 0x00,                       # mov bx, 0x0010
+        0x8E, 0xDB,                             # mov ds, bx
+        0x8E, 0xC3,                             # mov es, bx
+        0x24, 0xFE,                             # and al, 0xFE
+        0x0F, 0x22, 0xC0,                       # mov cr0, eax
+        0xEB, 0x00,                             # jmp short $+2
+        0x31, 0xDB,                             # xor bx, bx
+        0x8E, 0xDB,                             # mov ds, bx
+        0x8E, 0xC3,                             # mov es, bx
+        0xC3,                                   # ret
+    ])
+
+    # s2_putc16: write byte in AL to COM1 (bounded wait on LSR bit 5).
+    em_label(a, "s2_putc16")
+    em_bytes(a, [
+        0x50,                                   # push ax
+        0x51,                                   # push cx
+        0x52,                                   # push dx
+        0x88, 0xC4,                             # mov ah, al
+        0xB9, 0xFF, 0xFF,                       # mov cx, 0xFFFF
+        0xBA, 0xFD, 0x03,                       # mov dx, 0x03FD
+    ])
+    em_label(a, "s2_putc16_wait")
+    em_bytes(a, [
+        0xEC,                                   # in al, dx
+        0xA8, 0x20,                             # test al, 0x20
+        0x75,                                   # jnz s2_putc16_tx
+    ])
+    em_rel8(a, "s2_putc16_tx")
+    em_bytes(a, [0x49, 0x75])                   # dec cx; jnz s2_putc16_wait
+    em_rel8(a, "s2_putc16_wait")
+    em_label(a, "s2_putc16_tx")
+    em_bytes(a, [
+        0xBA, 0xF8, 0x03,                       # mov dx, 0x03F8
+        0x88, 0xE0,                             # mov al, ah
+        0xEE,                                   # out dx, al
+        0x5A,                                   # pop dx
+        0x59,                                   # pop cx
+        0x58,                                   # pop ax
+        0xC3,                                   # ret
+    ])
+
+    # s2_puts16: write NUL-terminated ASCII string at DS:SI to COM1.
+    em_label(a, "s2_puts16")
+    em_bytes(a, [0xAC, 0x84, 0xC0, 0x74])       # lodsb; test al, al; jz done
+    em_rel8(a, "s2_puts16_done")
+    em_u8(a, 0xE8)                              # call s2_putc16
+    em_rel16(a, "s2_putc16")
+    em_u8(a, 0xEB)                              # jmp s2_puts16
+    em_rel8(a, "s2_puts16")
+    em_label(a, "s2_puts16_done")
+    em_u8(a, 0xC3)                              # ret
+
+    # s2_puthex32_16: print 32-bit EAX as 8 uppercase hex chars to COM1.
+    em_label(a, "s2_puthex32_16")
+    em_bytes(a, [
+        0x66, 0x50,                             # push eax
+        0x51,                                   # push cx
+        0xB9, 0x08, 0x00,                       # mov cx, 8
+    ])
+    em_label(a, "s2_hex_loop")
+    em_bytes(a, [
+        0x66, 0xC1, 0xC0, 0x04,                 # rol eax, 4
+        0x66, 0x50,                             # push eax
+        0x24, 0x0F,                             # and al, 0x0F
+        0x3C, 0x0A,                             # cmp al, 10
+        0x72,                                   # jb s2_hex_dig
+    ])
+    em_rel8(a, "s2_hex_dig")
+    em_bytes(a, [0x04, 0x07])                   # add al, 7
+    em_label(a, "s2_hex_dig")
+    em_bytes(a, [0x04, 0x30, 0xE8])             # add al, '0'; call s2_putc16
+    em_rel16(a, "s2_putc16")
+    em_bytes(a, [
+        0x66, 0x58,                             # pop eax
+        0x49,                                   # dec cx
+        0x75,                                   # jnz s2_hex_loop
+    ])
+    em_rel8(a, "s2_hex_loop")
+    em_bytes(a, [0x59, 0x66, 0x58, 0xC3])       # pop cx; pop eax; ret
+
+    # --- 32-bit Protected Mode: BSS Zero, 4 GiB Paging, Long Mode Setup ----
+    em_align(a, 16)
+    em_label(a, "pm32_entry")
+    em_bytes(a, [
+        0x66, 0xB8, 0x10, 0x00,                 # mov ax, 0x10
+        0x8E, 0xD8,                             # mov ds, ax
+        0x8E, 0xC0,                             # mov es, ax
+        0x8E, 0xE0,                             # mov fs, ax
+        0x8E, 0xE8,                             # mov gs, ax
+        0x8E, 0xD0,                             # mov ss, ax
+        0xBC, 0x00, 0xF0, 0x09, 0x00,           # mov esp, 0x0009F000
+        0xFC,                                   # cld
+    ])
+
+    # Zero Kernel BSS at 0x00100000 + kernel_file_size.
+    em_bytes(a, [0x31, 0xC0, 0xBF])             # xor eax, eax; mov edi, bss_addr
+    em_u32(a, KERNEL_LOAD_ADDR + kernel_file_size)
+    em_u8(a, 0xB9)                              # mov ecx, kernel_bss_size
+    em_u32(a, kernel_bss_size)
+    em_bytes(a, [0xF3, 0xAA])                   # rep stosb
+
+    # Zero 24 KiB Page Tables @ 0x20000..0x25FFF (6,144 dwords).
+    em_bytes(a, [
+        0x31, 0xC0,                             # xor eax, eax
+        0xBF, 0x00, 0x00, 0x02, 0x00,           # mov edi, 0x00020000
+        0xB9, 0x00, 0x18, 0x00, 0x00,           # mov ecx, 6144
+        0xF3, 0xAB,                             # rep stosd
+    ])
+
+    # PML4[0] = 0x21003; PDPT[0..3] = 0x22003, 0x23003, 0x24003, 0x25003.
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_0000)
+    em_u32(a, 0x0002_1003)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_1000)
+    em_u32(a, 0x0002_2003)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_1008)
+    em_u32(a, 0x0002_3003)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_1010)
+    em_u32(a, 0x0002_4003)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_1018)
+    em_u32(a, 0x0002_5003)
+
+    # 4 x PD @ 0x22000..0x25FFF: 2,048 x 2 MiB identity pages (0..4 GiB, flags 0x83).
+    em_bytes(a, [
+        0xBF, 0x00, 0x20, 0x02, 0x00,           # mov edi, 0x00022000
+        0xB8, 0x83, 0x00, 0x00, 0x00,           # mov eax, 0x00000083
+        0xB9, 0x00, 0x08, 0x00, 0x00,           # mov ecx, 2048
+    ])
+    em_label(a, "pm32_pd_loop")
+    em_bytes(a, [
+        0x89, 0x07,                             # mov [edi], eax
+        0x05, 0x00, 0x00, 0x20, 0x00,           # add eax, 0x00200000
+        0x83, 0xC7, 0x08,                       # add edi, 8
+        0x49,                                   # dec ecx
+        0x75,                                   # jnz pm32_pd_loop
+    ])
+    em_rel8(a, "pm32_pd_loop")
+
+    # Persistent 64-bit GDT @ 0x28000 and 10-byte GDTR @ 0x28030.
+    # 0x00: null (0x0000000000000000)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_8000)
+    em_u32(a, 0x0000_0000)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_8004)
+    em_u32(a, 0x0000_0000)
+    # 0x08: 64-bit code (0x00AF9A000000FFFF)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_8008)
+    em_u32(a, 0x0000_FFFF)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_800C)
+    em_u32(a, 0x00AF_9A00)
+    # 0x10: 64-bit data (0x00CF92000000FFFF)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_8010)
+    em_u32(a, 0x0000_FFFF)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_8014)
+    em_u32(a, 0x00CF_9200)
+    # 10-byte GDTR @ 0x28030: limit=23, base=0x0000000000028000
+    em_bytes(a, [0x66, 0xC7, 0x05])
+    em_u32(a, 0x0002_8030)
+    em_u16(a, 23)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_8032)
+    em_u32(a, 0x0002_8000)
+    em_bytes(a, [0xC7, 0x05])
+    em_u32(a, 0x0002_8036)
+    em_u32(a, 0x0000_0000)
+
+    # Enable PAE + SSE (CR4 |= 0x620), load CR3 = 0x20000, set EFER.LME = 1,
+    # enable Paging + MP and clear EM in CR0, load 64-bit GDT, far jump to LM64.
+    em_bytes(a, [
+        0x0F, 0x20, 0xE0,                       # mov eax, cr4
+        0x0D, 0x20, 0x06, 0x00, 0x00,           # or eax, 0x620 (PAE|OSFXSR|OSXMMEXCPT)
+        0x0F, 0x22, 0xE0,                       # mov cr4, eax
+        0xB8, 0x00, 0x00, 0x02, 0x00,           # mov eax, 0x00020000
+        0x0F, 0x22, 0xD8,                       # mov cr3, eax
+        0xB9, 0x80, 0x00, 0x00, 0xC0,           # mov ecx, 0xC0000080 (IA32_EFER)
+        0x0F, 0x32,                             # rdmsr
+        0x0D, 0x00, 0x01, 0x00, 0x00,           # or eax, 0x100 (LME)
+        0x0F, 0x30,                             # wrmsr
+        0x0F, 0x20, 0xC0,                       # mov eax, cr0
+        0x83, 0xE0, 0xFB,                       # and eax, ~0x4 (clear EM)
+        0x0D, 0x03, 0x00, 0x00, 0x80,           # or eax, 0x80000003 (PG|MP|PE)
+        0x0F, 0x22, 0xC0,                       # mov cr0, eax
+        0x0F, 0x01, 0x15,                       # lgdt [0x00028030]
+    ])
+    em_u32(a, 0x0002_8030)
+    em_u8(a, 0xEA)                              # jmp 0x08:lm64_entry
+    em_abs32(a, "lm64_entry", 0)
+    em_u16(a, 0x0008)
+
+    # --- 64-bit Long Mode Entry --------------------------------------------
+    em_align(a, 16)
+    em_label(a, "lm64_entry")
+    em_bytes(a, [
+        0x66, 0xB8, 0x10, 0x00,                 # mov ax, 0x10
+        0x8E, 0xD8,                             # mov ds, ax
+        0x8E, 0xC0,                             # mov es, ax
+        0x8E, 0xE0,                             # mov fs, ax
+        0x8E, 0xE8,                             # mov gs, ax
+        0x8E, 0xD0,                             # mov ss, ax
+        0xBC, 0x00, 0xF0, 0x09, 0x00,           # mov esp, 0x0009F000 (zero-ext to RSP)
+        0x31, 0xED,                             # xor ebp, ebp (RBP = 0)
+        0xFC,                                   # cld
+        0xBE,                                   # mov esi, msg_lm64 (zero-ext to RSI)
+    ])
+    em_abs32(a, "msg_lm64", 0)
+
+    em_label(a, "lm64_puts")
+    em_bytes(a, [
+        0xAC,                                   # lodsb
+        0x84, 0xC0,                             # test al, al
+        0x74,                                   # jz lm64_puts_done
+    ])
+    em_rel8(a, "lm64_puts_done")
+    em_bytes(a, [
+        0x88, 0xC3,                             # mov bl, al
+        0xB9, 0x00, 0x00, 0x01, 0x00,           # mov ecx, 0x10000
+        0x66, 0xBA, 0xFD, 0x03,                 # mov dx, 0x03FD
+    ])
+    em_label(a, "lm64_wait")
+    em_bytes(a, [
+        0xEC,                                   # in al, dx
+        0xA8, 0x20,                             # test al, 0x20
+        0x75,                                   # jnz lm64_tx
+    ])
+    em_rel8(a, "lm64_tx")
+    em_bytes(a, [
+        0xFF, 0xC9,                             # dec ecx (64-bit safe!)
+        0x75,                                   # jnz lm64_wait
+    ])
+    em_rel8(a, "lm64_wait")
+    em_label(a, "lm64_tx")
+    em_bytes(a, [
+        0x66, 0xBA, 0xF8, 0x03,                 # mov dx, 0x03F8
+        0x88, 0xD8,                             # mov al, bl
+        0xEE,                                   # out dx, al
+        0xEB,                                   # jmp lm64_puts
+    ])
+    em_rel8(a, "lm64_puts")
+
+    em_label(a, "lm64_puts_done")
+    em_u8(a, 0xB8)                              # mov eax, 0x00100000 (zero-ext to RAX)
+    em_u32(a, KERNEL_LOAD_ADDR)
+    em_bytes(a, [
+        0xFF, 0xD0,                             # call rax
+        0xFA, 0xF4, 0xEB, 0xFC,                 # cli; hlt; jmp -4
+    ])
+
+    # --- Stage 2 Data & GDT ------------------------------------------------
+    em_align(a, 8)
+    em_label(a, "s2_gdt32")
+    em_bytes(a, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) # 0x00: null
+    em_bytes(a, [0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xCF, 0x00]) # 0x08: 32-bit code
+    em_bytes(a, [0xFF, 0xFF, 0x00, 0x00, 0x00, 0x92, 0xCF, 0x00]) # 0x10: 32-bit data
+
+    em_label(a, "s2_gdtr32")
+    em_u16(a, 23)
+    em_abs32(a, "s2_gdt32", 0)
+
+    em_align(a, 4)
+    em_label(a, "s2_dap")
+    em_bytes(a, [0x10, 0x00])                   # size=16, res=0
+    em_u16(a, 0)                                # sector count (filled per chunk)
+    em_u16(a, 0x0000)                           # bounce offset = 0x0000
+    em_u16(a, 0x1000)                           # bounce segment = 0x1000 (0x00010000)
+    em_u32(a, KERNEL_LBA)                       # LBA low
+    em_u32(a, 0)                                # LBA high
+
+    em_label(a, "s2_cur_lba")
+    em_u32(a, KERNEL_LBA)
+    em_label(a, "s2_rem_secs")
+    em_u32(a, kernel_sectors)
+    em_label(a, "s2_dst_addr")
+    em_u32(a, KERNEL_LOAD_ADDR)
+    em_label(a, "s2_chunk_secs")
+    em_u16(a, 0)
+    em_label(a, "s2_best_mode")
+    em_u16(a, 0)
+    em_label(a, "s2_best_rank")
+    em_u8(a, 0)
+
+    em_label(a, "msg_stage2")
+    em_strz(a, "[BOOT] Stage 2\r\n")
+    em_label(a, "msg_vbe_pfx")
+    em_strz(a, "[BOOT] VBE ")
+    em_label(a, "msg_res_1024")
+    em_strz(a, "1024x768x32 FB=0x")
+    em_label(a, "msg_res_800")
+    em_strz(a, "800x600x32 FB=0x")
+    em_label(a, "msg_res_640")
+    em_strz(a, "640x480x32 FB=0x")
+    em_label(a, "msg_res_other")
+    em_strz(a, "LFBx32 FB=0x")
+    em_label(a, "msg_crlf")
+    em_strz(a, "\r\n")
+    em_label(a, "msg_kloaded")
+    em_strz(a, "[BOOT] Kernel loaded -> entering PM32\r\n")
+    em_label(a, "msg_lm64")
+    em_strz(a, "[BOOT] Long Mode 64-bit OK -> jumping to 0x100000\r\n")
+    em_label(a, "msg_vbe_err")
+    em_strz(a, "[BOOT] FATAL: no 32-bit VBE LFB mode found\r\n")
+    em_label(a, "msg_disk_err")
+    em_strz(a, "[BOOT] FATAL: INT 13h disk read error\r\n")
+
+    alloc code := em_fixup(a)
+    alloc max_bytes := STAGE2_SECTORS * SECTOR_SIZE
+    if length(code) > max_bytes {
+        panic(f"stage2 overflow: {length(code)} bytes (max {max_bytes})")
+    }
+
+    alloc out := bytes_repeat(0, max_bytes)
+    bytes_copy(code, 0, out, 0, length(code))
+    return {
+        bytes: out,
+        used: length(code),
+        pm32_off: a.labels["pm32_entry"],
+        lm64_off: a.labels["lm64_entry"],
+    }
+}
+
+# === Persistent OMGFS v1 Formatter =========================================
+
+proc starter_files() {
+    alloc readme := list_join([
+        "============================================",
+        "  Welcome to OMG-OS (64-bit Bare-Metal OS)",
+        "============================================",
+        "",
+        "Written 100% in OMG with zero external C/ASM dependencies.",
+        "",
+        "Useful terminal commands:",
+        "  help              Show built-in shell commands",
+        "  ls                List files on persistent OMGFS disk",
+        "  cat <file>        Display a file",
+        "  run <file.omg>    Execute an OMG script on the kernel VM",
+        "  write <f> <txt>   Write a file to persistent ATA storage",
+        "  rm <file>         Remove a file",
+        "  mem / ps / info   Inspect memory, tasks, and hardware",
+        "  clear             Clear terminal output",
+        "  reboot / halt     Restart or power off the machine",
+        "",
+        "Try running the included scripts:",
+        "  run hello.omg",
+        "  run fib.omg",
+        "  run primes.omg",
+        "  run melody.omg",
+        "",
+    ], "\n")
+
+    alloc hello_omg := list_join([
+        ";;;omg",
+        "emit \"Hello from OMG-OS!\"",
+        "alloc t := ticks()",
+        "alloc m := mem_free()",
+        "emit \"Uptime ticks: \" + t",
+        "emit \"Free memory:  \" + m + \" bytes\"",
+        "",
+    ], "\n")
+
+    alloc fib_omg := list_join([
+        ";;;omg",
+        "proc fib(n) {",
+        "    if n <= 1 {",
+        "        return n",
+        "    }",
+        "    return fib(n - 1) + fib(n - 2)",
+        "}",
+        "alloc ans := fib(15)",
+        "emit \"fib(15) = \" + ans",
+        "",
+    ], "\n")
+
+    alloc primes_omg := list_join([
+        ";;;omg",
+        "proc is_prime(n) {",
+        "    if n < 2 {",
+        "        return false",
+        "    }",
+        "    alloc d := 2",
+        "    loop d * d <= n {",
+        "        if n % d == 0 {",
+        "            return false",
+        "        }",
+        "        d := d + 1",
+        "    }",
+        "    return true",
+        "}",
+        "alloc count := 0",
+        "alloc n := 2",
+        "loop n <= 100 {",
+        "    if is_prime(n) {",
+        "        emit n",
+        "        count := count + 1",
+        "    }",
+        "    n := n + 1",
+        "}",
+        "emit \"Total primes <= 100: \" + count",
+        "",
+    ], "\n")
+
+    alloc melody_omg := list_join([
+        ";;;omg",
+        "emit \"Playing OMG-OS retro chiptune...\"",
+        "beep(523, 120)",
+        "beep(659, 120)",
+        "beep(784, 120)",
+        "beep(1047, 220)",
+        "beep(784, 110)",
+        "beep(1047, 320)",
+        "emit \"Melody complete!\"",
+        "",
+    ], "\n")
+
+    alloc notes := list_join([
+        "# OMG-OS User Notes",
+        "",
+        "Edit this file in OMG-OS and reboot to verify",
+        "real ATA PIO disk persistence on OMGFS v1!",
+        "",
+    ], "\n")
+
+    return [
+        ["readme.txt", readme],
+        ["hello.omg", hello_omg],
+        ["fib.omg", fib_omg],
+        ["primes.omg", primes_omg],
+        ["melody.omg", melody_omg],
+        ["notes.txt", notes],
+    ]
+}
+
+proc format_omgfs(img, files) {
+    alloc sb_off := FS_LBA_START * SECTOR_SIZE
+
+    # Superblock @ LBA 2048
+    put_ascii(img, sb_off, "OMGFS01")
+    img[sb_off + 7] := 0
+    put_le32(img, sb_off + 8, 1)                # version = 1
+    put_le32(img, sb_off + 12, FS_MAX_FILES)    # max_files = 120
+    put_le32(img, sb_off + 16, FS_DATA_LBA_REL) # data_lba_rel = 16
+    put_le32(img, sb_off + 20, FS_SECTORS)      # total_sectors = 30720
+
+    # Directory table @ LBA 2049..2063 (120 x 64-byte entries)
+    alloc dir_base := (FS_LBA_START + 1) * SECTOR_SIZE
+    alloc default_mtime := 1_765_100_000
+
+    for idx, item in files {
+        if idx >= FS_MAX_FILES {
+            panic("omgfs: too many starter files")
+        }
+        alloc fname := item[0]
+        alloc content := string_bytes(item[1])
+        alloc name_bytes := string_bytes(fname)
+        if length(name_bytes) > 31 {
+            panic(f"omgfs: filename too long: {fname}")
+        }
+        if length(content) > FS_SLOT_BYTES {
+            panic(f"omgfs: file exceeds 64 KiB slot: {fname}")
+        }
+
+        alloc ent := dir_base + idx * 64
+        alloc slot_rel_lba := FS_DATA_LBA_REL + idx * FS_SLOT_SECTORS
+        bytes_copy(name_bytes, 0, img, ent, length(name_bytes))
+        img[ent + length(name_bytes)] := 0
+        put_le32(img, ent + 32, 1)                  # flags = 1 (active)
+        put_le32(img, ent + 36, slot_rel_lba)       # start_sector relative to FS_LBA_START
+        put_le32(img, ent + 40, length(content))    # size_bytes
+        put_le32(img, ent + 44, default_mtime)      # mtime_sec
+
+        alloc data_off := (FS_LBA_START + slot_rel_lba) * SECTOR_SIZE
+        if length(content) > 0 {
+            bytes_copy(content, 0, img, data_off, length(content))
+        }
+    }
+    return none
+}
+
+# === Microsoft Fixed VHD Footer (512 bytes, big-endian) ====================
+
+proc vhd_compute_chs(total_sectors) {
+    alloc secs := total_sectors
+    alloc max_chs := 65_535 * 16 * 255
+    if secs > max_chs {
+        secs := max_chs
+    }
+    alloc spt := 17
+    alloc heads := 4
+    alloc cyl_times_heads := 0
+    if secs >= 65_535 * 16 * 63 {
+        spt := 255
+        heads := 16
+        cyl_times_heads := secs // spt
+    } else {
+        spt := 17
+        cyl_times_heads := secs // spt
+        heads := (cyl_times_heads + 1023) // 1024
+        if heads < 4 {
+            heads := 4
+        }
+        if cyl_times_heads >= heads * 1024 or heads > 16 {
+            spt := 31
+            heads := 16
+            cyl_times_heads := secs // spt
+        }
+        if cyl_times_heads >= heads * 1024 {
+            spt := 63
+            heads := 16
+            cyl_times_heads := secs // spt
+        }
+    }
+    alloc cyls := cyl_times_heads // heads
+    return [cyls, heads, spt]
+}
+
+proc derive_vhd_uuid(seed_bytes) {
+    # Deterministic 16-byte UUID v4 derived from kernel bytes so identical builds
+    # stay reproducible while different kernels get distinct VirtualBox UUIDs.
+    # All multipliers are < 2^30 so u32 * mul stays strictly below 2^62 (no i64 overflow).
+    alloc h0 := 0x243F_6A88
+    alloc h1 := 0x85A3_08D3
+    alloc h2 := 0x1319_8A2E
+    alloc h3 := 0x0370_7344
+    alloc n := length(seed_bytes)
+    alloc i := 0
+    loop i < n {
+        alloc b := seed_bytes[i]
+        h0 := (((h0 ^ b) & 0xFFFF_FFFF) * 0x0100_0193) & 0xFFFF_FFFF
+        h1 := (((h1 + b + i) & 0xFFFF_FFFF) * 0x045D_9F3B) & 0xFFFF_FFFF
+        h2 := (((h2 ^ (b + 0x5A)) & 0xFFFF_FFFF) * 0x1B87_3593) & 0xFFFF_FFFF
+        h3 := (((h3 + (b << 3) + 1) & 0xFFFF_FFFF) * 0x27D4_EB2D) & 0xFFFF_FFFF
+        i += 1
+    }
+    alloc uuid := bytes_repeat(0, 16)
+    put_be32(uuid, 0, h0)
+    put_be32(uuid, 4, h1)
+    put_be32(uuid, 8, h2)
+    put_be32(uuid, 12, h3)
+    uuid[6] := (uuid[6] & 0x0F) | 0x40     # UUID version 4
+    uuid[8] := (uuid[8] & 0x3F) | 0x80     # RFC 4122 variant
+    return uuid
+}
+
+proc build_vhd_footer(disk_bytes, kernel_bytes) {
+    alloc f := bytes_repeat(0, SECTOR_SIZE)
+
+    put_ascii(f, 0, "conectix")            # +0..7: cookie
+    put_be32(f, 8, 0x0000_0002)            # +8..11: features (reserved bit 1 set)
+    put_be32(f, 12, 0x0001_0000)           # +12..15: format version 1.0
+    alloc k := 16
+    loop k < 24 {
+        f[k] := 0xFF                       # +16..23: data offset = 0xFFFFFFFFFFFFFFFF (fixed)
+        k += 1
+    }
+    put_be32(f, 24, 0x3000_0000)           # +24..27: timestamp (seconds since 2000-01-01)
+    put_ascii(f, 28, "omgo")               # +28..31: creator app
+    put_be32(f, 32, 0x0001_0000)           # +32..35: creator version
+    put_be32(f, 36, 0x5769_326B)           # +36..39: creator host OS ("Wi2k")
+    put_be64(f, 40, disk_bytes)            # +40..47: original size
+    put_be64(f, 48, disk_bytes)            # +48..55: current size
+
+    alloc chs := vhd_compute_chs(disk_bytes // SECTOR_SIZE)
+    put_be16(f, 56, chs[0])                # +56..57: cylinders
+    f[58] := chs[1] & 0xFF                 # +58: heads
+    f[59] := chs[2] & 0xFF                 # +59: sectors per track
+
+    put_be32(f, 60, 0x0000_0002)           # +60..63: disk type = Fixed (2)
+    put_be32(f, 64, 0)                     # +64..67: checksum placeholder
+
+    alloc uuid := derive_vhd_uuid(kernel_bytes)
+    bytes_copy(uuid, 0, f, 68, 16)         # +68..83: unique ID
+    f[84] := 0                             # +84: saved state = 0
+
+    # One's-complement checksum over all 512 bytes.
+    alloc sum := 0
+    for b in f {
+        sum += b
+    }
+    put_be32(f, 64, (~sum) & 0xFFFF_FFFF)
+    return f
+}
+
+# === Kernel Compilation ====================================================
+
+proc compile_kernel(sources, label_name, entry_override, isr_override) {
+    alloc parts := []
+    for path in sources {
+        if file_exists(path) == false {
+            exit_with_error(f"build_os: kernel source not found: {path}")
+        }
+        append(parts, strip_omg_header(read_file(path)))
+    }
+    alloc combined := list_join(parts, "\n")
+
+    cc.compile_reset()
+    alloc ast := cc.parse_program(label_name, cc.tokenize(combined, label_name))
+    alloc compiled := cc.compile_program_node(ast, label_name)
+    alloc omgb := cc.write_bytecode(compiled[0], compiled[1], compiled[2], compiled[3])
+    alloc parsed := bc.parse_bytecode(omgb)
+    alloc funcs := parsed[1]
+
+    alloc entry_name := entry_override
+    if entry_name == "" {
+        if has_key(funcs, "kernel_main") {
+            entry_name := "kernel_main"
+        } elif has_key(funcs, "kmain") {
+            entry_name := "kmain"
+        } elif has_key(funcs, "main") {
+            entry_name := "main"
+        } else {
+            exit_with_error("build_os: no kernel_main/kmain/main proc found (use --entry <name>)")
+        }
+    }
+
+    alloc isr_name := isr_override
+    if isr_name == "" and has_key(funcs, "isr_dispatch") {
+        isr_name := "isr_dispatch"
+    }
+
+    alloc k := nx.generate_bare(parsed, KERNEL_LOAD_ADDR, entry_name, isr_name)
+    k.entry_name := entry_name
+    k.isr_name := isr_name
+    return k
+}
+
+# === CLI Driver ============================================================
+
+proc usage_and_exit() {
+    emit "Usage: bin/omg tools/os/build_os.omg [options] [out_prefix]"
+    emit "  --kernel <file.omg>   Compile a single custom raw-mode kernel file"
+    emit "  --entry <proc>        Override kernel entry proc name (default: auto)"
+    emit "  --isr <proc>          Override ISR dispatch proc name (default: auto)"
+    emit "  out_prefix            Output prefix (default: omgos -> omgos.img, omgos.vhd)"
+    exit(0)
+}
+
+proc main() {
+    alloc custom_kernel := ""
+    alloc entry_override := ""
+    alloc isr_override := ""
+    alloc out_prefix := "omgos"
+    alloc got_prefix := false
+
+    alloc i := 1
+    alloc argc := length(args)
+    loop i < argc {
+        alloc a := args[i]
+        if a == "-h" or a == "--help" {
+            usage_and_exit()
+        } elif a == "--kernel" {
+            if i + 1 >= argc {
+                exit_with_error("build_os: --kernel requires a file path")
+            }
+            custom_kernel := args[i + 1]
+            i += 2
+        } elif a == "--entry" {
+            if i + 1 >= argc {
+                exit_with_error("build_os: --entry requires a proc name")
+            }
+            entry_override := args[i + 1]
+            i += 2
+        } elif a == "--isr" {
+            if i + 1 >= argc {
+                exit_with_error("build_os: --isr requires a proc name")
+            }
+            isr_override := args[i + 1]
+            i += 2
+        } elif a[:1] == "-" {
+            exit_with_error(f"build_os: unknown option '{a}'")
+        } else {
+            if got_prefix {
+                exit_with_error(f"build_os: unexpected argument '{a}'")
+            }
+            out_prefix := a
+            got_prefix := true
+            i += 1
+        }
+    }
+
+    alloc sources := []
+    alloc klabel := "<omgos kernel>"
+    if custom_kernel != "" {
+        append(sources, custom_kernel)
+        klabel := custom_kernel
+    } else {
+        alloc base_dir := "tools/os"
+        if module_file != "" {
+            base_dir := path_dirname(module_file)
+        }
+        for part in DEFAULT_KERNEL_PARTS {
+            append(sources, f"{base_dir}/kernel/{part}.omg")
+        }
+    }
+
+    alloc kernel := compile_kernel(sources, klabel, entry_override, isr_override)
+    alloc kbytes := kernel.bytes
+    alloc kfile_size := length(kbytes)
+    alloc kbss_size := kernel.bss_size
+    alloc ksectors := (kfile_size + SECTOR_SIZE - 1) // SECTOR_SIZE
+
+    if ksectors > KERNEL_MAX_SECTORS {
+        exit_with_error(f"build_os: kernel ({kfile_size} B) exceeds {KERNEL_MAX_SECTORS * SECTOR_SIZE} B budget")
+    }
+
+    alloc stage1 := build_stage1()
+    alloc stage2 := build_stage2(kfile_size, kbss_size)
+
+    alloc img := bytes_repeat(0, DISK_BYTES)
+    bytes_copy(stage1, 0, img, STAGE1_LBA * SECTOR_SIZE, SECTOR_SIZE)
+    bytes_copy(stage2.bytes, 0, img, STAGE2_LBA * SECTOR_SIZE, length(stage2.bytes))
+    if kfile_size > 0 {
+        bytes_copy(kbytes, 0, img, KERNEL_LBA * SECTOR_SIZE, kfile_size)
+    }
+
+    alloc files := starter_files()
+    format_omgfs(img, files)
+
+    alloc vhd_footer := build_vhd_footer(DISK_BYTES, kbytes)
+    alloc img_path := f"{out_prefix}.img"
+    alloc vhd_path := f"{out_prefix}.vhd"
+
+    alloc h_img := file_open(img_path, "wb")
+    file_write(h_img, img)
+    file_close(h_img)
+
+    alloc h_vhd := file_open(vhd_path, "wb")
+    file_write(h_vhd, img)
+    file_write(h_vhd, vhd_footer)
+    file_close(h_vhd)
+
+    alloc isr_desc := kernel.isr_name
+    if isr_desc == "" {
+        isr_desc := "(none)"
+    }
+
+    emit "OMG-OS Image Build Complete"
+    emit f"  Kernel entry: {kernel.entry_name} | ISR: {isr_desc} @ 0x{hex(KERNEL_LOAD_ADDR)}"
+    emit f"  Kernel sizes: code={kernel.code_size} B, data={kernel.data_size} B, image={kfile_size} B ({ksectors} sectors), bss={kbss_size} B"
+    emit f"  Bootloader:   stage1=512 B (MBR), stage2={stage2.used}/{STAGE2_SECTORS * SECTOR_SIZE} B (pm32=+0x{hex(stage2.pm32_off)}, lm64=+0x{hex(stage2.lm64_off)})"
+    emit f"  OMGFS v1:     LBA {FS_LBA_START}..{TOTAL_SECTORS - 1} ({FS_SECTORS} sectors, {length(files)} starter files)"
+    emit f"  Outputs:      {img_path} ({DISK_BYTES} B), {vhd_path} ({DISK_BYTES + SECTOR_SIZE} B)"
+    return none
+}
+
+main()
