@@ -13,7 +13,7 @@ OMG files conventionally start with:
 ```
 
 It's stripped by the lexer if present. The header isn't required — every
-way of running a file (`omg`, `--compile`, `--build`, `--disasm`)
+way of running a file (`omg`, `--compile`, `--check`, `--build`, `--disasm`)
 accepts a file without it — but it's the canonical way to mark
 a file as OMG source (so editors and tools can recognize it).
 
@@ -21,18 +21,23 @@ a file as OMG source (so editors and tools can recognize it).
 
 | Type    | Examples                            |
 | ------- | ----------------------------------- |
-| Int     | `42`, `-7`, `0b1010` (64-bit signed) |
-| Float   | `3.14`, `1.0e-3`                    |
-| String  | `"hello"`, `"line\n"`               |
+| Int     | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000` (64-bit signed) |
+| Float   | `3.14`, `1.0e-3`, `3.141_592`       |
+| String  | `"hello"`, `"line\n"`, `f"hi {name}"` |
 | Bool    | `true`, `false`                     |
-| None    | no literal; produced when a `proc` falls off the end without `return`. `emit` of None prints a blank line. |
+| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit` of `none` prints a blank line. |
 | List    | `[1, 2, 3]`, `[]`, `["a", 5, true]` |
 | Dict    | `{name: "Ada", age: 36}`            |
-| Closure | from `proc` definitions             |
+| Closure | from `proc` definitions or inline `proc(x) { ... }` expressions |
 
-There are no hexadecimal literals (`hex(n)` formats an int as hex, but
-`0xff` is not a number in source) and no `nan` / `inf` literals. List and dict elements, and call arguments, are separated by
-commas; leaving one out is a `SyntaxError`.
+Hex (`0x...`), octal (`0o...`), and binary (`0b...`) integer literals
+and internal `_` digit separators (`1_000_000`, `0xFF_00`, `3.141_592`)
+are all supported; there are no `nan` / `inf` literals. Signed 64-bit
+integer overflow on `+`, `-`, `*`, unary `-`, `abs`, `//`, and `pow`
+raises `ValueError` consistently across every back end (and
+`INT64_MIN % -1` is `0`). List and dict elements, call arguments, and
+`proc` parameter lists are separated by commas (trailing commas are
+allowed); leaving a comma out is a `SyntaxError`.
 
 Lists and dicts are heterogeneous. Equality is structural (`[1,2] == [1,2]`).
 
@@ -43,8 +48,14 @@ OMG distinguishes **declaration** (`alloc`) from **assignment** (`:=`).
 ```omg
 alloc x := 5     # introduces a new binding
 x := 6           # reassigns the existing binding
+x += 4           # compound assignment (now 10)
 y := 7           # ERROR: y is not declared
 ```
+
+Compound assignment (`+=`, `-=`, `*=`, `/=`, `//=`, `%=`, `&=`, `|=`,
+`^=`, `<<=`, `>>=`) works on variables, dict attributes (`d.count += 1`),
+and indexed slots (`xs[i] += 1`), evaluating the target object and index
+only once.
 
 This catches typos. Without `alloc`, a misspelled name like `cont` instead
 of `count` would either silently create a new binding or shadow the outer
@@ -73,29 +84,40 @@ emit [1, 2, 3]      # [1, 2, 3]
 ```omg
 if x > 0 {
     emit "positive"
-} elif x < 0 {
+} elif x < 0 {                     # `else if` also works; newlines before elif/else ok
     emit "negative"
 } else {
     emit "zero"
 }
 
 loop x < 100 {
-    x := x + 1
+    x += 1
     if x % 2 == 0 { continue }     # back to the test
     if x == 51 { break }
 }
 
-for item in [1, 2, 3] {            # lists, and the characters of a string
+for item in [1, 2, 3] {            # lists, byte lists, strings, or dict keys
     emit item
+}
+
+for i, item in ["a", "b"] {        # (index, item) on lists, byte lists, and strings
+    emit f"{i}: {item}"
+}
+
+for k, v in {a: 1, b: 2} {         # (key, value) on dicts, in insertion order
+    emit f"{k}={v}"
 }
 
 if not ready { emit "waiting" }
 ```
 
-There's no `while`: `loop` is the while. `for x in xs` evaluates `xs`
-once and is shorthand for a counted `loop` (for a dict, walk
-`dict_keys(d)`). `not` binds looser than a comparison and tighter than
-`and`, so `not a == b and c` is `(not (a == b)) and c`.
+There's no `while`: `loop` is the while. Both `elif` and `else if` work,
+and newlines are allowed before `elif`, `else`, and `except`. `for x in xs`
+evaluates `xs` once; on a dict `for k in d` iterates its keys in insertion
+order, `for k, v in d` yields `(key, value)` pairs, and `for i, v in xs`
+yields `(index, item)` on lists, byte lists, and strings. `not` binds
+looser than a comparison and tighter than `and`, so `not a == b and c`
+is `(not (a == b)) and c`.
 
 ## Functions
 
@@ -105,18 +127,19 @@ proc add(a, b) {
 }
 
 proc make_adder(n) {
-    proc add_n(x) {       # nested procs capture from enclosing scope
+    return proc(x) {      # inline anonymous proc (captures `n` by reference)
         return x + n
     }
-    return add_n
 }
 
 alloc add5 := make_adder(5)
 emit add5(7)              # 12
 ```
 
-Procs can be passed around as values, returned, called via the captured
-result, etc. Closures work as you'd expect.
+Procs can be named (`proc add(a, b) { ... }`) or written inline as
+anonymous closure expressions (`proc(x) { return x * 2 }`), passed
+around as values, returned, and called via the result. Named nested
+procs capture from their enclosing scope the same way.
 
 A nested proc can call itself, and keeps what it captured while it does:
 
@@ -148,8 +171,8 @@ Move the `alloc` (or the sibling `proc`) above the nested proc that uses
 it. Names declared at the top level of a file are globals and are exempt:
 they are looked up when the proc runs.
 
-Tail calls to top-level procs are optimized — recursion of any depth
-doesn't blow the stack:
+Tail calls to top-level procs (and to exported procs of static top-level
+imports) are optimized — recursion of any depth doesn't blow the stack:
 
 ```omg
 proc count_down(n) {
@@ -186,19 +209,32 @@ Running out is not a crash anywhere: it raises
 alloc s := "hello"
 emit length(s)             # 5
 emit s[0]                  # h
+emit s[:2]                 # he     (omitted start defaults to 0)
 emit s[1:4]                # ell
 emit s + " world"          # hello world
-emit chr(65)               # A
-emit ascii("A")            # 65
+emit f"greeting: {s}!"     # greeting: hello!
+emit str_find(s, "ll")     # 2
+emit chr(0x20AC)           # €
+emit ascii("€")            # 8364
 ```
 
-Strings are UTF-8. Indexing and slicing operate on **code points**, not bytes:
+Strings are UTF-8 and preserve embedded NUL bytes (`\0` / `chr(0)`)
+across every back end. Indexing, slicing, `length`, and `str_find`
+operate on **code points**, not bytes:
 
 ```omg
 alloc s := "héllo"
 emit length(s)             # 5 (not 6)
 emit s[1]                  # é
 ```
+
+Supported string escapes include `\n`, `\t`, `\r`, `\\`, `\"`, `\'`,
+`\0`, `\xNN`, `\uNNNN`, and `\u{H...}` (e.g. `"\u{1F600}"`). Prefix a
+string with `f` for interpolation (`f"{a} + {b} = {a + b}"`; use `{{`
+and `}}` for literal braces). `chr(n)` accepts any Unicode scalar value
+`0..0x10FFFF` (excluding UTF-16 surrogates) on all back ends, making
+`chr` and `ascii` true inverses. To join many strings in linear time,
+use `list_join(parts, sep)`.
 
 For raw byte access use `string_bytes(s)`, which gives a
 [byte list](#byte-lists), and `bytes_to_string(bytes)`.
@@ -210,12 +246,14 @@ alloc xs := [1, 2, 3]
 emit length(xs)            # 3
 emit xs[0]                 # 1
 emit xs[-1]                # 3 (negative indices count from end)
-emit xs[0:2]               # [1, 2]
+emit xs[:2]                # [1, 2] (`xs[:]` copies the whole list)
 emit xs + [4, 5]           # [1, 2, 3, 4, 5] (fresh list)
 xs[0] := 99                # in-place mutation
 emit xs                    # [99, 2, 3]
-append(xs, 4)              # in-place push, constant time
-emit xs                    # [99, 2, 3, 4]
+append(xs, 4)              # in-place push, amortized O(1)
+emit list_pop(xs)          # 4 (in-place pop; optional index arg)
+list_truncate(xs, 2)       # in-place shrink to at most 2 items
+emit xs                    # [99, 2]
 ```
 
 ## Byte lists
@@ -237,8 +275,8 @@ emit to_bytes("hi")        # [104, 105]
 b[0] := 256                # ValueError: a byte list holds whole numbers from 0 to 255, not 256
 ```
 
-Indexing, slicing, `for`, `length`, `append`, `==` and printing work
-as on a list. The differences:
+Indexing, slicing, `for`, `length`, `append`, `list_pop`,
+`list_truncate`, `==` and printing work as on a list. The differences:
 
 - Storing or appending an Int outside 0..255 raises `ValueError`, and
   anything that is not an Int raises `TypeError`. Nothing wraps round.
@@ -263,10 +301,16 @@ alloc d := {name: "Ada", age: 36}
 emit d.name                # Ada
 emit d["age"]              # 36
 d.email := "ada@example.com"
-emit dict_keys(d)          # [name, age, email]
+emit dict_delete(d, "age") # true (removes in place, preserves order)
+emit dict_keys(d)          # [name, email]
+for k, v in d {
+    emit f"{k}: {v}"
+}
 ```
 
 `d.x` and `d["x"]` are interchangeable; the key is always a string.
+`dict_delete(d, k)` removes a key in place and returns `true` if it was
+present or `false` if absent (`FrozenWriteError` on a frozen dict).
 
 ## Try / except
 
@@ -278,7 +322,8 @@ try {
 }
 ```
 
-`err` is a string with the formatted error: `"<Kind>: <message>"`.
+`except` may appear on the same line as `}` or on the next line. `err`
+is a string with the formatted error: `"<Kind>: <message>"`.
 
 The error kinds you'll see: `RuntimeError`, `TypeError`, `ValueError`,
 `IndexError`, `KeyError`, `ZeroDivisionError`, `AssertionError`,
@@ -313,13 +358,19 @@ emit math.is_prime(97)                # true
 
 The imported file's top-level bindings become attributes of the alias.
 Imports are resolved at compile time and inlined into the bytecode.
+Calls through an unconditional, unreassigned, unshadowed top-level
+import alias (`math.is_prime(97)`) compile directly to a direct call
+with no dict-lookup overhead. Run `omg --check file.omg` to statically
+check undefined names and static-module exports/arities without running.
 
 ## Built-in functions
 
 The full list, grouped by area. Argument counts in parens.
 
 **Strings & chars**
-`length(x)`, `chr(i)`, `ascii(s)`, `string_bytes(s)` (a byte list),
+`length(x)`, `chr(i)` (any Unicode scalar value `0..0x10FFFF`, excluding
+surrogates), `ascii(s)`, `str_find(s, sub)` or `str_find(s, sub, start)`
+(code-point index, or `-1`), `string_bytes(s)` (a byte list),
 `bytes_to_string(bytes)` (a byte list or a list of Ints 0..255)
 
 **Numeric**
@@ -331,7 +382,12 @@ The full list, grouped by area. Argument counts in parens.
 
 **Collections**
 `freeze(d)` (makes a dict immutable), `dict_keys(d)`, `has_key(d, k)`,
-`append(list, item)` (in place), `list_repeat(item, n)`,
+`dict_delete(d, k)` (in place, returns `true`/`false`),
+`append(list, item)` (in place), `list_pop(list)` or
+`list_pop(list, index)` (in place, list or byte list),
+`list_truncate(list, n)` (in place, list or byte list),
+`list_join(parts, sep)` (linear-time join of a list of strings),
+`list_repeat(item, n)`,
 `bytes_repeat(value, n)` (a byte list of `n` times `value`),
 `to_bytes(x)` (a new byte list from a list, a string or a byte list),
 `bytes_copy(src, from, dst, to, count)` (a run of bytes from one byte
@@ -437,16 +493,14 @@ Most programs only care that `args[1..]` are their user-supplied arguments;
 alloc src := read_file("data.txt")
 alloc lines := []
 alloc start := 0
-alloc i := 0
-loop i < length(src) {
-    if src[i] == "\n" {
-        lines := lines + [src[start:i]]
-        start := i + 1
+loop start < length(src) {
+    alloc nl := str_find(src, "\n", start)
+    if nl < 0 {
+        append(lines, src[start:])
+        break
     }
-    i := i + 1
-}
-if start < length(src) {
-    lines := lines + [src[start:]]
+    append(lines, src[start:nl])
+    start := nl + 1
 }
 ```
 
@@ -461,9 +515,9 @@ proc sort(xs) {
             alloc t := xs[j]
             xs[j] := xs[j - 1]
             xs[j - 1] := t
-            j := j - 1
+            j -= 1
         }
-        i := i + 1
+        i += 1
     }
 }
 ```
@@ -478,6 +532,8 @@ proc map(f, xs) {
     }
     return out
 }
+
+emit map(proc(x) { return x * x }, [1, 2, 3])   # [1, 4, 9]
 ```
 
 ## Read next

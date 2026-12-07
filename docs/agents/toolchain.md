@@ -30,6 +30,7 @@ starts another program (`cc`).
 | `omg f.omgb` | `run_omgb` |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
+| `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks) |
 | `--build` | `build_aot` → `build_x64` (x64 runtime from `x64_runtime(os)`, then `nx.generate`) or the C route through `run_c_compiler` |
 | `--emit-c`, `--emit-js` | `emit_c`, `emit_js` (accept `.omg` or `.omgb`: `bytecode_for`) |
 | `--disasm` | `disasm`, `disasm_op_name` |
@@ -48,33 +49,50 @@ on purpose: it must build with every older `omg` and stay embeddable.
 State lives in `cc_*` globals; `compile_reset` clears them.
 
 - **Lexer** `tokenize(src, file)`: tokens are `[KIND, value, line]`.
-  `strip_header` drops the optional `;;;omg`. `keyword_kind` lists the
-  keywords; `decode_escape` the string escapes.
+  `strip_header` drops the optional `;;;omg`. `CC_KEYWORDS` /
+  `keyword_kind` classify keywords; `decode_string_escape` /
+  `decode_escape` handle string escapes (`\x`, `\u`, `\u{...}`,
+  standard escapes). Handles `0x`/`0o`/`0b` literals, `_` digit
+  separators, and `f"..."` (`FSTR`) tokens.
 - **Parser** `parse_program` → `parse_stmt`, and expressions by
   precedence: `parse_expr` → `parse_or` → `parse_and` → `parse_not` →
   `parse_cmp` → `parse_bor` → `parse_bxor` → `parse_band` →
   `parse_shift` → `parse_add` → `parse_mul` → `parse_unary` →
   `parse_postfix` → `parse_primary`. Each returns `[node, next_index]`.
 - **AST**: lists tagged by their first element, line last. Expressions
-  `num fnum str bool id list dict bin unary call index slice dot`;
-  statements `decl assign index_assign attr_assign emit if loop for
-  break continue func return try facts import expr_stmt block`.
+  `num fnum str fstr bool none anon_func id list dict bin unary call
+  index slice dot`; statements `decl assign aug_assign index_assign
+  aug_index_assign attr_assign aug_attr_assign emit if loop for break
+  continue func return try facts import expr_stmt block`.
 - **Code generation** `compile_stmt`, `compile_expr`,
   `compile_function_body`, `compile_import`. Instructions are
   `[OPNAME, payload]`. Name resolution: `cc_resolve_load`,
   `cc_resolve_store`; builtins: `cc_builtins`, `cc_is_builtin`;
   `panic`/`raise` → `cc_raise_kind`; reserved globals `args`,
-  `module_file`, `current_dir` → `cc_is_reserved`.
-- **Writer** `encode_instr`, `write_bytecode`. Entry points:
-  `compile_file(path)` → bytes, `do_compile(in, out)`,
-  `compile_source(text, path)`,
-  `compile_source_with_globals(text, path, known)`.
+  `module_file`, `current_dir` → `cc_is_reserved`. Static import call
+  lowering: `cc_find_safe_import_aliases` and
+  `cc_resolve_static_import_call` compile unconditional, unreassigned,
+  unshadowed top-level `alias.proc(...)` calls (with matching arity)
+  directly to `CALL`/`TCALL`, falling back to `ATTR` + `CALL_VALUE`
+  otherwise. All syntax ergonomics (`none`, compound assignment,
+  `f"..."`, `for k, v`, anonymous `proc`, etc.) lower here to existing
+  opcodes with no bytecode format change.
+- **Writer** `encode_instr`, `write_bytecode` (writes into a byte-list
+  `wb_buf` and uses `O(F log F)` merge sort and dict-backed tables,
+  making compiling `src/omg.omg` ~11x faster than the earlier quadratic
+  version). Entry points: `compile_file(path)` → bytes,
+  `do_compile(in, out)`, `compile_source(text, path)`,
+  `compile_source_with_globals(text, path, known)`, `check_file(path)`
+  → diagnostic list.
 
 Compile-time checks the language relies on: duplicate top-level
 `alloc`, arity of direct calls to top-level procs
 (`cc_check_direct_call_arity`), a nested proc using an enclosing local
 declared later (`cc_check_not_declared_later`), `return` outside a
-proc.
+proc. Opt-in `omg --check` (`check_file` / `chk_unit`) additionally
+reports undefined identifiers/functions and static-module missing
+exports or wrong argument counts across the entry file and every
+imported module without changing normal runtime semantics.
 
 ## The bytecode (`.omgb`)
 
@@ -132,12 +150,16 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
 - `try` → SETUP_EXCEPT handler, body, POP_BLOCK, JUMP end; the handler
   starts with STORE_LOCAL of the error name. `return`, `break` and tail
   calls inside `try` emit POP_BLOCKs first.
-- A call to a top-level proc is CALL (arity checked at compile time);
-  `return f(...)` outside `try` is TCALL. A call to anything else (a
-  nested proc, a value, a module member) is LOAD/ATTR then CALL_VALUE.
+- A call to a top-level proc — or to an exported proc of a safe static
+  top-level import alias with matching arity — is CALL; `return f(...)`
+  or `return alias.f(...)` outside `try` is TCALL. A call to anything
+  else (a nested proc, a value, a reassigned/shadowed/conditional or
+  wrong-arity module member) is LOAD/ATTR then CALL_VALUE.
 - MAKE_FUNC binds a proc where it is defined (top-level procs at the
   start of the program). A nested proc's function-table name is
-  `__mod_N__name`, stripped by the runtimes when binding.
+  `__mod_N__name`, stripped by the runtimes when binding. Anonymous
+  inline `proc(...) { ... }` expressions compile to `MAKE_FUNC` with a
+  generated `__anon_N` name followed by `LOAD`.
 - `import`: the module's code is inlined, then PUSH_STR/LOAD pairs,
   BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias.
 
@@ -164,7 +186,7 @@ builder.
 
 ### x86-64: `src/backends/native-x64.omg`
 
-One module on purpose (cross-module calls are slow). Entry point
+One self-contained module. Entry point
 `generate(program, runtime, os, source_path)` → list of bytes.
 
 - `x_*`: the instruction encoder. `pp_*`: a pre-pass (stack depths in
@@ -191,8 +213,12 @@ One module on purpose (cross-module calls are slow). Entry point
 - Output is position independent with no relocations; 64 MiB stack.
   Linux: raw syscalls, no libc. Windows: imports only the kernel32 and
   ws2_32 functions the program reaches.
-- Tracebacks: nothing is recorded at run time; the frame-pointer chain
-  is walked and return addresses looked up in tables in the image.
+- Tracebacks and unwinding: nothing is recorded at run time; the
+  frame-pointer chain is walked and return addresses looked up in
+  tables in the image. `mg_fntab` also records each managed frame's
+  parameter and local slot layout (`np`, `nslots`, `locals_base`) so
+  `rt_unwind_frames` in `core.omg` drops owned parameters and locals
+  of unwound managed frames on `try`/`except`.
 
 ### The x64 runtime: `src/runtime/x64/`
 
@@ -216,18 +242,24 @@ linked.
 source_path)` writes one C file with `omg_rt.h` pasted at the top.
 `emit_c_for_instr` translates each instruction; `stack_need` sizes each
 proc's value stack; `emit_builtin` maps builtins to `omg_builtin_*`
-functions. Reference counting through `omg_assign`; `try` is
-`setjmp`/`longjmp` (procs with `try` keep locals `volatile`). Needs a
-GNU-compatible C compiler. It is the route for macOS and other
-systems, and the bootstrap for them.
+functions. Strings use length-tracked `OmgStr` (preserving embedded NUL
+bytes across strings, dicts, and I/O), and checked 64-bit integer
+arithmetic, exact int/float/NaN comparisons, and full Unicode
+`chr`/`ascii` match the VM and x86-64 back ends. Reference counting
+through `omg_assign`; `try` is `setjmp`/`longjmp` (procs with `try`
+keep locals `volatile`). Needs a GNU-compatible C compiler. It is the
+route for macOS and other systems, and the bootstrap for them.
 
 ### JavaScript: `src/backends/native-js.omg` + `src/runtime/omg_rt.js`
 
 Same shape: `generate(...)`, `emit_js_for_instr`, `emit_builtin`. Runs
-under node and in browsers. No sockets, ptys, windows or sound; no tail
-calls. The web bundles (`scripts/build-web.sh`: `src/browser/omg-web.omg`
-is compiler + VM, `omg-explorer.omg` adds the C and JS back ends) are
-the toolchain itself compiled through this back end, so it must keep
+under node and in browsers. Checked 64-bit BigInt arithmetic, strict
+ordering / exact BigInt-Number / NaN comparisons, and Unicode
+code-point string operations and `chr`/`ascii` match the other three
+back ends. No sockets, ptys, windows or sound; no tail calls. The web
+bundles (`scripts/build-web.sh`: `src/browser/omg-web.omg` is compiler
++ VM, `omg-explorer.omg` adds the C and JS back ends) are the
+toolchain itself compiled through this back end, so it must keep
 working. The product site rewrites five `let` header lines of
 `omg_rt.js`; `tests/web.sh` fails if they change.
 

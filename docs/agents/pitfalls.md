@@ -9,21 +9,15 @@ them are in [language.md](language.md).
 | You write | What happens | Write instead |
 | --------- | ------------ | ------------- |
 | `x = 1` or `let x = 1` | SyntaxError | `alloc x := 1` the first time, `x := 1` after |
-| `x += 1` | SyntaxError | `x := x + 1` |
 | `while c { }` | SyntaxError | `loop c { }` |
-| `} else if c {` | SyntaxError | `} elif c {` |
-| `}` newline `else {` | SyntaxError | `} else {` on one line |
 | `!done` | SyntaxError | `not done` |
 | `2 ** 8` | SyntaxError | `pow(2, 8)` |
 | `'text'` | SyntaxError | `"text"` |
-| `xs[:3]` | SyntaxError | `xs[0:3]` |
-| `return` with no value | SyntaxError | `return false` (or any value) |
+| `return` with no value | SyntaxError | `return none` (or any value) |
 | `print(x)` for a line | `print` takes a string and adds no newline | `emit x` |
-| `0xff` | `0` followed by an undefined name `xff` | `255`, or `0b11111111` |
-| `null`, `None`, `nil` | UndefinedIdentError | a proc that ends without `return` gives none; usually use `false` |
-| `s.length`, `xs.push(v)`, `s.split(",")` | TypeError ("is not indexable"): only dicts have attributes, and values have no methods | `length(s)`, `append(xs, v)`, a loop |
-| `for k in d` over a dict | KeyError | `for k in dict_keys(d)` |
-| `f = lambda x: ...`, `proc(x) { }` as a value | SyntaxError | a named nested `proc` |
+| `null`, `None`, `nil` | UndefinedIdentError | `none` (lowercase keyword), or `false` |
+| `s.length`, `xs.push(v)`, `s.split(",")` | TypeError ("is not indexable"): only dicts have attributes, and values have no methods | `length(s)`, `append(xs, v)`, `str_find`, `list_join`, or a loop |
+| `lambda x: ...` or `x => x + 1` | SyntaxError | `proc(x) { return ... }` (inline anonymous `proc`) |
 | `{1: "a"}` | SyntaxError (Invalid dict key) | `{"1": "a"}`, or a list |
 | `a < b < c` | TypeError (a Bool ordered against a number) | `a < b and b < c` |
 
@@ -62,20 +56,23 @@ them are in [language.md](language.md).
 - Import paths are relative to the importing file, not to the current
   directory. Runtime file paths (`read_file`, `file_open`) are relative
   to the current directory.
-- Calls through an alias cost several times a direct call. A hot
-  inner loop should call procs in its own file; this is why large
-  programs in `tools/` keep their core in one module.
+- Calls through an unconditional, unreassigned, unshadowed top-level
+  import alias (`m.helper(...)` with matching arity) compile to direct
+  `CALL`/`TCALL` with no dict-lookup overhead. Reassigned, shadowed, or
+  conditional aliases still go through dynamic dict lookup and
+  `CALL_VALUE`.
 
 ## Numbers
 
-- Ints are signed 64-bit. `+ - *` overflow raises ValueError on the VM
-  and in machine code, and silently wraps in C and JavaScript output.
-  `<<` wraps everywhere. An Int literal of 2^63 or more does not
-  compile.
+- Ints are signed 64-bit. Overflow on `+`, `-`, `*`, unary `-`, `abs`,
+  `//` (`INT64_MIN // -1`), and `pow` raises ValueError on all four
+  back ends; `INT64_MIN % -1` is `0` everywhere. `<<` wraps silently
+  everywhere. An Int literal of 2^63 or more (decimal, `0x`, `0o`, or
+  `0b`) does not compile.
 - `/` always gives a Float. Use `//` for Int division.
 - `round(2.5)` is 2 (half to even).
 - `int(" 12 ")` and `int("0x10")` raise TypeError: trim first, parse
-  hex yourself.
+  hex yourself (`0x10` works as a literal in source, not in `int()`).
 - `"5" - 2` is 3 and `"5" + 2` is `"52"`: `+` with a string is always
   concatenation.
 
@@ -85,20 +82,22 @@ them are in [language.md](language.md).
   4 string, 5 list or byte list, 6 dict, 7 proc). Old code uses
   `v[0:0] == ""` to spot strings and `x == false` to tell `false` from
   `[]`; `type_of` is clearer.
-- `false`, `0`, `""`, `[]`, `{}` and none are all falsy. A function
+- `false`, `0`, `""`, `[]`, `{}` and `none` are all falsy. A function
   that returns `false` on failure and `[]` on "nothing found" needs
   `r == false`, not `not r`.
 - `==` is structural and a byte list equals a list with the same
   numbers. The only way to tell them apart is to store 256 in one.
 - Dict keys are always strings: `d[1]` and `d["1"]` are the same entry.
   `d[k]` uses the value of `k`; `d.k` is the literal key `"k"`.
-- Keys cannot be removed from a dict, and a list cannot shrink in
-  place. Rebuild (`xs := xs[0:n]`), or mark entries dead and keep a
-  count.
+- Remove a dict key in place with `dict_delete(d, k)` (preserves
+  insertion order; raises FrozenWriteError on a frozen dict), and
+  shrink a list or byte list in place with `list_pop(xs[, i])` or
+  `list_truncate(xs, n)`.
 - `freeze` is shallow: lists inside a frozen dict can still change.
 - Lists and dicts are shared references: `alloc y := x` does not copy.
-  `x[0:]` copies a list.
-- `for x in xs` sees items appended during the loop.
+  `x[:]` (or `x[0:]`) copies a list.
+- `for x in xs` sees items appended during the loop; `for k in d`
+  snapshots keys via `dict_keys(d)` before the loop begins.
 
 ## Strings and bytes
 
@@ -107,13 +106,18 @@ them are in [language.md](language.md).
   every character of a 20,000-character string takes about 0.9 s, built
   or not (an ASCII string: under 1 ms built). For heavy text work
   convert once with `string_bytes(s)` and work on the byte list.
-- `chr(n)` is for 0..255. For other characters use
-  `bytes_to_string(utf8_bytes)`.
-- `s := s + piece` in a loop is quadratic: 100,000 one-character
-  appends take about 140 ms built and 260 ms on the VM. Collect pieces
-  with `append` and join them pairwise (see
+- `chr(n)` accepts any Unicode scalar value `0..0x10FFFF` (excluding
+  UTF-16 surrogates `0xD800..0xDFFF`) across all four back ends, and
+  raises ValueError out of range. Embedded NUL bytes (`\0` / `chr(0)`)
+  are preserved everywhere, including C builds.
+- `s := s + piece` (or `s += piece`) in a loop is quadratic: 100,000
+  one-character appends take about 140 ms built and 260 ms on the VM.
+  Collect pieces with `append` and join them once with
+  `list_join(parts, "")` (linear time; see
   [writing-programs.md](writing-programs.md#building-strings)), or fill
-  a byte list and call `bytes_to_string` once.
+  a byte list and call `bytes_to_string` once. Use
+  `str_find(s, sub[, start])` instead of slicing in a loop to search
+  for substrings.
 - `xs := xs + [v]` copies the whole list every time: 20,000 of them
   take over a second. Use `append(xs, v)`.
 
@@ -132,8 +136,10 @@ them are in [language.md](language.md).
 
 - The caught error is a string `"Kind: message"`. Compare the prefix,
   never the message: wording differs between back ends.
-- A call to an undefined proc compiles, and only fails when reached.
-  Code paths your test never takes can hide typos.
+- A call to an undefined proc compiles, and only fails when reached,
+  so untested code paths can hide typos. Run `bin/omg --check file.omg`
+  to catch undefined names and static-module export or arity errors
+  without running.
 
 ## Toolchain traps
 

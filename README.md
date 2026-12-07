@@ -77,7 +77,7 @@ C compiler, no linker and no other language involved.
 |                                              | Linux x86-64 | Windows x86-64 | macOS, Linux on ARM |
 | -------------------------------------------- | :---: | :---: | :-----: |
 | `omg` ready to run after a clone             | ✓ (`bin/omg`) | ✓ (`bin\omg.exe`) | build it once, see below |
-| Run programs, REPL, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
+| Run programs, REPL, `--check`, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
 | `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, through a C compiler |
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
@@ -164,11 +164,16 @@ typos and accidental shadowing:
 1. **Every new binding needs `alloc`.** `:=` only works on names
    that already exist somewhere in scope. `cont := 5` when you meant
    `count := 5` is an error, not a silent new variable.
-2. **Re-assignment uses `:=`** — no `alloc` the second time:
+2. **Re-assignment uses `:=` (or compound assignment like `+=`)** — no
+   `alloc` the second time:
    ```omg
    alloc x := 1
    x := 2          # fine
+   x += 3          # compound assignment (+= -= *= /= //= %= &= |= ^= <<= >>=)
    ```
+   Compound assignment also works on dict attributes (`d.n += 1`) and
+   list slots (`xs[i] += 1`), evaluating the target object and index
+   only once.
 3. **Bindings declared inside a function are local to that function.**
    They aren't visible outside:
    ```omg
@@ -180,7 +185,7 @@ typos and accidental shadowing:
    plain `:=`:
    ```omg
    alloc r := 1
-   proc bump() { r := r + 1 }
+   proc bump() { r += 1 }
    bump()
    emit r          # → 2
    ```
@@ -193,12 +198,15 @@ typos and accidental shadowing:
    alloc count := 5    # → SyntaxError: 'count' is already declared at the top level
    ```
 
+Run `omg --check yourfile.omg` to catch undefined names and static-module
+export or argument-count mismatches without running the program.
+
 ### Numbers and math
 
-OMG has two kinds of numbers: integers (whole numbers) and floats
-(decimals). Most integer math returns integers, but `/` is **true
-division** and always returns a float — use `//` when you want integer
-(floor) division:
+OMG has two kinds of numbers: integers (whole numbers, signed 64-bit)
+and floats (decimals). Most integer math returns integers, but `/` is
+**true division** and always returns a float — use `//` when you want
+integer (floor) division:
 
 ```omg
 ;;;omg
@@ -213,29 +221,38 @@ emit -7 // 2        # -4       ← floor rounds toward minus infinity
 emit 7 // -2        # -4       ← still floors when the divisor is negative
 ```
 
-Bitwise operators exist (integers only):
+Hex (`0x`), octal (`0o`), and binary (`0b`) literals, `_` digit
+separators, and bitwise operators (integers only) are all built in:
 
 ```omg
 ;;;omg
 
-emit 6 & 3          # 2      bitwise AND
-emit 6 | 3          # 7      bitwise OR
-emit 6 ^ 3          # 5      bitwise XOR
-emit ~1             # -2     bitwise NOT
-emit 1 << 3         # 8      left shift
-emit 16 >> 2        # 4      right shift
-emit 0b1010         # 10     binary literal
+emit 6 & 3          # 2        bitwise AND
+emit 6 | 3          # 7        bitwise OR
+emit 6 ^ 3          # 5        bitwise XOR
+emit ~1             # -2       bitwise NOT
+emit 1 << 3         # 8        left shift
+emit 16 >> 2        # 4        right shift
+emit 0xff           # 255      hex literal
+emit 0o755          # 493      octal literal
+emit 0b1010_0101    # 165      binary literal with `_` separator
+emit 1_000_000      # 1000000  decimal literal with `_` separator
 ```
+
+Signed 64-bit integer overflow (`+`, `-`, `*`, unary `-`, `abs`, `//`,
+`pow`) raises `ValueError` consistently across every back end.
 
 ### Floats
 
-Write a float by including a decimal point or an exponent:
+Write a float by including a decimal point or an exponent (internal `_`
+separators are allowed here too):
 
 ```omg
 ;;;omg
 
 emit 1.5            # 1.5
 emit 2.0 + 3.5      # 5.5
+emit 3.141_592      # 3.141592
 emit 1.0e3          # 1000.0  (scientific notation)
 emit 6.022e23       # 6.022e23
 ```
@@ -269,7 +286,8 @@ See the [built-ins table](#built-in-functions) for the full list.
 
 ### Strings
 
-Strings are written between double quotes:
+Strings are written between double quotes, and prefixing with `f` gives
+interpolated strings (`{{` and `}}` for literal braces):
 
 ```omg
 ;;;omg
@@ -277,15 +295,21 @@ Strings are written between double quotes:
 alloc greeting := "Hello"
 alloc name := "world"
 emit greeting + ", " + name + "!"   # Hello, world!
+emit f"{greeting}, {name}!"         # Hello, world!
 
 emit length(greeting)               # 5
 emit greeting[0]                    # H
+emit greeting[:2]                   # He     ← omitted start defaults to 0
 emit greeting[1:4]                  # ell    ← slice from 1 up to (not including) 4
 emit greeting[-1]                   # o      ← negative index counts from the end
+emit str_find(greeting, "ll")       # 2      ← code-point index, or -1
 ```
 
 Inside a string these escapes work: `\n` (newline), `\t` (tab), `\r`,
-`\\`, `\"`, `\0`.
+`\\`, `\"`, `\'`, `\0`, `\xNN`, `\uNNNN`, and `\u{H...}` (Unicode scalar
+values, e.g. `"\u{1F600}"`). Strings are UTF-8, indexed by code point,
+and preserve embedded NUL bytes (`\0` / `chr(0)`) across every back end.
+Use `list_join(parts, sep)` to join many strings in linear time.
 
 ### Booleans and comparisons
 
@@ -305,7 +329,8 @@ emit not 5 > 3          # false    ← `not` applies to the whole comparison
 Things considered **falsy** (treated as false in `if` and `loop`):
 
 - `false`
-- `0` (the integer zero)
+- `none`
+- `0` and `0.0`
 - `""` (the empty string)
 - `[]` (the empty list)
 - `{}` (the empty dictionary)
@@ -323,15 +348,16 @@ if score >= 90 {
     emit "A"
 } elif score >= 80 {
     emit "B"
-} elif score >= 70 {
+} else if score >= 70 {
     emit "C"
 } else {
     emit "F"
 }
 ```
 
-`elif` is short for "else if". You can have any number of `elif`
-branches, and `else` is optional.
+Both `elif` and `else if` work, and newlines are allowed before `elif`,
+`else`, and `except`. You can have any number of branches, and `else`
+is optional.
 
 ### Loops
 
@@ -389,23 +415,32 @@ loop i < 6 {
 }
 ```
 
-To walk a list or the characters of a string, use `for ... in`:
+To walk a list, byte list, string, or dictionary, use `for ... in`:
 
 ```omg
 ;;;omg
 
 for name in ["ada", "grace", "linus"] {
-    emit "hello, " + name
+    emit f"hello, {name}"
 }
 
-for ch in "omg" {
-    emit ch         # o, m, g
+for i, ch in "omg" {
+    emit f"{i}: {ch}"   # 0: o, 1: m, 2: g
+}
+
+alloc scores := {ada: 100, grace: 95}
+for k in scores {
+    emit k              # ada, grace (insertion order)
+}
+for k, v in scores {
+    emit f"{k} = {v}"   # ada = 100, grace = 95
 }
 ```
 
 `break` and `continue` work in a `for` loop too. The sequence is
-evaluated once, before the first turn. To walk a dictionary, walk its
-keys: `for k in dict_keys(d) { ... }`.
+evaluated once, before the first turn. With two variables, `for k, v in d`
+yields `(key, value)` pairs on a dictionary and `for i, v in xs` yields
+`(index, item)` on a list, byte list, or string.
 
 ### Lists
 
@@ -417,6 +452,7 @@ emit xs                 # [10, 20, 30]
 emit length(xs)         # 3
 emit xs[0]              # 10
 emit xs[-1]             # 30          ← negative indices count from the end
+emit xs[:2]             # [10, 20]    ← omitted start defaults to 0 (`xs[:]` copies)
 emit xs[1:3]            # [20, 30]    ← slicing also works on lists
 
 xs[0] := 99             # replace one element
@@ -426,7 +462,9 @@ xs := xs + [40]         # joins two lists into a new one
 emit xs                 # [99, 20, 30, 40]
 
 append(xs, 50)          # adds to the end of this list, in place
-emit xs                 # [99, 20, 30, 40, 50]
+emit list_pop(xs)       # 50          ← removes and returns in place (optional index)
+list_truncate(xs, 2)    # shrinks in place to at most 2 elements
+emit xs                 # [99, 20]
 ```
 
 Use `append` when you build a list one item at a time: `xs := xs + [v]`
@@ -469,7 +507,8 @@ emit to_bytes([72, 105]) == [72, 105]   # true
 ```
 
 It works wherever a list of numbers does: indexing, slicing, `for`,
-`length`, `append`, `==`, and it prints the same way. The one
+`length`, `append`, `list_pop`, `list_truncate`, `==`, and it prints
+the same way. The one
 difference is what it accepts. Storing a number below 0 or above 255
 raises `ValueError`, and storing anything that is not an Int raises
 `TypeError`; nothing is wrapped round or cut down for you. Joining two
@@ -516,15 +555,16 @@ emit person["age"]      # 32
 
 person.age := 33                # change a value
 person["job"] := "engineer"     # add a new key
+emit dict_delete(person, "job") # true: remove in place, preserving key order
 
-emit person                     # {name: Chris, age: 33, job: engineer}
-emit length(person)             # 3
+emit person                     # {name: Chris, age: 33}
+emit length(person)             # 2
 ```
 
 ### Functions
 
 `proc` (short for "procedure") defines a function. `return` returns a
-value:
+value (trailing commas are allowed in parameter lists and calls):
 
 ```omg
 ;;;omg
@@ -537,8 +577,9 @@ emit square(4)          # 16
 emit square(7)          # 49
 ```
 
-Functions are **first class**, you can pass them as arguments, store
-them in variables, and return them from other functions:
+Functions are **first class** — you can pass them as arguments, store
+them in variables, return them from other functions, or write them
+inline as anonymous `proc(params) { ... }` expressions:
 
 ```omg
 ;;;omg
@@ -551,7 +592,8 @@ proc inc(n) {
     return n + 1
 }
 
-emit apply_twice(inc, 5)        # 7   (5 → 6 → 7)
+emit apply_twice(inc, 5)                        # 7   (5 → 6 → 7)
+emit apply_twice(proc(n) { return n * 2 }, 3)   # 12  (3 → 6 → 12)
 ```
 
 A function defined inside another function remembers the variables it
@@ -656,7 +698,10 @@ emit math.cube(3)       # 27
 The path inside the quotes is **relative to the importing file's
 directory**. The name after `as` is what you'll call it from the other
 file. Imports run the imported file once, and capture its top-level
-`proc` and `alloc` definitions under that name.
+`proc` and `alloc` definitions under that name. Unconditional,
+unreassigned, unshadowed top-level imports compile `math.square(5)`
+directly to a direct call with no dict-lookup overhead, and
+`omg --check` verifies module exports and argument counts statically.
 
 ### Files
 
@@ -776,8 +821,9 @@ Always available, no import needed.
 | ------------------------------ | ----------------------------------------------------- |
 | **Strings & chars**            |                                                       |
 | `length(x)`                    | length of a list, byte list or string, or number of entries in a dict |
-| `chr(n)`                       | one-character string for byte value `n`               |
+| `chr(n)`                       | one-character string for Unicode code point `n` (`0..0x10FFFF`, excluding surrogates); inverse of `ascii` |
 | `ascii(c)`                     | code point of a one-character string `c`              |
+| `str_find(s, sub)` / `str_find(s, sub, start)` | first code-point index of `sub` in `s` (at or after `start`; negative counts from end), or `-1` |
 | `string_bytes(s)`              | UTF-8 byte values of `s` as a byte list               |
 | `bytes_to_string(bytes)`       | inverse of `string_bytes`: byte list or list of bytes → string |
 | **Numeric & math**             |                                                       |
@@ -798,7 +844,11 @@ Always available, no import needed.
 | `freeze(d)`                    | turn a dict into a read-only one                      |
 | `dict_keys(d)`                 | list of a dict's keys (strings, in insertion order)   |
 | `has_key(d, k)`                | `true` iff `d` has key `k` (non-dict `d` → `false`)   |
+| `dict_delete(d, k)`            | remove key `k` from dict `d` in place (preserving order); returns `true` if removed, `false` if absent |
 | `append(list, item)`           | add `item` to the end of `list` (or byte list), in place |
+| `list_pop(list)` / `list_pop(list, index)` | remove and return the last item (or item at `index`) of a list or byte list in place |
+| `list_truncate(list, n)`       | shorten a list or byte list in place to at most `n` items |
+| `list_join(parts, sep)`        | join a list of strings with separator `sep` in linear time |
 | `list_repeat(item, n)`         | a new list holding `item` `n` times                   |
 | `bytes_repeat(value, n)`       | a new byte list holding `value` (0–255) `n` times     |
 | `to_bytes(x)`                  | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
@@ -816,7 +866,7 @@ Always available, no import needed.
 | `is_dir(path)`                 | is the path a directory?                              |
 | `read_dir(path)`               | list of entry names (sorted, no `.`/`..`)             |
 | `make_dir(path)`               | create directories (mkdir -p semantics)               |
-| `chmod(path, mode)`            | set a file's permission bits (`493` is `rwxr-xr-x`); on Windows it only checks the file exists |
+| `chmod(path, mode)`            | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
 | **Standard input**             |                                                       |
 | `stdin_readline()`             | read one line from stdin, or `false` on EOF           |
 | `stdin_read()`                 | slurp all of stdin to EOF as a string (empty on no input) |
@@ -928,9 +978,11 @@ omg --build foo.omg foo --target c             # through a C compiler instead
 ([`src/backends/native-c.omg`](src/backends/native-c.omg)) and `cc`.
 It is how OMG reaches macOS and ARM, where it is the default.
 
-You can also stop at the generated source:
+You can also static-check a program without running it, or stop at the
+generated source:
 
 ```sh
+omg --check   foo.omg          # static-check names and module calls (no run)
 omg --emit-c  foo.omg foo.c    # the C that --target c compiles
 omg --emit-js foo.omg foo.js   # JavaScript; run it with node or in a page
 ```

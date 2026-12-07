@@ -10,22 +10,17 @@ add a conformance case.
 
 | Behaviour | VM | x86-64 | C | JavaScript |
 | --------- | -- | ------ | - | ---------- |
-| Int overflow on `+ - *` | ValueError | ValueError | wraps | wraps |
-| none in arithmetic (`n() + 1`) | TypeError | TypeError | treated as 0 | TypeError |
-| list in arithmetic (`[1] + 1`) | TypeError | TypeError | a meaningless number | TypeError |
-| Bool ordered against Int (`true < 2`) | TypeError | TypeError | TypeError | allowed |
-| `chr(n)` above 255 | wraps to a byte | wraps | wraps | that code point |
-| `chr(0)` inside a string | kept | kept | ends the string (C strings) | kept |
 | `module_file` | path | path | path | `""` (use `args[0]`) |
 | Recursion depth | memory only | about a million small frames | about 15,000 (under 2,000 on macOS) | engine's limit |
-| Tail calls (`return f(...)`) | top-level procs outside `try` | yes | top-level procs outside `try` | no |
+| Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | no |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
 
 Deep recursion fails cleanly everywhere with a catchable RuntimeError.
 The text after the error kind differs between back ends; tests compare
-kinds only. `tests/conformance.sh` keeps the strictness checks that
-only the machine-code runtime passes in a section of their own.
+kinds only. 64-bit Int overflow, strict arithmetic and ordering,
+embedded NUL bytes in strings, and full Unicode `chr`/`ascii` now
+match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Limits of the x86-64 runtime
 
@@ -38,7 +33,10 @@ only the machine-code runtime passes in a section of their own.
   one ulp off.
 - `bytes_to_string` does not check that its input is valid UTF-8.
 - File reads and writes are not buffered.
-- Values held by frames abandoned when an error is caught are leaked.
+- On `try`/`except` unwinding, the runtime walks the frame chain and
+  drops owned parameter and local slots of unwound managed frames;
+  only transient operand-stack values and raw-runtime intermediates
+  may still leak.
 - Reference counting: cycles are never freed.
 - A built executable contains the absolute paths of its sources (for
   tracebacks), so builds are byte-identical only within one checkout.
@@ -58,8 +56,6 @@ only the machine-code runtime passes in a section of their own.
 
 - The web explorer shows compile errors as
   `RuntimeError: SyntaxError: ...` (a doubled prefix).
-- Compiling `src/omg.omg` takes over a second and grows faster than
-  linearly with size: the compiler is quadratic in places.
 - `tools/test-all.omg` keeps its samples in `/tmp`, so `tests/tools.sh`
   skips it on Windows.
 - `README.md` says `read_file` returns `false` on error; it raises
@@ -73,7 +69,9 @@ only the machine-code runtime passes in a section of their own.
 - A nested proc that uses an enclosing local declared further down is
   a SyntaxError; mutual recursion between nested procs is not
   expressible.
-- A call to a never-defined proc compiles and fails only when reached.
+- A call to a never-defined proc compiles and fails only when reached
+  (use `omg --check` to catch undefined names and static-module
+  export/arity errors without running).
 - `subprocess` of a program that cannot be started raises ValueError
   everywhere.
 - Module exports are value snapshots, and procs are exported as
@@ -85,8 +83,6 @@ only the machine-code runtime passes in a section of their own.
 Ask the maintainer before starting any of these; they are ideas, not
 plans.
 
-- Language: dict key deletion, list shrinking in place, string
-  formatting, hex literals, `else if`, compound assignment.
 - HTTP server: TLS, HTTP/2, WebSockets, compression, more than one
   core.
 - Video: smooth playback above 640x360, fragmented MP4, macOS.

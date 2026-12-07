@@ -21,26 +21,35 @@ For a gentler tour with more prose, see
 - Indentation does not matter. Braces delimit blocks.
 - Keywords (cannot be names): `alloc emit if elif else loop for in
   break continue proc return try except facts import as not and or
-  true false`.
+  true false none`.
 
 ## Values
 
 | Kind | Literals and notes | `type_of` |
 | ---- | ------------------ | --------- |
-| none | No literal. The value of a proc that ends without `return`. Prints as nothing. | 0 |
+| none | `none`. Also the value of a proc that ends without `return`. Prints as nothing | 0 |
 | Bool | `true`, `false` | 1 |
-| Int | `42`, `-7`, `0b1010`. Signed 64-bit. No hex or octal literals. A literal of 2^63 or more is a SyntaxError | 2 |
-| Float | `1.5`, `1e3`, `2.5e-10`. IEEE double. Needs a digit after `.` | 3 |
-| String | `"double quotes only"`, may span lines. UTF-8, indexed by code point. Immutable | 4 |
+| Int | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000`. Signed 64-bit. Decimal, hex (`0x`/`0X`), octal (`0o`/`0O`) and binary (`0b`/`0B`); internal `_` digit separators allowed. A literal of 2^63 or more is a SyntaxError | 2 |
+| Float | `1.5`, `1e3`, `2.5e-10`, `3.141_592`. IEEE double. Needs a digit after `.`; internal `_` digit separators allowed | 3 |
+| String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends; embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
 | List | `[1, "a", [2]]`, trailing comma allowed. Shared by reference | 5 |
 | Byte list | No literal: `bytes_repeat(0, n)`, `to_bytes(x)`. A list that holds only Ints 0..255, one byte each | 5 |
 | Dict | `{name: 1, "two words": 2}`. Keys are identifiers or string literals, always strings at run time. Insertion ordered. Shared by reference | 6 |
 | Frozen dict | `freeze(d)`: read only, shallowly | 6 |
-| Proc | A top-level or nested `proc`, or a closure | 7 |
+| Proc | A top-level, nested, or anonymous `proc(...) { ... }`, or a closure | 7 |
 
-String escapes: `\n \t \r \\ \" \' \0`. Any other backslash stays as
-written (`"\d"` is two characters). There is no `\x` or `\u`: build
-other characters with `bytes_to_string([...])`.
+String escapes: `\n \t \r \\ \" \' \0`, `\xNN` (two hex digits, code
+point `0..255` encoded as UTF-8), `\uNNNN` (four hex digits) and
+`\u{H...}` (1–6 hex digits, Unicode scalar value `0..0x10FFFF`,
+excluding UTF-16 surrogates `0xD800..0xDFFF`). Invalid `\x` or `\u`
+escapes are a SyntaxError. Any other backslash stays as written (`"\d"`
+is two characters).
+
+Interpolated strings: `f"hello {name}, {1 + 2}"` evaluates expressions
+inside `{...}` and concatenates their string forms (matching
+`"" + expr`). Double braces `{{` and `}}` give literal `{` and `}`;
+an empty `{}` or lone `}` is a SyntaxError. Standard escapes and nested
+`f"..."` strings work inside them.
 
 How values print with `emit`: strings without quotes, also inside
 lists (`[1, a, [2], {k: v}]`); floats always with a `.` (`2.0`,
@@ -51,21 +60,23 @@ lists (`[1, a, [2], {k: v}]`); floats always with a `.` (`2.0`,
 ```omg
 alloc x := 1            # declare a name (and give it a value)
 x := x + 1              # assign to a name that exists
+x += 1                  # compound assignment (+= -= *= /= //= %= &= |= ^= <<= >>=)
 alloc xs := [0, 0]
 xs[0] := 5              # store into a list, byte list or dict
+xs[0] += 1              # compound assignment on index or attr (target evaluated once)
 alloc d := {}
 d.key := 5              # same as d["key"] := 5
 emit x                  # print the value and a newline
 
-proc add(a, b) {        # fixed number of parameters, no defaults
-    return a + b        # `return` needs a value: `return false`, not `return`
+proc add(a, b,) {       # fixed parameters, no defaults; trailing comma allowed
+    return a + b        # `return` needs a value: `return none`, not `return`
 }
-add(1, 2)               # an expression statement must be a call chain
-                        # starting with a name: f(x), m.helper(x), xs[0](x)
+add(1, 2,)              # trailing comma allowed; expression statement must be
+                        # a call chain starting with a name: f(x), m.h(x), xs[0](x)
 
 if x < 2 {
     emit "small"
-} elif x == 2 {         # `} elif` and `} else` on the closing brace's line
+} elif x == 2 {         # `else if` also works; newlines allowed before elif/else
     emit "two"
 } else {
     emit "big"
@@ -73,21 +84,27 @@ if x < 2 {
 
 alloc i := 0
 loop i < 3 {            # the only conditional loop (no while)
-    i := i + 1
+    i += 1
 }
 loop true {             # endless loop
     break
 }
-for item in xs {        # a list, byte list or string (its characters)
+for item in xs {        # list, byte list, string (characters), or dict (keys)
     if item == 0 {
         continue
     }
     emit item
 }
+for idx, item in xs {   # (index, item) on list, byte list, or string
+    emit f"{idx}: {item}"
+}
+for k, v in d {         # (key, value) on dict, in insertion order
+    emit f"{k}={v}"
+}
 
 try {
     emit d.missing
-} except err {          # err is a string "Kind: message"
+} except err {          # err is a string "Kind: message"; newline before except ok
     emit err
 }
 try { emit d.missing } except { }   # the name may be left out
@@ -100,16 +117,17 @@ Rules:
 
 - `alloc` of a name already declared at the top level of the same file
   is a SyntaxError. Inside a proc, `alloc` again just rebinds.
-- `:=` to a name that was never declared raises UndefinedIdentError
-  when it runs.
+- `:=` and compound assignment (`+=`, etc.) to a name that was never
+  declared raise UndefinedIdentError when they run. For `a[i] += v` and
+  `a.k += v`, the base object and index are evaluated once.
 - `return` outside a proc is a SyntaxError.
 - A call to a top-level proc with the wrong number of arguments is a
   SyntaxError at compile time. Through a value (a closure, a module
   member) it is a TypeError at run time.
 - A call to a name that is never defined compiles, and raises
-  UndefinedIdentError only when reached.
-- `for` over a dict fails (it indexes by number). Walk
-  `dict_keys(d)` instead.
+  UndefinedIdentError only when reached. Run `omg --check file.omg`
+  to check for undefined names and static-module missing exports or
+  wrong arities without running the program.
 
 ## Expressions and precedence
 
@@ -142,41 +160,51 @@ Bool against an Int and raises TypeError.
   joined (`"a" + 1` is `a1`, `"x" + [1]` is `x[1]`). Two lists (or byte
   lists) are joined into a new one. Otherwise numeric.
 - `- * // %` and the bit operators coerce their operands to numbers:
-  `"5" - 2` is `3`, `true + 1` is `2`, `"a" * 3` is a TypeError. There
-  is no string or list repetition; use `list_repeat`.
+  `"5" - 2` is `3`, `true + 1` is `2`, `"a" * 3` is a TypeError.
+  `none` and lists raise TypeError in arithmetic everywhere (`none + 1`,
+  `[1] + 1`), and `floor`/`ceil`/`round` reject non-numbers such as
+  Bool or String with TypeError. There is no string or list repetition;
+  use `list_repeat`.
 - `/` always gives a Float (`10 / 5` is `2.0`). `//` and `%` floor
   (`-7 // 2` is `-4`, `-7 % 3` is `2`, the sign follows the divisor).
   On Floats they give Floats (`7.5 // 2` is `3.0`).
 - Division or modulo by zero, Int or Float, raises ZeroDivisionError.
-- Int `+ - *` that overflows 64 bits raises ValueError on the VM and
-  in machine code; C and JavaScript output do not check. `<<` wraps silently (`1 << 63` is the most negative
-  Int). `>>` is arithmetic. `~` is bitwise NOT.
+- Signed 64-bit Int overflow on `+`, `-`, `*`, unary `-`, `abs`, `//`
+  (`INT64_MIN // -1`) and `pow` raises ValueError on all four back
+  ends; `INT64_MIN % -1` is `0` everywhere. `<<` wraps silently
+  (`1 << 63` is the most negative Int). `>>` is arithmetic. `~` is
+  bitwise NOT.
 - Int mixed with Float gives Float.
 
 ### Logic and comparison
 
 - `and`, `or` short-circuit and always give a Bool (`0 or ""` is
   `false`, not `""`). `not x` is a Bool.
-- Falsy: `false`, `0`, `0.0`, `""`, `[]`, `{}`, none. All else is
+- Falsy: `false`, `0`, `0.0`, `""`, `[]`, `{}`, `none`. All else is
   truthy.
 - `==` and `!=` compare structure: `[1, 2] == [1, 2]`,
-  `{a: 1} == {a: 1}`, `1 == 1.0` are true. `1 == true`, `3 == "3"` and
-  `[] == false` are false. A byte list equals a plain list with the
-  same numbers.
-- `< <= > >=` work on two numbers or two strings (byte order). Anything
-  else is TypeError.
+  `{a: 1} == {a: 1}`, `1 == 1.0` are true. Int vs Float comparisons are
+  exact even above `2^53` (`9007199254740993 == 9007199254740992.0` is
+  `false`). `1 == true`, `3 == "3"` and `[] == false` are false. A byte
+  list equals a plain list with the same numbers.
+- `< <= > >=` work on two numbers (Int/Float only; Bool raises
+  TypeError everywhere) or two strings (UTF-8 byte / code-point order).
+  With `NaN`, `< <= > >= ==` are all `false` and `nan != nan` is `true`.
+  Anything else is TypeError.
 
 ### Indexing and slicing
 
 - Lists, byte lists and strings: `x[i]`, negative counts from the end.
   Out of range raises IndexError.
-- Slices `x[a:b]` and `x[a:]`. The start is required (`x[0:3]`, not
-  `x[:3]`); there is no step. Slices clamp to the length and always
-  copy. `x[0:0]` is an empty value of the same kind.
+- Slices `x[a:b]`, `x[a:]`, `x[:b]`, and `x[:]`. Omitting the start
+  defaults to `0`; omitting the end defaults to `length(x)`. There is
+  no step. Slices clamp to the length and always copy. `x[0:0]` is an
+  empty value of the same kind.
 - Strings cannot be assigned into (`s[0] := "z"` is a TypeError).
 - Dicts: `d["k"]` and `d.k` are the same. A missing key raises
   KeyError; test with `has_key(d, "k")`. A non-string index is turned
-  into text: `d[1]` is `d["1"]`. Keys cannot be removed.
+  into text: `d[1]` is `d["1"]`. Remove a key in place with
+  `dict_delete(d, "k")`.
 
 ## Procs, scope and closures
 
@@ -189,8 +217,10 @@ Bool against an Int and raises TypeError.
   proc: `alloc g := "add"  g(1, 2)` works. Builtins cannot be used as
   values (`alloc f := length` raises UndefinedIdentError); wrap one in
   a proc.
-- There are no anonymous procs or lambdas. Declare a nested `proc` and
-  use its name.
+- Anonymous inline procs work in any expression position:
+  `alloc double := proc(x) { return x * 2 }`, or passed directly as a
+  callback. They capture enclosing locals by reference under the same
+  declared-above rule as named nested procs.
 - A nested proc captures the enclosing proc's locals **by reference**
   (they share the variable). It may only use enclosing locals declared
   **above** it: using one declared further down is a SyntaxError
@@ -203,8 +233,10 @@ Bool against an Int and raises TypeError.
   turn, so closures made in different turns see different values. At
   the top level the name is a single global, so they all see the last
   value.
-- `return f(x)` to a top-level proc outside a `try` is a real tail call
-  in the VM, machine code and C (unbounded depth); not in JavaScript.
+- `return f(x)` to a top-level proc — or to an exported proc of a
+  static import alias (`return m.f(x)`) — outside a `try` is a real
+  tail call in the VM, machine code and C (unbounded depth); not in
+  JavaScript.
 
 The object pattern used across the repository: state in locals,
 methods as nested procs, a frozen dict of them returned.
@@ -213,11 +245,7 @@ methods as nested procs, a frozen dict of them returned.
 proc make_stack() {
     alloc items := []
     proc push(v) { append(items, v) }
-    proc pop() {
-        alloc v := items[length(items) - 1]
-        items := items[0:length(items) - 1]
-        return v
-    }
+    proc pop() { return list_pop(items) }
     proc size() { return length(items) }
     return freeze({push: push, pop: pop, size: size})
 }
@@ -246,8 +274,11 @@ emit shapes.area(3)
   or keep state in a list or dict and change it in place.
 - Inside the module, its names are renamed `__mod_N__name`; that is
   what you see when you print the alias.
-- Calls through an alias are slower than direct calls (a dict lookup
-  and a call by value).
+- Calls through an unconditional, unreassigned, unshadowed top-level
+  import alias (`alias.proc(...)` with matching arity) compile directly
+  to `CALL`/`TCALL` with no dict-lookup overhead. Reassigned, shadowed,
+  or conditional aliases — as well as wrong-arity calls and calls to
+  non-proc exports — fall back to dynamic `ATTR` + `CALL_VALUE`.
 
 ## Errors
 
@@ -284,8 +315,9 @@ override it (see [pitfalls.md](pitfalls.md)).
 | Call | Result |
 | ---- | ------ |
 | `length(x)` | length of a string (code points), list, byte list, or entries of a dict |
-| `chr(n)` | one-character string for byte `n`. Keep to 0..255: above that the VM, machine code and C wrap (`chr(300)` is `,`) and JavaScript gives code point 300 |
+| `chr(n)` | one-character string for Unicode scalar value `n` (`0..0x10FFFF`, excluding UTF-16 surrogates `0xD800..0xDFFF`). Inverse of `ascii` on all back ends; out of range raises ValueError, non-int raises TypeError |
 | `ascii(c)` | code point of a one-character string (`ascii("é")` is 233) |
+| `str_find(s, sub)` / `str_find(s, sub, start)` | code-point index of first occurrence of `sub` in `s` at or after `start` (negative counts from end), or `-1`. NUL-safe |
 | `string_bytes(s)` | UTF-8 bytes of `s` as a byte list |
 | `bytes_to_string(b)` | string from a byte list or list of bytes (UTF-8 not validated) |
 | `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")` and `int(" 12 ")` are TypeError |
@@ -309,17 +341,22 @@ override it (see [pitfalls.md](pitfalls.md)).
 | Call | Result |
 | ---- | ------ |
 | `append(xs, v)` | adds to the end in place (list or byte list) |
+| `list_pop(xs)` / `list_pop(xs, index)` | removes and returns the last item (O(1)) or item at `index` (negative counts from end) in place on a list or byte list; empty or out of range raises IndexError |
+| `list_truncate(xs, n)` | shortens a list or byte list in place to at most `n` items (no-op if `n >= length(xs)`); raises ValueError if `n < 0`; returns `none` |
+| `list_join(parts, sep)` | joins a plain list of strings with separator `sep` in linear time (NUL-safe; rejects byte lists or non-string items with TypeError) |
 | `list_repeat(v, n)` | new list of `n` copies of `v` |
 | `bytes_repeat(v, n)` | new byte list of `n` copies of `v` (0..255) |
 | `to_bytes(x)` | new byte list from a list of 0..255, a string's UTF-8, or a byte list. `to_bytes([])` is an empty one |
 | `bytes_copy(src, from, dst, to, count)` | copy bytes between byte lists (may overlap, never grows `dst`, no negative indexes) |
 | `dict_keys(d)` | list of keys in insertion order |
 | `has_key(d, k)` | Bool; `false` if `d` is not a dict |
+| `dict_delete(d, k)` | deletes key `k` from dict `d` in place preserving insertion order; returns `true` if deleted, `false` if absent; raises FrozenWriteError on a frozen dict |
 | `freeze(d)` | read-only dict (writes raise FrozenWriteError); shallow |
 
 A byte list behaves like a list (index, slice, `for`, `length`,
-`append`, `+`, printing) but storing anything other than an Int 0..255
-raises (ValueError or TypeError; nothing wraps). Reading gives an Int.
+`append`, `list_pop`, `list_truncate`, `+`, printing) but storing
+anything other than an Int 0..255 raises (ValueError or TypeError;
+nothing wraps). Reading gives an Int.
 `bytes + bytes` is a byte list; mixing with a plain list gives a plain
 list; `[] + b` turns one into a plain list.
 
@@ -336,7 +373,7 @@ list; `[] + b` turns one into a plain list.
 | `file_size(p)`, `file_mtime(p)` | bytes; ms since 1970. Missing path raises ValueError |
 | `read_dir(p)` | sorted entry names, no `.` or `..` |
 | `make_dir(p)` | like `mkdir -p` |
-| `chmod(p, mode)` | permission bits as an Int (`493` is `0o755`); Windows only checks the file exists |
+| `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
 There is no `write_file`: open, write, close.
 
@@ -384,11 +421,10 @@ cannot be used as values either.
 
 Do not write these; they do not parse or do not exist:
 
-`while` (use `loop`), `else if` (use `elif`), `!` (use `not`), `**`
-(use `pow`), `+=` and other compound assignment, `;`, single-quoted
-strings, string interpolation or formatting, `x[:n]` (write `x[0:n]`),
-slice steps, hex literals (`0xff` lexes as `0` then the name `xff`),
-`none`/`null`/`nil` literals, default or variadic parameters, bare
-`return`, lambdas, classes, methods on strings or lists (`s.upper()`,
-`xs.push()`), `del` or key removal, `switch`/`match`, tuples, sets,
-integer-keyed dict literals (`{1: 2}`), a trailing comma in a call.
+`while` (use `loop`), `!` (use `not`), `**` (use `pow`), `;`,
+single-quoted strings, slice steps, `null`/`nil` (use `none`),
+default or variadic parameters, bare `return`, Python-style `lambda`
+or arrow functions (use `proc(x) { ... }`), classes, methods on
+strings or lists (`s.upper()`, `xs.push()`), `del` statement (use
+`dict_delete` / `list_pop`), `switch`/`match`, tuples, sets,
+integer-keyed dict literals (`{1: 2}`).
