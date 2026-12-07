@@ -1,6 +1,6 @@
 # OMG Boy (`omggb`)
 
-A hardware-accurate **Game Boy (DMG)**, **Game Boy Color (GBC)**, and **Game Boy Advance (GBA)** emulator written entirely in OMG — Sharp SM83 + ARM7TDMI CPUs, MMU/MBC1–5 + RTC, GBA Flash/SRAM/EEPROM/GPIO RTC, scanline PPUs (GB/GBC + GBA Modes 0–5, Affine, Windows & Blending), stereo APUs (GB PSG + GBA Direct Sound DMA FIFOs), HLE GBA BIOS, SM83 & ARM/THUMB assemblers, PNG encoder, TCP Game Link Cable, and interactive window/audio frontend — with zero external libraries.
+A hardware-accurate **Game Boy (DMG)**, **Game Boy Color (GBC)**, and **Game Boy Advance (GBA)** emulator written entirely in OMG — Sharp SM83 + ARM7TDMI CPUs, MMU/MBC1–5 + RTC, GBA Flash/SRAM/EEPROM/GPIO RTC, scanline PPUs (GB/GBC + GBA Modes 0–5, Affine, Windows & Blending), stereo APUs (GB PSG + GBA Direct Sound DMA FIFOs), HLE GBA BIOS, SM83 & ARM/THUMB assemblers, PNG encoder, TCP Game Link Cable, and a full desktop GUI frontend with menus, file browser, and live status bar — with zero external libraries.
 
 Compiled with `omg --build`, `omggb` produces a single standalone ~3.8 MB native executable that runs both bundled games at **60 FPS with stereo audio** interactively, and headlessly at **1,400–1,500+ FPS** for **STAR BOY** (GBC) and **420–435+ FPS** for **HYPER STAR ADVANCE** (GBA).
 
@@ -61,7 +61,7 @@ Export **HYPER STAR ADVANCE** as a genuine standalone `.gba` ROM with valid Nint
 
 ### Run Your Own `.gb`, `.gbc`, or `.gba` ROMs
 
-`omggb` automatically detects Game Boy, Game Boy Color, and Game Boy Advance cartridges (by `.gba` extension or GBA cartridge header/Nintendo logo) and adjusts resolution (`160×144` at default `4×` scale `640×576` for GB/GBC; `240×160` at default `3×` scale `720×480` for GBA):
+`omggb` automatically detects Game Boy, Game Boy Color, and Game Boy Advance cartridges (by `.gba` extension or GBA cartridge header/Nintendo logo) and adjusts resolution (`160×144` at default `4×` scale → `640×626` with GUI chrome or `640×576` with `--no-ui` for GB/GBC; `240×160` at default `3×` scale → `720×530` with GUI chrome or `720×480` with `--no-ui` for GBA):
 
 ```sh
 ./omggb path/to/game.gba
@@ -71,7 +71,31 @@ Export **HYPER STAR ADVANCE** as a genuine standalone `.gba` ROM with valid Nint
 ./omggb path/to/dual_mode.gbc --dmg            # Force classic DMG hardware mode
 ./omggb path/to/homebrew.bin --gba             # Force GBA hardware mode
 ./omggb path/to/game.gba --mute                # Run without audio device
+./omggb path/to/game.gba --no-ui               # Borderless game-only window (no menus/status bar)
 ```
+
+---
+
+## Desktop GUI
+
+Interactive launches open with OMG Boy's built-in desktop interface (`tools/gb/ui.omg`), featuring a dark-mode top menu bar, live bottom status bar (system badge, ROM title, status pills, active save slot, toast notifications, and live FPS), integer or aspect-fit viewport scaling, and interactive modals. Pass `--no-ui` to launch a raw borderless game-only window instead, or press `F11` at any time to toggle the menu bar.
+
+### Menus
+
+| Menu | Highlights |
+| ---- | ---------- |
+| **File** | **Open ROM...** (`Ctrl+O`), **Load GBA BIOS...** (16 KB real BIOS), launch bundled **STAR BOY (GBC)** or **HYPER STAR ADVANCE (GBA)** demos, **ROM Info...** (`Ctrl+I`), **Save Screenshot** (`F12`), recent ROMs list, and **Quit** (`Ctrl+Q`) |
+| **Emulation** | **Pause / Resume** (`Space`), **Step Frame** (`.`), **Reset** (`F2`), **Fast Forward** (`Tab`), and live **Mode: Auto / Force DMG / Force GBC** switching on GB/GBC ROMs |
+| **State** | **Quick Save** (`F5`) / **Quick Load** (`F8`) for the active slot, plus clickable **Save Slot 1–5** and **Load Slot 1–5** with live `[Saved]` / `[Empty]` indicators |
+| **Video** | Live **DMG palette swatches** (Classic Olive, Pocket Gray, Mint, Amber, SGB Warm) or **LCD Color Corrected / Raw RGB** toggle for GBC/GBA, **Integer Scaling**, **Status Bar**, and **Hide Menu Bar** (`F11`) |
+| **Audio** | **Mute Sound** (`M`) and live audio output status (`44.1 kHz Stereo (Active)` / `Audio Muted` / `No Audio Device`) |
+| **Help** | **Controls & Shortcuts...** (`F1`) and **About OMG Boy...** |
+
+### Built-In File Browser (`Ctrl+O`)
+
+- Click **File > Open ROM...** (or press `Ctrl+O`) or **File > Load GBA BIOS...** to hot-load `.gb`, `.gbc`, `.gba`, `.sgb`, or 16 KB GBA BIOS files live without restarting.
+- Switching ROMs automatically flushes the current game's battery `.sav` before loading, validates ROM/BIOS size before replacing the active game, and displays inline errors inside the browser on invalid files.
+- Supports **Up** / **Home** navigation, clickable **Windows drive pills** (`C:`, `D:`, ...), **ROMs Only / All Files** filtering, live **Find** search filtering, keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Enter`/`Backspace`/`Tab`), and direct **Path** editing with `Ctrl+V` clipboard paste.
 
 ---
 
@@ -108,9 +132,14 @@ Both primary and alternate keys can be held simultaneously without dropping butt
 | `F8` | **Load state** from `<rom>.state<slot>` |
 | `F12` | Save native-resolution PNG **screenshot** (`160×144` GB/GBC, `240×160` GBA) to `<rom>_shot_<N>.png` |
 | `F2` | **Hard reset** console (preserves battery save data) |
-| `Escape` | Flush battery `.sav` and **quit** cleanly |
+| `Ctrl+O` | Open the built-in **File Browser** (`File > Open ROM...`) |
+| `Ctrl+I` | Open the **ROM Information** modal |
+| `F1` | Open / close the **Controls & Shortcuts** modal |
+| `F11` | **Hide / Show Menu Bar** |
+| `Ctrl+Q` | Flush battery `.sav` and **quit** cleanly |
+| `Escape` | Close an open menu/modal, or flush battery `.sav` and **quit** when none is open |
 
-Status notifications (palette/color mode changes, save/load confirmations, screenshots, link connections) appear briefly in the window title bar alongside the active hardware tag (`[DMG]`, `[GBC]`, or `[GBA]`).
+Status notifications (palette/color mode changes, save/load confirmations, screenshots, ROM loads, link connections) appear in both the bottom status bar and the window title bar alongside the active hardware tag (`[DMG]`, `[GBC]`, or `[GBA]`).
 
 ### DMG Palettes & GBC / GBA Color Modes (`--palette N` / `P`)
 
@@ -253,9 +282,10 @@ frames=60 fb_crc=0xae3b2c8c audio_crc=0x5465568b serial=none fps=425.5
 | `--gbc` | Force Game Boy Color (GBC) hardware mode |
 | `--gba` | Force Game Boy Advance (GBA) hardware mode |
 | `--bios <path>` | Load a real 16 KB GBA BIOS binary instead of the built-in HLE BIOS |
-| `--scale N` | Initial window scale `1..8` (default `4` → `640×576` GB/GBC; `3` → `720×480` GBA) |
+| `--scale N` | Initial window scale `1..8` (default `4` → `640×626` GUI / `640×576` `--no-ui` GB/GBC; `3` → `720×530` GUI / `720×480` `--no-ui` GBA) |
 | `--palette N` | Initial DMG palette `0..4` or GBC/GBA color mode (`0` = LCD, `1` = Raw RGB) |
 | `--mute` | Disable audio output and pace via wall clock |
+| `--no-ui` | Launch interactive window in raw borderless game-only mode (no menu bar or status bar) |
 | `--frames N` | Run `N` frames headlessly (no window or audio) and exit `0` |
 | `--screenshot <out.png>` | Save final native-resolution PNG after headless run (defaults to `60` frames) |
 | `--crc` | Print `frames= fb_crc= audio_crc= serial= fps=` summary after headless run |
@@ -274,7 +304,8 @@ Everything under `tools/gb/` is written in pure OMG with zero third-party depend
 | ---- | ---- |
 | `tools/gb/core.omg` | Hardware-accurate DMG + GBC emulation core in a single hot-path module: full Sharp SM83 CPU (all 256 base + 256 `CB` opcodes, HALT bug, EI delay, GBC double-speed `KEY1`), MMU + MBC1/2/3/5 + MBC3 RTC, falling-edge `DIV`/`TIMA` timer, scanline PPU (BG/Window/10-sprite OAM, GBC VRAM banking, 15-bit RGB555 CRAM palettes with LCD correction, GDMA/HDMA), 4-channel stereo APU at 44,100 Hz (sweep pulse, pulse, Wave RAM, LFSR noise + DC-blocking high-pass filter), serial link hooks, `"OGBS"` save states, and IEEE 802.3 CRC-32 helpers. |
 | `tools/gb/gba_core.omg` | Complete commercial-ROM-capable Game Boy Advance emulation core in a single hot-path module: full 32-bit ARM + 16-bit THUMB ARM7TDMI CPU with banked modes & interworking, event-driven scheduler, full memory bus with BIOS protection & open bus, scanline PPU supporting Modes 0–5, regular & affine BGs/sprites, Mosaic, WIN0/WIN1/OBJWIN, and alpha/brightness blending, 4 DMA channels, 4 prescaled/cascading timers, Direct Sound FIFO A/B + legacy PSG stereo APU at 44,100 Hz, built-in HLE BIOS (plus 16 KB real BIOS loading), SRAM/Flash64/Flash128/EEPROM + Seiko S-3511A GPIO RTC, atomic `"OGAS"` v1 save states, and CRC-32 helpers. |
-| `tools/gb/omggb.omg` | Unified interactive, headless, and TCP-linked emulator frontend for DMG, GBC, and GBA: CLI parser, auto-detection, GB/GBC & GBA header inspectors, unified core dispatch, battery `.sav` persistence, 5-slot save states, 59.73 FPS audio-clock & wall-clock frame pacing, 8-button GB/GBC & 10-button GBA dual-key normalized joypad + `keyup` handling, turbo fast-forward, title-bar status toasts, and GB/GBC non-blocking 2-byte TCP Game Link Cable networking. |
+| `tools/gb/omggb.omg` | Unified interactive, headless, and TCP-linked emulator frontend for DMG, GBC, and GBA: CLI parser, auto-detection, GB/GBC & GBA header inspectors, unified core dispatch, live ROM/BIOS/mode hot-loading, battery `.sav` persistence, 5-slot save states, 59.73 FPS audio-clock & wall-clock frame pacing, 8-button GB/GBC & 10-button GBA dual-key normalized joypad + `keyup` handling, turbo fast-forward, desktop GUI event/render wiring (`--no-ui` fallback), and GB/GBC non-blocking 2-byte TCP Game Link Cable networking. |
+| `tools/gb/ui.omg` | Zero-dependency desktop GUI engine for `omggb`: built-in 7×11 bitmap font, procedural pixel icons & live 4-color DMG palette swatches, specialized 1×/2×/3×/4× + LUT viewport blitter, 6 dynamic dropdown menus (`File`, `Emulation`, `State`, `Video`, `Audio`, `Help`), live status bar, cross-platform File Browser modal (drive pills, search filter, `Ctrl+V` path paste), and ROM Info / Controls / About modals. |
 | `tools/gb/asm.omg` | Two-pass Sharp SM83 (Game Boy) macro assembler supporting full instruction set, local `.labels`, expressions, `equ`/`org`/`db`/`dw`/`ds`, and automatic Nintendo logo + header/global ROM checksum patching. |
 | `tools/gb/gba_asm.omg` | Two-pass ARM7TDMI (ARM + THUMB) assembler & GBA ROM builder supporting full ARM/THUMB mnemonics, `.arm`/`.thumb`/`.pool`/`.align`, literal pools, local `.labels`, and automatic 156-byte GBA Nintendo logo + header complement checksum generation. |
 | `tools/gb/demo.omg` | Source and asset generator for **STAR BOY**, a playable dual DMG+GBC arcade game with custom 8×8 pixel art, scrolling starfield, Window HUD, HRAM OAM DMA, and a 4-channel VBlank chiptune soundtrack. |

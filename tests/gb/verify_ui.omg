@@ -1,0 +1,858 @@
+;;;omg
+# Automated Headless Desktop GUI Verification Suite for OMG Boy (tools/gb/ui.omg)
+#
+# Exercises menus, dropdown hover/click/disable logic, DMG palette swatches,
+# File Browser modal (ROM & BIOS modes, live filtering, scroll clamp, double-click
+# guard, error banner, clipboard paste sanitization), ROM Info / Controls / About
+# modals, narrow 320x260 resize reachability, live GBA -> GBC viewport scaling,
+# PNG output validity, and 3x composite rendering throughput (>= 60 FPS).
+#
+# Usage:
+#   omg tests/gb/verify_ui.omg <menus|file_browser|modals_resize|bench|all> [fixture_dir]
+
+import "../../tools/gb/ui.omg" as ui
+import "../../tools/gb/core.omg" as gb
+import "../../tools/gb/demo.omg" as demo
+import "../../tools/gb/gba_core.omg" as gba
+import "../../tools/gb/gba_demo.omg" as gba_demo
+import "../../tools/gb/png.omg" as png
+
+# === Assertion & Harness Helpers =============================================
+
+alloc pass_cnt := 0
+alloc fail_cnt := 0
+alloc fail_msgs := []
+
+proc reset_counts() {
+    pass_cnt := 0
+    fail_cnt := 0
+    list_truncate(fail_msgs, 0)
+    return none
+}
+
+proc check_eq(label, got, want) {
+    if got == want {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: got={got} want={want}")
+    }
+    return none
+}
+
+proc check_true(label, cond) {
+    if cond {
+        pass_cnt += 1
+    } else {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}")
+    }
+    return none
+}
+
+proc check_list_eq(label, got, want) {
+    if type_of(got) != 5 {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: expected list, got={got}")
+        return none
+    }
+    if length(got) != length(want) {
+        fail_cnt += 1
+        append(fail_msgs, f"FAIL {label}: len got={length(got)} want={length(want)} got={got}")
+        return none
+    }
+    alloc i := 0
+    alloc n := length(want)
+    loop i < n {
+        if got[i] != want[i] {
+            fail_cnt += 1
+            append(fail_msgs, f"FAIL {label}[{i}]: got={got[i]} want={want[i]} (full={got})")
+            return none
+        }
+        i += 1
+    }
+    pass_cnt += 1
+    return none
+}
+
+proc report_suite(name) {
+    if fail_cnt == 0 {
+        emit f"PASS {name} ({pass_cnt} checks)"
+        return true
+    }
+    for msg in fail_msgs {
+        emit msg
+    }
+    emit f"FAIL {name} ({fail_cnt} failed, {pass_cnt} passed)"
+    return false
+}
+
+# === Live Emulator Frame & Pixel Inspection Helpers ==========================
+
+alloc cached_gba_fb := []
+alloc cached_gbc_fb := []
+
+proc get_live_gba_fb() {
+    if length(cached_gba_fb) == 240 * 160 {
+        return cached_gba_fb
+    }
+    alloc rom := gba_demo.build_demo_rom()
+    gba.load_rom(rom)
+    alloc f := 0
+    loop f < 6 {
+        gba.step_frame()
+        f += 1
+    }
+    cached_gba_fb := gba.get_fb()[:]
+    return cached_gba_fb
+}
+
+proc get_live_gbc_fb() {
+    if length(cached_gbc_fb) == 160 * 144 {
+        return cached_gbc_fb
+    }
+    alloc rom := demo.build_demo_rom()
+    gb.init(rom)
+    alloc f := 0
+    loop f < 6 {
+        gb.step_frame()
+        f += 1
+    }
+    cached_gbc_fb := gb.get_fb()[:]
+    return cached_gbc_fb
+}
+
+proc make_ui_state(sys, title) {
+    return {
+        system: sys,
+        title: title,
+        paused: false,
+        turbo: false,
+        muted: false,
+        audio_ok: true,
+        link_connected: false,
+        link_listening: false,
+        hw_mode: "auto",
+        palette_idx: 0,
+        active_slot: 1,
+        slots_exist: [false, false, false, false, false],
+        fps_text: "60.0",
+        toast: "",
+        recent_roms: [],
+        info_rows: [],
+    }
+}
+
+proc count_nonzero_in_rect(buf, stride, rx, ry, rw, rh) {
+    alloc cnt := 0
+    alloc y := ry
+    alloc y1 := ry + rh
+    loop y < y1 {
+        alloc idx := y * stride + rx
+        alloc end := idx + rw
+        loop idx < end {
+            if buf[idx] != 0 {
+                cnt += 1
+            }
+            idx += 1
+        }
+        y += 1
+    }
+    return cnt
+}
+
+proc diff_pixel_count(a, b) {
+    alloc na := length(a)
+    alloc nb := length(b)
+    if na != nb {
+        return -1
+    }
+    alloc diff := 0
+    alloc i := 0
+    loop i < na {
+        if a[i] != b[i] {
+            diff += 1
+        }
+        i += 1
+    }
+    return diff
+}
+
+proc rect_contains_color(buf, stride, rx, ry, rw, rh, col) {
+    alloc y := ry
+    alloc y1 := ry + rh
+    loop y < y1 {
+        alloc idx := y * stride + rx
+        alloc end := idx + rw
+        loop idx < end {
+            if buf[idx] == col {
+                return true
+            }
+            idx += 1
+        }
+        y += 1
+    }
+    return false
+}
+
+proc check_valid_png(label, data, want_w, want_h) {
+    check_true(f"{label}: non-empty PNG bytes", type_of(data) == 5 and length(data) > 64)
+    if type_of(data) != 5 or length(data) <= 32 {
+        return none
+    }
+    alloc sig_ok := data[0] == 0x89 and data[1] == 0x50 and data[2] == 0x4E and data[3] == 0x47 and data[4] == 0x0D and data[5] == 0x0A and data[6] == 0x1A and data[7] == 0x0A
+    check_true(f"{label}: valid PNG signature", sig_ok)
+    alloc ihdr_ok := data[12] == 0x49 and data[13] == 0x48 and data[14] == 0x44 and data[15] == 0x52
+    check_true(f"{label}: valid IHDR tag", ihdr_ok)
+    alloc pw := (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19]
+    alloc ph := (data[20] << 24) | (data[21] << 16) | (data[22] << 8) | data[23]
+    check_eq(f"{label}: PNG width", pw, want_w)
+    check_eq(f"{label}: PNG height", ph, want_h)
+    return none
+}
+
+# Measure modal height directly from rendered canvas by finding top/bottom
+# horizontal COL_MODAL_BORDER (0x454C63) lines centered horizontally.
+proc measure_modal_border_height(buf, w, h) {
+    alloc border_col := 0x454C63
+    alloc x0 := w // 2 - 20
+    alloc x1 := w // 2 + 20
+    alloc top_y := -1
+    alloc bot_y := -1
+    alloc y := 0
+    loop y < h {
+        alloc row_off := y * w
+        alloc all_match := true
+        alloc x := x0
+        loop x < x1 {
+            if buf[row_off + x] != border_col {
+                all_match := false
+                break
+            }
+            x += 1
+        }
+        if all_match {
+            if top_y < 0 {
+                top_y := y
+            }
+            bot_y := y
+        }
+        y += 1
+    }
+    if top_y < 0 or bot_y < top_y {
+        return 0
+    }
+    return bot_y - top_y + 1
+}
+
+proc path_ends_with(path, suffix) {
+    alloc np := length(path)
+    alloc ns := length(suffix)
+    if np < ns {
+        return false
+    }
+    return path[np - ns:] == suffix
+}
+
+proc to_win_slashes(p) {
+    alloc out := []
+    for c in p {
+        if c == "/" {
+            append(out, "\\")
+        } else {
+            append(out, c)
+        }
+    }
+    return list_join(out, "")
+}
+
+proc is_windows_host() {
+    if length(current_dir) >= 2 and current_dir[1] == ":" {
+        return true
+    }
+    if str_find(current_dir, "\\") >= 0 {
+        return true
+    }
+    alloc ok := false
+    try {
+        ok := is_dir("C:/")
+    } except {
+        ok := false
+    }
+    return ok
+}
+
+proc write_dummy_file(path, payload) {
+    alloc fh := file_open(path, "wb")
+    file_write(fh, to_bytes(payload))
+    file_close(fh)
+    return none
+}
+
+proc default_fixture_dir() {
+    alloc ok_tmp := false
+    try {
+        ok_tmp := is_dir("/tmp")
+    } except {
+        ok_tmp := false
+    }
+    if ok_tmp {
+        return "/tmp/omg-gb-verify-ui-fixture"
+    }
+    # Derive user LocalAppData Temp on Windows from current_dir (e.g. C:\Users\<name>\...)
+    alloc idx := str_find(current_dir, "Users")
+    if idx >= 0 {
+        alloc rest := current_dir[idx + 6:]
+        alloc sep := str_find(rest, "\\")
+        alloc sep2 := str_find(rest, "/")
+        if sep < 0 or (sep2 >= 0 and sep2 < sep) {
+            sep := sep2
+        }
+        if sep > 0 {
+            alloc user_root := current_dir[:idx + 6 + sep]
+            alloc win_tmp := f"{user_root}/AppData/Local/Temp"
+            alloc ok_w := false
+            try {
+                ok_w := is_dir(win_tmp)
+            } except {
+                ok_w := false
+            }
+            if ok_w {
+                return f"{win_tmp}/omg-gb-verify-ui-fixture"
+            }
+        }
+    }
+    return "C:/Windows/Temp/omg-gb-verify-ui-fixture"
+}
+
+proc populate_fixture_dir(dir) {
+    make_dir(dir)
+    make_dir(f"{dir}/sub_folder")
+
+    # ROM files (18 total -> 20 entries with .. and sub_folder -> activates scrollbar)
+    write_dummy_file(f"{dir}/alpha beta.gba", "GBA_ALPHA_BETA_TEST_PAYLOAD_0001")
+    write_dummy_file(f"{dir}/alpha rom.gbc", "GBC_ALPHA_ROM_TEST_PAYLOAD_00002")
+    alloc k := 1
+    loop k <= 16 {
+        alloc tag := f"{k}"
+        if k < 10 {
+            tag := f"0{k}"
+        }
+        write_dummy_file(f"{dir}/rom_{tag}.gb", f"DMG_TEST_ROM_{tag}_PAYLOAD_00000")
+        k += 1
+    }
+    write_dummy_file(f"{dir}/sub_folder/nested.gb", "NESTED_ROM_PAYLOAD")
+
+    # BIOS & non-ROM files
+    write_dummy_file(f"{dir}/gba_bios.bin", "BIOS_TEST_BYTES_")
+    write_dummy_file(f"{dir}/readme.txt", "PLAIN_TEXT_FILE_")
+    return none
+}
+
+# === 1. Menus, Dropdowns, State Slots, DMG Swatches & Global Shortcuts =======
+
+proc test_menus() {
+    alloc gba_fb := get_live_gba_fb()
+    alloc st := make_ui_state("GBA", "HYPER STAR ADVANCE")
+
+    ui.init(720, 530, ".")
+    check_eq("init canvas width", ui.get_canvas_width(), 720)
+    check_eq("init canvas height", ui.get_canvas_height(), 530)
+    check_eq("init menu visible", ui.get_menu_visible(), true)
+    check_eq("init overlay inactive", ui.is_overlay_active(), false)
+
+    # Render live HYPER STAR ADVANCE 240x160 frame at 3x scale
+    alloc c0 := ui.render(gba_fb, 240, 160, st)
+    check_eq("canvas length 720*530", length(c0), 720 * 530)
+    check_list_eq("GBA 3x viewport rect", ui.get_viewport_rect(), [0, 28, 720, 480])
+    alloc vp_nz := count_nonzero_in_rect(c0, 720, 0, 28, 720, 480)
+    check_true(f"live GBA viewport has non-zero pixels ({vp_nz})", vp_nz > 5000)
+
+    alloc snap_closed := c0[:]
+
+    # Click File menu header (x=30, y=14)
+    alloc r_file := ui.handle_event(["down", 30, 14, 1], st, "")
+    check_list_eq("click File header consumes event", r_file, ["consumed"])
+    check_eq("File menu overlay active", ui.is_overlay_active(), true)
+    alloc c_file := ui.render(gba_fb, 240, 160, st)
+    check_true("File dropdown changes rendered canvas", diff_pixel_count(snap_closed, c_file) > 1000)
+    alloc snap_file := c_file[:]
+
+    # Hover over State menu header (x=174, y=14) -> switches cleanly to State dropdown
+    alloc r_hov := ui.handle_event(["move", 174, 14], st, "")
+    check_list_eq("hover State header consumes event", r_hov, ["consumed"])
+    check_eq("State dropdown stays active", ui.is_overlay_active(), true)
+    alloc c_state := ui.render(gba_fb, 240, 160, st)
+    check_true("State dropdown differs from File dropdown", diff_pixel_count(snap_file, c_state) > 1000)
+
+    # Click disabled empty Load Slot 1 (idx 9 -> y = 31 + 2*24 + 8 + 5*24 + 8 = 215..239 -> center 227)
+    alloc r_dis := ui.handle_event(["down", 180, 227, 1], st, "")
+    check_list_eq("clicking empty Load Slot 1 does not emit load_slot", r_dis, ["consumed"])
+    check_eq("clicking disabled item keeps State dropdown open", ui.is_overlay_active(), true)
+
+    # Click Save Slot 2 (idx 4 -> y = 31 + 2*24 + 8 + 24 = 111..135 -> center 123)
+    alloc r_save2 := ui.handle_event(["down", 180, 123, 1], st, "")
+    check_list_eq("clicking Save Slot 2 emits [save_slot, 2]", r_save2, ["save_slot", 2])
+    check_eq("clicking Save Slot 2 closes dropdown", ui.is_overlay_active(), false)
+
+    # Test State with populated slots_exist: [true, false, true, false, false]
+    st.slots_exist := [true, false, true, false, false]
+    ui.handle_event(["down", 174, 14, 1], st, "")
+    check_eq("reopened State dropdown active", ui.is_overlay_active(), true)
+    ui.render(gba_fb, 240, 160, st)
+
+    # Disabled Load Slot 2 (y = 239..263 -> center 251) must still be blocked
+    alloc r_dis2 := ui.handle_event(["down", 180, 251, 1], st, "")
+    check_list_eq("clicking empty Load Slot 2 stays consumed", r_dis2, ["consumed"])
+    check_eq("dropdown still open after disabled Load Slot 2", ui.is_overlay_active(), true)
+
+    # Enabled Load Slot 1 (y = 215..239 -> center 227) emits ["load_slot", 1]
+    alloc r_load1 := ui.handle_event(["down", 180, 227, 1], st, "")
+    check_list_eq("clicking saved Load Slot 1 emits [load_slot, 1]", r_load1, ["load_slot", 1])
+    check_eq("clicking Load Slot 1 closes dropdown", ui.is_overlay_active(), false)
+
+    # Open Video menu on DMG -> render all 5 DMG palette swatches & select Mint (index 2)
+    alloc st_dmg := make_ui_state("DMG", "STAR BOY")
+    st_dmg.palette_idx := 0
+    ui.handle_event(["down", 232, 14, 1], st_dmg, "")
+    check_eq("Video menu active on DMG", ui.is_overlay_active(), true)
+    alloc c_vid := ui.render(gba_fb, 240, 160, st_dmg)
+
+    # Verify all 5 DMG palette swatch primary shades render in the Video dropdown
+    check_true("DMG swatch 0 (Classic Olive) rendered", rect_contains_color(c_vid, 720, 200, 27, 260, 160, 0xE0F8D0))
+    check_true("DMG swatch 1 (Pocket Gray) rendered", rect_contains_color(c_vid, 720, 200, 27, 260, 160, 0xF8F8F8))
+    check_true("DMG swatch 2 (Mint) rendered", rect_contains_color(c_vid, 720, 200, 27, 260, 160, 0xE8F8E0))
+    check_true("DMG swatch 3 (Amber) rendered", rect_contains_color(c_vid, 720, 200, 27, 260, 160, 0xFFF0B0))
+    check_true("DMG swatch 4 (SGB Warm) rendered", rect_contains_color(c_vid, 720, 200, 27, 260, 160, 0xF8E8C8))
+
+    # Click Mint (item index 2 -> y = 31 + 2*24 = 79..103 -> center 91)
+    alloc r_mint := ui.handle_event(["down", 240, 91, 1], st_dmg, "")
+    check_list_eq("clicking DMG Mint palette emits [set_palette, 2]", r_mint, ["set_palette", 2])
+    check_eq("Video dropdown closes after palette pick", ui.is_overlay_active(), false)
+
+    # Test F11 hides & restores menu bar cleanly
+    alloc r_f11_off := ui.handle_event(["key", "f11", 0], st, "")
+    check_eq("F11 hides menu bar", ui.get_menu_visible(), false)
+    check_eq("F11 hide emits toast", r_f11_off[0], "toast")
+    ui.render(gba_fb, 240, 160, st)
+    check_list_eq("hidden menu shifts 3x viewport y to 14", ui.get_viewport_rect(), [0, 14, 720, 480])
+
+    # Clicking top bar area while hidden must not open a menu
+    ui.handle_event(["down", 30, 14, 1], st, "")
+    check_eq("hidden menu bar ignores header clicks", ui.is_overlay_active(), false)
+
+    alloc r_f11_on := ui.handle_event(["key", "f11", 0], st, "")
+    check_eq("second F11 restores menu bar", ui.get_menu_visible(), true)
+    check_eq("F11 show emits toast", r_f11_on[0], "toast")
+    ui.render(gba_fb, 240, 160, st)
+    check_list_eq("restored menu shifts 3x viewport back to y=28", ui.get_viewport_rect(), [0, 28, 720, 480])
+
+    # Direct toggle_menu_bar() API hides & restores cleanly
+    check_eq("toggle_menu_bar() hides bar", ui.toggle_menu_bar(), false)
+    check_eq("toggle_menu_bar() restores bar", ui.toggle_menu_bar(), true)
+
+    # Hovering a menu header switches cursor to hand; viewport area returns arrow
+    ui.handle_event(["move", 30, 14], st, "")
+    check_eq("cursor over menu header is hand", ui.get_cursor(), "hand")
+    ui.handle_event(["move", 360, 260], st, "")
+    check_eq("cursor over viewport is arrow", ui.get_cursor(), "arrow")
+
+    # Test Escape closes open dropdown (["consumed"]) and returns none when no overlay is open
+    ui.handle_event(["down", 30, 14, 1], st, "")
+    check_eq("File dropdown open before Escape", ui.is_overlay_active(), true)
+    alloc r_esc1 := ui.handle_event(["key", "escape", 0], st, "")
+    check_list_eq("Escape closes open dropdown with [consumed]", r_esc1, ["consumed"])
+    check_eq("overlay inactive after Escape", ui.is_overlay_active(), false)
+    alloc r_esc2 := ui.handle_event(["key", "escape", 0], st, "")
+    check_eq("Escape with no overlay returns none", r_esc2, none)
+
+    # Test Ctrl+Q emits ["quit"] (both closed and while an overlay is open)
+    alloc r_quit1 := ui.handle_event(["key", "q", 2], st, "")
+    check_list_eq("Ctrl+Q emits [quit]", r_quit1, ["quit"])
+    ui.handle_event(["down", 30, 14, 1], st, "")
+    alloc r_quit2 := ui.handle_event(["key", "q", 2], st, "")
+    check_list_eq("Ctrl+Q with open menu emits [quit]", r_quit2, ["quit"])
+    check_eq("Ctrl+Q clears active overlay", ui.is_overlay_active(), false)
+    return none
+}
+
+# === 2. File Browser Modal (ROM & BIOS Modes) ================================
+
+proc test_file_browser(fixture_dir) {
+    populate_fixture_dir(fixture_dir)
+
+    alloc gba_fb := get_live_gba_fb()
+    alloc st := make_ui_state("GBA", "HYPER STAR ADVANCE")
+
+    ui.init(720, 530, fixture_dir)
+    ui.render(gba_fb, 240, 160, st)
+
+    # Open File Browser via Ctrl+O (["key", "o", 2])
+    alloc r_open := ui.handle_event(["key", "o", 2], st, "")
+    check_list_eq("Ctrl+O consumes event", r_open, ["consumed"])
+    check_eq("Ctrl+O activates File Browser modal", ui.is_overlay_active(), true)
+
+    alloc c_fb := ui.render(gba_fb, 240, 160, st)
+    alloc fb_png := png.encode_png(c_fb, 720, 530)
+    check_valid_png("File Browser modal PNG", fb_png, 720, 530)
+
+    # Scroll to bottom & exercise wheel scroll clamp
+    ui.handle_event(["key", "end", 0], st, "")
+    ui.handle_event(["wheel", 200, 250, -5], st, "")
+    ui.render(gba_fb, 240, 160, st)
+    alloc r_last := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("End + wheel scroll clamp selects rom_16.gb (kind)", r_last[0], "open_rom")
+    check_true("End + wheel scroll clamp selects rom_16.gb (path)", path_ends_with(r_last[1], "rom_16.gb"))
+
+    # No false double-click after filter change:
+    # Return to top, single-click row 0 (y=182), immediately filter with "a"
+    # so row 0 becomes "alpha beta.gba", then immediately click row 0 again.
+    ui.handle_event(["key", "home", 0], st, "")
+    alloc r_clk0 := ui.handle_event(["down", 200, 182, 1], st, "")
+    check_list_eq("initial row 0 click consumed", r_clk0, ["consumed"])
+
+    # Type 'a' -> narrows list to [alpha beta.gba, alpha rom.gbc], resets last_click_idx
+    ui.handle_event(["key", "a", 0], st, "")
+    alloc r_after_filt := ui.handle_event(["down", 200, 182, 1], st, "")
+    check_list_eq("click row 0 right after filter change is NOT false double-click", r_after_filt, ["consumed"])
+
+    # Second immediate click on same row 0 with no filter change IS a genuine double-click
+    alloc r_dbl := ui.handle_event(["down", 200, 182, 1], st, "")
+    check_eq("genuine double-click emits open_rom", r_dbl[0], "open_rom")
+    check_true("genuine double-click opens alpha beta.gba", path_ends_with(r_dbl[1], "alpha beta.gba"))
+
+    # Live typing filter INCLUDING Space + scroll clamp from bottom
+    ui.handle_event(["key", "u", 2], st, "")    # Ctrl+U clears filter
+    ui.handle_event(["key", "end", 0], st, "")  # scroll to bottom (fb_scroll > 0)
+    ui.handle_event(["key", "a", 0], st, "")
+    ui.handle_event(["key", "l", 0], st, "")
+    ui.handle_event(["key", "p", 0], st, "")
+    ui.handle_event(["key", "h", 0], st, "")
+    ui.handle_event(["key", "a", 0], st, "")
+    ui.handle_event(["key", "space", 0], st, "")
+    ui.handle_event(["key", "r", 0], st, "")
+    ui.render(gba_fb, 240, 160, st)
+    alloc r_sp := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("filter with Space ('alpha r') emits open_rom", r_sp[0], "open_rom")
+    check_true("filter with Space matches alpha rom.gbc", path_ends_with(r_sp[1], "alpha rom.gbc"))
+
+    # Backspace 'r' and ' ' -> filter "alpha" matches [alpha beta.gba, alpha rom.gbc]
+    ui.handle_event(["key", "backspace", 0], st, "")
+    ui.handle_event(["key", "backspace", 0], st, "")
+
+    # Up / Down / Enter navigation
+    ui.handle_event(["key", "down", 0], st, "")
+    ui.handle_event(["key", "down", 0], st, "")   # clamp at end
+    alloc r_nav_down := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("Down + Enter emits open_rom", r_nav_down[0], "open_rom")
+    check_true("Down + Enter selects alpha rom.gbc", path_ends_with(r_nav_down[1], "alpha rom.gbc"))
+
+    ui.handle_event(["key", "up", 0], st, "")
+    ui.handle_event(["key", "up", 0], st, "")     # clamp at start
+    alloc r_nav_up := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("Up + Enter emits open_rom", r_nav_up[0], "open_rom")
+    check_true("Up + Enter selects alpha beta.gba", path_ends_with(r_nav_up[1], "alpha beta.gba"))
+
+    # set_modal_error("Invalid ROM") keeps modal open & visibly renders error banner
+    alloc snap_pre_err := ui.render(gba_fb, 240, 160, st)[:]
+    ui.set_modal_error("Invalid ROM")
+    check_eq("set_modal_error keeps modal open", ui.is_overlay_active(), true)
+    alloc c_err := ui.render(gba_fb, 240, 160, st)
+    check_true("set_modal_error changes rendered pixels", diff_pixel_count(snap_pre_err, c_err) > 500)
+    check_true("inline error banner background rendered", rect_contains_color(c_err, 720, 70, 43, 580, 444, 0x4A1D28))
+
+    # Ctrl+V quoted Windows-style path paste + multi-line paste sanitization
+    alloc target_rom := f"{fixture_dir}/alpha rom.gbc"
+    if is_windows_host() {
+        target_rom := to_win_slashes(target_rom)
+    }
+    alloc clip_path := f"\r\n  \"{target_rom}\"  \r\nIGNORED_SECOND_LINE\nTHIRD_LINE\n"
+    alloc r_paste := ui.handle_event(["key", "v", 2], st, clip_path)
+    check_list_eq("Ctrl+V path paste consumed", r_paste, ["consumed"])
+    ui.render(gba_fb, 240, 160, st)
+    alloc r_sub := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("quoted multi-line Ctrl+V path submit emits open_rom", r_sub[0], "open_rom")
+    check_eq("quoted multi-line Ctrl+V strips quotes & extra lines", r_sub[1], target_rom)
+
+    # Multi-line paste sanitization into Filter box (Tab from path -> filter)
+    ui.handle_event(["key", "tab", 0], st, "")
+    ui.handle_event(["key", "u", 2], st, "")
+    ui.handle_event(["key", "v", 2], st, "\n  alpha beta  \r\nSECOND_LINE_MUST_BE_DROPPED\n")
+    alloc r_fpaste := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("multi-line filter paste keeps only first line (kind)", r_fpaste[0], "open_rom")
+    check_true("multi-line filter paste matches alpha beta.gba", path_ends_with(r_fpaste[1], "alpha beta.gba"))
+
+    # Quoted Windows-style backslash path paste sanitization (exercised on all OSes)
+    ui.handle_event(["key", "tab", 0], st, "")   # filter -> list
+    ui.handle_event(["key", "v", 2], st, "  \"C:\\NoSuchFolder\\Demo Game.gbc\"\r\nsecond line\n")
+    alloc r_win_miss := ui.handle_event(["key", "enter", 0], st, "")
+    check_list_eq("nonexistent quoted Windows path stays open with error", r_win_miss, ["consumed"])
+    check_eq("modal stays open after nonexistent path submit", ui.is_overlay_active(), true)
+    alloc c_miss := ui.render(gba_fb, 240, 160, st)
+    check_true("nonexistent path shows inline error banner", rect_contains_color(c_miss, 720, 70, 43, 580, 444, 0x4A1D28))
+
+    # Hovering Path text box updates cursor to "text"
+    ui.handle_event(["move", 200, 120], st, "")
+    check_eq("cursor over File Browser path box is text", ui.get_cursor(), "text")
+
+    # Escape closes File Browser modal
+    alloc r_esc := ui.handle_event(["key", "escape", 0], st, "")
+    check_list_eq("Escape closes File Browser", r_esc, ["consumed"])
+    check_eq("File Browser closed after Escape", ui.is_overlay_active(), false)
+
+    # Test "bios" mode: [BIOS Only] vs [All Files] toggle & ["load_bios", path]
+    ui.open_file_dialog("bios", fixture_dir)
+    check_eq("BIOS dialog active", ui.is_overlay_active(), true)
+    alloc snap_bios := ui.render(gba_fb, 240, 160, st)[:]
+
+    # Under [BIOS Only], readme.txt is hidden (0 matches -> Enter stays consumed)
+    ui.handle_event(["key", "r", 0], st, "")
+    ui.handle_event(["key", "e", 0], st, "")
+    ui.handle_event(["key", "a", 0], st, "")
+    ui.handle_event(["key", "d", 0], st, "")
+    ui.handle_event(["key", "m", 0], st, "")
+    ui.handle_event(["key", "e", 0], st, "")
+    alloc r_bios_hide := ui.handle_event(["key", "enter", 0], st, "")
+    check_list_eq("BIOS Only hides readme.txt", r_bios_hide, ["consumed"])
+
+    # Clear filter and click [BIOS Only] -> [All Files] button at (594, 91)
+    ui.handle_event(["key", "u", 2], st, "")
+    alloc r_tog1 := ui.handle_event(["down", 594, 91, 1], st, "")
+    check_list_eq("clicking BIOS Only / All Files toggle consumed", r_tog1, ["consumed"])
+    alloc c_all_files := ui.render(gba_fb, 240, 160, st)
+    check_true("switching BIOS Only -> All Files updates rendered modal", diff_pixel_count(snap_bios, c_all_files) > 100)
+
+    # Now readme.txt is visible under [All Files] and emits ["load_bios", path]
+    ui.handle_event(["key", "r", 0], st, "")
+    ui.handle_event(["key", "e", 0], st, "")
+    ui.handle_event(["key", "a", 0], st, "")
+    ui.handle_event(["key", "d", 0], st, "")
+    ui.handle_event(["key", "m", 0], st, "")
+    ui.handle_event(["key", "e", 0], st, "")
+    alloc r_bios_all := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("All Files BIOS pick emits load_bios", r_bios_all[0], "load_bios")
+    check_true("All Files BIOS pick selects readme.txt", path_ends_with(r_bios_all[1], "readme.txt"))
+
+    # Toggle back to [BIOS Only], clear filter, select gba_bios.bin
+    ui.handle_event(["down", 594, 91, 1], st, "")
+    ui.handle_event(["key", "u", 2], st, "")
+    ui.handle_event(["key", "g", 0], st, "")
+    ui.handle_event(["key", "b", 0], st, "")
+    ui.handle_event(["key", "a", 0], st, "")
+    ui.handle_event(["key", "_", 0], st, "")
+    ui.handle_event(["key", "b", 0], st, "")
+    alloc r_bios_bin := ui.handle_event(["key", "enter", 0], st, "")
+    check_eq("BIOS Only pick emits load_bios", r_bios_bin[0], "load_bios")
+    check_true("BIOS Only pick selects gba_bios.bin", path_ends_with(r_bios_bin[1], "gba_bios.bin"))
+
+    # Dismiss BIOS modal via Escape
+    ui.handle_event(["key", "escape", 0], st, "")
+    check_eq("BIOS dialog closed after Escape", ui.is_overlay_active(), false)
+    return none
+}
+
+# === 3. ROM Info, Controls, About Modals, 320x260 Narrow Resize & GBC 4x =====
+
+proc test_modals_resize() {
+    alloc gba_fb := get_live_gba_fb()
+    alloc st := make_ui_state("GBA", "HYPER STAR ADVANCE")
+
+    ui.init(720, 530, ".")
+    alloc snap_base := ui.render(gba_fb, 240, 160, st)[:]
+
+    # ROM Info modal (Ctrl+I) with 2 rows -> compact height (160 px)
+    st.info_rows := [
+        ["Title", "HYPER STAR"],
+        ["Hardware", "GBA (240x160)"],
+    ]
+    alloc r_i2 := ui.handle_event(["key", "i", 2], st, "")
+    check_list_eq("Ctrl+I opens ROM Info modal", r_i2, ["consumed"])
+    check_eq("ROM Info (2 rows) active", ui.is_overlay_active(), true)
+    alloc c_i2 := ui.render(gba_fb, 240, 160, st)
+    check_true("ROM Info (2 rows) changes rendered canvas", diff_pixel_count(snap_base, c_i2) > 5000)
+    alloc h_i2 := measure_modal_border_height(c_i2, 720, 530)
+    check_eq("ROM Info (2 rows) uses compact 160px height", h_i2, 160)
+    alloc r_i2_esc := ui.handle_event(["key", "escape", 0], st, "")
+    check_list_eq("Escape dismisses ROM Info (2 rows)", r_i2_esc, ["consumed"])
+    check_eq("ROM Info (2 rows) closed", ui.is_overlay_active(), false)
+
+    # ROM Info modal (Ctrl+I) with 10 rows -> taller modal (310 px)
+    st.info_rows := [
+        ["Title", "HYPER STAR"],
+        ["Game Code", "HSTA"],
+        ["Maker Code", "OM"],
+        ["Hardware", "GBA (240x160)"],
+        ["ROM Size", "64 KB (65536 B)"],
+        ["Save Type", "SRAM 32K (32768 B)"],
+        ["RTC", "No"],
+        ["Header", "0x5A (OK)"],
+        ["Logo", "OK"],
+        ["BIOS", "HLE (built-in)"],
+    ]
+    ui.handle_event(["key", "i", 2], st, "")
+    check_eq("ROM Info (10 rows) active", ui.is_overlay_active(), true)
+    alloc c_i10 := ui.render(gba_fb, 240, 160, st)
+    alloc h_i10 := measure_modal_border_height(c_i10, 720, 530)
+    check_eq("ROM Info (10 rows) uses 310px height", h_i10, 310)
+    check_true("ROM Info 2-row height < 10-row height", h_i2 < h_i10)
+    ui.handle_event(["key", "escape", 0], st, "")
+    check_eq("ROM Info (10 rows) dismissed by Escape", ui.is_overlay_active(), false)
+
+    # Controls modal (F1)
+    alloc r_f1 := ui.handle_event(["key", "f1", 0], st, "")
+    check_list_eq("F1 opens Controls modal", r_f1, ["consumed"])
+    check_eq("Controls modal active", ui.is_overlay_active(), true)
+    alloc c_ctrl := ui.render(gba_fb, 240, 160, st)
+    check_true("Controls modal renders visibly", diff_pixel_count(snap_base, c_ctrl) > 5000)
+    check_eq("Controls modal height is 340px", measure_modal_border_height(c_ctrl, 720, 530), 340)
+    ui.handle_event(["key", "escape", 0], st, "")
+    check_eq("Controls modal dismissed by Escape", ui.is_overlay_active(), false)
+
+    # About modal (opened via Help menu -> About OMG Boy...)
+    ui.handle_event(["down", 344, 14, 1], st, "")
+    check_eq("Help dropdown opens", ui.is_overlay_active(), true)
+    alloc r_about := ui.handle_event(["down", 360, 67, 1], st, "")
+    check_list_eq("Help -> About OMG Boy opens modal", r_about, ["consumed"])
+    check_eq("About modal active", ui.is_overlay_active(), true)
+    alloc c_about := ui.render(gba_fb, 240, 160, st)
+    check_true("About modal renders visibly", diff_pixel_count(snap_base, c_about) > 5000)
+    check_eq("About modal height is 264px", measure_modal_border_height(c_about, 720, 530), 264)
+    ui.handle_event(["key", "escape", 0], st, "")
+    check_eq("About modal dismissed by Escape", ui.is_overlay_active(), false)
+
+    # Resize to narrow 320x260: all 6 menu headers must be clickable with zero IndexError
+    alloc r_rsz := ui.handle_event(["resize", 320, 260], st, "")
+    check_list_eq("resize 320x260 event consumed", r_rsz, ["consumed"])
+    check_eq("narrow canvas width 320", ui.get_canvas_width(), 320)
+    check_eq("narrow canvas height 260", ui.get_canvas_height(), 260)
+    alloc c_narrow_base := ui.render(gba_fb, 240, 160, st)[:]
+    check_eq("narrow canvas length 320*260", length(c_narrow_base), 320 * 260)
+
+    # Compact header centers at cw=320 (x=4, pad=4, gap=2):
+    # File[4..44]=24, Emulation[46..126]=86, State[128..176]=152,
+    # Video[178..226]=202, Audio[228..276]=252, Help[278..318]=298
+    alloc narrow_xs := [24, 86, 152, 202, 252, 298]
+    alloc menu_names := ["File", "Emulation", "State", "Video", "Audio", "Help"]
+    alloc mi := 0
+    loop mi < 6 {
+        ui.close_overlays()
+        ui.handle_event(["down", narrow_xs[mi], 14, 1], st, "")
+        check_eq(f"320x260 menu header '{menu_names[mi]}' reachable", ui.is_overlay_active(), true)
+        alloc c_dd := ui.render(gba_fb, 240, 160, st)
+        check_eq(f"320x260 '{menu_names[mi]}' canvas size intact", length(c_dd), 320 * 260)
+        check_true(f"320x260 '{menu_names[mi]}' dropdown renders", diff_pixel_count(c_narrow_base, c_dd) > 200)
+        ui.handle_event(["key", "escape", 0], st, "")
+        check_eq(f"320x260 '{menu_names[mi]}' closes on Escape", ui.is_overlay_active(), false)
+        mi += 1
+    }
+
+    # Switch live from GBA 240x160 to STAR BOY GBC 160x144 in 640x626 (exact 4x scale)
+    ui.resize(640, 626)
+    check_eq("GBC canvas width 640", ui.get_canvas_width(), 640)
+    check_eq("GBC canvas height 626", ui.get_canvas_height(), 626)
+    alloc gbc_fb := get_live_gbc_fb()
+    alloc st_gbc := make_ui_state("GBC", "STAR BOY")
+    alloc c_gbc := ui.render(gbc_fb, 160, 144, st_gbc)
+    check_eq("GBC canvas length 640*626", length(c_gbc), 640 * 626)
+    check_list_eq("GBC 4x integer scale viewport rect", ui.get_viewport_rect(), [0, 28, 640, 576])
+    alloc gbc_nz := count_nonzero_in_rect(c_gbc, 640, 0, 28, 640, 576)
+    check_true(f"STAR BOY GBC viewport has non-zero pixels ({gbc_nz})", gbc_nz > 5000)
+
+    alloc gbc_png := png.encode_png(c_gbc, 640, 626)
+    check_valid_png("STAR BOY 640x626 UI composite PNG", gbc_png, 640, 626)
+    return none
+}
+
+# === 4. Composite UI Render Throughput Benchmark (120 frames at 720x530) =====
+
+proc test_bench() {
+    alloc gba_fb := get_live_gba_fb()
+    alloc st := make_ui_state("GBA", "HYPER STAR ADVANCE")
+
+    ui.init(720, 530, ".")
+    # Warm up matte & chrome caches
+    ui.render(gba_fb, 240, 160, st)
+    ui.render(gba_fb, 240, 160, st)
+
+    alloc frames := 120
+    alloc t0 := time_ms()
+    alloc i := 0
+    alloc last_c := []
+    loop i < frames {
+        last_c := ui.render(gba_fb, 240, 160, st)
+        i += 1
+    }
+    alloc dt := time_ms() - t0
+    if dt <= 0 {
+        dt := 1
+    }
+    alloc fps_tenths := (frames * 10000) // dt
+    alloc fps_whole := fps_tenths // 10
+    alloc fps_frac := fps_tenths % 10
+
+    emit f"BENCH ui_render_3x: {frames} frames in {dt} ms ({fps_whole}.{fps_frac} FPS)"
+
+    check_eq("bench canvas size 720*530", length(last_c), 720 * 530)
+    check_list_eq("bench viewport rect [0, 28, 720, 480]", ui.get_viewport_rect(), [0, 28, 720, 480])
+    check_true(f"UI 3x composite render >= 60 FPS (measured {fps_whole}.{fps_frac} FPS)", fps_whole >= 60)
+    return none
+}
+
+# === CLI Dispatch ============================================================
+
+proc run_subcommand(cmd, fixture_dir) {
+    reset_counts()
+    if cmd == "menus" {
+        test_menus()
+    } else if cmd == "file_browser" {
+        test_file_browser(fixture_dir)
+    } else if cmd == "modals_resize" {
+        test_modals_resize()
+    } else if cmd == "bench" {
+        test_bench()
+    } else {
+        emit f"Unknown subcommand: {cmd}"
+        exit(2)
+    }
+    return report_suite(cmd)
+}
+
+if length(args) < 2 {
+    emit "Usage: verify_ui.omg <menus|file_browser|modals_resize|bench|all> [fixture_dir]"
+    exit(2)
+}
+
+alloc sub := args[1]
+alloc fix_dir := ""
+if length(args) >= 3 and args[2] != "" {
+    fix_dir := args[2]
+} else {
+    fix_dir := default_fixture_dir()
+}
+loop length(fix_dir) > 1 and (fix_dir[length(fix_dir) - 1] == "/" or fix_dir[length(fix_dir) - 1] == "\\") {
+    fix_dir := fix_dir[:length(fix_dir) - 1]
+}
+
+if sub == "all" {
+    alloc subs := ["menus", "file_browser", "modals_resize", "bench"]
+    alloc total_pass := 0
+    alloc total_fail := 0
+    alloc all_ok := true
+    for s in subs {
+        if not run_subcommand(s, fix_dir) {
+            all_ok := false
+        }
+        total_pass += pass_cnt
+        total_fail += fail_cnt
+    }
+    if all_ok {
+        emit f"PASS all ({total_pass} checks across 4 suites)"
+        exit(0)
+    }
+    emit f"FAIL all ({total_fail} failed, {total_pass} passed)"
+    exit(1)
+}
+
+if not run_subcommand(sub, fix_dir) {
+    exit(1)
+}

@@ -8,6 +8,8 @@
 #    plus VM vs AOT parity on cpu_alu.
 # 2. Builds tools/gb/omggb.omg and tests CLI modes (--info, --demo, --dump-demo,
 #    --dmg, --crc, --screenshot) and live two-process TCP Game Link Cable exchange.
+# 3. Builds tests/gb/verify_ui.omg and verifies OMG Boy's headless Desktop GUI
+#    (tools/gb/ui.omg): menus, File Browser, modals, resize & 3x render throughput.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -155,4 +157,51 @@ if [ -f tools/gb/omggb.omg ]; then
     assert_eq "TCP Game Link Cable: slave received ABC" ":ABC" "$slave_ser"
 else
     echo "  (omggb CLI tests skipped: tools/gb/omggb.omg not present yet)"
+fi
+
+# === Desktop GUI, Menus, File Browser & Modals ===============================
+section "Game Boy / GBA: Desktop GUI, menus, File Browser & modals (tools/gb/ui.omg)"
+
+gb_verify_ui() { "$GB_W/verify_ui" "$@" 2>&1 | tr -d '\r'; }
+
+"$OMG_NATIVE" --build tests/gb/verify_ui.omg "$GB_W/verify_ui" >/dev/null 2>&1
+if is_executable "$GB_W/verify_ui"; then
+    pass "UI verifier builds"
+else
+    fail "UI verifier builds"
+fi
+
+run_gb_ui_test() {
+    local sub="$1" label="$2" extra="${3:-}" out code fps
+    if [ -n "$extra" ]; then
+        out=$(gb_verify_ui "$sub" "$extra")
+    else
+        out=$(gb_verify_ui "$sub")
+    fi
+    code=$?
+    if [ "$code" = 0 ] && printf '%s\n' "$out" | grep -q "^PASS $sub "; then
+        if [ "$sub" = "bench" ]; then
+            fps=$(printf '%s\n' "$out" | sed -n 's/.*(\([0-9.]*\) FPS).*/\1/p' | head -n 1)
+            if [ -n "$fps" ]; then
+                pass "$label (${fps} FPS)"
+                return
+            fi
+        fi
+        pass "$label"
+    else
+        fail "$label" "$out"
+    fi
+}
+
+UI_FB_DIR="$GB_W/ui_fb_fixture"
+rm -rf "$UI_FB_DIR"
+
+run_gb_ui_test menus         "UI menus, dropdown hover/state slots, DMG swatches & global shortcuts"
+run_gb_ui_test file_browser  "UI File Browser (ROM/BIOS modes, filter, scroll, paste & error banner)" "$UI_FB_DIR"
+run_gb_ui_test modals_resize "UI ROM Info/Controls/About modals, 320x260 resize & live GBA->GBC 4x"
+run_gb_ui_test bench         "UI 3x composite render benchmark >= 60 FPS"
+
+if is_executable "$GB_W/omggb"; then
+    help_out=$("$GB_W/omggb" --help 2>&1 | tr -d '\r')
+    assert_contains "omggb --help mentions --no-ui" "--no-ui" "$help_out"
 fi

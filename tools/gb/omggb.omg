@@ -19,6 +19,7 @@ import "demo.omg" as demo
 import "gba_core.omg" as gba
 import "gba_demo.omg" as gba_demo
 import "png.omg" as png
+import "ui.omg" as ui
 
 # === Constants & Palette Names ===============================================
 
@@ -49,6 +50,7 @@ alloc opt_scale_set := false
 alloc opt_palette := 0
 alloc opt_palette_set := false
 alloc opt_mute := false
+alloc opt_no_ui := false
 alloc opt_frames := -1
 alloc opt_screenshot := ""
 alloc opt_crc := false
@@ -72,6 +74,7 @@ alloc sram_enabled := false
 alloc win := 0
 alloc win_open := false
 alloc au := 0
+alloc audio_failed := false
 alloc audio_target_frames := 7200    # Platform-adjusted in init_audio_thresholds()
 alloc audio_max_frames := 12000      # Safely above Linux PulseAudio 125 ms prebuf
 alloc audio_written_frames := 0
@@ -81,6 +84,8 @@ alloc muted := false
 alloc paused := false
 alloc step_once := false
 alloc turbo := false
+alloc menu_turbo := false
+alloc turbo_burst := 4
 alloc quit := false
 alloc palette_idx := 0
 alloc save_slot := 1
@@ -92,6 +97,39 @@ alloc pace_frames := 0
 alloc toast_msg := ""
 alloc toast_until := 0
 alloc last_title := ""
+
+# Hot-loading & desktop GUI runtime state
+alloc current_rom_bytes := to_bytes([])
+alloc loaded_bios_bytes := to_bytes([])
+alloc recent_roms := []
+alloc browse_dir := ""
+alloc cached_slots_exist := [false, false, false, false, false]
+alloc cached_info_rows := []
+alloc ui_overlay_was_active := false
+alloc ui_needs_redraw := false
+alloc last_cursor := "arrow"
+alloc fps_text := "0.0"
+alloc fps_frames := 0
+alloc fps_last_ms := 0
+
+alloc ui_state := {
+    system: "GBC",
+    title: "ROM",
+    paused: false,
+    turbo: false,
+    muted: false,
+    audio_ok: false,
+    link_connected: false,
+    link_listening: false,
+    hw_mode: "auto",
+    palette_idx: 0,
+    active_slot: 1,
+    slots_exist: [false, false, false, false, false],
+    fps_text: "0.0",
+    toast: "",
+    recent_roms: [],
+    info_rows: [],
+}
 
 # Per-host-key held map and cached button state (8 GB/GBC or 10 GBA buttons).
 alloc held_keys := {}
@@ -189,6 +227,66 @@ proc strip_gb_ext(path) {
         return path[:length(path) - length(ext)]
     }
     return path
+}
+
+proc is_abs_path(p) {
+    if length(p) == 0 {
+        return false
+    }
+    if p[0] == "/" or p[0] == "\\" {
+        return true
+    }
+    if length(p) >= 2 and p[1] == ":" {
+        return true
+    }
+    return false
+}
+
+proc dir_of(path) {
+    if path == "" {
+        return current_dir
+    }
+    alloc i := length(path) - 1
+    alloc found := ""
+    loop i >= 0 {
+        alloc ch := path[i]
+        if ch == "/" or ch == "\\" {
+            if i == 0 {
+                found := "/"
+            } else if i == 2 and path[1] == ":" {
+                found := path[:3]
+            } else {
+                found := path[:i]
+            }
+            break
+        }
+        i -= 1
+    }
+    if found == "" or found == "." {
+        return current_dir
+    }
+    if not is_abs_path(found) and current_dir != "" and str_find(found, "..") < 0 {
+        alloc sep := "/"
+        if str_find(current_dir, "\\") >= 0 or (length(current_dir) >= 2 and current_dir[1] == ":") {
+            sep := "\\"
+        }
+        alloc joined := current_dir
+        alloc last := joined[length(joined) - 1]
+        if last != "/" and last != "\\" {
+            joined += sep
+        }
+        joined += found
+        alloc ok := false
+        try {
+            ok := is_dir(joined)
+        } except {
+            ok := false
+        }
+        if ok {
+            return joined
+        }
+    }
+    return found
 }
 
 proc format_tenths(num, den) {
@@ -418,6 +516,7 @@ proc print_help() {
     emit "  --palette N                DMG palette 0..4 (0=Olive 1=Pocket 2=Mint 3=Amber 4=SGB)"
     emit "                             or GBC/GBA color mode (0=LCD corrected, 1=Raw RGB)"
     emit "  --mute                     Disable audio output"
+    emit "  --no-ui                    Launch raw borderless game window without menu/status bar"
     emit "  --frames N                 Run N frames headlessly (no window/audio) and exit"
     emit "  --screenshot <out.png>     Save final PNG after headless run (default 60 frames)"
     emit "  --crc                      Print deterministic framebuffer/audio/serial CRC & FPS"
@@ -442,7 +541,9 @@ proc print_help() {
     emit "  F5 / F8                  Save / Load state for current slot"
     emit "  F12                      Save native-resolution PNG screenshot"
     emit "  F2                       Hard reset"
-    emit "  Escape                   Save battery SRAM and quit"
+    emit "  Ctrl+O / Ctrl+I          Open ROM browser / ROM Info modal"
+    emit "  F1 / F11                 Controls modal / Hide or show menu bar"
+    emit "  Escape / Ctrl+Q          Close overlay (or save SRAM and quit)"
     return none
 }
 
@@ -552,6 +653,155 @@ proc print_rom_info(hdr) {
     return none
 }
 
+proc build_gba_info_rows(hdr) {
+    alloc t := hdr.title
+    if t == "" {
+        t := "(none)"
+    }
+    alloc gc := hdr.game_code
+    if gc == "" {
+        gc := "(none)"
+    }
+    alloc mc := hdr.maker_code
+    if mc == "" {
+        mc := "(none)"
+    }
+    alloc rom_kb := hdr.rom_size // 1024
+    alloc rtc_str := "No"
+    if hdr.has_rtc {
+        rtc_str := "Yes"
+    }
+    alloc hdr_str := f"0x{hex_upper(hdr.header_checksum, 2)} (BAD)"
+    if hdr.header_ok {
+        hdr_str := f"0x{hex_upper(hdr.header_checksum, 2)} (OK)"
+    }
+    alloc logo_str := "BAD"
+    if hdr.logo_ok {
+        logo_str := "OK"
+    }
+    alloc bios_str := "HLE (built-in)"
+    if opt_bios_path != "" {
+        bios_str := f"Real ({base_name(opt_bios_path)})"
+    }
+    alloc rows := [
+        ["Title", t],
+        ["Game Code", gc],
+        ["Maker Code", mc],
+        ["Hardware", "GBA (240x160)"],
+        ["ROM Size", f"{rom_kb} KB ({hdr.rom_size} B)"],
+        ["Save Type", f"{hdr.save_type_name} ({hdr.save_size} B)"],
+        ["RTC", rtc_str],
+        ["Header", hdr_str],
+        ["Logo", logo_str],
+        ["BIOS", bios_str],
+    ]
+    if opt_rom_path != "" {
+        append(rows, ["File", base_name(opt_rom_path)])
+    }
+    return rows
+}
+
+proc build_gb_info_rows(hdr) {
+    alloc t := hdr.title
+    if t == "" {
+        t := "(none)"
+    }
+    alloc mode_str := f"DMG (0x{hex_upper(hdr.cgb_flag, 2)})"
+    if hdr.cgb_only {
+        mode_str := f"GBC-only (0x{hex_upper(hdr.cgb_flag, 2)})"
+    } else if hdr.is_gbc {
+        mode_str := f"GBC/DMG dual (0x{hex_upper(hdr.cgb_flag, 2)})"
+    }
+    if opt_mode == "dmg" {
+        mode_str += " [DMG]"
+    } else if opt_mode == "gbc" {
+        mode_str += " [GBC]"
+    }
+
+    alloc rom_kb := hdr.rom_size // 1024
+    alloc rbank_w := "banks"
+    if hdr.rom_banks == 1 {
+        rbank_w := "bank"
+    }
+
+    alloc ram_str := "None"
+    if hdr.ram_size > 0 {
+        alloc erbank_w := "banks"
+        if hdr.ram_banks == 1 {
+            erbank_w := "bank"
+        }
+        if hdr.ram_size < 1024 {
+            ram_str := f"{hdr.ram_size} B ({hdr.ram_banks} {erbank_w})"
+        } else {
+            ram_str := f"{hdr.ram_size // 1024} KB ({hdr.ram_banks} {erbank_w})"
+        }
+    }
+
+    alloc batt_str := "no"
+    if hdr.has_battery { batt_str := "yes" }
+    alloc rtc_str := "no"
+    if hdr.has_rtc { rtc_str := "yes" }
+
+    alloc hdr_chk_str := f"0x{hex_upper(hdr.header_checksum, 2)} (OK)"
+    if not hdr.header_ok {
+        hdr_chk_str := f"0x{hex_upper(hdr.header_checksum, 2)} (BAD)"
+    }
+    alloc glb_chk_str := f"0x{hex_upper(hdr.global_checksum, 4)} (OK)"
+    if not hdr.global_ok {
+        glb_chk_str := f"0x{hex_upper(hdr.global_checksum, 4)} (BAD)"
+    }
+
+    alloc rows := [
+        ["Title", t],
+        ["Hardware", mode_str],
+        ["Cartridge", f"{hdr.mbc_name} (0x{hex_upper(hdr.cart_type, 2)})"],
+        ["ROM Size", f"{rom_kb} KB ({hdr.rom_banks} {rbank_w})"],
+        ["RAM Size", ram_str],
+        ["Battery / RTC", f"Battery: {batt_str}, RTC: {rtc_str}"],
+        ["Header Check", hdr_chk_str],
+        ["Global Check", glb_chk_str],
+    ]
+    if opt_rom_path != "" {
+        append(rows, ["File", base_name(opt_rom_path)])
+    }
+    return rows
+}
+
+proc rebuild_info_rows() {
+    if active_gba {
+        cached_info_rows := build_gba_info_rows(orig_hdr)
+    } else {
+        cached_info_rows := build_gb_info_rows(orig_hdr)
+    }
+    return none
+}
+
+proc refresh_slots_exist() {
+    alloc k := 1
+    loop k <= 5 {
+        cached_slots_exist[k - 1] := file_exists(f"{base_path}.state{k}")
+        k += 1
+    }
+    return none
+}
+
+proc push_recent_rom(path) {
+    if path == "" {
+        return none
+    }
+    alloc next := [path]
+    for p in recent_roms {
+        if p != path {
+            append(next, p)
+            if length(next) >= 8 {
+                break
+            }
+        }
+    }
+    recent_roms := next
+    return none
+}
+
 # === Battery SRAM Persistence ================================================
 
 proc load_battery_sram() {
@@ -614,6 +864,7 @@ proc current_mode_tag() {
 proc set_toast(msg) {
     toast_msg := msg
     toast_until := time_ms() + 2000
+    ui_needs_redraw := true
     return none
 }
 
@@ -639,11 +890,94 @@ proc update_window_title() {
             title += f" — {toast_msg}"
         } else {
             toast_msg := ""
+            ui_needs_redraw := true
         }
     }
     if title != last_title {
         window_title(win, title)
         last_title := title
+    }
+    return none
+}
+
+# === Desktop GUI State & Frame Presentation ==================================
+
+proc is_ui_paused() {
+    return not opt_no_ui and ui.is_overlay_active()
+}
+
+proc is_effectively_paused() {
+    return paused or is_ui_paused()
+}
+
+proc build_ui_state() {
+    alloc cur_toast := ""
+    if toast_msg != "" {
+        if time_ms() < toast_until {
+            cur_toast := toast_msg
+        } else {
+            toast_msg := ""
+        }
+    }
+    alloc hwm := opt_mode
+    if active_gba {
+        hwm := "gba"
+    }
+    ui_state.system := current_mode_tag()
+    ui_state.title := disp_title
+    ui_state.paused := paused
+    ui_state.turbo := turbo
+    ui_state.muted := muted
+    ui_state.audio_ok := au != 0 or (muted and not audio_failed)
+    ui_state.link_connected := link_sock != false
+    ui_state.link_listening := link_listener != false
+    ui_state.hw_mode := hwm
+    ui_state.palette_idx := palette_idx
+    ui_state.active_slot := save_slot
+    ui_state.slots_exist := cached_slots_exist
+    ui_state.fps_text := fps_text
+    ui_state.toast := cur_toast
+    ui_state.recent_roms := recent_roms
+    ui_state.info_rows := cached_info_rows
+    return ui_state
+}
+
+proc sync_ui_cursor() {
+    if opt_no_ui or not win_open {
+        return none
+    }
+    alloc cur := ui.get_cursor()
+    if cur != last_cursor {
+        try {
+            window_cursor(win, cur)
+        } except {
+        }
+        last_cursor := cur
+    }
+    return none
+}
+
+proc present_frame() {
+    if not win_open {
+        return none
+    }
+    if opt_no_ui {
+        window_draw(win, emu_get_fb(), fb_w)
+    } else {
+        alloc canvas := ui.render(emu_get_fb(), fb_w, fb_h, build_ui_state())
+        window_draw(win, canvas, ui.get_canvas_width())
+    }
+    return none
+}
+
+proc update_fps_counter(delta_frames) {
+    fps_frames += delta_frames
+    alloc now := time_ms()
+    alloc dt := now - fps_last_ms
+    if dt >= 250 {
+        fps_text := format_tenths(fps_frames * 1000, dt)
+        fps_frames := 0
+        fps_last_ms := now
     }
     return none
 }
@@ -951,6 +1285,22 @@ proc key_is_down(name) {
     return has_key(held_keys, name) and held_keys[name]
 }
 
+proc clear_joypad_buttons() {
+    emu_clear_buttons()
+    alloc i := 0
+    loop i < 10 {
+        btn_state[i] := false
+        i += 1
+    }
+    return none
+}
+
+proc clear_all_input() {
+    clear_joypad_buttons()
+    held_keys := {}
+    return none
+}
+
 proc sync_joypad() {
     alloc i := 0
     if active_gba {
@@ -993,13 +1343,14 @@ proc sync_joypad() {
         }
     }
     alloc was_turbo := turbo
-    turbo := key_is_down("tab")
+    turbo := menu_turbo or key_is_down("tab")
     if was_turbo != turbo {
         pace_origin := time_ms()
         pace_frames := 0
         if not turbo {
             reset_audio_stall_tracker()
         }
+        ui_needs_redraw := true
     }
     return none
 }
@@ -1007,8 +1358,33 @@ proc sync_joypad() {
 proc set_audio_paused_state() {
     if au != 0 {
         try {
-            audio_pause(au, paused or muted)
+            audio_pause(au, paused or muted or is_ui_paused())
         } except {
+        }
+    }
+    return none
+}
+
+proc sync_ui_overlay_state() {
+    if opt_no_ui {
+        return none
+    }
+    alloc now_active := ui.is_overlay_active()
+    if now_active != ui_overlay_was_active {
+        ui_overlay_was_active := now_active
+        ui_needs_redraw := true
+        if now_active {
+            clear_joypad_buttons()
+            turbo := menu_turbo
+            set_audio_paused_state()
+            refresh_slots_exist()
+        } else {
+            set_audio_paused_state()
+            pace_origin := time_ms()
+            pace_frames := 0
+            reset_audio_stall_tracker()
+            fps_frames := 0
+            fps_last_ms := time_ms()
         }
     }
     return none
@@ -1021,6 +1397,7 @@ proc action_save_state() {
         alloc fh := file_open(path, "wb")
         file_write(fh, data)
         file_close(fh)
+        refresh_slots_exist()
         set_toast(f"Saved Slot {save_slot}")
     } except err {
         set_toast(f"Save Failed: {err}")
@@ -1031,6 +1408,7 @@ proc action_save_state() {
 proc action_load_state() {
     alloc path := f"{base_path}.state{save_slot}"
     if not file_exists(path) {
+        refresh_slots_exist()
         set_toast(f"Slot {save_slot} Empty")
         return none
     }
@@ -1040,12 +1418,7 @@ proc action_load_state() {
         file_close(fh)
         if emu_load_state(data) {
             if active_gba {
-                emu_clear_buttons()
-                alloc i := 0
-                loop i < 10 {
-                    btn_state[i] := false
-                    i += 1
-                }
+                clear_joypad_buttons()
             } else if link_sock == false {
                 gb.set_link_mode(false)
             }
@@ -1053,6 +1426,7 @@ proc action_load_state() {
             pace_origin := time_ms()
             pace_frames := 0
             reset_audio_stall_tracker()
+            refresh_slots_exist()
             set_toast(f"Loaded Slot {save_slot}")
         } else {
             set_toast(f"Slot {save_slot} Invalid")
@@ -1078,9 +1452,9 @@ proc action_screenshot() {
     return none
 }
 
-proc action_cycle_palette() {
+proc action_set_palette(idx) {
     if active_gba {
-        palette_idx := (palette_idx + 1) % 2
+        palette_idx := idx & 1
         emu_set_palette(palette_idx)
         if palette_idx == 0 {
             set_toast("GBA Color: LCD Corrected")
@@ -1088,7 +1462,7 @@ proc action_cycle_palette() {
             set_toast("GBA Color: Raw RGB")
         }
     } else if active_gbc {
-        palette_idx := (palette_idx + 1) % 2
+        palette_idx := idx & 1
         emu_set_palette(palette_idx)
         if palette_idx == 0 {
             set_toast("GBC Color: LCD Corrected")
@@ -1096,21 +1470,86 @@ proc action_cycle_palette() {
             set_toast("GBC Color: Raw RGB")
         }
     } else {
-        palette_idx := (palette_idx + 1) % 5
+        palette_idx := idx % 5
+        if palette_idx < 0 {
+            palette_idx := 0
+        }
         emu_set_palette(palette_idx)
         set_toast(f"Palette: {DMG_PAL_NAMES[palette_idx]}")
     }
     return none
 }
 
+proc action_cycle_palette() {
+    if active_gba or active_gbc {
+        action_set_palette((palette_idx + 1) % 2)
+    } else {
+        action_set_palette((palette_idx + 1) % 5)
+    }
+    return none
+}
+
+proc action_toggle_pause() {
+    paused := not paused
+    set_audio_paused_state()
+    if paused {
+        set_toast("Paused")
+    } else {
+        pace_origin := time_ms()
+        pace_frames := 0
+        reset_audio_stall_tracker()
+        fps_frames := 0
+        fps_last_ms := time_ms()
+        set_toast("Resumed")
+    }
+    return none
+}
+
+proc action_toggle_mute() {
+    if muted {
+        if au == 0 {
+            if not open_audio_device(false) {
+                muted := true
+                set_toast("No Audio Device")
+                return none
+            }
+        }
+        muted := false
+        set_audio_paused_state()
+        reset_audio_stall_tracker()
+        set_toast("Sound On")
+    } else {
+        muted := true
+        set_audio_paused_state()
+        pace_origin := time_ms()
+        pace_frames := 0
+        set_toast("Muted")
+    }
+    return none
+}
+
+proc action_toggle_turbo() {
+    menu_turbo := not menu_turbo
+    alloc next_turbo := menu_turbo or key_is_down("tab")
+    if next_turbo != turbo {
+        turbo := next_turbo
+        pace_origin := time_ms()
+        pace_frames := 0
+        if not turbo {
+            reset_audio_stall_tracker()
+        }
+    }
+    if menu_turbo {
+        set_toast("Fast Forward: On")
+    } else {
+        set_toast("Fast Forward: Off")
+    }
+    return none
+}
+
 proc action_reset() {
     emu_reset()
-    emu_clear_buttons()
-    alloc i := 0
-    loop i < 10 {
-        btn_state[i] := false
-        i += 1
-    }
+    clear_joypad_buttons()
     if not active_gba and link_sock != false {
         gb.set_link_mode(true)
         link_waiting_reply := false
@@ -1118,10 +1557,432 @@ proc action_reset() {
     pace_origin := time_ms()
     pace_frames := 0
     reset_audio_stall_tracker()
-    if win_open {
-        window_draw(win, emu_get_fb(), fb_w)
-    }
     set_toast("Reset")
+    present_frame()
+    return none
+}
+
+# === Reusable ROM / BIOS Hot-Loading =========================================
+
+proc read_binary_file(path) {
+    if not file_exists(path) {
+        return [false, f"ROM file not found: {path}"]
+    }
+    try {
+        alloc fh := file_open(path, "rb")
+        alloc data := file_read(fh)
+        file_close(fh)
+        if length(data) == 0 {
+            return [false, f"ROM file is empty: {path}"]
+        }
+        return [true, data]
+    } except err {
+        return [false, f"could not read ROM '{path}': {err}"]
+    }
+}
+
+proc read_gba_bios_file(path) {
+    if not file_exists(path) {
+        return [false, f"GBA BIOS file not found: {path}"]
+    }
+    alloc bios_bytes := to_bytes([])
+    try {
+        alloc fh := file_open(path, "rb")
+        bios_bytes := file_read(fh)
+        file_close(fh)
+    } except err {
+        return [false, f"could not read GBA BIOS '{path}': {err}"]
+    }
+    if length(bios_bytes) != 16384 {
+        return [false, f"GBA BIOS must be exactly 16384 bytes (16 KB), got {length(bios_bytes)} bytes"]
+    }
+    return [true, bios_bytes]
+}
+
+proc is_gba_system_for(rom_bytes, rom_path, mode_override) {
+    if mode_override == "gba" {
+        return true
+    }
+    if mode_override == "dmg" or mode_override == "gbc" {
+        return false
+    }
+    if rom_path != "" {
+        alloc ext := path_ext_lower(rom_path)
+        if ext == ".gba" {
+            return true
+        }
+        if ext == ".gb" or ext == ".gbc" or ext == ".sgb" {
+            return false
+        }
+    }
+    if gba.is_gba_rom(rom_bytes) {
+        return true
+    }
+    return false
+}
+
+proc apply_forced_mode_for(rom_bytes, mode_override) {
+    if mode_override == "auto" {
+        return rom_bytes
+    }
+    alloc n := length(rom_bytes)
+    alloc out_len := n
+    if out_len < 0x0150 {
+        out_len := 0x0150
+    }
+    alloc patched := bytes_repeat(0, out_len)
+    if n > 0 {
+        bytes_copy(rom_bytes, 0, patched, 0, n)
+    }
+    if mode_override == "dmg" {
+        patched[0x0143] := 0x00
+    } else if mode_override == "gbc" {
+        if patched[0x0143] != 0x80 and patched[0x0143] != 0xC0 {
+            patched[0x0143] := 0x80
+        }
+    }
+    return patched
+}
+
+proc hot_load_rom_bytes(rom_bytes, rom_path, mode_override, default_base) {
+    alloc rom_len := length(rom_bytes)
+    if rom_len == 0 {
+        return [false, "ROM file is empty"]
+    }
+
+    alloc target_gba := is_gba_system_for(rom_bytes, rom_path, mode_override)
+    if target_gba and rom_len < 192 {
+        return [false, f"ROM file too small for GBA ({rom_len} bytes, need >= 192)"]
+    }
+    if not target_gba and rom_len < 32768 {
+        return [false, f"ROM file too small for GB/GBC ({rom_len} bytes, need >= 32768)"]
+    }
+
+    # Flush current game's battery .sav BEFORE replacing emulator state.
+    flush_battery_sram()
+
+    alloc prev_was_dmg := not active_gba and not active_gbc
+    alloc new_hdr := {}
+    alloc new_gbc := false
+
+    try {
+        if target_gba {
+            if length(loaded_bios_bytes) == 16384 {
+                gba.load_bios(loaded_bios_bytes)
+            }
+            new_hdr := gba.load_rom(rom_bytes)
+            new_gbc := false
+        } else {
+            new_hdr := gb.parse_header(rom_bytes)
+            alloc init_rom := apply_forced_mode_for(rom_bytes, mode_override)
+            gb.init(init_rom)
+            alloc regs := gb.get_regs()
+            new_gbc := regs.is_gbc
+        }
+    } except err {
+        return [false, f"Failed to load ROM: {err}"]
+    }
+
+    alloc link_was_active := false
+    if target_gba and (link_sock != false or link_listener != false) {
+        link_shutdown()
+        link_was_active := true
+    }
+
+    active_gba := target_gba
+    active_gbc := new_gbc
+    orig_hdr := new_hdr
+    if active_gba {
+        fb_w := 240
+        fb_h := 160
+        turbo_burst := 2
+    } else {
+        fb_w := 160
+        fb_h := 144
+        turbo_burst := 4
+        if link_sock != false {
+            gb.set_link_mode(true)
+            link_waiting_reply := false
+        }
+    }
+
+    opt_rom_path := rom_path
+    opt_mode := mode_override
+    current_rom_bytes := rom_bytes
+
+    if rom_path != "" {
+        base_path := strip_gb_ext(rom_path)
+        sav_path := base_path + ".sav"
+    } else {
+        base_path := default_base
+        sav_path := ""
+    }
+
+    if orig_hdr.title != "" {
+        disp_title := orig_hdr.title
+    } else if rom_path != "" {
+        disp_title := base_name(rom_path)
+    } else if active_gba {
+        disp_title := "HYPER STAR ADVANCE"
+    } else {
+        disp_title := "STAR BOY"
+    }
+
+    alloc now_is_dmg := not active_gba and not active_gbc
+    if prev_was_dmg != now_is_dmg {
+        palette_idx := 0
+    } else if not now_is_dmg {
+        palette_idx := palette_idx & 1
+    } else {
+        palette_idx := palette_idx % 5
+    }
+    emu_set_palette(palette_idx)
+
+    shot_count := 1
+    clear_all_input()
+
+    alloc init_sram := emu_get_sram()
+    if active_gba {
+        sram_enabled := rom_path != "" and ((init_sram != false and length(init_sram) > 0) or (sav_path != "" and file_exists(sav_path)))
+    } else {
+        sram_enabled := rom_path != "" and orig_hdr.has_battery and init_sram != false and length(init_sram) > 0
+    }
+    if sram_enabled {
+        load_battery_sram()
+    }
+
+    pace_origin := time_ms()
+    pace_frames := 0
+    reset_audio_stall_tracker()
+    fps_frames := 0
+    fps_last_ms := time_ms()
+
+    if rom_path != "" {
+        push_recent_rom(rom_path)
+    }
+
+    if win_open {
+        if not opt_no_ui {
+            rebuild_info_rows()
+            refresh_slots_exist()
+            ui.invalidate()
+            ui_needs_redraw := true
+        }
+        if link_was_active {
+            set_toast(f"Link Closed (GBA) - Loaded: {disp_title}")
+        } else {
+            set_toast(f"Loaded: {disp_title}")
+        }
+        update_window_title()
+    }
+    return [true, ""]
+}
+
+proc hot_load_rom_file(path) {
+    alloc rr := read_binary_file(path)
+    if not rr[0] {
+        if not opt_no_ui {
+            ui.set_modal_error(rr[1])
+            if not ui.is_overlay_active() {
+                set_toast(rr[1])
+            }
+            ui_needs_redraw := true
+        }
+        return false
+    }
+    alloc res := hot_load_rom_bytes(rr[1], path, "auto", strip_gb_ext(path))
+    if not res[0] {
+        if not opt_no_ui {
+            ui.set_modal_error(res[1])
+            if not ui.is_overlay_active() {
+                set_toast(res[1])
+            }
+            ui_needs_redraw := true
+        }
+        return false
+    }
+    paused := false
+    if not opt_no_ui {
+        ui.close_overlays()
+        sync_ui_cursor()
+        ui_needs_redraw := true
+    }
+    set_audio_paused_state()
+    update_window_title()
+    return true
+}
+
+proc hot_load_bios_file(path) {
+    alloc br := read_gba_bios_file(path)
+    if not br[0] {
+        if not opt_no_ui {
+            ui.set_modal_error(br[1])
+            if not ui.is_overlay_active() {
+                set_toast(br[1])
+            }
+            ui_needs_redraw := true
+        }
+        return false
+    }
+    alloc data := br[1]
+    if not gba.load_bios(data) {
+        alloc ferr := "Failed to load GBA BIOS"
+        if not opt_no_ui {
+            ui.set_modal_error(ferr)
+            if not ui.is_overlay_active() {
+                set_toast(ferr)
+            }
+            ui_needs_redraw := true
+        }
+        return false
+    }
+    opt_bios_path := path
+    loaded_bios_bytes := data
+    if active_gba {
+        flush_battery_sram()
+        gba.reset()
+        clear_all_input()
+        paused := false
+        pace_origin := time_ms()
+        pace_frames := 0
+        reset_audio_stall_tracker()
+        fps_frames := 0
+        fps_last_ms := time_ms()
+    }
+    if not opt_no_ui {
+        rebuild_info_rows()
+        ui.close_overlays()
+        ui.invalidate()
+        sync_ui_cursor()
+        ui_needs_redraw := true
+    }
+    set_audio_paused_state()
+    set_toast("GBA BIOS Loaded")
+    update_window_title()
+    return true
+}
+
+proc hot_load_demo_gbc() {
+    alloc rom := demo.build_demo_rom()
+    alloc res := hot_load_rom_bytes(rom, "", "auto", "starboy")
+    if not res[0] {
+        set_toast(res[1])
+        return false
+    }
+    paused := false
+    if not opt_no_ui {
+        ui.close_overlays()
+        sync_ui_cursor()
+        ui_needs_redraw := true
+    }
+    set_audio_paused_state()
+    update_window_title()
+    return true
+}
+
+proc hot_load_demo_gba() {
+    alloc rom := gba_demo.build_demo_rom()
+    alloc res := hot_load_rom_bytes(rom, "", "gba", "hyperstar")
+    if not res[0] {
+        set_toast(res[1])
+        return false
+    }
+    paused := false
+    if not opt_no_ui {
+        ui.close_overlays()
+        sync_ui_cursor()
+        ui_needs_redraw := true
+    }
+    set_audio_paused_state()
+    update_window_title()
+    return true
+}
+
+proc hot_set_gb_mode(new_mode) {
+    if active_gba or length(current_rom_bytes) == 0 {
+        return false
+    }
+    alloc cur_path := opt_rom_path
+    alloc cur_base := base_path
+    alloc res := hot_load_rom_bytes(current_rom_bytes, cur_path, new_mode, cur_base)
+    if not res[0] {
+        set_toast(res[1])
+        return false
+    }
+    paused := false
+    set_audio_paused_state()
+    if new_mode == "dmg" {
+        set_toast("Mode: Force DMG")
+    } else if new_mode == "gbc" {
+        set_toast("Mode: Force GBC")
+    } else {
+        set_toast(f"Mode: Auto ({current_mode_tag()})")
+    }
+    update_window_title()
+    return true
+}
+
+proc dispatch_ui_action(act) {
+    if type_of(act) != 5 or length(act) == 0 {
+        return none
+    }
+    alloc kind := act[0]
+    if kind == "consumed" {
+        return none
+    } else if kind == "open_rom" {
+        if length(act) >= 2 {
+            hot_load_rom_file(act[1])
+        }
+    } else if kind == "load_bios" {
+        if length(act) >= 2 {
+            hot_load_bios_file(act[1])
+        }
+    } else if kind == "demo_gbc" {
+        hot_load_demo_gbc()
+    } else if kind == "demo_gba" {
+        hot_load_demo_gba()
+    } else if kind == "screenshot" {
+        action_screenshot()
+    } else if kind == "quit" {
+        quit := true
+    } else if kind == "toggle_pause" {
+        action_toggle_pause()
+    } else if kind == "step_frame" {
+        if not paused {
+            paused := true
+            set_audio_paused_state()
+        }
+        step_once := true
+        set_toast("Step")
+    } else if kind == "reset" {
+        action_reset()
+    } else if kind == "toggle_turbo" {
+        action_toggle_turbo()
+    } else if kind == "set_hw_mode" {
+        if length(act) >= 2 {
+            hot_set_gb_mode(act[1])
+        }
+    } else if kind == "save_slot" {
+        if length(act) >= 2 {
+            save_slot := act[1]
+        }
+        action_save_state()
+    } else if kind == "load_slot" {
+        if length(act) >= 2 {
+            save_slot := act[1]
+        }
+        action_load_state()
+    } else if kind == "set_palette" {
+        if length(act) >= 2 {
+            action_set_palette(act[1])
+        }
+    } else if kind == "toggle_mute" {
+        action_toggle_mute()
+    } else if kind == "toast" {
+        if length(act) >= 2 {
+            set_toast(act[1])
+        }
+    }
     return none
 }
 
@@ -1141,38 +2002,11 @@ proc handle_hotkey(k, was_held) {
         return none
     }
     if k == "space" {
-        paused := not paused
-        set_audio_paused_state()
-        if paused {
-            set_toast("Paused")
-        } else {
-            pace_origin := time_ms()
-            pace_frames := 0
-            reset_audio_stall_tracker()
-            set_toast("Resumed")
-        }
+        action_toggle_pause()
     } else if k == "p" {
         action_cycle_palette()
     } else if k == "m" {
-        if muted {
-            if au == 0 {
-                if not open_audio_device(false) {
-                    muted := true
-                    set_toast("No Audio Device")
-                    return none
-                }
-            }
-            muted := false
-            set_audio_paused_state()
-            reset_audio_stall_tracker()
-            set_toast("Sound On")
-        } else {
-            muted := true
-            set_audio_paused_state()
-            pace_origin := time_ms()
-            pace_frames := 0
-            set_toast("Muted")
-        }
+        action_toggle_mute()
     } else if k == "1" {
         save_slot := 1
         set_toast("Slot 1")
@@ -1211,23 +2045,78 @@ proc poll_window_events() {
             quit := true
             win_open := false
             break
-        } else if kind == "key" {
-            alloc k := norm_key(ev[1])
-            alloc was_held := key_is_down(k)
-            held_keys[k] := true
-            handle_hotkey(k, was_held)
-        } else if kind == "keyup" {
-            alloc k := norm_key(ev[1])
-            held_keys[k] := false
-        } else if kind == "resize" {
-            window_draw(win, emu_get_fb(), fb_w)
         }
+
+        if opt_no_ui {
+            if kind == "key" {
+                alloc k := norm_key(ev[1])
+                alloc was_held := key_is_down(k)
+                held_keys[k] := true
+                handle_hotkey(k, was_held)
+            } else if kind == "keyup" {
+                alloc k := norm_key(ev[1])
+                held_keys[k] := false
+            } else if kind == "resize" {
+                window_draw(win, emu_get_fb(), fb_w)
+            }
+        } else {
+            if kind == "keyup" {
+                # Always release held_keys on keyup so closing menus never leaves stuck keys
+                alloc ku := norm_key(ev[1])
+                held_keys[ku] := false
+                ui.handle_event(ev, build_ui_state(), "")
+                sync_ui_overlay_state()
+                sync_ui_cursor()
+            } else if kind == "resize" {
+                if length(ev) >= 3 {
+                    ui.resize(ev[1], ev[2])
+                }
+                ui_needs_redraw := true
+                sync_ui_cursor()
+            } else if kind == "move" or kind == "down" or kind == "up" or kind == "wheel" or kind == "key" {
+                alloc clip_text := ""
+                if kind == "key" and ui.is_overlay_active() and length(ev) >= 3 and type_of(ev[1]) == 4 and type_of(ev[2]) == 2 {
+                    if norm_key(ev[1]) == "v" and (ev[2] & 2) != 0 {
+                        try {
+                            alloc got_clip := clipboard_get(win)
+                            if type_of(got_clip) == 4 {
+                                clip_text := got_clip
+                            }
+                        } except {
+                            clip_text := ""
+                        }
+                    }
+                }
+                alloc act := ui.handle_event(ev, build_ui_state(), clip_text)
+                sync_ui_overlay_state()
+                sync_ui_cursor()
+                if act != none {
+                    ui_needs_redraw := true
+                    dispatch_ui_action(act)
+                    sync_ui_overlay_state()
+                    sync_ui_cursor()
+                } else if kind == "key" {
+                    alloc k2 := norm_key(ev[1])
+                    alloc was_held2 := key_is_down(k2)
+                    held_keys[k2] := true
+                    handle_hotkey(k2, was_held2)
+                }
+            }
+        }
+
         if quit {
             break
         }
         ev := window_poll(win)
     }
-    sync_joypad()
+
+    if not is_ui_paused() {
+        sync_joypad()
+    }
+    if not opt_no_ui and ui_needs_redraw and is_effectively_paused() and win_open and not quit {
+        ui_needs_redraw := false
+        present_frame()
+    }
     if interrupted() > 0 {
         quit := true
     }
@@ -1270,15 +2159,18 @@ proc reset_audio_stall_tracker() {
 
 proc open_audio_device(log_err) {
     if au != 0 {
+        audio_failed := false
         return true
     }
     try {
         au := audio_open(AUDIO_RATE, 2)
+        audio_failed := false
         audio_written_frames := 0
         reset_audio_stall_tracker()
         return true
     } except err {
         au := 0
+        audio_failed := true
         if log_err {
             emit f"omggb: audio disabled ({err})"
         }
@@ -1293,6 +2185,7 @@ proc close_audio_safely() {
         } except {
         }
         au := 0
+        audio_failed := true
     }
     return none
 }
@@ -1319,7 +2212,7 @@ proc check_audio_stall(played) {
 }
 
 proc submit_frame_audio() {
-    if au == 0 or muted or paused or turbo {
+    if au == 0 or muted or is_effectively_paused() or turbo {
         return none
     }
     alloc n := emu_get_audio_len()
@@ -1347,7 +2240,7 @@ proc submit_frame_audio() {
     alloc chunk := buf[:n]
     alloc off := 0
     alloc t_start := time_ms()
-    loop off < n and not quit and not paused and not muted and not turbo and au != 0 {
+    loop off < n and not quit and not is_effectively_paused() and not muted and not turbo and au != 0 {
         alloc wrote := 0
         try {
             wrote := audio_write(au, chunk, off)
@@ -1377,9 +2270,9 @@ proc pace_next_frame() {
     if quit {
         return none
     }
-    if au != 0 and not muted and not paused and not turbo {
+    if au != 0 and not muted and not is_effectively_paused() and not turbo {
         alloc wait_start := time_ms()
-        loop not quit and not paused and not muted and not turbo and au != 0 {
+        loop not quit and not is_effectively_paused() and not muted and not turbo and au != 0 {
             alloc played := 0
             try {
                 played := audio_played(au)
@@ -1409,7 +2302,7 @@ proc pace_next_frame() {
         pace_frames += 1
         alloc target := pace_origin + (pace_frames * FRAME_US_NUM) // 1000
         alloc now := time_ms()
-        loop now < target and not quit and not paused and turbo == was_turbo {
+        loop now < target and not quit and not is_effectively_paused() and turbo == was_turbo {
             poll_window_events()
             pump_link(0)
             update_window_title()
@@ -1518,6 +2411,11 @@ proc run_interactive() {
 
     alloc win_w := fb_w * opt_scale
     alloc win_h := fb_h * opt_scale
+    if not opt_no_ui {
+        win_h += ui.MENU_HEIGHT() + ui.STATUS_HEIGHT()
+        if win_w < 320 { win_w := 320 }
+        if win_h < 260 { win_h := 260 }
+    }
     alloc init_title := f"OMG Boy — {disp_title} [{current_mode_tag()}]"
 
     try {
@@ -1527,6 +2425,18 @@ proc run_interactive() {
     } except err {
         link_shutdown()
         exit_with_error(f"omggb: cannot open window ({err}); use --frames N for headless mode")
+    }
+
+    if not opt_no_ui {
+        if browse_dir == "" {
+            browse_dir := dir_of(opt_rom_path)
+        }
+        ui.init(win_w, win_h, browse_dir)
+        rebuild_info_rows()
+        refresh_slots_exist()
+        last_cursor := "arrow"
+        ui_overlay_was_active := false
+        ui_needs_redraw := true
     }
 
     init_audio_thresholds()
@@ -1543,10 +2453,14 @@ proc run_interactive() {
 
     pace_origin := time_ms()
     pace_frames := 0
+    fps_text := "0.0"
+    fps_frames := 0
+    fps_last_ms := pace_origin
     alloc sram_tick := 0
-    alloc turbo_burst := 4
     if active_gba {
         turbo_burst := 2
+    } else {
+        turbo_burst := 4
     }
 
     loop not quit {
@@ -1556,31 +2470,38 @@ proc run_interactive() {
         }
         pump_link(0)
 
-        if paused and not step_once {
+        alloc eff_paused := is_effectively_paused()
+        if eff_paused and not step_once {
             update_window_title()
+            if not opt_no_ui and ui_needs_redraw {
+                ui_needs_redraw := false
+                present_frame()
+            }
             sleep_ms(10)
             continue
         }
 
-        if turbo and not paused {
+        if turbo and not eff_paused {
             alloc burst := 0
-            loop burst < turbo_burst and not quit and turbo and not paused {
+            loop burst < turbo_burst and not quit and turbo and not is_effectively_paused() {
                 emu_step_frame()
                 pump_link(0)
                 sram_tick += 1
                 burst += 1
             }
-            if win_open {
-                window_draw(win, emu_get_fb(), fb_w)
-            }
+            update_fps_counter(burst)
+            ui_needs_redraw := false
+            present_frame()
             poll_window_events()
         } else {
             emu_step_frame()
             pump_link(0)
             sram_tick += 1
-            if win_open {
-                window_draw(win, emu_get_fb(), fb_w)
+            if not step_once {
+                update_fps_counter(1)
             }
+            ui_needs_redraw := false
+            present_frame()
             if not step_once {
                 submit_frame_audio()
             }
@@ -1593,7 +2514,7 @@ proc run_interactive() {
         }
 
         update_window_title()
-        if not paused {
+        if not is_effectively_paused() {
             pace_next_frame()
         }
     }
@@ -1673,6 +2594,8 @@ proc parse_cli() {
             }
         } else if a == "--mute" {
             opt_mute := true
+        } else if a == "--no-ui" {
+            opt_no_ui := true
         } else if a == "--frames" {
             if i + 1 >= argc {
                 exit_with_error("omggb: --frames requires a non-negative integer")
@@ -1743,103 +2666,34 @@ proc parse_cli() {
     return none
 }
 
-proc load_rom_bytes() {
+proc load_startup_rom() {
     if opt_demo_gba or (opt_rom_path == "" and not opt_demo and opt_mode == "gba") {
-        base_path := "hyperstar"
-        sav_path := ""
-        return gba_demo.build_demo_rom()
+        return [gba_demo.build_demo_rom(), "", "gba", "hyperstar"]
     }
     if opt_rom_path == "" or opt_demo {
-        base_path := "starboy"
-        sav_path := ""
-        return demo.build_demo_rom()
+        return [demo.build_demo_rom(), "", opt_mode, "starboy"]
     }
-    if not file_exists(opt_rom_path) {
-        exit_with_error(f"omggb: ROM file not found: {opt_rom_path}")
+    alloc rr := read_binary_file(opt_rom_path)
+    if not rr[0] {
+        exit_with_error(f"omggb: {rr[1]}")
     }
-    alloc data := to_bytes([])
-    try {
-        alloc fh := file_open(opt_rom_path, "rb")
-        data := file_read(fh)
-        file_close(fh)
-    } except err {
-        exit_with_error(f"omggb: could not read ROM '{opt_rom_path}': {err}")
-    }
-    if length(data) == 0 {
-        exit_with_error(f"omggb: ROM file is empty: {opt_rom_path}")
-    }
-    base_path := strip_gb_ext(opt_rom_path)
-    sav_path := base_path + ".sav"
-    return data
+    return [rr[1], opt_rom_path, opt_mode, strip_gb_ext(opt_rom_path)]
 }
 
-proc is_gba_system(rom_bytes) {
-    if opt_demo_gba or opt_mode == "gba" {
-        return true
-    }
-    if opt_demo or opt_rom_path == "" {
-        return false
-    }
-    if opt_mode == "auto" {
-        alloc ext := path_ext_lower(opt_rom_path)
-        if ext == ".gba" {
-            return true
-        }
-        if ext == ".gb" or ext == ".gbc" or ext == ".sgb" {
-            return false
-        }
-        if gba.is_gba_rom(rom_bytes) {
-            return true
-        }
-    }
-    return false
-}
-
-proc load_gba_bios_file() {
+proc load_startup_gba_bios() {
     if opt_bios_path == "" {
         return none
     }
-    if not file_exists(opt_bios_path) {
-        exit_with_error(f"omggb: GBA BIOS file not found: {opt_bios_path}")
+    alloc br := read_gba_bios_file(opt_bios_path)
+    if not br[0] {
+        exit_with_error(f"omggb: {br[1]}")
     }
-    alloc bios_bytes := to_bytes([])
-    try {
-        alloc fh := file_open(opt_bios_path, "rb")
-        bios_bytes := file_read(fh)
-        file_close(fh)
-    } except err {
-        exit_with_error(f"omggb: could not read GBA BIOS '{opt_bios_path}': {err}")
-    }
-    if length(bios_bytes) != 16384 {
-        exit_with_error(f"omggb: GBA BIOS must be exactly 16384 bytes (16 KB), got {length(bios_bytes)} bytes")
-    }
+    alloc bios_bytes := br[1]
     if not gba.load_bios(bios_bytes) {
         exit_with_error(f"omggb: failed to load GBA BIOS '{opt_bios_path}'")
     }
+    loaded_bios_bytes := bios_bytes
     return none
-}
-
-proc apply_forced_mode(rom_bytes) {
-    if opt_mode == "auto" {
-        return rom_bytes
-    }
-    alloc n := length(rom_bytes)
-    alloc out_len := n
-    if out_len < 0x0150 {
-        out_len := 0x0150
-    }
-    alloc patched := bytes_repeat(0, out_len)
-    if n > 0 {
-        bytes_copy(rom_bytes, 0, patched, 0, n)
-    }
-    if opt_mode == "dmg" {
-        patched[0x0143] := 0x00
-    } else if opt_mode == "gbc" {
-        if patched[0x0143] != 0x80 and patched[0x0143] != 0xC0 {
-            patched[0x0143] := 0x80
-        }
-    }
-    return patched
 }
 
 proc main() {
@@ -1871,52 +2725,40 @@ proc main() {
         exit(0)
     }
 
-    alloc rom_bytes := load_rom_bytes()
-    active_gba := is_gba_system(rom_bytes)
+    alloc spec := load_startup_rom()
+    alloc rom_bytes := spec[0]
+    alloc rom_path := spec[1]
+    alloc init_mode := spec[2]
+    alloc init_base := spec[3]
+    alloc will_be_gba := is_gba_system_for(rom_bytes, rom_path, init_mode)
 
-    if active_gba and (opt_link_host_port > 0 or opt_link_connect_port > 0) {
+    if will_be_gba and (opt_link_host_port > 0 or opt_link_connect_port > 0) {
         exit_with_error("omggb: TCP Game Link Cable is currently supported for GB/GBC ROMs only")
     }
-    if not active_gba and opt_bios_path != "" {
+    if not will_be_gba and opt_bios_path != "" {
         exit_with_error("omggb: --bios is only supported for GBA ROMs")
     }
 
-    if active_gba {
-        fb_w := 240
-        fb_h := 160
-        active_gbc := false
-        if not opt_scale_set {
-            opt_scale := 3
-        }
-        load_gba_bios_file()
+    if will_be_gba {
+        load_startup_gba_bios()
         if opt_info {
             orig_hdr := gba.parse_header(rom_bytes)
             print_gba_info(orig_hdr)
             exit(0)
         }
-        orig_hdr := gba.load_rom(rom_bytes)
-    } else {
-        fb_w := 160
-        fb_h := 144
+    } else if opt_info {
         orig_hdr := gb.parse_header(rom_bytes)
-        if opt_info {
-            print_rom_info(orig_hdr)
-            exit(0)
-        }
-        alloc init_rom := apply_forced_mode(rom_bytes)
-        gb.init(init_rom)
-        alloc regs := gb.get_regs()
-        active_gbc := regs.is_gbc
+        print_rom_info(orig_hdr)
+        exit(0)
     }
 
-    if orig_hdr.title != "" {
-        disp_title := orig_hdr.title
-    } else if opt_rom_path != "" {
-        disp_title := base_name(opt_rom_path)
-    } else if active_gba {
-        disp_title := "HYPER STAR ADVANCE"
-    } else {
-        disp_title := "STAR BOY"
+    alloc lr := hot_load_rom_bytes(rom_bytes, rom_path, init_mode, init_base)
+    if not lr[0] {
+        exit_with_error(f"omggb: {lr[1]}")
+    }
+
+    if active_gba and not opt_scale_set {
+        opt_scale := 3
     }
 
     if opt_palette_set {
@@ -1931,14 +2773,10 @@ proc main() {
         emu_set_palette(0)
     }
 
-    alloc init_sram := emu_get_sram()
-    if active_gba {
-        sram_enabled := opt_rom_path != "" and ((init_sram != false and length(init_sram) > 0) or (sav_path != "" and file_exists(sav_path)))
+    if rom_path != "" {
+        browse_dir := dir_of(rom_path)
     } else {
-        sram_enabled := opt_rom_path != "" and orig_hdr.has_battery and init_sram != false and length(init_sram) > 0
-    }
-    if sram_enabled {
-        load_battery_sram()
+        browse_dir := current_dir
     }
 
     alloc is_headless := opt_frames >= 0 or opt_screenshot != "" or opt_crc or opt_serial
