@@ -82,7 +82,7 @@ DROP TABLE <name>;
 - **`ORDER BY`:** single column, ascending only. `ASC` is accepted;
   `DESC` raises a parse error.
 - **Strings:** single-quoted, with `\n` / `\t` / `\\` / `\'` escapes.
-- **Comments:** none. Each statement ends at `;` outside a string.
+- **Comments:** `--` to end of line. Each statement ends at `;` outside a string.
 
 ## What's in this directory
 
@@ -125,7 +125,7 @@ exec.create_table(db, "users", ["id", "name", "age"])
 exec.insert(db, "users", [1, "Alice", 30])
 exec.insert(db, "users", [2, "Bob", 25])
 alloc rows := exec.select_all(db, "users")
-emit "n=" + length(rows)
+emit f"n={length(rows)}"
 exec.close_db(db)
 ```
 
