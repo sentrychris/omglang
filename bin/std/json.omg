@@ -1,0 +1,560 @@
+;;;omg
+
+# std/json.omg — RFC 8259 JSON parser, serializer, and pretty-printer.
+#
+# Zero-dependency pure OMG implementation operating directly on UTF-8 byte
+# buffers for linear-time scanning and serialization, even on large Unicode
+# documents.
+#
+# Error handling: invalid JSON input, excessive nesting (> 128 levels),
+# non-finite floats (NaN/Infinity), or unserializable values (procs) raise a
+# RuntimeError via `panic(...)` with a descriptive message.
+
+alloc _MAX_DEPTH := 128
+alloc _HEX_BYTES := string_bytes("0123456789abcdef")
+
+proc _skip_ws(raw, n, st) {
+    alloc pos := st[0]
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 32 or b == 9 or b == 10 or b == 13 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    st[0] := pos
+    return none
+}
+
+proc _hex_nibble(b) {
+    if b >= 48 and b <= 57 {
+        return b - 48
+    }
+    if b >= 97 and b <= 102 {
+        return b - 87
+    }
+    if b >= 65 and b <= 70 {
+        return b - 55
+    }
+    return -1
+}
+
+proc _parse_hex4(raw, n, pos) {
+    if pos + 4 > n {
+        panic("json.parse: truncated \\uXXXX escape")
+    }
+    alloc h0 := _hex_nibble(raw[pos])
+    alloc h1 := _hex_nibble(raw[pos + 1])
+    alloc h2 := _hex_nibble(raw[pos + 2])
+    alloc h3 := _hex_nibble(raw[pos + 3])
+    if h0 < 0 or h1 < 0 or h2 < 0 or h3 < 0 {
+        panic("json.parse: invalid hex digit in \\uXXXX escape")
+    }
+    return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+proc _append_utf8(buf, cp) {
+    if cp < 0x80 {
+        append(buf, cp)
+    } elif cp < 0x800 {
+        append(buf, 0xC0 | (cp >> 6))
+        append(buf, 0x80 | (cp & 0x3F))
+    } elif cp < 0x10000 {
+        append(buf, 0xE0 | (cp >> 12))
+        append(buf, 0x80 | ((cp >> 6) & 0x3F))
+        append(buf, 0x80 | (cp & 0x3F))
+    } else {
+        append(buf, 0xF0 | (cp >> 18))
+        append(buf, 0x80 | ((cp >> 12) & 0x3F))
+        append(buf, 0x80 | ((cp >> 6) & 0x3F))
+        append(buf, 0x80 | (cp & 0x3F))
+    }
+    return none
+}
+
+proc _parse_string(raw, n, st) {
+    alloc pos := st[0]
+    if pos >= n or raw[pos] != 34 {
+        panic(f"json.parse: expected '\"' at byte {pos}")
+    }
+    pos += 1
+    alloc start := pos
+
+    # Fast path: scan unescaped string content directly.
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 34 {
+            st[0] := pos + 1
+            return bytes_to_string(raw[start:pos])
+        }
+        if b == 92 or b < 32 {
+            break
+        }
+        pos += 1
+    }
+
+    if pos >= n {
+        panic("json.parse: unterminated string")
+    }
+
+    # Slow path: string contains escape sequences (or an illegal control byte).
+    alloc buf := raw[start:pos]
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 34 {
+            st[0] := pos + 1
+            return bytes_to_string(buf)
+        }
+        if b < 32 {
+            panic(f"json.parse: unescaped control character 0x{hex(b)} in string at byte {pos}")
+        }
+        if b == 92 {
+            pos += 1
+            if pos >= n {
+                panic("json.parse: unterminated escape sequence")
+            }
+            alloc esc := raw[pos]
+            pos += 1
+            if esc == 34 {
+                append(buf, 34)
+            } elif esc == 92 {
+                append(buf, 92)
+            } elif esc == 47 {
+                append(buf, 47)
+            } elif esc == 98 {
+                append(buf, 8)
+            } elif esc == 102 {
+                append(buf, 12)
+            } elif esc == 110 {
+                append(buf, 10)
+            } elif esc == 114 {
+                append(buf, 13)
+            } elif esc == 116 {
+                append(buf, 9)
+            } elif esc == 117 {
+                alloc code := _parse_hex4(raw, n, pos)
+                pos += 4
+                if code >= 0xD800 and code <= 0xDBFF {
+                    if pos + 6 > n or raw[pos] != 92 or raw[pos + 1] != 117 {
+                        panic("json.parse: lone high UTF-16 surrogate")
+                    }
+                    alloc low := _parse_hex4(raw, n, pos + 2)
+                    if low < 0xDC00 or low > 0xDFFF {
+                        panic("json.parse: invalid low UTF-16 surrogate")
+                    }
+                    pos += 6
+                    alloc cp := 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    _append_utf8(buf, cp)
+                } elif code >= 0xDC00 and code <= 0xDFFF {
+                    panic("json.parse: lone low UTF-16 surrogate")
+                } else {
+                    _append_utf8(buf, code)
+                }
+            } else {
+                panic(f"json.parse: invalid escape sequence at byte {pos - 1}")
+            }
+        } else {
+            append(buf, b)
+            pos += 1
+        }
+    }
+    panic("json.parse: unterminated string")
+    return none
+}
+
+proc _parse_number(raw, n, st) {
+    alloc start := st[0]
+    alloc pos := start
+    alloc is_float := false
+
+    if pos < n and raw[pos] == 45 {
+        pos += 1
+    }
+
+    if pos >= n {
+        panic(f"json.parse: invalid number at byte {start}")
+    }
+
+    if raw[pos] == 48 {
+        pos += 1
+        if pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
+            panic(f"json.parse: leading zero in number at byte {start}")
+        }
+    } elif raw[pos] >= 49 and raw[pos] <= 57 {
+        pos += 1
+        loop pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
+            pos += 1
+        }
+    } else {
+        panic(f"json.parse: invalid number at byte {start}")
+    }
+
+    if pos < n and raw[pos] == 46 {
+        is_float := true
+        pos += 1
+        if pos >= n or raw[pos] < 48 or raw[pos] > 57 {
+            panic(f"json.parse: expected digit after decimal point at byte {pos}")
+        }
+        loop pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
+            pos += 1
+        }
+    }
+
+    if pos < n and (raw[pos] == 101 or raw[pos] == 69) {
+        is_float := true
+        pos += 1
+        if pos < n and (raw[pos] == 43 or raw[pos] == 45) {
+            pos += 1
+        }
+        if pos >= n or raw[pos] < 48 or raw[pos] > 57 {
+            panic(f"json.parse: expected digit in exponent at byte {pos}")
+        }
+        loop pos < n and raw[pos] >= 48 and raw[pos] <= 57 {
+            pos += 1
+        }
+    }
+
+    st[0] := pos
+    alloc text := bytes_to_string(raw[start:pos])
+    if not is_float {
+        try {
+            return int(text)
+        } except {
+            return float(text)
+        }
+    }
+    return float(text)
+}
+
+proc _parse_array(raw, n, st, depth) {
+    if depth >= _MAX_DEPTH {
+        panic("json.parse: maximum nesting depth exceeded")
+    }
+    st[0] += 1
+    _skip_ws(raw, n, st)
+
+    alloc arr := []
+    if st[0] < n and raw[st[0]] == 93 {
+        st[0] += 1
+        return arr
+    }
+
+    loop true {
+        _skip_ws(raw, n, st)
+        alloc val := _parse_value(raw, n, st, depth + 1)
+        append(arr, val)
+        _skip_ws(raw, n, st)
+        if st[0] >= n {
+            panic("json.parse: unterminated array")
+        }
+        alloc b := raw[st[0]]
+        if b == 93 {
+            st[0] += 1
+            return arr
+        }
+        if b == 44 {
+            st[0] += 1
+        } else {
+            panic(f"json.parse: expected ',' or ']' in array at byte {st[0]}")
+        }
+    }
+    return arr
+}
+
+proc _parse_object(raw, n, st, depth) {
+    if depth >= _MAX_DEPTH {
+        panic("json.parse: maximum nesting depth exceeded")
+    }
+    st[0] += 1
+    _skip_ws(raw, n, st)
+
+    alloc obj := {}
+    if st[0] < n and raw[st[0]] == 125 {
+        st[0] += 1
+        return obj
+    }
+
+    loop true {
+        _skip_ws(raw, n, st)
+        if st[0] >= n or raw[st[0]] != 34 {
+            panic(f"json.parse: expected string key in object at byte {st[0]}")
+        }
+        alloc key := _parse_string(raw, n, st)
+        _skip_ws(raw, n, st)
+        if st[0] >= n or raw[st[0]] != 58 {
+            panic(f"json.parse: expected ':' after object key at byte {st[0]}")
+        }
+        st[0] += 1
+        _skip_ws(raw, n, st)
+        alloc val := _parse_value(raw, n, st, depth + 1)
+        obj[key] := val
+        _skip_ws(raw, n, st)
+        if st[0] >= n {
+            panic("json.parse: unterminated object")
+        }
+        alloc b := raw[st[0]]
+        if b == 125 {
+            st[0] += 1
+            return obj
+        }
+        if b == 44 {
+            st[0] += 1
+        } else {
+            panic(f"json.parse: expected ',' or '}}' in object at byte {st[0]}")
+        }
+    }
+    return obj
+}
+
+proc _parse_value(raw, n, st, depth) {
+    alloc pos := st[0]
+    if pos >= n {
+        panic("json.parse: unexpected end of input")
+    }
+    alloc b := raw[pos]
+    if b == 123 {
+        return _parse_object(raw, n, st, depth)
+    }
+    if b == 91 {
+        return _parse_array(raw, n, st, depth)
+    }
+    if b == 34 {
+        return _parse_string(raw, n, st)
+    }
+    if b == 116 {
+        if pos + 4 <= n and raw[pos + 1] == 114 and raw[pos + 2] == 117 and raw[pos + 3] == 101 {
+            st[0] := pos + 4
+            return true
+        }
+        panic(f"json.parse: invalid literal at byte {pos}")
+    }
+    if b == 102 {
+        if pos + 5 <= n and raw[pos + 1] == 97 and raw[pos + 2] == 108 and raw[pos + 3] == 115 and raw[pos + 4] == 101 {
+            st[0] := pos + 5
+            return false
+        }
+        panic(f"json.parse: invalid literal at byte {pos}")
+    }
+    if b == 110 {
+        if pos + 4 <= n and raw[pos + 1] == 117 and raw[pos + 2] == 108 and raw[pos + 3] == 108 {
+            st[0] := pos + 4
+            return none
+        }
+        panic(f"json.parse: invalid literal at byte {pos}")
+    }
+    if b == 45 or (b >= 48 and b <= 57) {
+        return _parse_number(raw, n, st)
+    }
+    panic(f"json.parse: unexpected byte 0x{hex(b)} at offset {pos}")
+    return none
+}
+
+# Parse an RFC 8259 JSON string into OMG values:
+# objects -> dict, arrays -> list, strings -> string, integers -> int,
+# fractional/exponential numbers -> float, booleans -> bool, null -> none.
+# Raises RuntimeError via panic() on syntax errors or nesting > 128 levels.
+proc parse(text) {
+    if type_of(text) != 4 {
+        panic("json.parse: expected a string")
+    }
+    alloc raw := string_bytes(text)
+    alloc n := length(raw)
+    alloc st := [0]
+    _skip_ws(raw, n, st)
+    if st[0] >= n {
+        panic("json.parse: empty input")
+    }
+    alloc val := _parse_value(raw, n, st, 0)
+    _skip_ws(raw, n, st)
+    if st[0] < n {
+        panic(f"json.parse: unexpected trailing data at byte {st[0]}")
+    }
+    return val
+}
+
+proc _escape_string(s) {
+    alloc raw := string_bytes(s)
+    alloc n := length(raw)
+    alloc buf := to_bytes([34])
+    alloc i := 0
+    loop i < n {
+        alloc b := raw[i]
+        if b == 34 {
+            append(buf, 92)
+            append(buf, 34)
+        } elif b == 92 {
+            append(buf, 92)
+            append(buf, 92)
+        } elif b == 8 {
+            append(buf, 92)
+            append(buf, 98)
+        } elif b == 12 {
+            append(buf, 92)
+            append(buf, 102)
+        } elif b == 10 {
+            append(buf, 92)
+            append(buf, 110)
+        } elif b == 13 {
+            append(buf, 92)
+            append(buf, 114)
+        } elif b == 9 {
+            append(buf, 92)
+            append(buf, 116)
+        } elif b < 32 {
+            append(buf, 92)
+            append(buf, 117)
+            append(buf, 48)
+            append(buf, 48)
+            append(buf, _HEX_BYTES[(b >> 4) & 0x0F])
+            append(buf, _HEX_BYTES[b & 0x0F])
+        } else {
+            append(buf, b)
+        }
+        i += 1
+    }
+    append(buf, 34)
+    return bytes_to_string(buf)
+}
+
+proc _spaces(count) {
+    if count <= 0 {
+        return ""
+    }
+    return bytes_to_string(bytes_repeat(32, count))
+}
+
+proc _write_value(val, parts, indent, level, is_pretty) {
+    if level > _MAX_DEPTH {
+        panic("json.stringify: maximum nesting depth exceeded")
+    }
+    alloc t := type_of(val)
+    if t == 0 {
+        append(parts, "null")
+        return none
+    }
+    if t == 1 {
+        if val {
+            append(parts, "true")
+        } else {
+            append(parts, "false")
+        }
+        return none
+    }
+    if t == 2 {
+        append(parts, "" + val)
+        return none
+    }
+    if t == 3 {
+        if val != val or (val - val) != 0.0 {
+            panic("json.stringify: cannot serialize non-finite float (NaN or Infinity)")
+        }
+        append(parts, "" + val)
+        return none
+    }
+    if t == 4 {
+        append(parts, _escape_string(val))
+        return none
+    }
+    if t == 5 {
+        alloc n := length(val)
+        if n == 0 {
+            append(parts, "[]")
+            return none
+        }
+        if is_pretty {
+            alloc child_pad := _spaces(indent * (level + 1))
+            alloc close_pad := _spaces(indent * level)
+            append(parts, "[\n")
+            alloc i := 0
+            loop i < n {
+                if i > 0 {
+                    append(parts, ",\n")
+                }
+                append(parts, child_pad)
+                _write_value(val[i], parts, indent, level + 1, true)
+                i += 1
+            }
+            append(parts, "\n")
+            append(parts, close_pad)
+            append(parts, "]")
+        } else {
+            append(parts, "[")
+            alloc i := 0
+            loop i < n {
+                if i > 0 {
+                    append(parts, ",")
+                }
+                _write_value(val[i], parts, 0, level + 1, false)
+                i += 1
+            }
+            append(parts, "]")
+        }
+        return none
+    }
+    if t == 6 {
+        alloc keys := dict_keys(val)
+        alloc n := length(keys)
+        if n == 0 {
+            append(parts, "{}")
+            return none
+        }
+        if is_pretty {
+            alloc child_pad := _spaces(indent * (level + 1))
+            alloc close_pad := _spaces(indent * level)
+            append(parts, "{\n")
+            alloc i := 0
+            loop i < n {
+                if i > 0 {
+                    append(parts, ",\n")
+                }
+                alloc k := keys[i]
+                append(parts, child_pad)
+                append(parts, _escape_string(k))
+                append(parts, ": ")
+                _write_value(val[k], parts, indent, level + 1, true)
+                i += 1
+            }
+            append(parts, "\n")
+            append(parts, close_pad)
+            append(parts, "}")
+        } else {
+            append(parts, "{")
+            alloc i := 0
+            loop i < n {
+                if i > 0 {
+                    append(parts, ",")
+                }
+                alloc k := keys[i]
+                append(parts, _escape_string(k))
+                append(parts, ":")
+                _write_value(val[k], parts, 0, level + 1, false)
+                i += 1
+            }
+            append(parts, "}")
+        }
+        return none
+    }
+    panic("json.stringify: unsupported value type (cannot serialize proc)")
+    return none
+}
+
+# Serialize an OMG value into a compact canonical JSON string.
+# Supports none (null), bool, int, finite float, string, list/byte list, and dict.
+# Raises RuntimeError via panic() on NaN/Infinity, procs, or depth > 128.
+proc stringify(val) {
+    alloc parts := []
+    _write_value(val, parts, 0, 0, false)
+    return list_join(parts, "")
+}
+
+# Serialize an OMG value into a multi-line indented JSON string using
+# `indent_spaces` spaces per nesting level (must be a non-negative int).
+proc pretty(val, indent_spaces) {
+    if type_of(indent_spaces) != 2 or indent_spaces < 0 {
+        panic("json.pretty: indent_spaces must be a non-negative integer")
+    }
+    alloc parts := []
+    _write_value(val, parts, indent_spaces, 0, true)
+    return list_join(parts, "")
+}
