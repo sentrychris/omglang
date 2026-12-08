@@ -12,8 +12,8 @@ export interface Name extends Span {
 }
 
 export type Expr =
-    | NumExpr | StrExpr | FStrExpr | BoolExpr | NoneExpr | IdExpr | ListExpr | DictExpr
-    | IndexExpr | SliceExpr | DotExpr | CallExpr | UnaryExpr | BinExpr | AnonFuncExpr;
+    | NumExpr | StrExpr | FStrExpr | BoolExpr | NoneExpr | IdExpr | ListExpr | ListCompExpr | DictExpr
+    | IndexExpr | SliceExpr | DotExpr | CallExpr | UnaryExpr | BinExpr | RangeExpr | TernaryExpr | AnonFuncExpr;
 
 export interface NumExpr extends Span { type: 'num'; float: boolean; text: string; value?: bigint }
 export interface StrExpr extends Span { type: 'str'; value: string }
@@ -22,6 +22,14 @@ export interface BoolExpr extends Span { type: 'bool'; value: boolean }
 export interface NoneExpr extends Span { type: 'none' }
 export interface IdExpr extends Span { type: 'id'; name: string }
 export interface ListExpr extends Span { type: 'list'; elems: Expr[] }
+export interface ListCompExpr extends Span {
+    type: 'list_comp';
+    elem: Expr;
+    name: Name;
+    name2?: Name | null;
+    iter: Expr;
+    cond: Expr | null;
+}
 export interface DictPair { key: Name; quoted: boolean; value: Expr }
 export interface DictExpr extends Span { type: 'dict'; pairs: DictPair[] }
 export interface IndexExpr extends Span { type: 'index'; obj: Expr; index: Expr }
@@ -39,6 +47,8 @@ export interface CallExpr extends Span {
 }
 export interface UnaryExpr extends Span { type: 'unary'; op: 'not' | 'neg' | 'plus' | 'bnot'; operand: Expr }
 export interface BinExpr extends Span { type: 'bin'; op: string; left: Expr; right: Expr }
+export interface RangeExpr extends Span { type: 'range'; from: Expr; to: Expr; inclusive: boolean }
+export interface TernaryExpr extends Span { type: 'ternary'; cond: Expr; then: Expr; otherwise: Expr }
 export interface AnonFuncExpr extends Span {
     type: 'anon_func';
     params: Name[];
@@ -47,9 +57,24 @@ export interface AnonFuncExpr extends Span {
     line: number;
 }
 
+export type DestrPatternItem =
+    | { type: 'id'; name: Name }
+    | DestrPattern;
+
+export interface DestrPattern extends Span {
+    type: 'pattern';
+    items: DestrPatternItem[];
+}
+
+export interface MatchArm extends Span {
+    patterns: Expr[];
+    body: Block;
+    line: number;
+}
+
 export type Stmt =
-    | DeclStmt | AssignStmt | AttrAssignStmt | IndexAssignStmt | ExprStmt
-    | EmitStmt | FactsStmt | ImportStmt | IfStmt | LoopStmt | ForStmt
+    | DeclStmt | DestrDeclStmt | AssignStmt | DestrAssignStmt | AttrAssignStmt | IndexAssignStmt | ExprStmt
+    | EmitStmt | FactsStmt | ImportStmt | IfStmt | MatchStmt | LoopStmt | ForStmt
     | BreakStmt | ContinueStmt | FuncStmt | ReturnStmt | TryStmt;
 
 export interface StmtBase extends Span {
@@ -64,7 +89,9 @@ export interface Block extends Span {
 }
 
 export interface DeclStmt extends StmtBase { type: 'decl'; name: Name; init: Expr }
+export interface DestrDeclStmt extends StmtBase { type: 'destr_decl'; pattern: DestrPattern; init: Expr }
 export interface AssignStmt extends StmtBase { type: 'assign'; name: Name; value: Expr; augOp?: string }
+export interface DestrAssignStmt extends StmtBase { type: 'destr_assign'; pattern: DestrPattern; value: Expr }
 export interface AttrAssignStmt extends StmtBase { type: 'attr_assign'; obj: Expr; attr: Name; value: Expr; augOp?: string }
 export interface IndexAssignStmt extends StmtBase { type: 'index_assign'; obj: Expr; index: Expr; value: Expr; augOp?: string }
 export interface ExprStmt extends StmtBase { type: 'expr'; expr: Expr }
@@ -79,12 +106,19 @@ export interface IfStmt extends StmtBase {
     otherwise: IfStmt | Block | null;
     isElif: boolean;
 }
+export interface MatchStmt extends StmtBase {
+    type: 'match';
+    subject: Expr;
+    arms: MatchArm[];
+    otherwise: Block | null;
+    closed: boolean;
+}
 export interface LoopStmt extends StmtBase { type: 'loop'; cond: Expr; body: Block }
 export interface ForStmt extends StmtBase { type: 'for'; name: Name; name2?: Name | null; iter: Expr; body: Block }
 export interface BreakStmt extends StmtBase { type: 'break' }
 export interface ContinueStmt extends StmtBase { type: 'continue' }
 export interface FuncStmt extends StmtBase { type: 'func'; name: Name; params: Name[]; body: Block; headEnd: number }
-export interface ReturnStmt extends StmtBase { type: 'return'; expr: Expr }
+export interface ReturnStmt extends StmtBase { type: 'return'; expr: Expr; implicit?: boolean }
 export interface TryStmt extends StmtBase { type: 'try'; body: Block; excName: Name | null; handler: Block }
 
 export function isBlock(n: IfStmt | Block): n is Block {

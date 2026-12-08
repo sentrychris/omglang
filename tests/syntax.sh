@@ -78,3 +78,22 @@ bad_program "nested proc calls a later sibling" \
 bad_program "nested proc called with the wrong argument count" \
     'proc outer() {\n  proc f(a) {\n    return f(1, 2)\n  }\n  return f(1)\n}\n' \
     "function 'f' expects 1 argument, got 2"
+# Wave 5 syntax errors: ranges, ternary, comprehensions, destructuring,
+# bare return, match/case, and membership.
+bad_program "chained range"              'emit 1..2..3\n'                 "Range expressions cannot be chained"
+bad_program "chained inclusive range"    'emit 1..=2..=3\n'               "Range expressions cannot be chained"
+bad_program "incomplete range"           'emit 1..\n'                     "Unexpected token"
+bad_program "ternary missing colon"      'emit true ? 1\n'                "Expected ':'"
+bad_program "ternary missing else"       'emit true ? 1 :\n'              "Unexpected token"
+bad_program "comprehension missing in"   'emit [x for x [1, 2]]\n'        "Expected 'in'"
+bad_program "comprehension bad var"      'emit [x for 1 in [1]]\n'        "Expected identifier after 'for'"
+bad_program "destr alloc non-ident"      'alloc [1, 2] := [1, 2]\n'       "Expected identifier or '[' in destructuring pattern"
+bad_program "destr assign non-ident"     '[1, 2] := [1, 2]\n'             "Expected identifier or '[' in destructuring pattern"
+bad_program "destr dup top-level"        'alloc a := 1\nalloc [a, b] := [2, 3]\n' "already declared"
+bad_program "destr dup same pattern"     'alloc [a, a] := [1, 2]\n'       "already declared"
+bad_program "bare return at top level"   'return\n'                       "'return' outside of a proc"
+bad_program "match missing brace"        'match 1 case 1 {}\n'            "Expected '{'"
+bad_program "match bad arm token"        'match 1 { emit 1 }\n'           "Expected 'case', 'else', or '}' in match statement"
+bad_program "match case after else"      'match 1 { else {} case 1 {} }\n' "Expected '}'"
+bad_program "match double else"          'match 1 { else {} else {} }\n'  "Expected '}'"
+bad_program "not in missing rhs"         'emit 1 not in\n'                "Unexpected token"

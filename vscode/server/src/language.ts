@@ -16,13 +16,14 @@ export interface KeywordDoc {
 export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     {
         word: 'alloc',
-        syntax: 'alloc name := value',
-        summary: 'Declares a new variable.',
+        syntax: 'alloc name := value\nalloc [a, b] := list_value',
+        summary: 'Declares a new variable (or unpacks a list into variables).',
         details:
             'Every new name needs `alloc`; a plain `name := value` only changes a variable that already exists.\n\n' +
             '- At the top level of a file the variable is a global. Declaring the same global twice is a compile error.\n' +
             '- Inside a proc it is local to that proc, from this line to the end of the proc. There is no block scope: an `alloc` inside an `if` or a `loop` is still visible after it.\n' +
-            '- An `alloc` in a proc with the name of a global makes a separate local that hides the global.',
+            '- An `alloc` in a proc with the name of a global makes a separate local that hides the global.\n' +
+            '- Destructuring `alloc [a, [b, _]] := expr` unpacks a list of the exact length, skipping `_` wildcards.',
         example: 'alloc count := 0\ncount := count + 1\nemit count                    # → 1'
     },
     {
@@ -36,10 +37,10 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'return',
-        syntax: 'return value',
+        syntax: 'return value\nreturn',
         summary: 'Leaves the proc and hands a value back to the caller.',
         details:
-            'The value is required: to leave early with nothing to say, write `return none` or `return false`. Only allowed inside a proc.\n\n' +
+            'Bare `return` (with no expression on the same line) returns `none`. Only allowed inside a proc.\n\n' +
             '`return f(x)` to a top-level proc is a true tail call, so recursion written that way can go as deep as it likes.',
         example: 'proc sign(n) {\n    if n < 0 {\n        return -1\n    }\n    return 1\n}\nemit sign(-5)                 # → -1'
     },
@@ -62,9 +63,25 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     {
         word: 'else',
         syntax: '} else { ... }',
-        summary: 'The block to run when no condition before it held.',
-        details: 'May follow the closing `}` on the same line or the next. `else if condition { ... }` is equivalent to `elif`.',
+        summary: 'The fallback block for an `if` chain or a `match` statement.',
+        details: 'In an `if`, may follow the closing `}` on the same line or the next; `else if condition { ... }` is equivalent to `elif`. In a `match`, runs when no `case` arm matched.',
         example: 'if length(args) > 5 {\n    emit "many"\n} else {\n    emit "few"                # → few\n}'
+    },
+    {
+        word: 'match',
+        syntax: 'match value {\n    case a, b { ... }\n    else { ... }\n}',
+        summary: 'Compares a value against `case` arms and runs the first match.',
+        details:
+            'The subject expression is evaluated once. Each `case` lists one or more expressions separated by commas, tested in order with `==`. Only the first matching arm runs (no fallthrough); an optional `else` block runs when no `case` matched.',
+        example: 'alloc n := 2\nmatch n {\n    case 0 {\n        emit "zero"\n    }\n    case 1, 2 {\n        emit "small"          # → small\n    }\n    else {\n        emit "other"\n    }\n}'
+    },
+    {
+        word: 'case',
+        syntax: 'case expr1, expr2 { ... }',
+        summary: 'An arm inside a `match` statement.',
+        details:
+            'Lists one or more pattern expressions separated by commas (trailing comma allowed). Tested with `==` against the `match` subject in order; the first matching arm runs its block.',
+        example: 'match "hi" {\n    case "hi", "hello" {\n        emit "greeting"       # → greeting\n    }\n}'
     },
     {
         word: 'loop',
@@ -75,19 +92,20 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'for',
-        syntax: 'for item in sequence { ... }\nfor k, v in dict_or_seq { ... }',
-        summary: 'Walks the items of a list, the characters of a string, or the keys of a dict.',
+        syntax: 'for item in sequence { ... }\nfor k, v in dict_or_seq { ... }\n[expr for item in sequence if cond]',
+        summary: 'Walks the items of a list, range, string, or dict, or builds a list comprehension.',
         details:
-            'The sequence is evaluated once, before the first turn. Loop variables are declared for you and, like any `alloc`, stay visible after the loop.\n\n' +
-            'With one variable: yields items of a list, characters of a string, or keys of a dict.\n' +
-            'With two variables (`for a, b in x`): yields `(index, item)` for a list or string, and `(key, value)` for a dict.',
+            'The sequence is evaluated once, before the first turn. In a `for` statement, loop variables are declared for you and stay visible after the loop; in a list comprehension (`[expr for x in seq if cond]`), loop variables are scoped to the comprehension.\n\n' +
+            'With one variable: yields items of a list or range, characters of a string, or keys of a dict.\n' +
+            'With two variables (`for a, b in x`): yields `(index, item)` for a list, range or string, and `(key, value)` for a dict.',
         example: 'alloc total := 0\nfor n in [1, 2, 3] {\n    total := total + n\n}\nemit total                    # → 6'
     },
     {
         word: 'in',
-        syntax: 'for item in sequence { ... }',
-        summary: 'Separates the loop variable from the sequence in a `for` loop.',
-        details: '`in` is not an operator. To test membership, use `has_key(d, k)` for a dict, or a loop for a list.'
+        syntax: 'x in collection\nx not in collection\nfor item in sequence { ... }',
+        summary: 'Tests membership in a list, string, dict or range, or introduces the iterable in `for` loops and list comprehensions.',
+        details: 'As an operator (`x in c` / `x not in c`), checks for a key in a dict, a substring in a string, an item in a list or byte list, or an integer in a range. Always returns a bool.',
+        example: 'emit "a" in {a: 1}            # → true\nemit 3 in 1..5                # → true\nemit 9 not in [1, 2, 3]       # → true'
     },
     {
         word: 'break',
@@ -133,14 +151,14 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'import',
-        syntax: 'import "path/to/file.omg" as name',
-        summary: 'Loads another file and binds its top-level procs and variables under a name.',
+        syntax: 'import "path/to/file.omg" as name\nimport "std/json" as json',
+        summary: 'Loads another file or standard library module and binds its top-level procs and variables under a name.',
         details:
-            'The path is relative to the file doing the importing. Use the module with a dot: `name.some_proc(1)`.\n\n' +
+            'Regular paths are relative to the file doing the importing. Paths starting with `"std/"` resolve against the standard library (`.omg` suffix optional). Use the module with a dot: `name.some_proc(1)`.\n\n' +
             '- A module runs once, however many files import it.\n' +
             '- The alias is read-only.\n' +
             '- A variable is copied when the import runs: later changes inside the module do not show through `name.value`. Export a proc that returns it instead.',
-        example: 'import "mathlib.omg" as math\n\nemit math.square(5)',
+        example: 'import "std/json" as json\n\nemit json.stringify({ok: true})',
         runnable: false
     },
     {
@@ -205,7 +223,7 @@ export interface OperatorDoc {
 
 /** Binding strength, loosest first: the order `parse_expr` descends in. */
 export const PRECEDENCE: readonly string[] = [
-    'or', 'and', 'not', '== != < <= > >=', '|', '^', '&', '<< >>', '+ -', '* / // %',
+    '?:', 'or', 'and', 'not', '== != < <= > >= in', '.. ..=', '|', '^', '&', '<< >>', '+ -', '* / // %',
     'unary - + ~', 'call, index, slice, .name'
 ];
 
@@ -291,10 +309,28 @@ export const OPERATOR_DOCS: Record<string, OperatorDoc> = {
         summary: '`d.name` is the same as `d["name"]`: it reads a dict entry, or a proc or variable of an imported module. A missing key raises a KeyError.',
         example: 'alloc person := {name: "Ada"}\nemit person.name              # → Ada'
     },
+    DOTDOT: {
+        symbol: '..',
+        name: 'Exclusive range',
+        summary: 'Integers from the start up to, not including, the end (`a..b`). In a `for` loop or list comprehension it runs with no list allocation; elsewhere it builds a list of ints. Empty when `a >= b`.',
+        example: 'emit 0..4                     # → [0, 1, 2, 3]'
+    },
+    DOTDOTEQ: {
+        symbol: '..=',
+        name: 'Inclusive range',
+        summary: 'Integers from the start up to and including the end (`a..=b`). Safe up to `i64::MAX` without overflow. Empty when `a > b`.',
+        example: 'emit 1..=4                    # → [1, 2, 3, 4]'
+    },
+    QUESTION: {
+        symbol: '?:',
+        name: 'Ternary conditional',
+        summary: '`cond ? then_expr : else_expr` evaluates `cond` and returns `then_expr` if truthy, otherwise `else_expr`. Right-associative; only the chosen branch is evaluated.',
+        example: 'emit true ? "yes" : "no"      # → yes\nemit 0 ? 1 : 2                # → 2'
+    },
     COLON: {
         symbol: ':',
-        name: 'Key separator, or slice',
-        summary: 'Separates a key from its value in a dict literal, and the start from the end in a slice: `xs[a:b]` takes items `a` up to, not including, `b`; `xs[a:]` runs to the end, `xs[:b]` starts from 0, and `xs[:]` copies the whole sequence. There is no step.',
+        name: 'Key separator, slice, or ternary',
+        summary: 'Separates a key from its value in a dict literal, the two branches of a ternary `cond ? a : b`, and the start from the end in a slice: `xs[a:b]` takes items `a` up to, not including, `b`; `xs[a:]` runs to the end, `xs[:b]` starts from 0, and `xs[:]` copies the whole sequence. There is no step.',
         example: 'emit "hello"[1:4]             # → ell\nemit [1, 2, 3, 4][2:]         # → [3, 4]'
     }
 };
@@ -322,9 +358,7 @@ export const FOREIGN_WORDS: Record<string, string> = {
     const: 'A variable is declared with `alloc name := value`.',
     elseif: 'OMG spells this `elif`.',
     elsif: 'OMG spells this `elif`.',
-    switch: 'OMG has no `switch`. Use `if` / `elif`.',
-    match: 'OMG has no `match`. Use `if` / `elif`.',
-    case: 'OMG has no `case`. Use `if` / `elif`.',
+    switch: 'OMG spells this `match value { case ... { ... } else { ... } }`.',
     throw: 'Raise an error with `panic(message)`.',
     catch: 'Errors are caught with `try { ... } except err { ... }`.',
     finally: 'OMG has no `finally`.',

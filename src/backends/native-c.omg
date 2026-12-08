@@ -4,8 +4,8 @@
 #
 # Optimizing C back end: turns parsed OMG bytecode into one self-contained
 # C file with whole-program type inference, direct-arity C calls, unboxed
-# int64_t / bool locals & globals, zero-refcount bytes / int_list indexing,
-# and depth-indexed scalar temporaries.
+# int64_t / double / bool locals & globals, zero-refcount bytes / int_list /
+# float_list indexing, and depth-indexed scalar temporaries.
 #
 # This is a library. The `omg` driver imports it for `omg --build`
 # (compile, generate C, run `cc`) and `omg --emit-c` (stop at the C):
@@ -26,47 +26,58 @@ import "backend.omg" as be
 
 # === Type lattice & virtual slot kinds ====================================
 
-alloc TY_UNSET    := 0
-alloc TY_INT      := 1
-alloc TY_BOOL     := 2
-alloc TY_BYTES    := 3
-alloc TY_INT_LIST := 4
-alloc TY_LIST     := 5
-alloc TY_ANY      := 6
+alloc TY_UNSET      := 0
+alloc TY_INT        := 1
+alloc TY_BOOL       := 2
+alloc TY_FLOAT      := 3
+alloc TY_BYTES      := 4
+alloc TY_EMPTY_LIST := 5
+alloc TY_INT_LIST   := 6
+alloc TY_FLOAT_LIST := 7
+alloc TY_LIST       := 8
+alloc TY_ANY        := 9
 
-alloc SK_VAL            := 0
-alloc SK_INT            := 1
-alloc SK_BOOL           := 2
-alloc SK_BYTES_BORROW   := 3
-alloc SK_INTLIST_BORROW := 4
-alloc SK_LIST_BORROW    := 5
+alloc SK_VAL              := 0
+alloc SK_INT              := 1
+alloc SK_BOOL             := 2
+alloc SK_FLOAT            := 3
+alloc SK_BYTES_BORROW     := 4
+alloc SK_INTLIST_BORROW   := 5
+alloc SK_FLOATLIST_BORROW := 6
+alloc SK_LIST_BORROW      := 7
 
 alloc MAX_SCALAR_DEPTH := 64
+
+proc is_list_ty(t) {
+    return t == TY_EMPTY_LIST or t == TY_INT_LIST or t == TY_FLOAT_LIST or t == TY_LIST
+}
 
 proc ty_join(a, b) {
     if a == TY_UNSET { return b }
     if b == TY_UNSET { return a }
     if a == b { return a }
-    if (a == TY_INT_LIST and b == TY_LIST) or (a == TY_LIST and b == TY_INT_LIST) {
-        return TY_LIST
-    }
+    if a == TY_EMPTY_LIST and is_list_ty(b) { return b }
+    if b == TY_EMPTY_LIST and is_list_ty(a) { return a }
+    if is_list_ty(a) and is_list_ty(b) { return TY_LIST }
     return TY_ANY
 }
 
 proc ty_to_ctype(ty) {
-    if ty == TY_INT  { return "int64_t" }
-    if ty == TY_BOOL { return "int" }
+    if ty == TY_INT   { return "int64_t" }
+    if ty == TY_BOOL  { return "int" }
+    if ty == TY_FLOAT { return "double" }
     return "Value"
 }
 
 proc ty_to_join_sk(ty) {
-    if ty == TY_INT  { return SK_INT }
-    if ty == TY_BOOL { return SK_BOOL }
+    if ty == TY_INT   { return SK_INT }
+    if ty == TY_BOOL  { return SK_BOOL }
+    if ty == TY_FLOAT { return SK_FLOAT }
     return SK_VAL
 }
 
 proc is_borrow_sk(sk) {
-    return sk == SK_BYTES_BORROW or sk == SK_INTLIST_BORROW or sk == SK_LIST_BORROW
+    return sk == SK_BYTES_BORROW or sk == SK_INTLIST_BORROW or sk == SK_FLOATLIST_BORROW or sk == SK_LIST_BORROW
 }
 
 # === C formatting helpers =================================================
@@ -199,6 +210,8 @@ proc builtin_c_name(name, argc) {
     if name == "is_dir"          and argc == 1 { return "omg_builtin_is_dir" }
     if name == "read_dir"        and argc == 1 { return "omg_builtin_read_dir" }
     if name == "make_dir"        and argc == 1 { return "omg_builtin_make_dir" }
+    if name == "file_remove"     and argc == 1 { return "omg_builtin_file_remove" }
+    if name == "file_rename"     and argc == 2 { return "omg_builtin_file_rename" }
 
     if name == "panic"           and argc == 1 { return "omg_builtin_panic" }
     if name == "raise"           and argc == 1 { return "omg_builtin_raise" }
@@ -207,6 +220,7 @@ proc builtin_c_name(name, argc) {
     if name == "exit"            and argc == 1 { return "omg_builtin_exit" }
     if name == "getpid"          and argc == 0 { return "omg_builtin_getpid" }
     if name == "executable_path" and argc == 0 { return "omg_builtin_executable_path" }
+    if name == "env_get"         and argc == 1 { return "omg_builtin_env_get" }
     if name == "subprocess"      and argc == 1 { return "omg_builtin_subprocess" }
     if name == "stdin_readline"  and argc == 0 { return "omg_builtin_stdin_readline" }
     if name == "stdin_read"      and argc == 0 { return "omg_builtin_stdin_read" }
@@ -272,6 +286,11 @@ alloc BUILTIN_BOOL_SET := freeze({
     has_key: true, file_exists: true, is_dir: true, dict_delete: true
 })
 
+alloc BUILTIN_FLOAT_SET := freeze({
+    float: true, sqrt: true, log: true, sin: true, cos: true, tan: true,
+    bits_to_float: true
+})
+
 alloc BUILTIN_BYTES_SET := freeze({
     bytes_repeat: true, to_bytes: true, string_bytes: true,
     stdin_read_bytes: true, random_bytes: true
@@ -281,20 +300,34 @@ alloc BUILTIN_LIST_SET := freeze({
     dict_keys: true, read_dir: true, tcp_poll: true
 })
 
-proc builtin_inferred_type(name, argc, arg0_ty) {
+proc builtin_inferred_type(name, argc, arg0_ty, arg1_ty) {
     if has_key(BUILTIN_INT_SET, name)   { return TY_INT }
     if has_key(BUILTIN_BOOL_SET, name)  { return TY_BOOL }
+    if has_key(BUILTIN_FLOAT_SET, name) { return TY_FLOAT }
     if has_key(BUILTIN_BYTES_SET, name) { return TY_BYTES }
     if has_key(BUILTIN_LIST_SET, name)  { return TY_LIST }
     if name == "abs" and argc == 1 {
         if arg0_ty == TY_INT   { return TY_INT }
+        if arg0_ty == TY_FLOAT { return TY_FLOAT }
         if arg0_ty == TY_UNSET { return TY_UNSET }
+        return TY_ANY
+    }
+    if name == "pow" and argc == 2 {
+        if arg0_ty == TY_FLOAT or arg1_ty == TY_FLOAT { return TY_FLOAT }
+        if arg0_ty == TY_UNSET or arg1_ty == TY_UNSET { return TY_UNSET }
         return TY_ANY
     }
     if name == "list_repeat" and argc == 2 {
         if arg0_ty == TY_INT   { return TY_INT_LIST }
+        if arg0_ty == TY_FLOAT { return TY_FLOAT_LIST }
         if arg0_ty == TY_UNSET { return TY_UNSET }
         return TY_LIST
+    }
+    if name == "list_pop" and (argc == 1 or argc == 2) {
+        if arg0_ty == TY_BYTES or arg0_ty == TY_INT_LIST { return TY_INT }
+        if arg0_ty == TY_FLOAT_LIST { return TY_FLOAT }
+        if arg0_ty == TY_UNSET or arg0_ty == TY_EMPTY_LIST { return TY_UNSET }
+        return TY_ANY
     }
     return TY_ANY
 }
@@ -799,22 +832,142 @@ proc scan_call_values_body(code, lo, hi, depths_ok, depths, max_d, targets, finf
     return false
 }
 
-# Helper: mark a global (vk==1) or local (vk==2) as unable to stay TY_INT_LIST,
-# demoting it to TY_LIST if currently TY_INT_LIST. Returns true if a type changed.
-proc mark_non_intlist(vk, vn, glob_ty, glob_non_intlist, my_lty, my_lnil) {
+proc clamp_list_ty(t, no_int, no_flt) {
+    if t == TY_INT_LIST and no_int { return TY_LIST }
+    if t == TY_FLOAT_LIST and no_flt { return TY_LIST }
+    if t == TY_EMPTY_LIST and no_int and no_flt { return TY_LIST }
+    return t
+}
+
+proc is_scalar_nonlist_ty(t) {
+    return t == TY_INT or t == TY_FLOAT or t == TY_BOOL or t == TY_BYTES
+}
+
+# Helper: mark a global (vk==1), local (vk==2), or param (vk==3) as unable to
+# stay TY_INT_LIST, demoting it to TY_LIST if currently TY_INT_LIST (or
+# TY_EMPTY_LIST when also non-float-list). Returns true if any state changed.
+proc mark_non_intlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
     if vk == 1 {
+        if has_key(glob_ty, vn) and is_scalar_nonlist_ty(glob_ty[vn]) { return false }
         if has_key(glob_non_intlist, vn) == false {
             glob_non_intlist[vn] := true
-            if has_key(glob_ty, vn) and glob_ty[vn] == TY_INT_LIST {
-                glob_ty[vn] := TY_LIST
+            if has_key(glob_ty, vn) {
+                alloc gt := glob_ty[vn]
+                if gt == TY_INT_LIST or (gt == TY_EMPTY_LIST and has_key(glob_non_fltlist, vn)) {
+                    glob_ty[vn] := TY_LIST
+                }
+            }
+            return true
+        }
+    } elif vk == 2 {
+        if has_key(my_lty, vn) and is_scalar_nonlist_ty(my_lty[vn]) { return false }
+        if has_key(my_lnil, vn) == false {
+            my_lnil[vn] := true
+            if has_key(my_lty, vn) {
+                alloc lt := my_lty[vn]
+                if lt == TY_INT_LIST or (lt == TY_EMPTY_LIST and has_key(my_lnfl, vn)) {
+                    my_lty[vn] := TY_LIST
+                }
+            }
+            return true
+        }
+    } elif vk == 3 {
+        if has_key(my_pty, vn) and is_scalar_nonlist_ty(my_pty[vn]) { return false }
+        if has_key(my_pnil, vn) == false {
+            my_pnil[vn] := true
+            if has_key(my_pty, vn) {
+                alloc pt := my_pty[vn]
+                if pt == TY_INT_LIST or (pt == TY_EMPTY_LIST and has_key(my_pnfl, vn)) {
+                    my_pty[vn] := TY_LIST
+                }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+# Helper: mark a global (vk==1), local (vk==2), or param (vk==3) as unable to
+# stay TY_FLOAT_LIST, demoting it to TY_LIST if currently TY_FLOAT_LIST (or
+# TY_EMPTY_LIST when also non-int-list). Returns true if any state changed.
+proc mark_non_fltlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+    if vk == 1 {
+        if has_key(glob_ty, vn) and is_scalar_nonlist_ty(glob_ty[vn]) { return false }
+        if has_key(glob_non_fltlist, vn) == false {
+            glob_non_fltlist[vn] := true
+            if has_key(glob_ty, vn) {
+                alloc gt := glob_ty[vn]
+                if gt == TY_FLOAT_LIST or (gt == TY_EMPTY_LIST and has_key(glob_non_intlist, vn)) {
+                    glob_ty[vn] := TY_LIST
+                }
+            }
+            return true
+        }
+    } elif vk == 2 {
+        if has_key(my_lty, vn) and is_scalar_nonlist_ty(my_lty[vn]) { return false }
+        if has_key(my_lnfl, vn) == false {
+            my_lnfl[vn] := true
+            if has_key(my_lty, vn) {
+                alloc lt := my_lty[vn]
+                if lt == TY_FLOAT_LIST or (lt == TY_EMPTY_LIST and has_key(my_lnil, vn)) {
+                    my_lty[vn] := TY_LIST
+                }
+            }
+            return true
+        }
+    } elif vk == 3 {
+        if has_key(my_pty, vn) and is_scalar_nonlist_ty(my_pty[vn]) { return false }
+        if has_key(my_pnfl, vn) == false {
+            my_pnfl[vn] := true
+            if has_key(my_pty, vn) {
+                alloc pt := my_pty[vn]
+                if pt == TY_FLOAT_LIST or (pt == TY_EMPTY_LIST and has_key(my_pnil, vn)) {
+                    my_pty[vn] := TY_LIST
+                }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+proc mark_non_homog(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+    alloc c1 := mark_non_intlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl)
+    alloc c2 := mark_non_fltlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl)
+    return c1 or c2
+}
+
+proc upgrade_empty_list_var(vk, vn, target_ty, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+    if vk == 1 {
+        if has_key(glob_ty, vn) and glob_ty[vn] == TY_EMPTY_LIST {
+            if target_ty == TY_INT_LIST and has_key(glob_non_intlist, vn) == false {
+                glob_ty[vn] := TY_INT_LIST
+                return true
+            }
+            if target_ty == TY_FLOAT_LIST and has_key(glob_non_fltlist, vn) == false {
+                glob_ty[vn] := TY_FLOAT_LIST
                 return true
             }
         }
     } elif vk == 2 {
-        if has_key(my_lnil, vn) == false {
-            my_lnil[vn] := true
-            if has_key(my_lty, vn) and my_lty[vn] == TY_INT_LIST {
-                my_lty[vn] := TY_LIST
+        if has_key(my_lty, vn) and my_lty[vn] == TY_EMPTY_LIST {
+            if target_ty == TY_INT_LIST and has_key(my_lnil, vn) == false {
+                my_lty[vn] := TY_INT_LIST
+                return true
+            }
+            if target_ty == TY_FLOAT_LIST and has_key(my_lnfl, vn) == false {
+                my_lty[vn] := TY_FLOAT_LIST
+                return true
+            }
+        }
+    } elif vk == 3 {
+        if has_key(my_pty, vn) and my_pty[vn] == TY_EMPTY_LIST {
+            if target_ty == TY_INT_LIST and has_key(my_pnil, vn) == false {
+                my_pty[vn] := TY_INT_LIST
+                return true
+            }
+            if target_ty == TY_FLOAT_LIST and has_key(my_pnfl, vn) == false {
+                my_pty[vn] := TY_FLOAT_LIST
                 return true
             }
         }
@@ -823,21 +976,25 @@ proc mark_non_intlist(vk, vn, glob_ty, glob_non_intlist, my_lty, my_lnil) {
 }
 
 # One abstract-interpretation pass over body [lo, hi) for type inference and
-# TY_INT_LIST escape detection (across both globals and definitely-initialized
-# locals, such as compiler-generated `__aug_obj_N` temporaries for `a[i] += v`).
-# Returns true if any inferred type changed.
+# TY_INT_LIST / TY_FLOAT_LIST escape detection (across globals, locals, and
+# direct-call parameters). Returns true if any inferred type or flag changed.
 proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finfo, funcs, analysis) {
     alloc glob_always_init := analysis["glob_always_init"]
     alloc glob_ty := analysis["glob_ty"]
     alloc glob_non_intlist := analysis["glob_non_intlist"]
+    alloc glob_non_fltlist := analysis["glob_non_fltlist"]
     alloc param_ty := analysis["param_ty"]
+    alloc param_non_intlist := analysis["param_non_intlist"]
+    alloc param_non_fltlist := analysis["param_non_fltlist"]
     alloc local_ty := analysis["local_ty"]
     alloc local_always_init := analysis["local_always_init"]
     alloc local_non_intlist := analysis["local_non_intlist"]
+    alloc local_non_fltlist := analysis["local_non_fltlist"]
     alloc ret_ty := analysis["ret_ty"]
     alloc can_opt := analysis["can_opt"]
     alloc indirect_targets := analysis["indirect_targets"]
     alloc non_escaping_export_load := analysis["non_escaping_export_load"]
+    alloc all_func_info := analysis["func_info"]
 
     alloc in_fn := cur_fn != ""
     alloc my_params_set := {}
@@ -847,7 +1004,10 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
     alloc my_linit := {}
     alloc my_lty := {}
     alloc my_lnil := {}
+    alloc my_lnfl := {}
     alloc my_pty := {}
+    alloc my_pnil := {}
+    alloc my_pnfl := {}
     if in_fn {
         my_params_set := finfo["params_set"]
         my_locals := finfo["locals"]
@@ -856,7 +1016,10 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
         my_linit := local_always_init[cur_fn]
         my_lty := local_ty[cur_fn]
         my_lnil := local_non_intlist[cur_fn]
+        my_lnfl := local_non_fltlist[cur_fn]
         my_pty := param_ty[cur_fn]
+        my_pnil := param_non_intlist[cur_fn]
+        my_pnfl := param_non_fltlist[cur_fn]
     }
 
     alloc slot_ty := list_repeat(TY_ANY, max_d + 4)
@@ -886,7 +1049,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
                         changed := true
                     }
                     if slot_vk[jk] != 0 {
-                        if mark_non_intlist(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                        if mark_non_homog(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                             changed := true
                         }
                     }
@@ -917,7 +1080,10 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
         } elif op == "PUSH_BOOL" {
             slot_ty[d] := TY_BOOL
             slot_vk[d] := 0
-        } elif op == "PUSH_STR" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" {
+        } elif op == "PUSH_FLOAT_BITS" {
+            slot_ty[d] := TY_FLOAT
+            slot_vk[d] := 0
+        } elif op == "PUSH_STR" or op == "PUSH_NONE" {
             slot_ty[d] := TY_ANY
             slot_vk[d] := 0
         } elif op == "LOAD" {
@@ -929,6 +1095,8 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
                 slot_ty[d] := TY_ANY
             } elif in_fn and has_key(my_params_set, nm) {
                 slot_ty[d] := my_pty[nm]
+                slot_vk[d] := 3
+                slot_vn[d] := nm
             } elif in_fn and has_key(my_locals, nm) {
                 if has_key(my_linit, nm) {
                     slot_ty[d] := my_lty[nm]
@@ -955,8 +1123,8 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             if in_fn and (has_key(my_boxed, nm) or has_key(my_captured, nm)) {
                 target_kind := 0
             } elif in_fn and has_key(my_params_set, nm) {
-                alloc np := ty_join(my_pty[nm], vty)
-                if np == TY_INT_LIST { np := TY_LIST }
+                target_kind := 3
+                alloc np := clamp_list_ty(ty_join(my_pty[nm], vty), has_key(my_pnil, nm), has_key(my_pnfl, nm))
                 if np != my_pty[nm] {
                     my_pty[nm] := np
                     changed := true
@@ -964,10 +1132,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             } elif in_fn and has_key(my_locals, nm) {
                 target_kind := 2
                 if has_key(my_linit, nm) {
-                    alloc nl := ty_join(my_lty[nm], vty)
-                    if nl == TY_INT_LIST and has_key(my_lnil, nm) {
-                        nl := TY_LIST
-                    }
+                    alloc nl := clamp_list_ty(ty_join(my_lty[nm], vty), has_key(my_lnil, nm), has_key(my_lnfl, nm))
                     if nl != my_lty[nm] {
                         my_lty[nm] := nl
                         changed := true
@@ -976,10 +1141,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             } else {
                 target_kind := 1
                 if has_key(glob_always_init, nm) {
-                    alloc ng := ty_join(glob_ty[nm], vty)
-                    if ng == TY_INT_LIST and has_key(glob_non_intlist, nm) {
-                        ng := TY_LIST
-                    }
+                    alloc ng := clamp_list_ty(ty_join(glob_ty[nm], vty), has_key(glob_non_intlist, nm), has_key(glob_non_fltlist, nm))
                     if ng != glob_ty[nm] {
                         glob_ty[nm] := ng
                         changed := true
@@ -987,20 +1149,40 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
                 }
             }
             if svk != 0 {
-                alloc safe_alias := false
-                if target_kind == 1 and has_key(glob_always_init, nm) and has_key(glob_non_intlist, nm) == false {
+                alloc safe_int := false
+                alloc safe_flt := false
+                if target_kind == 1 and has_key(glob_always_init, nm) {
                     alloc tty := glob_ty[nm]
-                    if tty == TY_INT_LIST or tty == TY_UNSET {
-                        safe_alias := true
+                    if has_key(glob_non_intlist, nm) == false and (tty == TY_INT_LIST or tty == TY_EMPTY_LIST or tty == TY_UNSET) {
+                        safe_int := true
                     }
-                } elif target_kind == 2 and has_key(my_linit, nm) and has_key(my_lnil, nm) == false {
+                    if has_key(glob_non_fltlist, nm) == false and (tty == TY_FLOAT_LIST or tty == TY_EMPTY_LIST or tty == TY_UNSET) {
+                        safe_flt := true
+                    }
+                } elif target_kind == 2 and has_key(my_linit, nm) {
                     alloc ltty := my_lty[nm]
-                    if ltty == TY_INT_LIST or ltty == TY_UNSET {
-                        safe_alias := true
+                    if has_key(my_lnil, nm) == false and (ltty == TY_INT_LIST or ltty == TY_EMPTY_LIST or ltty == TY_UNSET) {
+                        safe_int := true
+                    }
+                    if has_key(my_lnfl, nm) == false and (ltty == TY_FLOAT_LIST or ltty == TY_EMPTY_LIST or ltty == TY_UNSET) {
+                        safe_flt := true
+                    }
+                } elif target_kind == 3 {
+                    alloc ptty := my_pty[nm]
+                    if has_key(my_pnil, nm) == false and (ptty == TY_INT_LIST or ptty == TY_EMPTY_LIST or ptty == TY_UNSET) {
+                        safe_int := true
+                    }
+                    if has_key(my_pnfl, nm) == false and (ptty == TY_FLOAT_LIST or ptty == TY_EMPTY_LIST or ptty == TY_UNSET) {
+                        safe_flt := true
                     }
                 }
-                if safe_alias == false {
-                    if mark_non_intlist(svk, svn, glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                if safe_int == false {
+                    if mark_non_intlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                        changed := true
+                    }
+                }
+                if safe_flt == false {
+                    if mark_non_fltlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                         changed := true
                     }
                 }
@@ -1013,9 +1195,13 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc res := TY_ANY
             if ta == TY_INT and tb == TY_INT {
                 res := TY_INT
+            } elif (ta == TY_FLOAT and (tb == TY_FLOAT or tb == TY_INT)) or (ta == TY_INT and tb == TY_FLOAT) {
+                res := TY_FLOAT
             } elif ta == TY_BYTES and tb == TY_BYTES {
                 res := TY_BYTES
-            } elif (ta == TY_INT_LIST or ta == TY_LIST or ta == TY_BYTES) and (tb == TY_INT_LIST or tb == TY_LIST or tb == TY_BYTES) {
+            } elif is_list_ty(ta) and is_list_ty(tb) {
+                res := ty_join(ta, tb)
+            } elif (is_list_ty(ta) or ta == TY_BYTES) and (is_list_ty(tb) or tb == TY_BYTES) {
                 res := TY_LIST
             } elif (ta == TY_UNSET and tb != TY_ANY) or (tb == TY_UNSET and ta != TY_ANY) {
                 res := TY_UNSET
@@ -1028,18 +1214,22 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc res := TY_ANY
             if ta == TY_INT and tb == TY_INT {
                 res := TY_INT
-            } elif (ta == TY_UNSET and (tb == TY_INT or tb == TY_UNSET)) or (tb == TY_UNSET and ta == TY_INT) {
+            } elif ta == TY_FLOAT or tb == TY_FLOAT {
+                res := TY_FLOAT
+            } elif ta == TY_UNSET or tb == TY_UNSET {
                 res := TY_UNSET
             }
             slot_ty[d - 2] := res
             slot_vk[d - 2] := 0
         } elif op == "DIV" {
-            slot_ty[d - 2] := TY_ANY
+            slot_ty[d - 2] := TY_FLOAT
             slot_vk[d - 2] := 0
         } elif op == "NEG" {
             alloc ta := slot_ty[d - 1]
             if ta == TY_INT {
                 slot_ty[d - 1] := TY_INT
+            } elif ta == TY_FLOAT {
+                slot_ty[d - 1] := TY_FLOAT
             } elif ta == TY_UNSET {
                 slot_ty[d - 1] := TY_UNSET
             } else {
@@ -1059,7 +1249,9 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc tb := slot_ty[d - 2]
             if tb == TY_BYTES or tb == TY_INT_LIST {
                 slot_ty[d - 2] := TY_INT
-            } elif tb == TY_UNSET {
+            } elif tb == TY_FLOAT_LIST {
+                slot_ty[d - 2] := TY_FLOAT
+            } elif tb == TY_UNSET or tb == TY_EMPTY_LIST {
                 slot_ty[d - 2] := TY_UNSET
             } else {
                 slot_ty[d - 2] := TY_ANY
@@ -1069,7 +1261,13 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc tb := slot_ty[d - 3]
             if tb == TY_BYTES {
                 slot_ty[d - 3] := TY_BYTES
-            } elif tb == TY_LIST or tb == TY_INT_LIST {
+            } elif tb == TY_INT_LIST {
+                slot_ty[d - 3] := TY_INT_LIST
+            } elif tb == TY_FLOAT_LIST {
+                slot_ty[d - 3] := TY_FLOAT_LIST
+            } elif tb == TY_EMPTY_LIST {
+                slot_ty[d - 3] := TY_EMPTY_LIST
+            } elif tb == TY_LIST {
                 slot_ty[d - 3] := TY_LIST
             } elif tb == TY_UNSET {
                 slot_ty[d - 3] := TY_UNSET
@@ -1081,14 +1279,21 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc bvk := slot_vk[d - 3]
             alloc bvn := slot_vn[d - 3]
             alloc vty := slot_ty[d - 1]
-            if bvk != 0 and vty != TY_INT and vty != TY_UNSET {
-                if mark_non_intlist(bvk, bvn, glob_ty, glob_non_intlist, my_lty, my_lnil) {
-                    changed := true
+            if bvk != 0 and vty != TY_UNSET {
+                if vty != TY_INT {
+                    if mark_non_intlist(bvk, bvn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                        changed := true
+                    }
+                }
+                if vty != TY_FLOAT {
+                    if mark_non_fltlist(bvk, bvn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                        changed := true
+                    }
                 }
             }
             alloc vvk := slot_vk[d - 1]
             if vvk != 0 {
-                if mark_non_intlist(vvk, slot_vn[d - 1], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                if mark_non_homog(vvk, slot_vn[d - 1], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                     changed := true
                 }
             }
@@ -1097,48 +1302,39 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             slot_vk[d - 1] := 0
         } elif op == "STORE_ATTR" {
             if slot_vk[d - 1] != 0 {
-                if mark_non_intlist(slot_vk[d - 1], slot_vn[d - 1], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                if mark_non_homog(slot_vk[d - 1], slot_vn[d - 1], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                     changed := true
                 }
             }
         } elif op == "BUILD_LIST" {
             alloc n := arg
             alloc base := d - n
-            alloc all_int := true
-            alloc has_unset := false
+            alloc all_int := n > 0
+            alloc all_flt := n > 0
+            alloc can_int := n > 0
+            alloc can_flt := n > 0
             alloc k := 0
             loop k < n {
                 alloc et := slot_ty[base + k]
-                if et == TY_UNSET {
-                    has_unset := true
-                    all_int := false
-                } elif et != TY_INT {
-                    all_int := false
-                }
+                if et != TY_INT { all_int := false }
+                if et != TY_FLOAT { all_flt := false }
+                if et != TY_INT and et != TY_UNSET { can_int := false }
+                if et != TY_FLOAT and et != TY_UNSET { can_flt := false }
                 if slot_vk[base + k] != 0 {
-                    if mark_non_intlist(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                    if mark_non_homog(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                         changed := true
                     }
                 }
                 k := k + 1
             }
             if n == 0 {
-                slot_ty[base] := TY_LIST
+                slot_ty[base] := TY_EMPTY_LIST
             } elif all_int {
                 slot_ty[base] := TY_INT_LIST
-            } elif has_unset {
-                alloc any_bad := false
-                alloc k2 := 0
-                loop k2 < n {
-                    alloc et2 := slot_ty[base + k2]
-                    if et2 != TY_INT and et2 != TY_UNSET { any_bad := true }
-                    k2 := k2 + 1
-                }
-                if any_bad {
-                    slot_ty[base] := TY_LIST
-                } else {
-                    slot_ty[base] := TY_UNSET
-                }
+            } elif all_flt {
+                slot_ty[base] := TY_FLOAT_LIST
+            } elif can_int or can_flt {
+                slot_ty[base] := TY_UNSET
             } else {
                 slot_ty[base] := TY_LIST
             }
@@ -1149,7 +1345,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc k := 0
             loop k < 2 * n {
                 if slot_vk[base + k] != 0 and has_key(non_escaping_export_load, slot_lpc[base + k]) == false {
-                    if mark_non_intlist(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                    if mark_non_homog(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                         changed := true
                     }
                 }
@@ -1164,6 +1360,8 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc k := 0
             loop k < bargc {
                 if slot_vk[base + k] != 0 {
+                    alloc svk := slot_vk[base + k]
+                    alloc svn := slot_vn[base + k]
                     alloc safe_b := false
                     if bname == "length" and bargc == 1 {
                         safe_b := true
@@ -1171,11 +1369,35 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
                         safe_b := true
                     } elif bname == "list_truncate" and bargc == 2 and k == 0 {
                         safe_b := true
+                    } elif bname == "list_pop" and (bargc == 1 or bargc == 2) and k == 0 {
+                        safe_b := true
                     } elif bname == "type_of" and bargc == 1 {
                         safe_b := true
+                    } elif bname == "append" and bargc == 2 and k == 0 {
+                        safe_b := true
+                        alloc avty := slot_ty[base + 1]
+                        if avty == TY_INT {
+                            if mark_non_fltlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                                changed := true
+                            }
+                            if upgrade_empty_list_var(svk, svn, TY_INT_LIST, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                                changed := true
+                            }
+                        } elif avty == TY_FLOAT {
+                            if mark_non_intlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                                changed := true
+                            }
+                            if upgrade_empty_list_var(svk, svn, TY_FLOAT_LIST, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                                changed := true
+                            }
+                        } elif avty != TY_UNSET {
+                            if mark_non_homog(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                                changed := true
+                            }
+                        }
                     }
                     if safe_b == false {
-                        if mark_non_intlist(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                        if mark_non_homog(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                             changed := true
                         }
                     }
@@ -1183,8 +1405,10 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
                 k := k + 1
             }
             alloc a0 := TY_ANY
+            alloc a1 := TY_ANY
             if bargc >= 1 { a0 := slot_ty[base] }
-            slot_ty[base] := builtin_inferred_type(bname, bargc, a0)
+            if bargc >= 2 { a1 := slot_ty[base + 1] }
+            slot_ty[base] := builtin_inferred_type(bname, bargc, a0, a1)
             slot_vk[base] := 0
         } elif op == "CALL" or op == "TCALL" {
             alloc callee := arg
@@ -1193,22 +1417,45 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc base := d - np
             alloc c_can_spec := has_key(can_opt, callee) and can_opt[callee] and has_key(indirect_targets, callee) == false
             alloc c_pty := param_ty[callee]
+            alloc c_pni := param_non_intlist[callee]
+            alloc c_pnf := param_non_fltlist[callee]
+            alloc c_boxed := all_func_info[callee]["boxed_set"]
             alloc k := 0
             loop k < np {
                 alloc aty := slot_ty[base + k]
-                if c_can_spec {
-                    alloc pnm := cparams[k]
+                alloc pnm := cparams[k]
+                alloc p_can := c_can_spec and has_key(c_boxed, pnm) == false
+                if p_can {
                     alloc old_pt := c_pty[pnm]
-                    alloc new_pt := ty_join(old_pt, aty)
-                    if new_pt == TY_INT_LIST { new_pt := TY_LIST }
+                    alloc new_pt := clamp_list_ty(ty_join(old_pt, aty), has_key(c_pni, pnm), has_key(c_pnf, pnm))
                     if new_pt != old_pt {
                         c_pty[pnm] := new_pt
                         changed := true
                     }
                 }
                 if slot_vk[base + k] != 0 {
-                    if mark_non_intlist(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, my_lty, my_lnil) {
-                        changed := true
+                    alloc svk := slot_vk[base + k]
+                    alloc svn := slot_vn[base + k]
+                    alloc safe_int := false
+                    alloc safe_flt := false
+                    if p_can {
+                        alloc cpt := c_pty[pnm]
+                        if has_key(c_pni, pnm) == false and (cpt == TY_INT_LIST or cpt == TY_EMPTY_LIST or cpt == TY_UNSET) {
+                            safe_int := true
+                        }
+                        if has_key(c_pnf, pnm) == false and (cpt == TY_FLOAT_LIST or cpt == TY_EMPTY_LIST or cpt == TY_UNSET) {
+                            safe_flt := true
+                        }
+                    }
+                    if safe_int == false {
+                        if mark_non_intlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                            changed := true
+                        }
+                    }
+                    if safe_flt == false {
+                        if mark_non_fltlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
+                            changed := true
+                        }
                     }
                 }
                 k := k + 1
@@ -1220,6 +1467,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             } else {
                 if in_fn {
                     alloc nrt := ty_join(ret_ty[cur_fn], crt)
+                    if nrt == TY_INT_LIST or nrt == TY_FLOAT_LIST or nrt == TY_EMPTY_LIST { nrt := TY_LIST }
                     if nrt != ret_ty[cur_fn] {
                         ret_ty[cur_fn] := nrt
                         changed := true
@@ -1233,7 +1481,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
             alloc k := 0
             loop k <= np {
                 if slot_vk[base + k] != 0 {
-                    if mark_non_intlist(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                    if mark_non_homog(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                         changed := true
                     }
                 }
@@ -1244,13 +1492,13 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
         } elif op == "RET" {
             alloc rv_ty := slot_ty[d - 1]
             if slot_vk[d - 1] != 0 {
-                if mark_non_intlist(slot_vk[d - 1], slot_vn[d - 1], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                if mark_non_homog(slot_vk[d - 1], slot_vn[d - 1], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                     changed := true
                 }
             }
             if in_fn {
                 alloc nrt := ty_join(ret_ty[cur_fn], rv_ty)
-                if nrt == TY_INT_LIST { nrt := TY_LIST }
+                if nrt == TY_INT_LIST or nrt == TY_FLOAT_LIST or nrt == TY_EMPTY_LIST { nrt := TY_LIST }
                 if nrt != ret_ty[cur_fn] {
                     ret_ty[cur_fn] := nrt
                     changed := true
@@ -1270,7 +1518,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
                         changed := true
                     }
                     if slot_vk[jk] != 0 {
-                        if mark_non_intlist(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                        if mark_non_homog(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                             changed := true
                         }
                     }
@@ -1291,7 +1539,7 @@ proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finf
                         changed := true
                     }
                     if slot_vk[jk] != 0 {
-                        if mark_non_intlist(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, my_lty, my_lnil) {
+                        if mark_non_homog(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
                             changed := true
                         }
                     }
@@ -1755,6 +2003,7 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
     # --- 6. Fixed-point whole-program type inference ---
     alloc glob_ty := {}
     alloc glob_non_intlist := {}
+    alloc glob_non_fltlist := {}
     gi := 0
     loop gi < length(gkeys) {
         alloc g := gkeys[gi]
@@ -1763,13 +2012,17 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
         } else {
             glob_ty[g] := TY_ANY
             glob_non_intlist[g] := true
+            glob_non_fltlist[g] := true
         }
         gi := gi + 1
     }
 
     alloc param_ty := {}
+    alloc param_non_intlist := {}
+    alloc param_non_fltlist := {}
     alloc local_ty := {}
     alloc local_non_intlist := {}
+    alloc local_non_fltlist := {}
     alloc ret_ty := {}
     alloc fn_join_ty := {}
     i := 0
@@ -1779,6 +2032,8 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
         alloc params := info["params"]
         alloc boxed_set := info["boxed_set"]
         alloc pmap := {}
+        alloc pnil := {}
+        alloc pnfl := {}
         alloc can_spec_p := can_opt[fname] and has_key(indirect_targets, fname) == false and has_key(has_direct_caller, fname)
         alloc pi := 0
         loop pi < length(params) {
@@ -1787,13 +2042,18 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
                 pmap[pnm] := TY_UNSET
             } else {
                 pmap[pnm] := TY_ANY
+                pnil[pnm] := true
+                pnfl[pnm] := true
             }
             pi := pi + 1
         }
         param_ty[fname] := pmap
+        param_non_intlist[fname] := pnil
+        param_non_fltlist[fname] := pnfl
 
         alloc lmap := {}
         alloc lnil := {}
+        alloc lnfl := {}
         alloc linit := local_always_init[fname]
         alloc lkeys := dict_keys(info["locals"])
         alloc li := 0
@@ -1804,11 +2064,13 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
             } else {
                 lmap[lnm] := TY_ANY
                 lnil[lnm] := true
+                lnfl[lnm] := true
             }
             li := li + 1
         }
         local_ty[fname] := lmap
         local_non_intlist[fname] := lnil
+        local_non_fltlist[fname] := lnfl
 
         if can_opt[fname] {
             ret_ty[fname] := TY_UNSET
@@ -1840,13 +2102,17 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
                 if op == "STORE" and is_global_ref(arg, info) {
                     glob_ty[arg] := TY_ANY
                     glob_non_intlist[arg] := true
+                    glob_non_fltlist[arg] := true
                 } elif op == "LOAD" and is_global_ref(arg, info) {
                     glob_non_intlist[arg] := true
+                    glob_non_fltlist[arg] := true
                 } elif (op == "CALL" or op == "TCALL") and has_key(funcs, arg) {
                     alloc cp := funcs[arg][0]
                     alloc k := 0
                     loop k < length(cp) {
                         param_ty[arg][cp[k]] := TY_ANY
+                        param_non_intlist[arg][cp[k]] := true
+                        param_non_fltlist[arg][cp[k]] := true
                         k := k + 1
                     }
                 }
@@ -1877,6 +2143,8 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
                 alloc k := 0
                 loop k < length(cp) {
                     param_ty[arg][cp[k]] := TY_ANY
+                    param_non_intlist[arg][cp[k]] := true
+                    param_non_fltlist[arg][cp[k]] := true
                     k := k + 1
                 }
             }
@@ -1884,8 +2152,10 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
                 if op == "STORE" or op == "STORE_LOCAL" {
                     glob_ty[arg] := TY_ANY
                     glob_non_intlist[arg] := true
+                    glob_non_fltlist[arg] := true
                 } elif op == "LOAD" and has_key(non_escaping_export_load, mpc) == false {
                     glob_non_intlist[arg] := true
+                    glob_non_fltlist[arg] := true
                 }
             }
             mpc := mpc + 1
@@ -1893,14 +2163,19 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
     }
 
     alloc analysis := {
+        func_info: func_info,
         glob_always_init: glob_always_init,
         global_immutable: global_immutable,
         glob_ty: glob_ty,
         glob_non_intlist: glob_non_intlist,
+        glob_non_fltlist: glob_non_fltlist,
         param_ty: param_ty,
+        param_non_intlist: param_non_intlist,
+        param_non_fltlist: param_non_fltlist,
         local_ty: local_ty,
         local_always_init: local_always_init,
         local_non_intlist: local_non_intlist,
+        local_non_fltlist: local_non_fltlist,
         ret_ty: ret_ty,
         can_opt: can_opt,
         has_direct: has_direct,
@@ -1925,8 +2200,9 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
     }
 
     # Fixed-point rounds (phase 0: converge; phase 1: finalize any remaining
-    # TY_UNSET to TY_ANY and re-converge so callers/callees stay 100% in sync).
-    # The lattice height per variable/slot is bounded (<= 3 monotone transitions),
+    # TY_UNSET to TY_ANY and TY_EMPTY_LIST to TY_LIST, then re-converge so
+    # callers/callees stay 100% in sync).
+    # The lattice height per variable/slot is bounded (<= 4 monotone transitions),
     # so 512 rounds handles even deep forwarding/alias chains. If the guard ever
     # trips with changed == true, fall back soundly to TY_ANY across the board.
     alloc converged := true
@@ -1973,11 +2249,14 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
             gi := 0
             loop gi < length(gkeys) {
                 alloc g := gkeys[gi]
-                if glob_ty[g] == TY_UNSET {
+                alloc gt := glob_ty[g]
+                if gt == TY_UNSET {
                     glob_ty[g] := TY_ANY
                     any_finalized := true
-                }
-                if glob_ty[g] == TY_INT_LIST and has_key(glob_non_intlist, g) {
+                } elif gt == TY_EMPTY_LIST {
+                    glob_ty[g] := TY_LIST
+                    any_finalized := true
+                } elif (gt == TY_INT_LIST and has_key(glob_non_intlist, g)) or (gt == TY_FLOAT_LIST and has_key(glob_non_fltlist, g)) {
                     glob_ty[g] := TY_LIST
                     any_finalized := true
                 }
@@ -1987,40 +2266,50 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
             loop i < nf {
                 alloc fname := all_func_names[i]
                 alloc pmap := param_ty[fname]
+                alloc pnil := param_non_intlist[fname]
+                alloc pnfl := param_non_fltlist[fname]
                 alloc pks := dict_keys(pmap)
                 alloc pi := 0
                 loop pi < length(pks) {
-                    if pmap[pks[pi]] == TY_UNSET {
-                        pmap[pks[pi]] := TY_ANY
+                    alloc pnm := pks[pi]
+                    alloc pt := pmap[pnm]
+                    if pt == TY_UNSET {
+                        pmap[pnm] := TY_ANY
                         any_finalized := true
-                    }
-                    if pmap[pks[pi]] == TY_INT_LIST {
-                        pmap[pks[pi]] := TY_LIST
+                    } elif pt == TY_EMPTY_LIST {
+                        pmap[pnm] := TY_LIST
+                        any_finalized := true
+                    } elif (pt == TY_INT_LIST and has_key(pnil, pnm)) or (pt == TY_FLOAT_LIST and has_key(pnfl, pnm)) {
+                        pmap[pnm] := TY_LIST
                         any_finalized := true
                     }
                     pi := pi + 1
                 }
                 alloc lmap := local_ty[fname]
                 alloc lnil := local_non_intlist[fname]
+                alloc lnfl := local_non_fltlist[fname]
                 alloc lks := dict_keys(lmap)
                 alloc li := 0
                 loop li < length(lks) {
                     alloc lnm := lks[li]
-                    if lmap[lnm] == TY_UNSET {
+                    alloc lt := lmap[lnm]
+                    if lt == TY_UNSET {
                         lmap[lnm] := TY_ANY
                         any_finalized := true
-                    }
-                    if lmap[lnm] == TY_INT_LIST and has_key(lnil, lnm) {
+                    } elif lt == TY_EMPTY_LIST {
+                        lmap[lnm] := TY_LIST
+                        any_finalized := true
+                    } elif (lt == TY_INT_LIST and has_key(lnil, lnm)) or (lt == TY_FLOAT_LIST and has_key(lnfl, lnm)) {
                         lmap[lnm] := TY_LIST
                         any_finalized := true
                     }
                     li := li + 1
                 }
-                if ret_ty[fname] == TY_UNSET {
+                alloc rt := ret_ty[fname]
+                if rt == TY_UNSET {
                     ret_ty[fname] := TY_ANY
                     any_finalized := true
-                }
-                if ret_ty[fname] == TY_INT_LIST {
+                } elif rt == TY_INT_LIST or rt == TY_FLOAT_LIST or rt == TY_EMPTY_LIST {
                     ret_ty[fname] := TY_LIST
                     any_finalized := true
                 }
@@ -2032,15 +2321,16 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
     }
 
     # Final safety clamp: if fixed-point ever failed to converge, downgrade
-    # every inferred type to TY_ANY and demote all INT_LISTs so codegen stays
-    # 100% sound; otherwise ensure no TY_UNSET survives and params/returns
-    # never claim TY_INT_LIST.
+    # every inferred type to TY_ANY and demote all specialized lists so codegen
+    # stays 100% sound; otherwise ensure no TY_UNSET or TY_EMPTY_LIST survives
+    # and returns never claim specialized list types.
     if converged == false {
         gi := 0
         loop gi < length(gkeys) {
             alloc g := gkeys[gi]
             glob_ty[g] := TY_ANY
             glob_non_intlist[g] := true
+            glob_non_fltlist[g] := true
             gi := gi + 1
         }
         alloc mjk := dict_keys(main_join_ty)
@@ -2058,20 +2348,27 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
         loop i < nf {
             alloc fname := all_func_names[i]
             alloc pmap := param_ty[fname]
+            alloc pnil := param_non_intlist[fname]
+            alloc pnfl := param_non_fltlist[fname]
             alloc pks := dict_keys(pmap)
             alloc pi := 0
             loop pi < length(pks) {
-                pmap[pks[pi]] := TY_ANY
+                alloc pnm := pks[pi]
+                pmap[pnm] := TY_ANY
+                pnil[pnm] := true
+                pnfl[pnm] := true
                 pi := pi + 1
             }
             alloc lmap := local_ty[fname]
             alloc lnil := local_non_intlist[fname]
+            alloc lnfl := local_non_fltlist[fname]
             alloc lks := dict_keys(lmap)
             alloc li := 0
             loop li < length(lks) {
                 alloc lnm := lks[li]
                 lmap[lnm] := TY_ANY
                 lnil[lnm] := true
+                lnfl[lnm] := true
                 li := li + 1
             }
             ret_ty[fname] := TY_ANY
@@ -2093,8 +2390,10 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
     gi := 0
     loop gi < length(gkeys) {
         alloc g := gkeys[gi]
-        if glob_ty[g] == TY_UNSET { glob_ty[g] := TY_ANY }
-        if glob_ty[g] == TY_INT_LIST and has_key(glob_non_intlist, g) {
+        alloc gt := glob_ty[g]
+        if gt == TY_UNSET { glob_ty[g] := TY_ANY }
+        elif gt == TY_EMPTY_LIST { glob_ty[g] := TY_LIST }
+        elif (gt == TY_INT_LIST and has_key(glob_non_intlist, g)) or (gt == TY_FLOAT_LIST and has_key(glob_non_fltlist, g)) {
             glob_ty[g] := TY_LIST
         }
         gi := gi + 1
@@ -2103,27 +2402,38 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
     loop i < nf {
         alloc fname := all_func_names[i]
         alloc pmap := param_ty[fname]
+        alloc pnil := param_non_intlist[fname]
+        alloc pnfl := param_non_fltlist[fname]
         alloc pks := dict_keys(pmap)
         alloc pi := 0
         loop pi < length(pks) {
-            alloc pt := pmap[pks[pi]]
-            if pt == TY_UNSET { pmap[pks[pi]] := TY_ANY }
-            elif pt == TY_INT_LIST { pmap[pks[pi]] := TY_LIST }
+            alloc pnm := pks[pi]
+            alloc pt := pmap[pnm]
+            if pt == TY_UNSET { pmap[pnm] := TY_ANY }
+            elif pt == TY_EMPTY_LIST { pmap[pnm] := TY_LIST }
+            elif (pt == TY_INT_LIST and has_key(pnil, pnm)) or (pt == TY_FLOAT_LIST and has_key(pnfl, pnm)) {
+                pmap[pnm] := TY_LIST
+            }
             pi := pi + 1
         }
         alloc lmap := local_ty[fname]
         alloc lnil := local_non_intlist[fname]
+        alloc lnfl := local_non_fltlist[fname]
         alloc lks := dict_keys(lmap)
         alloc li := 0
         loop li < length(lks) {
             alloc lnm := lks[li]
             alloc lt := lmap[lnm]
             if lt == TY_UNSET { lmap[lnm] := TY_ANY }
-            elif lt == TY_INT_LIST and has_key(lnil, lnm) { lmap[lnm] := TY_LIST }
+            elif lt == TY_EMPTY_LIST { lmap[lnm] := TY_LIST }
+            elif (lt == TY_INT_LIST and has_key(lnil, lnm)) or (lt == TY_FLOAT_LIST and has_key(lnfl, lnm)) {
+                lmap[lnm] := TY_LIST
+            }
             li := li + 1
         }
-        if ret_ty[fname] == TY_UNSET { ret_ty[fname] := TY_ANY }
-        elif ret_ty[fname] == TY_INT_LIST { ret_ty[fname] := TY_LIST }
+        alloc rt := ret_ty[fname]
+        if rt == TY_UNSET { ret_ty[fname] := TY_ANY }
+        elif rt == TY_INT_LIST or rt == TY_FLOAT_LIST or rt == TY_EMPTY_LIST { ret_ty[fname] := TY_LIST }
         i := i + 1
     }
 
@@ -2295,7 +2605,10 @@ proc check_body_local_panic(code, fname, info, funcs, analysis) {
         } elif op == "PUSH_BOOL" {
             sty[d] := TY_BOOL
             s_const_ok[d] := false
-        } elif op == "PUSH_STR" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" {
+        } elif op == "PUSH_FLOAT_BITS" {
+            sty[d] := TY_FLOAT
+            s_const_ok[d] := false
+        } elif op == "PUSH_STR" or op == "PUSH_NONE" {
             sty[d] := TY_ANY
             s_const_ok[d] := false
         } elif op == "LOAD" {
@@ -2323,6 +2636,22 @@ proc check_body_local_panic(code, fname, info, funcs, analysis) {
             } else {
                 if op == "STORE" and has_key(glob_always_init, nm) == false { return true }
             }
+        } elif op == "ADD" or op == "SUB" or op == "MUL" {
+            alloc ta := sty[d - 2]
+            alloc tb := sty[d - 1]
+            if (ta == TY_FLOAT and (tb == TY_FLOAT or tb == TY_INT)) or (ta == TY_INT and tb == TY_FLOAT) {
+                sty[d - 2] := TY_FLOAT
+                s_const_ok[d - 2] := false
+            } else {
+                return true
+            }
+        } elif op == "NEG" {
+            if sty[d - 1] == TY_FLOAT {
+                sty[d - 1] := TY_FLOAT
+                s_const_ok[d - 1] := false
+            } else {
+                return true
+            }
         } elif op == "BAND" or op == "BOR" or op == "BXOR" {
             if sty[d - 2] != TY_INT or sty[d - 1] != TY_INT { return true }
             sty[d - 2] := TY_INT
@@ -2338,16 +2667,23 @@ proc check_body_local_panic(code, fname, info, funcs, analysis) {
             sty[d - 2] := TY_INT
             s_const_ok[d - 2] := false
         } elif op == "EQ" or op == "NE" {
-            if (sty[d - 2] == TY_INT and sty[d - 1] == TY_INT) or (sty[d - 2] == TY_BOOL and sty[d - 1] == TY_BOOL) {
+            alloc ta := sty[d - 2]
+            alloc tb := sty[d - 1]
+            if (ta == TY_INT and tb == TY_INT) or (ta == TY_BOOL and tb == TY_BOOL) or (ta == TY_FLOAT and (tb == TY_FLOAT or tb == TY_INT)) or (ta == TY_INT and tb == TY_FLOAT) {
                 sty[d - 2] := TY_BOOL
                 s_const_ok[d - 2] := false
             } else {
                 return true
             }
         } elif op == "LT" or op == "LE" or op == "GT" or op == "GE" {
-            if sty[d - 2] != TY_INT or sty[d - 1] != TY_INT { return true }
-            sty[d - 2] := TY_BOOL
-            s_const_ok[d - 2] := false
+            alloc ta := sty[d - 2]
+            alloc tb := sty[d - 1]
+            if (ta == TY_INT and tb == TY_INT) or (ta == TY_FLOAT and (tb == TY_FLOAT or tb == TY_INT)) or (ta == TY_INT and tb == TY_FLOAT) {
+                sty[d - 2] := TY_BOOL
+                s_const_ok[d - 2] := false
+            } else {
+                return true
+            }
         } elif op == "AND" or op == "OR" {
             sty[d - 2] := TY_BOOL
             s_const_ok[d - 2] := false
@@ -2356,10 +2692,30 @@ proc check_body_local_panic(code, fname, info, funcs, analysis) {
         } elif op == "BUILTIN" {
             alloc bname := arg[0]
             alloc bargc := arg[1]
-            alloc bt := sty[d - 1]
-            if bname == "length" and bargc == 1 and pc > bs and has_key(targets, pc) == false and code[pc - 1][0] == "LOAD" and (bt == TY_BYTES or bt == TY_INT_LIST or bt == TY_LIST) {
+            if bname == "length" and bargc == 1 and pc > bs and has_key(targets, pc) == false and code[pc - 1][0] == "LOAD" and (sty[d - 1] == TY_BYTES or sty[d - 1] == TY_INT_LIST or sty[d - 1] == TY_FLOAT_LIST or sty[d - 1] == TY_LIST) {
                 sty[d - 1] := TY_INT
                 s_const_ok[d - 1] := false
+            } elif (bname == "sin" or bname == "cos" or bname == "tan" or bname == "float") and bargc == 1 and (sty[d - 1] == TY_FLOAT or sty[d - 1] == TY_INT) {
+                sty[d - 1] := TY_FLOAT
+                s_const_ok[d - 1] := false
+            } elif bname == "float" and bargc == 1 and sty[d - 1] == TY_BOOL {
+                sty[d - 1] := TY_FLOAT
+                s_const_ok[d - 1] := false
+            } elif bname == "abs" and bargc == 1 and sty[d - 1] == TY_FLOAT {
+                sty[d - 1] := TY_FLOAT
+                s_const_ok[d - 1] := false
+            } elif bname == "bits_to_float" and bargc == 1 and sty[d - 1] == TY_INT {
+                sty[d - 1] := TY_FLOAT
+                s_const_ok[d - 1] := false
+            } elif (bname == "int" or bname == "floor" or bname == "ceil" or bname == "round") and bargc == 1 and sty[d - 1] == TY_INT {
+                sty[d - 1] := TY_INT
+                s_const_ok[d - 1] := false
+            } elif bname == "int" and bargc == 1 and sty[d - 1] == TY_BOOL {
+                sty[d - 1] := TY_INT
+                s_const_ok[d - 1] := false
+            } elif bname == "pow" and bargc == 2 and ((sty[d - 2] == TY_FLOAT and (sty[d - 1] == TY_FLOAT or sty[d - 1] == TY_INT)) or (sty[d - 2] == TY_INT and sty[d - 1] == TY_FLOAT)) {
+                sty[d - 2] := TY_FLOAT
+                s_const_ok[d - 2] := false
             } else {
                 return true
             }
@@ -2490,6 +2846,8 @@ proc emit_direct_call_args_classic(callee, analysis) {
             be.buf_add(out, "omg_a" + i + ".v.i")
         } elif pt == TY_BOOL {
             be.buf_add(out, "omg_a" + i + ".v.b")
+        } elif pt == TY_FLOAT {
+            be.buf_add(out, "omg_a" + i + ".v.f")
         } else {
             be.buf_add(out, "omg_a" + i)
         }
@@ -2499,8 +2857,9 @@ proc emit_direct_call_args_classic(callee, analysis) {
 }
 
 proc box_ret_expr(ret_ty_val, call_expr) {
-    if ret_ty_val == TY_INT  { return "omg_int(" + call_expr + ")" }
-    if ret_ty_val == TY_BOOL { return "omg_bool(" + call_expr + ")" }
+    if ret_ty_val == TY_INT   { return "omg_int(" + call_expr + ")" }
+    if ret_ty_val == TY_BOOL  { return "omg_bool(" + call_expr + ")" }
+    if ret_ty_val == TY_FLOAT { return "omg_float(" + call_expr + ")" }
     return call_expr
 }
 
@@ -2535,8 +2894,9 @@ proc emit_c_for_instr_classic(instr, ctx, file, line) {
         }
         if var_is_global_in_ctx(arg, ctx) and has_key(glob_always_init, arg) {
             alloc gt := glob_ty[arg]
-            if gt == TY_INT  { return "    stack[sp++] = omg_int(" + c_var(arg) + ");\n" }
-            if gt == TY_BOOL { return "    stack[sp++] = omg_bool(" + c_var(arg) + ");\n" }
+            if gt == TY_INT   { return "    stack[sp++] = omg_int(" + c_var(arg) + ");\n" }
+            if gt == TY_BOOL  { return "    stack[sp++] = omg_bool(" + c_var(arg) + ");\n" }
+            if gt == TY_FLOAT { return "    stack[sp++] = omg_float(" + c_var(arg) + ");\n" }
             return "    { Value v = " + c_var(arg) + "; omg_inc(v); stack[sp++] = v; }\n"
         }
         if be.name_is_param(arg, ctx) {
@@ -2550,8 +2910,9 @@ proc emit_c_for_instr_classic(instr, ctx, file, line) {
         }
         if var_is_global_in_ctx(arg, ctx) and has_key(glob_always_init, arg) {
             alloc gt := glob_ty[arg]
-            if gt == TY_INT  { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.i; }\n" }
-            if gt == TY_BOOL { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.b; }\n" }
+            if gt == TY_INT   { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.i; }\n" }
+            if gt == TY_BOOL  { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.b; }\n" }
+            if gt == TY_FLOAT { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.f; }\n" }
             return "    omg_assign(&" + c_var(arg) + ", stack[--sp]);\n"
         }
         if arg == "current_dir" {
@@ -2568,8 +2929,9 @@ proc emit_c_for_instr_classic(instr, ctx, file, line) {
         }
         if var_is_global_in_ctx(arg, ctx) and has_key(glob_always_init, arg) {
             alloc gt := glob_ty[arg]
-            if gt == TY_INT  { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.i; }\n" }
-            if gt == TY_BOOL { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.b; }\n" }
+            if gt == TY_INT   { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.i; }\n" }
+            if gt == TY_BOOL  { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.b; }\n" }
+            if gt == TY_FLOAT { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.f; }\n" }
             return "    omg_assign(&" + c_var(arg) + ", stack[--sp]);\n"
         }
         if arg == "current_dir" {
@@ -2849,7 +3211,7 @@ proc emit_body_classic(code, body_start, body_end, ctx) {
 # === Fast scalar-temporary optimizing emitter =============================
 
 # Drain ONLY Value-typed locals/params of an optimized direct function.
-# Unboxed int64_t and int (bool) locals/params need ZERO omg_dec!
+# Unboxed int64_t, double, and int (bool) locals/params need ZERO omg_dec!
 proc emit_drain_locals_fast(ctx) {
     alloc cf := ctx["current_func"]
     if cf == "" { return "" }
@@ -2866,7 +3228,7 @@ proc emit_drain_locals_fast(ctx) {
     loop i < length(params) {
         alloc pnm := params[i]
         alloc pt := pmap[pnm]
-        if has_key(boxed, pnm) or (pt != TY_INT and pt != TY_BOOL) {
+        if has_key(boxed, pnm) or (pt != TY_INT and pt != TY_BOOL and pt != TY_FLOAT) {
             be.buf_add(out, "        omg_dec(" + c_var(pnm) + ");\n")
         }
         i := i + 1
@@ -2879,7 +3241,7 @@ proc emit_drain_locals_fast(ctx) {
             alloc need_dec := true
             if has_key(boxed, nm) == false and has_key(linit, nm) {
                 alloc lt := lmap[nm]
-                if lt == TY_INT or lt == TY_BOOL {
+                if lt == TY_INT or lt == TY_BOOL or lt == TY_FLOAT {
                     need_dec := false
                 }
             }
@@ -2901,8 +3263,10 @@ proc mat_to_val(out, k, st_kind, st_src, st_imm, st_has_const, used_sv) {
         be.buf_add(out, "    sv" + k + " = omg_int(iv" + k + ");\n")
     } elif sk == SK_BOOL {
         be.buf_add(out, "    sv" + k + " = omg_bool(bv" + k + ");\n")
+    } elif sk == SK_FLOAT {
+        be.buf_add(out, "    sv" + k + " = omg_float(fv" + k + ");\n")
     } else {
-        # Borrowed bytes / int_list / list: take an owned reference now.
+        # Borrowed bytes / int_list / float_list / list: take an owned reference now.
         be.buf_add(out, "    sv" + k + " = " + st_src[k] + "; omg_inc(sv" + k + ");\n")
     }
     st_kind[k] := SK_VAL
@@ -2938,7 +3302,7 @@ proc mat_borrows_of_var(out, top_d, cvar_name, st_kind, st_src, st_imm, st_has_c
 
 # Coerce live slots 0..td-1 to the canonical representation expected at join
 # target `tgt_pc`.
-proc coerce_to_join(out, tgt_pc, td, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv) {
+proc coerce_to_join(out, tgt_pc, td, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv, used_fv) {
     if td <= 0 { return false }
     alloc jt := join_ty[tgt_pc]
     alloc k := 0
@@ -2966,6 +3330,15 @@ proc coerce_to_join(out, tgt_pc, td, join_ty, st_kind, st_src, st_imm, st_has_co
                 st_src[k] := ""
                 st_imm[k] := false
                 st_has_const[k] := false
+            } elif want == SK_FLOAT {
+                used_fv[k] := true
+                if cur == SK_VAL {
+                    be.buf_add(out, "    fv" + k + " = sv" + k + ".v.f;\n")
+                }
+                st_kind[k] := SK_FLOAT
+                st_src[k] := ""
+                st_imm[k] := false
+                st_has_const[k] := false
             }
         }
         k := k + 1
@@ -2977,10 +3350,11 @@ proc coerce_to_join(out, tgt_pc, td, join_ty, st_kind, st_src, st_imm, st_has_co
 # Returns [expr_str, dec_stmt_str].
 proc truthy_of_slot(k, st_kind) {
     alloc sk := st_kind[k]
-    if sk == SK_BOOL { return ["bv" + k, ""] }
-    if sk == SK_INT  { return ["(iv" + k + " != 0)", ""] }
+    if sk == SK_BOOL  { return ["bv" + k, ""] }
+    if sk == SK_INT   { return ["(iv" + k + " != 0)", ""] }
+    if sk == SK_FLOAT { return ["(fv" + k + " != 0.0)", ""] }
     if sk == SK_BYTES_BORROW { return ["(by" + k + "->len != 0)", ""] }
-    if sk == SK_INTLIST_BORROW or sk == SK_LIST_BORROW { return ["(ls" + k + "->len != 0)", ""] }
+    if sk == SK_INTLIST_BORROW or sk == SK_FLOATLIST_BORROW or sk == SK_LIST_BORROW { return ["(ls" + k + "->len != 0)", ""] }
     return ["omg_truthy(sv" + k + ")", "omg_dec(sv" + k + "); "]
 }
 
@@ -2992,6 +3366,11 @@ proc i64_expr_of_slot(k, st_kind) {
 proc bool_expr_of_slot(k, st_kind) {
     if st_kind[k] == SK_BOOL { return "bv" + k }
     return "sv" + k + ".v.b"
+}
+
+proc f64_expr_of_slot(k, st_kind) {
+    if st_kind[k] == SK_FLOAT { return "fv" + k }
+    return "sv" + k + ".v.f"
 }
 
 # Emit the body of a depth-valid, try-free, low-depth function (or omg_main)
@@ -3059,6 +3438,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
     alloc used_sv := list_repeat(false, nslots)
     alloc used_iv := list_repeat(false, nslots)
     alloc used_bv := list_repeat(false, nslots)
+    alloc used_fv := list_repeat(false, nslots)
     alloc used_by := list_repeat(false, nslots)
     alloc used_ls := list_repeat(false, nslots)
 
@@ -3082,7 +3462,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
 
         if has_key(targets, pc) {
             if prev_falls and d > 0 {
-                coerce_to_join(out, pc, d, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv)
+                coerce_to_join(out, pc, d, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv, used_fv)
             }
             be.buf_add(out, label_for(pc) + ":;\n")
             if is_uniform == false {
@@ -3100,6 +3480,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     st_has_const[jk] := false
                     if jsk == SK_INT { used_iv[jk] := true }
                     elif jsk == SK_BOOL { used_bv[jk] := true }
+                    elif jsk == SK_FLOAT { used_fv[jk] := true }
                     else { used_sv[jk] := true }
                     jk := jk + 1
                 }
@@ -3152,9 +3533,9 @@ proc emit_body_fast(code, lo, hi, ctx) {
             st_imm[d] := false
             st_has_const[d] := false
         } elif op == "PUSH_FLOAT_BITS" {
-            used_sv[d] := true
-            be.buf_add(out, "    sv" + d + " = omg_float_from_bits(" + c_int_lit(arg) + ");\n")
-            st_kind[d] := SK_VAL
+            used_fv[d] := true
+            be.buf_add(out, "    fv" + d + " = omg_f64_from_bits(" + c_int_lit(arg) + ");\n")
+            st_kind[d] := SK_FLOAT
             st_src[d] := ""
             st_imm[d] := false
             st_has_const[d] := false
@@ -3168,6 +3549,8 @@ proc emit_body_fast(code, lo, hi, ctx) {
                 be.buf_add(out, "    printf(\"%lld\\n\", (long long)iv" + (d - 1) + "); OMG_EMIT_DONE();\n")
             } elif sk == SK_BOOL {
                 be.buf_add(out, "    omg_emit(omg_bool(bv" + (d - 1) + "));\n")
+            } elif sk == SK_FLOAT {
+                be.buf_add(out, "    omg_emit(omg_float(fv" + (d - 1) + "));\n")
             } elif is_borrow_sk(sk) {
                 be.buf_add(out, "    omg_emit(" + st_src[d - 1] + ");\n")
             } else {
@@ -3215,6 +3598,10 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     used_bv[d] := true
                     be.buf_add(out, "    bv" + d + " = " + cv + ";\n")
                     st_kind[d] := SK_BOOL
+                } elif always_set and vty == TY_FLOAT {
+                    used_fv[d] := true
+                    be.buf_add(out, "    fv" + d + " = " + cv + ";\n")
+                    st_kind[d] := SK_FLOAT
                 } elif always_set and vty == TY_BYTES {
                     used_by[d] := true
                     be.buf_add(out, "    by" + d + " = " + cv + ".v.y;\n")
@@ -3225,6 +3612,12 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     used_ls[d] := true
                     be.buf_add(out, "    ls" + d + " = " + cv + ".v.l;\n")
                     st_kind[d] := SK_INTLIST_BORROW
+                    st_src[d] := cv
+                    st_imm[d] := is_imm
+                } elif always_set and vty == TY_FLOAT_LIST {
+                    used_ls[d] := true
+                    be.buf_add(out, "    ls" + d + " = " + cv + ".v.l;\n")
+                    st_kind[d] := SK_FLOATLIST_BORROW
                     st_src[d] := cv
                     st_imm[d] := is_imm
                 } elif always_set and vty == TY_LIST {
@@ -3280,6 +3673,8 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     be.buf_add(out, "    " + cv + " = " + i64_expr_of_slot(d - 1, st_kind) + ";\n")
                 } elif always_set and vty == TY_BOOL {
                     be.buf_add(out, "    " + cv + " = " + bool_expr_of_slot(d - 1, st_kind) + ";\n")
+                } elif always_set and vty == TY_FLOAT {
+                    be.buf_add(out, "    " + cv + " = " + f64_expr_of_slot(d - 1, st_kind) + ";\n")
                 } else {
                     mat_to_val(out, d - 1, st_kind, st_src, st_imm, st_has_const, used_sv)
                     if nm == "current_dir" {
@@ -3293,48 +3688,169 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     }
                 }
             }
-        } elif op == "ADD" or op == "SUB" or op == "MUL" or op == "FLOOR_DIV" or op == "MOD" {
+        } elif op == "ADD" {
             alloc s0 := d - 2
             alloc s1 := d - 1
-            if st_kind[s0] == SK_INT and st_kind[s1] == SK_INT {
+            alloc k0 := st_kind[s0]
+            alloc k1 := st_kind[s1]
+            if k0 == SK_INT and k1 == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
-                alloc i64_fn := "omg_add_i64"
-                if op == "SUB"       { i64_fn := "omg_sub_i64" }
-                elif op == "MUL"     { i64_fn := "omg_mul_i64" }
-                elif op == "FLOOR_DIV" { i64_fn := "omg_fdiv_i64" }
-                elif op == "MOD"     { i64_fn := "omg_mod_i64" }
                 used_iv[s0] := true
-                be.buf_add(out, "    iv" + s0 + " = " + i64_fn + "(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                be.buf_add(out, "    iv" + s0 + " = omg_add_i64(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
-                st_src[s0] := ""
-                st_imm[s0] := false
-                st_has_const[s0] := false
+            } elif k0 == SK_FLOAT and k1 == SK_FLOAT {
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = fv" + s0 + " + fv" + s1 + ";\n")
+                st_kind[s0] := SK_FLOAT
+            } elif k0 == SK_FLOAT and k1 == SK_INT {
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = fv" + s0 + " + (double)iv" + s1 + ";\n")
+                st_kind[s0] := SK_FLOAT
+            } elif k0 == SK_INT and k1 == SK_FLOAT {
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = (double)iv" + s0 + " + fv" + s1 + ";\n")
+                st_kind[s0] := SK_FLOAT
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
-                alloc vfn := "omg_add"
-                if op == "SUB"       { vfn := "omg_sub" }
-                elif op == "MUL"     { vfn := "omg_mul" }
-                elif op == "FLOOR_DIV" { vfn := "omg_floor_div" }
-                elif op == "MOD"     { vfn := "omg_mod" }
+                be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; sv" + s0 + " = omg_add(_a, _b); omg_dec(_a); omg_dec(_b); }\n")
+            }
+            st_src[s0] := ""
+            st_imm[s0] := false
+            st_has_const[s0] := false
+        } elif op == "SUB" or op == "MUL" {
+            alloc s0 := d - 2
+            alloc s1 := d - 1
+            alloc k0 := st_kind[s0]
+            alloc k1 := st_kind[s1]
+            alloc cop := "-"
+            if op == "MUL" { cop := "*" }
+            if k0 == SK_INT and k1 == SK_INT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                alloc i64_fn := "omg_sub_i64"
+                if op == "MUL" { i64_fn := "omg_mul_i64" }
+                used_iv[s0] := true
+                be.buf_add(out, "    iv" + s0 + " = " + i64_fn + "(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                st_kind[s0] := SK_INT
+            } elif k0 == SK_FLOAT and k1 == SK_FLOAT {
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = fv" + s0 + " " + cop + " fv" + s1 + ";\n")
+                st_kind[s0] := SK_FLOAT
+            } elif k0 == SK_FLOAT and k1 == SK_INT {
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = fv" + s0 + " " + cop + " (double)iv" + s1 + ";\n")
+                st_kind[s0] := SK_FLOAT
+            } elif k0 == SK_INT and k1 == SK_FLOAT {
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = (double)iv" + s0 + " " + cop + " fv" + s1 + ";\n")
+                st_kind[s0] := SK_FLOAT
+            } elif k0 == SK_FLOAT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
+                used_fv[s0] := true
+                be.buf_add(out, "    { double _b = omg_as_double(sv" + s1 + "); omg_dec(sv" + s1 + "); fv" + s0 + " = fv" + s0 + " " + cop + " _b; }\n")
+                st_kind[s0] := SK_FLOAT
+            } elif k1 == SK_FLOAT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+                used_fv[s0] := true
+                be.buf_add(out, "    { double _a = omg_as_double(sv" + s0 + "); omg_dec(sv" + s0 + "); fv" + s0 + " = _a " + cop + " fv" + s1 + "; }\n")
+                st_kind[s0] := SK_FLOAT
+            } else {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+                mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
+                alloc vfn := "omg_sub"
+                if op == "MUL" { vfn := "omg_mul" }
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; sv" + s0 + " = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); }\n")
             }
+            st_src[s0] := ""
+            st_imm[s0] := false
+            st_has_const[s0] := false
+        } elif op == "FLOOR_DIV" or op == "MOD" {
+            alloc s0 := d - 2
+            alloc s1 := d - 1
+            alloc k0 := st_kind[s0]
+            alloc k1 := st_kind[s1]
+            if k0 == SK_INT and k1 == SK_INT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                alloc i64_fn := "omg_fdiv_i64"
+                if op == "MOD" { i64_fn := "omg_mod_i64" }
+                used_iv[s0] := true
+                be.buf_add(out, "    iv" + s0 + " = " + i64_fn + "(iv" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                st_kind[s0] := SK_INT
+            } elif (k0 == SK_FLOAT or k0 == SK_INT) and (k1 == SK_FLOAT or k1 == SK_INT) {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                alloc f64_fn := "omg_fdiv_f64"
+                if op == "MOD" { f64_fn := "omg_mod_f64" }
+                alloc e0 := "fv" + s0
+                if k0 == SK_INT { e0 := "(double)iv" + s0 }
+                alloc e1 := "fv" + s1
+                if k1 == SK_INT { e1 := "(double)iv" + s1 }
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = " + f64_fn + "(" + e0 + ", " + e1 + ", " + line + ");\n")
+                st_kind[s0] := SK_FLOAT
+            } elif k0 == SK_FLOAT or k1 == SK_FLOAT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+                mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
+                alloc vfn := "omg_floor_div"
+                if op == "MOD" { vfn := "omg_mod" }
+                used_fv[s0] := true
+                be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; Value _r = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); fv" + s0 + " = _r.v.f; }\n")
+                st_kind[s0] := SK_FLOAT
+            } else {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+                mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
+                alloc vfn := "omg_floor_div"
+                if op == "MOD" { vfn := "omg_mod" }
+                be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; sv" + s0 + " = " + vfn + "(_a, _b); omg_dec(_a); omg_dec(_b); }\n")
+            }
+            st_src[s0] := ""
+            st_imm[s0] := false
+            st_has_const[s0] := false
         } elif op == "DIV" {
             alloc s0 := d - 2
             alloc s1 := d - 1
-            if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
-            if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
-            mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
-            mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
-            be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; sv" + s0 + " = omg_div(_a, _b); omg_dec(_a); omg_dec(_b); }\n")
+            alloc k0 := st_kind[s0]
+            alloc k1 := st_kind[s1]
+            used_fv[s0] := true
+            if (k0 == SK_FLOAT or k0 == SK_INT) and (k1 == SK_FLOAT or k1 == SK_INT) {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                alloc e0 := "fv" + s0
+                if k0 == SK_INT { e0 := "(double)iv" + s0 }
+                alloc e1 := "fv" + s1
+                if k1 == SK_INT { e1 := "(double)iv" + s1 }
+                be.buf_add(out, "    fv" + s0 + " = omg_div_f64(" + e0 + ", " + e1 + ", " + line + ");\n")
+            } else {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
+                mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
+                be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; Value _r = omg_div(_a, _b); omg_dec(_a); omg_dec(_b); fv" + s0 + " = _r.v.f; }\n")
+            }
+            st_kind[s0] := SK_FLOAT
+            st_src[s0] := ""
+            st_imm[s0] := false
+            st_has_const[s0] := false
         } elif op == "NEG" {
             alloc s0 := d - 1
             if st_kind[s0] == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[s0] := true
                 be.buf_add(out, "    iv" + s0 + " = omg_neg_i64(iv" + s0 + ", " + line + ");\n")
+                st_has_const[s0] := false
+            } elif st_kind[s0] == SK_FLOAT {
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = -fv" + s0 + ";\n")
                 st_has_const[s0] := false
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
@@ -3415,18 +3931,25 @@ proc emit_body_fast(code, lo, hi, ctx) {
         } elif op == "EQ" or op == "NE" {
             alloc s0 := d - 2
             alloc s1 := d - 1
+            alloc k0 := st_kind[s0]
+            alloc k1 := st_kind[s1]
             used_bv[s0] := true
             alloc cop := "=="
-            if op == "NE" { cop := "!=" }
-            if st_kind[s0] == SK_INT and st_kind[s1] == SK_INT {
+            alloc neg_p := ""
+            if op == "NE" { cop := "!=" neg_p := "!" }
+            if k0 == SK_INT and k1 == SK_INT {
                 be.buf_add(out, "    bv" + s0 + " = (iv" + s0 + " " + cop + " iv" + s1 + ");\n")
-            } elif st_kind[s0] == SK_BOOL and st_kind[s1] == SK_BOOL {
+            } elif k0 == SK_BOOL and k1 == SK_BOOL {
                 be.buf_add(out, "    bv" + s0 + " = (bv" + s0 + " " + cop + " bv" + s1 + ");\n")
+            } elif k0 == SK_FLOAT and k1 == SK_FLOAT {
+                be.buf_add(out, "    bv" + s0 + " = (fv" + s0 + " " + cop + " fv" + s1 + ");\n")
+            } elif k0 == SK_INT and k1 == SK_FLOAT {
+                be.buf_add(out, "    bv" + s0 + " = " + neg_p + "omg_eq_if(iv" + s0 + ", fv" + s1 + ");\n")
+            } elif k0 == SK_FLOAT and k1 == SK_INT {
+                be.buf_add(out, "    bv" + s0 + " = " + neg_p + "omg_eq_if(iv" + s1 + ", fv" + s0 + ");\n")
             } else {
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
-                alloc neg_p := ""
-                if op == "NE" { neg_p := "!" }
                 be.buf_add(out, "    { Value _a = sv" + s0 + ", _b = sv" + s1 + "; bv" + s0 + " = " + neg_p + "omg_values_equal(_a, _b); omg_dec(_a); omg_dec(_b); }\n")
             }
             st_kind[s0] := SK_BOOL
@@ -3436,13 +3959,29 @@ proc emit_body_fast(code, lo, hi, ctx) {
         } elif op == "LT" or op == "LE" or op == "GT" or op == "GE" {
             alloc s0 := d - 2
             alloc s1 := d - 1
+            alloc k0 := st_kind[s0]
+            alloc k1 := st_kind[s1]
             used_bv[s0] := true
-            if st_kind[s0] == SK_INT and st_kind[s1] == SK_INT {
-                alloc cop := "<"
-                if op == "LE" { cop := "<=" }
-                elif op == "GT" { cop := ">" }
-                elif op == "GE" { cop := ">=" }
+            alloc cop := "<"
+            if op == "LE" { cop := "<=" }
+            elif op == "GT" { cop := ">" }
+            elif op == "GE" { cop := ">=" }
+            if k0 == SK_INT and k1 == SK_INT {
                 be.buf_add(out, "    bv" + s0 + " = (iv" + s0 + " " + cop + " iv" + s1 + ");\n")
+            } elif k0 == SK_FLOAT and k1 == SK_FLOAT {
+                be.buf_add(out, "    bv" + s0 + " = (fv" + s0 + " " + cop + " fv" + s1 + ");\n")
+            } elif k0 == SK_INT and k1 == SK_FLOAT {
+                alloc ifn := "omg_lt_if"
+                if op == "LE" { ifn := "omg_le_if" }
+                elif op == "GT" { ifn := "omg_gt_if" }
+                elif op == "GE" { ifn := "omg_ge_if" }
+                be.buf_add(out, "    bv" + s0 + " = " + ifn + "(iv" + s0 + ", fv" + s1 + ");\n")
+            } elif k0 == SK_FLOAT and k1 == SK_INT {
+                alloc ifn := "omg_gt_if"
+                if op == "LE" { ifn := "omg_ge_if" }
+                elif op == "GT" { ifn := "omg_lt_if" }
+                elif op == "GE" { ifn := "omg_le_if" }
+                be.buf_add(out, "    bv" + s0 + " = " + ifn + "(iv" + s1 + ", fv" + s0 + ");\n")
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
@@ -3479,7 +4018,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
             alloc tgt := arg
             alloc td := depths[tgt - lo]
             if td > 0 {
-                coerce_to_join(out, tgt, td, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv)
+                coerce_to_join(out, tgt, td, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv, used_fv)
             }
             be.buf_add(out, "    goto " + label_for(tgt) + ";\n")
             prev_falls := false
@@ -3487,7 +4026,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
             alloc tgt := arg
             alloc td := depths[tgt - lo]
             if td > 0 {
-                coerce_to_join(out, tgt, td, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv)
+                coerce_to_join(out, tgt, td, join_ty, st_kind, st_src, st_imm, st_has_const, used_sv, used_iv, used_bv, used_fv)
             }
             alloc cond_slot := d - 1
             alloc csk := st_kind[cond_slot]
@@ -3495,9 +4034,11 @@ proc emit_body_fast(code, lo, hi, ctx) {
                 be.buf_add(out, "    if (!bv" + cond_slot + ") goto " + label_for(tgt) + ";\n")
             } elif csk == SK_INT {
                 be.buf_add(out, "    if (iv" + cond_slot + " == 0) goto " + label_for(tgt) + ";\n")
+            } elif csk == SK_FLOAT {
+                be.buf_add(out, "    if (fv" + cond_slot + " == 0.0) goto " + label_for(tgt) + ";\n")
             } elif csk == SK_BYTES_BORROW {
                 be.buf_add(out, "    if (by" + cond_slot + "->len == 0) goto " + label_for(tgt) + ";\n")
-            } elif csk == SK_INTLIST_BORROW or csk == SK_LIST_BORROW {
+            } elif csk == SK_INTLIST_BORROW or csk == SK_FLOATLIST_BORROW or csk == SK_LIST_BORROW {
                 be.buf_add(out, "    if (ls" + cond_slot + "->len == 0) goto " + label_for(tgt) + ";\n")
             } else {
                 be.buf_add(out, "    { int _t = omg_truthy(sv" + cond_slot + "); omg_dec(sv" + cond_slot + "); if (!_t) goto " + label_for(tgt) + "; }\n")
@@ -3517,6 +4058,11 @@ proc emit_body_fast(code, lo, hi, ctx) {
                 used_iv[s0] := true
                 be.buf_add(out, "    iv" + s0 + " = omg_lget_i64(ls" + s0 + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
+            } elif bsk == SK_FLOATLIST_BORROW and isk == SK_INT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                used_fv[s0] := true
+                be.buf_add(out, "    fv" + s0 + " = omg_lget_f64(ls" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                st_kind[s0] := SK_FLOAT
             } elif bsk == SK_LIST_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_sv[s0] := true
@@ -3526,12 +4072,17 @@ proc emit_body_fast(code, lo, hi, ctx) {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                 alloc was_int_seq := (bsk == SK_BYTES_BORROW or bsk == SK_INTLIST_BORROW)
+                alloc was_flt_seq := (bsk == SK_FLOATLIST_BORROW)
                 mat_to_val(out, s0, st_kind, st_src, st_imm, st_has_const, used_sv)
                 mat_to_val(out, s1, st_kind, st_src, st_imm, st_has_const, used_sv)
                 if was_int_seq {
                     used_iv[s0] := true
                     be.buf_add(out, "    { Value _b = sv" + s0 + ", _i = sv" + s1 + "; Value _r = omg_index(_b, _i); omg_dec(_i); omg_dec(_b); iv" + s0 + " = _r.v.i; }\n")
                     st_kind[s0] := SK_INT
+                } elif was_flt_seq {
+                    used_fv[s0] := true
+                    be.buf_add(out, "    { Value _b = sv" + s0 + ", _i = sv" + s1 + "; Value _r = omg_index(_b, _i); omg_dec(_i); omg_dec(_b); fv" + s0 + " = _r.v.f; }\n")
+                    st_kind[s0] := SK_FLOAT
                 } else {
                     be.buf_add(out, "    { Value _b = sv" + s0 + ", _i = sv" + s1 + "; sv" + s0 + " = omg_index(_b, _i); omg_dec(_i); omg_dec(_b); }\n")
                     st_kind[s0] := SK_VAL
@@ -3557,10 +4108,16 @@ proc emit_body_fast(code, lo, hi, ctx) {
             } elif bsk == SK_INTLIST_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 be.buf_add(out, "    omg_lset_i64_fast(ls" + s0 + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
+            } elif bsk == SK_FLOATLIST_BORROW and isk == SK_INT and vsk == SK_FLOAT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                be.buf_add(out, "    omg_lset_f64_fast(ls" + s0 + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_LIST_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 be.buf_add(out, "    omg_lset_int_safe(ls" + s0 + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
-            } elif (bsk == SK_LIST_BORROW or bsk == SK_INTLIST_BORROW) and isk == SK_INT {
+            } elif bsk == SK_LIST_BORROW and isk == SK_INT and vsk == SK_FLOAT {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                be.buf_add(out, "    omg_lset_f64_safe(ls" + s0 + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
+            } elif (bsk == SK_LIST_BORROW or bsk == SK_INTLIST_BORROW or bsk == SK_FLOATLIST_BORROW) and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 mat_to_val(out, s2, st_kind, st_src, st_imm, st_has_const, used_sv)
                 be.buf_add(out, "    omg_lset_val(ls" + s0 + ", iv" + s1 + ", sv" + s2 + ", " + line + ");\n")
@@ -3655,26 +4212,93 @@ proc emit_body_fast(code, lo, hi, ctx) {
             alloc bname := arg[0]
             alloc bargc := arg[1]
             alloc base := d - bargc
-            if bname == "length" and bargc == 1 and st_kind[base] == SK_BYTES_BORROW {
+            alloc orig_sk0 := SK_VAL
+            alloc orig_sk1 := SK_VAL
+            if bargc >= 1 { orig_sk0 := st_kind[base] }
+            if bargc >= 2 { orig_sk1 := st_kind[base + 1] }
+            if bname == "length" and bargc == 1 and orig_sk0 == SK_BYTES_BORROW {
                 used_iv[base] := true
                 be.buf_add(out, "    iv" + base + " = (int64_t)by" + base + "->len;\n")
                 st_kind[base] := SK_INT
-                st_src[base] := ""
-                st_imm[base] := false
-                st_has_const[base] := false
-            } elif bname == "length" and bargc == 1 and (st_kind[base] == SK_INTLIST_BORROW or st_kind[base] == SK_LIST_BORROW) {
+            } elif bname == "length" and bargc == 1 and (orig_sk0 == SK_INTLIST_BORROW or orig_sk0 == SK_FLOATLIST_BORROW or orig_sk0 == SK_LIST_BORROW) {
                 used_iv[base] := true
                 be.buf_add(out, "    iv" + base + " = (int64_t)ls" + base + "->len;\n")
                 st_kind[base] := SK_INT
-                st_src[base] := ""
-                st_imm[base] := false
-                st_has_const[base] := false
-            } elif bname == "abs" and bargc == 1 and st_kind[base] == SK_INT {
+            } elif bname == "append" and bargc == 2 and (orig_sk0 == SK_FLOATLIST_BORROW or orig_sk0 == SK_INTLIST_BORROW or orig_sk0 == SK_LIST_BORROW) and (orig_sk1 == SK_FLOAT or orig_sk1 == SK_INT) {
+                used_sv[base] := true
+                if orig_sk1 == SK_FLOAT {
+                    be.buf_add(out, "    omg_list_push(ls" + base + ", omg_float(fv" + (base + 1) + ")); sv" + base + " = omg_none();\n")
+                } else {
+                    be.buf_add(out, "    omg_list_push(ls" + base + ", omg_int(iv" + (base + 1) + ")); sv" + base + " = omg_none();\n")
+                }
+                st_kind[base] := SK_VAL
+            } elif bname == "abs" and bargc == 1 and orig_sk0 == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[base] := true
                 be.buf_add(out, "    iv" + base + " = omg_abs_i64(iv" + base + ", " + line + ");\n")
                 st_kind[base] := SK_INT
-                st_has_const[base] := false
+            } elif bname == "abs" and bargc == 1 and orig_sk0 == SK_FLOAT {
+                used_fv[base] := true
+                be.buf_add(out, "    fv" + base + " = fabs(fv" + base + ");\n")
+                st_kind[base] := SK_FLOAT
+            } elif (bname == "sin" or bname == "cos" or bname == "tan") and bargc == 1 and (orig_sk0 == SK_FLOAT or orig_sk0 == SK_INT) {
+                used_fv[base] := true
+                if orig_sk0 == SK_FLOAT {
+                    be.buf_add(out, "    fv" + base + " = " + bname + "(fv" + base + ");\n")
+                } else {
+                    be.buf_add(out, "    fv" + base + " = " + bname + "((double)iv" + base + ");\n")
+                }
+                st_kind[base] := SK_FLOAT
+            } elif (bname == "sqrt" or bname == "log") and bargc == 1 and (orig_sk0 == SK_FLOAT or orig_sk0 == SK_INT) {
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                used_fv[base] := true
+                alloc ffn := "omg_sqrt_f64"
+                if bname == "log" { ffn := "omg_log_f64" }
+                if orig_sk0 == SK_FLOAT {
+                    be.buf_add(out, "    fv" + base + " = " + ffn + "(fv" + base + ", " + line + ");\n")
+                } else {
+                    be.buf_add(out, "    fv" + base + " = " + ffn + "((double)iv" + base + ", " + line + ");\n")
+                }
+                st_kind[base] := SK_FLOAT
+            } elif bname == "float" and bargc == 1 and (orig_sk0 == SK_FLOAT or orig_sk0 == SK_INT or orig_sk0 == SK_BOOL) {
+                used_fv[base] := true
+                if orig_sk0 == SK_INT {
+                    be.buf_add(out, "    fv" + base + " = (double)iv" + base + ";\n")
+                } elif orig_sk0 == SK_BOOL {
+                    be.buf_add(out, "    fv" + base + " = bv" + base + " ? 1.0 : 0.0;\n")
+                }
+                st_kind[base] := SK_FLOAT
+            } elif bname == "bits_to_float" and bargc == 1 and orig_sk0 == SK_INT {
+                used_fv[base] := true
+                be.buf_add(out, "    fv" + base + " = omg_f64_from_bits(iv" + base + ");\n")
+                st_kind[base] := SK_FLOAT
+            } elif bname == "int" and bargc == 1 and (orig_sk0 == SK_FLOAT or orig_sk0 == SK_INT or orig_sk0 == SK_BOOL) {
+                used_iv[base] := true
+                if orig_sk0 == SK_FLOAT {
+                    if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                    be.buf_add(out, "    iv" + base + " = omg_f64_to_i64(fv" + base + ", " + line + ");\n")
+                } elif orig_sk0 == SK_BOOL {
+                    be.buf_add(out, "    iv" + base + " = (int64_t)bv" + base + ";\n")
+                }
+                st_kind[base] := SK_INT
+            } elif (bname == "floor" or bname == "ceil" or bname == "round") and bargc == 1 and (orig_sk0 == SK_FLOAT or orig_sk0 == SK_INT) {
+                used_iv[base] := true
+                if orig_sk0 == SK_FLOAT {
+                    if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                    alloc rfn := "omg_floor_f64"
+                    if bname == "ceil" { rfn := "omg_ceil_f64" }
+                    elif bname == "round" { rfn := "omg_round_f64" }
+                    be.buf_add(out, "    iv" + base + " = " + rfn + "(fv" + base + ", " + line + ");\n")
+                }
+                st_kind[base] := SK_INT
+            } elif bname == "pow" and bargc == 2 and ((orig_sk0 == SK_FLOAT and (orig_sk1 == SK_FLOAT or orig_sk1 == SK_INT)) or (orig_sk0 == SK_INT and orig_sk1 == SK_FLOAT)) {
+                used_fv[base] := true
+                alloc e0 := "fv" + base
+                if orig_sk0 == SK_INT { e0 := "(double)iv" + base }
+                alloc e1 := "fv" + (base + 1)
+                if orig_sk1 == SK_INT { e1 := "(double)iv" + (base + 1) }
+                be.buf_add(out, "    fv" + base + " = pow(" + e0 + ", " + e1 + ");\n")
+                st_kind[base] := SK_FLOAT
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
@@ -3684,8 +4308,9 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     mat_to_val(out, base + k, st_kind, st_src, st_imm, st_has_const, used_sv)
                     k := k + 1
                 }
-                alloc out_is_int := has_key(BUILTIN_INT_SET, bname)
+                alloc out_is_int := has_key(BUILTIN_INT_SET, bname) or (bname == "list_pop" and (orig_sk0 == SK_BYTES_BORROW or orig_sk0 == SK_INTLIST_BORROW))
                 alloc out_is_bool := has_key(BUILTIN_BOOL_SET, bname)
+                alloc out_is_float := has_key(BUILTIN_FLOAT_SET, bname) or (bname == "list_pop" and orig_sk0 == SK_FLOATLIST_BORROW) or (bname == "pow" and bargc == 2 and (orig_sk0 == SK_FLOAT or orig_sk1 == SK_FLOAT))
                 be.buf_add(out, "    { ")
                 k := 0
                 loop k < bargc {
@@ -3713,15 +4338,19 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     used_bv[base] := true
                     be.buf_add(out, "bv" + base + " = _r.v.b; }\n")
                     st_kind[base] := SK_BOOL
+                } elif out_is_float {
+                    used_fv[base] := true
+                    be.buf_add(out, "fv" + base + " = _r.v.f; }\n")
+                    st_kind[base] := SK_FLOAT
                 } else {
                     used_sv[base] := true
                     be.buf_add(out, "sv" + base + " = _r; }\n")
                     st_kind[base] := SK_VAL
                 }
-                st_src[base] := ""
-                st_imm[base] := false
-                st_has_const[base] := false
             }
+            st_src[base] := ""
+            st_imm[base] := false
+            st_has_const[base] := false
         } elif op == "CALL" {
             alloc callee := arg
             alloc fidx := func_index[callee]
@@ -3745,6 +4374,8 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     append(arg_exprs, i64_expr_of_slot(sd, st_kind))
                 } elif has_direct[callee] and pt == TY_BOOL {
                     append(arg_exprs, bool_expr_of_slot(sd, st_kind))
+                } elif has_direct[callee] and pt == TY_FLOAT {
+                    append(arg_exprs, f64_expr_of_slot(sd, st_kind))
                 } else {
                     mat_to_val(out, sd, st_kind, st_src, st_imm, st_has_const, used_sv)
                     append(arg_exprs, "sv" + sd)
@@ -3790,6 +4421,10 @@ proc emit_body_fast(code, lo, hi, ctx) {
                 used_bv[base] := true
                 be.buf_add(out, "    bv" + base + " = " + call_e + ";\n")
                 st_kind[base] := SK_BOOL
+            } elif has_direct[callee] and c_rty == TY_FLOAT {
+                used_fv[base] := true
+                be.buf_add(out, "    fv" + base + " = " + call_e + ";\n")
+                st_kind[base] := SK_FLOAT
             } else {
                 used_sv[base] := true
                 be.buf_add(out, "    sv" + base + " = " + call_e + ";\n")
@@ -3829,6 +4464,8 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     be.buf_add(out, "        int64_t _ta" + k + " = " + i64_expr_of_slot(sd, st_kind) + ";\n")
                 } elif has_direct[callee] and pt == TY_BOOL {
                     be.buf_add(out, "        int _ta" + k + " = " + bool_expr_of_slot(sd, st_kind) + ";\n")
+                } elif has_direct[callee] and pt == TY_FLOAT {
+                    be.buf_add(out, "        double _ta" + k + " = " + f64_expr_of_slot(sd, st_kind) + ";\n")
                 } else {
                     mat_to_val(out, sd, st_kind, st_src, st_imm, st_has_const, used_sv)
                     be.buf_add(out, "        Value _ta" + k + " = sv" + sd + ";\n")
@@ -3873,6 +4510,10 @@ proc emit_body_fast(code, lo, hi, ctx) {
                 be.buf_add(out, "        return omg_int(" + call_e + ");\n")
             } elif my_ct == "Value" and tgt_ct == "int" {
                 be.buf_add(out, "        return omg_bool(" + call_e + ");\n")
+            } elif my_ct == "Value" and tgt_ct == "double" {
+                be.buf_add(out, "        return omg_float(" + call_e + ");\n")
+            } elif my_ct == "double" and tgt_ct == "Value" {
+                be.buf_add(out, "        return (" + call_e + ").v.f;\n")
             } else {
                 be.buf_add(out, "        return " + call_e + ";\n")
             }
@@ -3894,6 +4535,13 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     be.buf_add(out, "    return " + re + ";\n")
                 } else {
                     be.buf_add(out, "    {\n        int _rv = " + re + ";\n" + drain + "        return _rv;\n    }\n")
+                }
+            } elif my_ret_ty == TY_FLOAT {
+                alloc re := f64_expr_of_slot(rslot, st_kind)
+                if drain == "" {
+                    be.buf_add(out, "    return " + re + ";\n")
+                } else {
+                    be.buf_add(out, "    {\n        double _rv = " + re + ";\n" + drain + "        return _rv;\n    }\n")
                 }
             } else {
                 mat_to_val(out, rslot, st_kind, st_src, st_imm, st_has_const, used_sv)
@@ -3965,6 +4613,8 @@ proc emit_body_fast(code, lo, hi, ctx) {
                 be.buf_add(out, "    if (__builtin_expect(!bv" + aslot + ", 0)) omg_panic(\"AssertionError\", \"assertion failed\");\n")
             } elif ask == SK_INT {
                 be.buf_add(out, "    if (__builtin_expect(iv" + aslot + " == 0, 0)) omg_panic(\"AssertionError\", \"assertion failed\");\n")
+            } elif ask == SK_FLOAT {
+                be.buf_add(out, "    if (__builtin_expect(fv" + aslot + " == 0.0, 0)) omg_panic(\"AssertionError\", \"assertion failed\");\n")
             } else {
                 mat_to_val(out, aslot, st_kind, st_src, st_imm, st_has_const, used_sv)
                 be.buf_add(out, "    { int _t = omg_truthy(sv" + aslot + "); omg_dec(sv" + aslot + "); if (__builtin_expect(!_t, 0)) omg_panic(\"AssertionError\", \"assertion failed\"); }\n")
@@ -4037,6 +4687,23 @@ proc emit_body_fast(code, lo, hi, ctx) {
             if used_bv[k] {
                 if first == false { be.buf_add(decls, ", ") }
                 be.buf_add(decls, "bv" + k)
+                first := false
+            }
+            k := k + 1
+        }
+        be.buf_add(decls, ";\n")
+    }
+    alloc any_fv := false
+    k := 0
+    loop k < nslots { if used_fv[k] { any_fv := true break } k := k + 1 }
+    if any_fv {
+        be.buf_add(decls, "    double ")
+        alloc first := true
+        k := 0
+        loop k < nslots {
+            if used_fv[k] {
+                if first == false { be.buf_add(decls, ", ") }
+                be.buf_add(decls, "fv" + k)
                 first := false
             }
             k := k + 1
@@ -4147,6 +4814,8 @@ proc emit_direct_and_wrapper(name, code, funcs, func_index, func_info, globals, 
                 be.buf_add(out, "int64_t " + c_var(pnm))
             } elif fast and pmap[pnm] == TY_BOOL {
                 be.buf_add(out, "int " + c_var(pnm))
+            } elif fast and pmap[pnm] == TY_FLOAT {
+                be.buf_add(out, "double " + c_var(pnm))
             } elif fast {
                 be.buf_add(out, "Value " + c_var(pnm))
             } else {
@@ -4195,6 +4864,8 @@ proc emit_direct_and_wrapper(name, code, funcs, func_index, func_info, globals, 
                     be.buf_add(out, "    int64_t " + c_var(nm) + " = 0;\n")
                 } elif lt == TY_BOOL {
                     be.buf_add(out, "    int " + c_var(nm) + " = 0;\n")
+                } elif lt == TY_FLOAT {
+                    be.buf_add(out, "    double " + c_var(nm) + " = 0.0;\n")
                 } else {
                     be.buf_add(out, "    Value " + c_var(nm) + " = omg_unset();\n")
                 }
@@ -4209,6 +4880,8 @@ proc emit_direct_and_wrapper(name, code, funcs, func_index, func_info, globals, 
         # Fallback return for C well-formedness (dead in compiler-emitted code).
         if rty == TY_INT or rty == TY_BOOL {
             be.buf_add(out, "    return 0;\n}\n\n")
+        } elif rty == TY_FLOAT {
+            be.buf_add(out, "    return 0.0;\n}\n\n")
         } else {
             be.buf_add(out, "    {\n        Value rv = omg_none();\n" + emit_drain_locals_fast(ctx) + "        return rv;\n    }\n}\n\n")
         }
@@ -4266,6 +4939,8 @@ proc emit_direct_and_wrapper(name, code, funcs, func_index, func_info, globals, 
             be.buf_add(wargs, "omg_a" + wp + ".v.i")
         } elif fast and has_key(boxed_set, pnm) == false and pmap[pnm] == TY_BOOL {
             be.buf_add(wargs, "omg_a" + wp + ".v.b")
+        } elif fast and has_key(boxed_set, pnm) == false and pmap[pnm] == TY_FLOAT {
+            be.buf_add(wargs, "omg_a" + wp + ".v.f")
         } else {
             be.buf_add(wargs, "omg_a" + wp)
         }
@@ -4410,7 +5085,7 @@ proc generate(code, funcs, src_files, src_lines, runtime_header, source_path) {
     be.buf_add(out, "};\n")
     be.buf_add(out, "static const int omg_program_src_files_n = " + sfn + ";\n\n")
 
-    # File-level static globals (unboxed int64_t / int where proven safe!).
+    # File-level static globals (unboxed int64_t / double / int where proven safe!).
     alloc gkeys := dict_keys(globals)
     alloc gk_n := length(gkeys)
     alloc glob_always_init := analysis["glob_always_init"]
@@ -4422,6 +5097,8 @@ proc generate(code, funcs, src_files, src_lines, runtime_header, source_path) {
             be.buf_add(out, "static int64_t " + c_var(g) + " = 0;\n")
         } elif has_key(glob_always_init, g) and glob_ty[g] == TY_BOOL {
             be.buf_add(out, "static int " + c_var(g) + " = 0;\n")
+        } elif has_key(glob_always_init, g) and glob_ty[g] == TY_FLOAT {
+            be.buf_add(out, "static double " + c_var(g) + " = 0.0;\n")
         } else {
             be.buf_add(out, "static Value " + c_var(g) + " = OMG_UNSET_INIT;\n")
         }

@@ -136,11 +136,87 @@ export class Workspace implements ModuleSource {
 
     // ---- Imports --------------------------------------------------------
 
+    private existsFile(p: string): boolean {
+        const uri = canonicalUri(pathToUri(p));
+        if (this.entries.get(uri)?.open) return true;
+        try {
+            return fs.statSync(p).isFile();
+        } catch {
+            return false;
+        }
+    }
+
+    /** Existing `std/` directories visible from `file`, in search order. */
+    stdDirs(file: FileAnalysis): string[] {
+        const out: string[] = [];
+        const seen = new Set<string>();
+        const add = (dir: string): void => {
+            const resolved = path.resolve(dir);
+            if (seen.has(resolved)) return;
+            seen.add(resolved);
+            try {
+                if (fs.statSync(resolved).isDirectory()) out.push(resolved);
+            } catch {
+                // ignore missing directories
+            }
+        };
+        const from = uriToPath(file.uri);
+        if (from) add(path.join(path.dirname(from), 'std'));
+        for (const root of this.roots) {
+            add(path.join(root, 'std'));
+            add(path.join(root, 'bin', 'std'));
+        }
+        if (from) {
+            let cur = path.dirname(from);
+            for (let depth = 0; depth < 16; depth++) {
+                add(path.join(cur, 'std'));
+                add(path.join(cur, 'bin', 'std'));
+                const parent = path.dirname(cur);
+                if (parent === cur) break;
+                cur = parent;
+            }
+        }
+        add(path.join(process.cwd(), 'std'));
+        add(path.join(process.cwd(), 'bin', 'std'));
+        return out;
+    }
+
     /** Where `import "path"` points, from the file that says it. */
     importPath(file: FileAnalysis, raw: string): string | undefined {
         const from = uriToPath(file.uri);
         if (!from) return undefined;
-        return path.resolve(path.dirname(from), raw);
+        if (!raw.startsWith('std/')) {
+            return path.resolve(path.dirname(from), raw);
+        }
+        const norm = raw.endsWith('.omg') ? raw : raw + '.omg';
+        const candidates: string[] = [];
+        const seen = new Set<string>();
+        const add = (base: string): void => {
+            const p = path.resolve(base, norm);
+            if (!seen.has(p)) {
+                seen.add(p);
+                candidates.push(p);
+            }
+        };
+        add(path.dirname(from));
+        for (const root of this.roots) {
+            add(root);
+            add(path.join(root, 'bin'));
+        }
+        let cur = path.dirname(from);
+        for (let depth = 0; depth < 16; depth++) {
+            add(cur);
+            add(path.join(cur, 'bin'));
+            const parent = path.dirname(cur);
+            if (parent === cur) break;
+            cur = parent;
+        }
+        add(process.cwd());
+        add(path.join(process.cwd(), 'bin'));
+        for (const cand of candidates) {
+            if (this.existsFile(cand)) return cand;
+        }
+        return candidates[0];
     }
 
     moduleOf(sym: Sym): FileAnalysis | undefined {
@@ -240,9 +316,12 @@ export class Workspace implements ModuleSource {
             if (!p) continue;
             const target = this.get(pathToUri(p));
             if (!target) {
+                const hint = node.path.startsWith('std/')
+                    ? " Standard library imports look for '" + (node.path.endsWith('.omg') ? node.path : node.path + '.omg') + "' in `std/` or `bin/std/`."
+                    : ' Import paths are relative to the importing file.';
                 out.push({
                     severity: 'error', code: 'import-not-found',
-                    message: "ModuleImportError: cannot read '" + p + "'. Import paths are relative to the importing file.",
+                    message: "ModuleImportError: cannot read '" + p + "'." + hint,
                     start: node.pathSpan.start, end: node.pathSpan.end
                 });
                 continue;

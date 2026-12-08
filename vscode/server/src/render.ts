@@ -201,8 +201,12 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
             break;
         }
         case 'var': {
-            const init = sym.init ? file.text.slice(sym.init.start, sym.init.end) : '…';
-            out.push(omg('alloc ' + sym.name + ' := ' + oneLine(init)));
+            if (!sym.init && sym.node?.type === 'destr_decl') {
+                out.push(omg(oneLine(file.text.slice(sym.node.start, sym.node.end))));
+            } else {
+                const init = sym.init ? file.text.slice(sym.init.start, sym.init.end) : '…';
+                out.push(omg('alloc ' + sym.name + ' := ' + oneLine(init)));
+            }
             const v = infer.valueOfSym(sym, 0);
             const t = describeValue(v);
             const where = sym.global ? 'global variable' : 'local variable of `' + ownerLabel(sym.owner) + '`';
@@ -242,12 +246,17 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
         }
         case 'loopvar': {
             const iter = sym.iter ? oneLine(file.text.slice(sym.iter.start, sym.iter.end), 48) : '…';
-            const head = sym.node && sym.node.type === 'for' && sym.node.name2
+            const isComp = sym.node?.type === 'list_comp';
+            const head = sym.node && (sym.node.type === 'for' || sym.node.type === 'list_comp') && sym.node.name2
                 ? 'for ' + sym.node.name.name + ', ' + sym.node.name2.name + ' in ' + iter
                 : 'for ' + sym.name + ' in ' + iter;
             out.push(omg(head));
             const t = describeValue(infer.valueOfSym(sym, 0));
-            out.push('*loop variable' + (t ? ' · ' + t : '') + '*', '', 'Declared by the `for` loop; like any variable it stays visible after the loop ends.');
+            if (isComp) {
+                out.push('*comprehension variable' + (t ? ' · ' + t : '') + '*', '', 'Scoped to this list comprehension; it does not leak into the surrounding scope.');
+            } else {
+                out.push('*loop variable' + (t ? ' · ' + t : '') + '*', '', 'Declared by the `for` loop; like any variable it stays visible after the loop ends.');
+            }
             break;
         }
         case 'except':

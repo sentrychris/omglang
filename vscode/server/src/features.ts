@@ -157,8 +157,8 @@ function chainBeforeTokens(toks: Token[], i: number): string[] | undefined {
 
 // ---- Completion -------------------------------------------------------------
 
-const STATEMENT_KEYWORDS = ['alloc', 'proc', 'if', 'loop', 'for', 'try', 'import', 'emit', 'facts', 'return', 'break', 'continue'];
-const EXPRESSION_KEYWORDS = ['true', 'false', 'none', 'not', 'and', 'or', 'proc'];
+const STATEMENT_KEYWORDS = ['alloc', 'proc', 'if', 'match', 'loop', 'for', 'try', 'import', 'emit', 'facts', 'return', 'break', 'continue'];
+const EXPRESSION_KEYWORDS = ['true', 'false', 'none', 'not', 'and', 'or', 'in', 'proc'];
 const DECLARING: ReadonlySet<string> = new Set(['ALLOC', 'FUNC', 'FOR', 'EXCEPT', 'AS']);
 
 export function completion(ws: Workspace, file: FileAnalysis, pos: Position): CompletionItem[] {
@@ -173,7 +173,7 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     const str = file.stringAt(offset);
     if (str) {
         const si = toks.indexOf(str);
-        if (si > 0 && toks[si - 1].kind === 'IMPORT') return importPathItems(file, str, offset);
+        if (si > 0 && toks[si - 1].kind === 'IMPORT') return importPathItems(ws, file, str, offset);
         return [];
     }
 
@@ -219,9 +219,22 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
         return [{ label: 'in', kind: CompletionItemKind.Keyword, documentation: md(keywordMarkdown(keywordDoc('in')!)) }];
     }
     if (inParameterList(toks, bi)) return [];
+    if (inDestrDecl(toks, bi)) return [];
 
     const out: CompletionItem[] = [];
     const atStatement = !inFStrExpr && (before === undefined || kind === 'NL' || kind === 'LBRACE' || kind === 'RBRACE');
+    if (atStatement && inMatchBody(toks, bi)) {
+        return ['case', 'else'].map((kw) => {
+            const doc = keywordDoc(kw);
+            return {
+                label: kw,
+                kind: CompletionItemKind.Keyword,
+                detail: doc?.syntax,
+                documentation: doc ? md(keywordMarkdown(doc)) : undefined,
+                sortText: '0' + kw
+            };
+        });
+    }
     const keywords = atStatement ? STATEMENT_KEYWORDS.slice() : EXPRESSION_KEYWORDS.slice();
     if (atStatement) {
         let prevSig = bi;
@@ -245,6 +258,16 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
         if (offset >= sym.start && offset <= sym.end) continue;
         seen.add(sym.name);
         out.push(symbolItem(ws.infer, sym, file, sym.global ? '1' : '0'));
+    }
+    for (const name of compVarsFromTokens(toks, bi)) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        out.push({
+            label: name,
+            kind: CompletionItemKind.Variable,
+            detail: 'comprehension variable',
+            sortText: '0' + name
+        });
     }
 
     if (file.rawMode) {
@@ -276,6 +299,117 @@ function inParameterList(toks: Token[], bi: number): boolean {
     if (j < 1 || toks[j].kind !== 'LPAREN') return false;
     if (toks[j - 1].kind === 'FUNC') return true;
     return j >= 2 && toks[j - 1].kind === 'ID' && toks[j - 2].kind === 'FUNC';
+}
+
+/** Inside `alloc [a, [b, |]]`: these are new variable names. */
+function inDestrDecl(toks: Token[], bi: number): boolean {
+    let j = bi;
+    let open = 0;
+    while (j >= 0) {
+        const k = toks[j].kind;
+        if (k === 'ID' || k === 'COMMA' || k === 'NL') {
+            j--;
+        } else if (k === 'RBRACK') {
+            open--;
+            j--;
+        } else if (k === 'LBRACK') {
+            open++;
+            j--;
+            if (open > 0 && j >= 0 && toks[j].kind === 'ALLOC') return true;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+/** Directly inside a `match subj { ... }` block (not inside a `case`/`else` body). */
+function inMatchBody(toks: Token[], bi: number): boolean {
+    let depth = 0;
+    let lbrace = -1;
+    for (let j = bi; j >= 0; j--) {
+        const k = toks[j].kind;
+        if (k === 'RBRACE') depth++;
+        else if (k === 'LBRACE') {
+            if (depth === 0) { lbrace = j; break; }
+            depth--;
+        }
+    }
+    if (lbrace <= 0) return false;
+    let j = lbrace - 1;
+    while (j >= 0 && toks[j].kind === 'NL') j--;
+    let pDepth = 0;
+    let bDepth = 0;
+    while (j >= 0) {
+        const k = toks[j].kind;
+        if (k === 'RPAREN') pDepth++;
+        else if (k === 'LPAREN') { if (pDepth > 0) pDepth--; else return false; }
+        else if (k === 'RBRACK') bDepth++;
+        else if (k === 'LBRACK') { if (bDepth > 0) bDepth--; else return false; }
+        else if (pDepth === 0 && bDepth === 0) {
+            if (k === 'MATCH') return true;
+            if (k === 'NL' || k === 'LBRACE' || k === 'RBRACE' || STATEMENT_STARTERS.has(k)) return false;
+        }
+        j--;
+    }
+    return false;
+}
+
+/**
+ * Comprehension loop variables visible at token index `bi`, recovered from the
+ * token stream so completions still work while `[elem for v in iter if cond]`
+ * is incomplete and does not parse yet.
+ */
+function compVarsFromTokens(toks: Token[], bi: number): string[] {
+    const out: string[] = [];
+    let depth = 0;
+    for (let lb = bi; lb >= 0; lb--) {
+        const k = toks[lb].kind;
+        if (k === 'RBRACK') { depth++; continue; }
+        if (k !== 'LBRACK') continue;
+        if (depth > 0) { depth--; continue; }
+        let d = 0;
+        let forIdx = -1;
+        let ifIdx = -1;
+        for (let j = lb + 1; j < toks.length && toks[j].kind !== 'EOF'; j++) {
+            const tk = toks[j].kind;
+            if (tk === 'LBRACK' || tk === 'LPAREN' || tk === 'LBRACE') { d++; continue; }
+            if (tk === 'RBRACK' || tk === 'RPAREN' || tk === 'RBRACE') {
+                if (d === 0) break;
+                d--;
+                continue;
+            }
+            if (d !== 0) continue;
+            if (tk === 'FOR' && forIdx < 0) forIdx = j;
+            else if (tk === 'IF' && forIdx >= 0 && ifIdx < 0) ifIdx = j;
+        }
+        if (forIdx < 0) continue;
+        const inElem = bi < forIdx;
+        const inCond = ifIdx >= 0 && bi >= ifIdx;
+        if (!inElem && !inCond) continue;
+        let p = forIdx + 1;
+        while (p < toks.length && toks[p].kind === 'NL') p++;
+        if (p < toks.length && toks[p].kind === 'ID') {
+            const v1 = toks[p].text;
+            p++;
+            while (p < toks.length && toks[p].kind === 'NL') p++;
+            let v2: string | undefined;
+            if (p < toks.length && toks[p].kind === 'COMMA') {
+                p++;
+                while (p < toks.length && toks[p].kind === 'NL') p++;
+                if (p < toks.length && toks[p].kind === 'ID') {
+                    v2 = toks[p].text;
+                    p++;
+                    while (p < toks.length && toks[p].kind === 'NL') p++;
+                }
+            }
+            if (p < toks.length && toks[p].kind === 'IN') {
+                out.push(v1);
+                if (v2) out.push(v2);
+            }
+        }
+    }
+    return out;
 }
 
 function builtinItem(b: BuiltinDoc, sort: string): CompletionItem {
@@ -342,19 +476,12 @@ function memberItems(infer: Inference, container: Value | undefined, from: FileA
     return out;
 }
 
-function importPathItems(file: FileAnalysis, str: Token, offset: number): CompletionItem[] {
+function importPathItems(ws: Workspace, file: FileAnalysis, str: Token, offset: number): CompletionItem[] {
     const self = uriToPath(file.uri);
     if (!self) return [];
     const typed = file.text.slice(str.start + 1, offset);
     const slash = typed.lastIndexOf('/');
     const dirPart = slash >= 0 ? typed.slice(0, slash + 1) : '';
-    const dir = path.resolve(path.dirname(self), dirPart);
-    let names: fs.Dirent[];
-    try {
-        names = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-        return [];
-    }
     const start = str.start + 1 + dirPart.length;
     // Replace up to the closing quote, or to the cursor in an open string.
     const closed = str.end - str.start >= 2 && file.text[str.end - 1] === '"';
@@ -362,6 +489,43 @@ function importPathItems(file: FileAnalysis, str: Token, offset: number): Comple
     const nl = file.text.indexOf('\n', offset);
     if (nl >= 0 && nl < end) end = offset;
     const range = toRange(file, start, end);
+
+    if (typed.startsWith('std/')) {
+        const sub = dirPart.slice(4);
+        const seen = new Set<string>();
+        const out: CompletionItem[] = [];
+        for (const stdDir of ws.stdDirs(file)) {
+            const dir = path.resolve(stdDir, sub);
+            let names: fs.Dirent[];
+            try {
+                names = fs.readdirSync(dir, { withFileTypes: true });
+            } catch {
+                continue;
+            }
+            for (const d of names) {
+                if (d.name.startsWith('.') || !d.isFile() || !d.name.endsWith('.omg')) continue;
+                const modName = d.name.slice(0, -4);
+                if (seen.has(modName)) continue;
+                seen.add(modName);
+                out.push({
+                    label: modName,
+                    kind: CompletionItemKind.Module,
+                    detail: 'std/' + sub + d.name,
+                    textEdit: { range, newText: modName },
+                    sortText: '0' + modName
+                });
+            }
+        }
+        return out;
+    }
+
+    const dir = path.resolve(path.dirname(self), dirPart);
+    let names: fs.Dirent[];
+    try {
+        names = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+        return [];
+    }
     const out: CompletionItem[] = [];
     for (const d of names) {
         if (d.name.startsWith('.')) continue;
@@ -380,6 +544,15 @@ function importPathItems(file: FileAnalysis, str: Token, offset: number): Comple
             });
         }
     }
+    if (dirPart === '' && !out.some((i) => i.label === 'std/') && ws.stdDirs(file).length > 0) {
+        out.push({
+            label: 'std/', kind: CompletionItemKind.Folder,
+            detail: 'OMG standard library',
+            textEdit: { range, newText: 'std/' },
+            command: { title: 'Suggest', command: 'editor.action.triggerSuggest' },
+            sortText: '1std'
+        });
+    }
     if (dirPart === '' || /^(\.\.\/)*$/.test(dirPart)) {
         out.push({
             label: '../', kind: CompletionItemKind.Folder,
@@ -394,7 +567,7 @@ function importPathItems(file: FileAnalysis, str: Token, offset: number): Comple
 // ---- Signature help -----------------------------------------------------------
 
 const STATEMENT_STARTERS: ReadonlySet<string> = new Set([
-    'ALLOC', 'EMIT', 'FACTS', 'IMPORT', 'IF', 'ELIF', 'ELSE', 'LOOP', 'FOR', 'BREAK', 'CONTINUE',
+    'ALLOC', 'EMIT', 'FACTS', 'IMPORT', 'IF', 'ELIF', 'ELSE', 'MATCH', 'CASE', 'LOOP', 'FOR', 'BREAK', 'CONTINUE',
     'FUNC', 'RETURN', 'TRY', 'EXCEPT', 'ASSIGN',
     'PLUS_ASSIGN', 'MINUS_ASSIGN', 'STAR_ASSIGN', 'SLASH_ASSIGN', 'DSLASH_ASSIGN',
     'PERCENT_ASSIGN', 'AMP_ASSIGN', 'PIPE_ASSIGN', 'CARET_ASSIGN', 'SHL_ASSIGN', 'SHR_ASSIGN',

@@ -600,3 +600,256 @@ test('wave 4: anonymous proc expressions', () => {
     assert.ok(typeof ren !== 'string');
     assert.equal(ren.changes?.[c.uri].length, 2);
 });
+
+// ---- Wave 5 syntax, std/ imports & OS builtins ------------------------------
+
+test('wave 5: ranges (.., ..=) and membership (in, not in)', () => {
+    const src = ';;;omg\nalloc r1 := 0..5\nalloc r2 := 1..=5\nalloc flt := 1.5\nalloc ok := 3 in 0..5\nalloc miss := "z" not in {a: 1}\nfor i in 0..5 {\n    emit i\n}\nfor idx, v in 10..=12 {\n    emit idx + v\n}\nemit [r1, r2, flt, ok, miss, not 9 in [1, 2]]\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    // Tokenizing 1..5, 1..=5 vs 1.5.
+    const toks = (code: string) => new FileAnalysis('file:///t.omg', code).lex.tokens.filter((t) => t.kind !== 'NL' && t.kind !== 'EOF').map((t) => t.kind);
+    assert.deepEqual(toks('1..5\n'), ['NUM', 'DOTDOT', 'NUM']);
+    assert.deepEqual(toks('1..=5\n'), ['NUM', 'DOTDOTEQ', 'NUM']);
+    assert.deepEqual(toks('1.5\n'), ['FNUM']);
+
+    const posOf = (needle: string, delta = 0, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx + delta);
+    };
+    assert.match((hover(ws, c.file, posOf('r1'))?.contents as { value: string }).value, /global variable · list/);
+    assert.match((hover(ws, c.file, posOf('r2'))?.contents as { value: string }).value, /global variable · list/);
+    assert.match((hover(ws, c.file, posOf('ok'))?.contents as { value: string }).value, /global variable · bool/);
+    assert.match((hover(ws, c.file, posOf('miss'))?.contents as { value: string }).value, /global variable · bool/);
+    assert.match((hover(ws, c.file, posOf('emit i', 5))?.contents as { value: string }).value, /loop variable · int/);
+    assert.match((hover(ws, c.file, posOf('idx + v'))?.contents as { value: string }).value, /loop variable · int/);
+    assert.match((hover(ws, c.file, posOf('idx + v', 6))?.contents as { value: string }).value, /loop variable · int/);
+    assert.match((hover(ws, c.file, posOf('..'))?.contents as { value: string }).value, /Exclusive range/);
+    assert.match((hover(ws, c.file, posOf('..='))?.contents as { value: string }).value, /Inclusive range/);
+    assert.match((hover(ws, c.file, posOf('in 0..5'))?.contents as { value: string }).value, /Tests membership/);
+
+    // Expression completion includes `in`.
+    assert.ok(labels(';;;omg\nemit x |\n').includes('in'));
+
+    // Exact compiler error messages.
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('emit 1..2..3\n'), 'Range expressions cannot be chained');
+    assert.equal(errOf('emit 1..=2..=3\n'), 'Range expressions cannot be chained');
+    assert.equal(errOf('emit 1..\n'), "Unexpected token 'newline'");
+    assert.equal(errOf('emit 1 not in\n'), "Unexpected token 'newline'");
+});
+
+test('wave 5: ternary conditional expression (?:)', () => {
+    const src = ';;;omg\nalloc flag := true\nalloc label := flag ? "yes" : "no"\nalloc chain := false ? 1 : false ? 2 : 3\nalloc nested := true ? false ? 10 : 20 : 30\nalloc mixed := flag ? 1 : "two"\nalloc multi := flag ?\n    [1, 2, 3][flag ? 0 : 1 : 3]\n    : []\nemit [label, chain, nested, mixed, multi]\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string) => positionAt(c.file.lex.lineStarts, src.indexOf(needle));
+    assert.match((hover(ws, c.file, posOf('label'))?.contents as { value: string }).value, /global variable · string/);
+    assert.match((hover(ws, c.file, posOf('chain'))?.contents as { value: string }).value, /global variable · int/);
+    assert.doesNotMatch((hover(ws, c.file, posOf('mixed'))?.contents as { value: string }).value, /· int|· string/);
+    assert.match((hover(ws, c.file, posOf('?'))?.contents as { value: string }).value, /Ternary conditional/);
+
+    // All 3 branches are walked for diagnostics.
+    assert.deepEqual(problems(';;;omg\nemit missing_c ? missing_t : missing_e\n'), ['2 undefined-name 2', '2 undefined-name 2', '2 undefined-name 2']);
+
+    // Exact compiler error messages.
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('emit true ? 1\n'), "Expected ':' but got '<eof>'");
+    assert.equal(errOf('emit true ? 1 :\n'), "Unexpected token '<eof>'");
+});
+
+test('wave 5: list comprehensions and isolated scope', () => {
+    const src = ';;;omg\nalloc x := 99\nalloc xs := [1, 2, 3]\nalloc squares := [x * x for x in 0..5 if x > 0]\nalloc doubled := [xs * 2 for xs in xs]\nalloc pairs := [f"{k}={v}" for k, v in {a: 1, b: 2} if v > 0]\nalloc matrix := [[i * 10 + j for j in 0..i] for i in 1..=2]\nalloc called := [f(10) for f in [proc(n) { return n + 1 }]]\nalloc clos := [proc() { return item } for item in 0..3]\nemit [x, xs, squares, doubled, pairs, matrix, called, clos]\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, delta = 0, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx + delta);
+    };
+
+    // Inferred types & hover on comprehension variables.
+    assert.match((hover(ws, c.file, posOf('squares'))?.contents as { value: string }).value, /global variable · list/);
+    assert.match((hover(ws, c.file, posOf('[x * x', 1))?.contents as { value: string }).value, /comprehension variable · int[\s\S]*does not leak/);
+    assert.match((hover(ws, c.file, posOf('{k}', 1))?.contents as { value: string }).value, /comprehension variable · string/);
+
+    // Go-to-def: `x` inside `elem`/`cond` points to `for x` (line 3), while `iter` `xs` points to outer `alloc xs` (line 2).
+    assert.equal(definition(ws, c.file, posOf('[x * x', 1))?.range.start.line, 3);
+    assert.equal(definition(ws, c.file, posOf('if x > 0', 3))?.range.start.line, 3);
+    assert.equal(definition(ws, c.file, posOf('in xs]', 3))?.range.start.line, 2);
+    assert.equal(definition(ws, c.file, posOf('xs * 2'))?.range.start.line, 4);
+
+    // Rename comprehension var `x` only touches comprehension occurrences, never outer `alloc x := 99`.
+    const renComp = rename(ws, c.file, posOf('[x * x', 1), 'num');
+    assert.ok(typeof renComp !== 'string');
+    assert.deepEqual(renComp.changes?.[c.uri].map((e) => e.range.start.line), [3, 3, 3, 3]);
+
+    // Rename outer `x` only touches outer `alloc x` and `emit [x, ...]`, never comprehension `x`.
+    const renOuter = rename(ws, c.file, posOf('alloc x', 6), 'outer_x');
+    assert.ok(typeof renOuter !== 'string');
+    assert.deepEqual(renOuter.changes?.[c.uri].map((e) => e.range.start.line), [1, 9]);
+
+    // Comprehension variable must NOT leak into outer scope.
+    assert.deepEqual(problems(';;;omg\nalloc ys := [item * 2 for item in 0..3]\nemit item\n'), ['3 undefined-name 2']);
+
+    // Completion inside comprehension sees loop var in elem/cond, NOT in iter.
+    assert.ok(labels(';;;omg\nalloc ys := [| for item in 0..3]\n').includes('item'));
+    assert.ok(labels(';;;omg\nalloc ys := [item for item in 0..3 if |]\n').includes('item'));
+    assert.ok(!labels(';;;omg\nalloc ys := [item for item in |]\n').includes('item'));
+    assert.deepEqual(labels(';;;omg\nalloc ys := [item for item |]\n'), ['in']);
+
+    // Exact compiler error messages.
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('emit [x for x [1, 2]]\n'), "Expected 'in' but got '['");
+    assert.equal(errOf('emit [x for 1 in [1]]\n'), "Expected identifier after 'for'");
+    assert.equal(errOf('emit [x for a, 1 in [1]]\n'), "Expected identifier after ','");
+});
+
+test('wave 5: destructuring declarations, assignments, nested patterns and _ wildcard', () => {
+    const src = ';;;omg\nproc pair() {\n    return [1, 2]\n}\nalloc [a, b] := [10, "hi"]\nalloc [n1, [n2, n3]] := [1, [2, 3]]\nalloc [first, _, last] := [7, 8, 9]\nalloc [_, _] := [111, 222]\nalloc [p1, p2,] := pair()\nalloc [] := []\n[a, b] := [b, a]\n[n1, [n2, _]] := [100, [200, 999]]\nproc local_destr() {\n    alloc [u, v] := [1, 2]\n    alloc [u, v] := [v + 1, u + 2]\n    return u + v\n}\nemit [a, b, n1, n2, n3, first, last, p1, p2, local_destr()]\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, delta = 0, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx + delta);
+    };
+
+    // Hover & type inference on destructured bindings (literal elements and non-literal init).
+    assert.match((hover(ws, c.file, posOf('alloc [a, b]', 7))?.contents as { value: string }).value, /alloc a := 10/);
+    assert.match((hover(ws, c.file, posOf('n3'))?.contents as { value: string }).value, /global variable · int/);
+    assert.match((hover(ws, c.file, posOf('n2'))?.contents as { value: string }).value, /alloc n2 := 2/);
+    assert.match((hover(ws, c.file, posOf('p1'))?.contents as { value: string }).value, /alloc \[p1, p2,\] := pair\(\)/);
+
+    // Go-to-definition from destructuring assignment and uses.
+    assert.equal(definition(ws, c.file, posOf('[a, b] := [b, a]', 1))?.range.start.line, 4);
+    assert.equal(definition(ws, c.file, posOf('first, last'))?.range.start.line, 6);
+
+    // Rename updates alloc pattern, reassignment pattern, and reads.
+    const ren = rename(ws, c.file, posOf('alloc [a, b]', 7), 'alpha');
+    assert.ok(typeof ren !== 'string');
+    assert.deepEqual(ren.changes?.[c.uri].map((e) => e.range.start.line), [4, 10, 10, 17]);
+
+    // Document outline includes destructured globals and skips `_`.
+    const names = documentSymbols(c.file).map((s) => s.name);
+    for (const want of ['a', 'b', 'n1', 'n2', 'n3', 'first', 'last', 'p1', 'p2']) assert.ok(names.includes(want), want);
+    assert.ok(!names.includes('_'));
+
+    // Duplicate top-level alloc (across statements and within same pattern).
+    assert.deepEqual(problems(';;;omg\nalloc a := 1\nalloc [a, b] := [2, 3]\nemit a + b\n'), ['3 duplicate-alloc 1']);
+    assert.deepEqual(problems(';;;omg\nalloc [a, a] := [1, 2]\nemit a\n'), ['2 duplicate-alloc 1']);
+
+    // Undeclared destructuring assignment warns without offering a broken `alloc` quick fix.
+    assert.deepEqual(problems(';;;omg\n[x, y] := [1, 2]\n'), ['2 undeclared-assignment 2', '2 undeclared-assignment 2']);
+    assert.deepEqual(fixed(';;;omg\n[x, y] := [1, 2]\n'), []);
+
+    // Unused local destructured variable warns, while `_` wildcard does not.
+    assert.deepEqual(problems(';;;omg\nproc f() {\n    alloc [used, unused_v, _] := [1, 2, 3]\n    return used\n}\nemit f()\n'), ['3 unused 4']);
+
+    // Completion inside `alloc [a, |]` is silent (new names).
+    assert.deepEqual(labels(';;;omg\nalloc [a, |]\n'), []);
+
+    // Exact compiler error messages.
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('alloc [1, 2] := [1, 2]\n'), "Expected identifier or '[' in destructuring pattern");
+    assert.equal(errOf('[1, 2] := [1, 2]\n'), "Expected identifier or '[' in destructuring pattern");
+});
+
+test('wave 5: bare return and match/case statements', () => {
+    const src = ';;;omg\nproc early(x) {\n    if x < 0 {\n        return\n    }\n    if x == 0 { return }\n    return\n}\nproc describe(v) {\n    match v {\n        case 0 {\n            return "zero"\n        }\n        case 1, 2, 3, {\n            return "small"\n        }\n        else {\n            return "other"\n        }\n    }\n}\nfor i in 0..5 {\n    match i {\n        case 1 {\n            continue\n        }\n        case 4 {\n            break\n        }\n    }\n}\nmatch 1 {\n}\nemit [early(1), describe(2)]\n';
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string) => positionAt(c.file.lex.lineStarts, src.indexOf(needle));
+    // Return-type inference across bare return and match arms.
+    assert.match((hover(ws, c.file, posOf('early'))?.contents as { value: string }).value, /\*\*Returns\*\* none/);
+    assert.match((hover(ws, c.file, posOf('describe'))?.contents as { value: string }).value, /\*\*Returns\*\* string/);
+    // Keyword hover for `match` and `case`.
+    assert.match((hover(ws, c.file, posOf('match v'))?.contents as { value: string }).value, /Compares a value against `case` arms/);
+    assert.match((hover(ws, c.file, posOf('case 0'))?.contents as { value: string }).value, /An arm inside a `match` statement/);
+
+    // Folding includes `match` block and case arms.
+    const folds = foldingRanges(c.file);
+    assert.ok(folds.some((r) => r.startLine === 9 && r.endLine === 18));
+
+    // Completion: `match` at statement start; `case`/`else` directly inside `match { ... }`; normal stmts inside `case`.
+    assert.ok(labels(';;;omg\n|\n').includes('match'));
+    assert.deepEqual(labels(';;;omg\nmatch x {\n    |\n}\n'), ['case', 'else']);
+    assert.deepEqual(labels(';;;omg\nmatch x {\n    case 1 {\n        emit 1\n    }\n    |\n}\n'), ['case', 'else']);
+    assert.ok(labels(';;;omg\nmatch x {\n    case 1 {\n        |\n    }\n}\n').includes('emit'));
+
+    // Diagnostics: bare return outside proc, unreachable after bare return, undefined names inside match.
+    assert.deepEqual(problems(';;;omg\nreturn\n'), ['2 return-outside-proc 1']);
+    assert.deepEqual(problems(';;;omg\nproc f() {\n    return\n    emit 1\n}\nemit f()\n'), ['4 unreachable 4']);
+    assert.deepEqual(problems(';;;omg\nmatch nope_s {\n    case nope_p {\n        emit nope_b\n    }\n}\n'), ['2 undefined-name 2', '3 undefined-name 2', '4 undefined-name 2']);
+
+    // Exact compiler error messages.
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('match 1 case 1 {}\n'), "Expected '{' but got 'case'");
+    assert.equal(errOf('match 1 { emit 1 }\n'), "Expected 'case', 'else', or '}' in match statement");
+    assert.equal(errOf('match 1 { else {} case 1 {} }\n'), "Expected '}' but got 'case'");
+    assert.equal(errOf('match 1 { else {} else {} }\n'), "Expected '}' but got 'else'");
+});
+
+test('wave 5: std/ import resolution and new OS builtins (env_get, file_remove, file_rename)', () => {
+    const stdRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omg-lsp-std-'));
+    try {
+        fs.mkdirSync(path.join(stdRoot, 'std'), { recursive: true });
+        fs.mkdirSync(path.join(stdRoot, 'bin', 'std'), { recursive: true });
+        fs.mkdirSync(path.join(stdRoot, 'app', 'sub'), { recursive: true });
+        const jsonPath = path.join(stdRoot, 'std', 'json.omg');
+        const binModPath = path.join(stdRoot, 'bin', 'std', 'extra.omg');
+        fs.writeFileSync(jsonPath, ';;;omg\n# Parse JSON text.\nproc parse(text) {\n    return text\n}\nalloc VERSION := 1\n');
+        fs.writeFileSync(binModPath, ';;;omg\nproc ping() {\n    return "pong"\n}\n');
+
+        const stdWs = new Workspace();
+        stdWs.setRoots([stdRoot]);
+        const appPath = path.join(stdRoot, 'app', 'sub', 'main.omg');
+        const appUri = pathToUri(appPath);
+        const appSrc = ';;;omg\nimport "std/json" as json\nimport "std/extra" as extra\nemit json.parse("{}")\nemit json.VERSION\nemit extra.ping()\nalloc v := env_get("HOME")\nfile_rename("a", "b")\nfile_remove("b")\nemit v\n';
+        stdWs.open(appUri, appSrc);
+        const app = stdWs.get(appUri) as FileAnalysis;
+        assert.deepEqual(diagnose(stdWs, app, DEFAULT_DIAGNOSTICS), []);
+
+        const posOf = (needle: string, delta = 0) => positionAt(app.lex.lineStarts, appSrc.indexOf(needle) + delta);
+        // Hover on std/ module, member, and 3 new OS builtins.
+        assert.match((hover(stdWs, app, posOf('json.parse'))?.contents as { value: string }).value, /module · json\.omg/);
+        assert.match((hover(stdWs, app, posOf('json.parse', 5))?.contents as { value: string }).value, /Parse JSON text\./);
+        assert.match((hover(stdWs, app, posOf('env_get'))?.contents as { value: string }).value, /env_get\(name\)/);
+        assert.match((hover(stdWs, app, posOf('file_rename'))?.contents as { value: string }).value, /file_rename\(old_path, new_path\)/);
+        assert.match((hover(stdWs, app, posOf('file_remove'))?.contents as { value: string }).value, /file_remove\(path\)/);
+
+        // Go-to-definition and document links resolve into std/ and bin/std/.
+        assert.equal(definition(stdWs, app, posOf('"std/json"', 2))?.uri, pathToUri(jsonPath));
+        assert.equal(definition(stdWs, app, posOf('json.parse', 5))?.uri, pathToUri(jsonPath));
+        assert.equal(definition(stdWs, app, posOf('extra.ping', 6))?.uri, pathToUri(binModPath));
+        assert.deepEqual(documentLinks(stdWs, app).map((l) => l.target), [pathToUri(jsonPath), pathToUri(binModPath)]);
+
+        // Completion for std/ module members and std/ import paths.
+        const compUri = pathToUri(path.join(stdRoot, 'app', 'sub', 'comp.omg'));
+        const compLabels = (text: string) => {
+            const idx = text.indexOf('|');
+            stdWs.open(compUri, text.slice(0, idx) + text.slice(idx + 1));
+            const f = stdWs.get(compUri) as FileAnalysis;
+            return completion(stdWs, f, positionAt(f.lex.lineStarts, idx)).map((i) => i.label);
+        };
+        assert.deepEqual(compLabels(';;;omg\nimport "std/json" as json\nemit json.|\n').sort(), ['VERSION', 'parse']);
+        assert.deepEqual(compLabels(';;;omg\nimport "std/|"\n').sort(), ['extra', 'json']);
+
+        // Missing std/ module and wrong arity on new builtins produce diagnostics.
+        const badUri = pathToUri(path.join(stdRoot, 'app', 'sub', 'bad.omg'));
+        stdWs.open(badUri, ';;;omg\nimport "std/nonexistent" as nope\nemit nope.x\nemit env_get()\nfile_remove("a", "b")\nfile_rename("a")\n');
+        const badCodes = diagnose(stdWs, stdWs.get(badUri) as FileAnalysis, DEFAULT_DIAGNOSTICS).map((d) => (d.range.start.line + 1) + ' ' + d.code).sort();
+        assert.deepEqual(badCodes, ['2 import-not-found', '4 builtin-arity', '5 builtin-arity', '6 builtin-arity']);
+    } finally {
+        fs.rmSync(stdRoot, { recursive: true, force: true });
+    }
+});

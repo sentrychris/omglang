@@ -152,6 +152,7 @@ export class Inference {
                         return { k: 'type', type: 'string' };
                     }
                     if (it && it.k === 'type' && it.type === 'string') return { k: 'type', type: 'string' };
+                    if (sym.iter.type === 'range') return { k: 'type', type: 'int' };
                     if (sym.iter.type === 'list' && sym.iter.elems.length > 0) {
                         const kinds = sym.iter.elems.map((e) => this.valueOf(sym.file, e, depth + 1));
                         const first = kinds[0];
@@ -202,7 +203,15 @@ export class Inference {
                 return info ? { k: 'proc', sym: info.sym } : undefined;
             }
             case 'list':
+            case 'list_comp':
+            case 'range':
                 return { k: 'type', type: 'list' };
+            case 'ternary': {
+                const a = this.valueOf(file, e.then, depth + 1);
+                const b = this.valueOf(file, e.otherwise, depth + 1);
+                if (a && b && a.k !== 'dict' && sameShape(a, b)) return a;
+                return undefined;
+            }
             case 'dict':
                 return dictValue(file, e, false);
             case 'id': {
@@ -282,6 +291,7 @@ export class Inference {
         switch (op) {
             case 'and': case 'or':
             case 'eq': case 'ne': case 'lt': case 'le': case 'gt': case 'ge':
+            case 'in': case 'not_in':
                 return { k: 'type', type: 'bool' };
             case 'div':
                 return { k: 'type', type: 'float' };
@@ -362,6 +372,10 @@ function collectReturns(stmts: Stmt[], out: Expr[]): void {
                     collectReturns(e.then.stmts, out);
                     e = e.otherwise;
                 }
+                break;
+            case 'match':
+                for (const arm of s.arms) collectReturns(arm.body.stmts, out);
+                if (s.otherwise) collectReturns(s.otherwise.stmts, out);
                 break;
             case 'loop':
             case 'for':

@@ -753,3 +753,200 @@ ready
         interrupted_check "through C" "$TMPDIR_TEST/interrupted-viac"
     fi
 fi
+
+section "Builtins: env_get / file_remove / file_rename"
+
+cat > "$TMPDIR_TEST/env_get_test.omg" <<'EOF'
+;;;omg
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+emit env_get("OMG_TEST_ENV_VAR")
+emit env_get("OMG_TEST_ENV_EMPTY") == ""
+emit env_get("OMG_TEST_ENV_EMPTY") == none
+emit env_get("OMG_TEST_ENV_UNSET") == none
+emit env_get("") == none
+emit env_get("OMG_TEST_ENV_VAR=foo") == none
+emit env_get("OMG_TEST_ENV_VAR\0ignored") == none
+emit call_builtin("env_get", ["OMG_TEST_ENV_VAR"])
+emit call_builtin("env_get", ["OMG_TEST_ENV_UNSET"]) == none
+try {
+    env_get(123)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+EOF
+export OMG_TEST_ENV_VAR="hello world"
+export OMG_TEST_ENV_EMPTY=""
+unset OMG_TEST_ENV_UNSET
+assert_every_path "env_get reads set/empty/unset/invalid env vars and checks type" \
+    "$TMPDIR_TEST/env_get_test.omg" \
+    "hello world
+true
+false
+true
+true
+true
+true
+hello world
+true
+TypeError" yes
+unset OMG_TEST_ENV_VAR OMG_TEST_ENV_EMPTY
+
+cat > "$TMPDIR_TEST/file_remove_test.omg" <<'EOF'
+;;;omg
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+alloc p := args[1]
+alloc dir := args[2]
+alloc h := file_open(p, "w")
+file_write(h, "temp")
+file_close(h)
+emit file_exists(p)
+alloc r := file_remove(p)
+emit r == none
+emit file_exists(p)
+# Removing a missing file raises ValueError.
+try {
+    file_remove(p)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+# Removing a directory raises ValueError.
+make_dir(dir)
+try {
+    file_remove(dir)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+# Embedded NUL and empty path raise ValueError.
+try {
+    file_remove("")
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+try {
+    file_remove(p + "\0x")
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+# Non-string raises TypeError.
+try {
+    file_remove(42)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+# call_builtin path works too.
+alloc h2 := file_open(p, "w")
+file_write(h2, "via-cb")
+file_close(h2)
+emit call_builtin("file_remove", [p]) == none
+emit file_exists(p)
+EOF
+assert_every_path "file_remove deletes files and rejects missing/dir/bad inputs" \
+    "$TMPDIR_TEST/file_remove_test.omg" \
+    "true
+true
+false
+ValueError
+ValueError
+ValueError
+ValueError
+TypeError
+true
+false" yes "$TMPDIR_TEST/rm_target.txt" "$TMPDIR_TEST/rm_subdir"
+
+cat > "$TMPDIR_TEST/file_rename_test.omg" <<'EOF'
+;;;omg
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+alloc a := args[1]
+alloc b := args[2]
+alloc c := args[3]
+# Move a -> b.
+alloc h := file_open(a, "w")
+file_write(h, "first")
+file_close(h)
+alloc r1 := file_rename(a, b)
+emit r1 == none
+emit file_exists(a)
+emit file_exists(b)
+emit read_file(b)
+# Overwrite an existing destination c cleanly (b -> c).
+alloc hc := file_open(c, "w")
+file_write(hc, "old-dest")
+file_close(hc)
+alloc r2 := file_rename(b, c)
+emit r2 == none
+emit file_exists(b)
+emit file_exists(c)
+emit read_file(c)
+# Cleanup via call_builtin file_rename + file_remove.
+emit call_builtin("file_rename", [c, a]) == none
+emit read_file(a)
+file_remove(a)
+# Missing source raises ValueError.
+try {
+    file_rename(a, b)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+# Embedded NUL and empty path raise ValueError.
+try {
+    file_rename("", b)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+try {
+    file_rename(a + "\0x", b)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+# Non-string raises TypeError.
+try {
+    file_rename(1, b)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+try {
+    file_rename(a, 2)
+    emit "no-error"
+} except err {
+    emit err_kind(err)
+}
+EOF
+assert_every_path "file_rename moves/overwrites files and rejects bad inputs" \
+    "$TMPDIR_TEST/file_rename_test.omg" \
+    "true
+false
+true
+first
+true
+false
+true
+first
+true
+first
+ValueError
+ValueError
+ValueError
+TypeError
+TypeError" yes "$TMPDIR_TEST/mv_a.txt" "$TMPDIR_TEST/mv_b.txt" "$TMPDIR_TEST/mv_c.txt"

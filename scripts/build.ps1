@@ -105,6 +105,11 @@ try {
     if (Test-Path "$BinDir/x64") { Remove-Item -Recurse -Force "$BinDir/x64" }
     New-Item -ItemType Directory -Force -Path "$BinDir/x64" | Out-Null
     Copy-Item -Force "$SrcDir/runtime/x64/*.omg" "$BinDir/x64/"
+    if (Test-Path 'std') {
+        if (Test-Path "$BinDir/std") { Remove-Item -Recurse -Force "$BinDir/std" }
+        New-Item -ItemType Directory -Force -Path "$BinDir/std" | Out-Null
+        Copy-Item -Force 'std/*.omg' "$BinDir/std/"
+    }
 
     $OmgArgs = @()
     if ($Omg.Count -gt 1) { $OmgArgs = $Omg[1..($Omg.Count - 1)] }

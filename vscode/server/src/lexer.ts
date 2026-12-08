@@ -10,11 +10,13 @@ export type TokKind =
     | 'TRUE' | 'FALSE' | 'NONE' | 'IF' | 'ELIF' | 'ELSE' | 'LOOP' | 'BREAK'
     | 'FOR' | 'IN' | 'CONTINUE' | 'NOT' | 'EMIT' | 'IMPORT' | 'AS'
     | 'FACTS' | 'FUNC' | 'RETURN' | 'AND' | 'OR' | 'ALLOC' | 'TRY' | 'EXCEPT'
+    | 'MATCH' | 'CASE'
     | 'ASSIGN'
     | 'PLUS_ASSIGN' | 'MINUS_ASSIGN' | 'STAR_ASSIGN' | 'SLASH_ASSIGN' | 'DSLASH_ASSIGN'
     | 'PERCENT_ASSIGN' | 'AMP_ASSIGN' | 'PIPE_ASSIGN' | 'CARET_ASSIGN' | 'SHL_ASSIGN' | 'SHR_ASSIGN'
     | 'LBRACE' | 'RBRACE' | 'LPAREN' | 'RPAREN' | 'LBRACK' | 'RBRACK'
-    | 'COMMA' | 'DOT' | 'COLON' | 'PLUS' | 'MINUS' | 'STAR' | 'PERCENT'
+    | 'COMMA' | 'DOT' | 'DOTDOT' | 'DOTDOTEQ' | 'COLON' | 'QUESTION'
+    | 'PLUS' | 'MINUS' | 'STAR' | 'PERCENT'
     | 'SLASH' | 'DSLASH' | 'SHL' | 'SHR' | 'AMP' | 'PIPE' | 'CARET' | 'TILDE'
     | 'GE' | 'LE' | 'EQ' | 'NE' | 'GT' | 'LT' | 'NL' | 'EOF';
 
@@ -73,7 +75,7 @@ const KEYWORD_KINDS: Record<string, TokKind> = {
     for: 'FOR', in: 'IN', continue: 'CONTINUE', not: 'NOT', emit: 'EMIT',
     import: 'IMPORT', as: 'AS', facts: 'FACTS', proc: 'FUNC',
     return: 'RETURN', and: 'AND', or: 'OR', alloc: 'ALLOC', try: 'TRY',
-    except: 'EXCEPT', true: 'TRUE', false: 'FALSE', none: 'NONE'
+    except: 'EXCEPT', match: 'MATCH', case: 'CASE', true: 'TRUE', false: 'FALSE', none: 'NONE'
 };
 
 /** Every reserved word, in the order the compiler lists them. */
@@ -85,18 +87,18 @@ export function isKeyword(word: string): boolean {
 
 const SINGLE: Record<string, TokKind> = {
     '{': 'LBRACE', '}': 'RBRACE', '(': 'LPAREN', ')': 'RPAREN',
-    '[': 'LBRACK', ']': 'RBRACK', ',': 'COMMA', '.': 'DOT', ':': 'COLON',
+    '[': 'LBRACK', ']': 'RBRACK', ',': 'COMMA', '.': 'DOT', ':': 'COLON', '?': 'QUESTION',
     '+': 'PLUS', '-': 'MINUS', '*': 'STAR', '/': 'SLASH', '%': 'PERCENT',
     '&': 'AMP', '|': 'PIPE', '^': 'CARET', '~': 'TILDE', '<': 'LT', '>': 'GT'
 };
 
 const TRIPLE: Record<string, TokKind> = {
-    '//=': 'DSLASH_ASSIGN', '<<=': 'SHL_ASSIGN', '>>=': 'SHR_ASSIGN'
+    '//=': 'DSLASH_ASSIGN', '<<=': 'SHL_ASSIGN', '>>=': 'SHR_ASSIGN', '..=': 'DOTDOTEQ'
 };
 
 const DOUBLE: Record<string, TokKind> = {
     ':=': 'ASSIGN', '==': 'EQ', '!=': 'NE', '<=': 'LE', '>=': 'GE',
-    '<<': 'SHL', '>>': 'SHR', '//': 'DSLASH',
+    '<<': 'SHL', '>>': 'SHR', '//': 'DSLASH', '..': 'DOTDOT',
     '+=': 'PLUS_ASSIGN', '-=': 'MINUS_ASSIGN', '*=': 'STAR_ASSIGN',
     '/=': 'SLASH_ASSIGN', '%=': 'PERCENT_ASSIGN', '&=': 'AMP_ASSIGN',
     '|=': 'PIPE_ASSIGN', '^=': 'CARET_ASSIGN'
@@ -161,8 +163,6 @@ function unexpectedCharHint(src: string, i: number): string | undefined {
             return 'Statements are not ended with `;`. Just start the next one.';
         case '=':
             return 'Use `:=` to assign and `==` to compare.';
-        case '?':
-            return 'OMG has no `?:`. Use `if` / `else`.';
         case '@':
         case '$':
         case '`':

@@ -760,6 +760,43 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         platform: 'On Windows it only checks that the file exists.',
         example: 'alloc h := file_open("run.sh", "w")\nfile_write(h, "echo hi\\n")\nfile_close(h)\n# rwxr-xr-x, which other languages write as 0755\nemit chmod("run.sh", 0b111101101)     # → true'
     }),
+    b({
+        name: 'file_remove',
+        category: 'Files',
+        signatures: ['file_remove(path)'],
+        params: [{ name: 'path', doc: 'A file path to delete.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Deletes a file at the given path.',
+        details: 'Removes a regular file. Check `file_exists` first if the file may be absent, or catch `ValueError` with `try`.',
+        returns: 'Nothing (`none`).',
+        returnType: 'none',
+        raises: [
+            'TypeError: `path` is not a string.',
+            'ValueError: the file does not exist or cannot be removed.'
+        ],
+        example: 'alloc h := file_open("tmp.txt", "w")\nfile_close(h)\nfile_remove("tmp.txt")\nemit file_exists("tmp.txt")   # → false',
+        see: ['file_rename', 'file_exists', 'file_open']
+    }),
+    b({
+        name: 'file_rename',
+        category: 'Files',
+        signatures: ['file_rename(old_path, new_path)'],
+        params: [
+            { name: 'old_path', doc: 'Path of the existing file to rename or move.' },
+            { name: 'new_path', doc: 'Destination path. An existing file there is replaced.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Renames or moves a file, replacing an existing file at the destination.',
+        details: 'If `new_path` already exists as a file, it is replaced. Catch `ValueError` with `try` if the source is missing or the move fails.',
+        returns: 'Nothing (`none`).',
+        returnType: 'none',
+        raises: [
+            'TypeError: `old_path` or `new_path` is not a string.',
+            'ValueError: the file cannot be renamed or moved.'
+        ],
+        example: 'alloc h := file_open("old.txt", "w")\nfile_write(h, "hi")\nfile_close(h)\nfile_rename("old.txt", "new.txt")\nemit read_file("new.txt")     # → hi',
+        see: ['file_remove', 'file_exists', 'file_open']
+    }),
 
     // --- Console ------------------------------------------------------------
     b({
@@ -920,6 +957,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returns: 'A string, or `false` where there is no executable (in the browser).',
         returnType: 'any',
         example: 'alloc exe := executable_path()\nif exe == false {\n    emit "no executable here"\n} else {\n    emit "running " + exe\n}'
+    }),
+    b({
+        name: 'env_get',
+        category: 'Time and process',
+        signatures: ['env_get(name)'],
+        params: [{ name: 'name', doc: 'The environment variable name.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Looks up an environment variable by name.',
+        details: 'Returns the variable\'s value as a string, or `none` when no variable with that name is set in the process environment.',
+        returns: 'A string, or `none` if the variable is not set.',
+        returnType: 'any',
+        raises: ['TypeError: `name` is not a string.'],
+        example: 'alloc home := env_get("HOME")\nif home != none {\n    emit home\n}',
+        runnable: false,
+        see: ['executable_path', 'subprocess']
     }),
     b({
         name: 'subprocess',

@@ -9,7 +9,8 @@
 // warning.
 
 import {
-    AnonFuncExpr, CallExpr, DictExpr, Expr, FuncStmt, IdExpr, Name, Span, Stmt, isBlock
+    AnonFuncExpr, CallExpr, DestrPattern, DictExpr, Expr, FuncStmt, IdExpr, ListCompExpr, Name,
+    Span, Stmt, isBlock
 } from './ast';
 import { builtin, isBuiltin, isInternalRaiser, raiser, rawOp, reservedGlobal } from './builtins';
 import { FOREIGN_WORDS } from './language';
@@ -45,7 +46,7 @@ export interface Sym {
     file: FileAnalysis;
     /** The proc this is local to. */
     owner?: Sym;
-    node?: Stmt | AnonFuncExpr;
+    node?: Stmt | AnonFuncExpr | ListCompExpr;
     params?: Name[];
     init?: Expr;
     /** For a loop variable: what it walks. */
@@ -100,6 +101,22 @@ export interface ProcInfo {
     locals: Map<string, Sym>;
 }
 
+export interface CompInfo {
+    node: ListCompExpr;
+    vars: Map<string, Sym>;
+}
+
+export function collectPatternNames(pat: DestrPattern, out: Name[] = []): Name[] {
+    for (const item of pat.items) {
+        if (item.type === 'id') {
+            if (item.name.name !== '_') out.push(item.name);
+        } else {
+            collectPatternNames(item, out);
+        }
+    }
+    return out;
+}
+
 export interface CallSite {
     call: CallExpr;
     /** The arity has been checked the way the compiler checks it. */
@@ -120,6 +137,7 @@ export class FileAnalysis {
     readonly occurrences: Occurrence[] = [];
     readonly idTargets = new Map<IdExpr, Target>();
     readonly procs: ProcInfo[] = [];
+    readonly comps: CompInfo[] = [];
     readonly calls: CallSite[] = [];
     readonly imports: Sym[] = [];
     /** Uses the reserved low-level names: a file of the x86-64 runtime. */
@@ -157,6 +175,10 @@ export class FileAnalysis {
         this.procByNode.set(info.node, info);
     }
 
+    registerComp(info: CompInfo): void {
+        this.comps.push(info);
+    }
+
     procInfo(node: FuncStmt | AnonFuncExpr): ProcInfo | undefined {
         return this.procByNode.get(node);
     }
@@ -170,6 +192,21 @@ export class FileAnalysis {
             }
         }
         return best;
+    }
+
+    /** Enclosing list comprehensions whose scoped variables are active at `offset`. */
+    private lexicalScopesAt(offset: number): Map<string, Sym>[] {
+        const scopes: { start: number; map: Map<string, Sym> }[] = [];
+        for (let p = this.procAt(offset); p; p = p.parent) {
+            scopes.push({ start: p.node.start, map: p.locals });
+        }
+        for (const c of this.comps) {
+            if (offset >= c.node.start && offset <= c.node.end && !(offset >= c.node.iter.start && offset <= c.node.iter.end)) {
+                scopes.push({ start: c.node.start, map: c.vars });
+            }
+        }
+        scopes.sort((a, b) => b.start - a.start);
+        return scopes.map((s) => s.map);
     }
 
     occurrenceAt(offset: number): Occurrence | undefined {
@@ -253,11 +290,11 @@ export class FileAnalysis {
 
     /**
      * What `name` means at `offset`, for code that did not parse (someone
-     * is typing): locals of the procs around it, then the file's names.
+     * is typing): locals of the procs and comprehensions around it, then the file's names.
      */
     lookup(name: string, offset: number): Target {
-        for (let p = this.procAt(offset); p; p = p.parent) {
-            const s = p.locals.get(name);
+        for (const map of this.lexicalScopesAt(offset)) {
+            const s = map.get(name);
             if (s) return { t: 'sym', sym: s };
         }
         const g = this.globals.get(name);
@@ -269,8 +306,8 @@ export class FileAnalysis {
     visibleSymbols(offset: number): Sym[] {
         const seen = new Set<string>();
         const out: Sym[] = [];
-        for (let p = this.procAt(offset); p; p = p.parent) {
-            for (const s of p.locals.values()) {
+        for (const map of this.lexicalScopesAt(offset)) {
+            for (const s of map.values()) {
                 if (!seen.has(s.name)) { seen.add(s.name); out.push(s); }
             }
         }
@@ -301,6 +338,8 @@ interface Scope {
 class Walker {
     private readonly f: FileAnalysis;
     private readonly scopes: Scope[] = [];
+    /** Enclosing list comprehensions, innermost last, with the proc-scope depth of each. */
+    private readonly compScopes: { vars: Map<string, Sym>; depth: number }[] = [];
     /** Enclosing nested procs, innermost last, with the scope depth of each. */
     private readonly nested: { name: string; sym: Sym; depth: number }[] = [];
     /** First top-level `proc` statement of each name: the compiler's arity table. */
@@ -358,6 +397,12 @@ class Walker {
                 case 'decl':
                     this.declareIn(scope, owner, s.name, 'var', s, direct).init ??= s.init;
                     break;
+                case 'destr_decl':
+                    for (const nm of collectPatternNames(s.pattern)) {
+                        this.declareIn(scope, owner, nm, 'var', s, direct);
+                    }
+                    this.bindPatternInits(s.pattern, s.init, scope);
+                    break;
                 case 'func': {
                     const sym = this.declareIn(scope, owner, s.name, 'proc', s, direct);
                     if (sym.node === s) sym.params = s.params;
@@ -381,6 +426,10 @@ class Walker {
                         this.predeclare(e.then.stmts, scope, owner, false);
                         e = e.otherwise;
                     }
+                    break;
+                case 'match':
+                    for (const arm of s.arms) this.predeclare(arm.body.stmts, scope, owner, false);
+                    if (s.otherwise) this.predeclare(s.otherwise.stmts, scope, owner, false);
                     break;
                 case 'loop':
                     this.predeclare(s.body.stmts, scope, owner, false);
@@ -430,6 +479,22 @@ class Walker {
         f.symbols.push(sym);
         if (sym.exported) f.exports.set(sym.name, sym);
         return sym;
+    }
+
+    private bindPatternInits(pat: DestrPattern, init: Expr | undefined, scope: Scope): void {
+        if (!init || init.type !== 'list' || init.elems.length !== pat.items.length) return;
+        for (let i = 0; i < pat.items.length; i++) {
+            const item = pat.items[i];
+            const elem = init.elems[i];
+            if (item.type === 'id') {
+                if (item.name.name !== '_') {
+                    const sym = scope.all.get(item.name.name);
+                    if (sym && sym.init === undefined) sym.init = elem;
+                }
+            } else {
+                this.bindPatternInits(item, elem, scope);
+            }
+        }
     }
 
     private newParam(owner: ProcInfo, p: Name, node: FuncStmt | AnonFuncExpr): Sym {
@@ -511,6 +576,26 @@ class Walker {
                 this.declare(s.name);
                 break;
             }
+            case 'destr_decl': {
+                const pnames = collectPatternNames(s.pattern);
+                if (!this.inProc) {
+                    for (const nm of pnames) {
+                        if (this.topAllocated.has(nm.name)) {
+                            const first = this.scope.all.get(nm.name);
+                            f.diagnostics.push({
+                                severity: 'error', code: 'duplicate-alloc',
+                                message: "SyntaxError: '" + nm.name + "' is already declared at the top level. Drop the `alloc` to assign to it.",
+                                start: nm.start, end: nm.end,
+                                related: first ? [{ span: first, message: 'First declared here.' }] : undefined
+                            });
+                        }
+                        this.topAllocated.add(nm.name);
+                    }
+                }
+                this.expr(s.init);
+                for (const nm of pnames) this.declare(nm);
+                break;
+            }
             case 'assign': {
                 this.expr(s.value);
                 const target = this.resolve(s.name, false);
@@ -521,6 +606,17 @@ class Walker {
                 }
                 if (target.t !== 'sym') {
                     this.undeclaredStore(s.name, target, Boolean(s.augOp));
+                }
+                break;
+            }
+            case 'destr_assign': {
+                this.expr(s.value);
+                for (const nm of collectPatternNames(s.pattern)) {
+                    const target = this.resolve(nm, false);
+                    this.note(nm, target, { write: true });
+                    if (target.t !== 'sym') {
+                        this.undeclaredStore(nm, target, true);
+                    }
                 }
                 break;
             }
@@ -557,6 +653,15 @@ class Walker {
                     if (isBlock(s.otherwise)) this.block(s.otherwise.stmts);
                     else this.stmt(s.otherwise);
                 }
+                break;
+            }
+            case 'match': {
+                this.expr(s.subject);
+                for (const arm of s.arms) {
+                    for (const p of arm.patterns) this.expr(p);
+                    this.block(arm.body.stmts);
+                }
+                if (s.otherwise) this.block(s.otherwise.stmts);
                 break;
             }
             case 'loop':
@@ -726,12 +831,28 @@ class Walker {
 
     // ---- Names ----------------------------------------------------------
 
+    /** `cc_lookup_comp_var`: innermost enclosing comprehension variable, unless shadowed by an inner proc. */
+    private lookupCompVar(name: string): Sym | undefined {
+        for (let i = this.compScopes.length - 1; i >= 0; i--) {
+            const c = this.compScopes[i];
+            const sym = c.vars.get(name);
+            if (!sym) continue;
+            for (let d = c.depth + 1; d < this.scopes.length; d++) {
+                if (this.scopes[d].declared.has(name)) return undefined;
+            }
+            return sym;
+        }
+        return undefined;
+    }
+
     /**
      * What a name means where the walk stands: the compiler's
      * `cc_resolve_load`, plus the cases it leaves to run time.
      */
     private resolve(name: Name, isCall: boolean): Target {
         const n = name.name;
+        const comp = this.lookupCompVar(n);
+        if (comp) return { t: 'sym', sym: comp };
         const scopes = this.scopes;
         for (let i = scopes.length - 1; i >= 1; i--) {
             const s = scopes[i].declared.get(n);
@@ -856,6 +977,45 @@ class Walker {
             }
             case 'list':
                 for (const x of e.elems) this.expr(x);
+                break;
+            case 'list_comp': {
+                this.expr(e.iter);
+                const vars = new Map<string, Sym>();
+                const makeVar = (nm: Name, idx?: 0 | 1): Sym => {
+                    const sym: Sym = {
+                        name: nm.name, kind: 'loopvar', global: false,
+                        start: nm.start, end: nm.end,
+                        declStart: e.start, declEnd: e.end,
+                        file: f, owner: this.scope.info?.sym, node: e,
+                        iter: e.iter, loopVarIndex: idx,
+                        refs: [{ start: nm.start, end: nm.end, write: true, decl: true }],
+                        reads: 0, writes: 0, exported: false
+                    };
+                    f.symbols.push(sym);
+                    f.occurrences.push({
+                        start: nm.start, end: nm.end,
+                        target: { t: 'sym', sym }, call: false, decl: true, write: true
+                    });
+                    vars.set(nm.name, sym);
+                    return sym;
+                };
+                makeVar(e.name, e.name2 ? 0 : undefined);
+                if (e.name2) makeVar(e.name2, 1);
+                f.registerComp({ node: e, vars });
+                this.compScopes.push({ vars, depth: this.scopes.length - 1 });
+                if (e.cond) this.expr(e.cond);
+                this.expr(e.elem);
+                this.compScopes.pop();
+                break;
+            }
+            case 'range':
+                this.expr(e.from);
+                this.expr(e.to);
+                break;
+            case 'ternary':
+                this.expr(e.cond);
+                this.expr(e.then);
+                this.expr(e.otherwise);
                 break;
             case 'dict':
                 for (const p of e.pairs) {
@@ -1007,6 +1167,7 @@ class Walker {
 
     /** `cc_is_value_binding`: declared so far, in any scope including the file's. */
     private isValueBinding(name: string): boolean {
+        if (this.lookupCompVar(name) !== undefined) return true;
         for (const s of this.scopes) {
             if (s.declared.has(name)) return true;
         }
@@ -1178,7 +1339,7 @@ export function docComment(f: FileAnalysis, node: Stmt): string | undefined {
     }
 
     // `alloc limit := 10   # the most we will try`
-    if (node.type === 'decl') {
+    if (node.type === 'decl' || node.type === 'destr_decl') {
         const line = lineOf(node.start);
         if (lineOf(node.end) === line) {
             for (let i = idx + 1; i < comments.length; i++) {

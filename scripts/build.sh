@@ -153,6 +153,11 @@ cp "$SRC_DIR/runtime/omg_rt.js" "$BIN_DIR/omg_rt.js"
 rm -rf "$BIN_DIR/x64"
 mkdir -p "$BIN_DIR/x64"
 cp "$SRC_DIR"/runtime/x64/*.omg "$BIN_DIR/x64/"
+if [ -d "std" ]; then
+    rm -rf "$BIN_DIR/std"
+    mkdir -p "$BIN_DIR/std"
+    cp std/*.omg "$BIN_DIR/std/"
+fi
 
 if [ "$TARGET" = c ]; then
     echo "[3/3] Building omg$EXE with $CC"

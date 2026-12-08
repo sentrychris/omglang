@@ -88,11 +88,11 @@ typedef enum {
     OMG_INT,
     OMG_STR,
     OMG_BOOL,
+    OMG_FLOAT,
     OMG_NONE,
     OMG_CLOSURE,
     OMG_LIST,
     OMG_DICT,
-    OMG_FLOAT,
     /* A byte list: a list that holds only whole numbers from 0 to 255,
      * one byte each. Reads like a list everywhere. */
     OMG_BYTES,
@@ -276,10 +276,14 @@ static inline Value omg_float(double f) {
  * carries the IEEE-754 bit pattern in the bytecode rather than a
  * literal numeric form. memcpy is the portable, strict-aliasing-safe
  * way to do this; cc -O2 inlines it to a register move. */
-static inline Value omg_float_from_bits(int64_t bits) {
+static inline double omg_f64_from_bits(int64_t bits) {
     double f;
     memcpy(&f, &bits, sizeof(double));
-    return omg_float(f);
+    return f;
+}
+
+static inline Value omg_float_from_bits(int64_t bits) {
+    return omg_float(omg_f64_from_bits(bits));
 }
 
 static inline Value omg_none(void) {
@@ -685,8 +689,8 @@ OMG_NORETURN static void omg_panic_shift_ln(int ln, int64_t b) {
  */
 
 /* Slow refcount paths live after OmgList/OmgDict/OmgBytes/OmgClosure are
- * defined. Because omg_tag puts INT=0, STR=1, BOOL=2, NONE=3 first, every
- * non-heap primitive skips the call with one predicted branch. */
+ * defined. Because omg_tag puts INT=0, STR=1, BOOL=2, FLOAT=3, NONE=4 first,
+ * every non-heap primitive skips the call with one predicted branch. */
 OMG_NOINLINE static void omg_inc_slow(Value v);
 OMG_NOINLINE static void omg_dec_slow(Value v);
 
@@ -873,7 +877,7 @@ static inline int64_t omg_as_int(Value v) {
 /* Coerce `v` to double. Same shape as omg_as_int but produces a
  * double; numeric strings (with optional decimal/exponent) parse via
  * strtod. Used by `+ - * / %` and the math builtins. */
-static inline double omg_as_double(Value v) {
+OMG_NOINLINE static double omg_as_double_slow(Value v) {
     switch (v.tag) {
         case OMG_INT: return (double)v.v.i;
         case OMG_FLOAT: return v.v.f;
@@ -909,6 +913,12 @@ static inline double omg_as_double(Value v) {
             omg_panic("TypeError", "cannot convert value to float");
     }
     return 0.0; /* unreachable */
+}
+
+static inline double omg_as_double(Value v) {
+    if (__builtin_expect(v.tag == OMG_FLOAT, 1)) return v.v.f;
+    if (v.tag == OMG_INT) return (double)v.v.i;
+    return omg_as_double_slow(v);
 }
 
 /* === Unboxed int64_t arithmetic & shift helpers ===========================
@@ -988,6 +998,95 @@ static inline int64_t omg_shl_i64(int64_t a, int64_t b, int ln) {
 static inline int64_t omg_shr_i64(int64_t a, int64_t b, int ln) {
     if (__builtin_expect((uint64_t)b >= 64u, 0)) omg_panic_shift_ln(ln, b);
     return a >> (unsigned)b;
+}
+
+/* === Unboxed double arithmetic & conversion helpers =======================
+ * Used by native-c.omg when operands are statically proven to be floats/ints.
+ * Every domain, division-by-zero, and i64-range check preserves exact OMG
+ * error kinds and line numbers without touching omg_current_line on the hot
+ * path. */
+static inline double omg_div_f64(double a, double b, int ln) {
+    if (__builtin_expect(b == 0.0, 0)) {
+        omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
+    }
+    return a / b;
+}
+
+static inline double omg_fdiv_f64(double a, double b, int ln) {
+    if (__builtin_expect(b == 0.0, 0)) {
+        omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
+    }
+    return floor(a / b);
+}
+
+static inline double omg_mod_f64(double a, double b, int ln) {
+    if (__builtin_expect(b == 0.0, 0)) {
+        omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
+    }
+    return a - floor(a / b) * b;
+}
+
+static inline double omg_sqrt_f64(double x, int ln) {
+    if (__builtin_expect(x < 0.0, 0)) {
+        omg_panic_ln(ln, "ValueError", "sqrt() of a negative number");
+    }
+    return sqrt(x);
+}
+
+static inline double omg_log_f64(double x, int ln) {
+    if (__builtin_expect(x <= 0.0, 0)) {
+        omg_panic_ln(ln, "ValueError", "log() requires a positive number");
+    }
+    return log(x);
+}
+
+OMG_NORETURN static void omg_f64_to_i64_fail(double f, const char *what, int ln) {
+    omg_current_line = (uint32_t)ln;
+    if (isnan(f) || isinf(f)) {
+        if (what) omg_panicf("ValueError", "%s() of a non-finite float: %g", what, f);
+        omg_panicf("ValueError", "cannot convert non-finite float to int: %g", f);
+    }
+    if (what) omg_panicf("ValueError", "%s() result %g is outside the i64 range", what, f);
+    omg_panicf("ValueError", "float %g is outside the i64 range", f);
+}
+
+static inline int64_t omg_f64_to_i64(double f, int ln) {
+    if (__builtin_expect(!(f >= -9223372036854775808.0 && f < 9223372036854775808.0), 0)) {
+        omg_f64_to_i64_fail(f, NULL, ln);
+    }
+    return (int64_t)f;
+}
+
+static inline int64_t omg_floor_f64(double f, int ln) {
+    double r = floor(f);
+    if (__builtin_expect(!(r >= -9223372036854775808.0 && r < 9223372036854775808.0), 0)) {
+        omg_f64_to_i64_fail(r, "floor", ln);
+    }
+    return (int64_t)r;
+}
+
+static inline int64_t omg_ceil_f64(double f, int ln) {
+    double r = ceil(f);
+    if (__builtin_expect(!(r >= -9223372036854775808.0 && r < 9223372036854775808.0), 0)) {
+        omg_f64_to_i64_fail(r, "ceil", ln);
+    }
+    return (int64_t)r;
+}
+
+static inline int64_t omg_round_f64(double f, int ln) {
+    if (__builtin_expect(isnan(f) || isinf(f), 0)) {
+        omg_f64_to_i64_fail(f, "round", ln);
+    }
+    double r = round(f);
+    double down = trunc(f);
+    if (fabs(f - down) == 0.5) {
+        double up = f >= 0.0 ? down + 1.0 : down - 1.0;
+        r = (fmod(down, 2.0) == 0.0) ? down : up;
+    }
+    if (__builtin_expect(!(r >= -9223372036854775808.0 && r < 9223372036854775808.0), 0)) {
+        omg_f64_to_i64_fail(r, "round", ln);
+    }
+    return (int64_t)r;
 }
 
 /* Arithmetic ops route through omg_as_int / omg_as_double so numeric
@@ -1128,6 +1227,32 @@ static inline int omg_cmp_int_double(int64_t i, double f) {
     if (i < fi) return -1;
     if (i > fi) return 1;
     return (f > tf) ? -1 : 0;
+}
+
+/* Exact unboxed int64_t vs double comparisons. For |i| <= 2^53, (double)i is
+ * exact so IEEE-754 comparison matches mathematical value (including NaN/Inf);
+ * larger 64-bit ints fall back to omg_cmp_int_double. */
+static inline int omg_eq_if(int64_t i, double f) {
+    if (__builtin_expect((uint64_t)i + (1ULL << 53) <= (1ULL << 54), 1)) return (double)i == f;
+    return omg_cmp_int_double(i, f) == 0;
+}
+static inline int omg_lt_if(int64_t i, double f) {
+    if (__builtin_expect((uint64_t)i + (1ULL << 53) <= (1ULL << 54), 1)) return (double)i < f;
+    return omg_cmp_int_double(i, f) == -1;
+}
+static inline int omg_le_if(int64_t i, double f) {
+    if (__builtin_expect((uint64_t)i + (1ULL << 53) <= (1ULL << 54), 1)) return (double)i <= f;
+    int c = omg_cmp_int_double(i, f);
+    return c == -1 || c == 0;
+}
+static inline int omg_gt_if(int64_t i, double f) {
+    if (__builtin_expect((uint64_t)i + (1ULL << 53) <= (1ULL << 54), 1)) return (double)i > f;
+    return omg_cmp_int_double(i, f) == 1;
+}
+static inline int omg_ge_if(int64_t i, double f) {
+    if (__builtin_expect((uint64_t)i + (1ULL << 53) <= (1ULL << 54), 1)) return (double)i >= f;
+    int c = omg_cmp_int_double(i, f);
+    return c == 1 || c == 0;
 }
 
 OMG_NOINLINE static int omg_values_equal_slow(Value a, Value b) {
@@ -2556,6 +2681,55 @@ static inline void omg_lset_int_safe(OmgList *l, int64_t idx, int64_t val, int l
         return;
     }
     omg_lset_int_safe_slow(l, idx, val, ln);
+}
+
+OMG_NOINLINE static double omg_lget_f64_slow(const OmgList *l, int64_t idx, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    omg_current_line = saved_ln;
+    return l->items[real].v.f;
+}
+
+static inline double omg_lget_f64(const OmgList *l, int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        return l->items[idx].v.f;
+    }
+    return omg_lget_f64_slow(l, idx, ln);
+}
+
+OMG_NOINLINE static void omg_lset_f64_fast_slow(OmgList *l, int64_t idx, double val, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    l->items[real].v.f = val;
+    omg_current_line = saved_ln;
+}
+
+static inline void omg_lset_f64_fast(OmgList *l, int64_t idx, double val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        l->items[idx].v.f = val;
+        return;
+    }
+    omg_lset_f64_fast_slow(l, idx, val, ln);
+}
+
+OMG_NOINLINE static void omg_lset_f64_safe_slow(OmgList *l, int64_t idx, double val, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    omg_assign(&l->items[real], omg_float(val));
+    omg_current_line = saved_ln;
+}
+
+static inline void omg_lset_f64_safe(OmgList *l, int64_t idx, double val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        Value old = l->items[idx];
+        l->items[idx] = omg_float(val);
+        if (__builtin_expect(old.tag > OMG_NONE, 0)) omg_dec_slow(old);
+        return;
+    }
+    omg_lset_f64_safe_slow(l, idx, val, ln);
 }
 
 OMG_NOINLINE static void omg_lset_val_slow(OmgList *l, int64_t idx, Value val, int ln) {
@@ -4318,6 +4492,123 @@ static Value omg_builtin_chmod(Value path, Value mode) {
     return omg_bool(1);
 }
 
+static Value omg_builtin_file_remove(Value path) {
+    if (path.tag != OMG_STR) {
+        omg_panic("TypeError", "file_remove() expects a path");
+    }
+    if (path.v.s->len == 0 || memchr(path.v.s->data, '\0', path.v.s->len) != NULL) {
+        omg_panic("ValueError", "file_remove(): invalid path");
+    }
+    const char *full = omg_resolve_path(path.v.s->data);
+#ifdef _WIN32
+    wchar_t *w = omg_os_wide(full);
+    if (!w) {
+        omg_panicf("ValueError", "cannot remove '%s': invalid path", full);
+    }
+    BOOL ok = DeleteFileW(w);
+    DWORD err = ok ? 0 : GetLastError();
+    free(w);
+    if (!ok) {
+        omg_panicf("ValueError", "cannot remove '%s': os error %lu", full, (unsigned long)err);
+    }
+#else
+    if (unlink(full) != 0) {
+        omg_panicf("ValueError", "cannot remove '%s': %s (os error %d)",
+                   full, strerror(errno), errno);
+    }
+#endif
+    if (full != path.v.s->data) free((void *)full);
+    return omg_none();
+}
+
+static Value omg_builtin_file_rename(Value old_path, Value new_path) {
+    if (old_path.tag != OMG_STR || new_path.tag != OMG_STR) {
+        omg_panic("TypeError", "file_rename() expects (old_path, new_path)");
+    }
+    if (old_path.v.s->len == 0 || new_path.v.s->len == 0 ||
+        memchr(old_path.v.s->data, '\0', old_path.v.s->len) != NULL ||
+        memchr(new_path.v.s->data, '\0', new_path.v.s->len) != NULL) {
+        omg_panic("ValueError", "file_rename(): invalid path");
+    }
+    const char *full_old = omg_resolve_path(old_path.v.s->data);
+    const char *full_new = omg_resolve_path(new_path.v.s->data);
+#ifdef _WIN32
+    wchar_t *wold = omg_os_wide(full_old);
+    wchar_t *wnew = omg_os_wide(full_new);
+    if (!wold || !wnew) {
+        free(wold);
+        free(wnew);
+        omg_panicf("ValueError", "cannot rename '%s': invalid path", full_old);
+    }
+    BOOL ok = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wnew);
+    free(wold);
+    if (!ok) {
+        omg_panicf("ValueError", "cannot rename '%s': os error %lu", full_old, (unsigned long)err);
+    }
+#else
+    if (rename(full_old, full_new) != 0) {
+        omg_panicf("ValueError", "cannot rename '%s': %s (os error %d)",
+                   full_old, strerror(errno), errno);
+    }
+#endif
+    if (full_new != new_path.v.s->data) free((void *)full_new);
+    if (full_old != old_path.v.s->data) free((void *)full_old);
+    return omg_none();
+}
+
+static Value omg_builtin_env_get(Value name) {
+    if (name.tag != OMG_STR) {
+        omg_panic("TypeError", "env_get() expects a string");
+    }
+    const char *s = name.v.s->data;
+    size_t len = name.v.s->len;
+    if (len == 0 || memchr(s, '\0', len) != NULL || memchr(s, '=', len) != NULL) {
+        return omg_none();
+    }
+#ifdef _WIN32
+    wchar_t *wname = omg_os_wide(s);
+    if (!wname) return omg_none();
+    SetLastError(0);
+    DWORD n = GetEnvironmentVariableW(wname, NULL, 0);
+    if (n == 0) {
+        DWORD err = GetLastError();
+        free(wname);
+        if (err == 0) return omg_str("");
+        return omg_none();
+    }
+    for (;;) {
+        wchar_t *wval = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+        if (!wval) { free(wname); fprintf(stderr, "out of memory\n"); exit(1); }
+        wval[0] = 0;
+        SetLastError(0);
+        DWORD got = GetEnvironmentVariableW(wname, wval, n);
+        if (got == 0) {
+            DWORD err = GetLastError();
+            free(wval);
+            free(wname);
+            if (err == 0) return omg_str("");
+            return omg_none();
+        }
+        if (got < n) {
+            wval[got] = 0;
+            char *utf8 = omg_os_utf8(wval);
+            free(wval);
+            free(wname);
+            if (!utf8) return omg_str("");
+            return omg_str_take(utf8, strlen(utf8));
+        }
+        free(wval);
+        n = got;
+    }
+#else
+    const char *val = getenv(s);
+    if (!val) return omg_none();
+    return omg_str(val);
+#endif
+}
+
 /* === TCP networking ====================================================== */
 
 /* Two kinds of handle behind one table: a passive listener (the result
@@ -5064,6 +5355,8 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "audio_close") == 0)     return omg_builtin_audio_close(a[0]);
         if (strcmp(n, "file_size") == 0)       return omg_builtin_file_size(a[0]);
         if (strcmp(n, "file_mtime") == 0)      return omg_builtin_file_mtime(a[0]);
+        if (strcmp(n, "file_remove") == 0)     return omg_builtin_file_remove(a[0]);
+        if (strcmp(n, "env_get") == 0)         return omg_builtin_env_get(a[0]);
     }
     if (argc == 0) {
         if (strcmp(n, "getpid") == 0)            return omg_builtin_getpid();
@@ -5097,6 +5390,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "str_find") == 0)   return omg_builtin_str_find2(a[0], a[1]);
         if (strcmp(n, "list_join") == 0)  return omg_builtin_list_join(a[0], a[1]);
         if (strcmp(n, "chmod") == 0)      return omg_builtin_chmod(a[0], a[1]);
+        if (strcmp(n, "file_rename") == 0) return omg_builtin_file_rename(a[0], a[1]);
         if (strcmp(n, "file_open") == 0)  return omg_builtin_file_open(a[0], a[1]);
         if (strcmp(n, "file_write") == 0) return omg_builtin_file_write(a[0], a[1]);
         if (strcmp(n, "file_seek") == 0)  return omg_builtin_file_seek(a[0], a[1]);

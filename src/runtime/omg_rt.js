@@ -1134,6 +1134,43 @@ function omg_chmod(path, mode) {
     return true;
 }
 
+function omg_file_remove(path) {
+    if (arguments.length !== 1) {
+        omg_panic('TypeError', 'file_remove() expects 1 argument');
+    }
+    if (typeof path !== 'string') {
+        omg_panic('TypeError', 'file_remove() expects a path');
+    }
+    if (path.length === 0 || path.includes('\0')) {
+        omg_panic('ValueError', 'file_remove(): invalid path');
+    }
+    if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.unlinkSync !== 'function') {
+        omg_panic('ValueError', 'file_remove() requires file I/O (node-only)');
+    }
+    try { _omg_fs.unlinkSync(path); }
+    catch (e) { omg_panic('ValueError', "cannot remove '" + path + "': " + ((e && e.message) || 'error')); }
+    return null;
+}
+
+function omg_file_rename(old_path, new_path) {
+    if (arguments.length !== 2) {
+        omg_panic('TypeError', 'file_rename() expects 2 arguments');
+    }
+    if (typeof old_path !== 'string' || typeof new_path !== 'string') {
+        omg_panic('TypeError', 'file_rename() expects (old_path, new_path)');
+    }
+    if (old_path.length === 0 || new_path.length === 0 ||
+        old_path.includes('\0') || new_path.includes('\0')) {
+        omg_panic('ValueError', 'file_rename(): invalid path');
+    }
+    if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.renameSync !== 'function') {
+        omg_panic('ValueError', 'file_rename() requires file I/O (node-only)');
+    }
+    try { _omg_fs.renameSync(old_path, new_path); }
+    catch (e) { omg_panic('ValueError', "cannot rename '" + old_path + "': " + ((e && e.message) || 'error')); }
+    return null;
+}
+
 // File handles for stream I/O. We implement a tiny in-memory buffer
 // model (read whole file at open, write to a buffer flushed at close).
 // Mode is one of r/rb/w/wb/a/ab/rb+/wb+ — matches omg_rt.h.
@@ -1339,6 +1376,24 @@ function omg_executable_path() {
     return typeof process !== 'undefined' ? process.argv[0] : false;
 }
 
+function omg_env_get(name) {
+    if (arguments.length !== 1) {
+        omg_panic('TypeError', 'env_get() expects 1 argument');
+    }
+    if (typeof name !== 'string') {
+        omg_panic('TypeError', 'env_get() expects a string');
+    }
+    if (name.length === 0 || name.includes('\0') || name.includes('=')) {
+        return null;
+    }
+    if (typeof process !== 'undefined' && process && process.env &&
+        Object.prototype.hasOwnProperty.call(process.env, name)) {
+        const val = process.env[name];
+        if (val !== undefined) return String(val);
+    }
+    return null;
+}
+
 // === call_builtin: dynamic dispatch =======================================
 // Used by some advanced features (the OMG-in-OMG interpreter, error
 // helpers). Maps name → handler.
@@ -1397,6 +1452,8 @@ const _omg_builtins = {
     is_dir: omg_is_dir,
     read_dir: omg_read_dir,
     make_dir: omg_make_dir,
+    file_remove: omg_file_remove,
+    file_rename: omg_file_rename,
     stdin_readline: omg_stdin_readline,
     stdin_read: omg_stdin_read,
     stdin_read_bytes: omg_stdin_read_bytes,
@@ -1412,6 +1469,7 @@ const _omg_builtins = {
     subprocess: omg_subprocess,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
+    env_get: omg_env_get,
     tcp_listen: omg_tcp_listen,
     tcp_accept: omg_tcp_accept,
     tcp_connect: omg_tcp_connect,

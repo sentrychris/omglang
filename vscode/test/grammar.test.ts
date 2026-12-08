@@ -285,3 +285,52 @@ test('OMG inside a Markdown code fence', () => {
     assert.doesNotMatch(find('Some text with emit in it.'), /omg/);
     assert.doesNotMatch(find('after'), /omg/);
 });
+
+test('wave 5: match, case, ranges, ternary, comprehensions, destructuring and new builtins', () => {
+    // match / case keywords
+    has('match x {', 'match', 'keyword.control.conditional');
+    has('case 1, 2 {', 'case', 'keyword.control.conditional');
+    hasNot('alloc match_count := 1', 'match_count', 'keyword');
+    hasNot('alloc case_id := 1', 'case_id', 'keyword');
+
+    // ranges (.. and ..=) vs floats
+    has('emit 1..5', '1', 'constant.numeric.integer');
+    has('emit 1..5', '..', 'keyword.operator.range');
+    has('emit 1..5', '5', 'constant.numeric.integer');
+    has('emit 1..=5', '..=', 'keyword.operator.range');
+    hasNot('emit 1..=5', '..=', 'invalid');
+    has('emit 0..n', 'n', 'variable.other.readwrite');
+    hasNot('emit 0..n', 'n', 'variable.other.property');
+    has('emit 1.5', '1.5', 'constant.numeric.float');
+
+    // ternary (? :) without false dict-key or illegal scopes
+    has('emit cond ? a : b', '?', 'keyword.operator.ternary');
+    has('emit cond ? a : b', ':', 'keyword.operator.ternary');
+    hasNot('emit cond ? a : b', '?', 'invalid');
+    has('emit cond ? a : b', 'a', 'variable.other.readwrite');
+    hasNot('emit cond ? a : b', 'a', 'meta.object-literal.key');
+    has('emit cond ? true : false', 'true', 'constant.language.boolean');
+    hasNot('emit cond ? true : false', 'true', 'meta.object-literal.key');
+    has('emit c ? {k: 1} : {m: 2}', 'k', 'meta.object-literal.key');
+    has('emit xs[c ? 0 : 1 : 4]', ':', 'keyword.operator.ternary', 1);
+    has('emit xs[c ? 0 : 1 : 4]', ':', 'punctuation.separator.slice', 2);
+
+    // list comprehensions, membership, destructuring, bare return — zero invalid scopes
+    for (const line of [
+        'alloc ys := [x * 2 for x in 0..=5 if x not in [1, 3]]',
+        'alloc [a, [b, _]] := [1, [2, 3]]',
+        '[a, b] := [b, a]',
+        'emit a ? b ? 1 : 2 : 3',
+        'emit f"{cond ? 1 : 2}"'
+    ]) {
+        const bad = tokenize(line).filter((t) => t.scopes.includes('invalid.'));
+        assert.deepEqual(bad, [], line);
+    }
+
+    // 3 new OS builtins
+    has('emit env_get("HOME")', 'env_get', 'support.function.builtin');
+    has('file_remove("tmp.txt")', 'file_remove', 'support.function.builtin');
+    has('file_rename("a", "b")', 'file_rename', 'support.function.builtin');
+    hasNot('emit obj.env_get("x")', 'env_get', 'support.function');
+    hasNot('alloc file_remove := 1', 'file_remove', 'support.function');
+});

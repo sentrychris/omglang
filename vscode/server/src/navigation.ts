@@ -9,7 +9,7 @@ import {
 } from 'vscode-languageserver/node';
 
 import { Block, Stmt, isBlock } from './ast';
-import { FileAnalysis, Field, Occurrence, Sym } from './analysis';
+import { FileAnalysis, Field, Occurrence, Sym, collectPatternNames } from './analysis';
 import { toOffset, toRange } from './features';
 import { Resolved } from './infer';
 import { isKeyword, positionAt } from './lexer';
@@ -206,6 +206,17 @@ export function documentSymbols(file: FileAnalysis): DocumentSymbol[] {
                             selectionRange: toRange(file, s.name.start, s.name.end)
                         });
                         break;
+                    case 'destr_decl':
+                        if (!top) break;
+                        for (const nm of collectPatternNames(s.pattern)) {
+                            out.push({
+                                name: nm.name,
+                                kind: /^[A-Z][A-Z0-9_]*$/.test(nm.name) ? SymbolKind.Constant : SymbolKind.Variable,
+                                range: toRange(file, s.start, s.end),
+                                selectionRange: toRange(file, nm.start, nm.end)
+                            });
+                        }
+                        break;
                     case 'import':
                         if (!top) break;
                         out.push({
@@ -223,6 +234,10 @@ export function documentSymbols(file: FileAnalysis): DocumentSymbol[] {
                             visit(e.then.stmts);
                             e = e.otherwise;
                         }
+                        break;
+                    case 'match':
+                        for (const arm of s.arms) visit(arm.body.stmts);
+                        if (s.otherwise) visit(s.otherwise.stmts);
                         break;
                     case 'loop':
                     case 'for':
@@ -314,6 +329,14 @@ export function foldingRanges(file: FileAnalysis): FoldingRange[] {
                         e = e.otherwise;
                     }
                     break;
+                case 'match': {
+                    const a = lineOf(s.start);
+                    const z = lineOf(Math.max(s.start, s.end - 1));
+                    if (z - 1 > a) out.push(FoldingRange.create(a, s.closed ? z - 1 : z));
+                    for (const arm of s.arms) fold(arm.body);
+                    if (s.otherwise) fold(s.otherwise);
+                    break;
+                }
                 case 'try':
                     fold(s.body);
                     fold(s.handler);

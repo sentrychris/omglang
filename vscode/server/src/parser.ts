@@ -8,7 +8,8 @@
 // the ones after it are kept apart, since they are often its echo.
 
 import {
-    AnonFuncExpr, Block, CallExpr, DictPair, Expr, FuncStmt, IfStmt, Name, Stmt
+    AnonFuncExpr, Block, CallExpr, DestrPattern, DestrPatternItem, DictPair, Expr, FuncStmt, IfStmt,
+    MatchArm, Name, Stmt
 } from './ast';
 import { LexResult, SyntaxIssue, TokKind, Token, tokenize } from './lexer';
 
@@ -19,12 +20,14 @@ const DESCRIPTIONS: Partial<Record<TokKind, string>> = {
     FOR: 'for', IN: 'in', CONTINUE: 'continue', NOT: 'not',
     AS: 'as', FACTS: 'facts', FUNC: 'proc', RETURN: 'return',
     AND: 'and', OR: 'or', ALLOC: 'alloc', TRY: 'try', EXCEPT: 'except',
+    MATCH: 'match', CASE: 'case',
     ASSIGN: ':=',
     PLUS_ASSIGN: '+=', MINUS_ASSIGN: '-=', STAR_ASSIGN: '*=', SLASH_ASSIGN: '/=',
     DSLASH_ASSIGN: '//=', PERCENT_ASSIGN: '%=', AMP_ASSIGN: '&=', PIPE_ASSIGN: '|=',
     CARET_ASSIGN: '^=', SHL_ASSIGN: '<<=', SHR_ASSIGN: '>>=',
     LBRACE: '{', RBRACE: '}', LPAREN: '(', RPAREN: ')',
-    LBRACK: '[', RBRACK: ']', COMMA: ',', DOT: '.', COLON: ':',
+    LBRACK: '[', RBRACK: ']', COMMA: ',', DOT: '.', DOTDOT: '..', DOTDOTEQ: '..=',
+    COLON: ':', QUESTION: '?',
     PLUS: '+', MINUS: '-', STAR: '*', PERCENT: '%', SLASH: '/',
     DSLASH: '//', SHL: '<<', SHR: '>>', AMP: '&', PIPE: '|',
     CARET: '^', TILDE: '~', GE: '>=', LE: '<=', EQ: '==', NE: '!=',
@@ -112,9 +115,7 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
         const k = kind(i);
         let hint: string | undefined;
         const prev = i > 0 ? kind(i - 1) : 'NL';
-        if (prev === 'RETURN' && (k === 'NL' || k === 'RBRACE' || k === 'EOF')) {
-            hint = '`return` needs a value. Write `return none` or `return false` to leave a proc early.';
-        } else if (k === 'STAR' && prev === 'STAR') {
+        if (k === 'STAR' && prev === 'STAR') {
             hint = 'OMG has no `**`. Use `pow(a, b)`.';
         } else if (k === 'AMP' && prev === 'AMP') {
             hint = 'Use `and`.';
@@ -122,13 +123,15 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
             hint = 'Use `or`.';
         } else if (k === 'ELSE' || k === 'ELIF') {
             hint = '`' + describeToken(k) + '` only follows the `}` of an `if` block.';
+        } else if (k === 'CASE') {
+            hint = '`case` can only be used inside a `match` statement.';
         } else if (k === 'EXCEPT') {
             hint = '`except` only follows the `}` of a `try` block.';
         } else if (k === 'ASSIGN' || AUG_OPS[k]) {
             hint = 'Only a name, `name.key` or `name[index]` can be assigned to.';
         } else if (k === 'RBRACE') {
             hint = 'There is no open `{` for this `}`.';
-        } else if (k === 'NUM' || k === 'FNUM' || k === 'STR' || k === 'FSTR' || k === 'LPAREN' || k === 'LBRACK' || k === 'MINUS') {
+        } else if (k === 'NUM' || k === 'FNUM' || k === 'STR' || k === 'FSTR' || k === 'LPAREN' || k === 'MINUS') {
             if (atStatementStart(i)) hint = 'A statement starts with a keyword or a name. To print a value, use `emit`.';
         } else if (k === 'EOF') {
             hint = 'The file ends in the middle of something. Check for a missing `}`.';
@@ -145,7 +148,14 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
     // ---- Expressions ----------------------------------------------------
 
     function parseExpr(i: number): R<Expr> {
-        return parseOr(i);
+        const [cond, j] = parseOr(i);
+        if (kind(j) === 'QUESTION') {
+            const [thenExpr, tEnd] = parseExpr(skipNewlines(j + 1));
+            const colonNext = expect('COLON', skipNewlines(tEnd));
+            const [elseExpr, eEnd] = parseExpr(skipNewlines(colonNext));
+            return [{ type: 'ternary', cond, then: thenExpr, otherwise: elseExpr, start: cond.start, end: elseExpr.end }, eEnd];
+        }
+        return [cond, j];
     }
 
     function binary(
@@ -180,7 +190,40 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
     }
 
     function parseCmp(i: number): R<Expr> {
-        return binary(i, parseBor, (k) => CMP_OPS[k]);
+        let [left, j] = parseRange(i);
+        for (;;) {
+            const k = kind(j);
+            if (k === 'IN') {
+                const [right, next] = parseRange(j + 1);
+                left = { type: 'bin', op: 'in', left, right, start: left.start, end: right.end };
+                j = next;
+            } else if (k === 'NOT' && kind(j + 1) === 'IN') {
+                const [right, next] = parseRange(j + 2);
+                left = { type: 'bin', op: 'not_in', left, right, start: left.start, end: right.end };
+                j = next;
+            } else {
+                const op = CMP_OPS[k];
+                if (!op) return [left, j];
+                const [right, next] = parseRange(j + 1);
+                left = { type: 'bin', op, left, right, start: left.start, end: right.end };
+                j = next;
+            }
+        }
+    }
+
+    function parseRange(i: number): R<Expr> {
+        const [from, j] = parseBor(i);
+        const k = kind(j);
+        if (k === 'DOTDOT' || k === 'DOTDOTEQ') {
+            const inclusive = k === 'DOTDOTEQ';
+            const [to, next] = parseBor(j + 1);
+            const nk = kind(next);
+            if (nk === 'DOTDOT' || nk === 'DOTDOTEQ') {
+                fail('Range expressions cannot be chained', next, 'A range has one start and one end: `a..b` or `a..=b`.');
+            }
+            return [{ type: 'range', from, to, inclusive, start: from.start, end: to.end }, next];
+        }
+        return [from, j];
     }
 
     function parseBor(i: number): R<Expr> {
@@ -374,16 +417,61 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
             }
             case 'LBRACK': {
                 let j = skipNewlines(i + 1);
-                const elems: Expr[] = [];
-                while (kind(j) !== 'RBRACK') {
-                    const r = parseExpr(j);
-                    elems.push(r[0]);
-                    j = skipNewlines(r[1]);
+                if (kind(j) === 'RBRACK') {
+                    return [{ type: 'list', elems: [], start: t.start, end: tok(j).end }, j + 1];
+                }
+                const first = parseExpr(j);
+                j = skipNewlines(first[1]);
+                if (kind(j) === 'FOR') {
+                    j = skipNewlines(j + 1);
+                    if (kind(j) !== 'ID') fail("Expected identifier after 'for'", j);
+                    const var1 = name(j);
+                    let var2: Name | null = null;
+                    j = skipNewlines(j + 1);
                     if (kind(j) === 'COMMA') {
                         j = skipNewlines(j + 1);
-                    } else if (kind(j) !== 'RBRACK') {
-                        expect('RBRACK', j);
+                        if (kind(j) !== 'ID') fail("Expected identifier after ','", j);
+                        var2 = name(j);
+                        j = skipNewlines(j + 1);
                     }
+                    j = expect('IN', j);
+                    j = skipNewlines(j);
+                    const iterR = parseExpr(j);
+                    j = skipNewlines(iterR[1]);
+                    let cond: Expr | null = null;
+                    if (kind(j) === 'IF') {
+                        j = skipNewlines(j + 1);
+                        const condR = parseExpr(j);
+                        cond = condR[0];
+                        j = skipNewlines(condR[1]);
+                    }
+                    j = expect('RBRACK', j);
+                    return [{
+                        type: 'list_comp',
+                        elem: first[0],
+                        name: var1,
+                        name2: var2,
+                        iter: iterR[0],
+                        cond,
+                        start: t.start,
+                        end: tok(j - 1).end
+                    }, j];
+                }
+                const elems: Expr[] = [first[0]];
+                if (kind(j) === 'COMMA') {
+                    j = skipNewlines(j + 1);
+                    while (kind(j) !== 'RBRACK') {
+                        const r = parseExpr(j);
+                        elems.push(r[0]);
+                        j = skipNewlines(r[1]);
+                        if (kind(j) === 'COMMA') {
+                            j = skipNewlines(j + 1);
+                        } else if (kind(j) !== 'RBRACK') {
+                            expect('RBRACK', j);
+                        }
+                    }
+                } else if (kind(j) !== 'RBRACK') {
+                    expect('RBRACK', j);
                 }
                 return [{ type: 'list', elems, start: t.start, end: tok(j).end }, j + 1];
             }
@@ -528,6 +616,52 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
         return { name: t.text, start: t.start, end: t.end };
     }
 
+    function parseDestrPattern(i: number): R<DestrPattern> {
+        const open = tok(i);
+        let j = expect('LBRACK', i);
+        j = skipNewlines(j);
+        const items: DestrPatternItem[] = [];
+        while (kind(j) !== 'RBRACK') {
+            const tk = kind(j);
+            if (tk === 'LBRACK') {
+                const [sub, next] = parseDestrPattern(j);
+                items.push(sub);
+                j = skipNewlines(next);
+            } else if (tk === 'ID') {
+                items.push({ type: 'id', name: name(j) });
+                j = skipNewlines(j + 1);
+            } else {
+                fail("Expected identifier or '[' in destructuring pattern", j, 'Write a variable name, `_`, or a nested `[...]` pattern.');
+            }
+            if (kind(j) === 'COMMA') {
+                j = skipNewlines(j + 1);
+            } else if (kind(j) !== 'RBRACK') {
+                expect('RBRACK', j);
+            }
+        }
+        return [{ type: 'pattern', items, start: open.start, end: tok(j).end }, j + 1];
+    }
+
+    function isDestrAssignAhead(i: number): boolean {
+        let depth = 0;
+        let j = i;
+        while (j < toks.length) {
+            const tk = toks[j].kind;
+            if (tk === 'LBRACK') {
+                depth++;
+            } else if (tk === 'RBRACK') {
+                depth--;
+                if (depth === 0) {
+                    return j + 1 < toks.length && toks[j + 1].kind === 'ASSIGN';
+                }
+            } else if (tk === 'EOF') {
+                return false;
+            }
+            j++;
+        }
+        return false;
+    }
+
     function parseStmt(i: number): R<Stmt> {
         const k = kind(i);
         const first = tok(i);
@@ -535,6 +669,12 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
         const start = first.start;
         switch (k) {
             case 'ALLOC': {
+                if (kind(i + 1) === 'LBRACK') {
+                    const [pattern, pEnd] = parseDestrPattern(i + 1);
+                    const j = expect('ASSIGN', pEnd);
+                    const [init, e] = parseExpr(j);
+                    return [{ type: 'destr_decl', pattern, init, start, end: init.end, line }, e];
+                }
                 if (kind(i + 1) !== 'ID') {
                     fail("Expected identifier after 'alloc'", i + 1, 'Write `alloc name := value`.');
                 }
@@ -627,8 +767,60 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
                 return [fn, e];
             }
             case 'RETURN': {
+                const nk = kind(i + 1);
+                if (nk === 'NL' || nk === 'RBRACE' || nk === 'EOF' || tok(i + 1).line > line) {
+                    const expr: Expr = { type: 'none', start: first.start, end: first.end };
+                    return [{ type: 'return', expr, implicit: true, start, end: first.end, line }, i + 1];
+                }
                 const [expr, e] = parseExpr(i + 1);
                 return [{ type: 'return', expr, start, end: expr.end, line }, e];
+            }
+            case 'MATCH': {
+                const [subject, sEnd] = parseExpr(i + 1);
+                let j = expect('LBRACE', skipNewlines(sEnd));
+                j = skipNewlines(j);
+                const arms: MatchArm[] = [];
+                let otherwise: Block | null = null;
+                while (kind(j) === 'CASE') {
+                    const caseTok = tok(j);
+                    j = skipNewlines(j + 1);
+                    const patterns: Expr[] = [];
+                    let p = parseExpr(j);
+                    patterns.push(p[0]);
+                    j = skipNewlines(p[1]);
+                    while (kind(j) === 'COMMA') {
+                        j = skipNewlines(j + 1);
+                        if (kind(j) === 'LBRACE') break;
+                        p = parseExpr(j);
+                        patterns.push(p[0]);
+                        j = skipNewlines(p[1]);
+                    }
+                    const [body, bEnd] = parseBlock(j);
+                    arms.push({ patterns, body, start: caseTok.start, end: body.end, line: caseTok.line });
+                    j = skipNewlines(bEnd);
+                }
+                if (kind(j) === 'ELSE') {
+                    const [eb, ebEnd] = parseBlock(skipNewlines(j + 1));
+                    otherwise = eb;
+                    j = skipNewlines(ebEnd);
+                }
+                if (kind(j) !== 'RBRACE') {
+                    if (otherwise !== null) {
+                        expect('RBRACE', j);
+                    }
+                    fail("Expected 'case', 'else', or '}' in match statement", j);
+                }
+                return [{ type: 'match', subject, arms, otherwise, closed: true, start, end: tok(j).end, line }, j + 1];
+            }
+            case 'LBRACK': {
+                if (isDestrAssignAhead(i)) {
+                    const [pattern, pEnd] = parseDestrPattern(i);
+                    const j = expect('ASSIGN', pEnd);
+                    const [value, e] = parseExpr(j);
+                    return [{ type: 'destr_assign', pattern, value, start, end: value.end, line }, e];
+                }
+                const [expr, e] = parsePostfix(i);
+                return [{ type: 'expr', expr, start, end: expr.end, line }, e];
             }
             case 'TRY': {
                 const [body, b] = parseBlock(i + 1);
