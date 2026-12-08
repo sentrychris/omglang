@@ -1,0 +1,494 @@
+;;;omg
+
+# std/cli.omg — Declarative CLI flag and argument parser for OMG.
+#
+# Self-contained, zero-dependency command-line parser supporting long options
+# (`--port 8080`, `--port=8080`), short options (`-p 8080`, `-p=8080`, bundled
+# `-vf`), boolean flags with `--no-<flag>` negation, typed value validation
+# (`"str"`, `"int"`, `"float"`), `--` end-of-options separator, automatic
+# `-h`/`--help` handling, and column-aligned help text rendering.
+
+proc _is_ascii_digit(b) {
+    return b >= 48 and b <= 57
+}
+
+proc _is_ascii_space(b) {
+    return b == 32 or b == 9 or b == 10 or b == 13
+}
+
+proc _spaces(count) {
+    if count <= 0 {
+        return ""
+    }
+    return bytes_to_string(bytes_repeat(32, count))
+}
+
+proc _normalize_long(raw_name, caller) {
+    if type_of(raw_name) != 4 {
+        _omg_vm_value_error_handle(f"cli.{caller}: long_name must be a string")
+    }
+    alloc name := raw_name
+    if length(name) >= 2 and name[0:2] == "--" {
+        name := name[2:]
+    } elif length(name) >= 1 and name[0] == "-" {
+        name := name[1:]
+    }
+    if length(name) == 0 {
+        _omg_vm_value_error_handle(f"cli.{caller}: long_name must not be empty")
+    }
+    alloc raw := string_bytes(name)
+    for b in raw {
+        if b == 61 or _is_ascii_space(b) {
+            _omg_vm_value_error_handle(f"cli.{caller}: invalid character in long_name '{name}'")
+        }
+    }
+    if name[0] == "-" {
+        _omg_vm_value_error_handle(f"cli.{caller}: long_name must not start with '-'")
+    }
+    return name
+}
+
+proc _normalize_short(raw_short, caller) {
+    if raw_short == none or raw_short == "" {
+        return ""
+    }
+    if type_of(raw_short) != 4 {
+        _omg_vm_value_error_handle(f"cli.{caller}: short_name must be a string or none")
+    }
+    alloc name := raw_short
+    if length(name) >= 1 and name[0] == "-" {
+        name := name[1:]
+    }
+    if length(name) != 1 {
+        _omg_vm_value_error_handle(f"cli.{caller}: short_name must be a single character")
+    }
+    alloc b := ascii(name)
+    if b == 45 or b == 61 or _is_ascii_space(b) {
+        _omg_vm_value_error_handle(f"cli.{caller}: invalid short_name '{name}'")
+    }
+    return name
+}
+
+# Strictly parse a decimal integer string (optional leading '+' or '-').
+# Returns `[true, value]` on success, `[false, 0]` on invalid syntax or overflow.
+proc _parse_cli_int(s) {
+    alloc raw := string_bytes(s)
+    alloc n := length(raw)
+    if n == 0 {
+        return [false, 0]
+    }
+    alloc pos := 0
+    alloc neg := false
+    if raw[0] == 43 {
+        pos := 1
+    } elif raw[0] == 45 {
+        neg := true
+        pos := 1
+    }
+    if pos >= n {
+        return [false, 0]
+    }
+    alloc start := pos
+    loop pos < n {
+        if not _is_ascii_digit(raw[pos]) {
+            return [false, 0]
+        }
+        pos += 1
+    }
+    alloc clean := neg ? ("-" + bytes_to_string(raw[start:n])) : bytes_to_string(raw[start:n])
+    try {
+        return [true, int(clean)]
+    } except {
+        return [false, 0]
+    }
+}
+
+# Strictly parse a finite floating-point string (decimal or scientific notation).
+# Returns `[true, value]` on success, `[false, 0.0]` on invalid or non-finite input.
+proc _parse_cli_float(s) {
+    alloc raw := string_bytes(s)
+    alloc n := length(raw)
+    if n == 0 {
+        return [false, 0.0]
+    }
+    alloc pos := 0
+    alloc neg := false
+    if raw[0] == 43 {
+        pos := 1
+    } elif raw[0] == 45 {
+        neg := true
+        pos := 1
+    }
+    if pos >= n {
+        return [false, 0.0]
+    }
+    alloc body_start := pos
+    alloc int_digits := 0
+    loop pos < n and _is_ascii_digit(raw[pos]) {
+        int_digits += 1
+        pos += 1
+    }
+    alloc frac_digits := 0
+    alloc has_dot := false
+    if pos < n and raw[pos] == 46 {
+        has_dot := true
+        pos += 1
+        loop pos < n and _is_ascii_digit(raw[pos]) {
+            frac_digits += 1
+            pos += 1
+        }
+    }
+    if int_digits == 0 and frac_digits == 0 {
+        return [false, 0.0]
+    }
+    if pos < n and (raw[pos] == 101 or raw[pos] == 69) {
+        pos += 1
+        if pos < n and (raw[pos] == 43 or raw[pos] == 45) {
+            pos += 1
+        }
+        alloc exp_digits := 0
+        loop pos < n and _is_ascii_digit(raw[pos]) {
+            exp_digits += 1
+            pos += 1
+        }
+        if exp_digits == 0 {
+            return [false, 0.0]
+        }
+    }
+    if pos != n {
+        return [false, 0.0]
+    }
+
+    # Normalize leading/trailing decimal point so all backends parse identically.
+    alloc body := bytes_to_string(raw[body_start:n])
+    if int_digits == 0 and has_dot {
+        body := "0" + body
+    }
+    if has_dot and frac_digits == 0 {
+        alloc dot_idx := str_find(body, ".")
+        body := body[:dot_idx + 1] + "0" + body[dot_idx + 1:]
+    }
+    alloc clean := neg ? ("-" + body) : body
+    try {
+        alloc v := float(clean)
+        if v != v or (v - v) != 0.0 {
+            return [false, 0.0]
+        }
+        return [true, v]
+    } except {
+        return [false, 0.0]
+    }
+}
+
+proc _coerce_option(kind, raw_val, label) {
+    if kind == "str" {
+        return [true, raw_val, ""]
+    }
+    if kind == "int" {
+        alloc res := _parse_cli_int(raw_val)
+        if not res[0] {
+            return [false, none, f"invalid int value for {label}: '{raw_val}'"]
+        }
+        return [true, res[1], ""]
+    }
+    if kind == "float" {
+        alloc res := _parse_cli_float(raw_val)
+        if not res[0] {
+            return [false, none, f"invalid float value for {label}: '{raw_val}'"]
+        }
+        return [true, res[1], ""]
+    }
+    return [false, none, f"unsupported option kind '{kind}'"]
+}
+
+# Create a declarative CLI argument parser for program `name` with summary
+# `description`. Returns a frozen dict of methods:
+#   - `flag(long_name, short_name, help)`:
+#       Register a boolean flag (default `false`); supports `--<long>`, `-<short>`,
+#       and `--no-<long>` to explicitly set `false`.
+#   - `option(long_name, short_name, kind, default_val, help)`:
+#       Register a value option with `kind` in `{"str", "int", "float"}`;
+#       supports `--opt val`, `--opt=val`, `-o val`, `-o=val`, `-oval`.
+#   - `parse(argv)`:
+#       Parse a list of argument strings (e.g. `args[1:]`), respecting `--`.
+#       Returns `{ok, values, args, help, error}` without panicking on user typos.
+#   - `help_text()`:
+#       Render crisp, column-aligned usage and option help text.
+proc make_parser(name, description) {
+    alloc prog_name := name == none ? "" : ("" + name)
+    if prog_name == "" {
+        prog_name := "program"
+    }
+    alloc prog_desc := description == none ? "" : ("" + description)
+    alloc specs := []
+    alloc by_long := {}
+    alloc by_short := {}
+
+    proc flag(long_name, short_name, help) {
+        alloc ln := _normalize_long(long_name, "flag")
+        alloc sn := _normalize_short(short_name, "flag")
+        if has_key(by_long, ln) {
+            _omg_vm_value_error_handle(f"cli.flag: duplicate option '--{ln}'")
+        }
+        if sn != "" and has_key(by_short, sn) {
+            _omg_vm_value_error_handle(f"cli.flag: duplicate short option '-{sn}'")
+        }
+        alloc spec := {
+            kind: "bool",
+            long: ln,
+            short: sn,
+            default_val: false,
+            help: help == none ? "" : ("" + help)
+        }
+        append(specs, spec)
+        by_long[ln] := spec
+        if sn != "" {
+            by_short[sn] := spec
+        }
+        return none
+    }
+
+    proc option(long_name, short_name, kind, default_val, help) {
+        alloc ln := _normalize_long(long_name, "option")
+        alloc sn := _normalize_short(short_name, "option")
+        if kind != "str" and kind != "int" and kind != "float" {
+            _omg_vm_value_error_handle(f"cli.option: kind must be 'str', 'int', or 'float', got '{kind}'")
+        }
+        if has_key(by_long, ln) {
+            _omg_vm_value_error_handle(f"cli.option: duplicate option '--{ln}'")
+        }
+        if sn != "" and has_key(by_short, sn) {
+            _omg_vm_value_error_handle(f"cli.option: duplicate short option '-{sn}'")
+        }
+        alloc spec := {
+            kind: kind,
+            long: ln,
+            short: sn,
+            default_val: default_val,
+            help: help == none ? "" : ("" + help)
+        }
+        append(specs, spec)
+        by_long[ln] := spec
+        if sn != "" {
+            by_short[sn] := spec
+        }
+        return none
+    }
+
+    proc parse(argv) {
+        alloc values := {}
+        for spec in specs {
+            values[spec.long] := spec.default_val
+        }
+        alloc pos_args := []
+
+        if type_of(argv) != 5 {
+            return {ok: false, values: values, args: pos_args, help: false, error: "argv must be a list of strings"}
+        }
+
+        alloc n := length(argv)
+        alloc i := 0
+        loop i < n {
+            alloc raw_arg := argv[i]
+            if type_of(raw_arg) != 4 {
+                return {ok: false, values: values, args: pos_args, help: false, error: f"argument at index {i} is not a string"}
+            }
+            alloc arg := raw_arg
+
+            # End-of-options marker `--`: all following tokens are positional.
+            if arg == "--" {
+                i += 1
+                loop i < n {
+                    if type_of(argv[i]) != 4 {
+                        return {ok: false, values: values, args: pos_args, help: false, error: f"argument at index {i} is not a string"}
+                    }
+                    append(pos_args, argv[i])
+                    i += 1
+                }
+                break
+            }
+
+            # Built-in `-h` / `--help` when not overridden by user definitions.
+            if (arg == "--help" and not has_key(by_long, "help")) or (arg == "-h" and not has_key(by_short, "h")) {
+                return {ok: true, values: values, args: pos_args, help: true, error: ""}
+            }
+
+            # Long option: `--name` or `--name=value` or `--no-flag`.
+            if length(arg) > 2 and arg[0:2] == "--" {
+                alloc eq := str_find(arg, "=", 2)
+                alloc opt_name := ""
+                alloc has_inline := false
+                alloc inline_val := ""
+                if eq != -1 {
+                    opt_name := arg[2:eq]
+                    has_inline := true
+                    inline_val := arg[eq + 1:]
+                } else {
+                    opt_name := arg[2:]
+                }
+
+                if has_key(by_long, opt_name) {
+                    alloc spec := by_long[opt_name]
+                    if spec.kind == "bool" {
+                        if has_inline {
+                            if inline_val == "true" {
+                                values[spec.long] := true
+                            } elif inline_val == "false" {
+                                values[spec.long] := false
+                            } else {
+                                return {ok: false, values: values, args: pos_args, help: false, error: f"flag '--{opt_name}' does not accept value '{inline_val}'"}
+                            }
+                        } else {
+                            values[spec.long] := true
+                        }
+                    } else {
+                        alloc raw_val := ""
+                        if has_inline {
+                            raw_val := inline_val
+                        } else {
+                            if i + 1 >= n {
+                                return {ok: false, values: values, args: pos_args, help: false, error: f"missing value for option '--{opt_name}'"}
+                            }
+                            i += 1
+                            if type_of(argv[i]) != 4 {
+                                return {ok: false, values: values, args: pos_args, help: false, error: f"argument at index {i} is not a string"}
+                            }
+                            raw_val := argv[i]
+                        }
+                        alloc coerced := _coerce_option(spec.kind, raw_val, f"'--{opt_name}'")
+                        if not coerced[0] {
+                            return {ok: false, values: values, args: pos_args, help: false, error: coerced[2]}
+                        }
+                        values[spec.long] := coerced[1]
+                    }
+                } elif length(opt_name) > 3 and opt_name[0:3] == "no-" {
+                    alloc base := opt_name[3:]
+                    if has_key(by_long, base) and by_long[base].kind == "bool" {
+                        if has_inline {
+                            return {ok: false, values: values, args: pos_args, help: false, error: f"flag '--{opt_name}' does not accept a value"}
+                        }
+                        values[base] := false
+                    } else {
+                        return {ok: false, values: values, args: pos_args, help: false, error: f"unknown option '--{opt_name}'"}
+                    }
+                } else {
+                    return {ok: false, values: values, args: pos_args, help: false, error: f"unknown option '--{opt_name}'"}
+                }
+                i += 1
+                continue
+            }
+
+            # Short option(s): `-f`, `-vf`, `-p 8080`, `-p=8080`, `-p8080`.
+            # A lone `"-"` is treated as a positional argument (stdin convention).
+            if length(arg) >= 2 and arg[0] == "-" {
+                alloc alen := length(arg)
+                alloc j := 1
+                loop j < alen {
+                    alloc ch := arg[j]
+                    if ch == "h" and not has_key(by_short, "h") {
+                        return {ok: true, values: values, args: pos_args, help: true, error: ""}
+                    }
+                    if not has_key(by_short, ch) {
+                        return {ok: false, values: values, args: pos_args, help: false, error: f"unknown option '-{ch}'"}
+                    }
+                    alloc spec := by_short[ch]
+                    if spec.kind == "bool" {
+                        values[spec.long] := true
+                        j += 1
+                    } else {
+                        alloc raw_val := ""
+                        if j + 1 < alen {
+                            if arg[j + 1] == "=" {
+                                raw_val := arg[j + 2:]
+                            } else {
+                                raw_val := arg[j + 1:]
+                            }
+                        } else {
+                            if i + 1 >= n {
+                                return {ok: false, values: values, args: pos_args, help: false, error: f"missing value for option '-{ch}'"}
+                            }
+                            i += 1
+                            if type_of(argv[i]) != 4 {
+                                return {ok: false, values: values, args: pos_args, help: false, error: f"argument at index {i} is not a string"}
+                            }
+                            raw_val := argv[i]
+                        }
+                        alloc coerced := _coerce_option(spec.kind, raw_val, f"'-{ch}'")
+                        if not coerced[0] {
+                            return {ok: false, values: values, args: pos_args, help: false, error: coerced[2]}
+                        }
+                        values[spec.long] := coerced[1]
+                        break
+                    }
+                }
+                i += 1
+                continue
+            }
+
+            # Positional argument.
+            append(pos_args, arg)
+            i += 1
+        }
+
+        return {ok: true, values: values, args: pos_args, help: false, error: ""}
+    }
+
+    proc help_text() {
+        alloc lines := []
+        append(lines, f"Usage: {prog_name} [OPTIONS] [ARGS...]")
+        if prog_desc != "" {
+            append(lines, "")
+            append(lines, prog_desc)
+        }
+        append(lines, "")
+        append(lines, "Options:")
+
+        alloc rows := []
+        for spec in specs {
+            alloc left := spec.short != "" ? f"  -{spec.short}, --{spec.long}" : f"      --{spec.long}"
+            if spec.kind != "bool" {
+                left := f"{left} <{spec.kind}>"
+            }
+            alloc right := spec.help
+            if spec.kind != "bool" and spec.default_val != none {
+                alloc def_note := f"(default: {spec.default_val})"
+                if right != "" {
+                    right := f"{right} {def_note}"
+                } else {
+                    right := def_note
+                }
+            }
+            append(rows, [left, right])
+        }
+
+        if not has_key(by_long, "help") {
+            alloc hleft := has_key(by_short, "h") ? "      --help" : "  -h, --help"
+            append(rows, [hleft, "Show this help message"])
+        }
+
+        alloc max_left := 0
+        for row in rows {
+            alloc w := length(row[0])
+            if w > max_left {
+                max_left := w
+            }
+        }
+
+        for row in rows {
+            if row[1] == "" {
+                append(lines, row[0])
+            } else {
+                alloc gap := _spaces(max_left - length(row[0]) + 2)
+                append(lines, row[0] + gap + row[1])
+            }
+        }
+        return list_join(lines, "\n")
+    }
+
+    return freeze({
+        flag: flag,
+        option: option,
+        parse: parse,
+        help_text: help_text
+    })
+}
