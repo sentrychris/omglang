@@ -177,17 +177,17 @@ WORKDIR /work
     }
 
     # === Steps 3-4: Cross-compile ARM64 binary natively & verify ELF/GLIBC ===
-    Write-Step "Step 3-4: Cross-compiling ARM64 binary (-O2 -mcpu=cortex-a53) and verifying ABI"
+    Write-Step "Step 3-4: Cross-compiling ARM64 binary (-O3 -mcpu=cortex-a53 -fomit-frame-pointer) and verifying ABI"
 
     $CrossScript = Join-Path $BuildDir "cross_compile.sh"
     $crossBody = @'
 #!/bin/bash
 set -euo pipefail
 
-echo "    [3/5] Cross-compiling /out/omgos-arm64 with aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a53 + OMG_SDL2_HAL..."
+echo "    [3/5] Cross-compiling /out/omgos-arm64 with aarch64-linux-gnu-gcc -O3 -mcpu=cortex-a53 -fomit-frame-pointer + OMG_SDL2_HAL..."
 aarch64-linux-gnu-gcc \
     --sysroot=/arm64-sysroot \
-    -O2 -mcpu=cortex-a53 -pipe \
+    -O3 -mcpu=cortex-a53 -fomit-frame-pointer -pipe \
     -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
     -Wno-misleading-indentation -Wno-maybe-uninitialized -Wno-discarded-qualifiers \
     '-DOMG_SDL2_HAL="omg_sdl_hal.h"' \

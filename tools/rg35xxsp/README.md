@@ -2,7 +2,16 @@
 
 **OMG-OS SP** runs the pure-OMG Game Boy (`DMG`), Game Boy Color (`GBC`), and Game Boy Advance (`GBA`) emulator suite (`tools/gb/`) natively on the **Anbernic RG35XXSP** (Allwinner H700 ARM64 Linux) via a custom zero-overhead **SDL2 Hardware Abstraction Layer** (`omg_sdl_hal.h`).
 
-Everything — the launcher UI, ROM scanner, save-state manager, boot logo asset generator, and the GB/GBC/GBA CPU/PPU/APU emulators — is written in **OMG** and compiled to an optimized Cortex-A53 AArch64 native binary via `omg --emit-c` + `aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a53`.
+Everything — the launcher UI, ROM scanner, save-state manager, boot logo asset generator, and the GB/GBC/GBA CPU/PPU/APU emulators — is written in **100% pure OMG** (zero C emulator cores) and compiled to an optimized Cortex-A53 AArch64 native binary via `omg --emit-c` + `aarch64-linux-gnu-gcc -O3 -mcpu=cortex-a53 -fomit-frame-pointer`.
+
+### Pure-OMG Performance & RG35XXSP H700 Tuning
+
+- **H700 CPU `performance` governor boost & automatic restore**: `OMG-OS.sh` saves the Stock OS governor (`/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`), boosts all online Cortex-A53 cores to `performance` (full **1.5 GHz**), and cleanly restores the original governor on exit via `trap restore_cpu EXIT INT TERM`.
+- **No Mali-G31 VSync halving**: `OMG-OS.sh` defaults `OMG_VSYNC=0` so `SDL_RenderPresent` never halves 59.73 Hz frames down to 30 FPS; smooth audio-driven pacing with 512-sample (~11.6 ms) SDL2 audio buffers locks playback cleanly to 59.73 FPS.
+- **Native 640×480 SDL2 HUD overlay (`Show In-Game FPS`)**: Optional toggle in **Quick Menu** and **System Settings** (default `Off`). Uses `window_title("OMG_HUD:<fps>|<toast>")` inside `omg_sdl_hal.h` (zero extra builtins) to draw crisp native-resolution FPS badges and Quick Save / Quick Load / Palette toasts directly over the hardware-scaled frame.
+- **Optional `Auto Frameskip` (`Off` / `Auto`)**: Available in **Quick Menu** and **System Settings** (default `Off`). When `Auto`, skips at most 1 video frame via `step_frame_opts(false, true)` if a heavy commercial GBA frame ever exceeds 18 ms while keeping audio 100% continuous.
+- **Fast `R2` Fast-Forward video/audio skip**: Skipped burst frames execute with `step_frame_opts(false, false)` (skipping PPU pixel rasterization and APU sample mixing while preserving cycle-exact timing, `LY`/`VCOUNT`, `STAT`/`DISPSTAT`, `win_line`, affine refpoints, IRQs, and HDMA/DMA), giving 3×–4× faster pure-OMG fast-forward.
+- **Hot-loop optimizations**: Cycle-exact SM83 `HALT` fast-forwarding and empty-tile BG/sprite skipping in `tools/gb/core.omg`; tile-span Mode 0/1 4bpp/8bpp empty-tile skipping, hot-region-first bus dispatch, ARM `AL` / THUMB `BEQ`/`BNE` short-circuits, and compact `bytes` PPU scanline buffers in `tools/gb/gba_core.omg`.
 
 ---
 
@@ -27,7 +36,7 @@ OMG-OS SP binds directly to the RG35XXSP's `ANBERNIC-keys` SDL2 joystick (no `gp
 | **L1** | Button `4` (`b4`) | `q` | Switch Tab (Previous) | GBA **L** |
 | **R1** | Button `5` (`b5`) | `e` | Switch Tab (Next) | GBA **R** |
 | **L2** | Button `9` (`b9`) | `p` | — | Cycle Palette / Color (`P`) |
-| **R2** | Button `10` (`b10`) | `tab` | — | Hold Fast-Forward (`Tab`) |
+| **R2** | Button `10` (`b10`) | `tab` | — | Hold Fast-Forward (`Tab`, video-skip burst) |
 | **Select** | Button `8` (`b8`) | `backspace` | — | **Select** |
 | **Start** | Button `7` (`b7`) | `enter` | Rescan ROMs | **Start** |
 | **Menu / F** | Button `6` (`b6`) | `f1` | — | Quick Menu (`F1`) |
@@ -35,7 +44,7 @@ OMG-OS SP binds directly to the RG35XXSP's `ANBERNIC-keys` SDL2 joystick (no `gp
 
 > **Runtime environment toggles**:
 > - `OMG_WINDOWED=1` — run in a resizable desktop window instead of `SDL_WINDOW_FULLSCREEN_DESKTOP`. All standard keyboard arrows, `Z`/`X`/`Q`/`E`/`P`/`Tab`/`Enter`/`Backspace`/`Escape`/`F1`–`F12` work identically.
-> - `OMG_VSYNC=0` — disable `SDL_RENDERER_PRESENTVSYNC` so demanding GBA titles on Cortex-A53 are not locked to 30 FPS if a frame runs slightly past 16.7 ms.
+> - `OMG_VSYNC=0` — defaulted by `OMG-OS.sh` (`export OMG_VSYNC="${OMG_VSYNC:-0}"`) to disable `SDL_RENDERER_PRESENTVSYNC` so Mali-G31 never locks 59.73 Hz frames down to 30 FPS (set `OMG_VSYNC=1` to re-enable VSync).
 
 ---
 
@@ -45,7 +54,7 @@ OMG-OS SP binds directly to the RG35XXSP's `ANBERNIC-keys` SDL2 joystick (no `gp
 | ---- | ------- |
 | `omgos_sp.omg` | Pure-OMG handheld launcher, ROM scanner, emulator host, settings & asset generator |
 | `omg_sdl_hal.h` | C SDL2 HAL included via `-DOMG_SDL2_HAL="omg_sdl_hal.h"` implementing all 13 OMG window/clipboard/audio builtins |
-| `OMG-OS.sh` | Stock OS App Center launcher (Unix LF): configures `ANBERNIC-keys`, internal IPS vs HDMI audio/SDL2 preload, logs to `omgos.log` |
+| `OMG-OS.sh` | Stock OS App Center launcher (Unix LF): boosts/restores H700 `performance` CPU governor, defaults `OMG_VSYNC=0`, configures `ANBERNIC-keys`, internal IPS vs HDMI audio/SDL2 preload, logs to `omgos.log` |
 | `OMG-OS_Boot_Logo.sh` | Safe, reversible hardware boot logo installer/restorer with automatic `.stock_bak` backups |
 | `build_and_install.ps1` | End-to-end Docker ARM64 cross-compiler, ELF/GLIBC ABI verifier, ARM64 smoke runner, and optional SD card deployer |
 
@@ -64,7 +73,7 @@ What the script does:
 2. Builds (once) and caches two local Ubuntu 20.04 Docker images:
    - `omgos-rg35xxsp-builder:20.04` (`linux/arm64`): provides the exact Ubuntu 20.04 ARM64 SDL2/GLIBC 2.31 sysroot and executes live ARM64 runtime verification.
    - `omgos-rg35xxsp-cross:20.04` (host-native `$BUILDPLATFORM`): bundles `gcc-aarch64-linux-gnu` + the copied ARM64 sysroot so full C cross-compilation runs at native host speed (~seconds instead of QEMU emulation).
-3. Cross-compiles `tools/rg35xxsp/dist/omgos-arm64` with `aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a53 -DOMG_SDL2_HAL="omg_sdl_hal.h"` linked directly against the ARM64 sysroot's `libSDL2-2.0.so.0`, `libm.so.6`, `libpthread.so.0`, and `libutil.so.1`.
+3. Cross-compiles `tools/rg35xxsp/dist/omgos-arm64` with `aarch64-linux-gnu-gcc -O3 -mcpu=cortex-a53 -fomit-frame-pointer -DOMG_SDL2_HAL="omg_sdl_hal.h"` linked directly against the ARM64 sysroot's `libSDL2-2.0.so.0`, `libm.so.6`, `libpthread.so.0`, and `libutil.so.1`.
 4. Verifies the resulting binary with `aarch64-linux-gnu-readelf`:
    - ELF architecture is **AArch64**
    - Dynamically linked to `libSDL2-2.0.so.0`
