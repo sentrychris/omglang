@@ -34,6 +34,7 @@ every stage.
   - [Multi-file programs: `import`](#multi-file-programs-import)
   - [Files](#files)
   - [Errors and `try` / `except`](#errors-and-try--except)
+- [Standard library (`std/`)](#standard-library-std)
 - [Built-in functions](#built-in-functions)
 - [The REPL](#the-repl)
 - [Compile to a native binary](#compile-to-a-native-binary)
@@ -173,7 +174,13 @@ typos and accidental shadowing:
    ```
    Compound assignment also works on dict attributes (`d.n += 1`) and
    list slots (`xs[i] += 1`), evaluating the target object and index
-   only once.
+   only once. Lists and byte lists also support **destructuring**
+   declarations and simultaneous swaps (including nested patterns and
+   `_` wildcards):
+   ```omg
+   alloc [first, _, last] := [10, 20, 30]
+   [first, last] := [last, first]    # swap without a temp variable
+   ```
 3. **Bindings declared inside a function are local to that function.**
    They aren't visible outside:
    ```omg
@@ -324,6 +331,8 @@ emit true and false     # false
 emit true or false      # true
 emit not true           # false
 emit not 5 > 3          # false    ← `not` applies to the whole comparison
+emit "ell" in "hello"   # true     ← substring, list, dict-key, or O(1) range check
+emit 9 not in 0..5      # true
 ```
 
 Things considered **falsy** (treated as false in `if` and `loop`):
@@ -358,6 +367,22 @@ if score >= 90 {
 Both `elif` and `else if` work, and newlines are allowed before `elif`,
 `else`, and `except`. You can have any number of branches, and `else`
 is optional.
+
+For inline choices and multi-way value dispatch, OMG also has the
+ternary operator `cond ? a : b` and `match` / `case` (structural `==`
+matching, with comma-separated values per arm):
+
+```omg
+;;;omg
+
+alloc label := score >= 70 ? "pass" : "retry"
+
+match label {
+    case "pass", "honors" { emit "moving on" }
+    case "retry" { emit "try again" }
+    else { emit "unknown" }
+}
+```
 
 ### Loops
 
@@ -415,10 +440,14 @@ loop i < 6 {
 }
 ```
 
-To walk a list, byte list, string, or dictionary, use `for ... in`:
+To walk a range, list, byte list, string, or dictionary, use `for ... in`:
 
 ```omg
 ;;;omg
+
+for i in 0..4 {             # zero-allocation counted loop (0, 1, 2, 3); `0..=4` includes 4
+    emit i
+}
 
 for name in ["ada", "grace", "linus"] {
     emit f"hello, {name}"
@@ -468,7 +497,16 @@ emit xs                 # [99, 20]
 ```
 
 Use `append` when you build a list one item at a time: `xs := xs + [v]`
-copies the whole list on every step.
+copies the whole list on every step. For concise transforms and
+filtering, **list comprehensions** (and `a..b` / `a..=b` ranges) work
+over any iterable, including 2-variable forms:
+
+```omg
+;;;omg
+
+emit [x * x for x in 1..=5 if x % 2 == 1]      # [1, 9, 25]
+emit [f"{k}={v}" for k, v in {a: 1, b: 2}]     # [a=1, b=2]
+```
 
 Two variables holding the "same" list share it, changing one is
 visible through the other:
@@ -564,7 +602,8 @@ emit length(person)             # 2
 ### Functions
 
 `proc` (short for "procedure") defines a function. `return` returns a
-value (trailing commas are allowed in parameter lists and calls):
+value (or bare `return` to return `none`; trailing commas are allowed in
+parameter lists and calls):
 
 ```omg
 ;;;omg
@@ -696,12 +735,14 @@ emit math.cube(3)       # 27
 ```
 
 The path inside the quotes is **relative to the importing file's
-directory**. The name after `as` is what you'll call it from the other
-file. Imports run the imported file once, and capture its top-level
-`proc` and `alloc` definitions under that name. Unconditional,
-unreassigned, unshadowed top-level imports compile `math.square(5)`
-directly to a direct call with no dict-lookup overhead, and
-`omg --check` verifies module exports and argument counts statically.
+directory**, except paths starting with `std/` which resolve OMG's
+built-in [standard library](#standard-library-std) (with `.omg`
+optional, e.g. `import "std/json" as json`). The name after `as` is what
+you'll call it from the other file. Imports run the imported file once,
+and capture its top-level `proc` and `alloc` definitions under that
+name. Unconditional, unreassigned, unshadowed top-level imports compile
+`math.square(5)` directly to a direct call with no dict-lookup overhead,
+and `omg --check` verifies module exports and argument counts statically.
 
 ### Files
 
@@ -813,6 +854,46 @@ facts x == 3            # AssertionError: assertion failed
 
 ---
 
+## Standard library (`std/`)
+
+OMG ships an 11-module, zero-dependency standard library written in pure
+OMG under [`std/`](std/). Import any module directly with
+`import "std/<name>" as <alias>` (the `.omg` suffix is optional):
+
+| Module | What it provides |
+| ------ | ---------------- |
+| `std/str` | Trimming, splitting, line splitting, joining, searching, counting, replacing, ASCII case conversion, padding, reversing, character predicates |
+| `std/list` | `map`, `filter`, `reduce`, `any`, `all`, `find`, stable O(N log N) `sort` / `sort_by`, `binary_search`, `chunk`, `zip`, `enumerate`, `unique`, `flatten`, `range`, `group_by` |
+| `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
+| `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `clamp`, `gcd`, `lcm`, `is_prime`, `factorial`, `hypot`, `exp`, `log2`, `log10`, `atan`/`atan2`/`asin`/`acos`, `mean`/`median`/`variance`/`stddev`, deterministic `make_rng` (xoshiro128++) |
+| `std/path` | Cross-platform POSIX/Windows `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `is_abs`, `split_parts` |
+| `std/test` | Lightweight `suite(name)` test runner (`check`, `eq`, `ne`, `approx`, `raises`, `summary`, `finish`) |
+| `std/json` | RFC 8259 `parse`, `stringify`, and `pretty` (with `\uXXXX` and UTF-16 surrogate pairs) |
+| `std/bytes` | Hex and RFC 4648 Base64 codecs, little/big-endian `u16`/`u32`/`u64` pack/read/write, `concat`, `find`, repeating-key `xor` |
+| `std/crypto` | FIPS 180-4 `sha256` / `sha256_hex`, RFC 2104 `hmac_sha256` / `hmac_sha256_hex`, IEEE `crc32`, `fnv1a_64`, `constant_time_eq` |
+| `std/csv` | RFC 4180 `parse`, `parse_dicts`, `stringify`, and custom-delimiter variants (`*_with_delim`) |
+| `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
+
+```omg
+;;;omg
+
+import "std/json" as json
+import "std/crypto" as crypto
+import "std/regex" as re
+
+alloc payload := json.parse("{\"user\":\"ada\",\"tags\":[\"omg\",\"v5\"]}")
+emit json.stringify({user: payload.user, count: length(payload.tags)})
+# {"user":"ada","count":2}
+
+emit crypto.sha256_hex("abc")
+# ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+
+emit re.replace_all("\\d+", "v1 -> v25", "#")
+# v# -> v#
+```
+
+---
+
 ## Built-in functions
 
 Always available, no import needed.
@@ -866,6 +947,8 @@ Always available, no import needed.
 | `is_dir(path)`                 | is the path a directory?                              |
 | `read_dir(path)`               | list of entry names (sorted, no `.`/`..`)             |
 | `make_dir(path)`               | create directories (mkdir -p semantics)               |
+| `file_remove(path)`            | delete a file (not a directory); returns `none` (missing/invalid path raises `ValueError`) |
+| `file_rename(old, new)`        | rename or move a file or directory (overwriting an existing destination file); returns `none` |
 | `chmod(path, mode)`            | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
 | **Standard input**             |                                                       |
 | `stdin_readline()`             | read one line from stdin, or `false` on EOF           |
@@ -910,6 +993,7 @@ Always available, no import needed.
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
 | `exit(code)`                   | exit the current process with the given status       |
 | `getpid()`                     | current process ID (useful for unique tempfile names) |
+| `env_get(name)`                | value of environment variable `name` as a string, or `none` if unset |
 | `interrupted()`                | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
 | `executable_path()`            | path of the native OMG executable running the program, or `false` where there is none (in the browser) |
 | **Reflection**                 |                                                       |
@@ -974,9 +1058,13 @@ omg --build foo.omg foo --target linux-x64     # an ELF, from Windows
 omg --build foo.omg foo --target c             # through a C compiler instead
 ```
 
-`--target c` uses the C back end
+`--target c` uses the type-specializing optimizing C back end
 ([`src/backends/native-c.omg`](src/backends/native-c.omg)) and `cc`.
-It is how OMG reaches macOS and ARM, where it is the default.
+Whole-program type inference unboxes proven integer (`int64_t`), float
+(`double`), and boolean locals, globals, parameters, and temporaries,
+emits direct-arity C calls, and eliminates boxing and refcount churn on
+hot byte-list and homogeneous numeric-list indexing. It is how OMG
+reaches macOS and ARM, where it is the default.
 
 You can also static-check a program without running it, or stop at the
 generated source:
@@ -1051,7 +1139,7 @@ omglang/
 │   ├── backends/        bytecode to something that runs without the VM
 │   │   ├── backend.omg      what the back ends share (scope analysis)
 │   │   ├── native-x64.omg   x86-64 back end: machine code, ELF and PE files (`omg --build`)
-│   │   ├── native-c.omg     C back end (`omg --build --target c`, `omg --emit-c`)
+│   │   ├── native-c.omg     optimizing, type-specializing C back end (`omg --build --target c`, `omg --emit-c`)
 │   │   └── native-js.omg    JS back end (`omg --emit-js`, the browser builds)
 │   ├── runtime/         what a built program carries with it
 │   │   ├── x64/             the runtime for machine code, written in OMG
@@ -1061,8 +1149,10 @@ omglang/
 │   └── browser/         entry points of the two web bundles
 │       ├── omg-web.omg      the playground: compiler + VM
 │       └── omg-explorer.omg the compiler explorer: + the C and JS back ends
+├── std/             11-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
+│                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),
-│                    and the runtime files they read (x64/, omg_rt.h, omg_rt.js)
+│                    and the runtime/stdlib copies they read (x64/, std/, omg_rt.h, omg_rt.js)
 ├── scripts/         build and check scripts
 │   ├── build.sh         builds bin/omg and bin/omg.exe from src/
 │   ├── build.ps1        the same build for Windows PowerShell (builds omg.exe)

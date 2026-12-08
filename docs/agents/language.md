@@ -20,8 +20,8 @@ For a gentler tour with more prose, see
   statements. A `;` is a syntax error.
 - Indentation does not matter. Braces delimit blocks.
 - Keywords (cannot be names): `alloc emit if elif else loop for in
-  break continue proc return try except facts import as not and or
-  true false none`.
+  break continue proc return match case try except facts import as not
+  and or true false none`.
 
 ## Values
 
@@ -59,7 +59,9 @@ lists (`[1, a, [2], {k: v}]`); floats always with a `.` (`2.0`,
 
 ```omg
 alloc x := 1            # declare a name (and give it a value)
+alloc [a, b] := [1, 2]  # destructuring declaration (nested patterns and `_` wildcard ok)
 x := x + 1              # assign to a name that exists
+[a, b] := [b, a]        # simultaneous destructuring assignment
 x += 1                  # compound assignment (+= -= *= /= //= %= &= |= ^= <<= >>=)
 alloc xs := [0, 0]
 xs[0] := 5              # store into a list, byte list or dict
@@ -69,7 +71,10 @@ d.key := 5              # same as d["key"] := 5
 emit x                  # print the value and a newline
 
 proc add(a, b,) {       # fixed parameters, no defaults; trailing comma allowed
-    return a + b        # `return` needs a value: `return none`, not `return`
+    if a == 0 {
+        return          # bare `return` returns `none`
+    }
+    return a + b
 }
 add(1, 2,)              # trailing comma allowed; expression statement must be
                         # a call chain starting with a name: f(x), m.h(x), xs[0](x)
@@ -82,6 +87,12 @@ if x < 2 {
     emit "big"
 }
 
+match x {               # structural `==` dispatch; subject evaluated once
+    case 0 { emit "zero" }
+    case 1, 2, 3 { emit "small" }
+    else { emit "other" }
+}
+
 alloc i := 0
 loop i < 3 {            # the only conditional loop (no while)
     i += 1
@@ -89,13 +100,16 @@ loop i < 3 {            # the only conditional loop (no while)
 loop true {             # endless loop
     break
 }
+for k in 0..5 {         # zero-allocation counted range loop (`..` excl, `..=` incl)
+    emit k
+}
 for item in xs {        # list, byte list, string (characters), or dict (keys)
     if item == 0 {
         continue
     }
     emit item
 }
-for idx, item in xs {   # (index, item) on list, byte list, or string
+for idx, item in xs {   # (index, item) on list, byte list, range, or string
     emit f"{idx}: {item}"
 }
 for k, v in d {         # (key, value) on dict, in insertion order
@@ -111,6 +125,7 @@ try { emit d.missing } except { }   # the name may be left out
 
 facts x > 0             # assertion: AssertionError when false
 # import "lib/util.omg" as util     # path relative to this file
+# import "std/json" as json         # standard library module (`.omg` optional)
 ```
 
 Rules:
@@ -120,7 +135,16 @@ Rules:
 - `:=` and compound assignment (`+=`, etc.) to a name that was never
   declared raise UndefinedIdentError when they run. For `a[i] += v` and
   `a.k += v`, the base object and index are evaluated once.
-- `return` outside a proc is a SyntaxError.
+- Destructuring (`alloc [a, [b, _]] := expr` and `[a, b] := expr`)
+  evaluates the right-hand side once, requires a list or byte list
+  (`TypeError` otherwise) of the exact pattern length (`ValueError`
+  otherwise), and supports `_` to discard elements without binding.
+- `return` outside a proc is a SyntaxError. Bare `return` (followed by a
+  newline, `}`, or EOF) returns `none`.
+- `match` evaluates its subject once, tests comma-separated `case`
+  expressions left-to-right with `==` (short-circuiting on the first
+  match), and runs the optional `else` block if none matched. `break`,
+  `continue` and `return` work inside `match` arms.
 - A call to a top-level proc with the wrong number of arguments is a
   SyntaxError at compile time. Through a value (a closure, a module
   member) it is a TypeError at run time.
@@ -131,28 +155,60 @@ Rules:
 
 ## Expressions and precedence
 
-Lowest to highest. Binary operators are left associative.
+Lowest to highest. Binary operators are left associative; the ternary
+conditional `?:` is right associative.
 
 | Level | Operators |
 | ----- | --------- |
-| 1 | `or` |
-| 2 | `and` |
-| 3 | `not` (prefix, logical) |
-| 4 | `== != < <= > >=` |
-| 5 | `\|` |
-| 6 | `^` |
-| 7 | `&` |
-| 8 | `<< >>` |
-| 9 | `+ -` |
-| 10 | `* / // %` |
-| 11 | unary `- + ~` |
-| 12 | postfix: call `f(x)`, index `x[i]`, slice `x[a:b]`, attribute `x.name` |
+| 1 | `cond ? a : b` (ternary conditional, right-associative) |
+| 2 | `or` |
+| 3 | `and` |
+| 4 | `not` (prefix, logical) |
+| 5 | `== != < <= > >= in` and `not in` |
+| 6 | `..` (exclusive range) and `..=` (inclusive range; non-chaining) |
+| 7 | `\|` |
+| 8 | `^` |
+| 9 | `&` |
+| 10 | `<< >>` |
+| 11 | `+ -` |
+| 12 | `* / // %` |
+| 13 | unary `- + ~` |
+| 14 | postfix: call `f(x)`, index `x[i]`, slice `x[a:b]`, attribute `x.name` |
 
-So `not a == b` is `not (a == b)`, `1 << 2 + 1` is `8`, and
+So `not a == b` is `not (a == b)`, `not x in xs` is `not (x in xs)`,
+`1 << 2 + 1` is `8`, `0..1 << 3` is `0..(1 << 3)`, and
 `5 & 3 | 8 ^ 1` is `(5 & 3) | (8 ^ 1)`. Parentheses work as usual.
 
 Comparisons do not chain: `1 < 2 < 3` is `(1 < 2) < 3`, which orders a
 Bool against an Int and raises TypeError.
+
+### Ternary, ranges, membership and comprehensions
+
+- **Ternary (`cond ? a : b`)**: tests truthiness of `cond` and evaluates
+  only the taken branch. Right-associative (`a ? b : c ? d : e` parses
+  as `a ? b : (c ? d : e)`), and newlines are allowed after `?` and `:`.
+- **Ranges (`a..b` / `a..=b`)**: `a..b` is half-open `[a, b)` and
+  `a..=b` is closed `[a, b]`. Both bounds must be Ints (`TypeError`
+  otherwise); empty ranges yield `[]`; ranges cannot be chained
+  (`1..2..3` is a SyntaxError); inclusive bounds up to `INT64_MAX` do
+  not overflow. As a value expression, a range builds a list; directly
+  inside `for i in a..b`, `for idx, v in a..=b`, or a list comprehension,
+  it iterates with zero list allocation.
+- **Membership (`x in c` / `x not in c`)**: always yields a Bool.
+  - Dict / frozen dict: key membership (non-string keys coerce to text,
+    like `d[k]`).
+  - String: substring test (NUL-safe; non-string needle raises TypeError).
+  - List / byte list: structural `==` linear scan.
+  - Range (`x in a..b` / `x in a..=b`): O(1) bounds check with no list
+    allocation (matches exact Int/Float equality; non-numbers return `false`).
+  - Any other right-hand side raises TypeError.
+- **List comprehensions**: `[expr for x in iter]`,
+  `[expr for x in iter if cond]`, and two-variable forms
+  `[expr for i, v in xs]` / `[expr for k, v in d if cond]`. Works on
+  lists, byte lists, strings, dicts, and zero-allocation `a..b` / `a..=b`
+  ranges. Loop variable(s) are scoped to the comprehension (they do not
+  leak or overwrite outer variables, and closures created inside capture
+  each iteration's own value).
 
 ### Arithmetic
 
@@ -280,6 +336,33 @@ emit shapes.area(3)
   or conditional aliases — as well as wrong-arity calls and calls to
   non-proc exports — fall back to dynamic `ATTR` + `CALL_VALUE`.
 
+### Standard library (`std/`)
+
+```omg
+import "std/str" as str          # `.omg` suffix is optional for `std/...`
+import "std/json" as json
+```
+
+Paths starting with `std/` automatically append `.omg` if omitted and
+resolve in order: (1) relative to the importing file, (2) beside the
+running executable (`bin/std/`), (3) relative to `current_dir`, and
+(4) the parent of the executable's directory (`<repo>/std/`). Both
+`"std/str"` and `"std/str.omg"` resolve to the same cached module.
+
+| Module | What it provides |
+| ------ | ---------------- |
+| `std/str` | `trim`, `trim_left`, `trim_right`, `split`, `split_lines`, `join`, `starts_with`, `ends_with`, `contains`, `count`, `replace`, `replace_all`, `to_upper`, `to_lower`, `capitalize`, `repeat`, `pad_left`, `pad_right`, `center`, `chars`, `reverse`, `index_of`, `last_index_of`, `is_space`, `is_digit`, `is_alpha`, `is_alnum`, `is_hex_digit` |
+| `std/list` | `map`, `filter`, `reduce`, `any`, `all`, `find`, `find_index`, `contains`, `index_of`, `count`, `copy`, `reverse`, `concat`, `flatten`, `chunk`, `zip`, `enumerate`, `take`, `drop`, `unique`, `range`, `sum`, `min_val`, `max_val`, stable O(N log N) `sort`/`sort_by`, `binary_search`, `group_by` |
+| `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `is_empty`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
+| `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `min`, `max`, `clamp`, `sign`, `lerp`, `approx_eq`, `gcd`, `lcm`, `is_prime`, `factorial`, `deg_to_rad`, `rad_to_deg`, `hypot`, `exp`, `log2`, `log10`, `atan`, `atan2`, `asin`, `acos`, `mean`, `median`, `variance`, `stddev`, deterministic `make_rng(seed)` (xoshiro128++) |
+| `std/path` | Cross-platform POSIX/Windows `is_abs`, `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `split_parts` |
+| `std/test` | `suite(name)` returning a frozen test harness (`check`, `eq`, `ne`, `approx`, `raises`, `passed`, `failed`, `summary`, `finish`) |
+| `std/json` | RFC 8259 `parse`, `stringify`, `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
+| `std/bytes` | `to_hex`, `from_hex`, RFC 4648 `base64_encode`/`base64_decode`, LE/BE `u16`/`u32`/`u64` pack/read/write, `equal`, `concat`, `find`, repeating-key `xor` |
+| `std/crypto` | FIPS 180-4 `sha256`/`sha256_hex`, RFC 2104 `hmac_sha256`/`hmac_sha256_hex`, IEEE `crc32`, `fnv1a_64`, `constant_time_eq` |
+| `std/csv` | RFC 4180 `parse`, `parse_with_delim`, `parse_dicts`, `parse_dicts_with_delim`, `stringify`, `stringify_with_delim` |
+| `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
+
 ## Errors
 
 - `panic(msg)` and `raise(msg)` raise a RuntimeError with that text.
@@ -373,6 +456,8 @@ list; `[] + b` turns one into a plain list.
 | `file_size(p)`, `file_mtime(p)` | bytes; ms since 1970. Missing path raises ValueError |
 | `read_dir(p)` | sorted entry names, no `.` or `..` |
 | `make_dir(p)` | like `mkdir -p` |
+| `file_remove(p)` | delete a file (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |
+| `file_rename(old, new)` | rename or move a file or directory (overwriting an existing destination file); returns `none`. Failure raises ValueError |
 | `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
 There is no `write_file`: open, write, close.
@@ -390,6 +475,7 @@ There is no `write_file`: open, write, close.
 | `fork()` | Unix fork; ValueError on Windows |
 | `pty_spawn(argv)`, `pty_read(fd)`, `pty_write(fd, s)`, `pty_resize(fd, rows, cols)`, `pty_close(fd)` | pseudo-terminals (Unix only, not in JS) |
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
+| `env_get(name)` | value of environment variable `name` as a string, or `none` if unset (or invalid name) |
 | `executable_path()` | path of the running native executable, `false` where there is none |
 | `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over) |
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
@@ -423,8 +509,7 @@ Do not write these; they do not parse or do not exist:
 
 `while` (use `loop`), `!` (use `not`), `**` (use `pow`), `;`,
 single-quoted strings, slice steps, `null`/`nil` (use `none`),
-default or variadic parameters, bare `return`, Python-style `lambda`
-or arrow functions (use `proc(x) { ... }`), classes, methods on
-strings or lists (`s.upper()`, `xs.push()`), `del` statement (use
-`dict_delete` / `list_pop`), `switch`/`match`, tuples, sets,
-integer-keyed dict literals (`{1: 2}`).
+default or variadic parameters, Python-style `lambda` or arrow
+functions (use `proc(x) { ... }`), classes, methods on strings or lists
+(`s.upper()`, `xs.push()`), `del` statement (use `dict_delete` /
+`list_pop`), tuples, sets, integer-keyed dict literals (`{1: 2}`).

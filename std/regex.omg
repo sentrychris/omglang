@@ -1,0 +1,762 @@
+;;;omg
+
+# std/regex.omg — Linear-time Thompson-NFA regular expression engine.
+#
+# Pure OMG zero-dependency implementation guaranteeing O(N * M) worst-case
+# matching with zero catastrophic backtracking (e.g. `(a+)+b` on long inputs
+# finishes in microseconds).
+#
+# Supported syntax:
+#   - Literals (full Unicode code points)
+#   - `.` (any code point except '\n')
+#   - Anchors: `^` (start of string), `$` (end of string)
+#   - Greedy quantifiers: `*`, `+`, `?` (leftmost-longest match semantics)
+#   - Character classes: `[abc]`, `[a-z0-9_]`, negated `[^0-9]`, escapes `\]`, `\-`
+#   - Shorthands (inside and outside `[...]`): `\d`, `\D`, `\w`, `\W`, `\s`, `\S`
+#   - Escapes: `\.`, `\*`, `\+`, `\?`, `\(`, `\)`, `\[`, `\]`, `\|`, `\^`, `\$`,
+#              `\\`, `\n`, `\t`, `\r`, `\f`, `\v`, `\0`
+#   - Grouping `(...)` and alternation `a|b|c` (arbitrary nesting)
+
+alloc _OP_CHAR         := 1
+alloc _OP_ANY          := 2
+alloc _OP_CLASS        := 3
+alloc _OP_SPLIT        := 4
+alloc _OP_JMP          := 5
+alloc _OP_ANCHOR_START := 6
+alloc _OP_ANCHOR_END   := 7
+alloc _OP_MATCH        := 8
+
+alloc _MAX_GROUP_DEPTH := 128
+
+proc _decode_utf8(s) {
+    alloc raw := string_bytes(s)
+    alloc n := length(raw)
+    alloc cps := []
+    alloc boffs := []
+    alloc i := 0
+    loop i < n {
+        append(boffs, i)
+        alloc b0 := raw[i]
+        if b0 < 0x80 {
+            append(cps, b0)
+            i += 1
+        } elif (b0 & 0xE0) == 0xC0 and i + 1 < n {
+            append(cps, ((b0 & 0x1F) << 6) | (raw[i + 1] & 0x3F))
+            i += 2
+        } elif (b0 & 0xF0) == 0xE0 and i + 2 < n {
+            append(cps, ((b0 & 0x0F) << 12) | ((raw[i + 1] & 0x3F) << 6) | (raw[i + 2] & 0x3F))
+            i += 3
+        } elif (b0 & 0xF8) == 0xF0 and i + 3 < n {
+            append(cps, ((b0 & 0x07) << 18) | ((raw[i + 1] & 0x3F) << 12) | ((raw[i + 2] & 0x3F) << 6) | (raw[i + 3] & 0x3F))
+            i += 4
+        } else {
+            append(cps, b0)
+            i += 1
+        }
+    }
+    append(boffs, n)
+    return {raw: raw, cps: cps, boffs: boffs, len: length(cps)}
+}
+
+proc _emit_state(b, op, val, o1, o2, neg, ranges) {
+    alloc id := length(b.ops)
+    append(b.ops, op)
+    append(b.vals, val)
+    append(b.out1, o1)
+    append(b.out2, o2)
+    append(b.cls_neg, neg)
+    append(b.cls_ranges, ranges)
+    return id
+}
+
+proc _escape_char_code(c) {
+    if c == 110 {
+        return 10
+    }
+    if c == 116 {
+        return 9
+    }
+    if c == 114 {
+        return 13
+    }
+    if c == 102 {
+        return 12
+    }
+    if c == 118 {
+        return 11
+    }
+    if c == 48 {
+        return 0
+    }
+    return c
+}
+
+proc _append_shorthand_ranges(ranges, c) {
+    if c == 100 {
+        # \d
+        append(ranges, 48)
+        append(ranges, 57)
+        return true
+    }
+    if c == 68 {
+        # \D
+        append(ranges, 0)
+        append(ranges, 47)
+        append(ranges, 58)
+        append(ranges, 0x10FFFF)
+        return true
+    }
+    if c == 119 {
+        # \w
+        append(ranges, 48)
+        append(ranges, 57)
+        append(ranges, 65)
+        append(ranges, 90)
+        append(ranges, 95)
+        append(ranges, 95)
+        append(ranges, 97)
+        append(ranges, 122)
+        return true
+    }
+    if c == 87 {
+        # \W
+        append(ranges, 0)
+        append(ranges, 47)
+        append(ranges, 58)
+        append(ranges, 64)
+        append(ranges, 91)
+        append(ranges, 94)
+        append(ranges, 96)
+        append(ranges, 96)
+        append(ranges, 123)
+        append(ranges, 0x10FFFF)
+        return true
+    }
+    if c == 115 {
+        # \s
+        append(ranges, 9)
+        append(ranges, 13)
+        append(ranges, 32)
+        append(ranges, 32)
+        return true
+    }
+    if c == 83 {
+        # \S
+        append(ranges, 0)
+        append(ranges, 8)
+        append(ranges, 14)
+        append(ranges, 31)
+        append(ranges, 33)
+        append(ranges, 0x10FFFF)
+        return true
+    }
+    return false
+}
+
+proc _parse_escape_atom(b) {
+    b.pos += 1
+    if b.pos >= b.plen {
+        panic("regex.compile: trailing backslash at end of pattern")
+    }
+    alloc c := b.pat[b.pos]
+    b.pos += 1
+
+    alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+    if c == 100 {
+        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, false, [48, 57])
+        return {start: s, end: e}
+    }
+    if c == 68 {
+        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, true, [48, 57])
+        return {start: s, end: e}
+    }
+    if c == 119 {
+        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, false, [48, 57, 65, 90, 95, 95, 97, 122])
+        return {start: s, end: e}
+    }
+    if c == 87 {
+        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, true, [48, 57, 65, 90, 95, 95, 97, 122])
+        return {start: s, end: e}
+    }
+    if c == 115 {
+        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, false, [9, 13, 32, 32])
+        return {start: s, end: e}
+    }
+    if c == 83 {
+        alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, true, [9, 13, 32, 32])
+        return {start: s, end: e}
+    }
+    alloc lit := _escape_char_code(c)
+    alloc s := _emit_state(b, _OP_CHAR, lit, e, -1, false, none)
+    return {start: s, end: e}
+}
+
+proc _read_class_single(b) {
+    if b.pos >= b.plen {
+        panic("regex.compile: unclosed character class '['")
+    }
+    alloc c := b.pat[b.pos]
+    b.pos += 1
+    if c == 92 {
+        if b.pos >= b.plen {
+            panic("regex.compile: trailing backslash inside character class")
+        }
+        alloc esc := b.pat[b.pos]
+        b.pos += 1
+        if esc == 100 or esc == 68 or esc == 119 or esc == 87 or esc == 115 or esc == 83 {
+            panic("regex.compile: cannot use shorthand class as range endpoint")
+        }
+        return _escape_char_code(esc)
+    }
+    return c
+}
+
+proc _parse_class(b) {
+    b.pos += 1
+    alloc neg := false
+    if b.pos < b.plen and b.pat[b.pos] == 94 {
+        neg := true
+        b.pos += 1
+    }
+
+    alloc ranges := []
+    alloc first := true
+    alloc closed := false
+
+    loop b.pos < b.plen {
+        alloc c := b.pat[b.pos]
+        if not first and c == 93 {
+            b.pos += 1
+            closed := true
+            break
+        }
+        first := false
+
+        if c == 92 {
+            b.pos += 1
+            if b.pos >= b.plen {
+                panic("regex.compile: trailing backslash inside character class")
+            }
+            alloc esc := b.pat[b.pos]
+            b.pos += 1
+            if _append_shorthand_ranges(ranges, esc) {
+                continue
+            }
+            alloc ch1 := _escape_char_code(esc)
+            if b.pos + 1 < b.plen and b.pat[b.pos] == 45 and b.pat[b.pos + 1] != 93 {
+                b.pos += 1
+                alloc ch2 := _read_class_single(b)
+                if ch2 < ch1 {
+                    panic("regex.compile: invalid character range in '[...]'")
+                }
+                append(ranges, ch1)
+                append(ranges, ch2)
+            } else {
+                append(ranges, ch1)
+                append(ranges, ch1)
+            }
+        } else {
+            b.pos += 1
+            alloc ch1 := c
+            if b.pos + 1 < b.plen and b.pat[b.pos] == 45 and b.pat[b.pos + 1] != 93 {
+                b.pos += 1
+                alloc ch2 := _read_class_single(b)
+                if ch2 < ch1 {
+                    panic("regex.compile: invalid character range in '[...]'")
+                }
+                append(ranges, ch1)
+                append(ranges, ch2)
+            } else {
+                append(ranges, ch1)
+                append(ranges, ch1)
+            }
+        }
+    }
+
+    if not closed {
+        panic("regex.compile: unclosed character class '['")
+    }
+
+    alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+    alloc s := _emit_state(b, _OP_CLASS, 0, e, -1, neg, ranges)
+    return {start: s, end: e}
+}
+
+proc _parse_atom(b, depth) {
+    alloc ch := b.pat[b.pos]
+    if ch == 40 {
+        b.pos += 1
+        alloc inner := _parse_alt(b, depth + 1)
+        if b.pos >= b.plen or b.pat[b.pos] != 41 {
+            panic("regex.compile: unclosed '(' group")
+        }
+        b.pos += 1
+        return inner
+    }
+    if ch == 91 {
+        return _parse_class(b)
+    }
+    if ch == 46 {
+        b.pos += 1
+        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+        alloc s := _emit_state(b, _OP_ANY, 0, e, -1, false, none)
+        return {start: s, end: e}
+    }
+    if ch == 94 {
+        b.pos += 1
+        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+        alloc s := _emit_state(b, _OP_ANCHOR_START, 0, e, -1, false, none)
+        return {start: s, end: e}
+    }
+    if ch == 36 {
+        b.pos += 1
+        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+        alloc s := _emit_state(b, _OP_ANCHOR_END, 0, e, -1, false, none)
+        return {start: s, end: e}
+    }
+    if ch == 92 {
+        return _parse_escape_atom(b)
+    }
+    if ch == 42 or ch == 43 or ch == 63 {
+        panic(f"regex.compile: nothing to repeat at position {b.pos}")
+    }
+    b.pos += 1
+    alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+    alloc s := _emit_state(b, _OP_CHAR, ch, e, -1, false, none)
+    return {start: s, end: e}
+}
+
+proc _parse_quant(b, depth) {
+    alloc atom := _parse_atom(b, depth)
+    if b.pos < b.plen {
+        alloc q := b.pat[b.pos]
+        if q == 42 {
+            b.pos += 1
+            alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+            alloc s := _emit_state(b, _OP_SPLIT, 0, atom.start, e, false, none)
+            b.out1[atom.end] := s
+            atom := {start: s, end: e}
+        } elif q == 43 {
+            b.pos += 1
+            alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+            alloc ls := _emit_state(b, _OP_SPLIT, 0, atom.start, e, false, none)
+            b.out1[atom.end] := ls
+            atom := {start: atom.start, end: e}
+        } elif q == 63 {
+            b.pos += 1
+            alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+            alloc s := _emit_state(b, _OP_SPLIT, 0, atom.start, e, false, none)
+            b.out1[atom.end] := e
+            atom := {start: s, end: e}
+        }
+        if b.pos < b.plen {
+            alloc q2 := b.pat[b.pos]
+            if q2 == 42 or q2 == 43 or q2 == 63 {
+                panic(f"regex.compile: invalid consecutive quantifier at position {b.pos}")
+            }
+        }
+    }
+    return atom
+}
+
+proc _parse_concat(b, depth) {
+    alloc frag := none
+    loop b.pos < b.plen {
+        alloc ch := b.pat[b.pos]
+        if ch == 41 or ch == 124 {
+            break
+        }
+        alloc item := _parse_quant(b, depth)
+        if frag == none {
+            frag := item
+        } else {
+            b.out1[frag.end] := item.start
+            frag := {start: frag.start, end: item.end}
+        }
+    }
+    if frag == none {
+        alloc s := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+        return {start: s, end: s}
+    }
+    return frag
+}
+
+proc _parse_alt(b, depth) {
+    if depth > _MAX_GROUP_DEPTH {
+        panic("regex.compile: maximum group nesting depth exceeded")
+    }
+    alloc left := _parse_concat(b, depth)
+    loop b.pos < b.plen and b.pat[b.pos] == 124 {
+        b.pos += 1
+        alloc right := _parse_concat(b, depth)
+        alloc s := _emit_state(b, _OP_SPLIT, 0, left.start, right.start, false, none)
+        alloc e := _emit_state(b, _OP_JMP, 0, -1, -1, false, none)
+        b.out1[left.end] := e
+        b.out1[right.end] := e
+        left := {start: s, end: e}
+    }
+    return left
+}
+
+# Compile a regular expression pattern string into a reusable Thompson-NFA structure.
+# Raises RuntimeError via panic() on invalid syntax (unmatched parens/brackets,
+# bad ranges, dangling quantifiers, trailing backslash).
+proc compile(pattern) {
+    if type_of(pattern) != 4 {
+        panic("regex.compile: pattern must be a string")
+    }
+    alloc dec := _decode_utf8(pattern)
+    alloc b := {
+        pat: dec.cps,
+        plen: dec.len,
+        pos: 0,
+        ops: [],
+        vals: [],
+        out1: [],
+        out2: [],
+        cls_neg: [],
+        cls_ranges: [],
+    }
+    alloc frag := _parse_alt(b, 0)
+    if b.pos < b.plen {
+        panic(f"regex.compile: unexpected ')' at position {b.pos}")
+    }
+    b.ops[frag.end] := _OP_MATCH
+    return freeze({
+        __omg_regex: true,
+        pattern: pattern,
+        start: frag.start,
+        match_state: frag.end,
+        num_states: length(b.ops),
+        ops: b.ops,
+        vals: b.vals,
+        out1: b.out1,
+        out2: b.out2,
+        cls_neg: b.cls_neg,
+        cls_ranges: b.cls_ranges,
+    })
+}
+
+proc _ensure_compiled(pat) {
+    alloc t := type_of(pat)
+    if t == 4 {
+        return compile(pat)
+    }
+    if t == 6 and has_key(pat, "__omg_regex") {
+        return pat
+    }
+    panic("regex: expected a pattern string or compiled regex")
+    return none
+}
+
+proc _match_class(ch, neg, ranges) {
+    alloc matched := false
+    alloc i := 0
+    alloc rlen := length(ranges)
+    loop i < rlen {
+        if ch >= ranges[i] and ch <= ranges[i + 1] {
+            matched := true
+            break
+        }
+        i += 2
+    }
+    if neg {
+        return not matched
+    }
+    return matched
+}
+
+proc _add_eps(state_id, start_pos, at_pos, text_len, gen_arr, start_arr, state_list, gen_id, eps_stack, ops, out1, out2) {
+    list_truncate(eps_stack, 0)
+    append(eps_stack, state_id)
+    loop length(eps_stack) > 0 {
+        alloc s := list_pop(eps_stack)
+        if gen_arr[s] == gen_id {
+            continue
+        }
+        gen_arr[s] := gen_id
+        start_arr[s] := start_pos
+        alloc op := ops[s]
+        if op == _OP_JMP {
+            alloc t := out1[s]
+            if t >= 0 {
+                append(eps_stack, t)
+            }
+        } elif op == _OP_SPLIT {
+            if out2[s] >= 0 {
+                append(eps_stack, out2[s])
+            }
+            if out1[s] >= 0 {
+                append(eps_stack, out1[s])
+            }
+        } elif op == _OP_ANCHOR_START {
+            if at_pos == 0 and out1[s] >= 0 {
+                append(eps_stack, out1[s])
+            }
+        } elif op == _OP_ANCHOR_END {
+            if at_pos == text_len and out1[s] >= 0 {
+                append(eps_stack, out1[s])
+            }
+        } else {
+            append(state_list, s)
+        }
+    }
+    return none
+}
+
+# Find the leftmost-longest match starting at or after `search_from` (code-point index).
+# Returns `none` or `[start, end]`. Runs in strictly O(N * M) time.
+proc _search_from(re, cps, n, search_from) {
+    alloc num_states := re.num_states
+    alloc ops := re.ops
+    alloc vals := re.vals
+    alloc out1 := re.out1
+    alloc out2 := re.out2
+    alloc cls_neg := re.cls_neg
+    alloc cls_ranges := re.cls_ranges
+    alloc start_state := re.start
+    alloc match_state := re.match_state
+
+    alloc curr_gen := list_repeat(0, num_states)
+    alloc curr_start := list_repeat(0, num_states)
+    alloc next_gen := list_repeat(0, num_states)
+    alloc next_start := list_repeat(0, num_states)
+    alloc curr_list := []
+    alloc next_list := []
+    alloc eps_stack := []
+
+    alloc gen := 1
+    alloc cur_g := gen
+    alloc best_start := -1
+    alloc best_end := -1
+    alloc pos := search_from
+
+    loop pos <= n {
+        if best_start == -1 {
+            _add_eps(start_state, pos, pos, n, curr_gen, curr_start, curr_list, cur_g, eps_stack, ops, out1, out2)
+        }
+
+        if curr_gen[match_state] == cur_g {
+            alloc ms := curr_start[match_state]
+            if best_start == -1 or ms < best_start or (ms == best_start and pos > best_end) {
+                best_start := ms
+                best_end := pos
+            }
+        }
+
+        if pos == n {
+            break
+        }
+
+        gen += 1
+        alloc nxt_g := gen
+        list_truncate(next_list, 0)
+        alloc ch := cps[pos]
+        alloc clen := length(curr_list)
+        alloc ci := 0
+        loop ci < clen {
+            alloc s := curr_list[ci]
+            alloc st := curr_start[s]
+            if best_start == -1 or st <= best_start {
+                alloc op := ops[s]
+                alloc ok := false
+                if op == _OP_CHAR {
+                    ok := (ch == vals[s])
+                } elif op == _OP_ANY {
+                    ok := (ch != 10)
+                } elif op == _OP_CLASS {
+                    ok := _match_class(ch, cls_neg[s], cls_ranges[s])
+                }
+                if ok {
+                    _add_eps(out1[s], st, pos + 1, n, next_gen, next_start, next_list, nxt_g, eps_stack, ops, out1, out2)
+                }
+            }
+            ci += 1
+        }
+
+        alloc tmp_g := curr_gen
+        curr_gen := next_gen
+        next_gen := tmp_g
+
+        alloc tmp_s := curr_start
+        curr_start := next_start
+        next_start := tmp_s
+
+        alloc tmp_l := curr_list
+        curr_list := next_list
+        next_list := tmp_l
+
+        cur_g := nxt_g
+
+        if best_start != -1 and length(curr_list) == 0 {
+            break
+        }
+
+        pos += 1
+    }
+
+    if best_start < 0 {
+        return none
+    }
+    return [best_start, best_end]
+}
+
+# Return true if `pattern` (a string or compiled regex) matches anywhere in `text`.
+proc is_match(pattern, text) {
+    if type_of(text) != 4 {
+        panic("regex.is_match: text must be a string")
+    }
+    alloc re := _ensure_compiled(pattern)
+    alloc dec := _decode_utf8(text)
+    return _search_from(re, dec.cps, dec.len, 0) != none
+}
+
+# Find the first (leftmost-longest) match of `pattern` in `text`.
+# Returns `none` if no match exists, or `{"start": i, "end": j, "text": text[i:j]}`
+# where `i` and `j` are Unicode code-point indices.
+proc find(pattern, text) {
+    if type_of(text) != 4 {
+        panic("regex.find: text must be a string")
+    }
+    alloc re := _ensure_compiled(pattern)
+    alloc dec := _decode_utf8(text)
+    alloc span := _search_from(re, dec.cps, dec.len, 0)
+    if span == none {
+        return none
+    }
+    alloc s := span[0]
+    alloc e := span[1]
+    alloc sub := bytes_to_string(dec.raw[dec.boffs[s]:dec.boffs[e]])
+    return {start: s, end: e, text: sub}
+}
+
+# Find all non-overlapping matches of `pattern` in `text`, returning a list of
+# match dicts `{"start": i, "end": j, "text": text[i:j]}`.
+# Zero-width matches advance the search position by 1 code point to prevent infinite loops.
+proc find_all(pattern, text) {
+    if type_of(text) != 4 {
+        panic("regex.find_all: text must be a string")
+    }
+    alloc re := _ensure_compiled(pattern)
+    alloc dec := _decode_utf8(text)
+    alloc raw := dec.raw
+    alloc cps := dec.cps
+    alloc boffs := dec.boffs
+    alloc n := dec.len
+
+    alloc out := []
+    alloc pos := 0
+    loop pos <= n {
+        alloc span := _search_from(re, cps, n, pos)
+        if span == none {
+            break
+        }
+        alloc s := span[0]
+        alloc e := span[1]
+        alloc sub := bytes_to_string(raw[boffs[s]:boffs[e]])
+        append(out, {start: s, end: e, text: sub})
+        if e > s {
+            pos := e
+        } else {
+            pos := e + 1
+        }
+    }
+    return out
+}
+
+# Replace the first match of `pattern` in `text` with `repl`.
+# Returns `text` unchanged if no match is found.
+proc replace(pattern, text, repl) {
+    if type_of(text) != 4 or type_of(repl) != 4 {
+        panic("regex.replace: text and repl must be strings")
+    }
+    alloc re := _ensure_compiled(pattern)
+    alloc dec := _decode_utf8(text)
+    alloc span := _search_from(re, dec.cps, dec.len, 0)
+    if span == none {
+        return text
+    }
+    alloc raw := dec.raw
+    alloc boffs := dec.boffs
+    alloc head := bytes_to_string(raw[0:boffs[span[0]]])
+    alloc tail := bytes_to_string(raw[boffs[span[1]]:boffs[dec.len]])
+    return head + repl + tail
+}
+
+# Replace all non-overlapping matches of `pattern` in `text` with `repl`.
+proc replace_all(pattern, text, repl) {
+    if type_of(text) != 4 or type_of(repl) != 4 {
+        panic("regex.replace_all: text and repl must be strings")
+    }
+    alloc re := _ensure_compiled(pattern)
+    alloc dec := _decode_utf8(text)
+    alloc raw := dec.raw
+    alloc cps := dec.cps
+    alloc boffs := dec.boffs
+    alloc n := dec.len
+
+    alloc parts := []
+    alloc last := 0
+    alloc pos := 0
+    alloc matched_any := false
+
+    loop pos <= n {
+        alloc span := _search_from(re, cps, n, pos)
+        if span == none {
+            break
+        }
+        matched_any := true
+        alloc s := span[0]
+        alloc e := span[1]
+        append(parts, bytes_to_string(raw[boffs[last]:boffs[s]]))
+        append(parts, repl)
+        last := e
+        if e > s {
+            pos := e
+        } else {
+            pos := e + 1
+        }
+    }
+
+    if not matched_any {
+        return text
+    }
+    append(parts, bytes_to_string(raw[boffs[last]:boffs[n]]))
+    return list_join(parts, "")
+}
+
+# Split `text` into a list of substrings separated by matches of `pattern`.
+proc split(pattern, text) {
+    if type_of(text) != 4 {
+        panic("regex.split: text must be a string")
+    }
+    alloc re := _ensure_compiled(pattern)
+    alloc dec := _decode_utf8(text)
+    alloc raw := dec.raw
+    alloc cps := dec.cps
+    alloc boffs := dec.boffs
+    alloc n := dec.len
+
+    alloc out := []
+    alloc last := 0
+    alloc pos := 0
+
+    loop pos <= n {
+        alloc span := _search_from(re, cps, n, pos)
+        if span == none {
+            break
+        }
+        alloc s := span[0]
+        alloc e := span[1]
+        append(out, bytes_to_string(raw[boffs[last]:boffs[s]]))
+        last := e
+        if e > s {
+            pos := e
+        } else {
+            pos := e + 1
+        }
+    }
+
+    append(out, bytes_to_string(raw[boffs[last]:boffs[n]]))
+    return out
+}

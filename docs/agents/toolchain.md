@@ -55,28 +55,48 @@ State lives in `cc_*` globals; `compile_reset` clears them.
   standard escapes). Handles `0x`/`0o`/`0b` literals, `_` digit
   separators, and `f"..."` (`FSTR`) tokens.
 - **Parser** `parse_program` → `parse_stmt`, and expressions by
-  precedence: `parse_expr` → `parse_or` → `parse_and` → `parse_not` →
-  `parse_cmp` → `parse_bor` → `parse_bxor` → `parse_band` →
-  `parse_shift` → `parse_add` → `parse_mul` → `parse_unary` →
-  `parse_postfix` → `parse_primary`. Each returns `[node, next_index]`.
+  precedence: `parse_expr` (ternary `?:`) → `parse_or` → `parse_and` →
+  `parse_not` → `parse_cmp` (`== != < <= > >= in not in`) →
+  `parse_range` (`..` / `..=`) → `parse_bor` → `parse_bxor` →
+  `parse_band` → `parse_shift` → `parse_add` → `parse_mul` →
+  `parse_unary` → `parse_postfix` → `parse_primary`. Each returns
+  `[node, next_index]`.
 - **AST**: lists tagged by their first element, line last. Expressions
-  `num fnum str fstr bool none anon_func id list dict bin unary call
-  index slice dot`; statements `decl assign aug_assign index_assign
+  `num fnum str fstr bool none anon_func id list list_comp dict ternary
+  range in not_in bin unary call index slice dot`; statements `decl
+  destr_decl assign destr_assign aug_assign index_assign
   aug_index_assign attr_assign aug_attr_assign emit if loop for break
-  continue func return try facts import expr_stmt block`.
+  continue func return match try facts import expr_stmt block` (plus
+  `pattern` for destructuring targets).
 - **Code generation** `compile_stmt`, `compile_expr`,
   `compile_function_body`, `compile_import`. Instructions are
   `[OPNAME, payload]`. Name resolution: `cc_resolve_load`,
   `cc_resolve_store`; builtins: `cc_builtins`, `cc_is_builtin`;
   `panic`/`raise` → `cc_raise_kind`; reserved globals `args`,
-  `module_file`, `current_dir` → `cc_is_reserved`. Static import call
-  lowering: `cc_find_safe_import_aliases` and
-  `cc_resolve_static_import_call` compile unconditional, unreassigned,
-  unshadowed top-level `alias.proc(...)` calls (with matching arity)
-  directly to `CALL`/`TCALL`, falling back to `ATTR` + `CALL_VALUE`
-  otherwise. All syntax ergonomics (`none`, compound assignment,
-  `f"..."`, `for k, v`, anonymous `proc`, etc.) lower here to existing
-  opcodes with no bytecode format change.
+  `module_file`, `current_dir` → `cc_is_reserved`.
+  - **Constant folding & dead-branch elimination**: `cc_const_val` /
+    `cc_emit_const` evaluate pure compile-time literal expressions
+    (integers, strings, booleans, `none`, short-circuit `and`/`or`,
+    ternary `?:`) without ever folding runtime errors (overflow, divide
+    by zero, bad shift counts, type errors), and `if`/`elif`/ternary
+    skip unreachable constant branches.
+  - **`std/` import resolution**: `cc_resolve_import_path` resolves
+    regular imports relative to the importing file; for `std/...`
+    imports it appends `.omg` if omitted and searches relative to the
+    importing file, beside the running executable (`bin/std/`),
+    relative to `current_dir`, and in the executable's parent directory
+    (`<repo>/std/`).
+  - **Static import call lowering**: `cc_find_safe_import_aliases` and
+    `cc_resolve_static_import_call` compile unconditional, unreassigned,
+    unshadowed top-level `alias.proc(...)` calls (with matching arity)
+    directly to `CALL`/`TCALL`, falling back to `ATTR` + `CALL_VALUE`
+    otherwise.
+  - All Wave 5 syntax features (ranges with zero-allocation `for` and
+    O(1) `in`, `in`/`not in`, ternary `?:`, list comprehensions,
+    destructuring, bare `return`, `match`/`case`) and earlier ergonomics
+    (`none`, compound assignment, `f"..."`, `for k, v`, anonymous
+    `proc`) lower here to existing opcodes with no bytecode format
+    change.
 - **Writer** `encode_instr`, `write_bytecode` (writes into a byte-list
   `wb_buf` and uses `O(F log F)` merge sort and dict-backed tables,
   making compiling `src/omg.omg` ~11x faster than the earlier quadratic
@@ -239,16 +259,40 @@ linked.
 ### C: `src/backends/native-c.omg` + `src/runtime/omg_rt.h`
 
 `generate(code, funcs, src_files, src_lines, runtime_header,
-source_path)` writes one C file with `omg_rt.h` pasted at the top.
-`emit_c_for_instr` translates each instruction; `stack_need` sizes each
-proc's value stack; `emit_builtin` maps builtins to `omg_builtin_*`
-functions. Strings use length-tracked `OmgStr` (preserving embedded NUL
-bytes across strings, dicts, and I/O), and checked 64-bit integer
-arithmetic, exact int/float/NaN comparisons, and full Unicode
-`chr`/`ascii` match the VM and x86-64 back ends. Reference counting
-through `omg_assign`; `try` is `setjmp`/`longjmp` (procs with `try`
-keep locals `volatile`). Needs a GNU-compatible C compiler. It is the
-route for macOS and other systems, and the bootstrap for them.
+source_path)` writes one self-contained C file with `omg_rt.h` pasted
+at the top. It is an optimizing, whole-program type-specializing back
+end:
+
+- **Whole-program type analysis (`analyze_program`)**: runs a
+  fixed-point dataflow pass (`infer_body_pass`) over top-level code and
+  all procs using the type lattice `TY_UNSET`, `TY_INT`, `TY_BOOL`,
+  `TY_FLOAT`, `TY_BYTES`, `TY_EMPTY_LIST`, `TY_INT_LIST`,
+  `TY_FLOAT_LIST`, `TY_LIST`, `TY_ANY`, plus definite-initialization
+  analysis (`compute_local_always_init`) and indirect call-site scanning
+  (`scan_call_values_body`).
+- **Direct-arity specialized functions (`omg_dN`)**: top-level procs
+  without closure captures emit a specialized direct-arity C function
+  `omg_dN` whose proven scalar parameters, return value, locals, and
+  always-initialized globals are unboxed to `int64_t` (`TY_INT`),
+  `double` (`TY_FLOAT`), or `int` (`TY_BOOL`), alongside a generic
+  `OmgFn` wrapper `omg_pN` for indirect `CALL_VALUE` calls.
+- **Scalar-temporary & borrowed-indexing fast emitter
+  (`emit_body_fast`)**: tracks per-depth virtual slot kinds (`SK_INT`,
+  `SK_BOOL`, `SK_FLOAT`, `SK_VAL`, and borrowed container slots
+  `SK_BYTES_BORROW`, `SK_INTLIST_BORROW`, `SK_FLOATLIST_BORROW`,
+  `SK_LIST_BORROW`) using depth-indexed scalar temporaries so hot loops
+  and byte-list / homogeneous numeric-list indexing run with zero
+  boxing and zero reference-count churn. Functions with `try`/`except`
+  or dynamic features fall back to the classic `Value`-stack emitter
+  (`emit_body_classic`, with `volatile` locals around `setjmp`/`longjmp`).
+- **Runtime parity**: `builtin_c_name` maps builtins to `omg_builtin_*`
+  functions in `omg_rt.h`. Strings use length-tracked `OmgStr`
+  (preserving embedded NUL bytes across strings, dicts, and I/O), and
+  checked 64-bit integer arithmetic, exact int/float/NaN comparisons,
+  and full Unicode `chr`/`ascii` match the VM and x86-64 back ends.
+  Reference counting goes through `omg_assign`. Needs a GNU-compatible
+  C compiler. It is the route for macOS and other systems, and the
+  bootstrap for them.
 
 ### JavaScript: `src/backends/native-js.omg` + `src/runtime/omg_rt.js`
 

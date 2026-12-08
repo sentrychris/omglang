@@ -52,11 +52,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   try it rather than claiming it works.
 - The browser's window has only been run headless under Wine.
 
-## Rough edges
-
-- The web explorer shows compile errors as
-  `RuntimeError: SyntaxError: ...` (a doubled prefix).
-
 ## Behaviour that is intended
 
 - A nested proc that uses an enclosing local declared further down is
