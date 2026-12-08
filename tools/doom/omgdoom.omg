@@ -1,0 +1,1951 @@
+;;;omg
+# OMG-DOOM: Neon Citadel — 60+ FPS 3D Textured Raycaster Engine, Dynamic
+# Lighting, Z-Buffered Sprite Renderer, HUD, Minimap, and Native Window/Audio
+# Driver (100% pure OMG).
+#
+# Run:
+#   bin/omg --build tools/doom/omgdoom.omg omgdoom
+#   ./omgdoom                         # Play with live 22.05 kHz stereo audio
+#   ./omgdoom --level 3               # Jump straight to E1M3: Neon Citadel
+#   ./omgdoom --bench 180             # Headless 180-frame performance benchmark
+#   ./omgdoom --screenshot out.ppm [--level N] [--fire] [--step K]
+
+import "textures.omg" as tex
+import "audio.omg" as snd
+import "world.omg" as world
+
+# ============================================================================
+# Framebuffer & Window Constants
+# ============================================================================
+
+alloc FB_W := 320
+alloc FB_H := 200
+alloc VIEW_H := 164
+alloc HALF_H := 82
+alloc HUD_Y := 164
+alloc HUD_H := 36
+alloc WIN_W := 960
+alloc WIN_H := 600
+
+# ============================================================================
+# General Helpers
+# ============================================================================
+
+proc clamp_i(v, lo, hi) {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+proc clamp_f(v, lo, hi) {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+proc parse_int_safe(s, fallback) {
+    try {
+        return int(s)
+    } except {
+        return fallback
+    }
+}
+
+# Replaces multi-byte UTF-8 dashes (e.g. em-dash) with ASCII '-' so the 5x7
+# bitmap font renders cleanly and centers accurately.
+proc sanitize_hud_text(s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc out := []
+    alloc i := 0
+    loop i < n {
+        alloc b := bs[i]
+        if b < 128 {
+            append(out, b)
+            i += 1
+        } elif b == 226 and i + 2 < n and bs[i + 1] == 128 and (bs[i + 2] == 147 or bs[i + 2] == 148) {
+            append(out, 45)
+            i += 3
+        } else {
+            append(out, 32)
+            i += 1
+        }
+    }
+    return bytes_to_string(to_bytes(out))
+}
+
+proc normalize_key(name) {
+    if length(name) == 1 {
+        alloc c := ascii(name)
+        if c >= 65 and c <= 90 {
+            return chr(c + 32)
+        }
+    }
+    return name
+}
+
+proc is_emissive_sprite(skey) {
+    match skey {
+        case "fireball", "plasma", "torch_0", "torch_1", "keycard", "imp_hurt", "drone_hurt", "boss_hurt" {
+            return true
+        }
+        else {
+            return false
+        }
+    }
+}
+
+# ============================================================================
+# Pure-Integer Hot Rasterizer Kernels (Native x86-64 Int Fast-Path!)
+# ============================================================================
+
+# Wall column with 1-line SWAR RGB shading (k in 0..256) and 16.16 fixed-point V.
+proc raster_wall_swar(fb, tpx, x, draw_start, draw_end, tex_x, tex_pos, tex_step, k) {
+    alloc idx := draw_start * 320 + x
+    alloc tp := tex_pos
+    for _ in draw_start..draw_end {
+        alloc ty := (tp >> 16) & 63
+        tp += tex_step
+        alloc c := tpx[(ty << 6) | tex_x]
+        fb[idx] := ((((c & 0xFF00FF) * k) >> 8) & 0xFF00FF) | ((((c & 0x00FF00) * k) >> 8) & 0x00FF00)
+        idx += 320
+    }
+}
+
+# Wall column with dynamic colored light multiplier (kr, kg, kb) + warm bounce.
+proc raster_wall_lit(fb, tpx, x, draw_start, draw_end, tex_x, tex_pos, tex_step, kr, kg, kb, ar, ag, ab) {
+    alloc idx := draw_start * 320 + x
+    alloc tp := tex_pos
+    for _ in draw_start..draw_end {
+        alloc ty := (tp >> 16) & 63
+        tp += tex_step
+        alloc c := tpx[(ty << 6) | tex_x]
+        alloc r := ((((c >> 16) & 255) * kr) >> 8) + ar
+        alloc g := ((((c >> 8) & 255) * kg) >> 8) + ag
+        alloc b := (((c & 255) * kb) >> 8) + ab
+        if r > 255 {
+            r := 255
+        }
+        if g > 255 {
+            g := 255
+        }
+        if b > 255 {
+            b := 255
+        }
+        fb[idx] := (r << 16) | (g << 8) | b
+        idx += 320
+    }
+}
+
+# Mirrored floor + ceiling scanline with 16.16 fixed-point stepping, wall-occlusion
+# skip (p > wall_half[x]), and 1-line SWAR fog shading.
+proc raster_floor_ceil_swar(fb, fl_tex, cl_tex, wall_half, p, row_c, row_f, fx0, fy0, step_x, step_y, k_fl, k_cl) {
+    alloc fx := fx0
+    alloc fy := fy0
+    for x in 0..320 {
+        if p > wall_half[x] {
+            alloc tidx := (((fy >> 16) & 63) << 6) | ((fx >> 16) & 63)
+            alloc cf := fl_tex[tidx]
+            alloc cc := cl_tex[tidx]
+            fb[row_f + x] := ((((cf & 0xFF00FF) * k_fl) >> 8) & 0xFF00FF) | ((((cf & 0x00FF00) * k_fl) >> 8) & 0x00FF00)
+            fb[row_c + x] := ((((cc & 0xFF00FF) * k_cl) >> 8) & 0xFF00FF) | ((((cc & 0x00FF00) * k_cl) >> 8) & 0x00FF00)
+        }
+        fx += step_x
+        fy += step_y
+    }
+}
+
+# Mirrored floor + ceiling scanline with colored torch/portal/muzzle glow.
+proc raster_floor_ceil_lit(fb, fl_tex, cl_tex, wall_half, p, row_c, row_f, fx0, fy0, step_x, step_y, kr_f, kg_f, kb_f, kr_c, kg_c, kb_c, ar, ag, ab) {
+    alloc fx := fx0
+    alloc fy := fy0
+    for x in 0..320 {
+        if p > wall_half[x] {
+            alloc tidx := (((fy >> 16) & 63) << 6) | ((fx >> 16) & 63)
+            alloc cf := fl_tex[tidx]
+            alloc rf := ((((cf >> 16) & 255) * kr_f) >> 8) + ar
+            alloc gf := ((((cf >> 8) & 255) * kg_f) >> 8) + ag
+            alloc bf := (((cf & 255) * kb_f) >> 8) + ab
+            if rf > 255 {
+                rf := 255
+            }
+            if gf > 255 {
+                gf := 255
+            }
+            if bf > 255 {
+                bf := 255
+            }
+            fb[row_f + x] := (rf << 16) | (gf << 8) | bf
+
+            alloc cc := cl_tex[tidx]
+            alloc rc := ((((cc >> 16) & 255) * kr_c) >> 8) + (ar >> 1)
+            alloc gc := ((((cc >> 8) & 255) * kg_c) >> 8) + (ag >> 1)
+            alloc bc := (((cc & 255) * kb_c) >> 8) + (ab >> 1)
+            if rc > 255 {
+                rc := 255
+            }
+            if gc > 255 {
+                gc := 255
+            }
+            if bc > 255 {
+                bc := 255
+            }
+            fb[row_c + x] := (rc << 16) | (gc << 8) | bc
+        }
+        fx += step_x
+        fy += step_y
+    }
+}
+
+# Single vertical sprite stripe with SWAR shading (skips -1 transparent pixels).
+proc raster_sprite_col_swar(fb, spr_px, stripe, y0, y1, tex_x, v_pos, v_step, k) {
+    alloc idx := y0 * 320 + stripe
+    alloc vp := v_pos
+    for _ in y0..y1 {
+        alloc ty := (vp >> 16) & 31
+        vp += v_step
+        alloc c := spr_px[(ty << 5) | tex_x]
+        if c >= 0 {
+            if k >= 256 {
+                fb[idx] := c
+            } else {
+                fb[idx] := ((((c & 0xFF00FF) * k) >> 8) & 0xFF00FF) | ((((c & 0x00FF00) * k) >> 8) & 0x00FF00)
+            }
+        }
+        idx += 320
+    }
+}
+
+# Single vertical sprite stripe with colored dynamic lighting.
+proc raster_sprite_col_lit(fb, spr_px, stripe, y0, y1, tex_x, v_pos, v_step, kr, kg, kb, ar, ag, ab) {
+    alloc idx := y0 * 320 + stripe
+    alloc vp := v_pos
+    for _ in y0..y1 {
+        alloc ty := (vp >> 16) & 31
+        vp += v_step
+        alloc c := spr_px[(ty << 5) | tex_x]
+        if c >= 0 {
+            alloc r := ((((c >> 16) & 255) * kr) >> 8) + ar
+            alloc g := ((((c >> 8) & 255) * kg) >> 8) + ag
+            alloc b := (((c & 255) * kb) >> 8) + ab
+            if r > 255 {
+                r := 255
+            }
+            if g > 255 {
+                g := 255
+            }
+            if b > 255 {
+                b := 255
+            }
+            fb[idx] := (r << 16) | (g << 8) | b
+        }
+        idx += 320
+    }
+}
+
+# Draws an 80x56 weapon frame cleanly 2x (160x112) clipped strictly above HUD_Y.
+proc blit_weapon_2x(fb, wpx, ww, wh, dst_x, dst_y, warm) {
+    for sy in 0..wh {
+        alloc py0 := dst_y + (sy << 1)
+        if py0 >= VIEW_H {
+            break
+        }
+        if py0 + 1 < 0 {
+            continue
+        }
+        alloc srow := sy * ww
+        alloc r0 := py0 * 320
+        alloc r1 := r0 + 320
+        alloc draw0 := py0 >= 0
+        alloc draw1 := (py0 + 1) >= 0 and (py0 + 1) < VIEW_H
+        for sx in 0..ww {
+            alloc c := wpx[srow + sx]
+            if c >= 0 {
+                if warm > 0 {
+                    alloc r := ((c >> 16) & 255) + warm
+                    alloc g := ((c >> 8) & 255) + (warm >> 1)
+                    alloc b := (c & 255) + (warm >> 3)
+                    if r > 255 {
+                        r := 255
+                    }
+                    if g > 255 {
+                        g := 255
+                    }
+                    if b > 255 {
+                        b := 255
+                    }
+                    c := (r << 16) | (g << 8) | b
+                }
+                alloc px0 := dst_x + (sx << 1)
+                if px0 >= 0 and px0 < 320 {
+                    if draw0 {
+                        fb[r0 + px0] := c
+                    }
+                    if draw1 {
+                        fb[r1 + px0] := c
+                    }
+                }
+                alloc px1 := px0 + 1
+                if px1 >= 0 and px1 < 320 {
+                    if draw0 {
+                        fb[r0 + px1] := c
+                    }
+                    if draw1 {
+                        fb[r1 + px1] := c
+                    }
+                }
+            }
+        }
+    }
+}
+
+# ============================================================================
+# Fast 2D Framebuffer Primitives (HUD, Minimap, Vignettes & Overlays)
+# ============================================================================
+
+proc fill_rect(fb, x0, y0, w, h, col) {
+    alloc sx := clamp_i(x0, 0, FB_W)
+    alloc sy := clamp_i(y0, 0, FB_H)
+    alloc ex := clamp_i(x0 + w, 0, FB_W)
+    alloc ey := clamp_i(y0 + h, 0, FB_H)
+    for y in sy..ey {
+        alloc row := y * 320
+        for x in sx..ex {
+            fb[row + x] := col
+        }
+    }
+}
+
+proc dim_rect(fb, x0, y0, w, h, k) {
+    alloc sx := clamp_i(x0, 0, FB_W)
+    alloc sy := clamp_i(y0, 0, FB_H)
+    alloc ex := clamp_i(x0 + w, 0, FB_W)
+    alloc ey := clamp_i(y0 + h, 0, FB_H)
+    alloc kk := clamp_i(k, 0, 256)
+    for y in sy..ey {
+        alloc row := y * 320
+        for x in sx..ex {
+            alloc c := fb[row + x]
+            fb[row + x] := ((((c & 0xFF00FF) * kk) >> 8) & 0xFF00FF) | ((((c & 0x00FF00) * kk) >> 8) & 0x00FF00)
+        }
+    }
+}
+
+proc dim_tint_rect(fb, x0, y0, w, h, k, ar, ag, ab) {
+    alloc sx := clamp_i(x0, 0, FB_W)
+    alloc sy := clamp_i(y0, 0, FB_H)
+    alloc ex := clamp_i(x0 + w, 0, FB_W)
+    alloc ey := clamp_i(y0 + h, 0, FB_H)
+    alloc kk := clamp_i(k, 0, 256)
+    for y in sy..ey {
+        alloc row := y * 320
+        for x in sx..ex {
+            alloc c := fb[row + x]
+            alloc r := ((((c >> 16) & 255) * kk) >> 8) + ar
+            alloc g := ((((c >> 8) & 255) * kk) >> 8) + ag
+            alloc b := (((c & 255) * kk) >> 8) + ab
+            if r > 255 {
+                r := 255
+            }
+            if g > 255 {
+                g := 255
+            }
+            if b > 255 {
+                b := 255
+            }
+            fb[row + x] := (r << 16) | (g << 8) | b
+        }
+    }
+}
+
+proc draw_box_border(fb, x0, y0, w, h, col) {
+    fill_rect(fb, x0, y0, w, 1, col)
+    fill_rect(fb, x0, y0 + h - 1, w, 1, col)
+    fill_rect(fb, x0, y0, 1, h, col)
+    fill_rect(fb, x0 + w - 1, y0, 1, h, col)
+}
+
+proc draw_edge_vignette(fb, thickness, max_alpha, tr, tg, tb) {
+    # Top and bottom viewport strips
+    for i in 0..thickness {
+        alloc a := ((thickness - i) * max_alpha) // thickness
+        alloc inv := 256 - a
+        alloc add_r := (tr * a) >> 8
+        alloc add_g := (tg * a) >> 8
+        alloc add_b := (tb * a) >> 8
+        alloc row_t := i * 320
+        alloc row_b := (VIEW_H - 1 - i) * 320
+        for x in 0..320 {
+            alloc ct := fb[row_t + x]
+            alloc rt := ((((ct >> 16) & 255) * inv) >> 8) + add_r
+            alloc gt := ((((ct >> 8) & 255) * inv) >> 8) + add_g
+            alloc bt := (((ct & 255) * inv) >> 8) + add_b
+            if rt > 255 {
+                rt := 255
+            }
+            if gt > 255 {
+                gt := 255
+            }
+            if bt > 255 {
+                bt := 255
+            }
+            fb[row_t + x] := (rt << 16) | (gt << 8) | bt
+
+            alloc cb := fb[row_b + x]
+            alloc rb := ((((cb >> 16) & 255) * inv) >> 8) + add_r
+            alloc gb := ((((cb >> 8) & 255) * inv) >> 8) + add_g
+            alloc bb := (((cb & 255) * inv) >> 8) + add_b
+            if rb > 255 {
+                rb := 255
+            }
+            if gb > 255 {
+                gb := 255
+            }
+            if bb > 255 {
+                bb := 255
+            }
+            fb[row_b + x] := (rb << 16) | (gb << 8) | bb
+        }
+    }
+    # Left and right strips between top/bottom
+    for y in thickness..(VIEW_H - thickness) {
+        alloc row := y * 320
+        for i in 0..thickness {
+            alloc a := ((thickness - i) * max_alpha) // thickness
+            alloc inv := 256 - a
+            alloc add_r := (tr * a) >> 8
+            alloc add_g := (tg * a) >> 8
+            alloc add_b := (tb * a) >> 8
+
+            alloc cl := fb[row + i]
+            alloc rl := ((((cl >> 16) & 255) * inv) >> 8) + add_r
+            alloc gl := ((((cl >> 8) & 255) * inv) >> 8) + add_g
+            alloc bl := (((cl & 255) * inv) >> 8) + add_b
+            if rl > 255 {
+                rl := 255
+            }
+            if gl > 255 {
+                gl := 255
+            }
+            if bl > 255 {
+                bl := 255
+            }
+            fb[row + i] := (rl << 16) | (gl << 8) | bl
+
+            alloc rx := 319 - i
+            alloc cr := fb[row + rx]
+            alloc rr := ((((cr >> 16) & 255) * inv) >> 8) + add_r
+            alloc gr := ((((cr >> 8) & 255) * inv) >> 8) + add_g
+            alloc br := (((cr & 255) * inv) >> 8) + add_b
+            if rr > 255 {
+                rr := 255
+            }
+            if gr > 255 {
+                gr := 255
+            }
+            if br > 255 {
+                br := 255
+            }
+            fb[row + rx] := (rr << 16) | (gr << 8) | br
+        }
+    }
+}
+
+proc draw_shadow_text(fb, x, y, text, col, sc) {
+    tex.draw_text(fb, FB_W, FB_H, x + 1, y + 1, text, 0x07090E, sc)
+    tex.draw_text(fb, FB_W, FB_H, x, y, text, col, sc)
+}
+
+# ============================================================================
+# 3D Raycaster Renderer Class
+# ============================================================================
+
+class Renderer {
+    alloc fb := []
+    alloc zbuf := []
+    alloc wall_half := []
+    alloc row_dist := []
+
+    alloc textures := []
+    alloc sprites := {}
+    alloc weapons := {}
+
+    # Cached level metadata for zero-allocation DDA door & light lookups.
+    alloc cached_level := none
+    alloc door_grid := []
+    alloc light_n := 0
+    alloc lx := []
+    alloc ly := []
+    alloc lr2 := []
+    alloc linv := []
+    alloc lcr := []
+    alloc lcg := []
+    alloc lcb := []
+
+    proc init() {
+        self.fb := list_repeat(0, FB_W * FB_H)
+        self.zbuf := list_repeat(0.0, FB_W)
+        self.wall_half := list_repeat(0, FB_W)
+        self.row_dist := list_repeat(0.0, HALF_H + 1)
+        for p in 1..=HALF_H {
+            self.row_dist[p] := (0.5 * float(VIEW_H)) / float(p)
+        }
+        self.textures := tex.build_textures()
+        self.sprites := tex.build_sprites()
+        self.weapons := tex.build_weapons()
+    }
+
+    proc sync_level_cache(level) {
+        if self.cached_level == level {
+            return
+        }
+        self.cached_level := level
+        alloc w := level.width
+        alloc h := level.height
+        alloc dg := list_repeat(none, w * h)
+        for d in level.doors {
+            if d.gx >= 0 and d.gx < w and d.gy >= 0 and d.gy < h {
+                dg[d.gy * w + d.gx] := d
+            }
+        }
+        self.door_grid := dg
+
+        alloc lights := level.lights
+        alloc ln := length(lights)
+        self.light_n := ln
+        self.lx := list_repeat(0.0, ln)
+        self.ly := list_repeat(0.0, ln)
+        self.lr2 := list_repeat(1.0, ln)
+        self.linv := list_repeat(1.0, ln)
+        self.lcr := list_repeat(0.0, ln)
+        self.lcg := list_repeat(0.0, ln)
+        self.lcb := list_repeat(0.0, ln)
+        for i in 0..ln {
+            alloc lt := lights[i]
+            alloc rad := float(lt[2])
+            alloc r2 := rad * rad
+            self.lx[i] := float(lt[0])
+            self.ly[i] := float(lt[1])
+            self.lr2[i] := r2
+            self.linv[i] := r2 > 0.001 ? (1.0 / r2) : 0.0
+            self.lcr[i] := float(lt[3])
+            self.lcg[i] := float(lt[4])
+            self.lcb[i] := float(lt[5])
+        }
+    }
+
+    proc render_frame(game, fps) {
+        alloc level := game.level
+        alloc player := game.player
+        if level == none or player == none {
+            return
+        }
+        self.sync_level_cache(level)
+
+        alloc time := game.time
+        # Crisp decaying horizontal camera shake (+/- 2px) on blast or damage.
+        alloc shake_px := 0
+        if player.shake_t > 0.0 {
+            alloc amp := clamp_f(player.shake_t * 14.0, 0.0, 2.6)
+            shake_px := int(round(sin(time * 72.0) * amp))
+        }
+
+        # 1. Cast walls & recessed sliding blast doors first (populates zbuf + wall_half).
+        self._render_walls(level, player, shake_px, time)
+
+        # 2. Perspective-correct textured floor & vaulted ceiling (skips wall-occluded pixels!).
+        self._render_floor_ceil(level, player, shake_px, time)
+
+        # 3. Z-buffered 3D billboard sprites (enemies, torches, pickups, projectiles).
+        self._render_sprites(level, player, shake_px, time)
+
+        # 4. First-person animated weapon viewmodel & dynamic target crosshair.
+        self._render_weapon_and_crosshair(game, level, player)
+
+        # 5. Screen-space hit/pickup feedback vignettes.
+        self._render_screen_effects(player)
+
+        # 6. Top-right toggleable minimap.
+        if game.show_minimap {
+            self._render_minimap(level, player, time)
+        }
+
+        # 7. Top-center fading toast message banner.
+        if game.message_t > 0.0 and length(game.message) > 0 and game.mode == "playing" {
+            self._render_toast(game.message, game.message_t)
+        }
+
+        # 8. Dead / Victory dramatic overlay banner.
+        if game.mode != "playing" {
+            self._render_end_overlay(game, level, player)
+        }
+
+        # 9. Iconic DOOM beveled bottom status bar HUD (y = 164..199).
+        self._render_hud(game, level, player, fps)
+    }
+
+    proc _render_walls(level, player, shake_px, time) {
+        alloc fb := self.fb
+        alloc zbuf := self.zbuf
+        alloc wall_half := self.wall_half
+        alloc textures := self.textures
+        alloc grid := level.grid
+        alloc dgrid := self.door_grid
+        alloc map_w := level.width
+        alloc map_h := level.height
+
+        alloc px := player.x
+        alloc py := player.y
+        alloc dir_x := player.dir_x
+        alloc dir_y := player.dir_y
+        alloc plane_x := player.plane_x
+        alloc plane_y := player.plane_y
+        alloc muzzle := player.muzzle_flash
+
+        alloc ln := self.light_n
+        alloc lx := self.lx
+        alloc ly := self.ly
+        alloc lr2 := self.lr2
+        alloc linv := self.linv
+        alloc lcr := self.lcr
+        alloc lcg := self.lcg
+        alloc lcb := self.lcb
+        # Organic firelight flicker wave (subtle, vibrant).
+        alloc flicker := 0.88 + 0.14 * sin(time * 11.5) + 0.06 * cos(time * 23.0)
+
+        alloc start_gx := int(floor(px))
+        alloc start_gy := int(floor(py))
+
+        for x in 0..320 {
+            alloc cam_x := (2.0 * float(x + shake_px)) / 320.0 - 1.0
+            alloc ray_dx := dir_x + plane_x * cam_x
+            alloc ray_dy := dir_y + plane_y * cam_x
+
+            alloc map_x := start_gx
+            alloc map_y := start_gy
+            alloc ddx := abs(ray_dx) < 1e-8 ? 1e12 : abs(1.0 / ray_dx)
+            alloc ddy := abs(ray_dy) < 1e-8 ? 1e12 : abs(1.0 / ray_dy)
+
+            alloc step_x := 1
+            alloc side_x := 0.0
+            if ray_dx < 0.0 {
+                step_x := -1
+                side_x := (px - float(map_x)) * ddx
+            } else {
+                side_x := (float(map_x + 1) - px) * ddx
+            }
+
+            alloc step_y := 1
+            alloc side_y := 0.0
+            if ray_dy < 0.0 {
+                step_y := -1
+                side_y := (py - float(map_y)) * ddy
+            } else {
+                side_y := (float(map_y + 1) - py) * ddy
+            }
+
+            alloc hit_tile := world.TILE_BRICK
+            alloc side := 0
+            alloc perp_dist := 20.0
+            alloc wall_u := 0.0
+            alloc hit := false
+
+            for _ in 0..48 {
+                if side_x < side_y {
+                    side_x += ddx
+                    map_x += step_x
+                    side := 0
+                } else {
+                    side_y += ddy
+                    map_y += step_y
+                    side := 1
+                }
+
+                if map_x < 0 or map_y < 0 or map_x >= map_w or map_y >= map_h {
+                    perp_dist := side == 0 ? (side_x - ddx) : (side_y - ddy)
+                    hit_tile := world.TILE_BRICK
+                    hit := true
+                    break
+                }
+
+                alloc cell_idx := map_y * map_w + map_x
+                alloc t := grid[cell_idx]
+                if t == world.TILE_EMPTY {
+                    continue
+                }
+
+                if t == world.TILE_DOOR or t == world.TILE_LOCKED_DOOR {
+                    # Recessed sliding blast door at the tile's mid-plane!
+                    alloc door := dgrid[cell_idx]
+                    alloc open_amt := door != none ? door.open_amt : 0.0
+                    if side == 0 {
+                        alloc t_mid := (side_x - ddx) + 0.5 * ddx
+                        if t_mid < side_y {
+                            alloc hy := py + t_mid * ray_dy
+                            alloc hu := hy - float(map_y)
+                            if hu >= open_amt and hu <= 1.0 {
+                                perp_dist := t_mid
+                                wall_u := hu - open_amt
+                                hit_tile := t
+                                hit := true
+                                break
+                            }
+                        }
+                        # Ray either passed through open doorway or clipped side jamb -> continue DDA.
+                        continue
+                    } else {
+                        alloc t_mid := (side_y - ddy) + 0.5 * ddy
+                        if t_mid < side_x {
+                            alloc hx := px + t_mid * ray_dx
+                            alloc hu := hx - float(map_x)
+                            if hu >= open_amt and hu <= 1.0 {
+                                perp_dist := t_mid
+                                wall_u := hu - open_amt
+                                hit_tile := t
+                                hit := true
+                                break
+                            }
+                        }
+                        continue
+                    }
+                }
+
+                # Solid wall hit (brick, rune, steel, gothic, exit portal)
+                hit_tile := t
+                if side == 0 {
+                    perp_dist := side_x - ddx
+                    wall_u := py + perp_dist * ray_dy
+                } else {
+                    perp_dist := side_y - ddy
+                    wall_u := px + perp_dist * ray_dx
+                }
+                wall_u -= floor(wall_u)
+                hit := true
+                break
+            }
+
+            if not hit {
+                perp_dist := 24.0
+            }
+            if perp_dist < 0.05 {
+                perp_dist := 0.05
+            }
+            zbuf[x] := perp_dist
+
+            # Symmetric wall height around HALF_H guarantees zero gap with floor/ceiling!
+            alloc line_h := int(float(VIEW_H) / perp_dist)
+            alloc half_lh := line_h >> 1
+            if half_lh < 1 {
+                half_lh := 1
+            }
+            alloc clamped_half := half_lh > HALF_H ? HALF_H : half_lh
+            wall_half[x] := clamped_half
+
+            alloc draw_start := HALF_H - clamped_half
+            alloc draw_end := HALF_H + clamped_half
+
+            # Texture X coordinate (flipped cleanly on back faces).
+            alloc tex_x := int(wall_u * 64.0)
+            if tex_x < 0 {
+                tex_x := 0
+            } elif tex_x > 63 {
+                tex_x := 63
+            }
+            if hit_tile != world.TILE_DOOR and hit_tile != world.TILE_LOCKED_DOOR {
+                if (side == 0 and ray_dx > 0.0) or (side == 1 and ray_dy < 0.0) {
+                    tex_x := 63 - tex_x
+                }
+            }
+
+            alloc tex_id := clamp_i(hit_tile, 1, 7)
+            alloc tpx := textures[tex_id]
+
+            # 16.16 fixed-point vertical texture stepping.
+            alloc full_h := half_lh << 1
+            alloc tex_step := (64 << 16) // full_h
+            alloc tex_pos := (draw_start - (HALF_H - half_lh)) * tex_step
+
+            # Base distance fog + directional corner shading (side == 1 -> 72%).
+            alloc base_k := clamp_i(int(360.0 / (perp_dist + 0.75)), 34, 255)
+            if hit_tile == world.TILE_EXIT {
+                # Exit portal stays luminously bright & pulsing!
+                alloc pulse := int(22.0 * sin(time * 5.0))
+                base_k := clamp_i(base_k + 85 + pulse, 150, 256)
+            } elif side == 1 {
+                base_k := (base_k * 184) >> 8
+            }
+
+            # Evaluate dynamic colored point lights & weapon muzzle flash ONCE per column!
+            alloc hit_x := px + perp_dist * ray_dx
+            alloc hit_y := py + perp_dist * ray_dy
+            alloc lr := 0.0
+            alloc lg := 0.0
+            alloc lb := 0.0
+            for i in 0..ln {
+                alloc dx := hit_x - lx[i]
+                alloc dy := hit_y - ly[i]
+                alloc d2 := dx * dx + dy * dy
+                if d2 < lr2[i] {
+                    alloc att := 1.0 - d2 * linv[i]
+                    alloc w := att * att * flicker
+                    lr += lcr[i] * w
+                    lg += lcg[i] * w
+                    lb += lcb[i] * w
+                }
+            }
+
+            # Warm orange muzzle flash illumination across close walls!
+            if muzzle > 0.01 and perp_dist < 6.5 {
+                alloc mf := (muzzle * 8.5) / (perp_dist + 0.55)
+                lr += mf * 1.15
+                lg += mf * 0.68
+                lb += mf * 0.24
+            }
+
+            if lr > 0.02 or lg > 0.02 or lb > 0.02 {
+                alloc kr := clamp_i(base_k + int(lr * 175.0), 34, 340)
+                alloc kg := clamp_i(base_k + int(lg * 175.0), 34, 340)
+                alloc kb := clamp_i(base_k + int(lb * 175.0), 34, 340)
+                alloc ar := clamp_i(int(lr * 28.0), 0, 56)
+                alloc ag := clamp_i(int(lg * 24.0), 0, 48)
+                alloc ab := clamp_i(int(lb * 24.0), 0, 48)
+                raster_wall_lit(fb, tpx, x, draw_start, draw_end, tex_x, tex_pos, tex_step, kr, kg, kb, ar, ag, ab)
+            } else {
+                raster_wall_swar(fb, tpx, x, draw_start, draw_end, tex_x, tex_pos, tex_step, clamp_i(base_k, 30, 256))
+            }
+        }
+    }
+
+    proc _render_floor_ceil(level, player, shake_px, time) {
+        alloc fb := self.fb
+        alloc wall_half := self.wall_half
+        alloc row_dist := self.row_dist
+        alloc fl_tex := self.textures[0]
+        alloc cl_tex := self.textures[8]
+
+        alloc px := player.x
+        alloc py := player.y
+        alloc dir_x := player.dir_x
+        alloc dir_y := player.dir_y
+        alloc plane_x := player.plane_x
+        alloc plane_y := player.plane_y
+        alloc muzzle := player.muzzle_flash
+
+        # Apply horizontal shake identically to left/right frustum rays.
+        alloc sh := (2.0 * float(shake_px)) / 320.0
+        alloc ray_dx0 := dir_x + plane_x * (-1.0 + sh)
+        alloc ray_dy0 := dir_y + plane_y * (-1.0 + sh)
+        alloc ray_dx1 := dir_x + plane_x * (1.0 + sh)
+        alloc ray_dy1 := dir_y + plane_y * (1.0 + sh)
+        alloc span_x := (ray_dx1 - ray_dx0) / 320.0
+        alloc span_y := (ray_dy1 - ray_dy0) / 320.0
+
+        # Find smallest wall_half across screen so fully occluded horizon rows skip completely!
+        alloc min_wh := HALF_H
+        for x in 0..320 {
+            alloc wh := wall_half[x]
+            if wh < min_wh {
+                min_wh := wh
+            }
+        }
+        alloc p_start := min_wh + 1
+        if p_start > HALF_H {
+            return
+        }
+
+        alloc ln := self.light_n
+        alloc lx := self.lx
+        alloc ly := self.ly
+        alloc lr2 := self.lr2
+        alloc linv := self.linv
+        alloc lcr := self.lcr
+        alloc lcg := self.lcg
+        alloc lcb := self.lcb
+        alloc flicker := 0.88 + 0.14 * sin(time * 11.5)
+
+        for p in p_start..=HALF_H {
+            alloc rd := row_dist[p]
+            alloc fx0 := int(floor((px + rd * ray_dx0) * 4194304.0))
+            alloc fy0 := int(floor((py + rd * ray_dy0) * 4194304.0))
+            alloc step_x := int(floor((rd * span_x) * 4194304.0))
+            alloc step_y := int(floor((rd * span_y) * 4194304.0))
+
+            # Wait: 64 texels per tile * 65536 (16.16 fixed point) = 4194304.0!
+            alloc y_c := HALF_H - p
+            alloc y_f := HALF_H - 1 + p
+            alloc row_c := y_c * 320
+            alloc row_f := y_f * 320
+
+            alloc k_fl := clamp_i(int(330.0 / (rd + 0.80)), 28, 252)
+            alloc k_cl := clamp_i((k_fl * 212) >> 8, 22, 224)
+
+            # Evaluate row-center dynamic light + muzzle flash ONCE per row (zero per-pixel cost!).
+            alloc cx := px + dir_x * rd
+            alloc cy := py + dir_y * rd
+            alloc lr := 0.0
+            alloc lg := 0.0
+            alloc lb := 0.0
+            for i in 0..ln {
+                alloc dx := cx - lx[i]
+                alloc dy := cy - ly[i]
+                alloc d2 := dx * dx + dy * dy
+                if d2 < lr2[i] {
+                    alloc att := 1.0 - d2 * linv[i]
+                    alloc w := att * att * flicker * 0.72
+                    lr += lcr[i] * w
+                    lg += lcg[i] * w
+                    lb += lcb[i] * w
+                }
+            }
+
+            if muzzle > 0.01 and rd < 5.5 {
+                alloc mf := (muzzle * 7.2) / (rd + 0.6)
+                lr += mf * 1.15
+                lg += mf * 0.66
+                lb += mf * 0.22
+            }
+
+            if lr > 0.025 or lg > 0.025 or lb > 0.025 {
+                alloc kr_f := clamp_i(k_fl + int(lr * 155.0), 28, 330)
+                alloc kg_f := clamp_i(k_fl + int(lg * 155.0), 28, 330)
+                alloc kb_f := clamp_i(k_fl + int(lb * 155.0), 28, 330)
+                alloc kr_c := clamp_i(k_cl + int(lr * 115.0), 22, 300)
+                alloc kg_c := clamp_i(k_cl + int(lg * 115.0), 22, 300)
+                alloc kb_c := clamp_i(k_cl + int(lb * 115.0), 22, 300)
+                alloc ar := clamp_i(int(lr * 22.0), 0, 44)
+                alloc ag := clamp_i(int(lg * 18.0), 0, 36)
+                alloc ab := clamp_i(int(lb * 18.0), 0, 36)
+                raster_floor_ceil_lit(fb, fl_tex, cl_tex, wall_half, p, row_c, row_f, fx0, fy0, step_x, step_y, kr_f, kg_f, kb_f, kr_c, kg_c, kb_c, ar, ag, ab)
+            } else {
+                raster_floor_ceil_swar(fb, fl_tex, cl_tex, wall_half, p, row_c, row_f, fx0, fy0, step_x, step_y, k_fl, k_cl)
+            }
+        }
+    }
+
+    proc _render_sprites(level, player, shake_px, time) {
+        alloc fb := self.fb
+        alloc zbuf := self.zbuf
+        alloc sprites := self.sprites
+
+        alloc px := player.x
+        alloc py := player.y
+        alloc dir_x := player.dir_x
+        alloc dir_y := player.dir_y
+        alloc plane_x := player.plane_x
+        alloc plane_y := player.plane_y
+        alloc muzzle := player.muzzle_flash
+
+        # Collect all visible entities & projectiles.
+        alloc items := []
+        alloc dists := []
+        for ent in level.entities {
+            alloc dx := ent.x - px
+            alloc dy := ent.y - py
+            append(items, ent)
+            append(dists, dx * dx + dy * dy)
+        }
+        for proj in level.projectiles {
+            if proj.alive {
+                alloc dx := proj.x - px
+                alloc dy := proj.y - py
+                append(items, proj)
+                append(dists, dx * dx + dy * dy)
+            }
+        }
+
+        # Insertion-sort far-to-near (painter's algorithm).
+        alloc n := length(items)
+        for i in 1..n {
+            alloc key_e := items[i]
+            alloc key_d := dists[i]
+            alloc j := i - 1
+            loop j >= 0 and dists[j] < key_d {
+                items[j + 1] := items[j]
+                dists[j + 1] := dists[j]
+                j -= 1
+            }
+            items[j + 1] := key_e
+            dists[j + 1] := key_d
+        }
+
+        alloc det := plane_x * dir_y - dir_x * plane_y
+        if abs(det) < 1e-8 {
+            return
+        }
+        alloc inv_det := 1.0 / det
+
+        alloc ln := self.light_n
+        alloc lx := self.lx
+        alloc ly := self.ly
+        alloc lr2 := self.lr2
+        alloc linv := self.linv
+        alloc lcr := self.lcr
+        alloc lcg := self.lcg
+        alloc lcb := self.lcb
+        alloc flicker := 0.90 + 0.12 * sin(time * 11.5)
+
+        for i in 0..n {
+            alloc ent := items[i]
+            alloc sx := ent.x - px
+            alloc sy := ent.y - py
+            alloc tx := inv_det * (dir_y * sx - dir_x * sy)
+            alloc ty := inv_det * (-plane_y * sx + plane_x * sy)
+            if ty <= 0.15 {
+                continue
+            }
+
+            alloc screen_x := int(160.0 * (1.0 + tx / ty)) - shake_px
+            alloc base_h := float(VIEW_H) / ty
+            alloc spr_h := int(base_h * ent.scale)
+            alloc spr_w := spr_h
+            if spr_h < 2 or spr_w < 2 {
+                continue
+            }
+
+            alloc cy := HALF_H + int(ent.vshift * base_h)
+            alloc draw_y0 := cy - (spr_h >> 1)
+            alloc draw_y1 := draw_y0 + spr_h
+            alloc clip_y0 := draw_y0 < 0 ? 0 : draw_y0
+            alloc clip_y1 := draw_y1 > VIEW_H ? VIEW_H : draw_y1
+            if clip_y0 >= clip_y1 {
+                continue
+            }
+
+            alloc draw_x0 := screen_x - (spr_w >> 1)
+            alloc draw_x1 := draw_x0 + spr_w
+            alloc clip_x0 := draw_x0 < 0 ? 0 : draw_x0
+            alloc clip_x1 := draw_x1 > 320 ? 320 : draw_x1
+            if clip_x0 >= clip_x1 {
+                continue
+            }
+
+            alloc skey := ent.sprite_key(time)
+            if not has_key(sprites, skey) {
+                continue
+            }
+            alloc spr_px := sprites[skey]
+            alloc emissive := is_emissive_sprite(skey)
+
+            alloc v_step := (32 << 16) // spr_h
+            alloc v_pos := (clip_y0 - draw_y0) * v_step
+
+            if emissive {
+                alloc ek := clamp_i(int(620.0 / (ty + 0.45)), 175, 256)
+                for stripe in clip_x0..clip_x1 {
+                    if ty < zbuf[stripe] {
+                        alloc tex_x := ((stripe - draw_x0) * 32) // spr_w
+                        if tex_x >= 0 and tex_x < 32 {
+                            raster_sprite_col_swar(fb, spr_px, stripe, clip_y0, clip_y1, tex_x, v_pos, v_step, ek)
+                        }
+                    }
+                }
+            } else {
+                alloc base_k := clamp_i(int(385.0 / (ty + 0.72)), 42, 256)
+                alloc lr := 0.0
+                alloc lg := 0.0
+                alloc lb := 0.0
+                for li in 0..ln {
+                    alloc ldx := ent.x - lx[li]
+                    alloc ldy := ent.y - ly[li]
+                    alloc ld2 := ldx * ldx + ldy * ldy
+                    if ld2 < lr2[li] {
+                        alloc att := 1.0 - ld2 * linv[li]
+                        alloc w := att * att * flicker
+                        lr += lcr[li] * w
+                        lg += lcg[li] * w
+                        lb += lcb[li] * w
+                    }
+                }
+                if muzzle > 0.01 and ty < 6.5 {
+                    alloc mf := (muzzle * 8.0) / (ty + 0.55)
+                    lr += mf * 1.15
+                    lg += mf * 0.68
+                    lb += mf * 0.24
+                }
+
+                if lr > 0.02 or lg > 0.02 or lb > 0.02 {
+                    alloc kr := clamp_i(base_k + int(lr * 170.0), 42, 340)
+                    alloc kg := clamp_i(base_k + int(lg * 170.0), 42, 340)
+                    alloc kb := clamp_i(base_k + int(lb * 170.0), 42, 340)
+                    alloc ar := clamp_i(int(lr * 24.0), 0, 50)
+                    alloc ag := clamp_i(int(lg * 20.0), 0, 42)
+                    alloc ab := clamp_i(int(lb * 20.0), 0, 42)
+                    for stripe in clip_x0..clip_x1 {
+                        if ty < zbuf[stripe] {
+                            alloc tex_x := ((stripe - draw_x0) * 32) // spr_w
+                            if tex_x >= 0 and tex_x < 32 {
+                                raster_sprite_col_lit(fb, spr_px, stripe, clip_y0, clip_y1, tex_x, v_pos, v_step, kr, kg, kb, ar, ag, ab)
+                            }
+                        }
+                    }
+                } else {
+                    for stripe in clip_x0..clip_x1 {
+                        if ty < zbuf[stripe] {
+                            alloc tex_x := ((stripe - draw_x0) * 32) // spr_w
+                            if tex_x >= 0 and tex_x < 32 {
+                                raster_sprite_col_swar(fb, spr_px, stripe, clip_y0, clip_y1, tex_x, v_pos, v_step, base_k)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    proc _render_weapon_and_crosshair(game, level, player) {
+        alloc fb := self.fb
+
+        # Dynamic crosshair (crimson when enemy is centered & in range, neon cyan otherwise).
+        alloc enemy_targeted := false
+        alloc cur_wpn := game.weapons[player.weapon_idx] ?? game.weapons[0]
+        alloc max_r := cur_wpn.range + 0.5
+        for ent in level.entities {
+            if ent.alive and ent is world.Enemy {
+                alloc ex := ent.x - player.x
+                alloc ey := ent.y - player.y
+                alloc fwd := ex * player.dir_x + ey * player.dir_y
+                if fwd > 0.2 and fwd <= max_r {
+                    alloc lat := abs(ex * (-player.dir_y) + ey * player.dir_x)
+                    if lat < ent.radius + 0.08 * fwd {
+                        if level.has_los(player.x, player.y, ent.x, ent.y) {
+                            enemy_targeted := true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        alloc ch_col := enemy_targeted ? 0xFF3440 : 0x00F2FF
+        alloc ch_sh := 0x080C12
+        # Drop-shadowed crisp tactical '+' crosshair at (160, 82)
+        fill_rect(fb, 155, 83, 4, 1, ch_sh)
+        fill_rect(fb, 163, 83, 4, 1, ch_sh)
+        fill_rect(fb, 161, 77, 1, 4, ch_sh)
+        fill_rect(fb, 161, 85, 1, 4, ch_sh)
+
+        fill_rect(fb, 154, 82, 4, 1, ch_col)
+        fill_rect(fb, 162, 82, 4, 1, ch_col)
+        fill_rect(fb, 160, 76, 1, 4, ch_col)
+        fill_rect(fb, 160, 84, 1, 4, ch_col)
+        fb[82 * 320 + 160] := enemy_targeted ? 0xFFF0F0 : 0xCCFFFF
+
+        # Select active weapon sprite frame, tuck height & kick offset.
+        alloc wkey := "shotgun_idle"
+        alloc kick_y := 0
+        alloc y_tuck := 20
+        alloc p := 0.0
+        if player.fire_t > 0.0 and player.fire_dur > 0.001 {
+            p := 1.0 - (player.fire_t / player.fire_dur)
+        }
+        match player.weapon_idx {
+            case 0 {
+                y_tuck := 10
+                if player.fire_t > 0.0 {
+                    wkey := p < 0.45 ? "katana_swing1" : "katana_swing2"
+                    kick_y := p < 0.45 ? -4 : 4
+                } else {
+                    wkey := "katana_idle"
+                }
+            }
+            case 1 {
+                y_tuck := 16
+                if player.fire_t > 0.0 and p < 0.42 {
+                    wkey := "pistol_fire"
+                    kick_y := 5
+                } else {
+                    wkey := "pistol_idle"
+                    if player.fire_t > 0.0 {
+                        kick_y := int((1.0 - p) * 6.0)
+                    }
+                }
+            }
+            else {
+                y_tuck := 20
+                if player.fire_t > 0.0 {
+                    if p < 0.22 {
+                        wkey := "shotgun_fire"
+                        y_tuck := 14
+                        kick_y := 6
+                    } elif p < 0.72 {
+                        wkey := "shotgun_pump"
+                        y_tuck := 10
+                        kick_y := 2
+                    } else {
+                        wkey := "shotgun_idle"
+                        kick_y := int((1.0 - p) * 12.0)
+                    }
+                } else {
+                    wkey := "shotgun_idle"
+                }
+            }
+        }
+
+        alloc wdata := self.weapons[wkey]
+        alloc ww := wdata[0]
+        alloc wh := wdata[1]
+        alloc wpx := wdata[2]
+
+        alloc bob_x := int(round(sin(player.bob_t) * 7.0 * player.bob_amp))
+        alloc bob_y := int(round(abs(cos(player.bob_t)) * 5.0 * player.bob_amp))
+        alloc dst_x := (320 - ww * 2) // 2 + bob_x
+        alloc dst_y := VIEW_H - wh * 2 + y_tuck + bob_y + kick_y
+        alloc warm := int(player.muzzle_flash * 210.0)
+        blit_weapon_2x(fb, wpx, ww, wh, dst_x, dst_y, warm)
+    }
+
+    proc _render_screen_effects(player) {
+        if player.hurt_flash > 0.01 {
+            alloc alpha := clamp_i(int(player.hurt_flash * 290.0), 0, 175)
+            draw_edge_vignette(self.fb, 14, alpha, 235, 22, 26)
+        }
+        if player.pickup_flash > 0.01 {
+            alloc alpha := clamp_i(int(player.pickup_flash * 230.0), 0, 125)
+            draw_edge_vignette(self.fb, 8, alpha, 255, 212, 56)
+        }
+    }
+
+    proc _render_minimap(level, player, time) {
+        alloc fb := self.fb
+        alloc mw := level.width
+        alloc mh := level.height
+        alloc cell := 3
+        alloc box_w := mw * cell + 4
+        alloc box_h := mh * cell + 4
+        alloc x0 := FB_W - box_w - 5
+        alloc y0 := 5
+
+        # Translucent dark obsidian backdrop + crisp neon-steel border
+        dim_tint_rect(fb, x0, y0, box_w, box_h, 58, 6, 10, 16)
+        draw_box_border(fb, x0, y0, box_w, box_h, 0x3E5A78)
+        draw_box_border(fb, x0 + 1, y0 + 1, box_w - 2, box_h - 2, 0x162232)
+
+        alloc ox := x0 + 2
+        alloc oy := y0 + 2
+        alloc grid := level.grid
+        alloc dgrid := self.door_grid
+
+        for gy in 0..mh {
+            alloc py := oy + gy * cell
+            alloc row_off := gy * mw
+            for gx in 0..mw {
+                alloc t := grid[row_off + gx]
+                if t != world.TILE_EMPTY {
+                    alloc col := 0x5A6A84
+                    match t {
+                        case world.TILE_BRICK {
+                            col := 0x5E6D8A
+                        }
+                        case world.TILE_RUNE {
+                            col := 0xC43A32
+                        }
+                        case world.TILE_STEEL {
+                            col := 0x348CAA
+                        }
+                        case world.TILE_GOTHIC {
+                            col := 0x8E6C46
+                        }
+                        case world.TILE_DOOR {
+                            alloc d := dgrid[row_off + gx]
+                            col := (d != none and d.open_amt > 0.5) ? 0x325244 : 0xE89828
+                        }
+                        case world.TILE_LOCKED_DOOR {
+                            alloc d := dgrid[row_off + gx]
+                            col := (d != none and d.open_amt > 0.5) ? 0x58522A : 0xFFDC38
+                        }
+                        case world.TILE_EXIT {
+                            col := 0x00F6D8
+                        }
+                        else {
+                            col := 0x5A6A84
+                        }
+                    }
+                    fill_rect(fb, ox + gx * cell, py, cell, cell, col)
+                }
+            }
+        }
+
+        # Living enemies & gold keycard dots
+        for ent in level.entities {
+            if not ent.alive {
+                continue
+            }
+            alloc ex := ox + int(ent.x * float(cell))
+            alloc ey := oy + int(ent.y * float(cell))
+            if ent is world.OniBoss {
+                fill_rect(fb, ex - 1, ey - 1, 3, 3, 0xFF2288)
+            } elif ent is world.Enemy {
+                fill_rect(fb, ex - 1, ey - 1, 2, 2, 0xFF5624)
+            } elif ent is world.Pickup and ent.pickup_kind == "keycard" {
+                alloc kcol := (int(floor(time * 5.0)) & 1) == 0 ? 0xFFE83A : 0xFFF8B0
+                fill_rect(fb, ex - 1, ey - 1, 2, 2, kcol)
+            }
+        }
+
+        # Player marker + bright facing vector ray
+        alloc plx := ox + int(player.x * float(cell))
+        alloc ply := oy + int(player.y * float(cell))
+        for step in 1..=6 {
+            alloc rx := ox + int((player.x + player.dir_x * float(step) * 0.42) * float(cell))
+            alloc ry := oy + int((player.y + player.dir_y * float(step) * 0.42) * float(cell))
+            if rx >= ox and rx < ox + mw * cell and ry >= oy and ry < oy + mh * cell {
+                fb[ry * 320 + rx] := 0xA8FFBE
+            }
+        }
+        fill_rect(fb, plx - 1, ply - 1, 3, 3, 0x26FF66)
+    }
+
+    proc _render_toast(msg, msg_t) {
+        alloc fb := self.fb
+        alloc clean := sanitize_hud_text(msg)
+        alloc tw := length(clean) * 6
+        if tw <= 0 {
+            return
+        }
+        alloc pad := 6
+        alloc bw := tw + pad * 2
+        if bw > 240 {
+            bw := 240
+        }
+        alloc bx := (FB_W - bw) // 2
+        if bx + bw > 246 {
+            bx := 246 - bw
+        }
+        if bx < 4 {
+            bx := 4
+        }
+        alloc by := 6
+        alloc bh := 13
+        dim_tint_rect(fb, bx, by, bw, bh, 72, 8, 12, 20)
+        alloc border_col := msg_t > 0.6 ? 0xFFD448 : 0x7A6830
+        draw_box_border(fb, bx, by, bw, bh, border_col)
+        alloc txt_col := msg_t > 0.6 ? 0xFFF4C8 : 0xB8AE90
+        draw_shadow_text(fb, bx + pad, by + 3, clean, txt_col, 1)
+    }
+
+    proc _render_end_overlay(game, level, player) {
+        alloc fb := self.fb
+        alloc is_win := game.mode == "victory"
+        if is_win {
+            dim_tint_rect(fb, 0, 0, FB_W, VIEW_H, 108, 12, 24, 34)
+        } else {
+            dim_tint_rect(fb, 0, 0, FB_W, VIEW_H, 96, 48, 6, 10)
+        }
+
+        alloc bw := 248
+        alloc bh := 76
+        alloc bx := (FB_W - bw) // 2
+        alloc by := (VIEW_H - bh) // 2
+        dim_tint_rect(fb, bx, by, bw, bh, 46, 10, 12, 18)
+        alloc bcol := is_win ? 0xFFD844 : 0xFF363A
+        draw_box_border(fb, bx, by, bw, bh, bcol)
+        draw_box_border(fb, bx + 2, by + 2, bw - 4, bh - 4, is_win ? 0x5A4E1C : 0x5E161A)
+
+        alloc title := is_win ? "CITADEL CLEARED!" : "YOU DIED"
+        alloc title_w := length(title) * 12 - 2
+        draw_shadow_text(fb, (FB_W - title_w) // 2, by + 12, title, is_win ? 0xFFE454 : 0xFF3838, 2)
+
+        alloc stats := f"FINAL SCORE {player.score}   KILLS {player.kills}"
+        alloc stats_w := length(stats) * 6 - 1
+        draw_shadow_text(fb, (FB_W - stats_w) // 2, by + 36, stats, 0xE6F0FF, 1)
+
+        alloc prompt := is_win ? "PRESS R TO PLAY AGAIN" : "PRESS R TO RESTART"
+        alloc prompt_w := length(prompt) * 6 - 1
+        draw_shadow_text(fb, (FB_W - prompt_w) // 2, by + 54, prompt, is_win ? 0x62FFE0 : 0xFFB896, 1)
+    }
+
+    proc _render_hud(game, level, player, fps) {
+        alloc fb := self.fb
+
+        # Metallic beveled gradient HUD panel (y = 164..199)
+        for dy in 0..HUD_H {
+            alloc y := HUD_Y + dy
+            alloc row := y * 320
+            alloc col := 0x1E2532
+            if dy == 0 {
+                col := 0x0A0D13
+            } elif dy == 1 {
+                col := 0x6E809C
+            } elif dy == 2 {
+                col := 0x424E64
+            } elif dy == HUD_H - 1 {
+                col := 0x0C1018
+            } else {
+                alloc shade := 42 - (dy * 18) // HUD_H
+                alloc r := shade - 4
+                alloc g := shade + 1
+                alloc b := shade + 12
+                col := (r << 16) | (g << 8) | b
+            }
+            for x in 0..320 {
+                fb[row + x] := col
+            }
+        }
+
+        # Vertical riveted steel panel dividers
+        alloc div_xs := [106, 218]
+        for dx in div_xs {
+            fill_rect(fb, dx, HUD_Y + 2, 1, HUD_H - 3, 0x0D111A)
+            fill_rect(fb, dx + 1, HUD_Y + 2, 1, HUD_H - 3, 0x5A6A84)
+            # Small corner bolts
+            fb[(HUD_Y + 5) * 320 + dx - 3] := 0x8CA0BC
+            fb[(HUD_Y + 31) * 320 + dx - 3] := 0x8CA0BC
+            fb[(HUD_Y + 5) * 320 + dx + 4] := 0x8CA0BC
+            fb[(HUD_Y + 31) * 320 + dx + 4] := 0x8CA0BC
+        }
+
+        # --- LEFT PANEL: HEALTH & ARMOR ---
+        alloc hp := player.hp
+        alloc hp_col := hp > 60 ? 0x34F270 : (hp >= 30 ? 0xFFBC2E : 0xFF3838)
+        draw_shadow_text(fb, 6, 169, "HP", 0x90A4C0, 1)
+        draw_shadow_text(fb, 6, 178, f"{hp}", hp_col, 2)
+        # HP horizontal bar (x=6..52, y=194..196)
+        fill_rect(fb, 6, 194, 46, 3, 0x0E131B)
+        alloc hp_w := clamp_i((hp * 46) // 100, 0, 46)
+        if hp_w > 0 {
+            fill_rect(fb, 6, 194, hp_w, 3, hp_col)
+        }
+
+        alloc arm := player.armor
+        draw_shadow_text(fb, 58, 169, "ARM", 0x90A4C0, 1)
+        draw_shadow_text(fb, 58, 178, f"{arm}", 0x38E2FF, 2)
+        # Armor horizontal bar (x=58..100, y=194..196)
+        fill_rect(fb, 58, 194, 42, 3, 0x0E131B)
+        alloc arm_w := clamp_i((arm * 42) // 100, 0, 42)
+        if arm_w > 0 {
+            fill_rect(fb, 58, 194, arm_w, 3, 0x38E2FF)
+        }
+
+        # --- CENTER PANEL: AMMO, WEAPON SLOTS & KEYCARD BADGE ---
+        draw_shadow_text(fb, 113, 169, "AMMO", 0x90A4C0, 1)
+        if player.weapon_idx == 0 {
+            draw_shadow_text(fb, 113, 178, "INF", 0x38F4FF, 2)
+        } else {
+            alloc a_col := player.ammo > 8 ? 0xFFD842 : 0xFF4C38
+            draw_shadow_text(fb, 113, 178, f"{player.ammo}", a_col, 2)
+        }
+
+        # Weapon slot pills [1] [2] [3]
+        draw_shadow_text(fb, 156, 169, "ARMS", 0x90A4C0, 1)
+        for slot in 0..3 {
+            alloc sx := 156 + slot * 19
+            alloc sy := 180
+            alloc active := player.weapon_idx == slot
+            if active {
+                fill_rect(fb, sx, sy, 16, 14, 0xD89A1C)
+                draw_box_border(fb, sx, sy, 16, 14, 0xFFF084)
+                tex.draw_text(fb, FB_W, FB_H, sx + 5, sy + 4, f"{slot + 1}", 0x101218, 1)
+            } else {
+                fill_rect(fb, sx, sy, 16, 14, 0x161C26)
+                draw_box_border(fb, sx, sy, 16, 14, 0x3D4C64)
+                tex.draw_text(fb, FB_W, FB_H, sx + 5, sy + 4, f"{slot + 1}", 0x7A8CA8, 1)
+            }
+        }
+
+        # Gold Keycard indicator badge
+        alloc kx := 188
+        alloc ky := 168
+        if player.has_key {
+            fill_rect(fb, kx, ky, 24, 9, 0xF0B820)
+            draw_box_border(fb, kx, ky, 24, 9, 0xFFF088)
+            tex.draw_text(fb, FB_W, FB_H, kx + 3, ky + 1, "KEY", 0x181006, 1)
+        } else {
+            fill_rect(fb, kx, ky, 24, 9, 0x141922)
+            draw_box_border(fb, kx, ky, 24, 9, 0x2E3848)
+            tex.draw_text(fb, FB_W, FB_H, kx + 3, ky + 1, "KEY", 0x3E4A5E, 1)
+        }
+
+        # --- RIGHT PANEL: LEVEL, FPS, KILLS & SCORE ---
+        alloc lvl_tag := f"E1M{game.level_num}"
+        draw_shadow_text(fb, 224, 169, lvl_tag, 0xFF8C36, 1)
+        alloc fps_str := f"{fps} FPS"
+        alloc fps_x := 315 - length(fps_str) * 6
+        draw_shadow_text(fb, fps_x, 169, fps_str, 0x54F298, 1)
+
+        # Count defeated enemies on the current level for accurate X/Y display.
+        alloc lvl_kills := 0
+        for ent in level.entities {
+            if not ent.alive and ent is world.Enemy {
+                lvl_kills += 1
+            }
+        }
+        draw_shadow_text(fb, 224, 179, f"KILLS {lvl_kills}/{level.total_enemies}", 0xDCEAFF, 1)
+        draw_shadow_text(fb, 224, 189, f"SCORE {player.score}", 0xFFD84A, 1)
+    }
+}
+
+# ============================================================================
+# Binary P6 PPM Screenshot Writer (2x Clean Upscale -> 640x400)
+# ============================================================================
+
+proc write_ppm_2x(fb, out_path) {
+    alloc out_w := FB_W * 2
+    alloc out_h := FB_H * 2
+    alloc row_bytes := out_w * 3
+    alloc header := to_bytes(f"P6\n{out_w} {out_h}\n255\n")
+    alloc body := bytes_repeat(0, out_h * row_bytes)
+
+    for y in 0..FB_H {
+        alloc src_row := y * FB_W
+        alloc dst_r0 := (y * 2) * row_bytes
+        alloc off := dst_r0
+        for x in 0..FB_W {
+            alloc c := fb[src_row + x]
+            alloc r := (c >> 16) & 255
+            alloc g := (c >> 8) & 255
+            alloc b := c & 255
+            body[off] := r
+            body[off + 1] := g
+            body[off + 2] := b
+            body[off + 3] := r
+            body[off + 4] := g
+            body[off + 5] := b
+            off += 6
+        }
+        bytes_copy(body, dst_r0, body, dst_r0 + row_bytes, row_bytes)
+    }
+
+    alloc fh := file_open(out_path, "wb")
+    try {
+        file_write(fh, header)
+        file_write(fh, body)
+    } finally {
+        file_close(fh)
+    }
+}
+
+# ============================================================================
+# Headless Benchmark Mode (--bench N)
+# ============================================================================
+
+proc run_bench(n_frames) {
+    alloc count := n_frames > 0 ? n_frames : 120
+    alloc renderer := Renderer()
+    alloc audio_eng := snd.AudioEngine()
+    alloc game := world.create_game()
+    alloc dt := 1.0 / 60.0
+
+    # Warm up 1 frame so level cache is initialized cleanly.
+    renderer.render_frame(game, 60)
+
+    alloc t0 := time_ms()
+    for i in 0..count {
+        alloc do_fire := i == 4 or (i > 12 and (i % 45) == 0)
+        alloc turn_v := i < 12 ? 0.0 : ((i % 90) < 45 ? 0.35 : -0.35)
+        alloc strafe_v := i < 12 ? 0.0 : ((i % 60) < 30 ? 0.25 : -0.25)
+        alloc inp := {
+            fwd: 0.75,
+            strafe: strafe_v,
+            turn: turn_v,
+            turn_rad: 0.0,
+            fire: do_fire,
+            use: (i % 50) == 25,
+            weapon: 0,
+            restart: false,
+        }
+        world.step_game(game, inp, dt, audio_eng)
+        renderer.render_frame(game, 60)
+        # Generate real-time 22.05 kHz stereo audio matched to 60 FPS (735 frames / 2 video frames).
+        if (i & 1) == 0 {
+            audio_eng.render_chunk(735)
+        }
+    }
+    alloc elapsed := time_ms() - t0
+    if elapsed < 1 {
+        elapsed := 1
+    }
+    alloc fps10 := (count * 10000) // elapsed
+    alloc p := game.player
+    emit f"BENCH: {count} frames in {elapsed} ms ({fps10 // 10}.{fps10 % 10} FPS), score={p.score}, kills={p.kills}"
+}
+
+# ============================================================================
+# Headless Screenshot Mode (--screenshot <out.ppm> [--level N] [--fire] [--step K])
+# ============================================================================
+
+proc run_screenshot(out_path, level_num, do_fire, step_count) {
+    alloc renderer := Renderer()
+    alloc audio_eng := snd.AudioEngine()
+    alloc game := world.create_game()
+    if level_num >= 1 and level_num <= world.TOTAL_LEVELS {
+        world.start_level(game, level_num)
+    }
+
+    alloc dt := 1.0 / 60.0
+    alloc idle_inp := {
+        fwd: 0.0,
+        strafe: 0.0,
+        turn: 0.0,
+        turn_rad: 0.0,
+        fire: false,
+        use: false,
+        weapon: 0,
+        restart: false,
+    }
+    for _ in 0..step_count {
+        world.step_game(game, idle_inp, dt, audio_eng)
+    }
+    if do_fire {
+        game.player.weapon_idx := 2
+        world.fire_weapon(game, audio_eng)
+        world.step_game(game, idle_inp, 0.016, audio_eng)
+    }
+
+    renderer.render_frame(game, 60)
+    write_ppm_2x(renderer.fb, out_path)
+    emit f"SCREENSHOT: {out_path} (640x400, level={game.level_num}, fire={do_fire})"
+}
+
+# ============================================================================
+# Interactive Native Window + 22.05 kHz Stereo Audio Driver
+# ============================================================================
+
+proc run_interactive(start_lvl, start_muted) {
+    alloc renderer := Renderer()
+    alloc audio_eng := snd.AudioEngine()
+    if start_muted {
+        audio_eng.set_music(false)
+    }
+    alloc game := world.create_game()
+    if start_lvl >= 1 and start_lvl <= world.TOTAL_LEVELS {
+        world.start_level(game, start_lvl)
+    }
+
+    alloc win := window_open("OMG-DOOM: NEON CITADEL", WIN_W, WIN_H)
+
+    # Open 22.05 kHz stereo audio safely (runs silently if no sound device).
+    alloc aud := 0
+    alloc aud_written_frames := 0
+    alloc aud_pend := []
+    alloc aud_pend_at := 0
+    alloc aud_target_ahead := 2205
+    try {
+        aud := audio_open(snd.SAMPLE_RATE, 2)
+    } except {
+        aud := 0
+    }
+
+    alloc keys := {}
+    alloc mouse_fire := false
+    alloc mouse_drag := false
+    alloc last_mx := -1
+    alloc pending_turn_rad := 0.0
+    alloc pending_weapon := 0
+    alloc pending_restart := false
+
+    alloc running := true
+    alloc prev_ms := time_ms()
+    alloc fps_ms := prev_ms
+    alloc fps_frames := 0
+    alloc cur_fps := 60
+
+    try {
+        loop running {
+            # 1. Drain all window events (keyboard, mouse, close).
+            alloc ev := window_poll(win)
+            loop ev != false {
+                alloc etype := ev[0]
+                match etype {
+                    case "close" {
+                        running := false
+                    }
+                    case "key" {
+                        alloc k := normalize_key(ev[1])
+                        keys[k] := true
+                        match k {
+                            case "escape" {
+                                running := false
+                            }
+                            case "1" {
+                                pending_weapon := 1
+                            }
+                            case "2" {
+                                pending_weapon := 2
+                            }
+                            case "3" {
+                                pending_weapon := 3
+                            }
+                            case "m" {
+                                game.show_minimap := not game.show_minimap
+                            }
+                            case "n" {
+                                alloc on := audio_eng.toggle_music()
+                                game.message := on ? "SYNTH-METAL MUSIC: ON" : "SYNTH-METAL MUSIC: OFF"
+                                game.message_t := 1.8
+                            }
+                            case "r" {
+                                pending_restart := true
+                            }
+                            else {}
+                        }
+                    }
+                    case "keyup" {
+                        alloc k := normalize_key(ev[1])
+                        keys[k] := false
+                    }
+                    case "down" {
+                        alloc btn := ev[3]
+                        last_mx := ev[1]
+                        if btn == 1 {
+                            mouse_fire := true
+                            mouse_drag := true
+                        } elif btn == 3 {
+                            mouse_drag := true
+                        }
+                    }
+                    case "up" {
+                        alloc btn := ev[3]
+                        if btn == 1 {
+                            mouse_fire := false
+                            mouse_drag := false
+                        } elif btn == 3 {
+                            mouse_drag := false
+                        }
+                    }
+                    case "move" {
+                        alloc mx := ev[1]
+                        if mouse_drag and last_mx >= 0 {
+                            pending_turn_rad += float(mx - last_mx) * 0.0055
+                        }
+                        last_mx := mx
+                    }
+                    case "wheel" {
+                        alloc turn_w := ev[3]
+                        if turn_w > 0 {
+                            pending_weapon := ((game.player.weapon_idx + 1) % 3) + 1
+                        } elif turn_w < 0 {
+                            pending_weapon := ((game.player.weapon_idx + 2) % 3) + 1
+                        }
+                    }
+                    else {}
+                }
+                ev := window_poll(win)
+            }
+
+            if not running {
+                break
+            }
+
+            # 2. Compute smooth frame delta time.
+            alloc now_ms := time_ms()
+            alloc dt := float(now_ms - prev_ms) / 1000.0
+            prev_ms := now_ms
+            if dt < 0.001 {
+                dt := 0.001
+            } elif dt > 0.05 {
+                dt := 0.05
+            }
+
+            # 3. Assemble held-key + mouse input snapshot.
+            alloc fwd := 0.0
+            if has_key(keys, "w") and keys["w"] {
+                fwd += 1.0
+            }
+            if has_key(keys, "up") and keys["up"] {
+                fwd += 1.0
+            }
+            if has_key(keys, "s") and keys["s"] {
+                fwd -= 1.0
+            }
+            if has_key(keys, "down") and keys["down"] {
+                fwd -= 1.0
+            }
+
+            alloc strafe := 0.0
+            if has_key(keys, "d") and keys["d"] {
+                strafe += 1.0
+            }
+            if has_key(keys, "a") and keys["a"] {
+                strafe -= 1.0
+            }
+
+            alloc turn := 0.0
+            if has_key(keys, "right") and keys["right"] {
+                turn += 1.0
+            }
+            if has_key(keys, "left") and keys["left"] {
+                turn -= 1.0
+            }
+            if has_key(keys, "q") and keys["q"] {
+                turn -= 1.0
+            }
+
+            alloc fire := mouse_fire or (has_key(keys, "space") and keys["space"]) or (has_key(keys, "z") and keys["z"])
+            alloc use := (has_key(keys, "e") and keys["e"]) or (has_key(keys, "f") and keys["f"]) or (has_key(keys, "enter") and keys["enter"])
+
+            # Pressing R during gameplay restarts current level cleanly.
+            if pending_restart and game.mode == "playing" {
+                game.player := none
+                world.start_level(game, game.level_num)
+                pending_restart := false
+            }
+
+            alloc inp := {
+                fwd: fwd,
+                strafe: strafe,
+                turn: turn,
+                turn_rad: pending_turn_rad,
+                fire: fire,
+                use: use,
+                weapon: pending_weapon,
+                restart: pending_restart,
+            }
+            pending_turn_rad := 0.0
+            pending_weapon := 0
+            pending_restart := false
+
+            # 4. Step simulation, render 320x200 scene + HUD, and blit 3x to window!
+            world.step_game(game, inp, dt, audio_eng)
+            renderer.render_frame(game, cur_fps)
+            window_draw(win, renderer.fb, FB_W)
+
+            # 5. Keep 22.05 kHz stereo audio ring smoothly fed (~100ms low latency).
+            if aud != 0 {
+                try {
+                    alloc played := audio_played(aud)
+                    if aud_pend_at < length(aud_pend) {
+                        alloc took := audio_write(aud, aud_pend, aud_pend_at)
+                        aud_pend_at += took
+                        aud_written_frames += took // 2
+                    }
+                    if aud_pend_at >= length(aud_pend) {
+                        alloc ahead := aud_written_frames - played
+                        alloc guard := 0
+                        loop ahead < aud_target_ahead and guard < 4 {
+                            alloc chunk := audio_eng.render_chunk(735)
+                            alloc took := audio_write(aud, chunk, 0)
+                            aud_written_frames += took // 2
+                            ahead += took // 2
+                            if took < length(chunk) {
+                                aud_pend := chunk[took:]
+                                aud_pend_at := 0
+                                break
+                            }
+                            guard += 1
+                        }
+                    }
+                } except {
+                    try {
+                        audio_close(aud)
+                    } except {}
+                    aud := 0
+                }
+            }
+
+            # 6. Update rolling FPS counter & pace cleanly to ~60 FPS.
+            fps_frames += 1
+            if now_ms - fps_ms >= 500 {
+                cur_fps := (fps_frames * 1000) // (now_ms - fps_ms)
+                fps_frames := 0
+                fps_ms := now_ms
+            }
+
+            alloc spent := time_ms() - now_ms
+            if spent < 14 {
+                sleep_ms(14 - spent)
+            }
+        }
+    } finally {
+        if aud != 0 {
+            try {
+                audio_close(aud)
+            } except {}
+        }
+        try {
+            window_close(win)
+        } except {}
+    }
+}
+
+# ============================================================================
+# CLI Entry Point
+# ============================================================================
+
+proc print_usage() {
+    emit "OMG-DOOM: Neon Citadel — 100% Pure OMG 3D Raycaster"
+    emit "Usage:"
+    emit "  omgdoom [--level 1..3] [--mute]"
+    emit "  omgdoom --bench N"
+    emit "  omgdoom --screenshot <out.ppm> [--level N] [--fire] [--step K]"
+}
+
+proc main() {
+    alloc mode := "play"
+    alloc bench_n := 180
+    alloc shot_path := ""
+    alloc level_num := 1
+    alloc do_fire := false
+    alloc step_count := 0
+    alloc start_muted := false
+
+    alloc i := 1
+    alloc argc := length(args)
+    loop i < argc {
+        alloc a := args[i]
+        match a {
+            case "--bench" {
+                mode := "bench"
+                if i + 1 < argc {
+                    i += 1
+                    bench_n := parse_int_safe(args[i], 180)
+                }
+            }
+            case "--screenshot" {
+                mode := "screenshot"
+                if i + 1 < argc {
+                    i += 1
+                    shot_path := args[i]
+                }
+            }
+            case "--level" {
+                if i + 1 < argc {
+                    i += 1
+                    level_num := parse_int_safe(args[i], 1)
+                }
+            }
+            case "--fire" {
+                do_fire := true
+            }
+            case "--step" {
+                if i + 1 < argc {
+                    i += 1
+                    step_count := parse_int_safe(args[i], 0)
+                }
+            }
+            case "--mute" {
+                start_muted := true
+            }
+            case "-h", "--help" {
+                print_usage()
+                return
+            }
+            else {}
+        }
+        i += 1
+    }
+
+    match mode {
+        case "bench" {
+            run_bench(bench_n)
+        }
+        case "screenshot" {
+            if length(shot_path) == 0 {
+                exit_with_error("error: --screenshot requires an output .ppm path")
+            }
+            run_screenshot(shot_path, level_num, do_fire, step_count)
+        }
+        else {
+            run_interactive(level_num, start_muted)
+        }
+    }
+}
+
+main()

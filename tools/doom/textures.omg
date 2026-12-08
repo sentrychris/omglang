@@ -1,0 +1,2790 @@
+;;;omg
+# OMG-DOOM: Neon Citadel — Procedural Textures, Pixel-Art Sprites,
+# First-Person Weapons, and 5x7 Bitmap Font (100% pure OMG, zero imports).
+#
+# Exports:
+#   TEX_SIZE                                         -> 64
+#   SPR_SIZE                                         -> 32
+#   build_textures()                                 -> [9 x 4096 packed 0xRRGGBB]
+#   build_sprites()                                  -> {key: [1024 packed 0xRRGGBB | -1]}
+#   build_weapons()                                  -> {key: [w, h, pixels]}
+#   draw_text(fb, fb_w, fb_h, x, y, text, col, sc)   -> none
+
+alloc TEX_SIZE := 64
+alloc SPR_SIZE := 32
+
+# ============================================================================
+# Color, Noise, and Math Helpers
+# ============================================================================
+
+proc clamp_i(v, lo, hi) {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+proc pack_rgb(r, g, b) {
+    alloc cr := clamp_i(r, 0, 255)
+    alloc cg := clamp_i(g, 0, 255)
+    alloc cb := clamp_i(b, 0, 255)
+    return (cr << 16) | (cg << 8) | cb
+}
+
+# Ensures packed texture pixels are strictly within 0x010101..0xFFFFFF.
+proc pack_tex_rgb(r, g, b) {
+    alloc cr := clamp_i(r, 2, 255)
+    alloc cg := clamp_i(g, 2, 255)
+    alloc cb := clamp_i(b, 4, 255)
+    return (cr << 16) | (cg << 8) | cb
+}
+
+proc lerp_rgb(c1, c2, t256) {
+    alloc t := clamp_i(t256, 0, 256)
+    alloc inv := 256 - t
+    alloc r := (((c1 >> 16) & 255) * inv + ((c2 >> 16) & 255) * t) >> 8
+    alloc g := (((c1 >> 8) & 255) * inv + ((c2 >> 8) & 255) * t) >> 8
+    alloc b := ((c1 & 255) * inv + (c2 & 255) * t) >> 8
+    return (r << 16) | (g << 8) | b
+}
+
+proc add_rgb(c, dr, dg, db) {
+    alloc r := clamp_i(((c >> 16) & 255) + dr, 2, 255)
+    alloc g := clamp_i(((c >> 8) & 255) + dg, 2, 255)
+    alloc b := clamp_i((c & 255) + db, 4, 255)
+    return (r << 16) | (g << 8) | b
+}
+
+# Deterministic overflow-safe 2D hash returning 0..255.
+proc hash2(x, y, seed) {
+    alloc hx := (x & 1023) * 374761393
+    alloc hy := (y & 1023) * 668265263
+    alloc hs := (seed & 1023) * 1442695041
+    alloc h := (hx ^ hy ^ hs) & 0x3FFFFFFF
+    h := ((h ^ (h >> 13)) * 1274126177) & 0x3FFFFFFF
+    return ((h ^ (h >> 16)) >> 8) & 255
+}
+
+# Seamless tileable bilinear value noise over 64x64 textures (returns 0..255).
+proc tile_noise(x, y, cell_shift, seed) {
+    alloc mask := (64 >> cell_shift) - 1
+    alloc gx0 := (x >> cell_shift) & mask
+    alloc gy0 := (y >> cell_shift) & mask
+    alloc gx1 := (gx0 + 1) & mask
+    alloc gy1 := (gy0 + 1) & mask
+    alloc step := 1 << cell_shift
+    alloc fx := ((x & (step - 1)) * 256) >> cell_shift
+    alloc fy := ((y & (step - 1)) * 256) >> cell_shift
+
+    alloc n00 := hash2(gx0, gy0, seed)
+    alloc n10 := hash2(gx1, gy0, seed)
+    alloc n01 := hash2(gx0, gy1, seed)
+    alloc n11 := hash2(gx1, gy1, seed)
+
+    alloc nx0 := (n00 * (256 - fx) + n10 * fx) >> 8
+    alloc nx1 := (n01 * (256 - fx) + n11 * fx) >> 8
+    return (nx0 * (256 - fy) + nx1 * fy) >> 8
+}
+
+# Fast atan2 approximation in radians (-PI..PI) for portal vortex generation.
+proc approx_atan2(y, x) {
+    alloc pi := 3.141592653589793
+    alloc half_pi := 1.5707963267948966
+    if x == 0.0 and y == 0.0 {
+        return 0.0
+    }
+    alloc ax := abs(x)
+    alloc ay := abs(y)
+    alloc mn := ax < ay ? ax : ay
+    alloc mx := ax > ay ? ax : ay
+    alloc a := mn / mx
+    alloc s := a * a
+    alloc r := ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a
+    if ay > ax {
+        r := half_pi - r
+    }
+    if x < 0.0 {
+        r := pi - r
+    }
+    if y < 0.0 {
+        r := -r
+    }
+    return r
+}
+
+# ============================================================================
+# Reusable 2D Drawing Canvas (for Sprites & First-Person Weapons)
+# ============================================================================
+
+class Canvas {
+    alloc w := 0
+    alloc h := 0
+    alloc px := []
+
+    proc init(w, h) {
+        self.w := w
+        self.h := h
+        self.px := list_repeat(-1, w * h)
+    }
+
+    proc set(x, y, col) {
+        if x >= 0 and x < self.w and y >= 0 and y < self.h {
+            self.px[y * self.w + x] := col
+        }
+    }
+
+    proc get(x, y) {
+        if x < 0 or x >= self.w or y < 0 or y >= self.h {
+            return -1
+        }
+        return self.px[y * self.w + x]
+    }
+
+    proc blend(x, y, col, alpha256) {
+        if x < 0 or x >= self.w or y < 0 or y >= self.h {
+            return
+        }
+        alloc idx := y * self.w + x
+        alloc cur := self.px[idx]
+        if cur < 0 {
+            self.px[idx] := col
+        } else {
+            self.px[idx] := lerp_rgb(cur, col, alpha256)
+        }
+    }
+
+    proc rect(x0, y0, rw, rh, col) {
+        alloc sx := clamp_i(x0, 0, self.w)
+        alloc sy := clamp_i(y0, 0, self.h)
+        alloc ex := clamp_i(x0 + rw, 0, self.w)
+        alloc ey := clamp_i(y0 + rh, 0, self.h)
+        for y in sy..ey {
+            alloc row := y * self.w
+            for x in sx..ex {
+                self.px[row + x] := col
+            }
+        }
+    }
+
+    proc circle(cx, cy, r, col) {
+        alloc r2 := r * r
+        alloc sy := clamp_i(cy - r, 0, self.h - 1)
+        alloc ey := clamp_i(cy + r, 0, self.h - 1)
+        alloc sx := clamp_i(cx - r, 0, self.w - 1)
+        alloc ex := clamp_i(cx + r, 0, self.w - 1)
+        for y in sy..=ey {
+            alloc dy := y - cy
+            alloc dy2 := dy * dy
+            alloc row := y * self.w
+            for x in sx..=ex {
+                alloc dx := x - cx
+                if dx * dx + dy2 <= r2 {
+                    self.px[row + x] := col
+                }
+            }
+        }
+    }
+
+    proc ellipse(cx, cy, rx, ry, col) {
+        if rx <= 0 or ry <= 0 {
+            return
+        }
+        alloc rx2 := rx * rx
+        alloc ry2 := ry * ry
+        alloc lim := rx2 * ry2
+        alloc sy := clamp_i(cy - ry, 0, self.h - 1)
+        alloc ey := clamp_i(cy + ry, 0, self.h - 1)
+        alloc sx := clamp_i(cx - rx, 0, self.w - 1)
+        alloc ex := clamp_i(cx + rx, 0, self.w - 1)
+        for y in sy..=ey {
+            alloc dy := y - cy
+            alloc term_y := dy * dy * rx2
+            alloc row := y * self.w
+            for x in sx..=ex {
+                alloc dx := x - cx
+                if dx * dx * ry2 + term_y <= lim {
+                    self.px[row + x] := col
+                }
+            }
+        }
+    }
+
+    proc line(x0, y0, x1, y1, rad, col) {
+        alloc dx := abs(x1 - x0)
+        alloc dy := abs(y1 - y0)
+        alloc steps := dx > dy ? dx : dy
+        if steps == 0 {
+            if rad <= 0 {
+                self.set(x0, y0, col)
+            } else {
+                self.circle(x0, y0, rad, col)
+            }
+            return
+        }
+        for i in 0..=steps {
+            alloc px := x0 + ((x1 - x0) * i) // steps
+            alloc py := y0 + ((y1 - y0) * i) // steps
+            if rad <= 0 {
+                self.set(px, py, col)
+            } else {
+                self.circle(px, py, rad, col)
+            }
+        }
+    }
+
+    # Filled convex polygon (pts = [[x, y], ...]).
+    proc poly(pts, col) {
+        alloc n := length(pts)
+        if n < 3 {
+            return
+        }
+        alloc min_x := pts[0][0]
+        alloc max_x := pts[0][0]
+        alloc min_y := pts[0][1]
+        alloc max_y := pts[0][1]
+        for i in 1..n {
+            alloc px := pts[i][0]
+            alloc py := pts[i][1]
+            if px < min_x { min_x := px }
+            if px > max_x { max_x := px }
+            if py < min_y { min_y := py }
+            if py > max_y { max_y := py }
+        }
+        alloc sx := clamp_i(min_x, 0, self.w - 1)
+        alloc ex := clamp_i(max_x, 0, self.w - 1)
+        alloc sy := clamp_i(min_y, 0, self.h - 1)
+        alloc ey := clamp_i(max_y, 0, self.h - 1)
+
+        for y in sy..=ey {
+            alloc row := y * self.w
+            for x in sx..=ex {
+                alloc has_pos := false
+                alloc has_neg := false
+                for i in 0..n {
+                    alloc j := (i + 1) % n
+                    alloc ax := pts[i][0]
+                    alloc ay := pts[i][1]
+                    alloc bx := pts[j][0]
+                    alloc by := pts[j][1]
+                    alloc cross := (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+                    if cross > 0 { has_pos := true }
+                    elif cross < 0 { has_neg := true }
+                }
+                if not (has_pos and has_neg) {
+                    self.px[row + x] := col
+                }
+            }
+        }
+    }
+
+    # Additive radial glow applied onto existing pixels (or subtle halo on transparent).
+    proc glow(cx, cy, r, col, max_alpha, fill_empty) {
+        alloc r2 := r * r
+        if r2 <= 0 {
+            return
+        }
+        alloc sy := clamp_i(cy - r, 0, self.h - 1)
+        alloc ey := clamp_i(cy + r, 0, self.h - 1)
+        alloc sx := clamp_i(cx - r, 0, self.w - 1)
+        alloc ex := clamp_i(cx + r, 0, self.w - 1)
+        alloc gr := (col >> 16) & 255
+        alloc gg := (col >> 8) & 255
+        alloc gb := col & 255
+        for y in sy..=ey {
+            alloc dy := y - cy
+            alloc row := y * self.w
+            for x in sx..=ex {
+                alloc dx := x - cx
+                alloc d2 := dx * dx + dy * dy
+                if d2 < r2 {
+                    alloc fall := ((r2 - d2) * max_alpha) // r2
+                    alloc cur := self.px[row + x]
+                    if cur >= 0 {
+                        alloc nr := clamp_i(((cur >> 16) & 255) + ((gr * fall) >> 8), 0, 255)
+                        alloc ng := clamp_i(((cur >> 8) & 255) + ((gg * fall) >> 8), 0, 255)
+                        alloc nb := clamp_i((cur & 255) + ((gb * fall) >> 8), 0, 255)
+                        self.px[row + x] := (nr << 16) | (ng << 8) | nb
+                    } elif fill_empty and fall > 42 {
+                        alloc nr := (gr * fall) >> 8
+                        alloc ng := (gg * fall) >> 8
+                        alloc nb := (gb * fall) >> 8
+                        self.px[row + x] := (nr << 16) | (ng << 8) | nb
+                    }
+                }
+            }
+        }
+    }
+
+    # Renders crisp ASCII pixel art using a character->color palette dict.
+    proc blit_art(rows, pal) {
+        alloc lut := list_repeat(-1, 128)
+        for k, v in pal {
+            if length(k) == 1 {
+                alloc code := ascii(k)
+                if code >= 0 and code < 128 {
+                    lut[code] := v
+                }
+            }
+        }
+        alloc rh := length(rows)
+        if rh > self.h {
+            rh := self.h
+        }
+        for y in 0..rh {
+            alloc bs := string_bytes(rows[y])
+            alloc rw := length(bs)
+            if rw > self.w {
+                rw := self.w
+            }
+            alloc row := y * self.w
+            for x in 0..rw {
+                alloc c := bs[x]
+                if c < 128 {
+                    alloc col := lut[c]
+                    if col >= 0 {
+                        self.px[row + x] := col
+                    }
+                }
+            }
+        }
+    }
+
+    # Adds a crisp 1px dark outline around all opaque pixels.
+    proc outline(col) {
+        alloc src := self.px[:]
+        for y in 0..self.h {
+            alloc row := y * self.w
+            for x in 0..self.w {
+                if src[row + x] < 0 {
+                    alloc touch := false
+                    if x > 0 and src[row + x - 1] >= 0 { touch := true }
+                    elif x + 1 < self.w and src[row + x + 1] >= 0 { touch := true }
+                    elif y > 0 and src[row - self.w + x] >= 0 { touch := true }
+                    elif y + 1 < self.h and src[row + self.w + x] >= 0 { touch := true }
+                    if touch {
+                        self.px[row + x] := col
+                    }
+                }
+            }
+        }
+    }
+
+    # Returns a white/crimson recoiled hurt-flash copy of this canvas.
+    proc make_hurt_copy() {
+        alloc out := list_repeat(-1, self.w * self.h)
+        for y in 0..self.h {
+            alloc sy := y + 1
+            if sy >= self.h {
+                continue
+            }
+            for x in 0..self.w {
+                alloc sx := x - 1
+                if sx < 0 {
+                    continue
+                }
+                alloc c := self.px[sy * self.w + sx]
+                if c >= 0 {
+                    alloc r := (c >> 16) & 255
+                    alloc g := (c >> 8) & 255
+                    alloc b := c & 255
+                    alloc lum := (r * 3 + g * 4 + b) >> 3
+                    if lum < 28 {
+                        # Keep crisp dark crimson-black outline
+                        out[y * self.w + x] := 0x26060A
+                    } elif lum > 130 {
+                        # Blazing white-pink highlight flash
+                        out[y * self.w + x] := 0xFFF2F0
+                    } else {
+                        # Vivid crimson-white recoil flash
+                        out[y * self.w + x] := lerp_rgb(0xFF3636, 0xFFEEEE, lum)
+                    }
+                }
+            }
+        }
+        return out
+    }
+}
+
+# ============================================================================
+# Part 1: 9 Procedural 64x64 Wall, Floor, Door, Portal & Ceiling Textures
+# ============================================================================
+
+# Texture 0: Dark basalt floor flagstones with mortar, bevels, and mossy corners.
+proc _tex_flagstones() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        alloc row_idx := y >> 4
+        alloc ty := y & 15
+        alloc x_off := (row_idx & 1) == 1 ? 16 : 0
+        for x in 0..64 {
+            alloc sx := (x + x_off) & 63
+            alloc col_idx := sx >> 5
+            alloc tx := sx & 31
+            # Occasional split stone on alternate tiles for organic flagstone look
+            alloc split := hash2(col_idx, row_idx, 7) > 140
+            alloc sub_col := col_idx
+            if split {
+                if tx >= 16 {
+                    sub_col := col_idx + 4
+                    tx := tx - 16
+                }
+            }
+            alloc tile_w := split ? 16 : 32
+            alloc jitter := (hash2(sub_col, row_idx, 13) - 128) // 10
+            alloc n_coarse := tile_noise(x, y, 3, 19)
+            alloc n_fine := hash2(x, y, 23)
+            alloc grain := ((n_coarse - 128) // 9) + ((n_fine - 128) // 18)
+
+            alloc r := 42 + jitter + grain
+            alloc g := 46 + jitter + grain
+            alloc b := 58 + jitter + grain
+
+            # Mortar seams & tile bevel shading
+            alloc is_mortar := tx == 0 or ty == 0
+            if is_mortar {
+                r := 18 + (n_fine >> 5)
+                g := 20 + (n_fine >> 5)
+                b := 26 + (n_fine >> 5)
+            } else {
+                # Specular top/left bevel and bottom/right height shadow
+                if ty == 1 or tx == 1 {
+                    r += 15
+                    g += 16
+                    b += 20
+                } elif ty == 15 or tx == tile_w - 1 {
+                    r -= 14
+                    g -= 14
+                    b -= 16
+                } elif ty == 2 and tx > 1 {
+                    r += 5
+                    g += 6
+                    b += 7
+                }
+                # Subtle height slope across each stone
+                alloc slope := ((16 - ty) // 4) - 2
+                r += slope
+                g += slope
+                b += slope
+            }
+
+            # Damp mossy accents tucked in flagstone mortar corners
+            alloc dist_x := tx < (tile_w - tx) ? tx : (tile_w - tx)
+            alloc dist_y := ty < (16 - ty) ? ty : (16 - ty)
+            alloc corner_d := dist_x + dist_y
+            alloc moss_n := tile_noise(x, y, 2, 41)
+            if corner_d <= 5 and moss_n > 132 {
+                alloc strength := clamp_i((6 - corner_d) * 32 + (moss_n - 132), 0, 210)
+                alloc base_col := pack_tex_rgb(r, g, b)
+                alloc moss_col := pack_tex_rgb(30 + (n_fine >> 5), 74 + (n_fine >> 4), 46 + (n_fine >> 5))
+                px[y * 64 + x] := lerp_rgb(base_col, moss_col, strength)
+            } else {
+                px[y * 64 + x] := pack_tex_rgb(r, g, b)
+            }
+        }
+    }
+    return px
+}
+
+# Texture 1: Dungeon stone brick wall — weathered gray-indigo ashlar with grime.
+proc _tex_stone_bricks() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        alloc course := y >> 4
+        alloc by := y & 15
+        alloc shift := (course & 1) == 1 ? 16 : 0
+        for x in 0..64 {
+            alloc sx := (x + shift) & 63
+            alloc brick_id := sx >> 5
+            alloc bx := sx & 31
+
+            alloc bvar := (hash2(brick_id, course, 53) - 128) // 7
+            alloc n1 := tile_noise(x, y, 3, 61)
+            alloc n2 := tile_noise(x, y, 1, 67)
+            alloc fine := hash2(x, y, 71)
+            alloc pit := fine < 22 ? -14 : ((fine - 128) // 16)
+            alloc tex_d := ((n1 - 128) // 8) + ((n2 - 128) // 14) + pit
+
+            alloc r := 76 + bvar + tex_d
+            alloc g := 82 + bvar + tex_d
+            alloc b := 106 + bvar + tex_d
+
+            # Deep mortar lines (2px on bottom/left edge)
+            if by == 0 or bx == 0 {
+                r := 18 + (fine >> 5)
+                g := 20 + (fine >> 5)
+                b := 30 + (fine >> 5)
+            } elif by == 15 or bx == 31 {
+                # Bottom/right brick shadow bevel
+                r -= 28
+                g -= 28
+                b -= 32
+            } elif by == 1 or bx == 1 {
+                # Top/left weathered ashlar specular highlight
+                r += 24
+                g += 25
+                b += 30
+            } elif by == 2 {
+                r += 10
+                g += 11
+                b += 14
+            } else {
+                # Subtle chiseled fracture crease inside select bricks
+                if hash2(brick_id, course, 79) > 180 and abs(bx - 16 - (by // 3)) == 0 and by > 3 and by < 13 {
+                    r -= 18
+                    g -= 18
+                    b -= 22
+                }
+            }
+
+            # Vertical grime streaks dripping from mortar seams
+            alloc streak := tile_noise(x, y >> 2, 2, 83)
+            if streak > 158 and by > 0 {
+                alloc grime := (streak - 158) // 4
+                r -= grime
+                g -= grime - 2
+                b -= grime + 2
+            }
+
+            px[y * 64 + x] := pack_tex_rgb(r, g, b)
+        }
+    }
+    return px
+}
+
+# Helper: minimum Manhattan/Chebyshev-style distance to crimson cyber-rune sigil.
+proc _rune_dist(x, y) {
+    alloc dx := abs(x - 32)
+    alloc dy := y - 32
+    alloc ady := abs(dy)
+    alloc best := 99
+
+    # Outer diamond frame: |dx| + |dy| == 17
+    alloc d_dia := abs(dx + ady - 17)
+    if d_dia < best { best := d_dia }
+
+    # Inner diamond echo: |dx| + |dy| == 9
+    alloc d_in := abs(dx + ady - 9)
+    if d_in < best { best := d_in }
+
+    # Central vertical spear spine
+    if ady <= 20 {
+        if dx < best { best := dx }
+    }
+
+    # Upper demonic chevron horns: dy == -10 + dx for dx <= 12
+    if dx <= 12 {
+        alloc d_up := abs(dy - (-12 + dx))
+        if d_up < best { best := d_up }
+        alloc d_dn := abs(dy - (12 - dx))
+        if d_dn < best { best := d_dn }
+    }
+
+    # Horizontal cyber circuit arms branching out from diamond vertices
+    if dx >= 11 and dx <= 20 {
+        if ady < best { best := ady }
+    }
+    # Terminal glowing circuit nodes at (12, 32) and (52, 32)
+    alloc d_node := abs(dx - 20) + ady
+    if d_node <= 2 and d_node < best {
+        best := 0
+    }
+
+    return best
+}
+
+# Texture 2: Obsidian-slate crimson rune pillar wall with metallic rivets.
+proc _tex_rune_pillar() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        for x in 0..64 {
+            alloc n1 := tile_noise(x, y, 2, 97)
+            alloc fine := hash2(x, y, 101)
+            alloc grain := ((n1 - 128) // 12) + ((fine - 128) // 22)
+
+            # Side metallic pillar columns & top/bottom iron lintels
+            alloc on_col := x < 9 or x >= 55
+            alloc on_cap := y < 6 or y >= 58
+
+            if on_col or on_cap {
+                alloc shade := 0
+                if on_col {
+                    alloc lx := x < 9 ? x : (63 - x)
+                    # Cylindrical column specular profile
+                    shade := (4 - abs(lx - 4)) * 10
+                    if lx == 8 { shade := -22 }
+                    if lx == 0 { shade := -18 }
+                } else {
+                    alloc ly := y < 6 ? y : (63 - y)
+                    shade := (3 - abs(ly - 2)) * 9
+                    if ly == 5 { shade := -20 }
+                }
+                alloc r := 44 + shade + grain
+                alloc g := 48 + shade + grain
+                alloc b := 62 + shade + grain
+
+                # Metallic rivets along left and right steel pillars
+                if on_col and not on_cap {
+                    alloc rcx := x < 9 ? 4 : 59
+                    alloc rcy := ((y - 6) // 12) * 12 + 12
+                    alloc rdx := x - rcx
+                    alloc rdy := y - rcy
+                    alloc rd2 := rdx * rdx + rdy * rdy
+                    if rd2 <= 5 {
+                        if rdx <= 0 and rdy <= 0 {
+                            r := 178
+                            g := 188
+                            b := 210
+                        } elif rd2 <= 2 {
+                            r := 118
+                            g := 126
+                            b := 146
+                        } else {
+                            r := 26
+                            g := 30
+                            b := 40
+                        }
+                    }
+                }
+                px[y * 64 + x] := pack_tex_rgb(r, g, b)
+            } else {
+                # Obsidian-slate recessed panel
+                alloc r := 28 + grain
+                alloc g := 30 + grain
+                alloc b := 42 + grain
+
+                # Inner recessed border bevel
+                if x == 9 or y == 6 {
+                    r -= 12
+                    g -= 12
+                    b -= 15
+                } elif x == 54 or y == 57 {
+                    r += 14
+                    g += 15
+                    b += 20
+                } elif ((x + y) & 7) == 0 {
+                    # Subtle diagonal slate texture lines
+                    r += 3
+                    g += 3
+                    b += 5
+                }
+
+                # Crimson-orange glowing cybernetic rune sigil + warm bloom
+                alloc d := _rune_dist(x, y)
+                if d == 0 {
+                    # Incandescent white-gold-orange hot rune core
+                    r := 255
+                    g := 215
+                    b := 125
+                } elif d == 1 {
+                    # Vivid fiery crimson-orange stroke
+                    r := 255
+                    g := 88
+                    b := 28
+                } elif d <= 7 {
+                    # Smooth crimson glow halo onto dark obsidian
+                    alloc glow := (8 - d) * (8 - d)
+                    r += glow * 4
+                    g += glow
+                    b += glow // 4
+                }
+
+                # Additional soft radial aura around center sigil
+                alloc cd2 := (x - 32) * (x - 32) + (y - 32) * (y - 32)
+                if cd2 < 484 {
+                    alloc aura := (484 - cd2) // 11
+                    r += aura
+                    g += aura // 5
+                }
+
+                px[y * 64 + x] := pack_tex_rgb(r, g, b)
+            }
+        }
+    }
+    return px
+}
+
+# Texture 3: Cyber-steel tech panel with brushed metal, cyan LED strip, caution band.
+proc _tex_cyber_tech() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        alloc row_brush := (hash2(0, y, 131) - 128) // 10
+        for x in 0..64 {
+            alloc fine := (hash2(x, y, 137) - 128) // 24
+            alloc streak := (hash2(x >> 2, y, 139) - 128) // 12
+            alloc r := 68 + row_brush + streak + fine
+            alloc g := 79 + row_brush + streak + fine
+            alloc b := 96 + row_brush + streak + fine
+
+            # Bottom caution stripe band (y = 50..61)
+            if y == 49 or y == 62 {
+                # Steel trim rail
+                r := 32
+                g := 38
+                b := 48
+            } elif y >= 50 and y <= 61 {
+                alloc stripe := ((x + y) >> 3) & 1
+                alloc wear := (hash2(x, y, 149) - 128) // 14
+                if stripe == 0 {
+                    # Vivid industrial yellow-amber hazard paint
+                    r := 232 + wear
+                    g := 182 + wear
+                    b := 22 + (wear // 2)
+                } else {
+                    # Deep charcoal caution bar
+                    r := 24 + (wear // 2)
+                    g := 28 + (wear // 2)
+                    b := 35 + (wear // 2)
+                }
+                if y == 50 {
+                    r += 16
+                    g += 16
+                    b += 12
+                } elif y == 61 {
+                    r -= 18
+                    g -= 18
+                    b -= 16
+                }
+            } elif y >= 19 and y <= 27 and x >= 6 and x <= 57 {
+                # Recessed cyan LED indicator visor
+                if y == 19 or y == 27 or x == 6 or x == 57 {
+                    r := 16
+                    g := 24
+                    b := 34
+                } elif y == 20 or y == 26 {
+                    r := 12
+                    g := 42
+                    b := 56
+                } else {
+                    # 6 segmented neon-cyan LED indicator cells
+                    alloc cell_x := (x - 8) % 8
+                    if x < 8 or x > 55 or cell_x >= 6 {
+                        r := 14
+                        g := 32
+                        b := 44
+                    } elif y == 23 {
+                        # Bright hot cyan-white center core
+                        r := 196
+                        g := 255
+                        b := 255
+                    } else {
+                        # Electric neon cyan LED body
+                        r := 14
+                        g := 230
+                        b := 255
+                    }
+                }
+            } else {
+                # Brushed steel panel seams & chamfers
+                if x == 0 or y == 0 or y == 17 or y == 47 {
+                    r -= 34
+                    g -= 38
+                    b -= 44
+                } elif x == 1 or y == 1 or y == 18 or y == 48 {
+                    r += 24
+                    g += 28
+                    b += 34
+                } elif (x == 31 or x == 32) and (y < 17 or y > 29) {
+                    r := x == 31 ? r - 26 : r + 18
+                    g := x == 31 ? g - 28 : g + 20
+                    b := x == 31 ? b - 32 : b + 24
+                }
+
+                # Corner panel hex rivets
+                alloc bx := (x == 5 or x == 27 or x == 36 or x == 58)
+                alloc by := (y == 5 or y == 13 or y == 33 or y == 43)
+                if bx and by {
+                    r := 152
+                    g := 170
+                    b := 192
+                } elif (x == 6 or x == 28 or x == 37 or x == 59) and by {
+                    r := 28
+                    g := 34
+                    b := 44
+                }
+
+                # Recessed vent slots on lower gunmetal plate (y = 35..41)
+                if y >= 35 and y <= 41 and ((y & 1) == 1) and ((x >= 10 and x <= 24) or (x >= 39 and x <= 53)) {
+                    r := 22
+                    g := 28
+                    b := 36
+                }
+
+                # Soft neon-cyan ambient bloom around the LED strip
+                if x >= 4 and x <= 59 and y >= 14 and y <= 32 {
+                    alloc dy := y < 19 ? (19 - y) : (y > 27 ? (y - 27) : 0)
+                    alloc dx := x < 6 ? (6 - x) : (x > 57 ? (x - 57) : 0)
+                    alloc dist := dy + dx
+                    if dist > 0 and dist <= 6 {
+                        alloc bloom := (7 - dist) * 14
+                        g += bloom
+                        b += bloom + (bloom >> 1)
+                    }
+                }
+            }
+            px[y * 64 + x] := pack_tex_rgb(r, g, b)
+        }
+    }
+    return px
+}
+
+# Texture 4: Gothic iron-banded dark masonry wall with bronze studs.
+proc _tex_gothic_iron() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        alloc course := y >> 4
+        alloc by := y & 15
+        for x in 0..64 {
+            alloc n1 := tile_noise(x, y, 2, 163)
+            alloc fine := hash2(x, y, 167)
+            alloc grain := ((n1 - 128) // 11) + ((fine - 128) // 20)
+
+            # Deep charcoal masonry base
+            alloc bx := (x + ((course & 1) == 1 ? 16 : 0)) & 31
+            alloc r := 38 + grain
+            alloc g := 41 + grain
+            alloc b := 53 + grain
+            if bx == 0 or by == 0 {
+                r := 16
+                g := 18
+                b := 24
+            } elif by == 1 {
+                r += 10
+                g += 11
+                b += 14
+            } elif by == 15 {
+                r -= 10
+                g -= 10
+                b -= 12
+            }
+
+            # Vertical forged iron straps (x = 5..12, 28..35, 51..58)
+            alloc vx := -1
+            if x >= 5 and x <= 12 { vx := x - 5 }
+            elif x >= 28 and x <= 35 { vx := x - 28 }
+            elif x >= 51 and x <= 58 { vx := x - 51 }
+
+            # Horizontal forged iron cross-bands (y = 6..11, 29..34, 53..58)
+            alloc hy := -1
+            if y >= 6 and y <= 11 { hy := y - 6 }
+            elif y >= 29 and y <= 34 { hy := y - 29 }
+            elif y >= 53 and y <= 58 { hy := y - 53 }
+
+            if vx >= 0 or hy >= 0 {
+                alloc iron_s := 0
+                if vx >= 0 {
+                    iron_s := (4 - abs(vx - 3)) * 8
+                    if vx == 0 or vx == 7 { iron_s := -20 }
+                }
+                if hy >= 0 {
+                    alloc hs := (3 - abs(hy - 2)) * 9
+                    if hy == 0 or hy == 5 { hs := -18 }
+                    if vx < 0 or hs > iron_s {
+                        iron_s := hs
+                    }
+                }
+                r := 52 + iron_s + (grain // 2)
+                g := 58 + iron_s + (grain // 2)
+                b := 72 + iron_s + (grain // 2)
+            } elif (x == 13 or x == 36 or x == 59) or (y == 12 or y == 35 or y == 59) {
+                # Drop shadow cast by iron bands onto stone
+                r -= 16
+                g -= 16
+                b -= 20
+            }
+
+            # Warm gleaming bronze dome studs at strap intersections & midpoints
+            alloc stud_xs := [9, 32, 55]
+            alloc stud_ys := [8, 20, 31, 44, 55]
+            for sx in stud_xs {
+                for sy in stud_ys {
+                    alloc dx := x - sx
+                    alloc dy := y - sy
+                    alloc d2 := dx * dx + dy * dy
+                    if d2 <= 5 {
+                        if dx <= 0 and dy <= 0 and d2 <= 2 {
+                            # Gleaming gold-bronze specular highlight
+                            r := 252
+                            g := 214
+                            b := 132
+                        } elif d2 <= 3 {
+                            # Rich burnished bronze
+                            r := 196
+                            g := 134
+                            b := 54
+                        } else {
+                            # Dark bronze rim
+                            r := 88
+                            g := 54
+                            b := 22
+                        }
+                    }
+                }
+            }
+
+            px[y * 64 + x] := pack_tex_rgb(r, g, b)
+        }
+    }
+    return px
+}
+
+# Texture 5: Sliding heavy blast door with center split seam, chevrons & amber status bar.
+proc _tex_blast_door() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        alloc brush := (hash2(0, y, 191) - 128) // 14
+        for x in 0..64 {
+            alloc fine := (hash2(x, y, 193) - 128) // 20
+            alloc r := 70 + brush + fine
+            alloc g := 79 + brush + fine
+            alloc b := 95 + brush + fine
+
+            # Heavy recessed outer bulkhead frame
+            if x < 4 or x >= 60 or y < 4 or y >= 60 {
+                r := 44 + fine
+                g := 50 + fine
+                b := 62 + fine
+                if x == 3 or y == 3 {
+                    r := 22
+                    g := 26
+                    b := 34
+                } elif x == 60 or y == 60 {
+                    r := 98
+                    g := 110
+                    b := 128
+                }
+            } else {
+                # Horizontal reinforced armor ribs
+                if y == 25 or y == 39 {
+                    r += 26
+                    g += 28
+                    b += 34
+                } elif y == 26 or y == 40 {
+                    r -= 26
+                    g -= 28
+                    b -= 32
+                }
+
+                # Recessed amber status bar (y = 10..17, x = 10..53)
+                if y >= 10 and y <= 17 and x >= 10 and x <= 53 {
+                    if y == 10 or y == 17 or x == 10 or x == 53 {
+                        r := 20
+                        g := 22
+                        b := 28
+                    } elif y == 13 or y == 14 {
+                        r := 255
+                        g := 234
+                        b := 142
+                    } else {
+                        r := 248
+                        g := 152
+                        b := 24
+                    }
+                } elif y >= 47 and y <= 56 and x >= 5 and x <= 58 {
+                    # Chevron hazard stripes pointing toward center seam
+                    alloc chev := ((abs(x - 32) + y) >> 3) & 1
+                    if chev == 0 {
+                        r := 236 + fine
+                        g := 168 + fine
+                        b := 22
+                    } else {
+                        r := 26 + (fine // 2)
+                        g := 30 + (fine // 2)
+                        b := 38 + (fine // 2)
+                    }
+                    if y == 47 {
+                        r += 16
+                        g += 14
+                        b += 10
+                    } elif y == 56 {
+                        r -= 20
+                        g -= 18
+                        b -= 14
+                    }
+                } else {
+                    # Subtle amber reflection above/below status bar
+                    if x >= 9 and x <= 54 and y >= 7 and y <= 21 {
+                        alloc dy := y < 10 ? (10 - y) : (y > 17 ? (y - 17) : 0)
+                        if dy > 0 and dy <= 4 {
+                            alloc glow := (5 - dy) * 14
+                            r += glow
+                            g += (glow * 2) // 3
+                        }
+                    }
+                }
+
+                # Recessed vertical center sliding split seam + hydraulic teeth
+                alloc dist_c := abs(x - 32)
+                alloc is_tooth := (y >= 22 and y <= 28) or (y >= 36 and y <= 42)
+                if x == 31 or x == 32 {
+                    r := 14
+                    g := 16
+                    b := 22
+                } elif x == 30 {
+                    r -= 24
+                    g -= 26
+                    b -= 30
+                } elif x == 33 {
+                    r += 26
+                    g += 28
+                    b += 34
+                } elif is_tooth and dist_c <= 5 {
+                    r += 16
+                    g += 18
+                    b += 22
+                }
+
+                # Corner steel bolts
+                if (x == 7 or x == 56) and (y == 7 or y == 21 or y == 33 or y == 44) {
+                    r := 156
+                    g := 168
+                    b := 188
+                }
+            }
+            px[y * 64 + x] := pack_tex_rgb(r, g, b)
+        }
+    }
+    return px
+}
+
+# Texture 6: Locked gold-key blast door with glowing golden lock emblem & gold bars.
+proc _tex_gold_door() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        alloc brush := (hash2(0, y, 211) - 128) // 16
+        for x in 0..64 {
+            alloc fine := (hash2(x, y, 223) - 128) // 22
+            alloc r := 44 + brush + fine
+            alloc g := 50 + brush + fine
+            alloc b := 64 + brush + fine
+
+            # Center vertical seam (behind lock emblem)
+            if x == 31 or x == 32 {
+                r := 14
+                g := 16
+                b := 24
+            } elif x == 30 {
+                r -= 16
+                g -= 18
+                b -= 22
+            } elif x == 33 {
+                r += 18
+                g += 20
+                b += 26
+            }
+
+            # Top & bottom golden hazard stripe bars
+            if (y >= 4 and y <= 10) or (y >= 53 and y <= 59) {
+                alloc stripe := ((x + y) >> 3) & 1
+                if stripe == 0 {
+                    r := 242 + fine
+                    g := 186 + fine
+                    b := 36
+                } else {
+                    r := 24 + (fine // 2)
+                    g := 26 + (fine // 2)
+                    b := 34 + (fine // 2)
+                }
+            } elif y == 3 or y == 11 or y == 52 or y == 60 {
+                # Gleaming gold trim rail
+                r := 224
+                g := 172
+                b := 48
+            } elif x < 4 or x >= 60 {
+                r := 30 + fine
+                g := 34 + fine
+                b := 46 + fine
+            }
+
+            # Prominent glowing golden-amber lock emblem centered at (32, 32)
+            alloc dx := x - 32
+            alloc dy := y - 32
+            alloc adx := abs(dx)
+            alloc ady := abs(dy)
+            alloc oct := (adx > ady ? adx : ady) + ((adx < ady ? adx : ady) >> 1)
+
+            if oct <= 15 {
+                # Octagonal golden lock housing
+                if oct >= 14 {
+                    # Dark metallic bevel edge
+                    r := 62
+                    g := 42
+                    b := 12
+                } elif oct >= 12 {
+                    # Bright metallic gold outer rim
+                    alloc hi := (dx + dy < 0) ? 28 : -20
+                    r := 238 + hi
+                    g := 188 + hi
+                    b := 56 + (hi // 2)
+                } elif oct == 11 {
+                    # Recessed dark ring
+                    r := 38
+                    g := 26
+                    b := 10
+                } else {
+                    # Glowing golden-amber inner lock face
+                    alloc core_b := (11 - oct) * 8
+                    r := 232 + (core_b >> 1)
+                    g := 162 + core_b
+                    b := 34 + core_b
+
+                    # Unmistakable keyhole silhouette: round bore at (0, -3) + flared slot (dy 0..7)
+                    alloc hole_d2 := dx * dx + (dy + 3) * (dy + 3)
+                    alloc in_bore := hole_d2 <= 10
+                    alloc in_slot := dy >= -1 and dy <= 7 and adx * 3 <= (dy + 5)
+                    alloc near_bore := hole_d2 <= 17
+                    alloc near_slot := dy >= -2 and dy <= 8 and adx * 3 <= (dy + 9)
+                    if in_bore or in_slot {
+                        r := 22
+                        g := 16
+                        b := 10
+                    } elif near_bore or near_slot {
+                        # Incandescent bright gold rim around keyhole
+                        r := 255
+                        g := 248
+                        b := 186
+                    }
+                }
+            } elif oct <= 22 {
+                # Warm golden radiance cast onto dark vault steel
+                alloc halo := (23 - oct) * 10
+                r += halo
+                g += (halo * 3) // 4
+                b += halo // 5
+            }
+
+            px[y * 64 + x] := pack_tex_rgb(r, g, b)
+        }
+    }
+    return px
+}
+
+# Texture 7: Swirling concentric cyan/teal/gold exit portal inside a dark stone archway.
+proc _tex_exit_portal() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        for x in 0..64 {
+            alloc dx := float(x - 32)
+            alloc dy := float(y - 34)
+            alloc adx := abs(x - 32)
+            # Arch opening: rounded gothic arch at top (center y=26, rx=23, ry=22) down to y=57
+            alloc in_arch := false
+            if y >= 26 and y <= 57 and adx <= 22 {
+                in_arch := true
+            } elif y < 26 and y >= 4 {
+                alloc ad2 := (x - 32) * (x - 32) + (y - 26) * (y - 26)
+                if ad2 <= 484 {
+                    in_arch := true
+                }
+            }
+
+            if in_arch {
+                # Swirling cyan/teal/gold vortex
+                alloc rad := sqrt(dx * dx + dy * dy)
+                alloc ang := approx_atan2(dy, dx)
+                alloc swirl1 := sin(rad * 0.44 - ang * 3.0)
+                alloc swirl2 := cos(rad * 0.28 + ang * 2.0)
+                alloc rings := sin(rad * 0.72)
+                alloc energy := (swirl1 * 0.55 + swirl2 * 0.25 + rings * 0.20 + 1.0) * 0.5
+
+                # Gold arcane filament wave
+                alloc gold_w := sin(rad * 0.36 + ang * 4.0)
+                alloc gold_amt := gold_w > 0.58 ? int((gold_w - 0.58) * 600.0) : 0
+
+                alloc r := 6 + int(energy * 24.0)
+                alloc g := 58 + int(energy * 188.0)
+                alloc b := 88 + int(energy * 167.0)
+
+                if gold_amt > 0 {
+                    alloc ga := clamp_i(gold_amt, 0, 220)
+                    alloc cur := pack_tex_rgb(r, g, b)
+                    alloc gold := 0xFFD94A
+                    alloc blended := lerp_rgb(cur, gold, ga)
+                    r := (blended >> 16) & 255
+                    g := (blended >> 8) & 255
+                    b := blended & 255
+                }
+
+                # Incandescent white-gold-cyan singularity core
+                if rad < 8.5 {
+                    alloc core := int((8.5 - rad) * 32.0)
+                    r += core
+                    g += core
+                    b += core
+                } elif rad > 21.0 {
+                    # Deep mystical teal rim near archway stone
+                    alloc dim := int((rad - 21.0) * 10.0)
+                    r -= dim
+                    g -= dim
+                    b -= dim // 2
+                }
+                px[y * 64 + x] := pack_tex_rgb(r, g, b)
+            } else {
+                # Dark gothic carved stone archway
+                alloc fine := hash2(x, y, 241)
+                alloc n1 := tile_noise(x, y, 2, 251)
+                alloc grain := ((n1 - 128) // 10) + ((fine - 128) // 20)
+
+                alloc r := 36 + grain
+                alloc g := 40 + grain
+                alloc b := 54 + grain
+
+                # Stone arch voussoir block joints
+                alloc is_joint := false
+                if y >= 58 {
+                    if y == 58 or (x & 15) == 0 { is_joint := true }
+                } elif y >= 26 {
+                    if (y & 7) == 0 { is_joint := true }
+                } else {
+                    alloc ang := approx_atan2(float(y - 26), float(x - 32))
+                    alloc band := int((ang + 3.14159265) * 6.0)
+                    alloc ang2 := approx_atan2(float(y - 26), float(x - 31))
+                    if int((ang2 + 3.14159265) * 6.0) != band {
+                        is_joint := true
+                    }
+                }
+                if is_joint {
+                    r -= 16
+                    g -= 16
+                    b -= 20
+                }
+
+                # Portal cyan/gold rim-light reflected onto inner edge of stone arch
+                alloc rim_d := 99
+                if y >= 26 and y <= 58 {
+                    rim_d := adx - 22
+                    if y == 58 and adx <= 24 {
+                        rim_d := 1
+                    }
+                } elif y < 26 {
+                    alloc ad := int(sqrt(float((x - 32) * (x - 32) + (y - 26) * (y - 26))))
+                    rim_d := ad - 22
+                }
+                if rim_d >= 0 and rim_d <= 4 {
+                    alloc rl := (5 - rim_d) * 24
+                    r += rl // 4
+                    g += rl
+                    b += rl + (rl >> 2)
+                }
+
+                px[y * 64 + x] := pack_tex_rgb(r, g, b)
+            }
+        }
+    }
+    return px
+}
+
+# Texture 8: Dark coffered vaulted stone ceiling beams with recessed panels.
+proc _tex_ceiling() {
+    alloc px := list_repeat(0, 4096)
+    for y in 0..64 {
+        for x in 0..64 {
+            alloc n1 := tile_noise(x, y, 2, 263)
+            alloc fine := hash2(x, y, 269)
+            alloc grain := ((n1 - 128) // 13) + ((fine - 128) // 24)
+
+            # Outer & central heavy stone cross beams
+            alloc on_bx := x < 5 or x >= 59 or (x >= 29 and x <= 34)
+            alloc on_by := y < 5 or y >= 59 or (y >= 29 and y <= 34)
+
+            if on_bx or on_by {
+                alloc r := 44 + grain
+                alloc g := 48 + grain
+                alloc b := 62 + grain
+                # Beam edge bevels
+                if x == 4 or x == 34 or y == 4 or y == 34 {
+                    r -= 16
+                    g -= 16
+                    b -= 20
+                } elif x == 59 or x == 29 or y == 59 or y == 29 {
+                    r += 14
+                    g += 15
+                    b += 18
+                }
+                # Carved keystone boss at beam intersections
+                if on_bx and on_by {
+                    r += 8
+                    g += 8
+                    b += 12
+                }
+                px[y * 64 + x] := pack_tex_rgb(r, g, b)
+            } else {
+                # Deeply recessed coffered bay (stepped molding inside each quadrant)
+                alloc qx := x < 29 ? (x - 5) : (x - 35)
+                alloc qy := y < 29 ? (y - 5) : (y - 35)
+                alloc edge := qx
+                if qy < edge { edge := qy }
+                if 23 - qx < edge { edge := 23 - qx }
+                if 23 - qy < edge { edge := 23 - qy }
+
+                alloc r := 22 + (grain // 2)
+                alloc g := 25 + (grain // 2)
+                alloc b := 35 + (grain // 2)
+
+                if edge == 0 {
+                    # Deep shadow recess lip
+                    r := 13
+                    g := 15
+                    b := 22
+                } elif edge == 3 {
+                    # Inner stepped architectural molding highlight
+                    r += 14
+                    g += 15
+                    b := 54
+                } elif edge == 4 {
+                    r -= 7
+                    g -= 7
+                    b -= 9
+                } elif qx == 11 or qx == 12 or qy == 11 or qy == 12 {
+                    # Subtle cross-rib inside recessed bay
+                    r += 6
+                    g += 7
+                    b += 10
+                }
+
+                # Dim ambient architectural corner stud
+                if (qx == 6 or qx == 17) and (qy == 6 or qy == 17) {
+                    r := 38
+                    g := 78
+                    b := 92
+                }
+
+                px[y * 64 + x] := pack_tex_rgb(r, g, b)
+            }
+        }
+    }
+    return px
+}
+
+proc build_textures() {
+    return [
+        _tex_flagstones(),
+        _tex_stone_bricks(),
+        _tex_rune_pillar(),
+        _tex_cyber_tech(),
+        _tex_gothic_iron(),
+        _tex_blast_door(),
+        _tex_gold_door(),
+        _tex_exit_portal(),
+        _tex_ceiling(),
+    ]
+}
+
+# ============================================================================
+# Part 2: 23 Handcrafted Iconic 32x32 Pixel-Art Sprites
+# ============================================================================
+
+proc _spr_from_art(rows, pal) {
+    alloc c := Canvas(SPR_SIZE, SPR_SIZE)
+    c.blit_art(rows, pal)
+    return c
+}
+
+# --- Hell Imp Sprites ---
+
+proc _imp_pal() {
+    return {
+        ".": -1,
+        "k": 0x16090C,
+        "d": 0x521E16,
+        "r": 0x8A3422,
+        "m": 0xBA5234,
+        "h": 0xE28254,
+        "b": 0xCCB68C,
+        "w": 0xFFF4D4,
+        "e": 0xFFEE22,
+        "x": 0xFF2818,
+        "o": 0xFF7A18,
+        "y": 0xFFE852,
+        "f": 0xFFFFFF,
+        "p": 0x6E0B14,
+    }
+}
+
+proc _build_imp_0() {
+    alloc art := [
+        "................................",
+        "................................",
+        ".........ww..........ww.........",
+        "........kbbk........kbbk........",
+        "........kbbkk..kk..kkbbk........",
+        ".........kbbkkrhhkkbbk..........",
+        "..........kkrhmhhmhrk...........",
+        "..........krmmmmmmmrk...........",
+        ".........krmkeekkeekmrk.........",
+        ".........krmkxxkkxxkmrk.........",
+        ".........krdmrmmmrmmdrk.........",
+        "..........krkwwwwwwkrk..........",
+        "........kkdrdkkxxkkdrdkk........",
+        ".......krhhmrrddddrrmhhrk.......",
+        "......krmhhmmrrrrrrmmhhmrk......",
+        ".....krmmrmhhmmrrmmhhmrmmrk.....",
+        "....krmrkrmmmrrddrrrmmrkrmrk....",
+        "....kdrk.kdrrmmmmmmrddk.kdrk....",
+        "...kwkk..kddrmmhhmmrddk..kkwk...",
+        "...k.k....kddrrrrrrddk....k.k...",
+        "..........kdrmmddmmrdk..........",
+        ".........krmmrk..krmmrk.........",
+        ".........krmrk....krmrk.........",
+        "........krmrk......kdrdk........",
+        "........kdrdk......krmrk........",
+        ".......krmrk........kdrdk.......",
+        ".......kdrdk........kdrdk.......",
+        "......krmmrk.........kddk.......",
+        "......kdddk..........kbbk.......",
+        ".....kbbk............kddk.......",
+        ".....kkkk............kkkk.......",
+        "................................",
+    ]
+    return _spr_from_art(art, _imp_pal())
+}
+
+proc _build_imp_1() {
+    alloc art := [
+        "................................",
+        "................................",
+        "..........ww........ww..........",
+        ".........kbbk......kbbk.........",
+        ".........kbbkk.kk.kkbbk.........",
+        "..........kbbkrhhkrbbk..........",
+        "..........kkrhmhhmhrk...........",
+        "..........krmmmmmmmrk...........",
+        ".........krmkeekkeekmrk.........",
+        ".........krmkxxkkxxkmrk.........",
+        ".........krdmrmmmrmmdrk.........",
+        "..........krkwwwwwwkrk..........",
+        ".......kkddrdkkxxkkdrddkk.......",
+        "......krhhmmrrddddrrmmhhrk......",
+        ".....krmhhmmrrrrrrrrrmmhhmrk....",
+        "....krmrkrmhhmmrrmmhhmrkrmrk....",
+        "...kdrk..krmmrrddrrrmmk..kdrk...",
+        "...kwkk..kdrrmmmmmmrddk..kkwk...",
+        "...k.k....kddrmhhmmrddk....k.k..",
+        "..........kddrrrrrrddk..........",
+        "..........kdrmmddmmrdk..........",
+        ".........krmrk....krmmrk........",
+        ".........kdrdk....krmrk.........",
+        ".........kdrdk.....krmrk........",
+        ".........krmrk......kdrdk.......",
+        "........kdrdk.......krmrk.......",
+        "........kddk........kdrdk.......",
+        "........kbbk........krmmrk......",
+        "........kddk.........kdddk......",
+        "........kkkk..........kbbk......",
+        "......................kkkk......",
+        "................................",
+    ]
+    return _spr_from_art(art, _imp_pal())
+}
+
+proc _build_imp_atk() {
+    alloc art := [
+        ".............ooyyoo.............",
+        "............oyyffyyo............",
+        "........ww..oyffffyo..ww........",
+        ".......kbbk.oyyffyyo.kbbk.......",
+        ".......kbbk..ooyyoo..kbbk.......",
+        "....kwk.kbbkkrhhhhkrkbbk.kwk....",
+        "...krmkk.kkrhmhhmmhrkk.kkmrk....",
+        "...krmhrk.krmmmmmmmrk.krhmrk....",
+        "....krmmrkrmkffkkffkmrkrmmrk....",
+        ".....krmmrrmkeekkeekmrrmmrk.....",
+        "......krdmmrmrmmmrmrmmmdrk......",
+        ".......kdrkrkwwwwwwkrkrdk.......",
+        "........kdrdkkxxxxkkdrdk........",
+        ".........krmmrrddrrrmmk.........",
+        ".........krmhhmrrrmhhmk.........",
+        "..........krmmmrrrmmmk..........",
+        "..........kdrrmmmmmrdk..........",
+        "..........kddrmhhmmrdk..........",
+        "..........kddrrrrrrddk..........",
+        ".........kdrmmddddmmrdk.........",
+        "........krmmrk....krmmrk........",
+        "........krmrk......krmrk........",
+        ".......krmrk........krmrk.......",
+        ".......kdrdk........kdrdk.......",
+        "......krmrk..........krmrk......",
+        "......kdrdk..........kdrdk......",
+        ".....krmmrk..........krmmrk.....",
+        ".....kdddk............kdddk.....",
+        "....kbbk................kbbk....",
+        "....kkkk................kkkk....",
+        "................................",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _imp_pal())
+    c.glow(16, 2, 7, 0xFF7018, 175, true)
+    return c
+}
+
+proc _build_imp_dead() {
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "............kkkkkk..............",
+        "........kkkrrmhhmrrkkk..........",
+        "......kkrmmhmmrrrrrmhrkk........",
+        "....kkrmmrrddrmmmrrddrmrkk......",
+        "...kbbkrddkkdrrmmmrrddkddrk.....",
+        "..kwbkrrmkrkkddrrrrrddkrmrk.....",
+        "..kkkkppkddddrrrrrddddkppkkk....",
+        "...ppppppkdddddddddddppppp......",
+        ".....ppppppppppppppppppp........",
+        "........ppppppppppppp...........",
+        "................................",
+    ]
+    return _spr_from_art(art, _imp_pal())
+}
+
+# --- Cyber-Drone Sprites ---
+
+proc _drone_pal() {
+    return {
+        ".": -1,
+        "k": 0x0A0F18,
+        "d": 0x243042,
+        "m": 0x485E78,
+        "l": 0x7A96B5,
+        "s": 0xCBE4FA,
+        "v": 0x101B29,
+        "b": 0x0078CC,
+        "c": 0x00ECFF,
+        "w": 0xEEFFFF,
+        "o": 0xFF6A1A,
+        "y": 0xFFE266,
+    }
+}
+
+proc _build_drone_0() {
+    alloc art := [
+        "................................",
+        "................................",
+        "...........k........k...........",
+        "..........kmk......kmk..........",
+        ".........kmllkkkkkkllmk.........",
+        "........kdlssllllssllldk........",
+        ".......kdmllssssssllmmmdk.......",
+        "......kdmllmmmmmmmmllmmmdk......",
+        "..kkk.kdmmmvvvvvvvvmmmmdk.kkk...",
+        ".kccckkdmvvbbbbbbbbvvmmkkccck...",
+        "kdmllkkdmvbbccccccbbvmmkkllmdk..",
+        "kdmllkkdmvbcwwwwwwcbvmmkkllmdk..",
+        "kdmmmkdmvbbcwwwwwwcbbvmmkmmmdk..",
+        ".kdddkdmvvbbccccccbbvvmmkdddk...",
+        "..kk.kddmmvvbbbbbbvvmmmddk.kk...",
+        "......kddmmmvvvvvvmmmmddk.......",
+        ".......kddmmmmllmmmmmddk........",
+        "........kdddmmmmmmmmddk.........",
+        ".........kkddddddddddkk.........",
+        "...........kdkkbbkkdk...........",
+        "............kkbccbkk............",
+        ".............kbwwbk.............",
+        "..............kcck..............",
+        "...............bb...............",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _drone_pal())
+    c.glow(16, 11, 6, 0x00D8FF, 110, false)
+    return c
+}
+
+proc _build_drone_1() {
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "...........k........k...........",
+        "..........kck......kck..........",
+        ".........kmllkkkkkkllmk.........",
+        "........kdlssllllssllldk........",
+        ".......kdmllssssssllmmmdk.......",
+        "......kdmllmmmmmmmmllmmmdk......",
+        ".kkkk.kdmmmvvvvvvvvmmmmdk.kkkk..",
+        "kcwcckkdmvvbbbbbbbbvvmmkkccwck..",
+        "kdmllkkdmvbbccccccbbvmmkkllmdk..",
+        "kdmllkkdmvbcwwwwwwcbvmmkkllmdk..",
+        "kdmmmkdmvbbcwwwwwwcbbvmmkmmmdk..",
+        ".kdddkdmvvbbccccccbbvvmmkdddk...",
+        "..kk.kddmmvvbbbbbbvvmmmddk.kk...",
+        "......kddmmmvvvvvvmmmmddk.......",
+        ".......kddmmmmllmmmmmddk........",
+        "........kdddmmmmmmmmddk.........",
+        ".........kkddddddddddkk.........",
+        "...........kdkkbbkkdk...........",
+        "............kkbccbkk............",
+        ".............kbcwcbk............",
+        ".............kbwwbk.............",
+        "..............kcck..............",
+        "...............cc...............",
+        "...............bb...............",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _drone_pal())
+    c.glow(16, 13, 6, 0x00D8FF, 120, false)
+    return c
+}
+
+proc _build_drone_atk() {
+    alloc art := [
+        "................................",
+        "..........k..........k..........",
+        ".........kck........kck.........",
+        "........kmllkkkkkkkkllmk........",
+        ".......kdlssllllllllssldk.......",
+        ".kkkk.kdmllssssssssssllmdk.kkkk.",
+        "kcwcckdmllmmmmmmmmmmmmllmdkccwck",
+        "kdmllkdmvvbbbbccccbbbbvvmdkllmdk",
+        "kdmmmkdmvbbcccwwwwcccbbvmdkmmmdk",
+        ".kdddkdmvbcwwwwwwwwwwcbvmdkdddk.",
+        "..kk.kdmvbcwwwwwwwwwwcbvmdk.kk..",
+        ".....kdmvbbcccwwwwcccbbvmdk.....",
+        "......kdmvvbbbccccbbbvvmdk......",
+        ".......kddmmvvvvvvvvmmddk.......",
+        "........kdddmmmmmmmmdddk........",
+        ".........kkdooddddoodkk.........",
+        "...........kdkbccbkdk...........",
+        "............kbwwwwbk............",
+        ".............kcccck.............",
+        "..............kbbk..............",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _drone_pal())
+    c.glow(16, 9, 10, 0x00F0FF, 210, true)
+    return c
+}
+
+proc _build_drone_dead() {
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................y...............",
+        "...........c...oyo..............",
+        "........kkllmk..o..kmmk.........",
+        "......kdmssllmk...kdmllmk.......",
+        "....kkdmmllmmmdkkkddmmllmdk.....",
+        "...kdmvvbbccvvdmmdkddmmdddkk....",
+        "..kddmvvbcwcvvdmllmkddddkllmk...",
+        "..kddddmvvvvmmddddmmkddkddddk...",
+        "...kkkkddddddddddddddkkdddkk....",
+        "......kkkkkkkkkkkkkkkkkkkk......",
+        "................................",
+        "................................",
+    ]
+    return _spr_from_art(art, _drone_pal())
+}
+
+# --- Shogun Oni Boss Sprites ---
+
+proc _boss_pal() {
+    return {
+        ".": -1,
+        "k": 0x12080E,
+        "d": 0x5E0C18,
+        "r": 0xAA1828,
+        "b": 0xE63242,
+        "g": 0xB87A14,
+        "G": 0xF4BA22,
+        "Y": 0xFFF28E,
+        "s": 0x282E3D,
+        "m": 0x546078,
+        "e": 0xFF2214,
+        "o": 0xFF8818,
+        "y": 0xFFDC38,
+        "w": 0xFFFCE2,
+    }
+}
+
+proc _build_boss_0() {
+    alloc art := [
+        "................................",
+        ".....YY..................YY.....",
+        ".....kGYk......YY......kYGk.....",
+        "......kGGk....kGGk....kGGk......",
+        ".......kGgk..kGYYGk..kgGk.......",
+        "........kGGkkGGGGGGkkGGk........",
+        ".........kGrrrrrrrrrrGk.........",
+        "........krrbbbbbbbbbbbrk........",
+        "........krksssssssssskrr........",
+        "........krkseeekkeesskrr........",
+        "........krksswwkkwwsskrr........",
+        "...kkkk.kddksssssssskddk.kkkk...",
+        "..kGGGGkkrddrrrrrrrrddrkGGGGk...",
+        ".kbrrrrbkrrrrbGGGGbrrrrkbrrrbk..",
+        ".kGbbbbGkrrrbGooowGbrrrkGbbbGk..",
+        ".kbrrrrbkrrrbGowwoGbrrrkbrrrbk..",
+        ".kddrrddkrrrbbGGGGbbrrrkddrrdk..",
+        "..kmmmmk.krrrrrrrrrrrrk.kmmmmk..",
+        "..ksmmsk.kGGGGGGGGGGGGk.ksmmsk..",
+        "..kGmmGk.krrGrrbbGrrGrrk.kGmmGk.",
+        "..ksmmsk.kbrGrrbbGrrGbrk.ksmmsk.",
+        "...kkkk..kddGrrrrrrGddk...kkkk..",
+        ".........kdrkrrrrrrkrdk.........",
+        "........krmrk......krmrk........",
+        "........ksmrk......ksmrk........",
+        ".......kGmmGk......kGmmGk.......",
+        ".......krmmrk......krmmrk.......",
+        ".......ksmmsk......ksmmsk.......",
+        "......kGGmmGGk....kGGmmGGk......",
+        "......kssssssk....kssssssk......",
+        "......kkkkkkkk....kkkkkkkk......",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _boss_pal())
+    c.glow(16, 15, 4, 0xFF6618, 120, false)
+    return c
+}
+
+proc _build_boss_1() {
+    alloc art := [
+        "................................",
+        "......YY................YY......",
+        "......kGYk.....YY.....kYGk......",
+        ".......kGGk...kGGk...kGGk.......",
+        "........kGgk.kGYYGk.kgGk........",
+        "........kGGkkGGGGGGkkGGk........",
+        ".........kGrrrrrrrrrrGk.........",
+        "........krrbbbbbbbbbbbrk........",
+        "........krksssssssssskrr........",
+        "........krkseeekkeesskrr........",
+        "........krksswwkkwwsskrr........",
+        "..kkkk..kddksssssssskddk..kkkk..",
+        ".kGGGGk.krddrrrrrrrrddrk.kGGGGk.",
+        ".kbrrrbkrrrrbGGGGbrrrrkbbrrrbk..",
+        ".kGbbbGkrrrbGooowGbrrrkGbbbbGk..",
+        ".kbrrrbkrrrbGowwoGbrrrkbbrrrbk..",
+        ".kddrrdkrrrrbbGGGGbbrrrkddrrddk.",
+        "..kmmmmk.krrrrrrrrrrrrk.kmmmmk..",
+        "..ksmmsk.kGGGGGGGGGGGGk.ksmmsk..",
+        "..kGmmGk.krrGrrbbGrrGrrk.kGmmGk.",
+        "...ksmmk.kbrGrrbbGrrGbrk.ksmmsk.",
+        "....kkk..kddGrrrrrrGddk...kkkk..",
+        ".........kdrkrrrrrrkrdk.........",
+        ".........krmrk....krmrk.........",
+        ".........ksmrk....ksmrk.........",
+        "........kGmmGk.....kGmmGk.......",
+        "........krmmrk.....krmmrk.......",
+        "........ksmmsk......ksmmsk......",
+        ".......kGGmmGGk.....kGGmmGGk....",
+        ".......kssssssk.....kssssssk....",
+        ".......kkkkkkkk.....kkkkkkkk....",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _boss_pal())
+    c.glow(16, 15, 4, 0xFF6618, 130, false)
+    return c
+}
+
+proc _build_boss_atk() {
+    alloc art := [
+        "................................",
+        "....YY....................YY....",
+        "....kGYk.......YY.......kYGk....",
+        ".....kGGk.....kGGk.....kGGk.....",
+        "......kGgk...kGYYGk...kgGk......",
+        ".......kGGkkkGGGGGGkkkGGk.......",
+        "........kGrrrrrrrrrrrrGk........",
+        "........krbbbbbbbbbbbbrk........",
+        "........krksssssssssskrr........",
+        "........krkswwwkkwwwskrr........",
+        "..oo....krksseekkeeeskrr....oo..",
+        ".oyyo.kkddksssssssssskddkk.oyyo.",
+        "oYwwYokGGGrrrrrrrrrrrrGGGoYwwYo.",
+        "oYwwYokbrrbGGooowooGGbbrboYwwYo.",
+        ".oyyo.kGbbGGoowwwwooGGbbGk.oyyo.",
+        "..oo..kbrrbGGooowooGGbbrbk..oo..",
+        "......kdddkrrrGGGGrrrrdddk......",
+        ".......kkk.krrrrrrrrrrk.kkk.....",
+        "...........kGGGGGGGGGGk.........",
+        "..........krrGrrbbGrrGrrk.......",
+        "..........kbrGrrbbGrrGbrk.......",
+        "..........kddGrrrrrrGddk........",
+        ".........kdrkrrrrrrrrkrdk.......",
+        "........krmrk........krmrk......",
+        "........ksmrk........ksmrk......",
+        ".......kGmmGk........kGmmGk.....",
+        ".......krmmrk........krmmrk.....",
+        "......ksmmsk..........ksmmsk....",
+        ".....kGGmmGGk........kGGmmGGk...",
+        ".....kssssssk........kssssssk...",
+        ".....kkkkkkkk........kkkkkkkk...",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _boss_pal())
+    c.glow(3, 13, 6, 0xFF7018, 210, true)
+    c.glow(28, 13, 6, 0xFF7018, 210, true)
+    c.glow(16, 14, 6, 0xFF5514, 150, false)
+    return c
+}
+
+proc _build_boss_dead() {
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        ".............YY.................",
+        "............kGYk................",
+        "......kkk...kGGk..kkkkkk........",
+        "....kkGGGGkkrrrrkkbrrrbbkk......",
+        "...kbrrrbbkGrrrrGkbGGGGbrrkk....",
+        "..kGbbbrrrkrrddrrkGowooGbrrbk...",
+        ".kddrrrrddksssssskrrGGrrrrdddk..",
+        ".kmmmmddddksssssskddddmmmmdddk..",
+        "..kGGGGdddrrrrrrrrrdddGGGGddk...",
+        "...kkkkddddddddddddddddkkkkk....",
+        "......kkkkkkkkkkkkkkkkkkk.......",
+        "................................",
+        "................................",
+    ]
+    return _spr_from_art(art, _boss_pal())
+}
+
+# --- Pickups (Medkit, Ammo, Armor, Keycard) ---
+
+proc _build_medkit() {
+    alloc pal := {
+        ".": -1,
+        "k": 0x10141C,
+        "s": 0x526074,
+        "g": 0x98AABF,
+        "l": 0xD4E2F0,
+        "w": 0xFFFFFF,
+        "d": 0x9E0E1C,
+        "r": 0xEB1C2E,
+        "h": 0xFF5866,
+    }
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "...........kkkkkkkkkk...........",
+        "..........kssssssssssk..........",
+        "..........ks........sk..........",
+        ".....kkkkkksssssssssskkkkkk.....",
+        "....ksswwwwwwwwwwwwwwwwwwssk....",
+        "....kswwwwwwwwwwwwwwwwwwwwsk....",
+        "....kwwwwwllkkhhhhkkllwwwwwk....",
+        "....kwwwwwllkhrhhrrkllwwwwwk....",
+        "....kwwwwwllkrrrrrrkllwwwwwk....",
+        "....kwwkkhhhhrhrrrrrrhhkkwwk....",
+        "....kwwkhhrrrrrrrrrrrrddkwwk....",
+        "....kwwkrrrrrrrrrrrrrrddkwwk....",
+        "....kwwkkddddrrrrrrddddkkwwk....",
+        "....klllllggkrrrrddkgglllllk....",
+        "....klllllggkrrrrddkgglllllk....",
+        "....kgggggggkkddddkkgggggggk....",
+        "....ksggggggggggggggggggggsk....",
+        "....kssggggggggggggggggggssk....",
+        ".....kkkkkkkkkkkkkkkkkkkkkk.....",
+        "................................",
+        "................................",
+    ]
+    return _spr_from_art(art, pal)
+}
+
+proc _build_ammo() {
+    alloc pal := {
+        ".": -1,
+        "k": 0x10140E,
+        "d": 0x2B3B20,
+        "m": 0x4C6636,
+        "l": 0x6F8F50,
+        "s": 0x3C4552,
+        "g": 0xB87E14,
+        "G": 0xF0BA26,
+        "Y": 0xFFF088,
+        "r": 0xD82824,
+        "h": 0xFF6050,
+    }
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        ".......kkk.kkk.kkk.kkk.kkk......",
+        "......khrrkhrrkhrrkhrrkhrrk.....",
+        "......kGGGkGGGkGGGkGGGkGGGk.....",
+        "....kkkkkkkkkkkkkkkkkkkkkkkk....",
+        "....kllllllllllllllllllllllk....",
+        "....klmmmmmmmmmmmmmmmmmmmmmk....",
+        "....kmmmmmmmmmmmmmmmmmmmmmdk....",
+        "....kGGGGGGGGGGYYGGGGGGGGGGk....",
+        "....kGGGGGGGGGkYYkGGGGGGGGGk....",
+        "....kgggggggggkGGkgggggggggk....",
+        "....kmmmmmmmmmkkkkmmmmmmmmdk....",
+        "....kmmmmmmmmmmmmmmmmmmmmmdk....",
+        "....kdmmdmmmmmmmmmmmmmmddmdk....",
+        "....kddddddddddddddddddddddk....",
+        "....kssddddddddddddddddddssk....",
+        "....kssssssssssssssssssssssk....",
+        ".....kkkkkkkkkkkkkkkkkkkkkk.....",
+        "................................",
+        "................................",
+        "................................",
+    ]
+    return _spr_from_art(art, pal)
+}
+
+proc _build_armor() {
+    alloc pal := {
+        ".": -1,
+        "k": 0x0A121C,
+        "s": 0x263242,
+        "m": 0x465870,
+        "d": 0x0C5670,
+        "b": 0x1498BA,
+        "c": 0x30E4FF,
+        "w": 0xD6FFFF,
+    }
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        ".......kkkkk........kkkkk.......",
+        "......ksmmmmk......kmmmmsk......",
+        ".....ksmbbccmk....kmccbbmsk.....",
+        ".....ksmbbccwkkkkkkwccbbmsk.....",
+        ".....ksmbbccccwwwwccccbbmsk.....",
+        ".....ksmbbccccccccccccbbmsk.....",
+        "......ksmbbccckwwkcccbbmsk......",
+        "......ksmbbcckwwwwkccbbmsk......",
+        "......ksmddcckwwwwkccddmsk......",
+        ".......ksmddcckwwkccddmsk.......",
+        ".......ksmdbbccccccbbdmsk.......",
+        ".......ksmddbbbbbbbbddmsk.......",
+        ".......kssddddbbbbddddssk.......",
+        ".......ksmmddbbbbbbddmmsk.......",
+        "........ksmddbbccbbddmsk........",
+        "........ksmddbbbbbbddmsk........",
+        ".........kssddddddddssk.........",
+        "..........kksssssssskk..........",
+        "............kkkkkkkk............",
+        "................................",
+        "................................",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, pal)
+    c.glow(16, 17, 6, 0x00E8FF, 110, false)
+    return c
+}
+
+proc _build_keycard() {
+    alloc pal := {
+        ".": -1,
+        "k": 0x1A1006,
+        "d": 0x9A600A,
+        "g": 0xDE9C14,
+        "G": 0xFFCC28,
+        "Y": 0xFFF080,
+        "w": 0xFFFFFF,
+        "b": 0x0088AA,
+        "c": 0x28F2FF,
+    }
+    alloc art := [
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "........kkkkkkkkkkkkkk..........",
+        ".......kYYYYYYYYYYYYYYkk........",
+        "......kYYwwwwGGGGGGGGGGYk.......",
+        "......kYwwGGGGGGGGGGGGGgk.......",
+        "......kYGGkccckGGGGGGGGgk.......",
+        "......kYGGkcbckGGGGGGddgk.......",
+        "......kYGGkccckGGGGGGGGgk.......",
+        "......kGGGkkkkkGGGGGGddgk.......",
+        "......kGGGGGGGGGGGGGGGGgk.......",
+        "......kGGGGGGGGGGGGGdddgk.......",
+        "......kgggggggggggggggggk.......",
+        "......kdddddddddddddddddk.......",
+        ".......kkkkkkkkkkkkkkkkk........",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, pal)
+    c.glow(15, 16, 10, 0xFFBB22, 130, true)
+    return c
+}
+
+# --- Flickering Torch Brazier Props ---
+
+proc _torch_pal() {
+    return {
+        ".": -1,
+        "k": 0x101218,
+        "d": 0x242A38,
+        "m": 0x465066,
+        "l": 0x7685A2,
+        "c": 0xB81814,
+        "r": 0xE62E18,
+        "o": 0xFF7A14,
+        "y": 0xFFDF38,
+        "w": 0xFFFFEA,
+    }
+}
+
+proc _build_torch_0() {
+    alloc art := [
+        "................................",
+        "................o...............",
+        "...............r................",
+        "..............ro................",
+        ".............roy................",
+        "............rooyr...............",
+        "............oyyyo...............",
+        "...........ooyyyor..............",
+        "..........rooywyyo..............",
+        "..........ooywwwyo..............",
+        "..........oyywwwyo..............",
+        ".........roywwwwwor.............",
+        ".........ooywwwwwyo.............",
+        "..........oyywwwyyo.............",
+        "..........cooyyyooc.............",
+        "........kkccrooorcckk...........",
+        "........klmmmmmmmmmlk...........",
+        "........kdlmmmmmmlmdk...........",
+        ".........kddmmmmmmddk...........",
+        "..........kkddddddkk............",
+        "............kdlmdk..............",
+        "............kdmdk...............",
+        "............kdlmdk..............",
+        "............kdmdk...............",
+        "............kdlmdk..............",
+        "...........kddmddk..............",
+        "..........kdlmmmldk.............",
+        ".........kdlmkkkmldk............",
+        "........kddk.kdk.kddk...........",
+        ".......kddk..kdk..kddk..........",
+        ".......kkk...kkk...kkk..........",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _torch_pal())
+    c.glow(15, 11, 8, 0xFF7818, 125, false)
+    return c
+}
+
+proc _build_torch_1() {
+    alloc art := [
+        "................................",
+        ".............o..................",
+        "..............r.................",
+        "...............or...............",
+        "..............yor...............",
+        ".............ryoor..............",
+        ".............oyyyo..............",
+        "............royyyoo.............",
+        "............oywyyoor............",
+        "............oywwwyoo............",
+        "............oywwwyyo............",
+        "...........rowwwwwyor...........",
+        "...........oywwwwwyoo...........",
+        "...........oyywwwyyo............",
+        "..........cooyyyooc.............",
+        "........kkccrooorcckk...........",
+        "........klmmmmmmmmmlk...........",
+        "........kdlmmmmmmlmdk...........",
+        ".........kddmmmmmmddk...........",
+        "..........kkddddddkk............",
+        "............kdlmdk..............",
+        "............kdmdk...............",
+        "............kdlmdk..............",
+        "............kdmdk...............",
+        "............kdlmdk..............",
+        "...........kddmddk..............",
+        "..........kdlmmmldk.............",
+        ".........kdlmkkkmldk............",
+        "........kddk.kdk.kddk...........",
+        ".......kddk..kdk..kddk..........",
+        ".......kkk...kkk...kkk..........",
+        "................................",
+    ]
+    alloc c := _spr_from_art(art, _torch_pal())
+    c.glow(16, 11, 8, 0xFF8418, 135, false)
+    return c
+}
+
+# --- Glowing Projectiles (Fireball & Plasma) ---
+
+proc _build_fireball() {
+    alloc c := Canvas(SPR_SIZE, SPR_SIZE)
+    for y in 0..32 {
+        for x in 0..32 {
+            alloc dx := x - 16
+            alloc dy := y - 16
+            alloc d2 := dx * dx + dy * dy
+            # Organic flame tongues via angular hash wobble
+            alloc wob := ((abs(dx) == abs(dy) or dx == 0 or dy == 0) ? 14 : 0) + (hash2(x, y, 307) >> 4)
+            alloc eff := d2 - wob
+            if eff < 14 {
+                c.set(x, y, 0xFFFFEE)
+            } elif eff < 36 {
+                c.set(x, y, 0xFFE238)
+            } elif eff < 68 {
+                c.set(x, y, 0xFF7A14)
+            } elif eff < 108 {
+                c.set(x, y, 0xCC1E14)
+            }
+        }
+    }
+    return c
+}
+
+proc _build_plasma() {
+    alloc c := Canvas(SPR_SIZE, SPR_SIZE)
+    for y in 0..32 {
+        for x in 0..32 {
+            alloc dx := x - 16
+            alloc dy := y - 16
+            alloc d2 := dx * dx + dy * dy
+            alloc adx := abs(dx)
+            alloc ady := abs(dy)
+            # Electric cross-flare spikes along axes
+            alloc on_flare := (adx <= 1 and ady <= 12) or (ady <= 1 and adx <= 12)
+            if d2 <= 12 {
+                c.set(x, y, 0xFFFFFF)
+            } elif d2 <= 32 or (on_flare and d2 <= 64) {
+                c.set(x, y, 0x90FFFF)
+            } elif d2 <= 68 or on_flare {
+                c.set(x, y, 0x00CCFF)
+            } elif d2 <= 112 {
+                c.set(x, y, 0x164EE0)
+            }
+        }
+    }
+    return c
+}
+
+proc build_sprites() {
+    alloc imp0 := _build_imp_0()
+    alloc imp1 := _build_imp_1()
+    alloc imp_atk := _build_imp_atk()
+    alloc imp_dead := _build_imp_dead()
+
+    alloc drone0 := _build_drone_0()
+    alloc drone1 := _build_drone_1()
+    alloc drone_atk := _build_drone_atk()
+    alloc drone_dead := _build_drone_dead()
+
+    alloc boss0 := _build_boss_0()
+    alloc boss1 := _build_boss_1()
+    alloc boss_atk := _build_boss_atk()
+    alloc boss_dead := _build_boss_dead()
+
+    return {
+        imp_0: imp0.px,
+        imp_1: imp1.px,
+        imp_atk: imp_atk.px,
+        imp_hurt: imp0.make_hurt_copy(),
+        imp_dead: imp_dead.px,
+        drone_0: drone0.px,
+        drone_1: drone1.px,
+        drone_atk: drone_atk.px,
+        drone_hurt: drone0.make_hurt_copy(),
+        drone_dead: drone_dead.px,
+        boss_0: boss0.px,
+        boss_1: boss1.px,
+        boss_atk: boss_atk.px,
+        boss_hurt: boss0.make_hurt_copy(),
+        boss_dead: boss_dead.px,
+        medkit: _build_medkit().px,
+        ammo: _build_ammo().px,
+        armor: _build_armor().px,
+        keycard: _build_keycard().px,
+        torch_0: _build_torch_0().px,
+        torch_1: _build_torch_1().px,
+        fireball: _build_fireball().px,
+        plasma: _build_plasma().px,
+    }
+}
+
+# ============================================================================
+# Part 3: 8 First-Person DOOM Viewmodel Weapons (80x56)
+# ============================================================================
+
+alloc WPN_W := 80
+alloc WPN_H := 56
+
+proc _draw_starburst(c, cx, cy, r_outer, r_mid, r_core) {
+    # Outer fiery orange-red jagged rays (8 directions)
+    alloc dirs := [
+        [0, -10],
+        [7, -7],
+        [10, 0],
+        [7, 7],
+        [0, 10],
+        [-7, 7],
+        [-10, 0],
+        [-7, -7],
+    ]
+    for i in 0..8 {
+        alloc dx := dirs[i][0]
+        alloc dy := dirs[i][1]
+        alloc tip_x := cx + (dx * r_outer) // 10
+        alloc tip_y := cy + (dy * r_outer) // 10
+        alloc perp_x := (-dy * (r_mid // 2)) // 10
+        alloc perp_y := (dx * (r_mid // 2)) // 10
+        c.poly([
+            [cx + perp_x, cy + perp_y],
+            [tip_x, tip_y],
+            [cx - perp_x, cy - perp_y],
+            ], 0xFF5A14)
+    }
+    # Mid blazing yellow-gold burst
+    c.circle(cx, cy, r_mid, 0xFFCC22)
+    for i in 0..8 {
+        alloc dx := dirs[i][0]
+        alloc dy := dirs[i][1]
+        alloc tip_x := cx + (dx * (r_outer * 7)) // 100
+        alloc tip_y := cy + (dy * (r_outer * 7)) // 100
+        alloc perp_x := (-dy * (r_core // 2)) // 10
+        alloc perp_y := (dx * (r_core // 2)) // 10
+        c.poly([
+            [cx + perp_x, cy + perp_y],
+            [tip_x, tip_y],
+            [cx - perp_x, cy - perp_y],
+            ], 0xFFEA4A)
+    }
+    # Blinding white-hot center
+    c.circle(cx, cy, r_core, 0xFFFFEE)
+    c.glow(cx, cy, r_outer + 3, 0xFF7A18, 120, false)
+}
+
+# --- Cyber Katana (idle, swing1, swing2) ---
+
+proc _build_katana_idle() {
+    alloc c := Canvas(WPN_W, WPN_H)
+
+    # Diagonal razor katana blade sweeping from (56, 37) up-left to (19, 3)
+    # Dark steel mune spine
+    c.poly([[58, 35], [22, 2], [20, 4], [55, 37]], 0x3A475C)
+    # Brushed steel main shinogi body
+    c.poly([[55, 37], [20, 4], [18, 8], [52, 40]], 0x9EB4CE)
+    # Chrome specular highlight ribbon
+    c.poly([[53, 36], [23, 7], [22, 9], [51, 38]], 0xE6F4FF)
+    # Gleaming neon-cyan plasma cutting edge
+    c.poly([[52, 40], [18, 8], [16, 10], [50, 42]], 0x00ECFF)
+    c.line(51, 41, 17, 9, 0, 0xD4FFFF)
+
+    # Ornate golden tsuba guard
+    c.poly([[47, 43], [61, 31], [63, 34], [50, 46]], 0xC88A16)
+    c.poly([[48, 43], [60, 32], [61, 33], [49, 44]], 0xFFE266)
+
+    # Crimson & dark carbon wrapped tsuka hilt
+    c.poly([[54, 41], [60, 36], [76, 53], [68, 55]], 0x22161E)
+    c.line(58, 42, 62, 39, 1, 0xB81C2E)
+    c.line(62, 46, 66, 43, 1, 0xB81C2E)
+    c.line(66, 50, 70, 47, 1, 0xB81C2E)
+
+    # Armored tactical right glove gripping the hilt
+    c.poly([[55, 44], [65, 38], [74, 49], [64, 55]], 0x2B3342)
+    c.poly([[57, 44], [64, 40], [67, 44], [60, 48]], 0x4A586E)
+    c.line(59, 46, 65, 42, 0, 0x00E5FF)
+
+    c.outline(0x0B0F18)
+    # Subtle neon-cyan glow along the plasma blade
+    for i in 0..7 {
+        alloc gx := 20 + i * 5
+        alloc gy := 10 + i * 5
+        c.glow(gx, gy, 4, 0x00E8FF, 110, true)
+    }
+    return [WPN_W, WPN_H, c.px]
+}
+
+proc _build_katana_swing1() {
+    alloc c := Canvas(WPN_W, WPN_H)
+
+    # Sweeping neon-cyan crescent energy slash arc across upper-center
+    for t in 0..42 {
+        alloc ax := 74 - (t * 68) // 42
+        alloc curve := ((t - 21) * (t - 21)) // 26
+        alloc ay := 9 + curve
+        c.circle(ax, ay + 3, 5, 0x0088BB)
+        c.circle(ax, ay + 1, 3, 0x00ECFF)
+        c.circle(ax, ay, 1, 0xE8FFFF)
+    }
+
+    # Blade slicing rapidly horizontally-diagonally across the screen
+    c.poly([[72, 26], [8, 17], [10, 21], [70, 31]], 0x7A92AD)
+    c.poly([[71, 28], [9, 19], [10, 20], [70, 29]], 0xE8F6FF)
+    c.poly([[70, 31], [10, 21], [11, 23], [69, 33]], 0x00F4FF)
+
+    # Golden guard & hilt on far right
+    c.poly([[67, 22], [72, 22], [70, 36], [65, 36]], 0xF2BA26)
+    c.poly([[70, 25], [79, 27], [79, 35], [69, 33]], 0x262E3C)
+
+    c.outline(0x0A101C)
+    c.glow(38, 18, 10, 0x00F0FF, 120, false)
+    return [WPN_W, WPN_H, c.px]
+}
+
+proc _build_katana_swing2() {
+    alloc c := Canvas(WPN_W, WPN_H)
+
+    # Fading electric-cyan crescent afterimage from top-right to bottom-left
+    for t in 0..44 {
+        alloc ax := 68 - (t * 62) // 44
+        alloc ay := 6 + (t * 36) // 44
+        alloc bend := ((22 - abs(t - 22)) * 6) // 22
+        c.circle(ax, ay + bend, 4, 0x007CA8)
+        c.circle(ax, ay + bend - 1, 2, 0x00EEFF)
+        c.set(ax, ay + bend - 2, 0xF0FFFF)
+    }
+
+    # Follow-through katana sweeping low-left
+    c.poly([[18, 44], [58, 33], [59, 37], [20, 48]], 0x8BA4BF)
+    c.poly([[19, 45], [58, 34], [58, 36], [20, 46]], 0xEAF6FF)
+    c.poly([[20, 48], [59, 37], [58, 39], [21, 50]], 0x00F2FF)
+
+    # Guard & gloved hand anchoring follow-through on lower left
+    c.poly([[15, 39], [20, 38], [24, 51], [19, 52]], 0xF0B824)
+    c.poly([[4, 46], [18, 41], [21, 55], [6, 55]], 0x2A3242)
+    c.line(10, 49, 17, 46, 1, 0xB81C2E)
+
+    c.outline(0x0A101C)
+    c.glow(34, 28, 9, 0x00E8FF, 115, false)
+    return [WPN_W, WPN_H, c.px]
+}
+
+# --- Cyber Pistol (idle, fire) ---
+
+proc _draw_pistol_body(c, dy, firing) {
+    # Armored gloved grip & lower receiver (anchored to bottom)
+    c.poly([[40, 38 + dy], [57, 38 + dy], [62, 55], [38, 55]], 0x262E3C)
+    c.poly([[42, 40 + dy], [54, 40 + dy], [57, 55], [41, 55]], 0x3A4558)
+    # Armored finger knuckles wrapping around grip
+    c.rect(39, 43 + dy, 7, 4, 0x4E5C73)
+    c.rect(38, 48 + dy, 8, 4, 0x445268)
+
+    # Perspective-foreshortened gunmetal upper slide
+    alloc top_col := firing ? 0x9CA6B8 : 0x627088
+    alloc side_col := firing ? 0x667286 : 0x3D485C
+    alloc hi_col := firing ? 0xFFE4B8 : 0xA8BCD6
+
+    # Outer dark slide body
+    c.poly([[41, 18 + dy], [52, 18 + dy], [58, 39 + dy], [36, 39 + dy]], side_col)
+    # Chamfered top flat of slide
+    c.poly([[42, 18 + dy], [51, 18 + dy], [55, 38 + dy], [39, 38 + dy]], top_col)
+    # Specular rib down center of slide
+    c.poly([[45, 19 + dy], [48, 19 + dy], [50, 37 + dy], [44, 37 + dy]], hi_col)
+
+    # Recessed dark barrel bore at muzzle tip
+    c.rect(44, 18 + dy, 5, 3, 0x10141C)
+
+    # Side cooling serrations & glowing cyan cyber power rail
+    for s in 0..4 {
+        c.line(54, 26 + s * 3 + dy, 56, 26 + s * 3 + dy, 0, 0x1C2230)
+    }
+    c.line(38, 25 + dy, 36, 36 + dy, 0, 0x00EEFF)
+    c.line(55, 25 + dy, 57, 36 + dy, 0, 0x00EEFF)
+
+    # Glowing tritium sights: cyan rear notches + orange-gold front blade
+    c.rect(40, 35 + dy, 3, 3, 0x1A202C)
+    c.rect(51, 35 + dy, 3, 3, 0x1A202C)
+    c.set(41, 36 + dy, 0x00F6FF)
+    c.set(52, 36 + dy, 0x00F6FF)
+    c.rect(46, 17 + dy, 2, 2, 0xFFB822)
+
+    if firing {
+        # Blown-back ejection port flash & warm muzzle light on slide
+        c.rect(49, 26 + dy, 5, 4, 0xFFDC66)
+    }
+}
+
+proc _build_pistol_idle() {
+    alloc c := Canvas(WPN_W, WPN_H)
+    _draw_pistol_body(c, 0, false)
+    c.outline(0x0A0E16)
+    return [WPN_W, WPN_H, c.px]
+}
+
+proc _build_pistol_fire() {
+    alloc c := Canvas(WPN_W, WPN_H)
+    _draw_starburst(c, 46, 14, 14, 7, 4)
+    _draw_pistol_body(c, -2, true)
+    c.outline(0x0A0E16)
+    c.glow(46, 16, 11, 0xFF8822, 135, false)
+    return [WPN_W, WPN_H, c.px]
+}
+
+# --- Heavy Combat Shotgun (idle, fire, pump) ---
+
+proc _draw_shotgun_body(c, dy, firing) {
+    alloc steel_d := firing ? 0x4E5260 : 0x2C3545
+    alloc steel_m := firing ? 0x7A7E8C : 0x52617A
+    alloc steel_h := firing ? 0xFFDEAA : 0xA8C0DE
+    alloc wood_d := firing ? 0x743C1E : 0x542812
+    alloc wood_m := firing ? 0xB46230 : 0x8C4822
+    alloc wood_h := firing ? 0xE69052 : 0xBA6836
+
+    # Twin heavy foreshortened steel barrels converging toward top center (40, 14)
+    # Left barrel
+    c.poly([[35, 14 + dy], [40, 14 + dy], [39, 39 + dy], [29, 39 + dy]], steel_d)
+    c.poly([[36, 14 + dy], [39, 14 + dy], [37, 38 + dy], [32, 38 + dy]], steel_m)
+    c.line(37, 15 + dy, 34, 37 + dy, 0, steel_h)
+    # Right barrel
+    c.poly([[40, 14 + dy], [45, 14 + dy], [51, 39 + dy], [41, 39 + dy]], steel_d)
+    c.poly([[41, 14 + dy], [44, 14 + dy], [48, 38 + dy], [43, 38 + dy]], steel_m)
+    c.line(43, 15 + dy, 46, 37 + dy, 0, steel_h)
+
+    # Center ventilated rib & golden bead front sight
+    c.line(40, 14 + dy, 40, 38 + dy, 0, 0x1A202C)
+    c.rect(39, 13 + dy, 2, 2, 0xFFCE38)
+
+    # Dark twin muzzle bores
+    c.rect(36, 14 + dy, 3, 2, 0x0C0F16)
+    c.rect(41, 14 + dy, 3, 2, 0x0C0F16)
+
+    # Heavy ribbed walnut/mahogany pump fore-end
+    c.poly([[27, 36 + dy], [53, 36 + dy], [56, 51 + dy], [24, 51 + dy]], wood_d)
+    c.poly([[30, 37 + dy], [50, 37 + dy], [52, 50 + dy], [28, 50 + dy]], wood_m)
+    c.poly([[35, 37 + dy], [45, 37 + dy], [46, 50 + dy], [34, 50 + dy]], wood_h)
+    # Grip grooves on wooden pump
+    for g in 0..4 {
+        alloc gy := 39 + g * 3 + dy
+        c.line(28, gy, 52, gy, 0, 0x3A1A0A)
+    }
+
+    # Heavy blued-steel breech receiver & gloved hand at bottom
+    c.poly([[26, 50 + dy], [54, 50 + dy], [58, 55], [22, 55]], 0x262E3E)
+    c.rect(32, 51 + dy, 16, 4, 0x46546C)
+    # Armored support hand gripping left side of fore-end
+    c.poly([[20, 42 + dy], [29, 40 + dy], [30, 55], [18, 55]], 0x28303E)
+    c.rect(22, 43 + dy, 6, 3, 0x48566E)
+    c.rect(21, 47 + dy, 7, 3, 0x424F66)
+}
+
+proc _build_shotgun_idle() {
+    alloc c := Canvas(WPN_W, WPN_H)
+    _draw_shotgun_body(c, 0, false)
+    c.outline(0x0A0E16)
+    return [WPN_W, WPN_H, c.px]
+}
+
+proc _build_shotgun_fire() {
+    alloc c := Canvas(WPN_W, WPN_H)
+    # Massive DOOM fiery starburst muzzle blast!
+    _draw_starburst(c, 40, 15, 22, 11, 6)
+    # Flying hot embers around the blast
+    c.circle(20, 6, 1, 0xFFEE55)
+    c.circle(61, 8, 1, 0xFF8822)
+    c.circle(15, 19, 1, 0xFF6618)
+    c.circle(65, 21, 1, 0xFFDD44)
+    _draw_shotgun_body(c, 2, true)
+    c.outline(0x0A0E16)
+    c.glow(40, 18, 16, 0xFF7C18, 145, false)
+    return [WPN_W, WPN_H, c.px]
+}
+
+proc _build_shotgun_pump() {
+    alloc c := Canvas(WPN_W, WPN_H)
+
+    # Angled combat shotgun tilted diagonally (muzzle top-left -> breech lower-right)
+    # Twin blued-steel barrels
+    c.poly([[20, 8], [26, 6], [62, 42], [54, 46]], 0x2C3545)
+    c.poly([[21, 8], [25, 7], [59, 42], [55, 44]], 0x566680)
+    c.line(23, 8, 57, 42, 0, 0xB4CBE6)
+    # Gold bead sight at muzzle
+    c.rect(21, 6, 2, 2, 0xFFD03A)
+
+    # Under-barrel magazine tube
+    c.poly([[24, 15], [27, 13], [56, 44], [52, 47]], 0x3E4A5E)
+
+    # Wooden pump grip pulled halfway back by armored gloved hand
+    c.poly([[34, 24], [44, 19], [54, 31], [44, 37]], 0x7A3D1C)
+    c.poly([[36, 24], [43, 21], [51, 30], [44, 34]], 0xB66232)
+    c.line(37, 26, 44, 22, 0, 0x3C1A0A)
+    c.line(40, 29, 47, 25, 0, 0x3C1A0A)
+    c.line(43, 32, 50, 28, 0, 0x3C1A0A)
+
+    # Gloved support hand gripping pump handle
+    c.poly([[30, 32], [44, 27], [48, 41], [34, 46]], 0x2A3242)
+    c.poly([[33, 33], [42, 30], [44, 37], [35, 40]], 0x4A5972)
+
+    # Heavy steel receiver on lower-right with open gleaming ejection port
+    c.poly([[48, 40], [62, 35], [74, 55], [54, 55]], 0x283142)
+    c.poly([[52, 41], [60, 38], [64, 46], [56, 49]], 0x52627C)
+    # Open brass breach chamber
+    c.poly([[54, 41], [59, 39], [61, 43], [56, 45]], 0xD89B24)
+
+    # Spinning ejected red-and-brass shotgun shell flying up-right!
+    c.poly([[59, 17], [65, 14], [68, 19], [62, 22]], 0xE02226)
+    c.poly([[64, 14], [67, 13], [70, 18], [67, 19]], 0xFFCC38)
+    c.line(60, 18, 64, 16, 0, 0xFF7068)
+
+    c.outline(0x0A0E16)
+    return [WPN_W, WPN_H, c.px]
+}
+
+proc build_weapons() {
+    return {
+        katana_idle: _build_katana_idle(),
+        katana_swing1: _build_katana_swing1(),
+        katana_swing2: _build_katana_swing2(),
+        pistol_idle: _build_pistol_idle(),
+        pistol_fire: _build_pistol_fire(),
+        shotgun_idle: _build_shotgun_idle(),
+        shotgun_fire: _build_shotgun_fire(),
+        shotgun_pump: _build_shotgun_pump(),
+    }
+}
+
+# ============================================================================
+# Part 4: Crisp 5x7 Bitmap Font & Fast Framebuffer Text Renderer
+# ============================================================================
+
+proc _build_font_table() {
+    alloc tbl := list_repeat(none, 128)
+    alloc glyphs := {
+        " ": [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+        "A": [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        "B": [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        "C": [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        "D": [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        "E": [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        "F": [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        "G": [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        "H": [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        "I": [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        "J": [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        "K": [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        "L": [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        "M": [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        "N": [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        "O": [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        "P": [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        "Q": [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        "R": [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        "S": [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        "T": [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        "U": [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        "V": [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        "W": [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        "X": [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        "Y": [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        "Z": [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        "0": [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        "1": [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        "2": [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        "3": [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        "4": [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        "5": [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        "6": [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        "7": [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        "8": [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        "9": [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        ":": [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        "/": [0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000],
+        "-": [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        "+": [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        "!": [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        ".": [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        "%": [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        "[": [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        "]": [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        "(": [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ")": [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        "#": [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+        ",": [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
+        "?": [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
+        "_": [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        "=": [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        "*": [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+        "<": [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        ">": [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+    }
+    for ch, rows in glyphs {
+        tbl[ascii(ch)] := rows
+    }
+    return tbl
+}
+
+alloc FONT_5X7 := _build_font_table()
+
+# Draws crisp 5x7 bitmap text onto packed 0xRRGGBB framebuffer `fb` (fb_w x fb_h).
+proc draw_text(fb, fb_w, fb_h, x, y, text, color, scale) {
+    if scale <= 0 or length(text) == 0 {
+        return
+    }
+    alloc bs := string_bytes(text)
+    alloc n := length(bs)
+    alloc cx := x
+    alloc cy := y
+    alloc adv_x := 6 * scale
+    alloc adv_y := 8 * scale
+
+    for i in 0..n {
+        alloc code := bs[i]
+        if code == 10 {
+            cx := x
+            cy += adv_y
+            continue
+        }
+        if code >= 97 and code <= 122 {
+            code -= 32
+        }
+        alloc glyph := (code >= 0 and code < 128) ? FONT_5X7[code] : none
+        if glyph != none {
+            if scale == 1 {
+                for row_i in 0..7 {
+                    alloc py := cy + row_i
+                    if py >= 0 and py < fb_h {
+                        alloc bits := glyph[row_i]
+                        if bits != 0 {
+                            alloc base := py * fb_w
+                            for col_i in 0..5 {
+                                if ((bits >> (4 - col_i)) & 1) == 1 {
+                                    alloc px := cx + col_i
+                                    if px >= 0 and px < fb_w {
+                                        fb[base + px] := color
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for row_i in 0..7 {
+                    alloc bits := glyph[row_i]
+                    if bits == 0 {
+                        continue
+                    }
+                    alloc py0 := cy + row_i * scale
+                    if py0 >= fb_h or py0 + scale <= 0 {
+                        continue
+                    }
+                    for col_i in 0..5 {
+                        if ((bits >> (4 - col_i)) & 1) == 1 {
+                            alloc px0 := cx + col_i * scale
+                            if px0 >= fb_w or px0 + scale <= 0 {
+                                continue
+                            }
+                            alloc sy0 := py0 < 0 ? 0 : py0
+                            alloc sy1 := (py0 + scale) > fb_h ? fb_h : (py0 + scale)
+                            alloc sx0 := px0 < 0 ? 0 : px0
+                            alloc sx1 := (px0 + scale) > fb_w ? fb_w : (px0 + scale)
+                            for py in sy0..sy1 {
+                                alloc base := py * fb_w
+                                for px in sx0..sx1 {
+                                    fb[base + px] := color
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += adv_x
+    }
+}

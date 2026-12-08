@@ -1,0 +1,824 @@
+;;;omg
+# OMG-DOOM: Neon Citadel — Real-Time 22.05 kHz Synth-Metal Audio Engine
+# (100% pure OMG OOP, fixed-point table-lookup DSP, zero external dependencies).
+#
+# Exports:
+#   SAMPLE_RATE   -> 22050
+#   SIN_TBL       -> 256-entry Q14 sine lookup table (-16384..16384)
+#   AudioEngine   -> class with init(), set_music(on), toggle_music(),
+#                    trigger(sfx_name), render_chunk(num_frames)
+
+alloc SAMPLE_RATE := 22050
+
+# ~142 BPM: 22050 * 60 / (142 * 4) = 2329.225 samples per 16th-note step.
+alloc STEP_SAMPLES := 2329
+alloc MAX_VOICES := 12
+
+# SFX voice type identifiers.
+alloc SFX_SHOTGUN := 1
+alloc SFX_PISTOL := 2
+alloc SFX_KATANA := 3
+alloc SFX_HIT := 4
+alloc SFX_DIE := 5
+alloc SFX_DOOR := 6
+alloc SFX_PICKUP := 7
+alloc SFX_HURT := 8
+alloc SFX_PORTAL := 9
+alloc SFX_FIREBALL := 10
+
+# ============================================================================
+# Startup Lookup Tables (Built Once at Module Load — Zero Trig per Sample!)
+# ============================================================================
+
+proc _build_sin_tbl() {
+    alloc tbl := list_repeat(0, 256)
+    alloc two_pi := 6.283185307179586
+    for i in 0..256 {
+        tbl[i] := int(round(sin(float(i) * two_pi / 256.0) * 16384.0))
+    }
+    return tbl
+}
+
+proc _hz_inc(hz) {
+    return int(round(float(hz) * 16777216.0 / float(SAMPLE_RATE)))
+}
+
+proc _build_note_inc() {
+    alloc tbl := list_repeat(0, 96)
+    for n in 1..96 {
+        alloc hz := 440.0 * pow(2.0, float(n - 69) / 12.0)
+        tbl[n] := _hz_inc(hz)
+    }
+    return tbl
+}
+
+alloc SIN_TBL := _build_sin_tbl()
+alloc NOTE_INC := _build_note_inc()
+
+# Precomputed fixed frequency increments for drums and SFX.
+alloc INC_KICK_START := _hz_inc(158.0)
+alloc INC_KICK_END := _hz_inc(42.0)
+alloc INC_SNARE := _hz_inc(196.0)
+
+# ============================================================================
+# 64-Step (4-Bar) E1M1-Inspired Heavy Cyber-Metal Riff in E Phrygian
+# ============================================================================
+
+# Lead guitar MIDI notes (0 = hold previous note, >0 = retrigger).
+alloc _RAW_LEAD := [
+    # Bar 1: iconic driving E2 pedal gallop with E-D-C-Bb-B-C Phrygian hooks
+    40, 40, 52, 40, 40, 50, 40, 40, 48, 40, 40, 46, 40, 40, 47, 48,
+    # Bar 2: relentless E2 gallop holding snarling tritone Bb2 power chord
+    40, 40, 52, 40, 40, 50, 40, 40, 48, 40, 40, 46, 0, 0, 47, 45,
+    # Bar 3: heavy A-Phrygian power shift
+    45, 45, 57, 45, 45, 55, 45, 45, 53, 45, 45, 51, 45, 45, 52, 53,
+    # Bar 4: fiery chromatic E-Phrygian descent slam back to E
+    40, 40, 52, 40, 53, 52, 50, 48, 47, 46, 45, 43, 41, 40, 47, 41,
+]
+
+# 1 = accented power-chord fifth + sustain, 0 = tight palm-muted chug.
+alloc _PAT_ACCENT := [
+    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1,
+    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1,
+    0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1,
+    0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+]
+
+# Heavy octave-drop E1 / A1 Phrygian sub-bassline.
+alloc _RAW_BASS := [
+    28, 0, 28, 28, 0, 28, 28, 0, 36, 28, 0, 34, 28, 0, 35, 36,
+    28, 0, 28, 28, 0, 28, 28, 0, 36, 28, 0, 34, 0, 0, 35, 33,
+    33, 0, 33, 33, 0, 33, 33, 0, 29, 33, 0, 39, 33, 0, 40, 41,
+    28, 0, 28, 28, 29, 28, 38, 36, 35, 34, 33, 31, 29, 28, 35, 29,
+]
+
+# Drum bitmask per 16th step: 1=Kick, 2=Snare, 4=Closed Hat, 8=Open Crash/Hat.
+alloc _PAT_DRUM := [
+    9, 0, 4, 1, 6, 0, 5, 0, 5, 0, 5, 0, 6, 0, 5, 4,
+    5, 0, 4, 1, 6, 0, 5, 0, 5, 0, 5, 1, 6, 0, 4, 6,
+    9, 0, 4, 1, 6, 0, 5, 0, 5, 0, 5, 0, 6, 0, 5, 4,
+    5, 0, 4, 1, 6, 1, 5, 0, 5, 1, 4, 1, 6, 2, 7, 3,
+]
+
+proc _precompute_lead_incs(raw) {
+    alloc n := length(raw)
+    alloc main_i := list_repeat(0, n)
+    alloc det_i := list_repeat(0, n)
+    alloc fifth_i := list_repeat(0, n)
+    for i in 0..n {
+        alloc note := raw[i]
+        if note > 0 {
+            alloc base := NOTE_INC[note]
+            main_i[i] := base
+            # +0.45% stereo detune for thick dual-tracked cyber-metal width
+            det_i[i] := base + (base >> 8) + (base >> 10)
+            fifth_i[i] := NOTE_INC[note + 7]
+        }
+    }
+    return [main_i, det_i, fifth_i]
+}
+
+proc _precompute_bass_incs(raw) {
+    alloc n := length(raw)
+    alloc out := list_repeat(0, n)
+    for i in 0..n {
+        alloc note := raw[i]
+        if note > 0 {
+            out[i] := NOTE_INC[note]
+        }
+    }
+    return out
+}
+
+alloc _LEAD_PACK := _precompute_lead_incs(_RAW_LEAD)
+alloc _PAT_LEAD_INC := _LEAD_PACK[0]
+alloc _PAT_LEAD_DET := _LEAD_PACK[1]
+alloc _PAT_LEAD_FIF := _LEAD_PACK[2]
+alloc _PAT_BASS_INC := _precompute_bass_incs(_RAW_BASS)
+
+# ============================================================================
+# Real-Time AudioEngine Class (100% Pure OMG OOP)
+# ============================================================================
+
+class AudioEngine {
+    alloc sin_tbl := SIN_TBL
+    alloc music_on := true
+    alloc out_buf := []
+
+    # Fast 32-bit xorshift PRNG + previous noise sample (for crisp hi-hat HPF).
+    alloc rng := 0x13579BDF
+    alloc prev_noise := 0
+
+    # Music step sequencer state.
+    alloc step_idx := 0
+    alloc step_rem := 0
+
+    # Synth-metal instrument oscillator & envelope state.
+    alloc lead_ph := 0
+    alloc lead_ph2 := 0
+    alloc lead_ph5 := 0
+    alloc lead_inc := 0
+    alloc lead_inc2 := 0
+    alloc lead_inc5 := 0
+    alloc lead_env := 0
+    alloc lead_dec := 8
+    alloc lead_acc := 0
+    alloc lead_lp := 0
+
+    alloc bass_ph := 0
+    alloc bass_inc := 0
+    alloc bass_env := 0
+    alloc bass_dec := 5
+
+    alloc kick_ph := 0
+    alloc kick_inc := 0
+    alloc kick_env := 0
+
+    alloc snare_ph := 0
+    alloc snare_env := 0
+
+    alloc hat_env := 0
+    alloc hat_dec := 20
+
+    # Preallocated flat parallel SFX voice pool (zero dict lookups per sample!).
+    alloc active_n := 0
+    alloc v_type := []
+    alloc v_pos := []
+    alloc v_len := []
+    alloc v_ph1 := []
+    alloc v_ph2 := []
+    alloc v_ph3 := []
+    alloc v_inc1 := []
+    alloc v_inc2 := []
+    alloc v_inc3 := []
+    alloc v_lp := []
+
+    proc init() {
+        self.sin_tbl := SIN_TBL
+        self.music_on := true
+        self.out_buf := list_repeat(0, 735 * 2)
+        self.rng := 0x13579BDF
+        self.prev_noise := 0
+
+        self.step_idx := 0
+        self.step_rem := 0
+
+        self.lead_ph := 0
+        self.lead_ph2 := 0
+        self.lead_ph5 := 0
+        self.lead_inc := _PAT_LEAD_INC[0]
+        self.lead_inc2 := _PAT_LEAD_DET[0]
+        self.lead_inc5 := _PAT_LEAD_FIF[0]
+        self.lead_env := 0
+        self.lead_dec := 8
+        self.lead_acc := 0
+        self.lead_lp := 0
+
+        self.bass_ph := 0
+        self.bass_inc := _PAT_BASS_INC[0]
+        self.bass_env := 0
+        self.bass_dec := 5
+
+        self.kick_ph := 0
+        self.kick_inc := INC_KICK_START
+        self.kick_env := 0
+        self.snare_ph := 0
+        self.snare_env := 0
+        self.hat_env := 0
+        self.hat_dec := 20
+
+        self.active_n := 0
+        self.v_type := list_repeat(0, MAX_VOICES)
+        self.v_pos := list_repeat(0, MAX_VOICES)
+        self.v_len := list_repeat(0, MAX_VOICES)
+        self.v_ph1 := list_repeat(0, MAX_VOICES)
+        self.v_ph2 := list_repeat(0, MAX_VOICES)
+        self.v_ph3 := list_repeat(0, MAX_VOICES)
+        self.v_inc1 := list_repeat(0, MAX_VOICES)
+        self.v_inc2 := list_repeat(0, MAX_VOICES)
+        self.v_inc3 := list_repeat(0, MAX_VOICES)
+        self.v_lp := list_repeat(0, MAX_VOICES)
+    }
+
+    proc set_music(on) {
+        self.music_on := on ? true : false
+    }
+
+    proc toggle_music() {
+        self.music_on := not self.music_on
+        return self.music_on
+    }
+
+    proc _spawn_voice(vtype, vlen, inc1, inc2, inc3) {
+        alloc slot := self.active_n
+        if slot >= MAX_VOICES {
+            # Steal the oldest active voice slot if pool is full.
+            slot := 0
+            alloc oldest := self.v_pos[0]
+            for i in 1..MAX_VOICES {
+                if self.v_pos[i] > oldest {
+                    oldest := self.v_pos[i]
+                    slot := i
+                }
+            }
+        } else {
+            self.active_n := slot + 1
+        }
+        self.v_type[slot] := vtype
+        self.v_pos[slot] := 0
+        self.v_len[slot] := vlen
+        self.v_ph1[slot] := 0
+        self.v_ph2[slot] := 0
+        self.v_ph3[slot] := 0
+        self.v_inc1[slot] := inc1
+        self.v_inc2[slot] := inc2
+        self.v_inc3[slot] := inc3
+        self.v_lp[slot] := 0
+    }
+
+    proc trigger(sfx_name) {
+        match sfx_name {
+            case "shotgun" {
+                # Massive sub-thump (135 Hz -> 34 Hz) + boom noise + pump chk-clack
+                self._spawn_voice(SFX_SHOTGUN, 9600, _hz_inc(135.0), _hz_inc(1450.0), _hz_inc(1920.0))
+            }
+            case "pistol" {
+                # Crisp high-to-low punch (880 Hz -> 115 Hz) + snappy crack
+                self._spawn_voice(SFX_PISTOL, 3600, _hz_inc(880.0), _hz_inc(420.0), 0)
+            }
+            case "katana" {
+                # Sweeping metallic blade resonance + air whoosh
+                self._spawn_voice(SFX_KATANA, 5000, _hz_inc(1080.0), _hz_inc(1760.0), 0)
+            }
+            case "hit" {
+                # Crunchy mid-low impact thud (210 Hz -> 52 Hz)
+                self._spawn_voice(SFX_HIT, 3000, _hz_inc(210.0), _hz_inc(95.0), 0)
+            }
+            case "die" {
+                # Descending distorted synth growl (250 Hz -> 38 Hz) + wobble
+                self._spawn_voice(SFX_DIE, 10500, _hz_inc(250.0), _hz_inc(23.0), 0)
+            }
+            case "door" {
+                # Deep hydraulic rumble (58 Hz -> 42 Hz) + lock clunk
+                self._spawn_voice(SFX_DOOR, 11500, _hz_inc(58.0), _hz_inc(118.0), 0)
+            }
+            case "pickup" {
+                # Bright ascending arpeggio chime (E5 -> B5 -> E6)
+                self._spawn_voice(SFX_PICKUP, 5400, _hz_inc(659.25), _hz_inc(987.77), _hz_inc(1318.51))
+            }
+            case "hurt" {
+                # Low jarring damage crunch (148 Hz -> 62 Hz)
+                self._spawn_voice(SFX_HURT, 4600, _hz_inc(148.0), _hz_inc(79.0), 0)
+            }
+            case "portal" {
+                # Shimmering rising sci-fi chord (A3 + E4 + A4 sweeping up)
+                self._spawn_voice(SFX_PORTAL, 14500, _hz_inc(220.0), _hz_inc(330.0), _hz_inc(440.0))
+            }
+            case "fireball" {
+                # Fiery pitch sweep (540 Hz -> 140 Hz) + plasma crackle
+                self._spawn_voice(SFX_FIREBALL, 6400, _hz_inc(540.0), _hz_inc(270.0), 0)
+            }
+            else {
+                return
+            }
+        }
+    }
+
+    # Renders `num_frames` stereo PCM frames (`num_frames * 2` clamped int16 samples).
+    proc render_chunk(num_frames) {
+        if num_frames <= 0 {
+            return []
+        }
+        alloc total := num_frames * 2
+        alloc buf := self.out_buf
+        if length(buf) != total {
+            buf := list_repeat(0, total)
+            self.out_buf := buf
+        }
+
+        # Hoist all frequently accessed fields into locals to avoid dict lookups inside the loop.
+        alloc sin_tbl := self.sin_tbl
+        alloc music_on := self.music_on
+        alloc rng := self.rng
+        alloc prev_noise := self.prev_noise
+
+        alloc step_idx := self.step_idx
+        alloc step_rem := self.step_rem
+
+        alloc lead_ph := self.lead_ph
+        alloc lead_ph2 := self.lead_ph2
+        alloc lead_ph5 := self.lead_ph5
+        alloc lead_inc := self.lead_inc
+        alloc lead_inc2 := self.lead_inc2
+        alloc lead_inc5 := self.lead_inc5
+        alloc lead_env := self.lead_env
+        alloc lead_dec := self.lead_dec
+        alloc lead_acc := self.lead_acc
+        alloc lead_lp := self.lead_lp
+
+        alloc bass_ph := self.bass_ph
+        alloc bass_inc := self.bass_inc
+        alloc bass_env := self.bass_env
+        alloc bass_dec := self.bass_dec
+
+        alloc kick_ph := self.kick_ph
+        alloc kick_inc := self.kick_inc
+        alloc kick_env := self.kick_env
+
+        alloc snare_ph := self.snare_ph
+        alloc snare_env := self.snare_env
+
+        alloc hat_env := self.hat_env
+        alloc hat_dec := self.hat_dec
+
+        alloc active_n := self.active_n
+        alloc v_type := self.v_type
+        alloc v_pos := self.v_pos
+        alloc v_len := self.v_len
+        alloc v_ph1 := self.v_ph1
+        alloc v_ph2 := self.v_ph2
+        alloc v_ph3 := self.v_ph3
+        alloc v_inc1 := self.v_inc1
+        alloc v_inc2 := self.v_inc2
+        alloc v_inc3 := self.v_inc3
+        alloc v_lp := self.v_lp
+
+        alloc out_i := 0
+        for _ in 0..num_frames {
+            # Fast overflow-safe xorshift32 noise sample in -16384..16383.
+            rng := (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            rng := rng ^ (rng >> 17)
+            rng := (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            alloc noise := (rng & 32767) - 16384
+            alloc hp_noise := (noise - prev_noise) >> 1
+            prev_noise := noise
+
+            alloc mix_l := 0
+            alloc mix_r := 0
+
+            # ----------------------------------------------------------------
+            # 1. E1M1-Inspired Synth-Metal Step Sequencer & Voices
+            # ----------------------------------------------------------------
+            if music_on {
+                if step_rem <= 0 {
+                    step_rem := STEP_SAMPLES
+                    alloc li := _PAT_LEAD_INC[step_idx]
+                    if li > 0 {
+                        lead_inc := li
+                        lead_inc2 := _PAT_LEAD_DET[step_idx]
+                        lead_inc5 := _PAT_LEAD_FIF[step_idx]
+                        lead_acc := _PAT_ACCENT[step_idx]
+                        lead_env := lead_acc == 1 ? 16384 : 13800
+                        lead_dec := lead_acc == 1 ? 4 : 9
+                    }
+                    alloc bi := _PAT_BASS_INC[step_idx]
+                    if bi > 0 {
+                        bass_inc := bi
+                        bass_env := 16384
+                        bass_dec := 4
+                    }
+                    alloc dm := _PAT_DRUM[step_idx]
+                    if (dm & 1) != 0 {
+                        kick_ph := 0
+                        kick_inc := INC_KICK_START
+                        kick_env := 16384
+                    }
+                    if (dm & 2) != 0 {
+                        snare_ph := 0
+                        snare_env := 16384
+                    }
+                    if (dm & 8) != 0 {
+                        hat_env := 14500
+                        hat_dec := 4
+                    } elif (dm & 4) != 0 {
+                        hat_env := 11000
+                        hat_dec := 19
+                    }
+                    step_idx := (step_idx + 1) & 63
+                }
+                step_rem -= 1
+
+                # Distorted cyber-metal saw + pulse power-chord lead
+                if lead_env > 0 {
+                    lead_ph := (lead_ph + lead_inc) & 0xFFFFFF
+                    lead_ph2 := (lead_ph2 + lead_inc2) & 0xFFFFFF
+                    alloc saw1 := (lead_ph >> 9) - 16384
+                    alloc saw2 := (lead_ph2 >> 9) - 16384
+                    alloc sq1 := lead_ph < 0x560000 ? 12000 : -12000
+                    alloc raw_l := (saw1 + sq1) >> 1
+                    alloc raw_r := (saw2 + sq1) >> 1
+                    if lead_acc == 1 {
+                        lead_ph5 := (lead_ph5 + lead_inc5) & 0xFFFFFF
+                        alloc fif := ((lead_ph5 >> 9) - 16384) >> 1
+                        raw_l += fif
+                        raw_r += fif
+                    }
+                    # Heavy overdrive soft-clip + 1-pole amp-cab smoothing
+                    alloc ov_l := raw_l * 2
+                    if ov_l > 9000 {
+                        ov_l := 9000 + ((ov_l - 9000) >> 2)
+                    } elif ov_l < -9000 {
+                        ov_l := -9000 + ((ov_l + 9000) >> 2)
+                    }
+                    alloc ov_r := raw_r * 2
+                    if ov_r > 9000 {
+                        ov_r := 9000 + ((ov_r - 9000) >> 2)
+                    } elif ov_r < -9000 {
+                        ov_r := -9000 + ((ov_r + 9000) >> 2)
+                    }
+                    lead_lp := lead_lp + ((((ov_l + ov_r) >> 1) - lead_lp) >> 1)
+                    alloc gl := (((ov_l + lead_lp) >> 1) * lead_env) >> 16
+                    alloc gr := (((ov_r + lead_lp) >> 1) * lead_env) >> 16
+                    mix_l += gl
+                    mix_r += gr
+                    lead_env -= lead_dec
+                    if lead_env < 0 {
+                        lead_env := 0
+                    }
+                }
+
+                # Heavy octave-drop E-Phrygian sub-bass (sine + square grit)
+                if bass_env > 0 {
+                    bass_ph := (bass_ph + bass_inc) & 0xFFFFFF
+                    alloc b_sin := sin_tbl[bass_ph >> 16]
+                    alloc b_sq := bass_ph < 0x800000 ? 7000 : -7000
+                    alloc b_sig := ((b_sin + b_sq) * bass_env) >> 16
+                    mix_l += b_sig
+                    mix_r += b_sig
+                    bass_env -= bass_dec
+                    if bass_env < 0 {
+                        bass_env := 0
+                    }
+                }
+
+                # Punchy pitch-swept kick drum
+                if kick_env > 0 {
+                    kick_ph := (kick_ph + kick_inc) & 0xFFFFFF
+                    if kick_inc > INC_KICK_END {
+                        kick_inc -= 140
+                    }
+                    alloc k_sig := (sin_tbl[kick_ph >> 16] * kick_env) >> 15
+                    mix_l += k_sig
+                    mix_r += k_sig
+                    kick_env -= 5
+                    if kick_env < 0 {
+                        kick_env := 0
+                    }
+                }
+
+                # Snappy metal snare (body tone + noise crack, slight left tilt)
+                if snare_env > 0 {
+                    snare_ph := (snare_ph + INC_SNARE) & 0xFFFFFF
+                    alloc s_body := sin_tbl[snare_ph >> 16] >> 1
+                    alloc s_sig := (((s_body + noise) >> 1) * snare_env) >> 15
+                    mix_l += s_sig
+                    mix_r += (s_sig * 7) >> 3
+                    snare_env -= 6
+                    if snare_env < 0 {
+                        snare_env := 0
+                    }
+                }
+
+                # Crisp metallic high-passed hi-hat / crash (slight right tilt)
+                if hat_env > 0 {
+                    alloc h_sig := (hp_noise * hat_env) >> 17
+                    mix_l += (h_sig * 3) >> 2
+                    mix_r += h_sig
+                    hat_env -= hat_dec
+                    if hat_env < 0 {
+                        hat_env := 0
+                    }
+                }
+            }
+
+            # ----------------------------------------------------------------
+            # 2. Procedural Active SFX Voice Pool (Zero-Alloc Flat Loop)
+            # ----------------------------------------------------------------
+            alloc vi := 0
+            loop vi < active_n {
+                alloc pos := v_pos[vi]
+                alloc vlen := v_len[vi]
+                if pos >= vlen {
+                    # Swap-remove finished voice in O(1).
+                    active_n -= 1
+                    if vi < active_n {
+                        v_type[vi] := v_type[active_n]
+                        v_pos[vi] := v_pos[active_n]
+                        v_len[vi] := v_len[active_n]
+                        v_ph1[vi] := v_ph1[active_n]
+                        v_ph2[vi] := v_ph2[active_n]
+                        v_ph3[vi] := v_ph3[active_n]
+                        v_inc1[vi] := v_inc1[active_n]
+                        v_inc2[vi] := v_inc2[active_n]
+                        v_inc3[vi] := v_inc3[active_n]
+                        v_lp[vi] := v_lp[active_n]
+                    }
+                    continue
+                }
+
+                alloc vt := v_type[vi]
+                alloc sl := 0
+                alloc sr := 0
+
+                if vt == SFX_SHOTGUN {
+                    # Phase 1: massive sub-thump + heavy filtered blast noise
+                    if pos < 4600 {
+                        alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                        v_ph1[vi] := ph1
+                        if v_inc1[vi] > 26000 {
+                            v_inc1[vi] -= 28
+                        }
+                        alloc env1 := 4600 - pos
+                        alloc thump := (sin_tbl[ph1 >> 16] * env1) >> 13
+                        alloc lp := v_lp[vi] + ((noise - v_lp[vi]) >> 2)
+                        v_lp[vi] := lp
+                        alloc blast := ((lp + (pos < 700 ? noise : 0)) * env1) >> 13
+                        sl := thump + blast
+                        sr := thump + ((blast * 15) >> 4)
+                    } elif pos >= 5200 and pos < 6000 {
+                        # Pump rack-back *CHK*
+                        alloc ph2 := (v_ph2[vi] + v_inc2[vi]) & 0xFFFFFF
+                        v_ph2[vi] := ph2
+                        alloc e2 := 6000 - pos
+                        alloc chk := (((sin_tbl[ph2 >> 16] >> 1) + hp_noise) * e2) >> 12
+                        sl := chk
+                        sr := chk
+                    } elif pos >= 7000 and pos < 8000 {
+                        # Pump rack-forward *CLACK*
+                        alloc ph3 := (v_ph3[vi] + v_inc3[vi]) & 0xFFFFFF
+                        v_ph3[vi] := ph3
+                        alloc e3 := 8000 - pos
+                        alloc clk := (((sin_tbl[ph3 >> 16] >> 1) + hp_noise) * e3) >> 11
+                        sl := clk
+                        sr := clk
+                    }
+                } elif vt == SFX_PISTOL {
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    if v_inc1[vi] > 88000 {
+                        v_inc1[vi] -= 320
+                    }
+                    alloc env := vlen - pos
+                    alloc tone := sin_tbl[ph1 >> 16]
+                    alloc crack := pos < 1100 ? ((noise * (1100 - pos)) >> 11) : 0
+                    alloc sig := ((tone * env) >> 12) + crack
+                    sl := sig
+                    sr := sig
+                } elif vt == SFX_KATANA {
+                    # Sweeping cyber-blade metallic resonance + air whoosh (panned R -> L)
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    alloc ph2 := (v_ph2[vi] + v_inc2[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    v_ph2[vi] := ph2
+                    if pos < 1400 {
+                        v_inc1[vi] += 360
+                        v_inc2[vi] += 480
+                    } else {
+                        if v_inc1[vi] > 320000 {
+                            v_inc1[vi] -= 220
+                        }
+                        if v_inc2[vi] > 520000 {
+                            v_inc2[vi] -= 310
+                        }
+                    }
+                    alloc env := pos < 1200 ? (pos * 3) : (vlen - pos)
+                    alloc lp := v_lp[vi] + ((hp_noise - v_lp[vi]) >> 1)
+                    v_lp[vi] := lp
+                    alloc ring := (sin_tbl[ph1 >> 16] + (sin_tbl[ph2 >> 16] >> 1)) >> 1
+                    alloc sig := (((ring + lp) >> 1) * env) >> 11
+                    # Stereo sweep from right to left across the slash
+                    sl := (sig * (1000 + pos)) >> 12
+                    sr := (sig * (6000 - pos)) >> 12
+                } elif vt == SFX_HIT {
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    if v_inc1[vi] > 40000 {
+                        v_inc1[vi] -= 65
+                    }
+                    alloc env := vlen - pos
+                    alloc thud := sin_tbl[ph1 >> 16]
+                    alloc crunch := pos < 1200 ? ((noise * (1200 - pos)) >> 11) : 0
+                    alloc sig := ((thud * env) >> 12) + crunch
+                    sl := sig
+                    sr := sig
+                } elif vt == SFX_DIE {
+                    # Descending distorted synth growl with gritty wobble
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    alloc ph2 := (v_ph2[vi] + v_inc2[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    v_ph2[vi] := ph2
+                    if v_inc1[vi] > 29000 {
+                        v_inc1[vi] -= 18
+                    }
+                    alloc saw := (ph1 >> 9) - 16384
+                    alloc wob := sin_tbl[ph2 >> 16]
+                    alloc growl := (saw * (16384 + (wob >> 1))) >> 14
+                    if growl > 10000 {
+                        growl := 10000
+                    } elif growl < -10000 {
+                        growl := -10000
+                    }
+                    alloc env := vlen - pos
+                    alloc sig := (growl * env) >> 13
+                    sl := sig
+                    sr := (sig * 15) >> 4
+                } elif vt == SFX_DOOR {
+                    # Deep hydraulic rumble + pneumatic hiss + heavy lock clunk
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    alloc ph2 := (v_ph2[vi] + v_inc2[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    v_ph2[vi] := ph2
+                    if v_inc1[vi] > 32000 {
+                        v_inc1[vi] -= 1
+                    }
+                    alloc lp := v_lp[vi] + ((noise - v_lp[vi]) >> 3)
+                    v_lp[vi] := lp
+                    alloc env := pos < 1000 ? (pos * 10) : (vlen - pos)
+                    alloc rumb := sin_tbl[ph1 >> 16] + (((ph2 >> 9) - 16384) >> 2)
+                    alloc sig := (((rumb + (lp >> 1)) >> 1) * env) >> 13
+                    if pos >= 9600 {
+                        # Heavy steel lock clunk
+                        alloc cl := ((sin_tbl[(ph2 >> 16) & 255] + lp) * (vlen - pos)) >> 13
+                        sig += cl
+                    }
+                    sl := sig
+                    sr := sig
+                } elif vt == SFX_PICKUP {
+                    # Bright ascending 3-note arpeggio chime (E5 -> B5 -> E6)
+                    alloc cur_inc := v_inc1[vi]
+                    alloc note_pos := pos
+                    if pos >= 3200 {
+                        cur_inc := v_inc3[vi]
+                        note_pos := pos - 3200
+                    } elif pos >= 1600 {
+                        cur_inc := v_inc2[vi]
+                        note_pos := pos - 1600
+                    }
+                    alloc ph1 := (v_ph1[vi] + cur_inc) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    alloc tone := sin_tbl[ph1 >> 16] + (sin_tbl[(ph1 >> 15) & 255] >> 2)
+                    alloc seg_env := 2400 - note_pos
+                    if seg_env < 0 {
+                        seg_env := 0
+                    }
+                    alloc sig := (tone * seg_env) >> 12
+                    sl := sig
+                    sr := (sig * 15) >> 4
+                } elif vt == SFX_HURT {
+                    # Low jarring player-hit crunch
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    if v_inc1[vi] > 48000 {
+                        v_inc1[vi] -= 22
+                    }
+                    alloc sq := ph1 < 0x800000 ? 12000 : -12000
+                    alloc env := vlen - pos
+                    alloc sig := (((sq + noise) >> 1) * env) >> 12
+                    sl := sig
+                    sr := sig
+                } elif vt == SFX_PORTAL {
+                    # Shimmering rising sci-fi warp chord
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    alloc ph2 := (v_ph2[vi] + v_inc2[vi]) & 0xFFFFFF
+                    alloc ph3 := (v_ph3[vi] + v_inc3[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    v_ph2[vi] := ph2
+                    v_ph3[vi] := ph3
+                    v_inc1[vi] += 11
+                    v_inc2[vi] += 17
+                    v_inc3[vi] += 23
+                    alloc c1 := sin_tbl[ph1 >> 16]
+                    alloc c2 := sin_tbl[ph2 >> 16]
+                    alloc c3 := sin_tbl[ph3 >> 16]
+                    alloc shimmer := 12000 + (sin_tbl[(pos >> 4) & 255] >> 2)
+                    alloc env := pos < 2000 ? (pos * 6) : (vlen - pos)
+                    alloc raw_l := ((c1 + c2 + (c3 >> 1)) * shimmer) >> 15
+                    alloc raw_r := ((c1 + (c2 >> 1) + c3) * shimmer) >> 15
+                    sl := (raw_l * env) >> 14
+                    sr := (raw_r * env) >> 14
+                } elif vt == SFX_FIREBALL {
+                    # Fiery plasma swoop + crackling fire noise
+                    alloc ph1 := (v_ph1[vi] + v_inc1[vi]) & 0xFFFFFF
+                    v_ph1[vi] := ph1
+                    if v_inc1[vi] > 106000 {
+                        v_inc1[vi] -= 65
+                    }
+                    alloc lp := v_lp[vi] + ((noise - v_lp[vi]) >> 2)
+                    v_lp[vi] := lp
+                    alloc crackle := (rng & 63) == 0 ? (noise >> 1) : 0
+                    alloc env := pos < 600 ? (pos * 10) : (vlen - pos)
+                    alloc sig := (((sin_tbl[ph1 >> 16] >> 1) + lp + crackle) * env) >> 13
+                    sl := sig
+                    sr := sig
+                }
+
+                mix_l += sl
+                mix_r += sr
+                v_pos[vi] := pos + 1
+                vi += 1
+            }
+
+            # ----------------------------------------------------------------
+            # 3. Master Soft-Limiter & Strict Signed 16-Bit Stereo Clamp
+            # ----------------------------------------------------------------
+            if mix_l > 28000 {
+                mix_l := 28000 + ((mix_l - 28000) >> 2)
+            } elif mix_l < -28000 {
+                mix_l := -28000 + ((mix_l + 28000) >> 2)
+            }
+            if mix_r > 28000 {
+                mix_r := 28000 + ((mix_r - 28000) >> 2)
+            } elif mix_r < -28000 {
+                mix_r := -28000 + ((mix_r + 28000) >> 2)
+            }
+
+            if mix_l > 32767 {
+                mix_l := 32767
+            } elif mix_l < -32768 {
+                mix_l := -32768
+            }
+            if mix_r > 32767 {
+                mix_r := 32767
+            } elif mix_r < -32768 {
+                mix_r := -32768
+            }
+
+            buf[out_i] := mix_l
+            buf[out_i + 1] := mix_r
+            out_i += 2
+        }
+
+        # Store updated state back onto `self`.
+        self.rng := rng
+        self.prev_noise := prev_noise
+        self.step_idx := step_idx
+        self.step_rem := step_rem
+
+        self.lead_ph := lead_ph
+        self.lead_ph2 := lead_ph2
+        self.lead_ph5 := lead_ph5
+        self.lead_inc := lead_inc
+        self.lead_inc2 := lead_inc2
+        self.lead_inc5 := lead_inc5
+        self.lead_env := lead_env
+        self.lead_dec := lead_dec
+        self.lead_acc := lead_acc
+        self.lead_lp := lead_lp
+
+        self.bass_ph := bass_ph
+        self.bass_inc := bass_inc
+        self.bass_env := bass_env
+        self.bass_dec := bass_dec
+
+        self.kick_ph := kick_ph
+        self.kick_inc := kick_inc
+        self.kick_env := kick_env
+        self.snare_ph := snare_ph
+        self.snare_env := snare_env
+        self.hat_env := hat_env
+        self.hat_dec := hat_dec
+        self.active_n := active_n
+
+        return buf
+    }
+}

@@ -225,6 +225,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/rg35xxsp/build_and_ins
 
 Docs: `tools/rg35xxsp/README.md`.
 
+## 3D textured FPS engine: `tools/doom/`
+
+**OMG-DOOM: Neon Citadel** (`omgdoom.omg`, `world.omg`, `textures.omg`,
+`audio.omg`) is a 100% pure-OMG 3D textured first-person shooter engine
+built with first-class OOP (`Entity` → `Enemy` → `Imp` / `CyberDrone` /
+`OniBoss`, `Pickup`, `Prop`, `Projectile`, `Door`, `Weapon`, `Player`,
+`Level`, `Renderer`, `AudioEngine`). Uses 16.16 fixed-point texture
+stepping and SWAR RGB shading to hit **1,310 FPS** headless when built
+to native x86-64 machine code (zero C compiler) and **446 FPS** via
+`--target c`, with bit-identical `640×400` PPM screenshots across both.
+Includes 9 procedural `64×64` textures, perspective floor & ceiling
+casting, recessed sliding blast doors, dynamic flickering torch &
+muzzle-flash lighting, 23 animated `32×32` sprites, 3 animated weapons,
+beveled DOOM HUD + toggleable minimap, and a 22.05 kHz stereo
+E1M1-inspired cyber-metal synth + 10 combat SFX (`0.032 ms` per chunk).
+
+```sh
+bin/omg --build tools/doom/omgdoom.omg omgdoom
+./omgdoom                                      # play interactively (960x600 window + stereo audio)
+./omgdoom --bench 600                          # headless 3D + audio benchmark
+./omgdoom --screenshot frame.ppm --level 1 --fire
+```
+
+Docs: `tools/doom/README.md`.
+
 ## Games and examples
 
 `examples/games/` (`snake`, `tetris`, `pong`, `rogue`) use
