@@ -1,0 +1,1192 @@
+;;;omg
+
+# std/toml.omg — Pure-OMG TOML configuration parser and serializer.
+#
+# Self-contained, zero-dependency TOML 1.0 parser and serializer operating on
+# UTF-8 byte buffers for linear-time scanning.
+#
+# Parsing supports:
+#   - Comments (`# ...`) and blank lines
+#   - Bare keys (`A-Za-z0-9_-`), basic/literal quoted keys, and dotted keys
+#   - Table headers (`[section]`, `[a.b.c]`) and arrays of tables (`[[items]]`)
+#   - Basic strings (`"..."`), literal strings (`'...'`), and multiline strings
+#     (`"""..."""`, `'''...'''`) with full `\uXXXX` / `\UXXXXXXXX` Unicode escapes
+#     and line-ending backslash trimming
+#   - Decimal, hex (`0x`), octal (`0o`), and binary (`0b`) integers with `_` separators
+#   - Fractional and exponential floats with `_` separators
+#   - Booleans (`true`, `false`), multiline arrays with trailing commas, and inline tables
+#
+# Invalid TOML raises `ValueError` with line information.
+
+alloc _MAX_DEPTH := 128
+alloc _MAX_INT64 := 0x7fffffffffffffff
+alloc _HEX_UPPER := string_bytes("0123456789ABCDEF")
+
+proc _toml_err(line, msg) {
+    _omg_vm_value_error_handle(f"toml.parse (line {line}): {msg}")
+    return none
+}
+
+proc _is_bare_key_byte(b) {
+    if b >= 65 and b <= 90 {
+        return true
+    }
+    if b >= 97 and b <= 122 {
+        return true
+    }
+    if b >= 48 and b <= 57 {
+        return true
+    }
+    return b == 95 or b == 45
+}
+
+proc _is_digit(b) {
+    return b >= 48 and b <= 57
+}
+
+proc _hex_nibble(b) {
+    if b >= 48 and b <= 57 {
+        return b - 48
+    }
+    if b >= 65 and b <= 70 {
+        return b - 55
+    }
+    if b >= 97 and b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+proc _append_utf8(buf, cp) {
+    if cp < 0x80 {
+        append(buf, cp)
+    } elif cp < 0x800 {
+        append(buf, 0xC0 | (cp >> 6))
+        append(buf, 0x80 | (cp & 0x3F))
+    } elif cp < 0x10000 {
+        append(buf, 0xE0 | (cp >> 12))
+        append(buf, 0x80 | ((cp >> 6) & 0x3F))
+        append(buf, 0x80 | (cp & 0x3F))
+    } else {
+        append(buf, 0xF0 | (cp >> 18))
+        append(buf, 0x80 | ((cp >> 12) & 0x3F))
+        append(buf, 0x80 | ((cp >> 6) & 0x3F))
+        append(buf, 0x80 | (cp & 0x3F))
+    }
+    return none
+}
+
+proc _skip_ws(raw, n, st) {
+    alloc pos := st[0]
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 32 or b == 9 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    st[0] := pos
+    return none
+}
+
+proc _skip_comment(raw, n, st) {
+    alloc pos := st[0]
+    if pos < n and raw[pos] == 35 {
+        pos += 1
+        loop pos < n and raw[pos] != 10 and raw[pos] != 13 {
+            pos += 1
+        }
+        st[0] := pos
+    }
+    return none
+}
+
+proc _consume_newline(raw, n, st) {
+    alloc pos := st[0]
+    if pos >= n {
+        return false
+    }
+    if raw[pos] == 10 {
+        st[0] := pos + 1
+        st[1] += 1
+        return true
+    }
+    if raw[pos] == 13 and pos + 1 < n and raw[pos + 1] == 10 {
+        st[0] := pos + 2
+        st[1] += 1
+        return true
+    }
+    return false
+}
+
+proc _skip_ws_nl_comments(raw, n, st) {
+    loop st[0] < n {
+        _skip_ws(raw, n, st)
+        if st[0] >= n {
+            break
+        }
+        if raw[st[0]] == 35 {
+            _skip_comment(raw, n, st)
+        }
+        if not _consume_newline(raw, n, st) {
+            break
+        }
+    }
+    return none
+}
+
+proc _expect_eol(raw, n, st) {
+    _skip_ws(raw, n, st)
+    if st[0] < n and raw[st[0]] == 35 {
+        _skip_comment(raw, n, st)
+    }
+    if st[0] >= n {
+        return none
+    }
+    if not _consume_newline(raw, n, st) {
+        _toml_err(st[1], f"unexpected trailing token at byte {st[0]}")
+    }
+    return none
+}
+
+proc _parse_hex_scalar(raw, n, pos, count, line) {
+    if pos + count > n {
+        _toml_err(line, "truncated Unicode escape sequence")
+    }
+    alloc cp := 0
+    for i in 0..count {
+        alloc nib := _hex_nibble(raw[pos + i])
+        if nib < 0 {
+            _toml_err(line, "invalid hex digit in Unicode escape sequence")
+        }
+        cp := (cp << 4) | nib
+    }
+    if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) {
+        _toml_err(line, f"invalid Unicode scalar value U+{hex(cp)}")
+    }
+    return cp
+}
+
+proc _parse_escape(raw, n, pos, buf, line) {
+    if pos >= n {
+        _toml_err(line, "unterminated escape sequence")
+    }
+    alloc esc := raw[pos]
+    pos += 1
+    if esc == 34 {
+        append(buf, 34)
+    } elif esc == 92 {
+        append(buf, 92)
+    } elif esc == 98 {
+        append(buf, 8)
+    } elif esc == 102 {
+        append(buf, 12)
+    } elif esc == 110 {
+        append(buf, 10)
+    } elif esc == 114 {
+        append(buf, 13)
+    } elif esc == 116 {
+        append(buf, 9)
+    } elif esc == 117 {
+        alloc cp4 := _parse_hex_scalar(raw, n, pos, 4, line)
+        _append_utf8(buf, cp4)
+        pos += 4
+    } elif esc == 85 {
+        alloc cp8 := _parse_hex_scalar(raw, n, pos, 8, line)
+        _append_utf8(buf, cp8)
+        pos += 8
+    } else {
+        _toml_err(line, f"invalid escape sequence '\\{chr(esc)}'")
+    }
+    return pos
+}
+
+proc _parse_basic_string(raw, n, st) {
+    alloc pos := st[0]
+    alloc line := st[1]
+    if pos >= n or raw[pos] != 34 {
+        _toml_err(line, "expected '\"'")
+    }
+    pos += 1
+    alloc buf := to_bytes([])
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 34 {
+            st[0] := pos + 1
+            return bytes_to_string(buf)
+        }
+        if b == 10 or b == 13 {
+            _toml_err(line, "unterminated basic string")
+        }
+        if b < 32 and b != 9 {
+            _toml_err(line, f"unescaped control character 0x{hex(b)} in string")
+        }
+        if b == 92 {
+            pos := _parse_escape(raw, n, pos + 1, buf, line)
+        } else {
+            append(buf, b)
+            pos += 1
+        }
+    }
+    _toml_err(line, "unterminated basic string")
+    return ""
+}
+
+proc _parse_ml_basic_string(raw, n, st) {
+    alloc pos := st[0] + 3
+    alloc start_line := st[1]
+    alloc line := start_line
+    # Trim an immediate newline right after the opening `"""`.
+    if pos < n and raw[pos] == 10 {
+        pos += 1
+        line += 1
+    } elif pos + 1 < n and raw[pos] == 13 and raw[pos + 1] == 10 {
+        pos += 2
+        line += 1
+    }
+
+    alloc buf := to_bytes([])
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 34 {
+            alloc qcount := 0
+            loop pos + qcount < n and raw[pos + qcount] == 34 {
+                qcount += 1
+            }
+            if qcount < 3 {
+                for _ in 0..qcount {
+                    append(buf, 34)
+                }
+                pos += qcount
+                continue
+            }
+            if qcount <= 5 {
+                for _ in 0..(qcount - 3) {
+                    append(buf, 34)
+                }
+                st[0] := pos + qcount
+                st[1] := line
+                return bytes_to_string(buf)
+            }
+            _toml_err(line, "too many consecutive '\"' quotes in multiline basic string")
+        }
+        if b == 92 {
+            # Check for line-ending backslash (backslash + optional ws + newline).
+            alloc k := pos + 1
+            loop k < n and (raw[k] == 32 or raw[k] == 9) {
+                k += 1
+            }
+            if k < n and (raw[k] == 10 or (raw[k] == 13 and k + 1 < n and raw[k + 1] == 10)) {
+                pos := k
+                loop pos < n {
+                    alloc wb := raw[pos]
+                    if wb == 32 or wb == 9 {
+                        pos += 1
+                    } elif wb == 10 {
+                        pos += 1
+                        line += 1
+                    } elif wb == 13 and pos + 1 < n and raw[pos + 1] == 10 {
+                        pos += 2
+                        line += 1
+                    } else {
+                        break
+                    }
+                }
+                continue
+            }
+            pos := _parse_escape(raw, n, pos + 1, buf, line)
+            continue
+        }
+        if b == 10 {
+            append(buf, 10)
+            pos += 1
+            line += 1
+        } elif b == 13 {
+            if pos + 1 < n and raw[pos + 1] == 10 {
+                append(buf, 13)
+                append(buf, 10)
+                pos += 2
+                line += 1
+            } else {
+                _toml_err(line, "bare CR in multiline basic string")
+            }
+        } elif b < 32 and b != 9 {
+            _toml_err(line, f"unescaped control character 0x{hex(b)} in multiline string")
+        } else {
+            append(buf, b)
+            pos += 1
+        }
+    }
+    _toml_err(start_line, "unterminated multiline basic string")
+    return ""
+}
+
+proc _parse_literal_string(raw, n, st) {
+    alloc pos := st[0]
+    alloc line := st[1]
+    if pos >= n or raw[pos] != 39 {
+        _toml_err(line, "expected '''")
+    }
+    pos += 1
+    alloc start := pos
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 39 {
+            st[0] := pos + 1
+            return bytes_to_string(raw[start:pos])
+        }
+        if b == 10 or b == 13 {
+            _toml_err(line, "unterminated literal string")
+        }
+        if b < 32 and b != 9 {
+            _toml_err(line, f"control character 0x{hex(b)} in literal string")
+        }
+        pos += 1
+    }
+    _toml_err(line, "unterminated literal string")
+    return ""
+}
+
+proc _parse_ml_literal_string(raw, n, st) {
+    alloc pos := st[0] + 3
+    alloc start_line := st[1]
+    alloc line := start_line
+    # Trim an immediate newline right after the opening `'''`.
+    if pos < n and raw[pos] == 10 {
+        pos += 1
+        line += 1
+    } elif pos + 1 < n and raw[pos] == 13 and raw[pos + 1] == 10 {
+        pos += 2
+        line += 1
+    }
+
+    alloc buf := to_bytes([])
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 39 {
+            alloc qcount := 0
+            loop pos + qcount < n and raw[pos + qcount] == 39 {
+                qcount += 1
+            }
+            if qcount < 3 {
+                for _ in 0..qcount {
+                    append(buf, 39)
+                }
+                pos += qcount
+                continue
+            }
+            if qcount <= 5 {
+                for _ in 0..(qcount - 3) {
+                    append(buf, 39)
+                }
+                st[0] := pos + qcount
+                st[1] := line
+                return bytes_to_string(buf)
+            }
+            _toml_err(line, "too many consecutive single quotes in multiline literal string")
+        }
+        if b == 10 {
+            append(buf, 10)
+            pos += 1
+            line += 1
+        } elif b == 13 {
+            if pos + 1 < n and raw[pos + 1] == 10 {
+                append(buf, 13)
+                append(buf, 10)
+                pos += 2
+                line += 1
+            } else {
+                _toml_err(line, "bare CR in multiline literal string")
+            }
+        } elif b < 32 and b != 9 {
+            _toml_err(line, f"control character 0x{hex(b)} in multiline literal string")
+        } else {
+            append(buf, b)
+            pos += 1
+        }
+    }
+    _toml_err(start_line, "unterminated multiline literal string")
+    return ""
+}
+
+proc _parse_simple_key(raw, n, st) {
+    alloc pos := st[0]
+    alloc line := st[1]
+    if pos >= n {
+        _toml_err(line, "expected key")
+    }
+    alloc b := raw[pos]
+    if b == 34 {
+        if pos + 2 < n and raw[pos + 1] == 34 and raw[pos + 2] == 34 {
+            _toml_err(line, "multiline strings are not valid keys")
+        }
+        return _parse_basic_string(raw, n, st)
+    }
+    if b == 39 {
+        if pos + 2 < n and raw[pos + 1] == 39 and raw[pos + 2] == 39 {
+            _toml_err(line, "multiline literal strings are not valid keys")
+        }
+        return _parse_literal_string(raw, n, st)
+    }
+    if _is_bare_key_byte(b) {
+        alloc start := pos
+        loop pos < n and _is_bare_key_byte(raw[pos]) {
+            pos += 1
+        }
+        st[0] := pos
+        return bytes_to_string(raw[start:pos])
+    }
+    _toml_err(line, f"invalid key starting with byte 0x{hex(b)}")
+    return ""
+}
+
+proc _parse_dotted_key(raw, n, st) {
+    alloc parts := []
+    append(parts, _parse_simple_key(raw, n, st))
+    loop true {
+        _skip_ws(raw, n, st)
+        if st[0] < n and raw[st[0]] == 46 {
+            st[0] += 1
+            _skip_ws(raw, n, st)
+            append(parts, _parse_simple_key(raw, n, st))
+        } else {
+            break
+        }
+    }
+    return parts
+}
+
+proc _parse_radix_int(tok_raw, base, line) {
+    alloc n := length(tok_raw)
+    if n <= 2 {
+        _toml_err(line, "expected digits after radix prefix")
+    }
+    alloc acc := 0
+    alloc i := 2
+    alloc prev_under := false
+    alloc digits := 0
+    loop i < n {
+        alloc b := tok_raw[i]
+        if b == 95 {
+            if digits == 0 or prev_under or i + 1 >= n {
+                _toml_err(line, "invalid '_' placement in integer literal")
+            }
+            prev_under := true
+            i += 1
+            continue
+        }
+        alloc d := _hex_nibble(b)
+        if d < 0 or d >= base {
+            _toml_err(line, "invalid digit in radix integer literal")
+        }
+        if acc > (_MAX_INT64 - d) // base {
+            _toml_err(line, "integer literal overflows 64-bit signed integer")
+        }
+        acc := acc * base + d
+        digits += 1
+        prev_under := false
+        i += 1
+    }
+    if digits == 0 {
+        _toml_err(line, "empty radix integer literal")
+    }
+    return acc
+}
+
+proc _parse_number_or_bool(raw, n, st) {
+    alloc start := st[0]
+    alloc line := st[1]
+    alloc pos := start
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 32 or b == 9 or b == 10 or b == 13 or b == 35 or b == 44 or b == 93 or b == 125 {
+            break
+        }
+        pos += 1
+    }
+    if pos == start {
+        _toml_err(line, "expected value")
+    }
+    st[0] := pos
+    alloc tok_raw := raw[start:pos]
+    alloc tok := bytes_to_string(tok_raw)
+
+    if tok == "true" {
+        return true
+    }
+    if tok == "false" {
+        return false
+    }
+
+    alloc tlen := length(tok_raw)
+    # Check prefixed integers (`0x`, `0o`, `0b` — no sign allowed per TOML 1.0).
+    if tlen >= 2 and tok_raw[0] == 48 {
+        alloc pfx := tok_raw[1]
+        if pfx == 120 {
+            return _parse_radix_int(tok_raw, 16, line)
+        }
+        if pfx == 111 {
+            return _parse_radix_int(tok_raw, 8, line)
+        }
+        if pfx == 98 {
+            return _parse_radix_int(tok_raw, 2, line)
+        }
+    }
+
+    # Decimal integer or float.
+    alloc i := 0
+    alloc neg := false
+    if tok_raw[0] == 43 {
+        i := 1
+    } elif tok_raw[0] == 45 {
+        neg := true
+        i := 1
+    }
+    if i >= tlen {
+        _toml_err(line, f"invalid literal '{tok}'")
+    }
+
+    alloc clean := to_bytes([])
+    if neg {
+        append(clean, 45)
+    }
+
+    # Integer part.
+    if tok_raw[i] == 48 {
+        append(clean, 48)
+        i += 1
+        if i < tlen and (_is_digit(tok_raw[i]) or tok_raw[i] == 95) {
+            _toml_err(line, f"leading zero not allowed in number '{tok}'")
+        }
+    } elif _is_digit(tok_raw[i]) {
+        alloc prev_under := false
+        loop i < tlen {
+            alloc b := tok_raw[i]
+            if _is_digit(b) {
+                append(clean, b)
+                prev_under := false
+                i += 1
+            } elif b == 95 {
+                if prev_under or i + 1 >= tlen or not _is_digit(tok_raw[i + 1]) {
+                    _toml_err(line, f"invalid '_' placement in number '{tok}'")
+                }
+                prev_under := true
+                i += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        _toml_err(line, f"invalid literal '{tok}'")
+    }
+
+    alloc is_float := false
+
+    # Optional fractional part.
+    if i < tlen and tok_raw[i] == 46 {
+        is_float := true
+        append(clean, 46)
+        i += 1
+        if i >= tlen or not _is_digit(tok_raw[i]) {
+            _toml_err(line, f"expected digit after '.' in float '{tok}'")
+        }
+        alloc prev_under := false
+        loop i < tlen {
+            alloc b := tok_raw[i]
+            if _is_digit(b) {
+                append(clean, b)
+                prev_under := false
+                i += 1
+            } elif b == 95 {
+                if prev_under or i + 1 >= tlen or not _is_digit(tok_raw[i + 1]) {
+                    _toml_err(line, f"invalid '_' placement in float '{tok}'")
+                }
+                prev_under := true
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    # Optional exponent part.
+    if i < tlen and (tok_raw[i] == 101 or tok_raw[i] == 69) {
+        is_float := true
+        append(clean, 101)
+        i += 1
+        if i < tlen and (tok_raw[i] == 43 or tok_raw[i] == 45) {
+            append(clean, tok_raw[i])
+            i += 1
+        }
+        if i >= tlen or not _is_digit(tok_raw[i]) {
+            _toml_err(line, f"expected digit in exponent of float '{tok}'")
+        }
+        alloc prev_under := false
+        loop i < tlen {
+            alloc b := tok_raw[i]
+            if _is_digit(b) {
+                append(clean, b)
+                prev_under := false
+                i += 1
+            } elif b == 95 {
+                if prev_under or i + 1 >= tlen or not _is_digit(tok_raw[i + 1]) {
+                    _toml_err(line, f"invalid '_' placement in exponent of float '{tok}'")
+                }
+                prev_under := true
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    if i != tlen {
+        _toml_err(line, f"invalid token '{tok}'")
+    }
+
+    alloc num_str := bytes_to_string(clean)
+    if is_float {
+        try {
+            return float(num_str)
+        } except {
+            _toml_err(line, f"invalid float literal '{tok}'")
+        }
+    }
+    try {
+        return int(num_str)
+    } except {
+        _toml_err(line, f"integer literal '{tok}' out of 64-bit signed range")
+    }
+    return 0
+}
+
+proc _path_join(base_path, seg) {
+    return f"{base_path}{length(seg)}:{seg}/"
+}
+
+proc _path_aot_elem(aot_path, idx) {
+    return f"{aot_path}#{idx}/"
+}
+
+proc _assign_dotted_key(tbl, tbl_path, keys, val, meta, line) {
+    alloc cur := tbl
+    alloc cur_path := tbl_path
+    alloc klen := length(keys)
+    alloc i := 0
+    loop i < klen - 1 {
+        alloc seg := keys[i]
+        alloc next_path := _path_join(cur_path, seg)
+        if has_key(cur, seg) {
+            alloc existing := cur[seg]
+            if type_of(existing) != 6 {
+                _toml_err(line, f"cannot use non-table key '{seg}' as dotted table")
+            }
+            alloc kind := has_key(meta, next_path) ? meta[next_path] : ""
+            if kind == "inline" or kind == "explicit" {
+                _toml_err(line, f"cannot extend table '{seg}' via dotted key")
+            }
+            cur := existing
+            cur_path := next_path
+        } else {
+            alloc sub := {}
+            cur[seg] := sub
+            meta[next_path] := "dotted"
+            cur := sub
+            cur_path := next_path
+        }
+        i += 1
+    }
+
+    alloc leaf := keys[klen - 1]
+    if has_key(cur, leaf) {
+        _toml_err(line, f"duplicate key '{leaf}'")
+    }
+    cur[leaf] := val
+    alloc leaf_path := _path_join(cur_path, leaf)
+    alloc vt := type_of(val)
+    if vt == 6 {
+        meta[leaf_path] := "inline"
+    } elif vt == 5 {
+        meta[leaf_path] := "static_array"
+    }
+    return none
+}
+
+proc _parse_array(raw, n, st, meta, depth) {
+    if depth >= _MAX_DEPTH {
+        _toml_err(st[1], "maximum nesting depth exceeded")
+    }
+    alloc start_line := st[1]
+    st[0] += 1
+    alloc arr := []
+    _skip_ws_nl_comments(raw, n, st)
+    if st[0] < n and raw[st[0]] == 93 {
+        st[0] += 1
+        return arr
+    }
+
+    loop true {
+        _skip_ws_nl_comments(raw, n, st)
+        if st[0] >= n {
+            _toml_err(start_line, "unterminated array")
+        }
+        alloc val := _parse_value(raw, n, st, meta, depth + 1)
+        append(arr, val)
+        _skip_ws_nl_comments(raw, n, st)
+        if st[0] >= n {
+            _toml_err(start_line, "unterminated array")
+        }
+        alloc b := raw[st[0]]
+        if b == 93 {
+            st[0] += 1
+            return arr
+        }
+        if b == 44 {
+            st[0] += 1
+            _skip_ws_nl_comments(raw, n, st)
+            if st[0] < n and raw[st[0]] == 93 {
+                st[0] += 1
+                return arr
+            }
+        } else {
+            _toml_err(st[1], "expected ',' or ']' in array")
+        }
+    }
+    return arr
+}
+
+proc _parse_inline_table(raw, n, st, meta, depth) {
+    if depth >= _MAX_DEPTH {
+        _toml_err(st[1], "maximum nesting depth exceeded")
+    }
+    alloc start_line := st[1]
+    st[0] += 1
+    _skip_ws(raw, n, st)
+
+    alloc obj := {}
+    st[2] += 1
+    alloc base_path := f"@inline:{st[2]}/"
+    if st[0] < n and raw[st[0]] == 125 {
+        st[0] += 1
+        return obj
+    }
+
+    loop true {
+        _skip_ws(raw, n, st)
+        if st[0] >= n {
+            _toml_err(start_line, "unterminated inline table")
+        }
+        if raw[st[0]] == 10 or raw[st[0]] == 13 {
+            _toml_err(st[1], "newlines are not allowed inside inline tables")
+        }
+        alloc keys := _parse_dotted_key(raw, n, st)
+        _skip_ws(raw, n, st)
+        if st[0] >= n or raw[st[0]] != 61 {
+            _toml_err(st[1], "expected '=' in inline table")
+        }
+        st[0] += 1
+        _skip_ws(raw, n, st)
+        alloc val := _parse_value(raw, n, st, meta, depth + 1)
+        _assign_dotted_key(obj, base_path, keys, val, meta, st[1])
+        _skip_ws(raw, n, st)
+        if st[0] >= n {
+            _toml_err(start_line, "unterminated inline table")
+        }
+        alloc b := raw[st[0]]
+        if b == 125 {
+            st[0] += 1
+            return obj
+        }
+        if b == 44 {
+            st[0] += 1
+            _skip_ws(raw, n, st)
+            if st[0] < n and raw[st[0]] == 125 {
+                _toml_err(st[1], "trailing comma is not allowed in inline table")
+            }
+        } else {
+            _toml_err(st[1], "expected ',' or '}' in inline table")
+        }
+    }
+    return obj
+}
+
+proc _parse_value(raw, n, st, meta, depth) {
+    if st[0] >= n {
+        _toml_err(st[1], "unexpected end of input while parsing value")
+    }
+    alloc pos := st[0]
+    alloc b := raw[pos]
+    if b == 34 {
+        if pos + 2 < n and raw[pos + 1] == 34 and raw[pos + 2] == 34 {
+            return _parse_ml_basic_string(raw, n, st)
+        }
+        return _parse_basic_string(raw, n, st)
+    }
+    if b == 39 {
+        if pos + 2 < n and raw[pos + 1] == 39 and raw[pos + 2] == 39 {
+            return _parse_ml_literal_string(raw, n, st)
+        }
+        return _parse_literal_string(raw, n, st)
+    }
+    if b == 91 {
+        return _parse_array(raw, n, st, meta, depth)
+    }
+    if b == 123 {
+        return _parse_inline_table(raw, n, st, meta, depth)
+    }
+    return _parse_number_or_bool(raw, n, st)
+}
+
+proc _open_table(root, keys, is_aot, meta, line) {
+    alloc cur := root
+    alloc cur_path := ""
+    alloc klen := length(keys)
+    alloc i := 0
+    loop i < klen - 1 {
+        alloc seg := keys[i]
+        alloc next_path := _path_join(cur_path, seg)
+        if has_key(cur, seg) {
+            alloc existing := cur[seg]
+            alloc kind := has_key(meta, next_path) ? meta[next_path] : ""
+            if type_of(existing) == 6 {
+                if kind == "inline" {
+                    _toml_err(line, f"cannot define subtable under inline table '{seg}'")
+                }
+                cur := existing
+                cur_path := next_path
+            } elif type_of(existing) == 5 and kind == "aot" {
+                alloc last_idx := length(existing) - 1
+                cur := existing[last_idx]
+                cur_path := _path_aot_elem(next_path, last_idx)
+            } else {
+                _toml_err(line, f"cannot traverse non-table key '{seg}'")
+            }
+        } else {
+            alloc sub := {}
+            cur[seg] := sub
+            meta[next_path] := "implicit"
+            cur := sub
+            cur_path := next_path
+        }
+        i += 1
+    }
+
+    alloc leaf := keys[klen - 1]
+    alloc leaf_path := _path_join(cur_path, leaf)
+    if is_aot {
+        if has_key(cur, leaf) {
+            alloc existing := cur[leaf]
+            alloc kind := has_key(meta, leaf_path) ? meta[leaf_path] : ""
+            if type_of(existing) != 5 or kind != "aot" {
+                _toml_err(line, f"cannot redefine '{leaf}' as array of tables")
+            }
+            alloc new_tbl := {}
+            alloc elem_idx := length(existing)
+            append(existing, new_tbl)
+            alloc elem_path := _path_aot_elem(leaf_path, elem_idx)
+            meta[elem_path] := "explicit"
+            return [new_tbl, elem_path]
+        }
+        alloc arr := []
+        alloc new_tbl := {}
+        append(arr, new_tbl)
+        cur[leaf] := arr
+        meta[leaf_path] := "aot"
+        alloc elem_path := _path_aot_elem(leaf_path, 0)
+        meta[elem_path] := "explicit"
+        return [new_tbl, elem_path]
+    }
+
+    if has_key(cur, leaf) {
+        alloc existing := cur[leaf]
+        alloc kind := has_key(meta, leaf_path) ? meta[leaf_path] : ""
+        if type_of(existing) != 6 or kind != "implicit" {
+            _toml_err(line, f"duplicate table or key '{leaf}'")
+        }
+        meta[leaf_path] := "explicit"
+        return [existing, leaf_path]
+    }
+    alloc sub := {}
+    cur[leaf] := sub
+    meta[leaf_path] := "explicit"
+    return [sub, leaf_path]
+}
+
+# Parse a TOML document string into a nested OMG dict.
+# Raises `ValueError` on syntax errors, duplicate keys/tables, invalid escapes,
+# invalid numbers, or nesting exceeding 128 levels.
+proc parse(text) {
+    if type_of(text) != 4 {
+        _omg_vm_value_error_handle("toml.parse: expected a string")
+    }
+    alloc raw := string_bytes(text)
+    alloc n := length(raw)
+    # Parser state: [byte_pos, line_number, inline_table_uid]
+    alloc st := [0, 1, 0]
+    alloc root := {}
+    alloc meta := {}
+    alloc cur_tbl := root
+    alloc cur_path := ""
+
+    loop true {
+        _skip_ws_nl_comments(raw, n, st)
+        if st[0] >= n {
+            break
+        }
+        alloc b := raw[st[0]]
+        if b == 91 {
+            # Table header `[...]` or array of tables `[[...]]`.
+            alloc is_aot := false
+            if st[0] + 1 < n and raw[st[0] + 1] == 91 {
+                is_aot := true
+                st[0] += 2
+            } else {
+                st[0] += 1
+            }
+            _skip_ws(raw, n, st)
+            alloc keys := _parse_dotted_key(raw, n, st)
+            _skip_ws(raw, n, st)
+            if is_aot {
+                if st[0] + 1 >= n or raw[st[0]] != 93 or raw[st[0] + 1] != 93 {
+                    _toml_err(st[1], "expected ']]' closing array-of-tables header")
+                }
+                st[0] += 2
+            } else {
+                if st[0] >= n or raw[st[0]] != 93 {
+                    _toml_err(st[1], "expected ']' closing table header")
+                }
+                st[0] += 1
+            }
+            alloc opened := _open_table(root, keys, is_aot, meta, st[1])
+            cur_tbl := opened[0]
+            cur_path := opened[1]
+            _expect_eol(raw, n, st)
+        } else {
+            # Key-value pair `key = value`.
+            alloc keys := _parse_dotted_key(raw, n, st)
+            _skip_ws(raw, n, st)
+            if st[0] >= n or raw[st[0]] != 61 {
+                _toml_err(st[1], "expected '=' after key")
+            }
+            st[0] += 1
+            _skip_ws(raw, n, st)
+            alloc val := _parse_value(raw, n, st, meta, 0)
+            _assign_dotted_key(cur_tbl, cur_path, keys, val, meta, st[1])
+            _expect_eol(raw, n, st)
+        }
+    }
+    return root
+}
+
+# --- Serializer (`stringify`) ------------------------------------------------
+
+proc _escape_basic_string(s) {
+    alloc raw := string_bytes(s)
+    alloc n := length(raw)
+    alloc buf := to_bytes([34])
+    alloc i := 0
+    loop i < n {
+        alloc b := raw[i]
+        if b == 34 {
+            append(buf, 92)
+            append(buf, 34)
+        } elif b == 92 {
+            append(buf, 92)
+            append(buf, 92)
+        } elif b == 8 {
+            append(buf, 92)
+            append(buf, 98)
+        } elif b == 12 {
+            append(buf, 92)
+            append(buf, 102)
+        } elif b == 10 {
+            append(buf, 92)
+            append(buf, 110)
+        } elif b == 13 {
+            append(buf, 92)
+            append(buf, 114)
+        } elif b == 9 {
+            append(buf, 92)
+            append(buf, 116)
+        } elif b < 32 or b == 127 {
+            append(buf, 92)
+            append(buf, 117)
+            append(buf, 48)
+            append(buf, 48)
+            append(buf, _HEX_UPPER[(b >> 4) & 0x0F])
+            append(buf, _HEX_UPPER[b & 0x0F])
+        } else {
+            append(buf, b)
+        }
+        i += 1
+    }
+    append(buf, 34)
+    return bytes_to_string(buf)
+}
+
+proc _format_key(k) {
+    alloc raw := string_bytes(k)
+    if length(raw) == 0 {
+        return "\"\""
+    }
+    for b in raw {
+        if not _is_bare_key_byte(b) {
+            return _escape_basic_string(k)
+        }
+    }
+    return k
+}
+
+proc _format_header_path(path_keys) {
+    alloc segs := []
+    for k in path_keys {
+        append(segs, _format_key(k))
+    }
+    return list_join(segs, ".")
+}
+
+proc _is_array_of_tables(val) {
+    if type_of(val) != 5 {
+        return false
+    }
+    alloc n := length(val)
+    if n == 0 {
+        return false
+    }
+    for item in val {
+        if type_of(item) != 6 {
+            return false
+        }
+    }
+    return true
+}
+
+proc _format_inline_value(val, depth) {
+    if depth > _MAX_DEPTH {
+        _omg_vm_value_error_handle("toml.stringify: maximum nesting depth exceeded")
+    }
+    alloc t := type_of(val)
+    if t == 1 {
+        return val ? "true" : "false"
+    }
+    if t == 2 {
+        return "" + val
+    }
+    if t == 3 {
+        if val != val or (val - val) != 0.0 {
+            _omg_vm_value_error_handle("toml.stringify: cannot serialize non-finite float")
+        }
+        alloc fs := "" + val
+        if not ("." in fs) and not ("e" in fs) and not ("E" in fs) {
+            fs := fs + ".0"
+        }
+        return fs
+    }
+    if t == 4 {
+        return _escape_basic_string(val)
+    }
+    if t == 5 {
+        alloc elems := []
+        for item in val {
+            append(elems, _format_inline_value(item, depth + 1))
+        }
+        return "[" + list_join(elems, ", ") + "]"
+    }
+    if t == 6 {
+        alloc pairs := []
+        for k, v in val {
+            alloc fk := _format_key(k)
+            alloc fv := _format_inline_value(v, depth + 1)
+            append(pairs, f"{fk} = {fv}")
+        }
+        if length(pairs) == 0 {
+            return "{}"
+        }
+        return "{ " + list_join(pairs, ", ") + " }"
+    }
+    if t == 0 {
+        _omg_vm_value_error_handle("toml.stringify: TOML does not support none values")
+    }
+    _omg_vm_value_error_handle("toml.stringify: unsupported value type (proc)")
+    return ""
+}
+
+proc _emit_table_body(tbl, prefix_keys, lines, depth) {
+    if depth > _MAX_DEPTH {
+        _omg_vm_value_error_handle("toml.stringify: maximum nesting depth exceeded")
+    }
+    alloc scalar_keys := []
+    alloc subtable_keys := []
+    alloc aot_keys := []
+
+    for k, v in tbl {
+        alloc vt := type_of(v)
+        if vt == 6 {
+            append(subtable_keys, k)
+        } elif _is_array_of_tables(v) {
+            append(aot_keys, k)
+        } else {
+            append(scalar_keys, k)
+        }
+    }
+
+    # 1. Emit direct key-value pairs first.
+    for k in scalar_keys {
+        alloc fk := _format_key(k)
+        alloc fv := _format_inline_value(tbl[k], depth + 1)
+        append(lines, f"{fk} = {fv}")
+    }
+
+    # 2. Emit sub-tables `[section]`.
+    for k in subtable_keys {
+        alloc sub := tbl[k]
+        alloc sub_path := prefix_keys + [k]
+        alloc has_direct := false
+        for _, sv in sub {
+            if type_of(sv) != 6 and not _is_array_of_tables(sv) {
+                has_direct := true
+                break
+            }
+        }
+        if has_direct or length(sub) == 0 {
+            if length(lines) > 0 {
+                append(lines, "")
+            }
+            append(lines, "[" + _format_header_path(sub_path) + "]")
+        }
+        _emit_table_body(sub, sub_path, lines, depth + 1)
+    }
+
+    # 3. Emit arrays of tables `[[items]]`.
+    for k in aot_keys {
+        alloc arr := tbl[k]
+        alloc aot_path := prefix_keys + [k]
+        alloc hdr := "[[" + _format_header_path(aot_path) + "]]"
+        for elem in arr {
+            if length(lines) > 0 {
+                append(lines, "")
+            }
+            append(lines, hdr)
+            _emit_table_body(elem, aot_path, lines, depth + 1)
+        }
+    }
+    return none
+}
+
+# Serialize an OMG dict into clean, valid TOML text with top-level scalars
+# first followed by `[section]` tables and `[[array]]` tables.
+# Produces lossless roundtrip text: `parse(stringify(tbl)) == tbl`.
+# Raises `ValueError` if `tbl` is not a dict or contains unsupported values
+# (`none`, procs, non-finite floats, or nesting > 128).
+proc stringify(tbl) {
+    if type_of(tbl) != 6 {
+        _omg_vm_value_error_handle("toml.stringify: top-level value must be a dict")
+    }
+    alloc lines := []
+    _emit_table_body(tbl, [], lines, 0)
+    if length(lines) == 0 {
+        return ""
+    }
+    return list_join(lines, "\n") + "\n"
+}

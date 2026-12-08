@@ -2170,6 +2170,31 @@ static Value omg_dict_get_n(OmgDict *d, const char *key, size_t klen) {
     return v;
 }
 
+/* Unwrap callable dicts via their "__call__" key (up to 16 hops).
+ * Takes ownership of `callee` and returns an owned unwrapped value.
+ * Plain dicts without "__call__" and cycles (> 16 hops) raise TypeError. */
+static Value omg_unwrap_callable(Value callee) {
+    uint32_t h = omg_str_hash_n("__call__", 8);
+    int hops = 0;
+    while (callee.tag == OMG_DICT) {
+        if (hops >= 16) {
+            omg_dec(callee);
+            omg_panic("TypeError", "__call__ chain too deep");
+        }
+        int idx = omg_dict_find_nh(callee.v.d, "__call__", 8, h);
+        if (idx < 0) {
+            omg_dec(callee);
+            omg_panic("TypeError", "cannot call non-function value");
+        }
+        Value next = callee.v.d->vals[idx];
+        omg_inc(next);
+        omg_dec(callee);
+        callee = next;
+        hops++;
+    }
+    return callee;
+}
+
 static Value omg_dict_get(OmgDict *d, const char *key) {
     return omg_dict_get_n(d, key, strlen(key));
 }

@@ -1,0 +1,415 @@
+;;;omg
+
+# std/url.omg — RFC 3986 URL parser, builder, and query-string codec for OMG.
+#
+# Self-contained, zero-dependency UTF-8 percent-encoding (`encode_component`,
+# `decode_component`), query-string parsing and serialization (`parse_query`,
+# `parse_query_pairs`, `build_query`), and full RFC 3986 URL parsing and
+# formatting (`parse`, `format`) including IPv6 literals, userinfo, ports,
+# relative references, queries, and fragments.
+
+alloc _HEX_UPPER := string_bytes("0123456789ABCDEF")
+
+proc _hex_nibble(b) {
+    if b >= 48 and b <= 57 {
+        return b - 48
+    }
+    if b >= 65 and b <= 70 {
+        return b - 55
+    }
+    if b >= 97 and b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+proc _is_unreserved(b) {
+    if b >= 65 and b <= 90 {
+        return true
+    }
+    if b >= 97 and b <= 122 {
+        return true
+    }
+    if b >= 48 and b <= 57 {
+        return true
+    }
+    return b == 45 or b == 46 or b == 95 or b == 126
+}
+
+proc _is_ascii_alpha(b) {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+proc _is_scheme_char(b) {
+    if _is_ascii_alpha(b) or (b >= 48 and b <= 57) {
+        return true
+    }
+    return b == 43 or b == 45 or b == 46
+}
+
+proc _lower_ascii_bytes(raw, start, end) {
+    alloc buf := to_bytes([])
+    alloc i := start
+    loop i < end {
+        alloc b := raw[i]
+        if b >= 65 and b <= 90 {
+            append(buf, b + 32)
+        } else {
+            append(buf, b)
+        }
+        i += 1
+    }
+    return bytes_to_string(buf)
+}
+
+proc _find_byte(raw, target, start, end) {
+    alloc i := start
+    loop i < end {
+        if raw[i] == target {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+proc _rfind_byte(raw, target, start, end) {
+    alloc i := end - 1
+    loop i >= start {
+        if raw[i] == target {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+proc _decode_bytes(raw, start, end, plus_as_space, caller) {
+    alloc buf := to_bytes([])
+    alloc i := start
+    loop i < end {
+        alloc b := raw[i]
+        if plus_as_space and b == 43 {
+            append(buf, 32)
+            i += 1
+        } elif b == 37 {
+            if i + 2 >= end {
+                _omg_vm_value_error_handle(f"url.{caller}: truncated percent-escape at byte {i}")
+            }
+            alloc hi := _hex_nibble(raw[i + 1])
+            alloc lo := _hex_nibble(raw[i + 2])
+            if hi < 0 or lo < 0 {
+                _omg_vm_value_error_handle(f"url.{caller}: invalid percent-escape at byte {i}")
+            }
+            append(buf, (hi << 4) | lo)
+            i += 3
+        } else {
+            append(buf, b)
+            i += 1
+        }
+    }
+    return bytes_to_string(buf)
+}
+
+proc _parse_port_bytes(raw, start, end) {
+    if start >= end {
+        return none
+    }
+    alloc val := 0
+    alloc i := start
+    loop i < end {
+        alloc b := raw[i]
+        if b < 48 or b > 57 {
+            _omg_vm_value_error_handle("url.parse: port must contain only ASCII digits")
+        }
+        val := val * 10 + (b - 48)
+        if val > 65535 {
+            _omg_vm_value_error_handle("url.parse: port out of valid range 0..65535")
+        }
+        i += 1
+    }
+    return val
+}
+
+# Percent-encode string `s` using UTF-8 `%XX` uppercase hex escapes, preserving
+# RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+proc encode_component(s) {
+    if type_of(s) != 4 {
+        _omg_vm_value_error_handle("url.encode_component: expected a string")
+    }
+    alloc raw := string_bytes(s)
+    alloc buf := to_bytes([])
+    for b in raw {
+        if _is_unreserved(b) {
+            append(buf, b)
+        } else {
+            append(buf, 37)
+            append(buf, _HEX_UPPER[(b >> 4) & 0x0F])
+            append(buf, _HEX_UPPER[b & 0x0F])
+        }
+    }
+    return bytes_to_string(buf)
+}
+
+# Decode a percent-encoded UTF-8 string `s` (`%XX` -> byte; `+` is kept literal).
+# Raises `ValueError` on truncated or malformed `%` escape sequences.
+proc decode_component(s) {
+    if type_of(s) != 4 {
+        _omg_vm_value_error_handle("url.decode_component: expected a string")
+    }
+    alloc raw := string_bytes(s)
+    return _decode_bytes(raw, 0, length(raw), false, "decode_component")
+}
+
+# Parse a query string `qs` (optional leading `?`) into a list of `[key, value]`
+# string pairs, preserving repeated keys and decoding `+` as space and `%XX`
+# UTF-8 percent-escapes. Raises `ValueError` on malformed `%` escapes.
+proc parse_query_pairs(qs) {
+    if type_of(qs) != 4 {
+        _omg_vm_value_error_handle("url.parse_query_pairs: expected a string")
+    }
+    alloc raw := string_bytes(qs)
+    alloc n := length(raw)
+    alloc pos := 0
+    if pos < n and raw[pos] == 63 {
+        pos += 1
+    }
+    alloc pairs := []
+    loop pos < n {
+        alloc amp := _find_byte(raw, 38, pos, n)
+        alloc seg_end := amp == -1 ? n : amp
+        if seg_end > pos {
+            alloc eq := _find_byte(raw, 61, pos, seg_end)
+            if eq == -1 {
+                alloc k := _decode_bytes(raw, pos, seg_end, true, "parse_query_pairs")
+                append(pairs, [k, ""])
+            } else {
+                alloc k := _decode_bytes(raw, pos, eq, true, "parse_query_pairs")
+                alloc v := _decode_bytes(raw, eq + 1, seg_end, true, "parse_query_pairs")
+                append(pairs, [k, v])
+            }
+        }
+        if amp == -1 {
+            break
+        }
+        pos := amp + 1
+    }
+    return pairs
+}
+
+# Parse a query string `qs` (optional leading `?`) into a dict mapping decoded
+# keys to decoded string values (`+` -> space, `%XX` -> UTF-8). If a key appears
+# multiple times, the last value wins (use `parse_query_pairs` to keep all).
+proc parse_query(qs) {
+    alloc pairs := parse_query_pairs(qs)
+    alloc out := {}
+    for pair in pairs {
+        out[pair[0]] := pair[1]
+    }
+    return out
+}
+
+# Build a percent-encoded query string from a dict or a list of `[key, value]`
+# pairs (e.g. `{a: 1, b: "hello world"}` -> `"a=1&b=hello%20world"`).
+proc build_query(params) {
+    alloc t := type_of(params)
+    alloc parts := []
+    if t == 6 {
+        for k, v in params {
+            alloc ek := encode_component("" + k)
+            alloc ev := encode_component("" + v)
+            append(parts, f"{ek}={ev}")
+        }
+        return list_join(parts, "&")
+    }
+    if t == 5 {
+        for pair in params {
+            if type_of(pair) != 5 or length(pair) != 2 {
+                _omg_vm_value_error_handle("url.build_query: each list entry must be a [key, value] pair")
+            }
+            alloc ek := encode_component("" + pair[0])
+            alloc ev := encode_component("" + pair[1])
+            append(parts, f"{ek}={ev}")
+        }
+        return list_join(parts, "&")
+    }
+    _omg_vm_value_error_handle("url.build_query: expected a dict or list of [key, value] pairs")
+    return ""
+}
+
+# Parse an RFC 3986 URL or relative reference into a dict with keys:
+#   `scheme`, `userinfo`, `host`, `port` (Int or `none`), `path`, `query`, `fragment`.
+# Handles IPv6 host literals (`[::1]`), ports (`0..65535`), userinfo, relative
+# paths, protocol-relative URLs (`//host/path`), and empty query/fragment parts.
+proc parse(raw_url) {
+    if type_of(raw_url) != 4 {
+        _omg_vm_value_error_handle("url.parse: expected a string")
+    }
+    alloc raw := string_bytes(raw_url)
+    alloc end := length(raw)
+
+    alloc scheme := ""
+    alloc userinfo := ""
+    alloc host := ""
+    alloc port := none
+    alloc path := ""
+    alloc query := ""
+    alloc fragment := ""
+
+    # 1. Strip #fragment first.
+    alloc hash_idx := _find_byte(raw, 35, 0, end)
+    if hash_idx != -1 {
+        fragment := bytes_to_string(raw[hash_idx + 1:end])
+        end := hash_idx
+    }
+
+    # 2. Strip ?query next.
+    alloc q_idx := _find_byte(raw, 63, 0, end)
+    if q_idx != -1 {
+        query := bytes_to_string(raw[q_idx + 1:end])
+        end := q_idx
+    }
+
+    # 3. Extract optional RFC 3986 scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
+    alloc start := 0
+    if start < end and _is_ascii_alpha(raw[start]) {
+        alloc p := start + 1
+        loop p < end and _is_scheme_char(raw[p]) {
+            p += 1
+        }
+        if p < end and raw[p] == 58 {
+            scheme := _lower_ascii_bytes(raw, start, p)
+            start := p + 1
+        }
+    }
+
+    # 4. Extract optional `//authority` and remaining `path`.
+    if start + 1 < end and raw[start] == 47 and raw[start + 1] == 47 {
+        alloc auth_start := start + 2
+        alloc slash := _find_byte(raw, 47, auth_start, end)
+        alloc auth_end := slash == -1 ? end : slash
+        if slash != -1 {
+            path := bytes_to_string(raw[slash:end])
+        }
+
+        alloc at_idx := _rfind_byte(raw, 64, auth_start, auth_end)
+        alloc hp_start := auth_start
+        if at_idx != -1 {
+            userinfo := bytes_to_string(raw[auth_start:at_idx])
+            hp_start := at_idx + 1
+        }
+
+        if hp_start < auth_end and raw[hp_start] == 91 {
+            # IPv6 literal: `[...]` with optional `:port`.
+            alloc rb := _find_byte(raw, 93, hp_start + 1, auth_end)
+            if rb == -1 {
+                _omg_vm_value_error_handle("url.parse: unterminated IPv6 host literal")
+            }
+            host := bytes_to_string(raw[hp_start:rb + 1])
+            alloc after := rb + 1
+            if after < auth_end {
+                if raw[after] != 58 {
+                    _omg_vm_value_error_handle("url.parse: unexpected characters after IPv6 host literal")
+                }
+                port := _parse_port_bytes(raw, after + 1, auth_end)
+            }
+        } else {
+            alloc col := _find_byte(raw, 58, hp_start, auth_end)
+            if col != -1 {
+                if _find_byte(raw, 58, col + 1, auth_end) != -1 {
+                    _omg_vm_value_error_handle("url.parse: invalid port or unbracketed IPv6 host")
+                }
+                host := bytes_to_string(raw[hp_start:col])
+                port := _parse_port_bytes(raw, col + 1, auth_end)
+            } else {
+                host := bytes_to_string(raw[hp_start:auth_end])
+            }
+        }
+    } else {
+        path := bytes_to_string(raw[start:end])
+    }
+
+    return {
+        scheme: scheme,
+        userinfo: userinfo,
+        host: host,
+        port: port,
+        path: path,
+        query: query,
+        fragment: fragment
+    }
+}
+
+# Reconstruct a valid RFC 3986 URL string from a parsed (or partial) URL dict
+# with optional keys `scheme`, `userinfo`, `host`, `port`, `path`, `query`, `fragment`.
+proc format(parts) {
+    if type_of(parts) != 6 {
+        _omg_vm_value_error_handle("url.format: expected a dict")
+    }
+    alloc scheme := (has_key(parts, "scheme") and parts.scheme != none) ? ("" + parts.scheme) : ""
+    alloc userinfo := (has_key(parts, "userinfo") and parts.userinfo != none) ? ("" + parts.userinfo) : ""
+    alloc host := (has_key(parts, "host") and parts.host != none) ? ("" + parts.host) : ""
+    alloc port := has_key(parts, "port") ? parts.port : none
+    alloc path := (has_key(parts, "path") and parts.path != none) ? ("" + parts.path) : ""
+    alloc query := (has_key(parts, "query") and parts.query != none) ? ("" + parts.query) : ""
+    alloc fragment := (has_key(parts, "fragment") and parts.fragment != none) ? ("" + parts.fragment) : ""
+
+    if port != none {
+        if type_of(port) != 2 or port < 0 or port > 65535 {
+            _omg_vm_value_error_handle("url.format: port must be an integer in 0..65535 or none")
+        }
+    }
+
+    alloc out := []
+    if scheme != "" {
+        append(out, scheme)
+        append(out, ":")
+    }
+
+    alloc has_auth := host != "" or userinfo != "" or port != none
+    if has_auth {
+        append(out, "//")
+        if userinfo != "" {
+            append(out, userinfo)
+            append(out, "@")
+        }
+        if host != "" {
+            alloc is_bracketed := length(host) >= 2 and host[0] == "[" and host[length(host) - 1] == "]"
+            if (":" in host) and not is_bracketed {
+                append(out, "[")
+                append(out, host)
+                append(out, "]")
+            } else {
+                append(out, host)
+            }
+        }
+        if port != none {
+            append(out, ":")
+            append(out, "" + port)
+        }
+        if path != "" and path[0] != "/" {
+            append(out, "/")
+        }
+    }
+
+    if path != "" {
+        append(out, path)
+    }
+    if query != "" {
+        if query[0] == "?" {
+            append(out, query)
+        } else {
+            append(out, "?")
+            append(out, query)
+        }
+    }
+    if fragment != "" {
+        if fragment[0] == "#" {
+            append(out, fragment)
+        } else {
+            append(out, "#")
+            append(out, fragment)
+        }
+    }
+    return list_join(out, "")
+}

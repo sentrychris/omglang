@@ -1711,6 +1711,17 @@ function omg_lookup_fn(name) {
     return fn;
 }
 
+function omg_unwrap_callable(v) {
+    let hops = 0;
+    while (v instanceof Map) {
+        if (hops >= 16) omg_panic('TypeError', '__call__ chain too deep');
+        if (!v.has('__call__')) omg_panic('TypeError', 'cannot call non-function value');
+        v = v.get('__call__');
+        hops++;
+    }
+    return v;
+}
+
 // Default-injected globals. Programs may shadow these.
 // `args` and friends are `let` so the page can override them before
 // re-eval-ing the playground bundle on each Run click. The `v_*`
