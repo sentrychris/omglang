@@ -250,6 +250,32 @@ bin/omg --build tools/doom/omgdoom.omg omgdoom
 
 Docs: `tools/doom/README.md`.
 
+## Full-stack web framework: `tools/pulse/`
+
+**Pulse** (`pulse.omg`, `context.omg`, `router.omg`, `template.omg`,
+`orm.omg`, `auth.omg`, `middleware.omg`, `demo_app.omg`, `pulse_test.omg`)
+is a complete full-stack web application framework in pure OMG built on
+`tools/lib/http.omg` and `std/`. Features fluent `Context` request/response
+handling, OOP `HttpError` hierarchy with 422 schema validation, typed
+`:id<int>`/`:val<float>`/`*rest` routing with sub-routers and Koa/Express
+onion middleware, a Jinja-style SSR `TemplateEngine` (`extends`, `block`,
+`super()`, `include`, `if`/`for`, 22+ filters, auto-HTML XSS escaping),
+an atomic disk-backed `Database` (via `file_rename`) + fluent `Query`
+builder + ActiveRecord `Model`, RFC 7519 HS256 JWT + salted SHA-256
+password hashing + HMAC-signed sessions, 8 built-in middlewares (incl.
+sliding-window `rate_limit`, `cors`, `bearer_auth`, traversal-safe
+`static_files`), auto-generated OpenAPI 3.0.3 `/openapi.json` & zero-CDN
+interactive `/docs` explorer, and a zero-socket `TestClient` with Cookie
+Jar.
+
+```sh
+bin/omg --test tools/pulse                     # runs 119 end-to-end checks
+bin/omg --build tools/pulse/demo_app.omg pulse_board
+./pulse_board 8090                             # Pulse Board UI + /docs OpenAPI Explorer
+```
+
+Docs: `tools/pulse/README.md`.
+
 ## Games and examples
 
 `examples/games/` (`snake`, `tetris`, `pong`, `rogue`) use

@@ -1,0 +1,456 @@
+;;;omg
+
+# tools/pulse/router.omg — Typed Segment Router, Sub-Routers & Onion Middleware
+#
+# Provides URL pattern compilation (`:name`, `:id<int>`, `:val<float>`,
+# `*wildcard`), Koa/Express-style onion middleware composition, composable
+# sub-routers with prefix mounting, `HEAD` -> `GET` fallback, `405 Allow`
+# negotiation, and route metadata export for OpenAPI 3.0 generation.
+
+import "std/str" as str
+import "context.omg" as cx
+
+# === Path Utilities =========================================================
+
+# Split a URL path into non-empty segments, ignoring leading, trailing, and
+# repeated `/` characters (`"/"` -> `[]`, `"/users/42/"` -> `["users", "42"]`).
+proc split_path(path) {
+    if path == none {
+        return []
+    }
+    alloc raw := "" + path
+    if raw == "" or raw == "/" {
+        return []
+    }
+    alloc out := []
+    for seg in raw |> str.split("/") {
+        if seg != "" {
+            append(out, seg)
+        }
+    }
+    return out
+}
+
+# Normalize a router prefix to either `""` (root) or `"/a/b"` (leading `/`,
+# no trailing `/`, no repeated `/`).
+proc normalize_prefix(prefix) {
+    if prefix == none {
+        return ""
+    }
+    alloc segs := prefix |> str.trim |> split_path
+    if length(segs) == 0 {
+        return ""
+    }
+    return "/" + list_join(segs, "/")
+}
+
+# Join a normalized prefix and a route pattern into a canonical path pattern
+# starting with `/` and without trailing `/` (except for `"/"` itself).
+proc join_patterns(prefix, pattern) {
+    alloc p_segs := prefix |> normalize_prefix |> split_path
+    alloc r_segs := (pattern ?? "/") |> str.trim |> split_path
+    alloc all_segs := [*p_segs, *r_segs]
+    if length(all_segs) == 0 {
+        return "/"
+    }
+    return "/" + list_join(all_segs, "/")
+}
+
+# === Pattern Compilation & Matching =========================================
+
+# Compile a route pattern string into a list of typed segment descriptors.
+#
+# Supported segment forms:
+#   `users`        -> `{kind: "static", value: "users"}`
+#   `:name`        -> `{kind: "param", name: "name", param_type: "str"}`
+#   `:name<str>`   -> `{kind: "param", name: "name", param_type: "str"}`
+#   `:id<int>`     -> `{kind: "param", name: "id", param_type: "int"}`
+#   `:val<float>`  -> `{kind: "param", name: "val", param_type: "float"}`
+#   `*filepath`    -> `{kind: "wildcard", name: "filepath"}` (must be last)
+proc compile_pattern(pattern) {
+    alloc segs := split_path(pattern)
+    alloc n := length(segs)
+    alloc compiled := []
+
+    for i in 0..n {
+        alloc seg := segs[i]
+        if str.starts_with(seg, "*") {
+            if i != n - 1 {
+                panic(f"pulse.router: wildcard segment '{seg}' must be last in pattern '{pattern}'")
+            }
+            alloc wname := length(seg) > 1 ? seg[1:] : "rest"
+            append(compiled, {kind: "wildcard", name: wname})
+        } elif str.starts_with(seg, ":") {
+            alloc body := seg[1:]
+            alloc lt := str_find(body, "<")
+            alloc pname := body
+            alloc ptype := "str"
+            if lt >= 0 {
+                if not str.ends_with(body, ">") {
+                    panic(f"pulse.router: malformed typed param '{seg}' in pattern '{pattern}'")
+                }
+                pname := body[:lt]
+                ptype := body[lt + 1:length(body) - 1]
+            }
+            if pname == "" {
+                panic(f"pulse.router: empty parameter name in pattern '{pattern}'")
+            }
+            match ptype {
+                case "str", "int", "float" {
+                    append(compiled, {kind: "param", name: pname, param_type: ptype})
+                }
+                else {
+                    panic(f"pulse.router: unsupported param type '{ptype}' in pattern '{pattern}'")
+                }
+            }
+        } else {
+            append(compiled, {kind: "static", value: seg})
+        }
+    }
+
+    return compiled
+}
+
+# Coerce a single path segment string into the requested parameter type,
+# returning `none` if conversion fails or produces a non-finite float.
+proc _coerce_param(raw, param_type) {
+    match param_type {
+        case "str" { return raw }
+        case "int" {
+            try {
+                return int(raw)
+            } except {
+                return none
+            }
+        }
+        case "float" {
+            try {
+                alloc fv := float(raw)
+                if fv != fv or (fv - fv) != 0.0 {
+                    return none
+                }
+                return fv
+            } except {
+                return none
+            }
+        }
+        else { return none }
+    }
+}
+
+# Match compiled pattern segments against split request path segments.
+# Returns a dict of coerced parameter values on match, or `none` on mismatch.
+proc match_segments(compiled, path_segs) {
+    alloc n_pat := length(compiled)
+    alloc n_segs := length(path_segs)
+    alloc params := {}
+
+    for i in 0..n_pat {
+        alloc part := compiled[i]
+        match part.kind {
+            case "wildcard" {
+                params[part.name] := i < n_segs ? list_join(path_segs[i:], "/") : ""
+                return params
+            }
+            case "static" {
+                if i >= n_segs or path_segs[i] != part.value {
+                    return none
+                }
+            }
+            case "param" {
+                if i >= n_segs or path_segs[i] == "" {
+                    return none
+                }
+                alloc coerced := _coerce_param(path_segs[i], part.param_type)
+                if coerced == none {
+                    return none
+                }
+                params[part.name] := coerced
+            }
+        }
+    }
+
+    if n_segs != n_pat {
+        return none
+    }
+    return params
+}
+
+# === Onion Middleware Composer ==============================================
+
+# Compose an ordered list of onion middlewares around a terminal route handler.
+#
+# Each middleware has the signature `proc(ctx, next)` where calling `next()`
+# invokes the remainder of the pipeline and returns its result. Returning
+# without calling `next()` cleanly short-circuits downstream middleware and
+# the handler. Invoking `next()` more than once in the same middleware raises
+# a `RuntimeError`.
+proc compose(middlewares, handler) {
+    alloc chain := middlewares == none ? [] : middlewares[:]
+    alloc count := length(chain)
+
+    return proc(ctx) {
+        proc dispatch(idx) {
+            if idx >= count {
+                if handler == none {
+                    return ctx
+                }
+                return handler(ctx)
+            }
+            alloc mw := chain[idx]
+            alloc called := false
+            alloc next := proc() {
+                if called {
+                    panic("pulse.router: next() called multiple times in the same middleware")
+                }
+                called := true
+                return dispatch(idx + 1)
+            }
+            return mw(ctx, next)
+        }
+        return dispatch(0)
+    }
+}
+
+# === Router =================================================================
+
+# Composable HTTP router supporting typed URL parameters, wildcard routes,
+# router-level onion middleware, nested sub-router mounting, `HEAD` fallback,
+# `405 Method Not Allowed` negotiation, and OpenAPI metadata collection.
+class Router {
+    alloc prefix := ""
+    alloc middlewares := []
+    alloc routes := []
+
+    proc init(prefix) {
+        self.prefix := normalize_prefix(prefix)
+    }
+
+    # Register a router-level onion middleware (`proc(ctx, next)`).
+    # All router-level middlewares execute in registration order at dispatch time.
+    proc use(mw) {
+        append(self.middlewares, mw)
+        return self
+    }
+
+    # Register a route with explicit HTTP `method`, `pattern`, `handler`, and
+    # optional OpenAPI `meta` dict.
+    proc add(method, pattern, handler, meta) {
+        alloc norm_method := ("" + method) |> str.trim |> str.to_upper
+        alloc norm_pat := join_patterns("", pattern)
+        alloc full_pattern := join_patterns(self.prefix, norm_pat)
+        alloc compiled := full_pattern |> compile_pattern
+        alloc meta_copy := (meta != none and type_of(meta) == 6) ? {**meta} : {}
+
+        append(self.routes, {
+            method: norm_method,
+            pattern: norm_pat,
+            full_pattern: full_pattern,
+            compiled: compiled,
+            handler: handler,
+            middlewares: self.middlewares[:],
+            extra_middlewares: [],
+            meta: meta_copy,
+        })
+        return self
+    }
+
+    # --- Standard HTTP verb convenience methods -----------------------------
+
+    proc get(pattern, handler) {
+        return self.add("GET", pattern, handler, {})
+    }
+
+    proc post(pattern, handler) {
+        return self.add("POST", pattern, handler, {})
+    }
+
+    proc put(pattern, handler) {
+        return self.add("PUT", pattern, handler, {})
+    }
+
+    proc patch(pattern, handler) {
+        return self.add("PATCH", pattern, handler, {})
+    }
+
+    proc delete(pattern, handler) {
+        return self.add("DELETE", pattern, handler, {})
+    }
+
+    proc options(pattern, handler) {
+        return self.add("OPTIONS", pattern, handler, {})
+    }
+
+    proc head(pattern, handler) {
+        return self.add("HEAD", pattern, handler, {})
+    }
+
+    proc all(pattern, handler) {
+        return self.add("*", pattern, handler, {})
+    }
+
+    # --- Documented verb methods (OpenAPI metadata) -------------------------
+
+    proc get_doc(pattern, meta, handler) {
+        return self.add("GET", pattern, handler, meta)
+    }
+
+    proc post_doc(pattern, meta, handler) {
+        return self.add("POST", pattern, handler, meta)
+    }
+
+    proc put_doc(pattern, meta, handler) {
+        return self.add("PUT", pattern, handler, meta)
+    }
+
+    proc patch_doc(pattern, meta, handler) {
+        return self.add("PATCH", pattern, handler, meta)
+    }
+
+    proc delete_doc(pattern, meta, handler) {
+        return self.add("DELETE", pattern, handler, meta)
+    }
+
+    # Mount every route of `sub_router` under `self.prefix`, composing
+    # `self.middlewares` ahead of `sub_router.middlewares` (and any deeper
+    # nested sub-router middlewares).
+    proc mount(sub_router) {
+        if sub_router is not Router {
+            panic("pulse.Router.mount: expected a Router instance")
+        }
+        for sr in sub_router.routes {
+            alloc full_pattern := join_patterns(self.prefix, sr.full_pattern)
+            alloc compiled := full_pattern |> compile_pattern
+            alloc child_mws := [*sub_router.middlewares, *sr.extra_middlewares]
+            append(self.routes, {
+                method: sr.method,
+                pattern: sr.full_pattern,
+                full_pattern: full_pattern,
+                compiled: compiled,
+                handler: sr.handler,
+                middlewares: [*self.middlewares, *child_mws],
+                extra_middlewares: child_mws,
+                meta: {**sr.meta},
+            })
+        }
+        return self
+    }
+
+    # Build the finalized route record with all current router-level
+    # middlewares prepended ahead of any mounted sub-router middlewares.
+    proc _finalize_route(route) {
+        return {
+            method: route.method,
+            pattern: route.pattern,
+            full_pattern: route.full_pattern,
+            compiled: route.compiled,
+            handler: route.handler,
+            middlewares: [*self.middlewares, *route.extra_middlewares],
+            meta: route.meta,
+        }
+    }
+
+    # Resolve an HTTP `method` and `path` against registered routes.
+    #
+    # Returns one of:
+    #   `{kind: "match", route: r, params: params, head_fallback: bool}`
+    #   `{kind: "method_not_allowed", allow: ["GET", "POST", ...]}`
+    #   `{kind: "not_found"}`
+    proc resolve(method, path) {
+        alloc req_method := ("" + method) |> str.trim |> str.to_upper
+        alloc clean_path := path == none ? "/" : "" + path
+        alloc qpos := str_find(clean_path, "?")
+        if qpos >= 0 {
+            clean_path := clean_path[:qpos]
+        }
+        alloc path_segs := split_path(clean_path)
+
+        alloc head_route := none
+        alloc head_params := none
+        alloc allowed := []
+
+        for r in self.routes {
+            alloc params := match_segments(r.compiled, path_segs)
+            if params == none {
+                continue
+            }
+            if r.method == req_method or r.method == "*" {
+                return {
+                    kind: "match",
+                    route: self._finalize_route(r),
+                    params: params,
+                    head_fallback: false,
+                }
+            }
+            if req_method == "HEAD" and r.method == "GET" and head_route == none {
+                head_route := r
+                head_params := params
+            }
+            if not (r.method in allowed) {
+                append(allowed, r.method)
+            }
+        }
+
+        if head_route != none {
+            return {
+                kind: "match",
+                route: self._finalize_route(head_route),
+                params: head_params,
+                head_fallback: true,
+            }
+        }
+
+        if length(allowed) > 0 {
+            if ("GET" in allowed) and not ("HEAD" in allowed) {
+                append(allowed, "HEAD")
+            }
+            return {
+                kind: "method_not_allowed",
+                allow: allowed,
+            }
+        }
+
+        return {kind: "not_found"}
+    }
+
+    # Resolve and dispatch a `Context` directly through the matched route's
+    # composed middleware pipeline. Aborts with 404 or 405 (setting `Allow`)
+    # via `context.abort` when no route matches.
+    proc dispatch(ctx) {
+        alloc res := self.resolve(ctx.method, ctx.path)
+        match res.kind {
+            case "match" {
+                ctx.params := res.params
+                alloc route := res.route
+                alloc pipeline := compose(route.middlewares, route.handler)
+                try {
+                    return pipeline(ctx)
+                } finally {
+                    if res.head_fallback {
+                        ctx.res_body := ""
+                    }
+                }
+            }
+            case "method_not_allowed" {
+                ctx.status(405)
+                ctx.set_header("Allow", list_join(res.allow, ", "))
+                cx.abort(
+                    405,
+                    "method_not_allowed",
+                    f"Method {ctx.method} not allowed for {ctx.path}",
+                    {allow: res.allow},
+                )
+            }
+            else {
+                ctx.status(404)
+                cx.abort(404, "not_found", f"No route matches {ctx.method} {ctx.path}", none)
+            }
+        }
+        return ctx
+    }
+
+    # Export route descriptors (`{method, path, meta}`) for OpenAPI 3.0 generation.
+    proc routes_info() {
+        return [{method: r.method, path: r.full_pattern, meta: {**r.meta}} for r in self.routes]
+    }
+}

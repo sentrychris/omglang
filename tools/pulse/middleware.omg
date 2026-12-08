@@ -1,0 +1,604 @@
+;;;omg
+
+# tools/pulse/middleware.omg — Production middleware pack for Pulse.
+#
+# Decoupled from `context.omg`: operates against Pulse's duck-typed Context
+# contract (`method`, `path`, `peer`, `res_status`, `header`, `cookie`,
+# `state`, `session`, `status`, `set_header`, `set_cookie`, `clear_cookie`,
+# `no_content`, `bytes`) and aborts via `__PULSE_HTTP__` structured panics.
+#
+# Middlewares provided:
+#   - logger(opts)
+#   - request_id()
+#   - cors(opts)
+#   - security_headers()
+#   - rate_limit(opts)
+#   - session(secret, opts)
+#   - bearer_auth(secret, opts)
+#   - static_files(prefix, root_dir, opts)
+
+import "auth.omg" as auth
+import "std/bytes" as b
+import "std/str" as str
+import "std/json" as json
+import "std/path" as pth
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+# Read an option from `opts` (which may be `none` or a dict), falling back
+# to `fallback` whenever the key is absent or its value is `none`.
+proc _opt(opts, key, fallback) {
+    if opts == none or type_of(opts) != 6 {
+        return fallback
+    }
+    if has_key(opts, key) {
+        return opts[key] ?? fallback
+    }
+    return fallback
+}
+
+# Abort the current request with a structured `__PULSE_HTTP__` error payload.
+# Updates `ctx.status(status)` first when available so outer `finally` hooks
+# (such as `logger`) observe the accurate HTTP status code.
+proc _abort(ctx, status, code, message) {
+    if type_of(ctx) == 6 and has_key(ctx, "status") {
+        ctx.status(status)
+    }
+    panic("__PULSE_HTTP__:" + json.stringify({
+        status: status,
+        code: code,
+        message: message,
+        details: none,
+    }))
+}
+
+# Look up a request header, trying lowercase first and falling back to its
+# canonical-case spelling if the Context mock is case-sensitive.
+proc _header_ci(ctx, lower_name, canonical_name, fallback) {
+    alloc val := ctx.header(lower_name, "") ?? ""
+    if val != "" {
+        return val
+    }
+    if canonical_name != lower_name {
+        val := ctx.header(canonical_name, "") ?? ""
+        if val != "" {
+            return val
+        }
+    }
+    return fallback
+}
+
+# Extract client IP address from `ctx.peer` (stripping `:port` on IPv4/host
+# and bracketed `[ipv6]:port`), defaulting to `"local"`.
+proc _client_ip(peer) {
+    if peer == none or type_of(peer) != 4 {
+        return "local"
+    }
+    alloc s := str.trim(peer)
+    if s == "" {
+        return "local"
+    }
+    if str.starts_with(s, "[") {
+        alloc close := str.index_of(s, "]")
+        if close > 1 {
+            return s[1:close]
+        }
+    }
+    alloc first_colon := str.index_of(s, ":")
+    alloc last_colon := str.last_index_of(s, ":")
+    if first_colon > 0 and first_colon == last_colon {
+        return s[:first_colon]
+    }
+    return s
+}
+
+# Normalize a header list or string option into a comma-separated string.
+proc _csv_opt(val) {
+    if type_of(val) == 5 {
+        return str.join(val, ", ")
+    }
+    return "" + val
+}
+
+# Sliding-window per-key rate limiter state.
+class _RateLimiter {
+    alloc buckets := {}
+    alloc sweep_tick := 0
+
+    proc init(max_req, window_ms) {
+        self.max_req := max_req
+        self.window_ms := window_ms
+    }
+
+    proc sweep(now) {
+        alloc cutoff := now - self.window_ms
+        for k in dict_keys(self.buckets) {
+            alloc stamps := self.buckets[k]
+            alloc kept := [t for t in stamps if t > cutoff]
+            if length(kept) == 0 {
+                dict_delete(self.buckets, k)
+            } else {
+                self.buckets[k] := kept
+            }
+        }
+    }
+
+    proc check(key, now) {
+        self.sweep_tick += 1
+        if self.sweep_tick >= 256 and length(self.buckets) > 1024 {
+            self.sweep_tick := 0
+            self.sweep(now)
+        }
+        alloc cutoff := now - self.window_ms
+        alloc prev := has_key(self.buckets, key) ? self.buckets[key] : []
+        alloc kept := [t for t in prev if t > cutoff]
+        alloc used := length(kept)
+        if used >= self.max_req {
+            self.buckets[key] := kept
+            alloc retry_sec := 1
+            if used > 0 {
+                alloc wait_ms := (kept[0] + self.window_ms) - now
+                if wait_ms > 0 {
+                    retry_sec := (wait_ms + 999) // 1000
+                    if retry_sec < 1 {
+                        retry_sec := 1
+                    }
+                }
+            } elif self.window_ms > 0 {
+                retry_sec := (self.window_ms + 999) // 1000
+                if retry_sec < 1 {
+                    retry_sec := 1
+                }
+            }
+            return {allowed: false, remaining: 0, retry_after: retry_sec}
+        }
+        append(kept, now)
+        self.buckets[key] := kept
+        alloc remaining := self.max_req - length(kept)
+        return {allowed: true, remaining: remaining, retry_after: 0}
+    }
+}
+
+# Return `true` if relative request path `rel` contains any traversal pattern,
+# backslash, NUL byte, Windows drive/stream colon, or percent-encoded equivalent.
+proc _has_traversal(rel) {
+    if str.contains(rel, "\0") or str.contains(rel, "\\") or str.contains(rel, ":") {
+        return true
+    }
+    alloc low := str.to_lower(rel)
+    if str.contains(low, "%00") or str.contains(low, "%5c") or str.contains(low, "%2f") or str.contains(low, "%2e") {
+        return true
+    }
+    for seg in str.split(rel, "/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+# Return `true` iff normalized path `full` stays strictly inside `norm_root`.
+proc _is_within_root(norm_root, full) {
+    if norm_root == "." {
+        if pth.is_abs(full) or full == ".." or str.starts_with(full, "../") {
+            return false
+        }
+        return true
+    }
+    if str.ends_with(norm_root, "/") {
+        return str.starts_with(full, norm_root)
+    }
+    return full == norm_root or str.starts_with(full, norm_root + "/")
+}
+
+# Map a file path's extension to its MIME Content-Type header value.
+proc _mime_type(filepath) {
+    alloc ext := str.to_lower(pth.ext(filepath))
+    match ext {
+        case ".html", ".htm" { return "text/html; charset=utf-8" }
+        case ".css" { return "text/css; charset=utf-8" }
+        case ".js", ".mjs" { return "application/javascript; charset=utf-8" }
+        case ".json" { return "application/json; charset=utf-8" }
+        case ".svg" { return "image/svg+xml" }
+        case ".png" { return "image/png" }
+        case ".jpg", ".jpeg" { return "image/jpeg" }
+        case ".gif" { return "image/gif" }
+        case ".webp" { return "image/webp" }
+        case ".ico" { return "image/x-icon" }
+        case ".txt", ".md", ".log" { return "text/plain; charset=utf-8" }
+        case ".xml" { return "application/xml; charset=utf-8" }
+        case ".csv" { return "text/csv; charset=utf-8" }
+        case ".wasm" { return "application/wasm" }
+        case ".pdf" { return "application/pdf" }
+        case ".woff" { return "font/woff" }
+        case ".woff2" { return "font/woff2" }
+        case ".ttf" { return "font/ttf" }
+        case ".mp4" { return "video/mp4" }
+        case ".mp3" { return "audio/mpeg" }
+        else { return "application/octet-stream" }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 1. Request Logger
+# ---------------------------------------------------------------------------
+
+# Log each request's method, path, response status, and duration in ms:
+# `"[GET] /users -> 200 (3 ms)"`.
+# Options:
+#   - `sink`: optional `proc(line)` receiver (replaces `emit`)
+#   - `quiet`: when `true` and no `sink` is given, suppresses output
+proc logger(opts) {
+    alloc sink := _opt(opts, "sink", none)
+    alloc quiet := _opt(opts, "quiet", false)
+    return proc(ctx, next) {
+        alloc t0 := time_ms()
+        alloc res := none
+        try {
+            res := next()
+        } finally {
+            alloc dt := time_ms() - t0
+            alloc st := has_key(ctx, "res_status") ? ctx.res_status : 200
+            alloc line := f"[{ctx.method}] {ctx.path} -> {st} ({dt} ms)"
+            if sink != none {
+                sink(line)
+            } elif not quiet {
+                emit line
+            }
+        }
+        return res
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 2. Request ID
+# ---------------------------------------------------------------------------
+
+# Propagate a clean incoming `X-Request-Id` header or generate a fresh 16-char
+# cryptographically random hex ID. Stores it in `ctx.state["request_id"]` and
+# echoes it on the `X-Request-Id` response header.
+proc request_id() {
+    return proc(ctx, next) {
+        alloc incoming := str.trim(_header_ci(ctx, "x-request-id", "X-Request-Id", ""))
+        alloc valid := incoming != "" and length(incoming) <= 128 and not str.contains(incoming, "\r") and not str.contains(incoming, "\n")
+        alloc rid := valid ? incoming : (random_bytes(8) |> b.to_hex)
+        ctx.state["request_id"] := rid
+        ctx.set_header("X-Request-Id", rid)
+        return next()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 3. CORS
+# ---------------------------------------------------------------------------
+
+# Cross-Origin Resource Sharing middleware.
+# Options:
+#   - `origin`: `"*"` (default), an origin string, or a list of allowed origins
+#   - `methods`: default `"GET, POST, PUT, PATCH, DELETE, OPTIONS"`
+#   - `headers`: default `"Content-Type, Authorization, X-Request-Id"`
+#   - `credentials`: default `false`
+#   - `max_age`: default `86400`
+#   - `expose_headers`: optional comma-separated string or list
+# Responds immediately with `204 No Content` on `OPTIONS` preflight requests.
+proc cors(opts) {
+    alloc origin := _opt(opts, "origin", "*")
+    alloc methods := _opt(opts, "methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS") |> _csv_opt
+    alloc headers := _opt(opts, "headers", "Content-Type, Authorization, X-Request-Id") |> _csv_opt
+    alloc credentials := _opt(opts, "credentials", false)
+    alloc max_age := _opt(opts, "max_age", 86400)
+    alloc expose_headers := _opt(opts, "expose_headers", "")
+    if expose_headers != "" {
+        expose_headers := _csv_opt(expose_headers)
+    }
+
+    return proc(ctx, next) {
+        alloc req_origin := _header_ci(ctx, "origin", "Origin", "")
+        alloc allow_origin := ""
+        alloc vary_origin := false
+
+        if type_of(origin) == 5 {
+            if req_origin != "" and req_origin in origin {
+                allow_origin := req_origin
+            }
+            vary_origin := true
+        } elif origin == "*" {
+            if credentials and req_origin != "" {
+                allow_origin := req_origin
+                vary_origin := true
+            } else {
+                allow_origin := "*"
+            }
+        } else {
+            allow_origin := "" + origin
+            vary_origin := true
+        }
+
+        if allow_origin != "" {
+            ctx.set_header("Access-Control-Allow-Origin", allow_origin)
+        }
+        if vary_origin {
+            ctx.set_header("Vary", "Origin")
+        }
+        ctx.set_header("Access-Control-Allow-Methods", methods)
+        ctx.set_header("Access-Control-Allow-Headers", headers)
+        if credentials {
+            ctx.set_header("Access-Control-Allow-Credentials", "true")
+        }
+        if max_age > 0 {
+            ctx.set_header("Access-Control-Max-Age", f"{max_age}")
+        }
+        if expose_headers != "" {
+            ctx.set_header("Access-Control-Expose-Headers", expose_headers)
+        }
+        if str.to_upper(ctx.method) == "OPTIONS" {
+            return ctx.no_content()
+        }
+        return next()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 4. Security Headers
+# ---------------------------------------------------------------------------
+
+# Attach standard defensive HTTP response headers.
+proc security_headers() {
+    return proc(ctx, next) {
+        ctx.set_header("X-Content-Type-Options", "nosniff")
+        ctx.set_header("X-Frame-Options", "DENY")
+        ctx.set_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        ctx.set_header("X-Powered-By", "Pulse/OMG")
+        return next()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 5. Sliding-Window Rate Limiter
+# ---------------------------------------------------------------------------
+
+# Sliding-window per-client IP rate limiter.
+# Options:
+#   - `max`: maximum requests allowed per window (default `60`)
+#   - `window_ms`: sliding window size in milliseconds (default `60_000`)
+#   - `key_fn`: optional `proc(ctx)` returning custom bucket key
+# Sets `X-RateLimit-Limit` and `X-RateLimit-Remaining` on every request, and
+# sets `Retry-After` + aborts `429` (`too_many_requests`) once exhausted.
+proc rate_limit(opts) {
+    alloc max_req := _opt(opts, "max", 60)
+    alloc window_ms := _opt(opts, "window_ms", 60_000)
+    alloc key_fn := _opt(opts, "key_fn", none)
+    alloc limiter := _RateLimiter(max_req, window_ms)
+
+    return proc(ctx, next) {
+        alloc key := key_fn != none ? ("" + key_fn(ctx)) : _client_ip(ctx.peer)
+        alloc verdict := limiter.check(key, time_ms())
+        ctx.set_header("X-RateLimit-Limit", f"{max_req}")
+        ctx.set_header("X-RateLimit-Remaining", f"{verdict.remaining}")
+        if not verdict.allowed {
+            ctx.set_header("Retry-After", f"{verdict.retry_after}")
+            _abort(ctx, 429, "too_many_requests", "Too many requests")
+        }
+        return next()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 6. Signed Cookie Session
+# ---------------------------------------------------------------------------
+
+# Tamper-proof HMAC-signed cookie session middleware.
+# Loads and verifies `ctx.cookie(cookie_name)` into `ctx.session` before
+# `next()`, then compares serialized session snapshots afterward to emit an
+# updated `Set-Cookie` (or `clear_cookie` when emptied) only on mutation.
+# Options:
+#   - `cookie_name` / `name`: default `"pulse_sid"`
+#   - `http_only`: default `true`
+#   - `same_site`: default `"Lax"`
+#   - `path`: default `"/"`
+#   - `secure`: default `false`
+#   - `max_age`: optional integer seconds
+proc session(secret, opts) {
+    alloc cookie_name := _opt(opts, "cookie_name", _opt(opts, "name", "pulse_sid"))
+    alloc http_only := _opt(opts, "http_only", true)
+    alloc same_site := _opt(opts, "same_site", "Lax")
+    alloc path := _opt(opts, "path", "/")
+    alloc secure := _opt(opts, "secure", false)
+    alloc max_age := _opt(opts, "max_age", none)
+
+    return proc(ctx, next) {
+        alloc raw := ctx.cookie(cookie_name)
+        alloc loaded := {}
+        if raw != none and type_of(raw) == 4 and raw != "" {
+            alloc verified := auth.verify_value(raw, secret)
+            if verified != none and type_of(verified) == 6 {
+                loaded := {**verified}
+            }
+        }
+        ctx.session := loaded
+        alloc before_json := json.stringify(ctx.session)
+
+        alloc res := next()
+
+        alloc cur := ctx.session
+        if cur == none or type_of(cur) != 6 {
+            cur := {}
+            ctx.session := cur
+        }
+        alloc after_json := json.stringify(cur)
+        if after_json != before_json {
+            if length(cur) == 0 {
+                ctx.clear_cookie(cookie_name)
+            } else {
+                alloc signed := auth.sign_value(cur, secret)
+                alloc cookie_opts := {
+                    http_only: http_only,
+                    same_site: same_site,
+                    path: path,
+                }
+                if secure {
+                    cookie_opts["secure"] := true
+                }
+                if max_age != none {
+                    cookie_opts["max_age"] := max_age
+                }
+                ctx.set_cookie(cookie_name, signed, cookie_opts)
+            }
+        }
+        return res
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 7. JWT Bearer Authentication
+# ---------------------------------------------------------------------------
+
+# Verify an HS256 JWT supplied in `Authorization: Bearer <token>`.
+# On success, populates `ctx.state["user"]` (or `opts.state_key`) with the
+# verified claims dict and invokes `next()`.
+# On missing/invalid/expired token: if `opts.optional` is `true`, sets
+# `ctx.state["user"] := none` and invokes `next()`; otherwise aborts `401`.
+proc bearer_auth(secret, opts) {
+    alloc optional := _opt(opts, "optional", false)
+    alloc state_key := _opt(opts, "state_key", "user")
+
+    return proc(ctx, next) {
+        alloc hdr := str.trim(_header_ci(ctx, "authorization", "Authorization", ""))
+        alloc tok := ""
+        if length(hdr) > 7 and str.to_lower(hdr[:7]) == "bearer " {
+            tok := str.trim(hdr[7:])
+        }
+        alloc claims := tok != "" ? auth.jwt_verify(tok, secret) : none
+        if claims != none {
+            ctx.state[state_key] := claims
+            return next()
+        }
+        if optional {
+            ctx.state[state_key] := none
+            return next()
+        }
+        ctx.set_header("WWW-Authenticate", "Bearer")
+        alloc msg := tok == "" ? "Missing bearer token" : "Invalid or expired bearer token"
+        _abort(ctx, 401, "unauthorized", msg)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 8. Static File Server
+# ---------------------------------------------------------------------------
+
+# Serve static assets from `root_dir` under URL prefix `prefix` (e.g. `"/static"`).
+# Strictly blocks path traversal (`..`, `\`, `\0`, `:`, percent-encoded variants)
+# with `403` (`forbidden`) and verifies post-normalization root containment.
+# Calls `next()` for non-matching paths, non-GET/HEAD methods, or missing files.
+# Options:
+#   - `cache_control`: explicit `Cache-Control` header string
+#   - `max_age`: integer seconds used when `cache_control` is omitted (default `3600`)
+#   - `index`: directory index filename (default `"index.html"`, `""` to disable)
+proc static_files(prefix, root_dir, opts) {
+    alloc clean_prefix := prefix ?? "/"
+    if clean_prefix == "" {
+        clean_prefix := "/"
+    }
+    if not str.starts_with(clean_prefix, "/") {
+        clean_prefix := "/" + clean_prefix
+    }
+    loop length(clean_prefix) > 1 and str.ends_with(clean_prefix, "/") {
+        clean_prefix := clean_prefix[:length(clean_prefix) - 1]
+    }
+    alloc norm_root := pth.normalize(root_dir)
+    alloc index_file := _opt(opts, "index", "index.html")
+    alloc cache_hdr := _opt(opts, "cache_control", none)
+    if cache_hdr == none {
+        alloc max_age := _opt(opts, "max_age", 3600)
+        cache_hdr := max_age > 0 ? f"public, max-age={max_age}" : "no-cache"
+    }
+
+    return proc(ctx, next) {
+        alloc method := str.to_upper(ctx.method)
+        if method != "GET" and method != "HEAD" {
+            return next()
+        }
+
+        alloc req_path := ctx.path ?? ""
+        alloc rel := ""
+        if clean_prefix == "/" {
+            if not str.starts_with(req_path, "/") {
+                return next()
+            }
+            rel := req_path[1:]
+        } else {
+            alloc plen := length(clean_prefix)
+            if req_path == clean_prefix {
+                rel := ""
+            } elif str.starts_with(req_path, clean_prefix + "/") {
+                rel := req_path[plen + 1:]
+            } else {
+                return next()
+            }
+        }
+
+        if _has_traversal(rel) {
+            _abort(ctx, 403, "forbidden", "Path traversal denied")
+        }
+
+        loop str.starts_with(rel, "/") {
+            rel := rel[1:]
+        }
+        if rel == "" {
+            if index_file != "" and index_file != none {
+                rel := index_file
+            } else {
+                return next()
+            }
+        }
+
+        alloc full := pth.join(norm_root, rel)
+        if not _is_within_root(norm_root, full) {
+            _abort(ctx, 403, "forbidden", "Path traversal denied")
+        }
+
+        if is_dir(full) {
+            if index_file != "" and index_file != none {
+                alloc idx_full := pth.join(full, index_file)
+                if not _is_within_root(norm_root, idx_full) {
+                    _abort(ctx, 403, "forbidden", "Path traversal denied")
+                }
+                if file_exists(idx_full) and not is_dir(idx_full) {
+                    full := idx_full
+                } else {
+                    return next()
+                }
+            } else {
+                return next()
+            }
+        }
+
+        if not file_exists(full) or is_dir(full) {
+            return next()
+        }
+
+        alloc fh := none
+        alloc data := none
+        try {
+            fh := file_open(full, "rb")
+            data := file_read(fh)
+        } finally {
+            if fh != none {
+                file_close(fh)
+            }
+        }
+
+        alloc mime := _mime_type(full)
+        if cache_hdr != "" {
+            ctx.set_header("Cache-Control", cache_hdr)
+        }
+        if method == "HEAD" {
+            ctx.set_header("Content-Length", f"{length(data)}")
+            return ctx.bytes(to_bytes([]), mime)
+        }
+        return ctx.bytes(data, mime)
+    }
+}

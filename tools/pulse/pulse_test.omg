@@ -1,0 +1,434 @@
+;;;omg
+
+# tools/pulse/pulse_test.omg — End-to-End Test Suite for the Pulse Framework
+#
+# Run with:
+#   bin/omg --test tools/pulse
+#   bin/omg tools/pulse/pulse_test.omg
+
+import "std/test" as t
+import "std/json" as json
+import "std/str" as str
+import "pulse.omg" as pulse
+import "demo_app.omg" as demo
+
+alloc suite := t.suite("pulse")
+
+# Helper: execute one raw HTTP/1.1 request against a running non-blocking
+# `tools/lib/http.omg` server on `127.0.0.1:port` while driving `srv.poll`.
+proc _live_http_roundtrip(srv, port, raw_request) {
+    alloc sock := tcp_connect("127.0.0.1", port)
+    tcp_nonblocking(sock, true)
+
+    alloc req_bytes := string_bytes(raw_request)
+    alloc sent := 0
+    alloc total_send := length(req_bytes)
+    alloc resp_bytes := to_bytes([])
+    alloc deadline := time_ms() + 5_000
+
+    try {
+        loop time_ms() < deadline {
+            srv.poll(5)
+            if sent < total_send {
+                alloc wrote := tcp_write(sock, req_bytes, sent)
+                if wrote > 0 {
+                    sent += wrote
+                }
+            }
+            alloc chunk := tcp_read(sock, 16_384)
+            if chunk != false {
+                if length(chunk) == 0 {
+                    break
+                }
+                resp_bytes += chunk
+            }
+            srv.poll(5)
+        }
+    } finally {
+        try {
+            tcp_close(sock)
+        } except {
+        }
+    }
+
+    return bytes_to_string(resp_bytes)
+}
+
+# === 1. TestClient CRUD, Typed Params, Validation, 405 & HEAD ===============
+
+proc test_demo_crud() {
+    alloc app := demo.create_demo_app({secret: "test-secret-crud", quiet: true})
+    alloc client := app.test_client()
+
+    # SSR Home page renders cleanly with seeded tasks.
+    alloc home := client.get("/", none)
+    suite.eq(home.status, 200, "GET / returns 200")
+    suite.check(str.contains(home.header("content-type") ?? "", "text/html"), "GET / returns text/html")
+    suite.check(str.contains(home.text, "Pulse Board"), "GET / contains app title")
+    suite.check(str.contains(home.text, "Optimize x86-64 register allocation"), "GET / renders seeded task")
+
+    # List seeded tasks.
+    alloc list_res := client.get("/api/v1/tasks", none)
+    suite.eq(list_res.status, 200, "GET /api/v1/tasks returns 200")
+    alloc list_body := list_res.json()
+    suite.eq(list_body["total"], 4, "seeded task count is 4")
+    suite.eq(length(list_body["items"]), 4, "items list has 4 tasks")
+
+    # Query filtering (?status=, ?priority=, ?q=).
+    alloc open_res := client.get("/api/v1/tasks?status=open", none)
+    suite.eq(open_res.status, 200, "GET /api/v1/tasks?status=open returns 200")
+    suite.eq(open_res.json()["total"], 2, "two seeded tasks have status=open")
+
+    alloc q_res := client.get("/api/v1/tasks", {query: {q: "register"}})
+    suite.eq(q_res.status, 200, "GET /api/v1/tasks with query option returns 200")
+    suite.eq(q_res.json()["total"], 1, "search query matches 1 task")
+
+    # Create valid task -> 201 Created.
+    alloc created_res := client.post("/api/v1/tasks", {
+        json: {
+            title: "Build native ELF relocations",
+            description: "Verify R_X86_64_PC32 bounds across large modules",
+            priority: "high",
+            tag: "linker",
+        },
+    })
+    suite.eq(created_res.status, 201, "POST /api/v1/tasks returns 201")
+    alloc created := created_res.json()
+    suite.eq(created["id"], 5, "auto-increment assigned id 5")
+    suite.eq(created["status"], "open", "default status applied")
+    suite.eq(created["priority"], "high", "priority preserved")
+    suite.check(created["created_at"] > 0, "created_at timestamp populated")
+
+    # Schema validation errors -> 422.
+    alloc bad_empty := client.post("/api/v1/tasks", {json: {title: ""}})
+    suite.eq(bad_empty.status, 422, "POST /api/v1/tasks rejects empty title with 422")
+    suite.eq(bad_empty.json()["error"], "validation_error", "422 error code is validation_error")
+    suite.check(has_key(bad_empty.json()["details"], "title"), "422 details pinpoint title field")
+
+    alloc bad_pri := client.post("/api/v1/tasks", {json: {title: "Valid title", priority: "urgent"}})
+    suite.eq(bad_pri.status, 422, "POST /api/v1/tasks rejects invalid priority enum with 422")
+
+    # Fetch by typed :id<int>.
+    alloc get_one := client.get("/api/v1/tasks/5", none)
+    suite.eq(get_one.status, 200, "GET /api/v1/tasks/5 returns 200")
+    suite.eq(get_one.json()["title"], "Build native ELF relocations", "GET single task title matches")
+
+    # Non-integer ID does not match :id<int> -> 404.
+    alloc bad_id := client.get("/api/v1/tasks/not-an-int", none)
+    suite.eq(bad_id.status, 404, "GET /api/v1/tasks/not-an-int returns 404")
+
+    # Missing ID -> 404.
+    alloc missing := client.get("/api/v1/tasks/9999", none)
+    suite.eq(missing.status, 404, "GET /api/v1/tasks/9999 returns 404")
+    suite.eq(missing.json()["error"], "not_found", "404 error code is not_found")
+
+    # Partial PATCH update.
+    alloc patched := client.patch("/api/v1/tasks/5", {
+        json: {status: "in_progress", tag: "backend"},
+    })
+    suite.eq(patched.status, 200, "PATCH /api/v1/tasks/5 returns 200")
+    suite.eq(patched.json()["status"], "in_progress", "PATCH updated status")
+    suite.eq(patched.json()["tag"], "backend", "PATCH updated tag")
+    suite.eq(patched.json()["title"], "Build native ELF relocations", "PATCH preserved title")
+
+    # DELETE task -> 200, then 404 on refetch.
+    alloc del_res := client.delete("/api/v1/tasks/5", none)
+    suite.eq(del_res.status, 200, "DELETE /api/v1/tasks/5 returns 200")
+    suite.eq(del_res.json()["deleted"], true, "DELETE response confirms deleted=true")
+    suite.eq(client.get("/api/v1/tasks/5", none).status, 404, "deleted task returns 404")
+
+    # 405 Method Not Allowed with Allow header.
+    alloc mna := client.put("/api/v1/stats", {json: {}})
+    suite.eq(mna.status, 405, "PUT /api/v1/stats returns 405")
+    suite.eq(mna.json()["error"], "method_not_allowed", "405 error code is method_not_allowed")
+    alloc allow_hdr := mna.header("allow") ?? ""
+    suite.check(str.contains(allow_hdr, "GET") and str.contains(allow_hdr, "HEAD"), "405 sets Allow: GET, HEAD")
+
+    # HEAD fallback on GET route.
+    alloc head_res := client.head("/api/v1/stats", none)
+    suite.eq(head_res.status, 200, "HEAD /api/v1/stats falls back to GET with 200")
+    suite.eq(head_res.text, "", "HEAD fallback strips response body")
+    suite.check(str.contains(head_res.header("content-type") ?? "", "application/json"), "HEAD preserves Content-Type")
+}
+
+# === 2. Auth Flow: Register, 409, Login, HS256 JWT & Cookie Jar Session =====
+
+proc test_auth_and_sessions() {
+    alloc secret := "test-auth-secret-key"
+    alloc app := demo.create_demo_app({secret: secret, quiet: true})
+    alloc client := app.test_client()
+
+    # Register new user -> 201 + JWT + signed session cookie.
+    alloc reg := client.post("/api/v1/auth/register", {
+        json: {username: "alice", password: "password123"},
+    })
+    suite.eq(reg.status, 201, "POST /api/v1/auth/register returns 201")
+    alloc reg_data := reg.json()
+    suite.eq(reg_data["user"]["username"], "alice", "registered username matches")
+    suite.check(not has_key(reg_data["user"], "password_hash"), "password_hash never leaked in JSON")
+    suite.check(length(reg_data["token"]) > 20, "register returns non-empty JWT")
+    suite.check(has_key(client.cookies, "pulse_sid"), "TestClient Cookie Jar captured pulse_sid")
+
+    # Duplicate username -> 409 Conflict.
+    alloc dup := client.post("/api/v1/auth/register", {
+        json: {username: "alice", password: "otherpassword"},
+    })
+    suite.eq(dup.status, 409, "duplicate registration returns 409 Conflict")
+    suite.eq(dup.json()["error"], "conflict", "409 error code is conflict")
+
+    # Automatic Cookie Jar session persistence on GET /api/v1/me (no Bearer header).
+    alloc me_sess := client.get("/api/v1/me", none)
+    suite.eq(me_sess.status, 200, "GET /api/v1/me succeeds via Cookie Jar session")
+    suite.eq(me_sess.json()["auth"], "session", "auth mode reports session")
+    suite.eq(me_sess.json()["user"]["username"], "alice", "session identifies alice")
+
+    # Logout clears session cookie (Max-Age=0) from Cookie Jar.
+    alloc out_res := client.post("/api/v1/auth/logout", none)
+    suite.eq(out_res.status, 200, "POST /api/v1/auth/logout returns 200")
+    suite.check(not has_key(client.cookies, "pulse_sid"), "Max-Age=0 expired pulse_sid from Cookie Jar")
+    suite.eq(client.get("/api/v1/me", none).status, 401, "GET /api/v1/me returns 401 after logout")
+
+    # Wrong password -> 401.
+    alloc bad_login := client.post("/api/v1/auth/login", {
+        json: {username: "demo", password: "wrong-password"},
+    })
+    suite.eq(bad_login.status, 401, "login with wrong password returns 401")
+
+    # Demo login -> real HS256 JWT + session.
+    alloc login := client.post("/api/v1/auth/login", {
+        json: {username: "demo", password: "pulse1234"},
+    })
+    suite.eq(login.status, 200, "demo login returns 200")
+    alloc tok := login.json()["token"]
+    alloc verified := pulse.jwt_verify(tok, secret)
+    suite.check(verified != none, "returned token verifies as valid HS256 JWT")
+    suite.eq(verified["username"], "demo", "JWT claim username is demo")
+    suite.eq(verified["role"], "admin", "JWT claim role is admin")
+
+    # Fresh client without cookies: missing auth -> 401, Bearer JWT -> 200, tampered JWT -> 401.
+    alloc anon := app.test_client()
+    alloc unauth := anon.get("/api/v1/me", none)
+    suite.eq(unauth.status, 401, "unauthenticated /api/v1/me returns 401")
+    suite.eq(unauth.header("www-authenticate"), "Bearer", "401 includes WWW-Authenticate: Bearer")
+
+    alloc bearer_ok := anon.get("/api/v1/me", {
+        headers: {"Authorization": "Bearer " + tok},
+    })
+    suite.eq(bearer_ok.status, 200, "GET /api/v1/me with valid Bearer JWT returns 200")
+    suite.eq(bearer_ok.json()["auth"], "bearer", "auth mode reports bearer")
+    suite.eq(bearer_ok.json()["user"]["username"], "demo", "Bearer JWT identifies demo")
+
+    alloc tampered := anon.get("/api/v1/me", {
+        headers: {"Authorization": "Bearer " + tok + "tampered"},
+    })
+    suite.eq(tampered.status, 401, "GET /api/v1/me rejects tampered Bearer JWT with 401")
+}
+
+# === 3. SSR Template XSS Auto-Escaping ======================================
+
+proc test_ssr_xss_escaping() {
+    alloc app := demo.create_demo_app({secret: "test-xss-secret", quiet: true})
+    alloc client := app.test_client()
+
+    alloc payload := "<script>alert(\"xss\")</script>"
+    alloc post_res := client.post("/api/v1/tasks", {
+        json: {
+            title: payload,
+            description: "<img src=x onerror=\"steal()\">",
+            priority: "high",
+            tag: "security",
+        },
+    })
+    suite.eq(post_res.status, 201, "XSS payload task stored cleanly")
+
+    alloc html_res := client.get("/", none)
+    suite.eq(html_res.status, 200, "SSR GET / returns 200 with XSS payload task")
+    alloc expected_esc := "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"
+    suite.check(str.contains(html_res.text, expected_esc), "SSR HTML escapes <script> payload")
+    suite.check(not str.contains(html_res.text, payload), "SSR HTML never emits raw <script> tag")
+}
+
+# === 4. OpenAPI 3.0.3 Spec & Interactive /docs Explorer =====================
+
+proc test_openapi_and_docs() {
+    alloc app := demo.create_demo_app({secret: "test-docs-secret", quiet: true})
+    alloc client := app.test_client()
+
+    alloc spec_res := client.get("/openapi.json", none)
+    suite.eq(spec_res.status, 200, "GET /openapi.json returns 200")
+    alloc spec := spec_res.json()
+    suite.eq(spec["openapi"], "3.0.3", "OpenAPI version is 3.0.3")
+    suite.eq(spec["info"]["title"], "Pulse Board", "OpenAPI info.title matches app name")
+    suite.check(has_key(spec["paths"], "/api/v1/tasks/{id}"), "OpenAPI converts :id<int> to {id}")
+
+    alloc task_get := spec["paths"]["/api/v1/tasks/{id}"]["get"]
+    suite.eq(length(task_get["parameters"]), 1, "GET /api/v1/tasks/{id} has 1 path parameter")
+    suite.eq(task_get["parameters"][0]["name"], "id", "path parameter name is id")
+    suite.eq(task_get["parameters"][0]["in"], "path", "path parameter location is path")
+    suite.eq(task_get["parameters"][0]["schema"]["type"], "integer", "typed :id<int> emits integer schema")
+
+    alloc task_post := spec["paths"]["/api/v1/tasks"]["post"]
+    alloc post_schema := task_post["requestBody"]["content"]["application/json"]["schema"]
+    suite.eq(post_schema["type"], "object", "POST /api/v1/tasks requestBody schema is object")
+    suite.eq(post_schema["properties"]["title"]["type"], "string", "title schema property is string")
+    suite.check("title" in post_schema["required"], "title is listed in required fields")
+
+    alloc me_get := spec["paths"]["/api/v1/me"]["get"]
+    suite.check(has_key(me_get, "security") and length(me_get["security"]) > 0, "GET /api/v1/me advertises bearerAuth security")
+
+    alloc docs_res := client.get("/docs", none)
+    suite.eq(docs_res.status, 200, "GET /docs returns 200")
+    suite.check(str.contains(docs_res.header("content-type") ?? "", "text/html"), "GET /docs serves HTML")
+    suite.check(str.contains(docs_res.text, "/openapi.json"), "GET /docs loads /openapi.json")
+    suite.check(str.contains(docs_res.text, "Try it out"), "GET /docs includes Try it out explorer")
+}
+
+# === 5. Middleware (Request ID, Security, CORS, Rate Limit & 500) ===========
+
+proc test_middleware_and_errors() {
+    alloc app := demo.create_demo_app({secret: "test-mw-secret", quiet: true})
+    alloc client := app.test_client()
+
+    alloc res := client.get("/api/v1/stats", none)
+    suite.eq(res.status, 200, "GET /api/v1/stats returns 200")
+    suite.eq(length(res.header("x-request-id") ?? ""), 16, "auto-generated X-Request-Id is 16 hex chars")
+    suite.eq(res.header("x-content-type-options"), "nosniff", "security header X-Content-Type-Options=nosniff")
+    suite.eq(res.header("x-frame-options"), "DENY", "security header X-Frame-Options=DENY")
+    suite.eq(res.header("x-powered-by"), "Pulse/OMG", "security header X-Powered-By=Pulse/OMG")
+    suite.eq(res.header("access-control-allow-origin"), "*", "CORS sets Access-Control-Allow-Origin=*")
+
+    alloc echoed := client.get("/api/v1/stats", {headers: {"X-Request-Id": "trace-abc-99"}})
+    suite.eq(echoed.header("x-request-id"), "trace-abc-99", "incoming X-Request-Id is preserved")
+
+    alloc preflight := client.options("/api/v1/tasks", {headers: {"Origin": "https://example.com"}})
+    suite.eq(preflight.status, 204, "CORS OPTIONS preflight returns 204")
+    suite.check(str.contains(preflight.header("access-control-allow-methods") ?? "", "POST"), "CORS preflight advertises POST")
+
+    # Dedicated app for sliding-window rate limiter + 500 error handling.
+    alloc rl_app := pulse.App({name: "RateLimitTest", debug: false})
+    rl_app.use(pulse.rate_limit({max: 2, window_ms: 60_000}))
+    rl_app.get("/ping", proc(ctx) {
+        return ctx.json({ok: true})
+    })
+    rl_app.get("/boom", proc(ctx) {
+        panic("secret-internal-failure")
+        return ctx
+    })
+
+    alloc rl_client := rl_app.test_client()
+    alloc r1 := rl_client.get("/ping", {peer: "10.0.0.5:1234"})
+    alloc r2 := rl_client.get("/ping", {peer: "10.0.0.5:1234"})
+    alloc r3 := rl_client.get("/ping", {peer: "10.0.0.5:1234"})
+    suite.eq(r1.status, 200, "rate limit allows 1st request")
+    suite.eq(r1.header("x-ratelimit-remaining"), "1", "1st request leaves 1 remaining")
+    suite.eq(r2.status, 200, "rate limit allows 2nd request")
+    suite.eq(r2.header("x-ratelimit-remaining"), "0", "2nd request leaves 0 remaining")
+    suite.eq(r3.status, 429, "rate limit rejects 3rd request with 429")
+    suite.eq(r3.json()["error"], "too_many_requests", "429 error code is too_many_requests")
+    suite.check((r3.header("retry-after") ?? "") != "", "429 sets Retry-After header")
+
+    # Unexpected panic -> 500 hiding internal message when debug=false.
+    alloc boom_res := rl_client.get("/boom", {peer: "10.0.0.9:5555"})
+    suite.eq(boom_res.status, 500, "unexpected panic returns 500")
+    suite.eq(boom_res.json()["error"], "internal_server_error", "500 error code is internal_server_error")
+    suite.eq(boom_res.json()["message"], "Internal Server Error", "debug=false hides internal panic text")
+}
+
+# === 6. Disk-Backed Database Atomic Persistence =============================
+
+proc test_disk_database_persistence() {
+    alloc tmp_dir := env_get("TEMP") ?? env_get("TMPDIR") ?? "."
+    alloc tmp_path := f"{tmp_dir}/pulse_test_db_{getpid()}_{time_ms()}.json"
+
+    try {
+        alloc db1 := pulse.Database(tmp_path)
+        alloc first := db1.insert("notes", {title: "Persist me", done: false})
+        alloc second := db1.insert("notes", {title: "Survive reload", done: true})
+        db1.update("notes", first["id"], {done: true})
+        suite.check(file_exists(tmp_path), "atomic database snapshot file created on disk")
+        suite.eq(second["id"], 2, "second inserted record gets id 2")
+
+        alloc db2 := pulse.Database(tmp_path)
+        suite.eq(db2.count("notes"), 2, "reloaded database preserves 2 rows")
+        alloc reloaded1 := db2.find("notes", 1)
+        suite.eq(reloaded1["title"], "Persist me", "reloaded row 1 title matches")
+        suite.eq(reloaded1["done"], true, "reloaded row 1 update persisted")
+        alloc third := db2.insert("notes", {title: "Next ID check", done: false})
+        suite.eq(third["id"], 3, "reloaded database continues auto-increment at 3")
+    } finally {
+        if file_exists(tmp_path) {
+            file_remove(tmp_path)
+        }
+    }
+}
+
+# === 7. Live TCP HTTP/1.1 Roundtrip via tools/lib/http.omg ==================
+
+proc test_live_tcp_http_roundtrip() {
+    alloc app := demo.create_demo_app({secret: "live-tcp-secret", quiet: true})
+    alloc srv := none
+    alloc bound_port := 0
+
+    # Bind the first available local test port.
+    for candidate in 18_930..18_980 {
+        try {
+            alloc try_srv := app.create_http_server({
+                host: "127.0.0.1",
+                port: candidate,
+                handle_signals: false,
+                log: false,
+            })
+            try_srv.start()
+            srv := try_srv
+            bound_port := candidate
+            break
+        } except {
+        }
+    }
+
+    suite.check(srv != none and bound_port > 0, "live HTTP server bound to localhost port")
+    if srv == none {
+        return
+    }
+
+    try {
+        # Live GET /api/v1/stats over real TCP socket.
+        alloc raw_get := "GET /api/v1/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        alloc resp1 := _live_http_roundtrip(srv, bound_port, raw_get)
+        suite.check(str.starts_with(resp1, "HTTP/1.1 200 OK\r\n"), "live TCP GET /api/v1/stats returned HTTP/1.1 200 OK")
+        suite.check(str.contains(resp1, "X-Content-Type-Options: nosniff"), "live TCP response includes Pulse security headers")
+        alloc sep1 := str_find(resp1, "\r\n\r\n")
+        suite.check(sep1 > 0, "live TCP response contains header/body boundary")
+        alloc stats_json := json.parse(resp1[sep1 + 4:])
+        suite.eq(stats_json["total"], 4, "live TCP stats total is 4")
+        suite.eq(stats_json["open"], 2, "live TCP stats open is 2")
+        suite.eq(stats_json["in_progress"], 1, "live TCP stats in_progress is 1")
+        suite.eq(stats_json["done"], 1, "live TCP stats done is 1")
+
+        # Live POST /api/v1/auth/login verifying Set-Cookie serialization over http.omg.
+        alloc login_body := json.stringify({username: "demo", password: "pulse1234"})
+        alloc raw_post := f"POST /api/v1/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {length(string_bytes(login_body))}\r\nConnection: close\r\n\r\n{login_body}"
+        alloc resp2 := _live_http_roundtrip(srv, bound_port, raw_post)
+        suite.check(str.starts_with(resp2, "HTTP/1.1 200 OK\r\n"), "live TCP POST /api/v1/auth/login returned HTTP/1.1 200 OK")
+        suite.check(str.contains(resp2, "Set-Cookie: pulse_sid="), "live TCP login emitted Set-Cookie: pulse_sid header")
+        alloc sep2 := str_find(resp2, "\r\n\r\n")
+        alloc login_json := json.parse(resp2[sep2 + 4:])
+        suite.eq(login_json["user"]["username"], "demo", "live TCP login JSON returned demo user")
+        suite.check(length(login_json["token"]) > 20, "live TCP login JSON returned HS256 JWT")
+    } finally {
+        srv.stop()
+        srv.stop()
+    }
+}
+
+# === Execute All Tests ======================================================
+
+test_demo_crud()
+test_auth_and_sessions()
+test_ssr_xss_escaping()
+test_openapi_and_docs()
+test_middleware_and_errors()
+test_disk_database_persistence()
+test_live_tcp_http_roundtrip()
+
+suite.finish()

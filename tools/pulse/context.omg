@@ -1,0 +1,812 @@
+;;;omg
+
+# tools/pulse/context.omg — Request, Response, Cookies, Validation & HTTP Errors
+#
+# Core HTTP context and structured error primitives for the Pulse web framework.
+# Works seamlessly with both `tools/lib/http.omg` live server requests and
+# synthetic in-memory `TestClient` requests.
+
+import "std/str" as str
+import "std/json" as json
+import "std/url" as url
+import "std/regex" as re
+
+# Sentinel prefix carried inside `panic(...)` strings so handlers, middleware,
+# and ORM helpers can abort with a structured HTTP error from any call depth.
+alloc HTTP_ERR_PREFIX := "__PULSE_HTTP__:"
+
+# Map an HTTP status code to its canonical machine-readable error code.
+proc status_code_name(status) {
+    match status {
+        case 400 { return "bad_request" }
+        case 401 { return "unauthorized" }
+        case 403 { return "forbidden" }
+        case 404 { return "not_found" }
+        case 405 { return "method_not_allowed" }
+        case 409 { return "conflict" }
+        case 413 { return "payload_too_large" }
+        case 415 { return "unsupported_media_type" }
+        case 422 { return "validation_error" }
+        case 429 { return "too_many_requests" }
+        case 500 { return "internal_error" }
+        case 502 { return "bad_gateway" }
+        case 503 { return "service_unavailable" }
+        else { return f"http_{status}" }
+    }
+}
+
+# Map an HTTP status code to its standard human-readable default message.
+proc status_default_message(status) {
+    match status {
+        case 400 { return "Bad Request" }
+        case 401 { return "Unauthorized" }
+        case 403 { return "Forbidden" }
+        case 404 { return "Not Found" }
+        case 405 { return "Method Not Allowed" }
+        case 409 { return "Conflict" }
+        case 413 { return "Payload Too Large" }
+        case 415 { return "Unsupported Media Type" }
+        case 422 { return "Validation failed" }
+        case 429 { return "Too Many Requests" }
+        case 500 { return "Internal Server Error" }
+        case 502 { return "Bad Gateway" }
+        case 503 { return "Service Unavailable" }
+        else { return f"HTTP {status}" }
+    }
+}
+
+# === HTTP Error Hierarchy ===================================================
+
+# Base structured HTTP error carrying status code, machine code, human message,
+# and optional structured details (such as per-field validation errors).
+class HttpError {
+    alloc status := 500
+    alloc code := "internal_error"
+    alloc message := "Internal Server Error"
+    alloc details := none
+
+    proc init(status, code, message, details) {
+        self.status := status
+        self.code := (code != none and code != "") ? ("" + code) : status_code_name(status)
+        self.message := message ?? status_default_message(status)
+        self.details := details
+    }
+
+    # Serialize to the canonical JSON error payload shape.
+    proc to_dict() {
+        return {
+            error: self.code,
+            message: self.message,
+            status: self.status,
+            details: self.details,
+        }
+    }
+
+    # Abort the current request immediately with this error.
+    proc raise_abort() {
+        abort(self.status, self.code, self.message, self.details)
+    }
+
+    # Construct the most specific `HttpError` subclass matching `status`,
+    # preserving any custom `code`, `message`, and `details`.
+    static proc from_status(status, code, message, details) {
+        alloc err := none
+        match status {
+            case 400 { err := BadRequest(message, details) }
+            case 401 { err := Unauthorized(message, details) }
+            case 403 { err := Forbidden(message, details) }
+            case 404 { err := NotFound(message, details) }
+            case 405 { err := MethodNotAllowed(message, details) }
+            case 409 { err := Conflict(message, details) }
+            case 422 { err := ValidationError(message, details) }
+            case 429 { err := TooManyRequests(message, details) }
+            else { err := HttpError(status, code, message, details) }
+        }
+        if code != none and code != "" {
+            err.code := "" + code
+        }
+        return err
+    }
+}
+
+class BadRequest extends HttpError {
+    proc init(message, details) {
+        super.init(400, "bad_request", message ?? "Bad Request", details)
+    }
+}
+
+class Unauthorized extends HttpError {
+    proc init(message, details) {
+        super.init(401, "unauthorized", message ?? "Unauthorized", details)
+    }
+}
+
+class Forbidden extends HttpError {
+    proc init(message, details) {
+        super.init(403, "forbidden", message ?? "Forbidden", details)
+    }
+}
+
+class NotFound extends HttpError {
+    proc init(message, details) {
+        super.init(404, "not_found", message ?? "Not Found", details)
+    }
+}
+
+class MethodNotAllowed extends HttpError {
+    proc init(message, details) {
+        super.init(405, "method_not_allowed", message ?? "Method Not Allowed", details)
+    }
+}
+
+class Conflict extends HttpError {
+    proc init(message, details) {
+        super.init(409, "conflict", message ?? "Conflict", details)
+    }
+}
+
+class ValidationError extends HttpError {
+    proc init(message, details) {
+        super.init(422, "validation_error", message ?? "Validation failed", details)
+    }
+}
+
+class TooManyRequests extends HttpError {
+    proc init(message, details) {
+        super.init(429, "too_many_requests", message ?? "Too Many Requests", details)
+    }
+}
+
+# Abort execution from any call depth with a structured HTTP error payload.
+proc abort(status, code, message, details) {
+    alloc resolved_code := (code != none and code != "") ? ("" + code) : status_code_name(status)
+    alloc resolved_msg := message ?? status_default_message(status)
+    alloc payload := ""
+    try {
+        payload := json.stringify({
+            status: status,
+            code: resolved_code,
+            message: resolved_msg,
+            details: details,
+        })
+    } except {
+        payload := json.stringify({
+            status: status,
+            code: resolved_code,
+            message: resolved_msg,
+            details: details == none ? none : "" + details,
+        })
+    }
+    panic(HTTP_ERR_PREFIX + payload)
+}
+
+# Convenience wrapper around `abort(...)` mapping `status` to its standard code.
+proc abort_status(status, message) {
+    abort(status, status_code_name(status), message ?? status_default_message(status), none)
+}
+
+# Abort using an existing `HttpError` instance (or re-panic if non-HttpError).
+proc abort_error(err) {
+    if err is HttpError {
+        abort(err.status, err.code, err.message, err.details)
+    }
+    panic("" + err)
+}
+
+# Inspect a caught runtime error string. If it was produced by `abort(...)`,
+# decode and return the corresponding `HttpError` (or specific subclass);
+# otherwise return `none` so unexpected runtime errors are handled separately.
+proc decode_http_error(err_str) {
+    if type_of(err_str) != 4 {
+        return none
+    }
+    alloc pos := str_find(err_str, HTTP_ERR_PREFIX)
+    if pos < 0 {
+        return none
+    }
+    alloc raw_payload := err_str[pos + length(HTTP_ERR_PREFIX):]
+    alloc parsed := none
+    try {
+        parsed := json.parse(raw_payload)
+    } except {
+        return none
+    }
+    if type_of(parsed) != 6 or not has_key(parsed, "status") {
+        return none
+    }
+    alloc st := parsed["status"]
+    alloc code := has_key(parsed, "code") ? parsed["code"] : none
+    alloc msg := has_key(parsed, "message") ? parsed["message"] : none
+    alloc details := has_key(parsed, "details") ? parsed["details"] : none
+    return HttpError.from_status(st, code, msg, details)
+}
+
+# === Schema Validation ======================================================
+
+# Shallow-clone mutable default values (lists/dicts) so schema defaults cannot
+# be accidentally shared or mutated across requests.
+proc _clone_default(val) {
+    alloc t := type_of(val)
+    if t == 5 {
+        return val[:]
+    }
+    if t == 6 {
+        return {**val}
+    }
+    return val
+}
+
+# Validate `data` against declarative field rules in `schema`.
+#
+# Supported per-field rule keys:
+#   type      "str" | "int" | "float" | "bool" | "list" | "dict"
+#             (int values are cleanly coerced to float when type is "float")
+#   required  true | false
+#   default   fallback value applied when key is absent or `none`
+#   min_len   minimum length on str or list
+#   max_len   maximum length on str or list
+#   min       minimum numeric value on int or float
+#   max       maximum numeric value on int or float
+#   one_of    list of allowed values
+#   pattern   regex pattern string matched with `std/regex.is_match`
+#
+# Returns `{ok: true, value: clean_dict}` or `{ok: false, errors: errors_dict}`.
+proc validate_data(data, schema) {
+    if type_of(data) != 6 {
+        return {ok: false, errors: {_body: "expected JSON object"}}
+    }
+    if type_of(schema) != 6 {
+        return {ok: false, errors: {_schema: "expected validation schema dict"}}
+    }
+
+    alloc clean := {}
+    alloc errors := {}
+
+    for field in dict_keys(schema) {
+        alloc rule := schema[field]
+        if type_of(rule) != 6 {
+            continue
+        }
+
+        alloc present := has_key(data, field)
+        alloc val := present ? data[field] : none
+
+        # Apply default if field is absent or explicitly `none`.
+        if (not present or val == none) and has_key(rule, "default") {
+            val := _clone_default(rule["default"])
+            present := true
+        }
+
+        alloc is_req := has_key(rule, "required") and rule["required"] == true
+        if not present or val == none {
+            if is_req {
+                errors[field] := "is required"
+            } elif present {
+                clean[field] := none
+            }
+            continue
+        }
+
+        alloc vt := type_of(val)
+
+        # Type check (with int -> float promotion for `"float"`).
+        if has_key(rule, "type") and rule["type"] != none {
+            alloc expected := rule["type"]
+            alloc type_ok := false
+            match expected {
+                case "str" { type_ok := (vt == 4) }
+                case "int" { type_ok := (vt == 2) }
+                case "float" {
+                    if vt == 3 {
+                        type_ok := (val == val)
+                    } elif vt == 2 {
+                        val := float(val)
+                        vt := 3
+                        type_ok := true
+                    }
+                }
+                case "bool" { type_ok := (vt == 1) }
+                case "list" { type_ok := (vt == 5) }
+                case "dict" { type_ok := (vt == 6) }
+                else {
+                    errors[field] := f"unsupported schema type '{expected}'"
+                    continue
+                }
+            }
+            if not type_ok {
+                errors[field] := f"expected {expected}"
+                continue
+            }
+        }
+
+        # Length constraints (str or list).
+        if has_key(rule, "min_len") and rule["min_len"] != none {
+            if vt != 4 and vt != 5 {
+                errors[field] := "expected str or list"
+                continue
+            }
+            if length(val) < rule["min_len"] {
+                errors[field] := f"must have length at least {rule.min_len}"
+                continue
+            }
+        }
+        if has_key(rule, "max_len") and rule["max_len"] != none {
+            if vt != 4 and vt != 5 {
+                errors[field] := "expected str or list"
+                continue
+            }
+            if length(val) > rule["max_len"] {
+                errors[field] := f"must have length at most {rule.max_len}"
+                continue
+            }
+        }
+
+        # Numeric range constraints (int or float).
+        if has_key(rule, "min") and rule["min"] != none {
+            if vt != 2 and vt != 3 {
+                errors[field] := "expected number"
+                continue
+            }
+            if val != val or val < rule["min"] {
+                errors[field] := f"must be at least {rule.min}"
+                continue
+            }
+        }
+        if has_key(rule, "max") and rule["max"] != none {
+            if vt != 2 and vt != 3 {
+                errors[field] := "expected number"
+                continue
+            }
+            if val != val or val > rule["max"] {
+                errors[field] := f"must be at most {rule.max}"
+                continue
+            }
+        }
+
+        # Enumeration membership check.
+        if has_key(rule, "one_of") and rule["one_of"] != none {
+            if type_of(rule["one_of"]) != 5 or not (val in rule["one_of"]) {
+                errors[field] := "must be one of the allowed values"
+                continue
+            }
+        }
+
+        # Regular expression constraint (str).
+        if has_key(rule, "pattern") and rule["pattern"] != none {
+            if vt != 4 {
+                errors[field] := "expected str"
+                continue
+            }
+            if not re.is_match(rule["pattern"], val) {
+                errors[field] := "does not match required pattern"
+                continue
+            }
+        }
+
+        clean[field] := val
+    }
+
+    if length(errors) > 0 {
+        return {ok: false, errors: errors}
+    }
+    return {ok: true, value: clean}
+}
+
+# === Cookie Parsing & Formatting ============================================
+
+# Parse an HTTP `Cookie` request header string into a `{name: value}` dict.
+# Preserves `=` characters inside cookie values (e.g. Base64/HMAC tokens) and
+# strips optional RFC 6265 surrounding double quotes.
+proc parse_cookies(cookie_header) {
+    alloc out := {}
+    if cookie_header == none or type_of(cookie_header) != 4 or cookie_header == "" {
+        return out
+    }
+    for part in cookie_header |> str.split(";") {
+        alloc item := part |> str.trim
+        if item == "" {
+            continue
+        }
+        alloc eq := str_find(item, "=")
+        if eq <= 0 {
+            continue
+        }
+        alloc name := item[:eq] |> str.trim
+        alloc val := item[eq + 1:] |> str.trim
+        if length(val) >= 2 and val[0] == "\"" and val[length(val) - 1] == "\"" {
+            val := val[1:length(val) - 1]
+        }
+        if name != "" {
+            out[name] := val
+        }
+    }
+    return out
+}
+
+# Format a `Set-Cookie` response header value.
+#
+# Supported keys in `opts` (dict or `none`):
+#   path       cookie path (defaults to `"/"` when omitted; omit with `""`/`none`)
+#   domain     optional Domain attribute
+#   max_age    integer Max-Age in seconds (0 is preserved for cookie deletion)
+#   http_only  true -> adds `HttpOnly`
+#   secure     true -> adds `Secure`
+#   same_site  "Lax" | "Strict" | "None" -> adds `SameSite=<val>`
+proc format_set_cookie(name, val, opts) {
+    alloc o := opts ?? {}
+    alloc parts := [f"{name}={val}"]
+
+    if has_key(o, "path") {
+        if o["path"] != none and o["path"] != "" {
+            append(parts, f"Path={o.path}")
+        }
+    } else {
+        append(parts, "Path=/")
+    }
+
+    if has_key(o, "domain") and o["domain"] != none and o["domain"] != "" {
+        append(parts, f"Domain={o.domain}")
+    }
+    if has_key(o, "max_age") and o["max_age"] != none {
+        append(parts, f"Max-Age={o.max_age}")
+    }
+    if has_key(o, "http_only") and o["http_only"] == true {
+        append(parts, "HttpOnly")
+    }
+    if has_key(o, "secure") and o["secure"] == true {
+        append(parts, "Secure")
+    }
+    if has_key(o, "same_site") and o["same_site"] != none and o["same_site"] != "" {
+        append(parts, f"SameSite={o.same_site}")
+    }
+
+    return list_join(parts, "; ")
+}
+
+# === Request / Response Context =============================================
+
+# Per-request context passed through Pulse middleware and route handlers.
+# Normalizes headers, lazily parses cookies/JSON/forms, carries request state
+# and session data, and provides a fluent response builder API.
+class Context {
+    alloc method := "GET"
+    alloc target := "/"
+    alloc path := "/"
+    alloc query_string := ""
+    alloc peer := ""
+    alloc headers := {}
+    alloc query_map := {}
+    alloc params := {}
+    alloc state := {}
+    alloc session := {}
+    alloc app := none
+
+    alloc res_status := 200
+    alloc res_headers := {}
+    alloc res_cookies := []
+    alloc res_body := ""
+    alloc responded := false
+
+    alloc _raw_body := ""
+    alloc _body_text_cache := none
+    alloc _body_json_loaded := false
+    alloc _body_json_cache := none
+    alloc _form_cache := none
+    alloc _cookies_cache := none
+
+    proc init(req, app_ref) {
+        alloc r := req ?? {}
+        self.req := r
+        self.app := app_ref
+
+        if has_key(r, "method") and r["method"] != none {
+            self.method := ("" + r["method"]) |> str.to_upper
+        }
+        if has_key(r, "path") and r["path"] != none {
+            self.path := "" + r["path"]
+        }
+        if has_key(r, "query_string") and r["query_string"] != none {
+            self.query_string := "" + r["query_string"]
+        }
+        if has_key(r, "target") and r["target"] != none {
+            self.target := "" + r["target"]
+        }
+
+        # Support synthetic requests where query parameters were passed in `path`
+        # or `target` without a separate `query_string` key.
+        alloc p_q := str_find(self.path, "?")
+        if p_q >= 0 {
+            if self.query_string == "" {
+                alloc p_rest := self.path[p_q + 1:]
+                alloc p_hash := str_find(p_rest, "#")
+                self.query_string := p_hash >= 0 ? p_rest[:p_hash] : p_rest
+            }
+            self.path := self.path[:p_q]
+            if self.path == "" {
+                self.path := "/"
+            }
+        }
+        if self.query_string == "" and str_find(self.target, "?") >= 0 {
+            alloc t_q := str_find(self.target, "?")
+            alloc t_rest := self.target[t_q + 1:]
+            alloc t_hash := str_find(t_rest, "#")
+            self.query_string := t_hash >= 0 ? t_rest[:t_hash] : t_rest
+        }
+        if not has_key(r, "target") or r["target"] == none or r["target"] == "" {
+            self.target := self.query_string != "" ? f"{self.path}?{self.query_string}" : self.path
+        }
+
+        if has_key(r, "peer") and r["peer"] != none {
+            self.peer := "" + r["peer"]
+        }
+        if has_key(r, "body") and r["body"] != none {
+            self._raw_body := r["body"]
+        }
+
+        # Normalize all incoming header names to lowercase.
+        if has_key(r, "headers") and type_of(r["headers"]) == 6 {
+            for k, v in r["headers"] {
+                self.headers[("" + k) |> str.to_lower] := "" + v
+            }
+        }
+
+        # Populate `query_map` from `req.query` if provided and non-empty,
+        # otherwise parse `query_string` via `std/url`.
+        if has_key(r, "query") and type_of(r["query"]) == 6 and length(r["query"]) > 0 {
+            for k, v in r["query"] {
+                self.query_map[k] := v
+            }
+        } elif self.query_string != "" {
+            try {
+                self.query_map := url.parse_query(self.query_string)
+            } except {
+                self.query_map := {}
+            }
+        }
+
+        if has_key(r, "params") and type_of(r["params"]) == 6 {
+            self.params := {**r["params"]}
+        }
+    }
+
+    # --- Request accessors --------------------------------------------------
+
+    # Return query parameter `name`, or `fallback` if absent.
+    proc query(name, fallback) {
+        if has_key(self.query_map, name) {
+            return self.query_map[name]
+        }
+        return fallback
+    }
+
+    # Return query parameter `name` parsed as an integer, or `fallback` if
+    # absent or not a valid integer.
+    proc query_int(name, fallback) {
+        if not has_key(self.query_map, name) {
+            return fallback
+        }
+        alloc raw := self.query_map[name]
+        if type_of(raw) == 2 {
+            return raw
+        }
+        alloc s := ("" + raw) |> str.trim
+        if s == "" {
+            return fallback
+        }
+        try {
+            return int(s)
+        } except {
+            return fallback
+        }
+    }
+
+    # Return a shallow copy of all parsed query parameters.
+    proc queries() {
+        return {**self.query_map}
+    }
+
+    # Case-insensitive request header lookup returning `fallback` if absent.
+    proc header(name, fallback) {
+        alloc key := ("" + name) |> str.to_lower
+        if has_key(self.headers, key) {
+            return self.headers[key]
+        }
+        return fallback
+    }
+
+    # Return a dict of all parsed request cookies (lazily cached).
+    proc cookies() {
+        if self._cookies_cache == none {
+            self._cookies_cache := parse_cookies(self.header("cookie", ""))
+        }
+        return self._cookies_cache
+    }
+
+    # Return the value of request cookie `name`, or `none` if absent.
+    proc cookie(name) {
+        alloc cs := self.cookies()
+        if has_key(cs, name) {
+            return cs[name]
+        }
+        return none
+    }
+
+    # Return the raw request body decoded as UTF-8 text (handles both byte
+    # lists from `tools/lib/http.omg` and strings from `TestClient`).
+    proc body_text() {
+        if self._body_text_cache != none {
+            return self._body_text_cache
+        }
+        alloc bt := type_of(self._raw_body)
+        if bt == 4 {
+            self._body_text_cache := self._raw_body
+        } elif bt == 5 {
+            self._body_text_cache := bytes_to_string(self._raw_body)
+        } elif bt == 0 {
+            self._body_text_cache := ""
+        } else {
+            self._body_text_cache := "" + self._raw_body
+        }
+        return self._body_text_cache
+    }
+
+    # Parse and cache the request body as JSON. Aborts with 400 `invalid_json`
+    # when the body is empty or malformed JSON.
+    proc body_json() {
+        if self._body_json_loaded {
+            return self._body_json_cache
+        }
+        alloc raw := self.body_text()
+        if str.trim(raw) == "" {
+            abort(400, "invalid_json", "Request body is empty; expected JSON", none)
+        }
+        try {
+            self._body_json_cache := json.parse(raw)
+            self._body_json_loaded := true
+            return self._body_json_cache
+        } except err {
+            abort(400, "invalid_json", "Malformed JSON request body", err)
+        }
+        return none
+    }
+
+    # Parse and cache an `application/x-www-form-urlencoded` body into a dict.
+    proc form() {
+        if self._form_cache != none {
+            return self._form_cache
+        }
+        alloc raw := self.body_text()
+        if raw == "" {
+            self._form_cache := {}
+            return self._form_cache
+        }
+        try {
+            self._form_cache := url.parse_query(raw)
+            return self._form_cache
+        } except err {
+            abort(400, "invalid_form", "Malformed form request body", err)
+        }
+        return {}
+    }
+
+    # Read the request body (JSON if Content-Type includes `json` or body starts
+    # with `{`, otherwise form-encoded) and validate it against `schema`.
+    # Aborts with 422 `validation_error` on failure; returns the clean dict on success.
+    proc validate(schema) {
+        alloc ct := self.header("content-type", "") |> str.to_lower
+        alloc trimmed := self.body_text() |> str.trim_left
+        alloc payload := none
+        if str.contains(ct, "json") or str.starts_with(trimmed, "{") {
+            payload := self.body_json()
+        } else {
+            payload := self.form()
+        }
+        alloc res := validate_data(payload, schema)
+        if not res.ok {
+            abort(422, "validation_error", "Validation failed", res.errors)
+        }
+        return res.value
+    }
+
+    # --- Fluent response builders (all return `self`) -----------------------
+
+    # Set the HTTP response status code.
+    proc status(code) {
+        self.res_status := code
+        return self
+    }
+
+    # Set a response header (replacing any existing differently-cased match).
+    proc set_header(name, value) {
+        alloc key := "" + name
+        alloc low := key |> str.to_lower
+        for existing in dict_keys(self.res_headers) {
+            if existing != key and (existing |> str.to_lower) == low {
+                dict_delete(self.res_headers, existing)
+            }
+        }
+        self.res_headers[key] := "" + value
+        return self
+    }
+
+    # Append a formatted `Set-Cookie` header to the response.
+    proc set_cookie(name, value, opts) {
+        append(self.res_cookies, format_set_cookie(name, value, opts))
+        return self
+    }
+
+    # Expire a cookie immediately (`Max-Age=0`, `Path=/`).
+    proc clear_cookie(name) {
+        return self.set_cookie(name, "", {path: "/", max_age: 0})
+    }
+
+    # Send a JSON response with `Content-Type: application/json; charset=utf-8`.
+    proc json(data) {
+        self.set_header("Content-Type", "application/json; charset=utf-8")
+        self.res_body := json.stringify(data)
+        self.responded := true
+        return self
+    }
+
+    # Send an HTML response with `Content-Type: text/html; charset=utf-8`.
+    proc html(markup) {
+        self.set_header("Content-Type", "text/html; charset=utf-8")
+        self.res_body := "" + markup
+        self.responded := true
+        return self
+    }
+
+    # Send a plain-text response with `Content-Type: text/plain; charset=utf-8`.
+    proc text(s) {
+        self.set_header("Content-Type", "text/plain; charset=utf-8")
+        self.res_body := "" + s
+        self.responded := true
+        return self
+    }
+
+    # Send a binary byte-list response with the specified `content_type`.
+    proc bytes(buf, content_type) {
+        alloc ct := (content_type != none and content_type != "") ? ("" + content_type) : "application/octet-stream"
+        self.set_header("Content-Type", ct)
+        self.res_body := type_of(buf) == 5 ? buf : to_bytes("" + buf)
+        self.responded := true
+        return self
+    }
+
+    # Send an HTTP redirect response (`Location` header + `code`, defaulting to 302).
+    proc redirect(location, code) {
+        self.res_status := code ?? 302
+        self.set_header("Location", "" + location)
+        self.res_body := ""
+        self.responded := true
+        return self
+    }
+
+    # Send an empty `204 No Content` response.
+    proc no_content() {
+        self.res_status := 204
+        self.res_body := ""
+        self.responded := true
+        return self
+    }
+
+    # Render template `tpl_name` via the attached Pulse app and send as HTML.
+    proc render(tpl_name, data) {
+        if self.app == none {
+            panic("pulse.Context.render: no app attached to context")
+        }
+        alloc rendered := self.app.render_template(tpl_name, data)
+        return self.html(rendered)
+    }
+
+    # Export the finalized response dict consumed by the Pulse HTTP adapter
+    # and `TestClient`.
+    proc to_response() {
+        return {
+            status: self.res_status,
+            headers: {**self.res_headers},
+            cookies: self.res_cookies[:],
+            body: self.res_body,
+        }
+    }
+}

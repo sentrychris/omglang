@@ -1,0 +1,332 @@
+;;;omg
+
+# tools/pulse/auth.omg — Cryptographic authentication primitives for Pulse.
+#
+# Pure-OMG, zero-dependency implementation of:
+#   - Base64URL encoding and decoding (RFC 7515 / RFC 4648 §5, no '=' padding)
+#   - JWT HS256 signing and verification (RFC 7519) with constant-time MAC check
+#   - Salted iterated SHA-256 password hashing and constant-time verification
+#   - Tamper-proof HMAC-SHA256 signed JSON cookie values
+
+import "std/crypto" as crypto
+import "std/bytes" as b
+import "std/json" as json
+import "std/str" as str
+
+alloc DEFAULT_PASSWORD_ITERS := 200
+alloc _MAX_PASSWORD_ITERS := 10_000_000
+
+# ---------------------------------------------------------------------------
+# Base64URL (RFC 7515 / RFC 4648 §5, unpadded)
+# ---------------------------------------------------------------------------
+
+# Encode a string or byte list into an unpadded URL-safe Base64 string
+# ('+' -> '-', '/' -> '_', trailing '=' padding stripped).
+proc b64url_encode(data) {
+    alloc raw := string_bytes(b.base64_encode(data))
+    alloc n := length(raw)
+    loop n > 0 and raw[n - 1] == 61 {
+        n -= 1
+    }
+    if n == 0 {
+        return ""
+    }
+    alloc out := bytes_repeat(0, n)
+    for i in 0..n {
+        alloc ch := raw[i]
+        if ch == 43 {
+            out[i] := 45
+        } elif ch == 47 {
+            out[i] := 95
+        } else {
+            out[i] := ch
+        }
+    }
+    return bytes_to_string(out)
+}
+
+# Decode an RFC 7515 / RFC 4648 §5 Base64URL string into a byte list.
+# Restores '-' -> '+', '_' -> '/', and '=' padding to a multiple of 4 before
+# delegating to `std/bytes.base64_decode`. Returns `none` on malformed input.
+proc b64url_decode(s) {
+    if type_of(s) != 4 {
+        return none
+    }
+    alloc raw := string_bytes(s)
+    alloc n := length(raw)
+    if n == 0 {
+        return to_bytes([])
+    }
+    alloc rem := n % 4
+    if rem == 1 {
+        return none
+    }
+    alloc pad := rem == 0 ? 0 : 4 - rem
+    alloc buf := bytes_repeat(61, n + pad)
+    for i in 0..n {
+        alloc ch := raw[i]
+        if ch == 45 {
+            buf[i] := 43
+        } elif ch == 95 {
+            buf[i] := 47
+        } elif (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (ch >= 48 and ch <= 57) {
+            buf[i] := ch
+        } elif ch == 61 and rem == 0 and i >= n - 2 {
+            buf[i] := 61
+        } else {
+            return none
+        }
+    }
+    try {
+        return b.base64_decode(bytes_to_string(buf))
+    } except {
+        return none
+    }
+}
+
+# ---------------------------------------------------------------------------
+# RFC 7519 JWT (HS256)
+# ---------------------------------------------------------------------------
+
+# Sign `payload` (dict) as an RFC 7519 HS256 JWT using `secret` (string or
+# byte list). Clones `payload`, sets `iat` to current Unix seconds, and when
+# `ttl_ms > 0` sets `exp` to `(time_ms() + ttl_ms) // 1000` (Unix seconds).
+proc jwt_sign(payload, secret, ttl_ms) {
+    if type_of(payload) != 6 {
+        panic("auth.jwt_sign: payload must be a dict")
+    }
+    if type_of(secret) != 4 and type_of(secret) != 5 {
+        panic("auth.jwt_sign: secret must be a string or byte list")
+    }
+    alloc hdr_json := json.stringify({alg: "HS256", typ: "JWT"})
+    alloc claims := {**payload}
+    alloc now_ms := time_ms()
+    claims["iat"] := now_ms // 1000
+    alloc ttl := ttl_ms ?? 0
+    if ttl > 0 {
+        claims["exp"] := (now_ms + ttl) // 1000
+    }
+    alloc pay_json := json.stringify(claims)
+    alloc signing_input := b64url_encode(hdr_json) + "." + b64url_encode(pay_json)
+    alloc sig := crypto.hmac_sha256(secret, signing_input) |> b64url_encode
+    return signing_input + "." + sig
+}
+
+# Verify an HS256 JWT `token` against `secret` using constant-time HMAC
+# comparison. Validates 3-part structure, HS256 header algorithm, signature,
+# and `exp`/`nbf` timestamps (in Unix seconds). Returns the decoded payload
+# dict on success, or `none` on any failure, tamper, or expiration.
+proc jwt_verify(token, secret) {
+    if type_of(token) != 4 or token == "" {
+        return none
+    }
+    if type_of(secret) != 4 and type_of(secret) != 5 {
+        return none
+    }
+    alloc parts := str.split(token, ".")
+    if length(parts) != 3 {
+        return none
+    }
+    alloc [hdr_b64, pay_b64, sig_b64] := parts
+    if hdr_b64 == "" or pay_b64 == "" or sig_b64 == "" {
+        return none
+    }
+
+    # Verify HMAC-SHA256 signature in constant time before parsing untrusted JSON.
+    alloc signing_input := hdr_b64 + "." + pay_b64
+    alloc expected_sig := crypto.hmac_sha256(secret, signing_input) |> b64url_encode
+    if not crypto.constant_time_eq(sig_b64, expected_sig) {
+        return none
+    }
+
+    alloc hdr_bytes := b64url_decode(hdr_b64)
+    alloc pay_bytes := b64url_decode(pay_b64)
+    if hdr_bytes == none or pay_bytes == none {
+        return none
+    }
+
+    alloc hdr := none
+    alloc payload := none
+    try {
+        hdr := json.parse(bytes_to_string(hdr_bytes))
+        payload := json.parse(bytes_to_string(pay_bytes))
+    } except {
+        return none
+    }
+
+    if type_of(hdr) != 6 or not has_key(hdr, "alg") or hdr["alg"] != "HS256" {
+        return none
+    }
+    if type_of(payload) != 6 {
+        return none
+    }
+
+    alloc now_sec := time_ms() // 1000
+    if has_key(payload, "exp") and payload["exp"] != none {
+        alloc exp_val := payload["exp"]
+        alloc et := type_of(exp_val)
+        if et != 2 and et != 3 {
+            return none
+        }
+        if now_sec > exp_val {
+            return none
+        }
+    }
+    if has_key(payload, "nbf") and payload["nbf"] != none {
+        alloc nbf_val := payload["nbf"]
+        alloc nt := type_of(nbf_val)
+        if nt != 2 and nt != 3 {
+            return none
+        }
+        if now_sec < nbf_val {
+            return none
+        }
+    }
+
+    return payload
+}
+
+# ---------------------------------------------------------------------------
+# Salted Iterated Password Hashing
+# ---------------------------------------------------------------------------
+
+# Internal helper: derive a 32-byte digest over `iters` SHA-256 rounds
+# combining `salt_bytes`, `pw_bytes`, and the previous round digest.
+proc _derive_password_digest(salt_bytes, pw_bytes, iters) {
+    alloc slen := length(salt_bytes)
+    alloc plen := length(pw_bytes)
+    alloc init_buf := bytes_repeat(0, slen + plen)
+    if slen > 0 {
+        bytes_copy(salt_bytes, 0, init_buf, 0, slen)
+    }
+    if plen > 0 {
+        bytes_copy(pw_bytes, 0, init_buf, slen, plen)
+    }
+    alloc digest := crypto.sha256(init_buf)
+    if iters <= 1 {
+        return digest
+    }
+    alloc round_buf := bytes_repeat(0, 32 + slen + plen)
+    if slen > 0 {
+        bytes_copy(salt_bytes, 0, round_buf, 32, slen)
+    }
+    if plen > 0 {
+        bytes_copy(pw_bytes, 0, round_buf, 32 + slen, plen)
+    }
+    for _ in 1..iters {
+        bytes_copy(digest, 0, round_buf, 0, 32)
+        digest := crypto.sha256(round_buf)
+    }
+    return digest
+}
+
+# Hash `password` with a fresh 16-byte random salt and `iters` iterated
+# SHA-256 rounds. Returns `"sha256$<iters>$<salt_hex>$<digest_hex>"`.
+proc hash_password_iters(password, iters) {
+    if type_of(password) != 4 {
+        panic("auth.hash_password_iters: password must be a string")
+    }
+    if type_of(iters) != 2 or iters < 1 {
+        panic("auth.hash_password_iters: iters must be a positive integer")
+    }
+    alloc salt_bytes := random_bytes(16)
+    alloc salt_hex := b.to_hex(salt_bytes)
+    alloc digest := _derive_password_digest(salt_bytes, string_bytes(password), iters)
+    alloc digest_hex := b.to_hex(digest)
+    return f"sha256${iters}${salt_hex}${digest_hex}"
+}
+
+# Hash `password` using the default iteration count (`DEFAULT_PASSWORD_ITERS`).
+proc hash_password(password) {
+    return hash_password_iters(password, DEFAULT_PASSWORD_ITERS)
+}
+
+# Verify `password` against a `"sha256$<iters>$<salt_hex>$<digest_hex>"` string
+# using constant-time comparison. Never raises on malformed `stored` input.
+proc verify_password(password, stored) {
+    if type_of(password) != 4 or type_of(stored) != 4 {
+        return false
+    }
+    alloc parts := str.split(stored, "$")
+    if length(parts) != 4 {
+        return false
+    }
+    alloc [scheme, iters_s, salt_hex, expected_hex] := parts
+    if scheme != "sha256" {
+        return false
+    }
+    if not str.is_digit(iters_s) {
+        return false
+    }
+    alloc iters := 0
+    try {
+        iters := int(iters_s)
+    } except {
+        return false
+    }
+    if iters < 1 or iters > _MAX_PASSWORD_ITERS {
+        return false
+    }
+    if salt_hex == "" or length(salt_hex) % 2 != 0 or not str.is_hex_digit(salt_hex) {
+        return false
+    }
+    if length(expected_hex) != 64 or not str.is_hex_digit(expected_hex) {
+        return false
+    }
+    alloc salt_bytes := none
+    try {
+        salt_bytes := b.from_hex(salt_hex)
+    } except {
+        return false
+    }
+    alloc actual_hex := _derive_password_digest(salt_bytes, string_bytes(password), iters) |> b.to_hex
+    return crypto.constant_time_eq(actual_hex, expected_hex)
+}
+
+# ---------------------------------------------------------------------------
+# Tamper-Proof HMAC-Signed Cookie Values
+# ---------------------------------------------------------------------------
+
+# Serialize JSON-compatible `data`, Base64URL-encode it, and attach an
+# HMAC-SHA256 signature: `"<b64url(json(data))>.<b64url(hmac_sha256)>"`.
+proc sign_value(data, secret) {
+    if type_of(secret) != 4 and type_of(secret) != 5 {
+        panic("auth.sign_value: secret must be a string or byte list")
+    }
+    alloc payload_b64 := json.stringify(data) |> b64url_encode
+    alloc sig_b64 := crypto.hmac_sha256(secret, payload_b64) |> b64url_encode
+    return payload_b64 + "." + sig_b64
+}
+
+# Verify an HMAC-signed cookie value produced by `sign_value` using
+# constant-time signature comparison. Returns the decoded value on success,
+# or `none` on tamper, wrong secret, or malformed input.
+proc verify_value(signed, secret) {
+    if type_of(signed) != 4 or signed == "" {
+        return none
+    }
+    if type_of(secret) != 4 and type_of(secret) != 5 {
+        return none
+    }
+    alloc parts := str.split(signed, ".")
+    if length(parts) != 2 {
+        return none
+    }
+    alloc [payload_b64, sig_b64] := parts
+    if payload_b64 == "" or sig_b64 == "" {
+        return none
+    }
+    alloc expected_sig := crypto.hmac_sha256(secret, payload_b64) |> b64url_encode
+    if not crypto.constant_time_eq(sig_b64, expected_sig) {
+        return none
+    }
+    alloc raw := b64url_decode(payload_b64)
+    if raw == none {
+        return none
+    }
+    try {
+        return json.parse(bytes_to_string(raw))
+    } except {
+        return none
+    }
+}

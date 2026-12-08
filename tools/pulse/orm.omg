@@ -1,0 +1,707 @@
+;;;omg
+
+# tools/pulse/orm.omg — Persistent atomic JSON database, fluent Query builder,
+# and OOP Model layer for Pulse.
+#
+# Pure OMG, zero external dependencies beyond `std/json`, `std/list`, `std/str`,
+# and `std/regex`. Completely decoupled from HTTP/context layers: validation
+# and missing-record failures emit Pulse's structured `__PULSE_HTTP__:` panic
+# sentinel so `context.decode_http_error` maps them cleanly to HTTP 422 / 404.
+
+import "std/json" as json
+import "std/list" as lst
+import "std/str" as str
+import "std/regex" as re
+
+# === Internal Helpers =======================================================
+
+# Abort with a structured Pulse HTTP error sentinel so the HTTP layer turns it
+# into the corresponding JSON error response automatically.
+proc _pulse_http_abort(status, code, message, details) {
+    alloc payload := json.stringify({
+        status: status,
+        code: code,
+        message: message,
+        details: details,
+    })
+    panic("__PULSE_HTTP__:" + payload)
+}
+
+# Deep-clone JSON-compatible OMG values (dicts and lists) so callers mutating
+# returned records can never corrupt internal database state.
+proc _clone_value(v) {
+    alloc t := type_of(v)
+    if t == 5 {
+        return [_clone_value(x) for x in v]
+    }
+    if t == 6 {
+        return {k: _clone_value(v[k]) for k in dict_keys(v)}
+    }
+    return v
+}
+
+# Normalize lookup IDs: preserve ints and coerce all-digit string IDs (e.g.
+# URL path parameters) to int safely without raising on non-numeric strings.
+proc _normalize_id(id) {
+    if type_of(id) == 2 {
+        return id
+    }
+    if type_of(id) == 4 and str.is_digit(id) {
+        try {
+            return int(id)
+        } except {
+            return id
+        }
+    }
+    return id
+}
+
+# Extract parent directory of `file_path` (handles both `/` and `\`), or `""`
+# when `file_path` has no directory prefix.
+proc _parent_dir(file_path) {
+    alloc norm := str.replace_all(file_path, "\\", "/")
+    alloc pos := str.last_index_of(norm, "/")
+    if pos <= 0 {
+        return ""
+    }
+    alloc parent := norm[0:pos]
+    # Ignore bare Windows drive designators like "C:".
+    if length(parent) == 2 and parent[1] == ":" {
+        return ""
+    }
+    return parent
+}
+
+# Total, type-safe ordering comparator for `Query.order_by`.
+# Returns -1 if `a < b`, 0 if equal, +1 if `a > b` (flipped when `is_desc`).
+proc _compare_values(a, b, is_desc) {
+    alloc cmp := 0
+    if a == b {
+        cmp := 0
+    } elif a == none {
+        cmp := -1
+    } elif b == none {
+        cmp := 1
+    } else {
+        alloc ta := type_of(a)
+        alloc tb := type_of(b)
+        alloc both_num := (ta == 2 or ta == 3) and (tb == 2 or tb == 3)
+        if both_num or (ta == 4 and tb == 4) {
+            if a < b {
+                cmp := -1
+            } elif a > b {
+                cmp := 1
+            }
+        } elif ta == 1 and tb == 1 {
+            if not a and b {
+                cmp := -1
+            } elif a and not b {
+                cmp := 1
+            }
+        } elif ta != tb {
+            cmp := ta < tb ? -1 : 1
+        } else {
+            alloc sa := "" + a
+            alloc sb := "" + b
+            if sa < sb {
+                cmp := -1
+            } elif sa > sb {
+                cmp := 1
+            }
+        }
+    }
+    return is_desc ? -cmp : cmp
+}
+
+# Check whether `val` matches the schema type name `expected`.
+proc _check_type(val, expected) {
+    alloc t := type_of(val)
+    match str.to_lower(expected) {
+        case "str", "string" { return t == 4 }
+        case "int", "integer" { return t == 2 }
+        case "float", "number", "num" { return t == 2 or t == 3 }
+        case "bool", "boolean" { return t == 1 }
+        case "list", "array" { return t == 5 }
+        case "dict", "object" { return t == 6 }
+        case "any" { return true }
+        else { panic(f"validate_record: unknown schema type '{expected}'") }
+    }
+    return false
+}
+
+# === Schema Validation ======================================================
+
+# Validate and normalize `data` against `schema`.
+# Supported per-field rules:
+#   required (bool), type ("str"|"int"|"float"|"number"|"bool"|"list"|"dict"|"any"),
+#   min_len (int), max_len (int), min (num), max (num), one_of (list),
+#   pattern (regex string or compiled regex), default (value or 0-arg proc).
+#
+# When `is_partial` is true (for PATCH/update), omitted keys skip `required`
+# and `default` checks. On failure, panics with a 422 `__PULSE_HTTP__:` payload.
+proc validate_record(data, schema, is_partial) {
+    if type_of(data) != 6 {
+        _pulse_http_abort(422, "validation_error", "Validation failed", [
+            {field: "_body", error: "Expected a JSON object"},
+        ])
+    }
+    alloc cleaned := _clone_value(data)
+    if schema == none or type_of(schema) != 6 or length(schema) == 0 {
+        return cleaned
+    }
+
+    alloc errors := []
+    for field in dict_keys(schema) {
+        alloc rule := schema[field]
+        if type_of(rule) != 6 {
+            continue
+        }
+
+        alloc present := has_key(cleaned, field)
+        alloc val := present ? cleaned[field] : none
+
+        # Apply default value on full create when field is absent or `none`.
+        if (not present or val == none) and not is_partial and has_key(rule, "default") {
+            alloc def_v := rule["default"]
+            if type_of(def_v) == 7 {
+                val := def_v()
+            } else {
+                val := _clone_value(def_v)
+            }
+            cleaned[field] := val
+            present := true
+        }
+
+        alloc is_req := has_key(rule, "required") and rule["required"] == true
+        if not present {
+            if is_req and not is_partial {
+                append(errors, {field: field, error: "Field is required"})
+            }
+            continue
+        }
+        if val == none {
+            if is_req {
+                append(errors, {field: field, error: "Field is required"})
+            }
+            continue
+        }
+
+        if has_key(rule, "type") {
+            alloc expected := rule["type"]
+            if not _check_type(val, expected) {
+                append(errors, {field: field, error: f"Expected type '{expected}'"})
+                continue
+            }
+        }
+
+        alloc vt := type_of(val)
+
+        if has_key(rule, "min_len") and (vt == 4 or vt == 5 or vt == 6) {
+            alloc min_l := rule["min_len"]
+            if length(val) < min_l {
+                append(errors, {field: field, error: f"Length must be at least {min_l}"})
+            }
+        }
+
+        if has_key(rule, "max_len") and (vt == 4 or vt == 5 or vt == 6) {
+            alloc max_l := rule["max_len"]
+            if length(val) > max_l {
+                append(errors, {field: field, error: f"Length must be at most {max_l}"})
+            }
+        }
+
+        if has_key(rule, "min") and (vt == 2 or vt == 3) {
+            alloc min_v := rule["min"]
+            if val < min_v {
+                append(errors, {field: field, error: f"Value must be at least {min_v}"})
+            }
+        }
+
+        if has_key(rule, "max") and (vt == 2 or vt == 3) {
+            alloc max_v := rule["max"]
+            if val > max_v {
+                append(errors, {field: field, error: f"Value must be at most {max_v}"})
+            }
+        }
+
+        if has_key(rule, "one_of") and type_of(rule["one_of"]) == 5 {
+            if val not in rule["one_of"] {
+                append(errors, {field: field, error: "Value is not one of the allowed options"})
+            }
+        }
+
+        if has_key(rule, "pattern") and vt == 4 {
+            if not re.is_match(rule["pattern"], val) {
+                append(errors, {field: field, error: "Value does not match required pattern"})
+            }
+        }
+    }
+
+    if length(errors) > 0 {
+        _pulse_http_abort(422, "validation_error", "Validation failed", errors)
+    }
+    return cleaned
+}
+
+# === Persistent Atomic Database =============================================
+
+# In-memory or disk-backed JSON snapshot database with atomic `file_rename`
+# persistence, auto-incrementing integer IDs, and automatic timestamps.
+class Database {
+    proc init(file_path) {
+        alloc path_str := file_path ?? ":memory:"
+        self.file_path := path_str
+        self.is_memory := path_str == ":memory:" or path_str == ""
+        self._tables := {}
+        if not self.is_memory and file_exists(self.file_path) {
+            self.reload()
+        }
+    }
+
+    # Atomically persist all tables to disk via temp file + `file_rename`.
+    # No-op for `:memory:` databases.
+    proc save() {
+        if self.is_memory {
+            return
+        }
+        alloc parent := _parent_dir(self.file_path)
+        if parent != "" and parent != "." and not is_dir(parent) {
+            make_dir(parent)
+        }
+        alloc snapshot := {version: 1, tables: self._tables}
+        alloc payload := string_bytes(json.pretty(snapshot, 2) + "\n")
+        alloc tmp_path := self.file_path + ".tmp"
+        alloc handle := file_open(tmp_path, "wb")
+        try {
+            file_write(handle, payload)
+        } finally {
+            file_close(handle)
+        }
+        file_rename(tmp_path, self.file_path)
+    }
+
+    # Reload database tables and auto-increment counters from disk.
+    proc reload() {
+        if self.is_memory {
+            return
+        }
+        if not file_exists(self.file_path) {
+            self._tables := {}
+            return
+        }
+        alloc raw := read_file(self.file_path) |> str.trim
+        if raw == "" {
+            self._tables := {}
+            return
+        }
+        alloc parsed := json.parse(raw)
+        if type_of(parsed) != 6 {
+            panic("Database.reload: snapshot root must be a JSON object")
+        }
+        alloc src_tables := parsed
+        if has_key(parsed, "tables") and type_of(parsed["tables"]) == 6 {
+            src_tables := parsed["tables"]
+        }
+        alloc loaded := {}
+        for tname in dict_keys(src_tables) {
+            alloc tbl := src_tables[tname]
+            if type_of(tbl) != 6 {
+                continue
+            }
+            alloc rows := has_key(tbl, "rows") and type_of(tbl["rows"]) == 5 ? tbl["rows"] : []
+            alloc next_id := has_key(tbl, "next_id") and type_of(tbl["next_id"]) == 2 ? tbl["next_id"] : 1
+            for row in rows {
+                if type_of(row) == 6 and has_key(row, "id") and type_of(row["id"]) == 2 {
+                    if row["id"] >= next_id {
+                        next_id := row["id"] + 1
+                    }
+                }
+            }
+            loaded[tname] := {next_id: next_id, rows: rows}
+        }
+        self._tables := loaded
+    }
+
+    # Ensure `name` table exists with `{next_id: 1, rows: []}`.
+    proc ensure_table(name) {
+        if type_of(name) != 4 or length(name) == 0 {
+            panic("Database.ensure_table: table name must be a non-empty string")
+        }
+        if not has_key(self._tables, name) {
+            self._tables[name] := {next_id: 1, rows: []}
+        }
+        return self._tables[name]
+    }
+
+    # Insert a cloned `record` into `table`, assigning auto-increment `id` and
+    # `created_at` / `updated_at` timestamps (`time_ms()`), persisting, and
+    # returning a cloned copy of the stored row.
+    proc insert(table, record) {
+        if type_of(record) != 6 {
+            panic("Database.insert: record must be a dict")
+        }
+        alloc tbl := self.ensure_table(table)
+        alloc row := _clone_value(record)
+        alloc new_id := tbl.next_id
+        tbl.next_id := new_id + 1
+        alloc now := time_ms()
+        row["id"] := new_id
+        row["created_at"] := now
+        row["updated_at"] := now
+        append(tbl.rows, row)
+        self.save()
+        return _clone_value(row)
+    }
+
+    # Return a cloned copy of the row with matching `id` in `table`, or `none`.
+    proc find(table, id) {
+        if not has_key(self._tables, table) {
+            return none
+        }
+        alloc target := _normalize_id(id)
+        for row in self._tables[table].rows {
+            if has_key(row, "id") and row["id"] == target {
+                return _clone_value(row)
+            }
+        }
+        return none
+    }
+
+    # Return a list of cloned copies of all rows in `table`.
+    proc all(table) {
+        if not has_key(self._tables, table) {
+            return []
+        }
+        return [_clone_value(row) for row in self._tables[table].rows]
+    }
+
+    # Merge `patch` fields into the existing row matching `id` (protecting `id`
+    # and `created_at`), refresh `updated_at`, persist, and return a cloned copy
+    # or `none` if no matching row exists.
+    proc update(table, id, patch) {
+        if type_of(patch) != 6 {
+            panic("Database.update: patch must be a dict")
+        }
+        if not has_key(self._tables, table) {
+            return none
+        }
+        alloc target := _normalize_id(id)
+        for row in self._tables[table].rows {
+            if has_key(row, "id") and row["id"] == target {
+                for k in dict_keys(patch) {
+                    if k != "id" and k != "created_at" {
+                        row[k] := _clone_value(patch[k])
+                    }
+                }
+                row["updated_at"] := time_ms()
+                self.save()
+                return _clone_value(row)
+            }
+        }
+        return none
+    }
+
+    # Remove the row with matching `id` from `table`, persist, and return true
+    # if a row was removed or false otherwise.
+    proc delete(table, id) {
+        if not has_key(self._tables, table) {
+            return false
+        }
+        alloc target := _normalize_id(id)
+        alloc rows := self._tables[table].rows
+        for idx, row in rows {
+            if has_key(row, "id") and row["id"] == target {
+                list_pop(rows, idx)
+                self.save()
+                return true
+            }
+        }
+        return false
+    }
+
+    # Internal bulk delete helper used by `Query.delete()` to save once.
+    proc _delete_ids(table, id_list) {
+        if not has_key(self._tables, table) or length(id_list) == 0 {
+            return 0
+        }
+        alloc id_set := {}
+        for id in id_list {
+            id_set["" + _normalize_id(id)] := true
+        }
+        alloc tbl := self._tables[table]
+        alloc kept := []
+        alloc removed := 0
+        for row in tbl.rows {
+            if has_key(row, "id") and has_key(id_set, "" + row["id"]) {
+                removed += 1
+            } else {
+                append(kept, row)
+            }
+        }
+        if removed > 0 {
+            tbl.rows := kept
+            self.save()
+        }
+        return removed
+    }
+
+    # Empty all rows in `table`, reset its auto-increment counter, and save.
+    proc clear(table) {
+        alloc tbl := self.ensure_table(table)
+        tbl.rows := []
+        tbl.next_id := 1
+        self.save()
+    }
+
+    # Return the integer number of rows currently stored in `table`.
+    proc count(table) {
+        if not has_key(self._tables, table) {
+            return 0
+        }
+        return length(self._tables[table].rows)
+    }
+
+    # Return a sorted list of all table names in the database.
+    proc tables() {
+        return dict_keys(self._tables) |> lst.sort
+    }
+}
+
+# === Fluent Chainable Query Builder =========================================
+
+# Fluent query builder over a single `Database` table supporting exact-match
+# `where`, arbitrary `filter` predicates, stable `order_by`, `offset`/`limit`
+# pagination, and terminal `all`/`first`/`count`/`pluck`/`delete` operations.
+class Query {
+    proc init(db, table_name) {
+        self._db := db
+        self._table := table_name
+        self._wheres := []
+        self._filters := []
+        self._order_field := none
+        self._order_dir := "asc"
+        self._limit_n := none
+        self._offset_n := 0
+    }
+
+    # Require exact matches for all `{field: expected_val}` entries in `conds`.
+    proc where(conds) {
+        if type_of(conds) != 6 {
+            panic("Query.where: conds must be a dict")
+        }
+        append(self._wheres, conds)
+        return self
+    }
+
+    # Add a custom predicate `pred_fn(row) -> bool`.
+    proc filter(pred_fn) {
+        append(self._filters, pred_fn)
+        return self
+    }
+
+    # Sort results stably by `field` in `"asc"` or `"desc"` order.
+    proc order_by(field, direction) {
+        if type_of(field) != 4 or length(field) == 0 {
+            panic("Query.order_by: field must be a non-empty string")
+        }
+        alloc dir := str.to_lower(direction ?? "asc")
+        if dir != "asc" and dir != "desc" {
+            panic(f"Query.order_by: invalid direction '{direction}' (expected 'asc' or 'desc')")
+        }
+        self._order_field := field
+        self._order_dir := dir
+        return self
+    }
+
+    # Limit the maximum number of returned rows to `n`.
+    proc limit(n) {
+        self._limit_n := n
+        return self
+    }
+
+    # Skip the first `n` matching rows.
+    proc offset(n) {
+        self._offset_n := n > 0 ? n : 0
+        return self
+    }
+
+    # Internal execution pipeline: filter -> sort -> paginate.
+    proc _execute() {
+        alloc rows := self._db.all(self._table)
+        alloc matched := []
+
+        for row in rows {
+            alloc ok := true
+            for conds in self._wheres {
+                for k in dict_keys(conds) {
+                    alloc actual := has_key(row, k) ? row[k] : none
+                    if actual != conds[k] {
+                        ok := false
+                        break
+                    }
+                }
+                if not ok {
+                    break
+                }
+            }
+            if not ok {
+                continue
+            }
+            for pred in self._filters {
+                if not pred(row) {
+                    ok := false
+                    break
+                }
+            }
+            if ok {
+                append(matched, row)
+            }
+        }
+
+        if self._order_field != none {
+            alloc field := self._order_field
+            alloc is_desc := self._order_dir == "desc"
+            matched := lst.sort_by(matched, proc(a, b) {
+                alloc va := has_key(a, field) ? a[field] : none
+                alloc vb := has_key(b, field) ? b[field] : none
+                return _compare_values(va, vb, is_desc)
+            })
+        }
+
+        if self._offset_n > 0 {
+            matched := matched[self._offset_n:]
+        }
+        if self._limit_n != none {
+            if self._limit_n <= 0 {
+                return []
+            }
+            matched := matched[0:self._limit_n]
+        }
+        return matched
+    }
+
+    # Return all matching rows as a list of cloned dicts.
+    proc all() {
+        return self._execute()
+    }
+
+    # Return the first matching row, or `none` if no rows match.
+    proc first() {
+        alloc rows := self._execute()
+        return length(rows) > 0 ? rows[0] : none
+    }
+
+    # Return the number of matching rows.
+    proc count() {
+        return length(self._execute())
+    }
+
+    # Extract `[row[field], ...]` from all matching rows (`none` when missing).
+    proc pluck(field) {
+        alloc rows := self._execute()
+        return [has_key(r, field) ? r[field] : none for r in rows]
+    }
+
+    # Delete all matching rows from the database and return the number deleted.
+    proc delete() {
+        alloc rows := self._execute()
+        alloc ids := [r["id"] for r in rows if has_key(r, "id")]
+        return self._db._delete_ids(self._table, ids)
+    }
+}
+
+# === OOP Model Base Class & Binder ==========================================
+
+# Base class for Pulse ORM models. Subclasses define:
+#   static alloc table := "notes"
+#   static alloc schema := { title: {type: "str", required: true}, ... }
+# and bind to a `Database` instance via `orm.bind_model(db, Note)`.
+class Model {
+    static alloc table := ""
+    static alloc schema := {}
+}
+
+# Bind a `Model` subclass to `db`, ensuring its table exists and attaching
+# ready-to-call CRUD & query methods directly onto `ModelCls`:
+#   create, find, find_or_fail, all, where, query, update, update_or_fail,
+#   delete, count, clear.
+# Returns `ModelCls`.
+proc bind_model(db, ModelCls) {
+    if type_of(ModelCls) != 6 or not has_key(ModelCls, "table") {
+        panic("bind_model: expected a Model class with static alloc table")
+    }
+    alloc table := ModelCls["table"]
+    if type_of(table) != 4 or length(table) == 0 {
+        panic("bind_model: Model class must define a non-empty static alloc table")
+    }
+    alloc schema := has_key(ModelCls, "schema") ? ModelCls["schema"] : {}
+    db.ensure_table(table)
+
+    proc m_create(data) {
+        alloc clean := validate_record(data, schema, false)
+        return db.insert(table, clean)
+    }
+
+    proc m_find(id) {
+        return db.find(table, id)
+    }
+
+    proc m_find_or_fail(id) {
+        alloc rec := db.find(table, id)
+        if rec == none {
+            _pulse_http_abort(404, "not_found", f"Record {id} not found in '{table}'", none)
+        }
+        return rec
+    }
+
+    proc m_all() {
+        return db.all(table)
+    }
+
+    proc m_where(conds) {
+        return Query(db, table).where(conds).all()
+    }
+
+    proc m_query() {
+        return Query(db, table)
+    }
+
+    proc m_update(id, patch) {
+        alloc clean := validate_record(patch, schema, true)
+        return db.update(table, id, clean)
+    }
+
+    proc m_update_or_fail(id, patch) {
+        if db.find(table, id) == none {
+            _pulse_http_abort(404, "not_found", f"Record {id} not found in '{table}'", none)
+        }
+        alloc clean := validate_record(patch, schema, true)
+        return db.update(table, id, clean)
+    }
+
+    proc m_delete(id) {
+        return db.delete(table, id)
+    }
+
+    proc m_count() {
+        return db.count(table)
+    }
+
+    proc m_clear() {
+        db.clear(table)
+    }
+
+    ModelCls["db"] := db
+    ModelCls["create"] := m_create
+    ModelCls["find"] := m_find
+    ModelCls["find_or_fail"] := m_find_or_fail
+    ModelCls["all"] := m_all
+    ModelCls["where"] := m_where
+    ModelCls["query"] := m_query
+    ModelCls["update"] := m_update
+    ModelCls["update_or_fail"] := m_update_or_fail
+    ModelCls["delete"] := m_delete
+    ModelCls["count"] := m_count
+    ModelCls["clear"] := m_clear
+    return ModelCls
+}

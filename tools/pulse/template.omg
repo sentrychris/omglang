@@ -1,0 +1,1841 @@
+;;;omg
+
+# tools/pulse/template.omg — Jinja-style SSR HTML template engine for Pulse.
+#
+# Pure OMG, zero external dependencies beyond `std/str`, `std/json`, and
+# `std/path`. Features:
+#   - Auto-HTML XSS escaping (`{{ expr }}`) + raw unescaped output (`{{{ expr }}}`)
+#   - Comments (`{# ... #}`) and optional whitespace trimming (`{%- ... -%}`)
+#   - Full expression evaluator: literals, dotted/indexed traversal with graceful
+#     `none` on missing keys, logical/comparison/membership/arithmetic operators,
+#     list/dict literals, and pipe filter chains (`{{ name | trim | capitalize }}`)
+#   - Control flow: `{% if %}` / `{% elif %}` / `{% else %}` / `{% endif %}`,
+#     `{% for x in xs %}` & `{% for k, v in d %}` with `loop.*` and `{% else %}`,
+#     `{% set x = expr %}`
+#   - Multi-level template inheritance (`{% extends %}` + `{% block %}` +
+#     `{{ super() }}`) and partials (`{% include %}`)
+#   - Compiled AST caching + path-traversal-hardened disk template loading
+
+import "std/str" as str
+import "std/json" as json
+import "std/path" as path
+
+alloc _MAX_EXTENDS_DEPTH := 32
+alloc _MAX_INCLUDE_DEPTH := 64
+
+# === Safe HTML Markup & Escaping ============================================
+
+# Return true iff `v` is an internal safe-HTML markup wrapper.
+proc _is_safe_html(v) {
+    return type_of(v) == 6 and has_key(v, "__pulse_safe_html__") and v["__pulse_safe_html__"] == true
+}
+
+# Wrap `s` as already-safe HTML so `{{ ... }}` will not double-escape it.
+proc _mark_safe(s) {
+    return {__pulse_safe_html__: true, html: s}
+}
+
+# Unwrap a safe-HTML wrapper back to its underlying string; other values pass through.
+proc _unwrap_val(v) {
+    if _is_safe_html(v) {
+        return v["html"]
+    }
+    return v
+}
+
+# Convert any OMG value safely to text (`none` becomes `""`).
+proc _to_text(v) {
+    alloc u := _unwrap_val(v)
+    if u == none {
+        return ""
+    }
+    if type_of(u) == 4 {
+        return u
+    }
+    return "" + u
+}
+
+# Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) in linear time.
+# Safely converts non-strings via `"" + v` and returns `""` for `none`.
+proc escape_html(s) {
+    alloc text := _to_text(s)
+    alloc raw := string_bytes(text)
+    alloc n := length(raw)
+
+    # Fast path: scan bytes; return original string when no escaping is needed.
+    alloc first_esc := -1
+    for i in 0..n {
+        alloc b := raw[i]
+        if b == 38 or b == 60 or b == 62 or b == 34 or b == 39 {
+            first_esc := i
+            break
+        }
+    }
+    if first_esc < 0 {
+        return text
+    }
+
+    alloc out := raw[0:first_esc]
+    for i in first_esc..n {
+        alloc b := raw[i]
+        match b {
+            case 38 {
+                # & -> &amp;
+                append(out, 38)
+                append(out, 97)
+                append(out, 109)
+                append(out, 112)
+                append(out, 59)
+            }
+            case 60 {
+                # < -> &lt;
+                append(out, 38)
+                append(out, 108)
+                append(out, 116)
+                append(out, 59)
+            }
+            case 62 {
+                # > -> &gt;
+                append(out, 38)
+                append(out, 103)
+                append(out, 116)
+                append(out, 59)
+            }
+            case 34 {
+                # " -> &quot;
+                append(out, 38)
+                append(out, 113)
+                append(out, 117)
+                append(out, 111)
+                append(out, 116)
+                append(out, 59)
+            }
+            case 39 {
+                # ' -> &#39;
+                append(out, 38)
+                append(out, 35)
+                append(out, 51)
+                append(out, 57)
+                append(out, 59)
+            }
+            else {
+                append(out, b)
+            }
+        }
+    }
+    return bytes_to_string(out)
+}
+
+# === Template Lexer (Raw Text + Tags) =======================================
+
+proc _is_ws_byte(b) {
+    return b == 32 or b == 9 or b == 10 or b == 13
+}
+
+# Scan from `pos` inside a tag for closing delimiter `close1`/`close2` (and
+# optional `close3` when `close_len == 3`), skipping over quoted strings and
+# nested `{ ... }` braces when `track_braces` is true.
+# Returns `[close_pos, new_line]` or `[-1, line]` if unterminated.
+proc _find_tag_close(raw, n, start_pos, start_line, close1, close2, close3, close_len, track_braces) {
+    alloc pos := start_pos
+    alloc line := start_line
+    alloc in_str := 0
+    alloc brace_depth := 0
+
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 10 {
+            line += 1
+        }
+        if in_str != 0 {
+            if b == 92 and pos + 1 < n {
+                if raw[pos + 1] == 10 {
+                    line += 1
+                }
+                pos += 2
+                continue
+            }
+            if b == in_str {
+                in_str := 0
+            }
+            pos += 1
+            continue
+        }
+        if b == 34 or b == 39 {
+            in_str := b
+            pos += 1
+            continue
+        }
+        if track_braces and b == 123 {
+            brace_depth += 1
+            pos += 1
+            continue
+        }
+        if brace_depth == 0 {
+            if close_len == 3 {
+                if pos + 2 < n and b == close1 and raw[pos + 1] == close2 and raw[pos + 2] == close3 {
+                    return [pos, line]
+                }
+            } else {
+                if pos + 1 < n and b == close1 and raw[pos + 1] == close2 {
+                    return [pos, line]
+                }
+            }
+        }
+        if track_braces and b == 125 and brace_depth > 0 {
+            brace_depth -= 1
+        }
+        pos += 1
+    }
+    return [-1, line]
+}
+
+# Tokenize template source into a list of `{kind, value, line}` dicts:
+#   kind: "text" | "var" | "raw" | "stmt"
+proc _lex_template(source) {
+    alloc raw := string_bytes(source)
+    alloc n := length(raw)
+    alloc tokens := []
+    alloc pos := 0
+    alloc line := 1
+    alloc text_start := 0
+    alloc trim_next_text := false
+
+    proc flush_text(end_pos, trim_right_ws) {
+        if end_pos > text_start {
+            alloc seg := bytes_to_string(raw[text_start:end_pos])
+            if trim_next_text {
+                seg := str.trim_left(seg)
+                trim_next_text := false
+            }
+            if trim_right_ws {
+                seg := str.trim_right(seg)
+            }
+            if length(seg) > 0 {
+                append(tokens, {kind: "text", value: seg, line: line})
+            }
+        } elif trim_right_ws and length(tokens) > 0 and tokens[length(tokens) - 1].kind == "text" {
+            alloc prev := tokens[length(tokens) - 1]
+            prev.value := str.trim_right(prev.value)
+        }
+    }
+
+    loop pos < n {
+        alloc b := raw[pos]
+        if b == 10 {
+            line += 1
+            pos += 1
+            continue
+        }
+        if b == 123 and pos + 1 < n {
+            alloc nb := raw[pos + 1]
+            if nb == 35 {
+                # Comment: {# ... #}
+                alloc tag_line := line
+                alloc open_trim := pos + 2 < n and raw[pos + 2] == 45
+                flush_text(pos, open_trim)
+                alloc scan_pos := pos + (open_trim ? 3 : 2)
+                alloc close_pos := -1
+                loop scan_pos + 1 < n {
+                    if raw[scan_pos] == 10 {
+                        line += 1
+                    }
+                    if raw[scan_pos] == 35 and raw[scan_pos + 1] == 125 {
+                        close_pos := scan_pos
+                        break
+                    }
+                    scan_pos += 1
+                }
+                if close_pos < 0 {
+                    panic(f"TemplateError: unclosed comment '{{#' starting at line {tag_line}")
+                }
+                trim_next_text := close_pos > pos + 2 and raw[close_pos - 1] == 45
+                pos := close_pos + 2
+                text_start := pos
+                continue
+            }
+            if nb == 123 {
+                # Raw {{{ ... }}} or escaped {{ ... }}
+                alloc tag_line := line
+                alloc is_raw := pos + 2 < n and raw[pos + 2] == 123
+                if is_raw {
+                    alloc open_pos := pos + 3
+                    alloc found := _find_tag_close(raw, n, open_pos, line, 125, 125, 125, 3, true)
+                    alloc close_pos := found[0]
+                    if close_pos < 0 {
+                        panic(f"TemplateError: unclosed raw tag '{{{{{{' starting at line {tag_line}")
+                    }
+                    flush_text(pos, false)
+                    alloc inner := bytes_to_string(raw[open_pos:close_pos]) |> str.trim
+                    append(tokens, {kind: "raw", value: inner, line: tag_line})
+                    line := found[1]
+                    pos := close_pos + 3
+                    text_start := pos
+                    continue
+                } else {
+                    alloc open_pos := pos + 2
+                    alloc open_trim := open_pos + 1 < n and raw[open_pos] == 45 and _is_ws_byte(raw[open_pos + 1])
+                    if open_trim {
+                        open_pos += 1
+                    }
+                    alloc found := _find_tag_close(raw, n, open_pos, line, 125, 125, 0, 2, true)
+                    alloc close_pos := found[0]
+                    if close_pos < 0 {
+                        panic(f"TemplateError: unclosed expression tag '{{{{' starting at line {tag_line}")
+                    }
+                    alloc close_trim := close_pos > open_pos + 1 and raw[close_pos - 1] == 45 and _is_ws_byte(raw[close_pos - 2])
+                    alloc content_end := close_trim ? close_pos - 1 : close_pos
+                    flush_text(pos, open_trim)
+                    alloc inner := bytes_to_string(raw[open_pos:content_end]) |> str.trim
+                    append(tokens, {kind: "var", value: inner, line: tag_line})
+                    trim_next_text := close_trim
+                    line := found[1]
+                    pos := close_pos + 2
+                    text_start := pos
+                    continue
+                }
+            }
+            if nb == 37 {
+                # Control tag: {% ... %}
+                alloc tag_line := line
+                alloc open_pos := pos + 2
+                alloc open_trim := open_pos < n and raw[open_pos] == 45
+                if open_trim {
+                    open_pos += 1
+                }
+                alloc found := _find_tag_close(raw, n, open_pos, line, 37, 125, 0, 2, false)
+                alloc close_pos := found[0]
+                if close_pos < 0 {
+                    panic(f"TemplateError: unclosed control tag '{{%' starting at line {tag_line}")
+                }
+                alloc close_trim := close_pos > open_pos and raw[close_pos - 1] == 45
+                alloc content_end := close_trim ? close_pos - 1 : close_pos
+                flush_text(pos, open_trim)
+                alloc inner := bytes_to_string(raw[open_pos:content_end]) |> str.trim
+                append(tokens, {kind: "stmt", value: inner, line: tag_line})
+                trim_next_text := close_trim
+                line := found[1]
+                pos := close_pos + 2
+                text_start := pos
+                continue
+            }
+        }
+        pos += 1
+    }
+
+    flush_text(n, false)
+    return tokens
+}
+
+# === Expression Lexer & Recursive-Descent Parser ============================
+
+proc _is_ident_start(b) {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
+proc _is_ident_part(b) {
+    return _is_ident_start(b) or (b >= 48 and b <= 57)
+}
+
+# Tokenize a template expression or control tag body.
+proc _lex_expr(src, line) {
+    alloc raw := string_bytes(src)
+    alloc n := length(raw)
+    alloc toks := []
+    alloc i := 0
+
+    loop i < n {
+        alloc b := raw[i]
+        if _is_ws_byte(b) {
+            i += 1
+            continue
+        }
+
+        # String literal ("..." or '...')
+        if b == 34 or b == 39 {
+            alloc quote := b
+            i += 1
+            alloc buf := to_bytes([])
+            alloc closed := false
+            loop i < n {
+                alloc c := raw[i]
+                if c == quote {
+                    i += 1
+                    closed := true
+                    break
+                }
+                if c == 92 {
+                    i += 1
+                    if i >= n {
+                        panic(f"TemplateError: unterminated string escape at line {line}")
+                    }
+                    alloc esc := raw[i]
+                    i += 1
+                    match esc {
+                        case 110 { append(buf, 10) }
+                        case 114 { append(buf, 13) }
+                        case 116 { append(buf, 9) }
+                        case 92 { append(buf, 92) }
+                        case 34 { append(buf, 34) }
+                        case 39 { append(buf, 39) }
+                        case 48 { append(buf, 0) }
+                        else { append(buf, esc) }
+                    }
+                } else {
+                    append(buf, c)
+                    i += 1
+                }
+            }
+            if not closed {
+                panic(f"TemplateError: unterminated string literal at line {line}")
+            }
+            append(toks, {kind: "str", value: bytes_to_string(buf)})
+            continue
+        }
+
+        # Number literal (int or float)
+        if b >= 48 and b <= 57 {
+            alloc start := i
+            loop i < n and raw[i] >= 48 and raw[i] <= 57 {
+                i += 1
+            }
+            alloc is_flt := false
+            if i + 1 < n and raw[i] == 46 and raw[i + 1] >= 48 and raw[i + 1] <= 57 {
+                is_flt := true
+                i += 1
+                loop i < n and raw[i] >= 48 and raw[i] <= 57 {
+                    i += 1
+                }
+            }
+            alloc num_text := bytes_to_string(raw[start:i])
+            if is_flt {
+                append(toks, {kind: "float", value: float(num_text)})
+            } else {
+                append(toks, {kind: "int", value: int(num_text)})
+            }
+            continue
+        }
+
+        # Identifier or keyword
+        if _is_ident_start(b) {
+            alloc start := i
+            i += 1
+            loop i < n and _is_ident_part(raw[i]) {
+                i += 1
+            }
+            alloc word := bytes_to_string(raw[start:i])
+            match word {
+                case "true" { append(toks, {kind: "bool", value: true}) }
+                case "false" { append(toks, {kind: "bool", value: false}) }
+                case "none" { append(toks, {kind: "none", value: none}) }
+                case "and", "or", "not", "in" { append(toks, {kind: "kw", value: word}) }
+                else { append(toks, {kind: "ident", value: word}) }
+            }
+            continue
+        }
+
+        # Two-character operators
+        if i + 1 < n {
+            alloc nb := raw[i + 1]
+            if b == 61 and nb == 61 {
+                append(toks, {kind: "op", value: "=="})
+                i += 2
+                continue
+            }
+            if b == 33 and nb == 61 {
+                append(toks, {kind: "op", value: "!="})
+                i += 2
+                continue
+            }
+            if b == 60 and nb == 61 {
+                append(toks, {kind: "op", value: "<="})
+                i += 2
+                continue
+            }
+            if b == 62 and nb == 61 {
+                append(toks, {kind: "op", value: ">="})
+                i += 2
+                continue
+            }
+            if b == 47 and nb == 47 {
+                append(toks, {kind: "op", value: "//"})
+                i += 2
+                continue
+            }
+        }
+
+        # Single-character operators and punctuation
+        alloc ch := chr(b)
+        match ch {
+            case "<", ">", "+", "-", "*", "/", "%", "~", "|", ".", ",", ":", "(", ")", "[", "]", "{", "}", "=" {
+                append(toks, {kind: "op", value: ch})
+                i += 1
+            }
+            else {
+                panic(f"TemplateError: unexpected character '{ch}' in expression at line {line}")
+            }
+        }
+    }
+
+    append(toks, {kind: "eof", value: ""})
+    return toks
+}
+
+proc _ep_peek(p) {
+    return p.toks[p.pos]
+}
+
+proc _ep_peek_at(p, offset) {
+    alloc idx := p.pos + offset
+    if idx >= length(p.toks) {
+        return p.toks[length(p.toks) - 1]
+    }
+    return p.toks[idx]
+}
+
+proc _ep_next(p) {
+    alloc tok := p.toks[p.pos]
+    if tok.kind != "eof" {
+        p.pos += 1
+    }
+    return tok
+}
+
+proc _ep_match_op(p, op) {
+    alloc tok := _ep_peek(p)
+    if tok.kind == "op" and tok.value == op {
+        p.pos += 1
+        return true
+    }
+    return false
+}
+
+proc _ep_match_kw(p, kw) {
+    alloc tok := _ep_peek(p)
+    if tok.kind == "kw" and tok.value == kw {
+        p.pos += 1
+        return true
+    }
+    return false
+}
+
+proc _ep_expect_op(p, op) {
+    if not _ep_match_op(p, op) {
+        alloc got := _ep_peek(p)
+        panic(f"TemplateError: expected '{op}' near '{got.value}' at line {p.line}")
+    }
+}
+
+proc _parse_expr_or(p) {
+    alloc left := _parse_expr_and(p)
+    loop _ep_match_kw(p, "or") {
+        alloc right := _parse_expr_and(p)
+        left := {kind: "bin", op: "or", left: left, right: right}
+    }
+    return left
+}
+
+proc _parse_expr_and(p) {
+    alloc left := _parse_expr_not(p)
+    loop _ep_match_kw(p, "and") {
+        alloc right := _parse_expr_not(p)
+        left := {kind: "bin", op: "and", left: left, right: right}
+    }
+    return left
+}
+
+proc _parse_expr_not(p) {
+    if _ep_match_kw(p, "not") {
+        return {kind: "unary", op: "not", expr: _parse_expr_not(p)}
+    }
+    return _parse_expr_cmp(p)
+}
+
+proc _parse_expr_cmp(p) {
+    alloc left := _parse_expr_add(p)
+    loop true {
+        alloc tok := _ep_peek(p)
+        if tok.kind == "op" and (tok.value == "==" or tok.value == "!=" or tok.value == "<" or tok.value == "<=" or tok.value == ">" or tok.value == ">=") {
+            _ep_next(p)
+            alloc right := _parse_expr_add(p)
+            left := {kind: "bin", op: tok.value, left: left, right: right}
+        } elif tok.kind == "kw" and tok.value == "in" {
+            _ep_next(p)
+            alloc right := _parse_expr_add(p)
+            left := {kind: "bin", op: "in", left: left, right: right}
+        } elif tok.kind == "kw" and tok.value == "not" {
+            alloc nxt := _ep_peek_at(p, 1)
+            if nxt.kind == "kw" and nxt.value == "in" {
+                _ep_next(p)
+                _ep_next(p)
+                alloc right := _parse_expr_add(p)
+                left := {kind: "bin", op: "not in", left: left, right: right}
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+proc _parse_expr_add(p) {
+    alloc left := _parse_expr_mul(p)
+    loop true {
+        alloc tok := _ep_peek(p)
+        if tok.kind == "op" and (tok.value == "+" or tok.value == "-" or tok.value == "~") {
+            _ep_next(p)
+            alloc right := _parse_expr_mul(p)
+            left := {kind: "bin", op: tok.value, left: left, right: right}
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+proc _parse_expr_mul(p) {
+    alloc left := _parse_expr_filter(p)
+    loop true {
+        alloc tok := _ep_peek(p)
+        if tok.kind == "op" and (tok.value == "*" or tok.value == "/" or tok.value == "//" or tok.value == "%") {
+            _ep_next(p)
+            alloc right := _parse_expr_filter(p)
+            left := {kind: "bin", op: tok.value, left: left, right: right}
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+proc _parse_expr_filter(p) {
+    alloc expr := _parse_expr_unary(p)
+    loop _ep_match_op(p, "|") {
+        alloc name_tok := _ep_next(p)
+        if name_tok.kind != "ident" {
+            panic(f"TemplateError: expected filter name after '|' at line {p.line}")
+        }
+        alloc fargs := []
+        if _ep_match_op(p, "(") {
+            if not _ep_match_op(p, ")") {
+                loop true {
+                    append(fargs, _parse_expr_or(p))
+                    if _ep_match_op(p, ",") {
+                        if _ep_peek(p).kind == "op" and _ep_peek(p).value == ")" {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                _ep_expect_op(p, ")")
+            }
+        }
+        expr := {kind: "filter", expr: expr, name: name_tok.value, args: fargs}
+    }
+    return expr
+}
+
+proc _parse_expr_unary(p) {
+    alloc tok := _ep_peek(p)
+    if tok.kind == "op" and (tok.value == "-" or tok.value == "+") {
+        _ep_next(p)
+        return {kind: "unary", op: tok.value, expr: _parse_expr_unary(p)}
+    }
+    return _parse_expr_postfix(p)
+}
+
+proc _parse_expr_postfix(p) {
+    alloc node := _parse_expr_primary(p)
+    loop true {
+        if _ep_match_op(p, ".") {
+            alloc attr_tok := _ep_next(p)
+            if attr_tok.kind != "ident" and attr_tok.kind != "kw" {
+                panic(f"TemplateError: expected attribute name after '.' at line {p.line}")
+            }
+            node := {kind: "attr", obj: node, name: attr_tok.value}
+        } elif _ep_match_op(p, "[") {
+            alloc idx := _parse_expr_or(p)
+            _ep_expect_op(p, "]")
+            node := {kind: "index", obj: node, idx: idx}
+        } elif _ep_match_op(p, "(") {
+            alloc cargs := []
+            if not _ep_match_op(p, ")") {
+                loop true {
+                    append(cargs, _parse_expr_or(p))
+                    if _ep_match_op(p, ",") {
+                        if _ep_peek(p).kind == "op" and _ep_peek(p).value == ")" {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                _ep_expect_op(p, ")")
+            }
+            node := {kind: "call", callee: node, args: cargs}
+        } else {
+            break
+        }
+    }
+    return node
+}
+
+proc _parse_expr_primary(p) {
+    alloc tok := _ep_peek(p)
+    match tok.kind {
+        case "int", "float", "str", "bool", "none" {
+            _ep_next(p)
+            return {kind: "lit", value: tok.value}
+        }
+        case "ident" {
+            _ep_next(p)
+            return {kind: "ident", name: tok.value}
+        }
+        case "op" {
+            if tok.value == "(" {
+                _ep_next(p)
+                alloc inner := _parse_expr_or(p)
+                _ep_expect_op(p, ")")
+                return inner
+            }
+            if tok.value == "[" {
+                _ep_next(p)
+                alloc elems := []
+                if not _ep_match_op(p, "]") {
+                    loop true {
+                        append(elems, _parse_expr_or(p))
+                        if _ep_match_op(p, ",") {
+                            if _ep_peek(p).kind == "op" and _ep_peek(p).value == "]" {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    _ep_expect_op(p, "]")
+                }
+                return {kind: "list", items: elems}
+            }
+            if tok.value == "{" {
+                _ep_next(p)
+                alloc pairs := []
+                if not _ep_match_op(p, "}") {
+                    loop true {
+                        alloc ktok := _ep_peek(p)
+                        alloc key_expr := none
+                        if ktok.kind == "ident" or ktok.kind == "kw" {
+                            _ep_next(p)
+                            key_expr := {kind: "lit", value: ktok.value}
+                        } else {
+                            key_expr := _parse_expr_or(p)
+                        }
+                        _ep_expect_op(p, ":")
+                        alloc val_expr := _parse_expr_or(p)
+                        append(pairs, [key_expr, val_expr])
+                        if _ep_match_op(p, ",") {
+                            if _ep_peek(p).kind == "op" and _ep_peek(p).value == "}" {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    _ep_expect_op(p, "}")
+                }
+                return {kind: "dict", pairs: pairs}
+            }
+        }
+    }
+    panic(f"TemplateError: unexpected token '{tok.value}' in expression at line {p.line}")
+    return none
+}
+
+# Parse a complete standalone expression string into an AST node.
+proc _parse_expression(src, line) {
+    if length(str.trim(src)) == 0 {
+        panic(f"TemplateError: empty expression at line {line}")
+    }
+    alloc p := {toks: _lex_expr(src, line), pos: 0, line: line}
+    alloc node := _parse_expr_or(p)
+    if _ep_peek(p).kind != "eof" {
+        panic(f"TemplateError: unexpected trailing token '{_ep_peek(p).value}' at line {line}")
+    }
+    return node
+}
+
+# === Template AST Compiler ==================================================
+
+# Parse a control tag body string into a structured command dict.
+proc _parse_stmt_tag(src, line) {
+    alloc toks := _lex_expr(src, line)
+    alloc p := {toks: toks, pos: 0, line: line}
+    alloc head := _ep_next(p)
+    if head.kind != "ident" {
+        panic(f"TemplateError: expected tag keyword at line {line}")
+    }
+    alloc tag := head.value
+
+    if tag == "if" {
+        alloc cond := _parse_expr_or(p)
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'if' tag at line {line}")
+        }
+        return {tag: "if", cond: cond, line: line}
+    }
+
+    if tag == "elif" {
+        alloc cond := _parse_expr_or(p)
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'elif' tag at line {line}")
+        }
+        return {tag: "elif", cond: cond, line: line}
+    }
+
+    if tag == "else" {
+        if _ep_peek(p).kind == "ident" and _ep_peek(p).value == "if" {
+            _ep_next(p)
+            alloc cond := _parse_expr_or(p)
+            if _ep_peek(p).kind != "eof" {
+                panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'else if' tag at line {line}")
+            }
+            return {tag: "elif", cond: cond, line: line}
+        }
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'else' tag at line {line}")
+        }
+        return {tag: "else", line: line}
+    }
+
+    if tag == "endif" or tag == "endfor" {
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in '{tag}' tag at line {line}")
+        }
+        return {tag: tag, line: line}
+    }
+
+    if tag == "for" {
+        alloc v1 := _ep_next(p)
+        if v1.kind != "ident" {
+            panic(f"TemplateError: expected loop variable name in 'for' tag at line {line}")
+        }
+        alloc v2 := none
+        if _ep_match_op(p, ",") {
+            alloc v2_tok := _ep_next(p)
+            if v2_tok.kind != "ident" {
+                panic(f"TemplateError: expected second loop variable in 'for' tag at line {line}")
+            }
+            v2 := v2_tok.value
+        }
+        if not _ep_match_kw(p, "in") {
+            panic(f"TemplateError: expected 'in' in 'for' tag at line {line}")
+        }
+        alloc iter_expr := _parse_expr_or(p)
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'for' tag at line {line}")
+        }
+        return {tag: "for", var1: v1.value, var2: v2, iter: iter_expr, line: line}
+    }
+
+    if tag == "set" {
+        alloc nm := _ep_next(p)
+        if nm.kind != "ident" {
+            panic(f"TemplateError: expected variable name in 'set' tag at line {line}")
+        }
+        _ep_expect_op(p, "=")
+        alloc val_expr := _parse_expr_or(p)
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'set' tag at line {line}")
+        }
+        return {tag: "set", name: nm.value, expr: val_expr, line: line}
+    }
+
+    if tag == "extends" {
+        alloc tpl_expr := _parse_expr_or(p)
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'extends' tag at line {line}")
+        }
+        return {tag: "extends", expr: tpl_expr, line: line}
+    }
+
+    if tag == "include" {
+        alloc tpl_expr := _parse_expr_or(p)
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'include' tag at line {line}")
+        }
+        return {tag: "include", expr: tpl_expr, line: line}
+    }
+
+    if tag == "block" {
+        alloc bnm := _ep_next(p)
+        if bnm.kind != "ident" {
+            panic(f"TemplateError: expected block name after 'block' at line {line}")
+        }
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'block' tag at line {line}")
+        }
+        return {tag: "block", name: bnm.value, line: line}
+    }
+
+    if tag == "endblock" {
+        alloc end_name := none
+        if _ep_peek(p).kind == "ident" {
+            end_name := _ep_next(p).value
+        }
+        if _ep_peek(p).kind != "eof" {
+            panic(f"TemplateError: unexpected token '{_ep_peek(p).value}' in 'endblock' tag at line {line}")
+        }
+        return {tag: "endblock", name: end_name, line: line}
+    }
+
+    panic(f"TemplateError: unknown tag '{tag}' at line {line}")
+    return none
+}
+
+# Parse a list of nodes until one of the stop tag names in `stop_tags` is reached.
+# Returns `[nodes, stop_cmd]` where `stop_cmd` is `none` if EOF was reached.
+proc _parse_nodes(tp, stop_tags) {
+    alloc nodes := []
+    alloc n := length(tp.tokens)
+
+    loop tp.pos < n {
+        alloc tok := tp.tokens[tp.pos]
+        tp.pos += 1
+
+        if tok.kind == "text" {
+            append(nodes, {kind: "text", value: tok.value})
+            continue
+        }
+        if tok.kind == "var" {
+            append(nodes, {kind: "var", expr: _parse_expression(tok.value, tok.line), raw: false, line: tok.line})
+            continue
+        }
+        if tok.kind == "raw" {
+            append(nodes, {kind: "var", expr: _parse_expression(tok.value, tok.line), raw: true, line: tok.line})
+            continue
+        }
+
+        # Control tag
+        alloc cmd := _parse_stmt_tag(tok.value, tok.line)
+        alloc tag := cmd.tag
+
+        if tag in stop_tags {
+            return [nodes, cmd]
+        }
+
+        if tag == "if" {
+            alloc branches := []
+            alloc else_body := []
+            alloc cur_cond := cmd.cond
+            alloc done_if := false
+
+            loop not done_if {
+                alloc res := _parse_nodes(tp, ["elif", "else", "endif"])
+                alloc body := res[0]
+                alloc stop := res[1]
+                if stop == none {
+                    panic(f"TemplateError: unclosed 'if' tag starting at line {cmd.line}")
+                }
+                append(branches, [cur_cond, body])
+                if stop.tag == "elif" {
+                    cur_cond := stop.cond
+                } elif stop.tag == "else" {
+                    alloc eres := _parse_nodes(tp, ["endif"])
+                    if eres[1] == none {
+                        panic(f"TemplateError: unclosed 'if' tag starting at line {cmd.line}")
+                    }
+                    else_body := eres[0]
+                    done_if := true
+                } else {
+                    done_if := true
+                }
+            }
+            append(nodes, {kind: "if", branches: branches, else_body: else_body, line: cmd.line})
+            continue
+        }
+
+        if tag == "for" {
+            alloc res := _parse_nodes(tp, ["else", "endfor"])
+            alloc body := res[0]
+            alloc stop := res[1]
+            if stop == none {
+                panic(f"TemplateError: unclosed 'for' tag starting at line {cmd.line}")
+            }
+            alloc else_body := []
+            if stop.tag == "else" {
+                alloc eres := _parse_nodes(tp, ["endfor"])
+                if eres[1] == none {
+                    panic(f"TemplateError: unclosed 'for' tag starting at line {cmd.line}")
+                }
+                else_body := eres[0]
+            }
+            append(nodes, {
+                kind: "for",
+                var1: cmd.var1,
+                var2: cmd.var2,
+                iter: cmd.iter,
+                body: body,
+                else_body: else_body,
+                line: cmd.line,
+            })
+            continue
+        }
+
+        if tag == "set" {
+            append(nodes, {kind: "set", name: cmd.name, expr: cmd.expr, line: cmd.line})
+            continue
+        }
+
+        if tag == "include" {
+            append(nodes, {kind: "include", expr: cmd.expr, line: cmd.line})
+            continue
+        }
+
+        if tag == "extends" {
+            if tp.extends_expr != none {
+                panic(f"TemplateError: multiple 'extends' tags at line {cmd.line}")
+            }
+            tp.extends_expr := cmd.expr
+            continue
+        }
+
+        if tag == "block" {
+            alloc bname := cmd.name
+            alloc res := _parse_nodes(tp, ["endblock"])
+            alloc bbody := res[0]
+            alloc stop := res[1]
+            if stop == none {
+                panic(f"TemplateError: unclosed 'block {bname}' starting at line {cmd.line}")
+            }
+            if stop.name != none and stop.name != bname {
+                panic(f"TemplateError: 'endblock {stop.name}' does not match 'block {bname}' at line {stop.line}")
+            }
+            if has_key(tp.blocks, bname) {
+                panic(f"TemplateError: duplicate block '{bname}' at line {cmd.line}")
+            }
+            tp.blocks[bname] := bbody
+            append(nodes, {kind: "block", name: bname, body: bbody, line: cmd.line})
+            continue
+        }
+
+        panic(f"TemplateError: unexpected '{tag}' tag at line {cmd.line}")
+    }
+
+    return [nodes, none]
+}
+
+# Compile a template source string into a reusable AST dict.
+proc _compile_template(source) {
+    alloc tokens := _lex_template(source)
+    alloc tp := {tokens: tokens, pos: 0, extends_expr: none, blocks: {}}
+    alloc res := _parse_nodes(tp, [])
+    return {
+        nodes: res[0],
+        extends_expr: tp.extends_expr,
+        blocks: tp.blocks,
+    }
+}
+
+# === Built-In Pipe Filters ==================================================
+
+proc _is_truthy(v) {
+    if _is_safe_html(v) {
+        return length(v["html"]) > 0
+    }
+    if v {
+        return true
+    }
+    return false
+}
+
+proc _flt_upper(val, fargs) {
+    return str.to_upper(_to_text(val))
+}
+
+proc _flt_lower(val, fargs) {
+    return str.to_lower(_to_text(val))
+}
+
+proc _flt_trim(val, fargs) {
+    return str.trim(_to_text(val))
+}
+
+proc _flt_capitalize(val, fargs) {
+    return str.capitalize(_to_text(val))
+}
+
+proc _flt_title(val, fargs) {
+    alloc words := str.split(_to_text(val), " ")
+    alloc out := [str.capitalize(w) for w in words]
+    return list_join(out, " ")
+}
+
+proc _flt_default(val, fargs) {
+    alloc fallback := length(fargs) >= 1 ? fargs[0] : ""
+    if length(fargs) >= 2 {
+        if _is_truthy(fargs[1]) {
+            return _is_truthy(val) ? val : fallback
+        }
+        return val == none ? fallback : val
+    }
+    if val == none or val == "" {
+        return fallback
+    }
+    return val
+}
+
+proc _flt_length(val, fargs) {
+    alloc u := _unwrap_val(val)
+    alloc t := type_of(u)
+    if t == 4 or t == 5 or t == 6 {
+        return length(u)
+    }
+    return 0
+}
+
+# Serialize to valid JSON with HTML-sensitive characters (`<`, `>`, `&`, `'`)
+# escaped as `\u00XX` so output is XSS-safe inside `<script>` tags and marked safe.
+proc _flt_json(val, fargs) {
+    alloc raw_json := json.stringify(_unwrap_val(val))
+    alloc safe_json := raw_json |>
+    str.replace_all("<", "\\u003c") |>
+    str.replace_all(">", "\\u003e") |>
+    str.replace_all("&", "\\u0026") |>
+    str.replace_all("'", "\\u0027")
+    return _mark_safe(safe_json)
+}
+
+proc _flt_truncate(val, fargs) {
+    alloc s := _to_text(val)
+    alloc lim := length(fargs) >= 1 ? int(fargs[0]) : 255
+    alloc suffix := length(fargs) >= 2 ? _to_text(fargs[1]) : "..."
+    if length(s) <= lim {
+        return s
+    }
+    if lim <= 0 {
+        return ""
+    }
+    alloc slen := length(suffix)
+    if lim <= slen {
+        return suffix[0:lim]
+    }
+    return s[0:lim - slen] + suffix
+}
+
+proc _flt_replace(val, fargs) {
+    if length(fargs) < 2 {
+        panic("TemplateError: 'replace' filter expects 2 arguments (old, new)")
+    }
+    return str.replace_all(_to_text(val), _to_text(fargs[0]), _to_text(fargs[1]))
+}
+
+proc _flt_join(val, fargs) {
+    alloc sep := length(fargs) >= 1 ? _to_text(fargs[0]) : ""
+    if type_of(val) != 5 {
+        return _to_text(val)
+    }
+    return str.join(val, sep)
+}
+
+proc _flt_safe(val, fargs) {
+    return _mark_safe(_to_text(val))
+}
+
+proc _flt_escape(val, fargs) {
+    return _mark_safe(escape_html(val))
+}
+
+proc _flt_abs(val, fargs) {
+    return abs(val)
+}
+
+proc _flt_int(val, fargs) {
+    if val == none {
+        return 0
+    }
+    return int(val)
+}
+
+proc _flt_float(val, fargs) {
+    if val == none {
+        return 0.0
+    }
+    return float(val)
+}
+
+proc _flt_string(val, fargs) {
+    return _to_text(val)
+}
+
+proc _flt_first(val, fargs) {
+    alloc t := type_of(val)
+    if (t == 4 or t == 5) and length(val) > 0 {
+        return val[0]
+    }
+    return none
+}
+
+proc _flt_last(val, fargs) {
+    alloc t := type_of(val)
+    if (t == 4 or t == 5) and length(val) > 0 {
+        return val[length(val) - 1]
+    }
+    return none
+}
+
+proc _flt_reverse(val, fargs) {
+    alloc t := type_of(val)
+    if t == 4 {
+        return str.reverse(val)
+    }
+    if t == 5 {
+        return val[::-1]
+    }
+    return val
+}
+
+proc _flt_keys(val, fargs) {
+    if type_of(val) == 6 {
+        return dict_keys(val)
+    }
+    return []
+}
+
+proc _flt_items(val, fargs) {
+    if type_of(val) == 6 {
+        return [[k, val[k]] for k in dict_keys(val)]
+    }
+    return []
+}
+
+proc _default_filters() {
+    return {
+        upper: _flt_upper,
+        lower: _flt_lower,
+        trim: _flt_trim,
+        capitalize: _flt_capitalize,
+        title: _flt_title,
+        default: _flt_default,
+        d: _flt_default,
+        length: _flt_length,
+        json: _flt_json,
+        truncate: _flt_truncate,
+        replace: _flt_replace,
+        join: _flt_join,
+        safe: _flt_safe,
+        escape: _flt_escape,
+        e: _flt_escape,
+        abs: _flt_abs,
+        int: _flt_int,
+        float: _flt_float,
+        string: _flt_string,
+        first: _flt_first,
+        last: _flt_last,
+        reverse: _flt_reverse,
+        keys: _flt_keys,
+        items: _flt_items,
+    }
+}
+
+# === Expression & Template Evaluator ========================================
+
+proc _scope_get(scopes, name) {
+    alloc i := length(scopes) - 1
+    loop i >= 0 {
+        alloc frame := scopes[i]
+        if has_key(frame, name) {
+            return frame[name]
+        }
+        i -= 1
+    }
+    return none
+}
+
+proc _scope_set(scopes, name, val) {
+    scopes[length(scopes) - 1][name] := val
+}
+
+proc _eval_in(needle, haystack) {
+    if haystack == none {
+        return false
+    }
+    alloc ht := type_of(haystack)
+    if ht == 4 {
+        return str_find(haystack, _to_text(needle)) >= 0
+    }
+    if ht == 5 {
+        return needle in haystack
+    }
+    if ht == 6 {
+        return has_key(haystack, _to_text(needle))
+    }
+    return false
+}
+
+proc _eval_order(op, l, r) {
+    alloc lt := type_of(l)
+    alloc rt := type_of(r)
+    alloc both_num := (lt == 2 or lt == 3) and (rt == 2 or rt == 3)
+    alloc both_str := lt == 4 and rt == 4
+    if not both_num and not both_str {
+        return false
+    }
+    match op {
+        case "<" { return l < r }
+        case "<=" { return l <= r }
+        case ">" { return l > r }
+        case ">=" { return l >= r }
+    }
+    return false
+}
+
+proc _invoke_callable(fn, cargs) {
+    alloc n := length(cargs)
+    match n {
+        case 0 { return fn() }
+        case 1 { return fn(cargs[0]) }
+        case 2 { return fn(cargs[0], cargs[1]) }
+        case 3 { return fn(cargs[0], cargs[1], cargs[2]) }
+        case 4 { return fn(cargs[0], cargs[1], cargs[2], cargs[3]) }
+        case 5 { return fn(cargs[0], cargs[1], cargs[2], cargs[3], cargs[4]) }
+        case 6 { return fn(cargs[0], cargs[1], cargs[2], cargs[3], cargs[4], cargs[5]) }
+        else { panic("TemplateError: too many arguments in template function call") }
+    }
+    return none
+}
+
+proc _eval_range_builtin(cargs) {
+    alloc n := length(cargs)
+    if n == 1 {
+        return 0..int(cargs[0])
+    }
+    if n == 2 {
+        return int(cargs[0])..int(cargs[1])
+    }
+    if n == 3 {
+        alloc start := int(cargs[0])
+        alloc stop := int(cargs[1])
+        alloc step := int(cargs[2])
+        if step == 0 {
+            panic("TemplateError: range() step cannot be zero")
+        }
+        alloc res := []
+        alloc cur := start
+        if step > 0 {
+            loop cur < stop {
+                append(res, cur)
+                cur += step
+            }
+        } else {
+            loop cur > stop {
+                append(res, cur)
+                cur += step
+            }
+        }
+        return res
+    }
+    panic("TemplateError: range() expects 1 to 3 arguments")
+    return []
+}
+
+proc _eval_expr(node, state) {
+    match node.kind {
+        case "lit" {
+            return node.value
+        }
+        case "ident" {
+            return _scope_get(state.scopes, node.name)
+        }
+        case "list" {
+            return [_eval_expr(item, state) for item in node.items]
+        }
+        case "dict" {
+            alloc d := {}
+            for pair in node.pairs {
+                alloc k := _to_text(_eval_expr(pair[0], state))
+                d[k] := _eval_expr(pair[1], state)
+            }
+            return d
+        }
+        case "attr" {
+            alloc obj := _eval_expr(node.obj, state)
+            if obj == none or type_of(obj) != 6 {
+                return none
+            }
+            if has_key(obj, node.name) {
+                return obj[node.name]
+            }
+            return none
+        }
+        case "index" {
+            alloc obj := _eval_expr(node.obj, state)
+            alloc idx := _eval_expr(node.idx, state)
+            if obj == none or idx == none {
+                return none
+            }
+            alloc ot := type_of(obj)
+            if ot == 6 {
+                alloc k := _to_text(idx)
+                return has_key(obj, k) ? obj[k] : none
+            }
+            if ot == 5 or ot == 4 {
+                if type_of(idx) != 2 {
+                    return none
+                }
+                alloc n := length(obj)
+                alloc pos := idx < 0 ? n + idx : idx
+                if pos < 0 or pos >= n {
+                    return none
+                }
+                return obj[pos]
+            }
+            return none
+        }
+        case "unary" {
+            alloc val := _unwrap_val(_eval_expr(node.expr, state))
+            match node.op {
+                case "not" { return not _is_truthy(val) }
+                case "-" { return -val }
+                case "+" { return +val }
+            }
+            return none
+        }
+        case "bin" {
+            alloc op := node.op
+            if op == "or" {
+                alloc lv := _eval_expr(node.left, state)
+                if _is_truthy(lv) {
+                    return lv
+                }
+                return _eval_expr(node.right, state)
+            }
+            if op == "and" {
+                alloc lv := _eval_expr(node.left, state)
+                if not _is_truthy(lv) {
+                    return lv
+                }
+                return _eval_expr(node.right, state)
+            }
+            alloc l := _unwrap_val(_eval_expr(node.left, state))
+            alloc r := _unwrap_val(_eval_expr(node.right, state))
+            match op {
+                case "==" { return l == r }
+                case "!=" { return l != r }
+                case "<", "<=", ">", ">=" { return _eval_order(op, l, r) }
+                case "in" { return _eval_in(l, r) }
+                case "not in" { return not _eval_in(l, r) }
+                case "~" { return _to_text(l) + _to_text(r) }
+                case "+" {
+                    if type_of(l) == 4 or type_of(r) == 4 {
+                        return _to_text(l) + _to_text(r)
+                    }
+                    if type_of(l) == 5 and type_of(r) == 5 {
+                        return l + r
+                    }
+                    return l + r
+                }
+                case "-" { return l - r }
+                case "*" { return l * r }
+                case "/" {
+                    if r == 0 {
+                        panic("TemplateError: division by zero")
+                    }
+                    return l / r
+                }
+                case "//" {
+                    if r == 0 {
+                        panic("TemplateError: division by zero")
+                    }
+                    return l // r
+                }
+                case "%" {
+                    if r == 0 {
+                        panic("TemplateError: modulo by zero")
+                    }
+                    return l % r
+                }
+            }
+            return none
+        }
+        case "filter" {
+            alloc val := _eval_expr(node.expr, state)
+            alloc fargs := [_unwrap_val(_eval_expr(a, state)) for a in node.args]
+            alloc filters := state.engine.filters
+            if not has_key(filters, node.name) {
+                panic(f"TemplateError: unknown filter '{node.name}'")
+            }
+            alloc fn := filters[node.name]
+            alloc pass_val := node.name == "safe" ? val : _unwrap_val(val)
+            return fn(pass_val, fargs)
+        }
+        case "call" {
+            if node.callee.kind == "ident" and node.callee.name == "super" and length(node.args) == 0 {
+                return _render_super(state)
+            }
+            alloc cargs := [_unwrap_val(_eval_expr(a, state)) for a in node.args]
+            if node.callee.kind == "ident" {
+                alloc bound := _scope_get(state.scopes, node.callee.name)
+                if bound == none and node.callee.name == "range" {
+                    return _eval_range_builtin(cargs)
+                }
+                if bound != none {
+                    return _invoke_callable(bound, cargs)
+                }
+                panic(f"TemplateError: undefined function '{node.callee.name}'")
+            }
+            alloc fn := _eval_expr(node.callee, state)
+            if fn == none {
+                panic("TemplateError: cannot call 'none'")
+            }
+            return _invoke_callable(fn, cargs)
+        }
+    }
+    return none
+}
+
+# Render parent block implementation for `{{ super() }}`.
+proc _render_super(state) {
+    alloc bs := state.active_blocks
+    if length(bs) == 0 {
+        panic("TemplateError: super() called outside of a block")
+    }
+    alloc cur := bs[length(bs) - 1]
+    alloc stack := state.block_stacks[cur.name]
+    alloc next_depth := cur.depth + 1
+    if next_depth >= length(stack) {
+        return _mark_safe("")
+    }
+    alloc sub_out := []
+    append(bs, {name: cur.name, depth: next_depth})
+    try {
+        _render_nodes(stack[next_depth], state, sub_out)
+    } finally {
+        list_pop(bs)
+    }
+    return _mark_safe(list_join(sub_out, ""))
+}
+
+# Execute a list of template AST nodes, appending output chunks to `out`.
+proc _render_nodes(nodes, state, out) {
+    for node in nodes {
+        match node.kind {
+            case "text" {
+                append(out, node.value)
+            }
+            case "var" {
+                alloc val := _eval_expr(node.expr, state)
+                if node.raw or _is_safe_html(val) {
+                    append(out, _to_text(val))
+                } else {
+                    append(out, escape_html(val))
+                }
+            }
+            case "set" {
+                _scope_set(state.scopes, node.name, _eval_expr(node.expr, state))
+            }
+            case "if" {
+                alloc taken := false
+                for branch in node.branches {
+                    if _is_truthy(_eval_expr(branch[0], state)) {
+                        _render_nodes(branch[1], state, out)
+                        taken := true
+                        break
+                    }
+                }
+                if not taken and length(node.else_body) > 0 {
+                    _render_nodes(node.else_body, state, out)
+                }
+            }
+            case "for" {
+                alloc seq := _unwrap_val(_eval_expr(node.iter, state))
+                alloc entries := []
+                alloc st := type_of(seq)
+
+                if st == 6 {
+                    for k in dict_keys(seq) {
+                        if node.var2 != none {
+                            append(entries, [k, seq[k]])
+                        } else {
+                            append(entries, [k, none])
+                        }
+                    }
+                } elif st == 5 {
+                    for idx, item in seq {
+                        if node.var2 != none {
+                            if type_of(item) == 5 and length(item) >= 2 {
+                                append(entries, [item[0], item[1]])
+                            } else {
+                                append(entries, [idx, item])
+                            }
+                        } else {
+                            append(entries, [item, none])
+                        }
+                    }
+                } elif st == 4 {
+                    for idx, ch in seq {
+                        if node.var2 != none {
+                            append(entries, [idx, ch])
+                        } else {
+                            append(entries, [ch, none])
+                        }
+                    }
+                }
+
+                alloc total := length(entries)
+                if total == 0 {
+                    if length(node.else_body) > 0 {
+                        _render_nodes(node.else_body, state, out)
+                    }
+                } else {
+                    alloc frame := {}
+                    append(state.scopes, frame)
+                    try {
+                        for idx in 0..total {
+                            alloc entry := entries[idx]
+                            frame[node.var1] := entry[0]
+                            if node.var2 != none {
+                                frame[node.var2] := entry[1]
+                            }
+                            frame["loop"] := {
+                                index: idx + 1,
+                                index0: idx,
+                                first: idx == 0,
+                                last: idx == total - 1,
+                                length: total,
+                                revindex: total - idx,
+                                revindex0: total - 1 - idx,
+                            }
+                            _render_nodes(node.body, state, out)
+                        }
+                    } finally {
+                        list_pop(state.scopes)
+                    }
+                }
+            }
+            case "block" {
+                alloc bname := node.name
+                alloc body := node.body
+                if has_key(state.block_stacks, bname) and length(state.block_stacks[bname]) > 0 {
+                    body := state.block_stacks[bname][0]
+                }
+                append(state.active_blocks, {name: bname, depth: 0})
+                try {
+                    _render_nodes(body, state, out)
+                } finally {
+                    list_pop(state.active_blocks)
+                }
+            }
+            case "include" {
+                if state.include_depth >= _MAX_INCLUDE_DEPTH {
+                    panic("TemplateError: maximum template include depth exceeded")
+                }
+                alloc inc_name := _to_text(_eval_expr(node.expr, state))
+                alloc inc_ast := state.engine._load_ast(inc_name)
+                alloc rendered := _render_ast(state.engine, inc_ast, state.scopes, state.include_depth + 1)
+                append(out, rendered)
+            }
+        }
+    }
+}
+
+# Resolve template inheritance chain (`{% extends %}`), assemble multi-level
+# block override stacks, apply child top-level `{% set %}` nodes, and render.
+proc _render_ast(engine, leaf_ast, scopes, include_depth) {
+    alloc chain := [leaf_ast]
+    alloc seen_names := {}
+    alloc cur := leaf_ast
+
+    # Build temporary probe state for evaluating `extends` expressions.
+    alloc probe_state := {
+        engine: engine,
+        scopes: scopes,
+        block_stacks: {},
+        active_blocks: [],
+        include_depth: include_depth,
+    }
+
+    loop cur.extends_expr != none {
+        if length(chain) >= _MAX_EXTENDS_DEPTH {
+            panic("TemplateError: maximum template inheritance depth exceeded")
+        }
+        alloc parent_name := _to_text(_eval_expr(cur.extends_expr, probe_state))
+        if has_key(seen_names, parent_name) {
+            panic(f"TemplateError: circular template inheritance involving '{parent_name}'")
+        }
+        seen_names[parent_name] := true
+        alloc parent_ast := engine._load_ast(parent_name)
+        append(chain, parent_ast)
+        cur := parent_ast
+    }
+
+    # Build block override stacks ordered most-derived -> root.
+    alloc block_stacks := {}
+    for tpl_ast in chain {
+        for bname in dict_keys(tpl_ast.blocks) {
+            if not has_key(block_stacks, bname) {
+                block_stacks[bname] := []
+            }
+            append(block_stacks[bname], tpl_ast.blocks[bname])
+        }
+    }
+
+    alloc state := {
+        engine: engine,
+        scopes: scopes,
+        block_stacks: block_stacks,
+        active_blocks: [],
+        include_depth: include_depth,
+    }
+
+    # Execute top-level `{% set %}` statements from child templates (base -> leaf)
+    # so child variables are visible to parent layout templates.
+    alloc ci := length(chain) - 2
+    loop ci >= 0 {
+        for n in chain[ci].nodes {
+            if n.kind == "set" {
+                _scope_set(state.scopes, n.name, _eval_expr(n.expr, state))
+            }
+        }
+        ci -= 1
+    }
+
+    alloc root_ast := chain[length(chain) - 1]
+    alloc out := []
+    _render_nodes(root_ast.nodes, state, out)
+    return list_join(out, "")
+}
+
+# === Path-Traversal Protection ==============================================
+
+# Validate and resolve `rel_name` strictly inside `root_dir`.
+# Rejects NUL bytes, absolute paths, drive prefixes, and any `..` segment.
+proc _safe_resolve_template_path(root_dir, rel_name) {
+    if type_of(rel_name) != 4 or length(rel_name) == 0 {
+        panic("TemplateError: template name must be a non-empty string")
+    }
+    if str_find(rel_name, "\0") >= 0 {
+        panic("TemplateError: invalid NUL byte in template path")
+    }
+    if path.is_abs(rel_name) {
+        panic(f"TemplateError: path traversal rejected for template '{rel_name}'")
+    }
+
+    # Normalize backslashes to `/` and reject any `..` path segment before joining.
+    alloc unix_rel := str.replace_all(rel_name, "\\", "/")
+    if str.starts_with(unix_rel, "/") or (length(unix_rel) >= 2 and unix_rel[1] == ":") {
+        panic(f"TemplateError: path traversal rejected for template '{rel_name}'")
+    }
+    for seg in str.split(unix_rel, "/") {
+        if seg == ".." {
+            panic(f"TemplateError: path traversal rejected for template '{rel_name}'")
+        }
+    }
+
+    alloc norm_rel := path.normalize(unix_rel)
+    if norm_rel == ".." or norm_rel == "." or str.starts_with(norm_rel, "../") or path.is_abs(norm_rel) {
+        panic(f"TemplateError: path traversal rejected for template '{rel_name}'")
+    }
+
+    alloc norm_root := path.normalize(root_dir)
+    alloc full := path.join(norm_root, norm_rel)
+    if norm_root != "." and norm_root != "/" {
+        alloc prefix := str.ends_with(norm_root, "/") ? norm_root : norm_root + "/"
+        if not str.starts_with(full, prefix) {
+            panic(f"TemplateError: path traversal rejected for template '{rel_name}'")
+        }
+    }
+    return full
+}
+
+# === Public TemplateEngine Class ============================================
+
+# Jinja-style SSR HTML template engine with AST caching, custom filters,
+# multi-level template inheritance, partials, and safe disk loading.
+class TemplateEngine {
+    proc init() {
+        self.templates := {}
+        self.cache := {}
+        self.root_dir := ""
+        self.filters := _default_filters()
+    }
+
+    # Register an in-memory named template and invalidate any cached AST.
+    proc register(name, source) {
+        if type_of(name) != 4 or length(name) == 0 {
+            panic("TemplateEngine.register: template name must be a non-empty string")
+        }
+        if type_of(source) != 4 {
+            panic("TemplateEngine.register: template source must be a string")
+        }
+        self.templates[name] := source
+        dict_delete(self.cache, name)
+        return self
+    }
+
+    # Configure a root directory for lazy disk template loading (with path-traversal protection).
+    proc set_dir(root_dir) {
+        if root_dir == none or root_dir == "" {
+            self.root_dir := ""
+        } else {
+            self.root_dir := path.normalize(root_dir)
+        }
+        self.cache := {}
+        return self
+    }
+
+    # Register a custom pipe filter `fn(val, arg_list)`.
+    proc add_filter(name, fn) {
+        if type_of(name) != 4 or length(name) == 0 {
+            panic("TemplateEngine.add_filter: filter name must be a non-empty string")
+        }
+        self.filters[name] := fn
+        return self
+    }
+
+    # Internal loader: returns cached compiled AST, compiling from memory or disk on miss.
+    proc _load_ast(name) {
+        if has_key(self.cache, name) {
+            return self.cache[name]
+        }
+        if has_key(self.templates, name) {
+            alloc ast := _compile_template(self.templates[name])
+            self.cache[name] := ast
+            return ast
+        }
+        if self.root_dir != "" {
+            alloc full := _safe_resolve_template_path(self.root_dir, name)
+            if file_exists(full) and not is_dir(full) {
+                alloc src := read_file(full)
+                alloc ast := _compile_template(src)
+                self.cache[name] := ast
+                return ast
+            }
+        }
+        panic(f"TemplateError: template not found: '{name}'")
+        return none
+    }
+
+    # Compile and render an inline template string with context dict `data`.
+    proc render_string(source, data) {
+        alloc ctx := data ?? {}
+        if type_of(ctx) != 6 {
+            panic("TemplateEngine.render_string: data must be a dict or none")
+        }
+        alloc ast := _compile_template(source)
+        alloc root_frame := {**ctx}
+        return _render_ast(self, ast, [root_frame], 0)
+    }
+
+    # Render a registered or disk-backed template by `name` (using cached AST).
+    proc render(name, data) {
+        alloc ctx := data ?? {}
+        if type_of(ctx) != 6 {
+            panic("TemplateEngine.render: data must be a dict or none")
+        }
+        alloc ast := self._load_ast(name)
+        alloc root_frame := {**ctx}
+        return _render_ast(self, ast, [root_frame], 0)
+    }
+}

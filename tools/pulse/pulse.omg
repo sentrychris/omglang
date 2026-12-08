@@ -1,0 +1,1086 @@
+;;;omg
+
+# tools/pulse/pulse.omg — Pulse Full-Stack Pure-OMG Web Framework
+#
+# Assembles Pulse's 6 core modules (`context`, `router`, `template`, `orm`,
+# `auth`, `middleware`) on top of OMG's non-blocking `tools/lib/http.omg`
+# server, adding:
+#   - `App`: unified application container, fluent routing & middleware,
+#     structured HTTP error handling, Jinja SSR rendering, ORM model binding,
+#     auto-generated OpenAPI 3.0.3 (`openapi_spec()`), interactive zero-CDN
+#     `/docs` API explorer (`enable_docs()`), and live HTTP/1.1 server bridge.
+#   - `TestClient`: zero-socket in-memory HTTP client with automatic Cookie Jar,
+#     JSON/form helpers, and full middleware/router parity with live serving.
+
+import "context.omg" as cx
+import "router.omg" as rt
+import "template.omg" as tpl
+import "orm.omg" as orm
+import "auth.omg" as auth
+import "middleware.omg" as mw
+import "../lib/http.omg" as http
+import "std/json" as json
+import "std/str" as str
+import "std/url" as url
+
+# === Top-Level Re-Exports ===================================================
+
+# Core classes & HTTP error hierarchy (direct aliases preserve `is` / `extends`).
+alloc Router := rt.Router
+alloc Context := cx.Context
+alloc HttpError := cx.HttpError
+alloc BadRequest := cx.BadRequest
+alloc Unauthorized := cx.Unauthorized
+alloc Forbidden := cx.Forbidden
+alloc NotFound := cx.NotFound
+alloc MethodNotAllowed := cx.MethodNotAllowed
+alloc Conflict := cx.Conflict
+alloc ValidationError := cx.ValidationError
+alloc TooManyRequests := cx.TooManyRequests
+
+# ORM & template classes.
+alloc Database := orm.Database
+alloc Model := orm.Model
+alloc Query := orm.Query
+alloc TemplateEngine := tpl.TemplateEngine
+
+# Error & validation helpers.
+proc abort(status, code, message, details) {
+    return cx.abort(status, code, message, details)
+}
+
+proc abort_status(status, message) {
+    return cx.abort_status(status, message)
+}
+
+proc abort_error(err) {
+    return cx.abort_error(err)
+}
+
+proc decode_http_error(err_str) {
+    return cx.decode_http_error(err_str)
+}
+
+proc validate_data(data, schema) {
+    return cx.validate_data(data, schema)
+}
+
+# ORM & template helpers.
+proc bind_model(db, ModelCls) {
+    return orm.bind_model(db, ModelCls)
+}
+
+proc escape_html(s) {
+    return tpl.escape_html(s)
+}
+
+# Authentication & cryptographic helpers.
+proc jwt_sign(payload, secret, ttl_ms) {
+    return auth.jwt_sign(payload, secret, ttl_ms)
+}
+
+proc jwt_verify(token, secret) {
+    return auth.jwt_verify(token, secret)
+}
+
+proc hash_password(password) {
+    return auth.hash_password(password)
+}
+
+proc verify_password(password, stored) {
+    return auth.verify_password(password, stored)
+}
+
+proc sign_value(data, secret) {
+    return auth.sign_value(data, secret)
+}
+
+proc verify_value(signed, secret) {
+    return auth.verify_value(signed, secret)
+}
+
+# Production middleware pack.
+proc logger(opts) {
+    return mw.logger(opts)
+}
+
+proc request_id() {
+    return mw.request_id()
+}
+
+proc cors(opts) {
+    return mw.cors(opts)
+}
+
+proc security_headers() {
+    return mw.security_headers()
+}
+
+proc rate_limit(opts) {
+    return mw.rate_limit(opts)
+}
+
+proc session(secret, opts) {
+    return mw.session(secret, opts)
+}
+
+proc bearer_auth(secret, opts) {
+    return mw.bearer_auth(secret, opts)
+}
+
+proc static_files(prefix, root_dir, opts) {
+    return mw.static_files(prefix, root_dir, opts)
+}
+
+# === Internal Helpers =======================================================
+
+proc _cfg(config, key, fallback) {
+    if config == none or type_of(config) != 6 {
+        return fallback
+    }
+    if has_key(config, key) {
+        return config[key] ?? fallback
+    }
+    return fallback
+}
+
+# Map Pulse schema/param type names to OpenAPI 3.0.3 JSON Schema types.
+proc _openapi_type(t) {
+    if t == none {
+        return "string"
+    }
+    match str.to_lower("" + t) {
+        case "int", "integer" { return "integer" }
+        case "float", "number", "num" { return "number" }
+        case "bool", "boolean" { return "boolean" }
+        case "list", "array" { return "array" }
+        case "dict", "object" { return "object" }
+        else { return "string" }
+    }
+}
+
+# Convert a Pulse validation schema dict into an OpenAPI 3.0.3 JSON Schema object.
+proc _schema_to_openapi(schema) {
+    alloc props := {}
+    alloc required_fields := []
+
+    for fname in dict_keys(schema) {
+        alloc rule := schema[fname]
+        if type_of(rule) != 6 {
+            continue
+        }
+        alloc prop := {
+            type: has_key(rule, "type") ? _openapi_type(rule["type"]) : "string",
+        }
+        if has_key(rule, "default") and rule["default"] != none and type_of(rule["default"]) != 7 {
+            prop["default"] := rule["default"]
+        }
+        if has_key(rule, "min_len") and rule["min_len"] != none {
+            prop["minLength"] := rule["min_len"]
+        }
+        if has_key(rule, "max_len") and rule["max_len"] != none {
+            prop["maxLength"] := rule["max_len"]
+        }
+        if has_key(rule, "min") and rule["min"] != none {
+            prop["minimum"] := rule["min"]
+        }
+        if has_key(rule, "max") and rule["max"] != none {
+            prop["maximum"] := rule["max"]
+        }
+        if has_key(rule, "one_of") and type_of(rule["one_of"]) == 5 {
+            prop["enum"] := rule["one_of"][:]
+        }
+        if has_key(rule, "pattern") and rule["pattern"] != none and type_of(rule["pattern"]) == 4 {
+            prop["pattern"] := rule["pattern"]
+        }
+        props[fname] := prop
+        if has_key(rule, "required") and rule["required"] == true {
+            append(required_fields, fname)
+        }
+    }
+
+    alloc out := {
+        type: "object",
+        properties: props,
+    }
+    if length(required_fields) > 0 {
+        out["required"] := required_fields
+    }
+    return out
+}
+
+# Convert a Pulse route pattern (e.g. `"/api/v1/tasks/:id<int>"`) into an
+# OpenAPI path string (`"/api/v1/tasks/{id}"`) and path parameter descriptors.
+proc _pattern_to_openapi(pattern) {
+    alloc compiled := rt.compile_pattern(pattern)
+    alloc segs := []
+    alloc params := []
+
+    for part in compiled {
+        match part.kind {
+            case "static" {
+                append(segs, part.value)
+            }
+            case "param" {
+                append(segs, "{" + part.name + "}")
+                append(params, {
+                    name: part.name,
+                    "in": "path",
+                    required: true,
+                    schema: {type: _openapi_type(part.param_type)},
+                })
+            }
+            case "wildcard" {
+                append(segs, "{" + part.name + "}")
+                append(params, {
+                    name: part.name,
+                    "in": "path",
+                    required: true,
+                    schema: {type: "string"},
+                })
+            }
+        }
+    }
+
+    alloc oa_path := length(segs) == 0 ? "/" : "/" + list_join(segs, "/")
+    return {path: oa_path, parameters: params}
+}
+
+# Convert Pulse's `{status, headers, cookies, body}` dict into `http.omg`'s
+# `{status, headers, body}` format. `http.omg` emits one `Set-Cookie` header
+# line per item when `headers["Set-Cookie"]` is a list of strings.
+proc _to_http_response(pulse_res) {
+    alloc headers := {}
+    alloc existing_sc := none
+
+    if has_key(pulse_res, "headers") and type_of(pulse_res["headers"]) == 6 {
+        for k, v in pulse_res["headers"] {
+            if str.to_lower(k) == "set-cookie" {
+                existing_sc := k
+            }
+            headers[k] := v
+        }
+    }
+
+    if has_key(pulse_res, "cookies") and type_of(pulse_res["cookies"]) == 5 and length(pulse_res["cookies"]) > 0 {
+        alloc all_cookies := []
+        if existing_sc != none {
+            alloc prev := headers[existing_sc]
+            if type_of(prev) == 5 {
+                for item in prev {
+                    append(all_cookies, "" + item)
+                }
+            } else {
+                append(all_cookies, "" + prev)
+            }
+            dict_delete(headers, existing_sc)
+        }
+        for c in pulse_res["cookies"] {
+            append(all_cookies, "" + c)
+        }
+        headers["Set-Cookie"] := all_cookies
+    }
+
+    alloc body := ""
+    if has_key(pulse_res, "body") and pulse_res["body"] != none {
+        body := pulse_res["body"]
+    }
+
+    return {
+        status: pulse_res["status"],
+        headers: headers,
+        body: body,
+    }
+}
+
+# Build a self-contained, zero-CDN, dark-mode interactive OpenAPI `/docs` HTML page.
+proc _build_docs_html(app_name, app_version) {
+    alloc safe_title := tpl.escape_html(app_name)
+    alloc safe_ver := tpl.escape_html(app_version)
+
+    alloc parts := [
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n",
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n",
+        "<title>",
+        safe_title,
+        " — Pulse API Docs</title>\n",
+        "<style>\n",
+        ":root{--bg:#0b0d14;--surface:#131624;--surface2:#1b1f33;--border:rgba(148,163,184,.16);--text:#eef1f8;--muted:#94a3b8;--accent:#7c6cff;--accent2:#5b4ce6;--get:#10b981;--post:#6366f1;--put:#f59e0b;--patch:#eab308;--delete:#f43f5e;--other:#38bdf8;}\n",
+        "*{box-sizing:border-box;margin:0;padding:0;}\n",
+        "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at 12% 0%,rgba(124,108,255,.16),transparent 42%),radial-gradient(circle at 88% 10%,rgba(16,185,129,.10),transparent 36%),var(--bg);color:var(--text);min-height:100vh;line-height:1.5;}\n",
+        ".wrap{max-width:1060px;margin:0 auto;padding:28px 20px 64px;}\n",
+        ".topbar{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;background:rgba(19,22,36,.84);backdrop-filter:blur(12px);border:1px solid var(--border);border-radius:16px;padding:18px 22px;margin-bottom:22px;}\n",
+        ".brand{display:flex;align-items:center;gap:12px;}\n",
+        ".logo{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#7c6cff,#10b981);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;color:#fff;box-shadow:0 8px 24px rgba(124,108,255,.3);}\n",
+        "h1{font-size:21px;font-weight:700;letter-spacing:-.02em;}\n",
+        ".meta{display:flex;gap:8px;align-items:center;margin-top:3px;font-size:12px;color:var(--muted);}\n",
+        ".pill{padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(124,108,255,.18);color:#c4b5fd;border:1px solid rgba(124,108,255,.32);}\n",
+        ".actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}\n",
+        "a.btn,button.btn{appearance:none;border:1px solid var(--border);background:var(--surface2);color:var(--text);padding:8px 13px;border-radius:10px;font-size:13px;font-weight:600;text-decoration:none;cursor:pointer;transition:.15s;}\n",
+        "a.btn:hover,button.btn:hover{border-color:rgba(124,108,255,.55);background:#232842;}\n",
+        "button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border-color:transparent;color:#fff;}\n",
+        "button.primary:hover{filter:brightness(1.08);}\n",
+        ".auth-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:22px;}\n",
+        ".auth-bar label{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);}\n",
+        ".auth-bar input{flex:1;min-width:240px;background:#0d101b;border:1px solid var(--border);border-radius:9px;padding:8px 12px;color:var(--text);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;}\n",
+        ".auth-bar input:focus,textarea:focus,.field input:focus{outline:none;border-color:var(--accent);}\n",
+        ".stats-line{font-size:13px;color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;}\n",
+        ".endpoint{background:rgba(19,22,36,.88);border:1px solid var(--border);border-radius:14px;margin-bottom:12px;overflow:hidden;transition:border-color .15s;}\n",
+        ".endpoint.open{border-color:rgba(124,108,255,.45);}\n",
+        ".ep-head{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:13px 16px;cursor:pointer;user-select:none;}\n",
+        ".ep-head:hover{background:rgba(255,255,255,.02);}\n",
+        ".badge{min-width:68px;text-align:center;font-size:11px;font-weight:800;letter-spacing:.05em;padding:5px 10px;border-radius:8px;text-transform:uppercase;}\n",
+        ".m-get{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35);}\n",
+        ".m-post{background:rgba(99,102,241,.18);color:#a5b4fc;border:1px solid rgba(99,102,241,.4);}\n",
+        ".m-put{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.35);}\n",
+        ".m-patch{background:rgba(234,179,8,.16);color:#fde047;border:1px solid rgba(234,179,8,.35);}\n",
+        ".m-delete{background:rgba(244,63,94,.16);color:#fb7185;border:1px solid rgba(244,63,94,.35);}\n",
+        ".m-other{background:rgba(56,189,248,.16);color:#7dd3fc;border:1px solid rgba(56,189,248,.35);}\n",
+        ".ep-path{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14px;font-weight:600;color:#f8fafc;}\n",
+        ".ep-path .param{color:#c4b5fd;}\n",
+        ".ep-summary{color:var(--muted);font-size:13px;margin-left:auto;}\n",
+        ".lock{font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,.14);color:#fbbf24;border:1px solid rgba(245,158,11,.3);}\n",
+        ".ep-body{display:none;border-top:1px solid var(--border);padding:16px 18px;background:rgba(11,13,20,.65);}\n",
+        ".endpoint.open .ep-body{display:block;}\n",
+        ".ep-desc{font-size:13px;color:var(--muted);margin-bottom:14px;}\n",
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:14px;}\n",
+        ".field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;}\n",
+        ".field input,.field textarea{width:100%;background:#0d101b;border:1px solid var(--border);border-radius:9px;padding:9px 11px;color:var(--text);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;}\n",
+        ".field textarea{min-height:110px;resize:vertical;line-height:1.45;}\n",
+        ".try-row{display:flex;gap:10px;align-items:center;margin-top:8px;}\n",
+        ".resp{margin-top:14px;border:1px solid var(--border);border-radius:11px;background:#0a0c13;overflow:hidden;display:none;}\n",
+        ".resp.show{display:block;}\n",
+        ".resp-bar{display:flex;gap:10px;align-items:center;padding:9px 13px;border-bottom:1px solid var(--border);font-size:12px;font-weight:700;}\n",
+        ".st-ok{color:#34d399;}\n",
+        ".st-warn{color:#fbbf24;}\n",
+        ".st-err{color:#fb7185;}\n",
+        ".resp pre{padding:12px 14px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;overflow-x:auto;white-space:pre-wrap;word-break:break-word;color:#dbe4f3;}\n",
+        ".tag-hdr{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#a5b4fc;margin:20px 0 10px;}\n",
+        "</style>\n</head>\n<body>\n<div class=\"wrap\">\n",
+        "<div class=\"topbar\">\n",
+        "  <div class=\"brand\">\n",
+        "    <div class=\"logo\">P</div>\n",
+        "    <div>\n",
+        "      <h1>",
+        safe_title,
+        "</h1>\n",
+        "      <div class=\"meta\"><span class=\"pill\">v",
+        safe_ver,
+        "</span><span class=\"pill\">OpenAPI 3.0.3</span><span>Pulse Interactive API Explorer</span></div>\n",
+        "    </div>\n",
+        "  </div>\n",
+        "  <div class=\"actions\">\n",
+        "    <a class=\"btn\" href=\"/\">Board UI</a>\n",
+        "    <a class=\"btn\" href=\"/openapi.json\" target=\"_blank\">openapi.json</a>\n",
+        "  </div>\n",
+        "</div>\n",
+        "<div class=\"auth-bar\">\n",
+        "  <label for=\"bearerToken\">Bearer JWT</label>\n",
+        "  <input id=\"bearerToken\" type=\"text\" placeholder=\"Paste HS256 JWT token (optional — sent as Authorization: Bearer ...)\">\n",
+        "  <button class=\"btn\" id=\"clearToken\" type=\"button\">Clear</button>\n",
+        "</div>\n",
+        "<div class=\"stats-line\"><span id=\"routeCount\">Loading OpenAPI specification...</span><span>Zero-CDN Pure OMG Docs</span></div>\n",
+        "<div id=\"endpoints\"></div>\n",
+        "</div>\n<script>\n",
+        "(function(){\n",
+        "  const container = document.getElementById('endpoints');\n",
+        "  const countEl = document.getElementById('routeCount');\n",
+        "  const tokenEl = document.getElementById('bearerToken');\n",
+        "  document.getElementById('clearToken').onclick = function(){ tokenEl.value = ''; };\n",
+        "  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;'); }\n",
+        "  function sampleFromSchema(schema){\n",
+        "    if(!schema || !schema.properties) return '{}';\n",
+        "    const obj = {};\n",
+        "    for(const [k, p] of Object.entries(schema.properties)){\n",
+        "      if(p.default !== undefined) obj[k] = p.default;\n",
+        "      else if(p.enum && p.enum.length) obj[k] = p.enum[0];\n",
+        "      else if(p.type === 'integer') obj[k] = 1;\n",
+        "      else if(p.type === 'number') obj[k] = 1.0;\n",
+        "      else if(p.type === 'boolean') obj[k] = true;\n",
+        "      else if(p.type === 'array') obj[k] = [];\n",
+        "      else if(p.type === 'object') obj[k] = {};\n",
+        "      else obj[k] = '';\n",
+        "    }\n",
+        "    return JSON.stringify(obj, null, 2);\n",
+        "  }\n",
+        "  function formatPath(p){ return esc(p).replace(/\\{([^}]+)\\}/g, '<span class=\"param\">{$1}</span>'); }\n",
+        "  function methodClass(m){\n",
+        "    const k = m.toLowerCase();\n",
+        "    return ['get','post','put','patch','delete'].includes(k) ? ('m-' + k) : 'm-other';\n",
+        "  }\n",
+        "  fetch('/openapi.json').then(r => r.json()).then(spec => {\n",
+        "    const groups = {};\n",
+        "    let total = 0;\n",
+        "    for(const [p, methods] of Object.entries(spec.paths || {})){\n",
+        "      for(const [m, op] of Object.entries(methods)){\n",
+        "        const tag = (op.tags && op.tags[0]) || 'General';\n",
+        "        if(!groups[tag]) groups[tag] = [];\n",
+        "        groups[tag].push({method: m.toUpperCase(), path: p, op});\n",
+        "        total += 1;\n",
+        "      }\n",
+        "    }\n",
+        "    countEl.textContent = total + ' endpoint' + (total === 1 ? '' : 's') + ' documented';\n",
+        "    for(const [tag, items] of Object.entries(groups)){\n",
+        "      const hdr = document.createElement('div');\n",
+        "      hdr.className = 'tag-hdr';\n",
+        "      hdr.textContent = tag;\n",
+        "      container.appendChild(hdr);\n",
+        "      for(const item of items){\n",
+        "        const card = document.createElement('div');\n",
+        "        card.className = 'endpoint';\n",
+        "        const hasAuth = Array.isArray(item.op.security) && item.op.security.length > 0;\n",
+        "        const params = item.op.parameters || [];\n",
+        "        const bodySchema = item.op.requestBody && item.op.requestBody.content && item.op.requestBody.content['application/json'] && item.op.requestBody.content['application/json'].schema;\n",
+        "        const hasBody = ['POST','PUT','PATCH'].includes(item.method);\n",
+        "        const head = document.createElement('div');\n",
+        "        head.className = 'ep-head';\n",
+        "        head.innerHTML = '<span class=\"badge ' + methodClass(item.method) + '\">' + esc(item.method) + '</span>'\n",
+        "          + '<span class=\"ep-path\">' + formatPath(item.path) + '</span>'\n",
+        "          + (hasAuth ? '<span class=\"lock\">Bearer JWT</span>' : '')\n",
+        "          + '<span class=\"ep-summary\">' + esc(item.op.summary || '') + '</span>';\n",
+        "        head.onclick = function(){ card.classList.toggle('open'); };\n",
+        "        const body = document.createElement('div');\n",
+        "        body.className = 'ep-body';\n",
+        "        let fieldsHtml = '';\n",
+        "        if(item.op.description){ fieldsHtml += '<div class=\"ep-desc\">' + esc(item.op.description) + '</div>'; }\n",
+        "        fieldsHtml += '<div class=\"grid\">';\n",
+        "        for(const prm of params){\n",
+        "          const pt = (prm.schema && prm.schema.type) || 'string';\n",
+        "          fieldsHtml += '<div class=\"field\"><label>' + esc(prm.name) + ' (' + esc(pt) + ')</label><input data-param=\"' + esc(prm.name) + '\" placeholder=\"' + (pt === 'integer' ? '1' : 'value') + '\"></div>';\n",
+        "        }\n",
+        "        fieldsHtml += '<div class=\"field\"><label>Query String (optional)</label><input data-query=\"1\" placeholder=\"status=open&amp;q=pulse\"></div>';\n",
+        "        fieldsHtml += '</div>';\n",
+        "        if(hasBody){\n",
+        "          fieldsHtml += '<div class=\"field\"><label>JSON Request Body</label><textarea data-body=\"1\">' + esc(sampleFromSchema(bodySchema)) + '</textarea></div>';\n",
+        "        }\n",
+        "        fieldsHtml += '<div class=\"try-row\"><button type=\"button\" class=\"btn primary\" data-run=\"1\">Try it out &rarr; Execute</button></div>';\n",
+        "        fieldsHtml += '<div class=\"resp\" data-resp=\"1\"><div class=\"resp-bar\" data-rbar=\"1\"></div><pre data-rpre=\"1\"></pre></div>';\n",
+        "        body.innerHTML = fieldsHtml;\n",
+        "        body.querySelector('[data-run]').onclick = async function(){\n",
+        "          let url = item.path;\n",
+        "          body.querySelectorAll('[data-param]').forEach(inp => {\n",
+        "            url = url.replace('{' + inp.dataset.param + '}', encodeURIComponent(inp.value.trim() || '1'));\n",
+        "          });\n",
+        "          const qs = body.querySelector('[data-query]').value.trim();\n",
+        "          if(qs){ url += (url.includes('?') ? '&' : '?') + qs.replace(/^\\?/, ''); }\n",
+        "          const hdrs = {};\n",
+        "          const tok = tokenEl.value.trim();\n",
+        "          if(tok){ hdrs['Authorization'] = 'Bearer ' + tok; }\n",
+        "          const fetchOpts = {method: item.method, headers: hdrs};\n",
+        "          const ta = body.querySelector('[data-body]');\n",
+        "          if(ta){\n",
+        "            hdrs['Content-Type'] = 'application/json';\n",
+        "            fetchOpts.body = ta.value;\n",
+        "          }\n",
+        "          const respBox = body.querySelector('[data-resp]');\n",
+        "          const rbar = body.querySelector('[data-rbar]');\n",
+        "          const rpre = body.querySelector('[data-rpre]');\n",
+        "          respBox.classList.add('show');\n",
+        "          rbar.textContent = 'Sending ' + item.method + ' ' + url + '...';\n",
+        "          rpre.textContent = '';\n",
+        "          const t0 = performance.now();\n",
+        "          try {\n",
+        "            const res = await fetch(url, fetchOpts);\n",
+        "            const ms = Math.round(performance.now() - t0);\n",
+        "            const txt = await res.text();\n",
+        "            const cls = res.status < 300 ? 'st-ok' : (res.status < 500 ? 'st-warn' : 'st-err');\n",
+        "            rbar.innerHTML = '<span class=\"' + cls + '\">HTTP ' + res.status + '</span><span>' + esc(url) + '</span><span style=\"margin-left:auto;color:#94a3b8\">' + ms + ' ms</span>';\n",
+        "            try { rpre.textContent = JSON.stringify(JSON.parse(txt), null, 2); } catch(_) { rpre.textContent = txt; }\n",
+        "          } catch(e) {\n",
+        "            rbar.innerHTML = '<span class=\"st-err\">Network Error</span>';\n",
+        "            rpre.textContent = String(e);\n",
+        "          }\n",
+        "        };\n",
+        "        card.appendChild(head);\n",
+        "        card.appendChild(body);\n",
+        "        container.appendChild(card);\n",
+        "      }\n",
+        "    }\n",
+        "  }).catch(err => {\n",
+        "    countEl.textContent = 'Failed to load /openapi.json: ' + err;\n",
+        "  });\n",
+        "})();\n",
+        "</script>\n</body>\n</html>\n",
+    ]
+    return list_join(parts, "")
+}
+
+# === TestClient =============================================================
+
+# Zero-socket in-memory HTTP test client sharing `App.handle(req)` with the
+# live HTTP server. Maintains an automatic Cookie Jar across requests.
+class TestClient {
+    alloc app := none
+    alloc cookies := {}
+
+    proc init(app) {
+        self.app := app
+        self.cookies := {}
+    }
+
+    # Clear all stored cookies from the client Cookie Jar.
+    proc clear_cookies() {
+        self.cookies := {}
+        return self
+    }
+
+    # Apply returned `Set-Cookie` header strings into `self.cookies`, expiring
+    # any cookie sent with `Max-Age=0` (or negative `Max-Age`).
+    proc _apply_set_cookies(cookie_headers) {
+        if cookie_headers == none or type_of(cookie_headers) != 5 {
+            return
+        }
+        for raw in cookie_headers {
+            if type_of(raw) != 4 or raw == "" {
+                continue
+            }
+            alloc segs := str.split(raw, ";")
+            if length(segs) == 0 {
+                continue
+            }
+            alloc pair := str.trim(segs[0])
+            alloc eq := str_find(pair, "=")
+            if eq <= 0 {
+                continue
+            }
+            alloc cname := str.trim(pair[:eq])
+            alloc cval := str.trim(pair[eq + 1:])
+            alloc expired := false
+            alloc si := 1
+            loop si < length(segs) {
+                alloc attr := str.trim(segs[si])
+                alloc aeq := str_find(attr, "=")
+                if aeq > 0 {
+                    alloc ak := str.to_lower(str.trim(attr[:aeq]))
+                    alloc av := str.trim(attr[aeq + 1:])
+                    if ak == "max-age" {
+                        try {
+                            if int(av) <= 0 {
+                                expired := true
+                            }
+                        } except {
+                        }
+                    }
+                }
+                si += 1
+            }
+            if expired {
+                dict_delete(self.cookies, cname)
+            } elif cname != "" {
+                self.cookies[cname] := cval
+            }
+        }
+    }
+
+    # Dispatch a synthetic HTTP request directly through `self.app.handle(req)`.
+    # Options (`opts` dict or `none`):
+    #   headers  dict of request headers
+    #   query    dict of query parameters (merged with any `?k=v` in `raw_path`)
+    #   json     value serialized as JSON (sets `content-type: application/json`)
+    #   form     dict serialized as `application/x-www-form-urlencoded`
+    #   body     raw string or byte list body
+    #   peer     client peer address string (default `"127.0.0.1:0"`)
+    proc request(method, raw_path, opts) {
+        alloc o := (opts != none and type_of(opts) == 6) ? opts : {}
+        alloc raw := raw_path == none ? "/" : "" + raw_path
+
+        # Strip optional URL fragment.
+        alloc hash_pos := str_find(raw, "#")
+        if hash_pos >= 0 {
+            raw := raw[:hash_pos]
+        }
+
+        alloc path := raw
+        alloc query_string := ""
+        alloc qpos := str_find(raw, "?")
+        if qpos >= 0 {
+            path := raw[:qpos]
+            query_string := raw[qpos + 1:]
+        }
+        if path == "" {
+            path := "/"
+        }
+
+        if has_key(o, "query") and type_of(o["query"]) == 6 and length(o["query"]) > 0 {
+            alloc extra_qs := url.build_query(o["query"])
+            if extra_qs != "" {
+                query_string := query_string == "" ? extra_qs : f"{query_string}&{extra_qs}"
+            }
+        }
+
+        alloc headers := {}
+        if has_key(o, "headers") and type_of(o["headers"]) == 6 {
+            for k, v in o["headers"] {
+                headers[str.to_lower("" + k)] := "" + v
+            }
+        }
+
+        # Automatically send Cookie Jar unless caller explicitly set `Cookie`.
+        if length(self.cookies) > 0 and not has_key(headers, "cookie") {
+            alloc cparts := []
+            for ck, cv in self.cookies {
+                append(cparts, f"{ck}={cv}")
+            }
+            headers["cookie"] := list_join(cparts, "; ")
+        }
+
+        alloc body := ""
+        if has_key(o, "json") and o["json"] != none {
+            body := json.stringify(o["json"])
+            if not has_key(headers, "content-type") {
+                headers["content-type"] := "application/json"
+            }
+        } elif has_key(o, "form") and type_of(o["form"]) == 6 {
+            body := url.build_query(o["form"])
+            if not has_key(headers, "content-type") {
+                headers["content-type"] := "application/x-www-form-urlencoded"
+            }
+        } elif has_key(o, "body") and o["body"] != none {
+            body := o["body"]
+        }
+
+        alloc peer := (has_key(o, "peer") and o["peer"] != none) ? ("" + o["peer"]) : "127.0.0.1:0"
+        alloc target := query_string != "" ? f"{path}?{query_string}" : path
+        alloc req := {
+            method: str.to_upper("" + method),
+            target: target,
+            path: path,
+            query_string: query_string,
+            headers: headers,
+            body: body,
+            peer: peer,
+            version: "1.1",
+        }
+
+        alloc res := self.app.handle(req)
+        self._apply_set_cookies(res["cookies"])
+
+        alloc raw_body := res["body"]
+        alloc text := ""
+        alloc bt := type_of(raw_body)
+        if bt == 4 {
+            text := raw_body
+        } elif bt == 5 {
+            text := bytes_to_string(raw_body)
+        } elif bt != 0 {
+            text := "" + raw_body
+        }
+
+        alloc res_headers := res["headers"]
+        proc get_header(name) {
+            alloc low := str.to_lower("" + name)
+            for hk, hv in res_headers {
+                if str.to_lower(hk) == low {
+                    return hv
+                }
+            }
+            return none
+        }
+
+        return {
+            status: res["status"],
+            headers: res_headers,
+            cookies: res["cookies"],
+            body: raw_body,
+            text: text,
+            header: get_header,
+            json: proc() { return json.parse(text) },
+        }
+    }
+
+    proc get(path, opts) {
+        return self.request("GET", path, opts)
+    }
+
+    proc post(path, opts) {
+        return self.request("POST", path, opts)
+    }
+
+    proc put(path, opts) {
+        return self.request("PUT", path, opts)
+    }
+
+    proc patch(path, opts) {
+        return self.request("PATCH", path, opts)
+    }
+
+    proc delete(path, opts) {
+        return self.request("DELETE", path, opts)
+    }
+
+    proc options(path, opts) {
+        return self.request("OPTIONS", path, opts)
+    }
+
+    proc head(path, opts) {
+        return self.request("HEAD", path, opts)
+    }
+}
+
+# === Pulse Application Container ============================================
+
+class App {
+    alloc name := "Pulse App"
+    alloc version := "1.0.0"
+    alloc description := ""
+    alloc secret := "pulse-dev-secret"
+    alloc debug := false
+    alloc db := none
+    alloc router := none
+    alloc templates := none
+    alloc middlewares := []
+    alloc error_handler := none
+    alloc models := {}
+
+    proc init(config) {
+        self.name := _cfg(config, "name", "Pulse App")
+        self.version := _cfg(config, "version", "1.0.0")
+        self.description := _cfg(config, "description", "")
+        self.secret := _cfg(config, "secret", "pulse-dev-secret")
+        self.debug := _cfg(config, "debug", false)
+
+        alloc db_path := _cfg(config, "db_path", ":memory:")
+        self.db := orm.Database(db_path)
+        self.router := rt.Router("")
+        self.templates := tpl.TemplateEngine()
+
+        alloc tdir := _cfg(config, "templates_dir", "")
+        if tdir != "" {
+            self.templates.set_dir(tdir)
+        }
+
+        self.middlewares := []
+        self.error_handler := none
+        self.models := {}
+    }
+
+    # --- Fluent registration API --------------------------------------------
+
+    proc use(mw_fn) {
+        append(self.middlewares, mw_fn)
+        return self
+    }
+
+    proc mount(sub_router) {
+        self.router.mount(sub_router)
+        return self
+    }
+
+    proc register_model(ModelCls) {
+        orm.bind_model(self.db, ModelCls)
+        self.models[ModelCls["table"]] := ModelCls
+        return self
+    }
+
+    proc add(method, pattern, handler, meta) {
+        self.router.add(method, pattern, handler, meta)
+        return self
+    }
+
+    proc get(pattern, handler) {
+        self.router.get(pattern, handler)
+        return self
+    }
+
+    proc post(pattern, handler) {
+        self.router.post(pattern, handler)
+        return self
+    }
+
+    proc put(pattern, handler) {
+        self.router.put(pattern, handler)
+        return self
+    }
+
+    proc patch(pattern, handler) {
+        self.router.patch(pattern, handler)
+        return self
+    }
+
+    proc delete(pattern, handler) {
+        self.router.delete(pattern, handler)
+        return self
+    }
+
+    proc options(pattern, handler) {
+        self.router.options(pattern, handler)
+        return self
+    }
+
+    proc head(pattern, handler) {
+        self.router.head(pattern, handler)
+        return self
+    }
+
+    proc all(pattern, handler) {
+        self.router.all(pattern, handler)
+        return self
+    }
+
+    proc get_doc(pattern, meta, handler) {
+        self.router.get_doc(pattern, meta, handler)
+        return self
+    }
+
+    proc post_doc(pattern, meta, handler) {
+        self.router.post_doc(pattern, meta, handler)
+        return self
+    }
+
+    proc put_doc(pattern, meta, handler) {
+        self.router.put_doc(pattern, meta, handler)
+        return self
+    }
+
+    proc patch_doc(pattern, meta, handler) {
+        self.router.patch_doc(pattern, meta, handler)
+        return self
+    }
+
+    proc delete_doc(pattern, meta, handler) {
+        self.router.delete_doc(pattern, meta, handler)
+        return self
+    }
+
+    proc template(name, source) {
+        self.templates.register(name, source)
+        return self
+    }
+
+    proc templates_dir(dir) {
+        self.templates.set_dir(dir)
+        return self
+    }
+
+    proc add_filter(name, fn) {
+        self.templates.add_filter(name, fn)
+        return self
+    }
+
+    proc render_template(name, data) {
+        return self.templates.render(name, data)
+    }
+
+    proc on_error(fn) {
+        self.error_handler := fn
+        return self
+    }
+
+    # --- Core Request Pipeline ----------------------------------------------
+
+    # Shared dispatcher invoked by both live `tools/lib/http.omg` connections
+    # and zero-socket `TestClient` calls. Returns `{status, headers, cookies, body}`.
+    proc handle(req) {
+        alloc ctx := cx.Context(req, self)
+        alloc app_ref := self
+        alloc pipeline := rt.compose(self.middlewares, proc(c) {
+            return app_ref.router.dispatch(c)
+        })
+
+        try {
+            pipeline(ctx)
+        } except err {
+            alloc he := cx.decode_http_error(err)
+            if he != none {
+                ctx.status(he.status)
+                if he.status == 405 and he.details != none and type_of(he.details) == 6 and has_key(he.details, "allow") and type_of(he.details["allow"]) == 5 {
+                    ctx.set_header("Allow", list_join(he.details["allow"], ", "))
+                }
+                if self.error_handler != none {
+                    try {
+                        self.error_handler(ctx, he)
+                        if not ctx.responded {
+                            ctx.json(he.to_dict())
+                        }
+                    } except {
+                        ctx.status(he.status).json(he.to_dict())
+                    }
+                } else {
+                    ctx.json(he.to_dict())
+                }
+            } else {
+                alloc msg := self.debug ? ("" + err) : "Internal Server Error"
+                ctx.status(500)
+                if self.error_handler != none {
+                    try {
+                        self.error_handler(ctx, err)
+                        if not ctx.responded {
+                            ctx.json({
+                                error: "internal_server_error",
+                                message: msg,
+                                status: 500,
+                            })
+                        }
+                    } except {
+                        ctx.status(500).json({
+                            error: "internal_server_error",
+                            message: msg,
+                            status: 500,
+                        })
+                    }
+                } else {
+                    ctx.json({
+                        error: "internal_server_error",
+                        message: msg,
+                        status: 500,
+                    })
+                }
+            }
+        }
+
+        return ctx.to_response()
+    }
+
+    # --- OpenAPI 3.0.3 & Interactive /docs Explorer -------------------------
+
+    # Generate an OpenAPI 3.0.3 specification dict from all registered routes.
+    proc openapi_spec() {
+        alloc paths := {}
+        alloc valid_methods := ["get", "post", "put", "patch", "delete", "options", "head"]
+
+        for r in self.router.routes_info() {
+            alloc meta := r.meta
+            if has_key(meta, "hidden") and meta["hidden"] == true {
+                continue
+            }
+            alloc m_low := str.to_lower(r.method)
+            if m_low not in valid_methods {
+                continue
+            }
+
+            alloc converted := _pattern_to_openapi(r.path)
+            alloc oa_path := converted.path
+            if not has_key(paths, oa_path) {
+                paths[oa_path] := {}
+            }
+
+            alloc op := {
+                summary: (has_key(meta, "summary") and meta["summary"] != none) ? ("" + meta["summary"]) : f"{r.method} {oa_path}",
+            }
+
+            if has_key(meta, "description") and meta["description"] != none and meta["description"] != "" {
+                op["description"] := "" + meta["description"]
+            }
+
+            if has_key(meta, "tags") and type_of(meta["tags"]) == 5 and length(meta["tags"]) > 0 {
+                op["tags"] := meta["tags"][:]
+            } else {
+                op["tags"] := ["default"]
+            }
+
+            alloc all_params := converted.parameters[:]
+            if has_key(meta, "parameters") and type_of(meta["parameters"]) == 5 {
+                for extra_p in meta["parameters"] {
+                    append(all_params, extra_p)
+                }
+            }
+            if length(all_params) > 0 {
+                op["parameters"] := all_params
+            }
+
+            if has_key(meta, "schema") and type_of(meta["schema"]) == 6 {
+                op["requestBody"] := {
+                    required: true,
+                    content: {
+                        "application/json": {
+                            schema: _schema_to_openapi(meta["schema"]),
+                        },
+                    },
+                }
+            }
+
+            if has_key(meta, "auth") and meta["auth"] == true {
+                op["security"] := [{bearerAuth: []}]
+            }
+
+            if has_key(meta, "responses") and type_of(meta["responses"]) == 6 {
+                op["responses"] := {**meta["responses"]}
+            } else {
+                alloc ok_code := (has_key(meta, "status") and meta["status"] != none) ? ("" + meta["status"]) : (m_low == "post" ? "201" : "200")
+                alloc resps := {}
+                resps[ok_code] := {description: "Successful response"}
+                if has_key(meta, "auth") and meta["auth"] == true {
+                    resps["401"] := {description: "Unauthorized"}
+                }
+                if has_key(meta, "schema") and type_of(meta["schema"]) == 6 {
+                    resps["422"] := {description: "Validation failed"}
+                }
+                op["responses"] := resps
+            }
+
+            paths[oa_path][m_low] := op
+        }
+
+        return {
+            openapi: "3.0.3",
+            info: {
+                title: self.name,
+                version: self.version,
+                description: self.description,
+            },
+            paths: paths,
+            components: {
+                securitySchemes: {
+                    bearerAuth: {
+                        type: "http",
+                        scheme: "bearer",
+                        bearerFormat: "JWT",
+                    },
+                },
+            },
+        }
+    }
+
+    # Register `GET /openapi.json` and the interactive zero-CDN `GET /docs` UI.
+    proc enable_docs() {
+        alloc app_ref := self
+        self.get_doc("/openapi.json", {hidden: true, summary: "OpenAPI 3.0.3 specification"}, proc(ctx) {
+            return ctx.json(app_ref.openapi_spec())
+        })
+        self.get_doc("/docs", {hidden: true, summary: "Interactive API Explorer"}, proc(ctx) {
+            return ctx.html(_build_docs_html(app_ref.name, app_ref.version))
+        })
+        return self
+    }
+
+    # --- Testing & Live HTTP Server Bridge ----------------------------------
+
+    proc test_client() {
+        return TestClient(self)
+    }
+
+    # Build a non-blocking `tools/lib/http.omg` server bridged to `self.handle(req)`.
+    proc create_http_server(opts) {
+        alloc server_opts := {
+            server_name: "Pulse/OMG",
+            log: false,
+        }
+        if opts != none and type_of(opts) == 6 {
+            for k, v in opts {
+                server_opts[k] := v
+            }
+        }
+        alloc srv := http.server(server_opts)
+        alloc app_ref := self
+        proc bridge(req) {
+            return _to_http_response(app_ref.handle(req))
+        }
+        srv.any("/", bridge)
+        srv.any("/*rest", bridge)
+        srv.not_found(bridge)
+        return srv
+    }
+
+    # Start the non-blocking HTTP/1.1 server with explicit `tools/lib/http.omg` options.
+    proc listen_opts(opts) {
+        alloc srv := self.create_http_server(opts)
+        alloc o := srv.options()
+        emit f"Pulse '{self.name}' v{self.version} listening on http://{o.host}:{o.port}"
+        return srv.listen()
+    }
+
+    # Convenience listener on `127.0.0.1:<port>` (default `8080`).
+    proc listen(port) {
+        return self.listen_opts({host: "127.0.0.1", port: port ?? 8080})
+    }
+}
