@@ -109,7 +109,7 @@ echo "== Examples: Rust frontend vs self-hosted compiler (output) =="
 for f in examples/*.omg; do
     name=$(basename "$f" .omg)
     case "$name" in
-        donut) continue ;;   # endless animation
+        donut|samurai) continue ;;   # endless animation
     esac
     a=$("$OMG" --rust "$f" 2>&1 | norm); ra=$?
     b=$("$OMG" "$f" 2>&1 | norm); rb=$?

@@ -1087,6 +1087,11 @@ Some interesting starting points:
 - [`examples/donut.omg`](examples/donut.omg): Andy Sloane's spinning 3D
   ASCII donut, ported to OMG. Exercises the float kit and ANSI-escape
   animation — build it with `omg --build` for a smooth spin.
+- [`examples/samurai.omg`](examples/samurai.omg): *Hanafubuki* — an
+  intricate TrueColor animated ASCII ukiyo-e duel between two samurai
+  in a moonlit courtyard framed by swaying sakura blossom trees, a
+  five-story pagoda, a vermilion torii gate, stone lanterns, a
+  shimmering reflection pond, and physics-driven petals and sparks.
 - [`examples/games/`](examples/games/): interactive terminal games (Snake, Pong, Tetris,
   a small roguelike) driven by `time_ms` / `sleep_ms` /
   `stdin_set_raw` / `stdin_read_key`. See
