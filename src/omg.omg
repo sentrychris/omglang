@@ -8,6 +8,9 @@
 #   omg                                Start the interactive REPL
 #   omg <file.omg> [args...]           Compile and run
 #   omg <file.omgb> [args...]          Run precompiled bytecode
+#   omg -e | --eval <code> [args...]   Evaluate an inline OMG snippet
+#   omg --fmt [--check] <file.omg>...  Format OMG source files
+#   omg --test [path...]               Discover and run *_test.omg files
 #   omg --compile <in.omg> <out.omgb>  Compile to bytecode (no run)
 #   omg --check <file.omg>             Static-check without running
 #   omg --build <in.omg> [<out>]       Build a native executable
@@ -55,19 +58,25 @@ proc dirname(path) {
     return "."
 }
 
-# Directory the running binary lives in — used to find sibling files
-# (omg_rt.h, omg_rt.js). Prefer /proc/self/exe-style introspection so PATH
-# invocation works; fall back to dirname(args[0]) when
-# executable_path() isn't available (non-Linux). Uses call_builtin
-# wrapped in try/except so bootstrap toolchains predating the
-# executable_path builtin still transpile cleanly.
-proc bin_dir() {
+# Path of the running native binary, or false when unavailable (e.g. JS
+# or older runtimes). Uses call_builtin wrapped in try/except so bootstrap
+# toolchains predating the executable_path builtin still transpile cleanly.
+proc own_exe() {
     alloc exe := false
     try {
         exe := call_builtin("executable_path", [])
     } except err {
         exe := false
     }
+    return exe
+}
+
+# Directory the running binary lives in — used to find sibling files
+# (omg_rt.h, omg_rt.js). Prefer /proc/self/exe-style introspection so PATH
+# invocation works; fall back to dirname(args[0]) when
+# executable_path() isn't available.
+proc bin_dir() {
+    alloc exe := own_exe()
     if exe == false {
         return dirname(args[0])
     }
@@ -206,16 +215,12 @@ proc absolute_normalised(file) {
     return cc.path_absolute_normalised(file, current_dir)
 }
 
-# Compile <file.omg> in-process and run it. forward_args becomes the
-# hosted program's args[1..], with file as args[0].
-proc run_omg_source(file, forward_args) {
-    alloc src := read_file(file)
-    if src == false {
-        exit_with_error("ModuleImportError: cannot read '" + file + "'")
-    }
-    alloc abs_file := absolute_normalised(file)
+# Compile OMG source text in-process and run it. `file_label` is used for
+# tracebacks, `module_file`, and `args[0]`; `forward_args` becomes the
+# hosted program's `args[1..]`.
+proc run_source_text(src, file_label, forward_args) {
     proc step() {
-        return cc.compile_source(src, abs_file)
+        return cc.compile_source(src, file_label)
     }
     alloc compiled := compile_guarded(step)
     vm.vm_reset()
@@ -225,10 +230,21 @@ proc run_omg_source(file, forward_args) {
     # cites the .omg file and line. compile_source returns
     # [code, funcs, src_files, src_lines] in v2.
     vm.vm_set_src_map(compiled[2], compiled[3])
-    seed_vm_globals([abs_file] + forward_args, abs_file)
+    seed_vm_globals([file_label] + forward_args, file_label)
     vm.vm_set_pc(0)
     vm.run()
     check_unhandled_error()
+}
+
+# Compile <file.omg> in-process and run it. forward_args becomes the
+# hosted program's args[1..], with file as args[0].
+proc run_omg_source(file, forward_args) {
+    alloc src := read_file(file)
+    if src == false {
+        exit_with_error("ModuleImportError: cannot read '" + file + "'")
+    }
+    alloc abs_file := absolute_normalised(file)
+    run_source_text(src, abs_file, forward_args)
 }
 
 # Run a precompiled .omgb directly.
@@ -334,6 +350,14 @@ proc read_runtime(name) {
 proc write_text(path, text) {
     alloc out_h := file_open(path, "w")
     file_write(out_h, text)
+    file_close(out_h)
+}
+
+# Write UTF-8 text verbatim in binary mode so line endings stay `\n` even
+# on platforms whose C stdio text mode translates `\n` to `\r\n`.
+proc write_utf8(path, text) {
+    alloc out_h := file_open(path, "wb")
+    file_write(out_h, string_bytes(text))
     file_close(out_h)
 }
 
@@ -905,6 +929,549 @@ proc run_repl() {
     }
 }
 
+# === --fmt (deterministic source formatter) ==============================
+#
+# Formats OMG source with 4-space indentation, LF line endings, no
+# trailing spaces outside multi-line string literals, and a single
+# trailing newline. Lexes strings, nested f-strings (`f"...{...}..."`),
+# `#` line comments, and `/* ... */` block comments on raw UTF-8 bytes so
+# formatting is linear-time, semantically lossless, and 100% idempotent.
+
+alloc FMT_STR   := 0
+alloc FMT_FSTR  := 1
+alloc FMT_FEXPR := 2
+
+proc fmt_is_alnum(c) {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+}
+
+proc fmt_is_space(c) {
+    return c == 32 or c == 9
+}
+
+proc fmt_is_hex(c) {
+    return (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+}
+
+proc fmt_indent_spaces(level) {
+    if level <= 0 {
+        return ""
+    }
+    return list_join(list_repeat("    ", level), "")
+}
+
+# True if `open_stack` already has an unclosed delimiter from `line_no`
+# that contributed +1 indent level (so `freeze({` indents by 1 level, not 2).
+proc fmt_has_line_indent(open_stack, line_no) {
+    alloc k := length(open_stack) - 1
+    loop k >= 0 {
+        alloc entry := open_stack[k]
+        if entry[1] != line_no {
+            return false
+        }
+        if entry[2] == 1 {
+            return true
+        }
+        k := k - 1
+    }
+    return false
+}
+
+# Pop a matching delimiter from `open_stack` and return its indent delta.
+proc fmt_pop_closer(open_stack, close_byte) {
+    alloc n := length(open_stack)
+    if n == 0 {
+        return 0
+    }
+    if open_stack[n - 1][0] == close_byte {
+        alloc top := list_pop(open_stack)
+        return top[2]
+    }
+    return 0
+}
+
+proc fmt_source(src) {
+    alloc raw := string_bytes(src)
+    alloc n := length(raw)
+    if n == 0 {
+        return ""
+    }
+
+    # Split raw bytes into [lo, hi) line slices, stripping trailing `\r`.
+    alloc lines := []
+    alloc pos := 0
+    loop pos < n {
+        alloc start := pos
+        loop pos < n and raw[pos] != 10 {
+            pos := pos + 1
+        }
+        alloc end := pos
+        if end > start and raw[end - 1] == 13 {
+            end := end - 1
+        }
+        append(lines, [start, end])
+        if pos < n {
+            pos := pos + 1
+        }
+    }
+
+    alloc open_stack := []
+    alloc str_stack := []
+    alloc fexpr_depths := []
+    alloc in_block_comment := false
+    alloc indent := 0
+    alloc out_lines := []
+
+    alloc line_no := 0
+    alloc nl := length(lines)
+    loop line_no < nl {
+        alloc span := lines[line_no]
+        alloc lo := span[0]
+        alloc hi := span[1]
+
+        alloc started_in_str := length(str_stack) > 0
+        alloc started_in_bcomment := in_block_comment
+        alloc indent_before := indent
+
+        alloc trim_lo := lo
+        loop trim_lo < hi and fmt_is_space(raw[trim_lo]) {
+            trim_lo := trim_lo + 1
+        }
+        alloc rtrim_hi := hi
+        loop rtrim_hi > lo and fmt_is_space(raw[rtrim_hi - 1]) {
+            rtrim_hi := rtrim_hi - 1
+        }
+
+        if started_in_str == false and started_in_bcomment == false and trim_lo == hi {
+            append(out_lines, "")
+            line_no := line_no + 1
+            continue
+        }
+
+        alloc leading_dedent := 0
+        alloc in_leading := started_in_str == false and started_in_bcomment == false
+        alloc i := lo
+        if in_leading {
+            i := trim_lo
+        }
+
+        loop i < hi {
+            if in_block_comment {
+                in_leading := false
+                if i + 1 < hi and raw[i] == 42 and raw[i + 1] == 47 {
+                    in_block_comment := false
+                    i := i + 2
+                } else {
+                    i := i + 1
+                }
+            } elif length(str_stack) > 0 {
+                in_leading := false
+                alloc st := str_stack[length(str_stack) - 1]
+                if st == FMT_STR {
+                    if raw[i] == 92 {
+                        i := i + 2
+                    } elif raw[i] == 34 {
+                        list_pop(str_stack)
+                        i := i + 1
+                    } else {
+                        i := i + 1
+                    }
+                } elif st == FMT_FSTR {
+                    if raw[i] == 92 {
+                        if i + 2 < hi and raw[i + 1] == 117 and raw[i + 2] == 123 {
+                            i := i + 3
+                            loop i < hi and fmt_is_hex(raw[i]) {
+                                i := i + 1
+                            }
+                            if i < hi and raw[i] == 125 {
+                                i := i + 1
+                            }
+                        } else {
+                            i := i + 2
+                        }
+                    } elif raw[i] == 123 {
+                        if i + 1 < hi and raw[i + 1] == 123 {
+                            i := i + 2
+                        } else {
+                            append(str_stack, FMT_FEXPR)
+                            append(fexpr_depths, [0, 0, 0])
+                            i := i + 1
+                        }
+                    } elif raw[i] == 125 {
+                        if i + 1 < hi and raw[i + 1] == 125 {
+                            i := i + 2
+                        } else {
+                            i := i + 1
+                        }
+                    } elif raw[i] == 34 {
+                        list_pop(str_stack)
+                        i := i + 1
+                    } else {
+                        i := i + 1
+                    }
+                } else {
+                    # FMT_FEXPR: expression inside `{...}` of an f-string.
+                    alloc ch := raw[i]
+                    alloc fd := fexpr_depths[length(fexpr_depths) - 1]
+                    if ch == 35 {
+                        i := hi
+                    } elif ch == 47 and i + 1 < hi and raw[i + 1] == 42 {
+                        in_block_comment := true
+                        i := i + 2
+                    } elif ch == 102 and i + 1 < hi and raw[i + 1] == 34 and (i == lo or fmt_is_alnum(raw[i - 1]) == false) {
+                        append(str_stack, FMT_FSTR)
+                        i := i + 2
+                    } elif ch == 34 {
+                        append(str_stack, FMT_STR)
+                        i := i + 1
+                    } elif ch == 123 {
+                        fd[0] := fd[0] + 1
+                        i := i + 1
+                    } elif ch == 125 {
+                        if fd[0] == 0 and fd[1] == 0 and fd[2] == 0 {
+                            list_pop(str_stack)
+                            list_pop(fexpr_depths)
+                        } elif fd[0] > 0 {
+                            fd[0] := fd[0] - 1
+                        }
+                        i := i + 1
+                    } elif ch == 40 {
+                        fd[1] := fd[1] + 1
+                        i := i + 1
+                    } elif ch == 41 {
+                        if fd[1] > 0 {
+                            fd[1] := fd[1] - 1
+                        }
+                        i := i + 1
+                    } elif ch == 91 {
+                        fd[2] := fd[2] + 1
+                        i := i + 1
+                    } elif ch == 93 {
+                        if fd[2] > 0 {
+                            fd[2] := fd[2] - 1
+                        }
+                        i := i + 1
+                    } else {
+                        i := i + 1
+                    }
+                }
+            } else {
+                alloc ch := raw[i]
+                if ch == 35 {
+                    in_leading := false
+                    i := hi
+                } elif ch == 47 and i + 1 < hi and raw[i + 1] == 42 {
+                    in_leading := false
+                    in_block_comment := true
+                    i := i + 2
+                } elif ch == 102 and i + 1 < hi and raw[i + 1] == 34 and (i == lo or fmt_is_alnum(raw[i - 1]) == false) {
+                    in_leading := false
+                    append(str_stack, FMT_FSTR)
+                    i := i + 2
+                } elif ch == 34 {
+                    in_leading := false
+                    append(str_stack, FMT_STR)
+                    i := i + 1
+                } elif ch == 123 or ch == 40 or ch == 91 {
+                    in_leading := false
+                    alloc closer := 125
+                    if ch == 40 {
+                        closer := 41
+                    } elif ch == 91 {
+                        closer := 93
+                    }
+                    alloc delta := 1
+                    if fmt_has_line_indent(open_stack, line_no) {
+                        delta := 0
+                    }
+                    append(open_stack, [closer, line_no, delta])
+                    indent := indent + delta
+                    i := i + 1
+                } elif ch == 125 or ch == 41 or ch == 93 {
+                    alloc popped := fmt_pop_closer(open_stack, ch)
+                    indent := indent - popped
+                    if indent < 0 {
+                        indent := 0
+                    }
+                    if in_leading {
+                        leading_dedent := leading_dedent + popped
+                    }
+                    i := i + 1
+                } elif fmt_is_space(ch) {
+                    i := i + 1
+                } else {
+                    in_leading := false
+                    i := i + 1
+                }
+            }
+        }
+
+        alloc ended_in_str_lit := false
+        if length(str_stack) > 0 {
+            if str_stack[length(str_stack) - 1] != FMT_FEXPR {
+                ended_in_str_lit := true
+            }
+        }
+
+        alloc end_pos := rtrim_hi
+        if ended_in_str_lit {
+            end_pos := hi
+        }
+
+        if started_in_str or started_in_bcomment {
+            append(out_lines, bytes_to_string(raw[lo:end_pos]))
+        } else {
+            alloc line_indent := indent_before - leading_dedent
+            if line_indent < 0 {
+                line_indent := 0
+            }
+            if end_pos < trim_lo {
+                end_pos := trim_lo
+            }
+            append(out_lines, fmt_indent_spaces(line_indent) + bytes_to_string(raw[trim_lo:end_pos]))
+        }
+
+        line_no := line_no + 1
+    }
+
+    # Trim trailing blank lines outside unclosed strings so output ends
+    # with a single `\n`.
+    if length(str_stack) == 0 {
+        loop length(out_lines) > 0 and out_lines[length(out_lines) - 1] == "" {
+            list_pop(out_lines)
+        }
+    }
+    if length(out_lines) == 0 {
+        return ""
+    }
+    return list_join(out_lines, "\n") + "\n"
+}
+
+proc fmt_files(argv) {
+    alloc check_mode := false
+    alloc files := []
+    alloc ai := 0
+    alloc n := length(argv)
+    loop ai < n {
+        alloc a := argv[ai]
+        if a == "--check" {
+            check_mode := true
+        } elif starts_with(a, "--") {
+            exit_with_error("omg --fmt: unknown option '" + a + "'")
+        } else {
+            append(files, a)
+        }
+        ai := ai + 1
+    }
+    if length(files) == 0 {
+        exit_with_error("usage: omg --fmt [--check] <file.omg>...")
+    }
+    alloc needs_fmt := 0
+    alloc fi := 0
+    alloc nf := length(files)
+    loop fi < nf {
+        alloc p := files[fi]
+        if file_exists(p) == false or is_dir(p) {
+            exit_with_error("omg --fmt: cannot read '" + p + "'")
+        }
+        alloc orig := false
+        try {
+            orig := read_file(p)
+        } except err {
+            exit_with_error("omg --fmt: cannot read '" + p + "'")
+        }
+        if orig == false {
+            exit_with_error("omg --fmt: cannot read '" + p + "'")
+        }
+        alloc formatted := fmt_source(orig)
+        if formatted != orig {
+            if check_mode {
+                emit "needs formatting: " + p
+                needs_fmt := needs_fmt + 1
+            } else {
+                write_utf8(p, formatted)
+                emit "formatted: " + p
+            }
+        }
+        fi := fi + 1
+    }
+    if check_mode and needs_fmt > 0 {
+        exit(1)
+    }
+}
+
+# === --test (built-in test runner) =======================================
+
+proc test_skip_dir(name) {
+    if length(name) == 0 {
+        return true
+    }
+    if name[0] == "." {
+        return true
+    }
+    if name == "node_modules" or name == "target" or name == "build" or name == "__pycache__" {
+        return true
+    }
+    return false
+}
+
+proc test_join_path(dir, name) {
+    if dir == "." {
+        return name
+    }
+    if ends_with(dir, "/") or ends_with(dir, "\\") {
+        return dir + name
+    }
+    return dir + "/" + name
+}
+
+proc test_discover_dir(dir, out) {
+    alloc entries := []
+    try {
+        entries := read_dir(dir)
+    } except err {
+        return false
+    }
+    alloc sorted := disasm_sort_names(entries)
+    alloc i := 0
+    alloc n := length(sorted)
+    loop i < n {
+        alloc name := sorted[i]
+        alloc full := test_join_path(dir, name)
+        if is_dir(full) {
+            if test_skip_dir(name) == false {
+                test_discover_dir(full, out)
+            }
+        } elif ends_with(name, "_test.omg") {
+            append(out, full)
+        }
+        i := i + 1
+    }
+}
+
+proc test_collect_files(paths) {
+    alloc out := []
+    if length(paths) == 0 {
+        test_discover_dir(".", out)
+        return out
+    }
+    alloc i := 0
+    alloc n := length(paths)
+    loop i < n {
+        alloc p := paths[i]
+        if is_dir(p) {
+            test_discover_dir(p, out)
+        } elif file_exists(p) {
+            if ends_with(p, ".omg") == false {
+                exit_with_error("omg --test: expected .omg file or directory, got '" + p + "'")
+            }
+            append(out, p)
+        } else {
+            exit_with_error("omg --test: path not found: '" + p + "'")
+        }
+        i := i + 1
+    }
+    return out
+}
+
+proc test_runner_cmd(exe) {
+    if exe == false {
+        return false
+    }
+    if length(args) > 0 and (ends_with(args[0], ".js") or ends_with(args[0], ".mjs") or ends_with(args[0], ".cjs")) {
+        return [exe, args[0]]
+    }
+    return [exe]
+}
+
+proc test_run_one(runner_cmd, test_file) {
+    if runner_cmd != false {
+        alloc rc := 1
+        try {
+            rc := subprocess(runner_cmd + [test_file])
+        } except err {
+            emit err
+            return false
+        }
+        return rc == 0
+    }
+    # Fallback when executable_path() is unavailable: run in-process.
+    alloc src := false
+    try {
+        src := read_file(test_file)
+    } except err {
+        emit err
+        return false
+    }
+    if src == false {
+        emit "ModuleImportError: cannot read '" + test_file + "'"
+        return false
+    }
+    alloc abs_file := absolute_normalised(test_file)
+    cc.compile_reset()
+    alloc compiled := false
+    try {
+        compiled := cc.compile_source(src, abs_file)
+    } except err {
+        alloc clean := compile_diagnostic("" + err)
+        if clean == false {
+            clean := "" + err
+        }
+        emit clean
+        return false
+    }
+    vm.vm_reset()
+    vm.vm_extend_code(compiled[0])
+    install_funcs_list(compiled[1])
+    vm.vm_set_src_map(compiled[2], compiled[3])
+    seed_vm_globals([abs_file], abs_file)
+    vm.vm_set_pc(0)
+    vm.run()
+    alloc pending := vm.vm_get_pending_error()
+    if length(pending) > 0 {
+        emit pending
+        return false
+    }
+    return true
+}
+
+proc run_tests(paths) {
+    alloc files := test_collect_files(paths)
+    alloc total := length(files)
+    if total == 0 {
+        emit "no test files found"
+        return false
+    }
+    alloc runner_cmd := test_runner_cmd(own_exe())
+    alloc passed := 0
+    alloc failed := 0
+    alloc total_ms := 0
+    alloc i := 0
+    loop i < total {
+        alloc f := files[i]
+        alloc t0 := time_ms()
+        alloc ok := test_run_one(runner_cmd, f)
+        alloc dt := time_ms() - t0
+        if dt < 0 {
+            dt := 0
+        }
+        total_ms := total_ms + dt
+        if ok {
+            passed := passed + 1
+            emit "  PASS  " + f + " (" + dt + " ms)"
+        } else {
+            failed := failed + 1
+            emit "  FAIL  " + f + " (" + dt + " ms)"
+        }
+        i := i + 1
+    }
+    emit "---"
+    emit "" + total + " test(s): " + passed + " passed, " + failed + " failed (" + total_ms + " ms)"
+    if failed > 0 {
+        exit(1)
+    }
+}
+
 # === Usage ===============================================================
 
 proc usage() {
@@ -912,6 +1479,9 @@ proc usage() {
     emit "  omg                                 Start the interactive REPL"
     emit "  omg <file.omg> [args...]            Compile and run"
     emit "  omg <file.omgb> [args...]           Run precompiled bytecode"
+    emit "  omg -e | --eval <code> [args...]    Evaluate an inline OMG snippet"
+    emit "  omg --fmt [--check] <file.omg>...   Format OMG source files"
+    emit "  omg --test [path...]                Discover and run *_test.omg files"
     emit "  omg --compile <in.omg> <out.omgb>   Compile to bytecode (no run)"
     emit "  omg --check <file.omg>              Static-check without running"
     emit "  omg --build <in.omg> [<out>]        Build a native executable"
@@ -945,6 +1515,15 @@ if cmd == "-h" or cmd == "--help" {
 } elif cmd == "-v" or cmd == "--version" {
     print_version()
     exit(0)
+} elif cmd == "-e" or cmd == "--eval" {
+    if length(args) < 3 {
+        exit_with_error("usage: omg -e <code> [args...]")
+    }
+    run_source_text(args[2], "<eval>", args_tail(3))
+} elif cmd == "--fmt" {
+    fmt_files(args_tail(2))
+} elif cmd == "--test" {
+    run_tests(args_tail(2))
 } elif cmd == "--compile" {
     if length(args) < 4 {
         exit_with_error("usage: omg --compile <in.omg> <out.omgb>")

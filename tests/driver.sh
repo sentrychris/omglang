@@ -172,9 +172,12 @@ assert_exit_code "--target with no name exits 1" 1 \
 # === Mode 5: --help / no args ==========================================
 section "Driver: --help / unknown args"
 
-# --help exits 0 and mentions all five modes.
+# --help exits 0 and mentions the main modes.
 help_out=$("$OMG_NATIVE" --help)
 assert_contains "--help mentions REPL"      "REPL"      "$help_out"
+assert_contains "--help mentions --eval"    "--eval"    "$help_out"
+assert_contains "--help mentions --fmt"     "--fmt"     "$help_out"
+assert_contains "--help mentions --test"    "--test"    "$help_out"
 assert_contains "--help mentions --compile" "--compile" "$help_out"
 assert_contains "--help mentions --check"   "--check"   "$help_out"
 assert_contains "--help mentions --build"   "--build"   "$help_out"
@@ -302,9 +305,7 @@ FUNC half (x) @ 9
 0009  Load("x")
 0010  PushFloat(2.0)
 0011  Div
-0012  Ret
-0013  PushNone
-0014  Ret'
+0012  Ret'
 assert_eq "--disasm of .omg prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omg" | tr -d '\r')"
 assert_eq "--disasm of .omgb prints the expected listing" \
@@ -407,6 +408,141 @@ EOF
 chk_syn_out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/chk-syntax.omg" 2>&1) && chk_syn_rc=0 || chk_syn_rc=$?
 assert_eq "--check fails on syntax error" "1" "$chk_syn_rc"
 assert_contains "--check reports SyntaxError" "SyntaxError" "$chk_syn_out"
+
+# === omg -e / --eval =====================================================
+section "Driver: omg -e / --eval"
+
+assert_stdout "-e evaluates inline expression" "42" \
+    "$OMG_NATIVE" -e 'emit 6 * 7'
+
+eval_args_expected="<eval>
+hello
+world
+3"
+assert_stdout "--eval forwards args with <eval> as args[0]" "$eval_args_expected" \
+    "$OMG_NATIVE" --eval 'emit args[0] emit args[1] emit args[2] emit length(args)' hello world
+
+assert_exit_code "-e with no snippet → exit 1" 1 \
+    "$OMG_NATIVE" -e
+
+eval_syn_out=$("$OMG_NATIVE" -e 'emit [1 2]' 2>&1) && eval_syn_rc=0 || eval_syn_rc=$?
+assert_eq "-e syntax error → exit 1" "1" "$eval_syn_rc"
+assert_contains "-e reports SyntaxError" "SyntaxError" "$eval_syn_out"
+
+eval_rt_out=$("$OMG_NATIVE" --eval 'emit 1 / 0' 2>&1) && eval_rt_rc=0 || eval_rt_rc=$?
+assert_eq "--eval runtime error → exit 1" "1" "$eval_rt_rc"
+assert_contains "--eval reports ZeroDivisionError" "ZeroDivisionError" "$eval_rt_out"
+
+# === omg --fmt ===========================================================
+section "Driver: omg --fmt"
+
+assert_exit_code "--fmt with no files → exit 1" 1 \
+    "$OMG_NATIVE" --fmt
+assert_exit_code "--fmt with missing file → exit 1" 1 \
+    "$OMG_NATIVE" --fmt "$TMPDIR_TEST/no-such-fmt.omg"
+
+cat > "$TMPDIR_TEST/fmt-sample.omg" <<'EOF'
+;;;omg
+proc demo(x) {   
+# comment with { brace
+if x > 0 {
+alloc multi := "line1   
+  } kept verbatim
+# still string"   
+alloc interp := f"v={{ok}} {x + 1}"
+return [multi, interp]
+} elif x == 0 {
+return ["zero", ""]
+} else {
+return ["neg", ""]
+}
+}
+emit demo(5)
+
+
+EOF
+
+fmt_before_run=$("$OMG_NATIVE" "$TMPDIR_TEST/fmt-sample.omg")
+
+fmt_chk1_out=$("$OMG_NATIVE" --fmt --check "$TMPDIR_TEST/fmt-sample.omg" 2>&1) && fmt_chk1_rc=0 || fmt_chk1_rc=$?
+assert_eq "--fmt --check fails on unformatted file" "1" "$fmt_chk1_rc"
+assert_contains "--fmt --check names unformatted file" "needs formatting:" "$fmt_chk1_out"
+
+fmt_run_out=$("$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-sample.omg" 2>&1) && fmt_run_rc=0 || fmt_run_rc=$?
+assert_eq "--fmt formats file in place" "0" "$fmt_run_rc"
+assert_contains "--fmt reports modified file" "formatted:" "$fmt_run_out"
+
+fmt_chk2_out=$("$OMG_NATIVE" --fmt --check "$TMPDIR_TEST/fmt-sample.omg" 2>&1) && fmt_chk2_rc=0 || fmt_chk2_rc=$?
+assert_eq "--fmt --check passes after formatting" "0" "$fmt_chk2_rc"
+assert_eq "--fmt --check is quiet on clean file" "" "$fmt_chk2_out"
+
+fmt_again_out=$("$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-sample.omg" 2>&1) && fmt_again_rc=0 || fmt_again_rc=$?
+assert_eq "--fmt is idempotent (exit 0)" "0" "$fmt_again_rc"
+assert_eq "--fmt is quiet when already formatted" "" "$fmt_again_out"
+
+fmt_after_run=$("$OMG_NATIVE" "$TMPDIR_TEST/fmt-sample.omg")
+assert_eq "formatted file runs identically to original" "$fmt_before_run" "$fmt_after_run"
+
+assert_exit_code "--fmt --check passes on src/omg.omg" 0 \
+    "$OMG_NATIVE" --fmt --check "$REPO_ROOT/src/omg.omg"
+
+# === omg --test ==========================================================
+section "Driver: omg --test"
+
+mkdir -p "$TMPDIR_TEST/test_suite/sub" "$TMPDIR_TEST/test_suite/.git" "$TMPDIR_TEST/test_suite/empty"
+
+# Non-test helper file (must be ignored by directory discovery).
+cat > "$TMPDIR_TEST/test_suite/helper.omg" <<'EOF'
+;;;omg
+facts false
+EOF
+
+# File inside hidden directory (must be skipped).
+cat > "$TMPDIR_TEST/test_suite/.git/ignored_test.omg" <<'EOF'
+;;;omg
+facts false
+EOF
+
+cat > "$TMPDIR_TEST/test_suite/math_test.omg" <<'EOF'
+;;;omg
+facts 2 + 2 == 4
+EOF
+
+cat > "$TMPDIR_TEST/test_suite/sub/nested_test.omg" <<'EOF'
+;;;omg
+facts 3 * 3 == 9
+EOF
+
+test_pass_out=$("$OMG_NATIVE" --test "$TMPDIR_TEST/test_suite" 2>&1) && test_pass_rc=0 || test_pass_rc=$?
+assert_eq "--test exits 0 when all discovered tests pass" "0" "$test_pass_rc"
+assert_contains "--test runs top-level *_test.omg" "math_test.omg" "$test_pass_out"
+assert_contains "--test runs nested *_test.omg" "nested_test.omg" "$test_pass_out"
+assert_contains "--test prints pass summary" "2 test(s): 2 passed, 0 failed" "$test_pass_out"
+
+test_empty_out=$("$OMG_NATIVE" --test "$TMPDIR_TEST/test_suite/empty" 2>&1) && test_empty_rc=0 || test_empty_rc=$?
+assert_eq "--test on empty dir exits 0" "0" "$test_empty_rc"
+assert_contains "--test reports no test files found" "no test files found" "$test_empty_out"
+
+test_single_out=$("$OMG_NATIVE" --test "$TMPDIR_TEST/test_suite/math_test.omg" 2>&1) && test_single_rc=0 || test_single_rc=$?
+assert_eq "--test runs a single explicit file" "0" "$test_single_rc"
+assert_contains "--test single file summary" "1 test(s): 1 passed, 0 failed" "$test_single_out"
+
+cat > "$TMPDIR_TEST/test_suite/bad_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+alloc t := test.suite("bad")
+t.eq(1, 2, "one equals two")
+t.finish()
+EOF
+
+test_fail_out=$("$OMG_NATIVE" --test "$TMPDIR_TEST/test_suite" 2>&1) && test_fail_rc=0 || test_fail_rc=$?
+assert_eq "--test exits 1 when a test fails" "1" "$test_fail_rc"
+assert_contains "--test marks passing test PASS" "PASS" "$test_fail_out"
+assert_contains "--test marks failing test FAIL" "FAIL" "$test_fail_out"
+assert_contains "--test prints mixed summary" "3 test(s): 2 passed, 1 failed" "$test_fail_out"
+
+assert_exit_code "--test on missing path → exit 1" 1 \
+    "$OMG_NATIVE" --test "$TMPDIR_TEST/no_such_test_dir"
 
 # === The opcode tables agree =============================================
 # compiler.omg writes opcodes, vm.omg dispatches on them, and

@@ -801,6 +801,46 @@ proc x_cvttsd2si(reg, xmm) {
     x_modrm_rr(reg, xmm)
 }
 
+# xmm := qword [base + disp] (bit pattern)
+proc x_movsd_xm(xmm, base, disp) {
+    append(x_code, 242)
+    x_rex_mem(0, xmm, base)
+    x_bytes2(15, 16)
+    x_modrm_mem(xmm, base, disp, 0)
+}
+
+# Scalar double op with memory source: dst := dst <op> qword [base + disp].
+# Opcodes: 88 ADDSD, 92 SUBSD, 89 MULSD, 94 DIVSD, 81 SQRTSD.
+proc x_sse_rm(opcode, dst, base, disp) {
+    append(x_code, 242)
+    x_rex_mem(0, dst, base)
+    x_bytes2(15, opcode)
+    x_modrm_mem(dst, base, disp, 0)
+}
+
+# xmm := (double) qword [base + disp]
+proc x_cvtsi2sd_m(xmm, base, disp) {
+    append(x_code, 242)
+    x_rex_mem(1, xmm, base)
+    x_bytes2(15, 42)
+    x_modrm_mem(xmm, base, disp, 0)
+}
+
+# Compare double in xmm against qword [base + disp].
+proc x_ucomisd_m(xmm, base, disp) {
+    append(x_code, 102)
+    x_rex_mem(0, xmm, base)
+    x_bytes2(15, 46)
+    x_modrm_mem(xmm, base, disp, 0)
+}
+
+# xmm_dst := xmm_dst ^ xmm_src (zeroes xmm when dst == src).
+proc x_xorpd(dst, src) {
+    append(x_code, 102)
+    x_bytes2(15, 87)
+    x_modrm_rr(dst, src)
+}
+
 # x87: load / store-and-pop a double at [base + disp].
 proc x_fld_m(base, disp) {
     x_rex_mem(0, 0, base)
@@ -1138,6 +1178,7 @@ proc pp_depths(code, lo, hi, funcs) {
 #   NUL-terminated and zero-padded to a multiple of eight.
 # A static string's refcount starts so high that it never reaches zero.
 alloc gen_strs := {}           # text -> data offset of the object
+alloc gen_f64s := {}           # IEEE-754 bits -> data offset of the 8-byte double
 alloc gen_syms := {}           # name -> [base, disp] or ["label", label]
 alloc gen_os := "linux"
 alloc gen_symtab := []         # code offset, name, ... for every proc emitted
@@ -1168,6 +1209,18 @@ proc gen_str(text) {
     x_data_u8(0)
     x_data_align(8)
     gen_strs[text] := at
+    return at
+}
+
+# Deduplicated 8-byte IEEE-754 double constant in the data section.
+proc gen_f64(bits) {
+    if has_key(gen_f64s, bits) {
+        return gen_f64s[bits]
+    }
+    x_data_align(8)
+    alloc at := length(x_data)
+    x_data_u64(bits)
+    gen_f64s[bits] := at
     return at
 }
 
@@ -2583,6 +2636,10 @@ alloc TY_ANY := 0
 alloc TY_INT := 1
 alloc TY_BOOL := 2
 alloc TY_NOHEAP := 3    # not a heap object, so there is no count to keep
+alloc TY_FLOAT := 4
+
+alloc FLOAT_SIGN_BIT := 1 << 63
+alloc MG_SSE_OP := {ADD: 88, SUB: 92, MUL: 89, DIV: 94}
 
 alloc MV_PLAIN := 0     # the slot holds the value
 alloc MV_BOXED := 1     # the slot holds a cell that holds the value
@@ -2597,7 +2654,9 @@ alloc MG_HELPERS := {
 
 # Builtins whose result type is known whatever the arguments are.
 alloc MG_BUILTIN_TY := {
-    length: 1, ascii: 1, file_exists: 2, is_dir: 2, has_key: 2, time_ms: 1, getpid: 1
+    length: 1, ascii: 1, file_exists: 2, is_dir: 2, has_key: 2, time_ms: 1, getpid: 1,
+    int: 1, floor: 1, ceil: 1, round: 1, float_bits: 1,
+    float: 4, bits_to_float: 4, sqrt: 4, log: 4, sin: 4, cos: 4, tan: 4
 }
 
 alloc mg_code := []
@@ -2651,7 +2710,9 @@ alloc mg_reach := true         # can control fall into the instruction being com
 alloc mg_heads := {}           # loop head -> the facts the fast version assumes there
 alloc mg_loop_end := {}        # loop head -> the last instruction that jumps back to it
 alloc mg_loop_kill := {}       # loop head -> slots the loop may leave something else in
+alloc mg_loop_kill_float := {} # loop head -> slots the loop may leave a non-float in
 alloc mg_loop_guess := {}      # loop head -> slots worth testing before the loop
+alloc mg_float_ranges := []    # flat [head, end] pairs of loops containing float ops
 alloc mg_deopts := {}          # instruction -> the changeovers asked for there
 alloc mg_slow_jl := {}         # the careful version's jump labels
 alloc mg_used_slow := false    # did the fast version refer to the careful one?
@@ -2690,8 +2751,12 @@ proc mg_ty(e) {
     alloc k := e[0]
     if k == VK_INT { return TY_INT }
     if k == VK_BOOL { return TY_BOOL }
+    if k == VK_FLOAT { return TY_FLOAT }
     if k == VK_VAR {
-        if mg_fast and e[1] == RBP and has_key(mg_facts, e[2]) { return TY_INT }
+        if mg_fast and e[1] == RBP and has_key(mg_facts, e[2]) {
+            if mg_facts[e[2]][1] == TAG_FLOAT { return TY_FLOAT }
+            return TY_INT
+        }
         return TY_ANY
     }
     if k == VK_STK or k == VK_ACC { return e[1] }
@@ -2701,6 +2766,13 @@ proc mg_ty(e) {
 # Can the fast integer path apply to an operand of this type?
 proc mg_intish(ty) {
     return ty == TY_INT or ty == TY_ANY or ty == TY_NOHEAP
+}
+
+# Can this entry be an Int or Float at runtime?
+proc mg_num_cand(e) {
+    alloc k := e[0]
+    if k == VK_NONE or k == VK_STR or k == VK_BOOL { return false }
+    return mg_ty(e) != TY_BOOL
 }
 
 proc mg_const_tag(e) {
@@ -2713,8 +2785,13 @@ proc mg_const_tag(e) {
     if k == VK_STK or k == VK_ACC {
         if e[1] == TY_INT { return TAG_INT }
         if e[1] == TY_BOOL { return TAG_BOOL }
+        if e[1] == TY_FLOAT { return TAG_FLOAT }
     }
-    if k == VK_VAR and mg_ty(e) == TY_INT { return TAG_INT }
+    if k == VK_VAR {
+        alloc t := mg_ty(e)
+        if t == TY_INT { return TAG_INT }
+        if t == TY_FLOAT { return TAG_FLOAT }
+    }
     return -1
 }
 
@@ -2792,7 +2869,8 @@ proc mg_ovf_label(what) {
 # nothing has been stored in it.
 proc mg_check_var(e) {
     if e[0] == VK_VAR and e[4] {
-        if mg_ty(e) != TY_INT {
+        alloc t := mg_ty(e)
+        if t != TY_INT and t != TY_FLOAT {
             x_alu_mi(ALU_CMP, e[1], e[2] + 8, TAG_UNSET)
             x_jcc(CC_E, mg_undef_label(e[3]))
         }
@@ -2820,7 +2898,7 @@ proc mg_copy_facts(f) {
 proc mg_both(a, b) {
     alloc c := {}
     for k in dict_keys(a) {
-        if has_key(b, k) {
+        if has_key(b, k) and a[k][1] == b[k][1] {
             c[k] := a[k]
         }
     }
@@ -2912,14 +2990,15 @@ proc mg_compat(rec) {
             }
         } elif k == VK_STK {
             if f[1] != g[1] {
-                if g[1] == TY_INT or g[1] == TY_BOOL or f[1] == TY_ANY { return false }
+                if g[1] == TY_INT or g[1] == TY_BOOL or g[1] == TY_FLOAT or f[1] == TY_ANY { return false }
             }
             if f[2] != g[2] and f[1] == TY_ANY { return false }
         } elif k == VK_ACC {
             if f[1] != g[1] {
-                if g[1] == TY_INT or g[1] == TY_BOOL or f[1] == TY_ANY { return false }
+                if g[1] == TY_INT or g[1] == TY_BOOL or g[1] == TY_FLOAT or f[1] == TY_ANY { return false }
                 if f[1] == TY_INT { append(fix, [0, TAG_INT]) }
                 if f[1] == TY_BOOL { append(fix, [0, TAG_BOOL]) }
+                if f[1] == TY_FLOAT { append(fix, [0, TAG_FLOAT]) }
             }
         }
         i := i + 1
@@ -2959,7 +3038,7 @@ proc mg_back_checks(t) {
     }
     alloc head := mg_heads[t]
     for k in dict_keys(head) {
-        if has_key(mg_facts, k) == false {
+        if has_key(mg_facts, k) == false or mg_facts[k][1] != head[k][1] {
             x_alu_mi(ALU_CMP, RBP, head[k][0] + 8, head[k][1])
             x_jcc(CC_NE, mg_deopt())
         }
@@ -2997,9 +3076,11 @@ proc mg_label_facts(i) {
         # What the loop assigns something other than arithmetic to is
         # not worth promising.
         alloc kills := mg_loop_kill[i]
+        alloc fkills := mg_loop_kill_float[i]
         alloc k2 := {}
         for key in dict_keys(k) {
-            if k[key][1] != TAG_INT or has_key(kills, k[key][0]) == false {
+            alloc tag := k[key][1]
+            if (tag == TAG_INT and has_key(kills, k[key][0]) == false) or (tag == TAG_FLOAT and has_key(fkills, k[key][0]) == false) {
                 k2[key] := k[key]
             }
         }
@@ -3027,6 +3108,9 @@ alloc MG_INTY := {
     ADD: 1, SUB: 1, MUL: 1, BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1,
     FLOOR_DIV: 1, MOD: 1, NEG: 1, NOT: 1, PUSH_INT: 1
 }
+alloc MG_FLOATY := {
+    ADD: 1, SUB: 1, MUL: 1, DIV: 1, NEG: 1, PUSH_FLOAT_BITS: 1
+}
 alloc MG_GUESS := {
     ADD: 1, SUB: 1, MUL: 1, BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1,
     FLOOR_DIV: 1, MOD: 1, LT: 1, LE: 1, GT: 1, GE: 1
@@ -3040,12 +3124,26 @@ proc mg_plain_slot(name) {
     return false
 }
 
+proc mg_in_float_loop(at) {
+    alloc i := 0
+    alloc n := length(mg_float_ranges)
+    loop i < n {
+        if at >= mg_float_ranges[i] and at <= mg_float_ranges[i + 1] {
+            return true
+        }
+        i := i + 2
+    }
+    return false
+}
+
 # Find the loops of [lo, hi) and, for each, what the fast version
 # should and should not take for granted at its head.
 proc mg_find_loops(lo, hi, targets, cover, depths) {
     mg_loop_end := {}
     mg_loop_kill := {}
+    mg_loop_kill_float := {}
     mg_loop_guess := {}
+    mg_float_ranges := []
     alloc i := lo
     loop i < hi {
         alloc op := mg_code[i][0]
@@ -3061,9 +3159,16 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
         alloc end := mg_loop_end[t]
         alloc stored := {}
         alloc kills := {}
+        alloc fkills := {}
+        alloc has_float := false
         alloc k := t
         loop k <= end {
             alloc op := mg_code[k][0]
+            if op == "PUSH_FLOAT_BITS" or op == "DIV" {
+                has_float := true
+            } elif op == "BUILTIN" and has_key(MG_BUILTIN_TY, mg_code[k][1][0]) and MG_BUILTIN_TY[mg_code[k][1][0]] == TY_FLOAT {
+                has_float := true
+            }
             if op == "STORE" or op == "STORE_LOCAL" or op == "MAKE_FUNC" {
                 alloc nm := mg_code[k][1]
                 if op == "MAKE_FUNC" {
@@ -3073,8 +3178,17 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
                 alloc disp := mg_plain_slot(nm)
                 if disp != false {
                     stored[disp] := true
-                    if op == "MAKE_FUNC" or k == lo or has_key(targets, k) or has_key(MG_INTY, mg_code[k - 1][0]) == false {
+                    alloc prev_op := ""
+                    if k > lo { prev_op := mg_code[k - 1][0] }
+                    if op == "MAKE_FUNC" or k == lo or has_key(targets, k) or has_key(MG_INTY, prev_op) == false {
                         kills[disp] := true
+                    }
+                    alloc prev_f := has_key(MG_FLOATY, prev_op)
+                    if prev_op == "BUILTIN" and has_key(MG_BUILTIN_TY, mg_code[k - 1][1][0]) and MG_BUILTIN_TY[mg_code[k - 1][1][0]] == TY_FLOAT {
+                        prev_f := true
+                    }
+                    if op == "MAKE_FUNC" or k == lo or has_key(targets, k) or prev_f == false {
+                        fkills[disp] := true
                     }
                 }
             }
@@ -3084,7 +3198,16 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
         alloc seen := {}
         k := t + 1
         loop k <= end {
-            if has_key(MG_GUESS, mg_code[k][0]) and cover[k - lo] <= cover[end - lo] {
+            alloc op := mg_code[k][0]
+            if has_key(MG_GUESS, op) and cover[k - lo] <= cover[end - lo] {
+                if has_float and (op == "ADD" or op == "SUB" or op == "MUL") {
+                    k := k + 1
+                    continue
+                }
+                if k - 2 >= t and mg_code[k - 2][0] == "PUSH_FLOAT_BITS" {
+                    k := k + 1
+                    continue
+                }
                 alloc names := []
                 alloc a := mg_code[k - 1]
                 if a[0] == "LOAD" {
@@ -3104,7 +3227,12 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
             k := k + 1
         }
         mg_loop_kill[t] := kills
+        mg_loop_kill_float[t] := fkills
         mg_loop_guess[t] := guesses
+        if has_float {
+            append(mg_float_ranges, t)
+            append(mg_float_ranges, end)
+        }
     }
     return false
 }
@@ -3185,6 +3313,7 @@ proc mg_materialise(i, own) {
         x_push_i(TAG_FLOAT)
         x_mov_ri(RCX, e[1])
         x_push(RCX)
+        ne[1] := TY_FLOAT
     } elif k == VK_STR {
         x_push_i(TAG_STR)
         x_lea(RCX, DATA, gen_str(e[1]))
@@ -3193,6 +3322,10 @@ proc mg_materialise(i, own) {
         x_push_i(TAG_INT)
         x_push_m(e[1], e[2])
         ne[1] := TY_INT
+    } elif k == VK_VAR and mg_ty(e) == TY_FLOAT {
+        x_push_i(TAG_FLOAT)
+        x_push_m(e[1], e[2])
+        ne[1] := TY_FLOAT
     } elif k == VK_VAR {
         mg_check_var(e)
         x_push_m(e[1], e[2] + 8)
@@ -3213,6 +3346,8 @@ proc mg_materialise(i, own) {
             x_push_i(TAG_INT)
         } elif e[1] == TY_BOOL {
             x_push_i(TAG_BOOL)
+        } elif e[1] == TY_FLOAT {
+            x_push_i(TAG_FLOAT)
         } else {
             x_push(RDX)
         }
@@ -3271,6 +3406,7 @@ proc mg_take_owned() {
     if k == VK_ACC {
         if e[1] == TY_INT { x_mov_ri(RDX, TAG_INT) }
         if e[1] == TY_BOOL { x_mov_ri(RDX, TAG_BOOL) }
+        if e[1] == TY_FLOAT { x_mov_ri(RDX, TAG_FLOAT) }
         return e[1]
     }
     if k == VK_STK {
@@ -3282,10 +3418,16 @@ proc mg_take_owned() {
         return e[1]
     }
     if k == VK_VAR {
-        if mg_ty(e) == TY_INT {
+        alloc vt := mg_ty(e)
+        if vt == TY_INT {
             x_load(RAX, e[1], e[2])
             x_mov_ri(RDX, TAG_INT)
             return TY_INT
+        }
+        if vt == TY_FLOAT {
+            x_load(RAX, e[1], e[2])
+            x_mov_ri(RDX, TAG_FLOAT)
+            return TY_FLOAT
         }
         mg_check_var(e)
         x_load(RAX, e[1], e[2])
@@ -3311,7 +3453,7 @@ proc mg_take_owned() {
     if k == VK_FLOAT {
         x_mov_ri(RAX, e[1])
         x_mov_ri(RDX, TAG_FLOAT)
-        return TY_NOHEAP
+        return TY_FLOAT
     }
     x_lea(RAX, DATA, gen_str(e[1]))
     x_mov_ri(RDX, TAG_STR)
@@ -3502,6 +3644,126 @@ proc mg_pair_offs(l, r) {
     return [nstk, loff, 0]
 }
 
+# Load a known-float operand `e` (at stack offset `off`) into `xmm` (0 or 1).
+# Leaves RAX, RDX, RSP and all GPRs untouched.
+proc mg_load_xmm_f(xmm, e, off) {
+    alloc k := e[0]
+    if k == VK_FLOAT {
+        x_movsd_xm(xmm, DATA, gen_f64(e[1]))
+    } elif k == VK_ACC {
+        x_movq_xr(xmm, RAX)
+    } elif k == VK_VAR {
+        x_movsd_xm(xmm, e[1], e[2])
+    } else {
+        x_movsd_xm(xmm, RSP, off)
+    }
+    return false
+}
+
+# xmm0 := xmm0 <sse_op> e, where `e` is known to hold a Float.
+# Uses xmm1 only when `e` is VK_ACC.
+proc mg_sse_apply_f(sse_op, e, off) {
+    alloc k := e[0]
+    if k == VK_FLOAT {
+        x_sse_rm(sse_op, 0, DATA, gen_f64(e[1]))
+    } elif k == VK_ACC {
+        x_movq_xr(1, RAX)
+        x_sse_rr(sse_op, 0, 1)
+    } elif k == VK_VAR {
+        x_sse_rm(sse_op, 0, e[1], e[2])
+    } else {
+        x_sse_rm(sse_op, 0, RSP, off)
+    }
+    return false
+}
+
+# Load operand `e` (at stack offset `off`) into `xmm` (0 or 1) as a double.
+# Accepts TAG_FLOAT and TAG_INT; jumps to `slow` for any other tag.
+# Leaves RAX, RDX, RSP untouched; clobbers at most RCX.
+proc mg_load_xmm(xmm, e, off, slow) {
+    alloc k := e[0]
+    alloc ty := mg_ty(e)
+    if k == VK_FLOAT {
+        x_movsd_xm(xmm, DATA, gen_f64(e[1]))
+        return false
+    }
+    if k == VK_INT {
+        x_mov_ri(RCX, e[1])
+        x_cvtsi2sd(xmm, RCX)
+        return false
+    }
+    if ty == TY_FLOAT {
+        mg_load_xmm_f(xmm, e, off)
+        return false
+    }
+    if ty == TY_INT {
+        if k == VK_ACC {
+            x_cvtsi2sd(xmm, RAX)
+        } elif k == VK_VAR {
+            x_cvtsi2sd_m(xmm, e[1], e[2])
+        } else {
+            x_cvtsi2sd_m(xmm, RSP, off)
+        }
+        return false
+    }
+    if k == VK_ACC {
+        x_alu_ri(ALU_CMP, RDX, TAG_FLOAT)
+        alloc p_not_f := x_jcc_short(CC_NE)
+        x_movq_xr(xmm, RAX)
+        alloc p_done := x_jmp_short()
+        x_patch_short(p_not_f)
+        x_test_rr(RDX, RDX)
+        x_jcc(CC_NE, slow)
+        x_cvtsi2sd(xmm, RAX)
+        x_patch_short(p_done)
+        return false
+    }
+    alloc base := RSP
+    alloc disp := off
+    if k == VK_VAR {
+        base := e[1]
+        disp := e[2]
+    }
+    x_load(RCX, base, disp + 8)
+    x_alu_ri(ALU_CMP, RCX, TAG_FLOAT)
+    alloc p_not_f := x_jcc_short(CC_NE)
+    x_movsd_xm(xmm, base, disp)
+    alloc p_done := x_jmp_short()
+    x_patch_short(p_not_f)
+    x_test_rr(RCX, RCX)
+    x_jcc(CC_NE, slow)
+    x_cvtsi2sd_m(xmm, base, disp)
+    x_patch_short(p_done)
+    return false
+}
+
+# Deferred float fast path for ADD/SUB/MUL when the Int tag check failed.
+# d = ["farith", slow, at, op, helper, l, r, offs, rty, back]
+proc mg_arith_float_deferred(d) {
+    alloc op := d[3]
+    alloc helper := d[4]
+    alloc l := d[5]
+    alloc r := d[6]
+    alloc offs := d[7]
+    alloc rty := d[8]
+    alloc back := d[9]
+    alloc sse_op := MG_SSE_OP[op]
+    alloc rt_slow := x_new_label()
+    mg_load_xmm(0, l, offs[1], rt_slow)
+    mg_load_xmm(1, r, offs[2], rt_slow)
+    x_sse_rr(sse_op, 0, 1)
+    x_movq_rx(RAX, 0)
+    if offs[0] > 0 {
+        x_lea(RSP, RSP, 16 * offs[0])
+    }
+    x_mov_ri(RDX, TAG_FLOAT)
+    x_jmp(back)
+    x_bind(rt_slow)
+    mg_helper(helper, [l, r], [], rty)
+    x_jmp(back)
+    return false
+}
+
 # ADD SUB MUL BAND BOR BXOR
 proc mg_arith(op) {
     mg_free_acc(2)
@@ -3515,6 +3777,54 @@ proc mg_arith(op) {
     alloc rty := TY_INT
     if op == "ADD" { rty := TY_ANY }
     if op == "SUB" or op == "MUL" { rty := TY_NOHEAP }
+    if checked and (lt == TY_FLOAT or rt == TY_FLOAT) and mg_num_cand(l) and mg_num_cand(r) {
+        alloc offs := mg_pair_offs(l, r)
+        alloc nstk := offs[0]
+        alloc sse_op := MG_SSE_OP[op]
+        if lt == TY_FLOAT and rt == TY_FLOAT {
+            mg_load_xmm_f(0, l, offs[1])
+            mg_sse_apply_f(sse_op, r, offs[2])
+            x_movq_rx(RAX, 0)
+            if nstk > 0 {
+                x_lea(RSP, RSP, 16 * nstk)
+            }
+            mg_forget(2)
+            mg_push_acc(TY_FLOAT)
+            return false
+        }
+        alloc both_known := (lt == TY_FLOAT or lt == TY_INT) and (rt == TY_FLOAT or rt == TY_INT)
+        alloc slow := -1
+        alloc back := -1
+        alloc res_ty := TY_FLOAT
+        if both_known == false {
+            if op == "ADD" and mg_fast {
+                slow := mg_deopt()
+            } else {
+                slow := x_new_label()
+                back := x_new_label()
+                if op == "ADD" {
+                    res_ty := TY_ANY
+                }
+            }
+        }
+        mg_load_xmm(0, l, offs[1], slow)
+        mg_load_xmm(1, r, offs[2], slow)
+        x_sse_rr(sse_op, 0, 1)
+        x_movq_rx(RAX, 0)
+        if nstk > 0 {
+            x_lea(RSP, RSP, 16 * nstk)
+        }
+        mg_forget(2)
+        if res_ty != TY_FLOAT {
+            x_mov_ri(RDX, TAG_FLOAT)
+        }
+        if back >= 0 {
+            x_bind(back)
+            append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], res_ty, 0, back, -1])
+        }
+        mg_push_acc(res_ty)
+        return false
+    }
     if mg_intish(lt) == false or mg_intish(rt) == false or l[0] == VK_FLOAT or r[0] == VK_FLOAT or l[0] == VK_NONE or r[0] == VK_NONE or l[0] == VK_STR or r[0] == VK_STR {
         return mg_generic(helper, 2, [], rty)
     }
@@ -3534,7 +3844,7 @@ proc mg_arith(op) {
     alloc need_check := lt != TY_INT or rt != TY_INT
     alloc slow := -1
     alloc back := -1
-    if need_check and mg_fast {
+    if need_check and mg_fast and (checked == false or mg_in_float_loop(mg_at) == false or lt == TY_INT or rt == TY_INT) {
         mg_int_check2(l, offs[1], r, offs[2], mg_deopt())
         mg_learn(l)
         mg_learn(r)
@@ -3576,11 +3886,65 @@ proc mg_arith(op) {
             x_mov_ri(RDX, TAG_INT)
         }
         x_bind(back)
-        append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], rty, 0, back, -1])
+        if checked {
+            append(mg_deferred, ["farith", slow, mg_at, op, helper, l, r, offs, rty, back])
+        } else {
+            append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], rty, 0, back, -1])
+        }
         mg_push_acc(rty)
     } else {
         mg_push_acc(TY_INT)
     }
+    return false
+}
+
+# DIV: / always yields TAG_FLOAT (or raises ZeroDivisionError / TypeError).
+proc mg_div() {
+    mg_free_acc(2)
+    mg_land()
+    alloc l := mg_vs[mg_vn - 2]
+    alloc r := mg_vs[mg_vn - 1]
+    if mg_num_cand(l) == false or mg_num_cand(r) == false {
+        return mg_generic("rt_div", 2, [], TY_FLOAT)
+    }
+    if (r[0] == VK_INT and r[1] == 0) or (r[0] == VK_FLOAT and (r[1] << 1) == 0) {
+        return mg_generic("rt_div", 2, [], TY_FLOAT)
+    }
+    alloc lt := mg_ty(l)
+    alloc rt := mg_ty(r)
+    alloc offs := mg_pair_offs(l, r)
+    alloc nstk := offs[0]
+    alloc need_zero := r[0] != VK_INT and r[0] != VK_FLOAT
+    alloc need_slow := need_zero or (lt != TY_FLOAT and lt != TY_INT) or (rt != TY_FLOAT and rt != TY_INT)
+    alloc slow := -1
+    alloc back := -1
+    if need_slow {
+        slow := x_new_label()
+        back := x_new_label()
+    }
+    if need_zero == false and r[0] == VK_FLOAT {
+        mg_load_xmm(0, l, offs[1], slow)
+        x_sse_rm(94, 0, DATA, gen_f64(r[1]))
+    } else {
+        mg_load_xmm(0, l, offs[1], slow)
+        mg_load_xmm(1, r, offs[2], slow)
+        if need_zero {
+            x_movq_rx(RDI, 1)
+            x_alu_rr(ALU_ADD, RDI, RDI)
+            x_jcc(CC_E, slow)
+        }
+        x_sse_rr(94, 0, 1)
+    }
+    x_movq_rx(RAX, 0)
+    if nstk > 0 {
+        x_lea(RSP, RSP, 16 * nstk)
+    }
+    mg_forget(2)
+    if need_slow {
+        x_bind(back)
+        append(mg_deferred, ["helper", slow, mg_at, "rt_div", [l, r], [], TY_FLOAT, 0, back, -1])
+    }
+    mg_push_acc(TY_FLOAT)
     return false
 }
 
@@ -3612,7 +3976,7 @@ proc mg_index_ok(e) {
         return true
     }
     if k == VK_STK or k == VK_ACC {
-        return e[1] != TY_BOOL
+        return e[1] != TY_BOOL and e[1] != TY_FLOAT
     }
     return false
 }
@@ -3870,7 +4234,7 @@ proc mg_plain(e) {
     if k == VK_STK or k == VK_ACC {
         return e[1] != TY_ANY
     }
-    return k == VK_VAR and mg_ty(e) == TY_INT
+    return k == VK_VAR and (mg_ty(e) == TY_INT or mg_ty(e) == TY_FLOAT)
 }
 
 # STORE_INDEX: base[idx] := value, where neither the value nor what it
@@ -4095,6 +4459,113 @@ proc mg_cc_swap(cc) {
     return cc
 }
 
+# Emit UCOMISD comparing two known-float operands (swapped for LT/LE so
+# CC_A / CC_AE naturally yield false for NaN).
+proc mg_fcompare_ucomisd(op, l, loff, r, roff) {
+    alloc a := l
+    alloc aoff := loff
+    alloc b := r
+    alloc boff := roff
+    if op == "LT" or op == "LE" {
+        a := r
+        aoff := roff
+        b := l
+        boff := loff
+    }
+    mg_load_xmm_f(0, a, aoff)
+    if b[0] == VK_FLOAT {
+        x_ucomisd_m(0, DATA, gen_f64(b[1]))
+    } elif b[0] == VK_ACC {
+        x_movq_xr(1, RAX)
+        x_ucomisd(0, 1)
+    } elif b[0] == VK_VAR {
+        x_ucomisd_m(0, b[1], b[2])
+    } else {
+        x_ucomisd_m(0, RSP, boff)
+    }
+    return false
+}
+
+# Materialise the Bool result or jump from RFLAGS left by mg_fcompare_ucomisd.
+# Handles IEEE-754 unordered (NaN sets ZF=1, PF=1, CF=1) and -0.0 == +0.0.
+proc mg_fcompare_emit_result(op, jop, target) {
+    if jop == "" {
+        if op == "EQ" {
+            x_setcc(CC_NP, RAX)
+            x_setcc(CC_E, RCX)
+            x_alu_rr(ALU_AND, RAX, RCX)
+        } elif op == "NE" {
+            x_setcc(CC_P, RAX)
+            x_setcc(CC_NE, RCX)
+            x_alu_rr(ALU_OR, RAX, RCX)
+        } elif op == "GT" or op == "LT" {
+            x_setcc(CC_A, RAX)
+        } else {
+            x_setcc(CC_AE, RAX)
+        }
+        return false
+    }
+    alloc want_true := jop == "JUMP_IF_TRUE"
+    if op == "EQ" or op == "NE" {
+        if (op == "NE") == want_true {
+            x_jcc(CC_P, target)
+            x_jcc(CC_NE, target)
+        } else {
+            alloc skip := x_jcc_short(CC_P)
+            x_jcc(CC_E, target)
+            x_patch_short(skip)
+        }
+        return false
+    }
+    alloc cc := CC_AE
+    if op == "GT" or op == "LT" { cc := CC_A }
+    if want_true {
+        x_jcc(cc, target)
+    } else {
+        x_jcc(cc ^ 1, target)
+    }
+    return false
+}
+
+# Deferred (TAG_FLOAT, TAG_FLOAT) fast path for EQ/NE/LT/LE/GT/GE when the
+# Int tag check failed.
+# d = ["fcmp", slow, at, op, helper, l, r, offs, tail, back, target]
+proc mg_fcompare_deferred(d) {
+    alloc op := d[3]
+    alloc helper := d[4]
+    alloc l := d[5]
+    alloc r := d[6]
+    alloc offs := d[7]
+    alloc tail := d[8]
+    alloc back := d[9]
+    alloc target := d[10]
+    alloc rt_slow := x_new_label()
+    mg_tag_cmp(l, offs[1], TAG_FLOAT)
+    x_jcc(CC_NE, rt_slow)
+    mg_tag_cmp(r, offs[2], TAG_FLOAT)
+    x_jcc(CC_NE, rt_slow)
+    mg_fcompare_ucomisd(op, l, offs[1], r, offs[2])
+    if offs[0] > 0 {
+        x_lea(RSP, RSP, 16 * offs[0])
+    }
+    alloc jop := ""
+    if tail == 1 { jop := "JUMP_IF_FALSE" }
+    if tail == 2 { jop := "JUMP_IF_TRUE" }
+    mg_fcompare_emit_result(op, jop, target)
+    x_jmp(back)
+    x_bind(rt_slow)
+    mg_helper(helper, [l, r], [], TY_BOOL)
+    if tail == 1 {
+        x_test_rr(RAX, RAX)
+        x_jcc(CC_E, target)
+    } elif tail == 2 {
+        x_test_rr(RAX, RAX)
+        x_jcc(CC_NE, target)
+    }
+    x_jmp(back)
+    return false
+}
+
 # Finish a comparison whose flags are set: either jump (jop is the
 # conditional jump that follows in the bytecode, target its label) or
 # leave a Bool in the accumulator. `slow_item` is the deferred runtime
@@ -4148,8 +4619,9 @@ proc mg_compare(op, jop, target) {
         if jop != "" and mg_jt <= mg_at {
             mg_back_checks(mg_jt)
         }
-        # An ordering of two things that may be Ints: guess that they are.
-        if is_eq == false and (mg_ty(l) != TY_INT or mg_ty(r) != TY_INT) and mg_intish(mg_ty(l)) and mg_intish(mg_ty(r)) and l[0] != VK_FLOAT and r[0] != VK_FLOAT and l[0] != VK_NONE and r[0] != VK_NONE and l[0] != VK_STR and r[0] != VK_STR {
+        # An ordering of two things that may be Ints: guess that they are,
+        # unless inside a float loop where neither side is known to be an Int.
+        if is_eq == false and (mg_ty(l) != TY_INT or mg_ty(r) != TY_INT) and mg_intish(mg_ty(l)) and mg_intish(mg_ty(r)) and l[0] != VK_FLOAT and r[0] != VK_FLOAT and l[0] != VK_NONE and r[0] != VK_NONE and l[0] != VK_STR and r[0] != VK_STR and (mg_in_float_loop(mg_at) == false or mg_ty(l) == TY_INT or mg_ty(r) == TY_INT) {
             mg_int_check2(l, offs[1], r, offs[2], mg_deopt())
             mg_learn(l)
             mg_learn(r)
@@ -4193,6 +4665,56 @@ proc mg_compare(op, jop, target) {
                 x_alu_mi(ALU_CMP, RSP, ooff, bv)
             }
             return mg_finish_compare(cc, jop, target, nstk, slow, back, helper, [l, r])
+        }
+    }
+
+    # Float-Float comparisons when at least one side is statically TY_FLOAT.
+    # Mixed (Int, Float) falls through to the runtime for exact 64-bit comparison.
+    if lt == TY_FLOAT or rt == TY_FLOAT {
+        alloc fok := false
+        if lt == TY_FLOAT and rt == TY_FLOAT {
+            fok := true
+        } elif lt == TY_FLOAT {
+            fok := rt == TY_ANY or (rt == TY_NOHEAP and (r[0] == VK_STK or r[0] == VK_ACC))
+        } else {
+            fok := lt == TY_ANY or (lt == TY_NOHEAP and (l[0] == VK_STK or l[0] == VK_ACC))
+        }
+        if fok {
+            alloc slow := -1
+            alloc back := -1
+            if lt != TY_FLOAT or rt != TY_FLOAT {
+                slow := x_new_label()
+                back := x_new_label()
+                if lt != TY_FLOAT {
+                    mg_tag_cmp(l, offs[1], TAG_FLOAT)
+                    x_jcc(CC_NE, slow)
+                }
+                if rt != TY_FLOAT {
+                    mg_tag_cmp(r, offs[2], TAG_FLOAT)
+                    x_jcc(CC_NE, slow)
+                }
+            }
+            mg_fcompare_ucomisd(op, l, offs[1], r, offs[2])
+            if nstk > 0 {
+                x_lea(RSP, RSP, 16 * nstk)
+            }
+            mg_forget(2)
+            mg_fcompare_emit_result(op, jop, target)
+            if jop == "" {
+                if slow >= 0 {
+                    x_bind(back)
+                    append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], TY_BOOL, 0, back, -1])
+                }
+                mg_push_acc(TY_BOOL)
+                return false
+            }
+            if slow >= 0 {
+                x_bind(back)
+                alloc tail := 1
+                if jop == "JUMP_IF_TRUE" { tail := 2 }
+                append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], TY_BOOL, tail, back, target])
+            }
+            return false
         }
     }
 
@@ -4262,6 +4784,29 @@ proc mg_compare(op, jop, target) {
             x_alu_rm(ALU_CMP, RCX, bp[1], bp[2])
         }
     }
+    if slow >= 0 and lt != TY_INT and rt != TY_INT {
+        if nstk > 0 {
+            x_lea(RSP, RSP, 16 * nstk)
+        }
+        mg_forget(2)
+        if jop == "" {
+            x_setcc(cc, RAX)
+            x_bind(back)
+            append(mg_deferred, ["fcmp", slow, mg_at, op, helper, l, r, offs, 0, back, -1])
+            mg_push_acc(TY_BOOL)
+            return false
+        }
+        if jop == "JUMP_IF_FALSE" {
+            x_jcc(cc ^ 1, target)
+        } else {
+            x_jcc(cc, target)
+        }
+        x_bind(back)
+        alloc tail := 1
+        if jop == "JUMP_IF_TRUE" { tail := 2 }
+        append(mg_deferred, ["fcmp", slow, mg_at, op, helper, l, r, offs, tail, back, target])
+        return false
+    }
     return mg_finish_compare(cc, jop, target, nstk, slow, back, helper, [l, r])
 }
 
@@ -4297,6 +4842,26 @@ proc mg_cond_jump(jop, target) {
         return false
     }
     alloc ty := mg_ty(e)
+    if ty == TY_FLOAT {
+        # Zero of either sign (+0.0 / -0.0) is false; NaN and non-zero are true.
+        if e[0] == VK_ACC {
+            x_alu_rr(ALU_ADD, RAX, RAX)
+        } elif e[0] == VK_VAR {
+            x_load(RCX, e[1], e[2])
+            x_alu_rr(ALU_ADD, RCX, RCX)
+        } else {
+            x_load(RCX, RSP, 0)
+            x_lea(RSP, RSP, 16)
+            x_alu_rr(ALU_ADD, RCX, RCX)
+        }
+        mg_forget(1)
+        if want {
+            x_jcc(CC_NE, target)
+        } else {
+            x_jcc(CC_E, target)
+        }
+        return false
+    }
     alloc slow := -1
     alloc back := -1
     if ty != TY_BOOL and ty != TY_INT {
@@ -4358,10 +4923,52 @@ proc mg_truth(negate) {
         }
         return false
     }
+    if mg_ty(e) == TY_FLOAT {
+        mg_free_acc(1)
+        if e[0] != VK_ACC {
+            mg_load(RAX, mg_loc(e, 0))
+        }
+        if e[0] == VK_STK {
+            x_lea(RSP, RSP, 16)
+        }
+        x_alu_rr(ALU_ADD, RAX, RAX)
+        if negate {
+            x_setcc(CC_E, RAX)
+        } else {
+            x_setcc(CC_NE, RAX)
+        }
+        mg_forget(1)
+        mg_push_acc(TY_BOOL)
+        return false
+    }
     mg_generic("rt_truthy", 1, [], TY_BOOL)
     if negate {
         x_alu_ri(ALU_XOR, RAX, 1)
     }
+    return false
+}
+
+# Deferred TAG_FLOAT fast path for NEG when the Int tag check failed.
+# d = ["fneg", slow, at, e, back]
+proc mg_fneg_deferred(d) {
+    alloc e := d[3]
+    alloc back := d[4]
+    alloc rt_slow := x_new_label()
+    mg_tag_cmp(e, 0, TAG_FLOAT)
+    x_jcc(CC_NE, rt_slow)
+    if e[0] != VK_ACC {
+        mg_load(RAX, mg_loc(e, 0))
+    }
+    x_mov_ri(RCX, FLOAT_SIGN_BIT)
+    x_alu_rr(ALU_XOR, RAX, RCX)
+    if e[0] == VK_STK {
+        x_lea(RSP, RSP, 16)
+    }
+    x_mov_ri(RDX, TAG_FLOAT)
+    x_jmp(back)
+    x_bind(rt_slow)
+    mg_helper("rt_neg", [e], [], TY_NOHEAP)
+    x_jmp(back)
     return false
 }
 
@@ -4379,6 +4986,11 @@ proc mg_unary(op) {
         }
         return false
     }
+    if op == "NEG" and e[0] == VK_FLOAT {
+        mg_forget(1)
+        mg_push([VK_FLOAT, e[1] ^ FLOAT_SIGN_BIT])
+        return false
+    }
     alloc helper := "rt_neg"
     alloc rty := TY_NOHEAP
     if op == "NOT" {
@@ -4386,6 +4998,19 @@ proc mg_unary(op) {
         rty := TY_INT
     }
     alloc ty := mg_ty(e)
+    if op == "NEG" and ty == TY_FLOAT {
+        if e[0] != VK_ACC {
+            mg_load(RAX, mg_loc(e, 0))
+        }
+        x_mov_ri(RCX, FLOAT_SIGN_BIT)
+        x_alu_rr(ALU_XOR, RAX, RCX)
+        if e[0] == VK_STK {
+            x_lea(RSP, RSP, 16)
+        }
+        mg_forget(1)
+        mg_push_acc(TY_FLOAT)
+        return false
+    }
     if mg_intish(ty) == false or mg_is_const(e) {
         return mg_generic(helper, 1, [], rty)
     }
@@ -4417,7 +5042,11 @@ proc mg_unary(op) {
             x_mov_ri(RDX, TAG_INT)
         }
         x_bind(back)
-        append(mg_deferred, ["helper", slow, mg_at, helper, [e], [], rty, 0, back, -1])
+        if op == "NEG" {
+            append(mg_deferred, ["fneg", slow, mg_at, e, back])
+        } else {
+            append(mg_deferred, ["helper", slow, mg_at, helper, [e], [], rty, 0, back, -1])
+        }
         mg_push_acc(rty)
     } else {
         mg_push_acc(TY_INT)
@@ -4502,36 +5131,46 @@ proc mg_store_slot(base, disp) {
 }
 
 # Fast version: store the top entry into the local slot at `disp` and
-# keep the facts in step. An Int stored over an Int gives nothing back
-# and leaves the tag as it is.
+# keep the facts in step. Storing an Int or Float over an Int or Float
+# gives nothing back and only updates the tag word if the tag changed.
 proc mg_store_fast(disp) {
     alloc e := mg_vs[mg_vn - 1]
-    if mg_ty(e) != TY_INT {
+    alloc et := mg_ty(e)
+    if et != TY_INT and et != TY_FLOAT {
         mg_store_slot(RBP, disp)
         mg_unlearn(disp)
         return false
     }
+    alloc tag := TAG_INT
+    if et == TY_FLOAT { tag := TAG_FLOAT }
     if has_key(mg_facts, disp) == false {
         mg_store_slot(RBP, disp)
         mg_unlearn(disp)
-        mg_facts[disp] := [disp, TAG_INT]
+        mg_facts[disp] := [disp, tag]
         return false
     }
+    alloc old_tag := mg_facts[disp][1]
     alloc k := e[0]
     mg_forget(1)
     if k == VK_INT and x_fits32(e[1]) {
         x_store_i(RBP, disp, e[1])
-        return false
-    }
-    if k == VK_INT {
+    } elif k == VK_INT or k == VK_FLOAT {
         x_mov_ri(RAX, e[1])
+        x_store(RBP, disp, RAX)
     } elif k == VK_STK {
         x_pop(RAX)
         x_alu_ri(ALU_ADD, RSP, 8)
+        x_store(RBP, disp, RAX)
     } elif k == VK_VAR {
         x_load(RAX, e[1], e[2])
+        x_store(RBP, disp, RAX)
+    } else {
+        x_store(RBP, disp, RAX)
     }
-    x_store(RBP, disp, RAX)
+    if old_tag != tag {
+        x_store_i(RBP, disp + 8, tag)
+        mg_facts[disp] := [disp, tag]
+    }
     return false
 }
 
@@ -4718,11 +5357,79 @@ proc mg_builtin(name, argc) {
     if name == "length" and argc == 1 and mg_vs[mg_vn - 1][0] == VK_VAR and mg_ty(mg_vs[mg_vn - 1]) == TY_ANY {
         return mg_length()
     }
+    if name == "sqrt" and argc == 1 and mg_num_cand(mg_vs[mg_vn - 1]) {
+        return mg_sqrt()
+    }
+    if name == "int" and argc == 1 and mg_num_cand(mg_vs[mg_vn - 1]) {
+        return mg_int_builtin()
+    }
     alloc rty := TY_ANY
     if has_key(MG_BUILTIN_TY, name) {
         rty := MG_BUILTIN_TY[name]
     }
     mg_generic(helper, argc, [], rty)
+    return false
+}
+
+# sqrt(x): inline SQRTSD for non-negative Float or Int; negative numbers and
+# other types fall back to bi_sqrt.
+proc mg_sqrt() {
+    mg_free_acc(1)
+    alloc e := mg_vs[mg_vn - 1]
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    mg_load_xmm(0, e, 0, slow)
+    x_xorpd(1, 1)
+    x_ucomisd(1, 0)
+    x_jcc(CC_A, slow)
+    x_sse_rr(81, 0, 0)
+    x_movq_rx(RAX, 0)
+    if e[0] == VK_STK {
+        x_lea(RSP, RSP, 16)
+    }
+    mg_forget(1)
+    x_bind(back)
+    append(mg_deferred, ["helper", slow, mg_at, "bi_sqrt", [e], [], TY_FLOAT, 0, back, -1])
+    mg_push_acc(TY_FLOAT)
+    return false
+}
+
+# int(x): inline CVTTSD2SI for in-range finite Floats (and direct load for Int).
+# NaN, Inf, -2^63, out-of-range floats, and other types fall back to bi_int.
+proc mg_int_builtin() {
+    mg_free_acc(1)
+    alloc e := mg_vs[mg_vn - 1]
+    alloc ty := mg_ty(e)
+    if ty == TY_INT {
+        if e[0] != VK_ACC {
+            mg_load(RAX, mg_loc(e, 0))
+        }
+        if e[0] == VK_STK {
+            x_lea(RSP, RSP, 16)
+        }
+        mg_forget(1)
+        mg_push_acc(TY_INT)
+        return false
+    }
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    if ty != TY_FLOAT {
+        mg_tag_cmp(e, 0, TAG_FLOAT)
+        x_jcc(CC_NE, slow)
+    }
+    mg_load_xmm_f(0, e, 0)
+    x_cvttsd2si(RCX, 0)
+    x_mov_ri(RDI, FLOAT_SIGN_BIT)
+    x_alu_rr(ALU_CMP, RCX, RDI)
+    x_jcc(CC_E, slow)
+    x_mov_rr(RAX, RCX)
+    if e[0] == VK_STK {
+        x_lea(RSP, RSP, 16)
+    }
+    mg_forget(1)
+    x_bind(back)
+    append(mg_deferred, ["helper", slow, mg_at, "bi_int", [e], [], TY_INT, 0, back, -1])
+    mg_push_acc(TY_INT)
     return false
 }
 
@@ -4919,6 +5626,12 @@ proc mg_emit_deferred() {
             mg_index_bytes(d)
         } elif kind == "bstore" {
             mg_store_bytes(d)
+        } elif kind == "farith" {
+            mg_arith_float_deferred(d)
+        } elif kind == "fcmp" {
+            mg_fcompare_deferred(d)
+        } elif kind == "fneg" {
+            mg_fneg_deferred(d)
         } else {
             mg_helper(d[3], d[4], d[5], d[6])
             if d[7] == 1 {
@@ -5102,7 +5815,7 @@ proc mg_run(lo, hi, depths, jl) {
         } elif op == "BUILD_DICT" {
             mg_build(2 * arg, "rt_dict_build", "rt_dict_new", TAG_DICT)
         } elif op == "DIV" {
-            mg_generic(MG_HELPERS[op], 2, [], TY_NOHEAP)
+            mg_div()
         } elif op == "FLOOR_DIV" or op == "MOD" {
             mg_divmod(op)
         } elif op == "SHL" or op == "SHR" {
@@ -5328,6 +6041,7 @@ proc mg_body(name, lo, hi, label) {
     mg_slow_jl := {}
     mg_spec_index := {}
     mg_loop_end := {}
+    mg_float_ranges := []
     mg_used_slow := false
     mg_two := false
     mg_fast := false
@@ -5337,14 +6051,14 @@ proc mg_body(name, lo, hi, label) {
         for key in dict_keys(targets) {
             mg_slow_jl[key] := x_new_label()
         }
+        mg_find_loops(lo, hi, targets, cover, depths)
         alloc ii := lo
         loop ii < hi {
-            if mg_code[ii][0] == "INDEX" and depths[ii - lo] >= 0 and mg_feeds_int(ii, lo, hi, depths, targets) {
+            if mg_code[ii][0] == "INDEX" and depths[ii - lo] >= 0 and mg_in_float_loop(ii) == false and mg_feeds_int(ii, lo, hi, depths, targets) {
                 mg_spec_index[ii] := true
             }
             ii := ii + 1
         }
-        mg_find_loops(lo, hi, targets, cover, depths)
     }
     mg_run(lo, hi, depths, jl)
     if name != "" {
@@ -5894,6 +6608,7 @@ proc mg_setup(parsed) {
 proc generate(program, runtime, os, source_path) {
     x_reset()
     gen_strs := {}
+    gen_f64s := {}
     gen_syms := {}
     gen_symtab := []
     gen_trig := -1
@@ -5949,6 +6664,7 @@ proc generate(program, runtime, os, source_path) {
 proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
     x_reset()
     gen_strs := {}
+    gen_f64s := {}
     gen_syms := {}
     gen_symtab := []
     gen_trig := -1
