@@ -1,0 +1,4239 @@
+;;;omg
+
+# omg-os.omg  ->  omg-os.js (via scripts/build-web.sh)
+#
+# OMG-OS 2.0 Web Edition — a complete graphical desktop operating system
+# written in 100% pure OMG and compiled directly to JavaScript via
+# `bin/omg --emit-js`.
+#
+# Architecture for 60 FPS in OMG-JS:
+#   - 640x400 RGB24 framebuffer (`fb`, 768,000-byte OmgBytes)
+#   - Pre-rendered wallpaper cache (`wp_buf`) blitted in 1 `bytes_copy`
+#   - Cached 640-pixel RGB24 solid-color strips (`row_cache`) for fast
+#     scanline `fill_rect` via V8 `Uint8Array.set()`
+#   - Crisp 8x12 bitmap font (ASCII 32..126) precompiled into per-glyph
+#     horizontal run-length blit ops (`glyph_ops`)
+#   - 4-voice 44.1 kHz stereo PCM wavetable synthesizer via `audio_write`
+#   - OMGFS in-memory filesystem + built-in pure-OMG mini-interpreter
+#   - 9 interactive apps: Terminal, OMG Edit, Files, OMG Synth, OMG 3D,
+#     OMG Paint, OMG Snake, OMG Calc, and SysMon.
+#
+# Exported host entry points (invoked via `omg_func_table` by omg-os-host.js):
+#   os_init()          initialize state, wallpaper, window & audio
+#   os_tick(dt_ms)     process input, update apps/audio, render 1 frame -> fps
+#   os_open_app(name)  open & focus an app by slug name
+#   os_reset()         reboot cleanly into the boot splash
+
+# ============================================================================
+# Constants & Palette
+# ============================================================================
+
+alloc FB_W := 640
+alloc FB_H := 400
+alloc FB_STRIDE := 1920
+alloc FB_BYTES := 768000
+
+alloc DESK_H := 372
+alloc TASKBAR_H := 28
+alloc TITLEBAR_H := 22
+
+alloc WIN_TERM := 0
+alloc WIN_EDIT := 1
+alloc WIN_FILES := 2
+alloc WIN_SYNTH := 3
+alloc WIN_3D := 4
+alloc WIN_PAINT := 5
+alloc WIN_SNAKE := 6
+alloc WIN_CALC := 7
+alloc WIN_SYSMON := 8
+alloc WIN_COUNT := 9
+
+alloc COL_WHITE := 0xFFFFFF
+alloc COL_TEXT := 0xE6ECF8
+alloc COL_MUTED := 0x8C98B8
+alloc COL_DIM := 0x5A6482
+alloc COL_SHADOW := 0x06070E
+alloc COL_BG_WIN := 0x161922
+alloc COL_BG_SUB := 0x0D1018
+alloc COL_BG_BAR := 0x1E2333
+alloc COL_BORDER_ACT := 0x6C60F0
+alloc COL_BORDER_INACT := 0x2B3246
+alloc COL_TITLE_ACT := 0x4C3FB8
+alloc COL_TITLE_HI := 0x6759DB
+alloc COL_TITLE_INACT := 0x232736
+alloc COL_TASKBAR := 0x0F1320
+alloc COL_TASKBAR_LINE := 0x313B5E
+alloc COL_START_BTN := 0x5245D4
+alloc COL_START_HI := 0x6A5DF0
+alloc COL_INDIGO := 0x6C60F0
+alloc COL_VIOLET := 0xA78BFA
+alloc COL_CYAN := 0x2CE6C8
+alloc COL_GREEN := 0x34D399
+alloc COL_AMBER := 0xF59E0B
+alloc COL_RED := 0xEF4444
+alloc COL_BLUE := 0x60A5FA
+alloc COL_PINK := 0xEC4899
+
+# ============================================================================
+# Core Framebuffer, Clip, Font & Timing Globals
+# ============================================================================
+
+alloc os_initialized := false
+alloc win_handle := -1
+alloc aud_handle := -1
+alloc audio_enabled := true
+
+alloc fb := bytes_repeat(0, 1)
+alloc wp_buf := bytes_repeat(0, 1)
+alloc row_cache := {}
+
+alloc clip_x0 := 0
+alloc clip_y0 := 0
+alloc clip_x1 := 640
+alloc clip_y1 := 400
+
+alloc font_rows := bytes_repeat(0, 1)
+alloc glyph_ops := []
+alloc glyph_map := {}
+alloc glyph_idx := {}
+
+alloc sin_tbl := []
+alloc cos_tbl := []
+
+alloc wp_theme := 0
+alloc wp_names := ["Cosmic Nebula", "Synthwave Sunset", "Midnight Matrix", "Nord Frost"]
+alloc tw_x := []
+alloc tw_y := []
+alloc tw_p := []
+
+alloc boot_active := true
+alloc boot_elapsed := 0
+alloc BOOT_DURATION := 1800
+
+alloc os_time_ms := 0
+alloc os_frames := 0
+alloc fps_cur := 60
+alloc fps_frames := 0
+alloc fps_accum := 0
+alloc last_dt := 16
+
+# Mouse & Window Manager State
+alloc mx := 320
+alloc my := 200
+alloc mb_down := false
+alloc hover_icon := -1
+alloc hover_start := false
+alloc start_open := false
+alloc drag_win := -1
+alloc drag_ox := 0
+alloc drag_oy := 0
+
+alloc wins := []
+alloc z_order := []
+alloc focused_win := 0
+alloc icon_labels := ["Terminal", "OMG Edit", "Files", "Synth", "OMG 3D", "Paint", "Snake", "Calc", "SysMon"]
+alloc icon_colors := [0x2CE6C8, 0xA78BFA, 0x60A5FA, 0xEC4899, 0x6C60F0, 0xF59E0B, 0x34D399, 0x8AB4FF, 0x38BDF8]
+
+# ============================================================================
+# Audio Synthesizer Globals
+# ============================================================================
+
+alloc AUDIO_RATE := 44100
+alloc AUDIO_HALF := 368
+alloc AUDIO_BYTES := 2944
+alloc audio_pcm := bytes_repeat(0, 1)
+
+alloc wave_tables := []
+alloc v_active := [false, false, false, false]
+alloc v_phase := [0, 0, 0, 0]
+alloc v_step := [0, 0, 0, 0]
+alloc v_wave := [0, 0, 0, 0]
+alloc v_env := [0, 0, 0, 0]
+alloc v_rem := [0, 0, 0, 0]
+
+alloc synth_wave := 0
+alloc synth_song := 0
+alloc synth_playing := false
+alloc synth_step_idx := 0
+alloc synth_step_ms := 0
+alloc synth_lit_key := -1
+alloc synth_lit_ms := 0
+alloc synth_osc := []
+alloc chime_queue := []
+
+alloc piano_freqs := [262, 277, 294, 311, 330, 349, 370, 392, 415, 440, 466, 494, 523]
+alloc piano_keys := ["a", "w", "s", "e", "d", "f", "t", "g", "y", "h", "u", "j", "k"]
+alloc piano_names := ["C4", "C#", "D4", "D#", "E4", "F4", "F#", "G4", "G#", "A4", "A#", "B4", "C5"]
+
+# ============================================================================
+# OMGFS & App State Globals
+# ============================================================================
+
+alloc fs_files := {}
+
+# Terminal
+alloc term_lines := []
+alloc term_cols := []
+alloc term_input := ""
+alloc term_hist := []
+alloc term_hist_idx := 0
+alloc term_scroll := 0
+
+# OMG Edit
+alloc edit_fname := "hello.omg"
+alloc edit_lines := []
+alloc edit_hl_cache := {}
+alloc edit_row := 0
+alloc edit_col := 0
+alloc edit_scroll := 0
+alloc edit_dirty := false
+alloc edit_status := "Ready"
+
+# Files
+alloc files_sel := 0
+alloc files_status := "6 files in OMGFS"
+
+# OMG 3D
+alloc d3_shape := 0
+alloc d3_auto := true
+alloc d3_stars := true
+alloc d3_ax := 28
+alloc d3_ay := 14
+alloc d3_az := 0
+alloc d3_drag := false
+alloc d3_lx := 0
+alloc d3_ly := 0
+alloc d3_star_x := []
+alloc d3_star_y := []
+alloc d3_star_z := []
+alloc d3_verts_all := []
+alloc d3_edges_all := []
+
+# OMG Paint
+alloc PAINT_W := 280
+alloc PAINT_H := 192
+alloc paint_rgb := bytes_repeat(0, 1)
+alloc paint_col_idx := 0
+alloc paint_brush := 3
+alloc paint_drawing := false
+alloc paint_lx := -1
+alloc paint_ly := -1
+alloc paint_palette := [
+    0x2CE6C8, 0xA78BFA, 0xEC4899, 0xF59E0B,
+    0x34D399, 0x60A5FA, 0xEF4444, 0xFFFFFF,
+    0x6C60F0, 0xFDE047, 0x94A3B8, 0x0E111A
+]
+
+# OMG Snake
+alloc SNAKE_W := 24
+alloc SNAKE_H := 16
+alloc snake_xs := []
+alloc snake_ys := []
+alloc snake_dir := 0
+alloc snake_ndir := 0
+alloc snake_fx := 16
+alloc snake_fy := 8
+alloc snake_score := 0
+alloc snake_best := 0
+alloc snake_over := false
+alloc snake_paused := false
+alloc snake_accum := 0
+alloc snake_rng := 1369094286
+
+# OMG Calc
+alloc calc_disp := "0"
+alloc calc_expr := ""
+alloc calc_acc := 0.0
+alloc calc_op := ""
+alloc calc_fresh := true
+
+# SysMon
+alloc sysmon_hist := []
+alloc sysmon_sample_ms := 0
+
+# Mini-Interpreter Scratch State
+alloc ip_toks := []
+alloc ip_pos := 0
+alloc ip_env := {}
+alloc ip_procs := {}
+alloc ip_out := []
+alloc ip_steps := 0
+alloc ip_err := ""
+alloc ip_ret_flag := false
+alloc ip_ret_val := none
+alloc ip_brk_flag := false
+alloc ip_cnt_flag := false
+alloc ip_depth := 0
+
+# ============================================================================
+# Integer & String Utility Helpers
+# ============================================================================
+
+proc imin(a, b) {
+    if a < b { return a }
+    return b
+}
+
+proc imax(a, b) {
+    if a > b { return a }
+    return b
+}
+
+proc iclamp(v, lo, hi) {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+proc str_trim(s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc a := 0
+    loop a < n and (bs[a] == 32 or bs[a] == 9 or bs[a] == 10 or bs[a] == 13) {
+        a += 1
+    }
+    alloc b := n
+    loop b > a and (bs[b - 1] == 32 or bs[b - 1] == 9 or bs[b - 1] == 10 or bs[b - 1] == 13) {
+        b -= 1
+    }
+    if a == 0 and b == n { return s }
+    return s[a:b]
+}
+
+proc str_lower(s) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc out := bytes_repeat(0, n)
+    alloc i := 0
+    loop i < n {
+        alloc c := bs[i]
+        if c >= 65 and c <= 90 { c += 32 }
+        out[i] := c
+        i += 1
+    }
+    return bytes_to_string(out)
+}
+
+proc str_split_lines(s) {
+    alloc res := []
+    alloc n := length(s)
+    alloc start := 0
+    alloc i := 0
+    loop i < n {
+        alloc nl := str_find(s, "\n", i)
+        if nl < 0 {
+            append(res, s[start:n])
+            return res
+        }
+        alloc end := nl
+        if end > start and s[end - 1:end] == "\r" {
+            end -= 1
+        }
+        append(res, s[start:end])
+        start := nl + 1
+        i := start
+    }
+    if start == n {
+        append(res, "")
+    }
+    return res
+}
+
+proc str_split_space(s) {
+    alloc res := []
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc i := 0
+    loop i < n {
+        loop i < n and (bs[i] == 32 or bs[i] == 9) { i += 1 }
+        if i >= n { break }
+        alloc start := i
+        loop i < n and bs[i] != 32 and bs[i] != 9 { i += 1 }
+        append(res, s[start:i])
+    }
+    return res
+}
+
+proc pad2(n) {
+    if n < 10 { return "0" + n }
+    return "" + n
+}
+
+proc pad3(n) {
+    if n < 10 { return "  " + n }
+    if n < 100 { return " " + n }
+    return "" + n
+}
+
+proc rgb_pack(r, g, b) {
+    return (iclamp(r, 0, 255) << 16) | (iclamp(g, 0, 255) << 8) | iclamp(b, 0, 255)
+}
+
+proc rgb_lerp(c0, c1, num, den) {
+    if den <= 0 { return c0 }
+    alloc r0 := (c0 >> 16) & 255
+    alloc g0 := (c0 >> 8) & 255
+    alloc b0 := c0 & 255
+    alloc r1 := (c1 >> 16) & 255
+    alloc g1 := (c1 >> 8) & 255
+    alloc b1 := c1 & 255
+    alloc r := r0 + ((r1 - r0) * num) // den
+    alloc g := g0 + ((g1 - g0) * num) // den
+    alloc b := b0 + ((b1 - b0) * num) // den
+    return rgb_pack(r, g, b)
+}
+
+proc point_in(px, py, rx, ry, rw, rh) {
+    return px >= rx and px < rx + rw and py >= ry and py < ry + rh
+}
+
+# ============================================================================
+# Fast RGB24 Scanline Renderer & Clipping
+# ============================================================================
+
+proc set_clip(x0, y0, x1, y1) {
+    clip_x0 := iclamp(x0, 0, FB_W)
+    clip_y0 := iclamp(y0, 0, FB_H)
+    clip_x1 := iclamp(x1, 0, FB_W)
+    clip_y1 := iclamp(y1, 0, FB_H)
+    return none
+}
+
+proc reset_clip() {
+    clip_x0 := 0
+    clip_y0 := 0
+    clip_x1 := FB_W
+    clip_y1 := FB_H
+    return none
+}
+
+proc get_row(col) {
+    if has_key(row_cache, col) {
+        return row_cache[col]
+    }
+    alloc strip := bytes_repeat(0, FB_STRIDE)
+    strip[0] := (col >> 16) & 255
+    strip[1] := (col >> 8) & 255
+    strip[2] := col & 255
+    alloc span := 3
+    loop span < 1536 {
+        bytes_copy(strip, 0, strip, span, span)
+        span := span * 2
+    }
+    bytes_copy(strip, 0, strip, 1536, 384)
+    row_cache[col] := strip
+    return strip
+}
+
+proc fill_rect_buf(buf, x, y, w, h, col) {
+    if w <= 0 or h <= 0 { return none }
+    alloc x0 := imax(x, 0)
+    alloc y0 := imax(y, 0)
+    alloc x1 := imin(x + w, FB_W)
+    alloc y1 := imin(y + h, FB_H)
+    if x0 >= x1 or y0 >= y1 { return none }
+    alloc strip := get_row(col)
+    alloc span_b := (x1 - x0) * 3
+    alloc off := (y0 * FB_W + x0) * 3
+    alloc yy := y0
+    loop yy < y1 {
+        bytes_copy(strip, 0, buf, off, span_b)
+        off += FB_STRIDE
+        yy += 1
+    }
+    return none
+}
+
+proc fill_rect(x, y, w, h, col) {
+    if w <= 0 or h <= 0 { return none }
+    alloc x0 := imax(x, clip_x0)
+    alloc y0 := imax(y, clip_y0)
+    alloc x1 := imin(x + w, clip_x1)
+    alloc y1 := imin(y + h, clip_y1)
+    if x0 >= x1 or y0 >= y1 { return none }
+    alloc strip := get_row(col)
+    alloc span_b := (x1 - x0) * 3
+    alloc off := (y0 * FB_W + x0) * 3
+    alloc yy := y0
+    loop yy < y1 {
+        bytes_copy(strip, 0, fb, off, span_b)
+        off += FB_STRIDE
+        yy += 1
+    }
+    return none
+}
+
+proc draw_outline(x, y, w, h, col) {
+    if w <= 0 or h <= 0 { return none }
+    fill_rect(x, y, w, 1, col)
+    fill_rect(x, y + h - 1, w, 1, col)
+    fill_rect(x, y, 1, h, col)
+    fill_rect(x + w - 1, y, 1, h, col)
+    return none
+}
+
+proc put_px(x, y, col) {
+    if x < clip_x0 or x >= clip_x1 or y < clip_y0 or y >= clip_y1 { return none }
+    alloc off := (y * FB_W + x) * 3
+    fb[off] := (col >> 16) & 255
+    fb[off + 1] := (col >> 8) & 255
+    fb[off + 2] := col & 255
+    return none
+}
+
+proc put_px_buf(buf, x, y, col) {
+    if x < 0 or x >= FB_W or y < 0 or y >= FB_H { return none }
+    alloc off := (y * FB_W + x) * 3
+    buf[off] := (col >> 16) & 255
+    buf[off + 1] := (col >> 8) & 255
+    buf[off + 2] := col & 255
+    return none
+}
+
+proc draw_line(x0, y0, x1, y1, col) {
+    if y0 == y1 {
+        alloc lx := imin(x0, x1)
+        fill_rect(lx, y0, abs(x1 - x0) + 1, 1, col)
+        return none
+    }
+    if x0 == x1 {
+        alloc ly := imin(y0, y1)
+        fill_rect(x0, ly, 1, abs(y1 - y0) + 1, col)
+        return none
+    }
+    alloc r := (col >> 16) & 255
+    alloc g := (col >> 8) & 255
+    alloc b := col & 255
+    alloc dx := abs(x1 - x0)
+    alloc dy := -abs(y1 - y0)
+    alloc sx := 1
+    if x0 > x1 { sx := -1 }
+    alloc sy := 1
+    if y0 > y1 { sy := -1 }
+    alloc err := dx + dy
+    alloc cx := x0
+    alloc cy := y0
+    alloc guard := 0
+    loop guard < 1200 {
+        if cx >= clip_x0 and cx < clip_x1 and cy >= clip_y0 and cy < clip_y1 {
+            alloc off := (cy * FB_W + cx) * 3
+            fb[off] := r
+            fb[off + 1] := g
+            fb[off + 2] := b
+        }
+        if cx == x1 and cy == y1 { break }
+        alloc e2 := err * 2
+        if e2 >= dy {
+            err += dy
+            cx += sx
+        }
+        if e2 <= dx {
+            err += dx
+            cy += sy
+        }
+        guard += 1
+    }
+    return none
+}
+
+proc draw_line_buf(buf, x0, y0, x1, y1, col) {
+    alloc r := (col >> 16) & 255
+    alloc g := (col >> 8) & 255
+    alloc b := col & 255
+    alloc dx := abs(x1 - x0)
+    alloc dy := -abs(y1 - y0)
+    alloc sx := 1
+    if x0 > x1 { sx := -1 }
+    alloc sy := 1
+    if y0 > y1 { sy := -1 }
+    alloc err := dx + dy
+    alloc cx := x0
+    alloc cy := y0
+    alloc guard := 0
+    loop guard < 1200 {
+        if cx >= 0 and cx < FB_W and cy >= 0 and cy < FB_H {
+            alloc off := (cy * FB_W + cx) * 3
+            buf[off] := r
+            buf[off + 1] := g
+            buf[off + 2] := b
+        }
+        if cx == x1 and cy == y1 { break }
+        alloc e2 := err * 2
+        if e2 >= dy {
+            err += dy
+            cx += sx
+        }
+        if e2 <= dx {
+            err += dx
+            cy += sy
+        }
+        guard += 1
+    }
+    return none
+}
+
+proc fill_circle(cx, cy, rad, col) {
+    if rad <= 0 { return none }
+    alloc r2 := rad * rad
+    alloc dy := -rad
+    loop dy <= rad {
+        alloc rem := r2 - dy * dy
+        if rem >= 0 {
+            alloc dx := floor(sqrt(rem))
+            fill_rect(cx - dx, cy + dy, dx * 2 + 1, 1, col)
+        }
+        dy += 1
+    }
+    return none
+}
+
+proc fill_ellipse_buf(buf, cx, cy, rx, ry, col) {
+    if rx <= 0 or ry <= 0 { return none }
+    alloc strip := get_row(col)
+    alloc ry2 := ry * ry
+    alloc dy := -ry
+    loop dy <= ry {
+        alloc yy := cy + dy
+        if yy >= 0 and yy < FB_H {
+            alloc frac := 1.0 - (dy * dy) / ry2
+            if frac > 0.0 {
+                alloc dx := floor(rx * sqrt(frac))
+                alloc x0 := imax(cx - dx, 0)
+                alloc x1 := imin(cx + dx + 1, FB_W)
+                if x0 < x1 {
+                    bytes_copy(strip, 0, buf, (yy * FB_W + x0) * 3, (x1 - x0) * 3)
+                }
+            }
+        }
+        dy += 1
+    }
+    return none
+}
+
+# ============================================================================
+# Crisp 8x12 Bitmap Font (ASCII 32..126) + Precompiled Run-Length Blit Ops
+# ============================================================================
+
+proc hex_nib(ch) {
+    if ch >= 48 and ch <= 57 { return ch - 48 }
+    if ch >= 65 and ch <= 70 { return ch - 55 }
+    if ch >= 97 and ch <= 102 { return ch - 87 }
+    return 0
+}
+
+proc font_load_chunk(hex_s, first_g) {
+    alloc bs := string_bytes(hex_s)
+    alloc count := length(bs) // 2
+    alloc dst := first_g * 12
+    alloc i := 0
+    loop i < count {
+        alloc hi := hex_nib(bs[i * 2])
+        alloc lo := hex_nib(bs[i * 2 + 1])
+        font_rows[dst + i] := (hi << 4) | lo
+        i += 1
+    }
+    return none
+}
+
+proc init_font() {
+    font_rows := bytes_repeat(0, 95 * 12)
+    # Chunk 0: ASCII 32..55 (' ' .. '7')
+    font_load_chunk("0000000000000000000000000018181818181800181800000066666624000000000000000024247E24247E242400000000183E60603C06067C180000000062640810204C8C00000000386C6C3876CCCC76000000001818300000000000000000000C183030303030180C00000030180C0C0C0C0C18300000000000663CFF3C660000000000000018187E18180000000000000000000000001818300000000000007E0000000000000000000000000000181800000002060C183060C080000000003C666E76666666663C00000018381818181818187E0000003C66060C183060607E0000003C6606061C0606663C0000000C1C3C6C6C7E0C0C0C0000007E60607C060606663C0000003C6660607C6666663C0000007E06060C18181818180000", 0)
+    # Chunk 1: ASCII 56..79 ('8' .. 'O')
+    font_load_chunk("003C6666663C6666663C0000003C6666663E0606663C000000000018180000181800000000000018180000181830000000060C18306030180C060000000000007E007E0000000000006030180C060C1830600000003C66060C18180018180000003C666E6A6E6060663C000000183C6666667E6666660000007C6666667C6666667C0000003C666060606060663C000000786C66666666666C780000007E6060607C6060607E0000007E6060607C606060600000003C6660606E6666663E000000666666667E666666660000003C181818181818183C0000001E0C0C0C0C0C6C6C38000000666C787070786C666600000060606060606060607E00000063777F6B636363636300000066767E7E6E666666660000003C666666666666663C0000", 24)
+    # Chunk 2: ASCII 80..103 ('P' .. 'g')
+    font_load_chunk("007C6666667C606060600000003C66666666666A6C360000007C6666667C6C6666660000003C6660381C0606663C0000007E181818181818181800000066666666666666663C0000006666666666663C3C1800000063636363636B7F776300000066663C1818183C66660000006666663C18181818180000007E060C18183060607E0000003C30303030303030303C000080C06030180C0602000000003C0C0C0C0C0C0C0C0C3C0000183C66000000000000000000000000000000000000FF000030180C00000000000000000000003C06063E66663E0000006060607C666666667C00000000003C66606060663C0000000606063E666666663E00000000003C66667E60663C0000001C30307C303030303000000000003E6666663E0606663C", 48)
+    # Chunk 3: ASCII 104..126 ('h' .. '~')
+    font_load_chunk("006060607C666666666600000018003818181818183C0000000C001C0C0C0C0C0C0C6C3800606060666C786C666600000038181818181818183C0000000000767F6B6B63636300000000007C66666666666600000000003C66666666663C00000000007C666666667C6060600000003E666666663E060606000000767C606060606000000000003C6630180C663C00000018187E181818181A0C00000000006666666666663E0000000000666666663C3C1800000000006363636B6B7F360000000000663C1818183C66000000000066666666663E06663C0000007E0C183030607E0000000E18181870181818180E0000181818181818181818180000701818180E181818187000000000324C00000000000000", 72)
+
+    # Precompile every glyph into flat [fb_byte_delta, byte_len, ...] runs
+    glyph_ops := []
+    glyph_map := {}
+    glyph_idx := {}
+    alloc g := 0
+    loop g < 95 {
+        alloc ops := []
+        alloc ry := 0
+        loop ry < 12 {
+            alloc row := font_rows[g * 12 + ry]
+            if row != 0 {
+                alloc rx := 0
+                loop rx < 8 {
+                    if ((row >> (7 - rx)) & 1) != 0 {
+                        alloc start := rx
+                        loop rx < 8 and ((row >> (7 - rx)) & 1) != 0 {
+                            rx += 1
+                        }
+                        append(ops, ry * FB_STRIDE + start * 3)
+                        append(ops, (rx - start) * 3)
+                    } else {
+                        rx += 1
+                    }
+                }
+            }
+            ry += 1
+        }
+        append(glyph_ops, ops)
+        if g > 0 {
+            alloc ch_s := chr(g + 32)
+            glyph_map[ch_s] := ops
+            glyph_idx[ch_s] := g
+        }
+        g += 1
+    }
+    return none
+}
+
+proc draw_glyph_clipped(x, y, g, col) {
+    alloc r := (col >> 16) & 255
+    alloc gr := (col >> 8) & 255
+    alloc b := col & 255
+    alloc ry := 0
+    loop ry < 12 {
+        alloc yy := y + ry
+        if yy >= clip_y0 and yy < clip_y1 {
+            alloc row := font_rows[g * 12 + ry]
+            if row != 0 {
+                alloc rx := 0
+                loop rx < 8 {
+                    if ((row >> (7 - rx)) & 1) != 0 {
+                        alloc xx := x + rx
+                        if xx >= clip_x0 and xx < clip_x1 {
+                            alloc off := (yy * FB_W + xx) * 3
+                            fb[off] := r
+                            fb[off + 1] := gr
+                            fb[off + 2] := b
+                        }
+                    }
+                    rx += 1
+                }
+            }
+        }
+        ry += 1
+    }
+    return none
+}
+
+proc draw_text_buf(buf, x, y, s, col) {
+    alloc n := length(s)
+    if n == 0 { return none }
+    alloc strip := get_row(col)
+    alloc cx := x
+    alloc i := 0
+    loop i < n {
+        if cx >= FB_W { break }
+        alloc ch := s[i]
+        if ch != " " and has_key(glyph_map, ch) and cx >= 0 and cx + 8 <= FB_W and y >= 0 and y + 12 <= FB_H {
+            alloc base := (y * FB_W + cx) * 3
+            alloc ops := glyph_map[ch]
+            alloc oi := 0
+            alloc on := length(ops)
+            loop oi < on {
+                bytes_copy(strip, 0, buf, base + ops[oi], ops[oi + 1])
+                oi += 2
+            }
+        }
+        cx += 8
+        i += 1
+    }
+    return none
+}
+
+proc draw_text(x, y, s, col) {
+    alloc n := length(s)
+    if n == 0 { return none }
+    if y + 12 <= clip_y0 or y >= clip_y1 { return none }
+    alloc strip := get_row(col)
+    alloc full_y := y >= clip_y0 and y + 12 <= clip_y1
+    alloc cx := x
+    alloc i := 0
+    loop i < n {
+        if cx >= clip_x1 { break }
+        if cx + 8 > clip_x0 {
+            alloc ch := s[i]
+            if ch != " " and has_key(glyph_map, ch) {
+                if full_y and cx >= clip_x0 and cx + 8 <= clip_x1 {
+                    alloc base := (y * FB_W + cx) * 3
+                    alloc ops := glyph_map[ch]
+                    alloc oi := 0
+                    alloc on := length(ops)
+                    loop oi < on {
+                        bytes_copy(strip, 0, fb, base + ops[oi], ops[oi + 1])
+                        oi += 2
+                    }
+                } else {
+                    draw_glyph_clipped(cx, y, glyph_idx[ch], col)
+                }
+            }
+        }
+        cx += 8
+        i += 1
+    }
+    return none
+}
+
+proc draw_text_2x(x, y, s, col) {
+    alloc bs := string_bytes(s)
+    alloc n := length(bs)
+    alloc cx := x
+    alloc i := 0
+    loop i < n {
+        alloc code := bs[i]
+        if code > 32 and code <= 126 {
+            alloc g := code - 32
+            alloc ry := 0
+            loop ry < 12 {
+                alloc row := font_rows[g * 12 + ry]
+                if row != 0 {
+                    alloc rx := 0
+                    loop rx < 8 {
+                        if ((row >> (7 - rx)) & 1) != 0 {
+                            fill_rect(cx + rx * 2, y + ry * 2, 2, 2, col)
+                        }
+                        rx += 1
+                    }
+                }
+                ry += 1
+            }
+        }
+        cx += 16
+        i += 1
+    }
+    return none
+}
+
+# ============================================================================
+# Trig & Audio Wavetable Initialization
+# ============================================================================
+
+proc init_tables() {
+    sin_tbl := []
+    cos_tbl := []
+    alloc i := 0
+    loop i < 256 {
+        alloc ang := i * 6.283185307 / 256.0
+        append(sin_tbl, round(sin(ang) * 1024))
+        append(cos_tbl, round(cos(ang) * 1024))
+        i += 1
+    }
+
+    # 4 wavetables (256 entries, amplitude ~9000)
+    alloc w_sin := []
+    alloc w_sqr := []
+    alloc w_tri := []
+    alloc w_saw := []
+    i := 0
+    loop i < 256 {
+        append(w_sin, (sin_tbl[i] * 9) // 1)
+        if i < 128 { append(w_sqr, 7500) } else { append(w_sqr, -7500) }
+        if i < 64 {
+            append(w_tri, i * 140)
+        } elif i < 192 {
+            append(w_tri, (128 - i) * 140)
+        } else {
+            append(w_tri, (i - 256) * 140)
+        }
+        append(w_saw, (i - 128) * 68)
+        i += 1
+    }
+    wave_tables := [w_sin, w_sqr, w_tri, w_saw]
+
+    # Twinkling stars (36 deterministic positions)
+    tw_x := []
+    tw_y := []
+    tw_p := []
+    alloc seed := 918273645
+    i := 0
+    loop i < 36 {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        append(tw_x, (seed >> 8) % FB_W)
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        append(tw_y, (seed >> 8) % (DESK_H - 12))
+        append(tw_p, (i * 19) & 255)
+        i += 1
+    }
+
+    # 3D viewport starfield
+    d3_star_x := []
+    d3_star_y := []
+    d3_star_z := []
+    i := 0
+    loop i < 28 {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        append(d3_star_x, ((seed >> 8) % 180) - 90)
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        append(d3_star_y, ((seed >> 8) % 140) - 70)
+        append(d3_star_z, ((i * 17) % 120) + 20)
+        i += 1
+    }
+
+    synth_osc := list_repeat(0, 84)
+    sysmon_hist := list_repeat(60, 44)
+
+    # Pre-allocated 3D shape meshes (Cube, Octahedron, Pyramid, Diamond)
+    d3_verts_all := [
+        [
+            [-54, -54, -54], [54, -54, -54], [54, 54, -54], [-54, 54, -54],
+            [-54, -54, 54],  [54, -54, 54],  [54, 54, 54],  [-54, 54, 54]
+        ],
+        [[0, -74, 0], [0, 74, 0], [-64, 0, 0], [64, 0, 0], [0, 0, -64], [0, 0, 64]],
+        [[0, -68, 0], [-60, 52, -60], [60, 52, -60], [60, 52, 60], [-60, 52, 60]],
+        [
+            [0, -76, 0], [0, 76, 0],
+            [56, -10, 0], [28, -10, 48], [-28, -10, 48],
+            [-56, -10, 0], [-28, -10, -48], [28, -10, -48]
+        ]
+    ]
+    d3_edges_all := [
+        [
+            [0, 1], [1, 2], [2, 3], [3, 0],
+            [4, 5], [5, 6], [6, 7], [7, 4],
+            [0, 4], [1, 5], [2, 6], [3, 7]
+        ],
+        [
+            [0, 2], [0, 3], [0, 4], [0, 5],
+            [1, 2], [1, 3], [1, 4], [1, 5],
+            [2, 4], [4, 3], [3, 5], [5, 2]
+        ],
+        [[0, 1], [0, 2], [0, 3], [0, 4], [1, 2], [2, 3], [3, 4], [4, 1]],
+        [
+            [0, 2], [0, 3], [0, 4], [0, 5], [0, 6], [0, 7],
+            [1, 2], [1, 3], [1, 4], [1, 5], [1, 6], [1, 7],
+            [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 2]
+        ]
+    ]
+    return none
+}
+
+# ============================================================================
+# Pre-Rendered Wallpaper Builder (4 Themes, Fast Scanline Blitting)
+# ============================================================================
+
+proc draw_glow_orb_buf(cx, cy, rx, ry, base_col, glow_col, steps) {
+    alloc s := 1
+    loop s <= steps {
+        alloc crx := (rx * (steps - s + 1)) // steps
+        alloc cry := (ry * (steps - s + 1)) // steps
+        alloc col := rgb_lerp(base_col, glow_col, s, steps)
+        fill_ellipse_buf(wp_buf, cx, cy, crx, cry, col)
+        s += 1
+    }
+    return none
+}
+
+proc build_wallpaper() {
+    # 1. Smooth vertical sky gradient (400 fast scanlines)
+    alloc c_top := 0x070614
+    alloc c_mid := 0x160F34
+    alloc c_bot := 0x0B152B
+    if wp_theme == 1 {
+        c_top := 0x0D051F
+        c_mid := 0x45124E
+        c_bot := 0x99245B
+    } elif wp_theme == 2 {
+        c_top := 0x030A07
+        c_mid := 0x071D14
+        c_bot := 0x030D09
+    } elif wp_theme == 3 {
+        c_top := 0x101824
+        c_mid := 0x1B2B42
+        c_bot := 0x111C2A
+    }
+
+    alloc y := 0
+    loop y < FB_H {
+        alloc col := c_top
+        if wp_theme == 1 {
+            if y < 236 {
+                if y < 120 {
+                    col := rgb_lerp(c_top, c_mid, y, 120)
+                } else {
+                    col := rgb_lerp(c_mid, c_bot, y - 120, 116)
+                }
+            } else {
+                col := rgb_lerp(0x1B0832, 0x090416, y - 236, FB_H - 236)
+            }
+        } else {
+            if y < 200 {
+                col := rgb_lerp(c_top, c_mid, y, 200)
+            } else {
+                col := rgb_lerp(c_mid, c_bot, y - 200, FB_H - 200)
+            }
+        }
+        fill_rect_buf(wp_buf, 0, y, FB_W, 1, col)
+        y += 1
+    }
+
+    # 2. Theme-specific cosmic artwork
+    if wp_theme == 0 {
+        # Cosmic Nebula: glowing violet, cyan, magenta nebula clouds
+        draw_glow_orb_buf(180, 120, 170, 95, 0x140E30, 0x4D2A8A, 10)
+        draw_glow_orb_buf(470, 165, 165, 92, 0x121330, 0x165F7C, 10)
+        draw_glow_orb_buf(330, 270, 190, 80, 0x0D142B, 0x561E68, 9)
+        draw_glow_orb_buf(485, 145, 70, 42, 0x165F7C, 0x2CE6C8, 5)
+    } elif wp_theme == 1 {
+        # Synthwave Sunset: segmented retro sun + neon perspective grid
+        alloc sun_cy := 196
+        alloc sun_r := 74
+        alloc dy := -sun_r
+        loop dy <= sun_r {
+            alloc yy := sun_cy + dy
+            if yy >= 0 and yy < 236 {
+                alloc cut := (dy > 6 and ((dy % 11) < 3))
+                if not cut {
+                    alloc dx := floor(sqrt(sun_r * sun_r - dy * dy))
+                    alloc scol := rgb_lerp(0xFDE047, 0xEC4899, dy + sun_r, sun_r * 2)
+                    fill_rect_buf(wp_buf, 320 - dx, yy, dx * 2, 1, scol)
+                }
+            }
+            dy += 1
+        }
+        # Glowing horizon line
+        fill_rect_buf(wp_buf, 0, 236, FB_W, 2, 0xEC4899)
+        fill_rect_buf(wp_buf, 0, 238, FB_W, 1, 0x2CE6C8)
+        # Horizontal perspective scanlines
+        alloc gy := 244
+        alloc gstep := 6
+        loop gy < DESK_H {
+            fill_rect_buf(wp_buf, 0, gy, FB_W, 1, 0x4C1D95)
+            gy += gstep
+            gstep += 3
+        }
+        # Perspective radial rays
+        alloc ray := -7
+        loop ray <= 7 {
+            draw_line_buf(wp_buf, 320 + ray * 26, 238, 320 + ray * 96, DESK_H, 0x6D28D9)
+            ray += 1
+        }
+    } elif wp_theme == 2 {
+        # Midnight Matrix: emerald radial core + cyber grid + phosphor columns
+        draw_glow_orb_buf(320, 185, 220, 125, 0x061911, 0x104B34, 10)
+        alloc gx := 0
+        loop gx < FB_W {
+            fill_rect_buf(wp_buf, gx, 0, 1, DESK_H, 0x092419)
+            gx += 32
+        }
+        alloc gy2 := 0
+        loop gy2 < DESK_H {
+            fill_rect_buf(wp_buf, 0, gy2, FB_W, 1, 0x092419)
+            gy2 += 32
+        }
+        alloc col_i := 0
+        loop col_i < 22 {
+            alloc cx := (col_i * 29 + 14) % FB_W
+            alloc len := 40 + ((col_i * 37) % 130)
+            alloc top := (col_i * 53) % 160
+            fill_rect_buf(wp_buf, cx, top, 2, len, 0x134E36)
+            fill_rect_buf(wp_buf, cx, top + len - 6, 2, 6, 0x34D399)
+            col_i += 1
+        }
+    } else {
+        # Nord Frost: polar aurora bands + alpine silhouette
+        draw_glow_orb_buf(210, 96, 220, 44, 0x172539, 0x226878, 8)
+        draw_glow_orb_buf(430, 122, 210, 48, 0x18273B, 0x3B4C88, 8)
+        draw_glow_orb_buf(320, 88, 170, 32, 0x226878, 0x38A89D, 6)
+        # Layered mountain silhouettes
+        alloc mx0 := 0
+        loop mx0 < FB_W {
+            alloc h1 := 48 + abs(((mx0 * 3 + 40) % 160) - 80) // 2
+            alloc h2 := 26 + abs(((mx0 * 5 + 110) % 120) - 60) // 2
+            fill_rect_buf(wp_buf, mx0, DESK_H - h1, 2, h1, 0x132032)
+            fill_rect_buf(wp_buf, mx0, DESK_H - h2, 2, h2, 0x0D1624)
+            mx0 += 2
+        }
+    }
+
+    # 3. Crisp static starfield baked into wallpaper
+    alloc st_seed := 44192837 + wp_theme * 7919
+    alloc si := 0
+    alloc star_max_y := DESK_H - 16
+    if wp_theme == 1 { star_max_y := 228 }
+    loop si < 85 {
+        st_seed := (st_seed * 1103515245 + 12345) & 0x7FFFFFFF
+        alloc sx := (st_seed >> 7) % FB_W
+        st_seed := (st_seed * 1103515245 + 12345) & 0x7FFFFFFF
+        alloc sy := (st_seed >> 7) % star_max_y
+        alloc scol := 0x94A3B8
+        if (si % 5) == 0 { scol := 0xE2E8F0 }
+        elif (si % 7) == 0 { scol := 0xA78BFA }
+        elif (si % 9) == 0 { scol := 0x67E8F9 }
+        put_px_buf(wp_buf, sx, sy, scol)
+        if (si % 11) == 0 {
+            put_px_buf(wp_buf, sx + 1, sy, 0x64748B)
+            put_px_buf(wp_buf, sx, sy + 1, 0x64748B)
+        }
+        si += 1
+    }
+
+    # 4. Pre-bake crisp static desktop icons onto wp_buf (eliminates 9 icon redraws/frame!)
+    alloc ii := 0
+    loop ii < WIN_COUNT {
+        alloc iy := 6 + ii * 40
+        draw_app_icon_buf(wp_buf, ii, 33, iy + 3)
+        alloc lbl := icon_labels[ii]
+        alloc lx := 8 + (70 - length(lbl) * 8) // 2
+        draw_text_buf(wp_buf, lx + 1, iy + 23, lbl, COL_SHADOW)
+        draw_text_buf(wp_buf, lx, iy + 22, lbl, COL_TEXT)
+        ii += 1
+    }
+    return none
+}
+
+proc draw_twinkling_stars() {
+    alloc t := os_time_ms // 45
+    alloc max_y := DESK_H - 10
+    if wp_theme == 1 { max_y := 226 }
+    alloc i := 0
+    loop i < length(tw_x) {
+        alloc sx := tw_x[i]
+        alloc sy := tw_y[i]
+        if sy < max_y and (boot_active or sx > 82) {
+            alloc v := sin_tbl[(tw_p[i] + t) & 255]
+            if v > 250 {
+                alloc col := 0xCBD5E1
+                if v > 780 { col := 0xFFFFFF }
+                elif (i % 3) == 0 { col := 0xA78BFA }
+                elif (i % 3) == 1 { col := 0x67E8F9 }
+                put_px(sx, sy, col)
+                if v > 820 {
+                    put_px(sx - 1, sy, 0x64748B)
+                    put_px(sx + 1, sy, 0x64748B)
+                    put_px(sx, sy - 1, 0x64748B)
+                    put_px(sx, sy + 1, 0x64748B)
+                }
+            }
+        }
+        i += 1
+    }
+    return none
+}
+
+# ============================================================================
+# 4-Voice 44.1 kHz Stereo Audio Synthesizer
+# ============================================================================
+
+proc synth_trigger(freq, dur_ms, wave, env_start) {
+    if freq <= 0 { return none }
+    # Find inactive voice, else steal quietest voice
+    alloc slot := -1
+    alloc min_e := 99999
+    alloc min_i := 0
+    alloc i := 0
+    loop i < 4 {
+        if not v_active[i] {
+            slot := i
+            break
+        }
+        if v_env[i] < min_e {
+            min_e := v_env[i]
+            min_i := i
+        }
+        i += 1
+    }
+    if slot < 0 { slot := min_i }
+    v_active[slot] := true
+    v_phase[slot] := 0
+    v_step[slot] := (freq * 65536) // AUDIO_RATE
+    v_wave[slot] := wave & 3
+    v_env[slot] := env_start
+    v_rem[slot] := dur_ms
+    return none
+}
+
+proc synth_queue_chime() {
+    chime_queue := [
+        [0, 523, 280, 0, 850],
+        [90, 659, 280, 0, 800],
+        [180, 784, 300, 0, 800],
+        [270, 988, 340, 0, 780],
+        [360, 1175, 420, 2, 740]
+    ]
+    return none
+}
+
+proc sfx_eat() {
+    synth_trigger(660, 60, 1, 650)
+    synth_trigger(880, 90, 0, 650)
+    return none
+}
+
+proc sfx_crash() {
+    synth_trigger(220, 120, 3, 750)
+    synth_trigger(145, 220, 1, 700)
+    return none
+}
+
+proc get_song_notes(idx) {
+    if idx == 0 {
+        # OMG Theme
+        return [523, 659, 784, 1046, 880, 784, 659, 587, 523, 659, 784, 988, 880, 784, 659, 0]
+    } elif idx == 1 {
+        # Star Boy
+        return [440, 440, 523, 587, 659, 0, 587, 523, 392, 440, 523, 587, 523, 440, 392, 0]
+    } elif idx == 2 {
+        # Neon Arp
+        return [262, 330, 392, 523, 392, 330, 294, 349, 440, 587, 440, 349, 330, 392, 494, 659]
+    }
+    # Crystalline Chime
+    return [523, 0, 659, 784, 0, 988, 1175, 0, 1046, 0, 784, 659, 587, 0, 523, 0]
+}
+
+proc get_song_name(idx) {
+    if idx == 0 { return "OMG Theme" }
+    if idx == 1 { return "Star Boy" }
+    if idx == 2 { return "Neon Arp" }
+    return "Chime"
+}
+
+proc audio_update(dt) {
+    # Drain timed chime queue
+    if length(chime_queue) > 0 {
+        alloc next_q := []
+        alloc qi := 0
+        loop qi < length(chime_queue) {
+            alloc item := chime_queue[qi]
+            alloc delay := item[0] - dt
+            if delay <= 0 {
+                synth_trigger(item[1], item[2], item[3], item[4])
+            } else {
+                append(next_q, [delay, item[1], item[2], item[3], item[4]])
+            }
+            qi += 1
+        }
+        chime_queue := next_q
+    }
+
+    # Jukebox sequencer
+    if synth_playing {
+        synth_step_ms -= dt
+        if synth_step_ms <= 0 {
+            alloc notes := get_song_notes(synth_song)
+            alloc f := notes[synth_step_idx % length(notes)]
+            if f > 0 {
+                synth_trigger(f, 175, synth_wave, 760)
+            }
+            synth_step_idx := (synth_step_idx + 1) % length(notes)
+            if synth_song == 2 {
+                synth_step_ms := 125
+            } else {
+                synth_step_ms := 190
+            }
+        }
+    }
+
+    if synth_lit_ms > 0 {
+        synth_lit_ms -= dt
+        if synth_lit_ms <= 0 { synth_lit_key := -1 }
+    }
+
+    # Check if any voice is active & update envelopes
+    alloc active_list := []
+    alloc i := 0
+    loop i < 4 {
+        if v_active[i] {
+            v_rem[i] -= dt
+            if v_rem[i] <= 0 {
+                v_env[i] -= dt * 8
+                if v_env[i] <= 0 {
+                    v_active[i] := false
+                    v_env[i] := 0
+                }
+            }
+            if v_active[i] {
+                append(active_list, i)
+            }
+        }
+        i += 1
+    }
+
+    alloc n_act := length(active_list)
+    if n_act == 0 {
+        # Decay oscilloscope smoothly to 0 when idle (zero PCM cost!)
+        if synth_osc[0] != 0 or synth_osc[20] != 0 {
+            alloc oi := 0
+            loop oi < 84 {
+                synth_osc[oi] := synth_osc[oi] // 2
+                oi += 1
+            }
+        }
+        return none
+    }
+
+    # Synthesize 368 stereo pairs -> 736 stereo 44.1 kHz frames (2944 bytes)
+    alloc s_idx := 0
+    alloc osc_i := 0
+    alloc p := 0
+    loop s_idx < AUDIO_HALF {
+        alloc mix := 0
+        alloc ai := 0
+        loop ai < n_act {
+            alloc vi := active_list[ai]
+            alloc ph := v_phase[vi]
+            alloc wt := wave_tables[v_wave[vi]]
+            mix += (wt[(ph >> 8) & 255] * v_env[vi]) // 1000
+            v_phase[vi] := (ph + v_step[vi] * 2) & 0xFFFF
+            ai += 1
+        }
+        mix := iclamp(mix, -28000, 28000)
+        if (s_idx & 3) == 0 and osc_i < 84 {
+            synth_osc[osc_i] := mix // 900
+            osc_i += 1
+        }
+        if audio_enabled and aud_handle >= 0 {
+            alloc u := mix
+            if u < 0 { u += 65536 }
+            alloc lo := u & 255
+            alloc hi := (u >> 8) & 255
+            # Write 2 identical stereo frames (44.1 kHz stereo 16-bit LE)
+            audio_pcm[p] := lo
+            audio_pcm[p + 1] := hi
+            audio_pcm[p + 2] := lo
+            audio_pcm[p + 3] := hi
+            audio_pcm[p + 4] := lo
+            audio_pcm[p + 5] := hi
+            audio_pcm[p + 6] := lo
+            audio_pcm[p + 7] := hi
+            p += 8
+        }
+        s_idx += 1
+    }
+
+    if audio_enabled and aud_handle >= 0 {
+        try {
+            audio_write(aud_handle, audio_pcm, 0)
+        } except _e {
+            # Ignore when running headless
+        }
+    }
+    return none
+}
+
+# ============================================================================
+# OMGFS Starter Files
+# ============================================================================
+
+proc init_fs() {
+    fs_files := {}
+    fs_files["hello.omg"] := ";;;omg\n# Welcome to OMG-OS Web!\nalloc name := \"OMG-OS 2.0\"\nemit \"Hello from \" + name + \"!\"\nalloc i := 1\nloop i <= 5 {\n    emit \"  \" + i + \" * \" + i + \" = \" + (i * i)\n    i += 1\n}\n"
+    fs_files["fib.omg"] := ";;;omg\n# Fibonacci sequence in pure OMG\nalloc a := 0\nalloc b := 1\nalloc n := 0\nloop n < 12 {\n    emit \"fib(\" + n + \") = \" + a\n    alloc nxt := a + b\n    a := b\n    b := nxt\n    n += 1\n}\n"
+    fs_files["primes.omg"] := ";;;omg\n# Primes up to 50\nalloc n := 2\nalloc line := \"\"\nloop n <= 50 {\n    alloc d := 2\n    alloc ok := 1\n    loop d * d <= n {\n        if n % d == 0 { ok := 0 }\n        d += 1\n    }\n    if ok == 1 {\n        line := line + n + \" \"\n    }\n    n += 1\n}\nemit \"Primes <= 50:\"\nemit line\n"
+    fs_files["stars.omg"] := ";;;omg\n# Cosmic diamond pattern\nalloc r := 0\nloop r < 7 {\n    alloc d := abs(3 - r)\n    alloc s := \"\"\n    alloc j := 0\n    loop j < d { s := s + \" \"  j += 1 }\n    alloc k := 0\n    loop k < (7 - d * 2) { s := s + \"*\"  k += 1 }\n    emit s\n    r += 1\n}\n"
+    fs_files["README.txt"] := "OMG-OS 2.0 Web Edition\n======================\n100% pure OMG compiled via omg --emit-js.\n\nTry in Terminal:\n  neofetch      OS & runtime info\n  run fib.omg   Execute OMG code live\n  eval 6 * 7    Evaluate expressions\n  theme 1       Switch to Synthwave\n  open synth    Launch 4-voice synth\n"
+    fs_files["about_os.txt"] := "Architecture Notes\n------------------\nSource: src/browser/omg-os.omg\nTarget: bin/omg --emit-js -> Canvas\nVideo:  640x400 RGB24 scanline blit\nAudio:  44.1kHz stereo PCM wavetable\nFont:   8x12 run-length precompiled\nApps:   9 interactive pure-OMG apps\n"
+    return none
+}
+
+# ============================================================================
+# Built-in Pure-OMG Mini-Interpreter (for Terminal `run` & `eval`)
+# ============================================================================
+
+proc is_alpha(c) {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+}
+
+proc is_digit(c) {
+    return c >= 48 and c <= 57
+}
+
+proc ip_tokenize(src) {
+    alloc toks := []
+    alloc bs := string_bytes(src)
+    alloc n := length(bs)
+    alloc i := 0
+    # Skip optional ;;;omg header line
+    if n >= 6 and src[0:6] == ";;;omg" {
+        i := 6
+        loop i < n and bs[i] != 10 { i += 1 }
+    }
+    loop i < n {
+        alloc c := bs[i]
+        # Whitespace
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i += 1
+            continue
+        }
+        # Line comment
+        if c == 35 {
+            loop i < n and bs[i] != 10 { i += 1 }
+            continue
+        }
+        # Block comment /* ... */
+        if c == 47 and i + 1 < n and bs[i + 1] == 42 {
+            i += 2
+            loop i + 1 < n and not (bs[i] == 42 and bs[i + 1] == 47) {
+                i += 1
+            }
+            i += 2
+            continue
+        }
+        # String literal
+        if c == 34 {
+            i += 1
+            alloc parts := []
+            loop i < n and bs[i] != 34 {
+                if bs[i] == 92 and i + 1 < n {
+                    i += 1
+                    alloc esc := bs[i]
+                    if esc == 110 { append(parts, "\n") }
+                    elif esc == 116 { append(parts, "\t") }
+                    elif esc == 34 { append(parts, "\"") }
+                    elif esc == 92 { append(parts, "\\") }
+                    else { append(parts, chr(esc)) }
+                } else {
+                    append(parts, chr(bs[i]))
+                }
+                i += 1
+            }
+            if i < n { i += 1 }
+            append(toks, ["STR", list_join(parts, "")])
+            continue
+        }
+        # Number
+        if is_digit(c) {
+            alloc st := i
+            loop i < n and is_digit(bs[i]) { i += 1 }
+            alloc is_fl := false
+            if i + 1 < n and bs[i] == 46 and is_digit(bs[i + 1]) {
+                is_fl := true
+                i += 1
+                loop i < n and is_digit(bs[i]) { i += 1 }
+            }
+            alloc raw := src[st:i]
+            if is_fl {
+                append(toks, ["NUM", float(raw)])
+            } else {
+                append(toks, ["NUM", int(raw)])
+            }
+            continue
+        }
+        # Identifier or keyword
+        if is_alpha(c) {
+            alloc st := i
+            loop i < n and (is_alpha(bs[i]) or is_digit(bs[i])) { i += 1 }
+            alloc word := src[st:i]
+            append(toks, ["ID", word])
+            continue
+        }
+        # Two-char operators
+        if i + 1 < n {
+            alloc two := src[i:i + 2]
+            if two == ":=" or two == "+=" or two == "-=" or two == "*=" or two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "//" {
+                append(toks, ["OP", two])
+                i += 2
+                continue
+            }
+        }
+        # Single-char operator/punct
+        append(toks, ["OP", chr(c)])
+        i += 1
+    }
+    append(toks, ["EOF", ""])
+    return toks
+}
+
+proc ip_peek() {
+    if ip_pos < length(ip_toks) { return ip_toks[ip_pos] }
+    return ["EOF", ""]
+}
+
+proc ip_at(kind, val) {
+    alloc t := ip_peek()
+    return t[0] == kind and t[1] == val
+}
+
+proc ip_next() {
+    alloc t := ip_peek()
+    if ip_pos < length(ip_toks) { ip_pos += 1 }
+    return t
+}
+
+proc ip_skip_block() {
+    if not ip_at("OP", "{") {
+        ip_err := "Expected '{'"
+        return none
+    }
+    ip_next()
+    alloc depth := 1
+    loop depth > 0 and ip_peek()[0] != "EOF" {
+        alloc t := ip_next()
+        if t[0] == "OP" and t[1] == "{" { depth += 1 }
+        elif t[0] == "OP" and t[1] == "}" { depth -= 1 }
+    }
+    return none
+}
+
+proc ip_parse_expr() {
+    return ip_parse_or()
+}
+
+proc ip_parse_or() {
+    alloc left := ip_parse_and()
+    loop ip_err == "" and ip_at("ID", "or") {
+        ip_next()
+        alloc right := ip_parse_and()
+        left := (left and true) or (right and true)
+    }
+    return left
+}
+
+proc ip_parse_and() {
+    alloc left := ip_parse_not()
+    loop ip_err == "" and ip_at("ID", "and") {
+        ip_next()
+        alloc right := ip_parse_not()
+        left := (left and true) and (right and true)
+    }
+    return left
+}
+
+proc ip_parse_not() {
+    if ip_at("ID", "not") {
+        ip_next()
+        return not ip_parse_not()
+    }
+    return ip_parse_cmp()
+}
+
+proc ip_parse_cmp() {
+    alloc left := ip_parse_add()
+    if ip_err != "" { return none }
+    alloc t := ip_peek()
+    if t[0] == "OP" and (t[1] == "==" or t[1] == "!=" or t[1] == "<" or t[1] == "<=" or t[1] == ">" or t[1] == ">=") {
+        alloc op := ip_next()[1]
+        alloc right := ip_parse_add()
+        if ip_err != "" { return none }
+        if op == "==" { return left == right }
+        if op == "!=" { return left != right }
+        if op == "<" { return left < right }
+        if op == "<=" { return left <= right }
+        if op == ">" { return left > right }
+        return left >= right
+    }
+    return left
+}
+
+proc ip_parse_add() {
+    alloc left := ip_parse_mul()
+    loop ip_err == "" and (ip_at("OP", "+") or ip_at("OP", "-")) {
+        alloc op := ip_next()[1]
+        alloc right := ip_parse_mul()
+        if ip_err != "" { return none }
+        if op == "+" {
+            left := left + right
+        } else {
+            left := left - right
+        }
+    }
+    return left
+}
+
+proc ip_parse_mul() {
+    alloc left := ip_parse_unary()
+    loop ip_err == "" and (ip_at("OP", "*") or ip_at("OP", "/") or ip_at("OP", "//") or ip_at("OP", "%")) {
+        alloc op := ip_next()[1]
+        alloc right := ip_parse_unary()
+        if ip_err != "" { return none }
+        if op == "*" {
+            left := left * right
+        } elif op == "/" {
+            if right == 0 { ip_err := "ZeroDivisionError" return 0 }
+            left := left / right
+        } elif op == "//" {
+            if right == 0 { ip_err := "ZeroDivisionError" return 0 }
+            left := left // right
+        } else {
+            if right == 0 { ip_err := "ZeroDivisionError" return 0 }
+            left := left % right
+        }
+    }
+    return left
+}
+
+proc ip_parse_unary() {
+    if ip_at("OP", "-") {
+        ip_next()
+        return -ip_parse_unary()
+    }
+    if ip_at("OP", "+") {
+        ip_next()
+        return ip_parse_unary()
+    }
+    return ip_parse_postfix()
+}
+
+proc ip_call_builtin_or_proc(name, cargs) {
+    if name == "length" { return length(cargs[0]) }
+    if name == "abs" { return abs(cargs[0]) }
+    if name == "min" { return imin(cargs[0], cargs[1]) }
+    if name == "max" { return imax(cargs[0], cargs[1]) }
+    if name == "sqrt" { return sqrt(cargs[0]) }
+    if name == "pow" { return pow(cargs[0], cargs[1]) }
+    if name == "int" { return int(cargs[0]) }
+    if name == "str" { return "" + cargs[0] }
+    if name == "chr" { return chr(cargs[0]) }
+    if name == "append" { append(cargs[0], cargs[1]) return none }
+    if name == "range" {
+        alloc rn := cargs[0]
+        alloc res := []
+        alloc ri := 0
+        loop ri < rn and ri < 256 {
+            append(res, ri)
+            ri += 1
+        }
+        return res
+    }
+    if has_key(ip_procs, name) {
+        if ip_depth > 28 {
+            ip_err := "Recursion limit reached"
+            return none
+        }
+        alloc pdef := ip_procs[name]
+        alloc params := pdef[0]
+        alloc body_pos := pdef[1]
+        alloc saved_pos := ip_pos
+        alloc saved_env := {}
+        for k, v in ip_env { saved_env[k] := v }
+        alloc pi := 0
+        loop pi < length(params) {
+            if pi < length(cargs) {
+                ip_env[params[pi]] := cargs[pi]
+            } else {
+                ip_env[params[pi]] := none
+            }
+            pi += 1
+        }
+        ip_depth += 1
+        ip_pos := body_pos
+        ip_ret_flag := false
+        ip_ret_val := none
+        ip_exec_block()
+        alloc rv := ip_ret_val
+        ip_ret_flag := false
+        ip_ret_val := none
+        ip_depth -= 1
+        ip_env := saved_env
+        ip_pos := saved_pos
+        return rv
+    }
+    ip_err := "Unknown proc: " + name
+    return none
+}
+
+proc ip_parse_postfix() {
+    alloc t := ip_peek()
+    alloc val := none
+    if t[0] == "NUM" or t[0] == "STR" {
+        ip_next()
+        val := t[1]
+    } elif t[0] == "ID" {
+        alloc name := ip_next()[1]
+        if name == "true" { val := true }
+        elif name == "false" { val := false }
+        elif name == "none" { val := none }
+        elif ip_at("OP", "(") {
+            ip_next()
+            alloc cargs := []
+            if not ip_at("OP", ")") {
+                loop ip_err == "" {
+                    append(cargs, ip_parse_expr())
+                    if ip_at("OP", ",") {
+                        ip_next()
+                        if ip_at("OP", ")") { break }
+                    } else {
+                        break
+                    }
+                }
+            }
+            if ip_at("OP", ")") { ip_next() }
+            if ip_err == "" {
+                val := ip_call_builtin_or_proc(name, cargs)
+            }
+        } else {
+            if has_key(ip_env, name) {
+                val := ip_env[name]
+            } else {
+                ip_err := "Undefined name: " + name
+                return none
+            }
+        }
+    } elif ip_at("OP", "(") {
+        ip_next()
+        val := ip_parse_expr()
+        if ip_at("OP", ")") { ip_next() }
+    } elif ip_at("OP", "[") {
+        ip_next()
+        alloc xs := []
+        if not ip_at("OP", "]") {
+            loop ip_err == "" {
+                append(xs, ip_parse_expr())
+                if ip_at("OP", ",") {
+                    ip_next()
+                    if ip_at("OP", "]") { break }
+                } else {
+                    break
+                }
+            }
+        }
+        if ip_at("OP", "]") { ip_next() }
+        val := xs
+    } else {
+        ip_err := "Unexpected token: " + t[1]
+        return none
+    }
+
+    # Indexing xs[i]
+    loop ip_err == "" and ip_at("OP", "[") {
+        ip_next()
+        alloc idx := ip_parse_expr()
+        if ip_at("OP", "]") { ip_next() }
+        if ip_err == "" {
+            try {
+                val := val[idx]
+            } except e {
+                ip_err := e
+            }
+        }
+    }
+    return val
+}
+
+proc ip_exec_stmt() {
+    ip_steps += 1
+    if ip_steps > 4000 {
+        ip_err := "Step limit reached (4000)"
+        return none
+    }
+    alloc t := ip_peek()
+    if t[0] == "EOF" or (t[0] == "OP" and t[1] == "}") {
+        return none
+    }
+
+    # alloc x := expr
+    if t[0] == "ID" and t[1] == "alloc" {
+        ip_next()
+        alloc name := ip_next()[1]
+        if ip_at("OP", ":=") { ip_next() }
+        alloc v := ip_parse_expr()
+        if ip_err == "" { ip_env[name] := v }
+        return none
+    }
+
+    # emit expr
+    if t[0] == "ID" and t[1] == "emit" {
+        ip_next()
+        alloc v := ip_parse_expr()
+        if ip_err == "" {
+            append(ip_out, "" + v)
+        }
+        return none
+    }
+
+    # return expr
+    if t[0] == "ID" and t[1] == "return" {
+        ip_next()
+        ip_ret_val := ip_parse_expr()
+        ip_ret_flag := true
+        return none
+    }
+
+    # break / continue
+    if t[0] == "ID" and t[1] == "break" {
+        ip_next()
+        ip_brk_flag := true
+        return none
+    }
+    if t[0] == "ID" and t[1] == "continue" {
+        ip_next()
+        ip_cnt_flag := true
+        return none
+    }
+
+    # proc name(a, b) { ... }
+    if t[0] == "ID" and t[1] == "proc" {
+        ip_next()
+        alloc pname := ip_next()[1]
+        alloc params := []
+        if ip_at("OP", "(") {
+            ip_next()
+            loop not ip_at("OP", ")") and ip_peek()[0] != "EOF" {
+                append(params, ip_next()[1])
+                if ip_at("OP", ",") { ip_next() }
+            }
+            if ip_at("OP", ")") { ip_next() }
+        }
+        alloc bpos := ip_pos
+        ip_procs[pname] := [params, bpos]
+        ip_skip_block()
+        return none
+    }
+
+    # if / elif / else
+    if t[0] == "ID" and t[1] == "if" {
+        ip_next()
+        alloc cond := ip_parse_expr()
+        alloc taken := false
+        if ip_err == "" and cond {
+            taken := true
+            ip_exec_block()
+        } else {
+            ip_skip_block()
+        }
+        loop ip_err == "" and ip_at("ID", "elif") {
+            ip_next()
+            alloc c2 := ip_parse_expr()
+            if not taken and ip_err == "" and c2 {
+                taken := true
+                ip_exec_block()
+            } else {
+                ip_skip_block()
+            }
+        }
+        if ip_err == "" and ip_at("ID", "else") {
+            ip_next()
+            if not taken {
+                ip_exec_block()
+            } else {
+                ip_skip_block()
+            }
+        }
+        return none
+    }
+
+    # loop cond { ... }
+    if t[0] == "ID" and t[1] == "loop" {
+        ip_next()
+        alloc cond_pos := ip_pos
+        loop ip_err == "" {
+            ip_steps += 1
+            if ip_steps > 4000 {
+                ip_err := "Step limit reached (4000)"
+                return none
+            }
+            ip_pos := cond_pos
+            alloc cond := ip_parse_expr()
+            if ip_err != "" { return none }
+            if not cond {
+                ip_skip_block()
+                break
+            }
+            ip_exec_block()
+            if ip_ret_flag or ip_err != "" { return none }
+            if ip_brk_flag {
+                ip_brk_flag := false
+                ip_pos := cond_pos
+                ip_parse_expr()
+                ip_skip_block()
+                break
+            }
+            ip_cnt_flag := false
+        }
+        return none
+    }
+
+    # Assignment or call expression
+    if t[0] == "ID" {
+        alloc saved := ip_pos
+        alloc name := ip_next()[1]
+        alloc nt := ip_peek()
+        if nt[0] == "OP" and (nt[1] == ":=" or nt[1] == "+=" or nt[1] == "-=" or nt[1] == "*=") {
+            alloc op := ip_next()[1]
+            alloc rhs := ip_parse_expr()
+            if ip_err != "" { return none }
+            if op == ":=" {
+                ip_env[name] := rhs
+            } elif has_key(ip_env, name) {
+                if op == "+=" { ip_env[name] := ip_env[name] + rhs }
+                elif op == "-=" { ip_env[name] := ip_env[name] - rhs }
+                elif op == "*=" { ip_env[name] := ip_env[name] * rhs }
+            } else {
+                ip_err := "Undefined name: " + name
+            }
+            return none
+        }
+        ip_pos := saved
+        ip_parse_expr()
+        return none
+    }
+
+    ip_err := "Unexpected syntax: " + t[1]
+    return none
+}
+
+proc ip_exec_block() {
+    if not ip_at("OP", "{") {
+        ip_err := "Expected '{'"
+        return none
+    }
+    ip_next()
+    loop ip_err == "" and not ip_at("OP", "}") and ip_peek()[0] != "EOF" {
+        ip_exec_stmt()
+        if ip_ret_flag or ip_brk_flag or ip_cnt_flag { break }
+    }
+    if ip_ret_flag or ip_brk_flag or ip_cnt_flag {
+        # Skip remaining statements to matching '}'
+        alloc depth := 1
+        loop depth > 0 and ip_peek()[0] != "EOF" {
+            alloc tk := ip_next()
+            if tk[0] == "OP" and tk[1] == "{" { depth += 1 }
+            elif tk[0] == "OP" and tk[1] == "}" { depth -= 1 }
+        }
+        return none
+    }
+    if ip_at("OP", "}") { ip_next() }
+    return none
+}
+
+proc interp_run(src) {
+    ip_toks := ip_tokenize(src)
+    ip_pos := 0
+    ip_env := {}
+    ip_procs := {}
+    ip_out := []
+    ip_steps := 0
+    ip_err := ""
+    ip_ret_flag := false
+    ip_ret_val := none
+    ip_brk_flag := false
+    ip_cnt_flag := false
+    ip_depth := 0
+    try {
+        loop ip_err == "" and ip_peek()[0] != "EOF" {
+            ip_exec_stmt()
+        }
+    } except e {
+        ip_err := e
+    }
+    if ip_err != "" {
+        append(ip_out, "ERR: " + ip_err)
+    }
+    return ip_out
+}
+
+proc interp_eval(expr_src) {
+    ip_toks := ip_tokenize(expr_src)
+    ip_pos := 0
+    ip_env := {}
+    ip_procs := {}
+    ip_out := []
+    ip_steps := 0
+    ip_err := ""
+    alloc val := none
+    try {
+        val := ip_parse_expr()
+    } except e {
+        ip_err := e
+    }
+    if ip_err != "" { return "ERR: " + ip_err }
+    return "" + val
+}
+
+# ============================================================================
+# Window Manager Operations
+# ============================================================================
+
+proc make_win(id, title, x, y, w, h, accent, is_open) {
+    return {
+        id: id,
+        title: title,
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        accent: accent,
+        open: is_open,
+        min: false
+    }
+}
+
+proc init_windows() {
+    wins := [
+        make_win(WIN_TERM, "Terminal", 88, 16, 326, 244, COL_CYAN, true),
+        make_win(WIN_EDIT, "OMG Edit", 112, 24, 364, 268, COL_VIOLET, false),
+        make_win(WIN_FILES, "Files", 118, 32, 344, 248, COL_BLUE, false),
+        make_win(WIN_SYNTH, "OMG Synth", 118, 28, 366, 246, COL_PINK, false),
+        make_win(WIN_3D, "OMG 3D", 424, 16, 206, 206, COL_INDIGO, true),
+        make_win(WIN_PAINT, "OMG Paint", 122, 20, 344, 256, COL_AMBER, false),
+        make_win(WIN_SNAKE, "OMG Snake", 148, 22, 304, 254, COL_GREEN, false),
+        make_win(WIN_CALC, "OMG Calc", 196, 34, 212, 246, COL_BLUE, false),
+        make_win(WIN_SYSMON, "SysMon", 424, 230, 206, 132, COL_CYAN, true)
+    ]
+    z_order := [WIN_SYSMON, WIN_3D, WIN_TERM]
+    focused_win := WIN_TERM
+    return none
+}
+
+proc wm_focus(id) {
+    if id < 0 or id >= WIN_COUNT { return none }
+    alloc w := wins[id]
+    w.open := true
+    w.min := false
+    alloc nz := []
+    alloc i := 0
+    loop i < length(z_order) {
+        if z_order[i] != id {
+            append(nz, z_order[i])
+        }
+        i += 1
+    }
+    append(nz, id)
+    z_order := nz
+    focused_win := id
+    return none
+}
+
+proc wm_close(id) {
+    if id < 0 or id >= WIN_COUNT { return none }
+    wins[id].open := false
+    wins[id].min := false
+    alloc nz := []
+    alloc i := 0
+    loop i < length(z_order) {
+        if z_order[i] != id {
+            append(nz, z_order[i])
+        }
+        i += 1
+    }
+    z_order := nz
+    if focused_win == id {
+        if length(z_order) > 0 {
+            focused_win := z_order[length(z_order) - 1]
+        } else {
+            focused_win := -1
+        }
+    }
+    return none
+}
+
+proc wm_minimize(id) {
+    if id < 0 or id >= WIN_COUNT { return none }
+    wins[id].min := true
+    if focused_win == id {
+        focused_win := -1
+        alloc i := length(z_order) - 1
+        loop i >= 0 {
+            alloc wid := z_order[i]
+            if wins[wid].open and not wins[wid].min {
+                focused_win := wid
+                break
+            }
+            i -= 1
+        }
+    }
+    return none
+}
+
+# ============================================================================
+# Terminal App Logic
+# ============================================================================
+
+proc term_print(msg, col) {
+    alloc lines := str_split_lines(msg)
+    alloc i := 0
+    loop i < length(lines) {
+        alloc ln := lines[i]
+        # Wrap lines wider than 38 chars
+        loop length(ln) > 38 {
+            append(term_lines, ln[0:38])
+            append(term_cols, col)
+            ln := ln[38:]
+        }
+        append(term_lines, ln)
+        append(term_cols, col)
+        i += 1
+    }
+    loop length(term_lines) > 90 {
+        list_pop(term_lines, 0)
+        list_pop(term_cols, 0)
+    }
+    term_scroll := 0
+    return none
+}
+
+proc init_terminal() {
+    term_lines := []
+    term_cols := []
+    term_input := ""
+    term_hist := []
+    term_hist_idx := 0
+    term_scroll := 0
+    term_print(";;;omg  OMG-OS 2.0 Web Edition", COL_VIOLET)
+    term_print("Pure OMG -> OMG-JS (640x400 RGB24)", COL_CYAN)
+    term_print("Type 'help', 'neofetch', 'run fib.omg'", COL_MUTED)
+    term_print("or click any icon on the desktop.", COL_MUTED)
+    return none
+}
+
+proc term_exec_cmd(raw) {
+    alloc cmd := str_trim(raw)
+    term_print("omg> " + cmd, COL_WHITE)
+    if length(cmd) == 0 { return none }
+
+    append(term_hist, cmd)
+    if length(term_hist) > 20 { list_pop(term_hist, 0) }
+    term_hist_idx := length(term_hist)
+
+    alloc parts := str_split_space(cmd)
+    alloc op := str_lower(parts[0])
+
+    if op == "help" {
+        term_print("Commands:", COL_VIOLET)
+        term_print(" neofetch   uname     sysinfo   clear", COL_TEXT)
+        term_print(" ls         cat <f>   rm <f>    echo", COL_TEXT)
+        term_print(" write <f> <text>     run <file.omg>", COL_TEXT)
+        term_print(" eval <expr>          theme <0-3>", COL_TEXT)
+        term_print(" open <app>  apps     reboot", COL_TEXT)
+    } elif op == "clear" {
+        term_lines := []
+        term_cols := []
+    } elif op == "uname" {
+        term_print("OMG-OS 2.0 Web (Pure OMG-JS)", COL_CYAN)
+    } elif op == "neofetch" {
+        term_print("  ;;;omg   OMG-OS 2.0 Web", COL_VIOLET)
+        term_print("  ------   --------------", COL_DIM)
+        term_print("  Kernel:  src/browser/omg-os.omg", COL_CYAN)
+        term_print("  Target:  bin/omg --emit-js", COL_GREEN)
+        term_print("  Video:   640x400 RGB24 @ " + fps_cur + " FPS", COL_AMBER)
+        term_print("  Audio:   44.1kHz 4-Voice Synth", COL_PINK)
+        term_print("  Theme:   " + wp_names[wp_theme], COL_BLUE)
+        term_print("  OMGFS:   " + length(dict_keys(fs_files)) + " files mounted", COL_TEXT)
+    } elif op == "sysinfo" {
+        alloc ks := dict_keys(fs_files)
+        alloc tb := 0
+        alloc ki := 0
+        loop ki < length(ks) {
+            tb += length(fs_files[ks[ki]])
+            ki += 1
+        }
+        term_print("FPS: " + fps_cur + " (" + last_dt + "ms/frame)", COL_CYAN)
+        term_print("Uptime: " + (os_time_ms // 1000) + "s  Frames: " + os_frames, COL_TEXT)
+        term_print("OMGFS: " + length(ks) + " files, " + tb + " bytes", COL_GREEN)
+        term_print("Theme [" + wp_theme + "]: " + wp_names[wp_theme], COL_VIOLET)
+    } elif op == "ls" {
+        alloc ks := dict_keys(fs_files)
+        alloc ki := 0
+        loop ki < length(ks) {
+            alloc fn := ks[ki]
+            alloc sz := length(fs_files[fn])
+            alloc col := COL_CYAN
+            if str_find(fn, ".omg") >= 0 { col := COL_VIOLET }
+            term_print("  " + fn + "  (" + sz + " B)", col)
+            ki += 1
+        }
+    } elif op == "cat" {
+        if length(parts) < 2 {
+            term_print("Usage: cat <filename>", COL_AMBER)
+        } elif has_key(fs_files, parts[1]) {
+            term_print(fs_files[parts[1]], COL_TEXT)
+        } else {
+            term_print("File not found: " + parts[1], COL_RED)
+        }
+    } elif op == "rm" {
+        if length(parts) < 2 {
+            term_print("Usage: rm <filename>", COL_AMBER)
+        } elif has_key(fs_files, parts[1]) {
+            dict_delete(fs_files, parts[1])
+            term_print("Deleted " + parts[1], COL_GREEN)
+        } else {
+            term_print("File not found: " + parts[1], COL_RED)
+        }
+    } elif op == "write" {
+        if length(parts) < 3 {
+            term_print("Usage: write <file> <text>", COL_AMBER)
+        } else {
+            alloc fn := parts[1]
+            alloc sp := str_find(cmd, fn, 5)
+            alloc body := str_trim(cmd[sp + length(fn):])
+            fs_files[fn] := body + "\n"
+            term_print("Wrote " + length(fs_files[fn]) + " B to " + fn, COL_GREEN)
+        }
+    } elif op == "echo" {
+        if length(cmd) > 5 {
+            term_print(cmd[5:], COL_TEXT)
+        } else {
+            term_print("", COL_TEXT)
+        }
+    } elif op == "theme" {
+        if length(parts) < 2 {
+            wp_theme := (wp_theme + 1) % 4
+            build_wallpaper()
+            term_print("Theme -> " + wp_names[wp_theme], COL_VIOLET)
+        } else {
+            try {
+                alloc ti := int(parts[1])
+                if ti >= 0 and ti < 4 {
+                    wp_theme := ti
+                    build_wallpaper()
+                    term_print("Theme -> " + wp_names[wp_theme], COL_VIOLET)
+                } else {
+                    term_print("Use theme 0..3", COL_AMBER)
+                }
+            } except _e {
+                term_print("Use theme 0..3", COL_AMBER)
+            }
+        }
+    } elif op == "apps" {
+        term_print("Apps: terminal editor files synth 3d", COL_CYAN)
+        term_print("      paint snake calc sysmon", COL_CYAN)
+    } elif op == "open" {
+        if length(parts) < 2 {
+            term_print("Usage: open <app>", COL_AMBER)
+        } else {
+            os_open_app(parts[1])
+            term_print("Opened " + parts[1], COL_GREEN)
+        }
+    } elif op == "run" {
+        if length(parts) < 2 {
+            term_print("Usage: run <file.omg>", COL_AMBER)
+        } elif has_key(fs_files, parts[1]) {
+            alloc out := interp_run(fs_files[parts[1]])
+            if length(out) == 0 {
+                term_print("(no output)", COL_MUTED)
+            } else {
+                alloc oi := 0
+                loop oi < length(out) {
+                    alloc ln := out[oi]
+                    alloc col := COL_GREEN
+                    if str_find(ln, "ERR:") == 0 { col := COL_RED }
+                    term_print(ln, col)
+                    oi += 1
+                }
+            }
+        } else {
+            term_print("File not found: " + parts[1], COL_RED)
+        }
+    } elif op == "eval" {
+        if length(cmd) <= 5 {
+            term_print("Usage: eval <expr>", COL_AMBER)
+        } else {
+            alloc res := interp_eval(cmd[5:])
+            alloc col := COL_CYAN
+            if str_find(res, "ERR:") == 0 { col := COL_RED }
+            term_print("=> " + res, col)
+        }
+    } elif op == "reboot" {
+        os_reset()
+    } else {
+        term_print("Unknown: " + op + " (try 'help')", COL_RED)
+    }
+    return none
+}
+
+# ============================================================================
+# OMG Edit App Logic
+# ============================================================================
+
+proc edit_load_file(fname) {
+    edit_fname := fname
+    if has_key(fs_files, fname) {
+        edit_lines := str_split_lines(fs_files[fname])
+    } else {
+        edit_lines := [";;;omg", "emit \"Hello from " + fname + "!\""]
+    }
+    if length(edit_lines) == 0 { edit_lines := [""] }
+    edit_row := 0
+    edit_col := 0
+    edit_scroll := 0
+    edit_dirty := false
+    edit_status := "Loaded " + fname
+    return none
+}
+
+proc edit_save_file() {
+    fs_files[edit_fname] := list_join(edit_lines, "\n") + "\n"
+    edit_dirty := false
+    edit_status := "Saved " + edit_fname
+    return none
+}
+
+proc edit_handle_key(key, held) {
+    if held == 2 and (key == "s" or key == "S") {
+        edit_save_file()
+        return none
+    }
+    alloc cur := edit_lines[edit_row]
+    if key == "up" {
+        if edit_row > 0 { edit_row -= 1 }
+        if edit_col > length(edit_lines[edit_row]) { edit_col := length(edit_lines[edit_row]) }
+    } elif key == "down" {
+        if edit_row + 1 < length(edit_lines) { edit_row += 1 }
+        if edit_col > length(edit_lines[edit_row]) { edit_col := length(edit_lines[edit_row]) }
+    } elif key == "left" {
+        if edit_col > 0 {
+            edit_col -= 1
+        } elif edit_row > 0 {
+            edit_row -= 1
+            edit_col := length(edit_lines[edit_row])
+        }
+    } elif key == "right" {
+        if edit_col < length(cur) {
+            edit_col += 1
+        } elif edit_row + 1 < length(edit_lines) {
+            edit_row += 1
+            edit_col := 0
+        }
+    } elif key == "home" {
+        edit_col := 0
+    } elif key == "end" {
+        edit_col := length(cur)
+    } elif key == "enter" {
+        alloc left_s := cur[0:edit_col]
+        alloc right_s := cur[edit_col:]
+        edit_lines[edit_row] := left_s
+        alloc nl := []
+        alloc i := 0
+        loop i < length(edit_lines) {
+            append(nl, edit_lines[i])
+            if i == edit_row { append(nl, right_s) }
+            i += 1
+        }
+        edit_lines := nl
+        edit_row += 1
+        edit_col := 0
+        edit_dirty := true
+    } elif key == "backspace" {
+        if edit_col > 0 {
+            edit_lines[edit_row] := cur[0:edit_col - 1] + cur[edit_col:]
+            edit_col -= 1
+            edit_dirty := true
+        } elif edit_row > 0 {
+            alloc prev := edit_lines[edit_row - 1]
+            alloc new_col := length(prev)
+            edit_lines[edit_row - 1] := prev + cur
+            list_pop(edit_lines, edit_row)
+            edit_row -= 1
+            edit_col := new_col
+            edit_dirty := true
+        }
+    } elif key == "delete" {
+        if edit_col < length(cur) {
+            edit_lines[edit_row] := cur[0:edit_col] + cur[edit_col + 1:]
+            edit_dirty := true
+        } elif edit_row + 1 < length(edit_lines) {
+            edit_lines[edit_row] := cur + edit_lines[edit_row + 1]
+            list_pop(edit_lines, edit_row + 1)
+            edit_dirty := true
+        }
+    } elif key == "tab" {
+        edit_lines[edit_row] := cur[0:edit_col] + "  " + cur[edit_col:]
+        edit_col += 2
+        edit_dirty := true
+    } elif key == "space" {
+        edit_lines[edit_row] := cur[0:edit_col] + " " + cur[edit_col:]
+        edit_col += 1
+        edit_dirty := true
+    } elif length(key) == 1 {
+        alloc c := ascii(key)
+        if c >= 32 and c <= 126 {
+            edit_lines[edit_row] := cur[0:edit_col] + key + cur[edit_col:]
+            edit_col += 1
+            edit_dirty := true
+        }
+    }
+    if edit_row < edit_scroll { edit_scroll := edit_row }
+    if edit_row >= edit_scroll + 16 { edit_scroll := edit_row - 15 }
+    return none
+}
+
+# ============================================================================
+# OMG Paint App Logic (Pre-baked RGB24 Canvas Buffer)
+# ============================================================================
+
+proc paint_clear(col) {
+    alloc r := (col >> 16) & 255
+    alloc g := (col >> 8) & 255
+    alloc b := col & 255
+    alloc row := bytes_repeat(0, PAINT_W * 3)
+    alloc x := 0
+    loop x < PAINT_W {
+        row[x * 3] := r
+        row[x * 3 + 1] := g
+        row[x * 3 + 2] := b
+        x += 1
+    }
+    alloc y := 0
+    loop y < PAINT_H {
+        bytes_copy(row, 0, paint_rgb, y * PAINT_W * 3, PAINT_W * 3)
+        y += 1
+    }
+    return none
+}
+
+proc paint_stamp(px, py, rad, col) {
+    alloc r := (col >> 16) & 255
+    alloc g := (col >> 8) & 255
+    alloc b := col & 255
+    alloc r2 := rad * rad
+    alloc dy := -rad
+    loop dy <= rad {
+        alloc yy := py + dy
+        if yy >= 0 and yy < PAINT_H {
+            alloc dx := -rad
+            loop dx <= rad {
+                if dx * dx + dy * dy <= r2 {
+                    alloc xx := px + dx
+                    if xx >= 0 and xx < PAINT_W {
+                        alloc off := (yy * PAINT_W + xx) * 3
+                        paint_rgb[off] := r
+                        paint_rgb[off + 1] := g
+                        paint_rgb[off + 2] := b
+                    }
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+    return none
+}
+
+proc paint_stroke(x0, y0, x1, y1) {
+    alloc col := paint_palette[paint_col_idx]
+    alloc dx := abs(x1 - x0)
+    alloc dy := abs(y1 - y0)
+    alloc steps := imax(dx, dy)
+    if steps == 0 {
+        paint_stamp(x1, y1, paint_brush, col)
+        return none
+    }
+    alloc s := 0
+    loop s <= steps {
+        alloc px := x0 + ((x1 - x0) * s) // steps
+        alloc py := y0 + ((y1 - y0) * s) // steps
+        paint_stamp(px, py, paint_brush, col)
+        s += 1
+    }
+    return none
+}
+
+proc init_paint() {
+    paint_rgb := bytes_repeat(0, PAINT_W * PAINT_H * 3)
+    paint_col_idx := 0
+    paint_brush := 3
+    paint_drawing := false
+    paint_lx := -1
+    paint_ly := -1
+    paint_clear(0x0E111A)
+    return none
+}
+
+# ============================================================================
+# OMG Snake App Logic
+# ============================================================================
+
+proc snake_place_food() {
+    alloc tries := 0
+    loop tries < 64 {
+        snake_rng := (snake_rng * 1103515245 + 12345) & 0x7FFFFFFF
+        alloc fx := (snake_rng >> 10) % SNAKE_W
+        snake_rng := (snake_rng * 1103515245 + 12345) & 0x7FFFFFFF
+        alloc fy := (snake_rng >> 10) % SNAKE_H
+        alloc hit := false
+        alloc i := 0
+        loop i < length(snake_xs) {
+            if snake_xs[i] == fx and snake_ys[i] == fy {
+                hit := true
+                break
+            }
+            i += 1
+        }
+        if not hit {
+            snake_fx := fx
+            snake_fy := fy
+            return none
+        }
+        tries += 1
+    }
+    return none
+}
+
+proc snake_reset() {
+    snake_xs := [10, 9, 8, 7]
+    snake_ys := [8, 8, 8, 8]
+    snake_dir := 0
+    snake_ndir := 0
+    snake_score := 0
+    snake_over := false
+    snake_paused := false
+    snake_accum := 0
+    snake_place_food()
+    return none
+}
+
+proc snake_update(dt) {
+    if not wins[WIN_SNAKE].open or wins[WIN_SNAKE].min { return none }
+    if snake_over or snake_paused { return none }
+    snake_accum += dt
+    alloc step_ms := imax(65, 120 - snake_score * 2)
+    if snake_accum < step_ms { return none }
+    snake_accum := 0
+    snake_dir := snake_ndir
+
+    alloc hx := snake_xs[0]
+    alloc hy := snake_ys[0]
+    if snake_dir == 0 { hx += 1 }
+    elif snake_dir == 1 { hy += 1 }
+    elif snake_dir == 2 { hx -= 1 }
+    else { hy -= 1 }
+
+    # Wall collision
+    if hx < 0 or hx >= SNAKE_W or hy < 0 or hy >= SNAKE_H {
+        snake_over := true
+        sfx_crash()
+        return none
+    }
+    # Self collision
+    alloc i := 0
+    loop i < length(snake_xs) - 1 {
+        if snake_xs[i] == hx and snake_ys[i] == hy {
+            snake_over := true
+            sfx_crash()
+            return none
+        }
+        i += 1
+    }
+
+    alloc ate := (hx == snake_fx and hy == snake_fy)
+    alloc nxs := [hx]
+    alloc nys := [hy]
+    alloc keep := length(snake_xs) - 1
+    if ate { keep := length(snake_xs) }
+    i := 0
+    loop i < keep {
+        append(nxs, snake_xs[i])
+        append(nys, snake_ys[i])
+        i += 1
+    }
+    snake_xs := nxs
+    snake_ys := nys
+    if ate {
+        snake_score += 1
+        if snake_score > snake_best { snake_best := snake_score }
+        sfx_eat()
+        snake_place_food()
+    }
+    return none
+}
+
+# ============================================================================
+# OMG Calc App Logic
+# ============================================================================
+
+proc calc_fmt(v) {
+    if v == floor(v) and abs(v) < 1000000000000.0 {
+        return "" + int(v)
+    }
+    alloc s := "" + v
+    if length(s) > 14 { return s[0:14] }
+    return s
+}
+
+proc calc_press(btn) {
+    if btn == "C" {
+        calc_disp := "0"
+        calc_expr := ""
+        calc_acc := 0.0
+        calc_op := ""
+        calc_fresh := true
+        return none
+    }
+    if btn == "+/-" {
+        if calc_disp != "0" and calc_disp != "ERR" {
+            if calc_disp[0:1] == "-" {
+                calc_disp := calc_disp[1:]
+            } else {
+                calc_disp := "-" + calc_disp
+            }
+        }
+        return none
+    }
+    if btn == "%" {
+        try {
+            calc_disp := calc_fmt(float(calc_disp) / 100.0)
+            calc_fresh := true
+        } except _e {
+            calc_disp := "ERR"
+        }
+        return none
+    }
+    if btn == "+" or btn == "-" or btn == "*" or btn == "/" {
+        try {
+            alloc cur := float(calc_disp)
+            if calc_op != "" and not calc_fresh {
+                if calc_op == "+" { calc_acc := calc_acc + cur }
+                elif calc_op == "-" { calc_acc := calc_acc - cur }
+                elif calc_op == "*" { calc_acc := calc_acc * cur }
+                elif calc_op == "/" {
+                    if cur == 0.0 { calc_disp := "ERR" calc_op := "" return none }
+                    calc_acc := calc_acc / cur
+                }
+                calc_disp := calc_fmt(calc_acc)
+            } else {
+                calc_acc := cur
+            }
+            calc_op := btn
+            calc_expr := calc_fmt(calc_acc) + " " + btn
+            calc_fresh := true
+        } except _e {
+            calc_disp := "ERR"
+        }
+        return none
+    }
+    if btn == "=" {
+        if calc_op == "" { return none }
+        try {
+            alloc cur := float(calc_disp)
+            alloc res := calc_acc
+            if calc_op == "+" { res := calc_acc + cur }
+            elif calc_op == "-" { res := calc_acc - cur }
+            elif calc_op == "*" { res := calc_acc * cur }
+            elif calc_op == "/" {
+                if cur == 0.0 {
+                    calc_disp := "ERR"
+                    calc_expr := ""
+                    calc_op := ""
+                    calc_fresh := true
+                    return none
+                }
+                res := calc_acc / cur
+            }
+            calc_expr := calc_fmt(calc_acc) + " " + calc_op + " " + calc_fmt(cur) + " ="
+            calc_disp := calc_fmt(res)
+            calc_acc := res
+            calc_op := ""
+            calc_fresh := true
+        } except _e {
+            calc_disp := "ERR"
+        }
+        return none
+    }
+    # Digit or '.'
+    if calc_disp == "ERR" or calc_fresh {
+        if btn == "." {
+            calc_disp := "0."
+        } else {
+            calc_disp := btn
+        }
+        calc_fresh := false
+    } else {
+        if btn == "." and str_find(calc_disp, ".") >= 0 { return none }
+        if length(calc_disp) < 14 {
+            if calc_disp == "0" and btn != "." {
+                calc_disp := btn
+            } else {
+                calc_disp := calc_disp + btn
+            }
+        }
+    }
+    return none
+}
+
+# ============================================================================
+# Input Event Handling (Mouse + Keyboard)
+# ============================================================================
+
+proc handle_app_click(wid, lx, ly) {
+    # lx, ly are relative to window body (below titlebar)
+    if wid == WIN_EDIT {
+        if ly < 22 {
+            if point_in(lx, ly, 168, 3, 44, 16) {
+                edit_load_file("scratch.omg")
+            } elif point_in(lx, ly, 218, 3, 48, 16) {
+                edit_save_file()
+            } elif point_in(lx, ly, 272, 3, 46, 16) {
+                edit_save_file()
+                wm_focus(WIN_TERM)
+                term_exec_cmd("run " + edit_fname)
+            }
+            return none
+        }
+        # Click inside text area -> position cursor
+        alloc r := edit_scroll + (ly - 26) // 13
+        alloc c := (lx - 34) // 8
+        if r >= 0 and r < length(edit_lines) {
+            edit_row := r
+            edit_col := iclamp(c, 0, length(edit_lines[r]))
+        }
+        return none
+    }
+
+    if wid == WIN_FILES {
+        alloc ks := dict_keys(fs_files)
+        if ly < 22 {
+            if files_sel >= 0 and files_sel < length(ks) {
+                alloc fn := ks[files_sel]
+                if point_in(lx, ly, 152, 3, 48, 16) {
+                    edit_load_file(fn)
+                    wm_focus(WIN_EDIT)
+                } elif point_in(lx, ly, 206, 3, 44, 16) {
+                    wm_focus(WIN_TERM)
+                    if str_find(fn, ".omg") >= 0 {
+                        term_exec_cmd("run " + fn)
+                    } else {
+                        term_exec_cmd("cat " + fn)
+                    }
+                } elif point_in(lx, ly, 256, 3, 44, 16) {
+                    dict_delete(fs_files, fn)
+                    files_status := "Deleted " + fn
+                    if files_sel >= length(dict_keys(fs_files)) {
+                        files_sel := imax(0, length(dict_keys(fs_files)) - 1)
+                    }
+                }
+            }
+            return none
+        }
+        if ly >= 26 and ly < 142 {
+            alloc idx := (ly - 26) // 16
+            if idx >= 0 and idx < length(ks) {
+                files_sel := idx
+                files_status := ks[idx] + " (" + length(fs_files[ks[idx]]) + " B)"
+            }
+        }
+        return none
+    }
+
+    if wid == WIN_SYNTH {
+        # Waveform buttons
+        if ly >= 4 and ly < 22 {
+            alloc wi := 0
+            loop wi < 4 {
+                if point_in(lx, ly, 6 + wi * 42, 4, 38, 17) {
+                    synth_wave := wi
+                    synth_trigger(440, 110, synth_wave, 700)
+                    return none
+                }
+                wi += 1
+            }
+            # Jukebox prev / next / play
+            if point_in(lx, ly, 182, 4, 20, 17) {
+                synth_song := (synth_song + 3) % 4
+                synth_step_idx := 0
+                return none
+            }
+            if point_in(lx, ly, 286, 4, 20, 17) {
+                synth_song := (synth_song + 1) % 4
+                synth_step_idx := 0
+                return none
+            }
+            if point_in(lx, ly, 310, 4, 48, 17) {
+                synth_playing := not synth_playing
+                synth_step_idx := 0
+                synth_step_ms := 0
+                return none
+            }
+        }
+        # Piano keys area (y = 104..216)
+        if ly >= 104 and ly < 216 {
+            # Check black keys first
+            alloc b_slots := [[1, 34], [3, 78], [6, 166], [8, 210], [10, 254]]
+            if ly < 170 {
+                alloc bi := 0
+                loop bi < length(b_slots) {
+                    alloc bx := b_slots[bi][1]
+                    if lx >= bx and lx < bx + 26 {
+                        alloc ni := b_slots[bi][0]
+                        synth_trigger(piano_freqs[ni], 260, synth_wave, 820)
+                        synth_lit_key := ni
+                        synth_lit_ms := 220
+                        return none
+                    }
+                    bi += 1
+                }
+            }
+            # White keys: 8 keys from x=6, width 44 each
+            alloc w_map := [0, 2, 4, 5, 7, 9, 11, 12]
+            alloc wk := (lx - 6) // 44
+            if wk >= 0 and wk < 8 {
+                alloc ni2 := w_map[wk]
+                synth_trigger(piano_freqs[ni2], 260, synth_wave, 820)
+                synth_lit_key := ni2
+                synth_lit_ms := 220
+            }
+        }
+        return none
+    }
+
+    if wid == WIN_3D {
+        if ly < 22 {
+            if point_in(lx, ly, 4, 3, 34, 16) { d3_shape := 0 }
+            elif point_in(lx, ly, 40, 3, 34, 16) { d3_shape := 1 }
+            elif point_in(lx, ly, 76, 3, 34, 16) { d3_shape := 2 }
+            elif point_in(lx, ly, 112, 3, 34, 16) { d3_shape := 3 }
+            elif point_in(lx, ly, 149, 3, 25, 16) { d3_auto := not d3_auto }
+            elif point_in(lx, ly, 176, 3, 25, 16) { d3_stars := not d3_stars }
+            return none
+        }
+        d3_drag := true
+        d3_lx := lx
+        d3_ly := ly
+        return none
+    }
+
+    if wid == WIN_PAINT {
+        # Toolbar top row (y=0..22): Brush S/M/L + Clear + Fill
+        if ly < 22 {
+            if point_in(lx, ly, 6, 3, 24, 16) { paint_brush := 1 }
+            elif point_in(lx, ly, 34, 3, 24, 16) { paint_brush := 3 }
+            elif point_in(lx, ly, 62, 3, 24, 16) { paint_brush := 6 }
+            elif point_in(lx, ly, 232, 3, 50, 16) { paint_clear(0x0E111A) }
+            elif point_in(lx, ly, 286, 3, 50, 16) { paint_clear(paint_palette[paint_col_idx]) }
+            return none
+        }
+        # Left palette column (x=6..50, 2 cols x 6 rows)
+        if lx >= 6 and lx < 52 and ly >= 26 and ly < 194 {
+            alloc pc := (lx - 6) // 22
+            alloc pr := (ly - 26) // 26
+            alloc pi := pr * 2 + pc
+            if pc >= 0 and pc < 2 and pi >= 0 and pi < length(paint_palette) {
+                paint_col_idx := pi
+                return none
+            }
+        }
+        # Canvas area (x=56..336, y=26..218)
+        alloc px := lx - 56
+        alloc py := ly - 26
+        if px >= 0 and px < PAINT_W and py >= 0 and py < PAINT_H {
+            paint_drawing := true
+            paint_lx := px
+            paint_ly := py
+            paint_stroke(px, py, px, py)
+        }
+        return none
+    }
+
+    if wid == WIN_SNAKE {
+        if ly < 22 {
+            if point_in(lx, ly, 174, 3, 58, 16) {
+                if snake_over { snake_reset() }
+                else { snake_paused := not snake_paused }
+            } elif point_in(lx, ly, 238, 3, 56, 16) {
+                snake_reset()
+            }
+        } elif snake_over {
+            snake_reset()
+        }
+        return none
+    }
+
+    if wid == WIN_CALC {
+        # Button grid starts at y=58, 4 cols x 5 rows
+        alloc labels := [
+            "C", "+/-", "%", "/",
+            "7", "8", "9", "*",
+            "4", "5", "6", "-",
+            "1", "2", "3", "+",
+            "0", "0", ".", "="
+        ]
+        if ly >= 58 and ly < 218 and lx >= 8 and lx < 204 {
+            alloc col := (lx - 8) // 49
+            alloc row := (ly - 58) // 32
+            if col >= 0 and col < 4 and row >= 0 and row < 5 {
+                calc_press(labels[row * 4 + col])
+            }
+        }
+        return none
+    }
+
+    if wid == WIN_SYSMON {
+        if point_in(lx, ly, 114, 86, 84, 17) {
+            wp_theme := (wp_theme + 1) % 4
+            build_wallpaper()
+        }
+        return none
+    }
+    return none
+}
+
+proc handle_mouse_down(x, y, btn) {
+    mx := x
+    my := y
+    mb_down := true
+    if boot_active {
+        boot_active := false
+        return none
+    }
+    if btn != 1 { return none }
+
+    # 1. Taskbar clicks (y >= DESK_H)
+    if y >= DESK_H {
+        # Start button
+        if point_in(x, y, 4, DESK_H + 3, 74, 22) {
+            start_open := not start_open
+            return none
+        }
+        start_open := false
+        # Audio toggle pill on right
+        if point_in(x, y, FB_W - 144, DESK_H + 4, 42, 20) {
+            audio_enabled := not audio_enabled
+            return none
+        }
+        # Window tabs in taskbar
+        alloc tx := 84
+        alloc i := 0
+        loop i < WIN_COUNT {
+            alloc w := wins[i]
+            if w.open {
+                if point_in(x, y, tx, DESK_H + 4, 72, 20) {
+                    if focused_win == i and not w.min {
+                        wm_minimize(i)
+                    } else {
+                        wm_focus(i)
+                    }
+                    return none
+                }
+                tx += 76
+                if tx > FB_W - 220 { break }
+            }
+            i += 1
+        }
+        return none
+    }
+
+    # 2. Start menu clicks
+    if start_open {
+        alloc sm_x := 4
+        alloc sm_y := DESK_H - 256
+        alloc sm_w := 188
+        alloc sm_h := 254
+        if point_in(x, y, sm_x, sm_y, sm_w, sm_h) {
+            # 9 app rows (y = sm_y + 24, height 19 each)
+            alloc ai := 0
+            loop ai < WIN_COUNT {
+                alloc ry := sm_y + 24 + ai * 19
+                if point_in(x, y, sm_x + 4, ry, sm_w - 8, 18) {
+                    start_open := false
+                    wm_focus(ai)
+                    return none
+                }
+                ai += 1
+            }
+            # 4 theme pills (y = sm_y + 204)
+            alloc ti := 0
+            loop ti < 4 {
+                if point_in(x, y, sm_x + 8 + ti * 44, sm_y + 204, 40, 18) {
+                    wp_theme := ti
+                    build_wallpaper()
+                    return none
+                }
+                ti += 1
+            }
+            # Reboot button (y = sm_y + 228)
+            if point_in(x, y, sm_x + 8, sm_y + 228, sm_w - 16, 19) {
+                start_open := false
+                os_reset()
+                return none
+            }
+            return none
+        }
+        start_open := false
+    }
+
+    # 3. Windows top-to-bottom hit test
+    alloc zi := length(z_order) - 1
+    loop zi >= 0 {
+        alloc wid := z_order[zi]
+        alloc w := wins[wid]
+        if w.open and not w.min and point_in(x, y, w.x, w.y, w.w, w.h) {
+            wm_focus(wid)
+            # Titlebar hit?
+            if y < w.y + TITLEBAR_H {
+                # Close button
+                if point_in(x, y, w.x + w.w - 20, w.y + 4, 15, 14) {
+                    wm_close(wid)
+                    return none
+                }
+                # Minimize button
+                if point_in(x, y, w.x + w.w - 38, w.y + 4, 15, 14) {
+                    wm_minimize(wid)
+                    return none
+                }
+                # Start drag
+                drag_win := wid
+                drag_ox := x - w.x
+                drag_oy := y - w.y
+                return none
+            }
+            handle_app_click(wid, x - w.x, y - (w.y + TITLEBAR_H))
+            return none
+        }
+        zi -= 1
+    }
+
+    # 4. Desktop icons (left column, single-click opens!)
+    alloc ii := 0
+    loop ii < WIN_COUNT {
+        alloc iy := 6 + ii * 40
+        if point_in(x, y, 8, iy, 70, 38) {
+            wm_focus(ii)
+            return none
+        }
+        ii += 1
+    }
+    return none
+}
+
+proc handle_mouse_move(x, y) {
+    mx := x
+    my := y
+    hover_start := point_in(x, y, 4, DESK_H + 3, 74, 22)
+    hover_icon := -1
+    if x >= 8 and x < 78 and y < DESK_H {
+        alloc idx := (y - 6) // 40
+        if idx >= 0 and idx < WIN_COUNT { hover_icon := idx }
+    }
+
+    if drag_win >= 0 {
+        alloc w := wins[drag_win]
+        w.x := iclamp(x - drag_ox, -w.w + 60, FB_W - 60)
+        w.y := iclamp(y - drag_oy, 0, DESK_H - TITLEBAR_H)
+        return none
+    }
+    if d3_drag and mb_down {
+        alloc w3 := wins[WIN_3D]
+        alloc lx := x - w3.x
+        alloc ly := y - (w3.y + TITLEBAR_H)
+        d3_ay := (d3_ay + (lx - d3_lx)) & 255
+        d3_ax := (d3_ax + (ly - d3_ly)) & 255
+        d3_lx := lx
+        d3_ly := ly
+        d3_auto := false
+        return none
+    }
+    if paint_drawing and mb_down {
+        alloc wp := wins[WIN_PAINT]
+        alloc px := x - wp.x - 56
+        alloc py := y - (wp.y + TITLEBAR_H) - 26
+        if px >= 0 and px < PAINT_W and py >= 0 and py < PAINT_H {
+            if paint_lx >= 0 {
+                paint_stroke(paint_lx, paint_ly, px, py)
+            } else {
+                paint_stroke(px, py, px, py)
+            }
+            paint_lx := px
+            paint_ly := py
+        }
+    }
+    return none
+}
+
+proc handle_mouse_up(x, y) {
+    mx := x
+    my := y
+    mb_down := false
+    drag_win := -1
+    d3_drag := false
+    paint_drawing := false
+    paint_lx := -1
+    paint_ly := -1
+    return none
+}
+
+proc handle_key_down(key, held) {
+    if boot_active {
+        boot_active := false
+        return none
+    }
+    if key == "escape" and start_open {
+        start_open := false
+        return none
+    }
+    if focused_win < 0 or not wins[focused_win].open or wins[focused_win].min {
+        return none
+    }
+
+    if focused_win == WIN_TERM {
+        if key == "enter" {
+            alloc cmd := term_input
+            term_input := ""
+            term_exec_cmd(cmd)
+        } elif key == "backspace" {
+            if length(term_input) > 0 {
+                term_input := term_input[0:length(term_input) - 1]
+            }
+        } elif key == "up" {
+            if length(term_hist) > 0 and term_hist_idx > 0 {
+                term_hist_idx -= 1
+                term_input := term_hist[term_hist_idx]
+            }
+        } elif key == "down" {
+            if term_hist_idx + 1 < length(term_hist) {
+                term_hist_idx += 1
+                term_input := term_hist[term_hist_idx]
+            } else {
+                term_hist_idx := length(term_hist)
+                term_input := ""
+            }
+        } elif key == "pageup" {
+            term_scroll := iclamp(term_scroll + 5, 0, imax(0, length(term_lines) - 8))
+        } elif key == "pagedown" {
+            term_scroll := iclamp(term_scroll - 5, 0, imax(0, length(term_lines) - 8))
+        } elif key == "space" {
+            if length(term_input) < 34 { term_input := term_input + " " }
+        } elif length(key) == 1 {
+            alloc c := ascii(key)
+            if c >= 32 and c <= 126 and length(term_input) < 34 {
+                term_input := term_input + key
+            }
+        }
+        return none
+    }
+
+    if focused_win == WIN_EDIT {
+        edit_handle_key(key, held)
+        return none
+    }
+
+    if focused_win == WIN_SYNTH {
+        alloc lk := str_lower(key)
+        alloc pi := 0
+        loop pi < length(piano_keys) {
+            if piano_keys[pi] == lk {
+                synth_trigger(piano_freqs[pi], 280, synth_wave, 840)
+                synth_lit_key := pi
+                synth_lit_ms := 220
+                return none
+            }
+            pi += 1
+        }
+        if key == "space" {
+            synth_playing := not synth_playing
+            synth_step_idx := 0
+            synth_step_ms := 0
+        }
+        return none
+    }
+
+    if focused_win == WIN_SNAKE {
+        alloc sk := str_lower(key)
+        if (sk == "right" or sk == "d") and snake_dir != 2 { snake_ndir := 0 }
+        elif (sk == "down" or sk == "s") and snake_dir != 3 { snake_ndir := 1 }
+        elif (sk == "left" or sk == "a") and snake_dir != 0 { snake_ndir := 2 }
+        elif (sk == "up" or sk == "w") and snake_dir != 1 { snake_ndir := 3 }
+        elif sk == "space" {
+            if snake_over { snake_reset() }
+            else { snake_paused := not snake_paused }
+        } elif sk == "r" {
+            snake_reset()
+        }
+        return none
+    }
+
+    if focused_win == WIN_CALC {
+        if key == "enter" or key == "=" { calc_press("=") }
+        elif key == "escape" or key == "c" or key == "C" { calc_press("C") }
+        elif key == "backspace" {
+            if length(calc_disp) > 1 { calc_disp := calc_disp[0:length(calc_disp) - 1] }
+            else { calc_disp := "0" }
+        } elif length(key) == 1 {
+            if str_find("0123456789.+-*/%", key) >= 0 {
+                calc_press(key)
+            }
+        }
+        return none
+    }
+    return none
+}
+
+# ============================================================================
+# Rendering: Boot Splash
+# ============================================================================
+
+proc render_boot() {
+    bytes_copy(wp_buf, 0, fb, 0, FB_BYTES)
+    # Hide pre-baked desktop icon column during boot with seamless adjacent sky
+    alloc by_i := 0
+    loop by_i < FB_H {
+        bytes_copy(wp_buf, by_i * FB_STRIDE + 84 * 3, fb, by_i * FB_STRIDE, 84 * 3)
+        by_i += 1
+    }
+    draw_twinkling_stars()
+
+    # Center glowing card
+    alloc bx := 96
+    alloc by := 56
+    alloc bw := 448
+    alloc bh := 284
+    fill_rect(bx + 4, by + 4, bw, bh, COL_SHADOW)
+    fill_rect(bx, by, bw, bh, 0x111422)
+    draw_outline(bx, by, bw, bh, COL_BORDER_ACT)
+    fill_rect(bx + 1, by + 1, bw - 2, 3, COL_VIOLET)
+
+    # Large 2x ;;;omg emblem
+    draw_text_2x(bx + 174, by + 22, ";;;omg", COL_VIOLET)
+    draw_text(bx + 84, by + 56, "OMG-OS 2.0  //  WEB EDITION (PURE OMG-JS)", COL_CYAN)
+    fill_rect(bx + 28, by + 76, bw - 56, 1, COL_BORDER_INACT)
+
+    # Staggered boot logs
+    alloc logs := [
+        [0,    "[OK] OMG-JS Runtime (BigInt + OmgBytes)", COL_GREEN],
+        [240,  "[OK] Framebuffer 640x400 RGB24 Blitter", COL_GREEN],
+        [480,  "[OK] OMGFS In-Memory FS (6 starter files)", COL_GREEN],
+        [720,  "[OK] Window Compositor & 8x12 Font Engine", COL_GREEN],
+        [960,  "[OK] Web Audio 44.1kHz 4-Voice Synth", COL_GREEN],
+        [1240, "[OK] Launching Desktop Environment...", COL_CYAN]
+    ]
+    alloc i := 0
+    loop i < length(logs) {
+        if boot_elapsed >= logs[i][0] {
+            draw_text(bx + 36, by + 90 + i * 18, logs[i][1], logs[i][2])
+        }
+        i += 1
+    }
+
+    # Progress bar
+    alloc px := bx + 36
+    alloc py := by + 216
+    alloc pw := bw - 72
+    fill_rect(px, py, pw, 14, COL_BG_SUB)
+    draw_outline(px, py, pw, 14, COL_BORDER_INACT)
+    alloc fill_w := iclamp(((pw - 4) * boot_elapsed) // BOOT_DURATION, 0, pw - 4)
+    if fill_w > 0 {
+        fill_rect(px + 2, py + 2, fill_w, 10, COL_INDIGO)
+        fill_rect(px + 2, py + 2, fill_w, 3, COL_VIOLET)
+    }
+
+    alloc pct := iclamp((boot_elapsed * 100) // BOOT_DURATION, 0, 100)
+    draw_text(bx + 36, by + 240, "Booting pure OMG kernel... " + pct + "%", COL_MUTED)
+    draw_text(bx + 104, by + 260, "Click or press any key to skip", COL_DIM)
+    return none
+}
+
+# ============================================================================
+# Rendering: Custom Pixel-Art Desktop Icons & Taskbar
+# ============================================================================
+
+proc draw_outline_buf(buf, x, y, w, h, col) {
+    fill_rect_buf(buf, x, y, w, 1, col)
+    fill_rect_buf(buf, x, y + h - 1, w, 1, col)
+    fill_rect_buf(buf, x, y, 1, h, col)
+    fill_rect_buf(buf, x + w - 1, y, 1, h, col)
+    return none
+}
+
+proc draw_app_icon_buf(buf, id, ix, iy) {
+    alloc c := icon_colors[id]
+    fill_rect_buf(buf, ix, iy, 20, 16, 0x121626)
+    draw_outline_buf(buf, ix, iy, 20, 16, c)
+    if id == WIN_TERM {
+        fill_rect_buf(buf, ix + 4, iy + 5, 3, 2, c)
+        fill_rect_buf(buf, ix + 6, iy + 7, 3, 2, c)
+        fill_rect_buf(buf, ix + 4, iy + 9, 3, 2, c)
+        fill_rect_buf(buf, ix + 11, iy + 10, 5, 2, COL_WHITE)
+    } elif id == WIN_EDIT {
+        fill_rect_buf(buf, ix + 4, iy + 4, 8, 2, c)
+        fill_rect_buf(buf, ix + 4, iy + 7, 12, 2, COL_GREEN)
+        fill_rect_buf(buf, ix + 4, iy + 10, 10, 2, COL_AMBER)
+    } elif id == WIN_FILES {
+        fill_rect_buf(buf, ix + 3, iy + 3, 7, 3, c)
+        fill_rect_buf(buf, ix + 3, iy + 6, 14, 7, c)
+        fill_rect_buf(buf, ix + 5, iy + 8, 10, 3, 0x121626)
+    } elif id == WIN_SYNTH {
+        fill_rect_buf(buf, ix + 3, iy + 5, 3, 8, COL_WHITE)
+        fill_rect_buf(buf, ix + 7, iy + 5, 3, 8, COL_WHITE)
+        fill_rect_buf(buf, ix + 11, iy + 5, 3, 8, COL_WHITE)
+        fill_rect_buf(buf, ix + 15, iy + 5, 2, 8, COL_WHITE)
+        fill_rect_buf(buf, ix + 5, iy + 5, 2, 5, c)
+        fill_rect_buf(buf, ix + 10, iy + 5, 2, 5, c)
+    } elif id == WIN_3D {
+        draw_outline_buf(buf, ix + 4, iy + 6, 9, 7, c)
+        draw_outline_buf(buf, ix + 7, iy + 3, 9, 7, COL_CYAN)
+    } elif id == WIN_PAINT {
+        fill_rect_buf(buf, ix + 3, iy + 4, 4, 4, COL_PINK)
+        fill_rect_buf(buf, ix + 8, iy + 4, 4, 4, COL_AMBER)
+        fill_rect_buf(buf, ix + 13, iy + 4, 4, 4, COL_CYAN)
+        fill_rect_buf(buf, ix + 5, iy + 9, 10, 4, COL_VIOLET)
+    } elif id == WIN_SNAKE {
+        fill_rect_buf(buf, ix + 3, iy + 9, 10, 3, c)
+        fill_rect_buf(buf, ix + 10, iy + 5, 3, 4, c)
+        fill_rect_buf(buf, ix + 14, iy + 5, 3, 3, COL_RED)
+    } elif id == WIN_CALC {
+        fill_rect_buf(buf, ix + 4, iy + 3, 12, 3, COL_CYAN)
+        fill_rect_buf(buf, ix + 4, iy + 8, 3, 2, COL_TEXT)
+        fill_rect_buf(buf, ix + 9, iy + 8, 3, 2, COL_TEXT)
+        fill_rect_buf(buf, ix + 14, iy + 8, 2, 5, COL_AMBER)
+        fill_rect_buf(buf, ix + 4, iy + 11, 3, 2, COL_TEXT)
+        fill_rect_buf(buf, ix + 9, iy + 11, 3, 2, COL_TEXT)
+    } else {
+        fill_rect_buf(buf, ix + 4, iy + 9, 3, 4, COL_GREEN)
+        fill_rect_buf(buf, ix + 8, iy + 6, 3, 7, c)
+        fill_rect_buf(buf, ix + 12, iy + 4, 3, 9, COL_VIOLET)
+    }
+    return none
+}
+
+proc render_desktop_icons() {
+    # Static icons are pre-baked onto wp_buf; only draw the hovered highlight!
+    if hover_icon < 0 or hover_icon >= WIN_COUNT { return none }
+    alloc i := hover_icon
+    alloc iy := 6 + i * 40
+    fill_rect(8, iy, 70, 38, 0x242946)
+    draw_outline(8, iy, 70, 38, COL_INDIGO)
+    draw_app_icon_buf(fb, i, 33, iy + 3)
+    alloc lbl := icon_labels[i]
+    alloc lx := 8 + (70 - length(lbl) * 8) // 2
+    draw_text(lx + 1, iy + 23, lbl, COL_SHADOW)
+    draw_text(lx, iy + 22, lbl, COL_WHITE)
+    return none
+}
+
+proc render_taskbar() {
+    fill_rect(0, DESK_H, FB_W, TASKBAR_H, COL_TASKBAR)
+    fill_rect(0, DESK_H, FB_W, 1, COL_TASKBAR_LINE)
+
+    # Start button
+    alloc sb_col := COL_START_BTN
+    if start_open or hover_start { sb_col := COL_START_HI }
+    fill_rect(4, DESK_H + 3, 74, 22, sb_col)
+    draw_outline(4, DESK_H + 3, 74, 22, COL_VIOLET)
+    draw_text(13, DESK_H + 8, ";;; OMG", COL_WHITE)
+
+    # Running window tabs
+    alloc tx := 84
+    alloc i := 0
+    loop i < WIN_COUNT {
+        alloc w := wins[i]
+        if w.open {
+            alloc is_act := (focused_win == i and not w.min)
+            alloc bg := 0x1A1F33
+            if is_act { bg := 0x302B66 }
+            fill_rect(tx, DESK_H + 4, 72, 20, bg)
+            if is_act {
+                fill_rect(tx, DESK_H + 22, 72, 2, w.accent)
+            } else {
+                draw_outline(tx, DESK_H + 4, 72, 20, COL_BORDER_INACT)
+            }
+            fill_rect(tx + 4, DESK_H + 11, 5, 5, w.accent)
+            alloc lbl := w.title
+            if length(lbl) > 7 { lbl := lbl[0:7] }
+            alloc tcol := COL_MUTED
+            if is_act { tcol := COL_WHITE }
+            draw_text(tx + 12, DESK_H + 8, lbl, tcol)
+            tx += 76
+            if tx > FB_W - 220 { break }
+        }
+        i += 1
+    }
+
+    # Right system tray: Audio badge + FPS + Clock
+    alloc snd_bg := 0x143329
+    alloc snd_col := COL_GREEN
+    alloc snd_txt := "SND"
+    if not audio_enabled {
+        snd_bg := 0x252836
+        snd_col := COL_MUTED
+        snd_txt := "OFF"
+    }
+    fill_rect(FB_W - 144, DESK_H + 4, 42, 20, snd_bg)
+    draw_outline(FB_W - 144, DESK_H + 4, 42, 20, COL_BORDER_INACT)
+    draw_text(FB_W - 135, DESK_H + 8, snd_txt, snd_col)
+
+    draw_text(FB_W - 96, DESK_H + 8, "" + fps_cur + "FPS", COL_CYAN)
+
+    alloc secs := os_time_ms // 1000
+    alloc clk := pad2((secs // 60) % 60) + ":" + pad2(secs % 60)
+    draw_text(FB_W - 44, DESK_H + 8, clk, COL_TEXT)
+    return none
+}
+
+proc render_start_menu() {
+    if not start_open { return none }
+    alloc sx := 4
+    alloc sy := DESK_H - 256
+    alloc sw := 188
+    alloc sh := 254
+    fill_rect(sx + 3, sy + 3, sw, sh, COL_SHADOW)
+    fill_rect(sx, sy, sw, sh, 0x141826)
+    draw_outline(sx, sy, sw, sh, COL_BORDER_ACT)
+
+    fill_rect(sx + 1, sy + 1, sw - 2, 20, COL_TITLE_ACT)
+    draw_text(sx + 10, sy + 5, "OMG-OS 2.0 WEB", COL_WHITE)
+
+    alloc i := 0
+    loop i < WIN_COUNT {
+        alloc ry := sy + 24 + i * 19
+        if point_in(mx, my, sx + 4, ry, sw - 8, 18) {
+            fill_rect(sx + 4, ry, sw - 8, 18, 0x2A2F4F)
+        }
+        fill_rect(sx + 10, ry + 5, 8, 8, icon_colors[i])
+        draw_text(sx + 24, ry + 3, icon_labels[i], COL_TEXT)
+        i += 1
+    }
+
+    fill_rect(sx + 8, sy + 198, sw - 16, 1, COL_BORDER_INACT)
+    alloc t_tags := ["Neb", "Syn", "Mat", "Nrd"]
+    alloc t_cols := [COL_VIOLET, COL_PINK, COL_GREEN, COL_BLUE]
+    alloc ti := 0
+    loop ti < 4 {
+        alloc tx := sx + 8 + ti * 44
+        alloc bg := 0x1E2336
+        if wp_theme == ti { bg := 0x3C3280 }
+        fill_rect(tx, sy + 204, 40, 18, bg)
+        draw_outline(tx, sy + 204, 40, 18, t_cols[ti])
+        draw_text(tx + 8, sy + 207, t_tags[ti], COL_WHITE)
+        ti += 1
+    }
+
+    fill_rect(sx + 8, sy + 228, sw - 16, 19, 0x3B1A26)
+    draw_outline(sx + 8, sy + 228, sw - 16, 19, COL_RED)
+    draw_text(sx + 40, sy + 232, "Reboot OMG-OS", COL_WHITE)
+    return none
+}
+
+# ============================================================================
+# Rendering: Individual App Contents
+# ============================================================================
+
+proc draw_button(x, y, w, h, label, bg, fg, border) {
+    fill_rect(x, y, w, h, bg)
+    draw_outline(x, y, w, h, border)
+    alloc tx := x + (w - length(label) * 8) // 2
+    alloc ty := y + (h - 12) // 2 + 1
+    draw_text(tx, ty, label, fg)
+    return none
+}
+
+proc render_terminal(x, y, w, h) {
+    fill_rect(x, y, w, h, 0x0A0D16)
+    alloc vis := (h - 24) // 13
+    alloc total := length(term_lines)
+    alloc start := imax(0, total - vis - term_scroll)
+    alloc row := 0
+    loop row < vis and start + row < total {
+        draw_text(x + 6, y + 4 + row * 13, term_lines[start + row], term_cols[start + row])
+        row += 1
+    }
+    # Prompt bar
+    alloc py := y + h - 20
+    fill_rect(x, py - 2, w, 22, 0x121726)
+    fill_rect(x, py - 2, w, 1, COL_BORDER_INACT)
+    draw_text(x + 6, py + 3, "omg>", COL_CYAN)
+    draw_text(x + 44, py + 3, term_input, COL_WHITE)
+    if focused_win == WIN_TERM and ((os_time_ms // 450) % 2) == 0 {
+        fill_rect(x + 44 + length(term_input) * 8, py + 3, 7, 11, COL_VIOLET)
+    }
+    return none
+}
+
+proc build_syntax_spans(line) {
+    alloc spans := []
+    alloc n := length(line)
+    if n == 0 { return spans }
+    alloc trim := str_trim(line)
+    if length(trim) > 0 and (trim[0:1] == "#" or (length(trim) >= 3 and trim[0:3] == ";;;")) {
+        append(spans, [0, line, COL_DIM])
+        return spans
+    }
+    alloc bs := string_bytes(line)
+    alloc i := 0
+    loop i < n {
+        alloc c := bs[i]
+        if c == 35 {
+            append(spans, [i * 8, line[i:], COL_DIM])
+            return spans
+        }
+        if c == 34 {
+            alloc st := i
+            i += 1
+            loop i < n and bs[i] != 34 {
+                if bs[i] == 92 { i += 1 }
+                i += 1
+            }
+            if i < n { i += 1 }
+            append(spans, [st * 8, line[st:i], COL_GREEN])
+            continue
+        }
+        if is_digit(c) {
+            alloc st := i
+            loop i < n and (is_digit(bs[i]) or bs[i] == 46) { i += 1 }
+            append(spans, [st * 8, line[st:i], COL_AMBER])
+            continue
+        }
+        if is_alpha(c) {
+            alloc st := i
+            loop i < n and (is_alpha(bs[i]) or is_digit(bs[i])) { i += 1 }
+            alloc word := line[st:i]
+            alloc col := COL_TEXT
+            if word == "alloc" or word == "proc" or word == "loop" or word == "if" or word == "elif" or word == "else" or word == "emit" or word == "return" or word == "for" or word == "in" or word == "and" or word == "or" or word == "not" or word == "break" or word == "continue" {
+                col := COL_VIOLET
+            } elif word == "true" or word == "false" or word == "none" {
+                col := COL_AMBER
+            } elif word == "abs" or word == "length" or word == "sqrt" or word == "pow" or word == "int" or word == "chr" {
+                col := COL_CYAN
+            }
+            append(spans, [st * 8, word, col])
+            continue
+        }
+        alloc st := i
+        loop i < n and bs[i] != 35 and bs[i] != 34 and not is_alpha(bs[i]) and not is_digit(bs[i]) {
+            i += 1
+        }
+        append(spans, [st * 8, line[st:i], COL_MUTED])
+    }
+    return spans
+}
+
+proc draw_syntax_line(x, y, line) {
+    if length(line) == 0 { return none }
+    alloc spans := []
+    if has_key(edit_hl_cache, line) {
+        spans := edit_hl_cache[line]
+    } else {
+        if length(dict_keys(edit_hl_cache)) > 160 { edit_hl_cache := {} }
+        spans := build_syntax_spans(line)
+        edit_hl_cache[line] := spans
+    }
+    alloc si := 0
+    loop si < length(spans) {
+        alloc sp := spans[si]
+        draw_text(x + sp[0], y, sp[1], sp[2])
+        si += 1
+    }
+    return none
+}
+
+proc render_editor(x, y, w, h) {
+    # Toolbar
+    fill_rect(x, y, w, 22, COL_BG_BAR)
+    fill_rect(x, y + 21, w, 1, COL_BORDER_INACT)
+    alloc tag := edit_fname
+    if edit_dirty { tag := tag + "*" }
+    draw_text(x + 8, y + 5, tag, COL_WHITE)
+    draw_button(x + 168, y + 3, 44, 16, "New", 0x262C42, COL_TEXT, COL_BORDER_INACT)
+    draw_button(x + 218, y + 3, 48, 16, "Save", 0x20384A, COL_CYAN, COL_CYAN)
+    draw_button(x + 272, y + 3, 46, 16, "Run", 0x1D3D30, COL_GREEN, COL_GREEN)
+
+    # Code area + gutter
+    fill_rect(x, y + 22, 30, h - 38, 0x121520)
+    fill_rect(x + 30, y + 22, w - 30, h - 38, 0x0B0E17)
+    fill_rect(x + 30, y + 22, 1, h - 38, COL_BORDER_INACT)
+
+    alloc vis := (h - 42) // 13
+    alloc r := 0
+    loop r < vis and edit_scroll + r < length(edit_lines) {
+        alloc idx := edit_scroll + r
+        alloc ry := y + 25 + r * 13
+        if idx == edit_row {
+            fill_rect(x + 31, ry - 1, w - 31, 13, 0x171C2E)
+        }
+        draw_text(x + 3, ry, pad3(idx + 1), COL_DIM)
+        draw_syntax_line(x + 35, ry, edit_lines[idx])
+        if idx == edit_row and focused_win == WIN_EDIT and ((os_time_ms // 450) % 2) == 0 {
+            fill_rect(x + 35 + edit_col * 8, ry, 2, 11, COL_CYAN)
+        }
+        r += 1
+    }
+
+    # Status bar
+    fill_rect(x, y + h - 16, w, 16, COL_BG_BAR)
+    draw_text(x + 8, y + h - 14, edit_status, COL_MUTED)
+    draw_text(x + w - 92, y + h - 14, "Ln " + (edit_row + 1) + " Col " + (edit_col + 1), COL_DIM)
+    return none
+}
+
+proc render_files(x, y, w, h) {
+    alloc ks := dict_keys(fs_files)
+    fill_rect(x, y, w, 22, COL_BG_BAR)
+    fill_rect(x, y + 21, w, 1, COL_BORDER_INACT)
+    draw_text(x + 8, y + 5, "OMGFS (" + length(ks) + " files)", COL_BLUE)
+    draw_button(x + 152, y + 3, 48, 16, "Edit", 0x2B244F, COL_VIOLET, COL_VIOLET)
+    draw_button(x + 206, y + 3, 44, 16, "Run", 0x1D3D30, COL_GREEN, COL_GREEN)
+    draw_button(x + 256, y + 3, 44, 16, "Del", 0x3D1D28, COL_RED, COL_RED)
+
+    fill_rect(x, y + 22, w, 122, COL_BG_SUB)
+    alloc i := 0
+    loop i < length(ks) and i < 7 {
+        alloc fn := ks[i]
+        alloc ry := y + 26 + i * 16
+        if i == files_sel {
+            fill_rect(x + 4, ry - 1, w - 8, 15, 0x292D52)
+        }
+        alloc badge := "TXT"
+        alloc bcol := COL_CYAN
+        if str_find(fn, ".omg") >= 0 {
+            badge := "OMG"
+            bcol := COL_VIOLET
+        }
+        draw_text(x + 10, ry + 1, "[" + badge + "]", bcol)
+        draw_text(x + 56, ry + 1, fn, COL_TEXT)
+        draw_text(x + w - 64, ry + 1, "" + length(fs_files[fn]) + " B", COL_MUTED)
+        i += 1
+    }
+
+    # Preview pane
+    fill_rect(x, y + 144, w, 1, COL_BORDER_INACT)
+    fill_rect(x, y + 145, w, h - 161, 0x090C14)
+    if files_sel >= 0 and files_sel < length(ks) {
+        alloc fn := ks[files_sel]
+        alloc plines := str_split_lines(fs_files[fn])
+        alloc pi := 0
+        loop pi < length(plines) and pi < 5 {
+            draw_text(x + 8, y + 149 + pi * 12, plines[pi], COL_MUTED)
+            pi += 1
+        }
+    }
+    fill_rect(x, y + h - 16, w, 16, COL_BG_BAR)
+    draw_text(x + 8, y + h - 14, files_status, COL_DIM)
+    return none
+}
+
+proc render_synth(x, y, w, h) {
+    fill_rect(x, y, w, h, COL_BG_SUB)
+    # Control bar
+    fill_rect(x, y, w, 25, COL_BG_BAR)
+    alloc wnames := ["SIN", "SQR", "TRI", "SAW"]
+    alloc wi := 0
+    loop wi < 4 {
+        alloc bg := 0x22273B
+        alloc fg := COL_MUTED
+        alloc br := COL_BORDER_INACT
+        if synth_wave == wi {
+            bg := 0x45359E
+            fg := COL_WHITE
+            br := COL_VIOLET
+        }
+        draw_button(x + 6 + wi * 42, y + 4, 38, 17, wnames[wi], bg, fg, br)
+        wi += 1
+    }
+    draw_button(x + 182, y + 4, 20, 17, "<", 0x22273B, COL_TEXT, COL_BORDER_INACT)
+    draw_text(x + 206, y + 7, get_song_name(synth_song), COL_CYAN)
+    draw_button(x + 286, y + 4, 20, 17, ">", 0x22273B, COL_TEXT, COL_BORDER_INACT)
+    if synth_playing {
+        draw_button(x + 310, y + 4, 48, 17, "Stop", 0x4A1D2E, COL_PINK, COL_PINK)
+    } else {
+        draw_button(x + 310, y + 4, 48, 17, "Play", 0x1C3F33, COL_GREEN, COL_GREEN)
+    }
+
+    # Live oscilloscope viewport
+    alloc ox := x + 10
+    alloc oy := y + 32
+    alloc ow := w - 20
+    alloc oh := 62
+    fill_rect(ox, oy, ow, oh, 0x070A12)
+    draw_outline(ox, oy, ow, oh, COL_BORDER_INACT)
+    fill_rect(ox + 1, oy + oh // 2, ow - 2, 1, 0x192338)
+    alloc mid_y := oy + oh // 2
+    alloc oi := 0
+    loop oi < 83 {
+        alloc px0 := ox + 6 + oi * 4
+        alloc py0 := iclamp(mid_y - synth_osc[oi], oy + 3, oy + oh - 4)
+        alloc px1 := ox + 6 + (oi + 1) * 4
+        alloc py1 := iclamp(mid_y - synth_osc[oi + 1], oy + 3, oy + oh - 4)
+        draw_line(px0, py0, px1, py1, COL_CYAN)
+        oi += 1
+    }
+
+    # Interactive 1-octave piano keyboard
+    alloc ky := y + 104
+    alloc w_map := [0, 2, 4, 5, 7, 9, 11, 12]
+    alloc wk := 0
+    loop wk < 8 {
+        alloc ni := w_map[wk]
+        alloc kx := x + 6 + wk * 44
+        alloc kbg := 0xE6ECF8
+        alloc kfg := 0x1E2333
+        if synth_lit_key == ni {
+            kbg := COL_VIOLET
+            kfg := COL_WHITE
+        }
+        fill_rect(kx, ky, 42, 110, kbg)
+        draw_outline(kx, ky, 42, 110, 0x2B3246)
+        draw_text(kx + 13, ky + 78, piano_names[ni], kfg)
+        draw_text(kx + 17, ky + 94, str_lower(piano_keys[ni]), COL_INDIGO)
+        wk += 1
+    }
+    alloc b_slots := [[1, 34], [3, 78], [6, 166], [8, 210], [10, 254]]
+    alloc bi := 0
+    loop bi < length(b_slots) {
+        alloc bni := b_slots[bi][0]
+        alloc bx := x + b_slots[bi][1]
+        alloc bbg := 0x161A28
+        if synth_lit_key == bni { bbg := COL_PINK }
+        fill_rect(bx, ky, 26, 66, bbg)
+        draw_outline(bx, ky, 26, 66, 0x0B0E17)
+        draw_text(bx + 9, ky + 48, piano_keys[bni], COL_MUTED)
+        bi += 1
+    }
+    return none
+}
+
+proc render_3d(x, y, w, h) {
+    # Toolbar
+    fill_rect(x, y, w, 22, COL_BG_BAR)
+    alloc snames := ["Cub", "Oct", "Pyr", "Dia"]
+    alloc si := 0
+    loop si < 4 {
+        alloc bg := 0x22273B
+        alloc br := COL_BORDER_INACT
+        if d3_shape == si {
+            bg := 0x3D328A
+            br := COL_VIOLET
+        }
+        draw_button(x + 4 + si * 36, y + 3, 34, 16, snames[si], bg, COL_TEXT, br)
+        si += 1
+    }
+    alloc sp_col := COL_MUTED
+    if d3_auto { sp_col := COL_CYAN }
+    draw_button(x + 149, y + 3, 25, 16, "Sp", 0x1E2333, sp_col, sp_col)
+    alloc st_col := COL_MUTED
+    if d3_stars { st_col := COL_AMBER }
+    draw_button(x + 176, y + 3, 25, 16, "St", 0x1E2333, st_col, st_col)
+
+    # Viewport
+    alloc vx := x
+    alloc vy := y + 22
+    alloc vw := w
+    alloc vh := h - 22
+    fill_rect(vx, vy, vw, vh, 0x080B14)
+
+    alloc cx := vx + vw // 2
+    alloc cy := vy + vh // 2
+
+    # 3D Starfield backdrop
+    if d3_stars {
+        alloc sti := 0
+        loop sti < length(d3_star_x) {
+            alloc sz := d3_star_z[sti]
+            alloc sx := cx + (d3_star_x[sti] * 90) // sz
+            alloc sy := cy + (d3_star_y[sti] * 90) // sz
+            if sx >= vx + 2 and sx < vx + vw - 2 and sy >= vy + 2 and sy < vy + vh - 2 {
+                alloc scol := 0x475569
+                if sz < 60 { scol := 0xCBD5E1 }
+                put_px(sx, sy, scol)
+            }
+            sti += 1
+        }
+    }
+
+    alloc verts := d3_verts_all[d3_shape]
+    alloc edges := d3_edges_all[d3_shape]
+
+    alloc sx0 := sin_tbl[d3_ax & 255]
+    alloc cx0 := cos_tbl[d3_ax & 255]
+    alloc sy0 := sin_tbl[d3_ay & 255]
+    alloc cy0 := cos_tbl[d3_ay & 255]
+    alloc sz0 := sin_tbl[d3_az & 255]
+    alloc cz0 := cos_tbl[d3_az & 255]
+
+    alloc px_l := []
+    alloc py_l := []
+    alloc pz_l := []
+    alloc vi := 0
+    loop vi < length(verts) {
+        alloc v := verts[vi]
+        alloc vx0 := v[0]
+        alloc vy0 := v[1]
+        alloc vz0 := v[2]
+        # Rotate Y
+        alloc rx := (vx0 * cy0 + vz0 * sy0) // 1024
+        alloc rz := (-vx0 * sy0 + vz0 * cy0) // 1024
+        # Rotate X
+        alloc ry := (vy0 * cx0 - rz * sx0) // 1024
+        alloc rz2 := (vy0 * sx0 + rz * cx0) // 1024
+        # Rotate Z
+        alloc rx2 := (rx * cz0 - ry * sz0) // 1024
+        alloc ry2 := (rx * sz0 + ry * cz0) // 1024
+
+        alloc dist := 240 + rz2
+        if dist < 60 { dist := 60 }
+        append(px_l, cx + (rx2 * 220) // dist)
+        append(py_l, cy + (ry2 * 220) // dist)
+        append(pz_l, rz2)
+        vi += 1
+    }
+
+    # Draw depth-shaded edges
+    alloc ei := 0
+    loop ei < length(edges) {
+        alloc a := edges[ei][0]
+        alloc b := edges[ei][1]
+        alloc avg_z := (pz_l[a] + pz_l[b]) // 2
+        alloc ecol := COL_INDIGO
+        if avg_z < -15 { ecol := COL_CYAN }
+        elif avg_z < 20 { ecol := COL_VIOLET }
+        draw_line(px_l[a], py_l[a], px_l[b], py_l[b], ecol)
+        ei += 1
+    }
+    # Glowing vertices
+    vi := 0
+    loop vi < length(px_l) {
+        alloc vcol := COL_VIOLET
+        if pz_l[vi] < 0 { vcol := COL_WHITE }
+        fill_rect(px_l[vi] - 1, py_l[vi] - 1, 3, 3, vcol)
+        vi += 1
+    }
+    draw_text(vx + 8, vy + vh - 14, "Drag to rotate", COL_DIM)
+    return none
+}
+
+proc render_paint(x, y, w, h) {
+    fill_rect(x, y, w, h, COL_BG_WIN)
+    # Toolbar
+    fill_rect(x, y, w, 22, COL_BG_BAR)
+    alloc b1 := 0x22273B
+    alloc b3 := 0x22273B
+    alloc b6 := 0x22273B
+    if paint_brush == 1 { b1 := 0x45359E }
+    elif paint_brush == 3 { b3 := 0x45359E }
+    else { b6 := 0x45359E }
+    draw_button(x + 6, y + 3, 24, 16, "S", b1, COL_WHITE, COL_BORDER_INACT)
+    draw_button(x + 34, y + 3, 24, 16, "M", b3, COL_WHITE, COL_BORDER_INACT)
+    draw_button(x + 62, y + 3, 24, 16, "L", b6, COL_WHITE, COL_BORDER_INACT)
+    draw_text(x + 98, y + 6, "Brush:" + paint_brush + "px", COL_MUTED)
+    draw_button(x + 232, y + 3, 50, 16, "Clear", 0x331B26, COL_RED, COL_RED)
+    draw_button(x + 286, y + 3, 50, 16, "Fill", 0x21304A, COL_CYAN, COL_CYAN)
+
+    # 12 Palette Swatches on left
+    alloc pi := 0
+    loop pi < length(paint_palette) {
+        alloc sx := x + 6 + (pi % 2) * 22
+        alloc sy := y + 26 + (pi // 2) * 26
+        fill_rect(sx, sy, 18, 22, paint_palette[pi])
+        if pi == paint_col_idx {
+            draw_outline(sx - 1, sy - 1, 20, 24, COL_WHITE)
+        } else {
+            draw_outline(sx, sy, 18, 22, COL_BORDER_INACT)
+        }
+        pi += 1
+    }
+
+    # Fast scanline blit of 280x192 RGB24 paint canvas
+    alloc cx := x + 56
+    alloc cy := y + 26
+    draw_outline(cx - 1, cy - 1, PAINT_W + 2, PAINT_H + 2, COL_BORDER_INACT)
+    alloc src_x0 := imax(0, clip_x0 - cx)
+    alloc src_x1 := imin(PAINT_W, clip_x1 - cx)
+    alloc src_y0 := imax(0, clip_y0 - cy)
+    alloc src_y1 := imin(PAINT_H, clip_y1 - cy)
+    if src_x0 < src_x1 and src_y0 < src_y1 {
+        alloc span_b := (src_x1 - src_x0) * 3
+        alloc sy := src_y0
+        loop sy < src_y1 {
+            alloc src_off := (sy * PAINT_W + src_x0) * 3
+            alloc dst_off := ((cy + sy) * FB_W + (cx + src_x0)) * 3
+            bytes_copy(paint_rgb, src_off, fb, dst_off, span_b)
+            sy += 1
+        }
+    }
+    return none
+}
+
+proc render_snake(x, y, w, h) {
+    fill_rect(x, y, w, h, COL_BG_SUB)
+    # Top HUD
+    fill_rect(x, y, w, 22, COL_BG_BAR)
+    draw_text(x + 8, y + 6, "Score:" + snake_score, COL_GREEN)
+    draw_text(x + 90, y + 6, "Best:" + snake_best, COL_AMBER)
+    alloc p_lbl := "Pause"
+    if snake_paused { p_lbl := "Play" }
+    draw_button(x + 174, y + 3, 58, 16, p_lbl, 0x262C42, COL_TEXT, COL_BORDER_INACT)
+    draw_button(x + 238, y + 3, 56, 16, "Reset", 0x20384A, COL_CYAN, COL_CYAN)
+
+    # Playfield (24x16 cells of 12px = 288x192)
+    alloc gx := x + 8
+    alloc gy := y + 28
+    fill_rect(gx, gy, SNAKE_W * 12, SNAKE_H * 12, 0x090D16)
+    draw_outline(gx - 1, gy - 1, SNAKE_W * 12 + 2, SNAKE_H * 12 + 2, COL_BORDER_INACT)
+
+    # Apple
+    fill_rect(gx + snake_fx * 12 + 2, gy + snake_fy * 12 + 2, 8, 8, COL_PINK)
+    fill_rect(gx + snake_fx * 12 + 4, gy + snake_fy * 12 + 1, 3, 2, COL_GREEN)
+
+    # Snake body
+    alloc slen := length(snake_xs)
+    alloc i := slen - 1
+    loop i >= 0 {
+        alloc sx := gx + snake_xs[i] * 12
+        alloc sy := gy + snake_ys[i] * 12
+        alloc col := COL_GREEN
+        if i == 0 {
+            col := COL_CYAN
+        } elif slen > 1 {
+            col := rgb_lerp(COL_GREEN, COL_INDIGO, i, slen)
+        }
+        fill_rect(sx + 1, sy + 1, 10, 10, col)
+        if i == 0 {
+            fill_rect(sx + 3, sy + 3, 2, 2, COL_BG_SUB)
+            fill_rect(sx + 7, sy + 3, 2, 2, COL_BG_SUB)
+        }
+        i -= 1
+    }
+
+    if snake_over {
+        fill_rect(gx + 46, gy + 66, 196, 62, 0x161926)
+        draw_outline(gx + 46, gy + 66, 196, 62, COL_RED)
+        draw_text(gx + 106, gy + 78, "GAME OVER", COL_RED)
+        draw_text(gx + 60, gy + 100, "Space or Click to Retry", COL_TEXT)
+    } elif snake_paused {
+        fill_rect(gx + 76, gy + 74, 136, 42, 0x161926)
+        draw_outline(gx + 76, gy + 74, 136, 42, COL_AMBER)
+        draw_text(gx + 116, gy + 89, "PAUSED", COL_AMBER)
+    }
+    return none
+}
+
+proc render_calc(x, y, w, h) {
+    fill_rect(x, y, w, h, COL_BG_SUB)
+    # Display screen
+    fill_rect(x + 8, y + 6, w - 16, 46, 0x090C14)
+    draw_outline(x + 8, y + 6, w - 16, 46, COL_BORDER_INACT)
+    draw_text(x + 14, y + 12, calc_expr, COL_MUTED)
+    alloc dx := x + w - 16 - length(calc_disp) * 8
+    draw_text(imax(x + 12, dx), y + 30, calc_disp, COL_WHITE)
+
+    alloc labels := [
+        "C", "+/-", "%", "/",
+        "7", "8", "9", "*",
+        "4", "5", "6", "-",
+        "1", "2", "3", "+",
+        "0", "", ".", "="
+    ]
+    alloc r := 0
+    loop r < 5 {
+        alloc c := 0
+        loop c < 4 {
+            alloc lbl := labels[r * 4 + c]
+            if lbl != "" {
+                alloc bx := x + 8 + c * 49
+                alloc by := y + 58 + r * 32
+                alloc bw := 45
+                if lbl == "0" { bw := 94 }
+                alloc bg := 0x1E2336
+                alloc fg := COL_TEXT
+                alloc br := COL_BORDER_INACT
+                if lbl == "C" {
+                    bg := 0x3D1E2B
+                    fg := COL_RED
+                    br := COL_RED
+                } elif lbl == "=" {
+                    bg := COL_INDIGO
+                    fg := COL_WHITE
+                    br := COL_VIOLET
+                } elif lbl == "/" or lbl == "*" or lbl == "-" or lbl == "+" {
+                    bg := 0x2B2554
+                    fg := COL_VIOLET
+                    br := COL_INDIGO
+                }
+                draw_button(bx, by, bw, 28, lbl, bg, fg, br)
+            }
+            c += 1
+        }
+        r += 1
+    }
+    return none
+}
+
+proc render_sysmon(x, y, w, h) {
+    fill_rect(x, y, w, h, COL_BG_SUB)
+    draw_text(x + 8, y + 5, "FPS: " + fps_cur + " (" + last_dt + "ms)", COL_CYAN)
+    draw_text(x + 122, y + 5, "OMG-JS", COL_VIOLET)
+
+    # Scrolling FPS sparkline chart
+    alloc gx := x + 8
+    alloc gy := y + 20
+    alloc gw := w - 16
+    alloc gh := 40
+    fill_rect(gx, gy, gw, gh, 0x070A12)
+    draw_outline(gx, gy, gw, gh, COL_BORDER_INACT)
+    alloc n := length(sysmon_hist)
+    alloc i := 0
+    loop i < n {
+        alloc f := iclamp(sysmon_hist[i], 0, 65)
+        alloc bh := (f * (gh - 4)) // 65
+        alloc col := COL_GREEN
+        if f < 30 { col := COL_RED }
+        elif f < 50 { col := COL_AMBER }
+        if bh > 0 {
+            fill_rect(gx + 4 + i * 4, gy + gh - 2 - bh, 3, bh, col)
+        }
+        i += 1
+    }
+
+    alloc ks := dict_keys(fs_files)
+    alloc fs_bytes := 0
+    alloc ki := 0
+    loop ki < length(ks) {
+        fs_bytes += length(fs_files[ks[ki]])
+        ki += 1
+    }
+    alloc open_n := 0
+    alloc wi := 0
+    loop wi < WIN_COUNT {
+        if wins[wi].open { open_n += 1 }
+        wi += 1
+    }
+    draw_text(x + 8, y + 66, "Win:" + open_n + " FS:" + length(ks) + " (" + fs_bytes + "B)", COL_TEXT)
+    draw_text(x + 8, y + 88, wp_names[wp_theme][0:12], COL_MUTED)
+    draw_button(x + 114, y + 86, 84, 17, "Next Theme", 0x2B244F, COL_VIOLET, COL_VIOLET)
+    return none
+}
+
+proc render_window(id) {
+    alloc w := wins[id]
+    if not w.open or w.min { return none }
+    alloc is_act := (focused_win == id)
+
+    # Drop shadow
+    reset_clip()
+    fill_rect(w.x + 3, w.y + 3, w.w, w.h, COL_SHADOW)
+
+    # Frame + body
+    fill_rect(w.x, w.y, w.w, w.h, COL_BG_WIN)
+    alloc tb_col := COL_TITLE_INACT
+    alloc br_col := COL_BORDER_INACT
+    if is_act {
+        tb_col := COL_TITLE_ACT
+        br_col := COL_BORDER_ACT
+    }
+    fill_rect(w.x + 1, w.y + 1, w.w - 2, TITLEBAR_H - 1, tb_col)
+    if is_act {
+        fill_rect(w.x + 1, w.y + 1, w.w - 2, 2, COL_TITLE_HI)
+    }
+    draw_outline(w.x, w.y, w.w, w.h, br_col)
+
+    # Titlebar accent dot + label
+    fill_rect(w.x + 8, w.y + 8, 6, 6, w.accent)
+    alloc title_fg := COL_MUTED
+    if is_act { title_fg := COL_WHITE }
+    draw_text(w.x + 20, w.y + 6, w.title, title_fg)
+
+    # Minimize & Close traffic buttons
+    fill_rect(w.x + w.w - 38, w.y + 4, 15, 14, 0x4A3A16)
+    draw_outline(w.x + w.w - 38, w.y + 4, 15, 14, COL_AMBER)
+    fill_rect(w.x + w.w - 34, w.y + 13, 7, 2, COL_AMBER)
+
+    fill_rect(w.x + w.w - 20, w.y + 4, 15, 14, 0x4A1822)
+    draw_outline(w.x + w.w - 20, w.y + 4, 15, 14, COL_RED)
+    draw_text(w.x + w.w - 16, w.y + 5, "x", COL_RED)
+
+    # Scissor-clipped client area
+    alloc cx := w.x + 1
+    alloc cy := w.y + TITLEBAR_H
+    alloc cw := w.w - 2
+    alloc ch := w.h - TITLEBAR_H - 1
+    set_clip(cx, cy, imin(cx + cw, FB_W), imin(cy + ch, DESK_H))
+
+    if id == WIN_TERM { render_terminal(cx, cy, cw, ch) }
+    elif id == WIN_EDIT { render_editor(cx, cy, cw, ch) }
+    elif id == WIN_FILES { render_files(cx, cy, cw, ch) }
+    elif id == WIN_SYNTH { render_synth(cx, cy, cw, ch) }
+    elif id == WIN_3D { render_3d(cx, cy, cw, ch) }
+    elif id == WIN_PAINT { render_paint(cx, cy, cw, ch) }
+    elif id == WIN_SNAKE { render_snake(cx, cy, cw, ch) }
+    elif id == WIN_CALC { render_calc(cx, cy, cw, ch) }
+    elif id == WIN_SYSMON { render_sysmon(cx, cy, cw, ch) }
+
+    reset_clip()
+    return none
+}
+
+# ============================================================================
+# Exported Host Entry Points
+# ============================================================================
+
+proc os_init() {
+    fb := bytes_repeat(0, FB_BYTES)
+    wp_buf := bytes_repeat(0, FB_BYTES)
+    audio_pcm := bytes_repeat(0, AUDIO_BYTES)
+    row_cache := {}
+
+    init_font()
+    init_tables()
+    init_fs()
+    init_windows()
+    init_terminal()
+    edit_load_file("hello.omg")
+    init_paint()
+    snake_reset()
+
+    wp_theme := 0
+    build_wallpaper()
+
+    boot_active := true
+    boot_elapsed := 0
+    os_time_ms := 0
+    os_frames := 0
+    fps_cur := 60
+    fps_frames := 0
+    fps_accum := 0
+    start_open := false
+    drag_win := -1
+    d3_drag := false
+    paint_drawing := false
+
+    try {
+        win_handle := window_open("OMG-OS Web", FB_W, FB_H)
+    } except _e {
+        win_handle := -1
+    }
+    try {
+        aud_handle := audio_open(AUDIO_RATE, 2)
+    } except _e {
+        aud_handle := -1
+    }
+
+    synth_queue_chime()
+    os_initialized := true
+    return 1
+}
+
+proc os_reset() {
+    boot_active := true
+    boot_elapsed := 0
+    start_open := false
+    drag_win := -1
+    synth_playing := false
+    init_windows()
+    init_terminal()
+    synth_queue_chime()
+    return 1
+}
+
+proc os_open_app(slug) {
+    alloc s := str_lower(str_trim(slug))
+    if boot_active { boot_active := false }
+    start_open := false
+    if s == "term" or s == "terminal" { wm_focus(WIN_TERM) return WIN_TERM }
+    if s == "edit" or s == "editor" or s == "omgedit" { wm_focus(WIN_EDIT) return WIN_EDIT }
+    if s == "files" or s == "fs" { wm_focus(WIN_FILES) return WIN_FILES }
+    if s == "synth" or s == "audio" or s == "piano" { wm_focus(WIN_SYNTH) return WIN_SYNTH }
+    if s == "3d" or s == "omg3d" { wm_focus(WIN_3D) return WIN_3D }
+    if s == "paint" or s == "draw" { wm_focus(WIN_PAINT) return WIN_PAINT }
+    if s == "snake" or s == "game" { wm_focus(WIN_SNAKE) return WIN_SNAKE }
+    if s == "calc" or s == "calculator" { wm_focus(WIN_CALC) return WIN_CALC }
+    if s == "sysmon" or s == "monitor" { wm_focus(WIN_SYSMON) return WIN_SYSMON }
+    return -1
+}
+
+proc os_set_audio(on) {
+    audio_enabled := on and true
+    return audio_enabled
+}
+
+proc os_get_audio() {
+    return audio_enabled
+}
+
+proc os_tick(dt_ms) {
+    if not os_initialized { os_init() }
+    alloc dt := iclamp(dt_ms, 1, 100)
+    last_dt := dt
+    os_time_ms += dt
+    os_frames += 1
+
+    # FPS counter + SysMon sparkline history
+    fps_frames += 1
+    fps_accum += dt
+    if fps_accum >= 400 {
+        fps_cur := iclamp((fps_frames * 1000) // fps_accum, 1, 120)
+        fps_frames := 0
+        fps_accum := 0
+    }
+    sysmon_sample_ms += dt
+    if sysmon_sample_ms >= 200 {
+        sysmon_sample_ms := 0
+        list_pop(sysmon_hist, 0)
+        append(sysmon_hist, fps_cur)
+    }
+
+    # Poll native OMG window events
+    if win_handle >= 0 {
+        alloc ev := false
+        try {
+            ev := window_poll(win_handle)
+        } except _e {
+            ev := false
+        }
+        alloc ev_guard := 0
+        loop ev != false and ev_guard < 32 {
+            alloc kind := ev[0]
+            if kind == "down" {
+                handle_mouse_down(ev[1], ev[2], ev[3])
+            } elif kind == "move" {
+                handle_mouse_move(ev[1], ev[2])
+            } elif kind == "up" {
+                handle_mouse_up(ev[1], ev[2])
+            } elif kind == "key" {
+                handle_key_down(ev[1], ev[2])
+            } elif kind == "wheel" {
+                if focused_win == WIN_TERM {
+                    term_scroll := iclamp(term_scroll + ev[3], 0, imax(0, length(term_lines) - 8))
+                } elif focused_win == WIN_EDIT {
+                    edit_scroll := iclamp(edit_scroll - ev[3], 0, imax(0, length(edit_lines) - 10))
+                }
+            }
+            ev_guard += 1
+            try {
+                ev := window_poll(win_handle)
+            } except _e {
+                ev := false
+            }
+        }
+    }
+
+    # Update apps & audio
+    audio_update(dt)
+    if boot_active {
+        boot_elapsed += dt
+        if boot_elapsed >= BOOT_DURATION {
+            boot_active := false
+        }
+    } else {
+        # 3D auto rotation & starfield motion
+        if wins[WIN_3D].open and not wins[WIN_3D].min {
+            if d3_auto {
+                d3_ay := (d3_ay + 2) & 255
+                d3_ax := (d3_ax + 1) & 255
+            }
+            alloc sti := 0
+            loop sti < length(d3_star_z) {
+                d3_star_z[sti] -= 2
+                if d3_star_z[sti] < 14 { d3_star_z[sti] := 130 }
+                sti += 1
+            }
+        }
+        snake_update(dt)
+    }
+
+    # Render complete 640x400 RGB24 frame
+    reset_clip()
+    if boot_active {
+        render_boot()
+    } else {
+        bytes_copy(wp_buf, 0, fb, 0, FB_BYTES)
+        draw_twinkling_stars()
+        render_desktop_icons()
+
+        alloc zi := 0
+        alloc zn := length(z_order)
+        loop zi < zn {
+            alloc wid := z_order[zi]
+            alloc w := wins[wid]
+            alloc occluded := false
+            if w.open and not w.min {
+                alloc zj := zi + 1
+                loop zj < zn {
+                    alloc w2 := wins[z_order[zj]]
+                    if w2.open and not w2.min and w2.x <= w.x and w2.y <= w.y and w2.x + w2.w >= w.x + w.w and w2.y + w2.h >= w.y + w.h {
+                        occluded := true
+                        break
+                    }
+                    zj += 1
+                }
+            }
+            if not occluded {
+                render_window(wid)
+            }
+            zi += 1
+        }
+        render_taskbar()
+        render_start_menu()
+    }
+
+    if win_handle >= 0 {
+        try {
+            window_draw(win_handle, fb, FB_W)
+        } except _e {
+            # Ignore when running headless
+        }
+    }
+    return fps_cur
+}

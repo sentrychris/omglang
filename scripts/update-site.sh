@@ -76,7 +76,7 @@ put() {
 }
 
 echo "Copying:"
-for name in omg-web.js omg-explorer.js omg-rt.js; do
+for name in omg-web.js omg-explorer.js omg-rt.js omg-os.js; do
     put "build/web/$name" "$SITE/assets/$name"
 done
 

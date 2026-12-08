@@ -90,6 +90,7 @@ bundle() {
 
 bundle omg-web      "compiler + VM + driver"
 bundle omg-explorer "compiler + VM + the C and JS back ends + driver"
+bundle omg-os       "OMG-OS Web desktop environment (pure OMG)"
 
 cp src/runtime/omg_rt.js "$OUT/omg-rt.js"
 echo "Copied src/runtime/omg_rt.js to $OUT/omg-rt.js"
