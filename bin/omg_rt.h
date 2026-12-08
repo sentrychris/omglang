@@ -359,20 +359,27 @@ static int omg_frame_top = 0;
  * and they print the outermost OMG_MAX_FRAMES frames. */
 static int omg_frame_dropped = 0;
 
+#define OMG_NOINLINE __attribute__((noinline))
+#define OMG_COLD     __attribute__((cold, noinline))
+#define OMG_NORETURN __attribute__((cold, noinline, noreturn))
+
 static inline void omg_frame_push(const char *name, uint32_t fi, uint32_t ln) {
-    if (omg_frame_top >= OMG_MAX_FRAMES) {
-        omg_frame_dropped++;
+    if (__builtin_expect(omg_frame_top < OMG_MAX_FRAMES, 1)) {
+        OmgFrame *f = &omg_frame_stack[omg_frame_top++];
+        f->name = name;
+        f->call_file_idx = fi;
+        f->call_line = ln;
         return;
     }
-    omg_frame_stack[omg_frame_top].name = name;
-    omg_frame_stack[omg_frame_top].call_file_idx = fi;
-    omg_frame_stack[omg_frame_top].call_line = ln;
-    omg_frame_top++;
+    omg_frame_dropped++;
 }
 
 static inline void omg_frame_pop(void) {
-    if (omg_frame_dropped > 0) { omg_frame_dropped--; return; }
-    if (omg_frame_top > 0) omg_frame_top--;
+    if (__builtin_expect(omg_frame_dropped == 0, 1)) {
+        if (__builtin_expect(omg_frame_top > 0, 1)) omg_frame_top--;
+        return;
+    }
+    omg_frame_dropped--;
 }
 
 /* TCALL replaces the top frame's display name without touching the
@@ -505,7 +512,7 @@ static OmgStr *omg_format_error_n(const char *prefix, const char *msg, size_t lm
  * formatted message to stderr and exit with status 1 (mirroring the OMG
  * VM's main-loop failure path). All recoverable errors in this runtime
  * go through here, so they're catchable from OMG. */
-static void omg_panic_n(const char *prefix, const char *msg, size_t lm) {
+OMG_NORETURN static void omg_panic_n(const char *prefix, const char *msg, size_t lm) {
     OmgStr *full = omg_format_error_n(prefix, msg, lm);
     if (omg_block_top > 0) {
         omg_pending_error = omg_str_from_obj(full);
@@ -531,12 +538,12 @@ static void omg_panic_n(const char *prefix, const char *msg, size_t lm) {
     exit(1);
 }
 
-static void omg_panic(const char *prefix, const char *msg) {
+OMG_NORETURN static void omg_panic(const char *prefix, const char *msg) {
     omg_panic_n(prefix, msg, strlen(msg));
 }
 
 /* Convenience wrapper: format with printf-style args, then panic. */
-static void omg_panicf(const char *prefix, const char *fmt, ...) {
+OMG_NORETURN static void omg_panicf(const char *prefix, const char *fmt, ...) {
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
@@ -601,13 +608,13 @@ static void omg_stack_init(void *base) {
 }
 #endif
 
-static void omg_stack_overflow(void) {
+OMG_NORETURN static void omg_stack_overflow(void) {
     omg_panic("RuntimeError", "maximum recursion depth exceeded");
 }
 
 #define OMG_STACK_CHECK() \
     do { \
-        if ((uintptr_t)__builtin_frame_address(0) < omg_stack_limit) omg_stack_overflow(); \
+        if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < omg_stack_limit, 0)) omg_stack_overflow(); \
     } while (0)
 
 static const char *omg_kind_prefix(int kind) {
@@ -624,11 +631,28 @@ static const char *omg_kind_prefix(int kind) {
 
 /* RAISE handler: stringify the popped value and panic with the
  * caller-supplied error-kind prefix. Doesn't return. */
-static void omg_raise(int kind, Value msg) {
+OMG_NORETURN static void omg_raise(int kind, Value msg) {
     char buf[64];
     size_t mlen = 0;
     const char *m = omg_value_to_bytes(msg, buf, sizeof(buf), &mlen);
     omg_panic_n(omg_kind_prefix(kind), m, mlen);
+}
+
+/* Cold line-annotated panic helpers used by unboxed fast paths so hot code
+ * never writes omg_current_line unless an error actually fires. */
+OMG_NORETURN static void omg_panic_ln(int ln, const char *prefix, const char *msg) {
+    omg_current_line = (uint32_t)ln;
+    omg_panic(prefix, msg);
+}
+
+OMG_NORETURN static void omg_panic_overflow_ln(int ln, const char *op) {
+    omg_current_line = (uint32_t)ln;
+    omg_panicf("ValueError", "integer overflow in %s", op);
+}
+
+OMG_NORETURN static void omg_panic_shift_ln(int ln, int64_t b) {
+    omg_current_line = (uint32_t)ln;
+    omg_panicf("ValueError", "shift count out of range: %lld", (long long)b);
 }
 
 /* === Reference counting ===================================================
@@ -660,11 +684,25 @@ static void omg_raise(int kind, Value msg) {
  *     `dec`s all locals/params/captured before returning.
  */
 
-/* Forward declarations; bodies live after the OmgList/OmgDict/
- * OmgClosure struct layouts so the inc/dec helpers can poke at `rc`. */
-static void omg_dec(Value v);
-static void omg_inc(Value v);
-static void omg_assign(Value *slot, Value v);
+/* Slow refcount paths live after OmgList/OmgDict/OmgBytes/OmgClosure are
+ * defined. Because omg_tag puts INT=0, STR=1, BOOL=2, NONE=3 first, every
+ * non-heap primitive skips the call with one predicted branch. */
+OMG_NOINLINE static void omg_inc_slow(Value v);
+OMG_NOINLINE static void omg_dec_slow(Value v);
+
+static inline void omg_inc(Value v) {
+    if (__builtin_expect(v.tag > OMG_NONE, 0)) omg_inc_slow(v);
+}
+
+static inline void omg_dec(Value v) {
+    if (__builtin_expect(v.tag > OMG_NONE, 0)) omg_dec_slow(v);
+}
+
+static inline void omg_assign(Value *slot, Value v) {
+    Value old = *slot;
+    *slot = v;
+    omg_dec(old);
+}
 
 /* Truthiness rules mirror OMG: 0, 0.0, "", false, None, [], {} are
  * falsy. NaN is truthy (matches Python). Closures, non-empty
@@ -825,6 +863,9 @@ static inline int64_t omg_as_int(Value v) {
             omg_panic("TypeError", "cannot convert function to int");
         case OMG_NONE:
             omg_panic("TypeError", "cannot convert none to int");
+        case OMG_UNSET:
+        default:
+            omg_panic("TypeError", "cannot convert value to int");
     }
     return 0; /* unreachable */
 }
@@ -863,8 +904,90 @@ static inline double omg_as_double(Value v) {
             omg_panic("TypeError", "cannot convert function to float");
         case OMG_NONE:
             omg_panic("TypeError", "cannot convert none to float");
+        case OMG_UNSET:
+        default:
+            omg_panic("TypeError", "cannot convert value to float");
     }
     return 0.0; /* unreachable */
+}
+
+/* === Unboxed int64_t arithmetic & shift helpers ===========================
+ * Used by native-c.omg when operands are statically proven to be integers.
+ * All overflow, division-by-zero, and shift-range errors keep 100% exact OMG
+ * error kinds and line numbers without touching omg_current_line on the hot
+ * path. */
+static inline int64_t omg_add_i64(int64_t a, int64_t b, int ln) {
+    int64_t r;
+    if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) {
+        omg_panic_overflow_ln(ln, "addition");
+    }
+    return r;
+}
+
+static inline int64_t omg_sub_i64(int64_t a, int64_t b, int ln) {
+    int64_t r;
+    if (__builtin_expect(__builtin_sub_overflow(a, b, &r), 0)) {
+        omg_panic_overflow_ln(ln, "subtraction");
+    }
+    return r;
+}
+
+static inline int64_t omg_mul_i64(int64_t a, int64_t b, int ln) {
+    int64_t r;
+    if (__builtin_expect(__builtin_mul_overflow(a, b, &r), 0)) {
+        omg_panic_overflow_ln(ln, "multiplication");
+    }
+    return r;
+}
+
+static inline int64_t omg_neg_i64(int64_t a, int ln) {
+    if (__builtin_expect(a == INT64_MIN, 0)) {
+        omg_panic_overflow_ln(ln, "negation");
+    }
+    return -a;
+}
+
+static inline int64_t omg_abs_i64(int64_t a, int ln) {
+    if (__builtin_expect(a == INT64_MIN, 0)) {
+        omg_panic_overflow_ln(ln, "abs()");
+    }
+    return a < 0 ? -a : a;
+}
+
+OMG_NOINLINE static int64_t omg_fdiv_i64_slow(int64_t a, int64_t b, int ln) {
+    if (b == 0) omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
+    if (a == INT64_MIN && b == -1) omg_panic_overflow_ln(ln, "division");
+    int64_t q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) q -= 1;
+    return q;
+}
+
+static inline int64_t omg_fdiv_i64(int64_t a, int64_t b, int ln) {
+    if (__builtin_expect(a >= 0 && b > 0, 1)) return a / b;
+    return omg_fdiv_i64_slow(a, b, ln);
+}
+
+OMG_NOINLINE static int64_t omg_mod_i64_slow(int64_t a, int64_t b, int ln) {
+    if (b == 0) omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
+    if (a == INT64_MIN && b == -1) return 0;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+
+static inline int64_t omg_mod_i64(int64_t a, int64_t b, int ln) {
+    if (__builtin_expect(a >= 0 && b > 0, 1)) return a % b;
+    return omg_mod_i64_slow(a, b, ln);
+}
+
+static inline int64_t omg_shl_i64(int64_t a, int64_t b, int ln) {
+    if (__builtin_expect((uint64_t)b >= 64u, 0)) omg_panic_shift_ln(ln, b);
+    return (int64_t)((uint64_t)a << (unsigned)b);
+}
+
+static inline int64_t omg_shr_i64(int64_t a, int64_t b, int ln) {
+    if (__builtin_expect((uint64_t)b >= 64u, 0)) omg_panic_shift_ln(ln, b);
+    return a >> (unsigned)b;
 }
 
 /* Arithmetic ops route through omg_as_int / omg_as_double so numeric
@@ -872,7 +995,7 @@ static inline double omg_as_double(Value v) {
  * in the Rust runtime. Without this, native dereferenced raw .v.i on
  * non-int operands and silently produced pointer-arithmetic garbage. */
 
-static inline Value omg_sub(Value a, Value b) {
+OMG_NOINLINE static Value omg_sub_slow(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) return omg_float(omg_as_double(a) - omg_as_double(b));
     int64_t x = omg_as_int(a), y = omg_as_int(b), r;
     if (__builtin_sub_overflow(x, y, &r)) {
@@ -880,13 +1003,34 @@ static inline Value omg_sub(Value a, Value b) {
     }
     return omg_int(r);
 }
-static inline Value omg_mul(Value a, Value b) {
+static inline Value omg_sub(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) {
+        int64_t r;
+        if (__builtin_expect(__builtin_sub_overflow(a.v.i, b.v.i, &r), 0)) {
+            omg_panic("ValueError", "integer overflow in subtraction");
+        }
+        return omg_int(r);
+    }
+    return omg_sub_slow(a, b);
+}
+
+OMG_NOINLINE static Value omg_mul_slow(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) return omg_float(omg_as_double(a) * omg_as_double(b));
     int64_t x = omg_as_int(a), y = omg_as_int(b), r;
     if (__builtin_mul_overflow(x, y, &r)) {
         omg_panic("ValueError", "integer overflow in multiplication");
     }
     return omg_int(r);
+}
+static inline Value omg_mul(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) {
+        int64_t r;
+        if (__builtin_expect(__builtin_mul_overflow(a.v.i, b.v.i, &r), 0)) {
+            omg_panic("ValueError", "integer overflow in multiplication");
+        }
+        return omg_int(r);
+    }
+    return omg_mul_slow(a, b);
 }
 
 /* `/` is true division: always returns a float, matching Python 3 and
@@ -900,7 +1044,7 @@ static inline Value omg_div(Value a, Value b) {
 
 /* Explicit floor division. int÷int stays int; any-float returns the
  * floor as a double (matches the OMG VM's `10.5 // 3 == 3.0`). */
-static inline Value omg_floor_div(Value a, Value b) {
+OMG_NOINLINE static Value omg_floor_div_slow(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) {
         double bd = omg_as_double(b);
         if (bd == 0.0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
@@ -915,8 +1059,14 @@ static inline Value omg_floor_div(Value a, Value b) {
     if ((x % y != 0) && ((x < 0) != (y < 0))) q -= 1;
     return omg_int(q);
 }
+static inline Value omg_floor_div(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT && a.v.i >= 0 && b.v.i > 0, 1)) {
+        return omg_int(a.v.i / b.v.i);
+    }
+    return omg_floor_div_slow(a, b);
+}
 
-static inline Value omg_mod(Value a, Value b) {
+OMG_NOINLINE static Value omg_mod_slow(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) {
         double bd = omg_as_double(b);
         if (bd == 0.0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
@@ -931,8 +1081,20 @@ static inline Value omg_mod(Value a, Value b) {
     if (r != 0 && ((r < 0) != (y < 0))) r += y;
     return omg_int(r);
 }
+static inline Value omg_mod(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT && a.v.i >= 0 && b.v.i > 0, 1)) {
+        return omg_int(a.v.i % b.v.i);
+    }
+    return omg_mod_slow(a, b);
+}
 
 static inline Value omg_neg(Value a) {
+    if (__builtin_expect(a.tag == OMG_INT, 1)) {
+        if (__builtin_expect(a.v.i == INT64_MIN, 0)) {
+            omg_panic("ValueError", "integer overflow in negation");
+        }
+        return omg_int(-a.v.i);
+    }
     if (a.tag == OMG_FLOAT) return omg_float(-a.v.f);
     int64_t x = omg_as_int(a);
     if (x == INT64_MIN) {
@@ -968,7 +1130,7 @@ static inline int omg_cmp_int_double(int64_t i, double f) {
     return (f > tf) ? -1 : 0;
 }
 
-static int omg_values_equal(Value a, Value b) {
+OMG_NOINLINE static int omg_values_equal_slow(Value a, Value b) {
     /* Cross-type numeric: int ↔ float compare exactly by mathematical value. */
     if (a.tag == OMG_INT && b.tag == OMG_FLOAT) return omg_cmp_int_double(a.v.i, b.v.f) == 0;
     if (a.tag == OMG_FLOAT && b.tag == OMG_INT) return omg_cmp_int_double(b.v.i, a.v.f) == 0;
@@ -991,17 +1153,22 @@ static int omg_values_equal(Value a, Value b) {
     return 0;
 }
 
+static inline int omg_values_equal(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) {
+        return a.v.i == b.v.i;
+    }
+    return omg_values_equal_slow(a, b);
+}
+
 static inline Value omg_eq(Value a, Value b) { return omg_bool(omg_values_equal(a, b)); }
 static inline Value omg_ne(Value a, Value b) { return omg_bool(!omg_values_equal(a, b)); }
 
-static int omg_compare(Value a, Value b) {
+OMG_NOINLINE static int omg_compare_slow(Value a, Value b) {
     if (a.tag == OMG_STR && b.tag == OMG_STR) {
         return omg_str_cmp_raw(a.v.s->data, a.v.s->len, b.v.s->data, b.v.s->len);
     }
     if (a.tag == OMG_INT && b.tag == OMG_INT) {
-        if (a.v.i < b.v.i) return -1;
-        if (a.v.i > b.v.i) return 1;
-        return 0;
+        return (a.v.i > b.v.i) - (a.v.i < b.v.i);
     }
     if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) {
         if (a.v.f < b.v.f) return -1;
@@ -1018,6 +1185,13 @@ static int omg_compare(Value a, Value b) {
     }
     omg_panic("TypeError", "cannot order-compare these values");
     return 0; /* unreachable */
+}
+
+static inline int omg_compare(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) {
+        return (a.v.i > b.v.i) - (a.v.i < b.v.i);
+    }
+    return omg_compare_slow(a, b);
 }
 
 static inline Value omg_lt(Value a, Value b) { return omg_bool(omg_compare(a, b) == -1); }
@@ -1037,36 +1211,46 @@ static inline void omg_reject_float(Value v, const char *op) {
 }
 
 static inline Value omg_band(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) return omg_int(a.v.i & b.v.i);
     omg_reject_float(a, "&"); omg_reject_float(b, "&");
     return omg_int(omg_as_int(a) & omg_as_int(b));
 }
 static inline Value omg_bor (Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) return omg_int(a.v.i | b.v.i);
     omg_reject_float(a, "|"); omg_reject_float(b, "|");
     return omg_int(omg_as_int(a) | omg_as_int(b));
 }
 static inline Value omg_bxor(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) return omg_int(a.v.i ^ b.v.i);
     omg_reject_float(a, "^"); omg_reject_float(b, "^");
     return omg_int(omg_as_int(a) ^ omg_as_int(b));
 }
 
 static inline Value omg_shl(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT && (uint64_t)b.v.i < 64u, 1)) {
+        return omg_int((int64_t)((uint64_t)a.v.i << (unsigned)b.v.i));
+    }
     omg_reject_float(a, "<<"); omg_reject_float(b, "<<");
     int64_t ai = omg_as_int(a), bi = omg_as_int(b);
     if (bi < 0 || bi >= 64) {
         omg_panicf("ValueError", "shift count out of range: %lld", (long long)bi);
     }
-    return omg_int((int64_t)((uint64_t)ai << bi));
+    return omg_int((int64_t)((uint64_t)ai << (unsigned)bi));
 }
 static inline Value omg_shr(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT && (uint64_t)b.v.i < 64u, 1)) {
+        return omg_int(a.v.i >> (unsigned)b.v.i);
+    }
     omg_reject_float(a, ">>"); omg_reject_float(b, ">>");
     int64_t ai = omg_as_int(a), bi = omg_as_int(b);
     if (bi < 0 || bi >= 64) {
         omg_panicf("ValueError", "shift count out of range: %lld", (long long)bi);
     }
-    return omg_int(ai >> bi);
+    return omg_int(ai >> (unsigned)bi);
 }
 
 static inline Value omg_bnot(Value a) {
+    if (__builtin_expect(a.tag == OMG_INT, 1)) return omg_int(~a.v.i);
     omg_reject_float(a, "~");
     return omg_int(~omg_as_int(a));
 }
@@ -1416,14 +1600,14 @@ static void omg_cell_set(Value cell, Value v) {
  * compiler), and that call site has just pushed a traceback frame for
  * the callee; drop it so the error is reported at the call, as on the
  * VMs. */
-static void omg_arity_error(const char *name, int expected, int got) {
+OMG_NORETURN static void omg_arity_error(const char *name, int expected, int got) {
     omg_frame_pop();
     omg_panicf("TypeError", "function '%s' expects %d arguments, got %d",
                name, expected, got);
 }
 
 /* A LOAD or STORE of a name that nothing has been stored into yet. */
-static void omg_undefined(const char *name) {
+OMG_NORETURN static void omg_undefined(const char *name) {
     omg_panic("UndefinedIdentError", name);
 }
 
@@ -1718,11 +1902,11 @@ static OmgDict *omg_dict_alloc(void) {
 
 static int omg_dict_len(OmgDict *d) { return d ? d->len : 0; }
 
-/* === Refcount helpers (definitions) =====================================
- * Forward-declared near the top; defined here, after every heap struct
- * (OmgClosure / OmgList / OmgDict) is fully visible.
+/* === Refcount helpers (slow-path definitions) ===========================
+ * Fast inline wrappers (`omg_inc`, `omg_dec`, `omg_assign`) live near the
+ * top and skip calling these for non-heap primitives (INT/STR/BOOL/NONE).
  */
-static void omg_inc(Value v) {
+OMG_NOINLINE static void omg_inc_slow(Value v) {
     switch (v.tag) {
         case OMG_LIST:    v.v.l->rc++; break;
         case OMG_DICT:    v.v.d->rc++; break;
@@ -1734,8 +1918,8 @@ static void omg_inc(Value v) {
 
 /* Decrement rc for refcounted heap values; on zero, recursively
  * release nested references and free the storage. No-op for
- * unrefcounted tags (int/bool/none/str). */
-static void omg_dec(Value v) {
+ * unrefcounted tags (float/unset). */
+OMG_NOINLINE static void omg_dec_slow(Value v) {
     switch (v.tag) {
         case OMG_LIST: {
             OmgList *l = v.v.l;
@@ -1780,15 +1964,6 @@ static void omg_dec(Value v) {
         }
         default: break;
     }
-}
-
-/* Assign `v` into `*slot`, dec'ing the old occupant. The new value is
- * transferred — caller has already given up its reference. Used for
- * every STORE/STORE_LOCAL/list-elem/dict-value/captured-slot write. */
-static void omg_assign(Value *slot, Value v) {
-    Value old = *slot;
-    *slot = v;
-    omg_dec(old);
 }
 
 /* Hash-and-length-gated find (NUL-safe). */
@@ -2277,16 +2452,157 @@ static char *omg_compound_to_bytes(Value v, size_t *out_len) {
     return o.p;
 }
 
+/* === Zero-refcount fast direct OmgBytes* & OmgList* indexing helpers =====
+ * Used by native-c.omg on statically typed byte lists, proven int-only
+ * lists (TY_INT_LIST), and general lists (TY_LIST). Negative indices,
+ * out-of-range accesses, and out-of-range byte values route to cold noinline
+ * slow paths that set omg_current_line before raising the exact OMG error. */
+
+OMG_NOINLINE static int64_t omg_bget_i64_slow(const OmgBytes *b, int64_t idx, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, b->len, "list");
+    omg_current_line = saved_ln;
+    return (int64_t)b->data[real];
+}
+
+static inline int64_t omg_bget_i64(const OmgBytes *b, int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)b->len, 1)) {
+        return (int64_t)b->data[idx];
+    }
+    return omg_bget_i64_slow(b, idx, ln);
+}
+
+OMG_NOINLINE static void omg_bset_i64_slow(OmgBytes *b, int64_t idx, int64_t val, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, b->len, "list");
+    if ((uint64_t)val > 255u) {
+        omg_panicf("ValueError", "a byte list holds whole numbers from 0 to 255, not %lld",
+                   (long long)val);
+    }
+    b->data[real] = (unsigned char)val;
+    omg_current_line = saved_ln;
+}
+
+static inline void omg_bset_i64(OmgBytes *b, int64_t idx, int64_t val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)b->len && (uint64_t)val <= 255u, 1)) {
+        b->data[idx] = (unsigned char)val;
+        return;
+    }
+    omg_bset_i64_slow(b, idx, val, ln);
+}
+
+OMG_NOINLINE static void omg_bset_val_slow(OmgBytes *b, int64_t idx, Value val, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, b->len, "list");
+    b->data[real] = omg_byte_check(val);
+    omg_current_line = saved_ln;
+}
+
+static inline void omg_bset_val(OmgBytes *b, int64_t idx, Value val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)b->len && val.tag == OMG_INT && (uint64_t)val.v.i <= 255u, 1)) {
+        b->data[idx] = (unsigned char)val.v.i;
+        return;
+    }
+    omg_bset_val_slow(b, idx, val, ln);
+}
+
+OMG_NOINLINE static int64_t omg_lget_i64_slow(const OmgList *l, int64_t idx, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    omg_current_line = saved_ln;
+    return l->items[real].v.i;
+}
+
+static inline int64_t omg_lget_i64(const OmgList *l, int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        return l->items[idx].v.i;
+    }
+    return omg_lget_i64_slow(l, idx, ln);
+}
+
+OMG_NOINLINE static void omg_lset_i64_fast_slow(OmgList *l, int64_t idx, int64_t val, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    l->items[real].v.i = val;
+    omg_current_line = saved_ln;
+}
+
+static inline void omg_lset_i64_fast(OmgList *l, int64_t idx, int64_t val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        l->items[idx].v.i = val;
+        return;
+    }
+    omg_lset_i64_fast_slow(l, idx, val, ln);
+}
+
+OMG_NOINLINE static void omg_lset_int_safe_slow(OmgList *l, int64_t idx, int64_t val, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    omg_assign(&l->items[real], omg_int(val));
+    omg_current_line = saved_ln;
+}
+
+static inline void omg_lset_int_safe(OmgList *l, int64_t idx, int64_t val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        Value old = l->items[idx];
+        l->items[idx] = omg_int(val);
+        if (__builtin_expect(old.tag > OMG_NONE, 0)) omg_dec_slow(old);
+        return;
+    }
+    omg_lset_int_safe_slow(l, idx, val, ln);
+}
+
+OMG_NOINLINE static void omg_lset_val_slow(OmgList *l, int64_t idx, Value val, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    omg_assign(&l->items[real], val);
+    omg_current_line = saved_ln;
+}
+
+static inline void omg_lset_val(OmgList *l, int64_t idx, Value val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        omg_assign(&l->items[idx], val);
+        return;
+    }
+    omg_lset_val_slow(l, idx, val, ln);
+}
+
+OMG_NOINLINE static Value omg_lget_val_slow(const OmgList *l, int64_t idx, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    omg_current_line = (uint32_t)ln;
+    int64_t real = omg_normalise_index(idx, l->len, "list");
+    Value v = l->items[real];
+    omg_inc(v);
+    omg_current_line = saved_ln;
+    return v;
+}
+
+static inline Value omg_lget_val(const OmgList *l, int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
+        Value v = l->items[idx];
+        omg_inc(v);
+        return v;
+    }
+    return omg_lget_val_slow(l, idx, ln);
+}
+
 /* === Polymorphic operators (extended) ==================================== */
 
 /* Update INDEX dispatch (was string-only in phase 4). */
 #undef omg_index
-static Value omg_index(Value base, Value idx) {
-    if (base.tag == OMG_STR && idx.tag == OMG_INT) return omg_str_index(base, idx.v.i);
-    if (base.tag == OMG_LIST && idx.tag == OMG_INT) return omg_list_index(base.v.l, idx.v.i);
+OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
     if (base.tag == OMG_BYTES && idx.tag == OMG_INT) {
         return omg_int((int64_t)base.v.y->data[omg_normalise_index(idx.v.i, base.v.y->len, "list")]);
     }
+    if (base.tag == OMG_LIST && idx.tag == OMG_INT) return omg_list_index(base.v.l, idx.v.i);
+    if (base.tag == OMG_STR && idx.tag == OMG_INT) return omg_str_index(base, idx.v.i);
     if (base.tag == OMG_DICT) {
         char buf[64];
         size_t klen = 0;
@@ -2299,6 +2615,25 @@ static Value omg_index(Value base, Value idx) {
         omg_panicf("TypeError", "%s is not indexable", omg_value_to_cstr(base, vbuf, sizeof(vbuf)));
     }
     return omg_none(); /* unreachable */
+}
+
+static inline Value omg_index(Value base, Value idx) {
+    if (__builtin_expect(idx.tag == OMG_INT, 1)) {
+        if (base.tag == OMG_BYTES) {
+            OmgBytes *b = base.v.y;
+            if (__builtin_expect((uint64_t)idx.v.i < (uint64_t)b->len, 1)) {
+                return omg_int((int64_t)b->data[idx.v.i]);
+            }
+        } else if (base.tag == OMG_LIST) {
+            OmgList *l = base.v.l;
+            if (__builtin_expect((uint64_t)idx.v.i < (uint64_t)l->len, 1)) {
+                Value v = l->items[idx.v.i];
+                omg_inc(v);
+                return v;
+            }
+        }
+    }
+    return omg_index_slow(base, idx);
 }
 
 /* Update SLICE dispatch (was string-only in phase 4). */
@@ -2348,14 +2683,14 @@ static Value omg_slice(Value base, Value start, Value end) {
 }
 
 /* STORE_INDEX dispatch — list[i] := v or dict[k] := v. */
-static void omg_store_index(Value base, Value idx, Value v) {
-    if (base.tag == OMG_LIST && idx.tag == OMG_INT) {
-        omg_list_set_index(base.v.l, idx.v.i, v);
-        return;
-    }
+OMG_NOINLINE static void omg_store_index_slow(Value base, Value idx, Value v) {
     if (base.tag == OMG_BYTES && idx.tag == OMG_INT) {
         int64_t real = omg_normalise_index(idx.v.i, base.v.y->len, "list");
         base.v.y->data[real] = omg_byte_check(v);
+        return;
+    }
+    if (base.tag == OMG_LIST && idx.tag == OMG_INT) {
+        omg_list_set_index(base.v.l, idx.v.i, v);
         return;
     }
     if (base.tag == OMG_DICT) {
@@ -2363,6 +2698,25 @@ static void omg_store_index(Value base, Value idx, Value v) {
         return;
     }
     omg_panic("TypeError", "cannot index-assign this value");
+}
+
+static inline void omg_store_index(Value base, Value idx, Value v) {
+    if (__builtin_expect(idx.tag == OMG_INT, 1)) {
+        if (base.tag == OMG_BYTES) {
+            OmgBytes *b = base.v.y;
+            if (__builtin_expect((uint64_t)idx.v.i < (uint64_t)b->len && v.tag == OMG_INT && (uint64_t)v.v.i <= 255u, 1)) {
+                b->data[idx.v.i] = (unsigned char)v.v.i;
+                return;
+            }
+        } else if (base.tag == OMG_LIST) {
+            OmgList *l = base.v.l;
+            if (__builtin_expect((uint64_t)idx.v.i < (uint64_t)l->len, 1)) {
+                omg_assign(&l->items[idx.v.i], v);
+                return;
+            }
+        }
+    }
+    omg_store_index_slow(base, idx, v);
 }
 
 /* ATTR / STORE_ATTR — only meaningful on dicts. */
@@ -2400,7 +2754,7 @@ static Value omg_length(Value v) {
 
 /* Extend `+`: list + list → fresh list. (String concat already handled.) */
 #undef omg_add
-static inline Value omg_add(Value a, Value b) {
+OMG_NOINLINE static Value omg_add_slow(Value a, Value b) {
     if (a.tag == OMG_STR  || b.tag == OMG_STR)  return omg_str_concat(a, b);
     if (a.tag == OMG_LIST && b.tag == OMG_LIST) return omg_list_concat(a.v.l, b.v.l);
     if (a.tag == OMG_BYTES && b.tag == OMG_BYTES) return omg_bytes_concat(a.v.y, b.v.y);
@@ -2413,6 +2767,17 @@ static inline Value omg_add(Value a, Value b) {
         omg_panic("ValueError", "integer overflow in addition");
     }
     return omg_int(r);
+}
+
+static inline Value omg_add(Value a, Value b) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) {
+        int64_t r;
+        if (__builtin_expect(__builtin_add_overflow(a.v.i, b.v.i, &r), 0)) {
+            omg_panic("ValueError", "integer overflow in addition");
+        }
+        return omg_int(r);
+    }
+    return omg_add_slow(a, b);
 }
 
 /* === Numeric / math builtins ============================================= */
