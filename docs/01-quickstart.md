@@ -58,7 +58,10 @@ omg --build foo.omg foo   # Build a standalone executable
 
 | Mode      | What happens                              | Output         | When to use            |
 | --------- | ----------------------------------------- | -------------- | ---------------------- |
+| `omg -e 'emit 2 ** 10'` | Evaluate an inline snippet          | runs           | quick one-liners       |
 | `omg --check foo.omg` | Static-check names and module calls (no run) | diagnostics | catch typos before running |
+| `omg --fmt [--check] foo.omg` | Format source files (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
+| `omg --test [path...]` | Discover and run `*_test.omg` files  | pass/fail summary | run test suites     |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |
 | `omg --compile foo.omg foo.omgb` | Save bytecode             | `.omgb` file   | distribute portable bc |
 | `omg --build foo.omg foo`        | Full AOT                  | native executable | ship a binary       |
@@ -74,7 +77,7 @@ proc calc(a, op, b) {
     if op == "-"  { return a - b }
     if op == "*"  { return a * b }
     if op == "/"  { return a / b }
-    if op == "**" { return pow(a, b) }
+    if op == "**" { return a ** b }
     panic(f"unknown operator: {op}")
 }
 
@@ -115,11 +118,38 @@ Without `--target` you get a program for the system you are on.
 MinGW-w64 on Windows). It is how OMG reaches systems the machine-code
 back end does not cover, and a second opinion on it where it does.
 
+## Standard library imports
+
+OMG ships a 16-module, zero-dependency standard library under `std/`
+(`str`, `list`, `dict`, `math`, `path`, `test`, `json`, `bytes`,
+`crypto`, `csv`, `regex`, `cli`, `heap`, `set`, `url`, `toml`). Import
+any module with `import "std/<name>" as <alias>` (the `.omg` suffix is
+optional):
+
+```omg
+;;;omg
+import "std/json" as json
+import "std/crypto" as crypto
+
+alloc digest := "hello" |> crypto.sha256_hex
+emit {msg: "hello", sha256: digest[:16]} |> json.pretty(2)
+```
+
 ## Cheat sheet
 
 ```sh
+# Evaluate an inline snippet
+omg -e 'emit [x ** 2 for x in 1..=5]'
+
 # Static-check without running (undefined names, static-module exports/arity)
 omg --check foo.omg
+
+# Format source files (add --check to verify without modifying)
+omg --fmt foo.omg
+omg --fmt --check foo.omg
+
+# Discover and run *_test.omg test suites
+omg --test [path...]
 
 # Run without building
 omg foo.omg [args...]

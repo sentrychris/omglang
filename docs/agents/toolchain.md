@@ -28,6 +28,9 @@ starts another program (`cc`).
 | ---- | ----- |
 | `omg f.omg` | `run_omg_source`: `cc.compile_source`, then the VM |
 | `omg f.omgb` | `run_omgb` |
+| `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
+| `omg --fmt [--check]` | `fmt_files` → `fmt_source` (4-space brace/bracket/paren-aware formatter; `--check` exits 1 if any file differs) |
+| `omg --test [path...]` | `run_tests` → `test_collect_files` + `test_run_one` (discovers and runs `*_test.omg` files with timing & pass/fail summary) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks) |
@@ -54,20 +57,22 @@ State lives in `cc_*` globals; `compile_reset` clears them.
   `decode_escape` handle string escapes (`\x`, `\u`, `\u{...}`,
   standard escapes). Handles `0x`/`0o`/`0b` literals, `_` digit
   separators, and `f"..."` (`FSTR`) tokens.
-- **Parser** `parse_program` → `parse_stmt`, and expressions by
-  precedence: `parse_expr` (ternary `?:`) → `parse_or` → `parse_and` →
-  `parse_not` → `parse_cmp` (`== != < <= > >= in not in`) →
-  `parse_range` (`..` / `..=`) → `parse_bor` → `parse_bxor` →
-  `parse_band` → `parse_shift` → `parse_add` → `parse_mul` →
-  `parse_unary` → `parse_postfix` → `parse_primary`. Each returns
-  `[node, next_index]`.
+- **Parser** `parse_program` → `parse_stmt` / `parse_class`, and
+  expressions by precedence: `parse_expr` (ternary `?:`) →
+  `parse_coalesce` (`??`) → `parse_pipe` (`|>`) → `parse_or` →
+  `parse_and` → `parse_not` → `parse_cmp` (`== != < <= > >= in not in
+  is is not`) → `parse_range` (`..` / `..=`) → `parse_bor` →
+  `parse_bxor` → `parse_band` → `parse_shift` → `parse_add` →
+  `parse_mul` → `parse_unary` → `parse_power` (`**`) → `parse_postfix` →
+  `parse_primary`. Each returns `[node, next_index]`.
 - **AST**: lists tagged by their first element, line last. Expressions
-  `num fnum str fstr bool none anon_func id list list_comp dict ternary
-  range in not_in bin unary call index slice dot`; statements `decl
-  destr_decl assign destr_assign aug_assign index_assign
-  aug_index_assign attr_assign aug_attr_assign emit if loop for break
-  continue func return match try facts import expr_stmt block` (plus
-  `pattern` for destructuring targets).
+  `num fnum str fstr bool none anon_func id list list_comp dict dict_comp
+  ternary coalesce range in not_in is is_not bin unary call index slice
+  slice_step dot super_call`; statements `decl destr_decl assign
+  destr_assign aug_assign index_assign aug_index_assign attr_assign
+  aug_attr_assign emit if loop for break continue func class return
+  match try facts import expr_stmt block` (plus `pattern` for
+  destructuring targets and `spread` entries inside `list` / `dict`).
 - **Code generation** `compile_stmt`, `compile_expr`,
   `compile_function_body`, `compile_import`. Instructions are
   `[OPNAME, payload]`. Name resolution: `cc_resolve_load`,
@@ -91,12 +96,24 @@ State lives in `cc_*` globals; `compile_reset` clears them.
     unshadowed top-level `alias.proc(...)` calls (with matching arity)
     directly to `CALL`/`TCALL`, falling back to `ATTR` + `CALL_VALUE`
     otherwise.
-  - All Wave 5 syntax features (ranges with zero-allocation `for` and
-    O(1) `in`, `in`/`not in`, ternary `?:`, list comprehensions,
-    destructuring, bare `return`, `match`/`case`) and earlier ergonomics
-    (`none`, compound assignment, `f"..."`, `for k, v`, anonymous
-    `proc`) lower here to existing opcodes with no bytecode format
-    change.
+  - **Zero-new-opcode AST lowering (Wave 5, Wave 6 & OOP)**: all Wave 5
+    syntax (`..`/`..=`, `in`/`not in`, `?:`, list comprehensions,
+    destructuring, bare `return`, `match`/`case`), Wave 6 syntax (`??`,
+    `|>`, `**`, dict comprehensions, list/dict spread `*`/`**`, 3-arg
+    slice steps via `cc_emit_slice_step_helper`, `try`/`except`/`finally`
+    with exact-ErrorKind re-raise via `cc_emit_reraise_helper`,
+    destructuring `for`), and first-class OOP (`class`, `extends`,
+    `super`, implicit `self`, `static`, `is`/`is not` via
+    `cc_compile_class`, `cc_emit_class_helpers`, `cc_emit_is_helper`)
+    lower directly to the existing `.omgb` opcode set with no bytecode
+    format change.
+  - **Bytecode peephole optimizer (`cc_optimize_code` / `cc_optimize_once`)**:
+    runs up to 4 fixed-point iterations over the emitted bytecode before
+    serialization, performing jump threading (`JUMP` / `JUMP_IF_FALSE` /
+    `SETUP_EXCEPT`), CFG reachability dead-code elimination (preserving
+    `HALT` and function entry points), pure literal `PUSH_*` + `POP`
+    elimination, fall-through `JUMP` removal, and exact PC/line-table
+    remapping.
 - **Writer** `encode_instr`, `write_bytecode` (writes into a byte-list
   `wb_buf` and uses `O(F log F)` merge sort and dict-backed tables,
   making compiling `src/omg.omg` ~11x faster than the earlier quadratic
@@ -182,6 +199,12 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   generated `__anon_N` name followed by `LOAD`.
 - `import`: the module's code is inlined, then PUSH_STR/LOAD pairs,
   BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias.
+- `CALL_VALUE` supports callable dicts carrying `"__call__"` across all
+  four runtimes (`src/vm.omg`, `rt_call_prep` in `src/runtime/x64/core.omg`,
+  `src/runtime/omg_rt.h`, and `src/runtime/omg_rt.js`), unwrapping up to
+  16 hops and raising `TypeError` on plain dicts or cycles — this powers
+  both class constructors and user-defined `proc __call__` objects with
+  zero new opcodes.
 
 ## `src/vm.omg`: the interpreter
 
@@ -221,6 +244,14 @@ One self-contained module. Entry point
 - A virtual operand stack keeps most values out of memory; Int
   arithmetic and comparisons are in line with a deferred call to the
   runtime as fallback; `return f(...)` replaces the frame.
+- **Inline SSE2 float fast paths**: `TAG_FLOAT` arithmetic (`ADD`,
+  `SUB`, `MUL`, `DIV`, `NEG`), comparisons (`EQ`, `NE`, `LT`, `LE`,
+  `GT`, `GE`), `sqrt` (`SQRTSD`), and `int(float)` (`CVTTSD2SI` with
+  range/NaN guard) execute inline using SSE2 scalar-double registers,
+  with float-loop tracking (`mg_float_ranges`) avoiding unnecessary
+  deopts in float-heavy loops (giving a `4×–8×` speedup on float
+  workloads such as raytracing and math benchmarks). Non-finite/special
+  cases and mixed types fall back cleanly to deferred runtime helpers.
 - Every proc is compiled twice (`mg_body` runs `mg_run` twice): a fast
   version that guesses Int operands and in-range Int indexes, and the
   careful version. A wrong guess jumps (`mg_deopt`) to the same point

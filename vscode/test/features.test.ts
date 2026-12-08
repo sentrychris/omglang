@@ -853,3 +853,411 @@ test('wave 5: std/ import resolution and new OS builtins (env_get, file_remove, 
         fs.rmSync(stdRoot, { recursive: true, force: true });
     }
 });
+
+// ---- Wave 6 syntax & LSP features ------------------------------------------
+
+test('wave 6: nullish coalescing (??), pipe (|>), and exponentiation (**)', () => {
+    const src = `;;;omg
+proc dbl(x) {
+    return x * 2
+}
+proc add_two(a, b) {
+    return a + b
+}
+proc with_default(opt) {
+    alloc v := opt ?? "fallback"
+    return v
+}
+alloc n_qq := none ?? 42
+alloc z_qq := 0 ?? "ignored"
+alloc p_int := 2 ** 10
+alloc p_neg := 2 ** -1
+alloc p_flt := 9.0 ** 0.5
+alloc p_prec := -2 ** 2 + 2 ** 3 ** 2
+alloc piped1 := 5 |> dbl |> add_two(10)
+alloc piped2 := "hello" |> length
+alloc p_log := []
+proc p_push(v, dst) {
+    append(dst, v)
+    return v
+}
+alloc p_val := 7
+p_val |> p_push(p_log)
+[1, 2] |> p_push(p_log)
+emit [with_default(none), n_qq, z_qq, p_int, p_neg, p_flt, p_prec, piped1, piped2, p_log]
+`;
+    const uri = pathToUri(path.join(dir, 'wave6_ops.omg'));
+    ws.open(uri, src);
+    const file = ws.get(uri) as FileAnalysis;
+    assert.deepEqual(diagnose(ws, file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, delta = 0, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(file.lex.lineStarts, idx + delta);
+    };
+
+    // Type inference for ??, **, and |>
+    assert.match((hover(ws, file, posOf('n_qq'))?.contents as { value: string }).value, /global variable · int/);
+    assert.match((hover(ws, file, posOf('z_qq'))?.contents as { value: string }).value, /global variable · int/);
+    assert.match((hover(ws, file, posOf('with_default'))?.contents as { value: string }).value, /\*\*Returns\*\* string/);
+    assert.match((hover(ws, file, posOf('p_int'))?.contents as { value: string }).value, /global variable · int/);
+    assert.match((hover(ws, file, posOf('p_neg'))?.contents as { value: string }).value, /global variable · float/);
+    assert.match((hover(ws, file, posOf('p_flt'))?.contents as { value: string }).value, /global variable · float/);
+    assert.match((hover(ws, file, posOf('piped2'))?.contents as { value: string }).value, /global variable · int/);
+
+    // Operator hover for ??, |>, **
+    assert.match((hover(ws, file, posOf('??'))?.contents as { value: string }).value, /Nullish coalescing/);
+    assert.match((hover(ws, file, posOf('|>'))?.contents as { value: string }).value, /Pipe/);
+    assert.match((hover(ws, file, posOf('**'))?.contents as { value: string }).value, /Exponentiation/);
+
+    // Arity checking through pipe operator (exact compiler error for direct proc, warning for builtin)
+    const pipeArityUri = pathToUri(path.join(dir, 'pipe_arity.omg'));
+    ws.open(pipeArityUri, ';;;omg\nproc dbl(x) {\n    return x * 2\n}\nemit 5 |> dbl(1)\n');
+    assert.deepEqual(
+        diagnose(ws, ws.get(pipeArityUri) as FileAnalysis, DEFAULT_DIAGNOSTICS).map((d) => (d.range.start.line + 1) + ' ' + d.code + ' ' + d.severity),
+        ['5 arity 1']
+    );
+    ws.open(pipeArityUri, ';;;omg\nemit "hi" |> length(1)\n');
+    assert.deepEqual(
+        diagnose(ws, ws.get(pipeArityUri) as FileAnalysis, DEFAULT_DIAGNOSTICS).map((d) => (d.range.start.line + 1) + ' ' + d.code + ' ' + d.severity),
+        ['2 builtin-arity 2']
+    );
+});
+
+test('wave 6: dict comprehensions, list/dict spread, and 3-arg slice steps', () => {
+    const src = `;;;omg
+alloc k := "outer"
+alloc d1 := {a: 1, b: 2}
+alloc d2 := {c: 3}
+alloc merged := {**d1, extra: 4, **d2}
+alloc xs := [1, 2]
+alloc joined := [0, *xs, 3, *0..2]
+alloc dc1 := {k: length(k) for k in ["a", "bb"]}
+alloc dc2 := {f"k{i}": i * i for i in 0..4 if i % 2 == 0}
+alloc rev_s := "hello"[::-1]
+alloc step_l := joined[::2]
+emit [k, merged.a, merged.extra, merged.c, dc1, dc2, rev_s, step_l, joined[1:4:2], joined[::]]
+`;
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, delta = 0, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx + delta);
+    };
+
+    // Type inference on dict comp, spread dict, and stepped slices
+    assert.match((hover(ws, c.file, posOf('dc1'))?.contents as { value: string }).value, /global variable · dict/);
+    assert.match((hover(ws, c.file, posOf('dc2'))?.contents as { value: string }).value, /global variable · dict/);
+    assert.match((hover(ws, c.file, posOf('rev_s'))?.contents as { value: string }).value, /global variable · string/);
+    assert.match((hover(ws, c.file, posOf('step_l'))?.contents as { value: string }).value, /global variable · list/);
+    assert.match((hover(ws, c.file, posOf('{k:', 1))?.contents as { value: string }).value, /comprehension variable · string[\s\S]*dict comprehension/);
+
+    // Spread dict completion merges keys from spread operands
+    assert.deepEqual(
+        labels(';;;omg\nalloc d1 := {a: 1, b: 2}\nalloc d2 := {c: 3}\nalloc m := {**d1, extra: 4, **d2}\nemit m.|\n').sort(),
+        ['a', 'b', 'c', 'extra']
+    );
+
+    // Dict comprehension scope isolation: go-to-def, rename, non-leaking, completion
+    assert.equal(definition(ws, c.file, posOf('{k:', 1))?.range.start.line, 7);
+    assert.equal(definition(ws, c.file, posOf('length(k)', 7))?.range.start.line, 7);
+    const renComp = rename(ws, c.file, posOf('{k:', 1), 'word');
+    assert.ok(typeof renComp !== 'string');
+    assert.deepEqual(renComp.changes?.[c.uri].map((e) => e.range.start.line), [7, 7, 7]);
+    assert.deepEqual(problems(';;;omg\nalloc m := {item: 1 for item in ["a"]}\nemit item\n'), ['3 undefined-name 2']);
+    assert.ok(labels(';;;omg\nalloc m := {|: 1 for item in ["a"]}\n').includes('item'));
+    assert.ok(labels(';;;omg\nalloc m := {item: 1 for item in ["a"] if |}\n').includes('item'));
+    assert.ok(!labels(';;;omg\nalloc m := {item: 1 for item in |}\n').includes('item'));
+
+    // Exact compiler syntax errors
+    const errOf = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(errOf('emit {1: 2}\n'), 'Invalid dict key');
+    assert.equal(errOf('emit xs[1:2:3:4]\n'), "Expected ']' but got ':'");
+    assert.equal(errOf('emit xs[:::]\n'), "Unexpected token ':'");
+});
+
+test('wave 6: try/finally and destructuring for loops & comprehensions', () => {
+    const src = `;;;omg
+proc cleanup(pairs) {
+    alloc out := []
+    try {
+        for [a, b] in pairs {
+            append(out, a + b)
+        }
+        for i, [x, _] in pairs {
+            append(out, i + x)
+        }
+        return [u + v for [u, v] in pairs]
+    } except e {
+        append(out, e)
+        return []
+    } finally {
+        append(out, "done")
+    }
+}
+alloc d_pairs := {a: [1, 2], b: [3, 4]}
+alloc d_res := {k: x + y for k, [x, y] in d_pairs if y > 1}
+try {
+    emit cleanup([[1, 2], [3, 4]])
+}
+finally {
+    emit d_res
+}
+`;
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, delta = 0) => positionAt(c.file.lex.lineStarts, src.indexOf(needle) + delta);
+    assert.match((hover(ws, c.file, posOf('finally'))?.contents as { value: string }).value, /Cleanup block after `try`/);
+    assert.match((hover(ws, c.file, posOf('a + b'))?.contents as { value: string }).value, /for \[a, b\] in pairs/);
+    assert.match((hover(ws, c.file, posOf('i + x'))?.contents as { value: string }).value, /for i, \[x, _\] in pairs/);
+    assert.match((hover(ws, c.file, posOf('u + v'))?.contents as { value: string }).value, /comprehension variable/);
+
+    // Folding includes finally blocks
+    const folds = foldingRanges(c.file);
+    assert.ok(folds.some((r) => r.startLine === 14 && r.endLine === 15));
+
+    // Formatting handles `} finally {` and `}\nfinally {` cleanly
+    const messyFin = ';;;omg\ntry {\nemit 1\n} except e {\nemit e\n} finally {\nemit 2\n}\n';
+    const tidyFin = ';;;omg\ntry {\n    emit 1\n} except e {\n    emit e\n} finally {\n    emit 2\n}\n';
+    assert.equal(formatted(messyFin), tidyFin);
+    assert.equal(formatted(tidyFin), tidyFin);
+
+    // Completion after `}` includes `finally`; destructured for/comp completion
+    assert.ok(labels(';;;omg\ntry {\n    emit 1\n}\n|\n').includes('finally'));
+    assert.deepEqual(labels(';;;omg\nfor [a, |]\n'), []);
+    assert.deepEqual(labels(';;;omg\nfor [a, b] |\n'), ['in']);
+    assert.deepEqual(labels(';;;omg\nfor i, [a, b] |\n'), ['in']);
+    const compLabels = labels(';;;omg\nalloc ys := [| for [alpha, _] in pairs]\n');
+    assert.ok(compLabels.includes('alpha'));
+    assert.ok(!compLabels.includes('_'));
+
+    // Bare `try` without `except` or `finally` rejected with exact compiler error
+    assert.equal(
+        new FileAnalysis('file:///t.omg', 'try { emit 1 }\n').syntaxErrors[0]?.message,
+        "Expected 'except' or 'finally' after 'try' block"
+    );
+});
+
+// ---- First-Class OOP LSP features ------------------------------------------
+
+test('OOP: classes, inheritance, self, super, static, is, callable objects & cross-file exports', () => {
+    const modelsPath = path.join(dir, 'models.omg');
+    const modelsUri = pathToUri(modelsPath);
+    const MODELS = `;;;omg
+# A named box.
+class Box {
+    static alloc TAG := "box"
+    alloc weight := 1
+
+    # Create a box.
+    # @param label display name
+    proc init(label) {
+        self.label := label
+    }
+
+    proc describe() {
+        return f"{Box.TAG}:{self.label}"
+    }
+}
+`;
+    fs.writeFileSync(modelsPath, MODELS);
+
+    const src = `;;;omg
+import "./models.omg" as models
+
+proc make_default_dog() {
+    return Dog("Fido", "Beagle")
+}
+
+# Base animal class.
+class Animal {
+    alloc species := "unknown"
+    static alloc count := 0
+
+    proc init(name) {
+        self.name := name
+        Animal.count += 1
+    }
+
+    proc speak() {
+        return f"{self.name} speaks"
+    }
+
+    proc describe() {
+        return f"[{self.species}] {self.speak()}"
+    }
+
+    static proc kingdom() {
+        return "Animalia"
+    }
+}
+
+class Dog extends Animal {
+    alloc species := "canine"
+
+    proc init(name, breed) {
+        super.init(name)
+        self.breed := breed
+    }
+
+    proc speak() {
+        return super.speak() + f" ({self.breed})"
+    }
+
+    proc make_cb() {
+        return proc() {
+            return f"{super.speak()}:{self.breed}"
+        }
+    }
+}
+
+class Scaler {
+    proc init(factor) {
+        self.factor := factor
+    }
+
+    proc __call__(x) {
+        return x * self.factor
+    }
+}
+
+alloc rex := Dog("Rex", "Corgi")
+alloc fido := make_default_dog()
+alloc is_a := rex is Animal
+alloc is_not_s := rex is not Scaler
+alloc dbl := Scaler(2)
+alloc box := models.Box("gift")
+emit [rex.describe(), fido.speak(), Animal.count, Dog.kingdom(), is_a, is_not_s, dbl(5), box.describe(), models.Box.TAG]
+`;
+    const c = cursor(src);
+    assert.deepEqual(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS), []);
+
+    const posOf = (needle: string, delta = 0, nth = 1) => {
+        let idx = -1;
+        for (let k = 0; k < nth; k++) idx = src.indexOf(needle, idx + 1);
+        assert.ok(idx >= 0, needle);
+        return positionAt(c.file.lex.lineStarts, idx + delta);
+    };
+
+    // Hover on class, instance, method, field, static, super, is, keywords
+    assert.match((hover(ws, c.file, posOf('class Animal', 6))?.contents as { value: string }).value, /Base animal class\.[\s\S]*\*\*Constructor\*\* `Animal\(name\)`[\s\S]*\*\*Fields\*\* `species`[\s\S]*\*\*Static\*\* `count`/);
+    assert.match((hover(ws, c.file, posOf('alloc rex', 6))?.contents as { value: string }).value, /global variable · Dog/);
+    assert.match((hover(ws, c.file, posOf('rex.describe', 4))?.contents as { value: string }).value, /proc describe\(\)[\s\S]*method of `Animal`[\s\S]*\*\*Returns\*\* string/);
+    assert.match((hover(ws, c.file, posOf('self.species', 5))?.contents as { value: string }).value, /alloc species := "unknown"[\s\S]*field of `Animal` · string/);
+    assert.match((hover(ws, c.file, posOf('super.speak', 6))?.contents as { value: string }).value, /proc speak\(\)[\s\S]*method of `Animal`/);
+    assert.match((hover(ws, c.file, posOf('Animal.count', 7))?.contents as { value: string }).value, /static alloc count := 0[\s\S]*static field of `Animal` · int/);
+    assert.match((hover(ws, c.file, posOf('Dog.kingdom', 4))?.contents as { value: string }).value, /static proc kingdom\(\)[\s\S]*static method of `Animal`/);
+    assert.match((hover(ws, c.file, posOf('is_a'))?.contents as { value: string }).value, /global variable · bool/);
+    assert.match((hover(ws, c.file, posOf('is_not_s'))?.contents as { value: string }).value, /global variable · bool/);
+    assert.match((hover(ws, c.file, posOf('box.describe', 4))?.contents as { value: string }).value, /method of `Box` · models\.omg/);
+    assert.match((hover(ws, c.file, posOf('extends'))?.contents as { value: string }).value, /Inherits fields, methods/);
+    assert.match((hover(ws, c.file, posOf('is Animal'))?.contents as { value: string }).value, /instance of a class/);
+
+    // Go-to-definition (same-file & cross-file)
+    assert.equal(definition(ws, c.file, posOf('rex.describe', 4))?.range.start.line, 21);
+    assert.equal(definition(ws, c.file, posOf('super.speak', 6))?.range.start.line, 17);
+    assert.equal(definition(ws, c.file, posOf('super.init', 6))?.range.start.line, 12);
+    assert.equal(definition(ws, c.file, posOf('Animal.count', 7))?.range.start.line, 10);
+    assert.equal(definition(ws, c.file, posOf('self.species', 5))?.range.start.line, 9);
+    assert.equal(definition(ws, c.file, posOf('models.Box(', 7))?.uri, modelsUri);
+    assert.equal(definition(ws, c.file, posOf('box.describe', 4))?.uri, modelsUri);
+
+    // Rename class and method
+    const renCls = rename(ws, c.file, posOf('class Scaler', 6), 'Multiplier');
+    assert.ok(typeof renCls !== 'string');
+    assert.equal(renCls.changes?.[c.uri].length, 3);
+    const renMeth = rename(ws, c.file, posOf('proc describe', 5), 'summary');
+    assert.ok(typeof renMeth !== 'string');
+    assert.deepEqual(renMeth.changes?.[c.uri].map((e) => e.range.start.line), [21, 65]);
+
+    // Document symbols (class + child fields & methods), workspace symbols, folding, semantic tokens
+    const outline = documentSymbols(c.file);
+    const animalSym = outline.find((s) => s.name === 'Animal');
+    assert.ok(animalSym);
+    assert.deepEqual(animalSym.children?.map((ch) => ch.name), ['species', 'count', 'init', 'speak', 'describe', 'kingdom']);
+    assert.ok(workspaceSymbols(ws, 'Box').some((s) => s.name === 'Box'));
+    assert.ok(foldingRanges(c.file).some((r) => r.startLine === 8 && r.endLine === 27));
+    const semData = semanticTokens(c.file);
+    assert.ok(semData.length > 0 && semData.length % 5 === 0);
+    // Verify class token type is emitted for `Animal`
+    const srcLines = src.split('\n');
+    const semMap = new Map<string, string>();
+    let sl = 0;
+    let sc = 0;
+    for (let i = 0; i < semData.length; i += 5) {
+        sl += semData[i];
+        sc = semData[i] === 0 ? sc + semData[i + 1] : semData[i + 1];
+        semMap.set((sl + 1) + ':' + srcLines[sl].substr(sc, semData[i + 2]), TOKEN_TYPES[semData[i + 3]]);
+    }
+    assert.equal(semMap.get('9:Animal'), 'class');
+    assert.equal(semMap.get('18:speak'), 'method');
+    assert.equal(semMap.get('10:species'), 'property');
+
+    // Completion: class header, class body, static, self., super., Cls., inst.
+    assert.deepEqual(labels(';;;omg\nclass Dog |\n'), ['extends']);
+    assert.deepEqual(labels(';;;omg\nclass Foo {\n    |\n}\n'), ['alloc', 'proc', 'static']);
+    assert.deepEqual(labels(';;;omg\nclass Foo {\n    static |\n}\n'), ['alloc', 'proc']);
+    assert.deepEqual(
+        labels(';;;omg\nclass A {\n    static alloc N := 1\n    static proc make() { return 0 }\n}\nemit A.|\n').sort(),
+        ['N', 'make']
+    );
+    assert.deepEqual(
+        labels(';;;omg\nclass A {\n    alloc x := 1\n    proc init(y) { self.y := y }\n    proc get() { return self.| }\n}\n').sort(),
+        ['get', 'x', 'y']
+    );
+    assert.deepEqual(
+        labels(';;;omg\nclass A {\n    proc init() {}\n    proc speak() { return "a" }\n}\nclass B extends A {\n    proc speak() { return super.| }\n}\n').sort(),
+        ['init', 'speak']
+    );
+    const inInstMethod = labels(';;;omg\nclass A {}\nclass B extends A {\n    proc f() {\n        |\n    }\n}\n');
+    assert.ok(inInstMethod.includes('self') && inInstMethod.includes('super'));
+    const inStaticMethod = labels(';;;omg\nclass A {}\nclass B extends A {\n    static proc f() {\n        |\n    }\n}\n');
+    assert.ok(!inStaticMethod.includes('self') && !inStaticMethod.includes('super'));
+    assert.deepEqual(
+        labels(';;;omg\nimport "./models.omg" as models\nalloc b := models.Box("x")\nemit b.|\n').sort(),
+        ['describe', 'label', 'weight']
+    );
+
+    // Signature help on class constructor, super.init, and callable instance (__call__)
+    const sCtor = cursor(';;;omg\nimport "./models.omg" as models\nalloc b := models.Box(|)\n');
+    assert.equal(signatureHelp(ws, sCtor.file, sCtor.pos)?.signatures[0].label, 'Box(label)');
+    const sSuper = cursor(';;;omg\nclass A {\n    proc init(a, b) {}\n}\nclass B extends A {\n    proc init() {\n        super.init(1, |)\n    }\n}\n');
+    const shSuper = signatureHelp(ws, sSuper.file, sSuper.pos);
+    assert.equal(shSuper?.signatures[0].label, 'init(a, b)');
+    assert.equal(shSuper?.activeParameter, 1);
+    const sCall = cursor(';;;omg\nclass M {\n    proc __call__(x, y) { return x + y }\n}\nalloc m := M()\nemit m(1, |)\n');
+    assert.equal(signatureHelp(ws, sCall.file, sCall.pos)?.signatures[0].label, 'm(x, y)');
+
+    // Diagnostics for invalid OOP usages (exact compiler error messages!)
+    const synErr = (code: string) => new FileAnalysis('file:///t.omg', code).syntaxErrors[0]?.message;
+    assert.equal(synErr('class A { proc f() { self := 1 } }\n'), "Cannot reassign 'self'");
+    assert.equal(synErr('class A { proc f() { self += 1 } }\n'), "Cannot reassign 'self'");
+    assert.equal(synErr('class A { proc f() { emit super } }\n'), "Expected '.' after 'super'");
+    assert.equal(synErr('class A { proc f() { emit super. } }\n'), "Expected method name after 'super.'");
+    assert.equal(synErr('class A { proc f() { emit super.foo } }\n'), "Expected '(' after 'super.foo'");
+    assert.equal(synErr('class A { alloc x := 1\n alloc x := 2 }\n'), "Duplicate field 'x' in class 'A'");
+    assert.equal(synErr('class A { proc f() {}\n proc f() {} }\n'), "Duplicate method 'f' in class 'A'");
+    assert.equal(synErr('class A { alloc f := 1\n proc f() {} }\n'), "Duplicate member 'f' in class 'A'");
+    assert.equal(synErr('class A { static alloc x := 1\n static alloc x := 2 }\n'), "Duplicate static field 'x' in class 'A'");
+    assert.equal(synErr('class A { static proc f() {}\n static proc f() {} }\n'), "Duplicate static method 'f' in class 'A'");
+    assert.equal(synErr('class A { static alloc f := 1\n static proc f() {} }\n'), "Duplicate static member 'f' in class 'A'");
+    assert.equal(synErr('class A { emit 1 }\n'), "Only 'alloc', 'proc', and 'static' declarations are allowed in a class body");
+    assert.equal(synErr('class A { static emit 1 }\n'), "Expected 'alloc' or 'proc' after 'static' in class body");
+
+    // Semantic OOP errors: self/super outside instance method, super without extends, duplicate top-level class, wrong ctor arity
+    assert.deepEqual(problems(';;;omg\nemit self\n'), ['2 self-outside-method 1']);
+    assert.deepEqual(problems(';;;omg\nclass A {\n    static proc f() { return self }\n}\n'), ['3 self-outside-method 1']);
+    assert.deepEqual(problems(';;;omg\nclass A {\n    static alloc x := self\n}\n'), ['3 self-outside-method 1']);
+    assert.deepEqual(problems(';;;omg\nemit super.foo()\n'), ['2 super-outside-method 1']);
+    assert.deepEqual(problems(';;;omg\nclass A {}\nclass B extends A {\n    static proc f() { return super.foo() }\n}\n'), ['4 super-outside-method 1']);
+    assert.deepEqual(problems(';;;omg\nclass A {}\nclass B extends A {\n    alloc x := super.foo()\n}\n'), ['4 super-outside-method 1']);
+    assert.deepEqual(problems(';;;omg\nclass A {\n    proc f() { return super.foo() }\n}\n'), ['3 super-without-parent 1']);
+    assert.deepEqual(problems(';;;omg\nclass A {}\nclass A {}\n'), ['3 duplicate-alloc 1']);
+    assert.deepEqual(problems(';;;omg\nimport "./models.omg" as models\nalloc b := models.Box()\nemit b\n'), ['3 arity 2']);
+});

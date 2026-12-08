@@ -4,7 +4,7 @@
 // tell, it says nothing.
 
 import { DictExpr, Expr, Stmt, isBlock } from './ast';
-import { FileAnalysis, Field, Occurrence, Sym, Target, classifyFree } from './analysis';
+import { ClassInfo, FileAnalysis, Field, Occurrence, Sym, Target, classifyFree } from './analysis';
 import {
     BuiltinDoc, GlobalDoc, RawOpDoc, ValueType, builtin, raiser, rawOp, reservedGlobal
 } from './builtins';
@@ -20,6 +20,8 @@ export type Value =
     | { k: 'proc'; sym: Sym }
     | { k: 'module'; file: FileAnalysis }
     | { k: 'dict'; fields: Map<string, Field>; frozen: boolean; open: boolean }
+    | { k: 'class'; info: ClassInfo }
+    | { k: 'instance'; info: ClassInfo }
     | { k: 'type'; type: ValueType };
 
 export type Resolved =
@@ -61,12 +63,14 @@ export class Inference {
                 return { k: 'raw', name: target.name, doc: rawOp(target.name) };
             }
             case 'key': {
-                const pair = target.dict.pairs.find((p) => p.key.name === target.name);
-                if (!pair) return undefined;
+                const pair = target.dict.pairs.find((p) => !p.spread && p.key.name === target.name);
+                if (!pair || pair.spread) return undefined;
                 return { k: 'field', field: { name: target.name, span: pair.key, value: pair.value, file }, frozen: false };
             }
             case 'member':
                 return this.member(this.valueOf(file, target.obj, 0), target.name);
+            case 'super_member':
+                return this.superMember(target.cls, target.name, 0);
             case 'unresolved': {
                 const unit = this.src.unitLookup(file, target.name);
                 return unit ? { k: 'sym', sym: unit } : undefined;
@@ -78,7 +82,92 @@ export class Inference {
         return this.resolveTarget(file, occ.target);
     }
 
-    /** `value.name`: a module's export or a dict's entry. */
+    parentOf(info: ClassInfo, depth: number): ClassInfo | undefined {
+        if (depth > MAX_DEPTH || !info.node.parent) return undefined;
+        const pv = this.valueOf(info.sym.file, info.node.parent, depth + 1);
+        return pv && pv.k === 'class' ? pv.info : undefined;
+    }
+
+    superMember(cls: ClassInfo, name: string, depth: number): Resolved | undefined {
+        const seen = new Set<ClassInfo>([cls]);
+        let cur = this.parentOf(cls, depth);
+        while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            const m = cur.instMethods.get(name);
+            if (m) return { k: 'sym', sym: m };
+            cur = this.parentOf(cur, depth + 1);
+        }
+        return undefined;
+    }
+
+    instanceMethod(info: ClassInfo, name: string, depth: number): Sym | undefined {
+        const seen = new Set<ClassInfo>();
+        let cur: ClassInfo | undefined = info;
+        while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            const m = cur.instMethods.get(name);
+            if (m) return m;
+            cur = this.parentOf(cur, depth + 1);
+        }
+        return undefined;
+    }
+
+    classInit(info: ClassInfo, depth: number): { method?: Sym; unknownParent: boolean } {
+        const seen = new Set<ClassInfo>();
+        let cur: ClassInfo | undefined = info;
+        while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            const init = cur.instMethods.get('init');
+            if (init) return { method: init, unknownParent: false };
+            if (!cur.node.parent) return { unknownParent: false };
+            const parent = this.parentOf(cur, depth + 1);
+            if (!parent) return { unknownParent: true };
+            cur = parent;
+        }
+        return { unknownParent: false };
+    }
+
+    staticMembers(info: ClassInfo, depth = 0): Map<string, Sym> {
+        const out = new Map<string, Sym>();
+        const seen = new Set<ClassInfo>();
+        let cur: ClassInfo | undefined = info;
+        while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            for (const [k, sym] of cur.statics) {
+                if (!out.has(k)) out.set(k, sym);
+            }
+            cur = this.parentOf(cur, depth + 1);
+        }
+        return out;
+    }
+
+    instanceMembers(info: ClassInfo, depth = 0): {
+        methods: Map<string, Sym>;
+        declaredFields: Map<string, Sym>;
+        dynamicFields: Map<string, Field>;
+    } {
+        const methods = new Map<string, Sym>();
+        const declaredFields = new Map<string, Sym>();
+        const dynamicFields = new Map<string, Field>();
+        const seen = new Set<ClassInfo>();
+        let cur: ClassInfo | undefined = info;
+        while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            for (const [k, sym] of cur.instMethods) {
+                if (!methods.has(k)) methods.set(k, sym);
+            }
+            for (const [k, sym] of cur.declaredFields) {
+                if (!declaredFields.has(k) && !methods.has(k)) declaredFields.set(k, sym);
+            }
+            for (const [k, fld] of cur.instFields) {
+                if (!declaredFields.has(k) && !methods.has(k) && !dynamicFields.has(k)) dynamicFields.set(k, fld);
+            }
+            cur = this.parentOf(cur, depth + 1);
+        }
+        return { methods, declaredFields, dynamicFields };
+    }
+
+    /** `value.name`: a module's export, a dict's entry, or a class/instance member. */
     member(container: Value | undefined, name: string): Resolved | undefined {
         if (!container) return undefined;
         if (container.k === 'module') {
@@ -91,18 +180,68 @@ export class Inference {
             if (field) return { k: 'field', field, frozen: container.frozen };
             return container.open ? undefined : { k: 'missing-member', container, name };
         }
+        if (container.k === 'class') {
+            if (name.startsWith('__')) return undefined;
+            const seen = new Set<ClassInfo>();
+            let cur: ClassInfo | undefined = container.info;
+            let unknownParent = false;
+            while (cur && !seen.has(cur)) {
+                seen.add(cur);
+                const s = cur.statics.get(name);
+                if (s) return { k: 'sym', sym: s };
+                if (cur.node.parent) {
+                    const p = this.parentOf(cur, 0);
+                    if (!p) { unknownParent = true; break; }
+                    cur = p;
+                } else {
+                    cur = undefined;
+                }
+            }
+            return unknownParent ? undefined : { k: 'missing-member', container, name };
+        }
+        if (container.k === 'instance') {
+            const seen = new Set<ClassInfo>();
+            let cur: ClassInfo | undefined = container.info;
+            while (cur && !seen.has(cur)) {
+                seen.add(cur);
+                if (name !== 'init') {
+                    const m = cur.instMethods.get(name);
+                    if (m) return { k: 'sym', sym: m };
+                }
+                const df = cur.declaredFields.get(name);
+                if (df) return { k: 'sym', sym: df };
+                const fld = cur.instFields.get(name);
+                if (fld) return { k: 'field', field: fld, frozen: false };
+                cur = this.parentOf(cur, 0);
+            }
+            return undefined;
+        }
         return undefined;
     }
 
     /**
-     * Resolve a dotted chain typed so far (`a.b.c`), for places where the
+     * Resolve a dotted chain typed so far (`a.b.c`, `self.x`, `super.m`), for places where the
      * code around the cursor does not parse.
      */
     chain(file: FileAnalysis, names: string[], offset: number): { resolved?: Resolved; value?: Value } {
         if (names.length === 0) return {};
-        let resolved = this.resolveTarget(file, file.lookup(names[0], offset));
-        let value = this.valueOfResolved(resolved);
-        for (let i = 1; i < names.length; i++) {
+        let resolved: Resolved | undefined;
+        let value: Value | undefined;
+        let startIdx = 1;
+        if (names[0] === 'self') {
+            const sc = file.selfClassAt(offset);
+            value = sc ? { k: 'instance', info: sc.cls } : undefined;
+        } else if (names[0] === 'super') {
+            const sc = file.selfClassAt(offset);
+            if (!sc || !sc.allowSuper || names.length < 2) return {};
+            resolved = this.superMember(sc.cls, names[1], 0);
+            value = this.valueOfResolved(resolved);
+            startIdx = 2;
+        } else {
+            resolved = this.resolveTarget(file, file.lookup(names[0], offset));
+            value = this.valueOfResolved(resolved);
+        }
+        for (let i = startIdx; i < names.length; i++) {
             resolved = this.member(value, names[i]);
             value = this.valueOfResolved(resolved);
         }
@@ -129,7 +268,18 @@ export class Inference {
         if (depth > MAX_DEPTH || this.busy.has(sym)) return undefined;
         switch (sym.kind) {
             case 'proc':
+            case 'method':
                 return { k: 'proc', sym };
+            case 'class':
+                return sym.classInfo ? { k: 'class', info: sym.classInfo } : undefined;
+            case 'field': {
+                this.busy.add(sym);
+                try {
+                    return sym.init ? this.valueOf(sym.file, sym.init, depth + 1) : undefined;
+                } finally {
+                    this.busy.delete(sym);
+                }
+            }
             case 'import': {
                 const file = this.src.moduleOf(sym);
                 return file ? { k: 'module', file } : undefined;
@@ -153,10 +303,11 @@ export class Inference {
                     }
                     if (it && it.k === 'type' && it.type === 'string') return { k: 'type', type: 'string' };
                     if (sym.iter.type === 'range') return { k: 'type', type: 'int' };
-                    if (sym.iter.type === 'list' && sym.iter.elems.length > 0) {
+                    if (sym.iter.type === 'list' && sym.iter.elems.length > 0 && !sym.iter.elems.some((x) => x.type === 'spread')) {
                         const kinds = sym.iter.elems.map((e) => this.valueOf(sym.file, e, depth + 1));
                         const first = kinds[0];
                         if (first && first.k === 'type' && kinds.every((v) => v && v.k === 'type' && v.type === first.type)) return first;
+                        if (first && first.k === 'instance' && kinds.every((v) => v && v.k === 'instance' && v.info === first.info)) return first;
                     }
                     return undefined;
                 } finally {
@@ -206,14 +357,32 @@ export class Inference {
             case 'list_comp':
             case 'range':
                 return { k: 'type', type: 'list' };
+            case 'dict_comp':
+                return { k: 'type', type: 'dict' };
+            case 'spread':
+                return this.valueOf(file, e.expr, depth + 1);
+            case 'self': {
+                const cls = file.selfClasses.get(e);
+                return cls ? { k: 'instance', info: cls } : undefined;
+            }
+            case 'super_call': {
+                const cls = file.superClasses.get(e);
+                const r = cls ? this.superMember(cls, e.method.name, depth + 1) : undefined;
+                return r && r.k === 'sym' ? this.returnOf(r.sym, depth + 1) : undefined;
+            }
             case 'ternary': {
                 const a = this.valueOf(file, e.then, depth + 1);
                 const b = this.valueOf(file, e.otherwise, depth + 1);
                 if (a && b && a.k !== 'dict' && sameShape(a, b)) return a;
                 return undefined;
             }
+            case 'coalesce': {
+                const a = this.valueOf(file, e.left, depth + 1);
+                if (a && !(a.k === 'type' && a.type === 'none')) return a;
+                return this.valueOf(file, e.right, depth + 1);
+            }
             case 'dict':
-                return dictValue(file, e, false);
+                return this.dictValue(file, e, false, depth);
             case 'id': {
                 const t = file.idTargets.get(e);
                 if (!t) return undefined;
@@ -282,16 +451,40 @@ export class Inference {
                 }
                 const callee = this.valueOf(file, e.callee, depth + 1);
                 if (callee && callee.k === 'proc') return this.returnOf(callee.sym, depth + 1);
+                if (callee && callee.k === 'class') return { k: 'instance', info: callee.info };
+                if (callee && callee.k === 'instance') {
+                    const m = this.instanceMethod(callee.info, '__call__', depth + 1);
+                    if (m) return this.returnOf(m, depth + 1);
+                }
                 return undefined;
             }
         }
+    }
+
+    private dictValue(file: FileAnalysis, e: DictExpr, frozen: boolean, depth: number): Value {
+        const fields = new Map<string, Field>();
+        let open = false;
+        for (const p of e.pairs) {
+            if (p.spread) {
+                const sv = this.valueOf(file, p.expr, depth + 1);
+                if (sv && sv.k === 'dict') {
+                    for (const [k, fld] of sv.fields) fields.set(k, fld);
+                    if (sv.open) open = true;
+                } else {
+                    open = true;
+                }
+            } else {
+                fields.set(p.key.name, { name: p.key.name, span: p.key, value: p.value, file });
+            }
+        }
+        return { k: 'dict', fields, frozen, open };
     }
 
     private binary(file: FileAnalysis, op: string, l: Expr, r: Expr, depth: number): Value | undefined {
         switch (op) {
             case 'and': case 'or':
             case 'eq': case 'ne': case 'lt': case 'le': case 'gt': case 'ge':
-            case 'in': case 'not_in':
+            case 'in': case 'not_in': case 'is': case 'is_not':
                 return { k: 'type', type: 'bool' };
             case 'div':
                 return { k: 'type', type: 'float' };
@@ -306,6 +499,16 @@ export class Inference {
             if (ta === 'string' || tb === 'string') return { k: 'type', type: 'string' };
             if (ta === 'list' && tb === 'list') return { k: 'type', type: 'list' };
         }
+        if (op === 'pow') {
+            if ((ta === 'float' && (tb === 'int' || tb === 'float')) || (tb === 'float' && ta === 'int')) {
+                return { k: 'type', type: 'float' };
+            }
+            if (ta === 'int' && tb === 'int') {
+                if (r.type === 'unary' && r.op === 'neg') return { k: 'type', type: 'float' };
+                return { k: 'type', type: 'int' };
+            }
+            return undefined;
+        }
         if (ta === 'int' && tb === 'int') return { k: 'type', type: 'int' };
         if ((ta === 'float' && (tb === 'int' || tb === 'float')) || (tb === 'float' && ta === 'int')) {
             return { k: 'type', type: 'float' };
@@ -313,10 +516,10 @@ export class Inference {
         return undefined;
     }
 
-    /** What a proc hands back, when every `return` that says anything agrees. */
+    /** What a proc or method hands back, when every `return` that says anything agrees. */
     returnOf(sym: Sym, depth: number): Value | undefined {
         if (this.returnCache.has(sym)) return this.returnCache.get(sym);
-        if (depth > MAX_DEPTH || this.busy.has(sym) || !sym.node || (sym.node.type !== 'func' && sym.node.type !== 'anon_func')) return undefined;
+        if (depth > MAX_DEPTH || this.busy.has(sym) || !sym.node || (sym.node.type !== 'func' && sym.node.type !== 'anon_func' && sym.node.type !== 'method')) return undefined;
         this.busy.add(sym);
         let result: Value | undefined;
         try {
@@ -348,15 +551,9 @@ function sameShape(a: Value, b: Value): boolean {
     if (a.k === 'type' && b.k === 'type') return a.type === b.type;
     if (a.k === 'proc' && b.k === 'proc') return a.sym === b.sym;
     if (a.k === 'module' && b.k === 'module') return a.file === b.file;
+    if (a.k === 'class' && b.k === 'class') return a.info === b.info;
+    if (a.k === 'instance' && b.k === 'instance') return a.info === b.info;
     return true;
-}
-
-function dictValue(file: FileAnalysis, e: DictExpr, frozen: boolean): Value {
-    const fields = new Map<string, Field>();
-    for (const p of e.pairs) {
-        if (!fields.has(p.key.name)) fields.set(p.key.name, { name: p.key.name, span: p.key, value: p.value, file });
-    }
-    return { k: 'dict', fields, frozen, open: false };
 }
 
 function collectReturns(stmts: Stmt[], out: Expr[]): void {
@@ -383,7 +580,8 @@ function collectReturns(stmts: Stmt[], out: Expr[]): void {
                 break;
             case 'try':
                 collectReturns(s.body.stmts, out);
-                collectReturns(s.handler.stmts, out);
+                if (s.handler) collectReturns(s.handler.stmts, out);
+                if (s.finallyBody) collectReturns(s.finallyBody.stmts, out);
                 break;
             default:
                 break;
@@ -391,7 +589,7 @@ function collectReturns(stmts: Stmt[], out: Expr[]): void {
     }
 }
 
-/** A short name for a value, for hovers: "int", "dict", "module". */
+/** A short name for a value, for hovers: "int", "dict", "module", or a class name. */
 export function describeValue(v: Value | undefined): string | undefined {
     if (!v) return undefined;
     switch (v.k) {
@@ -403,6 +601,10 @@ export function describeValue(v: Value | undefined): string | undefined {
             return 'module';
         case 'dict':
             return v.frozen ? 'frozen dict' : 'dict';
+        case 'class':
+            return 'class ' + v.info.sym.name;
+        case 'instance':
+            return v.info.sym.name;
     }
 }
 

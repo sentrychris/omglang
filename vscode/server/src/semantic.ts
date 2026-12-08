@@ -5,7 +5,7 @@
 import { FileAnalysis, Occurrence } from './analysis';
 import { positionAt } from './lexer';
 
-export const TOKEN_TYPES = ['namespace', 'function', 'method', 'variable', 'parameter', 'property'] as const;
+export const TOKEN_TYPES = ['namespace', 'function', 'method', 'variable', 'parameter', 'property', 'class'] as const;
 export const TOKEN_MODIFIERS = ['declaration', 'defaultLibrary', 'readonly', 'global'] as const;
 
 type TokenType = typeof TOKEN_TYPES[number];
@@ -25,6 +25,12 @@ function classify(file: FileAnalysis, occ: Occurrence): [TokenType, TokenModifie
             switch (sym.kind) {
                 case 'proc':
                     return ['function', mods];
+                case 'class':
+                    return ['class', mods];
+                case 'method':
+                    return ['method', mods];
+                case 'field':
+                    return ['property', mods];
                 case 'import':
                     return ['namespace', mods];
                 case 'param':
@@ -51,6 +57,8 @@ function classify(file: FileAnalysis, occ: Occurrence): [TokenType, TokenModifie
             return ['variable', mods];
         case 'member':
             return [occ.call ? 'method' : 'property', mods];
+        case 'super_member':
+            return ['method', mods];
         case 'key':
             return ['property', mods];
         case 'unresolved':

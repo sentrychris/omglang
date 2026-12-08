@@ -55,7 +55,15 @@ y := 7           # ERROR: y is not declared
 Compound assignment (`+=`, `-=`, `*=`, `/=`, `//=`, `%=`, `&=`, `|=`,
 `^=`, `<<=`, `>>=`) works on variables, dict attributes (`d.count += 1`),
 and indexed slots (`xs[i] += 1`), evaluating the target object and index
-only once.
+only once. Lists and byte lists also support **destructuring**
+declarations and simultaneous swaps (including nested patterns and `_`
+wildcards):
+
+```omg
+alloc [first, _, last] := [10, 20, 30]
+[first, last] := [last, first]      # simultaneous swap without a temp
+alloc [head, [mid, _]] := [1, [2, 3]]
+```
 
 This catches typos. Without `alloc`, a misspelled name like `cont` instead
 of `count` would either silently create a new binding or shadow the outer
@@ -90,17 +98,27 @@ if x > 0 {
     emit "zero"
 }
 
+match status {                     # structural `==` dispatch; subject evaluated once
+    case 200, 201 { emit "ok" }
+    case 404 { emit "not found" }
+    else { emit "other" }
+}
+
 loop x < 100 {
     x += 1
     if x % 2 == 0 { continue }     # back to the test
     if x == 51 { break }
 }
 
+for k in 0..5 {                    # zero-allocation range loop (`..` excl, `..=` incl)
+    emit k
+}
+
 for item in [1, 2, 3] {            # lists, byte lists, strings, or dict keys
     emit item
 }
 
-for i, item in ["a", "b"] {        # (index, item) on lists, byte lists, and strings
+for i, item in ["a", "b"] {        # (index, item) on lists, byte lists, ranges, and strings
     emit f"{i}: {item}"
 }
 
@@ -108,16 +126,55 @@ for k, v in {a: 1, b: 2} {         # (key, value) on dicts, in insertion order
     emit f"{k}={v}"
 }
 
+for [a, b] in [[1, 2], [3, 4]] {   # destructuring in `for` (nested patterns & `_` ok)
+    emit a + b
+}
+
 if not ready { emit "waiting" }
 ```
 
 There's no `while`: `loop` is the while. Both `elif` and `else if` work,
-and newlines are allowed before `elif`, `else`, and `except`. `for x in xs`
-evaluates `xs` once; on a dict `for k in d` iterates its keys in insertion
-order, `for k, v in d` yields `(key, value)` pairs, and `for i, v in xs`
-yields `(index, item)` on lists, byte lists, and strings. `not` binds
-looser than a comparison and tighter than `and`, so `not a == b and c`
-is `(not (a == b)) and c`.
+and newlines are allowed before `elif`, `else`, `except`, and `finally`.
+`match` tests comma-separated `case` expressions left-to-right with `==`
+and runs the optional `else` arm if none match. `for x in xs` evaluates
+`xs` once; ranges `a..b` and `a..=b` iterate directly without allocating
+a list, dicts iterate in insertion order, and destructuring patterns work
+in both 1-variable (`for [a, b] in pairs`) and 2-variable
+(`for i, [a, b] in pairs`) loops. `not` binds looser than a comparison
+and tighter than `and`, so `not a == b and c` is `(not (a == b)) and c`.
+
+## Expressions: ranges, membership, pipes & coalescing
+
+OMG packs expressive, composable operators that all compile down to its
+core bytecode with zero extra runtime overhead:
+
+```omg
+# Ranges (`..` half-open, `..=` inclusive) & membership (`in` / `not in`)
+emit 1..=5                         # [1, 2, 3, 4, 5]
+emit 3 in 1..5                     # true  (O(1) bounds check, no list allocated)
+emit "ell" in "hello"              # true  (substring test; dict key / list scan too)
+emit "z" not in {a: 1, b: 2}       # true
+
+# Exponentiation (`**`, right-associative, same rules as `pow`)
+emit 2 ** 10                       # 1024
+emit 2 ** 3 ** 2                   # 512   (2 ** (3 ** 2))
+emit 9.0 ** 0.5                    # 3.0
+
+# Ternary conditional (`?:`) & nullish coalescing (`??`)
+alloc label := score >= 70 ? "pass" : "retry"
+alloc port := configured_port ?? 8080   # only `none` triggers fallback (`0`, `false`, `""` kept)
+
+# Pipe operator (`|>`): feeds the left value as the first argument on the right
+proc dbl(x) { return x * 2 }
+proc add(a, b) { return a + b }
+emit 5 |> dbl |> add(3)            # 13    (add(dbl(5), 3))
+emit ["a", "b", "c"] |> list_join("-")  # a-b-c
+```
+
+`??` short-circuits (its right-hand side is evaluated only when the left
+is `none`). `|>` works with procs, builtins, static module calls
+(`data |> json.pretty(2)`), closures, anonymous procs, classes, and
+callable objects.
 
 ## Functions
 
@@ -203,6 +260,83 @@ Running out is not a crash anywhere: it raises
 `RuntimeError: maximum recursion depth exceeded`, which `try` /
 `except` can catch.
 
+## Classes & inheritance
+
+OMG has first-class single-inheritance classes with implicit `self`,
+per-instance field defaults, `super`, `static` members, callable objects
+(`__call__`), and `is` / `is not` instance checks:
+
+```omg
+class Shape {
+    static alloc created := 0
+    alloc color := "indigo"            # fresh default evaluated per instance
+
+    proc init(name, color) {           # `self` is implicit — don't list it as a param
+        self.name := name
+        self.color := color ?? self.color
+        Shape.created += 1
+    }
+
+    proc area() { return 0.0 }
+    proc describe() { return f"{self.name} ({self.color}): {self.area()}" }
+    static proc total() { return Shape.created }
+}
+
+class Rect extends Shape {
+    proc init(w, h) {
+        super.init("Rect", "teal")     # calls parent init bound to `self`
+        self.w := w
+        self.h := h
+    }
+
+    proc area() { return float(self.w * self.h) }
+}
+
+class Square extends Rect {
+    proc init(side) {
+        super.init(side, side)
+        self.name := "Square"
+    }
+
+    proc describe() {
+        return f"[square] {super.describe()}"
+    }
+}
+
+class Scaler {
+    proc init(k) { self.k := k }
+    proc __call__(shape) { return shape.area() * self.k }
+}
+
+alloc sq := Square(5)
+emit sq.describe()                     # [square] Square (teal): 25.0
+emit sq is Square                      # true
+emit sq is Rect                        # true
+emit sq is Shape                       # true
+emit sq is not Scaler                  # true
+alloc double_area := Scaler(2.0)
+emit sq |> double_area                 # 50.0
+emit Shape.total()                     # 1
+```
+
+Key properties:
+
+- **Implicit `self` and bound methods**: instance methods receive `self`
+  automatically, and referencing `sq.describe` produces a bound method
+  closure that keeps its `self`.
+- **Per-instance defaults**: `alloc tags := []` inside a class body
+  creates a fresh list for every new instance (no shared mutable-default
+  trap), evaluated in parent-to-child order before `init`.
+- **Inherited `init`**: if a subclass omits `proc init`, it inherits its
+  nearest parent's constructor automatically.
+- **First-class & callable**: classes are runtime values (you can assign
+  them, return them from procs, pass them to `|>`, or extend a dynamic
+  base expression). Any class defining `proc __call__(...)` produces
+  directly callable instances.
+
+See [`examples/oop_shapes.omg`](../examples/oop_shapes.omg) for a full
+runnable walkthrough.
+
 ## Strings
 
 ```omg
@@ -211,6 +345,7 @@ emit length(s)             # 5
 emit s[0]                  # h
 emit s[:2]                 # he     (omitted start defaults to 0)
 emit s[1:4]                # ell
+emit s[::-1]               # olleh  (3-arg stepped slice: step -1 reverses)
 emit s + " world"          # hello world
 emit f"greeting: {s}!"     # greeting: hello!
 emit str_find(s, "ll")     # 2
@@ -247,13 +382,24 @@ emit length(xs)            # 3
 emit xs[0]                 # 1
 emit xs[-1]                # 3 (negative indices count from end)
 emit xs[:2]                # [1, 2] (`xs[:]` copies the whole list)
+emit xs[::2]               # [1, 3] (3-arg slice step; `xs[::-1]` reverses)
 emit xs + [4, 5]           # [1, 2, 3, 4, 5] (fresh list)
+emit [0, *xs, *4..6]       # [0, 1, 2, 3, 4, 5] (spread lists, byte lists, ranges)
 xs[0] := 99                # in-place mutation
 emit xs                    # [99, 2, 3]
 append(xs, 4)              # in-place push, amortized O(1)
 emit list_pop(xs)          # 4 (in-place pop; optional index arg)
 list_truncate(xs, 2)       # in-place shrink to at most 2 items
 emit xs                    # [99, 2]
+```
+
+**List comprehensions** build filtered/transformed lists concisely over
+any iterable (including 2-variable and destructuring forms, with scoped
+loop variables):
+
+```omg
+emit [x * x for x in 1..=5 if x % 2 == 1]           # [1, 9, 25]
+emit [a + b for [a, b] in [[1, 2], [3, 4]]]         # [3, 7]
 ```
 
 ## Byte lists
@@ -306,24 +452,37 @@ emit dict_keys(d)          # [name, email]
 for k, v in d {
     emit f"{k}: {v}"
 }
+
+# Spread (`**`) merges dicts into a new mutable dict (later keys win):
+alloc merged := {**d, role: "architect", name: "Ada Lovelace"}
+
+# Dict comprehensions:
+alloc squares := {f"n{i}": i * i for i in 1..=3}    # {n1: 1, n2: 4, n3: 9}
+alloc doubled := {k: v * 2 for k, v in {a: 1, b: 2} if v > 1}
 ```
 
 `d.x` and `d["x"]` are interchangeable; the key is always a string.
 `dict_delete(d, k)` removes a key in place and returns `true` if it was
 present or `false` if absent (`FrozenWriteError` on a frozen dict).
 
-## Try / except
+## Try / except / finally
 
 ```omg
 try {
     alloc result := 10 // 0
 } except err {
     emit "caught: " + err   # caught: ZeroDivisionError: integer division or modulo by zero
+} finally {
+    emit "always runs"
 }
 ```
 
-`except` may appear on the same line as `}` or on the next line. `err`
-is a string with the formatted error: `"<Kind>: <message>"`.
+`except` and `finally` may appear on the same line as `}` or on the next
+line. `err` is a string with the formatted error: `"<Kind>: <message>"`,
+and `except` is optional when `finally` is present (`try { ... } finally { ... }`).
+A `finally` block always executes on normal exit, after `except`, before
+re-raising an uncaught error (preserving its exact error kind), and on
+`return`, `break`, or `continue`.
 
 The error kinds you'll see: `RuntimeError`, `TypeError`, `ValueError`,
 `IndexError`, `KeyError`, `ZeroDivisionError`, `AssertionError`,
@@ -363,6 +522,35 @@ import alias (`math.is_prime(97)`) compile directly to a direct call
 with no dict-lookup overhead. Run `omg --check file.omg` to statically
 check undefined names and static-module exports/arities without running.
 
+## The standard library (`std/`)
+
+OMG ships a **16-module, zero-dependency standard library** written in
+pure OMG under [`std/`](../std/). Import any module with
+`import "std/<name>" as <alias>` (the `.omg` extension is optional):
+
+| Module | Highlights |
+| ------ | ---------- |
+| `std/str` | `trim`, `split`, `split_lines`, `replace_all`, `starts_with`, `ends_with`, `to_upper`/`to_lower`, padding, predicates |
+| `std/list` | `map`, `filter`, `reduce`, `any`/`all`, stable O(N log N) `sort`/`sort_by`, `binary_search`, `chunk`, `zip`, `unique`, `group_by` |
+| `std/dict` | `keys`, `values`, `items`, `get`, `merge`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
+| `std/math` | Constants (`PI`, `TAU`, `E`), `clamp`, `gcd`/`lcm`, `is_prime`, `exp`/`log2`/`log10`, inverse trig, `mean`/`median`/`stddev`, `make_rng` |
+| `std/path` | Cross-platform POSIX/Windows `normalize`, `join`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `is_abs` |
+| `std/test` | Lightweight `suite(name)` test runner (`check`, `eq`, `ne`, `approx`, `raises`, `summary`, `finish`) |
+| `std/json` | RFC 8259 `parse`, `stringify`, and `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
+| `std/bytes` | Hex & RFC 4648 Base64 codecs, LE/BE `u16`/`u32`/`u64` pack/read/write, `concat`, `find`, `xor` |
+| `std/crypto` | FIPS 180-4 `sha256`/`sha256_hex`, RFC 2104 `hmac_sha256`/`hmac_sha256_hex`, `crc32`, `fnv1a_64`, `constant_time_eq` |
+| `std/csv` | RFC 4180 `parse`, `parse_dicts`, `stringify`, and custom-delimiter variants |
+| `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` |
+| `std/cli` | Declarative CLI flag & option parser `make_parser(name, description)` (`--long`, `-s`, `-vf`, `--no-flag`, typed values, `--help`) |
+| `std/heap` | Binary heap & priority queue `make_heap`, `make_min_heap`, `make_max_heap`, `heap_sort`, `nlargest`, `nsmallest` |
+| `std/set` | Insertion-ordered, cross-type-safe hash set `make`, `from_list`, `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
+| `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` |
+| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints) |
+
+See [`examples/stdlib_tour.omg`](../examples/stdlib_tour.omg) for a
+pipeline combining `toml`, `cli`, `regex`, `set`, `heap`, `url`,
+`crypto`, and `json`.
+
 ## Built-in functions
 
 The full list, grouped by area. Argument counts in parens.
@@ -401,7 +589,8 @@ or a byte list from a binary handle),
 `file_close(h)`,
 `file_exists(p)`, `file_size(p)`, `file_mtime(p)` (ms since 1970),
 `is_dir(p)`, `read_dir(p)` (sorted list of names),
-`make_dir(p)` (mkdir -p), `chmod(p, mode)` (permission bits; on
+`make_dir(p)` (mkdir -p), `file_remove(p)` (delete a file),
+`file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
 Windows it only checks that the file exists)
 
 **Errors**
@@ -443,7 +632,8 @@ Ctrl-C or SIGTERM; from the first call on they are counted instead of
 ending it),
 `subprocess(argv_list)` (run a child, return its exit code; a program
 that cannot be started raises a catchable `ValueError`),
-`exit(code)`, `getpid()`, `executable_path()` (absolute path of the
+`exit(code)`, `getpid()`, `env_get(name)` (environment variable string or `none`),
+`executable_path()` (absolute path of the
 native OMG executable running the program, or `false` when there is
 none, as in the browser)
 
@@ -521,22 +711,20 @@ proc sort(xs) {
 }
 ```
 
-### Map (no built-in `map()` — write the loop)
+### Map & comprehensions (`std/list` also provides `map`, `filter`, `sort`)
 
 ```omg
-proc map(f, xs) {
-    alloc out := []
-    for x in xs {
-        append(out, f(x))
-    }
-    return out
-}
+# With a list comprehension:
+emit [x * x for x in [1, 2, 3]]                 # [1, 4, 9]
 
-emit map(proc(x) { return x * x }, [1, 2, 3])   # [1, 4, 9]
+# Or using std/list:
+import "std/list" as list
+emit list.map([1, 2, 3], proc(x) { return x * x })   # [1, 4, 9]
 ```
 
 ## Read next
 
 - [04-pipeline.md](04-pipeline.md) — what happens between `.omg` and `./foo`
-- [examples/](../examples/) — 19 working programs of varying size,
-  from `hello_world.omg` to the spinning ASCII `donut.omg`
+- [examples/](../examples/) — 22 working programs of varying size,
+  from `hello_world.omg` to `oop_shapes.omg`, `stdlib_tour.omg`, and the
+  spinning ASCII `donut.omg`

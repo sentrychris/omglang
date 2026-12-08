@@ -2,6 +2,7 @@
 
 import * as path from 'path';
 
+import { ForTarget, isDestrPattern } from './ast';
 import { FileAnalysis, Sym } from './analysis';
 import { BuiltinDoc, GlobalDoc, RawOpDoc } from './builtins';
 import { Inference, Resolved, Value, describeValue } from './infer';
@@ -113,12 +114,22 @@ function groupBits(bits: string): string {
 // ---- Things the user wrote ---------------------------------------------------
 
 export function signatureOf(sym: Sym): string {
+    if (sym.kind === 'method') {
+        return (sym.isStatic ? 'static ' : '') + 'proc ' + sym.name + '(' + (sym.params ?? []).map((p) => p.name).join(', ') + ')';
+    }
     const name = sym.node?.type === 'anon_func' ? '' : ' ' + sym.name;
     return 'proc' + name + '(' + (sym.params ?? []).map((p) => p.name).join(', ') + ')';
 }
 
 function callableLabel(sym: Sym): string {
-    return sym.node?.type === 'anon_func' ? signatureOf(sym) : signatureOf(sym).slice(5);
+    if (sym.node?.type === 'anon_func') return signatureOf(sym);
+    if (sym.kind === 'method') return sym.name + '(' + (sym.params ?? []).map((p) => p.name).join(', ') + ')';
+    return signatureOf(sym).slice(5);
+}
+
+function formatForTarget(t: ForTarget): string {
+    if (!isDestrPattern(t)) return t.name;
+    return '[' + t.items.map((it) => (it.type === 'id' ? it.name.name : formatForTarget(it))).join(', ') + ']';
 }
 
 function ownerLabel(owner: Sym | undefined): string {
@@ -156,9 +167,34 @@ function valueNote(infer: Inference, v: Value | undefined): string | undefined {
             });
             return 'Keys: ' + shown.join(', ') + (keys.length > 16 ? ', …' : '');
         }
+        case 'class':
+            return 'Holds the class `' + v.info.sym.name + '`.';
+        case 'instance':
+            return 'Instance of `' + v.info.sym.name + '`.';
         case 'type':
             return undefined;
     }
+}
+
+function renderReturnNote(infer: Inference, ret: Value | undefined): string | undefined {
+    if (!ret) return undefined;
+    if (ret.k === 'dict') {
+        const note = valueNote(infer, ret);
+        return '**Returns** a ' + (ret.frozen ? 'frozen dict' : 'dict') + (note ? '. ' + note : '');
+    }
+    if (ret.k === 'proc') {
+        return '**Returns** the ' + (ret.sym.global ? 'proc' : 'closure') + ' `' + callableLabel(ret.sym) + '`';
+    }
+    if (ret.k === 'instance') {
+        return '**Returns** an instance of `' + ret.info.sym.name + '`';
+    }
+    if (ret.k === 'class') {
+        return '**Returns** class `' + ret.info.sym.name + '`';
+    }
+    if (ret.k === 'type') {
+        return '**Returns** ' + ret.type;
+    }
+    return undefined;
 }
 
 function paramDoc(procDoc: string | undefined, name: string): string | undefined {
@@ -187,17 +223,52 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
                 out.push('*nested proc in `' + ownerLabel(sym.owner) + '`, a closure' + elsewhere + '*');
             }
             if (sym.doc) out.push('', prose(sym.doc));
-            const ret = infer.returnOf(sym, 0);
-            if (ret) {
-                if (ret.k === 'dict') {
-                    const note = valueNote(infer, ret);
-                    out.push('', '**Returns** a ' + (ret.frozen ? 'frozen dict' : 'dict') + (note ? '. ' + note : ''));
-                } else if (ret.k === 'proc') {
-                    out.push('', '**Returns** the ' + (ret.sym.global ? 'proc' : 'closure') + ' `' + callableLabel(ret.sym) + '`');
-                } else if (ret.k === 'type') {
-                    out.push('', '**Returns** ' + ret.type);
+            const retNote = renderReturnNote(infer, infer.returnOf(sym, 0));
+            if (retNote) out.push('', retNote);
+            break;
+        }
+        case 'class': {
+            const clsNode = sym.node?.type === 'class' ? sym.node : undefined;
+            const parentText = clsNode?.parent
+                ? ' extends ' + oneLine(file.text.slice(clsNode.parent.start, clsNode.parent.end), 40)
+                : '';
+            out.push(omg('class ' + sym.name + parentText));
+            out.push('*' + (sym.global ? 'class' : 'local class in `' + ownerLabel(sym.owner) + '`') + elsewhere + '*');
+            if (sym.doc) out.push('', prose(sym.doc));
+            if (sym.classInfo) {
+                const info = sym.classInfo;
+                const init = infer.classInit(info, 0).method;
+                if (init) {
+                    out.push('', '**Constructor** `' + sym.name + '(' + (init.params ?? []).map((p) => p.name).join(', ') + ')`');
                 }
+                const methods = [...info.instMethods.values()].map((m) => '`' + callableLabel(m) + '`');
+                const fields = [...info.declaredFields.keys()].map((k) => '`' + k + '`');
+                const statics = [...info.statics.values()].map((s) =>
+                    s.kind === 'method' ? '`' + callableLabel(s) + '`' : '`' + s.name + '`'
+                );
+                if (fields.length > 0) out.push('', '**Fields** ' + fields.slice(0, 24).join(', ') + (fields.length > 24 ? ', …' : ''));
+                if (methods.length > 0) out.push('', '**Methods** ' + methods.slice(0, 24).join(', ') + (methods.length > 24 ? ', …' : ''));
+                if (statics.length > 0) out.push('', '**Static** ' + statics.slice(0, 24).join(', ') + (statics.length > 24 ? ', …' : ''));
             }
+            break;
+        }
+        case 'method': {
+            out.push(omg(signatureOf(sym)));
+            out.push('*' + (sym.isStatic ? 'static method' : 'method') + ' of `' + ownerLabel(sym.owner) + '`' + elsewhere + '*');
+            if (sym.doc) out.push('', prose(sym.doc));
+            const retNote = renderReturnNote(infer, infer.returnOf(sym, 0));
+            if (retNote) out.push('', retNote);
+            break;
+        }
+        case 'field': {
+            const init = sym.init ? file.text.slice(sym.init.start, sym.init.end) : '…';
+            out.push(omg((sym.isStatic ? 'static ' : '') + 'alloc ' + sym.name + ' := ' + oneLine(init)));
+            const v = infer.valueOfSym(sym, 0);
+            const t = describeValue(v);
+            out.push('*' + (sym.isStatic ? 'static field' : 'field') + ' of `' + ownerLabel(sym.owner) + '`' + (t && t !== 'proc' ? ' · ' + t : '') + elsewhere + '*');
+            if (sym.doc) out.push('', prose(sym.doc));
+            const note = valueNote(infer, v);
+            if (note) out.push('', note);
             break;
         }
         case 'var': {
@@ -231,12 +302,15 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
             if (mod && mod.k === 'module') {
                 out.push('*module · ' + fileLabel(mod.file) + '*');
                 const procs: string[] = [];
+                const classes: string[] = [];
                 const vars: string[] = [];
                 for (const s of mod.file.exports.values()) {
                     if (s.kind === 'proc') procs.push('`' + signatureOf(s).slice(5) + '`');
+                    else if (s.kind === 'class') classes.push('`' + s.name + '`');
                     else vars.push('`' + s.name + '`');
                 }
                 if (procs.length > 0) out.push('', '**Procs** ' + procs.slice(0, 40).join(', ') + (procs.length > 40 ? ', …' : ''));
+                if (classes.length > 0) out.push('', '**Classes** ' + classes.slice(0, 40).join(', ') + (classes.length > 40 ? ', …' : ''));
                 if (vars.length > 0) out.push('', '**Variables** ' + vars.slice(0, 40).join(', ') + (vars.length > 40 ? ', …' : ''));
                 if (vars.length > 0) out.push('', 'Variables are copied when the import runs; the alias is read-only.');
             } else {
@@ -245,15 +319,26 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
             break;
         }
         case 'loopvar': {
-            const iter = sym.iter ? oneLine(file.text.slice(sym.iter.start, sym.iter.end), 48) : '…';
-            const isComp = sym.node?.type === 'list_comp';
-            const head = sym.node && (sym.node.type === 'for' || sym.node.type === 'list_comp') && sym.node.name2
-                ? 'for ' + sym.node.name.name + ', ' + sym.node.name2.name + ' in ' + iter
-                : 'for ' + sym.name + ' in ' + iter;
+            const iterExpr = sym.iter ?? (sym.node && (sym.node.type === 'for' || sym.node.type === 'list_comp' || sym.node.type === 'dict_comp') ? sym.node.iter : undefined);
+            const iter = iterExpr ? oneLine(file.text.slice(iterExpr.start, iterExpr.end), 48) : '…';
+            const isListComp = sym.node?.type === 'list_comp';
+            const isDictComp = sym.node?.type === 'dict_comp';
+            const isComp = isListComp || isDictComp;
+            let head: string;
+            if (sym.node && (sym.node.type === 'for' || sym.node.type === 'list_comp' || sym.node.type === 'dict_comp')) {
+                head = sym.node.name2
+                    ? 'for ' + formatForTarget(sym.node.name) + ', ' + formatForTarget(sym.node.name2) + ' in ' + iter
+                    : 'for ' + formatForTarget(sym.node.name) + ' in ' + iter;
+            } else {
+                head = 'for ' + sym.name + ' in ' + iter;
+            }
             out.push(omg(head));
             const t = describeValue(infer.valueOfSym(sym, 0));
             if (isComp) {
-                out.push('*comprehension variable' + (t ? ' · ' + t : '') + '*', '', 'Scoped to this list comprehension; it does not leak into the surrounding scope.');
+                out.push(
+                    '*comprehension variable' + (t ? ' · ' + t : '') + '*', '',
+                    'Scoped to this ' + (isDictComp ? 'dict' : 'list') + ' comprehension; it does not leak into the surrounding scope.'
+                );
             } else {
                 out.push('*loop variable' + (t ? ' · ' + t : '') + '*', '', 'Declared by the `for` loop; like any variable it stays visible after the loop ends.');
             }

@@ -9,15 +9,16 @@
 // warning.
 
 import {
-    AnonFuncExpr, CallExpr, DestrPattern, DictExpr, Expr, FuncStmt, IdExpr, ListCompExpr, Name,
-    Span, Stmt, isBlock
+    AnonFuncExpr, CallExpr, ClassField, ClassMethod, ClassStmt, DestrPattern, DictCompExpr, DictExpr,
+    Expr, ForTarget, FuncStmt, IdExpr, ListCompExpr, Name, SelfExpr, Span, Stmt, SuperCallExpr,
+    isBlock, isDestrPattern
 } from './ast';
 import { builtin, isBuiltin, isInternalRaiser, raiser, rawOp, reservedGlobal } from './builtins';
 import { FOREIGN_WORDS } from './language';
 import { Comment, FStrPart, LexResult, SyntaxIssue, Token, tokenize } from './lexer';
 import { parse } from './parser';
 
-export type SymKind = 'proc' | 'var' | 'param' | 'import' | 'loopvar' | 'except';
+export type SymKind = 'proc' | 'var' | 'param' | 'import' | 'loopvar' | 'except' | 'class' | 'method' | 'field';
 
 export interface Ref extends Span {
     write: boolean;
@@ -44,9 +45,9 @@ export interface Sym {
     declStart: number;
     declEnd: number;
     file: FileAnalysis;
-    /** The proc this is local to. */
+    /** The proc or class this belongs to. */
     owner?: Sym;
-    node?: Stmt | AnonFuncExpr | ListCompExpr;
+    node?: Stmt | AnonFuncExpr | ListCompExpr | DictCompExpr | ClassMethod | ClassField;
     params?: Name[];
     init?: Expr;
     /** For a loop variable: what it walks. */
@@ -60,8 +61,25 @@ export interface Sym {
     writes: number;
     /** Keys set with `name.key := value` after the declaration. */
     fields?: Map<string, Field>;
+    /** True for `static alloc` / `static proc` class members. */
+    isStatic?: boolean;
+    /** For a `class` symbol: its fields, methods and parent expression. */
+    classInfo?: ClassInfo;
     /** A top-level statement of the file itself, so an importer can see it. */
     exported: boolean;
+}
+
+export interface ClassInfo {
+    sym: Sym;
+    node: ClassStmt;
+    /** Static fields and static methods declared on this class. */
+    statics: Map<string, Sym>;
+    /** Instance fields declared with `alloc` in the class body. */
+    declaredFields: Map<string, Sym>;
+    /** Instance fields (declared or assigned via `self.name := ...`). */
+    instFields: Map<string, Field>;
+    /** Instance methods declared with `proc` in the class body. */
+    instMethods: Map<string, Sym>;
 }
 
 export type Target =
@@ -71,6 +89,7 @@ export type Target =
     | { t: 'reserved'; name: string }
     | { t: 'raw'; name: string }
     | { t: 'member'; obj: Expr; name: string }
+    | { t: 'super_member'; cls: ClassInfo; name: string }
     | { t: 'key'; dict: DictExpr; name: string }
     | { t: 'unresolved'; name: string };
 
@@ -95,14 +114,14 @@ export interface Diag extends Span {
 
 export interface ProcInfo {
     sym: Sym;
-    node: FuncStmt | AnonFuncExpr;
+    node: FuncStmt | AnonFuncExpr | ClassMethod;
     parent?: ProcInfo;
     /** Every name the proc declares at its own level. */
     locals: Map<string, Sym>;
 }
 
 export interface CompInfo {
-    node: ListCompExpr;
+    node: ListCompExpr | DictCompExpr;
     vars: Map<string, Sym>;
 }
 
@@ -138,12 +157,15 @@ export class FileAnalysis {
     readonly idTargets = new Map<IdExpr, Target>();
     readonly procs: ProcInfo[] = [];
     readonly comps: CompInfo[] = [];
+    readonly classes: ClassInfo[] = [];
+    readonly selfClasses = new Map<SelfExpr, ClassInfo>();
+    readonly superClasses = new Map<SuperCallExpr, ClassInfo>();
     readonly calls: CallSite[] = [];
     readonly imports: Sym[] = [];
     /** Uses the reserved low-level names: a file of the x86-64 runtime. */
     rawMode = false;
 
-    private readonly procByNode = new Map<FuncStmt | AnonFuncExpr, ProcInfo>();
+    private readonly procByNode = new Map<FuncStmt | AnonFuncExpr | ClassMethod, ProcInfo>();
 
     constructor(readonly uri: string, readonly text: string) {
         this.lex = tokenize(text);
@@ -179,8 +201,34 @@ export class FileAnalysis {
         this.comps.push(info);
     }
 
-    procInfo(node: FuncStmt | AnonFuncExpr): ProcInfo | undefined {
+    registerClass(info: ClassInfo): void {
+        this.classes.push(info);
+    }
+
+    procInfo(node: FuncStmt | AnonFuncExpr | ClassMethod): ProcInfo | undefined {
         return this.procByNode.get(node);
+    }
+
+    /** Innermost class context where `self` (and optionally `super`) is valid at `offset`. */
+    selfClassAt(offset: number): { cls: ClassInfo; allowSuper: boolean } | undefined {
+        let best: ClassInfo | undefined;
+        for (const c of this.classes) {
+            if (offset >= c.node.start && offset <= c.node.end) {
+                if (!best || c.node.start >= best.node.start) best = c;
+            }
+        }
+        if (!best) return undefined;
+        for (const m of best.node.instMethods) {
+            if (offset >= m.body.start && offset <= m.body.end) {
+                return { cls: best, allowSuper: best.node.parent !== null };
+            }
+        }
+        for (const fld of best.node.instFields) {
+            if (offset >= fld.init.start && offset <= fld.init.end) {
+                return { cls: best, allowSuper: false };
+            }
+        }
+        return undefined;
     }
 
     /** The innermost proc whose body holds `offset`. */
@@ -335,16 +383,25 @@ interface Scope {
     loopDepth: number;
 }
 
+interface MethodCtx {
+    allowSelf: boolean;
+    hasParent: boolean;
+    allowSuper: boolean;
+    cls?: ClassInfo;
+}
+
 class Walker {
     private readonly f: FileAnalysis;
     private readonly scopes: Scope[] = [];
-    /** Enclosing list comprehensions, innermost last, with the proc-scope depth of each. */
+    /** Enclosing list/dict comprehensions, innermost last, with the proc-scope depth of each. */
     private readonly compScopes: { vars: Map<string, Sym>; depth: number }[] = [];
     /** Enclosing nested procs, innermost last, with the scope depth of each. */
     private readonly nested: { name: string; sym: Sym; depth: number }[] = [];
     /** First top-level `proc` statement of each name: the compiler's arity table. */
     private readonly topArity = new Map<string, number>();
     private readonly topAllocated = new Set<string>();
+    private readonly topClassNames = new Set<string>();
+    private methodCtx: MethodCtx = { allowSelf: false, hasParent: false, allowSuper: false };
     private readonly lineOf: (offset: number) => number;
 
     constructor(f: FileAnalysis) {
@@ -374,6 +431,7 @@ class Walker {
         const top: Scope = { declared: new Map(), all: new Map(), loopDepth: 0 };
         this.scopes.push(top);
         this.predeclare(f.stmts, top, undefined, true);
+        this.collectTopClasses(f.stmts);
         for (const s of f.stmts) {
             if (s.type === 'func' && !this.topArity.has(s.name.name)) {
                 this.topArity.set(s.name.name, s.params.length);
@@ -382,6 +440,39 @@ class Walker {
         for (const [name, sym] of top.all) f.globals.set(name, sym);
         this.block(f.stmts);
         this.finish();
+    }
+
+    private collectTopClasses(stmts: Stmt[]): void {
+        for (const s of stmts) {
+            switch (s.type) {
+                case 'class':
+                    this.topClassNames.add(s.name.name);
+                    break;
+                case 'if':
+                    this.collectTopClasses(s.then.stmts);
+                    for (let e = s.otherwise; e; ) {
+                        if (isBlock(e)) { this.collectTopClasses(e.stmts); break; }
+                        this.collectTopClasses(e.then.stmts);
+                        e = e.otherwise;
+                    }
+                    break;
+                case 'match':
+                    for (const arm of s.arms) this.collectTopClasses(arm.body.stmts);
+                    if (s.otherwise) this.collectTopClasses(s.otherwise.stmts);
+                    break;
+                case 'loop':
+                case 'for':
+                    this.collectTopClasses(s.body.stmts);
+                    break;
+                case 'try':
+                    this.collectTopClasses(s.body.stmts);
+                    if (s.handler) this.collectTopClasses(s.handler.stmts);
+                    if (s.finallyBody) this.collectTopClasses(s.finallyBody.stmts);
+                    break;
+                default:
+                    break;
+            }
+        }
     }
 
     // ---- Declarations ---------------------------------------------------
@@ -408,6 +499,9 @@ class Walker {
                     if (sym.node === s) sym.params = s.params;
                     break;
                 }
+                case 'class':
+                    this.declareIn(scope, owner, s.name, 'class', s, direct);
+                    break;
                 case 'import': {
                     const sym = this.declareIn(scope, owner, s.alias, 'import', s, false);
                     if (sym.node === s) {
@@ -435,28 +529,35 @@ class Walker {
                     this.predeclare(s.body.stmts, scope, owner, false);
                     break;
                 case 'for': {
-                    const sym = this.declareIn(scope, owner, s.name, 'loopvar', s, false);
-                    if (sym.node === s) {
-                        sym.iter = s.iter;
-                        if (s.name2) sym.loopVarIndex = 0;
-                    }
-                    if (s.name2) {
-                        const sym2 = this.declareIn(scope, owner, s.name2, 'loopvar', s, false);
-                        if (sym2.node === s) {
-                            sym2.iter = s.iter;
-                            sym2.loopVarIndex = 1;
-                        }
-                    }
+                    this.predeclareForTarget(s.name, scope, owner, s, s.iter, s.name2 ? 0 : undefined);
+                    if (s.name2) this.predeclareForTarget(s.name2, scope, owner, s, s.iter, 1);
                     this.predeclare(s.body.stmts, scope, owner, false);
                     break;
                 }
                 case 'try':
                     this.predeclare(s.body.stmts, scope, owner, false);
                     if (s.excName) this.declareIn(scope, owner, s.excName, 'except', s, false);
-                    this.predeclare(s.handler.stmts, scope, owner, false);
+                    if (s.handler) this.predeclare(s.handler.stmts, scope, owner, false);
+                    if (s.finallyBody) this.predeclare(s.finallyBody.stmts, scope, owner, false);
                     break;
                 default:
                     break;
+            }
+        }
+    }
+
+    private predeclareForTarget(
+        target: ForTarget, scope: Scope, owner: ProcInfo | undefined, stmt: Stmt, iter: Expr, idx?: 0 | 1
+    ): void {
+        if (isDestrPattern(target)) {
+            for (const nm of collectPatternNames(target)) {
+                this.declareIn(scope, owner, nm, 'loopvar', stmt, false);
+            }
+        } else {
+            const sym = this.declareIn(scope, owner, target, 'loopvar', stmt, false);
+            if (sym.node === stmt) {
+                sym.iter = iter;
+                if (idx !== undefined) sym.loopVarIndex = idx;
             }
         }
     }
@@ -472,9 +573,9 @@ class Walker {
             declStart: node.start, declEnd: node.end,
             file: f, owner: owner?.sym, node,
             refs: [], reads: 0, writes: 0,
-            exported: owner === undefined && direct && (kind === 'var' || kind === 'proc')
+            exported: owner === undefined && direct && (kind === 'var' || kind === 'proc' || kind === 'class')
         };
-        if (kind === 'proc' || kind === 'var') sym.doc = docComment(f, node);
+        if (kind === 'proc' || kind === 'var' || kind === 'class') sym.doc = docComment(f, node);
         scope.all.set(name.name, sym);
         f.symbols.push(sym);
         if (sym.exported) f.exports.set(sym.name, sym);
@@ -482,7 +583,7 @@ class Walker {
     }
 
     private bindPatternInits(pat: DestrPattern, init: Expr | undefined, scope: Scope): void {
-        if (!init || init.type !== 'list' || init.elems.length !== pat.items.length) return;
+        if (!init || init.type !== 'list' || init.elems.some((x) => x.type === 'spread') || init.elems.length !== pat.items.length) return;
         for (let i = 0; i < pat.items.length; i++) {
             const item = pat.items[i];
             const elem = init.elems[i];
@@ -497,7 +598,7 @@ class Walker {
         }
     }
 
-    private newParam(owner: ProcInfo, p: Name, node: FuncStmt | AnonFuncExpr): Sym {
+    private newParam(owner: ProcInfo, p: Name, node: FuncStmt | AnonFuncExpr | ClassMethod): Sym {
         const sym: Sym = {
             name: p.name, kind: 'param', global: false,
             start: p.start, end: p.end, declStart: p.start, declEnd: p.end,
@@ -672,8 +773,8 @@ class Walker {
                 break;
             case 'for':
                 this.expr(s.iter);
-                this.declare(s.name);
-                if (s.name2) this.declare(s.name2);
+                this.declareForTarget(s.name);
+                if (s.name2) this.declareForTarget(s.name2);
                 this.scope.loopDepth++;
                 this.block(s.body.stmts);
                 this.scope.loopDepth--;
@@ -681,10 +782,14 @@ class Walker {
             case 'try':
                 this.block(s.body.stmts);
                 if (s.excName) this.declare(s.excName);
-                this.block(s.handler.stmts);
+                if (s.handler) this.block(s.handler.stmts);
+                if (s.finallyBody) this.block(s.finallyBody.stmts);
                 break;
             case 'func':
                 this.func(s);
+                break;
+            case 'class':
+                this.classStmt(s);
                 break;
             case 'return':
                 if (!this.inProc) {
@@ -804,6 +909,145 @@ class Walker {
         this.scopes.pop();
     }
 
+    private declareForTarget(target: ForTarget): void {
+        if (isDestrPattern(target)) {
+            for (const nm of collectPatternNames(target)) this.declare(nm);
+        } else {
+            this.declare(target);
+        }
+    }
+
+    private classStmt(s: ClassStmt): void {
+        const f = this.f;
+        const enclosing = this.scope;
+        if (!this.inProc) {
+            if (this.topAllocated.has(s.name.name)) {
+                const first = enclosing.all.get(s.name.name);
+                f.diagnostics.push({
+                    severity: 'error', code: 'duplicate-alloc',
+                    message: "SyntaxError: '" + s.name.name + "' is already declared at the top level",
+                    start: s.name.start, end: s.name.end,
+                    related: first ? [{ span: first, message: 'First declared here.' }] : undefined
+                });
+            }
+            this.topAllocated.add(s.name.name);
+        }
+
+        // 1. Evaluate parent class in enclosing scope & method context.
+        if (s.parent) this.expr(s.parent);
+
+        // 2. Declare the class name before walking members so methods/statics see it.
+        this.declare(s.name);
+        const existingSym = enclosing.all.get(s.name.name);
+        const isFirst = existingSym !== undefined && existingSym.node === s;
+        const clsSym: Sym = isFirst && existingSym ? existingSym : {
+            name: s.name.name, kind: 'class', global: !this.inProc,
+            start: s.name.start, end: s.name.end, declStart: s.start, declEnd: s.end,
+            file: f, owner: enclosing.info?.sym, node: s,
+            refs: [{ start: s.name.start, end: s.name.end, write: true, decl: true }],
+            reads: 1, writes: 0, exported: false
+        };
+        const info: ClassInfo = {
+            sym: clsSym, node: s,
+            statics: new Map(), declaredFields: new Map(), instFields: new Map(), instMethods: new Map()
+        };
+        clsSym.classInfo = info;
+        f.registerClass(info);
+
+        // Pre-register member symbols so methods and field initializers can resolve each other.
+        const regField = (fld: ClassField): Sym => {
+            const mSym: Sym = {
+                name: fld.name.name, kind: 'field', global: false, isStatic: fld.isStatic,
+                start: fld.name.start, end: fld.name.end, declStart: fld.start, declEnd: fld.end,
+                file: f, owner: clsSym, node: fld, init: fld.init,
+                doc: docComment(f, fld),
+                refs: [{ start: fld.name.start, end: fld.name.end, write: true, decl: true }],
+                reads: 1, writes: 0, exported: false
+            };
+            f.symbols.push(mSym);
+            f.occurrences.push({
+                start: fld.name.start, end: fld.name.end,
+                target: { t: 'sym', sym: mSym }, call: false, decl: true, write: true
+            });
+            return mSym;
+        };
+        const regMethod = (m: ClassMethod): Sym => {
+            const mSym: Sym = {
+                name: m.name.name, kind: 'method', global: false, isStatic: m.isStatic,
+                start: m.name.start, end: m.name.end, declStart: m.start, declEnd: m.end,
+                file: f, owner: clsSym, node: m, params: m.params,
+                doc: docComment(f, m),
+                refs: [{ start: m.name.start, end: m.name.end, write: true, decl: true }],
+                reads: 1, writes: 0, exported: false
+            };
+            f.symbols.push(mSym);
+            f.occurrences.push({
+                start: m.name.start, end: m.name.end,
+                target: { t: 'sym', sym: mSym }, call: false, decl: true, write: true
+            });
+            return mSym;
+        };
+
+        for (const sf of s.staticFields) info.statics.set(sf.name.name, regField(sf));
+        for (const sm of s.staticMethods) info.statics.set(sm.name.name, regMethod(sm));
+        for (const fld of s.instFields) {
+            const fSym = regField(fld);
+            info.declaredFields.set(fld.name.name, fSym);
+            info.instFields.set(fld.name.name, { name: fld.name.name, span: fld.name, value: fld.init, file: f });
+        }
+        for (const im of s.instMethods) info.instMethods.set(im.name.name, regMethod(im));
+
+        const savedCtx = this.methodCtx;
+
+        // 3. Static methods (no self/super).
+        this.methodCtx = { allowSelf: false, hasParent: false, allowSuper: false, cls: info };
+        for (const sm of s.staticMethods) {
+            this.classMethod(sm, info.statics.get(sm.name.name)!);
+        }
+
+        // 4. Instance fields (`self` allowed, `super` NOT allowed).
+        this.methodCtx = { allowSelf: true, hasParent: false, allowSuper: false, cls: info };
+        for (const fld of s.instFields) {
+            this.expr(fld.init);
+        }
+
+        // 5. Instance methods (`self` allowed, `super` allowed if extending a parent).
+        this.methodCtx = { allowSelf: true, hasParent: s.parent !== null, allowSuper: true, cls: info };
+        for (const im of s.instMethods) {
+            this.classMethod(im, info.instMethods.get(im.name.name)!);
+        }
+
+        // 6. Static fields (no self/super).
+        this.methodCtx = { allowSelf: false, hasParent: false, allowSuper: false, cls: info };
+        for (const sf of s.staticFields) {
+            this.expr(sf.init);
+        }
+
+        this.methodCtx = savedCtx;
+    }
+
+    private classMethod(m: ClassMethod, methSym: Sym): void {
+        const f = this.f;
+        const enclosing = this.scope;
+        const info: ProcInfo = { sym: methSym, node: m, parent: enclosing.info, locals: new Map() };
+        f.registerProc(info);
+
+        const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
+        for (const p of m.params) {
+            const ps = this.newParam(info, p, m);
+            ps.refs.push({ start: p.start, end: p.end, write: true, decl: true });
+            f.occurrences.push({ start: p.start, end: p.end, target: { t: 'sym', sym: ps }, call: false, decl: true, write: true });
+            scope.declared.set(p.name, ps);
+            scope.all.set(p.name, ps);
+        }
+        this.predeclare(m.body.stmts, scope, info, false);
+        for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
+
+        this.scopes.push(scope);
+        this.block(m.body.stmts);
+        this.scopes.pop();
+    }
+
     /** `alloc`, `for`, `except` and `import` all bind a name in the current body. */
     private declare(name: Name): void {
         const scope = this.scope;
@@ -820,6 +1064,15 @@ class Walker {
     }
 
     private recordField(obj: Expr, name: string, span: Span, value: Expr): void {
+        if (obj.type === 'self') {
+            if (this.methodCtx.allowSelf && this.methodCtx.cls) {
+                const cls = this.methodCtx.cls;
+                if (!cls.instMethods.has(name) && !cls.declaredFields.has(name) && !cls.instFields.has(name)) {
+                    cls.instFields.set(name, { name, span, value, file: this.f });
+                }
+            }
+            return;
+        }
         if (obj.type !== 'id') return;
         const t = this.f.idTargets.get(obj);
         if (!t || t.t !== 'sym' || t.sym.file !== this.f) return;
@@ -928,7 +1181,7 @@ class Walker {
     }
 
     private noEffect(e: Expr): void {
-        if (e.type === 'call') return;
+        if (e.type === 'call' || e.type === 'super_call') return;
         if (e.type === 'id' && Object.prototype.hasOwnProperty.call(FOREIGN_WORDS, e.name)) {
             const t = this.f.idTargets.get(e);
             if (!t || t.t === 'unresolved') {
@@ -975,19 +1228,59 @@ class Walker {
                 this.checkBareName(e, target);
                 break;
             }
+            case 'self': {
+                if (!this.methodCtx.allowSelf) {
+                    f.diagnostics.push({
+                        severity: 'error', code: 'self-outside-method',
+                        message: "SyntaxError: 'self' can only be used inside an instance method",
+                        start: e.start, end: e.end
+                    });
+                } else if (this.methodCtx.cls) {
+                    f.selfClasses.set(e, this.methodCtx.cls);
+                }
+                break;
+            }
+            case 'super_call': {
+                if (!this.methodCtx.allowSuper) {
+                    f.diagnostics.push({
+                        severity: 'error', code: 'super-outside-method',
+                        message: "SyntaxError: 'super' can only be used inside an instance method",
+                        start: e.start, end: e.start + 5
+                    });
+                } else if (!this.methodCtx.hasParent) {
+                    f.diagnostics.push({
+                        severity: 'error', code: 'super-without-parent',
+                        message: "SyntaxError: 'super' can only be used in a class that extends a parent class",
+                        start: e.start, end: e.start + 5
+                    });
+                } else if (this.methodCtx.cls) {
+                    f.superClasses.set(e, this.methodCtx.cls);
+                    f.occurrences.push({
+                        start: e.method.start, end: e.method.end,
+                        target: { t: 'super_member', cls: this.methodCtx.cls, name: e.method.name },
+                        call: true, decl: false, write: false
+                    });
+                }
+                for (const a of e.args) this.expr(a);
+                break;
+            }
+            case 'spread':
+                this.expr(e.expr);
+                break;
             case 'list':
                 for (const x of e.elems) this.expr(x);
                 break;
-            case 'list_comp': {
+            case 'list_comp':
+            case 'dict_comp': {
                 this.expr(e.iter);
                 const vars = new Map<string, Sym>();
-                const makeVar = (nm: Name, idx?: 0 | 1): Sym => {
+                const makeVar = (nm: Name, iter: Expr | undefined, idx?: 0 | 1): Sym => {
                     const sym: Sym = {
                         name: nm.name, kind: 'loopvar', global: false,
                         start: nm.start, end: nm.end,
                         declStart: e.start, declEnd: e.end,
                         file: f, owner: this.scope.info?.sym, node: e,
-                        iter: e.iter, loopVarIndex: idx,
+                        iter, loopVarIndex: idx,
                         refs: [{ start: nm.start, end: nm.end, write: true, decl: true }],
                         reads: 0, writes: 0, exported: false
                     };
@@ -999,12 +1292,24 @@ class Walker {
                     vars.set(nm.name, sym);
                     return sym;
                 };
-                makeVar(e.name, e.name2 ? 0 : undefined);
-                if (e.name2) makeVar(e.name2, 1);
+                const bindTarget = (target: ForTarget, idx?: 0 | 1): void => {
+                    if (isDestrPattern(target)) {
+                        for (const nm of collectPatternNames(target)) makeVar(nm, undefined);
+                    } else {
+                        makeVar(target, e.iter, idx);
+                    }
+                };
+                bindTarget(e.name, e.name2 ? 0 : undefined);
+                if (e.name2) bindTarget(e.name2, 1);
                 f.registerComp({ node: e, vars });
                 this.compScopes.push({ vars, depth: this.scopes.length - 1 });
                 if (e.cond) this.expr(e.cond);
-                this.expr(e.elem);
+                if (e.type === 'list_comp') {
+                    this.expr(e.elem);
+                } else {
+                    this.expr(e.key);
+                    this.expr(e.value);
+                }
                 this.compScopes.pop();
                 break;
             }
@@ -1017,14 +1322,22 @@ class Walker {
                 this.expr(e.then);
                 this.expr(e.otherwise);
                 break;
+            case 'coalesce':
+                this.expr(e.left);
+                this.expr(e.right);
+                break;
             case 'dict':
                 for (const p of e.pairs) {
-                    f.occurrences.push({
-                        start: p.key.start, end: p.key.end,
-                        target: { t: 'key', dict: e, name: p.key.name },
-                        call: false, decl: true, write: false
-                    });
-                    this.expr(p.value);
+                    if (p.spread) {
+                        this.expr(p.expr);
+                    } else {
+                        f.occurrences.push({
+                            start: p.key.start, end: p.key.end,
+                            target: { t: 'key', dict: e, name: p.key.name },
+                            call: false, decl: true, write: false
+                        });
+                        this.expr(p.value);
+                    }
                 }
                 break;
             case 'index':
@@ -1035,6 +1348,7 @@ class Walker {
                 this.expr(e.obj);
                 if (e.from) this.expr(e.from);
                 if (e.to) this.expr(e.to);
+                if (e.step) this.expr(e.step);
                 break;
             case 'dot':
                 this.expr(e.obj);
@@ -1165,12 +1479,13 @@ class Walker {
         });
     }
 
-    /** `cc_is_value_binding`: declared so far, in any scope including the file's. */
+    /** `cc_is_value_binding`: declared so far, in any scope including the file's, or a top-level class. */
     private isValueBinding(name: string): boolean {
         if (this.lookupCompVar(name) !== undefined) return true;
         for (const s of this.scopes) {
             if (s.declared.has(name)) return true;
         }
+        if (this.topClassNames.has(name)) return true;
         return false;
     }
 
@@ -1296,7 +1611,7 @@ function editDistance(a: string, b: string, max: number): number {
  * comment directly above it (no blank line between), or failing that a
  * comment at the end of its first line.
  */
-export function docComment(f: FileAnalysis, node: Stmt): string | undefined {
+export function docComment(f: FileAnalysis, node: { start: number; end: number; type?: string }): string | undefined {
     const { comments, lineStarts } = f.lex;
     if (comments.length === 0) return undefined;
     const text = f.text;
@@ -1339,7 +1654,7 @@ export function docComment(f: FileAnalysis, node: Stmt): string | undefined {
     }
 
     // `alloc limit := 10   # the most we will try`
-    if (node.type === 'decl' || node.type === 'destr_decl') {
+    if (node.type === 'decl' || node.type === 'destr_decl' || node.type === 'field') {
         const line = lineOf(node.start);
         if (lineOf(node.end) === line) {
             for (let i = idx + 1; i < comments.length; i++) {

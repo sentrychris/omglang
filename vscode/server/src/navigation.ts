@@ -8,7 +8,7 @@ import {
     WorkspaceEdit
 } from 'vscode-languageserver/node';
 
-import { Block, Stmt, isBlock } from './ast';
+import { Block, Stmt, isBlock, isClassMethod } from './ast';
 import { FileAnalysis, Field, Occurrence, Sym, collectPatternNames } from './analysis';
 import { toOffset, toRange } from './features';
 import { Resolved } from './infer';
@@ -73,13 +73,24 @@ function usesOf(ws: Workspace, r: Resolved, widen: boolean): Use[] {
     if (r.k === 'sym') {
         const sym = r.sym;
         for (const ref of sym.refs) out.push({ file: sym.file, start: ref.start, end: ref.end, write: ref.write, decl: ref.decl });
-        if (sym.exported || (sym.global && sym.file.rawMode)) {
+        const isMemberSym = sym.kind === 'method' || sym.kind === 'field';
+        if (isMemberSym) {
+            for (const occ of sym.file.occurrences) {
+                const t = occ.target;
+                if ((t.t !== 'member' && t.t !== 'super_member') || t.name !== sym.name) continue;
+                const rr = ws.infer.resolve(sym.file, occ);
+                if (rr && rr.k === 'sym' && rr.sym === sym) {
+                    out.push({ file: sym.file, start: occ.start, end: occ.end, write: occ.write, decl: false });
+                }
+            }
+        }
+        if (sym.exported || (sym.global && sym.file.rawMode) || (isMemberSym && sym.owner?.exported)) {
             if (widen) ws.scan();
             for (const other of ws.all()) {
                 if (other === sym.file) continue;
                 for (const occ of other.occurrences) {
                     const t = occ.target;
-                    const named = (t.t === 'member' || t.t === 'unresolved' || t.t === 'raw') && t.name === sym.name;
+                    const named = (t.t === 'member' || t.t === 'super_member' || t.t === 'unresolved' || t.t === 'raw') && t.name === sym.name;
                     if (!named) continue;
                     const rr = ws.infer.resolve(other, occ);
                     if (rr && rr.k === 'sym' && rr.sym === sym) {
@@ -92,12 +103,15 @@ function usesOf(ws: Workspace, r: Resolved, widen: boolean): Use[] {
         const fld = r.field;
         const file = fld.file;
         out.push({ file, start: fld.span.start, end: fld.span.end, write: true, decl: true });
-        for (const occ of file.occurrences) {
-            if (occ.target.t !== 'member' || occ.target.name !== fld.name) continue;
-            if (occ.start === fld.span.start) continue;
-            const rr = ws.infer.resolve(file, occ);
-            if (rr && rr.k === 'field' && sameField(rr.field, fld)) {
-                out.push({ file, start: occ.start, end: occ.end, write: occ.write, decl: false });
+        const scanFiles = widen ? (ws.scan(), ws.all()) : [file];
+        for (const f of scanFiles) {
+            for (const occ of f.occurrences) {
+                if (occ.target.t !== 'member' || occ.target.name !== fld.name) continue;
+                if (f === file && occ.start === fld.span.start) continue;
+                const rr = ws.infer.resolve(f, occ);
+                if (rr && rr.k === 'field' && sameField(rr.field, fld)) {
+                    out.push({ file: f, start: occ.start, end: occ.end, write: occ.write, decl: false });
+                }
             }
         }
     }
@@ -147,14 +161,26 @@ export function rename(ws: Workspace, file: FileAnalysis, pos: Position, newName
         // The new name must not already mean something where the old one
         // is used: the program would compile and do something else.
         const renamed = hit.r.sym;
-        for (const u of uses) {
-            if (u.file !== renamed.file) continue;
-            const taken = u.file.lookup(newName, u.start);
-            if (taken.t === 'builtin' || taken.t === 'raiser') return "'" + newName + "' is a builtin.";
-            if (taken.t === 'reserved') return "'" + newName + "' is a built-in global.";
-            if (taken.t === 'sym' && taken.sym !== renamed) {
-                const line = positionAt(taken.sym.file.lex.lineStarts, taken.sym.start).line + 1;
-                return "'" + newName + "' is already in use here (declared on line " + line + ').';
+        if (renamed.kind === 'method' || renamed.kind === 'field') {
+            const cls = renamed.owner?.classInfo;
+            if (cls) {
+                const collision = renamed.isStatic
+                    ? cls.statics.get(newName)
+                    : (cls.instMethods.get(newName) ?? cls.declaredFields.get(newName));
+                if (collision && collision !== renamed) {
+                    return "'" + newName + "' is already declared on class '" + cls.sym.name + "'.";
+                }
+            }
+        } else {
+            for (const u of uses) {
+                if (u.file !== renamed.file) continue;
+                const taken = u.file.lookup(newName, u.start);
+                if (taken.t === 'builtin' || taken.t === 'raiser') return "'" + newName + "' is a builtin.";
+                if (taken.t === 'reserved') return "'" + newName + "' is a built-in global.";
+                if (taken.t === 'sym' && taken.sym !== renamed) {
+                    const line = positionAt(taken.sym.file.lex.lineStarts, taken.sym.start).line + 1;
+                    return "'" + newName + "' is already in use here (declared on line " + line + ').';
+                }
             }
         }
     }
@@ -173,6 +199,9 @@ export function rename(ws: Workspace, file: FileAnalysis, pos: Position, newName
 function symbolKindOf(sym: Sym): SymbolKind {
     switch (sym.kind) {
         case 'proc': return SymbolKind.Function;
+        case 'class': return SymbolKind.Class;
+        case 'method': return SymbolKind.Method;
+        case 'field': return SymbolKind.Field;
         case 'import': return SymbolKind.Module;
         default:
             return /^[A-Z][A-Z0-9_]*$/.test(sym.name) ? SymbolKind.Constant : SymbolKind.Variable;
@@ -191,6 +220,38 @@ export function documentSymbols(file: FileAnalysis): DocumentSymbol[] {
                             name: s.name.name,
                             detail: '(' + s.params.map((p) => p.name).join(', ') + ')',
                             kind: SymbolKind.Function,
+                            range: toRange(file, s.start, s.end),
+                            selectionRange: toRange(file, s.name.start, s.name.end),
+                            children
+                        });
+                        break;
+                    }
+                    case 'class': {
+                        const children: DocumentSymbol[] = [];
+                        for (const m of s.members) {
+                            if (isClassMethod(m)) {
+                                children.push({
+                                    name: m.name.name,
+                                    detail: (m.isStatic ? 'static ' : '') + '(' + m.params.map((p) => p.name).join(', ') + ')',
+                                    kind: SymbolKind.Method,
+                                    range: toRange(file, m.start, m.end),
+                                    selectionRange: toRange(file, m.name.start, m.name.end),
+                                    children: build(m.body.stmts, false)
+                                });
+                            } else {
+                                children.push({
+                                    name: m.name.name,
+                                    detail: m.isStatic ? 'static' : undefined,
+                                    kind: SymbolKind.Field,
+                                    range: toRange(file, m.start, m.end),
+                                    selectionRange: toRange(file, m.name.start, m.name.end)
+                                });
+                            }
+                        }
+                        out.push({
+                            name: s.name.name,
+                            detail: s.parent ? 'extends ' + file.text.slice(s.parent.start, s.parent.end).trim() : undefined,
+                            kind: SymbolKind.Class,
                             range: toRange(file, s.start, s.end),
                             selectionRange: toRange(file, s.name.start, s.name.end),
                             children
@@ -245,7 +306,8 @@ export function documentSymbols(file: FileAnalysis): DocumentSymbol[] {
                         break;
                     case 'try':
                         visit(s.body.stmts);
-                        visit(s.handler.stmts);
+                        if (s.handler) visit(s.handler.stmts);
+                        if (s.finallyBody) visit(s.finallyBody.stmts);
                         break;
                     default:
                         break;
@@ -276,7 +338,7 @@ export function workspaceSymbols(ws: Workspace, query: string): SymbolInformatio
         const p = uriToPath(file.uri);
         const container = p ? path.basename(p) : undefined;
         for (const sym of file.globals.values()) {
-            if (sym.kind !== 'proc' && sym.kind !== 'var') continue;
+            if (sym.kind !== 'proc' && sym.kind !== 'var' && sym.kind !== 'class') continue;
             if (!matches(sym.name)) continue;
             out.push(SymbolInformation.create(sym.name, symbolKindOf(sym), toRange(file, sym.start, sym.end), file.uri, container));
             if (out.length >= 2000) return out;
@@ -337,9 +399,18 @@ export function foldingRanges(file: FileAnalysis): FoldingRange[] {
                     if (s.otherwise) fold(s.otherwise);
                     break;
                 }
+                case 'class': {
+                    const a = lineOf(s.start);
+                    const z = lineOf(Math.max(s.start, s.end - 1));
+                    if (z - 1 > a) out.push(FoldingRange.create(a, s.closed ? z - 1 : z));
+                    for (const m of s.instMethods) fold(m.body);
+                    for (const m of s.staticMethods) fold(m.body);
+                    break;
+                }
                 case 'try':
                     fold(s.body);
-                    fold(s.handler);
+                    if (s.handler) fold(s.handler);
+                    if (s.finallyBody) fold(s.finallyBody);
                     break;
                 default: {
                     // A list or dict literal spread over several lines.

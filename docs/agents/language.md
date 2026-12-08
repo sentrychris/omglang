@@ -20,8 +20,9 @@ For a gentler tour with more prose, see
   statements. A `;` is a syntax error.
 - Indentation does not matter. Braces delimit blocks.
 - Keywords (cannot be names): `alloc emit if elif else loop for in
-  break continue proc return match case try except facts import as not
-  and or true false none`.
+  break continue proc return match case try except finally class
+  extends super self static is facts import as not and or true false
+  none`.
 
 ## Values
 
@@ -32,9 +33,9 @@ For a gentler tour with more prose, see
 | Int | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000`. Signed 64-bit. Decimal, hex (`0x`/`0X`), octal (`0o`/`0O`) and binary (`0b`/`0B`); internal `_` digit separators allowed. A literal of 2^63 or more is a SyntaxError | 2 |
 | Float | `1.5`, `1e3`, `2.5e-10`, `3.141_592`. IEEE double. Needs a digit after `.`; internal `_` digit separators allowed | 3 |
 | String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends; embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
-| List | `[1, "a", [2]]`, trailing comma allowed. Shared by reference | 5 |
+| List | `[1, "a", [2]]`, spread `[*a, *b]`, trailing comma allowed. Shared by reference | 5 |
 | Byte list | No literal: `bytes_repeat(0, n)`, `to_bytes(x)`. A list that holds only Ints 0..255, one byte each | 5 |
-| Dict | `{name: 1, "two words": 2}`. Keys are identifiers or string literals, always strings at run time. Insertion ordered. Shared by reference | 6 |
+| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers or string literals, always strings at run time. Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
 | Frozen dict | `freeze(d)`: read only, shallowly | 6 |
 | Proc | A top-level, nested, or anonymous `proc(...) { ... }`, or a closure | 7 |
 
@@ -77,7 +78,7 @@ proc add(a, b,) {       # fixed parameters, no defaults; trailing comma allowed
     return a + b
 }
 add(1, 2,)              # trailing comma allowed; expression statement must be
-                        # a call chain starting with a name: f(x), m.h(x), xs[0](x)
+                        # a call chain (f(x), m.h(x), xs[0](x)) or a pipe (x |> f(y))
 
 if x < 2 {
     emit "small"
@@ -115,13 +116,22 @@ for idx, item in xs {   # (index, item) on list, byte list, range, or string
 for k, v in d {         # (key, value) on dict, in insertion order
     emit f"{k}={v}"
 }
+for [a, b] in pairs {   # destructuring in `for` (nested patterns & `_` ok)
+    emit a + b
+}
+for i, [a, b] in pairs { # 2-var destructuring (index + pattern, or dict k + pattern)
+    emit f"{i}: {a}-{b}"
+}
 
 try {
     emit d.missing
 } except err {          # err is a string "Kind: message"; newline before except ok
     emit err
+} finally {             # always runs on normal exit, except, re-raise, return, break, continue
+    emit "cleanup"
 }
 try { emit d.missing } except { }   # the name may be left out
+try { emit work() } finally { cleanup() }   # `except` is optional when `finally` is present
 
 facts x > 0             # assertion: AssertionError when false
 # import "lib/util.omg" as util     # path relative to this file
@@ -135,10 +145,18 @@ Rules:
 - `:=` and compound assignment (`+=`, etc.) to a name that was never
   declared raise UndefinedIdentError when they run. For `a[i] += v` and
   `a.k += v`, the base object and index are evaluated once.
-- Destructuring (`alloc [a, [b, _]] := expr` and `[a, b] := expr`)
-  evaluates the right-hand side once, requires a list or byte list
-  (`TypeError` otherwise) of the exact pattern length (`ValueError`
-  otherwise), and supports `_` to discard elements without binding.
+- Destructuring (`alloc [a, [b, _]] := expr`, `[a, b] := expr`,
+  `for [a, b] in pairs`, `for i, [a, b] in pairs`, and inside list/dict
+  comprehensions) evaluates the right-hand side once, requires a list or
+  byte list (`TypeError` otherwise) of the exact pattern length
+  (`ValueError` otherwise), and supports `_` to discard elements without
+  binding.
+- `try` may have `except [err]`, `finally`, or both (`try`/`except`/
+  `finally`). A `finally` block always executes whether the `try` or
+  `except` exits normally, raises an uncaught error (which is re-raised
+  preserving its exact error kind), or transfers control via `return`,
+  `break`, or `continue`. A `return` or error inside `finally` overrides
+  any pending return value or error.
 - `return` outside a proc is a SyntaxError. Bare `return` (followed by a
   newline, `}`, or EOF) returns `none`.
 - `match` evaluates its subject once, tests comma-separated `case`
@@ -155,44 +173,63 @@ Rules:
 
 ## Expressions and precedence
 
-Lowest to highest. Binary operators are left associative; the ternary
-conditional `?:` is right associative.
+Lowest to highest. Binary operators are left associative, except the
+ternary conditional `?:` and exponentiation `**`, which are right
+associative.
 
 | Level | Operators |
 | ----- | --------- |
 | 1 | `cond ? a : b` (ternary conditional, right-associative) |
-| 2 | `or` |
-| 3 | `and` |
-| 4 | `not` (prefix, logical) |
-| 5 | `== != < <= > >= in` and `not in` |
-| 6 | `..` (exclusive range) and `..=` (inclusive range; non-chaining) |
-| 7 | `\|` |
-| 8 | `^` |
-| 9 | `&` |
-| 10 | `<< >>` |
-| 11 | `+ -` |
-| 12 | `* / // %` |
-| 13 | unary `- + ~` |
-| 14 | postfix: call `f(x)`, index `x[i]`, slice `x[a:b]`, attribute `x.name` |
+| 2 | `??` (nullish coalescing; newlines allowed after `??`) |
+| 3 | `\|>` (pipe; newlines allowed after `\|>`) |
+| 4 | `or` |
+| 5 | `and` |
+| 6 | `not` (prefix, logical) |
+| 7 | `== != < <= > >=`, `in`, `not in`, `is`, `is not` |
+| 8 | `..` (exclusive range) and `..=` (inclusive range; non-chaining) |
+| 9 | `\|` |
+| 10 | `^` |
+| 11 | `&` |
+| 12 | `<< >>` |
+| 13 | `+ -` |
+| 14 | `* / // %` |
+| 15 | unary `- + ~` (note: `-2 ** 2` is `-(2 ** 2)` while `2 ** -1` is `2 ** (-1)`) |
+| 16 | `**` (exponentiation, right-associative: `2 ** 3 ** 2` is `512`) |
+| 17 | postfix: call `f(x)`, index `x[i]`, slice `x[a:b]` / `x[a:b:s]`, attribute `x.name` |
 
 So `not a == b` is `not (a == b)`, `not x in xs` is `not (x in xs)`,
-`1 << 2 + 1` is `8`, `0..1 << 3` is `0..(1 << 3)`, and
-`5 & 3 | 8 ^ 1` is `(5 & 3) | (8 ^ 1)`. Parentheses work as usual.
+`1 << 2 + 1` is `8`, `0..1 << 3` is `0..(1 << 3)`,
+`5 & 3 | 8 ^ 1` is `(5 & 3) | (8 ^ 1)`, and `2 + 3 |> dbl` is
+`dbl(2 + 3)`. Parentheses work as usual.
 
 Comparisons do not chain: `1 < 2 < 3` is `(1 < 2) < 3`, which orders a
 Bool against an Int and raises TypeError.
 
-### Ternary, ranges, membership and comprehensions
+### Ternary, nullish coalescing, pipes, ranges, membership, spread and comprehensions
 
 - **Ternary (`cond ? a : b`)**: tests truthiness of `cond` and evaluates
   only the taken branch. Right-associative (`a ? b : c ? d : e` parses
   as `a ? b : (c ? d : e)`), and newlines are allowed after `?` and `:`.
+- **Nullish coalescing (`a ?? b`)**: evaluates `a` once; if `a == none`,
+  evaluates and returns `b`, otherwise returns `a` without evaluating `b`.
+  Only `none` triggers the fallback (`false`, `0`, `0.0`, `""`, `[]`,
+  and `{}` are all kept).
+- **Pipe (`x |> f`, `x |> f(a, b)`)**: feeds `x` as the first argument
+  to the right-hand callable. `x |> f` calls `f(x)`, and `x |> f(a, b)`
+  calls `f(x, a, b)`. Works with top-level procs, builtins (`"hi" |>
+  length`), static module calls (`x |> json.pretty(2)`), closures,
+  anonymous procs, class constructors, and callable objects (`__call__`).
+  May also be used as a standalone expression statement.
+- **Exponentiation (`a ** b`)**: same semantics as `pow(a, b)` — returns
+  an Int when both operands are Ints and `b >= 0` (raising `ValueError`
+  on 64-bit signed overflow), else a Float (`2 ** -1` is `0.5`,
+  `9.0 ** 0.5` is `3.0`). Right-associative (`2 ** 3 ** 2` is `512`).
 - **Ranges (`a..b` / `a..=b`)**: `a..b` is half-open `[a, b)` and
   `a..=b` is closed `[a, b]`. Both bounds must be Ints (`TypeError`
   otherwise); empty ranges yield `[]`; ranges cannot be chained
   (`1..2..3` is a SyntaxError); inclusive bounds up to `INT64_MAX` do
   not overflow. As a value expression, a range builds a list; directly
-  inside `for i in a..b`, `for idx, v in a..=b`, or a list comprehension,
+  inside `for i in a..b`, `for idx, v in a..=b`, or a comprehension,
   it iterates with zero list allocation.
 - **Membership (`x in c` / `x not in c`)**: always yields a Bool.
   - Dict / frozen dict: key membership (non-string keys coerce to text,
@@ -202,13 +239,25 @@ Bool against an Int and raises TypeError.
   - Range (`x in a..b` / `x in a..=b`): O(1) bounds check with no list
     allocation (matches exact Int/Float equality; non-numbers return `false`).
   - Any other right-hand side raises TypeError.
-- **List comprehensions**: `[expr for x in iter]`,
-  `[expr for x in iter if cond]`, and two-variable forms
-  `[expr for i, v in xs]` / `[expr for k, v in d if cond]`. Works on
-  lists, byte lists, strings, dicts, and zero-allocation `a..b` / `a..=b`
-  ranges. Loop variable(s) are scoped to the comprehension (they do not
-  leak or overwrite outer variables, and closures created inside capture
-  each iteration's own value).
+- **List and dict spread (`[*a, *b]`, `{**d1, **d2}`)**:
+  - Inside a list literal, `*expr` unpacks a list, byte list, or range
+    in place (`[*a, 3, *b]`, `[0, *1..4]`). Non-list/byte-list values
+    (such as strings, ints, or dicts) raise `TypeError`.
+  - Inside a dict literal, `**expr` copies all key-value pairs of a dict
+    (or frozen dict) into the new mutable dict in insertion order; later
+    entries overwrite earlier keys (`{**defaults, port: 8080}`). Non-dict
+    values raise `TypeError`.
+- **List and dict comprehensions**:
+  - List: `[expr for x in iter]`, `[expr for x in iter if cond]`,
+    2-variable forms (`for i, v in xs`, `for k, v in d`), and
+    destructuring targets (`[a + b for [a, b] in pairs if a > 0]`).
+  - Dict: `{k_expr: v_expr for x in iter}`, with optional `if cond`,
+    2-variable iteration (`{k: v * 10 for k, v in d}`), and destructuring
+    targets (`{k: v for [k, v] in pairs}`).
+  - Works on lists, byte lists, strings, dicts, and zero-allocation
+    `a..b` / `a..=b` ranges. Loop variable(s) are scoped to the
+    comprehension (they do not leak or overwrite outer variables, and
+    closures created inside capture each iteration's own value).
 
 ### Arithmetic
 
@@ -252,9 +301,13 @@ Bool against an Int and raises TypeError.
 
 - Lists, byte lists and strings: `x[i]`, negative counts from the end.
   Out of range raises IndexError.
-- Slices `x[a:b]`, `x[a:]`, `x[:b]`, and `x[:]`. Omitting the start
-  defaults to `0`; omitting the end defaults to `length(x)`. There is
-  no step. Slices clamp to the length and always copy. `x[0:0]` is an
+- Slices `x[a:b]`, `x[a:]`, `x[:b]`, `x[:]`, and 3-argument stepped
+  slices `x[a:b:step]` (`xs[::2]`, `xs[::-1]`, `"hello"[::-1]`,
+  `bytes[::-2]`). Omitting `step` defaults to `1`; negative steps walk
+  backwards (with omitted start/end defaulting to the end and before
+  index 0 respectively). A step of `0` raises `ValueError`; non-int
+  bounds or step raise `TypeError`. Slices clamp to the length, preserve
+  kind (string, list, or byte list), and always copy. `x[0:0]` is an
   empty value of the same kind.
 - Strings cannot be assigned into (`s[0] := "z"` is a TypeError).
 - Dicts: `d["k"]` and `d.k` are the same. A missing key raises
@@ -294,8 +347,9 @@ Bool against an Int and raises TypeError.
   tail call in the VM, machine code and C (unbounded depth); not in
   JavaScript.
 
-The object pattern used across the repository: state in locals,
-methods as nested procs, a frozen dict of them returned.
+The closure-object pattern is still widely used across the repository
+for lightweight encapsulation (state in locals, methods as nested procs,
+a frozen dict of them returned):
 
 ```omg
 proc make_stack() {
@@ -312,6 +366,99 @@ s.push(2)
 emit s.pop()      # 2
 emit s.size()     # 1
 ```
+
+## Classes and OOP
+
+OMG has first-class single-inheritance classes lowered directly to
+existing opcodes and runtime dicts (with `"__call__"` callable-dict
+dispatch supported across all four runtimes):
+
+```omg
+class Animal {
+    alloc species := "unknown"          # per-instance default (fresh per construction)
+    alloc tags := []                    # fresh list per instance (no shared mutable default)
+    static alloc count := 0             # class-level static field
+
+    proc init(name) {                   # constructor (`self` is implicit!)
+        self.name := name
+        Animal.count += 1
+    }
+
+    proc speak() { return f"{self.name} makes a sound" }
+    proc describe() { return f"[{self.species}] {self.speak()}" }
+    static proc kingdom() { return "Animalia" }
+}
+
+class Dog extends Animal {
+    alloc species := "canine"           # overrides parent field default
+
+    proc init(name, breed) {
+        super.init(name)                # calls parent's `init` bound to `self`
+        self.breed := breed
+    }
+
+    proc speak() {
+        return f"{self.name} ({self.breed}) barks!"
+    }
+}
+
+class Scaler {
+    proc init(k) { self.k := k }
+    proc __call__(x) { return self.k * x }   # callable object
+}
+
+alloc rex := Dog("Rex", "Corgi")
+emit rex.describe()                     # [canine] Rex (Corgi) barks!
+emit rex is Dog                         # true
+emit rex is Animal                      # true
+emit rex is not Scaler                  # true
+alloc triple := Scaler(3)
+emit 14 |> triple                       # 42
+```
+
+Rules and semantics:
+
+- **Implicit `self`**: instance methods (`proc name(...)`) and field
+  initializers receive `self` automatically — do **not** declare `self`
+  in the parameter list. Methods are bound to the instance, so extracting
+  a method (`alloc fn := rex.speak  fn()`) preserves `self` (and closures
+  or comprehensions inside methods capture `self` and `super` cleanly).
+- **Per-instance `alloc` defaults**: field declarations (`alloc x :=
+  expr`) are evaluated fresh on each construction, in inheritance order
+  (parent defaults before child defaults, and later defaults may read
+  earlier `self.*` fields), before `init` runs.
+- **Constructors & inherited `init`**: instantiate by calling the class
+  like a function (`Dog("Rex", "Corgi")`). If a class omits `proc init`,
+  it inherits its nearest parent's `init` (or a zero-argument default
+  constructor if no ancestor defines `init`). Calling with the wrong
+  argument count raises `TypeError`.
+- **`extends` & `super`**: `class Sub extends BaseExpr { ... }` supports
+  arbitrary-depth single inheritance and dynamic base expressions
+  (`class Cat extends get_base() { ... }`). `BaseExpr` must evaluate to
+  a class (`TypeError` otherwise). Inside methods, `super.method(...)`
+  dispatches to the superclass implementation bound to `self` (missing
+  superclass method raises `KeyError`). Virtual dispatch works through
+  `self.method()` (e.g., `Animal.describe()` calls `Dog.speak()`).
+- **Statics**: `static alloc name := expr` and `static proc name(...)`
+  live on the class object (`Animal.count`, `Animal.kingdom()`). Subclasses
+  inherit parent static procs and may override them or declare their own
+  `static alloc` fields.
+- **First-class & local classes**: classes are runtime values — they can
+  be assigned to variables, returned from procs, passed to functions,
+  used with `|>`, or declared inside procs (capturing enclosing locals,
+  with distinct runtime class identity per instantiation). Top-level
+  classes may also be forward-referenced from top-level procs declared
+  above them.
+- **Callable objects (`__call__`)**: defining `proc __call__(...)` on a
+  class (or setting `"__call__"` on any dict) makes its instances
+  directly callable (`triple(14)`, `14 |> triple`, passing `triple` as a
+  callback). `__call__` participates in inheritance and `super.__call__`.
+  Cycles deeper than 16 `"__call__"` hops raise `TypeError`.
+- **Instance checks (`is` / `is not`)**: `obj is Cls` returns `true` iff
+  `obj` is an instance of `Cls` or any subclass of `Cls`, and `false`
+  for primitives, plain dicts, or classes themselves (`Dog is Animal` is
+  `false`). The right-hand operand must be a class (`TypeError`
+  otherwise). `obj is not Cls` is the logical negation of `obj is Cls`.
 
 ## Modules
 
@@ -362,6 +509,11 @@ running executable (`bin/std/`), (3) relative to `current_dir`, and
 | `std/crypto` | FIPS 180-4 `sha256`/`sha256_hex`, RFC 2104 `hmac_sha256`/`hmac_sha256_hex`, IEEE `crc32`, `fnv1a_64`, `constant_time_eq` |
 | `std/csv` | RFC 4180 `parse`, `parse_with_delim`, `parse_dicts`, `parse_dicts_with_delim`, `stringify`, `stringify_with_delim` |
 | `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
+| `std/cli` | Declarative CLI parser `make_parser(name, description)` returning `{flag, option, parse, help_text}` (`--long`, `-s`, bundled `-vf`, `--no-flag`, typed `"str"`/`"int"`/`"float"`, `--`, `-h`/`--help`) |
+| `std/heap` | Binary heap & priority queue `make_heap(cmp_fn)`, `make_min_heap()`, `make_max_heap()`, O(N log N) `heap_sort(xs)`, O(N log k) `nlargest(xs, k)` / `nsmallest(xs, k)` |
+| `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
+| `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
+| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers) |
 
 ## Errors
 
@@ -507,9 +659,10 @@ cannot be used as values either.
 
 Do not write these; they do not parse or do not exist:
 
-`while` (use `loop`), `!` (use `not`), `**` (use `pow`), `;`,
-single-quoted strings, slice steps, `null`/`nil` (use `none`),
-default or variadic parameters, Python-style `lambda` or arrow
-functions (use `proc(x) { ... }`), classes, methods on strings or lists
-(`s.upper()`, `xs.push()`), `del` statement (use `dict_delete` /
-`list_pop`), tuples, sets, integer-keyed dict literals (`{1: 2}`).
+`while` (use `loop`), `!` (use `not`), `;`, single-quoted strings,
+`null`/`nil` (use `none`), default or variadic parameters, Python-style
+`lambda` or arrow functions (use `proc(x) { ... }`), methods on
+built-in strings or lists (`s.upper()`, `xs.push()` — use `std/str` /
+`std/list` or builtins), `del` statement (use `dict_delete` /
+`list_pop`), tuples, set literals (use `std/set`), integer-keyed dict
+literals (`{1: 2}`), multiple inheritance.

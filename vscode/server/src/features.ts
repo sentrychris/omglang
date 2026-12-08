@@ -143,13 +143,15 @@ export function hover(ws: Workspace, file: FileAnalysis, pos: Position): Hover |
     return null;
 }
 
-/** The names of `a.b.c` ending at token `i` (an ID), or undefined when it is not a plain chain. */
+/** The names of `a.b.c` (or `self.a`, `super.m`) ending at token `i`, or undefined when it is not a plain chain. */
 function chainBeforeTokens(toks: Token[], i: number): string[] | undefined {
     const names: string[] = [toks[i].text];
     let j = i - 1;
     while (j >= 1 && toks[j].kind === 'DOT') {
-        if (toks[j - 1].kind !== 'ID') return undefined;
+        const pk = toks[j - 1].kind;
+        if (pk !== 'ID' && pk !== 'SELF' && pk !== 'SUPER') return undefined;
         names.unshift(toks[j - 1].text);
+        if (pk === 'SELF' || pk === 'SUPER') break;
         j -= 2;
     }
     return names;
@@ -157,9 +159,9 @@ function chainBeforeTokens(toks: Token[], i: number): string[] | undefined {
 
 // ---- Completion -------------------------------------------------------------
 
-const STATEMENT_KEYWORDS = ['alloc', 'proc', 'if', 'match', 'loop', 'for', 'try', 'import', 'emit', 'facts', 'return', 'break', 'continue'];
-const EXPRESSION_KEYWORDS = ['true', 'false', 'none', 'not', 'and', 'or', 'in', 'proc'];
-const DECLARING: ReadonlySet<string> = new Set(['ALLOC', 'FUNC', 'FOR', 'EXCEPT', 'AS']);
+const STATEMENT_KEYWORDS = ['alloc', 'proc', 'class', 'if', 'match', 'loop', 'for', 'try', 'import', 'emit', 'facts', 'return', 'break', 'continue'];
+const EXPRESSION_KEYWORDS = ['true', 'false', 'none', 'not', 'and', 'or', 'in', 'is', 'proc'];
+const DECLARING: ReadonlySet<string> = new Set(['ALLOC', 'FUNC', 'CLASS', 'FOR', 'EXCEPT', 'AS']);
 
 export function completion(ws: Workspace, file: FileAnalysis, pos: Position): CompletionItem[] {
     const offset = toOffset(file, pos);
@@ -195,7 +197,19 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     const kind = before?.kind;
 
     if (kind === 'DOT') {
-        if (bi < 1 || toks[bi - 1].kind !== 'ID') return [];
+        if (bi < 1) return [];
+        const prevKind = toks[bi - 1].kind;
+        if (prevKind === 'SUPER') {
+            const sc = file.selfClassAt(offset);
+            if (!sc || !sc.allowSuper) return [];
+            const parent = ws.infer.parentOf(sc.cls, 0);
+            if (!parent) return [];
+            const { methods } = ws.infer.instanceMembers(parent);
+            const items: CompletionItem[] = [];
+            for (const sym of methods.values()) items.push(symbolItem(ws.infer, sym, file, '0'));
+            return items;
+        }
+        if (prevKind !== 'ID' && prevKind !== 'SELF') return [];
         const names = chainBeforeTokens(toks, bi - 1);
         if (!names) return [];
         const got = ws.infer.chain(file, names, offset);
@@ -204,25 +218,50 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     if (kind === 'NUM' || kind === 'FNUM') {
         if (before && before.end === offset) return [];
     }
+    if (kind === 'STATIC') {
+        return ['alloc', 'proc'].map((kw) => {
+            const doc = keywordDoc(kw);
+            return {
+                label: kw,
+                kind: CompletionItemKind.Keyword,
+                detail: doc?.syntax,
+                documentation: doc ? md(keywordMarkdown(doc)) : undefined,
+                sortText: '0' + kw
+            };
+        });
+    }
     if (kind && DECLARING.has(kind)) return [];
     if (kind === 'IMPORT') return [];
     if (kind === 'STR' && bi >= 1 && toks[bi - 1].kind === 'IMPORT') {
         return [{ label: 'as', kind: CompletionItemKind.Keyword, documentation: md(keywordMarkdown(keywordDoc('as')!)) }];
     }
-    if (kind === 'ID' && bi >= 1 && toks[bi - 1].kind === 'FOR') {
+    if (kind === 'ID' && bi >= 1 && toks[bi - 1].kind === 'CLASS') {
+        const doc = keywordDoc('extends')!;
+        return [{ label: 'extends', kind: CompletionItemKind.Keyword, detail: doc.syntax, documentation: md(keywordMarkdown(doc)) }];
+    }
+    if (afterForTarget(toks, bi)) {
         return [{ label: 'in', kind: CompletionItemKind.Keyword, documentation: md(keywordMarkdown(keywordDoc('in')!)) }];
     }
-    if (kind === 'COMMA' && bi >= 2 && toks[bi - 1].kind === 'ID' && toks[bi - 2].kind === 'FOR') {
+    if (kind === 'COMMA' && bi >= 1 && afterForTarget(toks, bi - 1)) {
         return [];
-    }
-    if (kind === 'ID' && bi >= 3 && toks[bi - 1].kind === 'COMMA' && toks[bi - 2].kind === 'ID' && toks[bi - 3].kind === 'FOR') {
-        return [{ label: 'in', kind: CompletionItemKind.Keyword, documentation: md(keywordMarkdown(keywordDoc('in')!)) }];
     }
     if (inParameterList(toks, bi)) return [];
     if (inDestrDecl(toks, bi)) return [];
 
     const out: CompletionItem[] = [];
     const atStatement = !inFStrExpr && (before === undefined || kind === 'NL' || kind === 'LBRACE' || kind === 'RBRACE');
+    if (atStatement && inClassBody(toks, bi)) {
+        return ['alloc', 'proc', 'static'].map((kw) => {
+            const doc = keywordDoc(kw);
+            return {
+                label: kw,
+                kind: CompletionItemKind.Keyword,
+                detail: doc?.syntax,
+                documentation: doc ? md(keywordMarkdown(doc)) : undefined,
+                sortText: '0' + kw
+            };
+        });
+    }
     if (atStatement && inMatchBody(toks, bi)) {
         return ['case', 'else'].map((kw) => {
             const doc = keywordDoc(kw);
@@ -239,7 +278,12 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     if (atStatement) {
         let prevSig = bi;
         while (prevSig >= 0 && toks[prevSig].kind === 'NL') prevSig--;
-        if (prevSig >= 0 && toks[prevSig].kind === 'RBRACE') keywords.push('elif', 'else', 'except');
+        if (prevSig >= 0 && toks[prevSig].kind === 'RBRACE') keywords.push('elif', 'else', 'except', 'finally');
+    }
+    const selfCtx = file.selfClassAt(offset);
+    if (selfCtx) {
+        keywords.push('self');
+        if (selfCtx.allowSuper) keywords.push('super');
     }
     for (const kw of keywords) {
         const doc = keywordDoc(kw);
@@ -292,6 +336,33 @@ export function completion(ws: Workspace, file: FileAnalysis, pos: Position): Co
     return out;
 }
 
+/** True when token `bi` ends the first or second target of a `for` header (`for x`, `for [a, b]`, `for i, [a, b]`). */
+function afterForTarget(toks: Token[], bi: number): boolean {
+    const stepBackTarget = (idx: number): number => {
+        if (idx < 0) return -1;
+        if (toks[idx].kind === 'ID') return idx - 1;
+        if (toks[idx].kind === 'RBRACK') {
+            let depth = 1;
+            let j = idx - 1;
+            while (j >= 0 && depth > 0) {
+                if (toks[j].kind === 'RBRACK') depth++;
+                else if (toks[j].kind === 'LBRACK') depth--;
+                j--;
+            }
+            return depth === 0 ? j : -1;
+        }
+        return -1;
+    };
+    const before1 = stepBackTarget(bi);
+    if (before1 < 0) return false;
+    if (toks[before1].kind === 'FOR') return true;
+    if (toks[before1].kind === 'COMMA') {
+        const before2 = stepBackTarget(before1 - 1);
+        return before2 >= 0 && toks[before2].kind === 'FOR';
+    }
+    return false;
+}
+
 /** Inside `proc name(a, b|` or `proc(a, b|`: these are new names. */
 function inParameterList(toks: Token[], bi: number): boolean {
     let j = bi;
@@ -301,7 +372,7 @@ function inParameterList(toks: Token[], bi: number): boolean {
     return j >= 2 && toks[j - 1].kind === 'ID' && toks[j - 2].kind === 'FUNC';
 }
 
-/** Inside `alloc [a, [b, |]]`: these are new variable names. */
+/** Inside `alloc [a, [b, |]]` or `for [a, |]` : these are new variable names. */
 function inDestrDecl(toks: Token[], bi: number): boolean {
     let j = bi;
     let open = 0;
@@ -315,10 +386,43 @@ function inDestrDecl(toks: Token[], bi: number): boolean {
         } else if (k === 'LBRACK') {
             open++;
             j--;
-            if (open > 0 && j >= 0 && toks[j].kind === 'ALLOC') return true;
+            if (open > 0 && j >= 0 && (toks[j].kind === 'ALLOC' || toks[j].kind === 'FOR')) return true;
         } else {
             return false;
         }
+    }
+    return false;
+}
+
+/** Directly inside a `class Name [extends Base] { ... }` body (not inside a method body). */
+function inClassBody(toks: Token[], bi: number): boolean {
+    let depth = 0;
+    let lbrace = -1;
+    for (let j = bi; j >= 0; j--) {
+        const k = toks[j].kind;
+        if (k === 'RBRACE') depth++;
+        else if (k === 'LBRACE') {
+            if (depth === 0) { lbrace = j; break; }
+            depth--;
+        }
+    }
+    if (lbrace <= 0) return false;
+    let j = lbrace - 1;
+    while (j >= 0 && toks[j].kind === 'NL') j--;
+    let pDepth = 0;
+    let bDepth = 0;
+    while (j >= 0) {
+        const k = toks[j].kind;
+        if (k === 'RPAREN') pDepth++;
+        else if (k === 'LPAREN') { if (pDepth > 0) pDepth--; else return false; }
+        else if (k === 'RBRACK') bDepth++;
+        else if (k === 'LBRACK') { if (bDepth > 0) bDepth--; else return false; }
+        else if (pDepth === 0 && bDepth === 0) {
+            if (k === 'CLASS') return true;
+            if (k === 'EXTENDS' || k === 'ID' || k === 'DOT') { j--; continue; }
+            return false;
+        }
+        j--;
     }
     return false;
 }
@@ -358,57 +462,75 @@ function inMatchBody(toks: Token[], bi: number): boolean {
 /**
  * Comprehension loop variables visible at token index `bi`, recovered from the
  * token stream so completions still work while `[elem for v in iter if cond]`
- * is incomplete and does not parse yet.
+ * or `{k: v for [a, b] in iter if cond}` is incomplete and does not parse yet.
  */
 function compVarsFromTokens(toks: Token[], bi: number): string[] {
     const out: string[] = [];
-    let depth = 0;
-    for (let lb = bi; lb >= 0; lb--) {
-        const k = toks[lb].kind;
-        if (k === 'RBRACK') { depth++; continue; }
-        if (k !== 'LBRACK') continue;
-        if (depth > 0) { depth--; continue; }
-        let d = 0;
-        let forIdx = -1;
-        let ifIdx = -1;
-        for (let j = lb + 1; j < toks.length && toks[j].kind !== 'EOF'; j++) {
-            const tk = toks[j].kind;
-            if (tk === 'LBRACK' || tk === 'LPAREN' || tk === 'LBRACE') { d++; continue; }
-            if (tk === 'RBRACK' || tk === 'RPAREN' || tk === 'RBRACE') {
-                if (d === 0) break;
-                d--;
-                continue;
-            }
-            if (d !== 0) continue;
-            if (tk === 'FOR' && forIdx < 0) forIdx = j;
-            else if (tk === 'IF' && forIdx >= 0 && ifIdx < 0) ifIdx = j;
-        }
-        if (forIdx < 0) continue;
-        const inElem = bi < forIdx;
-        const inCond = ifIdx >= 0 && bi >= ifIdx;
-        if (!inElem && !inCond) continue;
-        let p = forIdx + 1;
+    const readTarget = (p: number): { names: string[]; next: number } | undefined => {
         while (p < toks.length && toks[p].kind === 'NL') p++;
-        if (p < toks.length && toks[p].kind === 'ID') {
-            const v1 = toks[p].text;
+        if (p >= toks.length) return undefined;
+        if (toks[p].kind === 'ID') return { names: toks[p].text === '_' ? [] : [toks[p].text], next: p + 1 };
+        if (toks[p].kind === 'LBRACK') {
+            const names: string[] = [];
+            let depth = 1;
             p++;
-            while (p < toks.length && toks[p].kind === 'NL') p++;
-            let v2: string | undefined;
-            if (p < toks.length && toks[p].kind === 'COMMA') {
+            while (p < toks.length && depth > 0 && toks[p].kind !== 'EOF') {
+                const tk = toks[p].kind;
+                if (tk === 'LBRACK') depth++;
+                else if (tk === 'RBRACK') depth--;
+                else if (tk === 'ID' && toks[p].text !== '_') names.push(toks[p].text);
                 p++;
-                while (p < toks.length && toks[p].kind === 'NL') p++;
-                if (p < toks.length && toks[p].kind === 'ID') {
-                    v2 = toks[p].text;
-                    p++;
+            }
+            return depth === 0 ? { names, next: p } : undefined;
+        }
+        return undefined;
+    };
+    const scanBracket = (openK: 'LBRACK' | 'LBRACE', closeK: 'RBRACK' | 'RBRACE'): void => {
+        let depth = 0;
+        for (let lb = bi; lb >= 0; lb--) {
+            const k = toks[lb].kind;
+            if (k === closeK) { depth++; continue; }
+            if (k !== openK) continue;
+            if (depth > 0) { depth--; continue; }
+            let d = 0;
+            let forIdx = -1;
+            let ifIdx = -1;
+            for (let j = lb + 1; j < toks.length && toks[j].kind !== 'EOF'; j++) {
+                const tk = toks[j].kind;
+                if (tk === 'LBRACK' || tk === 'LPAREN' || tk === 'LBRACE') { d++; continue; }
+                if (tk === 'RBRACK' || tk === 'RPAREN' || tk === 'RBRACE') {
+                    if (d === 0) break;
+                    d--;
+                    continue;
+                }
+                if (d !== 0) continue;
+                if (tk === 'FOR' && forIdx < 0) forIdx = j;
+                else if (tk === 'IF' && forIdx >= 0 && ifIdx < 0) ifIdx = j;
+            }
+            if (forIdx < 0) continue;
+            const inElem = bi < forIdx;
+            const inCond = ifIdx >= 0 && bi >= ifIdx;
+            if (!inElem && !inCond) continue;
+            const t1 = readTarget(forIdx + 1);
+            if (!t1) continue;
+            let p = t1.next;
+            while (p < toks.length && toks[p].kind === 'NL') p++;
+            const found = [...t1.names];
+            if (p < toks.length && toks[p].kind === 'COMMA') {
+                const t2 = readTarget(p + 1);
+                if (t2) {
+                    found.push(...t2.names);
+                    p = t2.next;
                     while (p < toks.length && toks[p].kind === 'NL') p++;
                 }
             }
             if (p < toks.length && toks[p].kind === 'IN') {
-                out.push(v1);
-                if (v2) out.push(v2);
+                out.push(...found);
             }
         }
-    }
+    };
+    scanBracket('LBRACK', 'RBRACK');
+    scanBracket('LBRACE', 'RBRACE');
     return out;
 }
 
@@ -425,6 +547,9 @@ function builtinItem(b: BuiltinDoc, sort: string): CompletionItem {
 function symbolKind(sym: Sym): CompletionItemKind {
     switch (sym.kind) {
         case 'proc': return CompletionItemKind.Function;
+        case 'class': return CompletionItemKind.Class;
+        case 'method': return CompletionItemKind.Method;
+        case 'field': return CompletionItemKind.Field;
         case 'import': return CompletionItemKind.Module;
         case 'param': return CompletionItemKind.Variable;
         default:
@@ -435,7 +560,10 @@ function symbolKind(sym: Sym): CompletionItemKind {
 function symbolItem(infer: Inference, sym: Sym, from: FileAnalysis, sort: string): CompletionItem {
     let detail: string;
     switch (sym.kind) {
-        case 'proc': detail = signatureOf(sym); break;
+        case 'proc':
+        case 'method': detail = signatureOf(sym); break;
+        case 'class': detail = 'class ' + sym.name; break;
+        case 'field': detail = (sym.isStatic ? 'static field' : 'field'); break;
         case 'import': detail = 'import "' + (sym.importPath ?? '') + '"'; break;
         case 'param': detail = 'parameter'; break;
         case 'loopvar': detail = 'loop variable'; break;
@@ -456,7 +584,7 @@ function memberItems(infer: Inference, container: Value | undefined, from: FileA
     const out: CompletionItem[] = [];
     if (container.k === 'module') {
         for (const sym of container.file.exports.values()) {
-            const item = symbolItem(infer, sym, from, sym.kind === 'proc' ? '0' : '1');
+            const item = symbolItem(infer, sym, from, sym.kind === 'proc' || sym.kind === 'class' ? '0' : '1');
             if (sym.name.startsWith('_')) item.sortText = '9' + sym.name;
             out.push(item);
         }
@@ -470,6 +598,29 @@ function memberItems(infer: Inference, container: Value | undefined, from: FileA
                 detail: v && v.k === 'proc' ? signatureOf(v.sym) : 'dict entry',
                 documentation: md(resolvedMarkdown(infer, r, from) ?? ''),
                 sortText: '0' + fld.name
+            });
+        }
+    } else if (container.k === 'class') {
+        for (const sym of infer.staticMembers(container.info).values()) {
+            out.push(symbolItem(infer, sym, from, sym.kind === 'method' ? '0' : '1'));
+        }
+    } else if (container.k === 'instance') {
+        const { methods, declaredFields, dynamicFields } = infer.instanceMembers(container.info);
+        for (const [name, sym] of methods) {
+            if (name === 'init') continue;
+            out.push(symbolItem(infer, sym, from, '0'));
+        }
+        for (const sym of declaredFields.values()) {
+            out.push(symbolItem(infer, sym, from, '1'));
+        }
+        for (const fld of dynamicFields.values()) {
+            const r: Resolved = { k: 'field', field: fld, frozen: false };
+            out.push({
+                label: fld.name,
+                kind: CompletionItemKind.Field,
+                detail: 'field of ' + container.info.sym.name,
+                documentation: md(resolvedMarkdown(infer, r, from) ?? ''),
+                sortText: '1' + fld.name
             });
         }
     }
@@ -568,7 +719,7 @@ function importPathItems(ws: Workspace, file: FileAnalysis, str: Token, offset: 
 
 const STATEMENT_STARTERS: ReadonlySet<string> = new Set([
     'ALLOC', 'EMIT', 'FACTS', 'IMPORT', 'IF', 'ELIF', 'ELSE', 'MATCH', 'CASE', 'LOOP', 'FOR', 'BREAK', 'CONTINUE',
-    'FUNC', 'RETURN', 'TRY', 'EXCEPT', 'ASSIGN',
+    'FUNC', 'CLASS', 'EXTENDS', 'STATIC', 'RETURN', 'TRY', 'EXCEPT', 'FINALLY', 'ASSIGN',
     'PLUS_ASSIGN', 'MINUS_ASSIGN', 'STAR_ASSIGN', 'SLASH_ASSIGN', 'DSLASH_ASSIGN',
     'PERCENT_ASSIGN', 'AMP_ASSIGN', 'PIPE_ASSIGN', 'CARET_ASSIGN', 'SHL_ASSIGN', 'SHR_ASSIGN',
     'EOF'
@@ -641,8 +792,26 @@ export function signatureHelp(ws: Workspace, file: FileAnalysis, pos: Position):
 
     const got = ws.infer.chain(file, names, toks[ci].start);
     const v = got.value;
-    if (!v || v.k !== 'proc') return null;
-    const sym = v.sym;
+    if (!v) return null;
+    if (v.k === 'class') {
+        const initInfo = ws.infer.classInit(v.info, 0);
+        const sym = initInfo.method;
+        if (!sym && initInfo.unknownParent) return null;
+        const params = (sym?.params ?? []).map((p) => p.name);
+        const doc = sym?.doc ? stripParamLines(sym.doc) : v.info.sym.doc;
+        return {
+            signatures: [makeSignature(v.info.sym.name, params, doc, (p) => (sym ? paramDocOf(sym, p) : undefined))],
+            activeSignature: 0,
+            activeParameter: Math.min(active, Math.max(0, params.length - 1))
+        };
+    }
+    let sym: Sym | undefined;
+    if (v.k === 'proc') {
+        sym = v.sym;
+    } else if (v.k === 'instance') {
+        sym = ws.infer.instanceMethod(v.info, '__call__', 0);
+    }
+    if (!sym) return null;
     const params = (sym.params ?? []).map((p) => p.name);
     const label = names[names.length - 1] === sym.name ? sym.name : names[names.length - 1];
     const doc = sym.doc ? stripParamLines(sym.doc) : undefined;

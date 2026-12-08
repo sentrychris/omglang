@@ -9,6 +9,9 @@ machine-code build, through C, and as JavaScript.
 
 ```sh
 bin/omg --check prog.omg          # static-check names and module calls without running
+bin/omg --fmt --check prog.omg    # check formatting (drop --check to format in place)
+bin/omg -e 'emit 2 ** 10'         # evaluate an inline snippet
+bin/omg --test [path...]          # discover and run *_test.omg files
 bin/omg prog.omg a b              # run on the VM; args is [prog.omg, a, b]
 bin/omg --build prog.omg prog     # one static executable, no runtime needed
 ./prog a b
@@ -68,13 +71,33 @@ proc main() {
 main()
 ```
 
-## Helpers you will need
+## Standard library and helpers
 
-OMG has no string methods and no built-in `split` or `sort`
-(`list_join` and `str_find` are built in). Copy what you need into a
-`helpers.omg` beside your program (or import `tools/lib/lib.omg`,
-which has `split_lines`, `trim`, `starts_with`, `contains`,
-`sort_strings`, `parse_int` and a few more).
+OMG has no methods on built-in strings or lists (`list_join` and
+`str_find` are built in), so reach for the **16-module pure-OMG
+standard library** first (`import "std/<name>" as <alias>`, `.omg`
+optional):
+
+- Core & collections: `std/str`, `std/list`, `std/dict`, `std/set`,
+  `std/heap`
+- Math, paths, testing, CLI: `std/math`, `std/path`, `std/test`,
+  `std/cli`
+- Data formats & crypto: `std/json`, `std/toml`, `std/csv`, `std/url`,
+  `std/regex`, `std/bytes`, `std/crypto`
+
+```omg
+import "std/str" as str
+import "std/list" as list
+import "std/json" as json
+
+alloc words := "  alpha, beta, gamma  " |> str.trim |> str.split(", ")
+emit words |> list.reverse |> json.stringify   # ["gamma","beta","alpha"]
+```
+
+See the full module table in [language.md](language.md#standard-library-std).
+If you need a self-contained helper without `std/` (or are working
+inside `tools/` which uses `tools/lib/lib.omg`), here is the pattern for
+writing small utilities like `split`, `trim`, and `sort_by`:
 
 ```omg
 ;;;omg
@@ -198,10 +221,40 @@ than building one big string.
 - For binary data (files, sockets, pixels you will write out) use byte
   lists: they take one byte per element instead of sixteen.
 
-## Objects
+## Objects and classes
 
-State in locals, methods as nested procs, a frozen dict returned. This
-is how `tools/lib/http.omg` and most large programs are written.
+OMG supports **first-class classes** (`class`, `extends`, `super`,
+implicit `self`, per-instance `alloc` defaults, `static alloc` /
+`static proc`, `proc __call__`, `is` / `is not`) for stateful models and
+hierarchies:
+
+```omg
+class Counter {
+    static alloc created := 0
+    alloc step := 1
+
+    proc init(start) {
+        self.n := start
+        Counter.created += 1
+    }
+
+    proc inc() {
+        self.n += self.step
+        return self.n
+    }
+
+    proc get() { return self.n }
+}
+
+alloc c := Counter(10)
+c.inc()
+emit f"{c.get()} (is Counter: {c is Counter})"   # 11 (is Counter: true)
+```
+
+For lightweight single-instance encapsulation with private state (used
+widely in `tools/lib/http.omg` and `std/`), the **closure-object
+pattern** — state in locals, methods as nested procs, a frozen dict
+returned — remains idiomatic:
 
 ```omg
 proc make_counter(start) {
@@ -219,9 +272,9 @@ c.inc()
 emit c.get()       # 11
 ```
 
-Declare every piece of state before the first nested proc. For a
-single callback or simple closure, an inline `proc(x) { ... }`
-expression avoids naming a helper.
+In closure objects, declare every piece of state before the first nested
+proc. For a single callback or simple closure, an inline
+`proc(x) { ... }` expression avoids naming a helper.
 
 ## Errors
 
@@ -273,7 +326,8 @@ value.
 
 ## Modules
 
-- One file per area; `import "rel/path.omg" as name` at the top.
+- One file per area; `import "rel/path.omg" as name` (or
+  `import "std/json" as json` for the standard library) at the top.
 - Top-level procs and `alloc` values are exported. Make state a getter
   proc or a dict you mutate; plain reassigned globals are not seen by
   importers (snapshot at import).
@@ -281,8 +335,8 @@ value.
   `name.proc(...)` (with matching arity) directly to `CALL`/`TCALL`
   with no dict-lookup overhead; only dynamic, reassigned, or shadowed
   aliases pay the dict-lookup cost.
-- `tools/dev/omg-deps.omg` prints an import tree; `tools/dev/omg-fmt.omg`
-  re-indents a file.
+- `bin/omg --fmt [--check] file.omg...` formats source files;
+  `tools/dev/omg-deps.omg` prints an import tree.
 
 ## Checking a program on every back end
 
@@ -301,7 +355,8 @@ bin/omg --build "$f" /tmp/progc --target c && /tmp/progc > /tmp/c.txt   # needs 
 diff /tmp/vm.txt /tmp/x64.txt && diff /tmp/vm.txt /tmp/js.txt && diff /tmp/vm.txt /tmp/c.txt
 ```
 
-Use `facts cond` for assertions inside the program.
+Use `facts cond` for assertions inside the program, or `import "std/test" as t`
+and run `bin/omg --test [path...]` to discover and execute `*_test.omg` suites.
 
 ## Speed
 
@@ -321,6 +376,8 @@ Use `facts cond` for assertions inside the program.
 | File | Shows |
 | ---- | ----- |
 | `examples/higher_order.omg`, `examples/dictionaries.omg` | procs as values, dicts |
+| `examples/oop_shapes.omg` | classes, inheritance, `super`, `static`, `is`, `__call__`, Wave 6 syntax |
+| `examples/stdlib_tour.omg` | `std/` pipeline (`toml`, `cli`, `regex`, `set`, `heap`, `url`, `crypto`, `json`) |
 | `examples/stack_vm_and_asm.omg` | a small VM and assembler |
 | `examples/games/*.omg` | raw-mode terminal input, a game loop |
 | `tools/unix/*.omg` | command-line tools: args, files, stdin |

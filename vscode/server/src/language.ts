@@ -92,12 +92,13 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'for',
-        syntax: 'for item in sequence { ... }\nfor k, v in dict_or_seq { ... }\n[expr for item in sequence if cond]',
-        summary: 'Walks the items of a list, range, string, or dict, or builds a list comprehension.',
+        syntax: 'for item in sequence { ... }\nfor k, v in dict_or_seq { ... }\nfor [a, b] in pairs { ... }\n[expr for item in sequence if cond]\n{k: v for item in sequence if cond}',
+        summary: 'Walks the items of a list, range, string, or dict, or builds a list or dict comprehension.',
         details:
-            'The sequence is evaluated once, before the first turn. In a `for` statement, loop variables are declared for you and stay visible after the loop; in a list comprehension (`[expr for x in seq if cond]`), loop variables are scoped to the comprehension.\n\n' +
-            'With one variable: yields items of a list or range, characters of a string, or keys of a dict.\n' +
-            'With two variables (`for a, b in x`): yields `(index, item)` for a list, range or string, and `(key, value)` for a dict.',
+            'The sequence is evaluated once, before the first turn. In a `for` statement, loop variables are declared for you and stay visible after the loop; in a list or dict comprehension, loop variables are scoped to the comprehension.\n\n' +
+            'With one target: yields items of a list or range, characters of a string, or keys of a dict.\n' +
+            'With two targets (`for a, b in x`): yields `(index, item)` for a list, range or string, and `(key, value)` for a dict.\n' +
+            'Either target may be a destructuring pattern like `[a, b]` (with `_` wildcards).',
         example: 'alloc total := 0\nfor n in [1, 2, 3] {\n    total := total + n\n}\nemit total                    # → 6'
     },
     {
@@ -136,10 +137,11 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
     },
     {
         word: 'try',
-        syntax: 'try { ... } except err { ... }',
-        summary: 'Runs a block, and hands any error raised inside it to the `except` block.',
+        syntax: 'try { ... } except err { ... }\ntry { ... } finally { ... }\ntry { ... } except err { ... } finally { ... }',
+        summary: 'Runs a block, optionally catches errors in `except`, and optionally runs cleanup in `finally`.',
         details:
-            'The error arrives as a string, `"Kind: message"`. The kinds are RuntimeError (from `panic` and `raise`), TypeError, ValueError, IndexError, KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError, FrozenWriteError and ModuleImportError. The wording after the kind is not part of the language: test for the kind.',
+            'The error arrives as a string, `"Kind: message"`. The kinds are RuntimeError (from `panic` and `raise`), TypeError, ValueError, IndexError, KeyError, ZeroDivisionError, AssertionError, UndefinedIdentError, FrozenWriteError and ModuleImportError. The wording after the kind is not part of the language: test for the kind.\n\n' +
+            'A `try` block must be followed by `except`, `finally`, or both.',
         example: 'try {\n    alloc xs := [1, 2, 3]\n    emit xs[99]\n} except err {\n    emit "caught: " + err[0:10]   # → caught: IndexError\n}'
     },
     {
@@ -148,6 +150,57 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
         summary: 'The block that runs when the `try` block before it raised an error.',
         details: 'The name after `except` receives the error as a string, `"Kind: message"`. Leave the name out (`} except { ... }`) when you do not need it.',
         example: 'try {\n    panic("boom")\n} except err {\n    emit err                  # → RuntimeError: boom\n}'
+    },
+    {
+        word: 'finally',
+        syntax: '} finally { ... }',
+        summary: 'Cleanup block after `try` (with or without `except`) that always runs.',
+        details: 'Runs whether the `try` / `except` block finishes normally, returns, breaks, continues, or raises an error. Uncaught errors propagate with their original error kind after `finally` finishes.',
+        example: 'alloc log := []\ntry {\n    append(log, "try")\n} finally {\n    append(log, "finally")\n}\nemit log                      # → [try, finally]'
+    },
+    {
+        word: 'class',
+        syntax: 'class Name [extends Parent] {\n    alloc field := value\n    static alloc shared := value\n    proc init(x) { ... }\n    proc method() { ... }\n    static proc helper() { ... }\n}',
+        summary: 'Defines a first-class class with fields, methods, static members and optional inheritance.',
+        details:
+            'Calling `Name(args...)` creates a new instance, initializes per-instance `alloc` fields, and runs `proc init(...)` if defined. Classes are first-class values and can be passed around, stored in variables, or exported from modules.\n\n' +
+            'Define `proc __call__(...)` on a class to make its instances callable.',
+        example: 'class Greeter {\n    alloc prefix := "Hi"\n    proc init(name) {\n        self.name := name\n    }\n    proc say() {\n        return f"{self.prefix}, {self.name}!"\n    }\n}\nalloc g := Greeter("Ada")\nemit g.say()                  # → Hi, Ada!'
+    },
+    {
+        word: 'extends',
+        syntax: 'class Child extends Parent { ... }',
+        summary: 'Inherits fields, methods, static members and `init` from a parent class.',
+        details: 'The parent expression is evaluated when the `class` statement runs and must be a class. Child methods override parent methods and can call the parent implementation with `super.method(...)`.',
+        example: 'class Base {\n    proc greet() { return "hello" }\n}\nclass Sub extends Base {\n    proc greet() { return super.greet() + "!" }\n}\nemit Sub().greet()            # → hello!'
+    },
+    {
+        word: 'super',
+        syntax: 'super.method(args...)',
+        summary: 'Calls a method from the parent class on the current `self` instance.',
+        details: 'Only valid inside an instance method of a class declared with `extends`. Always written as a method call `super.name(...)`.',
+        example: 'class A {\n    proc tag() { return "A" }\n}\nclass B extends A {\n    proc tag() { return super.tag() + "+B" }\n}\nemit B().tag()                # → A+B'
+    },
+    {
+        word: 'self',
+        syntax: 'self.field\nself.method(args)',
+        summary: 'Refers to the current class instance inside an instance method or instance field initializer.',
+        details: 'Implicitly bound in every instance `proc` and instance `alloc` initializer. Cannot be reassigned (`self := ...`), and cannot be used outside an instance method or inside `static` members.',
+        example: 'class Counter {\n    alloc n := 0\n    proc inc() {\n        self.n += 1\n        return self.n\n    }\n}\nalloc c := Counter()\nemit c.inc()                  # → 1'
+    },
+    {
+        word: 'static',
+        syntax: 'static alloc name := value\nstatic proc name(args) { ... }',
+        summary: 'Declares a class-level field or method accessed on the class itself.',
+        details: 'Only allowed inside a `class` body. Static members are inherited by subclasses and do not have access to `self` or `super`.',
+        example: 'class Math {\n    static alloc PI := 3.14\n    static proc double(x) { return x * 2 }\n}\nemit Math.double(5)           # → 10'
+    },
+    {
+        word: 'is',
+        syntax: 'value is Class\nvalue is not Class',
+        summary: 'Tests whether a value is an instance of a class (or any of its subclasses).',
+        details: 'Walks the instance\'s class hierarchy and always returns a bool. The right-hand side must evaluate to a class, otherwise a TypeError is raised.',
+        example: 'class Animal {}\nclass Dog extends Animal {}\nalloc d := Dog()\nemit d is Animal              # → true\nemit d is not Dog             # → false'
     },
     {
         word: 'import',
@@ -223,8 +276,8 @@ export interface OperatorDoc {
 
 /** Binding strength, loosest first: the order `parse_expr` descends in. */
 export const PRECEDENCE: readonly string[] = [
-    '?:', 'or', 'and', 'not', '== != < <= > >= in', '.. ..=', '|', '^', '&', '<< >>', '+ -', '* / // %',
-    'unary - + ~', 'call, index, slice, .name'
+    '?:', '??', '|>', 'or', 'and', 'not', '== != < <= > >= in is', '.. ..=', '|', '^', '&', '<< >>', '+ -', '* / // %',
+    'unary - + ~', '**', 'call, index, slice, .name'
 ];
 
 export const OPERATOR_DOCS: Record<string, OperatorDoc> = {
@@ -259,9 +312,15 @@ export const OPERATOR_DOCS: Record<string, OperatorDoc> = {
     },
     STAR: {
         symbol: '*',
-        name: 'Multiply',
-        summary: 'Multiplies numbers. There is no `**`: use `pow(a, b)`.',
+        name: 'Multiply, or list spread',
+        summary: 'Multiplies numbers. Inside a list literal, `[*xs, 3]` spreads the elements of `xs`. For exponentiation, use `**`.',
         example: 'emit 4 * 5                    # → 20'
+    },
+    STARSTAR: {
+        symbol: '**',
+        name: 'Exponentiation, or dict spread',
+        summary: 'Raises the left number to the power of the right (right-associative: `2 ** 3 ** 2` is `512`, and `-2 ** 2` is `-4`). Inside a dict literal, `{**d, k: 1}` spreads all entries of `d`.',
+        example: 'emit 2 ** 10                  # → 1024\nemit -2 ** 2                  # → -4\nemit 2 ** -1                  # → 0.5'
     },
     SLASH: {
         symbol: '/',
@@ -299,7 +358,7 @@ export const OPERATOR_DOCS: Record<string, OperatorDoc> = {
     GE: { symbol: '>=', name: 'Greater than or equal', summary: 'Orders two numbers, or two strings alphabetically.' },
     AMP: { symbol: '&', name: 'Bitwise AND', summary: 'Ints only: a float raises a TypeError. For logic, use `and`.', example: 'emit 6 & 3                    # → 2' },
     PIPE: { symbol: '|', name: 'Bitwise OR', summary: 'Ints only: a float raises a TypeError. For logic, use `or`.', example: 'emit 6 | 3                    # → 7' },
-    CARET: { symbol: '^', name: 'Bitwise XOR', summary: 'Ints only. This is not a power operator: use `pow(a, b)`.', example: 'emit 6 ^ 3                    # → 5' },
+    CARET: { symbol: '^', name: 'Bitwise XOR', summary: 'Ints only. This is not a power operator: use `**` or `pow(a, b)`.', example: 'emit 6 ^ 3                    # → 5' },
     TILDE: { symbol: '~', name: 'Bitwise NOT', summary: 'Flips every bit of an int. For logic, use `not`.', example: 'emit ~1                       # → -2' },
     SHL: { symbol: '<<', name: 'Shift left', summary: 'Shifts the bits of an int to the left.', example: 'emit 1 << 3                   # → 8' },
     SHR: { symbol: '>>', name: 'Shift right', summary: 'Shifts the bits of an int to the right.', example: 'emit 16 >> 2                  # → 4' },
@@ -327,11 +386,23 @@ export const OPERATOR_DOCS: Record<string, OperatorDoc> = {
         summary: '`cond ? then_expr : else_expr` evaluates `cond` and returns `then_expr` if truthy, otherwise `else_expr`. Right-associative; only the chosen branch is evaluated.',
         example: 'emit true ? "yes" : "no"      # → yes\nemit 0 ? 1 : 2                # → 2'
     },
+    QQ: {
+        symbol: '??',
+        name: 'Nullish coalescing',
+        summary: 'Returns the left operand if it is not `none`, otherwise evaluates and returns the right operand. `false`, `0`, `""`, `[]` and `{}` are not nullish.',
+        example: 'emit none ?? 42               # → 42\nemit 0 ?? 42                  # → 0\nemit false ?? true            # → false'
+    },
+    PIPE_GT: {
+        symbol: '|>',
+        name: 'Pipe',
+        summary: 'Passes the left value as the first argument to the right-hand call or callable: `x |> f` becomes `f(x)`, and `x |> f(a)` becomes `f(x, a)`.',
+        example: 'proc dbl(x) { return x * 2 }\nemit 5 |> dbl                 # → 10\nemit "hello" |> length        # → 5'
+    },
     COLON: {
         symbol: ':',
         name: 'Key separator, slice, or ternary',
-        summary: 'Separates a key from its value in a dict literal, the two branches of a ternary `cond ? a : b`, and the start from the end in a slice: `xs[a:b]` takes items `a` up to, not including, `b`; `xs[a:]` runs to the end, `xs[:b]` starts from 0, and `xs[:]` copies the whole sequence. There is no step.',
-        example: 'emit "hello"[1:4]             # → ell\nemit [1, 2, 3, 4][2:]         # → [3, 4]'
+        summary: 'Separates a key from its value in a dict literal or dict comprehension, the two branches of a ternary `cond ? a : b`, and bounds/step in a slice: `xs[a:b]` takes items `a` up to `b`, `xs[a:b:step]` steps by `step`, and `xs[::-1]` reverses a sequence.',
+        example: 'emit "hello"[1:4]             # → ell\nemit "hello"[::-1]            # → olleh'
     }
 };
 
@@ -361,13 +432,11 @@ export const FOREIGN_WORDS: Record<string, string> = {
     switch: 'OMG spells this `match value { case ... { ... } else { ... } }`.',
     throw: 'Raise an error with `panic(message)`.',
     catch: 'Errors are caught with `try { ... } except err { ... }`.',
-    finally: 'OMG has no `finally`.',
     assert: 'An assertion is written `facts condition`.',
     echo: 'Print with `emit value`.',
     puts: 'Print with `emit value`.',
     println: 'Print with `emit value`.',
-    class: 'OMG has no classes. Return `freeze({name: proc_name})` from a proc to make an object out of closures.',
-    struct: 'OMG has no structs. Use a dict: `{x: 1, y: 2}`.',
+    struct: 'OMG has no structs. Use a `class` or a dict (`{x: 1, y: 2}`).',
     pass: 'OMG has no `pass`: an empty block `{ }` is fine.',
     end: 'Blocks end with `}`.',
     then: 'Blocks are wrapped in `{ }`.',

@@ -6,9 +6,14 @@
 OMG is a small programming language made for fun and for learning how
 languages get put together end-to-end.
 
-OMG has the usual stuff every language has: variables, math, strings, lists,
-dictionaries, conditionals, loops, functions, files etc. There's nothing flashy 
-or industrial about it. It exists so I could see what it takes to build a working programming language, all the way up to writing OMG's own compiler **in OMG**.
+OMG has the usual stuff every language has — variables, math, strings,
+lists, dictionaries, conditionals, loops, functions, first-class classes
+and inheritance, pipes (`|>`), comprehensions, `try`/`except`/`finally`,
+files, and a 16-module pure-OMG standard library — plus a self-hosted
+compiler with a bytecode peephole optimizer and native x86-64 (with
+inline SSE2 floats), C, and JavaScript back ends. It exists so I could
+see what it takes to build a working programming language, all the way
+up to writing OMG's own compiler **in OMG**.
 
 You can try it without installing anything: the
 [playground](https://versyx.digital/omglang/playground/) runs OMG in
@@ -31,9 +36,10 @@ every stage.
   - [Byte lists](#byte-lists)
   - [Dictionaries](#dictionaries)
   - [Functions](#functions)
+  - [Classes and OOP](#classes-and-oop)
   - [Multi-file programs: `import`](#multi-file-programs-import)
   - [Files](#files)
-  - [Errors and `try` / `except`](#errors-and-try--except)
+  - [Errors and `try` / `except` / `finally`](#errors-and-try--except--finally)
 - [Standard library (`std/`)](#standard-library-std)
 - [Built-in functions](#built-in-functions)
 - [The REPL](#the-repl)
@@ -78,7 +84,7 @@ C compiler, no linker and no other language involved.
 |                                              | Linux x86-64 | Windows x86-64 | macOS, Linux on ARM |
 | -------------------------------------------- | :---: | :---: | :-----: |
 | `omg` ready to run after a clone             | ✓ (`bin/omg`) | ✓ (`bin\omg.exe`) | build it once, see below |
-| Run programs, REPL, `--check`, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
+| Run programs, REPL, `-e`, `--fmt`, `--test`, `--check`, `--compile`, `--emit-c`, `--emit-js` | ✓ | ✓ | ✓ |
 | `omg --build` (make an executable)           | ✓, nothing needed | ✓, nothing needed | ✓, through a C compiler |
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
@@ -224,6 +230,7 @@ emit 4 * 5          # 20
 emit 10 / 3         # 3.3333…  ← `/` is true division, always a float
 emit 10 // 3        # 3        ← `//` is integer (floor) division
 emit 10 % 3         # 1        ← remainder ("modulo")
+emit 2 ** 10        # 1024     ← exponentiation (right-associative: 2 ** 3 ** 2 == 512)
 emit -7 // 2        # -4       ← floor rounds toward minus infinity
 emit 7 // -2        # -4       ← still floors when the divisor is negative
 ```
@@ -368,14 +375,20 @@ Both `elif` and `else if` work, and newlines are allowed before `elif`,
 `else`, and `except`. You can have any number of branches, and `else`
 is optional.
 
-For inline choices and multi-way value dispatch, OMG also has the
-ternary operator `cond ? a : b` and `match` / `case` (structural `==`
-matching, with comma-separated values per arm):
+For inline choices, fallbacks, pipelines, and multi-way value dispatch,
+OMG also has the ternary operator `cond ? a : b`, nullish coalescing
+`a ?? b` (fallback only when `a == none`), the pipe operator `x |> f`,
+and `match` / `case` (structural `==` matching, with comma-separated
+values per arm):
 
 ```omg
 ;;;omg
 
 alloc label := score >= 70 ? "pass" : "retry"
+alloc port := configured_port ?? 8080
+
+proc shout(s) { return s + "!" }
+emit label |> shout                  # pass!
 
 match label {
     case "pass", "honors" { emit "moving on" }
@@ -464,6 +477,10 @@ for k in scores {
 for k, v in scores {
     emit f"{k} = {v}"   # ada = 100, grace = 95
 }
+
+for [a, b] in [[1, 2], [3, 4]] {
+    emit a + b          # 3, 7 (destructuring works in `for` and comprehensions)
+}
 ```
 
 `break` and `continue` work in a `for` loop too. The sequence is
@@ -483,6 +500,8 @@ emit xs[0]              # 10
 emit xs[-1]             # 30          ← negative indices count from the end
 emit xs[:2]             # [10, 20]    ← omitted start defaults to 0 (`xs[:]` copies)
 emit xs[1:3]            # [20, 30]    ← slicing also works on lists
+emit xs[::-1]           # [30, 20, 10] ← 3-arg slice steps (`xs[::2]`, `"abc"[::-1]`)
+emit [0, *xs, *40..42]  # [0, 10, 20, 30, 40, 41] ← spread lists, byte lists, ranges
 
 xs[0] := 99             # replace one element
 emit xs                 # [99, 20, 30]
@@ -597,6 +616,9 @@ emit dict_delete(person, "job") # true: remove in place, preserving key order
 
 emit person                     # {name: Chris, age: 33}
 emit length(person)             # 2
+
+alloc full := {**person, role: "builder"}              # dict spread (later keys win)
+alloc sq := {f"n{i}": i ** 2 for i in 1..=3}           # dict comprehension
 ```
 
 ### Functions
@@ -707,6 +729,54 @@ is written. Using one that is declared further down is a `SyntaxError`
 Move the `alloc` above the nested proc. Variables declared at the top
 level of a file are globals and can be used from anywhere.
 
+### Classes and OOP
+
+OMG has first-class single-inheritance classes with implicit `self`,
+per-instance field defaults, `super`, `static` members, callable objects
+(`proc __call__`), and `is` / `is not` instance checks:
+
+```omg
+;;;omg
+
+class Shape {
+    static alloc created := 0
+    alloc color := "indigo"             # fresh default per instance
+
+    proc init(name, color) {            # `self` is implicit
+        self.name := name
+        self.color := color ?? self.color
+        Shape.created += 1
+    }
+
+    proc area() { return 0.0 }
+    proc describe() { return f"{self.name} ({self.color}): {self.area()}" }
+    static proc total() { return Shape.created }
+}
+
+class Rect extends Shape {
+    proc init(w, h) {
+        super.init("Rect", "teal")
+        self.w := w
+        self.h := h
+    }
+    proc area() { return float(self.w * self.h) }
+}
+
+class Scaler {
+    proc init(k) { self.k := k }
+    proc __call__(shape) { return shape.area() * self.k }
+}
+
+alloc r := Rect(3, 4)
+emit r.describe()                       # Rect (teal): 12.0
+emit r is Rect and r is Shape           # true
+alloc double_area := Scaler(2.0)
+emit r |> double_area                   # 24.0
+```
+
+See [`examples/oop_shapes.omg`](examples/oop_shapes.omg) for a complete
+3-level inheritance & Wave 6 showcase.
+
 ### Multi-file programs: `import`
 
 Save this as `mathlib.omg`:
@@ -793,7 +863,7 @@ Relative paths in `read_file` and `file_open` are resolved against
 **your shell's current directory**, the same way `cat`, `wc`,
 `python`, etc. behave.
 
-### Errors and `try` / `except`
+### Errors and `try` / `except` / `finally`
 
 Things sometimes go wrong. A bad index or a missing key, dividing by zero... By
 default the program prints a Python-style traceback to stderr and exits
@@ -818,9 +888,16 @@ try {
     emit xs[99]                 # IndexError: index 99 out of range
 } except err {
     emit "oops: " + err
+} finally {
+    emit "cleanup always runs"
 }
 emit "still running"
 ```
+
+`finally` is optional (and `except` is optional when `finally` is
+present): a `finally` block always executes on normal exit, after
+`except`, before re-raising an uncaught error (preserving its exact
+error kind), and on `return`, `break`, or `continue`.
 
 You can raise your own errors with `panic`:
 
@@ -856,7 +933,7 @@ facts x == 3            # AssertionError: assertion failed
 
 ## Standard library (`std/`)
 
-OMG ships an 11-module, zero-dependency standard library written in pure
+OMG ships a 16-module, zero-dependency standard library written in pure
 OMG under [`std/`](std/). Import any module directly with
 `import "std/<name>" as <alias>` (the `.omg` suffix is optional):
 
@@ -873,6 +950,11 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/crypto` | FIPS 180-4 `sha256` / `sha256_hex`, RFC 2104 `hmac_sha256` / `hmac_sha256_hex`, IEEE `crc32`, `fnv1a_64`, `constant_time_eq` |
 | `std/csv` | RFC 4180 `parse`, `parse_dicts`, `stringify`, and custom-delimiter variants (`*_with_delim`) |
 | `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
+| `std/cli` | Declarative CLI parser `make_parser` (`--long`, `-s`, bundled `-vf`, `--no-flag`, typed `"str"`/`"int"`/`"float"`, `--`, auto `-h`/`--help`) |
+| `std/heap` | Binary heap & priority queue `make_heap` / `make_min_heap` / `make_max_heap`, O(N log N) `heap_sort`, O(N log k) `nlargest` / `nsmallest` |
+| `std/set` | Insertion-ordered, cross-type-safe hash set `make` / `from_list` with `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
+| `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` (IPv6, userinfo, ports) |
+| `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, inline tables, multiline strings, Unicode escapes, radix ints) |
 
 ```omg
 ;;;omg
@@ -1042,13 +1124,19 @@ omg --build foo.omg foo      # a native executable
 ```
 
 On Linux and Windows (x86-64) `omg` writes the executable itself. The
+compiler ([`src/compiler.omg`](src/compiler.omg)) runs a fixed-point
+bytecode peephole optimizer (jump threading, CFG dead-code elimination,
+and redundant literal push/pop removal) before handing bytecode to the
 machine-code back end at
-[`src/backends/native-x64.omg`](src/backends/native-x64.omg) turns
-bytecode into x86-64 and wraps it, with a runtime that is also written
-in OMG ([`src/runtime/x64/`](src/runtime/x64/)), as an ELF or a PE
-file. No C compiler, assembler or linker takes part. The result is one
-small file (about 23 KB for hello world) that depends on nothing: no
-libc on Linux, only `kernel32.dll` on Windows.
+[`src/backends/native-x64.omg`](src/backends/native-x64.omg), which
+emits x86-64 machine code — including speculative integer fast paths and
+inline SSE2 scalar-double float fast paths (`ADD`/`SUB`/`MUL`/`DIV`/
+`NEG`, comparisons, `sqrt`, and `int` for a `4×–8×` speedup on float
+workloads) — and wraps it with a runtime that is also written in OMG
+([`src/runtime/x64/`](src/runtime/x64/)) as an ELF or PE file. No C
+compiler, assembler or linker takes part. The result is one small file
+(about 23 KB for hello world) that depends on nothing: no libc on Linux,
+only `kernel32.dll` on Windows.
 
 Any `omg` can build for either system:
 
@@ -1066,14 +1154,22 @@ emits direct-arity C calls, and eliminates boxing and refcount churn on
 hot byte-list and homogeneous numeric-list indexing. It is how OMG
 reaches macOS and ARM, where it is the default.
 
-You can also static-check a program without running it, or stop at the
-generated source:
+`omg` also ships built-in CLI tooling for one-liners, formatting,
+test discovery, static checking, and source emission:
 
-```sh
-omg --check   foo.omg          # static-check names and module calls (no run)
-omg --emit-c  foo.omg foo.c    # the C that --target c compiles
-omg --emit-js foo.omg foo.js   # JavaScript; run it with node or in a page
-```
+| Command | What it does |
+| ------- | ------------ |
+| `omg` | Start the interactive REPL |
+| `omg <file.omg> [args...]` | Compile and run on the VM |
+| `omg -e \| --eval <code> [args...]` | Evaluate an inline OMG snippet |
+| `omg --fmt [--check] <file.omg>...` | Format source files (`--check` exits 1 if any file needs formatting) |
+| `omg --test [path...]` | Discover and run `*_test.omg` suites with timing and pass/fail summary |
+| `omg --check <file.omg>` | Static-check undefined names and static-module exports/arities (no run) |
+| `omg --build <in.omg> [<out>] [--target <t>]` | Build a standalone executable (`linux-x64`, `windows-x64`, or `c`) |
+| `omg --compile <in.omg> <out.omgb>` | Compile to portable `.omgb` bytecode |
+| `omg --emit-c <in> <out.c>` | Emit standalone C source |
+| `omg --emit-js <in> <out.js>` | Emit standalone JavaScript (runs under Node or in browsers) |
+| `omg --disasm <file>` | Disassemble `.omg` or `.omgb` bytecode |
 
 All of this is one program, `bin/omg` (`omg.exe` on Windows): the
 compiler, a VM and the three back ends, written in OMG and built by
@@ -1149,8 +1245,9 @@ omglang/
 │   └── browser/         entry points of the two web bundles
 │       ├── omg-web.omg      the playground: compiler + VM
 │       └── omg-explorer.omg the compiler explorer: + the C and JS back ends
-├── std/             11-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
-│                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`)
+├── std/             16-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
+│                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`,
+│                    `cli`, `heap`, `set`, `url`, `toml`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),
 │                    and the runtime/stdlib copies they read (x64/, std/, omg_rt.h, omg_rt.js)
 ├── scripts/         build and check scripts
@@ -1174,6 +1271,14 @@ Some interesting starting points:
 - [`examples/prime_sieve.omg`](examples/prime_sieve.omg): finds primes up to 100.
 - [`examples/maze_solver.omg`](examples/maze_solver.omg): breadth-first search over a grid.
 - [`examples/higher_order.omg`](examples/higher_order.omg): closures + first-class functions.
+- [`examples/oop_shapes.omg`](examples/oop_shapes.omg): first-class OOP
+  (`class`, 3-level `extends`, `super`, `static`, `is` / `is not`,
+  callable `__call__` objects) combined with Wave 6 pipes (`|>`), `??`,
+  `**`, comprehensions, `match`/`case`, and `try`/`finally`.
+- [`examples/stdlib_tour.omg`](examples/stdlib_tour.omg): real-world data
+  pipeline combining `std/toml`, `std/cli`, `std/regex`, `std/set`,
+  `std/heap`, `std/url`, `std/crypto`, and `std/json` with Wave 6 pipes
+  and destructuring.
 - [`examples/donut.omg`](examples/donut.omg): Andy Sloane's spinning 3D
   ASCII donut, ported to OMG. Exercises the float kit and ANSI-escape
   animation — build it with `omg --build` for a smooth spin.

@@ -9,14 +9,15 @@ export type TokKind =
     | 'NUM' | 'FNUM' | 'STR' | 'FSTR' | 'ID'
     | 'TRUE' | 'FALSE' | 'NONE' | 'IF' | 'ELIF' | 'ELSE' | 'LOOP' | 'BREAK'
     | 'FOR' | 'IN' | 'CONTINUE' | 'NOT' | 'EMIT' | 'IMPORT' | 'AS'
-    | 'FACTS' | 'FUNC' | 'RETURN' | 'AND' | 'OR' | 'ALLOC' | 'TRY' | 'EXCEPT'
+    | 'FACTS' | 'FUNC' | 'RETURN' | 'AND' | 'OR' | 'ALLOC' | 'TRY' | 'EXCEPT' | 'FINALLY'
     | 'MATCH' | 'CASE'
+    | 'CLASS' | 'EXTENDS' | 'SUPER' | 'SELF' | 'STATIC' | 'IS'
     | 'ASSIGN'
     | 'PLUS_ASSIGN' | 'MINUS_ASSIGN' | 'STAR_ASSIGN' | 'SLASH_ASSIGN' | 'DSLASH_ASSIGN'
     | 'PERCENT_ASSIGN' | 'AMP_ASSIGN' | 'PIPE_ASSIGN' | 'CARET_ASSIGN' | 'SHL_ASSIGN' | 'SHR_ASSIGN'
     | 'LBRACE' | 'RBRACE' | 'LPAREN' | 'RPAREN' | 'LBRACK' | 'RBRACK'
-    | 'COMMA' | 'DOT' | 'DOTDOT' | 'DOTDOTEQ' | 'COLON' | 'QUESTION'
-    | 'PLUS' | 'MINUS' | 'STAR' | 'PERCENT'
+    | 'COMMA' | 'DOT' | 'DOTDOT' | 'DOTDOTEQ' | 'COLON' | 'QUESTION' | 'QQ' | 'PIPE_GT'
+    | 'PLUS' | 'MINUS' | 'STAR' | 'STARSTAR' | 'PERCENT'
     | 'SLASH' | 'DSLASH' | 'SHL' | 'SHR' | 'AMP' | 'PIPE' | 'CARET' | 'TILDE'
     | 'GE' | 'LE' | 'EQ' | 'NE' | 'GT' | 'LT' | 'NL' | 'EOF';
 
@@ -75,7 +76,10 @@ const KEYWORD_KINDS: Record<string, TokKind> = {
     for: 'FOR', in: 'IN', continue: 'CONTINUE', not: 'NOT', emit: 'EMIT',
     import: 'IMPORT', as: 'AS', facts: 'FACTS', proc: 'FUNC',
     return: 'RETURN', and: 'AND', or: 'OR', alloc: 'ALLOC', try: 'TRY',
-    except: 'EXCEPT', match: 'MATCH', case: 'CASE', true: 'TRUE', false: 'FALSE', none: 'NONE'
+    except: 'EXCEPT', finally: 'FINALLY', match: 'MATCH', case: 'CASE',
+    class: 'CLASS', extends: 'EXTENDS', super: 'SUPER', self: 'SELF',
+    static: 'STATIC', is: 'IS',
+    true: 'TRUE', false: 'FALSE', none: 'NONE'
 };
 
 /** Every reserved word, in the order the compiler lists them. */
@@ -99,6 +103,7 @@ const TRIPLE: Record<string, TokKind> = {
 const DOUBLE: Record<string, TokKind> = {
     ':=': 'ASSIGN', '==': 'EQ', '!=': 'NE', '<=': 'LE', '>=': 'GE',
     '<<': 'SHL', '>>': 'SHR', '//': 'DSLASH', '..': 'DOTDOT',
+    '**': 'STARSTAR', '|>': 'PIPE_GT', '??': 'QQ',
     '+=': 'PLUS_ASSIGN', '-=': 'MINUS_ASSIGN', '*=': 'STAR_ASSIGN',
     '/=': 'SLASH_ASSIGN', '%=': 'PERCENT_ASSIGN', '&=': 'AMP_ASSIGN',
     '|=': 'PIPE_ASSIGN', '^=': 'CARET_ASSIGN'

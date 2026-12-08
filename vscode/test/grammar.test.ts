@@ -248,7 +248,6 @@ test('what OMG does not have is marked', () => {
     has("emit 'single'", "'single'", 'invalid.illegal');
     has('emit a && b', '&&', 'invalid.illegal');
     has('emit a || b', '||', 'invalid.illegal');
-    has('emit a ** b', '**', 'invalid.illegal');
     has('emit !a', '!', 'invalid.illegal');
     has('emit 1;', ';', 'invalid.illegal');
 });
@@ -333,4 +332,61 @@ test('wave 5: match, case, ranges, ternary, comprehensions, destructuring and ne
     has('file_rename("a", "b")', 'file_rename', 'support.function.builtin');
     hasNot('emit obj.env_get("x")', 'env_get', 'support.function');
     hasNot('alloc file_remove := 1', 'file_remove', 'support.function');
+});
+
+test('wave 6 and OOP: ??, |>, **, finally, class, extends, super, self, static, is', () => {
+    // New operators: ??, |>, **
+    has('emit a ?? b', '??', 'keyword.operator.coalesce');
+    hasNot('emit a ?? b', '??', 'keyword.operator.ternary');
+    has('emit a ?? b ? c : d', '??', 'keyword.operator.coalesce');
+    has('emit a ?? b ? c : d', '?', 'keyword.operator.ternary');
+    has('emit a ?? b ? c : d', ':', 'keyword.operator.ternary');
+    has('emit x |> f |> g(1)', '|>', 'keyword.operator.pipe');
+    hasNot('emit x |> f', '|>', 'invalid');
+    has('emit 2 ** 10', '**', 'keyword.operator.arithmetic');
+    hasNot('emit 2 ** 10', '**', 'invalid');
+    has('alloc d := {**a, k: 1, **b}', '**', 'keyword.operator.arithmetic');
+    has('alloc xs := [*a, 3, *b]', '*', 'keyword.operator.arithmetic');
+    has('emit xs[::2]', ':', 'punctuation.separator.slice', 1);
+    has('emit xs[::2]', ':', 'punctuation.separator.slice', 2);
+    has('emit xs[::-1]', ':', 'punctuation.separator.slice', 2);
+
+    // finally keyword
+    has('try { emit 1 } finally { emit 2 }', 'finally', 'keyword.control.exception');
+    hasNot('alloc finally_ok := 1', 'finally_ok', 'keyword');
+
+    // OOP class declaration & keywords
+    has('class Dog extends Animal {', 'class', 'storage.type.class');
+    has('class Dog extends Animal {', 'Dog', 'entity.name.class');
+    has('class Dog extends Animal {', 'extends', 'storage.modifier');
+    has('class Dog extends Animal {', 'Animal', 'entity.other.inherited-class');
+    has('class Cat extends get_base() {', 'Cat', 'entity.name.class');
+    has('class Cat extends get_base() {', 'get_base', 'entity.name.function.call');
+    has('static alloc count := 0', 'static', 'storage.modifier');
+    has('static proc total() {', 'static', 'storage.modifier');
+    has('static proc total() {', 'total', 'entity.name.function');
+    has('self.name := name', 'self', 'variable.language.self');
+    has('self.name := name', 'name', 'variable.other.property', 1);
+    has('super.init(name)', 'super', 'variable.language.super');
+    has('super.init(name)', 'init', 'entity.name.function.member');
+    has('emit rex is Dog', 'is', 'keyword.operator.expression');
+    has('emit rex is not Cat', 'is', 'keyword.operator.expression');
+    has('emit rex is not Cat', 'not', 'keyword.operator.expression');
+    hasNot('alloc island := 1', 'island', 'keyword');
+    hasNot('alloc selfish := 1', 'selfish', 'keyword');
+    hasNot('alloc superman := 1', 'superman', 'keyword');
+    hasNot('alloc classify := 1', 'classify', 'keyword');
+
+    // Zero invalid scopes across complex Wave 6 & OOP constructs
+    for (const line of [
+        'alloc m := {f"k{i}": i ** 2 for i in 0..5 if i % 2 == 0}',
+        'alloc r := [a + b for i, [a, b] in pairs]',
+        'alloc x := a ?? b ?? (c ? 1 : 2)',
+        'alloc y := {**d1, k: v, **d2} |> fmt',
+        'emit f"{self.name}: {super.speak()} -> {self.radius ** 2}"',
+        'class Sub extends mod.Base { static alloc N := 1 }'
+    ]) {
+        const bad = tokenize(line).filter((t) => t.scopes.includes('invalid.'));
+        assert.deepEqual(bad, [], line);
+    }
 });
