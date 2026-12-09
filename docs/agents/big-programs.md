@@ -305,6 +305,35 @@ bin/omg --build tools/omgcraft/omgcraft.omg omgcraft.exe
 
 Docs: `tools/omgcraft/README.md`.
 
+## Pure-OMG GPT Transformer & Neural Studio: `tools/omggpt/`
+
+**OMG-GPT** (`omggpt.omg`, `tensor.omg`, `tokenizer.omg`, `gpt.omg`,
+`studio.omg`, `omggpt_test.omg`) is a 100% pure-OMG Pre-LN multi-head
+causal GPT Transformer training & inference engine paired with a live
+`960×600` Native Win32 Neural Studio (zero Python, zero PyTorch, zero
+NumPy, zero C/CUDA, zero external DLLs). Built on 4×4 register-blocked
+SSE2 tensor kernels (`1.50 GFLOP/s` in native x86-64, analytic backprop
+verified to `2.34e-09` against finite differences across all 29
+parameter tensors), real incremental BPE tokenization, AdamW + cosine
+LR schedule, portable IEEE-754 `f32` `.omggpt` binary checkpoints, and
+a 4-panel Win32 GDI ClearType dashboard (live loss & perplexity curve,
+4-head Inferno causal self-attention heatmaps, top-8 next-token softmax
+bars, and live autoregressive generation stream across Haiku,
+Shakespeare, and OMG source code). Native x86-64 trains a 67.8K-param
+2-layer 4-head GPT at `1,778 tok/s` (7.7× faster than `--target c`) and
+generates at `157.6 tok/s`.
+
+```sh
+bin/omg --test tools/omggpt                               # runs 117 finite-diff, BPE, GPT & Studio checks
+bin/omg --build tools/omggpt/omggpt.omg omggpt.exe
+./omggpt.exe                                              # live interactive 960x600 Win32 Neural Studio
+./omggpt.exe --train --dataset omg --steps 300 --save omg.omggpt
+./omggpt.exe --generate --load omg.omggpt --prompt "proc "
+./omggpt.exe --bench
+```
+
+Docs: `tools/omggpt/README.md`.
+
 ## Games and examples
 
 `examples/games/` (`snake`, `tetris`, `pong`, `rogue`) use

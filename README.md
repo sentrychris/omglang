@@ -1363,6 +1363,15 @@ Some interesting starting points:
   4 times of day, block mining/placing, and a 22.05 kHz Japanese
   Hirajoshi pentatonic koto synth. See
   [`tools/omgcraft/README.md`](tools/omgcraft/README.md).
+- [`tools/omggpt/`](tools/omggpt/): **OMG-GPT** — a 100% pure-OMG
+  multi-layer multi-head causal GPT Transformer training & inference
+  engine (1.50 GFLOP/s native x86-64 tensor kernels, finite-difference-verified
+  analytic backprop, BPE tokenizer, AdamW, binary `.omggpt` checkpoints)
+  paired with a live `960×600` Native Win32 Neural Studio plotting
+  real-time loss curves, 4-head Inferno causal self-attention heatmaps,
+  top-8 next-token probabilities, and live autoregressive text/OMG-code
+  generation — with zero Python, PyTorch, NumPy, or external DLLs. See
+  [`tools/omggpt/README.md`](tools/omggpt/README.md).
 
 ---
 
