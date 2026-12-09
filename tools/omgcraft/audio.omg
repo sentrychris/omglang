@@ -1,0 +1,1144 @@
+;;;omg
+# OMG-Craft: Sakura Highlands — Procedural 22.05 kHz Japanese Ambient Synth & Voxel SFX
+#
+# 100% pure OMG, zero external dependencies, voice-major 64-sample block fixed-point DSP.
+# Streams smoothly at 22,050 Hz mono 16-bit signed PCM via OMG's native audio
+# builtins (`audio_open(22050, 1)`, `audio_write(handle, samples, from)`,
+# `audio_played(handle)`, `audio_pause(handle, on)`, `audio_close(handle)`),
+# with automatic graceful fallback to silent/headless mode when disabled or
+# unavailable.
+#
+# Musical layers:
+#   1. 4-voice polyphonic plucked Koto arpeggios in D Hirajoshi (Sakura) scale
+#      with decaying 2nd & 3rd partials and silk-string pitch-tension shimmer.
+#   2. Slow breathing ambient temple pad (detuned open fifths D3/A3/D4/F4 with
+#      incommensurate dual-LFO swells).
+#   3. Shimmering high sakura furin wind-chimes with 2.756x glass/bronze overtones.
+#   4. 2-tap damped mountain-shrine delay reverb for gentle highland depth.
+#
+# Procedural Voxel SFX (8-voice polyphonic pool mixed live):
+#   - play_mine()       : crisp earthy woody/stone crunch + short pitch-drop thud
+#   - play_place()      : warm hollow bamboo/wood tap
+#   - play_step()       : subtle soft grass/stone footstep
+#   - play_time_chime() : resonant Japanese bonsho temple bell chime
+#
+# Exports:
+#   SAMPLE_RATE   -> 22050
+#   CHUNK_SAMPLES -> 689 (~31.25 ms mono block, matching 1 Windows waveOut block)
+#   SIN_TBL       -> 1024-entry Q14 sine lookup table (-16384..16384)
+#   SakuraSynth   -> class with init(enabled), render_samples(count), tick(),
+#                    toggle_mute(), play_mine(), play_place(), play_step(),
+#                    play_time_chime(), close()
+
+alloc SAMPLE_RATE := 22050
+
+# ~31.25 ms per chunk (22050 // 32 = 689): aligns cleanly with 1 waveOut block
+# on Windows and keeps frame times silky smooth on Linux PulseAudio/PipeWire.
+alloc CHUNK_SAMPLES := 689
+
+# ~93.7 ms low-latency ring ahead target (3 chunks) so SFX feel instant while
+# preventing audio underruns during heavy voxel chunk renders.
+alloc TARGET_AHEAD := 2067
+
+# Internal DSP control/voice sub-block size (~2.9 ms per block).
+alloc SUB_BLOCK := 64
+
+# ~76 BPM eighth-note step (~0.395 s per step -> ~25.25 s per 64-step cycle).
+alloc STEP_SAMPLES := 8704
+
+# Voice pool sizes & shrine reverb ring length (power of 2 for bitmasking).
+alloc MAX_KOTO_VOICES := 4
+alloc MAX_CHIME_VOICES := 3
+alloc MAX_SFX_VOICES := 8
+alloc DELAY_LEN := 8192
+alloc DELAY_MASK := 8191
+alloc DELAY_TAP1 := 3317
+alloc DELAY_TAP2 := 5813
+
+# Q22 unity envelope value (`1 << 22`) for smooth artifact-free exponential decay.
+alloc ENV_ONE := 4194304
+
+# SFX voice kind identifiers.
+alloc SFX_MINE := 1
+alloc SFX_PLACE := 2
+alloc SFX_STEP := 3
+alloc SFX_TIME_CHIME := 4
+
+# ============================================================================
+# Startup Lookup Tables (Built Once at Module Load — Zero Trig per Sample!)
+# ============================================================================
+
+proc _build_sin_tbl() {
+    alloc tbl := list_repeat(0, 1024)
+    alloc two_pi := 6.283185307179586
+    for i in 0..1024 {
+        tbl[i] := int(round(sin(float(i) * two_pi / 1024.0) * 16384.0))
+    }
+    return tbl
+}
+
+proc _hz_inc(hz) {
+    return int(round(float(hz) * 16777216.0 / float(SAMPLE_RATE)))
+}
+
+# Computes a Q20 exponential decay multiplier across `n_samples` for time
+# constant `tau_sec` (time to fall to 1/e ~= 36.8%). Clamped strictly below
+# 1048576 so integer `(env * mul) >> 20` is guaranteed to converge to 0.
+proc _decay_q20_n(tau_sec, n_samples) {
+    alloc mul := int(round(pow(2.718281828459045, -float(n_samples) / (float(tau_sec) * float(SAMPLE_RATE))) * 1048576.0))
+    if mul >= 1048576 {
+        mul := 1048575
+    } elif mul < 0 {
+        mul := 0
+    }
+    return mul
+}
+
+proc _build_note_inc() {
+    alloc tbl := list_repeat(0, 108)
+    for n in 1..108 {
+        alloc hz := 440.0 * pow(2.0, float(n - 69) / 12.0)
+        tbl[n] := _hz_inc(hz)
+    }
+    return tbl
+}
+
+alloc SIN_TBL := _build_sin_tbl()
+alloc NOTE_INC := _build_note_inc()
+
+# Per-sample Q20 exponential decay multipliers (used for crisp SFX & partial blocks).
+alloc DEC_KOTO_F1 := _decay_q20_n(0.98, 1)
+alloc DEC_KOTO_F2 := _decay_q20_n(0.38, 1)
+alloc DEC_KOTO_F3 := _decay_q20_n(0.15, 1)
+alloc DEC_CHIME_F1 := _decay_q20_n(1.55, 1)
+alloc DEC_CHIME_F2 := _decay_q20_n(0.42, 1)
+
+# Full 64-sample sub-block Q20 decay multipliers (fast path for ambient voices).
+alloc DEC64_KOTO_F1 := _decay_q20_n(0.98, SUB_BLOCK)
+alloc DEC64_KOTO_F2 := _decay_q20_n(0.38, SUB_BLOCK)
+alloc DEC64_KOTO_F3 := _decay_q20_n(0.15, SUB_BLOCK)
+alloc DEC64_CHIME_F1 := _decay_q20_n(1.55, SUB_BLOCK)
+alloc DEC64_CHIME_F2 := _decay_q20_n(0.42, SUB_BLOCK)
+alloc DEC64_BELL_F1 := _decay_q20_n(0.95, SUB_BLOCK)
+alloc DEC64_BELL_F2 := _decay_q20_n(0.42, SUB_BLOCK)
+alloc DEC64_BELL_F3 := _decay_q20_n(0.16, SUB_BLOCK)
+
+alloc DEC_MINE_BODY := _decay_q20_n(0.050, 1)
+alloc DEC_MINE_GRIT := _decay_q20_n(0.036, 1)
+alloc DEC_PLACE_BODY := _decay_q20_n(0.042, 1)
+alloc DEC_PLACE_TOP := _decay_q20_n(0.018, 1)
+alloc DEC_STEP_ENV := _decay_q20_n(0.028, 1)
+alloc DEC_BELL_F1 := _decay_q20_n(0.95, 1)
+alloc DEC_BELL_F2 := _decay_q20_n(0.42, 1)
+alloc DEC_BELL_F3 := _decay_q20_n(0.16, 1)
+
+# Precomputed fixed frequency increments for pad, LFOs, and SFX.
+alloc INC_PAD_D3 := _hz_inc(146.83)
+alloc INC_PAD_A3 := _hz_inc(220.00)
+alloc INC_PAD_A3_DET := _hz_inc(219.48)   # -0.52 Hz warm chorus drift
+alloc INC_PAD_D4 := _hz_inc(293.66)
+alloc INC_PAD_F4 := _hz_inc(349.23)
+
+alloc INC_LFO_BREATH := _hz_inc(0.083)    # ~12.0 s slow meditative swell
+alloc INC_LFO_COLOR := _hz_inc(0.051)     # ~19.6 s harmonic color drift
+
+alloc INC_MINE_START := _hz_inc(188.0)
+alloc INC_MINE_END := _hz_inc(58.0)
+alloc INC_PLACE_BODY := _hz_inc(336.0)
+alloc INC_PLACE_OVER := _hz_inc(686.0)    # ~2.04x hollow bamboo resonance
+alloc INC_STEP_THUMP := _hz_inc(92.0)
+
+alloc INC_BELL_F1A := _hz_inc(293.66)     # D4 primary fundamental
+alloc INC_BELL_F1B := _hz_inc(295.38)     # +1.72 Hz bonsho beating twin
+alloc INC_BELL_OCT := _hz_inc(587.33)     # D5 bronze octave
+alloc INC_BELL_STRIKE := _hz_inc(809.33)  # 2.756x resonant bell partial
+
+# ============================================================================
+# 64-Step D Hirajoshi (Sakura Pentatonic) Koto Composition
+# ============================================================================
+# Scale degrees: D (50,62,74), E (64,76), F (65,77), A (57,69,81), Bb (70,82).
+# 0 = rest (existing silk strings continue ringing across the mountain air).
+
+alloc _KOTO_NOTES := [
+    # Phrase 1: Morning Mist over Sakura Highlands
+    62, 69, 74,  0, 76, 77, 76, 74, 69,  0, 70, 69, 65, 64, 62,  0,
+    # Phrase 2: Drifting Blossoms
+    50, 62, 69, 74, 77,  0, 81, 77, 76, 74,  0, 70, 69, 65, 69,  0,
+    # Phrase 3: Mountain Shrine
+    57, 69, 74, 76, 81,  0, 82, 81, 77,  0, 76, 74, 70, 69, 65,  0,
+    # Phrase 4: Twilight Cadence
+    62, 65, 69,  0, 74, 76, 74, 69, 70, 69, 65, 64, 62, 57, 50,  0,
+]
+
+# Relative pluck velocities (0..100) for expressive phrasing.
+alloc _KOTO_VELS := [
+    92, 68, 86,  0, 76, 88, 72, 82, 74,  0, 80, 72, 68, 64, 78,  0,
+    84, 70, 76, 84, 90,  0, 86, 74, 78, 82,  0, 76, 72, 66, 74,  0,
+    80, 72, 78, 82, 92,  0, 86, 78, 80,  0, 76, 74, 72, 68, 70,  0,
+    88, 70, 76,  0, 84, 78, 74, 72, 76, 70, 66, 64, 82, 68, 78,  0,
+]
+
+# High sakura furin wind-chime pentatonic pitches (D6, E6, F6, A6, D6, A5).
+alloc _CHIME_NOTES := [86, 88, 89, 93, 86, 81, 88, 93]
+
+proc _precompute_incs(raw) {
+    alloc n := length(raw)
+    alloc out := list_repeat(0, n)
+    for i in 0..n {
+        alloc note := raw[i]
+        if note > 0 and note < length(NOTE_INC) {
+            out[i] := NOTE_INC[note]
+        }
+    }
+    return out
+}
+
+alloc _KOTO_INCS := _precompute_incs(_KOTO_NOTES)
+alloc _CHIME_INCS := _precompute_incs(_CHIME_NOTES)
+
+# ============================================================================
+# SakuraSynth Class (Pure OMG OOP, Non-Blocking Real-Time Audio + Headless DSP)
+# ============================================================================
+
+class SakuraSynth {
+    alloc sin_tbl := SIN_TBL
+    alloc handle := none
+    alloc enabled := false
+    alloc muted := false
+
+    # Non-blocking hardware ring-buffer tracking.
+    alloc written_samples := 0
+    alloc pending := []
+    alloc pending_at := 0
+
+    # Deterministic 32-bit xorshift PRNG + noise filter state.
+    alloc rng := 0x5A3C9E71
+    alloc prev_noise := 0
+    alloc step_alt := 0
+
+    # Koto sequencer timing & subtle phrase-cycle variation.
+    alloc step_idx := 0
+    alloc step_rem := 0
+    alloc cycle_count := 0
+
+    # Ambient temple pad oscillator & dual-LFO phases.
+    alloc pad_ph1 := 0
+    alloc pad_ph2 := 0x200000
+    alloc pad_ph2b := 0x700000
+    alloc pad_ph3 := 0x500000
+    alloc pad_ph4 := 0x100000
+    alloc lfo_breath_ph := 0x380000
+    alloc lfo_color_ph := 0x180000
+
+    # 4-voice polyphonic Koto pool (parallel flat lists).
+    alloc koto_next := 0
+    alloc k_ph := []
+    alloc k_inc := []
+    alloc k_base_inc := []
+    alloc k_env1 := []
+    alloc k_env2 := []
+    alloc k_env3 := []
+    alloc k_age := []
+
+    # 3-voice polyphonic high Sakura Wind-Chime pool.
+    alloc chime_next := 0
+    alloc chime_timer := 32000
+    alloc c_ph1 := []
+    alloc c_ph2 := []
+    alloc c_inc1 := []
+    alloc c_inc2 := []
+    alloc c_env1 := []
+    alloc c_env2 := []
+    alloc c_age := []
+
+    # 2-tap damped mountain-shrine delay reverb + reusable 64-sample send bus.
+    alloc delay_buf := []
+    alloc delay_pos := 0
+    alloc delay_lp := 0
+    alloc rev_bus := []
+
+    # 8-voice polyphonic procedural Voxel SFX pool.
+    alloc sfx_n := 0
+    alloc s_type := []
+    alloc s_pos := []
+    alloc s_len := []
+    alloc s_ph1 := []
+    alloc s_ph2 := []
+    alloc s_ph3 := []
+    alloc s_ph4 := []
+    alloc s_inc1 := []
+    alloc s_inc2 := []
+    alloc s_inc3 := []
+    alloc s_inc4 := []
+    alloc s_env1 := []
+    alloc s_env2 := []
+    alloc s_env3 := []
+    alloc s_lp := []
+
+    # Initializes the procedural Japanese pentatonic synth and voxel SFX pool.
+    # When `enabled` is true, opens a 22.05 kHz mono 16-bit PCM stream via
+    # `audio_open(22050, 1)` inside `try/except`; if unavailable or `enabled`
+    # is false, falls back cleanly to silent/headless mode without crashing.
+    proc init(enabled) {
+        self.sin_tbl := SIN_TBL
+        self.handle := none
+        self.enabled := false
+        self.muted := false
+        self.written_samples := 0
+        self.pending := []
+        self.pending_at := 0
+
+        self.rng := 0x5A3C9E71
+        self.prev_noise := 0
+        self.step_alt := 0
+
+        self.step_idx := 0
+        self.step_rem := 0
+        self.cycle_count := 0
+
+        self.pad_ph1 := 0
+        self.pad_ph2 := 0x200000
+        self.pad_ph2b := 0x700000
+        self.pad_ph3 := 0x500000
+        self.pad_ph4 := 0x100000
+        self.lfo_breath_ph := 0x380000
+        self.lfo_color_ph := 0x180000
+
+        self.koto_next := 0
+        self.k_ph := list_repeat(0, MAX_KOTO_VOICES)
+        self.k_inc := list_repeat(0, MAX_KOTO_VOICES)
+        self.k_base_inc := list_repeat(0, MAX_KOTO_VOICES)
+        self.k_env1 := list_repeat(0, MAX_KOTO_VOICES)
+        self.k_env2 := list_repeat(0, MAX_KOTO_VOICES)
+        self.k_env3 := list_repeat(0, MAX_KOTO_VOICES)
+        self.k_age := list_repeat(0, MAX_KOTO_VOICES)
+
+        self.chime_next := 0
+        self.chime_timer := 32000
+        self.c_ph1 := list_repeat(0, MAX_CHIME_VOICES)
+        self.c_ph2 := list_repeat(0, MAX_CHIME_VOICES)
+        self.c_inc1 := list_repeat(0, MAX_CHIME_VOICES)
+        self.c_inc2 := list_repeat(0, MAX_CHIME_VOICES)
+        self.c_env1 := list_repeat(0, MAX_CHIME_VOICES)
+        self.c_env2 := list_repeat(0, MAX_CHIME_VOICES)
+        self.c_age := list_repeat(0, MAX_CHIME_VOICES)
+
+        self.delay_buf := list_repeat(0, DELAY_LEN)
+        self.delay_pos := 0
+        self.delay_lp := 0
+        self.rev_bus := list_repeat(0, SUB_BLOCK)
+
+        self.sfx_n := 0
+        self.s_type := list_repeat(0, MAX_SFX_VOICES)
+        self.s_pos := list_repeat(0, MAX_SFX_VOICES)
+        self.s_len := list_repeat(0, MAX_SFX_VOICES)
+        self.s_ph1 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_ph2 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_ph3 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_ph4 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_inc1 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_inc2 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_inc3 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_inc4 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_env1 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_env2 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_env3 := list_repeat(0, MAX_SFX_VOICES)
+        self.s_lp := list_repeat(0, MAX_SFX_VOICES)
+
+        if enabled {
+            try {
+                self.handle := audio_open(SAMPLE_RATE, 1)
+                self.enabled := true
+            } except {
+                self.handle := none
+                self.enabled := false
+            }
+        }
+        return none
+    }
+
+    # Internal PRNG advance (overflow-safe 32-bit xorshift).
+    proc _next_rng() {
+        alloc r := self.rng
+        r := (r ^ ((r << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        r := r ^ (r >> 17)
+        r := (r ^ ((r << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        self.rng := r
+        return r
+    }
+
+    # Allocates an SFX voice slot (stealing the oldest active slot if full).
+    proc _spawn_sfx(stype, slen, inc1, inc2, inc3, inc4, env1, env2, env3) {
+        alloc slot := self.sfx_n
+        if slot >= MAX_SFX_VOICES {
+            slot := 0
+            alloc oldest := self.s_pos[0]
+            for i in 1..MAX_SFX_VOICES {
+                if self.s_pos[i] > oldest {
+                    oldest := self.s_pos[i]
+                    slot := i
+                }
+            }
+        } else {
+            self.sfx_n := slot + 1
+        }
+        self.s_type[slot] := stype
+        self.s_pos[slot] := 0
+        self.s_len[slot] := slen
+        self.s_ph1[slot] := 0
+        self.s_ph2[slot] := 0
+        self.s_ph3[slot] := 0
+        self.s_ph4[slot] := 0
+        self.s_inc1[slot] := inc1
+        self.s_inc2[slot] := inc2
+        self.s_inc3[slot] := inc3
+        self.s_inc4[slot] := inc4
+        self.s_env1[slot] := env1
+        self.s_env2[slot] := env2
+        self.s_env3[slot] := env3
+        self.s_lp[slot] := 0
+        return none
+    }
+
+    # Crisp earthy woody/stone crunch + short pitch-drop thud when mining a block.
+    proc play_mine() {
+        alloc r := self._next_rng()
+        alloc det := ((r & 31) - 16) * 420
+        alloc inc_start := INC_MINE_START + det
+        if inc_start < INC_MINE_END + 10000 {
+            inc_start := INC_MINE_END + 10000
+        }
+        self._spawn_sfx(
+            SFX_MINE,
+            3900,
+            inc_start,
+            INC_MINE_END,
+            0,
+            0,
+            ENV_ONE,
+            ENV_ONE,
+            0,
+        )
+        return none
+    }
+
+    # Warm hollow bamboo/wood tap when placing a block.
+    proc play_place() {
+        alloc r := self._next_rng()
+        alloc pct := 250 + (r & 15)
+        alloc body_inc := (INC_PLACE_BODY * pct) >> 8
+        alloc over_inc := (INC_PLACE_OVER * pct) >> 8
+        alloc start_inc := body_inc - (body_inc >> 3)
+        self._spawn_sfx(
+            SFX_PLACE,
+            3000,
+            start_inc,
+            over_inc,
+            body_inc,
+            0,
+            ENV_ONE,
+            ENV_ONE,
+            0,
+        )
+        return none
+    }
+
+    # Subtle soft grass/stone footstep with gentle left/right stride alternation.
+    proc play_step() {
+        alloc r := self._next_rng()
+        self.step_alt := 1 - self.step_alt
+        alloc base_inc := INC_STEP_THUMP + (self.step_alt == 1 ? 6500 : -4500) + (((r & 15) - 8) * 320)
+        self._spawn_sfx(
+            SFX_STEP,
+            2000,
+            base_inc,
+            0,
+            0,
+            0,
+            ENV_ONE,
+            ENV_ONE,
+            0,
+        )
+        return none
+    }
+
+    # Resonant Japanese bonsho temple bell chime when cycling Time of Day.
+    proc play_time_chime() {
+        self._spawn_sfx(
+            SFX_TIME_CHIME,
+            39690,
+            INC_BELL_F1A,
+            INC_BELL_F1B,
+            INC_BELL_OCT,
+            INC_BELL_STRIKE,
+            ENV_ONE,
+            ENV_ONE,
+            ENV_ONE,
+        )
+        return none
+    }
+
+    # Toggles audio mute state and pauses/resumes the hardware stream if open.
+    # Returns the new muted state (`true` = muted, `false` = unmuted).
+    proc toggle_mute() {
+        self.muted := not self.muted
+        if self.handle != none {
+            try {
+                audio_pause(self.handle, self.muted)
+            } except {}
+        }
+        return self.muted
+    }
+
+    # Generates `count` signed 16-bit integer PCM mono samples strictly in
+    # `[-32767, 32767]`. Always synthesizes even when muted or headless so
+    # callers and unit tests can inspect waveform energy and SFX spikes.
+    proc render_samples(count) {
+        if count <= 0 {
+            return []
+        }
+
+        alloc out := list_repeat(0, count)
+
+        # Hoist hot state to locals for zero dict lookups inside the DSP loops.
+        alloc sin_tbl := self.sin_tbl
+        alloc rng := self.rng
+        alloc prev_noise := self.prev_noise
+
+        alloc step_idx := self.step_idx
+        alloc step_rem := self.step_rem
+        alloc cycle_count := self.cycle_count
+
+        alloc pad_ph1 := self.pad_ph1
+        alloc pad_ph2 := self.pad_ph2
+        alloc pad_ph2b := self.pad_ph2b
+        alloc pad_ph3 := self.pad_ph3
+        alloc pad_ph4 := self.pad_ph4
+        alloc lfo_breath_ph := self.lfo_breath_ph
+        alloc lfo_color_ph := self.lfo_color_ph
+
+        alloc koto_next := self.koto_next
+        alloc k_ph := self.k_ph
+        alloc k_inc := self.k_inc
+        alloc k_base_inc := self.k_base_inc
+        alloc k_env1 := self.k_env1
+        alloc k_env2 := self.k_env2
+        alloc k_env3 := self.k_env3
+        alloc k_age := self.k_age
+
+        alloc chime_next := self.chime_next
+        alloc chime_timer := self.chime_timer
+        alloc c_ph1 := self.c_ph1
+        alloc c_ph2 := self.c_ph2
+        alloc c_inc1 := self.c_inc1
+        alloc c_inc2 := self.c_inc2
+        alloc c_env1 := self.c_env1
+        alloc c_env2 := self.c_env2
+        alloc c_age := self.c_age
+
+        alloc delay_buf := self.delay_buf
+        alloc delay_pos := self.delay_pos
+        alloc delay_lp := self.delay_lp
+        alloc rev_bus := self.rev_bus
+
+        alloc sfx_n := self.sfx_n
+        alloc s_type := self.s_type
+        alloc s_pos := self.s_pos
+        alloc s_len := self.s_len
+        alloc s_ph1 := self.s_ph1
+        alloc s_ph2 := self.s_ph2
+        alloc s_ph3 := self.s_ph3
+        alloc s_ph4 := self.s_ph4
+        alloc s_inc1 := self.s_inc1
+        alloc s_inc2 := self.s_inc2
+        alloc s_inc3 := self.s_inc3
+        alloc s_inc4 := self.s_inc4
+        alloc s_env1 := self.s_env1
+        alloc s_env2 := self.s_env2
+        alloc s_env3 := self.s_env3
+        alloc s_lp := self.s_lp
+
+        alloc pos_out := 0
+        loop pos_out < count {
+            alloc blk := count - pos_out
+            if blk > SUB_BLOCK {
+                blk := SUB_BLOCK
+            }
+
+            # ----------------------------------------------------------------
+            # 0. Control-Rate Sequencer & Wind-Chime Triggers (Once per Block)
+            # ----------------------------------------------------------------
+            if step_rem <= 0 {
+                step_rem += STEP_SAMPLES
+                alloc kn_inc := _KOTO_INCS[step_idx]
+                if kn_inc > 0 {
+                    alloc vel := _KOTO_VELS[step_idx]
+                    if (cycle_count & 1) == 1 and (step_idx == 22 or step_idx == 36) {
+                        kn_inc := kn_inc << 1
+                        vel := (vel * 82) // 100
+                    }
+                    alloc kslot := koto_next
+                    koto_next := (koto_next + 1) & 3
+                    k_ph[kslot] := 0
+                    k_base_inc[kslot] := kn_inc
+                    k_inc[kslot] := kn_inc + (kn_inc >> 7)
+                    alloc k_amp := (ENV_ONE * vel) // 100
+                    k_env1[kslot] := k_amp
+                    k_env2[kslot] := (k_amp * 40) // 100
+                    k_env3[kslot] := (k_amp * 20) // 100
+                    k_age[kslot] := 0
+                }
+                step_idx := (step_idx + 1) & 63
+                if step_idx == 0 {
+                    cycle_count += 1
+                }
+            }
+            step_rem -= blk
+
+            chime_timer -= blk
+            if chime_timer <= 0 {
+                rng := (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                rng := rng ^ (rng >> 17)
+                rng := (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                alloc cslot := chime_next
+                chime_next := (chime_next + 1) % MAX_CHIME_VOICES
+                alloc c_inc := _CHIME_INCS[rng & 7]
+                c_ph1[cslot] := 0
+                c_ph2[cslot] := 0
+                c_inc1[cslot] := c_inc
+                c_inc2[cslot] := (c_inc * 706) >> 8
+                alloc c_vel := 65 + ((rng >> 4) & 31)
+                c_env1[cslot] := (ENV_ONE * c_vel) // 100
+                c_env2[cslot] := (ENV_ONE * c_vel) // 240
+                c_age[cslot] := 0
+                if (rng & 3) == 0 {
+                    chime_timer := 5500 + ((rng >> 8) & 4095)
+                } else {
+                    chime_timer := 55000 + ((rng >> 8) & 65535)
+                }
+            }
+
+            # ----------------------------------------------------------------
+            # 1. Slow Breathing Ambient Temple Pad + Clear Reverb Send Bus
+            # ----------------------------------------------------------------
+            lfo_breath_ph := (lfo_breath_ph + INC_LFO_BREATH * blk) & 0xFFFFFF
+            lfo_color_ph := (lfo_color_ph + INC_LFO_COLOR * blk) & 0xFFFFFF
+            # Combined pad master gain (Q14 -> ~1350..2900) & slow F4 tint gain.
+            alloc pad_gain := (11300 + ((sin_tbl[lfo_breath_ph >> 14] * 4100) >> 14)) * 3 >> 6
+            alloc color_w := 5500 + ((sin_tbl[lfo_color_ph >> 14] * 4200) >> 14)
+
+            for j in 0..blk {
+                pad_ph1 := (pad_ph1 + INC_PAD_D3) & 0xFFFFFF
+                pad_ph2 := (pad_ph2 + INC_PAD_A3) & 0xFFFFFF
+                pad_ph2b := (pad_ph2b + INC_PAD_A3_DET) & 0xFFFFFF
+                pad_ph3 := (pad_ph3 + INC_PAD_D4) & 0xFFFFFF
+                pad_ph4 := (pad_ph4 + INC_PAD_F4) & 0xFFFFFF
+
+                alloc p_sum := sin_tbl[pad_ph1 >> 14] + ((sin_tbl[pad_ph2 >> 14] + sin_tbl[pad_ph2b >> 14]) >> 1) + (sin_tbl[pad_ph3 >> 14] >> 1) + ((sin_tbl[pad_ph4 >> 14] * color_w) >> 16)
+                out[pos_out + j] := (p_sum * pad_gain) >> 14
+                rev_bus[j] := 0
+            }
+
+            # ----------------------------------------------------------------
+            # 2. 4-Voice Polyphonic Plucked Koto Arpeggios (Voice-Major Loop)
+            # ----------------------------------------------------------------
+            for kv in 0..MAX_KOTO_VOICES {
+                alloc ke1 := k_env1[kv]
+                if ke1 > 0 {
+                    alloc kcur_inc := k_inc[kv]
+                    alloc kbase := k_base_inc[kv]
+                    if kcur_inc > kbase {
+                        alloc kdiff := ((kcur_inc - kbase) * blk) >> 10
+                        kcur_inc -= (kdiff > 0 ? kdiff : 1)
+                        if kcur_inc < kbase {
+                            kcur_inc := kbase
+                        }
+                        k_inc[kv] := kcur_inc
+                    }
+                    alloc kph := k_ph[kv]
+                    alloc ke2 := k_env2[kv]
+                    alloc ke3 := k_env3[kv]
+                    alloc g1 := (ke1 >> 8) * 5 >> 4
+                    alloc g2 := (ke2 >> 8) * 5 >> 4
+                    alloc g3 := (ke3 >> 8) * 5 >> 4
+                    alloc kage := k_age[kv]
+
+                    if kage >= 64 {
+                        # Sustained silk-string body: zero branches inside the 64-sample loop.
+                        for j in 0..blk {
+                            kph := (kph + kcur_inc) & 0xFFFFFF
+                            alloc ksig := (sin_tbl[kph >> 14] * g1 + sin_tbl[(kph >> 13) & 1023] * g2 + sin_tbl[((kph * 3) >> 14) & 1023] * g3) >> 14
+                            out[pos_out + j] += ksig
+                            rev_bus[j] += ksig
+                        }
+                    } else {
+                        # Smooth 3 ms finger-pluck attack ramp + soft silk-nail transient.
+                        for j in 0..blk {
+                            kph := (kph + kcur_inc) & 0xFFFFFF
+                            alloc ksig := (sin_tbl[kph >> 14] * g1 + sin_tbl[(kph >> 13) & 1023] * g2 + sin_tbl[((kph * 3) >> 14) & 1023] * g3) >> 14
+                            alloc a := kage + j
+                            if a < 64 {
+                                ksig := (ksig * a) >> 6
+                                if a < 28 {
+                                    rng := (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                                    rng := rng ^ (rng >> 17)
+                                    rng := (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                                    alloc ns := (rng & 32767) - 16384
+                                    alloc hp := (ns - prev_noise) >> 1
+                                    prev_noise := ns
+                                    ksig += (hp * (28 - a)) >> 11
+                                }
+                            }
+                            out[pos_out + j] += ksig
+                            rev_bus[j] += ksig
+                        }
+                    }
+
+                    k_ph[kv] := kph
+                    k_age[kv] := kage + blk
+                    if blk == SUB_BLOCK {
+                        ke1 := (ke1 * DEC64_KOTO_F1) >> 20
+                        ke2 := (ke2 * DEC64_KOTO_F2) >> 20
+                        ke3 := (ke3 * DEC64_KOTO_F3) >> 20
+                    } else {
+                        for _ in 0..blk {
+                            ke1 := (ke1 * DEC_KOTO_F1) >> 20
+                            ke2 := (ke2 * DEC_KOTO_F2) >> 20
+                            ke3 := (ke3 * DEC_KOTO_F3) >> 20
+                        }
+                    }
+                    k_env1[kv] := ke1 < 256 ? 0 : ke1
+                    k_env2[kv] := ke2 < 256 ? 0 : ke2
+                    k_env3[kv] := ke3 < 256 ? 0 : ke3
+                }
+            }
+
+            # ----------------------------------------------------------------
+            # 3. Shimmering High Sakura Furin Wind-Chimes (Voice-Major Loop)
+            # ----------------------------------------------------------------
+            for cv in 0..MAX_CHIME_VOICES {
+                alloc ce1 := c_env1[cv]
+                if ce1 > 0 {
+                    alloc cp1 := c_ph1[cv]
+                    alloc cp2 := c_ph2[cv]
+                    alloc ci1 := c_inc1[cv]
+                    alloc ci2 := c_inc2[cv]
+                    alloc ce2 := c_env2[cv]
+                    alloc cg1 := ce1 >> 11
+                    alloc cg2 := ce2 >> 11
+                    alloc cage := c_age[cv]
+
+                    if cage >= 32 {
+                        for j in 0..blk {
+                            cp1 := (cp1 + ci1) & 0xFFFFFF
+                            cp2 := (cp2 + ci2) & 0xFFFFFF
+                            alloc csig := (sin_tbl[cp1 >> 14] * cg1 + sin_tbl[cp2 >> 14] * cg2) >> 14
+                            out[pos_out + j] += csig
+                            rev_bus[j] += csig
+                        }
+                    } else {
+                        for j in 0..blk {
+                            cp1 := (cp1 + ci1) & 0xFFFFFF
+                            cp2 := (cp2 + ci2) & 0xFFFFFF
+                            alloc csig := (sin_tbl[cp1 >> 14] * cg1 + sin_tbl[cp2 >> 14] * cg2) >> 14
+                            alloc a := cage + j
+                            if a < 32 {
+                                csig := (csig * a) >> 5
+                            }
+                            out[pos_out + j] += csig
+                            rev_bus[j] += csig
+                        }
+                    }
+
+                    c_ph1[cv] := cp1
+                    c_ph2[cv] := cp2
+                    c_age[cv] := cage + blk
+                    if blk == SUB_BLOCK {
+                        ce1 := (ce1 * DEC64_CHIME_F1) >> 20
+                        ce2 := (ce2 * DEC64_CHIME_F2) >> 20
+                    } else {
+                        for _ in 0..blk {
+                            ce1 := (ce1 * DEC_CHIME_F1) >> 20
+                            ce2 := (ce2 * DEC_CHIME_F2) >> 20
+                        }
+                    }
+                    c_env1[cv] := ce1 < 256 ? 0 : ce1
+                    c_env2[cv] := ce2 < 256 ? 0 : ce2
+                }
+            }
+
+            # ----------------------------------------------------------------
+            # 4. Procedural Voxel SFX Pool (Zero Cost When Inactive!)
+            # ----------------------------------------------------------------
+            if sfx_n > 0 {
+                alloc vi := 0
+                loop vi < sfx_n {
+                    alloc spos := s_pos[vi]
+                    alloc vlen := s_len[vi]
+                    if spos >= vlen {
+                        sfx_n -= 1
+                        if vi < sfx_n {
+                            s_type[vi] := s_type[sfx_n]
+                            s_pos[vi] := s_pos[sfx_n]
+                            s_len[vi] := s_len[sfx_n]
+                            s_ph1[vi] := s_ph1[sfx_n]
+                            s_ph2[vi] := s_ph2[sfx_n]
+                            s_ph3[vi] := s_ph3[sfx_n]
+                            s_ph4[vi] := s_ph4[sfx_n]
+                            s_inc1[vi] := s_inc1[sfx_n]
+                            s_inc2[vi] := s_inc2[sfx_n]
+                            s_inc3[vi] := s_inc3[sfx_n]
+                            s_inc4[vi] := s_inc4[sfx_n]
+                            s_env1[vi] := s_env1[sfx_n]
+                            s_env2[vi] := s_env2[sfx_n]
+                            s_env3[vi] := s_env3[sfx_n]
+                            s_lp[vi] := s_lp[sfx_n]
+                        }
+                        continue
+                    }
+
+                    alloc run := vlen - spos
+                    if run > blk {
+                        run := blk
+                    }
+                    alloc vt := s_type[vi]
+
+                    if vt == SFX_MINE {
+                        # Crisp earthy woody/stone crunch + short pitch-drop thud.
+                        alloc ph1 := s_ph1[vi]
+                        alloc inc1 := s_inc1[vi]
+                        alloc inc2 := s_inc2[vi]
+                        alloc e1 := s_env1[vi]
+                        alloc e2 := s_env2[vi]
+                        alloc lp := s_lp[vi]
+                        for j in 0..run {
+                            alloc p := spos + j
+                            rng := (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                            rng := rng ^ (rng >> 17)
+                            rng := (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                            alloc ns := (rng & 32767) - 16384
+                            alloc hp := (ns - prev_noise) >> 1
+                            prev_noise := ns
+
+                            ph1 := (ph1 + inc1) & 0xFFFFFF
+                            if inc1 > inc2 {
+                                inc1 -= 52
+                            }
+                            lp := lp + ((ns - lp) >> 2)
+                            alloc thud := (sin_tbl[ph1 >> 14] * (e1 >> 8)) >> 14
+                            alloc grit := ((lp + (hp >> 1)) * (e2 >> 8)) >> 14
+                            alloc chip := 0
+                            if p < 360 {
+                                chip := (hp * (360 - p)) >> 10
+                            } elif p >= 780 and p < 1180 {
+                                chip := ((lp + hp) * (1180 - p)) >> 11
+                            }
+                            out[pos_out + j] += ((thud * 9) >> 4) + ((grit * 9) >> 4) + chip
+                            e1 := (e1 * DEC_MINE_BODY) >> 20
+                            e2 := (e2 * DEC_MINE_GRIT) >> 20
+                        }
+                        s_ph1[vi] := ph1
+                        s_inc1[vi] := inc1
+                        s_env1[vi] := e1
+                        s_env2[vi] := e2
+                        s_lp[vi] := lp
+                    } elif vt == SFX_PLACE {
+                        # Warm hollow bamboo/wood tap with quick upward resonant settle.
+                        alloc ph1 := s_ph1[vi]
+                        alloc ph2 := s_ph2[vi]
+                        alloc inc1 := s_inc1[vi]
+                        alloc inc2 := s_inc2[vi]
+                        alloc target_inc := s_inc3[vi]
+                        alloc e1 := s_env1[vi]
+                        alloc e2 := s_env2[vi]
+                        alloc lp := s_lp[vi]
+                        for j in 0..run {
+                            alloc p := spos + j
+                            if inc1 < target_inc {
+                                inc1 += 140
+                                if inc1 > target_inc {
+                                    inc1 := target_inc
+                                }
+                            }
+                            ph1 := (ph1 + inc1) & 0xFFFFFF
+                            ph2 := (ph2 + inc2) & 0xFFFFFF
+                            alloc body := (sin_tbl[ph1 >> 14] * (e1 >> 8)) >> 14
+                            alloc over := (sin_tbl[ph2 >> 14] * (e2 >> 8)) >> 15
+                            alloc tap := 0
+                            if p < 260 {
+                                rng := (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                                rng := rng ^ (rng >> 17)
+                                rng := (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                                alloc ns := (rng & 32767) - 16384
+                                prev_noise := ns
+                                lp := lp + ((ns - lp) >> 2)
+                                tap := (lp * (260 - p)) >> 10
+                            }
+                            alloc sig := ((body * 10) >> 4) + ((over * 7) >> 4) + tap
+                            if p < 24 {
+                                sig := (sig * p) // 24
+                            }
+                            out[pos_out + j] += sig
+                            rev_bus[j] += sig >> 3
+                            e1 := (e1 * DEC_PLACE_BODY) >> 20
+                            e2 := (e2 * DEC_PLACE_TOP) >> 20
+                        }
+                        s_ph1[vi] := ph1
+                        s_ph2[vi] := ph2
+                        s_inc1[vi] := inc1
+                        s_env1[vi] := e1
+                        s_env2[vi] := e2
+                        s_lp[vi] := lp
+                    } elif vt == SFX_STEP {
+                        # Subtle soft grass/stone footstep: gentle brush + soft heel thump.
+                        alloc ph1 := s_ph1[vi]
+                        alloc inc1 := s_inc1[vi]
+                        alloc e1 := s_env1[vi]
+                        alloc lp := s_lp[vi]
+                        for j in 0..run {
+                            alloc p := spos + j
+                            rng := (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                            rng := rng ^ (rng >> 17)
+                            rng := (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                            alloc ns := (rng & 32767) - 16384
+                            prev_noise := ns
+                            ph1 := (ph1 + inc1) & 0xFFFFFF
+                            if inc1 > 42000 {
+                                inc1 -= 18
+                            }
+                            lp := lp + ((ns - lp) >> 3)
+                            alloc sig := ((sin_tbl[ph1 >> 14] + lp - (ns >> 3)) * (e1 >> 8)) >> 16
+                            if p < 240 {
+                                sig := (sig * p) // 240
+                            }
+                            out[pos_out + j] += sig
+                            e1 := (e1 * DEC_STEP_ENV) >> 20
+                        }
+                        s_ph1[vi] := ph1
+                        s_inc1[vi] := inc1
+                        s_env1[vi] := e1
+                        s_lp[vi] := lp
+                    } elif vt == SFX_TIME_CHIME {
+                        # Resonant Japanese bonsho temple bell: beating D4 twins + bronze partials.
+                        alloc ph1 := s_ph1[vi]
+                        alloc ph2 := s_ph2[vi]
+                        alloc ph3 := s_ph3[vi]
+                        alloc ph4 := s_ph4[vi]
+                        alloc inc1 := s_inc1[vi]
+                        alloc inc2 := s_inc2[vi]
+                        alloc inc3 := s_inc3[vi]
+                        alloc inc4 := s_inc4[vi]
+                        alloc e1 := s_env1[vi]
+                        alloc e2 := s_env2[vi]
+                        alloc e3 := s_env3[vi]
+                        if spos >= 400 {
+                            # Long resonant tail: branch-free loop with block-rate decay.
+                            alloc bg1 := (e1 >> 8) * 9 >> 5
+                            alloc bg2 := (e2 >> 8) * 7 >> 5
+                            alloc bg3 := (e3 >> 8) * 6 >> 6
+                            for j in 0..run {
+                                ph1 := (ph1 + inc1) & 0xFFFFFF
+                                ph2 := (ph2 + inc2) & 0xFFFFFF
+                                ph3 := (ph3 + inc3) & 0xFFFFFF
+                                ph4 := (ph4 + inc4) & 0xFFFFFF
+                                alloc sig := ((sin_tbl[ph1 >> 14] + sin_tbl[ph2 >> 14]) * bg1 + sin_tbl[ph3 >> 14] * bg2 + sin_tbl[ph4 >> 14] * bg3) >> 14
+                                out[pos_out + j] += sig
+                                rev_bus[j] += sig >> 1
+                            }
+                            if run == SUB_BLOCK {
+                                e1 := (e1 * DEC64_BELL_F1) >> 20
+                                e2 := (e2 * DEC64_BELL_F2) >> 20
+                                e3 := (e3 * DEC64_BELL_F3) >> 20
+                            } else {
+                                for _ in 0..run {
+                                    e1 := (e1 * DEC_BELL_F1) >> 20
+                                    e2 := (e2 * DEC_BELL_F2) >> 20
+                                    e3 := (e3 * DEC_BELL_F3) >> 20
+                                }
+                            }
+                        } else {
+                            # Initial 18 ms strike transient with soft wooden mallet thump.
+                            alloc lp := s_lp[vi]
+                            for j in 0..run {
+                                alloc p := spos + j
+                                ph1 := (ph1 + inc1) & 0xFFFFFF
+                                ph2 := (ph2 + inc2) & 0xFFFFFF
+                                ph3 := (ph3 + inc3) & 0xFFFFFF
+                                ph4 := (ph4 + inc4) & 0xFFFFFF
+                                alloc f1 := (((sin_tbl[ph1 >> 14] + sin_tbl[ph2 >> 14]) >> 1) * (e1 >> 8)) >> 14
+                                alloc f2 := (sin_tbl[ph3 >> 14] * (e2 >> 8)) >> 15
+                                alloc f3 := (sin_tbl[ph4 >> 14] * (e3 >> 8)) >> 16
+                                alloc mallet := 0
+                                if p < 400 {
+                                    rng := (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                                    rng := rng ^ (rng >> 17)
+                                    rng := (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                                    alloc ns := (rng & 32767) - 16384
+                                    prev_noise := ns
+                                    lp := lp + ((ns - lp) >> 3)
+                                    mallet := (lp * (400 - p)) >> 11
+                                }
+                                alloc sig := ((f1 * 9) >> 4) + ((f2 * 7) >> 4) + ((f3 * 6) >> 4) + mallet
+                                if p < 80 {
+                                    sig := (sig * p) // 80
+                                }
+                                out[pos_out + j] += sig
+                                rev_bus[j] += sig >> 1
+                                e1 := (e1 * DEC_BELL_F1) >> 20
+                                e2 := (e2 * DEC_BELL_F2) >> 20
+                                e3 := (e3 * DEC_BELL_F3) >> 20
+                            }
+                            s_lp[vi] := lp
+                        }
+                        s_ph1[vi] := ph1
+                        s_ph2[vi] := ph2
+                        s_ph3[vi] := ph3
+                        s_ph4[vi] := ph4
+                        s_env1[vi] := e1
+                        s_env2[vi] := e2
+                        s_env3[vi] := e3
+                    }
+
+                    s_pos[vi] := spos + run
+                    if s_pos[vi] >= vlen {
+                        sfx_n -= 1
+                        if vi < sfx_n {
+                            s_type[vi] := s_type[sfx_n]
+                            s_pos[vi] := s_pos[sfx_n]
+                            s_len[vi] := s_len[sfx_n]
+                            s_ph1[vi] := s_ph1[sfx_n]
+                            s_ph2[vi] := s_ph2[sfx_n]
+                            s_ph3[vi] := s_ph3[sfx_n]
+                            s_ph4[vi] := s_ph4[sfx_n]
+                            s_inc1[vi] := s_inc1[sfx_n]
+                            s_inc2[vi] := s_inc2[sfx_n]
+                            s_inc3[vi] := s_inc3[sfx_n]
+                            s_inc4[vi] := s_inc4[sfx_n]
+                            s_env1[vi] := s_env1[sfx_n]
+                            s_env2[vi] := s_env2[sfx_n]
+                            s_env3[vi] := s_env3[sfx_n]
+                            s_lp[vi] := s_lp[sfx_n]
+                        }
+                    } else {
+                        vi += 1
+                    }
+                }
+            }
+
+            # ----------------------------------------------------------------
+            # 5. Mountain-Shrine 2-Tap Damped Reverb + Soft-Limiter & Clamp
+            # ----------------------------------------------------------------
+            for j in 0..blk {
+                alloc wet_raw := (delay_buf[(delay_pos - DELAY_TAP1) & DELAY_MASK] + delay_buf[(delay_pos - DELAY_TAP2) & DELAY_MASK]) >> 1
+                delay_lp := delay_lp + ((wet_raw - delay_lp) >> 2)
+                alloc rev_in := rev_bus[j] + ((delay_lp * 5) >> 4)
+                if rev_in > 24000 {
+                    rev_in := 24000
+                } elif rev_in < -24000 {
+                    rev_in := -24000
+                }
+                delay_buf[delay_pos] := rev_in
+                delay_pos := (delay_pos + 1) & DELAY_MASK
+
+                alloc sample := out[pos_out + j] + (delay_lp >> 2)
+                if sample > 26000 {
+                    sample := 26000 + ((sample - 26000) >> 2)
+                } elif sample < -26000 {
+                    sample := -26000 + ((sample + 26000) >> 2)
+                }
+                if sample > 32767 {
+                    sample := 32767
+                } elif sample < -32767 {
+                    sample := -32767
+                }
+                out[pos_out + j] := sample
+            }
+
+            pos_out += blk
+        }
+
+        # Persist updated DSP state back onto `self`.
+        self.rng := rng
+        self.prev_noise := prev_noise
+        self.step_idx := step_idx
+        self.step_rem := step_rem
+        self.cycle_count := cycle_count
+
+        self.pad_ph1 := pad_ph1
+        self.pad_ph2 := pad_ph2
+        self.pad_ph2b := pad_ph2b
+        self.pad_ph3 := pad_ph3
+        self.pad_ph4 := pad_ph4
+        self.lfo_breath_ph := lfo_breath_ph
+        self.lfo_color_ph := lfo_color_ph
+
+        self.koto_next := koto_next
+        self.chime_next := chime_next
+        self.chime_timer := chime_timer
+        self.delay_pos := delay_pos
+        self.delay_lp := delay_lp
+        self.sfx_n := sfx_n
+
+        return out
+    }
+
+    # Non-blocking real-time audio pump for the main game loop.
+    # Feeds small ~31 ms mono chunks via `audio_write(self.handle, chunk, 0)`
+    # whenever the audio stream is open and unmuted, keeping ~94 ms buffered
+    # ahead without stalling rendering.
+    proc tick() {
+        if self.handle == none or self.muted {
+            return none
+        }
+        try {
+            if self.pending_at < length(self.pending) {
+                alloc pt := audio_write(self.handle, self.pending, self.pending_at)
+                self.pending_at += pt
+                self.written_samples += pt
+                if self.pending_at >= length(self.pending) {
+                    self.pending := []
+                    self.pending_at := 0
+                }
+            }
+            if self.pending_at >= length(self.pending) {
+                alloc played := audio_played(self.handle)
+                alloc ahead := self.written_samples - played
+                if ahead < 0 {
+                    self.written_samples := played
+                    ahead := 0
+                }
+                alloc guard := 0
+                loop ahead < TARGET_AHEAD and guard < 3 {
+                    alloc chunk := self.render_samples(CHUNK_SAMPLES)
+                    alloc took := audio_write(self.handle, chunk, 0)
+                    self.written_samples += took
+                    ahead += took
+                    if took < length(chunk) {
+                        self.pending := chunk
+                        self.pending_at := took
+                        break
+                    }
+                    guard += 1
+                }
+            }
+        } except {
+            self.close()
+        }
+        return none
+    }
+
+    # Idempotently closes the hardware audio stream if open.
+    proc close() {
+        if self.handle != none {
+            alloc h := self.handle
+            self.handle := none
+            self.enabled := false
+            self.pending := []
+            self.pending_at := 0
+            try {
+                audio_close(h)
+            } except {}
+        }
+        return none
+    }
+}

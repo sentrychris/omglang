@@ -1303,8 +1303,9 @@ Some interesting starting points:
   native Win32 desktop GUI and graphics window using only `user32.dll`,
   `gdi32.dll`, and `kernel32.dll` (zero external DLLs) — registers a real
   OMG `WndProc` callback via `std/ffi`'s `ffi.Callback`, renders a live
-  32-bit BGRA framebuffer with `StretchDIBits`, handles interactive
-  mouse and keyboard input, and supports `--screenshot <out.ppm>`
+  640×400 32-bit BGRA synthwave 3D torus with `CreateDIBSection`,
+  `CreatePatternBrush`/`FillRect`, and ClearType `TextOutW`, handles
+  interactive mouse and keyboard input, and supports `--screenshot <out.ppm>`
   headless capture mode.
 - [`examples/donut.omg`](examples/donut.omg): Andy Sloane's spinning 3D
   ASCII donut, ported to OMG. Exercises the float kit and ANSI-escape
@@ -1344,6 +1345,24 @@ Some interesting starting points:
   scripts of pages (jQuery, Vue and React among them). One executable
   of about 10 MB with no library behind it. See
   [`docs/11-browser.md`](docs/11-browser.md).
+- [`tools/doom/`](tools/doom/): **OMG-DOOM: Neon Citadel** — a pure-OMG
+  3D textured raycaster FPS engine with OOP enemies, multi-floor levels,
+  and a 22.05 kHz cyber-metal synth running at 1,300+ FPS headless on
+  native x86-64. See [`tools/doom/README.md`](tools/doom/README.md).
+- [`tools/pulse/`](tools/pulse/): **Pulse** — a full-stack pure-OMG web
+  framework with typed routing, onion middleware, Jinja-style SSR
+  templates, disk-backed ORM, HS256 JWT auth, and auto-generated OpenAPI
+  3.0.3 `/docs`. See [`tools/pulse/README.md`](tools/pulse/README.md).
+- [`tools/omgcraft/`](tools/omgcraft/): **OMG-Craft: *Sakura Highlands*** —
+  a hardware-accelerated 3D OpenGL voxel world engine and interactive
+  first-person sandbox game written 100% in pure OMG, calling Windows'
+  built-in `opengl32.dll`, `user32.dll`, and `gdi32.dll` directly via
+  `std/ffi` and `ffi.Callback` (zero external DLLs) — with a 64×40×64
+  chunked world, 3-tier lantern-lit pagoda, vermilion Torii gate,
+  floating sky island, 4-corner Ambient Occlusion `glDrawArrays` mesher,
+  4 times of day, block mining/placing, and a 22.05 kHz Japanese
+  Hirajoshi pentatonic koto synth. See
+  [`tools/omgcraft/README.md`](tools/omgcraft/README.md).
 
 ---
 

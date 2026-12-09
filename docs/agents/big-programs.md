@@ -276,6 +276,35 @@ bin/omg --build tools/pulse/demo_app.omg pulse_board
 
 Docs: `tools/pulse/README.md`.
 
+## GPU-accelerated 3D OpenGL voxel world engine: `tools/omgcraft/`
+
+**OMG-Craft: Sakura Highlands** (`omgcraft.omg`, `world.omg`, `mesher.omg`,
+`gl_platform.omg`, `audio.omg`, `omgcraft_test.omg`) is a real-time
+hardware-accelerated 3D OpenGL voxel world engine and interactive
+first-person sandbox game written 100% in pure OMG. Calling only built-in
+Windows system DLLs (`opengl32.dll`, `user32.dll`, `gdi32.dll`,
+`kernel32.dll`) via `std/ffi` and `ffi.Callback` (zero external DLLs,
+zero C code, zero `libffi`), it generates a 64×40×64 Sakura Highlands
+world (3-tier lantern-lit pagoda, vermilion Torii gate, arched drum
+bridge, turquoise lake & waterfalls, 22 sakura trees, floating sky
+island, 38 lanterns with 3D BFS light propagation) in ~5 ms, meshes all
+16 chunks (~49k triangles with hidden-face culling, 4-corner Minecraft-style
+Ambient Occlusion, diagonal flip, and warm lantern lighting) directly into
+native `ffi.Buffer`s for `glDrawArrays` in ~41 ms, plays a procedural
+22.05 kHz Japanese Hirajoshi pentatonic koto & temple-pad synth with
+voxel SFX, and renders live at hardware GPU speed (with an `OffscreenGL`
+DIB renderer for headless `960×540` screenshots).
+
+```sh
+bin/omg --test tools/omgcraft                             # runs 178 unit & OpenGL render checks
+bin/omg --build tools/omgcraft/omgcraft.omg omgcraft.exe
+./omgcraft.exe                                            # live interactive 3D OpenGL desktop game
+./omgcraft.exe --bench                                    # world, mesher, raycast, GL & synth benchmark
+./omgcraft.exe --screenshot vista.ppm --view vista --time sunset --hud
+```
+
+Docs: `tools/omgcraft/README.md`.
+
 ## Games and examples
 
 `examples/games/` (`snake`, `tetris`, `pong`, `rogue`) use

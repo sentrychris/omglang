@@ -1,0 +1,1585 @@
+;;;omg
+
+# tools/omgcraft/mesher.omg — High-Performance 3D Voxel Chunk Mesher,
+# Volumetric Voxel Clouds, and Animated Sakura Blossom & Block-Break Particle System
+# for OMG-Craft: Sakura Highlands.
+#
+# Zero-copy native OpenGL vertex array packing via `std/ffi` (`ffi.Buffer`):
+#   - Positions: 3 x f32 (12 bytes/vertex) -> glVertexPointer(3, GL_FLOAT, 0, ptr)
+#   - Normals:   3 x f32 (12 bytes/vertex) -> glNormalPointer(GL_FLOAT, 0, ptr)
+#   - Colors:    4 x u8  ( 4 bytes/vertex) -> glColorPointer(4, GL_UNSIGNED_BYTE, 0, ptr)
+#   - Topology:  GL_TRIANGLES with strict CCW outward front-face winding (GL_CULL_FACE safe)
+#
+# Duck-typed world contract (zero load-order coupling):
+#   - `w`: exposes `get_block(x, y, z)` and optionally `get_light(x, y, z)`,
+#          `WORLD_X`, `WORLD_Y`, `WORLD_Z`.
+#   - `world_mod`: exposes `is_opaque(blk)`, `block_color(blk, face)`, and optionally
+#                  `is_emissive(blk)`, `BLK_AIR`, `BLK_WATER`, `BLK_CRYSTAL`, `WORLD_Y`.
+
+import "std/ffi" as ffi
+import "std/math" as math
+
+# --- Canonical Face Constants (+Y, -Y, +X, -X, +Z, -Z) -----------------------
+
+alloc FACE_TOP    := 0   # +Y
+alloc FACE_BOTTOM := 1   # -Y
+alloc FACE_POS_X  := 2   # +X
+alloc FACE_NEG_X  := 3   # -X
+alloc FACE_POS_Z  := 4   # +Z
+alloc FACE_NEG_Z  := 5   # -Z
+
+# Minecraft-style 4-corner Ambient Occlusion brightness curve for ao_level in 0..3.
+alloc _AO_CURVE := [0.50, 0.70, 0.86, 1.00]
+
+# Gentler AO curve for translucent blocks (water, crystal) so shorelines stay clear.
+alloc _WATER_AO_CURVE := [0.80, 0.88, 0.94, 1.00]
+
+# Outward unit normals for faces 0..5 (+Y, -Y, +X, -X, +Z, -Z).
+alloc _FACE_NX := [0.0,  0.0, 1.0, -1.0, 0.0,  0.0]
+alloc _FACE_NY := [1.0, -1.0, 0.0,  0.0, 0.0,  0.0]
+alloc _FACE_NZ := [0.0,  0.0, 0.0,  0.0, 1.0, -1.0]
+
+# Hemisphere sky irradiance weights per face (subtle directional contrast even in shadow).
+alloc _FACE_HEMI := [0.94, 0.46, 0.84, 0.80, 0.82, 0.74]
+
+# Emissive face shading weights so glowing lanterns still read cleanly as 3D cubes.
+alloc _EMISSIVE_SHADE := [1.04, 0.90, 1.00, 0.96, 0.98, 0.94]
+
+# Sakura blossom petal palette (blush pink, soft sakura, cherry rose, pearl pink).
+alloc _SAKURA_COLORS := [
+    [255, 183, 208, 242],
+    [255, 206, 224, 240],
+    [252, 158, 194, 244],
+    [255, 226, 236, 236],
+    [248, 172, 204, 242],
+]
+
+# --- Low-Level Numeric & Color Packing Helpers -------------------------------
+
+proc _clamp_u8(v) {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v
+}
+
+proc _clamp_f(v, lo, hi) {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+# Pack four 0..255 channels into a single little-endian u32 RGBA word.
+proc _pack_rgba(r, g, b, a) {
+    return _clamp_u8(r) | (_clamp_u8(g) << 8) | (_clamp_u8(b) << 16) | (_clamp_u8(a) << 24)
+}
+
+# Normalize a color list `[r, g, b]` or `[r, g, b, a]` (either 0..255 or 0.0..1.0 floats)
+# into `[r, g, b, a]` integer bytes 0..255.
+proc _normalize_rgba(raw, default_a) {
+    if raw == none or length(raw) < 3 {
+        return [200, 200, 200, default_a]
+    }
+    alloc r0 := raw[0]
+    alloc g0 := raw[1]
+    alloc b0 := raw[2]
+    alloc is_unit := (type_of(r0) == 3 or type_of(g0) == 3 or type_of(b0) == 3) and r0 <= 1.0 and g0 <= 1.0 and b0 <= 1.0
+    alloc r := is_unit ? round(float(r0) * 255.0) : int(r0)
+    alloc g := is_unit ? round(float(g0) * 255.0) : int(g0)
+    alloc b := is_unit ? round(float(b0) * 255.0) : int(b0)
+    alloc a := default_a
+    if length(raw) >= 4 {
+        alloc a0 := raw[3]
+        if (type_of(a0) == 3 and a0 <= 1.0) or (is_unit and float(a0) <= 1.0) {
+            a := round(float(a0) * 255.0)
+        } else {
+            a := int(a0)
+        }
+    }
+    return [_clamp_u8(r), _clamp_u8(g), _clamp_u8(b), _clamp_u8(a)]
+}
+
+# Normalize an RGB tint (0.0..1.0 or 0..255) to 3 floats `[tr, tg, tb]`.
+proc _normalize_tint(tint_rgb) {
+    if tint_rgb == none or length(tint_rgb) < 3 {
+        return [1.0, 0.99, 1.0]
+    }
+    alloc r := float(tint_rgb[0])
+    alloc g := float(tint_rgb[1])
+    alloc b := float(tint_rgb[2])
+    if r > 1.0 or g > 1.0 or b > 1.0 {
+        r := r / 255.0
+        g := g / 255.0
+        b := b / 255.0
+    }
+    return [_clamp_f(r, 0.0, 2.0), _clamp_f(g, 0.0, 2.0), _clamp_f(b, 0.0, 2.0)]
+}
+
+# Normalize a light sample from `w.get_light(x, y, z)` into an integer 0..240
+# (supporting both 0..15 Minecraft integer light levels and 0.0..1.0 float light values).
+proc _norm_light_byte(lv) {
+    if lv == none {
+        return 0
+    }
+    if type_of(lv) == 3 {
+        if lv <= 1.0 {
+            alloc v := round(lv * 240.0)
+            if v < 0 { return 0 }
+            if v > 240 { return 240 }
+            return v
+        }
+        alloc vf := round((lv / 15.0) * 240.0)
+        if vf < 0 { return 0 }
+        if vf > 240 { return 240 }
+        return vf
+    }
+    alloc vi := int(lv) * 16
+    if vi < 0 { return 0 }
+    if vi > 240 { return 240 }
+    return vi
+}
+
+# Write a CCW quad `(v0, v1, v2, v3)` with shared normal `(nx, ny, nz)` and per-corner
+# RGBA colors `(c0, c1, c2, c3)` as 2 triangles (6 vertices) starting at vertex index `vi`.
+# When `flip == 0`: emits `(0, 1, 2) + (0, 2, 3)`.
+# When `flip == 1`: emits `(1, 2, 3) + (1, 3, 0)` (anisotropy-free AO diagonal flip).
+# Inlined `ffi_write` calls avoid 6 nested proc frames per quad.
+proc _write_quad(pp, np, cp, vi, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, nx, ny, nz, c0, c1, c2, c3, flip) {
+    alloc po := vi * 12
+    alloc co := vi * 4
+    if flip == 0 {
+        # v0
+        ffi_write(pp, "f32", po, x0)      ffi_write(pp, "f32", po + 4, y0)  ffi_write(pp, "f32", po + 8, z0)
+        ffi_write(np, "f32", po, nx)      ffi_write(np, "f32", po + 4, ny)  ffi_write(np, "f32", po + 8, nz)
+        ffi_write(cp, "u32", co, c0)
+        # v1
+        ffi_write(pp, "f32", po + 12, x1) ffi_write(pp, "f32", po + 16, y1) ffi_write(pp, "f32", po + 20, z1)
+        ffi_write(np, "f32", po + 12, nx) ffi_write(np, "f32", po + 16, ny) ffi_write(np, "f32", po + 20, nz)
+        ffi_write(cp, "u32", co + 4, c1)
+        # v2
+        ffi_write(pp, "f32", po + 24, x2) ffi_write(pp, "f32", po + 28, y2) ffi_write(pp, "f32", po + 32, z2)
+        ffi_write(np, "f32", po + 24, nx) ffi_write(np, "f32", po + 28, ny) ffi_write(np, "f32", po + 32, nz)
+        ffi_write(cp, "u32", co + 8, c2)
+        # v0
+        ffi_write(pp, "f32", po + 36, x0) ffi_write(pp, "f32", po + 40, y0) ffi_write(pp, "f32", po + 44, z0)
+        ffi_write(np, "f32", po + 36, nx) ffi_write(np, "f32", po + 40, ny) ffi_write(np, "f32", po + 44, nz)
+        ffi_write(cp, "u32", co + 12, c0)
+        # v2
+        ffi_write(pp, "f32", po + 48, x2) ffi_write(pp, "f32", po + 52, y2) ffi_write(pp, "f32", po + 56, z2)
+        ffi_write(np, "f32", po + 48, nx) ffi_write(np, "f32", po + 52, ny) ffi_write(np, "f32", po + 56, nz)
+        ffi_write(cp, "u32", co + 16, c2)
+        # v3
+        ffi_write(pp, "f32", po + 60, x3) ffi_write(pp, "f32", po + 64, y3) ffi_write(pp, "f32", po + 68, z3)
+        ffi_write(np, "f32", po + 60, nx) ffi_write(np, "f32", po + 64, ny) ffi_write(np, "f32", po + 68, nz)
+        ffi_write(cp, "u32", co + 20, c3)
+    } else {
+        # v1
+        ffi_write(pp, "f32", po, x1)      ffi_write(pp, "f32", po + 4, y1)  ffi_write(pp, "f32", po + 8, z1)
+        ffi_write(np, "f32", po, nx)      ffi_write(np, "f32", po + 4, ny)  ffi_write(np, "f32", po + 8, nz)
+        ffi_write(cp, "u32", co, c1)
+        # v2
+        ffi_write(pp, "f32", po + 12, x2) ffi_write(pp, "f32", po + 16, y2) ffi_write(pp, "f32", po + 20, z2)
+        ffi_write(np, "f32", po + 12, nx) ffi_write(np, "f32", po + 16, ny) ffi_write(np, "f32", po + 20, nz)
+        ffi_write(cp, "u32", co + 4, c2)
+        # v3
+        ffi_write(pp, "f32", po + 24, x3) ffi_write(pp, "f32", po + 28, y3) ffi_write(pp, "f32", po + 32, z3)
+        ffi_write(np, "f32", po + 24, nx) ffi_write(np, "f32", po + 28, ny) ffi_write(np, "f32", po + 32, nz)
+        ffi_write(cp, "u32", co + 8, c3)
+        # v1
+        ffi_write(pp, "f32", po + 36, x1) ffi_write(pp, "f32", po + 40, y1) ffi_write(pp, "f32", po + 44, z1)
+        ffi_write(np, "f32", po + 36, nx) ffi_write(np, "f32", po + 40, ny) ffi_write(np, "f32", po + 44, nz)
+        ffi_write(cp, "u32", co + 12, c1)
+        # v3
+        ffi_write(pp, "f32", po + 48, x3) ffi_write(pp, "f32", po + 52, y3) ffi_write(pp, "f32", po + 56, z3)
+        ffi_write(np, "f32", po + 48, nx) ffi_write(np, "f32", po + 52, ny) ffi_write(np, "f32", po + 56, nz)
+        ffi_write(cp, "u32", co + 16, c3)
+        # v0
+        ffi_write(pp, "f32", po + 60, x0) ffi_write(pp, "f32", po + 64, y0) ffi_write(pp, "f32", po + 68, z0)
+        ffi_write(np, "f32", po + 60, nx) ffi_write(np, "f32", po + 64, ny) ffi_write(np, "f32", po + 68, nz)
+        ffi_write(cp, "u32", co + 20, c0)
+    }
+    return none
+}
+
+# Pack a list of voxel quads (bitpacked `q_meta` + 4 corner colors) into newly allocated
+# native `ffi.Buffer`s `[pos_buf, nrm_buf, col_buf, vert_count]`.
+proc _pack_quad_buffers(world_x0, world_z0, q_meta, q_c0, q_c1, q_c2, q_c3) {
+    alloc nq := length(q_meta)
+    if nq == 0 {
+        return [none, none, none, 0]
+    }
+    alloc nverts := nq * 6
+    alloc pos_buf := ffi.Buffer(nverts * 12)
+    alloc nrm_buf := ffi.Buffer(nverts * 12)
+    alloc col_buf := ffi.Buffer(nverts * 4)
+    alloc pp := pos_buf.ptr
+    alloc np := nrm_buf.ptr
+    alloc cp := col_buf.ptr
+
+    for qi in 0..nq {
+        alloc meta := q_meta[qi]
+        alloc lx := meta & 15
+        alloc lz := (meta >> 4) & 15
+        alloc face := (meta >> 8) & 7
+        alloc flip := (meta >> 11) & 1
+        alloc recessed := (meta >> 12) & 1
+        alloc iy := meta >> 13
+
+        alloc bx0 := float(world_x0 + lx)
+        alloc bx1 := bx0 + 1.0
+        alloc by0 := float(iy)
+        alloc by1 := recessed == 1 ? (by0 + 0.88) : (by0 + 1.0)
+        alloc bz0 := float(world_z0 + lz)
+        alloc bz1 := bz0 + 1.0
+
+        alloc c0 := q_c0[qi]
+        alloc c1 := q_c1[qi]
+        alloc c2 := q_c2[qi]
+        alloc c3 := q_c3[qi]
+        alloc vi := qi * 6
+
+        if face == 0 {
+            # +Y (Top): U=+Z, V=+X, U x V = +Y
+            _write_quad(pp, np, cp, vi, bx0, by1, bz0, bx0, by1, bz1, bx1, by1, bz1, bx1, by1, bz0, 0.0, 1.0, 0.0, c0, c1, c2, c3, flip)
+        } elif face == 1 {
+            # -Y (Bottom): U=+X, V=+Z, U x V = -Y
+            _write_quad(pp, np, cp, vi, bx0, by0, bz0, bx1, by0, bz0, bx1, by0, bz1, bx0, by0, bz1, 0.0, -1.0, 0.0, c0, c1, c2, c3, flip)
+        } elif face == 2 {
+            # +X (East): U=+Y, V=+Z, U x V = +X
+            _write_quad(pp, np, cp, vi, bx1, by0, bz0, bx1, by1, bz0, bx1, by1, bz1, bx1, by0, bz1, 1.0, 0.0, 0.0, c0, c1, c2, c3, flip)
+        } elif face == 3 {
+            # -X (West): U=+Z, V=+Y, U x V = -X
+            _write_quad(pp, np, cp, vi, bx0, by0, bz0, bx0, by0, bz1, bx0, by1, bz1, bx0, by1, bz0, -1.0, 0.0, 0.0, c0, c1, c2, c3, flip)
+        } elif face == 4 {
+            # +Z (South): U=+X, V=+Y, U x V = +Z
+            _write_quad(pp, np, cp, vi, bx0, by0, bz1, bx1, by0, bz1, bx1, by1, bz1, bx0, by1, bz1, 0.0, 0.0, 1.0, c0, c1, c2, c3, flip)
+        } else {
+            # -Z (North): U=+Y, V=+X, U x V = -Z
+            _write_quad(pp, np, cp, vi, bx0, by0, bz0, bx0, by1, bz0, bx1, by1, bz0, bx1, by0, bz0, 0.0, 0.0, -1.0, c0, c1, c2, c3, flip)
+        }
+    }
+
+    return [pos_buf, nrm_buf, col_buf, nverts]
+}
+
+# --- ChunkMesh Container -----------------------------------------------------
+
+# Holds native `ffi.Buffer` vertex arrays for opaque and translucent passes,
+# ready for zero-copy OpenGL `glDrawArrays(GL_TRIANGLES, 0, verts)`.
+class ChunkMesh {
+    proc init() {
+        self.opaque_pos := none
+        self.opaque_nrm := none
+        self.opaque_col := none
+        self.opaque_verts := 0
+
+        self.water_pos := none
+        self.water_nrm := none
+        self.water_col := none
+        self.water_verts := 0
+
+        self.freed := false
+    }
+
+    proc opaque_pos_ptr() {
+        if self.freed or self.opaque_pos == none or self.opaque_verts <= 0 {
+            return 0
+        }
+        return self.opaque_pos.ptr
+    }
+
+    proc opaque_nrm_ptr() {
+        if self.freed or self.opaque_nrm == none or self.opaque_verts <= 0 {
+            return 0
+        }
+        return self.opaque_nrm.ptr
+    }
+
+    proc opaque_col_ptr() {
+        if self.freed or self.opaque_col == none or self.opaque_verts <= 0 {
+            return 0
+        }
+        return self.opaque_col.ptr
+    }
+
+    proc water_pos_ptr() {
+        if self.freed or self.water_pos == none or self.water_verts <= 0 {
+            return 0
+        }
+        return self.water_pos.ptr
+    }
+
+    proc water_nrm_ptr() {
+        if self.freed or self.water_nrm == none or self.water_verts <= 0 {
+            return 0
+        }
+        return self.water_nrm.ptr
+    }
+
+    proc water_col_ptr() {
+        if self.freed or self.water_col == none or self.water_verts <= 0 {
+            return 0
+        }
+        return self.water_col.ptr
+    }
+
+    # Release all owned native buffers (idempotent).
+    proc free() {
+        if not self.freed {
+            self.freed := true
+            if self.opaque_pos != none {
+                self.opaque_pos.free()
+                self.opaque_pos := none
+            }
+            if self.opaque_nrm != none {
+                self.opaque_nrm.free()
+                self.opaque_nrm := none
+            }
+            if self.opaque_col != none {
+                self.opaque_col.free()
+                self.opaque_col := none
+            }
+            if self.water_pos != none {
+                self.water_pos.free()
+                self.water_pos := none
+            }
+            if self.water_nrm != none {
+                self.water_nrm.free()
+                self.water_nrm := none
+            }
+            if self.water_col != none {
+                self.water_col.free()
+                self.water_col := none
+            }
+            self.opaque_verts := 0
+            self.water_verts := 0
+        }
+        return none
+    }
+}
+
+# --- Chunk Mesher (Culled + 4-Corner Baked AO + Lantern Point Lighting) ------
+
+# Build a `ChunkMesh` for chunk `(cx, cz)` covering `x in [cx*16..cx*16+15]`,
+# `y in [0..WORLD_Y-1]` (default 40), `z in [cz*16..cz*16+15]`.
+#
+# `light_profile` (optional dict, `none` for bright daytime):
+#   `{ sun_scale: 1.0, ambient: 0.48, sun_rgb: [1.0, 0.96, 0.90],
+#      sky_rgb: [0.55, 0.72, 1.0], lantern_boost: 1.0 }`
+proc build_chunk_mesh(w, world_mod, cx, cz, light_profile) {
+    alloc mesh := ChunkMesh()
+
+    # Determine chunk bounds (defaults: 16 x 40 x 16).
+    alloc x0 := cx * 16
+    alloc x1 := x0 + 16
+    alloc z0 := cz * 16
+    alloc z1 := z0 + 16
+    alloc max_y := 40
+    if has_key(w, "WORLD_Y") and type_of(w.WORLD_Y) == 2 and w.WORLD_Y > 0 {
+        max_y := w.WORLD_Y
+    } elif has_key(world_mod, "WORLD_Y") and type_of(world_mod.WORLD_Y) == 2 and world_mod.WORLD_Y > 0 {
+        max_y := world_mod.WORLD_Y
+    }
+    if has_key(w, "WORLD_X") and type_of(w.WORLD_X) == 2 and w.WORLD_X > 0 and x0 >= 0 and x1 > w.WORLD_X {
+        x1 := w.WORLD_X
+    }
+    if has_key(w, "WORLD_Z") and type_of(w.WORLD_Z) == 2 and w.WORLD_Z > 0 and z0 >= 0 and z1 > w.WORLD_Z {
+        z1 := w.WORLD_Z
+    }
+    alloc sx := x1 - x0
+    alloc sy := max_y
+    alloc sz := z1 - z0
+    if sx <= 0 or sy <= 0 or sz <= 0 {
+        return mesh
+    }
+
+    # Resolve world_mod constants and bound callables once outside all loops.
+    alloc blk_air := has_key(world_mod, "BLK_AIR") ? world_mod.BLK_AIR : 0
+    alloc blk_water := has_key(world_mod, "BLK_WATER") ? world_mod.BLK_WATER : -1
+    alloc blk_crystal := has_key(world_mod, "BLK_CRYSTAL") ? world_mod.BLK_CRYSTAL : -1
+
+    alloc get_blk := w.get_block
+    alloc has_lgt := has_key(w, "get_light")
+    alloc get_lgt := has_lgt ? w.get_light : none
+    alloc fn_is_opaque := world_mod.is_opaque
+    alloc has_emissive := has_key(world_mod, "is_emissive")
+    alloc fn_is_emissive := has_emissive ? world_mod.is_emissive : none
+    alloc fn_block_color := world_mod.block_color
+
+    # Resolve face codes passed to `world_mod.block_color(blk, face)` (default 0..5).
+    alloc fc_top := has_key(world_mod, "FACE_TOP") ? world_mod.FACE_TOP : 0
+    alloc fc_bot := has_key(world_mod, "FACE_BOTTOM") ? world_mod.FACE_BOTTOM : 1
+    alloc has_side_const := has_key(world_mod, "FACE_SIDE")
+    alloc fc_side := has_side_const ? world_mod.FACE_SIDE : 2
+    alloc fc_px := has_key(world_mod, "FACE_POS_X") ? world_mod.FACE_POS_X : fc_side
+    alloc fc_nx := has_key(world_mod, "FACE_NEG_X") ? world_mod.FACE_NEG_X : (has_side_const ? fc_side : 3)
+    alloc fc_pz := has_key(world_mod, "FACE_POS_Z") ? world_mod.FACE_POS_Z : (has_side_const ? fc_side : 4)
+    alloc fc_nz := has_key(world_mod, "FACE_NEG_Z") ? world_mod.FACE_NEG_Z : (has_side_const ? fc_side : 5)
+    alloc face_codes := [fc_top, fc_bot, fc_px, fc_nx, fc_pz, fc_nz]
+
+    # Mark natural terrain/foliage block IDs for organic +-6 color variation.
+    alloc vary_lut := bytes_repeat(3, 256)
+    alloc organic_keys := [
+        "BLK_GRASS", "BLK_DIRT", "BLK_STONE", "BLK_SNOW", "BLK_SAND",
+        "BLK_SAKURA", "BLK_SAKURA_LIGHT", "BLK_SAKURA_LEAF", "BLK_SAKURA_LEAVES", "BLK_BLOSSOM",
+        "BLK_PINE", "BLK_PINE_LEAF", "BLK_PINE_LEAVES", "BLK_LEAVES",
+        "BLK_COBBLE", "BLK_MOSS", "BLK_GRAVEL", "BLK_LOG", "BLK_WOOD"
+    ]
+    alloc any_organic := false
+    for ok in organic_keys {
+        if has_key(world_mod, ok) {
+            alloc bid := world_mod[ok]
+            if type_of(bid) == 2 and bid >= 0 and bid < 256 {
+                vary_lut[bid] := 6
+                any_organic := true
+            }
+        }
+    }
+    if not any_organic {
+        # Generic / mock world: give all opaque non-emissive blocks subtle +-4 organic richness.
+        vary_lut := bytes_repeat(4, 256)
+    }
+
+    # Parse `light_profile` with sunlit daytime defaults.
+    alloc sun_scale := 1.0
+    alloc ambient := 0.48
+    alloc sun_r := 1.0
+    alloc sun_g := 0.96
+    alloc sun_b := 0.90
+    alloc sky_r := 0.55
+    alloc sky_g := 0.72
+    alloc sky_b := 1.0
+    alloc lantern_boost := 1.0
+    alloc sdx := 0.5208
+    alloc sdy := 0.7311
+    alloc sdz := 0.4407
+
+    if light_profile != none {
+        if has_key(light_profile, "sun_scale") { sun_scale := float(light_profile.sun_scale) }
+        if has_key(light_profile, "ambient") { ambient := float(light_profile.ambient) }
+        if has_key(light_profile, "lantern_boost") { lantern_boost := float(light_profile.lantern_boost) }
+        if has_key(light_profile, "sun_rgb") and length(light_profile.sun_rgb) >= 3 {
+            alloc sr := _normalize_tint(light_profile.sun_rgb)
+            sun_r := sr[0]
+            sun_g := sr[1]
+            sun_b := sr[2]
+        }
+        if has_key(light_profile, "sky_rgb") and length(light_profile.sky_rgb) >= 3 {
+            alloc kr := _normalize_tint(light_profile.sky_rgb)
+            sky_r := kr[0]
+            sky_g := kr[1]
+            sky_b := kr[2]
+        }
+        if has_key(light_profile, "sun_dir") and length(light_profile.sun_dir) >= 3 {
+            alloc dx := float(light_profile.sun_dir[0])
+            alloc dy := float(light_profile.sun_dir[1])
+            alloc dz := float(light_profile.sun_dir[2])
+            alloc dlen := sqrt(dx * dx + dy * dy + dz * dz)
+            if dlen > 0.0001 {
+                sdx := dx / dlen
+                sdy := dy / dlen
+                sdz := dz / dlen
+            }
+        }
+    }
+
+    # Precompute base directional + hemisphere sky irradiance per face (0..5).
+    alloc face_lit_r := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    alloc face_lit_g := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    alloc face_lit_b := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    alloc amb_base := ambient * 1.25
+    alloc sky_mix_r := 0.62 + 0.38 * sky_r
+    alloc sky_mix_g := 0.62 + 0.38 * sky_g
+    alloc sky_mix_b := 0.62 + 0.38 * sky_b
+
+    for f in 0..6 {
+        alloc ndotl := _FACE_NX[f] * sdx + _FACE_NY[f] * sdy + _FACE_NZ[f] * sdz
+        alloc sdiff := ndotl > 0.0 ? ndotl : 0.0
+        alloc sk := sun_scale * (0.76 * sdiff)
+        alloc ak := amb_base * _FACE_HEMI[f]
+        face_lit_r[f] := ak * sky_mix_r + sk * sun_r
+        face_lit_g[f] := ak * sky_mix_g + sk * sun_g
+        face_lit_b[f] := ak * sky_mix_b + sk * sun_b
+    }
+
+    # Warm golden lantern light RGB scaled by `lantern_boost`.
+    alloc lnt_r := 1.08 * lantern_boost
+    alloc lnt_g := 0.74 * lantern_boost
+    alloc lnt_b := 0.34 * lantern_boost
+
+    # Memo tables for `is_opaque`, `is_emissive`, and `block_color(blk, face)`.
+    # Byte value 2 = uncached, 0 = false, 1 = true.
+    alloc opq_lut := bytes_repeat(2, 256)
+    alloc emi_lut := bytes_repeat(2, 256)
+    if blk_air >= 0 and blk_air < 256 {
+        opq_lut[blk_air] := 0
+        emi_lut[blk_air] := 0
+    }
+    alloc col_cache := list_repeat(none, 256 * 6)
+
+    # Populate padded local neighborhood grid `(sx+2) x (sy+2) x (sz+2)` once so all
+    # neighbor culling and 4-corner AO lookups run via O(1) flat byte-list indexing.
+    alloc px := sx + 2
+    alloc py := sy + 2
+    alloc pz := sz + 2
+    alloc stride_z := px
+    alloc stride_y := px * pz
+    alloc grid_len := stride_y * py
+
+    alloc blk_grid := bytes_repeat(0, grid_len)
+    alloc opq_grid := bytes_repeat(0, grid_len)
+    # Lazy light cache: 255 = uncached, 0..240 = normalized light level.
+    alloc lgt_grid := bytes_repeat(255, grid_len)
+
+    for ly in 0..py {
+        alloc wy := ly - 1
+        alloc y_off := ly * stride_y
+        for lz in 0..pz {
+            alloc wz := z0 + lz - 1
+            alloc yz_off := y_off + lz * stride_z
+            for lx in 0..px {
+                alloc wx := x0 + lx - 1
+                alloc b := get_blk(wx, wy, wz)
+                alloc gi := yz_off + lx
+                if b != blk_air {
+                    if b >= 0 and b < 256 {
+                        blk_grid[gi] := b
+                        alloc ov := opq_lut[b]
+                        if ov == 2 {
+                            ov := fn_is_opaque(b) ? 1 : 0
+                            opq_lut[b] := ov
+                        }
+                        opq_grid[gi] := ov
+                    } else {
+                        # Fallback for unusual out-of-byte block IDs in custom mocks.
+                        blk_grid[gi] := 255
+                        opq_grid[gi] := fn_is_opaque(b) ? 1 : 0
+                    }
+                }
+            }
+        }
+    }
+
+    # Stride deltas for faces 0..5: normal `dn`, tangent `du`, tangent `dv`
+    # matching strict right-handed `U x V == +N` across all 6 faces.
+    alloc face_dn := [stride_y, -stride_y, 1, -1, stride_z, -stride_z]
+    alloc face_du := [stride_z, 1, stride_y, stride_z, 1, stride_y]
+    alloc face_dv := [1, stride_z, stride_z, stride_y, stride_y, 1]
+    alloc face_dx := [0, 0, 1, -1, 0, 0]
+    alloc face_dy := [1, -1, 0, 0, 0, 0]
+    alloc face_dz := [0, 0, 0, 0, 1, -1]
+    alloc face_ux := [0, 1, 0, 0, 1, 0]
+    alloc face_uy := [0, 0, 1, 0, 0, 1]
+    alloc face_uz := [1, 0, 0, 1, 0, 0]
+    alloc face_vx := [1, 0, 0, 0, 0, 1]
+    alloc face_vy := [0, 0, 0, 1, 1, 0]
+    alloc face_vz := [0, 1, 1, 0, 0, 0]
+
+    # Dynamic compact quad lists (5 ints per emitted quad -> zero per-face sub-lists).
+    alloc oq_meta := []
+    alloc oq_c0 := []
+    alloc oq_c1 := []
+    alloc oq_c2 := []
+    alloc oq_c3 := []
+
+    alloc wq_meta := []
+    alloc wq_c0 := []
+    alloc wq_c1 := []
+    alloc wq_c2 := []
+    alloc wq_c3 := []
+
+    # Main chunk meshing loop.
+    for ly in 1..=sy {
+        alloc wy := ly - 1
+        alloc y_off := ly * stride_y
+        for lz in 1..=sz {
+            alloc lz0 := lz - 1
+            alloc wz := z0 + lz0
+            alloc yz_off := y_off + lz * stride_z
+            for lx in 1..=sx {
+                alloc gi := yz_off + lx
+                alloc blk := blk_grid[gi]
+                if blk == blk_air {
+                    continue
+                }
+
+                alloc is_opq := opq_grid[gi] == 1
+                if is_opq {
+                    # Fast reject: skip completely buried opaque blocks immediately.
+                    if opq_grid[gi + stride_y] == 1 and opq_grid[gi - stride_y] == 1 and opq_grid[gi + 1] == 1 and opq_grid[gi - 1] == 1 and opq_grid[gi + stride_z] == 1 and opq_grid[gi - stride_z] == 1 {
+                        continue
+                    }
+                }
+
+                alloc lx0 := lx - 1
+                alloc wx := x0 + lx0
+
+                # Check emissive status once per block.
+                alloc is_emi := false
+                if has_emissive {
+                    alloc ev := emi_lut[blk]
+                    if ev == 2 {
+                        ev := fn_is_emissive(blk) ? 1 : 0
+                        emi_lut[blk] := ev
+                    }
+                    is_emi := ev == 1
+                }
+
+                # Deterministic per-block organic brightness variation (+-6 on natural terrain/foliage).
+                alloc jitter := 0
+                if is_opq and not is_emi {
+                    alloc vamp := vary_lut[blk]
+                    if vamp > 0 {
+                        alloc h := (((wx * 73856093) ^ (wy * 19349663) ^ (wz * 83492791)) & 15)
+                        jitter := ((h * (vamp * 2)) // 15) - vamp
+                    }
+                }
+
+                # Recessed water surface (y + 0.88) when block above water is air.
+                alloc recessed := 0
+                if not is_opq and blk == blk_water and blk_grid[gi + stride_y] == blk_air {
+                    recessed := 1
+                }
+
+                alloc meta_base := lx0 | (lz0 << 4) | (recessed << 12) | (wy << 13)
+
+                for face in 0..6 {
+                    alloc dn := face_dn[face]
+                    alloc ni := gi + dn
+                    alloc nb_opq := opq_grid[ni]
+
+                    if is_opq {
+                        if nb_opq == 1 {
+                            continue
+                        }
+                    } else {
+                        # Translucent blocks cull against opaque blocks and identical block type.
+                        if nb_opq == 1 or blk_grid[ni] == blk {
+                            continue
+                        }
+                    }
+
+                    # Fetch cached base RGBA for `(blk, face)`.
+                    alloc ckey := blk * 6 + face
+                    alloc base_col := col_cache[ckey]
+                    if base_col == none {
+                        alloc def_a := 255
+                        if not is_opq {
+                            if blk == blk_water {
+                                def_a := 182
+                            } elif blk == blk_crystal {
+                                def_a := 215
+                            } else {
+                                def_a := 210
+                            }
+                        }
+                        base_col := _normalize_rgba(fn_block_color(blk, face_codes[face]), def_a)
+                        col_cache[ckey] := base_col
+                    }
+
+                    alloc br := float(_clamp_u8(base_col[0] + jitter))
+                    alloc bg := float(_clamp_u8(base_col[1] + jitter))
+                    alloc bb := float(_clamp_u8(base_col[2] + jitter))
+                    alloc ba := base_col[3]
+
+                    # Emissive blocks glow warmly without AO darkening.
+                    if is_emi {
+                        alloc eg := _EMISSIVE_SHADE[face] * (0.98 + 0.14 * lantern_boost)
+                        alloc er := round(br * eg)
+                        alloc egc := round(bg * eg)
+                        alloc eb := round(bb * eg)
+                        alloc ec := _pack_rgba(er, egc, eb, ba)
+                        alloc meta_e := meta_base | (face << 8)
+                        if is_opq {
+                            append(oq_meta, meta_e)
+                            append(oq_c0, ec)
+                            append(oq_c1, ec)
+                            append(oq_c2, ec)
+                            append(oq_c3, ec)
+                        } else {
+                            append(wq_meta, meta_e)
+                            append(wq_c0, ec)
+                            append(wq_c1, ec)
+                            append(wq_c2, ec)
+                            append(wq_c3, ec)
+                        }
+                        continue
+                    }
+
+                    # 4-Corner Ambient Occlusion using 8 O(1) padded grid reads.
+                    alloc du := face_du[face]
+                    alloc dv := face_dv[face]
+
+                    alloc i_mu := ni - du
+                    alloc i_pu := ni + du
+                    alloc i_mv := ni - dv
+                    alloc i_pv := ni + dv
+                    alloc i_00 := i_mu - dv
+                    alloc i_10 := i_pu - dv
+                    alloc i_11 := i_pu + dv
+                    alloc i_01 := i_mu + dv
+
+                    alloc smu := opq_grid[i_mu]
+                    alloc spu := opq_grid[i_pu]
+                    alloc smv := opq_grid[i_mv]
+                    alloc spv := opq_grid[i_pv]
+                    alloc c00 := opq_grid[i_00]
+                    alloc c10 := opq_grid[i_10]
+                    alloc c11 := opq_grid[i_11]
+                    alloc c01 := opq_grid[i_01]
+
+                    alloc ao_i0 := (smu == 1 and smv == 1) ? 0 : (3 - smu - smv - c00)
+                    alloc ao_i1 := (spu == 1 and smv == 1) ? 0 : (3 - spu - smv - c10)
+                    alloc ao_i2 := (spu == 1 and spv == 1) ? 0 : (3 - spu - spv - c11)
+                    alloc ao_i3 := (smu == 1 and spv == 1) ? 0 : (3 - smu - spv - c01)
+
+                    alloc curve := is_opq ? _AO_CURVE : _WATER_AO_CURVE
+                    alloc ao0 := curve[ao_i0]
+                    alloc ao1 := curve[ao_i1]
+                    alloc ao2 := curve[ao_i2]
+                    alloc ao3 := curve[ao_i3]
+
+                    # Anisotropy-free quad diagonal flip based on AO sum across diagonals.
+                    alloc flip := (ao_i0 + ao_i2 < ao_i1 + ao_i3) ? 1 : 0
+
+                    # Smooth 4-corner lantern point-light sampling (zero diagonal light leak).
+                    # Fast-path: when face neighbor cell has 0 light, skip 8 tangent lookups.
+                    alloc l0 := 0.0
+                    alloc l1 := 0.0
+                    alloc l2 := 0.0
+                    alloc l3 := 0.0
+                    if has_lgt {
+                        alloc nwx := wx + face_dx[face]
+                        alloc nwy := wy + face_dy[face]
+                        alloc nwz := wz + face_dz[face]
+                        alloc lc := lgt_grid[ni]
+                        if lc == 255 {
+                            lc := _norm_light_byte(get_lgt(nwx, nwy, nwz))
+                            lgt_grid[ni] := lc
+                        }
+
+                        if lc > 0 {
+                            alloc ux := face_ux[face]
+                            alloc uy := face_uy[face]
+                            alloc uz := face_uz[face]
+                            alloc vx := face_vx[face]
+                            alloc vy := face_vy[face]
+                            alloc vz := face_vz[face]
+
+                            alloc l_mu := 0
+                            if smu == 0 {
+                                l_mu := lgt_grid[i_mu]
+                                if l_mu == 255 {
+                                    l_mu := _norm_light_byte(get_lgt(nwx - ux, nwy - uy, nwz - uz))
+                                    lgt_grid[i_mu] := l_mu
+                                }
+                            }
+                            alloc l_pu := 0
+                            if spu == 0 {
+                                l_pu := lgt_grid[i_pu]
+                                if l_pu == 255 {
+                                    l_pu := _norm_light_byte(get_lgt(nwx + ux, nwy + uy, nwz + uz))
+                                    lgt_grid[i_pu] := l_pu
+                                }
+                            }
+                            alloc l_mv := 0
+                            if smv == 0 {
+                                l_mv := lgt_grid[i_mv]
+                                if l_mv == 255 {
+                                    l_mv := _norm_light_byte(get_lgt(nwx - vx, nwy - vy, nwz - vz))
+                                    lgt_grid[i_mv] := l_mv
+                                }
+                            }
+                            alloc l_pv := 0
+                            if spv == 0 {
+                                l_pv := lgt_grid[i_pv]
+                                if l_pv == 255 {
+                                    l_pv := _norm_light_byte(get_lgt(nwx + vx, nwy + vy, nwz + vz))
+                                    lgt_grid[i_pv] := l_pv
+                                }
+                            }
+
+                            alloc o00 := (c00 == 0 and (smu == 0 or smv == 0))
+                            alloc l_00 := 0
+                            if o00 {
+                                l_00 := lgt_grid[i_00]
+                                if l_00 == 255 {
+                                    l_00 := _norm_light_byte(get_lgt(nwx - ux - vx, nwy - uy - vy, nwz - uz - vz))
+                                    lgt_grid[i_00] := l_00
+                                }
+                            }
+                            alloc o10 := (c10 == 0 and (spu == 0 or smv == 0))
+                            alloc l_10 := 0
+                            if o10 {
+                                l_10 := lgt_grid[i_10]
+                                if l_10 == 255 {
+                                    l_10 := _norm_light_byte(get_lgt(nwx + ux - vx, nwy + uy - vy, nwz + uz - vz))
+                                    lgt_grid[i_10] := l_10
+                                }
+                            }
+                            alloc o11 := (c11 == 0 and (spu == 0 or spv == 0))
+                            alloc l_11 := 0
+                            if o11 {
+                                l_11 := lgt_grid[i_11]
+                                if l_11 == 255 {
+                                    l_11 := _norm_light_byte(get_lgt(nwx + ux + vx, nwy + uy + vy, nwz + uz + vz))
+                                    lgt_grid[i_11] := l_11
+                                }
+                            }
+                            alloc o01 := (c01 == 0 and (smu == 0 or spv == 0))
+                            alloc l_01 := 0
+                            if o01 {
+                                l_01 := lgt_grid[i_01]
+                                if l_01 == 255 {
+                                    l_01 := _norm_light_byte(get_lgt(nwx - ux + vx, nwy - uy + vy, nwz - uz + vz))
+                                    lgt_grid[i_01] := l_01
+                                }
+                            }
+
+                            alloc fc_val := float(lc) / 240.0
+
+                            alloc n0 := 1 + (1 - smu) + (1 - smv) + (o00 ? 1 : 0)
+                            alloc a0 := float(lc + l_mu + l_mv + l_00) / (240.0 * float(n0))
+                            alloc t0 := 0.55 * fc_val + 0.45 * a0
+                            l0 := t0 * (0.45 + 0.55 * t0)
+
+                            alloc n1 := 1 + (1 - spu) + (1 - smv) + (o10 ? 1 : 0)
+                            alloc a1 := float(lc + l_pu + l_mv + l_10) / (240.0 * float(n1))
+                            alloc t1 := 0.55 * fc_val + 0.45 * a1
+                            l1 := t1 * (0.45 + 0.55 * t1)
+
+                            alloc n2 := 1 + (1 - spu) + (1 - spv) + (o11 ? 1 : 0)
+                            alloc a2 := float(lc + l_pu + l_pv + l_11) / (240.0 * float(n2))
+                            alloc t2 := 0.55 * fc_val + 0.45 * a2
+                            l2 := t2 * (0.45 + 0.55 * t2)
+
+                            alloc n3 := 1 + (1 - smu) + (1 - spv) + (o01 ? 1 : 0)
+                            alloc a3 := float(lc + l_mu + l_pv + l_01) / (240.0 * float(n3))
+                            alloc t3 := 0.55 * fc_val + 0.45 * a3
+                            l3 := t3 * (0.45 + 0.55 * t3)
+                        }
+                    }
+
+                    # Combine directional sun + hemisphere sky + AO + warm golden lantern light
+                    # (inlined clamp + u32 RGBA pack to eliminate ~500k per-chunk helper calls).
+                    alloc flr := face_lit_r[face]
+                    alloc flg := face_lit_g[face]
+                    alloc flb := face_lit_b[face]
+                    alloc ba_sh := ba << 24
+
+                    alloc lw0 := l0 * (0.65 + 0.35 * ao0)
+                    alloc cr0 := round(br * (flr * ao0 + lnt_r * lw0))
+                    alloc cg0 := round(bg * (flg * ao0 + lnt_g * lw0))
+                    alloc cb0 := round(bb * (flb * ao0 + lnt_b * lw0))
+                    if cr0 < 0 { cr0 := 0 } elif cr0 > 255 { cr0 := 255 }
+                    if cg0 < 0 { cg0 := 0 } elif cg0 > 255 { cg0 := 255 }
+                    if cb0 < 0 { cb0 := 0 } elif cb0 > 255 { cb0 := 255 }
+                    alloc pc0 := cr0 | (cg0 << 8) | (cb0 << 16) | ba_sh
+
+                    alloc lw1 := l1 * (0.65 + 0.35 * ao1)
+                    alloc cr1 := round(br * (flr * ao1 + lnt_r * lw1))
+                    alloc cg1 := round(bg * (flg * ao1 + lnt_g * lw1))
+                    alloc cb1 := round(bb * (flb * ao1 + lnt_b * lw1))
+                    if cr1 < 0 { cr1 := 0 } elif cr1 > 255 { cr1 := 255 }
+                    if cg1 < 0 { cg1 := 0 } elif cg1 > 255 { cg1 := 255 }
+                    if cb1 < 0 { cb1 := 0 } elif cb1 > 255 { cb1 := 255 }
+                    alloc pc1 := cr1 | (cg1 << 8) | (cb1 << 16) | ba_sh
+
+                    alloc lw2 := l2 * (0.65 + 0.35 * ao2)
+                    alloc cr2 := round(br * (flr * ao2 + lnt_r * lw2))
+                    alloc cg2 := round(bg * (flg * ao2 + lnt_g * lw2))
+                    alloc cb2 := round(bb * (flb * ao2 + lnt_b * lw2))
+                    if cr2 < 0 { cr2 := 0 } elif cr2 > 255 { cr2 := 255 }
+                    if cg2 < 0 { cg2 := 0 } elif cg2 > 255 { cg2 := 255 }
+                    if cb2 < 0 { cb2 := 0 } elif cb2 > 255 { cb2 := 255 }
+                    alloc pc2 := cr2 | (cg2 << 8) | (cb2 << 16) | ba_sh
+
+                    alloc lw3 := l3 * (0.65 + 0.35 * ao3)
+                    alloc cr3 := round(br * (flr * ao3 + lnt_r * lw3))
+                    alloc cg3 := round(bg * (flg * ao3 + lnt_g * lw3))
+                    alloc cb3 := round(bb * (flb * ao3 + lnt_b * lw3))
+                    if cr3 < 0 { cr3 := 0 } elif cr3 > 255 { cr3 := 255 }
+                    if cg3 < 0 { cg3 := 0 } elif cg3 > 255 { cg3 := 255 }
+                    if cb3 < 0 { cb3 := 0 } elif cb3 > 255 { cb3 := 255 }
+                    alloc pc3 := cr3 | (cg3 << 8) | (cb3 << 16) | ba_sh
+
+                    alloc meta := meta_base | (face << 8) | (flip << 11)
+                    if is_opq {
+                        append(oq_meta, meta)
+                        append(oq_c0, pc0)
+                        append(oq_c1, pc1)
+                        append(oq_c2, pc2)
+                        append(oq_c3, pc3)
+                    } else {
+                        append(wq_meta, meta)
+                        append(wq_c0, pc0)
+                        append(wq_c1, pc1)
+                        append(wq_c2, pc2)
+                        append(wq_c3, pc3)
+                    }
+                }
+            }
+        }
+    }
+
+    # Pack collected quads into exact-size zero-copy native `ffi.Buffer`s.
+    alloc opq_pack := _pack_quad_buffers(x0, z0, oq_meta, oq_c0, oq_c1, oq_c2, oq_c3)
+    mesh.opaque_pos := opq_pack[0]
+    mesh.opaque_nrm := opq_pack[1]
+    mesh.opaque_col := opq_pack[2]
+    mesh.opaque_verts := opq_pack[3]
+
+    alloc wat_pack := _pack_quad_buffers(x0, z0, wq_meta, wq_c0, wq_c1, wq_c2, wq_c3)
+    mesh.water_pos := wat_pack[0]
+    mesh.water_nrm := wat_pack[1]
+    mesh.water_col := wat_pack[2]
+    mesh.water_verts := wat_pack[3]
+
+    return mesh
+}
+
+# --- 3D Volumetric Voxel Clouds ----------------------------------------------
+
+proc _cloud_hash2(ix, iz) {
+    alloc h := ((ix * 374761393) ^ (iz * 668265263)) & 0x7fffffff
+    h := ((h ^ (h >> 13)) * 1274126177) & 0x7fffffff
+    h := h ^ (h >> 16)
+    return float(h & 0xffff) / 65536.0
+}
+
+proc _cloud_noise2(x, z) {
+    alloc ix := floor(x)
+    alloc iz := floor(z)
+    alloc fx := x - float(ix)
+    alloc fz := z - float(iz)
+    alloc u := fx * fx * (3.0 - 2.0 * fx)
+    alloc v := fz * fz * (3.0 - 2.0 * fz)
+    alloc n00 := _cloud_hash2(ix, iz)
+    alloc n10 := _cloud_hash2(ix + 1, iz)
+    alloc n01 := _cloud_hash2(ix, iz + 1)
+    alloc n11 := _cloud_hash2(ix + 1, iz + 1)
+    alloc nx0 := n00 + (n10 - n00) * u
+    alloc nx1 := n01 + (n11 - n01) * u
+    return nx0 + (nx1 - nx0) * v
+}
+
+# Generate a deterministic fluffy layer of 3D voxel clouds floating at
+# `y = cloud_y .. cloud_y + 1.4` over `[0..world_x] x [0..world_z]`,
+# softly shaded with bright tops and cool-lavender/blue undersides.
+# Packed into `ChunkMesh.opaque_*` with strict CCW front-face winding.
+proc build_cloud_mesh(world_x, world_z, cloud_y, tint_rgb) {
+    alloc mesh := ChunkMesh()
+    alloc tint := _normalize_tint(tint_rgb)
+    alloc tr := tint[0]
+    alloc tg := tint[1]
+    alloc tb := tint[2]
+
+    alloc cell := 3.0
+    alloc margin := 9.0
+    alloc ox := -margin
+    alloc oz := -margin
+    alloc span_x := float(world_x) + margin * 2.0
+    alloc span_z := float(world_z) + margin * 2.0
+    alloc gx_n := int(ceil(span_x / cell))
+    alloc gz_n := int(ceil(span_z / cell))
+    if gx_n < 3 { gx_n := 3 }
+    if gz_n < 3 { gz_n := 3 }
+
+    alloc occ := bytes_repeat(0, gx_n * gz_n)
+    alloc dens := list_repeat(0.0, gx_n * gz_n)
+    alloc active := 0
+
+    for gz in 0..gz_n {
+        alloc fz := float(gz)
+        for gx in 0..gx_n {
+            alloc fx := float(gx)
+            alloc d := 0.66 * _cloud_noise2(fx * 0.16 + 4.3, fz * 0.16 + 8.7) + 0.34 * _cloud_noise2(fx * 0.34 + 19.1, fz * 0.34 + 3.9)
+            alloc idx := gz * gx_n + gx
+            dens[idx] := d
+            if d > 0.565 {
+                occ[idx] := 1
+                active += 1
+            }
+        }
+    }
+
+    # Guarantee a visible fluffy cloud puff even for tiny test dimensions.
+    if active == 0 {
+        alloc cx := gx_n // 2
+        alloc cz := gz_n // 2
+        occ[cz * gx_n + cx] := 1
+        dens[cz * gx_n + cx] := 0.72
+        if cx + 1 < gx_n {
+            occ[cz * gx_n + cx + 1] := 1
+            dens[cz * gx_n + cx + 1] := 0.66
+        }
+        active := 2
+    }
+
+    # Count exposed faces after hidden-face culling between adjacent cloud cells.
+    alloc face_count := 0
+    for gz in 0..gz_n {
+        alloc row := gz * gx_n
+        for gx in 0..gx_n {
+            if occ[row + gx] == 0 {
+                continue
+            }
+            # Top + Bottom always visible
+            face_count += 2
+            if gx + 1 >= gx_n or occ[row + gx + 1] == 0 { face_count += 1 }
+            if gx - 1 < 0     or occ[row + gx - 1] == 0 { face_count += 1 }
+            if gz + 1 >= gz_n or occ[row + gx_n + gx] == 0 { face_count += 1 }
+            if gz - 1 < 0     or occ[row - gx_n + gx] == 0 { face_count += 1 }
+        }
+    }
+
+    if face_count == 0 {
+        return mesh
+    }
+
+    alloc nverts := face_count * 6
+    alloc pos_buf := ffi.Buffer(nverts * 12)
+    alloc nrm_buf := ffi.Buffer(nverts * 12)
+    alloc col_buf := ffi.Buffer(nverts * 4)
+    alloc pp := pos_buf.ptr
+    alloc np := nrm_buf.ptr
+    alloc cp := col_buf.ptr
+
+    alloc y0 := float(cloud_y)
+    alloc y1 := y0 + 1.4
+    alloc alpha := 234
+
+    # Soft cloud face base colors (bright warm-white top, cool-lavender underside).
+    alloc top_r := 252.0 * tr
+    alloc top_g := 250.0 * tg
+    alloc top_b := 255.0 * tb
+
+    alloc bot_r := 188.0 * tr
+    alloc bot_g := 194.0 * tg
+    alloc bot_b := 226.0 * tb
+
+    alloc px_r := 238.0 * tr
+    alloc px_g := 237.0 * tg
+    alloc px_b := 248.0 * tb
+
+    alloc nx_r := 212.0 * tr
+    alloc nx_g := 215.0 * tg
+    alloc nx_b := 236.0 * tb
+
+    alloc pz_r := 228.0 * tr
+    alloc pz_g := 228.0 * tg
+    alloc pz_b := 244.0 * tb
+
+    alloc nz_r := 204.0 * tr
+    alloc nz_g := 208.0 * tg
+    alloc nz_b := 232.0 * tb
+
+    alloc vi := 0
+    for gz in 0..gz_n {
+        alloc row := gz * gx_n
+        alloc bz0 := oz + float(gz) * cell
+        alloc bz1 := bz0 + cell
+        for gx in 0..gx_n {
+            alloc idx := row + gx
+            if occ[idx] == 0 {
+                continue
+            }
+            alloc bx0 := ox + float(gx) * cell
+            alloc bx1 := bx0 + cell
+
+            # Subtle puff luminance boost in thicker cloud cores.
+            alloc puff := _clamp_f((dens[idx] - 0.56) * 24.0, -3.0, 7.0)
+
+            alloc c_top := _pack_rgba(round(top_r + puff), round(top_g + puff), round(top_b + puff), alpha)
+            alloc c_bot := _pack_rgba(round(bot_r + puff * 0.5), round(bot_g + puff * 0.5), round(bot_b + puff * 0.5), alpha)
+
+            # +Y Top (CCW)
+            _write_quad(pp, np, cp, vi, bx0, y1, bz0, bx0, y1, bz1, bx1, y1, bz1, bx1, y1, bz0, 0.0, 1.0, 0.0, c_top, c_top, c_top, c_top, 0)
+            vi += 6
+
+            # -Y Bottom (CCW)
+            _write_quad(pp, np, cp, vi, bx0, y0, bz0, bx1, y0, bz0, bx1, y0, bz1, bx0, y0, bz1, 0.0, -1.0, 0.0, c_bot, c_bot, c_bot, c_bot, 0)
+            vi += 6
+
+            # +X East (CCW)
+            if gx + 1 >= gx_n or occ[idx + 1] == 0 {
+                alloc c_px := _pack_rgba(round(px_r + puff * 0.7), round(px_g + puff * 0.7), round(px_b + puff * 0.7), alpha)
+                _write_quad(pp, np, cp, vi, bx1, y0, bz0, bx1, y1, bz0, bx1, y1, bz1, bx1, y0, bz1, 1.0, 0.0, 0.0, c_px, c_px, c_px, c_px, 0)
+                vi += 6
+            }
+
+            # -X West (CCW)
+            if gx - 1 < 0 or occ[idx - 1] == 0 {
+                alloc c_nx := _pack_rgba(round(nx_r + puff * 0.6), round(nx_g + puff * 0.6), round(nx_b + puff * 0.6), alpha)
+                _write_quad(pp, np, cp, vi, bx0, y0, bz0, bx0, y0, bz1, bx0, y1, bz1, bx0, y1, bz0, -1.0, 0.0, 0.0, c_nx, c_nx, c_nx, c_nx, 0)
+                vi += 6
+            }
+
+            # +Z South (CCW)
+            if gz + 1 >= gz_n or occ[idx + gx_n] == 0 {
+                alloc c_pz := _pack_rgba(round(pz_r + puff * 0.7), round(pz_g + puff * 0.7), round(pz_b + puff * 0.7), alpha)
+                _write_quad(pp, np, cp, vi, bx0, y0, bz1, bx1, y0, bz1, bx1, y1, bz1, bx0, y1, bz1, 0.0, 0.0, 1.0, c_pz, c_pz, c_pz, c_pz, 0)
+                vi += 6
+            }
+
+            # -Z North (CCW)
+            if gz - 1 < 0 or occ[idx - gx_n] == 0 {
+                alloc c_nz := _pack_rgba(round(nz_r + puff * 0.6), round(nz_g + puff * 0.6), round(nz_b + puff * 0.6), alpha)
+                _write_quad(pp, np, cp, vi, bx0, y0, bz0, bx0, y1, bz0, bx1, y1, bz0, bx1, y0, bz0, 0.0, 0.0, -1.0, c_nz, c_nz, c_nz, c_nz, 0)
+                vi += 6
+            }
+        }
+    }
+
+    mesh.opaque_pos := pos_buf
+    mesh.opaque_nrm := nrm_buf
+    mesh.opaque_col := col_buf
+    mesh.opaque_verts := vi
+    return mesh
+}
+
+# --- Animated Sakura Blossom Petals & Dynamic Block-Break Particle System ----
+
+alloc _PETAL_COUNT := 80
+alloc _MAX_BREAK_PARTICLES := 60
+# Each petal emits a double-sided tumbling 3D diamond (front + back = 12 verts, GL_CULL_FACE safe).
+# Each break shard emits a tumbling 6-face 3D mini-cube (36 verts, CCW outward).
+alloc _MAX_PARTICLE_VERTS := _PETAL_COUNT * 12 + _MAX_BREAK_PARTICLES * 36
+
+# Manages 80 swirling 3D cherry-blossom petals drifting across the valley plus
+# up to 60 gravity-driven 3D block-break particle shards, packed into reusable
+# native `ffi.Buffer`s ready for zero-copy `glDrawArrays(GL_TRIANGLES, ...)`.
+class ParticleSystem {
+    proc init(world_x, world_y, world_z) {
+        self.world_x := float(world_x > 2 ? world_x : 16)
+        self.world_y := float(world_y > 4 ? world_y : 32)
+        self.world_z := float(world_z > 2 ? world_z : 16)
+        self.time := 0.0
+        self.freed := false
+        self.vert_count := 0
+        self.rng := math.make_rng(20260409)
+
+        # Allocate reusable native OpenGL vertex buffers once (zero per-frame heap churn).
+        self.pos_buf := ffi.Buffer(_MAX_PARTICLE_VERTS * 12)
+        self.nrm_buf := ffi.Buffer(_MAX_PARTICLE_VERTS * 12)
+        self.col_buf := ffi.Buffer(_MAX_PARTICLE_VERTS * 4)
+
+        # Petal state arrays (80 deterministic fluttering sakura blossoms visible from frame 0).
+        self.p_x := list_repeat(0.0, _PETAL_COUNT)
+        self.p_y := list_repeat(0.0, _PETAL_COUNT)
+        self.p_z := list_repeat(0.0, _PETAL_COUNT)
+        self.p_vy := list_repeat(-1.0, _PETAL_COUNT)
+        self.p_wx := list_repeat(0.6, _PETAL_COUNT)
+        self.p_wz := list_repeat(0.3, _PETAL_COUNT)
+        self.p_phase := list_repeat(0.0, _PETAL_COUNT)
+        self.p_freq := list_repeat(1.5, _PETAL_COUNT)
+        self.p_amp := list_repeat(0.8, _PETAL_COUNT)
+        self.p_ra := list_repeat(0.0, _PETAL_COUNT)
+        self.p_rb := list_repeat(0.0, _PETAL_COUNT)
+        self.p_va := list_repeat(1.8, _PETAL_COUNT)
+        self.p_vb := list_repeat(2.4, _PETAL_COUNT)
+        self.p_sz := list_repeat(0.18, _PETAL_COUNT)
+        self.p_col_front := list_repeat(0, _PETAL_COUNT)
+        self.p_col_back := list_repeat(0, _PETAL_COUNT)
+
+        alloc pad_x := self.world_x > 6.0 ? 2.0 : 0.5
+        alloc pad_z := self.world_z > 6.0 ? 2.0 : 0.5
+        alloc min_y := self.world_y > 10.0 ? 5.0 : 1.5
+        alloc span_x := self.world_x - pad_x * 2.0
+        alloc span_y := self.world_y - min_y - 1.5
+        if span_y < 2.0 { span_y := 2.0 }
+        alloc span_z := self.world_z - pad_z * 2.0
+
+        for i in 0.._PETAL_COUNT {
+            self.p_x[i] := pad_x + self.rng.float01() * span_x
+            self.p_y[i] := min_y + self.rng.float01() * span_y
+            self.p_z[i] := pad_z + self.rng.float01() * span_z
+            self.p_vy[i] := -(0.78 + self.rng.float01() * 0.78)
+            self.p_wx[i] := 0.42 + self.rng.float01() * 0.58
+            self.p_wz[i] := 0.16 + self.rng.float01() * 0.44
+            self.p_phase[i] := self.rng.float01() * math.TAU
+            self.p_freq[i] := 1.15 + self.rng.float01() * 1.25
+            self.p_amp[i] := 0.55 + self.rng.float01() * 0.85
+            self.p_ra[i] := self.rng.float01() * math.TAU
+            self.p_rb[i] := self.rng.float01() * math.TAU
+            self.p_va[i] := (self.rng.float01() - 0.5) * 3.8
+            self.p_vb[i] := 1.4 + self.rng.float01() * 2.8
+            self.p_sz[i] := 0.13 + self.rng.float01() * 0.10
+
+            alloc pal := _SAKURA_COLORS[i % length(_SAKURA_COLORS)]
+            self.p_col_front[i] := _pack_rgba(pal[0], pal[1], pal[2], pal[3])
+            self.p_col_back[i] := _pack_rgba(
+                round(float(pal[0]) * 0.90),
+                round(float(pal[1]) * 0.86),
+                round(float(pal[2]) * 0.92),
+                pal[3]
+            )
+        }
+
+        # Dynamic block-break shard pool (capacity 60).
+        self.b_life := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_max_life := list_repeat(0.6, _MAX_BREAK_PARTICLES)
+        self.b_x := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_y := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_z := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_vx := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_vy := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_vz := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_rot := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_vrot := list_repeat(0.0, _MAX_BREAK_PARTICLES)
+        self.b_sz := list_repeat(0.11, _MAX_BREAK_PARTICLES)
+        self.b_r := list_repeat(200, _MAX_BREAK_PARTICLES)
+        self.b_g := list_repeat(200, _MAX_BREAK_PARTICLES)
+        self.b_b := list_repeat(200, _MAX_BREAK_PARTICLES)
+        self.b_cursor := 0
+
+        # Populate initial buffers immediately so frame 0 already shows falling petals.
+        self.build_buffers()
+    }
+
+    proc pos_ptr() {
+        if self.freed or self.pos_buf == none or self.vert_count <= 0 {
+            return 0
+        }
+        return self.pos_buf.ptr
+    }
+
+    proc nrm_ptr() {
+        if self.freed or self.nrm_buf == none or self.vert_count <= 0 {
+            return 0
+        }
+        return self.nrm_buf.ptr
+    }
+
+    proc col_ptr() {
+        if self.freed or self.col_buf == none or self.vert_count <= 0 {
+            return 0
+        }
+        return self.col_buf.ptr
+    }
+
+    proc vertex_count() {
+        if self.freed {
+            return 0
+        }
+        return self.vert_count
+    }
+
+    # Spawn `count` 3D block-break debris cubes bursting outward from `(x, y, z)`.
+    proc spawn_burst(x, y, z, rgb, count) {
+        if self.freed {
+            return none
+        }
+        alloc n := int(count)
+        if n <= 0 {
+            return none
+        }
+        if n > _MAX_BREAK_PARTICLES {
+            n := _MAX_BREAK_PARTICLES
+        }
+
+        # If caller passes integer block indices, center inside the block cell (+0.5).
+        alloc cx := type_of(x) == 2 ? (float(x) + 0.5) : float(x)
+        alloc cy := type_of(y) == 2 ? (float(y) + 0.5) : float(y)
+        alloc cz := type_of(z) == 2 ? (float(z) + 0.5) : float(z)
+        alloc rgba := _normalize_rgba(rgb, 255)
+        alloc br := rgba[0]
+        alloc bg := rgba[1]
+        alloc bb := rgba[2]
+
+        for k in 0..n {
+            # Prefer an inactive slot; otherwise recycle round-robin.
+            alloc slot := -1
+            for s in 0.._MAX_BREAK_PARTICLES {
+                alloc idx := (self.b_cursor + s) % _MAX_BREAK_PARTICLES
+                if self.b_life[idx] <= 0.0 {
+                    slot := idx
+                    break
+                }
+            }
+            if slot < 0 {
+                slot := self.b_cursor % _MAX_BREAK_PARTICLES
+            }
+            self.b_cursor := (slot + 1) % _MAX_BREAK_PARTICLES
+
+            alloc ox := (self.rng.float01() - 0.5) * 0.64
+            alloc oy := (self.rng.float01() - 0.5) * 0.64
+            alloc oz := (self.rng.float01() - 0.5) * 0.64
+            alloc ang := self.rng.float01() * math.TAU
+            alloc spd := 1.4 + self.rng.float01() * 2.6
+
+            self.b_x[slot] := cx + ox
+            self.b_y[slot] := cy + oy
+            self.b_z[slot] := cz + oz
+            self.b_vx[slot] := cos(ang) * spd
+            self.b_vy[slot] := 2.4 + self.rng.float01() * 3.6
+            self.b_vz[slot] := sin(ang) * spd
+            self.b_rot[slot] := self.rng.float01() * math.TAU
+            self.b_vrot[slot] := (self.rng.float01() - 0.5) * 9.0
+            self.b_sz[slot] := 0.085 + self.rng.float01() * 0.065
+
+            alloc life := 0.48 + self.rng.float01() * 0.42
+            self.b_life[slot] := life
+            self.b_max_life[slot] := life
+
+            # Subtle per-shard shade variation so shattered fragments look textured.
+            alloc dv := round((self.rng.float01() - 0.5) * 28.0)
+            self.b_r[slot] := _clamp_u8(br + dv)
+            self.b_g[slot] := _clamp_u8(bg + dv)
+            self.b_b[slot] := _clamp_u8(bb + dv)
+        }
+        return none
+    }
+
+    # Advance sakura petal drift & tumble and break-particle gravity/lifetimes by `dt` seconds.
+    proc update(dt) {
+        if self.freed {
+            return none
+        }
+        alloc step := float(dt)
+        if step < 0.0 {
+            step := 0.0
+        } elif step > 0.1 {
+            step := 0.1
+        }
+        self.time += step
+
+        alloc wx_max := self.world_x - 1.0
+        alloc wz_max := self.world_z - 1.0
+        alloc top_y := self.world_y - 1.5
+        if wx_max < 2.0 { wx_max := self.world_x }
+        if wz_max < 2.0 { wz_max := self.world_z }
+
+        for i in 0.._PETAL_COUNT {
+            alloc sw := self.time * self.p_freq[i] + self.p_phase[i]
+            alloc nx := self.p_x[i] + (self.p_wx[i] + sin(sw) * self.p_amp[i]) * step
+            alloc ny := self.p_y[i] + (self.p_vy[i] + sin(sw * 1.65) * 0.22) * step
+            alloc nz := self.p_z[i] + (self.p_wz[i] + cos(sw * 0.83) * self.p_amp[i] * 0.85) * step
+
+            if ny < 1.5 {
+                ny := top_y - float(i % 5) * 0.85
+            }
+            if nx > wx_max {
+                nx := 1.0 + (nx - wx_max)
+            } elif nx < 1.0 {
+                nx := wx_max - (1.0 - nx)
+            }
+            if nz > wz_max {
+                nz := 1.0 + (nz - wz_max)
+            } elif nz < 1.0 {
+                nz := wz_max - (1.0 - nz)
+            }
+
+            self.p_x[i] := nx
+            self.p_y[i] := ny
+            self.p_z[i] := nz
+            self.p_ra[i] := self.p_ra[i] + self.p_va[i] * step
+            self.p_rb[i] := self.p_rb[i] + self.p_vb[i] * step
+        }
+
+        alloc drag := 1.0 - 0.8 * step
+        if drag < 0.5 { drag := 0.5 }
+        for j in 0.._MAX_BREAK_PARTICLES {
+            alloc lf := self.b_life[j]
+            if lf <= 0.0 {
+                continue
+            }
+            lf -= step
+            if lf <= 0.0 {
+                self.b_life[j] := 0.0
+                continue
+            }
+            self.b_life[j] := lf
+            alloc bvy := self.b_vy[j] - 14.0 * step
+            alloc bvx := self.b_vx[j] * drag
+            alloc bvz := self.b_vz[j] * drag
+            alloc bx := self.b_x[j] + bvx * step
+            alloc by := self.b_y[j] + bvy * step
+            alloc bz := self.b_z[j] + bvz * step
+            if by < 0.1 {
+                by := 0.1
+                bvy := abs(bvy) * 0.28
+            }
+            self.b_x[j] := bx
+            self.b_y[j] := by
+            self.b_z[j] := bz
+            self.b_vx[j] := bvx
+            self.b_vy[j] := bvy
+            self.b_vz[j] := bvz
+            self.b_rot[j] := self.b_rot[j] + self.b_vrot[j] * step
+        }
+        return none
+    }
+
+    # Pack all active sakura petals and break shards into the reusable native `ffi.Buffer`s.
+    # Returns a convenience dict containing pointers, buffers, and vertex count.
+    proc build_buffers() {
+        if self.freed or self.pos_buf == none {
+            self.vert_count := 0
+            return {
+                pos_buf: none,
+                nrm_buf: none,
+                col_buf: none,
+                pos_ptr: 0,
+                nrm_ptr: 0,
+                col_ptr: 0,
+                vert_count: 0,
+                verts: 0,
+            }
+        }
+
+        alloc pp := self.pos_buf.ptr
+        alloc np := self.nrm_buf.ptr
+        alloc cp := self.col_buf.ptr
+        alloc vi := 0
+
+        # 1. Pack 80 tumbling 3D sakura blossom diamonds (front + back CCW faces).
+        for i in 0.._PETAL_COUNT {
+            alloc cx := self.p_x[i]
+            alloc cy := self.p_y[i]
+            alloc cz := self.p_z[i]
+            alloc sz := self.p_sz[i]
+            alloc ca := cos(self.p_ra[i])
+            alloc sa := sin(self.p_ra[i])
+            alloc cb := cos(self.p_rb[i])
+            alloc sb := sin(self.p_rb[i])
+
+            # Orthonormal basis R_y(a) * R_x(b): u x v == n.
+            alloc su := sz * 1.28
+            alloc sv := sz * 0.82
+            alloc ux := ca * su
+            alloc uy := 0.0
+            alloc uz := -sa * su
+            alloc vx := sa * sb * sv
+            alloc vy := cb * sv
+            alloc vz := ca * sb * sv
+            alloc nx := sa * cb
+            alloc ny := -sb
+            alloc nz := ca * cb
+
+            alloc p0x := cx - ux
+            alloc p0y := cy - uy
+            alloc p0z := cz - uz
+            alloc p1x := cx - vx
+            alloc p1y := cy - vy
+            alloc p1z := cz - vz
+            alloc p2x := cx + ux
+            alloc p2y := cy + uy
+            alloc p2z := cz + uz
+            alloc p3x := cx + vx
+            alloc p3y := cy + vy
+            alloc p3z := cz + vz
+
+            alloc cf := self.p_col_front[i]
+            alloc cbk := self.p_col_back[i]
+
+            # Front diamond face (CCW with normal +n).
+            _write_quad(pp, np, cp, vi, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, p3x, p3y, p3z, nx, ny, nz, cf, cf, cf, cf, 0)
+            vi += 6
+            # Back diamond face (CCW with normal -n so petals stay visible under GL_CULL_FACE).
+            _write_quad(pp, np, cp, vi, p0x, p0y, p0z, p3x, p3y, p3z, p2x, p2y, p2z, p1x, p1y, p1z, -nx, -ny, -nz, cbk, cbk, cbk, cbk, 0)
+            vi += 6
+        }
+
+        # 2. Pack active 3D block-break shards as tumbling mini-cubes (6 CCW faces each).
+        for j in 0.._MAX_BREAK_PARTICLES {
+            alloc lf := self.b_life[j]
+            if lf <= 0.0 {
+                continue
+            }
+            alloc frac := _clamp_f(lf / self.b_max_life[j], 0.0, 1.0)
+            alloc hs := self.b_sz[j] * (0.35 + 0.65 * frac)
+            alloc cr := cos(self.b_rot[j])
+            alloc sr := sin(self.b_rot[j])
+            alloc ux := cr * hs
+            alloc uz := -sr * hs
+            alloc vx := sr * hs
+            alloc vz := cr * hs
+
+            alloc cx := self.b_x[j]
+            alloc cy := self.b_y[j]
+            alloc cz := self.b_z[j]
+            alloc by0 := cy - hs
+            alloc by1 := cy + hs
+
+            # Bottom & top corner rings in XZ: (-u-v, +u-v, +u+v, -u+v).
+            alloc x0 := cx - ux - vx
+            alloc z0 := cz - uz - vz
+            alloc x1 := cx + ux - vx
+            alloc z1 := cz + uz - vz
+            alloc x2 := cx + ux + vx
+            alloc z2 := cz + uz + vz
+            alloc x3 := cx - ux + vx
+            alloc z3 := cz - uz + vz
+
+            alloc r := float(self.b_r[j])
+            alloc g := float(self.b_g[j])
+            alloc b := float(self.b_b[j])
+            alloc alpha := round(255.0 * _clamp_f(frac * 2.2, 0.0, 1.0))
+
+            alloc c_top := _pack_rgba(round(r * 1.05), round(g * 1.05), round(b * 1.05), alpha)
+            alloc c_bot := _pack_rgba(round(r * 0.56), round(g * 0.56), round(b * 0.56), alpha)
+            alloc c_sp  := _pack_rgba(round(r * 0.86), round(g * 0.86), round(b * 0.86), alpha)
+            alloc c_sm  := _pack_rgba(round(r * 0.70), round(g * 0.70), round(b * 0.70), alpha)
+
+            # +Y Top
+            _write_quad(pp, np, cp, vi, x0, by1, z0, x3, by1, z3, x2, by1, z2, x1, by1, z1, 0.0, 1.0, 0.0, c_top, c_top, c_top, c_top, 0)
+            vi += 6
+            # -Y Bottom
+            _write_quad(pp, np, cp, vi, x0, by0, z0, x1, by0, z1, x2, by0, z2, x3, by0, z3, 0.0, -1.0, 0.0, c_bot, c_bot, c_bot, c_bot, 0)
+            vi += 6
+            # +u Side
+            _write_quad(pp, np, cp, vi, x1, by0, z1, x1, by1, z1, x2, by1, z2, x2, by0, z2, cr, 0.0, -sr, c_sp, c_sp, c_sp, c_sp, 0)
+            vi += 6
+            # -u Side
+            _write_quad(pp, np, cp, vi, x3, by0, z3, x3, by1, z3, x0, by1, z0, x0, by0, z0, -cr, 0.0, sr, c_sm, c_sm, c_sm, c_sm, 0)
+            vi += 6
+            # +v Side
+            _write_quad(pp, np, cp, vi, x2, by0, z2, x2, by1, z2, x3, by1, z3, x3, by0, z3, sr, 0.0, cr, c_sp, c_sp, c_sp, c_sp, 0)
+            vi += 6
+            # -v Side
+            _write_quad(pp, np, cp, vi, x0, by0, z0, x0, by1, z0, x1, by1, z1, x1, by0, z1, -sr, 0.0, -cr, c_sm, c_sm, c_sm, c_sm, 0)
+            vi += 6
+        }
+
+        self.vert_count := vi
+        return {
+            pos_buf: self.pos_buf,
+            nrm_buf: self.nrm_buf,
+            col_buf: self.col_buf,
+            pos_ptr: self.pos_ptr(),
+            nrm_ptr: self.nrm_ptr(),
+            col_ptr: self.col_ptr(),
+            vert_count: vi,
+            verts: vi,
+        }
+    }
+
+    # Release reusable native buffers (idempotent).
+    proc free() {
+        if not self.freed {
+            self.freed := true
+            if self.pos_buf != none {
+                self.pos_buf.free()
+                self.pos_buf := none
+            }
+            if self.nrm_buf != none {
+                self.nrm_buf.free()
+                self.nrm_buf := none
+            }
+            if self.col_buf != none {
+                self.col_buf.free()
+                self.col_buf := none
+            }
+            self.vert_count := 0
+        }
+        return none
+    }
+}

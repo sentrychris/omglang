@@ -1,0 +1,1852 @@
+;;;omg
+# tools/omgcraft/world.omg — Procedural 3D Voxel World for OMG-Craft: Sakura Highlands
+#
+# 100% pure, zero-dependency OMG voxel world engine featuring:
+#   - 64 x 40 x 64 chunked voxel volume (4 x 4 chunks of 16 x 40 x 16)
+#   - Hand-crafted & procedural Sakura Highlands landscape:
+#       * Central turquoise mountain lake with sandy shores
+#       * Snow-capped northern alpine peaks with a cascading waterfall
+#       * Lakeside stone sanctuary terrace crowned by a 3-tier Japanese Pagoda
+#       * Iconic lakeside Vermilion Torii Gate with flanking stone lanterns
+#       * Arched honey-timber drum footbridge with glowing bridge lanterns
+#       * Floating Sky Sanctuary Island with an Aqua Crystal Spire & sky-waterfall
+#       * 20+ lush Sakura cherry-blossom trees & 16+ alpine pine trees
+#   - Fast Dial-bucketed multi-source 3D point-light propagation (0..15)
+#   - Exact 3D Amanatides-Woo DDA voxel raycast with outward hit normals
+#   - Dirty-chunk tracking with automatic border and light-radius propagation
+#
+# Coordinate & Camera Convention (degrees, matching gl_platform.apply_camera):
+#   - +X = East (right), +Y = Up, +Z = South (toward viewer), -Z = North
+#   - yaw = 0.0 deg looks along -Z (north)
+#   - yaw = +90.0 deg looks along +X (east)
+#   - yaw = -90.0 deg looks along -X (west)
+#   - pitch > 0.0 deg looks UP (+Y), pitch < 0.0 deg looks DOWN (-Y)
+#   - Forward unit vector:
+#       rad_y = yaw * PI / 180.0
+#       rad_p = pitch * PI / 180.0
+#       dx = sin(rad_y) * cos(rad_p)
+#       dy = sin(rad_p)
+#       dz = -cos(rad_y) * cos(rad_p)
+
+import "std/math" as math
+
+# --- Exported World Constants ------------------------------------------------
+
+alloc WORLD_X := 64
+alloc WORLD_Y := 40
+alloc WORLD_Z := 64
+alloc CHUNK_SIZE := 16
+alloc CHUNKS_X := 4
+alloc CHUNKS_Z := 4
+alloc WATER_LEVEL := 10
+
+alloc _WORLD_TOTAL := WORLD_X * WORLD_Y * WORLD_Z
+alloc _NUM_CHUNKS := CHUNKS_X * CHUNKS_Z
+
+# --- Exported Block IDs ------------------------------------------------------
+
+alloc BLK_AIR          := 0
+alloc BLK_GRASS        := 1
+alloc BLK_DIRT         := 2
+alloc BLK_STONE        := 3
+alloc BLK_SNOW         := 4
+alloc BLK_SAND         := 5
+alloc BLK_WATER        := 6
+alloc BLK_WOOD         := 7
+alloc BLK_PINE         := 8
+alloc BLK_SAKURA       := 9
+alloc BLK_SAKURA_LIGHT := 10
+alloc BLK_VERMILION    := 11
+alloc BLK_SLATE        := 12
+alloc BLK_LANTERN      := 13
+alloc BLK_CRYSTAL      := 14
+alloc BLK_PLANK        := 15
+
+alloc _BLK_COUNT := 16
+
+alloc HOTBAR_BLOCKS := [
+    BLK_GRASS,
+    BLK_STONE,
+    BLK_WOOD,
+    BLK_SAKURA,
+    BLK_VERMILION,
+    BLK_LANTERN,
+    BLK_CRYSTAL,
+]
+
+# --- Block Classification & Metadata Helpers ---------------------------------
+
+# Return true if `blk` is a solid collidable block (anything except air/water).
+proc is_solid(blk) {
+    return blk != BLK_AIR and blk != BLK_WATER
+}
+
+# Return true if `blk` is visually opaque (occludes adjacent faces & light).
+proc is_opaque(blk) {
+    return blk != BLK_AIR and blk != BLK_WATER and blk != BLK_CRYSTAL
+}
+
+# Return true if `blk` emits warm/aqua point light into the voxel volume.
+proc is_emissive(blk) {
+    return blk == BLK_LANTERN or blk == BLK_CRYSTAL
+}
+
+alloc _BLOCK_NAMES := [
+    "Air",
+    "Grass",
+    "Dirt",
+    "Stone",
+    "Alpine Snow",
+    "Golden Sand",
+    "Turquoise Water",
+    "Cedar Wood",
+    "Alpine Pine",
+    "Sakura Blossom",
+    "Blush Sakura",
+    "Shrine Vermilion",
+    "Pagoda Slate",
+    "Amber Lantern",
+    "Aqua Crystal",
+    "Honey Timber",
+]
+
+# Return the human-readable display name for block ID `blk`.
+proc block_name(blk) {
+    if blk >= 0 and blk < _BLK_COUNT {
+        return _BLOCK_NAMES[blk]
+    }
+    return "Unknown"
+}
+
+# Precomputed [r, g, b, a] face color lookup table: index = blk * 6 + face
+# Face indices: 0 = +Y top, 1 = -Y bottom, 2 = +X, 3 = -X, 4 = +Z, 5 = -Z.
+proc _build_face_colors() {
+    alloc tbl := list_repeat([255, 0, 255, 255], _BLK_COUNT * 6)
+
+    proc set_blk(blk, top, bot, side) {
+        alloc base := blk * 6
+        tbl[base + 0] := top
+        tbl[base + 1] := bot
+        tbl[base + 2] := side
+        tbl[base + 3] := side
+        tbl[base + 4] := side
+        tbl[base + 5] := side
+    }
+
+    set_blk(BLK_AIR,          [0, 0, 0, 0],         [0, 0, 0, 0],         [0, 0, 0, 0])
+    set_blk(BLK_GRASS,        [92, 178, 86, 255],   [106, 78, 52, 255],   [126, 94, 62, 255])
+    set_blk(BLK_DIRT,         [134, 96, 64, 255],   [114, 80, 52, 255],   [128, 92, 60, 255])
+    set_blk(BLK_STONE,        [140, 148, 162, 255], [114, 122, 136, 255], [126, 134, 148, 255])
+    set_blk(BLK_SNOW,         [242, 247, 255, 255], [218, 228, 244, 255], [234, 241, 252, 255])
+    set_blk(BLK_SAND,         [234, 212, 158, 255], [212, 188, 136, 255], [228, 206, 152, 255])
+    set_blk(BLK_WATER,        [56, 186, 228, 205],  [34, 148, 196, 195],  [42, 168, 214, 198])
+    set_blk(BLK_WOOD,         [138, 98, 66, 255],   [124, 86, 56, 255],   [94, 60, 42, 255])
+    set_blk(BLK_PINE,         [48, 118, 74, 255],   [34, 88, 56, 255],    [42, 108, 68, 255])
+    set_blk(BLK_SAKURA,       [252, 158, 192, 255], [224, 126, 162, 255], [246, 148, 184, 255])
+    set_blk(BLK_SAKURA_LIGHT, [255, 204, 226, 255], [240, 174, 202, 255], [255, 194, 218, 255])
+    set_blk(BLK_VERMILION,    [224, 62, 50, 255],   [188, 44, 36, 255],   [214, 54, 44, 255])
+    set_blk(BLK_SLATE,        [58, 68, 92, 255],    [38, 46, 66, 255],    [48, 56, 78, 255])
+    set_blk(BLK_LANTERN,      [255, 226, 126, 255], [246, 192, 82, 255],  [255, 214, 102, 255])
+    set_blk(BLK_CRYSTAL,      [132, 250, 255, 218], [84, 226, 246, 206],  [104, 244, 255, 212])
+    set_blk(BLK_PLANK,        [196, 148, 92, 255],  [166, 120, 70, 255],  [186, 138, 84, 255])
+
+    return tbl
+}
+
+alloc _FACE_COLORS := _build_face_colors()
+
+# Return [r, g, b, a] (0..255 ints) for block ID `blk` on `face`:
+#   0 = +Y (top), 1 = -Y (bottom), 2 = +X, 3 = -X, 4 = +Z, 5 = -Z.
+proc block_color(blk, face) {
+    if blk < 0 or blk >= _BLK_COUNT {
+        return [0, 0, 0, 0]
+    }
+    alloc f := face
+    if f < 0 or f > 5 {
+        f := 2
+    }
+    return _FACE_COLORS[blk * 6 + f]
+}
+
+# --- Internal Math, Noise & Lighting Tables ----------------------------------
+
+# Smooth 9-step BFS decay table from level 15 down to 0:
+#   Lantern (15): 15 -> 14 -> 12 -> 11 -> 9 -> 8 -> 6 -> 5 -> 3 -> 2 -> 0 (radius 9)
+#   Crystal (12): 12 -> 11 -> 9 -> 8 -> 6 -> 5 -> 3 -> 2 -> 0 (radius 7)
+alloc _LIGHT_DECAY := [0, 0, 0, 2, 2, 3, 5, 5, 6, 8, 8, 9, 11, 11, 12, 14]
+alloc _LIGHT_RADIUS := 9
+
+proc _iclamp(v, lo, hi) {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+proc _fclamp(v, lo, hi) {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+proc _smoothstep(edge0, edge1, x) {
+    alloc t := _fclamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+# Deterministic 2D integer hash returning Float in [0.0, 1.0).
+proc _hash2(ix, iz) {
+    alloc h := (ix * 374761393 + iz * 668265263) & 0x7fffffff
+    h := ((h ^ (h >> 13)) * 1274126177) & 0x7fffffff
+    h := (h ^ (h >> 16)) & 0xffffff
+    return float(h) / 16777216.0
+}
+
+# Deterministic 3D integer hash returning Int in [0, 255].
+proc _hash3_byte(ix, iy, iz) {
+    alloc h := (ix * 374761393 + iy * 1442695041 + iz * 668265263) & 0x7fffffff
+    h := ((h ^ (h >> 13)) * 1274126177) & 0x7fffffff
+    return (h >> 16) & 255
+}
+
+# Smooth 2D multi-frequency highland FBM in [-1.0, 1.0] using fast trig waves.
+proc _fbm2(x, z) {
+    alloc a := sin(x * 0.085 + 0.4) * cos(z * 0.085 - 0.3)
+    alloc b := sin((x * 0.14 - z * 0.11) + 1.2)
+    alloc c := cos((x * 0.23 + z * 0.19) - 0.7)
+    return a * 0.55 + b * 0.30 + c * 0.15
+}
+
+# Compute camera pose [ex, ey, ez, yaw_deg, pitch_deg] aiming from eye -> target
+# using OMG-Craft's exact degree convention:
+#   dx = sin(yaw) * cos(pitch), dy = sin(pitch), dz = -cos(yaw) * cos(pitch).
+proc _look_at_pose(ex, ey, ez, tx, ty, tz) {
+    alloc vx := float(tx) - float(ex)
+    alloc vy := float(ty) - float(ey)
+    alloc vz := float(tz) - float(ez)
+    alloc horiz := sqrt(vx * vx + vz * vz)
+    alloc yaw_deg := math.rad_to_deg(math.atan2(vx, -vz))
+    alloc pitch_deg := math.rad_to_deg(math.atan2(vy, horiz))
+    return [float(ex), float(ey), float(ez), yaw_deg, pitch_deg]
+}
+
+# Smooth lake radial factor (< 1.0 inside lake, 1.0..1.20 shoreline).
+proc _lake_factor(fx, fz) {
+    # Main central turquoise lake oval around (31.5, 32.5)
+    alloc dx := (fx - 31.5) / 11.6
+    alloc dz := (fz - 32.5) / 11.8
+    alloc wobble := 0.09 * sin(fx * 0.23 + fz * 0.17) + 0.06 * cos(fx * 0.15 - fz * 0.29)
+    alloc d_main := sqrt(dx * dx + dz * dz) + wobble
+
+    # Northern waterfall plunge cove around (32.0, 20.5)
+    alloc cx1 := (fx - 32.0) / 4.3
+    alloc cz1 := (fz - 20.8) / 4.8
+    alloc d_cove := sqrt(cx1 * cx1 + cz1 * cz1)
+
+    # Northwest sky-waterfall plunge basin around (22.0, 20.2)
+    alloc cx2 := (fx - 22.2) / 4.2
+    alloc cz2 := (fz - 20.5) / 4.6
+    alloc d_sky_pool := sqrt(cx2 * cx2 + cz2 * cz2)
+
+    alloc d := d_main
+    if d_cove < d {
+        d := d_cove
+    }
+    if d_sky_pool < d {
+        d := d_sky_pool
+    }
+    return d
+}
+
+# Gaussian alpine mountain contribution centered at (mx, mz).
+proc _peak_bump(fx, fz, mx, mz, height, sx, sz) {
+    alloc dx := (fx - mx) / sx
+    alloc dz := (fz - mz) / sz
+    alloc r2 := dx * dx + dz * dz
+    if r2 > 6.5 {
+        return 0.0
+    }
+    # Fast smooth radial bell using 1 / (1 + r^2)^2 blended with quadratic falloff
+    alloc bell := 1.0 / ((1.0 + r2 * 0.85) * (1.0 + r2 * 0.85))
+    return height * bell
+}
+
+# --- World Class -------------------------------------------------------------
+
+class World {
+    # Initialize and procedurally generate the 64x40x64 Sakura Highlands world.
+    proc init() {
+        # Flat 1D voxel arrays indexed by (y * WORLD_Z + z) * WORLD_X + x
+        self.blocks := bytes_repeat(BLK_AIR, _WORLD_TOTAL)
+        self.light := bytes_repeat(0, _WORLD_TOTAL)
+        self.dirty := bytes_repeat(1, _NUM_CHUNKS)
+        self.lantern_list := []
+        self._emissive_map := {}
+
+        # Landmark anchor positions
+        self._lm_pagoda := [48, 14, 30]
+        self._lm_torii  := [31, 11, 38]
+        self._lm_island := [19, 28, 15]
+        self._lm_bridge := [31, 13, 34]
+
+        # Cached incremental voxel stats
+        self._stat_solid := 0
+        self._stat_lanterns := 0
+        self._stat_sakura := 0
+        self._stat_water := 0
+
+        # Precompute camera presets (in degrees)
+        self._presets := {
+            vista:  _look_at_pose(11.5, 20.5, 54.5, 34.0, 19.5, 20.5),
+            torii:  _look_at_pose(23.0, 14.0, 41.5, 48.0, 20.5, 30.0),
+            aerial: _look_at_pose(8.5,  34.5, 57.5, 34.0, 14.5, 27.0),
+            night:  _look_at_pose(31.0, 14.2, 46.5, 46.0, 19.5, 31.0),
+        }
+
+        self.generate()
+    }
+
+    # --- Raw Internal Accessors ----------------------------------------------
+
+    proc _set_raw(x, y, z, blk) {
+        if x < 0 or x >= WORLD_X or y < 0 or y >= WORLD_Y or z < 0 or z >= WORLD_Z {
+            return none
+        }
+        self.blocks[(y << 12) | (z << 6) | x] := blk
+        return none
+    }
+
+    proc _get_raw(x, y, z) {
+        if x < 0 or x >= WORLD_X or y < 0 or y >= WORLD_Y or z < 0 or z >= WORLD_Z {
+            return BLK_AIR
+        }
+        return self.blocks[(y << 12) | (z << 6) | x]
+    }
+
+    proc _fill_box(x0, y0, z0, x1, y1, z1, blk) {
+        alloc ax := _iclamp(x0, 0, WORLD_X - 1)
+        alloc bx := _iclamp(x1, 0, WORLD_X - 1)
+        alloc ay := _iclamp(y0, 0, WORLD_Y - 1)
+        alloc by := _iclamp(y1, 0, WORLD_Y - 1)
+        alloc az := _iclamp(z0, 0, WORLD_Z - 1)
+        alloc bz := _iclamp(z1, 0, WORLD_Z - 1)
+        alloc blocks := self.blocks
+        for y in ay..=by {
+            alloc y_off := y << 12
+            for z in az..=bz {
+                alloc yz_off := y_off | (z << 6)
+                for x in ax..=bx {
+                    blocks[yz_off | x] := blk
+                }
+            }
+        }
+        return none
+    }
+
+    # Find highest solid block Y at column (x, z), or -1 if column is empty.
+    proc _surface_y(x, z) {
+        if x < 0 or x >= WORLD_X or z < 0 or z >= WORLD_Z {
+            return -1
+        }
+        alloc blocks := self.blocks
+        alloc col := (z << 6) | x
+        alloc y := WORLD_Y - 1
+        loop y >= 0 {
+            alloc blk := blocks[(y << 12) | col]
+            if blk != BLK_AIR and blk != BLK_WATER {
+                return y
+            }
+            y -= 1
+        }
+        return -1
+    }
+
+    # --- Public Block & Light Queries ----------------------------------------
+
+    # Return block ID at integer coordinates (x, y, z); BLK_AIR outside bounds.
+    proc get_block(x, y, z) {
+        if x < 0 or x >= WORLD_X or y < 0 or y >= WORLD_Y or z < 0 or z >= WORLD_Z {
+            return BLK_AIR
+        }
+        return self.blocks[(y << 12) | (z << 6) | x]
+    }
+
+    # Return baked point-light level (0..15) at (x, y, z); 0 outside bounds.
+    proc get_light(x, y, z) {
+        if x < 0 or x >= WORLD_X or y < 0 or y >= WORLD_Y or z < 0 or z >= WORLD_Z {
+            return 0
+        }
+        return self.light[(y << 12) | (z << 6) | x]
+    }
+
+    # Mark chunk (cx, cz) dirty if within chunk bounds.
+    proc _mark_chunk_dirty(cx, cz) {
+        if cx >= 0 and cx < CHUNKS_X and cz >= 0 and cz < CHUNKS_Z {
+            self.dirty[cz * CHUNKS_X + cx] := 1
+        }
+        return none
+    }
+
+    # Set block at (x, y, z) to `blk`, updating dirty chunks (including borders
+    # and affected light neighborhood), emissive list, lighting, and stats.
+    proc set_block(x, y, z, blk) {
+        if x < 0 or x >= WORLD_X or y < 0 or y >= WORLD_Y or z < 0 or z >= WORLD_Z {
+            return none
+        }
+        if blk < 0 or blk >= _BLK_COUNT {
+            return none
+        }
+        alloc idx := (y << 12) | (z << 6) | x
+        alloc old := self.blocks[idx]
+        if old == blk {
+            return none
+        }
+
+        self.blocks[idx] := blk
+
+        # Update cached block counts in O(1)
+        if is_solid(old) {
+            self._stat_solid -= 1
+        }
+        if is_solid(blk) {
+            self._stat_solid += 1
+        }
+        if old == BLK_LANTERN {
+            self._stat_lanterns -= 1
+        }
+        if blk == BLK_LANTERN {
+            self._stat_lanterns += 1
+        }
+        if old == BLK_SAKURA or old == BLK_SAKURA_LIGHT {
+            self._stat_sakura -= 1
+        }
+        if blk == BLK_SAKURA or blk == BLK_SAKURA_LIGHT {
+            self._stat_sakura += 1
+        }
+        if old == BLK_WATER {
+            self._stat_water -= 1
+        }
+        if blk == BLK_WATER {
+            self._stat_water += 1
+        }
+
+        # Mark owning chunk and any adjacent border chunks dirty
+        alloc cx := x // CHUNK_SIZE
+        alloc cz := z // CHUNK_SIZE
+        alloc lx := x % CHUNK_SIZE
+        alloc lz := z % CHUNK_SIZE
+        self._mark_chunk_dirty(cx, cz)
+        if lx == 0 {
+            self._mark_chunk_dirty(cx - 1, cz)
+            if lz == 0 {
+                self._mark_chunk_dirty(cx - 1, cz - 1)
+            } elif lz == CHUNK_SIZE - 1 {
+                self._mark_chunk_dirty(cx - 1, cz + 1)
+            }
+        } elif lx == CHUNK_SIZE - 1 {
+            self._mark_chunk_dirty(cx + 1, cz)
+            if lz == 0 {
+                self._mark_chunk_dirty(cx + 1, cz - 1)
+            } elif lz == CHUNK_SIZE - 1 {
+                self._mark_chunk_dirty(cx + 1, cz + 1)
+            }
+        }
+        if lz == 0 {
+            self._mark_chunk_dirty(cx, cz - 1)
+        } elif lz == CHUNK_SIZE - 1 {
+            self._mark_chunk_dirty(cx, cz + 1)
+        }
+
+        # Update emissive registry & recompute baked lighting if affected
+        alloc old_em := is_emissive(old)
+        alloc new_em := is_emissive(blk)
+        alloc need_relight := old_em or new_em
+
+        if old_em and not new_em {
+            dict_delete(self._emissive_map, idx)
+            self._sync_lantern_list()
+        } elif new_em {
+            self._emissive_map[idx] := blk
+            if not old_em {
+                append(self.lantern_list, [x, y, z])
+            }
+        }
+
+        # Also update light occlusion if placing/removing an opaque block in lit space
+        if not need_relight and is_opaque(old) != is_opaque(blk) {
+            if self.light[idx] > 0 {
+                need_relight := true
+            }
+        }
+
+        if need_relight {
+            self.recompute_lighting()
+            alloc cmin_x := _iclamp((x - _LIGHT_RADIUS) // CHUNK_SIZE, 0, CHUNKS_X - 1)
+            alloc cmax_x := _iclamp((x + _LIGHT_RADIUS) // CHUNK_SIZE, 0, CHUNKS_X - 1)
+            alloc cmin_z := _iclamp((z - _LIGHT_RADIUS) // CHUNK_SIZE, 0, CHUNKS_Z - 1)
+            alloc cmax_z := _iclamp((z + _LIGHT_RADIUS) // CHUNK_SIZE, 0, CHUNKS_Z - 1)
+            for dcz in cmin_z..=cmax_z {
+                for dcx in cmin_x..=cmax_x {
+                    self.dirty[dcz * CHUNKS_X + dcx] := 1
+                }
+            }
+        }
+        return none
+    }
+
+    proc _sync_lantern_list() {
+        alloc out := []
+        for k, _ in self._emissive_map {
+            alloc idx := int(k)
+            alloc ex := idx & 63
+            alloc ez := (idx >> 6) & 63
+            alloc ey := idx >> 12
+            append(out, [ex, ey, ez])
+        }
+        self.lantern_list := out
+        return none
+    }
+
+    # --- Dirty Chunk Management ----------------------------------------------
+
+    # Return list of [cx, cz] pairs for all chunks requiring remeshing.
+    proc dirty_chunks() {
+        alloc out := []
+        for cz in 0..CHUNKS_Z {
+            alloc row := cz * CHUNKS_X
+            for cx in 0..CHUNKS_X {
+                if self.dirty[row + cx] != 0 {
+                    append(out, [cx, cz])
+                }
+            }
+        }
+        return out
+    }
+
+    # Clear the dirty flag for chunk (cx, cz).
+    proc clear_dirty(cx, cz) {
+        if cx >= 0 and cx < CHUNKS_X and cz >= 0 and cz < CHUNKS_Z {
+            self.dirty[cz * CHUNKS_X + cx] := 0
+        }
+        return none
+    }
+
+    # Mark all chunks dirty so the renderer rebuilds every chunk mesh.
+    proc mark_all_dirty() {
+        for i in 0.._NUM_CHUNKS {
+            self.dirty[i] := 1
+        }
+        return none
+    }
+
+    # --- Baked 3D Point-Light Propagation ------------------------------------
+
+    # Recompute smooth 3D point-light levels (0..15) around every BLK_LANTERN
+    # (strength 15, radius 9) and BLK_CRYSTAL (strength 12, radius 7) using
+    # descending bucketed multi-source BFS with opaque-wall occlusion and
+    # direct surface illumination.
+    proc recompute_lighting() {
+        alloc light := bytes_repeat(0, _WORLD_TOTAL)
+        alloc blocks := self.blocks
+        alloc buckets := [
+            [], [], [], [], [], [], [], [],
+            [], [], [], [], [], [], [], [],
+        ]
+
+        # Seed all emissive sources into their initial brightness buckets
+        for k, blk in self._emissive_map {
+            alloc idx := int(k)
+            alloc lvl := 15
+            if blk == BLK_CRYSTAL {
+                lvl := 12
+            }
+            if lvl > light[idx] {
+                light[idx] := lvl
+                append(buckets[lvl], idx)
+            }
+        }
+
+        # Expand buckets strictly from highest brightness (15) down to 2
+        alloc lvl := 15
+        loop lvl >= 2 {
+            alloc next_lvl := _LIGHT_DECAY[lvl]
+            if next_lvl > 0 {
+                alloc q := buckets[lvl]
+                alloc nq := buckets[next_lvl]
+                for idx in q {
+                    if light[idx] > lvl {
+                        continue
+                    }
+                    alloc x := idx & 63
+                    alloc z := (idx >> 6) & 63
+                    alloc y := idx >> 12
+
+                    # +X neighbor
+                    if x < WORLD_X - 1 {
+                        alloc n_idx := idx + 1
+                        if next_lvl > light[n_idx] {
+                            light[n_idx] := next_lvl
+                            alloc nb := blocks[n_idx]
+                            if nb == BLK_AIR or nb == BLK_WATER or nb == BLK_CRYSTAL {
+                                append(nq, n_idx)
+                            }
+                        }
+                    }
+                    # -X neighbor
+                    if x > 0 {
+                        alloc n_idx := idx - 1
+                        if next_lvl > light[n_idx] {
+                            light[n_idx] := next_lvl
+                            alloc nb := blocks[n_idx]
+                            if nb == BLK_AIR or nb == BLK_WATER or nb == BLK_CRYSTAL {
+                                append(nq, n_idx)
+                            }
+                        }
+                    }
+                    # +Z neighbor
+                    if z < WORLD_Z - 1 {
+                        alloc n_idx := idx + 64
+                        if next_lvl > light[n_idx] {
+                            light[n_idx] := next_lvl
+                            alloc nb := blocks[n_idx]
+                            if nb == BLK_AIR or nb == BLK_WATER or nb == BLK_CRYSTAL {
+                                append(nq, n_idx)
+                            }
+                        }
+                    }
+                    # -Z neighbor
+                    if z > 0 {
+                        alloc n_idx := idx - 64
+                        if next_lvl > light[n_idx] {
+                            light[n_idx] := next_lvl
+                            alloc nb := blocks[n_idx]
+                            if nb == BLK_AIR or nb == BLK_WATER or nb == BLK_CRYSTAL {
+                                append(nq, n_idx)
+                            }
+                        }
+                    }
+                    # +Y neighbor
+                    if y < WORLD_Y - 1 {
+                        alloc n_idx := idx + 4096
+                        if next_lvl > light[n_idx] {
+                            light[n_idx] := next_lvl
+                            alloc nb := blocks[n_idx]
+                            if nb == BLK_AIR or nb == BLK_WATER or nb == BLK_CRYSTAL {
+                                append(nq, n_idx)
+                            }
+                        }
+                    }
+                    # -Y neighbor
+                    if y > 0 {
+                        alloc n_idx := idx - 4096
+                        if next_lvl > light[n_idx] {
+                            light[n_idx] := next_lvl
+                            alloc nb := blocks[n_idx]
+                            if nb == BLK_AIR or nb == BLK_WATER or nb == BLK_CRYSTAL {
+                                append(nq, n_idx)
+                            }
+                        }
+                    }
+                }
+            }
+            lvl -= 1
+        }
+
+        self.light := light
+        return none
+    }
+
+    # --- Exact 3D Amanatides-Woo DDA Voxel Raycast ---------------------------
+
+    # Cast a ray from (ox, oy, oz) along direction (dx, dy, dz) up to `max_dist`.
+    # Returns {hit: true, x, y, z, nx, ny, nz, block, dist} for the first solid
+    # voxel hit (skipping BLK_AIR and BLK_WATER), or `none` if nothing is hit.
+    proc raycast(ox, oy, oz, dx, dy, dz, max_dist) {
+        alloc fdx := float(dx)
+        alloc fdy := float(dy)
+        alloc fdz := float(dz)
+        alloc fmax := float(max_dist)
+        alloc dlen := sqrt(fdx * fdx + fdy * fdy + fdz * fdz)
+        if dlen <= 1e-12 or fmax <= 0.0 {
+            return none
+        }
+        alloc rdx := fdx / dlen
+        alloc rdy := fdy / dlen
+        alloc rdz := fdz / dlen
+        alloc fox := float(ox)
+        alloc foy := float(oy)
+        alloc foz := float(oz)
+
+        # Intersect ray with world AABB [0, WORLD_X] x [0, WORLD_Y] x [0, WORLD_Z]
+        alloc t_enter := 0.0
+        alloc t_exit := fmax
+        alloc enter_nx := 0
+        alloc enter_ny := 0
+        alloc enter_nz := 0
+
+        if abs(rdx) <= 1e-12 {
+            if fox < 0.0 or fox >= float(WORLD_X) {
+                return none
+            }
+        } else {
+            alloc inv_x := 1.0 / rdx
+            alloc tx1 := (0.0 - fox) * inv_x
+            alloc tx2 := (float(WORLD_X) - fox) * inv_x
+            alloc tmin_x := tx1
+            alloc tmax_x := tx2
+            alloc enx := -1
+            if tx1 > tx2 {
+                tmin_x := tx2
+                tmax_x := tx1
+                enx := 1
+            }
+            if tmin_x > t_enter {
+                t_enter := tmin_x
+                enter_nx := enx
+                enter_ny := 0
+                enter_nz := 0
+            }
+            if tmax_x < t_exit {
+                t_exit := tmax_x
+            }
+        }
+
+        if abs(rdy) <= 1e-12 {
+            if foy < 0.0 or foy >= float(WORLD_Y) {
+                return none
+            }
+        } else {
+            alloc inv_y := 1.0 / rdy
+            alloc ty1 := (0.0 - foy) * inv_y
+            alloc ty2 := (float(WORLD_Y) - foy) * inv_y
+            alloc tmin_y := ty1
+            alloc tmax_y := ty2
+            alloc eny := -1
+            if ty1 > ty2 {
+                tmin_y := ty2
+                tmax_y := ty1
+                eny := 1
+            }
+            if tmin_y > t_enter {
+                t_enter := tmin_y
+                enter_nx := 0
+                enter_ny := eny
+                enter_nz := 0
+            }
+            if tmax_y < t_exit {
+                t_exit := tmax_y
+            }
+        }
+
+        if abs(rdz) <= 1e-12 {
+            if foz < 0.0 or foz >= float(WORLD_Z) {
+                return none
+            }
+        } else {
+            alloc inv_z := 1.0 / rdz
+            alloc tz1 := (0.0 - foz) * inv_z
+            alloc tz2 := (float(WORLD_Z) - foz) * inv_z
+            alloc tmin_z := tz1
+            alloc tmax_z := tz2
+            alloc enz := -1
+            if tz1 > tz2 {
+                tmin_z := tz2
+                tmax_z := tz1
+                enz := 1
+            }
+            if tmin_z > t_enter {
+                t_enter := tmin_z
+                enter_nx := 0
+                enter_ny := 0
+                enter_nz := enz
+            }
+            if tmax_z < t_exit {
+                t_exit := tmax_z
+            }
+        }
+
+        if t_exit < 0.0 or t_enter > t_exit or t_enter > fmax {
+            return none
+        }
+
+        alloc t_start := t_enter
+        if t_start > 0.0 {
+            t_start += 1e-5
+        }
+
+        alloc px := fox + rdx * t_start
+        alloc py := foy + rdy * t_start
+        alloc pz := foz + rdz * t_start
+        alloc bx := _iclamp(floor(px), 0, WORLD_X - 1)
+        alloc by := _iclamp(floor(py), 0, WORLD_Y - 1)
+        alloc bz := _iclamp(floor(pz), 0, WORLD_Z - 1)
+
+        alloc blocks := self.blocks
+        alloc first_blk := blocks[(by << 12) | (bz << 6) | bx]
+        if first_blk != BLK_AIR and first_blk != BLK_WATER {
+            return {
+                hit: true,
+                x: bx,
+                y: by,
+                z: bz,
+                nx: enter_nx,
+                ny: enter_ny,
+                nz: enter_nz,
+                block: first_blk,
+                dist: t_enter,
+            }
+        }
+
+        alloc BIG := 1e30
+        alloc step_x := 0
+        alloc t_delta_x := BIG
+        alloc t_max_x := BIG
+        if rdx > 1e-12 {
+            step_x := 1
+            t_delta_x := 1.0 / rdx
+            t_max_x := t_start + (float(bx + 1) - px) * t_delta_x
+        } elif rdx < -1e-12 {
+            step_x := -1
+            t_delta_x := -1.0 / rdx
+            t_max_x := t_start + (px - float(bx)) * t_delta_x
+        }
+
+        alloc step_y := 0
+        alloc t_delta_y := BIG
+        alloc t_max_y := BIG
+        if rdy > 1e-12 {
+            step_y := 1
+            t_delta_y := 1.0 / rdy
+            t_max_y := t_start + (float(by + 1) - py) * t_delta_y
+        } elif rdy < -1e-12 {
+            step_y := -1
+            t_delta_y := -1.0 / rdy
+            t_max_y := t_start + (py - float(by)) * t_delta_y
+        }
+
+        alloc step_z := 0
+        alloc t_delta_z := BIG
+        alloc t_max_z := BIG
+        if rdz > 1e-12 {
+            step_z := 1
+            t_delta_z := 1.0 / rdz
+            t_max_z := t_start + (float(bz + 1) - pz) * t_delta_z
+        } elif rdz < -1e-12 {
+            step_z := -1
+            t_delta_z := -1.0 / rdz
+            t_max_z := t_start + (pz - float(bz)) * t_delta_z
+        }
+
+        alloc t := t_start
+        alloc nx := 0
+        alloc ny := 0
+        alloc nz := 0
+
+        loop true {
+            if t_max_x < t_max_y {
+                if t_max_x < t_max_z {
+                    t := t_max_x
+                    if t > fmax {
+                        return none
+                    }
+                    bx += step_x
+                    t_max_x += t_delta_x
+                    nx := -step_x
+                    ny := 0
+                    nz := 0
+                } else {
+                    t := t_max_z
+                    if t > fmax {
+                        return none
+                    }
+                    bz += step_z
+                    t_max_z += t_delta_z
+                    nx := 0
+                    ny := 0
+                    nz := -step_z
+                }
+            } else {
+                if t_max_y < t_max_z {
+                    t := t_max_y
+                    if t > fmax {
+                        return none
+                    }
+                    by += step_y
+                    t_max_y += t_delta_y
+                    nx := 0
+                    ny := -step_y
+                    nz := 0
+                } else {
+                    t := t_max_z
+                    if t > fmax {
+                        return none
+                    }
+                    bz += step_z
+                    t_max_z += t_delta_z
+                    nx := 0
+                    ny := 0
+                    nz := -step_z
+                }
+            }
+
+            if bx < 0 or bx >= WORLD_X or by < 0 or by >= WORLD_Y or bz < 0 or bz >= WORLD_Z {
+                return none
+            }
+            alloc blk := blocks[(by << 12) | (bz << 6) | bx]
+            if blk != BLK_AIR and blk != BLK_WATER {
+                return {
+                    hit: true,
+                    x: bx,
+                    y: by,
+                    z: bz,
+                    nx: nx,
+                    ny: ny,
+                    nz: nz,
+                    block: blk,
+                    dist: t,
+                }
+            }
+        }
+    }
+
+    # --- Camera Presets, Landmarks & Stats -----------------------------------
+
+    # Return default player/camera spawn [x, y, z, yaw_deg, pitch_deg].
+    proc spawn_point() {
+        return self.preset_camera("vista")
+    }
+
+    # Return cinematic camera preset [x, y, z, yaw_deg, pitch_deg] for:
+    #   "vista"  — panoramic SW overlook across lake, Torii, bridge, pagoda & peaks
+    #   "torii"  — low-angle approach framed through the Vermilion Torii Gate to Pagoda
+    #   "aerial" — sweeping bird's-eye overview of the entire Sakura Highlands valley
+    #   "night"  — dramatic lakeside view of lantern-lit Pagoda, bridge & Torii glow
+    proc preset_camera(name) {
+        if has_key(self._presets, name) {
+            alloc p := self._presets[name]
+            return [p[0], p[1], p[2], p[3], p[4]]
+        }
+        alloc v := self._presets["vista"]
+        return [v[0], v[1], v[2], v[3], v[4]]
+    }
+
+    # Return key landmark anchor coordinates.
+    proc landmarks() {
+        return {
+            pagoda: [self._lm_pagoda[0], self._lm_pagoda[1], self._lm_pagoda[2]],
+            torii:  [self._lm_torii[0],  self._lm_torii[1],  self._lm_torii[2]],
+            island: [self._lm_island[0], self._lm_island[1], self._lm_island[2]],
+            bridge: [self._lm_bridge[0], self._lm_bridge[1], self._lm_bridge[2]],
+        }
+    }
+
+    # Return voxel composition statistics.
+    proc stats() {
+        return {
+            solid_blocks:  self._stat_solid,
+            lanterns:      self._stat_lanterns,
+            sakura_blocks: self._stat_sakura,
+            water_blocks:  self._stat_water,
+            total_voxels:  _WORLD_TOTAL,
+        }
+    }
+
+    # --- Procedural + Hand-Crafted World Generation --------------------------
+
+    # Generate the complete 64 x 40 x 64 Sakura Highlands world, place all
+    # Japanese landmarks, waterfalls, groves, and bake 3D point lighting.
+    proc generate() {
+        self.blocks := bytes_repeat(BLK_AIR, _WORLD_TOTAL)
+        self.light := bytes_repeat(0, _WORLD_TOTAL)
+
+        self._gen_terrain()
+        self._build_pagoda_sanctuary()
+        self._build_arched_bridge()
+        self._build_torii_gate()
+        self._build_mountain_waterfall()
+        self._build_sky_island()
+        self._build_garden_paths_and_lanterns()
+        self._plant_groves()
+        self._clear_camera_pockets()
+
+        # Scan once to populate exact emissive registry & cached stats
+        self._rebuild_index_and_stats()
+        self.recompute_lighting()
+        self.mark_all_dirty()
+        return none
+    }
+
+    # 1. Sculpt rolling valley hills, central turquoise lake, snow-capped
+    #    northern alpine peaks, and the east lakeside sanctuary bluff.
+    proc _gen_terrain() {
+        alloc hmap := list_repeat(12, WORLD_X * WORLD_Z)
+        alloc lake_d := list_repeat(2.0, WORLD_X * WORLD_Z)
+
+        for z in 0..WORLD_Z {
+            alloc fz := float(z)
+            alloc row := z * WORLD_X
+            for x in 0..WORLD_X {
+                alloc fx := float(x)
+
+                # Base undulating emerald highlands
+                alloc n := _fbm2(fx, fz)
+                alloc hf := 13.0 + n * 2.6
+
+                # Majestic northern alpine peaks & ridges (z = 0..20)
+                hf += _peak_bump(fx, fz, 10.0, 6.0,  16.5, 11.0, 9.5)
+                hf += _peak_bump(fx, fz, 31.0, 5.0,  20.5, 12.0, 10.0)
+                hf += _peak_bump(fx, fz, 53.0, 7.0,  16.0, 11.5, 10.0)
+                hf += _peak_bump(fx, fz, 21.0, 3.0,  10.0, 9.0,  7.0)
+                hf += _peak_bump(fx, fz, 43.0, 4.0,  11.0, 9.0,  7.5)
+
+                # Subtle framing foothills on far West and far SE edges
+                hf += _peak_bump(fx, fz, 4.0,  28.0, 6.5,  7.5,  11.0)
+                hf += _peak_bump(fx, fz, 59.0, 52.0, 6.5,  8.5,  9.5)
+                hf += _peak_bump(fx, fz, 60.0, 18.0, 7.0,  7.0,  8.5)
+
+                # Gentle SW Vista Bluff overlook around (11.5, 54.5) at y ~ 14..15
+                alloc vdx := (fx - 11.5) / 8.0
+                alloc vdz := (fz - 54.5) / 8.0
+                alloc vr2 := vdx * vdx + vdz * vdz
+                if vr2 < 1.8 {
+                    alloc vt := 1.0 - _smoothstep(0.15, 1.8, vr2)
+                    hf := hf * (1.0 - vt) + 14.2 * vt
+                }
+
+                # Carve central turquoise lake & waterfall coves
+                alloc ld := _lake_factor(fx, fz)
+                lake_d[row + x] := ld
+                if ld < 1.25 {
+                    alloc carve := 1.0 - _smoothstep(0.35, 1.25, ld)
+                    alloc bed := 5.8 + 0.9 * sin(fx * 0.25 + fz * 0.21)
+                    hf := hf * (1.0 - carve) + bed * carve
+                }
+
+                # East-center Pagoda Sanctuary Bluff (x = 42..55, z = 23..37) at y = 14
+                alloc pdx := 0.0
+                if fx < 43.0 {
+                    pdx := 43.0 - fx
+                } elif fx > 54.0 {
+                    pdx := fx - 54.0
+                }
+                alloc pdz := 0.0
+                if fz < 24.0 {
+                    pdz := 24.0 - fz
+                } elif fz > 36.0 {
+                    pdz := fz - 36.0
+                }
+                alloc pdist := sqrt(pdx * pdx + pdz * pdz)
+                if pdist < 4.2 {
+                    alloc pt := 1.0 - _smoothstep(0.6, 4.2, pdist)
+                    hf := hf * (1.0 - pt) + 14.0 * pt
+                }
+
+                # South shoreline gentle approach for the "torii" & "night" vistas
+                if x >= 21 and x <= 39 and z >= 40 and z <= 47 {
+                    if hf > 11.4 {
+                        hf := 11.4
+                    }
+                }
+
+                hmap[row + x] := _iclamp(round(hf), 3, 34)
+            }
+        }
+
+        # Populate voxel columns using height + local slope stratification
+        alloc blocks := self.blocks
+        for z in 0..WORLD_Z {
+            alloc row := z * WORLD_X
+            for x in 0..WORLD_X {
+                alloc h := hmap[row + x]
+                alloc ld := lake_d[row + x]
+
+                # Approximate local slope for exposed alpine stone cliffs
+                alloc h_l := h
+                alloc h_r := h
+                alloc h_u := h
+                alloc h_d := h
+                if x > 0 {
+                    h_l := hmap[row + x - 1]
+                }
+                if x < WORLD_X - 1 {
+                    h_r := hmap[row + x + 1]
+                }
+                if z > 0 {
+                    h_u := hmap[row - WORLD_X + x]
+                }
+                if z < WORLD_Z - 1 {
+                    h_d := hmap[row + WORLD_X + x]
+                }
+                alloc max_diff := abs(h - h_l)
+                if abs(h - h_r) > max_diff {
+                    max_diff := abs(h - h_r)
+                }
+                if abs(h - h_u) > max_diff {
+                    max_diff := abs(h - h_u)
+                }
+                if abs(h - h_d) > max_diff {
+                    max_diff := abs(h - h_d)
+                }
+
+                # Organic snowline around y = 21..23 on northern alpine peaks
+                alloc snow_line := 21 + round(sin(float(x) * 0.28 + float(z) * 0.22) * 1.2)
+                alloc top_blk := BLK_GRASS
+                alloc sub_blk := BLK_DIRT
+
+                if h >= snow_line {
+                    top_blk := BLK_SNOW
+                    sub_blk := BLK_STONE
+                } elif h >= 19 or (max_diff >= 3 and h >= 15) {
+                    top_blk := BLK_STONE
+                    sub_blk := BLK_STONE
+                } elif h <= WATER_LEVEL + 1 and ld < 1.32 {
+                    top_blk := BLK_SAND
+                    sub_blk := BLK_SAND
+                }
+
+                alloc col := (z << 6) | x
+                alloc stone_top := h - 3
+                if stone_top >= 0 {
+                    for y in 0..=stone_top {
+                        blocks[(y << 12) | col] := BLK_STONE
+                    }
+                }
+                alloc sub_lo := h - 2
+                if sub_lo < 0 {
+                    sub_lo := 0
+                }
+                for y in sub_lo..h {
+                    blocks[(y << 12) | col] := sub_blk
+                }
+                blocks[(h << 12) | col] := top_blk
+
+                # Fill turquoise lake water up to WATER_LEVEL
+                if h < WATER_LEVEL {
+                    for y in (h + 1)..=WATER_LEVEL {
+                        blocks[(y << 12) | col] := BLK_WATER
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    # 2. Construct the Stone Sanctuary Terrace, Lakeside Steps, and the iconic
+    #    3-Tier Japanese Pagoda centered at (48, 14, 30) rising to y = 36.
+    proc _build_pagoda_sanctuary() {
+        alloc px := self._lm_pagoda[0]   # 48
+        alloc py := self._lm_pagoda[1]   # 14
+        alloc pz := self._lm_pagoda[2]   # 30
+
+        # Stone-retained sanctuary courtyard (x = 42..54, z = 24..36) at y = 14
+        self._fill_box(42, 9, 24, 54, py - 1, 36, BLK_STONE)
+        self._fill_box(42, py, 24, 54, py, 36, BLK_STONE)
+        # Clear sky above courtyard
+        self._fill_box(42, py + 1, 24, 54, 37, 36, BLK_AIR)
+
+        # Warm courtyard paving pattern (stone rim + honey timber & stone inlay)
+        for z in 25..=35 {
+            for x in 43..=53 {
+                if (x + z) % 2 == 0 {
+                    self._set_raw(x, py, z, BLK_STONE)
+                } else {
+                    self._set_raw(x, py, z, BLK_PLANK)
+                }
+            }
+        }
+
+        # Raised 9x9 Pagoda Stone Plinth at y = 15 (x = 44..52, z = 26..34)
+        self._fill_box(px - 4, py + 1, pz - 4, px + 4, py + 1, pz + 4, BLK_STONE)
+        # West & South entrance steps onto the plinth
+        for dz in -1..=1 {
+            self._set_raw(px - 5, py + 1, pz + dz, BLK_STONE)
+            self._set_raw(px + dz, py + 1, pz + 5, BLK_STONE)
+        }
+
+        # Grand Lakeside Stone Staircase descending from Terrace to Bridge (x = 41..43, z = 33..35)
+        for z in 33..=35 {
+            self._fill_box(41, 9, z, 41, 11, z, BLK_STONE)
+            self._fill_box(42, 9, z, 42, 12, z, BLK_STONE)
+            self._fill_box(43, 9, z, 43, 13, z, BLK_STONE)
+            self._fill_box(41, 12, z, 41, 17, z, BLK_AIR)
+            self._fill_box(42, 13, z, 42, 17, z, BLK_AIR)
+            self._fill_box(43, 14, z, 43, 17, z, BLK_AIR)
+        }
+        # Flanking stair balustrades with lanterns at (42, 13..15, 32) and (42, 13..15, 36)
+        for sz in [32, 36] {
+            self._fill_box(42, 10, sz, 42, 13, sz, BLK_STONE)
+            self._set_raw(42, 14, sz, BLK_LANTERN)
+            self._set_raw(42, 15, sz, BLK_SLATE)
+        }
+
+        # Helper to build one sweeping Japanese pagoda roof with upturned corners
+        proc build_eave(cy, half_w) {
+            # Lower overhanging eave ring
+            self._fill_box(px - half_w, cy, pz - half_w, px + half_w, cy, pz + half_w, BLK_SLATE)
+            # Carve slight interior recess under roof center for crisp silhouette
+            if half_w >= 3 {
+                self._fill_box(px - half_w + 2, cy, pz - half_w + 2, px + half_w - 2, cy, pz + half_w - 2, BLK_PLANK)
+            }
+            # Upper stepped roof slope
+            alloc inner := half_w - 1
+            if inner >= 1 {
+                self._fill_box(px - inner, cy + 1, pz - inner, px + inner, cy + 1, pz + inner, BLK_SLATE)
+            }
+            # Iconic upturned wingtip corners (sōri curve)
+            for sx in [-half_w, half_w] {
+                for sz in [-half_w, half_w] {
+                    self._set_raw(px + sx, cy, pz + sz, BLK_VERMILION)
+                    self._set_raw(px + sx, cy + 1, pz + sz, BLK_SLATE)
+                }
+            }
+        }
+
+        # --- TIER 1: Ground Sanctuary Hall (y = 16..19, 7x7 walls) ---
+        alloc y1 := py + 2   # 16
+        for y in y1..=(y1 + 3) {
+            for dx in -3..=3 {
+                for dz in -3..=3 {
+                    alloc on_x := dx == -3 or dx == 3
+                    alloc on_z := dz == -3 or dz == 3
+                    if on_x or on_z {
+                        if on_x and on_z {
+                            self._set_raw(px + dx, y, pz + dz, BLK_VERMILION)
+                        } elif (dx == 0 or dz == 0) and y <= y1 + 2 {
+                            # Open sanctuary doorways on all four cardinal faces
+                            self._set_raw(px + dx, y, pz + dz, BLK_AIR)
+                        } elif dx == -1 or dx == 1 or dz == -1 or dz == 1 {
+                            if y == y1 + 3 {
+                                self._set_raw(px + dx, y, pz + dz, BLK_VERMILION)
+                            } else {
+                                self._set_raw(px + dx, y, pz + dz, BLK_PLANK)
+                            }
+                        } else {
+                            self._set_raw(px + dx, y, pz + dz, BLK_VERMILION)
+                        }
+                    }
+                }
+            }
+        }
+        # Glowing warm interior altar lantern inside Tier 1
+        self._set_raw(px, y1, pz, BLK_STONE)
+        self._set_raw(px, y1 + 1, pz, BLK_LANTERN)
+        # Tier 1 sweeping 11x11 eaves (y = 20..21)
+        build_eave(y1 + 4, 5)
+        # 4 Hanging Amber Eave Lanterns under Tier 1 corners
+        for sx in [-4, 4] {
+            for sz in [-4, 4] {
+                self._set_raw(px + sx, y1 + 3, pz + sz, BLK_LANTERN)
+            }
+        }
+
+        # --- TIER 2: Middle Shrine Hall (y = 22..24, 5x5 walls) ---
+        alloc y2 := y1 + 6   # 22
+        for y in y2..=(y2 + 2) {
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    alloc on_x := dx == -2 or dx == 2
+                    alloc on_z := dz == -2 or dz == 2
+                    if on_x or on_z {
+                        if on_x and on_z {
+                            self._set_raw(px + dx, y, pz + dz, BLK_VERMILION)
+                        } elif (dx == 0 or dz == 0) and y == y2 + 1 {
+                            # Open glowing shrine windows
+                            self._set_raw(px + dx, y, pz + dz, BLK_AIR)
+                        } else {
+                            self._set_raw(px + dx, y, pz + dz, BLK_PLANK)
+                        }
+                    }
+                }
+            }
+        }
+        # Warm glowing core inside Tier 2
+        self._set_raw(px, y2 + 1, pz, BLK_LANTERN)
+        # Tier 2 sweeping 9x9 eaves (y = 25..26)
+        build_eave(y2 + 3, 4)
+        # 4 Hanging Amber Eave Lanterns under Tier 2 corners
+        for sx in [-3, 3] {
+            for sz in [-3, 3] {
+                self._set_raw(px + sx, y2 + 2, pz + sz, BLK_LANTERN)
+            }
+        }
+
+        # --- TIER 3: Upper Sky Pavilion (y = 27..29, 3x3 walls) ---
+        alloc y3 := y2 + 5   # 27
+        for y in y3..=(y3 + 2) {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    if (dx == -1 or dx == 1) and (dz == -1 or dz == 1) {
+                        self._set_raw(px + dx, y, pz + dz, BLK_VERMILION)
+                    } elif (dx == 0 and dz == 0) {
+                        if y == y3 + 1 {
+                            self._set_raw(px, y, pz, BLK_LANTERN)
+                        }
+                    } elif y == y3 {
+                        self._set_raw(px + dx, y, pz + dz, BLK_PLANK)
+                    }
+                }
+            }
+        }
+        # Tier 3 sweeping 7x7 eaves (y = 30..32)
+        build_eave(y3 + 3, 3)
+        self._fill_box(px - 1, y3 + 5, pz - 1, px + 1, y3 + 5, pz + 1, BLK_SLATE)
+
+        # --- Golden Finial Spire (Sōrin, y = 33..36) ---
+        self._set_raw(px, y3 + 6, pz, BLK_VERMILION)
+        self._set_raw(px, y3 + 7, pz, BLK_LANTERN)
+        self._set_raw(px, y3 + 8, pz, BLK_VERMILION)
+        self._set_raw(px, y3 + 9, pz, BLK_LANTERN)
+
+        # Courtyard Stone Lanterns (Tōrō) flanking the terrace edges
+        alloc toro_coords := [
+            [43, 27],
+            [43, 31],
+            [45, 36],
+            [51, 36],
+            [45, 24],
+            [51, 24],
+        ]
+        for tc in toro_coords {
+            alloc lx := tc[0]
+            alloc lz := tc[1]
+            self._set_raw(lx, py + 1, lz, BLK_STONE)
+            self._set_raw(lx, py + 2, lz, BLK_LANTERN)
+            self._set_raw(lx, py + 3, lz, BLK_SLATE)
+        }
+        return none
+    }
+
+    # 3. Build the Arched Honey-Timber Drum Footbridge spanning the lake
+    #    from West Shore (x = 20) to Pagoda Steps (x = 41) along z = 32..36.
+    proc _build_arched_bridge() {
+        alloc x_start := 20
+        alloc x_end := 41
+        alloc span := float(x_end - x_start)
+
+        for x in x_start..=x_end {
+            alloc t := float(x - x_start) / span
+            alloc arch_y := WATER_LEVEL + 1 + round(2.2 * sin(math.PI * t))
+
+            # Clear air cleanly above the bridge deck
+            self._fill_box(x, arch_y + 1, 32, x, arch_y + 5, 36, BLK_AIR)
+
+            # Walkable 3-wide honey-timber plank deck (z = 33..35)
+            for z in 33..=35 {
+                self._set_raw(x, arch_y, z, BLK_PLANK)
+            }
+            # Warm cedar side beams along z = 32 and z = 36
+            self._set_raw(x, arch_y, 32, BLK_WOOD)
+            self._set_raw(x, arch_y, 36, BLK_WOOD)
+
+            # Support timber pilings down to the lakebed at key spans
+            if x == 21 or x == 26 or x == 31 or x == 36 or x == 40 {
+                for rz in [32, 36] {
+                    alloc py := arch_y - 1
+                    loop py >= 4 {
+                        alloc cur := self._get_raw(x, py, rz)
+                        if cur != BLK_AIR and cur != BLK_WATER {
+                            break
+                        }
+                        self._set_raw(x, py, rz, BLK_WOOD)
+                        py -= 1
+                    }
+                }
+            }
+
+            # Vermilion railing posts & glowing amber bridge lanterns
+            if x == 22 or x == 26 or x == 31 or x == 36 or x == 40 {
+                for rz in [32, 36] {
+                    self._set_raw(x, arch_y + 1, rz, BLK_VERMILION)
+                    if x == 22 or x == 31 or x == 40 {
+                        self._set_raw(x, arch_y + 2, rz, BLK_LANTERN)
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    # 4. Build the iconic lakeside Vermilion Torii Gate standing in the shallow
+    #    turquoise water at x = 27..35, z = 38 with flanking stone lanterns.
+    proc _build_torii_gate() {
+        alloc tx := self._lm_torii[0]   # 31
+        alloc tz := self._lm_torii[2]   # 38
+        alloc x_left := tx - 4          # 27
+        alloc x_right := tx + 4         # 35
+
+        # Clear portal & surroundings cleanly above water
+        self._fill_box(x_left - 3, WATER_LEVEL + 1, tz - 1, x_right + 3, 24, tz + 1, BLK_AIR)
+
+        # Submerged stone footings anchored to lakebed + tall vermilion pillars
+        for px in [x_left, x_right] {
+            alloc fy := WATER_LEVEL
+            loop fy >= 4 {
+                alloc cur := self._get_raw(px, fy, tz)
+                if cur != BLK_AIR and cur != BLK_WATER and cur != BLK_SAND {
+                    break
+                }
+                self._set_raw(px, fy, tz, BLK_STONE)
+                fy -= 1
+            }
+            self._fill_box(px, WATER_LEVEL + 1, tz, px, 19, tz, BLK_VERMILION)
+        }
+
+        # Lower vermilion tie-beam (nuki) at y = 18
+        self._fill_box(x_left - 1, 18, tz, x_right + 1, 18, tz, BLK_VERMILION)
+
+        # Central glowing golden shrine plaque (gakuzuka) at (31, 19, 38)
+        self._set_raw(tx, 19, tz, BLK_LANTERN)
+
+        # Upper vermilion kasagi lintel at y = 20
+        self._fill_box(x_left - 2, 20, tz, x_right + 2, 20, tz, BLK_VERMILION)
+
+        # Curved dark indigo-slate roof cap at y = 21 with upturned wingtips at y = 22
+        self._fill_box(x_left - 2, 21, tz, x_right + 2, 21, tz, BLK_SLATE)
+        self._set_raw(x_left - 3, 22, tz, BLK_SLATE)
+        self._set_raw(x_right + 3, 22, tz, BLK_SLATE)
+
+        # Two flanking lakeside stone-and-amber lanterns (Tōrō)
+        for lx in [x_left - 2, x_right + 2] {
+            alloc lz := tz + 1
+            alloc sy := WATER_LEVEL + 1
+            loop sy >= 5 {
+                alloc cur := self._get_raw(lx, sy, lz)
+                if cur != BLK_AIR and cur != BLK_WATER and cur != BLK_SAND {
+                    break
+                }
+                self._set_raw(lx, sy, lz, BLK_STONE)
+                sy -= 1
+            }
+            self._set_raw(lx, WATER_LEVEL + 1, lz, BLK_STONE)
+            self._set_raw(lx, WATER_LEVEL + 2, lz, BLK_LANTERN)
+            self._set_raw(lx, WATER_LEVEL + 3, lz, BLK_SLATE)
+        }
+        return none
+    }
+
+    # 5. Sculpt the High Mountain Pool & Cascading Turquoise Waterfall pouring
+    #    from Mt. Sakura (y = 21) down the stone cliff into the northern lake cove.
+    proc _build_mountain_waterfall() {
+        # High alpine source basin at x = 30..34, z = 12..15, surface y = 21
+        self._fill_box(29, 18, 11, 35, 20, 15, BLK_STONE)
+        self._fill_box(30, 21, 12, 34, 21, 15, BLK_WATER)
+        self._fill_box(30, 22, 12, 34, 26, 16, BLK_AIR)
+
+        # Rim the alpine pool with natural snow-dusted stone
+        for x in 29..=35 {
+            self._set_raw(x, 21, 11, BLK_STONE)
+            self._set_raw(x, 22, 11, BLK_SNOW)
+        }
+        for z in 12..=15 {
+            self._set_raw(29, 21, z, BLK_STONE)
+            self._set_raw(35, 21, z, BLK_STONE)
+        }
+
+        # Stepped cascading waterfall chute (3 blocks wide: x = 31..33)
+        # Upper drop: z = 16, y = 21..17 (backed by wet cliff at z = 15)
+        self._fill_box(30, 16, 15, 34, 20, 15, BLK_STONE)
+        self._fill_box(31, 17, 16, 33, 21, 16, BLK_WATER)
+        self._fill_box(31, 22, 16, 33, 25, 16, BLK_AIR)
+
+        # Mid drop: z = 17, y = 18..13 (rock step at z = 16, y = 13..16)
+        self._fill_box(30, 12, 16, 34, 16, 16, BLK_STONE)
+        self._fill_box(31, 13, 17, 33, 18, 17, BLK_WATER)
+        self._fill_box(31, 19, 17, 33, 25, 17, BLK_AIR)
+
+        # Lower plunge into the northern lake cove: z = 18, y = 14..10
+        self._fill_box(30, 8, 17, 34, 12, 17, BLK_STONE)
+        self._fill_box(31, WATER_LEVEL, 18, 33, 14, 18, BLK_WATER)
+        self._fill_box(30, 15, 18, 34, 24, 18, BLK_AIR)
+
+        # Ensure crisp open plunge pool right below the cascade (z = 19..21)
+        self._fill_box(30, WATER_LEVEL + 1, 19, 34, 22, 21, BLK_AIR)
+        self._fill_box(30, 8, 19, 34, WATER_LEVEL, 20, BLK_WATER)
+
+        # Shimmering aqua crystal accents tucked into the waterfall grotto ledges
+        self._set_raw(30, 16, 16, BLK_CRYSTAL)
+        self._set_raw(34, 14, 17, BLK_CRYSTAL)
+        self._set_raw(30, 12, 18, BLK_CRYSTAL)
+        self._set_raw(34, 18, 15, BLK_CRYSTAL)
+        return none
+    }
+
+    # 6. Sculpt the Floating Sky Sanctuary Island hovering in the NW sky
+    #    at (19, 28, 15) with hanging rock underside, Aqua Crystal Spire,
+    #    sky-sakura bonsai, and a dramatic waterfall plunging to the lake below.
+    proc _build_sky_island() {
+        alloc ix := self._lm_island[0]   # 19
+        alloc iy := self._lm_island[1]   # 28
+        alloc iz := self._lm_island[2]   # 15
+
+        # Floating landmass: organic emerald top (y = 28) & tapering stone spire bottom (y = 23..27)
+        for dy in -5..=0 {
+            alloc y := iy + dy
+            # Radius tapers smoothly from 4.8 at top (dy=0) down to 1.0 at tip (dy=-5)
+            alloc max_r := 4.8 + float(dy) * 0.78
+            for dz in -5..=5 {
+                for dx in -5..=5 {
+                    alloc dist := sqrt(float(dx * dx + dz * dz))
+                    alloc jitter := (_hash2(ix + dx * 3 + dy, iz + dz * 3 - dy) - 0.5) * 0.85
+                    if dist <= max_r + jitter {
+                        alloc blk := BLK_STONE
+                        if dy == 0 {
+                            blk := BLK_GRASS
+                        } elif dy == -1 {
+                            blk := BLK_DIRT
+                        }
+                        self._set_raw(ix + dx, y, iz + dz, blk)
+                    }
+                }
+            }
+        }
+
+        # Hanging aqua crystal stalactites under the floating island
+        self._set_raw(ix, iy - 6, iz, BLK_CRYSTAL)
+        self._set_raw(ix - 2, iy - 4, iz + 1, BLK_CRYSTAL)
+        self._set_raw(ix + 2, iy - 4, iz - 1, BLK_CRYSTAL)
+        self._set_raw(ix + 1, iy - 5, iz + 2, BLK_CRYSTAL)
+
+        # Glowing Aqua Crystal Spire centered at (ix, iy + 1..8, iz)
+        self._fill_box(ix - 1, iy + 1, iz - 1, ix + 1, iy + 1, iz + 1, BLK_SLATE)
+        self._set_raw(ix, iy + 1, iz, BLK_STONE)
+        # Faceted aqua crystal cross base + soaring spire
+        self._set_raw(ix - 1, iy + 2, iz, BLK_CRYSTAL)
+        self._set_raw(ix + 1, iy + 2, iz, BLK_CRYSTAL)
+        self._set_raw(ix, iy + 2, iz - 1, BLK_CRYSTAL)
+        self._set_raw(ix, iy + 2, iz + 1, BLK_CRYSTAL)
+        self._set_raw(ix - 1, iy + 3, iz, BLK_CRYSTAL)
+        self._set_raw(ix + 1, iy + 3, iz, BLK_CRYSTAL)
+        self._set_raw(ix, iy + 3, iz - 1, BLK_CRYSTAL)
+        self._set_raw(ix, iy + 3, iz + 1, BLK_CRYSTAL)
+        for cy in (iy + 2)..=(iy + 8) {
+            self._set_raw(ix, cy, iz, BLK_CRYSTAL)
+        }
+        # Radiant warm lantern hearts embedded inside the crystal spire
+        self._set_raw(ix, iy + 3, iz, BLK_LANTERN)
+        self._set_raw(ix, iy + 6, iz, BLK_LANTERN)
+
+        # Mini Sky-Sakura Bonsai tree on the western rim of the floating island
+        alloc bx := ix - 3
+        alloc bz := iz + 1
+        self._set_raw(bx, iy + 1, bz, BLK_WOOD)
+        self._set_raw(bx, iy + 2, bz, BLK_WOOD)
+        self._set_raw(bx - 1, iy + 3, bz, BLK_WOOD)
+        for dy in 3..=4 {
+            for dz in -1..=1 {
+                for dx in -2..=1 {
+                    if abs(dx) + abs(dz) <= 2 {
+                        alloc sb := BLK_SAKURA
+                        if (dx + dy + dz) % 2 == 0 {
+                            sb := BLK_SAKURA_LIGHT
+                        }
+                        self._set_raw(bx + dx, iy + dy, bz + dz, sb)
+                    }
+                }
+            }
+        }
+        self._set_raw(bx - 1, iy + 5, bz, BLK_SAKURA_LIGHT)
+
+        # Dramatic Sky-Waterfall spilling off SE edge (22, 28, 19) all the way to lake!
+        self._set_raw(ix + 2, iy, iz + 3, BLK_WATER)
+        self._set_raw(ix + 3, iy, iz + 4, BLK_WATER)
+        alloc wx := ix + 3   # 22
+        alloc wz := iz + 4   # 19
+        for wy in WATER_LEVEL..=iy {
+            self._set_raw(wx, wy, wz, BLK_WATER)
+        }
+        # Ensure clean splash pool in the NW lake cove directly underneath
+        self._fill_box(wx - 1, WATER_LEVEL - 2, wz - 1, wx + 1, WATER_LEVEL, wz + 1, BLK_WATER)
+        return none
+    }
+
+    # 7. Lay scenic stone stepping paths and warm garden lanterns connecting
+    #    the southern meadow, lakeside promenade, and western bridge landing.
+    proc _build_garden_paths_and_lanterns() {
+        # Winding stone garden path from west meadow -> west bridge approach
+        alloc path_pts := [
+            [15, 42], [16, 41], [17, 40], [18, 39], [18, 38],
+            [18, 37], [18, 36], [19, 35], [19, 34], [20, 34],
+            # Southern lakeside stone promenade
+            [26, 46], [28, 46], [30, 46], [32, 46], [34, 46],
+            [36, 45], [38, 44], [40, 43],
+        ]
+        for pt in path_pts {
+            alloc x := pt[0]
+            alloc z := pt[1]
+            alloc sy := self._surface_y(x, z)
+            if sy >= WATER_LEVEL and sy <= 18 {
+                self._set_raw(x, sy, z, BLK_STONE)
+            }
+        }
+
+        # Warm garden Tōrō stone lanterns along the paths & shores
+        alloc garden_lanterns := [
+            [19, 32],
+            [19, 36],
+            [27, 46],
+            [36, 45],
+            [42, 42],
+            [16, 48],
+        ]
+        for gl in garden_lanterns {
+            alloc lx := gl[0]
+            alloc lz := gl[1]
+            alloc sy := self._surface_y(lx, lz)
+            if sy >= WATER_LEVEL and sy <= 18 {
+                self._set_raw(lx, sy + 1, lz, BLK_STONE)
+                self._set_raw(lx, sy + 2, lz, BLK_LANTERN)
+                self._set_raw(lx, sy + 3, lz, BLK_SLATE)
+            }
+        }
+        return none
+    }
+
+    # 8. Plant curated lush Sakura cherry-blossom groves (22+ trees) and tall
+    #    alpine pine trees (18+ trees), keeping all camera sightlines crisp.
+    proc _plant_groves() {
+        # 22 curated Sakura cherry-blossom trees framing the valley, shores & pagoda
+        alloc sakura_sites := [
+            # Western meadow & shoreline grove (kept clear of SW vista corridor)
+            [7, 37, 0], [10, 30, 1], [15, 25, 2], [15, 36, 0],
+            [7, 45, 1], [23, 55, 2], [5, 50, 0], [9, 23, 1],
+            # Framing the Pagoda Sanctuary (north, east & south flanks — never blocking west!)
+            [57, 26, 1], [58, 34, 0], [53, 42, 2], [45, 42, 0],
+            [46, 20, 1], [55, 19, 2],
+            # Southern garden & meadow blossoms
+            [27, 55, 0], [35, 52, 1], [41, 49, 2], [32, 59, 0],
+            [50, 52, 1], [18, 59, 2],
+            # Northern cove & foothills blossoms
+            [39, 19, 0], [25, 16, 1],
+        ]
+        for s in sakura_sites {
+            self._place_sakura_tree(s[0], s[1], s[2])
+        }
+
+        # 18 curated tall Alpine Pine trees across northern slopes & perimeter ridges
+        alloc pine_sites := [
+            [4, 14, 0], [8, 16, 1], [14, 8, 2], [22, 8, 0],
+            [27, 13, 1], [38, 12, 0], [44, 13, 2], [50, 14, 1],
+            [57, 13, 0], [60, 21, 1], [59, 41, 2], [58, 49, 0],
+            [54, 57, 1], [44, 58, 2], [12, 58, 0], [5, 34, 1],
+            [4, 23, 2], [5, 53, 0],
+        ]
+        for p in pine_sites {
+            self._place_pine_tree(p[0], p[1], p[2])
+        }
+        return none
+    }
+
+    # Check if a voxel can safely be replaced by foliage/leaves.
+    proc _can_leaf(x, y, z) {
+        alloc cur := self._get_raw(x, y, z)
+        return cur == BLK_AIR
+    }
+
+    # Place a graceful Japanese Sakura cherry-blossom tree at (tx, tz).
+    proc _place_sakura_tree(tx, tz, variant) {
+        if tx < 3 or tx >= WORLD_X - 3 or tz < 3 or tz >= WORLD_Z - 3 {
+            return none
+        }
+        alloc ty := self._surface_y(tx, tz)
+        if ty <= WATER_LEVEL or ty >= 23 {
+            return none
+        }
+        alloc ground := self._get_raw(tx, ty, tz)
+        if ground != BLK_GRASS and ground != BLK_DIRT {
+            return none
+        }
+
+        alloc trunk_h := 4 + (variant % 3)
+        alloc bend_x := 0
+        alloc bend_z := 0
+        if variant == 1 {
+            bend_x := 1
+        } elif variant == 2 {
+            bend_z := -1
+        }
+
+        # Curved cedar trunk with subtle upper fork
+        for dy in 1..=trunk_h {
+            alloc ox := tx
+            alloc oz := tz
+            if dy >= trunk_h - 1 {
+                ox += bend_x
+                oz += bend_z
+            }
+            if self._get_raw(ox, ty + dy, oz) == BLK_AIR {
+                self._set_raw(ox, ty + dy, oz, BLK_WOOD)
+            }
+        }
+
+        # Layered rounded umbrella canopy dappled with vibrant & blush sakura
+        alloc cx := tx + bend_x
+        alloc cy := ty + trunk_h
+        alloc cz := tz + bend_z
+        for dy in -1..=2 {
+            alloc rad := 2.9
+            if dy == -1 {
+                rad := 2.3
+            } elif dy == 0 {
+                rad := 3.1
+            } elif dy == 1 {
+                rad := 2.5
+            } elif dy == 2 {
+                rad := 1.4
+            }
+            for dz in -3..=3 {
+                for dx in -3..=3 {
+                    alloc dist := sqrt(float(dx * dx + dz * dz))
+                    alloc hval := _hash3_byte(cx + dx, cy + dy, cz + dz)
+                    alloc edge := rad + (float(hval & 31) / 31.0 - 0.5) * 0.7
+                    if dist <= edge {
+                        alloc lx := cx + dx
+                        alloc ly := cy + dy
+                        alloc lz := cz + dz
+                        if self._can_leaf(lx, ly, lz) {
+                            # Sunlit top & outer petals lean delicate blush; interior vibrant pink
+                            alloc blk := BLK_SAKURA
+                            if dy >= 1 or (hval % 5 < 2) {
+                                blk := BLK_SAKURA_LIGHT
+                            }
+                            self._set_raw(lx, ly, lz, blk)
+                        }
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    # Place a tall tiered Alpine Pine tree at (tx, tz).
+    proc _place_pine_tree(tx, tz, variant) {
+        if tx < 2 or tx >= WORLD_X - 2 or tz < 2 or tz >= WORLD_Z - 2 {
+            return none
+        }
+        alloc ty := self._surface_y(tx, tz)
+        if ty <= WATER_LEVEL or ty >= 27 {
+            return none
+        }
+        alloc ground := self._get_raw(tx, ty, tz)
+        if ground != BLK_GRASS and ground != BLK_STONE and ground != BLK_SNOW and ground != BLK_DIRT {
+            return none
+        }
+
+        alloc trunk_h := 6 + (variant % 3)
+        for dy in 1..=trunk_h {
+            if self._get_raw(tx, ty + dy, tz) == BLK_AIR {
+                self._set_raw(tx, ty + dy, tz, BLK_WOOD)
+            }
+        }
+
+        # Tiered conical conifer boughs
+        alloc top_y := ty + trunk_h
+        for layer in 0..=4 {
+            alloc ly := top_y - 4 + layer
+            alloc r := 2
+            if layer == 0 or layer == 2 {
+                r := 2
+            } elif layer == 1 or layer == 3 {
+                r := 1
+            } else {
+                r := 0
+            }
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if abs(dx) + abs(dz) <= r + 1 {
+                        alloc lx := tx + dx
+                        alloc lz := tz + dz
+                        if self._can_leaf(lx, ly, lz) {
+                            self._set_raw(lx, ly, lz, BLK_PINE)
+                        }
+                    }
+                }
+            }
+        }
+        # Pointed alpine crown tip (snow-dusted on high slopes)
+        if self._can_leaf(tx, top_y + 1, tz) {
+            if ty >= 18 {
+                self._set_raw(tx, top_y + 1, tz, BLK_SNOW)
+            } else {
+                self._set_raw(tx, top_y + 1, tz, BLK_PINE)
+            }
+        }
+        return none
+    }
+
+    # Guarantee that all 4 preset camera positions sit in spacious clear air
+    # with zero accidental foliage clipping near the camera lens.
+    proc _clear_camera_pockets() {
+        for _, pose in self._presets {
+            alloc cx := floor(pose[0])
+            alloc cy := floor(pose[1])
+            alloc cz := floor(pose[2])
+            for dy in -1..=2 {
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        alloc x := cx + dx
+                        alloc y := cy + dy
+                        alloc z := cz + dz
+                        alloc cur := self._get_raw(x, y, z)
+                        if cur == BLK_SAKURA or cur == BLK_SAKURA_LIGHT or cur == BLK_PINE or cur == BLK_WOOD {
+                            self._set_raw(x, y, z, BLK_AIR)
+                        }
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    # Scan the generated voxel volume once to populate the emissive registry,
+    # lantern_list, and exact cached voxel statistics.
+    proc _rebuild_index_and_stats() {
+        alloc blocks := self.blocks
+        alloc em_map := {}
+        alloc llist := []
+        alloc solid := 0
+        alloc lanterns := 0
+        alloc sakura := 0
+        alloc water := 0
+
+        for idx in 0.._WORLD_TOTAL {
+            alloc blk := blocks[idx]
+            if blk == BLK_AIR {
+                continue
+            }
+            if blk < BLK_WATER {
+                solid += 1
+                continue
+            }
+            if blk == BLK_WATER {
+                water += 1
+                continue
+            }
+            solid += 1
+            if blk == BLK_SAKURA or blk == BLK_SAKURA_LIGHT {
+                sakura += 1
+            } elif blk == BLK_LANTERN {
+                lanterns += 1
+                em_map[idx] := blk
+                append(llist, [idx & 63, idx >> 12, (idx >> 6) & 63])
+            } elif blk == BLK_CRYSTAL {
+                em_map[idx] := blk
+                append(llist, [idx & 63, idx >> 12, (idx >> 6) & 63])
+            }
+        }
+
+        self._emissive_map := em_map
+        self.lantern_list := llist
+        self._stat_solid := solid
+        self._stat_lanterns := lanterns
+        self._stat_sakura := sakura
+        self._stat_water := water
+        return none
+    }
+}

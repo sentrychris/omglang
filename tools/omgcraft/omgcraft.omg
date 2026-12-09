@@ -1,0 +1,1190 @@
+;;;omg
+
+# tools/omgcraft/omgcraft.omg — OMG-Craft: Sakura Highlands
+#
+# Full pure-OMG, zero-dependency 3D OpenGL voxel sandbox engine wiring:
+#   - `world.omg`       : 64 x 40 x 64 Sakura Highlands procedural world + baked
+#                         multi-source 3D point lighting + DDA voxel raycasting
+#   - `mesher.omg`      : Hidden-face culled chunk mesher with 4-corner baked AO,
+#                         volumetric 3D clouds, and tumbling 3D sakura petals &
+#                         block-break particle shards (zero-copy `ffi.Buffer`)
+#   - `gl_platform.omg` : Pure-OMG OpenGL 1.1 + Win32 hardware-accelerated window,
+#                         headless DIB offscreen renderer, atmospheric sky dome,
+#                         distance fog, wireframe selection & 2D glass HUD
+#   - `audio.omg`       : 22.05 kHz procedural D Hirajoshi Japanese Koto, ambient
+#                         shrine pad, sakura wind-chimes & voxel SFX synthesizer
+#
+# Run:
+#   bin/omg tools/omgcraft/omgcraft.omg                      # live 3D window
+#   bin/omg tools/omgcraft/omgcraft.omg --screenshot out.ppm [--view vista] [--time sunset] [--width 960] [--height 540] [--hud]
+#   bin/omg tools/omgcraft/omgcraft.omg --bench              # engine benchmark
+#   bin/omg --test tools/omgcraft                            # unit test suite
+
+import "std/math" as math
+import "std/path" as path
+import "std/str" as str
+import "world.omg" as world
+import "mesher.omg" as mesher
+import "gl_platform.omg" as glp
+import "audio.omg" as audio
+
+# --- Atmospheric Time-of-Day Profiles & Camera Presets -----------------------
+
+alloc PRESET_NAMES := ["vista", "torii", "night", "aerial"]
+
+alloc TIME_PROFILES := [
+    {
+        id: "sunrise",
+        name: "Golden Sunrise",
+        sky_top: [0.16, 0.38, 0.72],
+        sky_mid: [0.92, 0.60, 0.56],
+        sky_hor: [1.00, 0.84, 0.58],
+        sun_dir: [0.92, 0.38, -0.14],
+        sun_rgb: [1.00, 0.86, 0.58],
+        moon_dir: none,
+        is_night: false,
+        fog_rgb: [0.96, 0.79, 0.61],
+        fog_start: 46.0,
+        fog_end: 118.0,
+        cloud_tint: [1.00, 0.88, 0.78],
+        light_profile: {
+            sun_scale: 0.90,
+            ambient: 0.43,
+            sun_rgb: [1.00, 0.85, 0.62],
+            sky_rgb: [0.76, 0.78, 0.96],
+            sun_dir: [0.56, 0.56, 0.61],
+            lantern_boost: 0.74,
+        },
+    },
+    {
+        id: "noon",
+        name: "Crystal Noon",
+        sky_top: [0.14, 0.48, 0.90],
+        sky_mid: [0.42, 0.74, 0.98],
+        sky_hor: [0.78, 0.91, 0.99],
+        sun_dir: [0.34, 0.84, -0.42],
+        sun_rgb: [1.00, 0.98, 0.90],
+        moon_dir: none,
+        is_night: false,
+        fog_rgb: [0.76, 0.89, 0.98],
+        fog_start: 56.0,
+        fog_end: 136.0,
+        cloud_tint: [1.00, 1.00, 1.00],
+        light_profile: {
+            sun_scale: 0.98,
+            ambient: 0.48,
+            sun_rgb: [1.00, 0.97, 0.91],
+            sky_rgb: [0.62, 0.80, 1.00],
+            sun_dir: [0.44, 0.78, 0.44],
+            lantern_boost: 0.45,
+        },
+    },
+    {
+        id: "sunset",
+        name: "Sakura Sunset",
+        sky_top: [0.12, 0.13, 0.34],
+        sky_mid: [0.68, 0.30, 0.52],
+        sky_hor: [0.99, 0.64, 0.44],
+        sun_dir: [0.36, 0.33, -0.87],
+        sun_rgb: [1.00, 0.66, 0.38],
+        moon_dir: [0.80, 0.36, -0.47],
+        is_night: false,
+        fog_rgb: [0.92, 0.57, 0.48],
+        fog_start: 46.0,
+        fog_end: 116.0,
+        cloud_tint: [1.00, 0.74, 0.68],
+        light_profile: {
+            sun_scale: 0.94,
+            ambient: 0.40,
+            sun_rgb: [1.00, 0.68, 0.46],
+            sky_rgb: [0.64, 0.46, 0.86],
+            sun_dir: [0.54, 0.52, 0.66],
+            lantern_boost: 1.18,
+        },
+    },
+    {
+        id: "night",
+        name: "Lantern Night",
+        sky_top: [0.02, 0.04, 0.12],
+        sky_mid: [0.06, 0.10, 0.24],
+        sky_hor: [0.13, 0.20, 0.36],
+        sun_dir: none,
+        sun_rgb: [0.55, 0.68, 0.98],
+        moon_dir: [0.80, 0.52, -0.30],
+        is_night: true,
+        fog_rgb: [0.09, 0.14, 0.26],
+        fog_start: 40.0,
+        fog_end: 104.0,
+        cloud_tint: [0.24, 0.30, 0.48],
+        light_profile: {
+            sun_scale: 0.26,
+            ambient: 0.17,
+            sun_rgb: [0.46, 0.62, 0.96],
+            sky_rgb: [0.20, 0.32, 0.68],
+            sun_dir: [-0.36, 0.68, 0.64],
+            lantern_boost: 1.68,
+        },
+    },
+]
+
+# Resolve either an integer index or a time-of-day ID/name string to 0..3.
+proc resolve_time_index(idx_or_name) {
+    alloc n := length(TIME_PROFILES)
+    if type_of(idx_or_name) == 2 {
+        return ((idx_or_name % n) + n) % n
+    }
+    if type_of(idx_or_name) == 4 {
+        alloc key := str.to_lower(str.trim(idx_or_name))
+        for i in 0..n {
+            alloc p := TIME_PROFILES[i]
+            if p.id == key or str.to_lower(p.name) == key {
+                return i
+            }
+        }
+    }
+    return 2
+}
+
+proc _build_hotbar_colors() {
+    alloc out := []
+    for blk in world.HOTBAR_BLOCKS {
+        alloc c := world.block_color(blk, 0)
+        append(out, [c[0], c[1], c[2]])
+    }
+    return out
+}
+
+proc _fmt1(v) {
+    alloc scaled := int(round(float(v) * 10.0))
+    alloc whole := scaled // 10
+    alloc frac := abs(scaled % 10)
+    if scaled < 0 and whole == 0 {
+        return f"-0.{frac}"
+    }
+    return f"{whole}.{frac}"
+}
+
+# --- class Player: First-Person Camera, Flight & AABB Voxel Physics ----------
+
+alloc _PLAYER_HW := 0.28
+alloc _PLAYER_HEIGHT := 1.75
+alloc _PLAYER_EYE_OFFSET := 1.55
+alloc _PLAYER_GRAVITY := -24.0
+alloc _PLAYER_JUMP_VEL := 8.5
+alloc _PLAYER_FLY_SPEED := 14.0
+alloc _PLAYER_WALK_SPEED := 6.2
+
+class Player {
+    proc init() {
+        self.x := 11.5
+        self.y := 20.5
+        self.z := 54.5
+        self.vx := 0.0
+        self.vy := 0.0
+        self.vz := 0.0
+        self.yaw := 33.5
+        self.pitch := -1.5
+        self.fly_mode := true
+        self.on_ground := false
+        self.step_accum := 0.0
+    }
+
+    # Position the player directly at a pose (fly mode places eye at exact x,y,z).
+    proc set_pose(x, y, z, yaw_deg, pitch_deg, fly) {
+        self.x := float(x)
+        self.y := float(y)
+        self.z := float(z)
+        self.vx := 0.0
+        self.vy := 0.0
+        self.vz := 0.0
+        self.yaw := float(yaw_deg)
+        self.pitch := math.clamp(float(pitch_deg), -85.0, 85.0)
+        self.fly_mode := fly ? true : false
+        self.on_ground := false
+        self.step_accum := 0.0
+        return none
+    }
+
+    # Toggle between crisp 3D fly mode and walk+gravity+collision mode,
+    # preserving eye height seamlessly across the switch.
+    proc toggle_fly(w) {
+        if self.fly_mode {
+            self.fly_mode := false
+            self.y := self.y - _PLAYER_EYE_OFFSET
+            if self.y < 1.0 {
+                self.y := 1.0
+            }
+            self.x := math.clamp(self.x, 0.5, float(world.WORLD_X) - 0.5)
+            self.z := math.clamp(self.z, 0.5, float(world.WORLD_Z) - 0.5)
+            # Nudge up out of solid terrain if toggling while clipped inside a hill
+            alloc tries := 0
+            loop w != none and self._aabb_collides(w, self.x, self.y, self.z) and tries < 20 {
+                self.y += 1.0
+                tries += 1
+            }
+            self.vx := 0.0
+            self.vy := 0.0
+            self.vz := 0.0
+            self.on_ground := false
+        } else {
+            self.fly_mode := true
+            self.y := self.y + _PLAYER_EYE_OFFSET
+            self.vx := 0.0
+            self.vy := 0.0
+            self.vz := 0.0
+            self.on_ground := false
+        }
+        return self.fly_mode
+    }
+
+    # Return camera eye coordinates [ex, ey, ez].
+    # In fly mode (including presets), (x, y, z) IS the exact eye coordinate;
+    # in walk mode, (x, y, z) is the feet anchor and eyes sit at y + 1.55.
+    proc eye_pos() {
+        if self.fly_mode {
+            return [self.x, self.y, self.z]
+        }
+        return [self.x, self.y + _PLAYER_EYE_OFFSET, self.z]
+    }
+
+    # Return unit forward look vector [dx, dy, dz] matching world.omg & gl_platform.
+    proc forward_vec() {
+        alloc ry := math.deg_to_rad(self.yaw)
+        alloc rp := math.deg_to_rad(self.pitch)
+        alloc cp := cos(rp)
+        return [sin(ry) * cp, sin(rp), -cos(ry) * cp]
+    }
+
+    # Rotate camera yaw/pitch in degrees, clamping pitch cleanly to [-85, +85].
+    proc look(dyaw, dpitch) {
+        self.yaw := self.yaw + float(dyaw)
+        loop self.yaw > 180.0 {
+            self.yaw -= 360.0
+        }
+        loop self.yaw < -180.0 {
+            self.yaw += 360.0
+        }
+        self.pitch := math.clamp(self.pitch + float(dpitch), -85.0, 85.0)
+        return none
+    }
+
+    # Test whether the player AABB centered horizontally at (cx, cz) with feet at cy
+    # overlaps any solid voxel in `w`.
+    proc _aabb_collides(w, cx, cy, cz) {
+        alloc eps := 0.0005
+        alloc min_x := floor(cx - _PLAYER_HW + eps)
+        alloc max_x := floor(cx + _PLAYER_HW - eps)
+        alloc min_y := floor(cy + eps)
+        alloc max_y := floor(cy + _PLAYER_HEIGHT - eps)
+        alloc min_z := floor(cz - _PLAYER_HW + eps)
+        alloc max_z := floor(cz + _PLAYER_HW - eps)
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                for bx in min_x..=max_x {
+                    if world.is_solid(w.get_block(bx, by, bz)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    # Test whether placing a solid voxel at integer (bx, by, bz) would intersect player.
+    proc intersects_voxel(bx, by, bz) {
+        alloc x0 := float(bx)
+        alloc x1 := x0 + 1.0
+        alloc y0 := float(by)
+        alloc y1 := y0 + 1.0
+        alloc z0 := float(bz)
+        alloc z1 := z0 + 1.0
+        if self.fly_mode {
+            alloc r := 0.34
+            return self.x + r > x0 and self.x - r < x1 and self.y + r > y0 and self.y - r < y1 and self.z + r > z0 and self.z - r < z1
+        }
+        return self.x + _PLAYER_HW > x0 and self.x - _PLAYER_HW < x1 and self.y + _PLAYER_HEIGHT > y0 and self.y < y1 and self.z + _PLAYER_HW > z0 and self.z - _PLAYER_HW < z1
+    }
+
+    # Advance player movement by `dt` seconds given forward/right/up inputs in [-1, 1].
+    # Returns `true` when a ground footstep threshold is crossed (for audio SFX).
+    proc move(w, forward, right, up, dt) {
+        alloc step := float(dt)
+        if step <= 0.0 {
+            return false
+        }
+        if step > 0.05 {
+            step := 0.05
+        }
+
+        alloc ry := math.deg_to_rad(self.yaw)
+        alloc fx := sin(ry)
+        alloc fz := -cos(ry)
+        alloc rx := cos(ry)
+        alloc rz := sin(ry)
+
+        alloc wish_x := float(forward) * fx + float(right) * rx
+        alloc wish_z := float(forward) * fz + float(right) * rz
+        alloc hlen := sqrt(wish_x * wish_x + wish_z * wish_z)
+        if hlen > 1.0 {
+            wish_x := wish_x / hlen
+            wish_z := wish_z / hlen
+        }
+
+        if self.fly_mode {
+            self.vx := wish_x * _PLAYER_FLY_SPEED
+            self.vy := float(up) * _PLAYER_FLY_SPEED
+            self.vz := wish_z * _PLAYER_FLY_SPEED
+            self.x := math.clamp(self.x + self.vx * step, -4.0, float(world.WORLD_X) + 4.0)
+            self.y := math.clamp(self.y + self.vy * step, 1.0, float(world.WORLD_Y) + 14.0)
+            self.z := math.clamp(self.z + self.vz * step, -4.0, float(world.WORLD_Z) + 4.0)
+            self.on_ground := false
+            return false
+        }
+
+        # Walk mode: gravity, jumping / water buoyancy, auto step-up & AABB collision
+        alloc feet_blk := w.get_block(floor(self.x), floor(self.y + 0.15), floor(self.z))
+        alloc in_water := (feet_blk == world.BLK_WATER)
+        alloc move_spd := in_water ? (_PLAYER_WALK_SPEED * 0.65) : _PLAYER_WALK_SPEED
+
+        self.vx := wish_x * move_spd
+        self.vz := wish_z * move_spd
+
+        if float(up) > 0.0 {
+            if self.on_ground {
+                self.vy := _PLAYER_JUMP_VEL
+                self.on_ground := false
+            } elif in_water {
+                self.vy := 4.4
+            }
+        }
+
+        if in_water {
+            self.vy := math.clamp(self.vy + (_PLAYER_GRAVITY * 0.25) * step, -3.5, 4.8)
+        } else {
+            self.vy := math.clamp(self.vy + _PLAYER_GRAVITY * step, -32.0, 20.0)
+        }
+
+        alloc old_x := self.x
+        alloc old_z := self.z
+
+        # Resolve X axis (with smooth 1-block stair step-up when grounded)
+        alloc dx := self.vx * step
+        if abs(dx) > 1e-6 {
+            alloc nx := math.clamp(self.x + dx, _PLAYER_HW + 0.05, float(world.WORLD_X) - _PLAYER_HW - 0.05)
+            if not self._aabb_collides(w, nx, self.y, self.z) {
+                self.x := nx
+            } elif self.on_ground and not self._aabb_collides(w, nx, self.y + 1.02, self.z) {
+                self.x := nx
+                self.y := self.y + 1.02
+            } else {
+                self.vx := 0.0
+            }
+        }
+
+        # Resolve Z axis (with smooth 1-block stair step-up when grounded)
+        alloc dz := self.vz * step
+        if abs(dz) > 1e-6 {
+            alloc nz := math.clamp(self.z + dz, _PLAYER_HW + 0.05, float(world.WORLD_Z) - _PLAYER_HW - 0.05)
+            if not self._aabb_collides(w, self.x, self.y, nz) {
+                self.z := nz
+            } elif self.on_ground and not self._aabb_collides(w, self.x, self.y + 1.02, nz) {
+                self.z := nz
+                self.y := self.y + 1.02
+            } else {
+                self.vz := 0.0
+            }
+        }
+
+        # Resolve Y axis (floor grounding & ceiling stop)
+        alloc dy := self.vy * step
+        alloc ny := self.y + dy
+        if ny < 0.0 {
+            self.y := 0.0
+            self.vy := 0.0
+            self.on_ground := true
+        } elif not self._aabb_collides(w, self.x, ny, self.z) {
+            self.y := ny
+            self.on_ground := false
+        } else {
+            if dy < 0.0 {
+                alloc foot_y := floor(ny + 0.0005)
+                self.y := float(foot_y + 1)
+                self.vy := 0.0
+                self.on_ground := true
+            } else {
+                alloc head_y := floor(ny + _PLAYER_HEIGHT - 0.0005)
+                self.y := float(head_y) - _PLAYER_HEIGHT - 0.001
+                self.vy := 0.0
+            }
+        }
+
+        # Track stride distance for soft footstep audio cue
+        if self.on_ground and not in_water {
+            alloc moved := sqrt((self.x - old_x) * (self.x - old_x) + (self.z - old_z) * (self.z - old_z))
+            self.step_accum += moved
+            if self.step_accum >= 1.85 {
+                self.step_accum := 0.0
+                return true
+            }
+        }
+        return false
+    }
+}
+
+# --- class Engine: Complete 3D Voxel Sandbox Engine --------------------------
+
+class Engine {
+    proc init() {
+        self.world := world.World()
+        self.chunks := list_repeat(none, world.CHUNKS_X * world.CHUNKS_Z)
+        self.clouds := none
+        self.particles := mesher.ParticleSystem(world.WORLD_X, world.WORLD_Y, world.WORLD_Z)
+        self.player := Player()
+        self.time_idx := 2
+        self.selected_slot := 3
+        self.preset_idx := 0
+        self.sim_time := 0.0
+        self.opaque_tris := 0
+        self.water_tris := 0
+        self.total_tris := 0
+        self.freed := false
+        self.hotbar_colors := _build_hotbar_colors()
+
+        self.apply_preset("vista")
+        self.rebuild_clouds()
+        self.rebuild_dirty_chunks()
+    }
+
+    # Return the active time-of-day profile dictionary.
+    proc current_profile() {
+        return TIME_PROFILES[self.time_idx]
+    }
+
+    # Return the currently selected hotbar block ID.
+    proc selected_block() {
+        return world.HOTBAR_BLOCKS[self.selected_slot]
+    }
+
+    # Select hotbar slot 0..6.
+    proc select_slot(slot_idx) {
+        if slot_idx >= 0 and slot_idx < length(world.HOTBAR_BLOCKS) {
+            self.selected_slot := slot_idx
+        }
+        return self.selected_slot
+    }
+
+    # Rebuild the volumetric 3D cloud layer tinted to the active time of day.
+    proc rebuild_clouds() {
+        if self.freed {
+            return none
+        }
+        if self.clouds != none {
+            self.clouds.free()
+            self.clouds := none
+        }
+        alloc prof := self.current_profile()
+        self.clouds := mesher.build_cloud_mesh(world.WORLD_X, world.WORLD_Z, 43.5, prof.cloud_tint)
+        return none
+    }
+
+    # Remesh all dirty chunks (freeing prior native buffers cleanly) and refresh
+    # triangle statistics. Returns the number of chunks rebuilt.
+    proc rebuild_dirty_chunks() {
+        if self.freed {
+            return 0
+        }
+        alloc dirty := self.world.dirty_chunks()
+        alloc prof := self.current_profile()
+        alloc lp := prof.light_profile
+
+        for coord in dirty {
+            alloc cx := coord[0]
+            alloc cz := coord[1]
+            alloc slot := cz * world.CHUNKS_X + cx
+            if self.chunks[slot] != none {
+                self.chunks[slot].free()
+                self.chunks[slot] := none
+            }
+            self.chunks[slot] := mesher.build_chunk_mesh(self.world, world, cx, cz, lp)
+            self.world.clear_dirty(cx, cz)
+        }
+
+        alloc opq_v := 0
+        alloc wat_v := 0
+        for cm in self.chunks {
+            if cm != none {
+                opq_v += cm.opaque_verts
+                wat_v += cm.water_verts
+            }
+        }
+        if self.clouds != none {
+            opq_v += self.clouds.opaque_verts
+        }
+        self.opaque_tris := opq_v // 3
+        self.water_tris := wat_v // 3
+        self.total_tris := self.opaque_tris + self.water_tris
+        return length(dirty)
+    }
+
+    # Switch time-of-day lighting by index (0..3) or ID ("sunrise"|"noon"|"sunset"|"night"),
+    # tinting clouds and dynamically remeshing all 16 chunks.
+    proc set_time_of_day(idx_or_name) {
+        self.time_idx := resolve_time_index(idx_or_name)
+        self.rebuild_clouds()
+        self.world.mark_all_dirty()
+        self.rebuild_dirty_chunks()
+        return self.current_profile()
+    }
+
+    # Advance to the next time-of-day profile and ring the bonsho temple bell.
+    proc cycle_time_of_day(synth) {
+        alloc next_idx := (self.time_idx + 1) % length(TIME_PROFILES)
+        alloc prof := self.set_time_of_day(next_idx)
+        if synth != none {
+            synth.play_time_chime()
+        }
+        return prof
+    }
+
+    # Snap camera to a named preset ("vista", "torii", "night", "aerial") in fly mode.
+    proc apply_preset(name) {
+        alloc key := str.to_lower(str.trim(name))
+        alloc pose := self.world.preset_camera(key)
+        self.player.set_pose(pose[0], pose[1], pose[2], pose[3], pose[4], true)
+        for i in 0..length(PRESET_NAMES) {
+            if PRESET_NAMES[i] == key {
+                self.preset_idx := i
+                break
+            }
+        }
+        return pose
+    }
+
+    # Cycle to the next scenic camera preset.
+    proc cycle_preset() {
+        self.preset_idx := (self.preset_idx + 1) % length(PRESET_NAMES)
+        alloc name := PRESET_NAMES[self.preset_idx]
+        self.apply_preset(name)
+        return name
+    }
+
+    # Cast a DDA voxel ray from the player's eye up to 8.5 blocks along look vector.
+    proc target_hit() {
+        alloc eye := self.player.eye_pos()
+        alloc fwd := self.player.forward_vec()
+        return self.world.raycast(eye[0], eye[1], eye[2], fwd[0], fwd[1], fwd[2], 8.5)
+    }
+
+    # Mine the targeted solid voxel, burst 18 3D debris shards, remesh dirty chunks,
+    # and trigger earthy voxel crunch SFX.
+    proc mine_targeted(synth) {
+        alloc hit := self.target_hit()
+        if hit == none {
+            return false
+        }
+        alloc col := world.block_color(hit.block, 0)
+        self.world.set_block(hit.x, hit.y, hit.z, world.BLK_AIR)
+        self.particles.spawn_burst(hit.x, hit.y, hit.z, col, 18)
+        self.particles.build_buffers()
+        self.rebuild_dirty_chunks()
+        if synth != none {
+            synth.play_mine()
+        }
+        return true
+    }
+
+    # Place the selected hotbar block on the adjacent face of the targeted voxel
+    # (preventing player self-intersection), remesh dirty chunks (relighting nearby
+    # blocks dynamically if a lantern or crystal is placed), and trigger tap SFX.
+    proc place_targeted(synth) {
+        alloc hit := self.target_hit()
+        if hit == none {
+            return false
+        }
+        alloc px := hit.x + hit.nx
+        alloc py := hit.y + hit.ny
+        alloc pz := hit.z + hit.nz
+        if px < 0 or px >= world.WORLD_X or py < 0 or py >= world.WORLD_Y or pz < 0 or pz >= world.WORLD_Z {
+            return false
+        }
+        if self.player.intersects_voxel(px, py, pz) {
+            return false
+        }
+        self.world.set_block(px, py, pz, self.selected_block())
+        self.rebuild_dirty_chunks()
+        if synth != none {
+            synth.play_place()
+        }
+        return true
+    }
+
+    # Advance drifting clouds, swirling sakura petals, and active break shards.
+    proc update(dt) {
+        if self.freed {
+            return none
+        }
+        alloc step := float(dt)
+        if step < 0.0 {
+            step := 0.0
+        } elif step > 0.1 {
+            step := 0.1
+        }
+        self.sim_time += step
+        self.particles.update(step)
+        self.particles.build_buffers()
+        return none
+    }
+
+    # Render the complete 3D OpenGL scene (sky dome, distance fog, 16 terrain chunks,
+    # drifting 3D clouds, optional block selection wireframe, translucent turquoise
+    # water/crystals, tumbling 3D sakura petals & shards, and optional 2D glass HUD).
+    proc render_frame(gl, width, height, draw_hud) {
+        if self.freed or width <= 0 or height <= 0 {
+            return none
+        }
+        alloc prof := self.current_profile()
+        alloc fog := prof.fog_rgb
+        alloc eye := self.player.eye_pos()
+        alloc aspect := float(width) / float(height)
+
+        # 1. Viewport & clear
+        gl.glViewport(0, 0, width, height)
+        gl.glClearColor(fog[0], fog[1], fog[2], 1.0)
+        gl.glClear(glp.GL_COLOR_BUFFER_BIT | glp.GL_DEPTH_BUFFER_BIT)
+
+        # 2. Perspective projection & first-person camera matrix
+        glp.set_perspective(gl, 58.0, aspect, 0.15, 160.0)
+        glp.apply_camera(gl, eye[0], eye[1], eye[2], self.player.yaw, self.player.pitch)
+
+        # 3. Atmospheric gradient sky dome + glowing sun / crescent moon + starfield
+        glp.draw_sky_backdrop(
+            gl,
+            prof.sky_top,
+            prof.sky_mid,
+            prof.sky_hor,
+            prof.sun_dir,
+            prof.sun_rgb,
+            prof.moon_dir,
+            prof.is_night,
+        )
+
+        # 4. Linear distance fog blending distant peaks seamlessly into horizon haze
+        glp.setup_fog(gl, prof.fog_start, prof.fog_end, fog[0], fog[1], fog[2])
+        gl.glEnable(glp.GL_FOG)
+
+        # 5. Opaque terrain + drifting volumetric 3D clouds pass
+        gl.glEnable(glp.GL_DEPTH_TEST)
+        gl.glDepthMask(1)
+        gl.glEnable(glp.GL_CULL_FACE)
+        gl.glDisable(glp.GL_BLEND)
+
+        for cm in self.chunks {
+            if cm != none and cm.opaque_verts > 0 {
+                glp.draw_mesh_arrays(
+                    gl,
+                    cm.opaque_pos_ptr(),
+                    cm.opaque_nrm_ptr(),
+                    cm.opaque_col_ptr(),
+                    cm.opaque_verts,
+                )
+            }
+        }
+
+        if self.clouds != none and self.clouds.opaque_verts > 0 {
+            alloc drift_x := sin(self.sim_time * 0.08) * 3.5
+            alloc drift_z := cos(self.sim_time * 0.06) * 2.2
+            gl.glPushMatrix()
+            gl.glTranslatef(drift_x, 0.0, drift_z)
+            glp.draw_mesh_arrays(
+                gl,
+                self.clouds.opaque_pos_ptr(),
+                self.clouds.opaque_nrm_ptr(),
+                self.clouds.opaque_col_ptr(),
+                self.clouds.opaque_verts,
+            )
+            gl.glPopMatrix()
+        }
+
+        # 6. Targeted block wireframe highlight (only when HUD is active)
+        if draw_hud {
+            alloc hit := self.target_hit()
+            if hit != none {
+                glp.draw_wire_cube(gl, hit.x, hit.y, hit.z, 1.0, 0.94, 0.72)
+            }
+        }
+
+        # 7. Translucent water/crystals & animated 3D sakura petals/shards pass
+        gl.glEnable(glp.GL_BLEND)
+        gl.glBlendFunc(glp.GL_SRC_ALPHA, glp.GL_ONE_MINUS_SRC_ALPHA)
+        gl.glDepthMask(0)
+
+        for cm in self.chunks {
+            if cm != none and cm.water_verts > 0 {
+                glp.draw_mesh_arrays(
+                    gl,
+                    cm.water_pos_ptr(),
+                    cm.water_nrm_ptr(),
+                    cm.water_col_ptr(),
+                    cm.water_verts,
+                )
+            }
+        }
+
+        alloc pverts := self.particles.vertex_count()
+        if pverts > 0 {
+            glp.draw_mesh_arrays(
+                gl,
+                self.particles.pos_ptr(),
+                self.particles.nrm_ptr(),
+                self.particles.col_ptr(),
+                pverts,
+            )
+        }
+
+        gl.glDepthMask(1)
+        gl.glDisable(glp.GL_BLEND)
+        gl.glDisable(glp.GL_FOG)
+
+        # 8. 2D Orthographic Glassmorphic HUD (crosshair + isometric block hotbar)
+        if draw_hud {
+            glp.begin_hud(gl, width, height)
+            glp.draw_crosshair(gl, width, height)
+            glp.draw_hotbar(gl, width, height, self.hotbar_colors, self.selected_slot)
+            glp.end_hud(gl)
+        }
+        return none
+    }
+
+    # Release all native OpenGL vertex buffers owned by chunks, clouds & particles (idempotent).
+    proc free() {
+        if not self.freed {
+            self.freed := true
+            for i in 0..length(self.chunks) {
+                if self.chunks[i] != none {
+                    self.chunks[i].free()
+                    self.chunks[i] := none
+                }
+            }
+            if self.clouds != none {
+                self.clouds.free()
+                self.clouds := none
+            }
+            if self.particles != none {
+                self.particles.free()
+                self.particles := none
+            }
+            self.opaque_tris := 0
+            self.water_tris := 0
+            self.total_tris := 0
+        }
+        return none
+    }
+}
+
+# --- CLI Modes: Help, Headless Screenshot, Benchmark & Live 3D Sandbox -------
+
+proc print_usage() {
+    emit "OMG-Craft: Sakura Highlands — Pure-OMG 3D OpenGL Voxel Sandbox"
+    emit ""
+    emit "Usage:"
+    emit "  omg tools/omgcraft/omgcraft.omg [options]"
+    emit ""
+    emit "Modes & Options:"
+    emit "  (default)                 Launch interactive 3D OpenGL window (960x540 @ 60 FPS)"
+    emit "  --screenshot <out.ppm>    Render headless 3D OpenGL frame to binary P6 PPM"
+    emit "  --view <name>             Camera preset: vista | torii | night | aerial (default: vista)"
+    emit "  --time <name>             Time of day:   sunrise | noon | sunset | night (default: sunset)"
+    emit "  --width <px>              Viewport width  (default: 960)"
+    emit "  --height <px>             Viewport height (default: 540)"
+    emit "  --hud                     Include crosshair & isometric hotbar in --screenshot"
+    emit "  --mute                    Start interactive mode muted"
+    emit "  --bench                   Run world, mesher, DDA raycast, OpenGL & audio benchmarks"
+    emit "  --help, -h                Show this help"
+    emit ""
+    emit "Interactive Controls:"
+    emit "  W A S D                   Move horizontally"
+    emit "  Space / Shift (or C)      Ascend / Descend (Fly) or Jump (Walk)"
+    emit "  Mouse Drag / Arrow Keys   Look around"
+    emit "  Left Click                Mine targeted voxel (with 3D break shards + SFX)"
+    emit "  Right Click               Place selected block (lanterns dynamically relight!)"
+    emit "  1 .. 7                    Select hotbar material"
+    emit "  T                         Cycle Time of Day (Sunrise / Noon / Sunset / Night)"
+    emit "  V                         Cycle scenic camera presets"
+    emit "  F                         Toggle Fly / Walk + Gravity + AABB Collision"
+    emit "  M                         Mute / Unmute procedural Japanese Koto audio"
+    emit "  R                         Return to opening Sakura Highlands vista"
+    emit "  Esc                       Quit"
+    return none
+}
+
+proc run_screenshot(out_path, view_name, time_name, width, height, draw_hud) {
+    alloc off := glp.OffscreenGL(width, height)
+    alloc eng := none
+    try {
+        eng := Engine()
+        eng.apply_preset(view_name)
+        alloc prof := eng.set_time_of_day(time_name)
+
+        # Advance sakura petals several ticks so blossoms float naturally across the vista
+        for _ in 0..18 {
+            eng.update(0.05)
+        }
+
+        off.make_current()
+        alloc t0 := time_ms()
+        eng.render_frame(off.gl, width, height, draw_hud)
+        off.gl.glFinish()
+        alloc render_ms := time_ms() - t0
+        alloc gl_err := off.gl.glGetError()
+
+        off.save_ppm(out_path)
+
+        emit "OMG-Craft: Sakura Highlands (Offscreen OpenGL Screenshot)"
+        emit f"  Renderer  : {off.renderer} ({off.version})"
+        emit f"  View      : {view_name} ({width}x{height}, hud={draw_hud})"
+        emit f"  Time      : {prof.name} ({prof.id})"
+        emit f"  Triangles : {eng.total_tris} (opaque={eng.opaque_tris}, translucent={eng.water_tris})"
+        emit f"  Render ms : {render_ms} ms (glGetError={gl_err})"
+        emit f"  Saved     : {out_path}"
+    } finally {
+        if eng != none {
+            eng.free()
+        }
+        off.close()
+    }
+    return none
+}
+
+proc run_bench() {
+    emit "=== OMG-Craft: Sakura Highlands — Engine Benchmark ==="
+
+    # 1. Procedural World Generation + Baked 3D Lighting
+    alloc t0 := time_ms()
+    alloc w := world.World()
+    alloc world_ms := time_ms() - t0
+    alloc st := w.stats()
+    emit f"[1/5] World Gen (64x40x64)   : {world_ms} ms  (solid={st.solid_blocks}, lanterns={st.lanterns}, sakura={st.sakura_blocks}, water={st.water_blocks})"
+
+    # 2. Full 16-Chunk AO + Point-Light Meshing + Volumetric Clouds
+    alloc eng := Engine()
+    try {
+        alloc t1 := time_ms()
+        eng.world.mark_all_dirty()
+        alloc rebuilt := eng.rebuild_dirty_chunks()
+        alloc mesh_ms := time_ms() - t1
+        emit f"[2/5] 16-Chunk AO Mesher     : {mesh_ms} ms  (chunks={rebuilt}, tris={eng.total_tris}, opaque={eng.opaque_tris}, translucent={eng.water_tris})"
+
+        # 3. 1,000 Amanatides-Woo 3D DDA Voxel Raycasts
+        alloc t2 := time_ms()
+        alloc hits := 0
+        for i in 0..1000 {
+            alloc ang := float(i) * 0.0062831853
+            alloc dx := cos(ang)
+            alloc dy := -0.18 + 0.12 * sin(ang * 3.0)
+            alloc dz := sin(ang)
+            alloc res := eng.world.raycast(31.5, 18.5, 32.5, dx, dy, dz, 32.0)
+            if res != none {
+                hits += 1
+            }
+        }
+        alloc ray_ms := time_ms() - t2
+        emit f"[3/5] 1,000 DDA Raycasts     : {ray_ms} ms  (hits={hits}/1000)"
+
+        # 4. 10 Offscreen HD 960x540 OpenGL 3D Frames
+        alloc off := none
+        try {
+            off := glp.OffscreenGL(960, 540)
+            off.make_current()
+            # Warmup frame
+            eng.render_frame(off.gl, 960, 540, true)
+            off.gl.glFinish()
+
+            alloc t3 := time_ms()
+            for f in 0..10 {
+                eng.update(0.016)
+                eng.render_frame(off.gl, 960, 540, true)
+                off.gl.glFinish()
+            }
+            alloc gl_ms := time_ms() - t3
+            alloc avg_ms := float(gl_ms) / 10.0
+            emit f"[4/5] 10x OpenGL 960x540     : {gl_ms} ms  ({_fmt1(avg_ms)} ms/frame, renderer={off.renderer})"
+        } except err {
+            emit f"[4/5] Offscreen OpenGL       : skipped ({err})"
+        } finally {
+            if off != none {
+                off.close()
+            }
+        }
+
+        # 5. Procedural 22.05 kHz Japanese Audio Synthesis (1.0 s PCM + SFX)
+        alloc synth := audio.SakuraSynth(false)
+        try {
+            synth.play_mine()
+            synth.play_place()
+            synth.play_time_chime()
+            alloc t4 := time_ms()
+            alloc pcm := synth.render_samples(audio.SAMPLE_RATE)
+            alloc aud_ms := time_ms() - t4
+            alloc rt_x := aud_ms > 0 ? (1000.0 / float(aud_ms)) : 999.9
+            emit f"[5/5] Audio Synth (1.0s PCM) : {aud_ms} ms  ({length(pcm)} samples @ {audio.SAMPLE_RATE} Hz, {_fmt1(rt_x)}x realtime)"
+        } finally {
+            synth.close()
+        }
+    } finally {
+        eng.free()
+    }
+    return none
+}
+
+proc run_interactive(view_name, time_name, width, height, start_muted) {
+    alloc win := glp.Win32GLWindow(width, height, "OMG-Craft: Sakura Highlands")
+    alloc eng := none
+    alloc synth := none
+    try {
+        eng := Engine()
+        eng.apply_preset(view_name)
+        eng.set_time_of_day(time_name)
+
+        synth := audio.SakuraSynth(not start_muted)
+        if start_muted {
+            synth.muted := true
+        }
+
+        win.show()
+        win.make_current()
+
+        alloc last_ms := time_ms()
+        alloc fps_timer := last_ms
+        alloc fps_frames := 0
+        alloc fps_display := 60
+
+        alloc was_l_down := false
+        alloc was_r_down := false
+        alloc l_drag := 0.0
+        alloc r_drag := 0.0
+
+        # Refresh title immediately before entering frame loop
+        proc update_title() {
+            alloc prof := eng.current_profile()
+            alloc mode_lbl := eng.player.fly_mode ? "Fly" : "Walk"
+            alloc blk_lbl := world.block_name(eng.selected_block())
+            alloc aud_lbl := synth.muted ? "Muted" : "Audio"
+            alloc gpu_lbl := length(win.renderer) > 0 ? win.renderer : "OpenGL"
+            win.set_title(f"OMG-Craft: Sakura Highlands | {fps_display} FPS | {gpu_lbl} | {prof.name} | {mode_lbl} | [{eng.selected_slot + 1}] {blk_lbl} | {eng.total_tris} tris | {aud_lbl}")
+        }
+        update_title()
+
+        loop win.running {
+            if not win.poll_events() {
+                break
+            }
+
+            alloc now := time_ms()
+            alloc dt := float(now - last_ms) / 1000.0
+            last_ms := now
+            if dt < 0.001 {
+                dt := 0.001
+            } elif dt > 0.05 {
+                dt := 0.05
+            }
+
+            # Discrete key presses (hotbar, time-of-day, presets, fly, mute, quit)
+            alloc presses := win.consume_key_presses()
+            for vk in presses {
+                if vk == glp.VK_ESCAPE {
+                    win.running := false
+                    break
+                } elif vk >= glp.VK_1 and vk <= glp.VK_7 {
+                    eng.select_slot(vk - glp.VK_1)
+                } elif vk == glp.VK_T {
+                    eng.cycle_time_of_day(synth)
+                } elif vk == glp.VK_V {
+                    eng.cycle_preset()
+                } elif vk == glp.VK_R {
+                    eng.apply_preset("vista")
+                } elif vk == glp.VK_F {
+                    eng.player.toggle_fly(eng.world)
+                } elif vk == glp.VK_M {
+                    synth.toggle_mute()
+                }
+            }
+            if not win.running {
+                break
+            }
+
+            # Mouse drag look + crisp click-to-mine (LMB) / click-to-place (RMB)
+            alloc clicks := win.consume_clicks()
+            if win.mouse_dx != 0 or win.mouse_dy != 0 {
+                eng.player.look(float(win.mouse_dx) * 0.28, -float(win.mouse_dy) * 0.28)
+                alloc drag_step := abs(float(win.mouse_dx)) + abs(float(win.mouse_dy))
+                if win.lbutton_down {
+                    l_drag += drag_step
+                }
+                if win.rbutton_down {
+                    r_drag += drag_step
+                }
+            }
+
+            if win.lbutton_down and not was_l_down {
+                l_drag := 0.0
+            } elif not win.lbutton_down and was_l_down {
+                if l_drag < 6.0 {
+                    eng.mine_targeted(synth)
+                }
+            } elif not win.lbutton_down and clicks[0] > 0 {
+                eng.mine_targeted(synth)
+            }
+
+            if win.rbutton_down and not was_r_down {
+                r_drag := 0.0
+            } elif not win.rbutton_down and was_r_down {
+                if r_drag < 6.0 {
+                    eng.place_targeted(synth)
+                }
+            } elif not win.rbutton_down and clicks[1] > 0 {
+                eng.place_targeted(synth)
+            }
+
+            was_l_down := win.lbutton_down
+            was_r_down := win.rbutton_down
+
+            # Continuous arrow-key camera rotation
+            alloc look_spd := 95.0 * dt
+            alloc dyaw := 0.0
+            alloc dpitch := 0.0
+            if win.is_key_down(glp.VK_LEFT) { dyaw -= look_spd }
+            if win.is_key_down(glp.VK_RIGHT) { dyaw += look_spd }
+            if win.is_key_down(glp.VK_UP) { dpitch += look_spd * 0.8 }
+            if win.is_key_down(glp.VK_DOWN) { dpitch -= look_spd * 0.8 }
+            if dyaw != 0.0 or dpitch != 0.0 {
+                eng.player.look(dyaw, dpitch)
+            }
+
+            # Continuous WASD + Space / Shift movement
+            alloc fwd := 0.0
+            alloc rgt := 0.0
+            alloc upv := 0.0
+            if win.is_key_down(glp.VK_W) { fwd += 1.0 }
+            if win.is_key_down(glp.VK_S) { fwd -= 1.0 }
+            if win.is_key_down(glp.VK_D) { rgt += 1.0 }
+            if win.is_key_down(glp.VK_A) { rgt -= 1.0 }
+            if win.is_key_down(glp.VK_SPACE) { upv += 1.0 }
+            if win.is_key_down(glp.VK_SHIFT) or win.is_key_down(glp.VK_C) { upv -= 1.0 }
+
+            if eng.player.move(eng.world, fwd, rgt, upv, dt) {
+                synth.play_step()
+            }
+
+            # Advance particles, pump non-blocking Japanese synth & render 3D frame
+            eng.update(dt)
+            synth.tick()
+            eng.render_frame(win.gl, win.width, win.height, true)
+            win.swap_buffers()
+
+            # Update title bar stats every ~250 ms
+            fps_frames += 1
+            alloc elapsed_fps := time_ms() - fps_timer
+            if elapsed_fps >= 250 {
+                fps_display := round((float(fps_frames) * 1000.0) / float(elapsed_fps))
+                fps_frames := 0
+                fps_timer := time_ms()
+                update_title()
+            }
+
+            # Gentle ~60 FPS pacing so CPU stays cool while input stays ultra-snappy
+            alloc frame_used := time_ms() - now
+            if frame_used < 14 {
+                sleep_ms(14 - frame_used)
+            }
+        }
+    } finally {
+        if synth != none {
+            synth.close()
+        }
+        if eng != none {
+            eng.free()
+        }
+        win.close()
+    }
+    return none
+}
+
+proc _parse_pos_int(s, fallback) {
+    try {
+        alloc v := int(str.trim(s))
+        if v > 0 {
+            return v
+        }
+    } except {}
+    return fallback
+}
+
+proc main() {
+    alloc mode := "live"
+    alloc out_path := ""
+    alloc view_name := "vista"
+    alloc time_name := "sunset"
+    alloc width := 960
+    alloc height := 540
+    alloc draw_hud := false
+    alloc start_muted := false
+
+    alloc i := 1
+    alloc n := length(args)
+    loop i < n {
+        alloc a := args[i]
+        if a == "--help" or a == "-h" {
+            print_usage()
+            return 0
+        } elif a == "--bench" {
+            mode := "bench"
+            i += 1
+        } elif a == "--screenshot" and i + 1 < n {
+            mode := "screenshot"
+            out_path := args[i + 1]
+            i += 2
+        } elif a == "--view" and i + 1 < n {
+            view_name := str.to_lower(str.trim(args[i + 1]))
+            i += 2
+        } elif a == "--time" and i + 1 < n {
+            time_name := str.to_lower(str.trim(args[i + 1]))
+            i += 2
+        } elif a == "--width" and i + 1 < n {
+            width := _parse_pos_int(args[i + 1], 960)
+            i += 2
+        } elif a == "--height" and i + 1 < n {
+            height := _parse_pos_int(args[i + 1], 540)
+            i += 2
+        } elif a == "--hud" {
+            draw_hud := true
+            i += 1
+        } elif a == "--mute" {
+            start_muted := true
+            i += 1
+        } else {
+            exit_with_error(f"omgcraft: unknown or incomplete option '{a}' (use --help)")
+        }
+    }
+
+    if mode == "bench" {
+        run_bench()
+        return 0
+    }
+    if mode == "screenshot" {
+        if length(out_path) == 0 {
+            exit_with_error("omgcraft: --screenshot requires an output .ppm path")
+        }
+        run_screenshot(out_path, view_name, time_name, width, height, draw_hud)
+        return 0
+    }
+    run_interactive(view_name, time_name, width, height, start_muted)
+    return 0
+}
+
+# CLI Entry Guard: never auto-launch when imported by `omgcraft_test.omg`.
+if length(args) > 0 {
+    alloc _entry := str.to_lower(path.basename(args[0]))
+    if not str.contains(_entry, "_test") {
+        main()
+    }
+}
