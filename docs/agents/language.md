@@ -495,6 +495,7 @@ resolve in order: (1) relative to the importing file, (2) beside the
 running executable (`bin/std/`), (3) relative to `current_dir`, and
 (4) the parent of the executable's directory (`<repo>/std/`). Both
 `"std/str"` and `"std/str.omg"` resolve to the same cached module.
+OMG ships 17 zero-dependency pure-OMG standard library modules:
 
 | Module | What it provides |
 | ------ | ---------------- |
@@ -514,6 +515,7 @@ running executable (`bin/std/`), (3) relative to `current_dir`, and
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
 | `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers) |
+| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), plus `sizeof`, `alignof`, `libc` |
 
 ## Errors
 
@@ -649,6 +651,35 @@ There is no `write_file`: open, write, close.
 `audio_write(a, samples, from)`, `audio_played`, `audio_pause`,
 `audio_close`. Linux (X11, PulseAudio protocol) and Windows, on the VM
 or built to machine code; programs built through C raise ValueError. Details: [`docs/10-video.md`](../10-video.md).
+
+### Native C FFI
+
+| Call | Result |
+| ---- | ------ |
+| `ffi_open(path)` | load a shared library (`.dll` via `LoadLibraryW` on Windows; `.so`/`.dylib` via `dlopen` on POSIX `--target c`) and return an Int handle; failure raises ValueError |
+| `ffi_sym(lib, name)` | resolve an exported C symbol address (`GetProcAddress` / `dlsym`) as an Int pointer; missing symbol raises ValueError |
+| `ffi_call(fn_ptr, sig, args)` | call a C function with up to 6 typed arguments (`args` is a list). `sig` is `"<ret>:<t0>,<t1>,..."` (empty after `:` for 0 args) using type codes `void`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `ptr` (also accepts `none` as `NULL` and a byte list as zero-copy `uint8_t*`), and `str` |
+| `ffi_close(lib)` | unload a shared library (`FreeLibrary` / `dlclose`); returns `none` |
+| `ffi_alloc(size)` | allocate `size` bytes of zero-initialized native heap memory; returns an Int pointer |
+| `ffi_free(ptr)` | free memory from `ffi_alloc` (`0` is a no-op); returns `none` |
+| `ffi_read(ptr, kind, offset)` | read at `ptr + offset`: typed scalar (`"i8"`..`"u64"`, `"f32"`, `"f64"`, `"ptr"`), `"cstr"` (NUL-terminated string), or an Int byte count (returns a byte list) |
+| `ffi_write(ptr, kind, offset, value)` | write at `ptr + offset`: typed scalar (`"i8"`..`"u64"`, `"f32"`, `"f64"`, `"ptr"`), `"cstr"`, or `"bytes"` (byte list); returns `none` |
+
+Platform notes:
+- **Windows x86-64 (`--build`) & Windows VM (`bin/omg.exe`)**: full C FFI
+  via `LoadLibraryW`/`GetProcAddress`/`FreeLibrary`, `HeapAlloc`/`HeapFree`,
+  and zero-`libffi` raw-mode ABI dispatch.
+- **C back end (`--build --target c` on Windows, Linux, macOS)**: full C
+  FFI (`LoadLibraryW`/`dlopen` with `-ldl` on POSIX; zero-`libffi` dispatch
+  for Windows x64, System V AMD64, and AArch64).
+- **Static Linux x86-64 ELF (`--build` on Linux)**: `ffi_alloc`,
+  `ffi_free`, `ffi_read`, and `ffi_write` work natively; `ffi_open` and
+  `ffi_sym` raise a catchable `ValueError` pointing to `--target c`
+  because static Linux ELF executables have no `PT_INTERP`/dynamic loader.
+- **JavaScript (`--emit-js` / browser)**: all 8 `ffi_*` builtins raise a
+  catchable `ValueError`.
+- Higher-level OOP wrappers (`Library`, `Buffer`, ABI-aligned `Struct`)
+  live in `std/ffi`.
 
 ### Not builtins but special
 

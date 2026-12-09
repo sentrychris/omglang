@@ -19,6 +19,7 @@ cd "$(dirname "$0")/.."
 # expensive parity checks last so a quick fail surfaces fast.
 SUITES=(
     builtins
+    ffi
     driver
     repl
     syntax

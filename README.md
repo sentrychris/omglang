@@ -9,11 +9,12 @@ languages get put together end-to-end.
 OMG has the usual stuff every language has — variables, math, strings,
 lists, dictionaries, conditionals, loops, functions, first-class classes
 and inheritance, pipes (`|>`), comprehensions, `try`/`except`/`finally`,
-files, and a 16-module pure-OMG standard library — plus a self-hosted
-compiler with a bytecode peephole optimizer and native x86-64 (with
-inline SSE2 floats), C, and JavaScript back ends. It exists so I could
-see what it takes to build a working programming language, all the way
-up to writing OMG's own compiler **in OMG**.
+files, native C FFI (zero-`libffi` dynamic library calls, heap buffers,
+and C structs), and a 17-module pure-OMG standard library — plus a
+self-hosted compiler with a bytecode peephole optimizer and native
+x86-64 (with inline SSE2 floats), C, and JavaScript back ends. It exists
+so I could see what it takes to build a working programming language, all
+the way up to writing OMG's own compiler **in OMG**.
 
 You can try it without installing anything: the
 [playground](https://versyx.digital/omglang/playground/) runs OMG in
@@ -89,6 +90,7 @@ C compiler, no linker and no other language involved.
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
 | Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
+| Native C FFI (`ffi_*`, `std/ffi`)            | ✓ via `--target c` (static ELF: memory ops only) | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ (`--target c`) |
 
 OMG writes x86-64 machine code for Linux and Windows itself. Anywhere
 else it goes through C: `omg` there is built from one generated C file
@@ -933,7 +935,7 @@ facts x == 3            # AssertionError: assertion failed
 
 ## Standard library (`std/`)
 
-OMG ships a 16-module, zero-dependency standard library written in pure
+OMG ships a 17-module, zero-dependency standard library written in pure
 OMG under [`std/`](std/). Import any module directly with
 `import "std/<name>" as <alias>` (the `.omg` suffix is optional):
 
@@ -955,6 +957,7 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make` / `from_list` with `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` (IPv6, userinfo, ports) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, inline tables, multiline strings, Unicode escapes, radix ints) |
+| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` for 0–6 arg closures, `close`), `Buffer`, `Struct` / `StructInstance` (64-bit C ABI alignment, inline arrays), `sizeof`, `alignof`, `libc` |
 
 ```omg
 ;;;omg
@@ -1078,6 +1081,15 @@ Always available, no import needed.
 | `env_get(name)`                | value of environment variable `name` as a string, or `none` if unset |
 | `interrupted()`                | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
 | `executable_path()`            | path of the native OMG executable running the program, or `false` where there is none (in the browser) |
+| **Native C FFI**               | (zero-`libffi` dynamic C calls; full on Windows x64 and `--target c` on all OSes; static Linux ELF supports memory ops only; JS raises `ValueError`; see `std/ffi`) |
+| `ffi_open(path)`               | load a shared library (`.dll` via `LoadLibraryW`, `.so`/`.dylib` via `dlopen` on POSIX `--target c`); returns handle |
+| `ffi_sym(lib, name)`           | resolve an exported C symbol address (`GetProcAddress` / `dlsym`) as an int pointer |
+| `ffi_call(fn_ptr, sig, args)`  | call a C function with up to 6 typed args (`sig` = `"<ret>:<t0>,..."` with `void`, `i8`..`u64`, `f32`, `f64`, `ptr` [`none` → `NULL`, bytes → zero-copy `uint8_t*`], `str`) |
+| `ffi_close(lib)`               | unload a shared library (`FreeLibrary` / `dlclose`)   |
+| `ffi_alloc(size)`              | allocate `size` bytes of zero-initialized native heap memory; returns int pointer |
+| `ffi_free(ptr)`                | free memory from `ffi_alloc` (`0` is a no-op)         |
+| `ffi_read(ptr, kind, offset)`  | read typed scalar (`"i8"`..`"u64"`, `"f32"`, `"f64"`, `"ptr"`), `"cstr"`, or int byte count (returns byte list) at `ptr + offset` |
+| `ffi_write(ptr, kind, offset, value)` | write typed scalar, `"cstr"`, or `"bytes"` at `ptr + offset` |
 | **Reflection**                 |                                                       |
 | `type_of(v)`                   | what kind of value `v` is, as an int: `0` none, `1` bool, `2` int, `3` float, `4` string, `5` list, `6` dict, `7` proc |
 | `call_builtin(name, args)`     | call a builtin by name (advanced)                     |
@@ -1245,9 +1257,9 @@ omglang/
 │   └── browser/         entry points of the two web bundles
 │       ├── omg-web.omg      the playground: compiler + VM
 │       └── omg-explorer.omg the compiler explorer: + the C and JS back ends
-├── std/             16-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
+├── std/             17-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
 │                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`,
-│                    `cli`, `heap`, `set`, `url`, `toml`)
+│                    `cli`, `heap`, `set`, `url`, `toml`, `ffi`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),
 │                    and the runtime/stdlib copies they read (x64/, std/, omg_rt.h, omg_rt.js)
 ├── scripts/         build and check scripts
@@ -1279,6 +1291,11 @@ Some interesting starting points:
   pipeline combining `std/toml`, `std/cli`, `std/regex`, `std/set`,
   `std/heap`, `std/url`, `std/crypto`, and `std/json` with Wave 6 pipes
   and destructuring.
+- [`examples/ffi_demo.omg`](examples/ffi_demo.omg): native C FFI showcase
+  using `std/ffi` (`Library`, `Buffer`, ABI-aligned `Struct`) to call C
+  stdlib (`msvcrt.dll`/`libc`), plus live Win32 `kernel32.dll` APIs
+  (`GetTickCount64`, `GetSystemTime`, `GlobalMemoryStatusEx`) on Windows
+  and `libc`/`libm` on POSIX.
 - [`examples/donut.omg`](examples/donut.omg): Andy Sloane's spinning 3D
   ASCII donut, ported to OMG. Exercises the float kit and ANSI-escape
   animation — build it with `omg --build` for a smooth spin.

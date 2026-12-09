@@ -82,6 +82,7 @@
 #include <netdb.h>
 #include <signal.h>
 #include <sys/resource.h> /* getrlimit / setrlimit for the stack guard */
+#include <dlfcn.h>        /* dlopen / dlsym / dlclose for FFI */
 #endif
 
 typedef enum {
@@ -5313,6 +5314,484 @@ static Value omg_builtin_fork(void) {
 #endif
 }
 
+/* === Native C FFI ========================================================= */
+
+typedef enum {
+    OMG_FFI_VOID = 0,
+    OMG_FFI_I8   = 1,
+    OMG_FFI_U8   = 2,
+    OMG_FFI_I16  = 3,
+    OMG_FFI_U16  = 4,
+    OMG_FFI_I32  = 5,
+    OMG_FFI_U32  = 6,
+    OMG_FFI_I64  = 7,
+    OMG_FFI_U64  = 8,
+    OMG_FFI_PTR  = 9,
+    OMG_FFI_STR  = 10,
+    OMG_FFI_F32  = 11,
+    OMG_FFI_F64  = 12
+} omg_ffi_type;
+
+static int omg_ffi_has_nul(const OmgStr *s) {
+    return memchr(s->data, '\0', s->len) != NULL;
+}
+
+static int omg_ffi_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int omg_ffi_parse_type(const char *p, size_t n) {
+    while (n > 0 && omg_ffi_is_space(*p)) { p++; n--; }
+    while (n > 0 && omg_ffi_is_space(p[n - 1])) { n--; }
+    if (n == 2) {
+        if (memcmp(p, "i8", 2) == 0) return OMG_FFI_I8;
+        if (memcmp(p, "u8", 2) == 0) return OMG_FFI_U8;
+        return -1;
+    }
+    if (n == 3) {
+        if (memcmp(p, "i16", 3) == 0) return OMG_FFI_I16;
+        if (memcmp(p, "u16", 3) == 0) return OMG_FFI_U16;
+        if (memcmp(p, "i32", 3) == 0) return OMG_FFI_I32;
+        if (memcmp(p, "u32", 3) == 0) return OMG_FFI_U32;
+        if (memcmp(p, "i64", 3) == 0) return OMG_FFI_I64;
+        if (memcmp(p, "u64", 3) == 0) return OMG_FFI_U64;
+        if (memcmp(p, "f32", 3) == 0) return OMG_FFI_F32;
+        if (memcmp(p, "f64", 3) == 0) return OMG_FFI_F64;
+        if (memcmp(p, "ptr", 3) == 0) return OMG_FFI_PTR;
+        if (memcmp(p, "str", 3) == 0) return OMG_FFI_STR;
+        return -1;
+    }
+    if (n == 4 && memcmp(p, "void", 4) == 0) return OMG_FFI_VOID;
+    return -1;
+}
+
+static void omg_ffi_free_tmps(char *tmps[6]) {
+    for (int i = 0; i < 6; i++) {
+        if (tmps[i]) {
+            free(tmps[i]);
+            tmps[i] = NULL;
+        }
+    }
+}
+
+static Value omg_builtin_ffi_open(Value path) {
+    if (path.tag != OMG_STR) {
+        omg_panic("TypeError", "ffi_open() expects (path: str)");
+    }
+    if (path.v.s->len == 0 || omg_ffi_has_nul(path.v.s)) {
+        omg_panic("ValueError", "ffi_open: path must be a non-empty string without NUL bytes");
+    }
+#ifdef _WIN32
+    wchar_t *w = omg_os_wide(path.v.s->data);
+    if (!w) omg_panic("ValueError", "ffi_open: invalid UTF-8 path");
+    HMODULE h = LoadLibraryW(w);
+    DWORD err = h ? 0 : GetLastError();
+    free(w);
+    if (!h) {
+        omg_panicf("ValueError", "ffi_open: cannot load '%s' (os error %lu)",
+                   path.v.s->data, (unsigned long)err);
+    }
+    return omg_int((int64_t)(uintptr_t)h);
+#else
+    void *h = dlopen(path.v.s->data, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char *e = dlerror();
+        omg_panicf("ValueError", "ffi_open: cannot load '%s': %s",
+                   path.v.s->data, e ? e : "unknown error");
+    }
+    return omg_int((int64_t)(uintptr_t)h);
+#endif
+}
+
+static Value omg_builtin_ffi_sym(Value lib, Value name) {
+    if (lib.tag != OMG_INT || name.tag != OMG_STR) {
+        omg_panic("TypeError", "ffi_sym() expects (lib: int, name: str)");
+    }
+    if (lib.v.i == 0) {
+        omg_panic("ValueError", "ffi_sym: library handle is null");
+    }
+    if (name.v.s->len == 0 || omg_ffi_has_nul(name.v.s)) {
+        omg_panic("ValueError", "ffi_sym: symbol name must be a non-empty string without NUL bytes");
+    }
+#ifdef _WIN32
+    FARPROC fn = GetProcAddress((HMODULE)(uintptr_t)lib.v.i, name.v.s->data);
+    if (!fn) {
+        omg_panicf("ValueError", "ffi_sym: symbol '%s' not found", name.v.s->data);
+    }
+    return omg_int((int64_t)(uintptr_t)fn);
+#else
+    dlerror();
+    void *fn = dlsym((void *)(uintptr_t)lib.v.i, name.v.s->data);
+    if (!fn) {
+        const char *e = dlerror();
+        omg_panicf("ValueError", "ffi_sym: symbol '%s' not found: %s",
+                   name.v.s->data, e ? e : "not found");
+    }
+    return omg_int((int64_t)(uintptr_t)fn);
+#endif
+}
+
+static Value omg_builtin_ffi_close(Value lib) {
+    if (lib.tag != OMG_INT) {
+        omg_panic("TypeError", "ffi_close() expects (lib: int)");
+    }
+    if (lib.v.i != 0) {
+#ifdef _WIN32
+        FreeLibrary((HMODULE)(uintptr_t)lib.v.i);
+#else
+        dlclose((void *)(uintptr_t)lib.v.i);
+#endif
+    }
+    return omg_none();
+}
+
+static Value omg_builtin_ffi_alloc(Value size) {
+    if (size.tag != OMG_INT) {
+        omg_panic("TypeError", "ffi_alloc() expects (size: int)");
+    }
+    if (size.v.i <= 0 || size.v.i > 268435456LL) {
+        omg_panic("ValueError", "ffi_alloc: size must be between 1 and 268435456");
+    }
+    void *p = calloc(1, (size_t)size.v.i);
+    if (!p) {
+        omg_panic("ValueError", "ffi_alloc: allocation failed");
+    }
+    return omg_int((int64_t)(uintptr_t)p);
+}
+
+static Value omg_builtin_ffi_free(Value ptr) {
+    if (ptr.tag != OMG_INT) {
+        omg_panic("TypeError", "ffi_free() expects (ptr: int)");
+    }
+    if (ptr.v.i != 0) {
+        free((void *)(uintptr_t)ptr.v.i);
+    }
+    return omg_none();
+}
+
+static Value omg_builtin_ffi_read(Value ptr, Value kind, Value offset) {
+    if (ptr.tag != OMG_INT || offset.tag != OMG_INT || (kind.tag != OMG_STR && kind.tag != OMG_INT)) {
+        omg_panic("TypeError", "ffi_read() expects (ptr: int, kind: str | int, offset: int)");
+    }
+    if (ptr.v.i == 0) {
+        omg_panic("ValueError", "ffi_read: null pointer");
+    }
+    if (offset.v.i < 0) {
+        omg_panic("ValueError", "ffi_read: offset must be non-negative");
+    }
+    const unsigned char *addr = (const unsigned char *)(uintptr_t)ptr.v.i + (size_t)offset.v.i;
+    if (kind.tag == OMG_INT) {
+        if (kind.v.i < 0 || kind.v.i > 67108864LL) {
+            omg_panic("ValueError", "ffi_read: byte count must be between 0 and 67108864");
+        }
+        return omg_bytes_from(addr, (size_t)kind.v.i);
+    }
+    if (omg_ffi_has_nul(kind.v.s)) {
+        omg_panic("ValueError", "ffi_read: invalid type name");
+    }
+    const char *k = kind.v.s->data;
+    if (strcmp(k, "i8") == 0) { int8_t v; memcpy(&v, addr, 1); return omg_int((int64_t)v); }
+    if (strcmp(k, "u8") == 0) { return omg_int((int64_t)addr[0]); }
+    if (strcmp(k, "i16") == 0) { int16_t v; memcpy(&v, addr, 2); return omg_int((int64_t)v); }
+    if (strcmp(k, "u16") == 0) { uint16_t v; memcpy(&v, addr, 2); return omg_int((int64_t)v); }
+    if (strcmp(k, "i32") == 0) { int32_t v; memcpy(&v, addr, 4); return omg_int((int64_t)v); }
+    if (strcmp(k, "u32") == 0) { uint32_t v; memcpy(&v, addr, 4); return omg_int((int64_t)v); }
+    if (strcmp(k, "i64") == 0 || strcmp(k, "u64") == 0 || strcmp(k, "ptr") == 0) {
+        int64_t v; memcpy(&v, addr, 8); return omg_int(v);
+    }
+    if (strcmp(k, "f32") == 0) { float v; memcpy(&v, addr, 4); return omg_float((double)v); }
+    if (strcmp(k, "f64") == 0) { double v; memcpy(&v, addr, 8); return omg_float(v); }
+    if (strcmp(k, "cstr") == 0) { return omg_str((const char *)addr); }
+    omg_panicf("ValueError", "ffi_read: unknown type '%s'", k);
+    return omg_none();
+}
+
+static Value omg_builtin_ffi_write(Value ptr, Value kind, Value offset, Value val) {
+    if (ptr.tag != OMG_INT || kind.tag != OMG_STR || offset.tag != OMG_INT) {
+        omg_panic("TypeError", "ffi_write() expects (ptr: int, kind: str, offset: int, value)");
+    }
+    if (ptr.v.i == 0) {
+        omg_panic("ValueError", "ffi_write: null pointer");
+    }
+    if (offset.v.i < 0) {
+        omg_panic("ValueError", "ffi_write: offset must be non-negative");
+    }
+    if (omg_ffi_has_nul(kind.v.s)) {
+        omg_panic("ValueError", "ffi_write: invalid type name");
+    }
+    unsigned char *addr = (unsigned char *)(uintptr_t)ptr.v.i + (size_t)offset.v.i;
+    const char *k = kind.v.s->data;
+    if (strcmp(k, "i8") == 0 || strcmp(k, "u8") == 0) {
+        if (val.tag != OMG_INT) omg_panic("TypeError", "ffi_write: expected int for i8/u8");
+        uint8_t v = (uint8_t)val.v.i;
+        memcpy(addr, &v, 1);
+    } else if (strcmp(k, "i16") == 0 || strcmp(k, "u16") == 0) {
+        if (val.tag != OMG_INT) omg_panic("TypeError", "ffi_write: expected int for i16/u16");
+        uint16_t v = (uint16_t)val.v.i;
+        memcpy(addr, &v, 2);
+    } else if (strcmp(k, "i32") == 0 || strcmp(k, "u32") == 0) {
+        if (val.tag != OMG_INT) omg_panic("TypeError", "ffi_write: expected int for i32/u32");
+        uint32_t v = (uint32_t)val.v.i;
+        memcpy(addr, &v, 4);
+    } else if (strcmp(k, "i64") == 0 || strcmp(k, "u64") == 0) {
+        if (val.tag != OMG_INT) omg_panic("TypeError", "ffi_write: expected int for i64/u64");
+        int64_t v = val.v.i;
+        memcpy(addr, &v, 8);
+    } else if (strcmp(k, "ptr") == 0) {
+        int64_t v = 0;
+        if (val.tag == OMG_INT) v = val.v.i;
+        else if (val.tag != OMG_NONE) omg_panic("TypeError", "ffi_write: expected int or none for ptr");
+        memcpy(addr, &v, 8);
+    } else if (strcmp(k, "f32") == 0) {
+        float v = 0.0f;
+        if (val.tag == OMG_FLOAT) v = (float)val.v.f;
+        else if (val.tag == OMG_INT) v = (float)val.v.i;
+        else omg_panic("TypeError", "ffi_write: expected float or int for f32");
+        memcpy(addr, &v, 4);
+    } else if (strcmp(k, "f64") == 0) {
+        double v = 0.0;
+        if (val.tag == OMG_FLOAT) v = val.v.f;
+        else if (val.tag == OMG_INT) v = (double)val.v.i;
+        else omg_panic("TypeError", "ffi_write: expected float or int for f64");
+        memcpy(addr, &v, 8);
+    } else if (strcmp(k, "cstr") == 0) {
+        if (val.tag != OMG_STR) omg_panic("TypeError", "ffi_write: expected str for cstr");
+        if (omg_ffi_has_nul(val.v.s)) omg_panic("ValueError", "ffi_write: cstr cannot contain NUL bytes");
+        if (val.v.s->len > 0) memcpy(addr, val.v.s->data, val.v.s->len);
+        addr[val.v.s->len] = '\0';
+    } else if (strcmp(k, "bytes") == 0) {
+        if (val.tag != OMG_BYTES) omg_panic("TypeError", "ffi_write: expected byte list for bytes");
+        if (val.v.y->len > 0) memcpy(addr, val.v.y->data, (size_t)val.v.y->len);
+    } else {
+        omg_panicf("ValueError", "ffi_write: unknown type '%s'", k);
+    }
+    return omg_none();
+}
+
+#if defined(_WIN32) && defined(__x86_64__)
+#define OMG_FFI_WIN_DISP(RET_TY, T0, T1, T2, T3, V0, V1, V2, V3) \
+    ((RET_TY (*)(T0, T1, T2, T3, int64_t, int64_t))(uintptr_t)fn_addr)(V0, V1, V2, V3, a[4], a[5])
+#define OMG_FFI_WIN_SWITCH(RET_TY, OUT_VAR) \
+    switch (win_fmask) { \
+        case  0: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, int64_t, int64_t, int64_t, a[0], a[1], a[2], a[3]); break; \
+        case  1: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  int64_t, int64_t, int64_t, f[0], a[1], a[2], a[3]); break; \
+        case  2: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, double,  int64_t, int64_t, a[0], f[1], a[2], a[3]); break; \
+        case  3: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  double,  int64_t, int64_t, f[0], f[1], a[2], a[3]); break; \
+        case  4: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, int64_t, double,  int64_t, a[0], a[1], f[2], a[3]); break; \
+        case  5: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  int64_t, double,  int64_t, f[0], a[1], f[2], a[3]); break; \
+        case  6: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, double,  double,  int64_t, a[0], f[1], f[2], a[3]); break; \
+        case  7: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  double,  double,  int64_t, f[0], f[1], f[2], a[3]); break; \
+        case  8: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, int64_t, int64_t, double,  a[0], a[1], a[2], f[3]); break; \
+        case  9: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  int64_t, int64_t, double,  f[0], a[1], a[2], f[3]); break; \
+        case 10: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, double,  int64_t, double,  a[0], f[1], a[2], f[3]); break; \
+        case 11: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  double,  int64_t, double,  f[0], f[1], a[2], f[3]); break; \
+        case 12: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, int64_t, double,  double,  a[0], a[1], f[2], f[3]); break; \
+        case 13: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  int64_t, double,  double,  f[0], a[1], f[2], f[3]); break; \
+        case 14: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, int64_t, double,  double,  double,  a[0], f[1], f[2], f[3]); break; \
+        default: OUT_VAR = OMG_FFI_WIN_DISP(RET_TY, double,  double,  double,  double,  f[0], f[1], f[2], f[3]); break; \
+    }
+#elif defined(__x86_64__) || defined(__aarch64__)
+typedef int64_t (*OmgFfiSysVIntFn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                   double, double, double, double, double, double);
+typedef double  (*OmgFfiSysVF64Fn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                   double, double, double, double, double, double);
+typedef float   (*OmgFfiSysVF32Fn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                   double, double, double, double, double, double);
+#endif
+
+static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
+    if (fn_ptr.tag != OMG_INT || sig.tag != OMG_STR || args.tag != OMG_LIST) {
+        omg_panic("TypeError", "ffi_call() expects (fn_ptr: int, sig: str, args: list)");
+    }
+    if (fn_ptr.v.i == 0) {
+        omg_panic("ValueError", "ffi_call: null function pointer");
+    }
+    OmgList *al = args.v.l;
+    if (al->len > 6) {
+        omg_panic("ValueError", "ffi_call: at most 6 arguments are supported");
+    }
+    if (omg_ffi_has_nul(sig.v.s)) {
+        omg_panic("ValueError", "ffi_call: signature cannot contain NUL bytes");
+    }
+    const char *sp = sig.v.s->data;
+    size_t slen = sig.v.s->len;
+    const char *colon = (const char *)memchr(sp, ':', slen);
+    if (!colon) {
+        omg_panic("ValueError", "ffi_call: signature must have '<ret>:<args>' format");
+    }
+    int ret_ty = omg_ffi_parse_type(sp, (size_t)(colon - sp));
+    if (ret_ty < 0) {
+        omg_panic("ValueError", "ffi_call: unknown return type in signature");
+    }
+    const char *ap = colon + 1;
+    size_t alen = slen - (size_t)(colon - sp) - 1;
+    while (alen > 0 && omg_ffi_is_space(*ap)) { ap++; alen--; }
+    while (alen > 0 && omg_ffi_is_space(ap[alen - 1])) { alen--; }
+
+    int arg_tys[6];
+    int n_sig = 0;
+    if (alen > 0) {
+        size_t start = 0;
+        for (size_t k = 0; k <= alen; k++) {
+            if (k == alen || ap[k] == ',') {
+                if (n_sig >= 6) {
+                    omg_panic("ValueError", "ffi_call: at most 6 arguments are supported");
+                }
+                int aty = omg_ffi_parse_type(ap + start, k - start);
+                if (aty <= 0) {
+                    omg_panic("ValueError", "ffi_call: invalid argument type in signature");
+                }
+                arg_tys[n_sig++] = aty;
+                start = k + 1;
+            }
+        }
+    }
+    if (al->len != n_sig) {
+        omg_panicf("ValueError", "ffi_call: expected %d argument(s), got %d", n_sig, al->len);
+    }
+
+    int64_t a[6] = {0, 0, 0, 0, 0, 0};
+    double f[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    int64_t gp_args[6] = {0, 0, 0, 0, 0, 0};
+    double fp_args[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    int gp_n = 0, fp_n = 0, win_fmask = 0;
+    char *tmp_strs[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+
+    for (int i = 0; i < n_sig; i++) {
+        Value av = al->items[i];
+        int aty = arg_tys[i];
+        if (aty == OMG_FFI_F64) {
+            double dv = 0.0;
+            if (av.tag == OMG_FLOAT) dv = av.v.f;
+            else if (av.tag == OMG_INT) dv = (double)av.v.i;
+            else { omg_ffi_free_tmps(tmp_strs); omg_panic("TypeError", "ffi_call: expected float or int for f64 argument"); }
+            int64_t bits = 0;
+            memcpy(&bits, &dv, sizeof(bits));
+            a[i] = bits;
+            f[i] = dv;
+            fp_args[fp_n++] = dv;
+            if (i < 4) win_fmask |= (1 << i);
+        } else if (aty == OMG_FFI_F32) {
+            float fv = 0.0f;
+            if (av.tag == OMG_FLOAT) fv = (float)av.v.f;
+            else if (av.tag == OMG_INT) fv = (float)av.v.i;
+            else { omg_ffi_free_tmps(tmp_strs); omg_panic("TypeError", "ffi_call: expected float or int for f32 argument"); }
+            uint32_t fb = 0;
+            memcpy(&fb, &fv, sizeof(fb));
+            uint64_t u = (uint64_t)fb;
+            double dslot = 0.0;
+            memcpy(&dslot, &u, sizeof(dslot));
+            a[i] = (int64_t)u;
+            f[i] = dslot;
+            fp_args[fp_n++] = dslot;
+            if (i < 4) win_fmask |= (1 << i);
+        } else if (aty == OMG_FFI_PTR) {
+            int64_t pv = 0;
+            if (av.tag == OMG_INT) pv = av.v.i;
+            else if (av.tag == OMG_NONE) pv = 0;
+            else if (av.tag == OMG_BYTES) pv = (int64_t)(uintptr_t)av.v.y->data;
+            else { omg_ffi_free_tmps(tmp_strs); omg_panic("TypeError", "ffi_call: expected int, none, or byte list for ptr argument"); }
+            a[i] = pv;
+            gp_args[gp_n++] = pv;
+        } else if (aty == OMG_FFI_STR) {
+            int64_t sv = 0;
+            if (av.tag == OMG_NONE) {
+                sv = 0;
+            } else if (av.tag == OMG_STR) {
+                if (omg_ffi_has_nul(av.v.s)) {
+                    omg_ffi_free_tmps(tmp_strs);
+                    omg_panic("ValueError", "ffi_call: str argument cannot contain NUL bytes");
+                }
+                size_t sl = av.v.s->len;
+                char *cp = (char *)malloc(sl + 1);
+                if (!cp) {
+                    omg_ffi_free_tmps(tmp_strs);
+                    omg_panic("ValueError", "ffi_call: out of memory");
+                }
+                if (sl > 0) memcpy(cp, av.v.s->data, sl);
+                cp[sl] = '\0';
+                tmp_strs[i] = cp;
+                sv = (int64_t)(uintptr_t)cp;
+            } else {
+                omg_ffi_free_tmps(tmp_strs);
+                omg_panic("TypeError", "ffi_call: expected str or none for str argument");
+            }
+            a[i] = sv;
+            gp_args[gp_n++] = sv;
+        } else {
+            if (av.tag != OMG_INT) {
+                omg_ffi_free_tmps(tmp_strs);
+                omg_panic("TypeError", "ffi_call: expected int for integer argument");
+            }
+            int64_t iv = av.v.i;
+            if (aty == OMG_FFI_I8)       iv = (int64_t)(int8_t)(iv & 0xFF);
+            else if (aty == OMG_FFI_U8)  iv = (int64_t)(uint8_t)(iv & 0xFF);
+            else if (aty == OMG_FFI_I16) iv = (int64_t)(int16_t)(iv & 0xFFFF);
+            else if (aty == OMG_FFI_U16) iv = (int64_t)(uint16_t)(iv & 0xFFFF);
+            else if (aty == OMG_FFI_I32) iv = (int64_t)(int32_t)(iv & 0xFFFFFFFFULL);
+            else if (aty == OMG_FFI_U32) iv = (int64_t)(uint32_t)(iv & 0xFFFFFFFFULL);
+            a[i] = iv;
+            gp_args[gp_n++] = iv;
+        }
+    }
+
+    uintptr_t fn_addr = (uintptr_t)fn_ptr.v.i;
+    int64_t raw_ret = 0;
+    double f64_ret = 0.0;
+    float f32_ret = 0.0f;
+
+#if defined(_WIN32) && defined(__x86_64__)
+    (void)gp_args; (void)fp_args; (void)gp_n; (void)fp_n;
+    if (ret_ty == OMG_FFI_F64) {
+        OMG_FFI_WIN_SWITCH(double, f64_ret)
+    } else if (ret_ty == OMG_FFI_F32) {
+        OMG_FFI_WIN_SWITCH(float, f32_ret)
+    } else {
+        OMG_FFI_WIN_SWITCH(int64_t, raw_ret)
+    }
+#elif defined(__x86_64__) || defined(__aarch64__)
+    (void)a; (void)f; (void)win_fmask; (void)gp_n; (void)fp_n;
+    if (ret_ty == OMG_FFI_F64) {
+        f64_ret = ((OmgFfiSysVF64Fn)fn_addr)(
+            gp_args[0], gp_args[1], gp_args[2], gp_args[3], gp_args[4], gp_args[5],
+            fp_args[0], fp_args[1], fp_args[2], fp_args[3], fp_args[4], fp_args[5]);
+    } else if (ret_ty == OMG_FFI_F32) {
+        f32_ret = ((OmgFfiSysVF32Fn)fn_addr)(
+            gp_args[0], gp_args[1], gp_args[2], gp_args[3], gp_args[4], gp_args[5],
+            fp_args[0], fp_args[1], fp_args[2], fp_args[3], fp_args[4], fp_args[5]);
+    } else {
+        raw_ret = ((OmgFfiSysVIntFn)fn_addr)(
+            gp_args[0], gp_args[1], gp_args[2], gp_args[3], gp_args[4], gp_args[5],
+            fp_args[0], fp_args[1], fp_args[2], fp_args[3], fp_args[4], fp_args[5]);
+    }
+#else
+    (void)f; (void)win_fmask; (void)gp_args; (void)fp_args; (void)gp_n;
+    if (fp_n > 0 || ret_ty == OMG_FFI_F32 || ret_ty == OMG_FFI_F64) {
+        omg_ffi_free_tmps(tmp_strs);
+        omg_panic("ValueError", "ffi_call: floating-point FFI is not supported on this architecture");
+    }
+    raw_ret = ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))fn_addr)(
+        a[0], a[1], a[2], a[3], a[4], a[5]);
+#endif
+
+    if (ret_ty == OMG_FFI_STR) {
+        Value out = (raw_ret == 0) ? omg_none() : omg_str((const char *)(uintptr_t)raw_ret);
+        omg_ffi_free_tmps(tmp_strs);
+        return out;
+    }
+    omg_ffi_free_tmps(tmp_strs);
+    if (ret_ty == OMG_FFI_VOID) return omg_none();
+    if (ret_ty == OMG_FFI_F64)  return omg_float(f64_ret);
+    if (ret_ty == OMG_FFI_F32)  return omg_float((double)f32_ret);
+    if (ret_ty == OMG_FFI_I8)   return omg_int((int64_t)(int8_t)(raw_ret & 0xFF));
+    if (ret_ty == OMG_FFI_U8)   return omg_int((int64_t)(uint8_t)(raw_ret & 0xFF));
+    if (ret_ty == OMG_FFI_I16)  return omg_int((int64_t)(int16_t)(raw_ret & 0xFFFF));
+    if (ret_ty == OMG_FFI_U16)  return omg_int((int64_t)(uint16_t)(raw_ret & 0xFFFF));
+    if (ret_ty == OMG_FFI_I32)  return omg_int((int64_t)(int32_t)(raw_ret & 0xFFFFFFFFULL));
+    if (ret_ty == OMG_FFI_U32)  return omg_int((int64_t)(uint32_t)(raw_ret & 0xFFFFFFFFULL));
+    return omg_int(raw_ret);
+}
+
 /* === Reflective dispatch ================================================== */
 
 /* call_builtin(name, args_list) — dispatch to another builtin by name.
@@ -5401,6 +5880,10 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "pty_spawn") == 0)       return omg_builtin_pty_spawn(a[0]);
         if (strcmp(n, "pty_read") == 0)        return omg_builtin_pty_read(a[0]);
         if (strcmp(n, "pty_close") == 0)       return omg_builtin_pty_close(a[0]);
+        if (strcmp(n, "ffi_open") == 0)        return omg_builtin_ffi_open(a[0]);
+        if (strcmp(n, "ffi_close") == 0)       return omg_builtin_ffi_close(a[0]);
+        if (strcmp(n, "ffi_alloc") == 0)       return omg_builtin_ffi_alloc(a[0]);
+        if (strcmp(n, "ffi_free") == 0)        return omg_builtin_ffi_free(a[0]);
     }
     if (argc == 2) {
         if (strcmp(n, "pow") == 0)        return omg_builtin_pow(a[0], a[1]);
@@ -5432,6 +5915,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_title") == 0) return omg_builtin_window_title(a[0], a[1]);
         if (strcmp(n, "window_cursor") == 0) return omg_builtin_window_cursor(a[0], a[1]);
         if (strcmp(n, "clipboard_set") == 0) return omg_builtin_clipboard_set(a[0], a[1]);
+        if (strcmp(n, "ffi_sym") == 0)       return omg_builtin_ffi_sym(a[0], a[1]);
     }
     if (argc == 3) {
         if (strcmp(n, "pty_resize") == 0) return omg_builtin_pty_resize(a[0], a[1], a[2]);
@@ -5441,6 +5925,11 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_draw") == 0) return omg_builtin_window_draw(a[0], a[1], a[2]);
         if (strcmp(n, "audio_write") == 0) return omg_builtin_audio_write(a[0], a[1], a[2]);
         if (strcmp(n, "str_find") == 0)    return omg_builtin_str_find3(a[0], a[1], a[2]);
+        if (strcmp(n, "ffi_call") == 0)    return omg_builtin_ffi_call(a[0], a[1], a[2]);
+        if (strcmp(n, "ffi_read") == 0)    return omg_builtin_ffi_read(a[0], a[1], a[2]);
+    }
+    if (argc == 4) {
+        if (strcmp(n, "ffi_write") == 0)   return omg_builtin_ffi_write(a[0], a[1], a[2], a[3]);
     }
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);

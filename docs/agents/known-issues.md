@@ -15,6 +15,7 @@ add a conformance case.
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | no |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
+| Native C FFI (`ffi_*`) | matches host `omg` build (full on Windows & C builds; memory ops only on static Linux ELF) | Windows: full; static Linux ELF: `ffi_alloc`/`ffi_free`/`ffi_read`/`ffi_write` only (`ffi_open`/`ffi_sym` raise ValueError → use `--target c`) | full (Windows, Linux, macOS; `-ldl` on POSIX) | no (ValueError) |
 
 Deep recursion fails cleanly everywhere with a catchable RuntimeError.
 The text after the error kind differs between back ends; tests compare
@@ -26,6 +27,13 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 - No TLS in the runtime (the browser does TLS in OMG) and no
   `tcp_shutdown`.
+- Native C FFI on static Linux x86-64 ELF: `ffi_alloc`, `ffi_free`,
+  `ffi_read`, and `ffi_write` work natively, while `ffi_open` and
+  `ffi_sym` raise a catchable `ValueError` pointing to `--target c`
+  because static Linux ELF executables have no `PT_INTERP`/dynamic
+  loader. Windows x86-64 builds (and `bin/omg.exe`) and `--target c`
+  builds on all OSes support full C FFI (up to 6 typed arguments,
+  zero-`libffi`).
 - `pow`, `sin`, `cos`, `tan` and `log` use x87 instructions and can
   differ from libm in the last digit; `tan(1.0)` differs by one ulp
   between the Linux and Windows runtimes. Tests print such results

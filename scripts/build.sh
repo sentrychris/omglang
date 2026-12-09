@@ -76,7 +76,7 @@ if [ -n "$WINDOWS" ]; then
 else
     EXE=
     CC_CANDIDATES="cc"
-    LINK_FLAGS="-lm"
+    LINK_FLAGS="-lm -ldl"
 fi
 OMG_BIN="$BIN_DIR/omg$EXE"
 RUST_OMG="rust/target/release/omg$EXE"

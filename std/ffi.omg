@@ -1,0 +1,578 @@
+;;;omg
+
+# std/ffi.omg — Idiomatic OOP C Foreign Function Interface for OMG.
+#
+# Zero-dependency pure-OMG wrapper over OMG's native `ffi_*` builtins providing:
+#   - `sizeof(kind)`, `alignof(kind)`, `sig_arity(sig)` — 64-bit C ABI helpers
+#   - `Library`        — shared library handle with cached symbol lookup & exact-arity `bind()`
+#   - `Buffer`         — managed native heap memory with typed `read`/`write`, `bytes`, `cstr`
+#   - `Struct`         — automatic 64-bit C ABI struct layout (alignment, padding, inline arrays)
+#   - `StructInstance` — typed field access (`get`, `set`, `to_dict`) & owned/borrowed lifecycle
+#   - Top-level helpers: `open`, `buffer`, `from_bytes`, `from_cstr`, `struct_def`,
+#     `is_windows`, `libc`.
+
+alloc _TYPE_SIZES := freeze({
+    i8: 1,
+    u8: 1,
+    i16: 2,
+    u16: 2,
+    i32: 4,
+    u32: 4,
+    f32: 4,
+    i64: 8,
+    u64: 8,
+    f64: 8,
+    ptr: 8,
+    str: 8,
+})
+
+proc _is_space_byte(b) {
+    return b == 32 or b == 9 or b == 13 or b == 10
+}
+
+proc _trim_slice(raw, start, end) {
+    alloc lo := start
+    alloc hi := end
+    loop lo < hi and _is_space_byte(raw[lo]) {
+        lo += 1
+    }
+    loop hi > lo and _is_space_byte(raw[hi - 1]) {
+        hi -= 1
+    }
+    return bytes_to_string(raw[lo:hi])
+}
+
+# Return the byte size of a scalar C FFI type on 64-bit platforms:
+#   i8/u8: 1, i16/u16: 2, i32/u32/f32: 4, i64/u64/f64/ptr/str: 8.
+# Raises TypeError if `kind` is not a string, or ValueError for unknown types.
+proc sizeof(kind) {
+    if type_of(kind) != 4 {
+        _omg_vm_type_error_handle("ffi.sizeof: type name must be a string")
+    }
+    if not has_key(_TYPE_SIZES, kind) {
+        _omg_vm_value_error_handle(f"ffi.sizeof: unknown FFI type '{kind}'")
+    }
+    return _TYPE_SIZES[kind]
+}
+
+# Return the natural 64-bit C ABI alignment (in bytes) of a scalar FFI type.
+# Raises TypeError if `kind` is not a string, or ValueError for unknown types.
+proc alignof(kind) {
+    if type_of(kind) != 4 {
+        _omg_vm_type_error_handle("ffi.alignof: type name must be a string")
+    }
+    if not has_key(_TYPE_SIZES, kind) {
+        _omg_vm_value_error_handle(f"ffi.alignof: unknown FFI type '{kind}'")
+    }
+    return _TYPE_SIZES[kind]
+}
+
+# Parse and validate a C FFI signature string `"ret:t0,t1,..."` and return the
+# number of argument types after `:` (0 for `"void:"` or `"i32:"`).
+# Raises TypeError if `sig` is not a string, or ValueError if malformed.
+proc sig_arity(sig) {
+    if type_of(sig) != 4 {
+        _omg_vm_type_error_handle("ffi.sig_arity: signature must be a string")
+    }
+    alloc raw := string_bytes(sig)
+    alloc n := length(raw)
+    alloc colon := -1
+    for i in 0..n {
+        alloc b := raw[i]
+        if b == 0 {
+            _omg_vm_value_error_handle("ffi.sig_arity: signature cannot contain NUL bytes")
+        }
+        if b == 58 and colon < 0 {
+            colon := i
+        }
+    }
+    if colon < 0 {
+        _omg_vm_value_error_handle("ffi.sig_arity: signature must have '<ret>:<args>' format")
+    }
+    alloc ret_s := _trim_slice(raw, 0, colon)
+    if ret_s != "void" and not has_key(_TYPE_SIZES, ret_s) {
+        _omg_vm_value_error_handle(f"ffi.sig_arity: unknown return type '{ret_s}'")
+    }
+    alloc lo := colon + 1
+    alloc hi := n
+    loop lo < hi and _is_space_byte(raw[lo]) {
+        lo += 1
+    }
+    loop hi > lo and _is_space_byte(raw[hi - 1]) {
+        hi -= 1
+    }
+    if lo == hi {
+        return 0
+    }
+    alloc count := 0
+    alloc seg := lo
+    for k in lo..=hi {
+        if k == hi or raw[k] == 44 {
+            alloc arg_s := _trim_slice(raw, seg, k)
+            if not has_key(_TYPE_SIZES, arg_s) {
+                _omg_vm_value_error_handle(f"ffi.sig_arity: invalid argument type '{arg_s}'")
+            }
+            count += 1
+            seg := k + 1
+        }
+    }
+    return count
+}
+
+# Handle to a dynamically loaded native shared library (`.dll` / `.so` / `.dylib`).
+# Caches resolved symbol addresses and produces exact-arity OMG procs via `bind()`.
+class Library {
+    # Load the shared library at `path` via `ffi_open`.
+    proc init(path) {
+        alloc h := ffi_open(path)
+        self.path := path
+        self.handle := h
+        self.closed := false
+        self._syms := {}
+    }
+
+    # Resolve and cache the raw address of exported symbol `name`.
+    # Raises ValueError if the library has been closed or symbol is missing.
+    proc sym(name) {
+        if self.closed {
+            _omg_vm_value_error_handle("ffi.Library.sym: library is closed")
+        }
+        if type_of(name) != 4 {
+            _omg_vm_type_error_handle("ffi.Library.sym: symbol name must be a string")
+        }
+        if has_key(self._syms, name) {
+            return self._syms[name]
+        }
+        alloc fp := ffi_sym(self.handle, name)
+        self._syms[name] := fp
+        return fp
+    }
+
+    # Resolve symbol `name` and invoke it with signature `sig` and argument list `args`.
+    proc call(name, sig, args) {
+        alloc fp := self.sym(name)
+        return ffi_call(fp, sig, args)
+    }
+
+    # Resolve symbol `name` and return an exact-arity OMG proc (0..6 parameters)
+    # matching `sig_arity(sig)`.
+    proc bind(name, sig) {
+        alloc fp := self.sym(name)
+        alloc s := sig
+        alloc arity := sig_arity(s)
+        alloc wrapped := none
+        if arity == 0 {
+            wrapped := proc() { return ffi_call(fp, s, []) }
+        } elif arity == 1 {
+            wrapped := proc(a0) { return ffi_call(fp, s, [a0]) }
+        } elif arity == 2 {
+            wrapped := proc(a0, a1) { return ffi_call(fp, s, [a0, a1]) }
+        } elif arity == 3 {
+            wrapped := proc(a0, a1, a2) { return ffi_call(fp, s, [a0, a1, a2]) }
+        } elif arity == 4 {
+            wrapped := proc(a0, a1, a2, a3) { return ffi_call(fp, s, [a0, a1, a2, a3]) }
+        } elif arity == 5 {
+            wrapped := proc(a0, a1, a2, a3, a4) { return ffi_call(fp, s, [a0, a1, a2, a3, a4]) }
+        } elif arity == 6 {
+            wrapped := proc(a0, a1, a2, a3, a4, a5) { return ffi_call(fp, s, [a0, a1, a2, a3, a4, a5]) }
+        } else {
+            _omg_vm_value_error_handle(f"ffi.Library.bind: at most 6 arguments are supported, got {arity}")
+        }
+        return wrapped
+    }
+
+    # Close the library handle (idempotent).
+    proc close() {
+        if not self.closed {
+            alloc h := self.handle
+            self.closed := true
+            self.handle := 0
+            self._syms := {}
+            if h != 0 {
+                ffi_close(h)
+            }
+        }
+        return none
+    }
+}
+
+# Managed zero-initialized native heap buffer allocated via `ffi_alloc`.
+class Buffer {
+    # Allocate `size` zero-initialized native bytes.
+    proc init(size) {
+        alloc p := ffi_alloc(size)
+        self.ptr := p
+        self.size := size
+        self.freed := false
+    }
+
+    # Allocate a native buffer initialized with the bytes of `b` (byte list or list of bytes).
+    # For an empty sequence, allocates 1 byte backing storage while reporting `size == 0`.
+    static proc from_bytes(b) {
+        if type_of(b) != 5 {
+            _omg_vm_type_error_handle("ffi.Buffer.from_bytes: expected a byte list")
+        }
+        alloc raw := to_bytes(b)
+        alloc n := length(raw)
+        alloc alloc_n := n > 0 ? n : 1
+        alloc buf := Buffer(alloc_n)
+        if n > 0 {
+            ffi_write(buf.ptr, "bytes", 0, raw)
+        }
+        buf.size := n
+        return buf
+    }
+
+    # Allocate a NUL-terminated native C-string buffer from UTF-8 OMG string `s`.
+    # Raises TypeError if `s` is not a string, or ValueError if `s` contains NUL bytes.
+    static proc from_cstr(s) {
+        if type_of(s) != 4 {
+            _omg_vm_type_error_handle("ffi.Buffer.from_cstr: expected a string")
+        }
+        if str_find(s, "\0") >= 0 {
+            _omg_vm_value_error_handle("ffi.Buffer.from_cstr: string cannot contain NUL bytes")
+        }
+        alloc n := length(to_bytes(s)) + 1
+        alloc buf := Buffer(n)
+        ffi_write(buf.ptr, "cstr", 0, s)
+        return buf
+    }
+
+    # Read a typed scalar, C string (`"cstr"`), or `kind` raw bytes at `offset`.
+    proc read(kind, offset) {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.Buffer.read: buffer has been freed")
+        }
+        return ffi_read(self.ptr, kind, offset)
+    }
+
+    # Write a typed value `val` of `kind` at `offset`.
+    proc write(kind, offset, val) {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.Buffer.write: buffer has been freed")
+        }
+        ffi_write(self.ptr, kind, offset, val)
+        return none
+    }
+
+    # Copy the buffer's `self.size` bytes into an OMG byte list.
+    proc bytes() {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.Buffer.bytes: buffer has been freed")
+        }
+        if self.size == 0 {
+            return to_bytes("")
+        }
+        return ffi_read(self.ptr, self.size, 0)
+    }
+
+    # Read a NUL-terminated UTF-8 string starting at offset 0.
+    proc cstr() {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.Buffer.cstr: buffer has been freed")
+        }
+        return ffi_read(self.ptr, "cstr", 0)
+    }
+
+    # Release the underlying native allocation (idempotent).
+    proc free() {
+        if not self.freed {
+            alloc p := self.ptr
+            self.freed := true
+            self.ptr := 0
+            if p != 0 {
+                ffi_free(p)
+            }
+        }
+        return none
+    }
+}
+
+# Concrete instance of a `Struct` layout backed by a native memory pointer.
+class StructInstance {
+    # Bind `layout` to native address `ptr`. When `owned` is true, `free()` releases `ptr`.
+    proc init(layout, ptr, owned) {
+        if type_of(ptr) != 2 {
+            _omg_vm_type_error_handle("ffi.StructInstance: ptr must be an integer address")
+        }
+        if ptr == 0 {
+            _omg_vm_value_error_handle("ffi.StructInstance: null pointer")
+        }
+        self.layout := layout
+        self.ptr := ptr
+        self.size := layout.size
+        self.owned := owned ? true : false
+        self.freed := false
+    }
+
+    # Read the named field according to its computed ABI offset and type.
+    # For inline arrays (`count > 1`): returns a byte list for `"u8"`, or a list of scalars otherwise.
+    proc get(field) {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.StructInstance.get: struct instance has been freed")
+        }
+        if type_of(field) != 4 {
+            _omg_vm_type_error_handle("ffi.StructInstance.get: field name must be a string")
+        }
+        alloc off := self.layout.offset_of(field)
+        alloc kind := self.layout.kinds[field]
+        alloc cnt := self.layout.counts[field]
+        if cnt == 1 {
+            if kind == "str" {
+                alloc sp := ffi_read(self.ptr, "ptr", off)
+                if sp == 0 {
+                    return none
+                }
+                return ffi_read(sp, "cstr", 0)
+            }
+            return ffi_read(self.ptr, kind, off)
+        }
+        if kind == "u8" {
+            return ffi_read(self.ptr, cnt, off)
+        }
+        alloc elem_sz := sizeof(kind)
+        alloc out := []
+        for i in 0..cnt {
+            alloc elem_off := off + i * elem_sz
+            if kind == "str" {
+                alloc sp := ffi_read(self.ptr, "ptr", elem_off)
+                append(out, sp == 0 ? none : ffi_read(sp, "cstr", 0))
+            } else {
+                append(out, ffi_read(self.ptr, kind, elem_off))
+            }
+        }
+        return out
+    }
+
+    # Write `val` into the named field according to its computed ABI offset and type.
+    # For inline `"u8"` arrays, accepts a byte list (or list of bytes) up to `count` and zero-pads the tail.
+    # For other inline arrays, accepts a list of up to `count` elements.
+    proc set(field, val) {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.StructInstance.set: struct instance has been freed")
+        }
+        if type_of(field) != 4 {
+            _omg_vm_type_error_handle("ffi.StructInstance.set: field name must be a string")
+        }
+        alloc off := self.layout.offset_of(field)
+        alloc kind := self.layout.kinds[field]
+        alloc cnt := self.layout.counts[field]
+        if cnt == 1 {
+            if kind == "str" {
+                ffi_write(self.ptr, "ptr", off, val)
+            } else {
+                ffi_write(self.ptr, kind, off, val)
+            }
+            return none
+        }
+        if kind == "u8" {
+            if type_of(val) != 5 {
+                _omg_vm_type_error_handle(f"ffi.StructInstance.set: expected byte list for u8[{cnt}] field '{field}'")
+            }
+            alloc raw := to_bytes(val)
+            alloc n := length(raw)
+            if n > cnt {
+                _omg_vm_value_error_handle(f"ffi.StructInstance.set: {n} bytes exceed capacity {cnt} of field '{field}'")
+            }
+            if n > 0 {
+                ffi_write(self.ptr, "bytes", off, raw)
+            }
+            if n < cnt {
+                ffi_write(self.ptr, "bytes", off + n, bytes_repeat(0, cnt - n))
+            }
+            return none
+        }
+        if type_of(val) != 5 {
+            _omg_vm_type_error_handle(f"ffi.StructInstance.set: expected list for {kind}[{cnt}] field '{field}'")
+        }
+        alloc n := length(val)
+        if n > cnt {
+            _omg_vm_value_error_handle(f"ffi.StructInstance.set: {n} elements exceed capacity {cnt} of field '{field}'")
+        }
+        alloc elem_sz := sizeof(kind)
+        for i in 0..n {
+            alloc elem_off := off + i * elem_sz
+            if kind == "str" {
+                ffi_write(self.ptr, "ptr", elem_off, val[i])
+            } else {
+                ffi_write(self.ptr, kind, elem_off, val[i])
+            }
+        }
+        return none
+    }
+
+    # Materialize all struct fields into an OMG dict preserving declaration order.
+    proc to_dict() {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.StructInstance.to_dict: struct instance has been freed")
+        }
+        alloc out := {}
+        for spec in self.layout.fields {
+            alloc name := spec[0]
+            out[name] := self.get(name)
+        }
+        return out
+    }
+
+    # Release the underlying memory if owned (idempotent).
+    proc free() {
+        if not self.freed {
+            alloc p := self.ptr
+            self.freed := true
+            self.ptr := 0
+            if self.owned and p != 0 {
+                ffi_free(p)
+            }
+        }
+        return none
+    }
+}
+
+# 64-bit C ABI struct layout calculator and factory.
+# Accepts a list of `[name, kind]` pairs or `[name, kind, count]` inline array descriptors.
+class Struct {
+    proc init(fields) {
+        if type_of(fields) != 5 {
+            _omg_vm_type_error_handle("ffi.Struct: fields must be a list of [name, kind] descriptors")
+        }
+        alloc norm_fields := []
+        alloc offsets := {}
+        alloc kinds := {}
+        alloc counts := {}
+        alloc off := 0
+        alloc max_align := 1
+
+        for spec in fields {
+            if type_of(spec) != 5 {
+                _omg_vm_type_error_handle("ffi.Struct: each field descriptor must be a list")
+            }
+            alloc slen := length(spec)
+            if slen != 2 and slen != 3 {
+                _omg_vm_value_error_handle("ffi.Struct: field descriptor must be [name, kind] or [name, kind, count]")
+            }
+            alloc name := spec[0]
+            if type_of(name) != 4 {
+                _omg_vm_type_error_handle("ffi.Struct: field name must be a string")
+            }
+            if length(name) == 0 {
+                _omg_vm_value_error_handle("ffi.Struct: field name must not be empty")
+            }
+            if has_key(offsets, name) {
+                _omg_vm_value_error_handle(f"ffi.Struct: duplicate field '{name}'")
+            }
+            alloc kind := spec[1]
+            alloc sz := sizeof(kind)
+            alloc a := alignof(kind)
+            alloc cnt := 1
+            if slen == 3 {
+                cnt := spec[2]
+                if type_of(cnt) != 2 {
+                    _omg_vm_type_error_handle(f"ffi.Struct: array count for field '{name}' must be an integer")
+                }
+                if cnt < 1 {
+                    _omg_vm_value_error_handle(f"ffi.Struct: array count for field '{name}' must be >= 1")
+                }
+            }
+            off := ((off + a - 1) // a) * a
+            offsets[name] := off
+            kinds[name] := kind
+            counts[name] := cnt
+            append(norm_fields, [name, kind, cnt])
+            off += sz * cnt
+            if a > max_align {
+                max_align := a
+            }
+        }
+
+        alloc total_size := off == 0 ? 0 : ((off + max_align - 1) // max_align) * max_align
+        self.fields := norm_fields
+        self.offsets := offsets
+        self.kinds := kinds
+        self.counts := counts
+        self.align := max_align
+        self.size := total_size
+    }
+
+    # Return the byte offset of `name` within this struct layout.
+    # Raises TypeError if `name` is not a string, or KeyError if not found.
+    proc offset_of(name) {
+        if type_of(name) != 4 {
+            _omg_vm_type_error_handle("ffi.Struct.offset_of: field name must be a string")
+        }
+        return self.offsets[name]
+    }
+
+    # Allocate a zero-initialized native struct instance owned by the returned object.
+    proc allocate() {
+        alloc alloc_sz := self.size > 0 ? self.size : 1
+        alloc p := ffi_alloc(alloc_sz)
+        return StructInstance(self, p, true)
+    }
+
+    # Alias for `allocate()`.
+    proc new() {
+        return self.allocate()
+    }
+
+    # Allow calling a Struct layout directly (`MyStruct()`) to allocate a zeroed instance.
+    proc __call__() {
+        return self.allocate()
+    }
+
+    # Wrap an existing non-owning native pointer `ptr` with this struct layout.
+    proc wrap(ptr) {
+        return StructInstance(self, ptr, false)
+    }
+}
+
+# --- Top-level convenience helpers ------------------------------------------
+
+# Open a shared library and return a `Library` wrapper.
+proc open(path) {
+    return Library(path)
+}
+
+# Allocate a zero-initialized `Buffer` of `size` bytes.
+proc buffer(size) {
+    return Buffer(size)
+}
+
+# Create a `Buffer` copied from a byte list (or list of bytes).
+proc from_bytes(b) {
+    return Buffer.from_bytes(b)
+}
+
+# Create a NUL-terminated C-string `Buffer` from OMG string `s`.
+proc from_cstr(s) {
+    return Buffer.from_cstr(s)
+}
+
+# Define a C ABI `Struct` layout from field descriptors.
+proc struct_def(fields) {
+    return Struct(fields)
+}
+
+# Detect whether the host OS is Windows.
+proc is_windows() {
+    return file_exists("C:\\Windows\\System32\\kernel32.dll")
+}
+
+# Open the platform's standard C runtime library:
+#   - Windows: `msvcrt.dll`
+#   - POSIX:   tries `""`, `libc.so.6`, `libSystem.B.dylib`, `libc.so`
+proc libc() {
+    if is_windows() {
+        return Library("msvcrt.dll")
+    }
+    alloc candidates := ["", "libc.so.6", "libSystem.B.dylib", "libc.so"]
+    alloc last_err := ""
+    for name in candidates {
+        try {
+            return Library(name)
+        } except err {
+            last_err := err
+        }
+    }
+    _omg_vm_value_error_handle(f"ffi.libc: unable to open system C library ({last_err})")
+    return none
+}

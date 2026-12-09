@@ -1,0 +1,932 @@
+#!/bin/bash
+# Tests for OMG's native C Foreign Function Interface:
+#   - raw FFI builtins (`ffi_open`, `ffi_sym`, `ffi_call`, `ffi_close`,
+#     `ffi_alloc`, `ffi_free`, `ffi_read`, `ffi_write`)
+#   - `std/ffi.omg` OOP wrapper (`Library`, `Buffer`, `Struct`, `StructInstance`)
+#   - live calls into a freshly compiled C shared library (`.dll` / `.so`)
+#   - `examples/ffi_demo.omg` end-to-end showcase
+#   - catchable `ValueError` in JavaScript output and static Linux ELF.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+FFI_CC="$(omg_c_compiler)"
+FFI_DEFAULT_TARGET="$(omg_default_target)"
+FFI_HAS_NODE=""
+command -v node >/dev/null 2>&1 && FFI_HAS_NODE=1
+
+ffi_norm() {
+    tr -d '\r'
+}
+
+ffi_run_bin() {
+    local bin="$1"
+    shift
+    if [ -n "$OMG_WINDOWS" ] && [ -x "$bin.exe" ]; then
+        "$bin.exe" "$@"
+    else
+        "$bin" "$@"
+    fi
+}
+
+# Run an OMG program across VM, native `--build`, and `--build --target c`
+# (when a C compiler is available and default target isn't already `c`).
+ffi_assert_native_paths() {
+    local name="$1" src="$2" expected="$3"
+    shift 3
+    local stem got rc problems=""
+    stem="$TMPDIR_TEST/$(basename "$src" .omg)"
+
+    got=$("$OMG_NATIVE" "$src" "$@" 2>&1); rc=$?
+    got=$(printf '%s' "$got" | ffi_norm)
+    if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+        problems="$problems
+      interpreted (rc=$rc): $(printf '%q' "$got")"
+    fi
+
+    if "$OMG_NATIVE" --build "$src" "$stem-built" >/dev/null 2>&1; then
+        got=$(ffi_run_bin "$stem-built" "$@" 2>&1); rc=$?
+        got=$(printf '%s' "$got" | ffi_norm)
+        if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+            problems="$problems
+      built (rc=$rc):       $(printf '%q' "$got")"
+        fi
+    else
+        problems="$problems
+      built:                failed to compile"
+    fi
+
+    if [ -n "$FFI_CC" ] && [ "$FFI_DEFAULT_TARGET" != "c" ]; then
+        if "$OMG_NATIVE" --build "$src" "$stem-viac" --target c >/dev/null 2>&1; then
+            got=$(ffi_run_bin "$stem-viac" "$@" 2>&1); rc=$?
+            got=$(printf '%s' "$got" | ffi_norm)
+            if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+                problems="$problems
+      through C (rc=$rc):   $(printf '%q' "$got")"
+            fi
+        else
+            problems="$problems
+      through C:            failed to compile"
+        fi
+    fi
+
+    if [ -z "$problems" ]; then
+        pass "$name"
+    else
+        fail "$name" "expected:             $(printf '%q' "$expected")$problems"
+    fi
+}
+
+# Run a program that calls `ffi_open` across every backend that supports
+# dynamic library loading on this host:
+#   - Windows x64: VM, native x64 `--build`, and `--target c` (if CC present)
+#   - Linux x64 (static ELF): `--target c` (if CC present); static ELF tested separately
+#   - macOS / C-built omg: VM and `--build` (which uses C)
+ffi_assert_dl_paths() {
+    local name="$1" src="$2" expected="$3"
+    shift 3
+    local stem got rc problems="" ran=0
+    stem="$TMPDIR_TEST/$(basename "$src" .omg)"
+
+    if [ "$FFI_DEFAULT_TARGET" != "linux-x64" ]; then
+        ran=1
+        got=$("$OMG_NATIVE" "$src" "$@" 2>&1); rc=$?
+        got=$(printf '%s' "$got" | ffi_norm)
+        if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+            problems="$problems
+      interpreted (rc=$rc): $(printf '%q' "$got")"
+        fi
+
+        if "$OMG_NATIVE" --build "$src" "$stem-built" >/dev/null 2>&1; then
+            got=$(ffi_run_bin "$stem-built" "$@" 2>&1); rc=$?
+            got=$(printf '%s' "$got" | ffi_norm)
+            if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+                problems="$problems
+      built (rc=$rc):       $(printf '%q' "$got")"
+            fi
+        else
+            problems="$problems
+      built:                failed to compile"
+        fi
+    fi
+
+    if [ -n "$FFI_CC" ] && [ "$FFI_DEFAULT_TARGET" != "c" ]; then
+        ran=1
+        if "$OMG_NATIVE" --build "$src" "$stem-viac" --target c >/dev/null 2>&1; then
+            got=$(ffi_run_bin "$stem-viac" "$@" 2>&1); rc=$?
+            got=$(printf '%s' "$got" | ffi_norm)
+            if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
+                problems="$problems
+      through C (rc=$rc):   $(printf '%q' "$got")"
+            fi
+        else
+            problems="$problems
+      through C:            failed to compile"
+        fi
+    fi
+
+    if [ "$ran" = 0 ]; then
+        echo "  skip  $name (no C compiler on static Linux ELF host)"
+    elif [ -z "$problems" ]; then
+        pass "$name"
+    else
+        fail "$name" "expected:             $(printf '%q' "$expected")$problems"
+    fi
+}
+
+section "FFI: raw memory builtins (ffi_alloc / ffi_read / ffi_write / ffi_free)"
+
+cat > "$TMPDIR_TEST/ffi_mem_scalars.omg" <<'EOF'
+;;;omg
+proc is_bytes(x) {
+    alloc c := x[0:0]
+    try {
+        append(c, 256)
+    } except {
+        return true
+    }
+    return false
+}
+
+alloc p := ffi_alloc(128)
+facts p != 0
+
+# Fresh allocation is zero-initialized.
+alloc z := ffi_read(p, 8, 0)
+emit is_bytes(z)
+emit z
+
+# Signed & unsigned integer types across aligned offsets.
+ffi_write(p, "i8", 0, -128)
+ffi_write(p, "u8", 1, 255)
+ffi_write(p, "i16", 2, -32768)
+ffi_write(p, "u16", 4, 65535)
+ffi_write(p, "i32", 8, -2147483648)
+ffi_write(p, "u32", 12, 4294967295)
+ffi_write(p, "i64", 16, -9000000000000000000)
+ffi_write(p, "u64", 24, 0x1122334455667788)
+
+alloc ri8 := ffi_read(p, "i8", 0)
+alloc ru8 := ffi_read(p, "u8", 1)
+alloc ri16 := ffi_read(p, "i16", 2)
+alloc ru16 := ffi_read(p, "u16", 4)
+alloc ri32 := ffi_read(p, "i32", 8)
+alloc ru32 := ffi_read(p, "u32", 12)
+alloc ri64 := ffi_read(p, "i64", 16)
+alloc ru64 := ffi_read(p, "u64", 24)
+emit f"{ri8} {ru8}"
+emit f"{ri16} {ru16}"
+emit f"{ri32} {ru32}"
+emit f"{ri64} {ru64}"
+
+# Floats (f32 and f64), including int-to-float coercion.
+ffi_write(p, "f32", 32, 3.5)
+ffi_write(p, "f32", 36, -7)
+ffi_write(p, "f64", 40, 3.141592653589793)
+ffi_write(p, "f64", 48, -42)
+alloc rf32a := ffi_read(p, "f32", 32)
+alloc rf32b := ffi_read(p, "f32", 36)
+alloc rf64a := ffi_read(p, "f64", 40)
+alloc rf64b := ffi_read(p, "f64", 48)
+emit f"{rf32a} {rf32b} {rf64a} {rf64b}"
+
+# Pointer field (real address and none -> 0).
+ffi_write(p, "ptr", 56, p)
+emit ffi_read(p, "ptr", 56) == p
+ffi_write(p, "ptr", 56, none)
+emit ffi_read(p, "ptr", 56)
+
+# C strings (ASCII, UTF-8, empty).
+ffi_write(p, "cstr", 64, "héllo 世界")
+emit ffi_read(p, "cstr", 64)
+ffi_write(p, "cstr", 96, "")
+emit length(ffi_read(p, "cstr", 96))
+
+# Raw byte slices (write & read, including 0-byte read).
+ffi_write(p, "bytes", 104, to_bytes([0, 1, 127, 255]))
+alloc rb := ffi_read(p, 4, 104)
+emit is_bytes(rb)
+emit rb
+alloc rb0 := ffi_read(p, 0, 104)
+emit is_bytes(rb0)
+emit length(rb0)
+
+# Safe no-ops for null free/close.
+emit ffi_free(0) == none
+emit ffi_close(0) == none
+
+# Reflective call_builtin dispatch.
+alloc p2 := call_builtin("ffi_alloc", [16])
+call_builtin("ffi_write", [p2, "i32", 4, 98765])
+emit call_builtin("ffi_read", [p2, "i32", 4])
+call_builtin("ffi_free", [p2])
+
+ffi_free(p)
+EOF
+
+ffi_assert_native_paths "ffi_alloc/read/write/free across all types and offsets" \
+    "$TMPDIR_TEST/ffi_mem_scalars.omg" \
+    "true
+[0, 0, 0, 0, 0, 0, 0, 0]
+-128 255
+-32768 65535
+-2147483648 4294967295
+-9000000000000000000 1234605616436508552
+3.5 -7.0 3.141592653589793 -42.0
+true
+0
+héllo 世界
+0
+true
+[0, 1, 127, 255]
+true
+0
+true
+true
+98765"
+
+cat > "$TMPDIR_TEST/ffi_mem_errors.omg" <<'EOF'
+;;;omg
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+
+proc check(f) {
+    try {
+        f()
+        emit "no-error"
+    } except e {
+        emit err_kind(e)
+    }
+}
+
+alloc p := ffi_alloc(32)
+try {
+    check(proc() { ffi_alloc(0) })
+    check(proc() { ffi_alloc(-8) })
+    check(proc() { ffi_alloc("8") })
+    check(proc() { ffi_free("0") })
+    check(proc() { ffi_close("0") })
+    check(proc() { ffi_read(0, "i32", 0) })
+    check(proc() { ffi_read(p, "i32", -1) })
+    check(proc() { ffi_read(p, "bogus", 0) })
+    check(proc() { ffi_read(p, -1, 0) })
+    check(proc() { ffi_read("p", "i32", 0) })
+    check(proc() { ffi_write(0, "i32", 0, 1) })
+    check(proc() { ffi_write(p, "i32", -1, 1) })
+    check(proc() { ffi_write(p, "bogus", 0, 1) })
+    check(proc() { ffi_write(p, "i32", 0, "nope") })
+    check(proc() { ffi_write(p, "bytes", 0, [1, 2, 3]) })
+    check(proc() { ffi_write(p, "cstr", 0, "a\0b") })
+    check(proc() { ffi_open("") })
+    check(proc() { ffi_open("a\0b") })
+    check(proc() { ffi_open(42) })
+    check(proc() { ffi_sym(0, "x") })
+    check(proc() { ffi_sym(1, "") })
+    check(proc() { ffi_sym("h", "x") })
+    check(proc() { ffi_call(0, "void:", []) })
+    check(proc() { ffi_call("f", "void:", []) })
+} finally {
+    ffi_free(p)
+}
+EOF
+
+ffi_assert_native_paths "FFI builtins reject bad types, null pointers, negative sizes/offsets, and NULs" \
+    "$TMPDIR_TEST/ffi_mem_errors.omg" \
+    "ValueError
+ValueError
+TypeError
+TypeError
+TypeError
+ValueError
+ValueError
+ValueError
+ValueError
+TypeError
+ValueError
+ValueError
+ValueError
+TypeError
+TypeError
+ValueError
+ValueError
+ValueError
+TypeError
+ValueError
+ValueError
+TypeError
+ValueError
+TypeError"
+
+section "FFI: JavaScript backend (all 8 builtins raise catchable ValueError)"
+
+if [ -n "$FFI_HAS_NODE" ]; then
+    cat > "$TMPDIR_TEST/ffi_js_errors.omg" <<'EOF'
+;;;omg
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+
+proc check(f) {
+    try {
+        f()
+        emit "no-error"
+    } except e {
+        emit err_kind(e)
+    }
+}
+
+check(proc() { ffi_open("libc.so.6") })
+check(proc() { ffi_sym(1, "strlen") })
+check(proc() { ffi_call(1, "void:", []) })
+check(proc() { ffi_close(1) })
+check(proc() { ffi_alloc(16) })
+check(proc() { ffi_free(1) })
+check(proc() { ffi_read(1, "i32", 0) })
+check(proc() { ffi_write(1, "i32", 0, 42) })
+EOF
+    if "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/ffi_js_errors.omg" "$TMPDIR_TEST/ffi_js_errors.js" >/dev/null 2>&1; then
+        js_got=$(node "$TMPDIR_TEST/ffi_js_errors.js" 2>&1 | ffi_norm)
+        assert_eq "JS backend raises catchable ValueError for all 8 ffi_* builtins" \
+            "ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError" "$js_got"
+    else
+        fail "JS backend emit-js for ffi_js_errors.omg" "failed to emit JS"
+    fi
+
+    cat > "$TMPDIR_TEST/ffi_js_stdlib.omg" <<'EOF'
+;;;omg
+import "std/ffi" as ffi
+emit ffi.sizeof("f64")
+emit ffi.alignof("u32")
+emit ffi.sig_arity("f64:i32,f64,ptr")
+alloc S := ffi.Struct([["a", "u8"], ["b", "u32"], ["c", "f64"], ["d", "i16"]])
+alloc oa := S.offset_of("a")
+alloc ob := S.offset_of("b")
+alloc oc := S.offset_of("c")
+alloc od := S.offset_of("d")
+emit f"{oa},{ob},{oc},{od} align={S.align} size={S.size}"
+EOF
+    if "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/ffi_js_stdlib.omg" "$TMPDIR_TEST/ffi_js_stdlib.js" >/dev/null 2>&1; then
+        js_got=$(node "$TMPDIR_TEST/ffi_js_stdlib.js" 2>&1 | ffi_norm)
+        assert_eq "JS backend imports std/ffi and computes ABI sizes/layouts cleanly" \
+            "8
+4
+3
+0,4,8,16 align=8 size=24" "$js_got"
+    else
+        fail "JS backend emit-js for std/ffi.omg" "failed to emit JS"
+    fi
+else
+    echo "  skip  JS backend FFI checks (node not installed)"
+fi
+
+section "FFI: std/ffi.omg (sizeof/alignof, sig_arity, Buffer, Struct, StructInstance)"
+
+cat > "$TMPDIR_TEST/ffi_stdlib_mem.omg" <<'EOF'
+;;;omg
+import "std/ffi" as ffi
+
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+
+proc check(f) {
+    try {
+        f()
+        emit "no-error"
+    } except e {
+        emit err_kind(e)
+    }
+}
+
+# 1. sizeof & alignof for all 12 scalar types
+alloc kinds := ["i8", "u8", "i16", "u16", "i32", "u32", "f32", "i64", "u64", "f64", "ptr", "str"]
+alloc sizes := [ffi.sizeof(k) for k in kinds]
+alloc aligns := [ffi.alignof(k) for k in kinds]
+emit sizes
+emit aligns == sizes
+check(proc() { ffi.sizeof("void") })
+check(proc() { ffi.alignof(123) })
+
+# 2. sig_arity valid & invalid cases
+emit [
+    ffi.sig_arity("void:"),
+    ffi.sig_arity("i32:   "),
+    ffi.sig_arity("i32:i32"),
+    ffi.sig_arity("f64:f64,f64"),
+    ffi.sig_arity("i64: i8 , u16 , i32 , f32 , f64 , ptr "),
+]
+check(proc() { ffi.sig_arity("no_colon") })
+check(proc() { ffi.sig_arity("bad:i32") })
+check(proc() { ffi.sig_arity("i32:void") })
+check(proc() { ffi.sig_arity("i32:i32,") })
+check(proc() { ffi.sig_arity(99) })
+
+# 3. Buffer round-trips, empty bytes, UTF-8 cstr, lifecycle
+alloc b1 := ffi.from_bytes(to_bytes([10, 20, 30, 40]))
+emit b1 is ffi.Buffer
+emit b1.size
+emit b1.bytes()
+b1.write("u16", 0, 0x1234)
+emit b1.read("u16", 0)
+b1.free()
+b1.free()
+emit b1.freed
+check(proc() { b1.read("u8", 0) })
+check(proc() { b1.write("u8", 0, 1) })
+check(proc() { b1.bytes() })
+check(proc() { b1.cstr() })
+
+alloc b_empty := ffi.Buffer.from_bytes(to_bytes(""))
+emit b_empty.size
+emit length(b_empty.bytes())
+b_empty.free()
+
+alloc b_str := ffi.from_cstr("café 🚀")
+emit b_str.cstr()
+b_str.free()
+check(proc() { ffi.from_cstr("a\0b") })
+
+# 4. Mixed-alignment C Struct layout & StructInstance
+alloc Rec := ffi.struct_def([
+    ["tag", "u8"],
+    ["count", "u32"],
+    ["ratio", "f64"],
+    ["flag", "i16"],
+])
+emit Rec is ffi.Struct
+emit [Rec.offset_of("tag"), Rec.offset_of("count"), Rec.offset_of("ratio"), Rec.offset_of("flag")]
+emit f"align={Rec.align} size={Rec.size}"
+check(proc() { Rec.offset_of("missing") })
+
+alloc r := Rec()
+emit r is ffi.StructInstance
+r.set("tag", 200)
+r.set("count", 123456)
+r.set("ratio", 1.5)
+r.set("flag", -321)
+emit r.to_dict()
+r.free()
+r.free()
+check(proc() { r.get("tag") })
+check(proc() { r.set("tag", 1) })
+check(proc() { r.to_dict() })
+
+# 5. Inline arrays (u8[6] + i32[3] + f64[2]) + str pointer field + wrap()
+alloc Packet := ffi.Struct([
+    ["hdr", "u16"],
+    ["raw", "u8", 6],
+    ["nums", "i32", 3],
+    ["vec", "f64", 2],
+    ["label", "str"],
+])
+emit [
+    Packet.offset_of("hdr"),
+    Packet.offset_of("raw"),
+    Packet.offset_of("nums"),
+    Packet.offset_of("vec"),
+    Packet.offset_of("label"),
+    Packet.align,
+    Packet.size,
+]
+
+alloc raw_buf := ffi.buffer(Packet.size)
+alloc lbl_buf := ffi.from_cstr("sensor-A")
+alloc pkt := Packet.wrap(raw_buf.ptr)
+try {
+    pkt.set("hdr", 0xABCD)
+    pkt.set("raw", to_bytes([1, 2, 3, 4, 5, 6]))
+    emit pkt.get("raw")
+    # Shorter write zero-pads the tail.
+    pkt.set("raw", to_bytes([9, 8]))
+    emit pkt.get("raw")
+    pkt.set("nums", [-10, 20, 300])
+    pkt.set("vec", [0.5, -2.25])
+    emit pkt.get("label") == none
+    pkt.set("label", lbl_buf.ptr)
+    emit pkt.to_dict()
+    check(proc() { pkt.set("raw", to_bytes([1, 2, 3, 4, 5, 6, 7])) })
+    check(proc() { pkt.set("nums", [1, 2, 3, 4]) })
+} finally {
+    # Non-owning free does not free raw_buf!
+    pkt.free()
+}
+emit raw_buf.read("u16", 0) == 0xABCD
+lbl_buf.free()
+raw_buf.free()
+
+# 6. Struct validation & empty struct edge cases
+alloc Empty := ffi.Struct([])
+emit f"empty align={Empty.align} size={Empty.size}"
+alloc ei := Empty.allocate()
+emit ei.to_dict()
+ei.free()
+check(proc() { Empty.wrap(0) })
+check(proc() { Empty.wrap("bad") })
+check(proc() { ffi.Struct([["x", "i32"], ["x", "u32"]]) })
+check(proc() { ffi.Struct([["", "i32"]]) })
+check(proc() { ffi.Struct([["a", "i32", 0]]) })
+check(proc() { ffi.Struct([["a", "nope"]]) })
+check(proc() { ffi.Struct([["a"]]) })
+EOF
+
+ffi_assert_native_paths "std/ffi sizeof/alignof, sig_arity, Buffer, Struct ABI & arrays" \
+    "$TMPDIR_TEST/ffi_stdlib_mem.omg" \
+    "[1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 8, 8]
+true
+ValueError
+TypeError
+[0, 0, 1, 2, 6]
+ValueError
+ValueError
+ValueError
+ValueError
+TypeError
+true
+4
+[10, 20, 30, 40]
+4660
+true
+ValueError
+ValueError
+ValueError
+ValueError
+0
+0
+café 🚀
+ValueError
+true
+[0, 4, 8, 16]
+align=8 size=24
+KeyError
+true
+{tag: 200, count: 123456, ratio: 1.5, flag: -321}
+ValueError
+ValueError
+ValueError
+[0, 2, 8, 24, 40, 8, 48]
+[1, 2, 3, 4, 5, 6]
+[9, 8, 0, 0, 0, 0]
+true
+{hdr: 43981, raw: [9, 8, 0, 0, 0, 0], nums: [-10, 20, 300], vec: [0.5, -2.25], label: sensor-A}
+ValueError
+ValueError
+true
+empty align=1 size=0
+{}
+ValueError
+TypeError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError"
+
+if [ "$FFI_DEFAULT_TARGET" = "linux-x64" ]; then
+    section "FFI: static Linux ELF dynamic-loading diagnostic"
+    cat > "$TMPDIR_TEST/ffi_linux_static.omg" <<'EOF'
+;;;omg
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+try {
+    ffi_open("libc.so.6")
+    emit "no-error"
+} except e {
+    emit err_kind(e)
+}
+EOF
+    got_vm=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_linux_static.omg" 2>&1 | ffi_norm)
+    assert_eq "static Linux ELF (VM) raises catchable ValueError on ffi_open" "ValueError" "$got_vm"
+    if "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_linux_static.omg" "$TMPDIR_TEST/ffi_linux_static-bin" >/dev/null 2>&1; then
+        got_elf=$(ffi_run_bin "$TMPDIR_TEST/ffi_linux_static-bin" 2>&1 | ffi_norm)
+        assert_eq "static Linux ELF (--build) raises catchable ValueError on ffi_open" "ValueError" "$got_elf"
+    else
+        fail "static Linux ELF (--build) compile" "failed to build"
+    fi
+fi
+
+section "FFI: compiled C shared library (.dll / .so)"
+
+if [ -n "$FFI_CC" ]; then
+    cat > "$TMPDIR_TEST/ffi_testlib.c" <<'EOF'
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define OMG_EXPORT __declspec(dllexport)
+#else
+#define OMG_EXPORT __attribute__((visibility("default")))
+#endif
+
+typedef struct {
+    uint8_t tag;
+    int32_t count;
+    double scale;
+    int16_t flag;
+} OmgTestRec;
+
+OMG_EXPORT int32_t omg_zero(void) {
+    return 42;
+}
+
+OMG_EXPORT int8_t omg_neg_i8(int8_t x) {
+    return (int8_t)(-x);
+}
+
+OMG_EXPORT uint16_t omg_u16_echo(uint16_t x) {
+    return x;
+}
+
+OMG_EXPORT int32_t omg_add_i32(int32_t a, int32_t b) {
+    return a + b;
+}
+
+OMG_EXPORT float omg_f32_mul_add(float a, float b, float c) {
+    return a * b + c;
+}
+
+OMG_EXPORT double omg_alt4(double a, int32_t b, double c, int32_t d) {
+    return a + (double)b + c + (double)d;
+}
+
+OMG_EXPORT void omg_fill_rec(OmgTestRec *r, uint8_t tag, int32_t count, double scale, int16_t flag) {
+    if (!r) return;
+    r->tag = tag;
+    r->count = count;
+    r->scale = scale;
+    r->flag = flag;
+}
+
+OMG_EXPORT int32_t omg_rec_sizeof(void) {
+    return (int32_t)sizeof(OmgTestRec);
+}
+
+OMG_EXPORT int64_t omg_sum6_i64(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f) {
+    return a + b + c + d + e + f;
+}
+
+OMG_EXPORT double omg_mix6(int32_t a, double b, float c, int64_t d, double e, float f) {
+    return (double)a + b + (double)c + (double)d + e + (double)f;
+}
+
+OMG_EXPORT int32_t omg_str_len_or_null(const char *s) {
+    if (!s) return -1;
+    return (int32_t)strlen(s);
+}
+
+OMG_EXPORT const char *omg_greet_or_null(const char *s) {
+    if (!s) return NULL;
+    if (s[0] == 'h') return "hello-from-c";
+    return "other-from-c";
+}
+
+OMG_EXPORT void omg_xor_buf(uint8_t *buf, int32_t n, uint8_t key) {
+    for (int32_t i = 0; i < n; i++) {
+        buf[i] ^= key;
+    }
+}
+EOF
+
+    if [ -n "$OMG_WINDOWS" ]; then
+        FFI_LIB_PATH="$TMPDIR_TEST/ffi_testlib.dll"
+        cc_out=$("$FFI_CC" -shared -O2 "$TMPDIR_TEST/ffi_testlib.c" -o "$FFI_LIB_PATH" 2>&1)
+        cc_rc=$?
+    else
+        FFI_LIB_PATH="$TMPDIR_TEST/ffi_testlib.so"
+        cc_out=$("$FFI_CC" -shared -fPIC -O2 "$TMPDIR_TEST/ffi_testlib.c" -o "$FFI_LIB_PATH" 2>&1)
+        cc_rc=$?
+    fi
+
+    if [ "$cc_rc" != 0 ]; then
+        fail "compile C FFI test shared library" "$cc_out"
+    else
+        pass "compile C FFI test shared library ($FFI_CC)"
+
+        cat > "$TMPDIR_TEST/ffi_clib_test.omg" <<'EOF'
+;;;omg
+import "std/ffi" as ffi
+
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+
+proc check(f) {
+    try {
+        f()
+        emit "no-error"
+    } except e {
+        emit err_kind(e)
+    }
+}
+
+# Nonexistent shared library raises ValueError.
+check(proc() { ffi.open("/no/such/omg_missing_lib_12345.so") })
+
+alloc lib := ffi.open(args[1])
+emit lib is ffi.Library
+
+# Symbol lookup caching returns identical function pointer.
+alloc fp1 := lib.sym("omg_add_i32")
+alloc fp2 := lib.sym("omg_add_i32")
+emit fp1 != 0 and fp1 == fp2
+
+# Missing symbol raises ValueError.
+check(proc() { lib.sym("omg_no_such_symbol_xyz") })
+
+# Direct lib.call()
+emit lib.call("omg_add_i32", "i32:i32,i32", [19, 23])
+
+# Bind every arity 0..6 and call like native OMG procs!
+alloc c_zero := lib.bind("omg_zero", "i32:")
+alloc c_neg_i8 := lib.bind("omg_neg_i8", "i8:i8")
+alloc c_u16 := lib.bind("omg_u16_echo", "u16:u16")
+alloc c_add := lib.bind("omg_add_i32", "i32:i32,i32")
+alloc c_fma := lib.bind("omg_f32_mul_add", "f32:f32,f32,f32")
+alloc c_alt4 := lib.bind("omg_alt4", "f64:f64,i32,f64,i32")
+alloc c_fill := lib.bind("omg_fill_rec", "void:ptr,u8,i32,f64,i16")
+alloc c_sizeof := lib.bind("omg_rec_sizeof", "i32:")
+alloc c_sum6 := lib.bind("omg_sum6_i64", "i64:i64,i64,i64,i64,i64,i64")
+alloc c_mix6 := lib.bind("omg_mix6", "f64:i32,f64,f32,i64,f64,f32")
+alloc c_slen := lib.bind("omg_str_len_or_null", "i32:str")
+alloc c_greet := lib.bind("omg_greet_or_null", "str:str")
+alloc c_xor := lib.bind("omg_xor_buf", "void:ptr,i32,u8")
+
+emit c_zero()
+emit f"{c_neg_i8(42)} {c_neg_i8(-17)} {c_u16(60000)}"
+emit c_add(-100, 142)
+emit c_fma(2.5, 4.0, 1.25)
+emit c_alt4(1.5, 10, 2.25, -4)
+emit c_sum6(10000000000, 20000000000, 30000000000, 40000000000, 50000000000, 60000000000)
+emit c_mix6(10, 2.5, 1.25, 100, -3.75, 0.5)
+
+# Wrong arity on bound exact-arity closure raises TypeError; >6 args bind & bad ffi_call sig/args raise ValueError/TypeError.
+check(proc() { c_add(1) })
+check(proc() { lib.bind("omg_zero", "i32:i32,i32,i32,i32,i32,i32,i32") })
+check(proc() { lib.call("omg_add_i32", "i32:i32,i32", [1]) })
+check(proc() { lib.call("omg_add_i32", "bad_sig", [1, 2]) })
+check(proc() { c_slen("a\0b") })
+check(proc() { c_add("not_int", 2) })
+
+# String args + str return + none <-> NULL.
+alloc sl_a := c_slen("hello")
+alloc sl_b := c_slen("")
+alloc sl_c := c_slen(none)
+emit f"{sl_a} {sl_b} {sl_c}"
+emit c_greet("hi")
+emit c_greet("bye")
+emit c_greet(none) == none
+
+# C Struct ABI parity with compiled C sizeof(OmgTestRec).
+alloc OmgTestRec := ffi.Struct([
+    ["tag", "u8"],
+    ["count", "i32"],
+    ["scale", "f64"],
+    ["flag", "i16"],
+])
+emit OmgTestRec.size == c_sizeof()
+alloc rec := OmgTestRec.new()
+c_fill(rec.ptr, 99, -777, 6.25, -1234)
+emit rec.to_dict()
+rec.free()
+
+# Zero-copy OmgBytes passed directly as `ptr` and mutated in place by C.
+alloc payload := to_bytes("OMG!")
+c_xor(payload, length(payload), 0x5A)
+emit payload
+c_xor(payload, length(payload), 0x5A)
+emit bytes_to_string(payload)
+
+# Idempotent close + post-close sym/call/bind raise ValueError.
+lib.close()
+lib.close()
+emit lib.closed
+check(proc() { lib.sym("omg_zero") })
+check(proc() { lib.call("omg_zero", "i32:", []) })
+check(proc() { lib.bind("omg_zero", "i32:") })
+EOF
+
+        ffi_assert_dl_paths "compiled C shared library (0..6 args, floats, strings, NULL, struct ABI, zero-copy bytes)" \
+            "$TMPDIR_TEST/ffi_clib_test.omg" \
+            "ValueError
+true
+true
+ValueError
+42
+42
+-42 17 60000
+42
+11.25
+9.75
+210000000000
+110.5
+TypeError
+ValueError
+ValueError
+ValueError
+ValueError
+TypeError
+5 0 -1
+hello-from-c
+other-from-c
+true
+true
+{tag: 99, count: -777, scale: 6.25, flag: -1234}
+[21, 23, 29, 123]
+OMG!
+true
+ValueError
+ValueError
+ValueError" "$FFI_LIB_PATH"
+    fi
+else
+    echo "  skip  compiled C shared library FFI tests (no C compiler found)"
+fi
+
+section "FFI: examples/ffi_demo.omg end-to-end showcase"
+
+assert_exit_code "examples/ffi_demo.omg passes --check" 0 \
+    "$OMG_NATIVE" --check "$REPO_ROOT/examples/ffi_demo.omg"
+
+verify_demo_output() {
+    local label="$1" out="$2" rc="$3"
+    if [ "$rc" != 0 ]; then
+        fail "examples/ffi_demo.omg ($label)" "exit code $rc: $out"
+        return
+    fi
+    local missing=""
+    for pat in \
+        "=== OMG Native C FFI Showcase ===" \
+        "C strlen(\"Hello from OMG!\") = 15" \
+        "C abs(-1337) = 1337" \
+        "C hypot(3.0, 4.0) = 5.0" \
+        "Struct offsets: tag=0, count=4, ratio=8, flag=16" \
+        "Struct layout:  align=8, padded size=24 bytes" \
+        "Struct.to_dict: {tag: 7, count: 4096, ratio: 3.14159, flag: -12}"; do
+        case "$out" in
+            *"$pat"*) ;;
+            *) missing="$missing\n      missing: $pat" ;;
+        esac
+    done
+    if [ -n "$OMG_WINDOWS" ]; then
+        for pat in "GetTickCount64:" "GetSystemTime (UTC):" "GlobalMemoryStatusEx:"; do
+            case "$out" in
+                *"$pat"*) ;;
+                *) missing="$missing\n      missing: $pat" ;;
+            esac
+        done
+    else
+        case "$out" in
+            *"POSIX getpid():"*) ;;
+            *) missing="$missing\n      missing: POSIX getpid():" ;;
+        esac
+    fi
+    if [ -z "$missing" ]; then
+        pass "examples/ffi_demo.omg ($label)"
+    else
+        fail "examples/ffi_demo.omg ($label)" "$(printf '%b' "$missing")"
+    fi
+}
+
+if [ "$FFI_DEFAULT_TARGET" != "linux-x64" ]; then
+    demo_out=$("$OMG_NATIVE" "$REPO_ROOT/examples/ffi_demo.omg" 2>&1); demo_rc=$?
+    demo_out=$(printf '%s' "$demo_out" | ffi_norm)
+    verify_demo_output "interpreted" "$demo_out" "$demo_rc"
+
+    if "$OMG_NATIVE" --build "$REPO_ROOT/examples/ffi_demo.omg" "$TMPDIR_TEST/ffi_demo-built" >/dev/null 2>&1; then
+        demo_out=$(ffi_run_bin "$TMPDIR_TEST/ffi_demo-built" 2>&1); demo_rc=$?
+        demo_out=$(printf '%s' "$demo_out" | ffi_norm)
+        verify_demo_output "built" "$demo_out" "$demo_rc"
+    else
+        fail "examples/ffi_demo.omg (built)" "failed to compile"
+    fi
+fi
+
+if [ -n "$FFI_CC" ] && [ "$FFI_DEFAULT_TARGET" != "c" ]; then
+    if "$OMG_NATIVE" --build "$REPO_ROOT/examples/ffi_demo.omg" "$TMPDIR_TEST/ffi_demo-viac" --target c >/dev/null 2>&1; then
+        demo_out=$(ffi_run_bin "$TMPDIR_TEST/ffi_demo-viac" 2>&1); demo_rc=$?
+        demo_out=$(printf '%s' "$demo_out" | ffi_norm)
+        verify_demo_output "through C" "$demo_out" "$demo_rc"
+    else
+        fail "examples/ffi_demo.omg (through C)" "failed to compile"
+    fi
+fi

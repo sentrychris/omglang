@@ -1450,6 +1450,165 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['audio_open']
     }),
 
+    // --- C FFI --------------------------------------------------------------
+    b({
+        name: 'ffi_open',
+        category: 'C FFI',
+        signatures: ['ffi_open(path)'],
+        params: [{ name: 'path', doc: 'Path or name of the shared library (`.dll` on Windows, `.so` or `.dylib` on Unix).' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Loads a native shared library and returns an integer handle.',
+        details: 'On Windows loads a `.dll`; on Unix loads a `.so` or `.dylib` when built with `--target c`. Close the handle with `ffi_close` when done.',
+        returns: 'An int handle.',
+        returnType: 'int',
+        raises: [
+            'TypeError: `path` is not a string.',
+            'ValueError: the library cannot be loaded, or FFI is unavailable on this target (such as JavaScript).'
+        ],
+        platform: 'Works on native Windows x64 and on any platform via `--target c`; raises a `ValueError` in JavaScript.',
+        example: 'alloc lib := ffi_open("kernel32.dll")\nalloc get_pid := ffi_sym(lib, "GetCurrentProcessId")\nemit ffi_call(get_pid, "u32:", [])\nffi_close(lib)',
+        runnable: false,
+        see: ['ffi_sym', 'ffi_call', 'ffi_close']
+    }),
+    b({
+        name: 'ffi_sym',
+        category: 'C FFI',
+        signatures: ['ffi_sym(lib, name)'],
+        params: [
+            { name: 'lib', doc: 'An open library handle returned by `ffi_open`.' },
+            { name: 'name', doc: 'The exported C symbol or function name.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Looks up a C symbol or function address in an open shared library.',
+        details: 'The returned integer pointer can be invoked with `ffi_call` or inspected with `ffi_read` and `ffi_write`.',
+        returns: 'An int pointer address.',
+        returnType: 'int',
+        raises: [
+            'TypeError: `lib` is not an int, or `name` is not a string.',
+            'ValueError: the library handle is invalid, the symbol is not found, or FFI is unavailable.'
+        ],
+        example: 'alloc lib := ffi_open("kernel32.dll")\nalloc get_pid := ffi_sym(lib, "GetCurrentProcessId")\nemit get_pid != 0\nffi_close(lib)',
+        runnable: false,
+        see: ['ffi_open', 'ffi_call', 'ffi_close']
+    }),
+    b({
+        name: 'ffi_call',
+        category: 'C FFI',
+        signatures: ['ffi_call(fn_ptr, sig, args)'],
+        params: [
+            { name: 'fn_ptr', doc: 'A C function pointer address returned by `ffi_sym`.' },
+            { name: 'sig', doc: 'Type signature `"<ret>:<t0>,<t1>,..."` with up to 6 argument types (`void`, `i8`..`u64`, `f32`, `f64`, `ptr`, `str`).' },
+            { name: 'args', doc: 'A list of argument values matching the types in `sig`.' }
+        ],
+        minArgs: 3, maxArgs: 3,
+        summary: 'Calls a C function pointer with up to 6 typed arguments.',
+        details: 'The signature string has the form `"<ret>:<t0>,<t1>,..."` (empty after `:` for zero arguments). Supported types are `void` (return only), signed and unsigned integers `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, floats `f32` and `f64`, raw pointers `ptr`, and NUL-terminated strings `str`. A `ptr` argument also accepts `none` (NULL) or a byte list (`OmgBytes`) passed zero-copy.',
+        returns: 'The return value (`none` for `void`, `int` for integers and `ptr`, `float` for `f32`/`f64`, or `string`/`none` for `str`).',
+        returnType: 'any',
+        raises: [
+            'TypeError: `fn_ptr` is not an int, `sig` is not a string, `args` is not a list, or an argument has the wrong type.',
+            'ValueError: `fn_ptr` is 0, `sig` is invalid, more than 6 arguments are passed, or FFI is unavailable.'
+        ],
+        example: 'alloc lib := ffi_open("ucrtbase.dll")\nalloc fn_abs := ffi_sym(lib, "abs")\nemit ffi_call(fn_abs, "i32:i32", [-42])\nffi_close(lib)',
+        runnable: false,
+        see: ['ffi_open', 'ffi_sym', 'ffi_alloc', 'ffi_close']
+    }),
+    b({
+        name: 'ffi_close',
+        category: 'C FFI',
+        signatures: ['ffi_close(lib)'],
+        params: [{ name: 'lib', doc: 'A library handle returned by `ffi_open`, or `0` (no-op).' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Unloads an open native shared library handle.',
+        details: 'Passing `0` is a safe no-op. Symbols obtained from the library must not be called after it is closed.',
+        returns: 'Nothing (`none`).',
+        returnType: 'none',
+        raises: [
+            'TypeError: `lib` is not an int.',
+            'ValueError: FFI is unavailable on this target.'
+        ],
+        example: 'alloc lib := ffi_open("kernel32.dll")\nffi_close(lib)',
+        runnable: false,
+        see: ['ffi_open', 'ffi_sym']
+    }),
+    b({
+        name: 'ffi_alloc',
+        category: 'C FFI',
+        signatures: ['ffi_alloc(size)'],
+        params: [{ name: 'size', doc: 'Number of bytes to allocate (non-negative int).' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Allocates `size` zero-initialized bytes of raw C heap memory and returns its pointer address.',
+        details: 'Free the returned pointer with `ffi_free` when no longer needed. Read and write fields inside the buffer with `ffi_read` and `ffi_write`, or pass the pointer to `ffi_call` as `ptr`.',
+        returns: 'An int pointer address.',
+        returnType: 'int',
+        raises: [
+            'TypeError: `size` is not an int.',
+            'ValueError: `size` is negative, allocation fails, or FFI is unavailable.'
+        ],
+        example: 'alloc p := ffi_alloc(8)\nemit p != 0                   # → true\nemit ffi_read(p, "i64", 0)    # → 0\nffi_free(p)',
+        see: ['ffi_free', 'ffi_read', 'ffi_write', 'ffi_call']
+    }),
+    b({
+        name: 'ffi_free',
+        category: 'C FFI',
+        signatures: ['ffi_free(ptr)'],
+        params: [{ name: 'ptr', doc: 'A pointer returned by `ffi_alloc`, or `0` (no-op).' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Frees raw C heap memory allocated by `ffi_alloc`.',
+        details: 'Passing `0` is a safe no-op. Do not read, write, or free a pointer again after freeing it.',
+        returns: 'Nothing (`none`).',
+        returnType: 'none',
+        raises: [
+            'TypeError: `ptr` is not an int.',
+            'ValueError: FFI is unavailable on this target.'
+        ],
+        example: 'alloc p := ffi_alloc(16)\nffi_free(p)\nffi_free(0)\nemit "freed"                  # → freed',
+        see: ['ffi_alloc', 'ffi_read', 'ffi_write']
+    }),
+    b({
+        name: 'ffi_read',
+        category: 'C FFI',
+        signatures: ['ffi_read(ptr, kind, offset)'],
+        params: [
+            { name: 'ptr', doc: 'Base memory address (non-zero int).' },
+            { name: 'kind', doc: 'Scalar type (`"i8"`..`"u64"`, `"ptr"`, `"f32"`, `"f64"`), `"cstr"` for a NUL-terminated string, or a non-negative int `n` to read `n` raw bytes.' },
+            { name: 'offset', doc: 'Byte offset added to `ptr`.' }
+        ],
+        minArgs: 3, maxArgs: 3,
+        summary: 'Reads a C scalar, NUL-terminated string, or run of raw bytes from `ptr + offset`.',
+        details: 'When `kind` is an integer `n`, returns a byte list of `n` bytes. Scalar kinds `"i8"`, `"u8"`, `"i16"`, `"u16"`, `"i32"`, `"u32"`, `"i64"`, `"u64"`, and `"ptr"` return an int; `"f32"` and `"f64"` return a float; `"cstr"` returns a string.',
+        returns: 'An int, float, string, or byte list depending on `kind`.',
+        returnType: 'any',
+        raises: [
+            'TypeError: `ptr` or `offset` is not an int, or `kind` is neither a string nor an int.',
+            'ValueError: `ptr` is 0, `kind` is unknown or negative, or FFI is unavailable.'
+        ],
+        example: 'alloc p := ffi_alloc(16)\nffi_write(p, "i32", 0, -42)\nffi_write(p, "cstr", 4, "hi")\nemit ffi_read(p, "i32", 0)    # → -42\nemit ffi_read(p, "cstr", 4)   # → hi\nemit ffi_read(p, 2, 4)        # → [104, 105]\nffi_free(p)',
+        see: ['ffi_write', 'ffi_alloc', 'ffi_free']
+    }),
+    b({
+        name: 'ffi_write',
+        category: 'C FFI',
+        signatures: ['ffi_write(ptr, kind, offset, value)'],
+        params: [
+            { name: 'ptr', doc: 'Base memory address (non-zero int).' },
+            { name: 'kind', doc: 'Scalar type (`"i8"`..`"u64"`, `"ptr"`, `"f32"`, `"f64"`), `"cstr"` for a NUL-terminated string, or `"bytes"` for a byte list.' },
+            { name: 'offset', doc: 'Byte offset added to `ptr`.' },
+            { name: 'value', doc: 'The int, float, string, or byte list to write.' }
+        ],
+        minArgs: 4, maxArgs: 4,
+        summary: 'Writes a C scalar, NUL-terminated string, or byte list into `ptr + offset`.',
+        details: 'Writing `"cstr"` copies the string bytes followed by a trailing NUL byte (`0`). Writing `"bytes"` copies the bytes of a byte list without adding a NUL terminator.',
+        returns: 'Nothing (`none`).',
+        returnType: 'none',
+        raises: [
+            'TypeError: `ptr` or `offset` is not an int, `kind` is not a string, or `value` does not match `kind`.',
+            'ValueError: `ptr` is 0, `kind` is unknown, or FFI is unavailable.'
+        ],
+        example: 'alloc p := ffi_alloc(16)\nffi_write(p, "u16", 0, 1000)\nffi_write(p, "bytes", 4, to_bytes([65, 66, 0]))\nemit ffi_read(p, "u16", 0)    # → 1000\nemit ffi_read(p, "cstr", 4)   # → AB\nffi_free(p)',
+        see: ['ffi_read', 'ffi_alloc', 'ffi_free']
+    }),
+
     // --- Reflection ---------------------------------------------------------
     b({
         name: 'type_of',

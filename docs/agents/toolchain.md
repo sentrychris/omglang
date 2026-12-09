@@ -234,9 +234,12 @@ One self-contained module. Entry point
 
 - `x_*`: the instruction encoder. `pp_*`: a pre-pass (stack depths in
   `pp_depths`, and/or/not patterns, jump threading). `rw_*`: raw mode,
-  for the runtime. `mg_*`: managed mode, for user programs.
-  `elf_image`, `pe_image`: the file writers. `symbols()`: proc
-  addresses, for profiling.
+  for the runtime — including zero-`libffi` raw-mode FFI intrinsics
+  `__ffi_call` (Windows x64 ABI dispatch: 32-byte shadow space, dual
+  `rcx..r9` + `xmm0..xmm3`, stack args 4..5) and `__f64_to_f32` /
+  `__f32_to_f64` (`f32` float conversions). `mg_*`: managed mode, for
+  user programs. `elf_image`, `pe_image`: the file writers. `symbols()`:
+  proc addresses, for profiling.
 - Managed values are two words (tag, payload). Tags:
   `T_INT 0, T_FLOAT 1, T_BOOL 2, T_NONE 3, T_UNSET 4`, heap tags from 8:
   `T_STR 8, T_LIST 9, T_DICT 10, T_CLOSURE 11, T_CELL 12, T_BYTES 13`.
@@ -262,8 +265,12 @@ One self-contained module. Entry point
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
   `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
 - Output is position independent with no relocations; 64 MiB stack.
-  Linux: raw syscalls, no libc. Windows: imports only the kernel32 and
-  ws2_32 functions the program reaches.
+  Linux: raw syscalls, no libc (static ELF with no `PT_INTERP`, so
+  `ffi_alloc`/`ffi_free`/`ffi_read`/`ffi_write` work natively while
+  `ffi_open`/`ffi_sym` raise `ValueError` pointing to `--target c`).
+  Windows: imports only the kernel32 and ws2_32 functions the program
+  reaches (including `LoadLibraryW`, `GetProcAddress`, `FreeLibrary`,
+  `HeapAlloc`, and `HeapFree` for full C FFI).
 - Tracebacks and unwinding: nothing is recorded at run time; the
   frame-pointer chain is walked and return addresses looked up in
   tables in the image. `mg_fntab` also records each managed frame's
@@ -280,8 +287,9 @@ One self-contained module. Entry point
 `--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
 value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
 constants, memory and system calls through reserved names (`__peek64`,
-`__poke8`, `__memcpy`, `__syscall`, `__fadd`, `__import`,
-`__wincallN`, ...), and no lists, dicts, indexing, builtins, closures,
+`__poke8`, `__memcpy`, `__syscall`, `__fadd`, `__f64_to_f32`,
+`__f32_to_f64`, `__import`, `__wincallN`, `__ffi_call`, ...), and no
+lists, dicts, indexing, builtins, closures,
 `emit` or `try`. A builtin receives each argument as two words (tag,
 payload), returns the payload and sets the global `rt_tag`. A raw proc
 may not have 500 or more locals. Only procs the program reaches are
@@ -320,10 +328,14 @@ end:
   functions in `omg_rt.h`. Strings use length-tracked `OmgStr`
   (preserving embedded NUL bytes across strings, dicts, and I/O), and
   checked 64-bit integer arithmetic, exact int/float/NaN comparisons,
-  and full Unicode `chr`/`ascii` match the VM and x86-64 back ends.
-  Reference counting goes through `omg_assign`. Needs a GNU-compatible
-  C compiler. It is the route for macOS and other systems, and the
-  bootstrap for them.
+  full Unicode `chr`/`ascii`, and all 8 `ffi_*` builtins (zero-`libffi`
+  ABI dispatch supporting Windows x64, System V AMD64, and AArch64,
+  using `LoadLibraryW` on Windows and `dlopen`/`dlsym`/`dlclose` with
+  `-ldl` passed by `run_c_compiler` in `src/omg.omg` on POSIX) match the
+  other back ends (`tests/ffi.sh` tests C FFI and `std/ffi` across VM,
+  x86-64, `--target c`, and JS). Reference counting goes through
+  `omg_assign`. Needs a GNU-compatible C compiler. It is the route for
+  macOS and other systems, and the bootstrap for them.
 
 ### JavaScript: `src/backends/native-js.omg` + `src/runtime/omg_rt.js`
 
@@ -331,7 +343,8 @@ Same shape: `generate(...)`, `emit_js_for_instr`, `emit_builtin`. Runs
 under node and in browsers. Checked 64-bit BigInt arithmetic, strict
 ordering / exact BigInt-Number / NaN comparisons, and Unicode
 code-point string operations and `chr`/`ascii` match the other three
-back ends. No sockets, ptys, windows or sound; no tail calls. The web
+back ends. No sockets, ptys, windows, sound, or C FFI (all 8 `ffi_*`
+builtins raise a catchable `ValueError`); no tail calls. The web
 bundles (`scripts/build-web.sh`: `src/browser/omg-web.omg` is compiler
 + VM, `omg-explorer.omg` adds the C and JS back ends) are the
 toolchain itself compiled through this back end, so it must keep

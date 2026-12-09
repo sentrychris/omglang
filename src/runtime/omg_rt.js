@@ -1495,6 +1495,14 @@ const _omg_builtins = {
     audio_played: omg_audio_played,
     audio_pause: omg_audio_pause,
     audio_close: omg_audio_close,
+    ffi_open: omg_ffi_open,
+    ffi_sym: omg_ffi_sym,
+    ffi_call: omg_ffi_call,
+    ffi_close: omg_ffi_close,
+    ffi_alloc: omg_ffi_alloc,
+    ffi_free: omg_ffi_free,
+    ffi_read: omg_ffi_read,
+    ffi_write: omg_ffi_write,
 };
 
 // === Real-time terminal I/O (Node) =======================================
@@ -1662,6 +1670,32 @@ function omg_audio_pause(_audio, _on) {
 }
 function omg_audio_close(_audio) {
     omg_panic('ValueError', 'audio_close is not supported in the JS runtime');
+}
+
+// Native C FFI: not supported in JavaScript.
+function omg_ffi_open(_path) {
+    omg_panic('ValueError', 'ffi_open is not supported in the JS runtime');
+}
+function omg_ffi_sym(_lib, _name) {
+    omg_panic('ValueError', 'ffi_sym is not supported in the JS runtime');
+}
+function omg_ffi_call(_fn, _sig, _args) {
+    omg_panic('ValueError', 'ffi_call is not supported in the JS runtime');
+}
+function omg_ffi_close(_lib) {
+    omg_panic('ValueError', 'ffi_close is not supported in the JS runtime');
+}
+function omg_ffi_alloc(_size) {
+    omg_panic('ValueError', 'ffi_alloc is not supported in the JS runtime');
+}
+function omg_ffi_free(_ptr) {
+    omg_panic('ValueError', 'ffi_free is not supported in the JS runtime');
+}
+function omg_ffi_read(_ptr, _kind, _offset) {
+    omg_panic('ValueError', 'ffi_read is not supported in the JS runtime');
+}
+function omg_ffi_write(_ptr, _kind, _offset, _val) {
+    omg_panic('ValueError', 'ffi_write is not supported in the JS runtime');
 }
 
 function omg_pty_spawn(_argv) {
