@@ -133,3 +133,9 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
   `tests/conformance/` that runs on every back end.
 - When you change something these pages describe, update the page in
   the same change.
+- **Agent Dashboard activity logging:** Follow
+  [`.agents/rules/activity-logging.md`](.agents/rules/activity-logging.md)
+  and log task lifecycle events, subagent delegations, and named build/test
+  checks via `node scripts/activity-log.mjs` into the gitignored
+  `agent-activity/` folder (project `omglang`, source `antigravity`). Never
+  log raw prompts, transcripts, or secrets, and never commit `agent-activity/`.
