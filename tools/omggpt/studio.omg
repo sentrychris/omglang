@@ -1,0 +1,2157 @@
+;;;omg
+
+# tools/omggpt/studio.omg — Pure-OMG Native Win32 Neural Studio GUI for OMG-GPT.
+#
+# Renders a real-time 960x600 AI research dashboard using ONLY built-in Windows
+# system DLLs (`kernel32.dll`, `user32.dll`, `gdi32.dll`) via `std/ffi` and
+# `ffi.Callback` — zero external DLLs, every FFI call <= 6 arguments.
+#
+# Architecture:
+#   - `CreateDialogIndirectParamW` + `DLGTEMPLATE` + `ffi.Callback` `WndProc`
+#     handles live Win32 `WM_INITDIALOG`, `WM_ERASEBKGND`, `WM_PAINT`,
+#     `WM_KEYDOWN`, `WM_CLOSE`, and `WM_DESTROY` messages directly in OMG.
+#   - `CreateDIBSection` allocates a 960x600 32-bit BGRA framebuffer shared
+#     between OMG's anti-aliased software renderer (rounded glass cards,
+#     translucent loss area fill, Xiaolin Wu curves, Inferno causal attention
+#     heatmaps, gradient probability bars, glowing terminal cursor) and Win32
+#     ClearType GDI typography (`CreateFontIndirectW`, `TextOutW`).
+#   - `CreatePatternBrush` + `SetBrushOrgEx` + `FillRect` blits the composited
+#     960x600 framebuffer onto the window's `BeginPaint` `HDC`.
+#
+# Public API:
+#   - Constants: `STUDIO_W` (960), `STUDIO_H` (600),
+#                `VK_ESCAPE`, `VK_SPACE`, `VK_G`, `VK_H`, `VK_T`, `VK_S`,
+#                `VK_1`, `VK_2`, `VK_3`, `VK_R`
+#   - `class NeuralStudio`:
+#       init(headless)    — create native Win32 window (hidden when headless=true)
+#       render(state)     — render 4-panel telemetry state & dispatch WM_PAINT
+#       poll_events()     — non-blocking PeekMessageW pump
+#       consume_keys()    — return & clear queued VK key presses
+#       set_title(title)  — update Win32 window title bar
+#       save_ppm(path)    — export 960x600 binary PPM (P6)
+#       close()           — idempotent cleanup of all Win32/GDI/FFI resources
+
+import "std/ffi" as ffi
+
+# --- Public Constants --------------------------------------------------------
+
+alloc STUDIO_W := 960
+alloc STUDIO_H := 600
+
+alloc VK_ESCAPE := 0x1B
+alloc VK_SPACE := 0x20
+alloc VK_1 := 0x31
+alloc VK_2 := 0x32
+alloc VK_3 := 0x33
+alloc VK_G := 0x47
+alloc VK_H := 0x48
+alloc VK_R := 0x52
+alloc VK_S := 0x53
+alloc VK_T := 0x54
+
+# --- Internal Win32 & Layout Constants ---------------------------------------
+
+alloc _TOTAL_PIXELS := STUDIO_W * STUDIO_H
+alloc _TOTAL_BYTES := _TOTAL_PIXELS * 4
+
+# Fixed-size framed window with title bar, system menu, and minimize button
+alloc _WS_CAPTION := 0x00C00000
+alloc _WS_SYSMENU := 0x00080000
+alloc _WS_MINIMIZEBOX := 0x00020000
+alloc _WS_CLIPCHILDREN := 0x02000000
+alloc _WIN_STYLE := _WS_CAPTION | _WS_SYSMENU | _WS_MINIMIZEBOX | _WS_CLIPCHILDREN
+
+alloc _SW_HIDE := 0
+alloc _SW_SHOW := 5
+alloc _SM_CXSCREEN := 0
+alloc _SM_CYSCREEN := 1
+
+alloc _WM_DESTROY := 0x0002
+alloc _WM_PAINT := 0x000F
+alloc _WM_CLOSE := 0x0010
+alloc _WM_QUIT := 0x0012
+alloc _WM_ERASEBKGND := 0x0014
+alloc _WM_KEYDOWN := 0x0100
+alloc _WM_INITDIALOG := 0x0110
+
+alloc _PM_REMOVE := 0x0001
+alloc _DIB_RGB_COLORS := 0
+alloc _TRANSPARENT_BK := 1
+alloc _CLEARTYPE_QUALITY := 5
+alloc _FW_NORMAL := 400
+alloc _FW_SEMIBOLD := 600
+alloc _FW_BOLD := 700
+alloc _TA_LEFT := 0
+alloc _TA_RIGHT := 2
+alloc _TA_CENTER := 6
+
+# Card coordinates (960x600 grid with 14px margins & 14px gutters)
+alloc _Q1_X := 14
+alloc _Q1_Y := 58
+alloc _Q1_W := 460
+alloc _Q1_H := 243
+
+alloc _Q2_X := 487
+alloc _Q2_Y := 58
+alloc _Q2_W := 460
+alloc _Q2_H := 243
+
+alloc _Q3_X := 14
+alloc _Q3_Y := 314
+alloc _Q3_W := 460
+alloc _Q3_H := 243
+
+alloc _Q4_X := 487
+alloc _Q4_Y := 314
+alloc _Q4_W := 460
+alloc _Q4_H := 243
+
+# --- Math, Color & String Formatting Helpers ---------------------------------
+
+proc _clamp_byte(v) {
+    if v <= 0 {
+        return 0
+    }
+    if v >= 255 {
+        return 255
+    }
+    return int(v)
+}
+
+proc _clamp_f(v, lo, hi) {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+proc _lerp_byte(a, b, t) {
+    return _clamp_byte(a + (b - a) * t)
+}
+
+proc _rgb_cr(r, g, b) {
+    return (_clamp_byte(b) << 16) | (_clamp_byte(g) << 8) | _clamp_byte(r)
+}
+
+proc _get(state, key, fallback) {
+    if type_of(state) != 6 {
+        return fallback
+    }
+    if not has_key(state, key) {
+        return fallback
+    }
+    alloc val := state[key]
+    if val == none {
+        return fallback
+    }
+    return val
+}
+
+proc _to_float_safe(val, fallback) {
+    alloc tk := type_of(val)
+    if tk == 2 or tk == 3 {
+        alloc f := float(val)
+        if f != f {
+            return fallback
+        }
+        return f
+    }
+    return fallback
+}
+
+proc _to_int_safe(val, fallback) {
+    alloc tk := type_of(val)
+    if tk == 2 {
+        return val
+    }
+    if tk == 3 {
+        if val != val {
+            return fallback
+        }
+        return int(val)
+    }
+    return fallback
+}
+
+proc _safe_str(v) {
+    alloc s := ""
+    if v != none {
+        s := f"{v}"
+    }
+    if str_find(s, "\0") < 0 {
+        return s
+    }
+    alloc parts := []
+    for ch in s {
+        if ch != "\0" {
+            append(parts, ch)
+        }
+    }
+    return list_join(parts, "")
+}
+
+proc _truncate(s, max_chars) {
+    alloc clean := _safe_str(s)
+    if max_chars <= 0 {
+        return ""
+    }
+    if length(clean) <= max_chars {
+        return clean
+    }
+    if max_chars <= 3 {
+        return clean[0:max_chars]
+    }
+    return clean[0:max_chars - 1] + "\u2026"
+}
+
+proc _fmt_fixed(val, decimals) {
+    alloc f := _to_float_safe(val, 0.0)
+    if f > 1e12 {
+        return ">1e12"
+    }
+    if f < -1e12 {
+        return "<-1e12"
+    }
+    alloc neg := f < 0.0
+    alloc af := neg ? -f : f
+    alloc mult := 1
+    for _ in 0..decimals {
+        mult *= 10
+    }
+    alloc scaled := int(af * mult + 0.5)
+    if scaled == 0 {
+        neg := false
+    }
+    alloc whole := scaled // mult
+    alloc frac := scaled % mult
+    alloc sign_s := neg ? "-" : ""
+    if decimals <= 0 {
+        return f"{sign_s}{whole}"
+    }
+    alloc frac_s := f"{frac}"
+    loop length(frac_s) < decimals {
+        frac_s := "0" + frac_s
+    }
+    return f"{sign_s}{whole}.{frac_s}"
+}
+
+proc _fmt_lr(val) {
+    alloc f := _to_float_safe(val, 0.0)
+    if f <= 0.0 {
+        return "0.00"
+    }
+    if f >= 0.01 and f < 10.0 {
+        return _fmt_fixed(f, 3)
+    }
+    alloc exp := 0
+    alloc m := f
+    loop m < 1.0 and exp > -12 {
+        m *= 10.0
+        exp -= 1
+    }
+    loop m >= 10.0 and exp < 12 {
+        m /= 10.0
+        exp += 1
+    }
+    return f"{_fmt_fixed(m, 1)}e{exp}"
+}
+
+proc _fmt_commas(val) {
+    alloc n := _to_int_safe(val, 0)
+    alloc neg := n < 0
+    alloc an := neg ? -n : n
+    alloc s := f"{an}"
+    alloc slen := length(s)
+    if slen <= 3 {
+        return neg ? "-" + s : s
+    }
+    alloc parts := []
+    alloc rem := slen % 3
+    if rem > 0 {
+        append(parts, s[0:rem])
+    }
+    alloc pos := rem
+    loop pos < slen {
+        append(parts, s[pos:pos + 3])
+        pos += 3
+    }
+    alloc joined := list_join(parts, ",")
+    return neg ? "-" + joined : joined
+}
+
+# Format a token for readable display in chips or attention axes.
+proc _fmt_tok_visible(tok, max_chars) {
+    alloc s := _safe_str(tok)
+    if length(s) == 0 {
+        return "<eps>"
+    }
+    alloc parts := []
+    for ch in s {
+        alloc cp := ascii(ch)
+        if cp == 10 {
+            append(parts, "\\n")
+        } elif cp == 13 {
+            append(parts, "\\r")
+        } elif cp == 9 {
+            append(parts, "\\t")
+        } elif cp == 32 {
+            append(parts, "\u00B7")
+        } elif cp < 32 {
+            append(parts, "?")
+        } else {
+            append(parts, ch)
+        }
+    }
+    alloc out := list_join(parts, "")
+    return _truncate(out, max_chars)
+}
+
+# Compact token formatter for narrow attention X-axis columns: trims a leading
+# word-boundary space so `" petals"` displays as `"pe"` instead of `"·p"`.
+proc _fmt_tok_axis_x(tok, max_chars) {
+    alloc s := _safe_str(tok)
+    if length(s) > 1 and s[0] == " " {
+        s := s[1:]
+    }
+    return _fmt_tok_visible(s, max_chars)
+}
+
+proc _sanitize_single_line(s, max_chars) {
+    alloc raw := _safe_str(s)
+    alloc parts := []
+    for ch in raw {
+        alloc cp := ascii(ch)
+        if cp == 10 or cp == 9 or cp < 32 {
+            if cp != 13 {
+                append(parts, " ")
+            }
+        } else {
+            append(parts, ch)
+        }
+    }
+    alloc joined := list_join(parts, "")
+    alloc end := length(joined)
+    loop end > 0 and joined[end - 1] == " " {
+        end -= 1
+    }
+    return _truncate(joined[0:end], max_chars)
+}
+
+# --- Perceptual 256-Entry Inferno Scientific Colormap ------------------------
+
+proc _build_inferno_lut() {
+    # 8 perceptual Inferno control points: [pos, r, g, b]
+    alloc stops := [
+        [0.00, 10, 8, 28],
+        [0.14, 42, 12, 86],
+        [0.29, 96, 19, 110],
+        [0.43, 152, 38, 102],
+        [0.57, 203, 65, 73],
+        [0.71, 240, 116, 36],
+        [0.86, 252, 184, 28],
+        [1.00, 252, 255, 168],
+    ]
+    alloc lut_r := bytes_repeat(0, 256)
+    alloc lut_g := bytes_repeat(0, 256)
+    alloc lut_b := bytes_repeat(0, 256)
+    alloc n_stops := length(stops)
+    for i in 0..256 {
+        alloc t := i / 255.0
+        alloc seg := 0
+        loop seg + 1 < n_stops - 1 and t > stops[seg + 1][0] {
+            seg += 1
+        }
+        alloc s0 := stops[seg]
+        alloc s1 := stops[seg + 1]
+        alloc span := s1[0] - s0[0]
+        alloc u := span > 0.0 ? (t - s0[0]) / span : 0.0
+        u := _clamp_f(u, 0.0, 1.0)
+        lut_r[i] := _lerp_byte(s0[1], s1[1], u)
+        lut_g[i] := _lerp_byte(s0[2], s1[2], u)
+        lut_b[i] := _lerp_byte(s0[3], s1[3], u)
+    }
+    return [lut_r, lut_g, lut_b]
+}
+
+alloc _INFERNO_LUT := _build_inferno_lut()
+alloc _INF_R := _INFERNO_LUT[0]
+alloc _INF_G := _INFERNO_LUT[1]
+alloc _INF_B := _INFERNO_LUT[2]
+
+# --- High-Speed Software BGRA Framebuffer Primitives -------------------------
+
+proc _set_px(buf, x, y, r, g, b) {
+    if x < 0 or x >= STUDIO_W or y < 0 or y >= STUDIO_H {
+        return none
+    }
+    alloc idx := (y * STUDIO_W + x) * 4
+    buf[idx] := b
+    buf[idx + 1] := g
+    buf[idx + 2] := r
+    buf[idx + 3] := 255
+    return none
+}
+
+proc _blend_px(buf, x, y, r, g, b, alpha) {
+    if x < 0 or x >= STUDIO_W or y < 0 or y >= STUDIO_H or alpha <= 0.0 {
+        return none
+    }
+    if alpha >= 1.0 {
+        _set_px(buf, x, y, r, g, b)
+        return none
+    }
+    alloc idx := (y * STUDIO_W + x) * 4
+    alloc inv := 1.0 - alpha
+    buf[idx] := _clamp_byte(buf[idx] * inv + b * alpha)
+    buf[idx + 1] := _clamp_byte(buf[idx + 1] * inv + g * alpha)
+    buf[idx + 2] := _clamp_byte(buf[idx + 2] * inv + r * alpha)
+    return none
+}
+
+proc _add_px(buf, x, y, r, g, b) {
+    if x < 0 or x >= STUDIO_W or y < 0 or y >= STUDIO_H {
+        return none
+    }
+    alloc idx := (y * STUDIO_W + x) * 4
+    alloc nb := buf[idx] + b
+    alloc ng := buf[idx + 1] + g
+    alloc nr := buf[idx + 2] + r
+    buf[idx] := nb > 255 ? 255 : nb
+    buf[idx + 1] := ng > 255 ? 255 : ng
+    buf[idx + 2] := nr > 255 ? 255 : nr
+    return none
+}
+
+# Fill a horizontal span of `w` pixels at `(x, y)` using exponential `bytes_copy`.
+proc _fill_row_span(buf, x, y, w, r, g, b) {
+    if y < 0 or y >= STUDIO_H or w <= 0 {
+        return none
+    }
+    alloc x0 := x
+    alloc x1 := x + w
+    if x0 < 0 {
+        x0 := 0
+    }
+    if x1 > STUDIO_W {
+        x1 := STUDIO_W
+    }
+    alloc cw := x1 - x0
+    if cw <= 0 {
+        return none
+    }
+    alloc row_off := (y * STUDIO_W + x0) * 4
+    buf[row_off] := b
+    buf[row_off + 1] := g
+    buf[row_off + 2] := r
+    buf[row_off + 3] := 255
+    alloc total_b := cw * 4
+    alloc span := 4
+    loop span < total_b {
+        alloc cp := span
+        if span + cp > total_b {
+            cp := total_b - span
+        }
+        bytes_copy(buf, row_off, buf, row_off + span, cp)
+        span += cp
+    }
+    return none
+}
+
+proc _fill_rect(buf, x, y, w, h, r, g, b) {
+    if w <= 0 or h <= 0 {
+        return none
+    }
+    alloc x0 := x < 0 ? 0 : x
+    alloc y0 := y < 0 ? 0 : y
+    alloc x1 := x + w > STUDIO_W ? STUDIO_W : x + w
+    alloc y1 := y + h > STUDIO_H ? STUDIO_H : y + h
+    alloc cw := x1 - x0
+    alloc ch := y1 - y0
+    if cw <= 0 or ch <= 0 {
+        return none
+    }
+    _fill_row_span(buf, x0, y0, cw, r, g, b)
+    alloc src_off := (y0 * STUDIO_W + x0) * 4
+    alloc row_bytes := cw * 4
+    alloc stride := STUDIO_W * 4
+    for yy in (y0 + 1)..y1 {
+        bytes_copy(buf, src_off, buf, (yy * STUDIO_W + x0) * 4, row_bytes)
+    }
+    return none
+}
+
+proc _stroke_rect(buf, x, y, w, h, r, g, b) {
+    if w <= 0 or h <= 0 {
+        return none
+    }
+    _fill_row_span(buf, x, y, w, r, g, b)
+    if h > 1 {
+        _fill_row_span(buf, x, y + h - 1, w, r, g, b)
+    }
+    alloc rx := x + w - 1
+    for yy in (y + 1)..(y + h - 1) {
+        _set_px(buf, x, yy, r, g, b)
+        if w > 1 {
+            _set_px(buf, rx, yy, r, g, b)
+        }
+    }
+    return none
+}
+
+proc _fill_vgrad_rect(buf, x, y, w, h, r0, g0, b0, r1, g1, b1) {
+    if w <= 0 or h <= 0 {
+        return none
+    }
+    alloc denom := h > 1 ? float(h - 1) : 1.0
+    for i in 0..h {
+        alloc t := i / denom
+        alloc rr := _lerp_byte(r0, r1, t)
+        alloc gg := _lerp_byte(g0, g1, t)
+        alloc bb := _lerp_byte(b0, b1, t)
+        _fill_row_span(buf, x, y + i, w, rr, gg, bb)
+    }
+    return none
+}
+
+proc _fill_hgrad_rect(buf, x, y, w, h, r0, g0, b0, r1, g1, b1) {
+    if w <= 0 or h <= 0 {
+        return none
+    }
+    alloc x0 := x < 0 ? 0 : x
+    alloc y0 := y < 0 ? 0 : y
+    alloc x1 := x + w > STUDIO_W ? STUDIO_W : x + w
+    alloc y1 := y + h > STUDIO_H ? STUDIO_H : y + h
+    alloc cw := x1 - x0
+    alloc ch := y1 - y0
+    if cw <= 0 or ch <= 0 {
+        return none
+    }
+    alloc denom := w > 1 ? float(w - 1) : 1.0
+    alloc base := y0 * STUDIO_W * 4
+    for xx in x0..x1 {
+        alloc t := (xx - x) / denom
+        alloc idx := base + xx * 4
+        buf[idx] := _lerp_byte(b0, b1, t)
+        buf[idx + 1] := _lerp_byte(g0, g1, t)
+        buf[idx + 2] := _lerp_byte(r0, r1, t)
+        buf[idx + 3] := 255
+    }
+    alloc src_off := (y0 * STUDIO_W + x0) * 4
+    alloc row_bytes := cw * 4
+    for yy in (y0 + 1)..y1 {
+        bytes_copy(buf, src_off, buf, (yy * STUDIO_W + x0) * 4, row_bytes)
+    }
+    return none
+}
+
+# Anti-aliased rounded rectangle with vertical gradient fill and crisp 1px border.
+# Only the 4 tiny `rad x rad` corners evaluate per-pixel signed distance;
+# the interior spans use row-doubled `bytes_copy` for instant performance.
+proc _fill_rrect(buf, x, y, w, h, rad, r0, g0, b0, r1, g1, b1, br, bg, bb, top_hi) {
+    if w <= 2 or h <= 2 {
+        return none
+    }
+    alloc r := rad
+    if r * 2 > w {
+        r := w // 2
+    }
+    if r * 2 > h {
+        r := h // 2
+    }
+    if r < 1 {
+        _fill_vgrad_rect(buf, x, y, w, h, r0, g0, b0, r1, g1, b1)
+        _stroke_rect(buf, x, y, w, h, br, bg, bb)
+        return none
+    }
+    alloc denom := h > 1 ? float(h - 1) : 1.0
+    alloc rf := float(r)
+    alloc rf_in := rf - 1.15
+    alloc tr := top_hi ? _clamp_byte(br + 18) : br
+    alloc tg := top_hi ? _clamp_byte(bg + 22) : bg
+    alloc tb := top_hi ? _clamp_byte(bb + 28) : bb
+
+    for row in 0..h {
+        alloc yy := y + row
+        if yy < 0 or yy >= STUDIO_H {
+            continue
+        }
+        alloc t := row / denom
+        alloc fr := _lerp_byte(r0, r1, t)
+        alloc fg := _lerp_byte(g0, g1, t)
+        alloc fb := _lerp_byte(b0, b1, t)
+
+        if row >= r and row < h - r {
+            # Fast straight middle band
+            _set_px(buf, x, yy, br, bg, bb)
+            _fill_row_span(buf, x + 1, yy, w - 2, fr, fg, fb)
+            _set_px(buf, x + w - 1, yy, br, bg, bb)
+        } else {
+            alloc is_top := row < r
+            alloc cy := is_top ? (r - 0.5 - row) : (row - (h - r) + 0.5)
+            alloc cy2 := cy * cy
+            alloc e_r := is_top ? tr : br
+            alloc e_g := is_top ? tg : bg
+            alloc e_b := is_top ? tb : bb
+
+            # Straight center segment of top/bottom cap
+            if row == 0 {
+                _fill_row_span(buf, x + r, yy, w - r * 2, e_r, e_g, e_b)
+            } elif row == h - 1 {
+                _fill_row_span(buf, x + r, yy, w - r * 2, br, bg, bb)
+            } else {
+                _fill_row_span(buf, x + r, yy, w - r * 2, fr, fg, fb)
+            }
+
+            # Left and right symmetric anti-aliased corner quadrants
+            for k in 0..r {
+                alloc cx := r - 0.5 - k
+                alloc dist := sqrt(cx * cx + cy2)
+                alloc lx := x + k
+                alloc rx := x + w - 1 - k
+                if dist <= rf_in {
+                    _set_px(buf, lx, yy, fr, fg, fb)
+                    _set_px(buf, rx, yy, fr, fg, fb)
+                } elif dist <= rf {
+                    alloc cov := rf - dist
+                    if cov > 1.0 {
+                        cov := 1.0
+                    }
+                    _blend_px(buf, lx, yy, e_r, e_g, e_b, cov)
+                    _blend_px(buf, rx, yy, e_r, e_g, e_b, cov)
+                } elif dist <= rf + 0.8 {
+                    alloc cov := (rf + 0.8 - dist) / 0.8 * 0.45
+                    _blend_px(buf, lx, yy, e_r, e_g, e_b, cov)
+                    _blend_px(buf, rx, yy, e_r, e_g, e_b, cov)
+                }
+            }
+        }
+    }
+    return none
+}
+
+# Anti-aliased line segment (Xiaolin Wu style) with thickness 1 or 2.
+proc _draw_aa_line(buf, x0, y0, x1, y1, r, g, b, alpha, thick) {
+    alloc dx := x1 - x0
+    alloc dy := y1 - y0
+    alloc adx := abs(dx)
+    alloc ady := abs(dy)
+    if adx < 0.001 and ady < 0.001 {
+        _blend_px(buf, int(x0 + 0.5), int(y0 + 0.5), r, g, b, alpha)
+        return none
+    }
+    if adx >= ady {
+        alloc sx0 := x0
+        alloc sy0 := y0
+        alloc sx1 := x1
+        alloc sy1 := y1
+        if sx0 > sx1 {
+            [sx0, sx1] := [sx1, sx0]
+            [sy0, sy1] := [sy1, sy0]
+        }
+        alloc slope := (sy1 - sy0) / (sx1 - sx0)
+        alloc ix0 := int(floor(sx0))
+        alloc ix1 := int(ceil(sx1))
+        for ix in ix0..=ix1 {
+            alloc fy := sy0 + (ix - sx0) * slope
+            alloc iy := int(floor(fy))
+            alloc frac := fy - iy
+            if thick >= 2 {
+                _blend_px(buf, ix, iy - 1, r, g, b, alpha * (1.0 - frac) * 0.72)
+                _blend_px(buf, ix, iy, r, g, b, alpha)
+                _blend_px(buf, ix, iy + 1, r, g, b, alpha * (0.35 + 0.65 * frac))
+                _blend_px(buf, ix, iy + 2, r, g, b, alpha * frac * 0.45)
+            } else {
+                _blend_px(buf, ix, iy, r, g, b, alpha * (1.0 - frac))
+                _blend_px(buf, ix, iy + 1, r, g, b, alpha * frac)
+            }
+        }
+    } else {
+        alloc sx0 := x0
+        alloc sy0 := y0
+        alloc sx1 := x1
+        alloc sy1 := y1
+        if sy0 > sy1 {
+            [sx0, sx1] := [sx1, sx0]
+            [sy0, sy1] := [sy1, sy0]
+        }
+        alloc inv_slope := (sx1 - sx0) / (sy1 - sy0)
+        alloc iy0 := int(floor(sy0))
+        alloc iy1 := int(ceil(sy1))
+        for iy in iy0..=iy1 {
+            alloc fx := sx0 + (iy - sy0) * inv_slope
+            alloc ix := int(floor(fx))
+            alloc frac := fx - ix
+            if thick >= 2 {
+                _blend_px(buf, ix - 1, iy, r, g, b, alpha * (1.0 - frac) * 0.72)
+                _blend_px(buf, ix, iy, r, g, b, alpha)
+                _blend_px(buf, ix + 1, iy, r, g, b, alpha * (0.35 + 0.65 * frac))
+                _blend_px(buf, ix + 2, iy, r, g, b, alpha * frac * 0.45)
+            } else {
+                _blend_px(buf, ix, iy, r, g, b, alpha * (1.0 - frac))
+                _blend_px(buf, ix + 1, iy, r, g, b, alpha * frac)
+            }
+        }
+    }
+    return none
+}
+
+proc _draw_glow_dot(buf, cx, cy, outer_r, core_r, r, g, b) {
+    alloc or_i := int(ceil(outer_r))
+    alloc or_f := float(outer_r)
+    alloc cr_f := float(core_r)
+    for dy in -or_i..=or_i {
+        for dx in -or_i..=or_i {
+            alloc d2 := dx * dx + dy * dy
+            if d2 <= or_i * or_i {
+                alloc dist := sqrt(float(d2))
+                if dist <= cr_f * 0.55 {
+                    _set_px(buf, cx + dx, cy + dy, 248, 252, 255)
+                } elif dist <= cr_f {
+                    _set_px(buf, cx + dx, cy + dy, r, g, b)
+                } elif dist <= or_f {
+                    alloc t := 1.0 - (dist - cr_f) / (or_f - cr_f)
+                    alloc a := t * t * 0.62
+                    _blend_px(buf, cx + dx, cy + dy, r, g, b, a)
+                }
+            }
+        }
+    }
+    return none
+}
+
+# --- Static Obsidian Glassmorphic Backdrop (Computed Once in init) -----------
+
+proc _build_studio_backdrop() {
+    alloc bg := bytes_repeat(0, _TOTAL_BYTES)
+
+    # 1. Deep obsidian canvas (#0A0E17 -> #070B13 subtle depth gradient)
+    _fill_vgrad_rect(bg, 0, 0, STUDIO_W, STUDIO_H, 10, 14, 23, 7, 11, 19)
+
+    # 2. Top Header Bar (y = 0..48): glass slate + cyan-indigo-sakura hairline
+    _fill_vgrad_rect(bg, 0, 0, STUDIO_W, 47, 15, 22, 38, 12, 18, 32)
+    # Two-segment accent hairline across y = 47
+    _fill_hgrad_rect(bg, 0, 47, STUDIO_W // 2, 1, 34, 211, 238, 99, 102, 241)
+    _fill_hgrad_rect(bg, STUDIO_W // 2, 47, STUDIO_W - STUDIO_W // 2, 1, 99, 102, 241, 244, 114, 182)
+    _fill_row_span(bg, 0, 48, STUDIO_W, 6, 9, 16)
+
+    # Brand badge pill ("OMG-GPT") on left of header
+    _fill_rrect(bg, 14, 10, 96, 28, 6, 14, 116, 144, 29, 78, 216, 56, 220, 248, true)
+    # Subtle top-left gloss strip inside brand badge
+    for xx in 19..105 {
+        _blend_px(bg, xx, 12, 255, 255, 255, 0.22)
+    }
+
+    # 3. Four Rounded Glass Telemetry Cards (14px gutters)
+    alloc cards := [
+        [_Q1_X, _Q1_Y, _Q1_W, _Q1_H, 34, 211, 238],
+        [_Q2_X, _Q2_Y, _Q2_W, _Q2_H, 251, 191, 36],
+        [_Q3_X, _Q3_Y, _Q3_W, _Q3_H, 52, 211, 153],
+        [_Q4_X, _Q4_Y, _Q4_W, _Q4_H, 244, 114, 182],
+    ]
+    for c in cards {
+        alloc cx := c[0]
+        alloc cy := c[1]
+        alloc cw := c[2]
+        alloc ch := c[3]
+        alloc ar := c[4]
+        alloc ag := c[5]
+        alloc ab := c[6]
+
+        # Subtle bottom drop shadow
+        _fill_row_span(bg, cx + 6, cy + ch, cw - 12, 5, 7, 13)
+        # Glass card surface + hairline border
+        _fill_rrect(bg, cx, cy, cw, ch, 8, 19, 27, 46, 15, 22, 36, 33, 45, 68, true)
+        # Card header divider hairline
+        _fill_row_span(bg, cx + 1, cy + 29, cw - 2, 28, 39, 59)
+        # Colored vertical accent pill next to card title
+        _fill_rrect(bg, cx + 12, cy + 8, 4, 14, 2, ar, ag, ab, ar, ag, ab, ar, ag, ab, false)
+    }
+
+    # 4. Quadrant 4 inner notebook/terminal box with sakura-pink left accent stripe
+    _fill_rrect(bg, _Q4_X + 12, _Q4_Y + 37, _Q4_W - 24, 194, 6, 11, 16, 28, 9, 13, 24, 30, 41, 59, false)
+    # Crisp 3px sakura-pink left accent stripe inside terminal box
+    _fill_rect(bg, _Q4_X + 13, _Q4_Y + 41, 3, 186, 244, 114, 182)
+    # Soft sakura inner ambient bleed right of the accent stripe
+    for gx in 0..14 {
+        alloc ga := (1.0 - gx / 14.0)
+        alloc ga2 := ga * ga * 0.14
+        for gy in (_Q4_Y + 41)..(_Q4_Y + 227) {
+            _blend_px(bg, _Q4_X + 16 + gx, gy, 244, 114, 182, ga2)
+        }
+    }
+
+    # 5. Quadrant 3 footer divider hairline
+    _fill_row_span(bg, _Q3_X + 12, _Q3_Y + 213, _Q3_W - 24, 28, 39, 59)
+
+    # 6. Bottom Footer Bar (y = 566..600)
+    _fill_row_span(bg, 0, 566, STUDIO_W, 33, 45, 68)
+    _fill_vgrad_rect(bg, 0, 567, STUDIO_W, STUDIO_H - 567, 14, 21, 37, 10, 15, 27)
+
+    return bg
+}
+
+# --- Win32 Dialog Template & Font Helpers ------------------------------------
+
+proc _build_dlg_template(title_str, style_flags) {
+    alloc title_w := ffi.from_wstr(_safe_str(title_str))
+    # DLGTEMPLATE (18 bytes) + menu WORD (2) + class WORD (2) + UTF-16LE title
+    alloc total := 22 + title_w.size
+    alloc aligned := ((total + 3) // 4) * 4
+    alloc tmpl := ffi.buffer(aligned)
+    tmpl.write("u32", 0, style_flags)
+    tmpl.write("u32", 4, 0)
+    tmpl.write("u16", 8, 0)
+    tmpl.write("i16", 10, 40)
+    tmpl.write("i16", 12, 40)
+    tmpl.write("i16", 14, 320)
+    tmpl.write("i16", 16, 200)
+    tmpl.write("u16", 18, 0)
+    tmpl.write("u16", 20, 0)
+    ffi_write(tmpl.ptr, "bytes", 22, title_w.bytes())
+    title_w.free()
+    return tmpl
+}
+
+proc _make_gdi_font(create_font_fn, px_height, weight, face_name) {
+    alloc lf := ffi.buffer(92)
+    alloc face_w := ffi.from_wstr(face_name)
+    try {
+        lf.write("i32", 0, -px_height)
+        lf.write("i32", 16, weight)
+        lf.write("u8", 23, 1)
+        lf.write("u8", 26, _CLEARTYPE_QUALITY)
+        alloc fbytes := face_w.bytes()
+        alloc max_copy := length(fbytes)
+        if max_copy > 64 {
+            max_copy := 64
+        }
+        ffi_write(lf.ptr, "bytes", 28, fbytes[0:max_copy])
+        return create_font_fn(lf.ptr)
+    } finally {
+        face_w.free()
+        lf.free()
+    }
+}
+
+# --- Prompt + Generated Stream Word-Aware Monospace Wrapper ------------------
+
+# Returns {lines: [ [[text, is_prompt], ...], ... ], cursor_row: int, cursor_col: int}
+proc _wrap_stream_text(prompt_s, gen_s, max_cols, max_lines) {
+    alloc p_clean := _safe_str(prompt_s)
+    alloc g_clean := _safe_str(gen_s)
+    alloc raw_lines := []
+    alloc cur := []
+
+    proc push_char(ch, is_prompt) {
+        alloc cp := ascii(ch)
+        if cp == 13 {
+            return none
+        }
+        if cp == 10 {
+            append(raw_lines, cur)
+            cur := []
+            return none
+        }
+        if cp == 9 {
+            append(cur, [" ", is_prompt])
+            if length(cur) >= max_cols {
+                append(raw_lines, cur)
+                cur := []
+            }
+            append(cur, [" ", is_prompt])
+            if length(cur) >= max_cols {
+                append(raw_lines, cur)
+                cur := []
+            }
+            return none
+        }
+        alloc out_ch := cp < 32 ? " " : ch
+        append(cur, [out_ch, is_prompt])
+        if length(cur) >= max_cols {
+            # Word-aware wrap if a space appears in the second half of the line
+            alloc break_at := -1
+            alloc half := max_cols // 2
+            alloc k := length(cur) - 1
+            loop k >= half {
+                if cur[k][0] == " " {
+                    break_at := k
+                    break
+                }
+                k -= 1
+            }
+            if break_at >= half {
+                append(raw_lines, cur[0:break_at])
+                cur := cur[break_at + 1:]
+            } else {
+                append(raw_lines, cur)
+                cur := []
+            }
+        }
+        return none
+    }
+
+    for ch in p_clean {
+        push_char(ch, true)
+    }
+    for ch in g_clean {
+        push_char(ch, false)
+    }
+    append(raw_lines, cur)
+
+    alloc total := length(raw_lines)
+    alloc start_idx := total > max_lines ? total - max_lines : 0
+    alloc visible := []
+    alloc cursor_row := 0
+    alloc cursor_col := 0
+
+    for li in start_idx..total {
+        alloc row_cells := raw_lines[li]
+        alloc runs := []
+        alloc n_cells := length(row_cells)
+        if n_cells > 0 {
+            alloc cur_flag := row_cells[0][1]
+            alloc buf_chars := []
+            for cell in row_cells {
+                if cell[1] != cur_flag {
+                    append(runs, [list_join(buf_chars, ""), cur_flag])
+                    buf_chars := [cell[0]]
+                    cur_flag := cell[1]
+                } else {
+                    append(buf_chars, cell[0])
+                }
+            }
+            append(runs, [list_join(buf_chars, ""), cur_flag])
+        }
+        append(visible, runs)
+        if li == total - 1 {
+            cursor_row := li - start_idx
+            cursor_col := n_cells
+        }
+    }
+
+    return {
+        lines: visible,
+        cursor_row: cursor_row,
+        cursor_col: cursor_col,
+    }
+}
+
+# --- NeuralStudio Native Win32 Dashboard Class -------------------------------
+
+class NeuralStudio {
+    # Initialize the 960x600 native Win32 Neural Studio window & GDI DIB surface.
+    # When `headless` is true, the window stays hidden (`SW_HIDE`) so it never
+    # steals focus while still executing the real Win32 WndProc + GDI pipeline.
+    proc init(headless) {
+        if not ffi.is_windows() {
+            panic("NeuralStudio requires Windows (kernel32.dll / user32.dll / gdi32.dll)")
+        }
+
+        self.width := STUDIO_W
+        self.height := STUDIO_H
+        self.headless := headless ? true : false
+        self.running := true
+        self.closed := false
+        self.callback_count := 0
+        self.paint_count := 0
+        self.hwnd := 0
+        self._keys := []
+        self._text_ops := []
+
+        # Open built-in Windows system DLLs (ZERO external DLLs)
+        alloc k32 := ffi.open("kernel32.dll")
+        alloc u32 := ffi.open("user32.dll")
+        alloc gdi := ffi.open("gdi32.dll")
+        self._k32 := k32
+        self._u32 := u32
+        self._gdi := gdi
+
+        # Bind Win32 APIs (every single call has <= 6 arguments)
+        alloc GetModuleHandleW := k32.bind("GetModuleHandleW", "ptr:ptr")
+
+        alloc CreateDialogIndirectParamW := u32.bind("CreateDialogIndirectParamW", "ptr:ptr,ptr,ptr,ptr,i64")
+        alloc ShowWindow := u32.bind("ShowWindow", "i32:ptr,i32")
+        alloc UpdateWindow := u32.bind("UpdateWindow", "i32:ptr")
+        alloc MoveWindow := u32.bind("MoveWindow", "i32:ptr,i32,i32,i32,i32,i32")
+        alloc AdjustWindowRectEx := u32.bind("AdjustWindowRectEx", "i32:ptr,u32,i32,u32")
+        alloc GetSystemMetrics := u32.bind("GetSystemMetrics", "i32:i32")
+        alloc SetWindowTextW := u32.bind("SetWindowTextW", "i32:ptr,ptr")
+        alloc InvalidateRect := u32.bind("InvalidateRect", "i32:ptr,ptr,i32")
+        alloc BeginPaint := u32.bind("BeginPaint", "ptr:ptr,ptr")
+        alloc EndPaint := u32.bind("EndPaint", "i32:ptr,ptr")
+        alloc GetDC := u32.bind("GetDC", "ptr:ptr")
+        alloc ReleaseDC := u32.bind("ReleaseDC", "i32:ptr,ptr")
+        alloc FillRect := u32.bind("FillRect", "i32:ptr,ptr,ptr")
+        alloc SendMessageW := u32.bind("SendMessageW", "i64:ptr,u32,u64,i64")
+        alloc PeekMessageW := u32.bind("PeekMessageW", "i32:ptr,ptr,u32,u32,u32")
+        alloc TranslateMessage := u32.bind("TranslateMessage", "i32:ptr")
+        alloc DispatchMessageW := u32.bind("DispatchMessageW", "i64:ptr")
+        alloc PostQuitMessage := u32.bind("PostQuitMessage", "void:i32")
+        alloc DestroyWindow := u32.bind("DestroyWindow", "i32:ptr")
+
+        alloc CreateCompatibleDC := gdi.bind("CreateCompatibleDC", "ptr:ptr")
+        alloc DeleteDC := gdi.bind("DeleteDC", "i32:ptr")
+        alloc CreateDIBSection := gdi.bind("CreateDIBSection", "ptr:ptr,ptr,u32,ptr,ptr,u32")
+        alloc SelectObject := gdi.bind("SelectObject", "ptr:ptr,ptr")
+        alloc DeleteObject := gdi.bind("DeleteObject", "i32:ptr")
+        alloc CreatePatternBrush := gdi.bind("CreatePatternBrush", "ptr:ptr")
+        alloc SetBrushOrgEx := gdi.bind("SetBrushOrgEx", "i32:ptr,i32,i32,ptr")
+        alloc CreateFontIndirectW := gdi.bind("CreateFontIndirectW", "ptr:ptr")
+        alloc SetBkMode := gdi.bind("SetBkMode", "i32:ptr,i32")
+        alloc SetTextColor := gdi.bind("SetTextColor", "u32:ptr,u32")
+        alloc SetTextAlign := gdi.bind("SetTextAlign", "u32:ptr,u32")
+        alloc TextOutW := gdi.bind("TextOutW", "i32:ptr,i32,i32,ptr,i32")
+        alloc GetTextExtentPoint32W := gdi.bind("GetTextExtentPoint32W", "i32:ptr,ptr,i32,ptr")
+        alloc GdiFlush := gdi.bind("GdiFlush", "i32:")
+
+        self._ShowWindow := ShowWindow
+        self._UpdateWindow := UpdateWindow
+        self._SetWindowTextW := SetWindowTextW
+        self._InvalidateRect := InvalidateRect
+        self._SendMessageW := SendMessageW
+        self._PeekMessageW := PeekMessageW
+        self._TranslateMessage := TranslateMessage
+        self._DispatchMessageW := DispatchMessageW
+        self._DestroyWindow := DestroyWindow
+        self._ReleaseDC := ReleaseDC
+
+        self._DeleteDC := DeleteDC
+        self._SelectObject := SelectObject
+        self._DeleteObject := DeleteObject
+        self._SetBkMode := SetBkMode
+        self._SetTextColor := SetTextColor
+        self._SetTextAlign := SetTextAlign
+        self._TextOutW := TextOutW
+        self._GetTextExtentPoint32W := GetTextExtentPoint32W
+        self._GdiFlush := GdiFlush
+
+        # Win32 structs & reusable native buffers
+        alloc RECT := ffi.Struct([
+            ["left", "i32"],
+            ["top", "i32"],
+            ["right", "i32"],
+            ["bottom", "i32"],
+        ])
+        alloc BITMAPINFOHEADER := ffi.Struct([
+            ["biSize", "u32"],
+            ["biWidth", "i32"],
+            ["biHeight", "i32"],
+            ["biPlanes", "u16"],
+            ["biBitCount", "u16"],
+            ["biCompression", "u32"],
+            ["biSizeImage", "u32"],
+            ["biXPelsPerMeter", "i32"],
+            ["biYPelsPerMeter", "i32"],
+            ["biClrUsed", "u32"],
+            ["biClrImportant", "u32"],
+        ])
+
+        alloc bmi := BITMAPINFOHEADER.allocate()
+        bmi.set("biSize", 40)
+        bmi.set("biWidth", STUDIO_W)
+        bmi.set("biHeight", -STUDIO_H)
+        bmi.set("biPlanes", 1)
+        bmi.set("biBitCount", 32)
+        bmi.set("biCompression", 0)
+
+        alloc client_rect := RECT.allocate()
+        client_rect.set("left", 0)
+        client_rect.set("top", 0)
+        client_rect.set("right", STUDIO_W)
+        client_rect.set("bottom", STUDIO_H)
+
+        alloc adj_rect := RECT.allocate()
+        alloc ppv_bits := ffi.buffer(8)
+        alloc ps_buf := ffi.buffer(80)
+        alloc msg_buf := ffi.buffer(64)
+        alloc size_buf := ffi.buffer(8)
+        alloc dlg_tmpl := _build_dlg_template("OMG-GPT — Pure-OMG Transformer Studio", _WIN_STYLE)
+
+        self._bmi := bmi
+        self._client_rect := client_rect
+        self._adj_rect := adj_rect
+        self._ppv_bits := ppv_bits
+        self._ps_buf := ps_buf
+        self._msg_buf := msg_buf
+        self._size_buf := size_buf
+        self._dlg_tmpl := dlg_tmpl
+
+        # Allocate 960x600 32-bit BGRA GDI DIB section & ClearType fonts
+        alloc screen_dc := GetDC(none)
+        alloc mem_dc := CreateCompatibleDC(screen_dc)
+        alloc h_dib := CreateDIBSection(mem_dc, bmi.ptr, _DIB_RGB_COLORS, ppv_bits.ptr, none, 0)
+        facts h_dib != 0
+        alloc pv_bits := ppv_bits.read("ptr", 0)
+        facts pv_bits != 0
+        alloc old_bmp := SelectObject(mem_dc, h_dib)
+        SetBkMode(mem_dc, _TRANSPARENT_BK)
+
+        self._screen_dc := screen_dc
+        self._mem_dc := mem_dc
+        self._h_dib := h_dib
+        self._pv_bits := pv_bits
+        self._old_bmp := old_bmp
+
+        # Crisp ClearType typography suite (Segoe UI titles + Consolas telemetry/body)
+        self._font_brand := _make_gdi_font(CreateFontIndirectW, 15, _FW_BOLD, "Segoe UI")
+        self._font_card := _make_gdi_font(CreateFontIndirectW, 12, _FW_BOLD, "Segoe UI")
+        self._font_sub := _make_gdi_font(CreateFontIndirectW, 11, _FW_BOLD, "Consolas")
+        self._font_mono := _make_gdi_font(CreateFontIndirectW, 11, _FW_NORMAL, "Consolas")
+        self._font_mono_b := _make_gdi_font(CreateFontIndirectW, 11, _FW_BOLD, "Consolas")
+        self._font_small := _make_gdi_font(CreateFontIndirectW, 10, _FW_NORMAL, "Consolas")
+        self._font_tiny := _make_gdi_font(CreateFontIndirectW, 9, _FW_NORMAL, "Consolas")
+        self._font_stream := _make_gdi_font(CreateFontIndirectW, 13, _FW_NORMAL, "Consolas")
+
+        # Measure exact single-character advance of Consolas 13px for zero-clipping wrap
+        alloc cw_m := self._measure_text(self._font_stream, "M")
+        self._stream_char_w := cw_m > 0 ? cw_m : 7
+
+        # Precompute static 960x600 obsidian glassmorphic backdrop once
+        self._bg_bytes := _build_studio_backdrop()
+        self._frame_bytes := bytes_repeat(0, _TOTAL_BYTES)
+        bytes_copy(self._bg_bytes, 0, self._frame_bytes, 0, _TOTAL_BYTES)
+        ffi_write(self._pv_bits, "bytes", 0, self._frame_bytes)
+        GdiFlush()
+
+        # Real Win32 DialogProc / WndProc dispatched directly from user32.dll
+        alloc is_headless := self.headless
+        proc dlg_proc(h, msg, wp, lp) {
+            self.callback_count += 1
+            if msg == _WM_INITDIALOG {
+                self.hwnd := h
+                adj_rect.set("left", 0)
+                adj_rect.set("top", 0)
+                adj_rect.set("right", STUDIO_W)
+                adj_rect.set("bottom", STUDIO_H)
+                AdjustWindowRectEx(adj_rect.ptr, _WIN_STYLE, 0, 0)
+                alloc outer_w := adj_rect.get("right") - adj_rect.get("left")
+                alloc outer_h := adj_rect.get("bottom") - adj_rect.get("top")
+                alloc scr_w := GetSystemMetrics(_SM_CXSCREEN)
+                alloc scr_h := GetSystemMetrics(_SM_CYSCREEN)
+                alloc pos_x := (scr_w - outer_w) // 2
+                alloc pos_y := (scr_h - outer_h) // 2
+                if pos_x < 16 { pos_x := 16 }
+                if pos_y < 16 { pos_y := 16 }
+                MoveWindow(h, pos_x, pos_y, outer_w, outer_h, 0)
+                return 1
+            }
+            if msg == _WM_ERASEBKGND {
+                return 1
+            }
+            if msg == _WM_PAINT {
+                alloc paint_dc := BeginPaint(h, ps_buf.ptr)
+                if paint_dc != 0 {
+                    alloc hbrush := CreatePatternBrush(h_dib)
+                    if hbrush != 0 {
+                        SetBrushOrgEx(paint_dc, 0, 0, none)
+                        FillRect(paint_dc, client_rect.ptr, hbrush)
+                        DeleteObject(hbrush)
+                    }
+                    EndPaint(h, ps_buf.ptr)
+                }
+                self.paint_count += 1
+                return 1
+            }
+            if msg == _WM_KEYDOWN {
+                alloc vk := int(wp)
+                append(self._keys, vk)
+                if vk == VK_ESCAPE {
+                    self.running := false
+                    DestroyWindow(h)
+                }
+                return 1
+            }
+            if msg == _WM_CLOSE {
+                self.running := false
+                DestroyWindow(h)
+                return 1
+            }
+            if msg == _WM_DESTROY {
+                self.running := false
+                self.hwnd := 0
+                if not is_headless {
+                    PostQuitMessage(0)
+                }
+                return 1
+            }
+            return 0
+        }
+
+        self._wnd_cb := ffi.Callback("i64:ptr,u32,u64,i64", dlg_proc)
+        alloc hinst := GetModuleHandleW(none)
+        alloc hwnd := CreateDialogIndirectParamW(hinst, dlg_tmpl.ptr, none, self._wnd_cb.ptr, 0)
+        facts hwnd != 0
+        self.hwnd := hwnd
+
+        if self.headless {
+            ShowWindow(hwnd, _SW_HIDE)
+        } else {
+            ShowWindow(hwnd, _SW_SHOW)
+            UpdateWindow(hwnd)
+        }
+        return none
+    }
+
+    # Measure exact rendered pixel width of `text` using GDI `GetTextExtentPoint32W`.
+    proc _measure_text(font_h, text) {
+        alloc s := _safe_str(text)
+        if length(s) == 0 {
+            return 0
+        }
+        alloc wb := ffi.from_wstr(s)
+        try {
+            alloc u16_len := (wb.size - 2) // 2
+            alloc prev_f := self._SelectObject(self._mem_dc, font_h)
+            self._GetTextExtentPoint32W(self._mem_dc, wb.ptr, u16_len, self._size_buf.ptr)
+            self._SelectObject(self._mem_dc, prev_f)
+            return self._size_buf.read("i32", 0)
+        } finally {
+            wb.free()
+        }
+    }
+
+    # Queue a ClearType text draw to execute right after bulk DIB pixel upload.
+    proc _queue_text(font_h, x, y, cr, text, align) {
+        alloc s := _safe_str(text)
+        if length(s) == 0 {
+            return none
+        }
+        append(self._text_ops, [font_h, x, y, cr, s, align])
+        return none
+    }
+
+    # Execute all queued ClearType text calls onto `self._mem_dc`.
+    proc _flush_text_ops() {
+        alloc dc := self._mem_dc
+        alloc cur_font := 0
+        alloc cur_align := -1
+        alloc cur_cr := -1
+        alloc orig_font := 0
+        for op in self._text_ops {
+            alloc fh := op[0]
+            alloc tx := op[1]
+            alloc ty := op[2]
+            alloc cr := op[3]
+            alloc txt := op[4]
+            alloc al := op[5]
+            if fh != cur_font {
+                alloc prev := self._SelectObject(dc, fh)
+                if orig_font == 0 {
+                    orig_font := prev
+                }
+                cur_font := fh
+            }
+            if al != cur_align {
+                self._SetTextAlign(dc, al)
+                cur_align := al
+            }
+            if cr != cur_cr {
+                self._SetTextColor(dc, cr)
+                cur_cr := cr
+            }
+            alloc wb := ffi.from_wstr(txt)
+            try {
+                alloc u16_len := (wb.size - 2) // 2
+                self._TextOutW(dc, tx, ty, wb.ptr, u16_len)
+            } finally {
+                wb.free()
+            }
+        }
+        if orig_font != 0 {
+            self._SelectObject(dc, orig_font)
+        }
+        if cur_align != _TA_LEFT {
+            self._SetTextAlign(dc, _TA_LEFT)
+        }
+        return none
+    }
+
+    # --- Panel 0: Top Mission Control Header (y = 0..48) ---------------------
+
+    proc _paint_header(state) {
+        alloc buf := self._frame_bytes
+
+        # Left Brand Badge + Studio Subtitle + Model Spec
+        self._queue_text(self._font_brand, 62, 15, _rgb_cr(248, 250, 252), "OMG-GPT", _TA_CENTER)
+        self._queue_text(self._font_sub, 120, 11, _rgb_cr(34, 211, 238), "PURE-OMG TRANSFORMER STUDIO", _TA_LEFT)
+        alloc model_desc := _truncate(_get(state, "model_desc", "2L 4H d=48 \u00B7 pure-OMG"), 44)
+        self._queue_text(self._font_mono, 120, 26, _rgb_cr(148, 163, 184), model_desc, _TA_LEFT)
+
+        # Right Live Status Pills (laid out right-to-left with exact GDI text widths)
+        alloc cursor_x := STUDIO_W - 14
+        alloc pill_y := 11
+        alloc pill_h := 26
+
+        # 1. State badge pill: TRAINING (amber) / READY (emerald) / PAUSED (rose)
+        alloc paused := _get(state, "paused", false) ? true : false
+        alloc step := _to_int_safe(_get(state, "step", 0), 0)
+        alloc max_steps := _to_int_safe(_get(state, "max_steps", 0), 0)
+        alloc st_txt := "TRAINING"
+        alloc sr := 251
+        alloc sg := 191
+        alloc sb := 36
+        alloc bg_r := 44
+        alloc bg_g := 32
+        alloc bg_b := 16
+        if paused {
+            st_txt := "PAUSED"
+            sr := 244
+            sg := 114
+            sb := 182
+            bg_r := 48
+            bg_g := 18
+            bg_b := 36
+        } elif max_steps > 0 and step >= max_steps {
+            st_txt := "READY"
+            sr := 52
+            sg := 211
+            sb := 153
+            bg_r := 14
+            bg_g := 42
+            bg_b := 34
+        }
+        alloc st_w := self._measure_text(self._font_mono_b, st_txt) + 28
+        alloc st_x := cursor_x - st_w
+        _fill_rrect(buf, st_x, pill_y, st_w, pill_h, 6, bg_r, bg_g, bg_b, bg_r - 6, bg_g - 5, bg_b - 4, sr, sg, sb, false)
+        _draw_glow_dot(buf, st_x + 12, pill_y + 13, 5, 2, sr, sg, sb)
+        self._queue_text(self._font_mono_b, st_x + 21, pill_y + 7, _rgb_cr(sr, sg, sb), st_txt, _TA_LEFT)
+        cursor_x := st_x - 8
+
+        # 2. Live throughput pill (tok/s)
+        alloc tps := _to_float_safe(_get(state, "tok_per_sec", 0.0), 0.0)
+        alloc tps_txt := f"{_fmt_commas(int(tps + 0.5))} tok/s"
+        alloc tps_w := self._measure_text(self._font_mono, tps_txt) + 18
+        alloc tps_x := cursor_x - tps_w
+        _fill_rrect(buf, tps_x, pill_y, tps_w, pill_h, 6, 17, 26, 44, 13, 20, 35, 38, 54, 82, false)
+        self._queue_text(self._font_mono, tps_x + tps_w // 2, pill_y + 7, _rgb_cr(56, 189, 248), tps_txt, _TA_CENTER)
+        cursor_x := tps_x - 8
+
+        # 3. Step progress pill with embedded micro progress bar
+        alloc step_txt := max_steps > 0 ? f"STEP {step}/{max_steps}" : f"STEP {step}"
+        alloc step_w := self._measure_text(self._font_mono_b, step_txt) + 20
+        alloc step_x := cursor_x - step_w
+        _fill_rrect(buf, step_x, pill_y, step_w, pill_h, 6, 17, 26, 44, 13, 20, 35, 42, 62, 92, false)
+        if max_steps > 0 {
+            alloc prog := _clamp_f(step / float(max_steps), 0.0, 1.0)
+            alloc bar_total := step_w - 10
+            alloc bar_fill := int(bar_total * prog + 0.5)
+            _fill_rect(buf, step_x + 5, pill_y + pill_h - 4, bar_total, 2, 22, 33, 52)
+            if bar_fill > 0 {
+                _fill_hgrad_rect(buf, step_x + 5, pill_y + pill_h - 4, bar_fill, 2, 34, 211, 238, 52, 211, 153)
+            }
+        }
+        self._queue_text(self._font_mono_b, step_x + step_w // 2, pill_y + 6, _rgb_cr(226, 232, 240), step_txt, _TA_CENTER)
+        cursor_x := step_x - 8
+
+        # 4. Dataset badge pill
+        alloc ds_name := _truncate(_get(state, "dataset", "HAIKU"), 14)
+        alloc ds_txt := f"[{ds_name}]"
+        alloc ds_w := self._measure_text(self._font_mono_b, ds_txt) + 18
+        alloc ds_x := cursor_x - ds_w
+        if ds_x >= 445 {
+            _fill_rrect(buf, ds_x, pill_y, ds_w, pill_h, 6, 28, 24, 58, 21, 18, 45, 99, 102, 241, false)
+            self._queue_text(self._font_mono_b, ds_x + ds_w // 2, pill_y + 7, _rgb_cr(196, 181, 253), ds_txt, _TA_CENTER)
+        }
+        return none
+    }
+
+    # --- Panel 1 (Top-Left): Training Loss & Perplexity ----------------------
+
+    proc _paint_loss_panel(state) {
+        alloc buf := self._frame_bytes
+        alloc cx := _Q1_X
+        alloc cy := _Q1_Y
+        alloc cw := _Q1_W
+
+        # Card header & curve legend
+        self._queue_text(self._font_card, cx + 22, cy + 8, _rgb_cr(226, 232, 240), "TRAINING LOSS & PERPLEXITY", _TA_LEFT)
+        _fill_rect(buf, cx + cw - 110, cy + 14, 12, 2, 34, 211, 238)
+        self._queue_text(self._font_small, cx + cw - 94, cy + 9, _rgb_cr(148, 163, 184), "RAW", _TA_LEFT)
+        _fill_rect(buf, cx + cw - 56, cy + 14, 12, 2, 244, 114, 182)
+        self._queue_text(self._font_small, cx + cw - 40, cy + 9, _rgb_cr(148, 163, 184), "EMA", _TA_LEFT)
+
+        # 4 crisp KPI chips: LOSS, PPL, LR, |GRAD|
+        alloc loss_v := _to_float_safe(_get(state, "loss", 0.0), 0.0)
+        alloc ppl_v := _to_float_safe(_get(state, "ppl", 0.0), 0.0)
+        alloc lr_v := _to_float_safe(_get(state, "lr", 0.0), 0.0)
+        alloc grad_v := _to_float_safe(_get(state, "grad_norm", 0.0), 0.0)
+
+        alloc kpis := [
+            ["LOSS", _fmt_fixed(loss_v, 3), _rgb_cr(34, 211, 238)],
+            ["PPL", ppl_v >= 100.0 ? _fmt_fixed(ppl_v, 1) : _fmt_fixed(ppl_v, 2), _rgb_cr(52, 211, 153)],
+            ["LR", _fmt_lr(lr_v), _rgb_cr(251, 191, 36)],
+            ["|GRAD|", _fmt_fixed(grad_v, 2), _rgb_cr(244, 114, 182)],
+        ]
+        alloc chip_w := 104
+        alloc chip_gap := 6
+        alloc chip_y := cy + 35
+        for ki in 0..4 {
+            alloc kx := cx + 12 + ki * (chip_w + chip_gap)
+            _fill_rrect(buf, kx, chip_y, chip_w, 21, 5, 11, 17, 30, 9, 14, 25, 29, 41, 61, false)
+            self._queue_text(self._font_small, kx + 7, chip_y + 5, _rgb_cr(100, 116, 139), kpis[ki][0], _TA_LEFT)
+            self._queue_text(self._font_mono_b, kx + chip_w - 7, chip_y + 5, kpis[ki][2], kpis[ki][1], _TA_RIGHT)
+        }
+
+        # Plot area geometry
+        alloc px0 := cx + 46
+        alloc py0 := cy + 64
+        alloc px1 := cx + cw - 14
+        alloc py1 := cy + 219
+        alloc pw := px1 - px0
+        alloc ph := py1 - py0
+
+        _fill_rect(buf, px0, py0, pw, ph, 10, 15, 27)
+        _stroke_rect(buf, px0, py0, pw, ph, 28, 39, 59)
+
+        # Extract numeric loss points (accepts list of floats OR list of [step, loss])
+        alloc raw_hist := _get(state, "loss_history", [])
+        alloc vals := []
+        if type_of(raw_hist) == 5 {
+            for pt in raw_hist {
+                if type_of(pt) == 5 and length(pt) >= 2 {
+                    append(vals, _to_float_safe(pt[1], 0.0))
+                } else {
+                    append(vals, _to_float_safe(pt, 0.0))
+                }
+            }
+        }
+        alloc n_pts := length(vals)
+
+        # Auto-scale Y axis nicely from 0.0 to rounded ceiling
+        alloc max_l := loss_v > 0.0 ? loss_v : 1.0
+        for v in vals {
+            if v > max_l {
+                max_l := v
+            }
+        }
+        if max_l < 0.8 {
+            max_l := 0.8
+        }
+        alloc y_max := ceil(max_l * 2.0 + 0.05) / 2.0
+        if y_max < 1.0 {
+            y_max := 1.0
+        }
+
+        # Horizontal gridlines & Y ticks (5 ticks: 0%, 25%, 50%, 75%, 100%)
+        for ti in 0..=4 {
+            alloc frac := ti / 4.0
+            alloc gy := py1 - int(ph * frac + 0.5)
+            if ti > 0 and ti < 4 {
+                # Subtle dashed horizontal gridline
+                alloc gx := px0 + 2
+                loop gx < px1 - 2 {
+                    alloc seg_w := gx + 4 < px1 - 2 ? 4 : (px1 - 2 - gx)
+                    _fill_row_span(buf, gx, gy, seg_w, 24, 34, 52)
+                    gx += 8
+                }
+            }
+            alloc tick_val := y_max * frac
+            self._queue_text(self._font_small, px0 - 6, gy - 5, _rgb_cr(100, 116, 139), _fmt_fixed(tick_val, 1), _TA_RIGHT)
+        }
+
+        # Vertical guide lines at 25%, 50%, 75%
+        for vi in 1..4 {
+            alloc vx := px0 + (pw * vi) // 4
+            alloc vy := py0 + 3
+            loop vy < py1 - 2 {
+                _set_px(buf, vx, vy, 20, 29, 46)
+                _set_px(buf, vx, vy + 1, 20, 29, 46)
+                vy += 6
+            }
+        }
+
+        # X-axis step labels
+        alloc step := _to_int_safe(_get(state, "step", n_pts), n_pts)
+        alloc end_step := step > 0 ? step : (n_pts > 0 ? n_pts : 1)
+        alloc mid_step := end_step // 2
+        self._queue_text(self._font_small, px0, py1 + 6, _rgb_cr(100, 116, 139), "0", _TA_LEFT)
+        self._queue_text(self._font_small, px0 + pw // 2, py1 + 6, _rgb_cr(100, 116, 139), f"STEP {mid_step}", _TA_CENTER)
+        self._queue_text(self._font_small, px1, py1 + 6, _rgb_cr(148, 163, 184), f"{end_step}", _TA_RIGHT)
+
+        if n_pts == 0 {
+            self._queue_text(self._font_mono, px0 + pw // 2, py0 + ph // 2 - 6, _rgb_cr(100, 116, 139), "Awaiting training loss history...", _TA_CENTER)
+            return none
+        }
+
+        # Map data points + smooth EMA trendline into pixel coordinates
+        alloc raw_xs := []
+        alloc raw_ys := []
+        alloc ema_ys := []
+        alloc ema := vals[0]
+        alloc denom_x := n_pts > 1 ? float(n_pts - 1) : 1.0
+        for i in 0..n_pts {
+            alloc v := _clamp_f(vals[i], 0.0, y_max)
+            if i == 0 {
+                ema := v
+            } else {
+                ema := 0.22 * v + 0.78 * ema
+            }
+            alloc sx := n_pts == 1 ? (px0 + pw * 0.5) : (px0 + 2.0 + (pw - 4.0) * (i / denom_x))
+            alloc sy_raw := py1 - 2.0 - (ph - 6.0) * (v / y_max)
+            alloc sy_ema := py1 - 2.0 - (ph - 6.0) * (_clamp_f(ema, 0.0, y_max) / y_max)
+            append(raw_xs, sx)
+            append(raw_ys, sy_raw)
+            append(ema_ys, sy_ema)
+        }
+
+        # 1. Fast inline translucent cyan gradient area fill under raw loss curve
+        if n_pts >= 2 {
+            alloc stride := STUDIO_W * 4
+            for i in 0..(n_pts - 1) {
+                alloc ax := raw_xs[i]
+                alloc ay := raw_ys[i]
+                alloc bx := raw_xs[i + 1]
+                alloc by := raw_ys[i + 1]
+                alloc ix0 := int(ceil(ax))
+                alloc ix1 := int(floor(bx))
+                if ix0 < px0 + 1 { ix0 := px0 + 1 }
+                if ix1 > px1 - 1 { ix1 := px1 - 1 }
+                alloc span_x := bx - ax
+                for ix in ix0..=ix1 {
+                    alloc u := span_x > 0.0001 ? (ix - ax) / span_x : 0.0
+                    alloc y_top := int(ay + (by - ay) * u)
+                    if y_top < py0 + 1 { y_top := py0 + 1 }
+                    if y_top > py1 - 1 { y_top := py1 - 1 }
+                    alloc col_h := py1 - y_top
+                    if col_h > 0 {
+                        alloc denom_h2 := col_h * col_h
+                        alloc idx := (y_top * STUDIO_W + ix) * 4
+                        alloc rem := col_h
+                        loop rem > 0 {
+                            alloc a_i := (64 * rem * rem) // denom_h2 + 5
+                            alloc inv_i := 256 - a_i
+                            buf[idx] := (buf[idx] * inv_i + 238 * a_i) >> 8
+                            buf[idx + 1] := (buf[idx + 1] * inv_i + 211 * a_i) >> 8
+                            buf[idx + 2] := (buf[idx + 2] * inv_i + 34 * a_i) >> 8
+                            idx += stride
+                            rem -= 1
+                        }
+                    }
+                }
+            }
+
+            # 2. Glowing raw loss curve (outer soft cyan bloom + crisp anti-aliased core)
+            for i in 0..(n_pts - 1) {
+                _draw_aa_line(buf, raw_xs[i], raw_ys[i] + 1.0, raw_xs[i + 1], raw_ys[i + 1] + 1.0, 14, 165, 233, 0.35, 2)
+                _draw_aa_line(buf, raw_xs[i], raw_ys[i], raw_xs[i + 1], raw_ys[i + 1], 34, 211, 238, 0.95, 1)
+            }
+
+            # 3. Smooth sakura-magenta EMA trendline on top
+            for i in 0..(n_pts - 1) {
+                _draw_aa_line(buf, raw_xs[i], ema_ys[i], raw_xs[i + 1], ema_ys[i + 1], 244, 114, 182, 0.95, 2)
+            }
+        }
+
+        # 4. Glowing target beacon at latest step
+        alloc lx := int(raw_xs[n_pts - 1] + 0.5)
+        alloc ly := int(raw_ys[n_pts - 1] + 0.5)
+        _draw_glow_dot(buf, lx, ly, 9, 3, 34, 211, 238)
+
+        return none
+    }
+
+    # --- Panel 2 (Top-Right): Causal Self-Attention (Hero + 3 Companions) ----
+
+    proc _draw_attn_matrix(mat, ox, oy, cell_sz, draw_mask_dots) {
+        alloc buf := self._frame_bytes
+        alloc t_len := length(mat)
+        alloc gap := cell_sz >= 7 ? 1 : 0
+        alloc inner := cell_sz - gap
+        for r in 0..t_len {
+            alloc row_vals := mat[r]
+            alloc is_list := type_of(row_vals) == 5
+            alloc row_len := is_list ? length(row_vals) : 0
+            alloc py := oy + r * cell_sz
+            for c in 0..t_len {
+                alloc px := ox + c * cell_sz
+                if c > r {
+                    # Masked future cell (causal upper triangle)
+                    _fill_rect(buf, px, py, inner, inner, 11, 16, 28)
+                    if draw_mask_dots and inner >= 9 {
+                        _set_px(buf, px + inner // 2, py + inner // 2, 24, 34, 54)
+                    }
+                } else {
+                    alloc w := 0.0
+                    if is_list and c < row_len {
+                        w := _clamp_f(_to_float_safe(row_vals[c], 0.0), 0.0, 1.0)
+                    }
+                    alloc lut_idx := int(w * 255.0 + 0.5)
+                    _fill_rect(buf, px, py, inner, inner, _INF_R[lut_idx], _INF_G[lut_idx], _INF_B[lut_idx])
+                }
+            }
+        }
+        return none
+    }
+
+    proc _paint_attention_panel(state) {
+        alloc buf := self._frame_bytes
+        alloc cx := _Q2_X
+        alloc cy := _Q2_Y
+        alloc cw := _Q2_W
+
+        alloc sel_layer := _to_int_safe(_get(state, "selected_layer", 0), 0)
+        alloc raw_heads := _get(state, "attn_heads", [])
+        alloc n_heads := type_of(raw_heads) == 5 ? length(raw_heads) : 0
+        alloc sel_head := _to_int_safe(_get(state, "selected_head", 0), 0)
+        if n_heads > 0 {
+            sel_head := sel_head % n_heads
+            if sel_head < 0 {
+                sel_head += n_heads
+            }
+        } else {
+            sel_head := 0
+        }
+
+        self._queue_text(self._font_card, cx + 22, cy + 8, _rgb_cr(226, 232, 240), "CAUSAL SELF-ATTENTION", _TA_LEFT)
+        alloc hdr_tag := n_heads > 0 ? f"L{sel_layer} \u00B7 H{sel_head} HERO ({n_heads}H)" : f"LAYER L{sel_layer}"
+        self._queue_text(self._font_mono_b, cx + cw - 14, cy + 9, _rgb_cr(251, 191, 36), hdr_tag, _TA_RIGHT)
+
+        if n_heads == 0 {
+            self._queue_text(self._font_mono, cx + cw // 2, cy + 125, _rgb_cr(100, 116, 139), "Awaiting attention weights...", _TA_CENTER)
+            return none
+        }
+
+        # Normalize matrices (support 2D [T][T] lists, capped cleanly to 24x24 for display)
+        alloc norm_heads := []
+        for h_mat in raw_heads {
+            if type_of(h_mat) == 5 and length(h_mat) > 0 and type_of(h_mat[0]) == 5 {
+                alloc t_n := length(h_mat)
+                if t_n > 24 {
+                    # Slice latest 24x24 causal window
+                    alloc sub := []
+                    for r in (t_n - 24)..t_n {
+                        append(sub, h_mat[r][t_n - 24:t_n])
+                    }
+                    append(norm_heads, sub)
+                } else {
+                    append(norm_heads, h_mat)
+                }
+            } else {
+                append(norm_heads, [[1.0]])
+            }
+        }
+
+        alloc hero_mat := norm_heads[sel_head]
+        alloc t_len := length(hero_mat)
+        alloc raw_toks := _get(state, "attn_tokens", [])
+        alloc toks := []
+        if type_of(raw_toks) == 5 {
+            alloc rt_len := length(raw_toks)
+            alloc t_start := rt_len > t_len ? rt_len - t_len : 0
+            for ti in t_start..rt_len {
+                append(toks, raw_toks[ti])
+            }
+        }
+        loop length(toks) < t_len {
+            append(toks, f"t{length(toks)}")
+        }
+
+        # --- Left: Hero Selected Head (160x160 matrix + token axis labels + Inferno scale) ---
+        alloc hero_box_x := cx + 61
+        alloc hero_box_y := cy + 54
+        alloc hero_box_sz := 160
+        alloc cell_sz := hero_box_sz // t_len
+        if cell_sz < 4 {
+            cell_sz := 4
+        }
+        alloc mat_px := cell_sz * t_len
+        alloc ox := hero_box_x + (hero_box_sz - mat_px) // 2
+        alloc oy := hero_box_y + (hero_box_sz - mat_px) // 2
+
+        # Hero badge above Y-axis
+        _fill_rrect(buf, cx + 11, cy + 35, 44, 16, 4, 44, 32, 16, 36, 26, 13, 251, 191, 36, false)
+        self._queue_text(self._font_small, cx + 33, cy + 37, _rgb_cr(251, 191, 36), f"L{sel_layer} H{sel_head}", _TA_CENTER)
+
+        # Dark backdrop + glowing amber frame around hero matrix
+        _fill_rect(buf, ox - 2, oy - 2, mat_px + 4, mat_px + 4, 8, 12, 22)
+        _stroke_rect(buf, ox - 2, oy - 2, mat_px + 4, mat_px + 4, 217, 159, 32)
+        self._draw_attn_matrix(hero_mat, ox, oy, cell_sz, true)
+
+        # Y-axis (query tokens) & X-axis (key tokens) labels
+        alloc step_lbl := cell_sz < 11 ? 2 : 1
+        alloc x_max_ch := cell_sz >= 18 ? 3 : 2
+        for ti in 0..t_len {
+            if ti % step_lbl != 0 and ti != t_len - 1 {
+                continue
+            }
+            alloc tok_y := _fmt_tok_visible(toks[ti], 7)
+            alloc tok_x := _fmt_tok_axis_x(toks[ti], x_max_ch)
+            alloc ry := oy + ti * cell_sz + (cell_sz - 10) // 2
+            alloc rx := ox + ti * cell_sz + cell_sz // 2
+            self._queue_text(self._font_small, ox - 6, ry, _rgb_cr(203, 213, 225), tok_y, _TA_RIGHT)
+            self._queue_text(self._font_tiny, rx, oy - 13, _rgb_cr(148, 163, 184), tok_x, _TA_CENTER)
+        }
+
+        # Compact Inferno color scale bar (0.0 -> 1.0) right below hero matrix
+        alloc sc_y := cy + 221
+        alloc sc_x0 := hero_box_x + 24
+        alloc sc_w := 112
+        self._queue_text(self._font_small, hero_box_x, sc_y - 1, _rgb_cr(148, 163, 184), "0.0", _TA_LEFT)
+        alloc sc_row0 := ((sc_y + 1) * STUDIO_W + sc_x0) * 4
+        for sx in 0..sc_w {
+            alloc li := int((sx / float(sc_w - 1)) * 255.0 + 0.5)
+            alloc p_off := sc_row0 + sx * 4
+            buf[p_off] := _INF_B[li]
+            buf[p_off + 1] := _INF_G[li]
+            buf[p_off + 2] := _INF_R[li]
+            buf[p_off + 3] := 255
+        }
+        alloc sc_row_bytes := sc_w * 4
+        for sy in 1..8 {
+            bytes_copy(buf, sc_row0, buf, ((sc_y + 1 + sy) * STUDIO_W + sc_x0) * 4, sc_row_bytes)
+        }
+        _stroke_rect(buf, sc_x0 - 1, sc_y, sc_w + 2, 10, 40, 54, 78)
+        self._queue_text(self._font_small, hero_box_x + hero_box_sz, sc_y - 1, _rgb_cr(252, 240, 140), "1.0", _TA_RIGHT)
+
+        # --- Right: 3 Companion Head Miniatures + Live Mechanistic Stats ---
+        alloc comp_x := cx + 235
+        alloc comp_w := cw - 247
+        alloc other_ids := []
+        for hi in 0..n_heads {
+            if hi != sel_head {
+                append(other_ids, hi)
+            }
+        }
+
+        alloc n_comp := length(other_ids)
+        if n_comp > 3 {
+            n_comp := 3
+        }
+        for ci in 0..n_comp {
+            alloc hi := other_ids[ci]
+            alloc hmat := norm_heads[hi]
+            alloc ht := length(hmat)
+            alloc card_y := cy + 37 + ci * 66
+            alloc card_h := 60
+
+            _fill_rrect(buf, comp_x, card_y, comp_w, card_h, 6, 12, 18, 32, 10, 15, 27, 30, 42, 62, false)
+
+            # 50x50 Inferno miniature matrix on left of companion card
+            alloc m_box := 50
+            alloc m_cell := m_box // ht
+            if m_cell < 2 {
+                m_cell := 2
+            }
+            alloc m_px := m_cell * ht
+            alloc mox := comp_x + 6 + (m_box - m_px) // 2
+            alloc moy := card_y + 5 + (m_box - m_px) // 2
+            _stroke_rect(buf, mox - 1, moy - 1, m_px + 2, m_px + 2, 34, 48, 72)
+            self._draw_attn_matrix(hmat, mox, moy, m_cell, false)
+
+            # Compute live head stats: peak weight, self-attention diagonal avg, focus sharpness
+            alloc peak_w := 0.0
+            alloc diag_sum := 0.0
+            alloc max_row_sum := 0.0
+            alloc row_cnt := 0
+            alloc start_r := ht > 1 ? 1 : 0
+            for r in start_r..ht {
+                alloc rv := hmat[r]
+                if type_of(rv) == 5 {
+                    alloc r_max := 0.0
+                    for c in 0..=r {
+                        if c < length(rv) {
+                            alloc w := _clamp_f(_to_float_safe(rv[c], 0.0), 0.0, 1.0)
+                            if w > peak_w { peak_w := w }
+                            if w > r_max { r_max := w }
+                        }
+                    }
+                    if r < length(rv) {
+                        diag_sum += _clamp_f(_to_float_safe(rv[r], 0.0), 0.0, 1.0)
+                    }
+                    max_row_sum += r_max
+                    row_cnt += 1
+                }
+            }
+            alloc diag_avg := row_cnt > 0 ? diag_sum / float(row_cnt) : 0.0
+            alloc focus := row_cnt > 0 ? _clamp_f(max_row_sum / float(row_cnt), 0.0, 1.0) : 0.0
+
+            # Right metadata inside companion card
+            alloc meta_x := comp_x + 64
+            alloc meta_r := comp_x + comp_w - 8
+            self._queue_text(self._font_mono_b, meta_x, card_y + 7, _rgb_cr(226, 232, 240), f"L{sel_layer} \u00B7 HEAD {hi}", _TA_LEFT)
+            self._queue_text(self._font_small, meta_r, card_y + 8, _rgb_cr(100, 116, 139), f"H{hi}", _TA_RIGHT)
+            self._queue_text(self._font_small, meta_x, card_y + 24, _rgb_cr(148, 163, 184), f"PK {_fmt_fixed(peak_w, 2)}  SLF {_fmt_fixed(diag_avg, 2)}", _TA_LEFT)
+
+            # Focus concentration bar colored by Inferno intensity
+            alloc fb_w := meta_r - meta_x
+            alloc fb_y := card_y + 42
+            _fill_rect(buf, meta_x, fb_y, fb_w, 6, 8, 12, 22)
+            _stroke_rect(buf, meta_x, fb_y, fb_w, 6, 28, 39, 59)
+            alloc fill_w := int((fb_w - 2) * focus + 0.5)
+            if fill_w > 0 {
+                alloc li_end := int(focus * 255.0 + 0.5)
+                _fill_hgrad_rect(buf, meta_x + 1, fb_y + 1, fill_w, 4, 96, 19, 110, _INF_R[li_end], _INF_G[li_end], _INF_B[li_end])
+            }
+        }
+
+        return none
+    }
+
+    # --- Panel 3 (Bottom-Left): Next-Token Probability Distribution ----------
+
+    proc _paint_probs_panel(state) {
+        alloc buf := self._frame_bytes
+        alloc cx := _Q3_X
+        alloc cy := _Q3_Y
+        alloc cw := _Q3_W
+
+        self._queue_text(self._font_card, cx + 22, cy + 8, _rgb_cr(226, 232, 240), "NEXT-TOKEN PROBABILITY DISTRIBUTION", _TA_LEFT)
+        self._queue_text(self._font_small, cx + cw - 14, cy + 10, _rgb_cr(52, 211, 153), "TOP-8 \u00B7 SOFTMAX", _TA_RIGHT)
+
+        alloc raw_top := _get(state, "top_tokens", [])
+        alloc n_top := type_of(raw_top) == 5 ? length(raw_top) : 0
+        if n_top > 8 {
+            n_top := 8
+        }
+
+        alloc bar_x := cx + 128
+        alloc bar_w := 260
+        alloc pct_x := cx + cw - 14
+
+        if n_top == 0 {
+            self._queue_text(self._font_mono, cx + cw // 2, cy + 112, _rgb_cr(100, 116, 139), "Awaiting next-token distribution...", _TA_CENTER)
+        } else {
+            for i in 0..n_top {
+                alloc item := raw_top[i]
+                alloc tok_lbl := ""
+                alloc prob := 0.0
+                if type_of(item) == 5 and length(item) >= 2 {
+                    tok_lbl := _fmt_tok_visible(item[0], 11)
+                    prob := _clamp_f(_to_float_safe(item[1], 0.0), 0.0, 1.0)
+                }
+                alloc ry := cy + 37 + i * 21
+
+                # Rank number
+                alloc rank_cr := i == 0 ? _rgb_cr(34, 211, 238) : _rgb_cr(100, 116, 139)
+                self._queue_text(self._font_small, cx + 13, ry + 3, rank_cr, f"{i + 1}", _TA_LEFT)
+
+                # Monospace token chip
+                alloc chip_x := cx + 26
+                alloc chip_w := 94
+                if i == 0 {
+                    _fill_rrect(buf, chip_x, ry, chip_w, 17, 4, 16, 39, 54, 12, 29, 44, 34, 211, 238, false)
+                    self._queue_text(self._font_mono_b, chip_x + 6, ry + 3, _rgb_cr(241, 245, 249), tok_lbl, _TA_LEFT)
+                } else {
+                    _fill_rrect(buf, chip_x, ry, chip_w, 17, 4, 15, 23, 39, 12, 18, 32, 34, 47, 70, false)
+                    self._queue_text(self._font_mono, chip_x + 6, ry + 3, _rgb_cr(203, 213, 225), tok_lbl, _TA_LEFT)
+                }
+
+                # Horizontal probability bar track + subtle 25%/50%/75% reference ticks
+                _fill_rect(buf, bar_x, ry + 2, bar_w, 13, 10, 16, 28)
+                _stroke_rect(buf, bar_x, ry + 2, bar_w, 13, 26, 38, 58)
+                for q in 1..4 {
+                    alloc qx := bar_x + (bar_w * q) // 4
+                    for qy in (ry + 3)..(ry + 14) {
+                        _set_px(buf, qx, qy, 19, 28, 45)
+                    }
+                }
+                alloc fill_w := int((bar_w - 2) * prob + 0.5)
+                if prob > 0.001 and fill_w < 2 {
+                    fill_w := 2
+                }
+                if fill_w > bar_w - 2 {
+                    fill_w := bar_w - 2
+                }
+                if fill_w > 0 {
+                    if i == 0 {
+                        # #1 candidate: glowing cyan-to-emerald gradient + bright leading highlight
+                        _fill_hgrad_rect(buf, bar_x + 1, ry + 3, fill_w, 11, 8, 145, 178, 52, 211, 153)
+                        if fill_w >= 3 {
+                            _fill_rect(buf, bar_x + fill_w - 1, ry + 3, 2, 11, 186, 250, 224)
+                        }
+                    } elif i == 1 {
+                        # #2 candidate: electric sky-blue to indigo
+                        _fill_hgrad_rect(buf, bar_x + 1, ry + 3, fill_w, 11, 37, 99, 235, 56, 189, 248)
+                    } else {
+                        # #3..#8 candidates: sleek violet-indigo gradient gently tapering with rank
+                        alloc fade := 1.0 - (i - 2) * 0.08
+                        alloc r_a := _clamp_byte(67 * fade)
+                        alloc g_a := _clamp_byte(56 * fade)
+                        alloc b_a := _clamp_byte(202 * fade)
+                        alloc r_b := _clamp_byte(139 * fade)
+                        alloc g_b := _clamp_byte(92 * fade)
+                        alloc b_b := _clamp_byte(246 * fade)
+                        _fill_hgrad_rect(buf, bar_x + 1, ry + 3, fill_w, 11, r_a, g_a, b_a, r_b, g_b, b_b)
+                    }
+                }
+
+                # Right-aligned exact percentage
+                alloc pct_s := f"{_fmt_fixed(prob * 100.0, 1)}%"
+                alloc pct_cr := i == 0 ? _rgb_cr(52, 211, 153) : (i == 1 ? _rgb_cr(226, 232, 240) : _rgb_cr(148, 163, 184))
+                alloc pct_font := i == 0 ? self._font_mono_b : self._font_mono
+                self._queue_text(pct_font, pct_x, ry + 3, pct_cr, pct_s, _TA_RIGHT)
+            }
+        }
+
+        # Footer note inside card: TEMP & PROMPT snippet
+        alloc temp_v := _to_float_safe(_get(state, "temp", 0.8), 0.8)
+        alloc prompt_snip := _sanitize_single_line(_get(state, "prompt", ""), 34)
+        alloc fy := cy + 221
+        self._queue_text(self._font_small, cx + 14, fy, _rgb_cr(100, 116, 139), "TEMP", _TA_LEFT)
+        self._queue_text(self._font_mono_b, cx + 44, fy - 1, _rgb_cr(251, 191, 36), _fmt_fixed(temp_v, 2), _TA_LEFT)
+        self._queue_text(self._font_small, cx + 82, fy, _rgb_cr(100, 116, 139), "\u00B7 PROMPT:", _TA_LEFT)
+        self._queue_text(self._font_small, cx + 136, fy, _rgb_cr(148, 163, 184), f"\"{prompt_snip}\"", _TA_LEFT)
+        return none
+    }
+
+    # --- Panel 4 (Bottom-Right): Live Autoregressive Generation --------------
+
+    proc _paint_generation_panel(state) {
+        alloc buf := self._frame_bytes
+        alloc cx := _Q4_X
+        alloc cy := _Q4_Y
+        alloc cw := _Q4_W
+
+        alloc prompt_s := _safe_str(_get(state, "prompt", ""))
+        alloc gen_s := _safe_str(_get(state, "generated", ""))
+
+        self._queue_text(self._font_card, cx + 22, cy + 8, _rgb_cr(226, 232, 240), "LIVE AUTOREGRESSIVE GENERATION", _TA_LEFT)
+        alloc gen_len := length(gen_s)
+        alloc badge_s := gen_len > 0 ? f"\u25CF STREAM \u00B7 {gen_len} CH" : "\u25CF IDLE"
+        self._queue_text(self._font_small, cx + cw - 14, cy + 10, _rgb_cr(244, 114, 182), badge_s, _TA_RIGHT)
+
+        # Terminal text viewport geometry (guaranteed zero clipping inside box)
+        alloc tx0 := cx + 26
+        alloc ty0 := cy + 45
+        alloc max_px_w := cw - 48
+        alloc char_w := self._stream_char_w
+        alloc max_cols := max_px_w // char_w
+        if max_cols < 20 {
+            max_cols := 20
+        }
+        alloc max_lines := 11
+        alloc line_h := 16
+
+        if length(prompt_s) == 0 and length(gen_s) == 0 {
+            self._queue_text(self._font_stream, tx0, ty0, _rgb_cr(100, 116, 139), "Press G to sample or Space to train...", _TA_LEFT)
+            _fill_rect(buf, tx0 + 270, ty0 + 1, char_w, 13, 244, 114, 182)
+            return none
+        }
+
+        alloc wrapped := _wrap_stream_text(prompt_s, gen_s, max_cols, max_lines)
+        alloc lines := wrapped.lines
+        alloc cur_x_px := tx0
+        alloc cur_y_px := ty0
+
+        for row_i, runs in lines {
+            alloc ry := ty0 + row_i * line_h
+            alloc pen_x := tx0
+            for run in runs {
+                alloc run_txt := run[0]
+                alloc is_prompt := run[1]
+                alloc cr := is_prompt ? _rgb_cr(34, 211, 238) : _rgb_cr(241, 245, 249)
+                self._queue_text(self._font_stream, pen_x, ry, cr, run_txt, _TA_LEFT)
+                pen_x += self._measure_text(self._font_stream, run_txt)
+            }
+            if row_i == wrapped.cursor_row {
+                cur_x_px := pen_x
+                cur_y_px := ry
+            }
+        }
+
+        # Glowing sakura-pink block cursor right after the last generated glyph
+        alloc cur_max_x := cx + cw - 24
+        if cur_x_px > cur_max_x {
+            cur_x_px := cur_max_x
+        }
+        alloc bx := cur_x_px + 2
+        alloc by := cur_y_px + 1
+        # Soft outer cursor glow
+        for gy in (by - 2)..(by + 15) {
+            for gx in (bx - 2)..(bx + char_w + 2) {
+                _blend_px(buf, gx, gy, 244, 114, 182, 0.24)
+            }
+        }
+        # Crisp solid cursor block with bright inner core
+        _fill_rect(buf, bx, by, char_w, 13, 244, 114, 182)
+        if char_w >= 4 {
+            _fill_rect(buf, bx + 1, by + 2, char_w - 2, 9, 251, 207, 232)
+        }
+        return none
+    }
+
+    # --- Bottom Footer Bar (y = 566..600) ------------------------------------
+
+    proc _paint_footer(state) {
+        alloc buf := self._frame_bytes
+        alloc status_msg := _truncate(_sanitize_single_line(_get(state, "status_msg", "Ready."), 56), 56)
+
+        _draw_glow_dot(buf, 18, 583, 5, 2, 34, 211, 238)
+        self._queue_text(self._font_mono, 29, 577, _rgb_cr(203, 213, 225), status_msg, _TA_LEFT)
+
+        alloc legend := "Space: Train/Pause | G: Sample | 1-3: Corpus | H: Head | T: Temp | S: Save | Esc: Quit"
+        self._queue_text(self._font_small, STUDIO_W - 14, 578, _rgb_cr(148, 163, 184), legend, _TA_RIGHT)
+        return none
+    }
+
+    # --- Public Methods ------------------------------------------------------
+
+    # Render the complete 4-quadrant telemetry dashboard for `state` into the
+    # 960x600 DIB, composite ClearType text, and trigger real Win32 WM_PAINT.
+    proc render(state) {
+        if self.closed {
+            return none
+        }
+
+        # Update window title bar if caller provided `title`
+        alloc st_title := _get(state, "title", none)
+        if st_title != none and type_of(st_title) == 4 and length(st_title) > 0 {
+            self.set_title(st_title)
+        }
+
+        # Phase 1: Software BGRA composition from precomputed obsidian backdrop
+        self._text_ops := []
+        bytes_copy(self._bg_bytes, 0, self._frame_bytes, 0, _TOTAL_BYTES)
+
+        self._paint_header(state)
+        self._paint_loss_panel(state)
+        self._paint_attention_panel(state)
+        self._paint_probs_panel(state)
+        self._paint_generation_panel(state)
+        self._paint_footer(state)
+
+        # Single bulk pixel upload into the native 32-bit Win32 DIB section
+        ffi_write(self._pv_bits, "bytes", 0, self._frame_bytes)
+
+        # Phase 2: Crisp native Win32 ClearType typography on top of DIB
+        self._flush_text_ops()
+        self._GdiFlush()
+
+        # Phase 3: Dispatch real Win32 WM_PAINT through ffi.Callback WndProc
+        if self.hwnd != 0 {
+            self._InvalidateRect(self.hwnd, none, 0)
+            if self.headless {
+                self._SendMessageW(self.hwnd, _WM_PAINT, 0, 0)
+            } else {
+                self._UpdateWindow(self.hwnd)
+            }
+        }
+        return none
+    }
+
+    # Non-blocking Win32 message pump (`PeekMessageW` loop).
+    proc poll_events() {
+        if self.closed {
+            return none
+        }
+        alloc mb := self._msg_buf
+        loop self._PeekMessageW(mb.ptr, none, 0, 0, _PM_REMOVE) != 0 {
+            alloc m_id := mb.read("u32", 8)
+            if m_id == _WM_QUIT {
+                self.running := false
+                break
+            }
+            self._TranslateMessage(mb.ptr)
+            self._DispatchMessageW(mb.ptr)
+        }
+        return none
+    }
+
+    # Return and clear all queued Win32 virtual key presses since the last call.
+    proc consume_keys() {
+        alloc out := self._keys
+        self._keys := []
+        return out
+    }
+
+    # Update the native Win32 window title bar text (`SetWindowTextW`).
+    proc set_title(title) {
+        if self.closed or self.hwnd == 0 {
+            return none
+        }
+        alloc wt := ffi.from_wstr(_safe_str(title))
+        try {
+            self._SetWindowTextW(self.hwnd, wt.ptr)
+        } finally {
+            wt.free()
+        }
+        return none
+    }
+
+    # Export the rendered 960x600 GDI DIB as a valid binary PPM (`P6`) file.
+    proc save_ppm(path) {
+        if self.closed {
+            panic("NeuralStudio.save_ppm: studio has been closed")
+        }
+        self._GdiFlush()
+        alloc bgra := ffi_read(self._pv_bits, _TOTAL_BYTES, 0)
+        alloc rgb := bytes_repeat(0, _TOTAL_PIXELS * 3)
+        alloc dst := 0
+        alloc src := 0
+        alloc n_quads := _TOTAL_PIXELS // 4
+        for _ in 0..n_quads {
+            rgb[dst] := bgra[src + 2]
+            rgb[dst + 1] := bgra[src + 1]
+            rgb[dst + 2] := bgra[src]
+            rgb[dst + 3] := bgra[src + 6]
+            rgb[dst + 4] := bgra[src + 5]
+            rgb[dst + 5] := bgra[src + 4]
+            rgb[dst + 6] := bgra[src + 10]
+            rgb[dst + 7] := bgra[src + 9]
+            rgb[dst + 8] := bgra[src + 8]
+            rgb[dst + 9] := bgra[src + 14]
+            rgb[dst + 10] := bgra[src + 13]
+            rgb[dst + 11] := bgra[src + 12]
+            dst += 12
+            src += 16
+        }
+        alloc hdr := f"P6\n{STUDIO_W} {STUDIO_H}\n255\n"
+        alloc f := file_open(path, "wb")
+        try {
+            file_write(f, to_bytes(hdr))
+            file_write(f, rgb)
+        } finally {
+            file_close(f)
+        }
+        return none
+    }
+
+    # Idempotent cleanup of all Win32 windows, GDI objects, callbacks, buffers, and DLLs.
+    proc close() {
+        if self.closed {
+            return none
+        }
+        self.closed := true
+        self.running := false
+
+        if self.hwnd != 0 {
+            alloc h := self.hwnd
+            self.hwnd := 0
+            self._DestroyWindow(h)
+        }
+        if self._wnd_cb != none {
+            self._wnd_cb.free()
+            self._wnd_cb := none
+        }
+
+        self._SelectObject(self._mem_dc, self._old_bmp)
+        self._DeleteObject(self._font_brand)
+        self._DeleteObject(self._font_card)
+        self._DeleteObject(self._font_sub)
+        self._DeleteObject(self._font_mono)
+        self._DeleteObject(self._font_mono_b)
+        self._DeleteObject(self._font_small)
+        self._DeleteObject(self._font_tiny)
+        self._DeleteObject(self._font_stream)
+        self._DeleteObject(self._h_dib)
+        self._DeleteDC(self._mem_dc)
+        self._ReleaseDC(none, self._screen_dc)
+
+        self._dlg_tmpl.free()
+        self._size_buf.free()
+        self._msg_buf.free()
+        self._ps_buf.free()
+        self._ppv_bits.free()
+        self._adj_rect.free()
+        self._client_rect.free()
+        self._bmi.free()
+
+        self._gdi.close()
+        self._u32.close()
+        self._k32.close()
+        return none
+    }
+}

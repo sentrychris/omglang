@@ -1,0 +1,464 @@
+;;;omg
+
+# tools/omggpt/omggpt_test.omg — Comprehensive Unit & Neural Studio Verification Suite
+#
+# Run with:
+#   bin/omg --test tools/omggpt
+#   bin/omg tools/omggpt/omggpt_test.omg
+
+import "std/test" as t
+import "std/path" as path
+import "std/ffi" as ffi
+import "tensor.omg" as ten
+import "tokenizer.omg" as tok_mod
+import "gpt.omg" as gpt
+import "studio.omg" as studio
+import "omggpt.omg" as omggpt
+
+alloc suite := t.suite("omggpt")
+
+proc _temp_path(name) {
+    alloc tmp := env_get("TEMP") ?? env_get("TMP")
+    if tmp != none and length(tmp) > 0 {
+        return path.join(tmp, name)
+    }
+    return name
+}
+
+# =============================================================================
+# 1. Full 2-Layer GPT Finite-Difference Gradient Check (All 29 Param Tensors)
+# =============================================================================
+
+proc test_gpt_finite_diff_gradients() {
+    alloc cfg := gpt.GPTConfig.preset_tiny(12)
+    alloc model := gpt.GPTModel(cfg)
+    alloc x_ids := [1, 4, 2, 7]
+    alloc y_ids := [4, 2, 7, 3]
+
+    alloc base_loss := model.loss_and_grad(x_ids, y_ids)
+    suite.check(base_loss > 0.5 and base_loss < 10.0, f"tiny GPT initial CE loss is reasonable ({base_loss})")
+
+    proc eval_loss() {
+        alloc fwd := model.forward(x_ids, false)
+        alloc ce := ten.cross_entropy_fwd_bwd(fwd.logits, y_ids, fwd.T, cfg.vocab_size)
+        return ce.loss
+    }
+
+    # Full central-difference check on representative 1D params via ten.grad_check
+    alloc gc_ln1 := ten.grad_check(eval_loss, model.blocks[0].ln1_g, 1.0e-5)
+    suite.check(gc_ln1.max_abs_err < 1.0e-5, f"b0.ln1_g full grad_check err={gc_ln1.max_abs_err}")
+
+    alloc gc_lnf := ten.grad_check(eval_loss, model.ln_f_g, 1.0e-5)
+    suite.check(gc_lnf.max_abs_err < 1.0e-5, f"ln_f_g full grad_check err={gc_lnf.max_abs_err}")
+
+    # Verify sampled coordinates across EVERY SINGLE ONE of all 29 trainable Params
+    alloc eps := 1.0e-5
+    alloc inv_2eps := 0.5 / eps
+    alloc global_max_err := 0.0
+    alloc checked_tensors := 0
+    alloc checked_scalars := 0
+    alloc D := cfg.d_model
+
+    for p in model.params {
+        alloc sz := p.size
+        alloc data := p.data
+        alloc grad := p.grad
+        alloc indices := []
+        if p.name == "wte" {
+            # Active token rows (1, 7) + unused token row (0)
+            indices := [0, 1 * D + 3, 7 * D + 15]
+        } elif p.name == "wpe" {
+            # Active position (2) + unused position (6)
+            indices := [2 * D + 5, 6 * D + 1]
+        } else {
+            alloc mid_i := sz // 2
+            indices := sz > 1 ? [0, mid_i] : [0]
+        }
+        for idx in indices {
+            alloc orig := 0.0 + data[idx]
+            data[idx] := orig + eps
+            alloc lp := eval_loss()
+            data[idx] := orig - eps
+            alloc lm := eval_loss()
+            data[idx] := orig
+            alloc num_g := (lp - lm) * inv_2eps
+            alloc ana_g := 0.0 + grad[idx]
+            alloc err := abs(ana_g - num_g)
+            if err > global_max_err {
+                global_max_err := err
+            }
+            checked_scalars += 1
+        }
+        checked_tensors += 1
+    }
+
+    suite.eq(checked_tensors, 29, "2-layer GPTModel has all 29 trainable Param tensors")
+    suite.check(global_max_err < 1.0e-5, f"all 29 GPT params match finite diff < 1e-5 (max_abs_err={global_max_err}, n={checked_scalars})")
+    # Unused token embedding row 0 must have exact zero gradient
+    suite.approx(model.wte.grad[0], 0.0, 1.0e-12, "unused token embedding row receives exact 0.0 gradient")
+    return none
+}
+
+# =============================================================================
+# 2. BPE Tokenizer Compression, Lossless Round-Trip & Binary Serialization
+# =============================================================================
+
+proc test_bpe_tokenizer_all_corpora() {
+    suite.eq(length(tok_mod.CORPUS_NAMES), 3, "3 curated corpora available")
+
+    for name in tok_mod.CORPUS_NAMES {
+        alloc text := tok_mod.get_corpus(name)
+        suite.check(length(text) > 1500, f"corpus '{name}' has rich training text ({length(text)} chars)")
+
+        alloc tok := tok_mod.Tokenizer()
+        tok.train(text, 96)
+        suite.check(tok.vocab_size > 20 and tok.vocab_size <= 96, f"'{name}' BPE vocab_size in (20, 96] ({tok.vocab_size})")
+        suite.check(length(tok.merges) > 10, f"'{name}' BPE learned >10 merges ({length(tok.merges)})")
+
+        alloc ids := tok.encode(text)
+        alloc ratio := float(length(text)) / float(length(ids))
+        suite.check(length(ids) < length(text), f"'{name}' BPE compresses text ({length(text)} -> {length(ids)})")
+        suite.check(ratio > 1.35, f"'{name}' BPE compression ratio > 1.35x ({ratio}x)")
+
+        alloc decoded := tok.decode(ids)
+        suite.eq(decoded, text, f"'{name}' BPE encode/decode is 100% lossless")
+
+        # Every token label is non-empty printable ASCII
+        alloc labels_ok := true
+        for tid in 0..tok.vocab_size {
+            alloc lbl := tok.token_label(tid)
+            if length(lbl) == 0 {
+                labels_ok := false
+                break
+            }
+            for b in string_bytes(lbl) {
+                if b < 32 or b > 126 {
+                    labels_ok := false
+                    break
+                }
+            }
+        }
+        suite.check(labels_ok, f"'{name}' token_label produces printable ASCII for all {tok.vocab_size} tokens")
+
+        # Binary serialization round-trip
+        alloc raw := tok.to_bytes()
+        alloc [tok2, end_off] := tok_mod.Tokenizer.from_bytes(raw, 0)
+        suite.eq(end_off, length(raw), f"'{name}' Tokenizer.from_bytes consumes exact byte length")
+        suite.eq(tok2.vocab_size, tok.vocab_size, f"'{name}' reloaded vocab_size matches")
+        suite.eq(tok2.vocab, tok.vocab, f"'{name}' reloaded vocab matches")
+        suite.eq(tok2.merges, tok.merges, f"'{name}' reloaded merges match")
+        suite.eq(tok2.encode(text), ids, f"'{name}' reloaded tokenizer encodes identically")
+    }
+    return none
+}
+
+# =============================================================================
+# 3. Trainer Convergence on "haiku" & Neural Studio State Schema Verification
+# =============================================================================
+
+proc test_trainer_convergence_and_studio_state() {
+    alloc tr := omggpt.Trainer.tiny("haiku", 12)
+    suite.eq(tr.dataset, "haiku", "Trainer initialized on 'haiku'")
+    suite.check(length(tr.windows_x) >= 20, f"Trainer prepared corpus windows ({length(tr.windows_x)})")
+
+    # Focus on a 4-haiku slice so 12 tiny steps = 6 full epochs on VM (fast & deterministic)
+    tr.windows_x := tr.windows_x[0:4]
+    tr.windows_y := tr.windows_y[0:4]
+    tr._epoch_order := []
+    tr._epoch_pos := 0
+    tr.max_lr := 0.018
+    tr.min_lr := 0.002
+    tr.warmup_steps := 2
+
+    alloc first_res := tr.step_once()
+    alloc first_loss := first_res.loss
+    suite.eq(first_res.step, 1, "first step increments model.step to 1")
+    suite.check(first_loss > 0.5, f"initial haiku loss is positive ({first_loss})")
+
+    alloc last_res := first_res
+    for _ in 1..12 {
+        last_res := tr.step_once()
+    }
+    suite.eq(tr.model.step, 12, "Trainer completed 12 optimization steps")
+    suite.eq(length(tr.loss_history), 12, "loss_history tracks all 12 steps")
+
+    # Average of final 3 steps strictly drops well below initial loss
+    alloc tail_avg := (tr.loss_history[9] + tr.loss_history[10] + tr.loss_history[11]) / 3.0
+    suite.check(tail_avg < first_loss * 0.75, f"haiku loss drops strictly ({first_loss} -> {tail_avg})")
+    suite.check(last_res.ppl >= 1.0, "perplexity >= 1.0")
+    suite.check(last_res.lr > 0.0, "learning rate > 0.0")
+    suite.check(last_res.grad_norm >= 0.0, "grad_norm >= 0.0")
+
+    # Generate multi-chunk sample (> ctx_len=12) & validate full build_studio_state() schema
+    tr.max_new := 16
+    alloc gen := tr.sample_now(2026)
+    suite.eq(length(gen.top_tokens), 8, "sample_now populates top-8 next-token probabilities")
+    suite.check(length(gen.generated) > 0, "sample_now produces generated text")
+
+    alloc st := tr.build_studio_state()
+    alloc required_keys := [
+        "title", "dataset", "model_desc", "step", "max_steps",
+        "loss", "ppl", "lr", "grad_norm", "tok_per_sec",
+        "paused", "temp", "selected_layer", "selected_head",
+        "loss_history", "attn_tokens", "attn_heads", "top_tokens",
+        "prompt", "generated", "status_msg",
+    ]
+    for k in required_keys {
+        suite.check(has_key(st, k), f"build_studio_state() includes '{k}'")
+    }
+    suite.eq(st.dataset, "HAIKU", "studio state dataset badge is uppercase 'HAIKU'")
+    suite.eq(st.step, 12, "studio state step matches model.step")
+    suite.eq(st.max_steps, 12, "studio state max_steps matches trainer")
+    suite.eq(length(st.loss_history), 12, "studio state exposes full loss_history")
+    suite.eq(length(st.top_tokens), 8, "studio state exposes top-8 tokens")
+
+    # Verify attn_heads is properly reshaped to 2D [n_heads][W][W] for studio.omg
+    alloc W := length(st.attn_tokens)
+    suite.check(W > 0 and W <= 14, f"attn_tokens length in 1..14 ({W})")
+    suite.eq(length(st.attn_heads), tr.model.cfg.n_heads, "attn_heads has n_heads matrices")
+    suite.eq(length(st.attn_heads[0]), W, "attn_heads[0] has W rows (2D)")
+    suite.eq(length(st.attn_heads[0][0]), W, "attn_heads[0][0] has W cols (2D)")
+
+    # Verify head & temperature cycling helpers
+    alloc total_heads := tr.model.cfg.n_layers * tr.model.cfg.n_heads
+    alloc orig_l := tr.selected_layer
+    alloc orig_h := tr.selected_head
+    for _ in 0..total_heads {
+        tr.cycle_head()
+    }
+    suite.eq(tr.selected_layer, orig_l, "cycle_head wraps layer back after full cycle")
+    suite.eq(tr.selected_head, orig_h, "cycle_head wraps head back after full cycle")
+
+    alloc t1 := tr.cycle_temp()
+    suite.check(t1 > 0.0, f"cycle_temp updates temperature ({t1})")
+    return none
+}
+
+# =============================================================================
+# 4. .omggpt Binary Checkpoint Parity (< 1e-4) & Deterministic Generation
+# =============================================================================
+
+proc test_checkpoint_roundtrip_and_determinism() {
+    alloc tr := omggpt.Trainer.tiny("haiku", 5)
+    tr.step_once()
+    alloc ckpt_path := _temp_path(f"omggpt_unit_ckpt_{getpid()}.omggpt")
+    try {
+        alloc nbytes := tr.save_checkpoint(ckpt_path)
+        suite.check(file_exists(ckpt_path), "checkpoint file created on disk")
+        suite.eq(file_size(ckpt_path), nbytes, "checkpoint byte count matches saved size")
+
+        alloc [m2, tok2] := gpt.GPTModel.load_checkpoint(ckpt_path)
+        suite.eq(m2.step, tr.model.step, "reloaded model preserves step count")
+        suite.eq(m2.cfg.vocab_size, tr.model.cfg.vocab_size, "reloaded config vocab_size matches")
+        suite.eq(m2.cfg.d_model, tr.model.cfg.d_model, "reloaded config d_model matches")
+        suite.eq(m2.cfg.n_layers, tr.model.cfg.n_layers, "reloaded config n_layers matches")
+        suite.eq(tok2.vocab_size, tr.tok.vocab_size, "reloaded tokenizer vocab_size matches")
+
+        # Exact logit parity within float32 serialization precision (< 1e-4)
+        alloc test_ids := tr.windows_x[0]
+        alloc fwd1 := tr.model.forward(test_ids, false)
+        alloc fwd2 := m2.forward(test_ids, false)
+        suite.eq(length(fwd2.logits), length(fwd1.logits), "reloaded logits length matches")
+        alloc max_diff := 0.0
+        for i in 0..length(fwd1.logits) {
+            alloc d := abs(fwd1.logits[i] - fwd2.logits[i])
+            if d > max_diff {
+                max_diff := d
+            }
+        }
+        suite.check(max_diff < 1.0e-4, f"checkpoint logit parity max_diff={max_diff} < 1e-4")
+
+        # Deterministic autoregressive generation parity (both sampled and greedy)
+        alloc g1 := tr.model.generate(tr.tok, "sakura ", 16, 0.75, 16, 0.92, 99)
+        alloc g2 := m2.generate(tok2, "sakura ", 16, 0.75, 16, 0.92, 99)
+        suite.eq(g2.ids, g1.ids, "checkpoint produces identical deterministic sampled token IDs")
+        suite.eq(g2.full_text, g1.full_text, "checkpoint produces identical deterministic sampled text")
+
+        alloc gg1 := tr.model.generate(tr.tok, "sakura ", 12, 0.0, 0, 1.0, 7)
+        alloc gg2 := m2.generate(tok2, "sakura ", 12, 0.0, 0, 1.0, 7)
+        suite.eq(gg2.full_text, gg1.full_text, "checkpoint produces identical greedy decoding")
+    } finally {
+        if file_exists(ckpt_path) {
+            file_remove(ckpt_path)
+        }
+    }
+    return none
+}
+
+# =============================================================================
+# 5. Causal Attention Masking & Top-8 Softmax Monotonicity Invariants
+# =============================================================================
+
+proc test_causal_attention_and_top8_probs() {
+    alloc tr := omggpt.Trainer.tiny("omg", 5)
+    tr.step_once()
+
+    alloc seq := tr.windows_x[0]
+    alloc T := length(seq)
+    alloc fwd := tr.model.forward(seq, false)
+    alloc n_layers := tr.model.cfg.n_layers
+    alloc n_heads := tr.model.cfg.n_heads
+    alloc tt := T * T
+
+    alloc max_sum_err := 0.0
+    alloc upper_nonzero := 0
+    alloc out_of_range := 0
+
+    for l in 0..n_layers {
+        alloc probs := fwd.attn_layers[l]
+        for h in 0..n_heads {
+            alloc h_base := h * tt
+            for r in 0..T {
+                alloc row_base := h_base + r * T
+                alloc rsum := 0.0
+                for c in 0..T {
+                    alloc p := probs[row_base + c]
+                    if p < 0.0 or p > 1.0 + 1.0e-12 {
+                        out_of_range += 1
+                    }
+                    if c > r {
+                        if p != 0.0 {
+                            upper_nonzero += 1
+                        }
+                    } else {
+                        rsum += p
+                    }
+                }
+                alloc err := abs(rsum - 1.0)
+                if err > max_sum_err {
+                    max_sum_err := err
+                }
+            }
+        }
+    }
+
+    suite.eq(upper_nonzero, 0, "causal attention upper triangle is strictly zero everywhere")
+    suite.eq(out_of_range, 0, "all attention weights lie in [0.0, 1.0]")
+    suite.check(max_sum_err < 1.0e-9, f"every causal attention row sums to 1.0 (max_err={max_sum_err})")
+
+    # Verify generate() reshaped attention matrices & top-8 probability monotonicity
+    alloc gen := tr.model.generate(tr.tok, "proc ", 12, 0.80, 16, 0.92, 123)
+    alloc W := length(gen.attn_tokens)
+    alloc heads2d := omggpt.reshape_attn_heads(gen.attn_layers[n_layers - 1], W)
+    alloc vis_upper_nz := 0
+    alloc vis_sum_err := 0.0
+    for hmat in heads2d {
+        for r in 0..W {
+            alloc rsum := 0.0
+            for c in 0..W {
+                alloc wv := hmat[r][c]
+                if c > r {
+                    if wv != 0.0 {
+                        vis_upper_nz += 1
+                    }
+                } else {
+                    rsum += wv
+                }
+            }
+            alloc e := abs(rsum - 1.0)
+            if e > vis_sum_err {
+                vis_sum_err := e
+            }
+        }
+    }
+    suite.eq(vis_upper_nz, 0, "reshaped Studio attention heatmap preserves strict causal zeros")
+    suite.check(vis_sum_err < 1.0e-6, f"reshaped Studio attention rows sum to 1.0 (err={vis_sum_err})")
+
+    alloc top8 := gen.top_tokens
+    suite.eq(length(top8), 8, "top_tokens has exactly 8 ranked candidates")
+    alloc mono_ok := true
+    alloc top8_sum := 0.0
+    for i in 0..length(top8) {
+        alloc p := top8[i][1]
+        top8_sum += p
+        if p < 0.0 or p > 1.0 {
+            mono_ok := false
+        }
+        if i > 0 and p > top8[i - 1][1] + 1.0e-12 {
+            mono_ok := false
+        }
+    }
+    suite.check(mono_ok, "top-8 token probabilities are valid and monotonically non-increasing")
+    suite.check(top8_sum > 0.0 and top8_sum <= 1.0 + 1.0e-6, f"top-8 probability mass in (0, 1] ({top8_sum})")
+    return none
+}
+
+# =============================================================================
+# 6. End-to-End Headless Win32 NeuralStudio Render & 960x600 PPM Verification
+# =============================================================================
+
+proc test_headless_neural_studio_render_ppm() {
+    if not ffi.is_windows() {
+        suite.check(true, "headless Win32 NeuralStudio render skipped on non-Windows platform")
+        return none
+    }
+
+    alloc tr := omggpt.Trainer.tiny("haiku", 4)
+    tr.step_once()
+    tr.step_once()
+    tr.max_new := 16
+    tr.sample_now(2026)
+    alloc state := tr.build_studio_state()
+
+    alloc ppm_path := _temp_path(f"omggpt_unit_studio_{getpid()}.ppm")
+    alloc win := studio.NeuralStudio(true)
+    try {
+        win.render(state)
+        suite.check(win.hwnd != 0, "headless NeuralStudio created real Win32 HWND")
+        suite.check(win.callback_count > 0, f"Win32 WndProc ffi.Callback invoked ({win.callback_count} calls)")
+        suite.check(win.paint_count > 0, f"Win32 WM_PAINT rendered via DIB brush ({win.paint_count} paints)")
+
+        win.save_ppm(ppm_path)
+        suite.check(file_exists(ppm_path), "NeuralStudio.save_ppm wrote output file")
+        suite.eq(file_size(ppm_path), 1728015, "960x600 P6 PPM has exact 1,728,015 byte size")
+
+        # Validate exact P6 header & rich non-flat pixel content across the 960x600 canvas
+        alloc fh := file_open(ppm_path, "rb")
+        alloc raw := none
+        try {
+            raw := file_read(fh)
+        } finally {
+            file_close(fh)
+        }
+        alloc hdr := bytes_to_string(raw[0:15])
+        suite.eq(hdr, "P6\n960 600\n255\n", "PPM header is exact 'P6\\n960 600\\n255\\n'")
+
+        alloc buckets := {}
+        alloc non_dark := 0
+        for sy in [20, 120, 180, 240, 360, 440, 520, 580] {
+            for sx in [50, 200, 350, 550, 650, 780, 880] {
+                alloc off := 15 + (sy * studio.STUDIO_W + sx) * 3
+                alloc r := raw[off]
+                alloc g := raw[off + 1]
+                alloc b := raw[off + 2]
+                if r + g + b > 60 {
+                    non_dark += 1
+                }
+                buckets[f"{r // 16},{g // 16},{b // 16}"] := true
+            }
+        }
+        suite.check(length(dict_keys(buckets)) >= 6, f"rendered Neural Studio has rich color palette ({length(dict_keys(buckets))} buckets)")
+        suite.check(non_dark >= 10, f"rendered Neural Studio has visible telemetry panels ({non_dark} bright probes)")
+    } finally {
+        win.close()
+        suite.eq(win.closed, true, "NeuralStudio.close() sets closed=true")
+        win.close()
+        if file_exists(ppm_path) {
+            file_remove(ppm_path)
+        }
+    }
+    return none
+}
+
+# =============================================================================
+# Execute All Tests
+# =============================================================================
+
+test_gpt_finite_diff_gradients()
+test_bpe_tokenizer_all_corpora()
+test_trainer_convergence_and_studio_state()
+test_checkpoint_roundtrip_and_determinism()
+test_causal_attention_and_top8_probs()
+test_headless_neural_studio_render_ppm()
+
+suite.finish()

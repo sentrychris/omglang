@@ -1,0 +1,1322 @@
+;;;omg
+
+# tools/omggpt/omggpt.omg — OMG-GPT: Pure-OMG Transformer Trainer, CLI & Native Win32 Neural Studio
+#
+# Full-stack Generative Pre-trained Transformer (GPT) written 100% in OMG with
+# zero external libraries:
+#   - BPE subword tokenizer (`tokenizer.omg`) on 3 curated corpora:
+#     "haiku", "shakespeare", and "omg"
+#   - Pre-LN multi-head causal Transformer (`gpt.omg`, `tensor.omg`) with exact
+#     analytic backpropagation, AdamW, cosine LR decay, and portable `.omggpt`
+#     IEEE-754 float32 binary checkpoints
+#   - Real-time 960x600 native Win32 Neural Studio dashboard (`studio.omg`) using
+#     built-in Windows DLLs + `ffi.Callback` WndProc + ClearType GDI typography
+#
+# Modes:
+#   omg tools/omggpt/omggpt.omg [--studio] [--dataset haiku|shakespeare|omg] [--steps 300]
+#   omg tools/omggpt/omggpt.omg --train [--dataset ...] [--steps 300] [--save model.omggpt]
+#   omg tools/omggpt/omggpt.omg --generate --load model.omggpt [--prompt "..."] [--tokens 96]
+#   omg tools/omggpt/omggpt.omg --screenshot out.ppm [--dataset ...] [--steps 300] [--seed 2026]
+#   omg tools/omggpt/omggpt.omg --bench
+#   omg tools/omggpt/omggpt.omg --help
+
+import "std/math" as math
+import "std/path" as path
+import "std/str" as str
+import "std/ffi" as ffi
+import "tensor.omg" as ten
+import "tokenizer.omg" as tok_mod
+import "gpt.omg" as gpt
+import "studio.omg" as studio
+
+# =============================================================================
+# 1. Public Training & Sampling Defaults
+# =============================================================================
+
+alloc TARGET_VOCAB_SIZE := 96
+alloc DEFAULT_BATCH_SIZE := 4
+alloc DEFAULT_MAX_STEPS := 300
+alloc DEFAULT_MAX_LR := 0.014
+alloc DEFAULT_MIN_LR := 0.0012
+alloc DEFAULT_WARMUP_STEPS := 20
+alloc DEFAULT_MAX_GRAD_NORM := 1.0
+alloc DEFAULT_WEIGHT_DECAY := 0.01
+alloc DEFAULT_TEMP := 0.55
+alloc DEFAULT_TOP_K := 12
+alloc DEFAULT_TOP_P := 0.85
+alloc DEFAULT_MAX_NEW := 76
+alloc TEMP_PRESETS := [0.45, 0.70, 0.90, 1.15]
+
+# =============================================================================
+# 2. Formatting, CLI Parsing & Tensor Reshape Helpers
+# =============================================================================
+
+proc _fmt_fixed(val, decimals) {
+    alloc f := float(val)
+    if f != f {
+        return "NaN"
+    }
+    alloc neg := f < 0.0
+    alloc af := neg ? -f : f
+    alloc mult := 1
+    for _ in 0..decimals {
+        mult *= 10
+    }
+    alloc scaled := int(af * mult + 0.5)
+    if scaled == 0 {
+        neg := false
+    }
+    alloc whole := scaled // mult
+    alloc frac := scaled % mult
+    alloc sign_s := neg ? "-" : ""
+    if decimals <= 0 {
+        return f"{sign_s}{whole}"
+    }
+    alloc frac_s := f"{frac}"
+    loop length(frac_s) < decimals {
+        frac_s := "0" + frac_s
+    }
+    return f"{sign_s}{whole}.{frac_s}"
+}
+
+proc _fmt_lr(val) {
+    alloc f := float(val)
+    if f <= 0.0 {
+        return "0.0000"
+    }
+    if f >= 0.001 {
+        return _fmt_fixed(f, 4)
+    }
+    return _fmt_fixed(f, 5)
+}
+
+proc _is_valid_dataset(name) {
+    for ds in tok_mod.CORPUS_NAMES {
+        if ds == name {
+            return true
+        }
+    }
+    return false
+}
+
+proc _unescape_cli_text(s) {
+    alloc out := str.replace_all(s, "\\n", "\n")
+    out := str.replace_all(out, "\\t", "\t")
+    return out
+}
+
+proc _parse_nonneg_int(s, fallback) {
+    try {
+        alloc v := int(str.trim(s))
+        if v >= 0 {
+            return v
+        }
+    } except {}
+    return fallback
+}
+
+proc _parse_pos_int(s, fallback) {
+    try {
+        alloc v := int(str.trim(s))
+        if v > 0 {
+            return v
+        }
+    } except {}
+    return fallback
+}
+
+proc _parse_pos_float(s, fallback) {
+    try {
+        alloc v := float(str.trim(s))
+        if v == v and v > 0.0 {
+            return v
+        }
+    } except {}
+    return fallback
+}
+
+# Reshape a layer's flat `[n_heads][W * W]` attention matrices returned by
+# `GPTModel.generate()` into the 2D `[n_heads][W][W]` nested lists expected by
+# `studio.NeuralStudio.render(state)`.
+proc reshape_attn_heads(flat_heads, W) {
+    alloc out := []
+    if flat_heads == none or W <= 0 {
+        return out
+    }
+    alloc needed := W * W
+    for flat in flat_heads {
+        if type_of(flat) != 5 {
+            append(out, [[1.0]])
+            continue
+        }
+        # Pass through if already 2D
+        if length(flat) > 0 and type_of(flat[0]) == 5 {
+            append(out, flat)
+            continue
+        }
+        if length(flat) < needed {
+            append(out, [[1.0]])
+            continue
+        }
+        alloc mat2d := []
+        for r in 0..W {
+            alloc row_off := r * W
+            append(mat2d, flat[row_off : row_off + W])
+        }
+        append(out, mat2d)
+    }
+    return out
+}
+
+# Build clean training `(x, y)` token windows of length `<= ctx_len` from a
+# corpus string:
+#   1. Block-aligned windows starting on every blank-line (`"\n\n"`) boundary
+#      so every haiku, Shakespeare speech, and OMG proc aligns cleanly at `t=0`
+#      while bridging into the following stanza/definition up to `ctx_len + 1`.
+#   2. Intra-block sliding windows (`stride = ctx_len // 2`) for blocks longer
+#      than `ctx_len` so later lines of speeches/procs are covered equally.
+#   3. Full-corpus sliding windows (`stride = ctx_len`) so autoregressive
+#      generation beyond `ctx_len` smoothly handles mid-block continuations.
+proc build_corpus_windows(tok, corpus_text, ctx_len) {
+    alloc full_ids := tok.encode(corpus_text)
+    alloc n_full := length(full_ids)
+    alloc xs := []
+    alloc ys := []
+    if n_full < 2 {
+        panic("omggpt.build_corpus_windows: corpus encoded to fewer than 2 tokens")
+    }
+    if n_full <= ctx_len {
+        append(xs, full_ids[0 : n_full - 1])
+        append(ys, full_ids[1 : n_full])
+        return {xs: xs, ys: ys, full_ids: full_ids, total_tokens: n_full}
+    }
+
+    alloc win_len := ctx_len + 1
+    alloc half_step := ctx_len // 2
+    if half_step < 1 {
+        half_step := 1
+    }
+
+    # 1. Split on natural blank-line (`\n\n`) stanza / speech / proc boundaries
+    alloc raw_blocks := str.split(corpus_text, "\n\n")
+    alloc blocks := []
+    for blk in raw_blocks {
+        alloc trimmed := str.trim(blk)
+        if length(trimmed) > 0 {
+            append(blocks, blk)
+        }
+    }
+    alloc nb := length(blocks)
+
+    if nb > 0 {
+        for bi in 0..nb {
+            alloc own_ids := tok.encode(blocks[bi] + "\n\n")
+            alloc own_len := length(own_ids)
+            alloc target_len := own_len > win_len ? (own_len + win_len) : win_len
+
+            # Stitch consecutive blocks (wrapping around) until >= target_len tokens
+            alloc parts := [blocks[bi]]
+            alloc stitched := blocks[bi] + "\n\n"
+            alloc s_ids := tok.encode(stitched)
+            alloc extra := 1
+            loop length(s_ids) < target_len and extra < nb {
+                append(parts, blocks[(bi + extra) % nb])
+                stitched := list_join(parts, "\n\n") + "\n\n"
+                s_ids := tok.encode(stitched)
+                extra += 1
+            }
+
+            alloc slen := length(s_ids)
+            if slen >= win_len {
+                # Primary block-aligned window starting cleanly at position t = 0
+                append(xs, s_ids[0:ctx_len])
+                append(ys, s_ids[1:win_len])
+
+                # Line-aligned continuation windows covering long speeches / classes.
+                # Encode each line-aligned tail directly (never slice `s_ids` by prefix
+                # length) so BPE merges across `\n` + indentation never split a word.
+                if own_len > ctx_len {
+                    alloc blines := str.split(blocks[bi], "\n")
+                    alloc n_blines := length(blines)
+                    alloc rest_blocks := ""
+                    if length(parts) > 1 {
+                        rest_blocks := list_join(parts[1:], "\n\n") + "\n\n"
+                    }
+                    alloc last_off := 0
+                    alloc min_stride := (ctx_len * 3) // 4
+                    if min_stride < 1 {
+                        min_stride := 1
+                    }
+                    alloc added_any := false
+                    alloc li := 1
+                    loop li < n_blines {
+                        alloc pfx_txt := list_join(blines[0:li], "\n") + "\n"
+                        alloc approx_off := length(tok.encode(pfx_txt))
+                        if approx_off - last_off >= min_stride and approx_off < own_len {
+                            alloc tail_txt := list_join(blines[li:], "\n") + "\n\n" + rest_blocks
+                            alloc t_ids := tok.encode(tail_txt)
+                            if length(t_ids) >= win_len {
+                                append(xs, t_ids[0:ctx_len])
+                                append(ys, t_ids[1:win_len])
+                                last_off := approx_off
+                                added_any := true
+                            }
+                        }
+                        li += 1
+                    }
+                    # If a moderately long block (e.g. 42..65 tokens) had no line >= 30,
+                    # add one clean mid-block line-start covering the remainder of the block.
+                    if not added_any {
+                        alloc need_off := ctx_len // 2
+                        if own_len - ctx_len > need_off {
+                            need_off := own_len - ctx_len
+                        }
+                        alloc li2 := 1
+                        loop li2 < n_blines {
+                            alloc pfx2 := list_join(blines[0:li2], "\n") + "\n"
+                            alloc lo2 := length(tok.encode(pfx2))
+                            if lo2 >= need_off and lo2 < own_len {
+                                alloc tail2 := list_join(blines[li2:], "\n") + "\n\n" + rest_blocks
+                                alloc t_ids2 := tok.encode(tail2)
+                                if length(t_ids2) >= win_len {
+                                    append(xs, t_ids2[0:ctx_len])
+                                    append(ys, t_ids2[1:win_len])
+                                    break
+                                }
+                            }
+                            li2 += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # 2. Fallback sliding windows only if corpus has no `\n\n` block splits
+    if length(xs) == 0 {
+        alloc pos := 0
+        loop pos + win_len <= n_full {
+            append(xs, full_ids[pos : pos + ctx_len])
+            append(ys, full_ids[pos + 1 : pos + win_len])
+            pos += half_step
+        }
+        alloc tail_pos := n_full - win_len
+        if tail_pos > 0 and tail_pos % half_step != 0 {
+            append(xs, full_ids[tail_pos : tail_pos + ctx_len])
+            append(ys, full_ids[tail_pos + 1 : tail_pos + win_len])
+        }
+    }
+
+    return {xs: xs, ys: ys, full_ids: full_ids, total_tokens: n_full}
+}
+
+# Autoregressively generate up to `max_new` tokens from `prompt`, staying inside
+# `model.cfg.ctx_len` by re-anchoring multi-chunk continuations on natural
+# blank-line (`\n\n`) or newline (`\n`) boundaries so learned positional
+# embeddings remain 100% in-distribution across all generated lines.
+proc generate_anchored(model, tok, prompt, max_new, temp, top_k, top_p, seed) {
+    alloc ctx_len := model.cfg.ctx_len
+    alloc prompt_ids := tok.encode(prompt)
+    alloc p_len := length(prompt_ids)
+    if p_len == 0 {
+        p_len := 1
+    }
+    if max_new <= 0 or p_len + max_new <= ctx_len {
+        return model.generate(tok, prompt, max_new, temp, top_k, top_p, seed)
+    }
+
+    alloc remaining := max_new
+    alloc cur_prompt := prompt
+    alloc all_gen_parts := []
+    alloc all_ids := prompt_ids[0:length(prompt_ids)]
+    alloc last_gen := none
+    alloc chunk_idx := 0
+    alloc max_carry := ctx_len // 2
+    if max_carry < 6 {
+        max_carry := 6
+    }
+    alloc max_carry_line := ctx_len - (ctx_len * 3) // 4 + 4
+    if max_carry_line < 6 {
+        max_carry_line := 6
+    }
+
+    loop remaining > 0 {
+        alloc cur_p_ids := tok.encode(cur_prompt)
+        alloc cur_p_len := length(cur_p_ids)
+        if cur_p_len == 0 {
+            cur_p_len := 1
+        }
+        alloc room := ctx_len - cur_p_len + 1
+        if room < 8 {
+            room := ctx_len // 2
+            if room < 1 {
+                room := 1
+            }
+        }
+        alloc take := remaining < room ? remaining : room
+        alloc g := model.generate(
+            tok,
+            cur_prompt,
+            take,
+            temp,
+            top_k,
+            top_p,
+            seed + chunk_idx * 97,
+        )
+        append(all_gen_parts, g.generated)
+        alloc g_new_start := length(cur_p_ids)
+        if g_new_start < length(g.ids) {
+            for tid in g.ids[g_new_start:] {
+                append(all_ids, tid)
+            }
+        }
+        last_gen := g
+        remaining -= take
+        chunk_idx += 1
+        if remaining <= 0 {
+            break
+        }
+
+        alloc full_so_far := prompt + list_join(all_gen_parts, "")
+        alloc next_prompt := ""
+        # 1. Prefer anchoring right after the latest `\n\n` stanza/proc boundary
+        alloc last_para := str.last_index_of(full_so_far, "\n\n")
+        if last_para >= 0 {
+            if last_para + 2 < length(full_so_far) {
+                alloc para_tail := full_so_far[last_para + 2:]
+                if length(tok.encode(para_tail)) <= max_carry {
+                    next_prompt := para_tail
+                }
+            } else {
+                alloc prev_para := last_para > 0 ? str.last_index_of(full_so_far[0:last_para], "\n\n") : -1
+                alloc stanza_start := prev_para >= 0 ? (prev_para + 2) : 0
+                alloc stanza_tail := full_so_far[stanza_start:]
+                if length(tok.encode(stanza_tail)) <= ctx_len - 10 {
+                    next_prompt := stanza_tail
+                }
+            }
+        }
+        # 2. Otherwise anchor on the latest line-start (`\n`) matching `min_stride`
+        if length(next_prompt) == 0 {
+            alloc last_nl := str.last_index_of(full_so_far, "\n")
+            if last_nl >= 0 and last_nl + 1 < length(full_so_far) {
+                alloc cand := full_so_far[last_nl + 1:]
+                alloc cand_len := length(tok.encode(cand))
+                if cand_len > 0 and cand_len <= max_carry_line {
+                    next_prompt := cand
+                }
+            }
+        }
+        if length(next_prompt) == 0 {
+            alloc keep_n := length(all_ids) > 8 ? 8 : length(all_ids)
+            next_prompt := tok.decode(all_ids[length(all_ids) - keep_n:])
+        }
+        cur_prompt := next_prompt
+    }
+
+    alloc gen_str := list_join(all_gen_parts, "")
+    return {
+        prompt: prompt,
+        generated: gen_str,
+        full_text: prompt + gen_str,
+        ids: all_ids,
+        attn_tokens: last_gen.attn_tokens,
+        attn_layers: last_gen.attn_layers,
+        top_tokens: last_gen.top_tokens,
+    }
+}
+
+# =============================================================================
+# 3. Trainer — Full Training Loop, Sampling & Neural Studio State Builder
+# =============================================================================
+
+class Trainer {
+    # Construct a Trainer for `dataset_or_opts` ("haiku"|"shakespeare"|"omg",
+    # or an options dict `{dataset, tiny, vocab_size, batch_size, seed, ...}`)
+    # targeting `max_steps` optimization steps.
+    proc init(dataset_or_opts, max_steps) {
+        alloc ds := "haiku"
+        alloc use_tiny := false
+        alloc target_vocab := TARGET_VOCAB_SIZE
+        alloc batch_sz := DEFAULT_BATCH_SIZE
+        alloc batch_seed := 2026
+        alloc custom_prompt := none
+
+        if type_of(dataset_or_opts) == 6 {
+            if has_key(dataset_or_opts, "dataset") {
+                ds := str.to_lower(str.trim("" + dataset_or_opts.dataset))
+            }
+            if has_key(dataset_or_opts, "tiny") and dataset_or_opts.tiny {
+                use_tiny := true
+            }
+            if has_key(dataset_or_opts, "vocab_size") {
+                target_vocab := dataset_or_opts.vocab_size
+            }
+            if has_key(dataset_or_opts, "batch_size") {
+                batch_sz := dataset_or_opts.batch_size
+            }
+            if has_key(dataset_or_opts, "seed") {
+                batch_seed := dataset_or_opts.seed
+            }
+            if has_key(dataset_or_opts, "prompt") and dataset_or_opts.prompt != none {
+                custom_prompt := "" + dataset_or_opts.prompt
+            }
+        } else {
+            ds := str.to_lower(str.trim("" + dataset_or_opts))
+        }
+
+        if not _is_valid_dataset(ds) {
+            panic(f"Trainer: unknown dataset '{ds}' (expected 'haiku', 'shakespeare', or 'omg')")
+        }
+
+        self.use_tiny := use_tiny
+        self.target_vocab := target_vocab
+        self.batch_size := batch_sz
+        self.max_steps := max_steps >= 0 ? max_steps : DEFAULT_MAX_STEPS
+        self.max_lr := DEFAULT_MAX_LR
+        self.min_lr := DEFAULT_MIN_LR
+        self.warmup_steps := use_tiny ? 4 : DEFAULT_WARMUP_STEPS
+        self.max_grad_norm := DEFAULT_MAX_GRAD_NORM
+        self.weight_decay := DEFAULT_WEIGHT_DECAY
+        self.temp := DEFAULT_TEMP
+        self.top_k := DEFAULT_TOP_K
+        self.top_p := DEFAULT_TOP_P
+        self.max_new := DEFAULT_MAX_NEW
+        self.paused := false
+        self.batch_seed := batch_seed
+
+        self._load_dataset(ds, custom_prompt)
+    }
+
+    # Ultra-fast tiny Trainer preset for unit tests (`preset_tiny`, V<=48, B=2).
+    static proc tiny(dataset, max_steps) {
+        return Trainer({
+            dataset: dataset,
+            tiny: true,
+            vocab_size: 48,
+            batch_size: 2,
+        }, max_steps)
+    }
+
+    # Internal: train BPE tokenizer on `dataset`, build fresh GPTModel & windows.
+    proc _load_dataset(dataset, custom_prompt) {
+        self.dataset := dataset
+        self.corpus_text := tok_mod.get_corpus(dataset)
+        self.corpus_desc := tok_mod.corpus_description(dataset)
+
+        alloc tok := tok_mod.Tokenizer()
+        tok.train(self.corpus_text, self.target_vocab)
+        self.tok := tok
+
+        alloc cfg := self.use_tiny ?
+            gpt.GPTConfig.preset_tiny(tok.vocab_size) :
+            gpt.GPTConfig.preset_default(tok.vocab_size)
+        self.model := gpt.GPTModel(cfg)
+
+        alloc win_info := build_corpus_windows(tok, self.corpus_text, cfg.ctx_len)
+        self.windows_x := win_info.xs
+        self.windows_y := win_info.ys
+        self.corpus_ids := win_info.full_ids
+        self.corpus_tokens := win_info.total_tokens
+
+        self.batch_rng := ten.Rng(self.batch_seed)
+        self._epoch_order := []
+        self._epoch_pos := 0
+        self.prompt := custom_prompt != none ? custom_prompt : tok_mod.default_prompt(dataset)
+
+        # Default to final Transformer layer (richest semantic attention patterns)
+        self.selected_layer := cfg.n_layers - 1
+        self.selected_head := 0
+
+        self.loss_history := []
+        self.start_loss := none
+        self.last_loss := 0.0
+        self.last_ppl := 0.0
+        self.last_lr := self.max_lr
+        self.last_grad_norm := 0.0
+        self.tok_per_sec := 0.0
+        self.total_tokens := 0
+        self.train_elapsed_ms := 0
+        self._win_tokens := 0
+        self._win_ms := 0
+        self.last_gen := none
+        self.sample_seq := 0
+        self.status_msg := f"Loaded '{dataset}' ({length(self.windows_x)} windows, V={tok.vocab_size})"
+        return none
+    }
+
+    # Switch to a different curated corpus (`"haiku"`, `"shakespeare"`, `"omg"`).
+    proc switch_dataset(dataset) {
+        alloc ds := str.to_lower(str.trim("" + dataset))
+        if not _is_valid_dataset(ds) {
+            panic(f"Trainer.switch_dataset: unknown dataset '{ds}'")
+        }
+        self._load_dataset(ds, none)
+        return none
+    }
+
+    # Reset Transformer weights & optimizer state on the current corpus.
+    proc reset() {
+        self._load_dataset(self.dataset, self.prompt)
+        self.status_msg := f"Weights reset on '{self.dataset}' (step 0)"
+        return none
+    }
+
+    # Advance `(selected_layer, selected_head)` across all `n_layers * n_heads`.
+    proc cycle_head() {
+        alloc n_layers := self.model.cfg.n_layers
+        alloc n_heads := self.model.cfg.n_heads
+        alloc total := n_layers * n_heads
+        alloc cur := self.selected_layer * n_heads + self.selected_head
+        alloc nxt := (cur + 1) % total
+        self.selected_layer := nxt // n_heads
+        self.selected_head := nxt % n_heads
+        self.status_msg := f"Attention view -> Layer L{self.selected_layer} Head H{self.selected_head}"
+        return [self.selected_layer, self.selected_head]
+    }
+
+    # Cycle sampling temperature through `TEMP_PRESETS` (`0.45 / 0.70 / 0.90 / 1.15`).
+    proc cycle_temp() {
+        alloc next_t := TEMP_PRESETS[0]
+        for t_val in TEMP_PRESETS {
+            if t_val > self.temp + 0.01 {
+                next_t := t_val
+                break
+            }
+        }
+        self.temp := next_t
+        self.status_msg := f"Sampling temperature -> {_fmt_fixed(self.temp, 2)}"
+        return self.temp
+    }
+
+    # Draw the next training window index from a deterministic Fisher-Yates
+    # epoch permutation so every window receives uniform coverage each epoch.
+    proc _next_window_idx() {
+        alloc n_win := length(self.windows_x)
+        if self._epoch_pos >= length(self._epoch_order) {
+            alloc perm := list_repeat(0, n_win)
+            for i in 0..n_win {
+                perm[i] := i
+            }
+            alloc k := n_win - 1
+            loop k > 0 {
+                alloc j := self.batch_rng.next_int(k + 1)
+                alloc tmp := perm[k]
+                perm[k] := perm[j]
+                perm[j] := tmp
+                k -= 1
+            }
+            self._epoch_order := perm
+            self._epoch_pos := 0
+        }
+        alloc idx := self._epoch_order[self._epoch_pos]
+        self._epoch_pos += 1
+        return idx
+    }
+
+    # Execute one gradient-accumulated mini-batch training step (`B = self.batch_size`).
+    # Draws from epoch-shuffled clean block & line-aligned windows for fast,
+    # low-variance convergence across all 3 corpora.
+    # Returns `{loss, ppl, lr, grad_norm, step}`.
+    proc step_once() {
+        alloc t0 := time_ms()
+        alloc xs := []
+        alloc ys := []
+        alloc step_tokens := 0
+        alloc b := 0
+        loop b < self.batch_size {
+            alloc idx := self._next_window_idx()
+            alloc wx := self.windows_x[idx]
+            alloc wy := self.windows_y[idx]
+            append(xs, wx)
+            append(ys, wy)
+            step_tokens += length(wx)
+            b += 1
+        }
+
+        alloc lr := gpt.cosine_lr(
+            self.model.step,
+            self.max_steps,
+            self.max_lr,
+            self.min_lr,
+            self.warmup_steps,
+        )
+        alloc res := self.model.train_batch_step(xs, ys, lr, self.max_grad_norm, self.weight_decay)
+        alloc dt_ms := time_ms() - t0
+        if dt_ms < 0 {
+            dt_ms := 0
+        }
+
+        self.last_loss := res.loss
+        self.last_ppl := res.ppl
+        self.last_lr := lr
+        self.last_grad_norm := res.grad_norm
+        if self.start_loss == none {
+            self.start_loss := res.loss
+        }
+        append(self.loss_history, res.loss)
+
+        self.total_tokens += step_tokens
+        self.train_elapsed_ms += dt_ms
+        self._win_tokens += step_tokens
+        self._win_ms += dt_ms
+
+        if self._win_ms >= 60 {
+            alloc win_tps := (float(self._win_tokens) * 1000.0) / float(self._win_ms)
+            if self.tok_per_sec > 0.0 {
+                self.tok_per_sec := 0.45 * win_tps + 0.55 * self.tok_per_sec
+            } else {
+                self.tok_per_sec := win_tps
+            }
+            self._win_tokens := 0
+            self._win_ms := 0
+        } elif self.train_elapsed_ms > 0 {
+            self.tok_per_sec := (float(self.total_tokens) * 1000.0) / float(self.train_elapsed_ms)
+        }
+
+        return {
+            loss: res.loss,
+            ppl: res.ppl,
+            lr: lr,
+            grad_norm: res.grad_norm,
+            step: res.step,
+        }
+    }
+
+    # Autoregressively generate fresh text + capture live top-8 & attention telemetry.
+    proc sample_now(seed) {
+        self.sample_seq += 1
+        alloc gen := generate_anchored(
+            self.model,
+            self.tok,
+            self.prompt,
+            self.max_new,
+            self.temp,
+            self.top_k,
+            self.top_p,
+            seed,
+        )
+        self.last_gen := gen
+        return gen
+    }
+
+    # Save portable binary `.omggpt` checkpoint containing tokenizer + f32 weights.
+    proc save_checkpoint(out_path) {
+        alloc nbytes := self.model.save_checkpoint(out_path, self.tok)
+        alloc kb := _fmt_fixed(float(nbytes) / 1024.0, 1)
+        self.status_msg := f"Saved {path.basename(out_path)} ({kb} KB, step {self.model.step})"
+        return nbytes
+    }
+
+    # Build the exact telemetry state dictionary expected by `studio.NeuralStudio.render(state)`.
+    proc build_studio_state() {
+        alloc ds_upper := str.to_upper(self.dataset)
+        alloc n_layers := self.model.cfg.n_layers
+        alloc n_heads := self.model.cfg.n_heads
+        alloc sel_l := self.selected_layer
+        if sel_l < 0 {
+            sel_l := 0
+        } elif sel_l >= n_layers {
+            sel_l := n_layers - 1
+        }
+        alloc sel_h := self.selected_head
+        if sel_h < 0 {
+            sel_h := 0
+        } elif sel_h >= n_heads {
+            sel_h := n_heads - 1
+        }
+
+        alloc attn_tokens := []
+        alloc attn_heads := []
+        alloc top_tokens := []
+        alloc gen_str := ""
+
+        if self.last_gen != none {
+            attn_tokens := self.last_gen.attn_tokens
+            alloc w_toks := length(attn_tokens)
+            if sel_l < length(self.last_gen.attn_layers) {
+                attn_heads := reshape_attn_heads(self.last_gen.attn_layers[sel_l], w_toks)
+            }
+            top_tokens := self.last_gen.top_tokens
+            gen_str := self.last_gen.generated
+        }
+
+        alloc model_desc := f"{self.model.description()} \u00B7 V={self.tok.vocab_size}"
+        alloc win_title := f"OMG-GPT Neural Studio \u2014 {ds_upper} | Step {self.model.step}/{self.max_steps} | Loss {_fmt_fixed(self.last_loss, 3)}"
+
+        return {
+            title: win_title,
+            dataset: ds_upper,
+            model_desc: model_desc,
+            step: self.model.step,
+            max_steps: self.max_steps,
+            loss: self.last_loss,
+            ppl: self.last_ppl,
+            lr: self.last_lr,
+            grad_norm: self.last_grad_norm,
+            tok_per_sec: self.tok_per_sec,
+            paused: self.paused,
+            temp: self.temp,
+            selected_layer: sel_l,
+            selected_head: sel_h,
+            loss_history: self.loss_history,
+            attn_tokens: attn_tokens,
+            attn_heads: attn_heads,
+            top_tokens: top_tokens,
+            prompt: self.prompt,
+            generated: gen_str,
+            status_msg: self.status_msg,
+        }
+    }
+}
+
+# =============================================================================
+# 4. Interactive Win32 Neural Studio Mode (`--studio`)
+# =============================================================================
+
+proc run_studio(dataset, max_steps, temp, custom_prompt, max_new, sel_layer, sel_head) {
+    if not ffi.is_windows() {
+        exit_with_error("omggpt: --studio requires Windows (kernel32.dll / user32.dll / gdi32.dll); use --train, --generate, or --bench on this platform")
+    }
+
+    alloc trainer := Trainer(dataset, max_steps)
+    trainer.temp := temp
+    trainer.max_new := max_new
+    if custom_prompt != none {
+        trainer.prompt := custom_prompt
+    }
+    if sel_layer >= 0 and sel_layer < trainer.model.cfg.n_layers {
+        trainer.selected_layer := sel_layer
+    }
+    if sel_head >= 0 and sel_head < trainer.model.cfg.n_heads {
+        trainer.selected_head := sel_head
+    }
+
+    alloc sample_seed := 2026
+    trainer.sample_now(sample_seed)
+    trainer.status_msg := f"Training '{trainer.dataset}' live | B={trainer.batch_size} T={trainer.model.cfg.ctx_len}"
+
+    alloc win := studio.NeuralStudio(false)
+    try {
+        win.render(trainer.build_studio_state())
+        alloc last_render_ms := time_ms()
+
+        loop win.running {
+            win.poll_events()
+            alloc keys := win.consume_keys()
+            alloc dirty := false
+
+            for vk in keys {
+                if vk == studio.VK_ESCAPE {
+                    win.running := false
+                    break
+                } elif vk == studio.VK_SPACE {
+                    if trainer.paused {
+                        trainer.paused := false
+                        if trainer.model.step >= trainer.max_steps {
+                            trainer.max_steps += 150
+                        }
+                        trainer.status_msg := f"Resumed training '{trainer.dataset}' (target {trainer.max_steps} steps)"
+                    } else {
+                        if trainer.model.step >= trainer.max_steps {
+                            trainer.max_steps += 150
+                            trainer.status_msg := f"Extended training -> {trainer.max_steps} steps"
+                        } else {
+                            trainer.paused := true
+                            trainer.status_msg := f"Paused at step {trainer.model.step} (Space to resume)"
+                        }
+                    }
+                    dirty := true
+                } elif vk == studio.VK_G {
+                    sample_seed += 137
+                    trainer.sample_now(sample_seed)
+                    trainer.status_msg := f"Sampled {trainer.max_new} tokens @ T={_fmt_fixed(trainer.temp, 2)} (seed {sample_seed})"
+                    dirty := true
+                } elif vk == studio.VK_1 {
+                    trainer.switch_dataset("haiku")
+                    trainer.paused := false
+                    sample_seed := 2026
+                    trainer.sample_now(sample_seed)
+                    trainer.status_msg := "Switched corpus -> haiku (training live)"
+                    dirty := true
+                } elif vk == studio.VK_2 {
+                    trainer.switch_dataset("shakespeare")
+                    trainer.paused := false
+                    sample_seed := 42
+                    trainer.sample_now(sample_seed)
+                    trainer.status_msg := "Switched corpus -> shakespeare (training live)"
+                    dirty := true
+                } elif vk == studio.VK_3 {
+                    trainer.switch_dataset("omg")
+                    trainer.paused := false
+                    sample_seed := 7
+                    trainer.sample_now(sample_seed)
+                    trainer.status_msg := "Switched corpus -> omg source code (training live)"
+                    dirty := true
+                } elif vk == studio.VK_H {
+                    trainer.cycle_head()
+                    dirty := true
+                } elif vk == studio.VK_T {
+                    trainer.cycle_temp()
+                    sample_seed += 31
+                    trainer.sample_now(sample_seed)
+                    dirty := true
+                } elif vk == studio.VK_S {
+                    alloc ckpt_path := f"omggpt_{trainer.dataset}.omggpt"
+                    try {
+                        trainer.save_checkpoint(ckpt_path)
+                    } except err {
+                        trainer.status_msg := f"Save failed: {err}"
+                    }
+                    dirty := true
+                } elif vk == studio.VK_R {
+                    trainer.reset()
+                    trainer.paused := false
+                    sample_seed := 2026
+                    trainer.sample_now(sample_seed)
+                    dirty := true
+                }
+            }
+
+            if not win.running {
+                break
+            }
+
+            if not trainer.paused and trainer.model.step < trainer.max_steps {
+                alloc res := trainer.step_once()
+                alloc step := res.step
+                alloc finished := step >= trainer.max_steps
+                if step == 1 or step % 15 == 0 or finished {
+                    sample_seed += 17
+                    trainer.sample_now(sample_seed)
+                }
+                if finished {
+                    alloc s0 := trainer.start_loss ?? res.loss
+                    trainer.status_msg := f"Converged: loss {_fmt_fixed(s0, 2)} -> {_fmt_fixed(res.loss, 2)} ({step} steps)"
+                } else {
+                    trainer.status_msg := f"Training '{trainer.dataset}' | step {step}/{trainer.max_steps} | loss {_fmt_fixed(res.loss, 3)}"
+                }
+                alloc now_ms := time_ms()
+                if dirty or step == 1 or finished or step % 2 == 0 or (now_ms - last_render_ms) >= 80 {
+                    win.render(trainer.build_studio_state())
+                    last_render_ms := time_ms()
+                    dirty := false
+                }
+            } else {
+                if dirty {
+                    win.render(trainer.build_studio_state())
+                    last_render_ms := time_ms()
+                }
+                sleep_ms(16)
+            }
+        }
+    } finally {
+        win.close()
+    }
+    return 0
+}
+
+# =============================================================================
+# 5. Headless Terminal Training Mode (`--train`)
+# =============================================================================
+
+proc run_train(dataset, max_steps, save_path, temp, seed, custom_prompt, max_new, max_lr) {
+    alloc t_init0 := time_ms()
+    alloc trainer := Trainer(dataset, max_steps)
+    trainer.temp := temp
+    trainer.max_new := max_new
+    if max_lr > 0.0 {
+        trainer.max_lr := max_lr
+        trainer.min_lr := max_lr * 0.1
+    }
+    if custom_prompt != none {
+        trainer.prompt := custom_prompt
+    }
+    alloc init_ms := time_ms() - t_init0
+
+    emit "================================================================"
+    emit f"OMG-GPT Training  |  corpus={trainer.dataset}  ({trainer.corpus_desc})"
+    emit f"Model             |  {trainer.model.description()}  |  vocab={trainer.tok.vocab_size}  |  ctx={trainer.model.cfg.ctx_len}"
+    emit f"Schedule          |  steps={max_steps}  batch={trainer.batch_size}  windows={length(trainer.windows_x)}  init={init_ms} ms"
+    emit "================================================================"
+
+    alloc t_train0 := time_ms()
+    alloc s := 0
+    loop s < max_steps {
+        alloc res := trainer.step_once()
+        alloc step := res.step
+        if step == 1 or step % 25 == 0 or step == max_steps {
+            alloc tps_i := int(trainer.tok_per_sec + 0.5)
+            alloc step_s := str.pad_left("" + step, 4, " ")
+            emit f"step {step_s}/{max_steps} | loss {_fmt_fixed(res.loss, 4)} | ppl {_fmt_fixed(res.ppl, 2)} | lr {_fmt_lr(res.lr)} | |g| {_fmt_fixed(res.grad_norm, 2)} | {tps_i} tok/s"
+        }
+        if step % 50 == 0 or step == max_steps {
+            alloc gen := trainer.sample_now(seed + step)
+            emit f"--- sample @ step {step} (temp={_fmt_fixed(trainer.temp, 2)}) ---"
+            emit gen.full_text
+            emit "----------------------------------------"
+        }
+        s += 1
+    }
+    alloc train_ms := time_ms() - t_train0
+
+    if max_steps == 0 {
+        alloc gen0 := trainer.sample_now(seed)
+        emit gen0.full_text
+    }
+
+    alloc start_l := trainer.start_loss ?? trainer.last_loss
+    alloc avg_tps := train_ms > 0 ? int((float(trainer.total_tokens) * 1000.0) / float(train_ms) + 0.5) : 0
+    emit f"Done: {max_steps} steps in {train_ms} ms ({avg_tps} tok/s avg) | loss {_fmt_fixed(start_l, 4)} -> {_fmt_fixed(trainer.last_loss, 4)}"
+
+    if length(save_path) > 0 {
+        alloc nbytes := trainer.save_checkpoint(save_path)
+        emit f"Checkpoint saved: {save_path} ({nbytes} bytes)"
+    }
+    return 0
+}
+
+# =============================================================================
+# 6. Checkpoint Inference & Probability Telemetry Mode (`--generate`)
+# =============================================================================
+
+proc _pick_fallback_prompt(tok) {
+    for ds in tok_mod.CORPUS_NAMES {
+        alloc candidate := tok_mod.default_prompt(ds)
+        alloc ids := tok.encode(candidate)
+        if length(ids) > 0 and tok.decode(ids) == candidate {
+            return candidate
+        }
+    }
+    if tok.vocab_size > 0 {
+        return tok.vocab[0]
+    }
+    return ""
+}
+
+proc run_generate(load_path, custom_prompt, max_new, temp, seed, top_k, top_p) {
+    if length(load_path) == 0 {
+        exit_with_error("omggpt: --generate requires --load <path.omggpt>")
+    }
+    if not file_exists(load_path) {
+        exit_with_error(f"omggpt: checkpoint not found: '{load_path}'")
+    }
+
+    alloc t0 := time_ms()
+    alloc [model, tok] := gpt.GPTModel.load_checkpoint(load_path)
+    alloc load_ms := time_ms() - t0
+
+    alloc prompt := custom_prompt != none ? custom_prompt : _pick_fallback_prompt(tok)
+    alloc t1 := time_ms()
+    alloc gen := generate_anchored(model, tok, prompt, max_new, temp, top_k, top_p, seed)
+    alloc gen_ms := time_ms() - t1
+    alloc tok_s := gen_ms > 0 ? (float(max_new) * 1000.0) / float(gen_ms) : 0.0
+
+    emit f"Loaded {load_path} in {load_ms} ms ({model.description()}, V={tok.vocab_size}, step={model.step})"
+    emit f"Generate: tokens={max_new}, temp={_fmt_fixed(temp, 2)}, seed={seed} ({gen_ms} ms, {_fmt_fixed(tok_s, 1)} tok/s)"
+    emit "=== Generated Text ==="
+    emit gen.full_text
+    emit "=== Top-8 Next-Token Probabilities ==="
+    for idx, pair in gen.top_tokens {
+        alloc lbl := str.pad_right(pair[0], 14, " ")
+        alloc pct := str.pad_left(_fmt_fixed(pair[1] * 100.0, 2) + "%", 7, " ")
+        alloc bar_n := int(pair[1] * 28.0 + 0.5)
+        alloc bar := str.repeat("#", bar_n)
+        emit f"  {idx + 1}. {lbl} {pct}  {bar}"
+    }
+    return 0
+}
+
+# =============================================================================
+# 7. Headless Live-Trained HD 960x600 Neural Studio Screenshot (`--screenshot`)
+# =============================================================================
+
+proc run_screenshot(out_path, dataset, max_steps, temp, seed, sel_layer, sel_head, custom_prompt, max_new) {
+    if length(out_path) == 0 {
+        exit_with_error("omggpt: --screenshot requires an output .ppm path")
+    }
+    if not ffi.is_windows() {
+        exit_with_error("omggpt: --screenshot requires Windows (kernel32.dll / user32.dll / gdi32.dll)")
+    }
+
+    alloc trainer := Trainer(dataset, max_steps)
+    trainer.temp := temp
+    trainer.max_new := max_new
+    if custom_prompt != none {
+        trainer.prompt := custom_prompt
+    }
+    if sel_layer >= 0 and sel_layer < trainer.model.cfg.n_layers {
+        trainer.selected_layer := sel_layer
+    }
+    if sel_head >= 0 and sel_head < trainer.model.cfg.n_heads {
+        trainer.selected_head := sel_head
+    }
+
+    alloc t0 := time_ms()
+    alloc s := 0
+    loop s < max_steps {
+        trainer.step_once()
+        s += 1
+    }
+    alloc train_ms := time_ms() - t0
+    if train_ms > 0 and trainer.total_tokens > 0 {
+        trainer.tok_per_sec := (float(trainer.total_tokens) * 1000.0) / float(train_ms)
+    }
+
+    alloc gen := trainer.sample_now(seed)
+    alloc start_l := trainer.start_loss ?? trainer.last_loss
+    alloc final_l := trainer.last_loss
+    trainer.status_msg := f"Converged {max_steps} steps: loss {_fmt_fixed(start_l, 2)} -> {_fmt_fixed(final_l, 2)} | {trainer.dataset}"
+
+    alloc win := studio.NeuralStudio(true)
+    try {
+        win.render(trainer.build_studio_state())
+        win.save_ppm(out_path)
+    } finally {
+        win.close()
+    }
+
+    alloc fsz := file_exists(out_path) ? file_size(out_path) : 0
+    alloc avg_tps := int(trainer.tok_per_sec + 0.5)
+    emit f"[screenshot] dataset={trainer.dataset} | steps={max_steps} | loss={_fmt_fixed(start_l, 4)} -> {_fmt_fixed(final_l, 4)} | ppl={_fmt_fixed(trainer.last_ppl, 2)} | train={train_ms} ms ({avg_tps} tok/s)"
+    emit f"[screenshot] saved={out_path} ({fsz} bytes, {studio.STUDIO_W}x{studio.STUDIO_H})"
+    emit "[screenshot] generated:"
+    emit gen.full_text
+    return 0
+}
+
+# =============================================================================
+# 8. Pure-OMG Transformer Benchmark Suite (`--bench`)
+# =============================================================================
+
+proc _temp_file_path(filename) {
+    alloc tmp := env_get("TEMP") ?? env_get("TMP")
+    if tmp != none and length(tmp) > 0 {
+        return path.join(tmp, filename)
+    }
+    return filename
+}
+
+proc run_bench() {
+    emit "=== OMG-GPT Pure-OMG Transformer Benchmark ==="
+
+    # 1. BPE Tokenizer training across all 3 corpora (V = 96)
+    alloc t0 := time_ms()
+    alloc tok_haiku := tok_mod.Tokenizer()
+    tok_haiku.train(tok_mod.get_corpus("haiku"), TARGET_VOCAB_SIZE)
+    alloc tok_shake := tok_mod.Tokenizer()
+    tok_shake.train(tok_mod.get_corpus("shakespeare"), TARGET_VOCAB_SIZE)
+    alloc tok_omg := tok_mod.Tokenizer()
+    tok_omg.train(tok_mod.get_corpus("omg"), TARGET_VOCAB_SIZE)
+    alloc bpe_ms := time_ms() - t0
+
+    alloc h_raw := length(tok_mod.get_corpus("haiku"))
+    alloc h_ids := length(tok_haiku.encode(tok_mod.get_corpus("haiku")))
+    alloc comp_ratio := float(h_raw) / float(h_ids)
+    emit f"[1/4] BPE Train (3x V=96)       : {bpe_ms} ms  (haiku {h_raw} ch -> {h_ids} tok, {_fmt_fixed(comp_ratio, 2)}x compression)"
+
+    # 2. 20 real mini-batch Transformer training steps (B=4, T=40 = 3,200 tokens)
+    alloc trainer := Trainer("haiku", 20)
+    alloc bench_steps := 20
+    alloc t1 := time_ms()
+    alloc s := 0
+    loop s < bench_steps {
+        trainer.step_once()
+        s += 1
+    }
+    alloc train_ms := time_ms() - t1
+    alloc ms_per_step := float(train_ms) / float(bench_steps)
+    alloc train_tps := train_ms > 0 ? (float(trainer.total_tokens) * 1000.0) / float(train_ms) : 0.0
+    alloc l0 := trainer.start_loss ?? trainer.last_loss
+    emit f"[2/4] Train 20 steps (B=4,T=40) : {train_ms} ms  ({_fmt_fixed(ms_per_step, 1)} ms/step, {int(train_tps + 0.5)} tok/s, {trainer.model.description()}, loss {_fmt_fixed(l0, 3)} -> {_fmt_fixed(trainer.last_loss, 3)})"
+
+    # 3. 64-token autoregressive generation
+    alloc gen_tokens := 64
+    alloc t2 := time_ms()
+    alloc gen := trainer.model.generate(trainer.tok, trainer.prompt, gen_tokens, 0.75, 24, 0.92, 2026)
+    alloc gen_ms := time_ms() - t2
+    alloc gen_tps := gen_ms > 0 ? (float(gen_tokens) * 1000.0) / float(gen_ms) : 0.0
+    alloc ms_per_tok := float(gen_ms) / float(gen_tokens)
+    emit f"[3/4] Generate 64 tokens        : {gen_ms} ms  ({_fmt_fixed(ms_per_tok, 2)} ms/tok, {_fmt_fixed(gen_tps, 1)} tok/s, {length(gen.generated)} chars)"
+
+    # 4. .omggpt binary checkpoint save + load round-trip
+    alloc ckpt_path := _temp_file_path(f"omggpt_bench_{getpid()}.omggpt")
+    alloc save_ms := 0
+    alloc load_ms := 0
+    alloc ckpt_bytes := 0
+    try {
+        alloc t3 := time_ms()
+        ckpt_bytes := trainer.model.save_checkpoint(ckpt_path, trainer.tok)
+        save_ms := time_ms() - t3
+
+        alloc t4 := time_ms()
+        alloc [reloaded, rtok] := gpt.GPTModel.load_checkpoint(ckpt_path)
+        load_ms := time_ms() - t4
+        facts reloaded.step == trainer.model.step
+        facts rtok.vocab_size == trainer.tok.vocab_size
+    } finally {
+        if file_exists(ckpt_path) {
+            try {
+                file_remove(ckpt_path)
+            } except {}
+        }
+    }
+    emit f"[4/4] Checkpoint Save / Load    : save={save_ms} ms, load={load_ms} ms  ({ckpt_bytes} bytes, {_fmt_fixed(float(ckpt_bytes) / 1024.0, 1)} KB)"
+    return 0
+}
+
+# =============================================================================
+# 9. CLI Help & Entry Point
+# =============================================================================
+
+proc print_usage() {
+    emit "OMG-GPT — Pure-OMG Multi-Head Causal Transformer & Win32 Neural Studio"
+    emit ""
+    emit "Usage:"
+    emit "  omg tools/omggpt/omggpt.omg [mode] [options]"
+    emit ""
+    emit "Modes:"
+    emit "  --studio                      Launch live interactive 960x600 Win32 Neural Studio (default on Windows)"
+    emit "  --train                       Train in terminal with progress & periodic live samples"
+    emit "  --generate --load <file>      Load a .omggpt checkpoint, sample text & show top-8 probabilities"
+    emit "  --screenshot <out.ppm>        Train headless & render a 960x600 Neural Studio P6 PPM screenshot"
+    emit "  --bench                       Benchmark BPE, 20 training steps, 64-tok generation & checkpoint I/O"
+    emit "  --help, -h                    Show this help message"
+    emit ""
+    emit "Options:"
+    emit "  --dataset <name>              Corpus: haiku | shakespeare | omg  (default: haiku)"
+    emit "  --steps <n>                   Training steps                     (default: 300)"
+    emit "  --save <path.omggpt>          Save binary checkpoint after --train"
+    emit "  --load <path.omggpt>          Load binary checkpoint for --generate"
+    emit "  --prompt <text>               Override starter prompt (supports \\n and \\t escapes)"
+    emit "  --tokens <n>                  Tokens to generate                 (default: 76)"
+    emit "  --temp <float>                Sampling temperature               (default: 0.55)"
+    emit "  --lr <float>                  Peak learning rate override        (default: 0.014)"
+    emit "  --seed <int>                  Deterministic sampling seed        (default: 2026)"
+    emit "  --layer <int>                 Attention layer for Studio/shot    (default: 1)"
+    emit "  --head <int>                  Attention head for Studio/shot     (default: 0)"
+    emit ""
+    emit "Interactive Neural Studio Hotkeys:"
+    emit "  Space        Pause / Resume live training (extends +150 steps once converged)"
+    emit "  G            Generate a fresh autoregressive sample immediately"
+    emit "  1 / 2 / 3    Switch training corpus: [1] haiku, [2] shakespeare, [3] omg"
+    emit "  H            Cycle attention heatmap across all 8 heads (L0H0..L1H3)"
+    emit "  T            Cycle sampling temperature (0.45 / 0.70 / 0.90 / 1.15)"
+    emit "  S            Save current weights + BPE tokenizer to omggpt_<dataset>.omggpt"
+    emit "  R            Reset Transformer weights and restart training from step 0"
+    emit "  Esc          Close Neural Studio cleanly"
+    return none
+}
+
+proc main() {
+    alloc mode := ""
+    alloc dataset := "haiku"
+    alloc steps := DEFAULT_MAX_STEPS
+    alloc save_path := ""
+    alloc load_path := ""
+    alloc out_path := ""
+    alloc custom_prompt := none
+    alloc tokens := DEFAULT_MAX_NEW
+    alloc temp := DEFAULT_TEMP
+    alloc seed := 2026
+    alloc seed_given := false
+    alloc sel_layer := 1
+    alloc sel_head := 0
+    alloc max_lr := 0.0
+
+    alloc i := 1
+    alloc n := length(args)
+    loop i < n {
+        alloc a := args[i]
+        if a == "--help" or a == "-h" {
+            print_usage()
+            return 0
+        } elif a == "--studio" {
+            mode := "studio"
+            i += 1
+        } elif a == "--train" {
+            mode := "train"
+            i += 1
+        } elif a == "--generate" {
+            mode := "generate"
+            i += 1
+        } elif a == "--bench" {
+            mode := "bench"
+            i += 1
+        } elif a == "--screenshot" and i + 1 < n {
+            mode := "screenshot"
+            out_path := args[i + 1]
+            i += 2
+        } elif a == "--dataset" and i + 1 < n {
+            dataset := str.to_lower(str.trim(args[i + 1]))
+            if not _is_valid_dataset(dataset) {
+                exit_with_error(f"omggpt: unknown dataset '{dataset}' (expected haiku, shakespeare, or omg)")
+            }
+            i += 2
+        } elif a == "--steps" and i + 1 < n {
+            steps := _parse_nonneg_int(args[i + 1], DEFAULT_MAX_STEPS)
+            i += 2
+        } elif a == "--save" and i + 1 < n {
+            save_path := args[i + 1]
+            i += 2
+        } elif a == "--load" and i + 1 < n {
+            load_path := args[i + 1]
+            i += 2
+        } elif a == "--prompt" and i + 1 < n {
+            custom_prompt := _unescape_cli_text(args[i + 1])
+            i += 2
+        } elif a == "--tokens" and i + 1 < n {
+            tokens := _parse_nonneg_int(args[i + 1], DEFAULT_MAX_NEW)
+            i += 2
+        } elif a == "--temp" and i + 1 < n {
+            temp := _parse_pos_float(args[i + 1], DEFAULT_TEMP)
+            i += 2
+        } elif a == "--seed" and i + 1 < n {
+            seed := _parse_nonneg_int(args[i + 1], 2026)
+            seed_given := true
+            i += 2
+        } elif a == "--layer" and i + 1 < n {
+            sel_layer := _parse_nonneg_int(args[i + 1], 1)
+            i += 2
+        } elif a == "--head" and i + 1 < n {
+            sel_head := _parse_nonneg_int(args[i + 1], 0)
+            i += 2
+        } elif a == "--lr" and i + 1 < n {
+            max_lr := _parse_pos_float(args[i + 1], 0.0)
+            i += 2
+        } else {
+            exit_with_error(f"omggpt: unknown or incomplete option '{a}' (use --help)")
+        }
+    }
+
+    if mode == "" {
+        mode := ffi.is_windows() ? "studio" : "train"
+    }
+    if mode == "generate" and not seed_given {
+        seed := 42
+    }
+
+    if mode == "bench" {
+        return run_bench()
+    } elif mode == "train" {
+        return run_train(dataset, steps, save_path, temp, seed, custom_prompt, tokens, max_lr)
+    } elif mode == "generate" {
+        return run_generate(load_path, custom_prompt, tokens, temp, seed, DEFAULT_TOP_K, DEFAULT_TOP_P)
+    } elif mode == "screenshot" {
+        return run_screenshot(out_path, dataset, steps, temp, seed, sel_layer, sel_head, custom_prompt, tokens)
+    } else {
+        return run_studio(dataset, steps, temp, custom_prompt, tokens, sel_layer, sel_head)
+    }
+}
+
+# CLI Entry Guard: run `main()` only when executed directly (script `omggpt.omg`
+# or a compiled executable), never when imported by `*_test.omg`, `-e`, or other scripts.
+if length(args) > 0 {
+    alloc _entry := str.to_lower(path.basename(args[0]))
+    alloc _is_test := str.contains(_entry, "_test")
+    alloc _is_eval := _entry == "-e" or _entry == "<eval>" or _entry == "--eval"
+    alloc _is_other_script := str.ends_with(_entry, ".omg") and _entry != "omggpt.omg"
+    if not _is_test and not _is_eval and not _is_other_script {
+        main()
+    }
+}

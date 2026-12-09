@@ -1,0 +1,1063 @@
+;;;omg
+
+# tools/omggpt/gpt.omg — Pure-OMG Pre-LN Multi-Head Causal GPT Transformer
+#
+# Complete, zero-external-dependency GPT language model written in pure OMG:
+#   - Pre-LayerNorm multi-head causal Transformer blocks (GPT-2 style)
+#   - Exact analytic backpropagation through every layer, residual & embedding
+#   - AdamW optimizer with global L2 gradient clipping & cosine LR schedule
+#   - Single-sequence and gradient-accumulated mini-batch training steps
+#   - Temperature + top-k + top-p (nucleus) autoregressive sampling with
+#     live top-8 probability and multi-head causal attention telemetry
+#   - Portable pure-OMG IEEE-754 float32 `.omggpt` binary checkpoints
+#     (zero FFI dependency — works identically on VM, native x64, C, and JS)
+
+import "std/math" as math
+import "std/bytes" as bytes
+import "tensor.omg" as ten
+import "tokenizer.omg" as tok_mod
+
+alloc _CKPT_MAGIC := "OMGGPT01"
+alloc _CKPT_HEADER_SIZE := 36
+alloc _ATTN_VIS_MAX := 14
+
+# =============================================================================
+# 1. Pure-OMG IEEE-754 Binary32 Packing & Unpacking (Zero FFI)
+# =============================================================================
+
+# Convert an OMG Float (IEEE-754 double) into an exact round-to-nearest-even
+# IEEE-754 binary32 unsigned 32-bit integer bit pattern (0..0xFFFFFFFF).
+proc _f32_to_u32(val) {
+    alloc x := val * 1.0
+    # NaN -> canonical quiet NaN
+    if x != x {
+        return 0x7FC00000
+    }
+    if x == 0.0 {
+        return 0
+    }
+    alloc sign := 0
+    if x < 0.0 {
+        sign := 0x80000000
+        x := -x
+    }
+    # Overflow to +/-infinity: threshold = (2 - 2^-24) * 2^127
+    if x >= 3.4028235677973366e+38 {
+        return sign | 0x7F800000
+    }
+    # Underflow to +/-0.0: half of smallest positive subnormal = 2^-150
+    if x <= 7.006492321624085e-46 {
+        return sign
+    }
+    # Subnormal range: x < 2^-126
+    if x < 1.1754943508222875e-38 {
+        alloc scaled := x * bits_to_float((1023 + 149) << 52)
+        alloc sub_m := round(scaled)
+        if sub_m >= 0x800000 {
+            return sign | 0x00800000
+        }
+        return sign | sub_m
+    }
+    # Normal range: x = m * 2^e with 1.0 <= m < 2.0 and -126 <= e <= 127
+    alloc e := floor(log(x) / math.LN2)
+    if e < -126 {
+        e := -126
+    } elif e > 127 {
+        e := 127
+    }
+    alloc m := x * bits_to_float((1023 - e) << 52)
+    loop m >= 2.0 {
+        m := m * 0.5
+        e += 1
+    }
+    loop m < 1.0 {
+        m := m * 2.0
+        e -= 1
+    }
+    if e < -126 {
+        alloc scaled2 := x * bits_to_float((1023 + 149) << 52)
+        alloc sub_m2 := round(scaled2)
+        if sub_m2 >= 0x800000 {
+            return sign | 0x00800000
+        }
+        return sign | sub_m2
+    }
+    alloc mant := round((m - 1.0) * 8388608.0)
+    if mant >= 8388608 {
+        mant := 0
+        e += 1
+    }
+    if e > 127 {
+        return sign | 0x7F800000
+    }
+    return sign | ((e + 127) << 23) | mant
+}
+
+# Convert an IEEE-754 binary32 unsigned 32-bit bit pattern to an OMG Float.
+proc _u32_to_f32(bits) {
+    alloc b := bits & 0xFFFFFFFF
+    alloc sign := (b >> 31) & 1
+    alloc exp := (b >> 23) & 0xFF
+    alloc mant := b & 0x7FFFFF
+    if exp == 0 {
+        if mant == 0 {
+            return 0.0
+        }
+        alloc sub_v := (mant * 1.0) * bits_to_float((1023 - 149) << 52)
+        if sign == 1 {
+            return -sub_v
+        }
+        return sub_v
+    }
+    if exp == 255 {
+        if mant == 0 {
+            alloc inf_v := bits_to_float(0x7FF0000000000000)
+            if sign == 1 {
+                return -inf_v
+            }
+            return inf_v
+        }
+        return bits_to_float(0x7FF8000000000000)
+    }
+    alloc e := exp - 127
+    alloc val := (1.0 + (mant * 1.0) / 8388608.0) * bits_to_float((1023 + e) << 52)
+    if sign == 1 {
+        return -val
+    }
+    return val
+}
+
+# Pack a numeric value as 4 little-endian IEEE-754 binary32 bytes.
+proc pack_f32(val) {
+    alloc bits := _f32_to_u32(val)
+    alloc out := bytes_repeat(0, 4)
+    out[0] := bits & 0xFF
+    out[1] := (bits >> 8) & 0xFF
+    out[2] := (bits >> 16) & 0xFF
+    out[3] := (bits >> 24) & 0xFF
+    return out
+}
+
+# Unpack a 4-byte little-endian IEEE-754 binary32 byte list (or u32 bit int)
+# back into an OMG Float.
+proc unpack_f32(raw) {
+    alloc tk := type_of(raw)
+    if tk == 2 {
+        return _u32_to_f32(raw)
+    }
+    if tk != 5 or length(raw) < 4 {
+        panic("gpt.unpack_f32: expected a 4-byte list or u32 integer")
+    }
+    alloc bits := (raw[0] & 0xFF) | ((raw[1] & 0xFF) << 8) | ((raw[2] & 0xFF) << 16) | ((raw[3] & 0xFF) << 24)
+    return _u32_to_f32(bits)
+}
+
+# =============================================================================
+# 2. Internal Tensor & Sampling Utilities
+# =============================================================================
+
+# Split fused QKV projection `[T * 3 * D]` into `[q, k, v]` (each `[T * D]`).
+proc _split_qkv(qkv, T, D) {
+    alloc td := T * D
+    alloc q := ten.zeros(td)
+    alloc k := ten.zeros(td)
+    alloc v := ten.zeros(td)
+    alloc d2 := D * 2
+    alloc d3 := D * 3
+    alloc t := 0
+    alloc dst_off := 0
+    alloc src_off := 0
+    loop t < T {
+        alloc k_src := src_off + D
+        alloc v_src := src_off + d2
+        alloc d := 0
+        loop d < D {
+            q[dst_off + d] := qkv[src_off + d]
+            k[dst_off + d] := qkv[k_src + d]
+            v[dst_off + d] := qkv[v_src + d]
+            d += 1
+        }
+        t += 1
+        dst_off += D
+        src_off += d3
+    }
+    return [q, k, v]
+}
+
+# Merge `[dq, dk, dv]` (each `[T * D]`) back into fused `dqkv` (`[T * 3 * D]`).
+proc _merge_qkv(dq, dk, dv, T, D) {
+    alloc d2 := D * 2
+    alloc d3 := D * 3
+    alloc dqkv := ten.zeros(T * d3)
+    alloc t := 0
+    alloc src_off := 0
+    alloc dst_off := 0
+    loop t < T {
+        alloc k_dst := dst_off + D
+        alloc v_dst := dst_off + d2
+        alloc d := 0
+        loop d < D {
+            dqkv[dst_off + d] := dq[src_off + d]
+            dqkv[k_dst + d] := dk[src_off + d]
+            dqkv[v_dst + d] := dv[src_off + d]
+            d += 1
+        }
+        t += 1
+        src_off += D
+        dst_off += d3
+    }
+    return dqkv
+}
+
+# Allocate `out[i] = a[i] + b[i]` for `i in 0..n-1`.
+proc _add_vecs(a, b, n) {
+    alloc out := ten.zeros(n)
+    alloc i := 0
+    loop i < n {
+        out[i] := (0.0 + a[i]) + b[i]
+        i += 1
+    }
+    return out
+}
+
+# Stable O(V log V) descending merge sort of token IDs `[0..V-1]` by `probs[id]`,
+# breaking ties deterministically by smaller token ID.
+proc _sort_ids_by_prob_desc(probs, V) {
+    alloc src := list_repeat(0, V)
+    alloc i := 0
+    loop i < V {
+        src[i] := i
+        i += 1
+    }
+    if V <= 1 {
+        return src
+    }
+    alloc dst := list_repeat(0, V)
+    alloc width := 1
+    loop width < V {
+        alloc start := 0
+        loop start < V {
+            alloc mid := start + width
+            if mid > V {
+                mid := V
+            }
+            alloc end := start + width * 2
+            if end > V {
+                end := V
+            }
+            alloc l := start
+            alloc r := mid
+            alloc k := start
+            loop l < mid and r < end {
+                alloc il := src[l]
+                alloc ir := src[r]
+                alloc pl := 0.0 + probs[il]
+                alloc pr := 0.0 + probs[ir]
+                if pl > pr or (pl == pr and il < ir) {
+                    dst[k] := il
+                    l += 1
+                } else {
+                    dst[k] := ir
+                    r += 1
+                }
+                k += 1
+            }
+            loop l < mid {
+                dst[k] := src[l]
+                l += 1
+                k += 1
+            }
+            loop r < end {
+                dst[k] := src[r]
+                r += 1
+                k += 1
+            }
+            start := end
+        }
+        alloc tmp := src
+        src := dst
+        dst := tmp
+        width := width * 2
+    }
+    return src
+}
+
+# Format parameter count concisely for Studio header (e.g. "67.8K params").
+proc _format_param_count(n) {
+    if n >= 1000000 {
+        alloc m10 := (n * 10 + 500000) // 1000000
+        return f"{m10 // 10}.{m10 % 10}M params"
+    }
+    if n >= 1000 {
+        alloc k10 := (n * 10 + 500) // 1000
+        return f"{k10 // 10}.{k10 % 10}K params"
+    }
+    return f"{n} params"
+}
+
+# =============================================================================
+# 3. Learning Rate Schedule & Sampling Helpers
+# =============================================================================
+
+# Warmup + cosine decay learning rate schedule.
+#   - Linearly ramps during `step < warmup_steps` up to `max_lr`.
+#   - Smoothly decays via cosine from `max_lr` to `min_lr` over
+#     `warmup_steps .. max_steps`.
+#   - Holds `min_lr` for `step >= max_steps`.
+proc cosine_lr(step, max_steps, max_lr, min_lr, warmup_steps) {
+    alloc hi := max_lr * 1.0
+    alloc lo := min_lr * 1.0
+    alloc s := step
+    if s < 0 {
+        s := 0
+    }
+    if warmup_steps > 0 and s < warmup_steps {
+        return hi * ((s + 1) * 1.0) / (warmup_steps * 1.0)
+    }
+    if max_steps <= warmup_steps or s >= max_steps {
+        return lo
+    }
+    alloc decay_ratio := ((s - warmup_steps) * 1.0) / ((max_steps - warmup_steps) * 1.0)
+    alloc coeff := 0.5 * (1.0 + cos(math.PI * decay_ratio))
+    return lo + coeff * (hi - lo)
+}
+
+# Internal implementation of next-token sampling with top-8 telemetry.
+proc _sample_next_token_impl(logits, offset, V, temp, top_k, top_p, rng) {
+    if V <= 0 {
+        panic("gpt.sample_next_token: V must be positive")
+    }
+    alloc t_f := temp * 1.0
+    alloc greedy := t_f <= 1.0e-5
+    alloc eff_temp := greedy ? 1.0 : t_f
+    alloc probs := ten.softmax_1d(logits, offset, V, eff_temp)
+    alloc order := _sort_ids_by_prob_desc(probs, V)
+
+    # Extract top-8 [token_id, prob] pairs BEFORE top-k/top-p truncation.
+    alloc top_n := V < 8 ? V : 8
+    alloc top8 := []
+    alloc ti := 0
+    loop ti < top_n {
+        alloc tid := order[ti]
+        append(top8, [tid, probs[tid]])
+        ti += 1
+    }
+
+    # Greedy / argmax decoding (exact on raw logits)
+    if greedy or rng == none {
+        alloc best_id := 0
+        alloc best_l := 0.0 + logits[offset]
+        alloc vi := 1
+        loop vi < V {
+            alloc lv := 0.0 + logits[offset + vi]
+            if lv > best_l {
+                best_l := lv
+                best_id := vi
+            }
+            vi += 1
+        }
+        return {id: best_id, top8: top8}
+    }
+
+    # Top-k truncation
+    alloc keep := V
+    if top_k != none and top_k > 0 and top_k < keep {
+        keep := top_k
+    }
+
+    # Top-p (nucleus) filtering
+    if top_p != none {
+        alloc tp := top_p * 1.0
+        if tp > 0.0 and tp < 1.0 {
+            alloc cum := 0.0
+            alloc pi := 0
+            loop pi < keep {
+                cum += probs[order[pi]]
+                pi += 1
+                if cum >= tp {
+                    break
+                }
+            }
+            if pi < 1 {
+                pi := 1
+            }
+            keep := pi
+        }
+    }
+
+    # Renormalize surviving nucleus & draw sample
+    alloc total_p := 0.0
+    alloc ki := 0
+    loop ki < keep {
+        total_p += probs[order[ki]]
+        ki += 1
+    }
+    if total_p <= 0.0 {
+        return {id: order[0], top8: top8}
+    }
+    alloc u := rng.next_float() * total_p
+    alloc acc := 0.0
+    ki := 0
+    loop ki < keep {
+        alloc cid := order[ki]
+        acc += probs[cid]
+        if u <= acc {
+            return {id: cid, top8: top8}
+        }
+        ki += 1
+    }
+    return {id: order[keep - 1], top8: top8}
+}
+
+# Sample a next token from `logits[offset .. offset + V - 1]` using temperature,
+# top-k, and top-p (nucleus) filtering.
+# Returns `{id: next_id, top8: [[token_id, prob], ...]}` where `top8` is sorted
+# descending from the full pre-truncation softmax distribution.
+proc sample_next_token(logits, offset, V, temp, top_k, top_p, rng) {
+    return _sample_next_token_impl(logits, offset, V, temp, top_k, top_p, rng)
+}
+
+# =============================================================================
+# 4. GPT Configuration & Pre-LN Transformer Block
+# =============================================================================
+
+class GPTConfig {
+    alloc vocab_size := 0
+    alloc ctx_len := 40
+    alloc d_model := 48
+    alloc n_heads := 4
+    alloc n_layers := 2
+    alloc ffn_dim := 192
+    alloc seed := 1337
+
+    proc init(vocab_size, ctx_len, d_model, n_heads, n_layers, ffn_dim, seed) {
+        if vocab_size <= 0 {
+            panic("GPTConfig: vocab_size must be positive")
+        }
+        if ctx_len <= 0 {
+            panic("GPTConfig: ctx_len must be positive")
+        }
+        if d_model <= 0 {
+            panic("GPTConfig: d_model must be positive")
+        }
+        if n_heads <= 0 or d_model % n_heads != 0 {
+            panic(f"GPTConfig: d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+        }
+        if n_layers <= 0 {
+            panic("GPTConfig: n_layers must be positive")
+        }
+        if ffn_dim <= 0 {
+            panic("GPTConfig: ffn_dim must be positive")
+        }
+        self.vocab_size := vocab_size
+        self.ctx_len := ctx_len
+        self.d_model := d_model
+        self.n_heads := n_heads
+        self.n_layers := n_layers
+        self.ffn_dim := ffn_dim
+        self.seed := seed
+    }
+
+    # ~68K-parameter Studio default preset (blazing fast on native x86-64).
+    static proc preset_default(vocab_size) {
+        return GPTConfig(vocab_size, 40, 48, 4, 2, 192, 1337)
+    }
+
+    # Ultra-fast tiny preset for exhaustive finite-difference gradient checks.
+    static proc preset_tiny(vocab_size) {
+        return GPTConfig(vocab_size, 12, 16, 2, 2, 32, 42)
+    }
+}
+
+class GPTBlock {
+    proc init(layer_idx, cfg, rng) {
+        alloc D := cfg.d_model
+        alloc ffn := cfg.ffn_dim
+        alloc base_std := 0.02
+        alloc resid_std := 0.02 / sqrt(2.0 * (cfg.n_layers * 1.0))
+        alloc pfx := f"b{layer_idx}"
+
+        self.layer_idx := layer_idx
+        self.ln1_g := ten.init_ones(f"{pfx}.ln1_g", D)
+        self.ln1_b := ten.init_zeros(f"{pfx}.ln1_b", D)
+        self.w_qkv := ten.init_param(f"{pfx}.w_qkv", 3 * D, D, base_std, rng)
+        self.b_qkv := ten.init_zeros(f"{pfx}.b_qkv", 3 * D)
+        self.w_proj := ten.init_param(f"{pfx}.w_proj", D, D, resid_std, rng)
+        self.b_proj := ten.init_zeros(f"{pfx}.b_proj", D)
+        self.ln2_g := ten.init_ones(f"{pfx}.ln2_g", D)
+        self.ln2_b := ten.init_zeros(f"{pfx}.ln2_b", D)
+        self.w_fc1 := ten.init_param(f"{pfx}.w_fc1", ffn, D, base_std, rng)
+        self.b_fc1 := ten.init_zeros(f"{pfx}.b_fc1", ffn)
+        self.w_fc2 := ten.init_param(f"{pfx}.w_fc2", D, ffn, resid_std, rng)
+        self.b_fc2 := ten.init_zeros(f"{pfx}.b_fc2", D)
+    }
+
+    # Deterministic ordered list of all 12 trainable Params in this block.
+    proc params() {
+        return [
+            self.ln1_g, self.ln1_b,
+            self.w_qkv, self.b_qkv,
+            self.w_proj, self.b_proj,
+            self.ln2_g, self.ln2_b,
+            self.w_fc1, self.b_fc1,
+            self.w_fc2, self.b_fc2,
+        ]
+    }
+}
+
+# =============================================================================
+# 5. Complete Pre-LN Causal GPT Model
+# =============================================================================
+
+class GPTModel {
+    proc init(cfg) {
+        self.cfg := cfg
+        self.rng := ten.Rng(cfg.seed)
+        self.step := 0
+
+        alloc V := cfg.vocab_size
+        alloc C := cfg.ctx_len
+        alloc D := cfg.d_model
+        alloc L := cfg.n_layers
+
+        self.wte := ten.init_param("wte", V, D, 0.02, self.rng)
+        self.wpe := ten.init_param("wpe", C, D, 0.02, self.rng)
+
+        self.blocks := []
+        alloc l := 0
+        loop l < L {
+            append(self.blocks, GPTBlock(l, cfg, self.rng))
+            l += 1
+        }
+
+        self.ln_f_g := ten.init_ones("ln_f_g", D)
+        self.ln_f_b := ten.init_zeros("ln_f_b", D)
+        self.lm_head := ten.init_param("lm_head", V, D, 0.02, self.rng)
+
+        # Build flat ordered parameter list & compute exact scalar count.
+        alloc plist := [self.wte, self.wpe]
+        l := 0
+        loop l < L {
+            alloc bp := self.blocks[l].params()
+            for p in bp {
+                append(plist, p)
+            }
+            l += 1
+        }
+        append(plist, self.ln_f_g)
+        append(plist, self.ln_f_b)
+        append(plist, self.lm_head)
+
+        self.params := plist
+        alloc total := 0
+        for p in plist {
+            total += p.size
+        }
+        self.param_count := total
+    }
+
+    # Concise summary for Studio header, e.g. "2L 4H d=48 · 67.8K params".
+    proc description() {
+        alloc c := self.cfg
+        return f"{c.n_layers}L {c.n_heads}H d={c.d_model} \u00B7 {_format_param_count(self.param_count)}"
+    }
+
+    # Zero all parameter gradient buffers in place.
+    proc zero_grad() {
+        alloc n := length(self.params)
+        alloc i := 0
+        loop i < n {
+            self.params[i].zero_grad()
+            i += 1
+        }
+    }
+
+    # Forward pass over `ids` (length `1 <= T <= ctx_len`).
+    # Returns `{logits: [T * V], T: T, attn_layers: [L][H*T*T], cache: dict|none}`.
+    proc forward(ids, keep_cache) {
+        alloc c := self.cfg
+        alloc T := length(ids)
+        if T < 1 or T > c.ctx_len {
+            panic(f"GPTModel.forward: sequence length {T} out of range [1, {c.ctx_len}]")
+        }
+        alloc V := c.vocab_size
+        alloc D := c.d_model
+        alloc D3 := D * 3
+        alloc n_heads := c.n_heads
+        alloc n_layers := c.n_layers
+        alloc ffn := c.ffn_dim
+        alloc td := T * D
+
+        # 1. Token + positional embedding lookup: x[t, d] = wte[ids[t], d] + wpe[t, d]
+        alloc x := ten.zeros(td)
+        alloc wte_d := self.wte.data
+        alloc wpe_d := self.wpe.data
+        alloc t := 0
+        alloc x_off := 0
+        loop t < T {
+            alloc tid := ids[t]
+            if tid < 0 or tid >= V {
+                panic(f"GPTModel.forward: token id {tid} out of range [0, {V})")
+            }
+            alloc tok_off := tid * D
+            alloc d := 0
+            loop d < D {
+                x[x_off + d] := (0.0 + wte_d[tok_off + d]) + wpe_d[x_off + d]
+                d += 1
+            }
+            t += 1
+            x_off += D
+        }
+
+        # 2. Pre-LN Transformer blocks
+        alloc attn_layers := []
+        alloc block_caches := []
+        alloc l := 0
+        loop l < n_layers {
+            alloc blk := self.blocks[l]
+            alloc ln1 := ten.layernorm_fwd(x, T, D, blk.ln1_g.data, blk.ln1_b.data, 1.0e-5)
+            alloc qkv := ten.linear_fwd(ln1.out, T, D, blk.w_qkv.data, blk.b_qkv.data, D3)
+            alloc [q, k, v] := _split_qkv(qkv, T, D)
+            alloc attn := ten.causal_attn_fwd(q, k, v, T, D, n_heads)
+            alloc proj := ten.linear_fwd(attn.out, T, D, blk.w_proj.data, blk.b_proj.data, D)
+            alloc x_mid := _add_vecs(x, proj, td)
+
+            alloc ln2 := ten.layernorm_fwd(x_mid, T, D, blk.ln2_g.data, blk.ln2_b.data, 1.0e-5)
+            alloc fc1 := ten.linear_fwd(ln2.out, T, D, blk.w_fc1.data, blk.b_fc1.data, ffn)
+            alloc act := ten.gelu_fwd(fc1, T * ffn)
+            alloc fc2 := ten.linear_fwd(act, T, ffn, blk.w_fc2.data, blk.b_fc2.data, D)
+            alloc x_next := _add_vecs(x_mid, fc2, td)
+
+            append(attn_layers, attn.probs)
+            if keep_cache {
+                append(block_caches, {
+                    ln1_out: ln1.out,
+                    ln1_xhat: ln1.xhat,
+                    ln1_rstd: ln1.rstd,
+                    q: q,
+                    k: k,
+                    v: v,
+                    attn_probs: attn.probs,
+                    attn_out: attn.out,
+                    ln2_out: ln2.out,
+                    ln2_xhat: ln2.xhat,
+                    ln2_rstd: ln2.rstd,
+                    fc1: fc1,
+                    act: act,
+                })
+            }
+            x := x_next
+            l += 1
+        }
+
+        # 3. Final LayerNorm & unembedding projection
+        alloc ln_f := ten.layernorm_fwd(x, T, D, self.ln_f_g.data, self.ln_f_b.data, 1.0e-5)
+        alloc logits := ten.linear_fwd(ln_f.out, T, D, self.lm_head.data, none, V)
+
+        alloc cache := none
+        if keep_cache {
+            cache := {
+                T: T,
+                blocks: block_caches,
+                ln_f_out: ln_f.out,
+                ln_f_xhat: ln_f.xhat,
+                ln_f_rstd: ln_f.rstd,
+            }
+        }
+        return {logits: logits, T: T, attn_layers: attn_layers, cache: cache}
+    }
+
+    # Exact reverse-mode backpropagation through the full model.
+    # Accumulates (+=) gradients into every Parameter's `.grad` buffer.
+    proc backward(ids, dlogits, cache) {
+        if cache == none {
+            panic("GPTModel.backward: forward cache is required (call forward(ids, true))")
+        }
+        alloc c := self.cfg
+        alloc T := cache.T
+        alloc V := c.vocab_size
+        alloc D := c.d_model
+        alloc D3 := D * 3
+        alloc n_heads := c.n_heads
+        alloc n_layers := c.n_layers
+        alloc ffn := c.ffn_dim
+        alloc td := T * D
+        alloc t_ffn := T * ffn
+
+        # 1. Backward through lm_head
+        alloc dln_f_out := ten.zeros(td)
+        ten.linear_bwd(cache.ln_f_out, T, D, self.lm_head.data, dlogits, V, dln_f_out, self.lm_head.grad, none)
+
+        # 2. Backward through ln_f
+        alloc dx := ten.zeros(td)
+        ten.layernorm_bwd(dln_f_out, cache.ln_f_xhat, cache.ln_f_rstd, self.ln_f_g.data, T, D, dx, self.ln_f_g.grad, self.ln_f_b.grad)
+
+        # 3. Backward through Pre-LN blocks in reverse order
+        alloc b_caches := cache.blocks
+        alloc l := n_layers - 1
+        loop l >= 0 {
+            alloc blk := self.blocks[l]
+            alloc bc := b_caches[l]
+
+            # Residual branch 2: x_out = x_mid + fc2(gelu(fc1(ln2(x_mid))))
+            alloc dx_mid := ten.copy_vec(dx)
+            alloc dact := ten.zeros(t_ffn)
+            ten.linear_bwd(bc.act, T, ffn, blk.w_fc2.data, dx, D, dact, blk.w_fc2.grad, blk.b_fc2.grad)
+
+            alloc dfc1 := ten.zeros(t_ffn)
+            ten.gelu_bwd(bc.fc1, dact, t_ffn, dfc1)
+
+            alloc dln2_out := ten.zeros(td)
+            ten.linear_bwd(bc.ln2_out, T, D, blk.w_fc1.data, dfc1, ffn, dln2_out, blk.w_fc1.grad, blk.b_fc1.grad)
+
+            ten.layernorm_bwd(dln2_out, bc.ln2_xhat, bc.ln2_rstd, blk.ln2_g.data, T, D, dx_mid, blk.ln2_g.grad, blk.ln2_b.grad)
+
+            # Residual branch 1: x_mid = x_in + proj(causal_attn(qkv(ln1(x_in))))
+            alloc dx_in := ten.copy_vec(dx_mid)
+            alloc dattn_out := ten.zeros(td)
+            ten.linear_bwd(bc.attn_out, T, D, blk.w_proj.data, dx_mid, D, dattn_out, blk.w_proj.grad, blk.b_proj.grad)
+
+            alloc dq := ten.zeros(td)
+            alloc dk := ten.zeros(td)
+            alloc dv := ten.zeros(td)
+            ten.causal_attn_bwd(bc.q, bc.k, bc.v, bc.attn_probs, dattn_out, T, D, n_heads, dq, dk, dv)
+
+            alloc dqkv := _merge_qkv(dq, dk, dv, T, D)
+            alloc dln1_out := ten.zeros(td)
+            ten.linear_bwd(bc.ln1_out, T, D, blk.w_qkv.data, dqkv, D3, dln1_out, blk.w_qkv.grad, blk.b_qkv.grad)
+
+            ten.layernorm_bwd(dln1_out, bc.ln1_xhat, bc.ln1_rstd, blk.ln1_g.data, T, D, dx_in, blk.ln1_g.grad, blk.ln1_b.grad)
+
+            dx := dx_in
+            l -= 1
+        }
+
+        # 4. Backward into token & positional embedding tables (scatter-add)
+        alloc wte_g := self.wte.grad
+        alloc wpe_g := self.wpe.grad
+        alloc t := 0
+        alloc x_off := 0
+        loop t < T {
+            alloc tok_off := ids[t] * D
+            alloc d := 0
+            loop d < D {
+                alloc g := 0.0 + dx[x_off + d]
+                wte_g[tok_off + d] += g
+                wpe_g[x_off + d] += g
+                d += 1
+            }
+            t += 1
+            x_off += D
+        }
+    }
+
+    # Zero gradients, run forward + cross-entropy + backward, return scalar loss.
+    proc loss_and_grad(x_ids, y_ids) {
+        self.zero_grad()
+        alloc fwd := self.forward(x_ids, true)
+        alloc ce := ten.cross_entropy_fwd_bwd(fwd.logits, y_ids, fwd.T, self.cfg.vocab_size)
+        self.backward(x_ids, ce.dlogits, fwd.cache)
+        return ce.loss
+    }
+
+    # Single-sequence training step: forward, backward, clip, AdamW update.
+    proc train_step(x_ids, y_ids, lr, max_grad_norm, weight_decay) {
+        alloc loss := self.loss_and_grad(x_ids, y_ids)
+        alloc gnorm := ten.clip_grad_norm(self.params, max_grad_norm)
+        self.step += 1
+        ten.adamw_step(self.params, lr, 0.9, 0.99, 1.0e-8, weight_decay, self.step)
+        alloc ppl := math.exp(math.min(loss, 20.0))
+        return {loss: loss, ppl: ppl, grad_norm: gnorm, step: self.step}
+    }
+
+    # Gradient-accumulated mini-batch training step over `B` sequences.
+    proc train_batch_step(seqs_x, seqs_y, lr, max_grad_norm, weight_decay) {
+        alloc B := length(seqs_x)
+        if B <= 0 or length(seqs_y) != B {
+            panic("GPTModel.train_batch_step: seqs_x and seqs_y must be non-empty and equal length")
+        }
+        alloc V := self.cfg.vocab_size
+        self.zero_grad()
+        alloc loss_sum := 0.0
+        alloc b := 0
+        loop b < B {
+            alloc x_ids := seqs_x[b]
+            alloc y_ids := seqs_y[b]
+            alloc fwd := self.forward(x_ids, true)
+            alloc ce := ten.cross_entropy_fwd_bwd(fwd.logits, y_ids, fwd.T, V)
+            loss_sum += ce.loss
+            self.backward(x_ids, ce.dlogits, fwd.cache)
+            b += 1
+        }
+        alloc inv_b := 1.0 / (B * 1.0)
+        alloc loss := loss_sum * inv_b
+        if B > 1 {
+            alloc n_params := length(self.params)
+            alloc pi := 0
+            loop pi < n_params {
+                alloc p := self.params[pi]
+                alloc g := p.grad
+                alloc sz := p.size
+                alloc i := 0
+                loop i < sz {
+                    g[i] := g[i] * inv_b
+                    i += 1
+                }
+                pi += 1
+            }
+        }
+        alloc gnorm := ten.clip_grad_norm(self.params, max_grad_norm)
+        self.step += 1
+        ten.adamw_step(self.params, lr, 0.9, 0.99, 1.0e-8, weight_decay, self.step)
+        alloc ppl := math.exp(math.min(loss, 20.0))
+        return {loss: loss, ppl: ppl, grad_norm: gnorm, step: self.step}
+    }
+
+    # Method alias for sampling a next token with top-8 telemetry.
+    proc sample_next_token(logits, offset, V, temp, top_k, top_p, rng) {
+        return _sample_next_token_impl(logits, offset, V, temp, top_k, top_p, rng)
+    }
+
+    # Autoregressively generate up to `max_new` tokens from `prompt`, capturing
+    # the final forward pass's top-8 token probabilities and the last <= 14
+    # tokens' per-layer, per-head causal attention matrices (flat W*W arrays in [0, 1]).
+    proc generate(tok, prompt, max_new, temp, top_k, top_p, seed) {
+        alloc prompt_ids := tok.encode(prompt)
+        if length(prompt_ids) == 0 {
+            prompt_ids := [0]
+        }
+        alloc all_ids := prompt_ids[0:length(prompt_ids)]
+        alloc gen_ids := []
+        alloc rng := ten.Rng(seed)
+        alloc ctx_len := self.cfg.ctx_len
+        alloc V := self.cfg.vocab_size
+        alloc n_layers := self.cfg.n_layers
+        alloc n_heads := self.cfg.n_heads
+
+        alloc last_fwd := none
+        alloc last_win := none
+        alloc last_top8 := []
+
+        if max_new <= 0 {
+            alloc n_all := length(all_ids)
+            alloc ws := n_all > ctx_len ? n_all - ctx_len : 0
+            alloc win := all_ids[ws:n_all]
+            alloc fwd := self.forward(win, false)
+            alloc samp := _sample_next_token_impl(fwd.logits, (fwd.T - 1) * V, V, temp, top_k, top_p, rng)
+            last_fwd := fwd
+            last_win := win
+            last_top8 := samp.top8
+        } else {
+            alloc gi := 0
+            loop gi < max_new {
+                alloc n_all := length(all_ids)
+                alloc ws := n_all > ctx_len ? n_all - ctx_len : 0
+                alloc win := all_ids[ws:n_all]
+                alloc fwd := self.forward(win, false)
+                alloc samp := _sample_next_token_impl(fwd.logits, (fwd.T - 1) * V, V, temp, top_k, top_p, rng)
+                append(gen_ids, samp.id)
+                append(all_ids, samp.id)
+                last_fwd := fwd
+                last_win := win
+                last_top8 := samp.top8
+                gi += 1
+            }
+        }
+
+        # Top-8 labeled next-token probabilities for Studio bar chart
+        alloc top_tokens := []
+        for pair in last_top8 {
+            append(top_tokens, [tok.token_label(pair[0]), pair[1]])
+        }
+
+        # Slice last <= 14 tokens' attention weights per layer & head
+        alloc T := last_fwd.T
+        alloc W := T > _ATTN_VIS_MAX ? _ATTN_VIS_MAX : T
+        alloc start := T - W
+
+        alloc attn_tokens := []
+        alloc wi := 0
+        loop wi < W {
+            append(attn_tokens, tok.token_label(last_win[start + wi]))
+            wi += 1
+        }
+
+        alloc attn_layers := []
+        alloc tt := T * T
+        alloc l := 0
+        loop l < n_layers {
+            alloc raw_probs := last_fwd.attn_layers[l]
+            alloc layer_heads := []
+            alloc h := 0
+            alloc h_base := 0
+            loop h < n_heads {
+                alloc mat := ten.zeros(W * W)
+                alloc r := 0
+                loop r < W {
+                    alloc src_row := h_base + (start + r) * T + start
+                    alloc dst_row := r * W
+                    alloc row_sum := 0.0
+                    alloc c := 0
+                    loop c <= r {
+                        row_sum += raw_probs[src_row + c]
+                        c += 1
+                    }
+                    if row_sum > 1.0e-12 {
+                        alloc inv_s := 1.0 / row_sum
+                        c := 0
+                        loop c <= r {
+                            alloc wv := raw_probs[src_row + c] * inv_s
+                            if wv < 0.0 {
+                                wv := 0.0
+                            } elif wv > 1.0 {
+                                wv := 1.0
+                            }
+                            mat[dst_row + c] := wv
+                            c += 1
+                        }
+                    } else {
+                        mat[dst_row + r] := 1.0
+                    }
+                    r += 1
+                }
+                append(layer_heads, mat)
+                h += 1
+                h_base += tt
+            }
+            append(attn_layers, layer_heads)
+            l += 1
+        }
+
+        alloc gen_str := tok.decode(gen_ids)
+        return {
+            prompt: prompt,
+            generated: gen_str,
+            full_text: prompt + gen_str,
+            ids: all_ids,
+            attn_tokens: attn_tokens,
+            attn_layers: attn_layers,
+            top_tokens: top_tokens,
+        }
+    }
+
+    # Save portable binary `.omggpt` checkpoint containing magic, config header,
+    # serialized BPE tokenizer, and all trainable weights as IEEE-754 f32 LE.
+    proc save_checkpoint(path, tok) {
+        alloc c := self.cfg
+        if tok.vocab_size != c.vocab_size {
+            panic(f"GPTModel.save_checkpoint: tokenizer vocab_size ({tok.vocab_size}) != model vocab_size ({c.vocab_size})")
+        }
+        alloc tok_bytes := tok.to_bytes()
+        alloc tok_len := length(tok_bytes)
+        alloc total_len := _CKPT_HEADER_SIZE + tok_len + self.param_count * 4
+        alloc buf := bytes_repeat(0, total_len)
+
+        # Magic "OMGGPT01"
+        alloc magic_b := string_bytes(_CKPT_MAGIC)
+        bytes_copy(magic_b, 0, buf, 0, 8)
+
+        # 7 x u32 header fields
+        bytes.write_u32_le(buf, 8, c.vocab_size)
+        bytes.write_u32_le(buf, 12, c.ctx_len)
+        bytes.write_u32_le(buf, 16, c.d_model)
+        bytes.write_u32_le(buf, 20, c.n_heads)
+        bytes.write_u32_le(buf, 24, c.n_layers)
+        bytes.write_u32_le(buf, 28, c.ffn_dim)
+        bytes.write_u32_le(buf, 32, self.step)
+
+        # Embedded BPE tokenizer payload
+        alloc pos := _CKPT_HEADER_SIZE
+        if tok_len > 0 {
+            bytes_copy(tok_bytes, 0, buf, pos, tok_len)
+            pos += tok_len
+        }
+
+        # All trainable weights in deterministic `self.params` order as f32 LE
+        alloc n_params := length(self.params)
+        alloc pi := 0
+        loop pi < n_params {
+            alloc p := self.params[pi]
+            alloc data := p.data
+            alloc sz := p.size
+            alloc i := 0
+            loop i < sz {
+                alloc bits := _f32_to_u32(data[i])
+                buf[pos] := bits & 0xFF
+                buf[pos + 1] := (bits >> 8) & 0xFF
+                buf[pos + 2] := (bits >> 16) & 0xFF
+                buf[pos + 3] := (bits >> 24) & 0xFF
+                pos += 4
+                i += 1
+            }
+            pi += 1
+        }
+
+        alloc fh := file_open(path, "wb")
+        try {
+            file_write(fh, buf)
+        } finally {
+            file_close(fh)
+        }
+        return total_len
+    }
+
+    # Load and validate a portable `.omggpt` binary checkpoint.
+    # Returns `[model, tok]`.
+    static proc load_checkpoint(path) {
+        alloc fh := file_open(path, "rb")
+        alloc buf := none
+        try {
+            buf := file_read(fh)
+        } finally {
+            file_close(fh)
+        }
+        alloc buf_len := length(buf)
+        if buf_len < _CKPT_HEADER_SIZE {
+            panic(f"GPTModel.load_checkpoint: file too short ({buf_len} bytes)")
+        }
+        alloc magic := bytes_to_string(buf[0:8])
+        if magic != _CKPT_MAGIC {
+            panic(f"GPTModel.load_checkpoint: invalid magic '{magic}' (expected '{_CKPT_MAGIC}')")
+        }
+
+        alloc vocab_size := bytes.read_u32_le(buf, 8)
+        alloc ctx_len := bytes.read_u32_le(buf, 12)
+        alloc d_model := bytes.read_u32_le(buf, 16)
+        alloc n_heads := bytes.read_u32_le(buf, 20)
+        alloc n_layers := bytes.read_u32_le(buf, 24)
+        alloc ffn_dim := bytes.read_u32_le(buf, 28)
+        alloc step := bytes.read_u32_le(buf, 32)
+
+        alloc [tok, pos] := tok_mod.Tokenizer.from_bytes(buf, _CKPT_HEADER_SIZE)
+        if tok.vocab_size != vocab_size {
+            panic(f"GPTModel.load_checkpoint: tokenizer vocab_size ({tok.vocab_size}) != header vocab_size ({vocab_size})")
+        }
+
+        alloc cfg := GPTConfig(vocab_size, ctx_len, d_model, n_heads, n_layers, ffn_dim, 1337)
+        alloc model := GPTModel(cfg)
+        model.step := step
+
+        alloc expected_end := pos + model.param_count * 4
+        if expected_end != buf_len {
+            panic(f"GPTModel.load_checkpoint: weight byte length mismatch (expected total {expected_end}, got {buf_len})")
+        }
+
+        alloc n_params := length(model.params)
+        alloc pi := 0
+        loop pi < n_params {
+            alloc p := model.params[pi]
+            alloc data := p.data
+            alloc sz := p.size
+            alloc i := 0
+            loop i < sz {
+                alloc bits := (buf[pos] & 0xFF) | ((buf[pos + 1] & 0xFF) << 8) | ((buf[pos + 2] & 0xFF) << 16) | ((buf[pos + 3] & 0xFF) << 24)
+                data[i] := _u32_to_f32(bits)
+                pos += 4
+                i += 1
+            }
+            pi += 1
+        }
+
+        return [model, tok]
+    }
+}
