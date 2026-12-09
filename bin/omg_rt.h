@@ -170,6 +170,7 @@ typedef struct OmgClosure {
      * so a traceback shows `in tick` rather than `in __mod_2__tick`.
      * Points at a static string in the emitted C — never freed. */
     const char *name;
+    int nparams;
     Value *captured;     /* heap-allocated; freed when rc drops to 0 */
     int cap_count;
 } OmgClosure;
@@ -308,11 +309,12 @@ static inline Value omg_unset(void) {
  * source name used by traceback rendering. Refcounted: the caller
  * receives a closure with rc=1; transferring that reference into a
  * slot doesn't bump it, but copying it (LOAD, etc.) does. */
-static inline Value omg_closure(OmgFn fn, const char *name, Value *captured, int cap_count) {
+static inline Value omg_closure(OmgFn fn, const char *name, int nparams, Value *captured, int cap_count) {
     OmgClosure *c = (OmgClosure *)malloc(sizeof(OmgClosure));
     c->rc = 1;
     c->fn = fn;
     c->name = name;
+    c->nparams = nparams;
     c->captured = captured;
     c->cap_count = cap_count;
     Value v;
@@ -1756,7 +1758,7 @@ static void omg_cell_store(Value cell, const char *name, Value v) {
  * entry; the VMs do the same thing in the frame they build for a
  * closure call. The new closure shares the captured cells but owns its
  * own array, so there is no reference cycle. */
-static Value omg_closure_self(OmgFn fn, const char *name, Value *captured, int cap_count) {
+static Value omg_closure_self(OmgFn fn, const char *name, int nparams, Value *captured, int cap_count) {
     Value *cap = NULL;
     if (cap_count > 0) {
         cap = (Value *)malloc((size_t)cap_count * sizeof(Value));
@@ -1766,7 +1768,7 @@ static Value omg_closure_self(OmgFn fn, const char *name, Value *captured, int c
             omg_inc(cap[i]);
         }
     }
-    return omg_closure(fn, name, cap, cap_count);
+    return omg_closure(fn, name, nparams, cap, cap_count);
 }
 
 static int64_t omg_normalise_index(int64_t idx, int len, const char *opname) {
@@ -5599,6 +5601,30 @@ typedef float   (*OmgFfiSysVF32Fn)(int64_t, int64_t, int64_t, int64_t, int64_t, 
                                    double, double, double, double, double, double);
 #endif
 
+static int omg_ffi_call_depth = 0;
+static int omg_ffi_cb_has_err = 0;
+static Value omg_ffi_cb_err = OMG_UNSET_INIT;
+static OmgFn (*omg_ffi_lookup_fn)(const char *, size_t) = NULL;
+static int (*omg_ffi_lookup_fn_arity)(const char *, size_t) = NULL;
+
+OMG_NORETURN static void omg_ffi_rethrow_full(Value full) {
+    if (full.tag == OMG_STR && full.v.s) {
+        const char *p = full.v.s->data;
+        size_t n = full.v.s->len;
+        for (size_t i = 0; i + 1 < n; i++) {
+            if (p[i] == ':' && p[i + 1] == ' ') {
+                char kind[64];
+                size_t kl = i < sizeof(kind) - 1 ? i : sizeof(kind) - 1;
+                memcpy(kind, p, kl);
+                kind[kl] = '\0';
+                omg_panic_n(kind, p + i + 2, n - i - 2);
+            }
+        }
+        omg_panic_n("RuntimeError", p, n);
+    }
+    omg_panic("RuntimeError", "callback error");
+}
+
 static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
     if (fn_ptr.tag != OMG_INT || sig.tag != OMG_STR || args.tag != OMG_LIST) {
         omg_panic("TypeError", "ffi_call() expects (fn_ptr: int, sig: str, args: list)");
@@ -5740,6 +5766,12 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
     double f64_ret = 0.0;
     float f32_ret = 0.0f;
 
+    int prev_cb_has_err = omg_ffi_cb_has_err;
+    Value prev_cb_err = omg_ffi_cb_err;
+    omg_ffi_cb_has_err = 0;
+    omg_ffi_cb_err = omg_unset();
+    omg_ffi_call_depth++;
+
 #if defined(_WIN32) && defined(__x86_64__)
     (void)gp_args; (void)fp_args; (void)gp_n; (void)fp_n;
     if (ret_ty == OMG_FFI_F64) {
@@ -5767,12 +5799,25 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
 #else
     (void)f; (void)win_fmask; (void)gp_args; (void)fp_args; (void)gp_n;
     if (fp_n > 0 || ret_ty == OMG_FFI_F32 || ret_ty == OMG_FFI_F64) {
+        omg_ffi_call_depth--;
+        omg_ffi_cb_has_err = prev_cb_has_err;
+        omg_ffi_cb_err = prev_cb_err;
         omg_ffi_free_tmps(tmp_strs);
         omg_panic("ValueError", "ffi_call: floating-point FFI is not supported on this architecture");
     }
     raw_ret = ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))fn_addr)(
         a[0], a[1], a[2], a[3], a[4], a[5]);
 #endif
+
+    omg_ffi_call_depth--;
+    int cb_err_flag = omg_ffi_cb_has_err;
+    Value cb_err_val = omg_ffi_cb_err;
+    omg_ffi_cb_has_err = prev_cb_has_err;
+    omg_ffi_cb_err = prev_cb_err;
+    if (cb_err_flag) {
+        omg_ffi_free_tmps(tmp_strs);
+        omg_ffi_rethrow_full(cb_err_val);
+    }
 
     if (ret_ty == OMG_FFI_STR) {
         Value out = (raw_ret == 0) ? omg_none() : omg_str((const char *)(uintptr_t)raw_ret);
@@ -5790,6 +5835,748 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
     if (ret_ty == OMG_FFI_I32)  return omg_int((int64_t)(int32_t)(raw_ret & 0xFFFFFFFFULL));
     if (ret_ty == OMG_FFI_U32)  return omg_int((int64_t)(uint32_t)(raw_ret & 0xFFFFFFFFULL));
     return omg_int(raw_ret);
+}
+
+/* === Native C FFI callbacks (pure ISO C static trampoline pools) ========== */
+
+#define OMG_FFI_CB_MAX 64
+#define OMG_FFI_FP_POOL_MAX 8
+
+enum {
+    OMG_CB_POOL_GP = 0,
+    OMG_CB_POOL_F64_0,
+    OMG_CB_POOL_F32_0,
+    OMG_CB_POOL_F64_GP,
+    OMG_CB_POOL_F32_GP,
+    OMG_CB_POOL_F64_F64,
+    OMG_CB_POOL_F64_F64_F64,
+    OMG_CB_POOL_F64_F64_F64_F64,
+    OMG_CB_POOL_F32_F32,
+    OMG_CB_POOL_F32_F32_F32,
+    OMG_CB_POOL_F32_F32_F32_F32,
+    OMG_CB_POOL_GP_F64,
+    OMG_CB_POOL_GP_F64_F64,
+    OMG_CB_POOL_GP_F32,
+    OMG_CB_POOL_GP_F32_F32,
+    OMG_CB_POOL_F64_GP_F64,
+    OMG_CB_POOL_F64_F64_GP,
+    OMG_CB_POOL_VOID_F64,
+    OMG_CB_POOL_VOID_F64_F64,
+    OMG_CB_POOL_F64_GP_F64_F32,
+    OMG_CB_POOL_COUNT
+};
+
+typedef struct {
+    Value fn;
+    uint8_t used;
+    uint8_t ret_kind;
+    uint8_t argc;
+    uint8_t arg_kinds[6];
+    uint8_t pool_kind;
+    uint8_t pool_idx;
+    uintptr_t tramp_addr;
+    char *ret_str_buf;
+} OmgFfiCbSlot;
+
+typedef struct {
+    int64_t gp[6];
+    double f64[6];
+    float f32[6];
+} OmgFfiCbCallArgs;
+
+static OmgFfiCbSlot omg_ffi_cb_table[OMG_FFI_CB_MAX];
+/* Maps (pool_kind, pool_idx) -> (slot_idx + 1), 0 means unused. */
+static uint8_t omg_ffi_fp_pool_slot[OMG_CB_POOL_COUNT][OMG_FFI_FP_POOL_MAX];
+
+static OMG_NOINLINE void omg_ffi_cb_exec_inner(
+    int slot_idx, Value fn_keep, uint8_t ret_kind, uint8_t argc,
+    const uint8_t arg_kinds[6], const OmgFfiCbCallArgs *in_args,
+    int64_t *out_gp, double *out_f64, float *out_f32
+) {
+    Value callee = fn_keep;
+    omg_inc(callee);
+    if (callee.tag == OMG_DICT) {
+        callee = omg_unwrap_callable(callee);
+    }
+    OmgFn omg_fn = NULL;
+    Value *omg_cap = NULL;
+    int omg_capn = 0;
+    const char *omg_call_name = "<callback>";
+    if (callee.tag == OMG_CLOSURE) {
+        omg_fn = callee.v.c->fn;
+        omg_cap = callee.v.c->captured;
+        omg_capn = callee.v.c->cap_count;
+        if (callee.v.c->name) omg_call_name = callee.v.c->name;
+    } else if (callee.tag == OMG_STR) {
+        if (omg_ffi_lookup_fn) {
+            omg_fn = omg_ffi_lookup_fn(omg_str_data(callee), omg_str_len(callee));
+        }
+        if (!omg_fn) {
+            omg_dec(callee);
+            omg_panic("TypeError", "ffi_callback: function is not defined");
+        }
+        omg_call_name = omg_strip_mod_prefix_cstr(omg_str_data(callee));
+    } else {
+        omg_dec(callee);
+        omg_panic("TypeError", "cannot call non-function value");
+    }
+
+    Value ca[6];
+    for (int i = 0; i < 6; i++) ca[i] = omg_none();
+    for (int i = 0; i < (int)argc; i++) {
+        uint8_t aty = arg_kinds[i];
+        if (aty == OMG_FFI_F64) {
+            ca[i] = omg_float(in_args->f64[i]);
+        } else if (aty == OMG_FFI_F32) {
+            ca[i] = omg_float((double)in_args->f32[i]);
+        } else if (aty == OMG_FFI_STR) {
+            int64_t raw = in_args->gp[i];
+            ca[i] = (raw == 0) ? omg_none() : omg_str((const char *)(uintptr_t)raw);
+        } else {
+            int64_t raw = in_args->gp[i];
+            if (aty == OMG_FFI_I8)       raw = (int64_t)(int8_t)(raw & 0xFF);
+            else if (aty == OMG_FFI_U8)  raw = (int64_t)(uint8_t)(raw & 0xFF);
+            else if (aty == OMG_FFI_I16) raw = (int64_t)(int16_t)(raw & 0xFFFF);
+            else if (aty == OMG_FFI_U16) raw = (int64_t)(uint16_t)(raw & 0xFFFF);
+            else if (aty == OMG_FFI_I32) raw = (int64_t)(int32_t)(raw & 0xFFFFFFFFULL);
+            else if (aty == OMG_FFI_U32) raw = (int64_t)(uint32_t)(raw & 0xFFFFFFFFULL);
+            ca[i] = omg_int(raw);
+        }
+    }
+
+    Value n = omg_none();
+    omg_frame_push(omg_call_name, omg_current_file_idx, omg_current_line);
+    Value res = omg_fn(omg_cap, omg_capn, (int)argc,
+                       ca[0], ca[1], ca[2], ca[3], ca[4], ca[5],
+                       n, n, n, n, n, n, n, n, n, n,
+                       n, n, n, n, n, n, n, n, n, n,
+                       n, n, n, n, n, n);
+    omg_frame_pop();
+    omg_dec(callee);
+
+    if (ret_kind == OMG_FFI_VOID) {
+        omg_dec(res);
+        return;
+    }
+    if (ret_kind == OMG_FFI_F64) {
+        double dv = 0.0;
+        if (res.tag == OMG_FLOAT) dv = res.v.f;
+        else if (res.tag == OMG_INT) dv = (double)res.v.i;
+        else { omg_dec(res); omg_panic("TypeError", "ffi_callback: expected float or int for f64 return"); }
+        omg_dec(res);
+        *out_f64 = dv;
+        return;
+    }
+    if (ret_kind == OMG_FFI_F32) {
+        float fv = 0.0f;
+        if (res.tag == OMG_FLOAT) fv = (float)res.v.f;
+        else if (res.tag == OMG_INT) fv = (float)res.v.i;
+        else { omg_dec(res); omg_panic("TypeError", "ffi_callback: expected float or int for f32 return"); }
+        omg_dec(res);
+        *out_f32 = fv;
+        return;
+    }
+    if (ret_kind == OMG_FFI_STR) {
+        if (res.tag == OMG_NONE) {
+            *out_gp = 0;
+            return;
+        }
+        if (res.tag != OMG_STR) {
+            omg_dec(res);
+            omg_panic("TypeError", "ffi_callback: expected str or none for str return");
+        }
+        if (omg_ffi_has_nul(res.v.s)) {
+            omg_dec(res);
+            omg_panic("ValueError", "ffi_callback: str return cannot contain NUL bytes");
+        }
+        OmgFfiCbSlot *slot = &omg_ffi_cb_table[slot_idx];
+        if (slot->used) {
+            if (slot->ret_str_buf) {
+                free(slot->ret_str_buf);
+                slot->ret_str_buf = NULL;
+            }
+            size_t sl = res.v.s->len;
+            char *cp = (char *)malloc(sl + 1);
+            if (!cp) {
+                omg_dec(res);
+                omg_panic("ValueError", "ffi_callback: out of memory");
+            }
+            if (sl > 0) memcpy(cp, res.v.s->data, sl);
+            cp[sl] = '\0';
+            slot->ret_str_buf = cp;
+            *out_gp = (int64_t)(uintptr_t)cp;
+        }
+        omg_dec(res);
+        return;
+    }
+    if (ret_kind == OMG_FFI_PTR) {
+        int64_t pv = 0;
+        if (res.tag == OMG_NONE) pv = 0;
+        else if (res.tag == OMG_INT) pv = res.v.i;
+        else if (res.tag == OMG_BOOL) pv = res.v.b ? 1 : 0;
+        else { omg_dec(res); omg_panic("TypeError", "ffi_callback: expected int, bool, or none for ptr return"); }
+        omg_dec(res);
+        *out_gp = pv;
+        return;
+    }
+    int64_t iv = 0;
+    if (res.tag == OMG_INT) iv = res.v.i;
+    else if (res.tag == OMG_BOOL) iv = res.v.b ? 1 : 0;
+    else { omg_dec(res); omg_panic("TypeError", "ffi_callback: expected int or bool for integer return"); }
+    omg_dec(res);
+    if (ret_kind == OMG_FFI_I8)       iv = (int64_t)(int8_t)(iv & 0xFF);
+    else if (ret_kind == OMG_FFI_U8)  iv = (int64_t)(uint8_t)(iv & 0xFF);
+    else if (ret_kind == OMG_FFI_I16) iv = (int64_t)(int16_t)(iv & 0xFFFF);
+    else if (ret_kind == OMG_FFI_U16) iv = (int64_t)(uint16_t)(iv & 0xFFFF);
+    else if (ret_kind == OMG_FFI_I32) iv = (int64_t)(int32_t)(iv & 0xFFFFFFFFULL);
+    else if (ret_kind == OMG_FFI_U32) iv = (int64_t)(uint32_t)(iv & 0xFFFFFFFFULL);
+    *out_gp = iv;
+}
+
+static void omg_ffi_cb_invoke(
+    int slot_idx, const OmgFfiCbCallArgs *in_args,
+    int64_t *out_gp, double *out_f64, float *out_f32
+) {
+    *out_gp = 0;
+    *out_f64 = 0.0;
+    *out_f32 = 0.0f;
+    if (slot_idx < 0 || slot_idx >= OMG_FFI_CB_MAX) return;
+    if (!omg_ffi_cb_table[slot_idx].used) return;
+    if (omg_ffi_cb_has_err) return;
+
+    OmgFfiCbSlot *slot = &omg_ffi_cb_table[slot_idx];
+    Value fn_keep = slot->fn;
+    uint8_t ret_kind = slot->ret_kind;
+    uint8_t argc = slot->argc;
+    uint8_t arg_kinds[6];
+    memcpy(arg_kinds, slot->arg_kinds, 6);
+    omg_inc(fn_keep);
+
+    OmgBlock cb_block;
+    cb_block.saved_sp = 0;
+    cb_block.saved_frame_top = omg_frame_top;
+    omg_block_push(&cb_block);
+    if (setjmp(cb_block.jb) != 0) {
+        omg_dec(fn_keep);
+        if (omg_ffi_call_depth > 0) {
+            if (!omg_ffi_cb_has_err) {
+                omg_ffi_cb_err = omg_pending_error;
+                omg_ffi_cb_has_err = 1;
+            }
+        } else if (omg_pending_error.tag == OMG_STR && omg_pending_error.v.s) {
+            fwrite(omg_pending_error.v.s->data, 1, omg_pending_error.v.s->len, stderr);
+            fputc('\n', stderr);
+        }
+        return;
+    }
+    omg_ffi_cb_exec_inner(slot_idx, fn_keep, ret_kind, argc, arg_kinds,
+                          in_args, out_gp, out_f64, out_f32);
+    (void)omg_block_take();
+    omg_dec(fn_keep);
+}
+
+/* 64 universal GP/ptr/str/void C trampolines. */
+#define OMG_DEF_CB_GP(N) \
+    static int64_t omg_ffi_cb_gp_##N(int64_t a0, int64_t a1, int64_t a2, \
+                                     int64_t a3, int64_t a4, int64_t a5) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); \
+        ca.gp[0] = a0; ca.gp[1] = a1; ca.gp[2] = a2; \
+        ca.gp[3] = a3; ca.gp[4] = a4; ca.gp[5] = a5; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        omg_ffi_cb_invoke((N), &ca, &rg, &rd, &rf); \
+        return rg; \
+    }
+
+#define OMG_DEF_CB_GP_8(B) \
+    OMG_DEF_CB_GP(B##0) OMG_DEF_CB_GP(B##1) OMG_DEF_CB_GP(B##2) OMG_DEF_CB_GP(B##3) \
+    OMG_DEF_CB_GP(B##4) OMG_DEF_CB_GP(B##5) OMG_DEF_CB_GP(B##6) OMG_DEF_CB_GP(B##7)
+
+OMG_DEF_CB_GP(0)  OMG_DEF_CB_GP(1)  OMG_DEF_CB_GP(2)  OMG_DEF_CB_GP(3)
+OMG_DEF_CB_GP(4)  OMG_DEF_CB_GP(5)  OMG_DEF_CB_GP(6)  OMG_DEF_CB_GP(7)
+OMG_DEF_CB_GP(8)  OMG_DEF_CB_GP(9)  OMG_DEF_CB_GP(10) OMG_DEF_CB_GP(11)
+OMG_DEF_CB_GP(12) OMG_DEF_CB_GP(13) OMG_DEF_CB_GP(14) OMG_DEF_CB_GP(15)
+OMG_DEF_CB_GP(16) OMG_DEF_CB_GP(17) OMG_DEF_CB_GP(18) OMG_DEF_CB_GP(19)
+OMG_DEF_CB_GP(20) OMG_DEF_CB_GP(21) OMG_DEF_CB_GP(22) OMG_DEF_CB_GP(23)
+OMG_DEF_CB_GP(24) OMG_DEF_CB_GP(25) OMG_DEF_CB_GP(26) OMG_DEF_CB_GP(27)
+OMG_DEF_CB_GP(28) OMG_DEF_CB_GP(29) OMG_DEF_CB_GP(30) OMG_DEF_CB_GP(31)
+OMG_DEF_CB_GP(32) OMG_DEF_CB_GP(33) OMG_DEF_CB_GP(34) OMG_DEF_CB_GP(35)
+OMG_DEF_CB_GP(36) OMG_DEF_CB_GP(37) OMG_DEF_CB_GP(38) OMG_DEF_CB_GP(39)
+OMG_DEF_CB_GP(40) OMG_DEF_CB_GP(41) OMG_DEF_CB_GP(42) OMG_DEF_CB_GP(43)
+OMG_DEF_CB_GP(44) OMG_DEF_CB_GP(45) OMG_DEF_CB_GP(46) OMG_DEF_CB_GP(47)
+OMG_DEF_CB_GP(48) OMG_DEF_CB_GP(49) OMG_DEF_CB_GP(50) OMG_DEF_CB_GP(51)
+OMG_DEF_CB_GP(52) OMG_DEF_CB_GP(53) OMG_DEF_CB_GP(54) OMG_DEF_CB_GP(55)
+OMG_DEF_CB_GP(56) OMG_DEF_CB_GP(57) OMG_DEF_CB_GP(58) OMG_DEF_CB_GP(59)
+OMG_DEF_CB_GP(60) OMG_DEF_CB_GP(61) OMG_DEF_CB_GP(62) OMG_DEF_CB_GP(63)
+#undef OMG_DEF_CB_GP_8
+#undef OMG_DEF_CB_GP
+
+/* Dedicated pure-ISO-C floating-point callback trampoline pools (8 slots each). */
+#define OMG_CB_8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+
+#define OMG_DEF_F64_0(I) \
+    static double omg_cb_f64_0_##I(void) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_0][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_0)
+
+#define OMG_DEF_F32_0(I) \
+    static float omg_cb_f32_0_##I(void) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F32_0][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rf; \
+    }
+OMG_CB_8(OMG_DEF_F32_0)
+
+#define OMG_DEF_F64_GP(I) \
+    static double omg_cb_f64_gp_##I(int64_t a0) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.gp[0] = a0; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_GP][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_GP)
+
+#define OMG_DEF_F32_GP(I) \
+    static float omg_cb_f32_gp_##I(int64_t a0) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.gp[0] = a0; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F32_GP][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rf; \
+    }
+OMG_CB_8(OMG_DEF_F32_GP)
+
+#define OMG_DEF_F64_F64(I) \
+    static double omg_cb_f64_f64_##I(double a0) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f64[0] = a0; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_F64)
+
+#define OMG_DEF_F64_F64_F64(I) \
+    static double omg_cb_f64_f64_f64_##I(double a0, double a1) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f64[0] = a0; ca.f64[1] = a1; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_F64_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_F64_F64)
+
+#define OMG_DEF_F64_F64_F64_F64(I) \
+    static double omg_cb_f64_f64_f64_f64_##I(double a0, double a1, double a2) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); \
+        ca.f64[0] = a0; ca.f64[1] = a1; ca.f64[2] = a2; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_F64_F64_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_F64_F64_F64)
+
+#define OMG_DEF_F32_F32(I) \
+    static float omg_cb_f32_f32_##I(float a0) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f32[0] = a0; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F32_F32][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rf; \
+    }
+OMG_CB_8(OMG_DEF_F32_F32)
+
+#define OMG_DEF_F32_F32_F32(I) \
+    static float omg_cb_f32_f32_f32_##I(float a0, float a1) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f32[0] = a0; ca.f32[1] = a1; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F32_F32_F32][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rf; \
+    }
+OMG_CB_8(OMG_DEF_F32_F32_F32)
+
+#define OMG_DEF_F32_F32_F32_F32(I) \
+    static float omg_cb_f32_f32_f32_f32_##I(float a0, float a1, float a2) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); \
+        ca.f32[0] = a0; ca.f32[1] = a1; ca.f32[2] = a2; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F32_F32_F32_F32][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rf; \
+    }
+OMG_CB_8(OMG_DEF_F32_F32_F32_F32)
+
+#define OMG_DEF_GP_F64(I) \
+    static int64_t omg_cb_gp_f64_##I(double a0) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f64[0] = a0; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_GP_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rg; \
+    }
+OMG_CB_8(OMG_DEF_GP_F64)
+
+#define OMG_DEF_GP_F64_F64(I) \
+    static int64_t omg_cb_gp_f64_f64_##I(double a0, double a1) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f64[0] = a0; ca.f64[1] = a1; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_GP_F64_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rg; \
+    }
+OMG_CB_8(OMG_DEF_GP_F64_F64)
+
+#define OMG_DEF_GP_F32(I) \
+    static int64_t omg_cb_gp_f32_##I(float a0) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f32[0] = a0; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_GP_F32][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rg; \
+    }
+OMG_CB_8(OMG_DEF_GP_F32)
+
+#define OMG_DEF_GP_F32_F32(I) \
+    static int64_t omg_cb_gp_f32_f32_##I(float a0, float a1) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f32[0] = a0; ca.f32[1] = a1; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_GP_F32_F32][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rg; \
+    }
+OMG_CB_8(OMG_DEF_GP_F32_F32)
+
+#define OMG_DEF_F64_GP_F64(I) \
+    static double omg_cb_f64_gp_f64_##I(int64_t a0, double a1) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.gp[0] = a0; ca.f64[1] = a1; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_GP_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_GP_F64)
+
+#define OMG_DEF_F64_F64_GP(I) \
+    static double omg_cb_f64_f64_gp_##I(double a0, int64_t a1) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f64[0] = a0; ca.gp[1] = a1; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_F64_GP][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_F64_GP)
+
+#define OMG_DEF_VOID_F64(I) \
+    static void omg_cb_void_f64_##I(double a0) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f64[0] = a0; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_VOID_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); \
+    }
+OMG_CB_8(OMG_DEF_VOID_F64)
+
+#define OMG_DEF_VOID_F64_F64(I) \
+    static void omg_cb_void_f64_f64_##I(double a0, double a1) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); ca.f64[0] = a0; ca.f64[1] = a1; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_VOID_F64_F64][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); \
+    }
+OMG_CB_8(OMG_DEF_VOID_F64_F64)
+
+#define OMG_DEF_F64_GP_F64_F32(I) \
+    static double omg_cb_f64_gp_f64_f32_##I(int64_t a0, double a1, float a2) { \
+        OmgFfiCbCallArgs ca; memset(&ca, 0, sizeof(ca)); \
+        ca.gp[0] = a0; ca.f64[1] = a1; ca.f32[2] = a2; \
+        int64_t rg = 0; double rd = 0.0; float rf = 0.0f; \
+        int s = (int)omg_ffi_fp_pool_slot[OMG_CB_POOL_F64_GP_F64_F32][(I)] - 1; \
+        omg_ffi_cb_invoke(s, &ca, &rg, &rd, &rf); return rd; \
+    }
+OMG_CB_8(OMG_DEF_F64_GP_F64_F32)
+
+#undef OMG_CB_8
+#undef OMG_DEF_F64_0
+#undef OMG_DEF_F32_0
+#undef OMG_DEF_F64_GP
+#undef OMG_DEF_F32_GP
+#undef OMG_DEF_F64_F64
+#undef OMG_DEF_F64_F64_F64
+#undef OMG_DEF_F64_F64_F64_F64
+#undef OMG_DEF_F32_F32
+#undef OMG_DEF_F32_F32_F32
+#undef OMG_DEF_F32_F32_F32_F32
+#undef OMG_DEF_GP_F64
+#undef OMG_DEF_GP_F64_F64
+#undef OMG_DEF_GP_F32
+#undef OMG_DEF_GP_F32_F32
+#undef OMG_DEF_F64_GP_F64
+#undef OMG_DEF_F64_F64_GP
+#undef OMG_DEF_VOID_F64
+#undef OMG_DEF_VOID_F64_F64
+#undef OMG_DEF_F64_GP_F64_F32
+
+#define OMG_CB_PICK8(P, IDX) \
+    switch (IDX) { \
+        case 0: return (uintptr_t)&P##0; case 1: return (uintptr_t)&P##1; \
+        case 2: return (uintptr_t)&P##2; case 3: return (uintptr_t)&P##3; \
+        case 4: return (uintptr_t)&P##4; case 5: return (uintptr_t)&P##5; \
+        case 6: return (uintptr_t)&P##6; case 7: return (uintptr_t)&P##7; \
+        default: return 0; \
+    }
+
+static uintptr_t omg_ffi_cb_get_tramp(int pool, int idx) {
+    if (pool == OMG_CB_POOL_GP) {
+        switch (idx) {
+            case  0: return (uintptr_t)&omg_ffi_cb_gp_0;  case  1: return (uintptr_t)&omg_ffi_cb_gp_1;
+            case  2: return (uintptr_t)&omg_ffi_cb_gp_2;  case  3: return (uintptr_t)&omg_ffi_cb_gp_3;
+            case  4: return (uintptr_t)&omg_ffi_cb_gp_4;  case  5: return (uintptr_t)&omg_ffi_cb_gp_5;
+            case  6: return (uintptr_t)&omg_ffi_cb_gp_6;  case  7: return (uintptr_t)&omg_ffi_cb_gp_7;
+            case  8: return (uintptr_t)&omg_ffi_cb_gp_8;  case  9: return (uintptr_t)&omg_ffi_cb_gp_9;
+            case 10: return (uintptr_t)&omg_ffi_cb_gp_10; case 11: return (uintptr_t)&omg_ffi_cb_gp_11;
+            case 12: return (uintptr_t)&omg_ffi_cb_gp_12; case 13: return (uintptr_t)&omg_ffi_cb_gp_13;
+            case 14: return (uintptr_t)&omg_ffi_cb_gp_14; case 15: return (uintptr_t)&omg_ffi_cb_gp_15;
+            case 16: return (uintptr_t)&omg_ffi_cb_gp_16; case 17: return (uintptr_t)&omg_ffi_cb_gp_17;
+            case 18: return (uintptr_t)&omg_ffi_cb_gp_18; case 19: return (uintptr_t)&omg_ffi_cb_gp_19;
+            case 20: return (uintptr_t)&omg_ffi_cb_gp_20; case 21: return (uintptr_t)&omg_ffi_cb_gp_21;
+            case 22: return (uintptr_t)&omg_ffi_cb_gp_22; case 23: return (uintptr_t)&omg_ffi_cb_gp_23;
+            case 24: return (uintptr_t)&omg_ffi_cb_gp_24; case 25: return (uintptr_t)&omg_ffi_cb_gp_25;
+            case 26: return (uintptr_t)&omg_ffi_cb_gp_26; case 27: return (uintptr_t)&omg_ffi_cb_gp_27;
+            case 28: return (uintptr_t)&omg_ffi_cb_gp_28; case 29: return (uintptr_t)&omg_ffi_cb_gp_29;
+            case 30: return (uintptr_t)&omg_ffi_cb_gp_30; case 31: return (uintptr_t)&omg_ffi_cb_gp_31;
+            case 32: return (uintptr_t)&omg_ffi_cb_gp_32; case 33: return (uintptr_t)&omg_ffi_cb_gp_33;
+            case 34: return (uintptr_t)&omg_ffi_cb_gp_34; case 35: return (uintptr_t)&omg_ffi_cb_gp_35;
+            case 36: return (uintptr_t)&omg_ffi_cb_gp_36; case 37: return (uintptr_t)&omg_ffi_cb_gp_37;
+            case 38: return (uintptr_t)&omg_ffi_cb_gp_38; case 39: return (uintptr_t)&omg_ffi_cb_gp_39;
+            case 40: return (uintptr_t)&omg_ffi_cb_gp_40; case 41: return (uintptr_t)&omg_ffi_cb_gp_41;
+            case 42: return (uintptr_t)&omg_ffi_cb_gp_42; case 43: return (uintptr_t)&omg_ffi_cb_gp_43;
+            case 44: return (uintptr_t)&omg_ffi_cb_gp_44; case 45: return (uintptr_t)&omg_ffi_cb_gp_45;
+            case 46: return (uintptr_t)&omg_ffi_cb_gp_46; case 47: return (uintptr_t)&omg_ffi_cb_gp_47;
+            case 48: return (uintptr_t)&omg_ffi_cb_gp_48; case 49: return (uintptr_t)&omg_ffi_cb_gp_49;
+            case 50: return (uintptr_t)&omg_ffi_cb_gp_50; case 51: return (uintptr_t)&omg_ffi_cb_gp_51;
+            case 52: return (uintptr_t)&omg_ffi_cb_gp_52; case 53: return (uintptr_t)&omg_ffi_cb_gp_53;
+            case 54: return (uintptr_t)&omg_ffi_cb_gp_54; case 55: return (uintptr_t)&omg_ffi_cb_gp_55;
+            case 56: return (uintptr_t)&omg_ffi_cb_gp_56; case 57: return (uintptr_t)&omg_ffi_cb_gp_57;
+            case 58: return (uintptr_t)&omg_ffi_cb_gp_58; case 59: return (uintptr_t)&omg_ffi_cb_gp_59;
+            case 60: return (uintptr_t)&omg_ffi_cb_gp_60; case 61: return (uintptr_t)&omg_ffi_cb_gp_61;
+            case 62: return (uintptr_t)&omg_ffi_cb_gp_62; case 63: return (uintptr_t)&omg_ffi_cb_gp_63;
+            default: return 0;
+        }
+    }
+    switch (pool) {
+        case OMG_CB_POOL_F64_0:           OMG_CB_PICK8(omg_cb_f64_0_, idx)
+        case OMG_CB_POOL_F32_0:           OMG_CB_PICK8(omg_cb_f32_0_, idx)
+        case OMG_CB_POOL_F64_GP:          OMG_CB_PICK8(omg_cb_f64_gp_, idx)
+        case OMG_CB_POOL_F32_GP:          OMG_CB_PICK8(omg_cb_f32_gp_, idx)
+        case OMG_CB_POOL_F64_F64:         OMG_CB_PICK8(omg_cb_f64_f64_, idx)
+        case OMG_CB_POOL_F64_F64_F64:     OMG_CB_PICK8(omg_cb_f64_f64_f64_, idx)
+        case OMG_CB_POOL_F64_F64_F64_F64: OMG_CB_PICK8(omg_cb_f64_f64_f64_f64_, idx)
+        case OMG_CB_POOL_F32_F32:         OMG_CB_PICK8(omg_cb_f32_f32_, idx)
+        case OMG_CB_POOL_F32_F32_F32:     OMG_CB_PICK8(omg_cb_f32_f32_f32_, idx)
+        case OMG_CB_POOL_F32_F32_F32_F32: OMG_CB_PICK8(omg_cb_f32_f32_f32_f32_, idx)
+        case OMG_CB_POOL_GP_F64:          OMG_CB_PICK8(omg_cb_gp_f64_, idx)
+        case OMG_CB_POOL_GP_F64_F64:      OMG_CB_PICK8(omg_cb_gp_f64_f64_, idx)
+        case OMG_CB_POOL_GP_F32:          OMG_CB_PICK8(omg_cb_gp_f32_, idx)
+        case OMG_CB_POOL_GP_F32_F32:      OMG_CB_PICK8(omg_cb_gp_f32_f32_, idx)
+        case OMG_CB_POOL_F64_GP_F64:      OMG_CB_PICK8(omg_cb_f64_gp_f64_, idx)
+        case OMG_CB_POOL_F64_F64_GP:      OMG_CB_PICK8(omg_cb_f64_f64_gp_, idx)
+        case OMG_CB_POOL_VOID_F64:        OMG_CB_PICK8(omg_cb_void_f64_, idx)
+        case OMG_CB_POOL_VOID_F64_F64:    OMG_CB_PICK8(omg_cb_void_f64_f64_, idx)
+        case OMG_CB_POOL_F64_GP_F64_F32:  OMG_CB_PICK8(omg_cb_f64_gp_f64_f32_, idx)
+        default: return 0;
+    }
+}
+#undef OMG_CB_PICK8
+
+static int omg_ffi_is_fp_ty(int t) {
+    return t == OMG_FFI_F32 || t == OMG_FFI_F64;
+}
+
+static int omg_ffi_cb_select_pool(int ret_ty, int argc, const int arg_tys[6]) {
+    int any_fp = omg_ffi_is_fp_ty(ret_ty);
+    for (int i = 0; i < argc; i++) {
+        if (omg_ffi_is_fp_ty(arg_tys[i])) any_fp = 1;
+    }
+    if (!any_fp) return OMG_CB_POOL_GP;
+    if (ret_ty == OMG_FFI_F64) {
+        if (argc == 0) return OMG_CB_POOL_F64_0;
+        if (argc == 1) return (arg_tys[0] == OMG_FFI_F64) ? OMG_CB_POOL_F64_F64 : (!omg_ffi_is_fp_ty(arg_tys[0]) ? OMG_CB_POOL_F64_GP : -1);
+        if (argc == 2) {
+            if (arg_tys[0] == OMG_FFI_F64 && arg_tys[1] == OMG_FFI_F64) return OMG_CB_POOL_F64_F64_F64;
+            if (!omg_ffi_is_fp_ty(arg_tys[0]) && arg_tys[1] == OMG_FFI_F64) return OMG_CB_POOL_F64_GP_F64;
+            if (arg_tys[0] == OMG_FFI_F64 && !omg_ffi_is_fp_ty(arg_tys[1])) return OMG_CB_POOL_F64_F64_GP;
+            return -1;
+        }
+        if (argc == 3) {
+            if (arg_tys[0] == OMG_FFI_F64 && arg_tys[1] == OMG_FFI_F64 && arg_tys[2] == OMG_FFI_F64) return OMG_CB_POOL_F64_F64_F64_F64;
+            if (!omg_ffi_is_fp_ty(arg_tys[0]) && arg_tys[1] == OMG_FFI_F64 && arg_tys[2] == OMG_FFI_F32) return OMG_CB_POOL_F64_GP_F64_F32;
+            return -1;
+        }
+        return -1;
+    }
+    if (ret_ty == OMG_FFI_F32) {
+        if (argc == 0) return OMG_CB_POOL_F32_0;
+        if (argc == 1) return (arg_tys[0] == OMG_FFI_F32) ? OMG_CB_POOL_F32_F32 : (!omg_ffi_is_fp_ty(arg_tys[0]) ? OMG_CB_POOL_F32_GP : -1);
+        if (argc == 2 && arg_tys[0] == OMG_FFI_F32 && arg_tys[1] == OMG_FFI_F32) return OMG_CB_POOL_F32_F32_F32;
+        if (argc == 3 && arg_tys[0] == OMG_FFI_F32 && arg_tys[1] == OMG_FFI_F32 && arg_tys[2] == OMG_FFI_F32) return OMG_CB_POOL_F32_F32_F32_F32;
+        return -1;
+    }
+    if (ret_ty == OMG_FFI_VOID) {
+        if (argc == 1 && arg_tys[0] == OMG_FFI_F64) return OMG_CB_POOL_VOID_F64;
+        if (argc == 2 && arg_tys[0] == OMG_FFI_F64 && arg_tys[1] == OMG_FFI_F64) return OMG_CB_POOL_VOID_F64_F64;
+        if (argc == 1 && arg_tys[0] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32;
+        if (argc == 2 && arg_tys[0] == OMG_FFI_F32 && arg_tys[1] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32_F32;
+        return -1;
+    }
+    /* Integer / ptr / str return with FP arguments. */
+    if (argc == 1 && arg_tys[0] == OMG_FFI_F64) return OMG_CB_POOL_GP_F64;
+    if (argc == 2 && arg_tys[0] == OMG_FFI_F64 && arg_tys[1] == OMG_FFI_F64) return OMG_CB_POOL_GP_F64_F64;
+    if (argc == 1 && arg_tys[0] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32;
+    if (argc == 2 && arg_tys[0] == OMG_FFI_F32 && arg_tys[1] == OMG_FFI_F32) return OMG_CB_POOL_GP_F32_F32;
+    return -1;
+}
+
+static Value omg_builtin_ffi_callback(Value sig, Value fn) {
+    if (sig.tag != OMG_STR) {
+        omg_panic("TypeError", "ffi_callback() expects (sig: str, fn: callable)");
+    }
+    if (omg_ffi_has_nul(sig.v.s)) {
+        omg_panic("ValueError", "ffi_callback: signature cannot contain NUL bytes");
+    }
+    const char *sp = sig.v.s->data;
+    size_t slen = sig.v.s->len;
+    const char *colon = (const char *)memchr(sp, ':', slen);
+    if (!colon) {
+        omg_panic("ValueError", "ffi_callback: signature must have '<ret>:<args>' format");
+    }
+    int ret_ty = omg_ffi_parse_type(sp, (size_t)(colon - sp));
+    if (ret_ty < 0) {
+        omg_panic("ValueError", "ffi_callback: unknown return type in signature");
+    }
+    const char *ap = colon + 1;
+    size_t alen = slen - (size_t)(colon - sp) - 1;
+    while (alen > 0 && omg_ffi_is_space(*ap)) { ap++; alen--; }
+    while (alen > 0 && omg_ffi_is_space(ap[alen - 1])) { alen--; }
+
+    int arg_tys[6] = {0, 0, 0, 0, 0, 0};
+    int n_sig = 0;
+    if (alen > 0) {
+        size_t start = 0;
+        for (size_t k = 0; k <= alen; k++) {
+            if (k == alen || ap[k] == ',') {
+                if (n_sig >= 6) {
+                    omg_panic("ValueError", "ffi_callback: at most 6 arguments are supported");
+                }
+                int aty = omg_ffi_parse_type(ap + start, k - start);
+                if (aty <= 0) {
+                    omg_panic("ValueError", "ffi_callback: invalid argument type in signature");
+                }
+                arg_tys[n_sig++] = aty;
+                start = k + 1;
+            }
+        }
+    }
+
+    /* Validate callability and static arity upfront. */
+    Value unwrapped = fn;
+    omg_inc(unwrapped);
+    if (unwrapped.tag == OMG_DICT) {
+        unwrapped = omg_unwrap_callable(unwrapped);
+    }
+    if (unwrapped.tag == OMG_CLOSURE) {
+        int exp = unwrapped.v.c->nparams;
+        const char *cname = unwrapped.v.c->name ? unwrapped.v.c->name : "<closure>";
+        omg_dec(unwrapped);
+        if (exp >= 0 && exp != n_sig) {
+            omg_arity_error(cname, exp, n_sig);
+        }
+    } else if (unwrapped.tag == OMG_STR) {
+        OmgFn lfn = omg_ffi_lookup_fn ? omg_ffi_lookup_fn(omg_str_data(unwrapped), omg_str_len(unwrapped)) : NULL;
+        int exp = omg_ffi_lookup_fn_arity ? omg_ffi_lookup_fn_arity(omg_str_data(unwrapped), omg_str_len(unwrapped)) : -1;
+        const char *cname = omg_str_data(unwrapped);
+        omg_dec(unwrapped);
+        if (!lfn) {
+            omg_panic("TypeError", "ffi_callback: function is not defined");
+        }
+        if (exp >= 0 && exp != n_sig) {
+            omg_arity_error(cname, exp, n_sig);
+        }
+    } else {
+        omg_dec(unwrapped);
+        omg_panic("TypeError", "ffi_callback() expects a callable function");
+    }
+
+    int pool = omg_ffi_cb_select_pool(ret_ty, n_sig, arg_tys);
+    if (pool < 0) {
+        omg_panic("ValueError", "ffi_callback: unsupported floating-point callback signature in C backend");
+    }
+
+    int slot_idx = -1;
+    for (int i = 0; i < OMG_FFI_CB_MAX; i++) {
+        if (!omg_ffi_cb_table[i].used) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        omg_panic("ValueError", "ffi_callback: all 64 callback slots are in use");
+    }
+
+    int pool_idx = slot_idx;
+    if (pool != OMG_CB_POOL_GP) {
+        pool_idx = -1;
+        for (int i = 0; i < OMG_FFI_FP_POOL_MAX; i++) {
+            if (omg_ffi_fp_pool_slot[pool][i] == 0) {
+                pool_idx = i;
+                break;
+            }
+        }
+        if (pool_idx < 0) {
+            omg_panic("ValueError", "ffi_callback: floating-point callback pool is full");
+        }
+    }
+
+    uintptr_t tramp = omg_ffi_cb_get_tramp(pool, pool_idx);
+    if (tramp == 0) {
+        omg_panic("ValueError", "ffi_callback: failed to allocate trampoline");
+    }
+
+    OmgFfiCbSlot *slot = &omg_ffi_cb_table[slot_idx];
+    omg_inc(fn);
+    slot->fn = fn;
+    slot->used = 1;
+    slot->ret_kind = (uint8_t)ret_ty;
+    slot->argc = (uint8_t)n_sig;
+    for (int i = 0; i < 6; i++) slot->arg_kinds[i] = (uint8_t)arg_tys[i];
+    slot->pool_kind = (uint8_t)pool;
+    slot->pool_idx = (uint8_t)pool_idx;
+    slot->tramp_addr = tramp;
+    slot->ret_str_buf = NULL;
+    if (pool != OMG_CB_POOL_GP) {
+        omg_ffi_fp_pool_slot[pool][pool_idx] = (uint8_t)(slot_idx + 1);
+    }
+    return omg_int((int64_t)tramp);
+}
+
+static Value omg_builtin_ffi_callback_free(Value ptr) {
+    if (ptr.tag != OMG_INT) {
+        omg_panic("TypeError", "ffi_callback_free() expects (cb_ptr: int)");
+    }
+    if (ptr.v.i == 0) {
+        return omg_none();
+    }
+    uintptr_t target = (uintptr_t)ptr.v.i;
+    for (int i = 0; i < OMG_FFI_CB_MAX; i++) {
+        OmgFfiCbSlot *slot = &omg_ffi_cb_table[i];
+        if (slot->used && slot->tramp_addr == target) {
+            Value saved_fn = slot->fn;
+            char *saved_str = slot->ret_str_buf;
+            if (slot->pool_kind != OMG_CB_POOL_GP) {
+                omg_ffi_fp_pool_slot[slot->pool_kind][slot->pool_idx] = 0;
+            }
+            slot->used = 0;
+            slot->fn = omg_none();
+            slot->tramp_addr = 0;
+            slot->ret_str_buf = NULL;
+            if (saved_str) free(saved_str);
+            omg_dec(saved_fn);
+            return omg_none();
+        }
+    }
+    omg_panic("ValueError", "ffi_callback_free: invalid or already freed callback pointer");
+    return omg_none();
 }
 
 /* === Reflective dispatch ================================================== */
@@ -5884,6 +6671,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "ffi_close") == 0)       return omg_builtin_ffi_close(a[0]);
         if (strcmp(n, "ffi_alloc") == 0)       return omg_builtin_ffi_alloc(a[0]);
         if (strcmp(n, "ffi_free") == 0)        return omg_builtin_ffi_free(a[0]);
+        if (strcmp(n, "ffi_callback_free") == 0) return omg_builtin_ffi_callback_free(a[0]);
     }
     if (argc == 2) {
         if (strcmp(n, "pow") == 0)        return omg_builtin_pow(a[0], a[1]);
@@ -5916,6 +6704,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_cursor") == 0) return omg_builtin_window_cursor(a[0], a[1]);
         if (strcmp(n, "clipboard_set") == 0) return omg_builtin_clipboard_set(a[0], a[1]);
         if (strcmp(n, "ffi_sym") == 0)       return omg_builtin_ffi_sym(a[0], a[1]);
+        if (strcmp(n, "ffi_callback") == 0)  return omg_builtin_ffi_callback(a[0], a[1]);
     }
     if (argc == 3) {
         if (strcmp(n, "pty_resize") == 0) return omg_builtin_pty_resize(a[0], a[1], a[2]);

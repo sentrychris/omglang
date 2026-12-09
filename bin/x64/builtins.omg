@@ -3012,7 +3012,17 @@ proc bi_ffi_call(ft, fn_ptr, st, sig, at, args) {
     alloc ret_kind := 0
     if ret_ty == FFI_F64 { ret_kind := 1 }
     if ret_ty == FFI_F32 { ret_kind := 2 }
+    alloc prev_cb_err := rt_ffi_cb_err
+    rt_ffi_cb_err := 0
+    rt_ffi_call_depth := rt_ffi_call_depth + 1
     alloc raw := __ffi_call(fn_ptr, buf, buf + 96, ret_kind)
+    rt_ffi_call_depth := rt_ffi_call_depth - 1
+    alloc cb_err := rt_ffi_cb_err
+    rt_ffi_cb_err := prev_cb_err
+    if cb_err != 0 {
+        rt_ffi_cleanup(buf)
+        return rt_ffi_rethrow_full(cb_err)
+    }
     if ret_ty == FFI_STR {
         if raw == 0 {
             rt_ffi_cleanup(buf)
@@ -3041,6 +3051,446 @@ proc bi_ffi_call(ft, fn_ptr, st, sig, at, args) {
     if ret_ty == FFI_I32 { return (raw << 32) >> 32 }
     if ret_ty == FFI_U32 { return raw & 4294967295 }
     return raw
+}
+
+# --- native C FFI callbacks --------------------------------------------------
+#
+# 64-slot static trampoline table. Each slot is 128 bytes:
+#   [0]      used (0/1)
+#   [8]      fn_tag
+#   [16]     fn_val (retained)
+#   [24]     ret_ty
+#   [32]     argc (0..6)
+#   [40..87] arg_tys[0..5]
+#   [88]     tramp_addr
+#   [96]     ret_str_ptr (reusable NUL-terminated buffer for str return, or 0)
+#   [104]    ret_str_cap
+
+alloc FFI_CB_MAX := 64
+alloc FFI_CB_STRIDE := 128
+alloc rt_ffi_cb_table := 0
+alloc rt_ffi_cb_err := 0
+alloc rt_ffi_call_depth := 0
+
+proc rt_ffi_match_kind(p, n) {
+    if n == 9 and __memcmp(p, "TypeError" + S_DATA, 9) == 0 { return "TypeError" }
+    if n == 10 and __memcmp(p, "ValueError" + S_DATA, 10) == 0 { return "ValueError" }
+    if n == 12 and __memcmp(p, "RuntimeError" + S_DATA, 12) == 0 { return "RuntimeError" }
+    if n == 10 and __memcmp(p, "IndexError" + S_DATA, 10) == 0 { return "IndexError" }
+    if n == 8 and __memcmp(p, "KeyError" + S_DATA, 8) == 0 { return "KeyError" }
+    if n == 17 and __memcmp(p, "ZeroDivisionError" + S_DATA, 17) == 0 { return "ZeroDivisionError" }
+    if n == 14 and __memcmp(p, "AssertionError" + S_DATA, 14) == 0 { return "AssertionError" }
+    if n == 19 and __memcmp(p, "UndefinedIdentError" + S_DATA, 19) == 0 { return "UndefinedIdentError" }
+    if n == 11 and __memcmp(p, "SyntaxError" + S_DATA, 11) == 0 { return "SyntaxError" }
+    if n == 17 and __memcmp(p, "ModuleImportError" + S_DATA, 17) == 0 { return "ModuleImportError" }
+    if n == 16 and __memcmp(p, "FrozenWriteError" + S_DATA, 16) == 0 { return "FrozenWriteError" }
+    return 0
+}
+
+proc rt_ffi_rethrow_full(full) {
+    alloc p := full + S_DATA
+    alloc n := __peek64(full + S_BYTES)
+    alloc sep := -1
+    alloc i := 0
+    loop i + 1 < n {
+        if __peek8(p + i) == 58 and __peek8(p + i + 1) == 32 {
+            sep := i
+            break
+        }
+        i := i + 1
+    }
+    if sep > 0 {
+        alloc k := rt_ffi_match_kind(p, sep)
+        if k != 0 {
+            alloc m := rt_str_from(p + sep + 2, n - sep - 2)
+            rt_drop(T_STR, full)
+            return rt_throw(k, m)
+        }
+    }
+    return rt_throw("RuntimeError", full)
+}
+
+proc rt_ffi_cb_record_err(err_str) {
+    if rt_ffi_call_depth > 0 {
+        if rt_ffi_cb_err == 0 {
+            rt_ffi_cb_err := err_str
+        } else {
+            rt_drop(T_STR, err_str)
+        }
+        return 0
+    }
+    rt_out_flush()
+    rt_err_text(err_str)
+    rt_err_text("\n")
+    rt_drop(T_STR, err_str)
+    return 0
+}
+
+proc rt_ffi_cb_make_err(kind, msg) {
+    alloc b := rt_buf_new()
+    rt_buf_str(b, kind)
+    rt_buf_str(b, ": ")
+    rt_buf_str(b, msg)
+    return rt_buf_finish(b)
+}
+
+proc rt_ffi_cb_resolve(tag, v, argc, out_pair) {
+    if tag == T_DICT {
+        alloc k := "__call__"
+        alloc kh := rt_str_hash(k)
+        alloc hops := 0
+        alloc de := 0
+        loop tag == T_DICT {
+            if hops >= 16 {
+                return 2
+            }
+            de := rt_dict_find(v, k, kh)
+            if de == 0 {
+                return 1
+            }
+            v := __peek64(de + 16)
+            tag := __peek64(de + 24)
+            hops := hops + 1
+        }
+    }
+    if tag == T_CLOSURE {
+        alloc exp := __peek64(v + C_NPARAMS)
+        if exp != argc {
+            __poke64(out_pair, exp)
+            __poke64(out_pair + 8, __peek64(v + C_NAME))
+            return 4
+        }
+        __poke64(out_pair, __peek64(v + C_CODE))
+        __poke64(out_pair + 8, v)
+        return 0
+    }
+    if tag == T_STR {
+        if rt_fn_dict == 0 {
+            rt_fn_dict_init()
+        }
+        alloc e := rt_dict_find(rt_fn_dict, v, rt_str_hash(v))
+        if e == 0 {
+            return 3
+        }
+        alloc row := __peek64(e + 16)
+        alloc exp := __peek32(row + 8)
+        if exp != argc {
+            __poke64(out_pair, exp)
+            __poke64(out_pair + 8, v)
+            return 4
+        }
+        __poke64(out_pair, __sym("code") + __peek32(row + 4))
+        __poke64(out_pair + 8, 0)
+        return 0
+    }
+    return 1
+}
+
+proc bi_ffi_callback(st, sig, ft, fn) {
+    if st != T_STR {
+        return rt_type_error("ffi_callback() expects (sig: str, fn: callable)")
+    }
+    alloc scratch := rt_alloc(64)
+    __memset(scratch, 0, 64)
+    alloc parsed := rt_ffi_parse_sig(sig, scratch)
+    if parsed < 0 {
+        rt_free(scratch, 64)
+        if parsed == -1 { return rt_value_error("ffi_callback: signature must have '<ret>:<args>' format") }
+        if parsed == -2 { return rt_value_error("ffi_callback: unknown return type in signature") }
+        if parsed == -3 { return rt_value_error("ffi_callback: at most 6 arguments are supported") }
+        return rt_value_error("ffi_callback: invalid argument type in signature")
+    }
+    alloc ret_ty := parsed >> 4
+    alloc argc := parsed & 15
+    alloc rc := rt_ffi_cb_resolve(ft, fn, argc, scratch + 48)
+    if rc != 0 {
+        alloc exp := __peek64(scratch + 48)
+        alloc nm := __peek64(scratch + 56)
+        rt_free(scratch, 64)
+        if rc == 2 { return rt_type_error("ffi_callback: __call__ chain too deep") }
+        if rc == 3 { return rt_type_error("ffi_callback: function is not defined") }
+        if rc == 4 { return rt_arity_error(nm, exp, argc) }
+        return rt_type_error("ffi_callback() expects a callable function")
+    }
+    if rt_ffi_cb_table == 0 {
+        rt_ffi_cb_table := rt_alloc(FFI_CB_MAX * FFI_CB_STRIDE)
+        __memset(rt_ffi_cb_table, 0, FFI_CB_MAX * FFI_CB_STRIDE)
+    }
+    alloc slot := -1
+    alloc i := 0
+    loop i < FFI_CB_MAX {
+        if __peek64(rt_ffi_cb_table + i * FFI_CB_STRIDE) == 0 {
+            slot := i
+            break
+        }
+        i := i + 1
+    }
+    if slot < 0 {
+        rt_free(scratch, 64)
+        return rt_value_error("ffi_callback: all 64 callback slots are in use")
+    }
+    alloc addr := __ffi_cb_addr(slot)
+    alloc sp := rt_ffi_cb_table + slot * FFI_CB_STRIDE
+    rt_inc(ft, fn)
+    __poke64(sp, 1)
+    __poke64(sp + 8, ft)
+    __poke64(sp + 16, fn)
+    __poke64(sp + 24, ret_ty)
+    __poke64(sp + 32, argc)
+    i := 0
+    loop i < 6 {
+        __poke64(sp + 40 + i * 8, __peek64(scratch + i * 8))
+        i := i + 1
+    }
+    __poke64(sp + 88, addr)
+    __poke64(sp + 96, 0)
+    __poke64(sp + 104, 0)
+    rt_free(scratch, 64)
+    rt_tag := T_INT
+    return addr
+}
+
+proc bi_ffi_callback_free(pt, cb_ptr) {
+    if pt != T_INT {
+        return rt_type_error("ffi_callback_free() expects (cb_ptr: int)")
+    }
+    if cb_ptr == 0 {
+        rt_tag := T_NONE
+        return 0
+    }
+    if rt_ffi_cb_table == 0 {
+        return rt_value_error("ffi_callback_free: invalid or already freed callback pointer")
+    }
+    alloc i := 0
+    loop i < FFI_CB_MAX {
+        alloc sp := rt_ffi_cb_table + i * FFI_CB_STRIDE
+        if __peek64(sp) != 0 and __peek64(sp + 88) == cb_ptr {
+            alloc fn_tag := __peek64(sp + 8)
+            alloc fn_val := __peek64(sp + 16)
+            alloc rstr := __peek64(sp + 96)
+            alloc rcap := __peek64(sp + 104)
+            __poke64(sp, 0)
+            __poke64(sp + 8, 0)
+            __poke64(sp + 16, 0)
+            __poke64(sp + 96, 0)
+            __poke64(sp + 104, 0)
+            if rstr != 0 {
+                rt_free(rstr, rcap)
+            }
+            rt_drop(fn_tag, fn_val)
+            rt_tag := T_NONE
+            return 0
+        }
+        i := i + 1
+    }
+    return rt_value_error("ffi_callback_free: invalid or already freed callback pointer")
+}
+
+proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
+    if rt_ffi_cb_table == 0 or slot < 0 or slot >= FFI_CB_MAX {
+        return 0
+    }
+    alloc sp := rt_ffi_cb_table + slot * FFI_CB_STRIDE
+    if __peek64(sp) == 0 {
+        return 0
+    }
+    if rt_ffi_cb_err != 0 {
+        return 0
+    }
+    alloc fn_tag := __peek64(sp + 8)
+    alloc fn_val := __peek64(sp + 16)
+    alloc ret_ty := __peek64(sp + 24)
+    alloc argc := __peek64(sp + 32)
+
+    # Scratch buffer (128 bytes):
+    #   [0..47]    tags[0..5]
+    #   [48..95]   vals[0..5]
+    #   [96..103]  ret_tag
+    #   [104..119] out_pair (code_addr, closure)
+    alloc abuf := rt_alloc(128)
+    __memset(abuf, 0, 128)
+    alloc rc := rt_ffi_cb_resolve(fn_tag, fn_val, argc, abuf + 104)
+    if rc != 0 {
+        rt_free(abuf, 128)
+        if rc == 2 {
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: __call__ chain too deep"))
+        } elif rc == 3 {
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: function is not defined"))
+        } elif rc == 4 {
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: callback arity mismatch"))
+        } else {
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: callback target is not callable"))
+        }
+        return 0
+    }
+    alloc code_addr := __peek64(abuf + 104)
+    alloc closure := __peek64(abuf + 112)
+
+    # Retain fn and closure locally across callback in case callback frees itself.
+    rt_inc(fn_tag, fn_val)
+    if closure != 0 {
+        rt_inc(T_CLOSURE, closure)
+    }
+
+    alloc gp_i := 0
+    alloc fp_i := 0
+    alloc i := 0
+    loop i < argc {
+        alloc aty := __peek64(sp + 40 + i * 8)
+        if aty == FFI_F64 or aty == FFI_F32 {
+            alloc fraw := 0
+            if is_sysv == 0 {
+                fraw := __peek64(fp_ptr + i * 8)
+            } else {
+                fraw := __peek64(fp_ptr + fp_i * 8)
+                fp_i := fp_i + 1
+            }
+            if aty == FFI_F32 {
+                fraw := __f32_to_f64(fraw & 4294967295)
+            }
+            __poke64(abuf + i * 8, T_FLOAT)
+            __poke64(abuf + 48 + i * 8, fraw)
+        } else {
+            alloc graw := 0
+            if is_sysv == 0 {
+                graw := __peek64(gp_ptr + i * 8)
+            } else {
+                graw := __peek64(gp_ptr + gp_i * 8)
+                gp_i := gp_i + 1
+            }
+            if aty == FFI_STR {
+                if graw == 0 {
+                    __poke64(abuf + i * 8, T_NONE)
+                    __poke64(abuf + 48 + i * 8, 0)
+                } else {
+                    __poke64(abuf + i * 8, T_STR)
+                    __poke64(abuf + 48 + i * 8, rt_str_from_c(graw))
+                }
+            } else {
+                alloc iv := graw
+                if aty == FFI_I8 { iv := (graw << 56) >> 56 }
+                elif aty == FFI_U8 { iv := graw & 255 }
+                elif aty == FFI_I16 { iv := (graw << 48) >> 48 }
+                elif aty == FFI_U16 { iv := graw & 65535 }
+                elif aty == FFI_I32 { iv := (graw << 32) >> 32 }
+                elif aty == FFI_U32 { iv := graw & 4294967295 }
+                __poke64(abuf + i * 8, T_INT)
+                __poke64(abuf + 48 + i * 8, iv)
+            }
+        }
+        i := i + 1
+    }
+
+    alloc rv := __ffi_cb_call_omg(code_addr, closure, abuf, abuf + 48, argc, abuf + 96)
+    alloc rt := __peek64(abuf + 96)
+    rt_free(abuf, 128)
+    if closure != 0 {
+        rt_drop(T_CLOSURE, closure)
+    }
+    rt_drop(fn_tag, fn_val)
+
+    if rt == -1 {
+        rt_ffi_cb_record_err(rv)
+        return 0
+    }
+
+    if ret_ty == FFI_VOID {
+        rt_drop(rt, rv)
+        return 0
+    }
+    if ret_ty == FFI_F64 {
+        alloc fbits := 0
+        if rt == T_FLOAT {
+            fbits := rv
+        } elif rt == T_INT {
+            fbits := __i2f(rv)
+        } else {
+            rt_drop(rt, rv)
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: expected float or int for f64 return"))
+            return 0
+        }
+        __poke64(ret_out_ptr + 8, fbits)
+        return 0
+    }
+    if ret_ty == FFI_F32 {
+        alloc fbits := 0
+        if rt == T_FLOAT {
+            fbits := __f64_to_f32(rv)
+        } elif rt == T_INT {
+            fbits := __f64_to_f32(__i2f(rv))
+        } else {
+            rt_drop(rt, rv)
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: expected float or int for f32 return"))
+            return 0
+        }
+        __poke64(ret_out_ptr + 8, fbits & 4294967295)
+        return 0
+    }
+    if ret_ty == FFI_STR {
+        if rt == T_NONE {
+            __poke64(ret_out_ptr, 0)
+            return 0
+        }
+        if rt != T_STR {
+            rt_drop(rt, rv)
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: expected str or none for str return"))
+            return 0
+        }
+        if rt_str_has_nul(rv) {
+            rt_drop(rt, rv)
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("ValueError", "ffi_callback: str return cannot contain NUL bytes"))
+            return 0
+        }
+        if __peek64(sp) != 0 {
+            alloc old_p := __peek64(sp + 96)
+            if old_p != 0 {
+                rt_free(old_p, __peek64(sp + 104))
+                __poke64(sp + 96, 0)
+                __poke64(sp + 104, 0)
+            }
+            alloc sl := __peek64(rv + S_BYTES)
+            alloc cp := rt_alloc(sl + 1)
+            if sl > 0 {
+                __memcpy(cp, rv + S_DATA, sl)
+            }
+            __poke8(cp + sl, 0)
+            __poke64(sp + 96, cp)
+            __poke64(sp + 104, sl + 1)
+            __poke64(ret_out_ptr, cp)
+        }
+        rt_drop(T_STR, rv)
+        return 0
+    }
+    if ret_ty == FFI_PTR {
+        alloc out_p := 0
+        if rt == T_NONE {
+            out_p := 0
+        } elif rt == T_INT or rt == T_BOOL {
+            out_p := rv
+        } else {
+            rt_drop(rt, rv)
+            rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: expected int, bool, or none for ptr return"))
+            return 0
+        }
+        __poke64(ret_out_ptr, out_p)
+        return 0
+    }
+    alloc out_i := 0
+    if rt == T_INT or rt == T_BOOL {
+        out_i := rv
+    } else {
+        rt_drop(rt, rv)
+        rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: expected int or bool for integer return"))
+        return 0
+    }
+    if ret_ty == FFI_I8 { out_i := (out_i << 56) >> 56 }
+    elif ret_ty == FFI_U8 { out_i := out_i & 255 }
+    elif ret_ty == FFI_I16 { out_i := (out_i << 48) >> 48 }
+    elif ret_ty == FFI_U16 { out_i := out_i & 65535 }
+    elif ret_ty == FFI_I32 { out_i := (out_i << 32) >> 32 }
+    elif ret_ty == FFI_U32 { out_i := out_i & 4294967295 }
+    __poke64(ret_out_ptr, out_i)
+    return 0
 }
 
 # --- calling a builtin by name -------------------------------------------------------------
@@ -3178,6 +3628,8 @@ proc rt_bi_init() {
     rt_bi_add("ffi_free", bi_ffi_free, 1)
     rt_bi_add("ffi_read", bi_ffi_read, 3)
     rt_bi_add("ffi_write", bi_ffi_write, 4)
+    rt_bi_add("ffi_callback", bi_ffi_callback, 2)
+    rt_bi_add("ffi_callback_free", bi_ffi_callback_free, 1)
     rt_bi_add("call_builtin", bi_call_builtin, 2)
     return 0
 }
