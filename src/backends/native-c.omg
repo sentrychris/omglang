@@ -278,6 +278,8 @@ proc builtin_c_name(name, argc) {
     if name == "ffi_free"        and argc == 1 { return "omg_builtin_ffi_free" }
     if name == "ffi_read"        and argc == 3 { return "omg_builtin_ffi_read" }
     if name == "ffi_write"       and argc == 4 { return "omg_builtin_ffi_write" }
+    if name == "ffi_callback"    and argc == 2 { return "omg_builtin_ffi_callback" }
+    if name == "ffi_callback_free" and argc == 1 { return "omg_builtin_ffi_callback_free" }
 
     panic("native-c: builtin '" + name + "' (argc=" + argc + ") not implemented yet")
 }
@@ -288,7 +290,8 @@ alloc BUILTIN_INT_SET := freeze({
     file_size: true, file_mtime: true, file_tell: true, tcp_listen: true,
     tcp_connect: true, tcp_write: true, interrupted: true, fork: true,
     audio_open: true, audio_write: true, audio_played: true, window_open: true,
-    subprocess: true, ffi_open: true, ffi_sym: true, ffi_alloc: true
+    subprocess: true, ffi_open: true, ffi_sym: true, ffi_alloc: true,
+    ffi_callback: true
 })
 
 alloc BUILTIN_BOOL_SET := freeze({
@@ -738,6 +741,12 @@ proc scan_call_values_body(code, lo, hi, depths_ok, depths, max_d, targets, finf
         loop pc < hi {
             if code[pc][0] == "CALL_VALUE" {
                 unknown_cv_arities[code[pc][1]] := true
+            } elif code[pc][0] == "BUILTIN" and code[pc][1][0] == "ffi_callback" {
+                alloc ka := 0
+                loop ka <= 6 {
+                    unknown_cv_arities[ka] := true
+                    ka := ka + 1
+                }
             }
             pc := pc + 1
         }
@@ -828,6 +837,13 @@ proc scan_call_values_body(code, lo, hi, depths_ok, depths, max_d, targets, finf
             } elif op == "BUILD_DICT" {
                 slot_fn[d - 2 * arg] := ""
             } elif op == "BUILTIN" {
+                if arg[0] == "ffi_callback" {
+                    alloc ka := 0
+                    loop ka <= 6 {
+                        unknown_cv_arities[ka] := true
+                        ka := ka + 1
+                    }
+                }
                 slot_fn[d - arg[1]] := ""
             } elif op == "CALL" {
                 alloc ac := arg_count_safe(arg, funcs)
@@ -1734,7 +1750,7 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
             }
         } elif op == "CALL" {
             append(top_calls, [mpc, arg])
-        } elif op == "CALL_VALUE" {
+        } elif op == "CALL_VALUE" or (op == "BUILTIN" and (arg[0] == "ffi_call" or arg[0] == "call_builtin")) {
             if first_top_cv == straight_end {
                 first_top_cv := mpc
             }
@@ -1791,7 +1807,7 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
                 } else {
                     unk := true
                 }
-            } elif op == "CALL_VALUE" {
+            } elif op == "CALL_VALUE" or (op == "BUILTIN" and (arg[0] == "ffi_call" or arg[0] == "call_builtin")) {
                 unk := true
             }
             pc := pc + 1
@@ -3167,8 +3183,9 @@ proc emit_make_func(fname, ctx) {
         wrap_l := "omg_cell_new("
         wrap_r := ")"
     }
+    alloc fn_np := length(inner_info["params"])
     if nc == 0 {
-        return "    omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", NULL, 0)" + wrap_r + ");\n" + alias_assign
+        return "    omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", " + fn_np + ", NULL, 0)" + wrap_r + ");\n" + alias_assign
     }
     alloc out := be.buf_new()
     be.buf_add(out, "    {\n        Value *cap = (Value *)malloc(" + nc + " * sizeof(Value));\n")
@@ -3177,7 +3194,7 @@ proc emit_make_func(fname, ctx) {
         be.buf_add(out, "        cap[" + i + "] = " + c_var(inner_captured[i]) + "; omg_inc(cap[" + i + "]);\n")
         i := i + 1
     }
-    be.buf_add(out, "        omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", cap, " + nc + ")" + wrap_r + ");\n    }\n")
+    be.buf_add(out, "        omg_assign(&" + c_var(target) + ", " + wrap_l + "omg_closure(" + c_fn_name(fidx) + ", " + name_lit + ", " + fn_np + ", cap, " + nc + ")" + wrap_r + ");\n    }\n")
     be.buf_add(out, alias_assign)
     return be.buf_join(out)
 }
@@ -4315,6 +4332,9 @@ proc emit_body_fast(code, lo, hi, ctx) {
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
+                if bname == "ffi_call" or bname == "call_builtin" {
+                    mat_non_imm_borrows(out, base, st_kind, st_src, st_imm, st_has_const, used_sv)
+                }
                 alloc bcf := builtin_c_name(bname, bargc)
                 alloc k := 0
                 loop k < bargc {
@@ -4359,6 +4379,15 @@ proc emit_body_fast(code, lo, hi, ctx) {
                     used_sv[base] := true
                     be.buf_add(out, "sv" + base + " = _r; }\n")
                     st_kind[base] := SK_VAL
+                }
+                if bname == "ffi_call" or bname == "call_builtin" {
+                    last_line := -1
+                    if in_fn and is_uniform and my_can_panic {
+                        be.buf_add(out, "    omg_current_file_idx = " + fn_fi + ";\n")
+                        last_file := fn_fi
+                    } else {
+                        last_file := -1
+                    }
                 }
             }
             st_src[base] := ""
@@ -5023,7 +5052,7 @@ proc emit_closure_function(name, code, funcs, func_index, func_info, globals, sr
     loop l < length(lkeys) {
         alloc nm := lkeys[l]
         if nm == info["self_name"] {
-            alloc self_expr := "omg_closure_self(" + c_fn_name(fidx) + ", \"" + c_escape(nm) + "\", captured, cap_count)"
+            alloc self_expr := "omg_closure_self(" + c_fn_name(fidx) + ", \"" + c_escape(nm) + "\", " + np + ", captured, cap_count)"
             if has_key(boxed_set, nm) {
                 self_expr := "omg_cell_new(" + self_expr + ")"
             }
@@ -5155,21 +5184,27 @@ proc generate(code, funcs, src_files, src_lines, runtime_header, source_path) {
         i := i + 1
     }
 
-    # Lookup table from OMG function name -> OmgFn wrapper.
-    be.buf_add(out, "static const struct { const char *name; OmgFn fn; } omg_func_table[] = {\n")
+    # Lookup table from OMG function name -> OmgFn wrapper and arity.
+    be.buf_add(out, "static const struct { const char *name; OmgFn fn; int nparams; } omg_func_table[] = {\n")
     i := 0
     loop i < nf {
         alloc fname := all_func_names[i]
-        be.buf_add(out, "    {\"" + c_escape(fname) + "\", " + c_fn_name(func_index[fname]) + "},\n")
+        be.buf_add(out, "    {\"" + c_escape(fname) + "\", " + c_fn_name(func_index[fname]) + ", " + length(funcs[fname][0]) + "},\n")
         i := i + 1
     }
-    be.buf_add(out, "    {NULL, NULL}\n")
+    be.buf_add(out, "    {NULL, NULL, -1}\n")
     be.buf_add(out, "};\n")
     be.buf_add(out, "static OmgFn omg_lookup_fn(const char *name, size_t len) {\n")
     be.buf_add(out, "    for (int i = 0; omg_func_table[i].name; i++) {\n")
     be.buf_add(out, "        if (strlen(omg_func_table[i].name) == len && memcmp(omg_func_table[i].name, name, len) == 0) return omg_func_table[i].fn;\n")
     be.buf_add(out, "    }\n")
     be.buf_add(out, "    return NULL;\n")
+    be.buf_add(out, "}\n")
+    be.buf_add(out, "static int omg_lookup_fn_arity(const char *name, size_t len) {\n")
+    be.buf_add(out, "    for (int i = 0; omg_func_table[i].name; i++) {\n")
+    be.buf_add(out, "        if (strlen(omg_func_table[i].name) == len && memcmp(omg_func_table[i].name, name, len) == 0) return omg_func_table[i].nparams;\n")
+    be.buf_add(out, "    }\n")
+    be.buf_add(out, "    return -1;\n")
     be.buf_add(out, "}\n\n")
 
     # omg_main(): top-level code (0 .. main_end).
@@ -5179,6 +5214,8 @@ proc generate(code, funcs, src_files, src_lines, runtime_header, source_path) {
     be.buf_add(out, "    omg_src_files = omg_program_src_files;\n")
     be.buf_add(out, "    omg_src_files_n = omg_program_src_files_n;\n")
     be.buf_add(out, "    omg_current_file_idx = 0;\n")
+    be.buf_add(out, "    omg_ffi_lookup_fn = omg_lookup_fn;\n")
+    be.buf_add(out, "    omg_ffi_lookup_fn_arity = omg_lookup_fn_arity;\n")
 
     be.buf_add(out, "    omg_cwd_str = omg_os_getcwd();\n")
     be.buf_add(out, "    " + c_var("module_file") + " = omg_str(argc > 0 ? argv[0] : \"<stdin>\");\n")

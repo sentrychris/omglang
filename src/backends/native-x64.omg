@@ -825,6 +825,28 @@ proc x_movsd_xm(xmm, base, disp) {
     x_modrm_mem(xmm, base, disp, 0)
 }
 
+# qword [base + disp] := xmm (bit pattern)
+proc x_movsd_mx(base, disp, xmm) {
+    append(x_code, 242)
+    x_rex_mem(0, xmm, base)
+    x_bytes2(15, 17)
+    x_modrm_mem(xmm, base, disp, 0)
+}
+
+# oword [base + disp] := xmm (128-bit unaligned store)
+proc x_movups_mx(base, disp, xmm) {
+    x_rex_mem(0, xmm, base)
+    x_bytes2(15, 17)
+    x_modrm_mem(xmm, base, disp, 0)
+}
+
+# xmm := oword [base + disp] (128-bit unaligned load)
+proc x_movups_xm(xmm, base, disp) {
+    x_rex_mem(0, xmm, base)
+    x_bytes2(15, 16)
+    x_modrm_mem(xmm, base, disp, 0)
+}
+
 # Scalar double op with memory source: dst := dst <op> qword [base + disp].
 # Opcodes: 88 ADDSD, 92 SUBSD, 89 MULSD, 94 DIVSD, 81 SQRTSD.
 proc x_sse_rm(opcode, dst, base, disp) {
@@ -1199,6 +1221,7 @@ alloc gen_syms := {}           # name -> [base, disp] or ["label", label]
 alloc gen_os := "linux"
 alloc gen_symtab := []         # code offset, name, ... for every proc emitted
 alloc gen_trig := -1           # data offset of the constants rw_trig uses
+alloc gen_ffi_cb_tramp := -1   # label of the 64 static FFI callback trampolines
 
 # FNV-1a over the bytes, 32 bits, with bit 32 set so that 0 can mean
 # "not computed yet". rt_str_hash in the runtime computes the same.
@@ -1290,6 +1313,7 @@ alloc RW_INTRINSICS := {
     __flt: 2, __fle: 2, __feq: 2,
     __i2f: 1, __f2i: 1, __fsqrt: 1,
     __f64_to_f32: 1, __f32_to_f64: 1, __ffi_call: 4,
+    __ffi_cb_addr: 1, __ffi_cb_call_omg: 6,
     __fsin: 1, __fcos: 1, __ftan: 1, __flog: 1, __fpow: 2,
     __syscall: 7,
     __icall0: 1, __icall1: 2, __icall2: 3, __icall3: 4, __icall4: 5,
@@ -2035,6 +2059,75 @@ proc rw_ffi_call() {
     rw_push([RK_REG, RAX, 0])
 }
 
+# __ffi_cb_addr(slot): runtime address of static trampoline `slot` (0..63).
+proc rw_ffi_cb_addr() {
+    if gen_ffi_cb_tramp < 0 {
+        gen_ffi_cb_tramp := x_new_label()
+    }
+    rw_take_fixed([RCX])
+    x_shl_i(RCX, 4)
+    x_lea_label(RAX, gen_ffi_cb_tramp)
+    x_alu_rr(ALU_ADD, RAX, RCX)
+    rw_push([RK_REG, RAX, 0])
+}
+
+# __ffi_cb_call_omg(code_addr, closure, tags_ptr, vals_ptr, argc, ret_tag_ptr):
+# Invokes a compiled managed OMG proc from raw mode inside a try-catch barrier
+# so an OMG exception NEVER unwinds across foreign C stack frames.
+# Normal return: *ret_tag_ptr := RDX (tag), returns RAX (payload, owned).
+# Caught exception: *ret_tag_ptr := -1, returns RAX (owned error string T_STR).
+proc rw_ffi_cb_call_omg() {
+    rw_take_fixed([R8, R9, RSI, RDI, RCX, RDX])
+    alloc catch_lbl := x_new_label()
+    alloc done_lbl := x_new_label()
+    alloc loop_top := x_new_label()
+    alloc loop_done := x_new_label()
+    x_push(R12)
+    x_mov_rr(R12, RDX)
+    x_push(R8)
+    x_push(R9)
+    x_push(RSI)
+    x_push(RDI)
+    x_push(RCX)
+    x_lea_label(RAX, catch_lbl)
+    x_push(RAX)
+    x_lea(RAX, RSP, 48)
+    x_push(RAX)
+    x_push(RBP)
+    x_call(rw_need("rt_try_push"))
+    x_alu_ri(ALU_ADD, RSP, 24)
+    x_pop(RCX)
+    x_pop(RDI)
+    x_pop(RSI)
+    x_pop(R9)
+    x_pop(R8)
+    x_mov_ri(RAX, 0)
+    x_bind(loop_top)
+    x_alu_rr(ALU_CMP, RAX, RCX)
+    x_jcc(CC_GE, loop_done)
+    x_load_x(R11, RSI, RAX, 3, 0)
+    x_push(R11)
+    x_load_x(R11, RDI, RAX, 3, 0)
+    x_push(R11)
+    x_alu_ri(ALU_ADD, RAX, 1)
+    x_jmp(loop_top)
+    x_bind(loop_done)
+    x_mov_rr(R10, R9)
+    x_call_r(R8)
+    x_push(RAX)
+    x_push(RDX)
+    x_call(rw_need("rt_try_pop"))
+    x_pop(RDX)
+    x_pop(RAX)
+    x_store(R12, 0, RDX)
+    x_jmp(done_lbl)
+    x_bind(catch_lbl)
+    x_store_i(R12, 0, -1)
+    x_bind(done_lbl)
+    x_pop(R12)
+    rw_push([RK_REG, RAX, 0])
+}
+
 proc rw_const_text(what) {
     alloc e := rw_stack[rw_sp - 1]
     if e[0] != RK_STR {
@@ -2149,6 +2242,8 @@ proc rw_intrinsic(name) {
         return false
     }
     if name == "__ffi_call" { return rw_ffi_call() }
+    if name == "__ffi_cb_addr" { return rw_ffi_cb_addr() }
+    if name == "__ffi_cb_call_omg" { return rw_ffi_cb_call_omg() }
     if name == "__fsin" { return rw_trig(0) }
     if name == "__fcos" { return rw_trig(1) }
     if name == "__ftan" { return rw_trig(2) }
@@ -6565,6 +6660,146 @@ proc gen_stubs() {
     x_ret()
 }
 
+# 64 static C-ABI callback trampolines (16 bytes each) + shared dispatcher
+# calling raw-mode rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv).
+proc gen_ffi_cb_stubs() {
+    alloc dispatch := x_new_label()
+    x_bind(gen_ffi_cb_tramp)
+    append(gen_symtab, x_here())
+    append(gen_symtab, "ffi_cb_tramp_0")
+    alloc s := 0
+    loop s < 64 {
+        alloc start_pos := x_here()
+        x_bytes2(65, 186)                # 41 BA imm32: mov r10d, slot
+        x_u32(s)
+        x_jmp(dispatch)                  # E9 rel32: jmp ffi_cb_dispatch
+        loop x_here() - start_pos < 16 {
+            x_byte(144)                  # 90: nop (pad to 16 bytes)
+        }
+        s := s + 1
+    }
+    x_bind(dispatch)
+    append(gen_symtab, x_here())
+    append(gen_symtab, "ffi_cb_dispatch")
+    if gen_os == "windows" {
+        # Windows x64 ABI: args in RCX, RDX, R8, R9 / XMM0..XMM3 and [orig_rsp+40], [orig_rsp+48].
+        # Callee-saved: RBX, RBP, RDI, RSI, R12..R15 and full 128-bit XMM6..XMM15.
+        x_push(RBX)
+        x_push(RBP)
+        x_push(RDI)
+        x_push(RSI)
+        x_push(R12)
+        x_push(R13)
+        x_push(R14)
+        x_push(R15)
+        x_mov_rr(R12, RSP)
+        x_alu_ri(ALU_SUB, RSP, 288)
+        x_alu_ri(ALU_AND, RSP, -16)
+        # gp[0..5] at [rsp + 0..40], fp[0..5] at [rsp + 48..88], ret_out[0..1] at [rsp + 96..104]
+        x_store(RSP, 0, RCX)
+        x_store(RSP, 8, RDX)
+        x_store(RSP, 16, R8)
+        x_store(RSP, 24, R9)
+        x_load(RAX, R12, 104)
+        x_store(RSP, 32, RAX)
+        x_store(RSP, 80, RAX)
+        x_load(RAX, R12, 112)
+        x_store(RSP, 40, RAX)
+        x_store(RSP, 88, RAX)
+        x_movsd_mx(RSP, 48, 0)
+        x_movsd_mx(RSP, 56, 1)
+        x_movsd_mx(RSP, 64, 2)
+        x_movsd_mx(RSP, 72, 3)
+        x_store_i(RSP, 96, 0)
+        x_store_i(RSP, 104, 0)
+        # Save XMM6..XMM15 at [rsp + 112..271]
+        alloc xm := 6
+        loop xm < 16 {
+            x_movups_mx(RSP, 112 + (xm - 6) * 16, xm)
+            xm := xm + 1
+        }
+        x_mov_rr(R13, RSP)
+        x_byte(252)                      # cld
+        x_mov_ri(RBP, 0)                 # terminate frame-pointer walks at C boundary
+        x_alu_ri(ALU_SUB, RSP, 8)
+        x_push(R10)
+        x_push(R13)
+        x_lea(RAX, R13, 48)
+        x_push(RAX)
+        x_lea(RAX, R13, 96)
+        x_push(RAX)
+        x_push_i(0)
+        x_call(rw_need("rt_ffi_cb_dispatch"))
+        x_alu_ri(ALU_ADD, RSP, 48)
+        xm := 6
+        loop xm < 16 {
+            x_movups_xm(xm, R13, 112 + (xm - 6) * 16)
+            xm := xm + 1
+        }
+        x_load(RAX, R13, 96)
+        x_movsd_xm(0, R13, 104)
+        x_mov_rr(RSP, R12)
+        x_pop(R15)
+        x_pop(R14)
+        x_pop(R13)
+        x_pop(R12)
+        x_pop(RSI)
+        x_pop(RDI)
+        x_pop(RBP)
+        x_pop(RBX)
+        x_ret()
+    } else {
+        # Linux System V AMD64 ABI: GP args in RDI..R9, FP args in XMM0..XMM5.
+        # Callee-saved: RBX, RBP, R12..R15.
+        x_push(RBX)
+        x_push(RBP)
+        x_push(R12)
+        x_push(R13)
+        x_push(R14)
+        x_push(R15)
+        x_mov_rr(R12, RSP)
+        x_alu_ri(ALU_SUB, RSP, 128)
+        x_alu_ri(ALU_AND, RSP, -16)
+        x_store(RSP, 0, RDI)
+        x_store(RSP, 8, RSI)
+        x_store(RSP, 16, RDX)
+        x_store(RSP, 24, RCX)
+        x_store(RSP, 32, R8)
+        x_store(RSP, 40, R9)
+        x_movsd_mx(RSP, 48, 0)
+        x_movsd_mx(RSP, 56, 1)
+        x_movsd_mx(RSP, 64, 2)
+        x_movsd_mx(RSP, 72, 3)
+        x_movsd_mx(RSP, 80, 4)
+        x_movsd_mx(RSP, 88, 5)
+        x_store_i(RSP, 96, 0)
+        x_store_i(RSP, 104, 0)
+        x_mov_rr(R13, RSP)
+        x_byte(252)                      # cld
+        x_mov_ri(RBP, 0)                 # terminate frame-pointer walks at C boundary
+        x_alu_ri(ALU_SUB, RSP, 8)
+        x_push(R10)
+        x_push(R13)
+        x_lea(RAX, R13, 48)
+        x_push(RAX)
+        x_lea(RAX, R13, 96)
+        x_push(RAX)
+        x_push_i(1)
+        x_call(rw_need("rt_ffi_cb_dispatch"))
+        x_alu_ri(ALU_ADD, RSP, 48)
+        x_load(RAX, R13, 96)
+        x_movsd_xm(0, R13, 104)
+        x_mov_rr(RSP, R12)
+        x_pop(R15)
+        x_pop(R14)
+        x_pop(R13)
+        x_pop(R12)
+        x_pop(RBP)
+        x_pop(RBX)
+        x_ret()
+    }
+}
+
 # What the runtime needs to know about the program, as tables in the
 # data section. The runtime reaches them through __sym("program").
 proc gen_tables(main_end_label) {
@@ -6706,6 +6941,7 @@ proc generate(program, runtime, os, source_path) {
     gen_syms := {}
     gen_symtab := []
     gen_trig := -1
+    gen_ffi_cb_tramp := -1
     gen_os := os
     pe_imports := []
     pe_import_ix := {}
@@ -6740,6 +6976,10 @@ proc generate(program, runtime, os, source_path) {
 
     rw_emit_init()
     rw_emit_pending()
+    if gen_ffi_cb_tramp >= 0 {
+        gen_ffi_cb_stubs()
+        rw_emit_pending()
+    }
     if os == "linux" {
         return elf_image(entry)
     }
@@ -6762,6 +7002,7 @@ proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
     gen_syms := {}
     gen_symtab := []
     gen_trig := -1
+    gen_ffi_cb_tramp := -1
     gen_os := "bare"
     pe_imports := []
     pe_import_ix := {}

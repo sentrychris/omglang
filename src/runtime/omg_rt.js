@@ -1503,6 +1503,8 @@ const _omg_builtins = {
     ffi_free: omg_ffi_free,
     ffi_read: omg_ffi_read,
     ffi_write: omg_ffi_write,
+    ffi_callback: omg_ffi_callback,
+    ffi_callback_free: omg_ffi_callback_free,
 };
 
 // === Real-time terminal I/O (Node) =======================================
@@ -1696,6 +1698,12 @@ function omg_ffi_read(_ptr, _kind, _offset) {
 }
 function omg_ffi_write(_ptr, _kind, _offset, _val) {
     omg_panic('ValueError', 'ffi_write is not supported in the JS runtime');
+}
+function omg_ffi_callback(_sig, _fn) {
+    omg_panic('ValueError', 'ffi_callback is not supported in the JS runtime');
+}
+function omg_ffi_callback_free(_ptr) {
+    omg_panic('ValueError', 'ffi_callback_free is not supported in the JS runtime');
 }
 
 function omg_pty_spawn(_argv) {

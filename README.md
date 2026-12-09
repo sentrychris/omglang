@@ -9,8 +9,9 @@ languages get put together end-to-end.
 OMG has the usual stuff every language has — variables, math, strings,
 lists, dictionaries, conditionals, loops, functions, first-class classes
 and inheritance, pipes (`|>`), comprehensions, `try`/`except`/`finally`,
-files, native C FFI (zero-`libffi` dynamic library calls, heap buffers,
-and C structs), and a 17-module pure-OMG standard library — plus a
+files, native C FFI (zero-`libffi` dynamic library calls, re-entrant C
+callbacks, heap buffers, and C structs), and a 17-module pure-OMG
+standard library — plus a
 self-hosted compiler with a bytecode peephole optimizer and native
 x86-64 (with inline SSE2 floats), C, and JavaScript back ends. It exists
 so I could see what it takes to build a working programming language, all
@@ -90,7 +91,7 @@ C compiler, no linker and no other language involved.
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
 | Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
-| Native C FFI (`ffi_*`, `std/ffi`)            | ✓ via `--target c` (static ELF: memory ops only) | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ (`--target c`) |
+| Native C FFI (`ffi_*`, `std/ffi`)            | ✓ via `--target c` (static ELF: memory ops & callbacks) | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ (`--target c`) |
 
 OMG writes x86-64 machine code for Linux and Windows itself. Anywhere
 else it goes through C: `omg` there is built from one generated C file
@@ -957,7 +958,7 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make` / `from_list` with `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` (IPv6, userinfo, ports) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, inline tables, multiline strings, Unicode escapes, radix ints) |
-| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` for 0–6 arg closures, `close`), `Buffer`, `Struct` / `StructInstance` (64-bit C ABI alignment, inline arrays), `sizeof`, `alignof`, `libc` |
+| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` for 0–6 arg closures, `close`), `Buffer`, `Struct` / `StructInstance` (64-bit C ABI alignment, inline arrays), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), `sizeof`, `alignof`, `libc` |
 
 ```omg
 ;;;omg
@@ -1081,7 +1082,7 @@ Always available, no import needed.
 | `env_get(name)`                | value of environment variable `name` as a string, or `none` if unset |
 | `interrupted()`                | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
 | `executable_path()`            | path of the native OMG executable running the program, or `false` where there is none (in the browser) |
-| **Native C FFI**               | (zero-`libffi` dynamic C calls; full on Windows x64 and `--target c` on all OSes; static Linux ELF supports memory ops only; JS raises `ValueError`; see `std/ffi`) |
+| **Native C FFI**               | (10 builtins: zero-`libffi` dynamic C calls & 64-slot static callback trampolines; full on Windows x64, VM, and `--target c` on all OSes; static Linux ELF supports memory ops & callbacks while `ffi_open` raises `ValueError`; JS raises `ValueError`; see `std/ffi`) |
 | `ffi_open(path)`               | load a shared library (`.dll` via `LoadLibraryW`, `.so`/`.dylib` via `dlopen` on POSIX `--target c`); returns handle |
 | `ffi_sym(lib, name)`           | resolve an exported C symbol address (`GetProcAddress` / `dlsym`) as an int pointer |
 | `ffi_call(fn_ptr, sig, args)`  | call a C function with up to 6 typed args (`sig` = `"<ret>:<t0>,..."` with `void`, `i8`..`u64`, `f32`, `f64`, `ptr` [`none` → `NULL`, bytes → zero-copy `uint8_t*`], `str`) |
@@ -1090,6 +1091,8 @@ Always available, no import needed.
 | `ffi_free(ptr)`                | free memory from `ffi_alloc` (`0` is a no-op)         |
 | `ffi_read(ptr, kind, offset)`  | read typed scalar (`"i8"`..`"u64"`, `"f32"`, `"f64"`, `"ptr"`), `"cstr"`, or int byte count (returns byte list) at `ptr + offset` |
 | `ffi_write(ptr, kind, offset, value)` | write typed scalar, `"cstr"`, or `"bytes"` at `ptr + offset` |
+| `ffi_callback(sig, fn)`        | wrap any OMG proc, closure, or callable object (`__call__`) as a callable native C function pointer matching `sig` (up to 6 typed args; static 64-slot trampoline table, zero `libffi`, zero RWX/W^X JIT; re-entrant for `qsort`, Win32 `WndProc`, `EnumWindows`, C hooks) |
+| `ffi_callback_free(cb_ptr)`    | release a callback slot and its retained OMG callable (`0` is a no-op; unknown pointer raises `ValueError`) |
 | **Reflection**                 |                                                       |
 | `type_of(v)`                   | what kind of value `v` is, as an int: `0` none, `1` bool, `2` int, `3` float, `4` string, `5` list, `6` dict, `7` proc |
 | `call_builtin(name, args)`     | call a builtin by name (advanced)                     |
@@ -1296,6 +1299,13 @@ Some interesting starting points:
   stdlib (`msvcrt.dll`/`libc`), plus live Win32 `kernel32.dll` APIs
   (`GetTickCount64`, `GetSystemTime`, `GlobalMemoryStatusEx`) on Windows
   and `libc`/`libm` on POSIX.
+- [`examples/win32_window.omg`](examples/win32_window.omg): pure-OMG
+  native Win32 desktop GUI and graphics window using only `user32.dll`,
+  `gdi32.dll`, and `kernel32.dll` (zero external DLLs) — registers a real
+  OMG `WndProc` callback via `std/ffi`'s `ffi.Callback`, renders a live
+  32-bit BGRA framebuffer with `StretchDIBits`, handles interactive
+  mouse and keyboard input, and supports `--screenshot <out.ppm>`
+  headless capture mode.
 - [`examples/donut.omg`](examples/donut.omg): Andy Sloane's spinning 3D
   ASCII donut, ported to OMG. Exercises the float kit and ANSI-escape
   animation — build it with `omg --build` for a smooth spin.

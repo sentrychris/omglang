@@ -1,10 +1,11 @@
 #!/bin/bash
 # Tests for OMG's native C Foreign Function Interface:
 #   - raw FFI builtins (`ffi_open`, `ffi_sym`, `ffi_call`, `ffi_close`,
-#     `ffi_alloc`, `ffi_free`, `ffi_read`, `ffi_write`)
-#   - `std/ffi.omg` OOP wrapper (`Library`, `Buffer`, `Struct`, `StructInstance`)
-#   - live calls into a freshly compiled C shared library (`.dll` / `.so`)
-#   - `examples/ffi_demo.omg` end-to-end showcase
+#     `ffi_alloc`, `ffi_free`, `ffi_read`, `ffi_write`,
+#     `ffi_callback`, `ffi_callback_free`)
+#   - `std/ffi.omg` OOP wrapper (`Library`, `Buffer`, `Struct`, `StructInstance`, `Callback`)
+#   - live calls & callbacks into freshly compiled C shared libraries (`.dll` / `.so`) and `qsort`
+#   - `examples/ffi_demo.omg` & `examples/win32_window.omg` end-to-end showcases
 #   - catchable `ValueError` in JavaScript output and static Linux ELF.
 
 set -u
@@ -321,7 +322,7 @@ TypeError
 ValueError
 TypeError"
 
-section "FFI: JavaScript backend (all 8 builtins raise catchable ValueError)"
+section "FFI: JavaScript backend (all 10 builtins raise catchable ValueError)"
 
 if [ -n "$FFI_HAS_NODE" ]; then
     cat > "$TMPDIR_TEST/ffi_js_errors.omg" <<'EOF'
@@ -349,11 +350,15 @@ check(proc() { ffi_alloc(16) })
 check(proc() { ffi_free(1) })
 check(proc() { ffi_read(1, "i32", 0) })
 check(proc() { ffi_write(1, "i32", 0, 42) })
+check(proc() { ffi_callback("void:", proc() { return none }) })
+check(proc() { ffi_callback_free(1) })
 EOF
     if "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/ffi_js_errors.omg" "$TMPDIR_TEST/ffi_js_errors.js" >/dev/null 2>&1; then
         js_got=$(node "$TMPDIR_TEST/ffi_js_errors.js" 2>&1 | ffi_norm)
-        assert_eq "JS backend raises catchable ValueError for all 8 ffi_* builtins" \
+        assert_eq "JS backend raises catchable ValueError for all 10 ffi_* builtins" \
             "ValueError
+ValueError
+ValueError
 ValueError
 ValueError
 ValueError
@@ -460,6 +465,26 @@ alloc b_str := ffi.from_cstr("café 🚀")
 emit b_str.cstr()
 b_str.free()
 check(proc() { ffi.from_cstr("a\0b") })
+
+# 3b. UTF-16LE wide strings (Buffer.from_wstr / ffi.from_wstr / wstr())
+alloc bw_ascii := ffi.from_wstr("Win32")
+emit bw_ascii.size
+emit bw_ascii.bytes()
+emit bw_ascii.wstr()
+bw_ascii.free()
+check(proc() { bw_ascii.wstr() })
+
+alloc bw_empty := ffi.Buffer.from_wstr("")
+emit bw_empty.size
+emit bw_empty.bytes()
+emit length(bw_empty.wstr())
+bw_empty.free()
+
+alloc bw_uni := ffi.from_wstr("café 🚀")
+emit bw_uni.wstr()
+bw_uni.free()
+check(proc() { ffi.from_wstr("a\0b") })
+check(proc() { ffi.from_wstr(123) })
 
 # 4. Mixed-alignment C Struct layout & StructInstance
 alloc Rec := ffi.struct_def([
@@ -569,6 +594,16 @@ ValueError
 0
 café 🚀
 ValueError
+12
+[87, 0, 105, 0, 110, 0, 51, 0, 50, 0, 0, 0]
+Win32
+ValueError
+2
+[0, 0]
+0
+café 🚀
+ValueError
+TypeError
 true
 [0, 4, 8, 16]
 align=8 size=24
@@ -929,4 +964,483 @@ if [ -n "$FFI_CC" ] && [ "$FFI_DEFAULT_TARGET" != "c" ]; then
     else
         fail "examples/ffi_demo.omg (through C)" "failed to compile"
     fi
+fi
+
+section "FFI: callbacks lifecycle, slot reuse, errors & direct invocation"
+
+cat > "$TMPDIR_TEST/ffi_cb_lifecycle.omg" <<'EOF'
+;;;omg
+import "std/ffi" as ffi
+
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+
+proc check(f) {
+    try {
+        f()
+        emit "no-error"
+    } except e {
+        emit err_kind(e)
+    }
+}
+
+# 1. ffi_callback_free(0) is a safe no-op; bad pointers / types raise cleanly.
+emit ffi_callback_free(0) == none
+check(proc() { ffi_callback_free(123456) })
+check(proc() { ffi_callback_free("bad") })
+
+# 2. Validation errors on ffi_callback & ffi.Callback.
+check(proc() { ffi_callback(123, proc() { return 0 }) })
+check(proc() { ffi_callback("bad_sig", proc() { return 0 }) })
+check(proc() { ffi_callback("i32:void", proc(x) { return x }) })
+check(proc() { ffi_callback("i32:i32,i32,i32,i32,i32,i32,i32", proc(a, b, c, d, e, f, g) { return a }) })
+check(proc() { ffi_callback("i32:i32", 42) })
+check(proc() { ffi_callback("i32:i32", none) })
+check(proc() { ffi_callback("i32:i32,i32", proc(a) { return a }) })
+check(proc() { ffi.Callback("bad:i32", proc(x) { return x }) })
+
+# 3. Direct invocation of raw callback pointer & double-free detection.
+alloc raw_cb := ffi_callback("i32:i32,i32", proc(a, b) { return a * 10 + b })
+emit raw_cb != 0
+emit ffi_call(raw_cb, "i32:i32,i32", [4, 2])
+emit ffi_callback_free(raw_cb) == none
+check(proc() { ffi_callback_free(raw_cb) })
+
+# 4. OOP std/ffi.Callback + ffi.callback helper + idempotent free.
+alloc cb := ffi.callback("i32:i32", proc(x) { return x * x })
+emit cb is ffi.Callback
+emit cb.sig
+emit cb.ptr != 0
+emit cb.freed
+emit ffi_call(cb.ptr, "i32:i32", [9])
+cb.free()
+cb.free()
+emit f"{cb.freed} {cb.ptr} {cb.fn == none}"
+
+# 5. Reflective call_builtin dispatch.
+alloc rcb := call_builtin("ffi_callback", ["i32:", proc() { return 777 }])
+emit ffi_call(rcb, "i32:", [])
+emit call_builtin("ffi_callback_free", [rcb]) == none
+
+# 6. Slot reuse across 80 alloc/free cycles (> 64-slot static trampoline table).
+alloc sum := 0
+for i in 0..80 {
+    alloc k := i
+    alloc c := ffi.Callback("i32:i32", proc(x) { return x + k })
+    sum += ffi_call(c.ptr, "i32:i32", [1])
+    c.free()
+}
+emit sum
+EOF
+
+ffi_assert_native_paths "ffi_callback / ffi_callback_free / std/ffi.Callback lifecycle & 80x slot reuse" \
+    "$TMPDIR_TEST/ffi_cb_lifecycle.omg" \
+    "true
+ValueError
+TypeError
+TypeError
+ValueError
+ValueError
+ValueError
+TypeError
+TypeError
+TypeError
+ValueError
+true
+42
+true
+ValueError
+true
+i32:i32
+true
+false
+81
+true 0 true
+777
+true
+3240"
+
+section "FFI: real C qsort() with OMG capturing closure comparator"
+
+cat > "$TMPDIR_TEST/ffi_cb_qsort.omg" <<'EOF'
+;;;omg
+import "std/ffi" as ffi
+
+proc main() {
+    alloc crt := ffi.libc()
+    alloc arr := ffi.buffer(8 * 4)
+    alloc vals := [42, -7, 100, 3, 3, -99, 17, 0]
+    for i in 0..8 {
+        arr.write("i32", i * 4, vals[i])
+    }
+    alloc qsort := crt.bind("qsort", "void:ptr,u64,u64,ptr")
+    alloc dir := 1
+    alloc cmp_calls := 0
+    proc cmp(pa, pb) {
+        cmp_calls += 1
+        alloc a := ffi_read(pa, "i32", 0)
+        alloc b := ffi_read(pb, "i32", 0)
+        if a < b { return -1 * dir }
+        if a > b { return 1 * dir }
+        return 0
+    }
+    alloc cb := ffi.Callback("i32:ptr,ptr", cmp)
+    try {
+        qsort(arr.ptr, 8, 4, cb.ptr)
+        alloc asc := [arr.read("i32", i * 4) for i in 0..8]
+        emit asc
+
+        dir := -1
+        qsort(arr.ptr, 8, 4, cb.ptr)
+        alloc desc := [arr.read("i32", i * 4) for i in 0..8]
+        emit desc
+        emit cmp_calls > 0
+    } finally {
+        cb.free()
+        arr.free()
+        crt.close()
+    }
+}
+
+main()
+EOF
+
+ffi_assert_dl_paths "C qsort() sorting i32 array ascending & descending via capturing OMG closure" \
+    "$TMPDIR_TEST/ffi_cb_qsort.omg" \
+    "[-99, -7, 0, 3, 3, 17, 42, 100]
+[100, 42, 17, 3, 3, 0, -7, -99]
+true"
+
+section "FFI: compiled C shared library callback suite (0..6 args, floats, __call__, re-entrancy, exceptions)"
+
+if [ -n "$FFI_CC" ]; then
+    cat > "$TMPDIR_TEST/ffi_cblib.c" <<'EOF'
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef _WIN32
+#define OMG_EXPORT __declspec(dllexport)
+#else
+#define OMG_EXPORT __attribute__((visibility("default")))
+#endif
+
+OMG_EXPORT int32_t omg_cb_call0(int32_t (*fn)(void)) {
+    return fn();
+}
+
+OMG_EXPORT int32_t omg_cb_call1(int32_t (*fn)(int32_t), int32_t a) {
+    return fn(a);
+}
+
+OMG_EXPORT int32_t omg_cb_call2(int32_t (*fn)(int32_t, int32_t), int32_t a, int32_t b) {
+    return fn(a, b);
+}
+
+OMG_EXPORT int32_t omg_cb_call3(int32_t (*fn)(int32_t, int32_t, int32_t), int32_t a, int32_t b, int32_t c) {
+    return fn(a, b, c);
+}
+
+OMG_EXPORT int64_t omg_cb_wndproc4(
+    int64_t (*fn)(void*, uint32_t, uint64_t, int64_t),
+    void *hwnd, uint32_t msg, uint64_t wp, int64_t lp
+) {
+    return fn(hwnd, msg, wp, lp);
+}
+
+OMG_EXPORT int64_t omg_cb_call5(
+    int64_t (*fn)(int64_t, int64_t, int64_t, int64_t, int64_t),
+    int64_t base
+) {
+    return fn(base, base + 1, base + 2, base + 3, base + 4);
+}
+
+OMG_EXPORT int64_t omg_cb_call6(
+    int64_t (*fn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
+    int64_t base
+) {
+    return fn(base + 1, base + 2, base + 3, base + 4, base + 5, base + 6);
+}
+
+OMG_EXPORT double omg_cb_f64(double (*fn)(double, double), double a, double b) {
+    return fn(a, b);
+}
+
+OMG_EXPORT float omg_cb_f32(float (*fn)(float, float), float a, float b) {
+    return fn(a, b);
+}
+
+OMG_EXPORT double omg_cb_mix_fp(double (*fn)(int32_t, double, float), int32_t a, double b, float c) {
+    return fn(a, b, c);
+}
+
+OMG_EXPORT const char *omg_cb_str(const char *(*fn)(const char *), const char *in) {
+    return fn(in);
+}
+
+OMG_EXPORT void omg_cb_void_loop(void (*fn)(int32_t), int32_t n) {
+    for (int32_t i = 0; i < n; i++) {
+        fn(i);
+    }
+}
+
+OMG_EXPORT int32_t omg_cb_reenter(int32_t (*fn)(int32_t), int32_t depth) {
+    return fn(depth);
+}
+
+OMG_EXPORT int32_t omg_cb_throw(int32_t (*fn)(int32_t), int32_t x) {
+    int32_t r = fn(x);
+    return r + 100;
+}
+EOF
+
+    if [ -n "$OMG_WINDOWS" ]; then
+        FFI_CBLIB_PATH="$TMPDIR_TEST/ffi_cblib.dll"
+        cc_out=$("$FFI_CC" -shared -O2 "$TMPDIR_TEST/ffi_cblib.c" -o "$FFI_CBLIB_PATH" 2>&1)
+        cc_rc=$?
+    else
+        FFI_CBLIB_PATH="$TMPDIR_TEST/ffi_cblib.so"
+        cc_out=$("$FFI_CC" -shared -fPIC -O2 "$TMPDIR_TEST/ffi_cblib.c" -o "$FFI_CBLIB_PATH" 2>&1)
+        cc_rc=$?
+    fi
+
+    if [ "$cc_rc" != 0 ]; then
+        fail "compile C FFI callback test shared library" "$cc_out"
+    else
+        pass "compile C FFI callback test shared library ($FFI_CC)"
+
+        cat > "$TMPDIR_TEST/ffi_cb_clib_test.omg" <<'EOF'
+;;;omg
+import "std/ffi" as ffi
+
+class AffineCallable {
+    proc init(scale, bias) {
+        self.scale := scale
+        self.bias := bias
+    }
+    proc __call__(a, b) {
+        return (a + b) * self.scale + self.bias
+    }
+}
+
+proc err_kind(e) {
+    alloc i := str_find(e, ":")
+    if i < 0 { return e }
+    return e[0:i]
+}
+
+proc main() {
+    alloc lib := ffi.open(args[1])
+    alloc c0 := lib.bind("omg_cb_call0", "i32:ptr")
+    alloc c1 := lib.bind("omg_cb_call1", "i32:ptr,i32")
+    alloc c2 := lib.bind("omg_cb_call2", "i32:ptr,i32,i32")
+    alloc c3 := lib.bind("omg_cb_call3", "i32:ptr,i32,i32,i32")
+    alloc c4 := lib.bind("omg_cb_wndproc4", "i64:ptr,ptr,u32,u64,i64")
+    alloc c5 := lib.bind("omg_cb_call5", "i64:ptr,i64")
+    alloc c6 := lib.bind("omg_cb_call6", "i64:ptr,i64")
+    alloc cf64 := lib.bind("omg_cb_f64", "f64:ptr,f64,f64")
+    alloc cf32 := lib.bind("omg_cb_f32", "f32:ptr,f32,f32")
+    alloc cmix := lib.bind("omg_cb_mix_fp", "f64:ptr,i32,f64,f32")
+    alloc cstr := lib.bind("omg_cb_str", "str:ptr,str")
+    alloc cvoid := lib.bind("omg_cb_void_loop", "void:ptr,i32")
+    alloc creenter := lib.bind("omg_cb_reenter", "i32:ptr,i32")
+    alloc cthrow := lib.bind("omg_cb_throw", "i32:ptr,i32")
+
+    alloc cb0 := ffi.Callback("i32:", proc() { return 123 })
+    alloc cb1 := ffi.Callback("i32:i32", proc(a) { return a * 3 })
+    alloc cb2 := ffi.Callback("i32:i32,i32", proc(a, b) { return a - b })
+    alloc cb3 := ffi.Callback("i32:i32,i32,i32", proc(a, b, c) { return a * b + c })
+    alloc cb4 := ffi.Callback("i64:ptr,u32,u64,i64", proc(h, m, w, l) { return h + m + w + l })
+    alloc cb5 := ffi.Callback("i64:i64,i64,i64,i64,i64", proc(a, b, c, d, e) { return a + b + c + d + e })
+    alloc cb6 := ffi.Callback("i64:i64,i64,i64,i64,i64,i64", proc(a, b, c, d, e, f) { return a + b + c + d + e + f })
+    alloc cbf64 := ffi.Callback("f64:f64,f64", proc(a, b) { return a * b + 0.5 })
+    alloc cbf32 := ffi.Callback("f32:f32,f32", proc(a, b) { return a + b * 2.0 })
+    alloc cbmix := ffi.Callback("f64:i32,f64,f32", proc(a, b, c) { return a + b + c })
+    alloc cbstr := ffi.Callback("str:str", proc(s) { return "hi:" + s })
+    alloc seen := []
+    alloc cbvoid := ffi.Callback("void:i32", proc(i) { append(seen, i * i) })
+
+    # OOP callable class (__call__)
+    alloc affine := AffineCallable(10, 7)
+    alloc cboop := ffi.Callback("i32:i32,i32", affine)
+
+    # 6-deep re-entrant callback (OMG -> C -> OMG -> C -> ... 6 levels)
+    alloc re_cb_ptr := 0
+    alloc trace := []
+    proc nested_fn(d) {
+        append(trace, d)
+        if d <= 1 {
+            return 1
+        }
+        return d + creenter(re_cb_ptr, d - 1)
+    }
+    alloc cbre := ffi.Callback("i32:i32", nested_fn)
+    re_cb_ptr := cbre.ptr
+
+    # Callback that throws an exception (must unwind & surface catchably after ffi_call!)
+    alloc cbboom := ffi.Callback("i32:i32", proc(x) {
+        if x < 0 {
+            panic("boom-inside-cb")
+        }
+        if x == 0 {
+            return 1 // x
+        }
+        return x * 2
+    })
+
+    try {
+        emit c0(cb0.ptr)
+        emit c1(cb1.ptr, 14)
+        emit c2(cb2.ptr, 50, 8)
+        emit c3(cb3.ptr, 6, 7, 1)
+        emit c4(cb4.ptr, 1000, 15, 200, -15)
+        emit c5(cb5.ptr, 10)
+        emit c6(cb6.ptr, 100)
+        emit cf64(cbf64.ptr, 3.0, 4.5)
+        emit cf32(cbf32.ptr, 1.5, 2.25)
+        emit cmix(cbmix.ptr, 10, 2.5, 1.25)
+        emit cstr(cbstr.ptr, "omg")
+        cvoid(cbvoid.ptr, 5)
+        emit seen
+        emit c2(cboop.ptr, 3, 4)
+
+        # 6-deep re-entrancy: 6 + 5 + 4 + 3 + 2 + 1 = 21
+        emit creenter(cbre.ptr, 6)
+        emit trace
+
+        # Exception propagation from inside C callback + clean recovery afterwards
+        emit cthrow(cbboom.ptr, 5)
+        try {
+            cthrow(cbboom.ptr, -1)
+            emit "no-error"
+        } except e {
+            emit err_kind(e)
+        }
+        try {
+            cthrow(cbboom.ptr, 0)
+            emit "no-error"
+        } except e {
+            emit err_kind(e)
+        }
+        # Runtime remains completely healthy after caught callback exceptions!
+        emit cthrow(cbboom.ptr, 9)
+    } finally {
+        cbboom.free()
+        cbre.free()
+        cboop.free()
+        cbvoid.free()
+        cbstr.free()
+        cbmix.free()
+        cbf32.free()
+        cbf64.free()
+        cb6.free()
+        cb5.free()
+        cb4.free()
+        cb3.free()
+        cb2.free()
+        cb1.free()
+        cb0.free()
+        lib.close()
+    }
+}
+
+main()
+EOF
+
+        ffi_assert_dl_paths "C callbacks: 0..6 args, floats, str, void, __call__, 6-deep re-entrancy, exceptions" \
+            "$TMPDIR_TEST/ffi_cb_clib_test.omg" \
+            "123
+42
+42
+43
+1200
+60
+621
+14.0
+6.0
+13.75
+hi:omg
+[0, 1, 4, 9, 16]
+77
+21
+[6, 5, 4, 3, 2, 1]
+110
+RuntimeError
+ZeroDivisionError
+118" "$FFI_CBLIB_PATH"
+    fi
+else
+    echo "  skip  compiled C callback library tests (no C compiler found)"
+fi
+
+section "FFI: examples/win32_window.omg pure-OMG Win32 GUI showcase"
+
+assert_exit_code "examples/win32_window.omg passes --check" 0 \
+    "$OMG_NATIVE" --check "$REPO_ROOT/examples/win32_window.omg"
+
+if [ -n "$OMG_WINDOWS" ]; then
+    verify_win32_gui() {
+        local label="$1" out="$2" rc="$3" ppm="$4"
+        if [ "$rc" != 0 ]; then
+            fail "examples/win32_window.omg ($label)" "exit code $rc: $out"
+            return
+        fi
+        local problems=""
+        for pat in \
+            "OMG Pure-OMG Native Win32 GUI Showcase" \
+            "GDI paint passes completed: 4" \
+            "GDI pattern-brush blit verified: ok" \
+            "Rendered 4 frames (640x400)"; do
+            case "$out" in
+                *"$pat"*) ;;
+                *) problems="$problems
+      missing output: $pat" ;;
+            esac
+        done
+        local cb_n
+        cb_n=$(printf '%s\n' "$out" | sed -n 's/^Win32 WndProc callbacks handled: \([0-9][0-9]*\)$/\1/p')
+        if [ -z "$cb_n" ] || [ "$cb_n" -le 0 ] 2>/dev/null; then
+            problems="$problems
+      expected positive Win32 WndProc callbacks handled, got: '$cb_n'"
+        fi
+        if [ ! -f "$ppm" ]; then
+            problems="$problems
+      missing PPM screenshot: $ppm"
+        else
+            local hdr sz
+            hdr=$(head -n 3 "$ppm" | tr '\r\n' ' ')
+            sz=$(wc -c < "$ppm" | tr -d ' ')
+            if [ "$hdr" != "P6 640 400 255 " ]; then
+                problems="$problems
+      bad PPM header: '$hdr'"
+            fi
+            if [ "$sz" != "768015" ]; then
+                problems="$problems
+      bad PPM byte size: expected 768015, got $sz"
+            fi
+        fi
+        if [ -z "$problems" ]; then
+            pass "examples/win32_window.omg ($label, $cb_n WndProc callbacks, valid 640x400 PPM)"
+        else
+            fail "examples/win32_window.omg ($label)" "$problems"
+        fi
+    }
+
+    w32_vm_ppm="$TMPDIR_TEST/win32_vm.ppm"
+    w32_out=$("$OMG_NATIVE" "$REPO_ROOT/examples/win32_window.omg" --screenshot "$w32_vm_ppm" --frames 4 2>&1); w32_rc=$?
+    w32_out=$(printf '%s' "$w32_out" | ffi_norm)
+    verify_win32_gui "interpreted" "$w32_out" "$w32_rc" "$w32_vm_ppm"
+
+    w32_x64_ppm="$TMPDIR_TEST/win32_x64.ppm"
+    if "$OMG_NATIVE" --build "$REPO_ROOT/examples/win32_window.omg" "$TMPDIR_TEST/win32_window-built" >/dev/null 2>&1; then
+        w32_out=$(ffi_run_bin "$TMPDIR_TEST/win32_window-built" --screenshot "$w32_x64_ppm" --frames 4 2>&1); w32_rc=$?
+        w32_out=$(printf '%s' "$w32_out" | ffi_norm)
+        verify_win32_gui "built" "$w32_out" "$w32_rc" "$w32_x64_ppm"
+    else
+        fail "examples/win32_window.omg (built)" "failed to compile"
+    fi
+else
+    echo "  skip  examples/win32_window.omg live Win32 GUI checks (not Windows)"
 fi

@@ -1608,6 +1608,49 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'alloc p := ffi_alloc(16)\nffi_write(p, "u16", 0, 1000)\nffi_write(p, "bytes", 4, to_bytes([65, 66, 0]))\nemit ffi_read(p, "u16", 0)    # → 1000\nemit ffi_read(p, "cstr", 4)   # → AB\nffi_free(p)',
         see: ['ffi_read', 'ffi_alloc', 'ffi_free']
     }),
+    b({
+        name: 'ffi_callback',
+        category: 'C FFI',
+        signatures: ['ffi_callback(sig, fn)'],
+        params: [
+            { name: 'sig', doc: 'Type signature `"<ret>:<t0>,<t1>,..."` with up to 6 argument types (`void`, `i8`..`u64`, `f32`, `f64`, `ptr`, `str`).' },
+            { name: 'fn', doc: 'An OMG callable (proc, closure, or callable object) to invoke when native C code calls the returned pointer.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Wraps an OMG callable as a native C function pointer matching `sig`.',
+        details: 'Wrap an OMG callable (proc, closure, or callable object) as a native C function pointer (`int`) matching signature `sig` (`"<ret>:<t0>,<t1>,..."`, up to 6 typed args: `void`, `i8`..`u64`, `f32`, `f64`, `ptr`, `str`). Up to 64 active callbacks may be registered simultaneously; release with `ffi_callback_free(cb_ptr)`.',
+        returns: 'An int native C function pointer address.',
+        returnType: 'int',
+        raises: [
+            'TypeError: `sig` is not a string, or `fn` is not callable.',
+            'ValueError: `sig` is invalid, more than 6 argument types are given, all 64 callback slots are in use, or FFI callbacks are unavailable on this target (such as JavaScript).'
+        ],
+        platform: 'Supported on native Windows x86-64, VM, and `--target c` on all platforms; JavaScript raises `ValueError`.',
+        example: 'proc add(a, b) {\n    return a + b\n}\nalloc cb := ffi_callback("i32:i32,i32", add)\nemit ffi_call(cb, "i32:i32,i32", [10, 32])\nffi_callback_free(cb)',
+        runnable: false,
+        see: ['ffi_callback_free', 'ffi_call', 'ffi_sym']
+    }),
+    b({
+        name: 'ffi_callback_free',
+        category: 'C FFI',
+        signatures: ['ffi_callback_free(cb_ptr)'],
+        params: [
+            { name: 'cb_ptr', doc: 'A callback function pointer returned by `ffi_callback`, or `0` (no-op).' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Releases a native C callback slot allocated by `ffi_callback`.',
+        details: 'Release a native callback slot previously allocated by `ffi_callback` so the slot and referenced OMG callable can be reclaimed. Passing `0` is a no-op; passing an unknown pointer raises `ValueError`.',
+        returns: 'Nothing (`none`).',
+        returnType: 'none',
+        raises: [
+            'TypeError: `cb_ptr` is not an int.',
+            'ValueError: `cb_ptr` is not an active callback pointer, or FFI callbacks are unavailable on this target (such as JavaScript).'
+        ],
+        platform: 'Supported on native Windows x86-64, VM, and `--target c` on all platforms; JavaScript raises `ValueError`.',
+        example: 'proc on_tick(n) {\n    return n + 1\n}\nalloc cb := ffi_callback("i32:i32", on_tick)\nffi_callback_free(cb)\nffi_callback_free(0)',
+        runnable: false,
+        see: ['ffi_callback', 'ffi_call']
+    }),
 
     // --- Reflection ---------------------------------------------------------
     b({

@@ -5,11 +5,12 @@
 # Zero-dependency pure-OMG wrapper over OMG's native `ffi_*` builtins providing:
 #   - `sizeof(kind)`, `alignof(kind)`, `sig_arity(sig)` — 64-bit C ABI helpers
 #   - `Library`        — shared library handle with cached symbol lookup & exact-arity `bind()`
-#   - `Buffer`         — managed native heap memory with typed `read`/`write`, `bytes`, `cstr`
+#   - `Buffer`         — managed native heap memory with typed `read`/`write`, `bytes`, `cstr`, `wstr`
 #   - `Struct`         — automatic 64-bit C ABI struct layout (alignment, padding, inline arrays)
 #   - `StructInstance` — typed field access (`get`, `set`, `to_dict`) & owned/borrowed lifecycle
-#   - Top-level helpers: `open`, `buffer`, `from_bytes`, `from_cstr`, `struct_def`,
-#     `is_windows`, `libc`.
+#   - `Callback`       — managed native C function pointer wrapping an OMG callable
+#   - Top-level helpers: `open`, `buffer`, `from_bytes`, `from_cstr`, `from_wstr`,
+#     `struct_def`, `callback`, `is_windows`, `libc`.
 
 alloc _TYPE_SIZES := freeze({
     i8: 1,
@@ -238,6 +239,60 @@ class Buffer {
         return buf
     }
 
+    # Allocate a NUL-terminated UTF-16LE native wide-string buffer (Win32 `LPCWSTR`)
+    # from UTF-8 OMG string `s`, encoding BMP code points as single `u16` units and
+    # supplementary Unicode scalars (`> 0xFFFF`) as UTF-16 surrogate pairs.
+    # Raises TypeError if `s` is not a string, or ValueError if `s` contains NUL bytes.
+    static proc from_wstr(s) {
+        if type_of(s) != 4 {
+            _omg_vm_type_error_handle("ffi.Buffer.from_wstr: expected a string")
+        }
+        alloc raw := string_bytes(s)
+        alloc n := length(raw)
+        alloc out := to_bytes([])
+        alloc i := 0
+        loop i < n {
+            alloc b0 := raw[i]
+            if b0 == 0 {
+                _omg_vm_value_error_handle("ffi.Buffer.from_wstr: string cannot contain NUL bytes")
+            }
+            alloc cp := 0
+            if b0 < 0x80 {
+                cp := b0
+                i += 1
+            } elif (b0 & 0xE0) == 0xC0 and i + 1 < n {
+                cp := ((b0 & 0x1F) << 6) | (raw[i + 1] & 0x3F)
+                i += 2
+            } elif (b0 & 0xF0) == 0xE0 and i + 2 < n {
+                cp := ((b0 & 0x0F) << 12) | ((raw[i + 1] & 0x3F) << 6) | (raw[i + 2] & 0x3F)
+                i += 3
+            } elif (b0 & 0xF8) == 0xF0 and i + 3 < n {
+                cp := ((b0 & 0x07) << 18) | ((raw[i + 1] & 0x3F) << 12) | ((raw[i + 2] & 0x3F) << 6) | (raw[i + 3] & 0x3F)
+                i += 4
+            } else {
+                cp := b0
+                i += 1
+            }
+            if cp <= 0xFFFF {
+                append(out, cp & 0xFF)
+                append(out, (cp >> 8) & 0xFF)
+            } else {
+                alloc u := cp - 0x10000
+                alloc hi := 0xD800 + (u >> 10)
+                alloc lo := 0xDC00 + (u & 0x3FF)
+                append(out, hi & 0xFF)
+                append(out, (hi >> 8) & 0xFF)
+                append(out, lo & 0xFF)
+                append(out, (lo >> 8) & 0xFF)
+            }
+        }
+        append(out, 0)
+        append(out, 0)
+        alloc buf := Buffer(length(out))
+        ffi_write(buf.ptr, "bytes", 0, out)
+        return buf
+    }
+
     # Read a typed scalar, C string (`"cstr"`), or `kind` raw bytes at `offset`.
     proc read(kind, offset) {
         if self.freed {
@@ -272,6 +327,38 @@ class Buffer {
             _omg_vm_value_error_handle("ffi.Buffer.cstr: buffer has been freed")
         }
         return ffi_read(self.ptr, "cstr", 0)
+    }
+
+    # Read a NUL-terminated UTF-16LE wide string starting at offset 0 (up to `self.size` bytes).
+    proc wstr() {
+        if self.freed {
+            _omg_vm_value_error_handle("ffi.Buffer.wstr: buffer has been freed")
+        }
+        alloc parts := []
+        alloc off := 0
+        alloc limit := self.size - 1
+        loop off < limit {
+            alloc u := ffi_read(self.ptr, "u16", off)
+            off += 2
+            if u == 0 {
+                break
+            }
+            if u >= 0xD800 and u <= 0xDBFF and off < limit {
+                alloc lo := ffi_read(self.ptr, "u16", off)
+                if lo >= 0xDC00 and lo <= 0xDFFF {
+                    off += 2
+                    alloc cp := 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                    append(parts, chr(cp))
+                    continue
+                }
+            }
+            if u >= 0xD800 and u <= 0xDFFF {
+                append(parts, "\uFFFD")
+            } else {
+                append(parts, chr(u))
+            }
+        }
+        return list_join(parts, "")
     }
 
     # Release the underlying native allocation (idempotent).
@@ -525,6 +612,37 @@ class Struct {
     }
 }
 
+# Managed native C function pointer wrapping an OMG proc, closure, or callable object.
+# Backed by `ffi_callback` / `ffi_callback_free`.
+class Callback {
+    # Validate `sig` and register `fn` in a native callback trampoline slot.
+    proc init(sig, fn) {
+        alloc arity := sig_arity(sig)
+        if arity > 6 {
+            _omg_vm_value_error_handle(f"ffi.Callback: at most 6 arguments are supported, got {arity}")
+        }
+        alloc p := ffi_callback(sig, fn)
+        self.sig := sig
+        self.ptr := p
+        self.fn := fn
+        self.freed := false
+    }
+
+    # Release the underlying native callback slot and retained callable (idempotent).
+    proc free() {
+        if not self.freed {
+            alloc p := self.ptr
+            self.freed := true
+            self.fn := none
+            self.ptr := 0
+            if p != 0 {
+                ffi_callback_free(p)
+            }
+        }
+        return none
+    }
+}
+
 # --- Top-level convenience helpers ------------------------------------------
 
 # Open a shared library and return a `Library` wrapper.
@@ -547,9 +665,19 @@ proc from_cstr(s) {
     return Buffer.from_cstr(s)
 }
 
+# Create a NUL-terminated UTF-16LE wide-string `Buffer` (Win32 `LPCWSTR`) from OMG string `s`.
+proc from_wstr(s) {
+    return Buffer.from_wstr(s)
+}
+
 # Define a C ABI `Struct` layout from field descriptors.
 proc struct_def(fields) {
     return Struct(fields)
+}
+
+# Wrap an OMG callable `fn` as a native C function pointer matching `sig`.
+proc callback(sig, fn) {
+    return Callback(sig, fn)
 }
 
 # Detect whether the host OS is Windows.

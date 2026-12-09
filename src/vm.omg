@@ -1082,6 +1082,14 @@ proc step_inner() {
             vm_push(7)
             return false
         }
+        if bname == "ffi_callback" {
+            vm_push(vm_builtin_ffi_callback(bargs))
+            return false
+        }
+        if bname == "call_builtin" and bargc == 2 and ("" + bargs[0]) == bargs[0] and bargs[0] == "ffi_callback" {
+            vm_push(vm_builtin_ffi_callback(bargs[1]))
+            return false
+        }
         vm_push(call_builtin(bname, bargs))
         return false
     }
@@ -1173,6 +1181,253 @@ proc run() {
             }
         }
     }
+}
+
+# === Native C FFI callback bridge =========================================
+# Guest procs/closures/callables live in VM dicts, not host closures. When a
+# guest program calls `ffi_callback(sig, fn)`, wrap `fn` in an exact-arity
+# host closure that saves outer VM state, runs `fn` inside an isolated inner
+# step loop (supporting arbitrary nested/re-entrant callbacks), and restores
+# outer VM state on return or error.
+
+proc vm_ffi_is_space(ch) {
+    return ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+}
+
+proc vm_ffi_trim(s) {
+    alloc lo := 0
+    alloc hi := length(s)
+    loop lo < hi and vm_ffi_is_space(s[lo]) {
+        lo := lo + 1
+    }
+    loop hi > lo and vm_ffi_is_space(s[hi - 1]) {
+        hi := hi - 1
+    }
+    return s[lo:hi]
+}
+
+proc vm_ffi_is_valid_type(t, allow_void) {
+    if t == "void" { return allow_void }
+    return t == "i8" or t == "u8" or t == "i16" or t == "u16" or t == "i32" or t == "u32" or t == "i64" or t == "u64" or t == "f32" or t == "f64" or t == "ptr" or t == "str"
+}
+
+proc vm_ffi_parse_sig_argc(sig) {
+    if ("" + sig) != sig {
+        panic("TypeError: ffi_callback() expects (sig: str, fn: callable)")
+    }
+    alloc n := length(sig)
+    alloc colon := -1
+    alloc i := 0
+    loop i < n {
+        alloc ch := sig[i]
+        if ascii(ch) == 0 {
+            panic("ValueError: ffi_callback: signature cannot contain NUL bytes")
+        }
+        if ch == ":" and colon < 0 {
+            colon := i
+        }
+        i := i + 1
+    }
+    if colon < 0 {
+        panic("ValueError: ffi_callback: signature must have '<ret>:<args>' format")
+    }
+    alloc ret_s := vm_ffi_trim(sig[0:colon])
+    if vm_ffi_is_valid_type(ret_s, true) == false {
+        panic("ValueError: ffi_callback: unknown return type in signature")
+    }
+    alloc args_s := vm_ffi_trim(sig[colon + 1:])
+    if length(args_s) == 0 {
+        return 0
+    }
+    alloc argc := 0
+    alloc start := 0
+    alloc alen := length(args_s)
+    alloc k := 0
+    loop k <= alen {
+        if k == alen or args_s[k] == "," {
+            if argc >= 6 {
+                panic("ValueError: ffi_callback: at most 6 arguments are supported")
+            }
+            alloc at_s := vm_ffi_trim(args_s[start:k])
+            if vm_ffi_is_valid_type(at_s, false) == false {
+                panic("ValueError: ffi_callback: invalid argument type in signature")
+            }
+            argc := argc + 1
+            start := k + 1
+        }
+        k := k + 1
+    }
+    return argc
+}
+
+proc vm_invoke_callback(callable, call_args) {
+    # Unwrap callable and validate target + arity BEFORE mutating any VM state.
+    alloc cur := callable
+    alloc hops := 0
+    loop is_vm_closure(cur) == false and dict_has(cur, "__call__") {
+        if hops >= 16 {
+            panic("TypeError: __call__ chain too deep")
+        }
+        cur := cur["__call__"]
+        hops := hops + 1
+    }
+    alloc fname := cur
+    alloc captured_env := vm_none
+    alloc self_closure := false
+    if is_vm_closure(cur) {
+        alloc cinfo := cur["__omg_closure__"]
+        fname := cinfo[0]
+        captured_env := cinfo[1]
+        self_closure := cur
+    } elif ("" + cur) != cur {
+        panic("TypeError: cannot call non-function value")
+    }
+    if dict_has(vm_funcs, fname) == false {
+        panic("TypeError: ffi_callback: function '" + fname + "' is not defined")
+    }
+    alloc fparams := vm_funcs[fname][0]
+    if length(fparams) != length(call_args) {
+        panic("TypeError: function '" + fname + "' expects " + length(fparams) + " arguments, got " + length(call_args))
+    }
+
+    # Save outer VM execution state for safe re-entrant / nested callbacks.
+    alloc saved_pc := vm_pc
+    alloc saved_env := vm_env
+    alloc saved_stack_top := vm_stack_top
+    alloc saved_env_stack_top := vm_env_stack_top
+    alloc saved_ret_stack_top := vm_ret_stack_top
+    alloc saved_frames_top := vm_frames_top
+    alloc saved_block_stack := vm_block_stack
+    alloc saved_halted := vm_halted
+    alloc saved_pending := vm_pending_error
+    alloc saved_err_pc := vm_err_pc
+
+    vm_block_stack := []
+    vm_halted := false
+    vm_pending_error := ""
+
+    alloc target_ret_depth := vm_ret_stack_top
+    vm_pc := -1
+    vm_invoke(fname, call_args, captured_env, self_closure)
+    if vm_frames_top >= length(vm_frames) {
+        vm_frames := vm_grown(vm_frames)
+    }
+    vm_frames[vm_frames_top] := [fname, saved_err_pc]
+    vm_frames_top := vm_frames_top + 1
+
+    alloc cb_err := ""
+    loop vm_halted == false and vm_ret_stack_top > target_ret_depth and vm_pc >= 0 and vm_pc < length(vm_code) {
+        try {
+            loop vm_halted == false and vm_ret_stack_top > target_ret_depth and vm_pc >= 0 and vm_pc < length(vm_code) {
+                vm_err_pc := vm_pc
+                step_inner()
+            }
+        } except err {
+            alloc prefix := "RuntimeError: "
+            alloc le := length(err)
+            alloc lp := length(prefix)
+            if le >= lp and err[0:lp] == prefix {
+                vm_pending_error := err[lp:]
+            } else {
+                vm_pending_error := err
+            }
+        }
+        if length(vm_pending_error) > 0 {
+            alloc err_msg := vm_pending_error
+            vm_pending_error := ""
+            if length(vm_block_stack) > 0 {
+                unwind_to_block(err_msg)
+            } else {
+                cb_err := err_msg
+                vm_halted := true
+            }
+        }
+    }
+
+    alloc result := vm_none
+    if length(cb_err) == 0 and vm_stack_top > saved_stack_top {
+        result := vm_pop()
+    }
+
+    # Unconditionally restore outer VM state.
+    vm_pc := saved_pc
+    vm_env := saved_env
+    vm_stack_top := saved_stack_top
+    vm_env_stack_top := saved_env_stack_top
+    vm_ret_stack_top := saved_ret_stack_top
+    vm_frames_top := saved_frames_top
+    vm_block_stack := saved_block_stack
+    vm_halted := saved_halted
+    vm_pending_error := saved_pending
+    vm_err_pc := saved_err_pc
+
+    if length(cb_err) > 0 {
+        panic(cb_err)
+    }
+    return result
+}
+
+proc vm_make_host_cb(guest_fn, argc) {
+    if argc == 0 {
+        proc cb0() { return vm_invoke_callback(guest_fn, []) }
+        return cb0
+    }
+    if argc == 1 {
+        proc cb1(a0) { return vm_invoke_callback(guest_fn, [a0]) }
+        return cb1
+    }
+    if argc == 2 {
+        proc cb2(a0, a1) { return vm_invoke_callback(guest_fn, [a0, a1]) }
+        return cb2
+    }
+    if argc == 3 {
+        proc cb3(a0, a1, a2) { return vm_invoke_callback(guest_fn, [a0, a1, a2]) }
+        return cb3
+    }
+    if argc == 4 {
+        proc cb4(a0, a1, a2, a3) { return vm_invoke_callback(guest_fn, [a0, a1, a2, a3]) }
+        return cb4
+    }
+    if argc == 5 {
+        proc cb5(a0, a1, a2, a3, a4) { return vm_invoke_callback(guest_fn, [a0, a1, a2, a3, a4]) }
+        return cb5
+    }
+    proc cb6(a0, a1, a2, a3, a4, a5) { return vm_invoke_callback(guest_fn, [a0, a1, a2, a3, a4, a5]) }
+    return cb6
+}
+
+proc vm_builtin_ffi_callback(bargs) {
+    if length(bargs) != 2 {
+        panic("TypeError: ffi_callback() expects 2 arguments")
+    }
+    alloc sig := bargs[0]
+    alloc fn := bargs[1]
+    alloc argc := vm_ffi_parse_sig_argc(sig)
+    # Validate callability and arity upfront.
+    alloc cur := fn
+    alloc hops := 0
+    loop is_vm_closure(cur) == false and dict_has(cur, "__call__") {
+        if hops >= 16 {
+            panic("TypeError: __call__ chain too deep")
+        }
+        cur := cur["__call__"]
+        hops := hops + 1
+    }
+    alloc fname := cur
+    if is_vm_closure(cur) {
+        fname := cur["__omg_closure__"][0]
+    } elif ("" + cur) != cur {
+        panic("TypeError: ffi_callback() expects a callable function")
+    }
+    if dict_has(vm_funcs, fname) == false {
+        panic("TypeError: ffi_callback: function '" + fname + "' is not defined")
+    }
+    alloc fparams := vm_funcs[fname][0]
+    if length(fparams) != argc {
+        panic("TypeError: function '" + fname + "' expects " + length(fparams) + " arguments, got " + argc)
+    }
+    alloc wrapper := vm_make_host_cb(fn, argc)
+    return call_builtin("ffi_callback", [sig, wrapper])
 }
 
 # === REPL helpers =========================================================

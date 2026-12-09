@@ -515,7 +515,7 @@ OMG ships 17 zero-dependency pure-OMG standard library modules:
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
 | `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers) |
-| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), plus `sizeof`, `alignof`, `libc` |
+| `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), plus `sizeof`, `alignof`, `libc` |
 
 ## Errors
 
@@ -542,8 +542,8 @@ OMG ships 17 zero-dependency pure-OMG standard library modules:
 
 ## Builtins
 
-Always available, no import. Calls to them compile to one `BUILTIN`
-instruction. The authoritative list is `cc_builtins` in
+Always available, no import (106 builtins total). Calls to them compile
+to one `BUILTIN` instruction. The authoritative list is `cc_builtins` in
 `src/compiler.omg`. A user proc with a builtin's name does **not**
 override it (see [pitfalls.md](pitfalls.md)).
 
@@ -654,6 +654,9 @@ or built to machine code; programs built through C raise ValueError. Details: [`
 
 ### Native C FFI
 
+10 builtins covering dynamic shared-library loading, raw heap buffers,
+typed memory access, and re-entrant C callbacks:
+
 | Call | Result |
 | ---- | ------ |
 | `ffi_open(path)` | load a shared library (`.dll` via `LoadLibraryW` on Windows; `.so`/`.dylib` via `dlopen` on POSIX `--target c`) and return an Int handle; failure raises ValueError |
@@ -664,22 +667,28 @@ or built to machine code; programs built through C raise ValueError. Details: [`
 | `ffi_free(ptr)` | free memory from `ffi_alloc` (`0` is a no-op); returns `none` |
 | `ffi_read(ptr, kind, offset)` | read at `ptr + offset`: typed scalar (`"i8"`..`"u64"`, `"f32"`, `"f64"`, `"ptr"`), `"cstr"` (NUL-terminated string), or an Int byte count (returns a byte list) |
 | `ffi_write(ptr, kind, offset, value)` | write at `ptr + offset`: typed scalar (`"i8"`..`"u64"`, `"f32"`, `"f64"`, `"ptr"`), `"cstr"`, or `"bytes"` (byte list); returns `none` |
+| `ffi_callback(sig, fn)` | wrap any OMG proc, closure, or callable object (`__call__`) as a callable native C function pointer matching `sig` (`"<ret>:<t0>,<t1>,..."`, up to 6 typed args) and return its Int pointer; backed by a static 64-slot trampoline table (zero `libffi`, zero RWX/W^X JIT) with full re-entrancy (`qsort`, Win32 `WndProc`, `EnumWindows`, C event hooks) |
+| `ffi_callback_free(cb_ptr)` | release a callback slot from `ffi_callback` and its retained OMG callable (`0` is a no-op; unknown pointer raises ValueError); returns `none` |
 
 Platform notes:
 - **Windows x86-64 (`--build`) & Windows VM (`bin/omg.exe`)**: full C FFI
-  via `LoadLibraryW`/`GetProcAddress`/`FreeLibrary`, `HeapAlloc`/`HeapFree`,
-  and zero-`libffi` raw-mode ABI dispatch.
+  (all 10 builtins) via `LoadLibraryW`/`GetProcAddress`/`FreeLibrary`,
+  `HeapAlloc`/`HeapFree`, zero-`libffi` raw-mode ABI dispatch, and a
+  static 64-slot callback trampoline table.
 - **C back end (`--build --target c` on Windows, Linux, macOS)**: full C
-  FFI (`LoadLibraryW`/`dlopen` with `-ldl` on POSIX; zero-`libffi` dispatch
-  for Windows x64, System V AMD64, and AArch64).
+  FFI including callbacks (`LoadLibraryW`/`dlopen` with `-ldl` on POSIX;
+  zero-`libffi` dispatch and static trampoline pools for Windows x64,
+  System V AMD64, and AArch64).
 - **Static Linux x86-64 ELF (`--build` on Linux)**: `ffi_alloc`,
-  `ffi_free`, `ffi_read`, and `ffi_write` work natively; `ffi_open` and
-  `ffi_sym` raise a catchable `ValueError` pointing to `--target c`
-  because static Linux ELF executables have no `PT_INTERP`/dynamic loader.
-- **JavaScript (`--emit-js` / browser)**: all 8 `ffi_*` builtins raise a
+  `ffi_free`, `ffi_read`, `ffi_write`, `ffi_callback`, and
+  `ffi_callback_free` work natively; `ffi_open` and `ffi_sym` raise a
+  catchable `ValueError` pointing to `--target c` because static Linux
+  ELF executables have no `PT_INTERP`/dynamic loader (use `--target c`
+  for full shared-library + callback support).
+- **JavaScript (`--emit-js` / browser)**: all 10 `ffi_*` builtins raise a
   catchable `ValueError`.
-- Higher-level OOP wrappers (`Library`, `Buffer`, ABI-aligned `Struct`)
-  live in `std/ffi`.
+- Higher-level OOP wrappers (`Library`, `Buffer`, ABI-aligned `Struct`,
+  and `Callback`) live in `std/ffi`.
 
 ### Not builtins but special
 
