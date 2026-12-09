@@ -2552,6 +2552,497 @@ proc bi_audio_close(t, h) {
     return 0
 }
 
+# --- native C FFI ------------------------------------------------------------
+
+alloc FFI_VOID := 0
+alloc FFI_I8   := 1
+alloc FFI_U8   := 2
+alloc FFI_I16  := 3
+alloc FFI_U16  := 4
+alloc FFI_I32  := 5
+alloc FFI_U32  := 6
+alloc FFI_I64  := 7
+alloc FFI_U64  := 8
+alloc FFI_PTR  := 9
+alloc FFI_STR  := 10
+alloc FFI_F32  := 11
+alloc FFI_F64  := 12
+
+proc rt_str_has_nul(s) {
+    alloc p := s + S_DATA
+    alloc n := __peek64(s + S_BYTES)
+    alloc i := 0
+    loop i < n {
+        if __peek8(p + i) == 0 {
+            return 1
+        }
+        i := i + 1
+    }
+    return 0
+}
+
+proc rt_ffi_parse_type(p, n) {
+    loop n > 0 and rt_is_space(__peek8(p)) {
+        p := p + 1
+        n := n - 1
+    }
+    loop n > 0 and rt_is_space(__peek8(p + n - 1)) {
+        n := n - 1
+    }
+    if n == 2 {
+        alloc c0 := __peek8(p)
+        alloc c1 := __peek8(p + 1)
+        if c0 == 105 and c1 == 56 { return FFI_I8 }
+        if c0 == 117 and c1 == 56 { return FFI_U8 }
+        return -1
+    }
+    if n == 3 {
+        alloc c0 := __peek8(p)
+        alloc c1 := __peek8(p + 1)
+        alloc c2 := __peek8(p + 2)
+        if c0 == 105 and c1 == 49 and c2 == 54 { return FFI_I16 }
+        if c0 == 117 and c1 == 49 and c2 == 54 { return FFI_U16 }
+        if c0 == 105 and c1 == 51 and c2 == 50 { return FFI_I32 }
+        if c0 == 117 and c1 == 51 and c2 == 50 { return FFI_U32 }
+        if c0 == 105 and c1 == 54 and c2 == 52 { return FFI_I64 }
+        if c0 == 117 and c1 == 54 and c2 == 52 { return FFI_U64 }
+        if c0 == 102 and c1 == 51 and c2 == 50 { return FFI_F32 }
+        if c0 == 102 and c1 == 54 and c2 == 52 { return FFI_F64 }
+        if c0 == 112 and c1 == 116 and c2 == 114 { return FFI_PTR }
+        if c0 == 115 and c1 == 116 and c2 == 114 { return FFI_STR }
+        return -1
+    }
+    if n == 4 {
+        if __peek8(p) == 118 and __peek8(p + 1) == 111 and __peek8(p + 2) == 105 and __peek8(p + 3) == 100 {
+            return FFI_VOID
+        }
+    }
+    return -1
+}
+
+proc rt_ffi_parse_sig(sig, arg_tys) {
+    if rt_str_has_nul(sig) {
+        return -1
+    }
+    alloc p := sig + S_DATA
+    alloc slen := __peek64(sig + S_BYTES)
+    alloc colon := -1
+    alloc i := 0
+    loop i < slen {
+        if __peek8(p + i) == 58 {
+            colon := i
+            break
+        }
+        i := i + 1
+    }
+    if colon < 0 {
+        return -1
+    }
+    alloc ret_ty := rt_ffi_parse_type(p, colon)
+    if ret_ty < 0 {
+        return -2
+    }
+    alloc ap := p + colon + 1
+    alloc alen := slen - colon - 1
+    loop alen > 0 and rt_is_space(__peek8(ap)) {
+        ap := ap + 1
+        alen := alen - 1
+    }
+    loop alen > 0 and rt_is_space(__peek8(ap + alen - 1)) {
+        alen := alen - 1
+    }
+    if alen == 0 {
+        return ret_ty * 16
+    }
+    alloc n_sig := 0
+    alloc start := 0
+    alloc k := 0
+    loop k <= alen {
+        if k == alen or __peek8(ap + k) == 44 {
+            if n_sig >= 6 {
+                return -3
+            }
+            alloc aty := rt_ffi_parse_type(ap + start, k - start)
+            if aty <= 0 {
+                return -4
+            }
+            __poke64(arg_tys + n_sig * 8, aty)
+            n_sig := n_sig + 1
+            start := k + 1
+        }
+        k := k + 1
+    }
+    return ret_ty * 16 + n_sig
+}
+
+proc rt_ffi_cleanup(buf) {
+    alloc i := 0
+    loop i < 6 {
+        alloc p := __peek64(buf + 192 + i * 8)
+        if p != 0 {
+            rt_free(p, __peek64(buf + 240 + i * 8))
+        }
+        i := i + 1
+    }
+    rt_free(buf, 288)
+    return 0
+}
+
+proc bi_ffi_open(pt, path) {
+    if pt != T_STR {
+        return rt_type_error("ffi_open() expects (path: str)")
+    }
+    if __peek64(path + S_BYTES) == 0 or rt_str_has_nul(path) {
+        return rt_value_error("ffi_open: path must be a non-empty string without NUL bytes")
+    }
+    alloc h := os_ffi_open(path)
+    if h == -1 {
+        return rt_value_error("ffi_open requires --target c on Linux (static ELF has no dynamic linker)")
+    }
+    if h == 0 {
+        return rt_throw3("ValueError", "ffi_open: cannot load '", T_STR, path, "'")
+    }
+    rt_tag := T_INT
+    return h
+}
+
+proc bi_ffi_sym(lt, lib, nt, name) {
+    if lt != T_INT or nt != T_STR {
+        return rt_type_error("ffi_sym() expects (lib: int, name: str)")
+    }
+    if lib == 0 {
+        return rt_value_error("ffi_sym: library handle is null")
+    }
+    if __peek64(name + S_BYTES) == 0 or rt_str_has_nul(name) {
+        return rt_value_error("ffi_sym: symbol name must be a non-empty string without NUL bytes")
+    }
+    alloc fn := os_ffi_sym(lib, name)
+    if fn == -1 {
+        return rt_value_error("ffi_sym requires --target c on Linux (static ELF has no dynamic linker)")
+    }
+    if fn == 0 {
+        return rt_throw3("ValueError", "ffi_sym: symbol '", T_STR, name, "' not found")
+    }
+    rt_tag := T_INT
+    return fn
+}
+
+proc bi_ffi_close(lt, lib) {
+    if lt != T_INT {
+        return rt_type_error("ffi_close() expects (lib: int)")
+    }
+    if lib != 0 {
+        os_ffi_close(lib)
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
+proc bi_ffi_alloc(st, size) {
+    if st != T_INT {
+        return rt_type_error("ffi_alloc() expects (size: int)")
+    }
+    if size <= 0 or size > 268435456 {
+        return rt_value_error("ffi_alloc: size must be between 1 and 268435456")
+    }
+    alloc p := os_ffi_alloc(size)
+    if p == 0 {
+        return rt_value_error("ffi_alloc: allocation failed")
+    }
+    rt_tag := T_INT
+    return p
+}
+
+proc bi_ffi_free(pt, ptr) {
+    if pt != T_INT {
+        return rt_type_error("ffi_free() expects (ptr: int)")
+    }
+    if ptr != 0 {
+        os_ffi_free(ptr)
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
+proc bi_ffi_read(pt, ptr, kt, kind, ot, offset) {
+    if pt != T_INT or ot != T_INT or (kt != T_STR and kt != T_INT) {
+        return rt_type_error("ffi_read() expects (ptr: int, kind: str | int, offset: int)")
+    }
+    if ptr == 0 {
+        return rt_value_error("ffi_read: null pointer")
+    }
+    if offset < 0 {
+        return rt_value_error("ffi_read: offset must be non-negative")
+    }
+    alloc addr := ptr + offset
+    if kt == T_INT {
+        if kind < 0 or kind > 67108864 {
+            return rt_value_error("ffi_read: byte count must be between 0 and 67108864")
+        }
+        rt_tag := T_BYTES
+        return rt_bytes_from(addr, kind)
+    }
+    if rt_str_eq(kind, "i8") {
+        rt_tag := T_INT
+        return (__peek8(addr) << 56) >> 56
+    }
+    if rt_str_eq(kind, "u8") {
+        rt_tag := T_INT
+        return __peek8(addr)
+    }
+    if rt_str_eq(kind, "i16") {
+        rt_tag := T_INT
+        return (__peek16(addr) << 48) >> 48
+    }
+    if rt_str_eq(kind, "u16") {
+        rt_tag := T_INT
+        return __peek16(addr)
+    }
+    if rt_str_eq(kind, "i32") {
+        rt_tag := T_INT
+        return (__peek32(addr) << 32) >> 32
+    }
+    if rt_str_eq(kind, "u32") {
+        rt_tag := T_INT
+        return __peek32(addr)
+    }
+    if rt_str_eq(kind, "i64") or rt_str_eq(kind, "u64") or rt_str_eq(kind, "ptr") {
+        rt_tag := T_INT
+        return __peek64(addr)
+    }
+    if rt_str_eq(kind, "f32") {
+        rt_tag := T_FLOAT
+        return __f32_to_f64(__peek32(addr))
+    }
+    if rt_str_eq(kind, "f64") {
+        rt_tag := T_FLOAT
+        return __peek64(addr)
+    }
+    if rt_str_eq(kind, "cstr") {
+        rt_tag := T_STR
+        return rt_str_from_c(addr)
+    }
+    return rt_throw3("ValueError", "ffi_read: unknown type '", T_STR, kind, "'")
+}
+
+proc bi_ffi_write(pt, ptr, kt, kind, ot, offset, vt, val) {
+    if pt != T_INT or kt != T_STR or ot != T_INT {
+        return rt_type_error("ffi_write() expects (ptr: int, kind: str, offset: int, value)")
+    }
+    if ptr == 0 {
+        return rt_value_error("ffi_write: null pointer")
+    }
+    if offset < 0 {
+        return rt_value_error("ffi_write: offset must be non-negative")
+    }
+    alloc addr := ptr + offset
+    if rt_str_eq(kind, "i8") or rt_str_eq(kind, "u8") {
+        if vt != T_INT { return rt_type_error("ffi_write: expected int for i8/u8") }
+        __poke8(addr, val)
+    } elif rt_str_eq(kind, "i16") or rt_str_eq(kind, "u16") {
+        if vt != T_INT { return rt_type_error("ffi_write: expected int for i16/u16") }
+        __poke16(addr, val)
+    } elif rt_str_eq(kind, "i32") or rt_str_eq(kind, "u32") {
+        if vt != T_INT { return rt_type_error("ffi_write: expected int for i32/u32") }
+        __poke32(addr, val)
+    } elif rt_str_eq(kind, "i64") or rt_str_eq(kind, "u64") {
+        if vt != T_INT { return rt_type_error("ffi_write: expected int for i64/u64") }
+        __poke64(addr, val)
+    } elif rt_str_eq(kind, "ptr") {
+        if vt == T_NONE {
+            __poke64(addr, 0)
+        } elif vt == T_INT {
+            __poke64(addr, val)
+        } else {
+            return rt_type_error("ffi_write: expected int or none for ptr")
+        }
+    } elif rt_str_eq(kind, "f32") {
+        if vt == T_FLOAT {
+            __poke32(addr, __f64_to_f32(val))
+        } elif vt == T_INT {
+            __poke32(addr, __f64_to_f32(__i2f(val)))
+        } else {
+            return rt_type_error("ffi_write: expected float or int for f32")
+        }
+    } elif rt_str_eq(kind, "f64") {
+        if vt == T_FLOAT {
+            __poke64(addr, val)
+        } elif vt == T_INT {
+            __poke64(addr, __i2f(val))
+        } else {
+            return rt_type_error("ffi_write: expected float or int for f64")
+        }
+    } elif rt_str_eq(kind, "cstr") {
+        if vt != T_STR { return rt_type_error("ffi_write: expected str for cstr") }
+        if rt_str_has_nul(val) { return rt_value_error("ffi_write: cstr cannot contain NUL bytes") }
+        alloc n := __peek64(val + S_BYTES)
+        if n > 0 {
+            __memcpy(addr, val + S_DATA, n)
+        }
+        __poke8(addr + n, 0)
+    } elif rt_str_eq(kind, "bytes") {
+        if vt != T_BYTES { return rt_type_error("ffi_write: expected byte list for bytes") }
+        alloc n := __peek64(val + L_LEN)
+        if n > 0 {
+            __memcpy(addr, __peek64(val + L_ITEMS), n)
+        }
+    } else {
+        return rt_throw3("ValueError", "ffi_write: unknown type '", T_STR, kind, "'")
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
+proc bi_ffi_call(ft, fn_ptr, st, sig, at, args) {
+    if ft != T_INT or st != T_STR or at != T_LIST {
+        return rt_type_error("ffi_call() expects (fn_ptr: int, sig: str, args: list)")
+    }
+    if fn_ptr == 0 {
+        return rt_value_error("ffi_call: null function pointer")
+    }
+    alloc nargs := __peek64(args + L_LEN)
+    if nargs > 6 {
+        return rt_value_error("ffi_call: at most 6 arguments are supported")
+    }
+    # Layout of buf (288 bytes):
+    #   [0..47]    Windows positional slots (6 x 8)
+    #   [48..95]   Linux SysV GP slots (6 x 8)
+    #   [96..143]  Linux SysV FP slots (6 x 8)
+    #   [144..191] Parsed argument type codes (6 x 8)
+    #   [192..239] Temporary C-string pointers (6 x 8)
+    #   [240..287] Temporary C-string allocation sizes (6 x 8)
+    alloc buf := rt_alloc(288)
+    __memset(buf, 0, 288)
+    alloc parsed := rt_ffi_parse_sig(sig, buf + 144)
+    if parsed < 0 {
+        rt_ffi_cleanup(buf)
+        if parsed == -1 { return rt_value_error("ffi_call: signature must have '<ret>:<args>' format") }
+        if parsed == -2 { return rt_value_error("ffi_call: unknown return type in signature") }
+        if parsed == -3 { return rt_value_error("ffi_call: at most 6 arguments are supported") }
+        return rt_value_error("ffi_call: invalid argument type in signature")
+    }
+    alloc ret_ty := parsed >> 4
+    alloc n_sig := parsed & 15
+    if nargs != n_sig {
+        rt_ffi_cleanup(buf)
+        return rt_value_error("ffi_call: argument count does not match signature")
+    }
+    alloc items := __peek64(args + L_ITEMS)
+    alloc gp_i := 0
+    alloc fp_i := 0
+    alloc i := 0
+    loop i < nargs {
+        alloc vv := __peek64(items + i * 16)
+        alloc vt := __peek64(items + i * 16 + 8)
+        alloc aty := __peek64(buf + 144 + i * 8)
+        if aty == FFI_F64 or aty == FFI_F32 {
+            alloc bits := 0
+            if vt == T_FLOAT {
+                bits := vv
+            } elif vt == T_INT {
+                bits := __i2f(vv)
+            } else {
+                rt_ffi_cleanup(buf)
+                return rt_type_error("ffi_call: expected float or int for floating-point argument")
+            }
+            if aty == FFI_F32 {
+                bits := __f64_to_f32(bits)
+            }
+            __poke64(buf + i * 8, bits)
+            __poke64(buf + 96 + fp_i * 8, bits)
+            fp_i := fp_i + 1
+        } elif aty == FFI_PTR {
+            alloc pv := 0
+            if vt == T_INT {
+                pv := vv
+            } elif vt == T_NONE {
+                pv := 0
+            } elif vt == T_BYTES {
+                pv := __peek64(vv + L_ITEMS)
+            } else {
+                rt_ffi_cleanup(buf)
+                return rt_type_error("ffi_call: expected int, none, or byte list for ptr argument")
+            }
+            __poke64(buf + i * 8, pv)
+            __poke64(buf + 48 + gp_i * 8, pv)
+            gp_i := gp_i + 1
+        } elif aty == FFI_STR {
+            alloc sv := 0
+            if vt == T_NONE {
+                sv := 0
+            } elif vt == T_STR {
+                if rt_str_has_nul(vv) {
+                    rt_ffi_cleanup(buf)
+                    return rt_value_error("ffi_call: str argument cannot contain NUL bytes")
+                }
+                alloc sl := __peek64(vv + S_BYTES)
+                alloc cp := rt_alloc(sl + 1)
+                if sl > 0 {
+                    __memcpy(cp, vv + S_DATA, sl)
+                }
+                __poke8(cp + sl, 0)
+                __poke64(buf + 192 + i * 8, cp)
+                __poke64(buf + 240 + i * 8, sl + 1)
+                sv := cp
+            } else {
+                rt_ffi_cleanup(buf)
+                return rt_type_error("ffi_call: expected str or none for str argument")
+            }
+            __poke64(buf + i * 8, sv)
+            __poke64(buf + 48 + gp_i * 8, sv)
+            gp_i := gp_i + 1
+        } else {
+            if vt != T_INT {
+                rt_ffi_cleanup(buf)
+                return rt_type_error("ffi_call: expected int for integer argument")
+            }
+            alloc iv := vv
+            if aty == FFI_I8 { iv := (vv << 56) >> 56 }
+            elif aty == FFI_U8 { iv := vv & 255 }
+            elif aty == FFI_I16 { iv := (vv << 48) >> 48 }
+            elif aty == FFI_U16 { iv := vv & 65535 }
+            elif aty == FFI_I32 { iv := (vv << 32) >> 32 }
+            elif aty == FFI_U32 { iv := vv & 4294967295 }
+            __poke64(buf + i * 8, iv)
+            __poke64(buf + 48 + gp_i * 8, iv)
+            gp_i := gp_i + 1
+        }
+        i := i + 1
+    }
+    alloc ret_kind := 0
+    if ret_ty == FFI_F64 { ret_kind := 1 }
+    if ret_ty == FFI_F32 { ret_kind := 2 }
+    alloc raw := __ffi_call(fn_ptr, buf, buf + 96, ret_kind)
+    if ret_ty == FFI_STR {
+        if raw == 0 {
+            rt_ffi_cleanup(buf)
+            rt_tag := T_NONE
+            return 0
+        }
+        alloc out_s := rt_str_from_c(raw)
+        rt_ffi_cleanup(buf)
+        rt_tag := T_STR
+        return out_s
+    }
+    rt_ffi_cleanup(buf)
+    if ret_ty == FFI_VOID {
+        rt_tag := T_NONE
+        return 0
+    }
+    if ret_ty == FFI_F64 or ret_ty == FFI_F32 {
+        rt_tag := T_FLOAT
+        return raw
+    }
+    rt_tag := T_INT
+    if ret_ty == FFI_I8 { return (raw << 56) >> 56 }
+    if ret_ty == FFI_U8 { return raw & 255 }
+    if ret_ty == FFI_I16 { return (raw << 48) >> 48 }
+    if ret_ty == FFI_U16 { return raw & 65535 }
+    if ret_ty == FFI_I32 { return (raw << 32) >> 32 }
+    if ret_ty == FFI_U32 { return raw & 4294967295 }
+    return raw
+}
+
 # --- calling a builtin by name -------------------------------------------------------------
 #
 # call_builtin(name, args) is how a program written in OMG that runs
@@ -2679,6 +3170,14 @@ proc rt_bi_init() {
     rt_bi_add("audio_played", bi_audio_played, 1)
     rt_bi_add("audio_pause", bi_audio_pause, 2)
     rt_bi_add("audio_close", bi_audio_close, 1)
+    rt_bi_add("ffi_open", bi_ffi_open, 1)
+    rt_bi_add("ffi_sym", bi_ffi_sym, 2)
+    rt_bi_add("ffi_call", bi_ffi_call, 3)
+    rt_bi_add("ffi_close", bi_ffi_close, 1)
+    rt_bi_add("ffi_alloc", bi_ffi_alloc, 1)
+    rt_bi_add("ffi_free", bi_ffi_free, 1)
+    rt_bi_add("ffi_read", bi_ffi_read, 3)
+    rt_bi_add("ffi_write", bi_ffi_write, 4)
     rt_bi_add("call_builtin", bi_call_builtin, 2)
     return 0
 }
