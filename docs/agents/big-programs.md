@@ -198,6 +198,14 @@ OMGFS v1 + all 10 starter files, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
+
+After any change under `tools/os/kernel/`, run `tests/run.sh os-boot`
+(about 15 s): it boots the image in QEMU and reads the kernel's
+self-test verdict from COM1. It needs `qemu-system-x86_64`
+(`apt-get install qemu-system-x86`) and skips itself without it. A new
+kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or
+in the suite if it has to be driven from outside. Kernel options for
+tests come from the command line (`boot_opt("...")` in `hal.omg`).
 Docs: `tools/os/README.md`.
 
 ## Anbernic RG35XXSP handheld OS & emulator: `tools/rg35xxsp/`

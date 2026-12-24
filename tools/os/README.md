@@ -320,6 +320,42 @@ Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~2 secon
 tests/run.sh os
 ```
 
+Boot it for real in QEMU with no window (~15 seconds; needs `qemu-system-x86_64`, and skips itself without it). CI runs this on every pull request:
+
+```sh
+tests/run.sh os-boot
+```
+
+It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that the desktop is on the screen, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no IDE disk or sound card), and checks that a deliberately broken scheduler is reported as a failure.
+
+### Boot Self-Test
+
+The kernel tests itself on every boot and prints one line per check on COM1, then a verdict. A check is skipped when what it needs is missing, such as a sound card:
+
+```
+[SELFTEST] ok   pmm
+[SELFTEST] ok   preempt
+[SELFTEST] skip omgfs-write
+[SELFTEST] RESULT PASS ok=10 fail=0 skip=1
+```
+
+### Kernel Command Line
+
+Under QEMU the kernel reads options, separated by spaces, from the `opt/omgos/cmdline` fw_cfg file:
+
+```sh
+tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=serial selftest=full'
+```
+
+| Option | Effect |
+| ------ | ------ |
+| `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
+| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes two files) |
+
+There is no way to set them on real hardware or in VirtualBox yet.
+
+### VirtualBox
+
 On Windows with Oracle VirtualBox installed, enable the optional live headless hypervisor boot check (boots `omgos.vhd` via `run-vbox.ps1 -Headless`, verifies COM1 self-test output for real CPUID/MHz, PCI enumeration, PIT preemption, `OMG-VM fib.omg (rc=0) -> fib(15) = 610`, `OMG-VM sysinfo.omg (rc=0)`, `SB16: present=1`, `Desktop ready`, and valid framebuffer PNG capture):
 
 ```sh

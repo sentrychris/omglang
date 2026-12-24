@@ -33,6 +33,7 @@ SUITES=(
     gb
     gba
     os
+    os-boot
     web
     parity
 )
