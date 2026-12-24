@@ -76,7 +76,8 @@ scripts/check-bin.sh                # is bin/ current for src/?
 tests/run.sh                        # every suite (about 4 minutes)
 tests/run.sh conformance syntax     # chosen suites
 tests/standalone.sh                 # the toolchain with no compilers installed
-benchmarks/run.sh                   # speed and size, about 40 s
+benchmarks/run.sh                   # a page of figures: speed, sizes, OMG OS (40 s)
+bin/omg benchmarks/run.omg          # programs, and one toolchain against another
 ```
 
 On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
@@ -130,7 +131,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `examples/` | Small programs, `games/` (terminal games) |
 | `tools/` | Large programs in OMG: unix tools, HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `11`; `docs/adr/` decisions, `docs/engineering/` dated notes |
-| `benchmarks/` | Programs that measure, and results worth keeping |
+| `benchmarks/` | Two runners, 13 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
 | `rust/` | Frozen Rust runtime. Do not touch |
 | `vscode/` | VS Code extension (TypeScript) |

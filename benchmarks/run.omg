@@ -1,0 +1,342 @@
+;;;omg
+# The benchmark runner. From the repository root:
+#
+#     bin/omg benchmarks/run.omg                      everything
+#     bin/omg benchmarks/run.omg compile              one group
+#     bin/omg benchmarks/run.omg runtime dicts json   chosen programs
+#     bin/omg benchmarks/run.omg --against OTHER_OMG  two toolchains
+#
+# README.md beside this file says what is measured and how to read it.
+
+import "std/cli" as cli
+import "std/json" as json
+import "std/str" as str
+import "std/list" as list
+import "std/path" as path
+
+alloc opt_runs := 5
+alloc work := ""
+alloc windows := false
+alloc failures := 0
+
+proc read_json(file) {
+    return json.parse(read_file(file))
+}
+
+proc write_text(file, text) {
+    alloc h := file_open(file, "w")
+    file_write(h, text)
+    file_close(h)
+    return none
+}
+
+proc quote(s) {
+    return "'" + str.replace_all(s, "'", "'\\''") + "'"
+}
+
+# Run argv with its output in a file. Gives [milliseconds, exit code].
+proc timed(argv, out_file, env) {
+    alloc parts := []
+    for word in argv {
+        append(parts, quote(word))
+    }
+    alloc line := "exec " + list_join(parts, " ") + " > " + quote(out_file) + " 2>&1"
+    if env != "" {
+        line := "export " + env + "; " + line
+    }
+    alloc start := time_ms()
+    alloc code := subprocess(["sh", "-c", line])
+    return [time_ms() - start, code]
+}
+
+proc have(program) {
+    return subprocess(["sh", "-c", "command -v " + program + " >/dev/null 2>&1"]) == 0
+}
+
+# The times of several runs as {min, median}.
+proc summary(times) {
+    alloc sorted := list.sort(times)
+    return {min: sorted[0], median: sorted[length(sorted) // 2]}
+}
+
+proc temp_dir() {
+    for name in ["TMPDIR", "TEMP"] {
+        alloc dir := env_get(name)
+        if dir != none and dir != "" {
+            return str.replace_all(dir, "\\", "/")
+        }
+    }
+    return "/tmp"
+}
+
+proc fail(what) {
+    failures += 1
+    emit f"FAILED  {what}"
+    return none
+}
+
+# --- the two groups -------------------------------------------------------
+
+# How to start program `name` one way with toolchain `omg`: builds what
+# has to be built and returns the argv, or `none` when it cannot be.
+proc prepare(omg, tag, name, way) {
+    alloc source := path.join("benchmarks/runtime", name + ".omg")
+    alloc target := path.join(work, f"{tag}-{name}-{way}")
+    if windows and way != "js" {
+        target := target + ".exe"
+    }
+    alloc log := path.join(work, "build.log")
+    if way == "vm" {
+        return [omg, source]
+    }
+    alloc argv := [omg, "--build", source, target]
+    if way == "c" {
+        argv := [omg, "--build", source, target, "--target", "c"]
+    }
+    if way == "js" {
+        target := target + ".js"
+        argv := [omg, "--emit-js", source, target]
+    }
+    if timed(argv, log, "")[1] != 0 {
+        fail(f"{name} ({way}): does not build: {read_file(log)}")
+        return none
+    }
+    if way == "js" {
+        return ["node", target]
+    }
+    return [target]
+}
+
+# Time every toolchain on one program, taking turns so that a machine
+# that slows down half way slows all of them down.
+proc measure_program(toolchains, name, way, size, answer) {
+    alloc started := []
+    for t in toolchains {
+        alloc argv := prepare(t.omg, t.tag, name, way)
+        if argv == none {
+            return none
+        }
+        append(started, [*argv, "" + size])
+    }
+    alloc out := path.join(work, "out.txt")
+    alloc rss_file := path.join(work, "rss.txt")
+    alloc times := [[] for t in toolchains]
+    alloc rss := [none for t in toolchains]
+    for run in 0..opt_runs {
+        for i, t in toolchains {
+            alloc env := ""
+            if run == 0 and (way == "x64" or way == "c") {
+                env := "OMG_BENCH_RSS=" + quote(rss_file)
+            }
+            alloc result := timed(started[i], out, env)
+            alloc said := str.trim(read_file(out))
+            if result[1] != 0 or said != answer {
+                fail(f"{name} ({way}, {t.tag}): exit {result[1]}, printed '{said}', wanted '{answer}'")
+                return none
+            }
+            append(times[i], result[0])
+            if env != "" and file_exists(rss_file) {
+                rss[i] := int(str.trim(read_file(rss_file)))
+                file_remove(rss_file)
+            }
+        }
+    }
+    alloc rows := []
+    for i, t in toolchains {
+        alloc s := summary(times[i])
+        append(rows, {group: "runtime", name: name, way: way, omg: t.tag, size: size,
+            min_ms: s.min, median_ms: s.median, peak_kib: rss[i]})
+    }
+    return rows
+}
+
+# What the compile group does: a name, and the arguments after `omg`.
+# OUT stands for the file written, whose size is recorded too.
+proc compile_jobs() {
+    return [
+        ["hello-build", ["--build", "benchmarks/compile/hello.omg", "OUT", "--target", "linux-x64"]],
+        ["self-check", ["--check", "src/omg.omg"]],
+        ["self-bytecode", ["--compile", "src/omg.omg", "OUT"]],
+        ["self-x64", ["--build", "src/omg.omg", "OUT", "--target", "linux-x64"]],
+        ["self-c", ["--emit-c", "src/omg.omg", "OUT"]],
+        ["self-js", ["--emit-js", "src/omg.omg", "OUT"]]
+    ]
+}
+
+proc measure_compile(toolchains, job) {
+    alloc target := path.join(work, "compiled")
+    alloc argv := [(a == "OUT" ? target : a) for a in job[1]]
+    alloc out := path.join(work, "out.txt")
+    alloc times := [[] for t in toolchains]
+    alloc sizes := [none for t in toolchains]
+    for run in 0..opt_runs {
+        for i, t in toolchains {
+            if file_exists(target) {
+                file_remove(target)
+            }
+            alloc result := timed([t.omg, *argv], out, "")
+            if result[1] != 0 {
+                fail(f"{job[0]} ({t.tag}): exit {result[1]}: {read_file(out)}")
+                return none
+            }
+            append(times[i], result[0])
+            if file_exists(target) {
+                sizes[i] := file_size(target)
+            }
+        }
+    }
+    alloc rows := []
+    for i, t in toolchains {
+        alloc s := summary(times[i])
+        append(rows, {group: "compile", name: job[0], way: "", omg: t.tag,
+            min_ms: s.min, median_ms: s.median, bytes: sizes[i]})
+    }
+    return rows
+}
+
+# --- the report -----------------------------------------------------------
+
+proc fixed(x, digits) {
+    alloc scale := 10 ** digits
+    alloc n := round(x * scale)
+    return f"{n // scale}." + str.pad_left("" + (n % scale), digits, "0")
+}
+
+proc extra(row) {
+    if has_key(row, "peak_kib") and row.peak_kib != none {
+        return fixed(row.peak_kib / 1024, 1) + " MiB"
+    }
+    if has_key(row, "bytes") and row.bytes != none {
+        return f"{row.bytes} B"
+    }
+    return ""
+}
+
+proc report(rows) {
+    alloc first := rows[0]
+    alloc label := first.name + (first.way == "" ? "" : " " + first.way)
+    alloc line := str.pad_right(label, 16, " ")
+    for row in rows {
+        line += str.pad_left(f"{row.min_ms}", 9, " ")
+        line += str.pad_left(f"{row.median_ms}", 9, " ")
+        line += str.pad_left(extra(row), 14, " ")
+    }
+    if length(rows) == 2 {
+        alloc base := rows[1].min_ms
+        if first.min_ms > 0 {
+            line += str.pad_left(fixed(base / first.min_ms, 2) + "x", 9, " ")
+        }
+    }
+    emit str.trim_right(line)
+    return none
+}
+
+proc heading(group, toolchains) {
+    alloc line := str.pad_right(group, 16, " ")
+    for t in toolchains {
+        line += str.pad_left("min ms", 9, " ") + str.pad_left("median", 9, " ")
+        line += str.pad_left(group == "compile" ? "output" : "peak memory", 14, " ")
+    }
+    if length(toolchains) == 2 {
+        line += str.pad_left("speedup", 9, " ")
+    }
+    emit ""
+    emit line
+    return none
+}
+
+proc wanted(names, group, name) {
+    alloc groups := [n for n in names if n == "runtime" or n == "compile"]
+    alloc chosen := [n for n in names if n != "runtime" and n != "compile"]
+    if length(groups) > 0 and not (group in groups) {
+        return false
+    }
+    return length(chosen) == 0 or name in chosen
+}
+
+proc main() {
+    alloc p := cli.make_parser("run.omg", "Measure the OMG toolchain and the programs it builds")
+    p.option("omg", "", "str", executable_path(), "the toolchain to measure")
+    p.option("against", "", "str", "", "a second toolchain to compare it with")
+    p.option("runs", "n", "int", 5, "how often to time each benchmark")
+    p.option("ways", "", "str", "x64,c,js,vm", "how to run the programs")
+    p.option("save", "", "str", "", "also write every number to this JSON file")
+    alloc parsed := p.parse(args[1:])
+    if parsed.help {
+        emit p.help_text()
+        return 0
+    }
+    if not parsed.ok {
+        exit_with_error(parsed.error)
+    }
+    alloc o := parsed["values"]
+    opt_runs := o.runs
+    windows := str.ends_with(str.to_lower(o.omg), ".exe")
+    alloc toolchains := [{tag: "new", omg: o.omg}]
+    if o.against != "" {
+        append(toolchains, {tag: "base", omg: o.against})
+    }
+    work := path.join(temp_dir(), f"omg-bench-{getpid()}")
+    make_dir(work)
+
+    alloc ways := []
+    for way in str.split(o.ways, ",") {
+        if way == "c" and not have("cc") {
+            emit "(no cc here: leaving out the programs built through C)"
+        } elif way == "js" and not have("node") {
+            emit "(no node here: leaving out the programs run as JavaScript)"
+        } else {
+            append(ways, way)
+        }
+    }
+
+    alloc all := []
+    alloc names := parsed["args"]
+    alloc shown := false
+    for job in compile_jobs() {
+        if wanted(names, "compile", job[0]) {
+            if not shown {
+                heading("compile", toolchains)
+                shown := true
+            }
+            alloc rows := measure_compile(toolchains, job)
+            if rows != none {
+                report(rows)
+                all := all + rows
+            }
+        }
+    }
+    shown := false
+    for b in read_json("benchmarks/runtime/sizes.json") {
+        if wanted(names, "runtime", b.name) {
+            if not shown {
+                heading("runtime", toolchains)
+                shown := true
+            }
+            # The VM is some two orders of magnitude slower than a built
+            # program, and JavaScript is in between, so each gets a size
+            # of its own: compare a time only with others taken the same way.
+            for way in ways {
+                alloc job := way == "vm" ? b.vm : (way == "js" ? b.js : b.built)
+                alloc rows := measure_program(toolchains, b.name, way, job.size, job.answer)
+                if rows != none {
+                    report(rows)
+                    all := all + rows
+                }
+            }
+        }
+    }
+    for name in read_dir(work) {
+        file_remove(path.join(work, name))
+    }
+    subprocess(["rmdir", work])
+    if o.save != "" {
+        write_text(o.save, json.pretty({runs: opt_runs, results: all}, 1) + "\n")
+    }
+    if failures > 0 {
+        exit_with_error(f"{failures} failed")
+    }
+    return 0
+}
+
+main()

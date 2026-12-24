@@ -44,11 +44,12 @@ BESIDE=(
 )
 
 # Suites that run after those, one at a time: the first two keep every
-# processor busy themselves, and `rebuild` replaces bin/omg, which all
-# the others use.
+# processor busy themselves, `bench` measures, and `rebuild` replaces
+# bin/omg, which all the others use.
 ALONE=(
     conformance
     parity
+    bench
     rebuild
 )
 
