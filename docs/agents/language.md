@@ -1,5 +1,7 @@
 # The OMG language, exactly
 
+<!-- {% raw %} (this page shows template tags; keep the website from acting on them) -->
+
 A reference for agents who must write correct OMG on the first try.
 Everything here was checked by running it with `bin/omg` (the VM) and
 with a built executable. Where the back ends differ, it says so; the
@@ -706,3 +708,5 @@ built-in strings or lists (`s.upper()`, `xs.push()` — use `std/str` /
 `std/list` or builtins), `del` statement (use `dict_delete` /
 `list_pop`), tuples, set literals (use `std/set`), integer-keyed dict
 literals (`{1: 2}`), multiple inheritance.
+
+<!-- {% endraw %} -->

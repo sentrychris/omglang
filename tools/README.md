@@ -1,5 +1,7 @@
 # OMG tools
 
+<!-- {% raw %} (this page shows template tags; keep the website from acting on them) -->
+
 A bunch of command-line utilities **written in OMG itself**.
 
 Each tool is a standalone `.omg` script in this directory; together they
@@ -175,3 +177,5 @@ avoid quadratic string and list copying:
   `list_join()`. `base64.omg` decode mode streams directly to disk.
 - `sort.omg` uses in-place insertion sort: `O(N²)` comparisons and swaps.
   Quick for hundreds or a few thousand lines; slow for tens of thousands.
+
+<!-- {% endraw %} -->

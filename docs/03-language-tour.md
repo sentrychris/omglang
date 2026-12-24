@@ -1,5 +1,7 @@
 # 03 · Language tour
 
+<!-- {% raw %} (this page shows template tags; keep the website from acting on them) -->
+
 A whirlwind tour of OMG. If you've used Python or JS, most of it will feel
 familiar — with a few quirks (declaration vs assignment, the `;;;omg` header,
 keywords like `proc` and `facts`).
@@ -728,3 +730,5 @@ emit list.map([1, 2, 3], proc(x) { return x * x })   # [1, 4, 9]
 - [examples/](../examples/) — 22 working programs of varying size,
   from `hello_world.omg` to `oop_shapes.omg`, `stdlib_tour.omg`, and the
   spinning ASCII `donut.omg`
+
+<!-- {% endraw %} -->
