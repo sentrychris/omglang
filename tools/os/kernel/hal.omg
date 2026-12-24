@@ -17,6 +17,14 @@ alloc IDT_ADDR         := 0x00029000
 alloc IDTR_ADDR        := 0x00029400
 alloc IDT_ENTRIES      := 48
 
+# Kernel command line: NUL-terminated options separated by spaces, such as
+# "console=serial selftest=full". See boot_cmdline_init.
+alloc BOOT_CMDLINE     := 0x6100
+alloc BOOT_CMDLINE_MAX := 256
+alloc FWCFG_SEL        := 0x510
+alloc FWCFG_DATA       := 0x511
+alloc FWCFG_FILE_DIR   := 0x0019
+
 # === 176-Byte Interrupt Frame Layout (matches native-x64.omg isr_common) ====
 
 alloc IFRAME_R15       := 0
@@ -92,6 +100,11 @@ alloc rtc_sec          := 0
 alloc beep_end_tick    := 0
 alloc beep_active      := 0
 
+# === Kernel Command Line Globals ============================================
+
+alloc boot_has_cmdline := 0
+alloc con_serial       := 0       # 1: mirror OMG Terminal output to COM1
+
 # === IRQ Save / Restore Helpers =============================================
 
 proc hal_irq_save() {
@@ -139,6 +152,7 @@ proc hal_init() {
     }
 
     ser_init()
+    boot_cmdline_init()
     rtc_read()
     return 0
 }
@@ -501,6 +515,130 @@ proc parse_dec(cstr) {
         return 0 - acc
     }
     return acc
+}
+
+# === Kernel Command Line ====================================================
+#
+# A hypervisor can hand the kernel options without touching the disk image:
+#
+#   qemu-system-x86_64 ... -fw_cfg name=opt/omgos/cmdline,string="console=serial"
+#
+# Options:
+#   console=serial   every line OMG Terminal prints also goes to COM1
+#   selftest=full    the boot self-test may write to the disk
+#
+# The fw_cfg ports are only touched when CPUID reports a hypervisor, so real
+# hardware never sees these accesses.
+
+proc fwcfg_select(key) {
+    __outw(FWCFG_SEL, key)
+    return 0
+}
+
+proc fwcfg_u8() {
+    return __inb(FWCFG_DATA)
+}
+
+proc fwcfg_be(nbytes) {
+    alloc v := 0
+    alloc i := 0
+    loop i < nbytes {
+        v := (v << 8) | fwcfg_u8()
+        i += 1
+    }
+    return v
+}
+
+proc fwcfg_present() {
+    # CPUID leaf 1, ECX bit 31. The scratch area is the command line buffer.
+    __cpuid(1, 0, BOOT_CMDLINE)
+    alloc hyper := __peek32(BOOT_CMDLINE + 8) & 0x80000000
+    __memset(BOOT_CMDLINE, 0, 16)
+    if hyper == 0 {
+        return 0
+    }
+    fwcfg_select(0)
+    return fwcfg_be(4) == 0x51454D55        # "QEMU"
+}
+
+proc boot_cmdline_init() {
+    __memset(BOOT_CMDLINE, 0, BOOT_CMDLINE_MAX)
+    boot_has_cmdline := 0
+    if fwcfg_present() == 0 {
+        return 0
+    }
+    fwcfg_select(FWCFG_FILE_DIR)
+    alloc count := fwcfg_be(4)
+    if count > 256 {
+        count := 256
+    }
+    # Directory entries are 64 bytes: size (be32), key (be16), 2 reserved
+    # bytes, and a 56-byte NUL-padded name.
+    alloc want := "opt/omgos/cmdline"
+    alloc found_key := 0
+    alloc found_size := 0
+    alloc i := 0
+    loop i < count {
+        alloc size := fwcfg_be(4)
+        alloc key := fwcfg_be(2)
+        fwcfg_be(2)
+        alloc same := 1
+        alloc k := 0
+        loop k < 56 {
+            alloc ch := fwcfg_u8()
+            if k <= omg_slen(want) {
+                if ch != __peek8(omg_cstr(want) + k) {
+                    same := 0
+                }
+            }
+            k += 1
+        }
+        if same != 0 {
+            found_key := key
+            found_size := size
+        }
+        i += 1
+    }
+    if found_key == 0 {
+        return 0
+    }
+    if found_size > BOOT_CMDLINE_MAX - 1 {
+        found_size := BOOT_CMDLINE_MAX - 1
+    }
+    fwcfg_select(found_key)
+    i := 0
+    loop i < found_size {
+        __poke8(BOOT_CMDLINE + i, fwcfg_u8())
+        i += 1
+    }
+    boot_has_cmdline := 1
+    con_serial := boot_opt("console=serial")
+    return 1
+}
+
+# Whether the command line holds this exact word.
+proc boot_opt(word) {
+    if boot_has_cmdline == 0 {
+        return 0
+    }
+    alloc n := omg_slen(word)
+    alloc p := BOOT_CMDLINE
+    loop __peek8(p) != 0 {
+        loop __peek8(p) == 32 {
+            p += 1
+        }
+        alloc len := 0
+        loop __peek8(p + len) != 0 and __peek8(p + len) != 32 {
+            len += 1
+        }
+        if len == n and n > 0 {
+            if __memcmp(p, omg_cstr(word), n) == 0 {
+                return 1
+            }
+        }
+        p += len
+    }
+    return 0
 }
 
 # === 8259A Dual Programmable Interrupt Controller ===========================
