@@ -123,10 +123,17 @@ tests/run.sh                     # everything, before you commit
 scripts/check-bin.sh             # bin/ matches src/
 ```
 
+For a change meant to make something faster, or one that might make
+something slower, copy `bin/` first and compare the two toolchains:
+`bin/omg benchmarks/run.omg --against /tmp/before/omg`
+([`benchmarks/README.md`](../../benchmarks/README.md)). Put the numbers
+in the pull request.
+
 Suites, run as `tests/run.sh NAME...`. A full run takes about four
 minutes on four processors: suites run beside each other, except the last
-three, which run after the rest because the first two use every
-processor themselves and `rebuild` replaces `bin/omg`. Put a new suite
+four, which run after the rest because the first two use every
+processor themselves, `bench` measures, and `rebuild` replaces
+`bin/omg`. Put a new suite
 in one of the two lists in `tests/run.sh`.
 
 | Suite | Checks |
@@ -147,6 +154,7 @@ in one of the two lists in `tests/run.sh`.
 | `docs` | links, headings and template tags in the Markdown pages |
 | `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
 | `parity` | compiler compiled vs interpreted, examples every way |
+| `bench` | the benchmark programs still give the right answers (times are not judged) |
 | `rebuild` | the toolchain rebuilds itself twice and gets the same one |
 
 `tests/standalone.sh` (not in `run.sh`) checks the toolchain with no
