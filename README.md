@@ -1,5 +1,7 @@
 # OMG
 
+<!-- {% raw %} (this page shows template tags; keep the website from acting on them) -->
+
 [![CodeQL](https://github.com/sentrychris/omglang/actions/workflows/codeql.yml/badge.svg)](https://github.com/sentrychris/omglang/actions/workflows/codeql.yml)
 [![CI](https://github.com/sentrychris/omglang/actions/workflows/ci.yml/badge.svg)](https://github.com/sentrychris/omglang/actions/workflows/ci.yml)
 
@@ -1431,3 +1433,5 @@ Windows `omg.exe` that is checked in was written by the Linux `omg`.
 MIT.
 
 Educational project, not intended for production use.
+
+<!-- {% endraw %} -->

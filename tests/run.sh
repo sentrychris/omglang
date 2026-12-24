@@ -34,6 +34,7 @@ SUITES=(
     gba
     os
     web
+    docs
     parity
 )
 

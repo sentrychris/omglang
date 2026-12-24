@@ -1,5 +1,7 @@
 # Pulse — Full-Stack Pure-OMG Web Framework
 
+<!-- {% raw %} (this page shows template tags; keep the website from acting on them) -->
+
 Pulse is a batteries-included, zero-external-dependency full-stack web framework written entirely in OMG on top of OMG's non-blocking [`tools/lib/http.omg`](../lib/http.omg) HTTP/1.1 server.
 
 ## Quickstart
@@ -96,3 +98,5 @@ You can also compile `pulse_test.omg` to a standalone native x86-64 executable a
 bin\omg.exe --build tools\pulse\pulse_test.omg pulse_test.exe
 .\pulse_test.exe
 ```
+
+<!-- {% endraw %} -->
