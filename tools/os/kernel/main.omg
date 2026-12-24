@@ -30,24 +30,9 @@ proc daemon_sysmon() {
 proc kernel_isr_dispatch(frame_ptr) {
     alloc vec := __peek64(frame_ptr + IFRAME_VEC)
 
-    # Vectors 0..31: CPU Exceptions (log full fault state to COM1 and halt).
+    # Vectors 0..31: CPU exceptions (fault.omg).
     if vec < 32 {
-        alloc err := __peek64(frame_ptr + IFRAME_ERR)
-        alloc rip := __peek64(frame_ptr + IFRAME_RIP)
-        alloc cr2 := __read_cr2()
-        ser_puts("[EXCEPTION] vec=")
-        ser_dec(vec)
-        ser_puts(" err=0x")
-        ser_hex(err)
-        ser_puts(" rip=0x")
-        ser_hex(rip)
-        ser_puts(" cr2=0x")
-        ser_hex(cr2)
-        ser_nl()
-        __cli()
-        loop 1 {
-            __hlt()
-        }
+        return fault_on_exception(frame_ptr)
     }
 
     # Vector 32 (IRQ 0): 100 Hz PIT timer or voluntary software __yield().
@@ -127,7 +112,8 @@ proc isr_dispatch(frame_ptr) {
 #   [SELFTEST] RESULT PASS ok=9 fail=0 skip=1
 #
 # A check is skipped when what it needs is not there, such as a sound card.
-# Nothing here writes to the disk unless the command line has selftest=full.
+# With selftest=full on the command line it also writes to the disk, and
+# starts tasks that break the rules to see that only they are stopped.
 
 alloc st_ok        := 0
 alloc st_fail      := 0
@@ -135,6 +121,8 @@ alloc st_skip      := 0
 alloc st_spin      := 0
 alloc st_spin_stop := 0
 alloc st_spin_done := 0
+alloc st_survived  := 0
+alloc st_block     := 0
 
 proc st_line(word, name) {
     ser_puts("[SELFTEST] ")
@@ -410,6 +398,84 @@ proc selftest_fs_write() {
     return ok
 }
 
+# Tasks that do something they must not. Each one would set st_survived if the
+# kernel let it go on.
+proc selftest_bad_read() {
+    st_survived := __peek64(0x10) | 1
+    return 0
+}
+
+proc selftest_bad_write() {
+    # The first byte of the kernel's code. If this gets through it only writes
+    # back what is there.
+    __poke8(0x00100000, __peek8(0x00100000))
+    st_survived := 1
+    return 0
+}
+
+proc selftest_bad_exec() {
+    __poke8(st_block, 0xC3)                 # ret
+    __icall0(st_block)
+    st_survived := 1
+    return 0
+}
+
+proc selftest_recurse(n) {
+    return selftest_recurse(n + 1) + 1
+}
+
+proc selftest_bad_stack() {
+    selftest_recurse(0)
+    st_survived := 1
+    return 0
+}
+
+proc selftest_bad_divide() {
+    st_survived := __udiv(1, st_survived) | 1
+    return 0
+}
+
+proc selftest_bad_lock() {
+    ata_acquire()
+    st_survived := __peek64(0x20) | 1
+    return 0
+}
+
+# Start `entry` and wait for it to be stopped by exception `vec`. For a page
+# fault, `addr` is the address it must have been stopped at, unless it is 0.
+proc st_must_fault(entry, vec, addr) {
+    alloc before := fault_count
+    st_survived := 0
+    alloc pid := sched_spawn("selftest-bad", entry)
+    alloc until := pit_ticks + 50
+    loop pit_ticks < until and fault_count == before and st_survived == 0 {
+        sched_sleep(1)
+    }
+    if pid < 0 or st_survived != 0 or fault_count != before + 1 {
+        return 0
+    }
+    if fault_pid != pid or fault_vec != vec {
+        return 0
+    }
+    return addr == 0 or fault_addr == addr
+}
+
+proc selftest_faults() {
+    st_check("fault-null-read", st_must_fault(selftest_bad_read, 14, 0x10))
+    st_check("fault-write-code", st_must_fault(selftest_bad_write, 14, 0x00100000))
+    st_block := kcalloc(16)
+    if vmm_nx != 0 {
+        st_check("fault-run-data", st_must_fault(selftest_bad_exec, 14, st_block))
+    } else {
+        st_skipped("fault-run-data")
+    }
+    kfree(st_block)
+    st_check("fault-stack-overflow", st_must_fault(selftest_bad_stack, 8, 0) and kstack_is_guard(fault_addr) != 0)
+    st_check("fault-divide", st_must_fault(selftest_bad_divide, 0, 0))
+    st_check("fault-frees-lock", st_must_fault(selftest_bad_lock, 14, 0x20) and ata_lock == 0)
+    return 0
+}
+
 proc st_report(name, r) {
     if r < 0 {
         return st_skipped(name)
@@ -484,6 +550,12 @@ proc kernel_boot_selftest() {
     ser_dec(sb16_irqs)
     ser_nl()
 
+    if boot_opt("selftest=full") != 0 {
+        selftest_faults()
+    } else {
+        st_skipped("faults")
+    }
+
     # Whatever ran above must have left the heap whole.
     st_check("heap-after", heap_check())
 
@@ -535,9 +607,17 @@ proc kernel_main() {
     ser_puts("[OMG-OS] PIC + IDT(48) + PIT(100Hz) + RTC ready")
     ser_nl()
 
-    # 3. E820 Physical Memory Manager & coalescing kernel heap.
+    # 3. E820 Physical Memory Manager, coalescing kernel heap, and the kernel's
+    #    own segments and page tables.
+    vmm_early_init()
     pmm_init()
     heap_init()
+    fault_init()
+    cpu_ops_init()
+    gdt_init()
+    if vmm_init() == 0 {
+        kernel_panic("not enough memory for the kernel's page tables")
+    }
     ser_puts("[OMG-OS] PMM: ")
     ser_dec(__lsr(pmm_total_pages, 8))
     ser_puts(" MiB total, ")
@@ -545,6 +625,10 @@ proc kernel_main() {
     ser_puts(" MiB free | Heap: ")
     ser_dec(__lsr(heap_total_bytes, 10))
     ser_puts(" KiB")
+    ser_nl()
+    ser_puts("[OMG-OS] Memory protection on (no-execute=")
+    ser_dec(vmm_nx != 0)
+    ser_puts(")")
     ser_nl()
 
     # 4. CPUID hardware identification & PCI Configuration Space bus scan.
@@ -626,6 +710,12 @@ proc kernel_main() {
     ser_dec(gui_h)
     ser_puts(" 32bpp)")
     ser_nl()
+
+    if boot_opt("fault=panic") != 0 {
+        # For the test suite: a fault the kernel cannot recover from.
+        __cli()
+        __poke64(0, 1)
+    }
 
     # 11. Enter interactive graphical desktop compositor & event loop.
     gui_main_loop()
