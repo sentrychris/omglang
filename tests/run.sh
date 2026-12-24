@@ -32,6 +32,7 @@ SUITES=(
     browser
     gb
     gba
+    apps
     os
     os-boot
     web

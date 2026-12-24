@@ -138,6 +138,7 @@ Suites, run as `tests/run.sh NAME...` (in this order when run whole):
 | `db` | omgdb results and its file format |
 | `video` | H.264/AAC decoders against ffmpeg checksums; window and sound when Xvfb / PulseAudio exist |
 | `browser` | the web browser's parts, offline; the JavaScript engine against Node's output |
+| `apps` | OMG-DOOM, OMG-Craft, OMG-GPT and Pulse: each one's own `_test.omg`, built |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `docs` | links, headings and template tags in the Markdown pages |
 | `parity` | compiler compiled vs interpreted, examples every way, self-rebuild twice |

@@ -256,6 +256,10 @@ bin/omg --build tools/doom/omgdoom.omg omgdoom
 ./omgdoom --screenshot frame.ppm --level 1 --fire
 ```
 
+Suite: `tests/run.sh apps` (`omgdoom_test.omg`: maps that can be
+finished, doors, combat, art, renderer, synth, and seeded random play that
+checks nobody ends up inside a wall). A new entity, weapon or map gets a
+check there. The window and live sound are not tested automatically.
 Docs: `tools/doom/README.md`.
 
 ## Full-stack web framework: `tools/pulse/`
@@ -282,7 +286,7 @@ bin/omg --build tools/pulse/demo_app.omg pulse_board
 ./pulse_board 8090                             # Pulse Board UI + /docs OpenAPI Explorer
 ```
 
-Docs: `tools/pulse/README.md`.
+Suite: `tests/run.sh apps`. Docs: `tools/pulse/README.md`.
 
 ## GPU-accelerated 3D OpenGL voxel world engine: `tools/omgcraft/`
 
@@ -311,7 +315,8 @@ bin/omg --build tools/omgcraft/omgcraft.omg omgcraft.exe
 ./omgcraft.exe --screenshot vista.ppm --view vista --time sunset --hud
 ```
 
-Docs: `tools/omgcraft/README.md`.
+Suite: `tests/run.sh apps`. The OpenGL render check runs on Windows only
+(CI's `windows-latest` job). Docs: `tools/omgcraft/README.md`.
 
 ## Pure-OMG GPT Transformer & Neural Studio: `tools/omggpt/`
 
@@ -340,7 +345,8 @@ bin/omg --build tools/omggpt/omggpt.omg omggpt.exe
 ./omggpt.exe --bench
 ```
 
-Docs: `tools/omggpt/README.md`.
+Suite: `tests/run.sh apps`. The Neural Studio window check runs on Windows
+only. Docs: `tools/omggpt/README.md`.
 
 ## Games and examples
 
