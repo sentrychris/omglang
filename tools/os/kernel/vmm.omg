@@ -1,0 +1,261 @@
+# tools/os/kernel/vmm.omg
+#
+# OMG-OS Virtual Memory Manager (raw-mode x86-64): the kernel's own page
+# tables, mapping and unmapping 4 KiB pages, and kernel stacks with guard
+# pages.
+#
+# The boot loader maps the first 4 GiB onto itself, all of it writable and
+# executable. vmm_init replaces that with:
+#
+#   0x0000_0000_0000_0000   the low 4 MiB, 4 KiB pages, only what is in use:
+#                           kernel code read + execute, its data read + write,
+#                           boot tables read-only, page 0 and the rest absent
+#   0x0000_4000_0000_0000   the direct map: physical memory 4 MiB .. 4 GiB,
+#                           2 MiB pages, read + write (PML4 entry 128)
+#   0x0000_4080_0000_0000   kernel stacks, each below an absent guard page
+#                           (PML4 entry 129)
+#
+# Nothing is both writable and executable. The kernel keeps to the lower half
+# of the address space so that its addresses are positive numbers: raw mode
+# compares signed.
+
+# === Page Table Entry Bits ==================================================
+#
+# The no-execute bit is bit 63, too big for an Int literal; see vmm_nx.
+
+alloc PTE_P            := 0x001
+alloc PTE_W            := 0x002
+alloc PTE_U            := 0x004
+alloc PTE_PS           := 0x080
+alloc PTE_G            := 0x100
+alloc PTE_ADDR_MASK    := 0x000FFFFFFFFFF000
+
+alloc PML4_DIRECT      := 128
+alloc BOOT_PML4        := 0x00020000
+
+# === Kernel Stacks ==========================================================
+#
+# Slot n owns KSTACK_STRIDE bytes of address space with its stack at the top
+# and nothing mapped below, so running off the end faults at once. Slots
+# 0..TASK_MAX-1 belong to the tasks, the ones from KSTACK_FAULT on to the
+# fault stacks. A slot keeps its pages once it has them.
+
+alloc KSTACK_BASE      := 0x0000408000000000
+alloc KSTACK_STRIDE    := 0x10000
+alloc KSTACK_FAULT     := 64
+
+# The stack kernel_main runs on: the boot loader sets RSP to 0x9F000, and the
+# page below 0x60000 is its guard.
+alloc BOOT_STACK_LOW   := 0x00060000
+alloc BOOT_STACK_TOP   := 0x0009F000
+
+# === Globals ================================================================
+
+alloc vmm_nx           := 0               # the no-execute bit, or 0 without NX
+alloc vmm_kernel_pml4  := 0               # virtual address of the kernel's PML4
+alloc vmm_ready        := 0
+alloc vmm_oom          := 0
+
+# === Mapping ================================================================
+
+proc vmm_index(va, level) {
+    return __lsr(va, 12 + level * 9) & 511
+}
+
+# The table an entry points at, made if it is absent. `flags` is what a new
+# entry gets.
+proc vmm_table_at(entry_ptr, flags) {
+    alloc e := __peek64(entry_ptr)
+    if (e & PTE_P) != 0 {
+        return phys_to_virt(e & PTE_ADDR_MASK)
+    }
+    alloc t := pmm_alloc_page()
+    if t == 0 {
+        vmm_oom := 1
+        return 0
+    }
+    __poke64(entry_ptr, virt_to_phys(t) | flags)
+    return t
+}
+
+# Map one 4 KiB page. Returns 0 when there is no memory for a table.
+proc vmm_map(pml4, va, phys, flags) {
+    alloc dir_flags := PTE_P | PTE_W | (flags & PTE_U)
+    alloc t := pml4
+    alloc level := 3
+    loop level > 0 {
+        t := vmm_table_at(t + vmm_index(va, level) * 8, dir_flags)
+        if t == 0 {
+            return 0
+        }
+        level -= 1
+    }
+    __poke64(t + vmm_index(va, 0) * 8, phys | flags | PTE_P)
+    __invlpg(va)
+    return 1
+}
+
+proc vmm_map_range(pml4, va, phys, nbytes, flags) {
+    alloc off := 0
+    loop off < nbytes {
+        if vmm_map(pml4, va + off, phys + off, flags) == 0 {
+            return 0
+        }
+        off += PAGE_SIZE
+    }
+    return 1
+}
+
+# The entry that maps `va` (a 4 KiB or a 2 MiB one), or 0 if nothing does.
+proc vmm_entry(pml4, va) {
+    alloc t := pml4
+    alloc level := 3
+    loop level >= 0 {
+        alloc e := __peek64(t + vmm_index(va, level) * 8)
+        if (e & PTE_P) == 0 {
+            return 0
+        }
+        if level == 0 or (e & PTE_PS) != 0 {
+            return e
+        }
+        t := phys_to_virt(e & PTE_ADDR_MASK)
+        level -= 1
+    }
+    return 0
+}
+
+# Whether the kernel can read the 8 bytes at `va`.
+proc vmm_readable(va) {
+    if __lsr(va, 47) != 0 or (va & 7) != 0 {
+        return 0
+    }
+    return vmm_entry(vmm_kernel_pml4, va) != 0
+}
+
+# === Kernel Stacks ==========================================================
+
+proc kstack_top(slot) {
+    return KSTACK_BASE + (slot + 1) * KSTACK_STRIDE
+}
+
+# Give a slot its pages if it has none yet. Returns the top of the stack, or 0
+# when there is no memory.
+proc kstack_get(slot) {
+    alloc top := kstack_top(slot)
+    alloc flags := hal_irq_save()
+    alloc va := top - TASK_STACK_SIZE
+    loop va < top {
+        if vmm_entry(vmm_kernel_pml4, va) == 0 {
+            alloc pg := pmm_alloc_page()
+            if pg == 0 {
+                hal_irq_restore(flags)
+                return 0
+            }
+            if vmm_map(vmm_kernel_pml4, va, virt_to_phys(pg), PTE_W | PTE_G | vmm_nx) == 0 {
+                pmm_free_page(pg)
+                hal_irq_restore(flags)
+                return 0
+            }
+        }
+        va += PAGE_SIZE
+    }
+    hal_irq_restore(flags)
+    return top
+}
+
+# Whether an address is in the unmapped part below some kernel stack.
+proc kstack_is_guard(va) {
+    if va >= BOOT_STACK_LOW - PAGE_SIZE and va < BOOT_STACK_LOW {
+        return 1
+    }
+    if va < KSTACK_BASE or va >= KSTACK_BASE + 128 * KSTACK_STRIDE {
+        return 0
+    }
+    return (va & (KSTACK_STRIDE - 1)) < KSTACK_STRIDE - TASK_STACK_SIZE
+}
+
+# === Setup ==================================================================
+
+# Make the direct map usable at once, by pointing its PML4 entry at the boot
+# loader's identity map. The page allocator needs it before vmm_init can run.
+proc vmm_early_init() {
+    __poke64(BOOT_PML4 + PML4_DIRECT * 8, __peek64(BOOT_PML4))
+    __write_cr3(BOOT_PML4)
+    return 0
+}
+
+proc vmm_map_low(from, to, flags) {
+    return vmm_map_range(vmm_kernel_pml4, from, from, to - from, flags | PTE_G)
+}
+
+proc vmm_init() {
+    vmm_nx := 0
+    if cpu_has_nx() != 0 {
+        vmm_nx := 1 << 63
+        cpu_wrmsr(MSR_EFER, cpu_rdmsr(MSR_EFER) | EFER_NXE)
+    }
+    alloc rw := PTE_W | vmm_nx
+    alloc ro := vmm_nx
+    alloc rx := 0
+
+    vmm_kernel_pml4 := pmm_alloc_page()
+    if vmm_kernel_pml4 == 0 {
+        return 0
+    }
+
+    # Direct map, 4 MiB .. 4 GiB. The low 4 MiB hold the kernel itself and are
+    # left out, or its code could be written through this alias.
+    alloc pdpt := vmm_table_at(vmm_kernel_pml4 + PML4_DIRECT * 8, PTE_P | PTE_W)
+    alloc g := 0
+    loop g < 4 and pdpt != 0 {
+        alloc pd := vmm_table_at(pdpt + g * 8, PTE_P | PTE_W)
+        if pd == 0 {
+            break
+        }
+        alloc i := 0
+        if g == 0 {
+            i := 2
+        }
+        loop i < 512 {
+            alloc phys := (g << 30) + (i << 21)
+            __poke64(pd + i * 8, phys | PTE_P | PTE_PS | PTE_G | rw)
+            i += 1
+        }
+        g += 1
+    }
+
+    # Low memory: only the pages something uses.
+    alloc data_start := __sym("kernel_data")
+    alloc image_end := 0x00100000 + bi_kernel_size + bi_bss_size
+    vmm_map_low(0x00005000, 0x00007000, ro)                 # E820, BootInfo, command line
+    vmm_map_low(GDT_ADDR, GDT_ADDR + PAGE_SIZE, ro)
+    vmm_map_low(IDT_ADDR, IDT_ADDR + PAGE_SIZE, ro)
+    vmm_map_low(CPU_OPS, CPU_OPS + PAGE_SIZE, rx)
+    vmm_map_low(TSS_ADDR, TSS_ADDR + PAGE_SIZE, rw)
+    vmm_map_low(SB_DMA_ADDR, SB_DMA_ADDR + SB_DMA_BYTES, rw)
+    vmm_map_low(BOOT_STACK_LOW, BOOT_STACK_TOP, rw)
+    vmm_map_low(BOOT_STACK_TOP, 0x00100000, ro)             # BIOS tables and ROM
+    vmm_map_low(0x00100000, data_start, rx)
+    vmm_map_low(data_start, image_end, rw)
+
+    # Stacks for the faults that must not run on the current one.
+    alloc st_df := kstack_get(KSTACK_FAULT)
+    alloc st_nmi := kstack_get(KSTACK_FAULT + 1)
+    alloc st_mc := kstack_get(KSTACK_FAULT + 2)
+    if vmm_oom != 0 or st_df == 0 or st_nmi == 0 or st_mc == 0 {
+        return 0
+    }
+    tss_set_ist(IST_DF, st_df)
+    tss_set_ist(IST_NMI, st_nmi)
+    tss_set_ist(IST_MC, st_mc)
+    idt_set_ist(VEC_DF, IST_DF)
+    idt_set_ist(VEC_NMI, IST_NMI)
+    idt_set_ist(VEC_MC, IST_MC)
+
+    __write_cr3(virt_to_phys(vmm_kernel_pml4))
+    cpu_write_cr4(cpu_read_cr4() | CR4_PGE)
+    # Without WP, ring 0 ignores the read-only bit.
+    cpu_write_cr0(cpu_read_cr0() | CR0_WP)
+    vmm_ready := 1
+    return 1
+}
