@@ -558,7 +558,7 @@ override it (see [pitfalls.md](pitfalls.md)).
 | `string_bytes(s)` | UTF-8 bytes of `s` as a byte list |
 | `bytes_to_string(b)` | string from a byte list or list of bytes (UTF-8 not validated) |
 | `int(x)` | Int from a Float (truncates), Bool, or a decimal string. `int("0x10")` and `int(" 12 ")` are TypeError |
-| `float(x)` | Float from an Int or a numeric string |
+| `float(x)` | Float from an Int or a decimal string: an optional sign, digits with an optional `.`, an optional exponent; or `inf`, `infinity`, `nan` in any case. No blanks, no `_`, no hexadecimal. Too large gives `inf`, too small `0.0` |
 | `hex(n)` | lowercase hex, no prefix; `hex(-255)` is `-ff` |
 | `binary(n)` / `binary(n, w)` | binary digits; with `w`, the low `w` two's-complement bits, zero padded |
 | `float_bits(s)` / `bits_to_float(i)` | a float literal's IEEE bits as an Int, and back |

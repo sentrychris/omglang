@@ -193,17 +193,27 @@ function omg_as_int(v) {
     throw new OmgError('TypeError', 'cannot convert value to int');
 }
 
+// The number a string spells, or null. Number() and parseFloat() both
+// take more than OMG does, so the form is checked first.
+function omg_parse_float(s) {
+    if (/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(s)) return parseFloat(s);
+    const word = /^([+-]?)(inf|infinity|nan)$/i.exec(s);
+    if (!word) return null;
+    if (word[2].toLowerCase() === 'nan') return NaN;
+    return word[1] === '-' ? -Infinity : Infinity;
+}
+
 function omg_as_float(v) {
     if (typeof v === 'number') return v;
     if (typeof v === 'bigint') return Number(v);
     if (typeof v === 'boolean') return v ? 1 : 0;
     if (typeof v === 'string') {
-        const trimmed = v;
-        if (!/^-?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) {
+        const f = omg_parse_float(v);
+        if (f === null) {
             throw new OmgError('TypeError',
                 "Invalid literal for float(): '" + v + "'");
         }
-        return parseFloat(trimmed);
+        return f;
     }
     if (Array.isArray(v) || v instanceof OmgBytes) {
         throw new OmgError('TypeError', 'cannot convert list to float');
@@ -1041,7 +1051,8 @@ function omg_bytes_to_string(bs) {
 
 function omg_float_bits(s) {
     if (typeof s !== 'string') omg_panic('TypeError', 'float_bits() expects a string');
-    const f = parseFloat(s);
+    const f = omg_parse_float(s.replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, ''));
+    if (f === null) omg_panic('ValueError', "float_bits(): invalid literal '" + s + "'");
     const buf = new ArrayBuffer(8);
     new DataView(buf).setFloat64(0, f, true);
     return new DataView(buf).getBigInt64(0, true);
