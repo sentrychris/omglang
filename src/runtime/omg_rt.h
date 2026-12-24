@@ -825,6 +825,60 @@ static Value omg_str_concat(Value a, Value b);
 /* If either operand is a float, both are promoted to double. */
 static inline int omg_is_float(Value v) { return v.tag == OMG_FLOAT; }
 
+/* Read a whole decimal number from `len` bytes. strtoll and strtod take
+ * more than OMG does (leading blanks, and for floats hexadecimal and
+ * "nan(...)"), so what may be in the text is settled here, the same as in
+ * the other back ends. Both give 0 when it is not a number. */
+static int omg_parse_int(const char *s, size_t len, int64_t *out) {
+    size_t i = (len > 0 && (s[0] == '-' || s[0] == '+')) ? 1 : 0;
+    if (i == len) return 0;
+    for (; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+    }
+    errno = 0;
+    long long n = strtoll(s, NULL, 10);
+    if (errno == ERANGE) return 0;
+    *out = (int64_t)n;
+    return 1;
+}
+
+static int omg_parse_word(const char *s, size_t len, const char *word) {
+    if (len != strlen(word)) return 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != word[i]) return 0;
+    }
+    return 1;
+}
+
+static int omg_parse_float(const char *s, size_t len, double *out) {
+    size_t i = (len > 0 && (s[0] == '-' || s[0] == '+')) ? 1 : 0;
+    if (!omg_parse_word(s + i, len - i, "inf") &&
+        !omg_parse_word(s + i, len - i, "infinity") &&
+        !omg_parse_word(s + i, len - i, "nan")) {
+        int digits = 0, dot = 0;
+        for (; i < len; i++) {
+            if (s[i] >= '0' && s[i] <= '9') digits = 1;
+            else if (s[i] == '.' && !dot) dot = 1;
+            else break;
+        }
+        if (!digits) return 0;
+        if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+            i++;
+            if (i < len && (s[i] == '-' || s[i] == '+')) i++;
+            if (i == len) return 0;
+            while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+        }
+        if (i != len) return 0;
+    }
+    /* ERANGE is no reason to refuse: strtod sets it both for a result too
+     * small to be a normal double, which is still the right answer, and
+     * for one too large, which is infinity. */
+    *out = strtod(s, NULL);
+    return 1;
+}
+
 /* Coerce `v` to int64. Mirrors `Value::as_int` in rust/src/value.rs:
  * accept ints, bools, finite in-range floats (truncated toward zero),
  * and numeric strings (parsed). Reject lists, dicts, closures, none,
@@ -849,16 +903,11 @@ static inline int64_t omg_as_int(Value v) {
         case OMG_STR: {
             const char *s = v.v.s->data;
             size_t slen = v.v.s->len;
-            if (slen == 0 || memchr(s, '\0', slen) != NULL) {
+            int64_t n;
+            if (!omg_parse_int(s, slen, &n)) {
                 omg_panicf("TypeError", "Invalid literal for int(): '%.*s'", (int)slen, s);
             }
-            char *end = NULL;
-            errno = 0;
-            long long n = strtoll(s, &end, 10);
-            if (s == end || (size_t)(end - s) != slen || errno == ERANGE) {
-                omg_panicf("TypeError", "Invalid literal for int(): '%.*s'", (int)slen, s);
-            }
-            return (int64_t)n;
+            return n;
         }
         case OMG_LIST:
         case OMG_BYTES:
@@ -888,14 +937,8 @@ OMG_NOINLINE static double omg_as_double_slow(Value v) {
         case OMG_STR: {
             const char *s = v.v.s->data;
             size_t slen = v.v.s->len;
-            if (slen == 0 || memchr(s, '\0', slen) != NULL) {
-                omg_panicf("TypeError",
-                           "Invalid literal for float(): '%.*s'", (int)slen, s);
-            }
-            char *end = NULL;
-            errno = 0;
-            double d = strtod(s, &end);
-            if (s == end || (size_t)(end - s) != slen || errno == ERANGE) {
+            double d;
+            if (!omg_parse_float(s, slen, &d)) {
                 omg_panicf("TypeError",
                            "Invalid literal for float(): '%.*s'", (int)slen, s);
             }
@@ -3181,20 +3224,12 @@ static Value omg_builtin_float_bits(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "float_bits() expects a numeric string");
     const char *s = v.v.s->data;
     size_t slen = v.v.s->len;
-    if (slen == 0 || memchr(s, '\0', slen) != NULL) {
-        omg_panicf("ValueError", "float_bits(): invalid literal '%.*s'", (int)slen, s);
-    }
-    char *end = NULL;
-    double f = strtod(s, &end);
-    if (end == s) {
-        omg_panicf("ValueError", "float_bits(): invalid literal '%.*s'", (int)slen, s);
-    }
-    /* Skip trailing whitespace as a courtesy (matches Rust's str::parse). */
-    while ((size_t)(end - s) < slen &&
-           (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) {
-        end++;
-    }
-    if ((size_t)(end - s) != slen) {
+    /* Blanks around the number are allowed here (and nowhere else). */
+    size_t from = 0, to = slen;
+    while (from < to && s[from] && strchr(" \t\n\r", s[from])) from++;
+    while (to > from && s[to - 1] && strchr(" \t\n\r", s[to - 1])) to--;
+    double f;
+    if (!omg_parse_float(s + from, to - from, &f)) {
         omg_panicf("ValueError", "float_bits(): invalid literal '%.*s'", (int)slen, s);
     }
     int64_t bits;
