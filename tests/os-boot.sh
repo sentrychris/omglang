@@ -1,0 +1,271 @@
+#!/bin/bash
+# OMG-OS booted for real, in QEMU with no window (tools/os/).
+#
+# tests/os.sh checks the bytes of the disk image. This suite runs them:
+#
+#   1. One machine, driven like a person would: it boots, the kernel's own
+#      self-test passes (including writing to the disk), commands typed on
+#      the emulated PS/2 keyboard reach the shell, a file written there is
+#      still there after `reboot`, and `shutdown` powers the machine off.
+#   2. The desktop is on the screen: a screen dump is not blank.
+#   3. A matrix of other machines boots to a passing self-test: little
+#      memory, more memory than the kernel uses, a CPU with every feature,
+#      and one with no IDE disk and no sound card.
+#   4. The test can fail: a kernel that is broken on purpose is reported.
+#
+# Everything is read from COM1. The kernel prints one line per self-test
+# check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
+# console=serial on its command line (QEMU's -fw_cfg) it also prints what
+# OMG Terminal shows, as `[TERM] ...`.
+#
+# Skipped where qemu-system-x86_64 is not installed, unless
+# OMG_OS_REQUIRE_QEMU=1 (which CI sets), when that is a failure.
+# OMG_OS_BOOT_TIMEOUT is how long to wait for one boot, in seconds. KVM is
+# not used, so that every machine runs the same emulated CPU.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+OSB_W="$TMPDIR_TEST/os-boot"
+OSB_QEMU="${QEMU:-qemu-system-x86_64}"
+OSB_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-60}"
+mkdir -p "$OSB_W"
+
+# osb_start <name> <image> [qemu options...]: start a machine. Its serial
+# output goes to <name>.log, and fd 9 is its monitor.
+osb_start() {
+    local name="$1" img="$2"
+    shift 2
+    OSB_LOG="$OSB_W/$name.log"
+    rm -f "$OSB_LOG" "$OSB_W/$name.mon"
+    : > "$OSB_LOG"
+    mkfifo "$OSB_W/$name.mon"
+    "$OSB_QEMU" -m 128M -display none -vga std \
+        -drive "format=raw,file=$img" \
+        -serial "file:$OSB_LOG" -monitor stdio "$@" \
+        < "$OSB_W/$name.mon" > "$OSB_W/$name.out" 2>&1 &
+    OSB_PID=$!
+    exec 9> "$OSB_W/$name.mon"
+}
+
+# osb_monitor <command>: tell QEMU's monitor something. SIGPIPE is ignored
+# for the length of this suite, so a machine that has died fails a check
+# instead of taking the whole test run with it.
+osb_monitor() {
+    echo "$1" 2>/dev/null >&9
+}
+
+# osb_wait <pattern> [count]: wait until COM1 has shown <pattern> <count>
+# times. Gives up when the machine is gone or the kernel reports a fault.
+osb_wait() {
+    local pattern="$1" want="${2:-1}" i seen
+    for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+        seen=$(grep -c -- "$pattern" "$OSB_LOG")
+        [ "$seen" -ge "$want" ] && return 0
+        grep -q '^\[EXCEPTION\]\|FATAL' "$OSB_LOG" && return 1
+        kill -0 "$OSB_PID" 2>/dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+
+# osb_type <text>: type a line on the machine's keyboard, then Enter.
+osb_type() {
+    local text="$1" i ch key
+    for ((i = 0; i < ${#text}; i++)); do
+        ch="${text:$i:1}"
+        case "$ch" in
+            [a-z0-9]) key="$ch" ;;
+            [A-Z]) key="shift-$(printf '%s' "$ch" | tr 'A-Z' 'a-z')" ;;
+            ' ') key=spc ;;
+            '.') key=dot ;;
+            '-') key=minus ;;
+            '/') key=slash ;;
+            '(') key=shift-9 ;;
+            ')') key=shift-0 ;;
+            '+') key=shift-equal ;;
+            '*') key=shift-8 ;;
+            *) echo "osb_type: no key for '$ch'" >&2; return 1 ;;
+        esac
+        osb_monitor "sendkey $key 20"
+        sleep 0.05
+    done
+    osb_monitor "sendkey ret 20"
+}
+
+# osb_stop: switch the machine off from outside.
+osb_stop() {
+    kill -0 "$OSB_PID" 2>/dev/null && osb_monitor quit
+    exec 9>&-
+    wait "$OSB_PID" 2>/dev/null
+    return 0
+}
+
+osb_result() {
+    grep '^\[SELFTEST\] RESULT' "$1" | tail -n 1 | tr -d '\r'
+}
+
+# What to show when a boot goes wrong.
+osb_tail() {
+    tail -n 15 "$1" | tr -d '\r'
+}
+
+if ! command -v "$OSB_QEMU" >/dev/null 2>&1; then
+    section "OMG-OS: boot in QEMU"
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "qemu-system-x86_64 is installed" "OMG_OS_REQUIRE_QEMU is set and $OSB_QEMU was not found"
+    else
+        echo "  (skipped: qemu-system-x86_64 is not installed)"
+    fi
+else
+
+section "OMG-OS: boot in QEMU, self-test, shell, reboot, shutdown"
+trap '' PIPE
+
+rm -rf "$OSB_W/kernel"
+cp -r tools/os/kernel "$OSB_W/kernel"
+osb_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSB_W/build_os" 2>&1 \
+    && "$OSB_W/build_os" "$OSB_W/omgos" 2>&1)
+assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osb_build"
+
+osb_audio=(-audiodev none,id=snd0 -device sb16,audiodev=snd0)
+
+cp "$OSB_W/omgos.img" "$OSB_W/main.img"
+osb_start main "$OSB_W/main.img" "${osb_audio[@]}" \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial selftest=full"
+
+if osb_wait '^\[OMG-OS\] Desktop ready'; then
+    pass "boots from the BIOS to the desktop"
+else
+    fail "boots from the BIOS to the desktop" "$(osb_tail "$OSB_LOG")"
+fi
+
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "kernel self-test: ${osb_verdict#*RESULT }" ;;
+    *) fail "kernel self-test passes with nothing skipped" \
+        "$osb_verdict $(grep '^\[SELFTEST\] \(FAIL\|skip\)' "$OSB_LOG" | tr -d '\r')" ;;
+esac
+
+osb_monitor "screendump $OSB_W/main.ppm"
+
+osb_type "eval emit 6*7"
+osb_wait '^\[TERM\] 42$'
+assert_eq "a command typed on the keyboard runs in the shell" "0" "$?"
+
+osb_type "write keep.txt still here"
+osb_wait '^\[TERM\] Saved' && osb_type "cat keep.txt" && osb_wait '^\[TERM\] still here$'
+assert_eq "the shell writes a file and reads it back" "0" "$?"
+
+osb_type "reboot"
+osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "reboot starts the machine again" "0" "$?"
+
+osb_type "cat keep.txt"
+osb_wait '^\[TERM\] still here$' 2
+assert_eq "the file is still there after the reboot" "0" "$?"
+
+osb_type "shutdown"
+for ((osb_i = 0; osb_i < OSB_TIMEOUT * 10; osb_i++)); do
+    kill -0 "$OSB_PID" 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 "$OSB_PID" 2>/dev/null; then
+    fail "shutdown powers the machine off" "$(osb_tail "$OSB_LOG")"
+    osb_stop
+else
+    exec 9>&-
+    wait "$OSB_PID"
+    assert_eq "shutdown powers the machine off" "0" "$?"
+fi
+
+# A triple fault restarts the machine without a word on COM1, so the count of
+# boots is what shows one.
+assert_eq "it started twice, and never by accident" "2" \
+    "$(grep -c '^\[OMG-OS\] Booting' "$OSB_LOG")"
+assert_eq "no CPU exception was reported" "" "$(grep '^\[EXCEPTION\]' "$OSB_LOG")"
+
+# The screen dump is a binary PPM. A blank or garbled screen has few colours;
+# the wallpaper alone is a gradient with hundreds.
+cat > "$OSB_W/screen.omg" <<'EOS'
+;;;omg
+proc main() {
+    alloc h := file_open(args[1], "rb")
+    alloc b := file_read(h, file_size(args[1]))
+    file_close(h)
+    alloc head := bytes_to_string(b[:15])
+    if head != "P6\n1024 768\n255" {
+        emit "bad header"
+        return none
+    }
+    alloc seen := {}
+    alloc i := 16
+    loop i + 2 < length(b) {
+        seen[(b[i] << 16) | (b[i + 1] << 8) | b[i + 2]] := true
+        i += 3 * 7
+    }
+    if length(dict_keys(seen)) >= 100 {
+        emit "drawn"
+    } else {
+        emit f"only {length(dict_keys(seen))} colours"
+    }
+    return none
+}
+main()
+EOS
+assert_eq "the desktop is drawn at 1024x768" "drawn" \
+    "$("$OMG_NATIVE" "$OSB_W/screen.omg" "$OSB_W/main.ppm" 2>&1 | tr -d '\r')"
+
+# === Other machines =========================================================
+section "OMG-OS: boot on other machines"
+
+# osb_try <name> <what> <image> [qemu options...]: boot, wait for the desktop,
+# and leave the verdict in <name>.res. Runs in the background, a few at once.
+osb_try() {
+    local name="$1" what="$2" img="$3"
+    shift 3
+    osb_start "$name" "$img" -snapshot "$@"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    local up=$?
+    osb_stop
+    printf '%s\n%s\n%s\n' "$up" "$what" "$(osb_result "$OSB_LOG")" > "$OSB_W/$name.res"
+}
+
+osb_check() {
+    local name="$1" up what verdict
+    { read -r up; read -r what; read -r verdict; } < "$OSB_W/$name.res"
+    case "$up $verdict" in
+        "0 "*"RESULT PASS "*) pass "$what: ${verdict#*RESULT }" ;;
+        *) fail "$what" "$(osb_tail "$OSB_W/$name.log")" ;;
+    esac
+}
+
+osb_img="$OSB_W/omgos.img"
+(osb_try mem32 "32 MiB of memory" "$osb_img" -m 32M "${osb_audio[@]}") &
+(osb_try mem5g "5 GiB of memory" "$osb_img" -m 5G "${osb_audio[@]}") &
+wait
+(osb_try cpumax "a CPU with every feature QEMU has" "$osb_img" -cpu max "${osb_audio[@]}") &
+(osb_try q35 "a Q35 board: no IDE disk, no sound card" "$osb_img" -M q35) &
+wait
+for osb_m in mem32 mem5g cpumax q35; do
+    osb_check "$osb_m"
+done
+
+# === The test itself ========================================================
+section "OMG-OS: a broken kernel is caught"
+
+# The scheduler never switches tasks away on a timer tick.
+sed 's/sched_quantum < 2/sched_quantum < 1000000/' \
+    tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
+osb_build=$("$OSB_W/build_os" "$OSB_W/broken" 2>&1)
+osb_start broken "$OSB_W/broken.img" -snapshot
+osb_wait '^\[SELFTEST\] RESULT'
+osb_stop
+assert_contains "without preemption the self-test says so" "FAIL preempt" "$(cat "$OSB_LOG")"
+assert_contains "and the verdict is FAIL" "RESULT FAIL" "$(osb_result "$OSB_LOG")"
+
+trap - PIPE
+fi
