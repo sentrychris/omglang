@@ -56,6 +56,15 @@ Examples:
 | `R` | Restart level / replay after death or victory |
 | `Esc` | Quit |
 
+## Testing
+
+```sh
+bin/omg --build tools/doom/omgdoom_test.omg omgdoom_test && ./omgdoom_test
+tests/run.sh apps       # the same, plus the command line; CI runs this
+```
+
+Keep `_test` in the program's name: `omgdoom.omg` starts the game when it finds itself running under any other name.
+
 ## Architecture
 
 | File | Responsibility |
@@ -63,6 +72,7 @@ Examples:
 | `omgdoom.omg` | 320x200 3D textured raycaster (`Renderer`), pure-integer SWAR & dynamic-lit rasterizer kernels, recessed sliding blast door DDA intersection, Z-buffered sprites, 2x weapon viewmodel, beveled HUD, minimap, PPM screenshot writer, and native `window_*` / `audio_*` driver |
 | `world.omg` | OOP entity hierarchy (`Entity`, `Prop`, `Pickup`, `Projectile`, `Enemy`, `Imp`, `CyberDrone`, `OniBoss`), sliding `Door`, `Weapon` arsenal, `Player` collision & hitscan combat, and 3 handcrafted 20x20 levels |
 | `textures.omg` | Procedural 64x64 wall/floor/door/portal/ceiling textures, 23 pixel-art 32x32 sprites, 8 first-person 80x56 weapon frames, and a 5x7 bitmap font renderer |
+| `omgdoom_test.omg` | Headless test suite for everything that needs no window: maps, doors, movement, combat, pickups, level flow, art, renderer, synth, and seeded random play |
 | `audio.omg` | Fixed-point 22.05 kHz stereo synth-metal sequencer (`AudioEngine`) and 12-voice procedural SFX synthesizer (shotgun, pistol, katana, hit, die, door, pickup, hurt, portal, fireball) |
 
 ### Rendering & Performance Highlights
