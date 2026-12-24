@@ -117,6 +117,46 @@ proc isr_dispatch(frame_ptr) {
 }
 
 # === Automated COM1 Boot Self-Test ==========================================
+#
+# Runs on every boot. Each check prints one line on COM1, and the last line is
+# the verdict that tests/os-boot.sh reads:
+#
+#   [SELFTEST] ok   heap
+#   [SELFTEST] FAIL heap
+#   [SELFTEST] skip omgfs-write
+#   [SELFTEST] RESULT PASS ok=9 fail=0 skip=1
+#
+# A check is skipped when what it needs is not there, such as a sound card.
+# Nothing here writes to the disk unless the command line has selftest=full.
+
+alloc st_ok        := 0
+alloc st_fail      := 0
+alloc st_skip      := 0
+alloc st_spin      := 0
+alloc st_spin_stop := 0
+alloc st_spin_done := 0
+
+proc st_line(word, name) {
+    ser_puts("[SELFTEST] ")
+    ser_puts(word)
+    ser_puts(name)
+    ser_nl()
+    return 0
+}
+
+proc st_check(name, passed) {
+    if passed != 0 {
+        st_ok += 1
+        return st_line("ok   ", name)
+    }
+    st_fail += 1
+    return st_line("FAIL ", name)
+}
+
+proc st_skipped(name) {
+    st_skip += 1
+    return st_line("skip ", name)
+}
 
 proc kernel_trim_nl(buf) {
     alloc n := cstr_len(buf)
@@ -131,29 +171,263 @@ proc kernel_trim_nl(buf) {
     return n
 }
 
-proc kernel_boot_selftest() {
-    # 1. Verify PMM page allocation + kernel heap read/write integrity.
-    alloc pg := pmm_alloc_page()
-    alloc hp := kmalloc(256)
-    alloc mem_ok := 0
-    if pg != 0 and hp != 0 {
-        __poke64(pg, 0x4F4D475F504D4D31)
-        __poke64(hp, 0x4F4D475F48454150)
-        if __peek64(pg) == 0x4F4D475F504D4D31 and __peek64(hp) == 0x4F4D475F48454150 {
-            mem_ok := 1
+# Fill and check a block with bytes that depend on the block and the offset,
+# so that two blocks that overlap cannot both read back correctly.
+proc st_fill(p, n, seed) {
+    alloc i := 0
+    loop i < n {
+        __poke8(p + i, (seed * 31 + i * 7) & 0xFF)
+        i += 1
+    }
+    return 0
+}
+
+proc st_filled(p, n, seed) {
+    alloc i := 0
+    loop i < n {
+        if __peek8(p + i) != (seed * 31 + i * 7) & 0xFF {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+# Pages come back aligned, zeroed and different from each other, and freeing
+# them gives back exactly what was taken.
+proc selftest_pmm() {
+    alloc free0 := pmm_free_pages
+    alloc a := pmm_alloc_page()
+    alloc b := pmm_alloc_page()
+    alloc run := pmm_alloc_pages(5)
+    if a == 0 or b == 0 or run == 0 {
+        return 0
+    }
+    alloc ok := 1
+    if a == b or ((a | b | run) & 4095) != 0 {
+        ok := 0
+    }
+    if __peek64(a) != 0 or __peek64(a + 4088) != 0 or __peek64(run + 5 * 4096 - 8) != 0 {
+        ok := 0
+    }
+    if pmm_free_pages != free0 - 7 {
+        ok := 0
+    }
+    st_fill(a, 4096, 1)
+    st_fill(b, 4096, 2)
+    st_fill(run, 5 * 4096, 3)
+    if st_filled(a, 4096, 1) == 0 or st_filled(b, 4096, 2) == 0 or st_filled(run, 5 * 4096, 3) == 0 {
+        ok := 0
+    }
+    pmm_free_page(a)
+    pmm_free_page(b)
+    pmm_free_range(run, 5)
+    if pmm_free_pages != free0 {
+        ok := 0
+    }
+    # A page is zeroed again when it is handed out a second time.
+    alloc c := pmm_alloc_page()
+    if c == 0 or __peek64(c) != 0 or __peek64(c + 2048) != 0 {
+        ok := 0
+    }
+    pmm_free_page(c)
+    return ok
+}
+
+# Many blocks of different sizes, freed in a different order from the one they
+# were made in, with holes filled again in between.
+proc selftest_heap() {
+    alloc used0 := heap_used_bytes
+    alloc count0 := heap_alloc_count
+    alloc tbl := kcalloc(64 * 8)
+    if tbl == 0 or heap_check() == 0 {
+        return 0
+    }
+    alloc ok := 1
+    alloc i := 0
+    loop i < 64 {
+        alloc p := kmalloc(1 + i * 37)
+        __poke64(tbl + i * 8, p)
+        if p == 0 or (p & 15) != 0 {
+            return 0
+        }
+        st_fill(p, 1 + i * 37, i)
+        i += 1
+    }
+    i := 0
+    loop i < 64 {
+        kfree(__peek64(tbl + i * 8))
+        i += 2
+    }
+    if heap_check() == 0 {
+        ok := 0
+    }
+    i := 0
+    loop i < 64 {
+        alloc q := kmalloc(1 + i * 37)
+        __poke64(tbl + i * 8, q)
+        st_fill(q, 1 + i * 37, i)
+        i += 2
+    }
+    i := 0
+    loop i < 64 {
+        if st_filled(__peek64(tbl + i * 8), 1 + i * 37, i) == 0 {
+            ok := 0
+        }
+        i += 1
+    }
+    # Freeing a pointer twice must be refused, not corrupt the list.
+    kfree(__peek64(tbl + 8))
+    kfree(__peek64(tbl + 8))
+    i := 0
+    loop i < 64 {
+        if i != 1 {
+            kfree(__peek64(tbl + ((i * 13) & 63) * 8))
+        }
+        i += 1
+    }
+    kfree(__peek64(tbl + 13 * 8))
+    kfree(tbl)
+    if heap_check() == 0 or heap_used_bytes != used0 or heap_alloc_count != count0 {
+        ok := 0
+    }
+    return ok
+}
+
+proc selftest_spinner() {
+    loop st_spin_stop == 0 {
+        st_spin += 1
+    }
+    st_spin_done := 1
+    return 0
+}
+
+# Two loops that never yield: this one, and a second task. Both can only move
+# if the timer interrupt takes the CPU away from each of them.
+proc selftest_preempt() {
+    alloc tasks0 := sched_task_count()
+    st_spin := 0
+    st_spin_stop := 0
+    st_spin_done := 0
+    alloc pid := sched_spawn("selftest", selftest_spinner)
+    if pid < 0 {
+        return 0
+    }
+    alloc last := 0
+    alloc turns := 0
+    alloc until := pit_ticks + 100
+    loop pit_ticks < until and turns < 3 {
+        if st_spin != last {
+            last := st_spin
+            turns += 1
+            alloc t := pit_ticks
+            loop pit_ticks == t {
+                __pause()
+            }
         }
     }
-    if pg != 0 { pmm_free_page(pg) }
-    if hp != 0 { kfree(hp) }
+    st_spin_stop := 1
+    until := pit_ticks + 100
+    loop pit_ticks < until and st_spin_done == 0 {
+        __pause()
+    }
+    sched_sleep(4)
+    if turns < 3 or st_spin_done == 0 or sched_task_count() != tasks0 {
+        return 0
+    }
+    return 1
+}
+
+proc selftest_sleep() {
+    alloc t0 := pit_ticks
+    sched_sleep(10)
+    alloc took := pit_ticks - t0
+    return took >= 10 and took <= 40
+}
+
+proc selftest_vm(name, want) {
+    if fs_find(omg_cstr(name)) < 0 {
+        return -1
+    }
+    alloc src := kcalloc(4096)
+    alloc out := kcalloc(2048)
+    alloc ok := 0
+    if src != 0 and out != 0 {
+        alloc rd := fs_read(omg_cstr(name), src, 4095)
+        if rd > 0 {
+            __poke8(src + rd, 0)
+            alloc rc := omg_vm_eval(src, out, 2047)
+            kernel_trim_nl(out)
+            if rc == 0 {
+                ok := 1
+                if want != 0 {
+                    ok := cstr_eq_omg(out, want)
+                }
+            }
+            ser_puts("[SELFTEST] OMG-VM ")
+            ser_puts(name)
+            ser_puts(" (rc=")
+            ser_dec(rc)
+            ser_puts(")")
+            if want != 0 {
+                ser_puts(" -> ")
+                ser_puts_cstr(out)
+            }
+            ser_nl()
+        }
+    }
+    kfree(src)
+    kfree(out)
+    return ok
+}
+
+# Write, read back, copy, rename and delete a file whose size is not a whole
+# number of sectors. Only with selftest=full.
+proc selftest_fs_write() {
+    alloc n := 5000
+    alloc files0 := fs_active_count()
+    alloc a := kcalloc(n + 16)
+    alloc b := kcalloc(n + 16)
+    alloc ok := 0
+    if a != 0 and b != 0 {
+        st_fill(a, n, 77)
+        ok := 1
+        if fs_write(omg_cstr("selftest.a"), a, n) == 0 { ok := 0 }
+        if fs_read(omg_cstr("selftest.a"), b, n + 8) != n { ok := 0 }
+        if st_filled(b, n, 77) == 0 { ok := 0 }
+        if fs_copy(omg_cstr("selftest.a"), omg_cstr("selftest.b")) == 0 { ok := 0 }
+        if fs_rename(omg_cstr("selftest.b"), omg_cstr("selftest.c")) == 0 { ok := 0 }
+        if fs_find(omg_cstr("selftest.b")) >= 0 { ok := 0 }
+        __memset(b, 0, n)
+        if fs_read(omg_cstr("selftest.c"), b, n) != n { ok := 0 }
+        if st_filled(b, n, 77) == 0 { ok := 0 }
+        fs_delete(omg_cstr("selftest.a"))
+        fs_delete(omg_cstr("selftest.c"))
+        if fs_active_count() != files0 { ok := 0 }
+    }
+    kfree(a)
+    kfree(b)
+    return ok
+}
+
+proc st_report(name, r) {
+    if r < 0 {
+        return st_skipped(name)
+    }
+    return st_check(name, r)
+}
+
+proc kernel_boot_selftest() {
+    st_ok := 0
+    st_fail := 0
+    st_skip := 0
+
     ser_puts("[SELFTEST] E820/PMM=")
     ser_dec(__lsr(pmm_total_pages, 8))
     ser_puts("MiB Heap=")
     ser_dec(__lsr(heap_total_bytes, 10))
-    ser_puts("KiB ok=")
-    ser_dec(mem_ok)
+    ser_puts("KiB")
     ser_nl()
-
-    # 2. Log CPUID identity + calibrated MHz & PCI device enumeration.
     ser_puts("[SELFTEST] CPU: ")
     ser_puts_cstr(cpu_vendor_str)
     ser_puts(" | ")
@@ -162,62 +436,43 @@ proc kernel_boot_selftest() {
     ser_dec(cpu_mhz)
     ser_puts(" MHz)")
     ser_nl()
-
     ser_puts("[SELFTEST] PCI: ")
     ser_dec(pci_dev_count)
     ser_puts(" devices")
     ser_nl()
 
-    # 3. Verify hardware PIT ticks & preemptive multitasking context switches.
-    sched_sleep(20)
+    st_check("bootinfo", bi_magic == BOOT_MAGIC)
+    st_check("pmm", selftest_pmm())
+    st_check("heap", selftest_heap())
+    st_check("sleep", selftest_sleep())
+    st_check("preempt", selftest_preempt())
     ser_puts("[SELFTEST] PIT ticks=")
     ser_dec(pit_ticks)
     ser_puts(" switches=")
     ser_dec(sched_switches)
-    ser_puts(" (preemptive OK)")
     ser_nl()
 
-    # 4. Verify ATA PIO + OMGFS read + in-kernel OMG-VM executing fib.omg & sysinfo.omg.
-    alloc src := kcalloc(4096)
-    alloc out := kcalloc(2048)
-    if src != 0 and out != 0 {
-        alloc rd := fs_read(omg_cstr("fib.omg"), src, 4095)
-        if rd > 0 {
-            __poke8(src + rd, 0)
-            __poke8(out, 0)
-            alloc rc := omg_vm_eval(src, out, 2047)
-            kernel_trim_nl(out)
-            ser_puts("[SELFTEST] OMG-VM fib.omg (rc=")
-            ser_dec(rc)
-            ser_puts(") -> ")
-            ser_puts_cstr(out)
-            ser_nl()
+    if fs_disk_ok != 0 {
+        st_check("omgfs-mount", fs_mounted)
+        if boot_opt("selftest=full") != 0 {
+            st_check("omgfs-write", selftest_fs_write())
         } else {
-            ser_puts("[SELFTEST] OMGFS fib.omg unavailable (ata=")
-            ser_dec(ata_present)
-            ser_puts(" fs_disk=")
-            ser_dec(fs_disk_ok)
-            ser_puts(")")
-            ser_nl()
+            st_skipped("omgfs-write")
         }
-
-        alloc rd2 := fs_read(omg_cstr("sysinfo.omg"), src, 4095)
-        if rd2 > 0 {
-            __poke8(src + rd2, 0)
-            __poke8(out, 0)
-            alloc rc2 := omg_vm_eval(src, out, 2047)
-            ser_puts("[SELFTEST] OMG-VM sysinfo.omg (rc=")
-            ser_dec(rc2)
-            ser_puts(")")
-            ser_nl()
-        }
+    } else {
+        st_skipped("omgfs-mount")
+        st_skipped("omgfs-write")
     }
-    if src != 0 { kfree(src) }
-    if out != 0 { kfree(out) }
+    st_report("vm-fib", selftest_vm("fib.omg", "fib(15) = 610"))
+    st_report("vm-sysinfo", selftest_vm("sysinfo.omg", 0))
 
-    # 5. Verify Sound Blaster 16 ISA DMA audio driver + live DMA IRQs.
-    if sb16_present != 0 and sb16_irqs == 0 {
-        sched_sleep(22)
+    if sb16_present != 0 {
+        if sb16_irqs == 0 {
+            sched_sleep(22)
+        }
+        st_check("sb16-irq", sb16_irqs > 0)
+    } else {
+        st_skipped("sb16-irq")
     }
     ser_puts("[SELFTEST] SB16: present=")
     ser_dec(sb16_present)
@@ -228,7 +483,24 @@ proc kernel_boot_selftest() {
     ser_puts(" irqs=")
     ser_dec(sb16_irqs)
     ser_nl()
-    return 0
+
+    # Whatever ran above must have left the heap whole.
+    st_check("heap-after", heap_check())
+
+    ser_puts("[SELFTEST] RESULT ")
+    if st_fail == 0 {
+        ser_puts("PASS")
+    } else {
+        ser_puts("FAIL")
+    }
+    ser_puts(" ok=")
+    ser_dec(st_ok)
+    ser_puts(" fail=")
+    ser_dec(st_fail)
+    ser_puts(" skip=")
+    ser_dec(st_skip)
+    ser_nl()
+    return st_fail == 0
 }
 
 # === Kernel Entry Point =====================================================
