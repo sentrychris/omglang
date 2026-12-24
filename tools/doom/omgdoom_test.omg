@@ -1,0 +1,827 @@
+;;;omg
+
+# tools/doom/omgdoom_test.omg — Headless test suite for OMG-DOOM: Neon Citadel
+#
+# Covers everything that works without a window or a sound device: the maps,
+# doors, movement, combat, pickups, level flow, art, software renderer, synth,
+# and a long run of seeded random play that checks the simulation's invariants.
+#
+# Run with:
+#   bin/omg --test tools/doom
+#   bin/omg --build tools/doom/omgdoom_test.omg omgdoom_test && ./omgdoom_test
+
+import "std/test" as t
+import "std/math" as math
+import "textures.omg" as tex
+import "audio.omg" as snd
+import "world.omg" as world
+import "omgdoom.omg" as doom
+
+alloc suite := t.suite("omgdoom")
+
+alloc DT := 1.0 / 60.0
+alloc NO_AUDIO := none
+
+# --- Helpers -----------------------------------------------------------------
+
+proc _input(overrides) {
+    return {**{
+        fwd: 0.0, strafe: 0.0, turn: 0.0, turn_rad: 0.0,
+        fire: false, use: false, weapon: 0, restart: false,
+        }, **overrides}
+}
+
+# A game on a small custom map, with the player placed at its `P`.
+proc _game_on(rows, angle) {
+    alloc game := world.create_game()
+    alloc lvl := world.Level.from_rows(1, "TEST", angle, rows)
+    game.level := lvl
+    game.player := world.Player(lvl.spawn_x, lvl.spawn_y, angle)
+    return game
+}
+
+proc _step(game, overrides, seconds) {
+    alloc inp := _input(overrides)
+    alloc n := int(round(seconds / DT))
+    for _ in 0..n {
+        world.step_game(game, inp, DT, NO_AUDIO)
+    }
+    return none
+}
+
+# Cells reachable on foot from (sx, sy), as a flat list of Bools. Locked doors
+# only count as passable with the key.
+proc _reachable(lvl, sx, sy, with_key) {
+    alloc w := lvl.width
+    alloc seen := list_repeat(false, w * lvl.height)
+    alloc queue := [[sx, sy]]
+    seen[sy * w + sx] := true
+    for [x, y] in queue {
+        for [dx, dy] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+            alloc nx := x + dx
+            alloc ny := y + dy
+            if nx < 0 or ny < 0 or nx >= w or ny >= lvl.height or seen[ny * w + nx] {
+                continue
+            }
+            alloc tile := lvl.tile_at(nx, ny)
+            if tile == world.TILE_EMPTY or tile == world.TILE_DOOR or (with_key and tile == world.TILE_LOCKED_DOOR) {
+                seen[ny * w + nx] := true
+                append(queue, [nx, ny])
+            }
+        }
+    }
+    return seen
+}
+
+# True if a tile of kind `want` borders any reachable cell.
+proc _touches(lvl, seen, want) {
+    for gy in 0..lvl.height {
+        for gx in 0..lvl.width {
+            if lvl.tile_at(gx, gy) != want {
+                continue
+            }
+            for [dx, dy] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                alloc nx := gx + dx
+                alloc ny := gy + dy
+                if nx >= 0 and ny >= 0 and nx < lvl.width and ny < lvl.height and seen[ny * lvl.width + nx] {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+proc _fnv(xs) {
+    alloc h := 2166136261
+    for v in xs {
+        h := ((h ^ (v & 0xFFFFFFFF)) * 16777619) & 0xFFFFFFFF
+    }
+    return h
+}
+
+# --- 1. Maps -----------------------------------------------------------------
+
+proc test_maps_can_be_finished() {
+    for num in 1..=world.TOTAL_LEVELS {
+        alloc lvl := world.build_level(num)
+        alloc w := lvl.width
+        alloc h := lvl.height
+        suite.eq(lvl.id, num, f"level {num} carries its own number")
+        suite.eq(length(lvl.grid), w * h, f"level {num} grid is exactly {w}x{h}")
+
+        alloc sealed := true
+        for i in 0..w {
+            if lvl.tile_at(i, 0) == world.TILE_EMPTY or lvl.tile_at(i, h - 1) == world.TILE_EMPTY {
+                sealed := false
+            }
+        }
+        for i in 0..h {
+            if lvl.tile_at(0, i) == world.TILE_EMPTY or lvl.tile_at(w - 1, i) == world.TILE_EMPTY {
+                sealed := false
+            }
+        }
+        suite.check(sealed, f"level {num} has no gap in its outer wall")
+
+        alloc p := world.Player(lvl.spawn_x, lvl.spawn_y, lvl.spawn_angle)
+        suite.check(p.can_stand(lvl, p.x, p.y), f"level {num} spawn point is clear")
+
+        alloc sx := int(lvl.spawn_x)
+        alloc sy := int(lvl.spawn_y)
+        alloc no_key := _reachable(lvl, sx, sy, false)
+        alloc with_key := _reachable(lvl, sx, sy, true)
+        alloc enemies := 0
+        alloc stray := []
+        alloc key_found := false
+        for ent in lvl.entities {
+            alloc cell := int(ent.y) * w + int(ent.x)
+            if not with_key[cell] {
+                append(stray, f"{ent.kind}@{int(ent.x)},{int(ent.y)}")
+            }
+            if ent is world.Enemy {
+                enemies += 1
+                if not ent.can_stand(lvl, ent.x, ent.y) {
+                    append(stray, f"{ent.kind} stuck in a wall")
+                }
+            }
+            if ent.kind == "keycard" and no_key[cell] {
+                key_found := true
+            }
+        }
+        suite.eq(stray, [], f"level {num}: every entity can be reached")
+        suite.eq(lvl.total_enemies, enemies, f"level {num} enemy total matches the map")
+        suite.check(key_found, f"level {num}: the keycard is reachable without the keycard")
+        suite.check(_touches(lvl, with_key, world.TILE_EXIT), f"level {num}: the exit is reachable with the keycard")
+        suite.check(not _touches(lvl, no_key, world.TILE_EXIT), f"level {num}: the exit is not reachable without it")
+    }
+    suite.eq(world.build_level(99).id, 1, "an unknown level number falls back to level 1")
+    return none
+}
+
+# --- 2. Doors ----------------------------------------------------------------
+
+alloc DOOR_ROWS := [
+    "#########",
+    "#P..D...#",
+    "#########",
+]
+
+proc test_doors() {
+    alloc game := _game_on(DOOR_ROWS, 0.0)
+    alloc door := game.level.door_at(4, 1)
+    suite.check(game.level.is_solid(4.5, 1.5), "a closed door is solid")
+    suite.check(not game.level.has_los(1.5, 1.5, 6.5, 1.5), "a closed door blocks sight")
+
+    # Too far away to use it, then close enough.
+    _step(game, {use: true}, DT)
+    suite.eq(door.state, 0, "a door out of reach does not open")
+    game.player.x := 3.2
+    _step(game, {}, DT)
+    _step(game, {use: true}, DT)
+    suite.eq(door.state, 1, "use opens the door in front of the player")
+    _step(game, {}, 0.7)
+    suite.eq(door.open_amt, 1.0, "the door opens fully")
+    suite.check(not game.level.is_solid(4.5, 1.5), "an open door is not solid")
+    suite.check(game.level.has_los(1.5, 1.5, 6.5, 1.5), "an open door does not block sight")
+
+    # It closes by itself once nobody is in the way.
+    game.player.x := 1.5
+    _step(game, {}, world.DOOR_HOLD_TIME + 1.0)
+    suite.eq(door.open_amt, 0.0, "the door closes by itself")
+    suite.eq(door.state, 0, "a door that has closed is idle again")
+
+    # It never closes on the player.
+    game.player.x := 3.2
+    _step(game, {use: true}, DT)
+    _step(game, {}, 1.0)
+    game.player.x := 4.5
+    _step(game, {}, world.DOOR_HOLD_TIME + 3.0)
+    suite.check(not game.level.is_solid(4.5, 1.5), "the door does not close on the player")
+    _step(game, {fwd: 1.0}, 0.5)
+    suite.check(game.player.x > 5.5, "the player can still walk out of the doorway")
+    return none
+}
+
+# An enemy shut inside a door can neither move nor be shot.
+proc test_door_does_not_close_on_an_enemy() {
+    alloc game := _game_on(DOOR_ROWS, 0.0)
+    alloc door := game.level.door_at(4, 1)
+    door.state := 2
+    door.open_amt := 1.0
+    door.hold_t := 0.1
+    alloc imp := world.Imp(4.5, 1.5)
+    imp.speed := 0.0
+    append(game.level.entities, imp)
+    game.player.hp := 1000000
+    game.player.max_hp := 1000000
+    _step(game, {}, 3.0)
+    suite.check(imp.can_stand(game.level, imp.x, imp.y), "the door does not close on a living enemy")
+    imp.take_damage(1000, game.player, NO_AUDIO)
+    _step(game, {}, 3.0)
+    suite.eq(door.open_amt, 0.0, "the door closes over a dead one")
+    return none
+}
+
+proc test_locked_door() {
+    alloc game := _game_on([
+        "#######",
+        "#.PL..#",
+        "#######",
+        ], 0.0)
+    alloc door := game.level.door_at(3, 1)
+    _step(game, {use: true}, DT)
+    suite.eq(door.state, 0, "a locked door stays shut without the keycard")
+    suite.check(length(game.message) > 0, "and says why")
+    game.player.has_key := true
+    _step(game, {use: true}, 0.5)
+    suite.eq(door.state, 0, "holding the use key down does not try again")
+    _step(game, {}, DT)
+    _step(game, {use: true}, DT)
+    suite.eq(door.state, 1, "the keycard opens it")
+    return none
+}
+
+# --- 3. Movement and damage --------------------------------------------------
+
+proc test_movement() {
+    alloc game := _game_on([
+        "##########",
+        "#........#",
+        "#.P......#",
+        "#........#",
+        "##########",
+        ], 0.0)
+    alloc p := game.player
+    _step(game, {fwd: 1.0}, 0.5)
+    suite.approx(p.x - 2.5, world.MOVE_SPEED * 0.5, 0.001, "walking covers MOVE_SPEED tiles a second")
+    suite.approx(p.y, 2.5, 0.0001, "walking east does not drift")
+
+    p.x := 2.5
+    _step(game, {fwd: 1.0, strafe: 1.0}, 0.25)
+    alloc dx := p.x - 2.5
+    alloc dy := p.y - 2.5
+    suite.check(sqrt(dx * dx + dy * dy) <= world.MOVE_SPEED * 0.25 + 0.001, "walking diagonally is not faster")
+
+    _step(game, {fwd: 1.0}, 5.0)
+    suite.check(p.x + world.PLAYER_RADIUS <= 9.0, "a wall stops the player")
+    suite.check(p.x + world.PLAYER_RADIUS > 8.9, "close to the wall, not short of it")
+    p.move_and_collide(game.level, -50.0, 0.0)
+    suite.check(p.x > 1.0, "one very long step does not jump through a wall")
+
+    p.set_angle(0.0)
+    _step(game, {turn: -1.0}, 0.1)
+    suite.check(p.angle > 6.0 and p.angle < world.TAU, "turning left from east wraps around")
+    suite.approx(p.dir_x * p.dir_x + p.dir_y * p.dir_y, 1.0, 0.000001, "the view direction stays a unit vector")
+    _step(game, {turn_rad: 0.25}, DT)
+    suite.approx(p.angle, world.TAU - world.TURN_SPEED * 0.1 + 0.25 - world.TAU, 0.0001, "mouse turning adds radians")
+    return none
+}
+
+proc test_player_damage() {
+    alloc p := world.Player(1.5, 1.5, 0.0)
+    p.take_damage(20, NO_AUDIO)
+    suite.eq([p.hp, p.armor], [90, 15], "armor takes half of a hit")
+    p.take_damage(40, NO_AUDIO)
+    suite.eq([p.hp, p.armor], [65, 0], "armor takes no more than there is")
+    p.take_damage(-5, NO_AUDIO)
+    suite.eq(p.hp, 65, "a negative hit does not heal")
+    p.take_damage(1000, NO_AUDIO)
+    suite.eq(p.hp, 0, "health stops at zero")
+    return none
+}
+
+# --- 4. Weapons --------------------------------------------------------------
+
+alloc RANGE_ROWS := [
+    "############",
+    "#P.........#",
+    "############",
+]
+
+proc _imp_at(game, x, y) {
+    alloc imp := world.Imp(x, y)
+    append(game.level.entities, imp)
+    game.level.total_enemies += 1
+    return imp
+}
+
+proc test_weapons() {
+    alloc game := _game_on(RANGE_ROWS, 0.0)
+    alloc p := game.player
+    alloc imp := _imp_at(game, 5.5, 1.5)
+
+    p.weapon_idx := 1
+    suite.check(world.fire_weapon(game, NO_AUDIO), "the pistol fires")
+    suite.eq([p.ammo, imp.hp], [31, 25], "one shell, twenty points of damage")
+    suite.check(imp.alerted, "a shot in plain sight wakes the enemy")
+    suite.check(not world.fire_weapon(game, NO_AUDIO), "not again before the cooldown is over")
+    suite.eq(p.ammo, 31, "and a refused shot costs nothing")
+    p.fire_t := 0.0
+    world.fire_weapon(game, NO_AUDIO)
+    p.fire_t := 0.0
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq([imp.alive, imp.hp], [false, 0], "three hits kill an imp")
+    suite.eq([p.kills, p.score], [1, imp.score_val], "a kill scores once")
+    p.fire_t := 0.0
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq([p.kills, p.score], [1, imp.score_val], "shooting the body scores nothing")
+
+    # The katana reaches 2.3 tiles and needs no ammo.
+    alloc near := _imp_at(game, 3.2, 1.5)
+    alloc far := _imp_at(game, 6.5, 1.5)
+    p.weapon_idx := 0
+    p.fire_t := 0.0
+    alloc ammo := p.ammo
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq([near.hp, far.hp, p.ammo], [11, 45, ammo], "the katana hits the near imp only, for free")
+    near.alive := false
+    p.fire_t := 0.0
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq(far.hp, 45, "the katana does not reach across the room")
+
+    # Behind the player, and behind a wall.
+    p.weapon_idx := 1
+    p.fire_t := 0.0
+    p.set_angle(world.PI)
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq(far.hp, 45, "a shot does not hit what is behind the player")
+    alloc walled := _game_on(["#######", "#P.#..#", "#######"], 0.0)
+    alloc hidden := _imp_at(walled, 4.5, 1.5)
+    walled.player.weapon_idx := 1
+    world.fire_weapon(walled, NO_AUDIO)
+    suite.eq([hidden.hp, hidden.alerted], [45, false], "a wall stops the shot and the noise")
+    return none
+}
+
+proc test_shotgun_and_ammo_fallback() {
+    alloc game := _game_on(RANGE_ROWS, 0.0)
+    alloc p := game.player
+    alloc imp := _imp_at(game, 2.6, 1.5)
+    p.weapon_idx := 2
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq([imp.alive, p.ammo, p.kills], [false, 30, 1], "a shotgun blast up close kills, once")
+
+    p.ammo := 1
+    p.fire_t := 0.0
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq([p.weapon_idx, p.ammo], [1, 0], "one shell left: falls back to the pistol")
+    p.fire_t := 0.0
+    world.fire_weapon(game, NO_AUDIO)
+    suite.eq([p.weapon_idx, p.ammo], [0, 0], "none left: falls back to the katana")
+
+    _step(game, {weapon: 3}, DT)
+    suite.eq(p.weapon_idx, 2, "number keys switch weapons")
+    _step(game, {weapon: 9}, DT)
+    suite.eq(p.weapon_idx, 2, "a weapon that does not exist is ignored")
+    return none
+}
+
+# --- 5. Enemies --------------------------------------------------------------
+
+proc test_enemies() {
+    # Asleep behind a wall, awake in the open.
+    alloc walled := _game_on(["########", "#P.#...#", "########"], 0.0)
+    alloc hidden := _imp_at(walled, 5.5, 1.5)
+    _step(walled, {}, 2.0)
+    suite.eq([hidden.alerted, hidden.x], [false, 5.5], "an enemy that cannot see the player stays put")
+
+    alloc open := _game_on(RANGE_ROWS, 0.0)
+    alloc imp := _imp_at(open, 7.5, 1.5)
+    _step(open, {}, 1.4)
+    suite.check(imp.alerted and imp.x < 7.5, "one that can see the player comes closer")
+    suite.check(length(open.level.projectiles) > 0, "and throws fireballs")
+    _step(open, {}, 1.5)
+    suite.check(open.player.hp < 100, "which hurt")
+
+    # A wall stops a projectile.
+    alloc bolt_game := _game_on(["#######", "#P.#..#", "#######"], 0.0)
+    alloc bolt := world.Projectile(4.5, 1.5, -8.0, 0.0, false, 10, "plasma")
+    append(bolt_game.level.projectiles, bolt)
+    _step(bolt_game, {}, 1.0)
+    suite.eq([bolt_game.player.hp, length(bolt_game.level.projectiles)], [100, 0], "a projectile stops at a wall and is removed")
+
+    # The boss throws three at once.
+    alloc boss_game := _game_on(RANGE_ROWS, 0.0)
+    alloc boss := world.OniBoss(7.5, 1.5)
+    boss.fire_attack(boss_game.level, boss_game.player, -1.0, 0.0, NO_AUDIO)
+    suite.eq(length(boss_game.level.projectiles), 3, "the boss throws a fan of three fireballs")
+    suite.check(boss is world.Enemy and not (imp is world.OniBoss), "the class tree is as documented")
+
+    # Every sprite an entity can ask for has been drawn.
+    alloc sprites := tex.build_sprites()
+    alloc missing := []
+    for make in [proc() { return world.Imp(1.5, 1.5) }, proc() { return world.CyberDrone(1.5, 1.5) }, proc() { return world.OniBoss(1.5, 1.5) }] {
+        alloc e := make()
+        alloc states := [[true, 0.0, 0.0], [true, 0.2, 0.0], [true, 0.0, 0.3], [false, 0.0, 0.0]]
+        for [alive, hurt, atk] in states {
+            e.alive := alive
+            e.hurt_t := hurt
+            e.attack_anim := atk
+            for tick in 0..8 {
+                alloc key := e.sprite_key(float(tick) * 0.11)
+                if not has_key(sprites, key) {
+                    append(missing, key)
+                }
+            }
+        }
+    }
+    for num in 1..=world.TOTAL_LEVELS {
+        for ent in world.build_level(num).entities {
+            for tick in 0..8 {
+                alloc key := ent.sprite_key(float(tick) * 0.11)
+                if not has_key(sprites, key) {
+                    append(missing, key)
+                }
+            }
+        }
+    }
+    for key in ["fireball", "plasma"] {
+        if not has_key(sprites, key) {
+            append(missing, key)
+        }
+    }
+    suite.eq(missing, [], "every sprite the entities name exists")
+    return none
+}
+
+# --- 6. Pickups --------------------------------------------------------------
+
+proc test_pickups() {
+    alloc p := world.Player(1.5, 1.5, 0.0)
+    alloc game := {message: "", message_t: 0.0}
+
+    proc take(kind, amount) {
+        alloc item := world.Pickup(1.5, 1.5, kind, amount)
+        alloc got := item.try_collect(p, game, NO_AUDIO)
+        suite.eq(item.alive, not got, f"{kind}: gone exactly when it was taken")
+        return got
+    }
+
+    suite.eq(take("medkit", 25), false, "a medkit is left alone at full health")
+    p.hp := 90
+    suite.eq([take("medkit", 25), p.hp], [true, 100], "a medkit heals up to the maximum")
+    p.armor := 100
+    suite.eq(take("armor", 25), false, "armor is left alone at 100")
+    p.armor := 90
+    suite.eq([take("armor", 25), p.armor], [true, 100], "armor stops at 100")
+    p.ammo := 120
+    suite.eq(take("ammo", 12), false, "shells are left alone at 120")
+    p.ammo := 5
+    suite.eq([take("ammo", 12), p.ammo], [true, 17], "shells add up")
+    suite.eq([take("keycard", 1), p.has_key, p.score], [true, true, 250], "the keycard is worth 250 points")
+
+    alloc distant := world.Pickup(4.5, 1.5, "ammo", 12)
+    suite.eq(distant.try_collect(p, game, NO_AUDIO), false, "nothing is taken from across the room")
+    return none
+}
+
+# The gold light on the floor belongs to the card, so it goes with it.
+proc test_keycard_light_goes_out() {
+    alloc game := _game_on(["#########", "#P...K..#", "#########"], 0.0)
+    alloc renderer := doom.Renderer()
+    suite.eq(length(game.level.lights), 1, "a keycard lights its surroundings")
+    renderer.render_frame(game, 60)
+    suite.eq(renderer.light_n, 1, "the renderer sees the light")
+    game.player.x := 5.5
+    _step(game, {}, DT)
+    suite.check(game.player.has_key, "the player picks the keycard up")
+    suite.eq(length(game.level.lights), 0, "its light goes out")
+    renderer.render_frame(game, 60)
+    suite.eq(renderer.light_n, 0, "in the renderer too")
+    return none
+}
+
+# --- 7. Level flow -----------------------------------------------------------
+
+proc _stand_at_exit(game) {
+    alloc lvl := game.level
+    for gy in 0..lvl.height {
+        for gx in 0..lvl.width {
+            if lvl.tile_at(gx, gy) != world.TILE_EXIT {
+                continue
+            }
+            for [dx, dy, angle] in [[1, 0, world.PI], [-1, 0, 0.0], [0, 1, -world.PI / 2.0], [0, -1, world.PI / 2.0]] {
+                if lvl.tile_at(gx + dx, gy + dy) == world.TILE_EMPTY {
+                    game.player.x := float(gx + dx) + 0.5
+                    game.player.y := float(gy + dy) + 0.5
+                    game.player.set_angle(angle)
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+proc test_level_flow() {
+    alloc game := world.create_game()
+    game.player.hp := 10
+    game.player.ammo := 3
+    game.player.has_key := true
+    game.player.score := 40
+    for num in 1..world.TOTAL_LEVELS {
+        suite.check(_stand_at_exit(game), f"level {num} has an exit to stand at")
+        _step(game, {}, DT)
+        _step(game, {use: true}, DT)
+        suite.eq([game.level_num, game.level.id, game.mode], [num + 1, num + 1, "playing"], f"the exit of level {num} leads to level {num + 1}")
+        suite.approx(game.player.x, game.level.spawn_x, 0.2, f"level {num + 1} starts at its spawn point")
+    }
+    suite.check(game.player.hp >= 75 and game.player.ammo >= 24, "a new level tops up health and shells")
+    suite.eq([game.player.has_key, game.player.score], [false, 1040], "the keycard stays behind, the score does not")
+
+    _stand_at_exit(game)
+    _step(game, {}, DT)
+    _step(game, {use: true}, DT)
+    suite.eq(game.mode, "victory", "the last exit wins the game")
+    alloc frozen := game.player.x
+    _step(game, {fwd: 1.0}, 0.5)
+    suite.eq(game.player.x, frozen, "nothing moves after the end")
+    _step(game, {restart: true}, DT)
+    suite.eq([game.mode, game.level_num, game.player.score, game.player.hp], ["playing", 1, 0, 100], "restart begins a new game")
+
+    game.player.take_damage(10000, NO_AUDIO)
+    _step(game, {}, DT)
+    suite.eq(game.mode, "dead", "no health left ends the game")
+    _step(game, {restart: true}, DT)
+    suite.eq([game.mode, game.player.hp], ["playing", 100], "and restart brings the player back")
+    return none
+}
+
+# --- 8. Art ------------------------------------------------------------------
+
+proc _pixels_ok(px, count, lowest) {
+    if length(px) != count {
+        return false
+    }
+    for c in px {
+        if c < lowest or c > 0xFFFFFF {
+            return false
+        }
+    }
+    return true
+}
+
+proc test_art() {
+    alloc textures := tex.build_textures()
+    suite.eq(length(textures), 9, "nine textures")
+    for i, px in textures {
+        suite.check(_pixels_ok(px, 64 * 64, 0), f"texture {i} is 64x64 opaque RGB")
+    }
+    alloc sprites := tex.build_sprites()
+    suite.eq(length(sprites), 23, "twenty-three sprites")
+    for name, px in sprites {
+        suite.check(_pixels_ok(px, 32 * 32, -1), f"sprite {name} is 32x32 RGB or transparent")
+    }
+    alloc weapons := tex.build_weapons()
+    for name, w in weapons {
+        suite.check(_pixels_ok(w[2], w[0] * w[1], -1), f"weapon frame {name} fills its {w[0]}x{w[1]}")
+    }
+
+    # Text is clipped on all four sides at both sizes.
+    alloc fb := list_repeat(0, 40 * 20)
+    for scale in [1, 2, 3] {
+        for [x, y] in [[-9, -5], [33, 15], [-100, 0], [0, 100], [38, -3]] {
+            tex.draw_text(fb, 40, 20, x, y, "AZ 09\nz?", 0xFFFFFF, scale)
+        }
+    }
+    suite.eq(length(fb), 800, "text outside the picture is clipped")
+    alloc blank := list_repeat(0, 40 * 20)
+    tex.draw_text(blank, 40, 20, 0, 0, "I", 0xFFFFFF, 1)
+    alloc lit := 0
+    for c in blank {
+        if c != 0 {
+            lit += 1
+        }
+    }
+    suite.eq(lit, 11, "the letter I is eleven pixels")
+    suite.eq(doom.sanitize_hud_text("A — B – C"), "A - B - C", "dashes become ASCII for the bitmap font")
+    return none
+}
+
+# --- 9. Renderer -------------------------------------------------------------
+
+# Number of pixels a frame left untouched or gave an impossible colour.
+proc _bad_pixels(renderer, game) {
+    for i in 0..length(renderer.fb) {
+        renderer.fb[i] := -1
+    }
+    renderer.render_frame(game, 60)
+    alloc bad := 0
+    for c in renderer.fb {
+        if c < 0 or c > 0xFFFFFF {
+            bad += 1
+        }
+    }
+    return bad
+}
+
+proc test_renderer() {
+    alloc renderer := doom.Renderer()
+    for num in 1..=world.TOTAL_LEVELS {
+        alloc game := world.create_game()
+        world.start_level(game, num)
+        for turn in 0..4 {
+            game.player.set_angle(float(turn) * 1.7)
+            suite.eq(_bad_pixels(renderer, game), 0, f"level {num}, view {turn}: every pixel is painted")
+        }
+        alloc crc := _fnv(renderer.fb)
+        renderer.render_frame(game, 60)
+        suite.eq(_fnv(renderer.fb), crc, f"level {num}: the same scene gives the same frame")
+    }
+
+    alloc game := world.create_game()
+    game.message_t := 0.0
+    game.player.shake_t := 0.2
+    game.player.hurt_flash := 1.0
+    game.player.pickup_flash := 1.0
+    game.player.muzzle_flash := 1.0
+    suite.eq(_bad_pixels(renderer, game), 0, "every effect at once stays inside the colour range")
+    for mode in ["dead", "victory"] {
+        game.mode := mode
+        suite.eq(_bad_pixels(renderer, game), 0, f"the {mode} screen is painted")
+    }
+
+    # What is in front of the player shows, and what a wall hides does not.
+    proc frame_with_imp(rows, with_imp) {
+        alloc g := _game_on(rows, 0.0)
+        g.show_minimap := false
+        g.message_t := 0.0
+        if with_imp {
+            _imp_at(g, 4.5, 1.5)
+        }
+        g.level.total_enemies := 0
+        renderer.render_frame(g, 60)
+        return _fnv(renderer.fb[0:doom.HUD_Y * doom.FB_W])
+    }
+    alloc clear_rows := ["#######", "#P....#", "#######"]
+    alloc wall_rows := ["#######", "#P.#..#", "#######"]
+    suite.ne(frame_with_imp(clear_rows, true), frame_with_imp(clear_rows, false), "an enemy in the open is drawn")
+    suite.eq(frame_with_imp(wall_rows, true), frame_with_imp(wall_rows, false), "an enemy behind a wall is not")
+
+    # A restarted level is a new level: its doors, not the old ones.
+    alloc again := world.create_game()
+    renderer.render_frame(again, 60)
+    again.level.doors[0].open_amt := 1.0
+    world.start_level(again, 1)
+    renderer.render_frame(again, 60)
+    alloc d := again.level.doors[0]
+    d.open_amt := 0.5
+    suite.eq(renderer.door_grid[d.gy * again.level.width + d.gx].open_amt, 0.5, "restarting a level resets the renderer's doors")
+    return none
+}
+
+proc test_screenshot_file() {
+    alloc dir := env_get("TEMP") ?? env_get("TMPDIR") ?? "."
+    alloc out := f"{dir}/omgdoom_test_{getpid()}.ppm"
+    alloc fb := list_repeat(0, doom.FB_W * doom.FB_H)
+    fb[0] := 0x102030
+    fb[doom.FB_W * doom.FB_H - 1] := 0xFFEEDD
+    try {
+        doom.write_ppm_2x(fb, out)
+        alloc h := file_open(out, "rb")
+        alloc raw := file_read(h)
+        file_close(h)
+        suite.eq(bytes_to_string(raw[0:15]), "P6\n640 400\n255\n", "the screenshot is a 640x400 PPM")
+        suite.eq(length(raw), 15 + 640 * 400 * 3, "of the right length")
+        suite.eq(raw[15:21], [16, 32, 48, 16, 32, 48], "each pixel is doubled across")
+        suite.eq(raw[15 + 1920:21 + 1920], [16, 32, 48, 16, 32, 48], "and down")
+        suite.eq(raw[length(raw) - 3:], [255, 238, 221], "the last pixel is the last pixel")
+    } finally {
+        if file_exists(out) {
+            file_remove(out)
+        }
+    }
+    return none
+}
+
+# --- 10. Sound ---------------------------------------------------------------
+
+proc _peak(samples) {
+    alloc peak := 0
+    for s in samples {
+        if abs(s) > peak {
+            peak := abs(s)
+        }
+    }
+    return peak
+}
+
+proc test_audio() {
+    alloc eng := snd.AudioEngine()
+    alloc music := eng.render_chunk(4410)[:]
+    suite.eq(length(music), 8820, "a chunk is stereo")
+    suite.check(_peak(music) > 1000 and _peak(music) <= 32768, "the music is audible and in range")
+    suite.eq(_fnv(snd.AudioEngine().render_chunk(4410)), _fnv(music), "the same music every time")
+    suite.eq(eng.render_chunk(0), [], "no frames, no samples")
+
+    # Small chunks and one large chunk are the same stream.
+    alloc whole := snd.AudioEngine()
+    alloc pieces := snd.AudioEngine()
+    whole.trigger("shotgun")
+    pieces.trigger("shotgun")
+    alloc joined := []
+    for _ in 0..6 {
+        append(joined, _fnv(pieces.render_chunk(735)))
+    }
+    alloc big := whole.render_chunk(4410)
+    alloc split := []
+    for i in 0..6 {
+        append(split, _fnv(big[i * 1470:(i + 1) * 1470]))
+    }
+    suite.eq(joined, split, "chunk size does not change the sound")
+
+    for name in ["shotgun", "pistol", "katana", "hit", "die", "door", "pickup", "hurt", "portal", "fireball"] {
+        alloc fx := snd.AudioEngine()
+        fx.set_music(false)
+        suite.eq(_peak(fx.render_chunk(735)), 0, "silent with the music off")
+        fx.trigger(name)
+        suite.check(_peak(fx.render_chunk(4410)) > 500, f"{name} is audible")
+        fx.render_chunk(22050)
+        suite.eq([fx.active_n, _peak(fx.render_chunk(735))], [0, 0], f"{name} ends")
+    }
+
+    alloc crowd := snd.AudioEngine()
+    for i in 0..40 {
+        crowd.trigger(i % 2 == 0 ? "shotgun" : "portal")
+    }
+    crowd.trigger("no such sound")
+    suite.eq(crowd.active_n, snd.MAX_VOICES, "no more than MAX_VOICES at once")
+    suite.check(_peak(crowd.render_chunk(4410)) <= 32768, "a full mix does not overflow 16 bits")
+    return none
+}
+
+# --- 11. Random play ---------------------------------------------------------
+
+# Seeded random input on every level. Whatever the player does, nobody ends up
+# inside a wall and no counter leaves its range.
+proc test_random_play() {
+    alloc renderer := doom.Renderer()
+    for num in 1..=world.TOTAL_LEVELS {
+        alloc rng := math.make_rng(1000 + num)
+        alloc game := world.create_game()
+        world.start_level(game, num)
+        game.player.has_key := true
+        alloc problems := []
+        alloc inp := _input({})
+        for step in 0..3600 {
+            if step % 20 == 0 {
+                inp := _input({
+                    fwd: float(rng.int_range(-1, 3)),
+                    strafe: float(rng.int_range(-1, 2)),
+                    turn: float(rng.int_range(-1, 2)),
+                    fire: rng.int_range(0, 3) == 0,
+                    weapon: rng.int_range(0, 4),
+                })
+            }
+            inp.use := step % 20 == 5
+            # Keep the run going: this is about the world, not about winning.
+            if game.player.hp < 50 {
+                game.player.hp := 100
+            }
+            world.step_game(game, inp, rng.int_range(0, 10) == 0 ? 0.1 : DT, NO_AUDIO)
+            alloc p := game.player
+            alloc lvl := game.level
+            if lvl.is_solid(p.x, p.y) {
+                append(problems, f"step {step}: player in a wall at {p.x},{p.y}")
+            }
+            if p.ammo < 0 or p.ammo > 120 or p.armor < 0 or p.armor > 100 or p.hp < 0 or p.hp > 100 {
+                append(problems, f"step {step}: hp={p.hp} armor={p.armor} ammo={p.ammo}")
+            }
+            for ent in lvl.entities {
+                if ent is world.Enemy and ent.alive and not ent.can_stand(lvl, ent.x, ent.y) {
+                    append(problems, f"step {step}: {ent.kind} stuck at {ent.x},{ent.y}")
+                }
+            }
+            if step % 300 == 0 and _bad_pixels(renderer, game) > 0 {
+                append(problems, f"step {step}: unpainted pixels")
+            }
+            if length(problems) > 0 or game.mode != "playing" {
+                break
+            }
+        }
+        suite.eq(problems, [], f"a minute of random play from level {num}")
+    }
+    return none
+}
+
+# --- Execute All Tests -------------------------------------------------------
+
+test_maps_can_be_finished()
+test_doors()
+test_door_does_not_close_on_an_enemy()
+test_locked_door()
+test_movement()
+test_player_damage()
+test_weapons()
+test_shotgun_and_ammo_fallback()
+test_enemies()
+test_pickups()
+test_keycard_light_goes_out()
+test_level_flow()
+test_art()
+test_renderer()
+test_screenshot_file()
+test_audio()
+test_random_play()
+
+suite.finish()
