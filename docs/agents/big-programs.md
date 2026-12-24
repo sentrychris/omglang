@@ -170,13 +170,14 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
-eight raw-mode OMG kernel modules (`kernel/hal.omg`, `mem_sched.omg`,
-`drivers.omg`, `hw_ext.omg`, `omg_vm.omg`, `apps_ext.omg`, `gui.omg`,
+eleven raw-mode OMG kernel modules (`kernel/hal.omg`, `cpu.omg`,
+`mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `omg_vm.omg`, `apps_ext.omg`, `gui.omg`,
 `main.omg`) via `native-x64.generate_bare()`, formats a persistent
 OMGFS v1 partition pre-loaded with 10 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
-4-level 4 GiB paging, 8259A PIC + 48-vector IDT + 100 Hz PIT preemptive
+its own page tables (nothing writable is executable, guard pages below
+every stack, a faulting task is ended), 8259A PIC + 48-vector IDT + 100 Hz PIT preemptive
 multitasking, E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
 calibration, PCI bus scanner, Sound Blaster 16 ISA DMA 4-voice polyphonic
 audio (+ PC speaker fallback), PS/2 keyboard & IntelliMouse scroll-wheel

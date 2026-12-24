@@ -2,7 +2,7 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from 8 modular kernel files, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 10 starter OMG scripts and docs, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from 11 modular kernel files, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 10 starter OMG scripts and docs, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
 Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, ATA PIO disk persistence, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
@@ -36,6 +36,8 @@ You can also package any standalone custom raw-mode OMG kernel with `--kernel`:
 ```sh
 bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--isr isr_dispatch] custom
 ```
+
+`--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports.
 
 ### 2. Boot in Oracle VirtualBox (Windows)
 
@@ -74,23 +76,44 @@ qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga s
 
 ### Source Layout
 
-OMG-OS 2.0 compiles 8 bare-metal kernel modules (`hal`, `mem_sched`, `drivers`, `hw_ext`, `omg_vm`, `apps_ext`, `gui`, `main`) into a single flat 64-bit binary loaded at `0x0010_0000`:
+OMG-OS 2.0 compiles 11 bare-metal kernel modules (`hal`, `cpu`, `mem_sched`, `vmm`, `fault`, `drivers`, `hw_ext`, `omg_vm`, `apps_ext`, `gui`, `main`) into a single flat 64-bit binary loaded at `0x0010_0000`:
 
 | File | Role |
 | ---- | ---- |
 | [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), OMGFS v1 formatter (10 starter files), and Fixed VHD writer |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 48-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
-| [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (up to 16 tasks, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`) |
+| [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`), assembled into one page at boot; the kernel's GDT and TSS |
+| [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (15 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`) |
+| [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
+| [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and **OMGFS v1** persistent filesystem (read/write/delete/copy/rename) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, up to 32 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
-| [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (CPU exception dump + spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
+| [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
 
-### Physical Memory Map (64-Bit Identity Mapped, 0–4 GiB)
+### Memory Protection
+
+The bootloader maps the first 4 GiB onto itself, all of it writable and executable. `vmm_init` replaces that map early in the boot:
+
+| Virtual Address | What | Access |
+| --------------- | ---- | ------ |
+| `0x0000_0000_0000_0000` – `0x0000_0000_003F_FFFF` | The low 4 MiB, same virtual as physical, only the pages in use | Kernel code: read, execute. Kernel data, TSS, DMA buffer, boot stack: read, write. GDT, IDT, E820 map, BootInfo, BIOS area: read. Everything else, page 0 included: absent |
+| `0x0000_4000_0040_0000` – `0x0000_4000_FFFF_FFFF` | The direct map: physical 4 MiB – 4 GiB. Pages from `pmm_alloc_page`, the heap and the framebuffer are used through it (`phys_to_virt`, `virt_to_phys`) | Read, write |
+| `0x0000_4080_0000_0000`+ | Kernel stacks, one per 64 KiB: 16 KiB of stack at the top, nothing below it | Read, write |
+
+No page is both writable and executable (on CPUs with NX; the kernel prints `no-execute=1`), and ring 0 obeys read-only pages (`CR0.WP`). Double faults, NMIs and machine checks run on stacks of their own, so a kernel stack that overflows is reported instead of resetting the machine.
+
+When a task faults, the kernel ends that task, frees the disk lock if it held it, prints a `[FAULT]` report on COM1 and a line in OMG Terminal, and goes on. It stops the machine (`[PANIC]`, and a red box on the screen) when the fault is in the desktop task or happened with interrupts off, because kernel data may then be half-changed. The addresses in a report can be looked up in the file that `build_os.omg --map` writes.
+
+All tasks still run in ring 0 and share one address space: this protects against bugs, not against hostile programs.
+
+### Physical Memory Map
+
+This is the layout the bootloader leaves. Addresses below 4 MiB are also their virtual addresses.
 
 | Physical Address | Size | Purpose |
 | ---------------- | ---- | ------- |
@@ -102,10 +125,12 @@ OMG-OS 2.0 compiles 8 bare-metal kernel modules (`hal`, `mem_sched`, `drivers`, 
 | `0x0000_7E00` – `0x0000_8DFF` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `0x0001_0000` – `0x0001_3FFF` | 16 KiB | Stage 2 INT 13h disk bounce buffer (32 sectors per read) |
 | `0x0002_0000` – `0x0002_5FFF` | 24 KiB | 64-bit page tables: PML4 (`0x20000`), PDPT (`0x21000`), 4× PD (`0x22000`–`0x25FFF` → 2,048 × 2 MiB identity pages = 4 GiB) |
-| `0x0002_8000` – `0x0002_8039` | 58 B | Persistent 64-bit GDT (`0x28000`) & 10-byte GDTR (`0x28030`) |
+| `0x0002_8000` – `0x0002_8089` | 138 B | 64-bit GDT (`0x28000`) & GDTR (`0x28080`); the bootloader's own GDTR is at `0x28030` |
 | `0x0002_9000` – `0x0002_940F` | ~1 KiB | 48-entry 64-bit IDT (`0x29000`) & IDTR (`0x29400`) |
+| `0x0002_A000` – `0x0002_AFFF` | 4 KiB | Hand-assembled privileged instructions (`cpu.omg`) |
+| `0x0002_B000` – `0x0002_BFFF` | 4 KiB | TSS |
 | `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
-| `0x0009_F000` (grows down) | — | Initial kernel stack (`RSP`) |
+| `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, grows down; the page below it is absent) |
 | `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000` – `0x0040_3FFF` | 16 KiB | PMM 4 KiB page allocation bitmap (131,072 pages = 512 MiB tracked) |
 | `0x0041_0000`+ | dynamic | PMM-allocated physical pages: coalescing kernel heap (4–16 MiB), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
@@ -326,7 +351,7 @@ Boot it for real in QEMU with no window (~15 seconds; needs `qemu-system-x86_64`
 tests/run.sh os-boot
 ```
 
-It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that the desktop is on the screen, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no IDE disk or sound card), and checks that a deliberately broken scheduler is reported as a failure.
+It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no IDE disk or sound card), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
 
 ### Boot Self-Test
 
@@ -350,7 +375,8 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | Option | Effect |
 | ------ | ------ |
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
-| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes two files) |
+| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes two files), and starts six tasks that break the rules to see that each is stopped |
+| `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.
 

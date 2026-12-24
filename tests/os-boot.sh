@@ -7,11 +7,16 @@
 #      self-test passes (including writing to the disk), commands typed on
 #      the emulated PS/2 keyboard reach the shell, a file written there is
 #      still there after `reboot`, and `shutdown` powers the machine off.
+#      The self-test also starts tasks that read address 0, write to the
+#      kernel's code, run data, overflow their stack and so on: each must be
+#      stopped, and nothing else.
 #   2. The desktop is on the screen: a screen dump is not blank.
 #   3. A matrix of other machines boots to a passing self-test: little
 #      memory, more memory than the kernel uses, a CPU with every feature,
 #      and one with no IDE disk and no sound card.
-#   4. The test can fail: a kernel that is broken on purpose is reported.
+#   4. A fault in the kernel itself stops the machine and says why, on COM1
+#      and on the screen.
+#   5. The test can fail: a kernel that is broken on purpose is reported.
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -65,7 +70,7 @@ osb_wait() {
     for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
         seen=$(grep -c -- "$pattern" "$OSB_LOG")
         [ "$seen" -ge "$want" ] && return 0
-        grep -q '^\[EXCEPTION\]\|FATAL' "$OSB_LOG" && return 1
+        grep -q '^\[PANIC\]\|FATAL' "$OSB_LOG" && return 1
         kill -0 "$OSB_PID" 2>/dev/null || return 1
         sleep 0.1
     done
@@ -186,10 +191,13 @@ fi
 # boots is what shows one.
 assert_eq "it started twice, and never by accident" "2" \
     "$(grep -c '^\[OMG-OS\] Booting' "$OSB_LOG")"
-assert_eq "no CPU exception was reported" "" "$(grep '^\[EXCEPTION\]' "$OSB_LOG")"
+assert_eq "only the self-test's own tasks were stopped, six in each boot" "12 0" \
+    "$(grep -c '^\[FAULT\] .* in task selftest-bad ' "$OSB_LOG") $(grep '^\[FAULT\] .* in task ' "$OSB_LOG" | grep -vc 'in task selftest-bad ')"
+assert_eq "the kernel did not panic" "" "$(grep '^\[PANIC\]' "$OSB_LOG")"
 
 # The screen dump is a binary PPM. A blank or garbled screen has few colours;
-# the wallpaper alone is a gradient with hundreds.
+# the wallpaper alone is a gradient with hundreds. A panic draws a big box in
+# one dark red (PANIC_RED in fault.omg).
 cat > "$OSB_W/screen.omg" <<'EOS'
 ;;;omg
 proc main() {
@@ -202,10 +210,19 @@ proc main() {
         return none
     }
     alloc seen := {}
+    alloc red := 0
     alloc i := 16
     loop i + 2 < length(b) {
-        seen[(b[i] << 16) | (b[i + 1] << 8) | b[i + 2]] := true
+        alloc rgb := (b[i] << 16) | (b[i + 1] << 8) | b[i + 2]
+        seen[rgb] := true
+        if rgb == 0x5A1020 {
+            red += 1
+        }
         i += 3 * 7
+    }
+    if red > 5000 {
+        emit "panic box"
+        return none
     }
     if length(dict_keys(seen)) >= 100 {
         emit "drawn"
@@ -216,8 +233,10 @@ proc main() {
 }
 main()
 EOS
-assert_eq "the desktop is drawn at 1024x768" "drawn" \
-    "$("$OMG_NATIVE" "$OSB_W/screen.omg" "$OSB_W/main.ppm" 2>&1 | tr -d '\r')"
+osb_screen() {
+    "$OMG_NATIVE" "$OSB_W/screen.omg" "$1" 2>&1 | tr -d '\r'
+}
+assert_eq "the desktop is drawn at 1024x768" "drawn" "$(osb_screen "$OSB_W/main.ppm")"
 
 # === Other machines =========================================================
 section "OMG-OS: boot on other machines"
@@ -254,17 +273,37 @@ for osb_m in mem32 mem5g cpumax q35; do
     osb_check "$osb_m"
 done
 
+# === A fault the kernel cannot survive ======================================
+section "OMG-OS: a kernel panic"
+
+osb_start panic "$osb_img" -snapshot -fw_cfg "name=opt/omgos/cmdline,string=fault=panic"
+for ((osb_i = 0; osb_i < OSB_TIMEOUT * 10; osb_i++)); do
+    grep -q 'the machine has stopped' "$OSB_LOG" && break
+    sleep 0.1
+done
+osb_monitor "screendump $OSB_W/panic.ppm"
+sleep 0.5
+osb_stop
+assert_contains "COM1 says what happened and where" \
+    "[PANIC] page fault: write to 0x0 (not mapped) in task kernel/wm (pid 0) at rip 0x" "$(cat "$OSB_LOG")"
+assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")"
+
 # === The test itself ========================================================
 section "OMG-OS: a broken kernel is caught"
 
-# The scheduler never switches tasks away on a timer tick.
+# The scheduler never switches tasks away on a timer tick, and ring 0 ignores
+# read-only pages.
 sed 's/sched_quantum < 2/sched_quantum < 1000000/' \
     tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
+sed 's/cpu_read_cr0() | CR0_WP/cpu_read_cr0()/' \
+    tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
 osb_build=$("$OSB_W/build_os" "$OSB_W/broken" 2>&1)
-osb_start broken "$OSB_W/broken.img" -snapshot
+osb_start broken "$OSB_W/broken.img" -snapshot \
+    -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
 osb_wait '^\[SELFTEST\] RESULT'
 osb_stop
 assert_contains "without preemption the self-test says so" "FAIL preempt" "$(cat "$OSB_LOG")"
+assert_contains "without write protection too" "FAIL fault-write-code" "$(cat "$OSB_LOG")"
 assert_contains "and the verdict is FAIL" "RESULT FAIL" "$(osb_result "$OSB_LOG")"
 
 trap - PIPE
