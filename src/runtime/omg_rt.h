@@ -2032,18 +2032,32 @@ static Value omg_builtin_bytes_copy(Value src, Value from, Value dst, Value to, 
 }
 
 /* === Dicts ===============================================================
- * Phase 5: parallel keys[]/vals[] arrays, linear lookup. Plenty fast for
- * the OMG corpus (dicts tend to be small) and trivially correct. The
- * `frozen` flag is set by `freeze()` and forbids further mutation. */
+ * Entries in insertion order, and a hash index over them once there are
+ * more than OMG_DICT_SCAN_MAX: the same design as the x86-64 runtime's
+ * (src/runtime/x64/core.omg). An index slot holds an entry number + 1,
+ * or 0 when it is empty. Deleting a key from an indexed dict leaves a
+ * hole, an entry whose key is NULL, so that no other entry moves; a walk
+ * over a dict goes up to `used` and skips the holes, while `len` counts
+ * what is really there. The `frozen` flag is set by `freeze()` and
+ * forbids further mutation. */
+
+#define OMG_DICT_SCAN_MAX 8
+
+typedef struct {
+    char *key;          /* owned, NUL-terminated; NULL marks a hole */
+    size_t klen;
+    uint32_t hash;      /* FNV-1a of the key */
+    Value val;
+} OmgDictEntry;
 
 typedef struct OmgDict {
     int rc;
-    int len;
+    int len;            /* keys in the dict */
+    int used;           /* entries in use, holes included */
     int cap;
-    char **keys;
-    size_t *key_lens;
-    uint32_t *hashes;   /* FNV-1a of each key — memcmp gated by hash + len match */
-    Value *vals;
+    OmgDictEntry *entries;
+    uint32_t *index;    /* NULL while the dict is small enough to scan */
+    uint32_t mask;
     int frozen;
 } OmgDict;
 
@@ -2062,11 +2076,11 @@ static OmgDict *omg_dict_alloc(void) {
     if (!d) { fprintf(stderr, "out of memory\n"); exit(1); }
     d->rc = 1;
     d->len = 0;
+    d->used = 0;
     d->cap = 0;
-    d->keys = NULL;
-    d->key_lens = NULL;
-    d->hashes = NULL;
-    d->vals = NULL;
+    d->entries = NULL;
+    d->index = NULL;
+    d->mask = 0;
     d->frozen = 0;
     return d;
 }
@@ -2104,14 +2118,13 @@ OMG_NOINLINE static void omg_dec_slow(Value v) {
         case OMG_DICT: {
             OmgDict *d = v.v.d;
             if (--d->rc == 0) {
-                for (int i = 0; i < d->len; i++) {
-                    free(d->keys[i]);
-                    omg_dec(d->vals[i]);
+                for (int i = 0; i < d->used; i++) {
+                    if (!d->entries[i].key) continue;
+                    free(d->entries[i].key);
+                    omg_dec(d->entries[i].val);
                 }
-                free(d->keys);
-                free(d->key_lens);
-                free(d->hashes);
-                free(d->vals);
+                free(d->entries);
+                free(d->index);
                 free(d);
             }
             break;
@@ -2137,13 +2150,22 @@ OMG_NOINLINE static void omg_dec_slow(Value v) {
     }
 }
 
-/* Hash-and-length-gated find (NUL-safe). */
+static inline int omg_dict_entry_is(const OmgDictEntry *e, const char *key, size_t klen, uint32_t h) {
+    return e->hash == h && e->klen == klen && e->key &&
+           (klen == 0 || memcmp(e->key, key, klen) == 0);
+}
+
+/* The number of the entry for a key whose hash is known, or -1. */
 static int omg_dict_find_nh(OmgDict *d, const char *key, size_t klen, uint32_t h) {
-    for (int i = 0; i < d->len; i++) {
-        if (d->hashes[i] == h && d->key_lens[i] == klen &&
-            (klen == 0 || memcmp(d->keys[i], key, klen) == 0)) {
-            return i;
+    if (!d->index) {
+        for (int i = 0; i < d->used; i++) {
+            if (omg_dict_entry_is(&d->entries[i], key, klen, h)) return i;
         }
+        return -1;
+    }
+    for (uint32_t i = h & d->mask; d->index[i]; i = (i + 1) & d->mask) {
+        int at = (int)(d->index[i] - 1);
+        if (omg_dict_entry_is(&d->entries[at], key, klen, h)) return at;
     }
     return -1;
 }
@@ -2152,19 +2174,39 @@ static int omg_dict_find_n(OmgDict *d, const char *key, size_t klen) {
     return omg_dict_find_nh(d, key, klen, omg_str_hash_n(key, klen));
 }
 
-static void omg_dict_grow(OmgDict *d) {
-    if (d->len < d->cap) return;
-    int newcap = d->cap < 4 ? 4 : d->cap * 2;
-    char **nk = (char **)realloc(d->keys, newcap * sizeof(char *));
-    size_t *nl = (size_t *)realloc(d->key_lens, newcap * sizeof(size_t));
-    uint32_t *nh = (uint32_t *)realloc(d->hashes, newcap * sizeof(uint32_t));
-    Value *nv = (Value *)realloc(d->vals, newcap * sizeof(Value));
-    if (!nk || !nl || !nh || !nv) { fprintf(stderr, "out of memory\n"); exit(1); }
-    d->keys = nk;
-    d->key_lens = nl;
-    d->hashes = nh;
-    d->vals = nv;
-    d->cap = newcap;
+static void omg_dict_index_add(OmgDict *d, int at) {
+    uint32_t i = d->entries[at].hash & d->mask;
+    while (d->index[i]) i = (i + 1) & d->mask;
+    d->index[i] = (uint32_t)at + 1;
+}
+
+/* Close the holes and resize to the smallest capacity (4, 8, 16, ...)
+ * that leaves the dict no more than half full, with an index at least
+ * twice as large. What this costs has then always been paid for by as
+ * many insertions or deletions since the last time. */
+static void omg_dict_refit(OmgDict *d) {
+    int n = 0;
+    for (int i = 0; i < d->used; i++) {
+        if (!d->entries[i].key) continue;
+        if (n != i) d->entries[n] = d->entries[i];
+        n++;
+    }
+    d->used = n;
+    int cap = 4;
+    while (cap < n * 2) cap *= 2;
+    OmgDictEntry *entries = (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
+    if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
+    d->entries = entries;
+    d->cap = cap;
+    free(d->index);
+    d->index = NULL;
+    if (cap <= OMG_DICT_SCAN_MAX) return;
+    uint32_t size = 32;
+    while (size < (uint32_t)cap * 2) size *= 2;
+    d->index = (uint32_t *)calloc(size, sizeof(uint32_t));
+    if (!d->index) { fprintf(stderr, "out of memory\n"); exit(1); }
+    d->mask = size - 1;
+    for (int i = 0; i < n; i++) omg_dict_index_add(d, i);
 }
 
 static void omg_dict_set_n(OmgDict *d, const char *key, size_t klen, Value v) {
@@ -2175,22 +2217,25 @@ static void omg_dict_set_n(OmgDict *d, const char *key, size_t klen, Value v) {
             omg_panic("FrozenWriteError", "Imported modules are read-only");
         }
         /* Transferred ownership: dec the old value, install the new one. */
-        omg_assign(&d->vals[idx], v);
+        omg_assign(&d->entries[idx].val, v);
         return;
     }
     if (d->frozen) {
         omg_panic("FrozenWriteError", "Imported modules are read-only");
     }
-    omg_dict_grow(d);
+    if (d->used == d->cap) omg_dict_refit(d);
     /* keys are owned: copy so caller's storage can be temporary. */
     char *kc = (char *)malloc(klen + 1);
     if (!kc) { fprintf(stderr, "out of memory\n"); exit(1); }
     if (klen > 0) memcpy(kc, key, klen);
     kc[klen] = '\0';
-    d->keys[d->len] = kc;
-    d->key_lens[d->len] = klen;
-    d->hashes[d->len] = h;
-    d->vals[d->len] = v;  /* transferred — no inc */
+    OmgDictEntry *e = &d->entries[d->used];
+    e->key = kc;
+    e->klen = klen;
+    e->hash = h;
+    e->val = v;  /* transferred — no inc */
+    if (d->index) omg_dict_index_add(d, d->used);
+    d->used++;
     d->len++;
 }
 
@@ -2211,7 +2256,7 @@ static Value omg_dict_get_n(OmgDict *d, const char *key, size_t klen) {
         omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
     }
     /* Caller takes ownership; dict's slot keeps its own. */
-    Value v = d->vals[idx];
+    Value v = d->entries[idx].val;
     omg_inc(v);
     return v;
 }
@@ -2232,7 +2277,7 @@ static Value omg_unwrap_callable(Value callee) {
             omg_dec(callee);
             omg_panic("TypeError", "cannot call non-function value");
         }
-        Value next = callee.v.d->vals[idx];
+        Value next = callee.v.d->entries[idx].val;
         omg_inc(next);
         omg_dec(callee);
         callee = next;
@@ -2251,11 +2296,13 @@ static Value omg_dict_freeze(Value v) {
     }
     OmgDict *src = v.v.d;
     OmgDict *dst = omg_dict_alloc();
-    for (int i = 0; i < src->len; i++) {
+    for (int i = 0; i < src->used; i++) {
+        OmgDictEntry *e = &src->entries[i];
+        if (!e->key) continue;
         /* dict_set takes ownership of the value, so inc src's so it
          * stays alive after freeze() returns. */
-        omg_inc(src->vals[i]);
-        omg_dict_set_n(dst, src->keys[i], src->key_lens[i], src->vals[i]);
+        omg_inc(e->val);
+        omg_dict_set_n(dst, e->key, e->klen, e->val);
     }
     dst->frozen = 1;
     Value out;
@@ -2268,10 +2315,12 @@ static int omg_dict_eq(OmgDict *a, OmgDict *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
     if (a->len != b->len) return 0;
-    for (int i = 0; i < a->len; i++) {
-        int j = omg_dict_find_nh(b, a->keys[i], a->key_lens[i], a->hashes[i]);
+    for (int i = 0; i < a->used; i++) {
+        OmgDictEntry *e = &a->entries[i];
+        if (!e->key) continue;
+        int j = omg_dict_find_nh(b, e->key, e->klen, e->hash);
         if (j < 0) return 0;
-        if (!omg_values_equal(a->vals[i], b->vals[j])) return 0;
+        if (!omg_values_equal(e->val, b->entries[j].val)) return 0;
     }
     return 1;
 }
@@ -2298,8 +2347,9 @@ static Value omg_dict_keys(Value v) {
     Value out;
     out.tag = OMG_LIST;
     out.v.l = omg_list_alloc(d->len);
-    for (int i = 0; i < d->len; i++) {
-        omg_list_push(out.v.l, omg_str_n(d->keys[i], d->key_lens[i]));
+    for (int i = 0; i < d->used; i++) {
+        OmgDictEntry *e = &d->entries[i];
+        if (e->key) omg_list_push(out.v.l, omg_str_n(e->key, e->klen));
     }
     return out;
 }
@@ -2420,16 +2470,20 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
     if (idx < 0) {
         return omg_bool(0);
     }
-    free(dict->keys[idx]);
-    Value old_val = dict->vals[idx];
-    int tail = dict->len - 1 - idx;
-    if (tail > 0) {
-        memmove(&dict->keys[idx], &dict->keys[idx + 1], (size_t)tail * sizeof(char *));
-        memmove(&dict->key_lens[idx], &dict->key_lens[idx + 1], (size_t)tail * sizeof(size_t));
-        memmove(&dict->hashes[idx], &dict->hashes[idx + 1], (size_t)tail * sizeof(uint32_t));
-        memmove(&dict->vals[idx], &dict->vals[idx + 1], (size_t)tail * sizeof(Value));
-    }
+    OmgDictEntry *e = &dict->entries[idx];
+    Value old_val = e->val;
+    free(e->key);
     dict->len--;
+    if (!dict->index) {
+        /* Few entries and no index: close the gap. */
+        dict->used--;
+        memmove(e, e + 1, (size_t)(dict->used - idx) * sizeof(OmgDictEntry));
+    } else {
+        /* Leave a hole; when most of the entries are holes, close them. */
+        e->key = NULL;
+        e->val = omg_none();
+        if (dict->used > dict->len * 2) omg_dict_refit(dict);
+    }
     omg_dec(old_val);
     return omg_bool(1);
 }
@@ -2616,11 +2670,14 @@ static void omg_out_value(OmgOut *out, Value v) {
         case OMG_DICT: {
             if (!omg_print_enter(v.v.d)) { omg_out_puts(out, "{...}"); break; }
             omg_out_write(out, "{", 1);
-            for (int i = 0; i < v.v.d->len; i++) {
-                if (i) omg_out_write(out, ", ", 2);
-                omg_out_write(out, v.v.d->keys[i], v.v.d->key_lens[i]);
+            for (int i = 0, first = 1; i < v.v.d->used; i++) {
+                OmgDictEntry *e = &v.v.d->entries[i];
+                if (!e->key) continue;
+                if (!first) omg_out_write(out, ", ", 2);
+                first = 0;
+                omg_out_write(out, e->key, e->klen);
                 omg_out_write(out, ": ", 2);
-                omg_out_value(out, v.v.d->vals[i]);
+                omg_out_value(out, e->val);
             }
             omg_out_write(out, "}", 1);
             omg_print_depth--;

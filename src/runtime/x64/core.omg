@@ -48,17 +48,22 @@ alloc L_SIZE := 32
 # Byte list: the same four words as a list, but the items are one byte
 #          each: whole numbers from 0 to 255, with no tag
 # Dict:    [0] count [8] length [16] capacity [24] entries [32] index
-#          [40] index mask [48] frozen
+#          [40] index mask [48] frozen [56] entries used
 #          entry (32 bytes): key string, hash, value payload, value tag
 #          index: 32-bit slots holding entry number + 1, 0 when empty;
 #          absent (0) while the dict is small enough to scan
+#          A key deleted from an indexed dict leaves a hole: an entry
+#          whose key is 0 (and whose hash, 0, is no string's). So a
+#          walk over a dict goes through "entries used" and skips the
+#          holes; the length counts only what is there.
 alloc D_LEN := 8
 alloc D_CAP := 16
 alloc D_ENTRIES := 24
 alloc D_INDEX := 32
 alloc D_MASK := 40
 alloc D_FROZEN := 48
-alloc D_SIZE := 56
+alloc D_USED := 56
+alloc D_SIZE := 64
 alloc D_SCAN_MAX := 8
 # Closure: [0] count [8] code [16] name [24] parameters [32] captures
 #          [40] one cell pointer per captured variable
@@ -217,11 +222,13 @@ proc rt_destroy(tag, v) {
     }
     if tag == T_DICT {
         alloc entries := __peek64(v + D_ENTRIES)
-        alloc n := __peek64(v + D_LEN)
+        alloc n := __peek64(v + D_USED)
         alloc i := 0
         loop i < n {
             alloc e := entries + i * 32
-            rt_drop(T_STR, __peek64(e))
+            if __peek64(e) != 0 {
+                rt_drop(T_STR, __peek64(e))
+            }
             alloc t := __peek64(e + 24)
             if t >= T_STR {
                 rt_drop(t, __peek64(e + 16))
@@ -615,16 +622,20 @@ proc rt_buf_value(b, tag, v) {
             return rt_buf_str(b, "{...}")
         }
         rt_buf_byte(b, 123)
-        alloc n := __peek64(v + D_LEN)
+        alloc n := __peek64(v + D_USED)
+        alloc first := 1
         alloc i := 0
         loop i < n {
-            if i > 0 {
-                rt_buf_str(b, ", ")
-            }
             alloc e := __peek64(v + D_ENTRIES) + i * 32
-            rt_buf_str(b, __peek64(e))
-            rt_buf_str(b, ": ")
-            rt_buf_value(b, __peek64(e + 24), __peek64(e + 16))
+            if __peek64(e) != 0 {
+                if first == 0 {
+                    rt_buf_str(b, ", ")
+                }
+                first := 0
+                rt_buf_str(b, __peek64(e))
+                rt_buf_str(b, ": ")
+                rt_buf_value(b, __peek64(e + 24), __peek64(e + 16))
+            }
             i := i + 1
         }
         rt_buf_byte(b, 125)
@@ -1356,6 +1367,7 @@ proc rt_dict_new() {
     __poke64(d + D_INDEX, 0)
     __poke64(d + D_MASK, 0)
     __poke64(d + D_FROZEN, 0)
+    __poke64(d + D_USED, 0)
     return d
 }
 
@@ -1400,11 +1412,45 @@ proc rt_dict_find(d, key, h) {
     return 0
 }
 
-# Build the hash index for a dict of `cap` entries (at least twice as
-# many slots as entries).
-proc rt_dict_reindex(d, cap) {
+# Move a dict into room for `cap` entries (no fewer than it holds),
+# leaving its holes behind, and build the hash index over the result: at
+# least twice as many slots as entries, or none at all when there are
+# few enough to scan.
+proc rt_dict_resize(d, cap) {
+    alloc old := __peek64(d + D_ENTRIES)
+    alloc ocap := __peek64(d + D_CAP)
+    alloc used := __peek64(d + D_USED)
+    alloc n := __peek64(d + D_LEN)
+    alloc entries := rt_alloc(cap * 32)
+    if used == n {
+        __memcpy(entries, old, n * 32)
+    } else {
+        alloc from := old
+        alloc end := old + used * 32
+        alloc to := entries
+        loop from < end {
+            if __peek64(from) != 0 {
+                __poke64(to, __peek64(from))
+                __poke64(to + 8, __peek64(from + 8))
+                __poke64(to + 16, __peek64(from + 16))
+                __poke64(to + 24, __peek64(from + 24))
+                to := to + 32
+            }
+            from := from + 32
+        }
+    }
+    if ocap > 0 {
+        rt_free(old, ocap * 32)
+    }
     if __peek64(d + D_INDEX) != 0 {
         rt_free(__peek64(d + D_INDEX), (__peek64(d + D_MASK) + 1) * 4)
+    }
+    __poke64(d + D_ENTRIES, entries)
+    __poke64(d + D_CAP, cap)
+    __poke64(d + D_USED, n)
+    __poke64(d + D_INDEX, 0)
+    if cap <= D_SCAN_MAX {
+        return 0
     }
     alloc size := 32
     loop size < cap * 2 {
@@ -1413,20 +1459,29 @@ proc rt_dict_reindex(d, cap) {
     alloc index := rt_alloc(size * 4)
     __memset(index, 0, size * 4)
     alloc mask := size - 1
-    alloc entries := __peek64(d + D_ENTRIES)
-    alloc n := __peek64(d + D_LEN)
     alloc k := 0
     loop k < n {
         alloc i := __peek64(entries + k * 32 + 8) & mask
         loop __peek32(index + i * 4) != 0 {
             i := (i + 1) & mask
         }
-        __poke32(index + i * 4, k + 1)
         k := k + 1
+        __poke32(index + i * 4, k)
     }
     __poke64(d + D_INDEX, index)
     __poke64(d + D_MASK, mask)
     return 0
+}
+
+# Resize to the smallest capacity (4, 8, 16, ...) that leaves a dict no
+# more than half full. What a resize costs has then always been paid for
+# by as many insertions or deletions since the last one.
+proc rt_dict_refit(d) {
+    alloc cap := 4
+    loop cap < __peek64(d + D_LEN) * 2 {
+        cap := cap * 2
+    }
+    return rt_dict_resize(d, cap)
 }
 
 # Set d[key] to a value; the dict takes over the value's count and
@@ -1442,29 +1497,18 @@ proc rt_dict_put(d, key, tag, v) {
         rt_drop(ot, ov)
         return 0
     }
-    alloc n := __peek64(d + D_LEN)
-    alloc cap := __peek64(d + D_CAP)
-    if n == cap {
-        alloc ncap := cap * 2
-        if ncap < 4 { ncap := 4 }
-        alloc ne := rt_alloc(ncap * 32)
-        if cap > 0 {
-            __memcpy(ne, __peek64(d + D_ENTRIES), n * 32)
-            rt_free(__peek64(d + D_ENTRIES), cap * 32)
-        }
-        __poke64(d + D_ENTRIES, ne)
-        __poke64(d + D_CAP, ncap)
-        if ncap > D_SCAN_MAX {
-            rt_dict_reindex(d, ncap)
-        }
+    if __peek64(d + D_USED) == __peek64(d + D_CAP) {
+        rt_dict_refit(d)
     }
+    alloc n := __peek64(d + D_USED)
     e := __peek64(d + D_ENTRIES) + n * 32
     __poke64(key, __peek64(key) + 1)
     __poke64(e, key)
     __poke64(e + 8, h)
     __poke64(e + 16, v)
     __poke64(e + 24, tag)
-    __poke64(d + D_LEN, n + 1)
+    __poke64(d + D_LEN, __peek64(d + D_LEN) + 1)
+    __poke64(d + D_USED, n + 1)
     alloc index := __peek64(d + D_INDEX)
     if index != 0 {
         alloc mask := __peek64(d + D_MASK)
@@ -1484,29 +1528,26 @@ proc rt_dict_delete(d, key, h) {
     if e == 0 {
         return 0
     }
-    alloc entries := __peek64(d + D_ENTRIES)
-    alloc n := __peek64(d + D_LEN)
     alloc ekey := __peek64(e)
     alloc eval := __peek64(e + 16)
     alloc etag := __peek64(e + 24)
-    alloc idx := (e - entries) >> 5
-    if idx < n - 1 {
-        __memcpy(e, e + 32, (n - 1 - idx) * 32)
-    }
-    alloc new_len := n - 1
-    __poke64(d + D_LEN, new_len)
-    alloc index := __peek64(d + D_INDEX)
-    if index != 0 {
-        alloc mask := __peek64(d + D_MASK)
-        __memset(index, 0, (mask + 1) * 4)
-        alloc k := 0
-        loop k < new_len {
-            alloc i := __peek64(entries + k * 32 + 8) & mask
-            loop __peek32(index + i * 4) != 0 {
-                i := (i + 1) & mask
-            }
-            __poke32(index + i * 4, k + 1)
-            k := k + 1
+    alloc used := __peek64(d + D_USED)
+    alloc n := __peek64(d + D_LEN) - 1
+    __poke64(d + D_LEN, n)
+    if __peek64(d + D_INDEX) == 0 {
+        # Few entries and no index: close the gap.
+        alloc next := e + 32
+        __memcpy(e, next, __peek64(d + D_ENTRIES) + used * 32 - next)
+        __poke64(d + D_USED, used - 1)
+    } else {
+        # Leave a hole, so that no other entry moves and the index stays
+        # right; when most of the entries are holes, close them all.
+        __poke64(e, 0)
+        __poke64(e + 8, 0)
+        __poke64(e + 16, 0)
+        __poke64(e + 24, T_NONE)
+        if used > n * 2 {
+            rt_dict_refit(d)
         }
     }
     rt_drop(T_STR, ekey)
@@ -1685,19 +1726,21 @@ proc rt_values_equal(at, a, bt, b) {
         if a == b {
             return 1
         }
-        alloc n := __peek64(a + D_LEN)
-        if n != __peek64(b + D_LEN) {
+        if __peek64(a + D_LEN) != __peek64(b + D_LEN) {
             return 0
         }
+        alloc n := __peek64(a + D_USED)
         alloc i := 0
         loop i < n {
             alloc x := __peek64(a + D_ENTRIES) + i * 32
-            alloc y := rt_dict_find(b, __peek64(x), __peek64(x + 8))
-            if y == 0 {
-                return 0
-            }
-            if rt_values_equal(__peek64(x + 24), __peek64(x + 16), __peek64(y + 24), __peek64(y + 16)) == 0 {
-                return 0
+            if __peek64(x) != 0 {
+                alloc y := rt_dict_find(b, __peek64(x), __peek64(x + 8))
+                if y == 0 {
+                    return 0
+                }
+                if rt_values_equal(__peek64(x + 24), __peek64(x + 16), __peek64(y + 24), __peek64(y + 16)) == 0 {
+                    return 0
+                }
             }
             i := i + 1
         }

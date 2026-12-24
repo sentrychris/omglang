@@ -115,12 +115,15 @@ top of `core.omg`:
   per item. Having the length and the pointer where a list has them
   lets compiled code share the bounds check between the two. Also
   supports in-place `append`, `list_pop`, and `list_truncate`.
-- **Dict**: count, length, capacity, entries (key, hash, value), and
-  an index of 32-bit slots for hashing. Small dicts are scanned and
-  have no index. Entries keep insertion order. `dict_delete`
-  (`rt_dict_delete`) removes an entry in place, shifts trailing entries
-  to preserve insertion order, rebuilds the hash index when present,
-  and drops the removed key and value.
+- **Dict**: count, length, capacity, entries (key, hash, value), an
+  index of 32-bit slots for hashing, and how many entries are in use.
+  Small dicts are scanned and have no index. Entries keep insertion
+  order. `dict_delete` (`rt_dict_delete`) closes the gap in a small
+  dict; in an indexed one it leaves a hole, an entry whose key is 0, so
+  that nothing moves and the index stays right. `rt_dict_refit` closes
+  the holes when they outnumber the keys or the entries run out, which
+  keeps every operation constant time on average. Code that walks a dict
+  goes up to `D_USED` and skips holes; `D_LEN` counts the keys.
 - **Closure**: count, code address, name, number of parameters, and
   one cell pointer per captured variable.
 
@@ -388,25 +391,30 @@ and `list_truncate` operations.
 ### Dicts
 
 ```c
+typedef struct {
+    char *key;          /* owned; NULL marks a hole */
+    size_t klen;
+    uint32_t hash;
+    Value val;
+} OmgDictEntry;
+
 typedef struct OmgDict {
     int rc;
-    int len, cap;
-    char **keys;
-    size_t *key_lens;   // explicit key byte lengths (NUL-safe)
-    uint32_t *hashes;   // FNV-1a 32-bit over key_lens; memcmp gated by hash + len match
-    Value *vals;
-    int frozen;         // set by freeze() — forbids further writes
+    int len;            /* keys in the dict */
+    int used;           /* entries in use, holes included */
+    int cap;
+    OmgDictEntry *entries;
+    uint32_t *index;    /* NULL while the dict is small enough to scan */
+    uint32_t mask;
+    int frozen;
 } OmgDict;
 ```
 
-Linear-scan lookup with an FNV-1a hash-prefix and length filter
-(`omg_dict_find_n` checks hash and `key_lens[i]` before `memcmp`, so
-keys containing embedded NUL bytes stay distinct). Keys are owned heap
-copies; values are owning slots. `dict_delete`
-(`omg_builtin_dict_delete`) removes an entry in place by shifting
-trailing entries down (preserving insertion order), freeing the key, and
-calling `omg_dec` on the removed value; frozen dicts raise
-`FrozenWriteError`.
+The same design as the x86-64 runtime's: entries in insertion order, an
+open-addressing hash index once there are more than eight, and holes for
+deleted keys that `omg_dict_refit` closes in bulk. Keys are NUL-safe
+copies; values are owning slots. `omg_builtin_dict_delete` calls
+`omg_dec` on the removed value; frozen dicts raise `FrozenWriteError`.
 
 ### Closures
 
