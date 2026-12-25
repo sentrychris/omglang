@@ -1,5 +1,6 @@
 #!/bin/bash
-# Backups: omg-backup (tools/backup), and ZIP files (tools/lib/zip.omg).
+# Backups: omg-backup (tools/backup), its window (tools/apps/backup), what the desktop does by
+# itself (tools/desktop/shell/backups.omg), and ZIP files (tools/lib/zip.omg).
 #
 # tests/backup/backup_test.omg saves folders full of random files and gives them back, while
 # the disk goes away at every single change, loses its power there, is full or damaged. Python's
@@ -13,7 +14,7 @@ require_native_toolchain
 
 cd "$REPO_ROOT"
 
-section "Backups (tools/backup)"
+section "Backups (tools/backup, tools/apps/backup)"
 
 if [ -n "$OMG_WINDOWS" ]; then
     echo "  (skipped: omg-backup is for systems with permissions and links as on Unix)"
@@ -22,16 +23,16 @@ fi
 
 BA_W="$TMPDIR_TEST/backup"
 mkdir -p "$BA_W/zip"
-for file in tools/backup/backup.omg; do
+for file in tools/backup/backup.omg tools/apps/backup/backup.omg; do
     assert_eq "omg --check finds nothing wrong with $file" "" "$("$OMG_NATIVE" --check "$file" 2>&1)"
 done
 ba_pids=""
-for name in tools/backup/backup tests/backup/backup_test tests/backup/zip_test; do
+for name in tools/backup/backup tests/backup/backup_test tests/backup/zip_test tests/backup/window_test tests/backup/shell_test; do
     build_for_test "$name.omg" "$BA_W/$(basename "$name")" > "$BA_W/$(basename "$name").build" 2>&1 &
     ba_pids="$ba_pids $!"
 done
 wait $ba_pids
-for name in backup backup_test zip_test; do
+for name in backup backup_test zip_test window_test shell_test; do
     is_executable "$BA_W/$name" && continue
     fail "$name builds" "$(tail -n 5 "$BA_W/$name.build")"
     return 0
@@ -72,6 +73,15 @@ ba_says doubtful "what is damaged stays while it may be needed, and nothing goes
 ba_says careful "files that are different now, and lists that were made to do harm"
 ba_says choosing "which files, and names that are no text"
 ba_says which "which versions are forgotten"
+
+# --- the window and the desktop ---
+mkdir -p "$BA_W/window/home" "$BA_W/shell/bin" "$BA_W/shell/home"
+echo x > "$BA_W/shell/home/x"
+cp "$BA_W/backup" "$BA_W/shell/bin/omg-backup"
+assert_eq "the window" "PASS" "$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts HOME="$BA_W/window/home" XDG_CONFIG_HOME="$BA_W/window/config" XDG_RUNTIME_DIR="$BA_W" \
+    "$BA_W/window_test" "$BA_W/window" 2>&1 | sed '$s/^PASS .*/PASS/')"
+assert_eq "a backup by itself when the disk is plugged in, and every hour" "PASS" "$(PATH="$BA_W/shell/bin:$PATH" HOME="$BA_W/shell/home" XDG_CONFIG_HOME="$BA_W/shell/config" XDG_RUNTIME_DIR="$BA_W" \
+    "$BA_W/shell_test" "$BA_W/shell" 2>&1 | sed '$s/^PASS .*/PASS/')"
 
 # --- ZIP files ---
 if [ -n "$ba_python" ]; then

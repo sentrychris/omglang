@@ -1,6 +1,6 @@
 # Backups
 
-`omg-backup` keeps older versions of your files on a USB stick or another disk. Every version is complete, and only what is new in it takes room.
+`omg-backup` keeps older versions of your files on a USB stick or another disk. Every version is complete, and only what is new in it takes room. In the desktop there is a [window](../apps/backup/README.md) for it, which can also make a backup whenever the stick is plugged in.
 
 It runs on OMG OS and Linux, and should on macOS. With sticks it was tried in QEMU only, never with a real one.
 
