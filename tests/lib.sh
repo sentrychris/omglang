@@ -417,12 +417,12 @@ side_by_side() {
 }
 
 # keep_logs <directory> <name>: with OMG_TEST_LOGS=<where>, copy the logs that
-# something that failed wrote in <directory> to <where>/<name>, before they are
+# something that failed wrote in <directory>, and pictures of screens, to <where>/<name>, before they are
 # deleted with everything else. CI hands them out.
 keep_logs() {
     local log
     [ -n "${OMG_TEST_LOGS:-}" ] || return 0
-    find "$1" \( -name '*.log' -o -name '*.out' \) -type f -size +0 -size -20480 2>/dev/null | while IFS= read -r log; do
+    find "$1" \( -name '*.log' -o -name '*.out' -o -name '*.ppm' \) -type f -size +0 -size -20480 2>/dev/null | while IFS= read -r log; do
         mkdir -p "$OMG_TEST_LOGS/$2" && cp "$log" "$OMG_TEST_LOGS/$2/"
     done
 }
