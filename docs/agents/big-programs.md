@@ -343,6 +343,28 @@ Chinese, Japanese, Korean, Vietnamese, Amharic and Tamil99 from the keyboard
 - Suites: `tests/run.sh typing ui`, and `desktop-shell`, `browser` and
   `reader` for the scripts and the page.
 
+## Other languages: `tools/lang/`
+
+The desktop speaks 18 languages ([its README](../../tools/lang/README.md),
+[ADR 26](../adr/0026-the-desktop-in-other-languages.md)).
+
+- A new text for people needs nothing where it goes straight into a label,
+  a button, a menu or a title of the toolkit. Put together, it goes through
+  `say.fill` or `say.many`, never an f-string.
+- After any change of a text run `omg tools/lang/collect.omg`, and translate
+  what is new in the 17 files `tools/lang/data/*.po`. The suite `lang` fails
+  until you do. Texts that were changed are new ones; the old ones stay in
+  the file, marked with `#~`.
+- Text that is not looked up where it stands needs a comment `# say these`;
+  `collect.omg --rest` lists what may have been forgotten.
+- Compare with an English text only before it is looked up: a program that
+  checks `label.text == "None"` is wrong in German.
+- Tests set `OMG_LANGUAGE=en` (`tests/lib.sh` does), or they depend on who
+  runs them.
+- A widget counts x in the direction of reading, and says when it does not:
+  [the toolkit](../../tools/ui/README.md#from-right-to-left).
+- Suites: `tests/run.sh lang ui`, and `desktop-shell` for the shell.
+
 ## The first program of OMG OS: `tools/init/`
 
 Process 1 and the `service` command

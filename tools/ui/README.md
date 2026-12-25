@@ -222,6 +222,31 @@ that shows nothing but an icon. For more there is:
 [`access.omg`](access.omg) makes of these what the reader is told, and
 says how a program without the toolkit can tell the same.
 
+### From right to left
+
+In a language that is written from right to left
+([`tools/lang`](../lang/README.md)) the whole window is laid out in the
+mirror: the first of a row is on the right, a menu opens to the left, the
+arrow keys go where they point. A widget need not know. For it `x` grows
+in the direction of reading, and the window turns events and rectangles
+round where the screen is, and `canvas.omg` does so with what is painted.
+Letters and pictures are not turned, but icons that point somewhere are
+exchanged for the ones that point the other way.
+
+What does not follow the direction of reading says so:
+
+| | |
+| --- | --- |
+| `plain_keys` | true for a widget that wants the arrow keys as they are on the keyboard: a text, a terminal |
+| `from_left` | true for a `Grid` that is the same everywhere, like the keys of a calculator, and for a `Scroll` with code in it |
+| `canvas.mirror(false)` | in `paint()`, for a drawing that has a left and a right of its own; it returns what to set again afterwards |
+| `win.mirrored` | whether this window is in the mirror |
+
+Words take more room in other languages. A label that has to stay in one
+piece says so with `whole: true`, or it is cut off with … where there is too
+little room. The columns of a table are at least as wide as their titles, and
+`table.fit(k)` makes a column as wide as the longest text in it.
+
 ## Testing a program
 
 No screen is needed. Give the window the events that `window_poll()`
@@ -319,9 +344,6 @@ again. [`drag.omg`](drag.omg) says the rest.
 - Chinese, Japanese, Korean, Vietnamese and Amharic are written with
   [input methods](../typing/README.md) of our own; those of other desktops
   are not used.
-- Text in Arabic and Hebrew runs from right to left (page "Languages" of
-  the gallery), but the window around it does not: menus, lists and rows
-  of buttons begin at the left.
 - On Windows, and with `OMG_WINDOW=runtime`, the user cannot be asked
   "Save first?" when they close the window, and things are dragged only
   inside one window.

@@ -27,6 +27,7 @@ replaced it.
 | [21](0021-input-methods-in-the-program.md) | Input methods run in the program that is typed into | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
 | [23](0023-a-window-is-a-program.md) | Each window of the browser is a program, and saves its own files | accepted; built |
+| [26](0026-the-desktop-in-other-languages.md) | Texts stand in the programs in English and are looked up when they are shown | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

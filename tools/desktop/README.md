@@ -341,6 +341,7 @@ pad       = false                # the number pad moves the pointer
 steady    = 0                    # ms after which the same key counts again, to 1000
 pinned    = []                   # in the bar, by the names of their files: ["browser"]
 clock     = "24"                 # or "12"
+language  = ""                   # what the system says (LANG); or a code: "de"
 zone      = ""                   # what the computer says; or a place: "Europe/Berlin"
 layout    = ""                   # as the server was started; or one of the keyboards above
 lock      = 10                   # lock the screen after so many minutes without a key or
@@ -352,6 +353,11 @@ t = "terminal"                   # start this program
 
 A key that is wrong is passed over, and a message says why.
 
+With another [language](../lang/README.md) the bar, the launcher, messages and
+the frames of windows change at once. Programs that are started from then
+on find it in `OMG_LANGUAGE` and `LANGUAGE`. In Arabic and Hebrew the
+bar begins on the right, and the buttons of a window are on its left.
+
 ### Programs
 
 A program is installed when there is a file for it, `NAME.desktop`, in
@@ -362,6 +368,7 @@ the format that Linux desktops share, in `~/.local/share/applications`,
 [Desktop Entry]
 Type=Application
 Name=Web browser
+Name[de]=Webbrowser
 Comment=Look at pages on the internet
 Exec=/bin/browser %u
 Icon=browser
@@ -375,7 +382,8 @@ Without one the program gets a tile with its first letter. The pictures
 of OMG OS's own programs are drawn by
 [`make_icons.omg`](icons/make_icons.omg), which is the place to change
 them or to add one; a test compares. [`apps.omg`](shell/apps.omg)
-says which keys count. A program finds the theme and the scale of the
+says which keys count. Names in other languages stand in the file, as
+`Name[de]`, or in those of [`tools/lang`](../lang/README.md). A program finds the theme and the scale of the
 user in `OMG_THEME` and `OMG_SCALE`, and in `_OMG_LOOK` of the root
 window, which changes with the settings; the [toolkit](../ui/README.md)
 takes care of that.

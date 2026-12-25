@@ -86,6 +86,10 @@ font.index_at(l, px)              # the place in the text next to px
 font.spans(l, a, b)               # the characters a to b: pieces [left, right]
 ```
 
+Where the whole window runs from right to left, `canvas.mirror(true)` counts
+x from the right edge for everything that is drawn. The toolkit
+[does that by itself](../ui/README.md#from-right-to-left).
+
 `font.AUTO` takes the direction from the first letter. For a text that is
 broken into several lines, `font.paragraph` looks at all of it and
 `font.part_line` gives one of its lines; `font.wrap` says where they end.
