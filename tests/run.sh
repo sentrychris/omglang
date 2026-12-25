@@ -63,6 +63,7 @@ BESIDE=(
     installer
     sticks
     backup
+    foreign
     gb
     gba
     process
