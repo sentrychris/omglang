@@ -28,7 +28,10 @@ In the terminal it reads what programs write, and Ctrl+Shift+M goes
 through what was written before. In the [browser](../../../docs/11-browser.md)
 it knows the names of links, buttons and fields as pages give them
 (`aria-label`, `alt`, `<label>`), and reads a page on from the link that
-has the keyboard.
+has the keyboard. Ctrl+Shift+H there is a list of the headings: going to one
+puts a caret into the text, which the arrow keys move from line to line and
+letter to letter, H to the next heading, and Shift+H to the one before.
+F7 takes the caret away.
 
 ## How it works
 
@@ -58,9 +61,8 @@ a program ── _OMG_ACCESS ──> window server ──> omg-reader ──> so
 - English only: the words in between ("button", "selected") and the voice.
 - Programs that do not tell say nothing but the title of their window.
   Of ours these are the games, the video player and OMG-Craft.
-- On a page of the web only links, buttons and fields can be gone to with
-  the keyboard; the rest is read on from there. There is no list of the
-  headings, and no text can be selected.
+- On a page of the web there are lists of the headings only, none of the
+  links, tables or landmarks, and a table is read as its text.
 - No Braille displays.
 - It was tried with a scripted user, and the sound with programs that
   write down speech. Nobody who is blind has used it yet.

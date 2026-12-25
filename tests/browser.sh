@@ -260,6 +260,9 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "... and so is one with text, in our own fonts" \
         "91c32c7c68b9226ff628ffa2326242c842679bb2268f8ea0d0911ad00a8cabf4" "$(br sum "$BR_W/text.png")"
 
+    assert_eq "selected text stays where it is, in colours of high contrast" \
+        "letters, 0 points of them gone, 0 where there were none" "$(OMG_FONTS=tools/draw/fonts br marked tests/browser/pages/marked.html 500)"
+
     # Text that runs from right to left, or both ways.
     assert_eq "letters stand where Chromium puts them, in text of both directions" \
         "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser)"
@@ -390,6 +393,26 @@ $(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/page
     assert_eq "a line is as high as the fonts of all its letters want, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-heights.txt)" \
         "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 700x700 tests/browser/pages/js/heights.html)"
+    br_chosen() {
+        OMG_FONTS=tools/draw/fonts br_page --page-only --size "$1" --keys "$(tr '\n\r' '  ' < "tests/browser/pages/js/$2.txt")" "tests/browser/pages/js/$2.html"
+    }
+    assert_eq "what the mouse and the keys select, in a page and in its fields, and what is copied, cut and pasted" \
+        "$(tr -d '\r' < tests/browser/want/js-choose.txt)" "$(br_chosen 1000x600 choose)"
+    assert_eq "the mouse selects as in Chromium in lines that go both ways" \
+        "$(tr -d '\r' < tests/browser/want/js-edges.txt)" "$(br_chosen 1000x600 edges)"
+    # here Chromium has the empty line behind the paragraph too
+    assert_eq "three clicks take a paragraph, four put the caret there again" 'click 3 Select me:0 Select me:58 forward "Select me, please: don'"'"'t stop at 3,141.59 here (or there)."
+click 4 Select me:24 Select me:24 none ""' \
+        "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 1000x600 --keys "$(for br_part in 1 2 3 4; do echo "down:300,23 up:300,23"; done | tr '\n' ' ')" tests/browser/pages/js/choose.html | tail -n +3)"
+    br_ranges() {
+        for br_part in select ranges; do
+            OMG_FONTS=tools/draw/fonts br_page --page-only --size 600x700 "$@" "tests/browser/pages/js/$br_part.html"
+        done
+    }
+    assert_eq "scripts select, and ranges stay where they were in a document that changes, as in Chromium" \
+        "$(cat tests/browser/want/js-select.txt tests/browser/want/js-ranges.txt | tr -d '\r')" "$(br_ranges)"
+    assert_eq "... and when memory is collected at every chance" \
+        "$(cat tests/browser/want/js-select.txt tests/browser/want/js-ranges.txt | tr -d '\r')" "$(br_ranges --collect-always)"
     # Chinese, Japanese and Korean (tools/typing): in fields, never in one for
     # a password, and in the bar that looks for text. The list is open when
     # the picture is taken.
