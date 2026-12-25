@@ -13,8 +13,8 @@
 #   2. The desktop is on the screen: a screen dump is not blank.
 #   3. A matrix of other machines boots to a passing self-test: little
 #      memory, more memory than the kernel uses, a CPU with every feature,
-#      and one with no sound card and no disk that the kernel can use. One
-#      with a very slow disk still saves a file.
+#      one with no sound card and no disk that the kernel can use, and one
+#      without the old timer chip. One with a very slow disk still saves a file.
 #   4. Ordinary OMG programs, built with `omg --build` and put on the disk, run
 #      with memory of their own: files, keyboard input, the clock, big
 #      allocations, several at once. Ones that reach for the kernel's memory
@@ -663,10 +663,14 @@ osb_pids+=($!)
 (osb_try nodisk "a Q35 board, no sound card, a disk the kernel has no driver for" - -M q35 \
     -drive "if=virtio,format=raw,file=$osb_img") &
 osb_pids+=($!)
+(osb_try no8254 "a PC whose old timer chip is switched off" "$osb_img" -M pc,pit=off "${osb_audio[@]}") &
+osb_pids+=($!)
 wait "${osb_pids[@]}"
-for osb_m in mem32 mem5g cpumax nodisk; do
+for osb_m in mem32 mem5g cpumax nodisk no8254; do
     osb_check "$osb_m"
 done
+assert_contains "the processor's own timer is the clock there" \
+    "Clock: 100 Hz from the processor's own timer" "$(cat "$OSB_W/no8254.log")"
 assert_contains "without a disk it says so" "KiB free, disk_ok=0)" "$(cat "$OSB_W/nodisk.log")"
 
 # Three machines that are meant to go wrong, one after the other while the SATA
@@ -993,6 +997,7 @@ else
         done
         osb_stop
     ) &
+    (osb_try uefi-no8254 "a PC whose old timer chip is switched off" "$osb_img" -bios "$osb_ovmf" -M pc,pit=off) &
     cp "$osb_img" "$OSB_W/uefi.img"
     osb_start uefi - -M q35 -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
         -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device nvme,serial=1,drive=os
@@ -1015,6 +1020,7 @@ else
         "$(osb_screen "$OSB_W/uefi.ppm")"
 
     wait
+    osb_check uefi-no8254
     assert_contains "without a screen it says so" \
         "[BOOT] FATAL: the firmware has no graphics output" "$(cat "$OSB_W/uefi-blind.log")"
     assert_contains "and the firmware goes on" "BdsDxe: failed to start" "$(cat "$OSB_W/uefi-blind.log")"

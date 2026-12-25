@@ -203,14 +203,13 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
-raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`,
-`cpu.omg`, `mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`,
-`hw_ext.omg`, `random.omg`, `pci.omg`, `ahci.omg`, `nvme.omg`,
-`disk.omg`, `fs.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`,
-`dns.omg`, `net_test.omg`, `dhcp.omg`, `omg_vm.omg`, `vt.omg`,
-`apps_ext.omg`, `gui.omg`, `net_cmds.omg`, `uvm.omg`, `proc.omg`,
-`signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `local.omg`,
-`syscall.omg`, `syssock.omg`, `main.omg`) via
+raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
+`mem_sched.omg`, `vmm.omg`, `lapic.omg`, `fault.omg`, `drivers.omg`,
+`hw_ext.omg`, `random.omg`, `pci.omg`, `ahci.omg`, `nvme.omg`, `disk.omg`,
+`fs.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
+`net_test.omg`, `dhcp.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
+`net_cmds.omg`, `uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`,
+`dev.omg`, `local.omg`, `syscall.omg`, `syssock.omg`, `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
