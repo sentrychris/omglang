@@ -709,15 +709,38 @@ proc total_or(total, err) {
 }
 
 # select and pselect6, by way of poll. The sets have a bit for each descriptor.
+# Three words of them come and go: what to read from, what to write to, the rest.
+alloc SELECT_SETS      := 384             # three sets of 1024 bits
+
+proc set_has(set, fd) {
+    return (__lsr(__peek8(set + __lsr(fd, 3)), fd & 7) & 1) != 0
+}
+
+proc set_add(set, fd) {
+    alloc at := set + __lsr(fd, 3)
+    __poke8(at, __peek8(at) | (1 << (fd & 7)))
+    return 1
+}
+
 proc sys_select(p, n, uread, uwrite, uother, ticks) {
-    if n < 0 or n > 1024 {
+    if n < 0 {
         return 0 - EINVAL
     }
-    n := min2(n, FD_MAX)
+    n := min2(min2(n, 1024), fd_room(p))
+    alloc buf := buf_take(p, SELECT_SETS + n * 8)
+    if buf == 0 {
+        return 0 - ENOMEM
+    }
+    alloc r := select_with(p, n, uread, uwrite, uother, ticks, buf)
+    buf_give(p, buf)
+    return r
+}
+
+proc select_with(p, n, uread, uwrite, uother, ticks, buf) {
     alloc space := __peek64(p + P_AS)
-    alloc buf := __peek64(p + P_BUF)
-    alloc sets := buf + FD_MAX * 8            # three words, the way they came
-    __memset(sets, 0, 24)
+    alloc wants := buf
+    alloc list := buf + SELECT_SETS
+    __memset(wants, 0, SELECT_SETS)
     alloc bytes := ((n + 63) // 64) * 8
     alloc i := 0
     loop i < 3 {
@@ -725,60 +748,52 @@ proc sys_select(p, n, uread, uwrite, uother, ticks) {
         if i == 1 { from := uwrite }
         if i == 2 { from := uother }
         if from != 0 and bytes > 0 {
-            if copy_from_user(space, sets + i * 8, from, bytes) == 0 {
+            if copy_from_user(space, wants + i * 128, from, bytes) == 0 {
                 return 0 - EFAULT
             }
         }
         i += 1
     }
-    alloc want_read := __peek64(sets)
-    alloc want_write := __peek64(sets + 8)
-    alloc want_other := __peek64(sets + 16)
     alloc count := 0
     alloc fd := 0
     loop fd < n {
-        alloc events := (__lsr(want_read, fd) & 1) * POLL_IN | (__lsr(want_write, fd) & 1) * POLL_OUT
-        if events != 0 or (__lsr(want_other, fd) & 1) != 0 {
-            if fd_ptr(p, fd) == 0 {
+        alloc events := set_has(wants, fd) * POLL_IN | set_has(wants + 128, fd) * POLL_OUT
+        if events != 0 or set_has(wants + 256, fd) != 0 {
+            if fd_look(p, fd) == 0 {
                 return 0 - EBADF
             }
-            __poke32(buf + count * 8, fd)
-            __poke32(buf + count * 8 + 4, events)
+            __poke32(list + count * 8, fd)
+            __poke32(list + count * 8 + 4, events)
             count += 1
         }
         fd += 1
     }
-    alloc ready := poll_until(p, buf, count, ticks)
+    alloc ready := poll_until(p, list, count, ticks)
     if ready < 0 {
         return ready
     }
-    alloc can_read := 0
-    alloc can_write := 0
+    __memset(wants, 0, SELECT_SETS)
     alloc bits := 0
     i := 0
     loop i < count {
-        fd := __peek32(buf + i * 8)
-        alloc got := __peek16(buf + i * 8 + 6)
-        if (got & (POLL_IN | POLL_ERROR | POLL_HANG_UP)) != 0 and (__lsr(want_read, fd) & 1) != 0 {
-            can_read := can_read | (1 << fd)
-            bits += 1
+        fd := __peek32(list + i * 8)
+        alloc want := __peek16(list + i * 8 + 4)
+        alloc got := __peek16(list + i * 8 + 6)
+        if (got & (POLL_IN | POLL_ERROR | POLL_HANG_UP)) != 0 and (want & POLL_IN) != 0 {
+            bits += set_add(wants, fd)
         }
-        if (got & (POLL_OUT | POLL_ERROR)) != 0 and (__lsr(want_write, fd) & 1) != 0 {
-            can_write := can_write | (1 << fd)
-            bits += 1
+        if (got & (POLL_OUT | POLL_ERROR)) != 0 and (want & POLL_OUT) != 0 {
+            bits += set_add(wants + 128, fd)
         }
         i += 1
     }
-    __poke64(sets, can_read)
-    __poke64(sets + 8, can_write)
-    __poke64(sets + 16, 0)
     i := 0
     loop i < 3 {
         alloc to := uread
         if i == 1 { to := uwrite }
         if i == 2 { to := uother }
         if to != 0 and bytes > 0 {
-            if copy_to_user(space, to, sets + i * 8, bytes) == 0 {
+            if copy_to_user(space, to, wants + i * 128, bytes) == 0 {
                 return 0 - EFAULT
             }
         }
@@ -912,13 +927,7 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 290 { return sys_eventfd(p, a, b) }
     if nr == 291 { return sys_epoll_create(p, a) }
     if nr == 302 {                              # prlimit64
-        if a != 0 and a != prog_pid(p) {
-            return 0 - ESRCH
-        }
-        if c != 0 {
-            return 0 - EPERM
-        }
-        return sys_getrlimit(p, b, r10)
+        return sys_prlimit(p, a, b, c, r10)
     }
     if nr == 297 { return sys_sigqueue(p, a, b, c, r10) }       # rt_tgsigqueueinfo
     if nr == 316 { return sys_renameat(p, a, b, c, r10, r8) }
