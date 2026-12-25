@@ -1,0 +1,221 @@
+;;;omg
+
+# tests/names/world.omg
+#
+# Computers on a network, name servers and a clock, all made up: for
+# tools/names/service.omg. What one computer sends to all, all others hear a
+# millisecond later, and it itself too, as on a real network.
+
+import "../../tools/names/address.omg" as address
+import "../../tools/names/message.omg" as message
+import "../../tools/names/service.omg" as service
+
+# Numbers that look like chance and are the same in every run.
+class Dice {
+    proc init(seed) { self.x := seed }
+    proc next(n) {
+        self.x := (self.x * 1_103_515_245 + 12_345) & 0x7FFFFFFF
+        return (self.x >> 8) % n
+    }
+}
+
+class Network {
+    proc init() {
+        self.time := 1_000_000
+        self.dice := Dice(4711)
+        self.computers := []
+        self.events := []               # {at, do}
+        self.sent := []                 # what went to all: {at, from, family, m}
+        self.alone := []                # and what went to one: {at, from, to, port, m}
+        self.lost := 0                  # so many packets to all get lost from now on
+        self.servers := {}              # name servers: by address, proc(computer, m, stream) -> bytes or none
+        self.slow := 20                 # how long they take
+    }
+
+    proc later(ms, do) {
+        append(self.events, {at: self.time + ms, do: do})
+        return none
+    }
+
+    proc to_all(from, family, port, data) {
+        alloc m := message.read(data)
+        append(self.sent, {at: self.time, from: from, family: family, m: m})
+        if self.lost > 0 {
+            self.lost -= 1
+            return none
+        }
+        for c in self.computers {
+            for f in family == "" ? ["4", "6"] : [family] {
+                alloc source := from_address(from, f)
+                if source != "" {
+                    self.later(1, proc() { return c.s == none ? none : c.s.from_group(data, source, port, f) })
+                }
+            }
+        }
+        return none
+    }
+
+    # Time goes on.
+    proc pass(ms) {
+        alloc end := self.time + ms
+        loop true {
+            alloc next := end
+            for c in self.computers {
+                if c.s != none and c.due < next { next := c.due }
+            }
+            for e in self.events {
+                if e.at < next { next := e.at }
+            }
+            if next > self.time { self.time := next }
+            alloc now := [e for e in self.events if e.at <= self.time]
+            self.events := [e for e in self.events if e.at > self.time]
+            for e in now { e.do() }
+            for c in self.computers {
+                if c.s != none and (length(now) > 0 or c.due <= self.time) {
+                    c.due := c.s.turn()
+                    if c.due <= self.time { c.busy += 1 } else { c.busy := 0 }
+                    if c.busy > 100 { raise("the service does not say when it has to go on") }
+                }
+            }
+            if self.time >= end and length([e for e in self.events if e.at <= self.time]) == 0 { return none }
+        }
+    }
+
+    proc computer(host, addresses, servers) {
+        alloc c := Computer(self, host, addresses, servers)
+        append(self.computers, c)
+        c.s := service.Service(c)
+        c.due := self.time
+        return c
+    }
+}
+
+# The address that a packet of a computer comes from.
+proc from_address(c, family) {
+    for a in c.addresses {
+        alloc b := address.read(a[0])
+        if length(b) == (family == "4" ? 4 : 16) and (family == "4" or address.is_near(b)) { return a[0] }
+    }
+    return ""
+}
+
+# One computer: `world` for the service on it.
+class Computer {
+    proc init(net, host, addresses, servers) {
+        self.net := net
+        self.name := host
+        self.addresses := addresses     # [text, bits]
+        self.servers := servers
+        self.files := {}
+        self.seen := true
+        self.log := []
+        self.said := []                 # answers to programs: {who, m, data, at}
+        self.tokens := {}
+        self.count := 0
+        self.shown := 0
+        self.s := none
+        self.due := 0
+        self.busy := 0
+        self.asked := []                # questions to servers: {server, m, stream}
+        self.on := true
+    }
+
+    # --- world ----------------------------------------------------------------------
+
+    proc now() { return self.net.time }
+    proc random(n) { return to_bytes([self.net.dice.next(256) for i in 0..n]) }
+    proc reply(who, data) {
+        append(self.said, {who: who, data: data, m: length(data) == 0 ? none : message.read(data), at: self.net.time})
+        return none
+    }
+    proc ask(server, data, stream) {
+        alloc name := address.text(server)
+        if not has_key(self.net.servers, name) { return none }
+        self.count += 1
+        alloc token := self.count
+        alloc m := message.read(data)
+        append(self.asked, {server: name, m: m, stream: stream})
+        self.tokens[token] := true
+        alloc answers := self.net.servers[name](self, m, stream)
+        for a in type_of(answers) == 0 ? [] : answers {
+            self.net.later(self.net.slow, proc() {
+                return has_key(self.tokens, token) ? self.s.from_server(token, a) : none
+            })
+        }
+        return token
+    }
+    proc forget(token) {
+        dict_delete(self.tokens, token)
+        return none
+    }
+    proc group(data, family) {
+        if length(self.addresses) > 0 { self.net.to_all(self, family, 5353, data) }
+        return none
+    }
+    proc send(data, host, port) {
+        append(self.net.alone, {at: self.net.time, from: self, to: host, port: port, m: message.read(data)})
+        for c in self.net.computers {
+            for a in c.addresses {
+                if a[0] == host and port == 5353 {
+                    alloc family := ":" in host ? "6" : "4"
+                    alloc source := from_address(self, family)
+                    self.net.later(1, proc() { return c.s.from_group(data, source, 5353, family) })
+                }
+            }
+        }
+        return none
+    }
+    proc network() {
+        return {
+            servers: [address.read(s) for s in self.servers],
+            addresses: [{address: address.read(a[0]), bits: a[1]} for a in self.addresses]
+        }
+    }
+    proc hosts() { return self.files }
+    proc host() { return self.name }
+    proc visible() { return self.seen }
+    proc say(text) {
+        append(self.log, text)
+        return none
+    }
+    proc show() {
+        self.shown += 1
+        return none
+    }
+
+    # --- for the tests --------------------------------------------------------------
+
+    # A program asks. Returns the answer, or none after `ms`.
+    proc look(name, kind, more, ms) {
+        alloc before := length(self.said)
+        self.count += 1
+        alloc m := {id: self.count, flags: message.ASK_OTHERS, questions: [{name: name, kind: kind}]}
+        for k, v in more { m[k] := v }
+        self.s.from_program({stream: has_key(more, "stream")}, message.write(m))
+        self.due := self.net.time
+        alloc end := self.net.time + ms
+        loop length(self.said) == before and self.net.time < end { self.net.pass(1) }
+        if length(self.said) == before { return none }
+        alloc a := self.said[length(self.said) - 1]
+        if a.m != none and a.m.id != m.id { raise(f"the answer has the number {a.m.id}, not {m.id}") }
+        return a.m
+    }
+
+    # "0: 10.0.0.1 10.0.0.2", "3:", "none"
+    proc find(name, kind) {
+        alloc a := self.look(name, kind, {}, 20000)
+        return a == none ? "none" : f"{a.code}:" + texts(a.answers)
+    }
+}
+
+proc texts(records) {
+    alloc out := ""
+    for r in records { out := out + " " + text(r) }
+    return out
+}
+proc text(r) {
+    if r.kind == message.A or r.kind == message.AAAA { return address.text(r.data) }
+    if r.kind == message.PTR or r.kind == message.CNAME { return message.name_in(r) }
+    if r.kind == message.SRV { return f"{message.name_in(r)}:{message.half(r.data, 4)}" }
+    return f"{r.kind}/{length(r.data)}"
+}
