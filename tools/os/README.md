@@ -262,7 +262,7 @@ A program can take over the screen, which is how a window server can be an ordin
 
 What the machine and its programs are doing is in files below `/proc`, in the format that Linux has for them, so that a program that shows it works on both:
 
-- `uptime`, `loadavg`, `stat` (processor time in hundredths of a second, switches between tasks, when the machine started), `meminfo`, `cpuinfo`, `version`, `mounts` and `net/dev`, and in `sys/kernel` the names `hostname`, `ostype` and `osrelease`.
+- `uptime`, `loadavg`, `stat` (processor time in hundredths of a second, switches between tasks, when the machine started), `meminfo`, `cpuinfo`, `version`, `mounts`, `net/dev` and `net/status` ([Network](#network)), and in `sys/kernel` the names `hostname`, `ostype` and `osrelease`.
 - For the program with PID N, `N/stat`, `N/statm`, `N/status`, `N/cmdline` and `N/comm`, and the links `N/exe` and `N/cwd` to its file and its directory. `self` is a link to the directory of the program that asks. The tasks of the kernel are there too, without arguments and memory; the desktop is the exception, its PID is 0.
 - Reading such a file from its start again gives the present state. What the kernel does not count, such as page faults, is 0 where the format has a place for it, and otherwise the line is not there. Processor time is what a program was found doing at each of the 100 ticks in a second, so one that never works for long may show none.
 
