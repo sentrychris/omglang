@@ -254,7 +254,9 @@ Float, raises the error. Both versions use the same frame, and the
 fast version keeps every variable in memory exactly as the careful
 one would, so there is nothing to convert on the way. The careful
 version returns to the fast one at the top of the next loop, if what
-that loop takes for granted holds by then.
+that loop takes for granted holds by then. What cannot be reached in
+this way, such as everything in front of the first guess, is left out of
+the careful version.
 
 This is the loop of `total` in the fast version, whole:
 
@@ -317,8 +319,8 @@ Three things follow for anyone writing OMG that has to be quick:
 - A variable that holds an Int everywhere in a loop is cheap. One that
   is sometimes a Float, or a list of Floats, runs the loop in the
   careful version: correct, and no slower than before, but no faster.
-- Programs are larger, since procs are there twice: `omg` itself went
-  from 1.5 MB to 2.4 MB. Setting `mg_opt := false` in `native-x64.omg`
+- Programs are larger, since most of each proc is there twice: `omg`
+  itself went from 1.5 MB to 2.4 MB when this was new. Setting `mg_opt := false` in `native-x64.omg`
   leaves the fast versions out.
 
 The two versions must agree on everything a program can observe, and

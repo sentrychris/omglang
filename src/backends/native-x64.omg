@@ -3837,6 +3837,8 @@ alloc mg_float_ranges := []    # flat [head, end] pairs of loops containing floa
 alloc mg_deopts := {}          # instruction -> the changeovers asked for there
 alloc mg_slow_jl := {}         # the careful version's jump labels
 alloc mg_used_slow := false    # did the fast version refer to the careful one?
+alloc mg_slow_heads := {}      # the loops it goes to the head of there
+alloc mg_live := none          # which instructions the careful version needs
 alloc mg_fast_jl := {}         # and the fast version's
 alloc mg_jt := -1              # the instruction a conditional jump being compiled goes to
 alloc mg_spec_index := {}      # fast: INDEX instructions whose result feeds arithmetic
@@ -4463,6 +4465,7 @@ proc mg_label_facts(i) {
                 x_alu_mi(ALU_CMP, RBP, g[0] + 8, g[1])
                 x_jcc(CC_NE, mg_slow_jl[i])
                 mg_used_slow := true
+                mg_slow_heads[i] := true
                 k[key] := g
             }
         }
@@ -8614,11 +8617,67 @@ proc mg_reset_vs(depth) {
     mg_acc := -1
 }
 
+# Which instructions of the careful version can ever run, now that the fast
+# one is made: a 1 for each of them. The fast version comes in at the
+# instructions where it guesses and at the heads of loops, and from there on
+# the careful one runs up to the next loop, whose head sends it back.
+proc mg_find_live(lo, hi, depths) {
+    alloc live := bytes_repeat(0, hi - lo)
+    alloc work := []
+    for key in mg_slow_heads {
+        append(work, int(key))
+    }
+    for key in mg_deopts {
+        # The operands of the instruction are made from where the machine
+        # stack holds none.
+        alloc i := int(key)
+        loop i > lo and depths[i - lo] != 0 {
+            i := i - 1
+        }
+        append(work, i)
+    }
+    loop length(work) > 0 {
+        alloc i := list_pop(work)
+        loop i < hi and live[i - lo] == 0 and depths[i - lo] >= 0 {
+            live[i - lo] := 1
+            alloc op := mg_code[i][0]
+            if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "SETUP_EXCEPT" {
+                alloc t := mg_code[i][1]
+                if t <= i or mg_stays_careful(t) {
+                    append(work, t)
+                }
+            }
+            if op == "JUMP" or op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" {
+                break
+            }
+            i := i + 1
+            if i < hi and mg_stays_careful(i) == false {
+                break
+            }
+        }
+    }
+    for key in mg_deopts {
+        if live[int(key) - lo] == 0 {
+            # A jump into the middle of an expression, from somewhere else.
+            # Not seen in practice; then the whole version is written.
+            return none
+        }
+    }
+    return live
+}
+
+# The careful version that comes to a loop goes on in the fast one, unless
+# that takes something for granted there which does not hold.
+proc mg_stays_careful(t) {
+    return has_key(mg_loop_end, t) == false or (has_key(mg_heads, t) and length(mg_heads[t]) > 0)
+}
+
 # One pass over the instructions [lo, hi): the fast version of a proc
 # when mg_fast is set, otherwise the careful one. `jl` holds this
 # version's label for every jump target.
+# Of the careful version only what mg_find_live found is written.
 proc mg_run(lo, hi, depths, jl) {
-    mg_reach := true
+    mg_reach := mg_live == none or mg_live[0] != 0
     mg_jl := jl
     mg_pre := {}
     mg_homes := {}
@@ -8631,6 +8690,16 @@ proc mg_run(lo, hi, depths, jl) {
             continue
         }
         mg_at := i
+        alloc left_out := mg_live != none and mg_live[i - lo] == 0
+        if left_out {
+            if has_key(jl, i) == false or (mg_reach == false and has_key(mg_pre, i) == false) {
+                i := i + 1
+                continue
+            }
+        } elif mg_reach == false and has_key(jl, i) == false {
+            mg_reset_vs(d)
+            mg_reach := true
+        }
         if mg_fast and has_key(mg_home_at, i) {
             mg_homes := mg_home_at[i][0]
             mg_fhomes := mg_home_at[i][1]
@@ -8646,6 +8715,12 @@ proc mg_run(lo, hi, depths, jl) {
                 alloc re := x_new_label()
                 x_jmp(re)
                 mg_defer(0, ["reenter", re, i])
+                if left_out {
+                    mg_reset_vs(0)
+                    mg_reach := false
+                    i := i + 1
+                    continue
+                }
             }
             if has_key(mg_loop_end, i) {
                 x_align()
@@ -8745,7 +8820,7 @@ proc mg_run(lo, hi, depths, jl) {
             loop k < hi and depths[k - lo] < 0 {
                 k := k + 1
             }
-            if k < hi {
+            if k < hi or (mg_two and mg_fast == false) {
                 x_jmp(mg_ret_label)
             }
             mg_reset_vs(0)
@@ -9044,6 +9119,7 @@ proc mg_body(name, lo, hi, label) {
     mg_home_at := {}
     mg_float_ranges := []
     mg_used_slow := false
+    mg_slow_heads := {}
     mg_two := false
     mg_fast := false
     if name != "" and mg_opt {
@@ -9076,8 +9152,12 @@ proc mg_body(name, lo, hi, label) {
             mg_last_line := -1
             mg_dl_at := -1
             mg_reset_vs(0)
+            mg_live := mg_find_live(lo, hi, depths)
             mg_run(lo, hi, depths, mg_slow_jl)
-            x_jmp(mg_ret_label)
+            mg_live := none
+            if mg_reach {
+                x_jmp(mg_ret_label)
+            }
         }
         mg_two := false
     }
