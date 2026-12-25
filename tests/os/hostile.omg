@@ -1,0 +1,656 @@
+# Disks from strangers: whatever is on a stick, the kernel may say that it is damaged,
+# but not read or write memory that is not its own, go on for ever, or show names that
+# lead somewhere else. This is for FAT, exFAT and the tables of partitions, and
+# tests/os/files.omg has the same for OMGFS. Behind tests/os/fat.omg, whose procs this uses.
+#
+#   fat hostile <image> <seed> <changes>
+#   fat worst <image>                          what somebody would think of who wants the
+#                                              kernel to be busy for ever or run out of memory
+#
+# The bits of `how`, which comes from the seed: 1 = the image is changed before it is
+# mounted, 2 = the disk now and then gives something else than what is on it.
+#
+# Memory is fenced here: see tests/os/around.omg.
+
+# === A Disk That Lies =======================================================
+
+alloc lies             := 0               # one of this many reads is wrong
+alloc hot              := 0               # sectors that were read before anything was wrong
+alloc hot_n            := 0
+alloc HOT_MAX          := 0x40000
+alloc hot_on           := 0
+alloc read_sectors     := 0
+alloc other_values     := 0               # numbers that were on the disk somewhere
+
+proc hot_note(lba, n) {
+    # Long reads are the insides of files.
+    alloc i := 0
+    loop i < n and i < 64 and hot_n < HOT_MAX {
+        __poke64(hot + hot_n * 8, lba + i)
+        hot_n += 1
+        i += 1
+    }
+    return 0
+}
+
+# A number that is likely to be trouble.
+proc nasty(was, bytes) {
+    alloc k := rnd(16)
+    if k == 0 { return 0 }
+    if k == 1 { return -1 }
+    if k == 2 { return 1 << (bytes * 8 - 1) }
+    if k == 3 { return (1 << (bytes * 8 - 1)) - 1 }
+    if k == 4 { return was + 1 }
+    if k == 5 { return was - 1 }
+    if k == 6 { return was ^ (1 << rnd(bytes * 8)) }
+    if k == 7 { return was << 1 }
+    if k == 8 { return rnd(4) }
+    if k == 9 { return rnd(300) }
+    if k == 10 { return disk_sectors - 2 + rnd(5) }
+    if k == 11 { return 0x0FFFFFF0 + rnd(16) }
+    if k == 12 { return 0xFFFFFFF0 + rnd(16) }
+    if k == 13 { return rnd(disk_sectors) }
+    if k == 14 { return 0 - was }
+    return __peek32(disk_mem + __peek64(hot + rnd(hot_n) * 8) * 512 + rnd(128) * 4)
+}
+
+# Change something in the sector at p.
+proc worsen(p) {
+    alloc k := rnd(12)
+    if k <= 1 {
+        __poke8(p + rnd(512), rnd(256))
+    } elif k <= 3 {
+        alloc b := p + rnd(512)
+        __poke8(b, __peek8(b) ^ (1 << rnd(8)))
+    } elif k <= 5 {
+        alloc w := p + rnd(256) * 2
+        __poke16(w, nasty(__peek16(w), 2))
+    } elif k <= 9 {
+        alloc d := p + rnd(128) * 4
+        __poke32(d, nasty(__peek32(d), 4))
+    } elif k == 10 {
+        alloc q := p + rnd(64) * 8
+        __poke64(q, nasty(__peek64(q), 8))
+    } else {
+        # A piece of another sector, or of this one.
+        alloc n := 32 << rnd(5)
+        alloc from := disk_mem + __peek64(hot + rnd(hot_n) * 8) * 512
+        if rnd(2) == 0 { from := p }
+        __memcpy(p + rnd(512 // n) * n, from + rnd(512 // n) * n, n)
+    }
+    return 0
+}
+
+# disk_io of the kernel refuses what is outside of the disk. What is written has to be
+# in one of the volumes.
+proc hostile_place(writing, lba, n) {
+    if n > disk_sectors or lba < 0 or lba > disk_sectors - n or n <= 0 { return 0 }
+    alloc k := 1
+    loop writing != 0 and k < VOL_MAX {
+        alloc v := __peek64(fs_vols + k * 8)
+        k += 1
+        if v == 0 { continue }
+        if lba >= __peek64(v + V_LBA) and lba + n <= __peek64(v + V_LBA) + __peek64(v + V_SECTORS) { return 1 }
+    }
+    if writing != 0 { die("something is written outside of the volume") }
+    return 1
+}
+
+# Called for every read, with what is about to be given to the kernel.
+proc hostile_read(lba, n, to) {
+    read_sectors += n
+    if hot_on != 0 and n <= 64 { hot_note(lba, n) }
+    if lies == 0 { return 1 }
+    if rnd(lies) != 0 { return 1 }
+    alloc k := rnd(12)
+    if k == 0 { return 0 }
+    if k == 1 {
+        __memset(to, 255 * rnd(2), n * 512)
+    } elif k == 2 {
+        __memcpy(to, disk_mem + rnd(disk_sectors - n) * 512, n * 512)
+    } else {
+        alloc i := rnd(4)
+        loop i >= 0 {
+            worsen(to + rnd(n) * 512)
+            i -= 1
+        }
+    }
+    return 1
+}
+
+# === Checksums ==============================================================
+#
+# What has a wrong one is not looked at any further, so they are made right again.
+
+proc right_exfat(first) {
+    alloc b := disk_mem + first * 512
+    if xf_probe(b, disk_sectors - first) == 0 { return 0 }
+    alloc sum := 0
+    alloc at := 0
+    loop at < 11 * 512 {
+        if at != 106 and at != 107 and at != 112 {
+            sum := (((sum & 1) << 31) + (sum >> 1) + __peek8(b + at)) & 0xFFFFFFFF
+        }
+        at += 1
+    }
+    at := 0
+    loop at < 512 {
+        __poke32(b + 11 * 512 + at, sum)
+        at += 4
+    }
+    return 1
+}
+
+# Sets of slots, in the sectors that were changed.
+proc right_sets(sector) {
+    if xf_set == 0 { xf_set := kcalloc(XF_SET_MAX * DS_SIZE) }
+    alloc at := sector * 512
+    alloc end := at + 512
+    loop at < end {
+        alloc p := disk_mem + at
+        if __peek8(p) == 0x85 and __peek8(p + 32) == 0xC0 {
+            alloc slots := 1 + __peek8(p + 1)
+            if slots <= XF_SET_MAX and at + slots * 32 <= disk_sectors * 512 {
+                __memcpy(xf_set, p, slots * 32)
+                __poke16(p + 2, xf_sum(slots))
+            }
+        }
+        at += 32
+    }
+    return 0
+}
+
+proc right_gpt(sector) {
+    alloc h := disk_mem + sector * 512
+    if __peek64(h) != GPT_MAGIC { return 0 }
+    alloc start := __peek64(h + 72)
+    alloc bytes := __peek32(h + 80) * __peek32(h + 84)
+    alloc size := __peek32(h + 12)
+    if start > 0 and start < disk_sectors and bytes < (disk_sectors - start) * 512 and bytes < 0x100000 {
+        __poke32(h + 88, fs_crc(disk_mem + start * 512, bytes))
+    }
+    if size > 512 { return 0 }
+    __poke32(h + 16, 0)
+    __poke32(h + 16, fs_crc(h, size))
+    return 1
+}
+
+# === What Is Changed ========================================================
+
+alloc where_first      := 0               # the volume that is looked for on the disk
+
+proc spoil() {
+    alloc count := 1
+    if rnd(3) != 0 { count := 1 + rnd(30) }
+    alloc right := rnd(8) != 0
+    loop count > 0 {
+        count -= 1
+        # The sectors of a directory are read more often than others, and so these are too.
+        alloc sector := __peek64(hot + rnd(hot_n) * 8)
+        worsen(disk_mem + sector * 512)
+        if right != 0 { right_sets(sector) }
+    }
+    if right != 0 {
+        right_exfat(where_first)
+        right_gpt(1)
+        right_gpt(disk_sectors - 1)
+    }
+    return 0
+}
+
+# === Looking Around =========================================================
+
+alloc slowest          := 0               # nanoseconds
+alloc slowest_what     := 0
+alloc clock_from       := 0
+alloc most_read        := 0
+alloc read_from        := 0
+alloc doing_now        := 0
+
+proc cpu_time() {
+    __syscall(228, 2, path3 + 3000, 0, 0, 0, 0)
+    return __peek64(path3 + 3000) * 1000000000 + __peek64(path3 + 3008)
+}
+
+proc begin(what) {
+    doing_now := what
+    clock_from := cpu_time()
+    read_from := read_sectors
+    return 0
+}
+
+proc done(r) {
+    alloc took := cpu_time() - clock_from
+    if took > slowest {
+        slowest := took
+        slowest_what := doing_now
+    }
+    if read_sectors - read_from > most_read { most_read := read_sectors - read_from }
+    if fs_depth != 0 { die("the lock is still held") }
+    return r
+}
+
+# A name must be one that can stand in a path. On FAT it is text, and on OMGFS any
+# bytes, as on Linux.
+proc check_name(node, p) {
+    alloc text := __peek64(fs_vol_of(node) + V_KIND) == VOL_FAT
+    alloc n := cstr_len(p)
+    alloc ok := n > 0 and n <= 255 * 3
+    if cstr_eq_omg(p, ".") != 0 or cstr_eq_omg(p, "..") != 0 { ok := 0 }
+    alloc end := p + n
+    alloc at := p
+    loop at < end and ok != 0 {
+        alloc c := __peek8(at)
+        if c == 47 or (text and (c < 32 or c == 127)) { ok := 0 }
+        alloc more := 0
+        if c >= 0xC2 and c < 0xE0 { more := 1 }
+        if c >= 0xE0 and c < 0xF0 { more := 2 }
+        if c >= 0xF0 and c < 0xF5 { more := 3 }
+        if text == 0 { more := 0 }
+        if text and c >= 128 and more == 0 { ok := 0 }
+        if at + more >= end { ok := 0 }
+        at += 1
+        loop more > 0 and ok != 0 {
+            if (__peek8(at) & 0xC0) != 0x80 { ok := 0 }
+            at += 1
+            more -= 1
+        }
+    }
+    if ok == 0 {
+        put("a name that must not be: ")
+        write(p, n)
+        put_char(10)
+        bad += 1
+    }
+    return ok
+}
+
+# Something in a directory, or -1.
+proc any_in(dir) {
+    alloc l := List(fs_list(dir))
+    if l == 0 { return -1 }
+    alloc node := l.n == 0 ? -1 : names_node(l, rnd(l.n))
+    names_free(l)
+    return node
+}
+
+proc all_names(dir, depth) {
+    begin("the names in a directory")
+    alloc l := List(fs_list(dir))
+    done(0)
+    if l == 0 { return 0 }
+    alloc i := 0
+    loop i < l.n and i < 400 {
+        alloc node := names_node(l, i)
+        check_name(node, names_text(l, i))
+        begin("the path of something")
+        done(fs_path_of(node, path1, 4096))
+        begin("its size")
+        done(fs_entry_size(node))
+        if fs_node_kind(node) == ENT_LINK { fs_link_text(node, path1) }
+        if fs_is_dir(node) and depth < 30 { all_names(node, depth + 1) }
+        i += 1
+    }
+    return names_free(l)
+}
+
+proc look_at_file(f) {
+    alloc k := 0
+    loop k < 4 {
+        k += 1
+        alloc len := __peek64(f + OF_LEN)
+        if len < 0 { die("a file with less than nothing in it") }
+        alloc pos := 0
+        if k == 2 and len > 65536 { pos := len - rnd(65536) }
+        if k > 2 { pos := __umod(rnd(1 << 40), len + 1) }
+        begin("reading")
+        alloc got := done(of_move(f, pos, 0, buf, 1 + rnd(65536), OF_READ, 0))
+        # What was in the kernel's memory before.
+        alloc i := 0
+        loop i + 16 <= got {
+            if __peek64(buf + i) == 0 - 0x3333333333333334 and __peek64(buf + i + 8) == 0 - 0x3333333333333334 { die("memory of the kernel is in a file") }
+            i += 8
+        }
+    }
+    return 0
+}
+
+# One thing that a program could do.
+proc touch_something(top) {
+    alloc dir := top
+    alloc node := any_in(dir)
+    alloc deep := rnd(6)
+    loop deep > 0 and node >= 0 {
+        deep -= 1
+        if fs_is_dir(node) {
+            alloc inner := any_in(node)
+            if inner >= 0 {
+                dir := node
+                node := inner
+            }
+        }
+    }
+    if node < 0 { return 0 }
+    cstr_copy(path1, fs_name(node), 1024)
+    cstr_copy_omg(path2, "new", 64)
+    fmt_dec(path2 + 3, rnd(50))
+    alloc other := top
+    if rnd(3) == 0 {
+        other := any_in(top)
+        if other < 0 { other := top }
+    }
+    alloc k := rnd(14)
+    if k <= 3 or k == 13 {
+        begin("opening")
+        alloc f := done(of_open(dir, path1, 0))
+        if f > 0 {
+            if k == 0 { look_at_file(f) }
+            if k == 1 {
+                begin("writing")
+                done(of_move(f, rnd(__peek64(f + OF_LEN) + 5000), 0, buf, rnd(20000), OF_WRITE, 0))
+            }
+            if k == 2 {
+                begin("making it shorter or longer")
+                done(of_truncate(f, rnd(__peek64(f + OF_LEN) + 30000)))
+            }
+            if k == 3 {
+                begin("deleting it while it is open")
+                done(fs_delete(dir, path1))
+                look_at_file(f)
+            }
+            if k == 13 {
+                begin("writing to its end")
+                done(of_move(f, __peek64(f + OF_LEN), 0, buf, rnd(3000), OF_WRITE, 0))
+                done(of_sync(f))
+            }
+            begin("closing")
+            done(of_put(f))
+        }
+    }
+    if k == 4 {
+        begin("a new file")
+        done(fs_write(dir, path2, buf, rnd(9000)))
+    }
+    if k == 5 {
+        begin("a new directory")
+        done(fs_mkdir(dir, path2))
+    }
+    if k == 6 {
+        begin("deleting")
+        done(fs_delete(dir, path1))
+    }
+    if k == 7 {
+        begin("deleting a directory")
+        done(fs_rmdir(dir, path1))
+    }
+    if k == 8 or k == 9 {
+        begin("another name")
+        done(fs_rename_to(dir, path1, other, path2, 1))
+    }
+    if k == 10 {
+        begin("other permissions")
+        done(fs_chmod(dir, path1, rnd(512), 1))
+        done(fs_set_mtime(node, time_now()))
+    }
+    if k == 11 {
+        begin("saving everything")
+        done(fs_sync_all())
+    }
+    if k == 12 {
+        begin("how much room there is")
+        done(fs_space(fs_vol_of(top), path3))
+        pit_ticks += 200
+    }
+    return 0
+}
+
+proc hostile_say(line) { return 0 }
+
+proc hostile_mount() {
+    __poke64(disk_row + DK_LOOK, LOOK_NEW)
+    begin("mounting")
+    return done(mount_new_disks(hostile_say))
+}
+
+proc hostile_begin() {
+    hot := sys_mmap(HOT_MAX * 8, -1, 0x22)
+    path3 := sys_mmap(0x10000, -1, 0x22)
+    # What a healthy one makes the kernel read.
+    hot_on := 1
+    hostile_mount()
+    if hostile_look() == 0 { die("nothing could be mounted before anything was wrong") }
+    hot_on := 0
+    where_first := __peek64(fs_vol_of(1 << NODE_SHIFT) + V_LBA)
+    return 0
+}
+
+proc hostile_end(seen) {
+    put("mounted: ")
+    put_int(seen)
+    put(", slowest: ")
+    put_int(slowest // 1000000)
+    put(" ms (")
+    put(slowest_what)
+    put("), most sectors read: ")
+    put_int(most_read)
+    put_char(10)
+    if bad == 0 { put("survived\n") }
+    return bad != 0
+}
+
+proc hostile_out(how) {
+    alloc k := 1
+    loop k < VOL_MAX {
+        begin("taking it out")
+        if fs_vol_of(k << NODE_SHIFT) != 0 { done(mount_drop(k << NODE_SHIFT, how)) }
+        k += 1
+    }
+    return 0
+}
+
+proc hostile_look() {
+    alloc k := 1
+    alloc n := 0
+    loop k < VOL_MAX {
+        alloc top := k << NODE_SHIFT
+        if fs_vol_of(top) != 0 {
+            n += 1
+            all_names(top, 0)
+        }
+        k += 1
+    }
+    return n
+}
+
+proc run_hostile(count) {
+    hostile_begin()
+    hostile_out(DROP_NOW)
+    alloc how := 1 + rnd(3)
+    if (how & 1) != 0 { spoil() }
+    if (how & 2) != 0 { lies := 1 << (2 + rnd(8)) }
+    alloc pages := pages_out
+    alloc pieces := heap_out
+    alloc mounts := 0
+    alloc seen := 0
+    loop mounts < 3 {
+        mounts += 1
+        hostile_mount()
+        seen += hostile_look()
+        alloc i := 0
+        loop i < count {
+            i += 1
+            alloc top := (1 + rnd(2)) << NODE_SHIFT
+            if fs_vol_of(top) != 0 { touch_something(top) }
+            if rnd(count) == 0 { hostile_look() }
+        }
+        hostile_out(DROP_LOST + rnd(2))
+    }
+    if fs_kind(fs_vol, 0) != ENT_DIR { die("the root is gone") }
+    # Things that are made once stay: the tables of fat.omg and the like.
+    if pages_out != pages {
+        show("pages left:", pages_out - pages)
+        bad += 1
+    }
+    if heap_out - pieces > 2 or heap_out < pieces {
+        show("pieces of memory left:", heap_out - pieces)
+        bad += 1
+    }
+    return hostile_end(seen)
+}
+
+# === The Worst That Can Be Thought Of =======================================
+
+# From the topmost directory down through "d/d/d/..." as far as it goes.
+proc deep_down(n) {
+    alloc dir := 1 << NODE_SHIFT
+    alloc i := 0
+    begin("a very deep directory")
+    loop i < n {
+        alloc next := fs_find(dir, omg_cstr("d"))
+        if next < 0 { break }
+        dir := next
+        i += 1
+    }
+    done(0)
+    check("there is a way down", i == n)
+    return dir
+}
+
+proc worst_deep() {
+    alloc top := 1 << NODE_SHIFT
+    alloc dir := top
+    alloc n := 0
+    loop n < 3000 {
+        if fs_mkdir(dir, omg_cstr("d")) != 0 { break }
+        dir := fs_find(dir, omg_cstr("d"))
+        n += 1
+    }
+    check("directories can be made in each other", n == 3000)
+    hostile_out(DROP_NOW)
+    hostile_mount()
+    dir := deep_down(n)
+    begin("the path of that")
+    check("which has no path that a program could use", done(fs_path_of(dir, path1, 1024)) == 0 - ENAMETOOLONG)
+    # Somebody is there, and then nobody is.
+    fs_hold(dir)
+    begin("forgetting directories")
+    alloc v := fs_vol_of(top)
+    done(fat_forget(v, 0))
+    check("where somebody is stays", fs_kind(v, dir & NODE_MASK) == ENT_DIR)
+    fs_unhold(dir)
+    done(fat_forget(v, 0))
+    check("where nobody is does not", fs_kind(v, dir & NODE_MASK) == ENT_FREE)
+    deep_down(n)
+    return 0
+}
+
+# A directory after whose last cluster the first one comes again, and again.
+proc worst_circle() {
+    alloc top := 1 << NODE_SHIFT
+    alloc v := fs_vol_of(top)
+    fs_mkdir(top, omg_cstr("circle"))
+    alloc dir := fs_find(top, omg_cstr("circle"))
+    __memset(path2, 110, 200)
+    __poke8(path2 + 200, 0)
+    alloc i := 0
+    loop i < 40 {
+        fmt_dec(path2 + 197, i + 100)
+        if fs_write(dir, path2, buf, 0) != 0 { die("a file with a long name") }
+        i += 1
+    }
+    alloc e := fs_ent(v, dir & NODE_MASK)
+    alloc c := __peek32(e + E_CLUSTER)
+    alloc large := __peek64(v + FV_BITS) == XF_BITS
+    alloc set := disk_mem + (__peek64(v + V_LBA) + __peek64(v + FV_ROOT_SEC)) * 512
+    alloc slot := __peek32(e + E_SLOT)
+    alloc fat := disk_mem + (__peek64(v + V_LBA) + __peek64(v + FV_FAT)) * 512
+    fat_slot(v, 0, slot)
+    set := disk_mem + (__peek64(v + V_LBA) + fat_slot_sec) * 512 + (slot & 15) * DS_SIZE
+    alloc size := __peek64(v + FV_FAT_SIZE) * 512
+    alloc copies := __peek64(v + FV_COPIES)
+    alloc wide := __peek64(v + FV_BITS) != 16
+    alloc run := __peek32(e + E_RUN)
+    alloc last := c
+    loop run == 0 and fat_get(v, last) != FAT_END { last := fat_get(v, last) }
+    alloc end := (__peek64(v + V_LBA) + fat_place(v, last + (run != 0) * (run - 1))) * 512
+    alloc bytes := 1 << __peek64(v + FV_SHIFT)
+    alloc most := (__peek64(v + FV_LAST) - 1) * bytes
+    hostile_out(DROP_NOW)
+    # A slot that starts with a 0 is the end, and there is to be none.
+    i := 0
+    loop i < bytes {
+        if __peek8(disk_mem + end + i) == 0 { __poke8(disk_mem + end + i, 0xE5 - large * 0xE0) }
+        i += DS_SIZE
+    }
+    if run != 0 {
+        # Without a chain until now.
+        last := c + run - 1
+        i := c
+        loop i < last {
+            __poke32(fat + i * 4, i + 1)
+            i += 1
+        }
+    }
+    loop copies >= 0 {
+        if wide { __poke32(fat + copies * size + last * 4, c) } else { __poke16(fat + copies * size + last * 2, c) }
+        copies -= 1
+    }
+    if large {
+        __poke8(set + DS_SIZE + 1, 1)
+        __poke64(set + XP_LEN, most)
+        __poke64(set + XP_VALID, most)
+        right_sets(__lsr(set - disk_mem, 9))
+    }
+    alloc before := pmm_free_pages
+    hostile_mount()
+    i := 0
+    loop i < 3 {
+        begin("a directory that goes round and round")
+        done(names_free(fs_list(fs_find(top, omg_cstr("circle")))))
+        i += 1
+    }
+    put("pages for that: ")
+    put_int(before - pmm_free_pages)
+    put_char(10)
+    check("there is memory left for others", before - pmm_free_pages <= (pmm_total_pages >> 3) + FAT_BUFS_MAX + 100)
+    begin("a new file in it")
+    done(fs_write(fs_find(top, omg_cstr("circle")), omg_cstr("new"), buf, 10))
+    hostile_out(DROP_NOW)
+    check("and all of it when the disk is gone", fat_pages == 0)
+    return 0
+}
+
+# The same with a disk that says so only after it was mounted, and a directory that has
+# to become longer.
+proc worst_ring() {
+    alloc top := 1 << NODE_SHIFT
+    alloc v := fs_vol_of(top)
+    alloc dir := 0
+    if __peek32(fs_ent(v, 0) + E_CLUSTER) == 0 {
+        fs_mkdir(top, omg_cstr("ring"))
+        dir := fs_find(top, omg_cstr("ring")) & NODE_MASK
+    }
+    alloc first := __peek32(fs_ent(v, dir) + E_CLUSTER)
+    alloc last := first
+    loop fat_get(v, last) != FAT_END { last := fat_get(v, last) }
+    fat_set(v, last, first)
+    begin("a longer directory")
+    alloc r := 0
+    if __peek64(v + FV_BITS) == XF_BITS {
+        r := done(xf_lengthen(v, dir))
+    } else {
+        __poke64(v + FV_CUR_C, first)
+        r := done(fat_lengthen(v, dir))
+    }
+    check("one that goes round gets no longer", r == 0 - EIO and __peek64(v + V_READONLY) == 1)
+    hostile_out(DROP_NOW)
+    return hostile_mount()
+}
+
+proc run_worst() {
+    hostile_begin()
+    worst_deep()
+    worst_ring()
+    worst_circle()
+    return hostile_end(1)
+}

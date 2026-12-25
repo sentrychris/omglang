@@ -63,7 +63,10 @@ alloc FV_MAP_LEN       := 928             # cluster, length, checksum
 alloc FV_CAPS_AT       := 936
 alloc FV_CAPS_LEN      := 944
 alloc FV_CAPS_SUM      := 952
-alloc FV_SIZE          := 960
+alloc FV_NAMES         := 960             # pages with room for long names: a list for each size
+alloc FV_FULL          := 992             # and one of those without
+alloc FV_PAGES         := 1000            # what this volume has of fat_pages
+alloc FV_SIZE          := 1008
 
 # A buffer holds 8 sectors, counted from the start of the partition.
 alloc BH_BLOCK         := 0               # u64: which 8, plus 1; 0 = unused
@@ -114,6 +117,21 @@ alloc FAT_UNITS_MAX    := 255
 alloc FAT_ENTS_MIN     := 256
 alloc FAT_ENTS_MAX     := 262_144
 alloc FAT_SLOTS_MAX    := 65536
+
+# What the entries and names of all these volumes take, in pages. A stick can have as
+# many files as its maker likes, and there has to be memory for other things. A little is
+# kept for each volume, so that one of them cannot take what the others need.
+alloc fat_pages        := 0
+
+proc fat_may_have(v, more) {
+    return fat_pages + more <= pmm_total_pages >> 3 or __peek64(v + FV_PAGES) + more <= pmm_total_pages >> 7
+}
+
+proc fat_has_got(v, more) {
+    fat_pages += more
+    __poke64(v + FV_PAGES, __peek64(v + FV_PAGES) + more)
+    return 0
+}
 
 # The longest file that there can be.
 proc fat_file_max(v) {
@@ -1892,7 +1910,7 @@ proc fat_new_ent(v) {
         if __peek64(v + FV_ENT_USED) == have {
             alloc pages := __peek64(v + V_ENTRIES) // ENT_PER_BLOCK
             alloc more := 0
-            if have * 2 <= FAT_ENTS_MAX { more := pmm_alloc_pages(pages * 2) }
+            if have * 2 <= FAT_ENTS_MAX and fat_may_have(v, pages) != 0 { more := pmm_alloc_pages(pages * 2) }
             if more == 0 {
                 return 0 - ENOMEM
             }
@@ -1900,6 +1918,7 @@ proc fat_new_ent(v) {
             __memset(more + pages * FS_BLOCK, 0, pages * FS_BLOCK)
             pmm_free_range(__peek64(v + V_ENTS), pages)
             __poke64(v + V_ENTS, more)
+            fat_has_got(v, pages)
             __poke64(v + V_ENTRIES, have * 2)
         }
         idx := __peek64(v + FV_ENT_USED)
@@ -1913,7 +1932,7 @@ proc fat_new_ent(v) {
 
 proc fat_drop_ent(v, idx) {
     alloc e := fat_ent(v, idx)
-    if __peek8(e + E_NAME) == 0 { kfree(__peek64(e + E_LONG)) }
+    if __peek8(e + E_NAME) == 0 { fat_drop_name(v, __peek64(e + E_LONG)) }
     if __peek64(v + FV_CUR_DIR) == idx + 1 { __poke64(v + FV_CUR_DIR, 0) }
     __memset(e, 0, ENT_SIZE)
     __poke32(e + E_NEXT, __peek64(v + FV_ENT_FREE))
@@ -1942,18 +1961,99 @@ proc fat_unlink(v, idx) {
     return 0
 }
 
+# Room for names that an entry has no room for: pieces of 128, 256, 512 or 1024 bytes.
+# These are not from the kernel's heap, because there can be a great many. The first
+# piece of a page says which others are free. A page is in one of the lists at FV_NAMES
+# while it has room, and in the one at FV_FULL otherwise.
+alloc NP_NEXT          := 0
+alloc NP_AT            := 8               # where the address of this page is
+alloc NP_SIZE          := 16              # 128 << this
+alloc NP_FREE          := 24              # the first free piece, which has the next one's
+alloc NP_USED          := 32
+
+proc fat_name_page_out(page) {
+    alloc next := __peek64(page + NP_NEXT)
+    __poke64(__peek64(page + NP_AT), next)
+    if next != 0 { __poke64(next + NP_AT, __peek64(page + NP_AT)) }
+    return 0
+}
+
+proc fat_name_page_in(page, list) {
+    alloc next := __peek64(list)
+    __poke64(page + NP_NEXT, next)
+    __poke64(page + NP_AT, list)                # NP_NEXT is 0, so a page is a list too
+    if next != 0 { __poke64(next + NP_AT, page) }
+    __poke64(list, page)
+    return 0
+}
+
+# Returns 0 when there is no memory.
+proc fat_new_name(v, n) {
+    alloc k := 0
+    loop (128 << k) < n {
+        k += 1
+    }
+    alloc list := v + FV_NAMES + k * 8
+    alloc page := __peek64(list)
+    if page == 0 {
+        if fat_may_have(v, 1) != 0 { page := pmm_alloc_page() }
+        if page == 0 {
+            return 0
+        }
+        fat_has_got(v, 1)
+        __poke64(page + NP_SIZE, k)
+        __poke64(page + NP_FREE, 0)
+        __poke64(page + NP_USED, 0)
+        alloc at := page + (128 << k)
+        loop at < page + PAGE_SIZE {
+            __poke64(at, __peek64(page + NP_FREE))
+            __poke64(page + NP_FREE, at)
+            at += 128 << k
+        }
+        fat_name_page_in(page, list)
+    }
+    alloc p := __peek64(page + NP_FREE)
+    __poke64(page + NP_FREE, __peek64(p))
+    __poke64(page + NP_USED, __peek64(page + NP_USED) + 1)
+    if __peek64(p) == 0 {
+        fat_name_page_out(page)
+        fat_name_page_in(page, v + FV_FULL)
+    }
+    return p
+}
+
+proc fat_drop_name(v, p) {
+    if p == 0 {
+        return 0
+    }
+    alloc page := p & (0 - PAGE_SIZE)
+    if __peek64(page + NP_FREE) == 0 {
+        fat_name_page_out(page)
+        fat_name_page_in(page, v + FV_NAMES + __peek64(page + NP_SIZE) * 8)
+    }
+    __poke64(p, __peek64(page + NP_FREE))
+    __poke64(page + NP_FREE, p)
+    __poke64(page + NP_USED, __peek64(page + NP_USED) - 1)
+    if __peek64(page + NP_USED) == 0 {
+        fat_name_page_out(page)
+        pmm_free_page(page)
+        fat_has_got(v, -1)
+    }
+    return 0
+}
+
 # Returns 0 or an error.
-proc fat_set_name(e, name, len) {
+proc fat_set_name(v, e, name, len) {
     alloc keep := 0
     if len > ENT_NAME_MAX {
-        keep := kmalloc(len + 1)
+        keep := fat_new_name(v, len + 1)
         if keep == 0 {
             return 0 - ENOMEM
         }
         __memcpy(keep, name, len)
         __poke8(keep + len, 0)
     }
-    if __peek8(e + E_NAME) == 0 { kfree(__peek64(e + E_LONG)) }
+    if __peek8(e + E_NAME) == 0 { fat_drop_name(v, __peek64(e + E_LONG)) }
     __memset(e + E_NAME, 0, ENT_NAME_MAX + 1)
     if keep == 0 {
         __memcpy(e + E_NAME, name, len)
@@ -1963,9 +2063,19 @@ proc fat_set_name(e, name, len) {
     return 0
 }
 
+# The same for a name that goes into directory `dir`. What nobody needs makes room.
+proc fat_name_for(v, e, name, len, dir) {
+    alloc r := fat_set_name(v, e, name, len)
+    if r == 0 - ENOMEM {
+        fat_forget(v, dir)
+        r := fat_set_name(v, e, name, len)
+    }
+    return r
+}
+
 # Entry e gets the name of entry t, which has none after that.
-proc fat_move_name(e, t) {
-    if __peek8(e + E_NAME) == 0 { kfree(__peek64(e + E_LONG)) }
+proc fat_move_name(v, e, t) {
+    if __peek8(e + E_NAME) == 0 { fat_drop_name(v, __peek64(e + E_LONG)) }
     __memcpy(e + E_NAME, t + E_NAME, ENT_NAME_MAX + 1)
     __memset(t + E_NAME, 0, ENT_NAME_MAX + 1)
     return 0
@@ -2087,7 +2197,7 @@ proc fat_read_dir(v, dir, name, units) {
             return idx
         }
         alloc e := fat_ent(v, idx)
-        if fat_set_name(e, name, len) != 0 {
+        if fat_set_name(v, e, name, len) != 0 {
             fat_drop_ent(v, idx)
             return 0 - ENOMEM
         }
@@ -2146,9 +2256,13 @@ proc fat_long_name(units, name) {
         if c == 47 {
             return 0
         }
+        if c < 32 or c == 127 { c := 0xFFFD }
         len += utf_put(name + len, c)
     }
     __poke8(name + len, 0)
+    if cstr_eq_omg(name, ".") != 0 or cstr_eq_omg(name, "..") != 0 {
+        return 0
+    }
     return len
 }
 
@@ -2177,7 +2291,7 @@ proc fat_plain_name(p, name) {
             alloc c := __peek8(p + i)
             if i == 0 and c == 5 { c := 0xE5 }
             if (small & 8) != 0 and c >= 65 and c <= 90 { c += 32 }
-            if c < 32 or c == 47 { c := 95 }
+            if c < 32 or c == 46 or c == 47 or c == 127 { c := 95 }
             if c >= 0x80 { c := fat_oem(c) }
             len += utf_put(name + len, c)
         }
@@ -2201,19 +2315,31 @@ proc fat_oem(c) {
     return utf_next(p, end)
 }
 
+# Take all that is below `dir` out of the table. A disk can have directories in each
+# other without an end, and the kernel's stack is small: so this goes down and up again
+# by the numbers in the entries.
 proc fat_drop_children(v, dir) {
-    loop __peek32(fat_ent(v, dir) + E_CHILD) != 0 {
-        alloc idx := __peek32(fat_ent(v, dir) + E_CHILD)
-        fat_drop_children(v, idx)
-        __poke32(fat_ent(v, dir) + E_CHILD, __peek32(fat_ent(v, idx) + E_NEXT))
-        fat_drop_ent(v, idx)
+    alloc at := dir
+    loop 1 {
+        alloc e := fat_ent(v, at)
+        if __peek32(e + E_CHILD) != 0 {
+            at := __peek32(e + E_CHILD)
+            continue
+        }
+        __poke8(e + E_LOADED, 0)
+        if at == dir {
+            break
+        }
+        alloc up := __peek32(e + E_PARENT)
+        __poke32(fat_ent(v, up) + E_CHILD, __peek32(e + E_NEXT))
+        fat_drop_ent(v, at)
+        at := up
     }
-    __poke8(fat_ent(v, dir) + E_LOADED, 0)
     return 0
 }
 
-# Make room in the table: forget what is in directories, except where somebody
-# is, has something open, or is on the way to `dir`.
+# Make room in the table: forget what is in directories, except in `dir` and on the way
+# to it, and where somebody is or has something open.
 proc fat_forget(v, dir) {
     alloc i := 0
     loop i < __peek64(v + FV_ENT_USED) {
@@ -2233,7 +2359,26 @@ proc fat_forget(v, dir) {
         }
         f := __peek64(f + OF_NEXT)
     }
-    fat_forget_in(v, 0)
+    i := __peek32(fat_ent(v, 0) + E_CHILD)
+    loop i != 0 {
+        alloc c := __peek32(fat_ent(v, i) + E_CHILD)
+        if c != 0 {
+            alloc keep := i == dir or __peek16(fat_ent(v, i) + E_HOLDS) != 0
+            loop c != 0 {
+                if __peek8(fat_ent(v, c) + E_KEEP) != 0 { keep := 1 }
+                c := __peek32(fat_ent(v, c) + E_NEXT)
+            }
+            if keep != 0 {
+                i := __peek32(fat_ent(v, i) + E_CHILD)
+                continue
+            }
+            fat_drop_children(v, i)
+        }
+        loop i != 0 and __peek32(fat_ent(v, i) + E_NEXT) == 0 {
+            i := __peek32(fat_ent(v, i) + E_PARENT)
+        }
+        if i != 0 { i := __peek32(fat_ent(v, i) + E_NEXT) }
+    }
     return 0
 }
 
@@ -2241,27 +2386,6 @@ proc fat_keep(v, idx) {
     loop idx != 0 {
         __poke8(fat_ent(v, idx) + E_KEEP, 1)
         idx := __peek32(fat_ent(v, idx) + E_PARENT)
-    }
-    return 0
-}
-
-proc fat_forget_in(v, dir) {
-    alloc idx := __peek32(fat_ent(v, dir) + E_CHILD)
-    loop idx != 0 {
-        if __peek32(fat_ent(v, idx) + E_CHILD) != 0 {
-            alloc keep := 0
-            alloc c := __peek32(fat_ent(v, idx) + E_CHILD)
-            loop c != 0 {
-                if __peek8(fat_ent(v, c) + E_KEEP) != 0 { keep := 1 }
-                c := __peek32(fat_ent(v, c) + E_NEXT)
-            }
-            if keep == 0 and __peek16(fat_ent(v, idx) + E_HOLDS) == 0 {
-                fat_drop_children(v, idx)
-            } else {
-                fat_forget_in(v, idx)
-            }
-        }
-        idx := __peek32(fat_ent(v, idx) + E_NEXT)
     }
     return 0
 }
@@ -2339,12 +2463,15 @@ proc fat_lengthen(v, dir) {
     }
     # fat_slot has just been at its last cluster.
     alloc last := __peek64(v + FV_CUR_C)
+    alloc left := __peek64(v + FV_LAST)
     loop 1 {
         alloc next := fat_get(v, last)
         if next == FAT_END {
             break
         }
-        if next < 2 {
+        left -= 1
+        if next < 2 or left == 0 {              # or it goes round
+            if next >= 0 { fat_damaged(v) }
             return 0 - EIO
         }
         last := next
@@ -2498,7 +2625,7 @@ proc fat_create(v, dir, name, len, kind) {
         idx := fat_new_ent(v)
     }
     r := idx
-    if idx > 0 { r := fat_set_name(fat_ent(v, idx), name, len) }
+    if idx > 0 { r := fat_name_for(v, fat_ent(v, idx), name, len, dir) }
     if r == 0 { r := fat_put_name(v, dir, name, len, like, 0) }
     kfree(like)
     if r < 0 {
@@ -2612,7 +2739,7 @@ proc fat_rename(v, idx, dir, name, len, there) {
         __memcpy(p + 11, like + 11, DS_SIZE - 11)
         __poke8(p + DS_CASE, letters)
         fat_mark(v, fat_slot_sec, 1, BH_THEN)
-        fat_move_name(e, t)
+        fat_move_name(v, e, t)
         if __peek32(t + E_KIND) == ENT_DIR { fat_pend(v, __peek32(t + E_CLUSTER), 0) }
         fat_unlink(v, there)
         fat_drop_ent(v, there)
@@ -2623,15 +2750,15 @@ proc fat_rename(v, idx, dir, name, len, there) {
         # with two names.
         alloc t := kcalloc(ENT_SIZE)
         r := 0 - ENOMEM
-        if t != 0 { r := fat_set_name(t, name, len) }
+        if t != 0 { r := fat_name_for(v, t, name, len, dir) }
         if r == 0 { r := fat_put_name(v, dir, name, len, like, short) }
         if r >= 0 {
             slot := r
             lfn := fat_lfn
-            fat_move_name(e, t)
+            fat_move_name(v, e, t)
             r := 0
         } elif t != 0 {
-            if __peek8(t + E_NAME) == 0 { kfree(__peek64(t + E_LONG)) }
+            if __peek8(t + E_NAME) == 0 { fat_drop_name(v, __peek64(t + E_LONG)) }
         }
         kfree(t)
     }
@@ -2789,11 +2916,20 @@ proc fat_probe(b, sectors) {
 
 proc fat_close_volume(v) {
     if __peek64(v + V_ENTS) != 0 {
-        fat_drop_children(v, 0)
         pmm_free_range(__peek64(v + V_ENTS), __peek64(v + V_ENTRIES) // ENT_PER_BLOCK)
     }
+    alloc i := FV_NAMES
+    loop i <= FV_FULL {
+        loop __peek64(v + i) != 0 {
+            alloc page := __peek64(v + i)
+            fat_name_page_out(page)
+            pmm_free_page(page)
+        }
+        i += 8
+    }
+    fat_has_got(v, 0 - __peek64(v + FV_PAGES))
     alloc bufs := __peek64(v + FV_BUFS)
-    alloc i := 0
+    i := 0
     loop bufs != 0 and i < __peek64(v + FV_NBUFS) {
         pmm_free_page(__peek64(bufs + i * BH_SIZE + BH_PAGE))
         i += 1
@@ -2829,6 +2965,7 @@ proc fat_mount(disk, lba, sectors) {
     __poke64(v + V_MARK, -1)
     __poke64(v + V_ENTRIES, FAT_ENTS_MIN)
     __poke64(v + V_ENTS, pmm_alloc_pages(FAT_ENTS_MIN // ENT_PER_BLOCK))
+    if __peek64(v + V_ENTS) != 0 { fat_has_got(v, __peek64(v + V_ENTRIES) // ENT_PER_BLOCK) }
     __poke64(v + V_BUF, pmm_alloc_pages(FS_BOUNCE))
     __poke64(v + V_PAGE, pmm_alloc_page())
     __poke64(v + FV_NBUFS, n)

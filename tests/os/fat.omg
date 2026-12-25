@@ -70,12 +70,14 @@ proc disk_room(d) { return disk_sectors }
 proc disk_mark_on(d) { return 0 }
 
 proc disk_io(d, writing, lba, n, buf) {
+    if fenced != 0 and hostile_place(writing, lba, n) == 0 { return 0 }
     if lba < 0 or n <= 0 or lba + n > disk_sectors { die("outside of the disk") }
     if disk_dead != 0 or (writing == 0 and disk_deaf != 0) {
         return 0
     }
     if writing == 0 {
         __memcpy(buf, disk_mem + lba * 512, n * 512)
+        if fenced != 0 { return hostile_read(lba, n, buf) }
         return 1
     }
     alloc stop := -1
@@ -999,6 +1001,12 @@ proc special_short_names() {
     again()
     check("and the letters are still small", cstr_eq_omg(fs_name(fs_find(root, omg_cstr("small.txt"))), "small.txt"))
     check("it is the other file", has_size(root, omg_cstr("small.txt"), 20))
+    # Eight spaces and a dot.
+    __memset(buf, 0, DS_SIZE)
+    __memset(buf, 32, 11)
+    __poke8(buf + 8, 46)
+    fat_plain_name(buf, back)
+    check("a name cannot be made of dots", cstr_eq_omg(back, "._"))
     return 0
 }
 
@@ -1116,6 +1124,25 @@ proc special_large() {
     again()
     check("when that is repaired it is there", has_size(root, omg_cstr("damaged/file"), 10))
 
+    # A disk that says something else when it is asked again: now the name takes more
+    # slots than there are.
+    v := fs_vol_of(root)
+    d := fs_find(root, omg_cstr("damaged"))
+    p := fat_slot(v, d & NODE_MASK, slot)
+    __memcpy(back, p, 3 * DS_SIZE)
+    __poke8(p + XP_NAME_LEN, 200)
+    __memcpy(xf_set, p, 3 * DS_SIZE)
+    __poke16(p + XS_SUM, xf_sum(3))
+    check("then it gets no other name", fs_rename_to(root, omg_cstr("damaged/file"), root, omg_cstr("elsewhere"), 1) == 0 - EIO)
+    make_file(root, omg_cstr("other"), 20)
+    check("nor does another file get its name", fs_rename_to(root, omg_cstr("other"), root, omg_cstr("damaged/file"), 1) == 0 - EIO)
+    check("and it is not deleted", fs_delete(root, omg_cstr("damaged/file")) == 0 - EIO)
+    __memcpy(fat_slot(v, d & NODE_MASK, slot), back, 3 * DS_SIZE)
+    check("until it says the same again", fs_rename_to(root, omg_cstr("other"), root, omg_cstr("damaged/file"), 1) == 0)
+    again()
+    check("which is all there is", has_size(root, omg_cstr("damaged/file"), 20) and fs_find(root, omg_cstr("other")) < 0)
+    make_file(root, omg_cstr("damaged/file"), 10)
+
     # Far after what was written, in pieces.
     f := of_open(root, omg_cstr("far"), 1)
     of_truncate(f, 1_100_000)
@@ -1190,6 +1217,69 @@ proc special_large() {
     check("and is deleted", fs_delete(root, omg_cstr("target")) == 0)
     again()
     return 0
+}
+
+# How many names a directory has.
+proc names_in(path) {
+    alloc l := List(fs_list(fs_find(root, omg_cstr(path))))
+    alloc n := l == 0 ? -1 : l.n
+    names_free(l)
+    return n
+}
+
+# A name of `len` bytes that starts with `path`, in `back`.
+proc long_name(path, len, nr) {
+    __memset(back, 120, len)
+    cstr_copy_omg(back, path, 100)
+    __poke8(back + cstr_len(back), 120)
+    fmt_dec(back + len - 3, 100 + nr)
+    return back
+}
+
+# The table and the names may take no more memory than they have by now.
+proc no_more_memory() {
+    pmm_total_pages := fat_pages << 3
+    alloc v := fs_vol_of(root)
+    return check("there is no more to be had", fat_may_have(v, 1) == 0)
+}
+
+proc special_little_memory() {
+    alloc total := pmm_total_pages
+    fs_mkdir(root, omg_cstr("many"))
+    fs_mkdir(root, omg_cstr("here"))
+    alloc i := 0
+    loop i < 90 {
+        make_file(root, long_name("many/", 250, i), 0)
+        i += 1
+    }
+    make_file(root, omg_cstr("here/one"), 5)
+    make_file(root, omg_cstr("here/two"), 5)
+    again()
+    alloc v := fs_vol_of(root)
+    alloc few := __peek64(v + FV_PAGES)
+    check("both directories", names_in("many") == 90 and names_in("here") == 2)
+    check("long names take pages", __peek64(v + FV_PAGES) >= few + 6)
+    alloc own := __peek64(v + FV_PAGES) - __peek64(v + V_ENTRIES) // ENT_PER_BLOCK
+    no_more_memory()
+    make_file(root, long_name("here/", 110, 1), 5)
+    check("a long name makes room for itself", fs_find(root, long_name("here/", 110, 1)) >= 0)
+    check("the pages of others are given back", __peek64(v + FV_PAGES) - __peek64(v + V_ENTRIES) // ENT_PER_BLOCK <= own - 5)
+    check("and what is there is there once", names_in("here") == 3)
+    pmm_total_pages := total
+    check("the others can be read again", names_in("many") == 90)
+    no_more_memory()
+    check("another name makes room too", fs_rename_to(root, omg_cstr("here/one"), root, long_name("here/", 240, 2), 0) == 0)
+    check("the others are there once", names_in("here") == 3 and fs_find(root, omg_cstr("here/one")) < 0)
+    pmm_total_pages := total
+    check("with the same in it", has_size(root, long_name("here/", 240, 2), 5))
+    alloc dir := fs_find(root, omg_cstr("many"))
+    alloc l := List(fs_list(dir))
+    i := 0
+    loop i < l.n {
+        if fs_delete(dir, names_text(l, i)) != 0 { die("a file could not be deleted") }
+        i += 1
+    }
+    return names_free(l)
 }
 
 # Where in its sector the set of a file starts.
@@ -1316,6 +1406,7 @@ proc run_special() {
 
     # What not all of them have.
     if __peek64(fs_vol_of(root) + FV_BITS) == XF_BITS { special_large() } else { special_short_names() }
+    special_little_memory()
 
     # Memory runs out while a file gets a long name. It has one name in the end.
     __memset(path2, 110, 100)
@@ -1450,7 +1541,8 @@ proc main(stack) {
     alloc count := __peek64(stack)
     if count < 3 { die("usage: see the start of tests/os/fat.omg") }
     alloc what := __peek8(__peek64(args + 8))
-    disk_open(__peek64(args + 16), 1 + (what == 100))
+    fenced := what == 104 or what == 119
+    disk_open(__peek64(args + 16), 1 + (what == 100 or fenced != 0))
     buf := sys_mmap(M_ROOM + 8192, -1, 0x22)
     back := sys_mmap(M_ROOM + 8192, -1, 0x22)
     path1 := sys_mmap(4096, -1, 0x22)
@@ -1473,9 +1565,15 @@ proc main(stack) {
         export_dir(root, path1)
         return detach() != 0
     }
+    if what == 119 {
+        return run_worst() != 0
+    }
     seed := parse(__peek64(args + 24)) << 32
     if what == 100 {
         return run_damaged(parse(__peek64(args + 32)))
+    }
+    if what == 104 {
+        return run_hostile(parse(__peek64(args + 32)))
     }
     alloc cut := -1
     if what == 99 { cut := parse(__peek64(args + 40)) }
