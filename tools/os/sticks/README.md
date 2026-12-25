@@ -45,6 +45,7 @@ Tests: `tests/run.sh sticks`, and `tests/run.sh os-sticks` in a whole machine.
 
 ## What is missing
 
-- exFAT, and with it files above 4 GB.
+- Making a stick with exFAT. One that has it can be read and written, and files above
+  4 GB fit on it.
 - Another password for a stick that has one. `cryptsetup luksChangeKey` on Linux does that.
 - Erasing the files as well.

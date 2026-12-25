@@ -26,8 +26,8 @@ but what goes into the pipe.
 
 **A new stick has one partition with FAT32**, in a table of the old kind
 (MBR), because everything else can read that, up to 2 TiB. exFAT, which
-sticks above 32 GB are sold with, would hold files above 4 GB, but our
-kernel cannot read it.
+sticks above 32 GB are sold with, would hold files above 4 GB, and our
+kernel uses such sticks, but this does not make them yet.
 
 **An encrypted one is LUKS2 with FAT32 inside**, made in the same way as an
 encrypted disk. Linux opens it too. Windows and macOS do not, and the window

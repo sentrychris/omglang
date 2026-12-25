@@ -316,35 +316,91 @@ proc file_move(p, d, at, ubuf, n, writing) {
         r := text_read(p, d, pos, ubuf, n)
     } elif kind == FD_BLOCK {
         r := block_move(p, f, pos, ubuf, n, writing)
-    } else {
-        if writing != OF_READ and (__peek64(d + FD_FLAGS) & O_APPEND) != 0 {
-            pos := __peek64(f + OF_LEN)
-        }
-        if writing != OF_READ {
-            n := limit_write(p, pos, n)
-            if n < 0 {
-                if kind == FD_DISK { fs_leave() }
-                return n
-            }
-        }
+    } elif writing == OF_READ {
         r := of_move(f, pos, __peek64(p + P_AS), ubuf, n, writing, how)
-        if writing != OF_READ and r < n and (r > 0 or r == 0 - ENOSPC) {
-            # Written up to where the disk was full. There may be room now.
-            alloc done := max2(r, 0)
-            if fs_squeeze(__peek64(f + OF_VOL)) != 0 {
-                alloc more := of_move(f, pos + done, __peek64(p + P_AS), ubuf + done, n - done, writing, how)
-                if more > 0 { r := done + more }
-            }
+    } else {
+        alloc adds := (__peek64(d + FD_FLAGS) & O_APPEND) != 0
+        if adds { pos := __peek64(f + OF_LEN) }
+        n := limit_write(p, pos, n)
+        alloc old := __peek64(f + OF_LEN)
+        if n < 0 {
+            old := n
+        } elif n > 0 and of_far(f, pos) != 0 {
+            old := 0 - EFAULT
+            if copy_from_user(__peek64(p + P_AS), __peek64(p + P_BUF), ubuf, 1) != 0 { old := file_fill(p, f, pos) }
+            if adds { pos := __peek64(f + OF_LEN) }
         }
-        if r > 0 and writing != OF_READ and (__peek64(d + FD_FLAGS) & O_DSYNC) != 0 {
+        r := old
+        if old >= 0 {
+            r := of_move(f, pos, __peek64(p + P_AS), ubuf, n, writing, how)
+            if r < n and (r > 0 or r == 0 - ENOSPC) {
+                # Written up to where the disk was full. There may be room now.
+                alloc done := max2(r, 0)
+                if fs_squeeze(__peek64(f + OF_VOL)) != 0 {
+                    alloc more := of_move(f, pos + done, __peek64(p + P_AS), ubuf + done, n - done, writing, how)
+                    if more > 0 { r := done + more }
+                }
+            }
+            if r <= 0 and __peek64(f + OF_LEN) > old { of_truncate(f, old) }
+        }
+        if r > 0 and (__peek64(d + FD_FLAGS) & O_DSYNC) != 0 {
             alloc safe := of_settle(f)
             if safe != 0 { r := safe }
         }
     }
-    if r > 0 and at < 0 {
+    # In the meantime it may have been closed, by another thread.
+    if r > 0 and at < 0 and __peek64(d + FD_FILE) == f {
         __poke64(d + FD_POS, pos + r)
     }
     if kind == FD_DISK { fs_leave() }
+    return r
+}
+
+# Write the zeros up to `pos`, but for the last piece. That can take minutes, so others
+# get the lock after each piece, and the program can be ended. Returns with the lock,
+# as it was called: the length that the file has again if what follows fails, or an
+# error.
+proc file_fill(p, f, pos) {
+    alloc old := __peek64(f + OF_LEN)
+    alloc moves := __peek64(f + OF_MOVES)
+    alloc r := of_fill(f, pos)
+    __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+    loop r > 0 {
+        fs_leave()
+        sched_yield()
+        fs_enter()
+        if __peek64(f + OF_MOVES) != moves {
+            # Somebody else has written to it, and that stays.
+            old := __peek64(f + OF_LEN)
+            moves := __peek64(f + OF_MOVES)
+        }
+        r := __peek64(p + P_KILL) != 0 ? 0 - EINTR : of_fill(f, pos)
+    }
+    if __peek64(f + OF_REFS) == 1 {
+        # Another thread has closed it, and nobody else has it open.
+        of_put(f)
+        return 0 - EBADF
+    }
+    __poke64(f + OF_REFS, __peek64(f + OF_REFS) - 1)
+    if r == 0 {
+        return old
+    }
+    if __peek64(f + OF_LEN) > old { of_truncate(f, old) }
+    return r
+}
+
+# ftruncate for an open file. exFAT can leave zeros out at the end.
+proc file_set_len(p, f, len) {
+    fs_enter()
+    alloc v := __peek64(f + OF_VOL)
+    alloc old := __peek64(f + OF_LEN)
+    if __peek64(v + V_KIND) == VOL_FAT and __peek64(v + FV_BITS) != XF_BITS { old := file_fill(p, f, len - 1) }
+    alloc r := old
+    if old >= 0 {
+        r := of_truncate(f, len)
+        if r != 0 and __peek64(f + OF_LEN) > old and len > old { of_truncate(f, old) }
+    }
+    fs_leave()
     return r
 }
 
@@ -1085,6 +1141,7 @@ proc statfs_put(p, v, ustat) {
     alloc size := __peek64(st + 128 + 16)
     __poke64(st, 0x02474D4F)                    # what kind: "OMG", 2
     if __peek64(v + V_KIND) == VOL_FAT { __poke64(st, 0x4D44) }
+    if __peek64(v + V_KIND) == VOL_FAT and __peek64(v + FV_BITS) == XF_BITS { __poke64(st, 0x2011BAB0) }
     __poke64(st + 8, size)
     __poke64(st + 16, __udiv(__peek64(st + 128), size))
     __poke64(st + 24, __udiv(__peek64(st + 128 + 8), size))
@@ -1117,13 +1174,13 @@ proc sys_truncate(p, upath, len) {
             r := of_open(__peek64(p + P_CWD), path, 0)
         }
     }
+    fs_leave()
     if r > 0 {
         alloc f := r
-        r := of_truncate(f, len)
+        r := file_set_len(p, f, len)
         alloc saved := of_put(f)
         if r == 0 { r := saved }
     }
-    fs_leave()
     return r
 }
 
@@ -1138,10 +1195,7 @@ proc sys_truncate_fd(p, fd, len) {
     if limit_length(p, len) != 0 {
         return 0 - EFBIG
     }
-    fs_enter()
-    alloc r := of_truncate(__peek64(d + FD_FILE), len)
-    fs_leave()
-    return r
+    return file_set_len(p, __peek64(d + FD_FILE), len)
 }
 
 # Everything on the volume of a file.

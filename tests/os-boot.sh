@@ -67,6 +67,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 require_native_toolchain
 
 cd "$REPO_ROOT"
+# shellcheck source=tests/os/exfat.sh
+source tests/os/exfat.sh
 
 OSB_W="$TMPDIR_TEST/os-boot"
 OSB_QEMU="${QEMU:-qemu-system-x86_64}"
@@ -1715,6 +1717,47 @@ assert_eq "a file from the other disk is there" "Welcome to OMG OS." "$(head -n 
 rm -f "$osb_d/stick/readme.txt"
 mv "$osb_d/linux/Straße nach Köln/smile 😀" "$osb_d/linux/Straße nach Köln/smile __"    # as mtools says it
 assert_eq "and Linux finds everything else as it should be" "" "$(diff -r "$osb_d/linux" "$osb_d/stick" 2>&1 | head -n 5)"
+
+# The same with a memory card, which has exFAT.
+if exfat_tools; then
+    rm -rf "$osb_d/linux" "$osb_d/stick"
+    mkdir -p "$osb_d/linux" "$osb_d/stick"
+    cp "$osb_d/hello.omg" "$osb_d/linux/hello.txt"
+    truncate -s 99M "$osb_d/part.img"
+    truncate -s 100M "$osb_d/card.img"
+    printf 'label: dos\nstart=2048,type=7\n' | sfdisk -q "$osb_d/card.img"
+    mkfs.exfat -L "Karte 1" "$osb_d/part.img" >/dev/null 2>&1
+    dd if="$osb_d/part.img" of="$osb_d/card.img" bs=1M seek=1 conv=notrunc,sparse status=none
+    osb_monitor "drive_add 0 if=none,id=card,format=raw,file=$osb_d/card.img"
+    osb_monitor "device_add usb-storage,id=st4,drive=card,bus=usb.0"
+    osb_wait '^\[TERM\] sdc1, 99 MiB, exFAT, Karte_1 is at /media/Karte_1$'
+    assert_eq "a card with exFAT turns up as well" "0" "$?"
+    osb_type "cp /hello.omg /media/Karte_1/hello.txt"
+    osb_type "ufat change /media/Karte_1"
+    osb_wait '^\[TERM\] change ok$' 2
+    assert_eq "the program does the same there" "0" "$?"
+    osb_type "ufat list /media/Karte_1"
+    osb_wait '^\[TERM\] list ok$' 2
+    assert_eq "and reads it" "0" "$?"
+    osb_type "ufat mounts /media/Karte_1"
+    osb_wait '^\[TERM\] /dev/sdc1 /media/Karte_1 exfat rw 0 0$'
+    assert_eq "/proc/mounts calls it as Linux does" "0" "$?"
+    sleep 2
+    osb_monitor "device_del st4"
+    osb_wait '^\[TERM\] /media/Karte_1 was pulled out$'
+    "$osb_d/ufat" change "$osb_d/linux" >/dev/null
+    dd if="$osb_d/card.img" of="$osb_d/part.img" bs=1M skip=1 status=none
+    osb_out=$(fsck.exfat -n "$osb_d/part.img" 2>&1)
+    assert_eq "fsck.exfat finds nothing wrong on it" "0" "$?"
+    assert_contains "and says so" "clean" "$osb_out"
+    assert_eq "nor does the map of its clusters have anything wrong" "" "$(exfat_look_at_map "$osb_d/part.img")"
+    exfat_take_out "$osb_d/part.img" "$osb_d/stick"
+    assert_eq "and another reader finds what Linux makes" "" "$(diff -r "$osb_d/linux" "$osb_d/stick" 2>&1 | head -n 5)"
+elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+    fail "exfatprogs and sleuthkit are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is not there"
+else
+    echo "  (exFAT skipped: exfatprogs or sleuthkit is not installed)"
+fi
 
 # Linux changes something, and then it is pulled out while it is being written to.
 echo "changed on Linux" > "$osb_d/hello.txt"

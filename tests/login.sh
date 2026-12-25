@@ -169,7 +169,7 @@ lg_same crypt "passwords are kept as Linux keeps them"
 lg_same files "people and groups are added, changed and removed"
 assert_eq "nobody else can read the passwords" "600 644 644" \
     "$(cd "$LG/files/etc" && stat -c %a shadow passwd group | tr '\n' ' ' | sed 's/ $//')"
-assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/back\slash]' "$("$LG/bin/users_test" sticks 2>&1)"
+assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/back\slash, /media/LARGE]' "$("$LG/bin/users_test" sticks 2>&1)"
 lg_same service "the service does what it may do, and nothing else"
 assert_eq "and writes the files that it was asked to" "$(printf 'address 10.0.0.5/24\nlayout = "fr"\nlayout = "fr"')" \
     "$(cd "$LG/service/root" && cat etc/network etc/login/omg/desktop.toml home/ada/.config/omg/desktop.toml)"

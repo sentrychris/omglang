@@ -1,0 +1,1049 @@
+# tools/os/kernel/exfat.omg
+#
+# exFAT (raw-mode x86-64): what USB sticks and memory cards above 32 GB are sold
+# with. It is a kind of FAT with files of more than 4 GB. The cache, open files,
+# the table of entries and the order in which things are written are those of
+# fat.omg, which calls the procs here where a volume has FV_BITS 64. What is
+# different on the disk:
+#
+#   - A map with a bit for every cluster says which are in use. The FAT does not.
+#   - A file whose clusters all lie one after another says so in its entry, and
+#     the FAT is not used for it. In memory that is its "run": how many there are,
+#     or 0 when the FAT has to be asked.
+#   - A name takes a set of slots: one with the times, one with the place and the
+#     length, and one for every 15 characters. A checksum covers all of them.
+#   - A file can be longer than what was ever written to it. The rest is zeros.
+#   - A directory has a length, in the entry that it has in the one above.
+#
+# A set that fits into one sector is put into one, so that a disk that is pulled out
+# has all of it or nothing. Of a longer one, for names from 211 characters on, that is
+# so for the first two slots, which are all that changes when a file does.
+
+alloc XF_BITS          := 64
+
+# Kinds of slots. Without the highest bit it is not in use, and 0 is the end.
+alloc XF_MAP           := 0x81
+alloc XF_CAPITALS      := 0x82
+alloc XF_LABEL         := 0x83
+alloc XF_FILE          := 0x85
+alloc XF_PLACE         := 0xC0
+alloc XF_NAME          := 0xC1
+alloc XF_NOTHING       := 0x05
+
+# The slot with the times.
+alloc XS_MORE          := 1               # u8: how many slots after it belong to it
+alloc XS_SUM           := 2               # u16
+alloc XS_ATTR          := 4               # u16
+alloc XS_MADE          := 8               # u32: date and time as in FAT
+alloc XS_TIME          := 12
+alloc XS_READ          := 16
+alloc XS_MADE_TENTH    := 20              # u8: what comes to that, in 10 ms
+alloc XS_TENTH         := 21
+alloc XS_MADE_ZONE     := 22              # u8: bit 7, and quarters of an hour from UTC
+alloc XS_ZONE          := 23
+alloc XS_READ_ZONE     := 24
+# The one with the place, after it.
+alloc XP_FLAGS         := 33              # u8: 1, and 2 when the FAT is not used
+alloc XP_NAME_LEN      := 35              # u8
+alloc XP_HASH          := 36              # u16, of the name in capitals
+alloc XP_VALID         := 40              # u64: what was written, the rest is zeros
+alloc XP_CLUSTER       := 52              # u32
+alloc XP_LEN           := 56              # u64
+
+alloc XF_SET_MAX       := 32              # slots. A file with the longest name has 19
+alloc XF_PER_SLOT      := 15              # characters
+alloc XF_SLOTS_MAX     := 8_388_608       # 256 MiB, the largest directory there can be
+alloc XF_TABLE_PAGES   := 32              # a u16 for each of 65,536 characters
+
+# === The Map ================================================================
+
+# Take cluster c, or give it back. Returns 1, or 0 when that is how it is already or
+# when the map cannot be read.
+proc xf_mark(v, c, on) {
+    alloc i := c - 2
+    alloc sec := __peek64(v + FV_MAP) + (i >> 12)
+    alloc p := fat_sec(v, sec, 1, FAT_READ, 0)
+    if p == 0 {
+        return 0
+    }
+    p += (i & 4095) >> 3
+    if ((__peek8(p) >> (i & 7)) & 1) == on {
+        return 0
+    }
+    __poke8(p, __peek8(p) ^ (1 << (i & 7)))
+    fat_mark(v, sec, 1, BH_FIRST)
+    return 1
+}
+
+# The first free cluster from c on, up to `last`, or 0, or -1.
+proc xf_search(v, c, last) {
+    loop c <= last {
+        alloc i := c - 2
+        alloc p := fat_sec(v, __peek64(v + FV_MAP) + (i >> 12), 1, FAT_READ, FAT_AHEAD)
+        if p == 0 {
+            return -1
+        }
+        alloc end := c + 4096 - (i & 4095)
+        if end > last + 1 { end := last + 1 }
+        loop c < end {
+            i := (c - 2) & 4095
+            if (i & 63) == 0 and __peek64(p + (i >> 3)) == -1 {
+                c += 64
+            } elif ((__peek8(p + (i >> 3)) >> (i & 7)) & 1) == 0 {
+                return c
+            } else {
+                c += 1
+            }
+        }
+    }
+    return 0
+}
+
+# How many clusters are free, -1 when the map cannot be read.
+proc xf_count(v) {
+    alloc all := __peek64(v + FV_LAST) - 1
+    alloc free := 0
+    alloc i := 0
+    loop i < all {
+        alloc p := fat_sec(v, __peek64(v + FV_MAP) + (i >> 12), 1, FAT_READ, FAT_AHEAD)
+        if p == 0 {
+            return -1
+        }
+        alloc end := i + 4096
+        if end > all { end := all }
+        loop i < end {
+            alloc x := __peek64(p + ((i & 4095) >> 3)) ^ (-1)
+            if end - i < 64 { x := x & ((1 << (end - i)) - 1) }
+            # The ones in x, by adding neighbours up.
+            x := x - (__lsr(x, 1) & 0x5555555555555555)
+            x := (x & 0x3333333333333333) + (__lsr(x, 2) & 0x3333333333333333)
+            x := (x + __lsr(x, 4)) & 0x0F0F0F0F0F0F0F0F
+            free += __lsr(x * 0x0101010101010101, 56)
+            i += 64
+        }
+    }
+    return free
+}
+
+# Give back n clusters from c on, which no entry on the disk has any more.
+proc xf_give_back(v, c, n) {
+    alloc i := 0
+    loop i < n and c + i <= __peek64(v + FV_LAST) {
+        fat_free(v, c + i)
+        i += 1
+    }
+    return 0
+}
+
+# === Clusters of a File =====================================================
+
+alloc xf_run           := 0               # what the run is after xf_add
+
+# One more cluster for something that starts with `first` and whose last one is
+# `prev`, both 0 when it has none yet. Returns the cluster or an error.
+#
+# When it does not lie right after the others, the FAT has to say from now on where
+# all of them are. Until the entry on the disk says so too, nobody looks there.
+proc xf_add(v, first, run, prev) {
+    alloc c := fat_find(v, prev)
+    if c < 0 {
+        return c
+    }
+    if xf_mark(v, c, 1) == 0 {
+        return 0 - EIO
+    }
+    if prev == 0 {
+        xf_run := 1
+    } elif run != 0 and c == prev + 1 {
+        xf_run := run + 1
+    } else {
+        alloc k := first
+        loop run != 0 and k < prev {
+            if fat_set(v, k, k + 1) == 0 {
+                return 0 - EIO
+            }
+            k += 1
+        }
+        if fat_set(v, c, FAT_END) == 0 {
+            return 0 - EIO
+        }
+        if run != 0 {
+            if fat_set(v, prev, c) == 0 { return 0 - EIO }
+        } elif fat_put_after(v, prev, c) != 0 {
+            return 0 - EIO
+        }
+        xf_run := 0
+    }
+    fat_taken(v, c)
+    return c
+}
+
+# Make a file longer. What comes to it are zeros, which takes clusters and nothing else.
+proc xf_grow(f, len) {
+    alloc old := __peek64(f + OF_LEN)
+    alloc c := fat_reach(f, __lsr(len - 1, __peek64(__peek64(f + OF_VOL) + FV_SHIFT)))
+    if c <= 0 {
+        fat_truncate(f, old)                    # those that came to it go again
+        return c
+    }
+    __poke64(f + OF_LEN, len)
+    return of_changed(f)
+}
+
+# === Sets of Slots ==========================================================
+
+alloc xf_set           := 0               # room for the largest one
+
+# Copy the n slots from `slot` on to xf_set. Returns 1, or 0 when they are not there.
+proc xf_get_set(v, dir, slot, n) {
+    alloc k := 0
+    loop k < n {
+        alloc p := fat_slot(v, dir, slot + k)
+        if p == 0 {
+            return 0
+        }
+        __memcpy(xf_set + k * DS_SIZE, p, DS_SIZE)
+        k += 1
+    }
+    return 1
+}
+
+# Write the first `some` of the n slots in xf_set, with a new checksum. Returns 0 or
+# an error.
+proc xf_put_set(v, dir, slot, n, some) {
+    __poke16(xf_set + XS_SUM, xf_sum(n))
+    alloc k := 0
+    loop k < some {
+        alloc p := fat_slot(v, dir, slot + k)
+        if p == 0 {
+            return 0 - EIO
+        }
+        __memcpy(p, xf_set + k * DS_SIZE, DS_SIZE)
+        fat_mark(v, fat_slot_sec, 1, BH_THEN)
+        k += 1
+    }
+    return 0
+}
+
+proc xf_sum(n) {
+    alloc sum := 0
+    alloc i := 0
+    loop i < n * DS_SIZE {
+        if i != XS_SUM and i != XS_SUM + 1 {
+            sum := (((sum & 1) << 15) + (sum >> 1) + __peek8(xf_set + i)) & 0xFFFF
+        }
+        i += 1
+    }
+    return sum
+}
+
+# The same for a name in fat_units, in capitals.
+proc xf_hash(v) {
+    alloc sum := 0
+    alloc i := 0
+    loop i < fat_count {
+        alloc c := fat_upper(__peek16(fat_units + i * 2), __peek64(v + FV_CAPITALS))
+        sum := (((sum & 1) << 15) + (sum >> 1) + (c & 255)) & 0xFFFF
+        sum := (((sum & 1) << 15) + (sum >> 1) + (c >> 8)) & 0xFFFF
+        i += 1
+    }
+    return sum
+}
+
+# How many slots the file in xf_set takes with its name. A set can have more, of kinds
+# that are not known here. They stay as they are and go where the file goes.
+proc xf_known() {
+    return 2 + (__peek8(xf_set + XP_NAME_LEN) + XF_PER_SLOT - 1) // XF_PER_SLOT
+}
+
+# Whether what is in xf_set is a file with a name.
+proc xf_good_set(n) {
+    if __peek8(xf_set + DS_SIZE) != XF_PLACE or __peek8(xf_set + XP_NAME_LEN) == 0 {
+        return 0
+    }
+    alloc names := xf_known()
+    if n < names or xf_sum(n) != __peek16(xf_set + XS_SUM) {
+        return 0
+    }
+    alloc k := 2
+    loop k < n {
+        alloc kind := __peek8(xf_set + k * DS_SIZE)
+        # From 0xE0 on are those that may be passed over.
+        if (k < names and kind != XF_NAME) or (k >= names and kind < 0xE0) {
+            return 0
+        }
+        k += 1
+    }
+    return 1
+}
+
+# Where unit u of the name is in a set.
+proc xf_unit_at(u) {
+    return xf_set + (2 + u // XF_PER_SLOT) * DS_SIZE + 2 + (u % XF_PER_SLOT) * 2
+}
+
+# When something was changed, as time_pack has it, or 0.
+proc xf_time(stamp, tenth, zone) {
+    alloc seconds := fat_time(stamp >> 16, stamp & 0xFFFF)
+    if seconds == 0 {
+        return 0
+    }
+    if tenth > 199 { tenth := 0 }
+    if (zone & 0x80) != 0 {
+        alloc quarters := zone & 0x7F
+        if quarters >= 64 { quarters -= 128 }
+        seconds -= quarters * 900
+    }
+    return time_pack(seconds + tenth // 100, (tenth % 100) * 10_000_000)
+}
+
+# The other way round, into xf_set.
+proc xf_put_time(when) {
+    alloc seconds := time_seconds(when)
+    alloc stamp := fat_stamp(seconds)
+    __poke32(xf_set + XS_TIME, stamp)
+    __poke32(xf_set + XS_READ, stamp)
+    __poke8(xf_set + XS_TENTH, (seconds & 1) * 100 + time_nanos(when) // 10_000_000)
+    __poke8(xf_set + XS_ZONE, 0x80)
+    __poke8(xf_set + XS_READ_ZONE, 0x80)
+    return 0
+}
+
+# What the table says about entry e, into xf_set.
+proc xf_describe(e) {
+    __poke16(xf_set + XS_ATTR, __peek8(e + E_ATTR))
+    __poke8(xf_set + XP_FLAGS, 1 | ((__peek32(e + E_RUN) != 0) << 1))
+    __poke64(xf_set + XP_VALID, __peek64(e + E_VALID))
+    __poke32(xf_set + XP_CLUSTER, __peek32(e + E_CLUSTER))
+    __poke64(xf_set + XP_LEN, __peek64(e + E_SIZE))
+    return 0
+}
+
+# Put what the table says about an entry on the disk. Returns 0 or an error.
+proc xf_write_entry(v, idx) {
+    alloc e := fat_ent(v, idx)
+    alloc n := __peek8(e + E_LFN) + 1
+    if (__peek32(e + E_SLOT) & 15) == 15 {
+        alloc r := xf_move_set(v, idx)
+        if r != 0 and r != 0 - ENOSPC { return r }
+    }
+    if xf_get_set(v, __peek32(e + E_PARENT), __peek32(e + E_SLOT), n) == 0 {
+        return 0 - EIO
+    }
+    xf_describe(e)
+    xf_put_time(__peek64(e + E_MTIME))
+    return xf_put_set(v, __peek32(e + E_PARENT), __peek32(e + E_SLOT), n, 2)
+}
+
+# Another system may have put the first two slots of a set into two sectors, and then
+# they cannot be changed at once. Such a set goes to where they can. For a moment it is
+# there twice. Returns 0 or an error.
+proc xf_move_set(v, idx) {
+    alloc e := fat_ent(v, idx)
+    alloc dir := __peek32(e + E_PARENT)
+    alloc slot := __peek32(e + E_SLOT)
+    alloc n := __peek8(e + E_LFN) + 1
+    alloc new := xf_free_slots(v, dir, n)
+    if new < 0 {
+        return new
+    }
+    if xf_get_set(v, dir, slot, n) == 0 {
+        return 0 - EIO
+    }
+    alloc r := xf_put_set(v, dir, new, n, n)
+    if r == 0 { r := fat_commit(v) }
+    if r != 0 {
+        return r
+    }
+    __poke32(e + E_SLOT, new)
+    return xf_erase(v, dir, slot, n - 1)
+}
+
+# What fat_update does: the clusters, the length and the time of an open file.
+proc xf_update(f) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc idx := __peek64(f + OF_ENT)
+    alloc e := fat_ent(v, idx)
+    alloc len := __peek64(f + OF_LEN)
+    alloc first := __peek64(f + OF_FIRST)
+    alloc run := __peek64(f + OF_RUN)
+    alloc need := __lsr(len + (1 << __peek64(v + FV_SHIFT)) - 1, __peek64(v + FV_SHIFT))
+    alloc rest := 0
+    alloc more := 0
+    if first != 0 and (need == 0 or run > need) {
+        # The length alone says how many it has, so there may not be others.
+        rest := first + need
+        if run != 0 { more := run - need }
+        run := (run != 0) * need
+        if need == 0 { first := 0 }
+        __poke64(f + OF_FIRST, first)
+        __poke64(f + OF_RUN, run)
+        fat_lose_place(f)
+    }
+    __poke32(e + E_CLUSTER, first)
+    __poke32(e + E_RUN, run)
+    __poke64(e + E_SIZE, len)
+    __poke64(e + E_VALID, __peek64(f + OF_VALID))
+    __poke64(e + E_MTIME, __peek64(f + OF_WHEN))
+    __poke8(e + E_ATTR, __peek8(e + E_ATTR) | DA_ARCHIVE)
+    alloc r := xf_write_entry(v, idx)
+    if r == 0 { fat_pend(v, rest, more) }
+    return r
+}
+
+# === Directories ============================================================
+
+proc xf_read_dir(v, dir, name, units) {
+    alloc r := xf_read_slots(v, dir, name, units)
+    if r == 0 and __peek8(fat_ent(v, dir) + E_SKIPPED) != 0 {
+        ser_puts("[FS] /")
+        ser_puts_cstr(v + V_NAME)
+        ser_puts(": something in a directory is damaged and not shown. The disk should be checked.\n")
+    }
+    return r
+}
+
+proc xf_read_slots(v, dir, name, units) {
+    alloc slot := 0
+    __poke8(fat_ent(v, dir) + E_SKIPPED, 0)
+    loop slot < XF_SLOTS_MAX {
+        alloc p := fat_slot(v, dir, slot)
+        if p == 0 {
+            if fat_slot_end != 0 { break }
+            return 0 - EIO
+        }
+        alloc kind := __peek8(p)
+        if kind == 0 {
+            break
+        }
+        slot += 1
+        if kind != XF_FILE {
+            if dir == 0 and kind >= 0x80 { xf_system(v, p) }
+            # One of the kinds that nobody may ignore, and that is not known here.
+            if (kind & 0xE0) == 0x80 and (kind > XF_LABEL or kind < XF_MAP) { fat_give_up(v, ": something on it is not known here.") }
+            continue
+        }
+        alloc n := __peek8(p + XS_MORE) + 1
+        # Until it is known to be a file with a name.
+        alloc skipped := __peek8(fat_ent(v, dir) + E_SKIPPED)
+        __poke8(fat_ent(v, dir) + E_SKIPPED, 1)
+        if n < 3 or n > XF_SET_MAX {
+            continue
+        }
+        if xf_get_set(v, dir, slot - 1, n) == 0 {
+            if fat_slot_end != 0 { break }
+            return 0 - EIO
+        }
+        if xf_good_set(n) == 0 {
+            continue
+        }
+        __memset(units, 0, 1024)
+        alloc u := 0
+        loop u < __peek8(xf_set + XP_NAME_LEN) {
+            __poke16(units + u * 2, __peek16(xf_unit_at(u)))
+            u += 1
+        }
+        alloc len := fat_long_name(units, name)
+        if len == 0 or cstr_eq_omg(name, ".") != 0 or cstr_eq_omg(name, "..") != 0 {
+            continue
+        }
+        __poke8(fat_ent(v, dir) + E_SKIPPED, skipped)
+        alloc attr := __peek16(xf_set + XS_ATTR) & 0x37
+        alloc is_dir := (attr & DA_DIR) != 0
+        alloc cluster := __peek32(xf_set + XP_CLUSTER)
+        alloc size := __peek64(xf_set + XP_LEN)
+        alloc valid := __peek64(xf_set + XP_VALID)
+        alloc shift := __peek64(v + FV_SHIFT)
+        alloc last := __peek64(v + FV_LAST)
+        alloc run := 0
+        alloc bad := size < 0 or size > (last - 1) << shift or ((size == 0) != (cluster == 0))
+        if is_dir and (size & ((1 << shift) - 1)) != 0 { bad := 1 }
+        if cluster != 0 and (cluster < 2 or cluster > last) { bad := 1 }
+        if bad == 0 and cluster != 0 {
+            if is_dir and fat_above(v, dir, cluster) { bad := 1 }
+            if (__peek8(xf_set + XP_FLAGS) & 2) != 0 {
+                run := __lsr(size + (1 << shift) - 1, shift)
+                if cluster + run - 1 > last { bad := 1 }
+            }
+        }
+        if bad != 0 {
+            fat_damaged(v)
+            cluster := 0
+            size := 0
+            run := 0
+        }
+        if valid < 0 or valid > size or is_dir { valid := size }
+        alloc idx := fat_new_ent(v)
+        if idx < 0 {
+            return idx
+        }
+        alloc e := fat_ent(v, idx)
+        if fat_set_name(e, name, len) != 0 {
+            fat_drop_ent(v, idx)
+            return 0 - ENOMEM
+        }
+        __poke32(e + E_KIND, ENT_FILE)
+        if is_dir { __poke32(e + E_KIND, ENT_DIR) }
+        __poke64(e + E_SIZE, size)
+        __poke64(e + E_VALID, valid)
+        __poke64(e + E_MTIME, xf_time(__peek32(xf_set + XS_TIME), __peek8(xf_set + XS_TENTH), __peek8(xf_set + XS_ZONE)))
+        __poke32(e + E_MODE, fat_mode(attr))
+        __poke32(e + E_CLUSTER, cluster)
+        __poke32(e + E_RUN, run)
+        __poke32(e + E_SLOT, slot - 1)
+        __poke8(e + E_LFN, n - 1)
+        __poke8(e + E_ATTR, attr)
+        fat_link(v, dir, idx)
+        slot += n - 1
+    }
+    return 0
+}
+
+# What the topmost directory has besides files.
+proc xf_system(v, p) {
+    alloc kind := __peek8(p)
+    if kind == XF_MAP and (__peek8(p + 1) & 1) == 0 {
+        __poke64(v + FV_MAP_AT, __peek32(p + 20))
+        __poke64(v + FV_MAP_LEN, __peek64(p + 24))
+    } elif kind == XF_CAPITALS {
+        __poke64(v + FV_CAPS_SUM, __peek32(p + 4))
+        __poke64(v + FV_CAPS_AT, __peek32(p + 20))
+        __poke64(v + FV_CAPS_LEN, __peek64(p + 24))
+    } elif kind == XF_LABEL {
+        xf_label(p, v + FV_LABEL)
+    }
+    return 0
+}
+
+# What the volume is called, as FAT has it: 11 characters, and a NUL.
+proc xf_label(p, out) {
+    alloc n := __peek8(p + 1)
+    if n > 11 { n := 11 }
+    __memset(out, 0, 12)
+    loop n > 0 {
+        n -= 1
+        alloc c := __peek16(p + 2 + n * 2)
+        if c >= 127 { c := 95 }
+        __poke8(out + n, c)
+    }
+    return 0
+}
+
+# The same for the partition in row r that nobody has mounted. The boot sector is in b,
+# and the first sector of the topmost directory comes there, which has the name.
+proc xf_look_label(r, b) {
+    alloc at := __peek32(b + 88) + ((__peek32(b + 96) - 2) << __peek8(b + 109))
+    if disk_io(__peek64(r + PA_DISK), 0, __peek64(r + PA_LBA) + at, 1, b) == 0 {
+        return 0
+    }
+    alloc p := b
+    loop p < b + 512 {
+        if __peek8(p) == 0 {
+            break
+        }
+        if __peek8(p) == XF_LABEL {
+            return xf_label(p, r + PA_LABEL)
+        }
+        p += DS_SIZE
+    }
+    return 0
+}
+
+# n slots in a row for a new set, in a directory that is made longer if it takes
+# that. Returns the first or an error.
+proc xf_free_slots(v, dir, n) {
+    alloc slot := 0
+    alloc have := 0
+    alloc ended := 0
+    loop slot < XF_SLOTS_MAX {
+        alloc p := fat_slot(v, dir, slot)
+        if p == 0 {
+            if fat_slot_end == 0 { return 0 - EIO }
+            alloc r := xf_lengthen(v, dir)
+            if r != 0 {
+                return r
+            }
+            continue
+        }
+        if __peek8(p) == 0 { ended := 1 }
+        if ended == 0 and __peek8(p) >= 0x80 {
+            have := 0
+        } elif have == 0 and ((slot & 15) == 15 or (n <= 16 and (slot & 15) + n > 16)) {
+            # It would not be in one sector, or its first two slots would not.
+            if ended != 0 {
+                __memset(p, 0, DS_SIZE)
+                __poke8(p, XF_NOTHING)
+                fat_mark(v, fat_slot_sec, 1, BH_THEN)
+            }
+        } else {
+            # After the end there may be anything.
+            if ended != 0 and __peek8(p) != 0 {
+                __memset(p, 0, DS_SIZE)
+                fat_mark(v, fat_slot_sec, 1, BH_THEN)
+            }
+            have += 1
+            if have == n {
+                if ended != 0 { fat_end_slot(v, dir, slot + 1) }
+                return slot + 1 - n
+            }
+        }
+        slot += 1
+    }
+    return 0 - ENOSPC
+}
+
+# One more cluster of empty slots.
+proc xf_lengthen(v, dir) {
+    alloc e := fat_ent(v, dir)
+    alloc first := __peek32(e + E_CLUSTER)
+    alloc run := __peek32(e + E_RUN)
+    alloc size := 1 << __peek64(v + FV_SHIFT)
+    alloc last := 0
+    if run != 0 {
+        last := first + run - 1
+    } elif first != 0 {
+        # As many as its length says, and the topmost one has no length. When a disk
+        # was pulled out there can be one more, which belongs to nothing from now on.
+        alloc left := -1
+        if dir != 0 { left := __lsr(__peek64(e + E_SIZE), __peek64(v + FV_SHIFT)) - 1 }
+        last := first
+        loop left != 0 {
+            alloc next := fat_get(v, last)
+            if next == FAT_END and dir == 0 {
+                break
+            }
+            if next < 2 or next == FAT_END {
+                if next >= 0 { fat_damaged(v) }
+                return 0 - EIO
+            }
+            last := next
+            left -= 1
+        }
+    }
+    alloc c := xf_add(v, first, run, last)
+    if c < 0 {
+        return c
+    }
+    run := xf_run
+    alloc r := fat_clear(v, c)
+    if r != 0 {
+        return r
+    }
+    if first == 0 { __poke32(e + E_CLUSTER, c) }
+    if dir == 0 {
+        return 0
+    }
+    __poke32(e + E_RUN, run)
+    __poke64(e + E_SIZE, __peek64(e + E_SIZE) + size)
+    __poke64(e + E_VALID, __peek64(e + E_SIZE))
+    return xf_write_entry(v, dir)
+}
+
+# Put a name into directory `dir`, with the rest of the first two slots from `like`,
+# and `extra` slots of kinds not known here that begin `from` slots after it. Returns
+# the first slot, with fat_lfn telling how many come after it, or an error.
+proc xf_put_name(v, dir, name, len, like, from, extra) {
+    alloc r := fat_check_name(name, len)
+    if r != 0 {
+        return r
+    }
+    alloc names := 2 + (fat_count + XF_PER_SLOT - 1) // XF_PER_SLOT
+    alloc n := names + extra
+    if n > XF_SET_MAX {
+        return 0 - ENAMETOOLONG
+    }
+    alloc slot := xf_free_slots(v, dir, n)
+    if slot < 0 {
+        return slot
+    }
+    __memset(xf_set, 0, XF_SET_MAX * DS_SIZE)
+    __memcpy(xf_set, like, 2 * DS_SIZE)
+    __poke8(xf_set, XF_FILE)
+    __poke8(xf_set + XS_MORE, n - 1)
+    __poke8(xf_set + DS_SIZE, XF_PLACE)
+    __poke8(xf_set + XP_NAME_LEN, fat_count)
+    __poke16(xf_set + XP_HASH, xf_hash(v))
+    alloc k := 2
+    loop k < names {
+        __poke8(xf_set + k * DS_SIZE, XF_NAME)
+        k += 1
+    }
+    __memcpy(xf_set + names * DS_SIZE, like + from * DS_SIZE, extra * DS_SIZE)
+    alloc u := 0
+    loop u < fat_count {
+        __poke16(xf_unit_at(u), __peek16(fat_units + u * 2))
+        u += 1
+    }
+    r := xf_put_set(v, dir, slot, n, n)
+    if r != 0 {
+        return r
+    }
+    fat_lfn := n - 1
+    return slot
+}
+
+# What fat_erase does for a file that is deleted: with what the slots that are not known
+# here have on the disk.
+proc xf_erase_all(v, dir, slot, more) {
+    alloc last := __peek64(v + FV_LAST)
+    alloc shift := __peek64(v + FV_SHIFT)
+    if xf_get_set(v, dir, slot, more + 1) == 0 {
+        return 0 - EIO
+    }
+    alloc r := xf_erase(v, dir, slot, more)
+    alloc k := xf_known()
+    loop r == 0 and k <= more {
+        alloc p := xf_set + k * DS_SIZE
+        alloc c := __peek32(p + 20)
+        alloc run := __peek64(p + 24)
+        k += 1
+        if (__peek8(p + 1) & 1) == 0 or c < 2 or c > last or run <= 0 or run > (last - 1) << shift {
+            continue
+        }
+        run := __lsr(run + (1 << shift) - 1, shift)
+        if (__peek8(p + 1) & 2) == 0 {
+            fat_pend(v, c, 0)
+        } elif c + run - 1 <= last {
+            fat_pend(v, c, run)
+        }
+    }
+    return r
+}
+
+proc xf_erase(v, dir, slot, more) {
+    alloc s := slot
+    loop s <= slot + more {
+        alloc p := fat_slot(v, dir, s)
+        if p == 0 {
+            return 0 - EIO
+        }
+        __poke8(p, __peek8(p) & 0x7F)
+        fat_mark(v, fat_slot_sec, 1, BH_THEN)
+        s += 1
+    }
+    return 0
+}
+
+# === Making and Renaming ====================================================
+
+# What fat_create does.
+proc xf_create(v, dir, name, len, kind) {
+    alloc r := fat_begin(v)
+    if r == 0 { r := fat_load_dir(v, dir) }
+    if r != 0 {
+        return r
+    }
+    alloc like := kcalloc(2 * DS_SIZE)
+    if like == 0 {
+        return 0 - ENOMEM
+    }
+    alloc idx := fat_new_ent(v)
+    if idx == 0 - ENOMEM {
+        fat_forget(v, dir)
+        idx := fat_new_ent(v)
+    }
+    if idx < 0 {
+        kfree(like)
+        return idx
+    }
+    alloc e := fat_ent(v, idx)
+    alloc cluster := 0
+    __poke32(e + E_KIND, kind)
+    __poke64(e + E_MTIME, fat_round_time(v, time_now()))
+    __poke8(e + E_ATTR, DA_ARCHIVE)
+    r := fat_set_name(e, name, len)
+    if r == 0 and kind == ENT_DIR {
+        __poke8(e + E_ATTR, DA_DIR)
+        cluster := xf_add(v, 0, 0, 0)
+        r := cluster
+        if cluster > 0 {
+            __poke32(e + E_CLUSTER, cluster)
+            __poke32(e + E_RUN, 1)
+            __poke64(e + E_SIZE, 1 << __peek64(v + FV_SHIFT))
+            __poke64(e + E_VALID, 1 << __peek64(v + FV_SHIFT))
+            r := fat_clear(v, cluster)
+        }
+    }
+    if r == 0 {
+        __memset(xf_set, 0, 2 * DS_SIZE)
+        xf_describe(e)
+        xf_put_time(__peek64(e + E_MTIME))
+        __poke32(xf_set + XS_MADE, __peek32(xf_set + XS_TIME))
+        __poke8(xf_set + XS_MADE_TENTH, __peek8(xf_set + XS_TENTH))
+        __poke8(xf_set + XS_MADE_ZONE, 0x80)
+        __memcpy(like, xf_set, 2 * DS_SIZE)
+        r := xf_put_name(v, dir, name, len, like, 0, 0)
+    }
+    kfree(like)
+    if r < 0 {
+        fat_drop_ent(v, idx)
+        if cluster > 0 { fat_pend(v, cluster, 1) }
+        return r
+    }
+    __poke32(e + E_MODE, fat_mode(__peek8(e + E_ATTR)))
+    __poke32(e + E_SLOT, r)
+    __poke8(e + E_LFN, fat_lfn)
+    __poke8(e + E_LOADED, kind == ENT_DIR)
+    fat_link(v, dir, idx)
+    return idx
+}
+
+# What fat_rename does.
+proc xf_rename(v, idx, dir, name, len, there) {
+    alloc r := fat_begin(v)
+    if r != 0 {
+        return r
+    }
+    alloc e := fat_ent(v, idx)
+    alloc old_dir := __peek32(e + E_PARENT)
+    alloc old_slot := __peek32(e + E_SLOT)
+    alloc old_more := __peek8(e + E_LFN)
+    alloc like := kcalloc(XF_SET_MAX * DS_SIZE)
+    if like == 0 {
+        return 0 - ENOMEM
+    }
+    r := 0 - EIO
+    if xf_get_set(v, old_dir, old_slot, old_more + 1) != 0 { r := 0 }
+    __memcpy(like, xf_set, XF_SET_MAX * DS_SIZE)
+    alloc from := xf_known()
+    alloc extra := old_more + 1 - from
+    alloc others := 0
+    alloc slot := 0
+    alloc more := 0
+    if there == idx { there := -1 }
+    if r == 0 and there >= 0 {
+        slot := __peek32(fat_ent(v, there) + E_SLOT)
+        more := __peek8(fat_ent(v, there) + E_LFN)
+        if xf_get_set(v, dir, slot, more + 1) == 0 { r := 0 - EIO }
+        others := more + 1 - xf_known()
+    }
+    if r == 0 and there >= 0 and extra == 0 and others == 0 and (slot & 15) == 15 {
+        # The set that has the name has to be where it can be changed at once.
+        r := xf_move_set(v, there)
+        if r == 0 - ENOSPC { r := 0 }
+        slot := __peek32(fat_ent(v, there) + E_SLOT)
+        if r == 0 and xf_get_set(v, dir, slot, more + 1) == 0 { r := 0 - EIO }
+    }
+    if r != 0 {
+        kfree(like)
+        return r
+    }
+    alloc one := dir == old_dir and ((old_slot + old_more) >> 4) == (old_slot >> 4)
+    if there >= 0 and extra == 0 and others == 0 {
+        # The set that has the name already gets the other file. That is in one
+        # sector, so at every moment one of the two files has this name.
+        alloc t := fat_ent(v, there)
+        __memcpy(xf_set + XS_ATTR, like + XS_ATTR, DS_SIZE - XS_ATTR)
+        __poke8(xf_set + XP_FLAGS, __peek8(like + XP_FLAGS))
+        __memcpy(xf_set + XP_VALID, like + XP_VALID, 2 * DS_SIZE - XP_VALID)
+        r := xf_put_set(v, dir, slot, more + 1, 2)
+        if r == 0 {
+            fat_move_name(e, t)
+            if __peek32(t + E_KIND) == ENT_DIR { fat_pend(v, __peek32(t + E_CLUSTER), __peek32(t + E_RUN)) }
+            fat_unlink(v, there)
+            fat_drop_ent(v, there)
+        }
+        if (slot >> 4) != (old_slot >> 4) { one := 0 }
+    } else {
+        # First what may fail, and then what is changed: a file must not end up
+        # with two names.
+        alloc t := kcalloc(ENT_SIZE)
+        r := 0 - ENOMEM
+        if t != 0 { r := fat_set_name(t, name, len) }
+        if r == 0 { r := xf_put_name(v, dir, name, len, like, from, extra) }
+        if r >= 0 and there >= 0 {
+            # The new one has to be there before the old one is gone.
+            alloc old := fat_ent(v, there)
+            alloc err := fat_commit(v)
+            if err == 0 { err := xf_erase_all(v, dir, slot, more) }
+            if err == 0 {
+                if __peek32(old + E_KIND) == ENT_DIR { fat_pend(v, __peek32(old + E_CLUSTER), __peek32(old + E_RUN)) }
+                fat_unlink(v, there)
+                fat_drop_ent(v, there)
+            } else {
+                r := err
+            }
+        }
+        if r >= 0 {
+            slot := r
+            more := fat_lfn
+            fat_move_name(e, t)
+            r := 0
+        } elif t != 0 {
+            if __peek8(t + E_NAME) == 0 { kfree(__peek64(t + E_LONG)) }
+        }
+        kfree(t)
+        if (slot >> 4) != (old_slot >> 4) or ((slot + more) >> 4) != (slot >> 4) { one := 0 }
+    }
+    kfree(like)
+    if r < 0 {
+        return r
+    }
+    fat_unlink(v, idx)
+    fat_link(v, dir, idx)
+    __poke32(e + E_SLOT, slot)
+    __poke8(e + E_LFN, more)
+    # For a moment it has both names, unless all of it is in one sector.
+    if one == 0 { r := fat_commit(v) }
+    if r == 0 { r := xf_erase(v, old_dir, old_slot, old_more) }
+    if r == 0 { r := fat_commit(v) }
+    return r
+}
+
+# === Mounting ===============================================================
+
+# Whether a boot sector is that of an exFAT volume of at most `sectors` sectors.
+# Returns XF_BITS or 0.
+proc xf_probe(b, sectors) {
+    if __peek16(b + 510) != 0xAA55 or __peek64(b + 3) != 0x2020205441465845 {
+        return 0
+    }
+    # Version 1, sectors of 512 bytes, clusters of 32 MiB at most, one FAT.
+    if __peek8(b + 105) != 1 or __peek8(b + 108) != 9 or __peek8(b + 109) > 16 or __peek8(b + 110) != 1 {
+        return 0
+    }
+    alloc total := __peek64(b + 72)
+    alloc fat := __peek32(b + 80)
+    alloc size := __peek32(b + 84)
+    alloc data := __peek32(b + 88)
+    alloc clusters := __peek32(b + 92)
+    alloc root := __peek32(b + 96)
+    if total <= 0 or total > sectors or fat < 24 or fat + size > data {
+        return 0
+    }
+    if clusters == 0 or clusters > 0x0FFFFFF0 or data + (clusters << __peek8(b + 109)) > total {
+        return 0
+    }
+    if (clusters + 2) * 4 > size * 512 or root < 2 or root > clusters + 1 {
+        return 0
+    }
+    return XF_BITS
+}
+
+# What fat_read_boot does.
+proc xf_read_boot(v) {
+    alloc sum := 0
+    alloc s := 0
+    alloc p := 0
+    # The first eleven sectors have a checksum, which the twelfth is full of.
+    loop s < 11 {
+        p := fat_sec(v, s, 1, FAT_READ, 32)
+        if p == 0 {
+            return 0
+        }
+        alloc i := 0
+        loop i < 512 {
+            if s != 0 or (i != 106 and i != 107 and i != 112) {
+                sum := (((sum & 1) << 31) + (sum >> 1) + __peek8(p + i)) & 0xFFFFFFFF
+            }
+            i += 1
+        }
+        s += 1
+    }
+    p := fat_sec(v, 11, 1, FAT_READ, 0)
+    if p == 0 {
+        return 0
+    }
+    if __peek32(p) != sum {
+        return 0
+    }
+    alloc b := fat_sec(v, 0, 1, FAT_READ, 0)
+    if b == 0 {
+        return 0
+    }
+    __poke64(v + V_SECTORS, __peek64(b + 72))
+    __poke64(v + FV_BITS, XF_BITS)
+    __poke64(v + FV_FAT, __peek32(b + 80))
+    __poke64(v + FV_FAT_SIZE, __peek32(b + 84))
+    __poke64(v + FV_DATA, __peek32(b + 88))
+    __poke64(v + FV_SPC, 1 << __peek8(b + 109))
+    __poke64(v + FV_SHIFT, 9 + __peek8(b + 109))
+    __poke64(v + FV_LAST, __peek32(b + 92) + 1)
+    __poke64(v + FV_CUR_C, __peek32(b + 96))
+    __poke64(v + FV_FREE, -1)
+    __poke64(v + FV_NEXT, 2)
+    __poke64(v + FV_UNCLEAN, (__peek16(b + 106) >> 1) & 1)
+    return 1
+}
+
+# After the topmost directory has been read: the map and the capitals, which are
+# files without a name. Without them nothing can be written. Returns 0 when there is
+# no memory.
+proc xf_ready(v) {
+    alloc c := __peek64(v + FV_MAP_AT)
+    alloc clusters := __peek64(v + FV_LAST) - 1
+    alloc need := __lsr(((clusters + 7) >> 3) + (1 << __peek64(v + FV_SHIFT)) - 1, __peek64(v + FV_SHIFT))
+    alloc ok := __peek64(v + FV_MAP_LEN) >= (clusters + 7) >> 3 and c >= 2 and c + need - 1 <= clusters + 1
+    alloc k := 0
+    loop ok != 0 and k < need {
+        # Every formatter puts it in one piece.
+        alloc next := fat_get(v, c + k)
+        if next != c + k + 1 and (k + 1 < need or next != FAT_END) { ok := 0 }
+        k += 1
+    }
+    if ok == 0 {
+        __poke64(v + FV_FREE, 0)
+        fat_give_up(v, ": its map of free space is damaged.")
+    } else {
+        __poke64(v + FV_MAP, fat_place(v, c))
+    }
+    alloc table := pmm_alloc_pages(XF_TABLE_PAGES)
+    if table == 0 {
+        return 0
+    }
+    if xf_capitals(v, table) == 0 {
+        pmm_free_range(table, XF_TABLE_PAGES)
+        fat_give_up(v, ": its table of capitals is damaged.")
+    } else {
+        __poke64(v + FV_CAPITALS, table)
+    }
+    return 1
+}
+
+# Fill the table with the capital of every character. On the disk, 0xFFFF and a number
+# stand for that many characters that are their own.
+proc xf_capitals(v, table) {
+    alloc len := __peek64(v + FV_CAPS_LEN)
+    alloc c := __peek64(v + FV_CAPS_AT)
+    if len < 256 or len > 131072 or (len & 1) != 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < 65536 {
+        __poke16(table + i * 2, i)
+        i += 1
+    }
+    alloc sum := 0
+    alloc at := 0
+    alloc char := 0
+    alloc skips := 0
+    loop at < len {
+        alloc in_cluster := at & ((1 << __peek64(v + FV_SHIFT)) - 1)
+        if at != 0 and in_cluster == 0 { c := fat_get(v, c) }
+        if c < 2 or c > __peek64(v + FV_LAST) {
+            return 0
+        }
+        alloc p := fat_sec(v, fat_place(v, c) + (in_cluster >> 9), 1, FAT_READ, 16)
+        if p == 0 {
+            return 0
+        }
+        i := 0
+        loop i < 512 and at < len {
+            alloc x := __peek16(p + i)
+            sum := (((sum & 1) << 31) + (sum >> 1) + (x & 255)) & 0xFFFFFFFF
+            sum := (((sum & 1) << 31) + (sum >> 1) + (x >> 8)) & 0xFFFFFFFF
+            if skips != 0 {
+                char += x
+                skips := 0
+            } elif x == 0xFFFF and at + 2 < len {
+                skips := 1
+            } elif char < 65536 {
+                __poke16(table + char * 2, x)
+                char += 1
+            }
+            i += 2
+            at += 2
+        }
+    }
+    return sum == __peek64(v + FV_CAPS_SUM)
+}

@@ -417,7 +417,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
 `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`, `checksum.omg`,
 `fstree.omg`, `fsfree.omg`, `fsents.omg`, `fsdisk.omg`, `files.omg`,
-`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `mount.omg`, `memfs.omg`, `blockdev.omg`, `e1000.omg`,
+`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `exfat.omg`, `mount.omg`, `memfs.omg`, `blockdev.omg`, `e1000.omg`,
 `igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `firewall.omg`, `vt.omg`, `draw.omg`, `console.omg`,
@@ -544,10 +544,13 @@ is known by a node number, the volume shifted left by 48 bits plus its number in
 that volume, so code outside `fs.omg` asks `fs_vol_of(node)`,
 `fs_name`, `fs_mode`, `fs_up` and so on, and does not take `fs_vol` for
 granted. FAT (`kernel/fat.omg`) has no copies to fall back on, so what keeps it
-safe is the order of writing, given at the top of that file. `tests/os/fat.sh`
+safe is the order of writing, given at the top of that file. exFAT is a FAT volume
+whose `FV_BITS` are `XF_BITS`: `fat.omg` calls `kernel/exfat.omg` where the two
+differ, so a change to one is a change to both. `tests/os/fat.sh`
 runs the same code as a Linux program on disk images, cuts the power at random
-places and has `fsck.fat` judge the result (`tests/run.sh os`); it needs
-`dosfstools` and `mtools`.
+places and has `fsck.fat` or `fsck.exfat` judge the result (`tests/run.sh os`); it
+needs `dosfstools` and `mtools`, and for exFAT `exfatprogs` and `sleuthkit`.
+`fsck.exfat` does not look at the map of clusters in use; `tests/os/exfat.sh` does.
 
 The installer is `tools/os/install/` (its README has the layout of an
 installed disk and the rules that keep other disks safe). On every system but
@@ -577,7 +580,7 @@ directions. `unlock.omg` runs before there is a system: it may use only what is 
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
 (about two minutes): it boots the image in QEMU and reads the kernel's
 self-test verdict from COM1. It needs `qemu-system-x86_64`
-(`apt-get install qemu-system-x86 ovmf dosfstools mtools fdisk cryptsetup-bin`) and skips itself without it. A new
+(`apt-get install qemu-system-x86 ovmf dosfstools mtools fdisk cryptsetup-bin exfatprogs sleuthkit`) and skips itself without it. A new
 kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or
 in the suite if it has to be driven from outside. Kernel options for
 tests come from the command line (`boot_opt("...")` in `hal.omg`).

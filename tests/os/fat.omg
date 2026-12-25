@@ -45,6 +45,7 @@ alloc disk_n           := 0
 alloc disk_writes      := 0               # commands so far
 alloc disk_cut         := -1
 alloc disk_dead        := 0
+alloc disk_deaf        := 0               # nothing can be read
 alloc disk_flushes     := 0
 
 # `how` is 1 when changes go to the file, and 2 when they are only made in memory.
@@ -70,7 +71,7 @@ proc disk_mark_on(d) { return 0 }
 
 proc disk_io(d, writing, lba, n, buf) {
     if lba < 0 or n <= 0 or lba + n > disk_sectors { die("outside of the disk") }
-    if disk_dead != 0 {
+    if disk_dead != 0 or (writing == 0 and disk_deaf != 0) {
         return 0
     }
     if writing == 0 {
@@ -215,9 +216,10 @@ proc m_some(kind) {
 
 proc m_find(up, name) {
     alloc i := 1
+    alloc capitals := __peek64(fs_vol_of(root) + FV_CAPITALS)
     loop i < M_MAX {
         alloc m := m_ptr(i)
-        if __peek64(m + M_USED) != 0 and __peek64(m + M_UP) == up and fat_same(m + M_NAME, cstr_len(m + M_NAME), name, cstr_len(name)) != 0 {
+        if __peek64(m + M_USED) != 0 and __peek64(m + M_UP) == up and fat_same(m + M_NAME, cstr_len(m + M_NAME), name, cstr_len(name), capitals) != 0 {
             return i
         }
         i += 1
@@ -660,6 +662,7 @@ proc run_random(count, cut) {
         if doing_what == 5 or doing_what == 6 { put("cut while something got another name\n") }
         attach()
         compare_after_cut()
+        go_on_after_cut()
         mount_drop(root, 1)
     }
     if heap_out != start_heap {
@@ -718,6 +721,39 @@ proc compare_after_cut() {
     return 0
 }
 
+# The disk can be used as before: every directory takes more names than it has room for.
+proc go_on_after_cut() {
+    alloc i := 0
+    doing := 0
+    loop i < M_MAX {
+        alloc dir := root
+        if i > 0 {
+            if __peek64(m_ptr(i) + M_USED) == 0 or __peek64(m_ptr(i) + M_DIR) == 0 { dir := -1 }
+            else {
+                m_path(i, path1)
+                dir := fs_find(root, path1)
+            }
+        }
+        alloc k := 0
+        loop dir >= 0 and k < 60 {
+            cstr_copy_omg(path2, "one more after the power has gone ", 100)
+            fmt_dec(path2 + cstr_len(path2), k % 30)
+            alloc r := 0
+            if k < 30 { r := fs_write(dir, path2, buf, 0) } else { r := fs_delete(dir, path2) }
+            if r < 0 and r != 0 - ENOSPC and (r != 0 - ENOENT or k < 30) {
+                wrong("nothing more can be written after a cut", i)
+                show("   it says", r)
+                k := 60
+            }
+            k += 1
+        }
+        i += 1
+    }
+    fs_sync_all()
+    if __peek64(fs_vol_of(root) + V_READONLY) != 0 { wrong("the disk is given up after a cut", 0) }
+    return 0
+}
+
 proc export_dir(dir, out) {
     alloc l := List(fs_list(dir))
     if l == 0 { die("a directory cannot be listed") }
@@ -772,9 +808,75 @@ proc read_all(dir, depth) {
     return 0
 }
 
+# The same for exFAT. There a checksum gives most mistakes away, so nearly always it
+# is made right again: what has it wrong is not looked at any further.
+proc damage_large() {
+    alloc fat := __peek32(disk_mem + 80) * 512
+    alloc data := __peek32(disk_mem + 88) * 512
+    # The slots that start a file or belong to the volume.
+    alloc list := sys_mmap(0x100000, -1, 0x22)
+    alloc n := 0
+    alloc at := data
+    loop at < disk_sectors * 512 and n < 0x20000 {
+        alloc kind := __peek8(disk_mem + at)
+        if (kind == 0x85 and __peek8(disk_mem + at + 32) == 0xC0) or (kind >= 0x81 and kind <= 0x83 and at < data + 0x100000) {
+            __poke64(list + n * 8, at)
+            n += 1
+        }
+        at += 32
+    }
+    alloc kind := rnd(4)
+    alloc right := rnd(8) != 0
+    alloc count := 1
+    if rnd(2) != 0 { count := 1 + rnd(50) }
+    loop count > 0 {
+        count -= 1
+        alloc what := kind
+        if kind == 3 { what := rnd(3) }
+        # Not often those of the volume, or nothing can be written to it.
+        alloc set := __peek64(list + rnd(n) * 8)
+        if rnd(8) != 0 {
+            loop __peek8(disk_mem + set) != 0x85 { set := __peek64(list + rnd(n) * 8) }
+        }
+        at := 64 + rnd(56)
+        if what == 1 { at := fat + rnd(3000) }
+        if what == 2 { at := set + rnd(32 * (1 + __peek8(disk_mem + set + 1) % 19)) }
+        if what == 2 and rnd(2) == 0 { at := set + 32 + rnd(32) }
+        alloc value := rnd(256)
+        if rnd(3) == 0 { value := rnd(4) }
+        if rnd(3) == 0 { value := __peek8(disk_mem + at) ^ (1 << rnd(8)) }
+        __poke8(disk_mem + at, value)
+        if what == 2 and right != 0 and __peek8(disk_mem + set) == 0x85 {
+            alloc slots := 1 + __peek8(disk_mem + set + 1) % XF_SET_MAX
+            __memcpy(xf_set, disk_mem + set, slots * 32)
+            __poke16(disk_mem + set + 2, xf_sum(slots))
+        }
+    }
+    # That of the first eleven sectors.
+    alloc sum := 0
+    at := 0
+    loop at < 11 * 512 {
+        if at != 106 and at != 107 and at != 112 {
+            sum := (((sum & 1) << 31) + (sum >> 1) + __peek8(disk_mem + at)) & 0xFFFFFFFF
+        }
+        at += 1
+    }
+    if right != 0 {
+        at := 0
+        loop at < 512 {
+            __poke32(disk_mem + 11 * 512 + at, sum)
+            at += 4
+        }
+    }
+    return 0
+}
+
 # Put wrong bytes into the first sector, the FAT or directories, one or many. That
 # does not change the image itself.
 proc damage() {
+    if __peek64(disk_mem + 3) == 0x2020205441465845 {
+        return damage_large()
+    }
     alloc res := __peek16(disk_mem + 14)
     alloc size := __peek16(disk_mem + 22)
     if size == 0 { size := __peek32(disk_mem + 36) }
@@ -812,6 +914,7 @@ proc damage() {
 }
 
 proc run_damaged(count) {
+    if xf_set == 0 { xf_set := kcalloc(XF_SET_MAX * DS_SIZE) }
     damage()
     quiet := 1
     model_init()
@@ -879,6 +982,278 @@ proc numbered(i) {
     return path1
 }
 
+proc special_short_names() {
+    # A name in small letters that is there as "SMALL.TXT" and a mark for that.
+    make_file(root, omg_cstr("SMALL.TXT"), 10)
+    alloc v := fs_vol_of(root)
+    alloc e := fs_ent(v, fs_find(root, omg_cstr("SMALL.TXT")) & NODE_MASK)
+    check("a name in capitals takes one slot", __peek8(e + E_LFN) == 0)
+    alloc slot := fat_slot(v, 0, __peek32(e + E_SLOT))
+    __poke8(slot + DS_CASE, 0x18)
+    fat_mark(v, fat_slot_sec, 1, BH_THEN)
+    fat_commit(v)
+    again()
+    check("small letters are seen", cstr_eq_omg(fs_name(fs_find(root, omg_cstr("small.txt"))), "small.txt"))
+    make_file(root, omg_cstr("new"), 20)
+    check("another file takes that name", fs_rename_to(root, omg_cstr("new"), root, omg_cstr("small.txt"), 1) == 0)
+    again()
+    check("and the letters are still small", cstr_eq_omg(fs_name(fs_find(root, omg_cstr("small.txt"))), "small.txt"))
+    check("it is the other file", has_size(root, omg_cstr("small.txt"), 20))
+    return 0
+}
+
+# What only exFAT has.
+proc special_large() {
+    alloc v := fs_vol_of(root)
+    alloc e := 0
+    alloc slot := 0
+    alloc i := 0
+
+    # Files that lie in one piece, and those that do not.
+    make_file(root, omg_cstr("one"), 50000)
+    alloc f := of_open(root, omg_cstr("one"), 0)
+    alloc g := of_open(root, omg_cstr("two"), 1)
+    if __peek64(v + FV_SPC) > 1 {
+        # Otherwise there are gaps by now, which are used first.
+        check("a file is in one piece", __peek64(f + OF_RUN) == __lsr(49999, __peek64(v + FV_SHIFT)) + 1)
+    }
+    of_move(g, 0, 0, buf, 100, OF_WRITE, 0)
+    loop i < 5 {
+        of_move(f, 50000 + i * 200000, 0, buf, 200000, OF_WRITE, 0)
+        of_move(g, 100 + i * 200000, 0, buf, 200000, OF_WRITE, 0)
+        i += 1
+    }
+    check("two that grow in turns are not", __peek64(f + OF_RUN) == 0 and __peek64(g + OF_RUN) == 0)
+    of_put(f)
+    of_put(g)
+    again()
+    f := of_open(root, omg_cstr("one"), 0)
+    of_move(f, 850000, 0, back, 200000, OF_READ, 0)
+    of_put(f)
+    check("and all of them is there", has_size(root, omg_cstr("one"), 1050000) and __memcmp(back, buf, 200000) == 0)
+    fs_delete(root, omg_cstr("one"))
+    fs_delete(root, omg_cstr("two"))
+
+    # Other systems leave the end of a file unwritten, and there may be anything.
+    v := fs_vol_of(root)
+    fill(buf, 60000)
+    fs_write(root, omg_cstr("part"), buf, 60000)
+    e := fs_ent(v, fs_find(root, omg_cstr("part")) & NODE_MASK)
+    __poke64(e + E_VALID, 21000)
+    xf_write_entry(v, fs_find(root, omg_cstr("part")) & NODE_MASK)
+    fat_commit(v)
+    again()
+    v := fs_vol_of(root)
+    f := of_open(root, omg_cstr("part"), 0)
+    __memset(back, 1, 60000)
+    check("all of it can be read", of_move(f, 0, 0, back, 60000, OF_READ, 0) == 60000)
+    check("what was written", __memcmp(back, buf, 21000) == 0)
+    __memset(buf + 21000, 0, 39000)
+    check("and then zeros", __memcmp(back + 21000, buf + 21000, 39000) == 0)
+    __memset(back, 1, 100)
+    of_move(f, 50000, 0, back, 100, OF_READ, 0)
+    check("also from the middle of them", __peek64(back) == 0 and __peek64(back + 92) == 0)
+    of_move(f, 40000, 0, buf, 1000, OF_WRITE, 0)
+    __memcpy(buf + 40000, buf, 1000)
+    check("the end stays where it is", __peek64(f + OF_LEN) == 60000 and __peek64(f + OF_VALID) == 41000)
+    of_put(f)
+    again()
+    fs_read(root, omg_cstr("part"), back, 70000)
+    check("what is written after them leaves them zeros", __memcmp(back, buf, 60000) == 0)
+
+    # Sets that other systems have put into two sectors go where they can be changed at
+    # once, and so does the one that takes the name of another.
+    split_set("split")
+    f := of_open(root, omg_cstr("split"), 0)
+    of_move(f, 0, 0, buf, 10, OF_WRITE, 0)
+    of_put(f)
+    check("a set in two sectors is moved", first_slot("split") != 15 and has_size(root, omg_cstr("split"), 10))
+    split_set("split")
+    make_file(root, omg_cstr("whole"), 20)
+    check("a file takes its name", fs_rename_to(root, omg_cstr("whole"), root, omg_cstr("split"), 1) == 0)
+    again()
+    check("and is moved as well", first_slot("split") != 15 and has_size(root, omg_cstr("split"), 20))
+    check("there is nothing else", fs_find(root, omg_cstr("whole")) < 0)
+
+    if __peek64(fs_vol_of(root) + V_SECTORS) < 10000 {
+        # Also when there is no room to move anything.
+        split_set("split")
+        make_file(root, omg_cstr("whole"), 30)
+        i := 0
+        loop r >= 0 or i < 100 {
+            if r < 0 { i := 100 }
+            r := make_file(root, numbered(i), i < 100 ? M_ROOM : 0)
+            i += 1
+        }
+        check("the disk is full", r == 0 - ENOSPC)
+        check("a file takes that name all the same", fs_rename_to(root, omg_cstr("whole"), root, omg_cstr("split"), 1) == 0)
+        again()
+        check("in the place it had", first_slot("split") == 15 and has_size(root, omg_cstr("split"), 30))
+        loop i > 0 {
+            i -= 1
+            fs_delete(root, numbered(i))
+        }
+    }
+
+    # A directory with something damaged in it looks empty and is not.
+    fs_mkdir(root, omg_cstr("damaged"))
+    make_file(fs_find(root, omg_cstr("damaged")), omg_cstr("file"), 10)
+    again()
+    v := fs_vol_of(root)
+    alloc d := fs_find(root, omg_cstr("damaged"))
+    slot := __peek32(fs_ent(v, fs_find(root, omg_cstr("damaged/file")) & NODE_MASK) + E_SLOT)
+    alloc p := fat_slot(v, d & NODE_MASK, slot)
+    __poke16(p + XS_SUM, __peek16(p + XS_SUM) ^ 1)
+    fat_mark(v, fat_slot_sec, 1, BH_THEN)
+    fat_commit(v)
+    again()
+    check("it cannot be deleted", fs_find(root, omg_cstr("damaged/file")) < 0 and fs_rmdir(root, omg_cstr("damaged")) == 0 - ENOTEMPTY)
+    v := fs_vol_of(root)
+    p := fat_slot(v, fs_find(root, omg_cstr("damaged")) & NODE_MASK, slot)
+    __poke16(p + XS_SUM, __peek16(p + XS_SUM) ^ 1)
+    fat_mark(v, fat_slot_sec, 1, BH_THEN)
+    fat_commit(v)
+    again()
+    check("when that is repaired it is there", has_size(root, omg_cstr("damaged/file"), 10))
+
+    # Far after what was written, in pieces.
+    f := of_open(root, omg_cstr("far"), 1)
+    of_truncate(f, 1_100_000)
+    __poke64(f + OF_VALID, 1000)
+    check("not much to fill", of_fill(f, 1_049_576) == 0 and of_fill(f, 1_049_577) == 1)
+    check("a piece of it", __peek64(f + OF_VALID) == 1000 + FILL_PIECE and __peek64(f + OF_LEN) == 1_100_000)
+    of_put(f)
+    fs_delete(root, omg_cstr("far"))
+
+    # Longer than FAT can have it. Most of that is never written.
+    alloc long := 4_800_000_000
+    f := of_open(root, omg_cstr("long"), 1)
+    of_move(f, 0, 0, buf, 1000, OF_WRITE, 0)
+    alloc r := of_truncate(f, long)
+    if __peek64(fs_vol_of(root) + V_SECTORS) * 512 > long {
+        check("a file has more than 4 GB", r == 0)
+        # As if all of it had been: the image is zeros there.
+        __poke64(f + OF_VALID, long - 5000)
+        check("and is written there", of_move(f, long - 5000, 0, buf, 7000, OF_WRITE, 0) == 7000)
+        of_put(f)
+        again()
+        f := of_open(root, omg_cstr("long"), 0)
+        check("it has that length", __peek64(f + OF_LEN) == long + 2000)
+        of_move(f, long - 6000, 0, back, 9000, OF_READ, 0)
+        check("and that is in it", __memcmp(back + 1000, buf, 7000) == 0 and __peek64(back) == 0)
+        of_put(f)
+    } else {
+        check("a file does not get larger than the disk", r == 0 - ENOSPC or r == 0 - EFBIG)
+        check("and is as it was", __peek64(f + OF_LEN) == 1000)
+        of_put(f)
+    }
+    fs_delete(root, omg_cstr("long"))
+
+    # Capitals of all alphabets, from the table that the volume brings.
+    make_file(root, omg_cstr("Ärger und Šest Ωμέγα Жук"), 5)
+    check("names are the same in capitals", has_size(root, omg_cstr("äRGER UND šEST ωΜΈΓΑ жУК"), 5))
+    check("but not without their dots", fs_find(root, omg_cstr("Arger und Šest Ωμέγα Жук")) < 0)
+
+    # Times: to 10 ms, and those of other systems with what they are off from UTC.
+    make_file(root, omg_cstr("time"), 5)
+    alloc node := fs_find(root, omg_cstr("time"))
+    fat_set_mtime(fs_vol_of(node), node & NODE_MASK, time_pack(1_700_000_001, 987_654_321))
+    again()
+    v := fs_vol_of(root)
+    e := fs_ent(v, fs_find(root, omg_cstr("time")) & NODE_MASK)
+    check("a time is kept", time_seconds(__peek64(e + E_MTIME)) == 1_700_000_001 and time_nanos(__peek64(e + E_MTIME)) == 980_000_000)
+    zone_of(v, e, 0x80 | 8)
+    e := fs_ent(fs_vol_of(root), fs_find(root, omg_cstr("time")) & NODE_MASK)
+    check("two hours east", time_seconds(__peek64(e + E_MTIME)) == 1_700_000_001 - 7200)
+    zone_of(fs_vol_of(root), e, 0x80 | (128 - 14))
+    e := fs_ent(fs_vol_of(root), fs_find(root, omg_cstr("time")) & NODE_MASK)
+    check("three and a half west", time_seconds(__peek64(e + E_MTIME)) == 1_700_000_001 + 12600)
+
+    # Slots of a kind that is not known here, with a cluster of their own.
+    make_file(root, omg_cstr("other"), 10)
+    make_file(root, omg_cstr("target"), 20)
+    add_unknown(omg_cstr("other"))
+    again()
+    check("a file with more to it is there", has_size(root, omg_cstr("other"), 10))
+    make_file(root, omg_cstr("other"), 3000)
+    check("it gets another name", fs_rename_to(root, omg_cstr("other"), root, omg_cstr("another one with a longer name"), 0) == 0)
+    check("and that of a file that is there", fs_rename_to(root, omg_cstr("another one with a longer name"), root, omg_cstr("target"), 1) == 0)
+    again()
+    v := fs_vol_of(root)
+    e := fs_ent(v, fs_find(root, omg_cstr("target")) & NODE_MASK)
+    slot := fat_slot(v, 0, __peek32(e + E_SLOT) + 3)
+    check("what is not known here went along", __peek8(slot) == 0xE1 and __peek64(slot + 24) == 400 and has_size(root, omg_cstr("target"), 3000))
+    check("and nothing else is there", fs_find(root, omg_cstr("other")) < 0 and fs_find(root, omg_cstr("another one with a longer name")) < 0)
+    make_file(root, omg_cstr("last"), 10)
+    check("another takes its name", fs_rename_to(root, omg_cstr("last"), root, omg_cstr("target"), 1) == 0)
+    # That the cluster is free again is what look_at_map in fat.sh finds out.
+    check("and is deleted", fs_delete(root, omg_cstr("target")) == 0)
+    again()
+    return 0
+}
+
+# Where in its sector the set of a file starts.
+proc first_slot(name) {
+    return __peek32(fs_ent(fs_vol_of(root), fs_find(root, omg_cstr(name)) & NODE_MASK) + E_SLOT) & 15
+}
+
+# A new file whose set starts in the last slot of a sector.
+proc split_set(name) {
+    make_file(root, omg_cstr(name), 5)
+    alloc v := fs_vol_of(root)
+    alloc e := fs_ent(v, fs_find(root, omg_cstr(name)) & NODE_MASK)
+    alloc n := __peek8(e + E_LFN) + 1
+    # Room for a set that takes more than one sector, so that it begins in the first.
+    alloc from := xf_free_slots(v, 0, 32) & (-16)
+    alloc old := __peek32(e + E_SLOT)
+    xf_get_set(v, 0, old, n)
+    alloc k := 0
+    loop k < 15 {
+        alloc p := fat_slot(v, 0, from + k)
+        if __peek8(p) == 0 { __poke8(p, XF_NOTHING) }
+        fat_mark(v, fat_slot_sec, 1, BH_THEN)
+        k += 1
+    }
+    xf_put_set(v, 0, from + 15, n, n)
+    xf_erase(v, 0, old, n - 1)
+    fat_commit(v)
+    again()
+    return check("the set is in two sectors", first_slot(name) == 15)
+}
+
+# File e of the topmost directory was changed at the same time by another clock.
+proc zone_of(v, e, zone) {
+    alloc slot := __peek32(e + E_SLOT)
+    alloc n := __peek8(e + E_LFN) + 1
+    xf_get_set(v, 0, slot, n)
+    __poke8(xf_set + XS_ZONE, zone)
+    xf_put_set(v, 0, slot, n, n)
+    fat_commit(v)
+    return again()
+}
+
+# Slot 0xE1 of file `name`, whose set is copied to where there is room for one more.
+proc add_unknown(name) {
+    alloc v := fs_vol_of(root)
+    alloc idx := fs_find(root, name) & NODE_MASK
+    alloc e := fs_ent(v, idx)
+    alloc slot := __peek32(e + E_SLOT)
+    alloc n := __peek8(e + E_LFN) + 1
+    alloc c := xf_add(v, 0, 0, 0)
+    alloc new := xf_free_slots(v, 0, n + 1)
+    xf_get_set(v, 0, slot, n)
+    __poke8(xf_set + 1, n)
+    __memset(xf_set + n * 32, 0, 32)
+    __poke8(xf_set + n * 32, 0xE1)
+    __poke8(xf_set + n * 32 + 1, 3)
+    __poke32(xf_set + n * 32 + 20, c)
+    __poke64(xf_set + n * 32 + 24, 400)
+    __poke64(v + FV_FREE, -1)
+    xf_put_set(v, 0, new, n + 1, n + 1)
+    xf_erase(v, 0, slot, n - 1)
+    return fat_commit(v)
+}
+
 proc run_special() {
     alloc x := omg_cstr("x")
     alloc b := omg_cstr("b")
@@ -904,6 +1279,34 @@ proc run_special() {
     of_put(f)
     check("and nothing is in another file", __memcmp(buf + 200, back + 200, 1800) == 0)
 
+    # A file in pieces cannot be made shorter when nothing can be read, and is all there.
+    make_file(root, omg_cstr("piece"), 100)
+    make_file(root, omg_cstr("wedge"), 100)
+    f := of_open(root, omg_cstr("piece"), 0)
+    alloc g := of_open(root, omg_cstr("wedge"), 0)
+    alloc i := 0
+    fill(buf, 160000)
+    loop i < 8 {
+        of_move(f, i * 20000, 0, buf + i * 20000, 20000, OF_WRITE, 0)
+        of_move(g, i * 20000, 0, buf, 20000, OF_WRITE, 0)
+        i += 1
+    }
+    of_put(f)
+    of_put(g)
+    again()
+    f := of_open(root, omg_cstr("piece"), 0)
+    disk_deaf := 1
+    r := of_truncate(f, 100)
+    disk_deaf := 0
+    check("a file is not made shorter without its FAT", r != 0 or __peek64(f + OF_LEN) == 100)
+    if r != 0 {
+        check("then it is as it was", __peek64(f + OF_LEN) == 160000 and of_move(f, 0, 0, back, 160000, OF_READ, 0) == 160000)
+        check("with all that is in it", __memcmp(back, buf, 160000) == 0)
+    }
+    of_put(f)
+    fs_delete(root, omg_cstr("piece"))
+    fs_delete(root, omg_cstr("wedge"))
+
     # Somebody else calls sync, and the error is still for whoever has it open.
     f := of_open(root, omg_cstr("grows"), 0)
     of_move(f, 0, 0, buf, 100, OF_WRITE, 0)
@@ -911,22 +1314,8 @@ proc run_special() {
     fs_sync_all()
     check("an error is not lost by sync", of_put(f) == 0 - EIO)
 
-    # A name in small letters that is there as "SMALL.TXT" and a mark for that.
-    make_file(root, omg_cstr("SMALL.TXT"), 10)
-    alloc v := fs_vol_of(root)
-    alloc e := fs_ent(v, fs_find(root, omg_cstr("SMALL.TXT")) & NODE_MASK)
-    check("a name in capitals takes one slot", __peek8(e + E_LFN) == 0)
-    alloc slot := fat_slot(v, 0, __peek32(e + E_SLOT))
-    __poke8(slot + DS_CASE, 0x18)
-    fat_mark(v, fat_slot_sec, 1, BH_THEN)
-    fat_commit(v)
-    again()
-    check("small letters are seen", cstr_eq_omg(fs_name(fs_find(root, omg_cstr("small.txt"))), "small.txt"))
-    make_file(root, omg_cstr("new"), 20)
-    check("another file takes that name", fs_rename_to(root, omg_cstr("new"), root, omg_cstr("small.txt"), 1) == 0)
-    again()
-    check("and the letters are still small", cstr_eq_omg(fs_name(fs_find(root, omg_cstr("small.txt"))), "small.txt"))
-    check("it is the other file", has_size(root, omg_cstr("small.txt"), 20))
+    # What not all of them have.
+    if __peek64(fs_vol_of(root) + FV_BITS) == XF_BITS { special_large() } else { special_short_names() }
 
     # Memory runs out while a file gets a long name. It has one name in the end.
     __memset(path2, 110, 100)
@@ -965,7 +1354,7 @@ proc run_special() {
     fs_mkdir(root, omg_cstr("d1"))
     fs_mkdir(root, omg_cstr("d2"))
     fs_mkdir(root, omg_cstr("d3"))
-    alloc i := 0
+    i := 0
     loop i < 150 {
         if i < 50 { make_file(fs_find(root, omg_cstr("d1")), numbered(i), 0) }
         else { make_file(fs_find(root, omg_cstr("d3")), numbered(i), 0) }
@@ -999,7 +1388,7 @@ proc run_special() {
         again()
         f := of_open(root, omg_cstr("near"), 0)
         of_move(f, 0, 0, buf, k * 4096, OF_WRITE, 0)
-        alloc g := of_open(root, omg_cstr("far"), 0)
+        g := of_open(root, omg_cstr("far"), 0)
         check("a file goes on without memory", of_move(g, 500, 0, buf, 5000, OF_WRITE, 0) == 5000)
         check("and is saved", of_put(g) == 0 and of_put(f) == 0)
         fs_delete(root, omg_cstr("big"))

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The FAT code of OMG OS as a Linux program (tests/os/fat.omg) against what Linux
 # has for FAT: mkfs.fat makes the disks, fsck.fat says whether they are in order,
-# and mcopy whether the same is on them. Called by tests/os.sh.
+# and mcopy whether the same is on them. For exFAT these are mkfs.exfat, fsck.exfat
+# and The Sleuth Kit. Called by tests/os.sh.
 #
 #   fat.sh <program> <directory for the images>
 #
@@ -10,8 +11,20 @@
 FAT=$1
 W=$2
 export FAT W LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 PATH="$PATH:/usr/sbin:/sbin"
+# shellcheck source=tests/os/exfat.sh
+. "$(dirname "$0")/exfat.sh"
 mkdir -p "$W"
 cd "$W" || exit 1
+
+# kinds <kinds>: those that there are tools for.
+kinds() {
+    local kind
+    for kind in "$@"; do
+        case $kind in exfat*) exfat_tools || continue ;; esac
+        echo "$kind"
+    done
+}
+exfat_tools || echo "skipped exFAT"
 
 # format <kind> <image>: a new disk. The last three are small enough to get full.
 format() {
@@ -26,11 +39,28 @@ format() {
         fat12-full) size=1 how="-F 12 -s 8" ;;
         fat16-full) size=3 how="-F 16 -s 1" ;;
         fat32-full) size=2 how="-F 32 -s 1" ;;
+        exfat) size=40 how="-c 4K" ;;
+        exfat-small) size=3 how="-c 512 -b 4K" ;;
+        exfat-large) size=600 how="-c 128K" ;;
+        exfat-full) size=1 how="-c 512 -b 4K" ;;
+        exfat-6-gb) size=6000 how="-c 32K" ;;
     esac
     rm -f "$2"
     truncate -s "${size}M" "$2"
     # shellcheck disable=SC2086
-    mkfs.fat $how "$2" >/dev/null 2>&1 || echo "mkfs.fat $how failed"
+    "mkfs.${1%%[0-9-]*}" $how "$2" >/dev/null 2>&1 || echo "formatting with $how failed"
+}
+
+# judge <kind> <image>: what the other side says about it, and fails if it is not
+# in order.
+judge() { "fsck.${1%%[0-9-]*}" -n "$2" 2>&1; }
+
+# take_out <kind> <image> <directory>: everything that is on it.
+take_out() {
+    case $1 in
+        fat*) mcopy -s -n -i "$2" '::*' "$3/" 2>&1 | head -n 3 ;;
+        *) exfat_take_out "$2" "$3" ;;
+    esac
 }
 
 # Random changes, and the disk is as it should be afterwards.
@@ -39,15 +69,17 @@ random() {
     format "$1" "$img"
     out=$("$FAT" random "$img" "$2" 2500 2>&1 | head -n 8) || true
     case "$out" in changes:*) ;; *) echo "WRONG $1, seed $2: $out" ;; esac
-    out=$(fsck.fat -n "$img" 2>&1) || echo "WRONG $1, seed $2: $out"
-    # Everything that is on it, by our code and by mtools, which has no emoji.
+    out=$(judge "$1" "$img") || echo "WRONG $1, seed $2: $out"
+    # Everything that is on it, by our code and by another. mtools has no emoji.
     mkdir -p "$img.ours" "$img.theirs"
     "$FAT" export "$img" "$img.ours" || echo "WRONG $1, seed $2: export"
-    find "$img.ours" -depth -name '*😀*' | while IFS= read -r out; do
+    case $1 in fat*) find "$img.ours" -depth -name '*😀*' ;; esac | while IFS= read -r out; do
         mv "$out" "${out%/*}/$(printf '%s' "${out##*/}" | sed 's/😀/__/g')"
     done
-    mcopy -s -n -i "$img" '::*' "$img.theirs/" 2>&1 | head -n 3
+    take_out "$1" "$img" "$img.theirs"
     diff -r "$img.ours" "$img.theirs" | head -n 5
+    case $1 in exfat*) exfat_look_at_map "$img" | sed "s/^/WRONG $1, seed $2: /" ;; esac
+    [ -n "$(ls "$img.theirs")" ] || echo "WRONG $1, seed $2: nothing on it"
     rm -rf "$img" "$img.ours" "$img.theirs"
 }
 
@@ -97,6 +129,19 @@ EOS
 ^  Renamed to
 EOS
 } > allowed-rename
+# The same for fsck.exfat, which says less about it.
+cat > allowed-exfat <<'EOS'
+^exfatprogs version
+^$
+: clean\. directories
+: corrupted\. directories
+: files corrupted [0-9]*, files fixed 0$
+: more clusters are allocated\. truncate to
+EOS
+{
+    cat allowed-exfat
+    echo ': cluster is already allocated for the other file\. truncated to'
+} > allowed-exfat-rename
 
 # The power goes at each of the writes of a few changes.
 cut() {
@@ -106,9 +151,11 @@ cut() {
         cp --sparse=always "$img" "$img.now"
         out=$("$FAT" cut "$img.now" "$2" 12 "$at" 2>&1)
         list=allowed
-        case "$out" in *"got another name"*) list=allowed-rename ;; esac
+        case $1 in exfat*) list=allowed-exfat ;; esac
+        case "$out" in *"got another name"*) list=$list-rename ;; esac
         case "$out" in *WRONG* | *left:*) echo "WRONG $1, seed $2, cut at $at: $out" | head -n 5 ;; esac
-        fsck.fat -n "$img.now" 2>&1 | grep -v -f "$list" | sed "s/^/WRONG $1, seed $2, cut at $at: /" | head -n 5
+        judge "$1" "$img.now" | grep -v -f "$list" | sed "s/^/WRONG $1, seed $2, cut at $at: /" | head -n 5
+        case $1 in exfat*) exfat_look_at_map "$img.now" lost | sed "s/^/WRONG $1, seed $2, cut at $at: /" ;; esac
     done
     rm -f "$img" "$img.now"
 }
@@ -129,9 +176,10 @@ damaged() {
 special() {
     local img="special-$1.img" out
     format "$1" "$img"
-    out=$("$FAT" special "$img" 2>&1)
+    out=$("$FAT" special "$img" 2>&1 | grep -v 'something in a directory is damaged and not shown')
     [ "$out" = "all right" ] || echo "WRONG $1: $out" | head -n 8
-    out=$(fsck.fat -n "$img" 2>&1) || echo "WRONG $1: $out"
+    out=$(judge "$1" "$img") || echo "WRONG $1: $out"
+    case $1 in exfat*) exfat_look_at_map "$img" | sed "s/^/WRONG $1: /" ;; esac
     rm -f "$img"
 }
 
@@ -142,28 +190,28 @@ jobs_of() {
     out=$(printf '%s\n' "$@" | xargs -P "$(nproc)" -d '\n' -n 1 bash -c 2>&1)
     if [ -z "$out" ]; then echo "ok $name"; else printf '%s: %s\n' "$name" "$out"; fi
 }
-export -f format random cut damaged special
+export -f format judge exfat_listed exfat_take_out exfat_look_at_map take_out random cut damaged special
 
 lines=()
-for kind in fat12 fat12-large fat16 fat16-large fat32 fat32-large; do
+for kind in $(kinds fat12 fat12-large fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-large); do
     for seed in 1 2; do lines+=("random $kind $seed"); done
 done
 jobs_of "random changes" "${lines[@]}"
 
 lines=()
-for kind in fat12-full fat16-full fat32-full; do
+for kind in $(kinds fat12-full fat16-full fat32-full exfat-full); do
     for seed in 3 4 5; do lines+=("random $kind $seed"); done
 done
 jobs_of "until it is full" "${lines[@]}"
 
 lines=()
-for kind in fat12 fat16 fat32 fat32-large; do
+for kind in $(kinds fat12 fat16 fat32 fat32-large exfat exfat-small); do
     for seed in 4 5 8; do lines+=("cut $kind $seed"); done
 done
 jobs_of "power cuts" "${lines[@]}"
 
 lines=()
-for kind in fat12 fat16 fat32; do
+for kind in $(kinds fat12 fat16 fat32 exfat-small); do
     format $kind full-$kind.img
     "$FAT" random full-$kind.img 5 400 >/dev/null
     for seed in 1 41 81 121; do lines+=("damaged $kind $seed $((seed + 39))"); done
@@ -171,7 +219,7 @@ done
 jobs_of "damaged disks" "${lines[@]}"
 
 lines=()
-for kind in fat12 fat16 fat16-large fat32 fat32-large; do lines+=("special $kind"); done
+for kind in $(kinds fat12 fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-6-gb); do lines+=("special $kind"); done
 jobs_of "special cases" "${lines[@]}"
 
 # Tables of partitions as sfdisk writes them. It is asked where they start.
