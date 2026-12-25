@@ -31,7 +31,7 @@ requests; split it before starting.
 | D | K4 (#141), then K13; K9 in a thread of its own | K6 |
 | T | T1 (#139); T2 with T3 | T6 |
 
-Open to anyone, and in nobody's way: T5, T7, T8, T10.
+Open to anyone, and in nobody's way: T5, T7, T8.
 
 ## Language
 
@@ -85,7 +85,6 @@ Open to anyone, and in nobody's way: T5, T7, T8, T10.
 | T1 | M | taken, #139 | **Tests for the newest apps in CI** (OMG-Craft, OMG-GPT, Pulse, OMG-DOOM) |
 | T2 | S | taken, with T3 | **A fuzzing suite.** Damage real programs and check that the compiler answers with a SyntaxError and never a traceback or a hang. The audit did 47,000 cases in 45 seconds on two cores. A fixed seed in CI, a random one by hand |
 | T3 | S | taken, with T2 | **Sanitizers.** The corpus through C under AddressSanitizer and UndefinedBehaviorSanitizer. Clean today apart from leaks, so start with those off (L3) |
-| T10 | S | open | **Shorter waits for CI.** macOS machines are scarce: a job of #140 was given up after 15 minutes without one. Leave the macOS job out of changes that cannot affect it, and run it always on main |
 | T5 | M | open | **Watch the speed.** Run `benchmarks/run.sh` in CI on the pull request and on main in the same job, and report what moved by more than a tenth |
 | T6 | M | open | **Versioned releases.** There are no tags. A workflow that builds `omg`, `omg.exe`, the extension and the OS image from a tag, with checksums and the matching part of the changelog |
 | T7 | S | open | **A quicker test run.** `conformance` takes 222 s of a 640 s run, one program at a time |

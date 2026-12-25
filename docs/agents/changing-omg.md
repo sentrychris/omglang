@@ -140,6 +140,7 @@ Suites, run as `tests/run.sh NAME...` (in this order when run whole):
 | `browser` | the web browser's parts, offline; the JavaScript engine against Node's output |
 | `apps` | OMG-DOOM, OMG-Craft, OMG-GPT and Pulse: each one's own `_test.omg`, built |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
+| `scripts` | the rule for when a pull request can skip macOS |
 | `docs` | links, headings and template tags in the Markdown pages |
 | `parity` | compiler compiled vs interpreted, examples every way, self-rebuild twice |
 
