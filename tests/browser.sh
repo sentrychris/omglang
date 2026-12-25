@@ -55,7 +55,7 @@ wrong: 0" \
 # or too small, exponents too long or 1, and signatures that are not
 # exactly as long as the key.
 assert_eq "RSA keys of absurd sizes and signatures of the wrong length are refused" "rsa: 3
-norsa: 6
+norsa: 7
 wrong: 0" \
     "$(br crypto tests/browser/rsa-edges.txt)"
 
@@ -126,6 +126,31 @@ assert_eq "a self-signed certificate is refused" \
     "$(br cert $BR_PKI/lone.pem site.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "... unless it is itself on the list" "good" \
     "$(br cert $BR_PKI/lone.pem site.test $BR_NOW $BR_PKI/lone.pem)"
+
+# A second authority, for what a certificate may not do. openssl verify
+# refuses the same five chains.
+assert_eq "a device's own certificate on the list is good for the device" "good" \
+    "$(br cert $BR_PKI/trust-device.pem device.test $BR_NOW $BR_PKI/trust.pem)"
+assert_eq "... and does not vouch for a bank" \
+    "a certificate in its chain (device.test) is not allowed to sign others" \
+    "$(br cert $BR_PKI/chain-by-device.pem bank.test $BR_NOW $BR_PKI/trust.pem)"
+assert_eq "a trusted authority's own limit on the length of the chain is kept" \
+    "its chain of certificates is longer than its issuer allows" \
+    "$(br cert $BR_PKI/chain-past-limit.pem bank.test $BR_NOW $BR_PKI/trust.pem)"
+assert_eq "an issuer limited to other names is refused" \
+    "its issuer (OMG Named Issuer) may not vouch for a server of that name" \
+    "$(br cert $BR_PKI/chain-named.pem bank.test $BR_NOW $BR_PKI/trust.pem)"
+assert_eq "an issuer of certificates for mail does not vouch for a server" \
+    "a certificate in its chain (OMG Mail Issuer) is not allowed to sign others" \
+    "$(br cert $BR_PKI/chain-mail.pem bank.test $BR_NOW $BR_PKI/trust.pem)"
+assert_eq "a certificate with a condition nobody knows is refused" \
+    "its certificate sets a condition this browser does not know" \
+    "$(br cert $BR_PKI/chain-odd.pem bank.test $BR_NOW $BR_PKI/trust.pem)"
+assert_eq "a chain found good is looked at again once a certificate in it ran out" "good
+its certificate (OMG Brief Issuer) ran out on 24 January 2027" \
+    "$(br cert $BR_PKI/chain-brief.pem bank.test $BR_NOW,1900000000 $BR_PKI/trust.pem)"
+assert_eq "27 chains that keep a rule or break one, limits to names above all" \
+    "$(tr -d '\r' < tests/browser/want/chains.txt)" "$(br chains tests/browser/chains.txt)"
 
 assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
