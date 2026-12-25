@@ -236,7 +236,15 @@ proc name_limits(der, from, to) {
     alloc out := {allowed: [], forbidden: [], size: to - from}
     alloc nc := tlv(der, from, to)
     for part in elements(der, nc[1], nc[2]) {
-        for tree in elements(der, part[1], part[2]) {
+        if part[0] != 0xA0 and part[0] != 0xA1 {
+            raise("broken DER")
+        }
+        alloc trees := elements(der, part[1], part[2])
+        if length(trees) == 0 {
+            # must not pass for no limit
+            raise("a limit that says nothing")
+        }
+        for tree in trees {
             alloc t := elements(der, tree[1], tree[2])
             # there may be a smallest depth, which has to be 0, and no
             # largest one
@@ -249,14 +257,11 @@ proc name_limits(der, from, to) {
             } elif top[0] == 0x87 and length(top[1]) != 8 and length(top[1]) != 32 {
                 raise("broken DER")
             }
-            if part[0] == 0xA0 {
-                append(out.allowed, top)
-            } elif part[0] == 0xA1 {
-                append(out.forbidden, top)
-            } else {
-                raise("broken DER")
-            }
+            append(part[0] == 0xA0 ? out.allowed : out.forbidden, top)
         }
+    }
+    if out.allowed == [] and out.forbidden == [] {
+        raise("a limit that says nothing")
     }
     return out
 }
@@ -300,13 +305,17 @@ proc parse_inner(der) {
     }
     alloc f := elements(der, tbs[1], tbs[2])
     alloc i := 0
+    # versions 1 and 2 are from before there were extensions
+    c.old := true
     if f[0][0] == 0xA0 {
         i := 1
-    } else {
-        # version 1, from before there were extensions
-        c.old := true
+        alloc version := tlv(der, f[0][1], f[0][2])
+        c.old := digits_be(der, version[1], version[2]) != 2
     }
     # serial, signature method, issuer, validity, subject, key
+    if der[f[i + 1][3]:f[i + 1][2]] != der[parts[1][3]:parts[1][2]] {
+        raise("the part that is signed names another method")
+    }
     alloc issuer := f[i + 2]
     alloc dates := elements(der, f[i + 3][1], f[i + 3][2])
     alloc subject := f[i + 4]
@@ -342,6 +351,9 @@ proc parse_inner(der) {
     i += 6
     loop i < length(f) {
         if f[i][0] == 0xA3 {
+            if c.old {
+                raise("extensions, and a version without them")
+            }
             alloc seq := tlv(der, f[i][1], f[i][2])
             alloc seen := {}
             for ext in elements(der, seq[1], seq[2]) {
@@ -670,7 +682,34 @@ proc for_servers(c) {
     return false
 }
 
+# Whether the certificate has an RSA key of less than 2048 bits, which
+# no public authority has signed since 2014. 1024 bits are within reach
+# of whoever has the money.
+proc short_key(c) {
+    return c.key_alg == "rsa" and (length(c.rsa_n) < 256 or (length(c.rsa_n) == 256 and c.rsa_n[0] < 0x80))
+}
+
 # --- limits to certain names
+
+# Whether text is written the way names of servers are, perhaps with a
+# star in front. What is not could mean different things to different
+# readers.
+proc is_dns_name(text) {
+    if u.starts_with(text, "*.") {
+        text := text[2:]
+    }
+    for label in u.split(text, ".") {
+        if label == "" {
+            return false
+        }
+        for ch in label {
+            if not ((ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "-" or ch == "_") {
+                return false
+            }
+        }
+    }
+    return true
+}
 
 # Whether the name of a server lies in the tree of names under `top`:
 # "b.org" holds itself and "a.b.org", ".b.org" only the second.
@@ -822,7 +861,7 @@ proc name_allowed(limits, kind, name) {
 # Whether an authority with these limits may vouch for certificate c.
 proc names_allowed(limits, c) {
     for nm in c.names {
-        if not name_allowed(limits, 0x82, nm) {
+        if not is_dns_name(nm) or not name_allowed(limits, 0x82, nm) {
             return false
         }
     }
@@ -883,6 +922,9 @@ proc signer_problem(c, path, on_list, now) {
     if not may_sign(c, on_list) or not for_servers(c) {
         return f"a certificate in its chain ({c.subject_text}) is not allowed to sign others"
     }
+    if short_key(c) {
+        return f"a certificate in its chain ({c.subject_text}) has a key too short to be safe"
+    }
     alloc below := 0
     alloc i := 0
     loop i < length(path) {
@@ -935,6 +977,11 @@ proc signed_within_reason(c, by) {
 # `why` says what stood in the way.
 proc climb(path, certs, used, now) {
     alloc c := path[length(path) - 1]
+    if length(c.issuer) <= 2 {
+        # an empty name: who that is, nobody can say
+        why := f"a certificate in its chain ({c.subject_text}) does not say who issued it"
+        return false
+    }
     alloc key := subject_key(c.issuer)
     if has_key(anchors, key) {
         for a in anchors[key] {
@@ -1009,6 +1056,12 @@ proc check(ders, host, now) {
     }
     if leaf.usage >= 0 and (leaf.usage & 0x80) == 0 {
         return ["its certificate does not let its key sign, which TLS needs", leaf]
+    }
+    if leaf.key_alg == "ec" ? leaf.curve == "" : leaf.key_alg != "rsa" {
+        return ["its certificate has a kind of key this browser does not know", leaf]
+    }
+    if short_key(leaf) {
+        return ["its certificate has a key too short to be safe", leaf]
     }
     if leaf.unknown {
         return ["its certificate sets a condition this browser does not know", leaf]
