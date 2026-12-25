@@ -12,6 +12,7 @@ Where the expected answers come from:
 | `film.gif`, and the checksums of its frames in `draw_test.omg` | five frames, with each way to leave the ground to the next one | [ImageMagick](https://imagemagick.org/): `convert` made it, and `convert film.gif -coalesce rgba:` says what the frames look like (see-through pixels counted as black) |
 | `webp/`, and the checksums in `webp/list.txt` | 21 small WebP files that together reach every part of `webp.omg` that a whole file can reach | [libwebp](https://chromium.googlesource.com/webm/libwebp/) wrote those called `alpha`, `film`, `lossless`, `lossy` and `photo`, from pictures drawn for this; [`webp/make.py`](webp/make.py) wrote the `odd` ones, with settings that no usual encoder uses. libwebp says what the pixels are |
 | `woff/` | web fonts, and the plain ones (`small.ttf`, `odd.ttf`, `three.ttc`) that they have to be when they are unpacked | [`woff/make.py`](woff/make.py) with [fontTools](https://github.com/fonttools/fonttools). `small` is a part of Inter, which comes with OMG ([license](../../tools/draw/fonts/Inter-LICENSE.txt)), `odd` is noise. Those called `usual` and `plain` are as fontTools writes them. `any` are by a writer of our own, which writes every number in one of the ways that the standard allows |
+| `cff/` | two fonts whose outlines are in the CFF format, and how many curves each glyph has, the box around it and its area | [`cff/make.py`](cff/make.py) wrote the fonts, whose letters are noise but use every command of the format. [FreeType](https://freetype.org/) says what they look like |
 | the checksum in `draw.sh` | the CRC-32 of a picture with a bit of everything | the library itself, after the picture was looked at. It is the same as machine code, through C, on the VM and as JavaScript. To look at it: `draw_test FOLDER --picture` writes `FOLDER/picture.png` |
 
 After a change to `webp.omg`, compare a few thousand pictures more with
@@ -27,6 +28,14 @@ After a change to `woff.omg`, the same script makes web fonts at random, and
 real ones are in the packages `@fontsource/...` on npm. fontTools can read
 them too, so its glyphs can be compared with those of the file that
 `woff.open` gives.
+
+After a change to `cff.omg`, compare a few thousand glyphs more. This needs
+the packages `fonttools` and `freetype-py` from PyPI:
+
+```sh
+python3 tests/draw/cff/make.py FOLDER 1 100       # another number, other fonts
+./draw_test OTHER_FOLDER --cff FOLDER/            # how many are right, and which are not
+```
 
 A change that is meant to change how letters look has to change that
 checksum, and the one of `text.html` in `tests/browser.sh` too if it
