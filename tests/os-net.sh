@@ -324,7 +324,7 @@ for osn_p in usys udns; do
     osn_build=$("$OMG_NATIVE" --build --raw "tests/os-net/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p, which makes its own system calls" "built:" "$osn_build"
 done
-for osn_p in umsg uicmp urights upackets unet uroute ulong ufire; do
+for osn_p in umsg uicmp urights upackets unet uroute ulong ugroup ufire; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/os-net/$osn_p.omg"; } > "$OSN_W/$osn_p.omg"
     osn_build=$("$OMG_NATIVE" --build --raw "$OSN_W/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p too" "built:" "$osn_build"
@@ -354,7 +354,7 @@ osn_build=$("$OMG_NATIVE" --build tools/unix/firewall.omg "$OSN_W/firewall-comma
 assert_contains "the command firewall builds" "built:" "$osn_build"
 osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/firewall-command=bin/firewall" --add tools/desktop/usr/lib/firewall=usr/lib/firewall \
     --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
-    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
+    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/ugroup=bin/ugroup" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
     --add "$OSN_W/network=etc/network" \
     --add "$OSN_W/www/page.txt=www/page.txt" --add "$OSN_W/www/big.bin=www/big.bin" "$OSN_W/programs-disk" 2>&1)
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
@@ -482,6 +482,8 @@ osn_programs() {
     osn_wait "$log" '^\[TERM\] route done\|^\[TERM\] uroute .* ended'
     osn_type "ulong"
     osn_wait "$log" '^\[TERM\] long is done\|^\[TERM\] ulong .* ended'
+    osn_type "ugroup"
+    osn_wait "$log" '^\[TERM\] group done\|^\[TERM\] ugroup .* ended'
     osn_type "usock dns"
     osn_wait "$log" '^\[TERM\] nameserver '
     osn_type "usock refused"
@@ -624,6 +626,8 @@ assert_eq "and to programs that ask through a netlink socket" "$(cat tests/os-ne
     "$(sed -n 's/^\[TERM\] route /route /p' "$OSN_LOG" | tr -d '\r')"
 assert_eq "datagrams longer than a packet on the line are sent, split or refused as on Linux" "$(cat tests/os-net/ulong.expected)" \
     "$(sed -n 's/^\[TERM\] long /long /p' "$OSN_LOG" | tr -d '\r')"
+assert_eq "datagrams to groups and to everybody reach whom they reach on Linux, and sockets share a port as there" "$(cat tests/os-net/ugroup.expected)" \
+    "$(sed -n '/^\[TERM\] group /s/^\[TERM\] //p; s/^\[TERM\] \(\/proc\/net\/[a-z_0-9]*\)\r*$/\1/p' "$OSN_LOG" | tr -d '\r')"
 assert_eq "/etc/resolv.conf names the DNS server that /etc/network says" "1" "$(osn_said 'nameserver 10.0.2.4')"
 assert_eq "what goes wrong raises an error" "5 1" "$(osn_said 'raises: ') $(osn_said 'refused ok')"
 osn_page=$("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /page.txt)
@@ -703,7 +707,7 @@ address6 2001:db8:7::61/64
 address6 fe80::5054:ff:fe12:3456/64
 gateway6 fe80::3" "$(osn_status 2)"
 
-section "OMG-OS: a firewall, and who gets past it"
+section "OMG-OS: a firewall, who gets past it, and groups of machines"
 osn_report peer_fire e1000
 
 section "OMG-OS: TCP against a clumsy and a hostile machine"
