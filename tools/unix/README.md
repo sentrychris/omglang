@@ -67,6 +67,7 @@ mistake, never ignored.
 | `less`, `more` | `-N -S -i -I -F -X -R`, `+LINE`, `+/TEXT` | See [on a terminal](#on-a-terminal) |
 | `ln` | `-s -f -n -T -v -t DIR` | Only with `-s`: OMG cannot give a file a second name of the other kind yet |
 | `ls` | `-1 -a -A -c -C -d -f -F -g -h -H -i -k -l -L -m -n -N -o -p -q -r -R -s -S -t -u -U -v -w COLUMNS -x -X`, `--color`, `--sort`, `--time`, `--time-style`, `--full-time`, `--group-directories-first` | Columns and colours on a terminal, where a sign that the terminal would obey is a `?` |
+| `man` | `-k -f -w -P PROGRAM` | Shows the pages of [the help](../help/README.md). Pages in the format of roff, which other systems have, it cannot read |
 | `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum` | `-b -t -c -w -z`, `--tag`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | |
 | `mkdir` | `-p -v -m MODE` | |
 | `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | |
