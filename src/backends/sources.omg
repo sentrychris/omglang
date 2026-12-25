@@ -33,6 +33,7 @@ alloc globals := {}            # global variable -> the same
 alloc values := {}             # procs that are used as values: anybody can call them
 alloc items := {}              # variable or field, by its key -> the same for what is put into what it holds
 alloc inside := {}             # proc -> [variable -> instructions that store into it, its RETs]
+alloc joins := {}              # instruction -> the instructions that jump to it
 alloc known := {}              # what has been found out
 
 alloc MADE_BY := freeze({
@@ -43,7 +44,7 @@ alloc MADE_BY := freeze({
 # The builtins that are not here give nothing that has an index, or nobody
 # knows what.
 alloc BUILTINS := freeze({
-    list_repeat: 1, dict_keys: 1, read_dir: 1, dns_lookup: 1, signals_seen: 1,
+    list_repeat: 1, read_dir: 1, dns_lookup: 1, signals_seen: 1,
     bytes_repeat: 2, to_bytes: 2, string_bytes: 2, random_bytes: 2, stdin_read_bytes: 2, value_to_bytes: 2,
     tcp_read: 2, pty_read: 2, file_read: 2 + 8,
     file_info: 4, disk_space: 4,
@@ -55,6 +56,8 @@ alloc BUILTINS := freeze({
 alloc NOTED := freeze({
     CALL: 1, TCALL: 1, CALL_METHOD: 1, STORE_ATTR: 1, BUILD_DICT: 1, STORE_INDEX: 1, STORE: 1, STORE_LOCAL: 1, LOAD: 1, BUILTIN: 1
 })
+alloc JUMPS := freeze({JUMP: 1, JUMP_IF_FALSE: 1, SETUP_EXCEPT: 1})
+
 
 proc note(where, name, who, i) {
     if has_key(where, name) {
@@ -82,7 +85,13 @@ proc start(program, procs, about, main_end) {
     values := {}
     items := {}
     inside := {}
+    joins := {}
     known := {}
+    for i, instr in code {
+        if has_key(JUMPS, instr[0]) {
+            if has_key(joins, instr[1]) { append(joins[instr[1]], i) } else { joins[instr[1]] := [i] }
+        }
+    }
     go_through("", 0, main_end)
     for name in dict_keys(funcs) { go_through(name, info[name]["body_start"], info[name]["body_end"]) }
 }
@@ -109,7 +118,7 @@ proc go_through(who, lo, hi) {
             note(fields, arg, who, maker(i, 0))
         } elif op == "STORE_INDEX" {
             alloc all := makers(i, 3)
-            if length(all) > 1 and code[all[1]][0] == "PUSH_STR" { note(fields, code[all[1]][1], who, all[0]) }
+            if length(all) > 1 and op_at(all[1]) == "PUSH_STR" { note(fields, code[all[1]][1], who, all[0]) }
             if length(all) > 2 { note_item(who, all[2], all[0]) }
         } elif op == "BUILTIN" {
             if arg[0] == "append" {
@@ -120,7 +129,7 @@ proc go_through(who, lo, hi) {
             alloc all := makers(i, 2 * arg)
             alloc k := 1
             loop k < length(all) {
-                if code[all[k]][0] == "PUSH_STR" { note(fields, code[all[k]][1], who, all[k - 1]) }
+                if op_at(all[k]) == "PUSH_STR" { note(fields, code[all[k]][1], who, all[k - 1]) }
                 k := k + 2
             }
         }
@@ -137,17 +146,27 @@ proc note_item(who, where, made) {
 # The name in `items` and `known` of the variable or the field that
 # instruction i reads, or "".
 proc key_of(who, i) {
-    alloc op := code[i][0]
+    alloc op := op_at(i)
     if op == "LOAD" { return (is_local(who, code[i][1]) ? who : "") + "=" + code[i][1] }
     return op == "ATTR" ? "." + code[i][1] : ""
 }
 
+proc op_at(i) {
+    return i < 0 ? "" : code[i][0]
+}
+
 # The instructions that make the uppermost n operands of instruction i, the
-# uppermost first. Fewer when one of them is made in more than one way.
+# uppermost first. Fewer when it cannot be said of all. An operand that is
+# there when jumps arrive at instruction t, as after `c ? a : b`, is made in
+# more than one way: it is given as -2 - t.
 proc makers(i, n) {
     alloc found := []
     alloc under := 0           # how many values are over the next one asked for
     loop i > 0 and length(found) < n {
+        if has_key(joins, i) {
+            if under == 0 { append(found, -2 - i) }
+            return found
+        }
         i := i - 1
         alloc op := code[i][0]
         alloc effect := false
@@ -171,14 +190,37 @@ proc makers(i, n) {
     return found
 }
 
-# The instruction that makes the operand with k others over it, or -1.
+# The instruction that makes the operand with k others over it, or what
+# makers() gives instead, or -1.
 proc maker(i, k) {
     alloc all := makers(i, k + 1)
     return length(all) > k ? all[k] : -1
 }
 
+# The instructions that make the value that is there at instruction t, where
+# jumps arrive: one for each way.
+proc ways(t) {
+    alloc all := [op_at(t - 1) == "JUMP" ? -1 : before(t)]
+    for from in joins[t] {
+        append(all, from < t and code[from][0] == "JUMP" ? maker(from, 0) : -1)
+    }
+    return all
+}
+
+# What makes the uppermost operand at instruction t for whoever comes from
+# the instruction before it.
+proc before(t) {
+    alloc effect := be.stack_effect(code[t - 1], funcs)
+    return effect != false and effect[1] == 1 ? t - 1 : -1
+}
+
 # What the value that instruction i of the proc `who` leaves can be.
 proc of(who, i) {
+    if i < -1 {
+        alloc all := 0
+        for way in ways(-2 - i) { all := all | of(who, way) }
+        return all
+    }
     if i < 0 { return UNSURE }
     alloc op := code[i][0]
     alloc arg := code[i][1]
@@ -190,13 +232,13 @@ proc of(who, i) {
         alloc key := key_of(who, i)
         if has_key(known, key) == false {
             known[key] := 0
-            known[key] := of_all(sources_of(who, i))
+            for place in sources_of(who, i) { known[key] := known[key] | of(place[0], place[1]) }
         }
         return known[key]
     }
     if op == "INDEX" {
         alloc all := makers(i, 2)
-        if length(all) > 0 and code[all[0]][0] == "PUSH_STR" { return of_field(code[all[0]][1]) }
+        if length(all) > 0 and op_at(all[0]) == "PUSH_STR" { return of_field(code[all[0]][1]) }
         return length(all) > 1 ? of_items(who, all[1]) : UNSURE
     }
     if op == "SLICE" { return of(who, maker(i, 2)) }
@@ -205,6 +247,7 @@ proc of(who, i) {
     if op == "CALL" { return of_result(arg) }
     if op == "BUILTIN" {
         if arg[0] == "freeze" { return of(who, maker(i, 0)) }
+        if arg[0] == "dict_keys" { return has_keys(who, i) ? LISTS : 0 }
         if has_key(BUILTINS, arg[0]) { return BUILTINS[arg[0]] }
     }
     return UNSURE
@@ -216,8 +259,19 @@ proc of_all(places) {
     return all
 }
 
+# A loop over x begins with `if type_of(x) == "dict" { x := dict_keys(x) }`.
+# Is that, or any other dict_keys at i, ever reached with a dictionary?
+proc has_keys(who, i) {
+    return of(who, maker(i, 0)) & (DICTS | UNSURE) != 0
+}
+
 # What can be in the list or dictionary that instruction i leaves.
 proc of_items(who, i) {
+    if i < -1 {
+        alloc all := 0
+        for way in ways(-2 - i) { all := all | of_items(who, way) }
+        return all
+    }
     if i < 0 { return UNSURE }
     alloc op := code[i][0]
     alloc arg := code[i][1]
@@ -232,15 +286,15 @@ proc of_items(who, i) {
     if op == "ADD" { return of_items(who, maker(i, 0)) | of_items(who, maker(i, 1)) }
     if op == "BUILTIN" and arg[0] == "list_repeat" { return of(who, maker(i, 1)) }
     if op == "BUILTIN" and arg[0] == "freeze" { return of_items(who, maker(i, 0)) }
+    if op == "BUILTIN" and arg[0] == "dict_keys" { return has_keys(who, i) ? TEXTS : 0 }
     if op == "BUILTIN" and has_key(BUILTINS, arg[0]) and BUILTINS[arg[0]] == BYTES { return 0 }
     alloc name := key_of(who, i)
     if name == "" { return op == "PUSH_NONE" ? 0 : UNSURE }
     alloc key := name + "[]"
     if has_key(known, key) == false {
         known[key] := 0
-        alloc all := has_key(items, name) ? of_all(items[name]) : 0
-        for place in sources_of(who, i) { all := all | of_items(place[0], place[1]) }
-        known[key] := all
+        if has_key(items, name) { known[key] := of_all(items[name]) }
+        for place in sources_of(who, i) { known[key] := known[key] | of_items(place[0], place[1]) }
     }
     return known[key]
 }
