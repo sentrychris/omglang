@@ -58,6 +58,7 @@ BESIDE=(
     desktop-shell
     reader
     speech
+    typing
     drag
     init
     monitor
