@@ -467,7 +467,7 @@ static void bare_facts(const char *path) {
         "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
         "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
         "/sys/kernel/debug/clk/clk_summary", "/sys/kernel/debug/regulator/regulator_summary",
-        "/sys/kernel/debug/dri/0/state", "/sys/kernel/debug/gpio", NULL };
+        "/sys/kernel/debug/dri/0/state", "/sys/kernel/debug/gpio", "/sys/kernel/debug/regmap/0-0034/registers", NULL };
     for (int i = 0; files[i]; i++) bare_copy_out(f, files[i]);
     static const char *const power[] = { "type", "status", "capacity", "voltage_now", "current_now", "online", NULL };
     bare_copy_dir(f, "/sys/class/power_supply", power);
@@ -523,6 +523,45 @@ static void bare_begin(void) {
     mount("sys", "/sys", "sysfs", 0, "");
     mount("debug", "/sys/kernel/debug", "debugfs", 0, "");
     mount("tmp", "/tmp", "tmpfs", 0, "");
+    mount("pstore", "/sys/fs/pstore", "pstore", 0, "");
+}
+
+/* What there is to know about how the last time ended: the kernel's last
+ * words, which stay in memory over a restart (start.cmd keeps a place for
+ * them), and why the power chip was switched on and off. The bits of its
+ * registers 0x20 and 0x21: 20 bit 0 the key, bit 2 a cable; 21 bit 0 the key
+ * held for long, bit 1 a program, bit 3 too little power, bit 7 too hot. */
+static void bare_last_time(const char *base) {
+    char line[128], path[160];
+    unsigned at, value, on = 0, off = 0;
+    FILE *f = fopen("/sys/kernel/debug/regmap/0-0034/registers", "re");
+    if (f) {
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, "%x: %x", &at, &value) == 2) {
+                if (at == 0x20) on = value;
+                if (at == 0x21) { off = value; break; }
+            }
+        fclose(f);
+        bare_say("power chip: switched on by %02x, the last time off by %02x", on, off);
+    }
+    DIR *d = opendir("/sys/fs/pstore");
+    if (!d) return;
+    snprintf(path, sizeof path, "%s-crash.txt", base);
+    FILE *out = NULL;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        if (!out && !(out = fopen(path, "we"))) break;
+        char from[300];
+        snprintf(from, sizeof from, "/sys/fs/pstore/%s", e->d_name);
+        bare_copy_out(out, from);
+        unlink(from);
+    }
+    closedir(d);
+    if (!out) return;
+    fflush(out);
+    fsync(fileno(out));
+    fclose(out);
+    bare_say("THE KERNEL STOPPED THE LAST TIME, its last words are in %s", path);
 }
 
 static void bare_end(int again) {

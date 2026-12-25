@@ -135,7 +135,7 @@ static void bare_line(uint32_t *out, const uint32_t *in, const BareSteps *x) {
 }
 
 static void bare_hud(uint32_t *mem, int stride);
-static void bare_note_frame(void);
+static void bare_note_frame(int w);
 static void bare_ask_screen(void);
 
 static void bare_scale(BareBuffer *b, const uint32_t *pic, int pw, int ph) {
@@ -407,7 +407,7 @@ static Value omg_builtin_window_draw(Value win, Value pixels, Value w) {
     pthread_cond_signal(&bare.wake);
     pthread_mutex_unlock(&bare.lock);
     if (bad) omg_panic("TypeError", "window_draw() expects every pixel to be an integer");
-    bare_note_frame();
+    bare_note_frame((int)w.v.i);
     return omg_none();
 }
 
