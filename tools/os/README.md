@@ -148,7 +148,7 @@ Other disks are only read, to see whether they hold OMGFS and how they are divid
 
 ### 5. Install It on a Disk
 
-`Install OMG OS` in the list of programs, or `admin omg-install` in the terminal, puts the system on another disk of the computer, which then starts by itself, from a BIOS and from UEFI. It shows all disks and what is on them, and **everything on the chosen one is lost**. On Linux the same program makes an image file of any size. [`install/README.md`](install/README.md) says how it works and what keeps the other disks safe. Installing has been tested in QEMU only.
+`Install OMG OS` in the list of programs, or `admin omg-install` in the terminal, puts the system on another disk of the computer, which then starts by itself, from a BIOS and from UEFI. It shows all disks and what is on them, and **everything on the chosen one is lost**, unless you let it use only the space that is free there. Then it lives [beside Windows or Linux](install/README.md#beside-another-system), and the computer asks at the start which one you want. Nobody has tried that on a real computer yet, so make a backup first. On Linux the same program makes an image file of any size. [`install/README.md`](install/README.md) says how it works and what keeps the other disks safe. Installing has been tested in QEMU only.
 
 An installed disk has room for two systems. `admin omg-update FILE` puts a new one beside the one that is running, which starts once and has to prove itself; if it does not, the old one comes back by itself. A disk that does not start any more is repaired from a stick. See [`update/README.md`](update/README.md).
 
@@ -167,6 +167,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), the starter files (one of them a compiled program), and Fixed VHD writer |
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 3 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check`, `mend` and `older` |
+| [`tools/os/firmware/`](firmware/) | `omg-start`: which system the firmware of the computer starts: see its [README](firmware/README.md) |
 | [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
 | [`tools/os/sticks/`](sticks/) | `omg-sticks`, which opens, ejects and erases USB sticks: see its [README](sticks/README.md) |
 | [`tools/os/update/`](update/) | `omg-update`, update files and the keys that sign them, and the record of which system starts: see its [README](update/README.md) |
@@ -274,6 +275,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/memfs.omg`](kernel/memfs.omg) | `/dev/shm`: files that are only in memory |
 | [`tools/os/kernel/events.omg`](kernel/events.omg) | The keyboard and the mouse as files |
 | [`tools/os/kernel/text.omg`](kernel/text.omg) | Files that the kernel writes when they are read, such as the size of the screen |
+| [`tools/os/kernel/efi.omg`](kernel/efi.omg) | The variables of a UEFI firmware as files in `/sys/firmware/efi/efivars`: calling the firmware from a running kernel, and what may be written there |
 | [`tools/os/kernel/procfs.omg`](kernel/procfs.omg) | The files in `/proc`, and the counting of processor time and load for them |
 | [`tools/os/kernel/procfd.omg`](kernel/procfd.omg) | The open files and the memory of a program in `/proc/N/fd` and `/proc/N/maps`, and `/dev/fd`, `/dev/stdin` and so on |
 | [`tools/os/kernel/nettab.omg`](kernel/nettab.omg) | Those of them that tell about the network: open sockets, routes, neighbours, addresses |
@@ -303,7 +305,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
 | [`tools/os/efi/firmware.omg`](efi/firmware.omg) | What the two programs for UEFI share: the firmware's calls, messages, memory |
-| [`tools/os/efi/chooser.omg`](efi/chooser.omg) | On an installed disk, the program for UEFI that chooses which of two systems is started. The one for a BIOS is `build_chooser` in `build_os.omg` |
+| [`tools/os/efi/chooser.omg`](efi/chooser.omg) | On an installed disk, the program for UEFI that chooses which of two systems is started, and shows the systems of others when there are some. The one for a BIOS is `build_chooser` in `build_os.omg` |
 | [`tools/os/efi/loader.omg`](efi/loader.omg) | The UEFI loader, not part of the kernel: sets the size that the screen says it has, turns the firmware's memory map into the BIOS's format, ends the firmware's services, and puts the kernel, page tables, GDT and `BOOT_INFO` where the BIOS boot loader puts them |
 
 ### Network
@@ -620,25 +622,26 @@ This is the layout the bootloader leaves. The kernel sees all of it at `DIRECT_B
 | `0x0000_0500` | 1 B | BIOS boot drive number saved by Stage 1 |
 | `0x0000_0600` – `0x0000_09FF` | 1 KiB | VESA VBE controller info (`0x0600`) & selected `ModeInfoBlock` (`0x0800`) |
 | `0x0000_5000` – `0x0000_5C03` | ~3 KiB | BIOS INT 15h E820 memory map (`0x5000` count + up to 128 × 24 B entries at `0x5004`) |
-| `0x0000_6000` – `0x0000_60FF` | 256 B | `BOOT_INFO` handoff block (`!OMGOS64` magic, VBE LFB address/geometry/RGB masks, E820 count, kernel/BSS sizes, OMGFS bounds, from UEFI the address of the ACPI RSDP at `+0x50`, 0 when unknown, and which disk this came from: a GUID at `+0x58`, what kind of GUID at `+0x68`, the kernel's sector at `+0x70`, and on an installed disk which system this is at `+0x69` and its seconds on trial at `+0x6A`) |
+| `0x0000_6000` – `0x0000_60FF` | 256 B | `BOOT_INFO` handoff block (`!OMGOS64` magic, VBE LFB address/geometry/RGB masks, E820 count, kernel/BSS sizes, OMGFS bounds, from UEFI the address of the ACPI RSDP at `+0x50`, 0 when unknown, and which disk this came from: a GUID at `+0x58`, what kind of GUID at `+0x68`, the kernel's sector at `+0x70`, and on an installed disk which system this is at `+0x69` and its seconds on trial at `+0x6A`, and from UEFI where the firmware's three calls for variables are and how many pieces of memory it needs for them, at `+0x78` to `+0x93`) |
+| `0x0000_6400` – `0x0000_6BFF` | 2 KiB | From UEFI: those pieces of memory, where each is, how large and of what kind |
 | `0x0000_7C00` – `0x0000_7DFF` | 512 B | Stage 1 MBR bootloader |
 | `0x0000_7E00` – `0x0000_8DFF` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `0x0001_0000` – `0x0001_3FFF` | 16 KiB | Stage 2 INT 13h disk bounce buffer (32 sectors per read) |
+| `0x0001_E000` – `0x0001_EFFF` | 4 KiB | Where the other processor cores start, in 16-bit mode (`cores.omg`) |
+| `0x0001_F000` – `0x0001_FFFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x01`, offset `0xF000`) |
 | `0x0002_0000` – `0x0002_5FFF` | 24 KiB | 64-bit page tables: PML4 (`0x20000`), PDPT (`0x21000`), 4× PD (`0x22000`–`0x25FFF` → 2,048 × 2 MiB pages = 4 GiB). Entries 0 and 128 of the PML4 are the same |
 | `0x0002_8000` – `0x0002_8219` | 538 B | 64-bit GDT (`0x28000`), with a TSS descriptor for each processor core, its GDTR (`0x28200`) and the IDTR (`0x28210`); the bootloader's own GDTR is at `0x28030` |
 | `0x0002_9000` – `0x0002_9FFF` | 4 KiB | 256-entry 64-bit IDT |
 | `0x0002_A000` – `0x0002_AFFF` | 4 KiB | Hand-assembled privileged instructions (`cpu.omg`) |
 | `0x0002_B000` – `0x0002_BFFF` | 4 KiB | A TSS for each processor core, and the kernel lock (`0x2BA00`) |
 | `0x0002_C000` – `0x0002_FFFF` | 16 KiB | The kernel's log (`klog.omg`) |
-| `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
-| `0x0003_1000` – `0x0003_1FFF` | 4 KiB | Where the other processor cores start, in 16-bit mode (`cores.omg`) |
 | `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the console's task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
 | `0x0010_0000` – `0x003F_FFFF` | ≤ 3 MiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000`+ | 32 KiB per GiB | The bitmap of free pages. It goes into the first free piece of memory above 4 MiB that is large enough, which is nearly always here |
 | behind it | dynamic | PMM-allocated physical pages: kernel heap (1–8 MiB at the start, more when it is needed), the picture of the console, task stacks |
 | MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer |
 
-Started by UEFI, the kernel finds the same things in the same places, except those that belong to the BIOS boot loader (below `0x5000`, and Stage 1, Stage 2 and the bounce buffer). `0x0002_6000` holds one more page table then, if the firmware put the loader above 4 GiB.
+Started by UEFI, the kernel finds the same things in the same places, except those that belong to the BIOS boot loader (below `0x5000`, and Stage 1, Stage 2 and the bounce buffer). `0x0002_6000` holds one more page table then, if the firmware put the loader above 4 GiB. Nothing of it is between `0x0003_0000` and `0x0005_FFFF`, because some firmwares keep that for themselves (QEMU's with Secure Boot does).
 
 ### 20 MiB Disk & Fixed VHD Map
 

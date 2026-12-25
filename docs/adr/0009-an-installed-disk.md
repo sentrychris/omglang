@@ -6,7 +6,9 @@ made the first partition 32 MiB, with room for two systems, and `/bin` and
 sectors of 512 bytes. On a disk whose sectors have 4096, the places are the
 same ones in bytes, but the second partition has 260 MiB: FAT32 has at
 least 65,525 clusters, and none can be smaller than a sector. Such a disk
-starts only from UEFI.
+starts only from UEFI. OMG OS can also have these three partitions in the
+free space of a disk with another system:
+[decision 29](0029-beside-another-system.md).
 
 ## Context
 
@@ -61,5 +63,5 @@ table and stage 1 last.
   keeps them: they can only be added to.
 - Stage 1 is written over when another system puts its own boot program
   there. Starting with UEFI still works then.
-- Some firmware wants an entry for a built-in disk. Making one means
-  calling the firmware from the installer, which nothing does yet.
+- Some firmware wants an entry for a built-in disk. The installer makes one
+  ([decision 29](0029-beside-another-system.md)).

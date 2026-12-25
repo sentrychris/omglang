@@ -45,7 +45,8 @@
 #      and on the screen.
 #  14. An installed disk with two systems starts the right one, and an update that
 #      does not work, or whose installation is cut off, ends with the old one running.
-#      A disk that does not start any more is repaired.
+#      A disk that does not start any more is repaired. In the free space of a disk with
+#      another system on it, OMG OS changes nothing else.
 #  15. The test can fail: a kernel that is broken on purpose is reported.
 #
 # These parts run side by side (OMG_TEST_JOBS), and some of them start several
@@ -2329,6 +2330,172 @@ osb_report update-repair $((5 + (${#osb_ovmf} > 0)))
 
 # === A disk with a GPT ======================================================
 
+# === Beside another system ==================================================
+#
+# A disk as Windows divides it, with free space on it: OMG OS is installed there, starts,
+# starts the other one and is updated, and not a byte of the other one has changed.
+
+# osb_elsewhere <disk> <original> <first> <last> <n>: "same" when they differ only from the
+# first to the last of these sectors of 512 bytes, and in the two copies of the partition
+# table. A sector of the disk is n of those.
+osb_elsewhere() {
+    local all from to
+    all=$(($(wc -c < "$1") / 512))
+    for from in "0:$5" "$((32 + 2 * $5)):$3" "$(($4 + 1)):$((all - 32 - $5))"; do
+        to=${from#*:}
+        from=${from%:*}
+        [ "$from" -lt "$to" ] || continue
+        if ! cmp -s <(dd if="$1" bs=512 skip="$from" count=$((to - from)) status=none) \
+            <(dd if="$2" bs=512 skip="$from" count=$((to - from)) status=none); then
+            echo "something between $from and $to"
+            return
+        fi
+    done
+    echo same
+}
+
+# osb_beside <name> <file with the firmware and its variables> [qemu options...]
+osb_beside() {
+    local name="$1" firmware="$2"
+    shift 2
+    osb_start "$name" - -m 256M -M q35 -smp 2 -drive "if=pflash,format=raw,file=$firmware" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial terminal=root" "$@"
+}
+
+osb_beside_windows() {
+    local d="$OSB_W/beside"
+    cp "$osb_ovmf" "$d/windows.fd"
+    osb_beside beside-install "$d/windows.fd" -drive "if=none,id=stick,format=raw,file=$d/one.img" -device ide-hd,drive=stick,bus=ide.0,bootindex=0 \
+        -drive "if=none,id=os,format=raw,file=$d/disk.img" -device ide-hd,drive=os,bus=ide.1
+    osb_until 'init: update: done$'
+    osb_expect "the kernel lets nobody change other things in the firmware" "uefi-entry rules" '^\[TERM\] uefi-entry: all ok'
+    osb_expect "whoever is not root cannot even ask it" "uefi-user" '^\[TERM\] uefi-user = 0$'
+    osb_expect "the other system is in the menu of the firmware" "uefi-entry add Windows sdb 1 /EFI/Microsoft/Boot/bootmgfw.efi" '^\[TERM\] entered as '
+    osb_type "omg-install --name attic --zone berlin --plain"
+    osb_wait '^\[TERM\] Which one is for OMG OS'
+    osb_type "sdb"
+    osb_seen "the installer finds the free space" '^\[TERM\]   1  use the 315 MB of free space on sdb, and keep everything else'
+    osb_type "1"
+    osb_wait '^\[TERM\] To go on, type: add to sdb'
+    osb_type "erase sdb"
+    osb_seen "it wants other words than for erasing" '^\[TERM\] Nothing was changed'
+    osb_type "omg-install --name attic --zone berlin --plain"
+    osb_wait '^\[TERM\] Which one is for OMG OS' 2
+    osb_type "sdb"
+    osb_wait '^\[TERM\]   1  use the 315 MB' 2
+    osb_type "1"
+    osb_wait '^\[TERM\] To go on, type: add to sdb' 2
+    osb_type "add to sdb"
+    osb_seen "it is installed" '^\[TERM\] It asks each time what is to be started: OMG OS, or Windows'
+    osb_expect "and is the first in the menu of the firmware" "omg-start" '^\[TERM\]   [0-9A-F]*  OMG OS: sdb, partition 7; shows the others for 5 seconds'
+    osb_seen "before the other one, which has kept its place" '^\[TERM\]   [0-9A-F]*  Windows: sdb, partition 1$'
+    osb_type "shutdown"
+    osb_gone || osb_stop
+
+    # The disk alone. The stand-in for Windows is OMG OS as well, but the firmware says what
+    # it starts.
+    "$OSB_W/image" put "$d/disk.img" "$d/new.update" new.update > /dev/null
+    osb_beside beside-windows "$d/windows.fd" -drive "if=none,id=os,format=raw,file=$d/disk.img" -device nvme,serial=1,drive=os
+    osb_until '^Press a number to start this system once'
+    sleep 0.5
+    osb_monitor "sendkey 2 20"
+    osb_comes "it shows both when it starts, and a key starts the other one" 'BdsDxe: starting Boot[0-9A-F]* "Windows" from HD(1,GPT,'
+    osb_monitor "system_reset"
+    osb_comes "the time after that it is itself again, by itself" '^\[TERM\] init: update: done' 1
+    osb_expect "an update is installed there" "omg-update new.update &" "$osb_updated"
+    osb_type "reboot"
+    osb_comes "and tried" '^\[OMG-OS\] This is system 2, on trial for 300 seconds'
+    osb_comes "it stays" '^\[OMG-OS\] The new system works'
+    osb_wait 'init: update: done$' 2
+    osb_expect "the other system can be asked for" "omg-start --next win" '^\[TERM\] The next time, this computer starts Windows\.'
+    osb_type "reboot"
+    osb_comes "and is started" 'BdsDxe: starting Boot[0-9A-F]* "Windows" from HD(1,GPT,' 2
+    osb_stop
+}
+
+# Encrypted, with sectors of 4096 bytes, and a firmware that knows nothing of it. The
+# keyboard is a German one, where y and z have changed places.
+osb_beside_large() {
+    local d="$OSB_W/beside"
+    cp "$osb_ovmf" "$d/large.fd"
+    osb_beside beside-large "$d/large.fd" -cpu max -drive "if=none,id=os,format=raw,file=$d/large.img" \
+        -device nvme,serial=1,drive=os,logical_block_size=4096,physical_block_size=4096
+    osb_until 'unlock: asking for the password of nvme0n1p5'
+    osb_type "Yebra 42 zz"
+    osb_comes "an encrypted one starts beside another system, with sectors of 4096 bytes" 'init: update: done$'
+    osb_expect "it can enter itself in the menu of the firmware" "omg-start --add" '^\[TERM\] This OMG OS is started first\.'
+    osb_expect "with its partition" "omg-start" '^\[TERM\]   [0-9A-F]*  OMG OS: nvme0n1, partition 4$'
+    osb_type "reboot"
+    osb_comes "from which it starts again" 'BdsDxe: starting Boot[0-9A-F]* "OMG OS" from HD(4,GPT,'
+    osb_comes "and asks again" 'unlock: asking for the password of nvme0n1p5' 2
+    osb_stop
+}
+
+osb_part_beside() {
+section "OMG-OS: beside another system"
+export PATH="$PATH:/usr/sbin:/sbin" MTOOLS_SKIP_CHECK=1
+if [ -z "$osb_ovmf" ]; then
+    echo "  (skipped: there is no UEFI for QEMU here)"
+    return
+fi
+if ! command -v mkfs.fat >/dev/null || ! command -v mcopy >/dev/null || ! command -v sfdisk >/dev/null; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "dosfstools, mtools and fdisk are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is not there"
+    else
+        echo "  (skipped: dosfstools, mtools or fdisk is not installed)"
+    fi
+    return
+fi
+osb_updaters "$OSB_W/beside"
+osb_crypt_tools beside > /dev/null
+"$OMG_NATIVE" --build tools/os/firmware/start.omg "$osb_d/omg-start" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/uefi-entry.omg "$osb_d/uefi-entry" >/dev/null 2>&1
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uefi-user.omg; } > "$osb_d/uefi-user.omg"
+"$OMG_NATIVE" --build --raw "$osb_d/uefi-user.omg" "$osb_d/uefi-user" >/dev/null 2>&1
+osb_made=$(for osb_p in one:1800000000 new:1800000100; do
+    osb_system "${osb_p%:*}" "${osb_p#*:}" ticks --add "$osb_d/install=bin/omg-install" --add "$osb_d/omg-start=bin/omg-start" \
+        --add "$osb_d/uefi-entry=bin/uefi-entry" --add "$osb_d/uefi-user=bin/uefi-user" --asks "$osb_d/unlock=bin/init" \
+        --asks tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf
+done 2>&1)
+assert_eq "two systems are made" "2" "$(printf '%s\n' "$osb_made" | grep -c 'signed by test')"
+
+# One for UEFI, one of Microsoft's own, itself, one of Linux, free space, and one for
+# repairs at the end, with a mark that nobody else understands. All of it is filled.
+truncate -s 480M "$osb_d/disk.img"
+printf '%s\n' 'label: gpt' 'start=2048,size=98304,type=U' 'start=100352,size=32768,type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE' \
+    'start=133120,size=131072,type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7,name="Basic data partition"' 'start=264192,size=81920,type=L,name=home' \
+    'start=962560,size=16384,type=DE94BBA4-06D1-4D40-A16A-BFD50179D6AC,attrs="RequiredPartition GUID:63"' | sfdisk -q "$osb_d/disk.img"
+truncate -s 48M "$osb_d/efi.img"
+mkfs.fat -F 32 "$osb_d/efi.img" >/dev/null 2>&1
+"$OSB_W/image" get "$osb_img" /usr/lib/boot/bootx64.efi "$osb_d/bootx64.efi" >/dev/null
+mmd -i "$osb_d/efi.img" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot
+mcopy -i "$osb_d/efi.img" "$osb_d/bootx64.efi" ::/EFI/Microsoft/Boot/bootmgfw.efi
+dd if="$osb_d/efi.img" of="$osb_d/disk.img" bs=1M seek=1 conv=notrunc status=none
+yes 'somebody else' 2>/dev/null | head -c 120M | dd of="$osb_d/disk.img" bs=1M seek=49 conv=notrunc iflag=fullblock status=none
+yes 'to repair it' 2>/dev/null | head -c 8M | dd of="$osb_d/disk.img" bs=1M seek=470 conv=notrunc iflag=fullblock status=none
+printf '\353\122\220NTFS    ' | dd of="$osb_d/disk.img" bs=1M seek=65 conv=notrunc status=none
+cp --sparse=always "$osb_d/disk.img" "$osb_d/before.img"
+
+truncate -s 560M "$osb_d/large.img"
+printf 'g\nn\n1\n256\n+25599\nn\n2\n137216\n\nw\n' | fdisk -b 4096 "$osb_d/large.img" >/dev/null 2>&1
+yes 'somebody else' 2>/dev/null | head -c 100M | dd of="$osb_d/large.img" bs=1M seek=1 conv=notrunc iflag=fullblock status=none
+cp --sparse=always "$osb_d/large.img" "$osb_d/large-before.img"
+"$osb_d/locked" beside "$osb_d/one.img" "$osb_d/large.img" "Zebra 42 yy"
+
+osb_beside_windows > "$OSB_W/beside-windows.res" &
+osb_beside_large > "$OSB_W/beside-large.res"
+wait
+osb_report beside-windows 15
+osb_report beside-large 5
+sfdisk -d "$osb_d/before.img" | sed 's/.*img\([0-9]\)/\1/' | grep '^[0-9]' > "$osb_d/parts"
+assert_eq "the partitions of the others are in the table as they were" "$(cat "$osb_d/parts")" \
+    "$(sfdisk -d "$osb_d/disk.img" | sed 's/.*img\([0-9]\)/\1/' | grep '^[1-5] ')"
+assert_contains "and nothing is wrong with it" "No errors detected" "$(sfdisk --verify "$osb_d/disk.img" 2>&1)"
+assert_eq "every byte beside OMG OS is what it was" "same" "$(osb_elsewhere "$osb_d/disk.img" "$osb_d/before.img" 346112 962559 1)"
+assert_eq "also with large sectors" "same" "$(osb_elsewhere "$osb_d/large.img" "$osb_d/large-before.img" 206848 1097727 8)"
+assert_contains "nothing is wrong with its files" ", 0 problems" "$("$OSB_W/image" check "$osb_d/disk.img")"
+}
+
 # === Disks with Large Sectors ===============================================
 #
 # An NVMe disk and a stick with sectors of 4096 bytes. QEMU refuses to read or write
@@ -3317,7 +3484,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large gpt install choose update beside crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
