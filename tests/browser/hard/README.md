@@ -36,8 +36,8 @@ line; the answers must not.
 
 ## Where the browser differs
 
-It accepts the 39 good ones. It refuses 94 of the 131 bad ones. The other
-37 are marked `NOT AS EXPECTED` in `../want/hard.txt`. They break rules for
+It accepts the 39 good ones. It refuses 95 of the 131 bad ones. The other
+36 are marked `NOT AS EXPECTED` in `../want/hard.txt`. They break rules for
 those who issue certificates, and it accepts them on purpose, because none
 lets anybody pass for a server that no authority vouched for:
 
@@ -54,4 +54,3 @@ lets anybody pass for a server that no authority vouched for:
 | `san::underscore-dns` | `abc_def.example.com` | there are such servers |
 | `webpki::malformed-aia` | the address where the issuer's certificate can be had cannot be read | the browser does not read it |
 | `webpki::forbidden-rsa-not-divisible-by-8-…` (2) | an RSA key of 2,052 bits | as strong as one of 2,048 |
-| `webpki::san::public-suffix-multi-label-wildcard-san` | `*.co.uk` | this one is a gap. It takes the list of the names under which anyone can register, which the browser does not have. It refuses `*.uk` and `*.com` |
