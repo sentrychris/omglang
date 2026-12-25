@@ -13,6 +13,7 @@ alloc SYS_WRITE := 1
 alloc SYS_OPEN := 2
 alloc SYS_CLOSE := 3
 alloc SYS_STAT := 4
+alloc SYS_FSTAT := 5
 alloc SYS_LSTAT := 6
 alloc SYS_LSEEK := 8
 alloc SYS_POLL := 7
@@ -32,6 +33,7 @@ alloc SYS_BIND := 49
 alloc SYS_LISTEN := 50
 alloc SYS_GETPEERNAME := 52
 alloc SYS_SETSOCKOPT := 54
+alloc SYS_GETSOCKOPT := 55
 alloc SYS_FORK := 57
 alloc SYS_EXECVE := 59
 alloc SYS_WAIT4 := 61
@@ -43,6 +45,7 @@ alloc SYS_RENAME := 82
 alloc SYS_MKDIR := 83
 alloc SYS_RMDIR := 84
 alloc SYS_UNLINK := 87
+alloc SYS_SYMLINK := 88
 alloc SYS_READLINK := 89
 alloc SYS_CHMOD := 90
 alloc SYS_FCHMOD := 91
@@ -57,6 +60,7 @@ alloc SYS_SETRLIMIT := 160
 alloc SYS_GETDENTS64 := 217
 alloc SYS_CLOCK_GETTIME := 228
 alloc SYS_EXIT_GROUP := 231
+alloc SYS_UTIMENSAT := 280
 alloc SYS_ACCEPT4 := 288
 alloc SYS_SIGNALFD4 := 289
 alloc SYS_PIPE2 := 293
@@ -68,10 +72,16 @@ alloc EAGAIN := 11
 alloc EACCES := 13
 alloc EEXIST := 17
 alloc ENOTDIR := 20
+alloc EISDIR := 21
 alloc EINVAL := 22
+alloc EFBIG := 27
+alloc ENOSPC := 28
 alloc EPIPE := 32
 alloc EADDRINUSE := 98
+alloc ETIMEDOUT := 110
 alloc ECONNREFUSED := 111
+alloc EINPROGRESS := 115
+alloc EDQUOT := 122
 alloc E_NO_HOST := 1000        # ours: a host name that cannot be resolved
 
 alloc F_GETFL := 3
@@ -88,6 +98,7 @@ alloc O_CLOEXEC := 524288
 alloc TCGETS := 21505
 alloc TCSETS := 21506
 alloc TIOCSCTTY := 21518
+alloc TIOCGWINSZ := 21523
 alloc TIOCSWINSZ := 21524
 alloc TIOCGPTN := 2147767344
 alloc TIOCSPTLCK := 1074025521
@@ -142,6 +153,12 @@ proc os_write_all(fd, p, n) {
         }
     }
     return 0
+}
+
+# Whether an error says that there is no room: a full disk, or as much
+# as the user or the program may have.
+proc os_is_full(code) {
+    return code == ENOSPC or code == EDQUOT or code == EFBIG
 }
 
 proc os_die(text) {
@@ -306,7 +323,20 @@ proc os_open(path, kind) {
     if kind == 2 { flags := 1 | O_CREAT | O_APPEND }
     if kind == 3 { flags := 2 }
     if kind == 4 { flags := 2 | O_CREAT | O_TRUNC }
-    return os_sys3(SYS_OPEN, path + S_DATA, flags | O_CLOEXEC, 438)
+    alloc fd := os_sys3(SYS_OPEN, path + S_DATA, flags | O_CLOEXEC, 438)
+    if fd < 0 or kind != 0 {
+        return fd
+    }
+    # Linux opens a directory to read, and then cannot read from it.
+    alloc buf := rt_alloc(160)
+    alloc r := os_sys2(SYS_FSTAT, fd, buf)
+    alloc mode := __peek32(buf + 24)
+    rt_free(buf, 160)
+    if r == 0 and mode & 61440 == 16384 {
+        os_close(fd)
+        return 0 - EISDIR
+    }
+    return fd
 }
 
 # Another descriptor for one that the program was started with, the
@@ -382,6 +412,56 @@ proc os_stat(path, out) {
     return r
 }
 
+alloc os_link_text := 0
+
+# The text of the link at a path into os_link_text. 0, or a negative
+# errno.
+proc os_link_read(path) {
+    alloc buf := rt_alloc(4096)            # the longest that Linux has
+    alloc n := os_sys3(SYS_READLINK, path + S_DATA, buf, 4096)
+    if n >= 0 {
+        os_link_text := rt_str_from(buf, n)
+        n := 0
+    }
+    rt_free(buf, 4096)
+    return n
+}
+
+proc os_link_make(target, path) {
+    return os_sys2(SYS_SYMLINK, target + S_DATA, path + S_DATA)
+}
+
+proc os_set_mtime(path, ms) {
+    alloc sec := ms // 1000
+    alloc rest := ms - sec * 1000
+    if rest < 0 {
+        sec := sec - 1
+        rest := rest + 1000
+    }
+    alloc times := rt_alloc(32)
+    __poke64(times, 0)
+    __poke64(times + 8, 1073741822)        # UTIME_OMIT: when it was read
+    __poke64(times + 16, sec)
+    __poke64(times + 24, rest * 1000000)
+    alloc r := __syscall(SYS_UTIMENSAT, -100, path + S_DATA, times, 0, 0, 0)
+    rt_free(times, 32)
+    return r
+}
+
+# The rows of the terminal that stream n is, times 2 to the 32, and its
+# columns; -1 when it is no terminal.
+proc os_terminal_size(n) {
+    alloc ws := rt_alloc(16)
+    alloc r := os_sys3(SYS_IOCTL, n, TIOCGWINSZ, ws)
+    if r >= 0 {
+        r := (__peek16(ws) << 32) | __peek16(ws + 2)
+    } else {
+        r := -1
+    }
+    rt_free(ws, 16)
+    return r
+}
+
 # The bytes in all, in use, and free for this user, of the disk that a
 # path is on, into the three words at `out`. Returns 0, or a negative
 # errno.
@@ -402,8 +482,9 @@ proc os_disk_space(path, out) {
     return r
 }
 
-# What is at a path: its kind, its size, the time of the last write and
-# its permissions into the four words at `out`. Returns 0, or a negative
+# What is at a path: its kind, its size, the time of the last write, its
+# permissions, the numbers of its owner and group, and how many names it
+# has, into the seven words at `out`. Returns 0, or a negative
 # errno.
 proc os_info(path, follow, out) {
     alloc buf := rt_alloc(160)
@@ -424,6 +505,9 @@ proc os_info(path, follow, out) {
         __poke64(out + 8, __peek64(buf + 48))
         __poke64(out + 16, __peek64(buf + 88) * 1000 + __peek64(buf + 96) // 1000000)
         __poke64(out + 24, mode & 4095)
+        __poke64(out + 32, __peek32(buf + 28))
+        __poke64(out + 40, __peek32(buf + 32))
+        __poke64(out + 48, __peek64(buf + 16))
     }
     rt_free(buf, 160)
     return r
@@ -805,8 +889,10 @@ proc os_env_with(env, texts) {
 
 # Start argv with its three streams as `io` says (see rt_io in
 # builtins.omg) and the descriptors in `fds` (rt_fds_option, or 0), in
-# the directory `dir` and with the environment `env` (0: ours). Returns the process, or a negative errno, with what it was
-# about in rt_start_stage.
+# the directory `dir` and with the environment `env` (0: ours). `group`:
+# 1 for a process group of its own, 2 for a session of its own with the
+# terminal that its streams are. Returns the process, or a negative
+# errno, with what it was about in rt_start_stage.
 proc os_process_start(list, argv, io, dir, env, group, fds) {
     alloc mem := rt_alloc(16)
     alloc r := 0
@@ -875,7 +961,9 @@ proc os_process_start(list, argv, io, dir, env, group, fds) {
             # The child. What goes wrong here is written to the pipe, which
             # closes by itself when the program starts.
             os_sig_release()
-            if group {
+            if group == 2 {
+                os_sys1(SYS_SETSID, 0)
+            } elif group {
                 os_sys2(SYS_SETPGID, 0, 0)     # Ctrl-C goes to our group
             }
             i := 0
@@ -887,6 +975,9 @@ proc os_process_start(list, argv, io, dir, env, group, fds) {
                     os_sys2(SYS_DUP2, __peek64(rec + IO_CHILD), i)
                 }
                 i := i + 1
+            }
+            if group == 2 {
+                os_sys3(SYS_IOCTL, 0, TIOCSCTTY, 0)    # its Ctrl-C comes from there
             }
             i := 0
             loop i < nfds {
@@ -1155,8 +1246,38 @@ proc os_read_key() {
 
 # Start argv on a new pseudo-terminal; returns the descriptor of our
 # end of it, set not to block, or a negative errno.
+alloc os_pty_slave := 0
+
+# A new terminal, for process_start: our end of it, which does not make
+# us wait, and in os_pty_slave the program's; or a negative errno.
+proc os_pty_open() {
+    alloc master := os_sys3(SYS_OPEN, "/dev/ptmx" + S_DATA, 2 | O_NOCTTY | O_CLOEXEC | O_NONBLOCK, 0)
+    if master < 0 {
+        return master
+    }
+    alloc mem := rt_alloc(16)
+    __poke32(mem, 0)
+    os_sys3(SYS_IOCTL, master, TIOCSPTLCK, mem)
+    alloc r := os_sys3(SYS_IOCTL, master, TIOCGPTN, mem)
+    if r >= 0 {
+        alloc b := rt_buf_new()
+        rt_buf_str(b, "/dev/pts/")
+        rt_buf_int(b, __peek32(mem))
+        alloc name := rt_buf_finish(b)
+        r := os_sys3(SYS_OPEN, name + S_DATA, 2 | O_NOCTTY | O_CLOEXEC, 0)
+        rt_drop(T_STR, name)
+    }
+    rt_free(mem, 16)
+    if r < 0 {
+        os_close(master)
+        return r
+    }
+    os_pty_slave := r
+    return master
+}
+
 proc os_pty_spawn(list, argv) {
-    alloc master := os_sys3(SYS_OPEN, "/dev/ptmx" + S_DATA, 2 | O_NOCTTY, 0)
+    alloc master := os_sys3(SYS_OPEN, "/dev/ptmx" + S_DATA, 2 | O_NOCTTY | O_CLOEXEC, 0)
     if master < 0 {
         return master
     }
@@ -1687,14 +1808,60 @@ proc os_tcp_accept(s) {
     return 0
 }
 
-proc os_tcp_connect(host, port) {
+# Wait until the socket s, which does not make its program wait, has its
+# connection. 0, or a negative errno.
+proc os_connected(s, ms) {
+    alloc end := os_time_ms() + ms
+    alloc cell := rt_alloc(16)
+    alloc r := 0
+    loop true {
+        __poke32(cell, s)
+        __poke16(cell + 4, POLLOUT)
+        __poke16(cell + 6, 0)
+        r := os_sys3(SYS_POLL, cell, 1, ms)
+        if r != 0 - EINTR {
+            break
+        }
+        ms := end - os_time_ms()
+        if ms < 0 {
+            ms := 0
+        }
+    }
+    if r == 0 {
+        r := 0 - ETIMEDOUT
+    } elif r > 0 {
+        __poke32(cell, 0)
+        __poke32(cell + 8, 4)
+        r := __syscall(SYS_GETSOCKOPT, s, 1, 4, cell, cell + 8, 0)    # SO_ERROR
+        if r == 0 {
+            r := 0 - __peek32(cell)
+        }
+    }
+    rt_free(cell, 16)
+    return r
+}
+
+# Connect, in at most `ms` milliseconds unless that is negative.
+proc os_tcp_connect(host, port, ms) {
     alloc sa := os_sockaddr(host, port)
     if sa == 0 {
         return 0 - E_NO_HOST
     }
     alloc s := os_sys3(SYS_SOCKET, 2, 1 | O_CLOEXEC, 0)
     if s >= 0 {
+        if ms > 2147483647 {
+            ms := -1
+        }
+        if ms >= 0 {
+            os_tcp_nonblocking(s, 1)
+        }
         alloc r := os_sys3(SYS_CONNECT, s, sa, 16)
+        if r == 0 - EINPROGRESS {
+            r := os_connected(s, ms)
+        }
+        if ms >= 0 {
+            os_tcp_nonblocking(s, 0)
+        }
         if r < 0 {
             os_close(s)
             s := r
@@ -2285,6 +2452,7 @@ proc xw_key(sym) {
     if sym == 65367 { return 266 }
     if sym == 65365 { return 267 }
     if sym == 65366 { return 268 }
+    if sym == 65379 or sym == 65438 { return 269 }
     if sym >= 65470 and sym <= 65481 { return 270 + sym - 65470 }
     return 0
 }
@@ -2346,7 +2514,7 @@ proc xw_connect() {
         s := xw_connect_local(num)
     } else {
         alloc host := rt_str_from(d, colon)
-        s := os_tcp_connect(host, 6000 + num)
+        s := os_tcp_connect(host, 6000 + num, -1)
         rt_drop(T_STR, host)
     }
     if s < 0 {
@@ -2609,6 +2777,13 @@ proc xw_key_of(q) {
     return xw_key(sym)
 }
 
+# What was held down when the event at q happened: 1 Shift, 2 Ctrl, 4
+# Alt, added up.
+proc xw_mods(q) {
+    alloc state := __peek16(q + 28)
+    return (state & 1) | ((state & 4) >> 1) | ((state & 8) >> 1)
+}
+
 # Another program asks for the text this one put on the clipboard (the
 # request is the event at q): hand it over as a property on the asker's
 # window, and tell it so.
@@ -2660,8 +2835,9 @@ proc xw_selection_request(q) {
 # changed size (width and height in out), 5 the pointer moved
 # (x and y in out), 6 a mouse button went down and 7 up (x, y and the
 # button: 1 left, 2 middle, 3 right), 8 the wheel turned (x, y, and 1
-# for a notch away from the user or -1 for one towards). Any window that
-# has to be painted again is, whichever the program asks about.
+# for a notch away from the user or -1 for one towards). With 5 to 8 the
+# fourth word is what was held down, as with a key. Any window that has
+# to be painted again is, whichever the program asks about.
 proc os_win_event(win, out) {
     alloc q := xw_q
     alloc at := 0                                # kept events that were looked at
@@ -2707,9 +2883,8 @@ proc os_win_event(win, out) {
         } elif code == 2 or code == 3 {          # KeyPress, KeyRelease
             alloc key := xw_key_of(q)
             if key != 0 {
-                alloc state := __peek16(q + 28)
                 __poke64(out, key)
-                __poke64(out + 8, (state & 1) | ((state & 4) >> 1) | ((state & 8) >> 1))
+                __poke64(out + 8, xw_mods(q))
                 if code == 3 {
                     return 9
                 }
@@ -2721,6 +2896,7 @@ proc os_win_event(win, out) {
             __poke64(out, xw_s16(q + 24))
             __poke64(out + 8, xw_s16(q + 26))
             __poke64(out + 16, button)
+            __poke64(out + 24, xw_mods(q))
             if code == 6 {
                 return 5
             }

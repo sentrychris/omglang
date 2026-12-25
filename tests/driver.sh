@@ -311,6 +311,14 @@ else
     fail "--emit-c output failed to compile"
 fi
 
+# Nothing is called that no header declares: older compilers let that
+# pass, and take what comes back for an int.
+if out=$("$emit_cc" -fsyntax-only -Werror=implicit-function-declaration "$TMPDIR_TEST/fixture-direct.c" 2>&1); then
+    pass "--emit-c output calls only what is declared"
+else
+    fail "--emit-c output calls only what is declared" "$out"
+fi
+
 # And the resulting binary runs correctly. Its own path is checked
 # apart from the rest, as for the --build fixture above.
 direct_out=$("$TMPDIR_TEST/fixture-direct" z 2>/dev/null)

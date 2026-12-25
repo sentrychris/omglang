@@ -1034,7 +1034,8 @@ Always available, no import needed.
 | `file_exists(path)`            | does the file exist?                                  |
 | `file_size(path)`              | a file's length in bytes                              |
 | `file_mtime(path)`             | when a file was last changed, in ms since 1970        |
-| `file_info(path)`              | what is there: a dict with `kind` (`"file"`, `"dir"`, `"link"`, `"other"`), `size`, `mtime` and `mode` (permission bits), or `none` |
+| `file_set_mtime(path, ms)`     | set that time                                         |
+| `file_info(path)`              | what is there: a dict with `kind` (`"file"`, `"dir"`, `"link"`, `"other"`), `size`, `mtime`, `mode` (permission bits), `uid`, `gid` and `links` (how many names it has), or `none` |
 | `file_info(path, true)`        | the same for what a link leads to                     |
 | `is_dir(path)`                 | is the path a directory?                              |
 | `read_dir(path)`               | list of entry names (sorted, no `.`/`..`)             |
@@ -1042,6 +1043,8 @@ Always available, no import needed.
 | `remove_dir(path)`             | delete an empty directory; returns `none` (`std/files` has `remove_tree`) |
 | `file_remove(path)`            | delete a file or a link (not a directory); returns `none` (missing/invalid path raises `ValueError`) |
 | `file_rename(old, new)`        | rename or move a file or directory (overwriting an existing destination file); returns `none` |
+| `make_link(target, path)`      | make a link at `path` that leads to `target`, which is kept as it is written and need not exist |
+| `link_target(path)`            | what a link leads to, as it was written               |
 | `disk_space(path)`             | the disk that a path is on, in bytes: a dict with `total`, `used` and `free` (what this user can still write) |
 | `umask()`, `umask(mask)`       | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `chmod(path, mode)`            | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
@@ -1054,13 +1057,14 @@ Always available, no import needed.
 | `sleep_ms(n)`                  | pause the process for `n` milliseconds                |
 | `stdin_set_raw(on)`            | toggle cbreak / no-echo mode (Unix terminals and the Windows console) |
 | `stdin_read_key()`             | non-blocking one-byte read; returns char or `false`   |
+| `terminal_size(n)`             | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
 | **Errors**                     |                                                       |
 | `panic(msg)` / `raise(msg)`    | raise a runtime error (catchable with `try`/`except`) |
 | `exit_with_error(msg)`         | print `msg` to stderr verbatim and exit 1 (uncatchable) |
 | **Networking**                 | (see [docs/09-http-server.md](docs/09-http-server.md)) |
 | `tcp_listen(host, port)`       | a listening TCP socket; with the host `"unix:<path>"`, one that is a file on this machine |
 | `tcp_accept(listener)`         | the next connection to it                             |
-| `tcp_connect(host, port)`      | a connection to somewhere else                        |
+| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then |
 | `tcp_read(h, max)`             | up to `max` bytes as a byte list; empty once the other side has closed |
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
 | `tcp_close(h)`                 | close a socket                                        |
@@ -1070,7 +1074,7 @@ Always available, no import needed.
 | **A window**                   | (programs run by `omg` or built to machine code, on Linux and Windows; see [docs/10-video.md](docs/10-video.md)) |
 | `window_open(title, w, h)`     | open a window `w` x `h` pixels inside; returns a handle. There can be several |
 | `window_draw(win, pixels, width)` | show a picture: a list with one int per pixel (`red * 65536 + green * 256 + blue`), in rows of `width`; scaled to fit the window |
-| `window_poll(win)`             | what happened to the window: `false`, `["key", name, held]`, `["move", x, y]`, `["down", x, y, button]`, `["up", x, y, button]`, `["wheel", x, y, turn]`, `["resize", w, h]` or `["close"]`; never waits |
+| `window_poll(win)`             | what happened to the window: `false`, `["key", name, held]`, `["move", x, y, held]`, `["down", x, y, button, held]`, `["up", x, y, button, held]`, `["wheel", x, y, turn, held]`, `["resize", w, h]` or `["close"]`; never waits |
 | `window_title(win, title)`     | give the window a new title                           |
 | `window_cursor(win, shape)`    | the pointer over the window: `"arrow"`, `"hand"`, `"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"` or `"size-up"` |
 | `clipboard_get(win)`           | the text on the system's clipboard, `""` when there is none |
@@ -1086,7 +1090,7 @@ Always available, no import needed.
 | `random_bytes(n)`              | `n` bytes nobody can guess, from the system, as a byte list |
 | **Process control**            |                                                       |
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
-| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
+| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `process_kill(pid, force)`     | the same for any process, by its number, or with `-g` for the process group `g`; `false` when there is none |

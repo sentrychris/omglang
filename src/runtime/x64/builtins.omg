@@ -972,7 +972,7 @@ proc bi_print(t, v) {
         return rt_type_error("print() expects a string")
     }
     rt_buf_str(rt_out_buf(), v)
-    rt_out_flush()
+    rt_out_send()
     rt_tag := T_NONE
     return 0
 }
@@ -1398,7 +1398,8 @@ proc rt_env_check(env) {
 
 # process_start(argv, options): start a program and go on. Returns a
 # dict: `process` for process_wait and process_stop, `pid`, and under
-# `stdin`, `stdout` and `stderr` our ends of the pipes, or none.
+# `stdin`, `stdout` and `stderr` our ends of the pipes, or none; for a
+# program in a terminal of its own also `pty`, for the pty_ builtins.
 proc bi_process_start(lt, l, ot, opts) {
     if ot != T_DICT {
         return rt_type_error("process_start() expects (argv: [str], options: dict)")
@@ -1410,6 +1411,9 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc group := 0
     alloc fds := 0
     alloc fds_size := 0
+    alloc pty := 0
+    alloc rows := 0
+    alloc cols := 0
     alloc i := 0
     loop i < 3 {
         __poke64(io + i * IO_SIZE, IO_SHARE)
@@ -1459,10 +1463,64 @@ proc bi_process_start(lt, l, ot, opts) {
                 fds := rt_fds_option(v)
                 fds_size := rt_fds_size(v)
             }
+        } elif rt_str_eq(key, "pty") {
+            if t == T_LIST {
+                alloc size := __peek64(v + L_ITEMS)
+                if __peek64(v + L_LEN) != 2 or __peek64(size + 8) != T_INT or __peek64(size + 24) != T_INT {
+                    return rt_type_error("process_start: pty is a bool, [rows, columns] or none")
+                }
+                rows := __peek64(size)
+                cols := __peek64(size + 16)
+                pty := 1
+            } elif t == T_BOOL or t == T_NONE {
+                pty := t == T_BOOL and v != 0
+            } else {
+                return rt_type_error("process_start: pty is a bool, [rows, columns] or none")
+            }
         } else {
             return rt_throw2("ValueError", "process_start: there is no option ", T_STR, key)
         }
         e := e + 32
+    }
+    alloc master := -1
+    alloc slave := -1
+    alloc own_env := 0
+    if pty {
+        if __peek64(io) + __peek64(io + IO_SIZE) + __peek64(io + IO_SIZE * 2) != 0 {
+            return rt_value_error("process_start: with pty all three streams are the terminal")
+        }
+        master := os_pty_open()
+        if master < 0 {
+            return rt_os_error("process_start: cannot make a terminal", 0, 0 - master)
+        }
+        if rows > 0 or cols > 0 {
+            os_pty_resize(master, rows, cols)
+        }
+        slave := os_pty_slave
+        i := 0
+        loop i < 3 {
+            __poke64(io + i * IO_SIZE, IO_FD)
+            __poke64(io + i * IO_SIZE + IO_VALUE, slave)
+            i := i + 1
+        }
+        group := 2                                 # a session of its own
+        # What kind of terminal it is, unless the program that asks for
+        # it says so itself.
+        own_env := rt_dict_new()
+        rt_dict_put(own_env, "TERM", T_STR, "xterm-256color")
+        if env != 0 {
+            alloc at := __peek64(env + D_ENTRIES)
+            i := 0
+            loop i < __peek64(env + D_USED) {
+                if __peek64(at) != 0 {
+                    rt_inc(__peek64(at + 24), __peek64(at + 16))
+                    rt_dict_put(own_env, __peek64(at), __peek64(at + 24), __peek64(at + 16))
+                }
+                at := at + 32
+                i := i + 1
+            }
+        }
+        env := own_env
     }
     if rt_procs == 0 {
         rt_procs := rt_alloc(PROCS_MAX * 8)
@@ -1478,6 +1536,13 @@ proc bi_process_start(lt, l, ot, opts) {
     rt_out_flush()
     rt_start_stage := 0
     alloc p := os_process_start(l, argv, io, dir, env, group, fds)
+    if pty {
+        os_close(slave)
+        rt_drop(T_DICT, own_env)
+        if p < 0 {
+            os_pty_close(master)
+        }
+    }
     if p < 0 {
         alloc what := "process_start: cannot start"
         alloc name := __peek64(__peek64(l + L_ITEMS))
@@ -1501,6 +1566,9 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc d := rt_dict_new()
     rt_dict_put(d, "process", T_INT, PROC_BASE + h + 1)
     rt_dict_put(d, "pid", T_INT, rt_start_pid)
+    if pty {
+        rt_dict_put(d, "pty", T_INT, master)
+    }
     i := 0
     loop i < 3 {
         alloc rec := io + i * IO_SIZE
@@ -1743,12 +1811,17 @@ proc rt_own_stream(path) {
 }
 
 # Everything from descriptor fd up to the end, in a new byte buffer.
+# rt_read_error is 0, or the reason why there is not all of it.
+alloc rt_read_error := 0
+
 proc rt_read_all(fd) {
     alloc b := rt_buf_new()
+    rt_read_error := 0
     loop true {
         rt_buf_reserve(b, 65536)
         alloc got := os_read(fd, __peek64(b) + __peek64(b + 8), __peek64(b + 16) - __peek64(b + 8))
         if got <= 0 {
+            rt_read_error := 0 - got
             break
         }
         __poke64(b + 8, __peek64(b + 8) + got)
@@ -1759,6 +1832,10 @@ proc rt_read_all(fd) {
 proc bi_file_read_1(t, h) {
     alloc e := rt_file_entry(t, h, "file_read()")
     alloc b := rt_read_all(__peek64(e) - 1)
+    if rt_read_error != 0 {
+        rt_drop(T_STR, rt_buf_finish(b))
+        return rt_os_error("file_read", 0, rt_read_error)
+    }
     if __peek64(e + 8) & FILE_BINARY {
         rt_tag := T_BYTES
         return rt_buf_to_bytes(b)
@@ -1787,7 +1864,11 @@ proc bi_file_read_2(t, h, mt, max) {
         }
         rt_buf_reserve(b, step)
         alloc got := os_read(fd, __peek64(b) + __peek64(b + 8), step)
-        if got <= 0 {
+        if got < 0 and left == max {
+            rt_drop(T_STR, rt_buf_finish(b))
+            return rt_os_error("file_read", 0, 0 - got)
+        }
+        if got <= 0 {              # after an error the next call tells of it
             break
         }
         __poke64(b + 8, __peek64(b + 8) + got)
@@ -1840,10 +1921,10 @@ proc rt_file_info(t, path, follow) {
         return rt_type_error("file_info() expects (path: str, follow: bool)")
     }
     alloc full := rt_resolve(path)
-    alloc cell := rt_alloc(32)
+    alloc cell := rt_alloc(64)
     alloc r := os_info(full, follow, cell)
     if r < 0 {
-        rt_free(cell, 32)
+        rt_free(cell, 64)
         if os_not_there(r) {
             rt_drop(T_STR, full)
             rt_tag := T_NONE
@@ -1862,7 +1943,10 @@ proc rt_file_info(t, path, follow) {
     rt_dict_put(d, "size", T_INT, __peek64(cell + 8))
     rt_dict_put(d, "mtime", T_INT, __peek64(cell + 16))
     rt_dict_put(d, "mode", T_INT, __peek64(cell + 24))
-    rt_free(cell, 32)
+    rt_dict_put(d, "uid", T_INT, __peek64(cell + 32))
+    rt_dict_put(d, "gid", T_INT, __peek64(cell + 40))
+    rt_dict_put(d, "links", T_INT, __peek64(cell + 48))
+    rt_free(cell, 64)
     rt_tag := T_DICT
     return d
 }
@@ -1876,6 +1960,80 @@ proc bi_file_info_2(t, path, ft, follow) {
         return rt_type_error("file_info() expects (path: str, follow: bool)")
     }
     return rt_file_info(t, path, follow)
+}
+
+# link_target(path): where a symbolic link leads, as it is written there.
+proc bi_link_target(t, path) {
+    if t != T_STR {
+        return rt_type_error("link_target() expects a path string")
+    }
+    alloc full := rt_resolve(path)
+    os_link_text := 0
+    alloc r := os_link_read(full)
+    if r < 0 {
+        return rt_os_error("cannot read the link", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    rt_tag := T_STR
+    return os_link_text
+}
+
+# make_link(target, path): a symbolic link at `path` that leads to
+# `target`, which need not exist and is taken from the link's place.
+proc bi_make_link(tt, target, pt, path) {
+    if tt != T_STR or pt != T_STR {
+        return rt_type_error("make_link() expects (target: str, path: str)")
+    }
+    alloc full := rt_resolve(path)
+    alloc r := os_link_make(target, full)
+    if r < 0 {
+        return rt_os_error("cannot make the link", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    rt_tag := T_NONE
+    return 0
+}
+
+# file_set_mtime(path, ms): when a file was written last, in ms since
+# 1970, as file_mtime gives it.
+proc bi_file_set_mtime(t, path, mt, ms) {
+    if t != T_STR or mt != T_INT {
+        return rt_type_error("file_set_mtime() expects (path: str, ms: int)")
+    }
+    # From 1601, where Windows begins to count, to the end of 9999.
+    if ms < -11644473600000 or ms > 253402300799999 {
+        return rt_value_error("file_set_mtime: that is no time for a file")
+    }
+    alloc full := rt_resolve(path)
+    alloc r := os_set_mtime(full, ms)
+    if r < 0 {
+        return rt_os_error("cannot set the time of", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    rt_tag := T_NONE
+    return 0
+}
+
+# terminal_size(n): [rows, columns] of the terminal that stream n of the
+# program is (0 its input, 1 its output, 2 its errors), or none when it
+# is something else.
+proc bi_terminal_size(t, n) {
+    if t != T_INT {
+        return rt_type_error("terminal_size() expects 0, 1 or 2")
+    }
+    if n < 0 or n > 2 {
+        return rt_value_error("terminal_size() expects 0, 1 or 2")
+    }
+    alloc size := os_terminal_size(n)
+    if size < 0 {
+        rt_tag := T_NONE
+        return 0
+    }
+    alloc l := rt_list_alloc(2)
+    rt_list_push(l, T_INT, size >> 32)
+    rt_list_push(l, T_INT, size & 4294967295)
+    rt_tag := T_LIST
+    return l
 }
 
 # disk_space(path): how large the disk is that a path is on, how much of
@@ -1972,8 +2130,11 @@ proc bi_file_write(t, h, dt, data) {
 
 proc bi_file_close(t, h) {
     alloc e := rt_file_entry(t, h, "file_close()")
-    os_close(__peek64(e) - 1)
+    alloc r := os_close(__peek64(e) - 1)
     __poke64(e, 0)
+    if r < 0 and os_is_full(0 - r) {       # some disks say it only now
+        return rt_os_error("file_close", 0, 0 - r)
+    }
     rt_tag := T_NONE
     return 0
 }
@@ -2015,6 +2176,10 @@ proc bi_read_file(t, path) {
     }
     alloc b := rt_read_all(fd)
     os_close(fd)
+    if rt_read_error != 0 {
+        rt_drop(T_STR, rt_buf_finish(b))
+        return rt_os_error_kind("ModuleImportError", "failed to read", full, rt_read_error)
+    }
     rt_drop(T_STR, full)
     rt_tag := T_STR
     return rt_buf_finish(b)
@@ -2055,22 +2220,56 @@ proc bi_read_dir(t, path) {
         return rt_os_error("cannot read directory", full, 0 - r)
     }
     rt_drop(T_STR, full)
-    # Insertion sort: directories listed this way are small.
-    alloc n := __peek64(l + L_LEN)
-    alloc items := __peek64(l + L_ITEMS)
-    alloc i := 1
-    loop i < n {
-        alloc cur := __peek64(items + i * 16)
-        alloc j := i
-        loop j > 0 and rt_str_cmp(__peek64(items + (j - 1) * 16), cur) > 0 {
-            __poke64(items + j * 16, __peek64(items + (j - 1) * 16))
-            j := j - 1
-        }
-        __poke64(items + j * 16, cur)
-        i := i + 1
-    }
+    rt_sort_texts(__peek64(l + L_ITEMS), __peek64(l + L_LEN))
     rt_tag := T_LIST
     return l
+}
+
+# Sort the n items of a list, all of them texts: a merge sort that joins
+# sorted runs of 1, 2, 4 ... items, from the list into `other` and back.
+proc rt_sort_texts(items, n) {
+    alloc other := rt_alloc(n * 16 + 16)
+    alloc from := items
+    alloc to := other
+    alloc run := 1
+    loop run < n {
+        alloc at := 0
+        loop at < n {
+            alloc a := from + at * 16
+            alloc b := from + (at + run) * 16
+            alloc a_end := b
+            alloc b_end := b + run * 16
+            alloc end := from + n * 16
+            if a_end > end {
+                a_end := end
+                b := end
+            }
+            if b_end > end { b_end := end }
+            alloc out := to + at * 16
+            loop a < a_end or b < b_end {
+                alloc take := a
+                if a == a_end or (b < b_end and rt_str_cmp(__peek64(a), __peek64(b)) > 0) {
+                    take := b
+                    b := b + 16
+                } else {
+                    a := a + 16
+                }
+                __poke64(out, __peek64(take))
+                __poke64(out + 8, T_STR)
+                out := out + 16
+            }
+            at := at + 2 * run
+        }
+        alloc last := from
+        from := to
+        to := last
+        run := 2 * run
+    }
+    if from != items {
+        __memcpy(items, from, n * 16)
+    }
+    rt_free(other, n * 16 + 16)
+    return 0
 }
 
 # make_dir(path): create a directory and any missing parents.
@@ -2333,11 +2532,16 @@ proc bi_pty_read(t, fd) {
     return s
 }
 
+# pty_write(fd, text): type into the terminal. Returns how many bytes it
+# took, 0 when there is no room before the program has read some.
 proc bi_pty_write(t, fd, st, s) {
     if t != T_INT or st != T_STR {
         return rt_type_error("pty_write() expects (int fd, string)")
     }
     alloc r := os_pty_write(fd, s + S_DATA, __peek64(s + S_BYTES))
+    if os_would_block(r) {
+        r := 0                             # the program takes no more for now
+    }
     if r < 0 {
         return rt_os_error("pty_write", 0, 0 - r)
     }
@@ -2544,8 +2748,14 @@ proc bi_tcp_accept(t, h) {
 }
 
 proc bi_tcp_connect(ht, host, pt, port) {
-    if ht != T_STR or pt != T_INT {
-        return rt_type_error("tcp_connect() expects (host: str, port: int)")
+    return bi_tcp_connect_3(ht, host, pt, port, T_INT, -1)
+}
+
+# tcp_connect(host, port, ms): the same, and an error when there is no
+# connection after that many milliseconds. Below 0 there is no limit.
+proc bi_tcp_connect_3(ht, host, pt, port, mt, ms) {
+    if ht != T_STR or pt != T_INT or mt != T_INT {
+        return rt_type_error("tcp_connect() expects (host: str, port: int, ms: int)")
     }
     rt_port_check(port, "tcp_connect")
     alloc path := rt_unix_path(host, "tcp_connect")
@@ -2554,7 +2764,7 @@ proc bi_tcp_connect(ht, host, pt, port) {
         s := os_unix_connect(path)
         rt_drop(T_STR, path)
     } else {
-        s := os_tcp_connect(host, port)
+        s := os_tcp_connect(host, port, ms)
     }
     if s < 0 {
         return rt_os_error("tcp_connect: cannot connect to", host, 0 - s)
@@ -3097,6 +3307,7 @@ proc rt_win_key_name(code) {
     if code == 266 { return "end" }
     if code == 267 { return "pageup" }
     if code == 268 { return "pagedown" }
+    if code == 269 { return "insert" }
     if code >= 270 and code <= 281 {
         alloc b := rt_buf_new()
         rt_buf_byte(b, 102)
@@ -3109,8 +3320,9 @@ proc rt_win_key_name(code) {
 # window_poll(win): what has happened to the window since the last
 # call, one event at a time, without waiting. false when nothing has;
 # otherwise a list: ["key", name, held], ["keyup", name, held],
-# ["move", x, y], ["down", x, y, button], ["up", x, y, button],
-# ["wheel", x, y, turn], ["resize", width, height] or ["close"]
+# ["move", x, y, held], ["down", x, y, button, held],
+# ["up", x, y, button, held], ["wheel", x, y, turn, held],
+# ["resize", width, height] or ["close"]
 # (the user asked for the window to go away).
 proc bi_window_poll(t, h) {
     alloc win := rt_win_get(t, h, "window_poll()")
@@ -3120,7 +3332,7 @@ proc bi_window_poll(t, h) {
             rt_tag := T_BOOL
             return 0
         }
-        alloc ev := rt_list_alloc(4)
+        alloc ev := rt_list_alloc(5)
         rt_tag := T_LIST
         if kind == 1 or kind == 9 {
             if kind == 1 {
@@ -3151,6 +3363,7 @@ proc bi_window_poll(t, h) {
             if kind != 5 {
                 rt_list_push(ev, T_INT, __peek64(rt_win_cell + 16))
             }
+            rt_list_push(ev, T_INT, __peek64(rt_win_cell + 24))
             return ev
         }
         __poke64(win + WIN_W, __peek64(rt_win_cell))
@@ -4460,6 +4673,10 @@ proc rt_bi_init() {
     rt_bi_add("file_info", bi_file_info_1, 1)
     rt_bi_add("file_info", bi_file_info_2, 2)
     rt_bi_add("disk_space", bi_disk_space, 1)
+    rt_bi_add("link_target", bi_link_target, 1)
+    rt_bi_add("make_link", bi_make_link, 2)
+    rt_bi_add("file_set_mtime", bi_file_set_mtime, 2)
+    rt_bi_add("terminal_size", bi_terminal_size, 1)
     rt_bi_add("umask", bi_umask, 0)
     rt_bi_add("umask", bi_umask_1, 1)
     rt_bi_add("file_write", bi_file_write, 2)
@@ -4488,6 +4705,7 @@ proc rt_bi_init() {
     rt_bi_add("tcp_listen", bi_tcp_listen, 2)
     rt_bi_add("tcp_accept", bi_tcp_accept, 1)
     rt_bi_add("tcp_connect", bi_tcp_connect, 2)
+    rt_bi_add("tcp_connect", bi_tcp_connect_3, 3)
     rt_bi_add("tcp_read", bi_tcp_read, 2)
     rt_bi_add("tcp_write", bi_tcp_write_2, 2)
     rt_bi_add("tcp_write", bi_tcp_write_3, 3)

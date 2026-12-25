@@ -665,6 +665,189 @@ true
 TypeError:
 ValueError" yes "$TMPDIR_TEST" "$TMPDIR_TEST/disk_space.omg"
 
+# Owner, group and number of names; and the time of the last write.
+cat > "$TMPDIR_TEST/times.omg" <<'EOF'
+;;;omg
+alloc f := args[1] + "/timed"
+file_close(file_open(f, "w"))
+alloc i := file_info(f)
+emit [type_of(i.uid), type_of(i.gid), i.links]
+for ms in [1000000000000, 0, -86400000, 1234567890123 // 1000 * 1000, 4102444800000] {
+    file_set_mtime(f, ms)
+    emit [file_mtime(f) - ms, file_info(f).mtime - ms]
+}
+file_set_mtime(args[1], 1000000000000)
+emit file_mtime(args[1])
+file_remove(f)
+for bad in [proc() { file_set_mtime(f, 0) }, proc() { file_set_mtime(3, 0) }, proc() { file_set_mtime(f, "now") },
+    proc() { file_set_mtime(args[1], 1 << 60) }] {
+    try { bad() } except e { emit e[0:10] }
+}
+EOF
+mkdir -p "$TMPDIR_TEST/times"
+assert_every_path "file_set_mtime sets the time of the last write" "$TMPDIR_TEST/times.omg" \
+    "[2, 2, 1]
+[0, 0]
+[0, 0]
+[0, 0]
+[0, 0]
+[0, 0]
+1000000000000
+ValueError
+TypeError:
+TypeError:
+ValueError" yes "$TMPDIR_TEST/times"
+
+# Links, to a file, to a directory and to nothing.
+cat > "$TMPDIR_TEST/make_link.omg" <<'EOF'
+;;;omg
+alloc d := args[1]
+file_close(file_open(d + "/one", "w"))
+make_dir(d + "/sub")
+emit make_link("one", d + "/short") == none
+make_link("sub", d + "/dir")
+make_link("nowhere/é", d + "/broken")
+emit [file_info(d + "/" + n).kind for n in ["short", "dir", "broken"]]
+emit [file_info(d + "/dir", true).kind, file_info(d + "/broken", true), file_exists(d + "/short")]
+emit [link_target(d + "/short"), link_target(d + "/dir"), length(link_target(d + "/broken"))]
+for bad in [proc() { make_link("one", d + "/short") }, proc() { link_target(d + "/one") },
+    proc() { link_target(d + "/none") }, proc() { link_target(1) }, proc() { make_link("a", 2) }] {
+    try { bad() } except e { emit e[0:10] }
+}
+file_remove(d + "/short")
+file_remove(d + "/broken")
+if current_dir[1] == ":" { remove_dir(d + "/dir") } else { file_remove(d + "/dir") }
+remove_dir(d + "/sub")
+emit read_dir(d)
+file_remove(d + "/one")
+EOF
+mkdir -p "$TMPDIR_TEST/make_link"
+assert_every_path "make_link makes a link, and link_target reads it" "$TMPDIR_TEST/make_link.omg" \
+    "true
+[link, link, link]
+[dir, , true]
+[one, sub, 9]
+ValueError
+ValueError
+ValueError
+TypeError:
+TypeError:
+[one]" yes "$TMPDIR_TEST/make_link"
+
+# A terminal has a size; a pipe, a file and nothing have none.
+cat > "$TMPDIR_TEST/terminal_size.omg" <<'EOF'
+;;;omg
+emit [terminal_size(0), terminal_size(1), terminal_size(2)]
+for bad in [proc() { terminal_size(3) }, proc() { terminal_size(-1) }, proc() { terminal_size("1") }] {
+    try { bad() } except e { emit e[0:10] }
+}
+EOF
+assert_every_path "terminal_size of what is no terminal" "$TMPDIR_TEST/terminal_size.omg" \
+    "[, , ]
+ValueError
+ValueError
+TypeError:" yes </dev/null
+
+# What cannot be read is not empty.
+cat > "$TMPDIR_TEST/unread.omg" <<'EOF'
+;;;omg
+alloc d := args[1]
+file_close(file_open(d + "/one", "w"))
+for run in [proc() { return file_open(d, "r") }, proc() { return file_open(d, "rb") }, proc() { return read_file(d) },
+    proc() { return file_read(file_open(d + "/one", "w")) }, proc() { return file_read(file_open(d + "/one", "ab"), 5) },
+    proc() { return file_write(file_open(d + "/one", "r"), "x") }, proc() { return length(file_read(file_open(d + "/one", "rb"), 5)) }] {
+    try { emit run() } except e { emit e[0:str_find(e, ":")] }
+}
+EOF
+mkdir -p "$TMPDIR_TEST/unread"
+assert_every_path "reading a directory, or a file opened to write, is an error" "$TMPDIR_TEST/unread.omg" \
+    "ValueError
+ValueError
+ModuleImportError
+ValueError
+ValueError
+ValueError
+0" yes "$TMPDIR_TEST/unread"
+
+# The names in a directory come in order, however many there are.
+cat > "$TMPDIR_TEST/many_names.omg" <<'EOF'
+;;;omg
+alloc d := args[1]
+for n in [0, 1, 2, 3, 7, 300] {
+    alloc x := 7
+    for i in 0..n {
+        x := x * 75 % 65537
+        file_close(file_open(d + "/n" + x + (i % 3 == 0 ? "é" : ""), "w"))
+    }
+    alloc l := read_dir(d)
+    alloc good := length(l) == n
+    for i in 1..length(l) { if l[i - 1] >= l[i] { good := false } }
+    emit good
+    for name in l { file_remove(d + "/" + name) }
+}
+EOF
+mkdir -p "$TMPDIR_TEST/many_names"
+assert_every_path "read_dir sorts the names" "$TMPDIR_TEST/many_names.omg" \
+    "true
+true
+true
+true
+true
+true" yes "$TMPDIR_TEST/many_names"
+
+# A full disk. Linux has a file that is one.
+if [ -c /dev/full ]; then
+    cat > "$TMPDIR_TEST/full.omg" <<'EOF'
+;;;omg
+# C and JavaScript write when the file is closed, so the two are one.
+proc lost(what, mode) {
+    alloc h := file_open("/dev/full", mode)
+    try { file_write(h, what) file_close(h) } except e { return e[0:str_find(e, ":")] }
+    return "nothing was said"
+}
+emit [lost("text", "w"), lost([1, 2, 3], "wb"), lost(string_bytes("bytes"), "wb")]
+alloc big := string_bytes(list_join(list_repeat("x", 200000), ""))
+emit lost(big, "wb")
+EOF
+    assert_every_path "writing a file to a full disk is an error" "$TMPDIR_TEST/full.omg" \
+        "[ValueError, ValueError, ValueError]
+ValueError" yes
+    cat > "$TMPDIR_TEST/full_out.omg" <<'EOF'
+;;;omg
+alloc said := file_open("/dev/stderr", "w")
+for run in [proc() { emit "hello" }, proc() { print("hello") }, proc() { emit 12 }, proc() { emit [1, "a"] }] {
+    try { run() file_write(said, "nothing ") } except e { file_write(said, e[0:str_find(e, ":")] + " ") }
+}
+emit "goodbye"
+EOF
+    full_out_check() {
+        local label="$1" want="$2" out code
+        shift 2
+        out=$("$@" 2>&1 >/dev/full)
+        code=$?
+        case "$code $out" in
+            "1 $want"*"ValueError: cannot write the output"*) pass "output that does not fit is an error ($label)" ;;
+            *) fail "output that does not fit is an error ($label)" "exit code $code: $out" ;;
+        esac
+    }
+    each="ValueError ValueError ValueError ValueError "
+    full_out_check "interpreted" "$each" "$OMG_NATIVE" --vm "$TMPDIR_TEST/full_out.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/full_out.omg" "$TMPDIR_TEST/full_out" >/dev/null 2>&1
+    full_out_check "built" "$each" "$TMPDIR_TEST/full_out"
+    if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != "c" ]; then
+        "$OMG_NATIVE" --build "$TMPDIR_TEST/full_out.omg" "$TMPDIR_TEST/full_out_c" --target c >/dev/null 2>&1
+        full_out_check "through C" "$each" "$TMPDIR_TEST/full_out_c"
+    fi
+    if command -v node >/dev/null 2>&1; then
+        # Node says it only after the program.
+        "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/full_out.omg" "$TMPDIR_TEST/full_out.js" >/dev/null 2>&1
+        full_out_check "JavaScript" "nothing nothing nothing nothing " node "$TMPDIR_TEST/full_out.js"
+    fi
+    # Nobody there to read, or no output at all: that is no error.
+    "$TMPDIR_TEST/full_out" >&- 2>/dev/null
+    assert_eq "a program without an output" 0 $?
+fi
+
 # The mask of the permissions that new files get. Windows has none.
 if [ -z "$OMG_WINDOWS" ]; then
     cat > "$TMPDIR_TEST/umask.omg" <<'EOF'

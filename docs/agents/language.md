@@ -642,17 +642,25 @@ list; `[] + b` turns one into a plain list.
 | `file_seek(h, pos)`, `file_tell(h)`, `file_close(h)` | |
 | `file_exists(p)`, `is_dir(p)` | Bool |
 | `file_size(p)`, `file_mtime(p)` | bytes; ms since 1970. Missing path raises ValueError |
+| `file_set_mtime(p, ms)` | set the time of the last write, also of a directory; follows a link |
 | `read_dir(p)` | sorted entry names, no `.` or `..` |
-| `file_info(p)`, `file_info(p, follow)` | `{kind, size, mtime, mode}`, or `none` when there is nothing. `kind` is `"file"`, `"dir"`, `"link"` or `"other"`; `mode` the permission bits. A link is a link unless `follow` is `true`. For a program that goes through directories: `is_dir` is also true for a link to one |
+| `file_info(p)`, `file_info(p, follow)` | `{kind, size, mtime, mode, uid, gid, links}`, or `none` when there is nothing. `kind` is `"file"`, `"dir"`, `"link"` or `"other"`; `mode` the permission bits; `links` how many names it has. A link is a link unless `follow` is `true`. For a program that goes through directories: `is_dir` is also true for a link to one |
 | `make_dir(p)` | like `mkdir -p` |
 | `remove_dir(p)` | delete an empty directory; returns `none`. Otherwise ValueError. `files.remove_tree` of `std/files` deletes one with everything in it |
 | `file_remove(p)` | delete a file or a link (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |
 | `file_rename(old, new)` | rename or move a file or directory (overwriting an existing destination file); returns `none`. Failure raises ValueError |
+| `make_link(target, p)` | a symbolic link at `p`. `target` is kept as it is written: a relative one counts from the directory of `p`, and it need not exist. Something at `p` already: ValueError |
+| `link_target(p)` | what a link leads to, as it was written. No link there: ValueError |
 | `disk_space(p)` | `{total, used, free}` in bytes for the disk that a path is on; `free` is what this user can still write. No such path: ValueError. In JS only with Node 18.15 or later |
 | `umask()`, `umask(mask)` | the permissions that a new file does not get, as an Int; with an argument it sets them and returns the ones before. Always 0 on Windows |
 | `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
-There is no `write_file`: open, write, close.
+There is no `write_file`: open, write, close. A full disk is a
+ValueError from `file_write` or `file_close` (C writes some of it only
+then), and from `emit` and `print`; a program that catches nothing ends
+with exit code 1. In JavaScript output `emit` does not raise it, but the
+program still ends with a message and exit code 1. Opening a directory,
+and reading a file that was opened to write, are ValueErrors too.
 
 ### Console and process
 
@@ -664,12 +672,13 @@ There is no `write_file`: open, write, close.
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
 | `time_ms()`, `sleep_ms(n)` | |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
-| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none` |
+| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream, and not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
 | `process_stop(p, force)` | ask it to end (SIGTERM), or with `true` end it (SIGKILL); wait for it afterwards |
 | `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ValueError |
 | `fork()` | Unix fork; ValueError on Windows |
-| `pty_spawn(argv)`, `pty_read(fd)`, `pty_write(fd, s)`, `pty_resize(fd, rows, cols)`, `pty_close(fd)` | pseudo-terminals (Unix only, not in JS) |
+| `pty_spawn(argv)`, `pty_read(fd)`, `pty_write(fd, s)`, `pty_resize(fd, rows, cols)`, `pty_close(fd)` | pseudo-terminals (Unix only, not in JS). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. With a directory, an environment or a size: `process_start` with `pty` |
+| `terminal_size(n)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2); `none` when it is no terminal |
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
 | `env_get(name)` | value of environment variable `name` as a string, or `none` if unset (or invalid name) |
 | `executable_path()` | path of the running native executable, `false` where there is none |
@@ -679,7 +688,9 @@ There is no `write_file`: open, write, close.
 
 ### Network, window, sound
 
-`tcp_listen(host, port)`, `tcp_accept(l)`, `tcp_connect(host, port)`,
+`tcp_listen(host, port)`, `tcp_accept(l)`, `tcp_connect(host, port[, ms])`
+(with `ms`, ValueError when nobody answered in that time; looking up a
+name is not counted, and a negative number is no limit),
 `tcp_read(h, max)` (byte list, empty at end), `tcp_write(h, data
 [, offset])` (bytes sent), `tcp_close(h)`, `tcp_peer(h)`,
 `tcp_nonblocking(h, on)`, `tcp_poll(reads, writes, ms)` →
@@ -693,7 +704,8 @@ Only the same user can connect until the server calls `chmod`.
 `tcp_close` take the pipes.
 
 `window_open(title, w, h)`, `window_draw(win, pixels, width)` (one Int
-`0xRRGGBB` per pixel, plain list), `window_poll(win)`,
+`0xRRGGBB` per pixel, plain list), `window_poll(win)` (every key and
+mouse event ends with `held`: 1 Shift, 2 Ctrl, 4 Alt, added up),
 `window_title`, `window_cursor(win, shape)` (`"arrow"`, `"hand"`,
 `"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"`,
 `"size-up"`), `window_close`; up to 64 windows, each polled by its own
