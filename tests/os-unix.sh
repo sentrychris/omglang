@@ -9,8 +9,7 @@
 #
 # Where another answer is right on OMG OS, tests/os-unix/NAME.differs has
 # it, as diff prints it: programs with the rights of their file's owner do
-# not exist there, and a directory has no size and nothing counts its links. A name has at most 63 bytes on its disk, so one file of an
-# archive is not unpacked.
+# not exist there, and a directory has no size and nothing counts its links.
 #
 # Two programs run there as well: `typing` types at the shell
 # (tests/shell/typing.omg), and `swap` puts links in the way of commands

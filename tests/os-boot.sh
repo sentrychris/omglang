@@ -497,7 +497,6 @@ osb_programs() {
     osb_expect "a program gets its arguments" "about one two" '^\[TERM\] Argument 2: two$'
     osb_expect "it uses megabytes of memory and a deep stack" "utest memory" '^\[TERM\] memory ok$'
     osb_expect "it sleeps as long as it asks to" "utest clock" '^\[TERM\] clock ok$'
-
     osb_type "utest slow"
     osb_expect "what is typed while a program runs that does not read it is the next command" "eval emit 5*5" '^\[TERM\] 25$'
     osb_seen "and it has a prompt of its own" '^\[TERM\] omg@bare:/$ eval emit 5\*5$'
@@ -871,13 +870,13 @@ osb_maps() {
     osb_stop
 }
 
-# The file has 10 MiB and the program keeps 14 more. Of 48 MiB about 20 are free, and
+# The file has 9 MiB and the program keeps 14 more. Of 48 MiB about 20 are free, and
 # the disk has room for the file once, not twice.
 osb_maps_large() {
     osb_start maps_large "$OSB_W/maps.img" -snapshot -m 48M -smp 2 \
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
     osb_wait '^\[OMG-OS\] Desktop ready'
-    osb_type "umap big 2 10 14"
+    osb_type "umap big 2 9 14"
     osb_wait '^\[TERM\] maps done$'
     osb_stop
 }
@@ -1147,14 +1146,8 @@ osb_files > "$OSB_W/files.res"
 osb_report files 10
 mkdir -p "$OSB_W/scatter"
 (cd "$OSB_W/scatter" && ../ufiles scatter > /dev/null)
-cat > "$OSB_W/pieces.omg" <<EOS
-;;;omg
-import "$REPO_ROOT/tools/os/omgfs.omg" as fs
-alloc h := file_open(args[1], "rb")
-alloc v := fs.open(file_read(h), 4096 * 512)
-emit length(fs.extents(v, fs.find(v, args[2]))[0]) >= 10
-EOS
-assert_eq "it is in ten pieces or more" "true" "$("$OMG_NATIVE" "$OSB_W/pieces.omg" "$OSB_W/files.img" work/scatter 2>&1)"
+assert_contains "it is in ten pieces or more" " " \
+    "$("$OSB_W/image" where "$OSB_W/files.img" work/scatter 2>&1 | grep 'from block' | sed -n 10p)"
 "$OSB_W/image" get "$OSB_W/files.img" work/scatter "$OSB_W/scatter/from-os"
 if cmp "$OSB_W/scatter/scatter" "$OSB_W/scatter/from-os"; then
     pass "and the same as when Linux writes it"
@@ -2231,9 +2224,10 @@ dd if="$osb_img" of="$osb_d/disk.img" bs=1M skip=2 seek=73 count=14 conv=notrunc
 assert_contains "image.omg finds the files on it" ", 0 problems" "$("$OSB_W/image" check "$osb_d/disk.img")"
 cp "$osb_d/disk.img" "$osb_d/hurt.img"
 dd if=/dev/zero of="$osb_d/hurt.img" bs=512 seek=1 count=1 conv=notrunc status=none
+dd if=/dev/zero of="$osb_d/hurt.img" bs=512 seek=149504 count=8 conv=notrunc status=none
 
 (osb_try gpt-bios "it starts from a BIOS" "$osb_d/disk.img" -M q35 "${osb_audio[@]}" "${osb_full[@]}") &
-(osb_try gpt-hurt "also when the first of the two tables is damaged" "$osb_d/hurt.img" -M q35) &
+(osb_try gpt-hurt "also when the first of the two tables is damaged, and where the files begin" "$osb_d/hurt.img" -M q35) &
 # The other disk holds the same kernel and comes first.
 (osb_try gpt-beside "next to a disk with the same system" - -M q35 \
     -drive "if=none,id=a,format=raw,file=$osb_img" -device ide-hd,drive=a,bus=ide.0 \
@@ -2245,6 +2239,7 @@ fi
 wait
 osb_check gpt-bios
 osb_check gpt-hurt
+assert_contains "and it says so" "The first block of the disk is damaged. There is a copy" "$(cat "$OSB_W/gpt-hurt.log")"
 osb_check gpt-beside
 [ -z "$osb_ovmf" ] || osb_check gpt-uefi
 assert_eq "each time the files are those on the disk that was started from" "gpt-beside:1 gpt-bios:0 gpt-hurt:0${osb_ovmf:+ gpt-uefi:0}" \
@@ -2280,7 +2275,7 @@ $osb_want" "$(osb_shown umap)"
 osb_log="$OSB_W/maps_large.log"
 assert_eq "a file that is larger than what is left of the memory" \
     "room for it = 0|wrong = 0|and as its own = 1|the other memory = 3584|unmap = 0|close = 0|unlink = 0|maps done" \
-    "$(osb_shown "umap big 2 10 14" | paste -sd '|')"
+    "$(osb_shown "umap big 2 9 14" | paste -sd '|')"
 assert_eq "what msync made permanent is there after a power cut" "" "$(cat "$OSB_W/maps_power.res")"
 for osb_m in one two four large power; do
     assert_eq "no fault was the kernel's: $osb_m" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$OSB_W/maps_$osb_m.log")"

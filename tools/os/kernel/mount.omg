@@ -59,7 +59,7 @@ proc part_scan(d, rows) {
         return -1
     }
     alloc gpt := 0
-    if (fat_probe(b, disk_room(d)) != 0 and part_has_table(b) == 0) or __peek64(b + SB_MAGIC) == FS_SB_MAGIC or __peek64(b) == LUKS_MAGIC {
+    if (fat_probe(b, disk_room(d)) != 0 and part_has_table(b) == 0) or __peek64(b) == SUPER_MAGIC or __peek64(b) == LUKS_MAGIC {
         # No table at all: sticks can be like that, and what is in encrypted partitions is.
         n := part_add(rows, n, d, 0, 0, disk_room(d), 0)
     } elif __peek16(b + 510) == 0xAA55 {
@@ -239,7 +239,7 @@ proc part_gpt_at(d, rows, b, lba) {
 # What is in it, going by its first sector.
 proc part_look(r, b) {
     if disk_io(__peek64(r + PA_DISK), 0, __peek64(r + PA_LBA), 1, b) == 0 {
-        return 0
+        return part_look_again(r, b)
     }
     alloc bits := fat_probe(b, __peek64(r + PA_SECTORS))
     if bits != 0 {
@@ -250,15 +250,33 @@ proc part_look(r, b) {
         } else {
             __memcpy(r + PA_LABEL, b + 43, 11)
         }
-    } elif __peek64(b + SB_MAGIC) == FS_SB_MAGIC {
+    } elif __peek64(b) == SUPER_MAGIC or __peek64(b) == SUPER_OLD {
         __poke64(r + PA_HAS, PART_OMGFS)
     } elif __peek64(b) == LUKS_MAGIC {
         __poke64(r + PA_HAS, PART_LUKS)
-    } elif __peek64(r + PA_ROLE) == ROLE_OMGOS and __peek64(r + PA_SECTORS) > LUKS_COPY {
-        # The first copy of that is damaged, and there is a second one.
-        if disk_io(__peek64(r + PA_DISK), 0, __peek64(r + PA_LBA) + LUKS_COPY, 1, b) != 0 {
-            if __peek64(b) == LUKS_MAGIC_2 { __poke64(r + PA_HAS, PART_LUKS) }
+    } else {
+        part_look_again(r, b)
+    }
+    return 0
+}
+
+# Its first sector says nothing. If that is because it is damaged, there is a copy: of
+# what is in front of encrypted files a little further, and of ours at the end.
+proc part_look_again(r, b) {
+    alloc lba := __peek64(r + PA_LBA)
+    alloc sectors := __peek64(r + PA_SECTORS)
+    if __peek64(r + PA_ROLE) != ROLE_OMGOS or sectors < FS_LEAST_BLOCKS * FS_BLOCK_SECTORS {
+        return 0
+    }
+    if disk_io(__peek64(r + PA_DISK), 0, lba + LUKS_COPY, 1, b) != 0 {
+        if __peek64(b) == LUKS_MAGIC_2 {
+            __poke64(r + PA_HAS, PART_LUKS)
+            return 0
         }
+    }
+    alloc last := fs_fit(sectors // FS_BLOCK_SECTORS) - 1
+    if disk_io(__peek64(r + PA_DISK), 0, lba + last * FS_BLOCK_SECTORS, 1, b) != 0 {
+        if __peek64(b) == SUPER_MAGIC { __poke64(r + PA_HAS, PART_OMGFS) }
     }
     return 0
 }
@@ -450,7 +468,7 @@ proc mount_part(r, up, name) {
     } elif mount_overlaps(d, __peek64(r + PA_LBA), __peek64(r + PA_SECTORS)) != 0 {
         err := 0 - EBUSY
     } elif name != 0 {
-        if cstr_len(name) > ENT_NAME_MAX { err := 0 - ENAMETOOLONG }
+        if cstr_len(name) > NAME_MOST { err := 0 - ENAMETOOLONG }
     }
     alloc v := 0
     if err == 0 {
@@ -466,7 +484,7 @@ proc mount_part(r, up, name) {
         return err
     }
     if name != 0 {
-        cstr_copy(v + V_NAME, name, ENT_NAME_MAX + 1)
+        cstr_copy(v + V_NAME, name, NAME_MOST + 1)
     } else {
         mount_choose_name(v, r, up)
     }
@@ -484,7 +502,7 @@ proc mount_over(r, dir, path) {
     alloc node := fs_find(dir, path)
     if node >= 0 {
         if fs_is_dir(node) == 0 {
-            node := 0 - ENOTDIR
+            node := fs_no_dir(node)
         } elif (node & NODE_MASK) == 0 {
             node := 0 - EBUSY                   # the root, or there is one already
         } else {
@@ -596,7 +614,7 @@ proc mount_drop(node, force) {
         }
         i += 1
     }
-    fs_disown(v)
+    of_disown(v)
     __poke64(v + V_DEAD, 1)
     proc_to_root(k)
     gui_to_root(k)
@@ -608,14 +626,15 @@ proc mount_drop(node, force) {
 }
 
 proc mount_busy(v, k) {
-    alloc i := 0
-    loop i < OF_MAX {
-        if __peek64(of_ptr(i) + OF_REFS) != 0 and __peek64(of_ptr(i) + OF_VOL) == v { return 1 }
-        i += 1
+    if of_any(v) != 0 {
+        return 1
     }
-    i := 0
+    if __peek64(v + V_KIND) == VOL_OMGFS {
+        return ents_held(v)
+    }
+    alloc i := 0
     loop i < __peek64(v + V_ENTRIES) {
-        if __peek16(fs_holds(v, i)) != 0 { return 1 }
+        if __peek16(fat_ent(v, i) + E_HOLDS) != 0 { return 1 }
         i += 1
     }
     return 0
@@ -757,13 +776,12 @@ proc mount_unsaved(v) {
     if __peek64(v + V_PENDING) != 0 {
         return 1
     }
-    alloc i := 0
-    loop i < OF_MAX {
-        alloc f := of_ptr(i)
+    alloc f := of_first
+    loop f != 0 {
         if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == v and __peek64(f + OF_CHANGED) != 0 {
             return 1
         }
-        i += 1
+        f := __peek64(f + OF_NEXT)
     }
     return 0
 }
@@ -779,7 +797,8 @@ proc mount_task() {
         sched_sleep(50)
         turns += 1
         if turns % 8 == 0 { fs_sync_old() }
-        if __peek64(fs_vol + V_PENDING) != 0 {
+        if __peek64(fs_vol + V_PENDING) != 0 or __peek64(fs_vol + V_REAP) != 0 {
+            mount_reap(0)
             fs_enter()
             fs_settle_old(fs_vol)
             fs_leave()
@@ -788,6 +807,7 @@ proc mount_task() {
         loop i < VOL_MAX {
             alloc v := __peek64(fs_vols + i * 8)
             if v != 0 {
+                if __peek64(v + V_KIND) == VOL_OMGFS and __peek64(v + V_REAP) != 0 { mount_reap(i) }
                 fs_enter()
                 if __peek64(fs_vols + i * 8) != v {
                     v := 0
@@ -803,6 +823,26 @@ proc mount_task() {
             }
             i += 1
         }
+    }
+    return 0
+}
+
+# Give back what files without a name have had on volume k, in small steps, so that
+# others get to the files in between.
+proc mount_reap(k) {
+    alloc steps := 100
+    loop steps > 0 {
+        fs_enter()
+        alloc v := fs_vol_of(k << NODE_SHIFT)
+        alloc more := 0
+        if v != 0 {
+            if __peek64(v + V_KIND) == VOL_OMGFS { more := fs_reap(v) }
+        }
+        fs_leave()
+        if more <= 0 {
+            return 0
+        }
+        steps -= 1
     }
     return 0
 }
