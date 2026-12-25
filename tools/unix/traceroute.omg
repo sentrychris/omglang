@@ -1,0 +1,231 @@
+;;;omg
+
+# traceroute: which machines pass on what is sent to another one. A packet that may
+# only make one hop is thrown away by the first of them, which says so, one that may
+# make two by the second, and so on.
+
+import "../lib/address.omg" as address
+import "lib/cmd.omg" as cmd
+import "lib/icmp.omg" as icmp
+
+cmd.st.usage := "[-4|-6] [-I] [-F] [-n] [-f FIRST] [-m MOST] [-q QUESTIONS] [-N AT-ONCE] [-p PORT] [-s ADDRESS]\n                  [-w MOST[,HERE,NEAR]] HOST [BYTES]"
+cmd.st.wrong := 2
+
+alloc EMSGSIZE := 90
+alloc A_BIT := 100000                   # added to waits that come from a measured time
+
+alloc o := {}
+alloc t := {h: 0, six: false, name: "", to: "", body: none, asked: [], over: false, waits: []}
+
+proc main() {
+    alloc given := cmd.options("46f:FhIm:nN:p:q:s:w:", {help: "h", first: "f", "dont-fragment": "F", icmp: "I", "max-hops": "m", queries: "q", "sim-queries": "N", port: "p", source: "s", wait: "w"})
+    for key in dict_keys(given) { o[key] := given[key] }
+    if o.h > 0 { cmd.help() }
+    if length(o.rest) < 1 or length(o.rest) > 2 { cmd.bad_usage(length(o.rest) == 0 ? "to which machine?" : "one machine, and how many bytes") }
+    o.first := between(o.f, "-f", 1, 1, 255)
+    o.most := between(o.m, "-m", 30, 1, 255)
+    if o.first > o.most { cmd.fail("-f: more than -m") }
+    o.each := between(o.q, "-q", 3, 1, 10)
+    o.many := between(o.N, "-N", 16, 1, 1000)
+    o.port := between(o.p, "-p", 33434, 1, 65535)
+    alloc waits := cmd.fields_of(o.w ?? "5,3,10", ",")
+    if length(waits) == 1 { append(waits, "3") }
+    if length(waits) == 2 { append(waits, "10") }
+    if length(waits) != 3 { cmd.fail("-w: one to three numbers") }
+    t.waits := [icmp.micros(w, "-w") for w in waits]
+
+    if o.s != none and address.read(o.s) == none { cmd.fail("-s needs an address of this machine") }
+    alloc kind := o["4"] > 0 ? 4 : o["6"] > 0 ? 6 : o.s != none ? (length(address.read(o.s)) == 16 ? 6 : 4) : 0
+    t.name := o.rest[0]
+    t.to := icmp.addresses(t.name, kind)[0]
+    t.six := length(address.read(t.to)) == 16
+    alloc head := t.six ? 48 : 28
+    alloc size := between(length(o.rest) == 2 ? o.rest[1] : none, "how many bytes", head + 32, head, 65535)
+    t.body := to_bytes([64 + i % 64 for i in 0..size - head])
+
+    try { t.h := udp_open((o.I > 0 ? "icmp:" : "") + (o.s ?? (t.six ? "::" : "0.0.0.0")), 0) } except e {
+        cmd.fail(cmd.errno(e) == 13 ? "this system lets nobody in your group ask (/proc/sys/net/ipv4/ping_group_range)" : (o.s == none ? "" : o.s + ": ") + cmd.why(e))
+    }
+    alloc how := {errors: true}
+    if o.F > 0 { how.whole := true }
+    udp_set(t.h, how)
+    cmd.line(f"traceroute to {t.name} ({icmp.short(t.to)}), {o.most} hops max, {size} byte packets")
+    cmd.flush()
+    go()
+}
+
+proc between(text, what, usual, least, most) {
+    alloc n := text == none ? usual : cmd.number(text, what)
+    if n < least or n > most { cmd.fail(f"{what}: from {least} to {most}") }
+    return n
+}
+
+# A question is a dict: `hops` it may make, when it was `sent`, and then `took`, `from`
+# and `mark`, or `lost` when nobody answers. Several are on their way at the same time,
+# and what is known is written in their order.
+proc go() {
+    alloc before := interrupted()
+    alloc written := 0
+    alloc on_the_way := 0
+    alloc last := (o.most - o.first + 1) * o.each       # behind the last question
+    loop written < last {
+        if interrupted() != before { cmd.finish(130) }
+        if length(t.asked) < last and on_the_way < o.many {
+            ask(o.first + length(t.asked) // o.each)
+            listen(0)
+        } else { listen(patience(t.asked[written])) }
+        alloc now := clock_us()
+        on_the_way := 0
+        for q in t.asked[written:] {
+            if waits(q) {
+                if now >= q.sent + limit(q) { q.lost := true } else { on_the_way += 1 }
+            }
+        }
+        loop written < length(t.asked) and written < last and not waits(t.asked[written]) {
+            write(t.asked, written)
+            alloc q := t.asked[written]
+            written += 1
+            # Behind the one that had an answer from the end of the way is nothing.
+            if q.ends and q.hops * o.each < last + (o.first - 1) * o.each { last := (q.hops - o.first + 1) * o.each }
+        }
+        cmd.flush()
+    }
+}
+
+proc waits(q) { return q.took == none and not q.lost }
+
+# How long an answer may take. When others have come from the same place, or from
+# further away, this one should not take much longer.
+proc limit(q) {
+    alloc longest := t.waits[0]
+    alloc near := none
+    alloc at := (q.hops - o.first) * o.each
+    for i in at..length(t.asked) {
+        alloc other := t.asked[i]
+        if other.took == none or other["from"] == "" { continue }
+        if other.hops == q.hops {
+            alloc here := other.took * t.waits[1] // 1000000 + A_BIT
+            return here < longest ? here : longest
+        }
+        if other.hops > q.hops + 1 { break }
+        near := near ?? other.took * t.waits[2] // 1000000 + A_BIT
+    }
+    return near != none and near < longest ? near : longest
+}
+
+# Milliseconds until the answer is late.
+proc patience(q) {
+    alloc left := q.sent + limit(q) - clock_us()
+    return left <= 0 ? 0 : left // 1000 + 1
+}
+
+proc ask(hops) {
+    alloc turn := length(t.asked)
+    alloc q := {hops: hops, sent: 0, took: none, "from": "", mark: "", lost: false, ends: false}
+    append(t.asked, q)
+    udp_set(t.h, {hops: hops})
+    alloc tries := 0
+    loop true {
+        q.sent := clock_us()
+        try {
+            if o.I > 0 { udp_send(t.h, icmp.question(t.six, turn + 1, t.body), t.to, 0) } else {
+                udp_send(t.h, t.body, t.to, port_of(turn))
+            }
+            return none
+        } except e {
+            # The system may only tell about an earlier one: then again.
+            alloc here := troubles()
+            if here != none {
+                q.took := 0
+                q.mark := here
+                q.ends := true
+                return none
+            }
+            tries += 1
+            if tries > 20 {
+                if turn == 0 { cmd.fail_with(1, cmd.why(e)) }
+                q.lost := true
+                return none
+            }
+        }
+    }
+}
+
+proc port_of(turn) { return (o.port - 1 + turn) % 65535 + 1 }
+
+# Which question had this number or port, or none.
+proc question_of(n) {
+    alloc i := o.I > 0 ? n - 1 : (n - o.port + 65535) % 65535
+    return i >= 0 and i < length(t.asked) and waits(t.asked[i]) ? t.asked[i] : none
+}
+
+proc listen(ms) {
+    alloc got := udp_recv(t.h, ms)
+    alloc now := clock_us()
+    if got != none {
+        # The machine itself: an echo, or a program that has this port.
+        alloc [b, from, port] := got
+        alloc q := o.I > 0 ? (icmp.is_answer(t.six, b) ? question_of(icmp.turn_of(b)) : none) : question_of(port)
+        if q != none { answered(q, now, from, "", true) }
+    }
+    troubles()
+}
+
+proc answered(q, now, from, mark, ends) {
+    q.took := now - q.sent
+    q["from"] := from
+    q.mark := mark
+    q.ends := ends
+}
+
+# What routers say. Returns the mark for a packet that did not leave this machine, or
+# none.
+proc troubles() {
+    alloc here := none
+    loop true {
+        alloc e := udp_error(t.h)
+        if e == none { return here }
+        if e["from"] == "" {
+            if e.error == EMSGSIZE { here := f"!F-{e.info}" }
+            continue
+        }
+        alloc q := question_of(o.I > 0 ? icmp.turn_of(e.data) ?? 0 : e.port)
+        if q == none { continue }
+        alloc late := e.kind == (t.six ? 3 : 11)
+        answered(q, clock_us(), e["from"], late ? "" : mark(e), not late)
+    }
+}
+
+proc mark(e) {
+    if t.six {
+        match e.kind {
+            case 1 { return e.code == 4 ? "" : e.code < 4 ? ["!N", "!X", "!H", "!H"][e.code] : f"!<{e.code}>" }
+            case 2 { return f"!F-{e.info}" }
+        }
+        return "!P"
+    }
+    if e.kind != 3 { return f"!<{e.kind}-{e.code}>" }
+    if e.code == 4 { return f"!F-{e.info}" }
+    alloc marks := ["!N", "!H", "!P", "", "", "!S", "!N", "!H", "!N", "!X", "!X", "!N", "!H", "!X", "!V", "!C"]
+    return e.code < length(marks) ? marks[e.code] : f"!<{e.code}>"
+}
+
+proc write(asked, i) {
+    alloc q := asked[i]
+    alloc turn := i % o.each
+    alloc out := turn == 0 ? cmd.pad_left(f"{q.hops}", 2) + " " : ""
+    if q.lost { out += " *" } else {
+        # A machine is named again only when it is another one than before.
+        alloc known := none
+        for one in asked[i - turn:i] {
+            if not one.lost { known := one["from"] }
+        }
+        alloc from := q["from"]
+        if from != known { out += " " + (from == "" ? "here" : o.n > 0 ? icmp.short(from) : icmp.who(from, t.to, t.name)) }
+        if from != "" { out += f"  {q.took // 1000}.{f"{1000 + q.took % 1000}"[1:]} ms" }
+        if q.mark != "" { out += " " + q.mark }
+    }
+    cmd.put(string_bytes(out + (turn == o.each - 1 ? "\n" : "")))
+}
+
+cmd.run("traceroute", main)

@@ -2,31 +2,35 @@
 
 # nc: carries bytes between a connection and standard input and output. To see what
 # a server says, to send a file to another machine, to try whether a port is open.
+# With -u they go in packets (UDP), without a connection.
 
 import "../lib/address.omg" as address
 import "lib/cmd.omg" as cmd
+import "lib/icmp.omg" as icmp
 import "lib/nets.omg" as nets
 import "std/str" as str
 
-cmd.st.usage := "[-v] [-z] [-C] [-d] [-n] [-w SECONDS] [-q SECONDS] HOST PORT[-PORT]...\n       nc -l [-k] [-4|-6] [ADDRESS] PORT\n       nc [-l] -U SOCKET"
+cmd.st.usage := "[-u] [-v] [-z] [-C] [-d] [-n] [-N] [-w SECONDS] [-q SECONDS] HOST PORT[-PORT]...\n       nc -l [-u] [-k] [-4|-6] [ADDRESS] PORT\n       nc [-l] -U SOCKET"
 
 alloc PIECE := 65536
+alloc PACKET := 16384                  # how much of standard input goes into one
+alloc REFUSED := 111
 alloc o := {}
 
 proc main() {
-    alloc given := cmd.options("lkvzCdnw:q:p:U46htu", {help: "h"})
+    alloc given := cmd.options("lkvzCdnNw:q:p:U46htu", {help: "h"})
     for key in dict_keys(given) { o[key] := given[key] }
     if o.h > 0 { cmd.help() }
-    if o.u > 0 { cmd.fail("only TCP so far, no UDP") }
     o.wait := o.w == none ? -1 : cmd.number(o.w, "a time in seconds") * 1000
     o.last := o.q == none ? -1 : o.q == "-1" ? -1 : cmd.number(o.q, "a time in seconds") * 1000
     alloc rest := o.rest
     if o.p != none {
-        if o.l == 0 { cmd.fail("which port this end has cannot be chosen, only with -l") }
-        append(rest, o.p)
+        if o.l == 0 and o.u == 0 { cmd.fail("which port this end has can only be chosen with -l and -u") }
+        if o.l > 0 { append(rest, o.p) }
     }
     if o.k > 0 and o.l == 0 { cmd.bad_usage("-k goes with -l") }
     if o.U > 0 {
+        if o.u > 0 { cmd.fail("-U goes without -u") }
         if length(rest) != 1 or o.z > 0 { cmd.bad_usage("-U needs the name of a socket") }
         cmd.st.code := o.l > 0 ? 0 : 1
         return o.l > 0 ? listen("unix:" + rest[0], 0) : talk_to("unix:" + rest[0], 0)
@@ -34,7 +38,8 @@ proc main() {
     if o.l > 0 {
         if length(rest) < 1 or length(rest) > 2 or o.z > 0 { cmd.bad_usage("which port?") }
         alloc host := length(rest) == 2 ? rest[0] : o["4"] > 0 ? "0.0.0.0" : "::"
-        return listen(host, port(rest[length(rest) - 1]))
+        alloc p := port(rest[length(rest) - 1])
+        return o.u > 0 ? hear(host, p) : listen(host, p)
     }
     if length(rest) < 2 { cmd.bad_usage(length(rest) == 0 ? "to which host?" : "to which port?") }
     alloc b := address.read(rest[0])
@@ -46,7 +51,9 @@ proc main() {
     for text in rest[1:] {
         alloc dash := str_find(text, "-")
         alloc ends := dash > 0 and cmd.digits(text[:dash]) ? [port(text[:dash]), port(text[dash + 1:])] : [port(text), port(text)]
-        for p in (ends[0] < ends[1] ? ends[0]..=ends[1] : ends[1]..=ends[0]) { talk_to(rest[0], p) }
+        for p in (ends[0] < ends[1] ? ends[0]..=ends[1] : ends[1]..=ends[0]) {
+            if o.u > 0 { send_to(rest[0], p) } else { talk_to(rest[0], p) }
+        }
     }
     return none
 }
@@ -58,7 +65,7 @@ proc port(text) {
     }
     alloc services := nets.services()
     for key in dict_keys(services) {
-        if key[0] == "t" and services[key] == text { return int(key[1:]) }
+        if key[0] == (o.u > 0 ? "u" : "t") and services[key] == text { return int(key[1:]) }
     }
     cmd.fail(f"no port has the name {text}")
 }
@@ -71,7 +78,8 @@ proc tell(text) {
 proc named(host, p) {
     if str.starts_with(host, "unix:") { return host[5:] }
     alloc services := o.n > 0 ? {} : nets.services()
-    return f"{host} port {p}" + (has_key(services, f"t{p}") ? f" ({services[f"t{p}"]})" : "")
+    alloc key := (o.u > 0 ? "u" : "t") + f"{p}"
+    return f"{host} port {p}" + (has_key(services, key) ? f" ({services[key]})" : "")
 }
 
 proc talk_to(host, p) {
@@ -134,6 +142,7 @@ proc carry(h) {
     alloc hears := true
     alloc until := none                 # when to stop after the end of standard input
     alloc quiet := clock_ms()
+    alloc finished := false
     loop true {
         alloc reads := hears ? [h] : []
         if in_ != none and at == length(left) { append(reads, in_) }
@@ -175,10 +184,117 @@ proc carry(h) {
         if at < length(left) {
             try { at += tcp_write(h, left, at) } except e { break }
         }
+        # Nothing more comes from here, and the other side can know it.
+        if in_ == none and o.d == 0 and at == length(left) and not finished and (o.N > 0 or o.last >= 0) {
+            finished := true
+            try { tcp_finish(h) } except e { break }
+        }
     }
     tcp_nonblocking(h, false)
     if in_ != none { cmd.close(in_) }
     return none
+}
+
+# --- packets ------------------------------------------------------------------------
+
+proc send_to(host, p) {
+    alloc to := icmp.addresses(host, o["4"] > 0 ? 4 : o["6"] > 0 ? 6 : 0)[0]
+    alloc h := none
+    try { h := udp_open(length(address.read(to)) == 16 ? "::" : "0.0.0.0", o.p == none ? 0 : port(o.p)) } except e { cmd.fail(cmd.why(e)) }
+    udp_set(h, {errors: true})
+    if o.z == 0 or not refuses(h, host, to, p) { cmd.st.code := 0 }
+    if o.z == 0 { packets(h, to, p) }
+    tcp_close(h)
+    return none
+}
+
+# There are no connections, so nobody says that a port is open. Only of one that is
+# closed there is word.
+proc refuses(h, host, to, p) {
+    try { udp_send(h, "X", to, p) } except e { cmd.fail(f"{named(host, p)}: {cmd.why(e)}") }
+    alloc until := clock_ms() + (o.wait >= 0 ? o.wait : 1000)
+    loop true {
+        alloc left := until - clock_ms()
+        alloc got := udp_recv(h, left > 0 ? left : 0)
+        alloc wrong := lost(h)
+        if wrong != "" {
+            tell(f"{named(host, p)}: {wrong}")
+            return true
+        }
+        if got != none and got[1] == to and got[2] == p or left <= 0 {
+            tell(f"{named(host, p)} does not refuse.")
+            return false
+        }
+    }
+}
+
+# Why a packet did not arrive, or "" when nothing is known.
+proc lost(h) {
+    alloc e := udp_error(h)
+    if e == none { return "" }
+    return e.error == REFUSED ? "Connection refused" : e["from"] == "" ? "too large for one packet" : icmp.what_happened(str_find(e["from"], ":") >= 0, e)
+}
+
+proc hear(host, p) {
+    alloc h := none
+    try { h := udp_open(host, p) } except e {
+        if host != "::" or o["6"] > 0 { cmd.fail(f"{named(host, p)}: {cmd.why(e)}") }
+        try { h := udp_open("0.0.0.0", p) } except again { cmd.fail(f"{named("0.0.0.0", p)}: {cmd.why(again)}") }
+    }
+    udp_set(h, {errors: true})
+    tell(f"Waiting at {tcp_local(h)}.")
+    packets(h, "", 0)
+    tcp_close(h)
+    return none
+}
+
+# What comes goes to standard output, and standard input to the other side: that is
+# `to`, or who sends the first packet. With -k everybody is heard, and the last one who
+# said something has the answer.
+proc packets(h, to, p) {
+    alloc in_ := o.d > 0 ? none : cmd.stdin()
+    alloc until := none
+    alloc quiet := clock_ms()
+    loop true {
+        alloc stop := o.wait >= 0 and to != "" ? quiet + o.wait : none
+        if until != none and (stop == none or until < stop) { stop := until }
+        alloc now := clock_ms()
+        if stop != none and now >= stop { return none }
+        alloc ready := tcp_poll(in_ != none and to != "" ? [h, in_] : [h], [], stop == none ? -1 : stop - now)[0]
+        if length(ready) > 0 { quiet := clock_ms() }
+        if h in ready {
+            alloc got := udp_recv(h, 0)
+            alloc wrong := lost(h)
+            if got != none {
+                alloc [b, from, port] := got
+                if to == "" or o.k > 0 {
+                    if from != to or port != p { tell(f"{icmp.short(from)} port {port} says:") }
+                    to := from
+                    p := port
+                }
+                # What others send is none of our business.
+                if from == to and port == p {
+                    cmd.put(b)
+                    cmd.flush()
+                }
+            } elif wrong != "" and o.k == 0 { return tell(f"{named(icmp.short(to), p)}: {wrong}") }
+        }
+        if in_ != none and in_ in ready {
+            alloc b := cmd.piece(in_)
+            if length(b) == 0 {
+                cmd.close(in_)
+                in_ := none
+                until := o.last < 0 ? none : clock_ms() + o.last
+            }
+            if o.C > 0 { b := with_cr(b) }
+            for i in 0..(length(b) + PACKET - 1) // PACKET {
+                try { udp_send(h, b[i * PACKET:(i + 1) * PACKET], to, p) } except e {
+                    alloc wrong := lost(h)
+                    if o.k == 0 { return tell(f"{named(icmp.short(to), p)}: {wrong == "" ? cmd.why(e) : wrong}") }
+                }
+            }
+        }
+    }
 }
 
 cmd.run("nc", main)
