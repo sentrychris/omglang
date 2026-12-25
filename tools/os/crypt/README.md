@@ -53,7 +53,7 @@ The kernel only knows keys. A root program tells it one by writing a line to `/d
 | `close crypt0` | Forgets the key. Refused while something on it is in use |
 | `root crypt0` | The files of the system are there. Only before the first program of the system runs |
 
-`/proc/crypt` has a line for each one that is open: its name, the disk it is on, the first sector and how many there are. After that `mount /dev/crypt0 /media/files` works as with other disks. While `crypt0` is there, `sda3` cannot be written to by anybody else. When the stick that it is on is pulled out, the key is forgotten.
+`/proc/crypt` has a line for each one that is open: its name, the disk it is on, the first sector and how many there are. After that `mount /dev/crypt0 /media/files` works as with other disks. While `crypt0` is there, `sda3` cannot be written to by anybody else. When the stick that it is on is pulled out, the key is forgotten. For USB sticks there is [`omg-sticks`](../sticks/README.md), and a window in the desktop.
 
 What is written in front of the files is there twice. With either copy the computer starts. `omg-install --repair`, and every change that `omg-disk` makes, writes both again.
 
@@ -76,7 +76,6 @@ To look at the screen that asks without starting anything: `unlock --root DIR` o
 
 ## Left out
 
-- Asking for the password of an encrypted stick in the desktop.
 - Encrypting or decrypting a disk that has files on it.
 - Anything that notices a changed disk or a changed kernel.
 - Sectors of 4,096 bytes, and other ciphers than AES-XTS and Argon2id.
