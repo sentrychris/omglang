@@ -1,0 +1,337 @@
+# tools/os/kernel/dhcp.omg
+#
+# DHCP client (RFC 2131): the task sys/dhcp asks the network for an address
+# when the link comes up, configures ip.omg with the answer, and keeps the
+# lease alive.
+#
+# It is an ordinary user of UDP. The only things it can do that others do not
+# need to are sending without an address and to everybody.
+
+alloc DHCP_SIZE         := 300             # BOOTP's 236 bytes, the cookie, options
+alloc DHCP_BUF          := 1500
+alloc DHCP_COOKIE       := 0x63825363
+
+alloc DHCP_DISCOVER     := 1
+alloc DHCP_OFFER        := 2
+alloc DHCP_REQUEST      := 3
+alloc DHCP_ACK          := 5
+alloc DHCP_NAK          := 6
+
+alloc dhcp_sk           := 0
+alloc dhcp_buf          := 0
+alloc dhcp_xid          := 0
+alloc dhcp_state        := 0               # 0 no address, 1 bound, 2 renewing
+
+# What the last answer said.
+alloc dhcp_type         := 0
+alloc dhcp_ip           := 0
+alloc dhcp_server       := 0
+alloc dhcp_mask         := 0
+alloc dhcp_router       := 0
+alloc dhcp_dns          := 0
+alloc dhcp_lease        := 0               # seconds, as are the next two
+alloc dhcp_t1           := 0
+alloc dhcp_t2           := 0
+alloc dhcp_expires      := 0               # timer tick
+
+# Write one option of up to 4 bytes. Returns where the next one goes.
+proc dhcp_put(p, code, len, value) {
+    __poke8(p, code)
+    __poke8(p + 1, len)
+    alloc i := 0
+    loop i < len {
+        __poke8(p + 2 + i, __lsr(value, (len - 1 - i) * 8) & 0xFF)
+        i += 1
+    }
+    return p + 2 + len
+}
+
+# Send a message of this type. `want` is the address asked for and `server` the
+# one chosen; 0 leaves them out. `to` is where it goes, and `from_ip` the
+# address already held, or 0.
+proc dhcp_send(type, want, server, to, from_ip) {
+    alloc b := dhcp_buf
+    __memset(b, 0, DHCP_SIZE)
+    __poke8(b, 1)                           # a question
+    __poke8(b + 1, 1)                       # Ethernet, 6-byte addresses
+    __poke8(b + 2, 6)
+    put_be32(b + 4, dhcp_xid)
+    if from_ip == 0 {
+        put_be16(b + 10, 0x8000)            # answer to everybody
+    }
+    put_be32(b + 12, from_ip)
+    __memcpy(b + 28, net_mac, 6)
+    put_be32(b + 236, DHCP_COOKIE)
+    alloc p := dhcp_put(b + 240, 53, 1, type)
+    if want != 0 {
+        p := dhcp_put(p, 50, 4, want)
+    }
+    if server != 0 {
+        p := dhcp_put(p, 54, 4, server)
+    }
+    __poke8(p, 12)                          # our name
+    __poke8(p + 1, 5)
+    __memcpy(p + 2, omg_cstr("omgos"), 5)
+    p += 7
+    # Asking for: mask, router, DNS, lease, renewal and rebinding times.
+    __poke8(p, 55)
+    __poke8(p + 1, 6)
+    __poke8(p + 2, 1)
+    __poke8(p + 3, 3)
+    __poke8(p + 4, 6)
+    __poke8(p + 5, 51)
+    __poke8(p + 6, 58)
+    __poke8(p + 7, 59)
+    __poke8(p + 8, 255)
+    return udp_send(dhcp_sk, to, 67, b, DHCP_SIZE)
+}
+
+# Read an answer of `len` bytes in dhcp_buf. Returns its type, or 0 when it is
+# not an answer to our question.
+proc dhcp_parse(len) {
+    alloc b := dhcp_buf
+    if len < 244 or __peek8(b) != 2 or get_be32(b + 4) != dhcp_xid {
+        return 0
+    }
+    if get_be32(b + 236) != DHCP_COOKIE or __memcmp(b + 28, net_mac, 6) != 0 {
+        return 0
+    }
+    dhcp_type := 0
+    dhcp_ip := get_be32(b + 16)
+    dhcp_server := 0
+    dhcp_mask := 0
+    dhcp_router := 0
+    dhcp_dns := 0
+    dhcp_lease := 0
+    dhcp_t1 := 0
+    dhcp_t2 := 0
+    alloc p := b + 240
+    alloc end := b + len
+    loop p < end {
+        alloc code := __peek8(p)
+        if code == 255 {
+            break
+        }
+        if code == 0 {
+            p += 1
+            continue
+        }
+        if p + 2 > end or p + 2 + __peek8(p + 1) > end {
+            return 0
+        }
+        alloc n := __peek8(p + 1)
+        alloc v := p + 2
+        if code == 53 and n == 1 {
+            dhcp_type := __peek8(v)
+        }
+        if n >= 4 {
+            if code == 1 { dhcp_mask := get_be32(v) }
+            if code == 3 { dhcp_router := get_be32(v) }
+            if code == 6 { dhcp_dns := get_be32(v) }
+            if code == 51 { dhcp_lease := get_be32(v) }
+            if code == 54 { dhcp_server := get_be32(v) }
+            if code == 58 { dhcp_t1 := get_be32(v) }
+            if code == 59 { dhcp_t2 := get_be32(v) }
+        }
+        p := v + n
+    }
+    return dhcp_type
+}
+
+# Wait for an answer of type `a` or `b` for at most `ticks`. Returns its type,
+# or 0.
+proc dhcp_wait(a, b, ticks) {
+    alloc until := pit_ticks + ticks
+    loop pit_ticks < until {
+        alloc n := udp_recv(dhcp_sk, dhcp_buf, DHCP_BUF, 0, until - pit_ticks)
+        if n > 0 {
+            alloc type := dhcp_parse(n)
+            if type != 0 and (type == a or type == b) {
+                return type
+            }
+        }
+    }
+    return 0
+}
+
+# An address that a machine can have, with a mask that is ones and then zeros.
+proc dhcp_usable() {
+    if dhcp_ip == 0 or __lsr(dhcp_ip, 28) >= 14 or __lsr(dhcp_ip, 24) == 127 or dhcp_server == 0 {
+        return 0
+    }
+    alloc rest := dhcp_mask ^ 0xFFFFFFFF
+    return dhcp_mask != 0 and (rest & (rest + 1)) == 0
+}
+
+# Start using what the server granted.
+proc dhcp_bind() {
+    if dhcp_lease < 60 {
+        dhcp_lease := 60
+    }
+    if dhcp_t1 == 0 or dhcp_t1 >= dhcp_lease {
+        dhcp_t1 := __lsr(dhcp_lease, 1)
+    }
+    if dhcp_t2 <= dhcp_t1 or dhcp_t2 >= dhcp_lease {
+        dhcp_t2 := dhcp_t1 + __lsr((dhcp_lease - dhcp_t1) * 3, 2)
+    }
+    alloc fresh := dhcp_ip != net_ip
+    if fresh or dhcp_mask != net_mask or dhcp_router != net_gateway or dhcp_dns != net_dns {
+        ip_configure(dhcp_ip, dhcp_mask, dhcp_router, dhcp_dns)
+    }
+    dhcp_state := 1
+    if fresh {
+        alloc text := kcalloc(24)
+        if text != 0 {
+            alloc flags := hal_irq_save()   # one line, not mixed with others
+            ser_puts("[NET] address ")
+            fmt_ip(text, net_ip)
+            ser_puts_cstr(text)
+            ser_puts(" mask ")
+            fmt_ip(text, net_mask)
+            ser_puts_cstr(text)
+            ser_puts(" gateway ")
+            fmt_ip(text, net_gateway)
+            ser_puts_cstr(text)
+            ser_puts(" dns ")
+            fmt_ip(text, net_dns)
+            ser_puts_cstr(text)
+            ser_puts(" lease ")
+            ser_dec(dhcp_lease)
+            ser_puts(" s")
+            ser_nl()
+            hal_irq_restore(flags)
+            kfree(text)
+        }
+    }
+    return 0
+}
+
+proc dhcp_unbind(why) {
+    if net_ip != 0 {
+        ip_configure(0, 0, 0, 0)
+        ser_puts("[NET] address given up: ")
+        ser_puts(why)
+        ser_nl()
+    }
+    dhcp_state := 0
+    return 0
+}
+
+# A little earlier or later than asked, so that machines that started together
+# do not ask together.
+proc dhcp_backoff(ticks) {
+    return ticks - __lsr(ticks, 3) + __umod(net_random() & 0xFFFFFF, __lsr(ticks, 2) + 1)
+}
+
+# Ask everybody for an address until somebody gives one, or the link is gone.
+proc dhcp_acquire() {
+    alloc wait := 200
+    loop net_link_up() != 0 {
+        dhcp_xid := net_random() & 0xFFFFFFFF
+        dhcp_send(DHCP_DISCOVER, 0, 0, IP_BROADCAST, 0)
+        if dhcp_wait(DHCP_OFFER, 0, dhcp_backoff(wait)) == DHCP_OFFER and dhcp_usable() != 0 {
+            alloc want := dhcp_ip
+            alloc server := dhcp_server
+            alloc tries := 0
+            loop tries < 3 {
+                dhcp_send(DHCP_REQUEST, want, server, IP_BROADCAST, 0)
+                alloc type := dhcp_wait(DHCP_ACK, DHCP_NAK, dhcp_backoff(200))
+                if type == DHCP_NAK {
+                    break
+                }
+                if type == DHCP_ACK and dhcp_usable() != 0 {
+                    dhcp_bind()
+                    return 1
+                }
+                tries += 1
+            }
+        }
+        if wait < 6400 {
+            wait := wait * 2
+        }
+    }
+    return 0
+}
+
+# Sleep for this many seconds, or until the link is gone. Returns 0 in that
+# case.
+proc dhcp_sleep(seconds) {
+    alloc until := pit_ticks + seconds * pit_hz
+    loop pit_ticks < until {
+        if net_link_up() == 0 {
+            return 0
+        }
+        sched_sleep(50)
+    }
+    return 1
+}
+
+# Keep the lease: ask its server from T1 on, and everybody from T2 on. Returns
+# when the address is no longer ours.
+proc dhcp_keep() {
+    loop 1 {
+        alloc granted := pit_ticks
+        alloc rebind := granted + dhcp_t2 * pit_hz
+        alloc expires := granted + dhcp_lease * pit_hz
+        alloc server := dhcp_server
+        dhcp_expires := expires
+        dhcp_state := 1
+        if dhcp_sleep(dhcp_t1) == 0 {
+            return dhcp_unbind("the link is down")
+        }
+        dhcp_state := 2
+        alloc type := 0
+        loop type != DHCP_ACK {
+            if pit_ticks >= expires {
+                return dhcp_unbind("the lease ran out")
+            }
+            alloc to := server
+            if pit_ticks >= rebind {
+                to := IP_BROADCAST
+            }
+            dhcp_xid := net_random() & 0xFFFFFFFF
+            dhcp_send(DHCP_REQUEST, 0, 0, to, net_ip)
+            # Half of what is left, but not more often than every 10 seconds
+            # and not later than the end.
+            alloc left := __lsr(expires - pit_ticks, 1)
+            if pit_ticks < rebind {
+                left := __lsr(rebind - pit_ticks, 1)
+            }
+            if left < 1000 {
+                left := 1000
+            }
+            if left > expires - pit_ticks {
+                left := expires - pit_ticks
+            }
+            alloc until := pit_ticks + left
+            type := dhcp_wait(DHCP_ACK, DHCP_NAK, left)
+            if type == DHCP_NAK {
+                return dhcp_unbind("the server took it back")
+            }
+            if type == DHCP_ACK and (dhcp_usable() == 0 or dhcp_ip != net_ip) {
+                type := 0
+                loop pit_ticks < until {
+                    sched_sleep(50)
+                }
+            }
+        }
+        dhcp_bind()
+    }
+    return 0
+}
+
+proc daemon_dhcp() {
+    dhcp_buf := kcalloc(DHCP_BUF)
+    dhcp_sk := udp_open(68)
+    if dhcp_buf == 0 or dhcp_sk <= 0 {
+        return 0
+    }
+    loop 1 {
+        if net_link_up() == 0 {
+            sched_sleep(20)
+        } elif dhcp_acquire() != 0 {
+            dhcp_keep()
+        }
+    }
+    return 0
+}
