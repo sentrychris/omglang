@@ -1,0 +1,253 @@
+;;;omg
+
+# tools/os/firmware/menu.omg
+#
+# What the firmware of a computer with UEFI starts (UEFI specification, 3.1). It keeps
+# that in variables:
+#
+#   Boot0000, Boot0001 ...   an entry each: a name, a file on some disk, and more bytes
+#                            that the program which is started gets
+#   BootOrder                the numbers of the entries, in the order in which they are
+#                            tried
+#   BootNext                 the one to be started next time, before all others and once
+#   BootCurrent              the one that was started
+#
+# Entries of other systems are never changed here, nor is their order among each other.
+#
+# `vars` is where the variables are: get(name) gives the bytes of one, or none, set(name,
+# bytes) writes it, or removes it with none, and names() gives a list of all. here() has
+# those of this computer, and kept(dir) those that are files in some directory.
+
+import "../omgfs.omg" as fs
+
+alloc DIR := "/sys/firmware/efi/efivars/"               # kernel/efi.omg
+alloc GLOBAL := "-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+alloc NAME := "OMG OS"
+alloc FILE := "\\EFI\\BOOT\\BOOTX64.EFI"
+alloc ACTIVE := 1
+alloc OURS := string_bytes("OMGMENU1")                  # MENU_MAGIC in efi/chooser.omg
+alloc WAIT := 5                                         # seconds, for the menu of the chooser
+alloc TO_SETUP := 1                                     # in OsIndications
+
+# Those of this computer, or none when it was not started from UEFI.
+proc here() { return kept(DIR) }
+
+proc kept(dir) {
+    try { read_dir(dir) } except e { return none }
+    return {
+        get: proc(name) {
+            alloc h := none
+            try { h := file_open(dir + name + GLOBAL, "rb") } except e {
+                if str_find(e, "os error 2)") >= 0 { return none }
+                panic(f"the firmware does not say what is in {name}")
+            }
+            try {
+                alloc b := to_bytes([])
+                loop true {
+                    alloc more := file_read(h, 4096)
+                    if length(more) == 0 { break }
+                    b := b + more
+                }
+                if length(b) < 4 { panic(f"the firmware does not say what is in {name}") }
+                return b[4:]                            # the first four are attributes
+            } finally { file_close(h) }
+        },
+        set: proc(name, bytes) {
+            alloc h := file_open(dir + name + GLOBAL, "wb")
+            try { file_write(h, to_bytes([7, 0, 0, 0]) + (bytes ?? to_bytes([]))) } finally { file_close(h) }
+            return none
+        },
+        names: proc() { return [n[:length(n) - 37] for n in read_dir(dir) if n[length(n) - 37:] == GLOBAL] },
+    }
+}
+
+# --- numbers and bytes ------------------------------------------------------------------
+
+proc hex4(n) {
+    alloc out := ""
+    for shift in [12, 8, 4, 0] { out += "0123456789ABCDEF"[(n >> shift) & 15] }
+    return out
+}
+
+# The number of an entry with this name, "Boot0001", or none.
+proc number_of(name) {
+    if length(name) != 8 or name[:4] != "Boot" { return none }
+    alloc n := 0
+    for c in name[4:] {
+        alloc d := str_find("0123456789ABCDEF", c)
+        if d < 0 { return none }
+        n := n * 16 + d
+    }
+    return n
+}
+
+proc _u16(b, at) { return b[at] | (b[at + 1] << 8) }
+proc _u16s(b) { return [_u16(b, i * 2) for i in 0..length(b) // 2] }
+
+proc _bytes16(list) {
+    alloc out := bytes_repeat(0, length(list) * 2)
+    for i, n in list {
+        out[i * 2] := n & 255
+        out[i * 2 + 1] := n >> 8
+    }
+    return out
+}
+
+proc order(vars) { return _u16s(vars.get("BootOrder") ?? to_bytes([])) }
+
+proc _one(vars, name) {
+    alloc b := vars.get(name)
+    return b == none or length(b) < 2 ? none : _u16(b, 0)
+}
+proc current(vars) { return _one(vars, "BootCurrent") }
+proc next(vars) { return _one(vars, "BootNext") }
+
+# --- an entry ---------------------------------------------------------------------------
+
+# {nr, name, active, guid, file, more}: `guid` is that of the partition that the file is on,
+# as bytes, or none when it is on no partition. None when the bytes make no sense.
+proc parse(nr, b) {
+    if length(b) < 8 { return none }
+    alloc at := 6
+    alloc name := ""
+    loop at + 1 < length(b) and _u16(b, at) != 0 {
+        alloc unit := _u16(b, at)
+        name += unit < 32 or (unit >= 0xD800 and unit < 0xE000) ? "?" : chr(unit)
+        at += 2
+    }
+    at += 2
+    alloc end := at + _u16(b, 4)
+    if end > length(b) { return none }
+    alloc out := {nr: nr, name: name, active: b[0] & ACTIVE != 0, guid: none, file: "", more: b[end:]}
+    loop at + 4 <= end {
+        alloc size := _u16(b, at + 2)
+        if b[at] == 0x7F or size < 4 or at + size > end { break }
+        if b[at] == 4 and b[at + 1] == 1 and size >= 42 and b[at + 41] == 2 { out.guid := b[at + 24:at + 40] }
+        if b[at] == 4 and b[at + 1] == 4 {
+            for unit in _u16s(b[at + 4:at + size]) {
+                if unit == 0 { break }
+                out.file += unit < 32 or (unit >= 0xD800 and unit < 0xE000) ? "?" : chr(unit)
+            }
+        }
+        at += size
+    }
+    return out
+}
+
+# The bytes of an entry for `file` on a partition, {nr, first, count, guid}, with the
+# places in sectors of its disk and the GUID as bytes.
+proc made(name, part, file, more) {
+    alloc text := _bytes16([c for c in string_bytes(name)] + [0])
+    alloc disk := bytes_repeat(0, 42)
+    fs.put_bytes(disk, 0, [4, 1, 42, 0])
+    fs.put32(disk, 4, part.nr)
+    fs.put64(disk, 8, part.first)
+    fs.put64(disk, 16, part.count)
+    fs.put_bytes(disk, 24, part.guid)
+    disk[40] := 2                                       # it has a GPT
+    disk[41] := 2                                       # and the GUID is that of the partition
+    alloc where := _bytes16([c for c in string_bytes(file)] + [0])
+    alloc path := disk + to_bytes([4, 4]) + _bytes16([length(where) + 4]) + where + to_bytes([0x7F, 0xFF, 4, 0])
+    return to_bytes([ACTIVE, 0, 0, 0]) + _bytes16([length(path)]) + text + path + more
+}
+
+# What our own chooser gets: how many seconds it shows a menu with the other systems, 0 for
+# none.
+proc waiting(seconds) { return OURS + to_bytes([seconds]) }
+
+# The seconds of an entry that has such bytes, or none: it is not one of ours.
+proc wait_of(entry) {
+    return length(entry.more) == length(OURS) + 1 and entry.more[:length(OURS)] == OURS ? entry.more[length(OURS)] : none
+}
+
+# All entries: those in BootOrder in that order, and then the others.
+proc entries(vars) {
+    alloc numbers := []
+    for n in order(vars) + [number_of(n) for n in vars.names() if number_of(n) != none] {
+        if not (n in numbers) { append(numbers, n) }
+    }
+    alloc out := []
+    for n in numbers {
+        alloc b := vars.get("Boot" + hex4(n))
+        alloc e := b == none ? none : parse(n, b)
+        if e != none { append(out, e) }
+    }
+    return out
+}
+
+# The other systems, each name once: entries for a file on a partition that are not those of
+# an OMG OS, and not what runs here. Whether the partition is still there it does not say.
+proc others(vars) {
+    alloc now := current(vars)
+    alloc out := []
+    for e in entries(vars) {
+        if not e.active or e.nr == now or e.guid == none or e.file == "" or e.name == "" or wait_of(e) != none { continue }
+        if length([1 for o in out if o.name == e.name]) == 0 { append(out, e) }
+    }
+    return out
+}
+
+# --- changing it ------------------------------------------------------------------------
+
+proc _set(vars, name, bytes) {
+    vars.set(name, bytes)
+    if vars.get(name) != bytes { panic(f"the firmware has not kept {name}") }
+    return none
+}
+
+# Enter the system on this partition, first in the order. An entry of ours for the same
+# partition is used again. Returns its number.
+proc add(vars, part, seconds) {
+    alloc all := entries(vars)
+    alloc mine := [e.nr for e in all if e.guid == part.guid and wait_of(e) != none]
+    alloc nr := 0
+    if length(mine) > 0 {
+        nr := mine[0]
+    } else {
+        # Also those that make no sense keep their numbers.
+        alloc taken := order(vars) + [number_of(n) for n in vars.names() if number_of(n) != none]
+        loop nr in taken { nr += 1 }
+    }
+    alloc bytes := made(NAME, part, FILE, waiting(seconds))
+    if vars.get("Boot" + hex4(nr)) != bytes { _set(vars, "Boot" + hex4(nr), bytes) }
+    first(vars, nr)
+    return nr
+}
+
+# Put an entry in front of the others.
+proc first(vars, nr) {
+    alloc was := order(vars)
+    alloc now := [nr] + [n for n in was if n != nr]
+    if now != was { _set(vars, "BootOrder", _bytes16(now)) }
+    return none
+}
+
+# Take an entry out of the order, and then away.
+proc remove(vars, nr) {
+    alloc was := order(vars)
+    if nr in was { _set(vars, "BootOrder", _bytes16([n for n in was if n != nr])) }
+    vars.set("Boot" + hex4(nr), none)
+    return none
+}
+
+proc start_next(vars, nr) { return _set(vars, "BootNext", _bytes16([nr])) }
+proc nothing_next(vars) { return vars.set("BootNext", none) }
+
+# Other seconds for an entry of ours.
+proc set_wait(vars, nr, seconds) {
+    alloc b := vars.get("Boot" + hex4(nr))
+    return _set(vars, "Boot" + hex4(nr), b[:length(b) - length(OURS) - 1] + waiting(seconds))
+}
+
+# Whether the firmware can be told to show its setup at the next start, and doing that.
+proc has_setup(vars) {
+    alloc b := vars.get("OsIndicationsSupported")
+    return b != none and length(b) == 8 and b[0] & TO_SETUP != 0
+}
+proc to_setup(vars) {
+    alloc b := vars.get("OsIndications")
+    if b == none or length(b) != 8 { b := bytes_repeat(0, 8) }
+    b[0] := b[0] | TO_SETUP
+    vars.set("OsIndications", b)
+    return none
+}
