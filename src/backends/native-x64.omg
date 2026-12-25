@@ -614,6 +614,13 @@ proc x_movsxd(dst, src) {
     x_modrm_rr(dst, src)
 }
 
+# dst := the 32 bits at [base + disp], with their sign.
+proc x_load_s32(dst, base, disp) {
+    x_rex_mem(1, dst, base)
+    append(x_code, 99)
+    x_modrm_mem(dst, base, disp, 0)
+}
+
 # dst := [base + index * 8 + disp] and the store form. `index` must not
 # be RSP.
 proc x_sib(reg, base, index, scale_bits, disp) {
@@ -1087,19 +1094,6 @@ proc x_link(code_addr, data_addr, bss_addr) {
 #     LNOT            replace it by the opposite Bool
 #     JUMP_IF_TRUE    the mirror image of JUMP_IF_FALSE
 
-proc pp_targets(code, lo, hi) {
-    alloc t := {}
-    alloc i := lo
-    loop i < hi {
-        alloc op := code[i][0]
-        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "SETUP_EXCEPT" {
-            t[code[i][1]] := true
-        }
-        i := i + 1
-    }
-    return t
-}
-
 # The first instruction that does something, starting at `i`: NOPs are
 # skipped and unconditional jumps followed.
 proc pp_next(code, i, hi) {
@@ -1137,7 +1131,7 @@ proc pp_bool_dest(code, i, hi, val) {
 }
 
 proc pp_run(code, lo, hi) {
-    alloc targets := pp_targets(code, lo, hi)
+    alloc targets := be.collect_jump_targets(code, lo, hi)
     alloc i := lo
     # Truth tests.
     loop i + 1 < hi {
@@ -1187,7 +1181,7 @@ proc pp_run(code, lo, hi) {
     loop changed and round < 12 {
         changed := false
         round := round + 1
-        targets := pp_targets(code, lo, hi)
+        targets := be.collect_jump_targets(code, lo, hi)
         i := lo
         loop i < hi {
             alloc op := code[i][0]
@@ -1299,6 +1293,12 @@ proc pp_depths(code, lo, hi, funcs) {
                 d := d - 1
                 append(work, instr[1])
                 append(work, d)
+            } elif op == "SWITCH" {
+                for t in be.goes_to(instr) {
+                    append(work, t)
+                    append(work, d - 1)
+                }
+                stop := true
             } elif op == "SETUP_EXCEPT" {
                 append(work, instr[1])
                 append(work, d + 1)
@@ -3476,7 +3476,7 @@ proc rw_body(name, params, lo, hi, label) {
     pp_run(rw_code, lo, hi)
     alloc depths := pp_depths(rw_code, lo, hi, rw_funcs)
     rw_check_balance(depths, lo, hi)
-    alloc targets := pp_targets(rw_code, lo, hi)
+    alloc targets := be.collect_jump_targets(rw_code, lo, hi)
     alloc jl := {}                 # instruction index -> label
     for t in dict_keys(targets) {
         jl[t] := x_new_label()
@@ -3846,7 +3846,6 @@ alloc mg_sure := {}            # slot displacement -> its fact, for a local that
 alloc mg_global_tags := {}     # the same as mg_tags for the slots of global variables
 alloc mg_light_globals := {}
 alloc mg_fixed := {}           # slot of a global list that is always as long as at first -> [its length, where its items are]
-alloc MG_FIXED_ROOM := 4194304  # bytes for the items of these
 alloc MG_NO_HEAP := kinds.INT | kinds.FLOAT | kinds.BOOL | kinds.NONE
 alloc MG_TAG_OF := freeze({"1": 0, "2": 1, "4": 2, "8": 3, "256": 8, "512": 9, "1024": 10, "2048": 11, "8192": 13})
 alloc mg_nparams := 0
@@ -5498,7 +5497,7 @@ proc mg_loop_wants(t, end, targets) {
                 }
             }
         }
-        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or (k > t and has_key(targets, k)) {
+        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "SWITCH" or (k > t and has_key(targets, k)) {
             straight := false
         }
         k := k + 1
@@ -8101,6 +8100,83 @@ proc mg_cond_jump(jop, target) {
     return false
 }
 
+# SWITCH: the Int on top says where to go. All these places are further on.
+proc mg_switch(arg) {
+    mg_flush_canon(1)
+    mg_land()
+    alloc e := mg_vs[mg_vn - 1]
+    if e[0] == VK_STK {
+        x_load(RAX, RSP, 0)
+        x_lea(RSP, RSP, 16)
+    } elif e[0] != VK_ACC {
+        mg_load(RAX, mg_loc(e, 0))
+    }
+    mg_forget(1)
+    alloc other := mg_to(arg[0])
+    mg_edge(arg[0])
+    alloc rows := []
+    for k in 0..length(arg) // 2 {
+        append(rows, [arg[2 * k + 1], mg_to(arg[2 * k + 2])])
+        mg_edge(arg[2 * k + 2])
+    }
+    mg_choose(be.sorted_by_first(rows), other)
+}
+
+# Go from here to the label that is in one of the rows with the number in RAX,
+# or to `other`. A table has room for the numbers between as well; where that
+# would be too many, one half is told from the other first.
+proc mg_choose(rows, other) {
+    alloc n := length(rows)
+    if n < 4 {
+        for row in rows {
+            mg_compare_rax(row[0])
+            x_jcc(CC_E, row[1])
+        }
+        x_jmp(other)
+        return none
+    }
+    alloc low := rows[0][0]
+    alloc high := rows[n - 1][0]
+    if mg_small(low) == false or mg_small(high) == false or high - low >= 4 * n + 8 {
+        alloc upper := x_new_label()
+        mg_compare_rax(rows[n // 2][0])
+        x_jcc(CC_GE, upper)
+        mg_choose(rows[:n // 2], other)
+        x_bind(upper)
+        mg_choose(rows[n // 2:], other)
+        return none
+    }
+    # Whatever is below the lowest number is a large one without a sign.
+    if low != 0 { x_alu_ri(ALU_SUB, RAX, low) }
+    x_alu_ri(ALU_CMP, RAX, high - low)
+    x_jcc(CC_A, other)
+    alloc table := x_new_label()
+    x_lea_label(RCX, table)
+    x_lea_x(RCX, RCX, RAX, 2, 4)
+    # Each entry says how far it is from the one behind it.
+    x_load_s32(RAX, RCX, -4)
+    x_alu_rr(ALU_ADD, RAX, RCX)
+    x_jmp_r(RAX)
+    x_bind(table)
+    for row in rows {
+        loop low < row[0] {
+            x_rel32(other)
+            low := low + 1
+        }
+        x_rel32(row[1])
+        low := low + 1
+    }
+}
+
+proc mg_compare_rax(number) {
+    if mg_small(number) {
+        x_alu_ri(ALU_CMP, RAX, number)
+    } else {
+        x_mov_ri(RCX, number)
+        x_alu_rr(ALU_CMP, RAX, RCX)
+    }
+}
+
 # TRUTHY / LNOT: the top entry becomes a Bool.
 proc mg_truth(negate) {
     alloc e := mg_vs[mg_vn - 1]
@@ -9167,13 +9243,12 @@ proc mg_find_live(lo, hi, depths) {
         loop i < hi and live[i - lo] == 0 and depths[i - lo] >= 0 {
             live[i - lo] := 1
             alloc op := mg_code[i][0]
-            if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "SETUP_EXCEPT" {
-                alloc t := mg_code[i][1]
+            for t in be.goes_to(mg_code[i]) {
                 if t <= i or mg_stays_careful(t) {
                     append(work, t)
                 }
             }
-            if op == "JUMP" or op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" {
+            if op == "JUMP" or op == "SWITCH" or op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" {
                 break
             }
             i := i + 1
@@ -9341,6 +9416,9 @@ proc mg_run(lo, hi, depths, jl) {
             mg_jt := arg
             mg_cond_jump(op, mg_to(arg))
             mg_edge(arg)
+        } elif op == "SWITCH" {
+            mg_switch(arg)
+            mg_reach := false
         } elif op == "JUMP" {
             mg_land()
             if mg_fast {
@@ -9524,7 +9602,7 @@ proc mg_body(name, lo, hi, label) {
     pp_raw := false
     pp_run(mg_code, lo, hi)
     alloc depths := pp_depths(mg_code, lo, hi, mg_funcs)
-    alloc targets := pp_targets(mg_code, lo, hi)
+    alloc targets := be.collect_jump_targets(mg_code, lo, hi)
     alloc jl := {}
     for t in dict_keys(targets) {
         jl[t] := x_new_label()
@@ -10744,25 +10822,6 @@ proc gen_tables(main_end_label, argv) {
     return [at, base]
 }
 
-# Read the names of imports from the variables that hold them, and have the
-# values of global variables that never change in place of those.
-proc mg_shorten(name, lo, hi, constants) {
-    mg_name := name
-    for i in lo..hi {
-        alloc op := mg_code[i][0]
-        if op == "ATTR" {
-            alloc value := kinds.direct(name, i)
-            if value == none or mg_needs_check(mg_code[i - 1][1], i - 1, true) { continue }
-            mg_code[i - 1] := ["NOP", false]
-            mg_code[i] := value
-            # It was set before the import was.
-            if value[0] == "LOAD" and has_key(constants, value[1]) { mg_code[i] := constants[value[1]] }
-        } elif op == "LOAD" and has_key(constants, mg_code[i][1]) and kinds.is_global(name, mg_code[i][1]) and mg_needs_check(mg_code[i][1], i, true) == false {
-            mg_code[i] := constants[mg_code[i][1]]
-        }
-    }
-}
-
 proc mg_setup(parsed) {
     mg_code := parsed[0]
     mg_funcs := parsed[1]
@@ -10837,24 +10896,10 @@ proc mg_setup(parsed) {
         i := i + 1
     }
     mg_fixed := {}
-    alloc room := MG_FIXED_ROOM
-    alloc constants := {}
-    for nm in gnames {
-        if has_key(mg_gsafe, nm) == false or mg_gsafe[nm] != kinds.only_store(nm) { continue }
-        alloc value := kinds.constant(nm)
-        if value != none { constants[nm] := value }
-        alloc many := kinds.fixed_length(nm)
-        if many > 0 {
-            alloc size := kinds.held("", nm) == kinds.LIST ? 16 * many : many
-            if size <= room {
-                room := room - size
-                mg_fixed[mg_globals[nm]] := [many, x_bss(size)]
-            }
-        }
+    for nm, many in kinds.fixed_lists() {
+        mg_fixed[mg_globals[nm]] := [many, x_bss(kinds.held("", nm) == kinds.LIST ? 16 * many : many)]
     }
-    mg_code := mg_code[:]
-    mg_shorten("", 0, main_end, constants)
-    for nm, about in mg_info { mg_shorten(nm, about["body_start"], about["body_end"], constants) }
+    mg_code := kinds.shorter(main_end)
     return main_end
 }
 
