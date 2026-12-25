@@ -36,6 +36,7 @@ SUITES=(
     os
     os-boot
     web
+    scripts
     docs
     parity
 )

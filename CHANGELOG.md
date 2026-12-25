@@ -21,6 +21,13 @@ requests have the rest.
 - `scripts/check-bin.sh`, and so CI, fails when `bin/std` is not a copy
   of `std/`.
 
+### Changed
+
+- CI leaves macOS out of pull requests that only touch pages, OMG OS,
+  benchmarks or the editor extension. `main` is always tested on all
+  three systems, and a run there is no longer cut short by the next
+  merge.
+
 ### Fixed
 
 - Numbers are read from text the same way on every back end. C builds
