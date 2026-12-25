@@ -73,7 +73,7 @@ has to pass on top of the one before. In this order:
 | L36 | S | finished, #158 | **C builds, found by the tests of the desktop**: a double free after some calls with relative paths, keys that a terminal of macOS keeps for itself, and a stack of 8 MB there |
 | L37 | M | after L9 | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
 | L38 | S | after L11 | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
-| L39 | M | open | **Calls that commands and the shell still miss**: to become another program (`exec`; `env`, `nohup` and `admin` have to stay beside what they start), to wait until the disk has everything (`sync`, `fsync`), to cut a file to a length, a second name for a file, `nice`, the settings of a terminal, a pipe with a name, limits. Also a path of 4,094 or 4,095 bytes, which Linux takes and `omg` refuses |
+| L39 | M | open | **Calls that commands and the shell still miss**: to become another program (`exec`; `env`, `nohup` and `admin` have to stay beside what they start), to wait until the disk has everything (`sync`, `fsync`), to cut a file to a length, a second name for a file, `nice`, the settings of a terminal, a pipe with a name, limits, when a file was read (`touch -a`) and the times of a link. Also a path of 4,094 or 4,095 bytes, which Linux takes and `omg` refuses |
 
 ## OMG OS
 
