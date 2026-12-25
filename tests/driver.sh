@@ -117,28 +117,25 @@ EOF
 fi
 
 # What compiling needed is given back before the program starts. This one
-# is a large program that says how much memory it has, in pages: what is
-# resident without what is shared, which is as much of the file bin/omg as
-# the system happens to have read.
+# is a large program that says how much memory it has of its own, next to
+# the most that the process ever had. It is a third, for the machine code and
+# the data; it was over three quarters when nothing was given back.
 if [ "$(omg_default_target)" = linux-x64 ]; then
     cat > "$TMPDIR_TEST/large.omg" <<EOF
 ;;;omg
 if length(args) > 5 {
     import "$REPO_ROOT/src/omg.omg" as big
 }
-alloc h := file_open("/proc/self/statm", "r")
-alloc words := file_read(h)
-file_close(h)
-alloc numbers := []
-alloc from := 0
-for i in 0..length(words) {
-    if words[i] == " " {
-        append(numbers, int(words[from:i]))
-        from := i + 1
+import "std/str" as str
+# The kilobytes in a line like "VmHWM:     1234 kB".
+proc line(name) {
+    for l in str.split(read_file("/proc/self/status"), "\n") {
+        if str.starts_with(l, name) { return int(str.trim(str.replace_all(l[length(name) + 1:], "kB", ""))) }
     }
 }
-alloc pages := numbers[1] - numbers[2]
-emit pages < 8192 ? "small" : f"{pages} pages"
+alloc now := line("RssAnon")
+alloc most := line("VmHWM")
+emit now * 5 < most * 2 ? "small" : f"{now} of {most} kB"
 EOF
     assert_stdout "the memory the compiler used is given back" "small" "$OMG_NATIVE" "$TMPDIR_TEST/large.omg"
 fi
