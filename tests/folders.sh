@@ -3,9 +3,10 @@
 # NAS or Samba.
 #
 #   1. The parts by themselves (tests/folders/parts.omg).
-#   2. Servers that answer nonsense: talks with OpenSSH and Samba that were recorded, with
+#   2. The window, with a program behind it that only pretends (tests/folders/window_test.omg).
+#   3. Servers that answer nonsense: talks with OpenSSH and Samba that were recorded, with
 #      something wrong in them (tests/folders/damaged.omg).
-#   3. Mounted folders beside an ordinary disk (tests/folders/mounted.sh): random calls must
+#   4. Mounted folders beside an ordinary disk (tests/folders/mounted.sh): random calls must
 #      give the same. That needs root, on GitHub's machines through sudo, and Samba for a part.
 #
 # Linux only: folders are mounted with FUSE.
@@ -28,7 +29,7 @@ mkdir -p "$W/bin"
 
 assert_eq "omg --check finds nothing wrong with omg-folder" "" "$("$OMG_NATIVE" --check tools/folders/folder.omg 2>&1)"
 assert_contains "omg-folder builds" "built" "$("$OMG_NATIVE" --build tools/folders/folder.omg "$W/bin/omg-folder" 2>&1)"
-for part in parts damaged inmemory between neighbours; do
+for part in parts damaged inmemory between neighbours window_test; do
     assert_contains "$part.omg builds" "built" "$("$OMG_NATIVE" --build "tests/folders/$part.omg" "$W/bin/$part" 2>&1)"
 done
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/folders/calls.omg; } > "$W/calls.omg"
@@ -41,6 +42,15 @@ while IFS= read -r line; do
         *) pass "by itself: $line" ;;
     esac
 done < <("$W/bin/parts" 2>&1; echo "it got to the end, exit code $?")
+
+section "Folders: the window"
+export OMG_FONTS="$REPO_ROOT/tools/draw/fonts" OMG_SCALE=1 OMG_THEME=light USER=somebody
+while IFS= read -r line; do
+    case "$line" in
+        *FAILED*|*Error*|*Traceback*|*"exit code "[1-9]*) fail "in the window: ${line%%: FAILED*}" "$line" ;;
+        *) pass "in the window: $line" ;;
+    esac
+done < <("$W/bin/window_test" "$W/window" 2>&1; echo "it got to the end, exit code $?")
 
 section "Folders: servers that answer nonsense"
 for kind in smb:samba sftp:openssh; do
