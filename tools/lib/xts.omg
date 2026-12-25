@@ -1,0 +1,213 @@
+;;;omg
+
+# tools/lib/xts.omg
+#
+# AES with a key of 256 bits in the mode XTS (IEEE 1619, NIST SP 800-38E), the
+# usual cipher for disks. Every sector of 512 bytes is encrypted by itself, with
+# its number, so any of them can be read or written alone and the same bytes
+# look different in every place. It is what Linux calls "aes-xts-plain64".
+#
+#     k := xts.key(b)                    # 64 bytes: two keys, one is for the numbers
+#     xts.seal(k, b, at, count, first)   # `count` bytes of `b` from `at`, in place;
+#     xts.open(k, b, at, count, first)   # they begin with sector number `first`
+#
+# It hides what is in a sector. It does not notice when somebody changes one:
+# there is no room for a proof, because a sector stays as long as it was.
+#
+# The S-boxes are tables, looked up at places that depend on the key. Another
+# program on the same processor could learn something from how long that takes.
+# The kernel of OMG OS does not use this but instructions of the processor, or a
+# way without tables (../os/kernel/aes.omg).
+
+alloc M32 := 0xFFFFFFFF
+alloc SECTOR := 512
+
+# For words with the first byte in the lowest place: what a byte in the first row
+# of a column becomes, for the ways to and back. The other rows are turned.
+alloc BOX := []
+alloc BACK := []
+alloc E0 := []
+alloc E1 := []
+alloc E2 := []
+alloc E3 := []
+alloc D0 := []
+alloc D1 := []
+alloc D2 := []
+alloc D3 := []
+
+proc _turn(w, by) { return ((w << by) | (w >> (32 - by))) & M32 }
+
+# In the field of 256 elements that AES counts in.
+proc _twice(x) { return x < 128 ? x << 1 : (x << 1) ^ 0x11B }
+
+proc _tables() {
+    alloc power := list_repeat(0, 256)
+    alloc log := list_repeat(0, 256)
+    alloc x := 1
+    for i in 0..255 {
+        power[i] := x
+        log[x] := i
+        x := x ^ _twice(x)              # times three, which reaches all but zero
+    }
+    BACK := list_repeat(0, 256)
+    for i in 0..256 {
+        alloc v := i == 0 ? 0 : power[(255 - log[i]) % 255]
+        v := v ^ (v << 1) ^ (v << 2) ^ (v << 3) ^ (v << 4)
+        v := (v ^ (v >> 8) ^ 0x63) & 0xFF
+        append(BOX, v)
+        BACK[v] := i
+    }
+    for i in 0..256 {
+        alloc s := BOX[i]
+        alloc w := _twice(s) | (s << 8) | (s << 16) | ((_twice(s) ^ s) << 24)
+        append(E0, w)
+        append(E1, _turn(w, 8))
+        append(E2, _turn(w, 16))
+        append(E3, _turn(w, 24))
+        w := _unmixed(BACK[i])
+        append(D0, w)
+        append(D1, _turn(w, 8))
+        append(D2, _turn(w, 16))
+        append(D3, _turn(w, 24))
+    }
+    return none
+}
+
+# One byte times the numbers that undo the mixing of a column.
+proc _unmixed(b) {
+    alloc two := _twice(b)
+    alloc four := _twice(two)
+    alloc eight := _twice(four)
+    return (eight ^ four ^ two) | ((eight ^ b) << 8) | ((eight ^ four ^ b) << 16) | ((eight ^ two ^ b) << 24)
+}
+
+proc _boxed(w) {
+    return BOX[w & 0xFF] | (BOX[(w >> 8) & 0xFF] << 8) | (BOX[(w >> 16) & 0xFF] << 16) | (BOX[w >> 24] << 24)
+}
+
+# The 60 words of the round keys for 32 bytes of `b`.
+proc _rounds(b, at) {
+    if length(BOX) == 0 { _tables() }
+    alloc w := [b[at + i * 4] | (b[at + i * 4 + 1] << 8) | (b[at + i * 4 + 2] << 16) | (b[at + i * 4 + 3] << 24) for i in 0..8]
+    alloc round := 1
+    for i in 8..60 {
+        alloc t := w[i - 1]
+        if i % 8 == 0 {
+            t := _boxed(_turn(t, 24)) ^ round
+            round := _twice(round)
+        } elif i % 8 == 4 { t := _boxed(t) }
+        append(w, w[i - 8] ^ t)
+    }
+    return w
+}
+
+# The same for the way back: the last ones first, and those between unmixed.
+proc _rounds_back(w) {
+    alloc out := []
+    for i in 0..15 {
+        for k in w[56 - i * 4:60 - i * 4] {
+            if i > 0 and i < 14 {
+                k := _unmixed(k & 0xFF) ^ _turn(_unmixed((k >> 8) & 0xFF), 8) ^ _turn(_unmixed((k >> 16) & 0xFF), 16) ^ _turn(_unmixed(k >> 24), 24)
+            }
+            append(out, k)
+        }
+    }
+    return out
+}
+
+proc key(b) {
+    if length(b) != 64 { panic("a key for AES-256-XTS has 64 bytes") }
+    alloc there := _rounds(b, 0)
+    return {there: there, back: _rounds_back(there), number: _rounds(b, 32)}
+}
+
+# One block, as four words, there or back. The answer is in `out`.
+proc _block(w, a, b, c, d, there, out) {
+    alloc t0 := there ? E0 : D0
+    alloc t1 := there ? E1 : D1
+    alloc t2 := there ? E2 : D2
+    alloc t3 := there ? E3 : D3
+    alloc last := there ? BOX : BACK
+    a := a ^ w[0]
+    b := b ^ w[1]
+    c := c ^ w[2]
+    d := d ^ w[3]
+    if not there {
+        # The rows are turned the other way, which is the same with two words swapped.
+        alloc swap := b
+        b := d
+        d := swap
+    }
+    alloc one := there ? 1 : 3
+    alloc three := 4 - one
+    alloc i := 4
+    loop i < 56 {
+        alloc e := t0[a & 0xFF] ^ t1[(b >> 8) & 0xFF] ^ t2[(c >> 16) & 0xFF] ^ t3[d >> 24] ^ w[i]
+        alloc f := t0[b & 0xFF] ^ t1[(c >> 8) & 0xFF] ^ t2[(d >> 16) & 0xFF] ^ t3[a >> 24] ^ w[i + one]
+        alloc g := t0[c & 0xFF] ^ t1[(d >> 8) & 0xFF] ^ t2[(a >> 16) & 0xFF] ^ t3[b >> 24] ^ w[i + 2]
+        d := t0[d & 0xFF] ^ t1[(a >> 8) & 0xFF] ^ t2[(b >> 16) & 0xFF] ^ t3[c >> 24] ^ w[i + three]
+        a := e
+        b := f
+        c := g
+        i += 4
+    }
+    out[0] := (last[a & 0xFF] | (last[(b >> 8) & 0xFF] << 8) | (last[(c >> 16) & 0xFF] << 16) | (last[d >> 24] << 24)) ^ w[56]
+    out[one] := (last[b & 0xFF] | (last[(c >> 8) & 0xFF] << 8) | (last[(d >> 16) & 0xFF] << 16) | (last[a >> 24] << 24)) ^ w[56 + one]
+    out[2] := (last[c & 0xFF] | (last[(d >> 8) & 0xFF] << 8) | (last[(a >> 16) & 0xFF] << 16) | (last[b >> 24] << 24)) ^ w[58]
+    out[three] := (last[d & 0xFF] | (last[(a >> 8) & 0xFF] << 8) | (last[(b >> 16) & 0xFF] << 16) | (last[c >> 24] << 24)) ^ w[56 + three]
+    return none
+}
+
+proc _run(k, b, at, count, first, there) {
+    if count % SECTOR != 0 { panic("only whole sectors can be encrypted") }
+    alloc w := there ? k.there : k.back
+    alloc out := [0, 0, 0, 0]
+    alloc end := at + count
+    loop at < end {
+        _block(k.number, first & M32, (first >> 32) & M32, 0, 0, true, out)
+        # What this block is changed by before and after, for each one twice the last.
+        alloc x0 := out[0]
+        alloc x1 := out[1]
+        alloc x2 := out[2]
+        alloc x3 := out[3]
+        alloc stop := at + SECTOR
+        loop at < stop {
+            alloc v0 := b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+            alloc v1 := b[at + 4] | (b[at + 5] << 8) | (b[at + 6] << 16) | (b[at + 7] << 24)
+            alloc v2 := b[at + 8] | (b[at + 9] << 8) | (b[at + 10] << 16) | (b[at + 11] << 24)
+            alloc v3 := b[at + 12] | (b[at + 13] << 8) | (b[at + 14] << 16) | (b[at + 15] << 24)
+            _block(w, v0 ^ x0, v1 ^ x1, v2 ^ x2, v3 ^ x3, there, out)
+            v0 := out[0] ^ x0
+            v1 := out[1] ^ x1
+            v2 := out[2] ^ x2
+            v3 := out[3] ^ x3
+            b[at] := v0 & 0xFF
+            b[at + 1] := (v0 >> 8) & 0xFF
+            b[at + 2] := (v0 >> 16) & 0xFF
+            b[at + 3] := v0 >> 24
+            b[at + 4] := v1 & 0xFF
+            b[at + 5] := (v1 >> 8) & 0xFF
+            b[at + 6] := (v1 >> 16) & 0xFF
+            b[at + 7] := v1 >> 24
+            b[at + 8] := v2 & 0xFF
+            b[at + 9] := (v2 >> 8) & 0xFF
+            b[at + 10] := (v2 >> 16) & 0xFF
+            b[at + 11] := v2 >> 24
+            b[at + 12] := v3 & 0xFF
+            b[at + 13] := (v3 >> 8) & 0xFF
+            b[at + 14] := (v3 >> 16) & 0xFF
+            b[at + 15] := v3 >> 24
+            alloc carry := x3 >> 31
+            x3 := ((x3 << 1) & M32) | (x2 >> 31)
+            x2 := ((x2 << 1) & M32) | (x1 >> 31)
+            x1 := ((x1 << 1) & M32) | (x0 >> 31)
+            x0 := ((x0 << 1) & M32) ^ (carry * 0x87)
+            at += 16
+        }
+        first += 1
+    }
+    return none
+}
+
+proc seal(k, b, at, count, first) { return _run(k, b, at, count, first, true) }
+proc open(k, b, at, count, first) { return _run(k, b, at, count, first, false) }
