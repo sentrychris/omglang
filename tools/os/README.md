@@ -181,6 +181,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `xsave`, `xsetbv`, `rdrand` and the like), assembled into one page at boot; the x87, SSE, AVX and AVX-512 registers of programs; the kernel's GDT and TSS; the `SYSCALL` entry point |
 | [`tools/os/kernel/pmm.omg`](kernel/pmm.omg) | Physical memory: a bitmap of 4 KiB pages made from the firmware's E820 map, up to 512 GiB. Programs and the kernel get memory above 4 GiB first, devices always below |
 | [`tools/os/kernel/heap.omg`](kernel/heap.omg) | The kernel's own memory in any size (`kmalloc`, `kcalloc`, `kfree`), aligned to 16 bytes. It takes the same time however much is given out, grows by whole pages when it is full, and gives them back |
+| [`tools/os/kernel/tasklock.omg`](kernel/tasklock.omg) | Locks for tasks, which sleep until it is their turn: the one of the filesystem and one for each disk |
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | Up to 1024 tasks, with 16 KiB of stack each, and one idle task for each core: starting and ending them, changing from one to another (on IRQ 0 and `__yield`), `sched_wait` and `sched_wake` to sleep until something happens |
 | [`tools/os/kernel/turns.omg`](kernel/turns.omg) | Who runs next: each task has a clock of its own that runs while it does, faster the nicer it is, and the one furthest behind is next. Also who wakes up when |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
@@ -408,7 +409,7 @@ The bootloader maps the first 4 GiB onto itself, all of it writable and executab
 
 No page is both writable and executable (on CPUs with NX; the kernel prints `no-execute=1`), and ring 0 obeys read-only pages (`CR0.WP`). Double faults, NMIs and machine checks run on stacks of their own, so a kernel stack that overflows is reported instead of resetting the machine.
 
-When a task faults, the kernel ends that task, frees the disk lock if it held it, prints a `[FAULT]` report on COM1 and a line on the console, and goes on. It stops the machine (`[PANIC]`, and a red box on the screen) when the fault is in the task of the console or happened with interrupts off, because kernel data may then be half-changed. The addresses in a report can be looked up in the file that `build_os.omg --map` writes.
+When a task faults, the kernel ends that task, gives back the locks that it held, prints a `[FAULT]` report on COM1 and a line on the console, and goes on. It stops the machine (`[PANIC]`, and a red box on the screen) when the fault is in the task of the console or happened with interrupts off, because kernel data may then be half-changed. The addresses in a report can be looked up in the file that `build_os.omg --map` writes.
 
 The console, the filesystems, the network and the drivers all run in ring 0 and share the kernel's memory. Between them this protects against bugs, not against hostile code. Programs are kept apart from the kernel and from each other by the CPU.
 

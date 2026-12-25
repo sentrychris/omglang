@@ -21,7 +21,7 @@ alloc DISK_VSCSI       := 6             # a disk at a virtio SCSI controller
 alloc DISK_CRYPT       := 7
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 152
+alloc DISK_STRIDE      := 176
 alloc DK_KIND          := 0             # 0 when it has been unplugged
 alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
@@ -37,6 +37,12 @@ alloc DK_LOCKED        := 128           # it has the files of an OMG OS, but enc
 alloc DK_LETTER        := 136           # 1 for sda, 2 for sdb; 0 for those with other names
 
 alloc DK_BIG           := 144           # its own sectors have 512 << this bytes: 0 or 3
+alloc DK_LOCK          := 152           # a TaskLock: whoever has it gives the disk commands
+
+# What follows belongs to the row, whichever disk has it.
+alloc DK_STAYS         := 160
+alloc DK_OWN_LOCK      := 160           # DK_LOCK, unless it shares its controller with another disk
+alloc DK_WHOLE         := 168           # a page for one large sector, for whoever has the lock
 
 alloc DISK_SHUTDOWN_US := 30_000_000
 
@@ -54,9 +60,6 @@ alloc disk_count       := 0
 alloc disk_fs          := 0             # the disk with the file system, or 0
 alloc disk_news        := 0             # there is a new disk: disk_on_news
 alloc disk_losses      := 0
-alloc disk_lock        := 0             # task slot + 1 of whoever is using a disk
-alloc disk_using       := 0             # and which one
-alloc disk_whole       := 0             # a page for one large sector, for whoever has the lock
 
 proc disk_ptr(idx) {
     if disk_table == 0 or idx < 0 or idx >= disk_count {
@@ -106,9 +109,10 @@ proc disk_big_of(size) {
 # The same for one whose own sectors have 512 << big bytes. `sectors` are of 512 all the
 # same.
 proc disk_add_big(kind, unit, port, sectors, big, model_cstr) {
-    if big != 0 and disk_whole == 0 {
-        disk_whole := pmm_alloc_page()
-        if disk_whole == 0 {
+    alloc whole := 0
+    if big != 0 {
+        whole := pmm_alloc_page()
+        if whole == 0 {
             return 0
         }
     }
@@ -119,6 +123,7 @@ proc disk_add_big(kind, unit, port, sectors, big, model_cstr) {
     }
     if disk_table == 0 or idx >= DISK_MAX {
         hal_irq_restore(flags)
+        if whole != 0 { pmm_free_page(whole) }
         ser_puts("[OMG-OS] WARN: too many disks, one is ignored")
         ser_nl()
         return 0
@@ -126,7 +131,13 @@ proc disk_add_big(kind, unit, port, sectors, big, model_cstr) {
     alloc d := disk_table + idx * DISK_STRIDE
     alloc letter := 0
     if kind != DISK_NVME and kind != DISK_CRYPT { letter := disk_free_letter(kind) }
-    __memset(d, 0, DISK_STRIDE)
+    alloc lock := disk_lock_for(kind, unit, d)
+    __memset(d, 0, DK_STAYS)
+    if __peek64(d + DK_WHOLE) == 0 {
+        __poke64(d + DK_WHOLE, whole)
+        whole := 0
+    }
+    __poke64(d + DK_LOCK, lock)
     __poke64(d + DK_KIND, kind)
     __poke64(d + DK_UNIT, unit)
     __poke64(d + DK_PORT, port)
@@ -143,7 +154,24 @@ proc disk_add_big(kind, unit, port, sectors, big, model_cstr) {
         disk_count += 1
     }
     hal_irq_restore(flags)
+    if whole != 0 { pmm_free_page(whole) }
     return d
+}
+
+# Disks at one controller that takes one command at a time have one lock.
+proc disk_lock_for(kind, unit, d) {
+    alloc at := 0
+    if kind == DISK_NVME { at := ND_CTRL }
+    if kind == DISK_VSCSI { at := VU_DEV }
+    alloc i := 0
+    loop i < disk_count and (kind == DISK_NVME or kind == DISK_VSCSI) {
+        alloc other := disk_ptr(i)
+        if other != d and __peek64(other + DK_KIND) == kind {
+            if __peek64(__peek64(other + DK_UNIT) + at) == __peek64(unit + at) { return __peek64(other + DK_LOCK) }
+        }
+        i += 1
+    }
+    return __peek64(d + DK_OWN_LOCK)
 }
 
 # What a disk that comes and goes had in its cache may be lost: disk_mark. No two
@@ -174,7 +202,10 @@ proc disk_remove(d) {
 }
 
 proc disk_in_use(d) {
-    return d != 0 and disk_lock != 0 and disk_using == d
+    if d == 0 {
+        return 0
+    }
+    return TaskLock(__peek64(d + DK_LOCK)).owner != 0
 }
 
 proc disk_forget(d) {
@@ -279,31 +310,8 @@ proc disk_msi(d) {
 
 # === Reading and Writing ====================================================
 
-proc disk_try_acquire(d) {
-    alloc flags := hal_irq_save()
-    alloc free := disk_lock == 0
-    if free != 0 {
-        disk_lock := sched_self() + 1
-        disk_using := d
-    }
-    hal_irq_restore(flags)
-    return free
-}
-
-proc disk_acquire(d) {
-    loop disk_try_acquire(d) == 0 {
-        if lock_is_near(LOCK_DISK) == 0 {
-            sched_yield()
-            __pause()
-        }
-    }
-    return 0
-}
-
-proc disk_release() {
-    disk_lock := 0
-    return 0
-}
+# One command at a time for each disk, and everybody has their turn: a disk that takes long
+# for something keeps nobody from the others.
 
 # How many sectors can be used.
 proc disk_room(d) {
@@ -325,14 +333,18 @@ proc disk_io(d, writing, lba, count, buf) {
     if kind == DISK_CRYPT {
         return crypt_rw(d, writing, lba, count, buf)
     }
-    disk_acquire(d)
+    alloc lock := __peek64(d + DK_LOCK)
+    alloc born := __peek64(d + DK_BORN)
+    tl_take(lock)
     alloc ok := 0
-    if __peek64(d + DK_BIG) == 0 {
+    if __peek64(d + DK_BORN) != born {
+        ok := 0                                 # another disk has the row by now
+    } elif __peek64(d + DK_BIG) == 0 {
         ok := disk_drive(d, writing, lba, count, buf)
     } else {
-        ok := disk_large(d, writing, lba, count, buf, disk_whole)
+        ok := disk_large(d, writing, lba, count, buf, __peek64(d + DK_WHOLE))
     }
-    disk_release()
+    tl_give(lock)
     return ok
 }
 
@@ -454,7 +466,8 @@ proc disk_flush_on(d, mark) {
     if __peek64(d + DK_KIND) == DISK_CRYPT {
         return disk_flush_on(crypt_under(d), mark)
     }
-    disk_acquire(d)
+    alloc lock := __peek64(d + DK_LOCK)
+    tl_take(lock)
     alloc ok := 0
     alloc kind := __peek64(d + DK_KIND)
     if kind == DISK_AHCI {
@@ -471,7 +484,7 @@ proc disk_flush_on(d, mark) {
     if disk_mark_on(d) != mark {
         ok := 0
     }
-    disk_release()
+    tl_give(lock)
     return ok
 }
 
@@ -485,38 +498,44 @@ proc disk_write(lba, count, buf) {
 }
 
 # Get the disks ready for the machine to be reset, or switched off when `off` is
-# 1. The lock is kept, so nothing is read or written after this. A task that is
+# 1. The locks are kept, so nothing is read or written after this. A task that is
 # stuck with a disk that does not answer is not waited for longer than that.
 proc disk_shutdown(off) {
     if disk_table == 0 {
         return 0
     }
     alloc deadline := deadline_us(DISK_SHUTDOWN_US)
-    loop disk_try_acquire(0) == 0 {
+    alloc stuck := 0
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        alloc kind := __peek64(d + DK_KIND)
+        i += 1
+        if disk_take_for_good(d, deadline) == 0 {
+            stuck := stuck | (1 << kind)
+        } elif kind == DISK_AHCI {
+            ahci_shutdown(__peek64(d + DK_UNIT), off)
+        } elif kind == DISK_USB {
+            usb_disk_flush(__peek64(d + DK_UNIT))
+        } elif kind == DISK_VIRTIO or kind == DISK_VSCSI {
+            vb_flush(__peek64(d + DK_UNIT))
+        } elif kind == DISK_ATA {
+            ata_flush()
+        }
+    }
+    if (stuck & (1 << DISK_NVME)) == 0 { nvme_shutdown() }
+    if (stuck & ((1 << DISK_VIRTIO) | (1 << DISK_VSCSI))) == 0 { vb_shutdown() }
+    return stuck == 0
+}
+
+proc disk_take_for_good(d, deadline) {
+    loop tl_try(__peek64(d + DK_LOCK)) == 0 {
         if deadline_passed(deadline) != 0 {
             return 0
         }
         sched_yield()
         __pause()
     }
-    alloc i := 0
-    loop i < disk_count {
-        alloc d := disk_ptr(i)
-        disk_using := d
-        if __peek64(d + DK_KIND) == DISK_AHCI {
-            ahci_shutdown(__peek64(d + DK_UNIT), off)
-        } elif __peek64(d + DK_KIND) == DISK_USB {
-            usb_disk_flush(__peek64(d + DK_UNIT))
-        } elif __peek64(d + DK_KIND) == DISK_VIRTIO or __peek64(d + DK_KIND) == DISK_VSCSI {
-            vb_flush(__peek64(d + DK_UNIT))
-        } elif __peek64(d + DK_KIND) == DISK_ATA {
-            ata_flush()
-        }
-        i += 1
-    }
-    disk_using := 0
-    nvme_shutdown()
-    vb_shutdown()
     return 1
 }
 
@@ -683,11 +702,20 @@ proc disk_say(d) {
 proc disk_init() {
     disk_count := 0
     disk_fs := 0
-    disk_lock := 0
     disk_table := kcalloc(DISK_MAX * DISK_STRIDE)
     alloc buf := kcalloc(512)
     if disk_table == 0 or buf == 0 or sums_init() == 0 {
         return 0
+    }
+    alloc i := 0
+    loop i < DISK_MAX {
+        alloc lock := tl_new(0)
+        if lock == 0 {
+            return 0
+        }
+        __poke64(disk_table + i * DISK_STRIDE + DK_OWN_LOCK, lock)
+        __poke64(disk_table + i * DISK_STRIDE + DK_LOCK, lock)
+        i += 1
     }
     if ata_init() != 0 {
         disk_add(DISK_ATA, 0, 0, ata_sectors, ata_name)
@@ -703,7 +731,7 @@ proc disk_init() {
         ser_puts("[OMG-OS] WARN: cannot tell which disk the system started from, using the first that fits")
         ser_nl()
     }
-    alloc i := 0
+    i := 0
     loop i < disk_count {
         disk_say(disk_ptr(i))
         __poke64(disk_ptr(i) + DK_NEW, 0)
@@ -814,13 +842,13 @@ proc selftest_disk_restart() {
     }
     alloc unit := __peek64(disk_fs + DK_UNIT)
     alloc mark := disk_mark()
-    disk_acquire(disk_fs)
+    tl_take(__peek64(disk_fs + DK_LOCK))
     if __peek64(disk_fs + DK_KIND) == DISK_NVME {
         __poke32(__peek64(__peek64(unit + ND_CTRL) + NC_REGS) + NVME_CC, NVME_CC_ENABLE - 1)
     } else {
         virtio_stop(__peek64(__peek64(unit + VU_DEV) + BD_DEV))
     }
-    disk_release()
+    tl_give(__peek64(disk_fs + DK_LOCK))
     alloc ok := disk_read(0, 1, one)
     if __peek8(one + 510) != 0x55 or __peek8(one + 511) != 0xAA { ok := 0 }
     if disk_flush(mark) != 0 { ok := 0 }
@@ -946,7 +974,7 @@ proc selftest_disk_kill() {
         alloc busy := 0
         loop pit_ticks < until and busy == 0 {
             sched_yield()
-            busy := st_disk_writes != before and disk_lock != 0
+            busy := st_disk_writes != before and disk_in_use(disk_fs) != 0
         }
         if busy == 0 { ok := 0 }
         sched_kill(pid)
