@@ -480,7 +480,7 @@ Limits to know about:
 
 - What a program writes to a file is safe on the disk after `fsync`, `sync` or a write with `O_SYNC`, at `reboot` and `shutdown`, and otherwise within two seconds after it closed the file (see [Filesystem](#filesystem)). What the apps of the desktop save is there at once.
 - A program can have 1,024 open files, the three of the console among them, and up to 4,096 if it raises that limit (`setrlimit`). All programs together can have 512 files of the disk open and, with the kernel, 128 sockets of the network.
-- About 60 programs can run at once. The terminal itself starts at most 8.
+- About 1,000 programs and threads can run at once if there is memory for them. More than 64 are only started while a sixteenth of the memory is free. The terminal itself starts at most 8.
 - Programs may not use the last 1 MiB of free memory, so that the kernel can still end them.
 - The time of day comes from the clock chip (RTC), which is taken to be in UTC. Root can set it, and the chip is then set too. It can also be steered (`adjtimex`), so that it becomes right without a jump. No sleep or timeout moves when the time is set, only waits until a time of day, as on Linux. Clocks count nanoseconds. A program that waits for a time (`nanosleep`, `poll`, `select`, `epoll_wait`, a futex, a signal, timers and alarms) is never woken too early, and a few microseconds late where the processor's own timer is free for that. On a computer without the old 8254 timer the first core needs it for the ticks, of which there are 100 in a second, and with only that core a wait ends with the next tick. Time limits of sockets always do. A timer that comes again and again interrupts the machine at most 10,000 times a second, and counts what it left out.
 
@@ -586,7 +586,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
 | `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000`+ | 32 KiB per GiB | The bitmap of free pages. It goes into the first free piece of memory above 4 MiB that is large enough, which is nearly always here |
-| behind it | dynamic | PMM-allocated physical pages: coalescing kernel heap (4–16 MiB), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
+| behind it | dynamic | PMM-allocated physical pages: kernel heap (1–8 MiB at the start, more when it is needed), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
 | MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer (identity-mapped within 0–4 GiB) |
 
 Started by UEFI, the kernel finds the same things in the same places, except those that belong to the BIOS boot loader (below `0x5000`, and Stage 1, Stage 2 and the bounce buffer). `0x0002_6000` holds one more page table then, if the firmware put the loader above 4 GiB.
