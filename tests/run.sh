@@ -33,6 +33,7 @@ BESIDE=(
     syntax
     types
     regression
+    cycles
     sound
     shell
     unix

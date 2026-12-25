@@ -189,8 +189,13 @@ typedef Value (*OmgFn)(Value *captured, int cap_count, int argc,
                        Value a24, Value a25, Value a26, Value a27,
                        Value a28, Value a29, Value a30, Value a31);
 
+#define OMG_NOINLINE __attribute__((noinline))
+#define OMG_COLD     __attribute__((cold, noinline))
+#define OMG_NORETURN __attribute__((cold, noinline, noreturn))
+
 typedef struct OmgClosure {
     int rc;
+    uint32_t at;         /* its place in omg_nodes */
     OmgFn fn;
     /* Bare source name (no `__mod_N__` mangling). Used as the frame
      * label when this closure is invoked indirectly via CALL_VALUE,
@@ -219,8 +224,19 @@ static inline Value omg_str_from_obj(OmgStr *s) {
 static inline const char *omg_str_data(Value v) { return v.v.s->data; }
 static inline size_t omg_str_len(Value v) { return v.v.s->len; }
 
+/* Memory that was asked for in large blocks counts towards the next search
+ * for values that hold each other (omg_collect). */
+static int omg_cycles_due = 0;      /* look at the next place where it may be done */
+static size_t omg_big_asked = 0;    /* bytes of large blocks since the last search */
+static size_t omg_big_limit = 256u << 20;
+
+static inline void omg_asked(size_t bytes) {
+    if (bytes >= 65536 && (omg_big_asked += bytes) >= omg_big_limit) omg_cycles_due = 1;
+}
+
 /* Allocate an OmgStr + inline NUL-terminated byte buffer in one malloc. */
 static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
+    omg_asked(len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr) + len + 1);
     if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
     char *buf = (char *)(s + 1);
@@ -253,6 +269,7 @@ static Value omg_str_n_chars(const char *data, size_t len, size_t chars) {
 /* Wrap a NUL-terminated buffer from malloc (`data[len] == '\0'`) without
  * copying its contents. The string frees it. */
 static Value omg_str_take(const char *data, size_t len) {
+    omg_asked(len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
     if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
     s->rc = 1;
@@ -335,6 +352,58 @@ static inline Value omg_unset(void) {
 }
 #define OMG_UNSET_INIT { OMG_UNSET, { 0 } }
 
+/* Milliseconds on a clock that nobody sets. */
+static int64_t omg_ticks(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
+}
+
+/* Every list, dict and closure, for omg_collect: its address, with what it
+ * is in the low bits. A node knows its place here, so that it can be taken
+ * out when it is freed: the last one takes that place. */
+enum { OMG_NODE_LIST, OMG_NODE_DICT, OMG_NODE_CLOSURE, OMG_NODE_BITS = 3 };
+#define OMG_NODES_FIRST 40000
+/* A node's place: in each kind it follows the count, which is first. */
+#define OMG_AT(node) (((uint32_t *)((node) & ~(uintptr_t)OMG_NODE_BITS))[1])
+static uintptr_t *omg_nodes = NULL;
+static uint32_t omg_nodes_len = 0, omg_nodes_cap = 0;
+static uint32_t omg_nodes_limit = OMG_NODES_FIRST;
+static uint32_t omg_nodes_most = 1u << 20;  /* search whether there was time or not */
+static int64_t omg_search_ms = 0;           /* when the last search was, */
+static int omg_search_poor = 0;             /* and whether it found little */
+
+OMG_NOINLINE static void omg_nodes_grow(void) {
+    omg_nodes_cap = omg_nodes_cap ? omg_nodes_cap * 2 : 1024;
+    omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
+    if (!omg_nodes) { fprintf(stderr, "out of memory\n"); exit(1); }
+}
+
+/* There are as many nodes as the last search set for the next. When that
+ * one found little, there must also have been time enough: a search takes
+ * 60 to 100 ns for a node, and it waits 1 us for each of them, so that all
+ * the searches in vain cost no more than a tenth of the time. */
+OMG_NOINLINE static void omg_nodes_many(void) {
+    int64_t passed = omg_search_poor ? omg_ticks() - omg_search_ms : 0;
+    if (omg_search_poor && passed >= 0 && passed < omg_nodes_len >> 10 && omg_nodes_len < omg_nodes_most) {
+        omg_nodes_limit += omg_nodes_limit / 4;
+        if (omg_nodes_limit > omg_nodes_most) omg_nodes_limit = omg_nodes_most;
+    } else {
+        omg_cycles_due = 1;
+    }
+}
+
+static inline uint32_t omg_node_add(const void *node, int kind) {
+    if (omg_nodes_len == omg_nodes_cap) omg_nodes_grow();
+    if (omg_nodes_len >= omg_nodes_limit) omg_nodes_many();
+    omg_nodes[omg_nodes_len] = (uintptr_t)node | (uintptr_t)kind;
+    return omg_nodes_len++;
+}
+
 /* Build a closure value. `captured` may be NULL when cap_count == 0
  * (top-level procs that don't capture anything). `name` is the bare
  * source name used by traceback rendering. Refcounted: the caller
@@ -343,6 +412,7 @@ static inline Value omg_unset(void) {
 static inline Value omg_closure(OmgFn fn, const char *name, int nparams, Value *captured, int cap_count) {
     OmgClosure *c = (OmgClosure *)malloc(sizeof(OmgClosure));
     c->rc = 1;
+    c->at = omg_node_add(c, OMG_NODE_CLOSURE);
     c->fn = fn;
     c->name = name;
     c->nparams = nparams;
@@ -398,10 +468,6 @@ static int omg_frame_top = 0;
  * frames are intact once the recursion unwinds. Only tracebacks care,
  * and they print the outermost OMG_MAX_FRAMES frames. */
 static int omg_frame_dropped = 0;
-
-#define OMG_NOINLINE __attribute__((noinline))
-#define OMG_COLD     __attribute__((cold, noinline))
-#define OMG_NORETURN __attribute__((cold, noinline, noreturn))
 
 static inline void omg_frame_push(const char *name, uint32_t fi, uint32_t ln) {
     if (__builtin_expect(omg_frame_top < OMG_MAX_FRAMES, 1)) {
@@ -1815,17 +1881,28 @@ static Value omg_ascii(Value vs) {
 
 typedef struct OmgList {
     int rc;
+    uint32_t at;        /* its place in omg_nodes */
     int len;
     int cap;
     Value *items;
 } OmgList;
 
+static void omg_collect(void);
+#ifdef OMG_SEARCH_EVERY     /* for tests: at every so many chances, due or not */
+static unsigned omg_chances = 0;
+#define OMG_MAY_SEARCH() do { if (++omg_chances % OMG_SEARCH_EVERY == 0) omg_collect(); } while (0)
+#else
+#define OMG_MAY_SEARCH() do { if (omg_cycles_due) omg_collect(); } while (0)
+#endif
+
 static OmgList *omg_list_alloc(int cap) {
     OmgList *l = (OmgList *)malloc(sizeof(OmgList));
     if (!l) { fprintf(stderr, "out of memory\n"); exit(1); }
     l->rc = 1;
+    l->at = omg_node_add(l, OMG_NODE_LIST);
     l->len = 0;
     l->cap = cap < 0 ? 0 : cap;
+    omg_asked((size_t)l->cap * sizeof(Value));
     l->items = l->cap > 0 ? (Value *)malloc(l->cap * sizeof(Value)) : NULL;
     if (l->cap > 0 && !l->items) { fprintf(stderr, "out of memory\n"); exit(1); }
     return l;
@@ -1840,11 +1917,13 @@ static void omg_list_push(OmgList *l, Value v) {
         if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
         l->items = items;
         l->cap = newcap;
+        omg_asked(newcap * sizeof(Value));
     }
     l->items[l->len++] = v;
 }
 
 static Value omg_list_new(void) {
+    OMG_MAY_SEARCH();
     Value v;
     v.tag = OMG_LIST;
     v.v.l = omg_list_alloc(0);
@@ -1854,6 +1933,7 @@ static Value omg_list_new(void) {
 /* Build a list from `n` Values popped off the operand stack. Caller
  * passes them in source order (so items[0] is the first item). */
 static Value omg_list_build(Value *items, int n) {
+    OMG_MAY_SEARCH();
     Value v;
     v.tag = OMG_LIST;
     v.v.l = omg_list_alloc(n);
@@ -1912,6 +1992,7 @@ static Value omg_builtin_append(Value list, Value item) {
  * and `[v]` in the OMG VM / native-js path. omg_cell_new takes
  * ownership of `v` (the cell becomes its sole owner). */
 static Value omg_cell_new(Value v) {
+    OMG_MAY_SEARCH();
     Value cell;
     cell.tag = OMG_LIST;
     cell.v.l = omg_list_alloc(1);
@@ -2052,6 +2133,7 @@ static OmgBytes *omg_bytes_alloc(int cap) {
     b->rc = 1;
     b->len = 0;
     b->cap = cap < 0 ? 0 : cap;
+    omg_asked((size_t)b->cap);
     b->data = b->cap > 0 ? (unsigned char *)malloc((size_t)b->cap) : NULL;
     if (b->cap > 0 && !b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
     return b;
@@ -2090,6 +2172,7 @@ static void omg_bytes_push(OmgBytes *b, unsigned char c) {
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
         b->data = data;
         b->cap = newcap;
+        omg_asked((size_t)newcap);
     }
     b->data[b->len++] = c;
 }
@@ -2220,6 +2303,7 @@ typedef struct {
 
 typedef struct OmgDict {
     int rc;
+    uint32_t at;        /* its place in omg_nodes */
     int len;            /* keys in the dict */
     int used;           /* entries in use, holes included */
     int cap;
@@ -2250,6 +2334,7 @@ static OmgDict *omg_dict_alloc(void) {
     OmgDict *d = (OmgDict *)malloc(sizeof(OmgDict));
     if (!d) { fprintf(stderr, "out of memory\n"); exit(1); }
     d->rc = 1;
+    d->at = omg_node_add(d, OMG_NODE_DICT);
     d->len = 0;
     d->used = 0;
     d->cap = 0;
@@ -2259,6 +2344,12 @@ static OmgDict *omg_dict_alloc(void) {
     d->frozen = 0;
     d->has_class = 0;
     return d;
+}
+
+/* For generated code, which is a place to look for cycles. */
+static OmgDict *omg_dict_make(void) {
+    OMG_MAY_SEARCH();
+    return omg_dict_alloc();
 }
 
 static int omg_dict_len(OmgDict *d) { return d ? d->len : 0; }
@@ -2285,6 +2376,14 @@ static void omg_free_later(Value v) {
     omg_dying[omg_dying_len++] = v;
 }
 
+/* Take a node out of omg_nodes. */
+static inline void omg_node_gone(uint32_t at) {
+    uintptr_t last = omg_nodes[--omg_nodes_len];
+    if (at == omg_nodes_len) return;
+    omg_nodes[at] = last;
+    OMG_AT(last) = at;
+}
+
 /* Free an object without references, and drop what it holds. */
 OMG_NOINLINE static void omg_free_object(Value v) {
     if (v.tag == OMG_STR) {
@@ -2306,6 +2405,7 @@ OMG_NOINLINE static void omg_free_object(Value v) {
         OmgList *l = v.v.l;
         for (int i = 0; i < l->len; i++) omg_dec(l->items[i]);
         free(l->items);
+        omg_node_gone(l->at);
         free(l);
     } else if (v.tag == OMG_DICT) {
         OmgDict *d = v.v.d;
@@ -2316,17 +2416,179 @@ OMG_NOINLINE static void omg_free_object(Value v) {
         }
         free(d->entries);
         free(d->index);
+        omg_node_gone(d->at);
         free(d);
     } else {
         OmgClosure *c = v.v.c;
         for (int i = 0; i < c->cap_count; i++) omg_dec(c->captured[i]);
         free(c->captured);
+        omg_node_gone(c->at);
         free(c);
     }
     /* The outermost call takes the ones that wait, still counting as
      * one level, so that what they free does not come here too. */
     while (omg_free_depth == 1 && omg_dying_len > 0) omg_free_object(omg_dying[--omg_dying_len]);
     omg_free_depth--;
+}
+
+/* === Values that hold each other ==========================================
+ * Two objects that hold each other keep a count of 1 each when nobody else
+ * holds them any more. omg_collect finds them, as rt_collect does in
+ * x64/core.omg, where it is explained:
+ *
+ *   1. From the count of each node it takes away what other nodes hold.
+ *      What is left is held from outside. A node that holds no other is
+ *      marked as a leaf: there is nothing to follow.
+ *   2. From each node with something left it follows what that holds, marks
+ *      all it comes to, and gives back the counts on the way.
+ *   3. What has no mark is freed.
+ *
+ * It runs only where generated code is about to make a list, a dict or a
+ * cell, when omg_cycles_due says so: there no function of the runtime is in
+ * the middle of changing one. */
+#define OMG_MARKED (1 << 30)
+#define OMG_LEAF   (1u << 31)       /* in a node's `at`, which follows its count */
+
+/* The values that a node holds: a row of them, `step` bytes apart. */
+static Value *omg_node_holds(uintptr_t node, int *n, size_t *step) {
+    void *p = (void *)(node & ~(uintptr_t)OMG_NODE_BITS);
+    *step = sizeof(Value);
+    switch (node & OMG_NODE_BITS) {
+        case OMG_NODE_LIST:
+            *n = ((OmgList *)p)->len;
+            return ((OmgList *)p)->items;
+        case OMG_NODE_DICT:
+            *n = ((OmgDict *)p)->used;
+            *step = sizeof(OmgDictEntry);
+            return *n ? &((OmgDict *)p)->entries[0].val : NULL;
+        default:
+            *n = ((OmgClosure *)p)->cap_count;
+            return ((OmgClosure *)p)->captured;
+    }
+}
+
+static inline int omg_is_node(Value v) {
+    return v.tag == OMG_LIST || v.tag == OMG_DICT || v.tag == OMG_CLOSURE;
+}
+
+#define OMG_EACH_HELD(node, held) \
+    int n_; size_t step_; \
+    Value *held = omg_node_holds(node, &n_, &step_); \
+    for (; n_ > 0; n_--, held = (Value *)((char *)held + step_))
+
+/* Nearly all the time of a search is spent waiting for memory, so ask for
+ * it some nodes ahead: first for a node, then for what it holds. */
+static inline void omg_node_soon(uint32_t i) {
+    if (i + 16 >= omg_nodes_len) return;
+    __builtin_prefetch((void *)omg_nodes[i + 16]);
+    uintptr_t node = omg_nodes[i + 8];
+    int n; size_t step;
+    __builtin_prefetch(omg_node_holds(node, &n, &step));
+}
+
+/* Add `by` for everything that nodes hold, and say which are leaves.
+ * Returns whether each count was large enough. */
+static int omg_recount_all(int by) {
+    int right = 1;
+    for (uint32_t i = 0; i < omg_nodes_len; i++) {
+        uint32_t leaf = OMG_LEAF;
+        omg_node_soon(i);
+        OMG_EACH_HELD(omg_nodes[i], held) {
+            if (!omg_is_node(*held)) continue;
+            leaf = 0;
+            if ((*held->v.rc += by) < 0) right = 0;
+        }
+        OMG_AT(omg_nodes[i]) = i | leaf;
+    }
+    return right;
+}
+
+OMG_NOINLINE static void omg_collect(void) {
+    omg_cycles_due = 0;
+    omg_big_asked = 0;
+    if (!omg_recount_all(-1)) {
+        /* Something holds a node and has no count for it. Then nothing can
+         * be told from the counts: put them back, and never look again. */
+#ifdef OMG_SEARCH_EVERY
+        fprintf(stderr, "a count is too small\n");
+        abort();
+#endif
+        omg_recount_all(1);
+        for (uint32_t i = 0; i < omg_nodes_len; i++) OMG_AT(omg_nodes[i]) = i;
+        omg_nodes_limit = UINT32_MAX;
+        omg_big_limit = SIZE_MAX;
+        return;
+    }
+    uint32_t n = omg_nodes_len;
+    uintptr_t *wait = (uintptr_t *)malloc((size_t)n * sizeof(uintptr_t) + 1);
+    if (!wait) { fprintf(stderr, "out of memory\n"); exit(1); }
+    for (uint32_t i = 0; i < n; i++) {
+        /* The count comes first in every node. */
+        int *rc = (int *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
+        if (*rc == 0 || *rc >= OMG_MARKED) continue;
+        *rc += OMG_MARKED;
+        if (OMG_AT(omg_nodes[i]) & OMG_LEAF) continue;
+        uint32_t top = 0;
+        wait[top++] = omg_nodes[i];
+        while (top > 0) {
+            uintptr_t node = wait[--top];
+            OMG_EACH_HELD(node, held) {
+                if (!omg_is_node(*held)) continue;
+                if (++*held->v.rc >= OMG_MARKED) continue;
+                *held->v.rc += OMG_MARKED;
+                if (OMG_AT((uintptr_t)held->v.rc) & OMG_LEAF) continue;
+                wait[top++] = (uintptr_t)held->v.rc |
+                    (held->tag == OMG_LIST ? OMG_NODE_LIST : held->tag == OMG_DICT ? OMG_NODE_DICT : OMG_NODE_CLOSURE);
+            }
+        }
+    }
+    /* What to free goes to `wait`, and the others move together. */
+    uint32_t kept = 0, gone = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        void *p = (void *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
+        if (*(int *)p < OMG_MARKED) { wait[gone++] = omg_nodes[i]; continue; }
+        *(int *)p -= OMG_MARKED;
+        OMG_AT(omg_nodes[i]) = kept;
+        omg_nodes[kept++] = omg_nodes[i];
+    }
+    omg_nodes_len = kept;
+    for (uint32_t i = 0; i < gone; i++) {
+        void *p = (void *)(wait[i] & ~(uintptr_t)OMG_NODE_BITS);
+        {
+            /* What is no node goes; the nodes are all in `wait` too, or stay. */
+            OMG_EACH_HELD(wait[i], held) {
+                if (held->tag == OMG_STR || held->tag == OMG_BYTES) omg_dec(*held);
+            }
+        }
+        switch (wait[i] & OMG_NODE_BITS) {
+            case OMG_NODE_LIST:
+                free(((OmgList *)p)->items);
+                break;
+            case OMG_NODE_DICT: {
+                OmgDict *d = (OmgDict *)p;
+                for (int k = 0; k < d->used; k++) free(d->entries[k].key);
+                free(d->entries);
+                free(d->index);
+                break;
+            }
+            default:
+                free(((OmgClosure *)p)->captured);
+                break;
+        }
+        free(p);
+    }
+    free(wait);
+    /* The next search comes when there are twice as many nodes as now (see
+     * omg_nodes_many), and at most 8 times, or 8 million more. */
+    omg_search_poor = gone <= kept / 8;
+    if (omg_search_poor) omg_search_ms = omg_ticks();
+    uint64_t limit = kept < OMG_NODES_FIRST ? OMG_NODES_FIRST + (uint64_t)kept : (uint64_t)kept * 2;
+    uint64_t most = kept < (8u << 20) / 7 ? (uint64_t)kept * 8 : (uint64_t)kept + (8u << 20);
+    if (most < limit) most = limit;
+    if (most < 1u << 20) most = 1u << 20;
+    omg_nodes_limit = limit > UINT32_MAX ? UINT32_MAX : (uint32_t)limit;
+    omg_nodes_most = most > UINT32_MAX ? UINT32_MAX : (uint32_t)most;
+    omg_big_limit = ((size_t)256 << 20) * (omg_search_poor ? 8 : 1);
 }
 
 static inline int omg_dict_entry_is(const OmgDictEntry *e, const char *key, size_t klen, uint32_t h) {
@@ -2377,6 +2639,7 @@ static void omg_dict_refit(OmgDict *d) {
     if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
     d->entries = entries;
     d->cap = cap;
+    omg_asked((size_t)cap * sizeof(OmgDictEntry));
     free(d->index);
     d->index = NULL;
     if (cap <= OMG_DICT_SCAN_MAX) return;
@@ -2437,6 +2700,7 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
 /* A dict from n keys and values that follow each other. It takes the
  * values over and lets go of the keys. */
 OMG_NOINLINE static Value omg_dict_build(Value *kv, int n) {
+    OMG_MAY_SEARCH();
     Value d;
     d.tag = OMG_DICT;
     d.v.d = omg_dict_alloc();
@@ -6402,17 +6666,6 @@ static Value omg_builtin_tcp_pair(void) {
         omg_list_push(out.v.l, omg_int((int64_t)omg_tcp_alloc(both[i], OMG_H_CONN)));
     }
     return out;
-#endif
-}
-
-/* Milliseconds on a clock that nobody sets. */
-static int64_t omg_ticks(void) {
-#ifdef _WIN32
-    return (int64_t)GetTickCount64();
-#else
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 #endif
 }
 

@@ -343,7 +343,9 @@ One self-contained module. Entry point
 - Managed values are two words (tag, payload). Tags:
   `T_INT 0, T_FLOAT 1, T_BOOL 2, T_NONE 3, T_UNSET 4`, heap tags from 8:
   `T_STR 8, T_LIST 9, T_DICT 10, T_CLOSURE 11, T_CELL 12, T_BYTES 13`.
-  Heap objects are reference counted.
+  Heap objects are reference counted. Lists, dicts, closures and cells
+  are "nodes" with pages of their own, so that `rt_collect` can find the
+  ones that only hold each other.
 - A virtual operand stack keeps most values out of memory; Int
   arithmetic and comparisons are in line with a deferred call to the
   runtime as fallback; `return f(...)` replaces the frame.
@@ -468,7 +470,8 @@ end:
   `-ldl` passed by `run_c_compiler` in `src/omg.omg` on POSIX) match the
   other back ends (`tests/ffi.sh` tests C FFI and `std/ffi` across VM,
   x86-64, `--target c`, and JS). Every heap object, strings included,
-  starts with its reference count; `omg_dec` is what frees one, stores go
+  starts with its reference count; `omg_dec` is what frees one (and
+  `omg_collect` those that only hold each other), stores go
   through `omg_assign`, and string literals are static and not counted.
   Builtins borrow their arguments and the generated code drops them. Needs a GNU-compatible C compiler. It is the route for
   macOS and other systems, and the bootstrap for them.
