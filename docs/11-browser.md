@@ -204,7 +204,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 3,850 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
+| `browser.omg` | 3,960 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
 | `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
@@ -226,9 +226,12 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `html.omg`, `entities.omg` | 1,460 | From the bytes of a page to a tree of elements. |
 | `css.omg` | 5,840 | Style sheets: parsing, matching, the cascade, computing values. |
 | `sums.omg` | 610 | `calc()` and the other functions that count, and the units. |
-| `computed.omg` | 360 | What scripts are told about the style of an element. |
+| `computed.omg` | 460 | What scripts are told about the style of an element. |
 | `moves.omg` | 290 | What `transform` and its relatives do to a box. |
-| `layout.omg` | 4,290 | Where everything goes: blocks, lines, floats, tables, flexbox, grid. |
+| `layout.omg` | 3,770 | Where everything goes: blocks, lines, floats, what is placed by position. |
+| `flex.omg`, `grid.omg`, `tables.omg` | 3,190 | Flex boxes, grids and tables. |
+| `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
+| `controls.omg` | 320 | How buttons, fields, menus, sliders and bars look, and how large they are. |
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
 | `../draw/image.omg`, `jpeg.omg`, `webp.omg` | 4,270 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 3,430 | From boxes to a list of things to draw, and drawing them. |
@@ -507,7 +510,7 @@ script say what this browser knows.
 (with `layer()` and `supports()`), `@layer`, and `@property`, whose
 `syntax` is not checked.
 
-**Values**: `px`, `em`, `rem`, `%`, `vw`, `vh`, `pt` and the other
+**Values**: `px`, `em`, `rem`, `ch`, `ex`, `%`, `vw`, `vh`, `pt` and the other
 absolute units, `calc()` with `min()`, `max()`, `clamp()`, `round()`,
 `sin()`, `sqrt()` and the others that count, for lengths and for plain
 numbers and angles, `var()` with custom properties, `inherit`, `initial`,
@@ -528,7 +531,7 @@ comes out a little different from other browsers.
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
 | Lists and tables | `list-style`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
 | Flexbox | `flex` and its parts, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `align-content`, `order`, `gap` |
-| Grid | `grid-template-columns` (with `repeat()`, `fr`, `minmax()`), `grid-column`, `gap` |
+| Grid | `grid` and `grid-template` with all their parts (`repeat()`, `fr`, `minmax()`, `fit-content()`, names of lines, areas), `grid-auto-columns`, `-rows` and `-flow`, `grid-column`, `grid-row`, `grid-area`, `gap`, the alignments of flex boxes and `justify-items`, `justify-self`, `place-items` and the like |
 
 A declaration that is not understood is dropped, as the standard says,
 so an earlier one that is understood stays in force.
@@ -550,16 +553,46 @@ element looks only at the rules filed under its own.
   line, and `vertical-align`.
 - **Floats** go left and right and lines shorten to pass them; `clear`
   moves below them.
-- **Tables** give columns widths from what the cells hold, in the
-  automatic way and the fixed way, with `colspan` and `rowspan`,
-  captions, and collapsed or separate borders.
-- **Flexbox** in rows and columns, growing, shrinking, wrapping and
-  aligning.
-- **Grid** with columns from a template, items placed in order or on
-  the columns they ask for. Rows are as tall as their content.
+- **Tables** (`tables.omg`) give columns widths from what the cells
+  hold, in the automatic way and the fixed way, with `colspan`,
+  `rowspan`, `<col>`, captions, and collapsed or separate borders. The
+  standard leaves much of this open; where it does, tables come out as
+  in Chromium.
+- **Flex boxes** (`flex.omg`) in rows and columns, forwards and
+  backwards, growing, shrinking, wrapping, and aligned in every way,
+  by their first or last lines of text too.
+- **Grids** (`grid.omg`, `tracks.omg`) with columns and rows from a
+  template, `repeat(auto-fill, ...)`, lines with names, named areas,
+  items on the lines they ask for or in the first free place (`dense`
+  too), items over several columns and rows, and rows and columns that
+  are added when the template has too few.
+- **Boxes of a fixed shape** (`aspect-ratio`, and pictures, which have
+  one of their own), with limits of width and height that keep it.
 - **Positioned boxes**: relative, absolute against the nearest
   positioned box, fixed against the window. A sticky box stays where
   the flow puts it.
+- **Buttons, fields, menus, boxes to tick, sliders and bars**
+  (`controls.omg`) have the sizes and looks they have in Chromium until
+  the page says something else about them.
+
+What a box is asked for most is its width when nobody says one: how
+wide it is with every line as long as it can be, and with as many
+breaks as possible. `intrinsic()` answers both and keeps the answers
+in the box, because flex boxes, grids and tables inside of each other
+ask again and again.
+
+The places were compared with Chromium's on pages of two to six boxes
+made up at random, some thousands of them, and what differed was cut
+down until the reason could be seen. Of a hundred such pages, about 96
+come out with every box in the same place to a fifth of a pixel. What
+is known to differ:
+
+- a percentage of a height that itself depends on what is inside of it,
+  in some flex boxes and grids of a fixed shape;
+- `repeat(auto-fill)` with percentages, in a grid as wide as its content;
+- letters are whole pixels wide here, so a line of text is up to a few
+  pixels longer or shorter;
+- `subgrid` and `justify-items: baseline` are not understood.
 
 Boxes point at their children and never back at their parent. OMG
 frees a value when the last reference to it goes, and two values that
@@ -1009,10 +1042,9 @@ suite is under [What has been run](#what-has-been-run).
   used never match; no `@container` and `@scope`; no animations or
   transitions; no perspective; what is scaled up is enlarged as a
   picture, letters too; no `@font-face` (letters come from the system's fonts);
-  no `border-image`; a background with `fixed` moves with its box;
-  grid has columns but
-  not named areas or row templates; a box with `overflow: scroll`
-  grows to hold its content.
+  no `border-image`; a background with `fixed` moves with its box; no
+  `subgrid`, no text in columns (`column-count`), no vertical writing; a box with `overflow: scroll` or
+  `auto` grows to hold its content instead of being moved inside.
 - **In HTML**: misnested tags are closed simply, not by the standard's
   full algorithm; no frames or iframes.
 - **In the window**: no tabs, no menu for the right button, no selecting
