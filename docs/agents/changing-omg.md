@@ -153,6 +153,7 @@ processor themselves, `bench` measures, and `rebuild` replaces
 | `apps` | OMG-DOOM, OMG-Craft, OMG-GPT and Pulse: each one's own `_test.omg`, built |
 | `process` | `process_start` and its options, `std/process`, sockets that are a file, `tcp_poll` with pipes and files |
 | `raw` | raw mode: programs with no runtime, privileged instruction bytes, interrupt stubs |
+| `draw` | the drawing library: kerning against HarfBuzz, letters against FreeType, one picture on every back end |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side |
 | `docs` | links, headings and template tags in the Markdown pages |

@@ -22,6 +22,7 @@ Where the expected answers come from:
 | `pages/dom.html`, `want/dom.txt` | awkward HTML and the tree it should become | by hand, the tree read through once |
 | `pages/boxes.html`, `want/boxes.txt` | boxes without text, and where each must be | by hand: every line of `boxes.txt` was worked out from the CSS rules before it was kept |
 | `pages/paint.html` | borders, a gradient, round corners, a see-through disc, pictures | its checksum is the same from the Linux and the Windows build |
+| `pages/text.html` | text in the browser's twelve usual faces, drawn with `OMG_FONTS=tools/draw/fonts` | its checksum is the one that the browser gave before its fonts moved to `tools/draw/`, on a Linux with the same Liberation fonts |
 | `urls.txt`, `want/urls.txt` | addresses to take apart and links to resolve | by hand |
 | `js/*.js`, `js/want/*.txt` | scripts for the JavaScript engine alone (`tools/browser/js/run.omg`), each printing lines | `TZ=UTC node script.js` with Node 22: the engine must print the same, byte for byte |
 | `js/char-zero.js` | strings with the character of code 0 in them | Node, as the others. Not run where `omg --build` goes through C (macOS): a string of the C runtime ends at its first NUL, see `docs/06-runtime.md` |

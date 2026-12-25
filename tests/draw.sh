@@ -1,0 +1,50 @@
+#!/bin/bash
+# The drawing library in tools/draw: fonts, shapes, pictures.
+#
+# tests/draw/draw_test.omg does the testing. It compares kerning and
+# letters with what HarfBuzz and FreeType make of the same fonts
+# (tests/draw/README.md), and draws one picture whose pixels must be the
+# same on every system and every back end.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+DR_W="$TMPDIR_TEST/draw"
+mkdir -p "$DR_W"
+
+section "Drawing library (tools/draw)"
+
+# Only the fonts that come with OMG, whatever this machine has.
+dr() { OMG_FONTS=tools/draw/fonts "$@" 2>&1 | tr -d '\r'; }
+
+# The picture on the VM takes some seconds: beside the build.
+dr "$OMG_NATIVE" tests/draw/draw_test.omg "$DR_W" --picture > "$DR_W/vm.txt" &
+dr_vm=$!
+"$OMG_NATIVE" --build tests/draw/draw_test.omg "$DR_W/draw_test" >/dev/null 2>&1
+if is_executable "$DR_W/draw_test"; then
+    pass "the tests build"
+else
+    fail "the tests build"
+fi
+
+DR_PICTURE="picture 24495e38"
+dr_out=$(dr "$DR_W/draw_test" "$DR_W")
+dr_summary=$(printf '%s\n' "$dr_out" | sed -n 's/^PASS \[draw\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
+if [ -n "$dr_summary" ]; then
+    pass "fonts, shapes, symbols and pictures: $dr_summary checks"
+else
+    fail "fonts, shapes, symbols and pictures" "$(printf '%s\n' "$dr_out" | tail -n 11)"
+fi
+assert_eq "a picture has the same pixels everywhere" "$DR_PICTURE" "$(printf '%s\n' "$dr_out" | head -n 1)"
+wait $dr_vm
+assert_eq "... and on the VM" "$DR_PICTURE" "$(cat "$DR_W/vm.txt")"
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js tests/draw/draw_test.omg "$DR_W/draw_test.js" >/dev/null 2>&1
+    assert_eq "... and as JavaScript" "$DR_PICTURE" "$(dr node "$DR_W/draw_test.js" "$DR_W" --picture)"
+fi
+# The same without being told where the fonts are.
+assert_eq "a program started in the repository finds the fonts" "$DR_PICTURE" \
+    "$(env -u OMG_FONTS "$DR_W/draw_test" "$DR_W" --picture 2>&1 | tr -d '\r')"

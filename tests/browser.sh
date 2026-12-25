@@ -191,7 +191,7 @@ fi
 
 # The pages used here hold no text, so that nothing depends on which
 # fonts a machine has. Still the layout asks for a font to know how
-# tall a line is: with no font at all there is nothing to test.
+# tall a line is; the ones in tools/draw/fonts will do.
 if [ "$(br fonts)" = "found" ]; then
     # collapsing margins, floats and clear, absolute positions, auto
     # margins, flex rows and columns, a grid with fr tracks and a
@@ -205,6 +205,12 @@ if [ "$(br fonts)" = "found" ]; then
         --screenshot "$BR_W/paint.png" >/dev/null 2>&1
     assert_eq "a page is painted to the same pixels everywhere" \
         "b85dbcc9f1f5c18db816c69f16b63a36bd5e4ddf2f3350f72f114469dda66b43" "$(br sum "$BR_W/paint.png")"
+
+    # The page with text: with the fonts that come with OMG and no others.
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
+        --screenshot "$BR_W/text.png" >/dev/null 2>&1
+    assert_eq "... and so is one with text, in our own fonts" \
+        "91c32c7c68b9226ff628ffa2326242c842679bb2268f8ea0d0911ad00a8cabf4" "$(br sum "$BR_W/text.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \

@@ -1,0 +1,16 @@
+# Fixtures of the drawing library's tests
+
+`tests/draw.sh` builds and runs `draw_test.omg`, which tests
+[`tools/draw/`](../../tools/draw/README.md).
+
+Where the expected answers come from:
+
+| File | What it is | Made with |
+|------|------------|-----------|
+| `kerning.txt` | pairs of letters and how much closer they stand: font, two Unicode numbers, font units | [HarfBuzz](https://harfbuzz.github.io/) (Python's `uharfbuzz`), shaping each pair with every feature but `kern` turned off and again without `kern`. Letters picked at random from Latin, Greek and Cyrillic, a sixth of them pairs that do not move |
+| `letters.txt` | letters as pictures: font, size, Unicode number, width, height, left, top, then the cover of every pixel, 0 to 255 | [FreeType](https://freetype.org/) without hinting at sixteen times the size, every 16 x 16 pixels averaged to one. Some of the letters have curves that lie over one another |
+| the checksum in `draw.sh` | the CRC-32 of a picture with a bit of everything | the library itself, after the picture was looked at. It is the same as machine code, through C, on the VM and as JavaScript. To look at it: `draw_test FOLDER --picture` writes `FOLDER/picture.png` |
+
+A change that is meant to change how letters look has to change that
+checksum, and the one of `text.html` in `tests/browser.sh` too if it
+reaches the fonts of the browser.
