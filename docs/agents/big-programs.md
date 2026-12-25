@@ -427,7 +427,8 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `handlers.omg`, `locks.omg`, `jobs.omg`, `pipe.omg`, `fifo.omg`, `notify.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `procfd.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
 `rights.omg`, `local_msg.omg`, `syscall.omg`, `epoll.omg`, `syssock.omg`, `sockmsg.omg`,
-`sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`, `shares.omg`,
+`sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`,
+`copying.omg`, `segments.omg`, `privileges.omg`, `pidfd.omg`, `sigio.omg`, `shares.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 3 partition with a few files on it, packs the same kernel

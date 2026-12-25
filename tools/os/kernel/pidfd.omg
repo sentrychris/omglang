@@ -1,0 +1,151 @@
+# tools/os/kernel/pidfd.omg
+#
+# A descriptor that stands for a program (raw-mode x86-64): pidfd_open, clone with
+# CLONE_PIDFD, pidfd_send_signal and waitid with P_PIDFD.
+#
+# The number of a program is given to another one some time after it has ended. Whoever
+# has only the number can then hit the wrong one. A descriptor means the same program
+# for ever, and poll says when that has ended. Python, Go and systemd use it.
+
+alloc FD_PROGRAM       := 26              # FD_FILE: one of these
+
+alloc PidFile := __layout({
+    next: "PidFile",
+    pid: 8,
+    over: 8                                 # 1: it has ended, and somebody has asked how
+})
+
+alloc pid_files        := 0               # all of them. Interrupts are off for this list
+alloc CLONE_PIDFD      := 0x1000
+alloc PIDFD_KNOWN      := 0x80800         # O_NONBLOCK, and O_CLOEXEC, which it always has
+
+proc pidfd_new(p, pid, how) {
+    alloc f := PidFile(kcalloc(__sizeof(PidFile)))
+    if f == 0 {
+        return 0 - ENOMEM
+    }
+    f.pid := pid
+    alloc flags := hal_irq_save()
+    if proc_find(pid) == 0 { f.over := 1 }
+    f.next := pid_files
+    pid_files := f
+    hal_irq_restore(flags)
+    alloc fd := fd_open(p, FD_PROGRAM, O_RDWR | O_CLOEXEC | (how & O_NONBLOCK), f)
+    if fd < 0 { pidfd_close(f) }
+    return fd
+}
+
+proc pidfd_close(f) {
+    alloc flags := hal_irq_save()
+    if pid_files == f {
+        pid_files := PidFile(f).next
+    } else {
+        alloc at := PidFile(pid_files)
+        loop at.next != f { at := PidFile(at.next) }
+        at.next := PidFile(f).next
+    }
+    hal_irq_restore(flags)
+    return kfree(f)
+}
+
+# Program `pid` has ended, or with `over` its number is free again. Interrupts are off.
+proc pidfd_ended(pid, over) {
+    alloc f := PidFile(pid_files)
+    loop f != 0 {
+        if f.pid == pid and f.over == 0 {
+            f.over := over
+            poll_wake_at(f)
+        }
+        f := PidFile(f.next)
+    }
+    return 0
+}
+
+proc pidfd_ready(f) {
+    alloc flags := hal_irq_save()
+    alloc r := POLL_IN
+    if PidFile(f).over == 0 {
+        if __peek64(proc_find(PidFile(f).pid) + P_STATE) != P_ENDED { r := 0 }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# The number of the program behind a descriptor, 0 if it is over, or an error.
+proc pidfd_pid(p, fd) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_PROGRAM {
+        return 0 - EBADF
+    }
+    alloc f := PidFile(__peek64(d + FD_FILE))
+    return f.over != 0 ? 0 : f.pid
+}
+
+proc sys_pidfd_open(p, pid, how) {
+    pid := to_int(pid)
+    if (how & 0xFFFFFFFF & (-1 ^ O_NONBLOCK)) != 0 or pid <= 0 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc there := proc_find(pid) != 0
+    alloc thread := thread_find(pid) != 0
+    hal_irq_restore(flags)
+    if there == 0 {
+        return thread != 0 ? 0 - EINVAL : 0 - ESRCH     # one that is not the first of its program
+    }
+    return pidfd_new(p, pid, how)
+}
+
+proc sys_pidfd_signal(p, fd, sig, uinfo, how) {
+    if (how & 0xFFFFFFFF) != 0 {
+        return 0 - EINVAL
+    }
+    alloc pid := pidfd_pid(p, fd)
+    if pid < 0 {
+        return pid
+    }
+    sig := to_int(sig)
+    if uinfo != 0 {
+        alloc buf := __peek64(p + P_BUF)
+        if copy_from_user(__peek64(p + P_AS), buf, uinfo, 4) == 0 { return 0 - EFAULT }
+        if __peek32(buf) != sig { return 0 - EINVAL }
+        if pid != 0 { return sys_sigqueue(p, pid, 0, sig, uinfo) }
+    }
+    if sig < 0 or sig > 64 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()               # until then the number is nobody else's
+    pid := pidfd_pid(p, fd)
+    alloc r := 0 - ESRCH
+    if pid > 0 { r := sys_kill(p, pid, sig) }
+    hal_irq_restore(flags)
+    return r
+}
+
+# fork with a descriptor for the child, whose number goes to `uat`. The descriptor is made
+# afterwards, so that the child does not have it. That there is room for one is
+# known before.
+proc fork_with_pidfd(p, frame, uchild, borrow, uat) {
+    alloc fd := pidfd_new(p, prog_pid(p), 0)
+    if fd < 0 {
+        return fd
+    }
+    fd_drop(p, fd)
+    alloc pid := proc_fork_with(p, frame, uchild, borrow)
+    if pid <= 0 {
+        return pid
+    }
+    fd := pidfd_new(p, pid, 0)
+    alloc buf := __peek64(p + P_BUF)
+    __poke32(buf, fd)
+    if fd < 0 or copy_to_user(__peek64(p + P_AS), uat, buf, 4) == 0 {
+        # Another thread has taken the last one, or there is nothing at `uat`.
+        if fd >= 0 { fd_drop(p, fd) }
+        sys_kill(p, pid, SIGKILL)
+        return fd < 0 ? fd : 0 - EFAULT
+    }
+    return pid
+}

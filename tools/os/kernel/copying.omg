@@ -1,0 +1,154 @@
+# tools/os/kernel/copying.omg
+#
+# Copying from one open file to another in one call: sendfile and copy_file_range
+# (raw-mode x86-64).
+#
+# A piece of the file is put into the program's memory for a moment, as mmap does, to be
+# read only, and written from there with what writes to that kind of descriptor. So the
+# contents are copied once, as with write, and everything that write can write to works:
+# files, pipes, sockets, terminals. Other threads can see that memory while the call
+# lasts, but it has nothing that they could not read from the file.
+
+alloc COPY_PIECE       := 0x100000        # how much is shown at a time
+alloc COPY_MOST        := 0x7FFFF000      # and copied in one call, as on Linux
+
+# Copy at most `n` bytes from `at` of the file on the disk behind `fdin` to `fdout`: to
+# the place `to`, or where it stands if that is -1. Returns how many went, or an error if
+# there were none.
+proc copy_from_file(p, fdin, at, fdout, to, n) {
+    alloc done := 0
+    alloc r := 0
+    loop done < n {
+        alloc d := fd_ptr(p, fdin)
+        if d == 0 or __peek64(d + FD_KIND) != FD_DISK {
+            return done > 0 ? done : 0 - EBADF          # another thread has closed it
+        }
+        alloc len := __peek64(__peek64(d + FD_FILE) + OF_LEN)
+        alloc from := at + done
+        alloc start := from & (-4096)
+        alloc want := min2(n - done, COPY_PIECE - (from - start))
+        want := min2(want, len - from)
+        if want <= 0 { return done }
+        alloc shown := sys_mmap(p, 0, from - start + want, PROT_READ, MAP_PRIVATE, fdin, start)
+        if shown < 0 { return done > 0 ? done : shown }
+        alloc where := shown + (from - start)
+        if to < 0 { r := sys_write(p, fdout, where, want) } else { r := sys_move_at(p, fdout, where, want, to + done, OF_WRITE) }
+        sys_munmap(p, shown, from - start + want)
+        # Another program has made the file shorter: this is its end now.
+        if r == 0 - EFAULT { r := 0 }
+        if r <= 0 { return done > 0 ? done : r }
+        done += r
+        if r < want or called_away(p) != 0 { return done }
+    }
+    return done
+}
+
+# Where a call for `n` bytes shall begin: what is at `uat`, or where the descriptor stands.
+proc copy_place(p, d, uat, n) {
+    if uat == 0 {
+        return __peek64(d + FD_POS)
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uat, 8) == 0 {
+        return 0 - EFAULT
+    }
+    alloc at := __peek64(buf)
+    if __ult(at + n, at) {
+        return 0 - EOVERFLOW
+    }
+    return at < 0 ? 0 - EINVAL : at
+}
+
+# Say where it ended, in the same way.
+proc copy_goes_on(p, fd, uat, at) {
+    alloc d := fd_ptr(p, fd)
+    if uat != 0 {
+        alloc buf := __peek64(p + P_BUF)
+        __poke64(buf, at)
+        copy_to_user(__peek64(p + P_AS), uat, buf, 8)
+    } elif d != 0 {
+        __poke64(d + FD_POS, at)
+    }
+    return 0
+}
+
+# Tell those who watch the file that it was read. The writing side has said so itself.
+proc copy_was_read(p, fd) {
+    fs_enter()
+    alloc d := fd_ptr(p, fd)
+    if d != 0 { notify_open(d, NEWS_ACCESS) }
+    return fs_leave()
+}
+
+proc sys_sendfile(p, fdout, fdin, uat, n) {
+    alloc from := fd_ptr(p, fdin)
+    alloc to := fd_ptr(p, fdout)
+    if from == 0 or to == 0 {
+        return 0 - EBADF
+    }
+    if (__peek64(from + FD_FLAGS) & O_ACCMODE) == O_WRONLY {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(to + FD_KIND)
+    if kind != FD_SOCKET and kind != FD_LOCAL and (__peek64(to + FD_FLAGS) & O_ACCMODE) == O_RDONLY {
+        return 0 - EBADF
+    }
+    if uat != 0 and fd_has_place(__peek64(from + FD_KIND)) == 0 {
+        return 0 - ESPIPE
+    }
+    if n < 0 or __peek64(from + FD_KIND) != FD_DISK or (__peek64(to + FD_FLAGS) & O_APPEND) != 0 {
+        return 0 - EINVAL                       # programs copy by themselves then
+    }
+    alloc at := copy_place(p, from, uat, 0)
+    if at < 0 {
+        return at
+    }
+    alloc r := copy_from_file(p, fdin, at, fdout, -1, min2(n, COPY_MOST))
+    if r > 0 {
+        copy_goes_on(p, fdin, uat, at + r)
+        copy_was_read(p, fdin)
+    }
+    return r
+}
+
+proc sys_copy_file_range(p, fdin, uin, fdout, uout, n, flags) {
+    alloc from := fd_ptr(p, fdin)
+    alloc to := fd_ptr(p, fdout)
+    if from == 0 or to == 0 {
+        return 0 - EBADF
+    }
+    alloc a := __peek64(from + FD_KIND)
+    alloc b := __peek64(to + FD_KIND)
+    if a == FD_DIR or b == FD_DIR or a == FD_LIST or b == FD_LIST {
+        return 0 - EISDIR
+    }
+    if (flags & 0xFFFFFFFF) != 0 or a != FD_DISK or b != FD_DISK {
+        return 0 - EINVAL
+    }
+    alloc at := copy_place(p, from, uin, n)
+    alloc into := copy_place(p, to, uout, n)
+    if at < 0 or into < 0 {
+        return at < 0 ? at : into
+    }
+    if (__peek64(from + FD_FLAGS) & O_ACCMODE) == O_WRONLY or (__peek64(to + FD_FLAGS) & O_ACCMODE) == O_RDONLY {
+        return 0 - EBADF
+    }
+    if (__peek64(to + FD_FLAGS) & O_APPEND) != 0 {
+        return 0 - EBADF
+    }
+    if __ult(at + n, at) or __ult(into + n, into) {
+        return 0 - EOVERFLOW
+    }
+    alloc left := max2(__peek64(__peek64(from + FD_FILE) + OF_LEN) - at, 0)
+    if __ult(left, n) { n := left }
+    if __peek64(from + FD_FILE) == __peek64(to + FD_FILE) and at < into + n and into < at + n {
+        return 0 - EINVAL                       # it would write over what it has yet to read
+    }
+    alloc r := copy_from_file(p, fdin, at, fdout, into, min2(n, COPY_MOST))
+    if r > 0 {
+        copy_goes_on(p, fdin, uin, at + r)
+        copy_goes_on(p, fdout, uout, into + r)
+        copy_was_read(p, fdin)
+    }
+    return r
+}

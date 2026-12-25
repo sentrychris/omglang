@@ -1,0 +1,328 @@
+# tools/os/kernel/sigio.omg
+#
+# A signal when a file has something to say (raw-mode x86-64): O_ASYNC, with fcntl's
+# F_SETOWN for who gets it and F_SETSIG for which one.
+#
+# poll_wake_at (mem_sched.omg) is told of everything that a program can wait for. While
+# an open file asks for signals, it looks here at each such event. As with the news of
+# epoll, a program is told too often now and then, and never too seldom.
+#
+# Not there: SIGURG, since TCP's urgent data is not, and signals of a high number do not
+# queue up.
+
+alloc SIGIO            := 29
+alloc O_ASYNC          := 8192
+
+alloc Ask := __layout({
+    next: "Ask",                            # of those in asks_on
+    file: 8,                                # the open file, which has this in FD_ASK
+    on: 8,                                  # whether it is in that list
+    fd: 8,                                  # the descriptor by which it was switched on
+    who: 8,                                 # 0 a thread, 1 a program, 2 a group
+    owner: 8,                               # its number, 0 for nobody
+    user: 8,                                # who named the owner, for whether that may be
+    real: 8,
+    sig: 8,                                 # 0: SIGIO, without anything about the file
+    seen: 8,                                # the last event looked at
+    ready: 8,                               # what it was ready for then
+    held: 8                                 # and how much there was to read
+})
+
+alloc asks_on          := 0
+alloc asks_busy        := 0
+
+# What an open file has asked for, made if need be, or 0.
+proc ask_of(d) {
+    if __peek64(d + FD_ASK) != 0 {
+        return __peek64(d + FD_ASK)
+    }
+    alloc a := Ask(kcalloc(__sizeof(Ask)))
+    if a == 0 {
+        return 0
+    }
+    a.file := d
+    alloc flags := hal_irq_save()
+    alloc other := __peek64(d + FD_ASK)         # another thread's, just now
+    if other == 0 { __poke64(d + FD_ASK, a) }
+    hal_irq_restore(flags)
+    if other != 0 {
+        kfree(a)
+        return other
+    }
+    return a
+}
+
+# The open file is no more.
+proc ask_forget(d) {
+    alloc a := __peek64(d + FD_ASK)
+    ask_switch(a, 0)
+    __poke64(d + FD_ASK, 0)
+    return kfree(a)
+}
+
+proc ask_switch(at, on) {
+    alloc a := Ask(at)
+    alloc flags := hal_irq_save()
+    if on != 0 and a.on == 0 {
+        a.seen := poll_events
+        a.ready := ask_ready(a.file)
+        a.held := ask_held(a.file)
+        a.next := asks_on
+        asks_on := a
+    } elif on == 0 and a.on != 0 {
+        if asks_on == a {
+            asks_on := a.next
+        } else {
+            alloc before := Ask(asks_on)
+            loop before.next != a { before := Ask(before.next) }
+            before.next := a.next
+        }
+    }
+    a.on := on != 0
+    return hal_irq_restore(flags)
+}
+
+# Those that can: as on Linux, what is read as it comes in.
+proc ask_can(kind) {
+    return kind == FD_SOCKET or kind == FD_LOCAL or fd_is_pipe(kind) or kind == FD_PTY or kind == FD_PTY_MASTER or kind == FD_CONSOLE or kind == FD_NOTIFY
+}
+
+# O_ASYNC as fcntl and FIOASYNC change it. For files that cannot do it nothing happens,
+# or with `must` it is refused.
+proc ask_set(p, d, fd, on, must) {
+    alloc flags := __peek64(d + FD_FLAGS)
+    if ((flags & O_ASYNC) != 0) == (on != 0) {
+        return 0
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    if ask_can(kind) == 0 {
+        return must ? 0 - ENOTTY : 0
+    }
+    alloc a := Ask(ask_of(d))
+    if a == 0 {
+        return 0 - ENOMEM
+    }
+    a.fd := to_int(fd)
+    if on != 0 and a.owner == 0 and (kind == FD_PTY or kind == FD_CONSOLE) {
+        a.who := 1                              # a terminal names one by itself
+        a.owner := prog_pid(p)
+        if kind == FD_PTY and __peek64(__peek64(d + FD_FILE) + PTY_GROUP) != 0 {
+            a.who := 2
+            a.owner := __peek64(__peek64(d + FD_FILE) + PTY_GROUP)
+        }
+        ask_named_by(a, p)
+    }
+    ask_switch(a, on)
+    flags := __peek64(d + FD_FLAGS) & (-1 ^ O_ASYNC)
+    if on != 0 { flags := flags | O_ASYNC }
+    __poke64(d + FD_FLAGS, flags)
+    return 0
+}
+
+proc ask_named_by(at, p) {
+    alloc a := Ask(at)
+    a.user := __peek64(p + P_EUID)
+    a.real := __peek64(p + P_UID)
+    return 0
+}
+
+proc ask_owner(p, d, who, owner) {
+    if owner != 0 {
+        alloc flags := hal_irq_save()
+        alloc there := thread_find(owner)
+        if there == 0 { there := group_there(owner) }
+        hal_irq_restore(flags)
+        if there == 0 {
+            return 0 - ESRCH
+        }
+    }
+    alloc a := Ask(ask_of(d))
+    if a == 0 {
+        return 0 - ENOMEM
+    }
+    a.who := who
+    a.owner := owner
+    ask_named_by(a, p)
+    return 0
+}
+
+# Whether any program is in this group. Interrupts are off.
+proc group_there(group) {
+    alloc p := proc_list
+    loop p != 0 and __peek64(p + P_GROUP) != group { p := __peek64(p + P_NEXT) }
+    return p != 0
+}
+
+# F_SETOWN (8) to F_GETSIG (11), F_SETOWN_EX (15) and F_GETOWN_EX (16).
+proc ask_fcntl(p, d, command, arg) {
+    alloc a := Ask(__peek64(d + FD_ASK))
+    alloc buf := __peek64(p + P_BUF)
+    if command == 8 {
+        arg := to_int(arg)
+        if arg == -2147483648 {
+            return 0 - EINVAL
+        }
+        if arg < 0 {
+            return ask_owner(p, d, 2, 0 - arg)
+        }
+        return ask_owner(p, d, 1, arg)
+    }
+    if command == 10 {
+        if __ult(64, arg) {
+            return 0 - EINVAL
+        }
+        a := Ask(ask_of(d))
+        if a == 0 {
+            return 0 - ENOMEM
+        }
+        a.sig := arg
+        return 0
+    }
+    if command == 15 {
+        if copy_from_user(__peek64(p + P_AS), buf, arg, 8) == 0 {
+            return 0 - EFAULT
+        }
+        if __ult(2, __peek32(buf)) {
+            return 0 - EINVAL
+        }
+        alloc owner := to_int(__peek32(buf + 4))
+        if owner < 0 {
+            return 0 - ESRCH
+        }
+        return ask_owner(p, d, __peek32(buf), owner)
+    }
+    if command == 16 {
+        __poke64(buf, 0)
+        if a != 0 {
+            __poke32(buf, a.who)
+            __poke32(buf + 4, a.owner)
+        }
+        if copy_to_user(__peek64(p + P_AS), arg, buf, 8) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    if a == 0 {
+        return 0
+    }
+    if command == 11 {
+        return a.sig
+    }
+    return a.who == 2 ? 0 - a.owner : a.owner
+}
+
+# The same for sockets by ioctl: FIOSETOWN and SIOCSPGRP, FIOGETOWN and SIOCGPGRP.
+proc ask_ioctl(p, d, request, uarg) {
+    if request > 0x8902 {
+        return num_give(p, uarg, ask_fcntl(p, d, 9, 0), 4) != 0 ? 0 : 0 - EFAULT
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uarg, 4) == 0 {
+        return 0 - EFAULT
+    }
+    return ask_fcntl(p, d, 8, __peek32(buf))
+}
+
+# What poll says about it.
+proc ask_ready(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_CONSOLE {
+        return con_in_head != con_in_tail or con_in_eof != 0 ? POLL_IN : 0
+    }
+    return file_ready(0, d)
+}
+
+# How much there is to read where every change of that is an event, or else -1.
+proc ask_held(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if fd_is_pipe(kind) {
+        return pipe_used(file)
+    }
+    if kind == FD_LOCAL and local_is_stream(file) != 0 and __peek64(file + LS_STATE) == LS_CONNECTED {
+        return pipe_used(__peek64(file + LS_RX))
+    }
+    return -1
+}
+
+# Something has happened somewhere. Interrupts are off. The signals sent here are
+# events themselves, but none that a file asks for.
+proc asks_look() {
+    if asks_busy != 0 {
+        return 0
+    }
+    asks_busy := 1
+    alloc a := Ask(asks_on)
+    loop a != 0 {
+        if epoll_last_news(a.file) > a.seen { ask_look(a) }
+        a := Ask(a.next)
+    }
+    asks_busy := 0
+    return 0
+}
+
+proc ask_look(at) {
+    alloc a := Ask(at)
+    alloc ready := ask_ready(a.file)
+    alloc held := ask_held(a.file)
+    alloc new := ready & (-1 ^ a.ready)
+    if (ready & POLL_IN) != 0 and (held < 0 or held > a.held) { new := new | POLL_IN }
+    if fd_is_pipe(__peek64(a.file + FD_KIND)) {     # the other end is gone
+        if (new & POLL_HANG_UP) != 0 { new := POLL_IN }
+        if (new & POLL_ERROR) != 0 { new := POLL_OUT }
+    }
+    a.seen := poll_events
+    a.ready := ready
+    a.held := held
+    # A local socket only hangs up, also when the other one had not read everything.
+    if __peek64(a.file + FD_KIND) == FD_LOCAL { new := new & (-1 ^ POLL_ERROR) }
+    if (new & POLL_ERROR) != 0 { ask_send(a, 4, POLL_ERROR) }
+    if (new & POLL_IN) != 0 { ask_send(a, 1, 0x41) }
+    if (new & POLL_OUT) != 0 { ask_send(a, 2, 0x304) }
+    if (new & POLL_HANG_UP) != 0 { ask_send(a, 6, POLL_HANG_UP | POLL_ERROR) }
+    return 0
+}
+
+# `why` is the signal's si_code and `band` its si_band.
+proc ask_send(at, why, band) {
+    alloc a := Ask(at)
+    if a.owner == 0 {
+        return 0
+    }
+    if a.who == 0 {
+        return ask_send_to(a, thread_find(a.owner), why, band)
+    }
+    if a.who == 1 {
+        return ask_send_to(a, proc_find(a.owner), why, band)
+    }
+    alloc p := proc_list
+    loop p != 0 {
+        if __peek64(p + P_GROUP) == a.owner and __peek64(p + P_STATE) == P_RUNNING { ask_send_to(a, p, why, band) }
+        p := __peek64(p + P_NEXT)
+    }
+    return 0
+}
+
+proc ask_send_to(at, t, why, band) {
+    alloc a := Ask(at)
+    if t == 0 {
+        return 0
+    }
+    alloc real := __peek64(t + P_UID)
+    alloc saved := __peek64(t + P_SUID)
+    if a.user != 0 and a.user != real and a.user != saved and a.real != real and a.real != saved {
+        return 0
+    }
+    alloc sig := a.sig
+    alloc fd := a.fd
+    if sig == 0 {
+        sig := SIGIO
+        why := SI_KERNEL
+        band := 0
+        fd := 0
+    }
+    if a.who == 0 {
+        return signal_thread(t, sig, why, band, 0, fd)
+    }
+    return signal_send(t, sig, why, band, 0, 0, fd)
+}
