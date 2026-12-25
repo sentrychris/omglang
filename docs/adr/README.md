@@ -24,6 +24,7 @@ replaced it.
 | [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
 | [20](0020-what-the-browser-remembers.md) | What the browser remembers stands in files that running browsers share without a lock | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
+| [23](0023-a-window-is-a-program.md) | Each window of the browser is a program, and saves its own files | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

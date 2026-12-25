@@ -45,6 +45,12 @@ Where the expected answers come from:
 | `pages/js/sites.html`, `sites-end.js`, `want/js-sites.txt` | a page of `www.example.com` that asks its own site and two others for everything in every way (`fetch`, `XMLHttpRequest`, scripts, style sheets, a form, `pushState`), and what the servers heard | Chromium, with `--host-resolver-rules` that lead every name to `server.omg`, which plays all the sites. The browser goes through the same server as its proxy |
 | `memory.sh`, `memory.script`, `pages/js/forget.html` | what is still known in the next run, in another browser at the same time, after one was stopped by force; a page that wants the user to lose it; a user who looks at the history in a window (`omg-desktop --script`) | by hand: what was put in has to come out, and the files are searched for what was forgotten |
 
+| `files.txt` | 245 answers of servers (address, headers) and what the file is called then | made up at random, and answered by Chromium; changed by hand where the browser is more careful on purpose (devices, `.lnk`, a `-` in front, only the last part of a name with folders) |
+| `saving.sh`, `saving.script`, `pages/js/saving.html`, `pour.omg` | files that pages and users save, from a server that sends slowly, in chunks, or not to the end | by hand: the files on the disk are compared with what was sent |
+| `windows.script`, `pages/js/windows.html` | a user who opens windows in every way there is; what the servers heard | by hand, from the same rules as `rules.txt` |
+| `trouble.script`, `pages/js/trouble.html` | a user who goes elsewhere, types and closes windows while files come, and pages that want more than they may have | by hand; each step is a mistake that a review has found |
+| `bookmarks.sh`, `bookmarks.script`, `pages/bookmarks.html` | bookmarks, and a file with them as other browsers write it | by hand |
+
 The private keys of the certificates were thrown away: nothing here
 can sign anything. The handshake tests make a fresh key each run.
 
