@@ -54,6 +54,7 @@ and waiting for its pull request. Finished items move to
 | L32 | S | open | **Small things that programs ran into**: `tcp_listen(host, 0)` does not say which port it got, and a stack overflow in a C build says "line 0" |
 | L33 | M | open | **Debug information for Windows**, and lines for the runtime's own procs |
 | L34 | S | open | **Files relative to an open directory** (`openat`, `unlinkat` and the like). Without them a command that goes through a tree as root can be led elsewhere by a link that somebody puts in its way, and so can the login service when it makes a home directory. In the same go a mode of `file_open` that only makes new files, for those that stand in for others for a moment (`sed -i`, `mv` to another disk) |
+| L35 | M | open | **Programs without what they do not use.** A program with the toolkit is 6 to 7 MB, because every proc of every module it imports is in it. Leave out those that nothing can call, and say how procs that are only reached through a value or a name are kept |
 
 ## OMG OS
 
