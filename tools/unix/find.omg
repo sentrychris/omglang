@@ -1,0 +1,921 @@
+;;;omg
+
+# find: looks through directories for files that an expression is true for.
+
+import "lib/cmd.omg" as cmd
+import "lib/glob.omg" as glob
+import "lib/moment.omg" as moment
+import "lib/mode.omg" as mode
+import "lib/mounts.omg" as mounts
+import "lib/pattern.omg" as pattern
+import "lib/run.omg" as run
+import "lib/when.omg" as when
+import "lib/who.omg" as who
+import "../lib/clock.omg" as clock
+import "../shell/numbers.omg" as numbers
+
+cmd.st.usage := "[-H|-L|-P] [PATH...] [EXPRESSION]"
+
+alloc DAY := 86400000
+
+# `follow` is P, L or H for links, `ends` what has to be done before the end.
+alloc st := {follow: "P", least: 0, most: 1 << 60, deep: false, one_disk: false, now: time_ms(), today: false,
+    acts: false, regex: "emacs", ends: [], prune: false, prunes: false, deletes: false}
+
+# === the expression ===========================================================
+#
+# It becomes a function that is called with a file, {path, name, depth, root,
+# about, ...}, and answers whether it is true.
+
+alloc p := {words: [], at: 0}
+
+proc more() { return p.at < length(p.words) }
+
+proc peek() { return more() ? p.words[p.at] : "" }
+
+proc ways() {
+    alloc a := either()
+    loop peek() == "," {
+        p.at += 1
+        a := after(a, either())
+    }
+    return a
+}
+
+proc either() {
+    alloc a := both()
+    loop peek() == "-o" or peek() == "-or" {
+        p.at += 1
+        a := or_else(a, both())
+    }
+    return a
+}
+
+proc both() {
+    alloc a := one()
+    loop more() and not (peek() in [")", ",", "-o", "-or"]) {
+        if peek() == "-a" or peek() == "-and" { p.at += 1 }
+        a := and_then(a, one())
+    }
+    return a
+}
+
+proc after(a, b) {
+    return proc(f) {
+        a(f)
+        return b(f)
+    }
+}
+
+proc or_else(a, b) { return proc(f) { return a(f) or b(f) } }
+
+proc and_then(a, b) { return proc(f) { return a(f) and b(f) } }
+
+proc one() {
+    if not more() { cmd.fail("the expression ends where a test is expected") }
+    alloc word := p.words[p.at]
+    p.at += 1
+    if word == "!" or word == "-not" {
+        alloc a := one()
+        return proc(f) { return not a(f) }
+    }
+    if word == "(" {
+        if peek() == ")" { cmd.fail("there is nothing between ( and )") }
+        alloc a := ways()
+        if peek() != ")" { cmd.fail("a ( without its )") }
+        p.at += 1
+        return a
+    }
+    if word in [")", ",", "-o", "-or", "-a", "-and"] { cmd.fail(f"there is no test before '{word}'") }
+    return test(word)
+}
+
+# The word after a test that needs one.
+proc value(name) {
+    if not more() { cmd.fail(f"{name} needs something after it") }
+    p.at += 1
+    return p.words[p.at - 1]
+}
+
+proc yes(f) { return true }
+
+# +n, -n and n: [">", n], ["<", n] or ["=", n]. The number is in thousandths,
+# because times may have a point.
+proc amount(name, text) {
+    alloc kind := "="
+    if text != "" and (text[0] == "+" or text[0] == "-") {
+        kind := text[0] == "+" ? ">" : "<"
+        text := text[1:]
+    }
+    alloc dot := str_find(text, ".")
+    alloc whole := dot < 0 ? text : text[:dot]
+    alloc part := dot < 0 ? "" : text[dot + 1:]
+    if (whole == "" and part == "") or (whole != "" and not cmd.digits(whole)) or (part != "" and not cmd.digits(part)) or length(whole) > 15 {
+        cmd.fail(f"{name}: '{text}' is not a number")
+    }
+    return [kind, (whole == "" ? 0 : int(whole)) * 1000 + int((part + "000")[:3])]
+}
+
+proc whole_amount(name) {
+    alloc text := value(name)
+    alloc [kind, n] := amount(name, text)
+    if n % 1000 != 0 { cmd.fail(f"{name}: '{text}' is not a whole number") }
+    return [kind, n // 1000]
+}
+
+proc compare(kind, a, b) { return kind == ">" ? a > b : (kind == "<" ? a < b : a == b) }
+
+# How old something is, in days or minutes. A day counts when it is over; a
+# minute when it has begun.
+proc aged(name, which, unit) {
+    alloc [kind, n] := amount(name, value(name))
+    alloc from := st.now - n * unit // 1000
+    if unit == DAY {
+        if st.today {
+            alloc t := clock.local(st.now)
+            from := moment_of(t.year, t.month, t.day) - n * unit // 1000
+            if kind == "<" { from += DAY }
+        } elif kind != "<" {
+            from -= DAY
+        }
+    } elif st.today {
+        alloc t := clock.local(st.now)
+        from := moment_of(t.year, t.month, t.day) + DAY - n * unit // 1000
+    }
+    return proc(f) {
+        alloc at := f.about[which]
+        return kind == ">" ? at < from : (kind == "<" ? at > from : at > from and at <= from + unit)
+    }
+}
+
+proc moment_of(year, month, day) {
+    return when.of(f"{moment.filled(f"{year}", 4, "0")}-{cmd.two(month)}-{cmd.two(day)}")
+}
+
+proc newer(name, which, than) {
+    return proc(f) { return f.about[which] > than }
+}
+
+alloc TIMES := {"a": "atime", "c": "ctime", "m": "mtime"}
+
+# The file that -newer and -samefile compare with.
+proc other(name) {
+    alloc path := value(name)
+    alloc about := cmd.info(path, st.follow != "P")
+    if about == none and st.follow != "P" { about := cmd.info(path, false) }
+    if about == none { cmd.fail(f"{path}: No such file or directory") }
+    return about
+}
+
+proc named(name, fold) {
+    alloc g := glob.compile(value(name), fold)
+    return proc(f) { return glob.fits(g, f.name) }
+}
+
+proc placed(name, fold) {
+    alloc g := glob.compile(value(name), fold)
+    return proc(f) { return glob.fits(g, f.path) }
+}
+
+proc leading(name, fold) {
+    alloc g := glob.compile(value(name), fold)
+    return proc(f) {
+        if f.about.kind != "link" { return false }
+        alloc to := target(f)
+        return to != none and glob.fits(g, to)
+    }
+}
+
+proc target(f) { return link_target(f.path) }
+
+# Without -regextype an expression is written as in Emacs: \( \) \| as in
+# grep, but + and ? as in grep -E, and { is a letter.
+proc from_emacs(b) {
+    alloc out := to_bytes([])
+    alloc i := 0
+    alloc n := length(b)
+    loop i < n {
+        alloc c := b[i]
+        i += 1
+        if c == 92 and i < n {
+            c := b[i]
+            i += 1
+            if not (c in [40, 41, 124]) { append(out, 92) }
+            append(out, c)
+        } elif c == 91 {
+            # a set, up to its ]
+            append(out, c)
+            if i < n and b[i] == 94 { append(out, b[i])  i += 1 }
+            if i < n and b[i] == 93 { append(out, b[i])  i += 1 }
+            loop i < n and b[i] != 93 { append(out, b[i])  i += 1 }
+        } else {
+            if c in [40, 41, 123, 124, 125] { append(out, 92) }
+            append(out, c)
+        }
+    }
+    return out
+}
+
+proc fitting(name, fold) {
+    alloc text := string_bytes(value(name))
+    alloc re := none
+    try {
+        re := pattern.compile([st.regex == "emacs" ? from_emacs(text) : text],
+            {extended: st.regex != "basic", fold: fold, whole: true, escapes: false})
+    } except e {
+        cmd.fail(f"{name}: {cmd.why(e)}")
+    }
+    return proc(f) { return pattern.found(re, string_bytes(f.path)) }
+}
+
+alloc KINDS := {"f": "file", "d": "dir", "l": "link", "p": "pipe", "s": "socket", "c": "char", "b": "block"}
+
+proc kind_of(about) {
+    return about.special != "" ? about.special : about.kind
+}
+
+proc letter_of(about) {
+    alloc kind := kind_of(about)
+    for letter, k in KINDS { if k == kind { return letter } }
+    return "U"
+}
+
+# What it is when links are followed, or the other way round: for -xtype and %Y.
+proc letter_behind(f) {
+    if st.follow == "L" {
+        alloc about := cmd.info(f.path, false)
+        return about == none ? "?" : letter_of(about)
+    }
+    if f.about.kind != "link" { return letter_of(f.about) }
+    try {
+        alloc about := file_info(f.path, true)
+        return about == none ? "N" : letter_of(about)
+    } except e {
+        return cmd.errno(e) == 40 ? "L" : (cmd.errno(e) == 2 or cmd.errno(e) == 20 ? "N" : "?")
+    }
+}
+
+proc typed(name) {
+    alloc letters := cmd.fields_of(value(name), ",")
+    for l in letters { if not has_key(KINDS, l) { cmd.fail(f"{name}: there is no type '{l}'; they are b c d f l p s") } }
+    if name == "-type" { return proc(f) { return letter_of(f.about) in letters } }
+    return proc(f) {
+        alloc letter := letter_behind(f)
+        if letter == "L" { cmd.complain(f"{f.path}: Too many levels of symbolic links") }
+        return (letter == "N" ? "l" : letter) in letters
+    }
+}
+
+proc sized(name) {
+    alloc text := value(name)
+    alloc units := {"c": 1, "w": 2, "b": 512, "k": 1024, "M": 1048576, "G": 1073741824}
+    alloc unit := 512
+    alloc last := length(text) > 0 ? text[length(text) - 1] : ""
+    if has_key(units, last) {
+        unit := units[last]
+        text := text[:length(text) - 1]
+    }
+    alloc [kind, n] := amount(name, text)
+    n := n // 1000
+    return proc(f) { return compare(kind, (f.about.size + unit - 1) // unit, n) }
+}
+
+proc is_empty(f) {
+    if f.about.kind == "file" { return f.about.size == 0 }
+    if f.about.kind != "dir" { return false }
+    try {
+        return length(read_dir(f.path)) == 0
+    } except e {
+        cmd.complain(f"{f.path}: {cmd.why(e)}")
+        return false
+    }
+}
+
+proc allowed(name) {
+    alloc text := value(name)
+    alloc kind := "="
+    if text != "" and (text[0] == "-" or text[0] == "/") {
+        kind := text[0]
+        text := text[1:]
+    }
+    alloc change := mode.read(text)
+    if change == none { cmd.fail(f"{name}: '{text}' is no mode") }
+    alloc plain := mode.after(change, 0, false, 0)
+    alloc dir := mode.after(change, 0, true, 0)
+    return proc(f) {
+        alloc want := f.about.kind == "dir" ? dir : plain
+        alloc has := f.about.mode & 0o7777
+        return kind == "=" ? has == want : (kind == "-" ? (has & want) == want : want == 0 or (has & want) != 0)
+    }
+}
+
+# A user or a group by name or number.
+proc owned(name, file, which) {
+    alloc text := value(name)
+    alloc id := who.id_of(file, text)
+    if id < 0 { cmd.fail(f"{name}: there is no '{text}' in {file}") }
+    return proc(f) { return f.about[which] == id }
+}
+
+proc unknown(file, which) {
+    return proc(f) { return cmd.name_of(file, f.about[which]) == f"{f.about[which]}" }
+}
+
+proc by_number(name, which) {
+    alloc [kind, n] := whole_amount(name)
+    return proc(f) { return compare(kind, f.about[which], n) }
+}
+
+# May this user do that with it?
+proc usable(bit) {
+    return proc(f) {
+        alloc a := f.about
+        if a.kind == "link" {
+            try { a := file_info(f.path, true) } except e { a := none }
+            if a == none { return false }
+        }
+        alloc me := who.me()
+        if me.uid == 0 { return bit != 1 or a.kind == "dir" or (a.mode & 0o111) != 0 }
+        alloc shift := a.uid == me.uid ? 6 : (a.gid in me.groups ? 3 : 0)
+        return ((a.mode >> shift) & bit) != 0
+    }
+}
+
+# === what is done with the files ==============================================
+
+alloc outputs := {}
+
+# Where -fprint and the like write: a function for text.
+proc output(name) {
+    alloc path := value(name)
+    if path == "/dev/stdout" { return cmd.text }
+    if not has_key(outputs, path) {
+        try {
+            outputs[path] := file_open(path, path == "/dev/stderr" ? "ab" : "wb")
+        } except e {
+            cmd.fail(f"{path}: {cmd.why(e)}")
+        }
+    }
+    alloc h := outputs[path]
+    return proc(s) { cmd.write_all(h, string_bytes(s)) }
+}
+
+proc printing(put, end) {
+    return proc(f) {
+        put(f.path + end)
+        return true
+    }
+}
+
+# A name as -ls writes it: what would trouble a shell has a backslash.
+proc escaped(text) {
+    alloc out := []
+    for c in text {
+        alloc n := ascii(c)
+        if c in " \\\"" {
+            append(out, "\\" + c)
+        } elif c == "\n" {
+            append(out, "\\n")
+        } elif c == "\t" {
+            append(out, "\\t")
+        } elif n < 32 or n == 127 {
+            append(out, f"\\{n >> 6}{n >> 3 & 7}{n & 7}")
+        } else {
+            append(out, c)
+        }
+    }
+    return list_join(out, "")
+}
+
+proc listing(put) {
+    return proc(f) {
+        alloc a := f.about
+        alloc old := st.now - a.mtime > 180 * DAY or a.mtime > st.now + 3600000
+        alloc time := moment.text(old ? "%b %e  %Y" : "%b %e %H:%M", a.mtime, clock.local(a.mtime))
+        alloc size := a.special == "char" or a.special == "block" ? f"{cmd.pad_left(f"{mounts.major(a.rdev)}", 3)}, {cmd.pad_left(f"{mounts.minor(a.rdev)}", 3)}" : f"{a.size}"
+        put(f"{cmd.pad_left(f"{a.inode}", 9)} {cmd.pad_left(f"{(a.blocks + 1) // 2}", 6)} {cmd.mode_text(a)} {cmd.pad_left(f"{a.links}", 3)} {cmd.pad_right(cmd.name_of("/etc/passwd", a.uid), 8)} {cmd.pad_right(cmd.name_of("/etc/group", a.gid), 8)} {cmd.pad_left(size, 8)} {time} {escaped(f.path)}{a.kind == "link" ? f" -> {escaped(target(f))}" : ""}\n")
+        return true
+    }
+}
+
+# -exec and its relatives. {} in the words is the file. With + at the end as
+# many files as possible are given to one run.
+proc running(name) {
+    alloc words := []
+    alloc many := false
+    loop true {
+        alloc word := value(name)
+        if word == ";" { break }
+        if word == "+" and length(words) > 0 and words[length(words) - 1] == "{}" {
+            many := true
+            list_pop(words)
+            break
+        }
+        append(words, word)
+    }
+    if length(words) == 0 { cmd.fail(f"{name} needs a command") }
+    alloc here := str_find(name, "dir") > 0
+    alloc asking := name[:3] == "-ok"
+    if many {
+        if asking { cmd.fail(f"{name} cannot end with +") }
+        for w in words { if str_find(w, "{}") >= 0 { cmd.fail(f"{name} with + takes {{}} once, right before the +") } }
+        return gathering(words, here)
+    }
+    return proc(f) {
+        alloc path := here ? local_name(f) : f.path
+        alloc argv := [list_join(cmd.fields_of(w, "{}"), path) for w in words]
+        if asking {
+            cmd.flush()
+            cmd.to_stderr(f"< {words[0]} ... {f.path} > ? ")
+            alloc answer := stdin_readline()
+            if answer == false or answer == "" or not (answer[0] in "yY") { return false }
+        }
+        # that it cannot be started makes this false, but is no failure of find
+        alloc code := cmd.st.code
+        alloc ended := run.run(argv, here ? {dir: folder(f)} : (asking ? {stdin: "null"} : {}))
+        cmd.st.code := code
+        return ended == 0
+    }
+}
+
+# For -execdir: the directory a file is in, and its name there.
+proc folder(f) {
+    alloc dir := cmd.above(f.path)
+    return f.path == "/" ? "/" : dir
+}
+
+proc local_name(f) { return f.path == "/" ? "/" : f"./{base_of(f.path)}" }
+
+# Systems allow a program about 2 MiB of arguments, Linux 128 KiB for one.
+alloc ROOM := 131072
+
+proc gathering(words, here) {
+    alloc held := {names: [], size: 0, dir: ""}
+    proc go() {
+        if length(held.names) == 0 { return none }
+        alloc argv := [*words, *held.names]
+        held.names := []
+        held.size := 0
+        if run.run(argv, here ? {dir: held.dir} : {}) != 0 { cmd.st.code := 1 }
+        return none
+    }
+    append(st.ends, {go: go, dir: here})
+    return proc(f) {
+        alloc name := here ? local_name(f) : f.path
+        if held.size + length(name) + 9 > ROOM or (here and held.dir != folder(f)) { go() }
+        held.dir := here ? folder(f) : ""
+        held.size += length(name) + 9
+        append(held.names, name)
+        return true
+    }
+}
+
+proc removing(f) {
+    if f.path == "." { return true }
+    if f.inside != none and cmd.moved(cmd.above(f.path), f.inside) {
+        cmd.complain(f"{f.path} is not removed: the folder it is in was replaced")
+        return false
+    }
+    try {
+        if f.about.kind == "dir" { remove_dir(f.path) } else { file_remove(f.path) }
+    } except e {
+        cmd.complain(f"{f.path} cannot be removed: {cmd.why(e)}")
+        return false
+    }
+    return true
+}
+
+# === -printf ==================================================================
+
+proc with_fraction(ms) {
+    return "." + moment.filled(f"{(ms % 1000 + 1000) % 1000}", 3, "0") + "0000000"
+}
+
+# One letter of %A, %C and %T. Seconds come with their fraction.
+proc time_part(c, ms) {
+    alloc t := clock.local(ms)
+    match c {
+        case "@" { return f"{(ms - (ms % 1000 + 1000) % 1000) // 1000}{with_fraction(ms)}" }
+        case "S" { return moment.text("%S", ms, t) + with_fraction(ms) }
+        case "T", "X" { return moment.text("%H:%M:%S", ms, t) + with_fraction(ms) }
+        case "+" { return moment.text("%Y-%m-%d+%H:%M:%S", ms, t) + with_fraction(ms) }
+    }
+    return moment.text("%" + c, ms, t)
+}
+
+proc plain_time(ms) {
+    alloc t := clock.local(ms)
+    return moment.text("%a %b %e %H:%M:%S", ms, t) + with_fraction(ms) + moment.text(" %Y", ms, t)
+}
+
+# [text, whether it is a number] for a letter after %.
+proc piece_of(c, k, f) {
+    alloc a := f.about
+    match c {
+        case "p" { return [f.path, false] }
+        case "f" { return [f.depth == 0 ? base_of(f.path) : f.name, false] }
+        case "h" { return [above_of(f.path), false] }
+        case "P" { return [f.depth == 0 ? "" : f.path[length(f.root) + (f.root[length(f.root) - 1] == "/" ? 0 : 1):], false] }
+        case "H" { return [f.root, false] }
+        case "s" { return [f"{a.size}", false] }
+        case "b" { return [f"{a.blocks}", false] }
+        case "k" { return [f"{(a.blocks + 1) // 2}", false] }
+        case "d" { return [f"{f.depth}", true] }
+        case "n" { return [f"{a.links}", false] }
+        case "i" { return [f"{a.inode}", false] }
+        case "D" { return [f"{a.dev}", false] }
+        case "m" { return [oct(a.mode & 0o7777), true] }
+        case "M" { return [cmd.mode_text(a), false] }
+        case "u" { return [cmd.name_of("/etc/passwd", a.uid), false] }
+        case "g" { return [cmd.name_of("/etc/group", a.gid), false] }
+        case "U" { return [f"{a.uid}", false] }
+        case "G" { return [f"{a.gid}", false] }
+        case "l" { return [a.kind == "link" ? target(f) : "", false] }
+        case "y" { return [letter_of(a), false] }
+        case "Y" { return [letter_behind(f), false] }
+        case "F" { return [mounts.type_of_device(a.dev), false] }
+        case "S" { return [a.size == 0 ? (a.blocks == 0 ? "1" : "inf") : numbers.format(float(512 * a.blocks) / float(a.size), "g", 6, false), false] }
+        case "a" { return [plain_time(a.atime), false] }
+        case "c" { return [plain_time(a.ctime), false] }
+        case "t" { return [plain_time(a.mtime), false] }
+        case "A" { return [time_part(k, a.atime), false] }
+        case "C" { return [time_part(k, a.ctime), false] }
+        case "T" { return [time_part(k, a.mtime), false] }
+    }
+}
+
+proc oct(n) {
+    alloc out := ""
+    loop n > 0 {
+        out := f"{n & 7}{out}"
+        n := n >> 3
+    }
+    return out == "" ? "0" : out
+}
+
+proc base_of(path) {
+    alloc end := length(path)
+    loop end > 1 and path[end - 1] == "/" { end -= 1 }
+    alloc at := end
+    loop at > 0 and path[at - 1] != "/" { at -= 1 }
+    return at >= end ? path[:1] : path[at:]
+}
+
+proc above_of(path) {
+    alloc end := length(path)
+    loop end > 1 and path[end - 1] == "/" { end -= 1 }
+    loop end > 0 and path[end - 1] != "/" { end -= 1 }
+    if end == 0 { return "." }
+    return path[:end - 1]
+}
+
+proc filled(s, numeric, flags, width, places) {
+    if numeric {
+        if "#" in flags and s[0] != "0" { s := "0" + s }
+        loop places >= 0 and length(s) < places { s := "0" + s }
+        if "+" in flags { s := "+" + s } elif " " in flags { s := " " + s }
+        if "0" in flags and not ("-" in flags) and places < 0 { loop length(s) < width { s := "0" + s } }
+    } elif places >= 0 and length(s) > places {
+        s := s[:places]
+    }
+    # the width is one in bytes, as everywhere in C
+    alloc more := length(string_bytes(s)) - length(s)
+    return "-" in flags ? cmd.pad_right(s, width - more) : cmd.pad_left(s, width - more)
+}
+
+# The pieces of a format: texts, and [letter, letter after it, flags, width,
+# places] for what comes from the file. True at the end stands for \c.
+proc read_format(form) {
+    alloc out := []
+    alloc n := length(form)
+    alloc i := 0
+    alloc text := []
+    proc whole() {
+        if length(text) > 0 {
+            append(out, list_join(text, ""))
+            text := []
+        }
+    }
+    alloc signs := {"a": "\x07", "b": "\x08", "f": "\x0c", "n": "\n", "r": "\r", "t": "\t", "v": "\x0b", "\\": "\\"}
+    loop i < n {
+        alloc c := form[i]
+        i += 1
+        if c == "\\" and i < n {
+            c := form[i]
+            i += 1
+            if has_key(signs, c) {
+                append(text, signs[c])
+            } elif c == "c" {
+                whole()
+                append(out, true)
+                return out
+            } elif c >= "0" and c <= "7" {
+                alloc v := int(c)
+                alloc k := 1
+                loop k < 3 and i < n and form[i] >= "0" and form[i] <= "7" {
+                    v := v * 8 + int(form[i])
+                    i += 1
+                    k += 1
+                }
+                append(text, bytes_to_string([v & 255]))
+            } else {
+                append(text, "\\" + c)
+            }
+            continue
+        }
+        if c != "%" {
+            append(text, c)
+            continue
+        }
+        alloc from := i
+        alloc flags := ""
+        loop i < n and form[i] in "-+ #0" {
+            flags := flags + form[i]
+            i += 1
+        }
+        alloc width := 0
+        loop i < n and form[i] >= "0" and form[i] <= "9" {
+            width := width * 10 + int(form[i])
+            i += 1
+        }
+        alloc places := -1
+        if i < n and form[i] == "." {
+            i += 1
+            places := 0
+            loop i < n and form[i] >= "0" and form[i] <= "9" {
+                places := places * 10 + int(form[i])
+                i += 1
+            }
+        }
+        if i == n { cmd.fail("a % at the end of the format") }
+        c := form[i]
+        i += 1
+        if c == "%" {
+            append(text, "%")
+        } elif c in "ACT" and i < n {
+            whole()
+            append(out, [c, form[i], flags, width, places])
+            i += 1
+        } elif c in "pfhPHsbkdniDmMugUGlyYFSact" {
+            whole()
+            append(out, [c, "", flags, width, places])
+        } else {
+            append(text, "%" + form[from:i])
+        }
+    }
+    whole()
+    return out
+}
+
+proc formatted(put, form) {
+    alloc pieces := read_format(form)
+    return proc(f) {
+        alloc out := []
+        for one in pieces {
+            if one == true {
+                put(list_join(out, ""))
+                cmd.flush()
+                return true
+            }
+            if type_of(one) == 4 {
+                append(out, one)
+                continue
+            }
+            alloc [c, k, flags, width, places] := one
+            alloc [s, numeric] := piece_of(c, k, f)
+            append(out, flags == "" and width == 0 and places < 0 ? s : filled(s, numeric, flags, width, places))
+        }
+        put(list_join(out, ""))
+        return true
+    }
+}
+
+# === the tests by name ========================================================
+
+proc act(f) {
+    st.acts := true
+    return f
+}
+
+proc test(name) {
+    match name {
+        case "-true", "-noleaf", "-warn", "-nowarn", "-ignore_readdir_race", "-noignore_readdir_race" { return yes }
+        case "-false" { return proc(f) { return false } }
+        case "-name" { return named(name, false) }
+        case "-iname" { return named(name, true) }
+        case "-path", "-wholename" { return placed(name, false) }
+        case "-ipath", "-iwholename" { return placed(name, true) }
+        case "-lname" { return leading(name, false) }
+        case "-ilname" { return leading(name, true) }
+        case "-regex" { return fitting(name, false) }
+        case "-iregex" { return fitting(name, true) }
+        case "-regextype" {
+            alloc type := value(name)
+            if type in ["posix-extended", "egrep", "posix-egrep", "awk", "gnu-awk", "posix-awk"] {
+                st.regex := "extended"
+            } elif type in ["posix-basic", "ed", "sed", "grep", "posix-minimal-basic"] {
+                st.regex := "basic"
+            } elif type in ["emacs", "findutils-default"] {
+                st.regex := "emacs"
+            } else {
+                cmd.fail(f"{name}: '{type}' is not known; there are emacs, posix-basic and posix-extended")
+            }
+            return yes
+        }
+        case "-type", "-xtype" { return typed(name) }
+        case "-size" { return sized(name) }
+        case "-empty" { return is_empty }
+        case "-perm" { return allowed(name) }
+        case "-user" { return owned(name, "/etc/passwd", "uid") }
+        case "-group" { return owned(name, "/etc/group", "gid") }
+        case "-uid" { return by_number(name, "uid") }
+        case "-gid" { return by_number(name, "gid") }
+        case "-links" { return by_number(name, "links") }
+        case "-inum" { return by_number(name, "inode") }
+        case "-nouser" { return unknown("/etc/passwd", "uid") }
+        case "-nogroup" { return unknown("/etc/group", "gid") }
+        case "-readable" { return usable(4) }
+        case "-writable" { return usable(2) }
+        case "-executable" { return usable(1) }
+        case "-mtime" { return aged(name, "mtime", DAY) }
+        case "-atime" { return aged(name, "atime", DAY) }
+        case "-ctime" { return aged(name, "ctime", DAY) }
+        case "-mmin" { return aged(name, "mtime", 60000) }
+        case "-amin" { return aged(name, "atime", 60000) }
+        case "-cmin" { return aged(name, "ctime", 60000) }
+        case "-newer" { return newer(name, "mtime", other(name).mtime) }
+        case "-anewer" { return newer(name, "atime", other(name).mtime) }
+        case "-cnewer" { return newer(name, "ctime", other(name).mtime) }
+        case "-daystart" {
+            st.today := true
+            return yes
+        }
+        case "-samefile" {
+            alloc it := other(name)
+            return proc(f) { return f.about.dev == it.dev and f.about.inode == it.inode }
+        }
+        case "-fstype" {
+            alloc type := value(name)
+            return proc(f) { return mounts.type_of_device(f.about.dev) == type }
+        }
+        case "-maxdepth", "-mindepth" {
+            alloc text := value(name)
+            alloc n := cmd.number(text, name)
+            if name == "-maxdepth" { st.most := n } else { st.least := n }
+            return yes
+        }
+        case "-depth", "-d" {
+            st.deep := true
+            return yes
+        }
+        case "-xdev", "-mount" {
+            st.one_disk := true
+            return yes
+        }
+        case "-follow" {
+            st.follow := "L"
+            return yes
+        }
+        case "-prune" {
+            st.prunes := true
+            return proc(f) {
+                st.prune := true
+                return true
+            }
+        }
+        case "-quit" { return proc(f) { finish() } }
+        case "-print" { return act(printing(cmd.text, "\n")) }
+        case "-print0" { return act(printing(cmd.text, "\0")) }
+        case "-printf" { return act(formatted(cmd.text, value(name))) }
+        case "-ls" { return act(listing(cmd.text)) }
+        case "-fprint" { return act(printing(output(name), "\n")) }
+        case "-fprint0" { return act(printing(output(name), "\0")) }
+        case "-fls" { return act(listing(output(name))) }
+        case "-fprintf" {
+            alloc put := output(name)
+            return act(formatted(put, value(name)))
+        }
+        case "-exec", "-execdir", "-ok", "-okdir" { return act(running(name)) }
+        case "-delete" {
+            st.deletes := true
+            return act(removing)
+        }
+    }
+    if length(name) == 8 and name[:6] == "-newer" and has_key(TIMES, name[6]) {
+        if has_key(TIMES, name[7]) { return newer(name, TIMES[name[6]], other(name)[TIMES[name[7]]]) }
+        if name[7] == "t" {
+            alloc text := value(name)
+            alloc ms := when.of(text)
+            if ms == none { cmd.fail(f"{name}: '{text}' is no date") }
+            return newer(name, TIMES[name[6]], ms)
+        }
+    }
+    cmd.fail(name != "" and name[0] == "-" ? f"there is no test {name}" : f"'{name}' has to come before the expression")
+}
+
+# === the search ===============================================================
+
+proc about(path, depth) {
+    if path == "" {
+        cmd.complain("'': No such file or directory")
+        return none
+    }
+    alloc through := st.follow == "L" or (st.follow == "H" and depth == 0)
+    if through {
+        try {
+            alloc a := file_info(path, true)
+            if a != none { return a }
+        } except e {
+            cmd.complain(f"{path}: {cmd.why(e)}")
+            return none
+        }
+    }
+    try {
+        alloc a := file_info(path, false)
+        if a == none { cmd.complain(f"{path}: No such file or directory") }
+        return a
+    } except e {
+        cmd.complain(f"{path}: {cmd.why(e)}")
+        return none
+    }
+}
+
+# `trail` has the directories that this one is in, to notice a link that leads
+# back to one of them. `inside` is what is known of the one right above.
+proc visit(expression, path, name, inside, depth, root, disk, trail) {
+    alloc a := about(path, depth)
+    if a == none { return none }
+    alloc f := {path: path, name: name, inside: inside, depth: depth, root: root, about: a}
+    alloc dir := a.kind == "dir"
+    if dir and st.follow == "L" {
+        for one in trail {
+            if one[0] == a.dev and one[1] == a.inode {
+                cmd.complain(f"{path} leads back to {one[2]}, which it is in")
+                return none
+            }
+        }
+    }
+    if depth == 0 { disk := a.dev }
+    st.prune := false
+    alloc here := depth >= st.least
+    if here and not st.deep { expression(f) }
+    if dir and depth < st.most and (st.deep or not st.prune) and not (st.one_disk and a.dev != disk) {
+        alloc names := []
+        try { names := read_dir(path) } except e { cmd.complain(f"{path}: {cmd.why(e)}") }
+        if st.follow == "L" { append(trail, [a.dev, a.inode, path]) }
+        for one in names { visit(expression, cmd.under(path, one), one, a, depth + 1, root, disk, trail) }
+        if st.follow == "L" { list_pop(trail) }
+        for e in st.ends { if e.dir { e.go() } }
+    }
+    if here and st.deep { expression(f) }
+    return none
+}
+
+proc finish() {
+    for e in st.ends { e.go() }
+    for _, h in outputs { file_close(h) }
+    cmd.finish(cmd.st.code)
+}
+
+proc main() {
+    alloc words := args[1:]
+    alloc at := 0
+    loop at < length(words) {
+        alloc w := words[at]
+        if w == "-H" or w == "-L" or w == "-P" {
+            st.follow := w[1]
+        } elif w == "-D" {
+            at += 1
+        } elif w == "--help" {
+            cmd.help()
+        } elif not (length(w) > 1 and w[:2] == "-O") {
+            break
+        }
+        at += 1
+    }
+    alloc paths := []
+    if at < length(words) and words[at] == "--" { at += 1 }
+    loop at < length(words) {
+        alloc w := words[at]
+        if (length(w) > 1 and w[0] == "-") or w in ["(", ")", "!", ","] { break }
+        append(paths, w)
+        at += 1
+    }
+    if length(paths) == 0 { paths := ["."] }
+    p.words := words[at:]
+    alloc expression := yes
+    if more() {
+        expression := ways()
+        if more() { cmd.fail(f"'{peek()}' does not belong there") }
+    }
+    if st.deletes and not st.deep {
+        # directories are empty only after what is in them
+        if st.prunes { cmd.fail("-delete looks into directories first (-depth), so that -prune has no effect; say -depth if that is what you want") }
+        st.deep := true
+    }
+    if not st.acts { expression := and_then(expression, printing(cmd.text, "\n")) }
+    for path in paths { visit(expression, path, cmd.base(path), none, 0, path, 0, []) }
+    finish()
+}
+
+cmd.run("find", main)

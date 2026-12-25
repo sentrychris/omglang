@@ -1,0 +1,346 @@
+;;;omg
+
+# xargs: runs a command with arguments that it reads.
+
+import "lib/cmd.omg" as cmd
+import "lib/run.omg" as run
+
+cmd.st.usage := "[-0oprtx] [-a FILE] [-d SIGN] [-E END] [-I NAME] [-L LINES] [-n COUNT] [-P COUNT] [-s SIZE] [COMMAND [ARGUMENT...]]"
+
+alloc LONG := {"null": "0", "arg-file": "a", "delimiter": "d", "eof": "E", "replace": "I", "max-lines": "L",
+    "max-args": "n", "open-tty": "o", "max-procs": "P", "interactive": "p", "no-run-if-empty": "r",
+    "max-chars": "s", "verbose": "t", "exit": "x"}
+
+# How much a command may be given: Linux allows 128 KiB for one argument and
+# far more for all, but this is what everybody expects.
+alloc ROOM := 131072
+
+alloc st := {command: [], base: 0, room: ROOM, count: 0, lines: 0, name: none, together: 1, asking: false,
+    telling: false, strict: false, given: none, running: [], held: [], code: 0, ran: false}
+
+# === reading ==================================================================
+
+alloc input := {h: none, b: to_bytes([]), at: 0, sign: -1, end: none, done: false}
+
+proc fill() {
+    if input.done { return false }
+    alloc b := to_bytes([])
+    try { b := cmd.piece(input.h) } except e {
+        # what was to be read is not known, so nothing more is run
+        cmd.complain(f"cannot read: {cmd.why(e)}")
+        input.done := true
+        finish(1)
+    }
+    if length(b) == 0 {
+        input.done := true
+        return false
+    }
+    input.b := b
+    input.at := 0
+    return true
+}
+
+# The next byte, -1 at the end.
+proc next() {
+    if input.at >= length(input.b) and not fill() { return -1 }
+    input.at += 1
+    return input.b[input.at - 1]
+}
+
+proc blank(c) { return c == 32 or c == 9 }
+
+# The next argument, or none at the end: [text, whether it is the last one of
+# its line]. With `whole` it is all of a line, without the blanks before it.
+# Quotes and backslashes take away the meaning of blanks and newlines.
+proc argument(whole) {
+    alloc out := to_bytes([])
+    alloc c := next()
+    if input.sign >= 0 {
+        if c < 0 { return none }
+        loop c >= 0 and c != input.sign {
+            append(out, c)
+            c := next()
+        }
+        return [bytes_to_string(out), true]
+    }
+    loop c == 10 or blank(c) or (c >= 11 and c <= 13) { c := next() }
+    if c < 0 { return none }
+    loop c >= 0 and c != 10 and (whole or not (blank(c) or (c >= 11 and c <= 13))) {
+        if c == 39 or c == 34 {
+            alloc quote := c
+            c := next()
+            loop c != quote {
+                if c < 0 or c == 10 {
+                    # what came before it is still run
+                    if length(st.held) > 0 { run_with([*st.command, *st.held]) }
+                    cmd.complain(f"a {quote == 39 ? "'" : "\""} without another one in its line; with -0 or -d quotes are letters like others")
+                    finish(1)
+                }
+                append(out, c)
+                c := next()
+            }
+        } elif c == 92 {
+            c := next()
+            if c < 0 and length(out) == 0 { return none }
+            if c < 0 { break }
+            append(out, c)
+        } else {
+            append(out, c)
+        }
+        c := next()
+    }
+    alloc text := bytes_to_string(out)
+    if input.end != none and text == input.end {
+        input.done := true
+        input.at := length(input.b)
+        return none
+    }
+    # a blank at the end of a line joins the next one to it
+    return [text, c == 10 or c < 0]
+}
+
+# === running ==================================================================
+
+proc finish(code) {
+    loop length(st.running) > 0 { wait_for_one() }
+    cmd.finish(code != 0 ? code : st.code)
+}
+
+# What the end of a command means for our own.
+proc judge(code) {
+    if code == 255 {
+        cmd.complain(f"{st.command[0]}: exit status 255; no more is run")
+        finish(124)
+    } elif code == 126 or code == 127 {
+        # as in a shell; it may also be that the command itself says so
+        st.code := 123
+    } elif code > 128 and code <= 159 {
+        # the runtime says 128 + 9 for signal 9, and a command may exit with
+        # that number too: the few that signals have are taken for them
+        cmd.complain(f"{st.command[0]}: ended by signal {code - 128}")
+        finish(125)
+    } elif code != 0 {
+        st.code := 123
+    }
+    return none
+}
+
+proc wait_for_one() {
+    alloc patience := length(st.running) == 1 ? -1 : 5
+    loop true {
+        for i, one in st.running {
+            alloc code := process_wait(one, i == 0 ? patience : 0)
+            if code != none {
+                st.running := st.running[:i] + st.running[i + 1:]
+                judge(code)
+                return none
+            }
+        }
+    }
+}
+
+proc shown(argv) {
+    alloc out := []
+    for a in argv {
+        alloc plain := a != ""
+        for c in a { if str_find(" \t\n'\"\\$`*?[]()<>|&;!#~{}", c) >= 0 { plain := false } }
+        append(out, plain ? a : f"'{list_join(cmd.fields_of(a, "'"), "'\\''")}'")
+    }
+    return list_join(out, " ")
+}
+
+proc run_with(argv) {
+    st.ran := true
+    if st.asking {
+        cmd.to_stderr(shown(argv) + "?...")
+        if not yes() { return none }
+    } elif st.telling {
+        cmd.to_stderr(shown(argv) + "\n")
+    }
+    loop length(st.running) >= st.together { wait_for_one() }
+    alloc p := run.start(argv, st.given == none ? {stdin: "null"} : {})
+    if p.process == none { finish(p.code) }
+    append(st.running, p.process)
+    if st.together == 1 { wait_for_one() }
+    return none
+}
+
+alloc typed := {h: none}
+
+# The answer comes from the terminal: the arguments come from the input.
+proc yes() {
+    if typed.h == none {
+        try { typed.h := file_open("/dev/tty", "rb") } except e { cmd.fail(f"nobody can be asked: {cmd.why(e)}") }
+    }
+    alloc first := -1
+    loop true {
+        alloc b := tcp_read(typed.h, 1)
+        if length(b) == 0 or b[0] == 10 { break }
+        if first < 0 { first := b[0] }
+    }
+    return first == 121 or first == 89
+}
+
+proc size_of(words) {
+    alloc n := 0
+    for w in words { n += length(string_bytes(w)) + 1 }
+    return n
+}
+
+proc max_of(a, b) { return a > b ? a : b }
+
+proc too_long() {
+    cmd.complain("the arguments are too long for one command")
+    finish(1)
+}
+
+# Every line by itself, in place of a name in the command.
+proc run_replacing() {
+    loop true {
+        alloc one := argument(true)
+        if one == none { return none }
+        alloc argv := [st.command[0]] + [list_join(cmd.fields_of(w, st.name), one[0]) for w in st.command[1:]]
+        if max_of(size_of(argv), length(string_bytes(one[0])) + 1) > st.room { too_long() }
+        run_with(argv)
+    }
+}
+
+proc run_gathering(always) {
+    st.held := []
+    alloc size := st.base
+    alloc lines := 0
+    loop true {
+        alloc one := argument(false)
+        if one == none { break }
+        alloc more := length(string_bytes(one[0])) + 1
+        if size + more > st.room {
+            if length(st.held) == 0 or st.strict { too_long() }
+            run_with([*st.command, *st.held])
+            st.held := []
+            size := st.base
+            lines := 0
+            if size + more > st.room { too_long() }
+        }
+        append(st.held, one[0])
+        size += more
+        if one[1] { lines += 1 }
+        if (st.count > 0 and length(st.held) == st.count) or (st.lines > 0 and lines == st.lines) {
+            run_with([*st.command, *st.held])
+            st.held := []
+            size := st.base
+            lines := 0
+        }
+    }
+    if length(st.held) > 0 or (always and not st.ran) { run_with([*st.command, *st.held]) }
+}
+
+# === the command ==============================================================
+
+# What separates the arguments: a sign, or \n, \0, \x2c, \054 for one.
+proc sign_of(text) {
+    alloc b := string_bytes(text)
+    if length(b) == 1 { return b[0] }
+    alloc signs := {"\\a": 7, "\\b": 8, "\\f": 12, "\\n": 10, "\\r": 13, "\\t": 9, "\\v": 11, "\\\\": 92}
+    if has_key(signs, text) { return signs[text] }
+    alloc n := -1
+    if length(text) > 1 and text[0] == "\\" {
+        alloc hex := text[1] == "x"
+        alloc digits := text[hex ? 2 : 1:]
+        n := digits == "" ? -1 : 0
+        for c in digits {
+            alloc d := str_find("0123456789abcdef", c)
+            if d < 0 { d := str_find("0123456789ABCDEF", c) }
+            if d < 0 or (not hex and d > 7) or n < 0 or n > 255 { n := -1  break }
+            n := n * (hex ? 16 : 8) + d
+        }
+    }
+    if n < 0 or n > 255 { cmd.fail(f"-d takes one sign, or one written as \\n or \\x2c, but not '{text}'") }
+    return n
+}
+
+proc positive(text, what) {
+    alloc n := cmd.number(text, what)
+    if n < 1 { cmd.fail(f"{what} has to be 1 or more") }
+    return n
+}
+
+# -i, -l and -e are old names of -I, -L and -E whose value may be missing.
+proc completed(words) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        if w == "--" or w == "-" or w == "" or w[0] != "-" { return out + words[i - 1:] }
+        if w == "-i" or w == "--replace" {
+            append(out, "-I{}")
+        } elif w[:2] == "-i" {
+            append(out, "-I" + w[2:])
+        } elif w == "-l" or w == "--max-lines" {
+            append(out, "-L1")
+        } elif w[:2] == "-l" {
+            append(out, "-L" + w[2:])
+        } elif w == "-e" or w == "--eof" {
+            append(out, "-E")
+            append(out, "")
+        } elif w[:2] == "-e" {
+            append(out, "-E" + w[2:])
+        } else {
+            append(out, w)
+            # an option's value may look like any of these
+            alloc last := w[length(w) - 1]
+            if (w[1] != "-" and last in "adEILnPs" and takes_next(w)) or (w[1] == "-" and has_key(LONG, w[2:]) and LONG[w[2:]] in "adnPs") {
+                if i < length(words) {
+                    append(out, words[i])
+                    i += 1
+                }
+            }
+        }
+    }
+    return out
+}
+
+# In a word such as -0rn, is the last letter the one that takes a value?
+proc takes_next(w) {
+    for c in w[1:length(w) - 1] { if c in "adEILnPs" { return false } }
+    return true
+}
+
+proc main() {
+    alloc o := cmd.parse(completed(args[1:]), "+0a:d:E:I:L:n:oP:prs:tx", LONG)
+    st.command := length(o.rest) > 0 ? o.rest : ["echo"]
+    # of -I, -L and -n the last one counts
+    for [letter, text] in o.given {
+        match letter {
+            case "I" { st.name := text  st.lines := 0  st.count := 0 }
+            case "L" { st.lines := positive(text, "the number of lines")  st.name := none  st.count := 0 }
+            case "n" {
+                alloc n := positive(text, "the number of arguments")
+                # one line has one argument for -I, so -n1 changes nothing
+                if not (st.name != none and n == 1) { st.count := n  st.name := none  st.lines := 0 }
+            }
+            case "0" { input.sign := 0 }
+            case "d" { input.sign := sign_of(text) }
+        }
+    }
+    if o.E != none and o.E != "" and input.sign < 0 { input.end := o.E }
+    if o.P != none {
+        st.together := cmd.number(o.P, "the number of commands at a time")
+        if st.together == 0 { st.together := 1 << 30 }
+    }
+    if o.s != none { st.room := positive(o.s, "the size") }
+    st.asking := o.p > 0
+    st.telling := o.t > 0
+    # a line is never divided, and -x is about what -n asked for
+    st.strict := (o.x > 0 and st.count > 0) or st.lines > 0
+    st.base := size_of(st.command)
+    if st.base > st.room { cmd.fail("the command is longer than -s allows") }
+    st.given := o.a == "-" ? none : o.a
+    if o.o > 0 { st.given := "/dev/tty" }
+    input.h := cmd.open(o.a ?? "-")
+    if input.h == none { cmd.finish(1) }
+    if st.name != none { run_replacing() } else { run_gathering(o.r == 0) }
+    finish(0)
+}
+
+cmd.run("xargs", main)
