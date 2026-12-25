@@ -130,9 +130,11 @@ class Files {
         alloc name := self._name(path, then)
         if name == none { return none }
         alloc most := self.l.most.list
-        alloc o := {path: path, out: [], gone: [], looks: [], then: then, most: most}
+        alloc o := {path: path, out: [], gone: [], looks: [], then: then, most: most, disk: 0}
         return self.l.ask([_open(name, READ_DATA | READ_ABOUT | WAITS, OPEN, DIRECTORY, 0), _list(SAME, most)], proc(a) {
-            return a[0][0] != 0 ? then(_fault(a[0][0]), none) : self._page(o, _id(a[0][1]), a[1])
+            if a[0][0] != 0 { return then(_fault(a[0][0]), none) }
+            o.disk := _of_open(a[0][1]).disk
+            return self._page(o, _id(a[0][1]), a[1])
         })
     }
     # Some names, and then the next ones.
@@ -420,12 +422,14 @@ class Files {
 proc _open(name, access, there, options, marks) {
     alloc n := length(name)
     alloc o := wire.Out().u16(57).u8(0).u8(0).u32(2).zeros(16).u32(access).u32(marks).u32(7).u32(there).u32(options)
-    return [link.CREATE, o.u16(120).u16(n).u32(0).u32(0).plain(name).zeros(n == 0 ? 1 : 0).bytes()]
+    o.u16(120).u16(n).u32((120 + n + 7) & ~7).u32(24).plain(name).zeros(-n & 7)
+    # and which file it is, whatever its name: SMB2_CREATE_QUERY_ON_DISK_ID
+    return [link.CREATE, o.u32(0).u16(16).u16(4).u32(0).u32(0).plain(to_bytes("QFid")).zeros(4).bytes()]
 }
 proc _close(id) { return [link.CLOSE, wire.Out().u16(24).zeros(6).plain(id).bytes()] }
 proc _read(id, at, n) { return [link.READ, wire.Out().u16(49).u8(0x50).u8(0).u32(n).u64(at).plain(id).u32(0).u32(0).u32(0).u32(0).u8(0).bytes()] }
 proc _write(id, at, b) { return [link.WRITE, wire.Out().u16(49).u16(112).u32(length(b)).u64(at).plain(id).zeros(16).plain(b).bytes()] }
-proc _list(id, most) { return [link.LIST, wire.Out().u16(33).u8(2).u8(0).u32(0).plain(id).u16(96).u16(2).u32(most).plain(to_bytes([42, 0])).bytes(), most] }
+proc _list(id, most) { return [link.LIST, wire.Out().u16(33).u8(38).u8(0).u32(0).plain(id).u16(96).u16(2).u32(most).plain(to_bytes([42, 0])).bytes(), most] }
 proc _query_of(type, class_, most, id) { return wire.Out().u16(41).u8(type).u8(class_).u32(most).u16(104).u16(0).u32(0).u32(0).u32(0).plain(id).u8(0).bytes() }
 proc _query(type, class_, most) { return _query_of(type, class_, most, SAME) }
 proc _set(class_, b, id) { return [link.SET, wire.Out().u16(33).u8(1).u8(class_).u32(length(b)).u16(96).u16(0).u32(0).plain(id).plain(b).bytes()] }
@@ -455,7 +459,27 @@ proc _data(m) { return wire.cut(m, wire.cut(m, 66, 1)[0], wire.u32(wire.cut(m, 6
 
 proc _of_open(m) {
     if length(m) < 144 { raise("a message is shorter than it says") }
-    return {atime: wire.u64(m, 80), mtime: wire.u64(m, 88), ctime: wire.u64(m, 96), size: wire.u64(m, 112), marks: wire.u32(m, 120)}
+    alloc [file, disk] := _which(m)
+    return {atime: wire.u64(m, 80), mtime: wire.u64(m, 88), ctime: wire.u64(m, 96), size: wire.u64(m, 112), marks: wire.u32(m, 120), file: file, disk: disk}
+}
+# The number of an open file on its disk, and that of the disk. Not every server says it.
+proc _which(m) {
+    alloc at := length(m) < 152 ? 0 : wire.u32(m, 144)
+    alloc end := at == 0 ? 0 : at + wire.u32(m, 148)
+    if end > length(m) { raise("a message is shorter than it says") }
+    loop at > 0 and at + 16 <= end {
+        alloc b := m[at:end]
+        alloc [name, data] := [wire.cut(b, wire.u16(b, 4), wire.u16(b, 6)), wire.u16(b, 10)]
+        if bytes_to_string(name) == "QFid" and wire.u32(b, 12) >= 16 {
+            b := wire.cut(b, data, 16)
+            return [wire.u64(b, 0), wire.u64(b, 8)]
+        }
+        alloc next := wire.u32(b, 0)
+        if next == 0 { break }
+        if next < 16 { raise("the server's answer makes no sense") }
+        at += next
+    }
+    return [0, 0]
 }
 proc _of_query(b) {
     if length(b) < 52 { raise("a message is shorter than it says") }
@@ -465,16 +489,18 @@ proc _of_query(b) {
 proc _plain(a) {
     alloc is_dir := a.marks & IS_DIR != 0
     alloc mode := is_dir ? 0o755 : a.marks & READ_ONLY != 0 ? 0o444 : 0o644
-    return {kind: is_dir ? "dir" : "file", size: is_dir ? 4096 : a.size < 0 ? 0 : a.size, mode: mode, atime: wire.to_ns(a.atime), mtime: wire.to_ns(a.mtime), ctime: wire.to_ns(a.ctime)}
+    alloc out := {kind: is_dir ? "dir" : "file", size: is_dir ? 4096 : a.size < 0 ? 0 : a.size, mode: mode, atime: wire.to_ns(a.atime), mtime: wire.to_ns(a.mtime), ctime: wire.to_ns(a.ctime)}
+    if has_key(a, "file") and a.file != 0 and a.file != -1 { out.mark := f"{a.disk}.{a.file}" }
+    return out
 }
 
 proc _names(m, o) {
     alloc b := _info(m)
     alloc at := 0
     loop true {
-        alloc next := wire.u32(wire.cut(b, at, 68), 0)
-        alloc raw := {atime: wire.u64(b, at + 16), mtime: wire.u64(b, at + 24), ctime: wire.u64(b, at + 32), size: wire.u64(b, at + 40), marks: wire.u32(b, at + 56)}
-        alloc name := wire.name(wire.cut(b, at + 68, wire.u32(b, at + 60)))
+        alloc next := wire.u32(wire.cut(b, at, 80), 0)
+        alloc raw := {atime: wire.u64(b, at + 16), mtime: wire.u64(b, at + 24), ctime: wire.u64(b, at + 32), size: wire.u64(b, at + 40), marks: wire.u32(b, at + 56), file: wire.u64(b, at + 72), disk: o.disk}
+        alloc name := wire.name(wire.cut(b, at + 80, wire.u32(b, at + 60)))
         alloc tag := wire.u32(b, at + 64)
         # A name that leads elsewhere would make somebody open what the server wants.
         if name[:length(GONE)] == GONE { append(o.gone, name) } elif name != "" and name != "." and name != ".." and str_find(name, "/") < 0 and str_find(name, "\0") < 0 {
@@ -485,7 +511,7 @@ proc _names(m, o) {
             }
         }
         if next == 0 { return none }
-        if next < 72 { raise("the server's answer makes no sense") }
+        if next < 80 { raise("the server's answer makes no sense") }
         at += next
     }
 }

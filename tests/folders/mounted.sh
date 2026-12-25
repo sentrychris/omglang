@@ -2,7 +2,7 @@
 # tests/folders/mounted.sh BIN DIR: folders that are mounted, compared with an ordinary disk.
 #
 # tests/folders.sh starts this as root, which mounting needs. BIN has the programs (omg-folder,
-# inmemory, calls, between, sshd, sftp-server, ssh-keygen), DIR is for files. Each line that
+# inmemory, calls, between, sshd, sftp-server, ssh-keygen, mv), DIR is for files. Each line that
 # this prints is a check: "ok ..." or "FAILED ...".
 
 set -u
@@ -223,6 +223,18 @@ is "and back" "$(md5sum < "$D/large")" "$(echo 3 > /proc/sys/vm/drop_caches; md5
 is "no password where others see it" "" "$(grep -la 'trange passwor[d]' /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2> /dev/null)"
 is "nobody else can read what travels" "AES" "$(smbstatus -s "$S/newest.conf" -p 2> /dev/null | grep -o "AES-[0-9]*-GCM" | head -1 | cut -d- -f1)"
 rm /net/127.0.0.1-ft-share/large
+(
+    # README and readme are one file there: a copy of one over the other would be the end of it
+    mkdir /net/127.0.0.1-ft-share/names && cd /net/127.0.0.1-ft-share/names || exit
+    echo text > a
+    cp a A 2> /dev/null
+    is "two spellings of a name are one file" "text yes" "$(cat a) $([ a -ef A ] && echo yes)"
+    ls > /dev/null
+    is "also when it is known what is there" "text" "$(cat A 2>&1)"
+    is "a new spelling" "A" "$("$BIN/mv" a A 2>&1; ls)"
+    mkdir X && "$BIN/mv" -T X x
+    is "and one for a directory" "A x" "$(sleep 1.2; ls | xargs)"
+)
 is "it is closed" "0" "$("$F" close "$A" > /dev/null 2>&1; echo $?)"
 is "a wrong password is asked for three times, and that is all" "1 3" "$(SSH_ASKPASS="$D/wrong.sh" "$F" open "$A" > "$D/out" 2>&1; echo "$? $(wc -l < "$D/asked")")"
 is "a folder that is not shared" "1 127.0.0.1 has no folder ft-other" "$("$F" open "smb://root@127.0.0.1:$SMB/ft-other" > "$D/out" 2>&1; echo "$? $(grep -o "127.0.0.1 has no.*" "$D/out")")"
