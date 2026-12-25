@@ -1,0 +1,636 @@
+;;;omg
+
+# tools/init/init.omg
+#
+# The first program of OMG OS, /bin/init. The kernel starts it, and it
+# starts all others: the services of /usr/lib/services and /etc/services
+# (services.omg says what is in those files). It starts them in order,
+# starts them again when they end, keeps what they print in /var/log,
+# and stops them before the machine is switched off. The `service`
+# command talks to it. Why it is like this: docs/adr/0005-layout-and-start.md
+#
+#   init --boot        as process 1, which is what the kernel does
+#   init --root DIR    to try it: DIR/etc, DIR/run and so on, in place of
+#                      those of this machine. Ends with Ctrl+C, and where it
+#                      would switch the machine off
+#
+# Process 1 must not end, so nothing that goes wrong with one service,
+# one file or one request may get further than into its log.
+
+import "services.omg" as services
+import "log.omg" as log
+import "control.omg" as control
+import "std/json" as json
+import "std/str" as str
+
+alloc SHORT := 200                   # start again after this long, in ms,
+alloc LONG := 30000                  # twice as long each time, up to this
+alloc STEADY := 10000                # and from the beginning after a run this long
+alloc TICK := 1000
+alloc CLIENTS := 16
+alloc PATIENCE := 5000               # for a request that does not come
+alloc REQUEST := 65536               # and the longest one
+
+# What a service can be doing.
+#
+#   waiting    for the ones it comes after
+#   starting   it runs, and `ready` is not there yet
+#   running
+#   pausing    it ended and is started again in a moment
+#   stopping
+#   stopped    by somebody
+#   done       it ended as it should, and is not started again
+#   failed     it ended as it should not, and is not started again
+#   off        enabled = false
+#   broken     its file is wrong
+
+alloc st := {
+    root: "", boot: false, all: [], pipes: {}, listener: false, clients: [],
+    ending: "", now: 0, wall: 0
+}
+
+# --- time -----------------------------------------------------------------
+
+# Milliseconds that only go forwards. The clock of the machine may be set
+# while we wait for something; that must not end the wait, or make it
+# last a year.
+proc tick() {
+    alloc wall := time_ms()
+    alloc gone := wall - st.wall
+    st.wall := wall
+    st.now := st.now + (gone < 0 or gone > 60000 ? 1 : gone)
+    return none
+}
+
+proc say(text) {
+    emit f"init: {text}"
+    log.say("init", text, time_ms())
+    return none
+}
+
+# --- services -------------------------------------------------------------
+
+proc fresh(def) {
+    alloc s := {
+        def: def, name: def.name, state: "waiting", process: false, pid: 0, since: st.now,
+        settled: false, deadline: 0, next: 0, delay: SHORT, restarts: 0, code: none, again: false,
+        gone: false
+    }
+    if def.wrong != "" {
+        change(s, "broken")
+        say(def.wrong)
+    } elif not def.enabled {
+        change(s, "off")
+    }
+    return s
+}
+
+# A service is settled when those that come after it need not wait any
+# more: because it is up, or because there is nothing to wait for.
+proc change(s, state) {
+    s.state := state
+    s.since := st.now
+    if state != "waiting" and state != "starting" {
+        s.settled := true
+    }
+    return none
+}
+
+proc find(name) {
+    for s in st.all {
+        if s.name == name { return s }
+    }
+    return false
+}
+
+proc may_start(s) {
+    for other in s.def.after {
+        alloc o := find(other)
+        if o != false and not o.settled { return false }
+    }
+    return true
+}
+
+proc launch(s) {
+    alloc def := s.def
+    if def.ready != "" {
+        # left behind by the last run, it would mean that this one is up
+        try { file_remove(st.root + def.ready) } except e { }
+    }
+    try {
+        alloc p := process_start(def.run, {
+            stdin: "null", stdout: "pipe", stderr: "stdout", dir: def.dir, env: def.env
+        })
+        s.process := p.process
+        s.pid := p.pid
+        listen_to(p.stdout, s.name)
+    } except e {
+        say(f"{s.name}: {e}")
+        ended(s, 127)
+        return none
+    }
+    say(f"{s.name}: started, process {s.pid}")
+    if def.once {
+        # up when its work is done
+        change(s, "starting")
+    } elif def.ready == "" {
+        change(s, "running")
+    } else {
+        change(s, "starting")
+        s.deadline := st.now + def.ready_ms
+    }
+    return none
+}
+
+# The program of `s` has ended, or could not be started.
+proc ended(s, code) {
+    alloc was := s.state
+    alloc def := s.def
+    alloc ran := st.now - s.since
+    s.process := false
+    s.pid := 0
+    s.code := code
+    if was == "stopping" {
+        say(f"{s.name}: stopped")
+        change(s, def.enabled ? "stopped" : "off")
+        if s.again and st.ending == "" {
+            s.again := false
+            change(s, "waiting")
+        }
+        return none
+    }
+    if def.once {
+        say(f"{s.name}: {code == 0 ? "done" : f"failed with exit code {code}"}")
+        change(s, code == 0 ? "done" : "failed")
+        return none
+    }
+    if def.restart == "never" or (def.restart == "failure" and code == 0) {
+        say(f"{s.name}: ended with exit code {code}")
+        change(s, code == 0 ? "done" : "failed")
+        return none
+    }
+    if ran >= STEADY {
+        s.delay := SHORT
+    }
+    say(f"{s.name}: ended with exit code {code}, next try in {s.delay} ms")
+    change(s, "pausing")
+    s.next := st.now + s.delay
+    s.delay := s.delay * 2 > LONG ? LONG : s.delay * 2
+    s.restarts := s.restarts + 1
+    return none
+}
+
+proc stop(s) {
+    if s.process == false {
+        if s.state == "waiting" or s.state == "pausing" {
+            change(s, "stopped")
+        }
+        return none
+    }
+    if s.state != "stopping" {
+        change(s, "stopping")
+        s.deadline := st.now + s.def.stop_ms
+        tell(s, false)
+    }
+    return none
+}
+
+proc tell(s, force) {
+    try { process_stop(s.process, force) } except e { }
+    return none
+}
+
+# Go on with one service.
+proc advance(s) {
+    if s.process != false {
+        alloc code := none
+        try { code := process_wait(s.process, 0) } except e { code := 1 }
+        if code != none {
+            ended(s, code)
+        }
+    }
+    if s.state == "waiting" {
+        if st.ending != "" {
+            change(s, "stopped")
+        } elif may_start(s) {
+            launch(s)
+        }
+    } elif s.state == "starting" and not s.def.once {
+        if file_exists(st.root + s.def.ready) {
+            say(f"{s.name}: up after {st.now - s.since} ms")
+            change(s, "running")
+        } elif st.now >= s.deadline {
+            say(f"{s.name}: {s.def.ready} is not there after {s.def.ready_ms} ms, going on")
+            change(s, "running")
+        }
+    } elif s.state == "pausing" and st.now >= s.next {
+        launch(s)
+    } elif s.state == "stopping" and st.now >= s.deadline {
+        say(f"{s.name}: did not stop in {s.def.stop_ms} ms, ended by force")
+        s.deadline := st.now + TICK
+        tell(s, true)
+    }
+    return none
+}
+
+# When the machine is switched off, those that others came after are
+# stopped last. Returns true when nothing runs any more.
+proc wind_down() {
+    alloc left := false
+    for s in st.all {
+        if s.process == false {
+            stop(s)
+            continue
+        }
+        left := true
+        alloc needed := false
+        for o in st.all {
+            if o.process != false and not in_circle(o) {
+                for name in o.def.after {
+                    needed := needed or name == s.name
+                }
+            }
+        }
+        if not needed { stop(s) }
+    }
+    return not left
+}
+
+proc in_circle(s) {
+    return s.def.wrong != ""
+}
+
+# --- what they print --------------------------------------------------------
+
+# A pipe can outlive its service: programs that it started may have it
+# too, and would be ended if nobody read it any more. Only the newest
+# three of a service are kept, so that they do not add up.
+proc listen_to(h, name) {
+    alloc older := [k for k in dict_keys(st.pipes) if st.pipes[k] == name]
+    if length(older) >= 3 {
+        tcp_close(int(older[0]))
+        dict_delete(st.pipes, older[0])
+    }
+    st.pipes[h] := name
+    return none
+}
+
+proc hear(h) {
+    alloc bytes := to_bytes([])
+    try { bytes := tcp_read(h, 65536) } except e { }
+    if length(bytes) == 0 {
+        log.done(st.pipes[h], time_ms())
+        tcp_close(h)
+        dict_delete(st.pipes, h)
+        return none
+    }
+    log.add(st.pipes[h], bytes, time_ms())
+    return none
+}
+
+# --- requests ---------------------------------------------------------------
+
+proc about(s) {
+    return {
+        name: s.name, state: s.state, pid: s.pid, restarts: s.restarts, code: s.code,
+        for_ms: st.now - s.since, why: s.def.wrong, run: s.def.run
+    }
+}
+
+proc answer(r) {
+    if type_of(r) != 6 or not has_key(r, "do") {
+        return {ok: false, why: "not a request"}
+    }
+    alloc what := r["do"]
+    if what == "list" {
+        return {ok: true, services: [about(s) for s in st.all]}
+    }
+    if what == "flush" {
+        log.flush(0, true)
+        return {ok: true}
+    }
+    if what == "reload" {
+        return {ok: true, changed: reload()}
+    }
+    if what == "poweroff" or what == "reboot" {
+        begin_end(what)
+        return {ok: true}
+    }
+    alloc known := false
+    for word in ["start", "stop", "restart", "on", "off"] {
+        known := known or word == what
+    }
+    if not known {
+        return {ok: false, why: f"there is no request '{what}'"}
+    }
+    alloc s := has_key(r, "name") ? find(r.name) : false
+    if s == false {
+        return {ok: false, why: has_key(r, "name") ? f"there is no service '{r.name}'" : "which service?"}
+    }
+    if what == "on" or what == "off" {
+        services.set_enabled(st.root, s.name, what == "on")
+        define(s, services.read(st.root, s.name))
+    }
+    if s.def.wrong != "" {
+        return {ok: false, why: s.def.wrong}
+    }
+    if what == "stop" or what == "off" {
+        s.again := false
+        stop(s)
+        if what == "off" and s.process == false { change(s, "off") }
+    } elif s.state == "stopping" {
+        s.again := true
+    } elif what == "restart" and s.process != false {
+        s.again := true
+        stop(s)
+    } elif s.process == false {
+        s.delay := SHORT
+        change(s, "waiting")
+    }
+    return {ok: true}
+}
+
+# The file of a service has changed. What runs goes on as it is until
+# the next time it starts.
+proc define(s, def) {
+    s.def := def
+    if s.process == false {
+        if def.wrong != "" {
+            change(s, "broken")
+        } elif not def.enabled {
+            change(s, "off")
+        } elif s.state == "broken" or s.state == "off" {
+            change(s, "waiting")
+        }
+    }
+    return none
+}
+
+# Read the files again: start what is new, stop what is gone. Returns
+# the names of the services whose files are not as before.
+proc reload() {
+    alloc defs := services.read_all(st.root)
+    alloc changed := []
+    alloc still := {}
+    for def in defs {
+        still[def.name] := true
+        alloc s := find(def.name)
+        if s != false { s.gone := false }
+        if s == false {
+            append(changed, def.name)
+            append(st.all, fresh(def))
+        } elif json.stringify(s.def) != json.stringify(def) {
+            append(changed, def.name)
+            define(s, def)
+        }
+    }
+    for s in st.all {
+        if not has_key(still, s.name) {
+            append(changed, s.name)
+            s.gone := true
+            s.again := false
+            stop(s)
+        }
+    }
+    forget()
+    break_circles()
+    return changed
+}
+
+# Services without a file are listed until their program has ended.
+proc forget() {
+    st.all := [s for s in st.all if not s.gone or s.process != false]
+    return none
+}
+
+proc break_circles() {
+    alloc names := services.circle([s.def for s in st.all if s.def.wrong == ""])
+    for name in names {
+        alloc s := find(name)
+        if s.process == false and s.state == "waiting" and among(name, reachable(s)) {
+            s.def.wrong := f"{name}: it waits for {str.join(s.def.after, ", ")}, which in the end waits for it"
+            say(s.def.wrong)
+            change(s, "broken")
+        }
+    }
+    return none
+}
+
+proc among(x, list) {
+    for y in list {
+        if x == y { return true }
+    }
+    return false
+}
+
+# Everything that `s` waits for, and what that waits for.
+proc reachable(s) {
+    alloc out := []
+    alloc todo := [name for name in s.def.after]
+    loop length(todo) > 0 {
+        alloc name := list_pop(todo)
+        if among(name, out) { continue }
+        append(out, name)
+        alloc o := find(name)
+        if o != false {
+            for other in o.def.after { append(todo, other) }
+        }
+    }
+    return out
+}
+
+proc let_in() {
+    try {
+        alloc h := tcp_accept(st.listener)
+        if h == false { return none }
+        if length(st.clients) >= CLIENTS {
+            tcp_close(h)
+            return none
+        }
+        tcp_nonblocking(h, true)
+        append(st.clients, {h: h, text: to_bytes([]), until: st.now + PATIENCE, open: true})
+    } except e {
+        # it has gone away again
+    }
+    return none
+}
+
+proc serve(c) {
+    alloc reply := false
+    try {
+        alloc more := tcp_read(c.h, REQUEST)
+        c.text := c.text + more
+        alloc end := -1
+        for i in 0..length(c.text) {
+            if c.text[i] == 10 {
+                end := i
+                break
+            }
+        }
+        if end < 0 {
+            if length(more) == 0 or length(c.text) >= REQUEST { c.open := false }
+            return none
+        }
+        try {
+            reply := answer(json.parse(bytes_to_string(c.text[:end])))
+        } except e {
+            reply := {ok: false, why: f"{e}"}
+        }
+        tcp_write(c.h, json.stringify(reply) + "\n")
+    } except e {
+        # whoever asked does not want to know any more
+    }
+    c.open := false
+    return none
+}
+
+# --- the beginning and the end ------------------------------------------------
+
+# Take away the files that the last run left in `dir`. There is no way to
+# remove a directory yet, so those stay, empty. A name is tried as a file
+# first: that takes away a link, and not what it leads to.
+proc empty(dir) {
+    make_dir(dir)
+    for name in read_dir(dir) {
+        alloc path := dir + "/" + name
+        try {
+            file_remove(path)
+        } except e {
+            if is_dir(path) { empty(path) }
+        }
+    }
+    return none
+}
+
+proc begin_end(how) {
+    if st.ending == "" {
+        st.ending := how
+        say(how == "reboot" ? "restarting the machine" : "switching off")
+    }
+    return none
+}
+
+# Everything has stopped.
+proc finish() {
+    say("all services have stopped")
+    for name in dict_keys(st.pipes) {
+        alloc h := int(name)
+        # the rest, unless somebody goes on and on
+        alloc n := 0
+        loop n < 16 and has_key(st.pipes, h) and length(tcp_poll([h], [], 0)[0]) > 0 {
+            hear(h)
+            n += 1
+        }
+        if has_key(st.pipes, h) { log.done(st.pipes[h], time_ms()) }
+    }
+    log.flush(0, true)
+    if not st.boot {
+        tcp_close(st.listener)
+        try { file_remove(st.root + control.SOCKET) } except e { }
+        exit(0)
+    }
+    try {
+        # the kernel writes everything out first
+        alloc f := file_open("/proc/sysrq-trigger", "w")
+        file_write(f, st.ending == "reboot" ? "b" : "o")
+        file_close(f)
+    } except e {
+        emit f"init: cannot switch the machine off: {e}"
+    }
+    loop true { sleep_ms(1000) }
+}
+
+proc patience() {
+    alloc wait := TICK
+    for s in st.all {
+        alloc at := st.now + TICK
+        if s.state == "starting" {
+            # a file that appears does not wake us
+            at := st.now + (s.def.once ? TICK : 10)
+        } elif s.state == "pausing" {
+            at := s.next
+        } elif s.state == "stopping" {
+            at := st.now + 10
+        } elif s.state == "waiting" {
+            at := may_start(s) ? st.now : at
+        }
+        if at - st.now < wait { wait := at - st.now }
+    }
+    return wait < 0 ? 0 : wait
+}
+
+proc turn() {
+    alloc reads := [int(k) for k in dict_keys(st.pipes)]
+    if st.listener != false { append(reads, st.listener) }
+    for c in st.clients { append(reads, c.h) }
+    alloc ready := tcp_poll(reads, [], patience())[0]
+    tick()
+    for h in ready {
+        if h == st.listener {
+            let_in()
+        } elif has_key(st.pipes, h) {
+            hear(h)
+        } else {
+            for c in st.clients {
+                if c.h == h { serve(c) }
+            }
+        }
+    }
+    for c in st.clients {
+        if st.now >= c.until { c.open := false }
+        if not c.open { tcp_close(c.h) }
+    }
+    st.clients := [c for c in st.clients if c.open]
+    if interrupted() > 0 {
+        begin_end("poweroff")
+    }
+    for s in st.all { advance(s) }
+    forget()
+    log.flush(time_ms(), false)
+    if st.ending != "" and wind_down() {
+        finish()
+    }
+    return none
+}
+
+proc main() {
+    if length(args) == 3 and args[1] == "--root" and args[2] != "/" {
+        st.root := args[2]
+    } elif length(args) == 2 and args[1] == "--boot" and getpid() == 1 {
+        st.boot := true
+    } else {
+        exit_with_error("init: the kernel starts this program, as process 1.\nTo try it: init --root DIR")
+    }
+    st.wall := time_ms()
+    interrupted()
+    for dir in ["/tmp", "/run"] {
+        try { empty(st.root + dir) } except e { emit f"init: {dir}: {e}" }
+    }
+    try { log.setup(st.root + "/var/log") } except e { emit f"init: /var/log: {e}" }
+    try {
+        st.listener := tcp_listen(f"unix:{st.root}{control.SOCKET}", 0)
+        chmod(st.root + control.SOCKET, 0o600)
+        tcp_nonblocking(st.listener, true)
+    } except e {
+        say(f"nobody can talk to me: {e}")
+    }
+    try {
+        reload()
+    } except e {
+        say(f"cannot read the services: {e}")
+    }
+    say(f"{length(st.all)} services")
+    alloc last := ""
+    loop true {
+        try {
+            turn()
+        } except e {
+            # once is enough, if it is the same again and again
+            if f"{e}" != last { say(f"something went wrong: {e}") }
+            last := f"{e}"
+            sleep_ms(100)
+        }
+    }
+}
+
+main()

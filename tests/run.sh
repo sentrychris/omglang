@@ -41,6 +41,7 @@ BESIDE=(
     edit
     term
     desktop
+    init
     gb
     gba
     process
