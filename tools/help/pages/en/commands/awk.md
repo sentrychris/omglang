@@ -17,7 +17,6 @@ the last.
 - `-v NAME=VALUE`: gives a variable a value before it starts
 - `-f FILE`: reads the program from a file
 - `-e PROGRAM`: another part of the program
-- `--sandbox`: starts no programs and writes no files
 - `-S`, `--sandbox`: the program starts nothing and writes no files
 - `-b`, `-c`, `-O`, `-P`, `-r`: taken for the sake of scripts, and without
   effect
