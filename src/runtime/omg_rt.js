@@ -2073,6 +2073,7 @@ const _omg_builtins = {
     tcp_close: omg_tcp_close,
     tcp_nonblocking: omg_tcp_nonblocking,
     tcp_peer: omg_tcp_peer,
+    tcp_local: omg_tcp_local,
     tcp_peer_user: omg_tcp_peer_user,
     tcp_poll: omg_tcp_poll,
     interrupted: omg_interrupted,
@@ -2277,6 +2278,9 @@ function omg_tcp_peer_user(_h) {
 }
 function omg_tcp_peer(_h) {
     omg_panic('RuntimeError', 'tcp_peer is not supported in the JS runtime');
+}
+function omg_tcp_local(_h) {
+    omg_panic('RuntimeError', 'tcp_local is not supported in the JS runtime');
 }
 function omg_tcp_poll(_reads, _writes, _timeout) {
     omg_panic('RuntimeError', 'tcp_poll is not supported in the JS runtime');

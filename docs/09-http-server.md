@@ -406,7 +406,7 @@ of socket builtins, available on every system OMG runs on:
 
 | Builtin                              | |
 | ------------------------------------ | --- |
-| `tcp_listen(host, port)`             | A listening socket. |
+| `tcp_listen(host, port)`             | A listening socket. With the port 0 the system chooses one that is free, and `tcp_local` says which. |
 | `tcp_accept(listener)`               | The next connection. |
 | `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | A connection to somewhere else. With `ms`, a `ValueError` when nobody has answered in that time; without, that can take minutes. |
 | `tcp_pair()` | `[a, b]`, two sockets that are connected with each other: what is written to one is read from the other. For a program that calls `fork()`, which then has both twice and closes one of them on each side. Not on Windows |
@@ -416,11 +416,19 @@ of socket builtins, available on every system OMG runs on:
 | `tcp_close(h)`                       | |
 | `tcp_nonblocking(h, on)`             | With it on, `tcp_accept` and `tcp_read` return `false` instead of waiting when there is nothing, and `tcp_write` sends what fits and says how much that was. |
 | `tcp_poll(reads, writes, timeout_ms)`| Wait until a socket in `reads` has something to read (or accept), or one in `writes` has room, or the time runs out. Returns `[readable, writable]`. A negative timeout waits for ever; `0` only looks. |
-| `tcp_peer(h)`                        | The other end's address: `"203.0.113.9:53012"`, or `"unix"`. |
+| `tcp_peer(h)`                        | The other end's address: `"203.0.113.9:53012"`, `"[2001:db8:0:0:0:0:0:7]:53012"`, or `"unix"`. |
+| `tcp_local(h)`                       | The address of this end, written the same way, also of a listener. |
 | `tcp_peer_user(h)`                   | Who is at the other end of a `"unix:"` connection: `{pid, uid, gid}`, as they were when it connected. The system says so, not the other program, so it is good for deciding what somebody may do. `none` for a connection over a network. Not on Windows. |
 | `interrupted()`                      | How many times the program has been asked to stop (Ctrl-C, SIGTERM) since it first called this. The first call takes those requests over: they no longer end the program, and a `tcp_poll` in progress returns early so the program can act. |
 | `file_read(h, max)`                  | The next `max` bytes of an open file, so a large file can be sent a piece at a time. `file_read(h)` still reads all that is left. |
 | `file_size(path)`, `file_mtime(path)`| A file's length in bytes, and when it was last changed (milliseconds since 1970). `file_info(path)` gives both at once, and what is there. |
+
+The host is an address, IPv4 (`"192.0.2.1"`) or IPv6 (`"2001:db8::1"`,
+without brackets; `"fe80::1%eth0"` for one that only means something on
+one network), or a name. `tcp_connect` tries all addresses that a name
+has, the IPv4 ones first. A server that listens at `"0.0.0.0"` is reached
+over IPv4 from everywhere, one at `"::"` over IPv6 and IPv4, and one at
+`"127.0.0.1"` or `"::1"` only from the same machine.
 
 A host of the form `"unix:/run/app/socket"` is not a machine but a file
 on this one: `tcp_listen("unix:" + path, 0)` makes it, and only programs

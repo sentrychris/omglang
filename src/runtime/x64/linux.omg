@@ -31,6 +31,7 @@ alloc SYS_SOCKETPAIR := 53
 alloc SYS_SENDTO := 44
 alloc SYS_BIND := 49
 alloc SYS_LISTEN := 50
+alloc SYS_GETSOCKNAME := 51
 alloc SYS_GETPEERNAME := 52
 alloc SYS_SETSOCKOPT := 54
 alloc SYS_GETSOCKOPT := 55
@@ -125,6 +126,7 @@ alloc TIOCGWINSZ := 21523
 alloc TIOCGPGRP := 21519
 alloc TIOCSPGRP := 21520
 alloc TIOCSWINSZ := 21524
+alloc SIOCGIFINDEX := 35123
 alloc TIOCGPTN := 2147767344
 alloc TIOCSPTLCK := 1074025521
 
@@ -1923,9 +1925,42 @@ proc os_pty_resize(fd, rows, cols) {
 
 # --- TCP -------------------------------------------------------------------------
 #
-# IPv4 only. A host is a dotted address, "localhost", a name listed in
+# A host is an IPv4 or an IPv6 address, "localhost", a name listed in
 # /etc/hosts, or a name the name servers of /etc/resolv.conf know: with
 # no C library to ask, the runtime asks them itself (os_dns_lookup).
+#
+# A name can have several addresses. They are collected as records of
+# ADDR_SIZE bytes, each a socket address, and in its last four bytes how
+# long that is. The IPv4 addresses come first, as in every back end.
+
+alloc ADDR_SIZE := 32
+alloc ADDR_LEN := 28                             # where the length is: 16 or 28
+alloc ADDRS_MAX := 8
+alloc os_addrs := 0
+alloc os_addrs_n := 0
+
+# Add the address at p for a port: 4 bytes of IPv4 (family 2), or 16 of
+# IPv6 (family 10) and then 4 with the number of the network card that a
+# local one belongs to.
+proc os_addr_add(family, p, port) {
+    if os_addrs_n == ADDRS_MAX {
+        return 0
+    }
+    alloc a := os_addrs + os_addrs_n * ADDR_SIZE
+    __memset(a, 0, ADDR_SIZE)
+    __poke16(a, family)
+    __poke8(a + 2, port >> 8)
+    __poke8(a + 3, port & 255)
+    if family == 2 {
+        __memcpy(a + 4, p, 4)
+        __poke32(a + ADDR_LEN, 16)
+    } else {
+        __memcpy(a + 8, p, 20)
+        __poke32(a + ADDR_LEN, 28)
+    }
+    os_addrs_n := os_addrs_n + 1
+    return 1
+}
 
 # Parse a dotted address of n bytes at p into the 4 bytes at `out`.
 proc os_parse_ipv4(p, n, out) {
@@ -1954,8 +1989,130 @@ proc os_parse_ipv4(p, n, out) {
     return i == n
 }
 
-# Look a name up in /etc/hosts; fills in `out` and returns 1 if found.
-proc os_hosts_lookup(host, out) {
+# The number of a network card, which is written behind the % of an address
+# such as fe80::1%eth0: as a name or as the number. 0 when there is none.
+proc os_card_number(p, n) {
+    if n < 1 or n > 15 {
+        return 0
+    }
+    alloc number := 0
+    alloc i := 0
+    loop i < n and __peek8(p + i) >= 48 and __peek8(p + i) <= 57 {
+        number := number * 10 + __peek8(p + i) - 48
+        i := i + 1
+    }
+    if i == n {
+        return number < 2147483648 ? number : 0
+    }
+    alloc mem := rt_alloc(40)                    # struct ifreq
+    __memset(mem, 0, 40)
+    __memcpy(mem, p, n)
+    alloc s := os_sys3(SYS_SOCKET, 2, 2 | O_CLOEXEC, 0)
+    number := 0
+    if s >= 0 {
+        if os_sys3(SYS_IOCTL, s, SIOCGIFINDEX, mem) == 0 {
+            number := __peek32(mem + 16)
+        }
+        os_close(s)
+    }
+    rt_free(mem, 40)
+    return number
+}
+
+# Parse an IPv6 address of n bytes at p into the 16 bytes at `out`, and
+# the number of its network card into the 4 behind them.
+proc os_parse_ipv6(p, n, out) {
+    __memset(out, 0, 20)
+    alloc i := 0
+    loop i < n and __peek8(p + i) != 37 {
+        i := i + 1
+    }
+    if i < n {
+        __poke32(out + 16, os_card_number(p + i + 1, n - i - 1))
+        if __peek32(out + 16) == 0 {
+            return 0
+        }
+        n := i
+    }
+    alloc at := 0                                # how many bytes there are
+    alloc gap := -1                              # and before which `::` is
+    i := 0
+    if n >= 2 and __peek8(p) == 58 and __peek8(p + 1) == 58 {
+        gap := 0
+        i := 2
+    }
+    loop i < n {
+        alloc start := i
+        alloc v := 0
+        loop i < n and i - start < 4 and os_hex_digit(__peek8(p + i)) >= 0 {
+            v := v * 16 + os_hex_digit(__peek8(p + i))
+            i := i + 1
+        }
+        if i < n and __peek8(p + i) == 46 {      # the end can be an IPv4 address
+            if at > 12 or os_parse_ipv4(p + start, n - start, out + at) == 0 {
+                return 0
+            }
+            at := at + 4
+            break
+        }
+        if i == start or at == 16 {
+            return 0
+        }
+        __poke8(out + at, v >> 8)
+        __poke8(out + at + 1, v & 255)
+        at := at + 2
+        if i == n {
+            break
+        }
+        i := i + 1
+        if __peek8(p + i - 1) != 58 or i == n {
+            return 0
+        }
+        if __peek8(p + i) == 58 {
+            if gap >= 0 {
+                return 0
+            }
+            gap := at
+            i := i + 1
+        }
+    }
+    if gap < 0 or at == 16 {
+        return gap < 0 and at == 16
+    }
+    # What is behind the `::` goes to the end.
+    alloc k := at - gap
+    loop k > 0 {
+        k := k - 1
+        alloc b := __peek8(out + gap + k)
+        __poke8(out + gap + k, 0)
+        __poke8(out + 16 - at + gap + k, b)
+    }
+    return 1
+}
+
+proc os_hex_digit(c) {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    c := c | 32
+    return c >= 97 and c <= 102 ? c - 87 : -1
+}
+
+# Add an address that is written out; 0 when it is a name.
+proc os_addr_literal(p, n, port) {
+    alloc mem := rt_alloc(24)
+    alloc r := 0
+    if os_parse_ipv4(p, n, mem) {
+        r := os_addr_add(2, mem, port)
+    } elif os_parse_ipv6(p, n, mem) {
+        r := os_addr_add(10, mem, port)
+    }
+    rt_free(mem, 24)
+    return r
+}
+
+# Add the addresses of one family that /etc/hosts has for a name.
+proc os_hosts_lookup(host, family, port) {
     alloc fd := os_sys3(SYS_OPEN, "/etc/hosts" + S_DATA, 0, 0)
     if fd < 0 {
         return 0
@@ -1965,9 +2122,9 @@ proc os_hosts_lookup(host, out) {
     alloc data := __peek64(b)
     alloc size := __peek64(b + 8)
     alloc hn := __peek64(host + S_BYTES)
-    alloc found := 0
+    alloc mem := rt_alloc(24)
     alloc at := 0
-    loop at < size and found == 0 {
+    loop at < size {
         alloc end := at
         loop end < size and __peek8(data + end) != 10 {
             end := end + 1
@@ -1978,7 +2135,7 @@ proc os_hosts_lookup(host, out) {
             i := i + 1
         }
         alloc addr_end := i
-        loop i < end and __peek8(data + i) != 35 and found == 0 {
+        loop i < end and __peek8(data + i) != 35 {
             loop i < end and rt_is_space(__peek8(data + i)) {
                 i := i + 1
             }
@@ -1987,14 +2144,20 @@ proc os_hosts_lookup(host, out) {
                 i := i + 1
             }
             if i - start == hn and hn > 0 and __memcmp(data + start, host + S_DATA, hn) == 0 {
-                found := os_parse_ipv4(data + at, addr_end - at, out)
+                if family == 2 and os_parse_ipv4(data + at, addr_end - at, mem) {
+                    os_addr_add(2, mem, port)
+                } elif family == 10 and os_parse_ipv6(data + at, addr_end - at, mem) {
+                    os_addr_add(10, mem, port)
+                }
+                break
             }
         }
         at := end + 1
     }
+    rt_free(mem, 24)
     rt_free(data, __peek64(b + 16))
     rt_free(b, 24)
-    return found
+    return 0
 }
 
 # n random bytes at p, from the kernel. 0, or a negative errno.
@@ -2017,9 +2180,10 @@ proc os_random(p, n) {
 #
 # A name that is not in /etc/hosts is asked of a name server, in the
 # way RFC 1035 lays down: one UDP packet to port 53 that holds the name
-# and the kind of record wanted (A, an IPv4 address), and one packet
-# back with the answers. The servers to ask are the "nameserver" lines
-# of /etc/resolv.conf, as for every other program on the system.
+# and the kind of record wanted (A, an IPv4 address, or AAAA, an IPv6
+# one), and one packet back with the answers. The servers to ask are the
+# "nameserver" lines of /etc/resolv.conf, as for every other program on
+# the system.
 
 alloc DNS_WAIT_MS := 2000
 
@@ -2039,18 +2203,21 @@ proc os_dns_skip(p, n, at) {
     return -1
 }
 
-# Ask the name server whose address is the 4 bytes at `server` for the
-# IPv4 address of `host`. 1, and the address at out, when it has one;
-# -1 when it says there is no such name or no address for it; 0 when
-# no usable answer came, and another server may be worth asking.
-proc os_dns_ask(server, host, out) {
+alloc DNS_FOUND := 1
+alloc DNS_NONE := -1                             # the name has no such address
+alloc DNS_NO_NAME := -2                          # there is no such name
+alloc DNS_NO_ANSWER := 0                         # and another server may be worth asking
+
+# Ask the name server at the address `server` (as in os_addrs) for the
+# addresses of `host` in one family, and add them.
+proc os_dns_ask(server, host, family, port) {
     alloc hn := __peek64(host + S_BYTES)
     if hn < 1 or hn > 253 {
-        return -1
+        return DNS_NO_NAME
     }
     alloc m := rt_alloc(2560)
     alloc pfd := m + 512
-    alloc sa := m + 528
+    alloc one := m + 520                         # an address, with room for a network card
     alloc rep := m + 544
     __memset(m, 0, 544)
     os_random(m, 2)                              # the number of this question
@@ -2076,21 +2243,20 @@ proc os_dns_ask(server, host, out) {
     }
     if bad {
         rt_free(m, 2560)
-        return -1
+        return DNS_NO_NAME
     }
-    __poke8(p + 2, 1)                            # type A
+    alloc wanted := family == 2 ? 1 : 28         # type A or AAAA
+    alloc bytes := family == 2 ? 4 : 16
+    __poke8(p + 2, wanted)
     __poke8(p + 4, 1)                            # class IN
     alloc qlen := p + 5 - m
-    alloc s := os_sys3(SYS_SOCKET, 2, 2, 0)      # AF_INET, SOCK_DGRAM
+    alloc s := os_sys3(SYS_SOCKET, __peek16(server), 2 | O_CLOEXEC, 0)      # SOCK_DGRAM
     if s < 0 {
         rt_free(m, 2560)
-        return 0
+        return DNS_NO_ANSWER
     }
-    __poke16(sa, 2)
-    __poke8(sa + 3, 53)
-    __memcpy(sa + 4, server, 4)
-    alloc result := 0
-    if os_sys3(SYS_CONNECT, s, sa, 16) == 0 and __syscall(SYS_SENDTO, s, m, qlen, 16384, 0, 0) == qlen {
+    alloc result := DNS_NO_ANSWER
+    if os_sys3(SYS_CONNECT, s, server, __peek32(server + ADDR_LEN)) == 0 and __syscall(SYS_SENDTO, s, m, qlen, 16384, 0, 0) == qlen {
         alloc until := os_clock_ms() + DNS_WAIT_MS
         alloc waiting := 1
         loop waiting {
@@ -2119,7 +2285,7 @@ proc os_dns_ask(server, host, out) {
             waiting := 0
             alloc rcode := __peek8(rep + 3) & 15
             if rcode == 3 {
-                result := -1
+                result := DNS_NO_NAME
                 break
             }
             if rcode != 0 {
@@ -2135,7 +2301,7 @@ proc os_dns_ask(server, host, out) {
                 }
                 questions := questions - 1
             }
-            result := -1
+            result := DNS_NONE
             loop answers > 0 and at >= 0 {
                 at := os_dns_skip(rep, n, at)
                 if at < 0 or at + 10 > n {
@@ -2147,10 +2313,10 @@ proc os_dns_ask(server, host, out) {
                 if at + size > n {
                     break
                 }
-                if kind == 1 and size == 4 {
-                    __memcpy(out, rep + at, 4)
-                    result := 1
-                    break
+                if kind == wanted and size == bytes {
+                    __memcpy(one, rep + at, bytes)
+                    os_addr_add(family, one, port)
+                    result := DNS_FOUND
                 }
                 at := at + size
                 answers := answers - 1
@@ -2163,10 +2329,15 @@ proc os_dns_ask(server, host, out) {
 }
 
 # Look a name up with the name servers of /etc/resolv.conf (127.0.0.1
-# when it names none); fills in `out` and returns 1 if found.
-proc os_dns_lookup(host, out) {
-    alloc servers := rt_alloc(16)
-    alloc count := 0
+# when it names none), and add its addresses of one family. What the last
+# one said, as from os_dns_ask.
+proc os_dns_lookup(host, family, port) {
+    # The servers are addresses like the ones they are asked for.
+    alloc found := os_addrs
+    alloc found_n := os_addrs_n
+    alloc servers := rt_alloc(ADDRS_MAX * ADDR_SIZE)
+    os_addrs := servers
+    os_addrs_n := 0
     alloc fd := os_sys3(SYS_OPEN, "/etc/resolv.conf" + S_DATA, 0, 0)
     if fd >= 0 {
         alloc b := rt_read_all(fd)
@@ -2179,7 +2350,7 @@ proc os_dns_lookup(host, out) {
             loop end < size and __peek8(data + end) != 10 {
                 end := end + 1
             }
-            if end - at > 11 and count < 3 and __memcmp(data + at, "nameserver" + S_DATA, 10) == 0 and rt_is_space(__peek8(data + at + 10)) {
+            if end - at > 11 and os_addrs_n < 3 and __memcmp(data + at, "nameserver" + S_DATA, 10) == 0 and rt_is_space(__peek8(data + at + 10)) {
                 alloc i := at + 10
                 loop i < end and rt_is_space(__peek8(data + i)) {
                     i := i + 1
@@ -2188,77 +2359,87 @@ proc os_dns_lookup(host, out) {
                 loop stop < end and rt_is_space(__peek8(data + stop)) == 0 {
                     stop := stop + 1
                 }
-                if os_parse_ipv4(data + i, stop - i, servers + count * 4) {
-                    count := count + 1
-                }
+                os_addr_literal(data + i, stop - i, 53)
             }
             at := end + 1
         }
         rt_free(data, __peek64(b + 16))
         rt_free(b, 24)
     }
-    if count == 0 {
-        __poke32(servers, 16777343)              # 127.0.0.1
-        count := 1
+    if os_addrs_n == 0 {
+        os_addr_literal("127.0.0.1" + S_DATA, 9, 53)
     }
-    alloc found := 0
+    alloc count := os_addrs_n
+    os_addrs := found
+    os_addrs_n := found_n
+    alloc said := DNS_NO_ANSWER
     alloc round := 0
-    loop round < 2 and found == 0 {
+    loop round < 2 and said == DNS_NO_ANSWER {
         alloc k := 0
-        loop k < count and found == 0 {
-            found := os_dns_ask(servers + k * 4, host, out)
+        loop k < count and said == DNS_NO_ANSWER {
+            said := os_dns_ask(servers + k * ADDR_SIZE, host, family, port)
             k := k + 1
         }
         round := round + 1
     }
-    rt_free(servers, 16)
-    return found == 1
+    rt_free(servers, ADDRS_MAX * ADDR_SIZE)
+    return said
 }
 
-# A 16-byte IPv4 socket address for host and port, or 0.
-proc os_sockaddr(host, port) {
+# Collect the addresses of a host in os_addrs. Returns 1 when its IPv6
+# addresses were not asked for: they are only wanted when there is no
+# connection to one of the others, and asking takes time.
+proc os_find_host(host, port) {
+    if os_addrs == 0 {
+        os_addrs := rt_alloc(ADDRS_MAX * ADDR_SIZE)
+    }
+    os_addrs_n := 0
     if rt_str_has_nul(host) {
         return 0
     }
-    alloc sa := rt_alloc(16)
-    __memset(sa, 0, 16)
-    __poke16(sa, 2)                              # AF_INET
-    __poke8(sa + 2, port >> 8)
-    __poke8(sa + 3, port & 255)
     alloc n := __peek64(host + S_BYTES)
     if n == 0 {
-        return sa
+        return 0
     }
-    if os_parse_ipv4(host + S_DATA, n, sa + 4) {
-        return sa
+    if os_addr_literal(host + S_DATA, n, port) {
+        return 0
     }
     if rt_str_eq(host, "localhost") {
-        __poke8(sa + 4, 127)
-        __poke8(sa + 7, 1)
-        return sa
+        os_addr_literal("127.0.0.1" + S_DATA, 9, port)
+        os_addr_literal("::1" + S_DATA, 3, port)
+        return 0
     }
-    if os_hosts_lookup(host, sa + 4) {
-        return sa
+    os_hosts_lookup(host, 2, port)
+    os_hosts_lookup(host, 10, port)
+    if os_addrs_n > 0 {
+        return 0
     }
-    if os_dns_lookup(host, sa + 4) {
-        return sa
+    alloc said := os_dns_lookup(host, 2, port)
+    if said == DNS_NONE {
+        os_dns_lookup(host, 10, port)
     }
-    rt_free(sa, 16)
-    return 0
+    return said == DNS_FOUND
 }
 
 proc os_tcp_listen(host, port) {
-    alloc sa := os_sockaddr(host, port)
-    if sa == 0 {
+    # No name is every address of this machine.
+    os_find_host(__peek64(host + S_BYTES) == 0 ? "0.0.0.0" : host, port)
+    if os_addrs_n == 0 {
         return 0 - E_NO_HOST
     }
-    alloc s := os_sys3(SYS_SOCKET, 2, 1 | O_CLOEXEC, 0)
+    alloc s := os_sys3(SYS_SOCKET, __peek16(os_addrs), 1 | O_CLOEXEC, 0)
     if s >= 0 {
-        alloc one := rt_alloc(16)
-        __poke32(one, 1)
-        __syscall(SYS_SETSOCKOPT, s, 1, 2, one, 4, 0)       # SO_REUSEADDR
-        rt_free(one, 16)
-        alloc r := os_sys3(SYS_BIND, s, sa, 16)
+        alloc cell := rt_alloc(16)
+        __poke32(cell, 1)
+        __syscall(SYS_SETSOCKOPT, s, 1, 2, cell, 4, 0)      # SO_REUSEADDR
+        if __peek16(os_addrs) == 10 {
+            # "::" takes IPv4 connections as well, whatever the system does
+            # when it is not told.
+            __poke32(cell, 0)
+            __syscall(SYS_SETSOCKOPT, s, 41, 26, cell, 4, 0)      # IPV6_V6ONLY
+        }
+        rt_free(cell, 16)
+        alloc r := os_sys3(SYS_BIND, s, os_addrs, __peek32(os_addrs + ADDR_LEN))
         if r == 0 {
             r := os_sys2(SYS_LISTEN, s, 511)
         }
@@ -2267,7 +2448,6 @@ proc os_tcp_listen(host, port) {
             s := r
         }
     }
-    rt_free(sa, 16)
     return s
 }
 
@@ -2449,35 +2629,64 @@ proc os_connected(s, ms) {
     return r
 }
 
-# Connect, in at most `ms` milliseconds unless that is negative.
+# Connect, in at most `ms` milliseconds unless that is negative. The
+# addresses of the host are tried one after the other.
 proc os_tcp_connect(host, port, ms) {
-    alloc sa := os_sockaddr(host, port)
-    if sa == 0 {
-        return 0 - E_NO_HOST
+    alloc more := os_find_host(host, port)
+    if ms > 2147483647 {
+        ms := -1
     }
-    alloc s := os_sys3(SYS_SOCKET, 2, 1 | O_CLOEXEC, 0)
-    if s >= 0 {
-        if ms > 2147483647 {
-            ms := -1
-        }
+    alloc end := os_clock_ms() + ms
+    alloc s := 0 - E_NO_HOST
+    alloc i := 0
+    loop i < os_addrs_n {
+        alloc left := ms
         if ms >= 0 {
-            os_tcp_nonblocking(s, 1)
+            left := end - os_clock_ms()
+            if left <= 0 and i > 0 {
+                return s                         # the time is up
+            }
+            if left < 0 {
+                left := 0
+            }
         }
-        alloc r := os_sys3(SYS_CONNECT, s, sa, 16)
-        if r == 0 - EINPROGRESS {
-            r := os_connected(s, ms)
+        s := os_connect_to(os_addrs + i * ADDR_SIZE, left)
+        if s >= 0 {
+            return s
         }
-        if ms >= 0 {
-            os_tcp_nonblocking(s, 0)
-        }
-        if r < 0 {
-            os_close(s)
-            s := r
-        } else {
-            os_tcp_tune(s)
+        i := i + 1
+        if i == os_addrs_n and more {
+            # Looking up a name does not count.
+            alloc from := os_clock_ms()
+            os_dns_lookup(host, 10, port)
+            end := end + os_clock_ms() - from
+            more := 0
         }
     }
-    rt_free(sa, 16)
+    return s
+}
+
+# A connection to one address, or a negative errno.
+proc os_connect_to(a, ms) {
+    alloc s := os_sys3(SYS_SOCKET, __peek16(a), 1 | O_CLOEXEC, 0)
+    if s < 0 {
+        return s
+    }
+    if ms >= 0 {
+        os_tcp_nonblocking(s, 1)
+    }
+    alloc r := os_sys3(SYS_CONNECT, s, a, __peek32(a + ADDR_LEN))
+    if r == 0 - EINPROGRESS {
+        r := os_connected(s, ms)
+    }
+    if ms >= 0 {
+        os_tcp_nonblocking(s, 0)
+    }
+    if r < 0 {
+        os_close(s)
+        return r
+    }
+    os_tcp_tune(s)
     return s
 }
 
@@ -2530,12 +2739,13 @@ proc os_tcp_nonblocking(s, on) {
     return os_sys3(SYS_FCNTL, s, 4, fl)                     # F_SETFL
 }
 
-# The other end of a connection as text (see rt_peer_v4), or 0.
-proc os_tcp_peer(s) {
+# The other end of a connection as text (see rt_peer_v4), or this end of
+# a socket with a true `own`. 0 when there is none.
+proc os_tcp_name(s, own) {
     alloc sa := rt_alloc(32)
     __memset(sa, 0, 32)
     __poke32(sa + 28, 28)
-    alloc r := os_sys3(SYS_GETPEERNAME, s, sa, sa + 28)
+    alloc r := os_sys3(own ? SYS_GETSOCKNAME : SYS_GETPEERNAME, s, sa, sa + 28)
     alloc text := 0
     alloc port := __peek8(sa + 2) * 256 + __peek8(sa + 3)
     if r == 0 and __peek16(sa) == 2 {                       # AF_INET
