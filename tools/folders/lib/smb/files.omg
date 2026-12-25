@@ -1,0 +1,505 @@
+;;;omg
+
+# tools/folders/lib/smb/files.omg: a shared folder of Windows, a NAS or Samba
+#
+#     alloc f := files.Files(link, "2026/may")         # a directory of the share, "" for all
+#
+# What this answers is in ../tree.omg. Such servers think as Windows does, and here is where
+# that becomes what programs expect:
+#
+# - A file has no owner and no rights, only a mark that it must not be written. All others
+#   that a program sets are taken for done.
+# - What is open cannot be removed or replaced. Then the open file gets a name of its own,
+#   .omg-gone-..., and goes away when it is closed. Nobody here sees these names.
+# - Links: those of Windows and WSL are read. New ones are written as Linux and macOS do it
+#   for such servers: a small file that says so, which only they understand.
+
+import "../../../lib/fuse.omg" as fuse
+import "link.omg" as link
+import "sums.omg" as sums
+import "wire.omg" as wire
+
+# access
+alloc READ_DATA := 1
+alloc WRITE_DATA := 6               # and append
+alloc READ_ABOUT := 0x80
+alloc WRITE_ABOUT := 0x100
+alloc REMOVE := 0x10000
+alloc WAITS := 0x100000
+
+# if it is there or not
+alloc OPEN := 1
+alloc NEW := 2
+alloc OPEN_OR_NEW := 3
+
+# options
+alloc DIRECTORY := 1
+alloc NO_DIRECTORY := 0x40
+alloc ITSELF := 0x200000            # a link, and not where it leads
+
+# marks of a file
+alloc READ_ONLY := 1
+alloc IS_DIR := 0x10
+alloc ORDINARY := 0x80
+alloc SPECIAL := 0x400
+
+alloc LINK_OF_WINDOWS := 0xA000000C
+alloc PLACE_OF_WINDOWS := 0xA0000003        # a directory that is another one, or a disk
+alloc LINK_OF_WSL := 0xA000001D
+alloc OF_NFS := 0x80000014
+alloc ODD := [0x80000023, 0x80000024, 0x80000025, 0x80000026]      # sockets, pipes and devices of WSL
+
+alloc SAME := bytes_repeat(255, 16)         # the file that the question before has opened
+alloc LINK_SIZE := 1067
+alloc GONE := ".omg-gone-"
+
+class Files {
+    proc init(l, base) {
+        self.l := l
+        self.base := base
+        self.handles := {}              # open files, by path
+        self.count := 0
+    }
+
+    proc _path(p) { return self.base == "" ? p : p == "" ? self.base : self.base + "/" + p }
+
+    # --- questions ---
+
+    # `path` as the bytes of a name, or none after telling that it cannot be one.
+    proc _name(path, then) {
+        try { return wire.path16(self._path(path)) } except e {
+            then(fuse.EINVAL, none)
+            return none
+        }
+    }
+    # Several, the first of which opens a file. `then(fault, answers)`: the first one that went
+    # wrong counts. When all is well or not, CLOSE at the end is always done.
+    proc _ask(list, then) { return self.l.ask(list, proc(a) { return then(_first(a), a) }) }
+
+    # --- what is known of a file ---
+
+    proc about(path, then) {
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        return self.l.ask([_open(name, READ_ABOUT, OPEN, ITSELF, 0), _close(SAME)], proc(a) {
+            alloc [status, m] := a[0]
+            if status != 0 { return then(_fault(status), none) }
+            return self._more(path, _of_open(m), then)
+        })
+    }
+    # Something special, or as large as a link: that has to be looked at.
+    proc _more(path, a, then) {
+        if a.marks & SPECIAL != 0 {
+            return self._special(path, proc(s) { return then(0, s == none ? _plain(a) : {**_plain(a), **s}) })
+        }
+        if a.marks & IS_DIR == 0 and a.size == LINK_SIZE {
+            return self._written_link(path, proc(t) { return then(0, t == none ? _plain(a) : {**_plain(a), kind: "link", mode: 0o777, size: length(t)}) })
+        }
+        return then(0, _plain(a))
+    }
+    # What is behind such a mark: {kind, ...} for a link or something odd, none for all that
+    # can be used like any other file. `target` is there for a link.
+    proc _special(path, then) {
+        alloc name := wire.path16(self._path(path))
+        return self.l.ask([_open(name, READ_ABOUT, OPEN, ITSELF, 0), [link.IOCTL, link.control(0x000900A8, SAME, to_bytes([]), 16384)], _close(SAME)], proc(a) {
+            if a[0][0] != 0 or a[1][0] != 0 { return then(none) }
+            try { return then(_behind(link.controlled(a[1][1]))) } except e { return then(none) }
+        })
+    }
+    # Where a link leads that is a file for this server, or none if it is only a file.
+    proc _written_link(path, then) {
+        alloc name := wire.path16(self._path(path))
+        return self.l.ask([_open(name, READ_DATA | READ_ABOUT, OPEN, ITSELF, 0), _read(SAME, 0, LINK_SIZE), _close(SAME)], proc(a) {
+            if a[0][0] != 0 or a[1][0] != 0 { return then(none) }
+            return then(_target(_data(a[1][1])))
+        })
+    }
+
+    proc link_of(path, then) {
+        return self._special(path, proc(s) {
+            if s != none and has_key(s, "target") { return then(0, s.target) }
+            return self._written_link(path, proc(t) { return t == none ? then(fuse.EINVAL, none) : then(0, bytes_to_string(t)) })
+        })
+    }
+
+    proc list(path, then) {
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        alloc most := self.l.most.list
+        alloc o := {path: path, out: [], looks: [], then: then, most: most}
+        return self.l.ask([_open(name, READ_DATA | READ_ABOUT | WAITS, OPEN, DIRECTORY, 0), _list(SAME, most)], proc(a) {
+            return a[0][0] != 0 ? then(_fault(a[0][0]), none) : self._page(o, _id(a[0][1]), a[1])
+        })
+    }
+    # Some names, and then the next ones.
+    proc _page(o, h, a) {
+        alloc [status, m] := a
+        if status == 0 {
+            try { _names(m, o.out, o.looks) } except e { return self.l.fail("the server's answer makes no sense") }
+            return self.l.ask([_list(h, o.most)], proc(b) { return self._page(o, h, b[0]) })
+        }
+        self.l.ask([_close(h)], proc(b) { return none })
+        # no more, or nothing at all
+        if status != 0x80000006 and status != 0xC000000F { return o.then(_fault(status), none) }
+        alloc left := [length(o.looks)]
+        if left[0] == 0 { return o.then(0, o.out) }
+        for e in o.looks {
+            self._more(o.path == "" ? e.name : o.path + "/" + e.name, e.raw, proc(fault, found) {
+                for key, v in found { e.about[key] := v }
+                left[0] -= 1
+                return left[0] == 0 ? o.then(0, o.out) : none
+            })
+        }
+        return none
+    }
+
+    proc space(then) {
+        alloc name := wire.path16(self.base)
+        return self._ask([_open(name, READ_ABOUT, OPEN, 0, 0), [link.QUERY, _query(2, 7, 32)], _close(SAME)], proc(fault, a) {
+            if fault != 0 { return then(fault, none) }
+            alloc b := _info(a[1][1])
+            alloc unit := wire.u32(b, 24) * wire.u32(b, 28)
+            alloc [total, ours, free] := [wire.u64(b, 0), wire.u64(b, 8), wire.u64(b, 16)]
+            return then(0, {total: total * unit, used: (total - free) * unit, free: ours * unit, files: 0, files_free: 0})
+        })
+    }
+
+    # --- open files ---
+
+    proc open(path, how, then) {
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        alloc access := READ_ABOUT | WAITS | (how.read ? READ_DATA : 0) | (how.write ? WRITE_DATA | WRITE_ABOUT : 0) | (how.empty ? 2 : 0)
+        alloc marks := how.create and how.mode & 0o200 == 0 ? READ_ONLY : ORDINARY
+        alloc list := [_open(name, access, how.create ? how.new ? NEW : OPEN_OR_NEW : OPEN, NO_DIRECTORY, marks)]
+        if how.empty { append(list, _set(20, wire.Out().u64(0).bytes(), SAME)) }
+        return self.l.ask(list, proc(a) {
+            alloc [status, m] := a[0]
+            if status != 0 { return then(_fault(status), none) }
+            alloc h := {id: _id(m), path: path, write: how.write, gone: false}
+            if how.empty and a[1][0] != 0 {
+                self.l.ask([_close(h.id)], proc(b) { return none })
+                return then(_fault(a[1][0]), none)
+            }
+            if not has_key(self.handles, path) { self.handles[path] := [] }
+            append(self.handles[path], h)
+            alloc b := _plain(_of_open(m))
+            if how.empty { b.size := 0 }
+            return then(0, [h, b])
+        })
+    }
+    proc close(h, then) {
+        alloc left := [x for x in self.handles[h.path] if x.id != h.id]
+        if length(left) == 0 { dict_delete(self.handles, h.path) } else { self.handles[h.path] := left }
+        return self._ask([_close(h.id)], proc(fault, a) { return then(fault, none) })
+    }
+    proc sync(h, then) {
+        # only who may write can ask for that
+        alloc w := none
+        for x in self.handles[h.path] { if x.write { w := x } }
+        if w == none { return then(0, none) }
+        return self._ask([[link.FLUSH, wire.Out().u16(24).zeros(6).plain(w.id).bytes()]], proc(fault, a) { return then(fault, none) })
+    }
+
+    proc read(h, at, n, then) {
+        alloc piece := self.l.most.read
+        alloc many := (n + piece - 1) // piece
+        alloc parts := [none for k in 0..many]
+        alloc [left, bad] := [many, 0]
+        if many == 0 { return then(0, to_bytes([])) }
+        for k in 0..many {
+            alloc size := n - k * piece < piece ? n - k * piece : piece
+            self.l.ask([[*_read(h.id, at + k * piece, size), size]], proc(a) {
+                left -= 1
+                alloc [status, m] := a[0]
+                if status == 0 { parts[k] := _data(m) } elif status != 0xC0000011 { bad := _fault(status) }
+                if left > 0 { return none }
+                if bad != 0 { return then(bad, none) }
+                # up to the first one that is not full: that is where the file ends
+                alloc all := []
+                for p in parts {
+                    if p != none { append(all, p) }
+                    if p == none or length(p) < piece { break }
+                }
+                return then(0, length(all) == 0 ? to_bytes([]) : wire.joined(all))
+            })
+        }
+        return none
+    }
+    proc write(h, at, b, then) {
+        alloc piece := self.l.most.write
+        alloc many := (length(b) + piece - 1) // piece
+        alloc [left, bad] := [many, 0]
+        if many == 0 { return then(0, none) }
+        for k in 0..many {
+            alloc from := k * piece
+            alloc part := many == 1 ? b : b[from:from + piece < length(b) ? from + piece : length(b)]
+            self.l.ask([_write(h.id, at + from, part)], proc(a) {
+                left -= 1
+                alloc [status, m] := a[0]
+                if status != 0 { bad := _fault(status) } elif wire.u32(wire.cut(m, 68, 4), 0) != length(part) { bad := fuse.ENOSPC }
+                return left > 0 ? none : then(bad, none)
+            })
+        }
+        return none
+    }
+
+    # --- changes ---
+
+    proc set(path, h, want, then) {
+        # an open file that has lost its name can only be reached this way
+        if h != none and (h.gone or has_key(want, "size")) and h.write { return self._set_open(h, want, then) }
+        if has_key(want, "link") { return self.about(path, then) }
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        # Not to be written is a mark like others, which have to stay.
+        if has_key(want, "mode") and not has_key(want, "marks") {
+            return self._marks(name, proc(fault, marks) {
+                if fault != 0 { return then(fault, none) }
+                alloc new := want.mode & 0o222 == 0 ? marks | READ_ONLY : marks & ~READ_ONLY
+                return self.set(path, h, {**want, marks: new == 0 ? ORDINARY : new}, then)
+            })
+        }
+        alloc access := READ_ABOUT | WRITE_ABOUT | WAITS | (has_key(want, "size") ? 2 : 0)
+        alloc list := [_open(name, access, OPEN, has_key(want, "size") ? NO_DIRECTORY : 0, 0)]
+        for s in _changes(want, SAME) { append(list, s) }
+        return self._ask([*list, [link.QUERY, _query(1, 34, 56)], _close(SAME)], proc(fault, a) {
+            if fault != 0 { return then(fault, none) }
+            return self._more(path, _of_query(_info(a[length(a) - 2][1])), then)
+        })
+    }
+    proc _set_open(h, want, then) {
+        return self._ask([*_changes(want, h.id), [link.QUERY, _query_of(1, 34, 56, h.id)]], proc(fault, a) {
+            return then(fault, fault == 0 ? _plain(_of_query(_info(a[length(a) - 1][1]))) : none)
+        })
+    }
+    proc _marks(name, then) {
+        return self._ask([_open(name, READ_ABOUT, OPEN, ITSELF, 0), _close(SAME)], proc(fault, a) { return then(fault, fault == 0 ? _of_open(a[0][1]).marks & 0x37 : none) })
+    }
+
+    proc make_dir(path, mode, then) {
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        return self._ask([_open(name, READ_ABOUT, NEW, DIRECTORY, 0), _close(SAME)], proc(fault, a) { return then(fault, fault == 0 ? _plain(_of_open(a[0][1])) : none) })
+    }
+    proc make_link(path, target, then) {
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        alloc t := string_bytes(target)
+        if length(t) > 1024 { return then(fuse.ENAMETOOLONG, none) }
+        alloc b := bytes_repeat(32, LINK_SIZE)
+        alloc sum := ""
+        for c in sums.md5(t) { sum += "0123456789abcdef"[c >> 4] + "0123456789abcdef"[c & 15] }
+        alloc n := length(t)
+        alloc head := string_bytes(f"XSym\n{n // 1000}{n // 100 % 10}{n // 10 % 10}{n % 10}\n{sum}\n") + t
+        bytes_copy(head, 0, b, 0, length(head))
+        if n < 1024 { b[length(head)] := 10 }
+        return self._ask([_open(name, READ_ABOUT | WRITE_DATA, NEW, NO_DIRECTORY, ORDINARY), _write(SAME, 0, b), _close(SAME)], proc(fault, a) {
+            return then(fault, fault == 0 ? {**_plain(_of_open(a[0][1])), kind: "link", mode: 0o777, size: n} : none)
+        })
+    }
+
+    proc remove(path, then) {
+        if has_key(self.handles, path) { return self._put_away(path, then) }
+        return self._remove(path, NO_DIRECTORY, true, then)
+    }
+    proc remove_dir(path, then) { return self._remove(path, DIRECTORY, true, then) }
+    proc _remove(path, option, again, then) {
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        return self.l.ask([_open(name, REMOVE, OPEN, option | ITSELF, 0), _set(13, to_bytes([1]), SAME), _close(SAME)], proc(a) {
+            alloc fault := _first(a)
+            alloc status := a[0][0] != 0 ? a[0][0] : a[1][0]
+            # Here the mark says whether a file may be written, and not whether it may go.
+            if status == 0xC0000121 and again {
+                return self._ask([_open(name, WRITE_ABOUT, OPEN, ITSELF, 0), *_changes({marks: ORDINARY}, SAME), _close(SAME)], proc(f, b) {
+                    return f != 0 ? then(fuse.EACCES, none) : self._remove(path, option, false, then)
+                })
+            }
+            return then(fault, none)
+        })
+    }
+    # Somebody here has it open: it goes on under another name until that is over.
+    proc _put_away(path, then) {
+        self.count += 1
+        alloc digits := ""
+        for b in random_bytes(6) { digits += "0123456789abcdef"[b >> 4] + "0123456789abcdef"[b & 15] }
+        alloc slash := length(path) - 1
+        loop slash >= 0 and path[slash] != "/" { slash -= 1 }
+        alloc aside := path[:slash + 1] + GONE + digits
+        alloc name := self._name(path, then)
+        if name == none { return none }
+        return self._ask([_open(name, REMOVE | WAITS, OPEN, NO_DIRECTORY | ITSELF, 0), _set(10, _new_name(wire.path16(self._path(aside)), false), SAME), _set(13, to_bytes([1]), SAME), _close(SAME)], proc(fault, a) {
+            if fault == 0 and has_key(self.handles, path) {
+                for h in self.handles[path] {
+                    h.gone := true
+                    h.path := aside
+                }
+                self.handles[aside] := self.handles[path]
+                dict_delete(self.handles, path)
+            }
+            return then(fault, none)
+        })
+    }
+
+    proc rename(from, to, keep, then) { return self._rename(from, to, keep, true, then) }
+    proc _rename(from, to, keep, again, then) {
+        alloc name := self._name(from, then)
+        if name == none { return none }
+        alloc new := self._name(to, then)
+        if new == none { return none }
+        return self.l.ask([_open(name, REMOVE | READ_ABOUT | WAITS, OPEN, ITSELF, 0), _set(10, _new_name(new, not keep), SAME), _close(SAME)], proc(a) {
+            alloc fault := _first(a)
+            if fault == 0 {
+                self._moved(from, to)
+                return then(0, none)
+            }
+            # A directory with open files in it stays where it is.
+            if fault == fuse.EACCES { for p in dict_keys(self.handles) { if p[:length(from) + 1] == from + "/" { return then(fuse.EBUSY, none) } } }
+            if a[0][0] != 0 or keep or not again or fault != fuse.EACCES and fault != fuse.EEXIST and fault != fuse.EBUSY { return then(fault, none) }
+            # Windows does not replace a directory, nor what is open.
+            return self.about(to, proc(f, there) {
+                if f != 0 { return then(fault, none) }
+                alloc is_dir := _of_open(a[0][1]).marks & IS_DIR != 0
+                if there.kind == "dir" and not is_dir { return then(fuse.EISDIR, none) }
+                if there.kind != "dir" and is_dir { return then(fuse.ENOTDIR, none) }
+                if there.kind != "dir" and not has_key(self.handles, to) and there.mode & 0o200 != 0 { return then(fault, none) }
+                alloc go_on := proc(f, v) { return f != 0 ? then(f, none) : self._rename(from, to, keep, false, then) }
+                return there.kind == "dir" ? self.remove_dir(to, go_on) : self.remove(to, go_on)
+            })
+        })
+    }
+    proc _moved(from, to) {
+        for p in dict_keys(self.handles) {
+            if p != from and p[:length(from) + 1] != from + "/" { continue }
+            alloc new := to + p[length(from):]
+            alloc list := self.handles[p]
+            for h in list { h.path := new }
+            dict_delete(self.handles, p)
+            self.handles[new] := has_key(self.handles, new) ? self.handles[new] + list : list
+        }
+        return none
+    }
+}
+
+# --- questions, as link.ask takes them -----------------------------------------------------------
+
+proc _open(name, access, there, options, marks) {
+    alloc n := length(name)
+    alloc o := wire.Out().u16(57).u8(0).u8(0).u32(2).zeros(16).u32(access).u32(marks).u32(7).u32(there).u32(options)
+    return [link.CREATE, o.u16(120).u16(n).u32(0).u32(0).plain(name).zeros(n == 0 ? 1 : 0).bytes()]
+}
+proc _close(id) { return [link.CLOSE, wire.Out().u16(24).zeros(6).plain(id).bytes()] }
+proc _read(id, at, n) { return [link.READ, wire.Out().u16(49).u8(0x50).u8(0).u32(n).u64(at).plain(id).u32(0).u32(0).u32(0).u32(0).u8(0).bytes()] }
+proc _write(id, at, b) { return [link.WRITE, wire.Out().u16(49).u16(112).u32(length(b)).u64(at).plain(id).zeros(16).plain(b).bytes()] }
+proc _list(id, most) { return [link.LIST, wire.Out().u16(33).u8(2).u8(0).u32(0).plain(id).u16(96).u16(2).u32(most).plain(to_bytes([42, 0])).bytes(), most] }
+proc _query_of(type, class_, most, id) { return wire.Out().u16(41).u8(type).u8(class_).u32(most).u16(104).u16(0).u32(0).u32(0).u32(0).plain(id).u8(0).bytes() }
+proc _query(type, class_, most) { return _query_of(type, class_, most, SAME) }
+proc _set(class_, b, id) { return [link.SET, wire.Out().u16(33).u8(1).u8(class_).u32(length(b)).u16(96).u16(0).u32(0).plain(id).plain(b).bytes()] }
+proc _new_name(name, replace) { return wire.Out().u8(replace ? 1 : 0).zeros(15).u32(length(name)).plain(name).zeros(length(name) < 4 ? 4 - length(name) : 0).bytes() }
+
+# {size, atime, mtime, marks} as one or two questions
+proc _changes(want, id) {
+    alloc out := []
+    if has_key(want, "size") { append(out, _set(20, wire.Out().u64(want.size).bytes(), id)) }
+    if has_key(want, "atime") or has_key(want, "mtime") or has_key(want, "marks") {
+        alloc o := wire.Out().u64(0)
+        for k in ["atime", "mtime"] { o.u64(has_key(want, k) ? wire.of_ns(want[k]) : 0) }
+        append(out, _set(4, o.u64(0).u32(has_key(want, "marks") ? want.marks : 0).u32(0).bytes(), id))
+    }
+    return out
+}
+
+# --- answers ----------------------------------------------------------------------------------
+
+proc _first(a) {
+    for [status, m] in a { if status != 0 { return _fault(status) } }
+    return 0
+}
+proc _id(m) { return wire.cut(m, 128, 16) }
+proc _info(m) { return wire.cut(m, wire.u16(wire.cut(m, 64, 8), 2), wire.u32(m, 68)) }
+proc _data(m) { return wire.cut(m, wire.cut(m, 66, 1)[0], wire.u32(wire.cut(m, 68, 4), 0)) }
+
+proc _of_open(m) {
+    if length(m) < 144 { raise("a message is shorter than it says") }
+    return {atime: wire.u64(m, 80), mtime: wire.u64(m, 88), ctime: wire.u64(m, 96), size: wire.u64(m, 112), marks: wire.u32(m, 120)}
+}
+proc _of_query(b) {
+    if length(b) < 52 { raise("a message is shorter than it says") }
+    return {atime: wire.u64(b, 8), mtime: wire.u64(b, 16), ctime: wire.u64(b, 24), size: wire.u64(b, 40), marks: wire.u32(b, 48)}
+}
+# As tree.omg has it.
+proc _plain(a) {
+    alloc is_dir := a.marks & IS_DIR != 0
+    alloc mode := is_dir ? 0o755 : a.marks & READ_ONLY != 0 ? 0o444 : 0o644
+    return {kind: is_dir ? "dir" : "file", size: is_dir ? 4096 : a.size < 0 ? 0 : a.size, mode: mode, atime: wire.to_ns(a.atime), mtime: wire.to_ns(a.mtime), ctime: wire.to_ns(a.ctime)}
+}
+
+proc _names(m, out, looks) {
+    alloc b := _info(m)
+    alloc at := 0
+    loop true {
+        alloc next := wire.u32(wire.cut(b, at, 68), 0)
+        alloc raw := {atime: wire.u64(b, at + 16), mtime: wire.u64(b, at + 24), ctime: wire.u64(b, at + 32), size: wire.u64(b, at + 40), marks: wire.u32(b, at + 56)}
+        alloc name := wire.name(wire.cut(b, at + 68, wire.u32(b, at + 60)))
+        alloc tag := wire.u32(b, at + 64)
+        # A name that leads elsewhere would make somebody open what the server wants.
+        if name != "" and name != "." and name != ".." and str_find(name, "/") < 0 and str_find(name, "\0") < 0 and name[:length(GONE)] != GONE {
+            alloc a := {**_plain(raw), name: name}
+            append(out, a)
+            if raw.marks & SPECIAL != 0 ? tag in ODD or tag in [LINK_OF_WINDOWS, PLACE_OF_WINDOWS, LINK_OF_WSL, OF_NFS] : raw.marks & IS_DIR == 0 and raw.size == LINK_SIZE {
+                append(looks, {name: name, raw: raw, about: a})
+            }
+        }
+        if next == 0 { return none }
+        at += next
+    }
+}
+
+# What a file with such a mark is: [MS-FSCC] 2.1.2.
+proc _behind(b) {
+    alloc tag := wire.u32(b, 0)
+    if tag in ODD { return {kind: "file", size: 0, odd: true} }
+    if tag == LINK_OF_WSL { return _leads(bytes_to_string(b[12:])) }
+    if tag == LINK_OF_WINDOWS or tag == PLACE_OF_WINDOWS {
+        alloc head := tag == LINK_OF_WINDOWS ? 20 : 16
+        alloc t := wire.text(wire.cut(b, head + wire.u16(b, 12), wire.u16(b, 14)))
+        if t == "" { t := wire.text(wire.cut(b, head + wire.u16(b, 8), wire.u16(b, 10))) }
+        alloc out := ""
+        for c in t { out += c == "\\" ? "/" : c }
+        return _leads(out)
+    }
+    if tag == OF_NFS {
+        # the letters of the kind the wrong way round: LNK
+        return wire.u64(b, 8) == 0x014B4E4C ? _leads(wire.text(b[16:])) : {kind: "file", size: 0, odd: true}
+    }
+    return none
+}
+proc _leads(t) { return {kind: "link", mode: 0o777, size: length(string_bytes(t)), target: t} }
+
+# The target in a file that is a link, or none if it is not one.
+proc _target(b) {
+    if length(b) != LINK_SIZE or bytes_to_string(b[:5]) != "XSym\n" or b[9] != 10 or b[42] != 10 { return none }
+    alloc n := 0
+    for c in b[5:9] {
+        if c < 48 or c > 57 { return none }
+        n := n * 10 + c - 48
+    }
+    if n < 1 or n > 1024 { return none }
+    alloc t := b[43:43 + n]
+    for i, c in sums.md5(t) { if b[10 + 2 * i] != string_bytes("0123456789abcdef")[c >> 4] or b[11 + 2 * i] != string_bytes("0123456789abcdef")[c & 15] { return none } }
+    return t
+}
+
+alloc FAULTS := {
+    "c000000f": 2, "c0000034": 2, "c000003a": 2, "c0000033": 2, "c0000039": 2, "c0000022": 13, "c0000043": 16, "c0000054": 11, "c0000035": 17,
+    "c0000101": 39, "c00000ba": 21, "c0000103": 20, "c000007f": 28, "c0000044": 122, "c0000056": 2, "c0000121": 13, "c00000a2": 30, "c0000106": 36,
+    "c00000bb": 95, "c0000010": 95, "c000000d": 22, "c0000008": 116, "c0000128": 116, "c0000236": 111, "c00000c9": 116, "c0000904": 27, "c0000061": 1, "c000019c": 95,
+    "80000005": 0, "c0000275": 22, "c000009a": 12
+}
+proc _fault(status) {
+    if status == 0 { return 0 }
+    alloc t := ""
+    for i in 0..8 { t += "0123456789abcdef"[(status >> (28 - 4 * i)) & 15] }
+    return has_key(FAULTS, t) ? FAULTS[t] : fuse.EIO
+}

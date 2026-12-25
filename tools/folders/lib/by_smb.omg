@@ -1,0 +1,166 @@
+;;;omg
+
+# tools/folders/lib/by_smb.omg: one connection to a shared folder of Windows, a NAS or Samba
+#
+#     alloc c := by_smb.BySmb(argv, {host, port, user, share, path}, on)
+#
+# As by_ssh.omg has it. `argv` starts a program that looks for the computer (reach), because
+# that can take longer than the kernel should wait.
+
+import "std/json" as json
+import "std/str" as str
+import "../../lib/fuse.omg" as fuse
+import "smb/files.omg" as files
+import "smb/link.omg" as link
+
+alloc PORT := 445
+alloc FIND := 10_000                # ms
+alloc CONNECT := 3000               # to where somebody has just answered
+alloc TURNS := 3                    # for the password
+alloc ASK_BUSY := 4000              # ms of silence, before we ask whether somebody is there
+alloc ASK_IDLE := 30_000            # the same while nothing is going on
+alloc GONE := 6000                  # and without an answer to that
+
+# The program that looks: says where somebody answers, or why nobody does.
+proc reach(host, port) {
+    alloc o := {}
+    try {
+        alloc h := tcp_connect(host, port, FIND)
+        alloc p := tcp_peer(h)
+        tcp_close(h)
+        alloc end := length(p) - 1
+        loop p[end] != ":" { end -= 1 }
+        o.at := p[0] == "[" ? p[1:end - 1] : p[:end]
+    } except e {
+        alloc t := f"{e}"
+        alloc from := str_find(t, "Error: ")
+        alloc to := str_find(t, " (os error ")
+        o.failed := t[from < 0 ? 0 : from + 7:to < 0 ? length(t) : to]
+    }
+    print(json.stringify(o))
+    return none
+}
+
+class BySmb {
+    proc init(argv, where, on) {
+        self.where := where
+        self.on := on
+        self.files := none
+        self.link := none
+        self.over := false
+        self.turns := 0
+        self.asked := 0
+        self.said := []
+        self.p := process_start(argv, {stdin: "null", stdout: "pipe", group: true})
+    }
+
+    proc asks() { return self.link != none and self.link.asks() }
+    proc wants() {
+        if self.over { return [[], [], -1] }
+        if self.link == none { return [self.p == none ? [] : [self.p.stdout], [], -1] }
+        alloc [r, w, ms] := self.link.wants()
+        # While somebody types a password, or before there is anything, the server need not say
+        # that it is there.
+        if self.files != none { ms := self._silence() }
+        return [r, w, ms]
+    }
+    proc turn(r, w) {
+        if self.over { return none }
+        if self.link == none { return self.p != none and self.p.stdout in r ? self._found() : none }
+        self.link.turn(r, w)
+        if not self.over and self.files != none and self._silence() == 0 {
+            if self.asked > self.link.heard { return self.link.fail("nobody answers") }
+            self.asked := clock_ms()
+            self.link.echo()
+        }
+        return none
+    }
+    # How long until something has to be done about it that the server says nothing.
+    proc _silence() {
+        alloc l := self.link
+        alloc until := self.asked > l.heard ? self.asked + GONE : l.asks() and l.spoke > l.heard ? l.spoke + ASK_BUSY : l.heard + (l.asks() ? ASK_BUSY : ASK_IDLE)
+        alloc left := until - clock_ms()
+        return left < 0 ? 0 : left
+    }
+
+    proc _found() {
+        alloc b := tcp_read(self.p.stdout, 4096)
+        if length(b) > 0 {
+            append(self.said, bytes_to_string(b))
+            return none
+        }
+        tcp_close(self.p.stdout)
+        process_wait(self.p.process, -1)
+        self.p := none
+        alloc o := {failed: "nobody looked for it"}
+        try { o := json.parse(list_join(self.said, "")) } except e { }
+        alloc port := self.where.port ?? PORT
+        if has_key(o, "failed") { return self._lost(f"{self.where.host} port {port}: {o.failed}", true) }
+        alloc h := none
+        try { h := tcp_connect(o.at, port, CONNECT) } except e { return self._lost(f"{self.where.host} port {port}: nobody answers", true) }
+        self.link := link.Link(h, {host: self.where.host, share: self.where.share, hides: true, must: false, versions: none, ciphers: none, signs: none, old: none, **(self.where.how ?? {})}, {
+            agreed: proc() { return self._who() },
+            refused: proc(wrong, why) { return self._refused(wrong, why) },
+            begun: proc() { return self._begun() },
+            lost: proc(why, again) { return self._lost(why == "" ? "the connection has ended" : why, again) }
+        })
+        return none
+    }
+
+    # --- who somebody is ---
+
+    proc _who() {
+        if self.where.user != none { return self._password(self.where.user) }
+        return self.on.ask(f"Your name at {self.where.host} (nothing for a guest): ", false, proc(a) {
+            return a == none ? self._lost("nobody has said who wants to log in", false) : self._password(str.trim(a))
+        })
+    }
+    # ada, COMPANY\ada or ada@company.example. A guest needs no password.
+    proc _password(name) {
+        alloc at := str_find(name, "\\")
+        alloc who := at < 0 ? {user: name, domain: ""} : {user: name[at + 1:], domain: name[:at]}
+        self.who := name
+        self.link.where.must := name != "" and str.to_lower(name) != "guest"
+        if not self.link.where.must { return self.link.login({user: "guest", domain: "", password: ""}) }
+        return self.on.ask(f"Password of {name}@{self.where.host}: ", true, proc(a) {
+            if a == none { return self._lost(f"{name}@{self.where.host}: not let in", false) }
+            who.password := a
+            return self.over ? none : self.link.login(who)
+        })
+    }
+    proc _refused(wrong, why) {
+        self.turns += 1
+        if not self.link.where.must { why := f"{self.where.host} takes no guests" }
+        if not wrong or not self.link.where.must or self.turns >= TURNS { return self._lost(f"{self.who == "" ? "" : self.who + "@"}{self.where.host}: {why}", false) }
+        self.on.say("That was not it, please try again.\n")
+        return self._password(self.who)
+    }
+
+    proc _begun() {
+        alloc f := files.Files(self.link, self.where.path)
+        return f.about("", proc(fault, a) {
+            self.files := f
+            return self.on.begun(fault != 0 ? fault : a.kind == "dir" ? 0 : fuse.ENOTDIR)
+        })
+    }
+
+    # --- the end ---
+
+    proc _lost(why, again) {
+        if self.over { return none }
+        self.end()
+        return self.on.lost(why, again)
+    }
+    proc end() {
+        if self.over { return none }
+        self.over := true
+        if self.link != none { self.link.close() }
+        if self.p != none {
+            tcp_close(self.p.stdout)
+            process_kill(self.p.pid, true)
+            process_wait(self.p.process, -1)
+            self.p := none
+        }
+        return none
+    }
+}
