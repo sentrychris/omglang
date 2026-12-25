@@ -146,3 +146,24 @@ size=$(cat "$R/var/log/loud.log" "$R/var/log/loud.log.1" | wc -c)
 assert_eq "20 MB of output do not fill the disk" yes "$([ "$size" -gt 100000 ] && [ "$size" -lt 600000 ] && echo yes || echo "$size bytes")"
 assert_eq "a last line without an end is kept" "no end of line" "$(cut -c21- "$R/var/log/quiet.log")"
 
+# --- the kernel's log
+
+R="$IT/kernel"
+mkdir -p "$R/dev" "$R/proc"
+echo "5000.25 4000.00" > "$R/proc/uptime"
+printf '%s\n' '6,0,1000000,-;the first; with a semicolon' ' SUBSYSTEM=disk' '4,1,2000000,-;hot' '3,2,3000000,-;no disk' 'garbage' ';;' '30,5,x,-;odd' > "$R/dev/kmsg"
+it_start "$R"
+kill -TERM "$IT_PID"
+wait "$IT_PID"
+assert_eq "the kernel's log is kept" "the first; with a semicolon
+warning: hot
+error: no disk
+;
+odd" "$(cut -c21- "$R/var/log/kernel.log")"
+assert_eq "its times are when things happened" "1 1 " "$(
+    last=""
+    while read -r day time _; do
+        now=$(date -u -d "$day $time" +%s)
+        [ -z "$last" ] || printf '%s ' $((now - last))
+        last=$now
+    done < <(head -n 3 "$R/var/log/kernel.log"))"
