@@ -190,7 +190,9 @@ would compare all that is in them. A class can hold the names `x`, `y`,
 `role`, `name`, `value()` and `states()` are what a screen reader would
 say, with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
 `win.outline()` gives them as text for the whole window. Nothing passes
-them on to a screen reader yet; the tests read them.
+them on to a screen reader yet; the tests read them. For tests of whole
+machines [`outline.omg`](outline.omg) writes them to a file whenever they
+change.
 
 ## Testing a program
 
