@@ -27,10 +27,12 @@ alloc CO_WAITED        := 80              # how long, and the longest time, all 
 alloc CO_WAIT_MAX      := 88              # cycles of the time stamp counter
 alloc CO_ASKS          := 96              # how often others have asked it something
 alloc CO_LOOKS         := 104             # 1: it looks at CO_ASKED all the time
+alloc CO_FORGOT        := 112             # how often it has forgotten addresses: core_forget
 alloc CO_SIZE          := 128
 
 alloc ASK_LOOK         := 1               # there may be something to run, or to end
 alloc ASK_TICK         := 2               # the clock has ticked
+alloc ASK_FORGET       := 4               # the memory of the program that it runs has changed
 alloc VEC_CORE         := 0xF0            # the interrupt that brings it
 
 alloc core_rows        := 0
@@ -58,9 +60,6 @@ proc core_here() {
 # === Waiting for the Kernel Lock ============================================
 
 # Another core has it. Reading does not disturb that one, trying to take it does.
-#
-# If the kernel ever has to ask all cores to forget an address (it does not: see
-# docs/adr/0006), the answer has to come from this loop too.
 proc klock_wait() {
     if __peek32(KLOCK) == __icall0(CPU_OPS + OP_STR) {
         kernel_panic("this core waits for the kernel lock, and has it")
@@ -176,6 +175,7 @@ proc core_look() {
     alloc asked := __peek64(me + CO_ASKED)
     __poke64(me + CO_ASKED, 0)
     __poke64(me + CO_LOOKS, 0)
+    core_do_forget(me, asked)
     hal_irq_restore(flags)
     return asked != 0
 }
@@ -205,6 +205,7 @@ proc core_on_asked(frame_ptr) {
     alloc what := __peek64(me + CO_ASKED)
     __poke64(me + CO_ASKED, 0)
     lapic_write(LAPIC_EOI, 0)
+    core_do_forget(me, what)
     if (what & ASK_TICK) != 0 {
         return sched_on_tick(frame_ptr, 0)
     }
@@ -214,6 +215,42 @@ proc core_on_asked(frame_ptr) {
     }
     # A program that is to end does so on its way back (proc_on_return).
     return frame_ptr
+}
+
+proc core_do_forget(me, asked) {
+    if (asked & ASK_FORGET) != 0 {
+        __write_cr3(__peek64(sched_slot_ptr(__peek64(me + CO_TASK)) + TASK_CR3))
+        __poke64(me + CO_FORGOT, __peek64(me + CO_FORGOT) + 1)
+    }
+    return 0
+}
+
+# The page tables at `tables` have fewer pages than before, or allow less. Come back
+# when no core uses what they said then: each remembers what it has looked up. A core
+# that runs another program now will load the tables anew before it uses them.
+#
+# The one that is asked may be waiting for the kernel lock, so nobody can have it here:
+# interrupts are on.
+proc core_forget(tables) {
+    alloc flags := hal_irq_save()
+    if __peek64(sched_slot_ptr(sched_self()) + TASK_CR3) == tables { __write_cr3(tables) }
+    alloc c := 0
+    loop c < core_count {
+        alloc row := core_row(c)
+        if c != core_self() and __peek64(sched_slot_ptr(__peek64(row + CO_TASK)) + TASK_CR3) == tables {
+            if (flags & 0x200) == 0 { kernel_panic("a core cannot be asked with interrupts off") }
+            alloc before := __peek64(row + CO_FORGOT)
+            core_ask(c, ASK_FORGET)
+            hal_irq_restore(flags)
+            loop __peek64(row + CO_FORGOT) == before {
+                __pause()
+            }
+            hal_irq_save()
+        }
+        c += 1
+    }
+    hal_irq_restore(flags)
+    return 0
 }
 
 # The first core's clock has ticked.
