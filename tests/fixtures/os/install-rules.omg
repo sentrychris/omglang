@@ -1,11 +1,14 @@
 ;;;omg
 # Run by tests/os.sh: installs a small made-up system on disks that are only in
-# memory and that fail. Whatever fails, the installer has to say so, and nothing may
-# start from the disk.
+# memory and that fail, and repairs it there. Whatever fails, the installer has to say
+# so. Nothing may start from a disk on which half a system was installed, and nothing
+# may be lost from one on which it was repaired.
 
 import "../../../tools/os/install/engine.omg" as engine
+import "../../../tools/os/install/table.omg" as table
 import "../../../tools/os/install/look.omg" as look
 import "../../../tools/os/omgfs.omg" as fs
+import "../../../tools/os/update/slots.omg" as slots
 import "../../installer/pretend.omg" as pretend
 
 alloc more := engine.settings("attic", "Europe/Berlin")
@@ -40,22 +43,40 @@ alloc said := install(good)
 want(f"a disk that works: {said}", said == "")
 alloc shown := look.at(good)
 want(f"three partitions: {shown}", shown == [
-    "partition 1, 8 MB: for a BIOS",
+    "partition 1, 33 MB: for a BIOS",
     "partition 2, 67 MB: FAT32 (EFI), for UEFI",
-    "partition 3, 58 MB: OMG OS",
+    "partition 3, 44 MB: OMG OS",
 ])
 
-# Whether everything on a disk is as it should be.
-proc whole(disk) {
-    if look.at(disk) != shown or not starts(disk) { return false }
+alloc start := engine.BIOS_FIRST * 512
+
+# Whether all of the small system is in this slot, with what is started.
+proc has_system(disk, slot) {
     alloc v := fs.open(disk, engine.FILES_FIRST * 512)
-    if length(fs.check(v)) > 0 or fs.target(v, fs.find(v, "/bin/link")) != "tool" { return false }
+    alloc link := fs.find(v, engine.home(slot) + "/bin/link")
+    if length(fs.check(v)) > 0 or link < 0 or fs.target(v, link) != "tool" { return false }
     for path, b in pretend.contents {
-        if fs.read(v, fs.find(v, path)) != b { return false }
+        alloc file := fs.find(v, engine.home(slot) + path)
+        if file < 0 { return false }
+        if fs.read(v, file) != b { return false }
     }
-    return disk.read(engine.BIOS_FIRST * 512, 19 * 512) == pretend.bios[512:]
+    alloc at := start + slot * slots.SLOT * 512
+    return disk.read(at, 19 * 512) == pretend.bios[512:] and disk.read(at + slots.EFI * 512, 9000) == pretend.efi
 }
-want("all of it is right", whole(good))
+
+# Whether everything on a disk is as it should be, with the system in this slot.
+proc whole(disk, slot) {
+    if look.at(disk) != shown or not starts(disk) { return false }
+    if not has_system(disk, slot) or disk.read(start, 8 * 512) != pretend.choose_bios { return false }
+    alloc v := fs.open(disk, engine.FILES_FIRST * 512)
+    for name in ["/bin", "/usr"] {
+        if fs.target(v, fs.find(v, name)) != "/system/now" + name { return false }
+    }
+    alloc rec := slots.read(disk, start)
+    if rec == none { return false }
+    return rec.works == slot and rec.trying == 0 and rec.names[slot - 1] == "A small one"
+}
+want("all of it is right", whole(good, 1))
 alloc writes := good.writes
 alloc last := writes[length(writes) - 1]
 want("the first sector is written last", last[0] == 0 and length([1 for w in writes if w[0] == 0]) == 2)
@@ -71,9 +92,102 @@ for k in 1..length(writes) + 1 {
         alloc says := install(disk)
         if how == "error" or k < 3 { want(f"write {k}: {how}, and that is said", says != "") }
         # Some do no harm, because something else is written there later.
-        if how == "lost" { want(f"write {k}, {writes[k - 1]}, is lost, and that is said", says != "" or whole(disk)) }
+        if how == "lost" { want(f"write {k}, {writes[k - 1]}, is lost, and that is said", says != "" or whole(disk, 1)) }
         # Before the new tables are written nothing may start from it.
         if says != "" and k > 2 and k < table_from { want(f"nothing starts after write {k}: {how}", not starts(disk)) }
     }
 }
 emit f"install ok: each of {length(writes)} writes failed and was lost"
+
+# --- repairing ----------------------------------------------------------------------
+
+proc repair(disk) {
+    try {
+        engine.repair(disk, pretend.system, 1_800_000_000, proc(what, done, all) { return none })
+        return ""
+    } except e {
+        return e
+    }
+}
+
+want("an empty disk is not repaired", str_find(repair(pretend.new_disk({}, proc(k, at, n) { return "" })), "no installed OMG OS") >= 0)
+
+# A disk with a file of somebody, on which nothing that it starts from is left.
+alloc used := pretend.new_disk(good.pages, proc(k, at, n) { return "" })
+alloc v := fs.open(used, engine.FILES_FIRST * 512)
+fs.check(v)
+fs.write(v, "/home/ada/letter.txt", string_bytes("Dear Charles"), 1_800_000_000)
+fs.remove(v, fs.find(v, "/system/1/bin/tool"))
+fs.commit(v)
+alloc sick := pretend.new_disk(used.pages, proc(k, at, n) { return "" })
+sick.write(0, bytes_repeat(0, 1_048_576 + 8 * 512))
+sick.write(engine.EFI_FIRST * 512, bytes_repeat(0, 65_536))
+alloc lost := pretend.new_disk(sick.pages, proc(k, at, n) { return "" })
+lost.write(start, bytes_repeat(0, 65_536))
+
+proc has_letter(disk) {
+    alloc v := fs.open(disk, engine.FILES_FIRST * 512)
+    alloc file := fs.find(v, "/home/ada/letter.txt")
+    return length(fs.check(v)) == 0 and file > 0 and fs.read(v, file) == string_bytes("Dear Charles")
+}
+
+proc every_write(name, before) {
+    alloc one := pretend.new_disk(before, proc(k, at, n) { return "" })
+    alloc fault := repair(one)
+    want(f"repairing {name}: {fault}", fault == "" and whole(one, 2) and has_letter(one))
+    alloc list := one.writes
+    alloc count := length(list)
+    want(f"{name}: and once more, into the other slot", repair(one) == "" and whole(one, 1) and has_letter(one))
+    for k in 1..count + 1 {
+        for how in ["error", "lost"] {
+            alloc disk := pretend.new_disk(before, proc(i, at, n) { return i == k ? how : "" })
+            alloc says := repair(disk)
+            alloc which := f"{name}: write {k} of {count}, {list[k - 1]}: {how}"
+            if how == "error" { want(f"{which}, and that is said", says != "") }
+            want(f"{which}, is said or does no harm", says != "" or whole(disk, 2))
+            want(f"{which}, and no file is lost", has_letter(disk))
+            alloc rec := slots.read(disk, start)
+            want(f"{which}, and the record is whole", rec == none ? before == lost.pages : rec.trying == 0)
+            alloc fixed := rec != none and rec.works == 2
+            if fixed { want(f"{which}, and only a whole system is said to work", has_system(disk, 2)) }
+            # And with a disk that works again it is as good as new.
+            alloc later := pretend.new_disk(disk.pages, proc(i, at, n) { return "" })
+            want(f"{which}, and repaired again", repair(later) == "" and whole(later, fixed ? 1 : 2) and has_letter(later))
+        }
+    }
+    emit f"repair ok: {name}, each of {count} writes failed and was lost"
+}
+
+# A partition for UEFI that is in order is left alone.
+alloc fine := pretend.new_disk(used.pages, proc(k, at, n) { return "" })
+want("a disk that starts can be repaired", repair(fine) == "")
+want("without a write to what is in order", length([w for w in fine.writes if w[0] < engine.BIOS_FIRST * 512 or (w[0] >= engine.EFI_FIRST * 512 and w[0] < engine.FILES_FIRST * 512)]) == 0)
+
+# The files of an old system on a disk that is another one's now.
+proc is_somebody_elses(what, change) {
+    alloc disk := pretend.new_disk(used.pages, proc(k, at, n) { return "" })
+    change(disk)
+    alloc before := length(disk.writes)
+    want(f"{what} is not repaired", str_find(repair(disk), "used for something else") >= 0 and length(disk.writes) == before)
+}
+is_somebody_elses("a disk that was divided for Linux", proc(disk) {
+    alloc made := table.make(disk.size // 512, [{type: table.EFI_SYSTEM, name: "EFI", first: 2048, count: 200_000}, {type: "0fc63daf-8483-4772-8e79-3d69d8477de4", name: "Linux", first: 202_752, count: 50_000}])
+    disk.write(disk.size - table.BACK * 512, made.back)
+    disk.write(0, made.front)
+})
+is_somebody_elses("one with an old partition table", proc(disk) {
+    alloc b := bytes_repeat(0, 512)
+    fs.put_bytes(b, 446, [0, 0, 0, 0, 7, 0, 0, 0, 0, 8, 0, 0, 0, 0, 1, 0])
+    fs.put_bytes(b, 510, [0x55, 0xAA])
+    disk.write(0, b)
+})
+is_somebody_elses("one without partitions, for Windows", proc(disk) {
+    alloc b := bytes_repeat(0, 512)
+    fs.put_bytes(b, 3, string_bytes("NTFS    "))
+    fs.put_bytes(b, 510, [0x55, 0xAA])
+    disk.write(0, b)
+})
+
+every_write("one that starts", used.pages)
+every_write("one with nothing to start from", sick.pages)
+every_write("one without a record", lost.pages)

@@ -1,0 +1,177 @@
+;;;omg
+
+# tools/os/update/slots.omg
+#
+# The partition that an installed disk starts from. It has room for two copies of
+# what is needed for that, the slots 1 and 2, and a record of which of them works
+# (docs/adr/0012-updates-that-can-be-undone.md). In sectors from its beginning:
+#
+#   0        the chooser for a BIOS (build_chooser in build_os.omg)
+#   16, 32   two copies of the record. The newer one counts, and the older one is
+#            written over, so there is always one that is whole
+#   16384    slot 1: stage 2 and the kernel, and 4096 sectors further the file that
+#            UEFI starts. The second half is free
+#   32768    slot 2
+#
+# The two choosers, build_chooser and efi/chooser.omg, read the record and write it
+# too: that a system has been tried, and that it did not prove itself.
+#
+# A disk here has read(at, n) and write(at, bytes), as for omgfs.omg, and `at` is
+# where the partition begins on it, in bytes. What write has written is on the medium
+# when it returns.
+
+import "../omgfs.omg" as fs
+
+alloc SECTOR := 512
+alloc COUNT := 65_536                   # sectors of the partition
+alloc COPIES := [16, 32]
+alloc SLOT := 16_384
+alloc EFI := 4_096                      # in a slot
+alloc HALF := EFI * SECTOR              # bytes for each of the two files in it
+alloc NAME := 23                        # bytes of the name of a system
+
+alloc bad := "the disk does not keep what is written to it"
+
+# --- the record ------------------------------------------------------------------
+
+# works       the slot that is known to work
+# trying      the slot that is to be tried, or 0
+# tried       whether that has been done
+# failed      the slot that was tried and did not prove itself, or 0
+# wait        how many seconds one that is tried has for that
+# names       what is in the slots, for people
+# serial      how often it has been written
+proc fresh(works, name) {
+    alloc names := ["empty", "empty"]
+    names[works - 1] := name
+    return {works: works, trying: 0, tried: false, failed: 0, wait: 0, names: names, serial: 0}
+}
+
+proc _bytes(rec) {
+    alloc b := bytes_repeat(0, SECTOR)
+    bytes_copy(string_bytes("OMGSLOTS"), 0, b, 0, 8)
+    fs.put32(b, 8, 1)
+    fs.put32(b, 12, rec.serial)
+    fs.put_bytes(b, 16, [rec.works, rec.trying, rec.tried ? 1 : 0, rec.failed, rec.wait & 255, rec.wait >> 8])
+    for i, name in rec.names {
+        alloc text := string_bytes(name)
+        alloc n := length(text)
+        if n > NAME {
+            # Not in the middle of a character.
+            n := NAME
+            loop n > 0 and text[n] & 0xC0 == 0x80 { n -= 1 }
+        }
+        bytes_copy(text, 0, b, 32 + 24 * i, n)
+    }
+    fs.put32(b, 508, fs.crc32(b, 0, 508))
+    return b
+}
+
+proc _parse(b) {
+    if length(b) != SECTOR or b[:8] != string_bytes("OMGSLOTS") or fs.get32(b, 8) != 1 { return none }
+    if fs.get32(b, 508) != fs.crc32(b, 0, 508) { return none }
+    if b[16] < 1 or b[16] > 2 or b[17] > 2 { return none }
+    alloc names := []
+    for i in 0..2 {
+        alloc at := 32 + 24 * i
+        alloc end := at
+        loop end < at + NAME and b[end] != 0 { end += 1 }
+        append(names, bytes_to_string(b[at:end]))
+    }
+    return {
+        works: b[16], trying: b[17], tried: b[18] != 0, failed: b[19], wait: b[20] | b[21] << 8,
+        names: names, serial: fs.get32(b, 12)
+    }
+}
+
+# Both copies: a list of two records, none for one that is damaged.
+proc _copies(disk, at) {
+    return [_parse(disk.read(at + place * SECTOR, SECTOR)) for place in COPIES]
+}
+
+# The number of the copy that counts, or -1.
+proc _newer(both) {
+    if both[0] == none { return both[1] == none ? -1 : 1 }
+    if both[1] == none { return 0 }
+    return both[1].serial > both[0].serial ? 1 : 0
+}
+
+# The record, or none if there is none.
+proc read(disk, at) {
+    alloc both := _copies(disk, at)
+    alloc i := _newer(both)
+    return i < 0 ? none : both[i]
+}
+
+# Write the record, over the older copy.
+proc write(disk, at, rec) {
+    alloc both := _copies(disk, at)
+    alloc i := _newer(both)
+    rec.serial := i < 0 ? 1 : both[i].serial + 1
+    alloc place := at + COPIES[i == 0 ? 1 : 0] * SECTOR
+    alloc b := _bytes(rec)
+    disk.write(place, b)
+    if disk.read(place, SECTOR) != b { panic(bad) }
+    return none
+}
+
+# Both copies say the same after this, whatever happens to one of them later. For
+# what has to be true before a slot is written over.
+proc write_both(disk, at, rec) {
+    write(disk, at, rec)
+    write(disk, at, rec)
+    return none
+}
+
+# What the record means for the system that runs from slot `running`: a slot that
+# was started as a trial, has not said that it works, and is not the one that runs,
+# did not prove itself.
+proc given_up(rec, running) {
+    if rec.failed != 0 { return rec.failed }
+    if rec.trying != 0 and rec.tried and rec.trying != running { return rec.trying }
+    return 0
+}
+
+# --- what is started --------------------------------------------------------------
+
+# "" or what is wrong with the two files, /usr/lib/boot/bios.bin and bootx64.efi.
+proc fault(bios, efi) {
+    if length(bios) < 17 * SECTOR or length(bios) > SECTOR + HALF or bios[510] != 0x55 or bios[511] != 0xAA {
+        return "bios.bin is damaged"
+    }
+    if length(efi) < 1024 or length(efi) > HALF or efi[0] != 77 or efi[1] != 90 { return "bootx64.efi is damaged" }
+    return ""
+}
+
+# Nothing is in this slot from now on.
+proc clear(disk, at, slot) {
+    for place in [0, EFI] {
+        alloc from := at + (slot * SLOT + place) * SECTOR
+        disk.write(from, bytes_repeat(0, SECTOR))
+        if disk.read(from, SECTOR) != bytes_repeat(0, SECTOR) { panic(bad) }
+    }
+    return none
+}
+
+# Put the two files in a slot. The first sector of each is written last: the choosers
+# see by that whether something is there.
+proc fill(disk, at, slot, bios, efi) {
+    alloc wrong := fault(bios, efi)
+    if wrong != "" { panic(wrong) }
+    clear(disk, at, slot)
+    alloc parts := [[0, whole(bios[SECTOR:])], [EFI, whole(efi)]]
+    for [place, b] in parts { _put(disk, at + (slot * SLOT + place) * SECTOR + SECTOR, b[SECTOR:]) }
+    for [place, b] in parts { _put(disk, at + (slot * SLOT + place) * SECTOR, b[:SECTOR]) }
+    return none
+}
+
+# Up to the end of a sector.
+proc whole(b) {
+    return b + bytes_repeat(0, (SECTOR - length(b) % SECTOR) % SECTOR)
+}
+
+proc _put(disk, at, b) {
+    disk.write(at, b)
+    if disk.read(at, length(b)) != b { panic(bad) }
+    return none
+}

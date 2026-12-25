@@ -1,0 +1,139 @@
+# tools/os/kernel/trial.omg
+#
+# A new system that has to prove itself, and /dev/watchdog (raw-mode x86-64).
+#
+# An installed disk has two copies of the system (../update/slots.omg), and the boot
+# loader says which of them this is, bi_slot. In fs.omg, /system/now is its directory.
+#
+# After an update the new copy is started as a trial, with bi_trial seconds to prove
+# itself. Until it has done that, whatever would stop the machine for good (a panic, a
+# first program that cannot be started or ends, or simply time) starts it again
+# instead, and then the boot loader takes the old copy. The proof is that a program
+# (omg-update) stops the watchdog, which runs from the start in this case.
+#
+# /dev/watchdog is as on Linux: who opens it starts it, and has to write something to
+# it again and again, or the machine is started again. It stops when the last thing
+# written before it is closed is a "V", so that a program that crashes does not stop it.
+
+alloc WATCH_TICKS      := 6000            # a minute, unless this is a trial
+alloc WATCH_SYNC       := 300             # what is not on the disk yet is written this long before
+
+alloc trial_on         := 0               # this system has not proved itself yet
+alloc watch_left       := 0               # ticks, or 0 when it does not run
+alloc watch_open       := 0
+alloc watch_may_stop   := 0
+alloc watch_synced     := 0
+
+proc trial_init() {
+    if bi_slot == 0 {
+        return 0
+    }
+    ser_puts("[OMG-OS] This is system ")
+    ser_dec(bi_slot)
+    if bi_trial != 0 {
+        ser_puts(", on trial for ")
+        ser_dec(bi_trial)
+        ser_puts(" seconds")
+        trial_on := 1
+        watch_feed()
+    }
+    ser_nl()
+    return 0
+}
+
+# What would stop a system that works: start the machine again if this one is on
+# trial, and otherwise come back.
+proc trial_failed(why) {
+    if trial_on == 0 {
+        return 0
+    }
+    ser_puts("[OMG-OS] The new system did not prove itself: ")
+    ser_puts(why)
+    ser_nl()
+    return sys_reboot()
+}
+
+# Set how much time is left, or stop it with 0. The clock counts down on the first core,
+# whatever this one does.
+proc watch_set(ticks) {
+    alloc flags := hal_irq_save()
+    watch_synced := 0
+    watch_left := ticks
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc watch_feed() {
+    if trial_on != 0 { return watch_set(bi_trial * 100) }
+    return watch_set(WATCH_TICKS)
+}
+
+# With every tick of the clock.
+proc watch_tick() {
+    if watch_left == 0 {
+        return 0
+    }
+    watch_left -= 1
+    if watch_left != 0 {
+        return 0
+    }
+    ser_puts("[OMG-OS] The watchdog starts the machine again")
+    ser_nl()
+    return machine_reset()
+}
+
+# From a task of the kernel: when the end is near, write out what is not on the disk
+# yet. The end does not wait for that.
+proc watch_poll() {
+    if watch_left == 0 or watch_left > WATCH_SYNC or watch_synced != 0 {
+        return 0
+    }
+    watch_synced := 1
+    return fs_sync_all()
+}
+
+proc watch_opened(p, flags) {
+    if __xadd(__addr(watch_open), 1) != 0 {
+        __xadd(__addr(watch_open), -1)
+        return 0 - EBUSY
+    }
+    alloc fd := fd_open(p, FD_DEVICE, flags, DEV_WATCHDOG)
+    if fd < 0 {
+        __xadd(__addr(watch_open), -1)
+        return fd
+    }
+    watch_may_stop := 0
+    if watch_left == 0 { watch_feed() }
+    return fd
+}
+
+proc watch_write(p, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    n := min2(n, PAGE_SIZE)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, n) == 0 {
+        return 0 - EFAULT
+    }
+    if n > 0 {
+        watch_may_stop := 0
+        alloc i := 0
+        loop i < n {
+            if __peek8(buf + i) == 86 { watch_may_stop := 1 }
+            i += 1
+        }
+        watch_feed()
+    }
+    return n
+}
+
+proc watch_closed() {
+    if watch_may_stop != 0 {
+        watch_set(0)
+        if trial_on != 0 {
+            ser_puts("[OMG-OS] The new system works")
+            ser_nl()
+        }
+        trial_on := 0
+    }
+    __xadd(__addr(watch_open), -1)
+    return 0
+}
