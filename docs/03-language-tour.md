@@ -745,7 +745,8 @@ and `tcp_connect(host, port, ms)` (waits no longer than `ms`),
 `tcp_pair()` (two sockets connected with each other, for `fork`),
 `tcp_read(h, max)` (a byte list; empty once the other side has closed),
 `tcp_write(h, data)` and `tcp_write(h, data, offset)` (return the bytes
-sent), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`), `tcp_local(h)`
+sent), `tcp_finish(h)` (nothing more to write, but the answer can still
+be read), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`), `tcp_local(h)`
 (the same for this end; `tcp_listen(host, 0)` lets the system choose the
 port),
 `tcp_peer_user(h)` (`{pid, uid, gid}` of the program at the other end of
@@ -756,7 +757,8 @@ several sockets, pipes and files; returns `[readable, writable]`). The
 host `"unix:<path>"` is a socket that is a file on this machine.
 `udp_open(host, port)`, `udp_send(h, data, host, port)`,
 `udp_recv(h, timeout_ms)` (`[bytes, host, port]`, or `none`): single
-packets. `dns_lookup(name)`: the addresses of a name.
+packets. `udp_set(h, changes)` and `udp_error(h)`: how far they go, and
+what became of them. `dns_lookup(name)`: the addresses of a name.
 [09-http-server.md](09-http-server.md) has the details, and a web
 server built on them.
 

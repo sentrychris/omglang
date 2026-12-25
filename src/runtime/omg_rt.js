@@ -2185,6 +2185,9 @@ const _omg_builtins = {
     udp_open: omg_udp_open,
     udp_send: omg_udp_send,
     udp_recv: omg_udp_recv,
+    udp_set: omg_udp_set,
+    udp_error: omg_udp_error,
+    tcp_finish: omg_tcp_finish,
     dns_lookup: omg_dns_lookup,
     interrupted: omg_interrupted,
     window_open: omg_window_open,
@@ -2420,6 +2423,15 @@ function omg_udp_send(_h, _data, _host, _port) {
 }
 function omg_udp_recv(_h, _ms) {
     omg_panic('RuntimeError', 'udp_recv is not supported in the JS runtime');
+}
+function omg_udp_set(_h, _changes) {
+    omg_panic('RuntimeError', 'udp_set is not supported in the JS runtime');
+}
+function omg_udp_error(_h) {
+    omg_panic('RuntimeError', 'udp_error is not supported in the JS runtime');
+}
+function omg_tcp_finish(_h) {
+    omg_panic('RuntimeError', 'tcp_finish is not supported in the JS runtime');
 }
 function omg_dns_lookup(_name) {
     omg_panic('RuntimeError', 'dns_lookup is not supported in the JS runtime');

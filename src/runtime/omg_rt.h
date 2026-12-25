@@ -7011,6 +7011,9 @@ typedef struct {
     int kind;       /* OMG_H_... */
     int nowait;     /* a pipe or local socket that must not wait (Windows) */
     int local;      /* a socket that is a file on this machine */
+    int finished;   /* tcp_finish was called */
+    int hops;       /* udp_recv tells the hops as well, and */
+    int errors;     /* errors of what was sent are kept (udp_set) */
 } OmgTcpEntry;
 
 #define OMG_MAX_TCP 4096
@@ -7020,11 +7023,10 @@ static OmgTcpEntry omg_tcp_table[OMG_MAX_TCP];
 static int omg_tcp_alloc(omg_sock_t fd, int kind) {
     for (int i = 0; i < OMG_MAX_TCP; i++) {
         if (!omg_tcp_table[i].used) {
+            memset(&omg_tcp_table[i], 0, sizeof(omg_tcp_table[i]));
             omg_tcp_table[i].fd = fd;
             omg_tcp_table[i].used = 1;
             omg_tcp_table[i].kind = kind;
-            omg_tcp_table[i].nowait = 0;
-            omg_tcp_table[i].local = 0;
             return OMG_SOCK_BASE + i + 1;
         }
     }
@@ -7733,6 +7735,23 @@ static Value omg_builtin_tcp_close(Value h) {
     return omg_none();
 }
 
+/* tcp_finish(h): nothing more will be written. The other side reads the
+ * end, and what it still has to say can be read here. */
+static Value omg_builtin_tcp_finish(Value h) {
+    if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_finish() expects a handle");
+    OmgTcpEntry *e = omg_sock_get(h.v.i, OMG_H_CONN, "tcp_finish");
+    if (!e->finished) {
+#ifdef _WIN32
+        int r = shutdown(e->fd, SD_SEND);
+#else
+        int r = shutdown(e->fd, SHUT_WR);
+#endif
+        if (r != 0) omg_panicf("ValueError", "tcp_finish: %s", omg_sock_errstr());
+        e->finished = 1;
+    }
+    return omg_none();
+}
+
 /* tcp_nonblocking(h, on): choose whether calls on this socket or pipe
  * wait. */
 static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
@@ -8233,7 +8252,8 @@ static int omg_join_group(omg_sock_t fd, struct sockaddr *sa, int len) {
 /* udp_open(host, port): a handle that sends and takes packets at a port of
  * this machine, with the port 0 at one that the system chooses. With the
  * address of a group it gets what is sent to that group as well. tcp_local,
- * tcp_poll and tcp_close know it too. */
+ * tcp_poll and tcp_close know it too. With "icmp:" before the address it is
+ * for the messages of ping, which have no port. Only Linux has that. */
 static Value omg_builtin_udp_open(Value host, Value port) {
     if (host.tag != OMG_STR || port.tag != OMG_INT) {
         omg_panic("TypeError", "udp_open() expects (host: str, port: int)");
@@ -8241,11 +8261,20 @@ static Value omg_builtin_udp_open(Value host, Value port) {
     if (port.v.i < 0 || port.v.i > 65535) {
         omg_panicf("ValueError", "udp_open: port %lld out of range 0..65535", (long long)port.v.i);
     }
-    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 1);
+    int icmp = strncmp(host.v.s->data, "icmp:", 5) == 0;
+#ifndef __linux__
+    if (icmp) omg_panic("ValueError", "udp_open: only Linux has sockets for icmp:");
+#endif
+    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL
+        : omg_resolve_addr(host.v.s->data + (icmp ? 5 : 0), (int)port.v.i, 1);
     if (!res) omg_panicf("ValueError", "udp_open: cannot resolve '%s'", host.v.s->data);
     struct addrinfo *own = omg_resolved(res, 1);
     if (!own) own = res;
-    omg_sock_t fd = socket(own->ai_family, SOCK_DGRAM, 0);
+    int protocol = 0;
+#ifdef __linux__
+    if (icmp) protocol = own->ai_family == AF_INET6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
+#endif
+    omg_sock_t fd = socket(own->ai_family, SOCK_DGRAM, protocol);
     int ok = !OMG_SOCK_BAD(fd);
     if (ok) {
         int only = 0, all = 1;
@@ -8262,7 +8291,7 @@ static Value omg_builtin_udp_open(Value host, Value port) {
             room = 65536;
             setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&room, sizeof(room));
         }
-        if (omg_is_group(own->ai_addr)) ok = omg_join_group(fd, own->ai_addr, (int)own->ai_addrlen);
+        if (!icmp && omg_is_group(own->ai_addr)) ok = omg_join_group(fd, own->ai_addr, (int)own->ai_addrlen);
         else ok = bind(fd, own->ai_addr, (int)own->ai_addrlen) == 0;
     }
     if (!ok) {
@@ -8368,21 +8397,165 @@ static Value omg_builtin_udp_send(Value h, Value data, Value host, Value port) {
     return omg_int((int64_t)len);
 }
 
+/* udp_set(h, changes): how packets are sent and what is told about them.
+ * hops: after so many routers a packet is thrown away; whole: no router may
+ * take it apart; errors: what became of packets is kept for udp_error;
+ * tell_hops: udp_recv says how many hops a packet had left. A socket for
+ * IPv6 has the options of IPv4 as well, for what it sends there. Only Linux
+ * has all of them. */
+static Value omg_builtin_udp_set(Value h, Value changes) {
+    if (h.tag != OMG_INT || changes.tag != OMG_DICT) {
+        omg_panic("TypeError", "udp_set() expects (handle: int, changes: dict)");
+    }
+    OmgTcpEntry *e = omg_udp_get(h, "udp_set");
+    static const char *const names[4] = { "hops", "whole", "errors", "tell_hops" };
+    int to[4] = { -1, -1, -1, -1 };
+    for (int i = 0; i < changes.v.d->used; i++) {
+        const OmgDictEntry *entry = &changes.v.d->entries[i];
+        int what = 0;
+        if (!entry->key) continue;
+        while (what < 4 && strcmp(entry->key, names[what]) != 0) what++;
+        if (what == 4) omg_panic("ValueError", "udp_set: it changes hops, whole, errors and tell_hops");
+        if (entry->val.tag != (what == 0 ? OMG_INT : OMG_BOOL)) {
+            omg_panic("TypeError", "udp_set: hops is an int, and the others are true or false");
+        }
+        if (what == 0 && (entry->val.v.i < 1 || entry->val.v.i > 255)) {
+            omg_panic("ValueError", "udp_set: hops is a number from 1 to 255");
+        }
+        to[what] = what == 0 ? (int)entry->val.v.i : omg_truthy(entry->val);
+    }
+    struct sockaddr_storage own;
+    socklen_t own_len = sizeof(own);
+    memset(&own, 0, sizeof(own));
+    getsockname(e->fd, (struct sockaddr *)&own, &own_len);
+    for (int what = 0; what < 4; what++) {
+        int four = -1, six = -1, v = to[what];
+        if (v < 0) continue;
+        if (what == 0) { four = IP_TTL; six = IPV6_UNICAST_HOPS; }
+#if defined(__linux__)
+        if (what == 1) { four = IP_MTU_DISCOVER; six = IPV6_MTU_DISCOVER; v = v ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT; }
+        if (what == 2) { four = IP_RECVERR; six = IPV6_RECVERR; }
+        if (what == 3) { four = IP_RECVTTL; six = IPV6_RECVHOPLIMIT; }
+#elif defined(_WIN32)
+        if (what == 1) { four = 14; six = 14; }         /* IP_DONTFRAGMENT, IPV6_DONTFRAG */
+#elif defined(IP_DONTFRAG) && defined(IPV6_DONTFRAG)
+        if (what == 1) { four = IP_DONTFRAG; six = IPV6_DONTFRAG; }
+#endif
+        if (four < 0) omg_panicf("ValueError", "udp_set: cannot change %s on this system", names[what]);
+        int r = setsockopt(e->fd, IPPROTO_IP, four, (const char *)&v, sizeof(v));
+        if (own.ss_family == AF_INET6) r = setsockopt(e->fd, IPPROTO_IPV6, six, (const char *)&v, sizeof(v));
+        if (r != 0) omg_panicf("ValueError", "udp_set: cannot change %s: %s", names[what], omg_sock_errstr());
+        if (what == 2) e->errors = v;
+        if (what == 3) e->hops = v;
+    }
+    return omg_none();
+}
+
+#ifdef __linux__
+/* struct sock_extended_err of linux/errqueue.h, and behind it the address of
+ * who said it. */
+typedef struct {
+    uint32_t number;
+    uint8_t origin, kind, code, pad;
+    uint32_t info, data;
+    struct sockaddr_in6 from;
+} OmgPacketError;
+
+/* Take a packet or an error, and what the system tells about it: up to `size`
+ * bytes of the control message of kind `four` for IPv4 or `six` for IPv6 go
+ * to `told`. */
+static int64_t omg_udp_take(int fd, unsigned char *buf, size_t most, struct sockaddr_storage *from,
+                            int flags, int four, int six, void *told, size_t size) {
+    union { struct cmsghdr align; char room[304]; } control;
+    struct iovec part = { buf, most };
+    struct msghdr m;
+    int64_t n;
+    do {
+        memset(&m, 0, sizeof(m));
+        memset(&control, 0, sizeof(control));
+        m.msg_name = from;
+        m.msg_namelen = sizeof(*from);
+        m.msg_iov = &part;
+        m.msg_iovlen = 1;
+        m.msg_control = &control;
+        m.msg_controllen = sizeof(control);
+        n = (int64_t)recvmsg(fd, &m, flags);
+    } while (n < 0 && errno == EINTR);
+    memset(told, 0, size);
+    if (n < 0) return n;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        if ((c->cmsg_level == IPPROTO_IP && c->cmsg_type == four) || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == six)) {
+            size_t len = c->cmsg_len - CMSG_LEN(0);
+            memcpy(told, CMSG_DATA(c), len < size ? len : size);
+            break;
+        }
+    }
+    return n;
+}
+#endif
+
+/* Room for a packet. */
+#define OMG_PACKET_MAX 65536                    /* none is larger */
+static unsigned char *omg_packet_room(void) {
+    static unsigned char *buf = NULL;
+    if (!buf) buf = (unsigned char *)malloc(OMG_PACKET_MAX);
+    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    return buf;
+}
+
+/* udp_error(h): what became of a packet that was sent, once `errors` is set
+ * with udp_set: the next one as a dict, or none. Only Linux has this. */
+static Value omg_builtin_udp_error(Value h) {
+    if (h.tag != OMG_INT) omg_panic("TypeError", "udp_error() expects a handle");
+    OmgTcpEntry *e = omg_udp_get(h, "udp_error");
+#ifdef __linux__
+    unsigned char *buf = omg_packet_room();
+    struct sockaddr_storage to;
+    OmgPacketError told;
+    memset(&to, 0, sizeof(to));
+    int64_t n = omg_udp_take(e->fd, buf, OMG_PACKET_MAX, &to, MSG_ERRQUEUE | MSG_DONTWAIT, IP_RECVERR, IPV6_RECVERR,
+                             &told, sizeof(told));
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return omg_none();
+        omg_panicf("ValueError", "udp_error: %s", strerror(errno));
+    }
+    Value out;
+    out.tag = OMG_DICT;
+    out.v.d = omg_dict_alloc();
+    omg_dict_set(out.v.d, "error", omg_int(told.number));
+    omg_dict_set(out.v.d, "kind", omg_int(told.kind));
+    omg_dict_set(out.v.d, "code", omg_int(told.code));
+    omg_dict_set(out.v.d, "info", omg_int(told.info));
+    omg_dict_set(out.v.d, "from", told.origin == 1 || told.from.sin6_family == 0 ? omg_str("")
+                                                : omg_address_text((const struct sockaddr *)&told.from));
+    omg_dict_set(out.v.d, "host", to.ss_family == 0 ? omg_str("") : omg_address_text((const struct sockaddr *)&to));
+    omg_dict_set(out.v.d, "port", omg_int(ntohs(((const struct sockaddr_in *)&to)->sin_port)));
+    omg_dict_set(out.v.d, "data", omg_bytes_from(buf, (size_t)n));
+    return out;
+#else
+    (void)e;
+    omg_panic("ValueError", "udp_error: only Linux has this");
+    return omg_none();
+#endif
+}
+
 /* udp_recv(h, ms): the next packet as [bytes, host, port]; none when none
  * has come after ms milliseconds, or a signal that the program counts has.
- * A negative time waits without limit. */
+ * A negative time waits without limit. Once udp_set has asked for them the
+ * hops that the packet had left come fourth, and an error that udp_error has
+ * to tell ends the wait. */
 static Value omg_builtin_udp_recv(Value h, Value timeout) {
     if (h.tag != OMG_INT || timeout.tag != OMG_INT) {
         omg_panic("TypeError", "udp_recv() expects (handle: int, timeout_ms: int)");
     }
-    static unsigned char *buf = NULL;
-    const size_t most = 65536;                  /* no packet is larger */
+    const size_t most = OMG_PACKET_MAX;
     OmgTcpEntry *e = omg_udp_get(h, "udp_recv");
-    if (!buf) buf = (unsigned char *)malloc(most);
-    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    unsigned char *buf = omg_packet_room();
+    int hops = 0;
     fflush(stdout);
     int64_t ms = timeout.v.i, start = omg_builtin_clock_ms().v.i;
     int64_t left = ms;
+    int woken = 0;                              /* by the socket, not by the time */
 #ifdef _WIN32
     LONG seen = omg_interrupt_count;
 #endif
@@ -8411,9 +8584,14 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         else if (n < 0) n = -1;
         if (n == -2 && omg_interrupt_count != seen) return omg_none();
 #else
+#ifdef __linux__
+        if (e->hops) n = omg_udp_take(e->fd, buf, most, &from, MSG_DONTWAIT, IP_TTL, IPV6_HOPLIMIT, &hops, sizeof(hops));
+        else
+#endif
         do n = (int64_t)recvfrom(e->fd, buf, most, MSG_DONTWAIT, (struct sockaddr *)&from, &from_len);
         while (n < 0 && errno == EINTR);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) n = -2;
+        if (n < 0 && e->errors && (n == -1 || woken)) return omg_none();
         if (n == -2 && left != 0) {
             struct pollfd fds[2];
             fds[0].fd = e->fd;
@@ -8424,7 +8602,8 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
             fds[1].revents = 0;
             int got = poll(fds, 2, left < 0 ? -1 : left > 2147483647 ? 2147483647 : (int)left);
             if (got < 0 && errno != EINTR) omg_panicf("ValueError", "udp_recv: %s", strerror(errno));
-            if (got > 0 && fds[0].revents) continue;
+            woken = got > 0 && fds[0].revents;
+            if (woken) continue;
             if (got > 0) return omg_none();
         }
 #endif
@@ -8434,6 +8613,7 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
             omg_list_push(out.v.l, omg_bytes_from(buf, (size_t)n));
             omg_list_push(out.v.l, omg_address_text((const struct sockaddr *)&from));
             omg_list_push(out.v.l, omg_int(ntohs(((const struct sockaddr_in *)&from)->sin_port)));
+            if (e->hops) omg_list_push(out.v.l, omg_int(hops));
             return out;
         }
         if (ms >= 0) {
@@ -10691,6 +10871,8 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "time_set") == 0)        return omg_builtin_time_set(a[0]);
         if (strcmp(n, "clock_adjust") == 0)    return omg_builtin_clock_adjust(a[0]);
         if (strcmp(n, "dns_lookup") == 0)      return omg_builtin_dns_lookup(a[0]);
+        if (strcmp(n, "udp_error") == 0)       return omg_builtin_udp_error(a[0]);
+        if (strcmp(n, "tcp_finish") == 0)      return omg_builtin_tcp_finish(a[0]);
         if (strcmp(n, "signal_action") == 0)   return omg_builtin_signal_action(a[0]);
         if (strcmp(n, "terminal_group") == 0)  return omg_builtin_terminal_group1(a[0]);
         if (strcmp(n, "file_remove") == 0)     return omg_builtin_file_remove(a[0]);
@@ -10749,6 +10931,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "call_builtin") == 0) return omg_call_builtin(a[0], a[1]);
         if (strcmp(n, "tcp_listen") == 0)  return omg_builtin_tcp_listen(a[0], a[1]);
         if (strcmp(n, "udp_open") == 0)    return omg_builtin_udp_open(a[0], a[1]);
+        if (strcmp(n, "udp_set") == 0)     return omg_builtin_udp_set(a[0], a[1]);
         if (strcmp(n, "udp_recv") == 0)    return omg_builtin_udp_recv(a[0], a[1]);
         if (strcmp(n, "tcp_connect") == 0) return omg_builtin_tcp_connect(a[0], a[1]);
         if (strcmp(n, "value_to_bytes") == 0) return omg_builtin_value_to_bytes2(a[0], a[1]);

@@ -869,7 +869,9 @@ its number as a text.
 (with `ms`, ValueError when nobody answered in that time; looking up a
 name is not counted, and a negative number is no limit),
 `tcp_read(h, max)` (byte list, empty at end), `tcp_write(h, data
-[, offset])` (bytes sent), `tcp_close(h)`, `tcp_peer(h)`
+[, offset])` (bytes sent), `tcp_finish(h)` (nothing more will be written:
+the other side reads the end, and its answer can still be read here),
+`tcp_close(h)`, `tcp_peer(h)`
 (`"address:port"` of the other end), `tcp_local(h)` (of this end, also of
 a listener: with the port 0 the system chose one),
 `tcp_pair()` (two connected sockets, for `fork`; not on Windows),
@@ -890,6 +892,16 @@ port]`, or `none` when the time is up or a counted signal came.
 `tcp_local`, `tcp_close` and `tcp_poll` take these handles too.
 `udp_open` with the address of a group (`"224.0.0.251"`, `"ff02::fb"`)
 enters it, at a port that others can have open as well.
+`udp_set(h, changes)` takes a dict with any of `hops` (1 to 255: how many
+routers a packet may pass), `whole` (`true`: none may take it apart),
+`tell_hops` (`udp_recv` gives a fourth item, the hops left) and `errors`
+(what became of packets is kept). `udp_error(h)` gives the next of those,
+or `none`: `{error, kind, code, info, from, host, port, data}`, with the
+system's number of the error, the kind and code of the ICMP message, its
+MTU, who said it (`""`: this machine), where the packet was going and how
+it began. `udp_open("icmp:0.0.0.0", 0)` or `"icmp:::"` sends and takes the
+messages of ping, with the port 0. The last four are for Linux and OMG OS:
+a ValueError elsewhere.
 `dns_lookup(name)` gives the addresses of a name as strings, IPv4 first,
 and raises a ValueError when it has none.
 `tcp_read`, `tcp_write` and `tcp_poll` also take the pipes of

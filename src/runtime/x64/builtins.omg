@@ -3694,6 +3694,9 @@ alloc H_FILE := 4
 alloc H_UDP := 5               # a socket for single packets
 alloc H_NOWAIT := 16           # added by tcp_nonblocking
 alloc H_LOCAL := 32            # added to a socket that is a file on this machine
+alloc H_HOPS := 64             # added by udp_set: udp_recv tells the hops as well,
+alloc H_ERRORS := 128          # and errors of what was sent are kept for udp_error
+alloc H_FINISHED := 256        # added by tcp_finish
 
 proc rt_is_sock(kind) {
     kind := kind & 15
@@ -3917,7 +3920,7 @@ proc bi_tcp_pair() {
 # and os_tcp_write do it for a socket.
 proc rt_stream_read(fd, kind, p, n) {
     if (kind & 15) == H_CONN {
-        if kind == H_CONN + H_LOCAL {
+        if (kind & (H_LOCAL | H_NOWAIT)) == H_LOCAL {
             return os_unix_read(fd, p, n)
         }
         return os_tcp_read(fd, p, n)
@@ -4051,6 +4054,24 @@ proc bi_tcp_close(t, h) {
     return 0
 }
 
+# tcp_finish(h): nothing more will be written. The other side reads the end,
+# and what it still has to say can be read here.
+proc bi_tcp_finish(t, h) {
+    if t != T_INT {
+        return rt_type_error("tcp_finish() expects a handle")
+    }
+    alloc e := rt_sock_entry(h, 0, "tcp_finish")
+    if (__peek64(e + 8) & H_FINISHED) == 0 {
+        alloc r := os_tcp_finish(__peek64(e) - 1)
+        if r < 0 {
+            return rt_os_error("tcp_finish", 0, 0 - r)
+        }
+        __poke64(e + 8, __peek64(e + 8) | H_FINISHED)
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
 # tcp_nonblocking(h, on): choose whether calls on this socket or pipe
 # wait.
 proc bi_tcp_nonblocking(t, h, ot, on) {
@@ -4064,7 +4085,7 @@ proc bi_tcp_nonblocking(t, h, ot, on) {
     on := rt_truthy(ot, on)
     alloc kind := __peek64(e + 8) & 15
     alloc r := 0
-    __poke64(e + 8, (__peek64(e + 8) & (15 | H_LOCAL)) + on * H_NOWAIT)
+    __poke64(e + 8, (__peek64(e + 8) & (H_NOWAIT ^ -1)) + on * H_NOWAIT)
     if rt_is_sock(kind) == 0 {
         r := os_pipe_nonblocking(__peek64(e) - 1, on, kind == H_READ)
     } else {
@@ -4245,13 +4266,22 @@ proc rt_address_push(l, sa) {
 
 # udp_open(host, port): a handle that sends and takes packets at a port of
 # this machine, with the port 0 at one that the system chooses. tcp_local,
-# tcp_poll and tcp_close know it too.
+# tcp_poll and tcp_close know it too. With "icmp:" before the address it is
+# for the messages of ping, which have no port.
 proc bi_udp_open(ht, host, pt, port) {
     if ht != T_STR or pt != T_INT {
         return rt_type_error("udp_open() expects (host: str, port: int)")
     }
     rt_port_check(port, "udp_open")
-    alloc s := os_udp_open(host, port)
+    alloc s := 0
+    alloc n := __peek64(host + S_BYTES)
+    if n >= 5 and __memcmp(host + S_DATA, "icmp:" + S_DATA, 5) == 0 {
+        alloc address := rt_str_from(host + S_DATA + 5, n - 5)
+        s := os_udp_open(address, port, 1)
+        rt_drop(T_STR, address)
+    } else {
+        s := os_udp_open(host, port, 0)
+    }
     if s < 0 {
         return rt_os_error("udp_open: cannot bind", host, 0 - s)
     }
@@ -4320,26 +4350,123 @@ proc bi_udp_send(t, h, dt, data, ht, host, pt, port) {
 }
 
 alloc UDP_MAX := 65536         # no packet is larger
-alloc rt_udp_mem := 0          # room for one, and for where it came from
+alloc UDP_ROOM := 66048        # one, where it came from, and what the system tells
+alloc rt_udp_mem := 0          # room for that
+
+# udp_set(h, changes): how packets are sent and what is told about them.
+# hops: after so many routers a packet is thrown away; whole: no router may
+# take it apart; errors: what became of packets is kept for udp_error;
+# tell_hops: udp_recv says how many hops a packet had left.
+proc bi_udp_set(t, h, ct, changes) {
+    if t != T_INT or ct != T_DICT {
+        return rt_type_error("udp_set() expects (handle: int, changes: dict)")
+    }
+    alloc fd := rt_udp_socket(h, "udp_set")
+    alloc changed := 0
+    alloc turn := 0                  # first they are looked at, then set
+    loop turn < 2 {
+        alloc e := __peek64(changes + D_ENTRIES)
+        alloc end := e + __peek64(changes + D_USED) * 32
+        loop e < end {
+            alloc key := __peek64(e)
+            alloc v := __peek64(e + 16)
+            alloc what := -1
+            if key == 0 {
+                e := e + 32
+                continue
+            } elif rt_str_eq(key, "hops") {
+                what := 0
+            } elif rt_str_eq(key, "whole") {
+                what := 1
+            } elif rt_str_eq(key, "errors") {
+                what := 2
+            } elif rt_str_eq(key, "tell_hops") {
+                what := 3
+            } else {
+                return rt_value_error("udp_set: it changes hops, whole, errors and tell_hops")
+            }
+            if __peek64(e + 24) != (what == 0 ? T_INT : T_BOOL) {
+                return rt_type_error("udp_set: hops is an int, and the others are true or false")
+            }
+            if what == 0 and (v < 1 or v > 255) {
+                return rt_value_error("udp_set: hops is a number from 1 to 255")
+            }
+            if turn == 1 {
+                alloc r := os_udp_set(fd, what, v)
+                if r < 0 {
+                    return rt_os_error("udp_set: cannot change", key, 0 - r)
+                }
+                alloc entry := rt_sock_find(h)
+                alloc bit := what == 2 ? H_ERRORS : what == 3 ? H_HOPS : 0
+                __poke64(entry + 8, (__peek64(entry + 8) & (bit ^ -1)) + v * bit)
+            }
+            e := e + 32
+        }
+        turn := turn + 1
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
+# udp_error(h): what became of a packet that was sent, once `errors` is set
+# with udp_set: the next one as a dict, or none.
+proc bi_udp_error(t, h) {
+    if t != T_INT {
+        return rt_type_error("udp_error() expects a handle")
+    }
+    alloc fd := rt_udp_socket(h, "udp_error")
+    if rt_udp_mem == 0 {
+        rt_udp_mem := rt_alloc(UDP_ROOM)
+    }
+    alloc to := rt_udp_mem + UDP_MAX
+    alloc n := os_udp_error(fd, rt_udp_mem, UDP_MAX, to)
+    if n < 0 {
+        if os_would_block(n) {
+            rt_tag := T_NONE
+            return 0
+        }
+        return rt_os_error("udp_error", 0, 0 - n)
+    }
+    # struct sock_extended_err, and behind it the address of who said it
+    alloc told := os_udp_told
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "error", T_INT, __peek32(told))
+    rt_dict_put(d, "kind", T_INT, __peek8(told + 5))
+    rt_dict_put(d, "code", T_INT, __peek8(told + 6))
+    rt_dict_put(d, "info", T_INT, __peek32(told + 8))
+    rt_dict_put(d, "from", T_STR, __peek8(told + 4) == 1 or __peek16(told + 16) == 0 ? rt_str_from(told, 0) : rt_address_text(told + 16))
+    rt_dict_put(d, "host", T_STR, __peek16(to) == 0 ? rt_str_from(told, 0) : rt_address_text(to))
+    rt_dict_put(d, "port", T_INT, __peek8(to + 2) * 256 + __peek8(to + 3))
+    rt_dict_put(d, "data", T_BYTES, rt_bytes_from(rt_udp_mem, n))
+    rt_tag := T_DICT
+    return d
+}
 
 # udp_recv(h, ms): the next packet as [bytes, host, port]; none when none
 # has come after ms milliseconds, or a signal that the program counts has.
-# A negative time waits without limit.
+# A negative time waits without limit. Once udp_set has asked for them the
+# hops that the packet had left come fourth, and an error that udp_error has
+# to tell ends the wait.
 proc bi_udp_recv(t, h, mt, ms) {
     if t != T_INT or mt != T_INT {
         return rt_type_error("udp_recv() expects (handle: int, timeout_ms: int)")
     }
     alloc fd := rt_udp_socket(h, "udp_recv")
+    alloc kind := __peek64(rt_sock_find(h) + 8)
     rt_out_flush()
     if rt_udp_mem == 0 {
-        rt_udp_mem := rt_alloc(UDP_MAX + 32)
+        rt_udp_mem := rt_alloc(UDP_ROOM)
     }
     alloc end := ms > 0 ? os_clock_ms() + ms : 0
     if end < 0 {
         ms := -1                                 # longer than there is time
     }
-    alloc n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX)
+    alloc woken := false
+    alloc n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX, kind & H_HOPS)
     loop n < 0 {
+        if (kind & H_ERRORS) != 0 and (woken or os_would_block(n) == 0) {
+            break
+        }
         if os_would_block(n) == 0 {
             return rt_os_error("udp_recv", 0, 0 - n)
         }
@@ -4351,7 +4478,8 @@ proc bi_udp_recv(t, h, mt, ms) {
         alloc arr := rt_alloc(size)
         os_poll_set(arr, 0, fd, 1, 1)
         alloc r := os_poll_wait(arr, 1, left)
-        alloc signalled := r >= 0 and os_poll_got(arr, 0) == 0 and os_poll_signalled(arr, 1)
+        woken := r > 0 and os_poll_got(arr, 0) != 0
+        alloc signalled := r >= 0 and not woken and os_poll_signalled(arr, 1)
         rt_free(arr, size)
         if r < 0 {
             return rt_os_error("udp_recv", 0, 0 - r)
@@ -4359,17 +4487,20 @@ proc bi_udp_recv(t, h, mt, ms) {
         if signalled {
             break
         }
-        n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX)
+        n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX, kind & H_HOPS)
     }
     if n < 0 {
         rt_tag := T_NONE
         return 0
     }
     alloc from := rt_udp_mem + UDP_MAX
-    alloc l := rt_list_alloc(3)
+    alloc l := rt_list_alloc((kind & H_HOPS) != 0 ? 4 : 3)
     rt_list_push(l, T_BYTES, rt_bytes_from(rt_udp_mem, n))
     rt_list_push(l, T_STR, rt_address_text(from))
     rt_list_push(l, T_INT, __peek8(from + 2) * 256 + __peek8(from + 3))
+    if (kind & H_HOPS) != 0 {
+        rt_list_push(l, T_INT, __peek32(os_udp_told))
+    }
     rt_tag := T_LIST
     return l
 }
@@ -6133,6 +6264,9 @@ proc rt_bi_init() {
     rt_bi_add("udp_open", bi_udp_open, 2)
     rt_bi_add("udp_send", bi_udp_send, 4)
     rt_bi_add("udp_recv", bi_udp_recv, 2)
+    rt_bi_add("udp_set", bi_udp_set, 2)
+    rt_bi_add("udp_error", bi_udp_error, 1)
+    rt_bi_add("tcp_finish", bi_tcp_finish, 1)
     rt_bi_add("dns_lookup", bi_dns_lookup, 1)
     rt_bi_add("tcp_poll", bi_tcp_poll, 3)
     rt_bi_add("interrupted", bi_interrupted, 0)
