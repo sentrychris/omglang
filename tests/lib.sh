@@ -212,14 +212,42 @@ tree_of() {
         }'
 }
 
+# `windows_tree WINPID`: the same on Windows, by the numbers that Windows
+# gives: `number command line`. Cygwin's `ps` does not know what a program
+# that is not Cygwin's has started.
+windows_tree() {
+    powershell -NoProfile -Command \
+        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" }' \
+        2>/dev/null | tr -d '\r' | awk -v root="$1" '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+            parent[$1] = $2; pids[++n] = $1
+            number = $1; $1 = $2 = ""; line[number] = number $0
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                p = pids[i]
+                for (up = 0; p != root && (p in parent) && up < 100; up++) p = parent[p]
+                if (p == root) print line[pids[i]]
+            }
+        }'
+}
+
 # `end_tree PID`: say what that process was doing, and end it with all it
-# started. Programs that are not Cygwin's have no parent in its `ps`;
-# `taskkill` finds those.
+# started. On Windows, where gdb comes with the C compiler, that is also
+# where in the program each one is.
 end_tree() {
-    local tree pid win
+    local tree pid win number command
     tree=$(tree_of "$1")
     echo "      still running:"
     printf '%s\n' "$tree" | cut -c1-200 | sed 's/^/        /'
+    if [ -n "$OMG_WINDOWS" ] && win=$(cat "/proc/$1/winpid" 2>/dev/null); then
+        while read -r number command; do
+            printf '        %s %s\n' "$number" "$command" | cut -c1-300
+            command -v gdb >/dev/null 2>&1 || continue
+            timeout 30 gdb -p "$number" -batch -ex "thread apply all bt 14" 2>/dev/null </dev/null |
+                tr -d '\r' | grep '^#\|^Thread' | cut -c1-160 | sed 's/^/            /'
+        done < <(windows_tree "$win")
+    fi
     for pid in "$1" $(printf '%s\n' "$tree" | awk '{ print $2 }'); do
         if [ -n "$OMG_WINDOWS" ] && win=$(cat "/proc/$pid/winpid" 2>/dev/null); then
             taskkill //F //T //PID "$win" >/dev/null 2>&1
