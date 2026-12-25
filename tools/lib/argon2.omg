@@ -1,0 +1,231 @@
+;;;omg
+
+# tools/lib/argon2.omg
+#
+# Argon2id (RFC 9106), which turns a password into a key and makes that
+# expensive: whoever wants to try many passwords at once needs as much
+# memory for each of them as this did. It is what the disks of Linux use
+# (../os/crypt/luks.omg).
+#
+#     argon2.id(password, salt, passes, memory, lanes, size)
+#
+# `password` and `salt` are bytes, `memory` is in KiB, `size` the number of
+# bytes that come out. Lanes are parts of the memory that several cores
+# could fill at the same time; here one core fills them one after another.
+#
+# The memory is a list of numbers and takes twice as much as `memory` says.
+# With 64 MiB one pass took 0.45 seconds of machine code on a cloud machine of
+# 2026, some four times as long as the reference implementation in C.
+
+import "blake2b.omg" as blake
+
+alloc VERSION := 0x13
+alloc TYPE := 2                     # Argon2id
+alloc WORDS := 128                  # in a block, which has 1 KiB
+alloc SLICES := 4                   # a pass is filled in four parts
+alloc M32 := 0xFFFFFFFF
+
+proc _le32(n) { return to_bytes([n & 0xFF, (n >> 8) & 0xFF, (n >> 16) & 0xFF, (n >> 24) & 0xFF]) }
+
+# A hash as long as it has to be (section 3.3).
+proc _long(b, size) {
+    alloc text := _le32(size) + b
+    if size <= 64 { return blake.hash(text, size) }
+    alloc v := blake.hash(text, 64)
+    alloc out := v[:32]
+    loop size - length(out) > 64 {
+        v := blake.hash(v, 64)
+        out += v[:32]
+    }
+    return out + blake.hash(v, size - length(out))
+}
+
+# Which words of a block are mixed with each other: eight rows of 16 and then
+# eight columns of pairs, in the order that BLAKE2b has for its 16 words.
+proc _places() {
+    alloc out := []
+    for i in 0..8 {
+        for four in blake.MIXED { out += [i * 16 + n for n in four] }
+    }
+    for i in 0..8 {
+        for four in blake.MIXED { out += [(n // 2) * 16 + i * 2 + n % 2 for n in four] }
+    }
+    return out
+}
+
+alloc PLACES := _places()
+
+# Block `to` of `mem` := the mixture of the blocks `one` and `two`, and in a later
+# pass (`over`) also of what was there. All are places of a first word.
+proc _fill(mem, one, two, to, over, r) {
+    alloc places := PLACES
+    alloc i := 0
+    if over {
+        loop i < 128 {
+            alloc w := mem[one + i] ^ mem[two + i]
+            r[i] := w
+            mem[to + i] := mem[to + i] ^ w
+            i += 1
+        }
+    } else {
+        loop i < 128 {
+            alloc w := mem[one + i] ^ mem[two + i]
+            r[i] := w
+            mem[to + i] := w
+            i += 1
+        }
+    }
+    i := 0
+    loop i < 512 {
+        alloc ia := places[i]
+        alloc ib := places[i + 1]
+        alloc ic := places[i + 2]
+        alloc id := places[i + 3]
+        alloc a := r[ia]
+        alloc b := r[ib]
+        alloc c := r[ic]
+        alloc d := r[id]
+        # Four times x + y + 2 * low half of x * low half of y, wrapping round.
+        # The product has up to 65 bits, so y's half is taken in two pieces.
+        alloc x := a & M32
+        alloc y := b & M32
+        alloc p := x * (y & 0xFFFF)
+        alloc q := x * (y >> 16) + (p >> 16)
+        alloc lo := ((q & 0x7FFF) << 17) | ((p & 0xFFFF) << 1)
+        alloc sum := x + y + lo
+        a := ((((a >> 32) & M32) + ((b >> 32) & M32) + (q >> 15) + (sum >> 32)) << 32) | (sum & M32)
+        d := d ^ a
+        d := (d << 32) | ((d >> 32) & M32)
+        x := c & M32
+        y := d & M32
+        p := x * (y & 0xFFFF)
+        q := x * (y >> 16) + (p >> 16)
+        lo := ((q & 0x7FFF) << 17) | ((p & 0xFFFF) << 1)
+        sum := x + y + lo
+        c := ((((c >> 32) & M32) + ((d >> 32) & M32) + (q >> 15) + (sum >> 32)) << 32) | (sum & M32)
+        b := b ^ c
+        b := ((b >> 24) & 0xFF_FFFFFFFF) | (b << 40)
+        x := a & M32
+        y := b & M32
+        p := x * (y & 0xFFFF)
+        q := x * (y >> 16) + (p >> 16)
+        lo := ((q & 0x7FFF) << 17) | ((p & 0xFFFF) << 1)
+        sum := x + y + lo
+        a := ((((a >> 32) & M32) + ((b >> 32) & M32) + (q >> 15) + (sum >> 32)) << 32) | (sum & M32)
+        d := d ^ a
+        d := ((d >> 16) & 0xFFFF_FFFFFFFF) | (d << 48)
+        x := c & M32
+        y := d & M32
+        p := x * (y & 0xFFFF)
+        q := x * (y >> 16) + (p >> 16)
+        lo := ((q & 0x7FFF) << 17) | ((p & 0xFFFF) << 1)
+        sum := x + y + lo
+        c := ((((c >> 32) & M32) + ((d >> 32) & M32) + (q >> 15) + (sum >> 32)) << 32) | (sum & M32)
+        b := b ^ c
+        r[ia] := a
+        r[ib] := (b << 1) | ((b >> 63) & 1)
+        r[ic] := c
+        r[id] := d
+        i += 4
+    }
+    i := 0
+    loop i < 128 {
+        mem[to + i] := mem[to + i] ^ r[i]
+        i += 1
+    }
+    return none
+}
+
+# Fill one slice of one lane (section 3.4). `m` has the sizes: `lanes`, `part` (blocks of a
+# lane in a slice), `long` (blocks of a lane), `all`, `passes`.
+proc _slice(mem, m, pass, slice, lane, r) {
+    # In the first half of the first pass the places do not depend on the password, so
+    # that nobody who sees which memory is used learns something about it.
+    alloc blind := pass == 0 and slice < 2
+    alloc nothing := 0
+    alloc asked := 0
+    alloc said := 0
+    if blind {
+        nothing := m.all * WORDS             # three blocks behind the others
+        asked := nothing + WORDS
+        said := asked + WORDS
+        for i in 0..WORDS {
+            mem[nothing + i] := 0
+            mem[asked + i] := 0
+        }
+        for i, v in [pass, lane, slice, m.all, m.passes, TYPE] { mem[asked + i] := v }
+    }
+    alloc from := pass == 0 and slice == 0 ? 2 : 0
+    if blind and from == 2 {
+        mem[asked + 6] := 1
+        _fill(mem, nothing, asked, said, false, r)
+        _fill(mem, nothing, said, said, false, r)
+    }
+    alloc first := lane * m.long * WORDS
+    alloc i := from
+    loop i < m.part {
+        alloc at := slice * m.part + i
+        alloc before := (at == 0 ? m.long : at) - 1
+        alloc number := 0
+        if blind {
+            if i % WORDS == 0 {
+                mem[asked + 6] := mem[asked + 6] + 1
+                _fill(mem, nothing, asked, said, false, r)
+                _fill(mem, nothing, said, said, false, r)
+            }
+            number := mem[said + i % WORDS]
+        } else {
+            number := mem[first + before * WORDS]
+        }
+        # Which block it is mixed with (section 3.4.2): the newer, the likelier.
+        alloc other := pass == 0 and slice == 0 ? lane : ((number >> 32) & M32) % m.lanes
+        alloc room := (pass == 0 ? slice : SLICES - 1) * m.part
+        if other == lane { room += i - 1 } elif i == 0 { room -= 1 }
+        alloc j := number & M32
+        # The upper half of j * j, which can have 64 bits.
+        alloc k := (((j >> 16) * j) + (((j & 0xFFFF) * j) >> 16)) >> 16
+        alloc place := room - 1 - ((room * k) >> 32)
+        if pass > 0 and slice < SLICES - 1 { place += (slice + 1) * m.part }
+        place := place % m.long
+        _fill(mem, first + before * WORDS, (other * m.long + place) * WORDS, first + at * WORDS, pass > 0, r)
+        i += 1
+    }
+    return none
+}
+
+proc id(password, salt, passes, memory, lanes, size) {
+    alloc none_of_it := to_bytes([])
+    return full(password, salt, none_of_it, none_of_it, passes, memory, lanes, size)
+}
+
+# With a secret that is kept elsewhere, and data that the result is for.
+proc full(password, salt, secret, data, passes, memory, lanes, size) {
+    if passes < 1 or lanes < 1 or memory < 8 * lanes or size < 4 or length(salt) < 8 {
+        panic("Argon2 cannot be used with these numbers")
+    }
+    alloc start := _le32(lanes) + _le32(size) + _le32(memory) + _le32(passes) + _le32(VERSION) + _le32(TYPE)
+    for b in [password, salt, secret, data] { start += _le32(length(b)) + b }
+    start := blake.hash(start, 64)
+    alloc part := memory // (SLICES * lanes)
+    alloc m := {lanes: lanes, part: part, long: part * SLICES, all: part * SLICES * lanes, passes: passes}
+    alloc mem := list_repeat(0, (m.all + 3) * WORDS)
+    for lane in 0..lanes {
+        for i in 0..2 {
+            alloc b := _long(start + _le32(i) + _le32(lane), 1024)
+            for k in 0..WORDS { mem[(lane * m.long + i) * WORDS + k] := blake.le64(b, k * 8) }
+        }
+    }
+    alloc r := list_repeat(0, WORDS)
+    for pass in 0..passes {
+        for slice in 0..SLICES {
+            for lane in 0..lanes { _slice(mem, m, pass, slice, lane, r) }
+        }
+    }
+    alloc last := bytes_repeat(0, 1024)
+    for k in 0..WORDS {
+        alloc w := 0
+        for lane in 0..lanes { w := w ^ mem[((lane + 1) * m.long - 1) * WORDS + k] }
+        blake.put_le64(last, k * 8, w)
+    }
+    return _long(last, size)
+}
