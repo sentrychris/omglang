@@ -201,7 +201,7 @@ We'll add `OP_DUP` — pushes a copy of the stack top.
 ### Step A — Opcode constants
 
 Pick a free number (bump the existing high-water mark) and add
-`alloc OP_DUP := 56` to each of:
+`alloc OP_DUP := 57` to each of:
 
 - [src/compiler.omg](../src/compiler.omg) (it writes the opcode)
 - [src/vm.omg](../src/vm.omg) (it dispatches on it)

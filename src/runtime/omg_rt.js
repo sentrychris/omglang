@@ -514,6 +514,7 @@ function omg_values_equal(a, b) {
     if (typeof a !== typeof b && !(Array.isArray(a) && Array.isArray(b)) && !(a instanceof Map && b instanceof Map)) {
         return false;
     }
+    if (a === b) return true;
     if (Array.isArray(a) && Array.isArray(b)) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
@@ -529,7 +530,9 @@ function omg_values_equal(a, b) {
         }
         return true;
     }
-    return a === b;
+    // The same method of equal objects.
+    return typeof a === 'function' && typeof b === 'function' && a.__omg_method !== undefined &&
+        a.__omg_method === b.__omg_method && omg_values_equal(a.__omg_self, b.__omg_self);
 }
 
 function omg_eq(a, b) { return omg_values_equal(a, b); }
@@ -618,8 +621,7 @@ function omg_index(base, idx) {
     }
     if (base instanceof Map) {
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
-        if (!base.has(key)) omg_panic('KeyError', "Key '" + key + "' not found");
-        return base.get(key);
+        return omg_dict_get(base, key);
     }
     // Same wording as the Rust VM.
     omg_panic('TypeError', omg_to_string(base) + ' is not indexable');
@@ -679,11 +681,49 @@ function omg_slice(base, start_v, end_v) {
     return base.slice(start, end);
 }
 
+// === Classes ===============================================================
+//
+// An instance is a Map with its fields and, under "__class__", its class: a
+// Map whose "__methods__" has every method by name. A method takes the
+// object as its first argument. A field comes before a method of the same
+// name.
+
+// The method `name` of an object, or null.
+function omg_method_of(d, name) {
+    const cls = d.get('__class__');
+    if (!(cls instanceof Map)) return null;
+    const methods = cls.get('__methods__');
+    if (!(methods instanceof Map)) return null;
+    const m = methods.get(name);
+    return (typeof m === 'function') ? m : null;
+}
+
+// The method m of the object d as a value.
+function omg_bind(d, m) {
+    const bound = (...args) => m(d, ...args);
+    bound.__omg_name = m.__omg_name;
+    bound.__omg_self = d;
+    bound.__omg_method = m;
+    return bound;
+}
+
+// d[key] for a string key.
+function omg_dict_get(d, key) {
+    const v = d.get(key);
+    if (v !== undefined || d.has(key)) return v;
+    const m = omg_method_of(d, key);
+    if (m !== null) return omg_bind(d, m);
+    omg_panic('KeyError', "Key '" + key + "' not found");
+}
+
+// What `base.name(...)` calls with base as its first argument, or null
+// when it is not a method (then the value of the field is called).
+function omg_find_method(base, name) {
+    return (base instanceof Map && !base.has(name)) ? omg_method_of(base, name) : null;
+}
+
 function omg_attr(base, name) {
-    if (base instanceof Map) {
-        if (!base.has(name)) omg_panic('KeyError', "Key '" + name + "' not found");
-        return base.get(name);
-    }
+    if (base instanceof Map) return omg_dict_get(base, name);
     omg_panic('TypeError', 'cannot read attribute of value');
 }
 
@@ -859,7 +899,7 @@ function omg_dict_keys(d) {
 function omg_has_key(d, k) {
     if (!(d instanceof Map)) return false;
     const key_str = (typeof k === 'string') ? k : omg_to_string(k);
-    return d.has(key_str);
+    return d.has(key_str) || omg_method_of(d, key_str) !== null;
 }
 
 function omg_dict_delete(d, k) {
@@ -1768,9 +1808,15 @@ function omg_unwrap_callable(v) {
     let hops = 0;
     while (v instanceof Map) {
         if (hops >= 16) omg_panic('TypeError', '__call__ chain too deep');
-        if (!v.has('__call__')) omg_panic('TypeError', 'cannot call non-function value');
-        v = v.get('__call__');
         hops++;
+        if (v.has('__call__')) {
+            v = v.get('__call__');
+            continue;
+        }
+        // A method of the object, or what makes instances of the class.
+        const m = omg_method_of(v, '__call__') || v.get('__new__');
+        if (typeof m !== 'function') omg_panic('TypeError', 'cannot call non-function value');
+        return omg_bind(v, m);
     }
     return v;
 }

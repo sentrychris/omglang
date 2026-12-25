@@ -407,6 +407,7 @@ typedef struct OmgDict {
     uint32_t *index;    /* NULL while the dict is small enough to scan */
     uint32_t mask;
     int frozen;
+    int has_class;      /* the key __class__ was set: methods can be found */
 } OmgDict;
 ```
 

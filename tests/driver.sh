@@ -340,7 +340,7 @@ m := {}
 emit m.add(2, 3)
 EOF
 re_disasm=$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/sre.omg" | tr -d '\r')
-assert_contains "reassigned import keeps Attr lookup" 'Attr("add")' "$re_disasm"
+assert_contains "reassigned import looks the name up when it runs" 'CallMethod("add", 2)' "$re_disasm"
 case "$re_disasm" in
     *'Call("__mod_1__add")'*) fail "reassigned import must not emit direct Call" "$re_disasm" ;;
     *) pass "reassigned import does not emit direct Call" ;;

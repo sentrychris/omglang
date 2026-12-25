@@ -83,6 +83,7 @@ alloc OP_MAKE_FUNC      := 52
 alloc OP_STORE_LOCAL    := 53
 alloc OP_PUSH_FLOAT     := 54
 alloc OP_FLOOR_DIV      := 55
+alloc OP_CALL_METHOD    := 56
 
 # Error kinds for the RAISE instruction's payload byte.
 alloc EK_GENERIC        := 0
@@ -4159,8 +4160,12 @@ proc compile_expr(node) {
         }
         alloc sp_var := cc_method_ctx[1]
         cc_emit(["LOAD", cc_resolve_load(sp_var)])
-        cc_emit(["ATTR", "__methods__"])
-        cc_emit(["ATTR", node[1]])
+        if node[1] == "init" {
+            cc_emit(["ATTR", "__init__"])
+        } else {
+            cc_emit(["ATTR", "__methods__"])
+            cc_emit(["ATTR", node[1]])
+        }
         cc_emit(["LOAD", cc_resolve_load("self")])
         alloc sargs := node[2]
         alloc si := 0
@@ -4537,14 +4542,25 @@ proc compile_expr(node) {
             cc_emit(["CALL", static_target])
             return false
         }
-        compile_expr(callee)
+        # value.name(...) looks the name up when it calls, so that a method
+        # needs no value of its own.
+        alloc is_method := callee[0] == "dot"
+        if is_method {
+            compile_expr(callee[1])
+        } else {
+            compile_expr(callee)
+        }
         alloc i := 0
         alloc n := length(args)
         loop i < n {
             compile_expr(args[i])
             i := i + 1
         }
-        cc_emit(["CALL_VALUE", n])
+        if is_method {
+            cc_emit(["CALL_METHOD", [callee[2], n]])
+        } else {
+            cc_emit(["CALL_VALUE", n])
+        }
         return false
     }
     if kind == "unary" {
@@ -6359,45 +6375,6 @@ proc cc_emit_class_helpers() {
     cc_emit(["LOAD", "inst"])
     cc_emit(["CALL_VALUE", 1])
     cc_emit_simple("POP")
-    cc_emit(["LOAD", "cls"])
-    cc_emit(["ATTR", "__binders__"])
-    cc_declare_local("binders")
-    cc_emit(["STORE_LOCAL", "binders"])
-    cc_emit(["LOAD", "binders"])
-    cc_emit(["BUILTIN", ["dict_keys", 1]])
-    cc_declare_local("ks")
-    cc_emit(["STORE_LOCAL", "ks"])
-    cc_emit(["LOAD", "ks"])
-    cc_emit(["BUILTIN", ["length", 1]])
-    cc_declare_local("n")
-    cc_emit(["STORE_LOCAL", "n"])
-    cc_emit(["PUSH_INT", 0])
-    cc_declare_local("i")
-    cc_emit(["STORE_LOCAL", "i"])
-    alloc in_loop := length(cc_code)
-    cc_emit(["LOAD", "i"])
-    cc_emit(["LOAD", "n"])
-    cc_emit_simple("LT")
-    alloc jf_in := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["LOAD", "ks"])
-    cc_emit(["LOAD", "i"])
-    cc_emit_simple("INDEX")
-    cc_declare_local("k")
-    cc_emit(["STORE_LOCAL", "k"])
-    cc_emit(["LOAD", "inst"])
-    cc_emit(["LOAD", "k"])
-    cc_emit(["LOAD", "binders"])
-    cc_emit(["LOAD", "k"])
-    cc_emit_simple("INDEX")
-    cc_emit(["LOAD", "inst"])
-    cc_emit(["CALL_VALUE", 1])
-    cc_emit_simple("STORE_INDEX")
-    cc_emit(["LOAD", "i"])
-    cc_emit(["PUSH_INT", 1])
-    cc_emit_simple("ADD")
-    cc_emit(["STORE", "i"])
-    cc_emit(["JUMP", in_loop])
-    cc_patch(jf_in, length(cc_code))
     cc_emit(["LOAD", "inst"])
     cc_emit_simple("RET")
     append(cc_pending_funcs, ["__omg_instantiate", ["cls"], cc_code, cc_lines, 0])
@@ -6449,9 +6426,12 @@ proc cc_compile_class(stmt) {
 
     cc_need_class_helpers := true
     alloc cid := cc_next_tmp()
-    loop has_key(cc_local_scopes[0], "__cls_" + cid + "_initf") {
+    loop has_key(cc_local_scopes[0], "__cls_" + cid + "_f$" + cls_name + "$fields") {
         cid := cc_next_tmp()
     }
+    # The procs of the class are __cls_<number>_<kind>$<class>$<name>;
+    # display_name in backend.omg turns that into what people read.
+    alloc cls_procs := "__cls_" + cid
 
     # 1. Evaluate and validate parent class (in enclosing scope/context).
     alloc parent_var := false
@@ -6469,6 +6449,26 @@ proc cc_compile_class(stmt) {
     cc_emit(["BUILD_DICT", 0])
     cc_declare_local(cls_name)
     cc_emit(["STORE_LOCAL", cc_resolve_store(cls_name)])
+
+    # 3. The methods, starting with those of the parent. An object does
+    #    not hold its methods: every back end looks here when an object
+    #    has no field of the name asked for, and passes the object along.
+    #    That is why this is the first thing in a class: a small dict is
+    #    searched from the start. The constructor is not among them: it
+    #    is in __init__.
+    alloc methods_var := "__cls_ms_" + cid
+    if parent_var != false {
+        cc_emit(["LOAD", cc_resolve_load(parent_var)])
+        cc_emit(["ATTR", "__methods__"])
+        cc_emit(["CALL", "__omg_copy_dict"])
+    } else {
+        cc_emit(["BUILD_DICT", 0])
+    }
+    cc_declare_local(methods_var)
+    cc_emit(["STORE_LOCAL", cc_resolve_store(methods_var)])
+    cc_emit(["LOAD", cc_resolve_load(cls_name)])
+    cc_emit(["LOAD", cc_resolve_load(methods_var)])
+    cc_emit(["STORE_ATTR", "__methods__"])
 
     # Metadata
     cc_emit(["LOAD", cc_resolve_load(cls_name)])
@@ -6491,7 +6491,7 @@ proc cc_compile_class(stmt) {
     }
     cc_emit(["STORE_ATTR", "__parent__"])
 
-    # 3. Copy inherited static members from parent.
+    # 4. Copy inherited static members from parent.
     if parent_var != false {
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
         cc_emit(["LOAD", cc_resolve_load(parent_var)])
@@ -6501,7 +6501,7 @@ proc cc_compile_class(stmt) {
 
     alloc saved_mctx := cc_method_ctx
 
-    # 4. Compile and attach static procs (no self/super).
+    # 5. Compile and attach static procs (no self/super).
     cc_method_ctx := [false, false, false]
     alloc si := 0
     alloc sn := length(static_methods)
@@ -6509,39 +6509,13 @@ proc cc_compile_class(stmt) {
         alloc sm := static_methods[si]
         cc_current_line := sm[3]
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_compile_named_closure("__cls_" + cid + "_s_" + sm[0], sm[1], sm[2], sm[3])
+        cc_compile_named_closure(cls_procs + "_s$" + cls_name + "$" + sm[0], sm[1], sm[2], sm[3])
         cc_current_line := sm[3]
         cc_emit(["STORE_ATTR", sm[0]])
         si := si + 1
     }
 
-    # 5. Prepare __methods__ and __binders__ dicts (inheriting from parent).
-    alloc methods_var := "__cls_ms_" + cid
-    alloc binders_var := "__cls_bs_" + cid
-    cc_current_line := line
-    if parent_var != false {
-        cc_emit(["LOAD", cc_resolve_load(parent_var)])
-        cc_emit(["ATTR", "__methods__"])
-        cc_emit(["CALL", "__omg_copy_dict"])
-        cc_declare_local(methods_var)
-        cc_emit(["STORE_LOCAL", cc_resolve_store(methods_var)])
-
-        cc_emit(["LOAD", cc_resolve_load(parent_var)])
-        cc_emit(["ATTR", "__binders__"])
-        cc_emit(["CALL", "__omg_copy_dict"])
-        cc_declare_local(binders_var)
-        cc_emit(["STORE_LOCAL", cc_resolve_store(binders_var)])
-    } else {
-        cc_emit(["BUILD_DICT", 0])
-        cc_declare_local(methods_var)
-        cc_emit(["STORE_LOCAL", cc_resolve_store(methods_var)])
-
-        cc_emit(["BUILD_DICT", 0])
-        cc_declare_local(binders_var)
-        cc_emit(["STORE_LOCAL", cc_resolve_store(binders_var)])
-    }
-
-    # 6. Compile instance methods and exact-arity binders.
+    # 6. Compile the methods.
     alloc has_init := false
     alloc init_raw_var := ""
     alloc init_params := []
@@ -6561,60 +6535,43 @@ proc cc_compile_class(stmt) {
             append(raw_params, m_params[pi])
             pi := pi + 1
         }
-        alloc raw_var := "__cls_" + cid + "_m_" + m_name
+        alloc raw_var := cls_procs + "_m$" + cls_name + "$" + m_name
         cc_method_ctx := [true, parent_var, true]
         cc_current_line := m_line
-        cc_emit(["LOAD", cc_resolve_load(methods_var)])
+        if m_name == "init" {
+            cc_emit(["LOAD", cc_resolve_load(cls_name)])
+        } else {
+            cc_emit(["LOAD", cc_resolve_load(methods_var)])
+        }
         cc_compile_named_closure(raw_var, raw_params, m_body, m_line)
         cc_current_line := m_line
-        cc_emit(["STORE_ATTR", m_name])
 
         if m_name == "init" {
+            cc_emit(["STORE_ATTR", "__init__"])
             has_init := true
             init_raw_var := raw_var
             init_params := m_params
             init_line := m_line
         } else {
-            alloc b_params := []
-            alloc call_args := [["id", "__b_self", m_line]]
-            pi := 0
-            loop pi < pn {
-                alloc pnm := "__p_" + pi
-                append(b_params, pnm)
-                append(call_args, ["id", pnm, m_line])
-                pi := pi + 1
-            }
-            alloc inner_body := ["block", [["return", ["call", ["id", raw_var, m_line], call_args, m_line], m_line]], m_line]
-            alloc inner_fn := ["anon_func", b_params, inner_body, m_line]
-            alloc binder_body := ["block", [["return", inner_fn, m_line]], m_line]
-            cc_method_ctx := [false, false, false]
-            cc_current_line := m_line
-            cc_emit(["LOAD", cc_resolve_load(binders_var)])
-            cc_compile_named_closure("__cls_" + cid + "_b_" + m_name, ["__b_self"], binder_body, m_line)
-            cc_current_line := m_line
             cc_emit(["STORE_ATTR", m_name])
         }
         mi := mi + 1
     }
 
-    # Root class without explicit init gets a no-op init in __methods__ for super.init().
-    if has_init == false and parent_var == false {
+    # Without an init: the parent's, or one that does nothing, for super.init().
+    if has_init == false {
         cc_method_ctx := [false, false, false]
         cc_current_line := line
-        cc_emit(["LOAD", cc_resolve_load(methods_var)])
-        cc_compile_named_closure("__cls_" + cid + "_m_init", ["self"], ["block", [], line], line)
+        cc_emit(["LOAD", cc_resolve_load(cls_name)])
+        if parent_var != false {
+            cc_emit(["LOAD", cc_resolve_load(parent_var)])
+            cc_emit(["ATTR", "__init__"])
+        } else {
+            cc_compile_named_closure(cls_procs + "_m$" + cls_name + "$init", ["self"], ["block", [], line], line)
+        }
         cc_current_line := line
-        cc_emit(["STORE_ATTR", "init"])
+        cc_emit(["STORE_ATTR", "__init__"])
     }
-
-    cc_current_line := line
-    cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_emit(["LOAD", cc_resolve_load(methods_var)])
-    cc_emit(["STORE_ATTR", "__methods__"])
-
-    cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_emit(["LOAD", cc_resolve_load(binders_var)])
-    cc_emit(["STORE_ATTR", "__binders__"])
 
     # 7. Compile __init_fields__(self).
     alloc init_f_stmts := []
@@ -6635,59 +6592,50 @@ proc cc_compile_class(stmt) {
     cc_method_ctx := [true, false, false]
     cc_current_line := line
     cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_compile_named_closure("__cls_" + cid + "_initf", ["self"], ["block", init_f_stmts, line], line)
+    cc_compile_named_closure(cls_procs + "_f$" + cls_name + "$fields", ["self"], ["block", init_f_stmts, line], line)
     cc_current_line := line
     cc_emit(["STORE_ATTR", "__init_fields__"])
 
-    # 8. Compile or inherit __make_ctor__ and install __call__.
+    # 8. __new__(cls, ...) makes an instance. Calling a class calls it with
+    #    the class, so one that is inherited makes instances of the child.
     cc_method_ctx := [false, false, false]
     if has_init {
-        alloc ctor_params := []
+        alloc new_params := ["__t_cls"]
         alloc init_call_args := [["id", "__inst", init_line]]
         alloc ci := 0
         alloc cn := length(init_params)
         loop ci < cn {
             alloc cpnm := "__p_" + ci
-            append(ctor_params, cpnm)
+            append(new_params, cpnm)
             append(init_call_args, ["id", cpnm, init_line])
             ci := ci + 1
         }
-        alloc ctor_body := ["block", [
+        alloc new_body := ["block", [
             ["decl", "__inst", ["sys_call", "__omg_instantiate", [["id", "__t_cls", init_line]], init_line], init_line],
             ["expr_stmt", ["call", ["id", init_raw_var, init_line], init_call_args, init_line], init_line],
             ["return", ["id", "__inst", init_line], init_line]
         ], init_line]
-        alloc mc_body := ["block", [["return", ["anon_func", ctor_params, ctor_body, init_line], init_line]], init_line]
         cc_current_line := init_line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_compile_named_closure("__cls_" + cid + "_mctor", ["__t_cls"], mc_body, init_line)
+        cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", new_params, new_body, init_line)
         cc_current_line := init_line
-        cc_emit(["STORE_ATTR", "__make_ctor__"])
+        cc_emit(["STORE_ATTR", "__new__"])
     } elif parent_var != false {
         cc_current_line := line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
         cc_emit(["LOAD", cc_resolve_load(parent_var)])
-        cc_emit(["ATTR", "__make_ctor__"])
-        cc_emit(["STORE_ATTR", "__make_ctor__"])
+        cc_emit(["ATTR", "__new__"])
+        cc_emit(["STORE_ATTR", "__new__"])
     } else {
-        alloc ctor_body0 := ["block", [
+        alloc new_body0 := ["block", [
             ["return", ["sys_call", "__omg_instantiate", [["id", "__t_cls", line]], line], line]
         ], line]
-        alloc mc_body0 := ["block", [["return", ["anon_func", [], ctor_body0, line], line]], line]
         cc_current_line := line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_compile_named_closure("__cls_" + cid + "_mctor", ["__t_cls"], mc_body0, line)
+        cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", ["__t_cls"], new_body0, line)
         cc_current_line := line
-        cc_emit(["STORE_ATTR", "__make_ctor__"])
+        cc_emit(["STORE_ATTR", "__new__"])
     }
-
-    cc_current_line := line
-    cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_emit(["ATTR", "__make_ctor__"])
-    cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_emit(["CALL_VALUE", 1])
-    cc_emit(["STORE_ATTR", "__call__"])
 
     # 9. Evaluate and attach static alloc fields in source order (no self/super).
     cc_method_ctx := [false, false, false]
@@ -7989,6 +7937,12 @@ proc encode_instr(instr) {
     }
     if op == "BUILTIN" {
         append(wb_buf, OP_BUILTIN)
+        emit_str(arg[0])
+        emit_u32(arg[1])
+        return false
+    }
+    if op == "CALL_METHOD" {
+        append(wb_buf, OP_CALL_METHOD)
         emit_str(arg[0])
         emit_u32(arg[1])
         return false

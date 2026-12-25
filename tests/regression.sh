@@ -365,3 +365,19 @@ assert_eq "no header: the error is reported on line 5 (interpreted)" "1" "$actua
 "$OMG_NATIVE" --build "$TMPDIR_TEST/no_header_lines.omg" "$TMPDIR_TEST/no_header_lines" >/dev/null 2>&1
 actual=$("$TMPDIR_TEST/no_header_lines" 2>&1 | grep -c 'no_header_lines.omg", line 5,')
 assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
+
+# === Memory of objects ====================================================
+# Every object with a method used to hold closures that held the object,
+# so its count never reached 0 and a program that made objects grew by
+# about a kilobyte for each. The program prints a second line if it grows.
+if [ -r /proc/self/statm ]; then
+    section "Regression: objects are freed"
+    OBJ="$REPO_ROOT/tests/regression/object_memory.omg"
+    assert_eq "objects are freed on the VM" "20000900000" "$("$OMG_NATIVE" "$OBJ" 2>&1)"
+    "$OMG_NATIVE" --build "$OBJ" "$TMPDIR_TEST/object_memory" >/dev/null 2>&1
+    assert_eq "objects are freed in x86-64 builds" "20000900000" "$("$TMPDIR_TEST/object_memory" 2>&1)"
+    if [ -n "$(omg_c_compiler)" ]; then
+        "$OMG_NATIVE" --build "$OBJ" "$TMPDIR_TEST/object_memory_c" --target c >/dev/null 2>&1
+        assert_eq "objects are freed in C builds" "20000900000" "$("$TMPDIR_TEST/object_memory_c" 2>&1)"
+    fi
+fi

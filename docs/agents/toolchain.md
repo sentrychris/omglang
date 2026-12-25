@@ -171,6 +171,7 @@ Strings are `u32 len + UTF-8` inline; there is no constant pool.
 | 44 | SETUP_EXCEPT | u32 handler | | 53 | STORE_LOCAL | str |
 | 45 | POP_BLOCK | | | 54 | PUSH_FLOAT | f64 bits |
 | 46 | RAISE | u8 kind | | 55 | FLOOR_DIV | |
+| | | | | 56 | CALL_METHOD | str name, u32 argc |
 
 47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
 2 type, 3 undefined identifier, 4 value, 5 module import.
@@ -191,7 +192,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   top-level import alias with matching arity — is CALL; `return f(...)`
   or `return alias.f(...)` outside `try` is TCALL. A call to anything
   else (a nested proc, a value, a reassigned/shadowed/conditional or
-  wrong-arity module member) is LOAD/ATTR then CALL_VALUE.
+  wrong-arity module member) is LOAD/ATTR then CALL_VALUE, or
+  CALL_METHOD when it is written `x.name(...)`.
 - MAKE_FUNC binds a proc's name to a value where it is defined. A
   top-level proc can be *called* from the start of the program, because
   a CALL finds it in the function table; as a value (`f` without
@@ -204,9 +206,27 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
 - `CALL_VALUE` supports callable dicts carrying `"__call__"` across all
   four runtimes (`src/vm.omg`, `rt_call_prep` in `src/runtime/x64/core.omg`,
   `src/runtime/omg_rt.h`, and `src/runtime/omg_rt.js`), unwrapping up to
-  16 hops and raising `TypeError` on plain dicts or cycles — this powers
-  both class constructors and user-defined `proc __call__` objects with
-  zero new opcodes.
+  16 hops and raising `TypeError` on plain dicts or cycles.
+- A class is a dict: `__methods__` (its own methods and the inherited
+  ones, by name, without the constructor), `__init__`,
+  `__init_fields__(self)`, `__new__(cls, ...)`, `__name__`,
+  `__parent__`, `__id__`, and its static members. Calling a class calls
+  its `__new__` with the class itself. An instance is a dict with
+  `__class__` and its fields. Every method takes the object as its first
+  parameter.
+- An instance does not hold its methods, so nothing in it points back at
+  it and its count reaches 0. Each runtime does the lookup: when ATTR,
+  INDEX or `has_key` finds no such key in a dict, it looks in
+  `d.__class__.__methods__` (`rt_method_of`, `omg_method_of`,
+  `vm_method_of`). ATTR then makes a *bound* closure of the object and
+  the method; two of those are equal when both parts are. CALL_METHOD
+  `[name, argc]` (stack: base, arguments) is ATTR and CALL_VALUE in one
+  and calls the method with the object without making that closure.
+- The procs of a class are named `__cls_<number>_<kind>$<class>$<name>`.
+  `display_name` in `backend.omg` (and `vm_display_name`) turns that
+  into `Class.name` for tracebacks, and `hidden_params` says whether the
+  first parameter is one that the caller does not write, which messages
+  about the number of arguments leave out.
 
 ## `src/vm.omg`: the interpreter
 

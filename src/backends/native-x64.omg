@@ -1196,6 +1196,8 @@ proc pp_depths(code, lo, hi, funcs) {
                 }
             } elif op == "CALL_VALUE" {
                 d := d - instr[1]
+            } elif op == "CALL_METHOD" {
+                d := d - instr[1][1]
             } elif op == "BUILTIN" {
                 d := d - instr[1][1] + 1
             } elif op == "BUILD_LIST" {
@@ -5690,15 +5692,40 @@ proc mg_call_value(n) {
     x_jcc(CC_NE, slow)
     x_call_m(R10, 8)
     x_bind(back)
-    append(mg_deferred, ["callv", slow, mg_at, n, back])
+    alloc callee := mg_vs[mg_vn - 1 - n]
+    append(mg_deferred, ["callv", slow, mg_at, n, back, mg_needs_drop(callee)])
     # The arguments are gone; the callee value is on top.
     mg_forget(n)
-    alloc callee := mg_vs[mg_vn - 1]
     if mg_needs_drop(callee) {
         mg_release(RSP, 0)
     }
     x_alu_ri(ALU_ADD, RSP, 16)
     mg_forget(1)
+    mg_push_acc(TY_ANY)
+    return false
+}
+
+# value.name(...), where the value is under its n arguments. A method
+# takes the value as its first argument and clears it away with the rest.
+proc mg_call_method(name, n) {
+    mg_flush_args(n + 1)
+    x_lea(RAX, RSP, 16 * n)
+    x_push(RAX)
+    x_lea(RAX, DATA, gen_str(name))
+    x_push(RAX)
+    x_push_i(n)
+    x_call(rw_need("rt_method_prep"))
+    x_alu_ri(ALU_ADD, RSP, 24)
+    x_load(R10, BSS, rw_global("rt_call_closure"))
+    x_load(RCX, BSS, rw_global("rt_call_self"))
+    x_test_rr(RCX, RCX)
+    alloc field := x_new_label()
+    alloc back := x_new_label()
+    x_jcc(CC_E, field)
+    x_call_r(RAX)
+    x_bind(back)
+    append(mg_deferred, ["callm", field, mg_at, back])
+    mg_forget(n + 1)
     mg_push_acc(TY_ANY)
     return false
 }
@@ -5831,17 +5858,19 @@ proc mg_make_func(fname, i) {
     alloc caps := info["captured_list"]
     alloc nc := length(caps)
     alloc bare := be.strip_mod_prefix(fname)
-    alloc display := fname
-    if bare != false { display := bare }
     mg_free_acc(0)
     x_lea_label(RAX, mg_fn_labels[fname])
     x_push(RAX)
-    x_lea(RAX, DATA, gen_str(display))
+    x_lea(RAX, DATA, gen_str(be.display_name(fname)))
     x_push(RAX)
     x_push_i(length(info["params"]))
     x_push_i(nc)
     x_call(rw_need("rt_closure_new"))
     x_alu_ri(ALU_ADD, RSP, 32)
+    if be.hidden_params(fname) == 1 {
+        x_mov_ri(RCX, nc | (1 << 32))   # C_NCAPS and C_HIDDEN
+        x_store(RAX, 32, RCX)
+    }
     alloc k := 0
     loop k < nc {
         # Share the cell of each captured variable. A variable that is
@@ -5983,14 +6012,30 @@ proc mg_emit_deferred() {
             x_jmp(mg_fast_jl[t])
         } elif kind == "callv" {
             alloc n := d[3]
-            x_push_m(RSP, 16 * n + 8)
-            x_push_m(RSP, 16 * n + 8)
+            x_lea(RAX, RSP, 16 * n)
+            x_push(RAX)
             x_push_i(n)
+            if d[5] { x_push_i(1) } else { x_push_i(0) }
             x_call(rw_need("rt_call_prep"))
             x_alu_ri(ALU_ADD, RSP, 24)
             x_load(R10, BSS, rw_global("rt_call_closure"))
+            x_load(RCX, BSS, rw_global("rt_call_self"))
+            x_test_rr(RCX, RCX)
+            alloc p := x_jcc_short(CC_NE)
             x_call_r(RAX)
             x_jmp(d[4])
+            x_patch_short(p)
+            x_call_r(RAX)
+            # A method has cleared the callee's slot: put something there.
+            x_push_i(TAG_NONE)
+            x_push(RAX)
+            x_jmp(d[4])
+        } elif kind == "callm" {
+            # What the field held is still there once its arguments are not.
+            x_call_r(RAX)
+            mg_release(RSP, 0)
+            x_alu_ri(ALU_ADD, RSP, 16)
+            x_jmp(d[3])
         } elif kind == "bindex" {
             mg_index_bytes(d)
         } elif kind == "bstore" {
@@ -6130,6 +6175,8 @@ proc mg_run(lo, hi, depths, jl) {
             mg_builtin(arg[0], arg[1])
         } elif op == "CALL_VALUE" {
             mg_call_value(arg)
+        } elif op == "CALL_METHOD" {
+            mg_call_method(arg[0], arg[1])
         } elif op == "ATTR" {
             mg_generic("rt_attr", 1, [[1, arg]], TY_ANY)
         } elif op == "RET" {
@@ -6264,9 +6311,7 @@ proc mg_body(name, lo, hi, label) {
 
     alloc display := "<top-level>"
     if name != "" {
-        alloc bare := be.strip_mod_prefix(name)
-        if bare == false { bare := name }
-        display := bare
+        display := be.display_name(name)
     }
     mg_note_line(lo)
     x_bind(label)
@@ -7092,7 +7137,7 @@ proc mg_setup(parsed) {
     i := 0
     loop i < main_end {
         alloc op := mg_code[i][0]
-        if op == "CALL" or op == "TCALL" or op == "CALL_VALUE" {
+        if op == "CALL" or op == "TCALL" or op == "CALL_VALUE" or op == "CALL_METHOD" {
             break
         }
         if (op == "STORE_LOCAL" or op == "MAKE_FUNC") and cover[i] == 0 {
