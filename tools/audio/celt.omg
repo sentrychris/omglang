@@ -1,0 +1,1235 @@
+;;;omg
+
+# tools/audio/celt.omg
+#
+# The part of Opus for music: CELT (RFC 6716, section 4.3, with the repairs
+# of RFC 8251). A frame of 2.5 to 20 ms says how loud each of 21 bands of
+# frequencies is, and with the bits that are left what the frequencies in it
+# are like: a list of numbers whose squares add up to one. Nothing says how
+# many bits a band gets. Both sides work it out in the same way, so one wrong
+# number here and the rest of the frame is noise.
+#
+#     import "celt.omg" as celt
+#     alloc coder := celt.Coder(channels)
+#     odds.begin(packet, from, size)
+#     coder.frame(count, first band, band behind the last, channels inside, size, out, at)
+#
+# The sound is added to out[0] and out[1] from `at` on, as numbers between
+# -32768 and 32768.
+
+import "celt_tables.omg" as t
+import "odds.omg" as odds
+import "sums.omg" as sums
+import "waves.omg" as waves
+
+alloc BANDS := 21
+alloc SHORT := 120                     # the shortest frame, and how far one reaches into the next
+alloc PAST := 1026                     # how much of the sound is kept: a wave may be 1022 long
+alloc QUIET := -28.0
+alloc SPREAD_P := [25, 23, 2, 0]
+alloc TRIM_P := [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0]
+alloc THREE_P := [2, 1, 0]
+alloc FROM_BEFORE := [29440 / 32768.0, 26112 / 32768.0, 21248 / 32768.0, 0.5]
+alloc FROM_BELOW := [30147 / 32768.0, 22282 / 32768.0, 12124 / 32768.0, 6554 / 32768.0]
+alloc ALONE_BELOW := 4915 / 32768.0
+# How a band is split in time or in frequency: for each size four pairs, for
+# long blocks and short ones, each in two ways
+alloc SPLIT := [
+    [0, -1, 0, -1, 0, -1, 0, -1],
+    [0, -1, 0, -2, 1, 0, 1, -1],
+    [0, -2, 0, -3, 2, 0, 1, -1],
+    [0, -2, 0, -3, 3, 0, 1, -1]
+]
+alloc JOIN := [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+alloc PART := [0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF]
+alloc EIGHTHS := [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+alloc REPEAT := [[0.306640625, 0.2170410156, 0.1296386719], [0.4638671875, 0.2680664062, 0.0], [0.7998046875, 0.1000976562, 0.0]]
+alloc HALF := 0.7071067811865476
+
+# How many ways there are to put k pulses on n places so that the first place
+# has some, or all behind it: WAYS[least][most] of n and k. More than 2 ^ 40
+# is not told apart.
+proc count_ways() {
+    alloc out := []
+    for k in 0..16 { append(out, list_repeat(0, 178)) }
+    for n in 1..178 {
+        out[1][n] := 1
+    }
+    for a in 2..16 {
+        for b in a..178 {
+            # the number for (b, a), from (b - 1, a), (b, a - 1) and (b - 1, a - 1)
+            alloc one := b - 1 >= a ? out[a][b - 1] : out[a - 1][a]
+            alloc sum := one + out[a - 1][b] + out[a - 1][b - 1]
+            out[a][b] := sum > 1 << 40 ? 1 << 40 : sum
+        }
+    }
+    return out
+}
+alloc WAYS := count_ways()
+proc ways(n, k) { return n < k ? WAYS[n][k] : WAYS[k][n] }
+
+# How the sound of one frame goes over into the next, and the same squared
+proc make_fade() {
+    alloc out := list_repeat(0.0, SHORT)
+    for i in 0..SHORT {
+        alloc s := sums.sine(sums.PI / 2 * (i + 0.5) / SHORT)
+        out[i] := sums.sine(sums.PI / 2 * s * s)
+    }
+    return out
+}
+alloc FADE := make_fade()
+alloc FADE_2 := [v * v for v in FADE]
+
+alloc turns := [none, none, none, none]
+proc turn_for(size) {
+    if turns[size] == none { turns[size] := waves.plan(SHORT << size, 1.0) }
+    return turns[size]
+}
+
+proc low16(v) { return ((v + 32768) & 65535) - 32768 }
+proc part(a, b) { return (16384 + low16(a) * low16(b)) >> 15 }
+
+# a / b, cut towards zero
+proc cut(a, b) { return a < 0 ? 0 - (0 - a) // b : a // b }
+
+# 2 to the power x
+proc double(x) { return sums.power(x * 0.6931471805599453) }
+
+# ---- Pulses ----
+
+# The band at work. What all its parts share lies here.
+alloc band := 0
+alloc spread := 0
+alloc left := 0                        # bits left for the frame, in eighths
+alloc seed := 0
+alloc pulses := list_repeat(0, 178)
+alloc work := list_repeat(0.0, 178)
+alloc copy := list_repeat(0.0, 178)
+
+proc next_seed() {
+    seed := (1664525 * seed + 1013904223) & 0xFFFFFFFF
+    return seed
+}
+
+# Make the squares of x[at] ... add up to the square of `gain`.
+proc scale(x, at, n, gain) {
+    alloc sum := 1e-15
+    for i in at..at + n { sum += x[i] * x[i] }
+    alloc g := gain / sums.root(sum)
+    for i in at..at + n { x[i] *= g }
+    return none
+}
+
+proc turn_once(x, at, n, step, c, s) {
+    for i in at..at + n - step {
+        alloc a := x[i]
+        alloc b := x[i + step]
+        x[i + step] := c * b + s * a
+        x[i] := c * a - s * b
+    }
+    alloc i := at + n - 2 * step - 1
+    loop i >= at {
+        alloc a := x[i]
+        alloc b := x[i + step]
+        x[i + step] := c * b + s * a
+        x[i] := c * a - s * b
+        i -= 1
+    }
+    return none
+}
+
+# A few pulses in many places sound like whistling. So they are smeared.
+proc smear(x, at, n, blocks, k) {
+    if 2 * k >= n or spread == 0 { return none }
+    alloc gain := n / (n + [15, 10, 5][spread - 1] * k)
+    alloc angle := gain * gain * 0.5 * sums.PI / 2
+    alloc c := sums.cosine(angle)
+    alloc s := sums.sine(angle)
+    alloc step := 0
+    if n >= 8 * blocks {
+        step := 1
+        loop (step * step + step) * blocks + (blocks >> 2) < n { step += 1 }
+    }
+    n := n // blocks
+    for i in 0..blocks {
+        if step > 0 { turn_once(x, at + i * n, n, step, s, c) }
+        turn_once(x, at + i * n, n, 1, c, s)
+    }
+    return none
+}
+
+# n numbers made of k pulses. Returns which of the blocks have any.
+proc read_pulses(x, at, n, blocks, k, gain) {
+    alloc i := odds.even(ways(n, k) + ways(n, k + 1))
+    alloc rest := k
+    alloc sum := 0
+    for j in 0..n {
+        if rest == 0 {
+            pulses[j] := 0
+            continue
+        }
+        alloc m := n - j
+        alloc v := ways(m, rest + 1)
+        alloc less := i >= v
+        if less { i -= v }
+        alloc now := rest
+        loop true {
+            v := ways(m, now)
+            if v <= i { break }
+            now -= 1
+        }
+        i -= v
+        v := rest - now
+        rest := now
+        pulses[j] := less ? 0 - v : v
+        sum += v * v
+    }
+    alloc g := gain / sums.root(sum * 1.0)
+    for j in 0..n { x[at + j] := pulses[j] * g }
+    smear(x, at, n, blocks, k)
+    if blocks <= 1 { return 1 }
+    alloc mask := 0
+    alloc each := n // blocks
+    for b in 0..blocks {
+        for j in b * each..(b + 1) * each {
+            if pulses[j] != 0 {
+                mask := mask | (1 << b)
+                break
+            }
+        }
+    }
+    return mask
+}
+
+# ---- The parts of a band ----
+
+# Neighbours in time against neighbours in frequency
+proc haar(x, at, n, step) {
+    n >>= 1
+    for i in at..at + step {
+        alloc a := i
+        for j in 0..n {
+            alloc p := HALF * x[a]
+            alloc q := HALF * x[a + step]
+            x[a] := p + q
+            x[a + step] := p - q
+            a += 2 * step
+        }
+    }
+    return none
+}
+
+# The numbers of a block one after the other, and back
+proc by_block(x, at, n, blocks, ordered) {
+    for i in 0..blocks {
+        alloc to := (ordered ? t.ORDER[blocks - 2 + i] : i) * n
+        for j in 0..n { work[to + j] := x[at + j * blocks + i] }
+    }
+    for i in 0..n * blocks { x[at + i] := work[i] }
+    return none
+}
+proc by_frequency(x, at, n, blocks, ordered) {
+    for i in 0..blocks {
+        alloc from := at + (ordered ? t.ORDER[blocks - 2 + i] : i) * n
+        for j in 0..n { work[j * blocks + i] := x[from + j] }
+    }
+    for i in 0..n * blocks { x[at + i] := work[i] }
+    return none
+}
+
+# The cosine of 0 to 90 degrees (16384), and how much louder one of two parts
+# is than the other, in whole numbers.
+proc whole_cosine(x) {
+    alloc v := (4096 + x * x) >> 13
+    return 1 + 32767 - v + part(v, -7651 + part(v, 8277 + part(-626, v)))
+}
+proc louder(s, c) {
+    alloc a := odds.width(s)
+    alloc b := odds.width(c)
+    s <<= 15 - a
+    c <<= 15 - b
+    return (a - b) * 2048 + part(s, part(s, -2597) + 7932) - part(c, part(c, -2597) + 7932)
+}
+
+proc whole_root(v) {
+    alloc r := int(sums.root(v * 1.0))
+    loop r * r > v { r -= 1 }
+    loop (r + 1) * (r + 1) <= v { r += 1 }
+    return r
+}
+
+# Two halves of a band, or two channels: the angle between them says how loud
+# each is. The answers of angle() stay here.
+alloc mono := false                    # only one channel is to come out
+alloc turned := false                  # the second is the first upside down
+alloc first := 0
+alloc second := 0
+alloc apart := 0                       # how many bits more the first gets
+alloc theta := 0
+alloc cost := 0
+alloc fills := 0
+
+proc angle(n, b, blocks, before, size, pair, all, fill) {
+    alloc high := t.WIDTH[band] + size * 8
+    alloc steps := 1
+    if not (pair and all) {
+        # how fine the angle is, by the bits there are
+        alloc offset := (high >> 1) - (pair and n == 2 ? 16 : 4)
+        alloc m := pair and n == 2 ? 2 * n - 2 : 2 * n - 1
+        alloc q := cut(b + m * offset, m)
+        if b - high - 32 < q { q := b - high - 32 }
+        if q > 64 { q := 64 }
+        if q >= 4 { steps := ((EIGHTHS[q & 7] >> (14 - (q >> 3))) + 1) >> 1 << 1 }
+    }
+    alloc start := odds.used_8()
+    theta := 0
+    turned := false
+    if steps != 1 {
+        alloc h := steps >> 1
+        if pair and n > 2 {
+            alloc many := 3 * (h + 1) + h
+            alloc v := odds.look(many)
+            if v < 3 * (h + 1) {
+                theta := v // 3
+                odds.take(3 * theta, 3 * theta + 3, many)
+            } else {
+                theta := h + 1 + v - 3 * (h + 1)
+                odds.take(v, v + 1, many)
+            }
+        } elif before > 1 or pair {
+            theta := odds.even(steps + 1)
+        } else {
+            alloc many := (h + 1) * (h + 1)
+            alloc v := odds.look(many)
+            if v < (h * (h + 1)) >> 1 {
+                theta := (whole_root(8 * v + 1) - 1) >> 1
+                alloc from := (theta * (theta + 1)) >> 1
+                odds.take(from, from + theta + 1, many)
+            } else {
+                theta := (2 * (steps + 1) - whole_root(8 * (many - v - 1) + 1)) >> 1
+                alloc r := steps + 1 - theta
+                alloc from := many - ((r * (r + 1)) >> 1)
+                odds.take(from, from + r, many)
+            }
+        }
+        theta := theta * 16384 // steps
+    } elif pair and b > 16 and left > 16 {
+        # with one channel in the end the two would cancel each other
+        turned := odds.rare(2) and not mono
+    }
+    cost := odds.used_8() - start
+    alloc full := (1 << blocks) - 1
+    fills := fill
+    if theta == 0 {
+        first := 32767
+        second := 0
+        apart := -16384
+        fills := fill & full
+    } elif theta == 16384 {
+        first := 0
+        second := 32767
+        apart := 16384
+        fills := fill & (full << blocks)
+    } else {
+        first := whole_cosine(theta)
+        second := whole_cosine(16384 - theta)
+        apart := part((n - 1) << 7, louder(second, first))
+    }
+    return none
+}
+
+# Read n numbers into x from `at` on, with b eighths of a bit. What has no
+# bits becomes like what is in `low` from `low_at` on, which is a lower band;
+# with no lower band (low_at is -1) it becomes noise. `fill` says in which
+# blocks there is anything. Returns in which blocks there is something now.
+proc read_part(x, at, n, b, blocks, low, low_at, size, gain, fill) {
+    alloc costs := t.COST_AT[(size + 1) * BANDS + band]
+    alloc most := t.COST[costs]
+    if size != -1 and n > 2 and b > t.COST[costs + most] + 12 {
+        # too many bits for one: two halves
+        n >>= 1
+        size -= 1
+        alloc before := blocks
+        if blocks == 1 { fill := (fill & 1) | (fill << 1) }
+        blocks := (blocks + 1) >> 1
+        angle(n, b, blocks, before, size, false, false, fill)
+        fill := fills
+        b -= cost
+        alloc at_angle := theta
+        alloc more := apart
+        alloc a := first / 32768.0 * gain
+        alloc c := second / 32768.0 * gain
+        if before > 1 and at_angle & 0x3FFF != 0 {
+            if at_angle > 8192 { more -= more >> (4 - size) } else {
+                more += (n << 3) >> (5 - size)
+                if more > 0 { more := 0 }
+            }
+        }
+        alloc one := (b - more) >> 1
+        if one > b { one := b }
+        if one < 0 { one := 0 }
+        alloc two := b - one
+        left -= cost
+        alloc then := left
+        alloc low_2 := low_at < 0 ? -1 : low_at + n
+        alloc up := before >> 1
+        if one >= two {
+            alloc mask := read_part(x, at, n, one, blocks, low, low_at, size, a, fill)
+            alloc spare := one - (then - left)
+            if spare > 24 and at_angle != 0 { two += spare - 24 }
+            return mask | (read_part(x, at + n, n, two, blocks, low, low_2, size, c, fill >> blocks) << up)
+        }
+        alloc mask := read_part(x, at + n, n, two, blocks, low, low_2, size, c, fill >> blocks) << up
+        alloc spare := two - (then - left)
+        if spare > 24 and at_angle != 16384 { one += spare - 24 }
+        return mask | read_part(x, at, n, one, blocks, low, low_at, size, a, fill)
+    }
+    # how many pulses these bits buy
+    alloc q := 0
+    alloc high := most
+    b -= 1
+    for i in 0..6 {
+        alloc mid := (q + high + 1) >> 1
+        if t.COST[costs + mid] >= b { high := mid } else { q := mid }
+    }
+    if b - (q == 0 ? -1 : t.COST[costs + q]) > t.COST[costs + high] - b { q := high }
+    alloc price := q == 0 ? 0 : t.COST[costs + q] + 1
+    left -= price
+    loop left < 0 and q > 0 {
+        left += price
+        q -= 1
+        price := q == 0 ? 0 : t.COST[costs + q] + 1
+        left -= price
+    }
+    if q > 0 { return read_pulses(x, at, n, blocks, q < 8 ? q : (8 + (q & 7)) << ((q >> 3) - 1), gain) }
+    alloc mask := (1 << blocks) - 1
+    fill := fill & mask
+    if fill == 0 {
+        for i in at..at + n { x[i] := 0.0 }
+        return 0
+    }
+    if low_at < 0 {
+        for i in at..at + n {
+            alloc v := next_seed() >> 20
+            x[i] := (v >= 2048 ? v - 4096 : v) * 1.0
+        }
+        fill := mask
+    } else {
+        for i in 0..n { x[at + i] := low[low_at + i] + (next_seed() & 0x8000 != 0 ? 0.00390625 : -0.00390625) }
+    }
+    scale(x, at, n, gain)
+    return fill
+}
+
+# A band of one number: only its sign
+proc read_sign(x, at) {
+    alloc less := false
+    if left >= 8 {
+        less := odds.plain(1) == 1
+        left -= 8
+    }
+    x[at] := less ? -1.0 : 1.0
+    return none
+}
+
+# One band of one channel. If keep_at is not -1, it is kept there for the
+# bands above.
+proc read_band(x, at, n, b, blocks, low, low_at, size, keep, keep_at, gain, split, fill) {
+    if n == 1 {
+        read_sign(x, at)
+        if keep_at >= 0 { keep[keep_at] := x[at] }
+        return 1
+    }
+    alloc long := blocks == 1
+    alloc each := n // blocks
+    alloc joined := split > 0 ? split : 0
+    if low_at >= 0 and (joined > 0 or blocks > 1 or (split < 0 and each & 1 == 0)) {
+        for i in 0..n { copy[i] := low[low_at + i] }
+        low := copy
+        low_at := 0
+    }
+    for k in 0..joined {
+        if low_at >= 0 { haar(low, low_at, n >> k, 1 << k) }
+        fill := JOIN[fill & 15] | (JOIN[fill >> 4] << 2)
+    }
+    blocks >>= joined
+    each <<= joined
+    alloc parted := 0
+    loop split < 0 and each & 1 == 0 {
+        if low_at >= 0 { haar(low, low_at, each, blocks) }
+        fill := fill | (fill << blocks)
+        blocks <<= 1
+        each >>= 1
+        parted += 1
+        split += 1
+    }
+    if blocks > 1 and low_at >= 0 { by_block(low, low_at, each >> joined, blocks << joined, long) }
+    alloc mask := read_part(x, at, n, b, blocks, low, low_at, size, gain, fill)
+    if blocks > 1 { by_frequency(x, at, each >> joined, blocks << joined, long) }
+    for k in 0..parted {
+        blocks >>= 1
+        each <<= 1
+        mask := mask | (mask >> blocks)
+        haar(x, at, each, blocks)
+    }
+    for k in 0..joined {
+        mask := PART[mask]
+        haar(x, at, n >> k, 1 << k)
+    }
+    blocks <<= joined
+    if keep_at >= 0 {
+        alloc g := sums.root(n * 1.0)
+        for i in 0..n { keep[keep_at + i] := g * x[at + i] }
+    }
+    return mask & ((1 << blocks) - 1)
+}
+
+# One band of two channels, as what they have in common and what not
+proc read_pair(x, y, at, n, b, blocks, low, low_at, size, keep, keep_at, split, all, fill) {
+    if n == 1 {
+        read_sign(x, at)
+        read_sign(y, at)
+        if keep_at >= 0 { keep[keep_at] := x[at] }
+        return 1
+    }
+    alloc whole := fill
+    angle(n, b, blocks, blocks, size, true, all, fill)
+    fill := fills
+    b -= cost
+    left -= cost
+    alloc upside := turned
+    alloc at_angle := theta
+    alloc a := first / 32768.0
+    alloc c := second / 32768.0
+    alloc mask := 0
+    if n == 2 {
+        # the second channel is at a right angle to the first
+        alloc one := b
+        alloc sign := 1.0
+        if at_angle != 0 and at_angle != 16384 {
+            one -= 8
+            left -= 8
+            if odds.plain(1) == 1 { sign := -1.0 }
+        }
+        alloc p := at_angle > 8192 ? y : x
+        alloc q := at_angle > 8192 ? x : y
+        mask := read_band(p, at, n, one, blocks, low, low_at, size, keep, keep_at, 1.0, split, whole)
+        q[at] := 0.0 - sign * p[at + 1]
+        q[at + 1] := sign * p[at]
+        for i in at..at + 2 {
+            alloc m := a * x[i]
+            alloc s := c * y[i]
+            x[i] := m - s
+            y[i] := m + s
+        }
+    } else {
+        alloc one := (b - apart) >> 1
+        if one > b { one := b }
+        if one < 0 { one := 0 }
+        alloc two := b - one
+        alloc then := left
+        if one >= two {
+            mask := read_band(x, at, n, one, blocks, low, low_at, size, keep, keep_at, 1.0, split, fill)
+            alloc spare := one - (then - left)
+            if spare > 24 and at_angle != 0 { two += spare - 24 }
+            mask := mask | read_band(y, at, n, two, blocks, low, -1, size, keep, -1, c, split, fill >> blocks)
+        } else {
+            mask := read_band(y, at, n, two, blocks, low, -1, size, keep, -1, c, split, fill >> blocks)
+            alloc spare := two - (then - left)
+            if spare > 24 and at_angle != 16384 { one += spare - 24 }
+            mask := mask | read_band(x, at, n, one, blocks, low, low_at, size, keep, keep_at, 1.0, split, fill)
+        }
+        # back to left and right, each as loud as before
+        alloc both := 0.0
+        alloc side := 0.0
+        for i in at..at + n {
+            both += x[i] * y[i]
+            side += y[i] * y[i]
+        }
+        both *= 2.0 * a
+        alloc e := a * a + side
+        if e + both < 6e-4 or e - both < 6e-4 {
+            for i in at..at + n { y[i] := x[i] }
+        } else {
+            alloc p := 1.0 / sums.root(e - both)
+            alloc q := 1.0 / sums.root(e + both)
+            for i in at..at + n {
+                alloc m := a * x[i]
+                alloc s := y[i]
+                x[i] := p * (m - s)
+                y[i] := q * (m + s)
+            }
+        }
+    }
+    if upside {
+        for i in at..at + n { y[i] := 0.0 - y[i] }
+    }
+    return mask
+}
+
+# ---- A frame ----
+
+class Coder {
+    proc init(channels) {
+        self.channels := channels      # that come out
+        # what is worked out for a frame: the frequencies, the lower bands,
+        # and for each band and channel the blocks that have something
+        self.x := [list_repeat(0.0, 960), list_repeat(0.0, 960)]
+        self.low := [list_repeat(0.0, 640), list_repeat(0.0, 640)]
+        self.mask := list_repeat(0, 2 * BANDS)
+        self.pulses := list_repeat(0, BANDS)
+        self.fine := list_repeat(0, BANDS)
+        self.later := list_repeat(false, BANDS)
+        self.most := list_repeat(0, BANDS)
+        self.boost := list_repeat(0, BANDS)
+        self.split := list_repeat(0, BANDS)
+        self.given := list_repeat(0.0, 960)
+        self.wave := list_repeat(0.0, 960)
+        self.even := 0
+        self.reset()
+    }
+
+    # As at the beginning of a song
+    proc reset() {
+        self.loud := list_repeat(0.0, 2 * BANDS)
+        self.loud_1 := list_repeat(QUIET, 2 * BANDS)
+        self.loud_2 := list_repeat(QUIET, 2 * BANDS)
+        self.seed := 0
+        # the sound that was, and behind it what the last frame leaves for the next
+        self.sound := [list_repeat(0.0, PAST + 960 + SHORT) for c in 0..self.channels]
+        self.sum := [0.0, 0.0]
+        # the waves that come again: [how long, how loud, how smooth], now and before
+        self.wave_now := [15, 0.0, 0]
+        self.wave_old := [15, 0.0, 0]
+        return none
+    }
+
+    proc frame(count, start, end, inside, bytes, out, at) {
+        alloc size := count == 120 ? 0 : count == 240 ? 1 : count == 480 ? 2 : 3
+        alloc loud := self.loud
+        if inside == 1 {
+            for i in 0..BANDS {
+                if loud[BANDS + i] > loud[i] { loud[i] := loud[BANDS + i] }
+            }
+        }
+        alloc bits := bytes * 8
+        alloc used := odds.used()
+        alloc silent := used >= bits or (used == 1 and odds.rare(15))
+        if silent { odds.skip_to(bits) }
+        used := odds.used()
+        # a wave that comes again
+        alloc wave := [15, 0.0, 0]
+        if start == 0 and used + 16 <= bits {
+            if odds.rare(1) {
+                alloc octave := odds.even(6)
+                wave[0] := (16 << octave) + odds.plain(4 + octave) - 1
+                wave[1] := 0.09375 * (odds.plain(3) + 1)
+                if odds.used() + 2 <= bits { wave[2] := odds.pick(THREE_P, 0, 2) }
+            }
+            used := odds.used()
+        }
+        alloc short := false
+        if size > 0 and used + 3 <= bits {
+            short := odds.rare(3)
+            used := odds.used()
+        }
+        alloc alone := used + 3 <= bits and odds.rare(3)
+        self.read_loud(start, end, alone, inside, size, bits)
+        self.read_split(start, end, short, size, bits)
+        spread := odds.used() + 4 <= bits ? odds.pick(SPREAD_P, 0, 5) : 2
+        for i in 0..BANDS {
+            alloc n := (t.EDGE[i + 1] - t.EDGE[i]) << size
+            self.most[i] := ((t.MOST[BANDS * (2 * size + inside - 1) + i] + 64) * inside * n) >> 2
+        }
+        # some bands get more
+        alloc total := bits << 3
+        alloc now := odds.used_8()
+        alloc cheap := 6
+        for i in start..end {
+            alloc wide := (inside * (t.EDGE[i + 1] - t.EDGE[i])) << size
+            alloc step := wide > 48 ? wide : 48
+            if wide << 3 < step { step := wide << 3 }
+            alloc price := cheap
+            alloc boost := 0
+            loop now + (price << 3) < total and boost < self.most[i] {
+                alloc more := odds.rare(price)
+                now := odds.used_8()
+                if not more { break }
+                boost += step
+                total -= step
+                price := 1
+            }
+            self.boost[i] := boost
+            if boost > 0 and cheap > 2 { cheap -= 1 }
+        }
+        alloc trim := now + 48 <= total ? odds.pick(TRIM_P, 0, 7) : 5
+        alloc free := (bits << 3) - odds.used_8() - 1
+        alloc fuller := short and size >= 2 and free >= (size + 2) << 3 ? 8 : 0
+        free -= fuller
+        alloc coded := self.share(start, end, trim, free, inside, size)
+        self.read_fine(start, end, inside)
+        self.read_bands(start, end, inside, size, short, (bits << 3) - fuller, coded)
+        alloc filled := fuller > 0 and odds.plain(1) == 1
+        self.read_rest(start, end, inside, bits - odds.used())
+        if filled { self.fill_up(start, end, inside, size) }
+        if silent {
+            for i in 0..inside * BANDS { loud[i] := QUIET }
+        }
+        self.make_sound(start, end, inside, size, short, silent)
+        self.repeat(count, wave)
+        self.wave_old := size == 0 ? self.wave_now : wave
+        self.wave_now := wave
+        # what the next frame needs to know
+        if inside == 1 {
+            for i in 0..BANDS { loud[BANDS + i] := loud[i] }
+        }
+        if short {
+            for i in 0..2 * BANDS {
+                if loud[i] < self.loud_1[i] { self.loud_1[i] := loud[i] }
+            }
+        } else {
+            self.loud_2 := self.loud_1
+            self.loud_1 := loud[:]
+        }
+        for i in 0..2 * BANDS {
+            if i % BANDS < start or i % BANDS >= end {
+                loud[i] := 0.0
+                self.loud_1[i] := QUIET
+                self.loud_2[i] := QUIET
+            }
+        }
+        self.seed := odds.last()
+        self.give(count, out, at)
+        return none
+    }
+
+    # How loud the bands are: whole steps of 6 dB
+    proc read_loud(start, end, alone, inside, size, bits) {
+        alloc before := alone ? 0.0 : FROM_BEFORE[size]
+        alloc below := alone ? ALONE_BELOW : FROM_BELOW[size]
+        alloc model := (alone ? 42 : 0) + 84 * size
+        alloc sum := [0.0, 0.0]
+        for i in start..end {
+            for c in 0..inside {
+                alloc free := bits - odds.used()
+                alloc v := -1
+                if free >= 15 {
+                    alloc p := model + 2 * (i < 20 ? i : 20)
+                    v := read_change(t.LOUD_P[p] << 7, t.LOUD_P[p + 1] << 6)
+                } elif free >= 2 {
+                    v := odds.pick(THREE_P, 0, 2)
+                    v := v & 1 == 1 ? 0 - (v >> 1) - 1 : v >> 1
+                } elif free >= 1 {
+                    v := odds.rare(1) ? -1 : 0
+                }
+                alloc k := c * BANDS + i
+                alloc old := self.loud[k] < -9.0 ? -9.0 : self.loud[k]
+                self.loud[k] := before * old + sum[c] + v
+                sum[c] := sum[c] + v - below * v
+            }
+        }
+        return none
+    }
+
+    # Which bands are finer in time than the rest, or finer in frequency
+    proc read_split(start, end, short, size, bits) {
+        alloc split := self.split
+        alloc used := odds.used()
+        alloc price := short ? 2 : 4
+        alloc choice := size > 0 and used + price + 1 <= bits
+        if choice { bits -= 1 }
+        alloc now := 0
+        alloc any := 0
+        for i in start..end {
+            if used + price <= bits {
+                if odds.rare(price) { now := 1 - now }
+                used := odds.used()
+                any := any | now
+            }
+            split[i] := now
+            price := short ? 4 : 5
+        }
+        alloc way := SPLIT[size]
+        alloc from := short ? 4 : 0
+        if choice and way[from + any] != way[from + 2 + any] and odds.rare(1) { from += 2 }
+        for i in start..end { split[i] := way[from + split[i]] }
+        return none
+    }
+
+    # Share the bits between the bands. Leaves how many are for the pulses,
+    # how many for a finer loudness, and what is left over; returns behind
+    # which band there are none.
+    proc share(start, end, trim, total, inside, size) {
+        if total < 0 { total := 0 }
+        alloc skip := total >= 8 ? 8 : 0
+        total -= skip
+        alloc for_all := 0             # from which band on both channels are alike
+        alloc for_two := 0             # whether the others are two of their own
+        if inside == 2 {
+            for_all := t.FEW[end - start]
+            if for_all > total { for_all := 0 } else {
+                total -= for_all
+                for_two := total >= 8 ? 8 : 0
+                total -= for_two
+            }
+        }
+        alloc most := self.most
+        alloc boost := self.boost
+        alloc floor := inside << 3
+        alloc least := list_repeat(0, BANDS)
+        alloc lean := list_repeat(0, BANDS)
+        for j in start..end {
+            alloc wide := t.EDGE[j + 1] - t.EDGE[j]
+            alloc v := ((3 * wide) << size << 3) >> 4
+            least[j] := v > floor ? v : floor
+            lean[j] := (inside * wide * (trim - 5 - size) * (end - j - 1) * (1 << (size + 3))) >> 6
+            if wide << size == 1 { lean[j] := lean[j] - floor }
+        }
+        # the two ways between which it lies
+        alloc low := 1
+        alloc high := 10
+        loop low <= high {
+            alloc mid := (low + high) >> 1
+            alloc sum := 0
+            alloc done := false
+            alloc j := end - 1
+            loop j >= start {
+                alloc v := ((inside * (t.EDGE[j + 1] - t.EDGE[j]) * t.SHARE[mid * BANDS + j]) << size) >> 2
+                if v > 0 {
+                    v += lean[j]
+                    if v < 0 { v := 0 }
+                }
+                v += boost[j]
+                if done or v >= least[j] {
+                    done := true
+                    sum += v < most[j] ? v : most[j]
+                } elif v >= floor { sum += floor }
+                j -= 1
+            }
+            if sum > total { high := mid - 1 } else { low := mid + 1 }
+        }
+        high := low
+        low -= 1
+        alloc one := list_repeat(0, BANDS)
+        alloc two := list_repeat(0, BANDS)
+        alloc must := start            # the last band that asked for more is not left out
+        for j in start..end {
+            alloc wide := inside * (t.EDGE[j + 1] - t.EDGE[j])
+            alloc p := ((wide * t.SHARE[low * BANDS + j]) << size) >> 2
+            alloc q := high > 10 ? most[j] : ((wide * t.SHARE[high * BANDS + j]) << size) >> 2
+            if p > 0 {
+                p += lean[j]
+                if p < 0 { p := 0 }
+            }
+            if q > 0 {
+                q += lean[j]
+                if q < 0 { q := 0 }
+            }
+            if low > 0 { p += boost[j] }
+            q += boost[j]
+            if boost[j] > 0 { must := j }
+            one[j] := p
+            two[j] := q > p ? q - p : 0
+        }
+        # and where between them, in 64 steps
+        low := 0
+        high := 64
+        for i in 0..6 {
+            alloc mid := (low + high) >> 1
+            alloc sum := 0
+            alloc done := false
+            alloc j := end - 1
+            loop j >= start {
+                alloc v := one[j] + ((mid * two[j]) >> 6)
+                if done or v >= least[j] {
+                    done := true
+                    sum += v < most[j] ? v : most[j]
+                } elif v >= floor { sum += floor }
+                j -= 1
+            }
+            if sum > total { high := mid } else { low := mid }
+        }
+        alloc bits := self.pulses
+        alloc sum := 0
+        alloc done := false
+        alloc j := end - 1
+        loop j >= start {
+            alloc v := one[j] + ((low * two[j]) >> 6)
+            if not done {
+                if v >= least[j] { done := true } else { v := v >= floor ? floor : 0 }
+            }
+            if v > most[j] { v := most[j] }
+            bits[j] := v
+            sum += v
+            j -= 1
+        }
+        # bands at the top that are left out
+        alloc coded := end
+        loop true {
+            j := coded - 1
+            if j <= must {
+                total += skip
+                break
+            }
+            alloc free := total - sum
+            alloc all := t.EDGE[coded] - t.EDGE[start]
+            alloc each := cut(free, all)
+            free -= all * each
+            alloc rest := free - (t.EDGE[j] - t.EDGE[start])
+            alloc v := bits[j] + each * (t.EDGE[coded] - t.EDGE[j]) + (rest > 0 ? rest : 0)
+            if v >= (least[j] > floor + 8 ? least[j] : floor + 8) {
+                if odds.rare(1) { break }
+                sum += 8
+                v -= 8
+            }
+            sum -= bits[j] + for_all
+            if for_all > 0 { for_all := t.FEW[j - start] }
+            sum += for_all
+            if v >= floor {
+                sum += floor
+                bits[j] := floor
+            } else { bits[j] := 0 }
+            coded -= 1
+        }
+        self.alike := for_all > 0 ? start + odds.even(coded + 1 - start) : 0
+        if self.alike <= start {
+            total += for_two
+            for_two := 0
+        }
+        self.two := for_two > 0 and odds.rare(1)
+        # what is left goes to all
+        alloc free := total - sum
+        alloc all := t.EDGE[coded] - t.EDGE[start]
+        alloc each := cut(free, all)
+        free -= all * each
+        for j in start..coded {
+            alloc wide := t.EDGE[j + 1] - t.EDGE[j]
+            alloc v := free < wide ? free : wide
+            bits[j] := bits[j] + each * wide + v
+            free -= v
+        }
+        # what of it makes the loudness finer
+        alloc fine := self.fine
+        alloc over := 0
+        for j in start..coded {
+            alloc n := (t.EDGE[j + 1] - t.EDGE[j]) << size
+            alloc have := bits[j] + over
+            alloc extra := 0
+            if n > 1 {
+                extra := have > most[j] ? have - most[j] : 0
+                have -= extra
+                alloc many := inside * n + (inside == 2 and n > 2 and not self.two and j < self.alike ? 1 : 0)
+                alloc wide := many * (t.WIDTH[j] + (size << 3))
+                alloc offset := (wide >> 1) - many * 21
+                if n == 2 { offset += (many << 3) >> 2 }
+                if have + offset < (many * 2) << 3 { offset += wide >> 2 } elif have + offset < (many * 3) << 3 { offset += wide >> 3 }
+                alloc v := have + offset + (many << 2)
+                v := v < 0 ? 0 : (v // many) >> 3
+                if inside * v > have >> 3 { v := (have >> (inside - 1)) >> 3 }
+                if v > 8 { v := 8 }
+                fine[j] := v
+                self.later[j] := v * (many << 3) >= have + offset
+                have -= (inside * v) << 3
+            } else {
+                extra := have > floor ? have - floor : 0
+                have -= extra
+                fine[j] := 0
+                self.later[j] := true
+            }
+            bits[j] := have
+            if extra > 0 {
+                alloc v := extra >> (inside + 2)
+                if v > 8 - fine[j] { v := 8 - fine[j] }
+                fine[j] := fine[j] + v
+                alloc more := (v * inside) << 3
+                self.later[j] := more >= extra - over
+                extra -= more
+            }
+            over := extra
+        }
+        for j in coded..end {
+            fine[j] := (bits[j] >> (inside - 1)) >> 3
+            bits[j] := 0
+            self.later[j] := fine[j] < 1
+        }
+        self.over := over
+        return coded
+    }
+
+    proc read_fine(start, end, inside) {
+        for i in start..end {
+            alloc n := self.fine[i]
+            if n <= 0 { continue }
+            for c in 0..inside {
+                self.loud[c * BANDS + i] += (odds.plain(n) + 0.5) / (1 << n) - 0.5
+            }
+        }
+        return none
+    }
+
+    # Bits that nobody wanted
+    proc read_rest(start, end, inside, bits) {
+        for turn in 0..2 {
+            for i in start..end {
+                if bits < inside { break }
+                if self.fine[i] >= 8 or self.later[i] != (turn == 1) { continue }
+                for c in 0..inside {
+                    self.loud[c * BANDS + i] += (odds.plain(1) - 0.5) / (2 << self.fine[i])
+                    bits -= 1
+                }
+            }
+        }
+        return none
+    }
+
+    # What the frequencies of all bands are like
+    proc read_bands(start, end, inside, size, short, total, coded) {
+        alloc blocks := short ? 1 << size : 1
+        alloc [x, y] := self.x
+        alloc [low, low_2] := self.low
+        alloc zero := t.EDGE[start] << size
+        alloc mask := self.mask
+        alloc over := self.over
+        alloc two := self.two
+        alloc from := 0                # the band up to which there is something to repeat
+        alloc fresh := true
+        seed := self.seed
+        mono := self.channels == 1
+        for i in start..end {
+            band := i
+            alloc at := t.EDGE[i] << size
+            alloc n := (t.EDGE[i + 1] << size) - at
+            alloc now := odds.used_8()
+            if i != start { over -= now }
+            left := total - now - 1
+            alloc b := 0
+            if i < coded {
+                alloc rest := coded - i
+                b := self.pulses[i] + cut(over, rest < 3 ? rest : 3)
+                if b > left + 1 { b := left + 1 }
+                if b > 16383 { b := 16383 }
+                if b < 0 { b := 0 }
+            }
+            if (at - n >= zero or i == start + 1) and (fresh or from == 0) { from := i }
+            if i == start + 1 {
+                # the first band of music above speech is too narrow for the second
+                alloc p := (t.EDGE[start + 1] - t.EDGE[start]) << size
+                for j in p..n {
+                    low[j] := low[j - (n - p)]
+                    if two { low_2[j] := low_2[j - (n - p)] }
+                }
+            }
+            alloc split := self.split[i]
+            alloc low_at := -1
+            alloc fill := (1 << blocks) - 1
+            alloc fill_2 := fill
+            if from != 0 and (spread != 3 or blocks > 1 or split < 0) {
+                low_at := (t.EDGE[from] << size) - zero - n
+                if low_at < 0 { low_at := 0 }
+                alloc p := from - 1
+                loop t.EDGE[p] << size > low_at + zero { p -= 1 }
+                alloc q := from
+                loop q < i and t.EDGE[q] << size < low_at + zero + n { q += 1 }
+                fill := 0
+                fill_2 := 0
+                loop true {
+                    fill := fill | mask[p * inside]
+                    fill_2 := fill_2 | mask[p * inside + inside - 1]
+                    p += 1
+                    if p >= q { break }
+                }
+            }
+            alloc keep_at := i == end - 1 ? -1 : at - zero
+            if two and i == self.alike {
+                two := false
+                for j in 0..at - zero { low[j] := (low[j] + low_2[j]) * 0.5 }
+            }
+            if two {
+                fill := read_band(x, at, n, b >> 1, blocks, low, low_at, size, low, keep_at, 1.0, split, fill)
+                fill_2 := read_band(y, at, n, b >> 1, blocks, low_2, low_at, size, low_2, keep_at, 1.0, split, fill_2)
+            } else {
+                fill := fill | fill_2
+                if inside == 2 {
+                    fill := read_pair(x, y, at, n, b, blocks, low, low_at, size, low, keep_at, split, i >= self.alike, fill)
+                } else {
+                    fill := read_band(x, at, n, b, blocks, low, low_at, size, low, keep_at, 1.0, split, fill)
+                }
+                fill_2 := fill
+            }
+            mask[i * inside] := fill
+            mask[i * inside + inside - 1] := fill_2
+            over += self.pulses[i] + now
+            fresh := b > n << 3
+        }
+        return none
+    }
+
+    # Short blocks with nothing in them, between others, would be heard as
+    # holes: they get a little noise.
+    proc fill_up(start, end, inside, size) {
+        for i in start..end {
+            alloc wide := t.EDGE[i + 1] - t.EDGE[i]
+            alloc deep := ((1 + self.pulses[i]) // wide) >> size
+            alloc most := 0.5 * double(-0.125 * deep)
+            alloc each := 1.0 / sums.root((wide << size) * 1.0)
+            for c in 0..inside {
+                alloc k := c * BANDS + i
+                alloc a := self.loud_1[k]
+                alloc b := self.loud_2[k]
+                if inside == 1 {
+                    if self.loud_1[BANDS + i] > a { a := self.loud_1[BANDS + i] }
+                    if self.loud_2[BANDS + i] > b { b := self.loud_2[BANDS + i] }
+                }
+                alloc rise := self.loud[k] - (a < b ? a : b)
+                if rise < 0.0 { rise := 0.0 }
+                alloc r := 2.0 * double(0.0 - rise)
+                if size == 3 { r *= 1.41421356 }
+                if r > most { r := most }
+                r *= each
+                alloc x := self.x[c]
+                alloc at := t.EDGE[i] << size
+                alloc any := false
+                for b in 0..1 << size {
+                    if self.mask[i * inside + c] & (1 << b) != 0 { continue }
+                    for j in 0..wide { x[at + (j << size) + b] := next_seed() & 0x8000 != 0 ? r : 0.0 - r }
+                    any := true
+                }
+                if any { scale(x, at, wide << size, 1.0) }
+            }
+        }
+        return none
+    }
+
+    # From the bands to frequencies, and from those to sound
+    proc make_sound(start, end, inside, size, short, silent) {
+        for c in 0..inside {
+            alloc x := self.x[c]
+            alloc edge := silent ? 0 : t.EDGE[start] << size
+            for i in 0..edge { x[i] := 0.0 }
+            if not silent {
+                for i in start..end {
+                    alloc v := self.loud[c * BANDS + i] + t.MEAN[i] * 0.0625
+                    alloc g := double(v > 32.0 ? 32.0 : v)
+                    for j in edge..t.EDGE[i + 1] << size { x[j] *= g }
+                    edge := t.EDGE[i + 1] << size
+                }
+            }
+            for i in edge..SHORT << size { x[i] := 0.0 }
+        }
+        if self.channels == 1 and inside == 2 {
+            alloc [x, y] := self.x
+            for i in 0..SHORT << size { x[i] := (x[i] + y[i]) * 0.5 }
+        }
+        alloc many := short ? 1 << size : 1
+        alloc turn := turn_for(short ? 0 : size)
+        alloc m := short ? SHORT : SHORT << size
+        alloc wave := self.wave
+        for c in 0..self.channels {
+            alloc x := self.x[inside == 1 ? 0 : c]
+            alloc sound := self.sound[c]
+            for b in 0..many {
+                waves.back(turn, x, b, many, wave)
+                alloc at := PAST + b * m
+                # what the last one left, and this one coming in
+                for i in 0..60 {
+                    sound[at + i] := sound[at + i] + FADE[i] * wave[m - 60 + i]
+                    sound[at + 60 + i] := sound[at + 60 + i] - FADE[60 + i] * wave[m - 1 - i]
+                }
+                alloc z := at + 60 + m - 1
+                for i in 60..m - 60 { sound[z - i] := 0.0 - wave[i] }
+                # and going out
+                for i in 0..60 {
+                    sound[at + m + i] := 0.0 - FADE[119 - i] * wave[59 - i]
+                    sound[at + m + 60 + i] := 0.0 - FADE[59 - i] * wave[i]
+                }
+            }
+        }
+        return none
+    }
+
+    # Waves that come again: add what was one wave ago.
+    proc repeat(count, wave) {
+        for sound in self.sound {
+            comb(sound, PAST, SHORT, self.wave_old, self.wave_now)
+            if count > SHORT { comb(sound, PAST + SHORT, count - SHORT, self.wave_now, wave) }
+        }
+        return none
+    }
+
+    # Add the sound of the frame to what goes out, with the low frequencies
+    # as loud as they were.
+    proc give(count, out, at) {
+        for c, sound in self.sound {
+            alloc y := out[c]
+            alloc sum := self.sum[c]
+            for i in 0..count {
+                alloc v := sound[PAST + i] + sum
+                sum := 0.8500061035 * v
+                y[at + i] += v
+            }
+            self.sum[c] := sum
+            for i in 0..PAST + SHORT { sound[i] := sound[count + i] }
+        }
+        return none
+    }
+}
+
+# Add to n numbers of x from `at` on what was a wave before them: at first as
+# `old` says, then more and more as `new` does.
+proc comb(x, at, n, old, new) {
+    alloc [far_0, gain_0, kind_0] := old
+    alloc [far, gain, kind_1] := new
+    if gain_0 == 0.0 and gain == 0.0 { return none }
+    if far_0 < 15 { far_0 := 15 }
+    if far < 15 { far := 15 }
+    alloc a := REPEAT[kind_1][0] * gain
+    alloc b := REPEAT[kind_1][1] * gain
+    alloc c := REPEAT[kind_1][2] * gain
+    alloc i := at
+    if gain_0 != gain or far_0 != far or kind_0 != kind_1 {
+        alloc p := REPEAT[kind_0][0] * gain_0
+        alloc q := REPEAT[kind_0][1] * gain_0
+        alloc r := REPEAT[kind_0][2] * gain_0
+        for k in 0..SHORT {
+            alloc f := FADE_2[k]
+            alloc e := 1.0 - f
+            alloc u := i - far_0
+            alloc v := i - far
+            x[i] := x[i] + e * (p * x[u] + q * (x[u + 1] + x[u - 1]) + r * (x[u + 2] + x[u - 2])) + f * (a * x[v] + b * (x[v + 1] + x[v - 1]) + c * (x[v + 2] + x[v - 2]))
+            i += 1
+        }
+    }
+    if gain == 0.0 { return none }
+    loop i < at + n {
+        alloc v := i - far
+        x[i] := x[i] + a * x[v] + b * (x[v + 1] + x[v - 1]) + c * (x[v + 2] + x[v - 2])
+        i += 1
+    }
+    return none
+}
+
+# A change of the loudness: 0 most often, then 1 and -1, and so on.
+proc read_change(share, decay) {
+    alloc v := odds.look_bits(15)
+    if v < share {
+        odds.take(0, share, 32768)
+        return 0
+    }
+    alloc n := 1
+    alloc from := share
+    share := (((32768 - 32 - share) * (16384 - decay)) >> 15) + 1
+    loop share > 1 and v >= from + 2 * share {
+        share *= 2
+        from += share
+        share := (((share - 2) * decay) >> 15) + 1
+        n += 1
+    }
+    if share <= 1 {
+        alloc more := (v - from) >> 1
+        n += more
+        from += 2 * more
+    }
+    if v < from + share { n := 0 - n } else { from += share }
+    odds.take(from, from + share < 32768 ? from + share : 32768, 32768)
+    return n
+}
