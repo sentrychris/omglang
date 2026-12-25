@@ -39,12 +39,8 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   only musl, and the other way round. `omg --profile` runs such a program
   without its libraries, so `ffi_open` raises there.
 - `pow`, `sin`, `cos`, `tan` and `log` use x87 instructions and can
-  differ from a C library or a JavaScript engine in the last digit;
-  `tan(1.0)` differs by one ulp between the Linux and Windows runtimes.
-  Tests print such results rounded. The larger the angle, the fewer
-  digits of `sin`, `cos` and `tan` are right: all at 10^9, seven at
-  10^12, one at 10^18. A float literal with more than 19 significant
-  digits may be one ulp off.
+  differ from a C library or a JavaScript engine in the last digit. Tests
+  print such results rounded.
 - `bytes_to_string` and `read_file` do not check that their text is
   valid UTF-8. A byte that is not part of a whole character is a
   character on its own (`length`, `s[i]`, `for`, `str_find`), and
