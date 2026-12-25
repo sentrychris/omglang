@@ -1,0 +1,715 @@
+;;;omg
+
+# tools/ssh/lib/server.omg: one connection of somebody who wants in
+#
+# sshd has a process for each connection, and this is what it does: agree on keys, find
+# out who it is, then start what they ask for. All that is started runs with
+# their rights: shells, commands, the service for files, and also the helper that
+# makes forwarded connections.
+
+import "../../lib/users.omg" as users
+import "../../unix/lib/cmd.omg" as cmd
+import "channels.omg" as channels
+import "forward.omg" as forward
+import "keys.omg" as keys
+import "known.omg" as known
+import "link.omg" as link
+import "session.omg" as session
+import "terminal.omg" as terminal
+import "wire.omg" as wire
+
+alloc SHELLS := 10              # sessions in one connection
+alloc LOGIN := ["sh", "bash", "dash", "zsh", "ksh", "fish"]     # know what -l is
+alloc PILE := 64 * 1024 * 1024  # answers that somebody may leave unread
+
+# `h` is the socket, `o` has what sshd's settings say (see sshd.omg), `say(text)`
+# writes to the log and `result(word)` tells sshd "in" or "wrong". Comes back when the
+# connection is over.
+proc serve(h, o, say, result) {
+    alloc c := Connection(h, o, say, result)
+    try {
+        c.begin()
+        c.log_in()
+        c.work()
+    } except e {
+        alloc why := wire.harmless(cmd.why(e))
+        # OpenSSH says goodbye, which is no trouble worth a line
+        say(c.who != none and str_find(why, "the other side ends the connection") == 0 ? f"{c.who.name} from {c.peer} has left" : f"{c.peer}: {why}")
+    }
+    for p in c.programs { p.lost() }
+    c.s.close()
+    return none
+}
+
+class Connection {
+    proc init(h, o, say, result) {
+        self.o := o
+        self.say := say
+        self.result := result
+        self.peer := tcp_peer(h)
+        self.link := link.Link(link.SERVER, {keys: o.keys, user_algs: keys.ALGS})
+        self.s := session.Session(h, h, self.link)
+        self.s.early := true
+        self.until := clock_ms() + o.grace * 1000
+        self.who := none            # the person who is in
+        self.may := {pty: true, forward: true, command: none}
+        self.programs := []
+        self.here := tcp_local(h)
+        self.listening := {}
+    }
+
+    # --- before somebody is in ---
+
+    proc _step() {
+        alloc left := self.until - clock_ms()
+        if left <= 0 { raise("took too long to log in") }
+        if self.s.over { raise("went away before logging in") }
+        self.s.step(left)
+        return self._told()
+    }
+    # Whether we were told to end, as when the computer is switched off.
+    proc _told() {
+        for name in signals_seen() { if name == "TERM" or name == "INT" { raise("this computer ends the connection") } }
+        return none
+    }
+    proc _next() {
+        loop length(self.s.inbox) == 0 { self._step() }
+        return wire.In(list_pop(self.s.inbox, 0))
+    }
+    proc begin() {
+        loop not self.link.ready() { self._step() }
+        return none
+    }
+
+    proc log_in() {
+        alloc i := self._next()
+        if i.byte() != 5 or i.words() != "ssh-userauth" { raise("wants something else than to log in") }
+        self.link.send(wire.Out().byte(6).text("ssh-userauth").bytes())
+        if self.o.banner != "" { self.link.send(wire.Out().byte(53).text(self.o.banner).text("").bytes()) }
+        alloc tries := 0
+        alloc asked := 0
+        loop true {
+            i := self._next()
+            asked += 1
+            if asked > 100 { raise("asks too much") }
+            if i.byte() != 50 { raise("says something else than who it is") }
+            alloc name := i.words()
+            alloc service := i.words()
+            alloc method := i.words()
+            if service != "ssh-connection" { raise("wants a service that is not here") }
+            alloc how := none
+            if method == "publickey" and self.o.by_key {
+                how := self._by_key(name, i)
+                if how == "asked" { continue }
+            } elif method == "password" and self.o.by_password {
+                how := self._by_password(name, i)
+            }
+            if how != none {
+                self.say(f"{self.who.name} is in from {self.peer}, {how}")
+                self.result("in")
+                self.link.send(to_bytes([52]))
+                return none
+            }
+            if method != "none" {
+                self.say(f"{wire.harmless(name)} from {self.peer} was not let in ({wire.harmless(method)})")
+                # who has several keys tries them all, and nobody guesses one
+                if method != "publickey" { self.result("wrong") }
+                tries += 1
+                if tries >= self.o.tries {
+                    self.link.bye("Too many authentication failures")
+                    raise("tried too often")
+                }
+            }
+            alloc ways := []
+            if self.o.by_key { append(ways, "publickey") }
+            if self.o.by_password { append(ways, "password") }
+            self.link.send(wire.Out().byte(51).names(ways).truth(false).bytes())
+        }
+    }
+
+    # The person of that name, if the settings let them in at all.
+    proc _person(name, by_password) {
+        alloc p := users.person(self.o.db(), name)
+        if p == none or not self.o.lets_in(p) { return none }
+        if p.uid == 0 and (self.o.root == "no" or by_password and self.o.root != "yes") { return none }
+        # one who is no root can only be itself
+        if user_ids().uid != 0 and p.uid != user_ids().uid { return none }
+        if p.shell != "" and not file_exists(p.shell) { return none }
+        for s in ["/bin/false", "/sbin/nologin", "/usr/sbin/nologin", "/usr/bin/false"] {
+            if p.shell == s { return none }
+        }
+        return p
+    }
+
+    proc _by_password(name, i) {
+        alloc other := i.truth()
+        alloc password := i.name()
+        alloc begun := clock_ms()
+        alloc p := self._person(name, true)
+        # It takes as long for somebody who does not exist, and a user without a
+        # password is one who sits in front of this computer.
+        alloc fits := self.o.fits(p == none ? "" : p.name, password)
+        alloc took := clock_ms() - begun
+        if p == none or not fits or password == "" or other {
+            sleep_ms(took < 1000 ? 1000 - took : 0)
+            return none
+        }
+        self.who := p
+        return "with a password"
+    }
+
+    proc _by_key(name, i) {
+        alloc signed := i.truth()
+        alloc alg := i.words()
+        alloc blob := i.text()
+        alloc p := self._person(name, false)
+        alloc k := p == none ? none : allowed(self.o, p, blob, forward.apart(self.peer)[0])
+        if alg not in keys.ALGS or k == none { return none }
+        if not signed {
+            self.link.send(wire.Out().byte(60).text(alg).text(blob).bytes())
+            return "asked"
+        }
+        alloc o := wire.Out().text(self.link.id).byte(50).text(i.b[5:5 + wire.number_at(i.b, 1)]).text("ssh-connection").text("publickey")
+        o.truth(true).text(alg).text(blob)
+        if not keys.verify(alg, blob, i.text(), o.bytes()) { return none }
+        self.who := p
+        self.may := k
+        return f"with the key {keys.fingerprint(blob)}" + (k.comment == "" ? "" : f" ({wire.harmless(k.comment)})")
+    }
+
+    # --- afterwards ---
+
+    proc work() {
+        alloc s := self.s
+        s.channels.on.opened := proc(kind, i, ch) { return self._opened(kind, i, ch) }
+        s.channels.on.asked := proc(name, i) { return self._asked(name, i) }
+        signal_action("CHLD", "count")
+        alloc silent := 0
+        alloc every := self.o.alive * 1000
+        s.early := false
+        loop not s.over {
+            # some come together with the last one of the login
+            for m in s.inbox {
+                if not s.channels.take(m) and m[0] != 50 { self.link.send(wire.Out().byte(3).number(0).bytes()) }
+            }
+            s.inbox := []
+            alloc wait := -1
+            if every > 0 {
+                wait := s.heard + every * (silent + 1) - clock_ms()
+                if wait <= 0 {
+                    if silent >= 3 { raise("no sign of life") }
+                    silent += 1
+                    s.channels.ask("keepalive@openssh.com", none, proc(ok, i) { silent := 0 })
+                    wait := every
+                }
+            }
+            for p in self.programs { p.look() }
+            self.programs := [p for p in self.programs if not p.over]
+            s.step(wait)
+            self._told()
+            if s.waiting() > PILE { raise("does not read what it asks for") }
+        }
+        self.say(f"{self.who.name} from {self.peer} has left")
+        return none
+    }
+
+    proc _opened(kind, i, ch) {
+        if kind == "session" {
+            if length(self.programs) >= SHELLS { return "too many sessions" }
+            append(self.programs, Program(self, ch))
+            return ""
+        }
+        if kind == "direct-tcpip" {
+            alloc host := i.words()
+            alloc port := i.number()
+            if not self.may.forward or not self.o.forward or self.may.command != none { return channels.FORBIDDEN }
+            # The helper has the rights of the user, and says first how it went.
+            alloc p := self.start([executable_path(), "--join", host, f"{port}"], {stdin: "pipe", stdout: "pipe", stderr: "null"}, {})
+            self.s.add(Helper(ch, p))
+            return none
+        }
+        return channels.UNKNOWN
+    }
+
+    proc _asked(name, i) {
+        if name == "tcpip-forward" {
+            alloc bind := i.words()
+            alloc port := i.number()
+            if not self.may.forward or not self.o.forward or self.may.command != none or port > 65535 or port > 0 and port < 1024 and self.who.uid != 0 { return false }
+            alloc place := not self.o.wide or bind == "localhost" or bind == "127.0.0.1" ? "127.0.0.1" : bind == "" or bind == "0.0.0.0" or bind == "::" ? "::" : bind
+            alloc h := none
+            try { h := tcp_listen(place, port) } except e { return false }
+            alloc real := forward.apart(tcp_local(h))[1]
+            alloc l := forward.Listener(h, proc(caller) {
+                alloc [address, number] := forward.apart(tcp_peer(caller))
+                alloc ch := self.s.channels.open("forwarded-tcpip", wire.Out().text(bind).number(real).text(address).number(number).bytes(),
+                    {refused: proc(why) { return tcp_close(caller) }})
+                ch.call({ready: proc() { return self.s.add(forward.Joined(ch, caller)) }})
+                return none
+            })
+            self.listening[f"{bind} {real}"] := l
+            self.s.add(l)
+            return port == 0 ? wire.of_number(real) : true
+        }
+        if name == "cancel-tcpip-forward" {
+            alloc key := i.words()
+            key := f"{key} {i.number()}"
+            if not has_key(self.listening, key) { return false }
+            alloc l := self.listening[key]
+            dict_delete(self.listening, key)
+            l.over := true
+            tcp_close(l.source)
+            return true
+        }
+        return none
+    }
+
+    # Starts a program as the user who is in, with nothing of our own environment.
+    proc start(argv, options, env) {
+        alloc p := self.who
+        alloc all := {}
+        for name in environment() { all[name] := none }
+        alloc own := {HOME: p.home, USER: p.name, LOGNAME: p.name, SHELL: p.shell == "" ? "/bin/sh" : p.shell,
+            PATH: p.uid == 0 ? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" : "/usr/local/bin:/usr/bin:/bin",
+            SSH_CLIENT: self._client(), SSH_CONNECTION: self._between()}
+        alloc o := {dir: is_dir(p.home) ? p.home : "/", env: {**all, **env, **own}, **options}
+        if user_ids().uid == 0 and p.uid != 0 { o.user := {uid: p.uid, gid: p.gid, groups: users.groups_of(self.o.db(), p)} }
+        return process_start(argv, o)
+    }
+    proc _client() {
+        alloc [a, b] := [forward.apart(self.peer), forward.apart(self.here)]
+        return f"{a[0]} {a[1]} {b[1]}"
+    }
+    proc _between() {
+        alloc [a, b] := [forward.apart(self.peer), forward.apart(self.here)]
+        return f"{a[0]} {a[1]} {b[0]} {b[1]}"
+    }
+}
+
+# The names in the environment of this program.
+proc environment() {
+    alloc out := []
+    try {
+        alloc h := file_open("/proc/self/environ", "rb")
+        alloc b := file_read(h)
+        file_close(h)
+        alloc from := 0
+        for i, c in b {
+            if c == 61 and from >= 0 {
+                append(out, bytes_to_string(b[from:i]))
+                from := -1
+            } elif c == 0 {
+                from := i + 1
+            }
+        }
+    } except e { }
+    return out
+}
+
+# Joins a channel to the helper that makes a connection with the rights of the
+# user. Its first line is "+" when it has one, or why not.
+class Helper extends session.Stream {
+    proc init(ch, p) {
+        super.init(ch, p.stdout, p.stdin, 4096, 0)
+        self.p := p
+        self.first := to_bytes([])
+        self.open := false
+        self.leaves := true
+        self.on_done := proc() { return self._shut() }
+        ch.call({
+            data: proc(b, kind) { return self.take(b) },
+            end: proc() { return self.finish() },
+            gone: proc() { return self._leave() }
+        })
+    }
+    proc reads() { return self.source != none and (not self.open or not self.ch.full()) }
+    proc _shut() {
+        if self.sink != none { tcp_close(self.sink) }
+        self.sink := none
+        return none
+    }
+    proc _leave() {
+        if self.over { return none }
+        self.over := true
+        self._shut()
+        if self.source != none { tcp_close(self.source) }
+        self.source := none
+        process_kill(self.p.pid, true)
+        process_wait(self.p.process, -1)
+        return none
+    }
+    proc read() {
+        alloc h := self.source
+        alloc b := tcp_read(h, 65536)
+        if self.open {
+            if length(b) == 0 {
+                self.source := none
+                tcp_close(h)
+                return self.done ? self.ch.leave() : self.ch.finish()
+            }
+            return self.ch.send(b, 0)
+        }
+        self.first := self.first + b
+        alloc end := -1
+        for i, c in self.first { if c == 10 and end < 0 { end := i } }
+        if end < 0 and length(b) > 0 { return none }
+        if end == 1 and self.first[0] == 43 {
+            self.open := true
+            self.ch.settle("")
+            return self.ch.send(self.first[2:], 0)
+        }
+        self.ch.settle(end < 0 ? "it did not work" : wire.as_text(self.first[:end]))
+        return self._leave()
+    }
+}
+
+# What the helper does: a connection there, its bytes here.
+proc join(host, port) {
+    alloc h := none
+    try { h := tcp_connect(host, port, 30000) } except e {
+        print(cmd.why(e) + "\n")
+        exit(1)
+    }
+    alloc in_ := cmd.stdin()
+    alloc out := file_open("/dev/fd/1", "ab")
+    tcp_write(out, to_bytes("+\n"))
+    tcp_nonblocking(h, true)
+    alloc waits := to_bytes([])
+    alloc at := 0
+    alloc more := true
+    loop true {
+        alloc [r, w] := tcp_poll(more and at == length(waits) ? [h, in_] : [h], at < length(waits) ? [h] : [], -1)
+        if h in r {
+            alloc b := false
+            try { b := tcp_read(h, 65536) } except e { exit(1) }
+            if b != false {
+                if length(b) == 0 { exit(0) }
+                alloc sent := 0
+                loop sent < length(b) { sent += tcp_write(out, b, sent) }
+            }
+        }
+        if more and in_ in r {
+            waits := tcp_read(in_, 65536)
+            at := 0
+            if length(waits) == 0 {
+                more := false
+                tcp_finish(h)
+            }
+        }
+        if at < length(waits) { at += tcp_write(h, waits, at) }
+    }
+}
+
+# --- a shell or a command -----------------------------------------------------------------
+
+alloc SIGNALS := ["ABRT", "ALRM", "FPE", "HUP", "ILL", "INT", "KILL", "PIPE", "QUIT", "SEGV", "TERM", "USR1", "USR2"]
+
+class Program {
+    proc init(c, ch) {
+        self.c := c
+        self.ch := ch
+        self.env := {}
+        self.size := none           # [rows, columns] when it wants a terminal
+        self.modes := none          # and how that one is set
+        self.p := none
+        self.code := none
+        self.pty := -1
+        self.streams := []
+        self.over := false
+        ch.call({
+            asked: proc(name, i) { return self._asked(name, i) },
+            gone: proc() { return self.lost() }
+        })
+    }
+
+    proc _asked(name, i) {
+        if name == "env" {
+            alloc key := i.words()
+            alloc value := i.name()
+            # Only what is about language: others can change what a program does.
+            if self.p != none or length(self.env) > 50 or length(value) > 4096 or key != "LANG" and key[:3] != "LC_" and key != "COLORTERM" { return false }
+            self.env[key] := value
+            return true
+        }
+        if name == "pty-req" {
+            if self.p != none or not self.c.may.pty { return false }
+            alloc kind := i.words()
+            alloc columns := i.number()
+            self.size := _size(i.number(), columns)
+            i.number()
+            i.number()
+            self.modes := i.text()
+            self.env["TERM"] := kind == "" or str_find(kind, "/") >= 0 ? "dumb" : kind
+            return true
+        }
+        if name == "window-change" {
+            if self.pty < 0 { return false }
+            alloc columns := i.number()
+            self.size := _size(i.number(), columns)
+            pty_resize(self.pty, self.size[0], self.size[1])
+            return true
+        }
+        if name == "signal" {
+            alloc signal := i.words()
+            if self.p == none or self.code != none or signal not in SIGNALS { return false }
+            return process_signal(-self.p.pid, signal)
+        }
+        if name in ["shell", "exec", "subsystem"] {
+            if self.p != none { return false }
+            alloc text := name == "shell" ? none : i.name()
+            alloc forced := self.c.may.command ?? self.c.o.command
+            if forced != none {
+                if text != none { self.env["SSH_ORIGINAL_COMMAND"] := text }
+                text := forced
+                name := "exec"
+            }
+            if name == "subsystem" {
+                if text != "sftp" { return false }
+                return self._begin([self.c.o.files])
+            }
+            alloc shell := self.c.who.shell == "" ? "/bin/sh" : self.c.who.shell
+            return self._begin(text == none ? [shell, *(self.size != none and cmd.base(shell) in LOGIN ? ["-l"] : [])] : [shell, "-c", text])
+        }
+        return none
+    }
+
+    proc _begin(argv) {
+        alloc c := self.c
+        alloc ch := self.ch
+        try {
+            self.p := c.start(argv, self.size != none ? {pty: self.size} : {stdin: "pipe", stdout: "pipe", stderr: "pipe", session: true}, self.env)
+        } except e {
+            c.say(f"{argv[0]} does not start for {c.who.name}: {cmd.why(e)}")
+            return false
+        }
+        if self.size != none {
+            self.pty := self.p.pty
+            if self.modes != none { terminal.unpack(self.pty, self.modes) }
+            alloc both := session.Stream(ch, self.pty, self.pty, 65536, 0)
+            both.on_end := proc() { return self._hang_up() }
+            self.streams := [both]
+            c.s.add(both)
+            ch.call({data: proc(b, kind) { return both.take(b) }})
+            return true
+        }
+        alloc out := session.Stream(ch, self.p.stdout, self.p.stdin, 4096, 0)
+        alloc errors := session.Stream(ch, self.p.stderr, none, 0, 1)
+        errors.says := 1
+        # The end is said when both are at theirs, and the program too.
+        out.on_end := proc() { return none }
+        errors.on_end := proc() { return none }
+        out.on_done := proc() {
+            if out.sink != none { tcp_close(out.sink) }
+            out.sink := none
+            return none
+        }
+        self.streams := [out, errors]
+        c.s.add(out)
+        c.s.add(errors)
+        ch.call({data: proc(b, kind) { return out.take(b) }, end: proc() { return out.finish() }})
+        return true
+    }
+
+    # Looks whether the program has ended, and what is still to come from it.
+    proc look() {
+        if self.p == none or self.over { return none }
+        if self.code == none {
+            self.code := process_event(self.p.process, 0)
+            if self.code != none and self.code.what in ["stopped", "continued"] { self.code := none }
+        }
+        if self.code == none { return none }
+        if self.pty >= 0 {
+            # Others may still have its terminal. What is written until now goes over.
+            loop self.pty >= 0 {
+                if self.ch.full() { return none }
+                alloc b := false
+                try { b := tcp_read(self.pty, 65536) } except e { }
+                if b == false or length(b) == 0 { self._hang_up() } else { self.ch.send(b, 0) }
+            }
+        }
+        for s in self.streams { if s.source != none { return none } }
+        return self._end()
+    }
+
+    proc _hang_up() {
+        if self.pty < 0 { return none }
+        for s in self.streams {
+            s.source := none
+            s.sink := none
+            s.over := true
+        }
+        tcp_close(self.pty)
+        self.pty := -1
+        return none
+    }
+
+    proc _end() {
+        alloc e := self.code
+        if e.what == "killed" {
+            self.ch.ask("exit-signal", wire.Out().text(e.signal).truth(false).text("").text("").bytes(), none)
+        } else {
+            self.ch.ask("exit-status", wire.Out().number(e.code).bytes(), none)
+        }
+        self.ch.leave()
+        self._put_away()
+        return none
+    }
+
+    proc _put_away() {
+        self.over := true
+        self._hang_up()
+        for s in self.streams {
+            s.over := true
+            if s.source != none { tcp_close(s.source) }
+            if s.sink != none { tcp_close(s.sink) }
+            s.source := none
+            s.sink := none
+        }
+        return none
+    }
+
+    # Whoever was in is gone. A program with a terminal hears that as it would from
+    # a telephone line, others find nobody who reads what they say.
+    proc lost() {
+        if self.over { return none }
+        self._put_away()
+        if self.p != none and self.code == none and self.size != none { process_signal(-self.p.pid, "HUP") }
+        return none
+    }
+}
+
+proc _size(rows, columns) { return [rows < 1 ? 24 : rows > 1000 ? 1000 : rows, columns < 1 ? 80 : columns > 1000 ? 1000 : columns] }
+
+# --- the keys that somebody is let in with ------------------------------------------------
+
+# What the holder of a key may do as `p`: {pty, forward, command, comment}, or none
+# when the key is not in the file of that person.
+proc allowed(o, p, blob, address) {
+    for name in o.key_files {
+        alloc file := name[0] == "/" ? _named(name, p) : p.home + "/" + _named(name, p)
+        alloc text := _own_file(o, p, file)
+        if text == none { continue }
+        for line in known.lines(text) {
+            alloc k := entry(line)
+            if k == none or k.blob != blob { continue }
+            alloc r := judge(k.options, address)
+            if r == none { continue }
+            r.comment := k.comment
+            return r
+        }
+    }
+    return none
+}
+
+proc _named(name, p) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(name) {
+        if name[i] == "%" and i + 1 < length(name) {
+            i += 1
+            append(out, name[i] == "u" ? p.name : name[i] == "h" ? p.home : name[i] == "U" ? f"{p.uid}" : name[i])
+        } else {
+            append(out, name[i])
+        }
+        i += 1
+    }
+    return list_join(out, "")
+}
+
+# A file that only its owner can have written, and every directory above it up to
+# their home as well. Else somebody else could let themselves in.
+proc _own_file(o, p, file) {
+    alloc about := file_info(file, true)
+    if about == none or about.kind != "file" or about.size > 1 << 20 { return none }
+    if o.strict {
+        alloc at := file
+        loop true {
+            alloc a := file_info(at, true)
+            if a == none or a.uid != 0 and a.uid != p.uid or a.mode & 0o022 != 0 {
+                o.say(f"{file} does not count, because others could write to {at}")
+                return none
+            }
+            if at == p.home or at == "/" or at == "" { break }
+            at := cmd.above(at) == "" ? "/" : cmd.above(at)
+        }
+    }
+    return read_file(file)
+}
+
+# A line of the file: [OPTIONS] KIND KEY [COMMENT], or none.
+proc entry(line) {
+    alloc w := keys.words(line)
+    if length(w) == 0 or w[0][0] == "#" { return none }
+    alloc k := keys.of_words(w)
+    if k != none { return {blob: k.blob, comment: k.comment, options: []} }
+    # The options have commas between them, and may have texts in quotes.
+    alloc options := []
+    alloc now := []
+    alloc quoted := false
+    alloc i := 0
+    loop i < length(line) and (line[i] == " " or line[i] == "\t") { i += 1 }
+    loop i < length(line) {
+        alloc c := line[i]
+        if c == "\\" and quoted and i + 1 < length(line) and line[i + 1] == "\"" {
+            append(now, "\"")
+            i += 2
+            continue
+        }
+        if c == "\"" { quoted := not quoted } elif c == "," and not quoted {
+            append(options, list_join(now, ""))
+            now := []
+        } elif (c == " " or c == "\t") and not quoted {
+            break
+        } else {
+            append(now, c)
+        }
+        i += 1
+    }
+    append(options, list_join(now, ""))
+    k := keys.of_words(keys.words(line[i:]))
+    return k == none ? none : {blob: k.blob, comment: k.comment, options: options}
+}
+
+# What the options let the key do, or none when they do not let it in. An option
+# that is not known here is a reason not to: it may be there to forbid something.
+proc judge(options, address) {
+    alloc r := {pty: true, forward: true, command: none, comment: ""}
+    for o in options {
+        alloc at := str_find(o, "=")
+        alloc name := known.str_lower(at < 0 ? o : o[:at])
+        alloc value := at < 0 ? "" : o[at + 1:]
+        if name == "restrict" {
+            r.pty := false
+            r.forward := false
+        } elif name == "pty" or name == "no-pty" {
+            r.pty := name == "pty"
+        } elif name == "port-forwarding" or name == "no-port-forwarding" {
+            r.forward := name == "port-forwarding"
+        } elif name == "command" and at > 0 {
+            r.command := value
+        } elif name == "from" and at > 0 {
+            if not known.fits_list(value, address) { return none }
+        } elif name == "expiry-time" and at > 0 {
+            alloc until := _moment(value)
+            if until == none or time_ms() >= until { return none }
+        } elif name not in ["no-agent-forwarding", "agent-forwarding", "no-x11-forwarding", "x11-forwarding", "no-user-rc", "user-rc"] {
+            return none
+        }
+    }
+    return r
+}
+
+# YYYYMMDD[HHMM[SS]][Z] as ms since 1970; without the Z it is the same here, as
+# this service has no time zone of its own.
+proc _moment(t) {
+    if t[length(t) - 1:] == "Z" { t := t[:length(t) - 1] }
+    if length(t) not in [8, 12, 14] { return none }
+    for c in t { if c < "0" or c > "9" { return none } }
+    t := t + "000000"
+    alloc [y, m, d] := [int(t[:4]), int(t[4:6]), int(t[6:8])]
+    if m < 1 or m > 12 or d < 1 or d > 31 { return none }
+    # days since 1970, with years that begin in March
+    alloc yy := m > 2 ? y : y - 1
+    alloc days := 365 * yy + yy // 4 - yy // 100 + yy // 400 + (153 * ((m + 9) % 12) + 2) // 5 + d - 1 - 719468
+    return ((days * 24 + int(t[8:10])) * 60 + int(t[10:12])) * 60000 + int(t[12:14]) * 1000
+}
