@@ -1,0 +1,753 @@
+;;;omg
+
+# curl: asks web servers, and shows or saves what they answer.
+#
+# HTTP/1.1 with and without TLS, and no other kind of address. What scripts
+# use most is here, with the names, the numbers of errors and the bytes on the wire
+# that the usual curl has. Certificates are always checked: there is no -k, but
+# --cacert adds a certificate to trust.
+
+import "../browser/cookies.omg" as cookies
+import "../browser/tls.omg" as tls
+import "../browser/url.omg" as url
+import "lib/cmd.omg" as cmd
+import "lib/jar.omg" as jar
+import "lib/meter.omg" as meter
+import "lib/secret.omg" as secret
+import "lib/web.omg" as web
+import "std/str" as str
+
+cmd.st.usage := "[OPTION]... URL...\n\nasking:   -X METHOD  -I (only the first lines)  -H 'NAME: VALUE'  -A AGENT  -e REFERER\n          -r FROM-TO  -u USER:PASSWORD  --oauth2-bearer TOKEN  -b COOKIES|FILE  -c FILE\nsending:  -d DATA|@FILE  --data-raw --data-binary --data-urlencode  --json DATA  -G\n          -F NAME=VALUE|@FILE|<FILE  --form-string  -T FILE\nsaving:   -o FILE  -O  -J  --output-dir DIR  --create-dirs  -C OFFSET|-  -R\nshowing:  -i  -D FILE  -s  -S  -f  --fail-with-body  -v  -w FORMAT  -#\nthe way:  -L  --max-redirs N  -x PROXY  --noproxy LIST  -U USER:PASSWORD  --cacert FILE\n          --resolve HOST:PORT:ADDRESS  --unix-socket FILE  --compressed  -0\ntime:     -m SECONDS  --connect-timeout SECONDS  --retry N  --retry-delay SECONDS\n          --retry-all-errors  --retry-connrefused  --limit-rate SPEED"
+
+alloc AGENT := "curl/8.0 (OMG)"
+alloc FORM := "application/x-www-form-urlencoded"
+
+# Those behind the | have only a long name, and a letter that is free.
+alloc SHORT := "fgGiIjJkLNOqRsSvV046#hA:b:c:C:d:D:e:F:H:m:o:r:T:u:U:w:x:X:|B:E:K:M:P:Q:W:Y:Z:a:l:n:p:t:y:z:1:2:35%&*!=@~^"
+alloc LONG := {
+    fail: "f", globoff: "g", get: "G", include: "i", "show-headers": "i", head: "I", "junk-session-cookies": "j", "remote-header-name": "J",
+    insecure: "k", location: "L", "no-buffer": "N", "remote-name": "O", "remote-time": "R", silent: "s", "show-error": "S", verbose: "v",
+    version: "V", "http1.0": "0", "http1.1": "~", ipv4: "4", ipv6: "6", "progress-bar": "#", "no-progress-meter": "!", disable: "q",
+    "user-agent": "A", cookie: "b", "cookie-jar": "c", "continue-at": "C", data: "d", "data-ascii": "d", "dump-header": "D", referer: "e",
+    form: "F", header: "H", "max-time": "m", output: "o", range: "r", "upload-file": "T", user: "u", "proxy-user": "U", "write-out": "w",
+    proxy: "x", request: "X",
+    "data-raw": "B", "data-binary": "E", "data-urlencode": "K", json: "M", "form-string": "P", "max-redirs": "Q", cacert: "W",
+    noproxy: "Y", resolve: "Z", "unix-socket": "a", "connect-timeout": "l", retry: "n", "retry-delay": "p", "limit-rate": "t",
+    "output-dir": "y", url: "z", "oauth2-bearer": "1", "retry-max-time": "2",
+    "create-dirs": "=", compressed: "@", "fail-with-body": "^", "retry-all-errors": "%", "retry-connrefused": "&", "location-trusted": "*",
+    "fail-early": "3", "remote-name-all": "5"
+}
+
+alloc o := {}
+alloc st := {jar: false, jar_near: "", sent_to: "", in_: none}
+
+proc main() {
+    # What was typed wrong is a 2.
+    cmd.st.wrong := 2
+    alloc given := cmd.options(SHORT, LONG)
+    for key in dict_keys(given) { o[key] := given[key] }
+    if o.h > 0 { cmd.help() }
+    if o.V > 0 {
+        cmd.line(f"{AGENT}\nProtocols: http https\nFeatures: IPv6 SSL UnixSockets libz")
+        return none
+    }
+    if o.k > 0 { cmd.bad_usage("certificates are always checked; --cacert FILE names one to trust besides the usual ones") }
+    if o["6"] > 0 { cmd.fail("names are looked up for both kinds of IP; an address in [ ] is asked by IPv6") }
+    alloc urls := []
+    for [key, value] in o.all {
+        if key == "" or key == "z" { append(urls, value) }
+    }
+    if length(urls) == 0 { cmd.bad_usage("which address?") }
+    if o.I > 0 and has_body() { cmd.fail("either -I or something to send") }
+    set_up()
+    cmd.st.wrong := 23
+    alloc outs := [g[1] for g in o.given if g[0] == "o" or g[0] == "O"]
+    alloc ups := [g[1] for g in o.given if g[0] == "T"]
+    alloc nth := 0
+    for i, text in urls {
+        alloc out := i < length(outs) ? outs[i] ?? "" : o["5"] > 0 ? "" : none
+        alloc up := i < length(ups) ? ups[i] : none
+        alloc all := []
+        try { all := o.g > 0 ? [[text, []]] : spread(text) } except e {
+            say(3, web.why(e))
+            continue
+        }
+        for [one, parts] in all {
+            # -o "part_#1.txt" gets what stood in the first [ ] or { }.
+            alloc name := out
+            if name != none and length(parts) > 0 {
+                for k in 0..length(parts) { name := str.replace_all(name, f"#{k + 1}", parts[k]) }
+            }
+            transfer(one, name, up)
+            if cmd.st.code != 0 and o["3"] > 0 { return finish() }
+        }
+    }
+    return finish()
+}
+
+proc finish() {
+    if web.st.kept != none { web.st.kept.close() }
+    if o.c != none { jar.write(o.c, "curl") }
+    return none
+}
+
+proc set_up() {
+    web.st.agent := AGENT
+    if o.l != none { web.st.connect := ms_of(o.l) }
+    if o.a != none { web.st.file := o.a }
+    if o.v > 0 {
+        web.st.note := proc(mark, text) {
+            # what stands there goes first
+            cmd.flush()
+            cmd.to_stderr(web.shown(f"{mark} {text}\n"))
+        }
+    }
+    for [key, value] in o.given {
+        if key == "W" and not tls.add_ca_file(value) {
+            say(77, f"there is no certificate in {value}")
+            cmd.finish(77)
+        }
+        if key == "Z" {
+            alloc parts := str.split(value, ":")
+            if length(parts) < 3 { cmd.bad_usage("--resolve wants HOST:PORT:ADDRESS") }
+            alloc to := str.split(list_join(parts[2:], ":"), ",")[0]
+            web.st.places[f"{str.to_lower(parts[0])}:{parts[1]}"] := to[:1] == "[" ? to[1:length(to) - 1] : to
+        }
+        if key == "b" {
+            st.jar := true
+            if not str.contains(value, "=") and value != "" and (value == "-" or file_exists(value)) { jar.read(bytes_to_string(bytes_of(value)), o.j == 0) }
+        }
+    }
+    for name in ["CURL_CA_BUNDLE", "SSL_CERT_FILE"] {
+        alloc file := env_get(name)
+        if o.W == none and file != none and file != "" { tls.add_ca_file(file) }
+    }
+    if o.c != none { st.jar := true }
+    return none
+}
+
+# Seconds with or without a part, in ms.
+proc ms_of(text) {
+    alloc parts := str.split(text, ".")
+    if length(parts) > 2 or not cmd.digits(parts[0]) or length(parts[0]) > 9 or (length(parts) == 2 and not cmd.digits(parts[1])) { cmd.bad_usage(f"{text} is no number of seconds") }
+    return int(parts[0]) * 1000 + (length(parts) == 2 ? int((parts[1] + "00")[:3]) : 0)
+}
+
+proc say(code, text) {
+    cmd.st.code := code
+    cmd.flush()
+    if o.s == 0 or o.S > 0 { cmd.to_stderr(web.shown(f"curl: ({code}) {text}\n")) }
+    return none
+}
+
+# === addresses that stand for several =======================================
+
+# "a{b,c}[1-3]" as [["ab1", ["b", "1"]], ["ab2", ["b", "2"]] ...].
+proc spread(text) {
+    alloc out := [["", []]]
+    alloc i := 0
+    alloc plain := ""
+    loop i < length(text) {
+        alloc c := text[i]
+        if c == "\\" and i + 1 < length(text) and str_find("{}[]", text[i + 1]) >= 0 {
+            plain := plain + text[i + 1]
+            i += 2
+            continue
+        }
+        if c != "{" and c != "[" {
+            plain := plain + c
+            i += 1
+            continue
+        }
+        alloc end := str_find(text[i:], c == "{" ? "}" : "]")
+        if end < 0 { raise(f"a {c} without its end in {text}") }
+        alloc inside := text[i + 1:i + end]
+        i += end + 1
+        if c == "[" and str.contains(inside, ":") and (str.ends_with(plain, "//") or plain == "" or str.ends_with(plain, "@")) {
+            plain := plain + "[" + inside + "]"      # an IPv6 address
+            continue
+        }
+        alloc choices := c == "{" ? str.split(inside, ",") : range_of(inside)
+        alloc longer := []
+        for [had, parts] in out {
+            for one in choices { append(longer, [had + plain + one, parts + [one]]) }
+            if length(longer) > 100_000 { raise(f"{text} stands for too many addresses") }
+        }
+        out := longer
+        plain := ""
+    }
+    return [[had + plain, parts] for [had, parts] in out]
+}
+
+# "1-3", "001-100:10" or "a-f"
+proc range_of(text) {
+    alloc step := 1
+    alloc colon := str_find(text, ":")
+    alloc ends := str.split(colon < 0 ? text : text[:colon], "-")
+    if colon >= 0 {
+        if not cmd.digits(text[colon + 1:]) or int(text[colon + 1:]) == 0 { raise(f"[{text}] is no range") }
+        step := int(text[colon + 1:])
+    }
+    if length(ends) != 2 { raise(f"[{text}] is no range") }
+    alloc out := []
+    if cmd.digits(ends[0]) and cmd.digits(ends[1]) and length(ends[1]) < 16 {
+        alloc n := int(ends[0])
+        loop n <= int(ends[1]) and length(out) <= 100_000 {
+            alloc one := f"{n}"
+            append(out, list_join(list_repeat("0", ends[0][0] == "0" and length(ends[0]) > length(one) ? length(ends[0]) - length(one) : 0), "") + one)
+            n += step
+        }
+    } elif length(ends[0]) == 1 and length(ends[1]) == 1 {
+        alloc letters := "abcdefghijklmnopqrstuvwxyz"
+        if str_find(letters, ends[0]) < 0 { letters := str.to_upper(letters) }
+        alloc [n, last] := [str_find(letters, ends[0]), str_find(letters, ends[1])]
+        loop n >= 0 and n <= last {
+            append(out, letters[n])
+            n += step
+        }
+    }
+    if length(out) == 0 { raise(f"[{text}] is no range") }
+    return out
+}
+
+# === what is sent ===========================================================
+
+alloc DATA := ["d", "B", "E", "K", "M"]
+
+proc has_body() {
+    for g in o.given {
+        if g[0] in DATA and o.G == 0 or g[0] == "F" or g[0] == "P" { return true }
+    }
+    return o.T != none
+}
+
+proc bytes_of(name) {
+    if name == "-" {
+        st.in_ := st.in_ ?? cmd.all_of("-")
+        return st.in_
+    }
+    try {
+        alloc h := file_open(name, "rb")
+        try { return file_read(h) } finally { file_close(h) }
+    } except e { web.stop(26, f"{name}: {cmd.why(e)}") }
+}
+
+# All of -d and its like as one text.
+proc data() {
+    alloc out := []
+    for [key, value] in o.given {
+        if not (key in DATA) { continue }
+        alloc b := none
+        if key == "K" {
+            alloc eq := str_find(value, "=")
+            alloc at := str_find(value, "@")
+            alloc file := at >= 0 and (eq < 0 or at < eq)
+            alloc cut := file ? at : eq
+            alloc content := file ? bytes_of(value[at + 1:]) : string_bytes(value[cut + 1:])
+            b := string_bytes((cut > 0 ? value[:cut] + "=" : "") + str.replace_all(url_text(content), "%20", "+"))
+        } elif value[:1] == "@" and key != "B" {
+            b := bytes_of(value[1:])
+            if key == "d" { b := to_bytes([c for c in b if c != 10 and c != 13 and c != 0]) }
+        } else {
+            b := string_bytes(value)
+        }
+        if length(out) > 0 and key != "M" { append(out, to_bytes([38])) }
+        append(out, b)
+    }
+    return length(out) == 0 ? none : cmd.join(out)
+}
+
+proc url_text(b) {
+    alloc out := []
+    for c in b {
+        alloc plain := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95 or c == 126
+        append(out, plain ? bytes_to_string(to_bytes([c])) : "%" + "0123456789ABCDEF"[c >> 4] + "0123456789ABCDEF"[c & 15])
+    }
+    return list_join(out, "")
+}
+
+alloc TYPES := {
+    gif: "image/gif", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", svg: "image/svg+xml", txt: "text/plain",
+    htm: "text/html", html: "text/html", pdf: "application/pdf", xml: "application/xml"
+}
+
+proc in_quotes(text) { return str.replace_all(str.replace_all(str.replace_all(text, "\\", "\\\\"), "\"", "\\\""), "\n", "%0A") }
+
+# The fields of a form, each a part of its own: [parts, size, type of all].
+proc form() {
+    alloc mark := "------------------------" + list_join([hex_two(b) for b in random_bytes(8)], "")
+    alloc parts := []
+    alloc size := 0
+    alloc add := proc(part, n) {
+        append(parts, part)
+        size += n
+    }
+    alloc text := proc(t) {
+        alloc b := string_bytes(t)
+        add(b, length(b))
+    }
+    for [key, value] in o.given {
+        if key != "F" and key != "P" { continue }
+        alloc eq := str_find(value, "=")
+        if eq <= 0 { web.stop(2, f"{value}: a field of a form is NAME=VALUE") }
+        alloc [name, content] := [value[:eq], value[eq + 1:]]
+        alloc [type, file] := ["", none]
+        alloc sign := key == "F" ? content[:1] : ""
+        if key == "F" {
+            # ;type= and ;filename= can follow
+            alloc words := str.split(content, ";")
+            content := words[0]
+            for w in words[1:] {
+                alloc t := str.trim(w)
+                if str.starts_with(t, "type=") { type := t[5:] }
+                elif str.starts_with(t, "filename=") { file := unquoted(t[9:]) }
+                elif type != "" { type := type + ";" + w }
+                else { content := content + ";" + w }
+            }
+        }
+        if (sign == "@" or sign == "<") {
+            alloc path := unquoted(content[1:])
+            if sign == "@" {
+                file := file ?? (path == "-" ? "-" : cmd.base(path))
+                if type == "" {
+                    alloc ends := str.split(str.to_lower(path), ".")
+                    type := length(ends) > 1 and has_key(TYPES, ends[length(ends) - 1]) ? TYPES[ends[length(ends) - 1]] : "application/octet-stream"
+                }
+            }
+            text(head_of(mark, name, file, type))
+            alloc about := path == "-" ? none : file_info(path, true)
+            if path != "-" and (about == none or about.kind != "file") { web.stop(26, f"{path}: this file cannot be read") }
+            if about == none {
+                alloc b := bytes_of("-")
+                add(b, length(b))
+            } else {
+                add({h: opened(path), size: about.size}, about.size)
+            }
+        } else {
+            text(head_of(mark, name, file, type) + content)
+        }
+        text("\r\n")
+    }
+    text(f"--{mark}--\r\n")
+    return [parts, size, f"multipart/form-data; boundary={mark}"]
+}
+proc hex_two(b) { return "0123456789abcdef"[b >> 4] + "0123456789abcdef"[b & 15] }
+proc head_of(mark, name, file, type) {
+    return f"--{mark}\r\nContent-Disposition: form-data; name=\"{in_quotes(name)}\"" + (file == none ? "" : f"; filename=\"{in_quotes(file)}\"") + (type == "" ? "" : f"\r\nContent-Type: {type}") + "\r\n\r\n"
+}
+proc unquoted(text) { return length(text) > 1 and text[0] == "\"" and text[length(text) - 1] == "\"" ? text[1:length(text) - 1] : text }
+
+alloc files := []
+proc opened(path) {
+    try {
+        alloc h := file_open(path, "rb")
+        append(files, h)
+        return h
+    } except e { web.stop(26, f"{path}: {cmd.why(e)}") }
+}
+
+# === one transfer ===========================================================
+
+# Where the answer goes: the file is made when the first byte of it comes.
+class Out {
+    proc init(name, dir) {
+        self.name := name               # none for standard output
+        self.h := none
+        self.size := 0
+        self.add := false
+        if name == "-" { self.name := none }
+        elif name != none and dir != none and name[:1] != "/" { self.name := cmd.under(dir, name) }
+    }
+    proc open() {
+        if self.name == none or self.h != none { return none }
+        try {
+            if o["="] > 0 and cmd.above(self.name) != "" { make_dir(cmd.above(self.name)) }
+            self.h := file_open(self.name, self.add ? "ab" : "wb")
+        } except e { web.stop(23, f"{self.name}: {cmd.why(e)}") }
+        return none
+    }
+    proc write(b) {
+        self.open()
+        if self.name == none {
+            cmd.put(b)
+            cmd.flush()
+            return none
+        }
+        try { cmd.write_all(self.h, b) } except e { web.stop(23, f"{self.name}: {cmd.why(e)}") }
+        return none
+    }
+    proc close() {
+        if self.h == none { return none }
+        alloc h := self.h
+        self.h := none
+        try { file_close(h) } except e { web.stop(23, f"{self.name}: {cmd.why(e)}") }
+        return none
+    }
+}
+
+# What -w tells.
+proc nothing_yet() {
+    return {status: 0, connect: 0, size: 0, sent: 0, heads: 0, asked: 0, url: "", moves: 0, type: "", to: "", name: "", first: 0, there: "", here: "", version: "0", method: "", scheme: "", code: 0, why: "", opened: 0, answer: none}
+}
+
+proc transfer(text, name, up) {
+    alloc tries := o.n == none ? 0 : cmd.number(o.n, "how often")
+    alloc wait := o.p != none ? ms_of(o.p) : 0
+    alloc rest := o["2"] == none ? none : clock_ms() + ms_of(o["2"])
+    alloc begin := clock_ms()
+    alloc pause := 1000
+    alloc about := nothing_yet()
+    alloc out := none
+    loop true {
+        about := nothing_yet()
+        about.url := text
+        alloc from := clock_ms()
+        web.st.code := 0
+        web.st.until := o.m == none ? none : from + ms_of(o.m)
+        alloc again := 0                # how long the server wants us to wait
+        try {
+            out := Out(name == "" ? file_for(text) : name, o.y)
+            again := follow(text, out, up, about)
+            out.close()
+        } except e {
+            about.code := web.st.code == 0 ? 1 : web.st.code
+            about.why := web.why(e)
+        } finally {
+            for h in files { file_close(h) }
+            files := []
+            web.st.until := none
+        }
+        alloc passing := about.code == 28 or (about.code == 7 and o["&"] > 0) or (about.code != 0 and o["%"] > 0) or about.status in [408, 429, 500, 502, 503, 504]
+        if about.code in [0, 22] and not (about.status in [408, 429, 500, 502, 503, 504]) { passing := about.code == 22 and o["%"] > 0 }
+        if tries == 0 or not passing { break }
+        alloc ms := again > 0 ? again * 1000 : wait > 0 ? wait : pause
+        if rest != none and clock_ms() + ms > rest { break }
+        if o.s == 0 { cmd.warn(f"{about.why == "" ? f"the answer was {about.status}" : about.why}; once more in {(ms + 999) // 1000} s, {tries} times at most") }
+        sleep_ms(ms)
+        tries -= 1
+        if pause < 600_000 { pause := pause * 2 }
+        # What came of it goes, as far as that can be.
+        if out != none and out.name != none and out.size > 0 and not out.add { try { file_remove(out.name) } except e { } }
+    }
+    if about.code != 0 { say(about.code, about.why) } else { cmd.st.code := 0 }
+    about.time := clock_ms() - begin
+    if o.w != none { write_out(o.w, about) }
+    return none
+}
+
+# The name for -O.
+proc file_for(text) {
+    alloc name := web.file_name(web.address(text))
+    if name == "" { web.stop(23, "the address does not end with the name of a file, -o gives one") }
+    return name
+}
+
+# Asks, and asks where the answers lead with -L. Returns how many seconds the server wants
+# us to wait, or 0.
+proc follow(text, out, up, about) {
+    alloc p := web.address(text)
+    alloc first := p
+    alloc method := o.X ?? (o.I > 0 ? "HEAD" : up != none ? "PUT" : has_body() ? "POST" : "GET")
+    alloc body := up != none or has_body()
+    alloc auth := none
+    if o["1"] != none { auth := f"Bearer {o["1"]}" }
+    alloc who := o.u
+    if who == none and p.user != none { who := p.user + ":" + p.password }
+    if who != none {
+        if not str.contains(who, ":") { who := who + ":" + (cmd.is_terminal(0) ? secret.ask(f"Password for {who}: ") ?? "" : "") }
+        auth := web.basic(who[:str_find(who, ":")], who[str_find(who, ":") + 1:])
+    }
+    if o.G > 0 {
+        alloc more := data()
+        if more != none { p.query := (p.query == "" ? "?" : p.query + (p.query == "?" ? "" : "&")) + bytes_to_string(more) }
+    }
+    if up != none and str.ends_with(p.path, "/") and up != "-" and up != "." { p.path := p.path + url_text(string_bytes(cmd.base(up))) }
+    alloc from := none                  # -C
+    if o.C != none {
+        from := o.C == "-" ? (out.name != none and file_exists(out.name) ? file_size(out.name) : 0) : cmd.number(o.C, "an offset")
+    }
+    alloc most := o.Q == none ? 50 : o.Q == "-1" ? -1 : cmd.number(o.Q, "how many")
+    alloc hidden := false               # we are somewhere else: nothing that says who we are
+    loop true {
+        alloc q := web.question(method, p)
+        if o["0"] > 0 { q.version := "1.0" }
+        if o.x != none { q.via := o.x == "" or (o.Y != none and web.left_out(p, o.Y)) ? none : web.proxy(o.x) }
+        elif o.Y != none and web.left_out(p, o.Y) { q.via := none }
+        if o.U != none and q.via != none {
+            alloc colon := str_find(o.U + ":", ":")
+            q.via.user := o.U[:colon]
+            q.via.password := o.U[colon + 1:]
+        }
+        if not hidden { q.auth := auth }
+        q.headers := headers(p, from, body, hidden)
+        if body {
+            alloc [parts, size, type] := body_for(up, from)
+            q.body := parts
+            q.size := size
+            if type != "" and not named(q.headers, "content-type") { append(q.headers, ["Content-Type", type]) }
+        }
+        q.headers := [h for h in q.headers if h[1] != none]
+        alloc before := web.st.opened
+        alloc a := web.ask(q)
+        about.opened += web.st.opened - before
+        about.answer := a
+        about.status := a.status
+        about.version := a.version
+        about.method := method
+        about.scheme := p.scheme
+        about.url := web.text_of(p)
+        about.there := a.connection.there
+        try { about.here := web.st.file == none ? tcp_local(a.connection.h) : "" } except e { }
+        about.type := a.header("content-type") ?? ""
+        about.first := a.first
+        about.sent += a.sent
+        for l in a.raw { about.heads += length(l) }
+        if st.jar {
+            for [name, value] in a.headers {
+                if str.to_lower(name) == "set-cookie" { cookies.set(p, value, false, true) }
+            }
+        }
+        alloc where := a.status in web.MOVED ? a.header("location") : none
+        about.to := where == none ? "" : web.text_of(web.led_to(p, where))
+        alloc bad := a.status >= 400 and (o.f > 0 or o["^"] > 0)
+        if where == none and out.name != none and o.J > 0 and about.name == "" { given_name(a, out) }
+        about.name := out.name ?? ""
+        if o.D != none { dump(a, about.moves == 0) }
+        if o.i + o.I > 0 and not (bad and o.f > 0) {
+            for l in a.raw { out.write(l) }
+        }
+        if where != none and o.L + o["*"] > 0 {
+            if most >= 0 and about.moves >= most { web.stop(47, f"more than {most} answers led somewhere else") }
+            about.moves += 1
+            alloc next := web.led_to(p, where)
+            # A form is sent once, and what follows is asked for.
+            if (a.status in [301, 302] and body and up == none) or (a.status == 303 and method != "HEAD") {
+                method := o.X ?? "GET"
+                body := false
+            }
+            if web.origin(next) != web.origin(first) and o["*"] == 0 { hidden := true } elif web.origin(next) == web.origin(first) { hidden := false }
+            if next.user != none and hidden { next.user := none }
+            a.done()
+            p := next
+            for h in files { file_close(h) }
+            files := []
+            continue
+        }
+        about.to := where == none ? "" : about.to
+        if bad and o["^"] == 0 {
+            a.connection.close()
+            web.stop(22, f"the answer was {a.status} {a.reason}")
+        }
+        receive(a, p, out, from ?? 0, about)
+        if bad { web.stop(22, f"the answer was {a.status} {a.reason}") }
+        alloc later := a.header("retry-after") ?? ""
+        return cmd.digits(later) and length(later) < 6 ? int(later) : 0
+    }
+}
+
+proc named(list, name) {
+    for h in list {
+        if str.to_lower(h[0]) == name { return true }
+    }
+    return false
+}
+
+# What we say of ourselves. -H puts another in place of one of them, or takes it out.
+proc headers(p, from, body, hidden) {
+    alloc out := []
+    if from != none and from > 0 and o.T == none { append(out, ["Range", f"bytes={from}-"]) }
+    elif o.r != none { append(out, ["Range", f"bytes={o.r}"]) }
+    append(out, ["User-Agent", o.A ?? AGENT])
+    append(out, ["Accept", o.M != none ? "application/json" : "*/*"])
+    if o["@"] > 0 { append(out, ["Accept-Encoding", "gzip, deflate"]) }
+    if o.e != none and str.split(o.e, ";auto")[0] != "" { append(out, ["Referer", str.split(o.e, ";auto")[0]]) }
+    alloc words := []
+    if st.jar {
+        alloc from_jar := cookies.header(p, "near", false)
+        if from_jar != "" { append(words, from_jar) }
+        for [key, value] in o.given {
+            if key == "b" and str.contains(value, "=") and not hidden { append(words, value) }
+        }
+    }
+    if length(words) > 0 { append(out, ["Cookie", list_join(words, "; ")]) }
+    alloc mine := []
+    for [key, value] in o.given {
+        if key != "H" { continue }
+        for line in value[:1] == "@" ? str.split(bytes_to_string(bytes_of(value[1:])), "\n") : [value] {
+            line := str.trim_right(line)
+            if line == "" { continue }
+            alloc colon := str_find(line, ":")
+            alloc semi := str_find(line, ";")
+            alloc h := none
+            if colon > 0 {
+                alloc v := str.trim(line[colon + 1:])
+                h := [line[:colon], v == "" ? none : v]
+            } elif semi == length(line) - 1 and semi > 0 {
+                h := [line[:semi], ""]
+            } else { continue }
+            # to others neither a password nor who we are
+            if hidden and str.to_lower(h[0]) in ["authorization", "cookie"] { continue }
+            append(mine, h)
+        }
+    }
+    # Without a value it only takes ours out; Host is not here, so it stays as none.
+    return [h for h in out if not named(mine, str.to_lower(h[0]))] + mine
+}
+
+proc body_for(up, from) {
+    if up != none {
+        if up == "-" or up == "." { return [[{h: cmd.stdin(), size: -1}], -1, ""] }
+        alloc about := file_info(up, true)
+        if about == none or about.kind != "file" { web.stop(26, f"{up}: this file cannot be read") }
+        return [[{h: opened(up), size: about.size}], about.size, ""]
+    }
+    for g in o.given {
+        if g[0] == "F" or g[0] == "P" { return form() }
+    }
+    alloc b := data()
+    return [[b], length(b), o.M != none ? "application/json" : FORM]
+}
+
+# -J: the name that the server gives, without any folder, and never one that is taken.
+proc given_name(a, out) {
+    alloc text := a.header("content-disposition") ?? ""
+    alloc at := str_find(str.to_lower(text), "filename=")
+    if at < 0 { return none }
+    alloc name := str.trim(text[at + 9:])
+    if name[:1] == "\"" { name := str.split(name[1:], "\"")[0] } else { name := str.trim(str.split(name, ";")[0]) }
+    for sign in ["/", "\\"] { name := str.split(name, sign)[length(str.split(name, sign)) - 1] }
+    if name == "" or name[0] == "." { return none }
+    for c in name {
+        if c < " " { return none }
+    }
+    out.name := o.y == none ? name : cmd.under(o.y, name)
+    if file_info(out.name) != none { web.stop(23, f"{out.name} is there already") }
+    return none
+}
+
+proc dump(a, first) {
+    if o.D == "-" {
+        for l in a.raw { cmd.put(l) }
+        cmd.flush()
+        return none
+    }
+    try {
+        alloc h := file_open(o.D, first ? "wb" : "ab")
+        try { for l in a.raw { cmd.write_all(h, l) } } finally { file_close(h) }
+    } except e { web.stop(23, f"{o.D}: {cmd.why(e)}") }
+    return none
+}
+
+# The body of the last answer goes where it belongs.
+proc receive(a, p, out, from, about) {
+    if from > 0 and o.T == none {
+        if a.status == 416 {
+            # There is nothing after it: the file is whole.
+            a.done()
+            return none
+        }
+        if a.status == 206 { out.add := true } elif a.length == from {
+            a.connection.close()
+            return none
+        } elif a.status // 100 == 2 {
+            a.connection.close()
+            web.stop(33, "the server sends a file only from its beginning")
+        }
+    }
+    alloc quiet := o.s + o["!"] > 0 or out.name == none
+    alloc m := meter.Meter(a.length, from, not quiet)
+    if o.t != none { m.most := meter.rate(o.t) }
+    out.size := 0
+    try {
+        if o.I == 0 { out.open() }
+        web.each_piece(a, o["@"] > 0, proc(b, at, to) {
+            out.write(at == 0 and to == length(b) ? b : b[at:to])
+            out.size += to - at
+            m.add(to - at)
+        })
+    } except e {
+        a.connection.close()
+        about.size := a.size
+        try { out.close() } except again { }
+        raise(web.why(e))
+    }
+    about.size := a.size
+    m.end()
+    a.done()
+    out.close()
+    if o.R > 0 and out.name != none and a.header("last-modified") != none {
+        alloc t := cookies.moment(a.header("last-modified"))
+        if t != false { try { file_set_mtime(out.name, t) } except e { } }
+    }
+    return none
+}
+
+# === -w =====================================================================
+
+proc seconds(ms) { return f"{ms // 1000}.{(f"{ms % 1000 + 1000}")[1:]}000" }
+
+proc write_out(format, about) {
+    if format[:1] == "@" { format := bytes_to_string(bytes_of(format[1:])) }
+    alloc [here, here_port] := parted(about.here)
+    alloc [there, there_port] := parted(about.there)
+    alloc known := {
+        http_code: cmd.pad_left(f"{about.status}", 3), response_code: cmd.pad_left(f"{about.status}", 3), size_download: f"{about.size}",
+        size_upload: f"{about.sent}", size_header: f"{about.heads}", url_effective: about.url, url: about.url, num_redirects: f"{about.moves}",
+        content_type: about.type, redirect_url: about.to, filename_effective: about.name, method: about.method, http_version: about.version,
+        scheme: str.to_upper(about.scheme), remote_ip: there, remote_port: there_port, local_ip: here, local_port: here_port,
+        exitcode: f"{about.code}", errormsg: about.why, num_connects: f"{about.opened}", ssl_verify_result: "0",
+        time_total: seconds(about.time), speed_download: f"{about.time < 1 ? 0 : about.size * 1000 // about.time}"
+    }
+    known.http_code := str.replace_all(known.http_code, " ", "0")
+    known.response_code := known.http_code
+    alloc [out, i, err] := [[], 0, false]
+    alloc put := proc(text) {
+        if text == "" { return none }
+        if err { cmd.to_stderr(text) } else { cmd.text(text) }
+    }
+    loop i < length(format) {
+        alloc c := format[i]
+        alloc next := i + 1 < length(format) ? format[i + 1] : ""
+        if c == "\\" and next != "" {
+            put(next == "n" ? "\n" : next == "t" ? "\t" : next == "r" ? "\r" : "\\" + next)
+            i += 2
+        } elif c == "%" and next == "%" {
+            put("%")
+            i += 2
+        } elif c == "%" and (next == "{" or str.starts_with(format[i:], "%header{")) {
+            alloc end := str_find(format[i:], "}")
+            if end < 0 {
+                put(format[i:])
+                break
+            }
+            alloc name := format[i + (next == "{" ? 2 : 8):i + end]
+            i += end + 1
+            if next != "{" {
+                put(about.answer == none ? "" : about.answer.header(str.to_lower(name)) ?? "")
+            } elif name == "stderr" or name == "stdout" {
+                cmd.flush()
+                err := name == "stderr"
+            } elif name == "onerror" {
+                if about.code == 0 { break }
+            } elif has_key(known, name) {
+                put(known[name])
+            } else {
+                cmd.to_stderr(f"curl: -w does not know {name}\n")
+            }
+        } else {
+            put(c)
+            i += 1
+        }
+    }
+    cmd.flush()
+    return none
+}
+
+# "1.2.3.4:80" or "[::1]:80"
+proc parted(text) {
+    alloc colon := str.last_index_of(text, ":")
+    if colon < 0 { return [text, "0"] }
+    return [text[:1] == "[" ? text[1:colon - 1] : text[:colon], text[colon + 1:]]
+}
+
+cmd.run("curl", main)
