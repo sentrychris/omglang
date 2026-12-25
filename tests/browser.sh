@@ -196,6 +196,8 @@ assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
 assert_eq "who owns a name, what a site hears about another, what a page may have" "191 rules, 0 wrong" \
     "$(br rules tests/browser/rules.txt)"
+assert_eq "from where a page may have pictures whose rules name some sources, as in Chromium" "198 questions, 0 wrong" \
+    "$(br sources tests/browser/sources.txt)"
 assert_eq "151 made-up series of visits leave the cookies that they leave in Chromium" "151 stories, 0 wrong" \
     "$(br cookies tests/browser/cookies.txt)"
 assert_eq "the HTML parser builds the expected tree" \
@@ -346,7 +348,7 @@ assert_eq "the scripts print the same while memory is collected at every chance"
 # without what the browser itself says about a file it could not get.
 br_page() {
     "$BR_W/browser" --console --dump --wait 3000 "$@" 2>&1 | tr -d '\r' |
-        sed '/^<html>/,$d' | grep -v '^Could not \(load the script\|fetch\)'
+        sed '/^<html>/,$d' | grep -v '^Could not \(load the script\|fetch\)\|^The rules of this page do not'
 }
 if [ "$(br fonts)" = "found" ]; then
     assert_eq "scripts read and change the page as in Chromium" \
@@ -355,6 +357,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-random.txt)" "$(br_page tests/browser/pages/js/random.html)"
     assert_eq "events, forms, timers, styles and sizes as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
+    assert_eq "which scripts run, and when, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
     # the same server for more
     assert_eq "fetch, XMLHttpRequest, cookies and added scripts as in Chromium" \
@@ -366,6 +370,9 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "going back and loading again: who asked stays the same" \
         "$(tr -d '\r' < tests/browser/want/js-back.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/say/1?h=Content-Type:%20text/html&b=%3Cscript%20src%3D%22/page/back.js%22%3E%3C/script%3E")"
+    assert_eq "what a page's own rules (Content-Security-Policy) keep from it, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-csp.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/csp.html)"
     # elements and listeners that scripts hold in every way there is,
     # while timers make and drop thousands of others
     assert_eq "what scripts still hold is there after timers made garbage" \
