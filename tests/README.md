@@ -14,12 +14,20 @@ tests/run.sh
 tests/run.sh builtins
 tests/run.sh repl regression
 
+# One thing at a time, when a test only fails in company
+OMG_TEST_JOBS=1 tests/run.sh
+
 # The toolchain on its own: no compiler of any kind needed
 tests/standalone.sh
 ```
 
 Exit code is `0` on full success, `1` if anything failed, `2` if there
 is no `omg` that runs here.
+
+Suites run beside each other, as many as there are processors, and each
+prints its part when it is done. `conformance`, `parity` and `rebuild`
+run after the others. On four processors a full run takes about three
+minutes.
 
 After changing anything under `src/`, run `scripts/build.sh` first:
 the tests exercise `bin/omg`.
@@ -51,8 +59,8 @@ take its place:
 
 | File                   | What it tests                                        |
 | ---------------------- | ---------------------------------------------------- |
-| `tests/run.sh`         | Top-level runner; sources each suite in turn         |
-| `tests/lib.sh`         | Shared assertions (`assert_eq`, `assert_stdout`, …)  |
+| `tests/run.sh`         | Top-level runner: which suites there are, and which can run beside each other |
+| `tests/lib.sh`         | Shared assertions (`assert_eq`, `assert_stdout`, …), and `side_by_side` |
 | `tests/builtins.sh`    | Process & I/O builtins: `subprocess`, `exit`, `getpid`, `stdin_readline`, `stdin_read`, file seeking, `print`; interpreted and built |
 | `tests/driver.sh`      | Every `omg` mode: run `.omg` / run `.omgb` / `--compile` / `--build` and its `--target`s / `--emit-c` / `--emit-js` / `--disasm` / `--help` |
 | `tests/repl.sh`        | REPL behaviour: state persistence, multi-line input, error recovery, exit/quit/EOF, closures |
@@ -68,9 +76,10 @@ take its place:
 | `tests/os.sh`          | The OMG-OS disk image (`tools/os/`), byte by byte: boot sectors, kernel, OMGFS, VHD footer; boots it in VirtualBox on Windows with `OMG_OS_LIVE_BOOT=1` |
 | `tests/os-boot.sh`     | OMG-OS booted in QEMU: the kernel's self-test, commands typed on the emulated keyboard, a file kept across a reboot, shutdown, a screen dump, other machine types, and a kernel broken on purpose. Skipped without `qemu-system-x86_64`, unless `OMG_OS_REQUIRE_QEMU=1` |
 | `tests/web.sh`         | The browser bundles: built by `scripts/build-web.sh`, then loaded and run the way the site's playground loads them (`tests/web-bundles.mjs`): the playground bundle, every stage of the explorer bundle, and the JavaScript the explorer generates, linked with the runtime. Needs `node` |
-| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS |
+| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS; and that `side_by_side` adds up counts and notices a suite that stops early |
 | `tests/docs.sh`        | The Markdown pages: every relative link and heading exists, and no page holds a template tag that would stop the website from building (`tests/docs/check.omg`) |
-| `tests/parity.sh`      | The compiler compiled vs interpreted (same bytecode for its own source); every example built vs interpreted, through C, and as JS; the self-rebuild, and a second one that must be byte-identical |
+| `tests/parity.sh`      | The compiler compiled vs interpreted (same bytecode for its own source); every example built vs interpreted, through C, and as JS |
+| `tests/rebuild.sh`     | The toolchain rebuilds itself, writes the same C for itself afterwards, and gives the same file, byte for byte, the second time. It replaces `bin/omg`, so it runs last and alone |
 | `tests/standalone.sh`  | Not part of `run.sh`. The toolchain with nothing else installed: self-rebuild, byte-identical second rebuild, the corpus interpreted and built, executables for the other system. CI runs it in a bare container and on a Windows machine with compilers taken off `PATH` |
 | `tests/smoke.sh`       | Not part of `run.sh` or CI. The frozen Rust runtime's own self-check, for use after building it by hand (see `rust/README.md`) |
 
@@ -117,6 +126,15 @@ assert_stdout "feature works built"       "hello" "$TMPDIR_TEST/myfeature"
 `$TMPDIR_TEST` is created and cleaned up by the runner — drop your
 fixtures there.
 
+A new suite goes into one of the two lists in `run.sh`. For many slow
+checks of the same kind, write one as a function and hand the cases to
+`side_by_side`, as `conformance.sh` and `parity.sh` do:
+
+```sh
+check_one() { assert_stdout "$1 runs" "ok" "$OMG_NATIVE" "$1"; }
+side_by_side check_one tests/myfeature/*.omg
+```
+
 ## Convention
 
 - **Use real builtins / real binaries.** Tests should exercise the
@@ -128,6 +146,8 @@ fixtures there.
   instead: it then runs every way automatically.
 - **Keep tests deterministic.** No timing-dependent checks; no
   network beyond localhost; no system state outside `$TMPDIR_TEST`.
+  Other suites run at the same time: listen on a port no other suite
+  uses.
 - **Name tests for what they assert**, not what they do
   (`"persistent state survives turns"` not `"defines proc on turn 1
   then calls it on turn 2"`).

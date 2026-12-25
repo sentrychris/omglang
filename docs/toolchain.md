@@ -208,7 +208,7 @@ check that fails when they drift:
 | The compiler against itself: `omg` compiling `compiler.omg`, and that compiler (run from source) compiling it again, must give the same bytes | `tests/parity.sh` |
 | The checked-in `bin/omg` and `bin/omg.exe` against their sources | `scripts/check-bin.sh`, in CI |
 | The browser bundles against the page that loads them, which is in another repository | `tests/web.sh` loads and runs them the way the site does; `scripts/update-site.sh` does it with the site's own loader before it copies anything |
-| The toolchain against itself: rebuilding `omg` twice must give the same file | `tests/parity.sh`, `tests/standalone.sh` |
+| The toolchain against itself: rebuilding `omg` twice must give the same file | `tests/rebuild.sh`, `tests/standalone.sh` |
 
 [`docs/05-extending.md`](05-extending.md) walks through
 changing each of these.

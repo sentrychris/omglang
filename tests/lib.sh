@@ -2,8 +2,10 @@
 # Defines assertion primitives, output capture, and pass/fail tracking.
 # Tests call `pass` / `fail` directly; the runner aggregates counts.
 
-# Colour codes (only when running on a tty).
-if [ -t 1 ]; then
+# Colour codes (only when running on a tty, or for the parts of a run
+# that `side_by_side` below shows on one).
+if [ -t 1 ] || [ -n "${TEST_COLOUR:-}" ]; then
+    TEST_COLOUR=1
     RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; NC='\033[0m'
 else
     RED=''; GREEN=''; YELLOW=''; NC=''
@@ -195,4 +197,82 @@ require_native_toolchain() {
         echo "  scripts/build.sh"
         exit 2
     fi
+}
+
+# How many things `side_by_side` does at once: one for each processor,
+# or what OMG_TEST_JOBS says.
+test_jobs() {
+    local n="${OMG_TEST_JOBS:-}"
+    [ -n "$n" ] || n=$(getconf _NPROCESSORS_ONLN 2>/dev/null)
+    [ -n "$n" ] || n="${NUMBER_OF_PROCESSORS:-2}"
+    [ "$n" -ge 1 ] 2>/dev/null || n=1
+    echo "$n"
+}
+
+# `side_by_side <function> <item>...`: call the function with each item,
+# several at a time. Each call has a subshell, a $TMPDIR_TEST and counts
+# of its own; what the calls print is shown in the order of the items,
+# and their counts are added to ours. The items must not need each other
+# or write to the same files. A call that ends without reporting its
+# counts (a suite that exits, a shell that crashes) is a failed test.
+SIDE_PIDS=""
+side_by_side() {
+    local call="$1" jobs dir worker i item counts tests passed failed
+    shift
+    jobs=$(test_jobs)
+    dir=$(mktemp -d "$TMPDIR_TEST/side.XXXXXX")
+    SIDE_PIDS=""
+    worker=0
+    while [ "$worker" -lt "$jobs" ] && [ "$worker" -lt $# ]; do
+        side_by_side_worker "$call" "$dir" "$@" &
+        SIDE_PIDS="$SIDE_PIDS $!"
+        worker=$((worker+1))
+    done
+    i=0
+    for item in "$@"; do
+        i=$((i+1))
+        # A worker that was killed leaves its item unfinished for good.
+        until [ -e "$dir/$i/done" ]; do
+            kill -0 $SIDE_PIDS 2>/dev/null || break
+            sleep 0.1
+        done
+        cat "$dir/$i/out" 2>/dev/null
+        if [ -s "$dir/$i/counts" ]; then
+            read -r tests passed failed < "$dir/$i/counts"
+            TEST_COUNT=$((TEST_COUNT+tests))
+            PASS_COUNT=$((PASS_COUNT+passed))
+            FAIL_COUNT=$((FAIL_COUNT+failed))
+            FAILED_TESTS="$FAILED_TESTS$(cat "$dir/$i/failed")"
+        else
+            fail "$(basename "$item") stopped before its end"
+        fi
+    done
+    wait $SIDE_PIDS
+    SIDE_PIDS=""
+    rm -rf "$dir"
+}
+
+# Takes the items nobody has taken yet, one after the other. The claim is
+# a file that must not exist before: with -C the shell itself creates it,
+# in one step, so only one worker can. (`mkdir` will not do. The one in
+# Ubuntu 26.04 now and then tells two callers at once that they made the
+# directory.)
+side_by_side_worker() {
+    local call="$1" dir="$2" i=0 item
+    shift 2
+    for item in "$@"; do
+        i=$((i+1))
+        (set -C; : > "$dir/$i.taken") 2>/dev/null || continue
+        mkdir "$dir/$i"
+        (
+            TEST_COUNT=0 PASS_COUNT=0 FAIL_COUNT=0 FAILED_TESTS=""
+            TMPDIR_TEST="$dir/$i/tmp"
+            mkdir "$TMPDIR_TEST"
+            "$call" "$item"
+            printf '%s' "$FAILED_TESTS" > "$dir/$i/failed"
+            echo "$TEST_COUNT $PASS_COUNT $FAIL_COUNT" > "$dir/$i/counts"
+        ) > "$dir/$i/out" 2>&1 < /dev/null
+        rm -rf "$dir/$i/tmp"
+        : > "$dir/$i/done"
+    done
 }

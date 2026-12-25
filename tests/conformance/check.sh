@@ -31,52 +31,58 @@ conf_norm() { tr -d '\r'; }
 # The frames of a traceback on stdin, paths reduced to file names.
 conf_frames() { conf_norm | grep '^  File "' | sed 's#File ".*[/\\]#File "#'; }
 
-# conformance_backend BACKEND LABEL: run the whole corpus on one backend.
-conformance_backend() {
-    local backend="$1" label="$2" f name expected actual kind last frames
-    for f in tests/conformance/*.omg; do
-        name=$(basename "$f" .omg)
-        expected=$(conf_norm < "${f%.omg}.expected")
-        : > "$CONF_DIR/out"; : > "$CONF_DIR/err"
-        conf_run "$backend" "$f"
-        actual=$(conf_norm < "$CONF_DIR/out")
-        if [ "$CONF_RC" = 0 ] && [ "$actual" = "$expected" ]; then
-            pass "$name ($label)"
-        else
-            fail "$name ($label)" "exit code $CONF_RC
+# conformance_program BACKEND LABEL FILE: one program on one backend.
+conformance_program() {
+    local backend="$1" label="$2" f="$3" name expected actual kind last frames
+    name=$(basename "$f" .omg)
+    expected=$(conf_norm < "${f%.omg}.expected")
+    : > "$CONF_DIR/out"; : > "$CONF_DIR/err"
+    case "$f" in
+        */fail/*) ;;
+        *)
+            conf_run "$backend" "$f"
+            actual=$(conf_norm < "$CONF_DIR/out")
+            if [ "$CONF_RC" = 0 ] && [ "$actual" = "$expected" ]; then
+                pass "$name ($label)"
+            else
+                fail "$name ($label)" "exit code $CONF_RC
 $(diff <(echo "$expected") <(echo "$actual") | head -n 12)
 $(conf_norm < "$CONF_DIR/err" | tail -n 6)"
-        fi
-    done
-    for f in tests/conformance/fail/*.omg; do
-        name=$(basename "$f" .omg)
-        expected=$(conf_norm < "${f%.omg}.expected")
-        kind=$(sed -n 's/^# expect: //p' "$f" | conf_norm | head -n 1)
-        : > "$CONF_DIR/out"; : > "$CONF_DIR/err"
-        conf_run "$backend" "$f"
-        actual=$(conf_norm < "$CONF_DIR/out")
-        last=$(conf_norm < "$CONF_DIR/err" | tail -n 1)
-        case "$last" in
-            "$kind:"*|"$kind")
-                if [ "$CONF_RC" = 1 ] && [ "$actual" = "$expected" ]; then
-                    pass "fails with $kind: $name ($label)"
-                else
-                    fail "fails with $kind: $name ($label)" "exit code $CONF_RC (expected 1)
+            fi
+            return ;;
+    esac
+    kind=$(sed -n 's/^# expect: //p' "$f" | conf_norm | head -n 1)
+    conf_run "$backend" "$f"
+    actual=$(conf_norm < "$CONF_DIR/out")
+    last=$(conf_norm < "$CONF_DIR/err" | tail -n 1)
+    case "$last" in
+        "$kind:"*|"$kind")
+            if [ "$CONF_RC" = 1 ] && [ "$actual" = "$expected" ]; then
+                pass "fails with $kind: $name ($label)"
+            else
+                fail "fails with $kind: $name ($label)" "exit code $CONF_RC (expected 1)
 stdout: $actual"
+            fi
+            if [ -f "${f%.omg}.traceback" ]; then
+                frames=$(conf_frames < "$CONF_DIR/err")
+                if [ "$frames" = "$(conf_norm < "${f%.omg}.traceback")" ]; then
+                    pass "traceback positions: $name ($label)"
+                else
+                    fail "traceback positions: $name ($label)" "$(diff \
+                        <(conf_norm < "${f%.omg}.traceback") <(echo "$frames"))"
                 fi
-                if [ -f "${f%.omg}.traceback" ]; then
-                    frames=$(conf_frames < "$CONF_DIR/err")
-                    if [ "$frames" = "$(conf_norm < "${f%.omg}.traceback")" ]; then
-                        pass "traceback positions: $name ($label)"
-                    else
-                        fail "traceback positions: $name ($label)" "$(diff \
-                            <(conf_norm < "${f%.omg}.traceback") <(echo "$frames"))"
-                    fi
-                fi ;;
-            *)
-                fail "fails with $kind: $name ($label)" "exit code $CONF_RC
+            fi ;;
+        *)
+            fail "fails with $kind: $name ($label)" "exit code $CONF_RC
 stdout: $actual
 last line of stderr: $last" ;;
-        esac
+    esac
+}
+
+# conformance_backend BACKEND LABEL: the whole corpus on one backend.
+conformance_backend() {
+    local f
+    for f in tests/conformance/*.omg tests/conformance/fail/*.omg; do
+        conformance_program "$1" "$2" "$f"
     done
 }

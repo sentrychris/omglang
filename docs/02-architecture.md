@@ -124,7 +124,7 @@ output to come out the same, the compiler has to compile itself
 correctly, the back end has to translate the compiler and itself
 correctly, and the runtime has to behave while they do it. A mistake
 in any of them almost always shows up as a different file, or as no
-file at all. `tests/parity.sh` and `tests/standalone.sh` both rebuild
+file at all. `tests/rebuild.sh` and `tests/standalone.sh` both rebuild
 twice and compare.
 
 A smaller version of the same idea covers the compiler alone:

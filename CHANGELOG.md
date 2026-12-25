@@ -23,6 +23,8 @@ requests have the rest.
 
 ### Changed
 
+- The tests run side by side: a full run takes about three minutes on
+  four processors, down from more than ten.
 - CI leaves macOS out of pull requests that only touch pages, OMG OS,
   benchmarks or the editor extension. `main` is always tested on all
   three systems, and a run there is no longer cut short by the next

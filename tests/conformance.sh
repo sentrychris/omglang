@@ -58,11 +58,22 @@ conf_run() {
     esac
 }
 
+# corpus BACKEND LABEL: the whole corpus on one backend, several
+# programs at a time. (The C compiler takes seconds over each.)
+corpus() {
+    CORPUS_BACKEND="$1" CORPUS_LABEL="$2"
+    side_by_side corpus_program tests/conformance/*.omg tests/conformance/fail/*.omg
+}
+corpus_program() {
+    CONF_DIR="$TMPDIR_TEST"
+    conformance_program "$CORPUS_BACKEND" "$CORPUS_LABEL" "$1"
+}
+
 section "Conformance: native interpreter"
-conformance_backend native "native interpreter"
+corpus native "native interpreter"
 
 section "Conformance: AOT"
-conformance_backend aot "AOT"
+corpus aot "AOT"
 
 # The C back end is the route to every system the x86-64 one does not
 # cover, and a second opinion on it where it does.
@@ -72,12 +83,12 @@ if [ "$(omg_default_target)" = c ]; then
 elif [ -z "$(omg_c_compiler)" ]; then
     echo "  (skipped: no C compiler installed)"
 else
-    conformance_backend aot_c "AOT through C"
+    corpus aot_c "AOT through C"
 fi
 
 section "Conformance: native JS back end"
 if command -v node >/dev/null 2>&1; then
-    conformance_backend js "omg --emit-js"
+    corpus js "omg --emit-js"
 else
     echo "  (skipped: node not installed)"
 fi

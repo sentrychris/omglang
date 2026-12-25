@@ -346,7 +346,7 @@ procs are compiled in line and are cheap.
 ### The toolchain no longer rebuilds to the same bytes
 
 ```
-$ tests/parity.sh
+$ tests/rebuild.sh
   ✗ a second rebuild is byte-identical
 ```
 
