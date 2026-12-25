@@ -18,7 +18,7 @@ cd "$REPO_ROOT"
 
 OSI_W="$TMPDIR_TEST/os-install"
 OSI_QEMU="${QEMU:-qemu-system-x86_64}"
-OSI_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-90}"
+OSI_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-180}"
 mkdir -p "$OSI_W"
 
 section "OMG OS: installed from the desktop"

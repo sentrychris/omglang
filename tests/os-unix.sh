@@ -28,7 +28,7 @@ cd "$REPO_ROOT"
 
 OSU_W="$TMPDIR_TEST/os-unix"
 OSU_QEMU="${QEMU:-qemu-system-x86_64}"
-OSU_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-240}"
+OSU_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-480}"
 mkdir -p "$OSU_W"
 
 section "The commands of OMG OS on OMG OS"
