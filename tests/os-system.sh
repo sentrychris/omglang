@@ -152,6 +152,10 @@ oss_check settings "Enter starts the program that was found"
 oss_check editor "the editor opens a file"
 oss_keys w r i t t e n spc shift-h e r e ret ctrl-s
 oss_check saved "what is typed there is saved"
+oss_keys f1
+oss_check helped "F1 opens the page about the editor"
+echo "screendump $OSS_W/help.ppm" 2> /dev/null >&9
+oss_keys ctrl-q
 oss_keys print
 oss_check pictured "the key Print saves a picture"
 oss_check terminal "a terminal opens"
@@ -198,6 +202,7 @@ oss_file() {
 }
 
 assert_contains "nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"
+assert_eq "man knows the commands" "ls  Shows what is in a folder." "$(oss_file check/man)"
 assert_contains "and what is typed on the way there is no command" "No such file" "$(oss_file check/typed)"
 assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_file home/ada/note.txt)"
 assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \

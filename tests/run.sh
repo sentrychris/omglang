@@ -52,6 +52,7 @@ BESIDE=(
     drag
     init
     monitor
+    help
     pictures
     space
     calculator
