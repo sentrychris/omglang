@@ -1,0 +1,169 @@
+;;;omg
+
+# tools/unix/lib/nets.omg: the network as the system describes it in /proc/net
+#
+# For ip and net. Cards have the numbers and the names of Linux: 1 is lo, 2 eth0.
+
+import "../../lib/address.omg" as address
+import "cmd.omg" as cmd
+import "proc.omg" as processes
+import "std/str" as str
+
+alloc FLAG_GATEWAY := 2
+alloc FLAG_HOST := 4
+
+# Another folder in place of /proc, for trying out.
+alloc st := {proc_: "/proc"}
+
+proc text_of(path) { return processes.text_of(st.proc_ + path[5:]) }
+
+# The words of each line that has any.
+proc table(path) {
+    alloc out := []
+    for line in cmd.fields_of(text_of(path), "\n") {
+        alloc words := processes.words(line)
+        if length(words) > 0 { append(out, words) }
+    }
+    return out
+}
+
+proc digit(c) { return str_find("0123456789abcdef", str.to_lower(c)) }
+
+proc of_hex(text) {
+    alloc n := 0
+    for c in text { n := n * 16 + digit(c) }
+    return n
+}
+
+# "0A00020F" as the bytes that it stands for.
+proc hex_bytes(text) {
+    alloc out := []
+    for i in 0..length(text) // 2 { append(out, digit(text[i * 2]) * 16 + digit(text[i * 2 + 1])) }
+    return to_bytes(out)
+}
+
+# An IPv4 address in /proc is a number of the processor's, last byte first.
+proc turned(b) { return to_bytes([b[length(b) - 1 - i] for i in 0..length(b)]) }
+
+proc ones(mask) {
+    alloc n := 0
+    for b in mask {
+        loop b != 0 {
+            n += b & 1
+            b := b >> 1
+        }
+    }
+    return n
+}
+
+# What the kernel of OMG OS says about its network: a word on each line and what
+# there is to it. Some words come more than once, so each has a list.
+proc status() {
+    alloc out := {}
+    for line in cmd.fields_of(text_of("/proc/net/status"), "\n") {
+        alloc at := str_find(line, " ")
+        if at > 0 {
+            alloc key := line[:at]
+            if not has_key(out, key) { out[key] := [] }
+            append(out[key], line[at + 1:])
+        }
+    }
+    return out
+}
+proc said(s, key) { return has_key(s, key) ? s[key][0] : "" }
+
+# {index, name, loop, up, mac, in, out}; in and out are bytes, packets, errors, dropped.
+proc cards(s) {
+    alloc out := []
+    for words in table("/proc/net/dev") {
+        alloc at := str_find(words[0], ":")
+        if at <= 0 { continue }
+        # The first number can stand right behind the name.
+        alloc numbers := (at + 1 < length(words[0]) ? [words[0][at + 1:]] : []) + words[1:]
+        alloc n := [int(w) for w in numbers]
+        alloc name := words[0][:at]
+        alloc loop_ := name == "lo"
+        append(out, {
+            index: length(out) + 1, name: name, loop_: loop_, up: loop_ or said(s, "link") == "up",
+            mac: loop_ ? "00:00:00:00:00:00" : said(s, "mac"), in_: [n[0], n[1], n[2], n[3], n[7]], out_: [n[8], n[9], n[10], n[11]]
+        })
+    }
+    return out
+}
+
+# {card, address, bits, scope, words, left}; left are the seconds that it is good,
+# -1 for ever and none when that is not told.
+proc addresses(s) {
+    alloc out := []
+    append(out, {card: "lo", address: to_bytes([127, 0, 0, 1]), bits: 8, scope: "host", words: [], left: -1})
+    if has_key(s, "address") {
+        alloc parts := cmd.fields_of(s.address[0], "/")
+        alloc lease := has_key(s, "lease") ? int(s.lease[0]) : -1
+        append(out, {
+            card: "eth0", address: address.read(parts[0]), bits: int(parts[1]), scope: "global",
+            words: lease >= 0 ? ["dynamic"] : [], left: lease
+        })
+    }
+    for words in table("/proc/net/if_inet6") {
+        alloc flags := of_hex(words[4])
+        alloc scope := of_hex(words[3])
+        alloc about := []
+        if (flags & 0x01) != 0 { append(about, "temporary") }
+        if (flags & 0x08) != 0 { append(about, "dadfailed") }
+        if (flags & 0x20) != 0 { append(about, "deprecated") }
+        if (flags & 0x40) != 0 { append(about, "tentative") }
+        if (flags & 0x80) == 0 { append(about, "dynamic") }
+        alloc a := {
+            card: words[5], address: hex_bytes(words[0]), bits: of_hex(words[2]),
+            scope: scope == 0x10 ? "host" : scope == 0x20 ? "link" : scope == 0x40 ? "site" : "global",
+            words: about, left: (flags & 0x80) != 0 ? -1 : none
+        }
+        append(out, a)
+    }
+    return out
+}
+
+# {to, bits, via, card, from}: `to` and `via` are bytes, via none for a network that a
+# card is in. The ones for our own addresses are left out.
+proc routes(s) {
+    alloc out := []
+    for words in table("/proc/net/route") {
+        if words[0] == "Iface" { continue }
+        alloc flags := of_hex(words[3])
+        append(out, {
+            to: turned(hex_bytes(words[1])), bits: ones(hex_bytes(words[7])),
+            via: (flags & FLAG_GATEWAY) != 0 ? turned(hex_bytes(words[2])) : none, card: words[0], metric: int(words[6]), flags: flags
+        })
+    }
+    for words in table("/proc/net/ipv6_route") {
+        alloc flags := of_hex(words[8])
+        # What is refused, what the machine gets itself, and groups.
+        if (flags & 0x80000200) != 0 or words[9] == "lo" or words[0][:2] == "ff" { continue }
+        append(out, {
+            to: hex_bytes(words[0]), bits: of_hex(words[1]),
+            via: (flags & FLAG_GATEWAY) != 0 ? hex_bytes(words[4]) : none, card: words[9], metric: of_hex(words[5]), flags: flags
+        })
+    }
+    return out
+}
+
+# {address, mac, card, known}
+proc neighbours() {
+    alloc out := []
+    for words in table("/proc/net/arp") {
+        if length(words) < 6 or words[0] == "IP" { continue }
+        append(out, {address: address.read(words[0]), mac: words[3], card: words[5], known: (of_hex(words[2][2:]) & 2) != 0})
+    }
+    return out
+}
+
+# The way to an address: the route of which most bits fit, or none.
+proc way(all, to) {
+    alloc best := none
+    for r in all {
+        if length(r.to) == length(to) and address.same_network(r.to, to, r.bits) {
+            if best == none or r.bits > best.bits { best := r }
+        }
+    }
+    return best
+}
