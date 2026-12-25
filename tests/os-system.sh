@@ -265,6 +265,8 @@ assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
 assert_eq "the commands about files do what GNU's do on Linux" "" \
     "$(oss_file check/files.out | diff tests/unix/files.expected - | head -n 20)"
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
+assert_eq "and so does one that omg-pkg builds and installs" "hi 0.1.0 is installed: hi|Hello|hi 0.1.0 (home): hi|" \
+    "$(oss_file check/package.out | tail -n 3 | tr '\n' '|')"
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 assert_eq "each program runs as who it should" \
     "ada:edit ada:omg-desktop ada:omg-shell ada:settings names:namesd root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
