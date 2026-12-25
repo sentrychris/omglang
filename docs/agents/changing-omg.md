@@ -100,9 +100,10 @@ binary understands.
   then switch the compiler over.
 - `src/compiler.omg` keeps its own stricter rules: no `import`, no
   `try`, no nested procs, no negative slice bounds.
-- The x64 runtime is raw mode: no lists, dicts, indexing, builtins,
-  closures, `emit` or `try` there (see
-  [toolchain.md](toolchain.md#the-x64-runtime-srcruntimex64)).
+- The x64 runtime is raw mode: no lists, dicts, builtins, closures,
+  `emit` or `try` there (see
+  [toolchain.md](toolchain.md#the-x64-runtime-srcruntimex64)). New
+  structures get a [`__layout`](../12-raw-mode.md#layouts).
 
 ## Rust is frozen
 

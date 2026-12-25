@@ -11,6 +11,7 @@ replaced it.
 | [2](0002-programs-on-omg-os.md) | OMG OS runs the Linux executables that `omg` builds | accepted, not built yet |
 | [3](0003-one-writer-for-src-and-bin.md) | One thread at a time changes `src/` and `bin/` | accepted |
 | [7](0007-omg-runs-machine-code.md) | `omg foo.omg` runs machine code, in its own process | accepted |
+| [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

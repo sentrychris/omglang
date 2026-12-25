@@ -109,6 +109,54 @@ raw_error "a statement raw mode does not have" 'wrong.omg:3): EMIT is not availa
 raw_error "a builtin" 'wrong.omg:2): the builtin length is not available in raw mode' 'proc main() {
     return length("abc")
 }'
+raw_layout='alloc Part := __layout({a: 8, b: [2, 4]}, 16)
+alloc Task := __layout({pid: 8, part: Part, next: "Nobody"})
+proc f(t) {
+    alloc a := Task(t)
+'
+raw_error "a layout whose size is not as stated" 'the top level (' 'alloc Task := __layout({pid: 8, port: 2}, 12)
+proc main() { return 0 }'
+raw_error "and it says which size it is" 'wrong.omg:1): the fields take 10 bytes, not 12' 'alloc Task := __layout({pid: 8, port: 2}, 12)
+proc main() { return 0 }'
+raw_error "a field of three bytes" 'the field port is not 1, 2, 4 or 8 bytes' 'alloc Task := __layout({port: 3})
+proc main() { return 0 }'
+raw_error "a layout from a variable" 'in a __layout, room is neither a layout nor a constant above it' 'alloc room := 5 + 3
+alloc Task := __layout({name: [1, room]})
+proc main() { return 0 }'
+raw_error "a layout in a proc" 'wrong.omg:2): a dict (outside a __layout at the top level) is not available in raw mode' 'proc main() {
+    alloc Task := __layout({pid: 8})
+    return 0
+}'
+raw_error "a field that is not there" 'wrong.omg:5): Task has no field pad' "$raw_layout"'    return a.pad
+}
+proc main() { return f(0) }'
+raw_error "a field of a plain address" 'wrong.omg:5): .pid needs an address with a layout' "$raw_layout"'    return t.pid
+}
+proc main() { return f(0) }'
+raw_error "setting a field of a plain address" 'wrong.omg:5): .pid needs an address with a layout' "$raw_layout"'    t.pid := 1
+    return 0
+}
+proc main() { return f(0) }'
+raw_error "an index past the end" 'wrong.omg:5): there are only 4 here, from 0 on' "$raw_layout"'    return a.part.b[4]
+}
+proc main() { return f(0) }'
+raw_error "an index of a plain address" 'wrong.omg:5): [i] needs the address of a list' "$raw_layout"'    return t[4]
+}
+proc main() { return f(0) }'
+raw_error "setting a part of 16 bytes" 'wrong.omg:5): part is 16 bytes; copy them with __memcpy' "$raw_layout"'    a.part := t
+    return 0
+}
+proc main() { return f(0) }'
+raw_error "a pointer to a layout that is not there" 'wrong.omg:5): there is no layout Nobody' "$raw_layout"'    return a.next.pid
+}
+proc main() { return f(0) }'
+raw_error "a variable that would be two things" 'wrong.omg:5): a is the address of Task elsewhere and of Part here' "$raw_layout"'    a := Part(t)
+    return a.pid
+}
+proc main() { return f(0) }'
+raw_error "a layout as a value" 'wrong.omg:5): Task is a layout, not a value' "$raw_layout"'    return Task + 1
+}
+proc main() { return f(0) }'
 raw_error "no main" 'needs a proc main()' 'proc other() {
     return 0
 }'
