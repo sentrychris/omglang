@@ -12,7 +12,7 @@ lists, dicts, file I/O (text and binary), imports, closures and more.
 
 ```
 tools/
-├── unix/        the commands of OMG OS: ls, cp, grep, sort, ps and others
+├── unix/        the commands of OMG OS: ls, cat, cp, grep, sort, find, sed, awk and many more
 ├── *.omg        json, base64, tmpl, md2html, nano.omg (the terminal editor)
 ├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, http-bench
 ├── db/          omgdb, a small SQL database
@@ -67,17 +67,9 @@ that's a *compile-time* path concern, not a runtime one.)
 
 ### Text utilities
 
-[`unix/`](unix/) has more than these: `ls`, `cp`, `mv`, `rm`, `ps`, `kill` and the other commands of OMG OS, each with a line in [its guide](unix/README.md).
-
 | Tool        | Approx. Unix equivalent | What it does |
 |-------------|-------------------------|--------------|
-| `unix/wc.omg`    | `wc -l -w -m`           | Lines, words, characters per file plus a total. |
-| `unix/grep.omg`  | `grep`                  | Print lines that fit a regular expression, basic or with `-E` extended. |
-| `unix/hex.omg`   | `xxd`                   | 16-bytes-per-row hex + ASCII-gutter dump of any binary file. |
-| `unix/sort.omg`  | `sort`                  | Concatenate inputs and print all lines sorted lexicographically (insertion sort, in place). |
-| `unix/uniq.omg`  | `uniq`                  | Drop adjacent duplicate lines. Pair with `sort` for full dedup. |
-| `unix/head.omg`  | `head -n N`             | First `N` lines (default 10) of each input; multi-file output uses `==> path <==` banners. |
-| `unix/tail.omg`  | `tail -n N`             | Last `N` lines (default 10) of each input; same multi-file banners. |
+| `unix/`     | coreutils, findutils, diffutils, `sed`, `awk`, `grep` | The usual commands with the options people use. [unix/README.md](unix/README.md) has the list. |
 
 ### Format and conversion
 

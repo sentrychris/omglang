@@ -170,7 +170,7 @@ programs takes a fraction of a second:
 | `omg examples/hello_world.omg` (compile and run) | ~1 ms |
 | `omg tools/db/omgdb.omg` (2,900 lines with its modules) | ~27 ms |
 | `omg tools/browser/browser.omg` (the largest program here) | ~1.3 s, about half of it machine code |
-| Compile `tools/test-all.omg` and the 14 tools it imports | ~40 ms |
+| Compile `tools/test-all.omg` and the tools it imports | ~40 ms |
 | Compile `src/compiler.omg` (~4,600 lines) | ~60 ms |
 | Compile `src/omg.omg` and everything it imports (the toolchain) | ~0.1 s |
 

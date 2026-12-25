@@ -26,7 +26,7 @@ General rules for all of them:
 
 | Path | What |
 | ---- | ---- |
-| `tools/unix/` | `wc`, `grep`, `head`, `tail`, `sort`, `uniq`, `hex` |
+| `tools/unix/` | the commands of OMG OS, from `ls` to `awk`: see its [README](../../tools/unix/README.md). Suite: `tests/run.sh unix` |
 | `tools/json.omg`, `base64.omg`, `tmpl.omg`, `md2html.omg` | format tools |
 | `tools/nano.omg` | a terminal editor (raw-mode keyboard, a sidebar) |
 | `tools/dev/omg-fmt.omg`, `omg-bundle.omg`, `omg-deps.omg` | formatter, import inliner, import tree |
@@ -34,7 +34,7 @@ General rules for all of them:
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
 | `tools/lib/big.omg` | whole numbers of any size: `add`, `mul`, `split`, `power`, `text`, `parse`, ... |
 | `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib |
-| `tools/test-all.omg` | runs all 14 tools once, cross-platform on Linux and Windows (cleans up its scratch dir) |
+| `tools/test-all.omg` | runs the small tools once, cross-platform on Linux and Windows (cleans up its scratch dir) |
 
 Suite: `tests/run.sh tools`. More in `tools/README.md`.
 
