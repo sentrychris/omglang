@@ -41,18 +41,17 @@ has to pass on top of the one before. In this order:
 
 | | Items | What |
 | - | ----- | ---- |
-| 1 | T10 to T14 | The browser: sites kept apart, certificates that were taken back, P-521 |
-| 2 | T16 | The fuzzer makes programs of several files |
-| 3 | L9, L11, L18, L36 | Types, work on several processors, values that hold each other are freed |
-| 4 | I3, I6 | Updates that can be undone, encrypted disks |
-| 5 | I7, I8, K33 | USB sticks, windows for updates and for the disk's password, exFAT |
-| 6 | K24, K32 | IPv6, `ping` and more for the network, disks and cards of virtual machines |
-| 7 | T15 | The browser: Content-Security-Policy, and what it remembers |
-| 8 | G18, G19, G24 | Writing from right to left, a screen reader, Chinese, Japanese and Korean |
-| 9 | L16, I4 | Packages, and installing programs |
-| 10 | K28 | Threads, files in memory, shared libraries, a scheduler that knows priorities |
-| 11 | K11, G20 | The old desktop leaves the kernel, the screen at its real size |
-| 12 | G23, G25 | Archives, pictures of the screen, more commands |
+| 1 | T16 | The fuzzer makes programs of several files |
+| 2 | L9, L11, L18, L36 | Types, work on several processors, values that hold each other are freed |
+| 3 | I3, I6 | Updates that can be undone, encrypted disks |
+| 4 | I7, I8, K33 | USB sticks, windows for updates and for the disk's password, exFAT |
+| 5 | K24, K32 | IPv6, `ping` and more for the network, disks and cards of virtual machines |
+| 6 | T15 | The browser: Content-Security-Policy, and what it remembers |
+| 7 | G18, G19, G24 | Writing from right to left, a screen reader, Chinese, Japanese and Korean |
+| 8 | L16, I4 | Packages, and installing programs |
+| 9 | K28 | Threads, files in memory, shared libraries, a scheduler that knows priorities |
+| 10 | K11, G20 | The old desktop leaves the kernel, the screen at its real size |
+| 11 | G23, G25 | Archives, pictures of the screen, more commands |
 
 ## Language
 
@@ -128,11 +127,6 @@ server, types and clicks, and compares pictures.
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | T6 | S | needs a decision by a person | **The first release.** The workflow is there ([how to](docs/agents/releasing.md)): a tag `v0.2.0` builds, tries and publishes everything. A tag is public and cannot be taken back quietly. The language could go first; a disk of OMG OS waits for K31, so that nobody has to move their files to another format |
-| T10 | S | finished, one pull request for T10 to T14 | **More certificate chains for the browser**: 170 that are made to be hard |
-| T11 | S | finished, one pull request for T10 to T14 | **The curve P-521** in `tools/browser` |
-| T12 | M | finished, one pull request for T10 to T14 | **Certificates that were taken back** are refused, by stapled answers and by lists (ADR 14) |
-| T14 | M | finished, one pull request for T10 to T14 | **Web pages that are kept apart** (ADR 17): same origin, CORS, what a script may send and read. Until it is on `main`, nobody should log in anywhere with this browser |
-| T13 | S | finished, one pull request for T10 to T14 | **Names that nobody owns**: the list of public suffixes |
 | T15 | M | part one is finished | **What the browser remembers** (ADR 20): cookies, storage, history; `--private`. Then new windows, saved files and bookmarks (ADR 23) |
 | T16 | S | finished, a pull request of its own | **The fuzzer makes programs of several files** that import each other |
 | T9 | S | open | **Say which hardware works.** A page of machines, filled in only by people who tried them. Needs someone with a machine |

@@ -37,6 +37,8 @@ the same `tar`, `gzip` and `zip`. The extension is the exception.
    and commit `bin/` in a commit of its own, as after any change to
    `src/`. If `vscode/` changed since the last release, raise the version
    in `vscode/package.json` too (`npm version --no-git-tag-version`).
+   Fetch the list of names that nobody owns again for the browser, as
+   the beginning of `tools/browser/mksuffixes.omg` says.
 2. **Changelog.** In `CHANGELOG.md` turn `## Unreleased` into
    `## X.Y.Z (YYYY-MM-DD)` and put a new, empty `## Unreleased` above it.
    The heading has to start with the number: that is how the notes are

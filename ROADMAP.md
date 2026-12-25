@@ -71,8 +71,8 @@ applications and commands (G1 to G17, G21). It goes on with G18 to G26.*
 - **Done when** the web browser of `tools/browser/` opens an HTTPS page
   on OMG OS, and another machine opens a page that OMG OS serves.
 
-*Items: K24, K27, K32, T10 to T15. Done: K9, T8. The second half is reached: a
-test reads pages that OMG OS serves. The first was not tried.*
+*Items: K24, K27, K32, T15. Done: K9, T8, T10 to T14. The second half is
+reached: a test reads pages that OMG OS serves. The first was not tried.*
 
 ### 6. Real machines
 
