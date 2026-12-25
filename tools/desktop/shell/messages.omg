@@ -1,0 +1,302 @@
+;;;omg
+
+# tools/desktop/shell/messages.omg
+#
+# Messages to the user, in the corner over the bar. They come from
+# programs through the socket of ../notify.omg, and from the shell
+# itself. While a window fills the whole screen they wait.
+
+import "std/json" as json
+import "std/str" as str
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../notify.omg" as notify
+import "desk.omg" as desk
+import "host.omg" as host
+import "pictures.omg" as pictures
+
+alloc WIDE := 340
+alloc GAP := 10
+alloc AT_ONCE := 4                 # more than that wait
+alloc WAITING := 50                # and more than that are refused
+alloc LARGEST := 16384             # bytes for a request
+alloc PATIENCE := 3000             # ms that a program has to say what it wants
+
+alloc st := {listener: none, path: "", asking: [], shown: [], queue: [], last: 0, act: none, below: 0}
+
+# --- on the screen ----------------------------------------------------------------------
+
+class Card extends core.Row {
+    alloc role := "alert"
+    alloc hovers := true
+    proc init(kids, message) {
+        super.init(kids)
+        self.message := message
+        self.name := message.title
+        self.pressed := false
+    }
+    proc press(x, y, button, clicks, held) {
+        self.pressed := button == 1
+        return true
+    }
+    proc release(x, y, button) {
+        if self.pressed and self.hot { open_message(self.message) }
+        self.pressed := false
+        return none
+    }
+    # it stays as long as the pointer is on it
+    proc enter() {
+        self.message.held := true
+        return super.enter()
+    }
+    proc leave() {
+        self.message.held := false
+        self.message.until := later(self.message.for_ms)
+        return super.leave()
+    }
+    proc paint() {
+        canvas.fill(self.x, self.y, self.w, self.h, self.hot and self.message.app != "" ? theme.color.hover : theme.color.surface)
+        return canvas.frame(self.x, self.y, self.w, self.h, theme.px(1), theme.color.line)
+    }
+}
+
+proc later(ms) { return ms == 0 ? 0 : time_ms() + ms }
+
+proc open_message(m) {
+    take_away(m)
+    if m.app == "" { return none }
+    alloc list := desk.windows_of(m.app)
+    if length(list) > 0 { return desk.raise_window(list[length(list) - 1]) }
+    return st.act.start(m.app)
+}
+
+proc put_up(m) {
+    alloc a := m.app == "" ? none : desk.app(m.app)
+    alloc words := [ui.set(ui.paragraph(m.title), {kind: "strong"})]
+    if m.text != "" { append(words, ui.paragraph(m.text)) }
+    alloc kids := [ui.set(ui.Column(words), {gap: 3, grow: 1})]
+    if a != none {
+        alloc p := ui.set(ui.Picture(pictures.of(a.id, a.name, a.icon).im, a.name), {width: 32, height: 32})
+        kids := [p, *kids]
+    }
+    append(kids, ui.set(ui.Button("", proc() { return take_away(m) }), {icon: "close", flat: true, focusable: false, name: "Close"}))
+    alloc card := ui.set(Card(kids, m), {pad: 10, gap: 8})
+    alloc w := theme.px(WIDE)
+    alloc win := ui.Window("Message", WIDE, 40)
+    win.host := host.Host("BARE", proc(ww, h) { return [host.st.x.width - ww - theme.px(GAP), host.st.x.height] })
+    win.host.quiet := true
+    win.show(card)
+    win.resized(w, card.heights(w)[1])
+    m.win := win
+    m.until := later(m.for_ms)
+    append(st.shown, m)
+    win.start()
+    return arrange()
+}
+
+# The oldest is the lowest.
+proc arrange() {
+    alloc y := host.st.x.height - theme.px(st.below) - theme.px(GAP)
+    for m in st.shown {
+        y -= m.win.h
+        m.win.host.move(host.st.x.width - m.win.w - theme.px(GAP), y, m.win.w, m.win.h)
+        y -= theme.px(GAP)
+    }
+    return none
+}
+
+proc take_away(m) {
+    m.win.quit()
+    st.shown := [each for each in st.shown if each.id != m.id]
+    return arrange()
+}
+
+proc windows() { return [m.win for m in st.shown] }
+
+# Another scale or theme.
+proc fit() {
+    for m in st.shown {
+        alloc w := theme.px(WIDE)
+        m.win.resized(w, m.win.root().heights(w)[1])
+    }
+    return arrange()
+}
+
+# Does a window fill the screen, a game or a film?
+proc busy() {
+    for win in desk.st.windows {
+        if win.id == desk.st.front and win.full { return true }
+    }
+    return false
+}
+
+# Put up what waits and take away what has been there long enough.
+proc turn() {
+    alloc now := time_ms()
+    for m in st.shown[:] {
+        if m.until > 0 and now >= m.until and not m.held { take_away(m) }
+    }
+    loop length(st.queue) > 0 and length(st.shown) < AT_ONCE and not busy() {
+        alloc m := st.queue[0]
+        list_pop(st.queue, 0)
+        put_up(m)
+    }
+    return none
+}
+
+# How long until turn() has something to do, in ms, and `most` at most.
+proc patience(most) {
+    alloc now := time_ms()
+    for m in st.shown {
+        if m.until > 0 and not m.held and m.until - now < most { most := m.until - now }
+    }
+    return most < 0 ? 0 : most
+}
+
+# --- what is asked for ------------------------------------------------------------------
+
+proc text_of(d, key, most) {
+    if not has_key(d, key) { return "" }
+    if type_of(d[key]) != 4 { raise(f"{key} is a text") }
+    alloc text := str.trim(d[key])
+    return length(text) > most ? text[:most] + "…" : text
+}
+
+# Take a message, and return its number. Raises when it is none.
+proc add(d) {
+    if type_of(d) != 6 { raise("a message is an object") }
+    alloc title := text_of(d, "title", 200)
+    if title == "" { raise("a message needs a title") }
+    alloc ms := has_key(d, "for_ms") ? d.for_ms : 6000
+    if type_of(ms) != 2 or ms < 0 or ms > 86400000 { raise("for_ms is a number of milliseconds") }
+    alloc m := {
+        id: 0, title: title, text: text_of(d, "text", 1000), app: text_of(d, "app", 200),
+        for_ms: ms > 0 and ms < 1000 ? 1000 : ms, until: 0, held: false, win: none
+    }
+    if has_key(d, "id") {
+        # the same message with something new in it
+        for old in [*st.shown, *st.queue] {
+            if old.id == d.id {
+                m.id := old.id
+                if old.win != none { take_away(old) }
+                st.queue := [each for each in st.queue if each.id != m.id]
+                st.queue := [m, *st.queue]
+                return m.id
+            }
+        }
+    }
+    if length(st.queue) >= WAITING { raise("there are too many messages") }
+    st.last += 1
+    m.id := st.last
+    append(st.queue, m)
+    return m.id
+}
+
+# A message of the shell itself.
+proc tell(title, text) { return add({title: title, text: text}) }
+
+proc setup(act, bar_high) {
+    st.act := act
+    st.below := bar_high
+    alloc dir := notify.place()
+    st.path := notify.socket()
+    try {
+        make_dir(dir)
+        chmod(dir, 0o700)
+        if file_exists(st.path) {
+            alloc there := false
+            try {
+                tcp_close(tcp_connect("unix:" + st.path, 0))
+                there := true
+            } except e { }
+            if there { return false }
+            file_remove(st.path)               # of a shell that crashed
+        }
+        st.listener := tcp_listen("unix:" + st.path, 0)
+        chmod(st.path, 0o600)
+        tcp_nonblocking(st.listener, true)
+    } except e {
+        emit f"omg-shell: programs cannot send messages: {e}"
+    }
+    return true
+}
+
+proc handles() {
+    return [*(st.listener == none ? [] : [st.listener]), *[a.handle for a in st.asking]]
+}
+
+proc answer(a, d) {
+    try { tcp_write(a.handle, json.stringify(d) + "\n") } except e { }
+    return none
+}
+
+proc serve(ready) {
+    alloc now := time_ms()
+    alloc keep := []
+    for a in st.asking {
+        alloc done := now - a.since > PATIENCE
+        if has(ready, a.handle) {
+            alloc more := to_bytes([])
+            try { more := tcp_read(a.handle, 4096) } except e { }
+            a.have := a.have + more
+            alloc end := line_end(a.have)
+            if end >= 0 {
+                try {
+                    alloc id := add(json.parse(utf8.clean(a.have[:end])))
+                    answer(a, {ok: true, id: id})
+                } except e {
+                    answer(a, {ok: false, why: plain(e)})
+                }
+                done := true
+            } elif length(more) == 0 {
+                done := true
+            } elif length(a.have) > LARGEST {
+                answer(a, {ok: false, why: "that is too long"})
+                done := true
+            }
+        }
+        if done { tcp_close(a.handle) } else { append(keep, a) }
+    }
+    st.asking := keep
+    if st.listener != none and has(ready, st.listener) {
+        try {
+            alloc h := tcp_accept(st.listener)
+            if type_of(h) == 2 {
+                if length(st.asking) >= 32 { tcp_close(h) } else { append(st.asking, {handle: h, have: to_bytes([]), since: now}) }
+            }
+        } except e { }
+    }
+    return none
+}
+
+proc line_end(b) {
+    for i, c in b {
+        if c == 10 { return i }
+    }
+    return -1
+}
+
+# What went wrong, without the kind of error in front.
+proc plain(e) {
+    alloc text := f"{e}"
+    alloc at := str_find(text, "Error: ")
+    return at > 0 and str_find(text[:at], " ") < 0 ? text[at + 7:] : text
+}
+
+proc has(list, v) {
+    for a in list {
+        if a == v { return true }
+    }
+    return false
+}
+
+proc close() {
+    if st.listener != none {
+        tcp_close(st.listener)
+        try { file_remove(st.path) } except e { }
+    }
+    return none
+}

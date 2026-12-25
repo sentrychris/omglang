@@ -1,0 +1,274 @@
+;;;omg
+
+# tools/desktop/shell/desk.omg
+#
+# What is going on: the windows of all programs, and the programs that
+# this shell has started. The bar shows it.
+
+import "std/str" as str
+import "../x11.omg" as x11
+import "../server/wire.omg" as w
+import "../../lib/utf8.omg" as utf8
+import "apps.omg" as apps
+
+alloc st := {
+    x: none, dirs: [],
+    windows: [],                       # {id, title, kind, app, min, max, full}, the oldest first
+    front: 0,                          # the number of the one in front, 0 when it is none of these
+    used: [],                          # the numbers of those that were in front, the latest last
+    apps: [],                          # the installed programs
+    by_id: {},
+    changed: true,                     # is there something new to show?
+    children: [],                      # {app, process, pid, at} of what was started here
+    waiting: [],                       # {app, at}: started, and no window seen yet
+    env: {},                           # what programs that are started here get to know
+    cleared: []                        # windows that clear_desk() put away
+}
+alloc SLOW := 15000                    # how long a program may take to open a window, in ms
+
+proc setup(x) {
+    st.x := x
+    st.dirs := apps.places()
+    x11.watch(x, x11.ROOT, x11.PROPERTIES)
+    look_for_apps()
+    return look_again()
+}
+
+# --- installed programs ---------------------------------------------------------------
+
+proc look_for_apps() {
+    st.apps := apps.installed(st.dirs, env_get("LANG") ?? "")
+    st.by_id := {}
+    for a in st.apps { st.by_id[a.id] := a }
+    for win in st.windows { win.app := owner_of(win) }
+    st.changed := true
+    return none
+}
+
+proc app(id) {
+    return has_key(st.by_id, id) ? st.by_id[id] : none
+}
+
+# When something was last put into the directories or taken out.
+proc apps_changed() {
+    alloc last := 0
+    for dir in st.dirs {
+        try {
+            alloc t := file_mtime(dir)
+            if t > last { last := t }
+        } except e { }
+    }
+    return last
+}
+
+# --- windows --------------------------------------------------------------------------
+
+# Which program a window belongs to: the one that was started here with
+# that process number, or its class (`kind`) says so, or it is the first
+# new one since a program was started, or its title says it. "" when
+# nothing does.
+proc owner_of(win) {
+    if win.started != "" and has_key(st.by_id, win.started) { return win.started }
+    for a in st.apps {
+        if win.kind != "" and (str.to_lower(a.id) == win.kind or a.window_class == win.kind) { return a.id }
+    }
+    if win.guess != "" and has_key(st.by_id, win.guess) { return win.guess }
+    for b in st.apps {
+        if b.shown and (win.title == b.name or str.ends_with(win.title, " - " + b.name) or str.starts_with(win.title, b.name + " - ")) { return b.id }
+    }
+    return ""
+}
+
+proc read_class(id) {
+    # two names, each with a 0 after it; the second is the program's
+    alloc b := x11.get_property(st.x, id, "WM_CLASS")
+    if b == none { return "" }
+    alloc parts := str.split(utf8.clean(b), chr(0))
+    return str.to_lower(length(parts) > 1 and parts[1] != "" ? parts[1] : parts[0])
+}
+
+# Two entries can start the same program in two ways, so that its class
+# does not tell them apart. The process does.
+proc started_as(pids) {
+    for c in st.children {
+        if length(pids) > 0 and c.pid == pids[0] { return c.app }
+    }
+    return ""
+}
+
+proc read_window(win) {
+    alloc x := st.x
+    win.title := x11.get_text(x, win.id, "_NET_WM_NAME") ?? (x11.get_text(x, win.id, "WM_NAME") ?? "")
+    if win.kind == "" { win.kind := read_class(win.id) }
+    alloc states := x11.get_numbers(x, win.id, "_NET_WM_STATE")
+    win.min := has(states, x11.atom(x, "_NET_WM_STATE_HIDDEN"))
+    win.max := has(states, x11.atom(x, "_NET_WM_STATE_MAXIMIZED_VERT"))
+    win.full := has(states, x11.atom(x, "_NET_WM_STATE_FULLSCREEN"))
+    if win.started == "" { win.started := started_as(x11.get_numbers(x, win.id, "_NET_WM_PID")) }
+    win.app := owner_of(win)
+    return none
+}
+
+proc has(list, v) {
+    for a in list {
+        if a == v { return true }
+    }
+    return false
+}
+
+proc window(id) {
+    for win in st.windows {
+        if win.id == id { return win }
+    }
+    return none
+}
+
+# The list of windows is another one.
+proc look_again() {
+    alloc out := []
+    for id in x11.windows(st.x) {
+        alloc win := window(id)
+        if win == none {
+            win := {id: id, title: "", kind: "", app: "", started: "", guess: "", min: false, max: false, full: false}
+            x11.watch(st.x, id, x11.PROPERTIES)
+            read_window(win)
+            if win.app == "" and length(st.waiting) > 0 { win.guess := st.waiting[0].app }
+            if win.guess != "" { win.app := owner_of(win) }
+            arrived(win.app)
+        }
+        append(out, win)
+    }
+    st.windows := out
+    st.used := [id2 for id2 in st.used if window(id2) != none]
+    return look_at_front()
+}
+
+# A program has opened the window that we waited for.
+proc arrived(id) {
+    for i, each in st.waiting {
+        if each.app == id {
+            list_pop(st.waiting, i)
+            return none
+        }
+    }
+    return none
+}
+
+proc look_at_front() {
+    st.front := x11.front(st.x)
+    if window(st.front) != none {
+        st.used := [*[id for id in st.used if id != st.front], st.front]
+    }
+    st.changed := true
+    return none
+}
+
+# An event of the server that is about windows of others.
+proc heard(e) {
+    if (e[0] & 127) != 28 { return none }
+    alloc id := w.u32(e, 4)
+    if id == x11.ROOT {
+        alloc what := w.u32(e, 8)
+        if what == x11.atom(st.x, "_NET_CLIENT_LIST") { return look_again() }
+        if what == x11.atom(st.x, "_NET_ACTIVE_WINDOW") {
+            look_at_front()
+        }
+        return none
+    }
+    alloc win := window(id)
+    if win != none {
+        read_window(win)
+        st.changed := true
+    }
+    return none
+}
+
+proc windows_of(id) {
+    return [win for win in st.windows if win.app == id]
+}
+
+proc raise_window(win) { return x11.wish(st.x, win.id, "_NET_ACTIVE_WINDOW", []) }
+proc close_window(win) { return x11.wish(st.x, win.id, "_NET_CLOSE_WINDOW", []) }
+proc minimise(win) { return x11.wish(st.x, win.id, "WM_CHANGE_STATE", [3]) }
+proc maximise(win) {
+    return x11.wish(st.x, win.id, "_NET_WM_STATE", [2, x11.atom(st.x, "_NET_WM_STATE_MAXIMIZED_VERT")])
+}
+
+# All windows out of the way; when they are already, all of them back,
+# the one used last in front.
+proc clear_desk() {
+    alloc open := [win for win in st.windows if not win.min]
+    if length(open) > 0 {
+        st.cleared := [id for id in st.used if has([win.id for win in open], id)]
+        for win in open { minimise(win) }
+    } else {
+        for id in st.cleared {
+            alloc win := window(id)
+            if win != none { raise_window(win) }
+        }
+        st.cleared := []
+    }
+    return none
+}
+
+# --- starting programs ----------------------------------------------------------------
+
+# The program that shows others without a window of their own.
+proc terminal() {
+    for a in st.apps {
+        if not a.terminal and apps.has(a.categories, "TerminalEmulator") { return a }
+    }
+    return none
+}
+
+# Start a program. Returns "" or why not.
+proc launch(a, files) {
+    alloc command := apps.command(a, files)
+    if length(command) == 0 { return "its file does not say how to start it" }
+    if a.terminal {
+        alloc t := terminal()
+        if t == none { return "it needs a terminal, and none is installed" }
+        command := [*apps.command(t, []), "-e", *command]
+    }
+    if apps.located(command[0]) == "" { return f"{command[0]} is not there" }
+    alloc dir := a.dir != "" ? a.dir : (env_get("HOME") ?? "/")
+    try {
+        alloc p := process_start(command, {stdin: "null", env: st.env, dir: is_dir(dir) ? dir : "/"})
+        append(st.children, {app: a.id, process: p.process, pid: p.pid, at: time_ms()})
+        append(st.waiting, {app: a.id, at: time_ms()})
+    } except e {
+        return str.starts_with(f"{e}", "ValueError: ") ? f"{e}"[12:] : f"{e}"
+    }
+    return ""
+}
+
+# Is this program on its way?
+proc starting(id) {
+    for each in st.waiting {
+        if each.app == id { return true }
+    }
+    return false
+}
+
+# Those that have ended since the last time and should not have:
+# [[program, exit code], ...].
+proc ended() {
+    alloc out := []
+    alloc now := time_ms()
+    alloc keep := []
+    for c in st.children {
+        alloc code := process_wait(c.process, 0)
+        if code == none {
+            append(keep, c)
+        } else {
+            if code != 0 and (code > 128 or now - c.at < SLOW) { append(out, [c.app, code]) }
+            st.waiting := [each for each in st.waiting if each.app != c.app]
+            st.changed := true
+        }
+    }
+    st.children := keep
+    alloc n := length(st.waiting)
+    st.waiting := [each2 for each2 in st.waiting if now - each2.at < SLOW]
+    if length(st.waiting) != n { st.changed := true }
+    return out
+}

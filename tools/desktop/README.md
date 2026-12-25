@@ -9,7 +9,10 @@ What comes next: lane G of the [backlog](../../BACKLOG.md).
 | Path | What it is |
 | ---- | ---------- |
 | [`server/`](server/) | The window server |
+| [`shell/`](shell/) | Bar, launcher, background and messages |
+| [`usr/`](usr/) | The desktop's part of `/usr` on OMG OS: its programs for the launcher, and the service that starts it |
 | [`x11.omg`](x11.omg) | For programs that `window_open` is too little for: a connection to the window server, and the calls to use it |
+| [`notify.omg`](notify.omg), [`notify-send.omg`](notify-send.omg) | Messages to the user, from a program or a script |
 
 ## The window server
 
@@ -95,7 +98,7 @@ loop around `tcp_poll`.
 
 ### For a shell
 
-A bar, a launcher or a pager uses `x11.omg` and the conventions that
+[`shell/`](#the-shell) is one. A bar, a launcher or a pager uses `x11.omg` and the conventions that
 desktops on X11 share (EWMH):
 
 - `_NET_WM_WINDOW_TYPE` with `_DOCK` or `_DESKTOP` makes a window a bar
@@ -118,7 +121,135 @@ desktops on X11 share (EWMH):
 
 `tests/desktop/protocol.omg` does all of this and is a good example.
 
-### Limits
+## The shell
+
+The bar, the launcher, the background and messages are one more program,
+`omg-shell`:
+
+```sh
+bin/omg --build tools/desktop/server/server.omg omg-desktop
+bin/omg --build tools/desktop/shell/shell.omg omg-shell
+bin/omg --build tools/desktop/notify-send.omg notify-send
+OMG_FONTS=$PWD/tools/draw/fonts ./omg-desktop --window --session ./omg-shell
+```
+
+With `--session` the desktop is there for the shell: when the user logs
+out, both end.
+
+- **The bar** has a button for the launcher, the pinned programs, one
+  button for each window, and the time. A click on a window's button
+  brings it to the front, or minimises it when it is there already; the
+  right button opens a menu. What does not fit is in a list at the end.
+  A click on the time opens a calendar.
+- **The launcher** lists the installed programs. Type a part of a name,
+  or of what the program is for, and press Enter. The right button pins
+  a program to the bar. The button below is for leaving: log out, and on
+  a machine that [`tools/init`](../init/README.md) has started also
+  restart and switch off. All windows are asked to close first; the user
+  is asked about those that are still there after five seconds.
+- **Messages** come up in the corner above the bar for six seconds, and
+  stay while the mouse is on them. They wait while a window fills the
+  whole screen. A program that ends with an error leaves one too.
+
+| Keys | |
+| ---- | - |
+| The key with the logo | The launcher |
+| Logo + 1 to 9 | That button of the bar |
+| Logo + D | All windows out of the way, and back |
+| Alt+Tab, Alt+F4, Alt+F10 | As [above](#the-window-server): these are the server's |
+| Tab, arrows, Enter, Escape | Everything in the bar, the launcher and the menus |
+
+### Settings
+
+`~/.config/omg/desktop.toml`. A change is seen within a second. All keys
+and what they are when they are left out:
+
+```toml
+wallpaper = "#3B6EA5"            # a colour, or a picture (PNG, JPEG, GIF)
+theme     = "light"              # or "dark"
+scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows
+pinned    = []                   # in the bar, by the names of their files: ["browser"]
+clock     = "24"                 # or "12"
+
+[keys]                           # none; what the logo key does with others
+t = "terminal"                   # start this program
+```
+
+A key that is wrong is passed over, and a message says why.
+
+### Programs
+
+A program is installed when there is a file for it, `NAME.desktop`, in
+the format that Linux desktops share, in `~/.local/share/applications`,
+`/opt/share/applications` or `/usr/share/applications`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Web browser
+Comment=Look at pages on the internet
+Exec=/bin/browser %u
+Icon=browser
+Keywords=internet;www;
+```
+
+Its picture is a PNG file, `icons/hicolor/64x64/apps/browser.png` (or
+another size) beside the directory `applications`. Without one the
+program gets a tile with its first letter. [`apps.omg`](shell/apps.omg)
+says which keys count. A program finds the theme and the scale of the
+user in `OMG_THEME` and `OMG_SCALE`; the [toolkit](../ui/README.md)
+takes care of that.
+
+Those of OMG OS itself are in [`usr/`](usr/), together with the service
+that starts the desktop. That directory is `/usr` of the system
+([ADR 5](../../docs/adr/0005-layout-and-start.md)).
+
+### Messages from programs
+
+```sh
+notify-send "Backup" "All 214 files are safe."
+```
+
+```omg
+import "tools/desktop/notify.omg" as notify
+notify.send({title: "Backup", text: "All 214 files are safe.", app: "backup"})
+```
+
+[`notify.omg`](notify.omg) lists what a message can have. Only programs
+of the same user can send them.
+
+### How it works
+
+One process, one connection to the window server, one loop around
+`tcp_poll`. What is in the windows is made of the toolkit's buttons,
+lists and menus.
+
+| File | |
+| ---- | - |
+| `shell/shell.omg` | The loop, keys, leaving |
+| `shell/host.omg` | Shows windows of the toolkit as bars and menus, without a frame |
+| `shell/desk.omg` | The windows of all programs, and starting programs |
+| `shell/apps.omg` | Which programs are installed |
+| `shell/pictures.omg` | Their pictures |
+| `shell/bar.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
+| `shell/settings.omg` | Reads the settings, and changes one key without touching the rest of the file |
+
+- The shell can crash without harm: the server starts it again, and it
+  finds the windows in the server's lists.
+- With `--outline FILE` it writes down what a screen reader would say
+  about its windows, whenever that changes. The tests wait for that
+  instead of comparing pictures.
+- On Linux, at 1024 x 768 with nothing to do, it used less than a
+  hundredth of a second of processor time in ten seconds, the server
+  0.03 seconds, and each had about 9 MB of memory (December 2026, a
+  shared cloud machine).
+- On OMG OS it was tried by hand, in QEMU: started by init when the
+  machine starts, with the mouse and the keyboard, a game started from
+  the launcher, and each of the three ways to leave.
+
+Tests: `tests/run.sh desktop-shell`.
+
+## Limits
 
 - Linux and OMG OS only. `--screen` was tried on OMG OS in QEMU and with
   made-up devices on Linux, never on the console of a real Linux machine
@@ -131,10 +262,18 @@ desktops on X11 share (EWMH):
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.
+- Title bars and the pointer do not follow the scale and the theme of
+  the user yet; the shell and programs that use the toolkit do.
+- Which program a window belongs to is known from its title, or because
+  the program was just started: the runtime does not tell the server a
+  name yet (L26 in the backlog). A guess can be wrong.
+- A program with `Terminal=true` needs a terminal, and there is none yet
+  (G6).
+- Files cannot be dragged from one program to another.
 - Four keyboard layouts, and no dead keys: `´` followed by `e` is two
   characters.
 
-### Speed
+## Speed of the window server
 
 `window_draw` in a loop from one built program, December 2026, on 4
 processors of a shared cloud machine, no KVM, compared with Xvfb, the X

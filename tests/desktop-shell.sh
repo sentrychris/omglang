@@ -1,0 +1,107 @@
+#!/bin/bash
+# The shell of the OMG desktop (tools/desktop/shell) on the window server,
+# with a user made of text (tools/desktop/server/script.omg). The shell
+# writes down what a screen reader would say about its windows, and the
+# scripts wait for that and print it.
+#
+#   parts     installed programs, settings, zones of time: no screen
+#   launcher  which programs it lists, how one is found, what closes it
+#   bar       buttons, menus, the logo key, more windows than have room
+#   messages  from commands and programs, also nonsense
+#   settings  that change while it runs
+#   crash     the shell is killed and comes back
+#   leave     out of the desktop, with a window that does not close
+#
+# Linux only, like the server.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+DS="$TMPDIR_TEST/desktop-shell"
+
+# ds_build <name> <source>
+ds_build() {
+    "$OMG_NATIVE" --build "$2" "$DS/bin/$1" > "$DS/$1.log" 2>&1 || cat "$DS/$1.log"
+}
+
+# ds_app <file> <name> <comment> <command> <keywords>
+ds_app() {
+    printf '[Desktop Entry]\nType=Application\nName=%s\nComment=%s\nExec=%s\nKeywords=%s\n' "$2" "$3" "$4" "$5" \
+        > "$at/data/applications/$1.desktop"
+}
+
+# ds_run <script>: a desktop of its own for it, and a home. What it
+# printed goes to <script>.out, the exit code after it.
+ds_run() {
+    local at="$DS/$1"
+    mkdir -p "$at/home/.config/omg" "$at/data/applications" "$at/run"
+    printf '# mine\npinned = ["echo"]\n\n[keys]\np = "paint"\n' > "$at/home/.config/omg/desktop.toml"
+    ds_app echo Echo "Says what it hears" "$DS/bin/echo Echo 300 200 66AA88 $at/echo" ""
+    ds_app paint Paint "Draws pictures" "$DS/bin/paint Paint 200 150 CC8800 $at/paint" "talk;"
+    ds_app bad "Bad end" "Ends with an error" "/bin/sh -c \"exit 3\"" ""
+    printf '#!/bin/sh\necho $$ > "%s/pid"\nexec "%s/bin/omg-shell" --outline "%s/said"\n' "$at" "$DS" "$at" > "$at/session"
+    chmod +x "$at/session"
+    [ -e "$DS/half.png" ] && cp "$DS/half.png" "$at/"
+    sed -e "s|DIR|$at|g" -e "s|BIN|$DS/bin|g" "tests/desktop-shell/$1.script" > "$at/script"
+    HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere USER=ada TZ=UTC \
+        "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
+    echo "ended with $?" >> "$at/log"
+    # the time is another one every time, and the shell can end after the server
+    sed -E -e '/^DISPLAY=/d; /the window server is gone$/d' -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/' "$at/log" > "$DS/$1.out"
+}
+
+# ds_check <script> <what it is about>
+ds_check() {
+    assert_eq "$2" "$(cat "tests/desktop-shell/$1.expected")" "$(cat "$DS/$1.out")"
+}
+
+section "Desktop: the shell (tools/desktop/shell)"
+
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+    echo "  (skipped: the window server runs on Linux only)"
+else
+    mkdir -p "$DS/bin"
+    export OMG_FONTS="$REPO_ROOT/tools/draw/fonts"
+    unset XDG_CONFIG_HOME LANG
+    cp tests/desktop-shell/do.sh "$DS/bin/"
+    cp -r tests/desktop-shell/files "$DS/apps"
+    cp -r tests/desktop-shell/own "$DS/own"
+
+    assert_eq "omg --check finds nothing wrong" "" \
+        "$("$OMG_NATIVE" --check tools/desktop/shell/shell.omg 2>&1)"
+    assert_eq "all programs build" "" "$(
+        ds_build omg-desktop tools/desktop/server/server.omg &
+        ds_build omg-shell tools/desktop/shell/shell.omg &
+        ds_build notify-send tools/desktop/notify-send.omg &
+        ds_build echo tests/desktop/echo.omg &
+        ds_build parts tests/desktop-shell/parts.omg &
+        ds_build deaf tests/desktop-shell/deaf.omg &
+        ds_build full tests/desktop-shell/full.omg &
+        ds_build speak tests/desktop-shell/speak.omg &
+        ds_build many tests/desktop-shell/many.omg &
+        wait)"
+
+    # one program under three names, since a window says whose it is
+    cp "$DS/bin/echo" "$DS/bin/paint"
+    cp "$DS/bin/echo" "$DS/bin/other"
+
+    mkdir -p "$DS/usr/lib/services"
+    "$DS/bin/parts" "$DS" > "$DS/parts.all" 2>&1
+    sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
+    ds_check parts "programs, settings and zones of time"
+
+    for name in launcher bar messages settings crash leave; do ds_run $name & done
+    wait
+    ds_check launcher "the launcher finds programs and starts them"
+    ds_check bar "the bar shows windows, and its menus and the logo key work"
+    ds_check messages "messages come up and go away"
+    assert_eq "programs that send nonsense get an answer" \
+        "$(cat tests/desktop-shell/spoken.expected)" "$(cat "$DS/messages/spoken")"
+    ds_check settings "settings change while it runs"
+    ds_check crash "the shell comes back after a crash and knows the windows"
+    ds_check leave "logging out asks about a window that does not close"
+    assert_eq "nothing is left behind" "" "$(find "$DS"/*/run -type s -o -name 'display-*')"
+fi

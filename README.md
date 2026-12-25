@@ -1372,8 +1372,9 @@ Some interesting starting points:
   [`docs/11-browser.md`](docs/11-browser.md).
 - [`tools/desktop/`](tools/desktop/): the beginning of a **desktop**
   written in OMG: a window server that shows the windows of OMG programs
-  side by side, with frames, keyboard layouts and a clipboard. It runs in
-  a window on Linux, and on the screen of OMG OS. See
+  side by side, with frames, keyboard layouts and a clipboard, and a
+  shell with a bar, a launcher and messages. It runs in a window on
+  Linux, and on the screen of OMG OS. See
   [`tools/desktop/README.md`](tools/desktop/README.md).
 - [`tools/doom/`](tools/doom/): **OMG-DOOM: Neon Citadel** — a pure-OMG
   3D textured raycaster FPS engine with OOP enemies, multi-floor levels,
