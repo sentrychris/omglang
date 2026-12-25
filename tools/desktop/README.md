@@ -42,7 +42,7 @@ desktop.
 | `--screen` | Use the whole screen of the machine: `/dev/fb0`, and the mouse and keyboard in `/dev/input` |
 | | With neither, the picture stays in memory, which is for tests |
 | `--size WxH` | How large the screen is, 1024x768 unless said otherwise. With `--screen` the machine decides |
-| `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` or `fr`. One in the [settings](#settings) goes before |
+| `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` and [many more](#keyboards). One in the [settings](#settings) goes before |
 | `--display N` | The number of the display; the first free one from 20 on |
 | `--script FILE` | Take mouse and keyboard from a file. [`script.omg`](server/script.omg) lists the steps |
 | `--run COMMAND ...` | Start this program too. Must come last |
@@ -54,6 +54,41 @@ come back. **With the keyboard:** Alt+Tab goes to the window used before,
 and further back while Alt stays down; Alt+F4 closes; Alt+F10 fills the
 screen or comes back. Inside a window (`--window`) the desktop around it
 may keep some of these for itself.
+
+### Keyboards
+
+There are 39, by these names:
+
+| | |
+| - | - |
+| English | `us`, `us-intl` (with dead keys), `us-dvorak`, `us-colemak`, `gb` |
+| West | `de`, `de-nodead` (without dead keys), `ch`, `ch-fr`, `fr`, `be`, `nl`, `ca`, `es`, `latam`, `pt`, `br`, `it` |
+| North | `dk`, `no`, `se`, `fi`, `is`, `ee`, `lv`, `lt` |
+| East and south | `pl`, `cz`, `sk`, `hu`, `ro`, `si`, `hr`, `tr` |
+| With a second alphabet | `bg`, `gr`, `ru`, `rs`, `ua` |
+
+- **Dead keys**: `´` writes nothing, and `e` after it becomes é. Two of
+  them go onto one letter (΄ ¨ ι is ΐ). With Space, or pressed twice, the
+  mark is written alone; Backspace and Escape take it back; before a
+  letter that it does not go onto, both are written. On `us-intl` the
+  keys with ' and " go onto vowels and c (ç) only, so "it's" and "don't"
+  need no Space.
+- **A second alphabet**: these have the letters of `us` too, and start
+  with them, because names and passwords mostly need those. The logo key
+  with Space goes to the other alphabet and back. Shortcuts are always
+  those of `us`: Ctrl+C is on the same key in both.
+- **Caps Lock** is for letters only, and for all of them: é becomes É,
+  also where Shift makes a 2 of that key.
+
+All of that happens in the server, and every program has it without
+doing anything: a composed letter arrives as a key of its own, one that
+no real keyboard has. In scripts a character is typed wherever it is;
+`key dead_acute` presses a dead key, and `key #30` the key that Linux
+gives this number, whatever is on it.
+
+`layouts.omg` and [`marks.omg`](marks.omg) are made from the tables of
+X11 by [`make_layouts.omg`](server/make_layouts.omg). Another keyboard is
+one more line there, and its title in `keyboard.omg`.
 
 **On a bare screen** (`--screen`) there must be no other desktop, and the
 user has to be allowed to open `/dev/fb0` and `/dev/input/event*`; on
@@ -78,7 +113,8 @@ loop around `tcp_poll`.
 | `frames.omg` | Title bars, buttons, pointers, drawn with [`tools/draw`](../draw/README.md) |
 | `screen.omg` | The picture on the screen and which parts of it changed |
 | `input.omg` | Who hears of a key or a click; dragging; shortcuts |
-| `keyboard.omg` | Keyboard layouts |
+| `keyboard.omg` | What the keys write, with [`compose.omg`](compose.omg) for dead keys |
+| `layouts.omg` | The keyboards, written by `make_layouts.omg` |
 | `clipboard.omg` | Copy and paste |
 | `selections.omg` | Other things that go from one program to another, such as what is dragged |
 | `output.omg` | Where the picture goes and the input comes from |
@@ -176,7 +212,7 @@ scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows
 pinned    = []                   # in the bar, by the names of their files: ["browser"]
 clock     = "24"                 # or "12"
 zone      = ""                   # what the computer says; or a place: "Europe/Berlin"
-layout    = ""                   # as the server was started; or "us", "gb", "de", "fr"
+layout    = ""                   # as the server was started; or one of the keyboards above
 
 [keys]                           # none; what the logo key does with others
 t = "terminal"                   # start this program
@@ -275,8 +311,10 @@ Tests: `tests/run.sh desktop-shell`.
   name yet (L26 in the backlog). A guess can be wrong.
 - A program with `Terminal=true` needs a terminal, and there is none yet
   (G6).
-- Four keyboard layouts, and no dead keys: `´` followed by `e` is two
-  characters.
+- No input methods, so no Chinese, Japanese or Korean can be typed, and
+  no keyboards for alphabets that are written from right to left. The bar
+  does not show which of two alphabets is on. The keyboards were compared
+  with those of X11 by program; nobody has typed on real ones.
 
 ## Speed of the window server
 
