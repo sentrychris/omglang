@@ -59,8 +59,8 @@ if [ "$as_root" = no ] || ! $as_root test -r /dev/fuse; then
     echo "  - skipped (this needs root and /dev/fuse)"
     end_suite
 fi
-for part in sshd sftp-server ssh-keygen; do
-    assert_contains "$part builds" "built" "$("$OMG_NATIVE" --build "tools/ssh/$part.omg" "$W/bin/$part" 2>&1)"
+for part in ssh/sshd ssh/sftp-server ssh/ssh-keygen unix/mv; do
+    assert_contains "$part builds" "built" "$("$OMG_NATIVE" --build "tools/$part.omg" "$W/bin/${part#*/}" 2>&1)"
 done
 while IFS= read -r line; do
     case "$line" in
