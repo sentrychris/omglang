@@ -284,7 +284,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
 | [`tools/os/efi/firmware.omg`](efi/firmware.omg) | What the two programs for UEFI share: the firmware's calls, messages, memory |
 | [`tools/os/efi/chooser.omg`](efi/chooser.omg) | On an installed disk, the program for UEFI that chooses which of two systems is started. The one for a BIOS is `build_chooser` in `build_os.omg` |
-| [`tools/os/efi/loader.omg`](efi/loader.omg) | The UEFI loader, not part of the kernel: chooses a graphics mode, turns the firmware's memory map into the BIOS's format, ends the firmware's services, and puts the kernel, page tables, GDT and `BOOT_INFO` where the BIOS boot loader puts them |
+| [`tools/os/efi/loader.omg`](efi/loader.omg) | The UEFI loader, not part of the kernel: sets the size that the screen says it has, turns the firmware's memory map into the BIOS's format, ends the firmware's services, and puts the kernel, page tables, GDT and `BOOT_INFO` where the BIOS boot loader puts them |
 
 ### Network
 
