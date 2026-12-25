@@ -259,7 +259,7 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len) {
             return r
         }
     }
-    if size > UDP_MAX {
+    if size > UDP_MAX + UDP_HDR {
         return NET_EMSGSIZE
     }
     alloc mem := buf + SOCK_DATA
@@ -271,7 +271,11 @@ proc send_datagram(p, d, at, n, list, uaddr, addr_len, uctl, ctl_len) {
     }
     alloc r := pieces_copy(p, at, n, list, mem, size, 0)
     if r == 0 {
-        r := udp_send_with(sk, once, addr, port, mem, size)
+        if __peek64(sk + SK_KIND) == SK_UDP {
+            r := udp_send_with(sk, once, addr, port, mem, size)
+        } else {
+            r := icmp_send_with(sk, once, addr, mem, size)
+        }
     }
     if size > SOCK_DATA_MAX {
         kfree(mem)
@@ -344,7 +348,10 @@ proc sock_recv_with(p, d, at, n, list, msg_flags, uaddr, ulen, umsg) {
         return 0 - EOPNOTSUPP
     }
     if (msg_flags & MSG_ERRQUEUE) != 0 and sock_is_local(d) == 0 {
-        return 0 - EAGAIN
+        if stream {
+            return 0 - EAGAIN
+        }
+        return recv_why(p, d, at, n, list, uaddr, ulen, umsg)
     }
     alloc until := sock_until(d, msg_flags, 0)
     if stream == 0 {
@@ -512,6 +519,18 @@ proc recv_datagram(p, d, at, n, list, msg_flags, until, uaddr, ulen, umsg) {
     return r
 }
 
+# Why a datagram did not arrive, with IP_RECVERR: the start of it, for whom it was, and
+# what happened in a control message.
+proc recv_why(p, d, at, n, list, uaddr, ulen, umsg) {
+    alloc dg := why_next(__peek64(d + FD_FILE))
+    if dg == 0 {
+        return NET_EAGAIN
+    }
+    alloc r := datagram_give(p, d, dg, at, n, list, 0, uaddr, ulen, umsg)
+    kfree(dg)
+    return r
+}
+
 proc datagram_give(p, d, dg, at, n, list, msg_flags, uaddr, ulen, umsg) {
     alloc len := __peek64(dg + 8)
     alloc size := pieces_size(p, at, n, list)
@@ -530,6 +549,7 @@ proc datagram_give(p, d, dg, at, n, list, msg_flags, uaddr, ulen, umsg) {
     if umsg != 0 {
         alloc flags := 0
         if size < len { flags := MSG_TRUNC }
+        if __peek32(dg + DG_WHY) != 0 { flags := flags | MSG_ERRQUEUE }
         r := controls_give(p, d, dg, umsg, flags)
         if r < 0 {
             return r
@@ -578,6 +598,15 @@ proc controls_give(p, d, dg, umsg, flags) {
         __poke32(data, __peek64(dg + DG_HOPS))
         r := control_give(p, IPPROTO_IPV6, 52, 4)
     }
+    if (wants & SKO_SAY_TO6_OLD) != 0 and four == 0 and r == 0 {
+        addr_copy(data, dg + DG_TO)
+        __poke32(data + 16, __peek64(dg + DG_IFACE))
+        r := control_give(p, IPPROTO_IPV6, IPV6_OLD_PKTINFO, 20)
+    }
+    if (wants & SKO_SAY_HOPS6_OLD) != 0 and four == 0 and r == 0 {
+        __poke32(data, __peek64(dg + DG_HOPS))
+        r := control_give(p, IPPROTO_IPV6, IPV6_OLD_HOPLIMIT, 4)
+    }
     if (wants & SKO_SAY_TOS) != 0 and four and r == 0 {
         __poke32(data, __peek64(dg + DG_TOS))
         r := control_give(p, 0, 1, 1)
@@ -585,6 +614,26 @@ proc controls_give(p, d, dg, umsg, flags) {
     if (wants & SKO_SAY_TOS6) != 0 and four == 0 and r == 0 {
         __poke32(data, __peek64(dg + DG_TOS))
         r := control_give(p, IPPROTO_IPV6, 67, 4)
+    }
+    if __peek32(dg + DG_WHY) != 0 and r == 0 {
+        # A struct sock_extended_err, and who said it.
+        __memset(data, 0, 48)
+        __memcpy(data, dg + DG_WHY, 16)
+        alloc says := __peek8(dg + DG_WHY + 4) != FAIL_LOCAL
+        if six {
+            if says {
+                __poke16(data + 16, AF_INET6)
+                addr_copy(data + 24, dg + DG_BY)
+                if ip6_is_link_local(dg + DG_BY) { __poke32(data + 40, NET_IFACE) }
+            }
+            r := control_give(p, IPPROTO_IPV6, 25, 44)
+        } else {
+            if says {
+                __poke16(data + 16, AF_INET)
+                put_be32(data + 20, addr_v4(dg + DG_BY))
+            }
+            r := control_give(p, 0, 11, 32)
+        }
     }
     if r < 0 {
         return r
