@@ -131,7 +131,7 @@ in the pull request.
 
 Suites, run as `tests/run.sh NAME...`. A full run takes about four
 minutes on four processors: suites run beside each other, except the last
-four, which run after the rest because the first two use every
+five, which run after the rest because the first three use every
 processor themselves, `bench` measures, and `rebuild` replaces
 `bin/omg`. Put a new suite in one of the two lists in `tests/run.sh`.
 
@@ -153,9 +153,14 @@ processor themselves, `bench` measures, and `rebuild` replaces
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side |
 | `docs` | links, headings and template tags in the Markdown pages |
 | `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
+| `fuzz` | damaged programs through the compiler, random programs every way, from fixed seeds. [`tests/fuzz/README.md`](../../tests/fuzz/README.md) |
 | `parity` | compiler compiled vs interpreted, examples every way |
 | `bench` | the benchmark programs still give the right answers (times are not judged) |
 | `rebuild` | the toolchain rebuilds itself twice and gets the same one |
+
+If the `fuzz` suite says that something in `tests/fuzz/known/` is fixed,
+delete the file it names, in the change that fixed it. A change to what
+programs mean needs the same change in `tests/fuzz/reference.omg`.
 
 `tests/standalone.sh` (not in `run.sh`) checks the toolchain with no
 compiler installed. Checks that need `node` or a C compiler are skipped

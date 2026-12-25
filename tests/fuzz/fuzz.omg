@@ -1,0 +1,794 @@
+;;;omg
+
+# The fuzzer's command line. tests/fuzz/README.md explains what it does
+# and how to use it.
+
+import "../../src/backends/native-c.omg" as to_c
+import "../../src/backends/native-js.omg" as to_js
+import "../../src/backends/native-x64.omg" as to_x64
+import "../../src/bytecode.omg" as bytecode
+import "../../src/compiler.omg" as cc
+import "damage.omg" as damage
+import "generate.omg" as generate
+import "prelude.omg" as prelude_source
+import "print.omg" as printer
+import "reference.omg" as reference
+import "shrink.omg" as shrinker
+import "std/math" as math
+
+alloc USAGE := "usage: fuzz programs [options]      random programs, run every way
+       fuzz syntax FILE... [options]  damaged copies of real programs
+       fuzz show --seed N           print the program for one seed
+       fuzz shrink FILE [options]   make a failing program smaller
+       fuzz corpus FILE...          the reference and the printer against real programs
+       fuzz known                   are the differences in tests/fuzz/known still there?
+options:
+  --seed N        first seed (default 1); every program has a seed of its own
+  --count N       how many programs (default 100)
+  --seconds N     stop after this long, whatever --count says
+  --cases N       cases in each program (default 12)
+  --ways LIST     any of vm,built,c,js,check,fmt (default: all of them)
+  --dir DIR       where to work and leave failures (default /tmp/omg-fuzz)
+  --omg PATH      the omg to test (default bin/omg)
+  --cc COMMAND    C compiler and flags for `c` (default: cc -O1 -w)
+  --libs FLAGS    what to link it with (default: -lm -ldl)
+  --known DIR     differences to steer round (default tests/fuzz/known)
+  --size N        bytes of source that `syntax` damages at a time (default 1500)
+  --slow MS       how long one of those may take to compile (default 20000)
+  --runtime DIR   source of the x86-64 runtime (default src/runtime/x64)
+  --shrink        make each failure smaller
+  --stop N        stop after N failures (default 10)"
+
+# === Files ================================================================
+
+proc read_text(path) {
+    if file_exists(path) == false {
+        return ""
+    }
+    alloc h := file_open(path, "rb")
+    alloc text := bytes_to_string(file_read(h))
+    file_close(h)
+    return text
+}
+
+proc write_text(path, text) {
+    alloc h := file_open(path, "wb")
+    file_write(h, string_bytes(text))
+    file_close(h)
+}
+
+proc without_returns(text) {
+    alloc b := to_bytes([])
+    for c in string_bytes(text) {
+        if c != 13 {
+            append(b, c)
+        }
+    }
+    return bytes_to_string(b)
+}
+
+proc shell_quote(s) {
+    alloc parts := []
+    for c in s {
+        if c == "'" {
+            append(parts, "'\\''")
+        } else {
+            append(parts, c)
+        }
+    }
+    return "'" + list_join(parts, "") + "'"
+}
+
+# === Trees ================================================================
+
+# Parse `text` with every line number set to 0, so that trees can be
+# compared with ==.
+proc parse(text) {
+    cc.compile_reset()
+    alloc tokens := cc.tokenize(text, "program")
+    for t in tokens {
+        t[2] := 0
+        if t[0] == "FSTR" {
+            for part in t[1] {
+                if part[0] == "expr" {
+                    part[2] := 0
+                }
+            }
+        }
+    }
+    return cc.parse_program("program", tokens)
+}
+
+# The error of `f()`, or "".
+proc error_of(f) {
+    try {
+        f()
+    } except err {
+        return err
+    }
+    return ""
+}
+
+# === Running a program every way ==========================================
+
+alloc options := {seed: 1, count: 100, seconds: 0, cases: 12, ways: "vm,built,c,js,check,fmt", dir: "/tmp/omg-fuzz",
+    omg: "bin/omg", cc: "cc -O1 -w", libs: "-lm -ldl", known: "tests/fuzz/known",
+    size: 1500, slow: 20000, runtime: "src/runtime/x64", shrink: false, stop: 10}
+
+proc script(ways) {
+    alloc lines := [
+        "cd " + shell_quote(options.dir) + " || exit 9",
+        "limit=",
+        "command -v timeout >/dev/null 2>&1 && limit='timeout 20'",
+        "omg=" + shell_quote(options.omg),
+        "way() { name=$1; shift; $limit \"$@\" >$name.out 2>$name.err; echo $? >$name.rc; }"
+    ]
+    if "vm" in ways {
+        append(lines, "way vm \"$omg\" p.omg")
+    }
+    if "built" in ways {
+        append(lines, "rm -f p.exe; if $limit \"$omg\" --build p.omg p.exe >built.err 2>&1; then way built ./p.exe; else : >built.out; echo build >built.rc; fi")
+    }
+    if "c" in ways {
+        append(lines, "rm -f pc.exe; if $limit \"$omg\" --emit-c p.omg p.c >c.err 2>&1 && " + options.cc + " p.c -o pc.exe " + options.libs + " >>c.err 2>&1; then way c ./pc.exe; else : >c.out; echo build >c.rc; fi")
+    }
+    if "js" in ways {
+        append(lines, "if $limit \"$omg\" --emit-js p.omg p.js >js.err 2>&1; then way js node p.js; else : >js.out; echo build >js.rc; fi")
+    }
+    if "check" in ways {
+        append(lines, "way check \"$omg\" --check p.omg")
+    }
+    if "fmt" in ways {
+        append(lines, "cp p.omg fmt.omg; $limit \"$omg\" --fmt fmt.omg >fmt.out 2>fmt.err; cp fmt.omg fmt2.omg; $limit \"$omg\" --fmt fmt2.omg >>fmt.out 2>>fmt.err")
+    }
+    return list_join(lines, "\n")
+}
+
+proc last_line(text) {
+    alloc end := length(text)
+    loop end > 0 and text[end - 1] == "\n" {
+        end -= 1
+    }
+    alloc start := end
+    loop start > 0 and text[start - 1] != "\n" {
+        start -= 1
+    }
+    return text[start:end]
+}
+
+proc lines_of(text) {
+    alloc found := []
+    alloc start := 0
+    loop true {
+        alloc at := str_find(text, "\n", start)
+        if at < 0 {
+            append(found, text[start:])
+            return found
+        }
+        append(found, text[start:at])
+        start := at + 1
+    }
+}
+
+proc first_difference(wanted, got) {
+    alloc a := lines_of(wanted)
+    alloc b := lines_of(got)
+    alloc i := 0
+    loop i < length(a) and i < length(b) and a[i] == b[i] {
+        i += 1
+    }
+    alloc want := "(end)"
+    alloc have := "(end)"
+    if i < length(a) { want := a[i] }
+    if i < length(b) { have := b[i] }
+    return "line " + (i + 1) + ": expected " + want + ", got " + have
+}
+
+# The formatter may move things about, and that is all: `fmt.omg` is
+# `text` after `omg --fmt`, and `fmt2.omg` is that formatted again.
+proc formatter_failure(text) {
+    alloc once := read_text(options.dir + "/fmt.omg")
+    alloc same := false
+    proc compare() {
+        same := parse(once) == parse(text)
+    }
+    if error_of(compare) != "" {
+        return "formatted, it does not parse"
+    }
+    if same == false {
+        return "formatted, it is another program"
+    }
+    if read_text(options.dir + "/fmt2.omg") != once {
+        return "formatted twice, it is not the same text"
+    }
+    return ""
+}
+
+# Run `text` each way in `ways` and hold it to what the reference says.
+# Gives a list of [way, class of failure, detail].
+proc run_ways(text, wanted, ways) {
+    write_text(options.dir + "/p.omg", text)
+    subprocess(["sh", "-c", script(ways)])
+    alloc want_out := list_join(wanted.out + [""], "\n")
+    alloc want_kind := ""
+    alloc want_code := "0"
+    if wanted.error != "" {
+        want_kind := reference.kind_of(wanted.error)
+        want_code := "1"
+    }
+    alloc bad := []
+    for way in ways {
+        if way == "check" {
+            alloc said := read_text(options.dir + "/check.out") + read_text(options.dir + "/check.err")
+            if said != "" {
+                append(bad, [way, "reports something", last_line(said)])
+            }
+            continue
+        }
+        if way == "fmt" {
+            alloc why := formatter_failure(text)
+            if why != "" {
+                append(bad, [way, why, last_line(read_text(options.dir + "/fmt.err"))])
+            }
+            continue
+        }
+        alloc base := options.dir + "/" + way
+        alloc code := last_line(without_returns(read_text(base + ".rc")))
+        alloc printed := without_returns(read_text(base + ".out"))
+        alloc errors := without_returns(read_text(base + ".err"))
+        alloc last := last_line(errors)
+        if code == "build" {
+            alloc said := [line for line in lines_of(errors) if line != ""]
+            append(bad, [way, "does not build", list_join(said[-3:], " | ")])
+        } elif code != "0" and code != "1" {
+            append(bad, [way, "exit code " + code, last])
+        } elif printed != want_out {
+            append(bad, [way, "output", first_difference(want_out, printed)])
+        } elif code != want_code or (want_kind != "" and reference.kind_of(last) != want_kind) {
+            append(bad, [way, "error", "expected " + want_kind + ", got " + last])
+        }
+    }
+    return bad
+}
+
+# === Random programs ======================================================
+
+alloc prelude := []
+
+proc random_below(seed) {
+    alloc rng := math.make_rng(seed)
+    proc below(n) {
+        return rng.int_range(0, n)
+    }
+    return below
+}
+
+# The files in tests/fuzz/known: name without its ending -> path.
+alloc known := {}
+
+alloc STEP_LIMIT := 60000
+
+# When to stop for --seconds.
+proc deadline() {
+    if options.seconds == 0 {
+        return time_ms() + 1000000000
+    }
+    return time_ms() + options.seconds * 1000
+}
+
+# What is wrong with one program: a list as `run_ways` gives, with checks
+# of the front end added. `skipped` is why it was not run, or "".
+proc examine(program, layout, ways) {
+    printer.set_random(layout)
+    alloc text := printer.print_program(prelude + program)
+    printer.set_random(false)
+    alloc bad := []
+    # Printing and parsing again gives the same tree.
+    alloc again := false
+    proc parse_again() {
+        again := parse(text)
+    }
+    alloc err := error_of(parse_again)
+    if err != "" {
+        append(bad, ["parser", "does not parse", err])
+    } elif again != prelude + program {
+        append(bad, ["parser", "another tree", ""])
+    }
+    if length(bad) > 0 {
+        return {bad: bad, skipped: "", text: text}
+    }
+    alloc wanted := reference.run(prelude + program, STEP_LIMIT)
+    if wanted.abort != "" {
+        return {bad: bad, skipped: wanted.abort, text: text}
+    }
+    if reference.starts_with(wanted.error, "RuntimeError: reference:") {
+        append(bad, ["reference", "failed", wanted.error])
+        return {bad: bad, skipped: "", text: text}
+    }
+    return {bad: run_ways(text, wanted, ways), skipped: "", text: text}
+}
+
+proc split_ways(text) {
+    return split_at(text, ",")
+}
+
+proc split_words(text) {
+    return split_at(text, " ")
+}
+
+proc split_at(text, mark) {
+    alloc ways := []
+    alloc start := 0
+    loop start <= length(text) {
+        alloc at := str_find(text, mark, start)
+        if at < 0 { at := length(text) }
+        if at > start { append(ways, text[start:at]) }
+        start := at + 1
+    }
+    return ways
+}
+
+proc shrink_failure(program, first, name) {
+    # Hold on to one way and one class of failure, and leave the rest.
+    alloc ways := [first[0]]
+    if first[0] in ["parser", "reference"] {
+        ways := []
+    }
+    proc same_failure(candidate) {
+        alloc result := false
+        proc look() {
+            result := examine(candidate, false, ways)
+        }
+        if error_of(look) != "" {
+            return false
+        }
+        for b in result.bad {
+            if b[0] == first[0] and b[1] == first[1] {
+                return true
+            }
+        }
+        return false
+    }
+    if same_failure(program) == false {
+        emit "    does not fail again with a plain layout; not made smaller"
+        return none
+    }
+    alloc tries := shrinker.shrink(program, same_failure)
+    # Then the prelude too, now that there is little left to try.
+    alloc saved := prelude
+    alloc whole := copy_tree(prelude) + program
+    prelude := []
+    tries += shrinker.shrink(whole, same_failure)
+    alloc text := printer.print_program(whole)
+    write_text(options.dir + "/" + name, text)
+    emit "    made smaller in " + tries + " tries: " + options.dir + "/" + name
+    emit text
+    for b in examine(whole, false, ways).bad {
+        emit "    " + b[0] + ": " + b[1] + ": " + b[2]
+    }
+    prelude := saved
+}
+
+proc copy_tree(node) {
+    if type_of(node) != 5 {
+        return node
+    }
+    return [copy_tree(item) for item in node]
+}
+
+proc fuzz_programs() {
+    alloc ways := split_ways(options.ways)
+    alloc failures := 0
+    alloc ran := 0
+    alloc skipped := {}
+    alloc seed := options.seed
+    alloc until := deadline()
+    loop seed < options.seed + options.count and failures < options.stop and time_ms() < until {
+        alloc below := random_below(seed)
+        alloc program := generate.program(below, options.cases)
+        alloc result := examine(program, below, ways)
+        if result.skipped != "" {
+            if has_key(skipped, result.skipped) == false {
+                skipped[result.skipped] := 0
+            }
+            skipped[result.skipped] += 1
+        } else {
+            ran += 1
+        }
+        if length(result.bad) > 0 {
+            failures += 1
+            write_text(options.dir + "/fail-" + seed + ".omg", result.text)
+            emit "FAIL seed " + seed + "  (" + options.dir + "/fail-" + seed + ".omg)"
+            for b in result.bad {
+                emit "    " + b[0] + ": " + b[1] + ": " + b[2]
+            }
+            if options.shrink {
+                shrink_failure(program, result.bad[0], "small-" + seed + ".omg")
+            }
+        }
+        seed += 1
+    }
+    emit "programs: " + ran + " run on " + options.ways + ", " + failures + " failed"
+    for why, n in skipped {
+        emit "  set aside: " + n + " (" + why + ")"
+    }
+    return failures
+}
+
+proc show_program() {
+    alloc below := random_below(options.seed)
+    alloc program := generate.program(below, options.cases)
+    printer.set_random(below)
+    print(printer.print_program(prelude + program))
+    printer.set_random(false)
+}
+
+proc shrink_file(path) {
+    alloc program := parse(read_text(path))
+    prelude := []
+    alloc result := examine(program, false, split_ways(options.ways))
+    if result.skipped != "" {
+        emit "set aside: " + result.skipped
+    }
+    if length(result.bad) == 0 {
+        emit "nothing is wrong with " + path
+        return 0
+    }
+    for b in result.bad {
+        emit "    " + b[0] + ": " + b[1] + ": " + b[2]
+    }
+    shrink_failure(program, result.bad[0], "small.omg")
+    return 1
+}
+
+# === Real programs ========================================================
+
+# Programs with stated answers hold the reference itself to account, and
+# any source file at all will do for the printer.
+proc check_corpus(paths) {
+    alloc failures := 0
+    alloc run_count := 0
+    alloc below := random_below(options.seed)
+    for path in paths {
+        alloc text := without_returns(read_text(path))
+        alloc tree := parse(text)
+        for layout in [false, below, below] {
+            printer.set_random(layout)
+            alloc again := false
+            proc parse_again() {
+                again := parse(printer.print_program(tree))
+            }
+            alloc err := error_of(parse_again)
+            printer.set_random(false)
+            if err != "" or again != tree {
+                emit "FAIL " + path + ": printed and parsed again it is another program " + err
+                failures += 1
+                break
+            }
+        }
+        alloc answers := path[0:length(path) - 4] + ".expected"
+        alloc imports := false
+        for stmt in tree {
+            if stmt[0] == "import" { imports := true }
+        }
+        if file_exists(answers) and imports == false {
+            run_count += 1
+            alloc done := reference.run_known(tree, path)
+            alloc printed := list_join(done.out + [""], "\n")
+            alloc wanted := without_returns(read_text(answers))
+            if printed != wanted {
+                emit "FAIL " + path + ": the reference disagrees with the stated answer"
+                emit "    " + first_difference(wanted, printed)
+                if done.error != "" { emit "    ended by " + done.error }
+                failures += 1
+            }
+        }
+    }
+    emit "corpus: " + length(paths) + " printed and parsed, " + run_count + " run by the reference, " + failures + " failed"
+    return failures
+}
+
+# === Known differences ====================================================
+
+# What follows `# word: ` on a line of its own in `text`, or "".
+proc header(text, word) {
+    for line in lines_of(text) {
+        alloc start := "# " + word + ": "
+        if reference.starts_with(line, start) {
+            return line[length(start):]
+        }
+    }
+    return ""
+}
+
+# What one way made of p.omg: exit code, kind of error and output.
+proc behaviour(way) {
+    alloc base := options.dir + "/" + way
+    alloc code := last_line(without_returns(read_text(base + ".rc")))
+    if code == "build" {
+        return "does not build"
+    }
+    alloc kind := "none"
+    if code != "0" {
+        kind := reference.kind_of(last_line(without_returns(read_text(base + ".err"))))
+    }
+    return kind + "\n" + without_returns(read_text(base + ".out"))
+}
+
+# Each file in tests/fuzz/known says what is wrong in one of two ways:
+# `# ways: vm js` are ways that do not agree about it, and `# wanted: X`
+# is the kind of error it ought to end with on the VM, where `none` is
+# for no error. Once that is no longer so the file has to go: the fuzzer
+# steers round everything that has a file there.
+proc check_known() {
+    alloc here := split_ways(options.ways)
+    alloc failures := 0
+    alloc checked := 0
+    for name, path in known {
+        alloc text := without_returns(read_text(path))
+        alloc wanted := header(text, "wanted")
+        alloc ways := [w for w in split_words(header(text, "ways")) if w in here]
+        if wanted != "" {
+            ways := ["vm"]
+        } elif length(ways) < 2 {
+            emit "  not checked here: " + name
+            continue
+        }
+        checked += 1
+        write_text(options.dir + "/p.omg", text)
+        subprocess(["sh", "-c", script(ways)])
+        alloc found := [behaviour(w) for w in ways]
+        alloc fixed := true
+        if wanted != "" {
+            fixed := lines_of(found[0])[0] == wanted
+        }
+        for f in found {
+            if f != found[0] {
+                fixed := false
+            }
+        }
+        if fixed {
+            failures += 1
+            emit "FAIL " + name + " is fixed: delete " + path
+        }
+    }
+    emit "known differences: " + checked + " checked, " + failures + " fixed"
+    return failures
+}
+
+# === Damaged programs =====================================================
+
+# Compiler errors that say something about the program, and not about
+# the compiler: see compile_diagnostic in src/omg.omg.
+proc is_diagnostic(err) {
+    if reference.starts_with(err, "ModuleImportError: ") {
+        return true
+    }
+    return reference.starts_with(err, "RuntimeError: SyntaxError: ") or reference.starts_with(err, "RuntimeError: ModuleImportError: ")
+}
+
+# Compile `text`, and if that works put the result through each back end
+# as far as source text or machine code; nothing is run. Gives "" when
+# all is well, "refused" for a proper error, or what went wrong.
+proc compile_all(text, path) {
+    alloc image := false
+    proc front() {
+        cc.compile_reset()
+        alloc tree := cc.parse_program(path, cc.tokenize(text, path))
+        alloc done := cc.compile_program_node(tree, path)
+        image := cc.write_bytecode(done[0], done[1], done[2], done[3])
+    }
+    alloc err := error_of(front)
+    if err != "" {
+        if is_diagnostic(err) {
+            return "refused"
+        }
+        return "compiler: " + err
+    }
+    alloc p := bytecode.parse_bytecode(image)
+    proc js() {
+        to_js.generate(p[0], p[1], p[2], p[3], "", path)
+    }
+    err := error_of(js)
+    if err != "" {
+        return "JavaScript back end: " + err
+    }
+    p := bytecode.parse_bytecode(image)
+    proc c() {
+        to_c.generate(p[0], p[1], p[2], p[3], "", path)
+    }
+    err := error_of(c)
+    if err != "" {
+        return "C back end: " + err
+    }
+    p := bytecode.parse_bytecode(image)
+    proc x64() {
+        to_x64.generate(p, x64_runtime(), "linux", path)
+    }
+    err := error_of(x64)
+    if err != "" {
+        return "x86-64 back end: " + err
+    }
+    return ""
+}
+
+# `omg --fmt` on the damaged program: it must not stop with a traceback,
+# and if the program is one the compiler accepts it must be the same
+# program afterwards.
+proc format_broken(text, accepted) {
+    write_text(options.dir + "/fmt.omg", text)
+    alloc fmt := shell_quote(options.omg) + " --fmt "
+    subprocess(["sh", "-c", "cd " + shell_quote(options.dir) + " && " + fmt + "fmt.omg >fmt.err 2>&1 && cp fmt.omg fmt2.omg && " + fmt + "fmt2.omg >>fmt.err 2>&1"])
+    alloc printed := read_text(options.dir + "/fmt.err")
+    if str_find(printed, "Traceback") >= 0 {
+        return "formatter: " + last_line(printed)
+    }
+    if accepted {
+        alloc why := formatter_failure(text)
+        if why != "" {
+            return "formatter: " + why
+        }
+    }
+    return ""
+}
+
+# Failures that have been reported and not mended: see tests/fuzz/known.
+proc is_known_failure(said) {
+    if has_key(known, "eof-in-dict") and reference.starts_with(said, "compiler: IndexError: index ") {
+        # The first item past the last one.
+        alloc at := str_find(said, " out of range for length ")
+        return at > 28 and said[28:at] == said[at + 25:]
+    }
+    return has_key(known, "argument-count") and str_find(said, "not implemented yet") >= 0
+}
+
+alloc x64_image := false
+
+# The x86-64 runtime, compiled once.
+proc x64_runtime() {
+    if x64_image == false {
+        alloc text := ""
+        for part in ["core", "float", "builtins", "linux"] {
+            text += read_text(options.runtime + "/" + part + ".omg")
+        }
+        cc.compile_reset()
+        alloc tree := cc.parse_program("<x64 runtime>", cc.tokenize(text, "<x64 runtime>"))
+        alloc done := cc.compile_program_node(tree, "<x64 runtime>")
+        x64_image := cc.write_bytecode(done[0], done[1], done[2], done[3])
+    }
+    return bytecode.parse_bytecode(x64_image)
+}
+
+proc without_digits(text) {
+    return list_join([c for c in text if c < "0" or c > "9"], "")
+}
+
+proc fuzz_syntax(paths) {
+    alloc texts := [without_returns(read_text(p)) for p in paths]
+    alloc starts := [damage.statement_starts(t) for t in texts]
+    alloc failures := 0
+    alloc refused := 0
+    alloc already := 0
+    alloc seen := {}
+    alloc seed := options.seed
+    alloc until := deadline()
+    loop seed < options.seed + options.count and failures < options.stop and time_ms() < until {
+        alloc below := random_below(seed)
+        alloc which := below(length(texts))
+        alloc text := damage.excerpt(below, texts[which], starts[which], options.size)
+        alloc spare := below(length(texts))
+        alloc other := damage.excerpt(below, texts[spare], starts[spare], 400)
+        alloc broken := damage.damage(below, text, other)
+        # If this never comes back, last.omg is the program to look at.
+        write_text(options.dir + "/last.omg", broken)
+        alloc before := time_ms()
+        alloc said := compile_all(broken, paths[which])
+        # Starting the formatter costs more than compiling does, so one in
+        # four is enough of those that are not programs any more.
+        if said == "" or (said == "refused" and below(4) == 0) {
+            alloc why := format_broken(broken, said == "")
+            if why != "" {
+                said := why
+            }
+        }
+        alloc took := time_ms() - before
+        if said == "" and took > options.slow {
+            said := "slow: " + took + " ms"
+        }
+        if said == "refused" {
+            refused += 1
+            if took > options.slow {
+                said := "slow: " + took + " ms"
+            }
+        }
+        if is_known_failure(said) {
+            already += 1
+        } elif said != "" and said != "refused" and has_key(seen, without_digits(said)) == false {
+            seen[without_digits(said)] := true
+            failures += 1
+            alloc name := options.dir + "/syntax-" + seed + ".omg"
+            write_text(name, broken)
+            emit "FAIL seed " + seed + "  (" + name + ")"
+            emit "    " + said
+        }
+        seed += 1
+    }
+    emit "damaged programs: " + (seed - options.seed) + ", " + refused + " refused with a proper error, " + already + " known failures, " + failures + " new kinds of failure"
+    return failures
+}
+
+# === Command line =========================================================
+
+proc main() {
+    if length(args) < 2 {
+        exit_with_error(USAGE)
+    }
+    alloc mode := args[1]
+    alloc files := []
+    alloc i := 2
+    loop i < length(args) {
+        alloc a := args[i]
+        if length(a) > 2 and a[0:2] == "--" {
+            alloc name := a[2:]
+            if has_key(options, name) == false {
+                exit_with_error("fuzz: unknown option " + a + "\n" + USAGE)
+            }
+            if type_of(options[name]) == 1 {
+                options[name] := true
+            } else {
+                i += 1
+                if i >= length(args) {
+                    exit_with_error("fuzz: " + a + " needs a value")
+                }
+                if type_of(options[name]) == 2 {
+                    options[name] := int(args[i])
+                } else {
+                    options[name] := args[i]
+                }
+            }
+        } else {
+            append(files, a)
+        }
+        i += 1
+    }
+    make_dir(options.dir)
+    if options.omg[0] != "/" and (length(options.omg) < 2 or options.omg[1] != ":") {
+        options.omg := current_dir + "/" + options.omg
+    }
+    if file_exists(options.omg) == false {
+        exit_with_error("fuzz: there is no " + options.omg + ": run this from the repository's root, or give --omg")
+    }
+    prelude := parse(prelude_source.SOURCE)
+    if is_dir(options.known) {
+        for file in read_dir(options.known) {
+            alloc stem := length(file) - 4
+            if stem > 0 and file[stem:] in [".omg", ".txt"] {
+                known[file[0:stem]] := options.known + "/" + file
+            }
+        }
+    }
+    reference.set_known(known)
+    generate.set_known(known)
+    printer.set_known(known)
+    alloc failures := 0
+    if mode == "programs" {
+        failures := fuzz_programs()
+    } elif mode == "show" {
+        show_program()
+    } elif mode == "shrink" and length(files) == 1 {
+        failures := shrink_file(files[0])
+    } elif mode == "syntax" and length(files) > 0 {
+        failures := fuzz_syntax(files)
+    } elif mode == "known" {
+        failures := check_known()
+    } elif mode == "corpus" {
+        failures := check_corpus(files)
+    } else {
+        exit_with_error(USAGE)
+    }
+    if failures > 0 {
+        exit(1)
+    }
+}
+
+main()

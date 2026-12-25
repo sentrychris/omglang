@@ -44,11 +44,12 @@ BESIDE=(
     docs
 )
 
-# Suites that run after those, one at a time: the first two keep every
+# Suites that run after those, one at a time: the first three keep every
 # processor busy themselves, `bench` measures, and `rebuild` replaces
 # bin/omg, which all the others use.
 ALONE=(
     conformance
+    fuzz
     parity
     bench
     rebuild

@@ -1,0 +1,112 @@
+# The fuzzer
+
+Looks for programs that the toolchain gets wrong, by making them up.
+Written in OMG, and run by `tests/fuzz.sh` for a short while with fixed
+seeds. By hand it can go on for as long as you like:
+
+```sh
+bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
+
+# random programs, every way, for ten minutes from a random seed
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --shrink
+# the same without C, which is ten times slower than the others together
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --ways vm,built,js,check,fmt
+# damaged programs, for ten minutes
+/tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
+    --seed $RANDOM$RANDOM --count 1000000 --seconds 600
+```
+
+Run it from the repository's root. `/tmp/fuzz` on its own lists the
+options. To use more cores, start it several times with different `--seed`
+and `--dir`.
+
+## What it checks
+
+**Random programs** (`fuzz programs`). `generate.omg` writes a program
+as a syntax tree and `print.omg` turns it into text, with a random
+layout. Then:
+
+- the text parses to the same tree again;
+- `omg --check` has nothing to say about it;
+- `omg --fmt` leaves it the same program, and formatting twice is the
+  same as once;
+- on the VM, as machine code, through C and as JavaScript it prints what
+  `reference.omg` says it prints, with the same exit code and the same
+  kind of error at the end.
+
+`reference.omg` is a small interpreter that walks the syntax tree. The
+four back ends share one compiler, so comparing them with each other
+cannot show a mistake in it: they would all be wrong together. The
+reference uses the compiler's parser and nothing else of it. The
+conformance corpus holds the reference to account (`fuzz corpus`).
+
+**Damaged programs** (`fuzz syntax`). `damage.omg` takes some statements
+of a real program and removes, repeats, swaps or replaces a few pieces.
+The compiler has to answer with a proper error, or else with a program
+that all back ends can turn into code and that the formatter keeps as it
+is. A traceback, an internal error or 20 seconds of silence is a failure.
+Nothing damaged is ever run: it might delete files.
+
+## When it finds something
+
+It prints the seed and what differed, and leaves the program in `--dir`
+(`/tmp/omg-fuzz` unless you say otherwise). Each program has a seed of
+its own, so this is enough to see one again:
+
+```sh
+/tmp/fuzz programs --seed 1234 --count 1 --shrink
+```
+
+`--shrink` cuts the program down to a few lines that still go wrong the
+same way. `/tmp/fuzz shrink FILE` does that for a file. The same seed
+only gives the same program with the same version of `generate.omg` and
+the same files in `known/`, so keep the program and not the seed.
+
+Then find out who is right. It can be the reference:
+[`docs/agents/language.md`](../../docs/agents/language.md) decides, and
+where it says nothing, that is worth a sentence there. If it is a bug,
+fix it with a case in `tests/conformance/`, which runs every way.
+
+## Known differences
+
+A bug that is not going to be fixed at once gets a file in `known/`: the
+smallest program that shows it, with a comment that says what is wrong
+and one of these lines:
+
+- `# ways: vm js`: two ways of running it that do not agree;
+- `# wanted: SyntaxError`: the kind of error the VM ought to end with,
+  or `none`.
+
+One that does not compile ends in `.txt` and not in `.omg`, because every
+`.omg` file in the repository has to compile (the VS Code extension's
+tests check that).
+
+`reference.omg`, `generate.omg`, `print.omg` or `fuzz.omg` then has to
+look for its name among the known ones and steer round it, so that it
+does not hide everything else. When the bug is fixed `tests/fuzz.sh` fails and says so.
+**Delete the file then**, and nothing else: that is what makes the fuzzer
+test the area again.
+
+## Files
+
+| File | What it does |
+| ---- | ------------ |
+| `fuzz.omg` | the command line, the checks, and running a program every way |
+| `generate.omg` | writes random programs. Expressions are built for a type, and now and then for a wrong one |
+| `print.omg` | syntax tree to text |
+| `reference.omg` | says what a program does |
+| `shrink.omg` | makes a failing program smaller |
+| `damage.omg` | breaks real programs |
+| `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
+| `known/` | bugs that are known and not fixed |
+
+## What it does not cover
+
+Imports, files, sockets, windows, foreign functions, raw mode, classes
+inside procs, static fields, objects with `__call__`, and most of `std/`.
+Loops are counted and procs only call ones above them, so nothing here
+tests a program that runs for long. The kinds of errors are compared and
+their wording is not, as everywhere in `tests/`.
+
+A change to the language usually needs a change in `reference.omg`, and
+a new feature is only tested once `generate.omg` writes it.
