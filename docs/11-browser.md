@@ -16,8 +16,8 @@ its own.
 Everything between the socket and the pixels is OMG: the HTTP client,
 TLS and the ciphers and certificate checks under it, the HTML and CSS
 parsers, layout, the reading of TrueType fonts and the drawing of
-their letters, the PNG, JPEG, GIF and WebP decoders, and the JavaScript
-engine with the document it shows to scripts. No library is linked in
+their letters, the PNG, JPEG, GIF and WebP decoders, the drawing of SVG,
+and the JavaScript engine with the document it shows to scripts. No library is linked in
 and no other program is started. `browser` is one executable of about
 10 MB, and `--target windows-x64` gives the same thing for Windows
 from Linux. The source is some 51,000 lines in 39 files, 19,000 of
@@ -507,7 +507,8 @@ hex, `rgb()`, `hsl()`, `currentcolor`, `light-dark()`.
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `visibility`, `aspect-ratio` |
 | Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `white-space`, `word-break`, `overflow-wrap`, `text-overflow`, `vertical-align` |
-| Paint | `background` (colour, picture, repeat, position, size, linear gradients), `border-radius`, `opacity`, `object-fit` |
+| Paint | `background` (colour, one picture, repeat, position, size, linear gradients), `mask` (one picture, through which the colour of the box is seen), `border-radius` (each corner, also as an ellipse), `opacity`, `object-fit`, `object-position`, `image-rendering` |
+| Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
 | Lists and tables | `list-style`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
 | Flexbox | `flex` and its parts, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `align-content`, `order`, `gap` |
 | Grid | `grid-template-columns` (with `repeat()`, `fr`, `minmax()`), `grid-column`, `gap` |
@@ -589,9 +590,17 @@ them. `image.upright(bytes)` also turns a photograph the way the camera
 was held, which JPEG and PNG files note in an Exif block. The browser
 shows every picture like that; `image-orientation` in CSS is not known.
 
-Pictures are scaled to the size the page gives them, by averaging when
-made smaller. A page is shown as soon as its text is laid out and its
-pictures arrive after.
+- **SVG**: files, and `<svg>` in the page itself, whose shapes take
+  part in the page's style sheets. Shapes, paths, strokes with dashes and
+  markers, gradients, patterns, clips, masks, filters, `use` and
+  `symbol`. A drawing is drawn anew for each size and so is always sharp.
+  It gives up after four seconds, with what it has by then.
+
+`pictures.omg` puts them in their places: as an `<img>`, as an `<svg>`,
+as a background and as a mask. Dots are scaled to the size the page gives
+them, by averaging when made smaller. Each size is kept as long as it is
+in use. A page is shown as soon as its text is laid out and its pictures
+arrive after.
 
 ## Drawing
 
@@ -602,6 +611,12 @@ run of text here, this picture there. `canvas.omg` carries the list out
 into one int per pixel and hands that to `window_draw`. Scrolling
 carries out the same list at another offset, with nothing laid out
 again, and entries above or below the window are passed over.
+
+Two things in the list are done with what is on the screen already. Before
+something is drawn into round corners, the corners are kept, and put back
+after it as far as they lie outside of the curve; so everything ends at
+the curve, whatever it is. And before a box that is see-through as a whole
+is drawn, what is there is kept, and the two are mixed after it.
 
 The same list answers "what is under the pointer": the last entry
 drawn at a point that belongs to a link or a form control.
@@ -860,6 +875,11 @@ JavaScript engine. Nothing in it needs the network or a screen.
   formats allow.
 - **Layout**: a page laid out 800 and 400 pixels wide, the place and
   size of every box compared with a list.
+- **Drawings**: 130 pieces of HTML with drawings in them, closed in the
+  wrong places, become the trees that they become in Chromium
+  (`trees.txt`), and a page with 78 boxes full of pictures, drawings,
+  backgrounds and masks looks as in Chromium, but for how edges are
+  softened (`shown/`). The drawing itself is tested by `tests/run.sh draw`.
 - **The whole thing**: a page drawn with `--screenshot` and the
   checksum of the picture compared. The page holds no text, so the
   picture does not depend on which fonts a machine has. The Windows
@@ -946,8 +966,12 @@ suite is under [What has been run](#what-has-been-run).
   time while the page waits. There are no `storage` events: a page does
   not hear what another window puts into `localStorage`. Windows cannot
   reach each other (`opener`, `postMessage`).
-- **SVG pictures**, and so many logos and icons. Animated GIFs and
-  WebPs stand still. No video or sound.
+- **AVIF pictures.** Animated GIFs and WebPs stand still. No video or
+  sound.
+- **In SVG**: no text, no HTML inside of a drawing (`foreignObject`), no
+  animations; an `<svg>` with `overflow: visible` ends at its box all the
+  same. What a mouse points at in a drawing is the whole drawing.
+  Scripts can change a drawing by its attributes, not through `baseVal`.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
   Pictures are fetched one at a time over one connection.
 - **In TLS**: no way to find out that a certificate was revoked when its
@@ -957,8 +981,8 @@ suite is under [What has been run](#what-has-been-run).
   IPv6 addresses are not understood.
 - **In CSS**: `:hover` and the other states that change as the page is
   used never match; no animations, transitions or transforms; no
-  `@font-face` (letters come from the system's fonts); no shadows;
-  gradients are not clipped to rounded corners; grid has columns but
+  `@font-face` (letters come from the system's fonts); no shadows; one
+  background and one mask for each box; grid has columns but
   not named areas or row templates; a box with `overflow: scroll`
   grows to hold its content.
 - **In HTML**: misnested tags are closed simply, not by the standard's

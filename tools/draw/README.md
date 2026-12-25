@@ -15,6 +15,11 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG, GIF and WebP files, animated GIFs too (`Film`), turns photographs as the camera was held (`upright`), and scales pictures |
 | [`jpeg.omg`](jpeg.omg), [`webp.omg`](webp.omg) | What it reads JPEG and WebP files with |
+| [`svg.omg`](svg.omg) | Reads and draws SVG |
+| [`path.omg`](path.omg) | Outlines as SVG writes them: curves, strokes, dashes, how long they are, and from there to pixels |
+| [`layer.omg`](layer.omg) | Pictures with colours in fractions and their own see-through parts: gradients, patterns, blurring, mixing |
+| [`round.omg`](round.omg) | Boxes with round corners, each in its own way: filled, as a frame, and as a hole for other things |
+| [`colors.omg`](colors.omg) | Colours as CSS writes them |
 | [`png.omg`](png.omg) | Packs a picture into a small PNG file |
 | [`fonts/`](fonts/README.md) | The fonts that come with OMG |
 
@@ -91,6 +96,15 @@ holds. A screen, or a window on its way to one, is a byte list with
 blue, green, red and an unused byte for each pixel. `canvas.to_bgrx`
 copies from the one to the other, and `canvas.over_bgrx` lays a shape
 over bytes: a pointer, a shadow.
+
+## Drawings
+
+`svg.read(bytes)` returns a drawing or false, `svg.size` what it says
+about its size, and `svg.picture(doc, w, h)` the picture as
+`[w, h, RGBA bytes]`, for `canvas.image`. It draws everything of SVG 1.1
+but text and animations, and the usual filters. Files from strangers are
+safe to draw: it stops after four seconds, or when it has worked
+through 150 million pixels, and keeps what is there by then.
 
 ## Limits
 
