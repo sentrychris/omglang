@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Editor de texto
 
@@ -12,6 +12,7 @@ archivo mismo solo cambia cuando lo guarda con `Ctrl+S`.
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: un texto nuevo, abre uno, lo guarda
 - `Ctrl+Shift+S`: lo guarda con otro nombre
+- `Ctrl+P`: lo [imprime](print.md), guardado o no
 - `Ctrl+W`: cierra este texto; `Ctrl+Page Up`, `Ctrl+Page Down` van a los otros
 - `Ctrl+F`, `F3`: busca, y busca el siguiente; `Ctrl+H` reemplaza
 - `Ctrl+G`: va a una línea

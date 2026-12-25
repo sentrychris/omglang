@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # 텍스트 편집기
 
@@ -11,6 +11,7 @@
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: 새 글, 열기, 저장
 - `Ctrl+Shift+S`: 다른 이름으로 저장합니다
+- `Ctrl+P`: 저장했든 안 했든 [인쇄합니다](print.md)
 - `Ctrl+W`: 이 글을 닫습니다; `Ctrl+Page Up`, `Ctrl+Page Down`은 다른 글로 갑니다
 - `Ctrl+F`, `F3`: 찾기, 다음 찾기; `Ctrl+H`는 바꿉니다
 - `Ctrl+G`: 줄로 갑니다

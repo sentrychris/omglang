@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Editor di testo
 
@@ -12,6 +12,7 @@ cambia solo quando lo salva con `Ctrl+S`.
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: un testo nuovo, ne apre uno, lo salva
 - `Ctrl+Shift+S`: lo salva con un altro nome
+- `Ctrl+P`: lo [stampa](print.md), salvato o no
 - `Ctrl+W`: chiude questo testo; `Ctrl+Page Up`, `Ctrl+Page Down` vanno agli altri
 - `Ctrl+F`, `F3`: trova, e trova il successivo; `Ctrl+H` sostituisce
 - `Ctrl+G`: va a una riga

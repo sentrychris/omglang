@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # テキストエディター
 
@@ -10,6 +10,7 @@
 
 - `Ctrl+N`、`Ctrl+O`、`Ctrl+S`: 新しい文章、開く、保存する
 - `Ctrl+Shift+S`: 別の名前で保存する
+- `Ctrl+P`: [印刷する](print.md)。保存していなくてもよい
 - `Ctrl+W`: この文章を閉じる。`Ctrl+Page Up`、`Ctrl+Page Down`はほかの文章へ
 - `Ctrl+F`、`F3`: 探す、次を探す。`Ctrl+H`は置き換える
 - `Ctrl+G`: 行へ移る

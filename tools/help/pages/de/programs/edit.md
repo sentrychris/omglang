@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Texteditor
 
@@ -12,6 +12,7 @@ auch nach einem Absturz. Die Datei selbst ändert sich erst, wenn Sie mit `Ctrl+
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: ein neuer Text, öffnet einen, speichert ihn
 - `Ctrl+Shift+S`: speichert ihn unter einem anderen Namen
+- `Ctrl+P`: [druckt](print.md) ihn, gespeichert oder nicht
 - `Ctrl+W`: schließt diesen Text; `Ctrl+Page Up`, `Ctrl+Page Down` gehen zu den anderen
 - `Ctrl+F`, `F3`: sucht, und sucht das Nächste; `Ctrl+H` ersetzt
 - `Ctrl+G`: geht zu einer Zeile

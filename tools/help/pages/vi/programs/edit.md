@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Trình soạn thảo văn bản
 
@@ -12,6 +12,7 @@ khi bạn lưu bằng `Ctrl+S`.
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: văn bản mới, mở văn bản, lưu nó
 - `Ctrl+Shift+S`: lưu với tên khác
+- `Ctrl+P`: [in](print.md) văn bản, dù đã lưu hay chưa
 - `Ctrl+W`: đóng văn bản này; `Ctrl+Page Up`, `Ctrl+Page Down` chuyển sang văn bản khác
 - `Ctrl+F`, `F3`: tìm, và tìm chỗ tiếp theo; `Ctrl+H` thay thế
 - `Ctrl+G`: đến một dòng
