@@ -734,6 +734,204 @@ TypeError:
 TypeError:
 ValueError" yes "$TMPDIR_TEST/times"
 
+# Users: who this program is, whom a file belongs to, a program as
+# somebody else, and who is at the other end of a local socket.
+if [ -z "$OMG_WINDOWS" ]; then
+    cat > "$TMPDIR_TEST/user_ids.omg" <<'EOF'
+;;;omg
+alloc me := user_ids()
+emit dict_keys(me)
+emit [me.uid == int(args[2]), me.gid == int(args[3]), type_of(me.groups)]
+alloc f := args[1]
+file_close(file_open(f, "w"))
+alloc before := file_info(f)
+file_set_owner(f, me.uid, -1)
+file_set_owner(f, -1, -1)
+emit [before.uid == me.uid, file_info(f).uid == me.uid, file_info(f).gid == before.gid]
+for bad in [proc() { file_set_owner(f + "/none", -1, -1) }, proc() { file_set_owner(f, -2, 0) },
+    proc() { file_set_owner(f, 0, 4294967295) }, proc() { file_set_owner(3, 0, 0) }, proc() { file_set_owner(f, "0", 0) }] {
+    try { bad() emit "no error" } except e { emit e[0:10] }
+}
+EOF
+    assert_every_path "user_ids and file_set_owner" "$TMPDIR_TEST/user_ids.omg" \
+        "[uid, gid, groups]
+[true, true, 5]
+[true, true, true]
+ValueError
+ValueError
+ValueError
+TypeError:
+TypeError:" yes "$TMPDIR_TEST/owned" "$(id -u)" "$(id -g)"
+
+    cat > "$TMPDIR_TEST/as_user.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+proc run(argv, user, more) {
+    alloc o := {stdout: "pipe", stderr: "null", user: user}
+    for k in dict_keys(more) { o[k] := more[k] }
+    alloc p := process_start(argv, o)
+    alloc text := ""
+    loop p.stdout != none {
+        alloc part := tcp_read(p.stdout, 4096)
+        if length(part) == 0 { break }
+        for c in bytes_to_string(part) { text := text + (c == "\n" ? "." : c) }
+    }
+    if p.stdout != none { tcp_close(p.stdout) }
+    return [process_wait(p.process, -1), text]
+}
+proc show(f) {
+    try { emit f() } except e { emit e[0:str_find(e, ":")] }
+}
+alloc ids := ["sh", "-c", "id -u; id -g"]
+# What can never be a user.
+for bad in [{uid: 1}, {gid: 1}, {uid: -1, gid: 1}, {uid: 4294967295, gid: 1}, {uid: "1", gid: 1},
+    {uid: 1, gid: 1, groups: 5}, {uid: 1, gid: 1, groups: ["x"]}, {uid: 1, gid: 1, name: "x"}, 5] {
+    show(proc() { return process_start(["true"], {user: bad}) })
+}
+if user_ids().uid != 0 {
+    # Only root becomes somebody else.
+    show(proc() { return run(ids, {uid: 12345, gid: 77}, {}) })
+    exit(0)
+}
+emit "root"
+alloc d := args[1] + "/users"
+files.remove_tree(d)
+make_dir(d)
+chmod(d, 493)
+alloc secret := d + "/secret"
+alloc h := file_open(secret, "w")
+file_write(h, "hidden\n")
+file_close(h)
+chmod(secret, 384)
+file_set_owner(secret, 12345, 78)
+emit [file_info(secret).uid, file_info(secret).gid]
+file_set_owner(secret, -1, 79)
+emit [file_info(secret).uid, file_info(secret).gid]
+make_link("secret", d + "/link")
+file_set_owner(d + "/link", 1, 1)
+emit [file_info(d + "/link").uid, file_info(secret).uid]
+file_remove(d + "/link")
+
+emit run(ids, {uid: 12345, gid: 77}, {})
+emit run(ids, {uid: 12345, gid: 77, groups: [29, 44]}, {})
+if file_exists("/proc/self/status") {
+    alloc groups := ["sh", "-c", "grep -E '^(Uid|Gid|Groups):' /proc/self/status | tr -s '\\t ' ' '"]
+    emit run(groups, {uid: 12345, gid: 77, groups: [29, 44]}, {})
+    emit run(groups, {uid: 12345, gid: 77}, {})
+}
+# There is no way back.
+emit run(["sh", "-c", "chown 12345 '" + d + "' || echo no"], {uid: 12345, gid: 77}, {})
+# The program and the files of its streams have the rights of the user.
+emit run(["cat", secret], {uid: 12345, gid: 5}, {})
+emit run(["cat", secret], {uid: 12346, gid: 5}, {})[0] == 0
+emit run(["cat"], {uid: 12345, gid: 5}, {stdin: "<" + secret})
+show(proc() { return run(["cat"], {uid: 12346, gid: 5}, {stdin: "<" + secret}) })
+alloc into := {stdout: ">" + d + "/new", stderr: "stdout"}
+show(proc() { return run(["echo", "hi"], {uid: 12346, gid: 5}, into) })
+chmod(d, 511)
+emit run(["sh", "-c", "echo hi; echo ho >&2"], {uid: 12346, gid: 5}, into)
+emit [file_info(d + "/new").uid, read_file(d + "/new")]
+chmod(d, 448)
+show(proc() { return run(["pwd"], {uid: 12345, gid: 5}, {dir: d}) })
+show(proc() { return run(["no-such-program"], {uid: 12345, gid: 5}, {}) })
+# A terminal belongs to who works at it.
+alloc p := process_start(["sh", "-c", "test -O \"$(tty)\" && echo mine"], {pty: true, user: {uid: 12345, gid: 77}})
+alloc code := process_wait(p.process, -1)
+emit [code, bytes_to_string(to_bytes(pty_read(p.pty)))[0:4]]
+pty_close(p.pty)
+files.remove_tree(d)
+emit file_info(d) == none
+EOF
+    # As root where that is to be had: here, or on a machine of CI's.
+    as_root=""
+    if [ "$(id -u)" != 0 ] && [ -n "${CI:-}" ] && sudo -n true 2>/dev/null; then
+        as_root="sudo -n"
+    fi
+    users_dir=$(mktemp -d /tmp/omg-users.XXXXXX)
+    chmod 755 "$users_dir"
+    refused="ValueError
+ValueError
+ValueError
+ValueError
+TypeError
+TypeError
+TypeError
+ValueError
+TypeError"
+    proc_status=""
+    [ -e /proc/self/status ] && proc_status="
+[0, Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: 29 44 .]
+[0, Uid: 12345 12345 12345 12345.Gid: 77 77 77 77.Groups: .]"
+    expected="$refused
+root
+[12345, 78]
+[12345, 79]
+[1, 12345]
+[0, 12345.77.]
+[0, 12345.77.]$proc_status
+[0, no.]
+[0, hidden.]
+false
+[0, hidden.]
+ValueError
+ValueError
+[0, ]
+[12346, hi
+ho
+]
+ValueError
+ValueError
+[0, mine]
+true"
+    if [ "$(id -u)" != 0 ] && [ -z "$as_root" ]; then
+        expected="$refused
+ValueError"
+    fi
+    users_ways="interpreted built"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/as_user.omg" "$TMPDIR_TEST/as_user-built" >/dev/null 2>&1
+    if [ -n "$(omg_c_compiler)" ]; then
+        users_ways="$users_ways viac"
+        "$OMG_NATIVE" --build "$TMPDIR_TEST/as_user.omg" "$TMPDIR_TEST/as_user-viac" --target c >/dev/null 2>&1
+    fi
+    for way in $users_ways; do
+        if [ "$way" = interpreted ]; then
+            got=$($as_root "$OMG_NATIVE" --vm "$TMPDIR_TEST/as_user.omg" "$users_dir" 2>&1)
+        else
+            got=$($as_root "$TMPDIR_TEST/as_user-$way" "$users_dir" 2>&1)
+        fi
+        assert_eq "a program as another user, and its files${as_root:+, with sudo} ($way)" "$expected" "$got"
+    done
+    $as_root rm -rf "$users_dir"
+
+    cat > "$TMPDIR_TEST/peer_user.omg" <<'EOF'
+;;;omg
+alloc me := user_ids()
+alloc s := tcp_listen("unix:" + args[1], 0)
+alloc c := tcp_connect("unix:" + args[1], 0)
+alloc a := tcp_accept(s)
+for h in [a, c] {
+    alloc who := tcp_peer_user(h)
+    emit [who.pid == getpid(), who.uid == me.uid, who.gid == me.gid]
+}
+alloc port := int(args[2])
+alloc s2 := tcp_listen("127.0.0.1", port)
+alloc c2 := tcp_connect("127.0.0.1", port)
+alloc a2 := tcp_accept(s2)
+emit [tcp_peer_user(c2) == none, tcp_peer_user(a2) == none]
+for bad in [proc() { tcp_peer_user("x") }, proc() { tcp_peer_user(77777) }, proc() { tcp_peer_user(s) }] {
+    try { bad() emit "no error" } except e { emit e[0:10] }
+}
+file_remove(args[1])
+EOF
+    assert_every_path "tcp_peer_user tells who is at the other end of a local socket" "$TMPDIR_TEST/peer_user.omg" \
+        "[true, true, true]
+[true, true, true]
+[true, true]
+TypeError:
+ValueError
+ValueError" no "$TMPDIR_TEST/peer.sock" 19884
+fi
+
 # Links, to a file, to a directory and to nothing.
 cat > "$TMPDIR_TEST/make_link.omg" <<'EOF'
 ;;;omg

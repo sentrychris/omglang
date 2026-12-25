@@ -416,6 +416,7 @@ of socket builtins, available on every system OMG runs on:
 | `tcp_nonblocking(h, on)`             | With it on, `tcp_accept` and `tcp_read` return `false` instead of waiting when there is nothing, and `tcp_write` sends what fits and says how much that was. |
 | `tcp_poll(reads, writes, timeout_ms)`| Wait until a socket in `reads` has something to read (or accept), or one in `writes` has room, or the time runs out. Returns `[readable, writable]`. A negative timeout waits for ever; `0` only looks. |
 | `tcp_peer(h)`                        | The other end's address: `"203.0.113.9:53012"`, or `"unix"`. |
+| `tcp_peer_user(h)`                   | Who is at the other end of a `"unix:"` connection: `{pid, uid, gid}`, as they were when it connected. The system says so, not the other program, so it is good for deciding what somebody may do. `none` for a connection over a network. Not on Windows. |
 | `interrupted()`                      | How many times the program has been asked to stop (Ctrl-C, SIGTERM) since it first called this. The first call takes those requests over: they no longer end the program, and a `tcp_poll` in progress returns early so the program can act. |
 | `file_read(h, max)`                  | The next `max` bytes of an open file, so a large file can be sent a piece at a time. `file_read(h)` still reads all that is left. |
 | `file_size(path)`, `file_mtime(path)`| A file's length in bytes, and when it was last changed (milliseconds since 1970). `file_info(path)` gives both at once, and what is there. |

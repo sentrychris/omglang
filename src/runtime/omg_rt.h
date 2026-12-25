@@ -72,6 +72,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <grp.h>          /* setgroups */
 #include <sys/un.h>
 #include <poll.h>
 #include <netinet/in.h>
@@ -5284,6 +5285,51 @@ static Value omg_builtin_disk_space(Value path) {
     return out;
 }
 
+/* user_ids(): the numbers of the user this program runs as and of the
+ * groups it is in, as the system looks at them when it opens something. */
+static Value omg_builtin_user_ids(void) {
+#ifdef _WIN32
+    omg_panic("ValueError", "user_ids: users have no numbers on Windows");
+    return omg_none();
+#else
+    int n = getgroups(0, NULL);
+    if (n < 0) n = 0;
+    gid_t *groups = (gid_t *)malloc(((size_t)n + 1) * sizeof(gid_t));
+    if (!groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    n = getgroups(n, groups);
+    Value list = omg_list_new();
+    for (int i = 0; i < n; i++) omg_list_push(list.v.l, omg_int((int64_t)groups[i]));
+    free(groups);
+    Value d;
+    d.tag = OMG_DICT;
+    d.v.d = omg_dict_alloc();
+    omg_dict_set(d.v.d, "uid", omg_int((int64_t)geteuid()));
+    omg_dict_set(d.v.d, "gid", omg_int((int64_t)getegid()));
+    omg_dict_set(d.v.d, "groups", list);
+    return d;
+#endif
+}
+
+/* file_set_owner(path, uid, gid): whom a file belongs to. -1 leaves the
+ * user or the group as it is. A link is given away itself, not what it
+ * points to. */
+static Value omg_builtin_file_set_owner(Value path, Value uid, Value gid) {
+    if (path.tag != OMG_STR || uid.tag != OMG_INT || gid.tag != OMG_INT) {
+        omg_panic("TypeError", "file_set_owner() expects (path: str, uid: int, gid: int)");
+    }
+    if (uid.v.i < -1 || gid.v.i < -1 || uid.v.i >= 0xFFFFFFFFLL || gid.v.i >= 0xFFFFFFFFLL) {
+        omg_panic("ValueError", "file_set_owner: there is no such user or group");
+    }
+    const char *full = omg_resolve_path(path.v.s->data);
+#ifdef _WIN32
+    SetLastError(ERROR_NOT_SUPPORTED);
+    omg_path_panic("cannot set the owner of", full);
+#else
+    if (lchown(full, (uid_t)uid.v.i, (gid_t)gid.v.i) != 0) omg_path_panic("cannot set the owner of", full);
+#endif
+    return omg_none();
+}
+
 /* umask(): the permissions that a new file does not get, and
  * umask(mask), which sets them and returns the ones before. Windows has
  * no such thing: always 0. */
@@ -6362,6 +6408,52 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
     return omg_none();
 }
 
+/* tcp_peer_user(h): who is at the other end of a local socket, {pid, uid,
+ * gid} as they were when it connected or began to listen. The system says
+ * so, not the other program. none for a connection over a network. */
+static Value omg_builtin_tcp_peer_user(Value h) {
+    if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_peer_user() expects a handle");
+    OmgTcpEntry *e = omg_sock_get(h.v.i, OMG_H_CONN, "tcp_peer_user");
+#ifdef _WIN32
+    (void)e;
+    omg_panicf("ValueError", "tcp_peer_user: (os error %d)", ERROR_NOT_SUPPORTED);
+    return omg_none();
+#else
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getpeername(e->fd, (struct sockaddr *)&ss, &len) != 0 || ss.ss_family != AF_UNIX) return omg_none();
+    int64_t pid = 0, uid, gid;
+#ifdef __linux__
+    struct { int32_t pid; uint32_t uid, gid; } who;     /* struct ucred */
+    len = sizeof(who);
+    if (getsockopt(e->fd, SOL_SOCKET, 17 /* SO_PEERCRED */, &who, &len) != 0) {
+        omg_panicf("ValueError", "tcp_peer_user: %s (os error %d)", strerror(errno), errno);
+    }
+    pid = who.pid; uid = who.uid; gid = who.gid;
+#else
+    uid_t u;
+    gid_t g;
+    if (getpeereid(e->fd, &u, &g) != 0) {
+        omg_panicf("ValueError", "tcp_peer_user: %s (os error %d)", strerror(errno), errno);
+    }
+    uid = u; gid = g;
+#ifdef LOCAL_PEERPID
+    pid_t p = 0;
+    len = sizeof(p);
+    if (getsockopt(e->fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &p, &len) == 0) pid = p;
+#endif
+#endif
+    Value d;
+    d.tag = OMG_DICT;
+    d.v.d = omg_dict_alloc();
+    omg_dict_set(d.v.d, "pid", omg_int(pid));
+    omg_dict_set(d.v.d, "uid", omg_int(uid));
+    omg_dict_set(d.v.d, "gid", omg_int(gid));
+    return d;
+#endif
+}
+
 /* tcp_peer(h): who is at the other end, as "address:port". An IPv6
  * address is written "[x:x:x:x:x:x:x:x]:port", every group in hex
  * without leading zeros, as the x86-64 runtime writes it. */
@@ -6855,10 +6947,49 @@ static void omg_env_check(OmgDict *env) {
  * file of a stream. */
 typedef struct { const char *what; const char *name; long code; } OmgStartError;
 
+/* The option `user` of process_start: who the program runs as. */
+typedef struct { int set; uint32_t uid, gid; int n; uint32_t *groups; } OmgUser;
+
+/* One of the numbers of a user or a group. The largest that 32 bits hold
+ * means "leave it" to the system. */
+static uint32_t omg_id_number(Value v) {
+    if (v.tag != OMG_INT) omg_panic("TypeError", "process_start: the numbers in user are integers");
+    if (v.v.i < 0 || v.v.i >= 0xFFFFFFFFLL) {
+        omg_panicf("ValueError", "process_start: there is no user or group %lld", (long long)v.v.i);
+    }
+    return (uint32_t)v.v.i;
+}
+
+/* Without `groups` the program is in none but gid. */
+static void omg_user_option(OmgUser *u, OmgDict *d) {
+    int uid = 0, gid = 0;
+    OmgList *groups = NULL;
+    for (int i = 0; i < d->used; i++) {
+        OmgDictEntry *e = &d->entries[i];
+        if (!e->key) continue;
+        if (strcmp(e->key, "uid") == 0) { u->uid = omg_id_number(e->val); uid = 1; }
+        else if (strcmp(e->key, "gid") == 0) { u->gid = omg_id_number(e->val); gid = 1; }
+        else if (strcmp(e->key, "groups") == 0) {
+            if (e->val.tag != OMG_LIST) omg_panic("TypeError", "process_start: groups in user is a list of integers");
+            groups = e->val.v.l;
+        } else {
+            omg_panicf("ValueError", "process_start: there is nothing like this in user: %s", e->key);
+        }
+    }
+    if (!uid || !gid) omg_panic("ValueError", "process_start: user needs uid and gid");
+    int n = groups ? groups->len : 0;
+    for (int i = 0; i < n; i++) omg_id_number(groups->items[i]);
+    u->groups = (uint32_t *)malloc(((size_t)n + 1) * sizeof(uint32_t));
+    if (!u->groups) { fprintf(stderr, "out of memory\n"); exit(1); }
+    for (int i = 0; i < n; i++) u->groups[i] = omg_id_number(groups->items[i]);
+    u->n = n;
+    u->set = 1;
+}
+
 /* The options that are not about a stream. */
 /* `group`: 1 for a process group of its own, 2 for a session of its own
  * with the terminal that its streams are. */
-typedef struct { const char *dir; OmgDict *env; int group; OmgGiven *fds; int nfds; } OmgStartOptions;
+typedef struct { const char *dir; OmgDict *env; int group; OmgGiven *fds; int nfds; OmgUser user; } OmgStartOptions;
 
 #ifdef _WIN32
 static HANDLE omg_dup_for_child(HANDLE h) {
@@ -6912,6 +7043,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
+    if (opt->user.set) {
+        err->what = "cannot become the user"; err->name = "of that number"; err->code = ERROR_NOT_SUPPORTED;
+        return 0;
+    }
     /* Windows starts a program with three streams and no more. */
     for (int i = 0; i < opt->nfds; i++) {
         if (opt->fds[i].fd < 0) continue;
@@ -6994,9 +7129,35 @@ static int omg_above(int fd, int top) {
     return fd;
 }
 
+static int omg_io_open(const OmgIo *io) {
+    int flags = io->kind == OMG_IO_READ ? O_RDONLY
+              : O_WRONLY | O_CREAT | (io->kind == OMG_IO_WRITE ? O_TRUNC : O_APPEND);
+    return omg_above(open(io->path, flags, 0666), 2);
+}
+
+#ifdef __linux__
+/* The system's header has them for those that define _GNU_SOURCE. */
+extern int setresuid(uid_t, uid_t, uid_t);
+extern int setresgid(gid_t, gid_t, gid_t);
+#endif
+
+/* From now on this process is another user and cannot go back. The groups
+ * come first: afterwards it is not allowed to change them any more. */
+static int omg_become(const OmgUser *u) {
+    if (setgroups((size_t)u->n, (const gid_t *)u->groups) != 0) return -1;
+#ifdef __linux__
+    if (setresgid(u->gid, u->gid, u->gid) != 0) return -1;
+    return setresuid(u->uid, u->uid, u->uid);
+#else
+    if (setgid(u->gid) != 0) return -1;
+    return setuid(u->uid);
+#endif
+}
+
 static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
                               omg_proc_t *out, int64_t *pid, OmgStartError *err) {
     const char *dir = opt->dir;
+    const OmgUser *user = opt->user.set ? &opt->user : NULL;
     OmgDict *env = opt->env;
     int ends[2];
     for (int i = 0; i < 3; i++) {
@@ -7009,9 +7170,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
                 fcntl(io[i].ours, F_SETFD, FD_CLOEXEC);
                 break;
             case OMG_IO_NULL:   fd = open("/dev/null", i == 0 ? O_RDONLY : O_WRONLY); break;
-            case OMG_IO_READ:   fd = open(io[i].path, O_RDONLY); break;
-            case OMG_IO_WRITE:  fd = open(io[i].path, O_WRONLY | O_CREAT | O_TRUNC, 0666); break;
-            case OMG_IO_APPEND: fd = open(io[i].path, O_WRONLY | O_CREAT | O_APPEND, 0666); break;
+            case OMG_IO_READ: case OMG_IO_WRITE: case OMG_IO_APPEND:
+                if (user) continue;     /* with the rights of that user, later */
+                fd = omg_io_open(&io[i]);
+                break;
             case OMG_IO_HANDLE: fd = dup(io[i].fd); break;
             default: continue;
         }
@@ -7047,9 +7209,26 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     pid_t child = fork();
     if (child == 0) {
         int report[2] = {0, 0};
+        if (user) {
+            /* The terminal belongs to who works at it. */
+            if (opt->group == 2 && fchown(io[0].child, user->uid, (gid_t)-1) != 0) errno = 0;
+            if (omg_become(user) != 0) {
+                report[0] = errno;
+                report[1] = 2;
+                goto tell;
+            }
+        }
         if (opt->group == 2) setsid();
         else if (opt->group) setpgid(0, 0);     /* Ctrl-C goes to our group */
         for (int i = 0; i < 3; i++) {
+            if (user && io[i].kind >= OMG_IO_READ && io[i].kind <= OMG_IO_APPEND) {
+                io[i].child = omg_io_open(&io[i]);
+                if (io[i].child < 0) {
+                    report[0] = errno;
+                    report[1] = 3 + i;
+                    goto tell;
+                }
+            }
             if (io[i].kind == OMG_IO_STDOUT) dup2(1, i);
             else if (io[i].kind != OMG_IO_SHARE) dup2(io[i].child, i);
         }
@@ -7071,6 +7250,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
             execvp(argv[0], argv);
             report[0] = errno;
         }
+    tell:;
         ssize_t w = write(wr, report, sizeof(report));
         (void)w;
         _exit(127);
@@ -7094,7 +7274,13 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     close(rd);
     if (report[0] != 0) {
         err->code = report[0];
-        if (report[1]) { err->what = "cannot enter"; err->name = dir; }
+        if (report[1] == 1) { err->what = "cannot enter"; err->name = dir; }
+        if (report[1] == 2) {
+            static char who[16];
+            snprintf(who, sizeof(who), "%lu", (unsigned long)user->uid);
+            err->what = "cannot become the user"; err->name = who;
+        }
+        if (report[1] >= 3) { err->what = "cannot open"; err->name = io[report[1] - 3].path; }
         return 0;
     }
     *out = child;
@@ -7138,7 +7324,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
     OmgIo io[3];
     memset(io, 0, sizeof(io));
     for (int i = 0; i < 3; i++) io[i].child = io[i].ours = OMG_NO_FD;
-    OmgStartOptions opt = { NULL, NULL, 0, NULL, 0 };
+    OmgStartOptions opt = { NULL, NULL, 0, NULL, 0, { 0, 0, 0, 0, NULL } };
     int pty = 0, master = -1, slave = -1;
     Value rows = omg_int(0), cols = omg_int(0), own_env = omg_none();
     OmgDict *o = options.v.d;
@@ -7158,6 +7344,9 @@ static Value omg_builtin_process_start(Value v, Value options) {
         } else if (strcmp(e->key, "group") == 0) {
             if (e->val.tag != OMG_BOOL && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: group is a bool or none");
             opt.group = e->val.tag == OMG_BOOL && omg_truthy(e->val);
+        } else if (strcmp(e->key, "user") == 0) {
+            if (e->val.tag != OMG_DICT && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: user is a dict or none");
+            if (e->val.tag == OMG_DICT) omg_user_option(&opt.user, e->val.v.d);
         } else if (strcmp(e->key, "fds") == 0) {
             if (e->val.tag != OMG_DICT && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: fds is a dict or none");
             if (e->val.tag == OMG_DICT) opt.fds = omg_fds_option(e->val, &opt.nfds);
@@ -7216,6 +7405,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
     OmgStartError err = { "", "", 0 };
     int ok = omg_process_launch(l, io, &opt, &p, &pid, &err);
     free(opt.fds);
+    free(opt.user.groups);
 #ifndef _WIN32
     if (pty) {
         close(slave);
@@ -8681,6 +8871,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "tcp_accept") == 0)      return omg_builtin_tcp_accept(a[0]);
         if (strcmp(n, "tcp_close") == 0)       return omg_builtin_tcp_close(a[0]);
         if (strcmp(n, "tcp_peer") == 0)        return omg_builtin_tcp_peer(a[0]);
+        if (strcmp(n, "tcp_peer_user") == 0)   return omg_builtin_tcp_peer_user(a[0]);
         if (strcmp(n, "window_poll") == 0)     return omg_builtin_window_poll(a[0]);
         if (strcmp(n, "window_close") == 0)    return omg_builtin_window_close(a[0]);
         if (strcmp(n, "clipboard_get") == 0)   return omg_builtin_clipboard_get(a[0]);
@@ -8702,6 +8893,7 @@ static Value omg_call_builtin(Value name, Value args) {
     if (argc == 0) {
         if (strcmp(n, "getpid") == 0)            return omg_builtin_getpid();
         if (strcmp(n, "umask") == 0)             return omg_builtin_umask();
+        if (strcmp(n, "user_ids") == 0)          return omg_builtin_user_ids();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
@@ -8775,6 +8967,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "str_find") == 0)    return omg_builtin_str_find3(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_call") == 0)    return omg_builtin_ffi_call(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_read") == 0)    return omg_builtin_ffi_read(a[0], a[1], a[2]);
+        if (strcmp(n, "file_set_owner") == 0) return omg_builtin_file_set_owner(a[0], a[1], a[2]);
     }
     if (argc == 4) {
         if (strcmp(n, "ffi_write") == 0)   return omg_builtin_ffi_write(a[0], a[1], a[2], a[3]);
