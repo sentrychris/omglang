@@ -1,0 +1,367 @@
+;;;omg
+
+# tools/ui/files.omg
+#
+# Folders and files: a table that shows a folder, and the dialogs that
+# ask for a file. They return at once and hand the answer to a proc.
+#
+#     open_file(win, {folder: "/home/ada"}, proc(path) { load(path) })
+#     save_file(win, {name: "letter.txt"}, proc(path) { store(path) })
+#     choose_folder(win, {}, proc(path) { look_in(path) })
+#
+# What can be said in the dict, all of it optional:
+#
+#     title                          over the dialog
+#     folder                         where to begin, the last one used if left out
+#     name                           save_file: the name to begin with
+#     kinds                          [["Text", [".txt", ".md"]], ["All files", []]]
+#
+# Paths are written with "/", on Windows as well.
+
+import "std/path" as path
+import "../draw/canvas.omg" as canvas
+import "theme.omg" as theme
+import "core.omg" as core
+import "controls.omg" as controls
+import "text.omg" as text
+import "lists.omg" as lists
+import "menus.omg" as menus
+import "dialogs.omg" as dialogs
+
+alloc last := [""]                 # the folder that the user was in last
+
+proc on_windows() { return env_get("SystemRoot") != none }
+
+# The folder of the user.
+proc home() {
+    for name in ["HOME", "USERPROFILE"] {
+        alloc p := env_get(name)
+        if p != none and p != "" and is_dir(p) { return path.normalize(p) }
+    }
+    return on_windows() ? "C:/" : "/"
+}
+
+# Where one may want to go at once: [[name, path, icon], ...].
+proc places() {
+    alloc h := home()
+    alloc out := [["Home", h, "home"]]
+    for name in ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"] {
+        alloc p := path.join(h, name)
+        if is_dir(p) { append(out, [name, p, "folder"]) }
+    }
+    if on_windows() {
+        for c in "CDEFGHIJKLMNOPQRSTUVWXYZ" {
+            if is_dir(c + ":/") { append(out, [c + ":", c + ":/", "file"]) }
+        }
+    } else {
+        append(out, ["Computer", "/", "folder"])
+    }
+    return out
+}
+
+# How large a file is, for people.
+proc size_text(n) {
+    if n < 0 { return "" }
+    if n < 1000 { return f"{n} B" }
+    for unit in ["kB", "MB", "GB", "TB"] {
+        alloc whole := n // 1000
+        if whole < 10 {
+            alloc tenth := (n % 1000) // 100
+            return tenth == 0 ? f"{whole} {unit}" : f"{whole}.{tenth} {unit}"
+        }
+        if whole < 1000 or unit == "TB" { return f"{whole} {unit}" }
+        n := whole
+    }
+}
+
+# When something was, seen from `now`; both are milliseconds since 1970.
+# OMG does not know the time zone, so what is less than a day ago is told
+# by how long ago it was, and what is older by its date in UTC.
+proc when_text(ms, now) {
+    if ms < 0 { return "" }
+    alloc minutes := (now - ms) // 60000
+    if minutes >= 0 and minutes < 60 * 24 {
+        if minutes < 1 { return "now" }
+        if minutes < 60 { return f"{minutes} min ago" }
+        return f"{minutes // 60} h ago"
+    }
+    # days since 1970 to a date (after Howard Hinnant's civil_from_days)
+    alloc z := ms // 86400000 + 719468
+    alloc era := z // 146097
+    alloc doe := z - era * 146097
+    alloc yoe := (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    alloc doy := doe - (365 * yoe + yoe // 4 - yoe // 100)
+    alloc mp := (5 * doy + 2) // 153
+    alloc d := doy - (153 * mp + 2) // 5 + 1
+    alloc m := mp < 10 ? mp + 3 : mp - 9
+    alloc y := yoe + era * 400 + (m <= 2 ? 1 : 0)
+    return f"{y}-{m < 10 ? "0" : ""}{m}-{d < 10 ? "0" : ""}{d}"
+}
+
+proc ends_with_any(name, exts) {
+    if length(exts) == 0 { return true }
+    alloc n := core.lower(name)
+    for e in exts {
+        if length(n) > length(e) and n[length(n) - length(e):] == core.lower(e) { return true }
+    }
+    return false
+}
+
+# What is in a folder: [[name, size, time, is it a folder], ...]; size
+# and time are -1 where they cannot be known, and size for folders. Files
+# are left out unless their names end in one of `exts`. Raises a
+# ValueError for a folder that cannot be read.
+proc read(folder, hidden, exts) {
+    alloc out := []
+    for name in read_dir(folder) {
+        if hidden == false and name[0:1] == "." { continue }
+        alloc p := path.join(folder, name)
+        alloc dir := is_dir(p)
+        if dir == false and ends_with_any(name, exts) == false { continue }
+        alloc size := -1
+        alloc time := -1
+        try {                                     # a link that leads nowhere, for one
+            time := file_mtime(p)
+            if dir == false { size := file_size(p) }
+        } except e { }
+        append(out, [name, size, time, dir])
+    }
+    return out
+}
+
+# A table that shows a folder. Two clicks or Enter go into a folder, or
+# call on_file(path) for a file; Backspace goes up.
+class Folder extends lists.Table {
+    alloc hidden := false          # show those whose names begin with a dot
+    alloc exts := []               # only files with these endings, [] for all
+    alloc only_folders := false
+    alloc on_file := none
+    alloc on_go := none            # proc(path): it shows another folder now
+    alloc clock := none            # proc() -> milliseconds, for tests
+
+    proc init(name, folder, fn) {
+        self.folder := path.normalize(folder)
+        alloc title := lists.column("Name", 0)
+        title.icon := proc(row) { return row[3] ? "folder" : "file" }
+        alloc size := core.set(lists.column("Size", 84), {align: "end", show: size_text})
+        alloc time := core.set(lists.column("Changed", 104), {show: proc(ms) { return when_text(ms, self.clock == none ? time_ms() : self.clock()) }})
+        super.init(name, [title, size, time], [], fn)
+        self.sort_by := 0
+        self.above := proc(row) { return row[3] }
+        self.on_open := proc(t) { t.enter() }
+        self.again()
+    }
+    # Read the folder again, and stay on the row with this name.
+    proc again() {
+        alloc name := self.at >= 0 ? self.rows[self.at][0] : ""
+        self.empty := "There is nothing here"
+        alloc rows := []
+        try {
+            rows := read(self.folder, self.hidden, self.exts)
+        } except e {
+            self.empty := is_dir(self.folder) ? "This folder cannot be read" : "This folder is gone"
+        }
+        if self.only_folders { rows := [r for r in rows if r[3]] }
+        self.set_at(-1)
+        self.set_rows(rows)
+        self.pick_name(name)
+        return none
+    }
+    proc pick_name(name) {
+        for i, r in self.rows {
+            if r[0] == name { self.set_at(i) }
+        }
+        return none
+    }
+    proc go(folder) {
+        alloc was := self.folder
+        self.folder := path.normalize(folder)
+        self.set_at(-1)
+        self.roll_to(0)
+        self.again()
+        # coming up from a folder, that is where one was
+        if path.dirname(was) == self.folder and was != self.folder { self.pick_name(path.basename(was)) }
+        if self.on_go != none { self.on_go(self.folder) }
+        if self.fn != none { self.fn(self) }
+        return none
+    }
+    proc go_up() {
+        alloc up := path.dirname(self.folder)
+        return up == self.folder ? none : self.go(up)
+    }
+    # The path of the row that is chosen, "" for none.
+    proc chosen() { return self.at < 0 ? "" : path.join(self.folder, self.rows[self.at][0]) }
+    proc on_folder() { return self.at >= 0 and self.rows[self.at][3] }
+    proc enter() {
+        if self.at < 0 { return none }
+        if self.on_folder() { return self.go(self.chosen()) }
+        if self.on_file != none { self.on_file(self.chosen()) }
+        return none
+    }
+    proc key(name, held) {
+        if name == "backspace" and held == 0 or name == "up" and held == core.ALT {
+            self.go_up()
+            return true
+        }
+        return super.key(name, held)
+    }
+}
+
+# --- the dialogs --------------------------------------------------------------------
+
+proc wish(o, name, otherwise) { return has_key(o, name) ? o[name] : otherwise }
+
+proc open_file(win, o, fn) { return ask(win, "open", o, fn) }
+proc save_file(win, o, fn) { return ask(win, "save", o, fn) }
+proc choose_folder(win, o, fn) { return ask(win, "folder", o, fn) }
+
+proc ask(win, what, o, fn) {
+    alloc start := wish(o, "folder", last[0])
+    if start == "" or is_dir(start) == false { start := home() }
+    alloc kinds := wish(o, "kinds", [])
+    alloc table := Folder("Files", start, none)
+    if length(kinds) > 0 { table.exts := kinds[0][1] }
+    if what == "folder" { table.only_folders := true }
+    table.rows_high := 11
+    table.again()
+
+    # where it is, to read and to type
+    alloc where := core.set(text.Field("Folder", table.folder, none), {grow: 1})
+    alloc up := core.set(controls.Button("", proc() { table.go_up() }), {icon: "up", tip: "The folder above"})
+    alloc make := core.set(controls.Button("", proc() {
+        dialogs.prompt(win, "New folder", "Name", "", "Make", proc(name) {
+            if name == "" { return none }
+            alloc p := path.join(table.folder, name)
+            try {
+                if file_exists(p) { raise("there is something with this name already") }
+                make_dir(p)
+                table.go(p)
+            } except e {
+                dialogs.message(win, "The folder was not made", f"{name}: {told(e)}", "error")
+            }
+        })
+        }), {icon: "plus", tip: "New folder"})
+    alloc side := lists.List("Places", [], proc(l) { table.go(l.items[l.at].path) })
+    side.set_items([{text: p[0], path: p[1], icon: p[2]} for p in places()])
+    side.width := 150
+    side.shown := win.w >= theme.px(560)
+    proc show_place() {
+        where.set_text(table.folder)
+        where.bad := ""
+        side.set_at(-1)
+        for i, it in side.items {
+            if it.path == table.folder { side.set_at(i) }
+        }
+        return none
+    }
+
+    alloc state := {layer: none, button: none}
+    alloc name := text.Field(what == "save" ? "Name" : "File", wish(o, "name", ""), none)
+    # Whether there is an answer yet.
+    proc check() {
+        if state.button == none { return none }
+        alloc some := what == "folder" or name.text() != ""
+        if some != state.button.enabled { state.button.enable(some) }
+        return none
+    }
+    name.fn := proc(f) { check() }
+
+    # The answer is this path, unless there is something to ask first.
+    proc finish(p) {
+        last[0] := what == "folder" ? p : path.dirname(p)
+        win.take_layer(state.layer)
+        fn(p)
+        return none
+    }
+    # The button, or Enter: true closes the dialog.
+    proc accept() {
+        if what == "folder" {
+            finish(table.on_folder() ? table.chosen() : table.folder)
+            return false
+        }
+        alloc given := name.text()
+        if given == "" { return false }
+        alloc p := path.is_abs(given) ? path.normalize(given) : path.join(table.folder, given)
+        if is_dir(p) {
+            table.go(p)
+            name.set_text("")
+            check()
+            return false
+        }
+        if what == "open" {
+            if file_exists(p) == false {
+                name.bad := "there is no such file"
+                name.damage()
+                dialogs.message(win, "There is no such file", p, "error")
+                return false
+            }
+            finish(p)
+            return false
+        }
+        if table.exts != [] and path.ext(p) == "" { p += table.exts[0] }
+        if is_dir(path.dirname(p)) == false {
+            dialogs.message(win, "There is no such folder", path.dirname(p), "error")
+        } elif file_exists(p) {
+            dialogs.confirm(win, f"Replace {path.basename(p)}?", "There is a file with this name. What is in it now will be gone.", "Replace", true, proc() { finish(p) })
+        } else {
+            finish(p)
+        }
+        return false
+    }
+
+    table.fn := proc(t) {
+        if t.at >= 0 and t.on_folder() == false {
+            name.set_text(t.rows[t.at][0])
+            name.bad := ""
+        } elif what == "open" {
+            name.set_text("")
+        }
+        check()
+    }
+    table.on_file := proc(p) { accept() }
+    table.on_go := proc(p) { show_place() }
+    where.on_enter := proc(f) {
+        alloc p := f.text()
+        if is_dir(p) {
+            table.go(p)
+            win.set_focus(table)
+        } else {
+            f.bad := "there is no such folder"
+            f.damage()
+        }
+    }
+    name.on_enter := proc(f) { accept() }
+
+    alloc dots := controls.Check("Hidden files", false, proc(on) {
+        table.hidden := on
+        table.again()
+    })
+    alloc below := [core.set(dots, {grow: 1})]
+    if length(kinds) > 1 {
+        append(below, menus.Choice("Kind", [k[0] for k in kinds], 0, proc(at) {
+            table.exts := kinds[at][1]
+            table.again()
+        }))
+    }
+    alloc parts := [
+        core.Row([up, where, make]),
+        core.set(core.Row([side, core.set(table, {grow: 1})]), {grow: 1})
+    ]
+    if what != "folder" { append(parts, core.Row([core.set(controls.Label(name.name), {color: "muted"}), core.set(name, {grow: 1})])) }
+    append(parts, core.Row(below))
+    alloc titles := {open: "Open a file", save: "Save as", folder: "Choose a folder"}
+    alloc words := {open: "Open", save: "Save", folder: "Choose"}
+    state.layer := dialogs.open(win, wish(o, "title", titles[what]), core.set(core.Column(parts), {width: 640, gap: 8}), [["Cancel", none, ""], [words[what], accept, "primary"]], none)
+    state.button := dialogs.button_of(state.layer, 1)
+    show_place()
+    check()
+    win.set_focus(what == "save" ? name : table)
+    return state.layer
+}
+
+# What an error says, without its kind.
+proc told(e) {
+    alloc s := f"{e}"
+    alloc at := str_find(s, ": ")
+    return at > 0 ? s[at + 2:] : s
+}
