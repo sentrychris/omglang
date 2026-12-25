@@ -382,6 +382,18 @@ $(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/page
     assert_eq "scripts and autofocus: who gets the keyboard is who gets it in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-focus.txt)" \
         "$(for br_part in "" "#main" "#plain"; do br_page --page-only --size 1000x600 "$BR_AT/page/focus.html$br_part"; done)"
+    # Chinese, Japanese and Korean (tools/typing): in fields, never in one for
+    # a password, and in the bar that looks for text. The list is open when
+    # the picture is taken.
+    br_writes() {
+        echo "-- $1"
+        XDG_DATA_HOME="$BR_W/words" br_page --write-with "$1" --keys "$2" --size 700x500 --screenshot "$BR_W/compose.png" tests/browser/pages/js/compose.html
+    }
+    assert_eq "what a page hears of text from an input method" \
+        "$(tr -d '\r' < tests/browser/want/js-compose.txt)" \
+        "$(br_writes jp-us "Tab Home Right Right n e k o Space Enter , Tab a"
+           br_writes cn "Tab Tab Tab Home n i h a o Space w o Escape x i"
+           br_writes kr "Control+f g k s r n r d j Escape Tab")"
     # pages twice as large in a window twice as large
     assert_eq "scripts measure the same on a page that is enlarged" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
