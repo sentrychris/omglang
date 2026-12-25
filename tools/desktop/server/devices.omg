@@ -1,0 +1,170 @@
+;;;omg
+
+# tools/desktop/server/devices.omg
+#
+# A screen, a mouse and a keyboard without a desktop around them: files
+# that the kernel offers, with the names and formats of Linux.
+#
+#   /dev/fb0            the picture on the screen; what is written there is seen
+#   /dev/input/event*   what the mouse and the keyboard do, in records of 24 bytes
+#   /sys/class/graphics/fb0/{virtual_size,stride,bits_per_pixel}
+#
+# OMG OS switches its console off as long as somebody has the screen open.
+# Linux does not, and wants a user who may open these files.
+
+import "screen.omg" as screen
+import "input.omg" as input
+
+alloc RECORD := 24
+
+# Kinds of news, and the numbers of buttons and directions.
+alloc SYNC := 0
+alloc KEY := 1
+alloc RELATIVE := 2
+alloc LEFT := 0x110                  # then right, then middle
+alloc REL_X := 0
+alloc REL_Y := 1
+alloc REL_WHEEL := 8
+
+alloc st := {fb: false, stride: 0, events: {}, root: "", dx: 0, dy: 0}
+
+proc number_in(path) {
+    alloc n := 0
+    alloc list := []
+    alloc digits := false
+    for c in read_file(path) {
+        alloc d := str_find("0123456789", c)
+        if d >= 0 {
+            n := n * 10 + d
+            digits := true
+        } elif digits {
+            append(list, n)
+            n := 0
+            digits := false
+        }
+    }
+    if digits { append(list, n) }
+    return list
+}
+
+# How large the screen is: [width, height]. `root` goes in front of every
+# path, which is how tests give the server devices of their own.
+proc size(root) {
+    st.root := root
+    alloc about := root + "/sys/class/graphics/fb0/"
+    alloc wanted := number_in(about + "virtual_size")
+    alloc bits := number_in(about + "bits_per_pixel")
+    if length(wanted) != 2 or length(bits) != 1 or bits[0] != 32 {
+        raise("the screen does not have 32 bits for each pixel")
+    }
+    alloc stride := number_in(about + "stride")
+    st.stride := length(stride) == 1 ? stride[0] : wanted[0] * 4
+    return wanted
+}
+
+proc open() {
+    st.fb := file_open(st.root + "/dev/fb0", "wb")
+    for name in read_dir(st.root + "/dev/input") {
+        if length(name) > 5 and name[:5] == "event" {
+            try {
+                alloc h := file_open(st.root + "/dev/input/" + name, "rb")
+                st.events[h] := true
+            } except e {
+                # not for us, or gone
+            }
+        }
+    }
+    return none
+}
+
+# What the server waits for.
+proc handles() {
+    alloc out := []
+    for name in dict_keys(st.events) {
+        append(out, int(name))
+    }
+    return out
+}
+
+proc has(h) {
+    return has_key(st.events, h)
+}
+
+# Something has happened: read what there is, and pass it on.
+proc read(h) {
+    alloc b := to_bytes([])
+    try { b := tcp_read(h, 64 * RECORD) } except e { }
+    if length(b) < RECORD {
+        # unplugged
+        dict_delete(st.events, h)
+        file_close(h)
+        return none
+    }
+    for i in 0..length(b) // RECORD {
+        alloc at := i * RECORD
+        # 16 bytes say when it was, then what kind, which one, and how much
+        alloc value := b[at + 20] | (b[at + 21] << 8) | (b[at + 22] << 16) | (b[at + 23] << 24)
+        news(b[at + 16] | (b[at + 17] << 8), b[at + 18] | (b[at + 19] << 8), value >= 0x80000000 ? value - 0x100000000 : value)
+    }
+    return none
+}
+
+proc news(kind, code, value) {
+    if kind == RELATIVE and code == REL_X {
+        st.dx := st.dx + value
+        return none
+    }
+    if kind == RELATIVE and code == REL_Y {
+        st.dy := st.dy + value
+        return none
+    }
+    # a movement is whole when something else comes
+    if st.dx != 0 or st.dy != 0 {
+        alloc [x, y] := input.place()
+        input.pointer(x + st.dx, y + st.dy)
+        st.dx := 0
+        st.dy := 0
+    }
+    if kind == RELATIVE and code == REL_WHEEL {
+        for i in 0..(abs(value) > 10 ? 10 : abs(value)) {
+            input.wheel(value > 0 ? 1 : -1)
+        }
+    } elif kind == KEY {
+        if code >= LEFT and code < LEFT + 3 {
+            alloc n := code == LEFT ? 1 : (code == LEFT + 1 ? 3 : 2)
+            if value != 2 { input.button(n, value == 1) }
+        } elif code > 0 and code < 248 {
+            input.key(code, value != 0)
+        }
+    }
+    return none
+}
+
+# Show the parts of the picture that changed, as whole rows: they lie one
+# after the other in memory, so that is one write for each part.
+proc present(parts) {
+    alloc px := screen.pixels()
+    alloc row := screen.width() * 4
+    for [_, y0, _, y1] in parts {
+        if st.stride == row {
+            file_seek(st.fb, y0 * row)
+            file_write(st.fb, px[y0 * row:y1 * row])
+        } else {
+            for y in y0..y1 {
+                file_seek(st.fb, y * st.stride)
+                file_write(st.fb, px[y * row:(y + 1) * row])
+            }
+        }
+    }
+    return none
+}
+
+proc close() {
+    for name in dict_keys(st.events) {
+        file_close(int(name))
+    }
+    if st.fb != false {
+        file_close(st.fb)
+    }
+    return none
+}

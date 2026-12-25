@@ -1,8 +1,8 @@
 # The OMG desktop
 
 Windows, sound and applications as ordinary OMG programs. They run on
-Linux today, and are written to run on [OMG OS](../os/README.md), where
-they will take the place of the desktop inside the kernel. Why it is
+Linux and on [OMG OS](../os/README.md), where they are going to take the
+place of the desktop inside the kernel. Why it is
 built this way: [ADR 4](../../docs/adr/0004-the-desktop-is-programs.md).
 What comes next: lane G of the [backlog](../../BACKLOG.md).
 
@@ -23,7 +23,7 @@ That opens a window with a desktop in it, and the web browser on that
 desktop. When it starts, the server prints a line such as
 
 ```
-DISPLAY=127.0.0.1:20 XAUTHORITY=/run/user/1000/omg-desktop/display-20
+DISPLAY=:20 XAUTHORITY=/run/user/1000/omg-desktop/display-20
 ```
 
 Programs that are started with these two variables open their windows
@@ -34,8 +34,10 @@ desktop.
 
 | Option | |
 | ------ | - |
-| `--window` | Show the screen in a window. Without it the picture stays in memory, which is for tests |
-| `--size WxH` | How large the screen is, 1024x768 unless said otherwise |
+| `--window` | Show the screen in a window |
+| `--screen` | Use the whole screen of the machine: `/dev/fb0`, and the mouse and keyboard in `/dev/input` |
+| | With neither, the picture stays in memory, which is for tests |
+| `--size WxH` | How large the screen is, 1024x768 unless said otherwise. With `--screen` the machine decides |
 | `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` or `fr` |
 | `--display N` | The number of the display; the first free one from 20 on |
 | `--script FILE` | Take mouse and keyboard from a file. [`script.omg`](server/script.omg) lists the steps |
@@ -48,11 +50,18 @@ and further back while Alt stays down; Alt+F4 closes; Alt+F10 fills the
 screen or comes back. Inside a window (`--window`) the desktop around it
 may keep some of these for itself.
 
+**On a bare screen** (`--screen`) there must be no other desktop, and the
+user has to be allowed to open `/dev/fb0` and `/dev/input/event*`; on
+Linux that is `root`, or the groups `video` and `input`. On OMG OS
+nothing is needed, and Ctrl+Alt+Backspace ends the server and brings the
+kernel's own desktop back.
+
 ### How it works
 
 The server answers the part of the X11 protocol that the runtime of a
-built OMG program uses (`src/runtime/x64/linux.omg`), on a TCP port of
-this machine. It is one process with one loop around `tcp_poll`.
+built OMG program uses (`src/runtime/x64/linux.omg`), on a socket in
+`/tmp/.X11-unix`, where programs look for it. It is one process with one
+loop around `tcp_poll`.
 
 | File | |
 | ---- | - |
@@ -67,6 +76,7 @@ this machine. It is one process with one loop around `tcp_poll`.
 | `keyboard.omg` | Keyboard layouts |
 | `clipboard.omg` | Copy and paste |
 | `output.omg` | Where the picture goes and the input comes from |
+| `devices.omg` | A bare screen, mouse and keyboard, as files with Linux's formats |
 | `script.omg` | The user made of text |
 
 - Every window has a picture of its own in memory. Only the parts of the
@@ -103,9 +113,12 @@ desktops on X11 share (EWMH):
 
 ### Limits
 
-- Linux only. It shows itself in a window of another desktop. Directly on
-  a screen (`/dev/fb0`, `/dev/input`) is the next step; it needs files in
-  `tcp_poll` (L21 in the backlog) and, for OMG OS, K18.
+- Linux and OMG OS only. `--screen` was tried on OMG OS in QEMU and with
+  made-up devices on Linux, never on the console of a real Linux machine
+  or on real hardware. It needs 32 bits for each pixel.
+- With `--screen`, a mouse or keyboard that is plugged in later is not
+  noticed, and touchpads and touch screens that say where the finger is,
+  not how it moved, do nothing.
 - Other people's X11 programs do not run on it: there are no windows
   inside windows, no drawing by the server, no fonts and no extensions.
 - As on X11, every program that is let in can see the titles of all
@@ -113,20 +126,19 @@ desktops on X11 share (EWMH):
 - One screen, at one size that is set at the start, 96 dots to an inch.
 - Four keyboard layouts, and no dead keys: `´` followed by `e` is two
   characters.
-- Until programs can listen on a socket with a path (L21), any user of
-  the same machine can reach the port, though not get in.
 
 ### Speed
 
 `window_draw` in a loop from one built program, December 2026, on 4
 processors of a shared cloud machine, no KVM, compared with Xvfb, the X
-server written in C that is used for tests:
+server written in C that is used for tests. Lowest and highest of five
+and of two runs:
 
 | Window | OMG | Xvfb |
 | ------ | --- | ---- |
-| 320 x 200 | 4,767 pictures a second | 5,177 |
-| 800 x 600 | 604 | 599 |
-| 1000 x 700 | 372 | 424 |
+| 320 x 200 | 4,557 to 5,270 pictures a second | 5,030 to 5,149 |
+| 800 x 600 | 438 to 569 | 619 to 633 |
+| 1000 x 700 | 322 to 389 | 452 to 455 |
 
 With nothing to do it uses no processor time that could be measured in
 five seconds, and 5 MB of memory at 1024 x 768.
