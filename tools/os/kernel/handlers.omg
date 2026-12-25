@@ -14,8 +14,9 @@
 # wait. When there is no memory for the page of the stack, the signal waits, and
 # signals_make_room does something about that at the end of the next system call.
 #
-# There is one of each signal at most: a second one that comes while the first
-# still waits is lost. On Linux that is so for the first 31 only.
+# Of the first 31 signals one of each waits at most: a second one that comes while the
+# first still waits is lost. Those from 32 on form a queue, and each brings what its
+# sender said (signal_queue).
 
 # P_SIGNALS: for each signal the struct sigaction that Linux has, 32 bytes, and
 # behind them, also 32 bytes for each, what is known of the one that waits. All
@@ -31,6 +32,13 @@ alloc ABOUT_PID        := 4
 alloc ABOUT_UID        := 8
 alloc ABOUT_STATUS     := 12              # SIGCHLD: the exit code or the signal
 alloc ABOUT_VALUE      := 16              # an address, the sender's value, or a child's two times
+alloc ABOUT_MORE       := 24              # the first of those that came after it, see signal_queue
+
+alloc QUEUED_NEXT      := 0
+alloc QUEUED_ABOUT     := 8               # as above, up to ABOUT_MORE
+alloc QUEUED_SIZE      := 32
+alloc QUEUED_ONE       := 1024            # so many wait of one signal
+alloc QUEUED_ALL       := 16384           # and in the whole system
 
 alloc SIGNALS_ABOUT    := 2048
 alloc SIGNALS_PENDING  := 4096            # those for the program, whichever thread takes them
@@ -64,8 +72,81 @@ proc signal_about(p, sig) {
     return __peek64(p + P_SIGNALS) + SIGNALS_ABOUT + (sig - 1) * ACT_SIZE
 }
 
+# One more of a signal that waits already. Interrupts are off. Returns 0, or -EAGAIN when
+# there are too many.
+alloc signals_queued   := 0
+
+proc signal_queue(about, code, pid, uid, status, value) {
+    alloc last := about + ABOUT_MORE - QUEUED_NEXT
+    alloc n := 1
+    loop __peek64(last + QUEUED_NEXT) != 0 {
+        last := __peek64(last + QUEUED_NEXT)
+        n += 1
+    }
+    alloc new := 0
+    if n < QUEUED_ONE and signals_queued < QUEUED_ALL { new := kmalloc(QUEUED_SIZE) }
+    if new == 0 {
+        return 0 - EAGAIN
+    }
+    signals_queued += 1
+    __poke64(new + QUEUED_NEXT, 0)
+    __poke64(last + QUEUED_NEXT, new)
+    return about_put(new + QUEUED_ABOUT, code, pid, uid, status, value)
+}
+
+proc about_put(about, code, pid, uid, status, value) {
+    __poke32(about + ABOUT_CODE, code)
+    __poke32(about + ABOUT_PID, pid)
+    __poke32(about + ABOUT_UID, uid)
+    __poke32(about + ABOUT_STATUS, status)
+    __poke64(about + ABOUT_VALUE, value)
+    return 0
+}
+
+# The next one of the queue takes the place of the one that waited. Returns whether there
+# was one. Interrupts are off.
+proc signal_next(about) {
+    alloc next := __peek64(about + ABOUT_MORE)
+    if next == 0 {
+        return 0
+    }
+    __memcpy(about, next + QUEUED_ABOUT, ABOUT_MORE)
+    __poke64(about + ABOUT_MORE, __peek64(next + QUEUED_NEXT))
+    signals_queued -= 1
+    kfree(next)
+    return 1
+}
+
+# Nobody will ask for the signals from 32 on in `bits` any more. `abouts` has what is
+# known of all 64.
+proc signals_unqueue(abouts, bits) {
+    alloc sig := 32
+    loop sig <= 64 and abouts != 0 {
+        if (bits & sig_bit(sig)) != 0 {
+            alloc flags := hal_irq_save()
+            loop signal_next(abouts + (sig - 1) * ACT_SIZE) != 0 { }
+            hal_irq_restore(flags)
+        }
+        sig += 1
+    }
+    return 0
+}
+
+# What a program had, or was about to have.
+proc signals_free(p) {
+    alloc all := __peek64(p + P_SIGNALS)
+    signals_unqueue(__peek64(p + P_ABOUT), -1)
+    if all != 0 { signals_unqueue(all + SIGNALS_ABOUT, -1) }
+    kfree(__peek64(p + P_ABOUT))
+    return kfree(all)
+}
+
 proc signal_taken(p, sig) {
     alloc flags := hal_irq_save()
+    if signal_next(signal_about(p, sig)) != 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
     alloc set := p + P_PENDING
     if (__peek64(set) & sig_bit(sig)) == 0 { set := __peek64(p + P_SIGNALS) + SIGNALS_PENDING }
     __poke64(set, __peek64(set) & (-1 ^ sig_bit(sig)))
@@ -86,12 +167,22 @@ proc signal_first(set) {
     return 0
 }
 
+# The same of those that wait for `p` and are in `wanted`: first what is for this thread
+# alone, as on Linux.
+proc signal_next_for(p, wanted) {
+    alloc sig := signal_first(__peek64(p + P_PENDING) & wanted)
+    if sig == 0 { sig := signal_first(pending_for(p) & wanted) }
+    return sig
+}
+
 # None of the signals in `bits` waits any more, for no thread. Interrupts are off.
 proc signals_drop(p, bits) {
     alloc set := __peek64(p + P_SIGNALS) + SIGNALS_PENDING
     __poke64(set, __peek64(set) & (-1 ^ bits))
+    signals_unqueue(__peek64(p + P_SIGNALS) + SIGNALS_ABOUT, bits)
     alloc t := __peek64(p + P_LEAD)
     loop t != 0 {
+        signals_unqueue(__peek64(t + P_ABOUT), bits)
         __poke64(t + P_PENDING, __peek64(t + P_PENDING) & (-1 ^ bits))
         t := __peek64(t + P_NEXT_THREAD)
     }
@@ -298,9 +389,9 @@ proc sys_sigqueue(me, pid, tid, sig, uinfo) {
         if user_may_touch(me, p) == 0 {
             r := 0 - EPERM
         } elif sig != 0 and tid != 0 {
-            signal_thread(p, sig, code, __peek32(buf + 16), __peek32(buf + 20), __peek64(buf + 24))
+            r := signal_thread(p, sig, code, __peek32(buf + 16), __peek32(buf + 20), __peek64(buf + 24))
         } elif sig != 0 {
-            signal_send(p, sig, code, __peek32(buf + 16), __peek32(buf + 20), 0, __peek64(buf + 24))
+            r := signal_send(p, sig, code, __peek32(buf + 16), __peek32(buf + 20), 0, __peek64(buf + 24))
         }
     }
     hal_irq_restore(flags)
@@ -768,13 +859,13 @@ proc signals_after_call(p, nr, r) {
 }
 
 # The program of `frame` is about to run, and a signal waits or a call was cut
-# short. Signals have their effect in the order of their numbers, which means that
-# the handler of the last one runs first. One that stops the program leaves the
+# short. Signals have their effect in the order of signal_next_for, which means that the
+# handler of the last one runs first. One that stops the program leaves the
 # rest for when it goes on. Interrupts are off.
 proc signals_on_return(p, frame) {
     alloc more := 1
     loop more != 0 and __peek64(p + P_KILL) == 0 {
-        alloc sig := signal_first(pending_for(p) & (-1 ^ __peek64(p + P_BLOCKED)))
+        alloc sig := signal_next_for(p, -1 ^ __peek64(p + P_BLOCKED))
         if sig == 0 {
             more := 0
         } elif (caught_by(p) & sig_bit(sig)) == 0 {
