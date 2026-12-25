@@ -42,6 +42,13 @@ alloc ATA_STAT          := 0x1F7
 alloc ATA_CMD           := 0x1F7
 alloc ATA_CTRL          := 0x3F6
 
+alloc ATA_READ          := 0x20
+alloc ATA_WRITE         := 0x30
+alloc ATA_READ_MULTIPLE := 0xC4
+alloc ATA_WRITE_MULTIPLE := 0xC5
+alloc ATA_SET_MULTIPLE  := 0xC6
+alloc ATA_WHO           := 0xEC          # IDENTIFY DEVICE
+
 alloc ATA_SR_ERR        := 0x01
 alloc ATA_SR_DRQ        := 0x08
 alloc ATA_SR_DF         := 0x20
@@ -83,6 +90,7 @@ alloc mouse_wheel       := 0
 
 alloc ata_present       := 0
 alloc ata_lock          := 0
+alloc ata_block         := 1             # sectors for each time the disk asks
 alloc ata_lost          := 0             # flushes that failed: see disk_flush
 
 # === PS/2 Keyboard Driver (IRQ 1) ===========================================
@@ -588,7 +596,10 @@ proc ata_ready() {
         udelay(10)
         __outb(ATA_CTRL, 0x02)
         udelay(2000)
-        return ata_wait_not_bsy(ATA_FLUSH_US)
+        if ata_wait_not_bsy(ATA_FLUSH_US) == 0 {
+            return 0
+        }
+        return ata_set_block(ata_block)          # the reset may have undone it
     }
     return 1
 }
@@ -615,6 +626,48 @@ proc ata_release() {
     return 0
 }
 
+# Have the disk move n sectors each time it asks. Without this it asks for
+# every sector, and a disk that writes each part by itself is slow then.
+proc ata_set_block(n) {
+    if n <= 1 {
+        return 1
+    }
+    __outb(ATA_DRV, 0xE0)
+    ata_delay400()
+    __outb(ATA_SECCNT, n)
+    __outb(ATA_CMD, ATA_SET_MULTIPLE)
+    ata_delay400()
+    if ata_wait_not_bsy(ATA_LIMIT_US) == 0 {
+        return 0
+    }
+    return (__inb(ATA_STAT) & (ATA_SR_ERR | ATA_SR_DF)) == 0
+}
+
+# Ask the disk how many sectors it can move at a time, and set it to that. One
+# that does not say, or that refuses, gets one at a time. Returns 0 if it is no
+# disk: a CD drive refuses the question.
+proc ata_ask() {
+    ata_block := 1
+    __outb(ATA_DRV, 0xE0)
+    ata_delay400()
+    __outb(ATA_CMD, ATA_WHO)
+    ata_delay400()
+    if ata_wait_drq() == 0 {
+        return 0
+    }
+    alloc most := 0
+    alloc w := 0
+    loop w < 256 {
+        alloc v := __inw(ATA_DATA)
+        if w == 47 { most := v & 0xFF }
+        w += 1
+    }
+    if most > 1 and ata_set_block(most) != 0 {
+        ata_block := most
+    }
+    return 1
+}
+
 proc ata_init() {
     ata_present := 0
     ata_lock    := 0
@@ -633,58 +686,91 @@ proc ata_init() {
     if ata_wait_not_bsy(1_000_000) == 0 {
         return 0
     }
-    ata_present := 1
-    return 1
+    ata_present := ata_ask()
+    return ata_present
 }
 
-proc ata_read_sectors(lba, count, buf) {
+# Move sectors between the disk and memory, up to ata_block of them each time
+# the disk asks for data or has some ready.
+proc ata_move(lba, count, buf, writing) {
     if ata_present == 0 or count <= 0 or buf == 0 {
         return 0
     }
     ata_acquire()
-    alloc cur_lba := lba
-    alloc rem := count
-    alloc dst := buf
-
-    loop rem > 0 {
-        alloc chunk := rem
-        if chunk > 128 {
-            chunk := 128
-        }
-        if ata_ready() == 0 {
+    alloc cmd := ATA_READ
+    if writing != 0 { cmd := ATA_WRITE }
+    if ata_block > 1 {
+        cmd := ATA_READ_MULTIPLE
+        if writing != 0 { cmd := ATA_WRITE_MULTIPLE }
+    }
+    alloc done := 0
+    loop done < count {
+        alloc chunk := count - done
+        if chunk > 128 { chunk := 128 }
+        if ata_move_chunk(lba + done, chunk, buf + done * 512, cmd, writing) == 0 {
             ata_release()
             return 0
         }
-        __outb(ATA_DRV, 0xE0 | (__lsr(cur_lba, 24) & 0x0F))
-        ata_delay400()
-        __outb(ATA_ERR, 0)
-        __outb(ATA_SECCNT, chunk & 0xFF)
-        __outb(ATA_LBA0, cur_lba & 0xFF)
-        __outb(ATA_LBA1, __lsr(cur_lba, 8) & 0xFF)
-        __outb(ATA_LBA2, __lsr(cur_lba, 16) & 0xFF)
-        __outb(ATA_CMD, 0x20)
-
-        alloc s := 0
-        loop s < chunk {
-            ata_delay400()
-            if ata_wait_drq() == 0 {
-                ata_release()
-                return 0
-            }
-            alloc w := 0
-            loop w < 256 {
-                __poke16(dst + w * 2, __inw(ATA_DATA))
-                w += 1
-            }
-            dst += 512
-            s += 1
-        }
-        cur_lba += chunk
-        rem -= chunk
+        done += chunk
     }
-
     ata_release()
     return 1
+}
+
+# One command: up to 255 sectors.
+proc ata_move_chunk(lba, chunk, buf, cmd, writing) {
+    if ata_ready() == 0 {
+        return 0
+    }
+    __outb(ATA_DRV, 0xE0 | (__lsr(lba, 24) & 0x0F))
+    ata_delay400()
+    __outb(ATA_ERR, 0)
+    __outb(ATA_SECCNT, chunk)
+    __outb(ATA_LBA0, lba & 0xFF)
+    __outb(ATA_LBA1, __lsr(lba, 8) & 0xFF)
+    __outb(ATA_LBA2, __lsr(lba, 16) & 0xFF)
+    __outb(ATA_CMD, cmd)
+
+    alloc at := buf
+    alloc left := chunk
+    loop left > 0 {
+        alloc now := ata_block
+        if now > left { now := left }
+        ata_delay400()
+        if ata_wait_drq() == 0 {
+            return 0
+        }
+        alloc end := at + now * 512
+        if writing != 0 {
+            loop at < end {
+                __outw(ATA_DATA, __peek16(at))
+                at += 2
+            }
+        } else {
+            loop at < end {
+                __poke16(at, __inw(ATA_DATA))
+                at += 2
+            }
+        }
+        left -= now
+    }
+    if writing != 0 {
+        ata_delay400()
+        if ata_wait_not_bsy(ATA_LIMIT_US) == 0 {
+            return 0
+        }
+        return (__inb(ATA_STAT) & (ATA_SR_ERR | ATA_SR_DF)) == 0
+    }
+    return 1
+}
+
+proc ata_read_sectors(lba, count, buf) {
+    return ata_move(lba, count, buf, 0)
+}
+
+# The data may still be in the disk's cache when this returns: see ata_flush.
+proc ata_write_sectors(lba, count, buf) {
+    return ata_move(lba, count, buf, 1)
 }
 
 # Have the disk write out its cache. This may take it seconds.
@@ -707,64 +793,4 @@ proc ata_flush() {
     }
     ata_release()
     return ok
-}
-
-# The data may still be in the disk's cache when this returns: see ata_flush.
-proc ata_write_sectors(lba, count, buf) {
-    if ata_present == 0 or count <= 0 or buf == 0 {
-        return 0
-    }
-    ata_acquire()
-    alloc cur_lba := lba
-    alloc rem := count
-    alloc src := buf
-
-    loop rem > 0 {
-        alloc chunk := rem
-        if chunk > 128 {
-            chunk := 128
-        }
-        if ata_ready() == 0 {
-            ata_release()
-            return 0
-        }
-        __outb(ATA_DRV, 0xE0 | (__lsr(cur_lba, 24) & 0x0F))
-        ata_delay400()
-        __outb(ATA_ERR, 0)
-        __outb(ATA_SECCNT, chunk & 0xFF)
-        __outb(ATA_LBA0, cur_lba & 0xFF)
-        __outb(ATA_LBA1, __lsr(cur_lba, 8) & 0xFF)
-        __outb(ATA_LBA2, __lsr(cur_lba, 16) & 0xFF)
-        __outb(ATA_CMD, 0x30)
-
-        alloc s := 0
-        loop s < chunk {
-            ata_delay400()
-            if ata_wait_drq() == 0 {
-                ata_release()
-                return 0
-            }
-            alloc w := 0
-            loop w < 256 {
-                __outw(ATA_DATA, __peek16(src + w * 2))
-                w += 1
-            }
-            src += 512
-            s += 1
-        }
-
-        if ata_wait_not_bsy(ATA_LIMIT_US) == 0 {
-            ata_release()
-            return 0
-        }
-        if (__inb(ATA_STAT) & (ATA_SR_ERR | ATA_SR_DF)) != 0 {
-            ata_release()
-            return 0
-        }
-        cur_lba += chunk
-        rem -= chunk
-    }
-
-    ata_release()
-    return 1
 }

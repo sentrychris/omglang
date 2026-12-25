@@ -699,6 +699,16 @@ osb_wait '^\[TERM\] Saved' && osb_type "cat slow.txt" && osb_wait '^\[TERM\] pat
 assert_eq "a disk that takes its time is waited for" "0" "$?"
 osb_stop
 
+# A CD drive where the first disk would be, and the system on the second channel.
+head -c 1048576 /dev/zero > "$OSB_W/cd.iso"
+osb_start cd - -snapshot -drive if=none,id=cd,format=raw,media=cdrom,file="$OSB_W/cd.iso" \
+    -device ide-cd,drive=cd,bus=ide.0,unit=0 \
+    -drive if=none,id=hd,format=raw,file="$osb_img" -device ide-hd,drive=hd,bus=ide.1,unit=0,bootindex=1
+osb_wait '^\[OMG-OS\] Desktop ready'
+assert_eq "a CD drive is not taken for a disk" "0 0" \
+    "$? $(grep -c '^\[OMG-OS\] Disk 0' "$OSB_LOG")"
+osb_stop
+
 # === SATA ===================================================================
 section "OMG-OS: SATA disks (AHCI)"
 
