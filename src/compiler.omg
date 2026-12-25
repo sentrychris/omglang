@@ -1609,20 +1609,22 @@ proc parse_power(i) {
 }
 
 # The parameters of a proc and, behind them, what it returns. Gives the
-# names, the index of the token after it, and the types that are written:
-# false when there is none, else [{parameter: type}, type of the result
-# or false].
+# names, the index of the token after it, and what else is written: false
+# when there is nothing, else [{parameter: type}, type of the result or
+# false, the default values of the last parameters].
 proc parse_params(i) {
     alloc j := expect("LPAREN", i)
     j := skip_newlines(j)
     alloc params := []
     alloc types := {}
     alloc typed := false
+    alloc defaults := []
     loop tok_kind(j) != "RPAREN" {
         if tok_kind(j) != "ID" {
             syntax_error("Expected parameter name", j)
         }
         alloc name := tok_val(j)
+        alloc at := j
         append(params, name)
         j := skip_newlines(j + 1)
         if tok_kind(j) == "COLON" {
@@ -1630,6 +1632,13 @@ proc parse_params(i) {
             types[name] := t[0]
             typed := true
             j := skip_newlines(t[1])
+        }
+        if tok_kind(j) == "ASSIGN" {
+            alloc value := parse_expr(skip_newlines(j + 1))
+            append(defaults, value[0])
+            j := skip_newlines(value[1])
+        } elif length(defaults) > 0 {
+            syntax_error("'" + name + "' needs a default value too, as a parameter before it has one", at)
         }
         if tok_kind(j) != "COMMA" {
             break
@@ -1644,7 +1653,7 @@ proc parse_params(i) {
         typed := true
         j := r[1]
     }
-    return [params, j, typed ? [types, result] : false]
+    return [params, j, typed or length(defaults) > 0 ? [types, result, defaults] : false]
 }
 
 # --- Types --------------------------------------------------------------------
@@ -2770,6 +2779,10 @@ alloc cc_loaded_modules := {}
 # this to reject mismatched argument counts at compile time — preventing
 # operand-stack leaks at the cost of catching the bug where it lives.
 alloc cc_proc_arity := {}
+
+# The default values of its last parameters, for each of those procs that
+# have some (see cc_compile_shorter).
+alloc cc_proc_defaults := {}
 
 # Safe static import aliases in the current file (dict: alias -> "always"
 # or "top_only"), and the active static imports already initialized in
@@ -5382,12 +5395,14 @@ proc compile_expr(node) {
             cc_module_counter := cc_module_counter + 1
             mangled := "__mod_" + cc_module_counter + "__" + anon_name
         }
-        cc_proc_arity[mangled] := length(params)
-        alloc body_pair := compile_function_body(params, body, length(node) > 4 ? node[4] : false, "")
+        alloc sig := length(node) > 4 ? node[4] : false
+        cc_set_arity(mangled, params, sig)
+        alloc body_pair := compile_function_body(params, body, sig, "")
         alloc body_code := body_pair[0]
         alloc body_lines := body_pair[1]
         alloc fn_file_idx := cc_current_file_idx
         append(cc_pending_funcs, [mangled, params, body_code, body_lines, fn_file_idx])
+        cc_compile_shorter(mangled, nested ? anon_name : false, params, sig, "", node[3])
         if nested {
             cc_declare_local(anon_name)
         }
@@ -5403,6 +5418,7 @@ proc compile_expr(node) {
             return false
         }
         if cc_in_function_scope(node[1]) == false {
+            cc_check_waiting(node[1])
             cc_check_not_declared_later(node[1])
         }
         cc_emit(["LOAD", cc_resolve_load(node[1])])
@@ -5756,38 +5772,28 @@ proc compile_expr(node) {
                 if nested_key != false {
                     cc_check_direct_call_arity(cname, nested_key, length(args), cc_current_line)
                 }
+                cc_check_waiting(cname)
                 cc_emit(["LOAD", cc_resolve_load(cname)])
-                alloc i := 0
                 alloc n := length(args)
-                loop i < n {
-                    compile_expr(args[i])
-                    i := i + 1
+                if cc_compile_args(args, nested_key) == nested_key and nested_key != false {
+                    n := cc_proc_arity[nested_key]
                 }
                 cc_emit(["CALL_VALUE", n])
                 return false
             }
+            cc_check_waiting(cname)
             cc_check_not_declared_later(cname)
             alloc resolved_call_name := cc_resolve_call_name(cname)
             cc_check_direct_call_arity(cname, resolved_call_name, length(args), cc_current_line)
-            alloc i := 0
-            alloc n := length(args)
-            loop i < n {
-                compile_expr(args[i])
-                i := i + 1
-            }
-            cc_emit(["CALL", resolved_call_name])
+            alloc target := cc_compile_args(args, resolved_call_name)
+            cc_emit(["CALL", target])
             return false
         }
         alloc static_target := cc_resolve_static_import_call(callee, length(args))
         if static_target != false {
-            alloc i := 0
-            alloc n := length(args)
-            loop i < n {
-                compile_expr(args[i])
-                i := i + 1
-            }
+            alloc target := cc_compile_args(args, static_target)
             cc_current_line := cc_node_line(node)
-            cc_emit(["CALL", static_target])
+            cc_emit(["CALL", target])
             return false
         }
         # value.name(...) looks the name up when it calls, so that a method
@@ -6085,9 +6091,16 @@ proc cc_collect_proc_arity(ast) {
     loop i < n {
         alloc s := ast[i]
         if s[0] == "func" {
-            cc_proc_arity[cc_mangle(s[1])] := length(s[2])
+            cc_set_arity(cc_mangle(s[1]), s[2], length(s) > 5 ? s[5] : false)
         }
         i := i + 1
+    }
+}
+
+proc cc_set_arity(mangled, params, sig) {
+    cc_proc_arity[mangled] := length(params)
+    if sig != false and length(sig[2]) > 0 {
+        cc_proc_defaults[mangled] := sig[2]
     }
 }
 
@@ -6105,12 +6118,23 @@ proc cc_lookup_proc_arity(mangled) {
 # callee's declared parameter count. Mirrors the Rust compiler's
 # `check_direct_call_arity` so both frontends produce identical errors.
 proc cc_check_direct_call_arity(bare_name, resolved, got, line) {
-    alloc expected := cc_lookup_proc_arity(resolved)
-    if expected == -1 { return false }
-    if got == expected { return false }
-    alloc plural := "s"
-    if expected == 1 { plural := "" }
-    panic("SyntaxError: function '" + bare_name + "' expects " + expected + " argument" + plural + ", got " + got + " on line " + line + " in " + cc_current_file)
+    if cc_lookup_proc_arity(resolved) == -1 or cc_takes(resolved, got) { return false }
+    panic("SyntaxError: function '" + bare_name + "' expects " + cc_expected(resolved) + ", got " + got + " on line " + line + " in " + cc_current_file)
+}
+
+# Can the proc be called with this many arguments?
+proc cc_takes(mangled, got) {
+    alloc most := cc_proc_arity[mangled]
+    return got == most or got < most and has_key(cc_proc_defaults, mangled) and got >= most - length(cc_proc_defaults[mangled])
+}
+
+# "2 arguments", "1 to 3 arguments"
+proc cc_expected(mangled) {
+    alloc most := cc_proc_arity[mangled]
+    if has_key(cc_proc_defaults, mangled) {
+        return (most - length(cc_proc_defaults[mangled])) + " to " + most + " arguments"
+    }
+    return most + " argument" + (most == 1 ? "" : "s")
 }
 
 proc cc_find_loaded(resolved) {
@@ -6239,11 +6263,18 @@ proc cc_count_top_decls(node, counts) {
     return false
 }
 
+proc cc_collect_assigns_defaults(node, at, assigned) {
+    if length(node) > at {
+        for value in node[at][2] { cc_collect_assigns_expr(value, assigned) }
+    }
+}
+
 # Walk expressions to find reassignments inside anonymous procs.
 proc cc_collect_assigns_expr(node, assigned) {
     alloc kind := node[0]
     if kind == "anon_func" {
         cc_collect_assigns(node[2], assigned)
+        cc_collect_assigns_defaults(node, 4, assigned)
         return false
     }
     if kind == "list" or kind == "fstr" or kind == "format" {
@@ -6482,6 +6513,7 @@ proc cc_collect_assigns(node, assigned) {
     }
     if kind == "func" {
         cc_collect_assigns(node[3], assigned)
+        cc_collect_assigns_defaults(node, 5, assigned)
         return false
     }
     if kind == "class" {
@@ -6507,6 +6539,7 @@ proc cc_collect_assigns(node, assigned) {
         cn := length(cms)
         loop ci < cn {
             cc_collect_assigns(cms[ci][2], assigned)
+            cc_collect_assigns_defaults(cms[ci], 4, assigned)
             ci := ci + 1
         }
         alloc sms := node[6]
@@ -6514,6 +6547,7 @@ proc cc_collect_assigns(node, assigned) {
         cn := length(sms)
         loop ci < cn {
             cc_collect_assigns(sms[ci][2], assigned)
+            cc_collect_assigns_defaults(sms[ci], 4, assigned)
             ci := ci + 1
         }
         return false
@@ -6837,8 +6871,7 @@ proc cc_resolve_static_import_call(callee, argc) {
         return false
     }
     alloc mangled := info[0] + member
-    alloc expected := cc_lookup_proc_arity(mangled)
-    if expected == -1 or argc != expected {
+    if cc_lookup_proc_arity(mangled) == -1 or cc_takes(mangled, argc) == false {
         return false
     }
     return mangled
@@ -7805,17 +7838,18 @@ proc cc_compile_named_closure(base_name, params, body, line, sig, shown) {
         cc_module_counter := cc_module_counter + 1
         mangled := "__mod_" + cc_module_counter + "__" + base_name
     }
-    cc_proc_arity[mangled] := length(params)
+    cc_set_arity(mangled, params, sig)
     alloc body_pair := compile_function_body(params, body, sig, shown)
     alloc body_code := body_pair[0]
     alloc body_lines := body_pair[1]
     alloc fn_file_idx := cc_current_file_idx
     append(cc_pending_funcs, [mangled, params, body_code, body_lines, fn_file_idx])
+    cc_compile_shorter(mangled, nested ? base_name : false, params, sig, shown, line)
     cc_declare_local(base_name)
     cc_current_line := line
     cc_emit(["MAKE_FUNC", mangled])
     cc_emit(["LOAD", cc_resolve_load(base_name)])
-    return false
+    return mangled
 }
 
 proc cc_compile_class(stmt) {
@@ -7970,6 +8004,7 @@ proc cc_compile_class(stmt) {
     alloc has_init := false
     alloc init_raw_var := ""
     alloc init_params := []
+    alloc init_defaults := 0
     alloc init_line := line
     alloc mi := 0
     alloc mn := length(inst_methods)
@@ -8002,6 +8037,7 @@ proc cc_compile_class(stmt) {
             has_init := true
             init_raw_var := raw_var
             init_params := m_params
+            init_defaults := length(im) > 4 ? length(im[4][2]) : 0
             init_line := m_line
         } else {
             cc_emit(["STORE_ATTR", m_name])
@@ -8072,7 +8108,13 @@ proc cc_compile_class(stmt) {
         ], init_line]
         cc_current_line := init_line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", new_params, new_body, init_line, false, "")
+        alloc maker := cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", new_params, new_body, init_line, false, "")
+        # With fewer arguments the init works out the rest.
+        for given in length(new_params) - init_defaults..length(new_params) {
+            new_body[1][1][1][2] := init_call_args[0:given]
+            alloc made := compile_function_body(new_params[0:given], new_body, false, "")
+            append(cc_pending_funcs, [maker + "$" + given, new_params[0:given], made[0], made[1], cc_current_file_idx])
+        }
         cc_current_line := init_line
         cc_emit(["STORE_ATTR", "__new__"])
     } elif parent_var != false {
@@ -8675,10 +8717,11 @@ proc compile_stmt(stmt) {
         alloc mangled := cc_mangle(name)
         alloc own_scope := false
         alloc own_name := true
+        alloc sig := length(stmt) > 5 ? stmt[5] : false
         if nested {
             cc_module_counter := cc_module_counter + 1
             mangled := "__mod_" + cc_module_counter + "__" + name
-            cc_proc_arity[mangled] := length(params)
+            cc_set_arity(mangled, params, sig)
             # Declared in the enclosing scope *before* the body is
             # compiled, so the proc's own name is a value binding inside
             # its body: a recursive call becomes LOAD + CALL_VALUE and
@@ -8693,20 +8736,37 @@ proc compile_stmt(stmt) {
             own_scope[name] := true
             append(cc_nested_procs, [name, mangled, length(cc_local_scopes)])
         }
-        alloc body_pair := compile_function_body(params, body, length(stmt) > 5 ? stmt[5] : false, name)
-        if nested {
-            cc_nested_procs := cc_nested_procs[0:length(cc_nested_procs) - 1]
-        }
+        alloc body_pair := compile_function_body(params, body, sig, name)
         alloc body_code := body_pair[0]
         alloc body_lines := body_pair[1]
         alloc fn_file_idx := cc_current_file_idx
         append(cc_pending_funcs, [mangled, params, body_code, body_lines, fn_file_idx])
+        if nested {
+            own_scope[name] := name + "$"
+            cc_compile_shorter(mangled, name, params, sig, name, stmt[4])
+            own_scope[name] := true
+            cc_nested_procs := cc_nested_procs[0:length(cc_nested_procs) - 1]
+        } else {
+            cc_compile_shorter(mangled, false, params, sig, name, stmt[4])
+        }
         cc_current_line := stmt[4]
         cc_emit(["MAKE_FUNC", mangled])
         if own_name != true {
             own_scope[name] := own_name
             cc_emit(["LOAD", name])
             cc_emit(["STORE_LOCAL", own_name])
+        }
+        return false
+    }
+    if kind == "pass_on" {
+        # The end of what cc_compile_shorter makes.
+        if stmt[2] != false { cc_emit(["LOAD", stmt[2] + "$"]) }
+        for param in stmt[3] { cc_emit(["LOAD", cc_resolve_load(param)]) }
+        if stmt[2] == false {
+            cc_emit(["TCALL", stmt[1]])
+        } else {
+            cc_emit(["CALL_VALUE", length(stmt[3])])
+            cc_emit_simple("RET")
         }
         return false
     }
@@ -8738,31 +8798,20 @@ proc compile_stmt(stmt) {
                 cc_check_not_declared_later(cname)
                 alloc resolved_tcall_name := cc_resolve_call_name(cname)
                 cc_check_direct_call_arity(cname, resolved_tcall_name, length(args), cc_current_line)
-                alloc i := 0
-                alloc n := length(args)
-                loop i < n {
-                    compile_expr(args[i])
-                    i := i + 1
-                }
+                alloc target := cc_compile_args(args, resolved_tcall_name)
                 # Drain any open SETUP_EXCEPT blocks before transferring
                 # control out of this function.
                 cc_emit_pop_blocks(cc_try_depth)
-                cc_emit(["TCALL", resolved_tcall_name])
+                cc_emit(["TCALL", target])
                 return false
             }
         }
         if expr[0] == "call" and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
             alloc static_tcall := cc_resolve_static_import_call(expr[1], length(expr[2]))
             if static_tcall != false and cc_result_fits(static_tcall, false) {
-                alloc args := expr[2]
-                alloc i := 0
-                alloc n := length(args)
-                loop i < n {
-                    compile_expr(args[i])
-                    i := i + 1
-                }
+                alloc target := cc_compile_args(expr[2], static_tcall)
                 cc_current_line := cc_node_line(stmt)
-                cc_emit(["TCALL", static_tcall])
+                cc_emit(["TCALL", target])
                 return false
             }
         }
@@ -8975,6 +9024,96 @@ proc compile_function_body(params, body, sig, name) {
     cc_finally_stack := saved_finally_stack
     cc_skip_top_dup_check := saved_skip_top_dup
     return [out_code, out_lines]
+}
+
+# --- Default values -----------------------------------------------------------
+#
+# proc f(a, b := 10, c := a + b) is compiled as f(a, b, c), which knows
+# nothing of its default values, and one more proc for each smaller number
+# of arguments: f$1(a) gives b and c their values and ends with a call of f.
+# So they are worked out by each call that needs them, and a call with all
+# arguments costs what it always did. The compiler calls f$1 where it knows
+# what it calls. For the value of a proc, whoever calls it looks for the
+# proc of that name when the number of arguments is another one.
+#
+# `nested` is the plain name of a proc inside of another one, or false. Its
+# value has the variables it captured, so f$1 has to call the value that was
+# called itself: that is the variable f$ in there.
+
+# What the values that are being compiled cannot use: [scope, names].
+alloc cc_waiting := []
+
+proc cc_compile_shorter(mangled, nested, params, sig, shown, line) {
+    if sig == false or length(sig[2]) == 0 { return false }
+    alloc all := length(params)
+    alloc least := all - length(sig[2])
+    for given in least..all {
+        alloc stmts := []
+        alloc types := {}
+        alloc names := {}
+        alloc last := all       # the last value that is not simply written out
+        loop last > given and cc_is_literal(sig[2][last - 1 - least]) { last := last - 1 }
+        # What a value is worked out from has the type that is written. The
+        # rest is tested as the proc itself begins.
+        if last > given { types := sig[0] }
+        for i in given..all {
+            alloc value := sig[2][i - least]
+            alloc at := cc_node_line(value)
+            if i + 1 < last and has_key(types, params[i]) {
+                append(stmts, ["decl", params[i], value, at, types[params[i]], at])
+            } else {
+                append(stmts, ["decl", params[i], value, at])
+            }
+            names[params[i]] := true
+        }
+        append(stmts, ["pass_on", mangled, nested, params, line])
+        append(cc_waiting, [length(cc_local_scopes), names])
+        alloc made := compile_function_body(params[0:given], ["block", stmts, line], [{name: type for name, type in types if name in params[0:given]}, false, []], shown)
+        list_pop(cc_waiting)
+        append(cc_pending_funcs, [mangled + "$" + given, params[0:given], made[0], made[1], cc_current_file_idx])
+    }
+    return false
+}
+
+# A default value can use the parameters before its own, and no later one.
+proc cc_check_waiting(name) {
+    for waiting in cc_waiting {
+        if has_key(waiting[1], name) == false { continue }
+        alloc known := false
+        for i in waiting[0]..length(cc_local_scopes) {
+            if has_key(cc_local_scopes[i], name) { known := true }
+        }
+        if known == false {
+            panic("SyntaxError: a default value cannot use '" + name + "', which gets its own value later on line " + cc_current_line + " in " + cc_current_file)
+        }
+    }
+    return false
+}
+
+proc cc_is_literal(node) {
+    if node[0] == "unary" { return node[1] == "neg" and node[2][0] in ["num", "fnum"] }
+    return node[0] in ["num", "fnum", "str", "bool", "none"]
+}
+
+# Compile the arguments of a call of `target`, which has been checked to
+# take that many (false: it is not known what is called). Gives the name of
+# the proc to call with what is on the stack then: missing arguments that
+# are written out where the proc is are simply passed as well.
+proc cc_compile_args(args, target) {
+    for arg in args { compile_expr(arg) }
+    alloc given := length(args)
+    if target == false or has_key(cc_proc_defaults, target) == false or given == cc_proc_arity[target] {
+        return target
+    }
+    alloc values := cc_proc_defaults[target]
+    values := values[length(values) - (cc_proc_arity[target] - given):]
+    for value in values {
+        if cc_is_literal(value) == false { return target + "$" + given }
+    }
+    alloc line := cc_current_line
+    for value in values { compile_expr(value) }
+    cc_current_line := line
+    return target
 }
 
 # Rebase a function body's jump targets so they land at absolute PCs after
@@ -9272,6 +9411,7 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_loaded_modules := {}
     cc_loading := []
     cc_proc_arity := {}
+    cc_proc_defaults := {}
     # Everything below is per-compilation state too. Leaving it set
     # leaked one compile into the next when the compiler is used as a
     # library (the REPL): `alloc x` in a second turn was rejected as
@@ -9735,6 +9875,7 @@ proc compile_reset() {
     cc_for_depth := 0
     cc_top_level_declared := {}
     cc_proc_arity := {}
+    cc_proc_defaults := {}
     cc_nested_procs := []
     cc_later_decls := []
     cc_own_names := []
@@ -9829,6 +9970,13 @@ proc chk_declare(name) {
     top[name] := true
 }
 
+# The default values of a proc, whose types and default values are at `at`.
+proc chk_defaults(node, at) {
+    if length(node) > at {
+        for value in node[at][2] { chk_expr(value) }
+    }
+}
+
 proc chk_expr(node) {
     alloc kind := node[0]
     if kind == "num" or kind == "fnum" or kind == "str" or kind == "bool" or kind == "none" {
@@ -9855,6 +10003,7 @@ proc chk_expr(node) {
             i := i + 1
         }
         append(chk_scopes, fn_scope)
+        chk_defaults(node, 4)
         chk_block(body)
         chk_scopes := chk_scopes[0:length(chk_scopes) - 1]
         return false
@@ -10029,11 +10178,9 @@ proc chk_expr(node) {
                     return false
                 }
                 if has_key(info[1], member) {
-                    alloc expected := cc_lookup_proc_arity(info[0] + member)
-                    if expected != -1 and n != expected {
-                        alloc plural := "s"
-                        if expected == 1 { plural := "" }
-                        chk_error(line, "'" + alias + "." + member + "' expects " + expected + " argument" + plural + ", got " + n)
+                    alloc target := info[0] + member
+                    if cc_lookup_proc_arity(target) != -1 and cc_takes(target, n) == false {
+                        chk_error(line, "'" + alias + "." + member + "' expects " + cc_expected(target) + ", got " + n)
                     }
                 }
             }
@@ -10204,6 +10351,7 @@ proc chk_stmt(stmt) {
             i := i + 1
         }
         append(chk_scopes, fn_scope)
+        chk_defaults(stmt, 5)
         chk_block(body)
         chk_scopes := chk_scopes[0:length(chk_scopes) - 1]
         return false
@@ -10227,6 +10375,7 @@ proc chk_stmt(stmt) {
                 pi := pi + 1
             }
             append(chk_scopes, sm_scope)
+            chk_defaults(sm, 4)
             chk_block(sm[2])
             chk_scopes := chk_scopes[0:length(chk_scopes) - 1]
             si := si + 1
@@ -10255,6 +10404,7 @@ proc chk_stmt(stmt) {
                 pi := pi + 1
             }
             append(chk_scopes, im_scope)
+            chk_defaults(im, 4)
             chk_block(im[2])
             chk_scopes := chk_scopes[0:length(chk_scopes) - 1]
             mi := mi + 1

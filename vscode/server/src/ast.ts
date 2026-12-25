@@ -11,6 +11,28 @@ export interface Name extends Span {
     name: string;
     /** What is written behind it: `x: Int`. */
     typ?: TypeRef;
+    /** What a parameter is when a call leaves it out: `n := 10`. */
+    value?: Expr;
+    /** That value as it is written, on one line. */
+    valueText?: string;
+}
+
+/** How many arguments a proc takes. */
+export interface Arity { least: number; most: number }
+
+export function arityOf(params: Name[] | undefined): Arity {
+    const all = params ?? [];
+    return { least: all.filter((p) => !p.value).length, most: all.length };
+}
+
+export function takes(a: Arity, got: number): boolean {
+    return a.least <= got && got <= a.most;
+}
+
+/** `2 arguments`, `1 to 3 arguments` */
+export function arityText(a: Arity): string {
+    const range = a.least === a.most ? String(a.most) : a.least + ' to ' + a.most;
+    return range + ' argument' + (range === '1' ? '' : 's');
 }
 
 /** A type as it is written: `Int`, `[String]?`, `zoo.Dog | None`. */

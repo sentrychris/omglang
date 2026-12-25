@@ -105,7 +105,7 @@ alloc d := {}
 d.key := 5              # same as d["key"] := 5
 emit x                  # print the value and a newline
 
-proc add(a, b,) {       # fixed parameters, no defaults; trailing comma allowed
+proc add(a, b,) {       # trailing comma allowed
     if a == 0 {
         return          # bare `return` returns `none`
     }
@@ -113,6 +113,11 @@ proc add(a, b,) {       # fixed parameters, no defaults; trailing comma allowed
 }
 add(1, 2,)              # trailing comma allowed; expression statement must be
                         # a call chain (f(x), m.h(x), xs[0](x)) or a pipe (x |> f(y))
+
+proc near(a, b := 10, c := a + b) {   # default values, for the last parameters
+    return [a, b, c]    # worked out by each call that leaves them out
+}
+near(1)                 # [1, 10, 11]; near(1, 2) gives [1, 2, 3]
 
 if x < 2 {
     emit "small"
@@ -954,7 +959,8 @@ cannot be used as values either.
 Do not write these; they do not parse or do not exist:
 
 `while` (use `loop`), `!` (use `not`), `;`, single-quoted strings,
-`null`/`nil` (use `none`), default or variadic parameters, Python-style
+`null`/`nil` (use `none`), variadic parameters, arguments with names
+(`f(b: 1)`), Python-style
 `lambda` or arrow functions (use `proc(x) { ... }`), methods on
 built-in strings or lists (`s.upper()`, `xs.push()` — use `std/str` /
 `std/list` or builtins), `del` statement (use `dict_delete` /

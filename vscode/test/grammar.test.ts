@@ -91,6 +91,20 @@ test('header, comments and doc tags', () => {
     hasNot('# if x and proc', ' if x and proc', 'keyword');
 });
 
+test('default values of parameters', () => {
+    const line = 'proc f(a, b := g(x, "s)"), c: Int := [1, 2], d := proc(y) { return y }) { return z }';
+    for (const name of ['a', 'b', 'c', 'd', 'y']) has(line, name, 'variable.parameter');
+    has(line, ':=', 'keyword.operator.assignment');
+    has(line, 'g', 'entity.name.function');
+    has(line, 'x', 'variable.other.readwrite');
+    has(line, 's)', 'string.quoted.double');
+    has(line, 'Int', 'support.type');
+    has(line, '2', 'constant.numeric');
+    has(line, 'return', 'keyword.control', 2);
+    has(line, 'z', 'variable.other.readwrite');
+    for (const t of tokenize(line)) assert.ok(!t.scopes.includes('invalid'), t.text);
+});
+
 test('strings and escapes', () => {
     has('emit "hi"', 'hi', 'string.quoted.double');
     for (const esc of ['\\n', '\\t', '\\r', '\\\\', '\\"', '\\0', "\\'", '\\x41', '\\xff', '\\u00e9', '\\u{1F600}', '\\u{41}']) {

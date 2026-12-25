@@ -404,6 +404,7 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
         const params: Name[] = [];
         while (kind(j) !== 'RPAREN') {
             if (kind(j) !== 'ID') fail('Expected parameter name', j);
+            const at = j;
             const param = name(j);
             params.push(param);
             j = skipNewlines(j + 1);
@@ -412,11 +413,15 @@ function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; exp
                 param.typ = typ;
                 j = skipNewlines(next);
             }
+            if (kind(j) === 'ASSIGN') {
+                const [value, next] = parseExpr(skipNewlines(j + 1));
+                param.value = value;
+                j = skipNewlines(next);
+            } else if (params.length > 1 && params[params.length - 2].value) {
+                fail("'" + param.name + "' needs a default value too, as a parameter before it has one", at);
+            }
             if (kind(j) !== 'COMMA') break;
             j = skipNewlines(j + 1);
-        }
-        if (kind(j) === 'ASSIGN') {
-            fail("Expected ')' but got ':='", j, 'A parameter has no default value.');
         }
         j = expect('RPAREN', j);
         let result: TypeRef | undefined;

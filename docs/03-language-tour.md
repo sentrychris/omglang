@@ -280,6 +280,37 @@ Running out is not a crash anywhere: it raises
 `RuntimeError: maximum recursion depth exceeded`, which `try` /
 `except` can catch.
 
+### Default values
+
+The last parameters can have a value for calls that leave them out:
+
+```omg
+proc greet(name, greeting := "Hello", mark := greeting == "Hello" ? "." : "!") {
+    return greeting + ", " + name + mark
+}
+emit greet("Ada")               # Hello, Ada.
+emit greet("Ada", "Welcome")    # Welcome, Ada!
+emit greet("Ada", "Hi", "?")    # Hi, Ada?
+```
+
+The value is worked out by each call that needs it, so a list there is a
+new one each time. It can use the parameters before its own, the names
+around the proc and, in a method, `self`. `none` is an argument like any
+other: whoever writes it does not get the default value.
+
+```omg
+proc add_to(item, items := []) {
+    append(items, item)
+    return items
+}
+emit add_to(1)                  # [1]
+emit add_to(2)                  # [2]
+```
+
+It works for every kind of proc: methods, `init`, procs without a name
+and procs in a variable. With a type, the value comes behind it:
+`proc wait(seconds: Float := 1.0)`.
+
 ### Types, where you want them
 
 You can write down what a parameter, a result or a variable is:

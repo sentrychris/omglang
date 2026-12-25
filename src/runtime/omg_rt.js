@@ -2615,7 +2615,20 @@ class OmgProc {
 const omg_func_table = new Map();
 
 function omg_arity_error(f, got) {
-    omg_panic('TypeError', "function '" + f.name + "' expects " + (f.count - f.hidden) + ' arguments, got ' + (got - f.hidden));
+    const least = f.count - (f.fn.shorter ? f.fn.shorter.length : 0);
+    const range = least < f.count ? (least - f.hidden) + ' to ' : '';
+    omg_panic('TypeError', "function '" + f.name + "' expects " + range + (f.count - f.hidden) + ' arguments, got ' + (got - f.hidden));
+}
+
+// The value f is called with less than all arguments: by the version of its
+// proc that takes those and works out the rest. `shorter` has the versions,
+// the one that takes most arguments first, and `itself` says whether they
+// get the value as their first argument.
+function omg_call_shorter(f, args) {
+    const all = f.fn.shorter;
+    const missing = f.count - args.length;
+    if (missing < 1 || !all || missing > all.length) omg_arity_error(f, args.length);
+    return all.itself ? all[missing - 1](f.method === null ? f : f.method, ...args) : all[missing - 1](...args);
 }
 
 // The OmgProc that a value stands for when it is called.
@@ -2643,7 +2656,7 @@ function omg_callable(v) {
 function omg_call(f, ...args) {
     f = omg_callable(f);
     if (f.method !== null) args.unshift(f.self);
-    if (f.count !== args.length) omg_arity_error(f, args.length);
+    if (f.count !== args.length) return omg_call_shorter(f, args);
     return f.cells === null ? f.fn(...args) : f.fn(f.method === null ? f : f.method, ...args);
 }
 

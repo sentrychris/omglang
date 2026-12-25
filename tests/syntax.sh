@@ -163,6 +163,11 @@ bad_program "a parenthesis left open"    'alloc x := (1 + 2\nemit x\n'         "
 bad_program "one left open, in a block"  'proc f() {\n  return (1\n}\nemit 1\n' "Expected ')' but got 'newline' on line 3"
 bad_program "one left open, in a list"   'alloc y := [1, (2\n + 3]\n'          "Expected ')' but got 'newline' on line 2"
 bad_program "two values in parentheses"  'emit (1\n 2)\n'                      "Expected ')' but got 'number' on line 3"
+bad_program "no default value after one"  'proc f(a := 1, b) {}\n'                  "'b' needs a default value too"
+bad_program "a default from a later one"  'proc f(a := b, b := 1) {}\nemit f()\n'    "a default value cannot use 'b'"
+bad_program "from a later one, in a proc" 'proc f(a := proc() { return b }, b := 1) {}\nemit 1\n' "a default value cannot use 'b'"
+bad_program "a call with too few, defaults" 'proc f(a, b := 1) {}\nf()\n'            "expects 1 to 2 arguments, got 0 on line 3"
+bad_program "a call with too many, defaults" 'proc f(a, b := 1) {}\nf(1, 2, 3)\n'    "expects 1 to 2 arguments, got 3 on line 3"
 bad_program "a list over lines, no comma" 'emit [1\n 2]\n'                     "Expected ']'"
 
 # What is shown: every error with its line and a marker, whatever the
