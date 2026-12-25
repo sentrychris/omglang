@@ -1,14 +1,12 @@
 # tools/os/kernel/signal.omg
 #
-# Signals, and waiting for programs to end (raw-mode x86-64).
+# Signals (raw-mode x86-64).
 #
-# As on Linux, a signal that a program does not ignore or hold back ends it, or
-# does nothing, as is usual for that signal, or runs the handler that the program
-# has for it (handlers.omg). A program that holds signals back (rt_sigprocmask)
-# can also read them from a descriptor (signalfd4), which is how the OMG runtime
-# does it.
-#
-# Nothing stops and continues a program, so SIGSTOP and its like have no effect.
+# As on Linux, a signal that a program does not ignore or hold back ends it, stops
+# it (jobs.omg) or does nothing, as is usual for that signal, or runs the handler
+# that the program has for it (handlers.omg). A program that holds signals back
+# (rt_sigprocmask) can also read them from a descriptor (signalfd4), which is how
+# the OMG runtime does it.
 #
 # A signal that runs a handler must get through to a program that waits in a
 # system call. So whatever waits for longer than a disk takes looks at
@@ -34,11 +32,15 @@ alloc SIGTERM          := 15
 alloc SIGCHLD          := 17
 alloc SIGCONT          := 18
 alloc SIGSTOP          := 19
+alloc SIGTSTP          := 20              # Ctrl+Z
+alloc SIGTTIN          := 21              # a program in the background reads from its terminal
+alloc SIGTTOU          := 22              # or changes it
 alloc SIGWINCH         := 28
 
-# Signals whose usual effect is none here: SIGCHLD, SIGCONT, the four that stop
-# a program, SIGURG and SIGWINCH.
-alloc SIG_HARMLESS     := 0x87F0000
+# Signals whose usual effect is none: SIGCHLD, SIGCONT, SIGURG and SIGWINCH. And
+# the four that stop a program.
+alloc SIG_HARMLESS     := 0x8430000
+alloc SIG_STOPS        := 0x3C0000
 
 # Every signal but SIGKILL and SIGSTOP.
 alloc SIG_CAN_HOLD     := -0x40101
@@ -95,17 +97,30 @@ proc signal_by(me, p, sig, code) {
 # The rest is what a handler can learn about the signal; `status` and `value` mean
 # something different for each (handlers.omg). As on Linux, init gets the signals
 # that it holds back or has a handler for, and no other has any effect on it.
+#
+# A program that is stopped gets its signals when it goes on, but for SIGKILL.
 proc signal_send(p, sig, code, pid, uid, status, value) {
     alloc flags := hal_irq_save()
     alloc bit := sig_bit(sig)
-    alloc init := __peek64(p + P_PID) == PID_INIT
-    alloc held := (__peek64(p + P_BLOCKED) & bit) != 0
-    if __peek64(p + P_STATE) != P_RUNNING {
-        held := 0
-    } elif sig == SIGKILL {
-        if init == 0 { proc_end_by(p, sig) }
-    } elif held or (__peek64(p + P_CAUGHT) & bit) != 0 {
-        if (__peek64(p + P_PENDING) & bit) == 0 {
+    if __peek64(p + P_STATE) == P_RUNNING {
+        alloc init := __peek64(p + P_PID) == PID_INIT
+        alloc held := (__peek64(p + P_BLOCKED) & bit) != 0
+        if (SIG_STOPS & bit) != 0 { signal_drop(p, SIGCONT) }
+        if sig == SIGCONT {
+            __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ SIG_STOPS))
+            proc_continue(p)
+        }
+        alloc stopped := __peek64(p + P_STOPPED) != 0
+        alloc waits := 0                        # has it to wait until the program runs?
+        if sig == SIGKILL {
+            if init == 0 { proc_end_by(p, sig) }
+        } elif held or (__peek64(p + P_CAUGHT) & bit) != 0 {
+            waits := 1
+        } elif init == 0 and sig_is_ignored(p, sig) == 0 and (SIG_HARMLESS & bit) == 0 {
+            waits := stopped or (SIG_STOPS & bit) != 0
+            if waits == 0 { proc_end_by(p, sig) }
+        }
+        if waits != 0 and (__peek64(p + P_PENDING) & bit) == 0 {
             alloc about := signal_about(p, sig)
             __poke32(about + ABOUT_CODE, code)
             __poke32(about + ABOUT_PID, pid)
@@ -114,17 +129,20 @@ proc signal_send(p, sig, code, pid, uid, status, value) {
             __poke64(about + ABOUT_VALUE, value)
             __poke64(p + P_PENDING, __peek64(p + P_PENDING) | bit)
         }
-        if held {
+        if waits != 0 and held {
             sched_wake(CHAN_SIGNAL)
             poll_wake()
-        } else {
+        } elif waits != 0 and stopped == 0 {
             sched_wake_slot(__peek64(p + P_SLOT))
         }
-    } elif init == 0 and sig_is_ignored(p, sig) == 0 and (SIG_HARMLESS & bit) == 0 {
-        proc_end_by(p, sig)
     }
     hal_irq_restore(flags)
     return 0
+}
+
+# Whether `me` may send this signal to `p`: also SIGCONT to all of its session.
+proc signal_may(me, p, sig) {
+    return user_may_touch(me, p) != 0 or (sig == SIGCONT and __peek64(me + P_SESSION) == __peek64(p + P_SESSION))
 }
 
 # Send it to every program of a group. Returns how many there were.
@@ -142,7 +160,7 @@ proc group_signal_from(me, group, sig) {
     loop p != 0 and group != 0 {
         if __peek64(p + P_GROUP) == group and __peek64(p + P_STATE) == P_RUNNING {
             alloc may := 1
-            if me != 0 { may := user_may_touch(me, p) }
+            if me != 0 { may := signal_may(me, p, sig) }
             if may == 0 {
                 others := 1
             } else {
@@ -173,7 +191,7 @@ proc sys_kill(me, pid, sig, code) {
         alloc p := proc_find(pid)
         if p != 0 {
             count := 1                          # also when it has ended and nobody has asked how
-            if user_may_touch(me, p) == 0 {
+            if signal_may(me, p, sig) == 0 {
                 count := -1
             } elif sig != 0 {
                 signal_by(me, p, sig, code)
@@ -186,7 +204,7 @@ proc sys_kill(me, pid, sig, code) {
         alloc flags := hal_irq_save()
         alloc p := proc_list
         loop p != 0 {
-            if p != me and __peek64(p + P_STATE) == P_RUNNING and user_may_touch(me, p) != 0 {
+            if p != me and __peek64(p + P_STATE) == P_RUNNING and signal_may(me, p, sig) != 0 {
                 count += 1
                 if sig != 0 { signal_by(me, p, sig, code) }
             }
@@ -356,162 +374,4 @@ proc sigfd_read(p, d, ubuf, n) {
         sig += 1
     }
     return done
-}
-
-# === Waiting for Programs ===================================================
-
-# Whether wait4 with this `pid` is about the program c.
-proc wait_is_for(p, c, pid) {
-    if __peek64(c + P_PARENT) != p {
-        return 0
-    }
-    if pid > 0 {
-        return __peek64(c + P_PID) == pid
-    }
-    if pid == 0 {
-        return __peek64(c + P_GROUP) == __peek64(p + P_GROUP)
-    }
-    return pid == -1 or __peek64(c + P_GROUP) == 0 - pid
-}
-
-proc sys_wait4(p, pid, ustatus, options, uusage) {
-    pid := (pid << 32) >> 32
-    if (options & (-1 ^ 11)) != 0 {             # WNOHANG, WUNTRACED and WCONTINUED
-        return 0 - EINVAL
-    }
-    alloc done := 0
-    alloc flags := hal_irq_save()
-    loop done == 0 {
-        alloc c := proc_list
-        alloc some := 0
-        loop c != 0 and done == 0 {
-            if wait_is_for(p, c, pid) != 0 {
-                some := 1
-                if __peek64(c + P_STATE) == P_ENDED { done := c }
-            }
-            c := __peek64(c + P_NEXT)
-        }
-        if done == 0 {
-            if some == 0 {
-                hal_irq_restore(flags)
-                return 0 - ECHILD
-            }
-            if (options & 1) != 0 {
-                hal_irq_restore(flags)
-                return 0
-            }
-            if called_away(p) != 0 {
-                hal_irq_restore(flags)
-                return CALL_AGAIN
-            }
-            sched_wait(CHAN_CHILD, -1)
-        }
-    }
-    __poke64(done + P_PARENT, 0)                # nobody else gets it now
-    __poke64(p + P_CHILD_USER, __peek64(p + P_CHILD_USER) + __peek64(done + P_USER) + __peek64(done + P_CHILD_USER))
-    __poke64(p + P_CHILD_SYSTEM, __peek64(p + P_CHILD_SYSTEM) + __peek64(done + P_SYSTEM) + __peek64(done + P_CHILD_SYSTEM))
-    hal_irq_restore(flags)
-    alloc buf := __peek64(p + P_BUF)
-    alloc r := __peek64(done + P_PID)
-    __poke32(buf, __peek64(done + P_STATUS))
-    if ustatus != 0 {
-        if copy_to_user(__peek64(p + P_AS), ustatus, buf, 4) == 0 {
-            r := 0 - EFAULT
-        }
-    }
-    if uusage != 0 {
-        alloc user := __peek64(done + P_USER) + __peek64(done + P_CHILD_USER)
-        alloc system := __peek64(done + P_SYSTEM) + __peek64(done + P_CHILD_SYSTEM)
-        if rusage_put(p, uusage, user, system) != 0 {
-            r := 0 - EFAULT
-        }
-    }
-    proc_free(done)
-    return r
-}
-
-# === Groups and Sessions ====================================================
-
-# Other programs can end at any time, and are gone then. So whoever looks at one
-# does it with interrupts off.
-
-proc sys_getppid(p) {
-    alloc pid := 0                              # the kernel started it, or it has ended
-    alloc flags := hal_irq_save()
-    alloc parent := __peek64(p + P_PARENT)
-    if parent != 0 { pid := __peek64(parent + P_PID) }
-    hal_irq_restore(flags)
-    return pid
-}
-
-# The program with this PID, or the caller for 0.
-proc proc_or_self(p, pid) {
-    pid := (pid << 32) >> 32
-    if pid == 0 {
-        return p
-    }
-    return proc_find(pid)
-}
-
-proc sys_setpgid(p, pid, group) {
-    alloc flags := hal_irq_save()
-    alloc r := group_set(p, pid, group)
-    hal_irq_restore(flags)
-    return r
-}
-
-proc group_set(p, pid, group) {
-    alloc q := proc_or_self(p, pid)
-    if q == 0 {
-        return 0 - ESRCH
-    }
-    if q != p and __peek64(q + P_PARENT) != p {
-        return 0 - ESRCH
-    }
-    group := (group << 32) >> 32
-    if group < 0 {
-        return 0 - EINVAL
-    }
-    if group == 0 { group := __peek64(q + P_PID) }
-    if __peek64(q + P_SESSION) != __peek64(p + P_SESSION) or __peek64(q + P_SESSION) == __peek64(q + P_PID) {
-        return 0 - EPERM
-    }
-    if group != __peek64(q + P_PID) and group_in_session(group, __peek64(q + P_SESSION)) == 0 {
-        return 0 - EPERM
-    }
-    __poke64(q + P_GROUP, group)
-    return 0
-}
-
-proc group_in_session(group, session) {
-    alloc found := 0
-    alloc flags := hal_irq_save()
-    alloc q := proc_list
-    loop q != 0 and found == 0 {
-        found := __peek64(q + P_GROUP) == group and __peek64(q + P_SESSION) == session
-        q := __peek64(q + P_NEXT)
-    }
-    hal_irq_restore(flags)
-    return found
-}
-
-proc sys_getpgid(p, pid, field) {
-    alloc r := 0 - ESRCH
-    alloc flags := hal_irq_save()
-    alloc q := proc_or_self(p, pid)
-    if q != 0 { r := __peek64(q + field) }
-    hal_irq_restore(flags)
-    return r
-}
-
-# A session of its own, with no terminal.
-proc sys_setsid(p) {
-    alloc pid := __peek64(p + P_PID)
-    if __peek64(p + P_GROUP) == pid {
-        return 0 - EPERM
-    }
-    __poke64(p + P_GROUP, pid)
-    __poke64(p + P_SESSION, pid)
-    __poke64(p + P_TTY, 0)
-    return pid
 }

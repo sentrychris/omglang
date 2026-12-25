@@ -212,7 +212,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
-`handlers.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
+`handlers.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`,
 `syscall.omg`, `syssock.omg`, `linux.omg`,
 `main.omg`) via
@@ -254,7 +254,7 @@ call there needs one here too, or the builtin that uses it fails on OMG-OS.
 `tools/os/programs/` holds the ones every image has.
 
 Linux is the reference for system calls. `uproc.omg`, `ulocal.omg`,
-`ulinux.omg`, `ulinks.omg`, `usignals.omg` and `uusers.omg` in
+`ulinux.omg`, `ulinks.omg`, `usignals.omg`, `ujobs.omg` and `uusers.omg` in
 `tests/fixtures/os/` make them in raw mode, right and wrong ones, and print what comes back; `tests/os-boot.sh` runs the same executables (made by
 `omg --build --raw`) on Linux and on OMG-OS and wants the same output. Add a
 line there for each new call. `uscreen.omg` is the same for the screen, the
