@@ -1,0 +1,546 @@
+;;;omg
+
+# tools/shell/expand.omg: from the words of a command to its arguments
+#
+# A word goes through the steps that POSIX gives: ~, variables, commands
+# and arithmetic are replaced; what they gave is split at the characters
+# of IFS unless it was quoted; patterns are replaced by the files they
+# name; and the quotes go.
+#
+# While a word is read its text is kept in pieces, each with the note
+# whether it was quoted, because only the unquoted ones can be patterns.
+#
+# Mistakes in a script (${x?}, a wrong expression, a variable that cannot
+# be changed) go through fail(), which sets sh.jump. Whoever expands a
+# word looks at sh.jump before using the result.
+
+import "std/list" as list
+import "syntax.omg" as syntax
+import "pattern.omg" as pattern
+import "arith.omg" as arith
+import "streams.omg" as streams
+
+# --- messages ------------------------------------------------------------------
+
+proc complain(sh, what) {
+    alloc line := sh.line > 0 and not sh.at_terminal ? f"{sh.line}: " : ""
+    streams.write(sh.fds[2], f"{sh.name}: {line}{what}\n")
+}
+
+# A mistake that ends the script. At a terminal it ends only the line.
+proc fail(sh, what) {
+    if sh.jump == "" {
+        complain(sh, what)
+        sh.status := 2
+        sh.jump := "error"
+    }
+}
+
+# --- variables -----------------------------------------------------------------
+#
+# sh.vars holds the text of each variable. What the shell was started with
+# is looked up when it is first asked for; sh.gone has the names that were
+# not there, or were unset since.
+
+proc get(sh, name) {
+    if has_key(sh.vars, name) {
+        return sh.vars[name]
+    }
+    if has_key(sh.gone, name) {
+        return none
+    }
+    if name == "LINENO" {
+        return "" + sh.line
+    }
+    alloc value := name == "PPID" ? parent() : env_get(name)
+    if value == none {
+        sh.gone[name] := true
+        return none
+    }
+    sh.vars[name] := value
+    sh.exported[name] := true
+    return value
+}
+
+# The process that started this one, where the system has files that tell:
+# the second word after the program's name, which stands in brackets.
+proc parent() {
+    try {
+        alloc text := read_file("/proc/self/stat")
+        alloc at := 0
+        loop str_find(text, ") ", at) >= 0 {
+            at := str_find(text, ") ", at) + 2
+        }
+        return cut(text[at:], " ")[1]
+    } except { }
+    return none
+}
+
+proc get_or(sh, name, other) {
+    alloc value := get(sh, name)
+    return value == none ? other : value
+}
+
+proc without_nul(text) {
+    return bytes_to_string(to_bytes([c for c in string_bytes(text) if c != 0]))
+}
+
+# Returns false, with a message, for a variable that must not change.
+proc set(sh, name, value) {
+    if has_key(sh.fixed, name) {
+        fail(sh, f"{name}: is read only")
+        return false
+    }
+    # An exported variable stays exported.
+    if not has_key(sh.vars, name) {
+        get(sh, name)
+    }
+    if "\0" in value {
+        value := without_nul(value)
+    }
+    sh.vars[name] := value
+    if sh.opts.a {
+        sh.exported[name] := true
+    }
+    if name == "OPTIND" {
+        sh.option_at := 0
+    }
+    return true
+}
+
+proc unset(sh, name) {
+    if has_key(sh.fixed, name) {
+        fail(sh, f"{name}: is read only")
+        return false
+    }
+    dict_delete(sh.vars, name)
+    dict_delete(sh.exported, name)
+    sh.gone[name] := true
+    if env_get(name) != none {
+        sh.removed[name] := true       # children must not see it either
+    }
+    return true
+}
+
+# The value of $name for every name there is, or none.
+proc value_of(sh, name) {
+    if syntax.is_name_start(name[0]) {
+        return get(sh, name)
+    }
+    if syntax.is_digit(name[0]) {
+        alloc n := syntax.is_number(name) and length(name) < 9 ? int(name) : 999999999
+        if n == 0 {
+            return sh.name
+        }
+        if n <= length(sh.params) {
+            return sh.params[n - 1]
+        }
+        return none
+    }
+    match name {
+        case "?" { return "" + sh.status }
+        case "#" { return "" + length(sh.params) }
+        case "$" { return "" + sh.pid }
+        case "!" { return sh.last_job == 0 ? none : "" + sh.last_job }
+        case "-" { return option_letters(sh) }
+        case "@", "*" {
+            if length(sh.params) == 0 {
+                return none
+            }
+            return list_join(sh.params, name == "*" ? joiner(sh) : " ")
+        }
+    }
+    return none
+}
+
+proc option_letters(sh) {
+    alloc out := []
+    for letter, on in sh.opts {
+        if on {
+            append(out, letter)
+        }
+    }
+    return list_join(out, "")
+}
+
+# What "$*" puts between the parameters.
+proc joiner(sh) {
+    alloc ifs := get(sh, "IFS")
+    if ifs == none {
+        return " "
+    }
+    return ifs == "" ? "" : ifs[0]
+}
+
+# --- the pieces of a word --------------------------------------------------------
+
+# With `split` false everything becomes one field.
+proc builder(sh, split) {
+    alloc b := {
+        fields: [],            # [pieces, quoted, has a pattern] each
+        pieces: [], quoted: [], glob: false,
+        have: false,           # there is a field, though it may be empty
+        blank: false,          # the last field was ended by blanks
+        split: split, table: none
+    }
+    return b
+}
+
+proc piece(b, text, quoted) {
+    append(b.pieces, text)
+    append(b.quoted, quoted)
+    b.have := true
+    b.blank := false
+}
+
+proc end_field(b) {
+    append(b.fields, [b.pieces, b.quoted, b.glob])
+    b.pieces := []
+    b.quoted := []
+    b.glob := false
+    b.have := false
+}
+
+# For each byte: 0, 1 when it is a blank of IFS, 2 for another of IFS.
+proc split_table(sh) {
+    alloc ifs := get(sh, "IFS")
+    if ifs == none {
+        ifs := " \t\n"
+    }
+    if sh.table_for == ifs {
+        return sh.table
+    }
+    alloc table := bytes_repeat(0, 256)
+    for c in string_bytes(ifs) {
+        table[c] := (c == 32 or c == 9 or c == 10) ? 1 : 2
+    }
+    sh.table_for := ifs
+    sh.table := table
+    return table
+}
+
+# Text that is not quoted: cut it into fields.
+proc split_text(sh, b, text) {
+    if text == "" {
+        return none
+    }
+    if not b.split {
+        piece(b, text, false)
+        return none
+    }
+    if b.table == none {
+        b.table := split_table(sh)
+    }
+    alloc table := b.table
+    alloc bytes := string_bytes(text)
+    alloc n := length(bytes)
+    alloc i := 0
+    loop i < n {
+        alloc from := i
+        alloc glob := false
+        loop i < n and table[bytes[i]] == 0 {
+            alloc c := bytes[i]
+            if c == 42 or c == 63 or c == 91 {
+                glob := true
+            }
+            i += 1
+        }
+        if i > from {
+            if from == 0 and i == n {
+                piece(b, text, false)
+            } else {
+                piece(b, bytes_to_string(bytes[from:i]), false)
+            }
+            b.glob := b.glob or glob
+            continue
+        }
+        if table[bytes[i]] == 1 {
+            loop i < n and table[bytes[i]] == 1 {
+                i += 1
+            }
+            if b.have {
+                end_field(b)
+                b.blank := true
+            }
+        } else {
+            # Blanks before it belong to it.
+            if b.have or not b.blank {
+                end_field(b)
+            }
+            b.blank := false
+            i += 1
+            loop i < n and table[bytes[i]] == 1 {
+                i += 1
+            }
+        }
+    }
+}
+
+# --- parts -----------------------------------------------------------------------
+
+proc add_text(sh, b, text, quoted) {
+    if quoted {
+        piece(b, text, true)
+    } else {
+        split_text(sh, b, text)
+    }
+}
+
+# With `inside` the parts are the word of ${x:-word}, whose text is split
+# too.
+proc add_parts(sh, b, parts, inside) {
+    for part in parts {
+        match part.k {
+            case "text" {
+                if part.q {
+                    piece(b, part.s, true)
+                } elif inside {
+                    split_text(sh, b, part.s)
+                } else {
+                    piece(b, part.s, false)
+                    b.glob := b.glob or part.g
+                }
+            }
+            case "var" { add_variable(sh, b, part) }
+            case "run" {
+                alloc substitute := sh.substitute
+                add_text(sh, b, substitute(sh, part), part.q)
+            }
+            case "math" { add_text(sh, b, calculate(sh, one_text(sh, part.parts)), part.q) }
+            case "tilde" { piece(b, home_of(sh, part.user), true) }
+        }
+        if sh.jump != "" {
+            return none
+        }
+    }
+}
+
+proc home_of(sh, user) {
+    if user == "" {
+        return get_or(sh, "HOME", "~")
+    }
+    # The homes of others are in the list of users, where there is one.
+    try {
+        for line in cut(read_file("/etc/passwd"), "\n") {
+            alloc fields := cut(line, ":")
+            if fields[0] == user and length(fields) > 5 {
+                return fields[5]
+            }
+        }
+    } except { }
+    return "~" + user
+}
+
+proc cut(text, at) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc to := str_find(text, at, from)
+        if to < 0 {
+            append(out, text[from:])
+            return out
+        }
+        append(out, text[from:to])
+        from := to + length(at)
+    }
+}
+
+proc calculate(sh, text) {
+    try {
+        return "" + arith.work_out(text, proc(name) {
+            alloc value := get(sh, name)
+            if value == none {
+                if sh.opts.u {
+                    fail(sh, f"{name}: parameter not set")
+                }
+                return ""
+            }
+            return value
+            }, proc(name, value) { set(sh, name, value) }, 0)
+    } except err {
+        alloc at := str_find(err, "arith\x01")
+        fail(sh, "arithmetic: " + (at < 0 ? err : err[at + 6:]))
+    }
+    return ""
+}
+
+# $@ and $*: each parameter is a field of its own, except in "$*" and
+# where nothing is split.
+proc add_all(sh, b, name, quoted) {
+    if not b.split {
+        piece(b, list_join(sh.params, name == "*" ? joiner(sh) : " "), quoted)
+        return none
+    }
+    if quoted and name == "*" {
+        piece(b, list_join(sh.params, joiner(sh)), true)
+        return none
+    }
+    for i, value in sh.params {
+        if i > 0 {
+            if b.have or quoted {
+                end_field(b)
+            }
+            # As if there were a blank: a : that follows belongs to it.
+            b.blank := not quoted
+        }
+        if quoted {
+            piece(b, value, true)
+        } else {
+            split_text(sh, b, value)
+        }
+    }
+}
+
+proc add_variable(sh, b, part) {
+    alloc name := part.name
+    alloc op := part.op
+    if op == "bad" {
+        fail(sh, "bad substitution")
+        return none
+    }
+    alloc value := value_of(sh, name)
+    alloc many := name == "@" or name == "*"
+    if op == "length" {
+        if value == none and sh.opts.u and not many {
+            fail(sh, f"{name}: parameter not set")
+            return none
+        }
+        alloc n := many ? length(sh.params) : (value == none ? 0 : length(value))
+        add_text(sh, b, "" + n, part.q)
+        return none
+    }
+    alloc empty := value == none or (op != "" and op[0] == ":" and value == "")
+    match op {
+        case "", "#", "##", "%", "%%" {
+            if value == none and sh.opts.u and not many {
+                fail(sh, f"{name}: parameter not set")
+                return none
+            }
+        }
+        case "-", ":-" {
+            if empty {
+                add_word(sh, b, part)
+                return none
+            }
+        }
+        case "+", ":+" {
+            if not empty {
+                add_word(sh, b, part)
+            } elif part.q {
+                piece(b, "", true)
+            }
+            return none
+        }
+        case "=", ":=" {
+            if empty {
+                if not syntax.is_name(name) {
+                    fail(sh, f"{name}: cannot be given a value like this")
+                    return none
+                }
+                value := one_text(sh, part.word.parts)
+                if sh.jump == "" and set(sh, name, value) {
+                    add_text(sh, b, value, part.q)
+                }
+                return none
+            }
+        }
+        case "?", ":?" {
+            if empty {
+                alloc text := one_text(sh, part.word.parts)
+                if text == "" {
+                    text := op == "?" ? "parameter not set" : "parameter not set or null"
+                }
+                fail(sh, f"{name}: {text}")
+                return none
+            }
+        }
+    }
+    if op == "" or op[length(op) - 1] in "-=?" {
+        if many {
+            add_all(sh, b, name, part.q)
+        } else {
+            add_text(sh, b, value ?? "", part.q)
+        }
+        return none
+    }
+    alloc text := value ?? ""
+    alloc wanted := pattern_of(sh, part.word)
+    if sh.jump == "" {
+        add_text(sh, b, pattern.strip(op, wanted, text), part.q)
+    }
+}
+
+# The word of ${x:-word}.
+proc add_word(sh, b, part) {
+    if part.q and length(part.word.parts) == 0 {
+        piece(b, "", true)
+        return none
+    }
+    add_parts(sh, b, part.word.parts, true)
+}
+
+# --- whole words -----------------------------------------------------------------
+
+proc one_text(sh, parts) {
+    alloc b := builder(sh, false)
+    add_parts(sh, b, parts, false)
+    return length(b.pieces) == 1 ? b.pieces[0] : list_join(b.pieces, "")
+}
+
+# A word that stays one text: a value, the name of a file after >.
+proc text_of(sh, word) {
+    if word.plain != none {
+        return word.plain
+    }
+    return one_text(sh, word.parts)
+}
+
+proc joined_pattern(pieces, quoted) {
+    alloc out := []
+    for i, text in pieces {
+        append(out, quoted[i] ? pattern.escape(text) : text)
+    }
+    return list_join(out, "")
+}
+
+# A word that is a pattern: after case, and in ${x#word}.
+proc pattern_of(sh, word) {
+    if word.plain != none {
+        return pattern.escape(word.plain)
+    }
+    alloc b := builder(sh, false)
+    add_parts(sh, b, word.parts, false)
+    return joined_pattern(b.pieces, b.quoted)
+}
+
+# The arguments that a word of a command becomes, added to `out`.
+proc add_fields(sh, word, out) {
+    if word.plain != none {
+        append(out, word.plain)
+        return none
+    }
+    if word.assign != none {
+        append(out, word.assign[0] + "=" + text_of(sh, word.assign[1]))
+        return none
+    }
+    alloc b := builder(sh, true)
+    add_parts(sh, b, word.parts, false)
+    if sh.jump != "" {
+        return none
+    }
+    if b.have {
+        end_field(b)
+    }
+    for [pieces, quoted, glob] in b.fields {
+        if glob and not sh.opts.f {
+            alloc names := pattern.files(joined_pattern(pieces, quoted), sh.dir)
+            if length(names) > 0 {
+                for name in list.sort(names) {
+                    append(out, name)
+                }
+                continue
+            }
+        }
+        append(out, length(pieces) == 1 ? pieces[0] : list_join(pieces, ""))
+    }
+}

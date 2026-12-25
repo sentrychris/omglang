@@ -1,0 +1,240 @@
+;;;omg
+
+# tools/shell/shell.omg: a command shell
+#
+#   shell                        commands from the terminal, or from a pipe
+#   shell script [arguments]     the commands of a file
+#   shell -c 'commands' [name [arguments]]
+#
+# It understands the shell language of POSIX, so scripts written for sh
+# run in it. README.md says what is different.
+#
+# Build it for daily use: omg --build tools/shell/shell.omg shell
+
+import "syntax.omg" as syntax
+import "pattern.omg" as pattern
+import "streams.omg" as streams
+import "expand.omg" as expand
+import "state.omg" as state
+import "builtins.omg" as builtins
+import "run.omg" as run
+import "terminal.omg" as terminal
+
+run.TABLE.history := terminal.history
+
+alloc HELP := "usage: shell [-aCefnuvx] [-o option] [script [argument ...]]
+       shell [options] -c commands [name [argument ...]]
+       shell [options] -s [argument ...]
+"
+
+# Give back what comes in, but only once all of it is there. The shell
+# starts this for long here-documents.
+proc feed() {
+    alloc bytes := stdin_read_bytes()
+    alloc h := file_open("/dev/stdout", "ab")
+    alloc at := 0
+    try {
+        loop at < length(bytes) {
+            at += tcp_write(h, bytes, at)
+        }
+    } except { }
+    exit(0)
+}
+
+proc finish(sh) {
+    if sh.jump == "error" or sh.jump == "interrupt" {
+        sh.jump := "exit"
+    }
+    run.run_exit_trap(sh)
+    exit(sh.status & 255)
+}
+
+# This process was started for a part of a script.
+proc run_part(text) {
+    alloc [sh, src] := state.unpack(text)
+    sh.substitute := run.substitute
+    alloc status := sh.status
+    alloc p := syntax.parser(src, none, none)
+    alloc node := syntax.next(p)
+    sh.status := status
+    if node != none {
+        run.run(sh, node)
+    }
+    finish(sh)
+}
+
+# The next line of descriptor 0, read byte by byte so that the commands of
+# the script find the rest.
+proc next_line(sh) {
+    alloc line := to_bytes([])
+    loop true {
+        alloc c := streams.read_byte(sh.fds[0])
+        if c < 0 {
+            break
+        }
+        append(line, c)
+        if c == 10 {
+            break
+        }
+    }
+    if length(line) == 0 {
+        return none
+    }
+    alloc text := bytes_to_string(line)
+    if sh.opts.v {
+        streams.write(sh.fds[2], text)
+    }
+    return text
+}
+
+proc from_input(sh) {
+    alloc p := syntax.parser("", proc() { return next_line(sh) }, sh.aliases)
+    loop sh.jump == "" {
+        alloc node := none
+        try {
+            node := syntax.next(p)
+        } except err {
+            run.wrong_syntax(sh, err)
+            break
+        }
+        if node == none {
+            break
+        }
+        syntax.forget(p)
+        if not sh.opts.n {
+            run.run(sh, node)
+        }
+    }
+}
+
+proc start_dir(sh) {
+    # The name that the caller used for the directory, if it is one.
+    alloc pwd := expand.get(sh, "PWD")
+    alloc real := current_dir
+    if pwd != none and pwd != "" and pwd[0] == "/" and is_dir(pwd) {
+        sh.dir := pwd
+    }
+    expand.set(sh, "PWD", sh.dir)
+    if sh.dir != real {
+        if builtins.real_dir(sh) != real {
+            sh.dir := real
+            expand.set(sh, "PWD", real)
+        }
+    }
+}
+
+# For a shell that a person uses: the file that $ENV names, as POSIX has
+# it, or .shellrc in the home directory.
+proc read_start_file(sh) {
+    alloc file := expand.get(sh, "ENV")
+    if file == none {
+        file := expand.get_or(sh, "HOME", "/") + "/.shellrc"
+    } else {
+        alloc p := syntax.parser(file, none, none)
+        file := expand.one_text(sh, syntax.read_parts(p, syntax.TEXT))
+    }
+    file := pattern.place(sh.dir, file)
+    if file_exists(file) and not is_dir(file) {
+        try {
+            run.run_text(sh, read_file(file))
+        } except { }
+        if sh.jump != "exit" {
+            sh.jump := ""
+        }
+    }
+}
+
+proc main() {
+    if length(args) > 1 and args[1] == "--feed" {
+        feed()
+    }
+    if env_get("OMG_SHELL_STATE") != none {
+        run_part(env_get("OMG_SHELL_STATE"))
+    }
+    if env_get("OMG_SHELL_FILE") != none {
+        alloc text := read_file(env_get("OMG_SHELL_FILE"))
+        file_remove(env_get("OMG_SHELL_FILE"))
+        run_part(text)
+    }
+    alloc sh := state.fresh(args[0], [])
+    sh.substitute := run.substitute
+    alloc i := 1
+    alloc commands := false
+    alloc from_stdin := false
+    # -c, -s, -i and -l are only for here; the rest is for `set`.
+    alloc options := ["set"]
+    loop i < length(args) and length(args[i]) > 1 and args[i][0] in "-+" {
+        alloc word := args[i]
+        i += 1
+        if word == "--" {
+            break
+        }
+        if word == "--help" {
+            print(HELP)
+            exit(0)
+        }
+        alloc rest := []
+        for letter in word[1:] {
+            match letter {
+                case "c" { commands := true }
+                case "s" { from_stdin := true }
+                case "i" { sh.at_terminal := true }
+                case "l" { }
+                else { append(rest, letter) }
+            }
+        }
+        if length(rest) > 0 {
+            append(options, word[0] + list_join(rest, ""))
+            if "o" in rest and i < length(args) {
+                append(options, args[i])
+                i += 1
+            }
+        }
+    }
+    if length(options) > 1 and builtins.set_options(sh, options, 1) == none {
+        exit(2)
+    }
+    start_dir(sh)
+    alloc rest := args[i:]
+    if commands {
+        if length(rest) == 0 {
+            expand.complain(sh, "-c needs commands")
+            exit(2)
+        }
+        if length(rest) > 1 {
+            sh.name := rest[1]
+            sh.params := rest[2:]
+        }
+        run.run_text(sh, rest[0])
+    } elif length(rest) > 0 and not from_stdin {
+        alloc file := pattern.place(sh.dir, rest[0])
+        sh.name := rest[0]
+        sh.params := rest[1:]
+        alloc text := none
+        if not file_exists(file) {
+            expand.complain(sh, "no such file")
+            exit(127)
+        }
+        try {
+            text := read_file(file)
+        } except {
+            expand.complain(sh, "cannot be read")
+            exit(126)
+        }
+        if sh.opts.v {
+            streams.write(sh.fds[2], text)
+        }
+        run.run_text(sh, text)
+    } else {
+        sh.params := rest
+        if sh.at_terminal or terminal.is_terminal() {
+            read_start_file(sh)
+            terminal.session(sh)
+        } else {
+            from_input(sh)
+        }
+    }
+    finish(sh)
+}
+
+main()

@@ -1,0 +1,284 @@
+;;;omg
+
+# tools/shell/terminal.omg: the shell in front of a person
+#
+# Prompts, the history and its file, and the end of background jobs.
+
+import "syntax.omg" as syntax
+import "pattern.omg" as pattern
+import "streams.omg" as streams
+import "expand.omg" as expand
+import "builtins.omg" as builtins
+import "complete.omg" as complete
+import "line.omg" as line
+import "run.omg" as run
+
+# --- the history --------------------------------------------------------------------
+#
+# One entry a line. A newline inside an entry is written \n, and a
+# backslash \\.
+
+proc history_file(sh) {
+    alloc file := expand.get(sh, "HISTFILE")
+    if file != none {
+        return file == "" ? none : pattern.place(sh.dir, file)
+    }
+    alloc home := expand.get(sh, "HOME") ?? expand.get(sh, "USERPROFILE")
+    return home == none or home == "" ? none : pattern.place(home, ".omg_shell_history")
+}
+
+proc most_entries(sh) {
+    alloc text := expand.get_or(sh, "HISTSIZE", "")
+    return syntax.is_number(text) and length(text) < 8 ? int(text) : 2000
+}
+
+proc encode(text) {
+    alloc out := []
+    for c in syntax.chars(text) {
+        append(out, c == "\n" ? "\\n" : (c == "\\" ? "\\\\" : c))
+    }
+    return list_join(out, "")
+}
+
+proc decode(text) {
+    if not ("\\" in text) {
+        return text
+    }
+    alloc out := []
+    alloc cs := syntax.chars(text)
+    alloc i := 0
+    loop i < length(cs) {
+        if cs[i] == "\\" and i + 1 < length(cs) {
+            i += 1
+            append(out, cs[i] == "n" ? "\n" : cs[i])
+        } else {
+            append(out, cs[i])
+        }
+        i += 1
+    }
+    return list_join(out, "")
+}
+
+proc load_history(sh) {
+    alloc file := history_file(sh)
+    if file == none or not file_exists(file) {
+        return []
+    }
+    alloc lines := []
+    try {
+        lines := [l for l in expand.cut(read_file(file), "\n") if l != ""]
+    } except { }
+    alloc most := most_entries(sh)
+    if length(lines) > most * 2 {
+        # Long enough to be worth writing anew.
+        lines := lines[length(lines) - most:]
+        try {
+            write_history(file + ".new", lines)
+            file_rename(file + ".new", file)
+        } except { }
+    } elif length(lines) > most {
+        lines := lines[length(lines) - most:]
+    }
+    return [decode(l) for l in lines]
+}
+
+# What was typed can hold secrets: the file is for its owner only, from
+# before there is anything in it.
+proc write_history(file, lines) {
+    file_close(file_open(file, "wb"))
+    chmod(file, 0o600)
+    alloc h := file_open(file, "ab")
+    file_write(h, string_bytes(list_join(lines, "\n") + "\n"))
+    file_close(h)
+}
+
+proc remember(sh, text) {
+    alloc n := length(sh.history)
+    if text == "" or text[0] == " " or (n > 0 and sh.history[n - 1] == text) {
+        return none
+    }
+    append(sh.history, text)
+    alloc file := history_file(sh)
+    if file == none {
+        return none
+    }
+    try {
+        if not file_exists(file) {
+            write_history(file, [encode(text)])
+        } else {
+            alloc h := file_open(file, "ab")
+            file_write(h, string_bytes(encode(text) + "\n"))
+            file_close(h)
+        }
+    } except { }                           # a history is not worth a message
+}
+
+proc history(sh, argv) {
+    if sh.history == none {
+        return 0
+    }
+    if length(argv) > 1 and argv[1] == "-c" {
+        list_truncate(sh.history, 0)
+        alloc file := history_file(sh)
+        try {
+            if file != none and file_exists(file) {
+                write_history(file, [])
+            }
+        } except err {
+            return builtins.wrong(sh, argv, streams.reason(err))
+        }
+        return 0
+    }
+    alloc from := 0
+    if length(argv) > 1 {
+        if not syntax.is_number(argv[1]) or length(argv[1]) > 9 {
+            return builtins.wrong(sh, argv, f"{argv[1]}: a number is expected")
+        }
+        from := length(sh.history) - int(argv[1])
+    }
+    alloc out := []
+    for i, text in sh.history {
+        if i >= from {
+            alloc number := "" + (i + 1)
+            append(out, "     "[:5 - (length(number) < 5 ? length(number) : 5)] + number + "  " + text + "\n")
+        }
+    }
+    return builtins.say(sh, list_join(out, ""))
+}
+
+# --- prompts ------------------------------------------------------------------------------
+
+proc prompt(sh, name) {
+    alloc text := expand.get(sh, name)
+    if text != none {
+        # Variables and commands in it are replaced, and \x1b is the start
+        # of a sequence for the terminal.
+        alloc status := sh.status
+        try {
+            alloc p := syntax.parser(text, none, none)
+            text := expand.one_text(sh, syntax.read_parts(p, syntax.TEXT))
+        } except { }
+        sh.jump := ""
+        sh.status := status
+        return text
+    }
+    if name == "PS2" {
+        return "> "
+    }
+    alloc dir := sh.dir
+    alloc home := expand.get_or(sh, "HOME", "")
+    if home != "" and home != "/" and (dir == home or dir[:length(home) + 1] == home + "/") {
+        dir := "~" + dir[length(home):]
+    }
+    alloc failed := sh.status == 0 ? "" : f"\x1b[31m{sh.status}\x1b[0m "
+    return f"{failed}\x1b[36m{dir}\x1b[0m $ "
+}
+
+# Tell about background jobs that have ended since the last time.
+proc tell_jobs(sh) {
+    run.look_at_jobs(sh)
+    alloc out := []
+    for job in sh.jobs {
+        if run.job_status(job) != none {
+            append(out, run.job_line(sh, job))
+        }
+    }
+    if length(out) > 0 {
+        sh.jobs := [job for job in sh.jobs if run.job_status(job) == none]
+        streams.write(sh.fds[2], list_join(out, ""))
+    }
+}
+
+# --- the session ------------------------------------------------------------------------------
+
+proc is_terminal() {
+    try {
+        stdin_set_raw(true)
+        stdin_set_raw(false)
+        return true
+    } except { }
+    return false
+}
+
+proc raw(on) {
+    try {
+        stdin_set_raw(on)
+    } except { }
+}
+
+proc session(sh) {
+    sh.at_terminal := true
+    sh.opts.i := true
+    sh.watch := true
+    sh.signals := interrupted()
+    sh.history := load_history(sh)
+    alloc ed := line.editor(sh.history, proc(text, place) {
+        return complete.offers(sh, run.TABLE, text, place)
+        }, proc(text) { streams.write(sh.fds[2], text) })
+    alloc typed := []
+    # One parser for all: pasted text can hold several commands.
+    alloc p := none
+
+    proc next_line() {
+        raw(true)
+        alloc text := none
+        try {
+            text := line.read(ed, prompt(sh, length(p.src) == 0 ? "PS1" : "PS2"))
+        } finally {
+            raw(false)
+        }
+        if text == none {
+            return none
+        }
+        append(typed, text)
+        return text + "\n"
+    }
+
+    builtins.load_environment(sh)
+    loop sh.jump != "exit" {
+        if p == none or length(p.src) == 0 {
+            run.reap(sh)
+            tell_jobs(sh)
+            p := syntax.parser("", next_line, sh.aliases)
+            p.typed := true
+        }
+        alloc node := none
+        alloc wrong := ""
+        try {
+            node := syntax.next(p)
+        } except err {
+            wrong := err
+        }
+        if line.INTERRUPT in wrong {
+            sh.status := 130
+            sh.signals := interrupted()
+            typed := []
+            p := none
+            continue
+        }
+        remember(sh, list_join(typed, "\n"))
+        typed := []
+        if wrong != "" {
+            run.wrong_syntax(sh, wrong)
+            sh.jump := ""
+            p := none
+            continue
+        }
+        if node == none {
+            break
+        }
+        syntax.forget(p)
+        sh.signals := interrupted()
+        run.run(sh, node)
+        if sh.jump == "interrupt" or (sh.status == 130 and interrupted() != sh.signals) {
+            streams.write(sh.fds[2], "\n")
+            p := none
+        }
+        sh.signals := interrupted()
+        if sh.jump != "exit" {
+            sh.jump := ""
+            sh.guard := 0
+            sh.loops := 0
+        }
+    }
+}

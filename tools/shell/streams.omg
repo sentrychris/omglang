@@ -1,0 +1,224 @@
+;;;omg
+
+# tools/shell/streams.omg: where the commands of the shell read and write
+#
+# The shell keeps a table of its own for the descriptors 0 to 9, sh.fds.
+# An entry is none (closed) or a dict that several descriptors can share,
+# as after 2>&1. `refs` counts them, and the last one to go closes it:
+#
+#   own    n, h          the stream n this process was started with
+#   file   h             a file or a pipe
+#   memory parts         text that the shell itself collects
+#   text   bytes, at     a here-document that only the shell has read from
+#   null                 nothing, for a system without /dev/null
+
+alloc MOST := 10
+
+proc entry(kind) {
+    return {kind: kind, refs: 0, n: -1, h: none, parts: none, bytes: none, at: 0}
+}
+
+proc of_handle(h) {
+    alloc e := entry("file")
+    e.h := h
+    return e
+}
+
+proc of_text(text) {
+    alloc e := entry("text")
+    e.bytes := string_bytes(text)
+    return e
+}
+
+proc memory() {
+    alloc e := entry("memory")
+    e.parts := []
+    return e
+}
+
+proc own_streams() {
+    alloc fds := list_repeat(none, MOST)
+    for n in 0..3 {
+        alloc e := entry("own")
+        e.n := n
+        e.refs := 1
+        fds[n] := e
+    }
+    return fds
+}
+
+proc close_handle(h) {
+    # Files and pipes come from different builtins.
+    try {
+        if h <= 256 {
+            file_close(h)
+        } else {
+            tcp_close(h)
+        }
+    } except { }
+}
+
+proc release(e) {
+    if e == none {
+        return none
+    }
+    e.refs -= 1
+    if e.refs <= 0 and e.h != none {
+        close_handle(e.h)
+        e.h := none
+    }
+}
+
+# Put an entry (or none) at a descriptor and let go of what was there.
+proc put(fds, fd, e) {
+    if e != none {
+        e.refs += 1
+    }
+    alloc old := fds[fd]
+    fds[fd] := e
+    release(old)
+}
+
+# The table for a part of a script whose changes must not last.
+proc copy(fds) {
+    for e in fds {
+        if e != none {
+            e.refs += 1
+        }
+    }
+    return fds[:]
+}
+
+proc release_all(fds) {
+    for i, e in fds {
+        fds[i] := none
+        release(e)
+    }
+}
+
+# The handle of an entry, or none when there is none.
+proc handle_of(e) {
+    if e.kind == "own" and e.h == none {
+        alloc names := ["/dev/stdin", "/dev/stdout", "/dev/stderr"]
+        try {
+            e.h := file_open(names[e.n], e.n == 0 ? "rb" : "ab")
+        } except { }
+    }
+    return e.h
+}
+
+# Write a text. Returns "" or the error.
+proc write(e, text) {
+    if e == none {
+        return "Bad file descriptor"
+    }
+    if text == "" or e.kind == "null" {
+        return ""
+    }
+    if e.kind == "memory" {
+        append(e.parts, text)
+        return ""
+    }
+    alloc h := handle_of(e)
+    if h == none or e.kind == "text" {
+        return "Bad file descriptor"
+    }
+    alloc n := length(string_bytes(text))
+    alloc at := 0
+    try {
+        loop at < n {
+            at += tcp_write(h, text, at)
+        }
+    } except err {
+        return reason(err)
+    }
+    return ""
+}
+
+# The next byte, -1 at the end or -2 when it cannot be read.
+proc read_byte(e) {
+    if e == none {
+        return -2
+    }
+    if e.kind == "null" {
+        return -1
+    }
+    if e.kind == "text" {
+        if e.at == length(e.bytes) {
+            return -1
+        }
+        e.at += 1
+        return e.bytes[e.at - 1]
+    }
+    if e.kind == "memory" {
+        return -2
+    }
+    alloc h := handle_of(e)
+    if h == none {
+        return -2
+    }
+    try {
+        alloc b := tcp_read(h, 1)
+        if length(b) == 0 {
+            return -1
+        }
+        return b[0]
+    } except { }
+    return -2
+}
+
+# Everything up to the end, as one text.
+proc read_all(h) {
+    alloc parts := []
+    try {
+        loop true {
+            alloc b := tcp_read(h, 65536)
+            if length(b) == 0 {
+                break
+            }
+            append(parts, bytes_to_string(b))
+        }
+    } except { }
+    return list_join(parts, "")
+}
+
+# The system's number of an error such as "ValueError: ... (os error 2)",
+# or 0.
+proc error_number(err) {
+    alloc at := str_find(err, "(os error ")
+    if at < 0 {
+        return 0
+    }
+    alloc n := 0
+    at += 10
+    loop at < length(err) and err[at] >= "0" and err[at] <= "9" {
+        n := n * 10 + int(err[at])
+        at += 1
+    }
+    return n
+}
+
+alloc EPIPE := "Broken pipe"
+
+# The system's words in an error.
+proc reason(err) {
+    match error_number(err) {
+        case 2 { return "No such file or directory" }
+        case 13 { return "Permission denied" }
+        case 20 { return "Not a directory" }
+        case 21 { return "Is a directory" }
+        case 32 { return EPIPE }
+    }
+    alloc end := str_find(err, " (os error ")
+    if end < 0 {
+        return err
+    }
+    alloc at := end
+    loop at > 0 and err[at - 1] != ":" {
+        at -= 1
+    }
+    loop err[at] == " " {
+        at += 1
+    }
+    return err[at:end]
+}

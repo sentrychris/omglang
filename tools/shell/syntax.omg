@@ -1,0 +1,1273 @@
+;;;omg
+
+# tools/shell/syntax.omg: from the text of a script to a tree
+#
+# The grammar is the POSIX one. Words are read by the same procs that
+# read commands, because a word can hold commands: "$(date)".
+#
+#   alloc p := syntax.parser(text, more, aliases)
+#   alloc node := syntax.next(p)        # one line of commands, or none
+#
+# next raises "SyntaxError: ..." for text that is no script. `more` is
+# none, or a proc that gives the next line (with its newline) when the
+# text is used up in the middle of a command, and none at the end of
+# the input.
+#
+# A node is a dict, `t` says which:
+#
+#   seq     items                      a; b
+#   bg      node, src                  a &
+#   andor   first, rest [[op, node]]   a && b || c
+#   pipe    parts, negate              ! a | b
+#   simple  assigns, words, redirs, line
+#   group   body                       { a; }
+#   sub     body, src                  ( a )
+#   if      arms [[test, body]], other
+#   while   test, body, until
+#   for     name, words (none: "$@"), body
+#   case    word, arms [{patterns, body, next}]
+#   func    name, body
+#
+# The compound ones have `redirs` too. `src` is the text the node came
+# from, with the here-documents that belong to it. The shell gives it to
+# another process to run. Parts of a pipe have it as well.
+#
+# A word is {parts, plain, assign}. `plain` is its text when nothing in it
+# has to be expanded, or none; `assign` is [name, word] for the a=b in
+# `export a=b`. A part is a dict, `k` says which, and `q` whether
+# it was quoted:
+#
+#   text   s, g (has unquoted * ? or [)
+#   var    name, op, word        ${name op word}; op "" is the value
+#   run    node, src             $(...)
+#   math   parts                 $((...))
+#   tilde  user
+
+proc bad(p, what) {
+    raise(f"syntax\x01{p.line}\x01{what}")
+}
+
+# The characters of a text as a list, in linear time.
+proc chars(text) {
+    alloc out := []
+    alloc n := length(text)
+    alloc b := string_bytes(text)
+    alloc i := 0
+    if length(b) == n {
+        loop i < n {
+            append(out, text[i])
+            i += 1
+        }
+        return out
+    }
+    n := length(b)
+    loop i < n {
+        alloc c := b[i]
+        alloc k := 1
+        if c >= 240 {
+            k := 4
+        } elif c >= 224 {
+            k := 3
+        } elif c >= 192 {
+            k := 2
+        }
+        # Bytes that are not UTF-8 stay one by one.
+        alloc j := 1
+        loop j < k and i + j < n and b[i + j] >= 128 and b[i + j] < 192 {
+            j += 1
+        }
+        if j < k {
+            k := 1
+        }
+        append(out, bytes_to_string(b[i:i + k]))
+        i += k
+    }
+    return out
+}
+
+proc parser(text, more, aliases) {
+    return {
+        src: chars(text), at: 0, line: 1, more: more, aliases: aliases,
+        # The token that was looked at but not taken.
+        tok: none,
+        # Where the last token that was taken ended.
+        ended: 0,
+        # Here-documents whose text comes after the next newline, and
+        # those that were read: [{redir, end, strip, quoted, from}].
+        waiting: [], docs: [],
+        # Nodes that want their source: [[node, from, to]].
+        sources: [],
+        # Aliases that are being replaced: [[name, where its text ends]].
+        inside: [], alias_next: -1,
+        # Somebody types it: an empty line is one, and nothing follows yet.
+        typed: false
+    }
+}
+
+# The character at the current place, "" at the end of the input.
+proc here(p) {
+    if p.at < length(p.src) {
+        return p.src[p.at]
+    }
+    if p.more == none {
+        return ""
+    }
+    alloc more := p.more
+    alloc line := more()
+    if line == none {
+        p.more := none
+        return ""
+    }
+    for c in chars(line) {
+        append(p.src, c)
+    }
+    return here(p)
+}
+
+proc after(p, n) {
+    if p.at + n < length(p.src) {
+        return p.src[p.at + n]
+    }
+    return ""
+}
+
+proc is_name_start(c) {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+}
+
+proc is_digit(c) {
+    return length(c) == 1 and c >= "0" and c <= "9"
+}
+
+proc is_name_char(c) {
+    return is_name_start(c) or is_digit(c)
+}
+
+proc is_name(s) {
+    if s == "" or not is_name_start(s[0]) {
+        return false
+    }
+    for c in s {
+        if not is_name_char(c) {
+            return false
+        }
+    }
+    return true
+}
+
+proc is_number(s) {
+    if s == "" {
+        return false
+    }
+    for c in s {
+        if not is_digit(c) {
+            return false
+        }
+    }
+    return true
+}
+
+# --- words -------------------------------------------------------------------
+
+# How the text around a part is quoted, and what ends it.
+alloc PLAIN := 0           # a word of a command
+alloc QUOTED := 1          # between double quotes
+alloc BRACE := 2           # the word in ${x:-word}
+alloc BRACE_QUOTED := 3    # the same between double quotes
+alloc TEXT := 4            # a here-document
+alloc MATH := 5            # $((...))
+
+alloc ENDS := " \t\n|&;<>()"
+
+proc flush(parts, run, quoted) {
+    if length(run) == 0 {
+        return none
+    }
+    alloc s := list_join(run, "")
+    list_truncate(run, 0)
+    # Text that was quoted in the same way as the text before joins it.
+    alloc g := not quoted and has_glob(s)
+    if length(parts) > 0 {
+        alloc last := parts[length(parts) - 1]
+        if last.k == "text" and last.q == quoted {
+            last.s := last.s + s
+            last.g := last.g or g
+            return none
+        }
+    }
+    append(parts, {k: "text", s: s, q: quoted, g: g})
+}
+
+# Everything up to the end that `mode` says, as parts. The end is not
+# taken.
+proc read_parts(p, mode) {
+    alloc parts := []
+    alloc run := []
+    alloc quoted := mode == QUOTED or mode >= BRACE_QUOTED
+    alloc parens := 0
+    alloc inner := false       # between the quotes inside "${x:-"..."}"
+    loop true {
+        alloc c := here(p)
+        if c == "" {
+            if mode == QUOTED {
+                bad(p, "a \" has no end")
+            }
+            if mode == BRACE or mode == BRACE_QUOTED {
+                bad(p, "a ${ has no end")
+            }
+            if mode == MATH {
+                bad(p, "a $(( has no end")
+            }
+            break
+        }
+        if mode == PLAIN and c in ENDS {
+            break
+        }
+        if mode == QUOTED and c == "\"" {
+            break
+        }
+        if (mode == BRACE or mode == BRACE_QUOTED) and c == "}" and not inner {
+            break
+        }
+        if mode == MATH {
+            if c == "(" {
+                parens += 1
+            } elif c == ")" {
+                if parens == 0 {
+                    break
+                }
+                parens -= 1
+            }
+        }
+        if c == "\n" {
+            p.line += 1
+        }
+        if c == "\\" {
+            p.at += 1
+            alloc d := here(p)
+            p.at += 1
+            if d == "\n" {
+                p.line += 1            # the line goes on
+            } elif d == "" {
+                p.at -= 1
+                append(run, "\\")
+            } elif not quoted {
+                flush(parts, run, false)
+                append(run, d)
+                flush(parts, run, true)
+            } elif d == "$" or d == "`" or d == "\\" or (d == "\"" and mode != TEXT) or (d == "}" and mode == BRACE_QUOTED) {
+                append(run, d)
+            } else {
+                append(run, "\\")
+                append(run, d)
+            }
+        } elif c == "'" and not quoted {
+            flush(parts, run, false)
+            p.at += 1
+            alloc from := p.at
+            loop true {
+                c := here(p)
+                if c == "" {
+                    bad(p, "a ' has no end")
+                }
+                if c == "'" {
+                    break
+                }
+                if c == "\n" {
+                    p.line += 1
+                }
+                p.at += 1
+            }
+            append(run, list_join(p.src[from:p.at], ""))
+            p.at += 1
+            if run[0] == "" {
+                list_truncate(run, 0)
+                append(parts, {k: "text", s: "", q: true, g: false})
+            }
+            flush(parts, run, true)
+        } elif c == "\"" and mode == BRACE_QUOTED {
+            p.at += 1
+            inner := not inner
+        } elif c == "\"" and not quoted {
+            flush(parts, run, false)
+            p.at += 1
+            alloc more := read_parts(p, QUOTED)
+            p.at += 1
+            if length(more) == 0 {
+                append(parts, {k: "text", s: "", q: true, g: false})
+            }
+            for part in more {
+                append(parts, part)
+            }
+        } elif c == "$" or c == "`" {
+            alloc part := read_dollar(p, quoted, mode)
+            if part == none {
+                append(run, c)
+                p.at += 1
+            } else {
+                flush(parts, run, quoted)
+                append(parts, part)
+            }
+        } else {
+            append(run, c)
+            p.at += 1
+        }
+    }
+    flush(parts, run, quoted)
+    return parts
+}
+
+alloc SPECIAL := "@*#?-$!"
+
+# What a $ or a ` begins, or none when it stands for itself.
+proc read_dollar(p, quoted, mode) {
+    if here(p) == "`" {
+        return read_backquotes(p, quoted)
+    }
+    p.at += 1
+    alloc c := here(p)
+    if c == "(" {
+        p.at += 1
+        if here(p) == "(" {
+            alloc part := read_math(p, quoted)
+            if part != none {
+                return part
+            }
+        }
+        return read_command(p, quoted)
+    }
+    if c == "{" {
+        p.at += 1
+        return read_brace(p, quoted)
+    }
+    if c != "" and is_name_start(c) {
+        alloc from := p.at
+        loop c != "" and is_name_char(c) {
+            p.at += 1
+            c := after(p, 0)
+        }
+        return {k: "var", name: list_join(p.src[from:p.at], ""), op: "", word: none, q: quoted}
+    }
+    if c != "" and (is_digit(c) or c in SPECIAL) {
+        p.at += 1
+        return {k: "var", name: c, op: "", word: none, q: quoted}
+    }
+    p.at -= 1
+    return none
+}
+
+# After "${".
+proc read_brace(p, quoted) {
+    alloc c := here(p)
+    alloc part := {k: "var", name: "", op: "", word: none, q: quoted}
+    if c == "#" {
+        alloc d := after(p, 1)
+        if d != "}" and d != "" and (is_name_char(d) or (d in SPECIAL and after(p, 2) == "}")) {
+            part.op := "length"
+            p.at += 1
+            c := d
+        }
+    }
+    alloc from := p.at
+    if c != "" and is_name_start(c) {
+        loop c != "" and is_name_char(c) {
+            p.at += 1
+            c := here(p)
+        }
+    } elif c != "" and is_digit(c) {
+        loop c != "" and is_digit(c) {
+            p.at += 1
+            c := here(p)
+        }
+    } elif c != "" and c in SPECIAL {
+        p.at += 1
+        c := here(p)
+    }
+    part.name := list_join(p.src[from:p.at], "")
+    if c == "}" and part.name != "" {
+        p.at += 1
+        return part
+    }
+    alloc known := part.name != "" and part.op == ""
+    alloc op := c
+    if c == ":" {
+        p.at += 1
+        c := here(p)
+        op := op + c
+        known := known and c != "" and c in "-=?+"
+    } elif c == "#" or c == "%" {
+        if after(p, 1) == c {
+            p.at += 1
+            op := op + c
+        }
+    } else {
+        known := known and c != "" and c in "-=?+"
+    }
+    if c != "}" {
+        p.at += 1
+    }
+    part.op := op
+    if not known {
+        # Said when it runs, as other shells do.
+        part.op := "bad"
+    }
+    # The pattern of # and % is quoted by its own quotes only.
+    alloc inner := BRACE
+    if quoted and c != "#" and c != "%" {
+        inner := BRACE_QUOTED
+    }
+    part.word := word_of(read_parts(p, inner))
+    if part.word.parts != [] and inner == BRACE {
+        split_tilde(part.word, false)
+    }
+    p.at += 1
+    return part
+}
+
+# After "$(": commands up to the ")".
+proc read_command(p, quoted) {
+    alloc from := p.at
+    alloc waiting := p.waiting
+    p.waiting := []
+    alloc node := read_list(p, true)
+    alloc t := peek(p)
+    if t.t != ")" {
+        unexpected(p, t)
+    }
+    take(p)
+    p.waiting := waiting
+    alloc part := {k: "run", node: node, src: "", q: quoted}
+    append(p.sources, [part, from, p.at - 1])
+    return part
+}
+
+# `...`: a backslash in it stays, except before $ ` and \.
+proc read_backquotes(p, quoted) {
+    alloc run := []
+    alloc line := p.line
+    p.at += 1
+    loop true {
+        alloc c := here(p)
+        if c == "" {
+            bad(p, "a ` has no end")
+        }
+        p.at += 1
+        if c == "`" {
+            break
+        }
+        if c == "\n" {
+            p.line += 1
+        }
+        if c == "\\" {
+            alloc d := here(p)
+            if d == "$" or d == "`" or d == "\\" or (quoted and d == "\"") {
+                p.at += 1
+                c := d
+            }
+        }
+        append(run, c)
+    }
+    alloc src := list_join(run, "")
+    alloc sub := parser(src, none, p.aliases)
+    sub.line := line
+    alloc node := read_all(sub)
+    return {k: "run", node: node, src: src, q: quoted}
+}
+
+# After "$(" with a second "(" next. None, and nothing taken, when it is
+# a command that starts with a subshell.
+proc read_math(p, quoted) {
+    alloc from := p.at
+    alloc line := p.line
+    alloc sources := length(p.sources)
+    p.at += 1
+    alloc parts := []
+    try {
+        parts := read_parts(p, MATH)
+    } except e {
+        if p.more != none or here(p) != "" {
+            raise(e)
+        }
+        parts := none
+    }
+    if parts != none and after(p, 1) == "" {
+        # The second ) can be on a line that was not read yet.
+        p.at += 1
+        here(p)
+        p.at -= 1
+    }
+    if parts != none and here(p) == ")" and after(p, 1) == ")" {
+        p.at += 2
+        return {k: "math", parts: parts, q: quoted}
+    }
+    p.at := from
+    p.line := line
+    list_truncate(p.sources, sources)
+    return none
+}
+
+proc word_of(parts) {
+    alloc word := {parts: parts, plain: none, assign: none}
+    if length(parts) == 0 {
+        word.plain := ""
+    } elif length(parts) == 1 and parts[0].k == "text" and not parts[0].g {
+        word.plain := parts[0].s
+    }
+    return word
+}
+
+# Turn a ~ at the start of a word into a part of its own. In the value of
+# an assignment, one after a : counts as well.
+proc split_tilde(word, value) {
+    alloc parts := []
+    alloc changed := false
+    alloc start := true        # at a place where a ~ counts
+    alloc n := length(word.parts)
+    for i, part in word.parts {
+        if part.k != "text" or part.q or not ("~" in part.s) {
+            append(parts, part)
+            start := value and part.k == "text" and not part.q and part.s[length(part.s) - 1:] == ":"
+            continue
+        }
+        alloc s := part.s
+        alloc text := ""
+        loop s != "" {
+            if start and s[0] == "~" {
+                # The name goes up to a / or a :, and must end in this part
+                # or with the word.
+                alloc end := 1
+                loop end < length(s) and s[end] != "/" and not (value and s[end] == ":") {
+                    end += 1
+                }
+                if end < length(s) or i == n - 1 {
+                    if text != "" {
+                        append(parts, {k: "text", s: text, q: false, g: has_glob(text)})
+                        text := ""
+                    }
+                    append(parts, {k: "tilde", user: s[1:end], q: true})
+                    changed := true
+                    s := s[end:]
+                    start := false
+                    continue
+                }
+            }
+            alloc to := length(s)
+            if value {
+                to := str_find(s, ":") + 1
+                if to == 0 {
+                    to := length(s)
+                }
+            }
+            start := value and s[to - 1] == ":"
+            text := text + s[:to]
+            s := s[to:]
+        }
+        if text != "" {
+            append(parts, {k: "text", s: text, q: false, g: has_glob(text)})
+        }
+    }
+    if changed {
+        word.parts := parts
+        word.plain := none
+    }
+}
+
+# Can this text be a pattern? The command "[" is so common that it is
+# worth not looking for files.
+proc has_glob(s) {
+    return "*" in s or "?" in s or ("[" in s and s != "[")
+}
+
+# --- tokens ------------------------------------------------------------------
+#
+# {t, a, b}: `t` is "word", "number" (a digit before < or >), "newline",
+# "end" or the operator itself; a and b are where it starts and ends.
+# A word has `word`, and `bare`, its text if no part of it was quoted.
+
+alloc OPERATORS := [
+    "&&", "||", ";;", ";&", "<<-", "<<", "<&", "<>", "<", ">>", ">&", ">|", ">",
+    "&", "|", ";", "(", ")"
+]
+
+proc peek(p) {
+    if p.tok == none {
+        p.tok := read_token(p)
+    }
+    return p.tok
+}
+
+proc take(p) {
+    alloc t := peek(p)
+    p.tok := none
+    p.ended := t.b
+    return t
+}
+
+proc read_token(p) {
+    loop true {
+        alloc c := here(p)
+        if c == " " or c == "\t" {
+            p.at += 1
+        } elif c == "\\" and look_after(p) == "\n" {
+            p.at += 2
+            p.line += 1
+        } elif c == "#" {
+            loop c != "" and c != "\n" {
+                p.at += 1
+                c := after(p, 0)
+            }
+        } else {
+            break
+        }
+    }
+    alloc from := p.at
+    alloc c := here(p)
+    if c == "" {
+        return {t: "end", a: from, b: from}
+    }
+    if c == "\n" {
+        p.at += 1
+        p.line += 1
+        if length(p.waiting) > 0 {
+            read_documents(p)
+        }
+        return {t: "newline", a: from, b: from + 1}
+    }
+    if c in ENDS {
+        for op in OPERATORS {
+            if c == op[0] {
+                alloc n := length(op)
+                if n == 1 or (after(p, 1) == op[1] and (n == 2 or after(p, 2) == op[2])) {
+                    p.at += n
+                    return {t: op, a: from, b: p.at}
+                }
+            }
+        }
+    }
+    alloc parts := read_parts(p, PLAIN)
+    alloc t := {t: "word", a: from, b: p.at, word: word_of(parts), bare: none}
+    if length(parts) == 1 and parts[0].k == "text" and not parts[0].q {
+        t.bare := parts[0].s
+        alloc d := here(p)
+        if (d == "<" or d == ">") and is_number(t.bare) {
+            t.t := "number"
+        }
+    }
+    return t
+}
+
+# The character after the current one, for which a line may be needed.
+proc look_after(p) {
+    p.at += 1
+    alloc c := here(p)
+    p.at -= 1
+    return c
+}
+
+proc unexpected(p, t) {
+    if t.t == "end" {
+        bad(p, "the text ends in the middle of a command")
+    }
+    if t.t == "newline" {
+        bad(p, "a line ends where a command goes on")
+    }
+    alloc text := list_join(p.src[t.a:t.b], "")
+    bad(p, f"\"{text}\" is not expected here")
+}
+
+# The text of the here-documents that were begun on the line before.
+proc read_documents(p) {
+    alloc waiting := p.waiting
+    p.waiting := []
+    for doc in waiting {
+        alloc from := p.at
+        alloc lines := []
+        loop true {
+            if here(p) == "" {
+                break              # like other shells: the end will do
+            }
+            alloc a := p.at
+            if doc.strip {
+                loop here(p) == "\t" {
+                    p.at += 1
+                }
+                a := p.at
+            }
+            alloc c := here(p)
+            loop c != "" and c != "\n" {
+                p.at += 1
+                c := after(p, 0)
+                if c == "" {
+                    c := here(p)
+                }
+            }
+            alloc line := list_join(p.src[a:p.at], "")
+            if c == "\n" {
+                p.at += 1
+                p.line += 1
+            }
+            if line == doc.end {
+                break
+            }
+            append(lines, line + "\n")
+        }
+        alloc text := list_join(lines, "")
+        if doc.quoted {
+            doc.redir.word := word_of([{k: "text", s: text, q: true, g: false}])
+        } else {
+            alloc sub := parser(text, none, p.aliases)
+            sub.line := doc.line
+            doc.redir.word := word_of(read_parts(sub, TEXT))
+            fill_sources(sub)
+        }
+        alloc raw := list_join(p.src[from:p.at], "")
+        if raw == "" or raw[length(raw) - 1] != "\n" {
+            raw := raw + "\n"
+        }
+        append(p.docs, {from: doc.from, at: from, raw: raw})
+    }
+}
+
+# --- commands ----------------------------------------------------------------
+
+alloc RESERVED := {
+    "!": 1, "{": 1, "}": 1, "case": 1, "do": 1, "done": 1, "elif": 1, "else": 1,
+    "esac": 1, "fi": 1, "for": 1, "if": 1, "in": 1, "then": 1, "until": 1, "while": 1
+}
+
+# Reserved words that end a list of commands.
+alloc CLOSERS := {"}": 1, "do": 1, "done": 1, "elif": 1, "else": 1, "esac": 1, "fi": 1, "then": 1}
+
+proc skip_newlines(p) {
+    loop peek(p).t == "newline" {
+        take(p)
+    }
+}
+
+# The reserved word that comes next where a command can start, or "".
+proc reserved(p) {
+    replace_alias(p)
+    alloc t := peek(p)
+    if t.t == "word" and t.bare != none and has_key(RESERVED, t.bare) {
+        return t.bare
+    }
+    return ""
+}
+
+# Put the text of an alias in the place of its name.
+proc replace_alias(p) {
+    if p.aliases == none or length(p.aliases) == 0 {
+        return none
+    }
+    loop true {
+        alloc t := peek(p)
+        if t.t != "word" or t.bare == none or not has_key(p.aliases, t.bare) {
+            return none
+        }
+        alloc inside := []
+        for one in p.inside {
+            if one[1] > t.a {
+                if one[0] == t.bare {
+                    return none        # no alias inside itself
+                }
+                append(inside, one)
+            }
+        }
+        alloc text := chars(p.aliases[t.bare])
+        alloc grew := length(text) - (t.b - t.a)
+        for one in inside {
+            one[1] := one[1] + grew
+        }
+        # One more than its end, so that the last word counts as inside.
+        append(inside, [t.bare, t.a + length(text)])
+        p.inside := inside
+        p.src := p.src[:t.a] + text + p.src[t.b:]
+        p.at := t.a
+        p.tok := none
+        # After an alias that ends in a blank, the next word can be one.
+        p.alias_next := -1
+        if length(text) > 0 and (text[length(text) - 1] == " " or text[length(text) - 1] == "\t") {
+            p.alias_next := t.a + length(text)
+        }
+    }
+}
+
+proc expect(p, word) {
+    alloc t := peek(p)
+    if t.t != "word" or t.bare != word {
+        unexpected(p, t)
+    }
+    take(p)
+}
+
+# A list of commands up to a word or an operator that ends it. With
+# `lines`, newlines separate commands too; without, one ends the list.
+proc read_list(p, lines) {
+    alloc items := []
+    if lines {
+        skip_newlines(p)
+    }
+    loop true {
+        alloc t := peek(p)
+        if t.t == "end" or t.t == ")" or t.t == "newline" or t.t == ";;" or t.t == ";&" {
+            break
+        }
+        if has_key(CLOSERS, reserved(p)) {
+            break
+        }
+        t := peek(p)
+        alloc node := read_andor(p)
+        alloc to := p.ended
+        alloc sep := peek(p)
+        if sep.t == "&" {
+            take(p)
+            node := {t: "bg", node: node, src: ""}
+            append(p.sources, [node, t.a, to])
+        } elif sep.t == ";" {
+            take(p)
+        } elif not (lines and sep.t == "newline") {
+            append(items, node)
+            break
+        }
+        append(items, node)
+        if lines {
+            skip_newlines(p)
+        }
+    }
+    if length(items) == 1 {
+        return items[0]
+    }
+    return {t: "seq", items: items}
+}
+
+# The same where there must be a command.
+proc read_body(p) {
+    alloc node := read_list(p, true)
+    if node.t == "seq" and length(node.items) == 0 {
+        unexpected(p, peek(p))
+    }
+    return node
+}
+
+proc read_andor(p) {
+    alloc first := read_pipe(p)
+    alloc rest := []
+    loop peek(p).t == "&&" or peek(p).t == "||" {
+        alloc op := take(p).t
+        skip_newlines(p)
+        append(rest, [op, read_pipe(p)])
+    }
+    if length(rest) == 0 {
+        return first
+    }
+    return {t: "andor", first: first, rest: rest}
+}
+
+proc read_pipe(p) {
+    alloc negate := false
+    loop reserved(p) == "!" {
+        take(p)
+        negate := not negate
+    }
+    alloc parts := []
+    alloc spans := []
+    loop true {
+        alloc a := peek(p).a
+        replace_alias(p)
+        append(parts, read_one(p))
+        append(spans, [a, p.ended])
+        if peek(p).t != "|" {
+            break
+        }
+        take(p)
+        skip_newlines(p)
+    }
+    if length(parts) == 1 and not negate {
+        return parts[0]
+    }
+    if length(parts) > 1 {
+        for i, part in parts {
+            append(p.sources, [part, spans[i][0], spans[i][1]])
+        }
+    }
+    return {t: "pipe", parts: parts, negate: negate}
+}
+
+proc is_redirection(t) {
+    return t.t == "number" or t.t[0] == "<" or t.t[0] == ">"
+}
+
+proc read_redirection(p) {
+    alloc t := take(p)
+    alloc fd := -1
+    if t.t == "number" {
+        fd := number_of(t.bare)
+        t := take(p)
+    }
+    alloc op := t.t
+    if fd == -1 {
+        fd := 1
+        if op[0] == "<" {
+            fd := 0
+        }
+    }
+    alloc w := peek(p)
+    if w.t != "word" {
+        unexpected(p, w)
+    }
+    take(p)
+    alloc redir := {fd: fd, op: op, word: w.word}
+    if op == "<<" or op == "<<-" {
+        redir.op := "<<"
+        alloc end := []
+        alloc quoted := false
+        for part in w.word.parts {
+            if part.k == "text" {
+                append(end, part.s)
+                quoted := quoted or part.q
+            }
+        }
+        alloc stop := list_join(end, "")
+        if not quoted {
+            stop := list_join(p.src[w.a:w.b], "")
+        }
+        append(p.waiting, {redir: redir, end: stop, strip: op == "<<-", quoted: quoted, from: t.a, line: p.line})
+    } elif redir.word.plain == none {
+        split_tilde(redir.word, false)
+    } elif redir.word.plain != "" and redir.word.plain[0] == "~" {
+        split_tilde(redir.word, false)
+    }
+    return redir
+}
+
+proc number_of(s) {
+    if length(s) > 9 {
+        return 999999999
+    }
+    return int(s)
+}
+
+proc read_redirections(p) {
+    alloc out := []
+    loop is_redirection(peek(p)) {
+        append(out, read_redirection(p))
+    }
+    return out
+}
+
+# One command of a pipe.
+proc read_one(p) {
+    alloc t := peek(p)
+    alloc word := reserved(p)
+    alloc node := none
+    if t.t == "(" {
+        take(p)
+        alloc from := p.ended
+        alloc body := read_body(p)
+        t := take(p)
+        if t.t != ")" {
+            unexpected(p, t)
+        }
+        node := {t: "sub", body: body}
+    } elif word == "{" {
+        take(p)
+        alloc body := read_body(p)
+        expect(p, "}")
+        node := {t: "group", body: body}
+    } elif word == "if" {
+        node := read_if(p)
+    } elif word == "while" or word == "until" {
+        take(p)
+        alloc test := read_body(p)
+        node := {t: "while", test: test, until: word == "until", body: read_do(p)}
+    } elif word == "for" {
+        node := read_for(p)
+    } elif word == "case" {
+        node := read_case(p)
+    } elif word != "" {
+        unexpected(p, peek(p))
+    } else {
+        return read_simple(p)
+    }
+    node.redirs := read_redirections(p)
+    return node
+}
+
+proc read_do(p) {
+    skip_newlines(p)
+    expect(p, "do")
+    alloc body := read_body(p)
+    expect(p, "done")
+    return body
+}
+
+proc read_if(p) {
+    alloc arms := []
+    alloc other := none
+    loop true {
+        take(p)                            # if or elif
+        alloc test := read_body(p)
+        expect(p, "then")
+        append(arms, [test, read_body(p)])
+        alloc word := reserved(p)
+        if word == "elif" {
+            continue
+        }
+        if word == "else" {
+            take(p)
+            other := read_body(p)
+        }
+        expect(p, "fi")
+        return {t: "if", arms: arms, other: other}
+    }
+}
+
+proc read_for(p) {
+    take(p)
+    alloc t := take(p)
+    if t.t != "word" or t.bare == none or not is_name(t.bare) {
+        unexpected(p, t)
+    }
+    alloc node := {t: "for", name: t.bare, words: none, body: none, line: p.line}
+    skip_newlines(p)
+    t := peek(p)
+    if t.t == "word" and t.bare == "in" {
+        take(p)
+        node.words := []
+        loop true {
+            t := take(p)
+            if t.t == ";" or t.t == "newline" {
+                break
+            }
+            if t.t != "word" {
+                unexpected(p, t)
+            }
+            split_tilde(t.word, false)
+            append(node.words, t.word)
+        }
+    } elif t.t == ";" {
+        take(p)
+    }
+    node.body := read_do(p)
+    return node
+}
+
+proc read_case(p) {
+    take(p)
+    alloc t := take(p)
+    if t.t != "word" {
+        unexpected(p, t)
+    }
+    split_tilde(t.word, false)
+    alloc node := {t: "case", word: t.word, arms: [], line: p.line}
+    skip_newlines(p)
+    expect(p, "in")
+    loop true {
+        skip_newlines(p)
+        t := peek(p)
+        if t.t == "word" and t.bare == "esac" {
+            take(p)
+            return node
+        }
+        if t.t == "(" {
+            take(p)
+        }
+        alloc patterns := []
+        loop true {
+            t := take(p)
+            if t.t != "word" {
+                unexpected(p, t)
+            }
+            split_tilde(t.word, false)
+            append(patterns, t.word)
+            t := take(p)
+            if t.t == ")" {
+                break
+            }
+            if t.t != "|" {
+                unexpected(p, t)
+            }
+        }
+        alloc body := read_list(p, true)
+        t := peek(p)
+        if t.t == ";;" or t.t == ";&" {
+            take(p)
+        } elif t.t != "word" or t.bare != "esac" {
+            unexpected(p, t)
+        }
+        append(node.arms, {patterns: patterns, body: body, next: t.t == ";&"})
+    }
+}
+
+# Where the = of an assignment is in a word's first part, or -1.
+proc assignment_at(word) {
+    if length(word.parts) == 0 {
+        return -1
+    }
+    alloc first := word.parts[0]
+    if first.k != "text" or first.q {
+        return -1
+    }
+    alloc at := str_find(first.s, "=")
+    if at < 1 or not is_name(first.s[:at]) {
+        return -1
+    }
+    return at
+}
+
+# Split NAME=value into [name, the word of the value].
+proc split_assignment(word) {
+    alloc at := assignment_at(word)
+    alloc first := word.parts[0]
+    alloc parts := []
+    alloc rest := first.s[at + 1:]
+    if rest != "" {
+        append(parts, {k: "text", s: rest, q: false, g: has_glob(rest)})
+    }
+    for i, part in word.parts {
+        if i > 0 {
+            append(parts, part)
+        }
+    }
+    alloc value := word_of(parts)
+    split_tilde(value, true)
+    return [first.s[:at], value]
+}
+
+# Commands whose arguments NAME=value are assignments: the value is not
+# split into fields.
+alloc DECLARE := ["export", "readonly", "local"]
+
+proc read_simple(p) {
+    alloc node := {t: "simple", assigns: [], words: [], redirs: [], line: p.line}
+    loop true {
+        alloc t := peek(p)
+        if p.alias_next >= 0 and t.t == "word" {
+            if t.a >= p.alias_next {
+                p.alias_next := -1
+                replace_alias(p)
+                t := peek(p)
+            }
+        }
+        if is_redirection(t) {
+            append(node.redirs, read_redirection(p))
+        } elif t.t == "word" {
+            take(p)
+            if length(node.words) == 0 {
+                if assignment_at(t.word) > 0 {
+                    append(node.assigns, split_assignment(t.word))
+                    if length(node.words) == 0 and peek(p).t == "word" {
+                        replace_alias(p)
+                    }
+                    continue
+                }
+                if t.bare != none and peek(p).t == "(" and length(node.assigns) == 0 and length(node.redirs) == 0 {
+                    return read_function(p, t)
+                }
+            }
+            if length(node.words) > 0 and node.words[0].plain in DECLARE and assignment_at(t.word) > 0 {
+                t.word.assign := split_assignment(t.word)
+                t.word.plain := none
+            } else {
+                split_tilde(t.word, false)
+            }
+            append(node.words, t.word)
+        } elif t.t == "(" {
+            unexpected(p, t)
+        } else {
+            break
+        }
+    }
+    if length(node.words) == 0 and length(node.assigns) == 0 and length(node.redirs) == 0 {
+        unexpected(p, peek(p))
+    }
+    return node
+}
+
+proc read_function(p, t) {
+    if not is_name(t.bare) {
+        bad(p, f"\"{t.bare}\" cannot be the name of a function")
+    }
+    alloc line := p.line
+    take(p)
+    alloc close := take(p)
+    if close.t != ")" {
+        unexpected(p, close)
+    }
+    skip_newlines(p)
+    alloc from := peek(p).a
+    alloc body := read_one(p)
+    alloc node := {t: "func", name: t.bare, body: body, src: ""}
+    append(p.sources, [node, from, p.ended])
+    return node
+}
+
+# --- the whole ---------------------------------------------------------------
+
+# Give the nodes that want it the text they came from. That has to wait
+# until the here-documents, which come after it, were read.
+proc fill_sources(p) {
+    for one in p.sources {
+        alloc a := one[1]
+        alloc b := one[2]
+        alloc text := list_join(p.src[a:b], "")
+        for doc in p.docs {
+            if doc.from >= a and doc.from < b and doc.at >= b {
+                if text[length(text) - 1] != "\n" {
+                    text := text + "\n"
+                }
+                text := text + doc.raw
+            }
+        }
+        one[0].src := text
+    }
+    p.sources := []
+}
+
+# The commands up to the end of a line, or none at the end of the text.
+proc next(p) {
+    p.sources := []
+    p.docs := []
+    if p.typed and peek(p).t == "newline" {
+        take(p)
+        return {t: "seq", items: []}
+    }
+    skip_newlines(p)
+    if peek(p).t == "end" {
+        return none
+    }
+    alloc node := read_list(p, false)
+    alloc t := peek(p)
+    if t.t == "end" {
+        if length(p.waiting) > 0 {
+            read_documents(p)
+        }
+    } elif t.t != "newline" {
+        unexpected(p, t)
+    } else {
+        take(p)
+    }
+    fill_sources(p)
+    return node
+}
+
+# Forget the text that is done with. For a parser that lives as long as a
+# session at a terminal.
+proc forget(p) {
+    p.src := p.src[p.at:]
+    p.at := 0
+    p.inside := []
+    p.alias_next := -1
+}
+
+# All commands of a text as one node.
+proc read_all(p) {
+    alloc items := []
+    loop true {
+        alloc node := next(p)
+        if node == none {
+            return {t: "seq", items: items}
+        }
+        append(items, node)
+    }
+}
