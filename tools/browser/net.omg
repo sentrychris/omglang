@@ -23,6 +23,7 @@ import "util.omg" as u
 import "url.omg" as url
 import "cookies.omg" as cookies
 import "site.omg" as site
+import "csp.omg" as csp
 import "../lib/inflate.omg" as zip
 import "io.omg" as io
 import "tls.omg" as tls
@@ -671,6 +672,11 @@ proc fetch_data(address, p) {
 #   credentials      to which servers cookies go: "same-origin", "include"
 #                    or "omit"
 #   redirect         "follow", "error" or "manual"
+#   may              proc(to, first): whether the page's own rules allow this
+#                    address, on the way from `first` (false: it is that)
+#   upgrade          "all" when they want everything over HTTPS, "own" for
+#                    links, which are upgraded to the page's own server only
+#   integrity        checksums, of which the answer has to have one
 proc ask(kind, page) {
     alloc from := page == "" ? false : url.parse(page)
     if from != false and from.scheme == "about" and kind == "page" {
@@ -678,10 +684,15 @@ proc ask(kind, page) {
     }
     return {
         kind: kind, page: from, source: from, method: "GET", body: false, headers: [],
+        may: false, upgrade: "", integrity: "",
         policy: site.USUAL, mode: kind == "data" ? "cors" : "no-cors",
         credentials: kind == "data" ? "same-origin" : "include", redirect: "follow"
     }
 }
+
+# Why something is not fetched that the page's own rules rule out.
+alloc NOT_ALLOWED := "the rules of the page itself do not allow it"
+alloc NOT_WHOLE := "it is not what the page expects (integrity)"
 
 # What servers have said about requests from other origins: key -> {until,
 # headers}. So that not each request takes two.
@@ -728,8 +739,10 @@ proc preflight(p, who, method, names, with_cookies, policy, source, far) {
 
 # Whether the address `p` was changed to ask over HTTPS for what the page
 # wants over HTTP.
-proc secured(kind, page, p) {
-    if not site.wants_https(kind, page, p) {
+proc wants_all(w, p) { return w.upgrade == "all" or (w.upgrade == "own" and w.page != false and w.page.host == p.host) }
+
+proc secured(w, p) {
+    if not site.wants_https(w.kind, w.page, p) and not (wants_all(w, p) and p.scheme == "http" and not cookies.safe_way(p)) {
         return false
     }
     p.scheme := "https"
@@ -762,24 +775,33 @@ proc fetch(address, w) {
     }
     alloc far := 0                       # see site.introduction
     alloc hops := 0
+    alloc first := false
     loop hops < 21 {
         hops += 1
         alloc p := url.parse(address)
         if p == false {
             return failure(address, "this is not an address the browser understands")
         }
-        if secured(w.kind, page, p) {
+        if secured(w, p) {
             address := url.to_string(p)
         }
         alloc why := site.refusal(w.kind, page, p, hops > 1)
+        if why == "" and w.may != false {
+            alloc may := w.may
+            why := may(p, first) ? "" : NOT_ALLOWED
+        }
         if why != "" {
             return failure(address, why)
+        }
+        if hops == 1 {
+            first := p
         }
         if p.scheme == "file" {
             return fetch_file(address, p)
         }
         if p.scheme == "data" {
-            return fetch_data(address, p)
+            alloc said := fetch_data(address, p)
+            return said.status == 0 or csp.is_whole(said.body, w.integrity) ? said : failure(address, NOT_WHOLE)
         }
         cross := cross or not site.same_origin(page, p)
         far := u.max(far, site.distance(page, p))
@@ -848,7 +870,7 @@ proc fetch(address, w) {
             if next == "" or to == false {
                 return failure(address, "the site sent the browser to an address that makes no sense")
             }
-            if secured(w.kind, page, to) {
+            if secured(w, to) {
                 next := url.to_string(to)
             }
             # a "#part" survives a redirect that names none
@@ -887,6 +909,9 @@ proc fetch(address, w) {
         alloc data := unpacked(r)
         if type_of(data) != 5 {
             return failure(address, data)
+        }
+        if w.integrity != "" and (cross and not asking or not csp.is_whole(data, w.integrity)) {
+            return failure(address, NOT_WHOLE)
         }
         return {
             status: status, error: "", headers: asking ? site.visible(r.headers, with_cookies) : r.headers, body: data, url: address,
