@@ -17,8 +17,11 @@ import "core.omg" as core
 import "scroll.omg" as scroll
 import "menus.omg" as menus
 import "edit.omg" as edit
+import "drag.omg" as dragging
 
 alloc BLINK := 530                 # milliseconds the caret is there, and is not
+
+alloc COLUMNS := 1 << 30           # more than a line has letters
 
 alloc LONG := 400                  # letters in a row, from which on only those in sight are drawn
 
@@ -57,6 +60,7 @@ class Area extends scroll.Rolling {
     alloc drag_by := ""            # "word" or "line" after two or three clicks
     alloc drag_from := none
     alloc drag_timer := 0
+    alloc lifted := none           # the button went down here on what is selected: it may be dragged
 
     proc init(name, text, fn) {
         super.init()
@@ -64,6 +68,11 @@ class Area extends scroll.Rolling {
         self.fn := fn
         self.edit := edit.Edit(text)
         self.forget_rows()
+        self.takes := {
+            offer: proc(k, load, part, held) { return self.offer(load, self.place_of(part), held) },
+            take: proc(k, load, part, held) { return self.take(load, self.place_of(part), held) },
+            wait: none
+        }
     }
 
     # Say what is wrong with the text, "" when nothing is.
@@ -272,8 +281,9 @@ class Area extends scroll.Rolling {
     proc lift() { return theme.px(self.pad) // 2 - self.top }
 
     # [x, y] of the caret in the window
-    proc caret_spot() {
-        alloc r := self.row_of(self.edit.caret)
+    proc caret_spot() { return self.spot_of(self.edit.caret) }
+    proc spot_of(p) {
+        alloc r := self.row_of(p)
         alloc v := self.page()
         return [v[0] + floor(r[1] + 0.5) - self.left, v[1] + self.lift() + r[0] * self.row_h()]
     }
@@ -532,13 +542,32 @@ class Area extends scroll.Rolling {
 
     proc pointer(x, y) {
         alloc v := self.view()
-        return x >= v[0] and x < v[0] + v[2] and y >= v[1] and y < v[1] + v[3] ? "text" : "arrow"
+        return x >= v[0] and x < v[0] + v[2] and y >= v[1] and y < v[1] + v[3] and self.on_selected(x, y) == false ? "text" : "arrow"
+    }
+    # Is what is selected here?
+    proc on_selected(x, y) {
+        alloc e := self.edit
+        if e.has_selection() == false or self.secret { return false }
+        alloc p := self.place_under(x, y)
+        if edit.before(p, e.start()) or edit.before(e.end(), p) { return false }
+        # the place is the nearest one: it may be beside what is selected, or
+        # beside the end of a line
+        alloc s := self.spot_of(p)
+        alloc h := self.row_h()
+        if p == e.start() and x < s[0] or p == e.end() and x >= s[0] { return false }
+        return abs(x - s[0]) <= h and y >= s[1] and y < s[1] + h
     }
     proc press(x, y, button, clicks, held) {
         if button == 3 { return false }
         if button != 1 { return true }
         alloc p := self.place_under(x, y)
         self.want_x := -1
+        self.lifted := none
+        if clicks == 1 and (held & core.SHIFT) == 0 and self.on_selected(x, y) {
+            self.lifted := p
+            self.drag_from := none
+            return true
+        }
         self.drag_from := [p, p]
         self.drag_by := ""
         if clicks == 2 {
@@ -596,6 +625,70 @@ class Area extends scroll.Rolling {
     }
     proc release(x, y, button) {
         self.drag_from := none
+        # it was no more than a click
+        if self.lifted != none { self.go(self.lifted, false) }
+        self.lifted := none
+        return none
+    }
+
+    # --- dragging, see drag.omg ---
+
+    # What is selected goes along, as the words of a load.
+    proc load_at(x, y) {
+        if self.loads != none { return super.load_at(x, y) }
+        if self.lifted == none { return none }
+        self.lifted := none
+        return dragging.words(self.edit.selected(), self.id)
+    }
+    # Its parts are the places between two letters.
+    proc part_at(x, y) {
+        alloc p := self.place_under(x, y)
+        return p[0] * COLUMNS + p[1]
+    }
+    proc place_of(part) {
+        # the text may have changed since
+        return self.edit.place([part // COLUMNS, part % COLUMNS])
+    }
+    proc part_rect(part) {
+        alloc s := self.spot_of(self.place_of(part))
+        alloc v := self.view()
+        alloc x := core.most_of(v[0], s[0] - theme.px(1))
+        alloc y := core.most_of(v[1], s[1])
+        return [x, y, core.least_of(v[0] + v[2], s[0] + theme.px(2)) - x, core.least_of(v[1] + v[3], s[1] + self.row_h()) - y]
+    }
+    proc offer(load, p, held) {
+        if load.kind != "words" or self.readonly { return "" }
+        if load.from != self.id { return "Put it here" }
+        if not edit.before(p, self.edit.start()) and not edit.before(self.edit.end(), p) { return "" }
+        return (held & core.CTRL) != 0 ? "Copy it here" : ["Move it here", "move"]
+    }
+    # The new text is selected.
+    proc take(load, p, held) {
+        alloc e := self.edit
+        self.win.set_focus(self)
+        if load.from == self.id and (held & core.CTRL) == 0 {
+            alloc a := e.start()
+            alloc b := e.end()
+            alloc cps := e.cps_in(a, b)
+            # in one step, for undo()
+            if edit.before(p, a) {
+                e.replace(p, b, [*cps, *e.cps_in(p, a)], "")
+                e.caret := e.end_of(p, cps)
+                e.anchor := p
+            } else {
+                alloc rest := e.cps_in(b, p)
+                e.replace(a, p, [*rest, *cps], "")
+                e.anchor := e.end_of(a, rest)
+            }
+            self.want_x := -1
+            return self.told()
+        }
+        e.go(p, false)
+        self.put_in(edit.newlines(utf8.cps(load.words)), "")
+        if e.caret != p {
+            e.anchor := p
+            self.damage()
+        }
         return none
     }
 
@@ -620,6 +713,7 @@ class Area extends scroll.Rolling {
         self.blink := 0
         self.edit.joined := ""
         self.drag_from := none
+        self.lifted := none
         self.damage()
         return none
     }

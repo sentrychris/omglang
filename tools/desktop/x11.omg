@@ -2,10 +2,11 @@
 
 # tools/desktop/x11.omg
 #
-# Talk to the window server directly. A program with one window does not
-# need this: `window_open` and its friends do it. It is for programs
-# that `window_open` is too little for, such as the bar with the menu,
-# which has to know what other windows there are, and for tests.
+# Talk to the window server directly, ours or any other X server. A
+# program that shows pictures does not need this: `window_open` and its
+# friends do it. It is for programs that those are too little for: the
+# bar with the menu, which has to know what other windows there are, the
+# windows of the toolkit (tools/ui/xwindow.omg), and tests.
 #
 #   alloc x := x11.connect(none)
 #   alloc id := x11.window(x, 0, 0, 300, 200, 0xFFFFFF, x11.KEYS)
@@ -20,8 +21,6 @@
 import "server/wire.omg" as w
 import "../lib/utf8.omg" as utf8
 
-alloc ROOT := 0x26
-
 # What to be told about a window: add up those that are wanted.
 alloc KEYS := 3
 alloc BUTTONS := 12
@@ -33,11 +32,14 @@ alloc STRUCTURE := 131072
 alloc FOCUS := 0x200000
 alloc PROPERTIES := 0x400000
 
-# The secret for a display, from the file that XAUTHORITY names.
+# The secret for a display, from the file that XAUTHORITY names or the
+# one in the home folder.
 proc secret(number) {
     alloc path := env_get("XAUTHORITY")
     if path == none or path == "" {
-        return to_bytes([])
+        path := env_get("HOME")
+        if path == none or path == "" { return to_bytes([]) }
+        path := path + "/.Xauthority"
     }
     alloc b := to_bytes([])
     try {
@@ -90,7 +92,8 @@ proc connect(display) {
 proc connect_with(host, number, cookie) {
     alloc fd := host == "" ? tcp_connect(f"unix:/tmp/.X11-unix/X{number}", 0) : tcp_connect(host, 6000 + number)
     alloc x := {fd: fd, seq: 0, have: to_bytes([]),
-                events: [], error: none, atoms: {}, ids: 0, base: 0, open: true, width: 0, height: 0}
+        events: [], error: none, atoms: {}, ids: 0, base: 0, open: true, width: 0, height: 0,
+        root: 0, depth: 0, plain: false, pen: 0}
     alloc method := string_bytes("MIT-MAGIC-COOKIE-1")
     alloc hello := bytes_repeat(0, 12)
     hello[0] := 108
@@ -115,7 +118,12 @@ proc connect_with(host, number, cookie) {
         return x
     }
     x.base := w.u32(b, 12)
-    alloc screen := 40 + w.pad4(w.u16(b, 24)) + b[29] * 8
+    alloc formats := 40 + w.pad4(w.u16(b, 24))
+    alloc screen := formats + b[29] * 8
+    x.root := w.u32(b, screen)
+    x.depth := b[screen + 38]
+    # are pixels four bytes, blue first? put() knows no others
+    for i in 0..b[29] { if b[formats + i * 8] == x.depth and b[formats + i * 8 + 1] == 32 and b[30] == 0 and x.depth >= 24 { x.plain := true } }
     x.width := w.u16(b, screen + 20)
     x.height := w.u16(b, screen + 22)
     return x
@@ -286,7 +294,10 @@ proc atom_name(x, number) {
     }
     ask(x, 17, 0, words([number]))
     alloc r := answer(x)
-    return r == none ? none : bytes_to_string(r[32:32 + w.u16(r, 8)])
+    if r == none { return none }
+    alloc name2 := bytes_to_string(r[32:32 + w.u16(r, 8)])
+    x.atoms[name2] := number
+    return name2
 }
 
 # A new number for something.
@@ -300,7 +311,7 @@ proc window(x, left, top, ww, h, back, mask) {
     alloc id := fresh(x)
     alloc b := bytes_repeat(0, 36)
     w.put32(b, 0, id)
-    w.put32(b, 4, ROOT)
+    w.put32(b, 4, x.root)
     w.put16(b, 8, left & 65535)
     w.put16(b, 10, top & 65535)
     w.put16(b, 12, ww)
@@ -386,14 +397,25 @@ proc kind(x, id, what) {
     return set_numbers(x, id, "_NET_WM_WINDOW_TYPE", "ATOM", [atom(x, "_NET_WM_WINDOW_TYPE_" + what)])
 }
 
+# A property, whose name is an atom here, as [kind, bytes], or none when
+# there is no such one. `away` deletes it.
+proc read_property(x, id, name, away) {
+    alloc out := to_bytes([])
+    alloc at := 0
+    loop true {
+        ask(x, 20, away ? 1 : 0, words([id, name, 0, at, 65536]))
+        alloc r := answer(x)
+        if r == none or w.u32(r, 8) == 0 { return none }
+        alloc some := r[32:32 + w.u32(r, 16) * (r[1] // 8)]
+        if w.u32(r, 12) == 0 { return [w.u32(r, 8), at == 0 ? some : out + some] }
+        out := out + some
+        at += 65536
+    }
+}
 # The bytes of a property, or none when there is no such one.
 proc get_property(x, id, name) {
-    ask(x, 20, 0, words([id, atom(x, name), 0, 0, 262144]))
-    alloc r := answer(x)
-    if r == none or w.u32(r, 8) == 0 {
-        return none
-    }
-    return r[32:32 + w.u32(r, 16) * (r[1] // 8)]
+    alloc p := read_property(x, id, atom(x, name), false)
+    return p == none ? none : p[1]
 }
 
 proc get_text(x, id, name) {
@@ -416,11 +438,11 @@ proc get_numbers(x, id, name) {
 
 # The windows on the screen, those that a user would call so.
 proc windows(x) {
-    return get_numbers(x, ROOT, "_NET_CLIENT_LIST")
+    return get_numbers(x, x.root, "_NET_CLIENT_LIST")
 }
 
 proc front(x) {
-    alloc list := get_numbers(x, ROOT, "_NET_ACTIVE_WINDOW")
+    alloc list := get_numbers(x, x.root, "_NET_ACTIVE_WINDOW")
     return length(list) == 0 ? 0 : list[0]
 }
 
@@ -430,7 +452,7 @@ proc front(x) {
 # [0 off, 1 on or 2 the other way, atom] changes what it is.
 proc wish(x, id, what, list) {
     alloc b := bytes_repeat(0, 40)
-    w.put32(b, 0, ROOT)
+    w.put32(b, 0, x.root)
     w.put32(b, 4, 0x180000)
     b[8] := w.CLIENT_MESSAGE
     b[9] := 32
@@ -444,17 +466,22 @@ proc wish(x, id, what, list) {
 
 # Put a picture into a window: four bytes for each pixel, blue first.
 proc put(x, id, data, pw, ph, left, top) {
+    if x.pen == 0 {
+        x.pen := fresh(x)
+        ask(x, 55, 0, words([x.pen, x.root, 0]))
+    }
     alloc rows := 262000 // (pw * 4)
     alloc y := 0
     loop y < ph {
         alloc n := ph - y < rows ? ph - y : rows
         alloc b := bytes_repeat(0, 20 + n * pw * 4)
         w.put32(b, 0, id)
+        w.put32(b, 4, x.pen)
         w.put16(b, 8, pw)
         w.put16(b, 10, n)
         w.put16(b, 12, left & 65535)
         w.put16(b, 14, (top + y) & 65535)
-        b[17] := 24
+        b[17] := x.depth
         bytes_copy(data, y * pw * 4, b, 20, n * pw * 4)
         ask(x, 72, 2, b)
         y += n
@@ -462,46 +489,134 @@ proc put(x, id, data, pw, ph, left, top) {
     return none
 }
 
-# Copy a text: window `id` has it from now on. The server asks for it with
-# an event 30, which hand_over() answers.
-proc copy(x, id) {
-    return ask(x, 22, 0, words([id, atom(x, "CLIPBOARD"), 0]))
+# Where a place in window `from` is in window `to`, and which window
+# inside that one lies there, 0 for none: [left, top, id].
+proc translate(x, from, to, left, top) {
+    ask(x, 40, 0, words([from, to, left & 65535 | (top & 65535) << 16]))
+    alloc r := answer(x)
+    return r == none ? none : [w.s16(r, 12), w.s16(r, 14), w.u32(r, 8)]
 }
 
-proc hand_over(x, e, text) {
+# Send a message to a window of another program: up to five numbers.
+proc tell(x, id, what, list) {
+    alloc b := bytes_repeat(0, 40)
+    w.put32(b, 0, id)
+    b[8] := w.CLIENT_MESSAGE
+    b[9] := 32
+    w.put32(b, 12, id)
+    w.put32(b, 16, atom(x, what))
+    for i, v in list { w.put32(b, 20 + i * 4, v) }
+    return ask(x, 25, 0, b)
+}
+
+# --- giving things to other programs -----------------------------------------------------
+#
+# What is copied, or dragged, stays with the program that has it. Window
+# `id` says that it has the "CLIPBOARD" (or another such name) from
+# now on, and whoever wants it asks with an event 30, which hand_over()
+# answers.
+
+proc own(x, id, selection, time) {
+    return ask(x, 22, 0, words([id, atom(x, selection), time]))
+}
+proc copy(x, id) { return own(x, id, "CLIPBOARD", 0) }
+
+# A text under the names by which programs ask for one.
+proc as_text(text) {
+    alloc b := string_bytes(text)
+    return {UTF8_STRING: b, "text/plain;charset=utf-8": b, "text/plain": b, STRING: b, TEXT: b}
+}
+# Answer event `e`. `what` is a text, or a dict with the bytes for each
+# kind that there is.
+proc hand_over(x, e, what) {
+    if type_of(what) == 4 { what := as_text(what) }
     alloc asker := w.u32(e, 12)
-    alloc what := w.u32(e, 20)
-    alloc box := w.u32(e, 24)
-    alloc ok := what == atom(x, "UTF8_STRING")
-    alloc data := string_bytes(text)
-    if ok { ask(x, 18, 0, words([asker, box, what, 8, length(data)]) + padded(data)) }
+    alloc kind := w.u32(e, 20)
+    # programs from long ago do not say where they want it
+    alloc box := w.u32(e, 24) == 0 ? kind : w.u32(e, 24)
+    alloc ok := false
+    if kind == atom(x, "TARGETS") {
+        put_bytes(x, asker, box, w.ATOM, 32, words([kind, *[atom(x, name) for name in dict_keys(what)]]))
+        ok := true
+    } else {
+        for name, data in what {
+            if ok == false and atom(x, name) == kind {
+                put_bytes(x, asker, box, kind == atom(x, "TEXT") ? atom(x, "UTF8_STRING") : kind, 8, data)
+                ok := true
+            }
+        }
+    }
     alloc b := bytes_repeat(0, 40)
     w.put32(b, 0, asker)
     b[8] := w.SELECTION_DONE
+    w.put32(b, 12, w.u32(e, 4))
     w.put32(b, 16, asker)
     w.put32(b, 20, w.u32(e, 16))
-    w.put32(b, 24, what)
+    w.put32(b, 24, kind)
     w.put32(b, 28, ok ? box : 0)
     return ask(x, 25, 0, b)
+}
+# A property in pieces, because a request has 262140 bytes at most.
+proc put_bytes(x, id, name, kind, format, data) {
+    alloc at := 0
+    loop true {
+        alloc some := data[at:at + 200000]
+        ask(x, 18, at == 0 ? 0 : 2, words([id, name, kind, format, length(some) // (format // 8)]) + padded(some))
+        at += 200000
+        if at >= length(data) { return none }
+    }
+}
+
+# Ask for what another program has, as this kind. It comes as the
+# property `box` of window `id`, and event 31 says when.
+proc convert(x, id, selection, kind, box, time) {
+    return ask(x, 24, 0, words([id, atom(x, selection), kind, atom(x, box), time]))
+}
+# Fetch it then: the bytes, or none. `e` is the event 31. What is large
+# comes in pieces, one after the other; for that the window has to hear
+# of its PROPERTIES.
+proc fetch(x, id, e) {
+    alloc box := w.u32(e, 20)
+    if box == 0 { return none }
+    alloc p := read_property(x, id, box, true)
+    if p == none or p[0] != atom(x, "INCR") { return p == none ? none : p[1] }
+    alloc out := to_bytes([])
+    alloc keep := []
+    alloc start := time_ms()
+    alloc end := start + 5000
+    loop x.open and time_ms() < end and time_ms() - start < 30000 and length(out) < 67108864 {
+        alloc e2 := event(x, 100)
+        if e2 == none { continue }
+        if (e2[0] & 127) != w.PROPERTY or w.u32(e2, 4) != id or w.u32(e2, 8) != box or e2[16] != 0 {
+            append(keep, e2)
+            continue
+        }
+        p := read_property(x, id, box, true)
+        if p == none or length(p[1]) == 0 { break }
+        out := out + p[1]
+        end := time_ms() + 5000
+    }
+    x.events := [*keep, *x.events]
+    return out
 }
 
 # The text that was copied last, "" when there is none.
 proc paste(x, id) {
-    ask(x, 24, 0, words([id, atom(x, "CLIPBOARD"), atom(x, "UTF8_STRING"), atom(x, "_OMG_PASTE"), 0]))
+    convert(x, id, "CLIPBOARD", atom(x, "UTF8_STRING"), "_OMG_PASTE", 0)
     alloc end := time_ms() + 3000
-    alloc text := none
+    alloc got := none
     alloc keep := []
     loop x.open and time_ms() < end {
         alloc e := event(x, 100)
         if e == none { continue }
-        if (e[0] & 127) == w.SELECTION_DONE {
-            text := w.u32(e, 20) == 0 ? none : get_text(x, id, "_OMG_PASTE")
+        if (e[0] & 127) == w.SELECTION_DONE and w.u32(e, 12) == atom(x, "CLIPBOARD") {
+            got := fetch(x, id, e)
             break
         }
         append(keep, e)
     }
     x.events := [*keep, *x.events]
-    return text ?? ""
+    return got == none ? "" : utf8.clean(got)
 }
 
 # What is on the keys: for each of the numbers from 8 to 255, six
@@ -517,7 +632,7 @@ alloc KEY_NAMES := {
     "65429": "home", "65430": "left", "65431": "up", "65432": "right", "65433": "down",
     "65434": "pageup", "65435": "pagedown", "65436": "end", "65439": "delete",
     "65360": "home", "65361": "left", "65362": "up", "65363": "right", "65364": "down",
-    "65365": "pageup", "65366": "pagedown", "65367": "end", "65535": "delete"
+    "65365": "pageup", "65366": "pagedown", "65367": "end", "65535": "delete", "65379": "insert", "65438": "insert"
 }
 
 # The name that window_poll() has for the key of a KeyPress event: "a",
@@ -545,7 +660,7 @@ proc key_name(table, e) {
 # key with the logo.
 proc grab_key(x, key, mods) {
     alloc b := bytes_repeat(0, 12)
-    w.put32(b, 0, ROOT)
+    w.put32(b, 0, x.root)
     w.put16(b, 4, mods)
     b[6] := key
     return ask(x, 33, 0, b)
