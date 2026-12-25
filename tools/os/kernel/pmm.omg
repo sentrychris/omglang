@@ -1,0 +1,389 @@
+# tools/os/kernel/pmm.omg
+#
+# OMG-OS Physical Memory Manager (raw-mode x86-64): which pages of 4 KiB are in
+# use, one bit for each.
+#
+# The firmware's memory map says what there is. The bitmap goes into the first
+# free piece above 4 MiB that is large enough, so its size follows from the
+# machine: 32 KiB for each GiB up to the last free page.
+#
+# Memory above 4 GiB comes first when something asks for pages, because many
+# devices cannot reach it: what they read and write (pmm_alloc_low) has to come
+# from the pages below. Nobody gets a page above 4 GiB before vmm_init has
+# mapped them (pmm_high_ready).
+
+alloc PAGE_SIZE           := 4096
+
+# Where all physical memory is mapped (see vmm.omg). The page allocator hands
+# out addresses in this range, never physical ones.
+alloc DIRECT_BASE         := 0x0000400000000000
+
+# The kernel and the boot loader's tables are below this.
+alloc PMM_FIRST_PAGE      := 1024          # 4 MiB
+alloc PMM_4G              := 0x00100000    # the first page above 4 GiB
+alloc PMM_LIMIT           := 0x08000000    # 512 GiB, as much as the direct map has room for
+
+alloc pmm_map             := 0             # the bitmap: 1 used or absent, 0 free
+alloc pmm_max_page        := 0             # first page past the last free one
+alloc pmm_total_pages     := 0
+alloc pmm_used_pages      := 0
+alloc pmm_free_pages      := 0
+alloc pmm_hint            := 0             # no free page between 4 MiB and this one
+alloc pmm_high_hint       := 0             # nor between 4 GiB and this one
+alloc pmm_high_ready      := 0
+alloc pmm_shares          := 0             # a byte for each page: how many owners more than one
+
+# === Physical <-> Virtual Addresses =========================================
+
+proc phys_to_virt(phys) {
+    return phys + DIRECT_BASE
+}
+
+proc virt_to_phys(va) {
+    return va - DIRECT_BASE
+}
+
+# === The Bitmap =============================================================
+
+proc pmm_word(pg) {
+    return pmm_map + __lsr(pg, 6) * 8
+}
+
+proc pmm_is_free(pg) {
+    return (__peek64(pmm_word(pg)) & (1 << (pg & 63))) == 0
+}
+
+# Mark the pages from `pg` up to `end` as used (1) or free (0).
+proc pmm_mark(pg, end, used) {
+    loop pg < end {
+        alloc at := pmm_word(pg)
+        alloc bits := -1
+        alloc next := (pg | 63) + 1
+        if (pg & 63) != 0 or next > end {
+            bits := -1 << (pg & 63)
+            if next > end {
+                next := end
+                bits := bits & ((1 << (end & 63)) - 1)
+            }
+        }
+        if used != 0 {
+            __poke64(at, __peek64(at) | bits)
+        } else {
+            __poke64(at, __peek64(at) & (bits ^ -1))
+        }
+        pg := next
+    }
+    return 0
+}
+
+# The first free page from `pg` up to `end`, or 0. Page 0 is never free.
+proc pmm_next_free(pg, end) {
+    loop pg < end {
+        # With the bits of the pages before this one set.
+        alloc w := __peek64(pmm_word(pg)) | ((1 << (pg & 63)) - 1)
+        if w == -1 {
+            pg := (pg | 63) + 1
+            continue
+        }
+        pg := pg & (-64)
+        loop (w & 1) != 0 {
+            w := __lsr(w, 1)
+            pg += 1
+        }
+        if pg < end {
+            return pg
+        }
+        return 0
+    }
+    return 0
+}
+
+# The first of `n` free pages in a row from `pg` up to `end`, or 0.
+proc pmm_next_run(pg, end, n) {
+    loop 1 {
+        alloc start := pmm_next_free(pg, end)
+        if start == 0 or start + n > end {
+            return 0
+        }
+        pg := start + 1
+        loop pg < start + n {
+            if (pg & 63) == 0 and __peek64(pmm_word(pg)) == 0 {
+                pg += 64
+            } elif pmm_is_free(pg) != 0 {
+                pg += 1
+            } else {
+                break
+            }
+        }
+        if pg >= start + n {
+            return start
+        }
+    }
+    return 0
+}
+
+proc pmm_count_free() {
+    alloc n := 0
+    alloc pg := 0
+    loop pg < pmm_max_page {
+        alloc w := __peek64(pmm_word(pg)) ^ -1
+        if w == -1 {
+            n += 64
+        } else {
+            loop w != 0 {
+                w := w & (w - 1)
+                n += 1
+            }
+        }
+        pg += 64
+    }
+    return n
+}
+
+# === The Firmware's Memory Map ==============================================
+
+proc pmm_e820_count() {
+    if bi_e820_count > 128 {
+        return 128
+    }
+    return bi_e820_count
+}
+
+proc pmm_e820_at(i) {
+    return E820_ADDR + i * E820_ENTRY_SIZE
+}
+
+proc pmm_e820_free(e) {
+    return __peek32(e + 16) == 1
+}
+
+# The first and the end page of an entry. Of a free one only whole pages
+# count, of any other each page that it touches. Never above PMM_LIMIT.
+proc pmm_e820_first(e) {
+    alloc base := __peek64(e)
+    if pmm_e820_free(e) != 0 and __lsr(base, 12) < PMM_LIMIT {
+        base += PAGE_SIZE - 1
+    }
+    return min2(__lsr(base, 12), PMM_LIMIT)
+}
+
+proc pmm_e820_end(e) {
+    alloc base := __peek64(e)
+    alloc end := base + __peek64(e + 8)
+    if __ult(end, base) or __lsr(end, 12) >= PMM_LIMIT {
+        return PMM_LIMIT
+    }
+    if pmm_e820_free(e) == 0 {
+        end += PAGE_SIZE - 1
+    }
+    return __lsr(end, 12)
+}
+
+# A place for `n` pages in free memory between 4 MiB and 4 GiB that no other
+# entry of the map claims, or 0.
+proc pmm_e820_place(n) {
+    alloc count := pmm_e820_count()
+    alloc i := 0
+    loop i < count {
+        alloc e := pmm_e820_at(i)
+        i += 1
+        if pmm_e820_free(e) == 0 {
+            continue
+        }
+        alloc at := pmm_e820_first(e)
+        alloc end := min2(pmm_e820_end(e), PMM_4G)
+        if at < PMM_FIRST_PAGE {
+            at := PMM_FIRST_PAGE
+        }
+        alloc k := 0
+        loop k < count and at + n <= end {
+            alloc o := pmm_e820_at(k)
+            k += 1
+            if pmm_e820_free(o) == 0 and pmm_e820_first(o) < at + n and pmm_e820_end(o) > at {
+                at := pmm_e820_end(o)
+                k := 0
+            }
+        }
+        if at + n <= end {
+            return at
+        }
+    }
+    return 0
+}
+
+proc pmm_init() {
+    alloc count := pmm_e820_count()
+    alloc i := 0
+    pmm_max_page := 0
+    loop i < count {
+        alloc e := pmm_e820_at(i)
+        if pmm_e820_free(e) != 0 and pmm_e820_end(e) > pmm_max_page {
+            pmm_max_page := pmm_e820_end(e)
+        }
+        i += 1
+    }
+    alloc words := __lsr(pmm_max_page + 63, 6)
+    alloc size := __lsr(words * 8 + PAGE_SIZE - 1, 12)
+    alloc at := pmm_e820_place(size)
+    if at == 0 {
+        # No memory map, or none that makes sense: assume 64 MiB.
+        count := 0
+        pmm_max_page := 16384
+        words := 256
+        size := 1
+        at := PMM_FIRST_PAGE
+    }
+
+    pmm_map := phys_to_virt(at << 12)
+    __memset(pmm_map, 0xFF, words * 8)
+    if count == 0 {
+        pmm_mark(PMM_FIRST_PAGE, pmm_max_page, 0)
+    }
+    # First what is free, then what is not: entries can overlap.
+    alloc used := 0
+    loop used < 2 {
+        i := 0
+        loop i < count {
+            alloc e := pmm_e820_at(i)
+            i += 1
+            if pmm_e820_free(e) == used {
+                continue
+            }
+            pmm_mark(pmm_e820_first(e), min2(pmm_e820_end(e), pmm_max_page), used)
+        }
+        used += 1
+    }
+    pmm_mark(0, PMM_FIRST_PAGE, 1)
+    pmm_mark(at, at + size, 1)
+    # The screen should not be in free memory. If it is, nobody else gets it.
+    alloc fb := __lsr(bi_fb_addr, 12)
+    if fb != 0 and fb < pmm_max_page {
+        pmm_mark(fb, min2(__lsr(bi_fb_addr + bi_fb_pitch * bi_fb_h + PAGE_SIZE - 1, 12), pmm_max_page), 1)
+    }
+
+    pmm_free_pages  := pmm_count_free()
+    pmm_used_pages  := PMM_FIRST_PAGE + size
+    pmm_total_pages := pmm_free_pages + pmm_used_pages
+    pmm_hint        := PMM_FIRST_PAGE
+    pmm_high_hint   := PMM_4G
+    return 0
+}
+
+# === Taking and Giving Back =================================================
+
+# Take the `n` pages from `pg` on, which are free. The caller has the
+# interrupts off and gives `flags` to put them back.
+proc pmm_take(pg, n, flags) {
+    pmm_mark(pg, pg + n, 1)
+    pmm_free_pages -= n
+    pmm_used_pages += n
+    hal_irq_restore(flags)
+    alloc addr := phys_to_virt(pg << 12)
+    __memset(addr, 0, n * PAGE_SIZE)
+    return addr
+}
+
+# A page of zeros, or 0 when there is none left.
+proc pmm_alloc_page() {
+    alloc flags := hal_irq_save()
+    alloc pg := 0
+    if pmm_high_ready != 0 {
+        pg := pmm_next_free(pmm_high_hint, pmm_max_page)
+        if pg != 0 {
+            pmm_high_hint := pg + 1
+            return pmm_take(pg, 1, flags)
+        }
+        pmm_high_hint := pmm_max_page
+    }
+    pg := pmm_next_free(pmm_hint, min2(pmm_max_page, PMM_4G))
+    if pg == 0 {
+        pmm_hint := min2(pmm_max_page, PMM_4G)
+        hal_irq_restore(flags)
+        return 0
+    }
+    pmm_hint := pg + 1
+    return pmm_take(pg, 1, flags)
+}
+
+# `n` pages next to each other below 4 GiB, for devices.
+proc pmm_alloc_low(n) {
+    if n <= 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc pg := pmm_next_run(pmm_hint, min2(pmm_max_page, PMM_4G), n)
+    if pg == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    return pmm_take(pg, n, flags)
+}
+
+# `n` pages next to each other, anywhere.
+proc pmm_alloc_pages(n) {
+    if n > 0 and pmm_high_ready != 0 {
+        alloc flags := hal_irq_save()
+        alloc pg := pmm_next_run(pmm_high_hint, pmm_max_page, n)
+        if pg != 0 {
+            return pmm_take(pg, n, flags)
+        }
+        hal_irq_restore(flags)
+    }
+    return pmm_alloc_low(n)
+}
+
+proc pmm_free_page(addr) {
+    if addr < DIRECT_BASE {
+        return 0
+    }
+    alloc pg := __lsr(virt_to_phys(addr), 12)
+    if pg < PMM_FIRST_PAGE or pg >= pmm_max_page {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    if pmm_shares != 0 {
+        alloc more := __peek8(pmm_shares + pg)
+        if more != 0 {
+            __poke8(pmm_shares + pg, more - 1)
+            hal_irq_restore(flags)
+            return 0
+        }
+    }
+    if pmm_is_free(pg) == 0 {
+        pmm_mark(pg, pg + 1, 0)
+        pmm_free_pages += 1
+        pmm_used_pages -= 1
+        if pg >= PMM_4G {
+            pmm_high_hint := min2(pg, pmm_high_hint)
+        } else {
+            pmm_hint := min2(pg, pmm_hint)
+        }
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc pmm_free_range(addr, n) {
+    alloc i := 0
+    loop i < n {
+        pmm_free_page(addr + i * PAGE_SIZE)
+        i += 1
+    }
+    return 0
+}
+
+# === Pages With More Than One Owner =========================================
+
+# Give a page one more owner. It is free again when each has freed it. Two
+# programs share pages after a fork.
+proc pmm_share(addr) {
+    alloc at := pmm_shares + __lsr(virt_to_phys(addr), 12)
+    alloc flags := hal_irq_save()
+    __poke8(at, __peek8(at) + 1)
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc pmm_is_shared(addr) {
+    return __peek8(pmm_shares + __lsr(virt_to_phys(addr), 12)) != 0
+}

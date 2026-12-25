@@ -111,7 +111,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
 | [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `fxrstor`, `rdrand`), assembled into one page at boot; the kernel's GDT and TSS; the `SYSCALL` entry point |
-| [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (63 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
+| [`tools/os/kernel/pmm.omg`](kernel/pmm.omg) | Physical memory: a bitmap of 4 KiB pages made from the firmware's E820 map, up to 512 GiB. Programs and the kernel get memory above 4 GiB first, devices always below |
+| [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (63 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
 | [`tools/os/kernel/lapic.omg`](kernel/lapic.omg) | The 100 Hz clock from the processor's own timer (local APIC), for PCs whose 8254 timer is switched off |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
@@ -232,7 +233,7 @@ The bootloader maps the first 4 GiB onto itself, all of it writable and executab
 | --------------- | ---- | ------ |
 | `0x0000_0000_0000_0000` – `0x0000_0000_003F_FFFF` | The low 4 MiB, same virtual as physical, only the pages in use | Kernel code: read, execute. Kernel data, TSS, DMA buffer, boot stack: read, write. GDT, IDT, E820 map, BootInfo, BIOS area: read. Everything else, page 0 included: absent |
 | `0x0000_0000_0040_0000` – `0x0000_3FFF_FFFF_FFFF` | The running program, if there is one ([Programs](#programs)). Different for each | As the program's areas say, never both write and execute |
-| `0x0000_4000_0040_0000` – `0x0000_4000_FFFF_FFFF` | The direct map: physical 4 MiB – 4 GiB. Pages from `pmm_alloc_page` and the heap are used through it (`phys_to_virt`, `virt_to_phys`) | Read, write |
+| `0x0000_4000_0040_0000` – `0x0000_407F_FFFF_FFFF` | The direct map: physical 4 MiB – 4 GiB, and above that what the firmware calls free, up to 512 GiB. Pages from `pmm_alloc_page` and the heap are used through it (`phys_to_virt`, `virt_to_phys`) | Read, write |
 | `0x0000_4080_0000_0000`+ | Kernel stacks, one per 64 KiB: 16 KiB of stack at the top, nothing below it | Read, write |
 | `0x0000_4100_0000_0000`+ | The screen (writes are gathered), and registers of devices that lie above 4 GiB (not cached) | Read, write |
 
@@ -401,8 +402,8 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
 | `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
 | `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
-| `0x0040_0000` – `0x0040_3FFF` | 16 KiB | PMM 4 KiB page allocation bitmap (131,072 pages = 512 MiB tracked) |
-| `0x0041_0000`+ | dynamic | PMM-allocated physical pages: coalescing kernel heap (4–16 MiB), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
+| `0x0040_0000`+ | 32 KiB per GiB | The bitmap of free pages. It goes into the first free piece of memory above 4 MiB that is large enough, which is nearly always here |
+| behind it | dynamic | PMM-allocated physical pages: coalescing kernel heap (4–16 MiB), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
 | MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer (identity-mapped within 0–4 GiB) |
 
 Started by UEFI, the kernel finds the same things in the same places, except those that belong to the BIOS boot loader (below `0x5000`, and Stage 1, Stage 2 and the bounce buffer). `0x0002_6000` holds one more page table then, if the firmware put the loader above 4 GiB.

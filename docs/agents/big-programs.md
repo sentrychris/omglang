@@ -204,17 +204,17 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
-`timing.omg`, `cpu.omg`, `mem_sched.omg`, `vmm.omg`, `lapic.omg`,
-`fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`, `pci.omg`,
-`acpi.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`, `disk.omg`,
-`xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`, `fs.omg`,
-`fat.omg`, `mount.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`,
-`tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`, `netcfg.omg`,
-`omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`, `net_cmds.omg`,
-`uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`, `handlers.omg`,
-`pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`, `screen.omg`, `sound.omg`,
-`text.omg`, `procfs.omg`, `listing.omg`, `local.omg`, `syscall.omg`,
-`syssock.omg`, `linux.omg`,
+`timing.omg`, `cpu.omg`, `pmm.omg`, `mem_sched.omg`, `vmm.omg`,
+`lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
+`pci.omg`, `acpi.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
+`disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
+`fs.omg`, `fat.omg`, `mount.omg`, `e1000.omg`, `net.omg`, `ip.omg`,
+`tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
+`netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
+`net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
+`handlers.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
+`screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`,
+`syscall.omg`, `syssock.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel

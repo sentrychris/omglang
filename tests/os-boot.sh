@@ -457,6 +457,31 @@ osb_programs() {
     osb_stop
 }
 
+# QEMU puts 3 of 4 GiB below the 4 GiB line and one above. The program uses 1.25
+# GiB: all that is above, and then some from below.
+osb_memory() {
+    osb_start memory "$OSB_W/programs.img" -snapshot -m 4G \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    # The first program leaves its kernel stack to the next one.
+    osb_type "utest clock"
+    osb_wait '^\[TERM\] clock ok$'
+    sleep 1
+    osb_type "mem"
+    osb_wait '^\[TERM\] Physical RAM: 4095 MiB'
+    osb_expect "a program uses 1.25 GiB, from both sides of the 4 GiB line" "utest big" '^\[TERM\] big ok$'
+    # It needs a moment to end, and gets what is typed until then.
+    local i
+    for ((i = 0; i < OSB_TIMEOUT; i++)); do
+        osb_type "mem"
+        sleep 1
+        [ "$(grep -c '^\[TERM\] Physical RAM' "$OSB_LOG")" -ge 2 ] && break
+    done
+    osb_seen "and all of it comes back" \
+        "$(grep '^\[TERM\] Physical RAM' "$OSB_LOG" | head -n 1 | tr -d '\r' | sed 's/\[TERM\]/^.TERM./')" 2
+    osb_stop
+}
+
 # osb_keys <key>...: press keys by QEMU's names for them.
 osb_keys() {
     local key
@@ -916,6 +941,7 @@ section "OMG-OS: boot on other machines"
 
 (osb_try mem32 "32 MiB of memory" "$osb_img" -m 32M "${osb_audio[@]}") &
 (osb_try mem5g "5 GiB of memory" "$osb_img" -m 5G "${osb_audio[@]}") &
+(osb_memory > "$OSB_W/memory.res") &
 (osb_try cpumax "a CPU with every feature QEMU has" "$osb_img" -cpu max "${osb_audio[@]}") &
 (osb_try nodisk "a Q35 board, no sound card, a disk the kernel has no driver for" - -M q35 \
     -drive "if=virtio,format=raw,file=$osb_img") &
@@ -926,6 +952,7 @@ for osb_m in mem32 mem5g cpumax nodisk no8254; do
 done
 assert_contains "the processor's own timer is the clock there" \
     "Clock: 100 Hz from the processor's own timer" "$(cat "$OSB_W/no8254.log")"
+osb_report memory 2
 assert_contains "without a disk it says so" "KiB free, disk_ok=0)" "$(cat "$OSB_W/nodisk.log")"
 
 # Four writes a second, so that each takes longer than a driver would wait that
