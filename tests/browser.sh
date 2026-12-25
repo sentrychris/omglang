@@ -151,6 +151,8 @@ its certificate (OMG Brief Issuer) ran out on 24 January 2027" \
     "$(br cert $BR_PKI/chain-brief.pem bank.test $BR_NOW,1900000000 $BR_PKI/trust.pem)"
 assert_eq "27 chains that keep a rule or break one, limits to names above all" \
     "$(tr -d '\r' < tests/browser/want/chains.txt)" "$(br chains tests/browser/chains.txt)"
+assert_eq "a name is the same in every kind of text that certificates use" "wrong: 0" \
+    "$(br names tests/browser/names.txt | tail -n 1)"
 
 assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
