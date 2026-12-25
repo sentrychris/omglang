@@ -15,7 +15,7 @@
 # 5. tools/os/image.omg copies files in and out of an image, finds damage, and
 #    gets by with one good copy of the file table. tools/os/omgfs.omg, which it
 #    and build_os.omg use, is compared with a model of a filesystem.
-# 6. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies `-device sb16`.
+# 6. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies its sound card.
 # 7. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
 #    on Windows (verifies COM1 self-test: CPUID/MHz, PCI scan, PIT preemption,
 #    OMG-VM fib(15)=610 & sysinfo.omg, SB16 DMA audio, Desktop ready, PNG).
@@ -496,6 +496,30 @@ assert_eq "Pure-OMG image verifier exits 0" "0" "$verify_rc"
 
 omgos_uuid=$(printf '%s\n' "$verify_out" | sed -n 's/^PASS vhd_footer .*uuid=\([0-9a-f]*\).*/\1/p' | head -n 1)
 
+# === Sound Chips ============================================================
+section "OMG-OS: finding the way through a sound chip"
+
+# The kernel's own code for that, as a Linux program that talks to made-up codecs.
+{
+    cat tests/raw/lib.omg
+    sed -n '/^# === Controller Registers/,/^# === Talking to a Codec/p' tools/os/kernel/hda.omg
+    sed -n '/^# === Reading the Codec/,/^# === The Stream/p' tools/os/kernel/hda.omg
+    cat tests/os/codec.omg
+} > "$OS_W/codec.omg"
+codec_out=$("$OMG_NATIVE" --build --raw "$OS_W/codec.omg" "$OS_W/codec" 2>&1)
+if [ "$(file_magic "$OS_W/codec")" != 7f454c46 ]; then
+    fail "tests/os/codec.omg builds" "$codec_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/codec.omg builds (not run here)"
+else
+    codec_out=$("$OS_W/codec" 2>&1)
+    for codec_case in "mixers behind the converters" "a selector and a mixer" "a shared selector, digital first" \
+        "lists with ranges" "only HDMI" "a circle"; do
+        assert_contains "HD Audio codec: $codec_case" "$codec_case: ok" "$codec_out"
+    done
+    assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
+fi
+
 # === Custom --kernel Mode ====================================================
 section "OMG-OS: Custom --kernel mode"
 
@@ -642,7 +666,7 @@ else
 fi
 
 qemu_src=$(cat tools/os/run-qemu.sh)
-assert_contains "tools/os/run-qemu.sh configures Sound Blaster 16 audio (-device sb16)" "-device sb16" "$qemu_src"
+assert_contains "tools/os/run-qemu.sh configures HD Audio (-device intel-hda)" "-device intel-hda -device hda-output" "$qemu_src"
 
 # === Optional Live Hypervisor Boot Check (OMG_OS_LIVE_BOOT=1) ================
 if [ "${OMG_OS_LIVE_BOOT:-0}" = "1" ] && [ -n "$OMG_WINDOWS" ]; then

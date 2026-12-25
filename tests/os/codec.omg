@@ -1,0 +1,270 @@
+# Does the HD Audio driver find its way through a codec? QEMU's codecs have a pin
+# right behind each converter, and those on real boards have mixers and selectors
+# in between. tests/os.sh puts that part of tools/os/kernel/hda.omg in front of this
+# file, with tests/raw/lib.omg, and builds a program of it. Here are the codec's
+# side of the talk, a few codecs wired like the usual ones, and a check that
+# follows the sound from each output back to a converter that plays.
+
+# A widget: what it answers, then what it has been told.
+alloc W_CAPS    := 0
+alloc W_PIN     := 8
+alloc W_CONFIG  := 16
+alloc W_AMP_IN  := 24
+alloc W_AMP_OUT := 32
+alloc W_COUNT   := 40       # as the codec gives it, bit 7 for long entries
+alloc W_ENTRIES := 48       # up to 8 of them in 2 words
+alloc W_FORMAT  := 64
+alloc W_STREAM  := 72
+alloc W_CHOICE  := 80       # 1 + the input that was chosen
+alloc W_CONTROL := 88
+alloc W_EAPD    := 96
+alloc W_OUT_ON  := 104      # 1: its output amplifier is open
+alloc W_IN_ON   := 112      # a bit for each input whose amplifier is open
+alloc W_POWER   := 120      # 1: full power
+alloc W_SIZE    := 128
+
+alloc widgets   := 0
+alloc heap      := 0
+
+proc kcalloc(n) {
+    __memset(heap, 0, n)
+    return heap
+}
+
+proc kfree(p) { return 0 }
+proc deadline_us(us) { return us }
+proc deadline_passed(deadline) { return 1 }
+proc udelay(us) { return 0 }
+
+proc widget(node) {
+    return widgets + node * W_SIZE
+}
+
+proc hda_ask(node, command) {
+    alloc w := widget(node)
+    alloc verb := __lsr(command, 8)
+    alloc arg := command & 0xFF
+    if verb == 0xF00 {
+        if node == 0 {
+            if arg == 0x00 { return 0x0DEC0001 }
+            if arg == 0x04 { return 0x00010001 }        # one group, number 1
+            return 0
+        }
+        if node == 1 {
+            if arg == 0x04 { return 0x0002003E }        # widgets from 2 to 63
+            if arg == 0x05 { return 1 }
+        }
+        if arg == 0x09 { return __peek64(w + W_CAPS) }
+        if arg == 0x0C { return __peek64(w + W_PIN) }
+        if arg == 0x0D { return __peek64(w + W_AMP_IN) }
+        if arg == 0x0E { return __peek64(w + W_COUNT) }
+        if arg == 0x12 { return __peek64(w + W_AMP_OUT) }
+        return 0
+    }
+    if verb == 0xF1C { return __peek64(w + W_CONFIG) }
+    if verb == 0xF02 {
+        if (__peek64(w + W_COUNT) & 0x80) != 0 {
+            return __peek32(w + W_ENTRIES + arg * 2)
+        }
+        return __peek32(w + W_ENTRIES + arg)
+    }
+    if verb == 0x701 { __poke64(w + W_CHOICE, arg + 1) }
+    if verb == 0x705 { __poke64(w + W_POWER, arg == 0) }
+    if verb == 0x706 { __poke64(w + W_STREAM, arg) }
+    if verb == 0x707 { __poke64(w + W_CONTROL, arg) }
+    if verb == 0x70C { __poke64(w + W_EAPD, arg) }
+    if __lsr(command, 16) == 2 { __poke64(w + W_FORMAT, command & 0xFFFF) }
+    if __lsr(command, 16) == 3 {
+        # An amplifier: open when it is not muted, left and right, at 0 dB.
+        alloc param := W_AMP_OUT
+        if (command & 0x4000) != 0 { param := W_AMP_IN }
+        alloc owner := widget(1)
+        if (__peek64(w + W_CAPS) & 8) != 0 { owner := w }
+        alloc open := (command & 0x3000) == 0x3000 and (command & 0xFF) == (__peek64(owner + param) & 0x7F)
+        if (command & 0x8000) != 0 { __poke64(w + W_OUT_ON, open) }
+        if (command & 0x4000) != 0 {
+            alloc bit := 1 << (__lsr(command, 8) & 0x0F)
+            alloc on := __peek64(w + W_IN_ON) & (-1 ^ bit)
+            if open { on := on | bit }
+            __poke64(w + W_IN_ON, on)
+        }
+    }
+    return 0
+}
+
+# === Following the Sound ====================================================
+
+# The number of the widget at input i.
+proc input_of(w, i) {
+    alloc count := __peek64(w + W_COUNT)
+    alloc wide := 1
+    alloc range := 0x80
+    if (count & 0x80) != 0 {
+        wide := 2
+        range := 0x8000
+    }
+    alloc at := 0
+    alloc last := 0
+    alloc e := 0
+    loop e < (count & 0x7F) {
+        alloc entry := __peek16(w + W_ENTRIES + e * wide) & (range * 2 - 1)
+        alloc n := entry & (range - 1)
+        alloc first := n
+        if (entry & range) != 0 { first := last + 1 }
+        loop first <= n {
+            if at == i { return first }
+            at += 1
+            first += 1
+        }
+        last := n
+        e += 1
+    }
+    return 0
+}
+
+# Does this widget put out what the stream carries?
+proc sounds(node, depth) {
+    alloc w := widget(node)
+    alloc caps := __peek64(w + W_CAPS)
+    alloc kind := __lsr(caps, 20) & 0x0F
+    if node == 0 or depth > 6 { return 0 }
+    if (caps & 0x400) != 0 and __peek64(w + W_POWER) == 0 { return 0 }
+    if (caps & 4) != 0 and __peek64(w + W_OUT_ON) == 0 { return 0 }
+    if kind == 0 {
+        return __peek64(w + W_FORMAT) == 0x11 and __peek64(w + W_STREAM) == 0x10
+    }
+    if kind == 4 and (depth > 0 or (__peek64(w + W_CONTROL) & 0x40) == 0) { return 0 }
+    if kind == 4 and (__peek64(w + W_PIN) & 0x10000) != 0 and __peek64(w + W_EAPD) != 2 { return 0 }
+    alloc i := 0
+    loop i < 8 {
+        alloc from := input_of(w, i)
+        alloc heard := from != 0
+        if kind != 2 and input_of(w, 1) != 0 and __peek64(w + W_CHOICE) != i + 1 { heard := 0 }
+        if kind != 4 and (caps & 2) != 0 and (__peek64(w + W_IN_ON) & (1 << i)) == 0 { heard := 0 }
+        if heard != 0 and sounds(from, depth + 1) != 0 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+# === Codecs =================================================================
+
+proc codec() {
+    __memset(widgets, 0, 128 * W_SIZE)
+    __poke64(widget(1) + W_AMP_OUT, 0x80051F1F)     # what widgets without their own have
+    __poke64(widget(1) + W_AMP_IN, 0x80000000)
+    return 0
+}
+
+proc has(node, caps, count, entries) {
+    alloc w := widget(node)
+    __poke64(w + W_CAPS, caps)
+    __poke64(w + W_COUNT, count)
+    __poke64(w + W_ENTRIES, entries)
+    __poke64(w + W_AMP_OUT, 0x00025757)
+    __poke64(w + W_AMP_IN, 0x80000003)
+    return 0
+}
+
+proc pin(node, caps, count, entries, can, config) {
+    has(node, caps, count, entries)
+    __poke64(widget(node) + W_PIN, can)
+    __poke64(widget(node) + W_CONFIG, config)
+    return 0
+}
+
+proc check(name, opened, pins) {
+    alloc said := hda_codec_open()
+    alloc heard := 0
+    alloc node := 2
+    loop node < 64 {
+        if (__lsr(__peek64(widget(node) + W_CAPS), 20) & 0x0F) == 4 and sounds(node, 0) != 0 {
+            heard := heard | (1 << node)
+        }
+        node += 1
+    }
+    put(name)
+    if said == opened and heard == pins {
+        put(": ok\n")
+    } else {
+        put(": WRONG, ")
+        put_int(said)
+        put(" outputs opened, a bit for each that sounds: ")
+        put_int(heard)
+        put("\n")
+    }
+    return 0
+}
+
+proc main() {
+    widgets := __syscall(9, 0, 1 << 20, 3, 0x22, -1, 0)
+    heap := widgets + (1 << 19)
+    hda_nodes := widgets + (1 << 18)
+
+    # Converters 2 and 3, a mixer for each that also takes the microphone, and
+    # pins that choose between the mixers. The loudspeakers have an amplifier of
+    # their own; one pin leads nowhere, one records, one is digital.
+    codec()
+    has(0x02, 0x0000041D, 0, 0)
+    has(0x03, 0x0000041D, 0, 0)
+    has(0x06, 0x00000611, 0, 0)
+    has(0x0B, 0x0020010B, 2, 0x1918)
+    has(0x0C, 0x0020010B, 2, 0x0B02)
+    has(0x0D, 0x0020010B, 2, 0x0B03)
+    pin(0x14, 0x0040058D, 2, 0x0D0C, 0x00010014, 0x99130110)
+    pin(0x15, 0x0040058D, 2, 0x0D0C, 0x0000001C, 0x411111F0)
+    pin(0x18, 0x0040048B, 0, 0, 0x00003724, 0x01A19830)
+    pin(0x1E, 0x00400781, 1, 0x06, 0x00000010, 0x99430120)
+    pin(0x21, 0x0040058D, 2, 0x0D0C, 0x0000001C, 0x0121401F)
+    check("mixers behind the converters", 2, (1 << 0x14) | (1 << 0x21))
+    put_int(__peek64(widget(0x0C) + W_IN_ON))           # only the converter, not the microphone
+    put(" ")
+    put_int(__peek64(widget(0x15) + W_CONTROL))         # and the pin that leads nowhere is left alone
+    put(" ")
+    put_int(__peek64(widget(0x21) + W_CONTROL))         # headphones get their amplifier
+    put("\n")
+
+    # A selector, then a mixer, then the pin; the shortest way is the third input.
+    codec()
+    has(0x08, 0x0000041D, 0, 0)
+    has(0x09, 0x0000041D, 0, 0)
+    has(0x14, 0x0020050B, 3, 0x342122)
+    has(0x21, 0x0020050B, 2, 0x2B2A)
+    has(0x22, 0x0020050B, 1, 0x21)
+    has(0x34, 0x00300501, 2, 0x0908)
+    pin(0x24, 0x0040050D, 1, 0x14, 0x00010050, 0x01014010)
+    pin(0x25, 0x0040050D, 1, 0x34, 0x0000001C, 0x02214020)
+    pin(0x2A, 0x00400481, 0, 0, 0x00002324, 0x01A19030)
+    check("a selector and a mixer", 2, (1 << 0x24) | (1 << 0x25))
+
+    # Two pins on one selector: what the first one chose serves the second.
+    codec()
+    has(0x02, 0x00000405, 0, 0)
+    has(0x03, 0x00000211, 0, 0)
+    has(0x0A, 0x00300103, 2, 0x0203)
+    pin(0x10, 0x00400101, 1, 0x0A, 0x00000010, 0x90170110)
+    pin(0x11, 0x00400101, 1, 0x0A, 0x0000001C, 0x02211020)
+    check("a shared selector, digital first", 2, (1 << 0x10) | (1 << 0x11))
+
+    # Lists that say "from here to there", with entries of 8 and of 16 bits.
+    codec()
+    has(0x05, 0x0000041D, 0, 0)
+    has(0x30, 0x00300101, 3, 0x05A220)
+    has(0x31, 0x00300101, 0x83, 0x000580220020)
+    pin(0x10, 0x00400101, 1, 0x30, 0x00000010, 0x90170110)
+    pin(0x11, 0x00400101, 1, 0x31, 0x00000010, 0x01014020)
+    pin(0x12, 0x00400101, 2, 0x8503, 0x00000010, 0x01014030)
+    check("lists with ranges", 3, (1 << 0x10) | (1 << 0x11) | (1 << 0x12))
+
+    # The codec of a graphics card, and one whose widgets go round in a circle.
+    codec()
+    has(0x02, 0x00000611, 0, 0)
+    pin(0x03, 0x00400781, 1, 0x02, 0x00000094, 0x18560010)
+    check("only HDMI", 0, 0)
+    codec()
+    has(0x0A, 0x00200103, 1, 0x0B)
+    has(0x0B, 0x00200103, 2, 0x0A0B)
+    pin(0x10, 0x00400101, 2, 0x0B0A, 0x00000010, 0x90170110)
+    check("a circle", 0, 0)
+    return 0
+}

@@ -1,0 +1,992 @@
+# tools/os/kernel/hda.omg
+#
+# HD Audio: the sound of nearly every PC made since 2004. A controller on PCI
+# copies samples from memory to a codec, a chip that turns them into sound. What
+# is inside a codec and how it is wired to the sockets differs for every board,
+# but a codec describes itself: it is a graph of "widgets", from the converter
+# that makes the sound, over mixers and selectors, to the pins where loudspeakers
+# and headphones hang. This driver looks for a way from every pin that is wired
+# to an analog output back to a converter, and opens it. All of them play the
+# same: 16-bit stereo, 48,000 frames a second, which every codec can.
+#
+# Memory holds a ring of a third of a second. The timer tick keeps the next 60 ms
+# of it filled, so the card needs no interrupt, and an interrupt that never comes
+# cannot stop the sound. What goes in is the sum of the kernel's own notes
+# (synth_mix, hw_ext.omg) and of what a program plays (hda_pcm_*). When there has
+# been nothing to play for two seconds, the card is stopped.
+#
+# Left out: sound over HDMI and DisplayPort, digital outputs, recording, more than
+# two channels, and turning the loudspeakers off when headphones are plugged in.
+# Some laptops also need secrets of their maker to switch their amplifier on.
+
+# === Controller Registers ===================================================
+
+alloc HDA_GCAP          := 0x00             # u16: how many streams it has
+alloc HDA_VMAJ          := 0x03             # u8
+alloc HDA_GCTL          := 0x08             # u32: bit 0 clear is reset
+alloc HDA_WAKEEN        := 0x0C             # u16
+alloc HDA_STATESTS      := 0x0E             # u16: which codecs answered after reset
+alloc HDA_INTCTL        := 0x20             # u32
+alloc HDA_CORBLBASE     := 0x40             # commands to the codecs
+alloc HDA_CORBUBASE     := 0x44
+alloc HDA_CORBWP        := 0x48             # u16
+alloc HDA_CORBRP        := 0x4A             # u16
+alloc HDA_CORBCTL       := 0x4C             # u8
+alloc HDA_CORBSIZE      := 0x4E             # u8
+alloc HDA_RIRBLBASE     := 0x50             # and what they answer
+alloc HDA_RIRBUBASE     := 0x54
+alloc HDA_RIRBWP        := 0x58             # u16
+alloc HDA_RINTCNT       := 0x5A             # u16
+alloc HDA_RIRBCTL       := 0x5C             # u8
+alloc HDA_RIRBSTS       := 0x5D             # u8
+alloc HDA_RIRBSIZE      := 0x5E             # u8
+alloc HDA_STREAMS       := 0x80             # 32 bytes for each stream
+
+# Of one stream.
+alloc HDA_SD_CTL        := 0x00             # u8 here: bit 0 reset, bit 1 run
+alloc HDA_SD_TAG        := 0x02             # u8: tag in the upper half, bit 3 output
+alloc HDA_SD_STS        := 0x03             # u8
+alloc HDA_SD_LPIB       := 0x04             # u32: where in the ring it is
+alloc HDA_SD_CBL        := 0x08             # u32: how long the ring is
+alloc HDA_SD_LVI        := 0x0C             # u16: the last piece of the ring
+alloc HDA_SD_FMT        := 0x12             # u16
+alloc HDA_SD_BDPL       := 0x18             # u32: the list of pieces
+alloc HDA_SD_BDPU       := 0x1C             # u32
+
+alloc HDA_TAG           := 1                # connects a stream with converters
+alloc HDA_FORMAT        := 0x0011           # 48 kHz, 16 bits, 2 channels
+
+# === What Codecs Understand =================================================
+
+alloc HDA_GET_PARAM     := 0xF0000          # a verb and its argument, 20 bits
+alloc HDA_GET_CONN      := 0xF0200
+alloc HDA_GET_CONFIG    := 0xF1C00
+alloc HDA_GET_POWER     := 0xF0500
+alloc HDA_SET_CONN      := 0x70100
+alloc HDA_SET_POWER     := 0x70500
+alloc HDA_SET_STREAM    := 0x70600
+alloc HDA_SET_PIN       := 0x70700
+alloc HDA_SET_EAPD      := 0x70C00
+alloc HDA_SET_FORMAT    := 0x20000
+alloc HDA_SET_AMP       := 0x30000
+
+alloc HDA_P_VENDOR      := 0x00
+alloc HDA_P_NODES       := 0x04             # first << 16 | how many
+alloc HDA_P_GROUP       := 0x05
+alloc HDA_P_WIDGET      := 0x09
+alloc HDA_P_PIN         := 0x0C
+alloc HDA_P_AMP_IN      := 0x0D
+alloc HDA_P_CONNS       := 0x0E
+alloc HDA_P_AMP_OUT     := 0x12
+
+alloc HDA_W_DAC         := 0                # kinds of widget
+alloc HDA_W_MIXER       := 2
+alloc HDA_W_SELECTOR    := 3
+alloc HDA_W_PIN         := 4
+
+alloc HDA_CAP_AMP_IN    := 0x0002           # what a widget has
+alloc HDA_CAP_AMP_OUT   := 0x0004
+alloc HDA_CAP_AMP_OWN   := 0x0008           # its amplifier differs from the group's
+alloc HDA_CAP_CONNS     := 0x0100
+alloc HDA_CAP_DIGITAL   := 0x0200
+alloc HDA_CAP_POWER     := 0x0400
+
+# What the driver knows of each widget of the codec at hand.
+alloc HN_CAPS           := 0                # u32
+alloc HN_CONNS          := 4                # u8: how many inputs it has
+alloc HN_CHOSEN         := 5                # u8: 1 + the input in use, 0: free to choose
+alloc HN_FROM           := 6                # u8: where the search came from ...
+alloc HN_VIA            := 7                # u8: ... and through which of its inputs
+alloc HN_SEEN           := 8                # u32: number of the last search that met it
+alloc HN_LIST           := 16               # u8 each: the widgets at its inputs
+alloc HN_LIST_MAX       := 32
+alloc HN_SIZE           := 48
+alloc HDA_NODES         := 128
+
+# === State ==================================================================
+
+alloc HDA_RING          := 65_536           # bytes
+alloc HDA_PIECE         := 4096
+alloc HDA_FRAME         := 4                # bytes: left, right
+alloc HDA_AHEAD         := 11_520           # bytes to keep filled: 60 ms
+alloc HDA_MARGIN        := 512
+alloc HDA_IDLE          := 384_000          # bytes of silence before it stops: 2 s
+alloc HDA_STUCK         := 20               # ticks without progress before a restart
+alloc HDA_WELL          := 192_000          # bytes after which a restart has worked: 1 s
+
+alloc hda_regs          := 0
+alloc hda_out           := 0                # registers of the output stream
+alloc hda_corb          := 0                # DMA memory: 1 KiB commands, then ...
+alloc hda_rirb          := 0                # ... 2 KiB of answers, ...
+alloc hda_pieces        := 0                # ... and the list of the ring's pieces
+alloc hda_ring          := 0
+alloc hda_corb_n        := 0
+alloc hda_rirb_n        := 0
+alloc hda_mute          := 0                # commands in a row without an answer
+
+alloc hda_codec         := 0                # address of the codec in use
+alloc hda_codec_id      := 0                # vendor << 16 | device
+alloc hda_nodes         := 0                # HDA_NODES rows of HN_*
+alloc hda_group         := 0                # the audio function group
+alloc hda_search        := 0
+alloc hda_pins          := 0                # how many outputs play
+
+alloc hda_running       := 0
+alloc hda_pos           := 0                # where the card was at the last tick
+alloc hda_fill          := 0                # where the next samples go
+alloc hda_queued        := 0                # bytes between the two
+alloc hda_quiet         := 0                # bytes of silence since the last sound
+alloc hda_still         := 0                # ticks without progress
+alloc hda_restarts      := 0
+alloc hda_played        := 0                # bytes since it was started
+alloc hda_late          := 0                # times that the card ran out of samples
+
+# What a program plays: a ring of its own, that the tick empties.
+alloc HDA_PCM_RING      := 32_768           # 170 ms
+alloc CHAN_HDA          := 50               # there is room in it again
+
+alloc hda_pcm_ring      := 0
+alloc hda_pcm_open      := 0
+alloc hda_pcm_head      := 0                # next byte to play
+alloc hda_pcm_have      := 0
+alloc hda_pcm_mark      := 0                # bytes from hda_pos to the last of its samples
+
+# === Talking to a Codec =====================================================
+
+# Send a command, a verb with its argument, and return the answer. 0 when there
+# is none within 20 ms; after three of those the codec is not asked again.
+proc hda_ask(node, command) {
+    if hda_mute >= 3 {
+        return 0
+    }
+    # Late answers to earlier commands do not count.
+    alloc seen := __peek16(hda_regs + HDA_RIRBWP) & 0xFF
+    alloc at := __umod((__peek16(hda_regs + HDA_CORBWP) & 0xFF) + 1, hda_corb_n)
+    __poke32(hda_corb + at * 4, (hda_codec << 28) | (node << 20) | command)
+    __poke16(hda_regs + HDA_CORBWP, at)
+
+    alloc deadline := deadline_us(20_000)
+    loop 1 {
+        if (__peek16(hda_regs + HDA_RIRBWP) & 0xFF) != seen {
+            seen := __umod(seen + 1, hda_rirb_n)
+            alloc from := __peek32(hda_rirb + seen * 8 + 4)
+            __poke8(hda_regs + HDA_RIRBSTS, 5)      # or it stops after RINTCNT answers
+            if (from & 0x1F) == hda_codec {         # bit 4: nobody asked for it
+                hda_mute := 0
+                return __peek32(hda_rirb + seen * 8)
+            }
+        } elif deadline_passed(deadline) != 0 {
+            hda_mute += 1
+            return 0
+        }
+        __pause()
+    }
+    return 0
+}
+
+# How many entries the largest command or answer ring has that the controller
+# offers, after choosing it.
+proc hda_ring_size(reg) {
+    alloc offers := __peek8(hda_regs + reg)
+    if (offers & 0x40) != 0 {
+        __poke8(hda_regs + reg, (offers & 0xFC) | 2)
+        return 256
+    }
+    if (offers & 0x20) != 0 {
+        __poke8(hda_regs + reg, (offers & 0xFC) | 1)
+        return 16
+    }
+    __poke8(hda_regs + reg, offers & 0xFC)
+    return 2
+}
+
+proc hda_reg16_wait(reg, mask, want, us) {
+    alloc deadline := deadline_us(us)
+    loop (__peek16(hda_regs + reg) & mask) != want {
+        if deadline_passed(deadline) != 0 {
+            return 0
+        }
+        __pause()
+    }
+    return 1
+}
+
+# Reset the controller, find out which codecs there are (one bit for each
+# address) and set up the way to talk to them.
+proc hda_reset() {
+    __poke32(hda_regs + HDA_GCTL, 0)
+    if poll_reg32(hda_regs + HDA_GCTL, 1, 0, 10_000) == 0 {
+        return 0
+    }
+    udelay(500)
+    __poke32(hda_regs + HDA_GCTL, 1)
+    if poll_reg32(hda_regs + HDA_GCTL, 1, 1, 10_000) == 0 {
+        return 0
+    }
+    udelay(2000)                                # codecs get 521 us to say that they are there
+    __poke32(hda_regs + HDA_INTCTL, 0)
+    __poke16(hda_regs + HDA_WAKEEN, 0)
+    alloc codecs := __peek16(hda_regs + HDA_STATESTS) & 0x7FFF
+    __poke16(hda_regs + HDA_STATESTS, codecs)
+
+    __poke8(hda_regs + HDA_CORBCTL, 0)
+    __poke8(hda_regs + HDA_RIRBCTL, 0)
+    hda_reg16_wait(HDA_CORBCTL, 2, 0, 1000)
+    hda_reg16_wait(HDA_RIRBCTL, 2, 0, 1000)
+
+    alloc phys := virt_to_phys(hda_corb)
+    hda_corb_n := hda_ring_size(HDA_CORBSIZE)
+    __poke32(hda_regs + HDA_CORBLBASE, phys & 0xFFFFFFFF)
+    __poke32(hda_regs + HDA_CORBUBASE, __lsr(phys, 32))
+    __poke16(hda_regs + HDA_CORBWP, 0)
+    # Bit 15 resets the read pointer. Not every controller shows that it is set.
+    __poke16(hda_regs + HDA_CORBRP, 0x8000)
+    hda_reg16_wait(HDA_CORBRP, 0x8000, 0x8000, 1000)
+    __poke16(hda_regs + HDA_CORBRP, 0)
+    hda_reg16_wait(HDA_CORBRP, 0x8000, 0, 1000)
+
+    phys := virt_to_phys(hda_rirb)
+    hda_rirb_n := hda_ring_size(HDA_RIRBSIZE)
+    __poke32(hda_regs + HDA_RIRBLBASE, phys & 0xFFFFFFFF)
+    __poke32(hda_regs + HDA_RIRBUBASE, __lsr(phys, 32))
+    __poke16(hda_regs + HDA_RIRBWP, 0x8000)
+    __poke16(hda_regs + HDA_RINTCNT, 1)
+    __poke8(hda_regs + HDA_RIRBSTS, 5)
+
+    # The answers' interrupt is on for its flag only: INTCTL lets none through.
+    __poke8(hda_regs + HDA_RIRBCTL, 3)
+    __poke8(hda_regs + HDA_CORBCTL, 2)
+    return codecs
+}
+
+# === Reading the Codec ======================================================
+
+proc hda_param(node, what) {
+    return hda_ask(node, HDA_GET_PARAM | what)
+}
+
+proc hda_node(node) {
+    return hda_nodes + node * HN_SIZE
+}
+
+proc hda_kind(node) {
+    return __lsr(__peek32(hda_node(node) + HN_CAPS), 20) & 0x0F
+}
+
+# Which widgets are at the inputs of this one. The list comes in pieces of four
+# entries, or of two when numbers are long, and an entry can mean "and all from the
+# one before to this one".
+proc hda_read_inputs(node) {
+    alloc row := hda_node(node)
+    alloc len := hda_param(node, HDA_P_CONNS)
+    alloc wide := 8
+    if (len & 0x80) != 0 {
+        wide := 16
+    }
+    len := len & 0x7F
+    alloc per := __udiv(32, wide)
+    alloc range := 1 << (wide - 1)
+    alloc have := 0
+    alloc last := 0
+    alloc word := 0
+    alloc i := 0
+    loop i < len {
+        if __umod(i, per) == 0 {
+            word := hda_ask(node, HDA_GET_CONN | i)
+        }
+        alloc entry := word & ((1 << wide) - 1)
+        word := __lsr(word, wide)
+        alloc n := entry & (range - 1)
+        alloc first := n
+        if (entry & range) != 0 and i > 0 and last < n {
+            first := last + 1
+        }
+        loop first <= n and have < HN_LIST_MAX {
+            alloc known := first
+            if known >= HDA_NODES {
+                known := 0                      # keep its place, but do not go there
+            }
+            __poke8(row + HN_LIST + have, known)
+            have += 1
+            first += 1
+        }
+        last := n
+        i += 1
+    }
+    __poke8(row + HN_CONNS, have)
+    return have
+}
+
+# Find the shortest way from a pin back to an analog converter, and return that,
+# or 0. HN_FROM and HN_VIA then lead from it to the pin. A widget whose input was
+# chosen for another pin keeps it.
+proc hda_find_dac(pin, queue) {
+    hda_search += 1
+    __poke32(hda_node(pin) + HN_SEEN, hda_search)
+    __poke8(queue, pin)
+    alloc head := 0
+    alloc tail := 1
+    loop head < tail {
+        alloc node := __peek8(queue + head)
+        head += 1
+        alloc row := hda_node(node)
+        alloc chosen := __peek8(row + HN_CHOSEN)
+        alloc i := 0
+        loop i < __peek8(row + HN_CONNS) {
+            alloc next := __peek8(row + HN_LIST + i)
+            alloc to := hda_node(next)
+            if next != 0 and (chosen == 0 or chosen == i + 1) and __peek32(to + HN_SEEN) != hda_search {
+                alloc kind := hda_kind(next)
+                __poke32(to + HN_SEEN, hda_search)
+                __poke8(to + HN_FROM, node)
+                __poke8(to + HN_VIA, i)
+                if kind == HDA_W_DAC and (__peek32(to + HN_CAPS) & (HDA_CAP_DIGITAL | 1)) == 1 {
+                    return next
+                }
+                if kind == HDA_W_MIXER or kind == HDA_W_SELECTOR {
+                    __poke8(queue + tail, next)
+                    tail += 1
+                }
+            }
+            i += 1
+        }
+    }
+    return 0
+}
+
+# Open an amplifier of this widget at 0 dB, which leaves the sound as loud as it
+# is. For an input, `which` is its number + 1, and all other inputs are closed.
+proc hda_open_amp(node, which) {
+    alloc caps := __peek32(hda_node(node) + HN_CAPS)
+    alloc has := HDA_CAP_AMP_OUT
+    alloc param := HDA_P_AMP_OUT
+    if which != 0 {
+        has := HDA_CAP_AMP_IN
+        param := HDA_P_AMP_IN
+    }
+    if (caps & has) == 0 {
+        return 0
+    }
+    alloc owner := hda_group
+    if (caps & HDA_CAP_AMP_OWN) != 0 {
+        owner := node
+    }
+    alloc gain := hda_param(owner, param) & 0x7F
+    if which == 0 {
+        hda_ask(node, HDA_SET_AMP | 0xB000 | gain)      # output, left and right
+        return 1
+    }
+    alloc i := 0
+    loop i < __peek8(hda_node(node) + HN_CONNS) and i < 16 {
+        if i + 1 == which {
+            hda_ask(node, HDA_SET_AMP | 0x7000 | (i << 8) | gain)
+        } else {
+            hda_ask(node, HDA_SET_AMP | 0x7080 | (i << 8))
+        }
+        i += 1
+    }
+    return 1
+}
+
+proc hda_wake(node) {
+    if (__peek32(hda_node(node) + HN_CAPS) & HDA_CAP_POWER) != 0 {
+        hda_ask(node, HDA_SET_POWER)
+    }
+    return 0
+}
+
+# Make this pin play. Returns 0 when it leads to no analog converter.
+proc hda_open_pin(pin, headphones, queue) {
+    alloc dac := hda_find_dac(pin, queue)
+    if dac == 0 {
+        return 0
+    }
+    hda_wake(dac)
+    hda_ask(dac, HDA_SET_FORMAT | HDA_FORMAT)
+    hda_ask(dac, HDA_SET_STREAM | (HDA_TAG << 4))
+    hda_open_amp(dac, 0)
+
+    alloc node := dac
+    loop node != pin {
+        alloc via := __peek8(hda_node(node) + HN_VIA)
+        node := __peek8(hda_node(node) + HN_FROM)
+        alloc row := hda_node(node)
+        hda_wake(node)
+        if __peek8(row + HN_CONNS) > 1 and hda_kind(node) != HDA_W_MIXER {
+            hda_ask(node, HDA_SET_CONN | via)
+        }
+        if node != pin {
+            hda_open_amp(node, via + 1)         # that of a pin is for recording
+        }
+        hda_open_amp(node, 0)
+        __poke8(row + HN_CHOSEN, via + 1)
+    }
+
+    alloc drive := 0x40                         # output
+    alloc caps := hda_param(pin, HDA_P_PIN)
+    if headphones != 0 and (caps & 0x08) != 0 {
+        drive := 0xC0                           # with the amplifier for headphones
+    }
+    hda_ask(pin, HDA_SET_PIN | drive)
+    if (caps & 0x10000) != 0 {
+        hda_ask(pin, HDA_SET_EAPD | 0x02)       # switches an amplifier outside the codec on
+    }
+    return 1
+}
+
+# Open every way to the outside of the codec at address hda_codec. Returns how
+# many there are.
+proc hda_codec_open() {
+    hda_mute := 0
+    hda_search := 0
+    __memset(hda_nodes, 0, HDA_NODES * HN_SIZE)
+    hda_codec_id := hda_param(0, HDA_P_VENDOR)
+    alloc groups := hda_param(0, HDA_P_NODES)
+    alloc g := __lsr(groups, 16) & 0xFF
+    alloc g_end := g + (groups & 0xFF)
+    hda_group := 0
+    loop g < g_end {
+        if (hda_param(g, HDA_P_GROUP) & 0xFF) == 1 {
+            hda_group := g
+            break
+        }
+        g += 1
+    }
+    if hda_group == 0 {
+        return 0
+    }
+
+    # Full power, which takes a moment.
+    hda_ask(hda_group, HDA_SET_POWER)
+    alloc deadline := deadline_us(200_000)
+    loop (hda_ask(hda_group, HDA_GET_POWER) & 0xF0) != 0 {
+        if deadline_passed(deadline) != 0 {
+            break
+        }
+        udelay(1000)
+    }
+
+    alloc nodes := hda_param(hda_group, HDA_P_NODES)
+    alloc first := __lsr(nodes, 16) & 0xFF
+    alloc end := first + (nodes & 0xFF)
+    if end > HDA_NODES {
+        end := HDA_NODES
+    }
+    alloc node := first
+    loop node < end {
+        alloc caps := hda_param(node, HDA_P_WIDGET)
+        __poke32(hda_node(node) + HN_CAPS, caps)
+        if (caps & HDA_CAP_CONNS) != 0 {
+            hda_read_inputs(node)
+        }
+        node += 1
+    }
+
+    alloc queue := kcalloc(HDA_NODES)
+    if queue == 0 {
+        return 0
+    }
+    alloc opened := 0
+    node := first
+    loop node < end {
+        if hda_kind(node) == HDA_W_PIN and (__peek32(hda_node(node) + HN_CAPS) & HDA_CAP_DIGITAL) == 0 {
+            # The BIOS wrote down what hangs on it: 0 a line output, 1 loudspeakers,
+            # 2 headphones. Not wired at all is 1 in the two uppermost bits.
+            alloc config := hda_ask(node, HDA_GET_CONFIG)
+            alloc device := __lsr(config, 20) & 0x0F
+            if __lsr(config, 30) != 1 and device <= 2 and (hda_param(node, HDA_P_PIN) & 0x10) != 0 {
+                opened += hda_open_pin(node, device == 2, queue)
+            }
+        }
+        node += 1
+    }
+    kfree(queue)
+    if hda_mute >= 3 {
+        return 0
+    }
+    return opened
+}
+
+# === The Stream =============================================================
+
+# Stop the card and put it at the start of the ring. Only the timer tick calls
+# this and hda_run, so nothing else touches the stream.
+proc hda_halt() {
+    alloc ctl := hda_out + HDA_SD_CTL
+    __poke8(ctl, 0)
+    alloc deadline := deadline_us(500)
+    loop (__peek8(ctl) & 2) != 0 and deadline_passed(deadline) == 0 {
+        __pause()
+    }
+    __poke8(ctl, 1)
+    deadline := deadline_us(500)
+    loop (__peek8(ctl) & 1) == 0 and deadline_passed(deadline) == 0 {
+        __pause()
+    }
+    __poke8(ctl, 0)
+    deadline := deadline_us(500)
+    loop (__peek8(ctl) & 1) != 0 and deadline_passed(deadline) == 0 {
+        __pause()
+    }
+    hda_running := 0
+    hda_played := 0
+    hda_pos := 0
+    hda_fill := 0
+    hda_queued := 0
+    hda_quiet := 0
+    hda_still := 0
+    return 0
+}
+
+proc hda_run() {
+    __memset(hda_ring, 0, HDA_RING)
+    alloc phys := virt_to_phys(hda_pieces)
+    __poke32(hda_out + HDA_SD_BDPL, phys & 0xFFFFFFFF)
+    __poke32(hda_out + HDA_SD_BDPU, __lsr(phys, 32))
+    __poke32(hda_out + HDA_SD_CBL, HDA_RING)
+    __poke16(hda_out + HDA_SD_LVI, __udiv(HDA_RING, HDA_PIECE) - 1)
+    __poke16(hda_out + HDA_SD_FMT, HDA_FORMAT)
+    # Bit 3 makes an output of a stream that can be either.
+    __poke8(hda_out + HDA_SD_TAG, (HDA_TAG << 4) | 8)
+    __poke8(hda_out + HDA_SD_STS, 0x1C)
+    hda_top_up()
+    __poke8(hda_out + HDA_SD_CTL, 2)
+    hda_running := 1
+    return 0
+}
+
+# Write the next `count` frames, which do not cross the end of the ring.
+proc hda_make(count) {
+    alloc to := hda_ring + hda_fill
+    alloc bytes := count * HDA_FRAME
+    alloc sound := synth_mix(count)
+    alloc s := 0
+    if sound == 0 {
+        __memset(to, 0, bytes)
+    } else {
+        loop s < count {
+            alloc m := __peek64(synth_mix_buf + s * 8) & 0xFFFF
+            __poke32(to + s * HDA_FRAME, (m << 16) | m)
+            s += 1
+        }
+    }
+
+    alloc n := hda_pcm_have
+    if n > bytes {
+        n := bytes
+    }
+    if n > 0 {
+        alloc i := 0
+        loop i < n {
+            alloc v := hda_signed16(hda_pcm_ring + hda_pcm_head)
+            if sound != 0 {
+                v += hda_signed16(to + i)
+                if v > 32767 {
+                    v := 32767
+                } elif v < -32768 {
+                    v := -32768
+                }
+            }
+            __poke16(to + i, v & 0xFFFF)
+            hda_pcm_head := (hda_pcm_head + 2) & (HDA_PCM_RING - 1)
+            i += 2
+        }
+        hda_pcm_have -= n
+        hda_pcm_mark := hda_queued + n
+        sound := 1
+        sched_wake(CHAN_HDA)
+    }
+
+    hda_fill := (hda_fill + bytes) & (HDA_RING - 1)
+    hda_queued += bytes
+    hda_quiet += bytes
+    if sound != 0 {
+        hda_quiet := 0
+    }
+    return 0
+}
+
+proc hda_signed16(p) {
+    alloc v := __peek16(p)
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+proc hda_top_up() {
+    loop hda_queued < HDA_AHEAD {
+        alloc bytes := HDA_AHEAD - hda_queued
+        if bytes > HDA_RING - hda_fill {
+            bytes := HDA_RING - hda_fill
+        }
+        alloc count := __udiv(bytes, HDA_FRAME)
+        if count > SYNTH_MIX_MAX {
+            count := SYNTH_MIX_MAX
+        }
+        hda_make(count)
+    }
+    return 0
+}
+
+# The card is gone or does not play. The PC speaker takes over, and a program
+# that waits for room learns it from hda_pcm_put.
+proc hda_lost() {
+    hda_silence()
+    snd_card := SND_NONE
+    hda_running := 0
+    hda_pcm_have := 0
+    hda_pcm_mark := 0
+    sched_wake(CHAN_HDA)
+    ser_puts("[OMG-OS] HD Audio: the card stopped playing, no more sound")
+    ser_nl()
+    return 0
+}
+
+# Every hundredth of a second, with interrupts off.
+proc hda_tick() {
+    if snd_card != SND_HDA {
+        return 0
+    }
+    if hda_running == 0 {
+        if synth_busy() != 0 or hda_pcm_have > 0 {
+            hda_run()
+        }
+        return 0
+    }
+    alloc now := __peek32(hda_out + HDA_SD_LPIB)
+    if now == HDA_RING {
+        now := 0
+    }
+    if now > HDA_RING {                         # all ones: it does not answer at all
+        return hda_lost()
+    }
+    now := now & (HDA_RING - HDA_FRAME)
+    if now == hda_pos {
+        hda_still += 1
+        if hda_still >= HDA_STUCK {
+            hda_restarts += 1
+            if hda_restarts >= 3 {
+                return hda_lost()
+            }
+            hda_halt()
+            hda_run()
+        }
+        return 0
+    }
+    hda_still := 0
+
+    # What has been played becomes silence, so that a tick that comes too late
+    # makes a gap and does not play an old sound again.
+    alloc played := (now - hda_pos) & (HDA_RING - 1)
+    hda_played += played
+    if hda_played >= HDA_WELL {
+        hda_restarts := 0
+    }
+    if hda_pos + played > HDA_RING {
+        __memset(hda_ring + hda_pos, 0, HDA_RING - hda_pos)
+        __memset(hda_ring, 0, now)
+    } else {
+        __memset(hda_ring + hda_pos, 0, played)
+    }
+    hda_pos := now
+    hda_queued -= played
+    if hda_pcm_mark > 0 {
+        hda_pcm_mark -= played
+        if hda_pcm_mark <= 0 {
+            hda_pcm_mark := 0
+            sched_wake(CHAN_HDA)
+        }
+    }
+    if hda_queued < 0 {
+        # Too late. Go on a little ahead of the card, which reads in advance.
+        hda_late += 1
+        hda_queued := HDA_MARGIN
+        hda_fill := (now + HDA_MARGIN) & (HDA_RING - 1)
+    }
+    if hda_quiet >= HDA_IDLE and synth_busy() == 0 and hda_pcm_have == 0 {
+        hda_halt()
+        return 0
+    }
+    hda_top_up()
+    return 0
+}
+
+# Stop at once, whatever state the driver is in. The card repeats its ring for
+# ever when nobody fills it, which a kernel that has stopped does not.
+proc hda_silence() {
+    if hda_out != 0 {
+        __poke8(hda_out + HDA_SD_CTL, 0)
+    }
+    return 0
+}
+
+# Before the machine is switched off or started again.
+proc hda_shutdown() {
+    if snd_card != SND_HDA {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    hda_halt()
+    snd_card := SND_NONE
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === What a Program Plays ===================================================
+#
+# 16-bit little-endian stereo, 48,000 frames a second. One program at a time; the
+# sound server mixes for the others. A program that plays writes until there is no
+# room, sleeps on CHAN_HDA, and goes on. The channel also wakes when the last
+# sample has been played.
+
+# Returns 0 when there is no such card.
+proc hda_pcm_start() {
+    if snd_card != SND_HDA {
+        return 0
+    }
+    if hda_pcm_ring == 0 {
+        hda_pcm_ring := dma_alloc(HDA_PCM_RING)
+        if hda_pcm_ring == 0 {
+            return 0
+        }
+    }
+    hda_pcm_stop()
+    hda_pcm_open := 1
+    return 1
+}
+
+# Forget what has not been played yet. Wait until hda_pcm_waiting() is 0 to hear
+# the end first.
+proc hda_pcm_stop() {
+    alloc flags := hal_irq_save()
+    hda_pcm_open := 0
+    hda_pcm_head := 0
+    hda_pcm_have := 0
+    hda_pcm_mark := 0
+    hal_irq_restore(flags)
+    return 0
+}
+
+# How many bytes hda_pcm_put takes now.
+proc hda_pcm_room() {
+    if hda_pcm_open == 0 {
+        return 0
+    }
+    return HDA_PCM_RING - hda_pcm_have
+}
+
+# Queue up to `bytes` bytes, whole frames. Returns how many it took, or -1 when
+# the card is gone.
+proc hda_pcm_put(from, bytes) {
+    if hda_pcm_open == 0 or snd_card != SND_HDA {
+        return -1
+    }
+    alloc n := hda_pcm_room()
+    if n > bytes {
+        n := bytes
+    }
+    n := n & (0 - HDA_FRAME)
+    alloc flags := hal_irq_save()
+    alloc at := (hda_pcm_head + hda_pcm_have) & (HDA_PCM_RING - 1)
+    hal_irq_restore(flags)
+    # The tick takes from the other end, so it can go on during the copy.
+    if at + n > HDA_PCM_RING {
+        alloc part := HDA_PCM_RING - at
+        __memcpy(hda_pcm_ring + at, from, part)
+        __memcpy(hda_pcm_ring, from + part, n - part)
+    } else {
+        __memcpy(hda_pcm_ring + at, from, n)
+    }
+    flags := hal_irq_save()
+    hda_pcm_have += n
+    hal_irq_restore(flags)
+    return n
+}
+
+# How many bytes a program has written that cannot be heard yet.
+proc hda_pcm_waiting() {
+    alloc flags := hal_irq_save()
+    alloc n := hda_pcm_have + hda_pcm_mark
+    hal_irq_restore(flags)
+    return n
+}
+
+# === Finding the Card =======================================================
+
+# Let the controller read what is in the processor's caches, not only what has
+# reached the memory. How depends on who made it.
+proc hda_snoop(ent) {
+    alloc vendor := __peek16(ent + PCI_OFF_VENDOR)
+    alloc v := 0
+    if vendor == 0x8086 {
+        v := pci_ent_read32(ent, 0x44)
+        pci_ent_write32(ent, 0x44, v & 0xFFFFFFF8)
+        v := pci_ent_read32(ent, 0x78)
+        if (v & 0x0800) != 0 {
+            pci_ent_write32(ent, 0x78, v & 0xFFFFF7FF)
+        }
+    } elif vendor == 0x1002 or vendor == 0x1022 {
+        v := pci_ent_read32(ent, 0x40)
+        pci_ent_write32(ent, 0x40, (v & 0xFFF8FFFF) | 0x00020000)
+    } elif vendor == 0x10DE {
+        v := pci_ent_read32(ent, 0x4C)
+        pci_ent_write32(ent, 0x4C, v | 0x000F0101)
+    }
+    return 0
+}
+
+# Try one controller. Returns how many outputs play.
+proc hda_controller_init(ent) {
+    hda_regs := pci_bar(ent, 0)
+    if hda_regs == 0 {
+        return 0
+    }
+    pci_enable(ent)
+    pci_ent_write32(ent, PCI_REG_COMMAND, (pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF) | PCI_CMD_INTX_OFF)
+    alloc caps := __peek16(hda_regs + HDA_GCAP)
+    if caps == 0xFFFF or __peek8(hda_regs + HDA_VMAJ) != 1 {
+        return 0
+    }
+    # Streams for recording come first, then those for playing, then those that
+    # can do both.
+    alloc ins := __lsr(caps, 8) & 0x0F
+    alloc outs := __lsr(caps, 12) & 0x0F
+    alloc both := __lsr(caps, 3) & 0x1F
+    if outs + both == 0 {
+        return 0
+    }
+    hda_out := hda_regs + HDA_STREAMS + ins * 32
+    hda_snoop(ent)
+
+    alloc codecs := hda_reset()
+    hda_codec := 0
+    loop hda_codec < 15 {
+        if (codecs & (1 << hda_codec)) != 0 {
+            hda_pins := hda_codec_open()
+            if hda_pins > 0 {
+                return hda_pins
+            }
+        }
+        hda_codec += 1
+    }
+    __poke32(hda_regs + HDA_GCTL, 0)            # not this one: leave it in reset
+    return 0
+}
+
+# Find a card that has an analog output. Many PCs have two controllers, and the
+# one of the graphics card plays over HDMI only. Returns 1 when there is sound.
+proc hda_init() {
+    alloc nth := 0
+    loop 1 {
+        alloc ent := pci_find_class(0x04, 0x03, -1, nth)
+        if ent == 0 {
+            # Intel's say that they are something else when they can also run
+            # programs of their own.
+            ent := pci_find_class(0x04, 0x01, -1, nth - hda_count())
+            if ent == 0 {
+                return 0
+            }
+            if __peek16(ent + PCI_OFF_VENDOR) != 0x8086 {
+                nth += 1
+                continue
+            }
+        }
+        if hda_nodes == 0 and hda_memory() == 0 {
+            return 0
+        }
+        if hda_controller_init(ent) > 0 {
+            snd_card := SND_HDA
+            synth_rate := 48_000
+            return 1
+        }
+        nth += 1
+    }
+    return 0
+}
+
+proc hda_count() {
+    alloc n := 0
+    loop pci_find_class(0x04, 0x03, -1, n) != 0 {
+        n += 1
+    }
+    return n
+}
+
+proc hda_memory() {
+    hda_nodes := kcalloc(HDA_NODES * HN_SIZE)
+    hda_corb := dma_alloc(PAGE_SIZE)
+    hda_ring := dma_alloc(HDA_RING)
+    if hda_nodes == 0 or hda_corb == 0 or hda_ring == 0 {
+        return 0
+    }
+    hda_rirb := hda_corb + 1024 * 2
+    hda_pieces := hda_corb + 1024
+    alloc i := 0
+    loop i * HDA_PIECE < HDA_RING {
+        __poke64(hda_pieces + i * 16, virt_to_phys(hda_ring + i * HDA_PIECE))
+        __poke32(hda_pieces + i * 16 + 8, HDA_PIECE)
+        i += 1
+    }
+    return 1
+}
+
+# === Self-Test ==============================================================
+
+# Play as a program would: a note on the left side only when `loud`, else silence,
+# so that a PC does not whistle at every start. The recording of the boot test
+# (tests/os-boot.sh) shows whether the note is right.
+proc selftest_hda(loud) {
+    alloc left := 2_400
+    alloc step := 0
+    if loud != 0 {
+        left := 14_400
+        step := synth_step(440, 48_000)
+    }
+    alloc buf := kcalloc(PAGE_SIZE)
+    if buf == 0 or hda_pcm_start() == 0 {
+        kfree(buf)
+        return 0
+    }
+    alloc ticks := __udiv(left, 480)
+    alloc begun := pit_ticks
+    alloc until := begun + 500
+    alloc phase := 0
+    alloc ok := 1
+    loop left > 0 and ok != 0 {
+        alloc n := __udiv(PAGE_SIZE, HDA_FRAME)
+        if n > left {
+            n := left
+        }
+        alloc i := 0
+        loop i < n {
+            if step != 0 {
+                __poke16(buf + i * HDA_FRAME, (synth_wave_at(WAVE_SINE, phase) >> 2) & 0xFFFF)
+            }
+            phase += step
+            i += 1
+        }
+        left -= n
+        alloc sent := 0
+        loop sent < n * HDA_FRAME and ok != 0 {
+            alloc took := hda_pcm_put(buf + sent, n * HDA_FRAME - sent)
+            if took < 0 or pit_ticks > until {
+                ok := 0
+            } elif took == 0 {
+                sched_wait(CHAN_HDA, 10)
+            }
+            sent += took
+        }
+    }
+    loop hda_pcm_waiting() > 0 and pit_ticks < until {
+        sched_wait(CHAN_HDA, 10)
+    }
+    # It was all played, and not faster than it should. A card that was given up
+    # has nothing waiting either.
+    if hda_pcm_waiting() > 0 or snd_card != SND_HDA or (pit_ticks - begun) * 2 < ticks {
+        ok := 0
+    }
+    hda_pcm_stop()
+    kfree(buf)
+    return ok
+}

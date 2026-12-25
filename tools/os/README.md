@@ -4,7 +4,7 @@ A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with
 
 Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 12 starter files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
-OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 and USB keyboards and mice, files kept on an IDE, SATA (AHCI), NVMe or USB disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
+OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, 4-voice polyphonic sound on HD Audio or a Sound Blaster 16 (or, one note at a time, on the PC speaker), PS/2 and USB keyboards and mice, files kept on an IDE, SATA (AHCI), NVMe or USB disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
 ---
 
@@ -114,10 +114,11 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/lapic.omg`](kernel/lapic.omg) | The 100 Hz clock from the processor's own timer (local APIC), for PCs whose 8254 timer is switched off |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W, as many sectors at a time as the disk offers, cache flush) |
-| [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
+| [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic synthesizer (`Sine`/`Square`/`Saw`/`Tri`) for either sound card, with live 128-sample oscilloscope and PC speaker fallback |
 | [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses (also above 4 GiB), switching a device on, DMA memory, and interrupt lines with several handlers |
 | [`tools/os/kernel/random.omg`](kernel/random.omg) | Random numbers nobody can predict, for what a network must not be able to guess: `RDRAND` where the CPU has it and the timing of interrupts, stretched with ChaCha20 (no outside review) |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
+| [`tools/os/kernel/hda.omg`](kernel/hda.omg) | HD Audio, the sound of PCs made after 2004: 48,000 Hz 16-bit stereo to every analog output of the first codec that has one, for the kernel's own notes and for a program. Fed from the timer tick, so it needs no interrupt. Tested in QEMU, and its way through a codec against the published descriptions of about 1,000 real ones, but never on real hardware. Left out: HDMI and digital outputs, recording, more than two channels, muting the loudspeakers when headphones are plugged in, and what only one maker's laptops need |
 | [`tools/os/kernel/nvme.omg`](kernel/nvme.omg) | NVMe disks: every namespace of every controller that has 512-byte sectors, one pair of queues, retries, a restart when a controller stops answering, and the notice it wants before the power goes |
 | [`tools/os/kernel/xhci.omg`](kernel/xhci.omg) | USB controllers (xHCI): starting them, taking them over from the firmware, their rings and ports. Looked at by the timer, no interrupts |
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
@@ -357,7 +358,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
 | `uptime` | Show formatted uptime (`h m s`), PIT ticks, and preemptive context switches |
 | `date` | Show current CMOS RTC date and time |
-| `audio` | Show Sound Blaster 16 DSP version & DMA IRQ count (or PC speaker fallback) and play a polyphonic C-major test chord |
+| `audio` | Show the sound card (HD Audio codec, outputs and gaps in the sound, or Sound Blaster 16 DSP version & DMA IRQ count) or the PC speaker fallback, and play a polyphonic C-major test chord |
 | `beep [hz]` | Play a tone via the synth/speaker (default `660` Hz, clamped to `100`–`4000` Hz) |
 | `theme [0..3]` | Switch desktop wallpaper theme (`0` Nebula, `1` Synthwave, `2` Matrix, `3` Solar; cycles if omitted) |
 | `synth` / `calc` / `3d` / `paint` / `snake` / `files` / `sysmon` | Launch desktop apps directly from the shell |
@@ -381,7 +382,7 @@ Visual file manager with color-coded `DIR` / `OMG` / `TXT` badges, filenames, an
 
 Real-time 3-tab hardware and kernel telemetry dashboard driven by the preemptive `sys/sysmond` background daemon:
 
-- **Overview** — real CPUID processor model + calibrated MHz, `SB16 DMA` / `PC Spkr` audio badge, **E820 Physical RAM** and **Kernel Heap** gauges, uptime & preemptive context-switch counters, 64-sample live activity sparkline, and the live kernel task table (`PID`, `RUN`/`RDY`/`SLP`/`DED`, ticks, task name).
+- **Overview** — real CPUID processor model + calibrated MHz, `HD Audio` / `SB16 DMA` / `PC Spkr` audio badge, **E820 Physical RAM** and **Kernel Heap** gauges, uptime & preemptive context-switch counters, 64-sample live activity sparkline, and the live kernel task table (`PID`, `RUN`/`RDY`/`SLP`/`DED`, ticks, task name).
 - **PCI Bus** — scrollable inventory of all discovered PCI devices (`B:D.F`, `VID:DID`, vendor name, class description, IRQ).
 - **E820 Map** — scrollable BIOS physical memory map (`BASE`, `SIZE`, `Usable`/`Reserved`/`ACPI`/`Other`).
 
@@ -391,15 +392,15 @@ Interactive `320×220` pixel-art studio featuring a 16-color retro palette, 5 dr
 
 ### 6. OMG Snake
 
-Playable `22×16` arcade game with live **SCORE** and **BEST** counters (high scores persist across reboots in `snake.hi` on OMGFS), progressive speed scaling, and Sound Blaster 16 / PC speaker sound effects when eating apples or crashing. Control with **Arrow keys** or **WASD**, and restart with **R**, **Enter** (on game over), or the **Restart** button.
+Playable `22×16` arcade game with live **SCORE** and **BEST** counters (high scores persist across reboots in `snake.hi` on OMGFS), progressive speed scaling, and sound effects when eating apples or crashing. Control with **Arrow keys** or **WASD**, and restart with **R**, **Enter** (on game over), or the **Restart** button.
 
 ### 7. OMG Synth
 
-4-voice polyphonic Sound Blaster 16 wavetable synthesizer (with automatic PC speaker fallback) featuring:
+4-voice polyphonic synthesizer on HD Audio or a Sound Blaster 16 (with automatic PC speaker fallback) featuring:
 
 - **Waveforms:** **Sine**, **Square**, **Saw**, and **Triangle** (clickable or keys `1`–`4`)
 - **Built-in Sequencer Presets:** **Chime**, **Ode**, **Space**, and **Arcade**, plus **Stop** (`Space`)
-- **Live 128-Sample Oscilloscope:** real-time `11 kHz` waveform display and active voice readout (`Voices: N/4`) with `SB16 DMA` / `PC Spkr` hardware status badge
+- **Live 128-Sample Oscilloscope:** real-time `11 kHz` waveform display and active voice readout (`Voices: N/4`) with an `HD Audio` / `SB16 DMA` / `PC Spkr` hardware status badge
 - **Interactive 2-Octave Piano Keyboard:** `C4`–`B5` (14 white + 10 black keys), clickable with the mouse or playable on the computer keyboard (`A W S E D F T G Y H U J K O L P`)
 
 ### 8. OMG Calc
@@ -436,7 +437,7 @@ OMG-OS 2.0 includes a zero-leak, arena-backed **OMG-VM 2.0** interpreter (`tools
 | `mem_total()` | Total physical RAM in bytes |
 | `tasks()` | Number of active scheduler tasks |
 | `files()` | Number of active files on OMGFS |
-| `beep(hz, ms)` | Play a PC speaker tone and sleep for its duration (`ms`, capped at 2 s) |
+| `beep(hz, ms)` | Play a tone on HD Audio, or on the PC speaker without it, and sleep for its duration (`ms`, capped at 2 s) |
 | `sleep(ms)` | Sleep preemptively via the kernel scheduler (capped at 5 s) |
 | `read_file(name)` | Read a file from persistent OMGFS (`""` if not found) |
 | `write_file(name, text)` | Write text persistently to OMGFS (`1` on success, `0` on failure) |
@@ -465,7 +466,7 @@ Arena-backed arrays (up to 64 arrays per eval, 32,768 total `i64` slots, zero he
 | `rgb(r, g, b)` | Pack clamped `0..255` RGB channels into a `0x00RRGGBB` 24-bit color integer |
 | `cpu_mhz()` | PIT/RDTSC calibrated CPU speed in MHz |
 | `pci_count()` | Number of PCI devices discovered during boot bus scan |
-| `synth_play(hz, ms, wave)` | Trigger a non-blocking polyphonic note (`wave`: `0`=Sine, `1`=Square, `2`=Saw, `3`=Tri) on SB16 (or PC speaker fallback) |
+| `synth_play(hz, ms, wave)` | Trigger a non-blocking polyphonic note (`wave`: `0`=Sine, `1`=Square, `2`=Saw, `3`=Tri) on the sound card (or PC speaker fallback) |
 
 ### Live Graphical Canvas Builtins (12)
 
@@ -494,7 +495,7 @@ Every freshly built image has 11 files:
 2. `hello.omg` — prints live uptime ticks and free physical RAM
 3. `fib.omg` — recursive Fibonacci (`fib(15) = 610`, verified during boot self-test)
 4. `primes.omg` — prime sieve up to 100
-5. `melody.omg` — retro PC speaker chiptune melody
+5. `melody.omg` — retro chiptune melody
 6. `notes.txt` — scratchpad for testing ATA PIO disk persistence across reboots
 7. `plasma.omg` — animated `240×160` retro plasma wave in the **OMG App** live canvas (`sin256`, `cos256`, `rgb`, `gfx_*`)
 8. `mandelbrot.omg` — fixed-point (`scale = 256`) multi-color `240×180` Mandelbrot fractal renderer

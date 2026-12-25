@@ -36,9 +36,11 @@
 #      board like those of today, passes the self-test, draws the desktop, and
 #      keeps a file across a reboot. A machine that cannot be used is handed
 #      back to the firmware.
-#  10. A fault in the kernel itself stops the machine and says why, on COM1
+#  10. HD Audio: QEMU records what the machine plays, and tests/os/tones.omg says
+#      which notes are in the recording.
+#  11. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#  11. The test can fail: a kernel that is broken on purpose is reported.
+#  12. The test can fail: a kernel that is broken on purpose is reported.
 #
 # These parts run side by side (OMG_TEST_JOBS), and some of them start several
 # machines at once.
@@ -1159,8 +1161,71 @@ assert_contains "and the verdict is FAIL" "RESULT FAIL" "$(osb_result "$OSB_W/br
 assert_contains "tasks that share SSE registers are noticed" "FAIL fpu-switch" "$(cat "$OSB_W/broken2.log")"
 }
 
+# === Sound ==================================================================
+osb_part_sound() {
+section "OMG-OS: HD Audio"
+
+# QEMU writes what the machine plays into a file. The self-test plays 440 Hz for
+# 300 ms on the left side only, and a program plays its melody.
+osb_hda=(-M q35 -device ich9-intel-hda)
+osb_start hda "$osb_img" -snapshot "${osb_hda[@]}" "${osb_full[@]}" \
+    -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/hda.wav,out.frequency=48000"
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "the self-test plays as a program would: ${osb_verdict#*RESULT }" ;;
+    *) fail "the self-test plays as a program would" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+sleep 1.2                                       # the chime of the desktop
+osb_type "run melody.omg"
+osb_wait '^\[TERM\] Melody complete'
+osb_type "audio"
+osb_wait '^\[TERM\] HD Audio: codec 1AF40012 | Outputs=1'
+assert_eq "the shell names the card" "0" "$?"
+sleep 0.3
+osb_stop
+osb_tones=$("$OMG_NATIVE" tests/os/tones.omg "$OSB_W/hda.wav" 2>&1)
+case "$osb_tones" in
+    *"left only: 440 Hz, 3"[0-4]"0 ms"*)
+        pass "the note is in the recording, on its side and as long as it should be" ;;
+    *) fail "the note is in the recording, on its side and as long as it should be" "$osb_tones" ;;
+esac
+osb_heard=$(printf '%s\n' "$osb_tones" | sed -n 's/^notes://p' | awk '
+    BEGIN { split("523 659 784 1047 784 1047", want); n = 1 }
+    { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= 25) n++ }
+    END { print n - 1 }')
+assert_eq "and the program's melody, six notes in their order" "6" "$osb_heard"
+
+(osb_try hda-second "sound: the second of two cards, on an odd address" "$osb_img" "${osb_full[@]}" \
+    "${osb_hda[@]}" -device ich9-intel-hda,id=h2 -device hda-micro,bus=h2.0,cad=7,audiodev=snd0 \
+    -audiodev none,id=snd0) &
+(osb_try hda-old "sound: a PC of 2004, with a Sound Blaster as well" "$osb_img" "${osb_full[@]}" \
+    -device intel-hda -device hda-duplex,audiodev=snd0 "${osb_audio[@]}") &
+
+# A card that stops for good after a second is given up, and nothing else stops.
+rm -rf "$OSB_W/stops"
+mkdir -p "$OSB_W/stops"
+cp -r tools/os/kernel tools/os/efi "$OSB_W/stops/"
+sed -i 's/^    alloc now := __peek32(hda_out + HDA_SD_LPIB)$/    if pit_ticks > 100 {\n        __poke8(hda_out + HDA_SD_CTL, 0)\n    }\n&/' \
+    "$OSB_W/stops/kernel/hda.omg"
+cp "$OSB_W/build_os" "$OSB_W/stops/build_os"
+"$OSB_W/stops/build_os" "$OSB_W/stops/omgos" >/dev/null 2>&1
+osb_start hda-stops "$OSB_W/stops/omgos.img" -snapshot "${osb_hda[@]}" "${osb_full[@]}" \
+    -device hda-output,audiodev=snd0 -audiodev none,id=snd0
+osb_wait 'HD Audio: the card stopped playing' && osb_wait '^\[OMG-OS\] Desktop ready'
+assert_eq "a card that stops is given up" "0" "$?"
+osb_type "audio"
+osb_wait '^\[TERM\] No sound card found; using the PC speaker'
+assert_eq "and the PC speaker takes over" "0" "$?"
+osb_stop
+wait
+osb_check hda-second
+osb_check hda-old
+assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "$OSB_W/hda-old.log")"
+}
+
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn terminal files machines sata nvme usb sticks power network uefi panic broken
+side_by_side osb_part main programs spawn terminal files machines sata nvme usb sticks power network uefi sound panic broken
 
 trap - PIPE
 fi
