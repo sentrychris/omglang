@@ -159,6 +159,9 @@ proc sys_open_locked(p, d, path, flags, mode) {
             if writing or (flags & O_CREAT) != 0 {
                 return 0 - EISDIR
             }
+            if fs_may(idx, MAY_READ) == 0 {
+                return 0 - EACCES
+            }
             __poke64(d + FD_FILE, fs_hold(idx))
             __poke64(d + FD_KIND, FD_DIR)
             return 0
@@ -169,6 +172,11 @@ proc sys_open_locked(p, d, path, flags, mode) {
             return idx
         }
         return 0 - ENOTDIR
+    }
+    if idx >= 0 {
+        if fs_may(idx, open_wants(flags)) == 0 {
+            return 0 - EACCES
+        }
     }
     alloc f := of_open_as(cwd, path, (flags & O_CREAT) != 0, mode)
     if f < 0 {
@@ -405,19 +413,25 @@ proc sys_lseek(p, fd, off, whence) {
 }
 
 # struct stat: 144 bytes.
-proc stat_put(p, ustat, mode, size, mtime, disk, ino) {
+# `mode` has the owner in the bits from 16 on.
+proc stat_put(p, ustat, mode, size, when, disk, ino) {
     alloc st := __peek64(p + P_BUF)
     __memset(st, 0, 144)
     __poke64(st, disk)
     __poke64(st + 8, ino)
     __poke64(st + 16, 1)                        # links
-    __poke32(st + 24, mode)
+    __poke32(st + 24, mode & 0xFFFF)
+    __poke32(st + 28, owner_uid(mode >> 16))
+    __poke32(st + 32, owner_gid(mode >> 16))
     __poke64(st + 48, size)
     __poke64(st + 56, 512)                      # block size
     __poke64(st + 64, __lsr(size + 511, 9))
-    __poke64(st + 72, mtime)                    # accessed, written, changed
-    __poke64(st + 88, mtime)
-    __poke64(st + 104, mtime)
+    alloc i := 72
+    loop i < 120 {                              # accessed, written, changed
+        __poke64(st + i, time_seconds(when))
+        __poke64(st + i + 8, time_nanos(when))
+        i += 16
+    }
     if copy_to_user(__peek64(p + P_AS), ustat, st, 144) == 0 {
         return 0 - EFAULT
     }
@@ -436,10 +450,10 @@ proc stat_entry(p, idx, ustat) {
         if fs_node_kind(idx) == ENT_LINK { kind := S_IFLNK & 0xF000 }
         alloc f := of_find(fs_vol_of(idx), idx & NODE_MASK)
         if f != 0 {
-            if __peek64(f + OF_CHANGED) != 0 { mtime := clock_unix() }
+            if __peek64(f + OF_CHANGED) != 0 { mtime := time_now() }
         }
     }
-    return stat_put(p, ustat, kind | fs_mode(idx), size, mtime, 1 + (idx >> NODE_SHIFT), 1 + (idx & NODE_MASK))
+    return stat_put(p, ustat, kind | fs_mode(idx) | (fs_owner_of(idx) << 16), size, mtime, 1 + (idx >> NODE_SHIFT), 1 + (idx & NODE_MASK))
 }
 
 # stat, and lstat when `last` is 0: that looks at a link itself.
@@ -455,18 +469,18 @@ proc sys_stat(p, upath, ustat, last) {
     if last == 0 {
         r := link_read(p, path, path + PATH_MAX)
         if r >= 0 {
-            return stat_put(p, ustat, S_IFLNK, 0, clock_unix(), 0, 0)
+            return stat_put(p, ustat, S_IFLNK | (procfs_owner(path) << 16), 0, time_now(), 0, 0)
         }
     }
     if list_find(path) != 0 {
-        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 0, 1)
+        return stat_put(p, ustat, S_IFDIR | (procfs_owner(path) << 16), 0, time_now(), 0, 1)
     }
     alloc dev := dev_find(path)
     if dev < 0 {
         return dev
     }
     if dev != 0 {
-        return stat_put(p, ustat, dev_mode(dev), 0, clock_unix(), 0, dev)
+        return stat_put(p, ustat, dev_mode(dev) | (dev_owner(dev) << 16), 0, time_now(), 0, dev)
     }
     r := 0 - ENOENT
     if cstr_starts_omg(path, "/proc/") == 0 {
@@ -490,19 +504,27 @@ proc sys_fstat(p, fd, ustat) {
     }
     alloc kind := __peek64(d + FD_KIND)
     if kind == FD_TEXT {
-        return stat_put(p, ustat, S_IFREG_READ, text_end(d), clock_unix(), 0, 0)
+        return stat_put(p, ustat, S_IFREG_READ | (procfs_owner(__peek64(__peek64(d + FD_FILE) + TF_PATH)) << 16), text_end(d), time_now(), 0, 0)
     }
     if kind == FD_LIST {
-        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 0, 1)
+        return stat_put(p, ustat, S_IFDIR | (procfs_owner(__peek64(d + FD_FILE)) << 16), 0, time_now(), 0, 1)
     }
     if kind != FD_DISK and kind != FD_DIR {
         alloc mode := S_IFCHR
-        if kind == FD_DEVICE { mode := dev_mode(__peek64(d + FD_FILE)) }
-        if kind == FD_SCREEN or kind == FD_EVENTS { mode := S_IFCHR_SOME }
+        alloc owner := user_owner(p)
+        if kind == FD_DEVICE {
+            mode := dev_mode(__peek64(d + FD_FILE))
+            owner := 0
+        }
+        if kind == FD_SCREEN or kind == FD_EVENTS {
+            mode := S_IFCHR_SOME
+            owner := owner_pack(0, GROUP_VIDEO)
+        }
+        if kind == FD_PTY { owner := __peek64(__peek64(d + FD_FILE) + PTY_OWNER) }
         if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
         if kind == FD_SIGNAL { mode := 0x180 }
-        return stat_put(p, ustat, mode, 0, clock_unix(), 0, 0)
+        return stat_put(p, ustat, mode | (owner << 16), 0, time_now(), 0, 0)
     }
     fs_enter()
     alloc idx := __peek64(d + FD_FILE)
@@ -514,7 +536,7 @@ proc sys_fstat(p, fd, ustat) {
     alloc r := 0
     if idx < 0 {
         # Deleted since it was opened.
-        r := stat_put(p, ustat, S_IFREG, len, clock_unix(), 1, 0)
+        r := stat_put(p, ustat, S_IFREG | (user_owner(p) << 16), len, time_now(), 1, 0)
     } else {
         r := stat_entry(p, idx, ustat)
     }
@@ -657,7 +679,7 @@ proc sys_mkdir(p, upath, mode) {
     if path < 0 {
         return path
     }
-    return fs_mkdir_as(__peek64(p + P_CWD), path, new_mode(p, mode))
+    return fs_mkdir_as(__peek64(p + P_CWD), path, new_mode(p, mode) | (mode & MODE_STICKY))
 }
 
 proc sys_chmod(p, upath, mode) {
@@ -668,6 +690,19 @@ proc sys_chmod(p, upath, mode) {
     return fs_chmod(__peek64(p + P_CWD), path, mode)
 }
 
+# The entry of an open file or directory, or -1 when it has been deleted. Needs
+# the lock of the filesystem.
+proc fd_node(d) {
+    alloc file := __peek64(d + FD_FILE)
+    if __peek64(d + FD_KIND) == FD_DIR {
+        return file
+    }
+    if __peek64(file + OF_ENT) < 0 {
+        return -1
+    }
+    return fs_node(__peek64(file + OF_VOL), __peek64(file + OF_ENT))
+}
+
 proc sys_fchmod(p, fd, mode) {
     alloc d := fd_ptr(p, fd)
     if d == 0 {
@@ -675,17 +710,13 @@ proc sys_fchmod(p, fd, mode) {
     }
     alloc kind := __peek64(d + FD_KIND)
     alloc file := __peek64(d + FD_FILE)
-    if kind == FD_DIR {
-        return fs_chmod_entry(file, mode)
-    }
-    if kind == FD_DISK {
+    if kind == FD_DISK or kind == FD_DIR {
         fs_enter()
-        alloc r := 0
-        if __peek64(file + OF_ENT) >= 0 {
-            r := fs_chmod_entry(fs_node(__peek64(file + OF_VOL), __peek64(file + OF_ENT)), mode)
-        }
+        alloc node := fd_node(d)
+        alloc r := 0                            # nobody sees that of a deleted file
+        if node >= 0 { r := fs_chmod_entry(node, mode) }
         fs_leave()
-        return r                                # nobody sees that of a deleted file
+        return r
     }
     if kind == FD_LOCAL {
         __poke64(file + LS_MODE, mode & 0x1FF)  # for the name it may get
@@ -744,6 +775,9 @@ proc rename_between(p, old_dir, uold, new_dir, unew, over) {
 # mount: what is on the partition `usource`, "/dev/sdb1", is in the directory
 # `utarget` from now on. The kernel sees itself what kind of filesystem it is.
 proc sys_mount(p, usource, utarget, flags) {
+    if user_is_root(p) == 0 {
+        return 0 - EPERM
+    }
     alloc row := kcalloc(PA_SIZE)
     if row == 0 {
         return 0 - ENOMEM
@@ -768,6 +802,9 @@ proc sys_mount(p, usource, utarget, flags) {
 }
 
 proc sys_umount(p, utarget) {
+    if user_is_root(p) == 0 {
+        return 0 - EPERM
+    }
     alloc path := path_get(p, utarget)
     if path < 0 {
         return path
@@ -832,7 +869,14 @@ proc sys_truncate(p, upath, len) {
         return 0 - EINVAL
     }
     fs_enter()
-    alloc r := of_open(__peek64(p + P_CWD), path, 0)
+    alloc r := fs_find(__peek64(p + P_CWD), path)
+    if r >= 0 {
+        if fs_is_dir(r) == 0 and fs_may(r, MAY_WRITE) == 0 {
+            r := 0 - EACCES
+        } else {
+            r := of_open(__peek64(p + P_CWD), path, 0)
+        }
+    }
     if r > 0 {
         alloc f := r
         r := of_truncate(f, len)
@@ -879,12 +923,14 @@ proc sys_chdir(p, upath) {
     fs_enter()
     alloc r := fs_find(__peek64(p + P_CWD), path)
     if r >= 0 {
-        if fs_is_dir(r) {
+        if fs_is_dir(r) == 0 {
+            r := 0 - ENOTDIR
+        } elif fs_may(r, MAY_RUN) == 0 {
+            r := 0 - EACCES
+        } else {
             fs_unhold(__peek64(p + P_CWD))
             __poke64(p + P_CWD, fs_hold(r))
             r := 0
-        } else {
-            r := 0 - ENOTDIR
         }
     }
     fs_leave()
@@ -1420,7 +1466,6 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 91  { return sys_fchmod(p, a, b) }
     if nr == 95  { return sys_umask(p, a) }
     if nr == 97  { return sys_getrlimit(p, a, b) }
-    if nr == 102 { return 0 }                   # getuid: there is one user
     if nr == 109 { return sys_setpgid(p, a, b) }
     if nr == 137 { return sys_statfs(p, a, b) }
     if nr == 138 { return sys_fstatfs(p, a, b) }

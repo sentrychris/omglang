@@ -1,0 +1,419 @@
+# tools/os/kernel/users.omg
+#
+# Who may do what (raw-mode x86-64): the user and the groups that a program runs
+# as, what the permissions of a file allow it, and the system calls about them.
+#
+# The rules are those of Linux without capabilities. User 0, root, may do
+# everything, and so may the kernel's own tasks. A program gets the user of the
+# one that started it, and only root can change to any other. There is no way
+# back: a file with the setuid bit does not make its program root, and chmod
+# refuses to set it. A program of an ordinary user that needs something done has
+# to ask one that runs as root, through a local socket, where SO_PEERCRED tells
+# who is asking.
+#
+# The kernel knows numbers only. Names are in /etc/passwd and /etc/group, for
+# programs to look up.
+
+alloc ID_MAX           := 65534           # fits in the two bytes on the disk
+alloc ID_SAME          := -1              # in a call: leave this one as it is
+
+# Groups of the files in /dev, with the numbers that they have on Debian.
+alloc GROUP_TTY        := 5               # terminals
+alloc GROUP_AUDIO      := 29
+alloc GROUP_VIDEO      := 44              # the screen, the keyboard and the mouse
+
+alloc MAY_READ         := 4
+alloc MAY_WRITE        := 2
+alloc MAY_RUN          := 1               # for a directory: look up names in it
+
+alloc MODE_STICKY      := 0x200           # in this directory only owners remove
+alloc MODE_SETGID      := 0x400           # what is made in it gets its group
+alloc MODE_SETUID      := 0x800
+
+# An owner is kept in 32 bits, on the disk as well: the user in the lower half,
+# the group in the upper.
+proc owner_pack(uid, gid) {
+    return uid | (gid << 16)
+}
+
+proc owner_uid(owner) {
+    return owner & 0xFFFF
+}
+
+proc owner_gid(owner) {
+    return (owner >> 16) & 0xFFFF
+}
+
+# === Checks =================================================================
+
+proc user_in_group(p, gid) {
+    if __peek64(p + P_EGID) == gid {
+        return 1
+    }
+    alloc n := __peek64(p + P_NGROUPS)
+    alloc i := 0
+    loop i < n {
+        if __peek16(p + P_GROUPS + i * 2) == gid {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Whether a program may do all of `want` with something that has this owner and
+# these permissions. The first of owner, group and others that fits is the one
+# that counts, also when it allows less.
+proc user_may(p, owner, mode, want) {
+    if __peek64(p + P_EUID) == 0 {
+        return 1
+    }
+    if __peek64(p + P_EUID) == owner_uid(owner) {
+        mode := mode >> 6
+    } elif user_in_group(p, owner_gid(owner)) != 0 {
+        mode := mode >> 3
+    }
+    return (mode & want) == want
+}
+
+proc user_is_root(p) {
+    return __peek64(p + P_EUID) == 0
+}
+
+# May the program that is running do this with an entry of the filesystem?
+proc fs_may(node, want) {
+    alloc p := proc_current()
+    if p == 0 {
+        return 1
+    }
+    return user_may(p, fs_owner_of(node), fs_mode(node), want)
+}
+
+# Whether it is the owner's, who may change the permissions and the time.
+proc fs_owns(node) {
+    alloc p := proc_current()
+    if p == 0 {
+        return 1
+    }
+    return __peek64(p + P_EUID) == 0 or __peek64(p + P_EUID) == owner_uid(fs_owner_of(node))
+}
+
+# Whether it may have new files in this directory go to the directory's group,
+# which it has to be in itself.
+proc fs_may_share(dir) {
+    alloc p := proc_current()
+    if p == 0 {
+        return 1
+    }
+    return user_is_root(p) != 0 or user_in_group(p, owner_gid(fs_owner_of(dir))) != 0
+}
+
+# 0 if it may take an entry out of its directory, or an error.
+proc fs_may_remove(node) {
+    alloc dir := fs_up(node)
+    if fs_may(dir, MAY_WRITE | MAY_RUN) == 0 {
+        return 0 - EACCES
+    }
+    if (fs_mode(dir) & MODE_STICKY) != 0 and fs_owns(node) == 0 and fs_owns(dir) == 0 {
+        return 0 - EPERM
+    }
+    return 0
+}
+
+# Whose a new entry in `dir` is.
+proc fs_new_owner(dir) {
+    alloc p := proc_current()
+    alloc uid := 0
+    alloc gid := 0
+    if p != 0 {
+        uid := __peek64(p + P_EUID)
+        gid := __peek64(p + P_EGID)
+    }
+    if (fs_mode(dir) & MODE_SETGID) != 0 { gid := owner_gid(fs_owner_of(dir)) }
+    return owner_pack(uid, gid)
+}
+
+# The owner of what a program makes that is not on a disk.
+proc user_owner(p) {
+    return owner_pack(__peek64(p + P_EUID), __peek64(p + P_EGID))
+}
+
+# Whether `p` may send a signal to `q`, or look at what is only for its user.
+proc user_may_touch(p, q) {
+    alloc me := __peek64(p + P_EUID)
+    if me == 0 or me == __peek64(q + P_UID) or me == __peek64(q + P_SUID) {
+        return 1
+    }
+    return __peek64(p + P_UID) == __peek64(q + P_UID) or __peek64(p + P_UID) == __peek64(q + P_SUID)
+}
+
+# A new program is what the one that started it was.
+proc user_copy(to, from) {
+    __memcpy(to + P_UID, from + P_UID, P_IDS_END - P_UID)
+    return 0
+}
+
+# execve: what a program can go back to is what it is now.
+proc user_exec(p) {
+    __poke64(p + P_SUID, __peek64(p + P_EUID))
+    __poke64(p + P_SGID, __peek64(p + P_EGID))
+    return 0
+}
+
+# === Who Am I ===============================================================
+#
+# There are three users, and three groups: the real one, the one that counts,
+# which is called effective, and the saved one, which a program can go back to.
+# `at` is P_UID or P_GID, and the three lie behind one another there.
+
+# Without root's rights a program can only change among its three.
+proc id_allowed(p, at, id) {
+    if id == ID_SAME or user_is_root(p) != 0 {
+        return 1
+    }
+    return id == __peek64(p + at) or id == __peek64(p + at + 8) or id == __peek64(p + at + 16)
+}
+
+proc id_get(id) {
+    return (id << 32) >> 32                     # the upper half does not count
+}
+
+proc id_is_bad(id) {
+    return id != ID_SAME and (id < 0 or id > ID_MAX)
+}
+
+# setresuid and setresgid.
+proc sys_set_ids(p, at, real, now, saved) {
+    if id_is_bad(real) or id_is_bad(now) or id_is_bad(saved) {
+        return 0 - EINVAL
+    }
+    if id_allowed(p, at, real) == 0 or id_allowed(p, at, now) == 0 or id_allowed(p, at, saved) == 0 {
+        return 0 - EPERM
+    }
+    if real != ID_SAME  { __poke64(p + at, real) }
+    if now != ID_SAME   { __poke64(p + at + 8, now) }
+    if saved != ID_SAME { __poke64(p + at + 16, saved) }
+    return 0
+}
+
+# setuid and setgid: root changes all three, for good.
+proc sys_set_id(p, at, id) {
+    if id < 0 or id > ID_MAX {
+        return 0 - EINVAL
+    }
+    if user_is_root(p) != 0 {
+        return sys_set_ids(p, at, id, id, id)
+    }
+    if id != __peek64(p + at) and id != __peek64(p + at + 16) {
+        return 0 - EPERM
+    }
+    __poke64(p + at + 8, id)
+    return 0
+}
+
+# setreuid and setregid.
+proc sys_set_two_ids(p, at, real, now) {
+    alloc was := __peek64(p + at)
+    if user_is_root(p) == 0 and real != ID_SAME and real != was and real != __peek64(p + at + 8) {
+        return 0 - EPERM
+    }
+    alloc r := sys_set_ids(p, at, real, now, ID_SAME)
+    if r == 0 and (real != ID_SAME or (now != ID_SAME and now != was)) {
+        __poke64(p + at + 16, __peek64(p + at + 8))
+    }
+    return r
+}
+
+# getresuid and getresgid.
+proc sys_get_ids(p, at, ureal, unow, usaved) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    __poke32(buf, __peek64(p + at))
+    __poke32(buf + 4, __peek64(p + at + 8))
+    __poke32(buf + 8, __peek64(p + at + 16))
+    if copy_to_user(space, ureal, buf, 4) == 0 or copy_to_user(space, unow, buf + 4, 4) == 0 or copy_to_user(space, usaved, buf + 8, 4) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+proc sys_getgroups(p, room, ugroups) {
+    alloc n := __peek64(p + P_NGROUPS)
+    room := id_get(room)
+    if room == 0 {
+        return n
+    }
+    if room < n {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc i := 0
+    loop i < n {
+        __poke32(buf + i * 4, __peek16(p + P_GROUPS + i * 2))
+        i += 1
+    }
+    if copy_to_user(__peek64(p + P_AS), ugroups, buf, n * 4) == 0 {
+        return 0 - EFAULT
+    }
+    return n
+}
+
+proc sys_setgroups(p, n, ugroups) {
+    if user_is_root(p) == 0 {
+        return 0 - EPERM
+    }
+    if n < 0 or n > GROUPS_MAX {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, ugroups, n * 4) == 0 {
+        return 0 - EFAULT
+    }
+    alloc i := 0
+    loop i < n {
+        if __peek32(buf + i * 4) > ID_MAX {
+            return 0 - EINVAL
+        }
+        i += 1
+    }
+    i := 0
+    loop i < n {
+        __poke16(p + P_GROUPS + i * 2, __peek32(buf + i * 4))
+        i += 1
+    }
+    __poke64(p + P_NGROUPS, n)
+    return 0
+}
+
+# === Owners of Files ========================================================
+
+# Give an entry another owner. Its own user can only choose among the groups
+# that the program is in. FAT has no owners: there the directory that the disk
+# is mounted at has one, for everything on it, until it is unmounted.
+proc fs_chown_entry(node, uid, gid) {
+    if id_is_bad(uid) or id_is_bad(gid) {
+        return 0 - EINVAL
+    }
+    fs_enter()
+    alloc r := fs_chown_locked(node, uid, gid)
+    fs_leave()
+    return r
+}
+
+proc fs_chown_locked(node, uid, gid) {
+    if uid == ID_SAME and gid == ID_SAME {
+        return 0
+    }
+    alloc p := proc_current()
+    alloc was := fs_owner_of(node)
+    if uid == ID_SAME { uid := owner_uid(was) }
+    if gid == ID_SAME { gid := owner_gid(was) }
+    if p != 0 and user_is_root(p) == 0 {
+        if fs_owns(node) == 0 or uid != owner_uid(was) {
+            return 0 - EPERM
+        }
+        if gid != owner_gid(was) and user_in_group(p, gid) == 0 {
+            return 0 - EPERM
+        }
+    }
+    alloc v := fs_vol_of(node)
+    alloc idx := node & NODE_MASK
+    alloc owner := owner_pack(uid, gid)
+    if __peek64(v + V_KIND) == VOL_FAT {
+        if idx == 0 { __poke64(v + V_OWNER, owner) }
+        if fs_owner_of(node) != owner {
+            return 0 - EPERM
+        }
+        return 0
+    }
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    __poke32(fs_touch(v, idx) + E_OWNER, owner)
+    return fs_commit(v)
+}
+
+# chown and lchown, which does not follow a link at the end of the path.
+proc sys_chown(p, upath, uid, gid, last) {
+    alloc path := path_get_as(p, upath, last)
+    if path < 0 {
+        return path
+    }
+    alloc dev := dev_find(path)
+    if dev >= DEV_PTY {
+        return pty_chown(p, pty_find(dev - DEV_PTY), uid, gid)
+    }
+    if list_find(path) != 0 or dev > 0 {
+        return 0 - EPERM
+    }
+    fs_enter()
+    alloc r := fs_find_as(__peek64(p + P_CWD), path, last)
+    if r >= 0 { r := fs_chown_entry(r, uid, gid) }
+    fs_leave()
+    return r
+}
+
+proc sys_fchown(p, fd, uid, gid) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_PTY {
+        return pty_chown(p, __peek64(d + FD_FILE), uid, gid)
+    }
+    if kind != FD_DISK and kind != FD_DIR {
+        return 0 - EPERM
+    }
+    fs_enter()
+    alloc r := fd_node(d)
+    if r >= 0 {
+        r := fs_chown_entry(r, uid, gid)
+    } else {
+        r := 0                                  # nobody sees that of a deleted file
+    }
+    fs_leave()
+    return r
+}
+
+# A terminal belongs to who made it. Whoever logs somebody in there passes it on.
+proc pty_chown(p, t, uid, gid) {
+    if id_is_bad(uid) or id_is_bad(gid) {
+        return 0 - EINVAL
+    }
+    if t == 0 {
+        return 0 - ENOENT
+    }
+    alloc was := __peek64(t + PTY_OWNER)
+    if uid == ID_SAME { uid := owner_uid(was) }
+    if gid == ID_SAME { gid := owner_gid(was) }
+    if user_is_root(p) == 0 and owner_pack(uid, gid) != was {
+        return 0 - EPERM
+    }
+    __poke64(t + PTY_OWNER, owner_pack(uid, gid))
+    return 0
+}
+
+# === The System Calls =======================================================
+
+proc syscall_users(p, nr, a, b, c, r10, r8) {
+    if nr == 102 { return __peek64(p + P_UID) }
+    if nr == 104 { return __peek64(p + P_GID) }
+    if nr == 107 { return __peek64(p + P_EUID) }
+    if nr == 108 { return __peek64(p + P_EGID) }
+    if nr == 92  { return sys_chown(p, a, id_get(b), id_get(c), 1) }
+    if nr == 93  { return sys_fchown(p, a, id_get(b), id_get(c)) }
+    if nr == 94  { return sys_chown(p, a, id_get(b), id_get(c), 0) }
+    if nr == 105 { return sys_set_id(p, P_UID, id_get(a)) }
+    if nr == 106 { return sys_set_id(p, P_GID, id_get(a)) }
+    if nr == 113 { return sys_set_two_ids(p, P_UID, id_get(a), id_get(b)) }
+    if nr == 114 { return sys_set_two_ids(p, P_GID, id_get(a), id_get(b)) }
+    if nr == 115 { return sys_getgroups(p, a, b) }
+    if nr == 116 { return sys_setgroups(p, id_get(a), b) }
+    if nr == 117 { return sys_set_ids(p, P_UID, id_get(a), id_get(b), id_get(c)) }
+    if nr == 118 { return sys_get_ids(p, P_UID, a, b, c) }
+    if nr == 119 { return sys_set_ids(p, P_GID, id_get(a), id_get(b), id_get(c)) }
+    if nr == 120 { return sys_get_ids(p, P_GID, a, b, c) }
+    if nr == 260 { return sys_fchownat(p, a, b, id_get(c), id_get(r10), r8) }
+    return 0 - ENOSYS
+}
