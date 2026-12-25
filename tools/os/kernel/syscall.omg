@@ -1116,20 +1116,26 @@ proc sys_getrlimit(p, what, ubuf) {
 
 # === Time and Chance ========================================================
 
+# 5 and 6 are the clocks that only go with the ticks.
 proc sys_clock_gettime(p, which, uts) {
-    alloc ms := 0
-    if which == 0 or which == 5 {
-        ms := clock_unix_ms()
+    alloc ns := 0
+    if which == 0 {
+        ns := clock_base_ms * 1_000_000 + clock_ns()
     } elif which == 1 or which == 4 or which == 7 {
-        ms := pit_ticks * 10                    # since boot
+        ns := clock_ns()                        # since boot
+    } elif which == 5 {
+        ns := clock_unix_ms() * 1_000_000
+    } elif which == 6 {
+        ns := pit_ticks * 10_000_000
     } elif which == 2 or which == 3 {
-        ms := (proc_ticks(p, 1) + proc_ticks(p, 0)) * 10    # that it has run
+        ns := (proc_ticks(p, 1) + proc_ticks(p, 0)) * 10_000_000    # that it has run
     } else {
         return 0 - EINVAL
     }
     alloc buf := __peek64(p + P_BUF)
-    __poke64(buf, ms // 1000)
-    __poke64(buf + 8, (ms % 1000) * 1_000_000)
+    alloc seconds := __udiv(ns, 1_000_000_000)
+    __poke64(buf, seconds)
+    __poke64(buf + 8, ns - seconds * 1_000_000_000)
     if copy_to_user(__peek64(p + P_AS), uts, buf, 16) == 0 {
         return 0 - EFAULT
     }
@@ -1141,11 +1147,16 @@ proc time_to_ticks(sec, nsec) {
     if sec < 0 or nsec < 0 or nsec >= 1_000_000_000 {
         return 0 - EINVAL
     }
-    if sec == 0 and nsec == 0 {
-        return 0
+    return min2(sec, 1_000_000_000) * 100 + (nsec + 9_999_999) // 10_000_000
+}
+
+# The same for a time that begins now, when a part of the current tick is over.
+proc time_from_now(sec, nsec) {
+    alloc ticks := time_to_ticks(sec, nsec)
+    if ticks <= 0 {
+        return ticks
     }
-    # One more than it takes: the current one is partly over.
-    return min2(sec, 1_000_000_000) * 100 + (nsec + 9_999_999) // 10_000_000 + 1
+    return min2(sec, 1_000_000_000) * 100 + (nsec + __umod(clock_ns(), 10_000_000) + 9_999_999) // 10_000_000
 }
 
 proc sys_nanosleep(p, uts, uleft) {
@@ -1153,7 +1164,9 @@ proc sys_nanosleep(p, uts, uleft) {
     if copy_from_user(__peek64(p + P_AS), buf, uts, 16) == 0 {
         return 0 - EFAULT
     }
-    alloc ticks := time_to_ticks(__peek64(buf), __peek64(buf + 8))
+    alloc seconds := __peek64(buf)
+    alloc ns := __peek64(buf + 8)
+    alloc ticks := time_to_ticks(seconds, ns)
     if ticks < 0 {
         return ticks
     }
@@ -1161,40 +1174,41 @@ proc sys_nanosleep(p, uts, uleft) {
         sched_yield()
         return 0
     }
-    # The fine deadline, set only on the first try, so a retry after a signal
-    # keeps the tick backstop and does not start the wait over. 0 means tick-only,
-    # and so does an hour or more, which would not fit into the TSC some day.
-    alloc tsc := 0
-    if __peek64(p + P_UNTIL) == 0 and __peek64(buf) < 3600 {
-        tsc := __rdtsc() + (__peek64(buf) * 1_000_000 + __udiv(__peek64(buf + 8), 1000)) * tsc_per_us
-    }
-    return sleep_ticks(p, ticks, uleft, tsc)
+    return sleep_until(p, clock_ns() + min2(seconds, 1_000_000_000) * 1_000_000_000 + ns, uleft)
 }
 
-# When a signal cuts it short, the time that was left goes to `uleft`, if that is
+alloc SLEEP_FINE       := 360_000         # ticks: a longer sleep only goes by these
+
+# Until clock_ns says `end`, which is kept in P_UNTIL for when a signal has cut the call
+# short and it is made again. The time that was left then goes to `uleft`, if that is
 # not 0.
-proc sleep_ticks(p, ticks, uleft, tsc) {
-    alloc until := wait_until(p, ticks)
+#
+# The clock decides when it is over, and not the timer: a program that looks at the clock
+# before and after must never find that it has slept too little. So a tick that is late
+# is waited for.
+proc sleep_until(p, end, uleft) {
+    if __peek64(p + P_UNTIL) == 0 { __poke64(p + P_UNTIL, end) }
+    end := __peek64(p + P_UNTIL)
     alloc flags := hal_irq_save()
-    loop pit_ticks < until and called_away(p) == 0 {
-        if tsc != 0 and __rdtsc() - tsc >= 0 {
-            break
-        }
-        if tsc != 0 {
-            sched_wait_until(CHAN_NONE, until - pit_ticks, tsc)
+    loop clock_ns() < end and called_away(p) == 0 {
+        alloc ticks := __udiv(end + 9_999_999, 10_000_000) - pit_ticks
+        if ticks > SLEEP_FINE {
+            sched_wait(CHAN_NONE, ticks)
+        } elif clock_is_late() {
+            sched_wait(CHAN_NONE, 1)
         } else {
-            sched_wait(CHAN_NONE, until - pit_ticks)
+            sched_wait_until(CHAN_NONE, max2(ticks, 1), clock_tsc(end))
         }
     }
     hal_irq_restore(flags)
-    if pit_ticks >= until or (tsc != 0 and __rdtsc() - tsc >= 0) {
+    alloc left := end - clock_ns()
+    if left <= 0 {
         return 0
     }
     if uleft != 0 {
         alloc buf := __peek64(p + P_BUF)
-        alloc left := until - pit_ticks - 1     # `ticks` has one for the tick that is partly over
-        __poke64(buf, __udiv(left, 100))
-        __poke64(buf + 8, __umod(left, 100) * 10_000_000)
+        __poke64(buf, __udiv(left, 1_000_000_000))
+        __poke64(buf + 8, __umod(left, 1_000_000_000))
         if copy_to_user(__peek64(p + P_AS), uleft, buf, 16) == 0 {
             return 0 - EFAULT
         }
@@ -1409,8 +1423,7 @@ proc sys_poll(p, ufds, n, ms) {
     if ms < 0 {
         return sys_poll_for(p, ufds, n, -1)
     }
-    # One tick more, because the current one is partly over.
-    return sys_poll_for(p, ufds, n, __udiv(ms + 9, 10) + (ms > 0))
+    return sys_poll_for(p, ufds, n, time_from_now(__udiv(ms, 1000), __umod(ms, 1000) * 1_000_000))
 }
 
 # The same with a time in ticks: -1 for ever.
