@@ -1,0 +1,244 @@
+# tools/os/kernel/random.omg
+#
+# Random numbers that nobody outside can know: port numbers, identifiers and
+# sequence numbers of the network code, and keys for programs (getrandom).
+#
+# A 256-bit key takes in whatever is hard to know from outside: the CPU's own
+# generator where there is one (RDRAND), and the time stamp counter at every
+# interrupt. Taking something in and giving numbers out are the same step, a
+# block of ChaCha20 (RFC 8439): 32 of its 64 bytes are the new key, and the
+# other 32 may be given out. So a later look at memory does not tell what was
+# given out before ("fast key erasure").
+#
+# Without RDRAND it takes a few seconds until enough has gone in, and
+# rng_ready says so. Each tick of the timer counts as one bit, if it did not
+# come after exactly as many cycles as the one before. This design is close to
+# that of Linux. The code has had no outside review.
+
+alloc rng_key           := 0               # 32 bytes, 0: not set up yet
+alloc rng_block         := 0               # 64 bytes that chacha_block fills
+alloc rng_hw            := 0               # room for a number from RDRAND, or 0
+alloc rng_name_key      := 0               # the secret of rng_name
+alloc rng_fast          := 0               # what interrupts have left
+alloc rng_bits          := 0               # unforeseen bits taken in, up to:
+alloc RNG_ENOUGH        := 256
+alloc rng_last          := 0               # time stamp of the last tick
+alloc rng_gap           := 0               # and its distance from the one before
+
+# === ChaCha20 ===============================================================
+
+proc rng_rotl(x, n) {
+    return (x << n) | __lsr(x, 64 - n)
+}
+
+proc chacha_quarter(s, a, b, c, d) {
+    alloc va := __peek32(s + a)
+    alloc vb := __peek32(s + b)
+    alloc vc := __peek32(s + c)
+    alloc vd := __peek32(s + d)
+    va := (va + vb) & 0xFFFFFFFF
+    vd := vd ^ va
+    vd := ((vd << 16) | __lsr(vd, 16)) & 0xFFFFFFFF
+    vc := (vc + vd) & 0xFFFFFFFF
+    vb := vb ^ vc
+    vb := ((vb << 12) | __lsr(vb, 20)) & 0xFFFFFFFF
+    va := (va + vb) & 0xFFFFFFFF
+    vd := vd ^ va
+    vd := ((vd << 8) | __lsr(vd, 24)) & 0xFFFFFFFF
+    vc := (vc + vd) & 0xFFFFFFFF
+    vb := vb ^ vc
+    vb := ((vb << 7) | __lsr(vb, 25)) & 0xFFFFFFFF
+    __poke32(s + a, va)
+    __poke32(s + b, vb)
+    __poke32(s + c, vc)
+    __poke32(s + d, vd)
+    return 0
+}
+
+proc chacha_start(s, key, x, y) {
+    __poke32(s, 0x61707865)                 # "expand 32-byte k"
+    __poke32(s + 4, 0x3320646E)
+    __poke32(s + 8, 0x79622D32)
+    __poke32(s + 12, 0x6B206574)
+    __memcpy(s + 16, key, 32)
+    __poke64(s + 48, x)
+    __poke64(s + 56, y)
+    return 0
+}
+
+# One block at rng_block, for a key of 32 bytes and the 16 bytes that RFC 8439
+# calls counter and nonce. Interrupts must be off.
+proc chacha_block(key, x, y) {
+    alloc s := rng_block
+    alloc k0 := __peek64(key)
+    alloc k1 := __peek64(key + 8)
+    alloc k2 := __peek64(key + 16)
+    alloc k3 := __peek64(key + 24)
+    chacha_start(s, key, x, y)
+    alloc i := 0
+    loop i < 10 {
+        chacha_quarter(s, 0, 16, 32, 48)
+        chacha_quarter(s, 4, 20, 36, 52)
+        chacha_quarter(s, 8, 24, 40, 56)
+        chacha_quarter(s, 12, 28, 44, 60)
+        chacha_quarter(s, 0, 20, 40, 60)
+        chacha_quarter(s, 4, 24, 44, 48)
+        chacha_quarter(s, 8, 28, 32, 52)
+        chacha_quarter(s, 12, 16, 36, 56)
+        i += 1
+    }
+    # Add what it started from, two words at a time.
+    chacha_add(s, 0x3320646E61707865)
+    chacha_add(s + 8, 0x6B20657479622D32)
+    chacha_add(s + 16, k0)
+    chacha_add(s + 24, k1)
+    chacha_add(s + 32, k2)
+    chacha_add(s + 40, k3)
+    chacha_add(s + 48, x)
+    chacha_add(s + 56, y)
+    return 0
+}
+
+proc chacha_add(at, v) {
+    __poke32(at, __peek32(at) + v)
+    __poke32(at + 4, __peek32(at + 4) + __lsr(v, 32))
+    return 0
+}
+
+# === Taking In ==============================================================
+
+# One step: the key takes in what interrupts have left, a number from RDRAND
+# and the time. The second half of rng_block may be given out after it.
+# Interrupts must be off.
+proc rng_step() {
+    alloc x := rng_fast
+    if rng_hw != 0 {
+        if cpu_rdrand(rng_hw) != 0 {
+            x := x ^ __peek64(rng_hw)
+        }
+    }
+    chacha_block(rng_key, x, __rdtsc())
+    __memcpy(rng_key, rng_block, 32)
+    __memset(rng_block, 0, 32)
+    return 0
+}
+
+# For interrupt handlers: something happened just now.
+proc rng_event(x) {
+    rng_fast := (rng_rotl(rng_fast, 23) ^ __rdtsc()) + x
+    return 0
+}
+
+# At every tick of the timer.
+proc rng_tick() {
+    if rng_key == 0 {
+        return 0
+    }
+    alloc now := __rdtsc()
+    alloc gap := now - rng_last
+    rng_event(0)
+    if rng_bits < RNG_ENOUGH {
+        if gap != rng_gap {
+            rng_bits += 1
+        }
+        rng_step()
+    } elif (pit_ticks & 63) == 0 {
+        rng_step()
+    }
+    rng_gap := gap
+    rng_last := now
+    return 0
+}
+
+# 1 once the numbers are good enough for keys.
+proc rng_ready() {
+    return rng_hw != 0 or rng_bits >= RNG_ENOUGH
+}
+
+# After cpu_init, which finds out about RDRAND.
+proc rng_init() {
+    alloc room := kcalloc(32 + 64 + 32 + 8)
+    if room == 0 {
+        kernel_panic("no memory for random numbers")
+    }
+    rng_block := room + 32
+    rng_name_key := room + 96
+    if (cpu_feat_ecx & 0x40000000) != 0 {
+        rng_hw := room + 128
+    }
+    alloc flags := hal_irq_save()
+    rng_event(clock_unix_ms())
+    rng_key := room
+    alloc i := 0
+    loop i < 8 {
+        # Reading a port takes the machine a different time every time.
+        __io_wait()
+        rng_event(i)
+        rng_step()
+        i += 1
+    }
+    hal_irq_restore(flags)
+    rng_bytes(rng_name_key, 32)
+    return 0
+}
+
+# === Giving Out =============================================================
+
+proc rng_bytes(dst, n) {
+    loop n > 0 {
+        alloc part := n
+        if part > 32 {
+            part := 32
+        }
+        alloc flags := hal_irq_save()
+        rng_step()
+        __memcpy(dst, rng_block + 32, part)
+        __memset(rng_block + 32, 0, 32)
+        hal_irq_restore(flags)
+        dst += part
+        n -= part
+    }
+    return 0
+}
+
+# 64 random bits.
+proc rng_next() {
+    alloc flags := hal_irq_save()
+    rng_step()
+    alloc v := __peek64(rng_block + 32)
+    __memset(rng_block + 32, 0, 32)
+    hal_irq_restore(flags)
+    return v
+}
+
+# A number that belongs to the pair a, b: always the same one until the next
+# boot, and nothing about it can be known from outside.
+proc rng_name(a, b) {
+    alloc flags := hal_irq_save()
+    chacha_block(rng_name_key, a, b)
+    alloc v := __peek64(rng_block)
+    __memset(rng_block, 0, 64)
+    hal_irq_restore(flags)
+    return v
+}
+
+# The example of RFC 8439, section 2.3.2.
+proc rng_selftest() {
+    alloc key := kmalloc(32)
+    if key == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < 32 {
+        __poke8(key + i, i)
+        i += 1
+    }
+    alloc flags := hal_irq_save()
+    chacha_block(key, 0x0900000000000001, 0x000000004A000000)
+    alloc ok := __peek64(rng_block) == ((0x15593BD1 << 32) | 0xE4E7F110)
+    ok := ok and __peek64(rng_block + 24) == ((0x4E6CD4C3 << 32) | 0x9AAA2204)
+    ok := ok and __peek64(rng_block + 56) == ((0x4E3C50A2 << 32) | 0xE883D0CB)
+    hal_irq_restore(flags)
+    kfree(key)
+    return ok and rng_next() != rng_next() and rng_name(1, 2) == rng_name(1, 2) and rng_name(1, 2) != rng_name(2, 1)
+}
