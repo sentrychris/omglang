@@ -33,6 +33,7 @@ alloc STRETCH := 128                    # blocks with one item
 alloc HEAD := 40                        # bytes of a block of the tree before the items
 alloc CHILDREN := 126
 alloc PIECE := 1_048_576                # bytes of a file in memory at once
+alloc GATHER := 4 * PIECE               # and of what is written in one go
 
 alloc FILE := 1
 alloc DIR := 2
@@ -243,6 +244,11 @@ proc _volume(disk, off, blocks, sb) {
         wrong: [],                      # what open() has seen
         front: sb,                      # the first block
         front_wrong: "",                # what is wrong with it, or its copy, on the disk
+
+        waits: none,                    # what has not gone to the disk yet,
+        waits_at: 0,                    # for which block it is,
+        waits_size: 0,                  # and how many bytes there are
+        refused: false,                 # the disk has not taken something
     }
     v.left := blocks - FIXED - 2 * desc_blocks - 2 * groups - 1
     return v
@@ -251,12 +257,43 @@ proc _volume(disk, off, blocks, sb) {
 proc _at(v, block) { return v.off + block * BLOCK }
 
 proc _read(v, block, count) {
+    _settle(v)
     return v.disk.read(_at(v, block), count * BLOCK)
 }
 
 proc _write(v, block, bytes) {
+    _settle(v)
+    return _to_disk(v, block, bytes)
+}
+
+proc _to_disk(v, block, bytes) {
+    v.refused := true                       # unless the next line comes back
     v.disk.write(_at(v, block), bytes)
+    v.refused := false
     return none
+}
+
+# The same for blocks that nothing on the disk leads to yet. They wait for those that come
+# right behind them: a disk in a computer has to have everything after each write, and a
+# system has hundreds of small files.
+proc _gather(v, block, bytes) {
+    alloc n := length(bytes)
+    if v.waits_size > 0 and (block != v.waits_at + v.waits_size // BLOCK or v.waits_size + n > GATHER) { _settle(v) }
+    if v.waits_size == 0 {
+        if n >= GATHER { return _write(v, block, bytes) }
+        v.waits_at := block
+        if v.waits == none { v.waits := bytes_repeat(0, GATHER) }
+    }
+    bytes_copy(bytes, 0, v.waits, v.waits_size, n)
+    v.waits_size += n
+    return none
+}
+
+proc _settle(v) {
+    alloc n := v.waits_size
+    if n == 0 { return none }
+    v.waits_size := 0
+    return _to_disk(v, v.waits_at, n == GATHER ? v.waits : v.waits[:n])
 }
 
 # The first of the two places for the bits of a group.
@@ -932,7 +969,7 @@ proc _store(v, file, n, next, when) {
                 bytes_copy(b, 0, whole, 0, bytes)
                 b := whole
             }
-            _write(v, run[0] + put, b)
+            _gather(v, run[0] + put, b)
             alloc i := 0
             loop i < count {
                 alloc some := STRETCH - (at + i) % STRETCH
@@ -1125,13 +1162,14 @@ proc _write_tree(v, items) {
 proc _finish_node(v, b, block, first) {
     alloc crc := crc32c(b, 0, BLOCK)
     put32(b, 4, crc)
-    _write(v, block, b)
+    _gather(v, block, b)
     return [first[0], first[1], block, crc]
 }
 
 # Make what is in memory the state that counts.
 proc commit(v) {
     if v.only_read { panic("a newer version of OMG OS has written to this filesystem, and it can only be read here") }
+    if v.refused { panic("the disk has refused a write: open the filesystem again, it is as it was") }
     # Files without a name are finished with: it is for whoever opens the filesystem.
     for file in "gone" in v ? v.gone : [] {
         if file in v.files {
