@@ -1,0 +1,126 @@
+;;;omg
+
+# tests/installer/others.omg
+#
+# Disks with another system on them, in memory, for the tests of installing beside one, and
+# whether everything of it is still there.
+
+import "../../tools/os/install/table.omg" as table
+import "../../tools/os/omgfs.omg" as fs
+import "pretend.omg" as pretend
+
+alloc MIB := 1_048_576
+alloc DATA := "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+alloc PAGE := pretend.PAGE
+
+# A copy that can be written to, where writes fail as bad() says (pretend.omg).
+proc copy(disk, bad) {
+    alloc d := pretend.new_disk(disk.pages, bad)
+    d.size := disk.size
+    d.sector := disk.sector
+    return d
+}
+
+# Entry `nr` of the table, and the same changed in both copies by change(entry).
+proc entry(disk, nr) { return disk.read(2 * disk.sector + (nr - 1) * 128, 128) }
+proc change(disk, nr, how) {
+    alloc all := disk.read(2 * disk.sector, 128 * 128)
+    alloc e := all[(nr - 1) * 128:nr * 128]
+    how(e)
+    fs.put_bytes(all, (nr - 1) * 128, e)
+    alloc last := disk.size // disk.sector - 1
+    for [at, from] in [[1, 2], [last, last - 128 * 128 // disk.sector]] {
+        alloc h := disk.read(at * disk.sector, 512)
+        fs.put32(h, 88, fs.crc32(all, 0, length(all)))
+        fs.put32(h, 16, 0)
+        fs.put32(h, 16, fs.crc32(h, 0, 92))
+        disk.write(from * disk.sector, all)
+        disk.write(at * disk.sector, h)
+    }
+}
+
+# As Windows divides a disk: a partition for UEFI, one that is reserved, itself, free space
+# that somebody has made by shrinking it, and one for repairs at the end. Number 2 was
+# removed, and there are marks that only Windows understands. It has something at the
+# beginning and end of each partition, and in between.
+proc windows(sector) {
+    alloc d := pretend.new_disk({}, proc(k, at, n) { return "" })
+    d.size := (sector == 512 ? 260 : 470) * MIB
+    d.sector := sector
+    alloc end := d.size // 512
+    alloc parts := [
+        {type: table.EFI_SYSTEM, name: "EFI system partition", first: 2048, count: 20_480},
+        {type: DATA, name: "gone", first: 22_528, count: 2048},
+        {type: DATA, name: "Basic data partition", first: 24_576, count: 40_960},
+        {type: "de94bba4-06d1-4d40-a16a-bfd50179d6ac", name: "", first: end - 22_528, count: 20_480},
+    ]
+    alloc made := table.make(d, parts)
+    bytes_copy(pretend.pattern(440, 77), 0, made.front, 0, 440)
+    d.write(made.last, made.back)
+    d.write(0, made.front)
+    change(d, 2, proc(e) { fs.put_bytes(e, 0, bytes_repeat(0, 128)) })
+    change(d, 4, proc(e) { fs.put_bytes(e, 48, [1, 0, 0, 0, 0, 0, 0, 0x80]) })
+    for i, p in parts {
+        if i == 1 { continue }
+        for at in [p.first, p.first + p.count // 2, p.first + p.count - 8] { d.write(at * 512, pretend.pattern(PAGE, i * 10 + at)) }
+    }
+    d.write(24_576 * 512 + 3, string_bytes("NTFS    "))
+    # And what lies between the partitions is nobody's, but not ours either.
+    d.write(23_000 * 512, pretend.pattern(PAGE, 5))
+    d.writes := []
+    return d
+}
+
+# Where the tables are: from, to, in bytes.
+proc _tables(d) {
+    alloc all := 128 * 128 + d.sector
+    return [[d.sector, 2 * d.sector + 128 * 128], [d.size - all, d.size]]
+}
+
+proc may_write(before, place, w) {
+    alloc [at, n] := w
+    if at >= place.first * 512 and at + n <= (place.first + place.count) * 512 { return true }
+    # One sector at a time, which is written as a whole or not at all.
+    return n == before.sector and length([1 for [from, to] in _tables(before) if at >= from and at + n <= to]) == 1
+}
+
+# Whether every byte outside of `place` and the tables is as it was.
+proc same(before, now, place) {
+    alloc pages := {}
+    for page, b in before.pages { pages[page] := true }
+    for page, b in now.pages { pages[page] := true }
+    for page, _ in pages {
+        alloc at := page * PAGE
+        if at >= place.first * 512 and at < (place.first + place.count) * 512 { continue }
+        alloc a := before.read(at, PAGE)
+        alloc b := now.read(at, PAGE)
+        if a == b { continue }
+        for i in 0..PAGE {
+            if a[i] != b[i] and length([1 for [from, to] in _tables(before) if at + i >= from and at + i < to]) == 0 { return false }
+        }
+    }
+    return true
+}
+
+# Whether the table that counts still has all entries that were there, byte for byte.
+proc _entries(d) {
+    alloc at := table.gpt_at(d, 1) != none ? 2 : d.size // d.sector - 1 - 128 * 128 // d.sector
+    if at != 2 and table.gpt_at(d, d.size // d.sector - 1) == none { return none }
+    return d.read(at * d.sector, 128 * 128)
+}
+proc has_all(before, now) {
+    alloc a := _entries(before)
+    alloc b := _entries(now)
+    if b == none { return false }
+    for i in 0..128 {
+        alloc e := a[i * 128:i * 128 + 128]
+        if e != bytes_repeat(0, 128) and b[i * 128:i * 128 + 128] != e { return false }
+    }
+    return true
+}
+
+# Whether both copies are whole and say the same.
+proc tables_agree(d) {
+    alloc a := table.gpt_at(d, 1)
+    return a != none and a == table.gpt_at(d, d.size // d.sector - 1)
+}

@@ -325,7 +325,8 @@ proc read_files(h, fs_off, sb) {
         ["usr/lib/boot/choose.bin", "Press 1 or 2 to start this system once"],
         ["usr/lib/boot/choose.efi", "Press 1 or 2 to start this system once"],
     ]
-    for [whole, marker] in expected {
+    alloc also := [["usr/lib/boot/choose.efi", "OMGMENU1"]]     # says that it can show other systems
+    for [whole, marker] in expected + also {
         alloc path := whole
         alloc at := 1
         loop length(path) > 0 {
@@ -1000,6 +1001,17 @@ install_rules() {
 }
 side_by_side install_rules "install" "install encrypted" "repair encrypted" "repair" "repair without a start" "repair without a record"
 
+# In the free space of a disk that has another system.
+"$OMG_NATIVE" --build tests/fixtures/os/beside-rules.omg "$OS_W/beside-rules" > "$OS_W/beside.out" 2>&1
+beside_rules() {
+    assert_contains "beside others, $1: whatever fails, no byte of them changes" \
+        "all ok" "$(cat "$OS_W/beside.out"; "$OS_W/beside-rules" "$1" 2>&1 | tr -d '\r')"
+}
+side_by_side beside_rules "Windows" "Windows, encrypted" "large sectors" "tables"
+"$OMG_NATIVE" --build tests/fixtures/os/firmware-rules.omg "$OS_W/firmware-rules" > "$OS_W/firmware.out" 2>&1
+assert_contains "the entries of others in the firmware stay, and in their order" "all ok" \
+    "$(cat "$OS_W/firmware.out"; "$OS_W/firmware-rules" 2>&1 | tr -d '\r')"
+
 # A disk with sectors of 4096 bytes, and what Linux says about that.
 assert_contains "a disk with large sectors, too" "all ok" "$("$OS_W/install-rules" "large sectors" "$OS_W/large.img" 2>&1 | tr -d '\r')"
 if [ "$(uname -s)" = Linux ] && command -v fdisk >/dev/null && command -v fsck.fat >/dev/null; then
@@ -1138,8 +1150,31 @@ else
     else
         fail "fsck.fat finds nothing wrong with the EFI partition" "$out"
     fi
+
+    # Beside what is there, which sfdisk has made.
+    truncate -s 300M "$OS_W/shared.img"
+    printf '%s\n' 'label: gpt' 'start=2048,size=40960,type=U,name=EFI' 'start=593920,size=16384,type=L,name=home' | sfdisk -q "$OS_W/shared.img"
+    printf 'precious' | dd of="$OS_W/shared.img" bs=512 seek=593920 conv=notrunc 2>/dev/null
+    cp "$OS_W/shared.img" "$OS_W/before.img"
+    assert_contains "in free space no words are wanted" "OMG OS is installed in" \
+        "$(install "${OS_FROM[@]}" --image "$OS_W/shared.img" --beside --plain < /dev/null)"
+    assert_eq "it has three partitions of its own there, that no other system takes for theirs" "2048 40960 C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+593920 16384 0FC63DAF-8483-4772-8E79-3D69D8477DE4
+43008 65536 278E90BA-7F4F-42D8-9AA4-86831559FB35
+108544 131072 132C7DEF-4A2C-4991-A219-620D69838F79
+239616 354304 EDA1483A-C765-4D17-A9D8-7F614E070F28" \
+        "$(sfdisk -d "$OS_W/shared.img" 2>/dev/null | sed -n 's/.*start= *\([0-9]*\), size= *\([0-9]*\), type=\([^,]*\),.*/\1 \2 \3/p')"
+    assert_contains "sfdisk finds nothing wrong with that" "No errors detected." "$(sfdisk --verify "$OS_W/shared.img" 2>&1)"
+    assert_contains "nor is anything wrong with the files" ", 0 problems" "$(image check "$OS_W/shared.img")"
+    assert_eq "what was there stays" "0 0" "$(cmp -n $((40960 * 512)) -i $((2048 * 512)) "$OS_W/shared.img" "$OS_W/before.img" 2>&1; printf '%s ' $?
+        cmp -n $((16384 * 512)) -i $((593920 * 512)) "$OS_W/shared.img" "$OS_W/before.img" 2>&1; printf '%s' $?)"
+    OS_SUM=$(cksum < "$OS_W/shared.img")
+    refused "another one beside that is refused" "it has an OMG OS already" "${OS_FROM[@]}" --image "$OS_W/shared.img" --beside
+    assert_eq "and nothing was changed" "$OS_SUM" "$(cksum < "$OS_W/shared.img")"
+    printf 'label: dos\nstart=2048,size=40960,type=7\n' | sfdisk -q "$OS_W/before.img"
+    refused "so is a disk that is divided for a BIOS" "in the way of computers without UEFI (MBR)" "${OS_FROM[@]}" --image "$OS_W/before.img" --beside
 fi
-rm -f "$OS_W/disk.img" "$OS_W/efi.img"
+rm -f "$OS_W/disk.img" "$OS_W/efi.img" "$OS_W/shared.img" "$OS_W/before.img"
 
 # === Updates =================================================================
 section "OMG-OS: updates (tools/os/update)"

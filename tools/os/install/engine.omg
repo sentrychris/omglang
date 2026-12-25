@@ -23,6 +23,12 @@
 # The first sector has stage 1, which knows where partition 1 is. That sector and
 # the table are written last, so a computer that is switched off half way through
 # has a disk that looks empty, and not one with half a system on it.
+#
+# OMG OS can also have a part of a disk with something else on it
+# (docs/adr/0029-beside-another-system.md): a piece that no partition uses gets the same
+# three, one behind the other. A disk has `place` then, {first, count}, which piece that is.
+# Nothing outside of it is written but the table, and that last. It starts from UEFI only,
+# with an entry in the menu of the firmware (firmware.omg).
 
 import "table.omg" as table
 import "fat32.omg" as fat32
@@ -38,7 +44,7 @@ import "../../lib/clock.omg" as clock
 alloc SECTOR := 512
 alloc MIB := 1_048_576
 alloc BIOS_FIRST := 2048
-alloc EFI_FIRST := BIOS_FIRST + slots.COUNT
+alloc EFI_FIRST := BIOS_FIRST + slots.COUNT      # of a disk that is all ours, as below
 alloc EFI_COUNT := 131_072
 alloc EFI_LARGE := 532_480              # with large sectors
 alloc FILES_FIRST := EFI_FIRST + EFI_COUNT
@@ -96,7 +102,8 @@ proc system_in(disk) {
     alloc v := fs.open(disk, found[0].first * SECTOR)
     alloc top := ""
     if fs.find(v, "/system") >= 0 {
-        alloc rec := slots.read(disk, BIOS_FIRST * SECTOR)
+        find_place(disk)
+        alloc rec := slots.read(disk, start_first(disk) * SECTOR)
         top := home(rec == none ? 1 : rec.works)
     }
     alloc files := []
@@ -214,21 +221,78 @@ proc settings(name, zone) {
 
 proc _efi_count(disk) { return table.sector_of(disk) == SECTOR ? EFI_COUNT : EFI_LARGE }
 
-# Where the third partition begins on this disk.
-proc files_first(disk) { return EFI_FIRST + _efi_count(disk) }
+# Whether OMG OS has only a part of this disk.
+proc is_shared(disk) { return "place" in disk and disk.place != none }
 
-# How many bytes such a disk has to have for this system, and later the next one.
-proc room_needed(disk, system) {
+# Where the three partitions begin on this disk.
+proc start_first(disk) { return is_shared(disk) ? disk.place.first : BIOS_FIRST }
+proc efi_first(disk) { return start_first(disk) + slots.COUNT }
+proc files_first(disk) { return efi_first(disk) + _efi_count(disk) }
+
+# How many bytes the three have to have on such a disk, for this system and later the next
+# one.
+proc place_needed(disk, system) {
     # OMG OS keeps a 64th free, and what is known about the files needs a little.
     alloc files := (2 * total(system, fs.BLOCK) + SPARE) * 64 // 62 + MIB
-    return files_first(disk) * SECTOR + luks.FIRST + files + MIB
+    return (slots.COUNT + _efi_count(disk)) * SECTOR + luks.FIRST + files
 }
+
+# The same for a disk that is all ours.
+proc room_needed(disk, system) { return BIOS_FIRST * SECTOR + place_needed(disk, system) + MIB }
 
 # "" or why the system cannot be put on this disk.
 proc disk_fault(disk, system) {
     if disk.size <= 0 { return "it does not say how large it is" }
+    if is_shared(disk) { return disk.place.count * SECTOR < place_needed(disk, system) ? "that place is too small" : "" }
     if disk.size < room_needed(disk, system) { return "it is too small" }
     return ""
+}
+
+# Where the system can be put on this disk beside what is there: {place, fault}. The place is
+# the largest piece that no partition uses, or none, and then `fault` says why.
+proc place_beside(disk, system) {
+    alloc no := proc(why) { return {place: none, fault: why} }
+    alloc free := table.free_areas(disk)
+    if free.fault != "" { return no(free.fault) }
+    if length([p for p in table.read(disk).parts if p.type == table.OMG_OS]) > 0 { return no("it has an OMG OS already") }
+    if length(free.areas) == 0 { return no("it has no free space") }
+    if free.areas[0].count * SECTOR < place_needed(disk, system) { return no(f"it has too little free space, {look.size_text(free.areas[0].count * SECTOR)} at most") }
+    return {place: free.areas[0], fault: ""}
+}
+
+# What a place had on it that nobody has in a table any more, in words, or "".
+proc was_there(disk, place) {
+    alloc what := look.content(disk, place.first * SECTOR, place.count * SECTOR)
+    return what == "something unknown" ? "" : what
+}
+
+# Look whether the OMG OS on this disk has only a part of it, and note its place. For a disk
+# that is to be repaired.
+proc find_place(disk) {
+    disk.place := none
+    alloc parts := table.read(disk).parts
+    for i in 0..length(parts) - 2 {
+        alloc [a, b, c] := parts[i:i + 3]
+        if "type" in a and [a.type, b.type, c.type] == [table.OUR_START, table.OUR_EFI, table.OMG_OS] {
+            if a.count == slots.COUNT and b.first == a.first + a.count and b.count == _efi_count(disk) and c.first == b.first + b.count {
+                disk.place := {first: a.first, count: c.first + c.count - a.first}
+                return disk.place
+            }
+        }
+    }
+    return none
+}
+
+# What the firmware has to know in order to start the OMG OS on this disk: {nr, first,
+# count, guid} of its partition for UEFI, in sectors of the disk.
+proc starts_from(disk) {
+    for p in table.read(disk).parts {
+        if p.first == efi_first(disk) and p.count == _efi_count(disk) {
+            alloc each_has := table.sector_of(disk) // SECTOR
+            return {nr: p.nr, first: p.first // each_has, count: p.count // each_has, guid: p.guid}
+        }
+    }
+    panic("the disk has no partition for UEFI")
 }
 
 # The files that a disk starts from, or an error when this system has none: `bios`, `efi`
@@ -265,7 +329,8 @@ proc release_of(system) {
 # files are to be encrypted: the password as text, what it costs to try one
 # (luks.cost), and the keyboard it was typed on. say(what, done, of) is called again
 # and again. After an error nothing starts from the disk, unless it was one of the
-# first two writes that failed: then what was there may still be.
+# first two writes that failed: then what was there may still be. On a disk with something
+# else on it, that is still as it was, and starts.
 proc install(disk, system, more, secret, when, say) {
     alloc fault := disk_fault(disk, system)
     if fault != "" { panic(fault) }
@@ -276,9 +341,13 @@ proc install(disk, system, more, secret, when, say) {
 
     # First of all what is there now, both tables of it.
     say("Clearing", 0, all)
-    alloc nothing := [[0, bytes_repeat(0, MIB)], [(sectors - 2048) * SECTOR, bytes_repeat(0, MIB)]]
-    for [at, b] in nothing { disk.write(at, b) }
-    _compare_all(disk, nothing)
+    if is_shared(disk) {
+        table.adding(disk, _three(disk))            # while nothing is written yet
+    } else {
+        alloc nothing := [[0, bytes_repeat(0, MIB)], [(sectors - 2048) * SECTOR, bytes_repeat(0, MIB)]]
+        for [at, b] in nothing { disk.write(at, b) }
+        _compare_all(disk, nothing)
+    }
 
     # What is not in the file system, to be compared later.
     alloc written := []
@@ -286,7 +355,7 @@ proc install(disk, system, more, secret, when, say) {
         disk.write(at, b)
         append(written, [at, b])
     }
-    alloc start := BIOS_FIRST * SECTOR
+    alloc start := start_first(disk) * SECTOR
     write(start, boot.choose_bios)
     slots.write_both(disk, start, slots.fresh(1, release_of(system).name))
     slots.fill(disk, start, 1, boot)
@@ -348,7 +417,8 @@ proc home(slot) { return f"/system/{slot}" }
 
 # Sectors for the files on this disk.
 proc room(disk) {
-    alloc n := (disk.size // SECTOR - files_first(disk) - table.at_the_end(table.sector_of(disk))) // 2048 * 2048
+    alloc end := is_shared(disk) ? disk.place.first + disk.place.count : disk.size // SECTOR - table.at_the_end(table.sector_of(disk))
+    alloc n := (end - files_first(disk)) // 2048 * 2048
     return n > FILES_MOST ? FILES_MOST : n
 }
 
@@ -389,18 +459,25 @@ proc _copy_all(v, system, to, when, all, say) {
 # same chooser and number, so repair() can tell whether it is in order.
 proc _efi_partition(disk, boot, number) {
     alloc out := []
-    fat32.make({sector: table.sector_of(disk), write: proc(at, b) { append(out, [at, b]) }}, EFI_FIRST, _efi_count(disk), "EFI",
+    fat32.make({sector: table.sector_of(disk), write: proc(at, b) { append(out, [at, b]) }}, efi_first(disk), _efi_count(disk), "EFI",
         {"/EFI/BOOT/BOOTX64.EFI": boot.choose_efi}, EFI_WHEN, number)
     return out
 }
 
+# Our partitions for table.omg.
+proc _three(disk) {
+    alloc shared := is_shared(disk)
+    return [
+        {type: shared ? table.OUR_START : table.BIOS_BOOT, name: "OMG OS boot", first: start_first(disk), count: slots.COUNT},
+        {type: shared ? table.OUR_EFI : table.EFI_SYSTEM, name: shared ? "OMG OS for UEFI" : "EFI system", first: efi_first(disk), count: _efi_count(disk)},
+        {type: table.OMG_OS, name: "OMG OS", first: files_first(disk), count: room(disk)},
+    ]
+}
+
 # The first sector and the tables, those at the end of the disk first.
 proc _tables(disk, boot) {
-    alloc made := table.make(disk, [
-        {type: table.BIOS_BOOT, name: "OMG OS boot", first: BIOS_FIRST, count: slots.COUNT},
-        {type: table.EFI_SYSTEM, name: "EFI system", first: EFI_FIRST, count: _efi_count(disk)},
-        {type: table.OMG_OS, name: "OMG OS", first: files_first(disk), count: room(disk)},
-    ])
+    if is_shared(disk) { return table.adding(disk, _three(disk)).writes }
+    alloc made := table.make(disk, _three(disk))
     bytes_copy(_stage1(boot), 0, made.front, 0, STAGE1_MAX)
     return [[made.last, made.back], [0, made.front]]
 }
@@ -420,6 +497,7 @@ alloc NO_ASKS := "this system cannot be on an encrypted disk: it has nothing tha
 # files of the person, has to be whole. Without the key of an encrypted disk, nothing is
 # said about its files.
 proc repair_fault(disk, key) {
+    if not ("place" in disk) { find_place(disk) }
     alloc locked := is_encrypted(disk)
     alloc first := files_first(disk) * SECTOR
     alloc there := locked
@@ -428,7 +506,9 @@ proc repair_fault(disk, key) {
     # The files of an old system stay where they were when a disk is divided for
     # another one.
     alloc parts := table.read(disk).parts
-    if length(parts) == 0 {
+    if is_shared(disk) {
+        # Its place comes from the table.
+    } elif length(parts) == 0 {
         if not (look.content(disk, 0, disk.size) in ["", "something unknown"]) { return OTHERS }
     } else {
         # The last one may have another size: a disk can be copied to a larger one.
@@ -462,7 +542,7 @@ proc repair(disk, system, key, when, say) {
     # It can be opened with one of two copies, and the kernel should not have to look for it.
     if key != none { luks.mend(luks.read(disk, files_first(disk) * SECTOR)) }
     alloc all := total(system, 1)
-    alloc start := BIOS_FIRST * SECTOR
+    alloc start := start_first(disk) * SECTOR
     alloc files := files_of(disk, key)
     alloc v := _open(disk, files)
     fs.mend(v, false)
@@ -498,9 +578,13 @@ proc repair(disk, system, key, when, say) {
     }
     slots.write_both(disk, start, rec)
     _renew(disk, [[start, boot.choose_bios]])
-    _renew(disk, _efi_partition(disk, boot, disk.read(EFI_FIRST * SECTOR + fat32.NUMBER, 4)))
-    if not _tables_whole(disk) { _renew(disk, _tables(disk, boot)) }
-    _renew(disk, [[0, _stage1(boot) + disk.read(STAGE1_MAX, SECTOR - STAGE1_MAX)]])
+    _renew(disk, _efi_partition(disk, boot, disk.read(efi_first(disk) * SECTOR + fat32.NUMBER, 4)))
+    if is_shared(disk) {
+        for one in table.agreeing(disk) { _renew(disk, [one]) }
+    } else {
+        if not _tables_whole(disk) { _renew(disk, _tables(disk, boot)) }
+        _renew(disk, [[0, _stage1(boot) + disk.read(STAGE1_MAX, SECTOR - STAGE1_MAX)]])
+    }
     say("Done", all, all)
     return none
 }
