@@ -65,6 +65,7 @@ alloc S_IFCHR_SOME     := 0x21B0          # the screen, keyboard and mouse, rw-r
 alloc S_IFIFO          := 0x1180          # a pipe, rw-------
 alloc S_IFLNK          := 0xA1FF          # a link in /proc, rwxrwxrwx
 alloc S_IFSOCK         := 0xC1FF          # a socket, rwxrwxrwx
+alloc MS_RDONLY        := 1
 
 # A new open file with the lowest free descriptor. Returns that or an error.
 proc fd_open(p, kind, flags, file) {
@@ -387,10 +388,10 @@ proc sys_lseek(p, fd, off, whence) {
 }
 
 # struct stat: 144 bytes.
-proc stat_put(p, ustat, mode, size, mtime, ino) {
+proc stat_put(p, ustat, mode, size, mtime, disk, ino) {
     alloc st := __peek64(p + P_BUF)
     __memset(st, 0, 144)
-    __poke64(st, 1)                             # device
+    __poke64(st, disk)
     __poke64(st + 8, ino)
     __poke64(st + 16, 1)                        # links
     __poke32(st + 24, mode)
@@ -408,20 +409,19 @@ proc stat_put(p, ustat, mode, size, mtime, ino) {
 
 # What stat says about an entry of the filesystem.
 proc stat_entry(p, idx, ustat) {
-    alloc ent := fs_ent(fs_vol, idx)
     alloc size := 0
     alloc kind := S_IFDIR & 0xF000
-    alloc mtime := __peek64(ent + E_MTIME)
+    alloc mtime := fs_mtime(idx)
     if fs_is_dir(idx) == 0 {
         size := fs_entry_size(idx)
         kind := S_IFREG & 0xF000
-        if (__peek32(ent + E_MODE) & MODE_TYPE) != 0 { kind := 0 }      # it says so itself
-        alloc f := of_find(fs_vol, idx)
+        if (fs_mode(idx) & MODE_TYPE) != 0 { kind := 0 }      # it says so itself
+        alloc f := of_find(fs_vol_of(idx), idx & NODE_MASK)
         if f != 0 {
             if __peek64(f + OF_CHANGED) != 0 { mtime := clock_unix() }
         }
     }
-    return stat_put(p, ustat, kind | __peek32(ent + E_MODE), size, mtime, idx + 1)
+    return stat_put(p, ustat, kind | fs_mode(idx), size, mtime, 1 + (idx >> NODE_SHIFT), 1 + (idx & NODE_MASK))
 }
 
 # stat, and lstat when `last` is 0: that looks at a link itself.
@@ -437,18 +437,18 @@ proc sys_stat(p, upath, ustat, last) {
     if last == 0 {
         r := link_read(p, path, path + PATH_MAX)
         if r >= 0 {
-            return stat_put(p, ustat, S_IFLNK, 0, clock_unix(), 0)
+            return stat_put(p, ustat, S_IFLNK, 0, clock_unix(), 0, 0)
         }
     }
     if list_find(path) != 0 {
-        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
+        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 0, 1)
     }
     alloc dev := dev_find(path)
     if dev < 0 {
         return dev
     }
     if dev != 0 {
-        return stat_put(p, ustat, dev_mode(dev), 0, clock_unix(), dev)
+        return stat_put(p, ustat, dev_mode(dev), 0, clock_unix(), 0, dev)
     }
     r := 0 - ENOENT
     if cstr_starts_omg(path, "/proc/") == 0 {
@@ -472,10 +472,10 @@ proc sys_fstat(p, fd, ustat) {
     }
     alloc kind := __peek64(d + FD_KIND)
     if kind == FD_TEXT {
-        return stat_put(p, ustat, S_IFREG_READ, text_end(d), clock_unix(), 0)
+        return stat_put(p, ustat, S_IFREG_READ, text_end(d), clock_unix(), 0, 0)
     }
     if kind == FD_LIST {
-        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
+        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 0, 1)
     }
     if kind != FD_DISK and kind != FD_DIR {
         alloc mode := S_IFCHR
@@ -484,7 +484,7 @@ proc sys_fstat(p, fd, ustat) {
         if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
         if kind == FD_SIGNAL { mode := 0x180 }
-        return stat_put(p, ustat, mode, 0, clock_unix(), 0)
+        return stat_put(p, ustat, mode, 0, clock_unix(), 0, 0)
     }
     fs_enter()
     alloc idx := __peek64(d + FD_FILE)
@@ -496,7 +496,7 @@ proc sys_fstat(p, fd, ustat) {
     alloc r := 0
     if idx < 0 {
         # Deleted since it was opened.
-        r := stat_put(p, ustat, S_IFREG, len, clock_unix(), 0)
+        r := stat_put(p, ustat, S_IFREG, len, clock_unix(), 1, 0)
     } else {
         r := stat_entry(p, idx, ustat)
     }
@@ -548,32 +548,57 @@ proc sys_getdents64(p, fd, ubuf, n) {
     return r
 }
 
+# Whether this entry of the volume v, or the volume that a node is the top of, is
+# to be listed in directory `dir`.
+proc dir_has(dir, v, node) {
+    alloc idx := node & NODE_MASK
+    if idx == 0 {
+        alloc other := fs_vol_of(node)
+        if other == 0 {
+            return 0
+        }
+        return __peek64(other + V_UP) == dir
+    }
+    if fs_kind(v, idx) == ENT_FREE or __peek32(fs_ent(v, idx) + E_PARENT) != (dir & NODE_MASK) {
+        return 0
+    }
+    # A volume may hide it.
+    return mount_at(dir, fs_name(node), cstr_len(fs_name(node))) < 0
+}
+
 proc dir_read(p, d, ubuf, n) {
     alloc dir := __peek64(d + FD_FILE)
     alloc ent := __peek64(p + P_BUF)
     alloc pos := __peek64(d + FD_POS)
     alloc done := 0
-    loop pos < __peek64(fs_vol + V_ENTRIES) + 2 {
-        __memset(ent, 0, 128)
+    alloc r := fs_look_into(dir)
+    if r != 0 {
+        return r
+    }
+    alloc v := fs_vol_of(dir)
+    alloc me := dir & NODE_MASK
+    loop pos < __peek64(v + V_ENTRIES) + VOL_MAX {
+        __memset(ent, 0, 32)
         alloc type := DIRENT_DIR
-        alloc ino := dir + 1
+        alloc ino := me + 1
         if pos == 0 {
             cstr_copy_omg(ent + DIRENT_NAME, ".", 8)
         } elif pos == 1 {
             cstr_copy_omg(ent + DIRENT_NAME, "..", 8)
-            ino := __peek32(fs_ent(fs_vol, dir) + E_PARENT) + 1
+            ino := (fs_up(dir) & NODE_MASK) + 1
         } else {
-            # From position 2 on, the entries of the table from 1 on.
-            alloc idx := pos - 1
-            alloc kind := fs_kind(fs_vol, idx)
-            if kind == ENT_FREE or __peek32(fs_ent(fs_vol, idx) + E_PARENT) != dir {
+            # From position 2 on, what volumes are mounted here, and then the
+            # entries of the table, both from 1 on.
+            alloc node := (pos - 1) << NODE_SHIFT
+            if pos > VOL_MAX { node := (dir - me) | (pos - VOL_MAX) }
+            if dir_has(dir, v, node) == 0 {
                 pos += 1
                 continue
             }
-            if kind == ENT_FILE { type := DIRENT_FILE }
-            if (__peek32(fs_ent(fs_vol, idx) + E_MODE) & MODE_TYPE) == MODE_SOCKET { type := DIRENT_SOCKET }
-            ino := idx + 1
-            cstr_copy(ent + DIRENT_NAME, fs_name(idx), ENT_NAME_MAX + 1)
+            if fs_is_dir(node) == 0 { type := DIRENT_FILE }
+            if (fs_mode(node) & MODE_TYPE) == MODE_SOCKET { type := DIRENT_SOCKET }
+            ino := (node & NODE_MASK) + 1
+            cstr_copy(ent + DIRENT_NAME, fs_name(node), 1024)
         }
         alloc size := dirent_put(p, ubuf + done, n - done, ino, pos + 1, type)
         if size < 0 {
@@ -637,7 +662,9 @@ proc sys_fchmod(p, fd, mode) {
     if kind == FD_DISK {
         fs_enter()
         alloc r := 0
-        if __peek64(file + OF_ENT) >= 0 { r := fs_chmod_entry(__peek64(file + OF_ENT), mode) }
+        if __peek64(file + OF_ENT) >= 0 {
+            r := fs_chmod_entry(fs_node(__peek64(file + OF_VOL), __peek64(file + OF_ENT)), mode)
+        }
         fs_leave()
         return r                                # nobody sees that of a deleted file
     }
@@ -669,6 +696,88 @@ proc sys_rename(p, uold, unew) {
     }
     kfree(saved)
     return r
+}
+
+# mount: what is on the partition `usource`, "/dev/sdb1", is in the directory
+# `utarget` from now on. The kernel sees itself what kind of filesystem it is.
+proc sys_mount(p, usource, utarget, flags) {
+    alloc row := kcalloc(PA_SIZE)
+    if row == 0 {
+        return 0 - ENOMEM
+    }
+    alloc r := path_get(p, usource)
+    if r > 0 {
+        fs_enter()
+        if part_find(r, row) == 0 {
+            r := 0 - ENOENT
+        } else {
+            r := path_get(p, utarget)
+        }
+        if r > 0 { r := mount_over(row, __peek64(p + P_CWD), r) }
+        if r > 0 and (flags & MS_RDONLY) != 0 { __poke64(fs_vol_of(r) + V_READONLY, 1) }
+        fs_leave()
+    }
+    kfree(row)
+    if r > 0 {
+        return 0
+    }
+    return r
+}
+
+proc sys_umount(p, utarget) {
+    alloc path := path_get(p, utarget)
+    if path < 0 {
+        return path
+    }
+    return mount_out(__peek64(p + P_CWD), path)
+}
+
+# How much room the disk has on which a file is.
+proc sys_statfs(p, upath, ustat) {
+    alloc path := path_get(p, upath)
+    if path < 0 {
+        return path
+    }
+    fs_enter()
+    alloc r := fs_find(__peek64(p + P_CWD), path)
+    if r >= 0 { r := statfs_put(p, fs_vol_of(r), ustat) }
+    fs_leave()
+    return r
+}
+
+proc sys_fstatfs(p, fd, ustat) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc v := fs_vol
+    if __peek64(d + FD_KIND) == FD_DISK { v := __peek64(__peek64(d + FD_FILE) + OF_VOL) }
+    fs_enter()
+    if __peek64(d + FD_KIND) == FD_DIR { v := fs_vol_of(__peek64(d + FD_FILE)) }
+    alloc r := 0 - EIO
+    if v != 0 { r := statfs_put(p, v, ustat) }
+    fs_leave()
+    return r
+}
+
+proc statfs_put(p, v, ustat) {
+    alloc st := __peek64(p + P_BUF)
+    __memset(st, 0, 256)
+    fs_space(v, st + 128)
+    alloc size := __peek64(st + 128 + 16)
+    __poke64(st, 0x02474D4F)                    # what kind: "OMG", 2
+    if __peek64(v + V_KIND) == VOL_FAT { __poke64(st, 0x4D44) }
+    __poke64(st + 8, size)
+    __poke64(st + 16, __udiv(__peek64(st + 128), size))
+    __poke64(st + 24, __udiv(__peek64(st + 128 + 8), size))
+    __poke64(st + 32, __peek64(st + 24))
+    __poke64(st + 64, 255)                      # the longest name
+    if __peek64(v + V_KIND) != VOL_FAT { __poke64(st + 64, ENT_NAME_MAX) }
+    __poke64(st + 72, size)
+    if copy_to_user(__peek64(p + P_AS), ustat, st, 120) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
 }
 
 proc sys_truncate_fd(p, fd, len) {
@@ -1213,6 +1322,11 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 97  { return sys_getrlimit(p, a, b) }
     if nr == 102 { return 0 }                   # getuid: there is one user
     if nr == 109 { return sys_setpgid(p, a, b) }
+    if nr == 137 { return sys_statfs(p, a, b) }
+    if nr == 138 { return sys_fstatfs(p, a, b) }
+    if nr == 162 { return fs_sync_all() * 0 }
+    if nr == 165 { return sys_mount(p, a, b, r10) }
+    if nr == 166 { return sys_umount(p, a) }
     if nr == 110 { return sys_getppid(p) }
     if nr == 111 { return __peek64(p + P_GROUP) }
     if nr == 112 { return sys_setsid(p) }
