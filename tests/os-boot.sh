@@ -2282,12 +2282,15 @@ osb_as_linux uthreads threads_one:2 threads_two:4 threads_four:6
 # may use at most.
 osb_part_calls() {
 section "OMG-OS: epoll, timers, locks and names of files, limits, and other calls"
-(osb_same epoll_two uepoll 2 -cpu max -smp 2) &
+# Those that look how exact times are, and later the others: all at once is too much for
+# a computer with four processors.
 (osb_same fine_one ufine 2) &
 (osb_same fine_two ufine 2 -M q35 -smp 2) &
 (osb_same shares_one ushares 1) &
 (osb_same shares_four ushares 2 -M q35 -smp 4) &
 (osb_same cpu_two ucpu 2 -smp 2) &
+wait
+(osb_same epoll_two uepoll 2 -cpu max -smp 2) &
 (osb_same locks_one ulocks 2 -cpu max) &
 (osb_same locks_four ulocks 2 -M q35 -smp 4) &
 (osb_same rest_one urest 2) &
