@@ -1,0 +1,153 @@
+;;;omg
+
+# tools/pkg/publish.omg
+#
+# Running a source: making one, putting packages into it, and marking
+# versions that nobody should use. All of it happens in a directory of this
+# computer; how that gets to a web server is not this program's business.
+#
+# The secret key stays in ~/.config/omg/keys and never lies in the source.
+
+import "std/str" as str
+import "std/files" as files
+import "std/crypto" as crypto
+import "../lib/http.omg" as http
+import "disk.omg" as disk
+import "names.omg" as names
+import "version.omg" as version
+import "manifest.omg" as manifest
+import "signify.omg" as signify
+import "archive.omg" as archive
+import "source.omg" as source
+import "resolve.omg" as resolve
+import "project.omg" as project
+import "programs.omg" as programs
+
+proc _two(n) { return n < 10 ? f"0{n}" : f"{n}" }
+
+# "2026-12-25T06:00:00Z"
+proc now() {
+    alloc s := time_ms() // 1000
+    alloc d := http.civil_from_days(s // 86400)
+    alloc t := s % 86400
+    return f"{d[0]}-{_two(d[1])}-{_two(d[2])}T{_two(t // 3600)}:{_two(t // 60 % 60)}:{_two(t % 60)}Z"
+}
+
+proc keys() { return f"{disk.config()}/keys" }
+
+proc _write(dir, pair, list) {
+    list.serial := list.serial + 1
+    list.made := now()
+    disk.write(f"{dir}/{source.LIST}", signify.signed(pair, list.name, source.write_list(list)), none)
+    return true
+}
+
+# Make a source called `name` in the directory `dir`. Gives where its
+# secret key is.
+proc create(dir, name) {
+    if not names.is_source(name) { panic(f"no source can be called {name}") }
+    if file_exists(f"{dir}/{source.LIST}") { panic(f"{dir} is a source already") }
+    alloc secret := f"{disk.directory(keys())}/{name}.sec"
+    if file_exists(secret) { panic(f"{secret} is there already: every source has its own key, so take another name") }
+    disk.directory(f"{dir}/{source.DIR}")
+    alloc pair := signify.new_pair()
+    disk.write(secret, signify.secret_file(pair, name), 0o600)
+    disk.write(f"{dir}/{source.KEY}", signify.public_file(pair, name), none)
+    _write(dir, pair, {name: name, serial: 0, made: "", packages: {}})
+    return secret
+}
+
+# The secret key of the source in `dir`: from `file`, or the one among ours.
+proc _pair(dir, file) {
+    alloc public := signify.read_public(disk.text(f"{dir}/{source.KEY}") ?? "")
+    if public == none { panic(f"{dir} is no source: it has no {source.KEY}. omg-pkg source new makes one") }
+    alloc all := file != "" ? [file] : []
+    if file == "" and is_dir(keys()) { all := [f"{keys()}/{f}" for f in read_dir(keys()) if str.ends_with(f, ".sec")] }
+    for f in all {
+        alloc b := disk.bytes(f)
+        if b == none { panic(f"{f} cannot be read") }
+        alloc pair := signify.read_secret(b, f)
+        if pair.number == public.number and pair.key == public.key { return pair }
+    }
+    panic(file != "" ? f"{file} is not the key of this source" : f"the secret key of this source is not in {keys()}; say where it is with --key")
+}
+
+proc _list(dir) {
+    return source.read_list(signify.text_of(signify.read_public(disk.text(f"{dir}/{source.KEY}")), disk.bytes(f"{dir}/{source.LIST}") ?? to_bytes([]), f"{dir}/{source.LIST}"), f"{dir}/{source.LIST}")
+}
+
+# Does what was packed work for somebody who gets it from here? Its
+# programs are built, or for a library its main file is compiled.
+proc _try(dir, list, x, packed, omg, there) {
+    alloc lists := {}
+    lists[list.name] := {}
+    for n in dict_keys(list.packages) { lists[list.name][n] := list.packages[n] }
+    lists[list.name][x.name] := [x]
+    alloc root := {}
+    root[x.name] := {version: x.version, from: list.name, path: ""}
+    alloc chosen := resolve.resolve(root, lists, {})
+    for n in dict_keys(chosen) { project.check_omg(f"{n} needs", chosen[n].omg, there) }
+    dict_delete(chosen, x.name)
+    alloc work := f"{disk.directory(disk.cache())}/build/try-{x.name}-{version.text(x.version)}"
+    files.remove_tree(work)
+    try {
+        disk.directory(work)
+        alloc o := project.opened(x, packed)
+        archive.unpack(o, work)
+        project.fill({dir: work}, chosen, proc(y) { return disk.bytes(f"{dir}/{source.DIR}/{archive.file_name(y.name, y.version)}") ?? to_bytes([]) })
+        programs.shared(o.manifest, [f[0] for f in o.files])
+        for n in dict_keys(o.manifest.programs) { programs.build(omg, work, n, o.manifest.programs[n], f"{work}/.built") }
+        if length(dict_keys(o.manifest.programs)) == 0 { programs.compile(omg, f"{work}/{x.name}.omg", x.name) }
+    } finally { files.remove_tree(work) }
+    return true
+}
+
+# Put the package in the project p into the source in `dir`. Gives false
+# when it is there already, just like this.
+proc publish(dir, p, key, omg, there) {
+    alloc m := manifest.check_package(p.manifest)
+    alloc pair := _pair(dir, key)
+    alloc list := _list(dir)
+    alloc full := f"{m.name} {version.text(m.version)}"
+    alloc faults := project.own_faults(p)
+    if length(faults) > 0 { panic(str.join(faults, "\n")) }
+    alloc needs := {}
+    for n in dict_keys(m.needs) {
+        if m.needs[n].version == none { panic(f"{m.where}: {n} is needed from a directory, which nobody else has; say a version, too") }
+        needs[n] := m.needs[n].version
+    }
+    alloc packed := archive.pack(p.dir, m)
+    alloc hash := crypto.sha256_hex(packed)
+    alloc others := has_key(list.packages, m.name) ? list.packages[m.name] : []
+    for x in others {
+        if x.version != m.version { continue }
+        if x.sha256 == hash { return false }
+        panic(f"{full} is in {dir} already, and it is not the same. What was published stays as it is: give this one a new version")
+    }
+    alloc x := {
+        name: m.name, version: m.version, sha256: hash, size: length(packed), needs: needs, omg: m.omg,
+        title: m.title, description: m.description, license: m.license, website: m.website, withdrawn: "",
+        programs: archive.by_name(dict_keys(m.programs))
+    }
+    _try(dir, list, x, packed, omg, there)
+    disk.directory(f"{dir}/{source.DIR}")
+    disk.write(f"{dir}/{source.DIR}/{archive.file_name(m.name, m.version)}", packed, none)
+    list.packages[m.name] := version.sorted([*others, x], proc(y) { return y.version })
+    _write(dir, pair, list)
+    return true
+}
+
+# Mark a version so that nobody gets it who does not have it yet. Projects
+# whose lock file names it still do.
+proc withdraw(dir, name, v, why, key) {
+    alloc pair := _pair(dir, key)
+    alloc list := _list(dir)
+    for x in has_key(list.packages, name) ? list.packages[name] : [] {
+        if x.version == v {
+            x.withdrawn := source.printable(why)
+            _write(dir, pair, list)
+            return true
+        }
+    }
+    panic(f"there is no {name} {version.text(v)} in {dir}")
+}

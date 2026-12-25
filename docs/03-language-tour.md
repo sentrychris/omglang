@@ -673,6 +673,10 @@ import alias (`math.is_prime(97)`) compile directly to a direct call
 with no dict-lookup overhead. Run `omg --check file.omg` to statically
 check undefined names and static-module exports/arities without running.
 
+Other people's modules come as packages: `omg-pkg add shapes`, and then
+`import "packages/shapes" as shapes` anywhere in the project. See
+[packages](13-packages.md).
+
 ## The standard library (`std/`)
 
 OMG ships a **20-module, zero-dependency standard library** written in
