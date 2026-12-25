@@ -38,7 +38,7 @@ if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ] || ! command -v "$OSU_QEMU" >
     else
         echo "  (skipped: that needs qemu-system-x86_64 on Linux)"
     fi
-    exit 0
+    end_suite
 fi
 
 osu_image() {

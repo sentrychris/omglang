@@ -39,7 +39,8 @@ mo_checks() {
     fi
 }
 mo_checks "processes, graphs, logs and a random user" $QUICK
-if [ -r /proc/stat ]; then
+# Not with the /proc of Git's shell on Windows, which numbers programs in its own way.
+if [ -r /proc/stat ] && [ -z "$OMG_WINDOWS" ]; then
     mo_checks "a program on this machine is seen, and ended" --real
 fi
 

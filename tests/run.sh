@@ -121,7 +121,18 @@ source tests/lib.sh
 
 require_native_toolchain
 
-trap 'rm -rf "$TMPDIR_TEST"' EXIT
+# A suite on its own, or one of ALONE, that calls `exit` would take the
+# end of this script with it, and what has failed: see `end_suite`.
+FINISHED=""
+ended() {
+    local code=$?
+    rm -rf "$TMPDIR_TEST"
+    if [ -z "$FINISHED" ] && [ "$code" = 0 ]; then
+        echo -e "${RED}A suite stopped before its end${NC}, $FAIL_COUNT of $TEST_COUNT tests had failed"
+        exit 1
+    fi
+}
+trap ended EXIT
 trap 'for pid in $SIDE_PIDS; do end_tree "$pid" >/dev/null; done; exit 130' INT TERM
 
 START=$(date +%s)
@@ -143,15 +154,4 @@ done
 # Those of suites that ran side by side are gone, and copied if need be.
 [ "$FAIL_COUNT" = 0 ] || keep_logs "$TMPDIR_TEST" alone
 
-END=$(date +%s)
-echo
-echo "================================================"
-TOTAL=$TEST_COUNT
-if [ "$FAIL_COUNT" = 0 ]; then
-    echo -e "${GREEN}All $TOTAL tests passed${NC} (in $((END - START))s)"
-    exit 0
-else
-    echo -e "${RED}$FAIL_COUNT of $TOTAL tests failed${NC} (in $((END - START))s)"
-    echo -e "Failures:$FAILED_TESTS"
-    exit 1
-fi
+finish_tests

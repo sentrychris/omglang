@@ -797,20 +797,22 @@ assert_contains "and so is a time zone that could be several" "America/New_York,
 assert_contains "with the right words it installs" "OMG OS is installed in" "$out"
 
 assert_contains "nothing is wrong with the files" ", 0 problems" "$(image check "$OS_W/disk.img")"
-for file in /bin/about /bin/omg-install /usr/lib/boot/bios.bin; do
+# Without the first slash: Git's shell on Windows would make a path of
+# its own from /etc/hostname.
+for file in bin/about bin/omg-install usr/lib/boot/bios.bin; do
     image get "$OS_W/omgos.img" "$file" "$OS_W/was"
     image get "$OS_W/disk.img" "$file" "$OS_W/is"
     if [ -s "$OS_W/was" ] && cmp -s "$OS_W/was" "$OS_W/is"; then
-        pass "$file is there"
+        pass "/$file is there"
     else
-        fail "$file is there" "$(ls -l "$OS_W/was" "$OS_W/is" 2>&1)"
+        fail "/$file is there" "$(ls -l "$OS_W/was" "$OS_W/is" 2>&1)"
     fi
 done
-image get "$OS_W/disk.img" /etc/hostname "$OS_W/is"
+image get "$OS_W/disk.img" etc/hostname "$OS_W/is"
 assert_eq "the computer has its name" "attic" "$(cat "$OS_W/is")"
-image get "$OS_W/disk.img" /etc/timezone "$OS_W/is"
+image get "$OS_W/disk.img" etc/timezone "$OS_W/is"
 assert_eq "and its time zone" "America/New_York" "$(cat "$OS_W/is")"
-image get "$OS_W/disk.img" /etc/localtime "$OS_W/is"
+image get "$OS_W/disk.img" etc/localtime "$OS_W/is"
 if [ "$(uname -s)" = Linux ]; then
     assert_eq "which other systems can read" "2026-07-01 08:00 EDT, 2026-12-01 07:00 EST" \
         "$(for day in 2026-07-01 2026-12-01; do TZ=":$OS_W/is" date -d "$day 12:00 UTC" "+%F %H:%M %Z"; done | paste -sd, | sed 's/,/, /')"

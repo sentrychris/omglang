@@ -29,7 +29,7 @@ if ! command -v "$OSI_QEMU" > /dev/null || [ -n "$OMG_WINDOWS" ]; then
     else
         echo "  (skipped: that needs qemu-system-x86_64 on Linux)"
     fi
-    exit 0
+    end_suite
 fi
 trap '' PIPE
 
@@ -42,7 +42,7 @@ OSI_TELL=(tests/os-system/inside.sh=check/inside.sh tests/os-system/check.toml=e
 "$OMG_NATIVE" --build tools/os/image.omg "$OSI_W/image" > /dev/null
 osi_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" $(printf -- '--add %s ' "${OSI_TELL[@]}") "$OSI_W/os" 2>&1)
 assert_eq "the disk with the system is built" "0" "$?"
-[ -e "$OSI_W/os.img" ] || { echo "$osi_said" | tail -n 20; exit 0; }
+[ -e "$OSI_W/os.img" ] || { echo "$osi_said" | tail -n 20; end_suite; }
 truncate -s 400M "$OSI_W/new.img"
 mkfifo "$OSI_W/monitor"
 
@@ -88,7 +88,7 @@ osi_check() {
     done
     fail "$2" "$(tail -n 15 "$OSI_LOG" | tr -d '\r')"
     osi_quit
-    exit 0
+    end_suite
 }
 
 osi_start install os.img new.img

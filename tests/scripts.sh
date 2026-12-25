@@ -21,9 +21,15 @@ side_item() {
         good) pass "one"; pass "two" ;;
         bad) fail "three" ;;
         quits) pass "four"; exit 0 ;;
+        skips) pass "seven"; end_suite; fail "eight" ;;
         slow) sleep 0.5; pass "five" ;;
         hangs) pass "six"; echo "$(sh -c 'sleep 60; echo' | cat)" ;;
     esac
+}
+# 1 when Ctrl-C (signal 2, bit 1) is ignored. Only Linux tells.
+side_signals() {
+    [ -r /proc/self/status ] || { echo 0; return; }
+    case "$(sed -n 's/^SigIgn:.*\(.\)$/\1/p' /proc/self/status)" in [2367abef]) echo 1 ;; *) echo 0 ;; esac
 }
 # In a subshell, so that the failures made on purpose stay out of the
 # counts of this run.
@@ -42,6 +48,10 @@ assert_eq "what they print is shown in order" "five one two three four quits" \
     "$(sed -n 's/^  [^ ]* \([a-z]*\).*/\1/p' "$TMPDIR_TEST/side.out" | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "one at a time gives the same" "4 tests, 4 passed, 0 failed" \
     "$(OMG_TEST_JOBS=1 side_counts good good)"
+assert_eq "one that says that this is its end has not failed" "3 tests, 3 passed, 0 failed" \
+    "$(side_counts skips good)"
+assert_eq "Ctrl-C ends what they start, also from bash 5.3 on" "0" \
+    "$(side_by_side side_signals 1 | tr -d ' \n')"
 assert_eq "one that hangs is ended, and the others go on" \
     '3 tests, 2 passed, 1 failed\n  - hangs was ended after 2 seconds' \
     "$(OMG_TEST_LIMIT=2 OMG_TEST_JOBS=1 side_counts hangs good)"

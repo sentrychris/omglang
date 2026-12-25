@@ -366,10 +366,12 @@ test_jobs() {
 # of its own; what the calls print is shown in the order of the items,
 # and their counts are added to ours. The items must not need each other
 # or write to the same files. A call that ends without reporting its
-# counts (a suite that exits, a shell that crashes) is a failed test, and
-# so is one that takes longer than OMG_TEST_LIMIT seconds: it is ended,
-# and what it had printed and was doing is shown.
+# counts (one that exits, a shell that crashes) is a failed test, and so
+# is one that takes longer than OMG_TEST_LIMIT seconds: it is ended, and
+# what it had printed and was doing is shown. A suite that has nothing
+# more to do says `end_suite`.
 SIDE_PIDS=""
+SIDE_REPORT="${SIDE_REPORT:-}"         # suites read this file again
 side_by_side() {
     local call="$1" jobs dir worker i item counts tests passed failed
     local limit="${OMG_TEST_LIMIT:-1500}"
@@ -438,12 +440,15 @@ side_by_side_worker() {
         (set -C; : > "$dir/$i.taken") 2>/dev/null || continue
         mkdir "$dir/$i"
         (
+            # From bash 5.3 on, what runs in the background ignores Ctrl-C,
+            # and so would all that it starts.
+            trap - INT QUIT
             TEST_COUNT=0 PASS_COUNT=0 FAIL_COUNT=0 FAILED_TESTS=""
             TMPDIR_TEST="$dir/$i/tmp"
+            SIDE_REPORT="$dir/$i"
             mkdir "$TMPDIR_TEST"
             "$call" "$item"
-            printf '%s' "$FAILED_TESTS" > "$dir/$i/failed"
-            echo "$TEST_COUNT $PASS_COUNT $FAIL_COUNT" > "$dir/$i/counts"
+            side_report
         ) > "$dir/$i/out" 2>&1 < /dev/null &
         echo "$SECONDS" > "$dir/$i/started"
         echo "$!" > "$dir/$i/pid"
@@ -455,4 +460,35 @@ side_by_side_worker() {
         rm -rf "$dir/$i/tmp"
         : > "$dir/$i/done"
     done
+}
+
+side_report() {
+    printf '%s' "$FAILED_TESTS" > "$SIDE_REPORT/failed"
+    echo "$TEST_COUNT $PASS_COUNT $FAIL_COUNT" > "$SIDE_REPORT/counts"
+}
+
+# The rest of a suite is not run: this system cannot, or a test has failed
+# that all the others need. What was counted until now counts. Works from
+# inside of functions, not from inside of $(...).
+end_suite() {
+    if [ -n "$SIDE_REPORT" ]; then
+        side_report
+        exit 0
+    fi
+    finish_tests
+}
+
+# What tests/run.sh says at the end.
+finish_tests() {
+    FINISHED=1
+    local seconds=$(($(date +%s) - START))
+    echo
+    echo "================================================"
+    if [ "$FAIL_COUNT" = 0 ]; then
+        echo -e "${GREEN}All $TEST_COUNT tests passed${NC} (in ${seconds}s)"
+        exit 0
+    fi
+    echo -e "${RED}$FAIL_COUNT of $TEST_COUNT tests failed${NC} (in ${seconds}s)"
+    echo -e "Failures:$FAILED_TESTS"
+    exit 1
 }

@@ -43,6 +43,8 @@ sleep 1h &
 echo "-- ps"
 sleep 77 &
 one=$!
+# until it is that program, and no longer the shell that starts it
+n=0; until [ "$(cat /proc/$one/comm)" = sleep ] || [ $n -ge 50 ]; do sleep 0.1; n=$((n+1)); done
 ps -o pid=,ppid=,args= -p $one | { read -r a b c; [ "$a" = "$one" ] && [ "$b" = "$$" ] && echo "$c"; }
 ps -p $one -o comm=
 ps -p $one -o pid,comm | { read -r a b; echo "$a $b"; }

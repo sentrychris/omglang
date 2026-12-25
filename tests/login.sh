@@ -26,7 +26,7 @@ section "Users and logging in (tools/login)"
 
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
     echo "  - skipped (Linux only)"
-    exit 0
+    end_suite
 fi
 
 mkdir -p "$LG/bin" "$LG/files" "$LG/service/bin" "$LG/screen/bin"
@@ -69,7 +69,9 @@ lg_wrapper() {
 # lg_login <directory> <display>: the login service, until everything that
 # was prepared has happened
 lg_login() {
-    timeout -k 10 120 "$LG/bin/omg-login" --root "$1/root" --same-user --bin "$1/bin" --display "$2" > "$1/log" 2>&1 &
+    # Bash lets it ignore Ctrl-C, and with it all that people start.
+    (trap - INT QUIT
+    exec "$LG/bin/omg-login" --root "$1/root" --same-user --bin "$1/bin" --display "$2") > "$1/log" 2>&1 &
     local pid=$! i
     for ((i = 0; i < 1000; i++)); do
         [ -e "$1/done" ] && break
@@ -77,6 +79,11 @@ lg_login() {
         sleep 0.1
     done
     kill $pid 2>/dev/null
+    for ((i = 0; i < 100; i++)); do
+        kill -0 $pid 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -9 $pid 2>/dev/null
     wait $pid
     echo "ended with $?" >> "$1/log"
 }
@@ -144,7 +151,10 @@ lg_display=$((200 + $$ % 700))
     wait
 )
 for name in service screen; do
-    sed -E -e "/^DISPLAY=/d; /the window server is gone$/d" -e "s|$LG/$name|DIR|g; s|$REPO_ROOT|REPO|g; s|display-$lg_display|display-N|; s| :$lg_display | :N |" \
+    # The second person has 1001, or 1002 where that is who runs the tests:
+    # the number of whoever owns a directory in /home is not given away.
+    lg_uid=$(sed -n 's/^linus:x:\([0-9]*\):.*/\1/p' "$LG/$name/root/etc/passwd")
+    sed -E -e "s|/run/user/${lg_uid:-1001}|/run/user/1001|g" -e "/^DISPLAY=/d; /the window server is gone$/d" -e "s|$LG/$name|DIR|g; s|$REPO_ROOT|REPO|g; s|display-$lg_display|display-N|; s| :$lg_display | :N |" \
         -e 's/(button|text) "([A-Z][a-z]+, [0-9]+ [A-Z][a-z]+   )?[0-9]{2}:[0-9]{2}"/\1 "TIME"/' "$LG/$name/log" > "$LG/$name.out"
 done
 
