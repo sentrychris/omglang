@@ -44,6 +44,7 @@
 # once everything has been emitted.
 
 import "backend.omg" as be
+import "kinds.omg" as kinds
 import "sources.omg" as sources
 import "dwarf.omg" as dwarf
 
@@ -396,6 +397,13 @@ proc x_store8(base, disp, src) {
     x_modrm_mem(src, base, disp, 0)
 }
 
+proc x_store8_i(base, disp, imm) {
+    x_rex_mem(0, 0, base)
+    append(x_code, 198)
+    x_modrm_mem(0, base, disp, 1)
+    append(x_code, imm)
+}
+
 proc x_store16(base, disp, src) {
     append(x_code, 102)
     x_rex_mem(0, src, base)
@@ -668,6 +676,13 @@ proc x_store8_x(base, index, src) {
     x_rex_sib(src, base, index)
     append(x_code, 136)
     x_sib(src, base, index, 0, 0)
+}
+
+proc x_store8_i_x(base, index, imm) {
+    x_rex_sib(0, base, index)
+    x_byte(198)
+    x_sib(0, base, index, 0, 0)
+    x_byte(imm)
 }
 
 proc x_lea_x(dst, base, index, scale_bits, disp) {
@@ -3806,7 +3821,7 @@ alloc mg_files := []
 alloc mg_lines := []
 alloc mg_info := {}
 alloc mg_globals := {}         # name -> bss offset of its slot
-alloc mg_gsafe := {}           # global name -> index of the store that makes it certainly set
+alloc mg_gsafe := {}           # global name -> index of the top level's store that makes it certainly set
 alloc mg_first_call := 0
 alloc mg_fn_labels := {}
 alloc mg_rows := {}            # proc name -> its row in the table of names
@@ -3824,7 +3839,16 @@ alloc mg_name := ""            # proc being compiled; "" for the top level
 alloc mg_vars := {}            # name -> [MV_*, disp]
 alloc mg_safe := {}            # local name -> index after which it is certainly set
 alloc mg_slots := []           # displacements of every slot to release on return
+# What kinds.omg says for certain:
 alloc mg_light := {}           # the slots that never hold a heap object, so there is nothing to release
+alloc mg_tags := {}            # slot displacement -> the tag of all that the local variable ever holds
+alloc mg_sure := {}            # slot displacement -> its fact, for a local that has its tag from the start of the proc
+alloc mg_global_tags := {}     # the same as mg_tags for the slots of global variables
+alloc mg_light_globals := {}
+alloc mg_fixed := {}           # slot of a global list that is always as long as at first -> [its length, where its items are]
+alloc MG_FIXED_ROOM := 4194304  # bytes for the items of these
+alloc MG_NO_HEAP := kinds.INT | kinds.FLOAT | kinds.BOOL | kinds.NONE
+alloc MG_TAG_OF := freeze({"1": 0, "2": 1, "4": 2, "8": 3, "256": 8, "512": 9, "1024": 10, "2048": 11, "8192": 13})
 alloc mg_nparams := 0
 alloc mg_vs := []
 alloc mg_vn := 0
@@ -3914,6 +3938,29 @@ proc mg_note_line(i) {
 
 # --- entries ----------------------------------------------------------------
 
+# The tag of all that this variable can ever hold, or -1. It says nothing of
+# whether the variable is set.
+proc mg_tag_of(e) {
+    alloc tags := e[1] == RBP ? mg_tags : mg_global_tags
+    return has_key(tags, e[2]) ? tags[e[2]] : -1
+}
+
+# The type of what has one of these kinds.
+proc mg_ty_of(can_be) {
+    if can_be & ~MG_NO_HEAP != 0 { return TY_ANY }
+    return can_be == kinds.INT ? TY_INT : can_be == kinds.FLOAT ? TY_FLOAT : can_be == kinds.BOOL ? TY_BOOL : TY_NOHEAP
+}
+
+# The top entry is certain to be of this type.
+proc mg_know(ty) {
+    alloc e := mg_vs[mg_vn - 1]
+    if e[0] == VK_ACC and (e[1] == TY_ANY or e[1] == TY_NOHEAP) and ty != TY_ANY {
+        mg_vs[mg_vn - 1] := [VK_ACC, ty]
+    } elif e[0] == VK_STK and (e[1] == TY_ANY or e[1] == TY_NOHEAP) and ty != TY_ANY {
+        mg_vs[mg_vn - 1] := [VK_STK, ty, e[2]]
+    }
+}
+
 proc mg_ty(e) {
     alloc k := e[0]
     if k == VK_INT { return TY_INT }
@@ -3922,9 +3969,10 @@ proc mg_ty(e) {
     if k == VK_VAR {
         if mg_fast and e[1] == RBP and has_key(mg_facts, e[2]) {
             alloc tag := mg_facts[e[2]][1]
-            return tag == TAG_INT ? TY_INT : (tag == TAG_FLOAT ? TY_FLOAT : TY_ANY)
+            return tag == TAG_INT ? TY_INT : tag == TAG_FLOAT ? TY_FLOAT : tag == TAG_BOOL ? TY_BOOL : TY_ANY
         }
-        return TY_ANY
+        alloc tag := mg_tag_of(e)
+        return tag == TAG_INT ? TY_INT : tag == TAG_FLOAT ? TY_FLOAT : tag == TAG_BOOL ? TY_BOOL : TY_ANY
     }
     if k == VK_STK or k == VK_ACC { return e[1] }
     if k == VK_XMM { return TY_FLOAT }
@@ -4030,6 +4078,7 @@ proc mg_const_tag(e) {
         alloc t := mg_ty(e)
         if t == TY_INT { return TAG_INT }
         if t == TY_FLOAT { return TAG_FLOAT }
+        if t == TY_BOOL { return TAG_BOOL }
     }
     return -1
 }
@@ -4292,7 +4341,17 @@ proc mg_seq_of(e) {
         alloc tag := mg_facts[e[2]][1]
         if tag == TAG_LIST or tag == TAG_BYTES { return tag }
     }
+    if e[0] == VK_VAR {
+        alloc tag := mg_tag_of(e)
+        if tag == TAG_LIST or tag == TAG_BYTES { return tag }
+    }
     return -1
+}
+
+# The same for what INDEX or STORE_INDEX, about to be compiled, works on.
+proc mg_seq_here(e) {
+    alloc can_be := kinds.worked_on(mg_at)
+    return can_be == kinds.LIST ? TAG_LIST : can_be == kinds.BYTES ? TAG_BYTES : mg_seq_of(e)
 }
 
 # The same variable has just been found to hold one.
@@ -4412,7 +4471,9 @@ proc mg_new_xmm(keep) {
 
 proc mg_unlearn(disp) {
     mg_keep_range(disp, none)
-    if has_key(mg_facts, disp) {
+    if has_key(mg_sure, disp) {
+        mg_facts[disp] := mg_sure[disp]
+    } elif has_key(mg_facts, disp) {
         alloc c := {}
         for k in dict_keys(mg_facts) {
             if mg_facts[k][0] != disp {
@@ -4617,6 +4678,8 @@ proc mg_label_facts(i) {
         k := mg_copy_facts(mg_facts)
     } elif joined {
         k := mg_pending[i]
+    } else {
+        k := mg_copy_facts(mg_sure)
     }
     if has_key(mg_loop_end, i) {
         # What the loop assigns something other than arithmetic to is
@@ -4629,6 +4692,10 @@ proc mg_label_facts(i) {
         alloc k2 := {}
         for key in dict_keys(k) {
             alloc tag := k[key][1]
+            if has_key(mg_sure, key) {
+                k2[key] := k[key]
+                continue
+            }
             if mg_loop_in[i] < 0 and has_key(mg_loop_slots[i], k[key][0]) == false {
                 continue
             }
@@ -4806,77 +4873,17 @@ proc mg_has_float(lo, hi) {
     return false
 }
 
-# What leaves nothing with a count, whatever its operands are.
-alloc MG_LIGHT := {
-    PUSH_INT: 1, PUSH_BOOL: 1, PUSH_NONE: 1, PUSH_FLOAT_BITS: 1,
-    SUB: 1, MUL: 1, DIV: 1, FLOOR_DIV: 1, MOD: 1, BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1, NEG: 1, NOT: 1,
-    EQ: 1, NE: 1, LT: 1, LE: 1, GT: 1, GE: 1, AND: 1, OR: 1, TRUTHY: 1, LNOT: 1
-}
-
-# Find the local variables of the proc [lo, hi) that never hold a heap
-# object: everything that is stored into them is a number, a truth value or
-# none. This is certain and no guess. They need no release, neither when
-# something else is stored nor at the end of the proc.
-proc mg_find_light(lo, hi, targets) {
-    alloc stores := []
-    alloc i := lo
-    loop i < hi {
-        alloc op := mg_code[i][0]
-        if op == "STORE" or op == "STORE_LOCAL" or op == "MAKE_FUNC" {
-            alloc nm := op == "MAKE_FUNC" ? be.strip_mod_prefix(mg_code[i][1]) : false
-            alloc slot := mg_plain_slot(nm == false ? mg_code[i][1] : nm)
-            # (A parameter has whatever the caller passes.)
-            if slot != false and slot < 0 {
-                append(stores, [i, slot, op != "MAKE_FUNC"])
-                mg_light[slot] := true
-            }
-        }
-        i := i + 1
+# Note what kinds.omg says of the variable `name` of this proc, whose slot
+# is at `disp`. `set` is whether it has a value wherever it is read: then its
+# slot can have the tag of a number from the start.
+proc mg_note_kinds(name, disp, set) {
+    alloc can_be := kinds.held(mg_name, name)
+    if can_be & ~MG_NO_HEAP == 0 { mg_light[disp] := true }
+    if has_key(MG_TAG_OF, can_be) {
+        alloc tag := MG_TAG_OF[can_be]
+        mg_tags[disp] := tag
+        if set and (tag == TAG_INT or tag == TAG_FLOAT or tag == TAG_BOOL) { mg_sure[disp] := [disp, tag, -1] }
     }
-    if length(stores) == 0 { return false }
-    # The variable that a nested proc finds itself in.
-    alloc own := mg_info[mg_name]["self_name"]
-    if own != false and mg_plain_slot(own) != false and has_key(mg_light, mg_plain_slot(own)) {
-        dict_delete(mg_light, mg_plain_slot(own))
-    }
-    # What is copied from a variable that turns out to hold more counts as
-    # more too, so look again until nothing changes.
-    alloc more := true
-    loop more {
-        more := false
-        for s in stores {
-            if has_key(mg_light, s[1]) and (s[2] == false or mg_light_operand(s[0], 0, targets) == false) {
-                dict_delete(mg_light, s[1])
-                more := true
-            }
-        }
-    }
-    return false
-}
-
-# Is it certain, as long as mg_light is right, that the operand of
-# instruction i with k others over it has no count?
-proc mg_light_operand(i, k, targets) {
-    alloc made := sources.maker(i, k)
-    if made < 0 { return false }
-    # A jump into the middle would bring another value.
-    alloc j := i
-    loop j > made {
-        if has_key(targets, j) { return false }
-        j := j - 1
-    }
-    alloc op := mg_code[made][0]
-    alloc arg := mg_code[made][1]
-    if has_key(MG_LIGHT, op) { return true }
-    if op == "BUILTIN" { return has_key(MG_BUILTIN_TY, arg[0]) }
-    # (See LETTERS in types.omg: these are none, Bool, Int and Float.)
-    if op == "EXPECT" { return arg[1] & ~15 == 0 or mg_light_operand(made, 0, targets) }
-    if op == "ADD" { return mg_light_operand(made, 0, targets) and mg_light_operand(made, 1, targets) }
-    if op == "LOAD" {
-        alloc slot := mg_plain_slot(arg)
-        return slot != false and has_key(mg_light, slot)
-    }
-    return false
 }
 
 # What the values of a function probably are. Nothing here has to be true:
@@ -5303,7 +5310,7 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
             if has_key(mg_seq_at, k) and cover[k - lo] <= cover[end - lo] {
                 # A list the loop reads or writes on every turn.
                 alloc disp := mg_seq_at[k][1]
-                if disp != false and has_key(stored, disp) == false and has_key(seen, disp) == false {
+                if disp != false and has_key(stored, disp) == false and has_key(seen, disp) == false and has_key(mg_tags, disp) == false {
                     seen[disp] := true
                     append(guesses, [disp, mg_seq_at[k][0], -1])
                 }
@@ -5601,6 +5608,10 @@ proc mg_materialise(i, own) {
         x_push_i(TAG_FLOAT)
         x_push_m(e[1], e[2])
         ne[1] := TY_FLOAT
+    } elif k == VK_VAR and mg_ty(e) == TY_BOOL {
+        x_push_i(TAG_BOOL)
+        x_push_m(e[1], e[2])
+        ne[1] := TY_BOOL
     } elif k == VK_VAR {
         x_push_m(e[1], e[2] + 8)
         x_push_m(e[1], e[2])
@@ -5753,6 +5764,11 @@ proc mg_take_owned() {
             x_load(RAX, e[1], e[2])
             x_mov_ri(RDX, TAG_FLOAT)
             return TY_FLOAT
+        }
+        if vt == TY_BOOL {
+            x_load(RAX, e[1], e[2])
+            x_mov_ri(RDX, TAG_BOOL)
+            return TY_BOOL
         }
         x_load(RAX, e[1], e[2])
         x_load(RDX, e[1], e[2] + 8)
@@ -6677,6 +6693,55 @@ proc mg_drop_seq(e, off, tag) {
     }
 }
 
+# [length, place of the items] if the entry is a list that always has the same
+# of both, otherwise none.
+proc mg_fixed_at(e) {
+    return e[0] == VK_VAR and e[1] == BSS and has_key(mg_fixed, e[2]) ? mg_fixed[e[2]] : none
+}
+
+# Is it certain that the entry r is an index of the list `fixed`?
+proc mg_fits(fixed, r) {
+    if fixed == none or (r[0] == VK_ACC and length(r) > 4) { return false }
+    alloc range := mg_range(r)
+    return range != none and range[0] >= 0 and range[1] < fixed[0]
+}
+
+# Where the item is that is at the Int r of the list (its items have a size of
+# 16) or byte list (of 1) l; loff and roff say where these are if they are on
+# the machine stack. An index that is none goes to `slow`, one that may only
+# look like that to `loose`. Leaves the address as [base, disp, reg]: the item
+# is at base + disp or, if reg is not -1, at base + reg, times 8 for a list.
+# Uses RDI, RSI and RCX, which has the list then if somebody has to give its
+# count back.
+proc mg_item(l, loff, r, roff, size, slow, loose) {
+    alloc fixed := mg_fixed_at(l)
+    alloc fits := mg_fits(fixed, r)
+    if fixed == none { mg_load(RCX, mg_loc(l, loff)) }
+    if r[0] == VK_INT and r[1] < 1048576 {
+        if fits { return [BSS, fixed[1] + size * r[1], -1] }
+        if fixed == none {
+            x_alu_mi(ALU_CMP, RCX, 8, r[1])
+            x_jcc(CC_BE, slow)
+            x_load(RDI, RCX, 24)
+            return [RDI, size * r[1], -1]
+        }
+    }
+    alloc at := r[0] == VK_ACC ? RAX : mg_reg_of(r)
+    if at < 0 {
+        mg_load(RSI, mg_loc(r, roff))
+        at := RSI
+    }
+    # Compared unsigned, so that a negative index is too large as well.
+    if fits == false {
+        if fixed == none { x_alu_rm(ALU_CMP, at, RCX, 8) } else { x_alu_ri(ALU_CMP, at, fixed[0]) }
+        x_jcc(CC_AE, loose ? mg_bounds(r, slow) : slow)
+    }
+    if fixed == none { x_load(RDI, RCX, 24) } else { x_lea(RDI, BSS, fixed[1]) }
+    if size == 1 { return [RDI, 0, at] }
+    x_lea_x(RSI, at, at, 0, 0)
+    return [RDI, 0, RSI]
+}
+
 # INDEX: base[idx]
 proc mg_index() {
     alloc key := mg_vs[mg_vn - 1]
@@ -6699,23 +6764,36 @@ proc mg_index() {
     # Floats is loaded as one.
     alloc meets := rint and mg_meets_float(2)
     alloc xmm := -1
-    if meets or (mg_fast and rint and has_key(mg_want_float, mg_at)) {
+    # What it is read from, as far as that is known or can be guessed, and
+    # the type of the items if all of a list have the same.
+    alloc seq := mg_seq_here(l)
+    alloc from := seq < 0 and mg_fast and has_key(mg_seq_at, mg_at) ? mg_seq_at[mg_at][0] : seq
+    alloc ity := seq == TAG_LIST ? mg_ty_of(kinds.items_there(mg_at)) : TY_ANY
+    if (ity == TY_ANY or ity == TY_NOHEAP or ity == TY_FLOAT) and (meets or (mg_fast and rint and (ity == TY_FLOAT or has_key(mg_want_float, mg_at)))) {
         xmm := mg_new_xmm(2)
     }
     # One that goes straight into other arithmetic is guessed to be an Int.
-    alloc spec := mg_fast and xmm < 0 and has_key(mg_spec_index, mg_at)
-    # What it is read from, as far as that is known or can be guessed.
-    alloc seq := mg_seq_of(l)
-    alloc from := seq < 0 and mg_fast and has_key(mg_seq_at, mg_at) ? mg_seq_at[mg_at][0] : seq
-    if mg_needs_drop(l) or (spec == false and xmm < 0 and from != TAG_BYTES) {
+    alloc spec := mg_fast and xmm < 0 and (has_key(mg_spec_index, mg_at) or ity == TY_INT)
+    if mg_needs_drop(l) or mg_fast == false or (spec == false and xmm < 0 and from != TAG_BYTES) {
         mg_park(2)
     }
     alloc offs := mg_pair_offs(l, r)
+    alloc fits := rint and mg_fits(mg_fixed_at(l), r)
     if from == TAG_BYTES {
-        mg_index_bytes(["", 0, 0, l, r, offs, true, rint, mg_deopt(), -1, xmm, meets])
-        mg_learn_seq(l, TAG_BYTES)
-        if rint == false { mg_learn(r) }
+        # A place in a list that is always there needs no way out.
+        alloc sure := fits and seq == TAG_BYTES and (xmm < 0 or meets)
+        alloc slow := sure ? -1 : mg_fast ? mg_deopt() : x_new_label()
+        mg_index_bytes(["", 0, 0, l, r, offs, true, rint, slow, -1, xmm, meets])
+        if mg_fast {
+            mg_learn_seq(l, TAG_BYTES)
+            if rint == false { mg_learn(r) }
+        }
         mg_forget(2)
+        if mg_fast == false and sure == false {
+            alloc back := x_new_label()
+            x_bind(back)
+            mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, r], [], TY_INT, 0, back, -1])
+        }
         if xmm >= 0 {
             mg_push([VK_XMM, xmm])
         } else {
@@ -6725,11 +6803,11 @@ proc mg_index() {
     }
     alloc slow := -1
     alloc back := x_new_label()
-    if spec or xmm >= 0 {
-        slow := mg_deopt()
-    } else {
-        slow := x_new_label()
-    }
+    alloc sure := ity == TY_INT or ity == TY_FLOAT or ity == TY_BOOL
+    # Nothing can go wrong when the place is certain, and the kind as well
+    # or of no matter.
+    alloc safe := fits and seq == TAG_LIST and (sure or (spec == false and xmm < 0))
+    if safe == false { slow := spec or xmm >= 0 ? mg_deopt() : x_new_label() }
     # Not a list: a byte list is read after the body (mg_index_bytes),
     # unless what is known says that there is none.
     alloc other := from < 0 ? x_new_label() : slow
@@ -6745,57 +6823,36 @@ proc mg_index() {
             mg_learn(r)
         }
     }
-    mg_load(RCX, mg_loc(l, offs[1]))
-    # The element is at [RDI + eoff], or at [RDI + RSI * 8] with twice
-    # the index in RSI. The length is compared unsigned, so a negative
-    # index is too large as well.
-    alloc eoff := -1
-    if r[0] == VK_INT and r[1] < 1048576 {
-        x_alu_mi(ALU_CMP, RCX, 8, r[1])
-        x_jcc(CC_BE, slow)
-        x_load(RDI, RCX, 24)
-        eoff := 16 * r[1]
-    } elif r[0] == VK_ACC {
-        x_alu_rm(ALU_CMP, RAX, RCX, 8)
-        x_jcc(CC_AE, mg_bounds(r, slow))
-        x_load(RDI, RCX, 24)
-        x_lea_x(RSI, RAX, RAX, 0, 0)
-    } elif mg_reg_of(r) >= 0 {
-        alloc reg := mg_reg_of(r)
-        x_alu_rm(ALU_CMP, reg, RCX, 8)
-        x_jcc(CC_AE, slow)
-        x_load(RDI, RCX, 24)
-        x_lea_x(RSI, reg, reg, 0, 0)
-    } else {
-        mg_load(RSI, mg_loc(r, offs[2]))
-        x_alu_rm(ALU_CMP, RSI, RCX, 8)
-        x_jcc(CC_AE, slow)
-        x_load(RDI, RCX, 24)
-        x_alu_rr(ALU_ADD, RSI, RSI)
-    }
+    alloc item := mg_item(l, offs[1], r, offs[2], 16, slow, true)
+    alloc base := item[0]
+    alloc disp := item[1]
+    alloc by := item[2]
     if xmm >= 0 {
-        if eoff >= 0 {
-            x_lea(RDI, RDI, eoff)
-        } else {
-            x_lea_x(RDI, RDI, RSI, 3, 0)
+        if by >= 0 {
+            x_lea_x(RDI, base, by, 3, 0)
+            base := RDI
         }
-        mg_load_float(xmm, RDI, 0, meets, slow)
-    } elif spec and eoff >= 0 {
-        x_alu_mi(ALU_CMP, RDI, eoff + 8, TAG_INT)
+        if sure { x_movsd_xm(xmm, base, disp) } else { mg_load_float(xmm, base, disp, meets, slow) }
+    } elif sure and by < 0 {
+        x_load(RAX, base, disp)
+    } elif sure {
+        x_load_x(RAX, base, by, 3, 0)
+    } elif spec and by < 0 {
+        x_alu_mi(ALU_CMP, base, disp + 8, TAG_INT)
         x_jcc(CC_NE, slow)
-        x_load(RAX, RDI, eoff)
+        x_load(RAX, base, disp)
     } elif spec {
-        x_alu_xi(ALU_CMP, RDI, RSI, 3, 8, TAG_INT)
+        x_alu_xi(ALU_CMP, base, by, 3, 8, TAG_INT)
         x_jcc(CC_NE, slow)
-        x_load_x(RAX, RDI, RSI, 3, 0)
-    } elif eoff >= 0 {
-        x_load(RDX, RDI, eoff + 8)
-        x_load(RAX, RDI, eoff)
-        mg_inc_if_heap(RAX, RDX)
+        x_load_x(RAX, base, by, 3, 0)
+    } elif by < 0 {
+        x_load(RDX, base, disp + 8)
+        x_load(RAX, base, disp)
+        if ity == TY_ANY { mg_inc_if_heap(RAX, RDX) }
     } else {
-        x_load_x(RDX, RDI, RSI, 3, 8)
-        x_load_x(RAX, RDI, RSI, 3, 0)
-        mg_inc_if_heap(RAX, RDX)
+        x_load_x(RDX, base, by, 3, 8)
+        x_load_x(RAX, base, by, 3, 0)
+        if ity == TY_ANY { mg_inc_if_heap(RAX, RDX) }
     }
     mg_drop_seq(l, offs[1], TAG_LIST)
     if offs[0] > 0 {
@@ -6814,8 +6871,8 @@ proc mg_index() {
         mg_push_acc(TY_INT)
         return false
     }
-    mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, r], [], TY_ANY, 0, back, -1])
-    mg_push_acc(TY_ANY)
+    if safe == false { mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, r], [], ity, 0, back, -1]) }
+    mg_push_acc(ity)
     return false
 }
 
@@ -6876,36 +6933,15 @@ proc mg_index_bytes(d) {
         x_jmp(slow)
         return false
     }
-    if d[9] >= 0 or mg_seq_of(l) != TAG_BYTES {
+    if d[9] >= 0 or mg_seq_here(l) != TAG_BYTES {
         mg_tag_cmp(l, offs[1], TAG_BYTES)
         x_jcc(CC_NE, slow)
     }
     if d[7] == false {
         mg_int_check(r, offs[2], slow)
     }
-    mg_load(RCX, mg_loc(l, offs[1]))
-    if r[0] == VK_INT and r[1] < 1048576 {
-        x_alu_mi(ALU_CMP, RCX, 8, r[1])
-        x_jcc(CC_BE, slow)
-        x_load(RDI, RCX, 24)
-        x_load8(RAX, RDI, r[1])
-    } elif r[0] == VK_ACC {
-        x_alu_rm(ALU_CMP, RAX, RCX, 8)
-        x_jcc(CC_AE, d[9] < 0 ? mg_bounds(r, slow) : slow)
-        x_load(RDI, RCX, 24)
-        x_load8_x(RAX, RDI, RAX)
-    } elif mg_reg_of(r) >= 0 {
-        x_alu_rm(ALU_CMP, mg_reg_of(r), RCX, 8)
-        x_jcc(CC_AE, slow)
-        x_load(RDI, RCX, 24)
-        x_load8_x(RAX, RDI, mg_reg_of(r))
-    } else {
-        mg_load(RSI, mg_loc(r, offs[2]))
-        x_alu_rm(ALU_CMP, RSI, RCX, 8)
-        x_jcc(CC_AE, slow)
-        x_load(RDI, RCX, 24)
-        x_load8_x(RAX, RDI, RSI)
-    }
+    alloc item := mg_item(l, offs[1], r, offs[2], 1, slow, d[9] < 0)
+    if item[2] >= 0 { x_load8_x(RAX, item[0], item[2]) } else { x_load8(RAX, item[0], item[1]) }
     if d[10] >= 0 {
         x_xorpd(d[10], d[10])
         x_cvtsi2sd(d[10], RAX)
@@ -7197,7 +7233,7 @@ proc mg_set_field(name, helper) {
     mg_find_field(name, site, slow)
     x_alu_mi(ALU_CMP, RSI, 24, 8)
     x_jcc(CC_AE, slow)
-    mg_put_value(v, offs[2], RSI, 16, RDI)
+    mg_put_value(v, offs[2], RSI, 16, RDI, false)
     mg_drop_seq(b, offs[1], TAG_DICT)
     if offs[0] > 0 {
         x_lea(RSP, RSP, 16 * offs[0])
@@ -7209,8 +7245,9 @@ proc mg_set_field(name, helper) {
 }
 
 # Store the value of the entry `v`, which is no heap object, at [base +
-# disp], payload and tag. The register `by` is used.
-proc mg_put_value(v, off, base, disp, by) {
+# disp], payload and, unless the right one is there (`tagged`), tag. The
+# register `by` is used.
+proc mg_put_value(v, off, base, disp, by, tagged) {
     alloc k := v[0]
     alloc tag := mg_const_tag(v)
     if k == VK_ACC {
@@ -7230,7 +7267,9 @@ proc mg_put_value(v, off, base, disp, by) {
         x_mov_ri(by, v[1])
         x_store(base, disp, by)
     }
-    if tag >= 0 {
+    if tagged {
+        return false
+    } elif tag >= 0 {
         x_store_i(base, disp + 8, tag)
     } elif k == VK_ACC {
         x_store(base, disp + 8, RDX)
@@ -7256,7 +7295,7 @@ proc mg_plain(e) {
     if k == VK_XMM or k == VK_REG {
         return true
     }
-    return k == VK_VAR and (mg_ty(e) == TY_INT or mg_ty(e) == TY_FLOAT)
+    return k == VK_VAR and mg_ty(e) != TY_ANY
 }
 
 # STORE_INDEX: base[idx] := value, where neither the value nor what it
@@ -7290,20 +7329,30 @@ proc mg_store_index() {
     alloc boff := 16 * (nstk - 1)
     alloc xoff := 16 * (nstk - 2)
     alloc voff := 0
-    alloc slow := x_new_label()
     alloc back := x_new_label()
     # Not a list: a byte list is written after the body (mg_store_bytes),
     # unless what is known says that there is none.
-    alloc seq := mg_seq_of(b)
+    alloc seq := mg_seq_here(b)
     alloc from := seq < 0 and mg_fast and has_key(mg_seq_at, mg_at) ? mg_seq_at[mg_at][0] : seq
-    alloc other := from < 0 ? x_new_label() : slow
+    # When no item of the list has a count, there is none to give back, and
+    # when all are of one kind the item has its tag already.
+    alloc ity := seq == TAG_LIST ? mg_ty_of(kinds.items_there(mg_at)) : TY_ANY
     alloc xint := mg_ty(x) == TY_INT
     alloc vtag := mg_const_tag(v)
+    alloc fits := xint and seq >= 0 and mg_fits(mg_fixed_at(b), x)
+    if seq == TAG_BYTES {
+        alloc range := mg_range(v)
+        fits := fits and vtag == TAG_INT and range != none and range[0] >= 0 and range[1] <= 255
+    }
+    # A value of a kind without a count, to a place that is there.
+    alloc safe := fits and (seq == TAG_BYTES or ity != TY_ANY)
+    alloc slow := safe ? -1 : x_new_label()
+    alloc other := from < 0 ? x_new_label() : slow
     if from == TAG_BYTES {
         mg_store_bytes(["", 0, 0, b, x, v, [nstk, boff, xoff, voff], xint, vtag, slow, -1])
         mg_forget(3)
         x_bind(back)
-        mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
+        if safe == false { mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1]) }
         return false
     }
     if seq < 0 {
@@ -7313,20 +7362,28 @@ proc mg_store_index() {
     if xint == false {
         mg_int_check(x, xoff, slow)
     }
-    if mg_plain(v) == false {
+    if ity == TY_ANY and mg_plain(v) == false {
         mg_tag_cmp(v, voff, 8)
         x_jcc(CC_AE, slow)
     }
-    mg_load(RCX, mg_loc(b, boff))
-    mg_load(RSI, mg_loc(x, xoff))
-    x_alu_rm(ALU_CMP, RSI, RCX, 8)
-    x_jcc(CC_AE, slow)
-    x_load(RDI, RCX, 24)
-    x_shl_i(RSI, 4)
-    x_alu_rr(ALU_ADD, RDI, RSI)
-    x_alu_mi(ALU_CMP, RDI, 8, 8)
-    x_jcc(CC_AE, slow)
-    mg_put_value(v, voff, RDI, 0, RSI)
+    alloc tagged := ity == TY_INT or ity == TY_FLOAT or ity == TY_BOOL
+    alloc from_reg := v[0] == VK_ACC ? RAX : mg_reg_of(v)
+    alloc item := mg_item(b, boff, x, xoff, 16, slow, false)
+    alloc base := item[0]
+    alloc by := item[2]
+    if by >= 0 and (tagged == false or from_reg < 0) {
+        x_lea_x(RDI, base, by, 3, 0)
+        by := -1
+    }
+    if ity == TY_ANY {
+        x_alu_mi(ALU_CMP, base, item[1] + 8, 8)
+        x_jcc(CC_AE, slow)
+    }
+    if by >= 0 {
+        x_store_x(base, by, 3, 0, from_reg)
+    } else {
+        mg_put_value(v, voff, base, item[1], RSI, tagged)
+    }
     mg_drop_seq(b, boff, TAG_LIST)
     if nstk > 0 {
         x_lea(RSP, RSP, 16 * nstk)
@@ -7336,7 +7393,7 @@ proc mg_store_index() {
     if from < 0 {
         mg_defer(mg_vn, ["bstore", other, mg_at, b, mg_pin(x), mg_pin(v), [nstk, boff, xoff, voff], xint, vtag, slow, back])
     }
-    mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
+    if safe == false { mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1]) }
     return false
 }
 
@@ -7350,7 +7407,7 @@ proc mg_store_bytes(d) {
     alloc o := d[6]
     alloc slow := d[9]
     alloc vk := v[0]
-    if d[10] >= 0 or mg_seq_of(b) != TAG_BYTES {
+    if d[10] >= 0 or mg_seq_here(b) != TAG_BYTES {
         mg_tag_cmp(b, o[1], TAG_BYTES)
         x_jcc(CC_NE, slow)
     }
@@ -7365,39 +7422,28 @@ proc mg_store_bytes(d) {
     if d[8] < 0 {
         mg_int_check(v, o[3], slow)
     }
-    mg_load(RCX, mg_loc(b, o[1]))
-    alloc at := x[0] == VK_ACC ? RAX : mg_reg_of(x)
-    if at < 0 {
-        mg_load(RSI, mg_loc(x, o[2]))
-        at := RSI
-    }
-    x_alu_rm(ALU_CMP, at, RCX, 8)
-    x_jcc(CC_AE, slow)
-    x_load(RDI, RCX, 24)
-    # Is it certain that the value fits?
-    alloc range := mg_range(v)
-    alloc fits := range != none and range[0] >= 0 and range[1] <= 255
-    if vk == VK_ACC {
-        if fits == false {
-            x_alu_ri(ALU_CMP, RAX, 255)
-            x_jcc(CC_A, slow)
+    alloc item := mg_item(b, o[1], x, o[2], 1, slow, false)
+    alloc base := item[0]
+    alloc by := item[2]
+    if vk == VK_INT {
+        if by >= 0 { x_store8_i_x(base, by, v[1]) } else { x_store8_i(base, item[1], v[1]) }
+    } else {
+        alloc reg := vk == VK_ACC ? RAX : mg_reg_of(v)
+        if reg < 0 {
+            if by >= 0 {
+                x_alu_rr(ALU_ADD, RDI, by)
+                by := -1
+            }
+            mg_load(RSI, mg_loc(v, o[3]))
+            reg := RSI
         }
-        x_store8_x(RDI, at, RAX)
-    } elif mg_reg_of(v) >= 0 {
-        alloc reg := mg_reg_of(v)
-        if fits == false {
+        # Is it certain that the value fits?
+        alloc range := mg_range(v)
+        if range == none or range[0] < 0 or range[1] > 255 {
             x_alu_ri(ALU_CMP, reg, 255)
             x_jcc(CC_A, slow)
         }
-        x_store8_x(RDI, at, reg)
-    } else {
-        x_alu_rr(ALU_ADD, RDI, at)
-        mg_load(RSI, mg_loc(v, o[3]))
-        if fits == false {
-            x_alu_ri(ALU_CMP, RSI, 255)
-            x_jcc(CC_A, slow)
-        }
-        x_store8(RDI, 0, RSI)
+        if by >= 0 { x_store8_x(base, by, reg) } else { x_store8(base, item[1], reg) }
     }
     mg_drop_seq(b, o[1], TAG_BYTES)
     if o[0] > 0 {
@@ -8145,12 +8191,12 @@ proc mg_tags_of(kinds) {
 # The value on top has to be of one of these kinds; it stays. After that
 # its kind is known, in the fast version also that of the variable it came
 # from.
-proc mg_expect(text, kinds) {
+proc mg_expect(text, allowed) {
     alloc at := mg_vn - 1
     alloc e := mg_vs[at]
-    alloc tags := mg_tags_of(kinds)
+    alloc tags := mg_tags_of(allowed)
     alloc known := mg_const_tag(e)
-    if known >= 0 and known in tags {
+    if (known >= 0 and known in tags) or kinds.passes(mg_at) {
         return false
     }
     alloc wrong := x_new_label()
@@ -8277,7 +8323,7 @@ proc mg_global_slot(name) {
 proc mg_needs_check(name, i, is_global) {
     if is_global {
         if has_key(mg_gsafe, name) == false { return true }
-        if mg_name != "" { return false }
+        if mg_name != "" { return kinds.runs_before(mg_name, mg_gsafe[name]) }
         return i <= mg_gsafe[name]
     }
     if has_key(mg_safe, name) == false { return true }
@@ -8288,18 +8334,14 @@ proc mg_needs_check(name, i, is_global) {
 # when it is used, but that there is none is noticed here, because what
 # comes before the use may raise an error of its own.
 proc mg_push_var(base, disp, name, check) {
-    alloc e := [VK_VAR, base, disp]
-    if check {
-        alloc t := mg_ty(e)
-        if t != TY_INT and t != TY_FLOAT {
-            x_alu_mi(ALU_CMP, base, disp + 8, TAG_UNSET)
-            x_jcc(CC_E, mg_undef_label(name))
-        }
+    if check and (mg_fast == false or base != RBP or has_key(mg_facts, disp) == false) {
+        x_alu_mi(ALU_CMP, base, disp + 8, TAG_UNSET)
+        x_jcc(CC_E, mg_undef_label(name))
     }
     if mg_fast and base == RBP {
         mg_fetch(disp)
     }
-    mg_push(e)
+    mg_push([VK_VAR, base, disp])
     return false
 }
 
@@ -8331,7 +8373,7 @@ proc mg_load_var(name, i) {
 # Give back the count held by the slot at [base + disp], if any.
 # RAX and RDX survive.
 proc mg_release(base, disp) {
-    if base == RBP and has_key(mg_light, disp) { return false }
+    if (base == RBP and has_key(mg_light, disp)) or (base == BSS and has_key(mg_light_globals, disp)) { return false }
     x_alu_mi(ALU_CMP, base, disp + 8, 8)
     alloc p := x_jcc_short(CC_B)
     x_lea(RDI, base, disp)
@@ -8342,6 +8384,10 @@ proc mg_release(base, disp) {
 # Store the top entry into a plain slot.
 proc mg_store_slot(base, disp) {
     alloc e := mg_vs[mg_vn - 1]
+    if base == RBP and has_key(mg_sure, disp) and mg_ty(e) != TY_ANY {
+        mg_store_payload(disp)
+        return false
+    }
     if (e[0] == VK_INT and x_fits32(e[1])) or e[0] == VK_BOOL {
         mg_forget(1)
         mg_release(base, disp)
@@ -8358,6 +8404,28 @@ proc mg_store_slot(base, disp) {
     x_store(base, disp, RAX)
     x_store(base, disp + 8, RDX)
     return false
+}
+
+# Store the top entry into a local slot that has its tag already.
+proc mg_store_payload(disp) {
+    alloc e := mg_vs[mg_vn - 1]
+    alloc k := e[0]
+    mg_forget(1)
+    if mg_xreg_of(e) >= 0 {
+        x_movsd_mx(RBP, disp, mg_xreg_of(e))
+    } elif mg_reg_of(e) >= 0 {
+        x_store(RBP, disp, mg_reg_of(e))
+    } elif k != VK_ACC and k != VK_STK and k != VK_VAR and x_fits32(e[1]) {
+        x_store_i(RBP, disp, e[1])
+    } else {
+        if k == VK_STK {
+            x_pop(RAX)
+            x_alu_ri(ALU_ADD, RSP, 8)
+        } elif k != VK_ACC {
+            mg_load(RAX, mg_loc(e, 0))
+        }
+        x_store(RBP, disp, RAX)
+    }
 }
 
 # Fast version: store the top entry into the local slot at `disp` and
@@ -8498,6 +8566,7 @@ proc mg_store_var(name, is_local, i) {
     if has_key(mg_vars, name) {
         alloc v := mg_vars[name]
         if v[0] == MV_PLAIN {
+            if has_key(mg_tags, v[1]) { mg_know(mg_ty_of(1 << mg_tags[v[1]])) }
             alloc known := mg_fast and has_key(mg_facts, v[1])
             if is_local == false and known == false and mg_needs_check(name, i, false) {
                 x_alu_mi(ALU_CMP, RBP, v[1] + 8, TAG_UNSET)
@@ -8537,6 +8606,14 @@ proc mg_store_var(name, is_local, i) {
     }
     mg_settle_var(BSS, slot)
     mg_store_slot(BSS, slot)
+    if has_key(mg_fixed, slot) {
+        x_push_m(BSS, slot + 8)
+        x_push_m(BSS, slot)
+        x_lea(RAX, BSS, mg_fixed[slot][1])
+        x_push(RAX)
+        x_call(rw_need("rt_items_to"))
+        x_alu_ri(ALU_ADD, RSP, 24)
+    }
     if name == "current_dir" {
         # Relative paths follow the program's idea of where it is.
         x_push_m(BSS, slot + 8)
@@ -8573,7 +8650,7 @@ proc mg_call(name) {
     mg_note_held(mg_owned(mg_vn - argc))
     mg_lose_regs()
     mg_forget(argc)
-    mg_push_acc(TY_ANY)
+    mg_push_acc(mg_ty_of(kinds.given_by(name)))
     return false
 }
 
@@ -8784,8 +8861,14 @@ proc mg_int_builtin() {
 # what the condition of most loops is made of. Anything else asks the
 # runtime and comes back.
 proc mg_length() {
-    mg_free_acc(1)
     alloc e := mg_vs[mg_vn - 1]
+    alloc fixed := mg_fixed_at(e)
+    if fixed != none {
+        mg_forget(1)
+        mg_push([VK_INT, fixed[0]])
+        return false
+    }
+    mg_free_acc(1)
     alloc slow := x_new_label()
     alloc back := x_new_label()
     mg_tag_cmp(e, 0, TAG_LIST)
@@ -8874,32 +8957,6 @@ proc mg_build(n, helper, empty_helper, tag) {
 }
 
 # --- one proc -------------------------------------------------------------------
-
-# How many forward jumps (and try bodies) each instruction sits inside:
-# zero means it runs on every path through the proc.
-proc mg_cover(lo, hi) {
-    alloc diff := list_repeat(0, hi - lo + 1)
-    alloc i := lo
-    loop i < hi {
-        alloc op := mg_code[i][0]
-        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "SETUP_EXCEPT" {
-            alloc t := mg_code[i][1]
-            if t > i + 1 and t <= hi {
-                diff[i + 1 - lo] := diff[i + 1 - lo] + 1
-                diff[t - lo] := diff[t - lo] - 1
-            }
-        }
-        i := i + 1
-    }
-    alloc run := 0
-    i := 0
-    loop i < hi - lo {
-        run := run + diff[i]
-        diff[i] := run
-        i := i + 1
-    }
-    return diff
-}
 
 # The operands are as they were when the fast version guessed.
 proc mg_restore(rec) {
@@ -8997,6 +9054,7 @@ proc mg_emit_deferred() {
             if has_key(mg_heads, t) {
                 alloc head := mg_heads[t]
                 for k in dict_keys(head) {
+                    if has_key(mg_sure, k) { continue }
                     x_alu_mi(ALU_CMP, RBP, head[k][0] + 8, head[k][1])
                     x_jcc(CC_NE, mg_slow_jl[t])
                 }
@@ -9137,7 +9195,13 @@ proc mg_find_live(lo, hi, depths) {
 # The careful version that comes to a loop goes on in the fast one, unless
 # that takes something for granted there which does not hold.
 proc mg_stays_careful(t) {
-    return has_key(mg_loop_end, t) == false or (has_key(mg_heads, t) and length(mg_heads[t]) > 0)
+    if has_key(mg_loop_end, t) == false { return true }
+    if has_key(mg_heads, t) {
+        for key in mg_heads[t] {
+            if has_key(mg_sure, key) == false { return true }
+        }
+    }
+    return false
 }
 
 # Fast version, before the instruction `op`: if it can call the runtime and
@@ -9401,7 +9465,7 @@ proc mg_run(lo, hi, depths, jl) {
         } elif op == "SETUP_EXCEPT" {
             if mg_fast {
                 # Control can arrive at the handler from anywhere in the body.
-                mg_pending[arg] := {}
+                mg_pending[arg] := mg_copy_facts(mg_sure)
             }
             mg_flush_canon(0)
             alloc entry := x_new_label()
@@ -9467,6 +9531,8 @@ proc mg_body(name, lo, hi, label) {
     }
     mg_vars := {}
     mg_light := {}
+    mg_tags := {}
+    mg_sure := {}
     mg_safe := {}
     mg_slots := []
     mg_deferred := []
@@ -9512,6 +9578,7 @@ proc mg_body(name, lo, hi, label) {
             } else {
                 mg_vars[params[pi]] := [MV_PLAIN, disp]
                 mg_safe[params[pi]] := -1
+                mg_note_kinds(params[pi], disp, true)
             }
             append(mg_slots, disp)
             pi := pi + 1
@@ -9524,6 +9591,9 @@ proc mg_body(name, lo, hi, label) {
                 mg_vars[nm] := [MV_BOXED, disp]
             } else {
                 mg_vars[nm] := [MV_PLAIN, disp]
+                alloc set := kinds.always_set(name, nm)
+                if set { mg_safe[nm] := -1 }
+                mg_note_kinds(nm, disp, set)
             }
             append(mg_slots, disp)
         }
@@ -9538,9 +9608,10 @@ proc mg_body(name, lo, hi, label) {
         fn_base := 0 - base
         alloc s := 0
         loop s < nslots {
-            x_push_i(TAG_UNSET)
-            x_push(RAX)
             s := s + 1
+            alloc disp := base - 16 * s
+            x_push_i(has_key(mg_sure, disp) ? mg_sure[disp][1] : TAG_UNSET)
+            x_push(RAX)
         }
         alloc stack_lab := x_new_label()
         x_alu_rm(ALU_CMP, RSP, BSS, rw_global("rt_stack_limit"))
@@ -9593,7 +9664,7 @@ proc mg_body(name, lo, hi, label) {
         }
         # Locals that are certainly bound before a given point need no
         # "is it set" test after it.
-        alloc cover := mg_cover(lo, hi)
+        alloc cover := be.covered(mg_code, lo, hi)
         alloc ii := lo
         loop ii < hi {
             alloc op := mg_code[ii][0]
@@ -9617,12 +9688,11 @@ proc mg_body(name, lo, hi, label) {
     append(mg_fntab, fn_base)
     if x_debug { mg_debug(display, lo) }
 
-    if name != "" { mg_find_light(lo, hi, targets) }
     mg_dl_at := -1
     mg_deopts := {}
     mg_heads := {}
     mg_pending := {}
-    mg_facts := {}
+    mg_facts := mg_copy_facts(mg_sure)
     mg_slow_jl := {}
     mg_spec_index := {}
     mg_loop_end := {}
@@ -10674,6 +10744,25 @@ proc gen_tables(main_end_label, argv) {
     return [at, base]
 }
 
+# Read the names of imports from the variables that hold them, and have the
+# values of global variables that never change in place of those.
+proc mg_shorten(name, lo, hi, constants) {
+    mg_name := name
+    for i in lo..hi {
+        alloc op := mg_code[i][0]
+        if op == "ATTR" {
+            alloc value := kinds.direct(name, i)
+            if value == none or mg_needs_check(mg_code[i - 1][1], i - 1, true) { continue }
+            mg_code[i - 1] := ["NOP", false]
+            mg_code[i] := value
+            # It was set before the import was.
+            if value[0] == "LOAD" and has_key(constants, value[1]) { mg_code[i] := constants[value[1]] }
+        } elif op == "LOAD" and has_key(constants, mg_code[i][1]) and kinds.is_global(name, mg_code[i][1]) and mg_needs_check(mg_code[i][1], i, true) == false {
+            mg_code[i] := constants[mg_code[i][1]]
+        }
+    }
+}
+
 proc mg_setup(parsed) {
     mg_code := parsed[0]
     mg_funcs := parsed[1]
@@ -10721,20 +10810,24 @@ proc mg_setup(parsed) {
         i := i + 1
     }
     sources.start(mg_code, mg_funcs, mg_info, main_end)
-    # Globals bound on every path before the first call the top-level
-    # code makes are set by the time any proc can run.
+    kinds.start(mg_code, mg_funcs, mg_info, main_end, sources.jumped_to())
+    mg_global_tags := {}
+    mg_light_globals := {}
+    for nm in gnames {
+        alloc can_be := kinds.held("", nm)
+        if can_be & ~MG_NO_HEAP == 0 { mg_light_globals[mg_globals[nm]] := true }
+        if has_key(MG_TAG_OF, can_be) { mg_global_tags[mg_globals[nm]] := MG_TAG_OF[can_be] }
+    }
+    # Where the globals are set that are on every path.
     pp_raw := false
     pp_run(mg_code, 0, main_end)
-    alloc cover := mg_cover(0, main_end)
+    alloc cover := be.covered(mg_code, 0, main_end)
     mg_gsafe["args"] := -1
     mg_gsafe["module_file"] := -1
     mg_gsafe["current_dir"] := -1
     i := 0
     loop i < main_end {
         alloc op := mg_code[i][0]
-        if op == "CALL" or op == "TCALL" or op == "CALL_VALUE" or op == "CALL_METHOD" {
-            break
-        }
         if (op == "STORE_LOCAL" or op == "MAKE_FUNC") and cover[i] == 0 {
             alloc nm := mg_code[i][1]
             if has_key(mg_gsafe, nm) == false {
@@ -10743,6 +10836,25 @@ proc mg_setup(parsed) {
         }
         i := i + 1
     }
+    mg_fixed := {}
+    alloc room := MG_FIXED_ROOM
+    alloc constants := {}
+    for nm in gnames {
+        if has_key(mg_gsafe, nm) == false or mg_gsafe[nm] != kinds.only_store(nm) { continue }
+        alloc value := kinds.constant(nm)
+        if value != none { constants[nm] := value }
+        alloc many := kinds.fixed_length(nm)
+        if many > 0 {
+            alloc size := kinds.held("", nm) == kinds.LIST ? 16 * many : many
+            if size <= room {
+                room := room - size
+                mg_fixed[mg_globals[nm]] := [many, x_bss(size)]
+            }
+        }
+    }
+    mg_code := mg_code[:]
+    mg_shorten("", 0, main_end, constants)
+    for nm, about in mg_info { mg_shorten(nm, about["body_start"], about["body_end"], constants) }
     return main_end
 }
 
