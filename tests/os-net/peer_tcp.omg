@@ -1,0 +1,804 @@
+;;;omg
+# What OMG-OS's TCP must do with a well-behaved, a clumsy and a hostile machine
+# at the other end. Prints "ok <check>" or "FAIL <check>: <what happened>", and
+# "done" at the end. The kernel runs with net=echo: an echo on TCP port 7, and
+# it calls back whoever sends a port number to UDP port 8.
+
+import "wire.omg" as w
+
+alloc OS_IP := 0xC0A80732           # 192.168.7.50, what DHCP hands out
+alloc ME := 0xC0A80701              # 192.168.7.1
+
+alloc FIN := 1
+alloc SYN := 2
+alloc RST := 4
+alloc PSH := 8
+alloc ACK := 16
+
+alloc NONE := to_bytes([])
+alloc MSS_SCALE := to_bytes([2, 4, 5, 180, 1, 3, 3, 0])     # 1460, times 1
+
+alloc net := w.listen(20000)
+
+proc check(name, good, detail) {
+    if good {
+        emit f"ok {name}"
+    } else {
+        emit f"FAIL {name}: {detail}"
+    }
+    return good
+}
+
+# === One Connection =========================================================
+
+proc u32(v) { return v & 0xFFFFFFFF }
+
+proc diff(a, b) {
+    alloc d := u32(a - b)
+    if d >= 0x80000000 {
+        return d - 0x100000000
+    }
+    return d
+}
+
+alloc ports := {next: 30000}
+
+# Our end of a connection to port `port`. `seq` is the next byte we send and
+# `ack` the next one we expect.
+proc make(port) {
+    ports.next += 1
+    alloc iss := u32(0xFFFFFF00 + ports.next * 7)       # soon wraps around
+    return {port: port, me: ports.next, seq: iss, ack: 0, window: 65535, scale: 0, mss: 536, their_window: 0, iss: iss}
+}
+
+# Send a segment of c with exactly these numbers.
+proc raw(c, flags, seq, ack, data) {
+    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), u32(ack), flags, c.window, NONE, data)))
+}
+
+proc send(c, flags, data) {
+    raw(c, flags, c.seq, c.ack, data)
+    c.seq := u32(c.seq + length(data) + (flags & 1))
+    return none
+}
+
+# The next segment from the other end of c, or none.
+proc next(c, ms) {
+    alloc r := net.expect(proc(r) { return r.kind == "tcp" and r.dport == c.me and r.sport == c.port }, ms)
+    if r != none {
+        c.their_window := r.window << c.scale
+        if r.bad != "" {
+            check("every segment is well formed", false, r.bad)
+        }
+    }
+    return r
+}
+
+proc send_syn(c, options) {
+    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, c.seq, 0, SYN, c.window, options, NONE)))
+}
+
+# Read the options of a SYN: {mss, scale}, with 0 and -1 for those not there.
+proc syn_options(b) {
+    alloc o := {mss: 0, scale: -1}
+    alloc i := 0
+    loop i < length(b) and b[i] != 0 {
+        if b[i] == 1 {
+            i += 1
+            continue
+        }
+        if b[i] == 2 { o.mss := w.r16(b, i + 2) }
+        if b[i] == 3 { o.scale := b[i + 2] }
+        i += b[i + 1]
+    }
+    return o
+}
+
+proc take_syn(c, r) {
+    c.ack := u32(r.seq + 1)
+    alloc o := syn_options(r.options)
+    if o.scale >= 0 { c.scale := o.scale }
+    return o
+}
+
+# Open a connection to the echo. Returns none when that did not work.
+proc open(options) {
+    alloc c := make(7)
+    send_syn(c, options)
+    alloc r := next(c, 2500)
+    if r == none or r.flags != SYN | ACK or r.ack != u32(c.seq + 1) {
+        return none
+    }
+    c.options := take_syn(c, r)
+    c.their_iss := r.seq
+    c.seq := u32(c.seq + 1)
+    raw(c, ACK, c.seq, c.ack, NONE)
+    return c
+}
+
+# Read `n` bytes in order, or up to the end, and acknowledge them.
+proc read(c, n, ms) {
+    alloc got := NONE
+    alloc until := time_ms() + ms
+    loop length(got) < n and time_ms() < until {
+        alloc r := next(c, until - time_ms())
+        if r == none {
+            break
+        }
+        if r.flags & RST != 0 {
+            c.reset := true
+            break
+        }
+        if length(r.data) > 0 or r.flags & FIN != 0 {
+            alloc off := diff(c.ack, r.seq)
+            if off >= 0 and off < length(r.data) {
+                got := got + r.data[off:]
+                c.ack := u32(r.seq + length(r.data))
+            }
+            if r.flags & FIN != 0 and c.ack == u32(r.seq + length(r.data)) {
+                c.ack := u32(c.ack + 1)
+                c.ended := true
+            }
+            raw(c, ACK, c.seq, c.ack, NONE)
+            if has_key(c, "ended") {
+                break
+            }
+        }
+    }
+    return got
+}
+
+# Whether the echo still works on c.
+proc alive(c) {
+    alloc data := w.pattern(50, c.seq & 255)
+    send(c, ACK | PSH, data)
+    return read(c, 50, 2000) == data
+}
+
+# End it, politely.
+proc finish(c) {
+    send(c, ACK | FIN, NONE)
+    read(c, 1, 500)
+    return none
+}
+
+# Wait for silence on the wire.
+proc drain(ms) {
+    loop net.recv(ms) != none { }
+    return none
+}
+
+# === Opening ================================================================
+
+proc test_open() {
+    alloc c := open(MSS_SCALE)
+    if not check("takes a call", c != none, "no SYN+ACK") {
+        return false
+    }
+    check("tells its segment size and window scale", c.options.mss == 1460 and c.options.scale > 0, f"{c.options}")
+    check("sends back what it gets", alive(c), "it did not")
+    finish(c)
+
+    alloc isns := []
+    for i in 0..8 {
+        c := open(MSS_SCALE)
+        isns := isns + [c.their_iss]
+        raw(c, RST, c.seq, 0, NONE)
+    }
+    alloc near := 0
+    for i in 1..8 {
+        alloc d := diff(isns[i], isns[i - 1])
+        if d > -1000000 and d < 1000000 { near += 1 }
+    }
+    check("starts every connection at an unpredictable number", near < 2, f"{isns}")
+
+    c := open(NONE)
+    check("does not shift windows for who does not ask for it", c != none and c.options.scale == -1, "it did")
+    alloc data := w.pattern(1400, 3)
+    send(c, ACK, data)
+    alloc r := none
+    alloc biggest := 0
+    alloc got := NONE
+    loop length(got) < 1400 {
+        r := next(c, 2000)
+        if r == none { break }
+        if length(r.data) > biggest { biggest := length(r.data) }
+        if r.seq == c.ack {
+            got := got + r.data
+            c.ack := u32(c.ack + length(r.data))
+        }
+        raw(c, ACK, c.seq, c.ack, NONE)
+    }
+    check("keeps to 536 bytes a segment for who names no size", got == data and biggest == 536, f"{biggest}")
+    finish(c)
+
+    # The SYN+ACK gets lost, and then our SYN comes twice.
+    c := make(7)
+    send_syn(c, MSS_SCALE)
+    alloc a := next(c, 2000)
+    alloc b := next(c, 2500)
+    send_syn(c, MSS_SCALE)
+    alloc d := next(c, 500)
+    check("repeats a lost SYN+ACK, always with the same number", a != none and b != none and d != none and a.seq == b.seq and b.seq == d.seq and d.flags == SYN | ACK, f"{a != none} {b != none} {d != none}")
+    raw(c, RST, c.seq + 1, 0, NONE)
+
+    # A wrong answer to its SYN+ACK.
+    c := make(7)
+    send_syn(c, MSS_SCALE)
+    a := next(c, 2000)
+    raw(c, ACK, c.seq + 1, a.seq + 5, NONE)
+    b := next(c, 500)
+    check("refuses a guessed answer to its SYN+ACK", b != none and b.flags & RST != 0 and b.seq == u32(a.seq + 5), "no reset")
+    raw(c, RST, c.seq + 1, 0, NONE)
+    return true
+}
+
+proc test_refuse() {
+    alloc c := make(81)
+    send_syn(c, MSS_SCALE)
+    alloc r := next(c, 1000)
+    check("refuses calls to a port nobody listens on", r != none and r.flags == RST | ACK and r.ack == u32(c.seq + 1) and r.seq == 0, "no or a wrong reset")
+    raw(c, ACK, c.seq, 12345, w.pattern(5, 1))
+    r := next(c, 1000)
+    check("refuses segments of no connection", r != none and r.flags == RST and r.seq == 12345, "no or a wrong reset")
+    raw(c, RST, c.seq, 0, NONE)
+    raw(c, RST | ACK, c.seq, 1, NONE)
+    check("never answers a reset", next(c, 200) == none, "it did")
+    return none
+}
+
+# === Data That Arrives in Disorder ==========================================
+
+proc test_order() {
+    alloc c := open(MSS_SCALE)
+    alloc data := w.pattern(400, 1)
+    alloc s := c.seq
+    raw(c, ACK, s + 300, c.ack, data[300:400])
+    alloc r := next(c, 500)
+    check("asks at once for what is missing", r != none and r.ack == s and length(r.data) == 0, "no duplicate acknowledgement")
+    raw(c, ACK, s + 100, c.ack, data[100:200])
+    raw(c, ACK, s + 50, c.ack, data[50:150])
+    raw(c, ACK, s + 180, c.ack, data[180:310])
+    raw(c, ACK, s, c.ack, data[0:60])
+    raw(c, ACK, s, c.ack, data[0:200])
+    c.seq := u32(s + 400)
+    alloc got := read(c, 400, 2000)
+    check("puts overlapping and repeated segments together", got == data, f"{length(got)} bytes")
+
+    # More holes than it has room to remember, from the back to the front.
+    s := c.seq
+    data := w.pattern(1000, 7)
+    alloc i := 18
+    loop i >= 0 {
+        raw(c, ACK, s + i * 50, c.ack, data[i * 50:i * 50 + 25])
+        i -= 2
+    }
+    i := 0
+    loop i < 1000 {
+        raw(c, ACK, s + i, c.ack, data[i:i + 100])
+        i += 100
+    }
+    c.seq := u32(s + 1000)
+    got := read(c, 1000, 2000)
+    check("copes with more holes than it remembers", got == data, f"{length(got)} bytes")
+
+    # The end comes before the data does.
+    s := c.seq
+    data := w.pattern(200, 9)
+    raw(c, ACK | FIN, s + 100, c.ack, data[100:200])
+    raw(c, ACK, s, c.ack, data[0:100])
+    c.seq := u32(s + 201)
+    got := read(c, 200, 2000)
+    if not has_key(c, "ended") { read(c, 1, 1000) }
+    check("waits for the data before the end", got == data and has_key(c, "ended"), f"{length(got)} bytes")
+    r := none
+    raw(c, ACK, c.seq, c.ack, NONE)
+    r := next(c, 1000)
+    check("forgets a connection both sides have ended", r != none and r.flags & RST != 0, "no reset")
+    return none
+}
+
+# The other end did not hear any acknowledgement, and sends everything again.
+proc test_old_data() {
+    alloc c := open(MSS_SCALE)
+    alloc data := w.pattern(1000, 12)
+    send(c, ACK, data)
+    read(c, 1000, 2000)
+    drain(100)
+    alloc answers := 0
+    alloc i := 0
+    loop i < 300 {
+        raw(c, ACK, c.seq - 1000, c.ack, data)
+        i += 1
+        if i % 20 == 0 {
+            loop answers < i {
+                alloc r := next(c, 300)
+                if r == none { break }
+                if r.flags == ACK and r.ack == c.seq { answers += 1 }
+            }
+        }
+    }
+    check("answers old data every time", answers == 300 and alive(c), f"{answers} of 300")
+    finish(c)
+    return none
+}
+
+# === Sending ================================================================
+
+proc test_resend() {
+    alloc c := open(MSS_SCALE)
+    alloc data := w.pattern(100, 5)
+    send(c, ACK | PSH, data)
+    alloc times := []
+    loop length(times) < 4 {
+        alloc r := next(c, 4000)
+        if r == none { break }
+        if length(r.data) == 100 and r.seq == c.ack and r.data == data {
+            times := times + [time_ms()]
+        }
+    }
+    alloc good := length(times) == 4
+    if good {
+        good := times[1] - times[0] >= 150 and times[3] - times[2] > times[2] - times[1] + 100
+    }
+    check("repeats what is not acknowledged, less and less often", good, f"{times}")
+    c.ack := u32(c.ack + 100)
+    raw(c, ACK, c.seq, c.ack, NONE)
+    check("goes on after that", alive(c), "it did not")
+
+    finish(c)
+
+    # A lost segment, which three more behind it give away.
+    c := open(MSS_SCALE)
+    data := w.pattern(8 * 1460, 2)
+    alloc i := 0
+    alloc first := c.ack
+    loop i < 8 {
+        send(c, ACK, data[i * 1460:i * 1460 + 1460])
+        i += 1
+    }
+    alloc segs := 0
+    alloc t0 := 0
+    alloc again := none
+    loop again == none {
+        alloc r := next(c, 1000)
+        if r == none { break }
+        if length(r.data) > 0 {
+            if r.seq == first {
+                if t0 == 0 { t0 := time_ms() } else { again := time_ms() - t0 }
+            } else {
+                segs += 1
+                raw(c, ACK, c.seq, first, NONE)
+            }
+        }
+    }
+    check("repeats a lost segment after three signs of it", again != none and again < 180 and segs >= 3, f"{again} ms, {segs} segments")
+    alloc got := read(c, length(data), 5000)
+    check("and the rest arrives", got == data, f"{length(got)} of {length(data)} bytes")
+    finish(c)
+
+    # Nothing is acknowledged: how much does it send at first?
+    c := open(MSS_SCALE)
+    i := 0
+    loop i < 30 {
+        send(c, ACK, w.pattern(1460, i))
+        i += 1
+    }
+    alloc high := c.ack
+    alloc until := time_ms() + 150
+    loop time_ms() < until {
+        alloc r := next(c, 50)
+        if r != none {
+            if diff(r.seq + length(r.data), high) > 0 { high := u32(r.seq + length(r.data)) }
+        }
+    }
+    alloc out := diff(high, c.ack)
+    check("starts with no more than ten segments", out > 1460 and out <= 14600, f"{out} bytes")
+    got := read(c, 30 * 1460, 8000)
+    check("and speeds up as they arrive", length(got) == 30 * 1460, f"{length(got)} bytes")
+    finish(c)
+    return none
+}
+
+# === Windows ================================================================
+
+proc test_windows() {
+    # We have no room: it may only ask now and then.
+    alloc c := open(MSS_SCALE)
+    c.window := 0
+    alloc data := w.pattern(3000, 4)
+    send(c, ACK, data[0:1460])
+    send(c, ACK, data[1460:2920])
+    send(c, ACK, data[2920:])
+    alloc n := 0
+    alloc most := 0
+    alloc until := time_ms() + 1500
+    loop time_ms() < until {
+        alloc r := next(c, 100)
+        if r != none {
+            if length(r.data) > 0 {
+                n += 1
+                if length(r.data) > most { most := length(r.data) }
+                raw(c, ACK, c.seq, c.ack, NONE)
+            }
+        }
+    }
+    check("only asks from time to time while there is no room", n >= 2 and n <= 10 and most == 1, f"{n} segments of up to {most} bytes")
+    c.window := 65535
+    raw(c, ACK, c.seq, c.ack, NONE)
+    alloc t0 := time_ms()
+    alloc got := read(c, 3000, 5000)
+    alloc took := time_ms() - t0
+    check("goes on when there is room", got == data and took < 1000, f"{length(got)} bytes in {took} ms")
+
+    # It has no room: nobody reads the echo, so it stops reading as well.
+    c.window := 0
+    raw(c, ACK, c.seq, c.ack, NONE)
+    alloc s := c.seq
+    alloc edge := s
+    alloc acked := s
+    alloc sent := 0
+    alloc all := w.pattern(300000, 8)
+    alloc idle := 0
+    c.their_window := 65535
+    edge := u32(s + 65535)
+    loop idle < 10 and sent < 300000 {
+        loop sent + 1460 <= diff(edge, s) and sent + 1460 <= 300000 and sent - diff(acked, s) < 30000 {
+            raw(c, ACK, s + sent, c.ack, all[sent:sent + 1460])
+            sent += 1460
+        }
+        alloc r := next(c, 60)
+        if r == none {
+            idle += 1
+        } else {
+            if diff(r.ack, acked) > 0 {
+                acked := r.ack
+                idle := 0
+            }
+            if diff(r.ack + c.their_window, edge) > 0 { edge := u32(r.ack + c.their_window) }
+        }
+    }
+    alloc room := diff(edge, s) - diff(acked, s)
+    check("closes its window when nobody reads", room < 1460 and sent > 131072 and sent < 260000, f"{sent} bytes sent, {room} left")
+    # Beyond the window.
+    raw(c, ACK, s + diff(edge, s), c.ack, w.pattern(100, 1))
+    alloc r := next(c, 1000)
+    check("does not take what is beyond the window", r != none and diff(r.ack, edge) <= 0, "no answer")
+    c.seq := u32(s + sent)
+    c.window := 65535
+    raw(c, ACK, c.seq, c.ack, NONE)
+    got := read(c, sent, 10000)
+    check("nothing is lost behind a closed window", got == all[0:sent], f"{length(got)} of {sent} bytes")
+    drain(200)
+    check("and it opens the window again", alive(c) and c.their_window > 60000, f"{c.their_window}")
+    finish(c)
+
+    # Without window scaling the window cannot get any larger, so there is
+    # nothing to say each time the echo has read something.
+    c := open(to_bytes([2, 4, 5, 180]))
+    alloc bare := 0
+    alloc i := 0
+    loop i < 10 {
+        send(c, ACK | PSH, data[0:1000])
+        alloc have := 0
+        loop have < 1000 {
+            alloc r := next(c, 1000)
+            if r == none { break }
+            if length(r.data) == 0 { bare += 1 }
+            have += length(r.data)
+            c.ack := u32(c.ack + length(r.data))
+        }
+        raw(c, ACK, c.seq, c.ack, NONE)
+        i += 1
+    }
+    check("does not repeat an acknowledgement for every read", bare == 0 and alive(c), f"{bare} of them")
+    finish(c)
+    return none
+}
+
+# === Forged Segments ========================================================
+
+proc test_forged() {
+    alloc c := open(MSS_SCALE)
+    raw(c, RST, c.seq + 100, 0, NONE)
+    alloc r := next(c, 500)
+    check("questions a reset that only guesses the number", r != none and r.flags == ACK and r.ack == c.seq, "no challenge")
+    raw(c, RST, c.seq - 1, 0, NONE)
+    raw(c, RST, c.seq + 10000000, 0, NONE)
+    raw(c, SYN, c.seq + 5, 0, NONE)
+    raw(c, SYN | ACK, c.seq, c.ack, NONE)
+    raw(c, ACK, c.seq, c.ack + 5000, w.pattern(10, 1))
+    raw(c, ACK, c.seq, c.ack - 1000000000, w.pattern(10, 1))
+    raw(c, 0, c.seq, c.ack, w.pattern(10, 1))
+    raw(c, ACK, c.seq + 5000000, c.ack, w.pattern(10, 1))
+    raw(c, ACK, c.seq - 5000000, c.ack, w.pattern(10, 1))
+    # The right numbers, but damaged on the way, or cut off.
+    alloc t := w.tcp(ME, OS_IP, c.me, c.port, c.seq, c.ack, ACK, 65535, NONE, w.pattern(20, 1))
+    alloc bad := t[:]
+    bad[30] := bad[30] ^ 1
+    net.send_ip(w.ip(ME, OS_IP, w.P_TCP, bad))
+    net.send_ip(w.ip(ME, OS_IP, w.P_TCP, t[0:19]))
+    bad := t[:]
+    bad[12] := 0xF0
+    bad := w.put16(bad, 16, 0)
+    net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.put16(bad, 16, w.sum16(w.pseudo(ME, OS_IP, w.P_TCP, length(bad)) + bad))))
+    drain(100)
+    check("lives through forged and damaged segments", alive(c), "the connection is gone or got wrong data")
+    raw(c, RST, c.seq, 0, NONE)
+    raw(c, ACK, c.seq, c.ack, NONE)
+    r := next(c, 1000)
+    check("believes a reset with the right number", r != none and r.flags & RST != 0, "the connection is still there")
+    return none
+}
+
+proc test_flood() {
+    alloc c := open(MSS_SCALE)
+    # Calls from machines that do not exist, and from here without an answer.
+    alloc i := 0
+    loop i < 400 {
+        alloc from := ME
+        if i % 2 == 0 { from := 0x0A000000 + i }
+        net.send_ip(w.ip(from, OS_IP, w.P_TCP, w.tcp(from, OS_IP, 1000 + i, 7, i * 1000, 0, SYN, 1000, NONE, NONE)))
+        if i % 20 == 0 { drain(1) }
+        i += 1
+    }
+    alloc d := none
+    alloc tries := 0
+    loop d == none and tries < 3 {
+        d := open(MSS_SCALE)
+        tries += 1
+    }
+    check("still takes calls during a flood of forged ones", d != none, "it does not")
+    check("and keeps the connections it has", alive(c), "it does not")
+    if d != none {
+        check("and the new one works", alive(d), "it does not")
+        finish(d)
+    }
+    finish(c)
+    return none
+}
+
+# === Ending =================================================================
+
+proc test_end() {
+    alloc c := open(MSS_SCALE)
+    alloc data := w.pattern(5000, 6)
+    send(c, ACK, data[0:1400])
+    send(c, ACK, data[1400:2800])
+    send(c, ACK, data[2800:4200])
+    send(c, ACK | FIN, data[4200:])
+    alloc got := NONE
+    alloc fin := none
+    alloc again := 0
+    loop again < 2 {
+        alloc r := next(c, 3000)
+        if r == none { break }
+        if r.seq == c.ack and length(r.data) > 0 {
+            got := got + r.data
+            c.ack := u32(c.ack + length(r.data))
+            raw(c, ACK, c.seq, c.ack, NONE)
+        }
+        if r.flags & FIN != 0 {
+            again += 1                      # and we say nothing about it
+        }
+    }
+    check("sends everything back before it ends", got == data, f"{length(got)} bytes")
+    check("repeats the end until it is acknowledged", again == 2, f"{again} times")
+    c.ack := u32(c.ack + 1)
+    raw(c, ACK, c.seq, c.ack, NONE)
+    raw(c, ACK, c.seq, c.ack, NONE)
+    alloc r := next(c, 1000)
+    check("and is gone after that", r != none and r.flags & RST != 0, "no reset")
+    return none
+}
+
+# === Calls the Other Way ====================================================
+
+# Make it call us. Returns our end, which has not answered yet.
+proc called() {
+    alloc c := make(0)
+    net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 5555, 8, w.be16(c.me))))
+    alloc r := net.expect(proc(r) { return r.kind == "tcp" and r.dport == c.me }, 2000)
+    if r == none or r.flags != SYN {
+        return none
+    }
+    c.port := r.sport
+    c.first := r
+    c.options := take_syn(c, r)
+    return c
+}
+
+proc answer(c, flags, seq, ack) {
+    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), u32(ack), flags, 65535, MSS_SCALE, NONE)))
+}
+
+proc test_call() {
+    alloc c := called()
+    if not check("calls", c != none, "no SYN") {
+        return none
+    }
+    check("tells its segment size and window scale when it calls", c.options.mss == 1460 and c.options.scale > 0, f"{c.options}")
+    # Wrong answers, then none, then the right one.
+    raw(c, RST | ACK, 0, c.ack + 1, NONE)
+    raw(c, RST, 0, 0, NONE)
+    answer(c, SYN | ACK, c.seq, c.ack + 1)
+    alloc r := next(c, 500)
+    check("does not take the answer to another call", r != none and r.flags == RST and r.seq == u32(c.ack + 1), "no reset")
+    r := next(c, 2500)
+    check("calls again when nobody answers", r != none and r.flags == SYN and r.seq == c.first.seq, "no second SYN")
+    answer(c, SYN | ACK, c.seq, c.ack)
+    c.seq := u32(c.seq + 1)
+    r := next(c, 1000)
+    check("completes the call", r != none and r.flags == ACK and r.ack == c.seq and r.seq == c.ack, "no ACK")
+    check("and it works", alive(c), "it does not")
+    finish(c)
+
+    c := called()
+    raw(c, RST | ACK, 0, c.ack, NONE)
+    r := next(c, 1500)
+    check("gives up when refused", r == none, "it goes on")
+
+    # Both call at the same moment.
+    c := called()
+    answer(c, SYN, c.seq, 0)
+    r := next(c, 1000)
+    check("answers a call that crosses its own", r != none and r.flags == SYN | ACK and r.seq == c.first.seq and r.ack == u32(c.seq + 1), "no SYN+ACK")
+    answer(c, SYN | ACK, c.seq, c.ack)
+    c.seq := u32(c.seq + 1)
+    drain(100)
+    check("and that works too", alive(c), "it does not")
+    finish(c)
+    return none
+}
+
+# === A Bad Line =============================================================
+
+alloc rng := {s: 20261225}
+proc rand(n) {
+    rng.s := (rng.s * 1103515245 + 12345) & 0x7FFFFFFF
+    return (rng.s >> 8) % n
+}
+
+# Send `total` bytes through the echo over a line that loses, repeats and
+# swaps segments in both directions.
+proc test_bad_line(total) {
+    alloc c := open(MSS_SCALE)
+    alloc data := w.pattern(total, 11)
+    alloc base := c.seq
+    alloc una := 0
+    alloc nxt := 0
+    alloc high := 65535
+    alloc got := NONE
+    alloc parts := {}                       # what came too early, by number
+    alloc held := none
+    alloc last := time_ms()
+    alloc lost := 0
+    alloc start := time_ms()
+
+    proc out(f) {
+        alloc r := rand(100)
+        if r < 4 {
+            lost += 1
+            return none
+        }
+        if r < 8 and held == none {
+            held := f
+            return none
+        }
+        net.send(f)
+        if r < 11 { net.send(f) }
+        if held != none {
+            alloc h := held
+            held := none
+            net.send(h)
+        }
+        return none
+    }
+    proc seg(seq, d) {
+        return out(w.eth(net.me.os_mac, w.PEER_MAC, w.T_IP, w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), c.ack, ACK, 65535, NONE, d))))
+    }
+
+    loop (length(got) < total or una < total) and time_ms() - start < 60000 {
+        loop nxt < total and nxt < una + 24000 and nxt + 1000 <= high {
+            alloc n := 1000
+            if nxt + n > total { n := total - nxt }
+            seg(base + nxt, data[nxt:nxt + n])
+            nxt += n
+        }
+        alloc r := next(c, 20)
+        if r != none {
+            if rand(100) < 4 {
+                lost += 1
+                continue
+            }
+            if r.flags & RST != 0 { break }
+            alloc a := diff(r.ack, base)
+            if a > una {
+                una := a
+                last := time_ms()
+            }
+            if a + c.their_window > high { high := a + c.their_window }
+            if length(r.data) > 0 {
+                alloc off := diff(r.seq, c.ack)
+                if off > 0 {
+                    parts["" + (length(got) + off)] := r.data
+                } elif off + length(r.data) > 0 {
+                    got := got + r.data[0 - off:]
+                    loop has_key(parts, "" + length(got)) {
+                        got := got + parts["" + length(got)]
+                    }
+                    c.ack := u32(c.their_iss + 1 + length(got))
+                }
+                seg(base + nxt, NONE)
+            }
+        }
+        if time_ms() - last > 250 {
+            nxt := una                      # go back
+            last := time_ms()
+        }
+    }
+    alloc took := time_ms() - start
+    check(f"{total // 1024} KiB there and back over a line that loses 4 of 100", got == data and una == total, f"{length(got)} back, {una} of {total} there, {took} ms, {lost} lost")
+    c.seq := u32(base + total)
+    drain(100)
+    finish(c)
+    return none
+}
+
+# Segments with a few bytes changed and the checksum made right again.
+proc test_fuzz(count) {
+    alloc c := open(MSS_SCALE)
+    alloc other := open(MSS_SCALE)
+    for n in 0..count {
+        alloc flags := [ACK, ACK, ACK | PSH, SYN, ACK | FIN, RST, SYN | ACK][rand(7)]
+        alloc options := [NONE, MSS_SCALE][rand(2)]
+        alloc t := w.tcp(ME, OS_IP, c.me, c.port, u32(c.seq + rand(3000) - 1500), c.ack, flags, rand(65536), options, w.pattern(rand(200), 1))
+        for i in 0..rand(4) {
+            # The ports stay, or most would only be refused.
+            t[4 + rand(length(t) - 4)] := rand(256)
+        }
+        t := w.put16(t, 16, 0)
+        net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.put16(t, 16, w.sum16(w.pseudo(ME, OS_IP, w.P_TCP, length(t)) + t))))
+        if n % 50 == 0 {
+            loop net.recv(0) != none { }
+        }
+        if n % 200 == 199 {
+            # Most connections do not live long here. A call must not get lost
+            # because the card is still full of these.
+            drain(20)
+            c := open(MSS_SCALE)
+            if c == none {
+                return check("takes calls between random segments", false, f"not after {n}")
+            }
+        }
+    }
+    drain(200)
+    check(f"another connection lives through {count} random segments", alive(other), "it did not")
+    finish(other)
+    return none
+}
+
+proc main() {
+    if w.give_address(net, ME, OS_IP) {
+        net.me.answers_for := [ME]
+        drain(300)
+        if test_open() {
+            test_refuse()
+            test_order()
+            test_old_data()
+            test_resend()
+            test_windows()
+            test_forged()
+            test_end()
+            test_call()
+            test_flood()
+            test_bad_line(400000)
+            test_fuzz(4000)
+        }
+    } else {
+        check("takes an address", false, "it did not")
+    }
+    emit "done"
+    return none
+}
+main()

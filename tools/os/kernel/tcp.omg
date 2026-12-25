@@ -1,0 +1,1663 @@
+# tools/os/kernel/tcp.omg
+#
+# TCP (RFC 9293), with retransmission timing from RFC 6298, congestion control
+# from RFC 5681 and 6582 (NewReno), window scaling from RFC 7323, and the
+# defences against forged packets of RFC 5961.
+#
+# A connection is a socket of ip.omg with more fields. Packets, timers and the
+# procs that tasks call all work on it under net_lock, and all of them end in
+# tcp_output, which looks at the connection and sends what is due: data, the
+# end of the stream, an acknowledgement, or nothing.
+#
+# Data that is out of order goes straight to its place in the receive buffer,
+# and a short list remembers which parts are there.
+#
+# Left out so far: selective acknowledgements, time stamps, keep-alives and
+# urgent data.
+
+# === Socket Fields (from 64 on; see SK_* in ip.omg) =========================
+
+alloc SK_TCP            := 2
+
+alloc TK_STATE          := 64
+alloc TK_LIP            := 72
+alloc TK_RIP            := 80
+alloc TK_RPORT          := 88
+alloc TK_ERROR          := 96              # why it ended, once
+alloc TK_DETACHED       := 104             # 1: no task holds it any more
+alloc TK_PARENT         := 112             # the listening socket it came from
+alloc TK_BACKLOG        := 120             # listening: how many may wait
+alloc TK_READY          := 128             # 1: waits to be accepted
+alloc TK_BORN           := 136             # order of arrival
+
+# Sending. The buffer starts at SND_UNA; TX_LEN bytes are in it, sent or not.
+alloc TK_TX_BUF         := 144
+alloc TK_TX_START       := 152
+alloc TK_TX_LEN         := 160
+alloc TK_SND_UNA        := 168             # oldest byte not acknowledged
+alloc TK_SND_NXT        := 176             # next byte to send
+alloc TK_SND_MAX        := 184             # highest ever sent, + 1
+alloc TK_SND_WND        := 192
+alloc TK_SND_WND_MAX    := 200
+alloc TK_SND_WL1        := 208             # the packet that last set SND_WND
+alloc TK_SND_WL2        := 216
+alloc TK_SND_SCALE      := 224
+alloc TK_MSS            := 232
+alloc TK_FIN            := 240             # 1: end the stream after the data
+alloc TK_NODELAY        := 248
+
+# Receiving. RX_LEN bytes from RX_START on are in order and wait to be read.
+alloc TK_RX_BUF         := 256
+alloc TK_RX_START       := 264
+alloc TK_RX_LEN         := 272
+alloc TK_RCV_NXT        := 280             # next byte expected
+alloc TK_RCV_ADV        := 288             # right edge of the window we told
+alloc TK_RCV_SCALE      := 296
+alloc TK_RCV_FIN        := 304             # where the stream ends, or -1
+alloc TK_EOF            := 312             # 1: the end has been reached
+alloc TK_GAPS           := 320             # parts beyond a gap: count, then
+alloc TK_PARTS          := 328             # TCP_PARTS pairs of from, to
+
+# Timers, in ticks; 0 is off.
+alloc TK_RTX_AT         := 392
+alloc TK_RTX_TRIES      := 400
+alloc TK_RTO            := 408
+alloc TK_SRTT           := 416             # times 8
+alloc TK_RTTVAR         := 424             # times 4
+alloc TK_RTT_SEQ        := 432             # the byte being timed, or -1
+alloc TK_RTT_FROM       := 440
+alloc TK_ACK_AT         := 448             # a delayed acknowledgement
+alloc TK_ACK_NOW        := 456
+alloc TK_END_AT         := 464             # when to forget the connection
+
+# Congestion control.
+alloc TK_CWND           := 472
+alloc TK_SSTHRESH       := 480
+alloc TK_DUPACKS        := 488
+alloc TK_RECOVER        := 496             # in fast recovery up to here, or -1
+alloc TK_ISS            := 504             # the last field: SK_SIZE is 512
+
+alloc TCP_PARTS         := 4
+
+# === States and Limits ======================================================
+
+alloc TS_CLOSED         := 0
+alloc TS_LISTEN         := 1
+alloc TS_SYN_SENT       := 2
+alloc TS_SYN_RCVD       := 3
+alloc TS_ESTABLISHED    := 4
+alloc TS_FIN_WAIT1      := 5
+alloc TS_FIN_WAIT2      := 6
+alloc TS_CLOSE_WAIT     := 7
+alloc TS_CLOSING        := 8
+alloc TS_LAST_ACK       := 9
+alloc TS_TIME_WAIT      := 10
+
+alloc TF_FIN            := 1
+alloc TF_SYN            := 2
+alloc TF_RST            := 4
+alloc TF_PSH            := 8
+alloc TF_ACK            := 16
+
+alloc TCP_HDR           := 20
+alloc TCP_TX_SIZE       := 65536           # both powers of two
+alloc TCP_RX_SIZE       := 131072
+alloc TCP_RX_SCALE      := 2
+alloc TCP_MSS           := 1460
+alloc TCP_MSS_DEFAULT   := 536             # when the other side says nothing
+alloc TCP_RTO_FIRST     := 100             # ticks of 10 ms
+alloc TCP_RTO_MIN       := 20
+alloc TCP_RTO_MAX       := 6000
+alloc TCP_TRIES_SYN     := 5
+alloc TCP_TRIES         := 12
+alloc TCP_ACK_DELAY     := 4
+alloc TCP_TIME_WAIT     := 6000
+alloc TCP_SILENT_MAX    := 16              # half open, for each listening socket
+
+alloc NET_EPIPE         := -32
+alloc NET_EINPROGRESS   := -115
+alloc NET_EISCONN       := -106
+alloc NET_ENOTCONN      := -107
+alloc NET_ECONNRESET    := -104
+
+alloc tcp_born          := 0
+alloc tcp_stalled       := 0               # 1: something did not fit the card's queue
+alloc tcp_segs_in       := 0
+alloc tcp_segs_out      := 0
+alloc tcp_retransmits   := 0
+alloc tcp_bad           := 0
+alloc tcp_challenges    := 0               # left in this second
+alloc tcp_challenge_at  := 0
+
+# The segment being looked at.
+alloc sg_src            := 0
+alloc sg_dst            := 0
+alloc sg_sport          := 0
+alloc sg_dport          := 0
+alloc sg_seq            := 0
+alloc sg_ack            := 0
+alloc sg_flags          := 0
+alloc sg_window         := 0
+alloc sg_data           := 0
+alloc sg_len            := 0
+alloc sg_mss            := 0
+alloc sg_scale          := 0               # -1: the option was not there
+
+# === Arithmetic on Sequence Numbers =========================================
+
+proc seq_add(a, n) {
+    return (a + n) & 0xFFFFFFFF
+}
+
+# How far a is ahead of b: negative when it is behind.
+proc seq_diff(a, b) {
+    alloc d := (a - b) & 0xFFFFFFFF
+    if d >= 0x80000000 {
+        return d - 0x100000000
+    }
+    return d
+}
+
+proc min2(a, b) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+proc max2(a, b) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+# === Ring Buffers ===========================================================
+
+proc ring_put(buf, size, at, src, len) {
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    __memcpy(buf + at, src, first)
+    if len > first {
+        __memcpy(buf, src + first, len - first)
+    }
+    return 0
+}
+
+proc ring_get(buf, size, at, dst, len) {
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    __memcpy(dst, buf + at, first)
+    if len > first {
+        __memcpy(dst + first, buf, len - first)
+    }
+    return 0
+}
+
+# === Sockets ================================================================
+
+proc tk(sk, field) {
+    return __peek64(sk + field)
+}
+
+proc tk_set(sk, field, v) {
+    __poke64(sk + field, v)
+    return 0
+}
+
+proc tcp_new() {
+    alloc sk := sk_new(SK_TCP)
+    if sk == 0 {
+        # Connections that only wait for stragglers make room.
+        alloc oldest := 0
+        alloc i := 0
+        loop i < SK_MAX {
+            alloc s := __peek64(sk_table + i * 8)
+            if s != 0 {
+                if tk(s, SK_KIND) == SK_TCP and tk(s, TK_STATE) == TS_TIME_WAIT and tk(s, TK_DETACHED) != 0 {
+                    if oldest == 0 {
+                        oldest := s
+                    } elif tk(s, TK_END_AT) < tk(oldest, TK_END_AT) {
+                        oldest := s
+                    }
+                }
+            }
+            i += 1
+        }
+        if oldest == 0 {
+            return 0
+        }
+        tcp_destroy(oldest)
+        sk := sk_new(SK_TCP)
+        if sk == 0 {
+            return 0
+        }
+    }
+    tcp_born += 1
+    tk_set(sk, TK_BORN, tcp_born)
+    tk_set(sk, TK_MSS, TCP_MSS_DEFAULT)
+    tk_set(sk, TK_RTO, TCP_RTO_FIRST)
+    tk_set(sk, TK_RTT_SEQ, -1)
+    tk_set(sk, TK_RCV_FIN, -1)
+    tk_set(sk, TK_RECOVER, -1)
+    return sk
+}
+
+# The buffers come only when the other side has shown that it is there.
+proc tcp_buffers(sk) {
+    if tk(sk, TK_TX_BUF) == 0 {
+        tk_set(sk, TK_TX_BUF, kmalloc(TCP_TX_SIZE))
+    }
+    if tk(sk, TK_RX_BUF) == 0 {
+        tk_set(sk, TK_RX_BUF, kmalloc(TCP_RX_SIZE))
+    }
+    return tk(sk, TK_TX_BUF) != 0 and tk(sk, TK_RX_BUF) != 0
+}
+
+proc tcp_free_buffers(sk) {
+    kfree(tk(sk, TK_TX_BUF))
+    kfree(tk(sk, TK_RX_BUF))
+    tk_set(sk, TK_TX_BUF, 0)
+    tk_set(sk, TK_RX_BUF, 0)
+    tk_set(sk, TK_TX_LEN, 0)
+    return 0
+}
+
+proc tcp_destroy(sk) {
+    tcp_free_buffers(sk)
+    return sk_free(sk)
+}
+
+# The connection is over. A task that still holds the socket finds out why.
+proc tcp_end(sk, err) {
+    tk_set(sk, TK_STATE, TS_CLOSED)
+    tk_set(sk, TK_RTX_AT, 0)
+    tk_set(sk, TK_ACK_AT, 0)
+    tk_set(sk, TK_ACK_NOW, 0)
+    tk_set(sk, TK_END_AT, 0)
+    if err != 0 {
+        tk_set(sk, TK_ERROR, err)
+    }
+    net_event()
+    if tk(sk, TK_DETACHED) != 0 or tk(sk, TK_PARENT) != 0 {
+        tcp_destroy(sk)
+        return 0
+    }
+    # What has arrived can still be read.
+    kfree(tk(sk, TK_TX_BUF))
+    tk_set(sk, TK_TX_BUF, 0)
+    tk_set(sk, TK_TX_LEN, 0)
+    return 0
+}
+
+proc tcp_time_wait(sk) {
+    tk_set(sk, TK_STATE, TS_TIME_WAIT)
+    tk_set(sk, TK_RTX_AT, 0)
+    tk_set(sk, TK_END_AT, pit_ticks + TCP_TIME_WAIT)
+    if tk(sk, TK_DETACHED) != 0 {
+        tcp_free_buffers(sk)
+    }
+    return net_event()
+}
+
+# The connection a packet belongs to.
+proc tcp_find(lip, lport, rip, rport) {
+    alloc i := 0
+    loop i < SK_MAX {
+        alloc sk := __peek64(sk_table + i * 8)
+        if sk != 0 {
+            if tk(sk, SK_LPORT) == lport and tk(sk, TK_RPORT) == rport and tk(sk, SK_KIND) == SK_TCP {
+                if tk(sk, TK_RIP) == rip and tk(sk, TK_LIP) == lip and tk(sk, TK_STATE) > TS_LISTEN {
+                    return sk
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc tcp_find_listener(port) {
+    alloc i := 0
+    loop i < SK_MAX {
+        alloc sk := __peek64(sk_table + i * 8)
+        if sk != 0 {
+            if tk(sk, SK_LPORT) == port and tk(sk, SK_KIND) == SK_TCP and tk(sk, TK_STATE) == TS_LISTEN {
+                return sk
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# === Sending Packets ========================================================
+
+# How much room the receive buffer has.
+proc tcp_room(sk) {
+    return TCP_RX_SIZE - tk(sk, TK_RX_LEN)
+}
+
+# The window to tell the other side. Its right edge never moves back, and only
+# moves on by steps worth having.
+proc tcp_window(sk) {
+    alloc room := tcp_room(sk)
+    if tk(sk, TK_STATE) < TS_ESTABLISHED {
+        room := TCP_RX_SIZE
+    }
+    alloc told := seq_diff(tk(sk, TK_RCV_ADV), tk(sk, TK_RCV_NXT))
+    if told < 0 {
+        told := 0
+    }
+    if room < told + TCP_MSS {
+        room := told
+    }
+    return room
+}
+
+# Build and send one segment: `len` bytes of the send buffer from sequence
+# number `seq` on.
+proc tcp_segment(sk, seq, len, flags) {
+    alloc p := net_tx + IP_PAYLOAD
+    alloc hlen := TCP_HDR
+    put_be16(p, tk(sk, SK_LPORT))
+    put_be16(p + 2, tk(sk, TK_RPORT))
+    put_be32(p + 4, seq)
+    alloc window := tcp_window(sk)
+    if (flags & TF_ACK) != 0 {
+        put_be32(p + 8, tk(sk, TK_RCV_NXT))
+        tk_set(sk, TK_ACK_AT, 0)
+        tk_set(sk, TK_ACK_NOW, 0)
+    } else {
+        put_be32(p + 8, 0)
+    }
+    if (flags & TF_SYN) != 0 {
+        # Our segment size, and by how much windows are shifted. In an answer
+        # the second one is only there if the question had it.
+        put_be32(p + 20, 0x02040000 | TCP_MSS)
+        hlen := 24
+        if (flags & TF_ACK) == 0 or tk(sk, TK_RCV_SCALE) != 0 {
+            put_be32(p + 24, 0x01030300 | TCP_RX_SCALE)
+            hlen := 28
+        }
+        window := min2(window, 65535)
+        tk_set(sk, TK_RCV_ADV, seq_add(tk(sk, TK_RCV_NXT), window))
+        put_be16(p + 14, window)
+    } else {
+        alloc scale := tk(sk, TK_RCV_SCALE)
+        window := min2(window, 65535 << scale)
+        window := __lsr(window, scale)
+        put_be16(p + 14, window)
+        # Rounding must not move the edge back: what was allowed stays allowed.
+        alloc edge := seq_add(tk(sk, TK_RCV_NXT), window << scale)
+        if seq_diff(edge, tk(sk, TK_RCV_ADV)) > 0 {
+            tk_set(sk, TK_RCV_ADV, edge)
+        }
+    }
+    __poke8(p + 12, hlen << 2)
+    __poke8(p + 13, flags)
+    __poke32(p + 16, 0)
+    if len > 0 {
+        alloc at := tk(sk, TK_TX_START) + seq_diff(seq, tk(sk, TK_SND_UNA))
+        ring_get(tk(sk, TK_TX_BUF), TCP_TX_SIZE, at, p + hlen, len)
+    }
+    alloc total := hlen + len
+    alloc sum := net_sum_pseudo(tk(sk, TK_LIP), tk(sk, TK_RIP), IP_TCP, total)
+    __poke16(p + 16, net_sum_end(net_sum(sum, p, total)))
+    alloc r := ip_send(IP_TCP, tk(sk, TK_LIP), tk(sk, TK_RIP), total)
+    if r == NET_ENOBUFS {
+        # The queue is full. tcp_tick tries again very soon.
+        tcp_stalled := 1
+        if tk(sk, TK_STATE) >= TS_ESTABLISHED {
+            tk_set(sk, TK_ACK_NOW, 1)
+        }
+    } else {
+        tcp_segs_out += 1
+    }
+    return r
+}
+
+# Refuse the segment being looked at, on behalf of no connection.
+proc tcp_refuse() {
+    if (sg_flags & TF_RST) != 0 {
+        return 0
+    }
+    alloc p := net_tx + IP_PAYLOAD
+    __memset(p, 0, TCP_HDR)
+    put_be16(p, sg_dport)
+    put_be16(p + 2, sg_sport)
+    __poke8(p + 12, TCP_HDR << 2)
+    if (sg_flags & TF_ACK) != 0 {
+        put_be32(p + 4, sg_ack)
+        __poke8(p + 13, TF_RST)
+    } else {
+        alloc n := sg_len + ((sg_flags & TF_SYN) != 0) + ((sg_flags & TF_FIN) != 0)
+        put_be32(p + 8, seq_add(sg_seq, n))
+        __poke8(p + 13, TF_RST | TF_ACK)
+    }
+    alloc sum := net_sum_pseudo(sg_dst, sg_src, IP_TCP, TCP_HDR)
+    __poke16(p + 16, net_sum_end(net_sum(sum, p, TCP_HDR)))
+    tcp_segs_out += 1
+    return ip_send(IP_TCP, sg_dst, sg_src, TCP_HDR)
+}
+
+# Tell the other side that the connection is gone.
+proc tcp_reset(sk) {
+    return tcp_segment(sk, tk(sk, TK_SND_NXT), 0, TF_RST | TF_ACK)
+}
+
+# Say where we are, in answer to something that may be forged. Not more than a
+# hundred times a second.
+proc tcp_challenge(sk) {
+    if pit_ticks >= tcp_challenge_at {
+        tcp_challenge_at := pit_ticks + 100
+        tcp_challenges := 100
+    }
+    if tcp_challenges > 0 {
+        tcp_challenges -= 1
+        tcp_segment(sk, tk(sk, TK_SND_NXT), 0, TF_ACK)
+    }
+    return 0
+}
+
+proc tcp_start_timer(sk) {
+    tk_set(sk, TK_RTX_AT, pit_ticks + tk(sk, TK_RTO))
+    return 0
+}
+
+# Whether the state still lets data and the end of the stream out.
+proc tcp_can_send(st) {
+    return st == TS_ESTABLISHED or st == TS_CLOSE_WAIT or st == TS_FIN_WAIT1 or st == TS_CLOSING or st == TS_LAST_ACK
+}
+
+# Send what is due.
+proc tcp_output(sk) {
+    alloc st := tk(sk, TK_STATE)
+    if tcp_can_send(st) != 0 {
+        loop 1 {
+            alloc una := tk(sk, TK_SND_UNA)
+            alloc nxt := tk(sk, TK_SND_NXT)
+            alloc sent := seq_diff(nxt, una)
+            alloc left := tk(sk, TK_TX_LEN) - sent
+            if left < 0 {
+                break                       # the end of the stream is out too
+            }
+            alloc mss := tk(sk, TK_MSS)
+            alloc wnd := min2(tk(sk, TK_SND_WND), tk(sk, TK_CWND)) - sent
+            alloc n := min2(min2(left, mss), max2(wnd, 0))
+            alloc last := n == left and tk(sk, TK_FIN) != 0
+            if last == 0 {
+                if n == 0 {
+                    break
+                }
+                # A part of a segment waits while others are on their way (RFC
+                # 896), unless it is all there is and the task asked for speed.
+                if n < mss and n < __lsr(tk(sk, TK_SND_WND_MAX), 1) {
+                    if n < left or (sent > 0 and tk(sk, TK_NODELAY) == 0) {
+                        break
+                    }
+                }
+            }
+            alloc flags := TF_ACK
+            if n == left and n > 0 {
+                flags := flags | TF_PSH
+            }
+            if last {
+                flags := flags | TF_FIN
+            }
+            alloc fresh := seq_diff(nxt, tk(sk, TK_SND_MAX)) >= 0
+            if tcp_segment(sk, nxt, n, flags) == NET_ENOBUFS {
+                return 0
+            }
+            nxt := seq_add(nxt, n + last)
+            tk_set(sk, TK_SND_NXT, nxt)
+            if seq_diff(nxt, tk(sk, TK_SND_MAX)) > 0 {
+                tk_set(sk, TK_SND_MAX, nxt)
+            }
+            if fresh and tk(sk, TK_RTT_SEQ) < 0 {
+                tk_set(sk, TK_RTT_SEQ, nxt)
+                tk_set(sk, TK_RTT_FROM, pit_ticks)
+            }
+            if tk(sk, TK_RTX_AT) == 0 {
+                tcp_start_timer(sk)
+            }
+        }
+        # Data, but a window with no room for it and nothing on its way that
+        # would bring news: ask from time to time (tcp_on_timer).
+        if tk(sk, TK_TX_LEN) > 0 and tk(sk, TK_RTX_AT) == 0 {
+            tcp_start_timer(sk)
+        }
+    }
+    if tk(sk, TK_ACK_NOW) != 0 and st >= TS_ESTABLISHED {
+        tcp_segment(sk, tk(sk, TK_SND_NXT), 0, TF_ACK)
+    }
+    return 0
+}
+
+proc tcp_send_syn(sk) {
+    alloc flags := TF_SYN
+    if tk(sk, TK_STATE) == TS_SYN_RCVD {
+        flags := TF_SYN | TF_ACK
+    }
+    tcp_segment(sk, tk(sk, TK_ISS), 0, flags)
+    tcp_start_timer(sk)
+    return 0
+}
+
+# === Timers =================================================================
+
+# The other side has been silent for too long.
+proc tcp_on_timer(sk) {
+    alloc st := tk(sk, TK_STATE)
+    alloc tries := tk(sk, TK_RTX_TRIES) + 1
+    tk_set(sk, TK_RTX_TRIES, tries)
+    tk_set(sk, TK_RTO, min2(tk(sk, TK_RTO) * 2, TCP_RTO_MAX))
+    tk_set(sk, TK_RTT_SEQ, -1)              # an answer could be to either copy
+    if st == TS_SYN_SENT or st == TS_SYN_RCVD {
+        if tries > TCP_TRIES_SYN {
+            return tcp_end(sk, NET_ETIMEDOUT)
+        }
+        tcp_retransmits += 1
+        return tcp_send_syn(sk)
+    }
+    if tries > TCP_TRIES {
+        return tcp_end(sk, NET_ETIMEDOUT)
+    }
+    alloc una := tk(sk, TK_SND_UNA)
+    alloc out := seq_diff(tk(sk, TK_SND_MAX), una)
+    alloc wnd := tk(sk, TK_SND_WND)
+    alloc mss := tk(sk, TK_MSS)
+    if out == 0 and tk(sk, TK_TX_LEN) == 0 {
+        tk_set(sk, TK_RTX_AT, 0)
+        return 0
+    }
+    tcp_start_timer(sk)
+    if out == 0 or wnd == 0 {
+        # The window is closed, or too small to be worth a segment. Send what it
+        # takes, or one byte beyond it: that makes the other side say how things
+        # are. It may go on for as long as it answers (tcp_on_ack).
+        if tk(sk, TK_TX_LEN) > 0 {
+            alloc n := min2(max2(min2(wnd, mss), 1), tk(sk, TK_TX_LEN))
+            tcp_segment(sk, una, n, TF_ACK)
+            tk_set(sk, TK_SND_NXT, seq_add(una, n))
+            if n > out {
+                tk_set(sk, TK_SND_MAX, seq_add(una, n))
+            }
+            return 0
+        }
+    }
+    # Lost. Start again from the oldest byte, slowly.
+    tcp_retransmits += 1
+    if tries == 1 {
+        alloc flight := min2(tk(sk, TK_CWND), out)
+        tk_set(sk, TK_SSTHRESH, max2(__lsr(flight, 1), 2 * mss))
+    }
+    tk_set(sk, TK_CWND, mss)
+    tk_set(sk, TK_DUPACKS, 0)
+    tk_set(sk, TK_RECOVER, -1)
+    tk_set(sk, TK_SND_NXT, una)
+    return tcp_output(sk)
+}
+
+# Run every timer that is due. Returns the tick when the next one is.
+proc tcp_tick() {
+    alloc next := pit_ticks + 1000
+    alloc stalled := tcp_stalled
+    tcp_stalled := 0
+    alloc i := 0
+    loop i < SK_MAX {
+        alloc sk := __peek64(sk_table + i * 8)
+        i += 1
+        if sk == 0 {
+            continue
+        }
+        if tk(sk, SK_KIND) != SK_TCP {
+            continue
+        }
+        if stalled != 0 {
+            tcp_output(sk)
+        }
+        if tk(sk, TK_END_AT) != 0 {
+            if pit_ticks >= tk(sk, TK_END_AT) {
+                tcp_end(sk, 0)
+                continue
+            }
+            next := min2(next, tk(sk, TK_END_AT))
+        }
+        if tk(sk, TK_ACK_AT) != 0 {
+            if pit_ticks >= tk(sk, TK_ACK_AT) {
+                tk_set(sk, TK_ACK_NOW, 1)
+                tcp_output(sk)
+            } else {
+                next := min2(next, tk(sk, TK_ACK_AT))
+            }
+        }
+        if tk(sk, TK_RTX_AT) != 0 {
+            if pit_ticks >= tk(sk, TK_RTX_AT) {
+                next := pit_ticks + 1
+                tcp_on_timer(sk)            # may free the socket
+            } else {
+                next := min2(next, tk(sk, TK_RTX_AT))
+            }
+        }
+    }
+    if tcp_stalled != 0 {
+        next := pit_ticks + 1
+    }
+    return next
+}
+
+# === Receiving: Acknowledgements ============================================
+
+# RFC 6298, in whole ticks: SRTT is kept times 8 and RTTVAR times 4.
+proc tcp_rtt_sample(sk, ticks) {
+    alloc srtt := tk(sk, TK_SRTT)
+    if srtt == 0 {
+        tk_set(sk, TK_SRTT, ticks * 8 + 1)
+        tk_set(sk, TK_RTTVAR, ticks * 2)
+    } else {
+        alloc d := ticks - __lsr(srtt, 3)
+        srtt += d
+        if srtt < 1 {
+            srtt := 1
+        }
+        tk_set(sk, TK_SRTT, srtt)
+        if d < 0 {
+            d := 0 - d
+        }
+        alloc var := tk(sk, TK_RTTVAR)
+        tk_set(sk, TK_RTTVAR, var + d - __lsr(var, 2))
+    }
+    return 0
+}
+
+proc tcp_fresh_rto(sk) {
+    tk_set(sk, TK_RTX_TRIES, 0)
+    if tk(sk, TK_SRTT) == 0 {
+        tk_set(sk, TK_RTO, TCP_RTO_FIRST)
+        return 0
+    }
+    alloc rto := __lsr(tk(sk, TK_SRTT), 3) + max2(tk(sk, TK_RTTVAR), 1)
+    tk_set(sk, TK_RTO, min2(max2(rto, TCP_RTO_MIN), TCP_RTO_MAX))
+    return 0
+}
+
+# Send the oldest segment again without waiting for the timer.
+proc tcp_resend_first(sk) {
+    alloc una := tk(sk, TK_SND_UNA)
+    alloc out := seq_diff(tk(sk, TK_SND_MAX), una)
+    alloc n := min2(min2(tk(sk, TK_TX_LEN), out), tk(sk, TK_MSS))
+    alloc flags := TF_ACK
+    if n == tk(sk, TK_TX_LEN) and out > n {
+        flags := TF_ACK | TF_FIN
+    }
+    tcp_retransmits += 1
+    tk_set(sk, TK_RTT_SEQ, -1)
+    tcp_segment(sk, una, n, flags)
+    return 0
+}
+
+# Take in the acknowledgement and window of the segment. Returns 0 when the
+# segment is to be dropped.
+proc tcp_on_ack(sk) {
+    alloc una := tk(sk, TK_SND_UNA)
+    alloc acked := seq_diff(sg_ack, una)
+    alloc out := seq_diff(tk(sk, TK_SND_MAX), una)
+    if acked > out or acked < 0 - max2(tk(sk, TK_SND_WND_MAX), 65535) {
+        tcp_challenge(sk)                   # for something we never sent
+        return 0
+    }
+    alloc wnd := sg_window << tk(sk, TK_SND_SCALE)
+    alloc old_wnd := tk(sk, TK_SND_WND)
+    if acked >= 0 {
+        alloc newer := seq_diff(sg_seq, tk(sk, TK_SND_WL1))
+        if newer > 0 or (newer == 0 and seq_diff(sg_ack, tk(sk, TK_SND_WL2)) >= 0) {
+            tk_set(sk, TK_SND_WND, wnd)
+            tk_set(sk, TK_SND_WL1, sg_seq)
+            tk_set(sk, TK_SND_WL2, sg_ack)
+            if wnd > tk(sk, TK_SND_WND_MAX) {
+                tk_set(sk, TK_SND_WND_MAX, wnd)
+            }
+        }
+    }
+    alloc mss := tk(sk, TK_MSS)
+    if acked == 0 and old_wnd == 0 and out > 0 {
+        # An answer to a byte sent into a closed window. It may stay closed for
+        # as long as a task here wants to wait for it.
+        if tk(sk, TK_DETACHED) == 0 {
+            tk_set(sk, TK_RTX_TRIES, 0)
+        }
+        if tk(sk, TK_SND_WND) > 0 {
+            tk_set(sk, TK_SND_NXT, una)     # it was not taken: start with it
+            tk_set(sk, TK_RTX_AT, 0)
+            tcp_fresh_rto(sk)
+        }
+        return 1
+    }
+    if acked <= 0 {
+        if acked == 0 and out > 0 and sg_len == 0 and wnd == old_wnd and (sg_flags & TF_FIN) == 0 {
+            # The same thing again: something behind it is missing.
+            alloc dups := tk(sk, TK_DUPACKS) + 1
+            tk_set(sk, TK_DUPACKS, dups)
+            if tk(sk, TK_RECOVER) >= 0 {
+                tk_set(sk, TK_CWND, tk(sk, TK_CWND) + mss)
+            } elif dups == 3 and tk(sk, TK_SND_WND) > 0 {
+                tk_set(sk, TK_SSTHRESH, max2(__lsr(out, 1), 2 * mss))
+                tk_set(sk, TK_CWND, tk(sk, TK_SSTHRESH) + 3 * mss)
+                tk_set(sk, TK_RECOVER, tk(sk, TK_SND_MAX))
+                tcp_resend_first(sk)
+            }
+        }
+        return 1
+    }
+
+    # News. The part of `acked` beyond the data is the end of the stream.
+    alloc bytes := min2(acked, tk(sk, TK_TX_LEN))
+    tk_set(sk, TK_TX_START, (tk(sk, TK_TX_START) + bytes) & (TCP_TX_SIZE - 1))
+    tk_set(sk, TK_TX_LEN, tk(sk, TK_TX_LEN) - bytes)
+    una := sg_ack
+    tk_set(sk, TK_SND_UNA, una)
+    if seq_diff(tk(sk, TK_SND_NXT), una) < 0 {
+        tk_set(sk, TK_SND_NXT, una)
+    }
+    if tk(sk, TK_RTT_SEQ) >= 0 {
+        if seq_diff(una, tk(sk, TK_RTT_SEQ)) >= 0 {
+            tcp_rtt_sample(sk, pit_ticks - tk(sk, TK_RTT_FROM))
+            tk_set(sk, TK_RTT_SEQ, -1)
+        }
+    }
+    tcp_fresh_rto(sk)
+    alloc cwnd := tk(sk, TK_CWND)
+    alloc recover := tk(sk, TK_RECOVER)
+    if recover >= 0 and seq_diff(una, recover) < 0 {
+        # Some of what was out is still missing: the next one is lost too.
+        tk_set(sk, TK_CWND, max2(cwnd - bytes + mss, mss))
+        tcp_resend_first(sk)
+    } else {
+        if recover >= 0 {
+            tk_set(sk, TK_RECOVER, -1)
+            cwnd := tk(sk, TK_SSTHRESH)
+        } elif cwnd < tk(sk, TK_SSTHRESH) {
+            cwnd += min2(bytes, mss)
+        } else {
+            cwnd += max2(__udiv(mss * mss, cwnd), 1)
+        }
+        tk_set(sk, TK_CWND, min2(cwnd, 1 << 30))
+        tk_set(sk, TK_DUPACKS, 0)
+    }
+    if una == tk(sk, TK_SND_MAX) {
+        tk_set(sk, TK_RTX_AT, 0)
+    } else {
+        tcp_start_timer(sk)
+    }
+
+    if acked > bytes {
+        # Our end of the stream has arrived.
+        alloc st := tk(sk, TK_STATE)
+        if st == TS_FIN_WAIT1 {
+            tk_set(sk, TK_STATE, TS_FIN_WAIT2)
+            if tk(sk, TK_DETACHED) != 0 {
+                tk_set(sk, TK_END_AT, pit_ticks + TCP_TIME_WAIT)
+            }
+        } elif st == TS_CLOSING {
+            tcp_time_wait(sk)
+        } elif st == TS_LAST_ACK {
+            tcp_end(sk, 0)                  # may free the socket
+            return 0
+        }
+    }
+    net_event()
+    return 1
+}
+
+# === Receiving: Data ========================================================
+
+# Remember that the bytes from `from` up to `to` are in the buffer beyond a
+# gap. Returns 0 when there is no place left to note it.
+proc tcp_note_part(sk, from, to) {
+    # Join it with every part that it touches.
+    alloc n := tk(sk, TK_GAPS)
+    alloc i := 0
+    loop i < n {
+        alloc e := sk + TK_PARTS + i * 16
+        alloc a := __peek64(e)
+        alloc b := __peek64(e + 8)
+        if seq_diff(from, b) <= 0 and seq_diff(a, to) <= 0 {
+            if seq_diff(a, from) < 0 {
+                from := a
+            }
+            if seq_diff(b, to) > 0 {
+                to := b
+            }
+            n -= 1
+            __poke64(e, __peek64(sk + TK_PARTS + n * 16))
+            __poke64(e + 8, __peek64(sk + TK_PARTS + n * 16 + 8))
+            i := 0
+        } else {
+            i += 1
+        }
+    }
+    tk_set(sk, TK_GAPS, n)
+    if n >= TCP_PARTS {
+        return 0
+    }
+    __poke64(sk + TK_PARTS + n * 16, from)
+    __poke64(sk + TK_PARTS + n * 16 + 8, to)
+    tk_set(sk, TK_GAPS, n + 1)
+    return 1
+}
+
+# Move RCV_NXT over every part that the gap in front of has closed.
+proc tcp_close_gaps(sk) {
+    alloc i := 0
+    loop i < tk(sk, TK_GAPS) {
+        alloc e := sk + TK_PARTS + i * 16
+        alloc nxt := tk(sk, TK_RCV_NXT)
+        if seq_diff(__peek64(e), nxt) <= 0 {
+            alloc more := seq_diff(__peek64(e + 8), nxt)
+            if more > 0 {
+                tk_set(sk, TK_RCV_NXT, seq_add(nxt, more))
+                tk_set(sk, TK_RX_LEN, tk(sk, TK_RX_LEN) + more)
+            }
+            alloc n := tk(sk, TK_GAPS) - 1
+            __poke64(e, __peek64(sk + TK_PARTS + n * 16))
+            __poke64(e + 8, __peek64(sk + TK_PARTS + n * 16 + 8))
+            tk_set(sk, TK_GAPS, n)
+            i := 0
+        } else {
+            i += 1
+        }
+    }
+    return 0
+}
+
+# Take in the data and the end of the stream that the segment brings. It has
+# been checked that some of it lies in the window.
+proc tcp_on_data(sk) {
+    alloc nxt := tk(sk, TK_RCV_NXT)
+    if (sg_flags & TF_FIN) != 0 and tk(sk, TK_RCV_FIN) < 0 {
+        tk_set(sk, TK_RCV_FIN, seq_add(sg_seq, sg_len))
+    }
+    # Cut off what is already here and what does not fit.
+    alloc off := seq_diff(sg_seq, nxt)
+    alloc data := sg_data
+    alloc len := sg_len
+    alloc gaps := tk(sk, TK_GAPS)
+    if off < 0 {
+        data -= off
+        len += off
+        off := 0
+    }
+    if tk(sk, TK_RCV_FIN) >= 0 {
+        len := min2(len, seq_diff(tk(sk, TK_RCV_FIN), nxt) - off)
+    }
+    len := min2(len, tcp_room(sk) - off)
+    if len > 0 {
+        if off == 0 or tcp_note_part(sk, seq_add(nxt, off), seq_add(nxt, off + len)) != 0 {
+            ring_put(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START) + tk(sk, TK_RX_LEN) + off, data, len)
+        }
+        if off == 0 {
+            tk_set(sk, TK_RCV_NXT, seq_add(nxt, len))
+            tk_set(sk, TK_RX_LEN, tk(sk, TK_RX_LEN) + len)
+            tcp_close_gaps(sk)
+        }
+    }
+    if tk(sk, TK_RCV_NXT) != nxt {
+        net_event()
+    }
+
+    # Acknowledge every second segment at once, a single one a little later,
+    # and anything unusual at once.
+    if sg_len > 0 {
+        if off > 0 or gaps > 0 or len < sg_len or tk(sk, TK_ACK_AT) != 0 {
+            tk_set(sk, TK_ACK_NOW, 1)
+        } else {
+            tk_set(sk, TK_ACK_AT, pit_ticks + TCP_ACK_DELAY)
+        }
+    }
+
+    if tk(sk, TK_EOF) == 0 and tk(sk, TK_RCV_FIN) >= 0 and tk(sk, TK_RCV_FIN) == tk(sk, TK_RCV_NXT) {
+        # The other side has said all it had to say.
+        tk_set(sk, TK_RCV_NXT, seq_add(tk(sk, TK_RCV_NXT), 1))
+        tk_set(sk, TK_EOF, 1)
+        tk_set(sk, TK_ACK_NOW, 1)
+        alloc st := tk(sk, TK_STATE)
+        if st == TS_ESTABLISHED {
+            tk_set(sk, TK_STATE, TS_CLOSE_WAIT)
+        } elif st == TS_FIN_WAIT1 {
+            tk_set(sk, TK_STATE, TS_CLOSING)
+        } elif st == TS_FIN_WAIT2 {
+            tcp_time_wait(sk)
+        }
+        net_event()
+    } elif (sg_flags & TF_FIN) != 0 {
+        tk_set(sk, TK_ACK_NOW, 1)
+    }
+    return 0
+}
+
+# === Receiving: Opening Connections =========================================
+
+# The options of a SYN: segment size and window scale.
+proc tcp_read_options(p, end) {
+    sg_mss := TCP_MSS_DEFAULT
+    sg_scale := -1
+    loop p < end {
+        alloc kind := __peek8(p)
+        if kind == 0 {
+            break
+        }
+        if kind == 1 {
+            p += 1
+            continue
+        }
+        if p + 2 > end {
+            break
+        }
+        alloc n := __peek8(p + 1)
+        if n < 2 or p + n > end {
+            break
+        }
+        if kind == 2 and n == 4 {
+            sg_mss := get_be16(p + 2)
+        }
+        if kind == 3 and n == 3 {
+            sg_scale := min2(__peek8(p + 2), 14)
+        }
+        p += n
+    }
+    # Tiny segments are only good for making us work.
+    sg_mss := min2(max2(sg_mss, 64), TCP_MSS)
+    return 0
+}
+
+# What the SYN of the other side says about it.
+proc tcp_take_syn(sk) {
+    tk_set(sk, TK_RCV_NXT, seq_add(sg_seq, 1))
+    tk_set(sk, TK_RCV_ADV, seq_add(sg_seq, 1))
+    tk_set(sk, TK_MSS, sg_mss)
+    if sg_scale >= 0 {
+        tk_set(sk, TK_SND_SCALE, sg_scale)
+        tk_set(sk, TK_RCV_SCALE, TCP_RX_SCALE)
+    } else {
+        tk_set(sk, TK_SND_SCALE, 0)
+        tk_set(sk, TK_RCV_SCALE, 0)
+    }
+    tk_set(sk, TK_SND_WND, sg_window)       # never scaled in a SYN
+    tk_set(sk, TK_SND_WND_MAX, sg_window)
+    tk_set(sk, TK_SND_WL1, sg_seq)
+    tk_set(sk, TK_SND_WL2, sg_ack)
+    return 0
+}
+
+proc tcp_open_established(sk) {
+    tk_set(sk, TK_STATE, TS_ESTABLISHED)
+    tk_set(sk, TK_CWND, 10 * tk(sk, TK_MSS))
+    tk_set(sk, TK_SSTHRESH, 1 << 30)
+    tk_set(sk, TK_RTX_AT, 0)
+    alloc tries := tk(sk, TK_RTX_TRIES)
+    if tries == 0 {
+        tcp_rtt_sample(sk, pit_ticks - tk(sk, TK_RTT_FROM))
+    }
+    tcp_fresh_rto(sk)
+    return net_event()
+}
+
+proc tcp_begin(sk, state) {
+    alloc iss := rng_next() & 0xFFFFFFFF
+    tk_set(sk, TK_ISS, iss)
+    tk_set(sk, TK_SND_UNA, iss)
+    tk_set(sk, TK_SND_NXT, seq_add(iss, 1))
+    tk_set(sk, TK_SND_MAX, seq_add(iss, 1))
+    tk_set(sk, TK_STATE, state)
+    tk_set(sk, TK_RTT_FROM, pit_ticks)
+    tk_set(sk, TK_RTX_TRIES, 0)
+    tk_set(sk, TK_RTO, TCP_RTO_FIRST)
+    return tcp_send_syn(sk)
+}
+
+# A SYN for a listening socket.
+proc tcp_on_listen(parent) {
+    if (sg_flags & TF_RST) != 0 {
+        return 0
+    }
+    if (sg_flags & TF_ACK) != 0 {
+        return tcp_refuse()
+    }
+    if (sg_flags & TF_SYN) == 0 {
+        return 0
+    }
+    # When too many wait already, say nothing: the other side asks again. Of
+    # those that have not answered yet the oldest makes room, so that a flood of
+    # forged calls does not lock everybody else out.
+    alloc waiting := 0
+    alloc silent := 0
+    alloc oldest := 0
+    alloc i := 0
+    loop i < SK_MAX {
+        alloc s := __peek64(sk_table + i * 8)
+        if s != 0 {
+            if tk(s, SK_KIND) == SK_TCP and tk(s, TK_PARENT) == parent {
+                if tk(s, TK_READY) != 0 {
+                    waiting += 1
+                } else {
+                    silent += 1
+                    if oldest == 0 {
+                        oldest := s
+                    } elif tk(s, TK_BORN) < tk(oldest, TK_BORN) {
+                        oldest := s
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if waiting >= tk(parent, TK_BACKLOG) {
+        return 0
+    }
+    if silent >= TCP_SILENT_MAX {
+        tcp_destroy(oldest)
+    }
+    alloc sk := tcp_new()
+    if sk == 0 {
+        return 0
+    }
+    tk_set(sk, SK_OWNER, tk(parent, SK_OWNER))
+    tk_set(sk, SK_LPORT, sg_dport)
+    tk_set(sk, TK_LIP, sg_dst)
+    tk_set(sk, TK_RIP, sg_src)
+    tk_set(sk, TK_RPORT, sg_sport)
+    tk_set(sk, TK_PARENT, parent)
+    tcp_take_syn(sk)
+    return tcp_begin(sk, TS_SYN_RCVD)
+}
+
+# An answer to our own SYN.
+proc tcp_on_syn_sent(sk) {
+    alloc good_ack := 0
+    if (sg_flags & TF_ACK) != 0 {
+        if sg_ack != tk(sk, TK_SND_NXT) {
+            return tcp_refuse()
+        }
+        good_ack := 1
+    }
+    if (sg_flags & TF_RST) != 0 {
+        if good_ack != 0 {
+            tcp_end(sk, NET_ECONNREFUSED)
+        }
+        return 0
+    }
+    if (sg_flags & TF_SYN) == 0 {
+        return 0
+    }
+    tcp_take_syn(sk)
+    if good_ack == 0 {
+        # Both sides called each other at the same moment.
+        tk_set(sk, TK_STATE, TS_SYN_RCVD)
+        return tcp_send_syn(sk)
+    }
+    if tcp_buffers(sk) == 0 {
+        tcp_reset(sk)
+        return tcp_end(sk, NET_ENOMEM)
+    }
+    tk_set(sk, TK_SND_UNA, sg_ack)
+    tcp_open_established(sk)
+    tk_set(sk, TK_ACK_NOW, 1)
+    return tcp_output(sk)
+}
+
+# === Receiving ==============================================================
+
+proc tcp_input(src, dst, p, len) {
+    if len < TCP_HDR {
+        tcp_bad += 1
+        return 0
+    }
+    alloc hlen := __lsr(__peek8(p + 12), 4) * 4
+    if hlen < TCP_HDR or hlen > len {
+        tcp_bad += 1
+        return 0
+    }
+    if net_sum_end(net_sum(net_sum_pseudo(src, dst, IP_TCP, len), p, len)) != 0 {
+        tcp_bad += 1
+        return 0
+    }
+    tcp_segs_in += 1
+    sg_src := src
+    sg_dst := dst
+    sg_sport := get_be16(p)
+    sg_dport := get_be16(p + 2)
+    sg_seq := get_be32(p + 4)
+    sg_ack := get_be32(p + 8)
+    sg_flags := __peek8(p + 13)
+    sg_window := get_be16(p + 14)
+    sg_data := p + hlen
+    sg_len := len - hlen
+    if (sg_flags & TF_SYN) != 0 {
+        tcp_read_options(p + TCP_HDR, p + hlen)
+    }
+
+    alloc sk := tcp_find(dst, sg_dport, src, sg_sport)
+    if sk != 0 {
+        # A new call from the same place ends the wait for stragglers.
+        if tk(sk, TK_STATE) == TS_TIME_WAIT and (sg_flags & (TF_SYN | TF_ACK | TF_RST)) == TF_SYN {
+            if tk(sk, TK_DETACHED) != 0 and seq_diff(sg_seq, tk(sk, TK_RCV_NXT)) > 0 {
+                tcp_destroy(sk)
+                sk := 0
+            }
+        }
+    }
+    if sk == 0 {
+        alloc parent := tcp_find_listener(sg_dport)
+        if parent == 0 {
+            return tcp_refuse()
+        }
+        return tcp_on_listen(parent)
+    }
+    if tk(sk, TK_STATE) == TS_SYN_SENT {
+        return tcp_on_syn_sent(sk)
+    }
+    return tcp_on_segment(sk)
+}
+
+# The network says that packet `h` of ours did not get there. Only its header
+# and 8 bytes more are sure to be there. That matters while a connection is
+# being opened; later it may be a passing fault, or forged (RFC 5927).
+proc tcp_unreachable(h, err) {
+    alloc p := h + (__peek8(h) & 15) * 4
+    alloc sk := tcp_find(get_be32(h + 12), get_be16(p), get_be32(h + 16), get_be16(p + 2))
+    if sk != 0 {
+        if tk(sk, TK_STATE) == TS_SYN_SENT and get_be32(p + 4) == tk(sk, TK_ISS) {
+            tcp_end(sk, err)
+        }
+    }
+    return 0
+}
+
+# A segment for a connection that both sides know about.
+proc tcp_on_segment(sk) {
+    alloc st := tk(sk, TK_STATE)
+    alloc nxt := tk(sk, TK_RCV_NXT)
+    alloc off := seq_diff(sg_seq, nxt)
+    alloc span := sg_len + ((sg_flags & TF_SYN) != 0) + ((sg_flags & TF_FIN) != 0)
+
+    if st == TS_SYN_RCVD and (sg_flags & TF_SYN) != 0 and off == -1 {
+        if (sg_flags & TF_RST) != 0 {
+            return 0
+        }
+        if (sg_flags & TF_ACK) == 0 {
+            # It has not heard our answer.
+            return tcp_segment(sk, tk(sk, TK_ISS), 0, TF_SYN | TF_ACK)
+        }
+        # Both sides called each other, and this is the other one's answer. Go
+        # on as if it had no SYN, whose place in the sequence is taken already.
+        sg_flags := sg_flags & (TF_SYN ^ 0xFF)
+        sg_seq := nxt
+        sg_window := __lsr(sg_window, tk(sk, TK_SND_SCALE))
+        off := 0
+        span -= 1
+    }
+
+    # Some part of it has to lie in the window.
+    alloc window := seq_diff(tk(sk, TK_RCV_ADV), nxt)
+    alloc good := 0
+    if span == 0 {
+        good := off == 0 or (off > 0 and off < window)
+    } else {
+        good := off < window and off + span > 0
+    }
+    if good == 0 {
+        if (sg_flags & TF_RST) == 0 {
+            # Old data again, most likely because our answer to it was lost, or
+            # a question whether there is room. It gets an answer every time:
+            # what brings something cannot be part of an endless exchange of
+            # answers. Its own acknowledgement still counts.
+            if off <= 0 and (sg_flags & (TF_ACK | TF_SYN)) == TF_ACK and st >= TS_ESTABLISHED {
+                sg_len := 0
+                sg_flags := sg_flags & (TF_FIN ^ 0xFF)
+                if tcp_on_ack(sk) == 0 {
+                    return 0
+                }
+                tcp_output(sk)
+                if span > 0 {
+                    tcp_segment(sk, tk(sk, TK_SND_NXT), 0, TF_ACK)
+                    return 0
+                }
+            }
+            tcp_challenge(sk)
+        }
+        return 0
+    }
+    if (sg_flags & TF_RST) != 0 {
+        if off != 0 {
+            return tcp_challenge(sk)        # a guess, or an old one
+        }
+        if st == TS_SYN_RCVD and tk(sk, TK_PARENT) == 0 {
+            return tcp_end(sk, NET_ECONNREFUSED)
+        }
+        if st == TS_TIME_WAIT {
+            return 0
+        }
+        return tcp_end(sk, NET_ECONNRESET)
+    }
+    if (sg_flags & TF_SYN) != 0 {
+        return tcp_challenge(sk)
+    }
+    if (sg_flags & TF_ACK) == 0 {
+        return 0
+    }
+
+    if st == TS_SYN_RCVD {
+        if sg_ack != tk(sk, TK_SND_NXT) {
+            return tcp_refuse()
+        }
+        if tcp_buffers(sk) == 0 {
+            tcp_reset(sk)
+            return tcp_end(sk, NET_ENOMEM)
+        }
+        tk_set(sk, TK_SND_UNA, sg_ack)
+        tk_set(sk, TK_SND_WND, sg_window << tk(sk, TK_SND_SCALE))
+        tk_set(sk, TK_SND_WND_MAX, tk(sk, TK_SND_WND))
+        tk_set(sk, TK_SND_WL1, sg_seq)
+        tk_set(sk, TK_SND_WL2, sg_ack)
+        if tk(sk, TK_PARENT) != 0 {
+            tk_set(sk, TK_READY, 1)
+        }
+        tcp_open_established(sk)
+    } elif tcp_on_ack(sk) == 0 {
+        return 0
+    }
+
+    if span > 0 {
+        st := tk(sk, TK_STATE)
+        if tk(sk, TK_DETACHED) != 0 and sg_len > 0 and off + sg_len > 0 and st != TS_TIME_WAIT {
+            # Data for a task that has closed the socket: say that it is lost.
+            tcp_reset(sk)
+            return tcp_end(sk, NET_ECONNRESET)
+        }
+        if st == TS_ESTABLISHED or st == TS_FIN_WAIT1 or st == TS_FIN_WAIT2 {
+            tcp_on_data(sk)
+        } else {
+            tk_set(sk, TK_ACK_NOW, 1)
+        }
+    }
+    return tcp_output(sk)
+}
+
+# === For Tasks ==============================================================
+#
+# They are called stream_ because tcp_connect, tcp_close and the like are
+# builtins of the language. They take the lock themselves. A `ticks` of 0 never
+# waits, and -1 waits for as long as it takes. Addresses, ports and errors are
+# as in ip.omg.
+
+# Wait for the next change, after a look at the socket under the lock found
+# nothing to do. `seen` is net_events from before that look. Returns 0 when the
+# time is up.
+proc tcp_sleep(seen, until, ticks) {
+    alloc flags := hal_irq_save()
+    alloc ok := 1
+    if net_events == seen {
+        if ticks < 0 {
+            sched_wait(CHAN_NET_EVENT, -1)
+        } elif pit_ticks < until {
+            sched_wait(CHAN_NET_EVENT, until - pit_ticks)
+        } else {
+            ok := 0
+        }
+    }
+    hal_irq_restore(flags)
+    return ok
+}
+
+# A socket that is not connected yet. Returns it, or an error.
+proc stream_open() {
+    net_acquire()
+    alloc sk := tcp_new()
+    net_release()
+    if sk == 0 {
+        return NET_ENOBUFS
+    }
+    return sk
+}
+
+proc tcp_port_used(port) {
+    alloc i := 0
+    loop i < SK_MAX {
+        alloc sk := __peek64(sk_table + i * 8)
+        if sk != 0 {
+            if tk(sk, SK_KIND) == SK_TCP and tk(sk, SK_LPORT) == port {
+                alloc st := tk(sk, TK_STATE)
+                if st == TS_LISTEN or (st == TS_CLOSED and tk(sk, TK_ERROR) == 0) {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Choose the port of this end.
+proc stream_bind(sk, port) {
+    alloc r := 0
+    net_acquire()
+    if tk(sk, SK_LPORT) != 0 or port < 0 or port > 65535 {
+        r := NET_EINVAL
+    } elif port == 0 {
+        tk_set(sk, SK_LPORT, sk_free_port(SK_TCP))
+    } elif tcp_port_used(port) != 0 {
+        r := NET_EADDRINUSE
+    } else {
+        tk_set(sk, SK_LPORT, port)
+    }
+    net_release()
+    return r
+}
+
+# Take calls on the port, and let up to `backlog` of them wait.
+proc stream_listen(sk, backlog) {
+    alloc r := 0
+    net_acquire()
+    if tk(sk, TK_STATE) != TS_CLOSED or tk(sk, SK_LPORT) == 0 {
+        r := NET_EINVAL
+    } else {
+        tk_set(sk, TK_BACKLOG, min2(max2(backlog, 1), 32))
+        tk_set(sk, TK_STATE, TS_LISTEN)
+    }
+    net_release()
+    return r
+}
+
+# The connection that has waited the longest. Returns its socket, or an error.
+proc stream_accept(parent, ticks) {
+    alloc until := pit_ticks + ticks
+    loop 1 {
+        alloc seen := net_events
+        net_acquire()
+        alloc best := 0
+        alloc i := 0
+        loop i < SK_MAX {
+            alloc sk := __peek64(sk_table + i * 8)
+            if sk != 0 {
+                if tk(sk, SK_KIND) == SK_TCP and tk(sk, TK_PARENT) == parent and tk(sk, TK_READY) != 0 {
+                    if best == 0 {
+                        best := sk
+                    } elif tk(sk, TK_BORN) < tk(best, TK_BORN) {
+                        best := sk
+                    }
+                }
+            }
+            i += 1
+        }
+        if best != 0 {
+            tk_set(best, TK_PARENT, 0)
+            tk_set(best, TK_READY, 0)
+            tk_set(best, SK_OWNER, net_my_pid())
+        }
+        alloc listening := tk(parent, TK_STATE) == TS_LISTEN
+        net_release()
+        if best != 0 {
+            return best
+        }
+        if listening == 0 {
+            return NET_EINVAL
+        }
+        if tcp_sleep(seen, until, ticks) == 0 {
+            return NET_EAGAIN
+        }
+    }
+    return 0
+}
+
+# Call somebody. Returns 0 when the connection stands, NET_EINPROGRESS when
+# `ticks` ran out first (the call goes on; stream_poll tells), or an error.
+proc stream_connect(sk, ip, port, ticks) {
+    alloc until := pit_ticks + ticks
+    if port <= 0 or port > 65535 or ip == 0 or net_is_broadcast(ip) != 0 or __lsr(ip, 28) >= 14 {
+        return NET_EINVAL
+    }
+    net_acquire()
+    alloc r := 0
+    alloc st := tk(sk, TK_STATE)
+    if st == TS_CLOSED and tk(sk, TK_RX_BUF) != 0 {
+        r := NET_EISCONN                    # it has had its connection
+    } elif st == TS_CLOSED {
+        alloc lip := net_source_for(ip)
+        if lip == 0 {
+            r := NET_ENETUNREACH
+        } else {
+            if tk(sk, SK_LPORT) == 0 {
+                tk_set(sk, SK_LPORT, sk_free_port(SK_TCP))
+            }
+            if tcp_find(lip, tk(sk, SK_LPORT), ip, port) != 0 {
+                r := NET_EADDRINUSE
+            } else {
+                tk_set(sk, TK_ERROR, 0)
+                tk_set(sk, TK_LIP, lip)
+                tk_set(sk, TK_RIP, ip)
+                tk_set(sk, TK_RPORT, port)
+                tcp_begin(sk, TS_SYN_SENT)
+            }
+        }
+    } elif st != TS_SYN_SENT and st != TS_SYN_RCVD {
+        r := NET_EISCONN
+    }
+    net_release()
+    loop r == 0 {
+        alloc seen := net_events
+        st := tk(sk, TK_STATE)
+        if st == TS_CLOSED {
+            r := tcp_take_error(sk)
+            if r == 0 {
+                r := NET_ECONNREFUSED
+            }
+        } elif st != TS_SYN_SENT and st != TS_SYN_RCVD {
+            return 0
+        } elif tcp_sleep(seen, until, ticks) == 0 {
+            r := NET_EINPROGRESS
+        }
+    }
+    return r
+}
+
+# Why the connection ended, told once.
+proc tcp_take_error(sk) {
+    alloc err := tk(sk, TK_ERROR)
+    tk_set(sk, TK_ERROR, 0)
+    return err
+}
+
+# Send up to `len` bytes: as many as there is room for, waiting for room for at
+# least one. Returns how many, or an error.
+proc stream_send(sk, data, len, ticks) {
+    alloc until := pit_ticks + ticks
+    if len <= 0 {
+        return 0
+    }
+    loop 1 {
+        alloc seen := net_events
+        net_acquire()
+        alloc r := 0
+        alloc st := tk(sk, TK_STATE)
+        if st == TS_CLOSED and tk(sk, TK_ERROR) != 0 {
+            r := tcp_take_error(sk)
+        } elif st == TS_ESTABLISHED or st == TS_CLOSE_WAIT {
+            if tk(sk, TK_FIN) != 0 {
+                r := NET_EPIPE
+            } else {
+                alloc used := tk(sk, TK_TX_LEN)
+                r := min2(len, TCP_TX_SIZE - used)
+                if r > 0 {
+                    ring_put(tk(sk, TK_TX_BUF), TCP_TX_SIZE, tk(sk, TK_TX_START) + used, data, r)
+                    tk_set(sk, TK_TX_LEN, used + r)
+                    tcp_output(sk)
+                }
+            }
+        } elif st == TS_SYN_SENT or st == TS_SYN_RCVD {
+            r := 0
+        } elif st == TS_CLOSED or st == TS_LISTEN {
+            r := NET_ENOTCONN
+        } else {
+            r := NET_EPIPE
+        }
+        net_release()
+        if r != 0 {
+            return r
+        }
+        if tcp_sleep(seen, until, ticks) == 0 {
+            return NET_EAGAIN
+        }
+    }
+    return 0
+}
+
+# Read up to `max` bytes, waiting for at least one. Returns how many, 0 at the
+# end of the stream, or an error.
+proc stream_recv(sk, buf, max, ticks) {
+    alloc until := pit_ticks + ticks
+    if max <= 0 {
+        return 0
+    }
+    loop 1 {
+        alloc seen := net_events
+        net_acquire()
+        alloc r := 0
+        alloc end := 0
+        alloc st := tk(sk, TK_STATE)
+        alloc have := tk(sk, TK_RX_LEN)
+        if have > 0 {
+            r := min2(max, have)
+            ring_get(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START), buf, r)
+            tk_set(sk, TK_RX_START, (tk(sk, TK_RX_START) + r) & (TCP_RX_SIZE - 1))
+            tk_set(sk, TK_RX_LEN, have - r)
+            # Tell the other side when a good deal of room has come free.
+            if st == TS_ESTABLISHED or st == TS_FIN_WAIT1 or st == TS_FIN_WAIT2 {
+                alloc told := seq_diff(tk(sk, TK_RCV_ADV), tk(sk, TK_RCV_NXT))
+                # Without a scale the window cannot say more than 65535, and
+                # saying the same again looks like a sign of loss.
+                if min2(tcp_room(sk), 65535 << tk(sk, TK_RCV_SCALE)) - told >= __lsr(TCP_RX_SIZE, 2) {
+                    tk_set(sk, TK_ACK_NOW, 1)
+                    tcp_output(sk)
+                }
+            }
+        } elif tk(sk, TK_EOF) != 0 {
+            end := 1
+        } elif st == TS_CLOSED or st == TS_LISTEN {
+            r := tcp_take_error(sk)
+            if r == 0 {
+                r := NET_ENOTCONN
+            }
+        }
+        net_release()
+        if r != 0 or end != 0 {
+            return r
+        }
+        if tcp_sleep(seen, until, ticks) == 0 {
+            return NET_EAGAIN
+        }
+    }
+    return 0
+}
+
+# What a socket is ready for, in the bits of Linux's poll(): 1 to read (or to
+# accept), 4 to write, 8 it failed, 16 both directions have ended.
+proc stream_poll(sk) {
+    net_acquire()
+    alloc st := tk(sk, TK_STATE)
+    alloc r := 0
+    if st == TS_LISTEN {
+        alloc i := 0
+        loop i < SK_MAX {
+            alloc s := __peek64(sk_table + i * 8)
+            if s != 0 {
+                if tk(s, SK_KIND) == SK_TCP and tk(s, TK_PARENT) == sk and tk(s, TK_READY) != 0 {
+                    r := 1
+                }
+            }
+            i += 1
+        }
+    } else {
+        if tk(sk, TK_RX_LEN) > 0 or tk(sk, TK_EOF) != 0 {
+            r := 1
+        }
+        if (st == TS_ESTABLISHED or st == TS_CLOSE_WAIT) and tk(sk, TK_TX_LEN) < TCP_TX_SIZE {
+            r := r | 4
+        }
+        if st == TS_CLOSED {
+            r := r | 16
+            if tk(sk, TK_ERROR) != 0 {
+                r := r | 8 | 1
+            }
+        }
+    }
+    net_release()
+    return r
+}
+
+# Send nothing more; the other side reads the end of the stream after the data.
+proc tcp_end_stream(sk) {
+    alloc st := tk(sk, TK_STATE)
+    if st == TS_ESTABLISHED {
+        tk_set(sk, TK_STATE, TS_FIN_WAIT1)
+    } elif st == TS_CLOSE_WAIT {
+        tk_set(sk, TK_STATE, TS_LAST_ACK)
+    } else {
+        return 0
+    }
+    tk_set(sk, TK_FIN, 1)
+    return tcp_output(sk)
+}
+
+proc stream_shutdown(sk) {
+    net_acquire()
+    tcp_end_stream(sk)
+    net_release()
+    return 0
+}
+
+# Let go of the socket. What was sent still goes out, and the kernel sees the
+# connection to its end. The task must not use `sk` again.
+proc stream_close(sk) {
+    net_acquire()
+    tcp_detach(sk)
+    net_release()
+    return 0
+}
+
+proc tcp_detach(sk) {
+    alloc st := tk(sk, TK_STATE)
+    if st == TS_LISTEN {
+        # Hang up on those that were waiting.
+        alloc i := 0
+        loop i < SK_MAX {
+            alloc s := __peek64(sk_table + i * 8)
+            if s != 0 {
+                if tk(s, SK_KIND) == SK_TCP and tk(s, TK_PARENT) == sk {
+                    if tk(s, TK_STATE) >= TS_ESTABLISHED {
+                        tcp_reset(s)
+                    }
+                    tcp_destroy(s)
+                }
+            }
+            i += 1
+        }
+        return tcp_destroy(sk)
+    }
+    if st == TS_CLOSED or st == TS_SYN_SENT {
+        return tcp_destroy(sk)
+    }
+    tk_set(sk, TK_DETACHED, 1)
+    if tk(sk, TK_RX_LEN) > 0 or st == TS_SYN_RCVD {
+        # Data that nobody has read is lost, and the other side should know.
+        tcp_reset(sk)
+        return tcp_end(sk, 0)
+    }
+    if st == TS_FIN_WAIT2 {
+        tk_set(sk, TK_END_AT, pit_ticks + TCP_TIME_WAIT)
+    }
+    if st == TS_TIME_WAIT {
+        return tcp_free_buffers(sk)
+    }
+    return tcp_end_stream(sk)
+}

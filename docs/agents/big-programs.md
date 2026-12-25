@@ -205,12 +205,12 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`,
 `cpu.omg`, `mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`,
-`hw_ext.omg`, `pci.omg`, `ahci.omg`, `nvme.omg`, `disk.omg`,
-`e1000.omg`, `net.omg`, `ip.omg`, `dhcp.omg`, `fs.omg`, `omg_vm.omg`,
-`vt.omg`, `apps_ext.omg`, `gui.omg`, `net_cmds.omg`, `uvm.omg`,
-`proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`,
-`syscall.omg`, `main.omg`) via `native-x64.generate_bare()`, formats a
-persistent
+`hw_ext.omg`, `random.omg`, `pci.omg`, `ahci.omg`, `nvme.omg`,
+`disk.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`,
+`net_test.omg`, `dhcp.omg`, `fs.omg`, `omg_vm.omg`, `vt.omg`,
+`apps_ext.omg`, `gui.omg`, `net_cmds.omg`, `uvm.omg`, `proc.omg`,
+`signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `syscall.omg`,
+`main.omg`) via `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 11 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
