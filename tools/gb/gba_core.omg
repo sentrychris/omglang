@@ -121,24 +121,12 @@ alloc fb := list_repeat(0, GBA_PIXELS)
 alloc audio_buf := list_repeat(0, 4096)
 alloc audio_len := 0
 
-# Pre-decoded RGB888 palette caches (updated on every PRAM write).
-alloc bg_pal_rgb := list_repeat(0, 256)
-alloc obj_pal_rgb := list_repeat(0, 256)
+# The palette (0..255 backgrounds, 256..511 sprites) as 15-bit colours and as
+# what the screen shows, kept up to date with every write.
+alloc pal_raw := list_repeat(0, 512)
+alloc pal_rgb := list_repeat(0, 512)
 
-# Pre-allocated PPU scanline scratch buffers (zero per-frame allocations).
-alloc top_rgb := list_repeat(0, GBA_WIDTH)
-alloc top_prio := bytes_repeat(32, GBA_WIDTH)
-alloc top_layer := bytes_repeat(32, GBA_WIDTH)
-alloc top_semi := bytes_repeat(0, GBA_WIDTH)
-alloc bot_rgb := list_repeat(0, GBA_WIDTH)
-alloc bot_prio := bytes_repeat(32, GBA_WIDTH)
-alloc bot_layer := bytes_repeat(32, GBA_WIDTH)
-
-alloc obj_rgb := list_repeat(0, GBA_WIDTH)
-alloc obj_prio := bytes_repeat(4, GBA_WIDTH)
-alloc obj_semi := bytes_repeat(0, GBA_WIDTH)
 alloc obj_win := bytes_repeat(0, GBA_WIDTH)
-alloc obj_mos := bytes_repeat(0, GBA_WIDTH)
 alloc win_mask := bytes_repeat(0x3F, GBA_WIDTH)
 
 # Frame-step render options (restored to true after step_frame_opts).
@@ -447,11 +435,10 @@ proc init_gba_luts() {
 proc rebuild_palettes() {
     init_gba_luts()
     alloc i := 0
-    loop i < 256 {
-        alloc bi := i << 1
-        bg_pal_rgb[i] := gba_active_lut[pram[bi] | ((pram[bi + 1] & 0x7F) << 8)]
-        alloc oi := 512 + bi
-        obj_pal_rgb[i] := gba_active_lut[pram[oi] | ((pram[oi + 1] & 0x7F) << 8)]
+    loop i < 512 {
+        alloc c := pram[i << 1] | ((pram[(i << 1) + 1] & 0x7F) << 8)
+        pal_raw[i] := c
+        pal_rgb[i] := gba_active_lut[c]
         i += 1
     }
 }
@@ -1408,6 +1395,11 @@ proc timer_sync_chain(t) {
 
 proc timer_read_cnt(t) {
     idle_no := true
+    alloc ctrl := tmr_ctrl[t]
+    if (ctrl & 0x84) == 0x80 and cpu_cyc < tmr_next_ovf[t] {
+        # Counting on its own and not full yet: no need to bring it up to date.
+        return (tmr_cnt[t] + ((tmr_sub[t] + cpu_cyc - tmr_base_cyc[t]) >> TMR_SHIFT[ctrl & 3])) & 0xFFFF
+    }
     timer_sync_chain(t)
     return tmr_cnt[t] & 0xFFFF
 }
@@ -1974,8 +1966,12 @@ proc apu_push_fifo_b(b) {
     }
 }
 
+proc apu_read16(a) {
+    if a == 0x08C or a == 0x08E { return io_nothing(a) }
+    return apu_read8(a) | (apu_read8(a + 1) << 8)
+}
+
 proc apu_read8(off) {
-    idle_no := true
     if off >= 0x90 and off <= 0x9F {
         return wave_ram[((ch3_bank ^ 1) << 4) + (off - 0x90)]
     }
@@ -1997,6 +1993,7 @@ proc apu_read8(off) {
     if off == 0x82 { return reg_soundcnt_h & 0xFF }
     if off == 0x83 { return (reg_soundcnt_h >> 8) & 0x77 }
     if off == 0x84 {
+        idle_no := true
         alloc st := reg_soundcnt_x & 0x80
         if ch1_on { st |= 1 }
         if ch2_on { st |= 2 }
@@ -2184,64 +2181,65 @@ proc apu_write8(off, val) {
 # === I/O Registers & Full GBA Memory Bus =====================================
 
 proc pram_update_color(off) {
-    alloc idx := off & 0x3FE
-    alloc c := pram[idx] | ((pram[idx + 1] & 0x7F) << 8)
-    alloc rgb := gba_active_lut[c]
-    if idx < 512 {
-        bg_pal_rgb[idx >> 1] := rgb
-    } else {
-        obj_pal_rgb[(idx - 512) >> 1] := rgb
-    }
+    alloc at := off & 0x3FE
+    alloc c := pram[at] | ((pram[at + 1] & 0x7F) << 8)
+    pal_raw[at >> 1] := c
+    pal_rgb[at >> 1] := gba_active_lut[c]
 }
 
 proc io_read16(off) {
     alloc a := off & 0x3FE
-    if a == 0x000 { return reg_dispcnt }
-    if a == 0x004 {
-        alloc st := reg_dispstat & 0xFFF8
-        if ppu_vcount >= 160 and ppu_vcount <= 226 { st |= 1 }
-        if ppu_in_hblank { st |= 2 }
-        if ppu_vcount == ((reg_dispstat >> 8) & 0xFF) { st |= 4 }
-        return st
-    }
-    if a == 0x006 { return ppu_vcount }
-    if a >= 0x008 and a <= 0x00E { return bg_cnt[(a - 0x008) >> 1] }
-    if a == 0x048 { return reg_winin }
-    if a == 0x04A { return reg_winout }
-    if a == 0x050 { return reg_bldcnt }
-    if a == 0x052 { return reg_bldalpha }
-
-    if a >= 0x060 and a <= 0x09E {
-        return apu_read8(a) | (apu_read8(a + 1) << 8)
-    }
-
-    if a >= 0x0B0 and a <= 0x0DC {
-        if a == 0x0BA { return dma_cnt_h[0] }
-        if a == 0x0C6 { return dma_cnt_h[1] }
-        if a == 0x0D2 { return dma_cnt_h[2] }
-        return 0
-    }
-    if a == 0x0DE { return dma_cnt_h[3] }
-
-    if a >= 0x100 and a <= 0x10E {
-        alloc ch := (a - 0x100) >> 2
-        if (a & 2) == 0 {
-            return timer_read_cnt(ch)
+    if a < 0x060 {
+        if a == 0x004 {
+            alloc st := reg_dispstat & 0xFFF8
+            if ppu_vcount >= 160 and ppu_vcount <= 226 { st |= 1 }
+            if ppu_in_hblank { st |= 2 }
+            if ppu_vcount == (reg_dispstat >> 8) { st |= 4 }
+            return st
         }
-        return tmr_ctrl[ch]
+        if a == 0x006 { return ppu_vcount }
+        if a == 0x000 { return reg_dispcnt }
+        if a >= 0x008 and a <= 0x00E {
+            # BG0 and BG1 have no bit 13.
+            if a < 0x00C { return bg_cnt[(a - 0x008) >> 1] & 0xDFFF }
+            return bg_cnt[(a - 0x008) >> 1]
+        }
+        if a == 0x048 { return reg_winin }
+        if a == 0x04A { return reg_winout }
+        if a == 0x050 { return reg_bldcnt }
+        if a == 0x052 { return reg_bldalpha }
+        if a == 0x002 { return io[2] | (io[3] << 8) }
+        return io_nothing(a)
     }
+    if a >= 0x100 {
+        if a <= 0x10E {
+            alloc ch := (a - 0x100) >> 2
+            if (a & 2) == 0 { return timer_read_cnt(ch) }
+            return tmr_ctrl[ch]
+        }
+        if a == 0x130 { return reg_keyinput }
+        if a == 0x202 { return reg_if }
+        if a == 0x200 { return reg_ie }
+        if a == 0x208 { return reg_ime }
+        if a == 0x204 { return reg_waitcnt }
+        if a == 0x132 { return reg_keycnt }
+        if a == 0x300 { return reg_postflg }
+        if a == 0x206 or a == 0x20A or a == 0x302 or a == 0x136 or a == 0x142 or a == 0x15A { return 0 }
+        if (a >= 0x120 and a < 0x12C) or (a >= 0x134 and a < 0x15C) { return io[a] | (io[a + 1] << 8) }
+        return io_nothing(a)
+    }
+    if a <= 0x09E { return apu_read16(a) }
+    if a == 0x0BA { return dma_cnt_h[0] }
+    if a == 0x0C6 { return dma_cnt_h[1] }
+    if a == 0x0D2 { return dma_cnt_h[2] }
+    if a == 0x0DE { return dma_cnt_h[3] }
+    if a == 0x0B8 or a == 0x0C4 or a == 0x0D0 or a == 0x0DC { return 0 }
+    return io_nothing(a)
+}
 
-    if a == 0x130 { return reg_keyinput }
-    if a == 0x132 { return reg_keycnt }
-    if a == 0x200 { return reg_ie }
-    if a == 0x202 { return reg_if }
-    if a == 0x204 { return reg_waitcnt }
-    if a == 0x206 { return 0 }
-    if a == 0x208 { return reg_ime }
-    if a == 0x20A { return 0 }
-    if a == 0x300 { return reg_postflg }
-
-    return io[a] | (io[a + 1] << 8)
+# A register that cannot be read, or none at all.
+proc io_nothing(a) {
+    return (open_bus() >> ((a & 2) << 3)) & 0xFFFF
 }
 
 proc io_read8(off) {
@@ -2730,6 +2728,14 @@ proc read32(addr) {
     return open_bus()
 }
 
+# Every fourth halfword is a parameter for turning, which draw_obj_turned looks
+# up itself; games change those on every line. The others matter if they differ.
+proc oam_write(off, v) {
+    if (off & 6) != 6 and (oam[off] | (oam[off + 1] << 8)) != v { oam_changed := true }
+    oam[off] := v & 0xFF
+    oam[off + 1] := v >> 8
+}
+
 proc write8(addr, val) {
     alloc v := val & 0xFF
     alloc r := (addr >> 24) & 0xFF
@@ -2834,9 +2840,7 @@ proc write16(addr, val) {
         return none
     }
     if r == 0x07 {
-        alloc off := a & 0x3FE
-        oam[off] := v & 0xFF
-        oam[off + 1] := (v >> 8) & 0xFF
+        oam_write(a & 0x3FE, v)
         return none
     }
     if r == 0x0E or r == 0x0F {
@@ -2903,11 +2907,8 @@ proc write32(addr, val) {
         return none
     }
     if r == 0x07 {
-        alloc off := a & 0x3FC
-        oam[off] := v & 0xFF
-        oam[off + 1] := (v >> 8) & 0xFF
-        oam[off + 2] := (v >> 16) & 0xFF
-        oam[off + 3] := (v >> 24) & 0xFF
+        oam_write(a & 0x3FC, v & 0xFFFF)
+        oam_write((a & 0x3FC) + 2, v >> 16)
         return none
     }
     if r == 0x0E or r == 0x0F {
@@ -2960,956 +2961,820 @@ proc cpu_read_sh(addr) {
     return h
 }
 
-# === Full 240x160 PPU Scanline Renderer ======================================
+# === Picture: One Scanline at a Time =========================================
+#
+# A line is painted from the back to the front into `line`: the backdrop, then
+# for each priority from 3 down to 0 the backgrounds from BG3 to BG0 and the
+# sprites on top of them. A line without colour effects holds the finished
+# colours. With effects the two uppermost layers matter, so every pixel is a
+# pair: the front one in bits 0..31, the one behind it in bits 32..63, each as
+# the 15-bit colour, a bit for its layer (16 << layer number: BG0..BG3, 4
+# sprites, 5 backdrop) and bit 22 for a half-transparent sprite.
+#
+# Windows cut the line into pieces with the same rules throughout; a layer is
+# painted piece by piece, so no pixel has to ask.
 
-proc ppu_render_sprites(y, bg_mode) {
-    alloc x := 0
-    loop x < 240 {
-        obj_prio[x] := 4
-        obj_semi[x] := 0
-        obj_win[x] := 0
-        obj_mos[x] := 0
-        x += 1
+alloc line := list_repeat(0, 256)
+alloc seg_from := list_repeat(0, 260)      # where a piece starts; one more marks the end
+alloc seg_mask := list_repeat(0x3F, 260)   # what shows there, as in WININ
+alloc seg_n := 1
+
+# Sprites, taken from OAM when it has changed. obj_line holds, for every line,
+# the numbers of the sprites that touch it in painting order, 128 places each.
+alloc oam_changed := true
+alloc obj_a0 := list_repeat(0, 128)
+alloc obj_a1 := list_repeat(0, 128)
+alloc obj_a2 := list_repeat(0, 128)
+alloc obj_w := list_repeat(0, 128)
+alloc obj_h := list_repeat(0, 128)
+alloc obj_level := list_repeat(4, 128)     # priority; 4 hidden, 5 part of the sprite window
+alloc obj_line := list_repeat(0, 20480)
+alloc obj_line_n := list_repeat(0, 160)
+alloc obj_line_half := list_repeat(0, 160) # whether a half-transparent one is among them
+alloc obj_windows := 0                     # how many sprites make the sprite window
+
+proc obj_collect() {
+    oam_changed := false
+    obj_windows := 0
+    alloc i := 0
+    loop i < 160 {
+        obj_line_n[i] := 0
+        obj_line_half[i] := 0
+        i += 1
     }
-
-    alloc map_1d := (reg_dispcnt & 0x0040) != 0
-    alloc obj_mos_h := ((reg_mosaic >> 8) & 0x0F) + 1
-    alloc obj_mos_v := ((reg_mosaic >> 12) & 0x0F) + 1
-    alloc has_semi := false
-    alloc has_mos := false
-
-    alloc idx := 0
-    loop idx < 128 {
-        alloc base := idx << 3
-        alloc a0 := oam[base] | (oam[base + 1] << 8)
-        alloc is_aff := (a0 & 0x0100) != 0
-        alloc dbl_or_dis := (a0 & 0x0200) != 0
-        if not is_aff and dbl_or_dis {
-            idx += 1
-            continue
-        }
-        alloc obj_mode := (a0 >> 10) & 3
-        if obj_mode == 3 {
-            idx += 1
-            continue
-        }
-        alloc shape := (a0 >> 14) & 3
-        if shape == 3 {
-            idx += 1
-            continue
-        }
-
-        alloc a1 := oam[base + 2] | (oam[base + 3] << 8)
-        alloc sz := (shape << 2) | ((a1 >> 14) & 3)
-        alloc w := OBJ_W[sz]
-        alloc h := OBJ_H[sz]
-        alloc bw := w
-        alloc bh := h
-        if is_aff and dbl_or_dis {
-            bw := w << 1
-            bh := h << 1
-        }
-
-        alloc sp_y := a0 & 0xFF
-        alloc oy := (y - sp_y) & 0xFF
-        if oy >= bh {
-            idx += 1
-            continue
-        }
-
-        alloc sp_x := a1 & 0x1FF
-        if sp_x >= 256 { sp_x -= 512 }
-        if sp_x >= 240 or (sp_x + bw) <= 0 {
-            idx += 1
-            continue
-        }
-
-        alloc a2 := oam[base + 4] | (oam[base + 5] << 8)
-        alloc base_tile := a2 & 0x3FF
-        if bg_mode >= 3 and base_tile < 512 {
-            idx += 1
-            continue
-        }
-
-        alloc sp_prio := (a2 >> 10) & 3
-        alloc is_8bpp := (a0 & 0x2000) != 0
-        alloc pal_base := ((a2 >> 12) & 0x0F) << 4
-        alloc is_mos := (a0 & 0x1000) != 0
-        alloc is_win := obj_mode == 2
-        alloc is_semi := 0
-        if obj_mode == 1 {
-            is_semi := 1
-            has_semi := true
-        }
-        if is_mos {
-            has_mos := true
-            if obj_mos_v > 1 {
-                alloc my := y - (y % obj_mos_v)
-                alloc moy := (my - sp_y) & 0xFF
-                if moy < bh { oy := moy } else { oy := 0 }
+    i := 0
+    loop i < 128 {
+        alloc o := i << 3
+        alloc a0 := oam[o] | (oam[o + 1] << 8)
+        alloc level := 4
+        # Bits 8 and 9: 2 is "off". Mode 3 and shape 3 do not exist.
+        if (a0 & 0x300) != 0x200 and (a0 & 0xC00) != 0xC00 and (a0 & 0xC000) != 0xC000 {
+            alloc a1 := oam[o + 2] | (oam[o + 3] << 8)
+            alloc a2 := oam[o + 4] | (oam[o + 5] << 8)
+            alloc size := ((a0 >> 12) & 12) | (a1 >> 14)
+            alloc w := OBJ_W[size]
+            alloc h := OBJ_H[size]
+            obj_a0[i] := a0
+            obj_a1[i] := a1
+            obj_a2[i] := a2
+            obj_w[i] := w
+            obj_h[i] := h
+            if (a0 & 0x300) == 0x300 { w := w << 1 }
+            alloc x := a1 & 511
+            if x < 240 or x + w > 512 {
+                level := (a2 >> 10) & 3
+                if (a0 & 0xC00) == 0x800 {
+                    level := 5
+                    obj_windows += 1
+                }
             }
         }
-
-        alloc x_start := sp_x
-        if x_start < 0 { x_start := 0 }
-        alloc x_end := sp_x + bw
-        if x_end > 240 { x_end := 240 }
-        alloc tiles_w := w >> 3
-
-        if is_aff {
-            alloc grp := ((a1 >> 9) & 0x1F) << 5
-            alloc pa := s16(oam[grp + 6] | (oam[grp + 7] << 8))
-            alloc pb := s16(oam[grp + 14] | (oam[grp + 15] << 8))
-            alloc pc := s16(oam[grp + 22] | (oam[grp + 23] << 8))
-            alloc pd := s16(oam[grp + 30] | (oam[grp + 31] << 8))
-
-            alloc dy := oy - (bh >> 1)
-            alloc dx0 := (x_start - sp_x) - (bw >> 1)
-            alloc tx_fp := pa * dx0 + pb * dy + (w << 7)
-            alloc ty_fp := pc * dx0 + pd * dy + (h << 7)
-
-            alloc sx := x_start
-            loop sx < x_end {
-                alloc tex_x := tx_fp >> 8
-                alloc tex_y := ty_fp >> 8
-                tx_fp += pa
-                ty_fp += pc
-                if tex_x >= 0 and tex_x < w and tex_y >= 0 and tex_y < h {
-                    alloc tx := tex_x >> 3
-                    alloc ty := tex_y >> 3
-                    alloc px := tex_x & 7
-                    alloc py := tex_y & 7
-                    alloc col := 0
-                    if is_8bpp {
-                        alloc tnum := 0
-                        if map_1d {
-                            tnum := (base_tile + ((ty * tiles_w + tx) << 1)) & 0x3FF
-                        } else {
-                            tnum := ((base_tile & 0x3E0) + (ty << 5) + (((base_tile & 0x1E) + (tx << 1)) & 0x1F)) & 0x3FF
-                        }
-                        col := vram[0x10000 + (((tnum << 5) + (py << 3) + px) & 0x7FFF)]
-                    } else {
-                        alloc tnum := 0
-                        if map_1d {
-                            tnum := (base_tile + ty * tiles_w + tx) & 0x3FF
-                        } else {
-                            tnum := ((base_tile & 0x3E0) + (ty << 5) + ((base_tile + tx) & 0x1F)) & 0x3FF
-                        }
-                        alloc vb := vram[0x10000 + (((tnum << 5) + (py << 2) + (px >> 1)) & 0x7FFF)]
-                        if (px & 1) == 0 { col := vb & 0x0F } else { col := (vb >> 4) & 0x0F }
+        obj_level[i] := level
+        i += 1
+    }
+    alloc level := 3
+    loop level >= 0 {
+        i := 127
+        loop i >= 0 {
+            if obj_level[i] == level {
+                alloc a0 := obj_a0[i]
+                alloc y := a0 & 255
+                alloc n := obj_h[i]
+                alloc half := (a0 >> 10) & 1
+                if (a0 & 0x300) == 0x300 { n := n << 1 }
+                loop n > 0 {
+                    if y < 160 {
+                        alloc at := obj_line_n[y]
+                        obj_line[(y << 7) + at] := i
+                        obj_line_n[y] := at + 1
+                        if half != 0 { obj_line_half[y] := 1 }
                     }
-                    if col != 0 {
-                        if is_win {
-                            obj_win[sx] := 1
-                        } else if sp_prio < obj_prio[sx] {
-                            obj_prio[sx] := sp_prio
-                            obj_semi[sx] := is_semi
-                            if is_mos { obj_mos[sx] := 1 } else { obj_mos[sx] := 0 }
-                            if is_8bpp {
-                                obj_rgb[sx] := obj_pal_rgb[col]
-                            } else {
-                                obj_rgb[sx] := obj_pal_rgb[pal_base | col]
-                            }
-                        }
-                    }
+                    y := (y + 1) & 255
+                    n -= 1
                 }
-                sx += 1
             }
-        } else {
-            # Regular (non-affine) sprite.
-            alloc hflip := (a1 & 0x1000) != 0
-            alloc vflip := (a1 & 0x2000) != 0
-            alloc tex_y := oy
-            if vflip { tex_y := h - 1 - oy }
-            alloc ty := tex_y >> 3
-            alloc py := tex_y & 7
-            alloc ty_w := ty * tiles_w
-            alloc ty_row2d := (base_tile & 0x3E0) + (ty << 5)
-            alloc bt_lo8 := base_tile & 0x1E
-            alloc py_off4 := py << 2
-            alloc py_off8 := py << 3
-            alloc mos_val := 0
-            if is_mos { mos_val := 1 }
-
-            alloc sx := x_start
-            loop sx < x_end {
-                if not is_win and sp_prio >= obj_prio[sx] {
-                    sx += 1
-                    continue
-                }
-                alloc tex_x := sx - sp_x
-                if hflip { tex_x := w - 1 - tex_x }
-                alloc tx := tex_x >> 3
-                alloc px := tex_x & 7
-                alloc col := 0
-                if is_8bpp {
-                    alloc tnum := 0
-                    if map_1d {
-                        tnum := (base_tile + ((ty_w + tx) << 1)) & 0x3FF
-                    } else {
-                        tnum := (ty_row2d + ((bt_lo8 + (tx << 1)) & 0x1F)) & 0x3FF
-                    }
-                    col := vram[0x10000 + (((tnum << 5) + py_off8 + px) & 0x7FFF)]
-                } else {
-                    alloc tnum := 0
-                    if map_1d {
-                        tnum := (base_tile + ty_w + tx) & 0x3FF
-                    } else {
-                        tnum := (ty_row2d + ((base_tile + tx) & 0x1F)) & 0x3FF
-                    }
-                    alloc vb := vram[0x10000 + (((tnum << 5) + py_off4 + (px >> 1)) & 0x7FFF)]
-                    if (px & 1) == 0 { col := vb & 0x0F } else { col := (vb >> 4) & 0x0F }
-                }
-                if col != 0 {
-                    if is_win {
-                        obj_win[sx] := 1
-                    } else {
-                        obj_prio[sx] := sp_prio
-                        obj_semi[sx] := is_semi
-                        obj_mos[sx] := mos_val
-                        if is_8bpp {
-                            obj_rgb[sx] := obj_pal_rgb[col]
-                        } else {
-                            obj_rgb[sx] := obj_pal_rgb[pal_base | col]
-                        }
-                    }
-                }
-                sx += 1
-            }
+            i -= 1
         }
-        idx += 1
-    }
-
-    # Horizontal OBJ mosaic post-pass (only when needed).
-    if has_mos and obj_mos_h > 1 {
-        alloc sx := 0
-        alloc hold_rgb := 0
-        alloc hold_prio := 4
-        alloc hold_semi := 0
-        alloc mcnt := 0
-        loop sx < 240 {
-            if mcnt == 0 {
-                hold_rgb := obj_rgb[sx]
-                hold_prio := obj_prio[sx]
-                hold_semi := obj_semi[sx]
-            } else if obj_mos[sx] != 0 {
-                obj_rgb[sx] := hold_rgb
-                obj_prio[sx] := hold_prio
-                obj_semi[sx] := hold_semi
-            }
-            mcnt += 1
-            if mcnt >= obj_mos_h { mcnt := 0 }
-            sx += 1
-        }
-    }
-
-    return has_semi
-}
-
-proc ppu_compute_windows(y) {
-    alloc w0_en := (reg_dispcnt & 0x2000) != 0
-    alloc w1_en := (reg_dispcnt & 0x4000) != 0
-    alloc wo_en := (reg_dispcnt & 0x8000) != 0
-
-    alloc w0_in_y := false
-    alloc w0_x1 := 0
-    alloc w0_x2 := 0
-    if w0_en {
-        alloc y1 := (reg_win0v >> 8) & 0xFF
-        alloc y2 := reg_win0v & 0xFF
-        if y1 <= y2 { w0_in_y := y >= y1 and y < y2 }
-        else { w0_in_y := y >= y1 or y < y2 }
-        w0_x1 := (reg_win0h >> 8) & 0xFF
-        w0_x2 := reg_win0h & 0xFF
-    }
-
-    alloc w1_in_y := false
-    alloc w1_x1 := 0
-    alloc w1_x2 := 0
-    if w1_en {
-        alloc y1 := (reg_win1v >> 8) & 0xFF
-        alloc y2 := reg_win1v & 0xFF
-        if y1 <= y2 { w1_in_y := y >= y1 and y < y2 }
-        else { w1_in_y := y >= y1 or y < y2 }
-        w1_x1 := (reg_win1h >> 8) & 0xFF
-        w1_x2 := reg_win1h & 0xFF
-    }
-
-    alloc m_out := reg_winout & 0x3F
-    alloc m_obj := (reg_winout >> 8) & 0x3F
-    alloc m_w1 := (reg_winin >> 8) & 0x3F
-    alloc m_w0 := reg_winin & 0x3F
-
-    alloc x := 0
-    loop x < 240 {
-        alloc m := m_out
-        if wo_en and obj_win[x] != 0 {
-            m := m_obj
-        }
-        if w1_in_y {
-            alloc in1 := false
-            if w1_x1 <= w1_x2 { in1 := x >= w1_x1 and x < w1_x2 }
-            else { in1 := x >= w1_x1 or x < w1_x2 }
-            if in1 { m := m_w1 }
-        }
-        if w0_in_y {
-            alloc in0 := false
-            if w0_x1 <= w0_x2 { in0 := x >= w0_x1 and x < w0_x2 }
-            else { in0 := x >= w0_x1 or x < w0_x2 }
-            if in0 { m := m_w0 }
-        }
-        win_mask[x] := m
-        x += 1
+        level -= 1
     }
 }
 
-proc ppu_render_reg_bg(bg, y, use_win, need_blend) {
-    alloc cnt := bg_cnt[bg]
-    alloc prio := cnt & 3
-    alloc key := (prio << 3) | (bg + 1)
-    alloc lbit := 1 << bg
-    alloc cbb := ((cnt >> 2) & 3) << 14
-    alloc sbb := (cnt >> 8) & 0x1F
-    alloc is_8bpp := (cnt & 0x0080) != 0
-    alloc sz := (cnt >> 14) & 3
-    alloc use_mos := (cnt & 0x0040) != 0
-    alloc mos_h := 1
-    alloc sy := y
-    if use_mos {
-        mos_h := (reg_mosaic & 0x0F) + 1
-        alloc mos_v := ((reg_mosaic >> 4) & 0x0F) + 1
-        if mos_v > 1 {
-            sy := y - (y % mos_v)
-        }
-    }
-
-    alloc w_mask := 255
-    if (sz & 1) != 0 { w_mask := 511 }
-    alloc h_mask := 255
-    if (sz & 2) != 0 { h_mask := 511 }
-
-    alloc my := (sy + bg_vofs[bg]) & h_mask
-    alloc ty := my >> 3
-    alloc py := my & 7
-    alloc sb_y := 0
-    if (sz & 2) != 0 and (ty & 32) != 0 {
-        if sz == 3 { sb_y := 2 } else { sb_y := 1 }
-    }
-    alloc row_tile_off := (ty & 31) << 6
-    alloc hofs := bg_hofs[bg]
-
-    # Fast tile-span path when horizontal mosaic is inactive (99.9% of frames):
-    # fetches each tilemap entry once per 8 pixels and fast-skips empty tile rows.
-    if mos_h == 1 {
-        alloc x := 0
-        loop x < 240 {
-            alloc mx := (x + hofs) & w_mask
-            alloc tx := mx >> 3
-            alloc px := mx & 7
-            alloc span := 8 - px
-            if x + span > 240 { span := 240 - x }
-
-            alloc sb := sbb + sb_y
-            if (sz & 1) != 0 and (tx & 32) != 0 {
-                sb += 1
-            }
-            alloc map_addr := (((sb & 0x1F) << 11) + row_tile_off + ((tx & 31) << 1)) & 0xFFFF
-            alloc entry := vram[map_addr] | (vram[map_addr + 1] << 8)
-            alloc tnum := entry & 0x3FF
-            alloc hflip := (entry & 0x0400) != 0
-            alloc fpy := py
-            if (entry & 0x0800) != 0 { fpy := 7 - py }
-
-            if is_8bpp {
-                alloc row_addr := cbb + (tnum << 6) + (fpy << 3)
-                if row_addr < 0x10000 {
-                    alloc row_or := vram[row_addr] | vram[row_addr + 1] | vram[row_addr + 2] | vram[row_addr + 3]
-                    row_or |= vram[row_addr + 4] | vram[row_addr + 5] | vram[row_addr + 6] | vram[row_addr + 7]
-                    if row_or != 0 {
-                        alloc fpx := px
-                        alloc step := 1
-                        if hflip {
-                            fpx := 7 - px
-                            step := -1
-                        }
-                        alloc end_x := x + span
-                        alloc xx := x
-                        if not use_win and not need_blend {
-                            loop xx < end_x {
-                                if key < top_prio[xx] {
-                                    alloc col := vram[row_addr + fpx]
-                                    if col != 0 {
-                                        top_rgb[xx] := bg_pal_rgb[col]
-                                        top_prio[xx] := key
-                                    }
-                                }
-                                fpx += step
-                                xx += 1
-                            }
-                        } else {
-                            loop xx < end_x {
-                                if not use_win or (win_mask[xx] & lbit) != 0 {
-                                    alloc col := vram[row_addr + fpx]
-                                    if col != 0 {
-                                        alloc rgb := bg_pal_rgb[col]
-                                        if key < top_prio[xx] {
-                                            if need_blend {
-                                                bot_rgb[xx] := top_rgb[xx]
-                                                bot_prio[xx] := top_prio[xx]
-                                                bot_layer[xx] := top_layer[xx]
-                                            }
-                                            top_rgb[xx] := rgb
-                                            top_prio[xx] := key
-                                            top_layer[xx] := lbit
-                                            top_semi[xx] := 0
-                                        } else if need_blend and key < bot_prio[xx] {
-                                            bot_rgb[xx] := rgb
-                                            bot_prio[xx] := key
-                                            bot_layer[xx] := lbit
-                                        }
-                                    }
-                                }
-                                fpx += step
-                                xx += 1
-                            }
-                        }
-                    }
-                }
-            } else {
-                alloc row_addr := cbb + (tnum << 5) + (fpy << 2)
-                if row_addr < 0x10000 {
-                    if (vram[row_addr] | vram[row_addr + 1] | vram[row_addr + 2] | vram[row_addr + 3]) != 0 {
-                        alloc pal_base := ((entry >> 12) & 0x0F) << 4
-                        alloc fpx := px
-                        alloc step := 1
-                        if hflip {
-                            fpx := 7 - px
-                            step := -1
-                        }
-                        alloc end_x := x + span
-                        alloc xx := x
-                        if not use_win and not need_blend {
-                            loop xx < end_x {
-                                if key < top_prio[xx] {
-                                    alloc vb := vram[row_addr + (fpx >> 1)]
-                                    alloc col := 0
-                                    if (fpx & 1) == 0 { col := vb & 0x0F } else { col := (vb >> 4) & 0x0F }
-                                    if col != 0 {
-                                        top_rgb[xx] := bg_pal_rgb[pal_base | col]
-                                        top_prio[xx] := key
-                                    }
-                                }
-                                fpx += step
-                                xx += 1
-                            }
-                        } else {
-                            loop xx < end_x {
-                                if not use_win or (win_mask[xx] & lbit) != 0 {
-                                    alloc vb := vram[row_addr + (fpx >> 1)]
-                                    alloc col := 0
-                                    if (fpx & 1) == 0 { col := vb & 0x0F } else { col := (vb >> 4) & 0x0F }
-                                    if col != 0 {
-                                        alloc rgb := bg_pal_rgb[pal_base | col]
-                                        if key < top_prio[xx] {
-                                            if need_blend {
-                                                bot_rgb[xx] := top_rgb[xx]
-                                                bot_prio[xx] := top_prio[xx]
-                                                bot_layer[xx] := top_layer[xx]
-                                            }
-                                            top_rgb[xx] := rgb
-                                            top_prio[xx] := key
-                                            top_layer[xx] := lbit
-                                            top_semi[xx] := 0
-                                        } else if need_blend and key < bot_prio[xx] {
-                                            bot_rgb[xx] := rgb
-                                            bot_prio[xx] := key
-                                            bot_layer[xx] := lbit
-                                        }
-                                    }
-                                }
-                                fpx += step
-                                xx += 1
-                            }
-                        }
-                    }
-                }
-            }
-            x += span
-        }
+# One sprite on one line, between two columns. `pairs` says how `line` is kept.
+proc draw_obj(i, y, from, to, pairs) {
+    alloc a0 := obj_a0[i]
+    alloc a1 := obj_a1[i]
+    alloc a2 := obj_a2[i]
+    if (a0 & 0x1100) != 0 {
+        draw_obj_turned(i, y, from, to, pairs)
         return none
     }
-
-    alloc last_rgb := 0
-    alloc last_vis := false
-    alloc x := 0
-    loop x < 240 {
-        alloc sx := x
-        if mos_h > 1 {
-            if (x % mos_h) != 0 {
-                if last_vis {
-                    if not use_win or (win_mask[x] & lbit) != 0 {
-                        if key < top_prio[x] {
-                            if need_blend {
-                                bot_rgb[x] := top_rgb[x]
-                                bot_prio[x] := top_prio[x]
-                                bot_layer[x] := top_layer[x]
-                            }
-                            top_rgb[x] := last_rgb
-                            top_prio[x] := key
-                            top_layer[x] := lbit
-                            top_semi[x] := 0
-                        } else if need_blend and key < bot_prio[x] {
-                            bot_rgb[x] := last_rgb
-                            bot_prio[x] := key
-                            bot_layer[x] := lbit
+    if (reg_dispcnt & 7) >= 3 and (a2 & 0x3FF) < 512 { return none }
+    alloc w := obj_w[i]
+    alloc x := a1 & 511
+    if x >= 256 { x -= 512 }
+    if x >= to or x + w <= from { return none }
+    alloc ty := (y - (a0 & 255)) & 255
+    if (a1 & 0x2000) != 0 { ty := obj_h[i] - 1 - ty }
+    alloc flip := (a1 & 0x1000) != 0
+    alloc wide := (a0 >> 13) & 1                   # 256 colours: two tile numbers each
+    alloc tag := 0x100000 | ((a0 & 0x400) << 12)
+    alloc tile := a2 & 0x3FF
+    alloc start := 0                                # first tile of the row
+    alloc mask := 0x3FF
+    if (reg_dispcnt & 0x40) != 0 {
+        start := tile + (((ty >> 3) * (w >> 3)) << wide)
+    } else {
+        # The tiles are a sheet of 32 by 32: a row wraps inside it.
+        start := tile + ((ty >> 3) << 5)
+        mask := 31
+        if wide == 1 { start &= 0x3FE }
+    }
+    alloc high := start & (0x3FF ^ mask)
+    alloc fine := 0x10000 + ((ty & 7) << (2 + wide))
+    alloc pal := 256 | ((a2 >> 8) & 0xF0)
+    alloc col := 0
+    if from > x { col := (from - x) >> 3 }
+    alloc cols := w >> 3
+    loop col < cols {
+        alloc sx := x + (col << 3)
+        if sx >= to { break }
+        alloc c := col
+        if flip { c := cols - 1 - col }
+        alloc number := high | ((start + (c << wide)) & mask)
+        alloc t := fine + ((number << 5) & 0x7FFF)
+        alloc k := 0
+        if from > sx { k := from - sx }
+        alloc n := 8 - k
+        if to - sx < 8 { n := to - sx - k }
+        if wide == 0 {
+            alloc bits := vram[t] | (vram[t + 1] << 8) | (vram[t + 2] << 16) | (vram[t + 3] << 24)
+            if bits != 0 {
+                alloc p := sx + k
+                alloc step := 1
+                if flip {
+                    p := sx + k + n - 1
+                    step := -1
+                }
+                if n < 8 {
+                    if flip { bits := bits >> ((8 - k - n) << 2) } else { bits := bits >> (k << 2) }
+                    bits &= (1 << (n << 2)) - 1
+                }
+                if pairs {
+                    loop bits != 0 {
+                        alloc v := bits & 15
+                        if v != 0 {
+                            alloc old := line[p & 255]
+                            if (old & 0x100000) != 0 { old := old >> 32 }
+                            line[p & 255] := (old << 32) | pal_raw[pal | v] | tag
                         }
+                        p += step
+                        bits := bits >> 4
                     }
-                }
-                x += 1
-                continue
-            }
-        }
-
-        if use_win and (win_mask[x] & lbit) == 0 and mos_h <= 1 {
-            x += 1
-            continue
-        }
-
-        alloc mx := (sx + hofs) & w_mask
-        alloc tx := mx >> 3
-        alloc px := mx & 7
-        alloc sb := sbb + sb_y
-        if (sz & 1) != 0 and (tx & 32) != 0 {
-            sb += 1
-        }
-        alloc map_addr := (((sb & 0x1F) << 11) + row_tile_off + ((tx & 31) << 1)) & 0xFFFF
-        alloc entry := vram[map_addr] | (vram[map_addr + 1] << 8)
-        alloc tnum := entry & 0x3FF
-        alloc fpx := px
-        alloc fpy := py
-        if (entry & 0x0400) != 0 { fpx := 7 - px }
-        if (entry & 0x0800) != 0 { fpy := 7 - py }
-
-        alloc col := 0
-        alloc rgb := 0
-        if is_8bpp {
-            alloc taddr := cbb + (tnum << 6) + (fpy << 3) + fpx
-            if taddr < 0x10000 {
-                col := vram[taddr]
-                if col != 0 { rgb := bg_pal_rgb[col] }
-            }
-        } else {
-            alloc taddr := cbb + (tnum << 5) + (fpy << 2) + (fpx >> 1)
-            if taddr < 0x10000 {
-                alloc vb := vram[taddr]
-                if (fpx & 1) == 0 { col := vb & 0x0F } else { col := (vb >> 4) & 0x0F }
-                if col != 0 {
-                    rgb := bg_pal_rgb[(((entry >> 12) & 0x0F) << 4) | col]
-                }
-            }
-        }
-
-        if col != 0 {
-            last_rgb := rgb
-            last_vis := true
-            if not use_win or (win_mask[x] & lbit) != 0 {
-                if key < top_prio[x] {
-                    if need_blend {
-                        bot_rgb[x] := top_rgb[x]
-                        bot_prio[x] := top_prio[x]
-                        bot_layer[x] := top_layer[x]
+                } else {
+                    loop bits != 0 {
+                        alloc v := bits & 15
+                        if v != 0 { line[p & 255] := pal_rgb[pal | v] }
+                        p += step
+                        bits := bits >> 4
                     }
-                    top_rgb[x] := rgb
-                    top_prio[x] := key
-                    top_layer[x] := lbit
-                    top_semi[x] := 0
-                } else if need_blend and key < bot_prio[x] {
-                    bot_rgb[x] := rgb
-                    bot_prio[x] := key
-                    bot_layer[x] := lbit
                 }
             }
         } else {
-            last_vis := false
+            alloc p := sx + k
+            alloc at := t + k
+            alloc step := 1
+            if flip {
+                at := t + 7 - k
+                step := -1
+            }
+            loop n > 0 {
+                alloc v := vram[at]
+                if v != 0 {
+                    if pairs {
+                        alloc old := line[p & 255]
+                        if (old & 0x100000) != 0 { old := old >> 32 }
+                        line[p & 255] := (old << 32) | pal_raw[256 | v] | tag
+                    } else {
+                        line[p & 255] := pal_rgb[256 | v]
+                    }
+                }
+                at += step
+                p += 1
+                n -= 1
+            }
+        }
+        col += 1
+    }
+}
+
+# A sprite that is turned, or has a mosaic, or makes the sprite window (then the
+# columns are 0 and 240 and obj_win takes it): pixel by pixel.
+proc draw_obj_turned(i, y, from, to, pairs) {
+    alloc a0 := obj_a0[i]
+    alloc a1 := obj_a1[i]
+    alloc a2 := obj_a2[i]
+    alloc window := (a0 & 0xC00) == 0x800
+    alloc tile := a2 & 0x3FF
+    if (reg_dispcnt & 7) >= 3 and tile < 512 { return none }
+    alloc w := obj_w[i]
+    alloc h := obj_h[i]
+    alloc bw := w
+    alloc bh := h
+    if (a0 & 0x300) == 0x300 {
+        bw := w << 1
+        bh := h << 1
+    }
+    alloc x0 := a1 & 511
+    if x0 >= 256 { x0 -= 512 }
+    alloc oy := (y - (a0 & 255)) & 255
+    alloc mos := 1
+    if (a0 & 0x1000) != 0 {
+        mos := ((reg_mosaic >> 8) & 15) + 1
+        alloc mos_v := ((reg_mosaic >> 12) & 15) + 1
+        oy -= y % mos_v
+        if oy < 0 { oy := 0 }
+    }
+    alloc pa := 256
+    alloc pb := 0
+    alloc pc := 0
+    alloc pd := 256
+    if (a0 & 0x100) != 0 {
+        alloc g := ((a1 >> 9) & 31) << 5
+        pa := s16(oam[g + 6] | (oam[g + 7] << 8))
+        pb := s16(oam[g + 14] | (oam[g + 15] << 8))
+        pc := s16(oam[g + 22] | (oam[g + 23] << 8))
+        pd := s16(oam[g + 30] | (oam[g + 31] << 8))
+    } else {
+        # Turned about its middle, a mirrored sprite lands one pixel off.
+        if (a1 & 0x1000) != 0 { pa := -256 }
+        if (a1 & 0x2000) != 0 { pd := -256 }
+    }
+    alloc x := x0
+    if x < from { x := from }
+    alloc end := x0 + bw
+    if end > to { end := to }
+    alloc dy := oy - (bh >> 1)
+    alloc tx0 := pb * dy + (w << 7)
+    alloc ty0 := pd * dy + (h << 7)
+    if pa == -256 and (a0 & 0x100) == 0 { tx0 -= 256 }
+    if pd == -256 and (a0 & 0x100) == 0 { ty0 -= 256 }
+    alloc wide := (a0 >> 13) & 1
+    alloc flat := (reg_dispcnt & 0x40) != 0
+    alloc tag := 0x100000 | ((a0 & 0x400) << 12)
+    alloc pal := 256 | ((a2 >> 8) & 0xF0)
+    if wide == 1 { pal := 256 }
+    if not flat and wide == 1 { tile &= 0x3FE }
+    loop x < end {
+        alloc sx := x
+        if mos > 1 {
+            sx := x - x % mos
+            if sx < x0 { sx := x0 }
+        }
+        alloc dx := sx - x0 - (bw >> 1)
+        alloc tx := (pa * dx + tx0) >> 8
+        alloc ty := (pc * dx + ty0) >> 8
+        if tx >= 0 and tx < w and ty >= 0 and ty < h {
+            alloc number := 0
+            if flat { number := tile + (((ty >> 3) * (w >> 3) + (tx >> 3)) << wide) }
+            else { number := ((tile + ((ty >> 3) << 5)) & 0x3E0) | ((tile + ((tx >> 3) << wide)) & 31) }
+            alloc v := 0
+            if wide == 1 {
+                v := vram[0x10000 + (((number << 5) + ((ty & 7) << 3) + (tx & 7)) & 0x7FFF)]
+            } else {
+                v := vram[0x10000 + (((number << 5) + ((ty & 7) << 2) + ((tx & 7) >> 1)) & 0x7FFF)]
+                v := (v >> ((tx & 1) << 2)) & 15
+            }
+            if v != 0 {
+                if window { obj_win[x] := 1 }
+                elif pairs {
+                    alloc old := line[x & 255]
+                    if (old & 0x100000) != 0 { old := old >> 32 }
+                    line[x & 255] := (old << 32) | pal_raw[(pal | v) & 511] | tag
+                } else {
+                    line[x & 255] := pal_rgb[(pal | v) & 511]
+                }
+            }
         }
         x += 1
     }
 }
 
-proc ppu_render_aff_bg(bg, y, use_win, need_blend) {
-    alloc cnt := bg_cnt[bg]
-    alloc prio := cnt & 3
-    alloc key := (prio << 3) | (bg + 1)
-    alloc lbit := 1 << bg
-    alloc cbb := ((cnt >> 2) & 3) << 14
-    alloc sbb_base := ((cnt >> 8) & 0x1F) << 11
-    alloc wrap := (cnt & 0x2000) != 0
-    alloc sz := (cnt >> 14) & 3
-    alloc dim := 128 << sz
-    alloc dim_mask := dim - 1
-    alloc tiles_w := 16 << sz
+# Cuts the line where a window starts or ends.
+proc cut_windows(y) {
+    alloc on := reg_dispcnt >> 13
+    seg_n := 1
+    seg_from[0] := 0
+    seg_mask[0] := 0x3F
+    seg_from[1] := 240
+    if (on & 7) == 0 { return none }
 
+    alloc a1 := 0            # WIN0 from a1 to a2, WIN1 from b1 to b2; empty if equal
+    alloc a2 := 0
+    alloc b1 := 0
+    alloc b2 := 0
+    if (on & 1) != 0 and in_range(y, reg_win0v) {
+        a1 := reg_win0h >> 8
+        a2 := reg_win0h & 255
+    }
+    if (on & 2) != 0 and in_range(y, reg_win1v) {
+        b1 := reg_win1h >> 8
+        b2 := reg_win1h & 255
+    }
+    alloc outside := reg_winout & 0x3F
+    alloc x := 0
+    seg_n := 0
+    loop x < 240 {
+        # The rule here, and how far it holds: up to the nearest edge.
+        alloc m := outside
+        if in_span(x, a1, a2) { m := reg_winin & 0x3F }
+        elif in_span(x, b1, b2) { m := (reg_winin >> 8) & 0x3F }
+        else { m := m | 0x100 }
+        alloc next := 240
+        if a1 > x and a1 < next { next := a1 }
+        if a2 > x and a2 < next { next := a2 }
+        if b1 > x and b1 < next { next := b1 }
+        if b2 > x and b2 < next { next := b2 }
+        seg_from[seg_n] := x
+        seg_mask[seg_n] := m
+        seg_n += 1
+        x := next
+    }
+    seg_from[seg_n] := 240
+
+    if (on & 4) != 0 and (reg_dispcnt & 0x1000) != 0 and obj_windows > 0 {
+        # The sprite window lies under the other two.
+        x := 0
+        loop x < 240 {
+            obj_win[x] := 0
+            x += 1
+        }
+        alloc i := 0
+        alloc found := false
+        loop i < 128 {
+            if obj_level[i] == 5 {
+                alloc h := obj_h[i]
+                if (obj_a0[i] & 0x300) == 0x300 { h := h << 1 }
+                if ((y - (obj_a0[i] & 255)) & 255) < h {
+                    draw_obj_turned(i, y, 0, 240, false)
+                    found := true
+                }
+            }
+            i += 1
+        }
+        if found {
+            alloc inside := (reg_winout >> 8) & 0x3F
+            x := 0
+            i := 0
+            loop i < seg_n {
+                alloc m := seg_mask[i]
+                loop x < seg_from[i + 1] {
+                    if (m & 0x100) != 0 and obj_win[x] != 0 { win_mask[x] := inside } else { win_mask[x] := m & 0x3F }
+                    x += 1
+                }
+                i += 1
+            }
+            seg_n := 0
+            alloc last := -1
+            x := 0
+            loop x < 240 {
+                alloc m := win_mask[x]
+                if m != last {
+                    seg_from[seg_n] := x
+                    seg_mask[seg_n] := m
+                    seg_n += 1
+                    last := m
+                }
+                x += 1
+            }
+            seg_from[seg_n] := 240
+        }
+    }
+}
+
+proc in_range(y, reg_v) {
+    return in_span(y, reg_v >> 8, reg_v & 255)
+}
+
+# From a to b, not including b; past the end and round again if b is smaller.
+proc in_span(x, a, b) {
+    if a <= b { return x >= a and x < b }
+    return x >= a or x < b
+}
+
+proc draw_text(bg, y, from, to, pairs) {
+    alloc cnt := bg_cnt[bg]
+    alloc sy := y
+    if (cnt & 0x40) != 0 {
+        sy := y - y % (((reg_mosaic >> 4) & 15) + 1)
+        if (reg_mosaic & 15) != 0 {
+            draw_text_mosaic(bg, sy, from, to, pairs)
+            return none
+        }
+    }
+    sy += bg_vofs[bg]
+    alloc size := cnt >> 14
+    alloc map := ((cnt >> 8) & 31) << 11
+    if (size & 2) != 0 and (sy & 256) != 0 { map += 0x200 << size }
+    map += ((sy >> 3) & 31) << 6
+    alloc second := (size & 1) << 8
+    alloc chars := (cnt & 12) << 12
+    alloc row := sy & 7
+    alloc tag := 0x10000 << bg
+    alloc sx := from + bg_hofs[bg]
+    alloc x := from
+    alloc deep := (cnt & 0x80) != 0
+    loop x < to {
+        alloc at := map + ((sx >> 2) & 62)
+        if (sx & second) != 0 { at += 0x800 }
+        at &= 0xFFFE
+        alloc e := vram[at] | (vram[at + 1] << 8)
+        alloc k := sx & 7
+        alloc n := 8 - k
+        if n > to - x { n := to - x }
+        alloc r := row
+        if (e & 0x800) != 0 { r := 7 - row }
+        if deep {
+            alloc t := chars + ((e & 0x3FF) << 6) + (r << 3)
+            if t < 0x10000 {
+                alloc step := 1
+                t += k
+                if (e & 0x400) != 0 {
+                    step := -1
+                    t += 7 - k - k
+                }
+                alloc p := x
+                alloc end := x + n
+                if pairs {
+                    loop p < end {
+                        alloc v := vram[t]
+                        if v != 0 { line[p & 255] := (line[p & 255] << 32) | pal_raw[v] | tag }
+                        t += step
+                        p += 1
+                    }
+                } else {
+                    loop p < end {
+                        alloc v := vram[t]
+                        if v != 0 { line[p & 255] := pal_rgb[v] }
+                        t += step
+                        p += 1
+                    }
+                }
+            }
+        } else {
+            alloc t := chars + ((e & 0x3FF) << 5) + (r << 2)
+            alloc bits := 0
+            if t < 0x10000 {
+                bits := vram[t] | (vram[t + 1] << 8) | (vram[t + 2] << 16) | (vram[t + 3] << 24)
+            }
+            if bits != 0 {
+                alloc pal := (e >> 8) & 0xF0
+                alloc p := x
+                alloc step := 1
+                if (e & 0x400) != 0 {
+                    p := x + n - 1
+                    step := -1
+                    k := 8 - k - n
+                }
+                if n < 8 { bits := (bits >> (k << 2)) & ((1 << (n << 2)) - 1) }
+                if pairs {
+                    loop bits != 0 {
+                        alloc v := bits & 15
+                        if v != 0 { line[p & 255] := (line[p & 255] << 32) | pal_raw[pal | v] | tag }
+                        p += step
+                        bits := bits >> 4
+                    }
+                } else {
+                    loop bits != 0 {
+                        alloc v := bits & 15
+                        if v != 0 { line[p & 255] := pal_rgb[pal | v] }
+                        p += step
+                        bits := bits >> 4
+                    }
+                }
+            }
+        }
+        x += n
+        sx += n
+    }
+}
+
+proc draw_text_mosaic(bg, y, from, to, pairs) {
+    alloc cnt := bg_cnt[bg]
+    alloc sy := y + bg_vofs[bg]
+    alloc size := cnt >> 14
+    alloc map := ((cnt >> 8) & 31) << 11
+    if (size & 2) != 0 and (sy & 256) != 0 { map += 0x200 << size }
+    map += ((sy >> 3) & 31) << 6
+    alloc chars := (cnt & 12) << 12
+    alloc tag := 0x10000 << bg
+    alloc mos := (reg_mosaic & 15) + 1
+    alloc x := from
+    alloc colour := -1          # palette entry of this block, 0 if it shows nothing
+    loop x < to {
+        if colour < 0 or x % mos == 0 {
+            alloc sx := x - x % mos + bg_hofs[bg]
+            alloc at := map + ((sx >> 2) & 62)
+            if (sx & ((size & 1) << 8)) != 0 { at += 0x800 }
+            at &= 0xFFFE
+            alloc e := vram[at] | (vram[at + 1] << 8)
+            alloc r := sy & 7
+            alloc k := sx & 7
+            if (e & 0x800) != 0 { r := 7 - r }
+            if (e & 0x400) != 0 { k := 7 - k }
+            colour := 0
+            if (cnt & 0x80) != 0 {
+                alloc t := chars + ((e & 0x3FF) << 6) + (r << 3) + k
+                if t < 0x10000 { colour := vram[t] }
+            } else {
+                alloc t := chars + ((e & 0x3FF) << 5) + (r << 2) + (k >> 1)
+                if t < 0x10000 { colour := (vram[t] >> ((k & 1) << 2)) & 15 }
+                if colour != 0 { colour |= (e >> 8) & 0xF0 }
+            }
+        }
+        if colour != 0 {
+            if pairs { line[x & 255] := (line[x & 255] << 32) | pal_raw[colour] | tag }
+            else { line[x & 255] := pal_rgb[colour] }
+        }
+        x += 1
+    }
+}
+
+proc draw_affine(bg, y, from, to, pairs) {
+    alloc cnt := bg_cnt[bg]
+    alloc size := cnt >> 14
+    alloc dim := 128 << size
+    alloc wrap := (cnt & 0x2000) != 0
+    alloc map := ((cnt >> 8) & 31) << 11
+    alloc chars := (cnt & 12) << 12
+    alloc tag := 0x10000 << bg
     alloc pa := bg_pa[bg]
     alloc pc := bg_pc[bg]
     alloc cx := bg_ref_x[bg]
     alloc cy := bg_ref_y[bg]
-
-    alloc use_mos := (cnt & 0x0040) != 0
-    alloc mos_h := 1
-    if use_mos {
-        mos_h := (reg_mosaic & 0x0F) + 1
-        alloc mos_v := ((reg_mosaic >> 4) & 0x0F) + 1
-        if mos_v > 1 {
-            alloc dy := y % mos_v
-            cx -= dy * bg_pb[bg]
-            cy -= dy * bg_pd[bg]
-        }
+    alloc mos := 1
+    if (cnt & 0x40) != 0 {
+        mos := (reg_mosaic & 15) + 1
+        alloc dy := y % (((reg_mosaic >> 4) & 15) + 1)
+        cx -= dy * bg_pb[bg]
+        cy -= dy * bg_pd[bg]
     }
-
-    alloc last_rgb := 0
-    alloc last_vis := false
-    alloc x := 0
-    loop x < 240 {
-        alloc tx := cx >> 8
-        alloc ty := cy >> 8
-        cx += pa
-        cy += pc
-
-        if mos_h > 1 and (x % mos_h) != 0 {
-            if last_vis and (not use_win or (win_mask[x] & lbit) != 0) {
-                if key < top_prio[x] {
-                    if need_blend {
-                        bot_rgb[x] := top_rgb[x]
-                        bot_prio[x] := top_prio[x]
-                        bot_layer[x] := top_layer[x]
-                    }
-                    top_rgb[x] := last_rgb
-                    top_prio[x] := key
-                    top_layer[x] := lbit
-                    top_semi[x] := 0
-                } else if need_blend and key < bot_prio[x] {
-                    bot_rgb[x] := last_rgb
-                    bot_prio[x] := key
-                    bot_layer[x] := lbit
-                }
-            }
-            x += 1
-            continue
+    alloc x := from
+    alloc px := cx + pa * from
+    alloc py := cy + pc * from
+    loop x < to {
+        if mos > 1 {
+            px := cx + pa * (x - x % mos)
+            py := cy + pc * (x - x % mos)
         }
-
+        alloc tx := px >> 8
+        alloc ty := py >> 8
+        px += pa
+        py += pc
         if wrap {
-            tx &= dim_mask
-            ty &= dim_mask
-        } else if tx < 0 or tx >= dim or ty < 0 or ty >= dim {
-            last_vis := false
-            x += 1
-            continue
+            tx &= dim - 1
+            ty &= dim - 1
         }
-
-        alloc tnum := vram[(sbb_base + (ty >> 3) * tiles_w + (tx >> 3)) & 0xFFFF]
-        alloc taddr := cbb + (tnum << 6) + ((ty & 7) << 3) + (tx & 7)
-        alloc col := 0
-        if taddr < 0x10000 {
-            col := vram[taddr]
-        }
-        if col != 0 {
-            alloc rgb := bg_pal_rgb[col]
-            last_rgb := rgb
-            last_vis := true
-            if not use_win or (win_mask[x] & lbit) != 0 {
-                if key < top_prio[x] {
-                    if need_blend {
-                        bot_rgb[x] := top_rgb[x]
-                        bot_prio[x] := top_prio[x]
-                        bot_layer[x] := top_layer[x]
-                    }
-                    top_rgb[x] := rgb
-                    top_prio[x] := key
-                    top_layer[x] := lbit
-                    top_semi[x] := 0
-                } else if need_blend and key < bot_prio[x] {
-                    bot_rgb[x] := rgb
-                    bot_prio[x] := key
-                    bot_layer[x] := lbit
-                }
+        if tx >= 0 and tx < dim and ty >= 0 and ty < dim {
+            alloc number := vram[(map + ((ty >> 3) << (4 + size)) + (tx >> 3)) & 0xFFFF]
+            alloc v := vram[(chars + (number << 6) + ((ty & 7) << 3) + (tx & 7)) & 0xFFFF]
+            if v != 0 {
+                if pairs { line[x & 255] := (line[x & 255] << 32) | pal_raw[v] | tag }
+                else { line[x & 255] := pal_rgb[v] }
             }
-        } else {
-            last_vis := false
         }
         x += 1
     }
 }
 
-proc ppu_render_bitmap_bg(mode, y, use_win, need_blend) {
-    alloc cnt := bg_cnt[2]
-    alloc prio := cnt & 3
-    alloc key := (prio << 3) | 3
-    alloc lbit := 4
-
-    alloc frame_base := 0
-    if mode != 3 and (reg_dispcnt & 0x0010) != 0 {
-        frame_base := 0xA000
-    }
-    alloc bw := 240
-    alloc bh := 160
+# Modes 3, 4 and 5: BG2 is a picture.
+proc draw_bitmap(mode, y, from, to, pairs) {
+    alloc page := 0
+    if mode != 3 and (reg_dispcnt & 0x10) != 0 { page := 0xA000 }
+    alloc w := 240
+    alloc h := 160
     if mode == 5 {
-        bw := 160
-        bh := 128
+        w := 160
+        h := 128
     }
-
+    alloc cnt := bg_cnt[2]
     alloc pa := bg_pa[2]
     alloc pc := bg_pc[2]
     alloc cx := bg_ref_x[2]
     alloc cy := bg_ref_y[2]
-
-    alloc is_ident := (pa == 0x0100 and pc == 0 and cx == 0 and cy == (y << 8))
-
-    if is_ident and not use_win and not need_blend and mode == 3 {
-        # Fast Mode 3 identity scanline path.
-        alloc row_v := (y * 240) << 1
-        alloc x := 0
-        loop x < 240 {
-            if key < top_prio[x] {
-                alloc off := row_v + (x << 1)
-                top_rgb[x] := gba_active_lut[vram[off] | ((vram[off + 1] & 0x7F) << 8)]
-                top_prio[x] := key
-                top_layer[x] := lbit
-                top_semi[x] := 0
-            }
-            x += 1
-        }
-        return none
+    alloc mos := 1
+    if (cnt & 0x40) != 0 {
+        mos := (reg_mosaic & 15) + 1
+        alloc dy := y % (((reg_mosaic >> 4) & 15) + 1)
+        cx -= dy * bg_pb[2]
+        cy -= dy * bg_pd[2]
     }
-
-    if is_ident and not use_win and not need_blend and mode == 4 {
-        # Fast Mode 4 identity scanline path.
-        alloc row_v := frame_base + y * 240
-        alloc x := 0
-        loop x < 240 {
-            alloc col := vram[row_v + x]
-            if col != 0 and key < top_prio[x] {
-                top_rgb[x] := bg_pal_rgb[col]
-                top_prio[x] := key
-                top_layer[x] := lbit
-                top_semi[x] := 0
-            }
-            x += 1
-        }
-        return none
-    }
-
-    # General affine bitmap path (Modes 3, 4, 5).
-    alloc x := 0
-    loop x < 240 {
-        alloc tx := cx >> 8
+    alloc x := from
+    if pa == 256 and pc == 0 and mos == 1 and not pairs and mode != 5 {
+        # Not turned and not stretched, which is nearly always so.
         alloc ty := cy >> 8
-        cx += pa
-        cy += pc
-        if tx < 0 or tx >= bw or ty < 0 or ty >= bh {
-            x += 1
-            continue
+        alloc tx := (cx >> 8) + x
+        if ty < 0 or ty >= h { return none }
+        if tx < 0 {
+            x -= tx
+            tx := 0
         }
-        if use_win and (win_mask[x] & lbit) == 0 {
-            x += 1
-            continue
-        }
-        alloc rgb := 0
-        alloc vis := true
-        if mode == 3 {
-            alloc off := (ty * 240 + tx) << 1
-            rgb := gba_active_lut[vram[off] | ((vram[off + 1] & 0x7F) << 8)]
-        } else if mode == 4 {
-            alloc col := vram[frame_base + ty * 240 + tx]
-            if col == 0 {
-                vis := false
-            } else {
-                rgb := bg_pal_rgb[col]
+        alloc end := to
+        if end - x > w - tx { end := x + w - tx }
+        if mode == 4 {
+            alloc at := page + ty * 240 + tx
+            loop x < end {
+                alloc v := vram[at]
+                if v != 0 { line[x & 255] := pal_rgb[v] }
+                at += 1
+                x += 1
             }
         } else {
-            alloc off := frame_base + ((ty * 160 + tx) << 1)
-            rgb := gba_active_lut[vram[off] | ((vram[off + 1] & 0x7F) << 8)]
-        }
-        if vis {
-            if key < top_prio[x] {
-                if need_blend {
-                    bot_rgb[x] := top_rgb[x]
-                    bot_prio[x] := top_prio[x]
-                    bot_layer[x] := top_layer[x]
-                }
-                top_rgb[x] := rgb
-                top_prio[x] := key
-                top_layer[x] := lbit
-                top_semi[x] := 0
-            } else if need_blend and key < bot_prio[x] {
-                bot_rgb[x] := rgb
-                bot_prio[x] := key
-                bot_layer[x] := lbit
+            alloc at := (ty * 240 + tx) << 1
+            loop x < end {
+                line[x & 255] := gba_active_lut[vram[at] | ((vram[at + 1] & 0x7F) << 8)]
+                at += 2
+                x += 1
             }
         }
+        return none
+    }
+    alloc px := cx + pa * from
+    alloc py := cy + pc * from
+    loop x < to {
+        if mos > 1 {
+            px := cx + pa * (x - x % mos)
+            py := cy + pc * (x - x % mos)
+        }
+        alloc tx := px >> 8
+        alloc ty := py >> 8
+        px += pa
+        py += pc
+        if tx >= 0 and tx < w and ty >= 0 and ty < h {
+            alloc c := 0
+            alloc shows := true
+            if mode == 4 {
+                alloc v := vram[page + ty * 240 + tx]
+                shows := v != 0
+                c := pal_raw[v]
+            } else {
+                alloc at := page + ((ty * w + tx) << 1)
+                c := vram[at] | ((vram[at + 1] & 0x7F) << 8)
+            }
+            if shows {
+                if pairs { line[x & 255] := (line[x & 255] << 32) | c | 0x40000 }
+                else { line[x & 255] := gba_active_lut[c] }
+            }
+        }
+        x += 1
+    }
+}
+
+# Turns the pairs of a piece of the line into colours. Three 5-bit parts are
+# worked on at once, spread out in one number with room between them.
+proc mix_line(row, from, to, effects) {
+    alloc mode := (reg_bldcnt >> 6) & 3
+    alloc front := (reg_bldcnt & 0x3F) << 16
+    if not effects or mode == 0 { front := 0 }
+    alloc back := (reg_bldcnt & 0x3F00) << 8
+    alloc eva := reg_bldalpha & 31
+    if eva > 16 { eva := 16 }
+    alloc evb := (reg_bldalpha >> 8) & 31
+    if evb > 16 { evb := 16 }
+    alloc evy := reg_bldy & 31
+    if evy > 16 { evy := 16 }
+    alloc x := from
+    loop x < to {
+        alloc v := line[x & 255]
+        alloc c := v & 0x7FFF
+        alloc how := 0
+        if (v & front) != 0 { how := mode }
+        if (v & 0x400000) != 0 or how == 1 {
+            # Half-transparent sprites mix whatever BLDCNT says about them.
+            alloc under := v >> 32
+            if (under & back) != 0 {
+                how := 0
+                alloc s := ((c & 0x7C1F) | ((c & 0x3E0) << 16)) * eva
+                s += ((under & 0x7C1F) | ((under & 0x3E0) << 16)) * evb
+                if (s & 0x40080200) != 0 {
+                    # A part went over the top.
+                    if (s & 0x200) != 0 { s := (s & 0x7FFFFC00) | 0x1F0 }
+                    if (s & 0x80000) != 0 { s := (s & 0x7FF003FF) | 0x7C000 }
+                    if (s & 0x40000000) != 0 { s := (s & 0x001FFFFF) | 0x3E000000 }
+                }
+                s := s >> 4
+                c := (s & 0x7C1F) | ((s >> 16) & 0x3E0)
+            } elif how == 1 { how := 0 }
+        }
+        if how == 2 {
+            alloc s := (c & 0x7C1F) | ((c & 0x3E0) << 16)
+            s += (((0x03E07C1F - s) * evy) >> 4) & 0x03E07C1F
+            c := (s & 0x7C1F) | ((s >> 16) & 0x3E0)
+        } elif how == 3 {
+            alloc s := (c & 0x7C1F) | ((c & 0x3E0) << 16)
+            s -= ((s * evy) >> 4) & 0x03E07C1F
+            c := (s & 0x7C1F) | ((s >> 16) & 0x3E0)
+        }
+        fb[row + x] := gba_active_lut[c]
         x += 1
     }
 }
 
 proc ppu_render_scanline(y) {
-    alloc row_off := y * 240
-
-    # Forced Blank (DISPCNT bit 7) outputs solid white.
-    if (reg_dispcnt & 0x0080) != 0 {
-        alloc x := 0
+    alloc row := y * 240
+    alloc x := 0
+    if (reg_dispcnt & 0x80) != 0 {
         loop x < 240 {
-            fb[row_off + x] := 0xFFFFFF
+            fb[row + x] := 0xFFFFFF
             x += 1
         }
         return none
     }
+    if oam_changed { obj_collect() }
+    cut_windows(y)
+    alloc mode := reg_dispcnt & 7
+    alloc sprites := 0
+    if (reg_dispcnt & 0x1000) != 0 { sprites := obj_line_n[y] }
 
-    alloc bg_mode := reg_dispcnt & 7
-    alloc use_win := (reg_dispcnt & 0xE000) != 0
-    alloc bld_mode := (reg_bldcnt >> 6) & 3
-    alloc has_semi := false
+    # Whether a colour effect can show on this line.
+    alloc pairs := false
+    alloc effect := (reg_bldcnt >> 6) & 3
+    alloc shown := ((reg_dispcnt >> 8) & 31) | 32
+    if effect == 1 { pairs := (reg_bldcnt & shown) != 0 and (reg_bldcnt & 0x3F00) != 0 }
+    elif effect > 1 { pairs := (reg_bldcnt & shown) != 0 and (reg_bldy & 31) != 0 }
+    if sprites > 0 and obj_line_half[y] != 0 and (reg_bldcnt & 0x3F00) != 0 { pairs := true }
 
-    if (reg_dispcnt & 0x1000) != 0 {
-        has_semi := ppu_render_sprites(y, bg_mode)
-    } else if use_win and (reg_dispcnt & 0x8000) != 0 {
-        alloc x := 0
-        loop x < 240 {
-            obj_win[x] := 0
-            x += 1
-        }
+    alloc behind := pal_rgb[0]
+    if pairs { behind := pal_raw[0] | 0x200000 }
+    loop x < 240 {
+        line[x & 255] := behind
+        x += 1
     }
 
-    if use_win {
-        ppu_compute_windows(y)
+    # Which backgrounds a mode has: text, turned, or a picture.
+    alloc text := 0
+    alloc turned := 0
+    if mode == 0 { text := 15 }
+    elif mode == 1 {
+        text := 3
+        turned := 4
     }
+    elif mode == 2 { turned := 12 }
+    elif mode <= 5 { turned := 4 }
+    alloc on := (reg_dispcnt >> 8) & (text | turned)
 
-    alloc need_blend := (bld_mode != 0) or has_semi
-    alloc bd_rgb := bg_pal_rgb[0]
-
-    # Initialize scanline compositor with backdrop.
-    alloc x := 0
-    if need_blend {
-        loop x < 240 {
-            top_rgb[x] := bd_rgb
-            top_prio[x] := 32
-            top_layer[x] := 32
-            top_semi[x] := 0
-            bot_rgb[x] := bd_rgb
-            bot_prio[x] := 33
-            bot_layer[x] := 0
-            x += 1
-        }
-    } else {
-        loop x < 240 {
-            top_rgb[x] := bd_rgb
-            top_prio[x] := 32
-            x += 1
-        }
-    }
-
-    # Composite winning OBJ pixels onto scanline.
-    if (reg_dispcnt & 0x1000) != 0 {
-        x := 0
-        loop x < 240 {
-            alloc op := obj_prio[x]
-            if op < 4 {
-                if not use_win or (win_mask[x] & 0x10) != 0 {
-                    alloc key := op << 3
-                    if need_blend {
-                        bot_rgb[x] := top_rgb[x]
-                        bot_prio[x] := top_prio[x]
-                        bot_layer[x] := top_layer[x]
+    alloc k := 0
+    alloc level := 3
+    loop level >= 0 {
+        alloc bg := 3
+        loop bg >= 0 {
+            alloc bit := 1 << bg
+            if (on & bit) != 0 and (bg_cnt[bg] & 3) == level {
+                alloc s := 0
+                loop s < seg_n {
+                    if (seg_mask[s] & bit) != 0 {
+                        alloc from := seg_from[s]
+                        s += 1
+                        loop s < seg_n and (seg_mask[s] & bit) != 0 { s += 1 }
+                        alloc to := seg_from[s]
+                        if (text & bit) != 0 { draw_text(bg, y, from, to, pairs) }
+                        elif mode < 3 { draw_affine(bg, y, from, to, pairs) }
+                        else { draw_bitmap(mode, y, from, to, pairs) }
                     }
-                    top_rgb[x] := obj_rgb[x]
-                    top_prio[x] := key
-                    top_layer[x] := 16
-                    top_semi[x] := obj_semi[x]
+                    s += 1
                 }
             }
-            x += 1
+            bg -= 1
         }
+        loop k < sprites {
+            alloc i := obj_line[(y << 7) + k]
+            if obj_level[i] != level { break }
+            alloc s := 0
+            loop s < seg_n {
+                if (seg_mask[s] & 16) != 0 {
+                    alloc from := seg_from[s]
+                    s += 1
+                    loop s < seg_n and (seg_mask[s] & 16) != 0 { s += 1 }
+                    draw_obj(i, y, from, seg_from[s], pairs)
+                }
+                s += 1
+            }
+            k += 1
+        }
+        level -= 1
     }
 
-    # Render enabled BG layers for the active display mode.
-    if bg_mode == 0 {
-        if (reg_dispcnt & 0x0100) != 0 { ppu_render_reg_bg(0, y, use_win, need_blend) }
-        if (reg_dispcnt & 0x0200) != 0 { ppu_render_reg_bg(1, y, use_win, need_blend) }
-        if (reg_dispcnt & 0x0400) != 0 { ppu_render_reg_bg(2, y, use_win, need_blend) }
-        if (reg_dispcnt & 0x0800) != 0 { ppu_render_reg_bg(3, y, use_win, need_blend) }
-    } else if bg_mode == 1 {
-        if (reg_dispcnt & 0x0100) != 0 { ppu_render_reg_bg(0, y, use_win, need_blend) }
-        if (reg_dispcnt & 0x0200) != 0 { ppu_render_reg_bg(1, y, use_win, need_blend) }
-        if (reg_dispcnt & 0x0400) != 0 { ppu_render_aff_bg(2, y, use_win, need_blend) }
-    } else if bg_mode == 2 {
-        if (reg_dispcnt & 0x0400) != 0 { ppu_render_aff_bg(2, y, use_win, need_blend) }
-        if (reg_dispcnt & 0x0800) != 0 { ppu_render_aff_bg(3, y, use_win, need_blend) }
-    } else if bg_mode <= 5 {
-        if (reg_dispcnt & 0x0400) != 0 { ppu_render_bitmap_bg(bg_mode, y, use_win, need_blend) }
-    }
-
-    # Output to framebuffer (with color special effects if active).
-    if not need_blend {
+    if pairs {
+        alloc s := 0
+        loop s < seg_n {
+            mix_line(row, seg_from[s], seg_from[s + 1], (seg_mask[s] & 32) != 0)
+            s += 1
+        }
+    } else {
         x := 0
         loop x < 240 {
-            fb[row_off + x] := top_rgb[x]
+            fb[row + x] := line[x & 255]
             x += 1
         }
-        return none
-    }
-
-    alloc tgt1 := reg_bldcnt & 0x3F
-    alloc tgt2 := (reg_bldcnt >> 8) & 0x3F
-    alloc eva := reg_bldalpha & 0x1F
-    if eva > 16 { eva := 16 }
-    alloc evb := (reg_bldalpha >> 8) & 0x1F
-    if evb > 16 { evb := 16 }
-    alloc evy := reg_bldy & 0x1F
-    if evy > 16 { evy := 16 }
-
-    x := 0
-    loop x < 240 {
-        alloc c1 := top_rgb[x]
-        alloc do_alpha := false
-        alloc eff := 0
-
-        if top_semi[x] != 0 and (bot_layer[x] & tgt2) != 0 {
-            do_alpha := true
-        } else if (not use_win or (win_mask[x] & 0x20) != 0) and bld_mode != 0 and (top_layer[x] & tgt1) != 0 {
-            if bld_mode == 1 {
-                if (bot_layer[x] & tgt2) != 0 { do_alpha := true }
-            } else {
-                eff := bld_mode
-            }
-        }
-
-        if do_alpha {
-            alloc c2 := bot_rgb[x]
-            alloc r := ((((c1 >> 16) & 0xFF) * eva) + (((c2 >> 16) & 0xFF) * evb)) >> 4
-            alloc g := ((((c1 >> 8) & 0xFF) * eva) + (((c2 >> 8) & 0xFF) * evb)) >> 4
-            alloc b := (((c1 & 0xFF) * eva) + ((c2 & 0xFF) * evb)) >> 4
-            if r > 255 { r := 255 }
-            if g > 255 { g := 255 }
-            if b > 255 { b := 255 }
-            fb[row_off + x] := (r << 16) | (g << 8) | b
-        } else if eff == 2 {
-            alloc r := (c1 >> 16) & 0xFF
-            alloc g := (c1 >> 8) & 0xFF
-            alloc b := c1 & 0xFF
-            r += ((255 - r) * evy) >> 4
-            g += ((255 - g) * evy) >> 4
-            b += ((255 - b) * evy) >> 4
-            fb[row_off + x] := (r << 16) | (g << 8) | b
-        } else if eff == 3 {
-            alloc r := (c1 >> 16) & 0xFF
-            alloc g := (c1 >> 8) & 0xFF
-            alloc b := c1 & 0xFF
-            r -= (r * evy) >> 4
-            g -= (g * evy) >> 4
-            b -= (b * evy) >> 4
-            fb[row_off + x] := (r << 16) | (g << 8) | b
-        } else {
-            fb[row_off + x] := c1
-        }
-        x += 1
     }
 }
 
@@ -4268,6 +4133,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
         if (fl & 0x10) != 0 {
             alloc i := 0
             loop i < 1024 { oam[i] := 0 i += 1 }
+            oam_changed := true
         }
         if (fl & 0x20) != 0 {
             alloc a := 0x120
@@ -7925,6 +7791,7 @@ proc reset() {
 
     timing_rebuild()
     code_drop_all()
+    oam_changed := true
     rebuild_palettes()
     reschedule()
 }
@@ -8621,6 +8488,7 @@ proc load_state(state_bytes) {
 
     timing_rebuild()
     code_drop_all()
+    oam_changed := true
     rebuild_palettes()
     reschedule()
     return true
