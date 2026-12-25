@@ -1675,7 +1675,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         category: 'Networking',
         signatures: ['udp_open(host, port)'],
         params: [
-            { name: 'host', doc: 'An address of this machine, or `""` for all of IPv4 and `"::"` for all.' },
+            { name: 'host', doc: 'An address of this machine, `""` for all of IPv4 and `"::"` for all, or the address of a group (multicast) to enter.' },
             { name: 'port', doc: 'The port, 0 for one that the system chooses.' }
         ],
         minArgs: 2, maxArgs: 2,

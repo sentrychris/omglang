@@ -8157,8 +8157,68 @@ static Value omg_address_text(const struct sockaddr *sa) {
     return omg_str(out);
 }
 
+/* The address of a group of machines (multicast): 224.0.0.0 to
+ * 239.255.255.255, and what begins with ff. */
+static int omg_is_group(const struct sockaddr *sa) {
+    if (sa->sa_family == AF_INET6) {
+        return ((const unsigned char *)&((const struct sockaddr_in6 *)sa)->sin6_addr)[0] == 0xff;
+    }
+    return sa->sa_family == AF_INET && (*(const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr & 0xf0) == 0xe0;
+}
+
+/* Bind the socket to every address of this machine and enter the group *sa,
+ * at the network card that it names (ff02::fb%2) or the usual one. Other
+ * programs can be at the same port. With a group that ends at the next
+ * router, all packets go out with the largest number of steps, which tells
+ * who gets them that they came from no further away; to other groups they go
+ * with one step, as the system has it. 0 when that did not work. */
+static int omg_join_group(omg_sock_t fd, struct sockaddr *sa, int len) {
+    int one = 1, none = 0, most = 255;
+    (void)none;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof(one));
+#endif
+    if (sa->sa_family == AF_INET6) {
+        struct sockaddr_in6 *six = (struct sockaddr_in6 *)sa;
+        struct ipv6_mreq group;
+        group.ipv6mr_multiaddr = six->sin6_addr;
+        group.ipv6mr_interface = six->sin6_scope_id;
+        memset(&six->sin6_addr, 0, sizeof(six->sin6_addr));
+        six->sin6_scope_id = 0;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&one, sizeof(one));
+#if defined(__linux__) && defined(IPV6_MULTICAST_ALL)
+        setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_ALL, &none, sizeof(none));
+#endif
+        if ((((const unsigned char *)&group.ipv6mr_multiaddr)[1] & 15) <= 2) {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *)&most, sizeof(most));
+            setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, (const char *)&most, sizeof(most));
+        }
+        if (group.ipv6mr_interface) {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const char *)&group.ipv6mr_interface, sizeof(group.ipv6mr_interface));
+        }
+        return bind(fd, sa, len) == 0
+            && setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, (const char *)&group, sizeof(group)) == 0;
+    }
+    struct sockaddr_in *four = (struct sockaddr_in *)sa;
+    struct ip_mreq group;
+    group.imr_multiaddr = four->sin_addr;
+    memset(&group.imr_interface, 0, sizeof(group.imr_interface));
+    memset(&four->sin_addr, 0, sizeof(four->sin_addr));
+#if defined(__linux__) && defined(IP_MULTICAST_ALL)
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_ALL, &none, sizeof(none));
+#endif
+    if (memcmp(&group.imr_multiaddr, "\340\0\0", 3) == 0) {
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&most, sizeof(most));
+        setsockopt(fd, IPPROTO_IP, IP_TTL, (const char *)&most, sizeof(most));
+    }
+    return bind(fd, sa, len) == 0
+        && setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&group, sizeof(group)) == 0;
+}
+
 /* udp_open(host, port): a handle that sends and takes packets at a port of
- * this machine, with the port 0 at one that the system chooses. tcp_local,
+ * this machine, with the port 0 at one that the system chooses. With the
+ * address of a group it gets what is sent to that group as well. tcp_local,
  * tcp_poll and tcp_close know it too. */
 static Value omg_builtin_udp_open(Value host, Value port) {
     if (host.tag != OMG_STR || port.tag != OMG_INT) {
@@ -8188,7 +8248,8 @@ static Value omg_builtin_udp_open(Value host, Value port) {
             room = 65536;
             setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&room, sizeof(room));
         }
-        ok = bind(fd, own->ai_addr, (int)own->ai_addrlen) == 0;
+        if (omg_is_group(own->ai_addr)) ok = omg_join_group(fd, own->ai_addr, (int)own->ai_addrlen);
+        else ok = bind(fd, own->ai_addr, (int)own->ai_addrlen) == 0;
     }
     if (!ok) {
         char why[128];
