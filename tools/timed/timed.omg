@@ -1,0 +1,184 @@
+;;;omg
+
+# tools/timed/timed.omg
+#
+# Keeps the clock right: asks time servers in the network (NTP). init starts it as
+# a service; the other words are for people.
+
+import "packet.omg" as packet
+import "real.omg" as real
+import "server.omg" as server
+import "service.omg" as service
+import "settings.omg" as settings
+import "std/json" as json
+import "std/str" as str
+
+alloc HELP := "timed                  keep the clock right, until it is told to stop
+timed status           whether the clock is right, and what the servers say
+timed ask [SERVER...]  ask once, and change nothing
+timed use SERVER...    from now on ask these, and those that the network names
+timed use              the ones that it asks when nobody says anything
+
+  --root DIR           use the files below DIR, for trying out
+  --look               do not touch the clock
+
+Which servers: /etc/time.toml, see tools/timed/README.md.
+On and off:    service on timed, service off timed"
+
+alloc LOOK_AGAIN := 10_000              # at the settings, milliseconds
+
+proc main() {
+    alloc root := ""
+    alloc look := false
+    alloc words := []
+    alloc i := 1
+    loop i < length(args) {
+        if args[i] == "--root" and i + 1 < length(args) {
+            i += 1
+            root := args[i]
+        } elif args[i] == "--look" {
+            look := true
+        } elif args[i] == "help" or args[i] == "--help" {
+            emit HELP
+            return none
+        } elif args[i][:1] == "-" {
+            exit_with_error(f"timed: there is no option {args[i]}\n" + HELP)
+        } else {
+            append(words, args[i])
+        }
+        i += 1
+    }
+    if length(words) == 0 { return serve(root, look) }
+    if words[0] == "status" and length(words) == 1 { return status(root) }
+    if words[0] == "ask" { return ask(root, words[1:]) }
+    if words[0] == "use" { return use(root, words[1:]) }
+    exit_with_error(f"timed: I do not know {words[0]}\n" + HELP)
+}
+
+# --- the service --------------------------------------------------------------------
+
+proc serve(root, look) {
+    alloc world := real.World(root, look)
+    alloc wanted := settings.wanted(root)
+    if wanted.why != "" { world.say(wanted.why) }
+    alloc s := service.Service(world, wanted.servers, world.kept())
+    interrupted()
+    alloc due := 0
+    alloc looked := world.now().raw
+    loop interrupted() == 0 {
+        alloc now := world.now().raw
+        if now >= due { due := s.turn() }
+        now := world.now().raw
+        if now - looked >= LOOK_AGAIN * 1000 {
+            looked := now
+            alloc next := settings.wanted(root)
+            if next.why != "" and next.why != wanted.why { world.say(next.why) }
+            # A file with a mistake in it changes nothing.
+            if next.why == "" and next.servers != s.names {
+                s.use(next.servers)
+                due := 0
+            }
+            wanted := next
+        }
+        alloc nap := (due - now) // 1000 + 1
+        if nap > LOOK_AGAIN { nap := LOOK_AGAIN }
+        if nap > 0 { sleep_ms(nap) }
+    }
+    s.keep()
+    return none
+}
+
+# --- for people ---------------------------------------------------------------------
+
+proc ms(us) {
+    if us >= 1_000_000 { return f"{int(floor(us / 100_000.0 + 0.5)) / 10.0} s" }
+    return f"{int(floor(us / 100.0 + 0.5)) / 10.0} ms"
+}
+proc signed(us) { return (us < 0 ? "-" : "+") + ms(abs(us)) }
+
+proc status(root) {
+    alloc s := none
+    try {
+        s := json.parse(read_file(root + "/run/timed/status.json"))
+    } except {
+        exit_with_error("timed: it does not run, see: service timed")
+    }
+    alloc ago := (time_ms() - s.at) // 1000
+    if not s.right {
+        emit "The clock may be wrong: no server has said what time it is."
+    } else {
+        emit f"The clock is right, to within {ms(s.distance)}. It was {signed(0 - s.offset)} off {ago} s ago."
+        emit f"By itself it would go {abs(int(s.ppm * 86.4)) / 1000.0} s a day too {s.ppm > 0 ? "slow" : "fast"}."
+    }
+    table(s.servers)
+    return none
+}
+
+proc table(servers) {
+    alloc rows := [["server", "address", "off by", "way", ""]]
+    for s in servers {
+        alloc note := s.why != "" ? s.why : (s.used ? "" : "not used")
+        append(rows, [s.name, s.address, s.known ? signed(s.offset) : "-", s.known ? ms(s.delay) : "-", note])
+    }
+    alloc wide := [0, 0, 0, 0, 0]
+    for r in rows {
+        for i, c in r {
+            if length(c) > wide[i] { wide[i] := length(c) }
+        }
+    }
+    for r in rows {
+        alloc line := ""
+        for i, c in r { line := line + str.pad_right(c, wide[i] + 2, " ") }
+        emit str.trim_right(line)
+    }
+    return none
+}
+
+proc use(root, names) {
+    try {
+        settings.change(root, names)
+    } except e {
+        alloc at := str_find(e, ": ")
+        exit_with_error("timed: " + (at >= 0 ? e[at + 2:] : e))
+    }
+    return none
+}
+
+proc ask(root, names) {
+    alloc world := real.World(root, true)
+    if length(names) == 0 { names := settings.wanted(root).servers }
+    alloc rows := []
+    for name in names {
+        alloc addresses := world.lookup(name)
+        if length(addresses) == 0 {
+            append(rows, {name: name, address: "-", known: false, used: false, offset: 0, delay: 0, why: "no such name"})
+        }
+        for address in addresses {
+            alloc mark := world.random(packet.MARK)
+            alloc now := world.now()
+            alloc got := world.ask(address, packet.question(mark), service.WAIT_MS, proc(data) {
+                return packet.answers(data, mark)
+            })
+            alloc row := {name: name, address: address, known: false, used: true, offset: 0, delay: 0, why: "no answer"}
+            if got == false {
+                row.why := "it cannot be reached"
+            } elif got != none {
+                alloc a := packet.read_answer(got[0])
+                row.why := a.why
+                if a.why == "" {
+                    alloc s := server.Server(name, address)
+                    s.heard(a, got[1], got[2], service.UNKNOWN)
+                    row.known := true
+                    # How far our clock is ahead of the server.
+                    row.offset := now.time - now.raw - s.answers[0].ahead
+                    row.delay := s.answers[0].delay
+                }
+            }
+            append(rows, row)
+        }
+    }
+    table(rows)
+    return none
+}
+
+main()
