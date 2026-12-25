@@ -31,6 +31,10 @@ case "$(uname -s 2>/dev/null)" in
     *) OMG_WINDOWS="${OMG_WINDOWS:-}" ;;
 esac
 
+# Programs with windows speak the language of whoever starts them; the
+# tests read English.
+export OMG_LANGUAGE=en
+
 # Per-suite tempdir. Cleaned up by the runner; tests just write into it.
 TMPDIR_TEST="${TMPDIR_TEST:-/tmp/omg-tests-$$}"
 mkdir -p "$TMPDIR_TEST"
