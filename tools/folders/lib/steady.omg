@@ -1,0 +1,314 @@
+;;;omg
+
+# tools/folders/lib/steady.omg: a folder on a computer that is not always there
+#
+#     alloc s := steady.Steady(proc(on) { return by_ssh.BySsh(argv, base, on) }, on)
+#
+# Has everything that tree.omg wants and passes it on to the connection of the moment. When
+# that is lost, it makes a new one, opens the open files again and asks again what had no
+# answer yet. So a cable that was out for a moment, or a computer that slept, is nothing that
+# a program would notice. But nobody waits long: whoever asks for something gets it, or an
+# error, within WAIT.
+#
+# `on` has begun(), failed(why) when it did not work the first time, ask and say as by_ssh.omg
+# has them (only for the first time), and state(up, why) for whoever shows it.
+
+import "../../lib/fuse.omg" as fuse
+
+alloc WAIT := 10_000                # ms that somebody waits for a connection that was lost
+alloc WAIT_ONCE := 5000             # and when it has been away for longer
+alloc PAUSES := [0, 1000, 2000, 4000, 8000]         # before each new attempt
+alloc REFUSED := 60_000             # and after the other side did not want us
+alloc LOGIN := 25_000               # ms for a new login, which asks nobody
+
+class Steady {
+    proc init(make, on) {
+        self.make := make
+        self.on := on
+        self.way := none                # the connection, also one that is being made
+        self.up := false
+        self.first := true
+        self.gen := 0                   # which connection this is
+        self.count := 0
+        self.asked := {}                # what has no answer yet
+        self.handles := {}
+        self.until := 0                 # how long those wait, while there is no connection
+        self.next := none               # when to try again
+        self.tried := 0                 # how often, since it was lost
+        self.began := 0
+        self.refused := false           # the other side does not want us
+        self.answers := {}              # what somebody has typed, for the next time
+        self.given := {}                # which of those this attempt has used
+        self.ended := false
+        self._try()
+    }
+
+    # --- the connection ---
+
+    proc _try() {
+        self.next := none
+        self.tried += 1
+        self.gen += 1
+        self.began := clock_ms()
+        self.given := {}
+        alloc gen := self.gen
+        alloc mine := proc(act) { return self.gen == gen and not self.ended ? act() : none }
+        self.way := self.make({
+            ask: proc(question, hidden, answer) { return mine(proc() { return self._asked(question, hidden, answer) }) },
+            say: proc(text) { return self.first ? self.on.say(text) : none },
+            begun: proc(fault) { return mine(proc() { return self._begun(fault) }) },
+            lost: proc(why, again) { return mine(proc() { return self._lost(why, again) }) }
+        })
+        return none
+    }
+    # Later there is nobody to ask, but the same question has the same answer. One that was
+    # not right must not be tried again and again, or that account is closed for a while.
+    proc _asked(question, hidden, answer) {
+        if self.first {
+            return self.on.ask(question, hidden, proc(a) {
+                if a != none { self.answers[question] := a }
+                return answer(a)
+            })
+        }
+        if has_key(self.answers, question) and not has_key(self.given, question) {
+            self.given[question] := true
+            return answer(self.answers[question])
+        }
+        dict_delete(self.answers, question)
+        return answer(none)
+    }
+    proc _begun(fault) {
+        if fault != 0 {
+            if self.first { return self._lost(fault == fuse.ENOENT ? "there is no such directory" : fault == fuse.ENOTDIR ? "that is no directory" : "that directory cannot be opened", false) }
+            return self._lost("the directory is not there any more", false)
+        }
+        self.up := true
+        self.tried := 0
+        self.refused := false
+        alloc first := self.first
+        self.first := false
+        if first { self.on.begun() }
+        self.on.state(true, "")
+        for id in dict_keys(self.asked) { if has_key(self.asked, id) { self._send(self.asked[id]) } }
+        return none
+    }
+    proc _lost(why, again) {
+        self.way.end()
+        self.way := none
+        self.gen += 1
+        if self.first {
+            self.ended := true
+            return self.on.failed(why)
+        }
+        if self.up {
+            self.up := false
+            self.until := clock_ms() + WAIT
+            self.on.state(false, why)
+        }
+        self.refused := not again
+        self.next := again ? self.tried < length(PAUSES) ? clock_ms() + PAUSES[self.tried] : none : none
+        # Those who wait would only wait for the same words.
+        if not again { self._give_up(fuse.EACCES) }
+        return none
+    }
+    # Nobody has to wait any longer.
+    proc _give_up(fault) {
+        self.until := 0
+        alloc all := self.asked
+        self.asked := {}
+        for id, q in all { q.then(fault, none) }
+        return none
+    }
+
+    proc wants() {
+        alloc [r, w, ms] := self.way == none ? [[], [], -1] : self.way.wants()
+        alloc now := clock_ms()
+        proc by(t) {
+            alloc left := t > now ? t - now : 0
+            if ms < 0 or left < ms { ms := left }
+            return none
+        }
+        if not self.up and not self.first {
+            if length(self.asked) > 0 { by(self.until) }
+            if self.next != none { by(self.next) }
+            if self.way != none { by(self.began + LOGIN) }
+        }
+        return [r, w, ms]
+    }
+    proc turn(r, w) {
+        if self.way != none { self.way.turn(r, w) }
+        if self.up or self.first or self.ended { return none }
+        alloc now := clock_ms()
+        if self.way != none and now >= self.began + LOGIN { self._lost("nobody answers", true) }
+        if length(self.asked) > 0 and now >= self.until { self._give_up(fuse.ETIMEDOUT) }
+        if self.next != none and now >= self.next { self._try() }
+        return none
+    }
+    # Is all done that was asked for?
+    proc idle() { return length(self.asked) == 0 and (self.way == none or not self.way.asks()) }
+    proc end() {
+        self.ended := true
+        if self.way != none { self.way.end() }
+        self.way := none
+        return none
+    }
+
+    # --- questions ---
+
+    # Does `act(files, then)` now or as soon as there is a connection. If the answer was lost
+    # with the connection it is done a second time: `again(fault, value, then)` then has to
+    # say what that means, for what cannot be done twice.
+    proc _do(act, again, then) {
+        self.count += 1
+        alloc q := {id: f"{self.count}", act: act, again: again, then: then, times: 0}
+        if self.up {
+            self.asked[q.id] := q
+            return self._send(q)
+        }
+        alloc now := clock_ms()
+        if self.ended { return then(fuse.EHOSTDOWN, none) }
+        if now >= self.until {
+            # It has been away for a while. Now and then somebody who asks starts an attempt,
+            # and waits a little; everybody else is told at once.
+            if self.way != none ? now - self.began >= WAIT_ONCE : now - self.began < (self.refused ? REFUSED : WAIT_ONCE) {
+                return then(self.refused ? fuse.EACCES : fuse.EHOSTDOWN, none)
+            }
+            if self.way == none { self._try() }
+            self.until := self.began + WAIT_ONCE
+        }
+        self.asked[q.id] := q
+        return none
+    }
+    proc _send(q) {
+        alloc gen := self.gen
+        q.times += 1
+        return q.act(self.way.files, proc(fault, v) {
+            if self.gen != gen or not has_key(self.asked, q.id) { return none }
+            dict_delete(self.asked, q.id)
+            return q.times > 1 and q.again != none and fault != 0 ? q.again(fault, v, q.then) : q.then(fault, v)
+        })
+    }
+
+    # The same for an open file. After a new login it is opened again, when somebody wants it.
+    proc _with(h, act, then) {
+        return self._do(proc(files, done) {
+            return self._opened(h, files, proc(fault) { return fault != 0 ? done(fault, none) : act(files, h.real, done) })
+        }, none, then)
+    }
+    proc _opened(h, files, go) {
+        if h.fault != 0 { return go(h.fault) }
+        if h.gen == self.gen { return h.waits == none ? go(0) : append(h.waits, go) }
+        if h.path == NOWHERE { return go(fuse.ESTALE) }
+        h.gen := self.gen
+        h.waits := [go]
+        return files.open(h.path, {**h.how, create: false, new: false, empty: false}, proc(fault, v) {
+            if h.gen != self.gen { return none }
+            if fault == 0 {
+                h.real := v[0]
+                # Whoever reads would get one half of this file and one of another.
+                if not h.how.write and h.like != none and not _same(h.like, v[1]) and not self._is_written(h.path) {
+                    fault := fuse.ESTALE
+                    files.close(h.real, proc(f, x) { return none })
+                }
+            } elif fault == fuse.ENOENT { fault := fuse.ESTALE }
+            h.fault := fault
+            alloc waits := h.waits
+            h.waits := none
+            for w in waits { w(fault) }
+            return none
+        })
+    }
+    proc _is_written(path) {
+        for id, h in self.handles { if h.path == path and h.how.write { return true } }
+        return false
+    }
+    # What is known of `path` now.
+    proc _saw(path, a) {
+        for id, h in self.handles { if h.path == path { h.like := a } }
+        return none
+    }
+
+    proc about(path, then) {
+        return self._do(proc(files, done) { return files.about(path, done) }, none, proc(fault, a) {
+            if fault == 0 { self._saw(path, a) }
+            return then(fault, a)
+        })
+    }
+    proc list(path, then) { return self._do(proc(files, done) { return files.list(path, done) }, none, then) }
+    proc link_of(path, then) { return self._do(proc(files, done) { return files.link_of(path, done) }, none, then) }
+    proc space(then) { return self._do(proc(files, done) { return files.space(done) }, none, then) }
+
+    # A new file that must not have been there: if it is there the second time, nobody knows
+    # who has made it, and it stays an error.
+    proc open(path, how, then) {
+        return self._do(proc(files, done) { return files.open(path, how, done) }, none, proc(fault, v) {
+            if fault != 0 { return then(fault, none) }
+            self.count += 1
+            alloc h := {id: f"{self.count}", path: path, how: how, real: v[0], gen: self.gen, waits: none, like: v[1], fault: 0}
+            self.handles[h.id] := h
+            return then(0, [h, v[1]])
+        })
+    }
+    proc close(h, then) {
+        dict_delete(self.handles, h.id)
+        # what is not open any more on the other side need not be closed
+        if self.up and h.gen == self.gen and h.waits == none and h.fault == 0 { return self.way.files.close(h.real, then) }
+        return then(0, none)
+    }
+    proc read(h, at, n, then) { return self._with(h, proc(files, real, done) { return files.read(real, at, n, done) }, then) }
+    proc write(h, at, b, then) { return self._with(h, proc(files, real, done) { return files.write(real, at, b, done) }, then) }
+    proc sync(h, then) { return self._with(h, proc(files, real, done) { return files.sync(real, done) }, then) }
+    proc set(path, h, want, then) {
+        alloc told := proc(fault, a) {
+            if fault == 0 { self._saw(path, a) }
+            return then(fault, a)
+        }
+        if h != none { return self._with(h, proc(files, real, done) { return files.set(path, real, want, done) }, told) }
+        return self._do(proc(files, done) { return files.set(path, none, want, done) }, none, told)
+    }
+
+    # What was done, but the answer was lost, does not work a second time.
+    proc make_dir(path, mode, then) {
+        return self._do(proc(files, done) { return files.make_dir(path, mode, done) }, proc(fault, v, then) {
+            if fault != fuse.EEXIST { return then(fault, none) }
+            return self.about(path, proc(f, a) { return f == 0 and a.kind == "dir" ? then(0, a) : then(fault, none) })
+        }, then)
+    }
+    proc make_link(path, target, then) {
+        return self._do(proc(files, done) { return files.make_link(path, target, done) }, proc(fault, v, then) {
+            if fault != fuse.EEXIST { return then(fault, none) }
+            return self.link_of(path, proc(f, t) { return f == 0 and t == target ? self.about(path, then) : then(fault, none) })
+        }, then)
+    }
+    proc remove(path, then) { return self._away(path, proc(files, done) { return files.remove(path, done) }, then) }
+    proc remove_dir(path, then) { return self._away(path, proc(files, done) { return files.remove_dir(path, done) }, then) }
+    proc _away(path, act, then) {
+        return self._do(act, proc(fault, v, then) { return then(fault == fuse.ENOENT ? 0 : fault, none) }, proc(fault, v) {
+            if fault == 0 { self._no_name(path) }
+            return then(fault, none)
+        })
+    }
+    proc rename(from, to, keep, then) {
+        return self._do(proc(files, done) { return files.rename(from, to, keep, done) }, proc(fault, v, then) {
+            if fault != fuse.ENOENT { return then(fault, none) }
+            return self.about(to, proc(f, a) { return then(f == 0 ? 0 : fault, none) })
+        }, proc(fault, v) {
+            if fault == 0 and from != to {
+                self._no_name(to)
+                for id, h in self.handles {
+                    if h.path == from { h.path := to } elif h.path[:length(from) + 1] == from + "/" { h.path := to + h.path[length(from):] }
+                }
+            }
+            return then(fault, none)
+        })
+    }
+    # An open file without a name goes on, but nobody can open it again.
+    proc _no_name(path) {
+        for id, h in self.handles { if h.path == path { h.path := NOWHERE } }
+        return none
+    }
+}
+
+alloc NOWHERE := "\0"
+
+proc _same(a, b) { return b != none and a.size == b.size and a.mtime == b.mtime }
