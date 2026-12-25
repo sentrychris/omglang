@@ -1,0 +1,228 @@
+;;;omg
+
+# tools/names/servers.omg
+#
+# Asks the name servers of the network in place of the programs, and remembers
+# what they say for as long as they say that it is good.
+#
+# Whoever can guess a question can answer it in place of the server. So every
+# question has a number that nobody knows and comes from a port of its own, and
+# only an answer from that server, with that number and to that question counts.
+#
+# `world` is explained in service.omg. Times are milliseconds.
+
+import "message.omg" as message
+
+alloc WAITS := [1000, 1500, 2000]       # for an answer, then the next server is asked too
+alloc STREAM_WAIT := 4000
+alloc JOBS := 200                       # questions at the same time
+alloc ROOM := 1232                      # the largest answer that fits into one packet everywhere
+alloc KEPT := 2000                      # answers that are remembered,
+alloc LARGEST := 16384                  # how long one can be,
+alloc KEPT_ROOM := 4_000_000            # and all of them, in bytes
+alloc DAY := 86400
+alloc HOUR := 3600
+
+class Servers {
+    # `done(job, data)` gets the answer to a question, as bytes, or none when no
+    # server has one.
+    proc init(world, done) {
+        self.w := world
+        self.done := done
+        self.all := []                  # addresses of the servers
+        self.first := 0                 # the one that is asked first
+        self.jobs := {}                 # what is being asked, by key
+        self.tokens := {}               # and which job a question that is under way belongs to
+        self.kept := {}                 # answers, by key, the oldest first
+        self.size := 0                  # of them, in bytes
+    }
+
+    # From now on these.
+    proc use(all) {
+        if all == self.all { return none }
+        self.all := all
+        self.first := 0
+        self.kept := {}
+        self.size := 0
+        return none
+    }
+
+    # Two questions with the same key have the same answer. `ask` is a question
+    # as read by message.omg, `opt` its record of that kind or none.
+    proc key(ask, opt) {
+        alloc q := ask.questions[0]
+        alloc more := opt == none ? "" : (opt.ttl & 0x8000) == 0 ? "e" : "s"
+        return f"{message.low(q.name)}/{q.kind}/{ask.flags & 0x0110}{more}"
+    }
+
+    # The answer that is remembered, or none.
+    proc find(key) {
+        if not has_key(self.kept, key) { return none }
+        alloc k := self.kept[key]
+        alloc age := (self.w.now() - k.at) // 1000
+        if age >= k.good {
+            self.lose(key)
+            return none
+        }
+        alloc out := k.data[:]
+        for at in k.times {
+            alloc left := message.word(out, at) - age
+            message.set_word(out, at, left > 0 ? left : 0)
+        }
+        return out
+    }
+
+    # Asks the servers. Whoever asks for the same thing while that goes on gets
+    # the same answer. Whether that is possible.
+    proc ask(key, ask, opt, who) {
+        if has_key(self.jobs, key) {
+            append(self.jobs[key].who, who)
+            return true
+        }
+        if length(self.all) == 0 or length(dict_keys(self.jobs)) >= JOBS { return false }
+        alloc q := ask.questions[0]
+        alloc job := {
+            key: key, who: [who], question: {name: q.name, kind: q.kind}, flags: ask.flags & 0x0110,
+            opt: opt == none ? none : {name: "", kind: message.OPT, ttl: opt.ttl & 0x8000, only: false, room: ROOM, data: to_bytes([])},
+            tries: 0, due: 0, asked: {}, failed: none
+        }
+        self.jobs[key] := job
+        self.next(job)
+        return true
+    }
+
+    # The next server, or the end.
+    proc next(job) {
+        loop job.tries < length(WAITS) or job.tries < length(self.all) {
+            alloc wait := job.tries < length(WAITS) ? WAITS[job.tries] : 1000
+            alloc server := self.all[(self.first + job.tries) % length(self.all)]
+            job.tries += 1
+            if self.send(job, server, false, job.opt) {
+                job.due := self.w.now() + wait
+                return none
+            }
+        }
+        # Those that are asked already have until now to answer.
+        if job.failed != none or length(dict_keys(job.asked)) == 0 or self.w.now() >= job.due { self.end(job, job.failed) }
+        return none
+    }
+
+    proc send(job, server, stream, opt) {
+        alloc r := self.w.random(2)
+        alloc id := r[0] << 8 | r[1]
+        alloc data := message.write({id: id, flags: job.flags, questions: [job.question], more: opt == none ? [] : [opt]})
+        alloc token := self.w.ask(server, data, stream)
+        if token == none { return false }
+        job.asked[token] := {id: id, server: server, stream: stream, opt: opt != none}
+        self.tokens[token] := job
+        return true
+    }
+
+    # What came for a question: bytes, or none when nothing will. False when it is
+    # not an answer, and the right one may still come.
+    proc heard(token, data) {
+        if not has_key(self.tokens, token) { return none }
+        alloc job := self.tokens[token]
+        alloc a := job.asked[token]
+        if data == none {
+            self.drop(job, token)
+            self.next(job)
+            return none
+        }
+        alloc m := message.read(data)
+        if m == none or m.id != a.id or (m.flags & (message.ANSWER | 0x7800)) != message.ANSWER { return false }
+        if length(m.questions) != 1 {
+            # Some do not repeat a question that they do not understand.
+            if length(m.questions) > 1 or m.code == message.FINE or m.code == message.NO_SUCH { return false }
+        } elif m.questions[0].kind != job.question.kind or message.low(m.questions[0].name) != message.low(job.question.name) {
+            return false
+        }
+        self.drop(job, token)
+        if (m.code == message.MALFORMED or m.code == message.UNKNOWN) and a.opt {
+            # An old server, which does not know what a question can have today.
+            if self.send(job, a.server, a.stream, none) { return none }
+        }
+        if m.code != message.FINE and m.code != message.NO_SUCH {
+            if length(m.questions) == 1 { job.failed := data }
+            self.next(job)
+            return none
+        }
+        for i, s in self.all {
+            if s == a.server { self.first := i }
+        }
+        if (m.flags & message.CUT) != 0 and not a.stream {
+            if self.send(job, a.server, true, job.opt) {
+                job.due := self.w.now() + STREAM_WAIT
+                job.tries := length(WAITS) + length(self.all)
+                return none
+            }
+        }
+        self.keep(job.key, data, m)
+        self.end(job, data)
+        return none
+    }
+
+    proc drop(job, token) {
+        dict_delete(job.asked, token)
+        dict_delete(self.tokens, token)
+        self.w.forget(token)
+        return none
+    }
+
+    proc end(job, data) {
+        for token in dict_keys(job.asked) { self.drop(job, token) }
+        dict_delete(self.jobs, job.key)
+        self.done(job, data)
+        return none
+    }
+
+    # For how long an answer is good: as its records say. That there is no such
+    # name is good for as long as the record of the zone (SOA) says.
+    proc keep(key, data, m) {
+        if (m.flags & message.CUT) != 0 or length(data) > LARGEST { return none }
+        alloc good := DAY
+        if length(m.answers) > 0 and m.code == message.FINE {
+            for r in m.answers {
+                if r.ttl < good { good := r.ttl }
+            }
+        } else {
+            alloc known := false
+            for r in m.owners {
+                if r.kind == message.SOA and length(r.data) >= 20 {
+                    known := true
+                    good := r.ttl
+                    alloc least := message.word(r.data, length(r.data) - 4)
+                    if least < good { good := least }
+                }
+            }
+            if not known { return none }
+            if good > HOUR { good := HOUR }
+        }
+        if good <= 0 { return none }
+        self.lose(key)
+        self.kept[key] := {data: data, at: self.w.now(), good: good, times: message.times_in(data)}
+        self.size += length(data)
+        if length(dict_keys(self.kept)) > KEPT or self.size > KEPT_ROOM {
+            for i, k in dict_keys(self.kept) {
+                if i < KEPT // 10 { self.lose(k) }
+            }
+        }
+        return none
+    }
+
+    proc lose(key) {
+        if has_key(self.kept, key) { self.size -= length(self.kept[key].data) }
+        dict_delete(self.kept, key)
+        return none
+    }
+
+    # Does what there is to do now. Returns when there is more, or none.
+    proc turn() {
+        alloc out := none
+        for key, job in self.jobs {
+            if self.w.now() >= job.due { self.next(job) }
+            if has_key(self.jobs, key) and (out == none or job.due < out) { out := job.due }
+        }
+        return out
+    }
+}
