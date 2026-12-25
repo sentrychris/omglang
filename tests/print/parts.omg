@@ -1,0 +1,270 @@
+;;;omg
+
+# tests/print/parts.omg
+#
+# The parts of tools/print by themselves: what a printer says, also when it is damaged,
+# how something is planned, how texts are laid on pages, and the files that come out.
+# Prints a line for each check; one that has "FAILED" in it says what was seen instead.
+# Its argument is a directory for the files, which tests/print.sh looks at with other
+# programs.
+
+import "../../tools/print/lib/files.omg" as files
+import "../../tools/print/lib/ipp.omg" as ipp
+import "../../tools/print/lib/known.omg" as known
+import "../../tools/print/lib/pages.omg" as pages
+import "../../tools/print/lib/paper.omg" as paper
+import "../../tools/print/lib/pdf.omg" as pdf
+import "../../tools/print/lib/printer.omg" as printer
+import "../../tools/print/lib/raster.omg" as raster
+import "../../tools/unix/lib/cmd.omg" as cmd
+import "std/str" as str
+
+alloc DIR := args[1]
+
+proc same(what, wanted, seen) {
+    emit f"{wanted}" == f"{seen}" ? what : f"{what}: FAILED, {seen} and not {wanted}"
+    return none
+}
+proc check(what, ok, seen) {
+    emit ok ? what : f"{what}: FAILED, {seen}"
+    return none
+}
+# What is raised, or "nothing".
+proc trouble(f) {
+    try { f() } except e { return cmd.why(e) }
+    return "nothing"
+}
+
+# --- what a printer says ------------------------------------------------------------------------
+
+# A printer as printer.read() gives it, out of what an answer would have.
+alloc OFFICE := [
+    ["printer-info", ipp.TEXT, ["Office"]], ["printer-state", ipp.ENUM, [3]], ["printer-state-reasons", ipp.WORD, ["toner-low-warning", "media-empty", "moon-is-full-error"]],
+    ["operations-supported", ipp.ENUM, [2, 5, 6, 8, 9, 11]], ["document-format-supported", ipp.FORMAT, ["image/urf", "image/pwg-raster"]], ["copies-supported", ipp.RANGE, [[1, 20]]],
+    ["sides-supported", ipp.WORD, ["one-sided", "two-sided-long-edge"]], ["print-color-mode-supported", ipp.WORD, ["monochrome", "color"]], ["print-quality-supported", ipp.ENUM, [3, 4]],
+    ["media-supported", ipp.WORD, ["iso_a4_210x297mm", "na_letter_8.5x11in", "om_strange_100x150mm", "custom_max_300x400mm", "nonsense"]], ["media-ready", ipp.WORD, ["na_letter_8.5x11in"]],
+    ["media-col-database", ipp.COLLECTION, [[["media-size", ipp.COLLECTION, [[["x-dimension", ipp.NUMBER, [21000]], ["y-dimension", ipp.NUMBER, [29700]]]]], ["media-left-margin", ipp.NUMBER, [1000]], ["media-top-margin", ipp.NUMBER, [500]]]]],
+    ["pwg-raster-document-resolution-supported", ipp.RESOLUTION, [[300, 300], [600, 600], [1200, 600]]], ["pwg-raster-document-type-supported", ipp.WORD, ["sgray_8", "srgb_8"]], ["pwg-raster-document-sheet-back", ipp.WORD, ["flipped"]],
+    ["urf-supported", ipp.WORD, ["V1.4", "W8", "SRGB24", "RS300-600", "DM1"]], ["marker-names", ipp.NAME, ["Black", "Waste"]], ["marker-levels", ipp.NUMBER, [70, 5]], ["marker-types", ipp.WORD, ["toner", "waste-toner"]]
+]
+proc answer(code, groups) {
+    alloc b := ipp.packed(code, 77, [[ipp.ABOUT, [["attributes-charset", ipp.CHARSET, ["utf-8"]], ["attributes-natural-language", ipp.LANGUAGE, ["en"]]]], *groups])
+    return ipp.read(b)
+}
+
+proc test_ipp() {
+    alloc r := answer(0, [[ipp.PRINTER, OFFICE]])
+    same("a message comes back as it was", "0 77 2", f"{r.code} {r.number} {length(r.groups)}")
+    alloc has := ipp.group(r, ipp.PRINTER)
+    same("several values of one name", "[iso_a4_210x297mm, na_letter_8.5x11in, om_strange_100x150mm, custom_max_300x400mm, nonsense]", ipp.all(has, "media-supported"))
+    same("a value in a value in a value", 29700, ipp.first(ipp.first(ipp.first(has, "media-col-database", {}), "media-size", {}), "y-dimension", 0))
+    same("numbers below zero", -2, ipp.first(ipp.group(answer(0, [[ipp.JOB, [["n", ipp.NUMBER, [-2]]]]]), ipp.JOB), "n", 0))
+    same("what is said in error", "the document is damaged", ipp.says({**answer(0x0411, []), about: {}}))
+    same("and which words were refused", "it cannot do what was asked for: sides", ipp.says({**answer(0x040B, [[ipp.REFUSED, [["sides", ipp.WORD, ["x"]]]]]), about: {}}))
+    same("nothing in a text reaches the terminal", "a [31mbä", ipp.clean(to_bytes("a\x1b[31mb") + to_bytes("ä") + to_bytes([0xFF, 0xC3, 7])))
+    same("the port of a printer", "631 80 443 8631", list_join([f"{ipp.web_address(u).port}" for u in ["ipp://a/ipp/print", "http://a/", "https://a/", "ipps://a:8631/x"]], " "))
+    same("an address with colons", "631 99", list_join([f"{ipp.web_address(u).port}" for u in ["ipp://[fe80::1]/x", "ipp://[fe80::1]:99/x"]], " "))
+    check("what is no address", str.contains(trouble(proc() { ipp.web_address("ftp://a") }), "no address of a printer"), "")
+    alloc deep := to_bytes([1, 1, 0, 0, 0, 0, 0, 1, 4, 0x34, 0, 1, 97, 0, 0])
+    for _ in 0..200 { deep := deep + to_bytes([0x4A, 0, 0, 0, 1, 98, 0x34, 0, 0, 0, 0]) }
+    check("values in values without an end", trouble(proc() { ipp.read(deep) }) != "nothing", "it was read")
+
+    # an answer with something wrong in it is refused, and does nothing else
+    alloc good := ipp.packed(0, 5, [[ipp.ABOUT, [["attributes-charset", ipp.CHARSET, ["utf-8"]]]], [ipp.PRINTER, OFFICE]])
+    alloc x := 4711
+    alloc odd := ""
+    alloc read := 0
+    for i in 0..3000 {
+        alloc b := good[:]
+        for _ in 0..1 + i % 4 {
+            x := (x * 1_103_515_245 + 12_345) & 0x7FFFFFFF
+            b[(x >> 8) % length(b)] := x >> 4 & 255
+        }
+        if i % 5 == 0 { b := b[:(x >> 7) % length(b)] }
+        try {
+            printer.read("ipp://x/", ipp.group(ipp.read(b), ipp.PRINTER))
+            read += 1
+        } except e {
+            if not str.starts_with(f"{e}", "RuntimeError: ") { odd := f"{i}: {e}" }
+        }
+    }
+    check("3000 damaged answers", odd == "" and read > 1000, f"{odd}, {read} of them could be read")
+}
+
+# --- plans ----------------------------------------------------------------------------------------
+
+proc office(changes) {
+    alloc has := []
+    for a in OFFICE { if not has_key(changes, a[0]) { append(has, a) } }
+    for name in dict_keys(changes) { if changes[name] != none { append(has, [name, *changes[name]]) } }
+    return printer.read("ipp://x/", ipp.group(answer(0, [[ipp.PRINTER, has]]), ipp.PRINTER))
+}
+
+proc test_plans() {
+    alloc p := office({})
+    same("its papers", "Letter A4 100 x 150 mm", list_join([s.label for s in p.sizes], " "))
+    same("the one that is in it is the usual one", "na_letter_8.5x11in", p.size)
+    alloc a4 := printer.find_size(p, "a4")
+    same("borders in points", "[28, 14, 11, 11]", [floor(n) for n in a4.borders])
+    same("the reasons of its state", "its toner is running low+, there is no paper in it, it says \"moon-is-full\"", list_join([t.says + (t.bad ? "" : "+") for t in p.trouble], ", "))
+    same("what keeps it from printing", "there is no paper in it, it says \"moon-is-full\"", printer.stopped_by(p))
+    same("waste is no ink", "Black 70", list_join([f"{i.name} {i.level}" for i in p.inks], " "))
+    proc in_short(p, wish, colored, count) {
+        alloc a := printer.plan(p, wish, colored, count)
+        return f"{a.size.label} {a.format[6:9]} {a.dpi} {a.color ? "colour" : "gray"} {a.sides} {a.back} x{a.copies} in file {a.repeats}"
+    }
+    same("usually", "Letter pwg 300 colour one-sided flipped x1 in file 1", in_short(p, {}, true, 2))
+    same("the best", "A4 pwg 600 colour two-sided-long-edge flipped x3 in file 1", in_short(p, {size: "a4", quality: "best", sides: "two-sided-long-edge", copies: 3}, true, 2))
+    same("nothing coloured is sent as gray", "Letter pwg 300 gray one-sided flipped x1 in file 1", in_short(p, {quality: "draft"}, false, 2))
+    same("a single page has no back", "Letter pwg 300 gray one-sided flipped x1 in file 1", in_short(p, {color: false, sides: "two-sided-long-edge"}, true, 1))
+    same("more copies than it makes", "Letter pwg 300 gray one-sided flipped x30 in file 30", in_short(p, {copies: 30}, false, 2))
+    same("what it cannot do is said", "the printer has no paper a3", trouble(proc() { printer.plan(p, {size: "a3"}, true, 1) }))
+    same("Apple's format where there is no other", "Letter urf 600 colour one-sided normal x1 in file 1", in_short(office({"document-format-supported": [ipp.FORMAT, ["image/urf"]]}), {quality: "best"}, true, 2))
+    same("one side only", "the printer prints on one side only", trouble(proc() { printer.plan(office({"sides-supported": none}), {sides: "two-sided-long-edge"}, true, 2) }))
+    alloc blind := office({"document-format-supported": [ipp.FORMAT, ["application/vnd.example"]]})
+    check("a printer that needs a driver", str.contains(trouble(proc() { printer.plan(blind, {}, true, 1) }), "needs a driver"), "")
+    alloc wanted := printer.attributes(p, printer.plan(p, {size: "a4", copies: 2, type: "photographic"}, true, 2))
+    same("the attributes of a job", "copies sides print-color-mode print-quality media-col", list_join([a[0] for a in wanted], " "))
+}
+
+# --- pages ----------------------------------------------------------------------------------------
+
+proc lines_of(p) { return [q.s for q in p.parts] }
+
+proc test_pages() {
+    alloc a4 := {w: 595.0, h: 842.0, borders: [12.0, 12.0, 12.0, 12.0]}
+    alloc o := pages.look(a4)
+    alloc hundred := list_join([f"{i}" for i in 1..=100], "\n")
+    alloc d := pages.of_text(hundred, "x", o)
+    same("a hundred lines on two pages", "2 64 36", f"{length(d.pages)} {length(d.pages[0].parts)} {length(d.pages[1].parts)}")
+    same("an empty end is no page", 2, length(pages.of_text(hundred + "\n\n\n\x0c\n", "x", o).pages))
+    same("a new page where the text says so", "a / b", list_join([list_join(lines_of(p), "+") for p in pages.of_text("a\n\x0cb", "x", o).pages], " / "))
+    same("nothing is one page", 1, length(pages.of_text("", "x", o).pages))
+    alloc long := lines_of(pages.of_text(list_join(list_repeat("word", 40), " "), "x", o).pages[0])
+    check("long lines go on between words", length(long) == 3 and length(long[0]) <= 88 and str.starts_with(long[1], "word"), long)
+    same("columns of a tab", "a       b", lines_of(pages.of_text("a\tb", "x", o).pages[0])[0])
+    alloc right := pages.of_text("שלום", "x", o).pages[0].parts[0]
+    check("what is written from right to left begins at the right", right.x > 500, right.x)
+    alloc more := pages.of_text(hundred, "notes", {**o, heading: "notes", numbers: true}).pages[1]
+    same("a heading and the number of the page", "notes 2 / 2", list_join([s for s in lines_of(more) if s in ["notes", "2 / 2"]], " "))
+    same("letters that are too large", "the letters are too large for this paper", trouble(proc() { pages.of_text("a", "x", {**o, size: 900.0}) }))
+    alloc turned := pages.turned({**o, borders: [1, 2, 3, 4]})
+    same("paper on its side", "842.0 x 595.0 [4, 1, 2, 3]", f"{turned.w} x {turned.h} {turned.borders}")
+
+    proc place(im, lies, way, dpi) {
+        alloc p := pages.of_picture(im, "x", o, lies, way, dpi).pages[0]
+        alloc q := p.parts[0]
+        return f"{floor(p.w)}: {floor(q.x + 0.5)} {floor(q.y + 0.5)} {floor(q.w + 0.5)} {floor(q.h + 0.5)}"
+    }
+    alloc wide := [400, 200, bytes_repeat(9, 320000)]
+    same("a wide picture on its side", "842: 12 93 818 409", place(wide, none, "fit", 0))
+    same("or upright, if that is wanted", "595: 12 278 571 286", place(wide, false, "fit", 0))
+    same("all of the paper", "595: -520 12 1636 818", place(wide, false, "fill", 0))
+    same("as large as it is", "595: 250 397 96 48", place(wide, false, "real", 300))
+}
+
+# --- the files --------------------------------------------------------------------------------------
+
+# A frame, a black box above at the left, a red one below at the right, and a picture.
+proc sample(w, h) {
+    alloc p := paper.Page(w, h)
+    p.fill(36, 36, 72, 144, paper.BLACK)
+    p.fill(w - 72, h - 54, 36, 18, 0xFFFF0000)
+    alloc px := bytes_repeat(255, 16)
+    for i in [0, 1, 2, 12, 13, 14] { px[i] := 0 }
+    p.picture([2, 2, px], w / 2, h / 2, 36, 36)
+    return p
+}
+proc write(name, kind, o, list) {
+    alloc h := file_open(f"{DIR}/{name}", "wb")
+    alloc w := raster.Writer(kind, proc(b) { file_write(h, b) }, {w: 419.53, h: 595.28, dpi: 150, color: true, sides: "one-sided", back: "normal", quality: 4, size: "iso_a5_148x210mm", type: "", pages: length(list), **o})
+    for p in list { w.page(p) }
+    w.done()
+    file_close(h)
+    return none
+}
+
+proc test_files() {
+    alloc two := [sample(419.53, 595.28), sample(419.53, 595.28)]
+    for kind in ["pwg", "urf"] {
+        write(f"colour.{kind}", kind, {}, two)
+        write(f"gray.{kind}", kind, {color: false}, two)
+        write(f"wide.{kind}", kind, {}, [sample(595.28, 419.53)])
+        for back in ["normal", "flipped", "rotated", "manual-tumble"] {
+            write(f"long-{back}.{kind}", kind, {sides: "two-sided-long-edge", back: back}, two)
+            write(f"short-{back}.{kind}", kind, {sides: "two-sided-short-edge", back: back}, two)
+        }
+    }
+    emit "pages are written as dots"
+
+    alloc d := paper.Document("Größe (1) \\ 尺寸")
+    alloc p := d.page(595, 842)
+    p.text(paper.letters("sans", 12, false, false), "Plain office text (with brackets) \\ fi", 50, 60, paper.BLACK)
+    p.text(paper.letters("serif", 12, true, true), "Größe Ελλάδα Россия", 50, 90, 0xFF0000FF)
+    p.text(paper.letters("sans", 12, false, false), "שלום", 50, 120, paper.BLACK)
+    p.text(paper.letters("sans", 12, false, false), "日本語 한국어", 50, 150, 0x80000000)
+    p.fill(50, 200, 100, 50, 0xFF00FF00)
+    append(d.pages, sample(842, 595))
+    alloc parts := []
+    pdf.write(d, proc(b) { append(parts, b) })
+    alloc b := []
+    for part in parts { for c in part { append(b, c) } }
+    b := to_bytes(b)
+    alloc h := file_open(DIR + "/pages.pdf", "wb")
+    file_write(h, b)
+    file_close(h)
+    # Every object is where the table at the end says, and is as long as it says.
+    alloc tail := bytes_to_string(b[length(b) - 60:])
+    alloc at := int(str.split(tail[str_find(tail, "startxref\n") + 10:], "\n")[0])
+    alloc table := str.split(bytes_to_string(b[at:]), "\n")
+    alloc wrong := table[0] == "xref" ? 0 : 1
+    alloc count := int(str.split(table[1], " ")[1])
+    for i in 1..count {
+        alloc from := int(str.trim_left(table[2 + i][:10]))
+        alloc head := bytes_to_string([c < 128 ? c : 63 for c in b[from:from + 400 > length(b) ? length(b) : from + 400]])
+        if not str.starts_with(head, f"{i} 0 obj\n") { wrong += 1 }
+        alloc s := str_find(head, "\nstream\n")
+        alloc e := str_find(head, "\nendobj")
+        if s >= 0 and (e < 0 or s < e) {
+            alloc length_at := str_find(head, "/Length ") + 8
+            alloc size := int(str.split(head[length_at:s], " ")[0])
+            if bytes_to_string(b[from + s + 8 + size:from + s + 8 + size + 11]) != "\nendstream\n" { wrong += 1 }
+        }
+    }
+    check("a PDF whose objects are where it says", wrong == 0 and count > 10, f"{wrong} of {count} are not")
+    check("the fonts in it are only what is needed", length(b) < 100000, f"{length(b)} bytes")
+}
+
+proc test_kinds() {
+    proc kind(b) {
+        alloc f := files.of(b, "x", none)
+        return f.kind == "text" ? f"text {f.text}" : f.kind
+    }
+    same("a text", "text Größe", kind(to_bytes("Größe")))
+    same("in Latin-1", "text Größe", kind(to_bytes([71, 114, 0xF6, 0xDF, 101])))
+    same("in UTF-16", "text aß😀", kind(to_bytes([0xFF, 0xFE, 97, 0, 0xDF, 0, 0x3D, 0xD8, 0, 0xDE])))
+    same("with a mark at the beginning", "text a", kind(to_bytes([0xEF, 0xBB, 0xBF, 97])))
+    same("letters that were struck twice", "text NAME", kind(to_bytes("N\x08NA\x08AM\x08ME\x08E")))
+    same("a PDF", "pdf", kind(to_bytes("%PDF-1.4\n...")))
+    check("a program", str.starts_with(trouble(proc() { kind(to_bytes([0x7F, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 62, 0])) }), "only texts"), "")
+    same("nothing", "it is empty", trouble(proc() { kind(to_bytes([])) }))
+    check("half a picture", str.contains(trouble(proc() { kind(to_bytes([0x89, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 9, 0, 0, 0, 9, 8, 2, 0, 0, 0])) }), "damaged"), "")
+}
+
+proc test_names() {
+    alloc list := [{name: n} for n in ["Office", "Photo Printer", "Photo-Lab", "Größe 2"]]
+    proc one(name) {
+        alloc p := known.like(list, name)
+        return p == none ? "none" : p.name
+    }
+    same("names in another writing", "Photo Printer, Photo-Lab, Größe 2, Office", list_join([one(n) for n in ["photo_printer", "PHOTO LAB", "größe_2", "off"]], ", "))
+    same("a beginning that two have", "photo can be Photo Printer or Photo-Lab", trouble(proc() { one("photo") }))
+    same("nobody", "none", one("x"))
+}
+
+test_ipp()
+test_plans()
+test_pages()
+test_files()
+test_kinds()
+test_names()

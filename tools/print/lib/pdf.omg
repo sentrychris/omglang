@@ -1,0 +1,422 @@
+;;;omg
+
+# tools/print/lib/pdf.omg: pages as a PDF file
+#
+#     pdf.write(document, out)        # a Document of paper.omg; out(bytes) gets the file
+#
+# Letters stay letters: they can be searched, copied, and are sharp at every size. The
+# file carries the outlines that it needs of each font, and no others. Pictures are
+# packed without loss, but those that came as JPEG stay as they were.
+
+import "../../draw/font.omg" as font
+import "../../draw/truetype.omg" as truetype
+import "../../lib/deflate.omg" as deflate
+import "../../lib/utf8.omg" as utf8
+import "paper.omg" as paper
+import "std/list" as lists
+
+# The tables of a font that show how it looks; the rest is not needed in a PDF.
+alloc TABLES := ["cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"]
+
+class Writer {
+    proc init(out) {
+        self.out := out
+        self.at := 0
+        self.places := [0]              # where each object begins
+        self.fonts := {}                # face id -> {n, face, used: {glyph: text}, last}
+        self.pictures := []             # [the picture, the number of its object, what is seen through]
+    }
+    proc put(b) {
+        self.at += length(b)
+        self.out(b)
+        return none
+    }
+    proc say(text) { return self.put(to_bytes(text)) }
+    proc next() {
+        append(self.places, 0)
+        return length(self.places) - 1
+    }
+    proc object(n, text) {
+        self.places[n] := self.at
+        return self.say(f"{n} 0 obj\n{text}\nendobj\n")
+    }
+    proc stream(n, head, b) {
+        self.places[n] := self.at
+        self.say(f"{n} 0 obj\n<< {head} /Length {length(b)} >>\nstream\n")
+        self.put(b)
+        return self.say("\nendstream\nendobj\n")
+    }
+    proc packed(n, head, b) { return self.stream(n, head + " /Filter /FlateDecode", deflate.zlib(b)) }
+
+    proc font_of(face) {
+        alloc key := f"{face.id}"
+        if not has_key(self.fonts, key) { self.fonts[key] := {n: self.next(), face: face, used: {}} }
+        return self.fonts[key]
+    }
+
+    proc picture(im) {
+        for [known, n] in self.pictures { if known[2] == im[2] { return n } }
+        alloc n := self.next()
+        append(self.pictures, [im, n])
+        alloc w := im[0]
+        alloc h := im[1]
+        alloc head := f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /BitsPerComponent 8"
+        if length(im) > 3 and im[3] != none {
+            alloc colors := jpeg_colors(im[3])
+            if colors > 0 {
+                self.stream(n, f"{head} /ColorSpace {colors == 1 ? "/DeviceGray" : "/DeviceRGB"} /Filter /DCTDecode", im[3])
+                return n
+            }
+        }
+        alloc b := im[2]
+        alloc rgb := bytes_repeat(0, w * h * 3)
+        alloc clear := false
+        alloc i := 0
+        alloc o := 0
+        loop i < w * h * 4 {
+            rgb[o] := b[i]
+            rgb[o + 1] := b[i + 1]
+            rgb[o + 2] := b[i + 2]
+            if b[i + 3] != 255 { clear := true }
+            i += 4
+            o += 3
+        }
+        if clear {
+            alloc mask := bytes_repeat(0, w * h)
+            for k in 0..w * h { mask[k] := b[k * 4 + 3] }
+            alloc m := self.next()
+            self.packed(m, f"{head} /ColorSpace /DeviceGray", mask)
+            head := head + f" /SMask {m} 0 R"
+        }
+        self.packed(n, f"{head} /ColorSpace /DeviceRGB", rgb)
+        return n
+    }
+
+    # What is on a page, in the words of PDF. `clear` gets the shades of what can be
+    # seen through.
+    proc content(p, clear, uses) {
+        alloc out := []
+        for part in p.parts {
+            if part.kind == "picture" {
+                alloc n := self.picture(part.im)
+                uses[f"/I{n}"] := f"{n} 0 R"
+                append(out, f"q {num(part.w)} 0 0 {num(part.h)} {num(part.x)} {num(p.h - part.y - part.h)} cm /I{n} Do Q")
+                continue
+            }
+            alloc alpha := part.color >> 24 & 255
+            if alpha == 0 { continue }
+            if alpha < 255 {
+                clear[f"/A{alpha}"] := alpha
+                append(out, f"q /A{alpha} gs")
+            }
+            if part.kind == "fill" {
+                append(out, f"{shade(part.color)} rg {num(part.x)} {num(p.h - part.y - part.h)} {num(part.w)} {num(part.h)} re f")
+            } else {
+                self.text(part, p.h, out)
+            }
+            if alpha < 255 { append(out, "Q") }
+        }
+        return list_join(out, "\n")
+    }
+
+    proc text(part, high, out) {
+        alloc size := part.f.size
+        alloc scale := size / paper.REFERENCE
+        alloc f := paper.sized(part.f, paper.REFERENCE)
+        alloc list := utf8.cps(part.s)
+        alloc l := font.line(f, list, 0, length(list), font.AUTO)
+        alloc glyphs := l.glyphs
+        if l.plain {
+            glyphs := []
+            for i, cp in list {
+                if font.invisible(cp) { continue }
+                alloc [g, n] := font.locate(f, cp)
+                append(glyphs, [g, n, l.at[i], 0, i])
+            }
+        }
+        append(out, "BT")
+        alloc last := none              # the font, how high, where the pen is, and what is written so far
+        alloc color := ""
+        alloc melted := l.plain ? {} : clusters(l)
+        alloc span := -1                # the first character of a cluster that is being written
+        for [g, n, x, up, i] in glyphs {
+            if span >= 0 and span != i or span < 0 and has_key(melted, f"{i}") {
+                if last != none { append(out, last.text + "] TJ") }
+                last := none
+                if span >= 0 { append(out, "EMC") }
+                span := has_key(melted, f"{i}") ? i : -1
+                if span >= 0 { append(out, f"/Span << /ActualText <FEFF{melted[f"{i}"]}> >> BDC") }
+            }
+            alloc painted := g.face.colr == 0 ? [] : truetype.layers(g.face, n)
+            alloc known := self.font_of(g.face)
+            alloc key := f"{n}"
+            # what somebody gets who copies it
+            if not has_key(known.used, key) { known.used[key] := list[i] }
+            if length(painted) > 0 {
+                if last != none { append(out, last.text + "] TJ") }
+                last := none
+                for [layer, c] in painted {
+                    if not has_key(known.used, f"{layer}") { known.used[f"{layer}"] := 0 }
+                    append(out, f"{shade(c)} rg {self.start(known, g, size, part.x + x * scale, high - part.y + up * scale)} [<{hex4(layer)}>] TJ")
+                }
+                color := ""
+                continue
+            }
+            alloc wide := truetype.units_advance(g.face, n) * 1000 / g.face.units
+            if last == none or last.font != known.n or last.up != up or last.shear != g.shear {
+                if last != none { append(out, last.text + "] TJ") }
+                if color == "" {
+                    color := shade(part.color)
+                    append(out, f"{color} rg")
+                }
+                append(out, self.start(known, g, size, part.x + x * scale, high - part.y + up * scale))
+                last := {font: known.n, up: up, shear: g.shear, from: x, pen: 0.0, text: "["}
+            }
+            # how far it is from where the pen is, in thousandths of the size
+            alloc off := floor(last.pen - (x - last.from) * 1000 / paper.REFERENCE + 0.5)
+            if off != 0 {
+                last.text := last.text + f"{off}"
+                last.pen -= off
+            }
+            last.text := last.text + f"<{hex4(n)}>"
+            last.pen += wide
+        }
+        if last != none { append(out, last.text + "] TJ") }
+        if span >= 0 { append(out, "EMC") }
+        append(out, "ET")
+        return none
+    }
+    proc start(known, g, size, x, y) {
+        # letters without a bold or a leaning form of their own are made so
+        alloc thick := g.bold ? f"2 Tr {num(size / 30)} w " : "0 Tr "
+        return f"/F{known.n} {num(size)} Tf {thick}1 0 {num(g.shear)} 1 {num(x)} {num(y)} Tm"
+    }
+
+    proc font(known) {
+        alloc face := known.face
+        alloc name := f"{list_join([("ABCDEFGHIJ"[int(d)]) for d in f"{100000 + known.n}"], "")}+{name_of(face)}"
+        alloc glyphs := lists.sort([int(k) for k in dict_keys(known.used)])
+        alloc file := self.next()
+        alloc outlines := subset(face, glyphs)
+        self.packed(file, f"/Length1 {length(outlines)}", outlines)
+        alloc about := self.next()
+        alloc per := 1000 / face.units
+        alloc box := [floor(truetype.s16(face.b, table(face.b, "head")[0] + 36 + k * 2) * per) for k in [0, 1, 2, 3]]
+        self.object(about, f"<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [{box[0]} {box[1]} {box[2]} {box[3]}] /ItalicAngle 0 /Ascent {floor(face.asc * per)} /Descent {floor(face.desc * per)} /CapHeight {floor(face.asc * per * 0.75)} /StemV 80 /FontFile2 {file} 0 R >>")
+        alloc widths := [f"{g} [{num(truetype.units_advance(face, g) * per)}]" for g in glyphs]
+        alloc inner := self.next()
+        self.object(inner, f"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {about} 0 R /CIDToGIDMap /Identity /DW 1000 /W [{list_join(widths, " ")}] >>")
+        alloc map := self.next()
+        self.packed(map, "", to_bytes(unicode_map(known.used, glyphs)))
+        self.object(known.n, f"<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{inner} 0 R] /ToUnicode {map} 0 R >>")
+        return none
+    }
+}
+
+# Where letters melt together or change their order, a PDF says what was written: the
+# text of such clusters by the number of their first character. Programs that copy text
+# do not agree on how to do that from right to left, so there each outline stands for
+# one letter.
+proc clusters(l) {
+    alloc out := {}
+    alloc many := {}
+    # an emoji is painted of outlines that are no letters
+    for g in l.glyphs { many[f"{g[4]}"] := (has_key(many, f"{g[4]}") ? many[f"{g[4]}"] : 0) + (g[0].face.colr == 0 ? 1 : 2) }
+    for [from, to, _, _, rtl] in l.cells {
+        if rtl or not has_key(many, f"{from}") { continue }
+        alloc end := from + 1
+        loop end < to and not has_key(many, f"{end}") { end += 1 }
+        if end - from > 1 or many[f"{from}"] > 1 { out[f"{from}"] := list_join([hex_of(cp) for cp in l.list[from:end]], "") }
+    }
+    return out
+}
+
+proc write(d, out) {
+    alloc w := Writer(out)
+    # the four bytes say that it is not only text
+    w.put(to_bytes("%PDF-1.7\n%") + to_bytes([0xE2, 0xE3, 0xCF, 0xD3, 10]))
+    alloc [root, tree, fonts, shades, about] := [w.next() for _ in 0..5]
+    alloc kids := []
+    alloc clear := {}
+    for p in d.pages {
+        alloc uses := {}
+        alloc text := w.content(p, clear, uses)
+        alloc n := w.next()
+        w.packed(n, "", to_bytes(text))
+        alloc page := w.next()
+        # the fonts are the same for all pages, the pictures each page's own
+        w.object(page, f"<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {num(p.w)} {num(p.h)}] /Contents {n} 0 R /Resources << /Font {fonts} 0 R /ExtGState {shades} 0 R /XObject << {pairs(uses)} >> >> >>")
+        append(kids, f"{page} 0 R")
+    }
+    alloc names := {}
+    for key in dict_keys(w.fonts) {
+        w.font(w.fonts[key])
+        names[f"/F{w.fonts[key].n}"] := f"{w.fonts[key].n} 0 R"
+    }
+    w.object(fonts, f"<< {pairs(names)} >>")
+    w.object(shades, f"<< {list_join([f"{k} << /ca {num(clear[k] / 255)} >>" for k in dict_keys(clear)], " ")} >>")
+    w.object(tree, f"<< /Type /Pages /Kids [{list_join(kids, " ")}] /Count {length(kids)} >>")
+    w.object(root, f"<< /Type /Catalog /Pages {tree} 0 R >>")
+    w.object(about, f"<< /Title <FEFF{list_join([hex_of(cp) for cp in utf8.cps(d.title)], "")}> /Producer (OMG) >>")
+    alloc begin := w.at
+    w.say(f"xref\n0 {length(w.places)}\n0000000000 65535 f \n")
+    for at in w.places[1:] { w.say(f"{10000000000 + at}"[1:] + " 00000 n \n") }
+    w.say(f"trailer\n<< /Size {length(w.places)} /Root {root} 0 R /Info {about} 0 R >>\nstartxref\n{begin}\n%%EOF\n")
+    return none
+}
+
+proc pairs(d) { return list_join([f"{k} {d[k]}" for k in dict_keys(d)], " ") }
+
+# --- numbers and texts ------------------------------------------------------------------------
+
+# With at most three digits behind the point, and never as 1e-05.
+proc num(x) {
+    alloc n := floor(x * 1000 + 0.5)
+    alloc minus := n < 0
+    if minus { n := -n }
+    alloc rest := f"{1000 + n % 1000}"[1:]
+    loop rest != "" and rest[length(rest) - 1] == "0" { rest := rest[:length(rest) - 1] }
+    return (minus ? "-" : "") + f"{n // 1000}" + (rest == "" ? "" : "." + rest)
+}
+proc shade(c) { return f"{num((c >> 16 & 255) / 255)} {num((c >> 8 & 255) / 255)} {num((c & 255) / 255)}" }
+alloc DIGITS := "0123456789ABCDEF"
+proc hex4(n) { return DIGITS[n >> 12 & 15] + DIGITS[n >> 8 & 15] + DIGITS[n >> 4 & 15] + DIGITS[n & 15] }
+# UTF-16, as a PDF wants a character
+proc hex_of(cp) {
+    if cp < 0x10000 { return hex4(cp) }
+    return hex4(0xD800 + (cp - 0x10000 >> 10)) + hex4(0xDC00 + (cp - 0x10000 & 1023))
+}
+proc unicode_map(used, glyphs) {
+    alloc lines := []
+    alloc known := [g for g in glyphs if used[f"{g}"] >= 32]
+    alloc i := 0
+    loop i < length(known) {
+        alloc some := known[i:i + 100 < length(known) ? i + 100 : length(known)]
+        append(lines, f"{length(some)} beginbfchar")
+        for g in some { append(lines, f"<{hex4(g)}> <{hex_of(used[f"{g}"])}>") }
+        append(lines, "endbfchar")
+        i += 100
+    }
+    return list_join([
+        "/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap", "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+        "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def", "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange", *lines,
+        "endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end", ""
+    ], "\n")
+}
+
+# --- fonts ------------------------------------------------------------------------------------
+
+# [where a table of the font is, how long], or none.
+proc table(b, name) {
+    for i in 0..truetype.u16(b, 4) {
+        alloc p := 12 + i * 16
+        if bytes_to_string(b[p:p + 4]) == name { return [truetype.u32(b, p + 8), truetype.u32(b, p + 12)] }
+    }
+    return none
+}
+
+# The name that the font has for programs. Only letters and digits of it.
+proc name_of(face) {
+    alloc b := face.b
+    alloc t := table(b, "name")
+    if t != none {
+        for i in 0..truetype.u16(b, t[0] + 2) {
+            alloc p := t[0] + 6 + i * 12
+            if truetype.u16(b, p + 6) != 6 { continue }
+            alloc at := t[0] + truetype.u16(b, t[0] + 4) + truetype.u16(b, p + 10)
+            alloc out := ""
+            for c in b[at:at + truetype.u16(b, p + 8)] {
+                if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 { out := out + chr(c) }
+            }
+            if out != "" { return out }
+        }
+    }
+    return f"Font{face.id}"
+}
+
+# The font with these outlines and those that they are made of. The others keep their
+# numbers and are empty.
+proc subset(face, glyphs) {
+    alloc b := face.b
+    alloc keep := bytes_repeat(0, face.ng)
+    alloc todo := [0, *glyphs]
+    alloc i := 0
+    loop i < length(todo) {
+        alloc g := todo[i]
+        i += 1
+        if g >= face.ng or keep[g] == 1 { continue }
+        keep[g] := 1
+        alloc p := truetype.outline_at(face, g)
+        if p == 0 or truetype.s16(b, p) >= 0 { continue }
+        p += 10
+        loop true {
+            alloc flags := truetype.u16(b, p)
+            append(todo, truetype.u16(b, p + 2))
+            if (flags & 0x20) == 0 { break }
+            p += (flags & 1) != 0 ? 8 : 6
+            p += (flags & 8) != 0 ? 2 : (flags & 0x40) != 0 ? 4 : (flags & 0x80) != 0 ? 8 : 0
+        }
+    }
+    alloc shapes := to_bytes([])
+    alloc places := bytes_repeat(0, (face.ng + 1) * 4)
+    for g in 0..=face.ng {
+        for k, c in four(length(shapes)) { places[g * 4 + k] := c }
+        if g < face.ng and keep[g] == 1 {
+            alloc p := truetype.outline_at(face, g)
+            if p > 0 {
+                alloc end := face.glyf + (face.long ? truetype.u32(b, face.loca + g * 4 + 4) : truetype.u16(b, face.loca + g * 2 + 2) * 2)
+                shapes += b[p:end]
+                loop length(shapes) % 4 != 0 { append(shapes, 0) }
+            }
+        }
+    }
+    alloc parts := []
+    for name in TABLES {
+        alloc t := table(b, name)
+        if t == none { continue }
+        alloc body := name == "glyf" ? shapes : name == "loca" ? places : b[t[0]:t[0] + t[1]]
+        if name == "head" {
+            body[50] := 0
+            body[51] := 1               # the places are numbers of four bytes
+        }
+        append(parts, [name, body])
+    }
+    alloc n := length(parts)
+    alloc power := 1
+    alloc log := 0
+    loop power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+    alloc out := to_bytes([0, 1, 0, 0]) + two(n) + two(power * 16) + two(log) + two((n - power) * 16)
+    alloc at := 12 + n * 16
+    for [name, body] in parts {
+        out := out + to_bytes(name) + four(sum(body)) + four(at) + four(length(body))
+        at += length(body) + 3 & -4
+    }
+    for [name, body] in parts {
+        out += body
+        loop length(out) % 4 != 0 { append(out, 0) }
+    }
+    return out
+}
+proc two(n) { return to_bytes([n >> 8 & 255, n & 255]) }
+proc four(n) { return to_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]) }
+proc sum(b) {
+    alloc s := 0
+    for i, c in b { s := s + (c << (3 - i % 4) * 8) & 0xFFFFFFFF }
+    return s
+}
+
+# How many colours a JPEG file has: 1 or 3, or 0 when it is better unpacked.
+proc jpeg_colors(b) {
+    alloc p := 2
+    loop p + 10 < length(b) and b[p] == 0xFF {
+        alloc kind := b[p + 1]
+        if kind >= 0xC0 and kind <= 0xC2 {
+            return b[p + 4] == 8 and b[p + 9] in [1, 3] ? b[p + 9] : 0
+        }
+        p += 2 + truetype.u16(b, p + 2)
+    }
+    return 0
+}

@@ -1,0 +1,179 @@
+;;;omg
+# Reads the pages that a printer got, PWG Raster or Apple's, for tests/print.sh. It is
+# written from the descriptions of these formats (PWG 5102.4; Apple's as CUPS reads it)
+# and has nothing in common with tools/print/lib/raster.omg.
+#
+#   raster FILE                what is said about each page, and where the ink is, in mm
+#   raster --map FILE          and what the pages look like, in signs of 8 x 16 mm
+#   raster --same FILE FILE    are the pixels of all pages the same?
+
+import "std/str" as str
+
+proc bytes_of(file) {
+    alloc h := file_open(file, "rb")
+    alloc b := file_read(h)
+    file_close(h)
+    return b
+}
+proc long(b, p) { return b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3] }
+proc word(b, p, n) {
+    alloc out := []
+    for i in p..p + n { if b[i] == 0 { break } else { append(out, chr(b[i])) } }
+    return list_join(out, "")
+}
+proc stop(why) {
+    emit f"WRONG: {why}"
+    exit(1)
+}
+
+# One page: {says, w, h, size: bytes for each pixel, dpi, rows: [[how many, bytes]...]}
+proc rows(b, box, w, h, size, blank) {
+    alloc out := []
+    alloc y := 0
+    alloc p := box.p
+    loop y < h {
+        alloc times := b[p] + 1
+        p += 1
+        alloc row := bytes_repeat(255, w * size)
+        alloc x := 0
+        loop x < w * size {
+            alloc c := b[p]
+            p += 1
+            if c == 128 {
+                if not blank { stop(f"the byte 128 in row {y}") }
+                x := w * size
+            } elif c < 128 {
+                for i in 0..(c + 1) * size {
+                    if x >= w * size { stop(f"row {y} is too long") }
+                    row[x] := b[p + i % size]
+                    x += 1
+                }
+                p += size
+            } else {
+                for i in 0..(257 - c) * size {
+                    if x >= w * size { stop(f"row {y} is too long") }
+                    row[x] := b[p + i]
+                    x += 1
+                }
+                p += (257 - c) * size
+            }
+        }
+        append(out, [times, row])
+        y += times
+    }
+    if y != h { stop(f"there are {y} rows and not {h}") }
+    box.p := p
+    return out
+}
+
+proc pages(b) {
+    alloc out := []
+    if word(b, 0, 4) == "RaS2" {
+        alloc box := {p: 4}
+        loop box.p < length(b) {
+            alloc o := box.p
+            box.p += 1796
+            if word(b, o, 64) != "PwgRaster" { stop("no PWG header") }
+            alloc size := long(b, o + 388) // 8
+            alloc page := {w: long(b, o + 372), h: long(b, o + 376), size: size, dpi: long(b, o + 276)}
+            if long(b, o + 392) != page.w * size or long(b, o + 384) != 8 or long(b, o + 420) != size { stop("the sizes in the header do not fit") }
+            if long(b, o + 400) != (size == 1 ? 18 : 19) { stop(f"colour space {long(b, o + 400)}") }
+            alloc duplex := long(b, o + 272) == 1 ? (long(b, o + 368) == 1 ? "short edge" : "long edge") : "one side"
+            page.says := f"PWG {page.w} x {page.h}, {size == 1 ? "gray" : "colour"}, {page.dpi} dpi, {long(b, o + 352)} x {long(b, o + 356)} points, {duplex}, turned {[long(b, o + 456), long(b, o + 460)]}, quality {long(b, o + 484)}, {long(b, o + 452)} pages, {word(b, o + 1732, 64)}"
+            page.rows := rows(b, box, page.w, page.h, size, false)
+            append(out, page)
+        }
+        return out
+    }
+    if word(b, 0, 8) != "UNIRAST" { stop("neither PWG nor Apple") }
+    alloc box := {p: 12}
+    for i in 0..long(b, 8) {
+        alloc o := box.p
+        box.p += 32
+        alloc size := b[o] // 8
+        if b[o + 1] != (size == 1 ? 0 : 1) { stop(f"colour space {b[o + 1]}") }
+        alloc page := {w: long(b, o + 12), h: long(b, o + 16), size: size, dpi: long(b, o + 20)}
+        page.says := f"Apple {page.w} x {page.h}, {size == 1 ? "gray" : "colour"}, {page.dpi} dpi, {["", "one side", "short edge", "long edge"][b[o + 2]]}, quality {b[o + 3]}, {long(b, 8)} pages"
+        page.rows := rows(b, box, page.w, page.h, size, true)
+        append(out, page)
+    }
+    if box.p != length(b) { stop(f"{length(b) - box.p} bytes too many") }
+    return out
+}
+
+# Where anything is that is not white: [left, top, right, bottom] in tenths of a millimetre.
+proc ink(page) {
+    alloc left := page.w
+    alloc right := -1
+    alloc top := -1
+    alloc low := -1
+    alloc y := 0
+    for [times, row] in page.rows {
+        alloc from := 0
+        loop from < length(row) and row[from] == 255 { from += 1 }
+        if from < length(row) {
+            alloc to := length(row) - 1
+            loop row[to] == 255 { to -= 1 }
+            if from // page.size < left { left := from // page.size }
+            if to // page.size > right { right := to // page.size }
+            if top < 0 { top := y }
+            low := y + times - 1
+        }
+        y += times
+    }
+    if top < 0 { return "nothing on it" }
+    alloc mm := proc(n) { return (n * 254 + page.dpi // 2) // page.dpi // 10 }
+    return f"ink from {mm(left)},{mm(top)} to {mm(right + 1)},{mm(low + 1)} mm"
+}
+
+# How dark it is, coarsely.
+proc map(page) {
+    alloc cw := page.dpi * 80 // 254
+    alloc ch := cw * 2
+    alloc cols := (page.w + cw - 1) // cw
+    alloc lines := []
+    alloc sums := list_repeat(0, cols)
+    alloc y := 0
+    for [times, row] in page.rows {
+        alloc some := false
+        alloc now := list_repeat(0, cols)
+        for x in 0..page.w {
+            alloc v := row[x * page.size + page.size // 2]
+            if v != 255 {
+                now[x // cw] += 255 - v
+                some := true
+            }
+        }
+        for i in 0..times {
+            if some { for c in 0..cols { sums[c] += now[c] } }
+            y += 1
+            if y % ch == 0 or y == page.h {
+                append(lines, "|" + str.trim_right(list_join([" .:oO#"[s == 0 ? 0 : 1 + s * 8 // (cw * ch * 255) * 4 // 8] for s in sums], "")))
+                sums := list_repeat(0, cols)
+            }
+        }
+    }
+    return lines
+}
+
+proc one_by_one(page) {
+    alloc out := []
+    for [times, row] in page.rows { for i in 0..times { append(out, row) } }
+    return out
+}
+
+if args[1] == "--same" {
+    alloc a := pages(bytes_of(args[2]))
+    alloc b := pages(bytes_of(args[3]))
+    if length(a) != length(b) { stop(f"{length(a)} and {length(b)} pages") }
+    for i, p in a {
+        if one_by_one(p) != one_by_one(b[i]) { stop(f"page {i + 1} is not the same") }
+    }
+    emit f"{length(a)} pages are the same"
+} else {
+    alloc want := args[1] == "--map"
+    for i, p in pages(bytes_of(args[want ? 2 : 1])) {
+        emit f"{i + 1}: {p.says}; {ink(p)}"
+        if want { for line in map(p) { emit line } }
+    }
+}
