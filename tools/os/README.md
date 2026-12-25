@@ -848,7 +848,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | Option | Effect |
 | ------ | ------ |
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
-| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
+| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, sets the clock chip to other years for a moment, and starts seven tasks that break the rules to see that each is stopped |
 | `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8, and look up the names that arrive on UDP port 9 |
 | `net=deaf` | For tests: a network card that never interrupts |
 | `init=none` | `/bin/init` is not started, if there is one |
