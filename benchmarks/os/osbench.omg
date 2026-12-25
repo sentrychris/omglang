@@ -1,0 +1,193 @@
+;;;omg
+# Measure the performance of an operating system from an ordinary program, in
+# raw mode so the same static ELF runs on OMG-OS (in QEMU) and on Linux, and the
+# numbers are the kernel's, not a language runtime's. rawlib.omg is put in front.
+#
+# It prints one "name = value unit" line per measurement. A metric is the mean
+# over many iterations; the runner takes the best of a few whole runs. All times
+# use CLOCK_MONOTONIC (clock_gettime).
+#
+# What it measures: a bare system call (getpid), making and reaping a process
+# (fork+exit), a round trip through a pipe between two processes (two context
+# switches), how much longer than asked a 1 ms sleep takes (scheduler delay),
+# and disk write/read throughput.
+
+alloc tsbuf   := 0                      # a timespec for clock_gettime, set in start
+alloc iobuf  := 0                      # a 64 KiB buffer for disk I/O
+alloc BUFN := 65536
+
+alloc SYSCALL_N := 200000            # getpid iterations
+alloc PROC_N    := 2000              # fork+exit iterations
+alloc START_N   := 500               # fork+exec iterations
+alloc argv0     := 0                 # this program's path, read from the stack
+alloc PING_N    := 20000             # pipe round trips
+alloc SLEEP_N   := 200               # 1 ms sleeps
+alloc DISK_MB   := 8                 # megabytes written then read
+
+proc now_ns() {
+    __syscall(228, 1, tsbuf, 0, 0, 0, 0)          # clock_gettime(CLOCK_MONOTONIC)
+    return __peek64(tsbuf) * 1000000000 + __peek64(tsbuf + 8)
+}
+
+proc line(name, value, unit) {
+    say(name)
+    say(" = ")
+    say_dec(value)
+    say(" ")
+    say(unit)
+    return say_end()
+}
+
+# --- the system call: getpid, which always traps into the kernel --------------
+proc bench_syscall() {
+    alloc t0 := now_ns()
+    alloc i := 0
+    loop i < SYSCALL_N {
+        __syscall(39, 0, 0, 0, 0, 0, 0)
+        i := i + 1
+    }
+    alloc dt := now_ns() - t0
+    return line("syscall getpid ns", __udiv(dt, SYSCALL_N), "ns")
+}
+
+# --- making and reaping a process: fork, the child exits at once --------------
+proc bench_proc() {
+    alloc t0 := now_ns()
+    alloc i := 0
+    loop i < PROC_N {
+        alloc pid := new_child()
+        if pid == 0 { quit(0) }
+        wait_for(pid, 0)
+        i := i + 1
+    }
+    alloc dt := now_ns() - t0
+    return line("process create+reap ns", __udiv(dt, PROC_N), "ns")
+}
+
+# --- a round trip through a pipe: two context switches ------------------------
+proc bench_pingpong() {
+    pipe(0)
+    alloc a_rd := rd
+    alloc a_wr := wr                 # parent -> child
+    pipe(0)
+    alloc b_rd := rd
+    alloc b_wr := wr                 # child -> parent
+    alloc pid := new_child()
+    if pid == 0 {
+        close(a_wr)
+        close(b_rd)
+        loop true {
+            if read(a_rd, iobuf, 1) <= 0 { quit(0) }
+            write(b_wr, iobuf, 1)
+        }
+        quit(0)
+    }
+    close(a_rd)
+    close(b_wr)
+    alloc t0 := now_ns()
+    alloc i := 0
+    loop i < PING_N {
+        write(a_wr, iobuf, 1)
+        read(b_rd, iobuf, 1)
+        i := i + 1
+    }
+    alloc dt := now_ns() - t0
+    close(a_wr)                      # the child sees EOF and exits
+    wait_for(pid, 0)
+    line("pipe round trip ns", __udiv(dt, PING_N), "ns")
+    return line("context switch ns", __udiv(dt, PING_N * 2), "ns")
+}
+
+# --- scheduler delay: how much longer than 1 ms a 1 ms sleep takes ------------
+proc bench_sleep() {
+    alloc t0 := now_ns()
+    alloc i := 0
+    loop i < SLEEP_N {
+        sleep(1)
+        i := i + 1
+    }
+    alloc dt := now_ns() - t0
+    alloc over := dt - SLEEP_N * 1000000
+    if over < 0 { over := 0 }
+    return line("sleep 1ms overshoot ns", __udiv(over, SLEEP_N), "ns")
+}
+
+# --- disk: write then read DISK_MB, in 64 KiB pieces --------------------------
+proc bench_disk() {
+    alloc blocks := DISK_MB * 1048576 // BUFN
+    alloc bytes := blocks * BUFN
+    __memset(iobuf, 65, BUFN)
+
+    alloc fd := open(text("osbench.dat"), 577)     # O_WRONLY|O_CREAT|O_TRUNC
+    if fd < 0 { return line("disk open failed errno", 0 - fd, "") }
+    alloc t0 := now_ns()
+    alloc i := 0
+    loop i < blocks {
+        if write(fd, iobuf, BUFN) != BUFN { return line("disk write short at block", i, "") }
+        i := i + 1
+    }
+    __syscall(74, fd, 0, 0, 0, 0, 0)               # fsync
+    alloc wdt := now_ns() - t0
+    close(fd)
+    line("disk write MB/s", __udiv((bytes // 1048576) * 1000000000, wdt), "MB/s")
+
+    fd := open(text("osbench.dat"), 0)             # O_RDONLY
+    t0 := now_ns()
+    i := 0
+    loop i < blocks {
+        if read(fd, iobuf, BUFN) != BUFN { return line("disk read short at block", i, "") }
+        i := i + 1
+    }
+    alloc rdt := now_ns() - t0
+    close(fd)
+    __syscall(87, text("osbench.dat"), 0, 0, 0, 0, 0)   # unlink
+    return line("disk read MB/s", __udiv((bytes // 1048576) * 1000000000, rdt), "MB/s")
+}
+
+# --- starting a program: fork, then the child execs this program again with
+# "x", which makes it exit at once (see main) -----------------------------------
+proc bench_progstart() {
+    alloc xs := mem + 0x400
+    __poke8(xs, 120)                 # "x"
+    __poke8(xs + 1, 0)
+    alloc av := mem + 0x420          # argv = [path, "x", 0]
+    __poke64(av, argv0)
+    __poke64(av + 8, xs)
+    __poke64(av + 16, 0)
+    alloc ev := mem + 0x450          # envp = [0]
+    __poke64(ev, 0)
+    alloc t0 := now_ns()
+    alloc i := 0
+    loop i < START_N {
+        alloc pid := new_child()
+        if pid == 0 {
+            __syscall(59, argv0, av, ev, 0, 0, 0)       # execve
+            quit(127)
+        }
+        wait_for(pid, 0)
+        i := i + 1
+    }
+    alloc dt := now_ns() - t0
+    return line("program start fork+exec ns", __udiv(dt, START_N), "ns")
+}
+
+proc main(stack) {
+    # When started again as "<path> x", exit at once: this is what bench_progstart
+    # times. Read argv before anything else; the stack is argc, argv0, argv1, ...
+    argv0 := __peek64(stack + 8)
+    if __peek64(stack) >= 2 {
+        if __peek8(__peek64(stack + 16)) == 120 { return quit(0) }
+    }
+    raw_start()
+    tsbuf := mem + 0x300
+    iobuf := mem + 0x10000
+    bench_syscall()
+    bench_proc()
+    bench_progstart()
+    bench_pingpong()
+    bench_sleep()
+    bench_disk()
+    say("osbench done")
+    say_end()
+    return quit(0)
+}
