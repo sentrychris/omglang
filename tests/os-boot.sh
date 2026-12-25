@@ -185,6 +185,14 @@ done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/terminal" 2>&1)
 assert_contains "and with full-screen programs on it" "14 files" "$osb_build"
 
+# With programs that start programs, for the machine of osb_spawn. One is in
+# raw mode and can make any system call.
+osb_raw=$("$OMG_NATIVE" --build --raw tests/fixtures/os/uproc.omg "$OSB_W/uproc" 2>&1)
+assert_contains "a program in raw mode builds" "built: " "$osb_raw"
+"$OMG_NATIVE" --build tests/fixtures/os/uspawn.omg "$OSB_W/uspawn" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/uproc=bin/uproc" --add "$OSB_W/uspawn=bin/uspawn" "$OSB_W/spawn" 2>&1)
+assert_contains "and with programs that start programs on it" "13 files" "$osb_build"
+
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
     --add tests/fixtures/os/made-here.omg "$OSB_W/files" 2>&1)
@@ -238,7 +246,7 @@ osb_programs() {
     osb_type "ubad spin"
     osb_wait '^\[TERM\] spinning$'
     osb_monitor "sendkey ctrl-c 20"
-    osb_seen "Ctrl+C stops one that never ends" 'ended, exit code 137$'
+    osb_seen "Ctrl+C stops one that never ends" 'ended, exit code 130$'
     osb_expect "output longer than the console's buffer arrives whole" "ubad flood 3000" '^\[TERM\] flood over$'
 
     osb_type "ubad floats 300&"
@@ -252,7 +260,7 @@ osb_programs() {
     osb_wait '^\[TERM\] [0-9]* *RDY .* ubad$'
     osb_expect "kill ends it" \
         "kill $(sed -n 's/^\[TERM\] \([0-9]*\) *RDY .* ubad\r*$/\1/p' "$OSB_LOG" | tail -n 1)" \
-        'ended, exit code 137$' 2
+        'ended, exit code 137$'
     osb_stop
 }
 
@@ -318,6 +326,34 @@ osb_terminal() {
     osb_look "and is played with the keyboard" ' score: [1-9]'
     osb_keys q
     osb_expect "and ends" "eval emit 6*8" '^\[TERM\] 48$'
+    osb_stop
+}
+
+# This one is about programs that start programs. Its results go to spawn.res.
+osb_spawn() {
+    osb_start spawn "$OSB_W/spawn.img" -snapshot -cpu max "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_expect "59 programs run at once, and one more is refused" "uspawn crowd" \
+        '^\[TERM\] crowd of 59, no room for another: true$'
+    osb_seen "when they have ended there is room again" '^\[TERM\] \[there is room again\]$'
+    osb_expect "subprocess, fork and pty_spawn work" "uspawn" '^\[TERM\] spawn done$'
+    osb_type "mem"
+    osb_wait '^\[TERM\] Kernel Heap'
+    osb_expect "a program makes every system call for programs, pipes, signals and terminals" \
+        "uproc" '^\[TERM\] sys done$'
+    osb_expect "memory runs out for a child that changes what it shares" "uspawn share 60" \
+        '^\[TERM\] Stopped: it needs more memory than there is$'
+    osb_seen "and its parent keeps its own" "^\\[TERM\\] the parent's memory: 0 pages wrong\$"
+    osb_expect "a program takes over Ctrl+C" "uspawn stop" '^\[TERM\] press Ctrl+C$'
+    osb_keys ctrl-c ctrl-c
+    osb_seen "and stops when it wants to" '^\[TERM\] stopped after two$'
+    osb_type "uspawn lines"
+    osb_wait '^\[TERM\] omg@bare:/$ uspawn lines$'
+    osb_keys ctrl-c
+    osb_seen "Ctrl+C ends one that waits for a line" '^\[TERM\] uspawn (pid [0-9]*) ended, exit code 130$'
+    osb_type "mem"
+    osb_wait '^\[TERM\] Kernel Heap' 2
     osb_stop
 }
 
@@ -391,6 +427,8 @@ osb_programs_pid=$!
 osb_files_pid=$!
 (osb_terminal > "$OSB_W/terminal.res") &
 osb_terminal_pid=$!
+(osb_spawn > "$OSB_W/spawn.res") &
+osb_spawn_pid=$!
 
 cp "$OSB_W/omgos.img" "$OSB_W/main.img"
 osb_start main "$OSB_W/main.img" "${osb_audio[@]}" \
@@ -514,6 +552,31 @@ assert_eq "no line of a long output was lost or out of order" "3000 0" \
     "$(sed -n 's/^\[TERM\] line \([0-9]*\) of the flood\r*$/\1/p' "$osb_log" \
         | awk '$1 != NR - 1 { bad++ } END { print NR, bad + 0 }')"
 assert_eq "nothing got through" "" "$(grep '^\[TERM\] FAIL' "$osb_log")"
+assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+
+# === Programs that start programs ===========================================
+#
+# Linux is the reference: the same two files run there.
+section "OMG-OS: programs that start programs"
+wait "$osb_spawn_pid"
+osb_log="$OSB_W/spawn.log"
+osb_report spawn 9
+
+# osb_shown <command>: what the terminal showed after that command, without the
+# kernel's word on the program that was to be stopped.
+osb_shown() {
+    tr -d '\r' < "$osb_log" | awk -v start="[TERM] omg@bare:/\$ $1" '
+        $0 == start { on = 1; next }
+        /^\[TERM\] omg@bare:/ { on = 0 }
+        on && /^\[TERM\] / && !/^\[TERM\] Stopped: / { print substr($0, 8) }'
+}
+(cd "$OSB_W" && timeout 20 ./uproc > uproc.linux 2>&1)
+assert_eq "every one of those system calls gives what it gives on Linux" \
+    "$(cat "$OSB_W/uproc.linux")" "$(osb_shown uproc)"
+(cd "$OSB_W" && PATH="$OSB_W:$PATH" timeout 60 ./uspawn > uspawn.linux 2>&1)
+assert_eq "and so does each of the builtins" "$(cat "$OSB_W/uspawn.linux")" "$(osb_shown uspawn)"
+osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
+assert_eq "all of their memory comes back" "2" "$(grep -c . <<< "$osb_mem")"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
 
 # === The terminal ===========================================================

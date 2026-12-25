@@ -88,7 +88,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 48-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
 | [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `fxrstor`, `rdrand`), assembled into one page at boot; the kernel's GDT and TSS; the `SYSCALL` entry point |
-| [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (15 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
+| [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (63 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush) |
@@ -102,8 +102,12 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/vt.omg`](kernel/vt.omg) | The screen of OMG Terminal: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
-| [`tools/os/kernel/uvm.omg`](kernel/uvm.omg) | Address spaces of programs: which ranges a program may use, memory given to it on first use, and copying to and from it with every address checked |
-| [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting, ending and killing them, their open files, and the console between them and OMG Terminal |
+| [`tools/os/kernel/uvm.omg`](kernel/uvm.omg) | Address spaces of programs: which ranges a program may use, memory given to it on first use, pages that two programs share after a `fork` until one writes to them, and copying to and from it with every address checked |
+| [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting (`fork` and `execve` too), ending and killing them, their descriptors, and the console between them and OMG Terminal |
+| [`tools/os/kernel/signal.omg`](kernel/signal.omg) | Signals, waiting for programs to end, process groups and sessions |
+| [`tools/os/kernel/pipe.omg`](kernel/pipe.omg) | Pipes |
+| [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C and Ctrl+D between a terminal emulator and the programs in it |
+| [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The files in `/dev` |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
 | [`tools/os/programs/`](programs/) | OMG programs that `build_os.omg` compiles onto the disk |
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
@@ -136,7 +140,7 @@ bin/omg --build hello.omg hello
 bin/omg tools/os/build_os.omg --add hello omgos
 ```
 
-Each program has page tables of its own and runs in ring 3. Memory it asks for costs nothing until it is touched; its stack can grow to 64 MiB. A program that touches anything outside its memory is stopped with exit code 139, and one stopped with `Ctrl+C` or `kill` ends with 137. When it ends, for whatever reason, its files are closed and all of its memory is given back.
+Each program has page tables of its own and runs in ring 3. Memory it asks for costs nothing until it is touched; its stack can grow to 64 MiB. A program that touches anything outside its memory is stopped with exit code 139, one that `Ctrl+C` ended with 130, and one that `kill` or `Ctrl+Shift+C` ended with 137. When it ends, for whatever reason, its files are closed and all of its memory is given back.
 
 While a program runs in the foreground, the terminal is its screen and keyboard. Input goes to it a line at a time; `Ctrl+D` is the end of input. With `&` at the end of the command it runs in the background, with its input at its end from the start.
 
@@ -148,15 +152,24 @@ bin/omg --build examples/games/tetris.omg tetris
 bin/omg tools/os/build_os.omg --add nano --add tetris omgos
 ```
 
-`Ctrl+Shift+C` ends the program in the foreground even when it reads single keys and does not react to `Ctrl+C`.
+`Ctrl+C` sends SIGINT to the program in the foreground and those it has started (its process group), which ends them unless they ignore it or, like a program that calls `interrupted()`, take it over. `Ctrl+Shift+C` ends them whatever they do.
 
-The kernel answers these Linux system calls, which are the ones the OMG runtime needs for files, the console, memory, the clock and random numbers: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (private anonymous memory only), `munmap`, `nanosleep`, `getpid`, `exit`, `exit_group`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `ftruncate`, `fsync`, `fdatasync`, `readlink` (`/proc/self/exe` only), `getrlimit`, `getuid`, `getdents64`, `ioctl` (terminal settings and window size), `fcntl` (the flags of an open file), `poll` (the console and files), `clock_gettime` and `getrandom`. The last needs a CPU with `RDRAND`; without one it fails, because the kernel has no other source of random numbers. Any other call fails with "function not implemented", so in a program `subprocess`, `fork`, sockets, windows, sound and pseudo-terminals raise an error.
+Programs can start others: `subprocess`, `fork` and `pty_spawn` work as on Linux, with `PATH` set to `/bin`. After a `fork` the two share their memory until one of them writes to it. A pseudo-terminal (`/dev/ptmx` and `/dev/pts/N`) does what the terminal of a Unix system does: it shows what is typed, lets the line be corrected with Backspace, Ctrl+W and Ctrl+U, and turns Ctrl+C into a signal. Other devices are `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` and `/dev/tty`.
+
+The kernel answers these Linux system calls, which are the ones the OMG runtime needs and what else belongs to them:
+
+- Files: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (`/proc/self/exe` only), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
+- Programs: `fork`, `vfork` (the same as `fork`), `execve`, `exit`, `exit_group`, `wait4` (without the resources used), `getpid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `getuid` (always 0)
+- Signals: `kill`, `rt_sigaction` (the usual effect or none: there are no handlers), `rt_sigprocmask`, `rt_sigtimedwait`, `signalfd4` (which signal, not who sent it)
+- The rest: `mmap` (private anonymous memory only), `munmap`, `getrlimit`, `nanosleep`, `clock_gettime`, `getrandom`
+
+Random numbers need a CPU with `RDRAND`; without one that call and `/dev/random` fail, because the kernel has no other source. Any other call fails with "function not implemented", so in a program sockets, windows and sound raise an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
 
 Limits to know about:
 
 - What a program writes to a file is safe on the disk when the program closes the file or calls `fsync`, and at `reboot` and `shutdown`.
-- A program can have 16 files open at once, the three of the console among them, and all programs together 64.
-- 14 tasks can exist at once, two of which are the kernel's own; the terminal starts at most 8 programs.
+- A program can have 64 descriptors, the three of the console among them, and all programs together 64 files of the disk.
+- 60 programs can run at once. The terminal itself starts at most 8.
 - Programs may not use the last 1 MiB of free memory, so that the kernel can still end them.
 - The time of day comes from the RTC, which is taken to be in UTC, in steps of 10 ms.
 

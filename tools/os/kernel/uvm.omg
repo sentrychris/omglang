@@ -11,6 +11,9 @@
 # The kernel never follows a pointer it got from a program. It looks the page
 # up in the program's tables (making it if the area allows it) and copies
 # through the direct map, so a bad pointer is an error code and not a fault.
+#
+# A program that forks shares its pages with its child until one of them writes.
+# Both have them read-only then, and as_page makes the copy.
 
 # === Layout =================================================================
 
@@ -316,6 +319,9 @@ proc as_page(space, va, how) {
     if pte != 0 {
         alloc e := __peek64(pte)
         if (e & PTE_P) != 0 {
+            if how == UVM_WRITE {
+                return as_own_page(page, pte, e)
+            }
             return phys_to_virt(e & PTE_ADDR_MASK)
         }
     }
@@ -338,6 +344,89 @@ proc as_page(space, va, how) {
     }
     __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
     return mem
+}
+
+# A program may write to this page of its. If it shares the memory with another
+# one since a fork, it gets a copy.
+proc as_own_page(page, pte, e) {
+    alloc mem := phys_to_virt(e & PTE_ADDR_MASK)
+    if (e & PTE_W) != 0 {
+        return mem
+    }
+    if pmm_is_shared(mem) != 0 {
+        if pmm_free_pages < UVM_KEEP_FREE {
+            uvm_oom := 1
+            return 0
+        }
+        alloc copy := pmm_alloc_page()
+        if copy == 0 {
+            uvm_oom := 1
+            return 0
+        }
+        __memcpy(copy, mem, PAGE_SIZE)
+        e := (e & (-1 ^ PTE_ADDR_MASK)) | virt_to_phys(copy)
+        pmm_free_page(mem)
+        mem := copy
+    }
+    __poke64(pte, e | PTE_W)
+    __invlpg(page)
+    return mem
+}
+
+# A copy of the current program's address space, or 0 when there is no memory.
+proc as_fork(space) {
+    alloc made := as_new()
+    if made == 0 or pmm_shares == 0 {
+        as_free(made)
+        return 0
+    }
+    alloc n := __peek64(space + AS_NAREAS)
+    alloc areas := kmalloc(__peek64(space + AS_CAP) * AREA_SIZE)
+    if areas == 0 {
+        as_free(made)
+        return 0
+    }
+    __memcpy(areas, __peek64(space + AS_AREAS), n * AREA_SIZE)
+    kfree(__peek64(made + AS_AREAS))
+    __poke64(made + AS_AREAS, areas)
+    __poke64(made + AS_NAREAS, n)
+    __poke64(made + AS_CAP, __peek64(space + AS_CAP))
+    alloc ok := 1
+    alloc i := 0
+    loop i < n and ok != 0 {
+        alloc va := __peek64(areas + i * AREA_SIZE + AREA_START)
+        alloc end := __peek64(areas + i * AREA_SIZE + AREA_END)
+        loop va < end and ok != 0 {
+            alloc pte := as_pte(space, va)
+            if pte == 0 {
+                va := (va | 0x1FFFFF) + 1       # no table: on to the next 2 MiB
+                continue
+            }
+            alloc e := __peek64(pte)
+            if (e & PTE_P) != 0 {
+                e := e & (-1 ^ PTE_W)
+                alloc mem := e & PTE_ADDR_MASK
+                if pmm_free_pages < UVM_KEEP_FREE {
+                    ok := 0
+                } elif vmm_map(__peek64(made + AS_PML4), va, mem, e & (-1 ^ PTE_ADDR_MASK) & (-1 ^ 0x60)) == 0 {
+                    ok := 0
+                } else {
+                    __poke64(pte, e)
+                    pmm_share(phys_to_virt(mem))
+                    __poke64(made + AS_PAGES, __peek64(made + AS_PAGES) + 1)
+                }
+            }
+            va += PAGE_SIZE
+        }
+        i += 1
+    }
+    # The CPU may still remember that the pages were writable.
+    __write_cr3(virt_to_phys(__peek64(space + AS_PML4)))
+    if ok == 0 {
+        as_free(made)
+        return 0
+    }
+    return made
 }
 
 # Take [start, end) away from a program: the pages, and the areas or the parts

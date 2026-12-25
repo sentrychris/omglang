@@ -1,0 +1,133 @@
+# tools/os/kernel/dev.omg
+#
+# Devices that programs open like files (raw-mode x86-64), with the names that
+# they have on Linux:
+#
+#   /dev/null     takes everything, has nothing
+#   /dev/zero     zeros without end
+#   /dev/random   random numbers, and /dev/urandom the same
+#   /dev/tty      the terminal of the program that asks
+#   /dev/ptmx     a new pseudo-terminal (pty.omg), whose other end is /dev/pts/N
+
+alloc DEV_NULL         := 1
+alloc DEV_ZERO         := 2
+alloc DEV_RANDOM       := 3
+alloc DEV_TTY          := 4
+alloc DEV_PTMX         := 5
+alloc DEV_PTY          := 256             # plus its number
+
+# Which device a path names: 0 when it is not one, or an error when it looks
+# like one and there is none.
+proc dev_find(path) {
+    alloc dev := omg_cstr("/dev/")
+    alloc i := 0
+    loop i < 5 {
+        if __peek8(path + i) != __peek8(dev + i) {
+            return 0
+        }
+        i += 1
+    }
+    alloc name := path + 5
+    if cstr_eq_omg(name, "null") { return DEV_NULL }
+    if cstr_eq_omg(name, "zero") { return DEV_ZERO }
+    if cstr_eq_omg(name, "random") or cstr_eq_omg(name, "urandom") { return DEV_RANDOM }
+    if cstr_eq_omg(name, "tty") { return DEV_TTY }
+    if cstr_eq_omg(name, "ptmx") { return DEV_PTMX }
+    if __memcmp(name, omg_cstr("pts/"), 4) == 0 {
+        name += 4
+        alloc number := 0
+        alloc digits := 0
+        loop __peek8(name) >= 48 and __peek8(name) <= 57 and digits < 4 {
+            number := number * 10 + __peek8(name) - 48
+            name += 1
+            digits += 1
+        }
+        if digits > 0 and __peek8(name) == 0 and pty_find(number) != 0 {
+            return DEV_PTY + number
+        }
+    }
+    return 0 - ENOENT
+}
+
+# Open it. Returns a descriptor or an error.
+proc dev_open(p, dev, flags) {
+    if dev == DEV_TTY {
+        if __peek64(p + P_TTY) == TTY_CONSOLE {
+            return fd_open(p, FD_CONSOLE, flags, 0)
+        }
+        return pty_open(p, -1, flags | O_NOCTTY)
+    }
+    if dev == DEV_PTMX {
+        alloc t := pty_new()
+        if t < 0 {
+            return t
+        }
+        alloc fd := fd_open(p, FD_PTY_MASTER, flags, t)
+        if fd < 0 {
+            pty_close_master(t)
+        }
+        return fd
+    }
+    if dev >= DEV_PTY {
+        return pty_open(p, dev - DEV_PTY, flags)
+    }
+    return fd_open(p, FD_DEVICE, flags, dev)
+}
+
+# The pty with this number, or for -1 the one that is the program's terminal. It
+# can go away until it is counted as open.
+proc pty_open(p, number, flags) {
+    alloc save := hal_irq_save()
+    alloc t := __peek64(p + P_TTY)
+    alloc err := ENXIO
+    if number >= 0 {
+        t := pty_find(number)
+        err := ENOENT
+    }
+    if t != 0 {
+        __poke64(t + PTY_OPEN, __peek64(t + PTY_OPEN) + 1)
+        __poke64(t + PTY_USED, 1)
+    }
+    hal_irq_restore(save)
+    if t == 0 {
+        return 0 - err
+    }
+    alloc fd := fd_open(p, FD_PTY, flags, t)
+    if fd < 0 {
+        pty_close_slave(t)
+        return fd
+    }
+    if (flags & O_NOCTTY) == 0 {
+        pty_adopt(p, t)                         # if its session has none
+    }
+    return fd
+}
+
+proc dev_read(p, d, ubuf, n) {
+    alloc dev := __peek64(d + FD_FILE)
+    if dev == DEV_NULL {
+        return 0
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    loop done < n and __peek64(p + P_KILL) == 0 {
+        alloc part := min2(n - done, PAGE_SIZE)
+        if dev == DEV_RANDOM {
+            part := min2(part, 256)
+            alloc r := random_fill(buf, part)
+            if r < 0 {
+                if done > 0 { return done }
+                return r
+            }
+        } else {
+            __memset(buf, 0, part)
+        }
+        if copy_to_user(space, ubuf + done, buf, part) == 0 {
+            if done > 0 { return done }
+            return 0 - EFAULT
+        }
+        done += part
+    }
+    return done
+}

@@ -1,0 +1,174 @@
+# tools/os/kernel/pipe.omg
+#
+# Pipes (raw-mode x86-64): what is written to one end can be read from the other.
+# A pipe is a ring of PIPE_MAX bytes. Whoever waits for it, waits on its address.
+
+alloc PIPE_RING        := 0
+alloc PIPE_HEAD        := 8               # bytes ever written
+alloc PIPE_TAIL        := 16              # bytes ever read
+alloc PIPE_READERS     := 24              # open files: 1 or 0
+alloc PIPE_WRITERS     := 32
+alloc PIPE_SIZE        := 40
+
+alloc PIPE_MAX         := 65536           # a power of two, as on Linux
+alloc PIPE_PAGES       := 16
+alloc PIPE_ATOMIC      := 4096            # writes up to this are not mixed with others
+
+proc pipe_new() {
+    alloc pipe := kcalloc(PIPE_SIZE)
+    if pipe == 0 {
+        return 0
+    }
+    alloc ring := pmm_alloc_pages(PIPE_PAGES)
+    if ring == 0 {
+        kfree(pipe)
+        return 0
+    }
+    __poke64(pipe + PIPE_RING, ring)
+    __poke64(pipe + PIPE_READERS, 1)
+    __poke64(pipe + PIPE_WRITERS, 1)
+    return pipe
+}
+
+# One of its ends was closed.
+proc pipe_close(pipe, kind) {
+    alloc flags := hal_irq_save()
+    if kind == FD_PIPE_READ {
+        __poke64(pipe + PIPE_READERS, 0)
+    } else {
+        __poke64(pipe + PIPE_WRITERS, 0)
+    }
+    alloc over := __peek64(pipe + PIPE_READERS) == 0 and __peek64(pipe + PIPE_WRITERS) == 0
+    sched_wake(pipe)
+    poll_wake()
+    hal_irq_restore(flags)
+    if over != 0 {
+        pmm_free_range(__peek64(pipe + PIPE_RING), PIPE_PAGES)
+        kfree(pipe)
+    }
+    return 0
+}
+
+proc sys_pipe(p, ufds, flags) {
+    if (flags & (-1 ^ (O_CLOEXEC | O_NONBLOCK))) != 0 {
+        return 0 - EINVAL
+    }
+    alloc pipe := pipe_new()
+    if pipe == 0 {
+        return 0 - ENOMEM
+    }
+    alloc rd := fd_open(p, FD_PIPE_READ, flags, pipe)
+    if rd < 0 {
+        pipe_close(pipe, FD_PIPE_READ)
+        pipe_close(pipe, FD_PIPE_WRITE)
+        return rd
+    }
+    alloc wr := fd_open(p, FD_PIPE_WRITE, flags | O_WRONLY, pipe)
+    if wr < 0 {
+        fd_drop(p, rd)
+        pipe_close(pipe, FD_PIPE_WRITE)
+        return wr
+    }
+    alloc buf := __peek64(p + P_BUF)
+    __poke32(buf, rd)
+    __poke32(buf + 4, wr)
+    if copy_to_user(__peek64(p + P_AS), ufds, buf, 8) == 0 {
+        fd_drop(p, rd)
+        fd_drop(p, wr)
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+proc pipe_used(pipe) {
+    return __peek64(pipe + PIPE_HEAD) - __peek64(pipe + PIPE_TAIL)
+}
+
+# What is there, at most n bytes; 0 when nothing is and nobody can write any more.
+proc pipe_read(p, d, ubuf, n) {
+    alloc pipe := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    loop pipe_used(pipe) == 0 and __peek64(pipe + PIPE_WRITERS) != 0 and __peek64(p + P_KILL) == 0 {
+        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            hal_irq_restore(flags)
+            return 0 - EAGAIN
+        }
+        sched_wait(pipe, -1)
+    }
+    alloc done := 0
+    alloc bad := 0
+    loop done < n and pipe_used(pipe) > 0 and bad == 0 {
+        alloc tail := __peek64(pipe + PIPE_TAIL)
+        alloc at := tail & (PIPE_MAX - 1)
+        alloc part := min2(min2(n - done, pipe_used(pipe)), min2(PIPE_MAX - at, PAGE_SIZE))
+        if copy_to_user(__peek64(p + P_AS), ubuf + done, __peek64(pipe + PIPE_RING) + at, part) == 0 {
+            bad := 1
+        } else {
+            __poke64(pipe + PIPE_TAIL, tail + part)
+            done += part
+        }
+    }
+    if done > 0 {
+        sched_wake(pipe)
+        poll_wake()
+    }
+    hal_irq_restore(flags)
+    if bad != 0 and done == 0 {
+        return 0 - EFAULT
+    }
+    return done
+}
+
+# All n bytes, waiting for room. Without a reader the writer gets SIGPIPE.
+proc pipe_write(p, d, ubuf, n) {
+    alloc pipe := __peek64(d + FD_FILE)
+    alloc done := 0
+    alloc err := 0
+    alloc flags := hal_irq_save()
+    loop done < n and err == 0 {
+        alloc room := PIPE_MAX - pipe_used(pipe)
+        if __peek64(pipe + PIPE_READERS) == 0 {
+            proc_signal(p, SIGPIPE)
+            err := EPIPE
+        } elif __peek64(p + P_KILL) != 0 {
+            err := EPIPE
+        } elif room == 0 or (n <= PIPE_ATOMIC and room < n - done) {
+            if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+                err := EAGAIN
+            } else {
+                sched_wait(pipe, -1)
+            }
+        } else {
+            alloc head := __peek64(pipe + PIPE_HEAD)
+            alloc at := head & (PIPE_MAX - 1)
+            alloc part := min2(min2(n - done, room), min2(PIPE_MAX - at, PAGE_SIZE))
+            if copy_from_user(__peek64(p + P_AS), __peek64(pipe + PIPE_RING) + at, ubuf + done, part) == 0 {
+                err := EFAULT
+            } else {
+                __poke64(pipe + PIPE_HEAD, head + part)
+                done += part
+                sched_wake(pipe)
+                poll_wake()
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    if done > 0 {
+        return done
+    }
+    return 0 - err
+}
+
+# In the bits of poll.
+proc pipe_poll(d) {
+    alloc pipe := __peek64(d + FD_FILE)
+    alloc ready := 0
+    if __peek64(d + FD_KIND) == FD_PIPE_READ {
+        if pipe_used(pipe) != 0 { ready := POLL_IN }
+        if __peek64(pipe + PIPE_WRITERS) == 0 { ready := ready | POLL_HANG_UP }
+        return ready
+    }
+    if PIPE_MAX - pipe_used(pipe) >= PIPE_ATOMIC { ready := POLL_OUT }
+    if __peek64(pipe + PIPE_READERS) == 0 { ready := ready | POLL_ERROR }
+    return ready
+}
