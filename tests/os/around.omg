@@ -1,0 +1,388 @@
+# What the filesystems of OMG OS need of the rest of its kernel, for tests that run
+# them as Linux programs: tests/os/tree.omg and tests/os/fat.omg.
+
+alloc sched_enabled    := 0
+alloc LOCK_FILES       := 0
+alloc fs_owner         := 0
+alloc fs_depth         := 0
+alloc pit_ticks        := 0
+alloc PAGE_SIZE        := 4096
+alloc CHAN_FS          := 4
+alloc PMM_POOL         := 24576           # pages
+
+proc hal_irq_save() { return 0 }
+proc hal_irq_restore(flags) { return 0 }
+proc sched_self() { return 0 }
+proc lock_is_near(lock) { return 0 }
+proc sched_wait(chan, ticks) { return 0 }
+proc sched_wake(chan) { return 0 }
+proc sched_sleep(ticks) {
+    pit_ticks += ticks
+    return 0
+}
+proc sched_spawn(name, entry) { return 0 }
+proc proc_to_root(k) { return 0 }
+proc gui_to_root(k) { return 0 }
+proc host_read() { return 0 }
+proc ser_puts(s) { return put(s) }
+proc ser_puts_cstr(p) { return write(p, cstr_len(p)) }
+proc ser_dec(n) { return put_int(n) }
+proc ser_nl() { return put_char(10) }
+
+proc ser_line(p) {
+    write(p, cstr_len(p))
+    return put_char(10)
+}
+
+proc kernel_panic(why) {
+    put(why)
+    return die(" (kernel_panic)")
+}
+
+proc die(why) {
+    put(why)
+    put_char(10)
+    return __syscall(231, 1, 0, 0, 0, 0, 0)
+}
+
+# Time goes on by a second with every look at it.
+alloc now := 1_766_620_800
+
+proc clock_unix() {
+    now += 1
+    return now
+}
+
+proc clock_unix_ms() {
+    return clock_unix() * 1000
+}
+
+proc wall_ns() {
+    return clock_unix() * 1_000_000_000
+}
+
+# users.omg: there is only root here.
+alloc MAY_READ         := 4
+alloc MAY_WRITE        := 2
+alloc MAY_RUN          := 1
+alloc MODE_SETGID      := 0x400
+alloc MODE_SETUID      := 0x800
+proc fs_may(node, want) { return 1 }
+proc ent_may(node, e, want) { return 1 }
+proc fs_owns(node) { return 1 }
+proc fs_may_remove(dir, node) { return 0 }
+proc fs_may_share(dir) { return 1 }
+proc fs_may_link(node) { return 1 }
+proc fs_new_owner(dir) { return 0 }
+
+proc sys_mmap(bytes, fd, how) {
+    return __syscall(9, 0, bytes, 3, how, fd, 0)
+}
+
+# === Memory of Its Own ======================================================
+#
+# With `fenced`, every piece of memory ends where nothing is, and what was given back is
+# never used again. So the first wrong address ends the program. That is for tests with
+# disks that somebody made to do harm.
+
+# As in kernel/cpu.omg: a page with the machine code for CRC-32C, or 0 if this processor
+# does not have the instruction.
+alloc sum_page         := 0
+
+proc cpu_sum_code() {
+    alloc regs := sys_mmap(4096, -1, 0x22)
+    __cpuid(1, 0, regs)
+    if (__peek32(regs + 8) & 0x100000) == 0 { return 0 }
+    if sum_page == 0 {
+        sum_page := __syscall(9, 0, 4096, 7, 0x22, -1, 0)
+        alloc hex := omg_cstr(sum_asm())
+        alloc to := sum_page
+        alloc half := 0
+        loop __peek8(hex) != 0 {
+            alloc c := __peek8(hex)
+            if c != 32 {
+                alloc digit := c >= 97 ? c - 87 : c - 48
+                if half == 0 { __poke8(to, digit << 4) } else { __poke8(to, __peek8(to) | digit) }
+                to += half
+                half := half ^ 1
+            }
+            hex += 1
+        }
+    }
+    return sum_page
+}
+
+alloc fenced           := 0
+alloc FENCE_ROOM       := 0x10000000000   # 1 TiB of addresses
+alloc fence_at         := 0
+
+# n bytes that end where nothing is.
+proc fence_new(n) {
+    if fence_at == 0 { fence_at := __syscall(9, 0, FENCE_ROOM, 0, 0x4022, -1, 0) }
+    alloc size := (n + 4095) & (-4096)
+    alloc p := fence_at + 4096
+    fence_at := p + size
+    if __syscall(10, p, size, 3, 0, 0, 0) != 0 { die("no more memory for fences") }
+    return p + size - n
+}
+
+proc fence_drop(p, n) {
+    # Anything can be read there only if it has not been given back yet.
+    __peek8(p)
+    alloc from := p & (-4096)
+    alloc size := ((p + n + 4095) & (-4096)) - from
+    __syscall(28, from, size, 4, 0, 0, 0)
+    return __syscall(10, from, size, 0, 0, 0, 0)
+}
+
+# How long pieces are, by their address.
+alloc FENCE_SLOTS      := 0x100000
+alloc fence_sizes      := 0
+
+proc fence_slot(p) {
+    if fence_sizes == 0 { fence_sizes := sys_mmap(FENCE_SLOTS * 16, -1, 0x22) }
+    alloc i := (p * 0x61C88647) >> 12 & (FENCE_SLOTS - 1)
+    alloc free := -1
+    alloc tries := 0
+    loop tries < FENCE_SLOTS {
+        alloc at := fence_sizes + i * 16
+        if __peek64(at) == p { return at }
+        if __peek64(at) == 1 and free < 0 { free := at }
+        if __peek64(at) == 0 {
+            if free >= 0 { return free }
+            return at
+        }
+        i := (i + 1) & (FENCE_SLOTS - 1)
+        tries += 1
+    }
+    return die("too many pieces of memory")
+}
+
+proc fence_kmalloc(n) {
+    if n <= 0 { return 0 }
+    if n > 0x4000000 { return 0 }
+    alloc p := fence_new(n)
+    if n < 0x10000 { __memset(p, 0xCC, n) }
+    alloc at := fence_slot(p)
+    __poke64(at, p)
+    __poke64(at + 8, n)
+    heap_out += 1
+    return p
+}
+
+proc fence_kfree(p) {
+    alloc at := fence_slot(p)
+    if __peek64(at) != p { die("something is freed that is not there") }
+    fence_drop(p, __peek64(at + 8))
+    __poke64(at, 1)
+    heap_out -= 1
+    return 0
+}
+
+# === Memory =================================================================
+
+# In pages, filled with rubbish when it comes and when it goes.
+alloc pool             := 0
+alloc pool_used        := 0
+alloc pool_hint        := 0
+alloc pages_out        := 0
+alloc pmm_free_pages   := 24576
+alloc pmm_total_pages  := 24576
+alloc pool_most        := 24576           # more than this in a row are not to be had
+alloc pool_fails       := -1              # so many more work, and then none does
+
+proc pmm_alloc_pages(n) {
+    if fenced != 0 {
+        if n > pmm_free_pages or n <= 0 {
+            return 0
+        }
+        pages_out += n
+        pmm_free_pages -= n
+        return fence_new(n * 4096)
+    }
+    if pool == 0 {
+        pool := sys_mmap(PMM_POOL * 4096, -1, 0x22)
+        pool_used := sys_mmap(PMM_POOL, -1, 0x22)
+    }
+    if n > pool_most or pool_fails == 0 {
+        return 0
+    }
+    if pool_fails > 0 { pool_fails -= 1 }
+    alloc tries := 0
+    alloc at := pool_hint
+    alloc run := 0
+    loop tries < 2 * PMM_POOL {
+        if at == PMM_POOL {
+            at := 0
+            run := 0
+        }
+        if __peek8(pool_used + at) == 0 {
+            run += 1
+        } else {
+            run := 0
+        }
+        at += 1
+        tries += 1
+        if run == n {
+            __memset(pool_used + at - n, 1, n)
+            __memset(pool + (at - n) * 4096, 0, n * 4096)
+            pool_hint := at
+            pages_out += n
+            pmm_free_pages -= n
+            return pool + (at - n) * 4096
+        }
+    }
+    return 0
+}
+
+proc pmm_alloc_page() { return pmm_alloc_pages(1) }
+
+proc pmm_free_page(p) {
+    if p == 0 {
+        return 0
+    }
+    if fenced != 0 {
+        pages_out -= 1
+        pmm_free_pages += 1
+        return fence_drop(p, 4096)
+    }
+    alloc at := (p - pool) >> 12
+    if __peek8(pool_used + at) == 0 { die("a page is freed twice") }
+    __poke8(pool_used + at, __peek8(pool_used + at) - 1)
+    if __peek8(pool_used + at) != 0 {
+        return 0
+    }
+    __memset(p, 0xDD, 4096)
+    pages_out -= 1
+    pmm_free_pages += 1
+    return 0
+}
+
+# Numbers of pages have 32 bits, and there is no page 0.
+proc phys_to_virt(at) { return pool + at - 4096 }
+proc virt_to_phys(p) { return p - pool + 4096 }
+
+proc pmm_share(p) {
+    alloc at := pool_used + ((p - pool) >> 12)
+    __poke8(at, __peek8(at) + 1)
+    return 1
+}
+
+proc pmm_is_shared(p) {
+    if fenced != 0 { return 0 }
+    return __peek8(pool_used + ((p - pool) >> 12)) > 1
+}
+
+proc pmm_free_range(p, n) {
+    alloc i := 0
+    loop i < n {
+        pmm_free_page(p + i * 4096)
+        i += 1
+    }
+    return 0
+}
+
+# Memory in bytes: lists of blocks of the same size, with a mark on both sides
+# that nobody may write over.
+alloc heap_lists       := 0
+alloc heap_at          := 0
+alloc heap_end         := 0
+alloc heap_out         := 0
+alloc heap_fails       := -1              # so many more work, and then one does not
+alloc heap_dry         := 0               # or, with this, none after it
+
+proc kmalloc(n) {
+    heap_fails -= 1
+    if heap_fails == -1 {
+        heap_fails += heap_dry
+        return 0
+    }
+    if fenced != 0 { return fence_kmalloc(n) }
+    if heap_lists == 0 { heap_lists := sys_mmap(4096, -1, 0x22) }
+    alloc k := 5
+    loop (1 << k) < n + 32 {
+        k += 1
+    }
+    alloc p := __peek64(heap_lists + k * 8)
+    if p != 0 {
+        __poke64(heap_lists + k * 8, __peek64(p))
+    } else {
+        if heap_at + (1 << k) > heap_end {
+            heap_at := sys_mmap(0x1000000 + (1 << k), -1, 0x22)
+            heap_end := heap_at + 0x1000000 + (1 << k)
+        }
+        p := heap_at
+        heap_at += 1 << k
+    }
+    __memset(p, 0xCC, 1 << k)
+    __poke64(p, k)
+    __poke64(p + 8, n)
+    __poke64(p + 16 + n, 0x5AFE5AFE5AFE5AFE)
+    heap_out += 1
+    return p + 16
+}
+
+proc kcalloc(n) {
+    alloc p := kmalloc(n)
+    if p != 0 { __memset(p, 0, n) }
+    return p
+}
+
+proc kfree(at) {
+    if at == 0 {
+        return 0
+    }
+    if fenced != 0 { return fence_kfree(at) }
+    alloc p := at - 16
+    alloc k := __peek64(p)
+    if k < 5 or k > 40 { die("something is freed that is not there") }
+    if __peek64(at + __peek64(p + 8)) != 0x5AFE5AFE5AFE5AFE { die("somebody wrote past the end") }
+    __memset(p, 0xDD, 1 << k)
+    __poke64(p, __peek64(heap_lists + k * 8))
+    __poke64(heap_lists + k * 8, p)
+    heap_out -= 1
+    return 0
+}
+
+# The memory of a program is that of this one here. Address 1 is not there, and
+# neither is what comes after uva_end. A program has 1 for its address space, and
+# the word at 1 + AS_FILES says whether its memory shows a file.
+alloc uva_end          := 0x7FFFFFFFFFFFFFFF
+alloc AS_FILES         := 0xFFFF
+alloc UVM_KEEP_FREE    := 256
+
+alloc UVM_LOAD := 3
+proc max2(a, b) {
+    if a > b { return a }
+    return b
+}
+proc min2(a, b) {
+    if a < b { return a }
+    return b
+}
+proc as_share(space, va, page) { return 0 }
+# maps.omg: nobody has a file in memory here, only shows_files says so.
+proc maps_protect(f) { return 0 }
+proc maps_let_go(f) { return 0 }
+proc maps_cut(f, from) { return 0 }
+
+proc uvm_reclaim() {
+    loop pmm_free_pages < UVM_KEEP_FREE * 2 {
+        if of_shrink() == 0 { break }
+    }
+    return pmm_free_pages >= UVM_KEEP_FREE
+}
+
+proc shows_files(yes) { return __poke64(1 + AS_FILES, yes) }
+
+proc uvm_copy(space, kptr, uva, n, how) {
+    if uva == 1 or uva + n > uva_end {
+        return 0
+    }
+    if how == 1 {
+        __memcpy(kptr, uva, n)
+    } else {
+        __memcpy(uva, kptr, n)
+    }
+    return 1
+}

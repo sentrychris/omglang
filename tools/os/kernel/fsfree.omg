@@ -1,0 +1,538 @@
+# tools/os/kernel/fsfree.omg
+#
+# Which blocks of a filesystem are free (raw-mode x86-64). The format is described in
+# tools/os/OMGFS.md: a bit for every block, in groups of 32768, and for every group
+# two places on the disk that take turns.
+#
+# The bits of a group are read when somebody needs them. What is not used any more
+# becomes free with the commit after which the disk does not refer to it: until then
+# it is in `freed`. The other way round, blocks that a file has been given, but that the
+# tree does not know about yet, are `loose`: for the disk they are still free, so that
+# a power cut does not lose them.
+#
+# Everything here is called with the lock of the filesystem.
+
+alloc GROUP_SHIFT      := 15
+alloc GROUP_BLOCKS     := 32768
+
+# On the disk, 8 bytes for each group.
+alloc GroupOnDisk := __layout({
+    crc: 4,                                 # of its bits
+    free: 2,
+    place: 2                                # which of the two places counts, and GROUP_FRESH
+}, 8)
+
+alloc GROUP_FRESH      := 2               # nothing in it was ever used: there are no bits yet
+
+alloc Group := __layout({
+    bits: 8,                                # a page, 0 = not read yet, 1 = damaged
+    freed: 8,                               # a page with a bit for each that becomes free, or 0
+    loose: 8,                               # and one for those that the tree does not know
+    free: 4,                                # how many are free now
+    waiting: 4,                             # how many are in `freed`
+    loosened: 4,                            # and in `loose`
+    changed: 4                              # the disk has to be told
+})
+
+alloc GROUPS_IN_MEMORY := 1024              # with their bits: 4 MiB
+
+# The two places for the bits of a group.
+proc free_place(t, g, which) {
+    t := Tree(t)
+    if g == 0 { return t.desc_b + t.desc_blocks + which }
+    return (g << GROUP_SHIFT) + which
+}
+
+# The page with the bits of a group, or 0 when they cannot be read. Then nothing is
+# taken from it, and nothing given back, until somebody has checked the disk.
+proc free_bits(t, g) {
+    t := Tree(t)
+    alloc here := Group(t.group_list)[g]
+    if here.bits != 0 {
+        if here.bits == 1 { return 0 }
+        return here.bits
+    }
+    alloc page := tree_page_new()
+    if page == 0 {
+        return 0
+    }
+    alloc d := GroupOnDisk(t.descs)[g]
+    alloc ok := 0
+    if (d.place & GROUP_FRESH) != 0 {
+        free_fresh(t, g, page)
+        ok := d.crc == 0
+    } else {
+        ok := fs_block_read(t.vol, free_place(t, g, d.place & 1), 1, page)
+        if ok != 0 { ok := fs_sum(page, FS_BLOCK) == d.crc }
+    }
+    if ok != 0 { ok := free_in(page) == d.free }
+    if ok == 0 {
+        pmm_free_page(page)
+        here.bits := 1
+        t.free -= here.free
+        t.unread += here.free
+        here.free := 0
+        fs_damaged(t.vol, "which blocks are free cannot be read for a part of the disk")
+        return 0
+    }
+    here.bits := page
+    t.bits_pages += 1
+    return page
+}
+
+# The bits of a group in which no file has had anything.
+proc free_fresh(t, g, page) {
+    t := Tree(t)
+    alloc n := min2(__peek64(t.vol + V_BLOCKS) - (g << GROUP_SHIFT), GROUP_BLOCKS)
+    __memset(page, 0, FS_BLOCK)
+    if t.in_memory != 0 {
+        if g == 0 { free_mark(page, 0, 1, 1) }              # block 0 stands for none
+    } else {
+        # What is before the places for these bits, and the copy of the superblock.
+        free_mark(page, 0, free_place(t, g, 2) - (g << GROUP_SHIFT), 1)
+        if g == t.groups - 1 { free_mark(page, n - 1, 1, 1) }
+    }
+    return free_mark(page, n, GROUP_BLOCKS - n, 1)
+}
+
+# How many bits are 0.
+proc free_in(bits) {
+    alloc n := 0
+    alloc i := 0
+    loop i < FS_BLOCK {
+        alloc w := __peek64(bits + i)
+        if w == 0 {
+            n += 64
+        } elif w != -1 {
+            w := -1 ^ w
+            w := w - (__lsr(w, 1) & 0x5555555555555555)
+            w := (w & 0x3333333333333333) + (__lsr(w, 2) & 0x3333333333333333)
+            w := (w + __lsr(w, 4)) & 0x0F0F0F0F0F0F0F0F
+            n += __lsr(w * 0x0101010101010101, 56)
+        }
+        i += 8
+    }
+    return n
+}
+
+# The longest stretch of free blocks in these bits from number `at` on, or the first
+# one that has `want`. Its length is in free_len.
+alloc free_len         := 0
+
+proc free_stretch(bits, at, want) {
+    alloc best := 0
+    free_len := 0
+    loop at < GROUP_BLOCKS {
+        alloc w := __lsr(__peek64(bits + (at >> 6) * 8), at & 63)
+        if (at & 63) == 0 and w == -1 {
+            at += 64
+            continue
+        }
+        if (w & 1) != 0 {
+            loop (w & 1) != 0 {
+                w := __lsr(w, 1)
+                at += 1
+            }
+            continue
+        }
+        alloc start := at
+        loop at < GROUP_BLOCKS and at - start < want {
+            w := __peek64(bits + (at >> 6) * 8)
+            if (at & 63) == 0 and w == 0 {
+                at += 64
+            } elif (__lsr(w, at & 63) & 1) == 0 {
+                at += 1
+            } else {
+                break
+            }
+        }
+        alloc n := min2(at - start, want)
+        if n > free_len {
+            best := start
+            free_len := n
+            if n == want { break }
+        }
+        at := start + n
+    }
+    return best
+}
+
+# Set or clear n bits.
+proc free_mark(bits, at, n, used) {
+    alloc end := at + n
+    loop at < end {
+        if (at & 63) == 0 and end - at >= 64 {
+            __poke64(bits + (at >> 3), 0 - used)
+            at += 64
+        } else {
+            alloc p := bits + (at >> 3)
+            alloc bit := 1 << (at & 7)
+            if used != 0 { __poke8(p, __peek8(p) | bit) } else { __poke8(p, __peek8(p) & (255 ^ bit)) }
+            at += 1
+        }
+    }
+    return 0
+}
+
+# Take up to `want` free blocks in a row. Returns the first one, with how many there
+# are in fs_got, or 0 when nothing is free. A stretch that is much too short is taken
+# only when some groups have been searched for a better one.
+proc free_run(t, want) {
+    t := Tree(t)
+    alloc best := 0
+    alloc best_len := 0
+    alloc tries := 0
+    alloc looked := 0
+    fs_got := 0
+    # The group that the search begins in is the last one too, for what is before.
+    loop tries <= t.groups {
+        alloc g := __umod(__lsr(t.hint, GROUP_SHIFT) + tries, t.groups)
+        if Group(t.group_list)[g].free != 0 {
+            alloc bits := free_bits(t, g)
+            if bits != 0 {
+                alloc from := 0
+                if tries == 0 { from := t.hint & (GROUP_BLOCKS - 1) }
+                alloc at := free_stretch(bits, from, want)
+                if free_len > best_len {
+                    best := (g << GROUP_SHIFT) + at
+                    best_len := free_len
+                }
+                looked += 1
+                if best_len == want or (looked > 4 and best_len * 4 >= want) or (looked > 32 and best_len != 0) { break }
+            }
+        }
+        tries += 1
+    }
+    if best_len == 0 {
+        return 0
+    }
+    if __peek64(t.vol + V_STORE) != 0 {
+        best_len := shm_take_run(__peek64(t.vol + V_STORE), best, best_len)
+        if best_len == 0 { return 0 }
+    }
+    alloc here := Group(t.group_list)[__lsr(best, GROUP_SHIFT)]
+    free_mark(here.bits, best & (GROUP_BLOCKS - 1), best_len, 1)
+    here.changed := 1
+    here.free -= best_len
+    t.free -= best_len
+    t.hint := best + best_len
+    fs_got := best_len
+    return best
+}
+
+# Before a change that takes up to `need` blocks: read the bits of groups that have so
+# many, because nothing may go wrong with that later. Returns 0 if there are not enough.
+proc free_ready(t, need) {
+    t := Tree(t)
+    need -= t.spare_n
+    alloc tries := 0
+    loop need > 0 and tries < t.groups {
+        alloc g := __umod(__lsr(t.hint, GROUP_SHIFT) + tries, t.groups)
+        if Group(t.group_list)[g].free != 0 {
+            if free_bits(t, g) != 0 { need -= Group(t.group_list)[g].free }
+        }
+        tries += 1
+    }
+    return need <= 0
+}
+
+# Whether these blocks can be given back. Anything else is a mistake, on the disk or in
+# here, and they are left as they are.
+proc free_all_used(t, block, n) {
+    t := Tree(t)
+    alloc g := __lsr(block, GROUP_SHIFT)
+    if block <= 0 or g >= t.groups or (block & (GROUP_BLOCKS - 1)) + n > GROUP_BLOCKS {
+        return 0
+    }
+    alloc bits := free_bits(t, g)
+    if bits == 0 {
+        return 0
+    }
+    alloc freed := Group(t.group_list)[g].freed
+    alloc at := block & (GROUP_BLOCKS - 1)
+    alloc end := at + n
+    loop at < end {
+        alloc one := 1 << (at & 7)
+        if (__peek8(bits + (at >> 3)) & one) == 0 { return 0 }
+        if freed != 0 {
+            if (__peek8(freed + (at >> 3)) & one) != 0 { return 0 }
+        }
+        at += 1
+    }
+    return 1
+}
+
+# Blocks that were taken after the last commit are free again at once.
+proc free_now(t, block, n) {
+    t := Tree(t)
+    if free_all_used(t, block, n) == 0 {
+        return free_wrong(t, block)
+    }
+    alloc here := Group(t.group_list)[__lsr(block, GROUP_SHIFT)]
+    if __peek64(t.vol + V_STORE) != 0 { shm_give_run(__peek64(t.vol + V_STORE), block, n) }
+    free_mark(here.bits, block & (GROUP_BLOCKS - 1), n, 0)
+    here.changed := 1
+    here.free += n
+    t.free += n
+    return 0
+}
+
+# A stretch that is new takes one item in the tree, and may cut an old one in two.
+alloc LOOSE_ITEMS      := 2
+
+# Up to `want` free blocks in a row for the contents of a file, as free_run. They are
+# loose until loose_keep.
+proc loose_run(t, want) {
+    t := Tree(t)
+    alloc block := free_run(t, want)
+    if block == 0 {
+        return 0
+    }
+    alloc here := Group(t.group_list)[__lsr(block, GROUP_SHIFT)]
+    if here.loose == 0 { here.loose := tree_page_new() }
+    if here.loose == 0 {
+        free_now(t, block, fs_got)
+        return 0
+    }
+    free_mark(here.loose, block & (GROUP_BLOCKS - 1), fs_got, 1)
+    here.loosened += fs_got
+    t.loose += fs_got
+    t.loose_runs += LOOSE_ITEMS
+    return block
+}
+
+# The tree refers to them now.
+proc loose_keep(t, block, n) {
+    t := Tree(t)
+    alloc here := Group(t.group_list)[__lsr(block, GROUP_SHIFT)]
+    if here.loose == 0 {
+        return 0                                # the tree has been taken from the disk again
+    }
+    free_mark(here.loose, block & (GROUP_BLOCKS - 1), n, 0)
+    here.loosened -= n
+    here.changed := 1
+    t.loose -= n
+    if t.loose == 0 { t.loose_runs := 0 }
+    return 0
+}
+
+# And they are not needed after all.
+proc loose_free(t, block, n) {
+    t := Tree(t)
+    if Group(t.group_list)[__lsr(block, GROUP_SHIFT)].loose == 0 {
+        return 0
+    }
+    t.loose_runs += LOOSE_ITEMS                 # one stretch may be two now
+    loose_keep(t, block, n)
+    return free_now(t, block, n)
+}
+
+# What the last commit refers to is free after the next one.
+proc free_later(t, block, n) {
+    t := Tree(t)
+    loop n > 0 {
+        alloc part := min2(n, GROUP_BLOCKS - (block & (GROUP_BLOCKS - 1)))
+        if t.in_memory != 0 {
+            free_now(t, block, part)
+        } elif free_all_used(t, block, part) == 0 {
+            # Without the bits of that group nobody can say what is in use there.
+            alloc g := __lsr(block, GROUP_SHIFT)
+            if g >= t.groups or free_bits(t, min2(g, t.groups - 1)) != 0 { free_wrong(t, block) }
+        } else {
+            alloc here := Group(t.group_list)[__lsr(block, GROUP_SHIFT)]
+            if here.freed == 0 { here.freed := tree_page_new() }
+            if here.freed != 0 {
+                # Without memory for it, they stay in use until the disk is checked.
+                free_mark(here.freed, block & (GROUP_BLOCKS - 1), part, 1)
+                here.waiting += part
+                here.changed := 1
+                t.freed += part
+            }
+        }
+        block += part
+        n -= part
+    }
+    return 0
+}
+
+proc free_wrong(t, block) {
+    return fs_damaged(Tree(t).vol, "blocks that are given back were not in use")
+}
+
+# Write what has changed to the places that do not count, and then the copy of the
+# descriptors that belongs to this commit. Returns 0 or an error.
+proc free_write(t, copy) {
+    t := Tree(t)
+    alloc page := __peek64(t.vol + V_PAGE)
+    alloc g := 0
+    loop g < t.groups {
+        alloc here := Group(t.group_list)[g]
+        if here.changed != 0 {
+            alloc d := GroupOnDisk(t.descs)[g]
+            alloc i := 0
+            loop i < FS_BLOCK {
+                alloc w := __peek64(here.bits + i)
+                if here.freed != 0 { w := w & (-1 ^ __peek64(here.freed + i)) }
+                if here.loose != 0 { w := w & (-1 ^ __peek64(here.loose + i)) }
+                __poke64(page + i, w)
+                i += 8
+            }
+            alloc place := (d.place & 1) ^ 1
+            d.crc := fs_sum(page, FS_BLOCK)
+            d.free := here.free + here.waiting + here.loosened
+            d.place := place
+            __poke8(t.desc_stale + (g >> 9), 3)
+            if fs_block_write(t.vol, free_place(t, g, place), 1, page) == 0 {
+                return 0 - EIO
+            }
+        }
+        g += 1
+    }
+    alloc first := t.desc_a
+    if copy != 0 { first := t.desc_b }
+    alloc i := 0
+    loop i < t.desc_blocks {
+        alloc stale := __peek8(t.desc_stale + i)
+        if (stale & (1 << copy)) != 0 {
+            alloc at := t.descs + i * FS_BLOCK
+            __poke32(t.desc_crcs + i * 8 + copy * 4, fs_sum(at, FS_BLOCK))
+            if fs_block_write(t.vol, first + i, 1, at) == 0 {
+                return 0 - EIO
+            }
+            __poke8(t.desc_stale + i, stale ^ (1 << copy))
+        }
+        i += 1
+    }
+    return 0
+}
+
+# The commit is on the disk: what it does not refer to can be used again.
+proc free_done(t) {
+    t := Tree(t)
+    alloc many := t.bits_pages > GROUPS_IN_MEMORY
+    alloc g := 0
+    loop g < t.groups {
+        alloc here := Group(t.group_list)[g]
+        if here.changed != 0 {
+            if here.freed != 0 {
+                alloc i := 0
+                loop i < FS_BLOCK {
+                    alloc w := __peek64(here.freed + i)
+                    if w != 0 { __poke64(here.bits + i, __peek64(here.bits + i) & (-1 ^ w)) }
+                    i += 8
+                }
+                pmm_free_page(here.freed)
+                here.freed := 0
+                here.free += here.waiting
+                here.waiting := 0
+            }
+            here.changed := 0
+        }
+        if here.loose != 0 and here.loosened == 0 {
+            pmm_free_page(here.loose)
+            here.loose := 0
+        }
+        if many { group_forget(t, here) }
+        g += 1
+    }
+    t.free += t.freed
+    t.freed := 0
+    return 0
+}
+
+# The bits of a group can come from the disk again if nothing has happened there since.
+proc group_forget(t, here) {
+    t := Tree(t)
+    here := Group(here)
+    if here.bits <= 1 or here.changed != 0 or here.freed != 0 or here.loose != 0 { return 0 }
+    pmm_free_page(here.bits)
+    here.bits := 0
+    t.bits_pages -= 1
+    return 1
+}
+
+proc free_forget(t) {
+    t := Tree(t)
+    alloc g := 0
+    loop g < t.groups {
+        group_forget(t, Group(t.group_list)[g])
+        g += 1
+    }
+    return 0
+}
+
+# Forget all of it.
+proc free_close(t) {
+    t := Tree(t)
+    alloc g := 0
+    loop t.group_list != 0 and g < t.groups {
+        alloc here := Group(t.group_list)[g]
+        if here.bits > 1 { pmm_free_page(here.bits) }
+        if here.freed != 0 { pmm_free_page(here.freed) }
+        if here.loose != 0 { pmm_free_page(here.loose) }
+        g += 1
+    }
+    if t.group_list != 0 { pmm_free_range(t.group_list, free_list_pages(t.groups)) }
+    if t.descs != 0 { pmm_free_range(t.descs, t.desc_blocks) }
+    kfree(t.desc_stale)
+    return kfree(t.desc_crcs)
+}
+
+proc free_list_pages(groups) {
+    return (groups * __sizeof(Group) + PAGE_SIZE - 1) >> 12
+}
+
+# Memory for the groups of a filesystem. Returns 0 if there is not enough.
+proc free_open(t) {
+    t := Tree(t)
+    alloc pages := free_list_pages(t.groups)
+    t.group_list := pmm_alloc_pages(pages)
+    t.descs := pmm_alloc_pages(t.desc_blocks)
+    t.desc_stale := kcalloc(t.desc_blocks)
+    t.desc_crcs := kcalloc(t.desc_blocks * 8)
+    if t.group_list == 0 or t.descs == 0 or t.desc_stale == 0 or t.desc_crcs == 0 {
+        return 0
+    }
+    __memset(t.group_list, 0, pages * PAGE_SIZE)
+    __memset(t.descs, 0, t.desc_blocks * FS_BLOCK)
+    return 1
+}
+
+# What the descriptors from the disk say.
+proc free_counts(t) {
+    t := Tree(t)
+    t.free := 0
+    alloc g := 0
+    loop g < t.groups {
+        alloc here := Group(t.group_list)[g]
+        here.free := GroupOnDisk(t.descs)[g].free
+        t.free += here.free
+        g += 1
+    }
+    return 0
+}
+
+# A new filesystem: everything is free that can be.
+proc free_all(t) {
+    t := Tree(t)
+    alloc blocks := __peek64(t.vol + V_BLOCKS)
+    t.free := 0
+    alloc g := 0
+    loop g < t.groups {
+        alloc d := GroupOnDisk(t.descs)[g]
+        alloc n := min2(blocks - (g << GROUP_SHIFT), GROUP_BLOCKS)
+        if t.in_memory != 0 {
+            n -= g == 0
+        } else {
+            n -= free_place(t, g, 2) - (g << GROUP_SHIFT) + (g == t.groups - 1)
+        }
+        d.crc := 0
+        d.free := n
+        d.place := GROUP_FRESH
+        alloc here := Group(t.group_list)[g]
+        here.free := n
+        t.free += n
+        g += 1
+    }
+    return __memset(t.desc_stale, 3, t.desc_blocks)
+}
