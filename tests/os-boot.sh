@@ -165,6 +165,18 @@ osb_type "write keep.txt still here"
 osb_wait '^\[TERM\] Saved' && osb_type "cat keep.txt" && osb_wait '^\[TERM\] still here$'
 assert_eq "the shell writes a file and reads it back" "0" "$?"
 
+# bounce.omg is longer than 4 KiB, which is all the editor used to hold: it
+# saved the rest away. Add one character, save, and go back to the terminal.
+osb_type "edit bounce.omg"
+osb_wait '^\[TERM\] omg@bare:/$ edit bounce.omg$'
+for osb_k in x ctrl-s ctrl-tab ctrl-tab; do
+    osb_monitor "sendkey $osb_k 20"
+    sleep 0.2
+done
+osb_type "ls"
+osb_wait '^\[TERM\]   bounce.omg  *4316 B$'
+assert_eq "the editor saves the whole of a file" "0" "$?"
+
 osb_type "reboot"
 osb_wait '^\[OMG-OS\] Desktop ready' 2
 assert_eq "reboot starts the machine again" "0" "$?"
