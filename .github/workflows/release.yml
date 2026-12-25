@@ -1,0 +1,193 @@
+name: Release
+
+# Builds the files of a release, tries them on all three systems, and,
+# for a version tag only, puts them on a GitHub release. How to make a
+# release: docs/agents/releasing.md.
+#
+#   push of a tag v1.2.3    the real thing: build, try, publish
+#   run by hand             a dry run on the chosen branch
+#   pull request            a dry run, when it touches what a release is
+#                           made with
+#
+# A dry run does all of it except publishing. Its files are kept with the
+# run for a week, to be downloaded and looked at.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release.sh
+      - scripts/release-notes.omg
+      - scripts/check-release.sh
+      - scripts/build.sh
+      - tools/os/build_os.omg
+      - vscode/package.json
+      - vscode/package-lock.json
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A release that is being published is not to be stopped half way.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build the files
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # The whole history, to see whether the tag is on main.
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A tag is public the moment it is pushed, but nobody has files
+      # from it yet: this is the last point at which a mistake costs
+      # nothing. The tag has to name the version in the source, sit on
+      # main, and have a green CI run on that very commit.
+      - name: Is this tag fit to release?
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^alloc VERSION := "\(.*\)"$/\1/p' src/omg.omg)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG and src/omg.omg says $version."
+            exit 1
+          fi
+          # Of an annotated tag, the commit it stands on.
+          commit=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$TAG is not on main."
+            exit 1
+          fi
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$commit&event=push&status=success" --jq .total_count)
+          if [ "$passed" = 0 ]; then
+            echo "::error::CI has not passed on main for $commit. Wait for it, then run this again."
+            exit 1
+          fi
+
+      - name: Checked-in binaries are current
+        run: scripts/check-bin.sh
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Without --draft a missing heading in CHANGELOG.md is an error.
+      - name: Build
+        env:
+          DRAFT: ${{ github.event_name != 'push' && '--draft' || '' }}
+        run: scripts/release.sh ${DRAFT:+"$DRAFT"}
+
+      - name: Show the notes
+        run: |
+          {
+            echo "## What the release would say"
+            echo
+            cat dist/notes.md
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The files as they came out, on the systems they are for: macOS starts
+  # from the C archive. Linux also boots the OS image.
+  try:
+    name: Try them (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # Only for the script that does the trying.
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Download the files
+        uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+
+      - name: Install QEMU
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 seabios
+          echo OMG_OS_REQUIRE_QEMU=1 >> "$GITHUB_ENV"
+
+      - name: Use them like a download
+        run: |
+          set -o pipefail
+          scripts/check-release.sh 2>&1 | tee check-release.log
+
+      - name: Summarise failure
+        if: failure()
+        run: |
+          {
+            echo "### ${{ matrix.os }}: check-release.log"
+            echo '```'
+            cat check-release.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish
+    needs: [build, try]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # The only job that may write to the repository.
+    permissions:
+      contents: write
+    steps:
+      - name: Download the files
+        uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+
+      # A version with a dash, such as v0.3.0-beta.1, is marked as a
+      # pre-release.
+      - name: Make the GitHub release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mv dist/notes.md notes.md
+          pre=()
+          case "$TAG" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* --verify-tag --title "OMG ${TAG#v}" \
+            --notes-file notes.md "${pre[@]}"

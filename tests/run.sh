@@ -45,6 +45,7 @@ BESIDE=(
     web
     scripts
     docs
+    release
 )
 
 # Suites that run after those, one at a time: the first three keep every

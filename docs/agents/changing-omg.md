@@ -157,6 +157,7 @@ processor themselves, `bench` measures, and `rebuild` replaces
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side |
 | `docs` | links, headings and template tags in the Markdown pages |
+| `release` | the notes of a release, taken out of the changelog |
 | `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
 | `fuzz` | damaged programs through the compiler, random programs every way, from fixed seeds. [`tests/fuzz/README.md`](../../tests/fuzz/README.md) |
 | `parity` | compiler compiled vs interpreted, examples every way |
