@@ -92,13 +92,13 @@ alloc oam := bytes_repeat(0, 1024)
 alloc rom := bytes_repeat(0, 256)
 alloc rom_len := 256
 
-# Save media backing storage (SRAM 32K, Flash 64K/128K, or EEPROM 512B/8K).
+# What is saved, and on which chip (see "Game Paks").
 alloc save_mem := bytes_repeat(0, 0)
-alloc save_kind := 0           # 0=None, 1=SRAM32K, 2=Flash64K, 3=Flash128K, 4=EEPROM
+alloc save_kind := 0           # one of the SAVE_ kinds
 alloc save_size := 0
 alloc save_type_name := "None"
+alloc save_open := false       # the kind is a guess that the first access may change
 alloc sram_dirty_flag := false
-alloc has_rtc := false
 
 # Flash state machine.
 alloc flash_state := 0
@@ -107,21 +107,46 @@ alloc flash_erase_armed := false
 alloc flash_bank := 0
 
 # EEPROM serial protocol state.
-alloc eeprom_bits := 0         # 0=auto, 6=512B, 14=8KB
+alloc eeprom_bits := 0         # 6 for 512 bytes, 14 for 8 KB, 0 while unknown
 alloc eeprom_read_addr := 0
 
-# GPIO Seiko S-3511A RTC state (0x080000C4/C6/C8).
+# Four pins that the game sets and reads at 0x080000C4, and what hangs on them.
+alloc has_rtc := false
+alloc has_light := false
+alloc has_gyro := false
+alloc has_rumble := false
+alloc has_tilt := false        # not on the pins, but beside the SRAM
 alloc gpio_data := 0
 alloc gpio_dir := 0
 alloc gpio_ctrl := 0
-alloc rtc_state := 0           # 0=idle, 1=cmd, 2=read_out, 3=write_in
+
+alloc rtc_state := 0           # 0=idle, 1=command, 2=answers, 3=takes data
 alloc rtc_cmd := 0
 alloc rtc_bit_cnt := 0
 alloc rtc_byte_idx := 0
 alloc rtc_len := 0
-alloc rtc_sio_out := 0
+alloc rtc_sio_out := 1
 alloc rtc_status := 0x40       # 24-hour mode
 alloc rtc_buf := bytes_repeat(0, 8)
+
+alloc light := 50              # what the player's program says: 0 to 100
+alloc light_seen := 0
+alloc light_count := 0
+
+alloc lean_set := false        # set_tilt or set_gyro has been called
+alloc tilt_x := 0              # -100 to 100
+alloc tilt_y := 0
+alloc gyro_z := 0
+alloc gyro_bits := 0
+alloc gyro_out := 0
+alloc tilt_step := 0
+alloc tilt_seen_x := 0
+alloc tilt_seen_y := 0
+
+alloc rumbling := false
+alloc rumble_t := 0
+alloc rumble_sum := 0
+alloc rumble_seen := 0
 
 # Framebuffer (240x160 RGB888 ints) and pre-allocated stereo PCM buffer.
 alloc fb := list_repeat(0, 38400)
@@ -623,7 +648,12 @@ proc parse_header(rom_bytes) {
             save_type_name: "None",
             save_kind: 0,
             save_size: 0,
+            save_known: true,
             has_rtc: false,
+            has_light: false,
+            has_gyro: false,
+            has_rumble: false,
+            has_tilt: false,
         }
     }
 
@@ -691,26 +721,12 @@ proc parse_header(rom_bytes) {
         pos += 1
     }
 
-    alloc sk := 0
-    alloc ss := 0
-    alloc sname := "None"
-    if found_fl1m {
-        sk := 3
-        ss := 131072
-        sname := "Flash 128K"
-    } else if found_fl64 {
-        sk := 2
-        ss := 65536
-        sname := "Flash 64K"
-    } else if found_eeprom {
-        sk := 4
-        ss := 8192
-        sname := "EEPROM"
-    } else if found_sram {
-        sk := 1
-        ss := 32768
-        sname := "SRAM 32K"
-    }
+    # The kind with a text of its own is the first guess.
+    alloc sk := SAVE_NONE
+    if found_fl1m { sk := SAVE_FLASH128 }
+    else if found_fl64 { sk := SAVE_FLASH64 }
+    else if found_eeprom { sk := SAVE_EEPROM }
+    else if found_sram { sk := SAVE_SRAM }
 
     return {
         title: title,
@@ -721,10 +737,15 @@ proc parse_header(rom_bytes) {
         header_ok: header_ok,
         logo_ok: logo_ok,
         rom_size: n,
-        save_type_name: sname,
+        save_type_name: SAVE_NAMES[sk],
         save_kind: sk,
-        save_size: ss,
+        save_size: SAVE_SIZES[sk],
+        save_known: pak_in(PAKS_NO_SAVE, game_code) or (sk == SAVE_EEPROM and not found_sram),
         has_rtc: rtc,
+        has_light: pak_in(PAKS_LIGHT, game_code),
+        has_gyro: pak_in(PAKS_GYRO, game_code),
+        has_rumble: pak_in(PAKS_RUMBLE, game_code),
+        has_tilt: pak_in(PAKS_TILT, game_code),
     }
 }
 
@@ -919,22 +940,64 @@ proc set_spsr(val) {
     else if cpu_mode == 0x1B { spsr_und := v }
 }
 
-# === Save Media: SRAM, Flash 64K/128K, EEPROM DMA3, GPIO Seiko S-3511A RTC ===
+# === Game Paks ===============================================================
+#
+# What a game pak has besides its ROM. The kind of save is found through the text
+# that Nintendo's library leaves in the ROM. Where there is none, or more than one,
+# the first access decides: each chip is spoken to in its own way. Light sensor,
+# gyroscope, tilt sensor and motor cannot be seen in the ROM and are known by the
+# code of the game.
+
+alloc SAVE_NONE := 0
+alloc SAVE_SRAM := 1
+alloc SAVE_FLASH64 := 2
+alloc SAVE_FLASH128 := 3
+alloc SAVE_EEPROM := 4
+alloc SAVE_SIZES := [0, 32768, 65536, 131072, 8192]
+alloc SAVE_NAMES := ["None", "SRAM 32K", "Flash 64K", "Flash 128K", "EEPROM"]
+
+# The first three letters of a code name the game, the fourth its language.
+alloc PAKS_LIGHT := ["U3I", "U32", "U33"]
+alloc PAKS_GYRO := ["RZW"]
+alloc PAKS_RUMBLE := ["RZW", "V49"]
+alloc PAKS_TILT := ["KYG", "KHP"]
+# These have no save, and look whether there is one to find copies.
+alloc PAKS_NO_SAVE := ["A2Y", "AI2"]
+
+proc pak_in(paks, code) {
+    for p in paks {
+        if code[0:3] == p { return true }
+    }
+    return false
+}
+
+# Changes the kind of save and keeps what is there.
+proc set_save_kind(kind) {
+    alloc old := save_mem
+    save_kind := kind
+    save_size := SAVE_SIZES[kind]
+    save_type_name := SAVE_NAMES[kind]
+    save_mem := bytes_repeat(0xFF, save_size)
+    alloc n := length(old)
+    if n > save_size { n := save_size }
+    if n > 0 { bytes_copy(old, 0, save_mem, 0, n) }
+}
 
 proc save_read8(addr) {
-    if save_kind == 1 {
+    if has_tilt { return tilt_read(addr & 0xFFFF) }
+    if save_kind == SAVE_SRAM {
         return save_mem[addr & 0x7FFF]
     }
-    if save_kind == 2 or save_kind == 3 {
+    if save_kind == SAVE_FLASH64 or save_kind == SAVE_FLASH128 {
         alloc off := addr & 0xFFFF
         if flash_id_mode {
             if off == 0 {
-                if save_kind == 3 { return 0x62 } # Sanyo 128K manufacturer
-                return 0x32                       # Panasonic 64K manufacturer
+                if save_kind == SAVE_FLASH128 { return 0x62 } # Sanyo
+                return 0x32                                   # Panasonic
             }
             if off == 1 {
-                if save_kind == 3 { return 0x13 } # Sanyo 128K device
-                return 0x1B                       # Panasonic 64K device
+                if save_kind == SAVE_FLASH128 { return 0x13 }
+                return 0x1B
             }
         }
         return save_mem[(flash_bank << 16) | off]
@@ -944,125 +1007,114 @@ proc save_read8(addr) {
 
 proc save_write8(addr, val) {
     alloc v := val & 0xFF
-    if save_kind == 0 {
-        # Lazy SRAM allocation for homebrew that writes to 0x0E000000 without an SDK marker.
-        save_kind := 1
-        save_size := 32768
-        save_type_name := "SRAM 32K"
-        save_mem := bytes_repeat(0xFF, 32768)
-    }
-    if save_kind == 1 {
-        save_mem[addr & 0x7FFF] := v
-        sram_dirty_flag := true
+    alloc off := addr & 0xFFFF
+    if has_tilt {
+        tilt_write(off, v)
         return none
     }
-    if save_kind == 2 or save_kind == 3 {
-        alloc off := addr & 0xFFFF
-        if flash_state == 3 {
-            # Single-byte program command (0xA0).
-            save_mem[(flash_bank << 16) | off] := v
-            sram_dirty_flag := true
-            flash_state := 0
-            return none
+    if save_open {
+        # Setting a flash chip back says nothing yet.
+        if v == 0xF0 and off == 0x5555 { return none }
+        save_open := false
+        if off == 0x5555 and v == 0xAA {
+            if save_kind != SAVE_FLASH64 and save_kind != SAVE_FLASH128 { set_save_kind(SAVE_FLASH64) }
+        } else if save_kind != SAVE_SRAM {
+            set_save_kind(SAVE_SRAM)
         }
-        if flash_state == 4 {
-            # Bank switch command (0xB0, Flash 128K only).
-            if off == 0 and save_kind == 3 {
-                flash_bank := v & 1
-            }
-            flash_state := 0
-            return none
-        }
-        if flash_state == 0 and off == 0x5555 and v == 0xAA {
-            flash_state := 1
-            return none
-        }
-        if flash_state == 1 and off == 0x2AAA and v == 0x55 {
-            flash_state := 2
-            return none
-        }
-        if flash_state == 2 {
-            if off == 0x5555 {
-                if v == 0x90 {
-                    flash_id_mode := true
-                } else if v == 0xF0 {
-                    flash_id_mode := false
-                    flash_erase_armed := false
-                } else if v == 0x80 {
-                    flash_erase_armed := true
-                } else if v == 0x10 and flash_erase_armed {
-                    # Full chip erase (all bytes -> 0xFF).
-                    alloc i := 0
-                    loop i < save_size {
-                        save_mem[i] := 0xFF
-                        i += 1
-                    }
-                    flash_erase_armed := false
-                    sram_dirty_flag := true
-                } else if v == 0xA0 {
-                    flash_state := 3
-                    return none
-                } else if v == 0xB0 and save_kind == 3 {
-                    flash_state := 4
-                    return none
-                }
-            } else if flash_erase_armed and v == 0x30 and (off & 0x0FFF) == 0 {
-                # 4 KB sector erase.
-                alloc base := (flash_bank << 16) | (off & 0xF000)
-                alloc i := 0
-                loop i < 4096 {
-                    save_mem[base + i] := 0xFF
-                    i += 1
-                }
-                flash_erase_armed := false
-                sram_dirty_flag := true
-            }
-            flash_state := 0
-            return none
-        }
-        if v == 0xF0 {
-            flash_id_mode := false
-            flash_erase_armed := false
-        }
-        flash_state := 0
+    }
+    if save_kind == SAVE_SRAM {
+        save_mem[off & 0x7FFF] := v
+        sram_dirty_flag := true
+    } else if save_kind == SAVE_FLASH64 or save_kind == SAVE_FLASH128 {
+        flash_write(off, v)
     }
 }
 
+proc flash_write(off, v) {
+    alloc state := flash_state
+    flash_state := 0
+    if state == 3 {
+        save_mem[(flash_bank << 16) | off] := v
+        sram_dirty_flag := true
+    } else if state == 4 {
+        if off == 0 { flash_bank := v & 1 }
+    } else if state == 0 and off == 0x5555 and v == 0xAA {
+        flash_state := 1
+    } else if state == 1 and off == 0x2AAA and v == 0x55 {
+        flash_state := 2
+    } else if state == 2 and off == 0x5555 {
+        if v == 0x90 {
+            flash_id_mode := true
+        } else if v == 0xF0 {
+            flash_id_mode := false
+            flash_erase_armed := false
+        } else if v == 0x80 {
+            flash_erase_armed := true
+        } else if v == 0x10 and flash_erase_armed {
+            save_mem := bytes_repeat(0xFF, save_size)
+            flash_erase_armed := false
+            sram_dirty_flag := true
+        } else if v == 0xA0 {
+            flash_state := 3
+        } else if v == 0xB0 {
+            # Only the larger chip has banks.
+            if save_kind == SAVE_FLASH64 { set_save_kind(SAVE_FLASH128) }
+            flash_state := 4
+        }
+    } else if state == 2 and v == 0x30 and flash_erase_armed {
+        alloc i := (flash_bank << 16) | (off & 0xF000)
+        alloc end := i + 4096
+        loop i < end {
+            save_mem[i] := 0xFF
+            i += 1
+        }
+        flash_erase_armed := false
+        sram_dirty_flag := true
+    } else if v == 0xF0 {
+        flash_id_mode := false
+        flash_erase_armed := false
+    }
+}
+
+# --- EEPROM ------------------------------------------------------------------
+#
+# It hangs on one data line at 0x0D000000, and games move the bits with DMA 3.
+
 proc is_eeprom_addr(addr) {
-    if save_kind != 4 {
-        return false
+    if save_kind != SAVE_EEPROM or addr < 0x0D000000 or addr >= 0x0E000000 { return false }
+    return rom_len <= 0x01000000 or addr >= 0x0DFFFF00
+}
+
+# Whether DMA 3 speaks to an EEPROM, as it starts.
+proc eeprom_dma(src, dst, count) {
+    if save_open and dst >= 0x0D000000 and dst < 0x0E000000 and save_kind != SAVE_EEPROM {
+        if count == 9 or count == 17 or count == 73 or count == 81 { set_save_kind(SAVE_EEPROM) }
     }
-    if addr < 0x0D000000 or addr >= 0x0E000000 {
-        return false
+    if save_kind != SAVE_EEPROM { return false }
+    if is_eeprom_addr(dst) {
+        save_open := false
+        eeprom_dma_write(src & 0xFFFFFFFE, count)
+        cpu_cyc += timing_dma(src, dst, count, false)
+        return true
     }
-    if rom_len > 0x01000000 {
-        return addr >= 0x0DFFFF00
+    if is_eeprom_addr(src) {
+        eeprom_dma_read(dst & 0xFFFFFFFE, count)
+        cpu_cyc += timing_dma(src, dst, count, false)
+        return true
     }
-    return true
+    return false
 }
 
 proc eeprom_dma_write(src, count) {
-    if count < 9 {
-        return none
+    if count < 9 { return none }
+    # The length of the order tells how large the chip is.
+    if count == 9 or count == 73 or (eeprom_bits == 0 and count <= 12) {
+        eeprom_bits := 6
+        save_size := 512
+    } else if count == 17 or count == 81 or eeprom_bits == 0 {
+        eeprom_bits := 14
+        save_size := 8192
     }
-    # Auto-detect 6-bit (512B) vs 14-bit (8KB) EEPROM addressing from DMA3 bit count.
-    if eeprom_bits == 0 {
-        if count == 9 or count == 73 {
-            eeprom_bits := 6
-            save_size := 512
-        } else if count == 17 or count == 81 {
-            eeprom_bits := 14
-            save_size := 8192
-        } else if count <= 12 {
-            eeprom_bits := 6
-            save_size := 512
-        } else {
-            eeprom_bits := 14
-            save_size := 8192
-        }
-    }
-    alloc b0 := read16(src) & 1
-    alloc b1 := read16(src + 2) & 1
     alloc abits := eeprom_bits
     alloc blk := 0
     alloc i := 0
@@ -1070,79 +1122,91 @@ proc eeprom_dma_write(src, count) {
         blk := (blk << 1) | (read16(src + ((2 + i) << 1)) & 1)
         i += 1
     }
-    if abits == 6 {
-        blk &= 0x3F
-    } else {
-        blk &= 0x3FF
-    }
-
-    if b0 == 1 and b1 == 1 {
-        # Read request: latch block address for subsequent DMA3 read.
+    blk &= 0x3FF
+    if (read16(src) & 1) == 0 { return none }
+    if (read16(src + 2) & 1) != 0 {
         eeprom_read_addr := blk
-    } else if b0 == 1 and b1 == 0 and count >= (2 + abits + 64) {
-        # Write request: 64 data bits MSB-first into block (8 bytes).
-        if (blk << 3) + 7 < length(save_mem) {
-            alloc data_off := src + ((2 + abits) << 1)
-            alloc byte_idx := 7
-            alloc bit_pos := 0
-            loop byte_idx >= 0 {
-                alloc bv := 0
-                alloc b := 0
-                loop b < 8 {
-                    bv := (bv << 1) | (read16(data_off + (bit_pos << 1)) & 1)
-                    bit_pos += 1
-                    b += 1
-                }
-                save_mem[(blk << 3) + byte_idx] := bv
-                byte_idx -= 1
-            }
-            sram_dirty_flag := true
+    } else if count >= 2 + abits + 64 {
+        alloc from := src + ((2 + abits) << 1)
+        i := 0
+        loop i < 64 {
+            alloc at := (blk << 3) + (i >> 3)
+            save_mem[at] := ((save_mem[at] << 1) | (read16(from + (i << 1)) & 1)) & 0xFF
+            i += 1
         }
+        sram_dirty_flag := true
     }
 }
 
 proc eeprom_dma_read(dst, count) {
-    alloc blk := eeprom_read_addr
-    alloc valid_blk := (blk << 3) + 7 < length(save_mem)
+    alloc at := (eeprom_read_addr & 0x3FF) << 3
     alloc i := 0
     loop i < count {
         alloc bit := 0
-        if i >= 4 and i < 68 and valid_blk {
-            alloc dbit := i - 4
-            alloc byte_idx := 7 - (dbit >> 3)
-            alloc bpos := 7 - (dbit & 7)
-            bit := (save_mem[(blk << 3) + byte_idx] >> bpos) & 1
+        if i >= 4 and i < 68 {
+            alloc d := i - 4
+            bit := (save_mem[at + (d >> 3)] >> (7 - (d & 7))) & 1
         }
         write16(dst + (i << 1), bit)
         i += 1
     }
 }
 
-proc bcd_enc(v) {
-    alloc x := v % 100
-    if x < 0 { x := 0 }
-    return ((x // 10) << 4) | (x % 10)
+# --- The pins ----------------------------------------------------------------
+
+proc gpio_write(off, val) {
+    alloc was := gpio_data & gpio_dir
+    if off == 0xC4 {
+        gpio_data := val & 15
+    } else if off == 0xC6 {
+        gpio_dir := val & 15
+    } else {
+        if off == 0xC8 { gpio_ctrl := val & 1 }
+        return none
+    }
+    alloc pins := gpio_data & gpio_dir
+    if has_rumble { rumble_switch((pins & 8) != 0) }
+    if has_gyro {
+        gyro_pins(was, pins)
+    } else if not has_rumble {
+        rtc_pins(was, pins)
+        if has_light { light_pins(was, pins) }
+    }
 }
 
-proc bitrev8(v) {
-    alloc r := 0
-    alloc i := 0
-    loop i < 8 {
-        r := (r << 1) | ((v >> i) & 1)
-        i += 1
+proc gpio_read(off) {
+    if off == 0xC6 { return gpio_dir }
+    if off == 0xC8 { return gpio_ctrl }
+    if off != 0xC4 { return 0 }
+    alloc v := 0
+    if has_gyro {
+        v := gyro_out << 2
+    } else if not has_rumble {
+        v := rtc_sio_out << 1
+        if has_light and light_count >= light_seen { v |= 8 }
     }
-    return r
+    return (gpio_data & gpio_dir) | (v & ~gpio_dir)
+}
+
+# --- Clock -------------------------------------------------------------------
+#
+# A Seiko S-3511: pin 0 is its clock line, 1 the data, 2 selects it. Orders come with
+# the highest bit first, data with the lowest. It shows the time of the device; a
+# game that sets the clock is not heard.
+
+proc bcd_enc(v) {
+    return ((v // 10) << 4) | (v % 10)
 }
 
 proc rtc_fill_time(with_date) {
     alloc secs := time_ms() // 1000
-    alloc sec := secs % 60
-    alloc mins := secs // 60
-    alloc minute := mins % 60
-    alloc hrs := mins // 60
-    alloc hour := hrs % 24
+    # A device whose clock was never set begins at 1970. The chip begins at 2000, and a
+    # game would take a later time for a step back.
+    if secs < 946684800 { secs += 946684800 }
+    alloc hour := (secs // 3600) % 24
+    alloc p := 0
     if with_date {
-        alloc days := hrs // 24
+        alloc days := secs // 86400
         alloc z := days + 719468
         alloc era := z // 146097
         alloc doe := z - era * 146097
@@ -1150,161 +1214,185 @@ proc rtc_fill_time(with_date) {
         alloc y := yoe + era * 400
         alloc doy := doe - (365 * yoe + yoe // 4 - yoe // 100)
         alloc mp := (5 * doy + 2) // 153
-        alloc day := doy - (153 * mp + 2) // 5 + 1
         alloc month := mp + 3
         if mp >= 10 { month := mp - 9 }
         if month <= 2 { y += 1 }
-        alloc dow := (days + 4) % 7
         rtc_buf[0] := bcd_enc(y % 100)
         rtc_buf[1] := bcd_enc(month)
-        rtc_buf[2] := bcd_enc(day)
-        rtc_buf[3] := bcd_enc(dow)
-        rtc_buf[4] := bcd_enc(hour)
-        rtc_buf[5] := bcd_enc(minute)
-        rtc_buf[6] := bcd_enc(sec)
-        rtc_len := 7
+        rtc_buf[2] := bcd_enc(doy - (153 * mp + 2) // 5 + 1)
+        rtc_buf[3] := (days + 4) % 7
+        p := 4
+    }
+    if (rtc_status & 0x40) != 0 {
+        rtc_buf[p] := bcd_enc(hour)
     } else {
-        rtc_buf[0] := bcd_enc(hour)
-        rtc_buf[1] := bcd_enc(minute)
-        rtc_buf[2] := bcd_enc(sec)
-        rtc_len := 3
+        rtc_buf[p] := bcd_enc(hour % 12)
+        if hour >= 12 { rtc_buf[p] |= 0x80 }
+    }
+    rtc_buf[p + 1] := bcd_enc((secs // 60) % 60)
+    rtc_buf[p + 2] := bcd_enc(secs % 60)
+    rtc_len := p + 3
+}
+
+proc rtc_order() {
+    rtc_bit_cnt := 0
+    rtc_byte_idx := 0
+    rtc_state := 0
+    if (rtc_cmd & 0xF0) != 0x60 { return none }
+    alloc op := (rtc_cmd >> 1) & 7
+    if op == 0 {
+        rtc_status := 0
+        return none
+    }
+    if op > 3 { return none }
+    if (rtc_cmd & 1) == 0 {
+        rtc_len := 1
+        if op == 2 { rtc_len := 7 }
+        if op == 3 { rtc_len := 3 }
+        rtc_state := 3
+        return none
+    }
+    rtc_state := 2
+    if op == 1 {
+        rtc_buf[0] := rtc_status
+        rtc_len := 1
+    } else {
+        rtc_fill_time(op == 2)
     }
 }
 
-proc gpio_write(off, val) {
-    if off == 0xC6 {
-        gpio_dir := val & 0x0F
+proc rtc_pins(was, pins) {
+    if (pins & 4) == 0 {
+        rtc_state := 0
+        rtc_sio_out := 1
         return none
     }
-    if off == 0xC8 {
-        gpio_ctrl := val & 0x01
-        return none
-    }
-    if off != 0xC4 {
-        return none
-    }
-    alloc prev := gpio_data
-    alloc next := val & 0x0F
-    gpio_data := next
-
-    alloc prev_cs := (prev >> 2) & 1
-    alloc cs := (next >> 2) & 1
-    alloc prev_sck := prev & 1
-    alloc sck := next & 1
-    alloc sio := (next >> 1) & 1
-
-    if prev_cs == 0 and cs == 1 {
-        # CS rising edge: start command reception.
+    if (was & 4) == 0 {
         rtc_state := 1
         rtc_cmd := 0
         rtc_bit_cnt := 0
-        rtc_byte_idx := 0
         return none
     }
-    if cs == 0 {
-        rtc_state := 0
+    if (was & 1) != 0 or (pins & 1) == 0 or rtc_state == 0 { return none }
+    alloc bit := (pins >> 1) & 1
+    if rtc_state == 1 {
+        rtc_cmd := (rtc_cmd << 1) | bit
+        rtc_bit_cnt += 1
+        if rtc_bit_cnt == 8 { rtc_order() }
         return none
     }
-
-    # Shift on SCK rising edge while CS == 1.
-    if prev_sck == 0 and sck == 1 {
-        if rtc_state == 1 {
-            rtc_cmd := ((rtc_cmd << 1) | sio) & 0xFF
-            rtc_bit_cnt += 1
-            if rtc_bit_cnt == 8 {
-                if (rtc_cmd & 0xF0) != 0x60 and (rtc_cmd & 0x0F) == 0x06 {
-                    rtc_cmd := bitrev8(rtc_cmd)
-                }
-                alloc op := (rtc_cmd >> 1) & 7
-                alloc is_rd := (rtc_cmd & 1) != 0
-                rtc_bit_cnt := 0
-                rtc_byte_idx := 0
-                if op == 0 {
-                    # Reset (0x60)
-                    rtc_status := 0x40
-                    rtc_state := 0
-                } else if op == 1 {
-                    # Status (0x62 write / 0x63 read)
-                    rtc_len := 1
-                    if is_rd {
-                        rtc_buf[0] := rtc_status
-                        rtc_state := 2
-                        rtc_sio_out := rtc_buf[0] & 1
-                    } else {
-                        rtc_buf[0] := 0
-                        rtc_state := 3
-                    }
-                } else if op == 2 {
-                    # DateTime (0x64 write / 0x65 read)
-                    if is_rd {
-                        rtc_fill_time(true)
-                        rtc_state := 2
-                        rtc_sio_out := rtc_buf[0] & 1
-                    } else {
-                        rtc_len := 7
-                        rtc_state := 3
-                    }
-                } else if op == 3 {
-                    # Time (0x66 write / 0x67 read)
-                    if is_rd {
-                        rtc_fill_time(false)
-                        rtc_state := 2
-                        rtc_sio_out := rtc_buf[0] & 1
-                    } else {
-                        rtc_len := 3
-                        rtc_state := 3
-                    }
-                } else {
-                    rtc_state := 0
-                }
-            }
-        } else if rtc_state == 2 {
-            # Output data bits LSB-first.
-            if rtc_byte_idx < rtc_len {
-                rtc_sio_out := (rtc_buf[rtc_byte_idx] >> rtc_bit_cnt) & 1
-                rtc_bit_cnt += 1
-                if rtc_bit_cnt == 8 {
-                    rtc_bit_cnt := 0
-                    rtc_byte_idx += 1
-                    if rtc_byte_idx >= rtc_len {
-                        rtc_state := 0
-                    }
-                }
-            }
-        } else if rtc_state == 3 {
-            # Receive data bits LSB-first.
-            if rtc_byte_idx < rtc_len {
-                if rtc_bit_cnt == 0 {
-                    rtc_buf[rtc_byte_idx] := 0
-                }
-                rtc_buf[rtc_byte_idx] |= (sio << rtc_bit_cnt)
-                rtc_bit_cnt += 1
-                if rtc_bit_cnt == 8 {
-                    rtc_bit_cnt := 0
-                    rtc_byte_idx += 1
-                    if rtc_byte_idx >= rtc_len {
-                        if ((rtc_cmd >> 1) & 7) == 1 {
-                            rtc_status := rtc_buf[0] & 0x4A
-                        }
-                        rtc_state := 0
-                    }
-                }
-            }
-        }
+    if rtc_byte_idx >= rtc_len {
+        rtc_sio_out := 0
+        return none
+    }
+    if rtc_state == 2 {
+        rtc_sio_out := (rtc_buf[rtc_byte_idx] >> rtc_bit_cnt) & 1
+    } else {
+        rtc_buf[rtc_byte_idx] := (rtc_buf[rtc_byte_idx] >> 1) | (bit << 7)
+    }
+    rtc_bit_cnt += 1
+    if rtc_bit_cnt == 8 {
+        rtc_bit_cnt := 0
+        rtc_byte_idx += 1
+        if rtc_state == 3 and rtc_cmd == 0x62 { rtc_status := rtc_buf[0] & 0x6A }
     }
 }
 
-proc gpio_read(off) {
-    if off == 0xC4 {
-        alloc v := gpio_data & 0x0F
-        if (gpio_dir & 2) == 0 {
-            v := (v & 0x0D) | (rtc_sio_out << 1)
-        }
-        return v
+# --- Light, turning, leaning and shaking -------------------------------------
+
+# How bright it is, from 0 to 100. A game with a light sensor sees 50 until this is
+# called.
+proc set_light(percent) { light := percent }
+
+# How fast the device turns to the right, and how far it leans to the right and
+# towards the player, from -100 to 100. Until one of them is called, the buttons L
+# and R do both.
+proc set_gyro(z) {
+    lean_set := true
+    gyro_z := z
+}
+
+proc set_tilt(x, y) {
+    lean_set := true
+    tilt_x := x
+    tilt_y := y
+}
+
+proc lean_by_buttons() {
+    if lean_set { return none }
+    alloc to := 0
+    if (reg_keyinput & 0x200) == 0 { to -= 100 }
+    if (reg_keyinput & 0x100) == 0 { to += 100 }
+    gyro_z := to // 5
+    if tilt_x < to - 10 { tilt_x += 10 } else if tilt_x > to + 10 { tilt_x -= 10 } else { tilt_x := to }
+}
+
+# Pin 1 sets a counter back and pin 0 moves it on. Pin 3 tells when it has passed the
+# light: early when it is bright.
+proc light_pins(was, pins) {
+    if (pins & 4) != 0 { return none }
+    if (pins & 2) != 0 {
+        light_count := 0
+        light_seen := 0xE8 - (light * 0x98) // 100
+    } else if (was & 1) == 0 and (pins & 1) != 0 {
+        light_count := (light_count + 1) & 0xFF
     }
-    if off == 0xC6 { return gpio_dir }
-    if off == 0xC8 { return gpio_ctrl }
-    return 0
+}
+
+# Pin 0 takes a sample of 12 bits, which come out of pin 2 as pin 1 falls, 4 empty ones
+# first.
+proc gyro_pins(was, pins) {
+    if (pins & 1) != 0 {
+        lean_by_buttons()
+        gyro_bits := 0x6C0 + (gyro_z * 0x320) // 100
+    }
+    if (was & 2) != 0 and (pins & 2) == 0 {
+        gyro_out := (gyro_bits >> 15) & 1
+        gyro_bits := (gyro_bits << 1) & 0xFFFF
+    }
+}
+
+proc tilt_write(off, v) {
+    if off == 0x8000 and v == 0x55 {
+        tilt_step := 1
+    } else if off == 0x8100 and v == 0xAA and tilt_step == 1 {
+        tilt_step := 0
+        lean_by_buttons()
+        tilt_seen_x := 0x3A0 - (tilt_x * 0xE0) // 100
+        tilt_seen_y := 0x3A0 - (tilt_y * 0xE0) // 100
+    }
+}
+
+proc tilt_read(off) {
+    if off == 0x8200 { return tilt_seen_x & 0xFF }
+    if off == 0x8300 { return (tilt_seen_x >> 8) | 0x80 }
+    if off == 0x8400 { return tilt_seen_y & 0xFF }
+    if off == 0x8500 { return tilt_seen_y >> 8 }
+    return 0xFF
+}
+
+proc rumble_switch(on) {
+    if rumbling { rumble_sum += cpu_cyc - rumble_t }
+    rumble_t := cpu_cyc
+    rumbling := on
+}
+
+proc rumble_stop() {
+    rumbling := false
+    rumble_sum := 0
+    rumble_t := cpu_cyc
+    rumble_seen := cpu_cyc
+}
+
+# How long the motor has run since the last call, in percent.
+proc get_rumble() {
+    rumble_switch(rumbling)
+    alloc all := cpu_cyc - rumble_seen
+    alloc part := 0
+    if all > 0 { part := (rumble_sum * 100) // all }
+    rumble_seen := cpu_cyc
+    rumble_sum := 0
+    return part
 }
 
 # === Hardware Timers 0..3 ====================================================
@@ -1573,28 +1661,14 @@ proc dma_run(ch) {
         return none
     }
 
-    # DMA3 EEPROM serial transfer interception.
-    if ch == 3 and save_kind == 4 {
-        if is_eeprom_addr(dma_int_dad[3]) {
-            eeprom_dma_write(dma_int_sad[3] & 0xFFFFFFFE, dma_int_cnt[3])
-            if (ctrl & 0x0200) == 0 or timing == 0 {
-                dma_cnt_h[3] &= 0x7FFF
-            }
-            if (ctrl & 0x4000) != 0 {
-                irq_raise(0x0800, cpu_cyc)
-            }
-            return none
+    if ch == 3 and eeprom_dma(dma_int_sad[3], dma_int_dad[3], dma_int_cnt[3]) {
+        if (ctrl & 0x0200) == 0 or timing == 0 {
+            dma_cnt_h[3] &= 0x7FFF
         }
-        if is_eeprom_addr(dma_int_sad[3]) {
-            eeprom_dma_read(dma_int_dad[3] & 0xFFFFFFFE, dma_int_cnt[3])
-            if (ctrl & 0x0200) == 0 or timing == 0 {
-                dma_cnt_h[3] &= 0x7FFF
-            }
-            if (ctrl & 0x4000) != 0 {
-                irq_raise(0x0800, cpu_cyc)
-            }
-            return none
+        if (ctrl & 0x4000) != 0 {
+            irq_raise(0x0800, cpu_cyc)
         }
+        return none
     }
 
     alloc is32 := (ctrl & 0x0400) != 0
@@ -8362,8 +8436,16 @@ proc reset() {
     rtc_bit_cnt := 0
     rtc_byte_idx := 0
     rtc_len := 0
-    rtc_sio_out := 0
+    rtc_sio_out := 1
     rtc_status := 0x40
+    light_seen := 0
+    light_count := 0
+    gyro_bits := 0
+    gyro_out := 0
+    tilt_step := 0
+    tilt_seen_x := 0
+    tilt_seen_y := 0
+    rumble_stop()
 
     timing_rebuild()
     code_drop_all()
@@ -8386,24 +8468,30 @@ proc load_rom(rom_bytes) {
         rom_len := length(rom)
     }
 
-    save_kind := hdr.save_kind
-    save_size := hdr.save_size
-    save_type_name := hdr.save_type_name
-    has_rtc := hdr.has_rtc
+    # The games of the "Classic NES Series" look for their ROM all over the pak, where the
+    # smallest chip shows itself again and again.
+    if rom_len == 0x100000 and hdr.game_code[0:1] == "F" {
+        alloc small := rom
+        rom_len := 0x1000000
+        rom := bytes_repeat(0, rom_len)
+        for i in 0..16 { bytes_copy(small, 0, rom, i << 20, 0x100000) }
+    }
+
+    save_mem := bytes_repeat(0, 0)
+    set_save_kind(hdr.save_kind)
+    save_open := not hdr.save_known
     eeprom_bits := 0
     sram_dirty_flag := false
-
-    if save_kind == 1 {
-        save_mem := bytes_repeat(0xFF, 32768)
-    } else if save_kind == 2 {
-        save_mem := bytes_repeat(0xFF, 65536)
-    } else if save_kind == 3 {
-        save_mem := bytes_repeat(0xFF, 131072)
-    } else if save_kind == 4 {
-        save_mem := bytes_repeat(0xFF, 8192)
-    } else {
-        save_mem := bytes_repeat(0, 0)
-    }
+    has_rtc := hdr.has_rtc
+    has_light := hdr.has_light
+    has_gyro := hdr.has_gyro
+    has_rumble := hdr.has_rumble
+    has_tilt := hdr.has_tilt
+    light := 50
+    lean_set := false
+    tilt_x := 0
+    tilt_y := 0
+    gyro_z := 0
 
     reset()
     return hdr
@@ -8460,41 +8548,22 @@ proc set_palette(mode) {
 }
 
 proc get_sram() {
-    if save_kind == 0 or save_size <= 0 {
-        return bytes_repeat(0, 0)
-    }
-    if save_kind == 4 {
-        alloc sz := save_size
-        if sz > length(save_mem) { sz := length(save_mem) }
-        return save_mem[:sz]
-    }
-    return save_mem[:]
+    return save_mem[:save_size]
 }
 
 proc load_sram(data) {
     alloc src := to_bytes(data)
     alloc n := length(src)
-    if save_kind == 0 {
-        if n == 0 { return false }
-        save_kind := 1
-        save_size := 32768
-        save_type_name := "SRAM 32K"
-        save_mem := bytes_repeat(0xFF, 32768)
+    if n == 0 { return save_kind != SAVE_NONE }
+    if save_kind == SAVE_NONE {
+        if not save_open { return false }
+        if n >= 131072 { set_save_kind(SAVE_FLASH128) }
+        else if n >= 65536 { set_save_kind(SAVE_FLASH64) }
+        else if n == 512 or n == 8192 { set_save_kind(SAVE_EEPROM) }
+        else { set_save_kind(SAVE_SRAM) }
     }
-    if save_kind == 4 {
-        if n == 512 {
-            eeprom_bits := 6
-            save_size := 512
-        } else if n >= 8192 {
-            eeprom_bits := 14
-            save_size := 8192
-        }
-    }
-    alloc copy_n := n
-    if copy_n > length(save_mem) { copy_n := length(save_mem) }
-    if copy_n > 0 {
-        bytes_copy(src, 0, save_mem, 0, copy_n)
-    }
+    if n > length(save_mem) { n := length(save_mem) }
+    bytes_copy(src, 0, save_mem, 0, n)
     sram_dirty_flag := false
     return true
 }
@@ -8557,12 +8626,12 @@ proc save_state() {
     apu_sync()
     alloc hdr := to_bytes([])
 
-    # Magic "OGAS" + version 1 + placeholder hdr_len + save_size
+    # Magic "OGAS" + version 2 + placeholder hdr_len + save_size
     ss_put_u8(hdr, 0x4F)
     ss_put_u8(hdr, 0x47)
     ss_put_u8(hdr, 0x41)
     ss_put_u8(hdr, 0x53)
-    ss_put_u8(hdr, 1)
+    ss_put_u8(hdr, 2)
     ss_put_u32(hdr, 0)
     alloc cur_save_sz := 0
     if save_kind != 0 { cur_save_sz := save_size }
@@ -8697,6 +8766,10 @@ proc save_state() {
     ss_put_u8(hdr, rtc_byte_idx) ss_put_u8(hdr, rtc_len) ss_put_u8(hdr, rtc_sio_out) ss_put_u8(hdr, rtc_status)
     i := 0
     loop i < 8 { ss_put_u8(hdr, rtc_buf[i]) i += 1 }
+    ss_put_bool(hdr, save_open)
+    ss_put_u8(hdr, light_count) ss_put_u8(hdr, light_seen)
+    ss_put_u16(hdr, gyro_bits) ss_put_u8(hdr, gyro_out)
+    ss_put_u8(hdr, tilt_step) ss_put_u16(hdr, tilt_seen_x) ss_put_u16(hdr, tilt_seen_y)
 
     # Patch exact scalar header length into bytes 5..8.
     alloc hdr_len := length(hdr)
@@ -8726,18 +8799,21 @@ proc save_state() {
 }
 
 proc load_state(state_bytes) {
-    alloc EXPECTED_HDR := 688
+    alloc EXPECTED_HDR := 688      # of version 1; version 2 has 11 bytes more
     alloc MEM_FIXED := 396384
     alloc data := to_bytes(state_bytes)
     alloc n := length(data)
     if n < EXPECTED_HDR + MEM_FIXED {
         return false
     }
-    # Atomic pre-mutation validation of magic "OGAS", version 1, header length,
+    # Atomic pre-mutation validation of magic "OGAS", version 1 or 2, header length,
     # exact total length, save kind/size pairing, and cycle counter range.
-    if data[0] != 0x4F or data[1] != 0x47 or data[2] != 0x41 or data[3] != 0x53 or data[4] != 1 {
+    if data[0] != 0x4F or data[1] != 0x47 or data[2] != 0x41 or data[3] != 0x53 {
         return false
     }
+    alloc version := data[4]
+    if version != 1 and version != 2 { return false }
+    if version == 2 { EXPECTED_HDR += 11 }
     alloc hdr_len := ss_get_i32(data, 5)
     if hdr_len != EXPECTED_HDR {
         return false
@@ -9021,6 +9097,16 @@ proc load_state(state_bytes) {
     rtc_status := data[pos] pos += 1
     i := 0
     loop i < 8 { rtc_buf[i] := data[pos] pos += 1 i += 1 }
+    if version == 2 {
+        save_open := data[pos] != 0 pos += 1
+        light_count := data[pos] pos += 1
+        light_seen := data[pos] pos += 1
+        gyro_bits := ss_get_u16(data, pos) pos += 2
+        gyro_out := data[pos] & 1 pos += 1
+        tilt_step := data[pos] & 1 pos += 1
+        tilt_seen_x := ss_get_u16(data, pos) & 0xFFF pos += 2
+        tilt_seen_y := ss_get_u16(data, pos) & 0xFFF pos += 2
+    }
 
     # Restore bulk RAM buffers.
     bytes_copy(data, pos, ewram, 0, 262144) pos += 262144
@@ -9034,33 +9120,22 @@ proc load_state(state_bytes) {
     bytes_copy(data, pos, fifo_b, 0, 32) pos += 32
 
     # Ensure canonical save_mem backing size for sk and restore saved bytes.
-    save_kind := sk
-    if sk == 0 {
-        save_size := 0
-        save_type_name := "None"
-        save_mem := bytes_repeat(0, 0)
-    } else if sk == 1 {
-        save_size := 32768
-        save_type_name := "SRAM 32K"
-        if length(save_mem) != 32768 { save_mem := bytes_repeat(0xFF, 32768) }
-    } else if sk == 2 {
-        save_size := 65536
-        save_type_name := "Flash 64K"
-        if length(save_mem) != 65536 { save_mem := bytes_repeat(0xFF, 65536) }
-    } else if sk == 3 {
-        save_size := 131072
-        save_type_name := "Flash 128K"
-        if length(save_mem) != 131072 { save_mem := bytes_repeat(0xFF, 131072) }
-    } else if sk == 4 {
-        save_size := saved_save_sz
-        save_type_name := "EEPROM"
-        if length(save_mem) != 8192 { save_mem := bytes_repeat(0xFF, 8192) }
-    }
+    if sk != save_kind { set_save_kind(sk) }
+    save_size := saved_save_sz
     if saved_save_sz > 0 and length(save_mem) >= saved_save_sz {
         bytes_copy(data, pos, save_mem, 0, saved_save_sz)
+        if version == 1 and sk == SAVE_EEPROM {
+            # The bytes of a block stood the other way round.
+            i := 0
+            loop i < saved_save_sz {
+                save_mem[i] := data[pos + (i ^ 7)]
+                i += 1
+            }
+        }
         sram_dirty_flag := true
     }
 
+    rumble_stop()
     if ch1_period <= 0 { ch1_period := 16 }
     if ch2_period <= 0 { ch2_period := 16 }
     if ch3_period <= 0 { ch3_period := 8 }

@@ -3386,7 +3386,7 @@ proc test_save_state() {
     check_eq("OGAS magic[1] 'G'", st[1], 0x47)
     check_eq("OGAS magic[2] 'A'", st[2], 0x41)
     check_eq("OGAS magic[3] 'S'", st[3], 0x53)
-    check_eq("OGAS version 1", st[4], 1)
+    check_eq("OGAS version 2", st[4], 2)
 
     # Advance 10 frames and capture reference checksums + CPU state
     f := 0
@@ -3457,6 +3457,282 @@ proc test_save_state() {
     check_hex("atomic rejection preserved PC", gba.get_pc(), guard_pc)
     check_eq("atomic rejection preserved cycles", gba.get_cycle_count(), guard_cyc)
     check_hex("atomic rejection preserved IWRAM", gba.peek32(0x03000000), guard_w0)
+    return none
+}
+
+# === 8b. Game paks: kinds of save, clock, sensors ============================
+#
+# The test speaks to the pak over the bus, without a program.
+
+alloc PINS := 0x080000C4
+
+proc make_pak(code, texts, size) {
+    alloc rom := bytes_repeat(0, size)
+    rom[0] := 0xFE          # b to itself
+    rom[1] := 0xFF
+    rom[2] := 0xFF
+    rom[3] := 0xEA
+    alloc c := to_bytes(code)
+    for i in 0..4 { rom[0xAC + i] := c[i] }
+    alloc at := 0x200
+    for t in texts {
+        alloc b := to_bytes(t)
+        bytes_copy(b, 0, rom, at, length(b))
+        at += 32
+    }
+    return rom
+}
+
+proc set_pins(v) { gba.write16(PINS, v) }
+
+proc open_pins(dir) {
+    gba.write16(PINS + 4, 1)
+    gba.write16(PINS + 2, dir)
+}
+
+# Sends an order to the clock and returns `n` bytes of the answer.
+proc clock_order(order, n) {
+    set_pins(1)
+    open_pins(7)
+    set_pins(5)
+    alloc i := 7
+    loop i >= 0 {
+        alloc b := ((order >> i) & 1) << 1
+        set_pins(4 | b)
+        set_pins(5 | b)
+        i -= 1
+    }
+    gba.write16(PINS + 2, 5)
+    alloc out := []
+    for k in 0..n {
+        alloc v := 0
+        for j in 0..8 {
+            set_pins(4)
+            set_pins(5)
+            v |= ((gba.read16(PINS) >> 1) & 1) << j
+        }
+        append(out, v)
+    }
+    set_pins(1)
+    return out
+}
+
+proc clock_status(v) {
+    set_pins(1)
+    open_pins(7)
+    set_pins(5)
+    alloc i := 7
+    loop i >= 0 {
+        alloc b := ((0x62 >> i) & 1) << 1
+        set_pins(4 | b)
+        set_pins(5 | b)
+        i -= 1
+    }
+    for j in 0..8 {
+        alloc b := ((v >> j) & 1) << 1
+        set_pins(4 | b)
+        set_pins(5 | b)
+    }
+    set_pins(1)
+}
+
+proc from_bcd(v) { return (v >> 4) * 10 + (v & 15) }
+
+proc dma3(src, dst, n) {
+    gba.write32(0x040000D4, src)
+    gba.write32(0x040000D8, dst)
+    gba.write32(0x040000DC, 0x80000000 | n)
+    for i in 0..8 { gba.step_instruction() }
+}
+
+# Order "10" writes and "11" reads; `data` is empty for reading.
+proc eeprom_send(kind, abits, block, data) {
+    alloc bits := [1, kind]
+    alloc i := abits - 1
+    loop i >= 0 {
+        append(bits, (block >> i) & 1)
+        i -= 1
+    }
+    for b in data {
+        i := 7
+        loop i >= 0 {
+            append(bits, (b >> i) & 1)
+            i -= 1
+        }
+    }
+    append(bits, 0)
+    i := 0
+    for b in bits {
+        gba.write16(0x02000000 + i, b)
+        i += 2
+    }
+    dma3(0x02000000, 0x0D000000, length(bits))
+}
+
+proc eeprom_get(abits, block) {
+    eeprom_send(1, abits, block, [])
+    dma3(0x0D000000, 0x02001000, 68)
+    alloc out := []
+    for k in 0..8 {
+        alloc v := 0
+        for j in 0..8 { v := (v << 1) | (gba.read16(0x02001000 + (4 + k * 8 + j) * 2) & 1) }
+        append(out, v)
+    }
+    return out
+}
+
+proc check_list(label, got, want) {
+    alloc same := length(got) == length(want)
+    alloc i := 0
+    loop same and i < length(want) {
+        if got[i] != want[i] { same := false }
+        i += 1
+    }
+    if not same { emit f"  got {got}, want {want}" }
+    check_true(label, same)
+}
+
+proc flash_order(v) {
+    gba.write8(0x0E005555, 0xAA)
+    gba.write8(0x0E002AAA, 0x55)
+    gba.write8(0x0E005555, v)
+}
+
+proc test_paks() {
+    # --- EEPROM: the file has the bytes in the order in which the game sends them ---
+    alloc word := [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF1]
+    alloc rom := make_pak("AXXE", ["EEPROM_V122"], 65536)
+    gba.load_rom(rom)
+    eeprom_send(0, 6, 3, word)
+    check_list("EEPROM reads what was written", eeprom_get(6, 3), word)
+    alloc sav := gba.get_sram()
+    check_eq("EEPROM of 512 bytes", length(sav), 512)
+    check_list("EEPROM order in the file", sav[24:32], word)
+
+    alloc large := bytes_repeat(0xFF, 8192)
+    bytes_copy(sav, 0, large, 0, 512)
+    gba.load_rom(rom)
+    gba.load_sram(large)
+    check_list("EEPROM of 512 bytes from a file of 8 KB", eeprom_get(6, 3), word)
+
+    gba.load_rom(make_pak("AXXE", [], 65536))
+    eeprom_send(0, 14, 1023, word)
+    check_eq("EEPROM found without a text", gba.get_save_info().save_type_name, "EEPROM")
+    check_list("EEPROM of 8 KB, last block", eeprom_get(14, 1023), word)
+    check_list("EEPROM of 8 KB in the file", gba.get_sram()[8184:], word)
+
+    # A state of version 1 had the bytes of a block the other way round.
+    alloc st := gba.save_state()
+    alloc old := bytes_repeat(0, length(st) - 11)
+    bytes_copy(st, 0, old, 0, 688)
+    bytes_copy(st, 699, old, 688, length(st) - 699)
+    old[4] := 1
+    old[5] := 688 & 0xFF
+    old[6] := 688 >> 8
+    for i in 0..8 { old[length(old) - 8 + i] := word[7 - i] }
+    check_true("Old state is read", gba.load_state(old))
+    check_list("Old state: EEPROM turned round", gba.get_sram()[8184:], word)
+
+    # --- Which chip it is shows in how the game speaks to it ---
+    gba.load_rom(make_pak("AXXE", [], 65536))
+    flash_order(0x90)
+    check_hex("Flash found without a text", gba.read8(0x0E000000), 0x32)
+    flash_order(0xF0)
+    flash_order(0xB0)
+    gba.write8(0x0E000000, 1)
+    flash_order(0xA0)
+    gba.write8(0x0E000005, 0x77)
+    check_eq("Flash with banks is the large one", length(gba.get_sram()), 131072)
+    check_hex("Flash second bank", gba.get_sram()[65536 + 5], 0x77)
+    gba.load_rom(make_pak("AXXE", ["FLASH1M_V103"], 65536))
+    gba.write8(0x0E000010, 0x42)
+    check_hex("A flash game changed to SRAM", gba.read8(0x0E000010), 0x42)
+    check_eq("A flash game changed to SRAM: size", length(gba.get_sram()), 32768)
+    gba.load_rom(make_pak("AI2E", [], 65536))
+    gba.write8(0x0E000010, 0x42)
+    check_hex("A game without a save finds none", gba.read8(0x0E000010), 0xFF)
+
+    # --- Clock ---
+    gba.load_rom(make_pak("BPEE", ["FLASH1M_V103", "SIIRTC_V001"], 65536))
+    check_list("Clock status at first", clock_order(0x63, 1), [0x40])
+    alloc before := time_ms() // 1000
+    alloc t := clock_order(0x65, 7)
+    alloc after := time_ms() // 1000
+    alloc now := from_bcd(t[4]) * 3600 + from_bcd(t[5]) * 60 + from_bcd(t[6])
+    check_true("Clock shows the time", now == before % 86400 or now == after % 86400)
+    check_eq("Clock shows the day of the week", t[3], (before // 86400 + 4) % 7)
+    check_list("Clock is silent on other orders", clock_order(0x6B, 1), [0xFF])
+    clock_status(0x00)
+    check_list("Clock status as written", clock_order(0x63, 1), [0x00])
+    t := clock_order(0x67, 3)
+    alloc h := (before // 3600) % 24
+    alloc want := h % 12
+    alloc got := from_bcd(t[0] & 0x7F)
+    if (t[0] & 0x80) != 0 { got += 12 }
+    if h >= 12 { want += 12 }
+    check_true("Clock with 12 hours", got == want or got == ((after // 3600) % 24))
+    clock_status(0x40)
+    clock_order(0x60, 0)
+    check_list("Clock after setting it back", clock_order(0x63, 1), [0x00])
+
+    # --- Light: the counter passes it early when it is bright ---
+    gba.load_rom(make_pak("U3IE", ["EEPROM_V124", "SIIRTC_V001"], 65536))
+    alloc steps := []
+    for level in [0, 100] {
+        gba.set_light(level)
+        open_pins(7)
+        set_pins(2)
+        set_pins(0)
+        alloc n := 0
+        loop n < 255 and (gba.read16(PINS) & 8) == 0 {
+            set_pins(1)
+            set_pins(0)
+            n += 1
+        }
+        append(steps, n)
+    }
+    check_list("Light from dark to bright", steps, [0xE8, 0x50])
+
+    # --- Gyroscope and motor ---
+    gba.load_rom(make_pak("RZWE", ["SRAM_V113"], 65536))
+    alloc turns := []
+    for z in [0, 100, -100] {
+        gba.set_gyro(z)
+        open_pins(11)
+        set_pins(3)
+        set_pins(2)
+        alloc v := 0
+        for i in 0..16 {
+            set_pins(0)
+            set_pins(2)
+            v := (v << 1) | ((gba.read16(PINS) >> 2) & 1)
+        }
+        append(turns, v)
+    }
+    check_list("Gyroscope at rest, to the right, to the left", turns, [0x6C0, 0x9E0, 0x3A0])
+    gba.get_rumble()
+    set_pins(8)
+    gba.step_frame()
+    check_eq("Motor on", gba.get_rumble(), 100)
+    set_pins(0)
+    gba.step_frame()
+    check_eq("Motor off", gba.get_rumble(), 0)
+
+    # --- Tilt ---
+    gba.load_rom(make_pak("KYGE", ["EEPROM_V122"], 65536))
+    gba.set_tilt(100, 0)
+    gba.write8(0x0E008000, 0x55)
+    gba.write8(0x0E008100, 0xAA)
+    check_hex("Tilt to the right, low", gba.read8(0x0E008200), 0xC0)
+    check_hex("Tilt to the right, high", gba.read8(0x0E008300), 0x82)
+    check_hex("No tilt towards the player, low", gba.read8(0x0E008400), 0xA0)
+    check_hex("No tilt towards the player, high", gba.read8(0x0E008500), 0x03)
+
+    # --- The smallest ROM of the NES series shows itself again and again ---
+    rom := make_pak("FXXE", ["EEPROM_V122"], 0x100000)
+    rom[0x12345] := 0x5A
+    gba.load_rom(rom)
+    check_hex("ROM seen again", gba.read8(0x08F12345), 0x5A)
     return none
 }
 
@@ -3665,6 +3941,8 @@ proc run_subcommand(cmd) {
         test_apu()
     } else if cmd == "save_state" {
         test_save_state()
+    } else if cmd == "paks" {
+        test_paks()
     } else if cmd == "demo" {
         test_demo()
     } else {
@@ -3683,7 +3961,7 @@ alloc sub := args[1]
 if sub == "all" {
     alloc subs := [
         "arm_alu", "arm_mem", "thumb", "bios", "dma_timer",
-        "ppu", "apu", "save_state", "demo",
+        "ppu", "apu", "save_state", "paks", "demo",
     ]
     alloc all_ok := true
     for s in subs {
