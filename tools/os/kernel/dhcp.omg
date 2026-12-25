@@ -1,8 +1,8 @@
 # tools/os/kernel/dhcp.omg
 #
-# DHCP client (RFC 2131): the task sys/dhcp asks the network for an address
-# when the link comes up, configures ip.omg with the answer, and keeps the
-# lease alive.
+# DHCP client (RFC 2131): asks the network for an address, configures ip.omg with
+# the answer, and keeps the lease alive. The task of netcfg.omg calls it when
+# nobody has set an address by hand.
 #
 # It is an ordinary user of UDP. The only things it can do that others do not
 # need to are sending without an address and to everybody.
@@ -14,13 +14,14 @@ alloc DHCP_COOKIE       := 0x63825363
 alloc DHCP_DISCOVER     := 1
 alloc DHCP_OFFER        := 2
 alloc DHCP_REQUEST      := 3
+alloc DHCP_DECLINE      := 4               # somebody has it already
 alloc DHCP_ACK          := 5
 alloc DHCP_NAK          := 6
+alloc DHCP_RELEASE      := 7
 
 alloc dhcp_sk           := 0
 alloc dhcp_buf          := 0
 alloc dhcp_xid          := 0
-alloc dhcp_state        := 0               # 0 no address, 1 bound, 2 renewing
 
 # What the last answer said.
 alloc dhcp_type         := 0
@@ -29,6 +30,7 @@ alloc dhcp_server       := 0
 alloc dhcp_mask         := 0
 alloc dhcp_router       := 0
 alloc dhcp_dns          := 0
+alloc dhcp_dns_ours     := 0               # the one that came with our address
 alloc dhcp_lease        := 0               # seconds, as are the next two
 alloc dhcp_t1           := 0
 alloc dhcp_t2           := 0
@@ -138,12 +140,12 @@ proc dhcp_parse(len) {
     return dhcp_type
 }
 
-# Wait for an answer of type `a` or `b` for at most `ticks`. Returns its type,
-# or 0.
+# Wait for an answer of type `a` or `b` for at most `ticks`, or until somebody
+# changes /etc/network. Returns its type, or 0.
 proc dhcp_wait(a, b, ticks) {
     alloc until := pit_ticks + ticks
-    loop pit_ticks < until {
-        alloc n := udp_recv(dhcp_sk, dhcp_buf, DHCP_BUF, 0, until - pit_ticks)
+    loop pit_ticks < until and cfg_changed() == 0 {
+        alloc n := udp_recv(dhcp_sk, dhcp_buf, DHCP_BUF, 0, min2(until - pit_ticks, 50))
         if n > 0 {
             alloc type := dhcp_parse(n)
             if type != 0 and (type == a or type == b) {
@@ -156,7 +158,7 @@ proc dhcp_wait(a, b, ticks) {
 
 # An address that a machine can have, with a mask that is ones and then zeros.
 proc dhcp_usable() {
-    if dhcp_ip == 0 or __lsr(dhcp_ip, 28) >= 14 or __lsr(dhcp_ip, 24) == 127 or dhcp_server == 0 {
+    if addr_usable(dhcp_ip) == 0 or dhcp_server == 0 {
         return 0
     }
     alloc rest := dhcp_mask ^ 0xFFFFFFFF
@@ -175,45 +177,24 @@ proc dhcp_bind() {
         dhcp_t2 := dhcp_t1 + __lsr((dhcp_lease - dhcp_t1) * 3, 2)
     }
     alloc fresh := dhcp_ip != net_ip
-    if fresh or dhcp_mask != net_mask or dhcp_router != net_gateway or dhcp_dns != net_dns {
-        ip_configure(dhcp_ip, dhcp_mask, dhcp_router, dhcp_dns)
-    }
-    dhcp_state := 1
+    dhcp_dns_ours := dhcp_dns
+    dhcp_apply(dhcp_ip, dhcp_mask, dhcp_router)
     if fresh {
-        alloc text := kcalloc(24)
-        if text != 0 {
-            alloc flags := hal_irq_save()   # one line, not mixed with others
-            ser_puts("[NET] address ")
-            fmt_ip(text, net_ip)
-            ser_puts_cstr(text)
-            ser_puts(" mask ")
-            fmt_ip(text, net_mask)
-            ser_puts_cstr(text)
-            ser_puts(" gateway ")
-            fmt_ip(text, net_gateway)
-            ser_puts_cstr(text)
-            ser_puts(" dns ")
-            fmt_ip(text, net_dns)
-            ser_puts_cstr(text)
-            ser_puts(" lease ")
-            ser_dec(dhcp_lease)
-            ser_puts(" s")
-            ser_nl()
-            hal_irq_restore(flags)
-            kfree(text)
-        }
+        say_address(dhcp_lease)
     }
     return 0
 }
 
-proc dhcp_unbind(why) {
-    if net_ip != 0 {
-        ip_configure(0, 0, 0, 0)
-        ser_puts("[NET] address given up: ")
-        ser_puts(why)
-        ser_nl()
+# Nothing is touched when nothing is new. The name server in /etc/network goes
+# before the one that was granted.
+proc dhcp_apply(ip, mask, router) {
+    alloc dns := __peek64(cfg_now + CFG_DNS)
+    if dns == 0 {
+        dns := dhcp_dns_ours
     }
-    dhcp_state := 0
+    if ip != net_ip or mask != net_mask or router != net_gateway or dns != net_dns {
+        addr_use(ip, mask, router, dns)
+    }
     return 0
 }
 
@@ -223,10 +204,12 @@ proc dhcp_backoff(ticks) {
     return ticks - __lsr(ticks, 3) + __umod(rng_next() & 0xFFFFFF, __lsr(ticks, 2) + 1)
 }
 
-# Ask everybody for an address until somebody gives one, or the link is gone.
+# Ask everybody for an address until somebody gives one, or the link is gone, or
+# /etc/network has changed.
 proc dhcp_acquire() {
     alloc wait := 200
-    loop net_link_up() != 0 {
+    loop net_link_up() != 0 and cfg_changed() == 0 {
+        addr_state := ADDR_ASKING
         dhcp_xid := rng_next() & 0xFFFFFFFF
         dhcp_send(DHCP_DISCOVER, 0, 0, IP_BROADCAST, 0)
         if dhcp_wait(DHCP_OFFER, 0, dhcp_backoff(wait)) == DHCP_OFFER and dhcp_usable() != 0 {
@@ -239,9 +222,18 @@ proc dhcp_acquire() {
                 if type == DHCP_NAK {
                     break
                 }
-                if type == DHCP_ACK and dhcp_usable() != 0 {
-                    dhcp_bind()
-                    return 1
+                if type == DHCP_ACK and dhcp_usable() != 0 and dhcp_ip == want {
+                    if addr_taken(want) == 0 {
+                        dhcp_bind()
+                        return 1
+                    }
+                    # The server does not know that somebody has set it by hand.
+                    dhcp_send(DHCP_DECLINE, want, server, IP_BROADCAST, 0)
+                    say_taken(want)
+                    if addr_wait(1000, 1) == 0 {
+                        return 0
+                    }
+                    break
                 }
                 tries += 1
             }
@@ -253,17 +245,31 @@ proc dhcp_acquire() {
     return 0
 }
 
-# Sleep for this many seconds, or until the link is gone. Returns 0 in that
-# case.
-proc dhcp_sleep(seconds) {
-    alloc until := pit_ticks + seconds * pit_hz
-    loop pit_ticks < until {
-        if net_link_up() == 0 {
+# Whether the address is still wanted, with what /etc/network says by now.
+proc dhcp_goes_on() {
+    if net_link_up() == 0 {
+        return 0
+    }
+    if cfg_changed() != 0 {
+        cfg_take()
+        if __peek64(cfg_now + CFG_IP) != 0 {
             return 0
         }
-        sched_sleep(50)
+        dhcp_apply(net_ip, net_mask, net_gateway)
     }
     return 1
+}
+
+# The link is gone, or somebody has set an address by hand: then the server can
+# give this one to somebody else.
+proc dhcp_stop(server) {
+    if net_link_up() == 0 {
+        return addr_give_up("the link is down")
+    }
+    dhcp_xid := rng_next() & 0xFFFFFFFF
+    dhcp_send(DHCP_RELEASE, 0, server, server, net_ip)
+    sched_sleep(20)                         # it may have to ask where the server is
+    return addr_give_up("/etc/network has changed")
 }
 
 # Keep the lease: ask its server from T1 on, and everybody from T2 on. Returns
@@ -275,15 +281,21 @@ proc dhcp_keep() {
         alloc expires := granted + dhcp_lease * pit_hz
         alloc server := dhcp_server
         dhcp_expires := expires
-        dhcp_state := 1
-        if dhcp_sleep(dhcp_t1) == 0 {
-            return dhcp_unbind("the link is down")
+        alloc renew := granted + dhcp_t1 * pit_hz
+        loop pit_ticks < renew {
+            if addr_wait(renew - pit_ticks, 1) == 0 {
+                if dhcp_goes_on() == 0 {
+                    return dhcp_stop(server)
+                }
+            }
         }
-        dhcp_state := 2
         alloc type := 0
         loop type != DHCP_ACK {
+            if dhcp_goes_on() == 0 {
+                return dhcp_stop(server)
+            }
             if pit_ticks >= expires {
-                return dhcp_unbind("the lease ran out")
+                return addr_give_up("the lease ran out")
             }
             alloc to := server
             if pit_ticks >= rebind {
@@ -309,12 +321,12 @@ proc dhcp_keep() {
             alloc until := pit_ticks + left
             type := dhcp_wait(DHCP_ACK, DHCP_NAK, left)
             if type == DHCP_NAK {
-                return dhcp_unbind("the server took it back")
+                return addr_give_up("the server took it back")
             }
             if type == DHCP_ACK and (dhcp_usable() == 0 or dhcp_ip != net_ip) {
                 type := 0
-                loop pit_ticks < until {
-                    sched_sleep(50)
+                if until > pit_ticks {
+                    addr_wait(until - pit_ticks, 1)
                 }
             }
         }
@@ -323,18 +335,8 @@ proc dhcp_keep() {
     return 0
 }
 
-proc daemon_dhcp() {
+proc dhcp_init() {
     dhcp_buf := kcalloc(DHCP_BUF)
     dhcp_sk := udp_open(68)
-    if dhcp_buf == 0 or dhcp_sk <= 0 {
-        return 0
-    }
-    loop 1 {
-        if net_link_up() == 0 {
-            sched_sleep(20)
-        } elif dhcp_acquire() != 0 {
-            dhcp_keep()
-        }
-    }
-    return 0
+    return dhcp_buf != 0 and dhcp_sk > 0
 }

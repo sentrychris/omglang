@@ -90,7 +90,7 @@ osn_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSN_W/build_os" 2>&1 \
     && cp -r tools/os/kernel "$OSN_W/kernel" \
     && "$OSN_W/build_os" "$OSN_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osn_build"
-for osn_peer_name in peer_ip peer_tcp; do
+for osn_peer_name in peer_ip peer_tcp peer_addr; do
     osn_build=$("$OMG_NATIVE" --build "tests/os-net/$osn_peer_name.omg" "$OSN_W/$osn_peer_name" 2>&1)
     assert_contains "the test network $osn_peer_name builds" "built:" "$osn_build"
 done
@@ -149,6 +149,8 @@ done
 # What the programs are to be given to serve, and what is right about it.
 head -c 600000 /dev/urandom > "$OSN_W/www/big.bin"
 echo "for /etc" > "$OSN_W/motd"
+printf '# only this\ndns 10.0.2.4\n' > "$OSN_W/network"
+printf '# by hand\naddress 192.168.7.60/24\ngateway 192.168.7.1\ndns 9.9.9.9\n' > "$OSN_W/fixed"
 osn_build=$("$OMG_NATIVE" --build tests/os-net/usock.omg "$OSN_W/usock" 2>&1)
 assert_contains "a program that uses the network builds" "built:" "$osn_build"
 for osn_p in usys udns; do
@@ -178,8 +180,55 @@ if command -v openssl >/dev/null 2>&1; then
 fi
 osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
     --add "$OSN_W/usys=bin/usys" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
+    --add "$OSN_W/network=etc/network" \
     --add "$OSN_W/www/page.txt=www/page.txt" --add "$OSN_W/www/big.bin=www/big.bin" "$OSN_W/programs-disk" 2>&1)
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
+osn_build=$("$OSN_W/build_os" --add "$OSN_W/usock=bin/usock" --add "$OSN_W/fixed=etc/network" "$OSN_W/fixed-disk" 2>&1)
+assert_contains "and one with an address in /etc/network" "OMG-OS Image Build Complete" "$osn_build"
+
+# osn_address: the machine for tests/os-net/peer_addr.omg, which says when it
+# is time to type something.
+osn_address() {
+    local run="$OSN_W/peer_addr-e1000" port peer qemu
+    trap '' PIPE
+    timeout $((OSN_TIMEOUT * 3)) "$OSN_W/peer_addr" "$run" > "$run.out" 2>&1 &
+    peer=$!
+    osn_wait "$run.out" '^port '
+    port=$(sed -n 's/^port //p' "$run.out" | tr -d '\r')
+    mkfifo "$run.mon"
+    "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/fixed-disk.img" \
+        -serial "file:$run.log" -monitor stdio \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -netdev "socket,id=n0,connect=127.0.0.1:$port" -device e1000,netdev=n0 \
+        < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.out" '^now taken\|^done'
+    osn_type "usock show /proc/net/status"
+    osn_wait "$run.log" '^\[TERM\] rival '
+    touch "$run.taken"
+    osn_wait "$run.out" '^now gateway\|^done'
+    osn_type "net 192.168.7.60/24 192.168.7.2 9.9.9.9"
+    osn_wait "$run.out" '^now dhcp\|^done'
+    osn_type "net"
+    osn_wait "$run.log" '^\[TERM\] Sent '
+    osn_type "net dhcp"
+    osn_wait "$run.out" '^now fixed\|^done'
+    osn_type "net 192.168.7.60/33"
+    osn_wait "$run.log" '^\[TERM\] Usage: net '
+    osn_type "net 192.168.7.60/24"
+    wait "$peer"
+    osn_type "usock show /proc/net/status"
+    osn_times 2 "$run.log" '^\[TERM\] card '
+    osn_times 2 "$run.log" '^\[TERM\] state '
+    sleep 0.5
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+}
+osn_address &
+osn_jobs="$osn_jobs $!"
 
 # osn_programs: the machine that runs them. Leaves its log in programs.log, and
 # what this computer was given by its web server in programs.host.
@@ -310,7 +359,7 @@ osn_said() { grep -c -- "^\[TERM\] $1" "$OSN_LOG"; }
 (ulimit -n 64; timeout 20 "$OSN_W/usys" > "$OSN_W/usys.linux" 2>&1)
 assert_eq "every system call for sockets gives what it gives on Linux" "$(cat "$OSN_W/usys.linux")" \
     "$(sed -n 's/^\[TERM\] sys /sys /p' "$OSN_LOG" | tr -d '\r')"
-assert_eq "/etc/resolv.conf names the DNS server of the network" "1" "$(osn_said 'nameserver 10.0.2.3')"
+assert_eq "/etc/resolv.conf names the DNS server that /etc/network says" "1" "$(osn_said 'nameserver 10.0.2.4')"
 assert_eq "what goes wrong raises an error" "5 1" "$(osn_said 'raises: ') $(osn_said 'refused ok')"
 osn_page=$("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /page.txt)
 assert_contains "this computer's web server gives out the page" "got status 200, 50020 bytes" "$osn_page"
@@ -346,6 +395,30 @@ wait $osn_jobs
 
 section "OMG-OS: ARP, IP, ICMP, UDP and DHCP against a hostile network"
 osn_report peer_ip e1000
+
+section "OMG-OS: an address set by hand, and one that somebody else has"
+osn_report peer_addr e1000
+OSN_LOG="$OSN_W/peer_addr-e1000.log"
+# osn_status <n>: what /proc/net/status said the n-th time.
+osn_status() {
+    sed -n 's/^\[TERM\] //p' "$OSN_LOG" | tr -d '\r' \
+        | awk -v n="$1" '/^card /{i++} i == n && /^(card|mac|link|from|state|address|gateway|dns|lease|rival|error) /'
+}
+assert_eq "/proc/net/status says who has the address" "card Intel 82540EM
+mac 52:54:00:12:34:56
+link up
+from file
+state taken
+rival 02:06:06:06:06:06" "$(osn_status 1)"
+assert_eq "net shows an address set by hand, and who uses it too" "1 1 1" \
+    "$(osn_said 'Address 192.168.7.60 mask 255.255.255.0 gateway 192.168.7.2') $(osn_said 'DNS 9.9.9.9, set in /etc/network') $(osn_said '02:06:06:06:06:06 uses our address too')"
+assert_eq "and does not take one that cannot be right" "1" "$(osn_said 'Usage: net ')"
+assert_eq "/proc/net/status says which address is used" "card Intel 82540EM
+mac 52:54:00:12:34:56
+link up
+from file
+state ok
+address 192.168.7.60/24" "$(osn_status 2)"
 
 section "OMG-OS: TCP against a clumsy and a hostile machine"
 osn_report peer_tcp e1000e

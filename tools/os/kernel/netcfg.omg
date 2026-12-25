@@ -1,0 +1,539 @@
+# tools/os/kernel/netcfg.omg
+#
+# Where this machine's address comes from. The task sys/address keeps it.
+#
+# The file /etc/network says so, one thing to a line, and # starts a comment:
+#
+#     address 192.168.1.20/24
+#     gateway 192.168.1.1
+#     dns 192.168.1.1
+#
+# Without that file, or with "address dhcp", the network is asked for an address
+# (dhcp.omg). A name server in the file then goes before the one that DHCP
+# names. Whoever changes the file changes the network: the task looks at it
+# again when something has been written to the disk. The command `net` and the
+# settings of the desktop do nothing else.
+#
+# Before the machine uses an address it asks whether somebody has it already.
+
+alloc CFG_MAX           := 1024            # longest file
+
+# What a file says.
+alloc CFG_IP            := 0               # 0: ask for one
+alloc CFG_MASK          := 8
+alloc CFG_GATEWAY       := 16
+alloc CFG_DNS           := 24
+alloc CFG_SIZE          := 32
+
+alloc cfg_now           := 0               # what counts at the moment
+alloc cfg_text          := 0               # the file it came from
+alloc cfg_other         := 0               # the file as it was last read
+alloc cfg_other_len     := 0
+alloc cfg_vol           := 0               # which state of the disk that was
+alloc cfg_serial        := 0
+alloc cfg_due           := 0               # when to read it again, or 0
+alloc cfg_new           := 1               # 1: cfg_other is not in cfg_now yet
+alloc cfg_bad           := 0               # the first line that makes no sense
+
+# What the task is doing.
+alloc ADDR_NONE         := 0
+alloc ADDR_ASKING       := 1               # by DHCP
+alloc ADDR_CHECKING     := 2               # whether somebody has it
+alloc ADDR_TAKEN        := 3               # somebody has the one in the file
+alloc ADDR_OK           := 4
+alloc addr_state        := 0
+alloc addr_rival        := 0               # as arp_rival, when that was last reported
+alloc addr_said         := -1000           # when that was
+
+# === Reading the File =======================================================
+
+# Copy the next word on this line to `dst` and return where it ends. The word is
+# empty at the end of the line, and cut when it is longer than `max` - 1.
+proc cfg_word(p, dst, max) {
+    alloc n := 0
+    loop __peek8(p) == 32 or __peek8(p) == 9 or __peek8(p) == 13 {
+        p += 1
+    }
+    loop __peek8(p) > 32 and __peek8(p) != 35 {
+        if n < max - 1 {
+            __poke8(dst + n, __peek8(p))
+            n += 1
+        }
+        p += 1
+    }
+    __poke8(dst + n, 0)
+    return p
+}
+
+proc addr_usable(ip) {
+    return ip > 0 and __lsr(ip, 28) < 14 and __lsr(ip, 24) != 127 and __lsr(ip, 24) != 0
+}
+
+# Read "192.168.1.20/24", without anything that is no address of one machine.
+# Returns 0 when it is something else.
+proc cfg_address(word, out) {
+    alloc at := word
+    loop __peek8(at) != 0 and __peek8(at) != 47 {
+        at += 1
+    }
+    if __peek8(at) == 0 {
+        return 0
+    }
+    __poke8(at, 0)
+    alloc ip := parse_ip(word)
+    at += 1
+    alloc bits := 0
+    alloc digits := 0
+    loop __peek8(at) >= 48 and __peek8(at) <= 57 and digits < 3 {
+        bits := bits * 10 + __peek8(at) - 48
+        digits += 1
+        at += 1
+    }
+    if __peek8(at) != 0 or bits < 1 or bits > 30 or addr_usable(ip) == 0 {
+        return 0
+    }
+    alloc mask := (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF
+    alloc host := ip & (mask ^ 0xFFFFFFFF)
+    if host == 0 or host == mask ^ 0xFFFFFFFF {
+        return 0                            # the network's own, or everybody's
+    }
+    __poke64(out + CFG_IP, ip)
+    __poke64(out + CFG_MASK, mask)
+    return 1
+}
+
+# Read a whole file, NUL-terminated, into `out`. Returns 0, or the number of the
+# first line that makes no sense.
+proc cfg_parse(text, out) {
+    __memset(out, 0, CFG_SIZE)
+    alloc key := kcalloc(64)
+    if key == 0 {
+        return 1
+    }
+    alloc word := key + 32
+    alloc line := 1
+    alloc bad := 0
+    alloc gateway_at := 0
+    alloc p := text
+    loop bad == 0 {
+        p := cfg_word(p, key, 32)
+        p := cfg_word(p, word, 32)
+        if __peek8(key) != 0 {
+            alloc ok := 0
+            if cstr_eq_omg(key, "address") != 0 {
+                if cstr_eq_omg(word, "dhcp") != 0 {
+                    __poke64(out + CFG_IP, 0)
+                    ok := 1
+                } else {
+                    ok := cfg_address(word, out)
+                }
+            } elif cstr_eq_omg(key, "gateway") != 0 {
+                alloc ip := parse_ip(word)
+                __poke64(out + CFG_GATEWAY, ip)
+                gateway_at := line
+                ok := addr_usable(ip)
+            } elif cstr_eq_omg(key, "dns") != 0 {
+                alloc ip := parse_ip(word)
+                __poke64(out + CFG_DNS, ip)
+                ok := addr_usable(ip) != 0 or __lsr(ip, 24) == 127
+            }
+            p := cfg_word(p, key, 32)
+            if ok == 0 or __peek8(key) != 0 {
+                bad := line
+            }
+        }
+        loop __peek8(p) != 0 and __peek8(p) != 10 {
+            p += 1                          # a comment
+        }
+        if __peek8(p) == 0 {
+            break
+        }
+        p += 1
+        line += 1
+    }
+    kfree(key)
+    alloc gateway := __peek64(out + CFG_GATEWAY)
+    if bad == 0 and gateway != 0 {
+        # It has to be a neighbour. With DHCP it is DHCP that names it.
+        alloc ip := __peek64(out + CFG_IP)
+        if ip == 0 or gateway == ip or ((gateway ^ ip) & __peek64(out + CFG_MASK)) != 0 {
+            bad := gateway_at
+        }
+    }
+    if bad != 0 {
+        __memset(out, 0, CFG_SIZE)
+    }
+    return bad
+}
+
+# Whether the file says something else than what counts at the moment. Costs next
+# to nothing as long as nobody writes to the disk.
+proc cfg_changed() {
+    alloc flags := hal_irq_save()
+    alloc vol := fs_vol
+    alloc serial := 0
+    if vol != 0 {
+        serial := __peek64(vol + V_SERIAL)
+    }
+    hal_irq_restore(flags)
+    if cfg_due == 0 {
+        if vol == cfg_vol and serial == cfg_serial {
+            return cfg_new
+        }
+        cfg_due := pit_ticks + 50           # whoever writes it may not be done
+    }
+    if pit_ticks < cfg_due {
+        return cfg_new
+    }
+    cfg_due := 0
+    cfg_vol := vol
+    cfg_serial := serial
+    alloc n := 0
+    if vol != 0 {
+        n := max2(fs_read(FS_ROOT, omg_cstr("/etc/network"), cfg_other, CFG_MAX), 0)
+    }
+    __poke8(cfg_other + min2(n, CFG_MAX - 1), 0)
+    cfg_other_len := n
+    cfg_new := cfg_new or n == CFG_MAX or cstr_eq(cfg_other, cfg_text) == 0
+    return cfg_new
+}
+
+# From now on what the file says counts.
+proc cfg_take() {
+    cfg_new := 0
+    if cfg_other_len == CFG_MAX {
+        __poke8(cfg_other, 0)               # half of a line could mean anything
+        __poke8(cfg_text, 0)
+        __memset(cfg_now, 0, CFG_SIZE)
+        cfg_bad := 1
+    } else {
+        cstr_copy(cfg_text, cfg_other, CFG_MAX)
+        cfg_bad := cfg_parse(cfg_text, cfg_now)
+    }
+    if cfg_bad != 0 {
+        ser_puts("[NET] /etc/network: line ")
+        ser_dec(cfg_bad)
+        ser_puts(" makes no sense, so nothing in it counts")
+        ser_nl()
+    }
+    return 0
+}
+
+# === Saying What Happens ====================================================
+
+# Several ser_puts would be mixed with the lines of others, so a line is put
+# together first.
+proc net_say(text) {
+    alloc flags := hal_irq_save()
+    ser_puts("[NET] ")
+    ser_puts_cstr(text)
+    ser_nl()
+    hal_irq_restore(flags)
+    return kfree(text)
+}
+
+alloc NET_SAY_MAX       := 192
+
+proc cat_ip(text, ip) {
+    alloc at := cstr_len(text)
+    if at + 16 <= NET_SAY_MAX {
+        fmt_ip(text + at, ip)
+    }
+    return 0
+}
+
+proc cat_dec(text, n) {
+    alloc at := cstr_len(text)
+    if at + 24 <= NET_SAY_MAX {
+        fmt_dec(text + at, n)
+    }
+    return 0
+}
+
+proc cat_text(text, omg_s) {
+    return cstr_cat_omg(text, omg_s, NET_SAY_MAX)
+}
+
+# An Ethernet address that is one number, as in arp_rival.
+proc cat_mac(text, mac) {
+    alloc at := cstr_len(text)
+    if at + 24 <= NET_SAY_MAX {
+        __poke64(text + at + 18, 0)
+        alloc i := 0
+        alloc bytes := kcalloc(8)
+        if bytes != 0 {
+            loop i < 6 {
+                __poke8(bytes + i, __lsr(mac, 40 - i * 8) & 0xFF)
+                i += 1
+            }
+            fmt_mac(text + at, bytes)
+            kfree(bytes)
+        }
+    }
+    return 0
+}
+
+proc say_address(lease) {
+    alloc text := kcalloc(NET_SAY_MAX)
+    if text == 0 {
+        return 0
+    }
+    cat_text(text, "address ")
+    cat_ip(text, net_ip)
+    cat_text(text, " mask ")
+    cat_ip(text, net_mask)
+    cat_text(text, " gateway ")
+    cat_ip(text, net_gateway)
+    cat_text(text, " dns ")
+    cat_ip(text, net_dns)
+    if lease > 0 {
+        cat_text(text, " lease ")
+        cat_dec(text, lease)
+        cat_text(text, " s")
+    } else {
+        cat_text(text, " from /etc/network")
+    }
+    return net_say(text)
+}
+
+proc say_taken(ip) {
+    alloc text := kcalloc(NET_SAY_MAX)
+    if text == 0 {
+        return 0
+    }
+    cat_ip(text, ip)
+    cat_text(text, " is not used here, because ")
+    cat_mac(text, arp_rival)
+    cat_text(text, " has it")
+    return net_say(text)
+}
+
+# === The Address ============================================================
+
+# Whether another machine on this network has the address. This one must not have
+# any yet. Three questions in 0.6 seconds: RFC 5227 would wait for up to 7
+# seconds, at every start.
+proc addr_taken(ip) {
+    addr_state := ADDR_CHECKING
+    arp_rival := 0
+    arp_probe_ip := ip
+    sched_sleep(__umod(rng_next() & 0xFFFF, 10) + 1)
+    alloc tries := 0
+    loop tries < 3 and arp_rival == 0 {
+        net_acquire()
+        arp_send(1, 0, ip)
+        net_release()
+        alloc until := pit_ticks + 20
+        loop pit_ticks < until and arp_rival == 0 {
+            sched_sleep(2)
+        }
+        tries += 1
+    }
+    arp_probe_ip := 0
+    return arp_rival != 0
+}
+
+# Use the address that has just been checked.
+proc addr_use(ip, mask, gateway, dns) {
+    addr_rival := 0
+    addr_state := ADDR_OK
+    return ip_configure(ip, mask, gateway, dns)
+}
+
+proc addr_give_up(why) {
+    if net_ip != 0 {
+        ip_configure(0, 0, 0, 0)
+        ser_puts("[NET] address given up: ")
+        ser_puts(why)
+        ser_nl()
+    }
+    addr_state := ADDR_NONE
+    return 0
+}
+
+# Wait for this many ticks (-1: no limit), but no longer than until the file has
+# changed, or the link is gone if `link` is 1. Returns 0 in these cases.
+proc addr_wait(ticks, link) {
+    alloc until := pit_ticks + ticks
+    loop ticks < 0 or pit_ticks < until {
+        if cfg_changed() != 0 or (link != 0 and net_link_up() == 0) {
+            return 0
+        }
+        if arp_rival != 0 and arp_rival != addr_rival and pit_ticks >= addr_said + 1000 {
+            # It was switched on later than we, or off when we asked. We stay:
+            # anybody can claim an address, and whoever could take it from us
+            # like that could cut us off.
+            addr_rival := arp_rival
+            addr_said := pit_ticks
+            alloc text := kcalloc(NET_SAY_MAX)
+            if text != 0 {
+                cat_mac(text, arp_rival)
+                cat_text(text, " uses our address too")
+                net_say(text)
+            }
+        }
+        sched_sleep(50)
+    }
+    return 1
+}
+
+# Use the address in the file for as long as it is there.
+proc addr_by_hand() {
+    alloc ip := __peek64(cfg_now + CFG_IP)
+    loop net_link_up() == 0 {
+        if cfg_changed() != 0 {
+            return 0
+        }
+        sched_sleep(20)
+    }
+    if addr_taken(ip) != 0 {
+        addr_state := ADDR_TAKEN
+        say_taken(ip)
+        return addr_wait(1000, 1)
+    }
+    loop __peek64(cfg_now + CFG_IP) == ip {
+        # Again without a check when only the rest has changed, or the cable was
+        # out for a while, so that connections live on.
+        addr_use(ip, __peek64(cfg_now + CFG_MASK), __peek64(cfg_now + CFG_GATEWAY), __peek64(cfg_now + CFG_DNS))
+        say_address(0)
+        addr_wait(-1, 1)
+        loop net_link_up() == 0 and cfg_changed() == 0 {
+            sched_sleep(20)
+        }
+        if cfg_changed() != 0 {
+            cfg_take()
+        }
+    }
+    return addr_give_up("/etc/network has changed")
+}
+
+proc daemon_address() {
+    cfg_now := kcalloc(CFG_SIZE)
+    cfg_text := kcalloc(CFG_MAX)
+    cfg_other := kcalloc(CFG_MAX)
+    if cfg_now == 0 or cfg_text == 0 or cfg_other == 0 or dhcp_init() == 0 {
+        return 0
+    }
+    cfg_due := pit_ticks                    # read it at once
+    loop 1 {
+        if cfg_changed() != 0 {
+            cfg_take()
+        }
+        if __peek64(cfg_now + CFG_IP) != 0 {
+            addr_by_hand()
+        } elif net_link_up() == 0 {
+            addr_state := ADDR_NONE
+            sched_sleep(20)
+        } elif dhcp_acquire() != 0 {
+            dhcp_keep()
+        }
+    }
+    return 0
+}
+
+# === For Programs ===========================================================
+
+# What /proc/net/status says: a word and its value on each line. Returns the
+# length. `text` has NET_STATUS_MAX bytes of zeros.
+alloc NET_STATUS_MAX    := 512
+
+proc status_line(text, name) {
+    if __peek8(text) != 0 {
+        cstr_cat_omg(text, "\n", NET_STATUS_MAX)
+    }
+    cstr_cat_omg(text, name, NET_STATUS_MAX)
+    return text + cstr_len(text)
+}
+
+proc net_status(text) {
+    if net_present == 0 {
+        status_line(text, "card none")
+        cstr_cat_omg(text, "\n", NET_STATUS_MAX)
+        return cstr_len(text)
+    }
+    status_line(text, "card ")
+    cstr_cat_omg(text, net_model, NET_STATUS_MAX)
+    fmt_mac(status_line(text, "mac "), net_mac)
+    if net_link_up() != 0 {
+        status_line(text, "link up")
+    } else {
+        status_line(text, "link down")
+    }
+    if cfg_now != 0 {
+        if __peek64(cfg_now + CFG_IP) != 0 {
+            status_line(text, "from file")
+        } else {
+            status_line(text, "from dhcp")
+        }
+    }
+    if addr_state == ADDR_NONE     { status_line(text, "state none") }
+    if addr_state == ADDR_ASKING   { status_line(text, "state asking") }
+    if addr_state == ADDR_CHECKING { status_line(text, "state checking") }
+    if addr_state == ADDR_TAKEN    { status_line(text, "state taken") }
+    if addr_state == ADDR_OK       { status_line(text, "state ok") }
+    if net_ip != 0 {
+        alloc at := status_line(text, "address ")
+        at += fmt_ip(at, net_ip)
+        __poke8(at, 47)
+        alloc bits := 0
+        loop ((net_mask << bits) & 0x80000000) != 0 {
+            bits += 1
+        }
+        fmt_dec(at + 1, bits)
+        if net_gateway != 0 { fmt_ip(status_line(text, "gateway "), net_gateway) }
+        if net_dns != 0 { fmt_ip(status_line(text, "dns "), net_dns) }
+        if __peek64(cfg_now + CFG_IP) == 0 {
+            fmt_dec(status_line(text, "lease "), __udiv(max2(dhcp_expires - pit_ticks, 0), pit_hz))
+        }
+    }
+    if arp_rival != 0 {
+        alloc at := status_line(text, "rival ")
+        cat_mac(at, arp_rival)
+    }
+    if cfg_bad != 0 {
+        fmt_dec(status_line(text, "error line "), cfg_bad)
+    }
+    cstr_cat_omg(text, "\n", NET_STATUS_MAX)
+    return cstr_len(text)
+}
+
+# === Self-Test ==============================================================
+
+proc st_cfg(omg_s, bad, ip, mask, gateway, dns) {
+    alloc out := kcalloc(CFG_SIZE)
+    if out == 0 {
+        return 0
+    }
+    alloc ok := cfg_parse(omg_cstr(omg_s), out) == bad
+    if __peek64(out + CFG_IP) != ip or __peek64(out + CFG_MASK) != mask or __peek64(out + CFG_GATEWAY) != gateway or __peek64(out + CFG_DNS) != dns {
+        ok := 0
+    }
+    kfree(out)
+    return ok
+}
+
+proc net_selftest_config() {
+    alloc ok := st_cfg("", 0, 0, 0, 0, 0)
+    ok := ok and st_cfg("# nothing\n\n   # here\r\n", 0, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.3/8\ngateway 10.255.255.254\ndns 9.9.9.9", 0, 0x0A010203, 0xFF000000, 0x0AFFFFFE, 0x09090909)
+    ok := ok and st_cfg("\t dns 9.9.9.9 # first\r\n address\t192.168.1.6/30#x\n", 0, 0xC0A80106, 0xFFFFFFFC, 0, 0x09090909)
+    ok := ok and st_cfg("address dhcp\ndns 1.2.3.4\n", 0, 0, 0, 0, 0x01020304)
+    ok := ok and st_cfg("address 10.1.2.3", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("\naddress 10.1.2.3/31", 2, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.3/0", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.3/24x", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.3/24 25", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.256/24", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.255/24", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.0/24", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 127.0.0.1/8", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 224.0.0.1/8", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("adress 10.1.2.3/24", 1, 0, 0, 0, 0)
+    # A gateway in another network, our own address, and one without an address.
+    ok := ok and st_cfg("gateway 10.1.3.1\naddress 10.1.2.3/24", 1, 0, 0, 0, 0)
+    ok := ok and st_cfg("address 10.1.2.3/24\ngateway 10.1.2.3", 2, 0, 0, 0, 0)
+    ok := ok and st_cfg("address dhcp\ngateway 10.1.2.1", 2, 0, 0, 0, 0)
+    ok := ok and st_cfg("dns 10.1.2.1111111111111111111111111111111111111111", 1, 0, 0, 0, 0)
+    return ok
+}

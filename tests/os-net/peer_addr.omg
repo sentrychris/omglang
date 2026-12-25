@@ -1,0 +1,204 @@
+;;;omg
+# A network where somebody else uses the same address (RFC 5227), and a machine
+# whose address is set in /etc/network. Prints "ok <check>" or
+# "FAIL <check>: <what happened>", and "done" at the end. tests/os-net.sh types
+# the commands: a line "now <step>" says when, and the file <args[1]>.<step> is
+# there when it has finished.
+
+import "wire.omg" as w
+
+alloc FIXED := 0xC0A8073C           # 192.168.7.60, in /etc/network
+alloc GRANTED := 0xC0A80733         # 192.168.7.51, what DHCP hands out first
+alloc SECOND := 0xC0A80734          # and then
+alloc ME := 0xC0A80701              # 192.168.7.1: router and DHCP server
+alloc ROUTER := 0xC0A80702          # another router
+alloc FAR := 0x08080404
+alloc ALL := 0xFFFFFFFF
+alloc RIVAL_MAC := to_bytes([2, 6, 6, 6, 6, 6])
+alloc NO_MAC := bytes_repeat(0, 6)
+
+alloc net := w.listen(20000)
+net.me.answers_for := [ME]
+
+proc check(name, good, detail) {
+    if good {
+        emit f"ok {name}"
+    } else {
+        emit f"FAIL {name}: {detail}"
+    }
+    return good
+}
+
+proc done(step) {
+    return file_exists(f"{args[1]}.{step}")
+}
+
+# What the machine asks before it uses an address.
+proc is_probe(r, ip) {
+    return r.kind == "arp" and r.op == 1 and r.sip == 0 and r.tip == ip
+}
+
+# How it tells everybody that it has one.
+proc is_claim(r, ip) {
+    return r.kind == "arp" and r.sip == ip and r.tip == ip
+}
+
+proc rival_says(op, sip, tip) {
+    return net.send(w.eth(w.ALL_MAC, RIVAL_MAC, w.T_ARP, w.arp(op, RIVAL_MAC, sip, NO_MAC, tip)))
+}
+
+proc ping(src, dst) {
+    net.send_ip(w.ip(src, dst, w.P_ICMP, w.icmp(8, 0, 9, 1, w.pattern(32, 1))))
+    return none
+}
+
+proc answers(dst) {
+    ping(ME, dst)
+    return net.expect(proc(r) { return r.kind == "icmp" and r.op == 0 and r.id == 9 and r.sip == dst }, 1500) != none
+}
+
+# Three questions, nobody answers, and then it says that it has the address.
+proc test_free(name, ip, first) {
+    alloc probes := first
+    alloc early := 0
+    alloc r := none
+    loop true {
+        r := net.expect(proc(r) { return is_probe(r, ip) or is_claim(r, ip) or (r.kind != "arp" and r.sip == ip) }, 15000)
+        if r == none or r.kind != "arp" {
+            break
+        }
+        if is_claim(r, ip) {
+            break
+        }
+        probes += 1
+    }
+    check(f"{name}: asks three times whether it is in use", probes == 3, f"{probes} times")
+    check(f"{name}: then tells everybody", r != none and is_claim(r, ip) and r.dst == w.ALL_MAC, "something else came first, or nothing")
+    r := net.expect(proc(r) { return is_claim(r, ip) }, 4000)
+    check(f"{name}: twice", r != none, "only once")
+    check(f"{name}: and uses it", answers(ip), "no answer to a ping")
+    return none
+}
+
+proc dhcp_question(type, ms) {
+    alloc r := net.expect(proc(r) {
+        return r.kind == "udp" and r.dport == 67 and w.dhcp_options(r.data)["53"][0] == type
+    }, ms)
+    if r != none {
+        r.opt := w.dhcp_options(r.data)
+        r.xid := w.r32(r.data, 4)
+        r.held := w.r32(r.data, 12)
+    }
+    return r
+}
+
+proc test_fixed() {
+    # The address in the file. No DHCP, and somebody has it.
+    alloc r := net.expect(proc(r) { return r.kind == "arp" or r.kind == "udp" }, 20000)
+    if not check("asks first whether somebody has the address in /etc/network", r != none and is_probe(r, FIXED) and r.dst == w.ALL_MAC, "something else came first, or nothing") {
+        return false
+    }
+    net.me.os_mac := r.src
+    rival_says(2, FIXED, FIXED)
+    emit "now taken"
+    # The same answer as long as the test wants to look at the machine.
+    alloc used := 0
+    loop not done("taken") {
+        r := net.recv(100)
+        if r != none {
+            if is_probe(r, FIXED) {
+                rival_says(2, FIXED, FIXED)
+            } elif r.kind != "arp" or r.sip != 0 {
+                used += 1
+            }
+        }
+    }
+    check("does not use an address that somebody has", used == 0, f"{used} packets")
+    test_free("the address in /etc/network", FIXED, 0)
+    return true
+}
+
+proc test_claims() {
+    # Somebody takes it later.
+    rival_says(1, FIXED, FIXED)
+    alloc r := net.expect(proc(r) { return is_claim(r, FIXED) }, 1000)
+    check("contradicts whoever claims its address", r != none, "said nothing")
+    rival_says(2, FIXED, FIXED)
+    rival_says(1, FIXED, FIXED)
+    r := net.expect(proc(r) { return is_claim(r, FIXED) }, 1500)
+    check("but not every time", r == none, "answered each claim")
+    check("and keeps the address", answers(FIXED), "no answer to a ping")
+    return none
+}
+
+# Only the gateway is another one: that must not interrupt anything.
+proc test_gateway() {
+    net.me.answers_for := []
+    emit "now gateway"
+    alloc probes := 0
+    alloc r := none
+    alloc until := time_ms() + 20000
+    loop r == none and time_ms() < until {
+        ping(FAR, FIXED)
+        alloc q := net.recv(300)
+        if q != none and q.kind == "arp" and q.op == 1 {
+            if q.sip == 0 {
+                probes += 1
+            } elif q.tip == ME {
+                net.send(w.eth(q.src, w.PEER_MAC, w.T_ARP, w.arp(2, w.PEER_MAC, ME, q.smac, q.sip)))
+            } elif q.tip == ROUTER {
+                r := q
+            }
+        }
+    }
+    check("another gateway counts at once, without a new check of the address", r != none and probes == 0, f"{probes} checks, or the old one is still used")
+    net.me.answers_for := [ME, ROUTER]
+    return none
+}
+
+proc test_decline() {
+    emit "now dhcp"
+    alloc ip := GRANTED
+    loop ip <= SECOND {
+        alloc q := dhcp_question(1, 25000)
+        if q == none {
+            return check("asks by DHCP when it is told to", false, "no DHCPDISCOVER")
+        }
+        alloc options := w.lease_options(ME, 86400, 43200, 75600)
+        net.send_ip(w.ip(ME, ip, w.P_UDP, w.udp(ME, ip, 67, 68, w.dhcp_answer(ME, q, q.xid, 2, ip, options))))
+        q := dhcp_question(3, 5000)
+        if q == none {
+            return check("asks by DHCP when it is told to", false, "no DHCPREQUEST")
+        }
+        net.send_ip(w.ip(ME, ip, w.P_UDP, w.udp(ME, ip, 67, 68, w.dhcp_answer(ME, q, q.xid, 5, ip, options))))
+        if ip == GRANTED {
+            check("asks by DHCP when it is told to", true, "")
+            alloc r := net.expect(proc(r) { return is_probe(r, GRANTED) }, 3000)
+            check("checks an address from DHCP too", r != none, "no question")
+            # Somebody who would like to have it as well, and asked first.
+            rival_says(1, 0, GRANTED)
+            r := dhcp_question(4, 3000)
+            check("tells the server when somebody has it", r != none and r.opt["50"] == w.be32(GRANTED) and r.opt["54"] == w.be32(ME) and r.dip == ALL and r.sip == 0 and r.held == 0, "no or a wrong DHCPDECLINE")
+        }
+        ip += 1
+    }
+    test_free("another address from DHCP", SECOND, 0)
+    return none
+}
+
+proc test_release() {
+    emit "now fixed"
+    alloc r := dhcp_question(7, 20000)
+    check("gives an address back that it no longer needs", r != none and r.held == SECOND and r.dip == ME and r.dst == w.PEER_MAC and r.opt["54"] == w.be32(ME), "no or a wrong DHCPRELEASE")
+    test_free("an address typed in the terminal", FIXED, 0)
+    check("and the old one is not used any more", not answers(SECOND), "it still answers")
+    return none
+}
+
+if test_fixed() {
+    test_claims()
+    test_gateway()
+    test_decline()
+    test_release()
+}
+emit "done"
