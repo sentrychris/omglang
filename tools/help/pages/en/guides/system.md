@@ -13,7 +13,7 @@ happened.
 - `/tmp`: for a moment; it is empty after each start
 - `/proc`, `/dev`: not on the disk: what the system says of itself, and the devices
 
-An update replaces `/bin` and `/usr`. `/home`, `/etc`, `/opt` and `/var` stay.
+An [update](../commands/omg-update.md) replaces `/bin` and `/usr`. `/home`, `/etc`, `/opt` and `/var` stay.
 
 ## Services
 
