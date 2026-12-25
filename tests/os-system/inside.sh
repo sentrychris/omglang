@@ -25,7 +25,7 @@ if [ -d "/media/ADAS_STICK" ]; then
     ls -ld "/media/ADAS_STICK" >> /check/stick
 fi
 
-until_said 'textbox "Search" \[focused\]'
+until_said 'textbox "Search" = \(set\|ins\)'
 say launcher
 
 until_said 'button "Settings" \[open\]'

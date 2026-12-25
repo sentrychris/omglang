@@ -149,10 +149,10 @@ oss_start bios "${oss_stick[@]}" -device intel-hda -device hda-output,audiodev=s
 oss_check login "a new system asks who uses it"
 oss_keys a d a tab tab e n g i n e tab e n g i n e ret
 oss_check desktop "the first user gets a desktop"
-oss_keys meta_l
-oss_check launcher "a key opens the launcher"
-oss_keys s e t t ret
-oss_check settings "a few letters and Enter start a program"
+oss_keys meta_l s e t
+oss_check launcher "a key opens the launcher, and what is typed at once is for it"
+oss_keys t ret
+oss_check settings "Enter starts the program that was found"
 oss_check editor "the editor opens a file"
 oss_keys w r i t t e n spc shift-h e r e ret ctrl-s
 oss_check saved "what is typed there is saved"
