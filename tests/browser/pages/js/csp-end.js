@@ -1,5 +1,5 @@
-// The page that csp.html leads to. Its rules came in two headers; those in
-// its body do not count.
+// The page that csp.html leads to. Its rules came in two headers, and in a
+// <meta> that a script wrote into its head; those in its body do not count.
 var OWN = "http://www.example.com", refused = [], me = document.currentScript, p = document.getElementById("p");
 document.addEventListener("securitypolicyviolation", function (e) {
   refused.push(e.effectiveDirective + " " + e.blockedURI.replace(/\?.*/, "") + " " + e.originalPolicy.split(";").length);
@@ -36,14 +36,29 @@ window.addEventListener("load", async function () {
   p.style.marginLeft = "12px";
   var copy = document.body.appendChild(p.cloneNode(true));
   console.log("copy | " + getComputedStyle(copy).marginLeft + " | " + copy.style.marginLeft);
+  refused = [];
+  // a nonce goes with its attribute
+  var style = document.createElement("style");
+  function top(text) { style.textContent = "#p{margin-top:" + text + "}"; return getComputedStyle(p).marginTop; }
+  style.setAttribute("nonce", "s1");
+  document.head.appendChild(style);
+  var tops = [style.nonce, style.getAttribute("nonce"), top("3px")];
+  style.removeAttribute("nonce");
+  tops.push(style.nonce, top("4px"));
+  style.setAttribute("nonce", "a!");
+  tops.push(style.nonce, top("5px"));
+  await wait();
+  console.log("nonces | " + tops.join(" | ") + " | " + Array.from(new Set(refused)).join(", "));
+  refused = [];
   // rules that a script adds count from then on
   await fetch(OWN + "/say/before");
-  var meta = document.createElement("meta");
+  var meta = document.head.appendChild(document.createElement("meta"));
   meta.httpEquiv = "Content-Security-Policy";
   meta.content = "connect-src " + OWN + "/heard";
-  document.head.appendChild(meta);
   await fetch(OWN + "/say/after").catch(function (e) { console.log("after | " + e.name); });
   document.querySelector("button").click();
+  await wait();
+  document.body.appendChild(document.createElement("img")).src = "/say/picture";
   await wait();
   console.log("at last | " + refused.sort().join(", "));
   console.log((await (await fetch("/heard")).text()).replace(/\?.*/gm, "").replace(/^/gm, "> "));

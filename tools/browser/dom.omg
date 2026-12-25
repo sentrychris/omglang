@@ -445,6 +445,9 @@ proc touched(parent) {
     restyle(parent)
     if parent.t == 1 {
         css.number_kids(parent)
+        if parent.tag == "script" {
+            wake_script(parent)
+        }
     } elif parent.t == 9 {
         for k in parent.kids {
             if k.t == 1 {
@@ -453,6 +456,21 @@ proc touched(parent) {
         }
     }
     return true
+}
+
+# A script that stands in the page and had nothing to run is given something.
+proc wake_script(node) {
+    if not has_key(node, "ran") and not has_key(node, "parsed") and is_connected(node) {
+        notice(node, true)
+    }
+}
+
+# The rules in a <meta> that a script put into the head, or changed there.
+proc hear_meta(node) {
+    alloc parent := parent_of(node)
+    if parent != false and parent.t == 1 and parent.tag == "head" and is_connected(node) {
+        csp.add(csp.of_meta(node), true)
+    }
 }
 
 # Something in the subtree that matters beyond the tree itself: a
@@ -464,15 +482,14 @@ proc notice(node, added) {
     alloc tag := node.tag
     if added {
         csp.hide_nonce(node)
-        if tag == "meta" and PARENT[node.nid] >= 0 and NODES[PARENT[node.nid]].t == 1 and NODES[PARENT[node.nid]].tag == "head" {
-            csp.add(csp.of_meta(node), true)
+        if tag == "meta" {
+            hear_meta(node)
         }
     }
     if tag == "style" or tag == "link" {
         SHEETS := true
     } elif tag == "script" {
-        if added and has_key(node, "ran") == false {
-            node.ran := true
+        if added and starts(node) {
             if has_key(node.attrs, "src") {
                 append(TASKS, [0, node])
             } else {
@@ -844,6 +861,13 @@ proc collect(node, tag, cls, out) {
 
 proc set_attr(node, name, value) {
     node.attrs[name] := value
+    if name == "nonce" {
+        node.nonce := value
+    } elif node.tag == "meta" and (name == "http-equiv" or name == "content") {
+        hear_meta(node)
+    } elif node.tag == "script" and name == "src" {
+        wake_script(node)
+    }
     DIRTY := true
     restyle_around(node)
     VERSION := VERSION + 1
@@ -865,6 +889,9 @@ proc remove_attr(node, name) {
         return false
     }
     dict_delete(node.attrs, name)
+    if name == "nonce" {
+        node.nonce := ""
+    }
     DIRTY := true
     restyle_around(node)
     VERSION += 1
@@ -1212,9 +1239,6 @@ proc sub_object(h, node, key, cls) {
 proc g_nonce(h, node) { return csp.plain_nonce(node) }
 
 proc s_nonce(h, node, v) {
-    if has_key(node.attrs, "nonce") {
-        node.attrs["nonce"] := ""
-    }
     node.nonce := to_str(v)
 }
 
@@ -3446,6 +3470,10 @@ proc n_get_elements_by_name(this, args) {
 
 # document.write(): what is written goes where the script that
 # writes it stands, or at the end of the body.
+# What the body began with when a script in the head first wrote something
+# that belongs there: a node, or false for an empty body.
+alloc BODY_FROM := none
+
 proc n_write(this, args) {
     alloc text := ""
     for a in args {
@@ -3462,18 +3490,37 @@ proc n_write(this, args) {
         if ref != false and PARENT[ref.nid] != parent.nid {
             ref := false
         }
-        if parent.t != 1 or parent.tag == "head" or parent.tag == "html" {
-            parent := DOC.body
-            ref := false
-        }
     }
     if parent == false {
         return U
     }
-    for n in fragment_nodes(text, parent.tag, "parsed") {
+    alloc nodes := fragment_nodes(text, parent.t == 1 and not (parent.tag in ["head", "html"]) ? parent.tag : "body", "parsed")
+    for n in nodes {
+        if parent.t != 1 or parent.tag == "html" or parent.tag == "head" and not for_head(n) {
+            # the body begins with this, before what stands in it
+            parent := DOC.body
+            if parent == false {
+                return U
+            }
+            if BODY_FROM == none {
+                BODY_FROM := length(parent.kids) > 0 ? parent.kids[0] : false
+            }
+            ref := BODY_FROM
+            if ref != false and PARENT[ref.nid] != parent.nid {
+                ref := false
+            }
+        }
         insert_before(parent, n, ref)
     }
     return U
+}
+
+# May this stay in the head of a page?
+proc for_head(node) {
+    if node.t == 3 {
+        return u.trim(node.text) == ""
+    }
+    return node.t == 8 or node.tag in ["base", "link", "meta", "noscript", "script", "style", "template", "title"]
 }
 
 proc n_import_node(this, args) {
@@ -6293,6 +6340,24 @@ proc script_runs(node) {
     return lang == "" or u.starts_with(lang, "javascript") or lang == "jscript" or lang == "ecmascript"
 }
 
+# Is it this script's turn, the one it gets? One without anything in it,
+# or of a kind that is not known, keeps its turn: pages change such scripts
+# (or copies of them) into real ones later.
+proc starts(node) {
+    if has_key(node, "ran") {
+        return false
+    }
+    if script_runs(node) == false or not has_key(node.attrs, "src") and u.trim(html.text_of(node)) == "" {
+        # what becomes of it now is the work of a script
+        if has_key(node, "parsed") {
+            dict_delete(node, "parsed")
+        }
+        return false
+    }
+    node.ran := true
+    return true
+}
+
 # Old pages hide their scripts from browsers that know none: the
 # text starts with "<!--", which JavaScript takes for a comment.
 proc unhide(text) {
@@ -6317,9 +6382,6 @@ proc unhide(text) {
 # Run the script of a <script> element: fetched when it names a
 # file, its own text otherwise.
 proc run_script_node(node, later) {
-    if script_runs(node) == false {
-        return false
-    }
     alloc bytes := bytes_repeat(0, 0)
     alloc name := ""
     alloc external := has_key(node.attrs, "src")
@@ -6380,10 +6442,9 @@ proc run_script_node(node, later) {
 # somewhere else).
 proc run_scripts(stop) {
     for node in collect(DOC, "script", [], []) {
-        if has_key(node, "ran") or is_connected(node) == false {
+        if is_connected(node) == false or starts(node) == false {
             continue
         }
-        node.ran := true
         run_script_node(node, false)
         if stop() {
             return false
@@ -7580,6 +7641,7 @@ proc attach(doc, address, base, host) {
     TASK_AT := 0
     READY := "loading"
     CURRENT_SCRIPT := false
+    BODY_FROM := none
     FOCUS := false
     HIST := [[address, 0]]
     HIST_AT := 0

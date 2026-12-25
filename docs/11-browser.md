@@ -706,7 +706,7 @@ JavaScript engine. Nothing in it needs the network or a screen.
   Python's `cryptography` package.
 - **Sites**: 191 rules about who owns a name and what a page may have
   (`tests/browser/rules.txt`), 151 series of visits that set cookies in
-  odd ways (`cookies.txt`), 180 lists of sources from which a page may
+  odd ways (`cookies.txt`), 198 lists of sources from which a page may
   have pictures (`sources.txt`), and a page that asks its own site and two
   others for everything in some ninety ways (`pages/js/sites.html`). What
   its scripts get and what the servers hear are the same 226 lines as
