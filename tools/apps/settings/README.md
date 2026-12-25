@@ -16,6 +16,7 @@ mouse button on the background.
 | Look (`look`) | Light or dark, the size of everything from 100 % to 300 % or what suits the screen, a colour or a picture for the background |
 | Accessibility (`access`) | Few and strong colours, the magnifier, the [screen reader](../../desktop/reader/) with the speed and height of its voice, and [help for hands](../../desktop/README.md#settings): Shift, Ctrl and Alt one after the other, the number pad as a mouse, keys that bounce |
 | Keyboard (`keys`) | What is printed on the keys ([116 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
+| Language (`language`) | One of [18 languages](../../lang/README.md), each called what it calls itself, and how dates and numbers are written in it |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. With an adapter for them, also the [wireless networks](../../wifi/README.md). Only on OMG OS |
 | People (`people`) | Another name and password for yourself, who uses the computer, and who may change the system. Only where the [login service](../../login/) runs |
@@ -24,7 +25,8 @@ mouse button on the background.
 | This computer (`about`) | The system, the processor, the memory, and since when it is on |
 
 A change counts at once. It is written to `~/.config/omg/desktop.toml`,
-where the window server and the shell see it within a second. The rest
+where the window server and the shell see it within a second. (Other
+programs take a new language when they are started again.) The rest
 of that file stays as it is, with its comments, and when somebody changes
 it by hand, this window shows that too. If the file is written in a way
 that the program does not know, it says so and leaves it alone.

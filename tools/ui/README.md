@@ -312,9 +312,6 @@ again. [`drag.omg`](drag.omg) says the rest.
 - Chinese, Japanese, Korean, Vietnamese and Amharic are written with
   [input methods](../typing/README.md) of our own; those of other desktops
   are not used.
-- Text in Arabic and Hebrew runs from right to left (page "Languages" of
-  the gallery), but the window around it does not: menus, lists and rows
-  of buttons begin at the left.
 - On Windows, and with `OMG_WINDOW=runtime`, the user cannot be asked
   "Save first?" when they close the window, and things are dragged only
   inside one window.
