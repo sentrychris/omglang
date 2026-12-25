@@ -1204,8 +1204,15 @@ function _need_fs(name) {
     }
 }
 
+const _omg_separator = typeof process !== 'undefined' && process.platform === 'win32' ? '\\' : '/';
+
+function _omg_path_arg(path, name) {
+    _need_fs(name);
+    if (typeof path !== 'string') omg_panic('TypeError', name + '() expects a path');
+}
+
 function omg_read_file(path) {
-    _need_fs('read_file');
+    _omg_path_arg(path, 'read_file');
     try {
         return _omg_fs.readFileSync(path, 'utf8');
     } catch (e) {
@@ -1217,28 +1224,35 @@ function omg_read_file(path) {
 }
 
 function omg_file_exists(path) {
-    _need_fs('file_exists');
+    _omg_path_arg(path, 'file_exists');
     return _omg_fs.existsSync(path);
 }
 
 function omg_is_dir(path) {
-    _need_fs('is_dir');
+    _omg_path_arg(path, 'is_dir');
     try { return _omg_fs.statSync(path).isDirectory(); } catch (_e) { return false; }
 }
 
 function omg_read_dir(path) {
-    _need_fs('read_dir');
+    _omg_path_arg(path, 'read_dir');
     try {
         return _omg_fs.readdirSync(path).sort().filter(n => n !== '.' && n !== '..');
-    } catch (_e) {
-        return [];
+    } catch (e) {
+        omg_panic('ValueError', "cannot read the directory '" + path + "': " + ((e && e.code) || 'error'));
     }
 }
 
 function omg_make_dir(path) {
-    _need_fs('make_dir');
-    try { _omg_fs.mkdirSync(path, { recursive: true }); return true; }
-    catch (_e) { return false; }
+    _omg_path_arg(path, 'make_dir');
+    // Not with { recursive: true }: that never ends where nothing can be
+    // made, such as in /proc.
+    for (let at = 1; at <= path.length; at++) {
+        if (at < path.length && path[at] !== '/' && path[at] !== _omg_separator) continue;
+        try { _omg_fs.mkdirSync(path.slice(0, at)); }
+        catch (_e) { /* it may be there already, which is seen at the end */ }
+    }
+    if (!omg_is_dir(path)) omg_panic('ValueError', "cannot make the directory '" + path + "'");
+    return true;
 }
 
 // chmod(path, mode): set a file's permission bits.
@@ -1375,11 +1389,18 @@ function _omg_own_stream(own, path, mode, binary) {
     return BigInt(fd);
 }
 
+// The open file of a handle.
+function _omg_file_of(handle, name) {
+    if (typeof handle !== 'bigint') omg_panic('TypeError', name + '() expects a file handle');
+    const h = _omg_handles.get(Number(handle));
+    if (!h) omg_panic('ValueError', 'invalid file handle');
+    return h;
+}
+
 // file_read(handle) reads everything that remains; file_read(handle,
 // max) at most max bytes, fewer only when the file ends first.
 function omg_file_read(handle, max) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
+    const h = _omg_file_of(handle, 'file_read');
     if (!h.mode.startsWith('r') && !h.mode.endsWith('+')) omg_panic('ValueError', 'file_read: the file was not opened to read');
     let end = h.buf.length;
     if (max !== undefined) {
@@ -1563,8 +1584,7 @@ function omg_umask(mask) {
 }
 
 function omg_file_write(handle, data) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
+    const h = _omg_file_of(handle, 'file_write');
     if (h.mode === 'r' || h.mode === 'rb') omg_panic('ValueError', 'file_write: the file was not opened to write');
     let chunk;
     if (h.binary) {
@@ -1603,29 +1623,26 @@ function omg_file_write(handle, data) {
 }
 
 function omg_file_close(handle) {
-    const fd = Number(omg_as_int(handle));
-    const h = _omg_handles.get(fd);
-    if (!h) omg_panic('ValueError', 'invalid file handle');
+    const h = _omg_file_of(handle, 'file_close');
     if (h.mode !== 'r' && h.mode !== 'rb' && h.own === undefined) {
         try { _omg_fs.writeFileSync(h.path, h.buf); }
         catch (_e) { omg_panic('ValueError', 'cannot write ' + h.path + ': ' + _e.message); }
     }
-    _omg_handles.delete(fd);
+    _omg_handles.delete(Number(handle));
     return null;
 }
 
 function omg_file_seek(handle, offset) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
-    const off = Number(omg_as_int(offset));
+    const h = _omg_file_of(handle, 'file_seek');
+    if (typeof offset !== 'bigint') omg_panic('TypeError', 'file_seek() expects (handle: int, offset: int)');
+    const off = Number(offset);
     if (off < 0) omg_panic('ValueError', 'file_seek() expects a non-negative offset');
     h.pos = off;
     return BigInt(off);
 }
 
 function omg_file_tell(handle) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
+    const h = _omg_file_of(handle, 'file_tell');
     return BigInt(h.pos);
 }
 

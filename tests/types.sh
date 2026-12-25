@@ -1,0 +1,74 @@
+#!/bin/bash
+# Types that are written in a program, and what `omg --check` finds out
+# about kinds of values without running it (src/types.omg). What a type
+# does while a program runs is in tests/conformance/types.omg.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+section "Types: omg --check"
+
+# Each line of wrong.omg that is marked is reported, in the words beside
+# it, and no other line.
+types_said=$("$OMG_NATIVE" --check tests/types/wrong.omg 2>&1 | tr -d '\r' \
+    | sed 's/^File .*", line \([0-9]*\): /\1 /' | sort -n -u)
+types_want=$(tr -d '\r' < tests/types/wrong.omg | grep -n '    # ' | grep -v '# nothing: ' \
+    | sed 's/^\([0-9]*\):.*    # /\1 /')
+assert_eq "every mistake in tests/types/wrong.omg, and nothing else" "$types_want" "$types_said"
+"$OMG_NATIVE" --check tests/types/wrong.omg >/dev/null 2>&1
+assert_eq "a wrong type makes --check fail" 1 $?
+
+# Real programs are right, so there is nothing to say about them.
+types_said=""
+for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg \
+    $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
+    types_said+=$("$OMG_NATIVE" --check "$types_file" 2>&1 | head -3)
+done
+assert_eq "nothing about the programs in this repository" "" "$types_said"
+
+section "Types: the tables behind it"
+
+# What operators and builtins take, against what they do take.
+types_tables="tests/types/tables.omg"
+types_answer="tables: 1274 compared, 0 wrong"
+assert_eq "as machine code" "$types_answer" "$("$OMG_NATIVE" $types_tables README.md 2>&1 | tr -d '\r')"
+assert_eq "on the VM" "$types_answer" "$("$OMG_NATIVE" --vm $types_tables README.md 2>&1 | tr -d '\r')"
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js $types_tables "$TMPDIR_TEST/tables.js" >/dev/null
+    assert_eq "as JavaScript" "$types_answer" "$(node "$TMPDIR_TEST/tables.js" README.md 2>&1 | tr -d '\r')"
+fi
+
+section "Types: tail calls"
+
+# A call in a `return` is still a tail call where the result cannot be of
+# another type, and is none where it has to be tested.
+cat > "$TMPDIR_TEST/tail.omg" <<'EOF'
+;;;omg
+proc count(n: Int, so_far: Int): Int {
+    if n == 0 {
+        return so_far
+    }
+    return count(n - 1, so_far + 1)
+}
+proc text(n) {
+    return n > 0 ? n : "none"
+}
+proc number(n): Int {
+    return text(n)
+}
+emit count(200000, 0)
+emit number(3)
+try {
+    emit number(0)
+} except err {
+    emit err
+}
+EOF
+types_want="200000
+3
+TypeError: the result of number() must be Int, not String"
+assert_eq "as machine code" "$types_want" "$("$OMG_NATIVE" "$TMPDIR_TEST/tail.omg" 2>&1 | tr -d '\r')"
+assert_eq "on the VM" "$types_want" "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/tail.omg" 2>&1 | tr -d '\r')"

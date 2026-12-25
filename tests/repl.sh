@@ -135,6 +135,32 @@ hello" \
 emit "hello"
 quit')"
 
+# After an error in a proc the next line is at the top level again.
+assert_eq "an error in a proc leaves the proc" "Traceback (most recent call last):
+  File \"<repl>\", line 2, in <top-level>
+  File \"<repl>\", line 3, in inner
+ZeroDivisionError: integer division or modulo by zero
+Traceback (most recent call last):
+  File \"<repl>\", line 2, in <top-level>
+UndefinedIdentError: held" \
+    "$(run_repl 'proc inner(held) {
+    return 1 // held
+}
+inner(0)
+emit held
+quit')"
+
+# A variable keeps its type from one line to the next.
+assert_eq "a type holds on later lines" "Traceback (most recent call last):
+  File \"<repl>\", line 2, in <top-level>
+TypeError: n must be Int, not String
+4" \
+    "$(run_repl 'alloc n: Int := 3
+n := "a"
+n := 4
+emit n
+quit')"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG

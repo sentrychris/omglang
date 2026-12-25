@@ -142,6 +142,11 @@ bad_program "duplicate class member"     'class A { alloc x := 1\nproc x() {} }\
 bad_program "duplicate top-level class"  'class A {}\nclass A {}\n'             "already declared"
 bad_program "invalid stmt in class body" 'class A { emit 1 }\n'                 "Only 'alloc', 'proc', and 'static' declarations are allowed in a class body"
 bad_program "bad static in class body"   'class A { static emit 1 }\n'          "Expected 'alloc' or 'proc' after 'static' in class body"
+bad_program "a type that is not there"   'proc f(x: ) { return x }\n'          "Expected a type"
+bad_program "a type for a result"        'proc f(x): { return x }\n'           "Expected a type"
+bad_program "a type from elsewhere"      'proc f(x: string) { return x }\n'     "It is called 'String'"
+bad_program "a field with a type"        'class A { alloc n: Int := 1 }\n'      "The fields of a class cannot have types"
+bad_program "a list type left open"      'alloc x: [Int := []\n'                "Expected"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
 
