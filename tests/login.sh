@@ -154,7 +154,7 @@ for name in service screen; do
     # The second person has 1001, or 1002 where that is who runs the tests:
     # the number of whoever owns a directory in /home is not given away.
     lg_uid=$(sed -n 's/^linus:x:\([0-9]*\):.*/\1/p' "$LG/$name/root/etc/passwd")
-    sed -E -e "s|/run/user/${lg_uid:-1001}|/run/user/1001|g" -e "/^DISPLAY=/d; /the window server is gone$/d" -e "s|$LG/$name|DIR|g; s|$REPO_ROOT|REPO|g; s|display-$lg_display|display-N|; s| :$lg_display | :N |" \
+    sed -E -e "s|/run/user/${lg_uid:-1001}|/run/user/1001|g" -e "/^DISPLAY=/d; /the window server is gone$/d; s/^omg-shell: the window server is gone//" -e "s|$LG/$name|DIR|g; s|$REPO_ROOT|REPO|g; s|display-$lg_display|display-N|; s| :$lg_display | :N |" \
         -e 's/(button|text) "([A-Z][a-z]+, [0-9]+ [A-Z][a-z]+   )?[0-9]{2}:[0-9]{2}"/\1 "TIME"/' "$LG/$name/log" > "$LG/$name.out"
 done
 
