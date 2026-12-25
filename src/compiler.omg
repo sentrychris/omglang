@@ -84,6 +84,7 @@ alloc OP_STORE_LOCAL    := 53
 alloc OP_PUSH_FLOAT     := 54
 alloc OP_FLOOR_DIV      := 55
 alloc OP_CALL_METHOD    := 56
+alloc OP_EXPECT         := 57
 
 # Error kinds for the RAISE instruction's payload byte.
 alloc EK_GENERIC        := 0
@@ -1409,30 +1410,165 @@ proc parse_power(i) {
     return r
 }
 
+# The parameters of a proc and, behind them, what it returns. Gives the
+# names, the index of the token after it, and the types that are written:
+# false when there is none, else [{parameter: type}, type of the result
+# or false].
 proc parse_params(i) {
     alloc j := expect("LPAREN", i)
     j := skip_newlines(j)
     alloc params := []
-    if tok_kind(j) != "RPAREN" {
+    alloc types := {}
+    alloc typed := false
+    loop tok_kind(j) != "RPAREN" {
         if tok_kind(j) != "ID" {
             syntax_error("Expected parameter name", j)
         }
-        append(params, tok_val(j))
+        alloc name := tok_val(j)
+        append(params, name)
         j := skip_newlines(j + 1)
-        loop tok_kind(j) == "COMMA" {
-            j := skip_newlines(j + 1)
-            if tok_kind(j) == "RPAREN" {
-                break
-            }
-            if tok_kind(j) != "ID" {
-                syntax_error("Expected parameter name", j)
-            }
-            append(params, tok_val(j))
-            j := skip_newlines(j + 1)
+        if tok_kind(j) == "COLON" {
+            alloc t := parse_type(skip_newlines(j + 1))
+            types[name] := t[0]
+            typed := true
+            j := skip_newlines(t[1])
         }
+        if tok_kind(j) != "COMMA" {
+            break
+        }
+        j := skip_newlines(j + 1)
     }
     j := expect("RPAREN", j)
-    return [params, j]
+    alloc result := false
+    if tok_kind(j) == "COLON" {
+        alloc r := parse_type(j + 1)
+        result := r[0]
+        typed := true
+        j := r[1]
+    }
+    return [params, j, typed ? [types, result] : false]
+}
+
+# --- Types --------------------------------------------------------------------
+#
+# What may be written behind a name: `x: Int`. docs/adr/0013 says what a
+# type means. Here it is a list:
+#
+#   [0]  the kinds of value that are allowed, one bit for each number that
+#        type_of gives, without those that only a class allows
+#   [1]  the classes that are allowed, each as the expression it is, `Dog`
+#        or `zoo.Dog`
+#   [2]  the type of a list's items, or false
+#   [3]  the type of a dict's values, or false
+#   [4]  the type as text
+#   [5]  its line
+
+# Is there a type anywhere? Most programs have none, and need no search.
+alloc cc_types_written := false
+
+alloc TYPE_KINDS := {None: 1, Bool: 2, Int: 4, Float: 8, String: 16, List: 32, Dict: 64, Proc: 128, Any: 255}
+alloc TY_LIST := 32
+alloc TY_DICT := 64
+alloc TY_ANY := 255
+
+# What people write who know the kind by another name.
+alloc TYPE_OTHER_NAMES := {
+    "none": "None", nil: "None", null: "None", void: "None",
+    bool: "Bool", boolean: "Bool", Boolean: "Bool",
+    int: "Int", integer: "Int", Integer: "Int",
+    float: "Float", double: "Float", Double: "Float",
+    str: "String", string: "String", Str: "String", Text: "String",
+    list: "List", array: "List", Array: "List",
+    dict: "Dict", map: "Dict", Map: "Dict",
+    func: "Proc", Function: "Proc", any: "Any",
+}
+
+proc parse_type(i) {
+    alloc r := parse_one_type(i)
+    alloc t := r[0]
+    alloc j := r[1]
+    loop tok_kind(j) == "PIPE" {
+        r := parse_one_type(skip_newlines(j + 1))
+        t := type_or(t, r[0])
+        j := r[1]
+    }
+    return [t, j]
+}
+
+proc type_or(a, b) {
+    return [a[0] | b[0], a[1] + b[1], type_inner(a, b, 2, TY_LIST), type_inner(a, b, 3, TY_DICT), a[4] + " | " + b[4], a[5]]
+}
+
+# What is known of the items when a value may be one of two lists.
+proc type_inner(a, b, place, kind) {
+    if (a[0] & kind) == 0 {
+        return b[place]
+    }
+    if (b[0] & kind) == 0 {
+        return a[place]
+    }
+    if a[place] != false and b[place] != false and a[place][4] == b[place][4] {
+        return a[place]
+    }
+    return false
+}
+
+proc parse_one_type(i) {
+    cc_types_written := true
+    alloc line := tok_line(i)
+    alloc k := tok_kind(i)
+    alloc t := false
+    alloc j := i + 1
+    if k == "LBRACK" or k == "LBRACE" {
+        alloc inner := parse_type(skip_newlines(j))
+        j := skip_newlines(inner[1])
+        if k == "LBRACK" {
+            j := expect("RBRACK", j)
+            t := [TY_LIST, [], inner[0], false, "[" + inner[0][4] + "]", line]
+        } else {
+            j := expect("RBRACE", j)
+            t := [TY_DICT, [], false, inner[0], "{" + inner[0][4] + "}", line]
+        }
+    } elif k == "ID" {
+        alloc name := tok_val(i)
+        if tok_kind(j) == "DOT" {
+            if tok_kind(j + 1) != "ID" {
+                syntax_error("Expected the name of a class after '.'", j + 1)
+            }
+            alloc member := tok_val(j + 1)
+            t := [0, [["dot", ["id", name, line], member, line]], false, false, name + "." + member, line]
+            j := j + 2
+        } elif has_key(TYPE_KINDS, name) {
+            t := [TYPE_KINDS[name], [], false, false, name, line]
+        } elif has_key(TYPE_OTHER_NAMES, name) {
+            syntax_error("There is no type '" + name + "'. It is called '" + TYPE_OTHER_NAMES[name] + "'", i)
+        } else {
+            t := [0, [["id", name, line]], false, false, name, line]
+        }
+    } elif k == "NONE" or k == "FUNC" {
+        syntax_error("There is no type '" + (k == "NONE" ? "none" : "proc") + "'. It is called '" + (k == "NONE" ? "None" : "Proc") + "'", i)
+    } else {
+        syntax_error("Expected a type", i)
+    }
+    if tok_kind(j) == "QUESTION" {
+        t := [t[0] | 1, t[1], t[2], t[3], t[4] + "?", line]
+        j := j + 1
+    }
+    return [t, j]
+}
+
+proc no_field_type(i) {
+    if tok_kind(i) == "COLON" {
+        syntax_error("The fields of a class cannot have types, only variables, parameters and results", i)
+    }
+}
+
+# A type behind the name of a variable, when there is one: [type, index].
+proc parse_type_behind(i) {
+    if tok_kind(i) == "COLON" {
+        return parse_type(i + 1)
+    }
+    return [false, i]
 }
 
 proc parse_postfix(i) {
@@ -1613,6 +1749,9 @@ proc parse_primary(i) {
     if k == "FUNC" {
         alloc pr := parse_params(i + 1)
         alloc body := parse_block(pr[1])
+        if pr[2] != false {
+            return [["anon_func", pr[0], body[0], line, pr[2], line], body[1]]
+        }
         return [["anon_func", pr[0], body[0], line], body[1]]
     }
     if k == "ID" {
@@ -1955,6 +2094,7 @@ proc parse_class(i) {
                     syntax_error("Duplicate static member '" + sf_name + "' in class '" + cls_name + "'", fj)
                 }
                 static_field_set[sf_name] := true
+                no_field_type(fj + 1)
                 fj := expect("ASSIGN", fj + 1)
                 alloc er := parse_expr(fj)
                 append(static_fields, [sf_name, er[0], mline])
@@ -1974,7 +2114,7 @@ proc parse_class(i) {
                 static_method_set[sm_name] := true
                 alloc mpr := parse_params(mj + 1)
                 alloc mbody := parse_block(mpr[1])
-                append(static_methods, [sm_name, mpr[0], mbody[0], mline])
+                append(static_methods, [sm_name, mpr[0], mbody[0], mline, mpr[2]])
                 j := skip_newlines(mbody[1])
             } else {
                 syntax_error("Expected 'alloc' or 'proc' after 'static' in class body", j)
@@ -1992,6 +2132,7 @@ proc parse_class(i) {
                 syntax_error("Duplicate member '" + f_name + "' in class '" + cls_name + "'", fj)
             }
             inst_field_set[f_name] := true
+            no_field_type(fj + 1)
             fj := expect("ASSIGN", fj + 1)
             alloc er := parse_expr(fj)
             append(inst_fields, [f_name, er[0], mline])
@@ -2011,7 +2152,7 @@ proc parse_class(i) {
             inst_method_set[m_name] := true
             alloc mpr := parse_params(mj + 1)
             alloc mbody := parse_block(mpr[1])
-            append(inst_methods, [m_name, mpr[0], mbody[0], mline])
+            append(inst_methods, [m_name, mpr[0], mbody[0], mline, mpr[2]])
             j := skip_newlines(mbody[1])
         } else {
             syntax_error("Only 'alloc', 'proc', and 'static' declarations are allowed in a class body", j)
@@ -2038,8 +2179,12 @@ proc parse_stmt(i) {
             syntax_error("Expected identifier after 'alloc'", j)
         }
         alloc name := tok_val(j)
-        j := expect("ASSIGN", j + 1)
+        alloc t := parse_type_behind(j + 1)
+        j := expect("ASSIGN", t[1])
         alloc r := parse_expr(j)
+        if t[0] != false {
+            return [["decl", name, r[0], line, t[0], line], r[1]]
+        }
         return [["decl", name, r[0], line], r[1]]
     }
     if k == "EMIT" {
@@ -2136,6 +2281,9 @@ proc parse_stmt(i) {
         alloc name := tok_val(j)
         alloc pr := parse_params(j + 1)
         alloc body := parse_block(pr[1])
+        if pr[2] != false {
+            return [["func", name, pr[0], body[0], line, pr[2], line], body[1]]
+        }
         return [["func", name, pr[0], body[0], line], body[1]]
     }
     if k == "RETURN" {
@@ -3073,6 +3221,297 @@ proc cc_in_function_scope(name) {
         i := i + 1
     }
     return false
+}
+
+# --- Types that are written ---------------------------------------------------
+#
+# See parse_type for what a type is here. The variables of a proc that have
+# one are found before its body is compiled, so that every store into them
+# is tested, also above the `alloc` and in another branch.
+
+# For each proc that is being compiled, from the outside in: {name: type}.
+alloc cc_type_scopes := []
+# The same for the variables of all files, by their names in the bytecode.
+alloc cc_global_types := {}
+# {what the bytecode calls a proc: the type of its result}
+alloc cc_result_types := {}
+# The result of the proc that is being compiled: its type or false, and
+# what it is called in an error.
+alloc cc_result_type := false
+alloc cc_result_name := ""
+
+alloc cc_need_expect_helper := false
+alloc CC_NONE_NODE := ["none", 0]
+
+# Add {name: type} to `acc` for what `node` declares with a type, in the
+# way of cc_collect_declared.
+proc cc_collect_types(node, acc) {
+    alloc kind := node[0]
+    if kind == "decl" {
+        if length(node) > 4 {
+            alloc name := node[1]
+            if has_key(acc, name) and acc[name][4] != node[4][4] {
+                panic("SyntaxError: '" + name + "' cannot be " + node[4][4] + ", it is " + acc[name][4] + " on line " + acc[name][5] + " on line " + node[3] + " in " + cc_current_file)
+            }
+            acc[name] := node[4]
+        }
+    } elif kind == "block" {
+        for s in node[1] {
+            cc_collect_types(s, acc)
+        }
+    } elif kind == "if" {
+        cc_collect_types(node[2], acc)
+        if node[3] != false {
+            cc_collect_types(node[3], acc)
+        }
+    } elif kind == "match" {
+        for arm in node[2] {
+            cc_collect_types(arm[1], acc)
+        }
+        if node[3] != false {
+            cc_collect_types(node[3], acc)
+        }
+    } elif kind == "loop" {
+        cc_collect_types(node[2], acc)
+    } elif kind == "for" {
+        cc_collect_types(node[3], acc)
+    } elif kind == "try" {
+        cc_collect_types(node[1], acc)
+        if node[3] != false {
+            cc_collect_types(node[3], acc)
+        }
+        if node[4] != false {
+            cc_collect_types(node[4], acc)
+        }
+    }
+    return acc
+}
+
+# The types at the top level of a file.
+proc cc_collect_file_types(ast) {
+    if cc_types_written == false {
+        return false
+    }
+    alloc types := {}
+    for stmt in ast {
+        cc_collect_types(stmt, types)
+        if stmt[0] == "func" and length(stmt) > 5 and stmt[5][1] != false {
+            cc_result_types[cc_mangle(stmt[1])] := stmt[5][1]
+        }
+    }
+    for name, type in types {
+        cc_global_types[cc_mangle(name)] := type
+    }
+}
+
+# The type of the variable that `name` means here, or false.
+proc cc_type_of_name(name) {
+    if cc_types_written == false or cc_lookup_comp_var(name) != false {
+        return false
+    }
+    alloc top := length(cc_type_scopes) - 1
+    if top >= 0 and has_key(cc_type_scopes[top], name) {
+        return cc_type_scopes[top][name]
+    }
+    alloc i := length(cc_local_scopes) - 1
+    loop i > 0 {
+        if has_key(cc_local_scopes[i], name) {
+            return has_key(cc_type_scopes[i - 1], name) ? cc_type_scopes[i - 1][name] : false
+        }
+        i := i - 1
+    }
+    if cc_later_name(name) != false {
+        return false
+    }
+    alloc global := cc_resolve_load(name)
+    return has_key(cc_global_types, global) ? cc_global_types[global] : false
+}
+
+# The kinds of value that an expression can have, as bits like those in a
+# type. All of them when it is not clear.
+proc cc_kinds_of(node) {
+    alloc kind := node[0]
+    if kind == "num" {
+        return 4
+    }
+    if kind == "fnum" {
+        return 8
+    }
+    if kind == "str" or kind == "fstr" {
+        return 16
+    }
+    if kind == "bool" or kind == "in" or kind == "not_in" or kind == "is" or kind == "is_not" {
+        return 2
+    }
+    if kind == "none" {
+        return 1
+    }
+    if kind == "list" or kind == "list_comp" {
+        return TY_LIST
+    }
+    if kind == "dict" or kind == "dict_comp" {
+        return TY_DICT
+    }
+    if kind == "anon_func" {
+        return 128
+    }
+    if kind == "id" {
+        return type_kinds(cc_type_of_name(node[1]))
+    }
+    if kind == "ternary" {
+        return cc_kinds_of(node[2]) | cc_kinds_of(node[3])
+    }
+    if kind == "call" and node[1][0] == "id" {
+        alloc name := node[1][1]
+        if cc_types_written and cc_is_builtin(name) == false and cc_is_value_binding(name) == false {
+            alloc callee := cc_resolve_call_name(name)
+            if has_key(cc_result_types, callee) {
+                return type_kinds(cc_result_types[callee])
+            }
+        }
+        return TY_ANY
+    }
+    if kind == "bin" {
+        return type_after(node[1], cc_kinds_of(node[2]), cc_kinds_of(node[3]))
+    }
+    return TY_ANY
+}
+
+# The kinds that a value of a type has.
+proc type_kinds(type) {
+    if type == false {
+        return TY_ANY
+    }
+    return length(type[1]) > 0 ? type[0] | TY_DICT : type[0]
+}
+
+# The kinds that an operator gives for those of its two sides.
+proc type_after(op, a, b) {
+    if op == "eq" or op == "ne" or op == "lt" or op == "le" or op == "gt" or op == "ge" or op == "and" or op == "or" {
+        return 2
+    }
+    if op == "add" and (a == 16 or b == 16) {
+        return 16
+    }
+    if op == "add" and a == TY_LIST and b == TY_LIST {
+        return TY_LIST
+    }
+    if a == 4 and b == 4 and (op == "add" or op == "sub" or op == "mul" or op == "floor_div" or op == "mod") {
+        return 4
+    }
+    if op == "band" or op == "bor" or op == "bxor" or op == "shl" or op == "shr" {
+        return 4
+    }
+    if (op == "add" or op == "sub" or op == "mul" or op == "div") and (a == 8 and b & 243 == 0 or b == 8 and a & 243 == 0) {
+        return 8
+    }
+    return TY_ANY
+}
+
+# Test that the value on top of the stack is of the type. `node` is the
+# expression that gave it, or false: nothing is tested when that cannot be
+# of another kind.
+proc cc_emit_expect(type, what, node) {
+    if type == false or type[0] == TY_ANY {
+        return false
+    }
+    if node != false and cc_kinds_of(node) & (255 - type[0]) == 0 {
+        return false
+    }
+    alloc text := what + " must be " + type[4]
+    alloc classes := type[1]
+    if length(classes) == 0 {
+        cc_emit(["EXPECT", [text, type[0]]])
+        return false
+    }
+    alloc line := cc_current_line
+    for c in classes {
+        compile_expr(c)
+    }
+    cc_current_line := line
+    if length(classes) > 1 {
+        cc_emit(["BUILD_LIST", length(classes)])
+    }
+    cc_emit(["PUSH_INT", type[0]])
+    cc_emit(["PUSH_STR", text])
+    cc_need_expect_helper := true
+    cc_emit(["CALL", "__omg_expect"])
+}
+
+# May this proc end with a call of that one, whose result is then not
+# tested here? When it has been tested there. A class of the same name is
+# the same class only in the same file.
+proc cc_result_fits(callee, same_file) {
+    if cc_result_type == false or cc_result_type[0] == TY_ANY {
+        return true
+    }
+    if has_key(cc_result_types, callee) == false {
+        return false
+    }
+    alloc type := cc_result_types[callee]
+    if length(type[1]) == 0 {
+        return type[0] & (255 - cc_result_type[0]) == 0
+    }
+    return same_file and type[4] == cc_result_type[4]
+}
+
+# A proc, a class and a module cannot have the name of a typed variable.
+proc cc_check_no_type(name, what) {
+    alloc type := cc_types_written ? cc_type_of_name(name) : false
+    if type != false {
+        panic("SyntaxError: '" + name + "' cannot be " + what + ", it is " + type[4] + " on line " + type[5] + " on line " + cc_current_line + " in " + cc_current_file)
+    }
+}
+
+# The same before a store into the variable `name`.
+proc cc_emit_expect_for(name, node) {
+    if cc_types_written {
+        cc_emit_expect(cc_type_of_name(name), name, node)
+    }
+}
+
+# What tests a value whose type has classes in it.
+alloc CC_EXPECT_HELPER := "proc __omg_expect(v, cls, kinds, text) {
+    alloc kind := type_of(v)
+    if (kinds >> kind) & 1 == 1 {
+        return v
+    }
+    alloc name := [\"None\", \"Bool\", \"Int\", \"Float\", \"String\", \"List\", \"Dict\", \"Proc\"][kind]
+    if kind == 6 {
+        if type_of(cls) == 6 {
+            if v is cls {
+                return v
+            }
+        } else {
+            for c in cls {
+                if v is c {
+                    return v
+                }
+            }
+        }
+        if has_key(v, \"__class__\") {
+            name := v.__class__.__name__
+        }
+    }
+    _omg_vm_type_error_handle(text + \", not \" + name)
+}"
+
+proc cc_emit_expect_helper() {
+    alloc saved_scopes := cc_local_scopes
+    alloc saved_fidx := cc_current_file_idx
+    alloc saved_line := cc_current_line
+    alloc saved_prefix := cc_current_prefix
+    cc_local_scopes := [{}]
+    cc_current_file_idx := 0
+    cc_current_line := 0
+    cc_current_prefix := ""
+    alloc made := parse_program("", tokenize(CC_EXPECT_HELPER, ""))[0]
+    alloc pair := compile_function_body(made[2], made[3], false, "")
+    append(cc_pending_funcs, [made[1], made[2], pair[0], list_repeat([0, 0], length(pair[0])), 0])
+    cc_local_scopes := saved_scopes
+    cc_current_file_idx := saved_fidx
+    cc_current_line := saved_line
+    cc_current_prefix := saved_prefix
 }
 
 proc cc_collect_top_classes(node, acc) {
@@ -4515,7 +4954,7 @@ proc compile_expr(node) {
             mangled := "__mod_" + cc_module_counter + "__" + anon_name
         }
         cc_proc_arity[mangled] := length(params)
-        alloc body_pair := compile_function_body(params, body)
+        alloc body_pair := compile_function_body(params, body, length(node) > 4 ? node[4] : false, "")
         alloc body_code := body_pair[0]
         alloc body_lines := body_pair[1]
         alloc fn_file_idx := cc_current_file_idx
@@ -6253,6 +6692,7 @@ proc cc_load_module(path, resolved) {
     alloc saved_skip_top_dup := cc_skip_top_dup_check
     alloc saved_method_ctx := cc_method_ctx
     alloc saved_top_classes := cc_top_class_names
+    alloc saved_type_scopes := cc_type_scopes
     cc_current_prefix := prefix
     cc_current_file   := resolved
     cc_current_file_idx := cc_intern_file(resolved)
@@ -6276,7 +6716,9 @@ proc cc_load_module(path, resolved) {
     cc_skip_top_dup_check := false
     cc_method_ctx := [false, false, false]
     cc_top_class_names := cc_collect_top_classes_list(ast)
+    cc_type_scopes := []
     cc_collect_proc_arity(ast)
+    cc_collect_file_types(ast)
     i := 0
     loop i < n {
         if cc_block_imports {
@@ -6285,6 +6727,7 @@ proc cc_load_module(path, resolved) {
         compile_stmt(ast[i])
         i := i + 1
     }
+    cc_type_scopes := saved_type_scopes
     cc_top_class_names := saved_top_classes
     cc_method_ctx := saved_method_ctx
     cc_skip_top_dup_check := saved_skip_top_dup
@@ -6345,6 +6788,7 @@ proc cc_emit_destr_pattern(pat, tmp_var, is_decl, line) {
                 cc_emit(["PUSH_INT", i])
                 cc_emit_simple("INDEX")
                 if is_decl {
+                    cc_emit_expect_for(name, false)
                     cc_declare_local(name)
                     cc_emit(["STORE_LOCAL", cc_resolve_store(name)])
                 } else {
@@ -6355,6 +6799,7 @@ proc cc_emit_destr_pattern(pat, tmp_var, is_decl, line) {
                         if cc_in_function_scope(name) == false {
                             cc_check_not_declared_later(name)
                         }
+                        cc_emit_expect_for(name, false)
                         cc_emit(["STORE", cc_resolve_store(name)])
                     }
                 }
@@ -6381,6 +6826,7 @@ proc cc_emit_for_bind(target, line) {
         cc_emit(["STORE_LOCAL", cc_resolve_store(dtmp)])
         cc_emit_destr_pattern(target, dtmp, true, line)
     } else {
+        cc_emit_expect_for(target, false)
         cc_declare_local(target)
         cc_emit(["STORE_LOCAL", cc_resolve_store(target)])
     }
@@ -6920,7 +7366,7 @@ proc cc_emit_class_helpers() {
     cc_current_prefix := saved_prefix
 }
 
-proc cc_compile_named_closure(base_name, params, body, line) {
+proc cc_compile_named_closure(base_name, params, body, line, sig, shown) {
     alloc nested := length(cc_local_scopes) > 1
     alloc mangled := cc_mangle(base_name)
     if nested {
@@ -6928,7 +7374,7 @@ proc cc_compile_named_closure(base_name, params, body, line) {
         mangled := "__mod_" + cc_module_counter + "__" + base_name
     }
     cc_proc_arity[mangled] := length(params)
-    alloc body_pair := compile_function_body(params, body)
+    alloc body_pair := compile_function_body(params, body, sig, shown)
     alloc body_code := body_pair[0]
     alloc body_lines := body_pair[1]
     alloc fn_file_idx := cc_current_file_idx
@@ -6948,6 +7394,7 @@ proc cc_compile_class(stmt) {
     alloc inst_methods := stmt[5]
     alloc static_methods := stmt[6]
     alloc line := stmt[7]
+    cc_check_no_type(cls_name, "a class")
 
     if length(cc_local_scopes) == 1 and cc_skip_top_dup_check == false {
         alloc dn_mangled := cc_resolve_store(cls_name)
@@ -7081,7 +7528,7 @@ proc cc_compile_class(stmt) {
         alloc sm := static_methods[si]
         cc_current_line := sm[3]
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_compile_named_closure(cls_procs + "_s$" + cls_name + "$" + sm[0], sm[1], sm[2], sm[3])
+        cc_compile_named_closure(cls_procs + "_s$" + cls_name + "$" + sm[0], sm[1], sm[2], sm[3], sm[4], sm[0])
         cc_current_line := sm[3]
         cc_emit(["STORE_ATTR", sm[0]])
         si := si + 1
@@ -7115,7 +7562,7 @@ proc cc_compile_class(stmt) {
         } else {
             cc_emit(["LOAD", cc_resolve_load(methods_var)])
         }
-        cc_compile_named_closure(raw_var, raw_params, m_body, m_line)
+        cc_compile_named_closure(raw_var, raw_params, m_body, m_line, im[4], m_name)
         cc_current_line := m_line
 
         if m_name == "init" {
@@ -7139,7 +7586,7 @@ proc cc_compile_class(stmt) {
             cc_emit(["LOAD", cc_resolve_load(parent_var)])
             cc_emit(["ATTR", "__init__"])
         } else {
-            cc_compile_named_closure(cls_procs + "_m$" + cls_name + "$init", ["self"], ["block", [], line], line)
+            cc_compile_named_closure(cls_procs + "_m$" + cls_name + "$init", ["self"], ["block", [], line], line, false, "")
         }
         cc_current_line := line
         cc_emit(["STORE_ATTR", "__init__"])
@@ -7168,7 +7615,7 @@ proc cc_compile_class(stmt) {
     cc_method_ctx := [true, false, false]
     cc_current_line := line
     cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_compile_named_closure(cls_procs + "_f$" + cls_name + "$fields", ["self"], ["block", init_f_stmts, line], line)
+    cc_compile_named_closure(cls_procs + "_f$" + cls_name + "$fields", ["self"], ["block", init_f_stmts, line], line, false, "")
     cc_current_line := line
     cc_emit(["STORE_ATTR", "__init_fields__"])
 
@@ -7193,7 +7640,7 @@ proc cc_compile_class(stmt) {
         ], init_line]
         cc_current_line := init_line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", new_params, new_body, init_line)
+        cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", new_params, new_body, init_line, false, "")
         cc_current_line := init_line
         cc_emit(["STORE_ATTR", "__new__"])
     } elif parent_var != false {
@@ -7208,7 +7655,7 @@ proc cc_compile_class(stmt) {
         ], line]
         cc_current_line := line
         cc_emit(["LOAD", cc_resolve_load(cls_name)])
-        cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", ["__t_cls"], new_body0, line)
+        cc_compile_named_closure(cls_procs + "_n$" + cls_name + "$new", ["__t_cls"], new_body0, line, false, "")
         cc_current_line := line
         cc_emit(["STORE_ATTR", "__new__"])
     }
@@ -7331,6 +7778,7 @@ proc compile_stmt(stmt) {
             cc_top_level_declared[dn_mangled] := true
         }
         compile_expr(stmt[2])
+        cc_emit_expect_for(stmt[1], stmt[2])
         # Declare before resolving the storage name so resolve_store sees
         # the new local in scope and emits the unmangled name.  The RHS
         # was already compiled against the old scope.
@@ -7381,6 +7829,7 @@ proc compile_stmt(stmt) {
         if cc_in_function_scope(stmt[1]) == false {
             cc_check_not_declared_later(stmt[1])
         }
+        cc_emit_expect_for(stmt[1], stmt[2])
         cc_emit(["STORE", cc_resolve_store(stmt[1])])
         return false
     }
@@ -7414,6 +7863,9 @@ proc compile_stmt(stmt) {
         compile_expr(stmt[3])
         cc_current_line := stmt[4]
         cc_emit_simple(CC_BIN_OPS[stmt[2]])
+        if cc_types_written {
+            cc_emit_expect_for(stmt[1], ["bin", stmt[2], ["id", stmt[1], stmt[4]], stmt[3], stmt[4]])
+        }
         cc_emit(["STORE", cc_resolve_store(stmt[1])])
         return false
     }
@@ -7726,6 +8178,7 @@ proc compile_stmt(stmt) {
             if exc_name == false {
                 cc_emit_simple("POP")
             } else {
+                cc_emit_expect_for(exc_name, ["str", "", 0])
                 cc_declare_local(exc_name)
                 cc_emit(["STORE_LOCAL", cc_resolve_store(exc_name)])
             }
@@ -7754,6 +8207,7 @@ proc compile_stmt(stmt) {
             if exc_name == false {
                 cc_emit_simple("POP")
             } else {
+                cc_emit_expect_for(exc_name, ["str", "", 0])
                 cc_declare_local(exc_name)
                 cc_emit(["STORE_LOCAL", cc_resolve_store(exc_name)])
             }
@@ -7779,6 +8233,7 @@ proc compile_stmt(stmt) {
         alloc name := stmt[1]
         alloc params := stmt[2]
         alloc body := stmt[3]
+        cc_check_no_type(name, "a proc")
         # A proc defined inside another proc gets a unique function-table
         # key (see cc_nested_procs); a top-level proc keeps its
         # module-mangled source name. The key is chosen *before*
@@ -7806,7 +8261,7 @@ proc compile_stmt(stmt) {
             own_scope[name] := true
             append(cc_nested_procs, [name, mangled, length(cc_local_scopes)])
         }
-        alloc body_pair := compile_function_body(params, body)
+        alloc body_pair := compile_function_body(params, body, length(stmt) > 5 ? stmt[5] : false, name)
         if nested {
             cc_nested_procs := cc_nested_procs[0:length(cc_nested_procs) - 1]
         }
@@ -7842,7 +8297,7 @@ proc compile_stmt(stmt) {
                 }
                 return false
             }
-            if cc_is_builtin(cname) == false and cc_is_value_binding(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
+            if cc_is_builtin(cname) == false and cc_is_value_binding(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 and cc_result_fits(cc_resolve_call_name(cname), true) {
                 # Direct tail call of a top-level proc. Not inside a
                 # `try` block: a tail call gives up the current frame,
                 # and with it the handler, so an error raised by the
@@ -7866,7 +8321,7 @@ proc compile_stmt(stmt) {
         }
         if expr[0] == "call" and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
             alloc static_tcall := cc_resolve_static_import_call(expr[1], length(expr[2]))
-            if static_tcall != false {
+            if static_tcall != false and cc_result_fits(static_tcall, false) {
                 alloc args := expr[2]
                 alloc i := 0
                 alloc n := length(args)
@@ -7883,6 +8338,7 @@ proc compile_stmt(stmt) {
             alloc ret_tmp := "__fin_ret_" + cc_next_tmp()
             compile_expr(expr)
             cc_current_line := stmt[2]
+            cc_emit_expect(cc_result_type, cc_result_name, expr)
             cc_declare_local(ret_tmp)
             cc_emit(["STORE_LOCAL", cc_resolve_store(ret_tmp)])
             alloc saved_try := cc_try_depth
@@ -7909,6 +8365,10 @@ proc compile_stmt(stmt) {
             return false
         }
         compile_expr(expr)
+        if cc_result_type != false {
+            cc_current_line := stmt[2]
+            cc_emit_expect(cc_result_type, cc_result_name, expr)
+        }
         cc_emit_pop_blocks(cc_try_depth)
         cc_emit_simple("RET")
         return false
@@ -8006,7 +8466,9 @@ proc cc_compile_loop_body(body, start, jf) {
     return false
 }
 
-proc compile_function_body(params, body) {
+# `sig` has the types that are written for the parameters and the result
+# (see parse_params) or is false, `name` is the proc's name for people.
+proc compile_function_body(params, body, sig, name) {
     alloc saved_code   := cc_code
     alloc saved_lines  := cc_lines
     alloc saved_breaks := cc_break_stack
@@ -8039,6 +8501,21 @@ proc compile_function_body(params, body) {
     append(cc_own_names, cc_name_own(params, declared, body))
     append(cc_local_scopes, new_scope)
     append(cc_later_decls, declared)
+    alloc saved_result := cc_result_type
+    alloc saved_result_name := cc_result_name
+    cc_result_type := sig == false ? false : sig[1]
+    cc_result_name := name == "" ? "the result" : "the result of " + name + "()"
+    append(cc_type_scopes, cc_types_written ? cc_collect_types(body, sig == false ? {} : {**sig[0]}) : {})
+    if sig != false {
+        for param, type in sig[0] {
+            if type[0] != TY_ANY {
+                cc_current_line := type[5]
+                cc_emit(["LOAD", param])
+                cc_emit_expect(type, param + (name == "" ? "" : " of " + name + "()"), false)
+                cc_emit_simple("POP")
+            }
+        }
+    }
     compile_block_node(body)
     cc_later_decls := cc_later_decls[0:length(cc_later_decls) - 1]
     cc_own_names := cc_own_names[0:length(cc_own_names) - 1]
@@ -8047,7 +8524,11 @@ proc compile_function_body(params, body) {
     # left on the operand stack (e.g. `xs + [void_proc()]` would have
     # RET consume `xs`).
     cc_emit_simple("PUSH_NONE")
+    cc_emit_expect(cc_result_type, cc_result_name, CC_NONE_NODE)
     cc_emit_simple("RET")
+    cc_type_scopes := cc_type_scopes[0:length(cc_type_scopes) - 1]
+    cc_result_type := saved_result
+    cc_result_name := saved_result_name
     alloc popped := cc_local_scopes[0:length(cc_local_scopes) - 1]
     cc_local_scopes := popped
     alloc out_code := cc_code
@@ -8345,6 +8826,7 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_need_reraise_helper := false
     cc_need_class_helpers := false
     cc_need_is_helper := false
+    cc_need_expect_helper := false
     cc_method_ctx := [false, false, false]
     cc_top_class_names := {}
     cc_current_prefix := ""
@@ -8381,6 +8863,14 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_for_depth := 0
     cc_top_class_names := cc_collect_top_classes_list(ast)
     cc_collect_proc_arity(ast)
+    cc_type_scopes := []
+    cc_result_type := false
+    if length(known_globals) == 0 {
+        # In the REPL the variables of earlier lines keep their types.
+        cc_global_types := {}
+    }
+    cc_result_types := {}
+    cc_collect_file_types(ast)
     alloc i := 0
     alloc n := length(ast)
     loop i < n {
@@ -8396,6 +8886,9 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     }
     if cc_need_reraise_helper {
         cc_emit_reraise_helper()
+    }
+    if cc_need_expect_helper {
+        cc_emit_expect_helper()
     }
     if cc_need_is_helper {
         cc_emit_is_helper()
@@ -8545,8 +9038,8 @@ proc encode_instr(instr) {
         emit_u32(arg[1])
         return false
     }
-    if op == "CALL_METHOD" {
-        append(wb_buf, OP_CALL_METHOD)
+    if op == "CALL_METHOD" or op == "EXPECT" {
+        append(wb_buf, op == "EXPECT" ? OP_EXPECT : OP_CALL_METHOD)
         emit_str(arg[0])
         emit_u32(arg[1])
         return false
@@ -8790,6 +9283,7 @@ proc compile_reset() {
     cc_need_reraise_helper := false
     cc_need_class_helpers := false
     cc_need_is_helper := false
+    cc_need_expect_helper := false
     cc_method_ctx := [false, false, false]
     cc_top_class_names := {}
     cc_current_prefix := ""
