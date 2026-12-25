@@ -92,6 +92,14 @@ proc: `message(win, title, text, kind)`,
 `prompt(win, title, name, start, yes, fn)`, and
 `dialog(win, title, widget, buttons, on_cancel)` for anything else.
 
+Files: `open_file(win, options, fn)`, `save_file(win, options, fn)` and
+`choose_folder(win, options, fn)` give `fn` a path. The options are a
+dict, `{}` at least: `title`, `folder`, `name`, and
+`kinds: [["Text", [".txt", ".md"]], ["All files", []]]`. What is there
+already is only replaced after a question. The table in them is
+`files.Folder` in [`files.omg`](files.omg), for programs that show
+folders themselves.
+
 An `icon` is the name of one of those in [`icons.omg`](icons.omg), which
 take the colour of the text, or a picture: `ui.icon_of(image)`, with
 what `tools/draw/image.omg` reads from a PNG, JPEG or GIF file.
@@ -200,13 +208,17 @@ pixels are the same everywhere.
 | [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
 | [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
+| [`files.omg`](files.omg) | a table that shows a folder; asking for a file |
+| [`screen.omg`](screen.omg) | where a window is shown |
 | [`gallery/`](gallery/gallery.omg) | everything in one window |
 
 ## Limits
 
 - Menus and dialogs are drawn inside their window and cannot be larger
   than it is.
-- There is no dialog for choosing a file yet, and no tree.
+- There is no tree.
+- Times of files are told by how long ago they were, and by the date in
+  UTC after a day, because OMG does not know the time zone.
 - Text runs from left to right only, and there is no input method for
   Chinese, Japanese or Korean.
 - The user cannot be asked "Save first?" when they close the window: it
