@@ -23,8 +23,8 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 
 - **The language is the strong half.** It compiles itself, runs four
   ways, and starts a program as machine code in a millisecond. Its weak
-  spots are errors that are found only when a program runs, and no way for
-  one program to use more than one core.
+  spots are that there is no release and no way to fetch packages yet, and
+  that programs built through C keep some memory after a caught error.
 - **The operating system runs ordinary programs.** It starts from BIOS and
   UEFI, can be installed on a disk, asks who will use it, and shows a
   desktop on which each program is a process of its own. It
@@ -37,18 +37,18 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Subsystem | Level | Evidence | Largest gap |
 | --------- | ----: | -------- | ----------- |
 | Lexer, parser, code generator | 4 | `syntax` and `conformance` suites; the `fuzz` suite makes random programs, damages real ones, and compares four back ends with an interpreter of its own | |
-| Static checking (`omg --check`) | 2 | Finds undefined names, and missing or wrongly called module exports | No types: `1 - [1]` is found when it runs (L9) |
-| Type system | 0 | Values carry their types at run time only | Optional annotations and a checker (L9) |
+| Static checking (`omg --check`) | 3 | Undefined names, wrongly called modules, and values of a kind that can only fail, with written types or without. All 2,344 lines that it called wrong in 861 random programs did fail, and it was silent about 260 programs of the repository; `types` suite | Says nothing where something could be right |
+| Type system | 3 | Optional types for variables, parameters and results, which hold on all back ends ([ADR 13](docs/adr/0013-optional-types.md)) | None for fields of classes or raw mode; the kind of what is in a list is looked at by `--check` only |
 | Diagnostics | 3 | A syntax error shows the line, a marker under the place and often a hint, up to ten at once; `syntax` suite | Errors that are found when a program runs have a line and no column |
 | Errors and tracebacks | 4 | `try` / `except` / `finally` and tracebacks agree on every back end | |
 | Bytecode VM | 4 | Runs the whole corpus and the REPL; `omg --vm` | Slow on loops, which matters little since `omg foo.omg` runs machine code |
 | x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI; 47,000 random procedures gave the same as on the VM. Faster than the C route on `nbody` and `matmul`, 1.2 to 1.9 times slower on `mandelbrot`, `gcd` and `sieve` | Loops outside of a proc have no fast version (L29) |
-| C back end and runtime | 3 | Corpus passes under AddressSanitizer and UndefinedBehaviorSanitizer in CI; strings, lists and dicts are given back | A caught error leaves memory behind (L22); `omg` itself took gcc five minutes at `-O1` (L24) |
+| C back end and runtime | 3 | Corpus passes under AddressSanitizer and UndefinedBehaviorSanitizer in CI; strings, lists and dicts are given back | A caught error leaves 60 to 1,100 bytes behind (L22); `omg` itself took gcc five minutes at `-O1` (L24) |
 | JavaScript back end and runtime | 3 | Corpus passes under node; runs the web playground | No sockets, windows or sound |
-| Memory management | 3 | Reference counting; no growth for objects, strings, lists, dicts and closures, on x86-64 and through C | Cycles are never freed |
-| Concurrency | 1 | One event loop over `tcp_poll`; `fork` on Unix | No threads, tasks or use of a second core (L11) |
-| Foreign function interface | 3 | All ten builtins, callbacks included, on Windows and in C builds | A normal Linux build cannot load a shared library |
-| Standard library | 3 | 19 modules with conformance programs, processes and files among them | No dates, no compression, no TLS as a module |
+| Memory management | 4 | Reference counting, and a search for values that hold each other ([ADR 18](docs/adr/0018-values-that-hold-each-other.md)); an error that is caught leaves nothing behind in machine code. The `cycles` suite runs the language's tests with a search at every 7th chance | The program stands still during a search: 28 ms with 100,000 values in use |
+| Concurrency | 2 | One event loop over `tcp_poll`; `std/workers` shares a list of work out to copies of the program ([ADR 16](docs/adr/0016-workers-are-copies.md)): four of them take 81 ms for what takes one 272 | One after the other on Windows (L38) and in JavaScript; no threads, by design |
+| Foreign function interface | 3 | All ten builtins, callbacks included, on Linux, Windows and in C builds; tried with SQLite and SDL2 | Not in the interpreter and the REPL |
+| Standard library | 3 | 20 modules with conformance programs, processes and files among them | No dates, no compression, no TLS as a module |
 | Compile-time evaluation | 1 | Constants are folded | Nothing the programmer can ask for |
 | Low-level code (raw mode) | 3 | The runtime and the OS kernel are written in it; [layouts](docs/adr/0008-layouts-in-raw-mode.md) name the fields of what is in memory | The kernel still reads most of its fields by adding offsets |
 | Building and cross-compiling | 4 | Builds itself in about 1.2 s; Linux and Windows build for each other | ARM and macOS need a C compiler |
@@ -116,11 +116,11 @@ reference: the same file runs on both and must print the same.
 
 | Thing | Level | Evidence |
 | ----- | ----: | -------- |
-| Tests | 4 | 51 suites, about 2,000 checks, about ten minutes on four processors, half of it for OMG OS in QEMU |
+| Tests | 4 | 57 suites, about 2,000 checks, about ten minutes on four processors, half of it for OMG OS in QEMU |
 | Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #160. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
 | Bootstrap | 4 | `bin/omg` rebuilds itself to the same bytes; the frozen Rust seed was not tried in this audit |
 | Benchmarks | 3 | [`benchmarks/`](benchmarks/README.md); a workflow compares a changed toolchain with the one on `main` |
 | Fuzzing, sanitizers | 3 | [`tests/fuzz`](tests/fuzz/README.md) with a fixed seed in every run, random ones by hand; a CI job for the sanitizers. It found 11 bugs, all fixed |
 | Website | 2 | Failed to build from `3dc7759` until the fix that came with this page |
 
-The codes (L9, K5, T6) are items in [BACKLOG.md](BACKLOG.md).
+The codes (L22, K29, T6) are items in [BACKLOG.md](BACKLOG.md).

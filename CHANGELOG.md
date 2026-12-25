@@ -38,6 +38,16 @@ requests have the rest.
   and scale.
 - `tools/lib/clock.omg`: the date and the time where the user is, with
   the time zones of the world built in.
+- Optional types, `proc add(a: Int, b: Int): Int`, which hold on every back
+  end, and `omg --check` finds values of a wrong kind in any program
+  ([ADR 13](docs/adr/0013-optional-types.md), #158, as all that follows
+  about the language).
+- `std/workers` does work on all processors
+  ([ADR 16](docs/adr/0016-workers-are-copies.md)).
+- Programs on Linux can use shared libraries without a C compiler.
+- What a shell needs for job control, signals that a program hears, IPv6,
+  and paths that are names in an open folder
+  ([ADR 22](docs/adr/0022-names-in-an-open-folder.md)).
 - Archives: the commands `gzip`, `gunzip`, `zcat`, `tar`, `zip` and `unzip`
   ([`tools/unix`](tools/unix/README.md#archives)), and the file manager
   unpacks and makes them. `.xz`, `.bz2` and `.zst`, alone or around a tar,
@@ -134,6 +144,12 @@ requests have the rest.
 
 ### Changed
 
+- Values that hold each other are given back
+  ([ADR 18](docs/adr/0018-values-that-hold-each-other.md)), and in machine
+  code a caught error leaves nothing in memory. 200,000 pairs of parent and
+  child take 7 MB instead of 100 (#158).
+- `omg` builds itself in three quarters of the time; `sort` is 27% faster,
+  `errors` 18%, `trees` 16% (#158).
 - Loops, fields of objects and dicts are faster on x86-64: the planets of
   `nbody` 308 → 49 ms, `mandelbrot` 143 → 55 ms
   ([figures](https://github.com/sentrychris/omglang/pull/154)). Sorting with
@@ -154,6 +170,13 @@ requests have the rest.
 
 ### Fixed
 
+- In machine code a loop inside another loop could spoil the counter of the
+  outer one, which then ran for ever or counted wrong (#158).
+- `""` is no path any more. It was the current folder, so
+  `files.remove_tree("")` removed folders at the root of the disk that had
+  the names of those in the current one (#158).
+- `ls` does what all its options say, `unzip` has `-D`, and `touch -a` no
+  longer changes the wrong time.
 - Somebody who may write in a folder could have `rm -r`, `find -delete`,
   `chmod -R`, `chown -R` or `cp -r`, run there by root, work on files
   elsewhere, with a link put in the way at the right moment.

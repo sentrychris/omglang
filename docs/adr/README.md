@@ -17,8 +17,12 @@ replaced it.
 | [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 | [9](0009-an-installed-disk.md) | An installed disk has a GPT, two ways to start, and one OMGFS | accepted; built |
 | [10](0010-users-and-logging-in.md) | Users, passwords and logging in | accepted; built |
+| [13](0013-optional-types.md) | Types may be written, and what is written holds | accepted; built |
 | [14](0014-revoked-certificates.md) | The browser looks for revoked certificates on the authorities' lists | accepted; built |
+| [16](0016-workers-are-copies.md) | Work on several processors is done by copies of the program | accepted; built |
 | [17](0017-pages-kept-apart.md) | The browser keeps pages apart as the standards say, with Chromium as the judge | accepted; built |
+| [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
+| [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

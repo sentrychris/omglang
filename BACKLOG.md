@@ -29,7 +29,7 @@ and waiting for its pull request. Finished items move to
 
 | Lane | Now | Then |
 | ---- | --- | ---- |
-| L | #158 | L22, L37 |
+| L | #167 | L22, L37 |
 | K | K31 | K29 |
 | D | | K27 |
 | G | G28, G26 | |
@@ -42,7 +42,7 @@ has to pass on top of the one before. In this order:
 | | Items | What |
 | - | ----- | ---- |
 | 1 | T16 | The fuzzer makes programs of several files |
-| 2 | L9, L11, L18, L36 | Types, work on several processors, values that hold each other are freed (#158) |
+| 2 | G27 | The last commands of POSIX, job control in the shell |
 | 3 | K24, K32 | IPv6, `ping` and more for the network, disks and cards of virtual machines (#164) |
 | 4 | I3, I6 | Updates that can be undone, encrypted disks |
 | 5 | I7, I8, K33 | USB sticks, windows for updates and for the disk's password, exFAT |
@@ -56,23 +56,17 @@ has to pass on top of the one before. In this order:
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| L9 | L | finished, #158 | **Optional types** that are checked when a program runs, and by `--check`, which follows the kinds of values through a program with or without them ([ADR 13](https://github.com/sentrychris/omglang/pull/158)) |
-| L11 | L | finished, #158 | **More than one core**: `std/workers` shares a list of work out to copies of the program (ADR 16). On Windows and in JavaScript it is done one after the other |
 | L16 | L | finished, a pull request of its own | **Packages.** A manifest, versions, a lock file, sources that are fetched, and `omg-pkg`. The language finds the packages of a project already |
-| L18 | M | finished, #158 | **Shared libraries from a normal Linux build**: `ffi_open` without a C compiler |
-| L22 | S | open | **Memory after a caught error.** The values that an expression was working with when it raised stay in memory, and in C builds also the variables of the procs that were left. With #158 this is the last thing that is never given back |
+| L22 | S | open | **Memory after a caught error, in C builds.** Machine code gives everything back since #158. Through C the variables of the procs that were left stay in memory: 60 to 1,100 bytes for each error. The way that seems best is `__attribute__((cleanup))` with `-fexceptions` and `_Unwind_ForcedUnwind`; a trial works with gcc and clang, not with MinGW, and makes `omg` take a quarter longer to compile |
 | L23 | S | open | **sin, cos and tan of large numbers** lose digits on x86-64: seven are right at 10^12 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. CI keeps what clang made of each file, and large tables are data now (the browser at `-O3`: 351 seconds instead of 568); gcc was not measured again |
 | L29 | M | open | **What the faster loops left over.** Sorting with a proc that compares became 12% slower with the faster loops, cause unknown; comparing texts is 17% of the time that `omg` takes to build itself; loops outside of a proc have no fast version |
-| L30 | S | finished, #158 | **Setting the clock**: `time_set`. OMG OS has the call for it with K24 |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`, such as the browser. Windows of the toolkit have them, and so does everything on the desktop of OMG |
-| L32 | S | open | **Small things that programs ran into**: `tcp_listen(host, 0)` does not say which port it got, and a stack overflow in a C build says "line 0" |
+| L32 | S | open | **Small things that programs ran into**: a stack overflow in a C build says "line 0" |
 | L33 | M | open | **Debug information for Windows**, and lines for the runtime's own procs |
-| L34 | S | finished, #158 | **Files relative to an open directory** (ADR 22), and files that must not be there yet. The commands use both |
 | L35 | M | open | **Programs without what they do not use.** A program with the toolkit is 6 to 7 MB, because every proc of every module it imports is in it. Leave out those that nothing can call, and say how procs that are only reached through a value or a name are kept |
-| L36 | S | finished, #158 | **C builds, found by the tests of the desktop**: a double free after some calls with relative paths, keys that a terminal of macOS keeps for itself, and a stack of 8 MB there |
-| L37 | M | after L9 | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
-| L38 | S | after L11 | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
+| L37 | M | open | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
+| L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
 | L39 | M | open | **Calls that commands and the shell still miss**: to become another program (`exec`; `env`, `nohup` and `admin` have to stay beside what they start), to wait until the disk has everything (`sync`, `fsync`), to cut a file to a length, a second name for a file, `nice`, the settings of a terminal, a pipe with a name, limits, when a file was read (`touch -a`) and the times of a link. Also a path of 4,094 or 4,095 bytes, which Linux takes and `omg` refuses |
 
 ## OMG OS
