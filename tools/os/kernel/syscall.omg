@@ -46,6 +46,16 @@ proc path_copy(p, uva) {
         }
         return 0 - EFAULT
     }
+    if __peek64(p + P_ROOT) != 0 and path_made_up(buf) {
+        # /dev, /proc and /sys are in the real root. Shut in as it is, the program means
+        # directories on the disk with these names, and "/./dev" is only ever that.
+        if n + 3 > PATH_MAX { return 0 - ENAMETOOLONG }
+        loop n >= 0 {
+            __poke8(buf + n + 2, __peek8(buf + n))
+            n -= 1
+        }
+        __poke8(buf + 1, 46)
+    }
     alloc r := made_from_root(p, buf)
     if r < 0 {
         return r
@@ -1320,9 +1330,67 @@ proc sys_chdir(p, upath) {
     return r
 }
 
+# From now on "/" is this directory for the program and what it starts. It stays where it
+# is, which may be outside: as on Linux, going to "/" is its own business.
+proc sys_chroot(p, upath) {
+    alloc path := path_get(p, upath)
+    if path < 0 {
+        return path
+    }
+    if path_made_up(path) {
+        return dev_find(path) > 0 or text_mode(path) >= 0 ? 0 - ENOTDIR : 0 - EINVAL
+    }
+    fs_enter()
+    alloc r := fs_find(__peek64(p + P_CWD), path)
+    if r >= 0 {
+        if fs_is_dir(r) == 0 {
+            r := fs_no_dir(r)
+        } elif fs_may(r, MAY_RUN) == 0 {
+            r := 0 - EACCES
+        } elif user_is_root(p) == 0 {
+            r := 0 - EPERM
+        } else {
+            alloc old := __peek64(p + P_ROOT)
+            prog_put(p, P_ROOT, fs_hold(r) + 1)
+            if old > 0 { fs_unhold(old - 1) }
+            r := 0
+        }
+    }
+    fs_leave()
+    return r
+}
+
+# The path of directory `dir` for a program that is shut in somewhere, in place of the one
+# from the real root, of `len` bytes at `buf`. Returns its length, or an error.
+proc path_from_top(p, dir, buf, len) {
+    if len < 0 or __peek64(p + P_ROOT) <= 0 {
+        return len
+    }
+    alloc top := kmalloc(PAGE_SIZE)
+    if top == 0 {
+        return 0 - ENOMEM
+    }
+    alloc n := fs_path_of(__peek64(p + P_ROOT) - 1, top, PAGE_SIZE)
+    if n == 1 { n := 0 }                        # "/"
+    if n >= 0 {
+        if len >= n and __memcmp(buf, top, n) == 0 and (__peek8(buf + n) == 47 or len == n) {
+            len -= n
+            cstr_copy(buf, buf + n, PAGE_SIZE)
+            if len == 0 { len := cstr_copy_omg(buf, "/", PAGE_SIZE) }
+        } else {
+            cstr_copy(top, buf, PAGE_SIZE)
+            len := cstr_copy_omg(buf, "(unreachable)", PAGE_SIZE)
+            len += cstr_copy(buf + len, top, PAGE_SIZE - len)
+        }
+    }
+    kfree(top)
+    return len
+}
+
 proc sys_getcwd(p, ubuf, n) {
     alloc buf := __peek64(p + P_BUF)
-    alloc len := dir_path(dir_keep(p), buf, PAGE_SIZE)
+    alloc dir := dir_keep(p)
+    alloc len := path_from_top(p, dir, buf, dir_path(dir, buf, PAGE_SIZE))
     if len < 0 {
         return len
     }
@@ -2002,6 +2070,7 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 77  { return sys_truncate_fd(p, a, b) }
     if nr == 79  { return sys_getcwd(p, a, b) }
     if nr == 80  { return sys_chdir(p, a) }
+    if nr == 161 { return sys_chroot(p, a) }
     if nr == 82  { return sys_rename(p, a, b) }
     if nr == 83  { return sys_mkdir(p, a, b) }
     if nr == 84  { return sys_rmdir(p, a) }
