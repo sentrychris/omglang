@@ -1,0 +1,230 @@
+# tools/os/kernel/pci.omg
+#
+# What every PCI driver needs, on top of the bus scan in hw_ext.omg: finding a
+# device, switching it on, memory it can reach by DMA, and sharing an interrupt
+# line. `ent` is a row of the device table, as pci_entry_ptr returns it.
+#
+# The kernel reaches device registers and DMA memory through the direct map
+# (vmm.omg), and a device knows only physical addresses: give it
+# virt_to_phys(p). Registers are read and written with __peek32 and __poke32;
+# the compiler keeps every such access, in order.
+#
+# The direct map does not mark registers as uncached. It relies on the BIOS
+# having done so in the MTRRs, as PC firmware does for the PCI hole.
+
+alloc PCI_REG_COMMAND     := 0x04
+alloc PCI_REG_BAR0        := 0x10
+alloc PCI_CMD_IO          := 0x0001
+alloc PCI_CMD_MEMORY      := 0x0002
+alloc PCI_CMD_MASTER      := 0x0004
+alloc PCI_CMD_INTX_OFF    := 0x0400
+
+# === Configuration Space ====================================================
+
+proc pci_write32(bus, dev, fn, off, val) {
+    alloc addr := 0x80000000 | ((bus & 0xFF) << 16) | ((dev & 0x1F) << 11) | ((fn & 0x07) << 8) | (off & 0xFC)
+    alloc flags := hal_irq_save()
+    __outl(PCI_CFG_ADDR, addr)
+    __outl(PCI_CFG_DATA, val & 0xFFFFFFFF)
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc pci_ent_read32(ent, off) {
+    return pci_read32(__peek8(ent + PCI_OFF_BUS), __peek8(ent + PCI_OFF_DEV), __peek8(ent + PCI_OFF_FN), off)
+}
+
+proc pci_ent_write32(ent, off, val) {
+    return pci_write32(__peek8(ent + PCI_OFF_BUS), __peek8(ent + PCI_OFF_DEV), __peek8(ent + PCI_OFF_FN), off, val)
+}
+
+# === Finding Devices ========================================================
+
+# The nth device (from 0) with this vendor and device id, or 0.
+proc pci_find(vendor, device, nth) {
+    alloc i := 0
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        if __peek16(ent + PCI_OFF_VENDOR) == vendor and __peek16(ent + PCI_OFF_DEVICE) == device {
+            if nth == 0 {
+                return ent
+            }
+            nth -= 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+# The nth device (from 0) of this class, or 0. A progif of -1 matches any.
+proc pci_find_class(cls, sub, progif, nth) {
+    alloc i := 0
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        if __peek8(ent + PCI_OFF_CLASS) == cls and __peek8(ent + PCI_OFF_SUBCLASS) == sub {
+            if progif < 0 or __peek8(ent + PCI_OFF_PROGIF) == progif {
+                if nth == 0 {
+                    return ent
+                }
+                nth -= 1
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Where the kernel can reach memory BAR n (0..5). 0 when the BAR is empty, is
+# an I/O BAR, or lies above the 4 GiB that the direct map covers.
+proc pci_bar(ent, n) {
+    if ent == 0 or n < 0 or n > 5 {
+        return 0
+    }
+    alloc lo := pci_ent_read32(ent, PCI_REG_BAR0 + n * 4)
+    if (lo & 1) != 0 {
+        return 0
+    }
+    if (lo & 6) == 4 {
+        if n == 5 or pci_ent_read32(ent, PCI_REG_BAR0 + n * 4 + 4) != 0 {
+            return 0
+        }
+    }
+    alloc phys := lo & 0xFFFFFFF0
+    if phys == 0 {
+        return 0
+    }
+    return phys_to_virt(phys)
+}
+
+# Let the device answer at its BARs, read and write memory by itself, and
+# raise its interrupt line.
+proc pci_enable(ent) {
+    # The upper half of this register is the status, whose bits are cleared by
+    # writing ones. Zeros leave it alone.
+    alloc cmd := pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF
+    cmd := (cmd | PCI_CMD_IO | PCI_CMD_MEMORY | PCI_CMD_MASTER) & (PCI_CMD_INTX_OFF ^ 0xFFFF)
+    pci_ent_write32(ent, PCI_REG_COMMAND, cmd)
+    return 0
+}
+
+# === DMA Memory =============================================================
+
+# Zeroed memory that a device can reach: whole pages, physically one after the
+# other, below 512 MiB. Returns the kernel's address, or 0 when there is no such
+# run of pages.
+proc dma_alloc(nbytes) {
+    if nbytes <= 0 {
+        return 0
+    }
+    return pmm_alloc_pages(__lsr(nbytes + PAGE_SIZE - 1, 12))
+}
+
+proc dma_free(addr, nbytes) {
+    if addr == 0 or nbytes <= 0 {
+        return 0
+    }
+    return pmm_free_range(addr, __lsr(nbytes + PAGE_SIZE - 1, 12))
+}
+
+# === Shared Interrupt Lines =================================================
+#
+# PCI devices share interrupt lines, so a line has a list of handlers. Each one
+# asks its own device whether it raised the interrupt, quiets it if so, and
+# returns 1, or returns 0 when it was not that device. Handlers run with
+# interrupts off and must not sleep.
+
+alloc IRQ_LINES           := 16
+alloc IRQ_PER_LINE        := 4
+alloc IRQ_STRAY_MAX       := 1000
+
+alloc irq_handlers        := 0              # IRQ_LINES x IRQ_PER_LINE proc addresses
+alloc irq_strays          := 0              # IRQ_LINES counts of unclaimed interrupts
+
+proc irq_unmask(irq) {
+    alloc flags := hal_irq_save()
+    if irq >= 8 {
+        __outb(PIC2_DATA, __inb(PIC2_DATA) & ((1 << (irq - 8)) ^ 0xFF))
+        irq := 2                            # the line the second PIC hangs on
+    }
+    __outb(PIC1_DATA, __inb(PIC1_DATA) & ((1 << irq) ^ 0xFF))
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc irq_mask(irq) {
+    alloc flags := hal_irq_save()
+    if irq >= 8 {
+        __outb(PIC2_DATA, __inb(PIC2_DATA) | (1 << (irq - 8)))
+    } else {
+        __outb(PIC1_DATA, __inb(PIC1_DATA) | (1 << irq))
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Run handler, a proc without arguments, when this line interrupts. Returns 0
+# when the line cannot be a PCI line (the BIOS writes 255 for "not connected")
+# or already has IRQ_PER_LINE handlers; the driver then has to poll.
+proc irq_attach(irq, handler) {
+    if irq < 3 or irq >= IRQ_LINES or irq == 8 or irq == 13 or handler == 0 {
+        return 0
+    }
+    if irq_handlers == 0 {
+        irq_strays := kcalloc(IRQ_LINES * 8)
+        irq_handlers := kcalloc(IRQ_LINES * IRQ_PER_LINE * 8)
+    }
+    if irq_handlers == 0 or irq_strays == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc i := 0
+    loop i < IRQ_PER_LINE {
+        alloc at := irq_handlers + (irq * IRQ_PER_LINE + i) * 8
+        if __peek64(at) == 0 {
+            __poke64(at, handler)
+            irq_unmask(irq)
+            hal_irq_restore(flags)
+            return 1
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Called by the interrupt dispatcher before it acknowledges the PIC. Returns how
+# many handlers said the interrupt was theirs.
+proc irq_run(irq) {
+    if irq_handlers == 0 or irq_strays == 0 {
+        return 0
+    }
+    alloc claimed := 0
+    alloc attached := 0
+    alloc i := 0
+    loop i < IRQ_PER_LINE {
+        alloc handler := __peek64(irq_handlers + (irq * IRQ_PER_LINE + i) * 8)
+        if handler != 0 {
+            attached += 1
+            if __icall0(handler) != 0 {
+                claimed += 1
+            }
+        }
+        i += 1
+    }
+    # A line that is held down by a device nobody drives would interrupt for
+    # ever. Give up on it instead; the drivers on it still poll.
+    alloc strays := irq_strays + irq * 8
+    if claimed != 0 or attached == 0 {
+        __poke64(strays, 0)
+    } else {
+        __poke64(strays, __peek64(strays) + 1)
+        if __peek64(strays) == IRQ_STRAY_MAX {
+            irq_mask(irq)
+            ser_puts("[OMG-OS] WARN: nobody handles IRQ ")
+            ser_dec(irq)
+            ser_puts(", line switched off")
+            ser_nl()
+        }
+    }
+    return claimed
+}
