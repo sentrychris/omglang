@@ -604,7 +604,11 @@ alloc lo_packets        := 0               # and ever,
 alloc lo_bytes          := 0
 alloc lo_now            := 0               # 1: the packet that is looked at is from here
 
-proc lo_send(pkt, len) {
+# At which card the packet that is looked at has come in. What this machine sends to a
+# group, or to everybody, comes back to it as if the network card had brought it.
+alloc net_in_card       := NET_IFACE
+
+proc lo_send(pkt, len, card) {
     if lo_ring == 0 {
         lo_ring := kmalloc(LO_SIZE)
         if lo_ring == 0 {
@@ -624,7 +628,7 @@ proc lo_send(pkt, len) {
         __poke64(lo_ring + at, 0)
         at := 0
     }
-    __poke64(lo_ring + at, len)
+    __poke64(lo_ring + at, len | (card << 32))
     mem_copy(lo_ring + at + 8, pkt, len)
     lo_in += skip + need
     lo_count += 1
@@ -641,7 +645,8 @@ proc lo_poll() {
     lo_now := 1
     loop n > 0 {
         alloc b := lo_ring + (lo_out & (LO_SIZE - 1))
-        alloc len := __peek64(b)
+        alloc len := __peek32(b)
+        net_in_card := __peek32(b + 4)
         if len == 0 {
             lo_out += LO_SIZE - (lo_out & (LO_SIZE - 1))
             continue
@@ -656,6 +661,7 @@ proc lo_poll() {
         n -= 1
     }
     lo_now := 0
+    net_in_card := NET_IFACE
     return 0
 }
 
@@ -732,6 +738,16 @@ proc sk_send(sk, proto, src, dst, len) {
     return ip_send_with(__peek64(sk + SK_CUT), __peek64(sk + SK_HOPS), __peek64(sk + SK_TOS), proto, src, dst, len)
 }
 
+# A datagram, with what dg_begin has found out.
+proc dg_send(proto, addr, len) {
+    net_via := dg_via
+    net_us := dg_us
+    alloc r := ip_send_with(dg_cut, dg_hops, dg_tos, proto, dg_src, addr, len)
+    net_via := NET_IFACE
+    net_us := 0
+    return r
+}
+
 proc ip_send_with(cut, hops, tos, proto, src, dst, len) {
     net_cut := cut
     net_hops := hops
@@ -782,11 +798,16 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
     if len > LO_ROOM or (len > IP_MTU - IP_HDR and ours == 0) {
         return NET_EMSGSIZE
     }
-    alloc h := at - IP_HDR
+    alloc size := IP_HDR
+    if proto == IP_IGMP {
+        size += 4                           # with "routers should look at it"
+        put_be32(at - 4, 0x94040000)
+    }
+    alloc h := at - size
     alloc frame := h - ETH_HDR
-    __poke8(h, 0x45)
+    __poke8(h, 0x40 | __lsr(size, 2))
     __poke8(h + 1, net_tos)
-    put_be16(h + 2, IP_HDR + len)
+    put_be16(h + 2, size + len)
     put_be16(h + 4, id)
     put_be16(h + 6, split)
     __poke8(h + 8, IP_HOPS)
@@ -795,19 +816,32 @@ proc ip4_put(at, proto, src, dst, len, id, split) {
     __poke16(h + 10, 0)
     put_be32(h + 12, src)
     put_be32(h + 16, dst)
-    __poke16(h + 10, net_sum_end(net_sum(0, h, IP_HDR)))
+    __poke16(h + 10, net_sum_end(net_sum(0, h, size)))
 
     if ours != 0 {
-        return lo_send(h, IP_HDR + len)
+        return lo_send(h, size + len, IFACE_LO)
+    }
+    alloc group := __lsr(dst, 28) == 14
+    if group and net_via == IFACE_LO {
+        return lo_send(h, size + len, IFACE_LO)
     }
     if net_present == 0 {
         return NET_ENETDOWN
     }
     __memcpy(frame + 6, net_mac, 6)
     put_be16(frame + 12, ETH_IP)
-    alloc total := ETH_HDR + IP_HDR + len
-    if net_is_broadcast(dst) != 0 {
+    alloc total := ETH_HDR + size + len
+    if group or net_is_broadcast(dst) != 0 {
         __memset(frame, 0xFF, 6)
+        alloc back := net_us != 0 and src != 0
+        if group {
+            mg_mac_of(frame, addr_set_v4(mg_scratch, dst))
+            if back { back := mg_is_ours4(NET_IFACE, dst) }
+        }
+        if back { lo_send(h, size + len, NET_IFACE) }
+        if __peek8(h + 8) == 0 {
+            return 1                        # not even over the cable
+        }
         if net_send_frame(frame, total) == 0 {
             return NET_ENOBUFS
         }
@@ -915,12 +949,19 @@ proc ip_input(h, len) {
     # Before there is an address, an offer of one may already be sent to it.
     alloc ours := net_is_ours(dst)
     alloc bcast := net_is_broadcast(dst)
-    if ours == 0 and bcast == 0 and net_ip != 0 {
+    if __lsr(dst, 28) == 14 {
+        if mg_is_ours4(net_in_card, dst) == 0 {
+            ip_rx_other += 1
+            return 0
+        }
+    } elif ours == 0 and bcast == 0 and net_ip != 0 {
         ip_rx_other += 1
         return 0
     }
-    # Nobody can be answered at no address, a group's or everybody's.
-    if src == 0 or __lsr(src, 28) >= 14 or net_is_broadcast(src) != 0 {
+    # Nobody can be answered at no address, a group's or everybody's. Some switches have
+    # none, and ask which groups we want.
+    alloc proto := __peek8(h + 9)
+    if (src == 0 and proto != IP_IGMP) or __lsr(src, 28) >= 14 or net_is_broadcast(src) != 0 {
         ip_rx_bad += 1
         return 0
     }
@@ -930,7 +971,6 @@ proc ip_input(h, len) {
         ip_rx_fragments += 1
         return fr_input(h, hlen, total)
     }
-    alloc proto := __peek8(h + 9)
     alloc p := h + hlen
     alloc plen := total - hlen
     net_in_hops := __peek8(h + 8)
@@ -940,6 +980,12 @@ proc ip_input(h, len) {
             icmp_complain(h, ICMP_UNREACHABLE, 3)
         }
         return 0
+    }
+    if proto == IP_IGMP {
+        if lo_now != 0 {
+            return 0
+        }
+        return igmp_input(h, p, plen)
     }
     if ours == 0 {
         return 0                            # the rest is never for everybody
@@ -1087,7 +1133,7 @@ proc ip_too_big(proto, src, dst, p, room) {
 # === Sockets ================================================================
 
 alloc SK_MAX            := 128
-alloc SK_SIZE           := 1152
+alloc SK_SIZE           := 1208
 
 alloc SK_KIND           := 0
 alloc SK_LPORT          := 8
@@ -1117,6 +1163,13 @@ alloc SK_USER           := 1112            # user and group of the program that 
 alloc SK_NUMBER         := 1120            # for fstat and /proc/net, 0: no program has it
 alloc SK_CUT            := 1128            # CUT_*: what to do with long packets of IPv4,
 alloc SK_CUT6           := 1136            # and of IPv6
+alloc SK_GROUPS         := 1144            # the groups that it has joined: groups.omg
+alloc SK_GROUP_HOPS     := 1152            # as SK_HOPS, for what it sends to groups; 0: 1
+alloc SK_GROUP_CARD     := 1160            # and at which card that goes out, 0: the usual one,
+alloc SK_GROUP_FROM     := 1168            # with which IPv4 address of ours
+alloc SK_GROUP_HOPS6    := 1176            # the first two for IPv6
+alloc SK_GROUP_CARD6    := 1184
+alloc SK_BOUND          := 1192            # sockets that share a port: the latest is the highest
 
 alloc SK_UDP            := 1               # SK_TCP is in tcp.omg
 alloc SK_PING           := 3               # and these two in icmp.omg
@@ -1145,17 +1198,23 @@ alloc SKO_SAY_WHY6      := 2048
 alloc SKO_SAY_TO6_OLD   := 4096            # two of them once had other numbers
 alloc SKO_SAY_HOPS6_OLD := 8192
 alloc SKO_WHOLE6        := 16384           # do not split what goes out with IPv6
+alloc SKO_SPREAD        := 32768           # several sockets of one user share the port's work
+alloc SKO_NOT_US        := 65536           # what it sends to a group does not come back to us
+alloc SKO_NOT_US6       := 131072
+alloc SKO_ONLY_MINE     := 262144          # it gets nothing for groups that others have joined
+alloc SKO_ONLY_MINE6    := 524288
 
 # What one datagram can be sent with, instead of what its socket has.
 alloc ONCE_FROM         := 0
 alloc ONCE_HOPS         := 16
 alloc ONCE_TOS          := 24
+alloc ONCE_CARD         := 32
 
 # A datagram: the next one, its length, and then
 alloc DG_PORT           := 16              # who sent it
 alloc DG_ADDR           := 24
 alloc DG_TO             := 40              # to which of our addresses
-alloc DG_IFACE          := 56              # 1: from this machine itself, or NET_IFACE
+alloc DG_IFACE          := 56              # at which card it came: IFACE_LO or NET_IFACE
 alloc DG_HOPS           := 64              # how many routers it could still have passed
 alloc DG_TOS            := 72
 alloc DG_WHY            := 80              # only in SK_WHY: a struct sock_extended_err,
@@ -1258,6 +1317,7 @@ proc sk_reap() {
 proc sk_destroy(sk) {
     dg_free_all(__peek64(sk + SK_RX_HEAD))
     dg_free_all(__peek64(sk + SK_WHY))
+    mg_leave_all(sk)
     return sk_free(sk)
 }
 
@@ -1381,7 +1441,7 @@ proc udp_open(port, speaks) {
 # Give it a port (0: any that is free), and the address to listen at (::, every one
 # we have). Only once, and before it has sent anything.
 proc udp_bind(sk, addr, port) {
-    if port < 0 or port > 65535 or (addr_is_none(addr) == 0 and addr_is_ours(addr) == 0) {
+    if port < 0 or port > 65535 or (addr_is_none(addr) == 0 and addr_is_ours(addr) == 0 and addr_is_many(addr) == 0) {
         return NET_EINVAL
     }
     alloc r := 0
@@ -1389,7 +1449,7 @@ proc udp_bind(sk, addr, port) {
     if __peek64(sk + SK_LPORT) != 0 {
         r := NET_EINVAL
     } elif port != 0 {
-        if __peek64(sk + SK_KIND) == SK_UDP and sk_count(SK_UDP, port, sk_hears(__peek64(sk + SK_SPEAKS), addr)) != 0 {
+        if __peek64(sk + SK_KIND) == SK_UDP and udp_in_the_way(sk, addr, port) != 0 {
             r := NET_EADDRINUSE
         } else {
             __poke64(sk + SK_LPORT, port)
@@ -1398,9 +1458,49 @@ proc udp_bind(sk, addr, port) {
     if r == 0 {
         udp_name(sk)
         addr_copy(sk + SK_LADDR, addr)
+        udp_bound += 1
+        __poke64(sk + SK_BOUND, udp_bound)
     }
     net_release()
     return r
+}
+
+alloc udp_bound         := 0
+
+# Whether another socket has the port already, at the same address or at any. Two that
+# both want to share it can.
+proc udp_in_the_way(sk, addr, port) {
+    alloc hears := sk_hears(__peek64(sk + SK_SPEAKS), addr)
+    alloc has := __peek64(sk + SK_OPTIONS)
+    alloc i := 0
+    loop i < SK_MAX {
+        alloc other := __peek64(sk_table + i * 8)
+        i += 1
+        if other == 0 or other == sk {
+            continue
+        }
+        if __peek64(other + SK_KIND) != SK_UDP or __peek64(other + SK_LPORT) != port {
+            continue
+        }
+        alloc there := other + SK_LADDR
+        alloc both := has & __peek64(other + SK_OPTIONS)
+        if (sk_hears(__peek64(other + SK_SPEAKS), there) & hears) == 0 or (both & SKO_REUSE) != 0 {
+            continue
+        }
+        if (addr_is_none(addr) or addr_is_none(there) or addr_same(addr, there)) and sk_spread(sk, other) == 0 {
+            return 1
+        }
+    }
+    return 0
+}
+
+# Whether two sockets want to share the work of a port. Both have to be the same user's, or
+# anybody could take some of it.
+proc sk_spread(a, b) {
+    if (__peek64(a + SK_OPTIONS) & __peek64(b + SK_OPTIONS) & SKO_SPREAD) == 0 {
+        return 0
+    }
+    return owner_uid(__peek64(a + SK_USER)) == owner_uid(__peek64(b + SK_USER))
 }
 
 # From now on only take packets from this address and port. That settles which of
@@ -1409,14 +1509,16 @@ proc udp_connect(sk, addr, port) {
     net_acquire()
     alloc src := sk + SK_LADDR
     alloc r := 0
-    if addr_is_none(src) {
-        src := net_source_for(addr)
+    alloc keep := addr_is_many(src)         # bound to a group it gets that and nothing else
+    if keep or addr_is_none(src) {
+        src := sk_source_for(sk, addr, sk_group_card(sk, addr))
         if addr_is_none(src) { r := NET_ENETUNREACH }
     }
-    if r == 0 { r := ip_cannot(src, addr) }
+    if r == 0 and udp_may(sk, addr) == 0 { r := NET_EACCES }
+    if r == 0 and addr_is_group(addr) == 0 { r := ip_cannot(src, addr) }
     if r == 0 {
         udp_name(sk)
-        addr_copy(sk + SK_LADDR, src)
+        if keep == 0 { addr_copy(sk + SK_LADDR, src) }
         addr_copy(sk + SK_RADDR, addr)
         __poke64(sk + SK_RPORT, port)
     }
@@ -1431,21 +1533,56 @@ proc udp_take_error(sk) {
     return err
 }
 
-# The socket that wants a packet with these addresses, or 0.
+# Whether the socket wants a packet with these addresses.
+proc udp_fits(sk, src, sport, dst, dport) {
+    if sk == 0 {
+        return 0
+    }
+    if __peek64(sk + SK_LPORT) != dport or __peek64(sk + SK_KIND) != SK_UDP or sk_is_at(sk, dst) == 0 {
+        return 0
+    }
+    return addr_is_none(sk + SK_RADDR) or (addr_same(sk + SK_RADDR, src) and __peek64(sk + SK_RPORT) == sport)
+}
+
+# The socket that a packet with these addresses is for, or 0. When several share the
+# port, that is the one that says most exactly what it wants, and then the latest. Those
+# that share the work (SO_REUSEPORT) each get what comes from some of the senders.
 proc udp_find(src, sport, dst, dport) {
+    alloc best := 0
+    alloc most := -1
+    alloc sharing := 0
     alloc i := 0
     loop i < SK_MAX {
         alloc sk := __peek64(sk_table + i * 8)
-        if sk != 0 {
-            if __peek64(sk + SK_LPORT) == dport and __peek64(sk + SK_KIND) == SK_UDP and sk_is_at(sk, dst) {
-                if addr_is_none(sk + SK_RADDR) or (addr_same(sk + SK_RADDR, src) and __peek64(sk + SK_RPORT) == sport) {
-                    return sk
+        if udp_fits(sk, src, sport, dst, dport) {
+            alloc fits := (addr_is_none(sk + SK_LADDR) == 0) * 4 + (addr_is_none(sk + SK_RADDR) == 0) * 2
+            fits += __peek64(sk + SK_SPEAKS) == SPEAKS_4
+            alloc spread := (__peek64(sk + SK_OPTIONS) & SKO_SPREAD) != 0
+            alloc better := fits > most
+            if fits == most {
+                better := __peek64(sk + SK_BOUND) > __peek64(best + SK_BOUND)
+                if spread and sharing > 0 {
+                    # Each of n has the same chance, and a sender always gets the same.
+                    sharing += 1
+                    better := __umod(udp_mix(src, sport, sharing), sharing) == 0
                 }
+            } elif better {
+                sharing := spread
+            }
+            if better {
+                best := sk
+                most := fits
             }
         }
         i += 1
     }
-    return 0
+    return best
+}
+
+proc udp_mix(src, sport, n) {
+    alloc v := (__peek64(src) ^ __peek64(src + 8) ^ sport) * 0x9E3779B1 + n * 0x85EBCA77
+    v := (v ^ __lsr(v, 29)) * 0x9E3779B1
+    return __lsr(v, 24) & 0xFFFFFF
 }
 
 proc udp_close(sk) {
@@ -1468,7 +1605,38 @@ proc udp_may(sk, addr) {
 alloc dg_src            := 0
 alloc dg_hops           := 0
 alloc dg_tos            := 0
-alloc dg_cut            := 0               # and CUT_*
+alloc dg_cut            := 0               # CUT_*,
+alloc dg_via            := 0               # from which card, when it is for a group,
+alloc dg_us             := 0               # and whether it comes back to us
+alloc dg_from           := 0               # an address
+
+# The last two, for ip4_put and ip6_put.
+alloc net_via           := NET_IFACE
+alloc net_us            := 0
+
+# From which card a socket sends to `addr`, 0: the usual one. Only for groups it can say so.
+proc sk_group_card(sk, addr) {
+    if addr_is_group(addr) == 0 {
+        return 0
+    }
+    if addr_is_v4(addr) {
+        return __peek64(sk + SK_GROUP_CARD)
+    }
+    return __peek64(sk + SK_GROUP_CARD6)
+}
+
+# Which of our addresses it then uses, when nobody has said so.
+proc sk_source_for(sk, addr, card) {
+    if addr_is_v4(addr) and addr_is_group(addr) {
+        if card == __peek64(sk + SK_GROUP_CARD) and __peek64(sk + SK_GROUP_FROM) != 0 {
+            return addr_set_v4(dg_from, __peek64(sk + SK_GROUP_FROM))
+        }
+        if card == IFACE_LO and net_ip == 0 {
+            return addr_self                # else, as on Linux, the one that others know
+        }
+    }
+    return net_source_for(addr)
+}
 
 # Under the lock: before a datagram of `size` bytes behind the IP header is put together.
 # Sets those four. Returns 0 or an error.
@@ -1501,13 +1669,33 @@ proc dg_begin(sk, once, addr, port, size) {
     dg_src := sk + SK_LADDR
     dg_hops := __peek64(sk + SK_HOPS)
     dg_tos := __peek64(sk + SK_TOS)
+    dg_via := sk_group_card(sk, addr)
+    dg_us := 1
+    alloc group := addr_is_group(addr)
+    if group {
+        alloc four := addr_is_v4(addr)
+        dg_hops := __peek64(sk + SK_GROUP_HOPS6)
+        if four { dg_hops := __peek64(sk + SK_GROUP_HOPS) }
+        if dg_hops == 0 { dg_hops := 2 }
+        dg_us := (__peek64(sk + SK_OPTIONS) & (SKO_NOT_US + (four == 0) * (SKO_NOT_US6 - SKO_NOT_US))) == 0
+    }
     if once != 0 {
         dg_src := once + ONCE_FROM
-        dg_hops := __peek64(once + ONCE_HOPS)
+        if __peek64(once + ONCE_HOPS) != 0 { dg_hops := __peek64(once + ONCE_HOPS) }
         dg_tos := __peek64(once + ONCE_TOS)
+        if __peek64(once + ONCE_CARD) != 0 { dg_via := __peek64(once + ONCE_CARD) }
     }
-    if addr_is_none(dg_src) {
-        dg_src := net_source_for(addr)
+    if group and dg_via == IFACE_LO and addr_is_v4(addr) == 0 {
+        return NET_ENETUNREACH              # as on Linux
+    }
+    if addr_is_none(dg_src) or addr_is_many(dg_src) {
+        dg_src := sk_source_for(sk, addr, dg_via)
+        if group and addr_is_none(dg_src) {
+            return NET_ENETUNREACH
+        }
+        return 0
+    }
+    if group and dg_via == IFACE_LO {
         return 0
     }
     return ip_cannot(dg_src, addr)
@@ -1550,7 +1738,7 @@ proc udp_send_with(sk, once, addr, port, data, len) {
         }
         __poke16(u + 6, sum)
     }
-    r := ip_send_with(dg_cut, dg_hops, dg_tos, IP_UDP, src, addr, UDP_HDR + len)
+    r := dg_send(IP_UDP, addr, UDP_HDR + len)
     lo_settle()
     net_release()
     if r == 1 {
@@ -1641,8 +1829,7 @@ proc dg_put(sk, src, port, dst, p, n) {
     __poke64(d + DG_PORT, port)
     addr_copy(d + DG_ADDR, src)
     addr_copy(d + DG_TO, dst)
-    __poke64(d + DG_IFACE, NET_IFACE)
-    if lo_now != 0 { __poke64(d + DG_IFACE, 1) }
+    __poke64(d + DG_IFACE, net_in_card)
     __poke64(d + DG_HOPS, net_in_hops)
     __poke64(d + DG_TOS, net_in_tos)
     __poke64(d + DG_WHY, 0)
@@ -1678,6 +1865,9 @@ proc udp_input(src, dst, u, len) {
             return 1
         }
     }
+    if addr_is_many(dst) {
+        return udp_to_many(src, get_be16(u), dst, get_be16(u + 2), u + UDP_HDR, ulen - UDP_HDR)
+    }
     alloc sk := udp_find(src, get_be16(u), dst, get_be16(u + 2))
     if sk == 0 {
         return fw_silent(IP_UDP, src, get_be16(u + 2))
@@ -1690,11 +1880,26 @@ proc udp_input(src, dst, u, len) {
     return 1
 }
 
+# The `n` bytes at p are for a group, or for everybody: each socket gets them.
+proc udp_to_many(src, sport, dst, dport, p, n) {
+    alloc i := 0
+    loop i < SK_MAX {
+        alloc sk := __peek64(sk_table + i * 8)
+        if udp_fits(sk, src, sport, dst, dport) {
+            if mg_wants(sk, dst) {
+                if fw_datagram(sk, src, sport) == FW_ALLOW { dg_put(sk, src, sport, dst, p, n) }
+            }
+        }
+        i += 1
+    }
+    return 1
+}
+
 # === Setup ==================================================================
 
 proc ip_init() {
     net_tx := kcalloc(IP_PAYLOAD + IP_MOST + 1)
-    alloc addrs := kcalloc(16 * 6)
+    alloc addrs := kcalloc(16 * 7)
     arp_frame := kcalloc(64)
     arp_table := kcalloc(ARP_MAX * ARP_STRIDE)
     sk_table := kcalloc(SK_MAX * 8)
@@ -1708,8 +1913,9 @@ proc ip_init() {
     ip_dst := addrs + 48
     net_ip_addr := addr_set_v4(addrs + 64, 0)
     fail_by := addrs + 80
+    dg_from := addrs + 96
     way_table := kcalloc(WAY_MAX * WAY_SIZE)
-    if way_table == 0 or fr_init() == 0 {
+    if way_table == 0 or fr_init() == 0 or mg_init() == 0 {
         return 0
     }
     return ip6_init()

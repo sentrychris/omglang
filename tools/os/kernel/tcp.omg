@@ -359,20 +359,33 @@ proc tcp_find(laddr, lport, raddr, rport) {
     return 0
 }
 
-proc tcp_find_listener(laddr, port) {
+# The socket that listens there, for a call from `raddr`. One for just this address of ours
+# comes first. Those that share the work each get the calls of some machines.
+proc tcp_find_listener(laddr, port, raddr, rport) {
+    alloc best := 0
+    alloc most := -1
+    alloc sharing := 0
     alloc i := 0
     loop i < SK_MAX {
         alloc sk := __peek64(sk_table + i * 8)
         if sk != 0 {
             if tk(sk, SK_LPORT) == port and tk(sk, SK_KIND) == SK_TCP and tk(sk, TK_STATE) == TS_LISTEN {
                 if sk_is_at(sk, laddr) {
-                    return sk
+                    alloc fits := addr_is_none(sk + SK_LADDR) == 0
+                    if fits > most {
+                        best := sk
+                        most := fits
+                        sharing := 1
+                    } elif fits == most {
+                        sharing += 1
+                        if __umod(udp_mix(raddr, rport, sharing), sharing) == 0 { best := sk }
+                    }
                 }
             }
         }
         i += 1
     }
-    return 0
+    return best
 }
 
 # === Sending Packets ========================================================
@@ -1300,7 +1313,7 @@ proc tcp_input(src, dst, p, len) {
         }
     }
     if sk == 0 {
-        alloc parent := tcp_find_listener(dst, sg_dport)
+        alloc parent := tcp_find_listener(dst, sg_dport, src, sg_sport)
         if parent == 0 {
             if fw_silent(IP_TCP, src, sg_dport) != 0 {
                 return 0
@@ -1510,19 +1523,26 @@ proc stream_open(speaks) {
     return sk
 }
 
-proc tcp_port_used(port, hears) {
+# Whether another socket listens there already, or will, at the same address or at any.
+proc tcp_port_used(sk, addr, port) {
+    alloc hears := sk_hears(tk(sk, SK_SPEAKS), addr)
     alloc i := 0
     loop i < SK_MAX {
-        alloc sk := __peek64(sk_table + i * 8)
-        if sk != 0 {
-            if tk(sk, SK_KIND) == SK_TCP and tk(sk, SK_LPORT) == port and (sk_hears(tk(sk, SK_SPEAKS), sk + SK_LADDR) & hears) != 0 {
-                alloc st := tk(sk, TK_STATE)
-                if st == TS_LISTEN or (st == TS_CLOSED and tk(sk, TK_ERROR) == 0) {
-                    return 1
-                }
+        alloc other := __peek64(sk_table + i * 8)
+        i += 1
+        if other == 0 or other == sk {
+            continue
+        }
+        if tk(other, SK_KIND) != SK_TCP or tk(other, SK_LPORT) != port {
+            continue
+        }
+        alloc st := tk(other, TK_STATE)
+        alloc there := other + SK_LADDR
+        if (st == TS_LISTEN or (st == TS_CLOSED and tk(other, TK_ERROR) == 0)) and (sk_hears(tk(other, SK_SPEAKS), there) & hears) != 0 {
+            if (addr_is_none(addr) or addr_is_none(there) or addr_same(addr, there)) and sk_spread(sk, other) == 0 {
+                return 1
             }
         }
-        i += 1
     }
     return 0
 }
@@ -1532,11 +1552,12 @@ proc tcp_port_used(port, hears) {
 proc stream_bind(sk, addr, port) {
     alloc r := 0
     net_acquire()
-    if tk(sk, SK_LPORT) != 0 or port < 0 or port > 65535 or (addr_is_none(addr) == 0 and addr_is_ours(addr) == 0) {
+    # At the address of a group it will never be called, but Linux lets it try.
+    if tk(sk, SK_LPORT) != 0 or port < 0 or port > 65535 or (addr_is_none(addr) == 0 and addr_is_ours(addr) == 0 and addr_is_many(addr) == 0) {
         r := NET_EINVAL
     } elif port == 0 {
         tk_set(sk, SK_LPORT, sk_free_port(SK_TCP))
-    } elif tcp_port_used(port, sk_hears(tk(sk, SK_SPEAKS), addr)) != 0 {
+    } elif tcp_port_used(sk, addr, port) != 0 {
         r := NET_EADDRINUSE
     } else {
         tk_set(sk, SK_LPORT, port)
@@ -1621,7 +1642,7 @@ proc stream_connect(sk, addr, port, ticks) {
         r := NET_EISCONN                    # it has had its connection
     } elif st == TS_CLOSED {
         alloc here := sk + SK_LADDR
-        if addr_is_none(here) {
+        if addr_is_none(here) or addr_is_many(here) {
             here := net_source_for(addr)
         }
         r := NET_ENETUNREACH
