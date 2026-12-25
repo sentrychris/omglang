@@ -1,7 +1,8 @@
 # tools/os/kernel/dns.omg
 #
-# Finding the address behind a name (RFC 1035), by asking the DNS server that
-# DHCP named. Asks over UDP, and over TCP when the answer says that it was cut
+# Finding the address behind a name (RFC 1035, and RFC 3596 for IPv6), by asking the
+# DNS servers that DHCP, a router or /etc/network named, one after the other until
+# one answers. Asks over UDP, and over TCP when the answer says that it was cut
 # off. Remembers a few answers for as long as they are good.
 #
 # Whoever can guess a question could answer it in place of the server. So every
@@ -24,13 +25,27 @@ alloc DW_TARGET         := 256             # what its aliases lead to so far
 alloc DW_OWNER          := 512
 alloc DW_QUERY          := 768             # two bytes of length for TCP, the question
 alloc DW_MSG            := 1152
-alloc DW_FROM           := 5248
-alloc DW_SIZE           := 5264
+alloc DW_FROM           := 5248            # who answered: address and port
+alloc DW_SERVER         := 5272
+alloc DW_ADDR           := 5288            # what we look for
+alloc DW_KIND           := 5304            # DNS_A or DNS_AAAA
+alloc DW_SIZE           := 5312
+
+alloc DNS_A             := 1               # an IPv4 address
+alloc DNS_AAAA          := 28              # an IPv6 address
+alloc DNS_CNAME         := 5
+
+# What an answer comes to, besides an error.
+alloc DNS_OTHER         := 0               # it is none to our question
+alloc DNS_CUT           := 1
+alloc DNS_FOUND         := 2
+alloc DNS_NO_SUCH       := 3               # the name is there, but not with this kind of address
 
 alloc DNS_CACHE         := 16
-alloc DC_STRIDE         := 280             # name, address, when it ends
-alloc DC_IP             := 256
-alloc DC_UNTIL          := 264
+alloc DC_STRIDE         := 288             # name, address, when it ends, which kind
+alloc DC_ADDR           := 256
+alloc DC_UNTIL          := 272
+alloc DC_KIND           := 280
 alloc dns_cache         := 0
 
 # === Names ==================================================================
@@ -141,16 +156,18 @@ proc dns_same(a, b) {
 
 # === What It Remembers ======================================================
 
-proc dns_cache_find(name) {
+# Put the address into the block of the lookup, if it is known. Returns whether.
+proc dns_cache_find(w) {
     alloc r := 0
     net_acquire()
     if dns_cache != 0 {
         alloc i := 0
         loop i < DNS_CACHE {
             alloc e := dns_cache + i * DC_STRIDE
-            if __peek64(e + DC_UNTIL) > pit_ticks {
-                if dns_same(e, name) != 0 {
-                    r := __peek64(e + DC_IP)
+            if __peek64(e + DC_UNTIL) > pit_ticks and __peek64(e + DC_KIND) == __peek64(w + DW_KIND) {
+                if dns_same(e, w + DW_NAME) != 0 {
+                    addr_copy(w + DW_ADDR, e + DC_ADDR)
+                    r := 1
                 }
             }
             i += 1
@@ -160,7 +177,7 @@ proc dns_cache_find(name) {
     return r
 }
 
-proc dns_cache_add(name, ip, seconds) {
+proc dns_cache_add(w, seconds) {
     if seconds <= 0 {
         return 0
     }
@@ -178,8 +195,9 @@ proc dns_cache_add(name, ip, seconds) {
             }
             i += 1
         }
-        __memcpy(e, name, DNS_NAME)
-        __poke64(e + DC_IP, ip)
+        __memcpy(e, w + DW_NAME, DNS_NAME)
+        addr_copy(e + DC_ADDR, w + DW_ADDR)
+        __poke64(e + DC_KIND, __peek64(w + DW_KIND))
         __poke64(e + DC_UNTIL, pit_ticks + min2(seconds, 86400) * pit_hz)
     }
     net_release()
@@ -196,25 +214,27 @@ proc dns_forget() {
 
 # === One Answer =============================================================
 
-# Look for the address in an answer of `len` bytes. Returns it, 0 when this is
-# no answer to our question, 1 when it was cut off, or an error.
+# Look for the address in an answer of `len` bytes, and put it in DW_ADDR. Returns
+# DNS_FOUND, DNS_CUT, DNS_NO_SUCH, DNS_OTHER or an error.
 proc dns_read_answer(w, len) {
     alloc msg := w + DW_MSG
     alloc q := w + DW_QUERY + 2
     if len < DNS_HDR or __peek16(msg) != __peek16(q) or (__peek8(msg + 2) & 0xF8) != 0x80 {
-        return 0
+        return DNS_OTHER
     }
+    # Type and class, as they are in the question.
+    alloc kind := (__peek64(w + DW_KIND) << 16) | 1
     # Exactly one question, and it has to be ours.
     if get_be16(msg + 4) != 1 {
-        return 0
+        return DNS_OTHER
     }
     alloc at := dns_read_name(msg, len, DNS_HDR, w + DW_OWNER)
-    if at < 0 or at + 4 > len or dns_same(w + DW_OWNER, w + DW_NAME) == 0 or get_be32(msg + at) != 0x00010001 {
-        return 0
+    if at < 0 or at + 4 > len or dns_same(w + DW_OWNER, w + DW_NAME) == 0 or get_be32(msg + at) != kind {
+        return DNS_OTHER
     }
     at += 4
     if (__peek8(msg + 2) & 2) != 0 {
-        return 1
+        return DNS_CUT
     }
     alloc rcode := __peek8(msg + 3) & 15
     if rcode == 3 {
@@ -250,15 +270,20 @@ proc dns_read_answer(w, len) {
                 life := 0
             }
             if dns_same(w + DW_OWNER, w + DW_TARGET) != 0 {
-                if type == 0x00010001 and n == 4 {
-                    alloc ip := get_be32(msg + at)
-                    if ip == 0 {
-                        return NET_ENOENT
+                alloc addr := w + DW_ADDR
+                if type == kind and (n == 4 or n == 16) {
+                    if n == 4 {
+                        addr_set_v4(addr, get_be32(msg + at))
+                    } else {
+                        addr_copy(addr, msg + at)
                     }
-                    dns_cache_add(w + DW_NAME, ip, min2(ttl, life))
-                    return ip
+                    if addr_is_none(addr) or (n == 16) == addr_is_v4(addr) or (n == 16) != (__peek64(w + DW_KIND) == DNS_AAAA) {
+                        return DNS_NO_SUCH
+                    }
+                    dns_cache_add(w, min2(ttl, life))
+                    return DNS_FOUND
                 }
-                if type == 0x00050001 {
+                if type == (DNS_CNAME << 16) | 1 {
                     if dns_read_name(msg, len, at, w + DW_TARGET) < 0 {
                         return NET_EPROTO
                     }
@@ -270,7 +295,7 @@ proc dns_read_answer(w, len) {
             left -= 1
         }
         if moved == 0 {
-            return NET_ENOENT               # the name is there, but no address
+            return DNS_NO_SUCH
         }
         hops += 1
     }
@@ -280,12 +305,12 @@ proc dns_read_answer(w, len) {
 # === Asking =================================================================
 
 # Ask again over TCP, where an answer can be as long as it has to be.
-proc dns_ask_tcp(w, server, qlen) {
-    alloc sk := stream_open()
+proc dns_ask_tcp(w, qlen) {
+    alloc sk := stream_open(SPEAKS_BOTH)
     if sk < 0 {
         return sk
     }
-    alloc r := stream_connect(sk, server, DNS_PORT, 300)
+    alloc r := stream_connect(sk, w + DW_SERVER, DNS_PORT, 300)
     if r == 0 {
         put_be16(w + DW_QUERY, qlen)
         stream_send(sk, w + DW_QUERY, qlen + 2, 0)
@@ -310,7 +335,7 @@ proc dns_ask_tcp(w, server, qlen) {
         r := NET_EPROTO
         if want >= DNS_HDR and got == want {
             r := dns_read_answer(w, got)
-            if r == 0 or r == 1 {
+            if r == DNS_OTHER or r == DNS_CUT {
                 r := NET_EPROTO
             }
         }
@@ -319,48 +344,103 @@ proc dns_ask_tcp(w, server, qlen) {
     return r
 }
 
-proc dns_ask(w, server, qlen) {
-    alloc sk := udp_open(0)
+# Our servers, one after the other, the first ones for the longest.
+proc dns_ask(w, qlen) {
+    alloc sk := udp_open(0, SPEAKS_BOTH)
     if sk < 0 {
         return sk
     }
-    alloc result := 0
+    alloc result := DNS_OTHER
+    alloc failed := NET_ETIMEDOUT
     alloc tries := 0
-    loop result == 0 and tries < DNS_TRIES {
-        alloc r := udp_send(sk, server, DNS_PORT, w + DW_QUERY + 2, qlen)
-        if r < 0 {
-            result := r
-            break
-        }
+    loop result == DNS_OTHER and tries < DNS_TRIES {
+        dns_server(tries, w + DW_SERVER)
         alloc until := pit_ticks + (100 << tries)
-        loop result == 0 and pit_ticks < until {
+        alloc r := udp_send(sk, w + DW_SERVER, DNS_PORT, w + DW_QUERY + 2, qlen)
+        if r < 0 {
+            failed := r
+            until := pit_ticks
+        }
+        loop result == DNS_OTHER and pit_ticks < until {
             alloc n := udp_recv(sk, w + DW_MSG, DNS_MSG, w + DW_FROM, until - pit_ticks)
-            if n > 0 and __peek64(w + DW_FROM) == server and __peek64(w + DW_FROM + 8) == DNS_PORT {
+            if n > 0 and addr_same(w + DW_FROM, w + DW_SERVER) and __peek64(w + DW_FROM + 16) == DNS_PORT {
                 result := dns_read_answer(w, n)
             }
+        }
+        if result == NET_EPROTO and dns_servers() > 1 and tries < DNS_TRIES - 1 {
+            failed := result                # another server may know
+            result := DNS_OTHER
         }
         tries += 1
     }
     udp_close(sk)
-    if result == 0 {
-        return NET_ETIMEDOUT
+    if result == DNS_OTHER {
+        return failed
     }
-    if result == 1 {
-        return dns_ask_tcp(w, server, qlen)
+    if result == DNS_CUT {
+        return dns_ask_tcp(w, qlen)
     }
     return result
 }
 
-# The address of a name, or of an address that is written out. Waits for up to
-# about 15 seconds. Returns NET_ENOENT when there is no such name, or another
+# How many servers there are: one for IPv4, and those of IPv6.
+proc dns_servers() {
+    return (net_ip != 0 and net_dns != 0) + ip6_dns_count
+}
+
+# Put the address of server `n` at `out`, starting over after the last one.
+proc dns_server(n, out) {
+    net_acquire()
+    alloc four := net_ip != 0 and net_dns != 0
+    if four + ip6_dns_count == 0 {
+        addr_copy(out, addr_any)
+    } else {
+        n := __umod(n, four + ip6_dns_count)
+        if n < four {
+            addr_set_v4(out, net_dns)
+        } else {
+            addr_copy(out, ip6_dns + (n - four) * 16)
+        }
+    }
+    net_release()
+    return 0
+}
+
+# One kind of address of the name in DW_NAME, which has `n` bytes.
+proc dns_find(w, n, kind) {
+    __poke64(w + DW_KIND, kind)
+    if dns_cache_find(w) != 0 {
+        return DNS_FOUND
+    }
+    if dns_servers() == 0 {
+        return NET_ENETUNREACH
+    }
+    alloc q := w + DW_QUERY + 2
+    __memset(q, 0, DNS_HDR)
+    put_be16(q, rng_next() & 0xFFFF)
+    put_be16(q + 2, 0x0100)                 # "ask others if you do not know"
+    put_be16(q + 4, 1)
+    __memcpy(q + DNS_HDR, w + DW_NAME, n)
+    put_be32(q + DNS_HDR + n, (kind << 16) | 1)
+    return dns_ask(w, DNS_HDR + n + 4)
+}
+
+# Put the address of a name, or one that is written out, at `out`: of the kinds in
+# `speaks`. If both will do, it is an IPv6 address when there is one and this
+# machine has a way out for it, otherwise an IPv4 address. Waits for up to about 15
+# seconds for each. Returns 0, NET_ENOENT when there is no such name, or another
 # error.
-proc dns_lookup(cstr) {
-    alloc ip := parse_ip(cstr)
-    if ip >= 0 {
-        return ip
+proc dns_lookup(cstr, out, speaks) {
+    if parse_addr(cstr, out) != 0 {
+        if (speaks & (SPEAKS_6 - addr_is_v4(out))) == 0 {
+            return NET_ENOENT
+        }
+        return 0
     }
     if cstr_eq_omg(cstr, "localhost") != 0 {
-        return 0x7F000001
+        addr_copy(out, addr_self)
+        if speaks == SPEAKS_6 { addr_copy(out, ip6_self) }
+        return 0
     }
     alloc w := kcalloc(DW_SIZE)
     if w == 0 {
@@ -369,21 +449,23 @@ proc dns_lookup(cstr) {
     alloc r := NET_ENOENT
     alloc n := dns_encode(cstr, w + DW_NAME)
     if n > 0 {
-        r := dns_cache_find(w + DW_NAME)
-        if r == 0 {
-            alloc server := net_dns
-            if net_ip == 0 or server == 0 {
-                r := NET_ENETUNREACH
-            } else {
-                alloc q := w + DW_QUERY + 2
-                put_be16(q, rng_next() & 0xFFFF)
-                put_be16(q + 2, 0x0100)     # "ask others if you do not know"
-                put_be16(q + 4, 1)
-                __memcpy(q + DNS_HDR, w + DW_NAME, n)
-                put_be32(q + DNS_HDR + n, 0x00010001)
-                r := dns_ask(w, server, DNS_HDR + n + 4)
-            }
+        if speaks == SPEAKS_BOTH and net_ip != 0 and ip6_has_way_out() == 0 {
+            speaks := SPEAKS_4
         }
+        if (speaks & SPEAKS_6) != 0 {
+            r := dns_find(w, n, DNS_AAAA)
+        }
+        # When the name does not exist, it does not for the other kind either.
+        if speaks == SPEAKS_4 or (speaks == SPEAKS_BOTH and r != DNS_FOUND and r != NET_ENOENT) {
+            r := dns_find(w, n, DNS_A)
+        }
+        if r == DNS_NO_SUCH {
+            r := NET_ENOENT
+        }
+    }
+    if r == DNS_FOUND {
+        addr_copy(out, w + DW_ADDR)
+        r := 0
     }
     kfree(w)
     return r

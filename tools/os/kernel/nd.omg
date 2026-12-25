@@ -1,0 +1,1272 @@
+# tools/os/kernel/nd.omg
+#
+# How this machine finds its way in an IPv6 network: which Ethernet address a
+# neighbour has, who is a router (RFC 4861), which addresses this machine takes for
+# itself (RFC 4862), and which groups it is in (MLD, RFC 3810).
+#
+# It needs nobody to set it up. It gives itself an address that is good on this
+# network. If a router says which network this is, it takes one more there, with 64
+# random bits, so that nobody recognises the machine in another network (RFC 8981).
+# That one stays until the next start. netcfg.omg can bring an address, a router and
+# a name server from /etc/network too.
+#
+# Everything here runs under net_lock. Left out: redirects (a router that names a
+# better one; the way over the first one works too), and DHCPv6.
+
+alloc ND_FIRST          := 133
+alloc ND_ASK_ROUTERS    := 133
+alloc ND_ROUTER         := 134
+alloc ND_ASK            := 135
+alloc ND_ANSWER         := 136
+alloc ND_LAST           := 137
+
+alloc MLD_QUERY         := 130
+alloc MLD_REPORT_OLD    := 131             # version 1
+alloc MLD_REPORT        := 143
+
+alloc ip6_on            := 1               # 0: /etc/network says "ipv6 off"
+alloc ip6_mtu           := 1500            # what the router says this network takes
+alloc ip6_group_all     := 0               # ff02::1, every machine here
+alloc ip6_group_routers := 0               # ff02::2
+alloc ip6_group_mld     := 0               # ff02::16
+alloc nd_scratch        := 0               # an address that is being put together
+
+alloc nd_link           := 0               # whether the cable was in at the last look
+alloc nd_say_bits       := 0               # which addresses to report, see nd_say
+
+# How long something is good: a tick, or this.
+alloc ND_FOREVER        := 0x3FFFFFFFFFFFFFFF
+
+proc nd_until(seconds) {
+    if seconds == 0xFFFFFFFF {
+        return ND_FOREVER
+    }
+    return pit_ticks + seconds * pit_hz
+}
+
+# === Our Addresses ==========================================================
+
+alloc A6_MAX            := 8
+alloc A6_SIZE           := 80
+alloc A6_STATE          := 0               # 0 free, or A6_*
+alloc A6_BITS           := 8               # of these the network has the same
+alloc A6_ADDR           := 16
+alloc A6_UNTIL          := 32
+alloc A6_PREFER         := 40              # until then it is used for new calls
+alloc A6_FROM           := 48              # FROM_*
+alloc A6_ASKED          := 56              # how often we asked whether somebody has it
+alloc A6_AT             := 64              # when to go on with that, 0: it is settled
+alloc A6_NEW            := 72              # how many were taken before it
+
+alloc A6_CHECKING       := 1
+alloc A6_OK             := 2
+alloc A6_TAKEN          := 3               # by somebody else
+
+alloc FROM_SELF         := 1               # made up, good on this network only
+alloc FROM_ROUTER       := 2
+alloc FROM_FILE         := 3
+
+alloc a6_table          := 0
+
+proc ip6_is_ours(a) {
+    if addr_same(a, ip6_self) {
+        return 1
+    }
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) == A6_OK and addr_same(e + A6_ADDR, a) {
+            return 1
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+proc a6_find(a) {
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 and addr_same(e + A6_ADDR, a) {
+            return e
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+# The address that packets to `dst` come from (RFC 6724, as far as it matters here),
+# or :: when none will do.
+proc ip6_source_for(dst) {
+    if ip6_is_ours(dst) != 0 {
+        return dst
+    }
+    alloc near := ip6_is_link_local(dst) or (__peek8(dst) == 0xFF and (__peek8(dst + 1) & 15) <= 2)
+    alloc best := addr_any
+    alloc most := -1
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) == A6_OK and near == (__peek64(e + A6_FROM) == FROM_SELF) {
+            alloc score := ip6_common(e + A6_ADDR, dst)
+            if pit_ticks < __peek64(e + A6_PREFER) { score += 1000 }
+            if __peek64(e + A6_FROM) == FROM_FILE { score += 200 }
+            if score > most {
+                most := score
+                best := e + A6_ADDR
+            }
+        }
+        e += A6_SIZE
+    }
+    return best
+}
+
+# Take 64 random bits for the second half. A few numbers there mean something else
+# (RFC 5453).
+proc a6_random(a) {
+    alloc v := 0
+    loop v == 0 or (v & 0xFFFFFF) == 0xFFFFFD {
+        v := rng_next()
+    }
+    __poke64(a + 8, v)
+    return 0
+}
+
+# A new address, which will be checked first. Returns its entry, or 0.
+proc a6_add(a, bits, from, until, prefer) {
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) == 0 {
+            __memset(e, 0, A6_SIZE)
+            __poke64(e + A6_STATE, A6_CHECKING)
+            __poke64(e + A6_BITS, bits)
+            addr_copy(e + A6_ADDR, a)
+            __poke64(e + A6_FROM, from)
+            __poke64(e + A6_UNTIL, until)
+            __poke64(e + A6_PREFER, prefer)
+            a6_check(e)
+            return e
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+# Ask whether somebody has it, after a moment, since all machines that start
+# together would ask at once.
+proc a6_check(e) {
+    __poke64(e + A6_ASKED, 0)
+    __poke64(e + A6_AT, pit_ticks + 1 + __umod(rng_next() & 0xFFFF, 20))
+    nd_groups_changed()
+    return 0
+}
+
+proc a6_drop(e) {
+    __poke64(e + A6_STATE, 0)
+    nd_groups_changed()
+    return net_event()
+}
+
+# Somebody else has the address.
+proc a6_taken(e) {
+    __poke64(e + A6_AT, 0)
+    __poke64(e + A6_STATE, A6_TAKEN)
+    if __peek64(e + A6_FROM) != FROM_FILE and __peek64(e + A6_NEW) < 3 {
+        __poke64(e + A6_NEW, __peek64(e + A6_NEW) + 1)
+        __poke64(e + A6_STATE, A6_CHECKING)
+        a6_random(e + A6_ADDR)
+        return a6_check(e)
+    }
+    nd_say_bits := nd_say_bits | (1 << __udiv(e - a6_table, A6_SIZE))
+    nd_groups_changed()
+    return net_event()
+}
+
+proc a6_tick() {
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        alloc st := __peek64(e + A6_STATE)
+        if st != 0 and pit_ticks >= __peek64(e + A6_UNTIL) {
+            a6_drop(e)
+        } elif st != 0 and __peek64(e + A6_AT) != 0 and pit_ticks >= __peek64(e + A6_AT) {
+            if __peek64(e + A6_ASKED) == 0 {
+                __poke64(e + A6_ASKED, 1)
+                __poke64(e + A6_AT, pit_ticks + 100)
+                nd_ask(e + A6_ADDR, addr_any, 0)
+            } else {
+                __poke64(e + A6_AT, 0)
+                if st == A6_CHECKING {
+                    __poke64(e + A6_STATE, A6_OK)
+                    nd_say_bits := nd_say_bits | (1 << __udiv(e - a6_table, A6_SIZE))
+                    if __peek64(e + A6_FROM) == FROM_SELF {
+                        rs_wait := 0            # now a router can answer us
+                        rs_at := pit_ticks
+                    }
+                    mld_at := pit_ticks + 10
+                    net_event()
+                }
+            }
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+# === Networks and Routers ===================================================
+
+# Networks whose machines are on this cable.
+alloc P6_MAX            := 8
+alloc P6_SIZE           := 40
+alloc P6_BITS           := 0               # 0: free
+alloc P6_UNTIL          := 8
+alloc P6_ADDR           := 16
+alloc P6_FROM           := 32              # FROM_*
+alloc p6_table          := 0
+
+alloc R6_MAX            := 4
+alloc R6_SIZE           := 48
+alloc R6_UNTIL          := 0               # 0: free
+alloc R6_RANK           := 8               # 0 to 2, the best first (RFC 4191)
+alloc R6_ADDR           := 16
+alloc R6_DEAD           := 32              # until then it counts as one that does not answer
+alloc R6_FROM           := 40              # FROM_*
+alloc r6_table          := 0
+
+alloc rs_at             := 0               # when to ask for routers, 0: not at all
+alloc rs_wait           := 0
+
+proc p6_has(a) {
+    alloc e := p6_table
+    alloc end := e + P6_MAX * P6_SIZE
+    loop e < end {
+        alloc bits := __peek64(e + P6_BITS)
+        if bits != 0 and pit_ticks < __peek64(e + P6_UNTIL) and ip6_common(e + P6_ADDR, a) >= bits {
+            return 1
+        }
+        e += P6_SIZE
+    }
+    return 0
+}
+
+# A router says that this network is on the cable for so long, 0: no longer.
+proc p6_set(a, bits, until, from) {
+    alloc free := 0
+    alloc e := p6_table
+    alloc end := e + P6_MAX * P6_SIZE
+    loop e < end {
+        if __peek64(e + P6_BITS) != 0 and pit_ticks >= __peek64(e + P6_UNTIL) {
+            __poke64(e + P6_BITS, 0)
+        }
+        if __peek64(e + P6_BITS) == bits and __peek64(e + P6_FROM) == from and ip6_common(e + P6_ADDR, a) >= bits {
+            __poke64(e + P6_UNTIL, until)
+            return 0
+        }
+        if __peek64(e + P6_BITS) == 0 {
+            free := e
+        }
+        e += P6_SIZE
+    }
+    if free != 0 and until > pit_ticks {
+        __poke64(free + P6_BITS, bits)
+        __poke64(free + P6_UNTIL, until)
+        __poke64(free + P6_FROM, from)
+        addr_copy(free + P6_ADDR, a)
+    }
+    return 0
+}
+
+proc r6_find(a) {
+    alloc e := r6_table
+    alloc end := e + R6_MAX * R6_SIZE
+    loop e < end {
+        if __peek64(e + R6_UNTIL) != 0 and addr_same(e + R6_ADDR, a) {
+            return e
+        }
+        e += R6_SIZE
+    }
+    return 0
+}
+
+# A router that is one for so long, 0: no longer.
+proc r6_set(a, rank, until, from) {
+    alloc e := r6_find(a)
+    if until <= pit_ticks {
+        if e != 0 {
+            __poke64(e + R6_UNTIL, 0)
+        }
+        return 0
+    }
+    if e == 0 {
+        e := r6_table
+        alloc end := e + R6_MAX * R6_SIZE
+        loop e < end and __peek64(e + R6_UNTIL) != 0 {
+            e += R6_SIZE
+        }
+        if e == end {
+            return 0
+        }
+        __memset(e, 0, R6_SIZE)
+        addr_copy(e + R6_ADDR, a)
+    }
+    __poke64(e + R6_UNTIL, until)
+    __poke64(e + R6_RANK, rank)
+    __poke64(e + R6_FROM, from)
+    return 0
+}
+
+# The router to use, or 0. One in the file goes before all others, and one that
+# answers before one that does not.
+proc r6_best() {
+    alloc best := 0
+    alloc least := 1000
+    alloc e := r6_table
+    alloc end := e + R6_MAX * R6_SIZE
+    loop e < end {
+        if __peek64(e + R6_UNTIL) > pit_ticks {
+            alloc cost := __peek64(e + R6_RANK)
+            if __peek64(e + R6_FROM) != FROM_FILE { cost += 10 }
+            if pit_ticks < __peek64(e + R6_DEAD) { cost += 100 }
+            if cost < least {
+                least := cost
+                best := e
+            }
+        }
+        e += R6_SIZE
+    }
+    return best
+}
+
+# Whether there is one that answers, as far as we know.
+proc r6_works() {
+    alloc r := r6_best()
+    if r == 0 {
+        return 0
+    }
+    return pit_ticks >= __peek64(r + R6_DEAD)
+}
+
+# Whether calls to the rest of the world have a chance.
+proc ip6_has_way_out() {
+    if r6_best() == 0 {
+        return 0
+    }
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) == A6_OK and __peek64(e + A6_FROM) != FROM_SELF {
+            return 1
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+# The next machine on the way: the one it is for, or a router. 0: there is none.
+proc nd_next_hop(dst) {
+    if ip6_is_link_local(dst) or p6_has(dst) != 0 {
+        return dst
+    }
+    alloc r := r6_best()
+    if r == 0 {
+        return 0
+    }
+    return r + R6_ADDR
+}
+
+# Ask who is a router here: at first every 4 seconds, and less often as long as
+# nobody answers (RFC 7559).
+proc rs_tick() {
+    if rs_at == 0 or pit_ticks < rs_at {
+        return 0
+    }
+    rs_at := 0
+    if r6_works() != 0 and rs_wait != 0 {
+        return 0
+    }
+    alloc src := ip6_source_for(ip6_group_routers)
+    if addr_is_none(src) {
+        return 0                            # a6_tick says when there is one
+    }
+    rs_wait := min2(max2(rs_wait * 2, 400), 360_000)
+    rs_at := pit_ticks + rs_wait
+    alloc m := net_tx + IP_PAYLOAD
+    __memset(m, 0, 16)
+    __poke8(m, ND_ASK_ROUTERS)
+    __poke8(m + 8, 1)                       # our Ethernet address
+    __poke8(m + 9, 1)
+    __memcpy(m + 10, net_mac, 6)
+    return icmp6_send(IP6_ICMP, 0, src, ip6_group_routers, 16, 255)
+}
+
+# What a router tells about this network. Whoever sends that can lead all our
+# packets through his machine, so there is no use in distrusting the details; but
+# nothing in it may keep us from working later.
+proc nd_on_router(h, p, len) {
+    alloc router := h + 8
+    if len < 16 or ip6_is_link_local(router) == 0 {
+        return 0
+    }
+    alloc rank := 1
+    if (__peek8(p + 5) & 0x18) == 0x08 { rank := 0 }
+    if (__peek8(p + 5) & 0x18) == 0x18 { rank := 2 }
+    r6_set(router, rank, pit_ticks + get_be16(p + 6) * pit_hz, FROM_ROUTER)
+    rs_wait := 400
+    if __peek8(p + 4) >= 32 {
+        ip6_hops := __peek8(p + 4)
+    }
+    alloc o := p + 16
+    alloc end := p + len
+    loop o < end {
+        alloc size := __peek8(o + 1) * 8
+        alloc kind := __peek8(o)
+        if kind == 1 {
+            nd_heard(router, o + 2)
+        }
+        if kind == 3 and size == 32 {
+            nd_on_network(o)
+        }
+        if kind == 5 and size == 8 {
+            alloc mtu := get_be32(o + 4)
+            if mtu >= IP6_MTU_MIN and mtu <= IP_MTU {
+                ip6_mtu := mtu
+            }
+        }
+        if kind == 25 and size >= 24 {
+            alloc i := o + 8
+            loop i + 16 <= o + size {
+                ip6_dns_set(i, nd_until(get_be32(o + 4)))
+                i += 16
+            }
+        }
+        o += size
+    }
+    return net_event()
+}
+
+# The option of a router that names a network: the first bits of its addresses, and
+# whether we may make one up in it.
+proc nd_on_network(o) {
+    alloc bits := __peek8(o + 2)
+    alloc flags := __peek8(o + 3)
+    alloc valid := get_be32(o + 4)
+    alloc prefer := get_be32(o + 8)
+    alloc net := o + 16
+    if bits < 1 or bits > 128 or ip6_is_link_local(net) or __peek8(net) == 0xFF or addr_is_v4(net) {
+        return 0
+    }
+    if (flags & 0x80) != 0 {
+        p6_set(net, bits, nd_until(valid), FROM_ROUTER)
+    }
+    if (flags & 0x40) == 0 or bits != 64 or prefer > valid or ip6_no_random != 0 {
+        return 0
+    }
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 and __peek64(e + A6_FROM) == FROM_ROUTER and __peek64(e + A6_ADDR) == __peek64(net) {
+            # Two hours are left at least, whatever it says, or anybody could end
+            # all our connections with a single packet.
+            alloc until := nd_until(valid)
+            alloc now := __peek64(e + A6_UNTIL)
+            if until > now or valid > 7200 {
+                __poke64(e + A6_UNTIL, until)
+            } elif now > pit_ticks + 7200 * pit_hz {
+                __poke64(e + A6_UNTIL, pit_ticks + 7200 * pit_hz)
+            }
+            __poke64(e + A6_PREFER, nd_until(prefer))
+            return 0
+        }
+        e += A6_SIZE
+    }
+    if valid > 0 {
+        addr_copy(nd_scratch, net)
+        a6_random(nd_scratch)
+        a6_add(nd_scratch, 64, FROM_ROUTER, nd_until(valid), nd_until(prefer))
+    }
+    return 0
+}
+
+# === Name Servers ===========================================================
+
+alloc DNS6_MAX          := 4
+alloc ip6_dns           := 0               # their addresses, 16 bytes each
+alloc ip6_dns_until     := 0
+alloc ip6_dns_count     := 0
+
+proc ip6_dns_set(a, until) {
+    alloc i := 0
+    loop i < ip6_dns_count and addr_same(ip6_dns + i * 16, a) == 0 {
+        i += 1
+    }
+    if until <= pit_ticks {
+        if i < ip6_dns_count {
+            ip6_dns_drop(i)
+        }
+        return 0
+    }
+    if i == DNS6_MAX or addr_is_none(a) or addr_is_v4(a) or __peek8(a) == 0xFF {
+        return 0
+    }
+    if i == ip6_dns_count {
+        addr_copy(ip6_dns + i * 16, a)
+        ip6_dns_count += 1
+    }
+    return __poke64(ip6_dns_until + i * 8, until)
+}
+
+proc ip6_dns_drop(i) {
+    ip6_dns_count -= 1
+    loop i < ip6_dns_count {
+        addr_copy(ip6_dns + i * 16, ip6_dns + i * 16 + 16)
+        __poke64(ip6_dns_until + i * 8, __peek64(ip6_dns_until + i * 8 + 8))
+        i += 1
+    }
+    return 0
+}
+
+# === Neighbours =============================================================
+#
+# As with ARP, an entry keeps the last packet that waits for the answer. One that is
+# known can be out of date. Then packets still go there, but if nothing confirms it
+# within five seconds, the neighbour is asked, and forgotten if it does not answer.
+
+alloc N6_MAX            := 64
+alloc N6_SIZE           := 72
+alloc N6_STATE          := 0               # 0 free, or N6_*
+alloc N6_ADDR           := 8
+alloc N6_MAC            := 24
+alloc N6_AT             := 32              # when something has to happen
+alloc N6_ASKED          := 40
+alloc N6_HELD           := 48
+alloc N6_HELD_LEN       := 56
+alloc N6_USED           := 64              # tick of the last packet
+
+alloc N6_ASKING         := 1               # nothing is known yet
+alloc N6_SURE           := 2               # it has answered in the last 30 seconds
+alloc N6_OLD            := 3
+alloc N6_WAITING        := 4               # out of date, and in use
+alloc N6_CHECKING       := 5               # being asked
+
+alloc n6_table          := 0
+
+proc n6_find(a) {
+    alloc e := n6_table
+    alloc end := e + N6_MAX * N6_SIZE
+    loop e < end {
+        if __peek64(e + N6_STATE) != 0 and addr_same(e + N6_ADDR, a) {
+            return e
+        }
+        e += N6_SIZE
+    }
+    return 0
+}
+
+proc n6_drop(e) {
+    kfree(__peek64(e + N6_HELD))
+    __memset(e, 0, N6_SIZE)
+    return 0
+}
+
+# An empty entry, or the one that has not been used for the longest time.
+proc n6_new(a) {
+    alloc oldest := n6_table
+    alloc e := n6_table
+    alloc end := e + N6_MAX * N6_SIZE
+    loop e < end {
+        if __peek64(e + N6_STATE) == 0 {
+            oldest := e
+            break
+        }
+        if __peek64(e + N6_USED) < __peek64(oldest + N6_USED) {
+            oldest := e
+        }
+        e += N6_SIZE
+    }
+    n6_drop(oldest)
+    addr_copy(oldest + N6_ADDR, a)
+    __poke64(oldest + N6_USED, pit_ticks)
+    return oldest
+}
+
+# Ask who has the address, as `src`. When that is ::, it is about an address that we
+# would like to have. `mac`, unless 0, is where the neighbour was the last time.
+proc nd_ask(a, src, mac) {
+    alloc m := net_tx + IP_PAYLOAD
+    alloc len := 24
+    __memset(m, 0, 32)
+    __poke8(m, ND_ASK)
+    addr_copy(m + 8, a)
+    if addr_is_none(src) == 0 {
+        __poke8(m + 24, 1)                  # our Ethernet address
+        __poke8(m + 25, 1)
+        __memcpy(m + 26, net_mac, 6)
+        len := 32
+    }
+    if mac != 0 {
+        __memcpy(net_tx, mac, 6)
+        return nd_send_direct(src, a, len)
+    }
+    nd_group_of(nd_group, a)
+    return icmp6_send(IP6_ICMP, 0, src, nd_group, len, 255)
+}
+
+# The same for an entry. Without an address of our own the question would look as if
+# we wanted to have the neighbour's.
+proc n6_ask(e, mac) {
+    alloc src := ip6_source_for(e + N6_ADDR)
+    if addr_is_none(src) {
+        return 0
+    }
+    return nd_ask(e + N6_ADDR, src, mac)
+}
+
+# Send a message about neighbours to the Ethernet address that is in the frame.
+proc nd_send_direct(src, dst, len) {
+    alloc h := net_tx + ETH_HDR
+    alloc m := net_tx + IP_PAYLOAD
+    __poke32(h, 0x60)
+    put_be16(h + 4, len)
+    __poke8(h + 6, IP6_ICMP)
+    __poke8(h + 7, 255)
+    addr_copy(h + 8, src)
+    addr_copy(h + 24, dst)
+    __poke16(m + 2, 0)
+    __poke16(m + 2, net_sum_end(net_sum(net_sum_pseudo(src, dst, IP6_ICMP, len), m, len)))
+    __memcpy(net_tx + 6, net_mac, 6)
+    put_be16(net_tx + 12, ETH_IP6)
+    return net_send_frame(net_tx, ETH_HDR + IP6_HDR + len)
+}
+
+# Send the frame of `total` bytes in net_tx, which is complete but for whom it goes
+# to, to the neighbour `hop`.
+proc nd_send(hop, total) {
+    alloc e := n6_find(hop)
+    if e != 0 {
+        __poke64(e + N6_USED, pit_ticks)
+        alloc st := __peek64(e + N6_STATE)
+        if st != N6_ASKING {
+            if st == N6_OLD {
+                __poke64(e + N6_STATE, N6_WAITING)
+                __poke64(e + N6_AT, pit_ticks + 500)
+            }
+            __memcpy(net_tx, e + N6_MAC, 6)
+            if net_send_frame(net_tx, total) == 0 {
+                return NET_ENOBUFS
+            }
+            return 1
+        }
+    }
+    alloc held := kmalloc(total)
+    if held == 0 {
+        return NET_ENOMEM
+    }
+    __memcpy(held, net_tx, total)
+    if e == 0 {
+        e := n6_new(hop)
+        __poke64(e + N6_STATE, N6_ASKING)
+        __poke64(e + N6_AT, pit_ticks + 100)
+        __poke64(e + N6_ASKED, 1)
+        n6_ask(e, 0)
+    } else {
+        kfree(__peek64(e + N6_HELD))
+    }
+    __poke64(e + N6_HELD, held)
+    __poke64(e + N6_HELD_LEN, total)
+    return 1
+}
+
+# Its Ethernet address is known now, or again: `sure` when it has just answered us.
+proc n6_known(e, mac, sure) {
+    __memcpy(e + N6_MAC, mac, 6)
+    __poke64(e + N6_ASKED, 0)
+    if sure {
+        __poke64(e + N6_STATE, N6_SURE)
+        __poke64(e + N6_AT, pit_ticks + 3000)
+        alloc r := r6_find(e + N6_ADDR)
+        if r != 0 {
+            __poke64(r + R6_DEAD, 0)
+        }
+    } else {
+        __poke64(e + N6_STATE, N6_OLD)
+        __poke64(e + N6_AT, ND_FOREVER)
+    }
+    alloc held := __peek64(e + N6_HELD)
+    if held != 0 {
+        __poke64(e + N6_HELD, 0)
+        __memcpy(held, mac, 6)
+        net_send_frame(held, __peek64(e + N6_HELD_LEN))
+        kfree(held)
+        if sure == 0 {
+            __poke64(e + N6_STATE, N6_WAITING)
+            __poke64(e + N6_AT, pit_ticks + 500)
+        }
+    }
+    return 0
+}
+
+# Somebody has said in passing which Ethernet address he has.
+proc nd_heard(a, mac) {
+    if (__peek8(mac) & 1) != 0 or addr_is_none(a) {
+        return 0
+    }
+    alloc e := n6_find(a)
+    if e == 0 {
+        e := n6_new(a)
+    } elif __peek64(e + N6_STATE) != N6_ASKING and __memcmp(e + N6_MAC, mac, 6) == 0 {
+        return 0
+    }
+    return n6_known(e, mac, 0)
+}
+
+proc n6_tick() {
+    alloc e := n6_table
+    alloc end := e + N6_MAX * N6_SIZE
+    loop e < end {
+        alloc st := __peek64(e + N6_STATE)
+        if st != 0 and pit_ticks >= __peek64(e + N6_AT) {
+            if st == N6_SURE {
+                __poke64(e + N6_STATE, N6_OLD)
+                __poke64(e + N6_AT, ND_FOREVER)
+            } elif __peek64(e + N6_ASKED) < 3 {
+                __poke64(e + N6_ASKED, __peek64(e + N6_ASKED) + 1)
+                __poke64(e + N6_AT, pit_ticks + 100)
+                if st == N6_ASKING {
+                    n6_ask(e, 0)
+                } else {
+                    __poke64(e + N6_STATE, N6_CHECKING)
+                    n6_ask(e, e + N6_MAC)
+                }
+            } else {
+                n6_lost(e)
+            }
+        }
+        e += N6_SIZE
+    }
+    return 0
+}
+
+# The neighbour does not answer.
+proc n6_lost(e) {
+    alloc r := r6_find(e + N6_ADDR)
+    if r != 0 {
+        __poke64(r + R6_DEAD, pit_ticks + 6000)
+    }
+    ip_tx_unreachable += 1
+    alloc held := __peek64(e + N6_HELD)
+    if held != 0 {
+        alloc h := held + ETH_HDR
+        ip_failed(__peek8(h + 6), h + 8, h + 24, h + IP6_HDR, NET_EHOSTUNREACH)
+    }
+    n6_drop(e)
+    return net_event()
+}
+
+proc n6_clear() {
+    alloc e := n6_table
+    alloc end := e + N6_MAX * N6_SIZE
+    loop e < end {
+        n6_drop(e)
+        e += N6_SIZE
+    }
+    return 0
+}
+
+# === Messages About Neighbours ==============================================
+
+# The Ethernet address among the options, or 0.
+proc nd_option(o, end, kind) {
+    loop o < end {
+        if __peek8(o) == kind {
+            return o + 2
+        }
+        o += __peek8(o + 1) * 8
+    }
+    return 0
+}
+
+proc nd_input(h, p, len) {
+    alloc type := __peek8(p)
+    alloc options := 24
+    if type == ND_ROUTER      { options := 16 }
+    if type == ND_ASK_ROUTERS { options := 8 }
+    # None of the options may be empty or go beyond the end.
+    alloc o := p + options
+    alloc end := p + len
+    loop o < end {
+        if o + 8 > end or __peek8(o + 1) == 0 or o + __peek8(o + 1) * 8 > end {
+            ip_rx_bad += 1
+            return 0
+        }
+        o += __peek8(o + 1) * 8
+    }
+    if o != end {
+        ip_rx_bad += 1
+        return 0
+    }
+    if type == ND_ROUTER { return nd_on_router(h, p, len) }
+    if type == ND_ASK    { return nd_on_ask(h, p, end) }
+    if type == ND_ANSWER { return nd_on_answer(h, p, end) }
+    return 0
+}
+
+proc nd_on_ask(h, p, end) {
+    alloc src := h + 8
+    alloc e := a6_find(p + 8)
+    if e == 0 {
+        return 0
+    }
+    if __peek64(e + A6_STATE) == A6_TAKEN {
+        return 0
+    }
+    alloc mac := nd_option(p + 24, end, 1)
+    if addr_is_none(src) {
+        # It would like to have the address.
+        if mac != 0 or __peek8(h + 24) != 0xFF {
+            return 0
+        }
+        if __peek64(e + A6_STATE) == A6_CHECKING {
+            return a6_taken(e)              # so would we. Then nobody gets it.
+        }
+        return nd_answer(e, ip6_group_all, 0x20)
+    }
+    if __peek64(e + A6_STATE) != A6_OK {
+        return 0
+    }
+    if mac != 0 {
+        nd_heard(src, mac)
+    }
+    return nd_answer(e, src, 0x60)
+}
+
+# Say that we have the address in entry e. The flags are 0x40, "you asked", and 0x20,
+# "forget what you knew".
+proc nd_answer(e, to, flags) {
+    alloc m := net_tx + IP_PAYLOAD
+    __memset(m, 0, 32)
+    __poke8(m, ND_ANSWER)
+    __poke8(m + 4, flags)
+    addr_copy(m + 8, e + A6_ADDR)
+    __poke8(m + 24, 2)                      # our Ethernet address
+    __poke8(m + 25, 1)
+    __memcpy(m + 26, net_mac, 6)
+    return icmp6_send(IP6_ICMP, 0, e + A6_ADDR, to, 32, 255)
+}
+
+proc nd_on_answer(h, p, end) {
+    alloc target := p + 8
+    alloc flags := __peek8(p + 4)
+    alloc mine := a6_find(target)
+    if mine != 0 {
+        # Somebody has our address. Unless we have just asked for that, it is a
+        # mistake or a lie, and we stay.
+        if __peek64(mine + A6_AT) != 0 and __peek64(mine + A6_STATE) != A6_TAKEN {
+            return a6_taken(mine)
+        }
+        return 0
+    }
+    alloc e := n6_find(target)
+    if e == 0 {
+        return 0                            # nobody asked
+    }
+    alloc mac := nd_option(p + 24, end, 2)
+    alloc sure := (flags & 0x40) != 0 and __peek8(h + 24) != 0xFF
+    if mac == 0 {
+        if __peek64(e + N6_STATE) != N6_ASKING and sure {
+            n6_known(e, e + N6_MAC, 1)
+        }
+    } elif (__peek8(mac) & 1) == 0 {
+        alloc same := __memcmp(mac, e + N6_MAC, 6) == 0
+        if __peek64(e + N6_STATE) == N6_ASKING or same or (flags & 0x20) != 0 {
+            if same == 0 or sure {
+                n6_known(e, mac, sure)
+            }
+        } elif __peek64(e + N6_STATE) == N6_SURE {
+            __poke64(e + N6_STATE, N6_OLD)      # two say that they are it
+            __poke64(e + N6_AT, ND_FOREVER)
+        }
+    }
+    if (flags & 0x80) == 0 {
+        alloc r := r6_find(target)
+        if r != 0 {
+            if __peek64(r + R6_FROM) == FROM_ROUTER {
+                __poke64(r + R6_UNTIL, 0)       # it is a router no longer
+            }
+        }
+    }
+    return 0
+}
+
+# === Groups =================================================================
+#
+# Whoever asks for a neighbour does not ask everybody, but the group of those whose
+# addresses end in the same 24 bits. Switches that send a group only to its members
+# have to be told that we are in it.
+
+alloc nd_group          := 0               # a group that is being put together
+alloc nd_group_macs     := 0
+
+alloc mld_at            := 0               # when to say which groups we are in, 0: never
+alloc mld_more          := 0               # how often after that
+alloc mld_old           := 0               # until then the router only knows version 1
+
+# ff02::1:ff00:0, and the last 24 bits of the address.
+proc nd_group_of(out, a) {
+    __memset(out, 0, 16)
+    put_be16(out, 0xFF02)
+    __poke8(out + 11, 1)
+    __poke32(out + 12, __peek32(a + 12))
+    __poke8(out + 12, 0xFF)
+    return out
+}
+
+proc nd_group_is_ours(a) {
+    if addr_same(a, ip6_group_all) {
+        return 1
+    }
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 {
+            if addr_same(nd_group_of(nd_group, e + A6_ADDR), a) {
+                return 1
+            }
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+# Tell the card which groups to listen to, and soon the switches.
+proc nd_groups_changed() {
+    if net_present == 0 {
+        return 0
+    }
+    e1k_groups_clear()
+    if ip6_on == 0 {
+        return 0
+    }
+    ip6_group_mac(nd_group_macs, ip6_group_all)
+    e1k_group_add(nd_group_macs)
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 {
+            ip6_group_mac(nd_group_macs, nd_group_of(nd_group, e + A6_ADDR))
+            e1k_group_add(nd_group_macs)
+        }
+        e += A6_SIZE
+    }
+    mld_at := pit_ticks
+    mld_more := 2
+    return 0
+}
+
+# "All of our groups, please", or a question about one of them. Version 1 has 24
+# bytes. All that listen answer, so each waits a different time.
+proc mld_on_query(h, p, len) {
+    if len < 24 or __peek8(h + 7) != 1 or ip6_is_link_local(h + 8) == 0 {
+        return 0
+    }
+    if len < 28 {
+        mld_old := pit_ticks + 26_000
+    }
+    alloc most := max2(__udiv(min2(get_be16(p + 4), 10_000), 10), 1)
+    alloc at := pit_ticks + __umod(rng_next() & 0xFFFFFF, most)
+    if mld_at == 0 or at < mld_at {
+        mld_at := at
+    }
+    return 0
+}
+
+proc mld_tick() {
+    if mld_at == 0 or pit_ticks < mld_at {
+        return 0
+    }
+    mld_at := 0
+    alloc kind := 2                         # we listen to all in it already
+    if mld_more > 0 {
+        kind := 4                           # from now on we do
+        mld_more -= 1
+        if mld_more > 0 { mld_at := pit_ticks + 100 }
+    }
+    # In front of the message a header with one option: routers should look at it.
+    alloc o := net_tx + IP_PAYLOAD
+    alloc m := o + 8
+    alloc src := ip6_source_for(ip6_group_mld)
+    alloc n := 0
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 {
+            alloc r := m + 8 + n * 20
+            if pit_ticks < mld_old {
+                r := m + 4
+            }
+            __memset(r, 0, 4)
+            __poke8(r, kind)
+            nd_group_of(r + 4, e + A6_ADDR)
+            if pit_ticks < mld_old {
+                __memset(m, 0, 8)
+                __poke8(m, MLD_REPORT_OLD)
+                mld_send(src, nd_group_of(nd_group, e + A6_ADDR), 24)
+            }
+            n += 1
+        }
+        e += A6_SIZE
+    }
+    if n == 0 or pit_ticks < mld_old {
+        return 0
+    }
+    __memset(m, 0, 8)
+    __poke8(m, MLD_REPORT)
+    put_be16(m + 6, n)
+    return mld_send(src, ip6_group_mld, 8 + n * 20)
+}
+
+proc mld_send(src, dst, len) {
+    alloc o := net_tx + IP_PAYLOAD
+    __poke32(o, 0x0205003A)                 # an ICMPv6 message follows; option 5
+    __poke32(o + 4, 0x00010000)
+    return icmp6_send(IP6_HOP_OPTIONS, 8, src, dst, len, 1)
+}
+
+# === What /etc/network Says =================================================
+
+alloc ip6_hops          := IP6_HOPS
+alloc ip6_no_random     := 0               # 1: the file has an address, so make none up
+
+# Take what cfg_parse has read. Runs under the lock.
+proc ip6_configure(cfg) {
+    alloc on := __peek64(cfg + CFG_NO6) == 0
+    if on != ip6_on {
+        ip6_on := on
+        nd_forget()
+    }
+    alloc addr := cfg + CFG_ADDR6
+    ip6_no_random := addr_is_none(addr) == 0
+    # What came from the file and is not in it any more, or cannot be both.
+    alloc have := 0
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 {
+            alloc from := __peek64(e + A6_FROM)
+            if from == FROM_FILE and addr_same(e + A6_ADDR, addr) and __peek64(e + A6_BITS) == __peek64(cfg + CFG_BITS6) {
+                have := 1
+            } elif from == FROM_FILE or (from == FROM_ROUTER and ip6_no_random != 0) {
+                a6_drop(e)
+            }
+        }
+        e += A6_SIZE
+    }
+    e := r6_table
+    end := e + R6_MAX * R6_SIZE
+    loop e < end {
+        if __peek64(e + R6_FROM) == FROM_FILE {
+            __poke64(e + R6_UNTIL, 0)
+        }
+        e += R6_SIZE
+    }
+    e := p6_table
+    end := e + P6_MAX * P6_SIZE
+    loop e < end {
+        if __peek64(e + P6_FROM) == FROM_FILE {
+            __poke64(e + P6_BITS, 0)
+        }
+        e += P6_SIZE
+    }
+    # The name server in the file comes first. Ask the routers again for theirs.
+    ip6_dns_count := 0
+    if ip6_on == 0 {
+        return 0
+    }
+    ip6_dns_set(cfg + CFG_DNS6, ND_FOREVER)
+    rs_wait := 0
+    rs_at := pit_ticks + 1
+    if ip6_no_random != 0 {
+        p6_set(addr, __peek64(cfg + CFG_BITS6), ND_FOREVER, FROM_FILE)
+        if have == 0 {
+            a6_add(addr, __peek64(cfg + CFG_BITS6), FROM_FILE, ND_FOREVER, ND_FOREVER)
+        }
+    }
+    if addr_is_none(cfg + CFG_GATEWAY6) == 0 {
+        r6_set(cfg + CFG_GATEWAY6, 0, ND_FOREVER, FROM_FILE)
+    }
+    return 0
+}
+
+# Everything that this network has told.
+proc nd_forget() {
+    n6_clear()
+    __memset(a6_table, 0, A6_MAX * A6_SIZE)
+    __memset(p6_table, 0, P6_MAX * P6_SIZE)
+    __memset(r6_table, 0, R6_MAX * R6_SIZE)
+    ip6_dns_count := 0
+    ip6_mtu := IP_MTU
+    ip6_hops := IP6_HOPS
+    rs_at := 0
+    nd_link := 0
+    nd_groups_changed()
+    return net_event()
+}
+
+# === Saying What Happens ====================================================
+
+# Which addresses are ours, or cannot be. Not under the lock, because the serial port
+# is slow.
+proc nd_say() {
+    alloc i := 0
+    loop i < A6_MAX {
+        alloc text := 0
+        net_acquire()
+        if (nd_say_bits & (1 << i)) != 0 {
+            nd_say_bits := nd_say_bits ^ (1 << i)
+            text := kcalloc(NET_SAY_MAX)
+            alloc e := a6_table + i * A6_SIZE
+            if text != 0 {
+                if __peek64(e + A6_STATE) == A6_OK {
+                    cat_text(text, "address ")
+                }
+                cat_addr(text, e + A6_ADDR)
+                if __peek64(e + A6_STATE) == A6_OK {
+                    cat_text(text, "/")
+                    cat_dec(text, __peek64(e + A6_BITS))
+                } else {
+                    cat_text(text, " is not used here, because somebody has it")
+                }
+            }
+        }
+        net_release()
+        if text != 0 {
+            net_say(text)
+        }
+        i += 1
+    }
+    return 0
+}
+
+# === Time ===================================================================
+
+# The cable is in. It may lead to the same network as before or to another one. So
+# what a router said is good for one more minute, unless a router says it again, and
+# somebody could have our addresses.
+proc nd_plugged_in() {
+    alloc soon := pit_ticks + 60 * pit_hz
+    n6_clear()
+    alloc own := 0
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 {
+            if __peek64(e + A6_FROM) == FROM_SELF { own := 1 }
+            if __peek64(e + A6_FROM) == FROM_ROUTER {
+                __poke64(e + A6_UNTIL, min2(__peek64(e + A6_UNTIL), soon))
+            }
+            a6_check(e)
+        }
+        e += A6_SIZE
+    }
+    e := r6_table
+    end := e + R6_MAX * R6_SIZE
+    loop e < end {
+        if __peek64(e + R6_UNTIL) != 0 and __peek64(e + R6_FROM) == FROM_ROUTER {
+            __poke64(e + R6_UNTIL, min2(__peek64(e + R6_UNTIL), soon))
+        }
+        e += R6_SIZE
+    }
+    e := p6_table
+    end := e + P6_MAX * P6_SIZE
+    loop e < end {
+        if __peek64(e + P6_FROM) == FROM_ROUTER {
+            __poke64(e + P6_UNTIL, min2(__peek64(e + P6_UNTIL), soon))
+        }
+        e += P6_SIZE
+    }
+    alloc i := 0
+    loop i < ip6_dns_count {
+        if __peek64(ip6_dns_until + i * 8) != ND_FOREVER {
+            __poke64(ip6_dns_until + i * 8, min2(__peek64(ip6_dns_until + i * 8), soon))
+        }
+        i += 1
+    }
+    rs_wait := 0
+    if own != 0 {
+        rs_at := pit_ticks + 1
+        return 0
+    }
+    # Our address on this network, out of the card's: fe80::, and in the middle fffe.
+    alloc a := nd_scratch
+    __memset(a, 0, 16)
+    put_be16(a, 0xFE80)
+    __memcpy(a + 8, net_mac, 3)
+    put_be16(a + 11, 0xFFFE)
+    __memcpy(a + 13, net_mac + 3, 3)
+    __poke8(a + 8, __peek8(a + 8) ^ 2)
+    a6_add(a, 64, FROM_SELF, ND_FOREVER, ND_FOREVER)
+    return 0
+}
+
+# Several times a second.
+proc nd_tick() {
+    if ip6_on == 0 or net_present == 0 {
+        return 0
+    }
+    alloc link := net_link_up()
+    if link != nd_link {
+        nd_link := link
+        if link != 0 {
+            nd_plugged_in()
+        }
+    }
+    if link == 0 {
+        return 0
+    }
+    if ip6_dns_count > 0 {
+        alloc i := 0
+        loop i < ip6_dns_count {
+            if pit_ticks >= __peek64(ip6_dns_until + i * 8) {
+                ip6_dns_drop(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+    a6_tick()
+    n6_tick()
+    if rs_at == 0 and r6_works() == 0 and rs_wait != 0 {
+        rs_at := pit_ticks                  # the last router is gone
+    }
+    rs_tick()
+    mld_tick()
+    return 0
+}
+
+proc nd_init() {
+    alloc m := kcalloc(16 * 16)
+    a6_table := kcalloc(A6_MAX * A6_SIZE)
+    p6_table := kcalloc(P6_MAX * P6_SIZE)
+    r6_table := kcalloc(R6_MAX * R6_SIZE)
+    n6_table := kcalloc(N6_MAX * N6_SIZE)
+    if m == 0 or a6_table == 0 or p6_table == 0 or r6_table == 0 or n6_table == 0 {
+        return 0
+    }
+    ip6_group_all := m
+    ip6_group_routers := m + 16
+    ip6_group_mld := m + 32
+    nd_scratch := m + 48
+    nd_group := m + 64
+    nd_group_macs := m + 80
+    ip6_dns := m + 96                       # DNS6_MAX addresses and then times
+    ip6_dns_until := m + 160
+    alloc i := 0
+    loop i < 3 {
+        put_be16(m + i * 16, 0xFF02)
+        i += 1
+    }
+    __poke8(ip6_group_all + 15, 1)
+    __poke8(ip6_group_routers + 15, 2)
+    __poke8(ip6_group_mld + 15, 0x16)
+    return 1
+}

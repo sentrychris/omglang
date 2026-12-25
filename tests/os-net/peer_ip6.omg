@@ -1,0 +1,629 @@
+;;;omg
+# An IPv6 network for OMG-OS to live in, and what it must do there: addresses,
+# routers, neighbours, groups, ICMPv6, UDP and names. Prints "ok <check>" or
+# "FAIL <check>: <what happened>", and "done" at the end. The kernel runs with
+# net=echo: an echo on UDP port 7, and it looks up the names it gets on port 9.
+#
+# This program is a router, fe80::1, and whoever else is needed.
+
+import "wire.omg" as w
+
+alloc ROUTER := w.a6("fe80::1")
+alloc ROUTER2 := w.a6("fe80::2")
+alloc FRIEND := w.a6("2001:db8:7::99")      # on this cable
+alloc FAR := w.a6("2001:db8:ffff::8")       # behind the router
+alloc SERVER := w.a6("2001:db8:7::53")      # name server
+alloc SERVER2 := w.a6("2001:db8:ffff::53")  # another one
+alloc NET := w.a6("2001:db8:7::")
+alloc NET2 := w.a6("2001:db8:8::")
+alloc ALL := w.a6("ff02::1")
+alloc ROUTERS := w.a6("ff02::2")
+alloc LISTENERS := w.a6("ff02::16")
+alloc MAC2 := to_bytes([2, 0, 0, 0xAA, 0xBB, 2])
+alloc MAC3 := to_bytes([2, 0, 0, 0xAA, 0xBB, 3])
+alloc NONE := to_bytes([])
+
+alloc net := w.listen(20000)
+net.me.six := true
+
+alloc os := {near: NONE, far: NONE}         # the machine's own addresses
+
+proc check(name, good, detail) {
+    if good {
+        emit f"ok {name}"
+    } else {
+        emit f"FAIL {name}: {detail}"
+    }
+    return good
+}
+
+proc drain(ms) {
+    loop net.recv(ms) != none { }
+    return none
+}
+
+# === Helpers ================================================================
+
+proc send_from(mac, packet) {
+    return net.send(w.eth(net.me.os_mac, mac, w.T_IP6, packet))
+}
+
+proc send_group(group, packet) {
+    return net.send(w.eth(w.group_mac(group), w.PEER_MAC, w.T_IP6, packet))
+}
+
+# A question about `target`.
+proc ask(src, dst, target, hops, options) {
+    return w.ip6(src, dst, w.P_ICMP6, hops, w.icmp6(src, dst, 135, 0, w.be32(0) + target + options))
+}
+
+proc my_mac(mac) { return to_bytes([1, 1]) + mac }
+
+proc is_ask(r, target) {
+    return r.kind == "icmp6" and r.op == 135 and r.data[4:20] == target
+}
+
+# The machine asks whether somebody has the address in network `n` that it would like
+# to have. Returns that.
+proc wants(n, ms) {
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and r.op == 135 and r.sip == w.ANY6 and r.data[4:12] == n[0:8] }, ms)
+    if r == none {
+        return none
+    }
+    return r.data[4:20]
+}
+
+# What a router says. Lifetime in seconds.
+proc advert(src, dst, hops, flags, lifetime, options) {
+    return w.ip6(src, dst, w.P_ICMP6, hops, w.icmp6(src, dst, 134, 0, to_bytes([64, flags]) + w.be16(lifetime) + w.be32(0) + w.be32(0) + options))
+}
+
+proc prefix(n, bits, flags, valid, prefer) {
+    return to_bytes([3, 4, bits, flags]) + w.be32(valid) + w.be32(prefer) + w.be32(0) + n
+}
+
+proc servers(lifetime, list) {
+    alloc b := to_bytes([25, 1 + 2 * length(list), 0, 0]) + w.be32(lifetime)
+    for a in list {
+        b := b + a
+    }
+    return b
+}
+
+proc echo(src, dst, seq, data) {
+    return w.ip6(src, dst, w.P_ICMP6, 64, w.icmp6(src, dst, 128, 0, w.be16(77) + w.be16(seq) + data))
+}
+
+proc is_reply(r, seq) {
+    return r.kind == "icmp6" and r.op == 129 and w.r16(r.data, 0) == 77 and w.r16(r.data, 2) == seq
+}
+
+alloc count := {seq: 100}
+
+# Ping `dst` as `src`, and return the answer.
+proc ping(src, dst, data) {
+    count.seq += 1
+    alloc seq := count.seq
+    net.send_ip(echo(src, dst, seq, data))
+    return net.expect(proc(r) { return is_reply(r, seq) }, 1500)
+}
+
+proc works(name) {
+    alloc data := w.pattern(56, count.seq & 255)
+    alloc r := ping(FAR, os.far, data)
+    return check(name, r != none and r.bad == "" and r.data[4:] == data, "no or a wrong answer to a ping")
+}
+
+# Whether nothing at all comes back for a packet.
+proc silent(packet) {
+    net.send_ip(packet)
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and (r.op < 5 or r.op == 129 or r.op == 136) or r.kind == "udp" }, 60)
+    return r == none
+}
+
+# What the machine complains about after a packet: "type code number", or "".
+proc complaint(packet) {
+    sleep_ms(60)                            # it does not do that too often
+    net.send_ip(packet)
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and r.op < 5 }, 1000)
+    if r == none {
+        return ""
+    }
+    if r.bad != "" {
+        return r.bad
+    }
+    # It sends back what it did not like, as much as fits everywhere.
+    alloc n := length(packet)
+    if n > 1232 { n := 1232 }
+    if r.data[4:] != packet[0:n] {
+        return "with another packet"
+    }
+    return f"{r.op} {r.code} {w.r32(r.data, 0)}"
+}
+
+# === Coming Into a Network ==================================================
+
+proc test_start() {
+    alloc r := net.expect(proc(r) { return r.type == w.T_IP6 }, 60000)
+    if not check("speaks IPv6", r != none, "nothing came") {
+        return false
+    }
+    net.me.os_mac := r.src
+    alloc near := w.own6(r.src)
+    os.near := near
+    # Before it may use the address it tells switches where to send the questions about
+    # it, and asks whether somebody has it.
+    alloc told := none
+    alloc early := 0
+    loop r != none and not is_ask(r, near) {
+        if r.kind == "icmp6" and r.op == 143 {
+            told := r
+        }
+        if r.sip != w.ANY6 { early += 1 }
+        r := net.expect(proc(r) { return r.type == w.T_IP6 }, 5000)
+    }
+    check("asks whether somebody has the address it gives itself", r != none and r.bad == "" and r.sip == w.ANY6 and r.ttl == 255 and early == 0, f"{early} other packets")
+    check("asks only those who could have it", r.dip == w.group6(near) and r.dst == w.group_mac(w.group6(near)) and length(r.data) == 20, f"{r.dip}")
+    check("and tells switches first that it is to be asked too", told != none and told.bad == "" and told.dip == LISTENERS and told.ttl == 1 and told.options == to_bytes([58, 0, 5, 2, 0, 0, 1, 0]) and told.data[2:8] == to_bytes([0, 1, 4, 0, 0, 0]) and told.data[8:] == w.group6(near), "no or a wrong report")
+
+    # Then it looks for a router, again and again.
+    proc is_search(r) { return r.kind == "icmp6" and r.op == 133 }
+    r := net.expect(is_search, 3000)
+    check("then looks for a router", r != none and r.bad == "" and r.sip == near and r.dip == ROUTERS and r.dst == w.group_mac(ROUTERS) and r.ttl == 255 and r.data[4:] == my_mac(r.src), "no or a wrong question")
+    r := net.expect(is_search, 6000)
+    return check("again when none answers", r != none, "no second question")
+}
+
+# Routers that cannot be, or make no sense.
+proc test_false_routers() {
+    alloc good := prefix(NET, 64, 0xC0, 90000, 80000)
+    alloc packets := [
+        advert(ROUTER, ALL, 64, 0, 1800, good),                    # from far away
+        advert(FAR, ALL, 255, 0, 1800, good),
+        advert(ROUTER, ALL, 255, 0, 1800, to_bytes([3, 0]) + good),    # an empty option
+        advert(ROUTER, ALL, 255, 0, 1800, to_bytes([3, 5]) + good[2:]),
+        advert(ROUTER, ALL, 255, 0, 1800, good[0:24]),
+        advert(ROUTER, ALL, 255, 0, 1800, good + to_bytes([1])),
+        advert(ROUTER, ALL, 255, 0, 1800, prefix(NET, 64, 0xC0, 80000, 90000)),
+        advert(ROUTER, ALL, 255, 0, 1800, prefix(NET, 129, 0xC0, 90000, 80000)),
+        advert(ROUTER, ALL, 255, 0, 1800, prefix(w.a6("fe80::"), 64, 0xC0, 90000, 80000)),
+        advert(ROUTER, ALL, 255, 0, 1800, prefix(w.a6("ff02::"), 64, 0xC0, 90000, 80000)),
+        advert(ROUTER, ALL, 255, 0, 1800, prefix(NET, 64, 0xC0, 0, 0)),
+        w.ip6(ROUTER, ALL, w.P_ICMP6, 255, to_bytes([134, 0, 0, 0]) + w.be32(0) + w.be32(0) + w.be32(0) + good)
+    ]
+    for p in packets {
+        send_group(ALL, p)
+    }
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and r.op == 135 and r.sip == w.ANY6 }, 700)
+    check("does not believe routers that cannot be right", r == none, "it takes an address")
+    return none
+}
+
+proc test_router() {
+    alloc good := prefix(NET, 64, 0xC0, 90000, 80000) + my_mac(w.PEER_MAC) + servers(3600, [SERVER, SERVER2])
+    send_group(ALL, advert(ROUTER, ALL, 255, 0, 1800, good))
+    alloc a := wants(NET, 1500)
+    if not check("takes an address in the network that a router names", a != none, "it does not ask for one") {
+        return false
+    }
+    check("one that does not tell which machine it is", a[8:] != os.near[8:], "it is made from the number of the card")
+    # Somebody has it, and somebody else would like to have the next one.
+    send_group(ALL, w.neighbour(a, ALL, 0x20, a, MAC2))
+    alloc b := wants(NET, 1500)
+    check("takes another one when somebody has it", b != none and b != a, "it does not")
+    if b != none {
+        alloc g := w.group6(b)
+        send_group(g, ask(w.ANY6, g, b, 255, NONE))
+    }
+    alloc c := wants(NET, 1500)
+    if not check("or would like to have it", c != none and c != b and c != a, "it does not") {
+        return false
+    }
+    os.far := c
+    alloc r := ping(FAR, c, w.pattern(20, 1))
+    check("does not use it before it knows", r == none, "it answered")
+    sleep_ms(300)
+    return works("then uses it")
+}
+
+# === Neighbours =============================================================
+
+proc test_neighbours() {
+    alloc to := w.group6(os.far)
+    proc answer(ms) {
+        return net.expect(proc(r) { return r.kind == "icmp6" and r.op == 136 }, ms)
+    }
+    # What it answers to a question about its address.
+    send_group(to, ask(FRIEND, to, os.far, 255, my_mac(MAC2)))
+    alloc r := answer(1000)
+    alloc good := to_bytes([0x60, 0, 0, 0]) + os.far + to_bytes([2, 1]) + net.me.os_mac
+    check("says where it is when it is asked", r != none and r.bad == "" and r.ttl == 255 and r.sip == os.far and r.dip == FRIEND and r.dst == MAC2 and r.data == good, "no or a wrong answer")
+    send_from(MAC2, ask(FRIEND, os.near, os.near, 255, NONE))
+    r := answer(1000)
+    check("directly, too", r != none and r.dip == FRIEND and r.dst == MAC2 and r.data[4:20] == os.near, "no or a wrong answer")
+    send_group(to, ask(w.ANY6, to, os.far, 255, NONE))
+    r := answer(1000)
+    check("tells everybody when somebody would like to have its address", r != none and r.dip == ALL and r.dst == w.group_mac(ALL) and r.data[0] == 0x20, "no or a wrong answer")
+    alloc wrong := 0
+    for p in [
+        ask(FRIEND, to, os.far, 254, my_mac(MAC2)),
+        ask(FRIEND, to, w.a6("2001:db8:7::1234"), 255, my_mac(MAC2)),
+        ask(w.ANY6, to, os.far, 255, my_mac(MAC2)),
+        ask(w.ANY6, os.far, os.far, 255, NONE),
+        ask(FRIEND, to, os.far, 255, to_bytes([1, 0, 0, 0, 0, 0, 0, 0])),
+        ask(FRIEND, to, os.far, 255, to_bytes([1, 2, 0, 0, 0, 0, 0, 0])),
+        w.ip6(FRIEND, to, w.P_ICMP6, 255, w.icmp6(FRIEND, to, 135, 0, w.be32(0) + os.far[0:8])),
+        w.ip6(FRIEND, to, w.P_ICMP6, 255, w.icmp6(FRIEND, to, 135, 1, w.be32(0) + os.far))
+    ] {
+        if not silent(p) { wrong += 1 }
+    }
+    check("does not answer questions that make no sense", wrong == 0, f"{wrong} of 8")
+
+    # Looking for somebody else.
+    alloc other := w.a6("2001:db8:7::abcd:1234")
+    net.send_ip(echo(other, os.far, 1, w.pattern(10, 1)))
+    r := net.expect(proc(r) { return is_ask(r, other) or is_reply(r, 1) }, 1000)
+    check("asks where a neighbour is", r != none and r.op == 135 and r.bad == "" and r.sip == os.far and r.dip == w.group6(other) and r.dst == w.group_mac(w.group6(other)) and r.ttl == 255 and r.data[20:] == my_mac(net.me.os_mac), "no or a wrong question")
+    net.send_ip(echo(other, os.far, 2, w.pattern(10, 2)))
+    r := net.expect(proc(r) { return is_ask(r, other) }, 2000)
+    check("again when nobody answers", r != none, "no second question")
+    send_from(MAC3, w.neighbour(other, os.far, 0x60, other, MAC3))
+    r := net.expect(proc(r) { return is_reply(r, 1) or is_reply(r, 2) }, 1000)
+    check("keeps the newest packet until then", r != none and r.dst == MAC3 and is_reply(r, 2), "nothing, or an old one came")
+
+    # Somebody else says that he has the address now.
+    proc now_at(what, flags, mac) {
+        send_from(mac, w.neighbour(other, ALL, flags, other, mac))
+        alloc r := ping(other, os.far, NONE)
+        if r == none { return none }
+        return r.dst
+    }
+    check("follows a neighbour to another card", now_at("", 0x20, MAC2) == MAC2, "it does not")
+    check("but not when it is not sure", now_at("", 0, MAC3) == MAC2, "it does")
+    # Nobody has said anything about that one for a while, and it is in use.
+    r := net.expect(proc(r) { return is_ask(r, other) }, 7000)
+    check("asks a neighbour whether it is still there", r != none and r.dst == MAC2 and r.dip == other, "no question, or not to it")
+    alloc n := 1
+    loop n < 4 {
+        r := net.expect(proc(r) { return is_ask(r, other) }, 1500)
+        if r == none { break }
+        n += 1
+    }
+    check("three times", n == 3, f"{n} times")
+    net.send_ip(echo(other, os.far, 3, NONE))
+    r := net.expect(proc(r) { return is_ask(r, other) or is_reply(r, 3) }, 1000)
+    check("and forgets it", r != none and r.op == 135 and r.dip == w.group6(other), "it does not ask everybody")
+    return none
+}
+
+# === Packets ================================================================
+
+proc test_icmp() {
+    alloc r := none
+    alloc good := 0
+    for n in [0, 1, 56, 1000, 1452] {
+        alloc data := w.pattern(n, n)
+        r := ping(FAR, os.far, data)
+        if r != none and r.bad == "" and r.data[4:] == data and r.sip == os.far and r.dip == FAR and r.dst == w.PEER_MAC and r.ttl == 64 { good += 1 }
+    }
+    check("answers pings of any size", good == 5, f"{good} of 5")
+    count.seq += 1
+    send_group(ALL, echo(ROUTER, ALL, count.seq, NONE))
+    r := net.expect(proc(r) { return is_reply(r, count.seq) }, 1000)
+    check("and one to everybody, from its own address", r != none and r.sip == os.near and r.dip == ROUTER, "no or a wrong answer")
+
+    alloc wrong := 0
+    alloc bad := echo(FAR, os.far, 5, w.pattern(20, 1))
+    bad[50] := bad[50] ^ 1
+    alloc four := w.a6("::ffff:102:304")
+    alloc cut := echo(FAR, os.far, 5, w.pattern(20, 1))
+    cut := w.put16(cut, 4, 200)
+    alloc packets := [bad, cut,
+        echo(ALL, os.far, 5, NONE), echo(w.ANY6, os.far, 5, NONE), echo(four, os.far, 5, NONE), echo(FAR, four, 5, NONE),
+        echo(os.far, os.far, 5, NONE), echo(os.near, os.near, 5, NONE), echo(FAR, w.a6("::1"), 5, NONE), echo(w.a6("::1"), os.far, 5, NONE),
+        echo(FAR, w.a6("2001:db8:7::1234"), 5, NONE), w.ip6(FAR, os.far, 59, 64, w.pattern(20, 1)), bad[0:39], w.ip6(FAR, os.far, w.P_ICMP6, 64, to_bytes([128, 0, 0]))]
+    for p in packets {
+        if not silent(p) { wrong += 1 }
+    }
+    check("does not answer what is damaged or cannot be", wrong == 0, f"{wrong} of {length(packets)}")
+
+    # Headers in between.
+    alloc src := FAR
+    alloc dst := os.far
+    alloc e := w.icmp6(src, dst, 128, 0, w.be16(77) + w.be16(6) + w.pattern(8, 1))
+    proc with(first, headers) { return w.ip6(src, dst, first, 64, headers + e) }
+    proc passes(packet) {
+        net.send_ip(packet)
+        return net.expect(proc(r) { return is_reply(r, 6) }, 300) != none
+    }
+    alloc pad := to_bytes([58, 0, 1, 4, 0, 0, 0, 0])
+    alloc fine := 0
+    for p in [
+        with(60, pad),
+        with(0, pad),
+        with(0, to_bytes([60, 0, 5, 2, 0, 0, 0, 0]) + pad),
+        with(60, to_bytes([58, 0, 0x1E, 4, 0, 0, 0, 0])),           # not known, but "never mind"
+        with(43, to_bytes([58, 0, 0, 0, 0, 0, 0, 0])),              # a way that has ended here
+        with(44, to_bytes([58, 0, 0, 0, 0, 0, 0, 9]))               # the only part of a packet
+    ] {
+        if passes(p) { fine += 1 }
+    }
+    check("finds its way through other headers", fine == 6, f"{fine} of 6")
+    alloc over := 0
+    for p in [
+        with(60, to_bytes([58, 0, 0x5E, 4, 0, 0, 0, 0])),           # not known: drop it
+        with(60, to_bytes([58, 0, 1, 5, 0, 0, 0, 0])),              # goes beyond the end
+        with(60, to_bytes([58, 9, 1, 4, 0, 0, 0, 0])),
+        with(60, to_bytes([0, 0, 1, 4, 0, 0, 0, 0]) + pad),         # in the wrong place
+        with(44, to_bytes([58, 0, 0, 1, 0, 0, 0, 9]))               # a part
+    ] {
+        if passes(p) { over += 1 }
+    }
+    check("and drops what it cannot take", over == 0, f"{over} of 5")
+    check("says which option it does not know", complaint(with(60, to_bytes([58, 0, 1, 0, 0x9E, 0, 0, 0]))) == "4 2 44", "no or a wrong message")
+    check("and that it passes nothing on", complaint(with(43, to_bytes([58, 2, 0, 1, 0, 0, 0, 0]) + FRIEND)) == "4 0 42", "no or a wrong message")
+    check("and which protocol it does not know", complaint(w.ip6(src, dst, 60, 64, to_bytes([200, 0, 1, 4, 0, 0, 0, 0]) + w.pattern(9, 1))) == "4 1 40", "no or a wrong message")
+    # Messages about messages could go round for ever.
+    check("does not complain about a complaint", silent(w.ip6(src, dst, w.P_ICMP6, 64, w.icmp6(src, dst, 1, 4, w.be32(0) + w.udp(src, dst, 1, 2, NONE)))), "it does")
+    return none
+}
+
+proc test_udp() {
+    alloc data := w.pattern(700, 3)
+    proc send(d) {
+        return net.send_ip(w.ip(FAR, os.far, w.P_UDP, d))
+    }
+    send(w.udp(FAR, os.far, 4000, 7, data))
+    alloc r := net.expect(proc(r) { return r.kind == "udp" }, 1000)
+    check("answers datagrams", r != none and r.bad == "" and r.sip == os.far and r.dip == FAR and r.sport == 7 and r.dport == 4000 and r.data == data, "no or a wrong answer")
+    alloc bare := w.put16(w.udp(FAR, os.far, 4000, 7, data), 6, 0)
+    check("takes none without a checksum", silent(w.ip(FAR, os.far, w.P_UDP, bare)), "it does")
+    alloc p := w.ip(FAR, os.far, w.P_UDP, w.udp(FAR, os.far, 4000, 4001, w.pattern(1400, 1)))
+    check("says that nobody listens at a port", complaint(p) == "1 4 0", "no or a wrong message")
+    p := w.ip6(FAR, ALL, w.P_UDP, 64, w.udp(FAR, ALL, 4000, 4001, data))
+    check("but not when everybody was asked", silent(p), "it does")
+    alloc n := 0
+    for i in 0..100 {
+        send(w.udp(FAR, os.far, 4000, 4001, NONE))
+    }
+    loop net.recv(200) != none { n += 1 }
+    check("and not too often", n < 60, f"{n} times for 100 packets")
+    return none
+}
+
+# === Names ==================================================================
+
+proc question(ms) {
+    alloc r := net.expect(proc(r) { return r.kind == "udp" and (r.dport == 53 or r.dport == 9000) }, ms)
+    if r == none or r.dport != 53 or length(r.data) < 17 {
+        return none
+    }
+    r.id := w.r16(r.data, 0)
+    r.name := r.data[12:length(r.data) - 4]
+    r.asks := w.r16(r.data, length(r.data) - 4)
+    return r
+}
+
+proc lookup(name) {
+    net.send_ip(w.ip(FAR, os.far, w.P_UDP, w.udp(FAR, os.far, 9000, 9, string_bytes(name))))
+    return question(1500)
+}
+
+# What it found: 16 bytes, or a number.
+proc found(ms) {
+    alloc r := net.expect(proc(r) { return r.kind == "udp" and r.sport == 9 }, ms)
+    if r == none { return none }
+    if length(r.data) == 16 { return r.data }
+    alloc v := w.r32(r.data, 4)
+    if w.r32(r.data, 0) != 0 { return v - 0x100000000 }
+    return v
+}
+
+proc tell(q, flags, records) {
+    alloc m := w.dns_message(q.id, flags, q.name, records)
+    m := w.put16(m, 12 + length(q.name), q.asks)
+    return net.send_ip(w.ip(q.dip, q.sip, w.P_UDP, w.udp(q.dip, q.sip, 53, q.sport, m)))
+}
+
+proc test_names() {
+    alloc q := lookup("six.test")
+    if not check("asks the name server that the router names, for an IPv6 address first", q != none and q.bad == "" and q.dip == SERVER and q.asks == 28, "no or a wrong question") {
+        return none
+    }
+    tell(q, 0x8180, [w.dns_record(q.name, 28, 60, FRIEND)])
+    alloc a := found(1000)
+    check("takes the answer", a == FRIEND, f"{a}")
+    q := lookup("four.test")
+    tell(q, 0x8180, [])
+    q := question(1000)
+    check("asks for an IPv4 address when there is no other", q != none and q.asks == 1, "it does not")
+    if q != none { tell(q, 0x8180, [w.dns_record(q.name, 1, 60, w.be32(0x01020304))]) }
+    a := found(1000)
+    check("and takes that", a == 0x01020304, f"{a}")
+    q := lookup("none.test")
+    tell(q, 0x8183, [])
+    q := question(300)
+    check("does not ask again when there is no such name", q == none, "it does")
+    # An address that would lead back to this machine by the wrong door.
+    q := lookup("trick.test")
+    tell(q, 0x8180, [w.dns_record(q.name, 28, 60, w.a6("::ffff:7f00:1"))])
+    q := question(1000)
+    if q != none { tell(q, 0x8180, []) }
+    a := found(1000)
+    check("takes no IPv4 address for an IPv6 address", type_of(a) == 2 and a < 0, f"{a}")
+    # The first server is gone.
+    q := lookup("other.test")
+    alloc n := 0
+    loop q != none and q.dip == SERVER and n < 5 {
+        q := question(6000)
+        n += 1
+    }
+    check("asks the other server when one does not answer", q != none and q.dip == SERVER2, "it does not")
+    if q != none { tell(q, 0x8180, [w.dns_record(q.name, 28, 60, FAR)]) }
+    a := found(1000)
+    check("and takes its answer", a == FAR, f"{a}")
+    return none
+}
+
+# === Groups =================================================================
+
+proc test_groups() {
+    proc query(most, len) {
+        return w.ip6(ROUTER, ALL, 0, 1, to_bytes([58, 0, 5, 2, 0, 0, 1, 0]) + w.icmp6(ROUTER, ALL, 130, 0, w.be16(most) + w.be16(0) + w.ANY6 + bytes_repeat(0, len - 24)))
+    }
+    drain(50)
+    send_group(ALL, query(300, 28))
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and r.op == 143 }, 1500)
+    alloc want := [w.group6(os.near), w.group6(os.far)]
+    alloc good := r != none and r.dip == LISTENERS and r.sip == os.near and r.ttl == 1
+    if good {
+        good := w.r16(r.data, 2) == 2
+        for i in 0..w.r16(r.data, 2) {
+            alloc g := r.data[4 + i * 20:24 + i * 20]
+            if g[0] != 2 or not (g[4:] in want) { good := false }
+        }
+    }
+    check("tells a router which groups it is in", good, "no or a wrong report")
+    send_group(ALL, query(300, 24))
+    alloc seen := []
+    loop length(seen) < 2 {
+        r := net.expect(proc(r) { return r.kind == "icmp6" and (r.op == 131 or r.op == 143) }, 1500)
+        if r == none or r.op != 131 or r.dip != r.data[4:20] { break }
+        append(seen, r.dip)
+    }
+    check("an old router too", length(seen) == 2 and want[0] in seen and want[1] in seen, f"{length(seen)} reports")
+    return none
+}
+
+# === Changes ================================================================
+
+proc router_says(lifetime, options) {
+    return send_group(ALL, advert(ROUTER, ALL, 255, 0, lifetime, options))
+}
+
+# Who gets what it sends to somebody far away.
+proc way_out() {
+    alloc r := ping(FAR, os.far, NONE)
+    if r == none { return "nobody" }
+    if r.dst == w.PEER_MAC { return "the first" }
+    if r.dst == MAC2 { return "the second" }
+    return "somebody else"
+}
+
+proc test_changes() {
+    # A second router, which thinks that it is the better one.
+    send_group(ALL, advert(ROUTER2, ALL, 255, 0x08, 1800, my_mac(MAC2)))
+    alloc to := way_out()
+    check("takes the better one of two routers", to == "the second", f"it takes {to}")
+    # It does not answer when it is asked whether it is still there.
+    alloc until := time_ms() + 12000
+    loop to == "the second" and time_ms() < until {
+        sleep_ms(300)
+        to := way_out()
+    }
+    check("and the other one when that is gone", to == "the first", f"it takes {to}")
+
+    # A network that is there for four seconds only.
+    router_says(1800, prefix(NET2, 64, 0xC0, 4, 4))
+    alloc a := wants(NET2, 1500)
+    check("takes an address in a second network", a != none, "it does not")
+    sleep_ms(1300)
+    if a != none {
+        alloc r := ping(FAR, a, NONE)
+        check("and uses it", r != none and r.sip == a, "it does not")
+        sleep_ms(3500)
+        r := ping(FAR, a, NONE)
+        check("until its time is over", r == none, "it still answers")
+    }
+
+    # Nobody can end the use of an address with one packet.
+    router_says(1800, prefix(NET, 64, 0xC0, 1, 1))
+    sleep_ms(1500)
+    works("keeps its address when a router says that it ends at once")
+
+    # The router stops being one.
+    drain(50)
+    router_says(0, NONE)
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and r.op == 133 }, 1500)
+    check("looks for another router when the last one ends", r != none, "it does not")
+    to := way_out()
+    check("and sends nothing to that one any more", to == "nobody", f"{to}")
+    router_says(1800, NONE)
+    works("uses it when it is back")
+    # The same, in an answer about where it is.
+    send_group(ALL, w.neighbour(ROUTER, ALL, 0x20, ROUTER, w.PEER_MAC))
+    to := way_out()
+    check("notices when a router says in passing that it is none", to == "nobody", f"{to}")
+    return router_says(1800, NONE)
+}
+
+# === Random Packets =========================================================
+
+alloc rng := {s: 20261225}
+proc rand(n) {
+    rng.s := (rng.s * 1103515245 + 12345) & 0x7FFFFFFF
+    return (rng.s >> 8) % n
+}
+
+# Packets with some bytes changed. The checksum of the message is right again, or
+# hardly anything would get further than that.
+proc test_fuzz(total) {
+    alloc g := w.group6(os.far)
+    alloc opts := prefix(NET, 64, 0, 90000, 80000) + my_mac(w.PEER_MAC) + servers(3600, [SERVER])
+    proc message(kind) {
+        if kind == 0 { return [134, w.be32(0x40000708) + w.be32(0) + w.be32(0) + opts, ALL] }
+        if kind == 1 { return [135, w.be32(0) + os.far + my_mac(MAC2), g] }
+        if kind == 2 { return [136, w.be32(0x60000000) + FRIEND + to_bytes([2, 1]) + MAC2, os.far] }
+        if kind == 3 { return [130, w.be32(0x00640000) + w.ANY6 + w.be32(0), ALL] }
+        if kind == 4 { return [128, w.pattern(rand(60), 1), os.far] }
+        return [1 + rand(4), w.be32(1280) + w.ip(os.far, FAR, w.P_UDP, w.udp(os.far, FAR, 7, 4000, w.pattern(20, 1))), os.far]
+    }
+    for n in 0..total {
+        alloc m := message(rand(6))
+        alloc src := [ROUTER, FRIEND, FAR][rand(3)]
+        alloc body := m[1]
+        for i in 0..rand(4) {
+            if length(body) > 0 { body[rand(length(body))] := [rand(256), 0, 0xFF][rand(3)] }
+        }
+        if rand(6) == 0 and length(body) > 0 { body := body[0:rand(length(body))] }
+        alloc d := w.icmp6(src, m[2], m[0], 0, body)
+        alloc next := w.P_ICMP6
+        loop rand(4) == 0 and length(d) < 300 {
+            alloc h := to_bytes([next, 0, rand(4), 4, 0, 0, 0, 0])
+            next := [0, 43, 44, 60][rand(4)]
+            for i in 0..rand(3) { h[1 + rand(7)] := rand(256) }
+            d := h + d
+        }
+        alloc p := w.ip6(src, m[2], next, 255, d)
+        for i in 0..[0, 0, 0, 1, 2][rand(5)] { p[rand(40)] := rand(256) }
+        send_group(m[2], p)
+        if n % 50 == 0 {
+            loop net.recv(0) != none { }
+        }
+    }
+    drain(300)
+    # Set right what it may believe now.
+    router_says(0, NONE)
+    router_says(1800, prefix(NET, 64, 0xC0, 90000, 80000) + my_mac(w.PEER_MAC))
+    return works(f"still answers after {total} damaged packets")
+}
+
+proc main() {
+    if test_start() {
+        test_false_routers()
+        if test_router() {
+            net.me.answers_for := [ROUTER, SERVER]
+            net.me.routers := [ROUTER]
+            test_icmp()
+            test_udp()
+            test_neighbours()
+            test_names()
+            test_groups()
+            test_changes()
+            test_fuzz(4000)
+        }
+    }
+    emit "done"
+    return none
+}
+main()

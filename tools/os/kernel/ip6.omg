@@ -1,0 +1,316 @@
+# tools/os/kernel/ip6.omg
+#
+# IPv6 (RFC 8200) and ICMPv6 (RFC 4443) over the interface in net.omg. ip.omg says
+# how addresses are kept, nd.omg where they come from and who has which one.
+#
+# Everything here runs under net_lock. Left out so far: fragments (dropped and
+# counted, but for a packet that is a single one), and groups for programs.
+
+# === Constants ==============================================================
+
+alloc IP6_HDR           := 40
+alloc IP6_HOPS          := 64
+alloc IP6_MTU_MIN       := 1280            # every line can take this much
+
+# What can follow a header.
+alloc IP6_HOP_OPTIONS   := 0
+alloc IP6_ROUTING       := 43
+alloc IP6_FRAGMENT      := 44
+alloc IP6_ICMP          := 58
+alloc IP6_NOTHING       := 59
+alloc IP6_OPTIONS       := 60
+
+alloc ICMP6_UNREACHABLE := 1
+alloc ICMP6_TOO_BIG     := 2
+alloc ICMP6_TIME        := 3
+alloc ICMP6_PROBLEM     := 4
+alloc ICMP6_ECHO        := 128
+alloc ICMP6_ECHO_REPLY  := 129
+
+alloc NET_IFACE         := 2               # the card's number for programs
+
+alloc ip6_self          := 0               # ::1
+
+# === Addresses ==============================================================
+
+# fe80::/10, good on this network only. Every machine has one.
+proc ip6_is_link_local(a) {
+    return __peek8(a) == 0xFE and (__peek8(a + 1) & 0xC0) == 0x80
+}
+
+# How many bits are the same at the start of two addresses.
+proc ip6_common(a, b) {
+    alloc i := 0
+    loop i < 16 {
+        alloc x := __peek8(a + i) ^ __peek8(b + i)
+        if x != 0 {
+            alloc n := i * 8
+            loop (x & 0x80) == 0 {
+                x := x << 1
+                n += 1
+            }
+            return n
+        }
+        i += 1
+    }
+    return 128
+}
+
+# "33:33" and the last four bytes: the Ethernet address of a group.
+proc ip6_group_mac(mac, a) {
+    __poke16(mac, 0x3333)
+    __poke32(mac + 2, __peek32(a + 12))
+    return 0
+}
+
+# === Sending ================================================================
+
+# Send the `len` bytes at net_tx + IP_PAYLOAD, as ip_send does.
+proc ip6_send(proto, src, dst, len, hops) {
+    if len < 0 or len > IP_MTU - IP6_HDR {
+        return NET_EMSGSIZE
+    }
+    alloc h := net_tx + ETH_HDR
+    __poke32(h, 0x60)
+    put_be16(h + 4, len)
+    __poke8(h + 6, proto)
+    __poke8(h + 7, hops)
+    addr_copy(h + 8, src)
+    addr_copy(h + 24, dst)
+    if ip6_is_ours(dst) != 0 {
+        return lo_send(h, IP6_HDR + len)
+    }
+    if net_present == 0 {
+        return NET_ENETDOWN
+    }
+    __memcpy(net_tx + 6, net_mac, 6)
+    put_be16(net_tx + 12, ETH_IP6)
+    alloc total := ETH_HDR + IP6_HDR + len
+    if __peek8(dst) == 0xFF {
+        ip6_group_mac(net_tx, dst)
+        if net_send_frame(net_tx, total) == 0 {
+            return NET_ENOBUFS
+        }
+        return 1
+    }
+    # Only a question for an address of our own may come from nowhere.
+    alloc hop := nd_next_hop(dst)
+    if hop == 0 or addr_is_none(src) {
+        return NET_ENETUNREACH
+    }
+    return nd_send(hop, total)
+}
+
+# === Receiving ==============================================================
+
+# From the card. No address of our own comes from there, and ::1 never goes over
+# a wire.
+proc ip6_frame(h, len) {
+    if len < IP6_HDR or ip6_on == 0 {
+        return 0
+    }
+    if ip6_is_ours(h + 8) != 0 or addr_same(h + 24, ip6_self) {
+        ip_rx_bad += 1
+        return 0
+    }
+    return ip6_input(h, len)
+}
+
+# Look at the options in the header at p, of `size` bytes. Returns 1 when there is
+# none that would forbid to go on, and 0 when the packet has to be dropped.
+proc ip6_options_ok(h, p, size) {
+    alloc at := p + 2
+    loop at < p + size {
+        alloc kind := __peek8(at)
+        if kind == 0 {                      # one byte of padding
+            at += 1
+            continue
+        }
+        if at + 2 > p + size or at + 2 + __peek8(at + 1) > p + size {
+            return 0
+        }
+        # The first two bits of one we do not know say what to do: nothing, drop
+        # it, drop it and say so, say so unless it was for a group. We know three:
+        # padding, "routers should look at this", and that for jumbo packets,
+        # which has the bits for "say so".
+        if kind >= 0x40 {
+            if (kind & 0xC0) == 0x80 or ((kind & 0xC0) == 0xC0 and __peek8(h + 24) != 0xFF) {
+                icmp6_complain(h, ICMP6_PROBLEM, 2, at - h)
+            }
+            return 0
+        }
+        at += 2 + __peek8(at + 1)
+    }
+    return 1
+}
+
+proc ip6_input(h, len) {
+    if len < IP6_HDR {
+        ip_rx_bad += 1
+        return 0
+    }
+    alloc left := get_be16(h + 4)
+    alloc src := h + 8
+    alloc dst := h + 24
+    # An IPv4 address in here could get around every check that IPv4 has.
+    if __lsr(__peek8(h), 4) != 6 or IP6_HDR + left > len or __peek8(src) == 0xFF or addr_is_v4(src) or addr_is_v4(dst) {
+        ip_rx_bad += 1
+        return 0
+    }
+    alloc ours := ip6_is_ours(dst)
+    if ours == 0 and nd_group_is_ours(dst) == 0 {
+        ip_rx_other += 1
+        return 0
+    }
+    alloc next := __peek8(h + 6)
+    alloc said := h + 6                     # where `next` stands
+    alloc p := h + IP6_HDR
+    loop next == IP6_HOP_OPTIONS or next == IP6_ROUTING or next == IP6_FRAGMENT or next == IP6_OPTIONS {
+        if left < 8 {
+            ip_rx_bad += 1
+            return 0
+        }
+        alloc size := (__peek8(p + 1) + 1) * 8
+        if next == IP6_FRAGMENT {
+            size := 8
+            if (get_be16(p + 2) & 0xFFF9) != 0 {
+                ip_rx_fragments += 1
+                return 0
+            }
+        }
+        if size > left or (next == IP6_HOP_OPTIONS and p != h + IP6_HDR) {
+            ip_rx_bad += 1
+            return 0
+        }
+        if next == IP6_ROUTING and __peek8(p + 3) != 0 {
+            icmp6_complain(h, ICMP6_PROBLEM, 0, p + 2 - h)
+            return 0                        # we pass nothing on
+        }
+        if next == IP6_HOP_OPTIONS or next == IP6_OPTIONS {
+            if ip6_options_ok(h, p, size) == 0 {
+                ip_rx_bad += 1
+                return 0
+            }
+        }
+        next := __peek8(p)
+        said := p
+        p += size
+        left -= size
+    }
+    if next == IP6_ICMP {
+        return icmp6_input(h, p, left)
+    }
+    if next == IP6_NOTHING or addr_is_none(src) {
+        return 0
+    }
+    if next == IP_UDP {
+        if udp_input(src, dst, p, left) == 0 and ours != 0 {
+            icmp6_complain(h, ICMP6_UNREACHABLE, 4, 0)
+        }
+        return 0
+    }
+    if ours == 0 {
+        return 0
+    }
+    if next == IP_TCP {
+        return tcp_input(src, dst, p, left)
+    }
+    return icmp6_complain(h, ICMP6_PROBLEM, 1, said - h)
+}
+
+# === ICMPv6 =================================================================
+
+# Finish the message of `len` bytes at net_tx + IP_PAYLOAD + `skip` and send it.
+# Before it there can be a header with options, which then is `proto`.
+proc icmp6_send(proto, skip, src, dst, len, hops) {
+    alloc m := net_tx + IP_PAYLOAD + skip
+    __poke16(m + 2, 0)
+    __poke16(m + 2, net_sum_end(net_sum(net_sum_pseudo(src, dst, IP6_ICMP, len), m, len)))
+    return ip6_send(proto, src, dst, skip + len, hops)
+}
+
+# Tell the sender of packet h what is wrong with it. `about` is the number that
+# goes with it. The packet goes back too, as much of it as every line can take.
+proc icmp6_complain(h, type, code, about) {
+    alloc dst := h + 8
+    if addr_is_none(dst) or icmp_may_complain() == 0 {
+        return 0
+    }
+    alloc src := h + 24
+    if __peek8(src) == 0xFF {
+        src := ip6_source_for(dst)
+    }
+    alloc n := min2(IP6_HDR + get_be16(h + 4), IP6_MTU_MIN - IP6_HDR - 8)
+    alloc m := net_tx + IP_PAYLOAD
+    __poke8(m, type)
+    __poke8(m + 1, code)
+    put_be32(m + 4, about)
+    __memcpy(m + 8, h, n)
+    return icmp6_send(IP6_ICMP, 0, src, dst, 8 + n, IP6_HOPS)
+}
+
+proc icmp6_input(h, p, len) {
+    alloc src := h + 8
+    alloc dst := h + 24
+    if len < 8 or net_sum_end(net_sum(net_sum_pseudo(src, dst, IP6_ICMP, len), p, len)) != 0 {
+        ip_rx_bad += 1
+        return 0
+    }
+    alloc type := __peek8(p)
+    if type >= ND_FIRST and type <= ND_LAST {
+        # A router lowers the 255 when it passes a packet on. So these come from
+        # this network, and not from somebody far away.
+        if __peek8(h + 7) != 255 or __peek8(p + 1) != 0 {
+            ip_rx_bad += 1
+            return 0
+        }
+        return nd_input(h, p, len)
+    }
+    if type == MLD_QUERY {
+        return mld_on_query(h, p, len)
+    }
+    if type == ICMP6_ECHO_REPLY {
+        return ping_answered(p, 1)
+    }
+    if type == ICMP6_ECHO {
+        if addr_is_none(src) or len > IP_MTU - IP6_HDR {
+            return 0
+        }
+        if __peek8(dst) == 0xFF {
+            dst := ip6_source_for(src)
+        }
+        __memcpy(net_tx + IP_PAYLOAD, p, len)
+        __poke8(net_tx + IP_PAYLOAD, ICMP6_ECHO_REPLY)
+        return icmp6_send(IP6_ICMP, 0, dst, src, len, IP6_HOPS)
+    }
+    if type >= ICMP6_UNREACHABLE and type <= ICMP6_PROBLEM {
+        # The packet it is about follows. We send none with more headers.
+        alloc ours := p + 8
+        if len < 8 + IP6_HDR + 8 {
+            return 0
+        }
+        if __lsr(__peek8(ours), 4) != 6 or ip6_is_ours(ours + 8) == 0 {
+            return 0
+        }
+        alloc err := NET_EHOSTUNREACH
+        if type == ICMP6_UNREACHABLE and __peek8(p + 1) == 4 {
+            err := NET_ECONNREFUSED
+        }
+        if type == ICMP6_TOO_BIG {
+            return ip_too_big(__peek8(ours + 6), ours + 8, ours + 24, ours + IP6_HDR, max2(get_be32(p + 4), IP6_MTU_MIN) - IP6_HDR)
+        }
+        return ip_failed(__peek8(ours + 6), ours + 8, ours + 24, ours + IP6_HDR, err)
+    }
+    return 0
+}
+
+# === Setup ==================================================================
+
+proc ip6_init() {
+    ip6_self := kcalloc(16)
+    if ip6_self == 0 {
+        return 0
+    }
+    __poke8(ip6_self + 15, 1)
+    return nd_init()
+}

@@ -37,11 +37,13 @@ osn_wait() {
     return 1
 }
 
-# osn_peer <name> <card> <options>: boot a machine with this network card whose
-# cable ends in tests/os-net/<name>.omg, and wait for that program to finish.
+# osn_peer <name> <card> <options> [arguments]: boot a machine with this network
+# card whose cable ends in tests/os-net/<name>.omg, and wait for that program to
+# finish.
 osn_peer() {
     local name="$1" card="$2" options="$3" run="$OSN_W/$1-$2" port peer qemu i
-    timeout $((OSN_TIMEOUT * 2)) "$OSN_W/$name" > "$run.out" 2>&1 &
+    shift 3
+    timeout $((OSN_TIMEOUT * 2)) "$OSN_W/$name" "$@" > "$run.out" 2>&1 &
     peer=$!
     osn_wait "$run.out" '^port '
     port=$(sed -n 's/^port //p' "$run.out" | tr -d '\r')
@@ -90,7 +92,7 @@ osn_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSN_W/build_os" 2>&1 \
     && cp -r tools/os/kernel "$OSN_W/kernel" \
     && "$OSN_W/build_os" "$OSN_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osn_build"
-for osn_peer_name in peer_ip peer_tcp peer_addr; do
+for osn_peer_name in peer_ip peer_ip6 peer_tcp peer_addr; do
     osn_build=$("$OMG_NATIVE" --build "tests/os-net/$osn_peer_name.omg" "$OSN_W/$osn_peer_name" 2>&1)
     assert_contains "the test network $osn_peer_name builds" "built:" "$osn_build"
 done
@@ -132,6 +134,10 @@ osn_times() {
 osn_jobs=$!
 (osn_peer peer_tcp e1000e "net=echo") &
 osn_jobs="$osn_jobs $!"
+(osn_peer peer_ip6 e1000e "net=echo") &
+osn_jobs="$osn_jobs $!"
+(osn_peer peer_tcp e1000 "net=echo" six) &
+osn_jobs="$osn_jobs $!"
 
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
@@ -150,7 +156,7 @@ done
 head -c 600000 /dev/urandom > "$OSN_W/www/big.bin"
 echo "for /etc" > "$OSN_W/motd"
 printf '# only this\ndns 10.0.2.4\n' > "$OSN_W/network"
-printf '# by hand\naddress 192.168.7.60/24\ngateway 192.168.7.1\ndns 9.9.9.9\n' > "$OSN_W/fixed"
+printf '# by hand\naddress 192.168.7.60/24\ngateway 192.168.7.1\ndns 9.9.9.9\naddress 2001:db8:7::60/64\ngateway fe80::1\ndns 2001:db8::53\n' > "$OSN_W/fixed"
 osn_build=$("$OMG_NATIVE" --build tests/os-net/usock.omg "$OSN_W/usock" 2>&1)
 assert_contains "a program that uses the network builds" "built:" "$osn_build"
 for osn_p in usys udns; do
@@ -207,6 +213,9 @@ osn_address() {
     osn_wait "$run.out" '^now taken\|^done'
     osn_type "usock show /proc/net/status"
     osn_wait "$run.log" '^\[TERM\] rival '
+    osn_wait "$run.log" '^\[NET\] address 2001:'
+    osn_type "ping 2001:db8:7::60 1"
+    osn_wait "$run.log" '^\[TERM\] 1 sent, 1 answered'
     touch "$run.taken"
     osn_wait "$run.out" '^now gateway\|^done'
     osn_type "net 192.168.7.60/24 192.168.7.2 9.9.9.9"
@@ -219,6 +228,8 @@ osn_address() {
     osn_wait "$run.log" '^\[TERM\] Usage: net '
     osn_type "net 192.168.7.60/24"
     wait "$peer"
+    osn_type "net 2001:db8:7::61/64 fe80::3"
+    osn_wait "$run.log" '^\[NET\] address 2001:db8:7::61/64'
     osn_type "usock show /proc/net/status"
     osn_times 2 "$run.log" '^\[TERM\] card '
     osn_times 2 "$run.log" '^\[TERM\] state '
@@ -253,6 +264,8 @@ osn_programs() {
     osn_wait "$log" '^\[NET\] address '
     osn_type "usys"
     osn_wait "$log" '^\[TERM\] sys done\|^\[TERM\] usys .* ended'
+    osn_type "usys 6"
+    osn_times 2 "$log" '^\[TERM\] sys done\|^\[TERM\] usys .* ended'
     osn_type "usock dns"
     osn_wait "$log" '^\[TERM\] nameserver '
     osn_type "usock refused"
@@ -355,10 +368,17 @@ wait "$osn_programs_pid"
 OSN_LOG="$OSN_W/programs.log"
 osn_said() { grep -c -- "^\[TERM\] $1" "$OSN_LOG"; }
 
-# The same executable, here and there.
+# The same executable, here and there. Not every Linux has IPv6: what one that has
+# it says (6.8) is in usys6.expected, and must be true here as well if it can be.
 (ulimit -n 64; timeout 20 "$OSN_W/usys" > "$OSN_W/usys.linux" 2>&1)
 assert_eq "every system call for sockets gives what it gives on Linux" "$(cat "$OSN_W/usys.linux")" \
-    "$(sed -n 's/^\[TERM\] sys /sys /p' "$OSN_LOG" | tr -d '\r')"
+    "$(sed -n 's/^\[TERM\] sys /sys /p' "$OSN_LOG" | tr -d '\r' | sed '/^sys done/q')"
+osn_six=$(cat tests/os-net/usys6.expected)
+assert_eq "and with IPv6" "$osn_six" \
+    "$(sed -n 's/^\[TERM\] sys /sys /p' "$OSN_LOG" | tr -d '\r' | sed '1,/^sys done/d')"
+if grep -q '^0*1 .* lo$' /proc/net/if_inet6 2>/dev/null; then
+    assert_eq "which is what this computer says too" "$osn_six" "$(ulimit -n 64; timeout 20 "$OSN_W/usys" 6 2>&1)"
+fi
 assert_eq "/etc/resolv.conf names the DNS server that /etc/network says" "1" "$(osn_said 'nameserver 10.0.2.4')"
 assert_eq "what goes wrong raises an error" "5 1" "$(osn_said 'raises: ') $(osn_said 'refused ok')"
 osn_page=$("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /page.txt)
@@ -402,24 +422,40 @@ OSN_LOG="$OSN_W/peer_addr-e1000.log"
 # osn_status <n>: what /proc/net/status said the n-th time.
 osn_status() {
     sed -n 's/^\[TERM\] //p' "$OSN_LOG" | tr -d '\r' \
-        | awk -v n="$1" '/^card /{i++} i == n && /^(card|mac|link|from|state|address|gateway|dns|lease|rival|error) /'
+        | awk -v n="$1" '/^card /{i++} i == n && /^(card|mac|link|from|state|address6?|gateway6?|dns6?|lease|rival|error) /' \
+        | sed 's/ checking$//'
 }
 assert_eq "/proc/net/status says who has the address" "card Intel 82540EM
 mac 52:54:00:12:34:56
 link up
 from file
 state taken
+address6 2001:db8:7::60/64
+address6 fe80::5054:ff:fe12:3456/64
+gateway6 fe80::1
+dns6 2001:db8::53
 rival 02:06:06:06:06:06" "$(osn_status 1)"
 assert_eq "net shows an address set by hand, and who uses it too" "1 1 1" \
     "$(osn_said 'Address 192.168.7.60 mask 255.255.255.0 gateway 192.168.7.2') $(osn_said 'DNS 9.9.9.9, set in /etc/network') $(osn_said '02:06:06:06:06:06 uses our address too')"
+assert_eq "and what the file says about IPv6, which the command has left alone" "1 1 1" \
+    "$(osn_said 'Address 2001:db8:7::60/64, set in /etc/network') $(osn_said 'Router fe80::1') $(osn_said 'DNS 2001:db8::53')"
 assert_eq "and does not take one that cannot be right" "1" "$(osn_said 'Usage: net ')"
 assert_eq "/proc/net/status says which address is used" "card Intel 82540EM
 mac 52:54:00:12:34:56
 link up
 from file
 state ok
-address 192.168.7.60/24" "$(osn_status 2)"
+address 192.168.7.60/24
+address6 2001:db8:7::61/64
+address6 fe80::5054:ff:fe12:3456/64
+gateway6 fe80::3" "$(osn_status 2)"
 
 section "OMG-OS: TCP against a clumsy and a hostile machine"
 osn_report peer_tcp e1000e
+
+section "OMG-OS: IPv6, its routers and neighbours, against a hostile network"
+osn_report peer_ip6 e1000e
+
+section "OMG-OS: TCP over IPv6"
+osn_report peer_tcp e1000
 fi
