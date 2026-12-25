@@ -536,6 +536,58 @@ true
 no such file
 0" yes "$TMPDIR_TEST/file_pieces.txt"
 
+section "Imports from packages/"
+
+# A project with two packages, one of which needs the other. Files in
+# directories below, and those of a package, find the same ones, and a
+# module that is reached in several ways is there once.
+PK="$TMPDIR_TEST/pk/packages/app"              # the name must not confuse it
+mkdir -p "$PK/src/deep" "$PK/packages/shapes" "$PK/packages/round/lib" "$TMPDIR_TEST/pk/plain"
+echo 'name = "app"' > "$PK/omg.toml"
+echo 'name = "shapes"' > "$PK/packages/shapes/omg.toml"
+echo 'name = "round"' > "$PK/packages/round/omg.toml"
+printf ';;;omg\n%s\n' 'import "packages/shapes" as shapes
+import "src/deep/more.omg" as more
+import "packages/round" as round
+emit f"{shapes.area(3)} {more.go()} {round.count()}"' > "$PK/main.omg"
+printf ';;;omg\n%s\n' 'import "packages/shapes" as shapes
+import "packages/round/lib/two.omg" as two
+proc go() { return f"{shapes.area(1)} {two.two()}" }' > "$PK/src/deep/more.omg"
+printf ';;;omg\n%s\n' 'import "packages/round" as round
+proc area(n) { return round.half(n * 2) }' > "$PK/packages/shapes/shapes.omg"
+printf ';;;omg\n%s\n' 'import "packages/round/lib/two" as t
+emit "round is loaded"
+alloc st := {n: 0}
+proc half(n) {
+    st.n += 1
+    return n // t.two()
+}
+proc count() { return st.n }' > "$PK/packages/round/round.omg"
+printf ';;;omg\n%s\n' 'proc two() { return 2 }' > "$PK/packages/round/lib/two.omg"
+pk_said="round is loaded
+3 1 2 2"
+assert_every_path "packages are found from the project and from one another" "$PK/main.omg" "$pk_said" yes
+assert_eq "the same from the directory above, from one below, and from a package" "$pk_said|$pk_said|round is loaded
+5" \
+    "$(cd "$PK/.." && "$OMG_NATIVE" app/main.omg 2>&1)|$(cd "$PK/src/deep" && "$OMG_NATIVE" ../../main.omg 2>&1)|$(cd "$PK/packages/shapes" && printf ';;;omg\nimport "shapes.omg" as s\nemit s.area(5)\n' > t.omg && "$OMG_NATIVE" t.omg 2>&1)"
+
+# Nothing outside the project is searched, and only for packages/.
+mkdir -p "$PK/packages/round/packages" "$TMPDIR_TEST/pk/packages/other"
+printf ';;;omg\n' > "$TMPDIR_TEST/pk/packages/other/other.omg"
+printf ';;;omg\nimport "packages/other" as o\n' > "$PK/other.omg"
+printf ';;;omg\nimport "packages/other" as o\n' > "$TMPDIR_TEST/pk/plain/other.omg"
+printf ';;;omg\nimport "deep/more.omg" as o\n' > "$PK/src/deep/wrong.omg"
+for pk_file in "$PK/other.omg" "$TMPDIR_TEST/pk/plain/other.omg" "$PK/src/deep/wrong.omg"; do
+    assert_contains "$(basename "$(dirname "$pk_file")")/$(basename "$pk_file") finds nothing" "ModuleImportError" "$("$OMG_NATIVE" "$pk_file" 2>&1)"
+done
+assert_contains "the error says where it was looked for" "packages/other/other.omg" "$("$OMG_NATIVE" "$PK/other.omg" 2>&1)"
+# A path that is there as it is written comes first, as before.
+
+mkdir -p "$PK/src/deep/packages/round"
+printf ';;;omg\nemit "beside"\n' > "$PK/src/deep/packages/round/round.omg"
+printf ';;;omg\nimport "packages/round/round.omg" as r\n' > "$PK/src/deep/first.omg"
+assert_eq "a file beside the one that imports it comes first" "beside" "$("$OMG_NATIVE" "$PK/src/deep/first.omg" 2>&1)"
+
 section "Builtins: file_info, remove_dir, std/files, and the program's own streams by name"
 
 cat > "$TMPDIR_TEST/file_info.omg" <<'EOF'
