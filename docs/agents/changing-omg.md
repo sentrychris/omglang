@@ -53,7 +53,7 @@ lands in all four in one change, with a test that runs on all four.
 
 ### A new opcode
 
-1. `OP_<NAME>` with the next free number (56 is the first free one) in
+1. `OP_<NAME>` with the next free number (57 is the first free one) in
    the tables of `src/compiler.omg`, `src/vm.omg` and
    `src/bytecode.omg`. `tests/driver.sh` fails if they disagree.
 2. `compiler.omg`: emit it, and give it a case in `encode_instr`.

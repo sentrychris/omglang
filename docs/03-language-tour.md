@@ -326,6 +326,10 @@ Key properties:
 - **Implicit `self` and bound methods**: instance methods receive `self`
   automatically, and referencing `sq.describe` produces a bound method
   closure that keeps its `self`.
+- **Instances are dicts**: they hold their fields and `__class__`.
+  Methods stay in the class and are looked up there, so an instance
+  costs what its fields cost, and is freed when the last reference to it
+  goes.
 - **Per-instance defaults**: `alloc tags := []` inside a class body
   creates a fresh list for every new instance (no shared mutable-default
   trap), evaluated in parent-to-child order before `init`.

@@ -425,6 +425,16 @@ Rules and semantics:
   in the parameter list. Methods are bound to the instance, so extracting
   a method (`alloc fn := rex.speak  fn()`) preserves `self` (and closures
   or comprehensions inside methods capture `self` and `super` cleanly).
+- **What an instance holds**: an instance is a dict with its fields and
+  `__class__`, nothing else: `dict_keys(rex)`, printing it, `for` and
+  `{**rex}` show no methods. A name that is not a field is looked up in
+  the class, for `rex.speak`, `rex["speak"]`, `rex.speak()` and
+  `has_key(rex, "speak")` alike, so a field that is given the name of a
+  method hides it, until `dict_delete(rex, "speak")`.
+  A copy made with `{**rex}` is an instance too, with methods that see
+  the copy. Two instances are equal when their class and fields are;
+  two bound methods are when the method is the same and the objects are
+  equal. (Any other closure equals only itself.)
 - **Per-instance `alloc` defaults**: field declarations (`alloc x :=
   expr`) are evaluated fresh on each construction, in inheritance order
   (parent defaults before child defaults, and later defaults may read
@@ -441,6 +451,8 @@ Rules and semantics:
   dispatches to the superclass implementation bound to `self` (missing
   superclass method raises `KeyError`). Virtual dispatch works through
   `self.method()` (e.g., `Animal.describe()` calls `Dog.speak()`).
+- **Order**: `obj.name(args)` evaluates `obj`, then the arguments, then
+  looks `name` up (`KeyError` if there is none).
 - **Statics**: `static alloc name := expr` and `static proc name(...)`
   live on the class object (`Animal.count`, `Animal.kingdom()`). Subclasses
   inherit parent static procs and may override them or declare their own

@@ -1301,6 +1301,8 @@ static inline int omg_ge_if(int64_t i, double f) {
     return c == 1 || c == 0;
 }
 
+static int omg_same_method(OmgClosure *a, OmgClosure *b);
+
 OMG_NOINLINE static int omg_values_equal_slow(Value a, Value b) {
     /* Cross-type numeric: int ↔ float compare exactly by mathematical value. */
     if (a.tag == OMG_INT && b.tag == OMG_FLOAT) return omg_cmp_int_double(a.v.i, b.v.f) == 0;
@@ -1315,7 +1317,9 @@ OMG_NOINLINE static int omg_values_equal_slow(Value a, Value b) {
         case OMG_STR:     return omg_str_eq_raw(a.v.s, b.v.s);
         case OMG_BOOL:    return a.v.b == b.v.b;
         case OMG_NONE:    return 1;
-        case OMG_CLOSURE: return a.v.c == b.v.c;
+        case OMG_CLOSURE:
+            /* A bound method equals the same method of an equal object. */
+            return a.v.c == b.v.c || omg_same_method(a.v.c, b.v.c);
         case OMG_LIST:    return omg_list_eq(a.v.l, b.v.l);
         case OMG_DICT:    return omg_dict_eq(a.v.d, b.v.d);
         case OMG_BYTES:   return omg_bytes_eq(a.v.y, b.v.y);
@@ -2058,7 +2062,8 @@ typedef struct OmgDict {
     OmgDictEntry *entries;
     uint32_t *index;    /* NULL while the dict is small enough to scan */
     uint32_t mask;
-    int frozen;
+    uint8_t frozen;
+    uint8_t has_class;  /* a key "__class__" has been stored: perhaps an object */
 } OmgDict;
 
 /* FNV-1a 32-bit over explicit byte length (NUL-safe). */
@@ -2071,6 +2076,12 @@ static inline uint32_t omg_str_hash_n(const char *s, size_t len) {
     return h;
 }
 
+/* That hash of the names the runtime itself looks up. */
+#define OMG_HASH_CLASS   883371219u  /* "__class__" */
+#define OMG_HASH_METHODS 1790165729u  /* "__methods__" */
+#define OMG_HASH_CALL    2848915329u  /* "__call__" */
+#define OMG_HASH_NEW     2727904705u  /* "__new__" */
+
 static OmgDict *omg_dict_alloc(void) {
     OmgDict *d = (OmgDict *)malloc(sizeof(OmgDict));
     if (!d) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -2082,6 +2093,7 @@ static OmgDict *omg_dict_alloc(void) {
     d->index = NULL;
     d->mask = 0;
     d->frozen = 0;
+    d->has_class = 0;
     return d;
 }
 
@@ -2209,8 +2221,7 @@ static void omg_dict_refit(OmgDict *d) {
     for (int i = 0; i < n; i++) omg_dict_index_add(d, i);
 }
 
-static void omg_dict_set_n(OmgDict *d, const char *key, size_t klen, Value v) {
-    uint32_t h = omg_str_hash_n(key, klen);
+static void omg_dict_set_nh(OmgDict *d, const char *key, size_t klen, uint32_t h, Value v) {
     int idx = omg_dict_find_nh(d, key, klen, h);
     if (idx >= 0) {
         if (d->frozen) {
@@ -2237,6 +2248,11 @@ static void omg_dict_set_n(OmgDict *d, const char *key, size_t klen, Value v) {
     if (d->index) omg_dict_index_add(d, d->used);
     d->used++;
     d->len++;
+    if (h == OMG_HASH_CLASS) d->has_class = 1;
+}
+
+static void omg_dict_set_n(OmgDict *d, const char *key, size_t klen, Value v) {
+    omg_dict_set_nh(d, key, klen, omg_str_hash_n(key, klen), v);
 }
 
 static void omg_dict_set(OmgDict *d, const char *key, Value v) {
@@ -2250,9 +2266,72 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
     omg_dict_set_n(d, k, klen, v);
 }
 
-static Value omg_dict_get_n(OmgDict *d, const char *key, size_t klen) {
-    int idx = omg_dict_find_n(d, key, klen);
+/* === Classes ===
+ *
+ * An instance is a dict that holds its fields and, under "__class__", its
+ * class. A class is a dict too; its "__methods__" has every method by
+ * name, inherited ones included, and "__new__" makes an instance. A
+ * method takes the object as its first argument. An instance does not
+ * hold its methods (that would make every object a cycle, which counting
+ * references never frees): whoever does not find a name in a dict asks
+ * omg_method_of. */
+
+/* The method of an object: its class keeps the reference. Or NULL. */
+static OmgClosure *omg_method_of(OmgDict *d, const char *key, size_t klen, uint32_t h) {
+    if (!d->has_class) return NULL;
+    int i = omg_dict_find_nh(d, "__class__", 9, OMG_HASH_CLASS);
+    if (i < 0 || d->entries[i].val.tag != OMG_DICT) return NULL;
+    d = d->entries[i].val.v.d;
+    i = omg_dict_find_nh(d, "__methods__", 11, OMG_HASH_METHODS);
+    if (i < 0 || d->entries[i].val.tag != OMG_DICT) return NULL;
+    d = d->entries[i].val.v.d;
+    i = omg_dict_find_nh(d, key, klen, h);
+    if (i < 0 || d->entries[i].val.tag != OMG_CLOSURE) return NULL;
+    return d->entries[i].val.v.c;
+}
+
+/* The code of a bound method: `captured` is the object and the method. */
+static Value omg_bound_call(Value *captured, int cap_count, int argc,
+                            Value a0, Value a1, Value a2, Value a3,
+                            Value a4, Value a5, Value a6, Value a7,
+                            Value a8, Value a9, Value a10, Value a11,
+                            Value a12, Value a13, Value a14, Value a15,
+                            Value a16, Value a17, Value a18, Value a19,
+                            Value a20, Value a21, Value a22, Value a23,
+                            Value a24, Value a25, Value a26, Value a27,
+                            Value a28, Value a29, Value a30, Value a31) {
+    (void)cap_count;
+    (void)a31;
+    OmgClosure *m = captured[1].v.c;
+    omg_inc(captured[0]);
+    return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
+                 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
+                 a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30);
+}
+
+static int omg_same_method(OmgClosure *a, OmgClosure *b) {
+    return a->fn == omg_bound_call && b->fn == omg_bound_call &&
+           a->captured[1].v.c == b->captured[1].v.c && omg_dict_eq(a->captured[0].v.d, b->captured[0].v.d);
+}
+
+/* The method m of the object d as a value. */
+static Value omg_bind(OmgDict *d, OmgClosure *m) {
+    Value *cap = (Value *)malloc(2 * sizeof(Value));
+    if (!cap) { fprintf(stderr, "out of memory\n"); exit(1); }
+    cap[0].tag = OMG_DICT;
+    cap[0].v.d = d;
+    cap[1].tag = OMG_CLOSURE;
+    cap[1].v.c = m;
+    omg_inc(cap[0]);
+    omg_inc(cap[1]);
+    return omg_closure(omg_bound_call, m->name, m->nparams - 1, cap, 2);
+}
+
+static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint32_t h) {
+    int idx = omg_dict_find_nh(d, key, klen, h);
     if (idx < 0) {
+        OmgClosure *m = omg_method_of(d, key, klen, h);
+        if (m) return omg_bind(d, m);
         omg_panicf("KeyError", "\"Key '%.*s' not found\"", (int)klen, key);
     }
     /* Caller takes ownership; dict's slot keeps its own. */
@@ -2261,33 +2340,44 @@ static Value omg_dict_get_n(OmgDict *d, const char *key, size_t klen) {
     return v;
 }
 
-/* Unwrap callable dicts via their "__call__" key (up to 16 hops).
- * Takes ownership of `callee` and returns an owned unwrapped value.
- * Plain dicts without "__call__" and cycles (> 16 hops) raise TypeError. */
+static Value omg_dict_get_n(OmgDict *d, const char *key, size_t klen) {
+    return omg_dict_get_nh(d, key, klen, omg_str_hash_n(key, klen));
+}
+
+/* What calling a dict calls: what is under its "__call__" key (up to 16
+ * hops), an object's "__call__" method, or what makes instances of a
+ * class. Takes ownership of `callee` and returns an owned value that is
+ * not a dict. Any other dict, and a chain that is longer, is a TypeError. */
 static Value omg_unwrap_callable(Value callee) {
-    uint32_t h = omg_str_hash_n("__call__", 8);
     int hops = 0;
     while (callee.tag == OMG_DICT) {
         if (hops >= 16) {
             omg_dec(callee);
             omg_panic("TypeError", "__call__ chain too deep");
         }
-        int idx = omg_dict_find_nh(callee.v.d, "__call__", 8, h);
-        if (idx < 0) {
-            omg_dec(callee);
-            omg_panic("TypeError", "cannot call non-function value");
+        OmgDict *d = callee.v.d;
+        int idx = omg_dict_find_nh(d, "__call__", 8, OMG_HASH_CALL);
+        Value next;
+        if (idx >= 0) {
+            next = d->entries[idx].val;
+            omg_inc(next);
+        } else {
+            OmgClosure *m = omg_method_of(d, "__call__", 8, OMG_HASH_CALL);
+            if (!m) {
+                idx = omg_dict_find_nh(d, "__new__", 7, OMG_HASH_NEW);
+                if (idx >= 0 && d->entries[idx].val.tag == OMG_CLOSURE) m = d->entries[idx].val.v.c;
+            }
+            if (!m) {
+                omg_dec(callee);
+                omg_panic("TypeError", "cannot call non-function value");
+            }
+            next = omg_bind(d, m);
         }
-        Value next = callee.v.d->entries[idx].val;
-        omg_inc(next);
         omg_dec(callee);
         callee = next;
         hops++;
     }
     return callee;
-}
-
-static Value omg_dict_get(OmgDict *d, const char *key) {
-    return omg_dict_get_n(d, key, strlen(key));
 }
 
 static Value omg_dict_freeze(Value v) {
@@ -2335,7 +2425,8 @@ static Value omg_has_key(Value v, Value k) {
     char kbuf[64];
     size_t klen = 0;
     const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
-    r.v.b = (omg_dict_find_n(v.v.d, ks, klen) >= 0) ? 1 : 0;
+    uint32_t h = omg_str_hash_n(ks, klen);
+    r.v.b = (omg_dict_find_nh(v.v.d, ks, klen, h) >= 0 || omg_method_of(v.v.d, ks, klen, h)) ? 1 : 0;
     return r;
 }
 
@@ -3021,17 +3112,25 @@ static inline void omg_store_index(Value base, Value idx, Value v) {
     omg_store_index_slow(base, idx, v);
 }
 
-/* ATTR / STORE_ATTR — only meaningful on dicts. */
-static Value omg_attr(Value base, const char *name) {
-    if (base.tag == OMG_DICT) return omg_dict_get(base.v.d, name);
+/* ATTR / STORE_ATTR — only meaningful on dicts. The compiler knows the
+ * name, so it passes the length and the hash. */
+static Value omg_attr_nh(Value base, const char *name, size_t klen, uint32_t h) {
+    if (base.tag == OMG_DICT) return omg_dict_get_nh(base.v.d, name, klen, h);
     omg_panicf("TypeError", "%s has no attribute '%s'",
                base.tag == OMG_STR ? "string" : "value", name);
     return omg_none(); /* unreachable */
 }
 
-static void omg_store_attr(Value base, const char *name, Value v) {
+/* What `base.name(...)` calls with base as its first argument, or NULL
+ * when that is not a method (then the value of the field is called). */
+static inline OmgClosure *omg_find_method(Value base, const char *name, size_t klen, uint32_t h) {
+    if (base.tag != OMG_DICT || omg_dict_find_nh(base.v.d, name, klen, h) >= 0) return NULL;
+    return omg_method_of(base.v.d, name, klen, h);
+}
+
+static void omg_store_attr_nh(Value base, const char *name, size_t klen, uint32_t h, Value v) {
     if (base.tag == OMG_DICT) {
-        omg_dict_set(base.v.d, name, v);
+        omg_dict_set_nh(base.v.d, name, klen, h, v);
         return;
     }
     omg_panicf("TypeError", "cannot set attribute '%s' on this value", name);
