@@ -75,6 +75,6 @@ it has used 1 GiB. Through C it is much the same.
   does the same through C under the memory checkers.
 - A new kind of value that can hold others has to be a node, in
   `x64/core.omg` and in `omg_rt.h`.
-- What an expression was working with when an error was caught still stays
-  in memory: its count is too large, not too small.
+- Through C, what an expression was working with when an error was caught
+  still stays in memory: its count is too large, not too small.
 - In JavaScript the engine does all this.

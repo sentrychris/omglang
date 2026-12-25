@@ -3770,6 +3770,10 @@ alloc mg_first_call := 0
 alloc mg_fn_labels := {}
 alloc mg_linetab := []         # flat: code offset, file index, line
 alloc mg_fntab := []           # flat: label, display name, np, nslots, locals_base
+alloc mg_held := []             # what the machine stack holds where something can raise (mg_note_held)
+alloc mg_held_at := []          # flat, for every MG_HELD_STEP of them: code offset, position in mg_held
+alloc mg_held_n := 0
+alloc mg_held_last := 0
 alloc mg_stub_drop := -1
 alloc mg_stub_release := -1
 alloc mg_stub_drop_acc := -1
@@ -3784,6 +3788,8 @@ alloc mg_vn := 0
 alloc mg_stk_n := 0
 alloc mg_acc := -1
 alloc mg_deferred := []
+alloc mg_defer_held := []      # what the machine stack holds under each of them: [mg_owned, entries]
+alloc mg_under := none         # while code of mg_deferred is made: its item of mg_defer_held
 alloc mg_ret_label := -1
 alloc mg_at := 0
 alloc mg_last_file := -1
@@ -3961,22 +3967,112 @@ proc mg_inc_if_heap(reg, treg) {
     x_patch_short(p)
 }
 
+# --- what is on the machine stack when an error comes ------------------------
+#
+# An error leaves the procs it comes through where they are. What their
+# variables hold is given back by the runtime (rt_unwind_frames), and for
+# what their expressions were working with it has a table: for a call that
+# can raise, which entries of the machine stack hold a count, from the
+# bottom up. In mg_held that is for every such call
+#
+#     how far its return address is behind the one before, and then
+#     a bit for each entry, seven to a byte, the lowest first
+#
+# both with the top bit of a byte set when another byte follows. To find one
+# without reading all of them, every MG_HELD_STEP-th has a row in mg_held_at.
+# A call that is not there held nothing.
+#
+# So whoever writes a runtime proc has to know: the values it is called with
+# are still their owner's when it raises.
+
+alloc MG_HELD_STEP := 8
+
+# Runtime procs that never raise.
+alloc MG_NO_RAISE := ["rt_truthy", "rt_eq", "rt_ne", "rt_and", "rt_or"]
+
+# Which of the lowest n entries hold a count on the machine stack.
+proc mg_owned(n) {
+    alloc owned := []
+    alloc i := 0
+    loop i < n and mg_vs[i][0] == VK_STK {
+        if mg_needs_drop(mg_vs[i]) {
+            append(owned, i)
+        }
+        i := i + 1
+    }
+    return owned
+}
+
+# The call that was just made can raise while the entries `owned` hold counts.
+proc mg_note_held(owned) {
+    if length(owned) == 0 {
+        return false
+    }
+    alloc here := length(x_code)
+    if mg_held_n % MG_HELD_STEP == 0 {
+        append(mg_held_at, here)
+        append(mg_held_at, length(mg_held))
+        mg_held_last := here
+    }
+    mg_held_n := mg_held_n + 1
+    alloc far := here - mg_held_last
+    mg_held_last := here
+    loop far > 127 {
+        append(mg_held, 128 | (far & 127))
+        far := far >> 7
+    }
+    append(mg_held, far)
+    alloc first := 0
+    alloc bits := 0
+    for i in owned {
+        loop i >= first + 7 {
+            append(mg_held, 128 | bits)
+            bits := 0
+            first := first + 7
+        }
+        bits := bits | (1 << (i - first))
+    }
+    append(mg_held, bits)
+    return false
+}
+
+# Put code off until the proc's body is done. `n` is how many entries are
+# under those the instruction takes: they stay where they are meanwhile.
+proc mg_defer(n, d) {
+    append(mg_deferred, d)
+    append(mg_defer_held, [mg_owned(n), mg_stk_n])
+}
+
 proc mg_undef_label(name) {
-    alloc key := name + ":" + mg_last_line
+    # The value in RAX:RDX, if there is one, is put on top of the others.
+    alloc held := mg_owned(mg_vn)
+    alloc acc := mg_acc >= 0 and mg_needs_drop(mg_vs[mg_acc])
+    if acc {
+        append(held, mg_stk_n)
+    }
+    alloc key := name + ":" + mg_last_line + ":" + acc
+    for i in held {
+        key := key + "," + i
+    }
     if has_key(mg_undef, key) == false {
         alloc lab := x_new_label()
         mg_undef[key] := lab
-        append(mg_deferred, ["undef", lab, mg_at, name])
+        append(mg_deferred, ["undef", lab, mg_at, name, acc])
+        append(mg_defer_held, [held, mg_stk_n])
     }
     return mg_undef[key]
 }
 
-proc mg_ovf_label(what) {
+# For the overflow of an instruction that takes `nops` entries.
+proc mg_ovf_label(what, nops) {
     alloc key := what + mg_last_line
+    for i in mg_owned(mg_vn - nops) {
+        key := key + "," + i
+    }
     if has_key(mg_ovf, key) == false {
         alloc lab := x_new_label()
         mg_ovf[key] := lab
-        append(mg_deferred, ["ovf", lab, mg_at, what])
+        mg_defer(mg_vn - nops, ["ovf", lab, mg_at, what])
     }
     return mg_ovf[key]
 }
@@ -4193,7 +4289,7 @@ proc mg_deopt() {
     # versions agree on where everything is, and what to put right.
     alloc rec := [lab, snap, mg_stk_n, mg_acc, -1, false, []]
     mg_deopts[mg_at] := rec
-    append(mg_deferred, ["deopt", lab, mg_at, rec])
+    mg_defer(0, ["deopt", lab, mg_at, rec])
     mg_used_slow := true
     mg_dl_at := mg_at
     mg_dl_lab := lab
@@ -5487,6 +5583,30 @@ proc mg_helper(name, ops, extras, rty) {
         }
     }
     x_call(rw_need(name))
+    if (name in MG_NO_RAISE) == false {
+        # Under the operands, and those themselves, but for rt_raise, which
+        # has given back its own.
+        alloc held := []
+        alloc under := 0
+        if mg_under == none {
+            held := mg_owned(mg_vn - n)
+            under := mg_stk_n
+            for e in ops {
+                if e[0] == VK_STK { under := under - 1 }
+            }
+        } else {
+            held := mg_under[0]
+            under := mg_under[1]
+        }
+        if name != "rt_raise" {
+            for k, e in ops {
+                if mg_needs_drop(e) {
+                    append(held, under + k)
+                }
+            }
+        }
+        mg_note_held(held)
+    }
     if rty == TY_ANY or rty == TY_NOHEAP {
         x_load(RDX, BSS, rw_global("rt_tag"))
     }
@@ -5948,7 +6068,7 @@ proc mg_arith(op) {
         }
         if back >= 0 {
             x_bind(back)
-            append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], res_ty, 0, back, -1])
+            mg_defer(mg_vn, ["helper", slow, mg_at, helper, [l, r], [], res_ty, 0, back, -1])
         }
         mg_push_acc(res_ty)
         return false
@@ -6020,7 +6140,7 @@ proc mg_arith(op) {
         alloc what := "addition"
         if op == "SUB" { what := "subtraction" }
         if op == "MUL" { what := "multiplication" }
-        x_jcc(CC_O, mg_ovf_label(what))
+        x_jcc(CC_O, mg_ovf_label(what, 2))
     }
     if home >= 0 {
         alloc slot := mg_next_slot()
@@ -6040,9 +6160,9 @@ proc mg_arith(op) {
         }
         x_bind(back)
         if checked {
-            append(mg_deferred, ["farith", slow, mg_at, op, helper, l, r, offs, rty, back, extras])
+            mg_defer(mg_vn, ["farith", slow, mg_at, op, helper, l, r, offs, rty, back, extras])
         } else {
-            append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], rty, 0, back, -1])
+            mg_defer(mg_vn, ["helper", slow, mg_at, helper, [l, r], [], rty, 0, back, -1])
         }
         mg_push_acc(rty)
     } else {
@@ -6100,7 +6220,7 @@ proc mg_div() {
     mg_forget(2)
     if need_slow {
         x_bind(back)
-        append(mg_deferred, ["helper", slow, mg_at, "rt_div", [l, r], [], TY_FLOAT, 0, back, -1, dst])
+        mg_defer(mg_vn, ["helper", slow, mg_at, "rt_div", [l, r], [], TY_FLOAT, 0, back, -1, dst])
     }
     mg_push([VK_XMM, dst])
     return false
@@ -6275,7 +6395,7 @@ proc mg_index() {
     }
     mg_forget(2)
     x_bind(back)
-    append(mg_deferred, ["bindex", other, mg_at, l, mg_pin(r), offs, spec, rint, slow, back, xmm, meets])
+    mg_defer(mg_vn, ["bindex", other, mg_at, l, mg_pin(r), offs, spec, rint, slow, back, xmm, meets])
     if xmm >= 0 {
         mg_push([VK_XMM, xmm])
         return false
@@ -6284,7 +6404,7 @@ proc mg_index() {
         mg_push_acc(TY_INT)
         return false
     }
-    append(mg_deferred, ["helper", slow, mg_at, "rt_index", [l, r], [], TY_ANY, 0, back, -1])
+    mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, r], [], TY_ANY, 0, back, -1])
     mg_push_acc(TY_ANY)
     return false
 }
@@ -6631,7 +6751,7 @@ proc mg_get_field(name, helper) {
     }
     mg_forget(1)
     x_bind(back)
-    append(mg_deferred, ["helper", slow, mg_at, helper, [e], extras, TY_ANY, 0, back, -1])
+    mg_defer(mg_vn, ["helper", slow, mg_at, helper, [e], extras, TY_ANY, 0, back, -1])
     mg_push_acc(TY_ANY)
     return false
 }
@@ -6672,7 +6792,7 @@ proc mg_set_field(name, helper) {
     }
     mg_forget(2)
     x_bind(back)
-    append(mg_deferred, ["helper", slow, mg_at, helper, [b, v], extras, -1, 0, back, -1])
+    mg_defer(mg_vn, ["helper", slow, mg_at, helper, [b, v], extras, -1, 0, back, -1])
     return false
 }
 
@@ -6764,7 +6884,7 @@ proc mg_store_index() {
         mg_store_bytes(["", 0, 0, b, x, v, [nstk, boff, xoff, voff], xint, vtag, slow, -1])
         mg_forget(3)
         x_bind(back)
-        append(mg_deferred, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
+        mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
         return false
     }
     mg_tag_cmp(b, boff, TAG_LIST)
@@ -6792,8 +6912,8 @@ proc mg_store_index() {
     }
     mg_forget(3)
     x_bind(back)
-    append(mg_deferred, ["bstore", other, mg_at, b, mg_pin(x), mg_pin(v), [nstk, boff, xoff, voff], xint, vtag, slow, back])
-    append(mg_deferred, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
+    mg_defer(mg_vn, ["bstore", other, mg_at, b, mg_pin(x), mg_pin(v), [nstk, boff, xoff, voff], xint, vtag, slow, back])
+    mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
     return false
 }
 
@@ -6916,7 +7036,7 @@ proc mg_shift(op) {
     mg_forget(2)
     if back >= 0 {
         x_bind(back)
-        append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], TY_INT, 0, back, -1])
+        mg_defer(mg_vn, ["helper", slow, mg_at, helper, [l, r], [], TY_INT, 0, back, -1])
     }
     mg_push_acc(TY_INT)
     return false
@@ -7065,7 +7185,7 @@ proc mg_finish_compare(cc, jop, target, nstk, slow, back, helper, ops) {
         x_setcc(cc, RAX)
         if slow >= 0 {
             x_bind(back)
-            append(mg_deferred, ["helper", slow, mg_at, helper, ops, [], TY_BOOL, 0, back, -1])
+            mg_defer(mg_vn, ["helper", slow, mg_at, helper, ops, [], TY_BOOL, 0, back, -1])
         }
         mg_push_acc(TY_BOOL)
         return false
@@ -7079,7 +7199,7 @@ proc mg_finish_compare(cc, jop, target, nstk, slow, back, helper, ops) {
         x_bind(back)
         alloc tail := 1
         if jop == "JUMP_IF_TRUE" { tail := 2 }
-        append(mg_deferred, ["helper", slow, mg_at, helper, ops, [], TY_BOOL, tail, back, target])
+        mg_defer(mg_vn, ["helper", slow, mg_at, helper, ops, [], TY_BOOL, tail, back, target])
     }
     return false
 }
@@ -7263,7 +7383,7 @@ proc mg_compare(op, jop, target) {
             if jop == "" {
                 if slow >= 0 {
                     x_bind(back)
-                    append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], TY_BOOL, 0, back, -1])
+                    mg_defer(mg_vn, ["helper", slow, mg_at, helper, [l, r], [], TY_BOOL, 0, back, -1])
                 }
                 mg_push_acc(TY_BOOL)
                 return false
@@ -7272,7 +7392,7 @@ proc mg_compare(op, jop, target) {
                 x_bind(back)
                 alloc tail := 1
                 if jop == "JUMP_IF_TRUE" { tail := 2 }
-                append(mg_deferred, ["helper", slow, mg_at, helper, [l, r], [], TY_BOOL, tail, back, target])
+                mg_defer(mg_vn, ["helper", slow, mg_at, helper, [l, r], [], TY_BOOL, tail, back, target])
             }
             return false
         }
@@ -7374,7 +7494,7 @@ proc mg_compare(op, jop, target) {
         if jop == "" {
             x_setcc(cc, RAX)
             x_bind(back)
-            append(mg_deferred, ["fcmp", slow, mg_at, op, helper, l, r, offs, 0, back, -1])
+            mg_defer(mg_vn, ["fcmp", slow, mg_at, op, helper, l, r, offs, 0, back, -1])
             mg_push_acc(TY_BOOL)
             return false
         }
@@ -7386,7 +7506,7 @@ proc mg_compare(op, jop, target) {
         x_bind(back)
         alloc tail := 1
         if jop == "JUMP_IF_TRUE" { tail := 2 }
-        append(mg_deferred, ["fcmp", slow, mg_at, op, helper, l, r, offs, tail, back, target])
+        mg_defer(mg_vn, ["fcmp", slow, mg_at, op, helper, l, r, offs, tail, back, target])
         return false
     }
     return mg_finish_compare(cc, jop, target, nstk, slow, back, helper, [l, r])
@@ -7477,7 +7597,7 @@ proc mg_cond_jump(jop, target) {
         x_bind(back)
         alloc tail := 1
         if want { tail := 2 }
-        append(mg_deferred, ["helper", slow, mg_at, "rt_truthy", [e], [], TY_BOOL, tail, back, target])
+        mg_defer(mg_vn, ["helper", slow, mg_at, "rt_truthy", [e], [], TY_BOOL, tail, back, target])
     }
     return false
 }
@@ -7581,7 +7701,7 @@ proc mg_expect(text, kinds) {
         return false
     }
     alloc wrong := x_new_label()
-    append(mg_deferred, ["expect", wrong, mg_at, e, text])
+    mg_defer(mg_vn - 1, ["expect", wrong, mg_at, e, text])
     if known >= 0 {
         x_jmp(wrong)
         return false
@@ -7666,7 +7786,7 @@ proc mg_unary(op) {
     }
     if op == "NEG" {
         x_neg(RAX)
-        x_jcc(CC_O, mg_ovf_label("negation"))
+        x_jcc(CC_O, mg_ovf_label("negation", 1))
     } else {
         x_not_(RAX)
     }
@@ -7680,9 +7800,9 @@ proc mg_unary(op) {
         }
         x_bind(back)
         if op == "NEG" {
-            append(mg_deferred, ["fneg", slow, mg_at, e, back])
+            mg_defer(mg_vn, ["fneg", slow, mg_at, e, back])
         } else {
-            append(mg_deferred, ["helper", slow, mg_at, helper, [e], [], rty, 0, back, -1])
+            mg_defer(mg_vn, ["helper", slow, mg_at, helper, [e], [], rty, 0, back, -1])
         }
         mg_push_acc(rty)
     } else {
@@ -7981,13 +8101,17 @@ proc mg_undefined_call(name) {
     x_lea(RAX, DATA, gen_str(be.display_name(name)))
     x_push(RAX)
     x_call(rw_need("rt_err_undefined"))
+    mg_note_held(mg_owned(mg_vn))
     return false
 }
 
+# A proc's parameters are its own from the moment it is called, also when
+# an error ends it.
 proc mg_call(name) {
     alloc argc := length(mg_funcs[name][0])
     mg_flush_args(argc)
     x_call(mg_fn_labels[name])
+    mg_note_held(mg_owned(mg_vn - argc))
     mg_lose_regs()
     mg_forget(argc)
     mg_push_acc(TY_ANY)
@@ -8032,10 +8156,11 @@ proc mg_call_value(n) {
     x_alu_mi(ALU_CMP, R10, 24, n)
     x_jcc(CC_NE, slow)
     x_call_m(R10, 8)
+    mg_note_held(mg_owned(mg_vn - n))
     mg_lose_regs()
     x_bind(back)
     alloc callee := mg_vs[mg_vn - 1 - n]
-    append(mg_deferred, ["callv", slow, mg_at, n, back, mg_needs_drop(callee)])
+    mg_defer(mg_vn - n - 1, ["callv", slow, mg_at, n, back, mg_needs_drop(callee), mg_owned(mg_vn)])
     # The arguments are gone; the callee value is on top.
     mg_forget(n)
     if mg_needs_drop(callee) {
@@ -8060,6 +8185,7 @@ proc mg_call_method(name, n) {
     x_lea(RAX, BSS, mg_site(24))
     x_push(RAX)
     x_call(rw_need("rt_method_prep"))
+    mg_note_held(mg_owned(mg_vn))
     x_alu_ri(ALU_ADD, RSP, 32)
     x_load(R10, BSS, rw_global("rt_call_closure"))
     x_load(RCX, BSS, rw_global("rt_call_self"))
@@ -8068,9 +8194,10 @@ proc mg_call_method(name, n) {
     alloc back := x_new_label()
     x_jcc(CC_E, field)
     x_call_r(RAX)
+    mg_note_held(mg_owned(mg_vn - n - 1))
     mg_lose_regs()
     x_bind(back)
-    append(mg_deferred, ["callm", field, mg_at, back])
+    mg_defer(mg_vn - n, ["callm", field, mg_at, back])
     mg_forget(n + 1)
     mg_push_acc(TY_ANY)
     return false
@@ -8091,6 +8218,7 @@ proc mg_builtin(name, argc) {
         x_push(RAX)
         x_push_i(argc)
         x_call(rw_need("rt_err_builtin"))
+        mg_note_held(mg_owned(mg_vn))
         mg_forget(argc)
         mg_free_acc(0)
         mg_push([VK_NONE])
@@ -8135,7 +8263,7 @@ proc mg_sqrt() {
     }
     mg_forget(1)
     x_bind(back)
-    append(mg_deferred, ["helper", slow, mg_at, "bi_sqrt", [e], [], TY_FLOAT, 0, back, -1, dst])
+    mg_defer(mg_vn, ["helper", slow, mg_at, "bi_sqrt", [e], [], TY_FLOAT, 0, back, -1, dst])
     mg_push([VK_XMM, dst])
     return false
 }
@@ -8188,7 +8316,7 @@ proc mg_int_builtin() {
     }
     mg_forget(1)
     x_bind(back)
-    append(mg_deferred, ["helper", slow, mg_at, "bi_int", [e], [], TY_INT, 0, back, -1])
+    mg_defer(mg_vn, ["helper", slow, mg_at, "bi_int", [e], [], TY_INT, 0, back, -1])
     mg_push_acc(TY_INT)
     return false
 }
@@ -8210,7 +8338,7 @@ proc mg_length() {
     x_load(RAX, RCX, 8)
     mg_forget(1)
     x_bind(back)
-    append(mg_deferred, ["helper", slow, mg_at, "bi_length", [e], [], TY_INT, 0, back, -1])
+    mg_defer(mg_vn, ["helper", slow, mg_at, "bi_length", [e], [], TY_INT, 0, back, -1])
     mg_push_acc(TY_INT)
     return false
 }
@@ -8317,15 +8445,22 @@ proc mg_emit_deferred() {
         alloc kind := d[0]
         mg_at := d[2]
         mg_note_line(d[2])
+        mg_under := mg_defer_held[at]
         x_bind(d[1])
         if kind == "undef" {
+            if d[4] {
+                x_push(RDX)
+                x_push(RAX)
+            }
             x_lea(RAX, DATA, gen_str(be.display_name(d[3])))
             x_push(RAX)
             x_call(rw_need("rt_err_undefined"))
+            mg_note_held(mg_under[0])
         } elif kind == "ovf" {
             x_lea(RAX, DATA, gen_str(d[3]))
             x_push(RAX)
             x_call(rw_need("rt_err_overflow"))
+            mg_note_held(mg_under[0])
         } elif kind == "expect" {
             alloc e := d[3]
             alloc tag := mg_const_tag(e)
@@ -8349,6 +8484,7 @@ proc mg_emit_deferred() {
             x_lea(RAX, DATA, gen_str(d[4]))
             x_push(RAX)
             x_call(rw_need("rt_err_expect"))
+            mg_note_held(mg_under[0])
         } elif kind == "stack" {
             x_call(rw_need("rt_err_stack"))
         } elif kind == "handler" {
@@ -8404,15 +8540,18 @@ proc mg_emit_deferred() {
             x_push_i(n)
             if d[5] { x_push_i(1) } else { x_push_i(0) }
             x_call(rw_need("rt_call_prep"))
+            mg_note_held(d[6])
             x_alu_ri(ALU_ADD, RSP, 24)
             x_load(R10, BSS, rw_global("rt_call_closure"))
             x_load(RCX, BSS, rw_global("rt_call_self"))
             x_test_rr(RCX, RCX)
             alloc p := x_jcc_short(CC_NE)
             x_call_r(RAX)
+            mg_note_held(d[5] ? mg_under[0] + [mg_under[1] - n - 1] : mg_under[0])
             x_jmp(d[4])
             x_patch_short(p)
             x_call_r(RAX)
+            mg_note_held(mg_under[0])
             # A method has cleared the callee's slot: put something there.
             x_push_i(TAG_NONE)
             x_push(RAX)
@@ -8420,6 +8559,7 @@ proc mg_emit_deferred() {
         } elif kind == "callm" {
             # What the field held is still there once its arguments are not.
             x_call_r(RAX)
+            mg_note_held(mg_under[0])
             mg_release(RSP, 0)
             x_alu_ri(ALU_ADD, RSP, 16)
             x_jmp(d[3])
@@ -8451,6 +8591,8 @@ proc mg_emit_deferred() {
         at := at + 1
     }
     mg_deferred := []
+    mg_defer_held := []
+    mg_under := none
     return false
 }
 
@@ -8495,7 +8637,7 @@ proc mg_run(lo, hi, depths, jl) {
             } elif mg_two and (mg_reach or has_key(mg_pre, i)) and has_key(mg_loop_end, i) {
                 alloc re := x_new_label()
                 x_jmp(re)
-                append(mg_deferred, ["reenter", re, i])
+                mg_defer(0, ["reenter", re, i])
             }
             if has_key(mg_loop_end, i) {
                 x_align()
@@ -8679,7 +8821,7 @@ proc mg_run(lo, hi, depths, jl) {
             x_push(RBP)
             x_call(rw_need("rt_try_push"))
             x_alu_ri(ALU_ADD, RSP, 24)
-            append(mg_deferred, ["handler", entry, i, mg_to(arg)])
+            mg_defer(0, ["handler", entry, i, mg_to(arg)])
         } elif op == "POP_BLOCK" {
             mg_free_acc(0)
             x_call(rw_need("rt_try_pop"))
@@ -8736,6 +8878,7 @@ proc mg_body(name, lo, hi, label) {
     mg_safe := {}
     mg_slots := []
     mg_deferred := []
+    mg_defer_held := []
     mg_ovf := {}
     mg_undef := {}
     mg_nparams := 0
@@ -8810,7 +8953,7 @@ proc mg_body(name, lo, hi, label) {
         alloc stack_lab := x_new_label()
         x_alu_rm(ALU_CMP, RSP, BSS, rw_global("rt_stack_limit"))
         x_jcc(CC_B, stack_lab)
-        append(mg_deferred, ["stack", stack_lab, lo])
+        mg_defer(0, ["stack", stack_lab, lo])
         # Captured variables arrive as cells in the closure.
         alloc ci := 0
         loop ci < length(caps) {
@@ -9865,6 +10008,19 @@ proc gen_tables(main_end_label, argv) {
     for v in mg_linetab {
         x_data_u32(v)
     }
+    alloc held_at_off := length(x_data)
+    for v in mg_held_at {
+        x_data_u32(v)
+    }
+    alloc held_off := length(x_data)
+    for v in mg_held {
+        append(x_data, v)
+    }
+    # behind the last one, further than any
+    for v in [255, 255, 255, 255, 7] {
+        append(x_data, v)
+    }
+    x_data_align(4)
     alloc files_off := length(x_data)
     for f in mg_files {
         x_data_u32(gen_str(f))
@@ -9900,11 +10056,14 @@ proc gen_tables(main_end_label, argv) {
     x_data_u64(length(mg_files))
     x_data_u64(files_off)
     x_data_label(main_end_label)
-    if length(argv) == 0 and host[0] == 0 {
-        x_data_u32(0)
+    alloc more := length(argv) > 0 or host[0] != 0
+    x_data_u32(more ? 1 : 0)            # is there more behind the table of mg_held?
+    x_data_u64(length(mg_held_at) // 2)
+    x_data_u64(held_at_off)
+    x_data_u64(held_off)
+    if more == false {
         return [at, base]
     }
-    x_data_u32(1)                       # there is more
     x_data_u64(length(argv))
     x_data_u64(argv_off)
     for v in host {
@@ -9919,6 +10078,9 @@ proc mg_setup(parsed) {
     mg_files := parsed[2]
     mg_lines := parsed[3]
     mg_linetab := []
+    mg_held := []
+    mg_held_at := []
+    mg_held_n := 0
     mg_fntab := []
     mg_fn_labels := {}
     mg_globals := {}
