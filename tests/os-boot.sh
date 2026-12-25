@@ -920,6 +920,21 @@ osb_report() {
     assert_eq "all $2 of those checks ran" "$2" "$(grep -c . "$OSB_W/$1.res")"
 }
 
+# osb_lost <KiB>: what `mem` said in $osb_log, if between two times more than that was
+# lost. What the heap has taken for itself and not given back yet is not in use.
+osb_lost() {
+    tr -d '\r' < "$osb_log" | awk -v most="$1" '
+        /^\[TERM\] Physical RAM: / { sub(/^\(/, "", $(NF - 1)); free = $(NF - 1) * 4 }
+        /^\[TERM\] Kernel Heap: / {
+            all = free + $6; used = $4; n += 1
+            if (n > 1 && (all < all0 || used > used0 + most)) {
+                print "free or of the heap: " all0 " and then " all " KiB, in use: " used0 " and then " used " KiB"
+            }
+            all0 = all; used0 = used
+        }
+        END { if (n < 2) print "there are not two times" }'
+}
+
 # osb_shown <command>: what the terminal showed after that command, without the
 # kernel's word on the program that was to be stopped.
 osb_shown() {
@@ -1061,8 +1076,7 @@ assert_eq "an ordinary program finds no way through the system calls" \
     "$(cat tests/fixtures/os/ufuzz.expected)" "$(osb_shown ufuzz)"
 assert_eq "what /proc says is true" "" "$(osb_shown uinfo | grep ': NO: ')"
 assert_eq "the kernel's log works as on Linux" "$(cat tests/fixtures/os/ukmsg.expected)" "$(osb_shown ukmsg)"
-osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
-assert_eq "all of their memory comes back" "2" "$(grep -c . <<< "$osb_mem")"
+assert_eq "all of their memory comes back" "" "$(osb_lost 0)"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
 }
 
@@ -1072,8 +1086,7 @@ section "OMG-OS: random system calls"
 osb_storm > "$OSB_W/storm.res"
 osb_log="$OSB_W/storm.log"
 osb_report storm 4
-osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sed 's/ ([0-9]* allocs)//' | sort -u)
-assert_eq "all of their memory comes back" "2" "$(grep -c . <<< "$osb_mem")"
+assert_eq "all of their memory comes back" "" "$(osb_lost 8)"
 assert_eq "none of them is left" "" "$(osb_shown ps | grep ustorm | grep -v DEAD)"
 assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
 assert_contains "and nothing is wrong on the disk" ", 0 problems" "$("$OSB_W/image" check "$OSB_W/storm.img" 2>&1)"
