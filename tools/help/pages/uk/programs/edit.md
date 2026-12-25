@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Текстовий редактор
 
@@ -12,6 +12,7 @@
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: новий текст, відкриває текст, зберігає його
 - `Ctrl+Shift+S`: зберігає його під іншим іменем
+- `Ctrl+P`: [друкує](print.md) його, збережений він чи ні
 - `Ctrl+W`: закриває цей текст; `Ctrl+Page Up`, `Ctrl+Page Down` переходять до інших
 - `Ctrl+F`, `F3`: шукає й шукає далі; `Ctrl+H` замінює
 - `Ctrl+G`: переходить до рядка

@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # 文本编辑器
 
@@ -10,6 +10,7 @@
 
 - `Ctrl+N`、`Ctrl+O`、`Ctrl+S`: 新建文本、打开、保存
 - `Ctrl+Shift+S`: 以其他名称保存
+- `Ctrl+P`: [打印](print.md)它，无论是否已保存
 - `Ctrl+W`: 关闭此文本；`Ctrl+Page Up`、`Ctrl+Page Down`转到其他文本
 - `Ctrl+F`、`F3`: 查找、查找下一个；`Ctrl+H`替换
 - `Ctrl+G`: 转到某一行
