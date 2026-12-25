@@ -568,6 +568,14 @@ proc x_test_mi(base, disp, imm) {
     x_u32(imm)
 }
 
+# Compare the 32 bits at [base + disp] with a small number.
+proc x_cmp32_mi(base, disp, imm) {
+    x_rex_mem(0, 0, base)
+    append(x_code, 131)
+    x_modrm_mem(7, base, disp, 1)
+    append(x_code, imm & 255)
+}
+
 # Sign-extend the low 32 bits of src into dst.
 proc x_movsxd(dst, src) {
     x_rex(1, dst, src)
@@ -5294,6 +5302,11 @@ proc mg_drop_seq(e, off, tag) {
 
 # INDEX: base[idx]
 proc mg_index() {
+    alloc key := mg_vs[mg_vn - 1]
+    if key[0] == VK_STR and mg_dict_cand(mg_vs[mg_vn - 2]) {
+        mg_forget(1)
+        return mg_get_field(key[1], "rt_index_at")
+    }
     mg_free_acc(2)
     mg_land()
     alloc l := mg_vs[mg_vn - 2]
@@ -5590,6 +5603,136 @@ proc mg_divmod(op) {
     return false
 }
 
+# --- fields of dicts, in line --------------------------------------------------
+#
+# a.x, a["x"] and their assignments look for a key that is known when the
+# program is built, and the dicts one place in a program sees are nearly
+# always made alike. So each place remembers at which entry it last found
+# its key, in a word of its own. When the entry there has the very same key
+# (all uses of a name in a program share one string) nothing needs to be
+# searched. Otherwise the runtime searches, and notes the place.
+
+# Can the entry be a dict at all?
+proc mg_dict_cand(e) {
+    alloc k := e[0]
+    return (k == VK_VAR or k == VK_STK or k == VK_ACC) and mg_ty(e) == TY_ANY
+}
+
+# RSI := the entry the place at `site` remembers in the dict RCX points to,
+# if that has the key `name`; anything else jumps to `slow`. RDI is used.
+proc mg_find_field(name, site, slow) {
+    x_load(RSI, BSS, site)
+    x_alu_rm(ALU_CMP, RSI, RCX, 56)
+    x_jcc(CC_AE, slow)
+    x_shl_i(RSI, 5)
+    x_alu_rm(ALU_ADD, RSI, RCX, 24)
+    x_lea(RDI, DATA, gen_str(name))
+    x_alu_mr(ALU_CMP, RSI, 0, RDI)
+    x_jcc(CC_NE, slow)
+}
+
+# ATTR, and INDEX with a constant text (helper is then "rt_index_at"). `e`
+# is the entry with the dict, already the top one.
+proc mg_get_field(name, helper) {
+    mg_free_acc(1)
+    alloc e := mg_vs[mg_vn - 1]
+    alloc site := x_bss(8)
+    alloc extras := [[1, name], [2, BSS, site]]
+    if mg_dict_cand(e) == false {
+        return mg_generic(helper, 1, extras, TY_ANY)
+    }
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    mg_tag_cmp(e, 0, TAG_DICT)
+    x_jcc(CC_NE, slow)
+    mg_load(RCX, mg_loc(e, 0))
+    mg_find_field(name, site, slow)
+    x_load(RAX, RSI, 16)
+    x_load(RDX, RSI, 24)
+    mg_inc_if_heap(RAX, RDX)
+    mg_drop_seq(e, 0, TAG_DICT)
+    if e[0] == VK_STK {
+        x_lea(RSP, RSP, 16)
+    }
+    mg_forget(1)
+    x_bind(back)
+    append(mg_deferred, ["helper", slow, mg_at, helper, [e], extras, TY_ANY, 0, back, -1])
+    mg_push_acc(TY_ANY)
+    return false
+}
+
+# STORE_ATTR, and STORE_INDEX with a constant text (helper is then
+# "rt_store_index_at"): the dict is under the value. In line when neither
+# the value nor what it replaces is a heap object, so that no count
+# changes.
+proc mg_set_field(name, helper) {
+    mg_free_acc(2)
+    alloc b := mg_vs[mg_vn - 2]
+    alloc v := mg_vs[mg_vn - 1]
+    alloc site := x_bss(8)
+    alloc extras := [[1, name], [2, BSS, site]]
+    if mg_dict_cand(b) == false or v[0] == VK_STR {
+        return mg_generic(helper, 2, extras, -1)
+    }
+    alloc offs := mg_pair_offs(b, v)
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    alloc tag := mg_const_tag(v)
+    mg_tag_cmp(b, offs[1], TAG_DICT)
+    x_jcc(CC_NE, slow)
+    if mg_plain(v) == false {
+        mg_tag_cmp(v, offs[2], 8)
+        x_jcc(CC_AE, slow)
+    }
+    mg_load(RCX, mg_loc(b, offs[1]))
+    x_cmp32_mi(RCX, 48, 0)
+    x_jcc(CC_NE, slow)
+    mg_find_field(name, site, slow)
+    x_alu_mi(ALU_CMP, RSI, 24, 8)
+    x_jcc(CC_AE, slow)
+    mg_put_value(v, offs[2], RSI, 16)
+    mg_drop_seq(b, offs[1], TAG_DICT)
+    if offs[0] > 0 {
+        x_lea(RSP, RSP, 16 * offs[0])
+    }
+    mg_forget(2)
+    x_bind(back)
+    append(mg_deferred, ["helper", slow, mg_at, helper, [b, v], extras, -1, 0, back, -1])
+    return false
+}
+
+# Store the value of the entry `v`, which is no heap object, at [base +
+# disp], payload and tag. RDI is used.
+proc mg_put_value(v, off, base, disp) {
+    alloc k := v[0]
+    alloc tag := mg_const_tag(v)
+    if k == VK_ACC {
+        x_store(base, disp, RAX)
+    } elif k == VK_VAR or k == VK_STK {
+        mg_load(RDI, mg_loc(v, off))
+        x_store(base, disp, RDI)
+    } elif k == VK_NONE {
+        x_store_i(base, disp, 0)
+    } elif x_fits32(v[1]) {
+        x_store_i(base, disp, v[1])
+    } else {
+        x_mov_ri(RDI, v[1])
+        x_store(base, disp, RDI)
+    }
+    if tag >= 0 {
+        x_store_i(base, disp + 8, tag)
+    } elif k == VK_ACC {
+        x_store(base, disp + 8, RDX)
+    } elif k == VK_VAR {
+        x_load(RDI, v[1], v[2] + 8)
+        x_store(base, disp + 8, RDI)
+    } else {
+        x_load(RDI, RSP, off + 8)
+        x_store(base, disp + 8, RDI)
+    }
+    return false
+}
+
 # Is the entry certainly not a heap object?
 proc mg_plain(e) {
     alloc k := e[0]
@@ -5605,6 +5748,16 @@ proc mg_plain(e) {
 # STORE_INDEX: base[idx] := value, where neither the value nor what it
 # replaces is a heap object, so that no count changes.
 proc mg_store_index() {
+    alloc key := mg_vs[mg_vn - 2]
+    if key[0] == VK_STR and mg_dict_cand(mg_vs[mg_vn - 3]) {
+        # A constant is nowhere yet, so it can be taken out from between.
+        mg_vs[mg_vn - 2] := mg_vs[mg_vn - 1]
+        if mg_acc == mg_vn - 1 {
+            mg_acc := mg_vn - 2
+        }
+        mg_vn := mg_vn - 1
+        return mg_set_field(key[1], "rt_store_index_at")
+    }
     mg_free_acc(3)
     alloc b := mg_vs[mg_vn - 3]
     alloc x := mg_vs[mg_vn - 2]
@@ -6778,8 +6931,11 @@ proc mg_call_method(name, n) {
     x_lea(RAX, DATA, gen_str(name))
     x_push(RAX)
     x_push_i(n)
+    # Where the class, its methods and this one were found last.
+    x_lea(RAX, BSS, x_bss(24))
+    x_push(RAX)
     x_call(rw_need("rt_method_prep"))
-    x_alu_ri(ALU_ADD, RSP, 24)
+    x_alu_ri(ALU_ADD, RSP, 32)
     x_load(R10, BSS, rw_global("rt_call_closure"))
     x_load(RCX, BSS, rw_global("rt_call_self"))
     x_test_rr(RCX, RCX)
@@ -7252,7 +7408,7 @@ proc mg_run(lo, hi, depths, jl) {
         } elif op == "CALL_METHOD" {
             mg_call_method(arg[0], arg[1])
         } elif op == "ATTR" {
-            mg_generic("rt_attr", 1, [[1, arg]], TY_ANY)
+            mg_get_field(arg, "rt_attr_at")
         } elif op == "RET" {
             mg_free_acc(1)
             mg_take_owned()
@@ -7297,7 +7453,7 @@ proc mg_run(lo, hi, depths, jl) {
         } elif op == "STORE_INDEX" {
             mg_store_index()
         } elif op == "STORE_ATTR" {
-            mg_generic("rt_store_attr", 2, [[1, arg]], -1)
+            mg_set_field(arg, "rt_store_attr_at")
         } elif op == "SLICE" {
             mg_generic("rt_slice", 3, [], TY_ANY)
         } elif op == "BUILD_LIST" {
