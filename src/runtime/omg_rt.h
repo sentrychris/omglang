@@ -4950,13 +4950,15 @@ static Value omg_builtin_stdin_set_raw(Value v) {
          * ISIG: keep Ctrl-C / Ctrl-Z / Ctrl-\ from generating signals
          * — TUI apps want those as plain bytes (e.g. ^Z for undo).
          * IXON: keep Ctrl-S / Ctrl-Q from triggering XON/XOFF flow
-         * control, which would otherwise freeze terminal output. */
-        t.c_lflag &= ~(ICANON | ECHO | ISIG);
+         * control, which would otherwise freeze terminal output.
+         * IEXTEN: Ctrl-V takes the next key literally, and on macOS
+         * Ctrl-O throws output away; both are keys of the program. */
+        t.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
         t.c_iflag &= ~IXON;
         t.c_cc[VMIN] = 0;
         t.c_cc[VTIME] = 0;
     } else {
-        t.c_lflag |= ICANON | ECHO | ISIG;
+        t.c_lflag |= ICANON | ECHO | ISIG | IEXTEN;
         t.c_iflag |= IXON;
     }
     if (tcsetattr(0, TCSANOW, &t) != 0) omg_panic("ValueError", "stdin_set_raw: tcsetattr failed");
@@ -5047,6 +5049,17 @@ static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
     return omg_none();
 }
 #else
+/* In a program that is about to start in a terminal of its own. macOS
+ * throws away what such a program wrote last when it ends before that was
+ * read, unless it has opened its terminal by this name once: then it ends
+ * when all is read, or when nobody has the other side any more. */
+static void omg_pty_keep(void) {
+#ifdef __APPLE__
+    int fd = open("/dev/tty", O_WRONLY);
+    if (fd >= 0) close(fd);
+#endif
+}
+
 static Value omg_builtin_pty_spawn(Value v) {
     char **argv = omg_argv_of(v, "pty_spawn");
 
@@ -5059,6 +5072,7 @@ static Value omg_builtin_pty_spawn(Value v) {
     if (pid == 0) {
         /* Child. Set TERM, exec, and _exit on failure so we don't
          * unwind back into the OMG runtime. */
+        omg_pty_keep();
         setenv("TERM", "xterm-256color", 1);
         execvp(argv[0], argv);
         _exit(127);
@@ -5078,7 +5092,8 @@ static Value omg_builtin_pty_spawn(Value v) {
 static Value omg_builtin_pty_read(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_read() expects an int fd");
     char buf[4096];
-    ssize_t n = read((int)fd_v.v.i, buf, sizeof(buf));
+    ssize_t n;
+    do { n = read((int)fd_v.v.i, buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
     if (n > 0) {
         return omg_str_n(buf, (size_t)n);
     }
@@ -7849,7 +7864,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
             if (io[i].kind == OMG_IO_STDOUT) dup2(1, i);
             else if (io[i].kind != OMG_IO_SHARE) dup2(io[i].child, i);
         }
-        if (opt->group == 2) ioctl(0, TIOCSCTTY, 0);    /* its Ctrl-C comes from there */
+        if (opt->group == 2) {
+            ioctl(0, TIOCSCTTY, 0);     /* its Ctrl-C comes from there */
+            omg_pty_keep();
+        }
         for (int i = 0; i < nfds; i++) {
             if (fds[i].fd < 0) close(fds[i].number);
             else dup2(fds[i].fd, fds[i].number);
