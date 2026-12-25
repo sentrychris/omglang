@@ -168,6 +168,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 3 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check`, `mend` and `older` |
 | [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
+| [`tools/os/sticks/`](sticks/) | `omg-sticks`, which opens, ejects and erases USB sticks: see its [README](sticks/README.md) |
 | [`tools/os/update/`](update/) | `omg-update`, update files and the keys that sign them, and the record of which system starts: see its [README](update/README.md) |
 | [`tools/os/crypt/`](crypt/), [`tools/os/unlock/`](unlock/) | Encrypted disks: LUKS2, the passwords and `omg-disk`, and the program that asks for the password when the computer starts: see their [README](crypt/README.md) |
 | [`tools/os/build_update.omg`](build_update.omg) | Makes keys, and update files from the image of a system |
@@ -538,7 +539,7 @@ What was changed is on the disk after `fsync`, when a program closes the file, a
 
 What FAT cannot do, or does differently: a file has less than 4 GiB. `HOLIDAY` and `holiday` are the same name. A name cannot have any of `\ : * ? " < > |` in it or a dot or space at its end, and has up to 255 characters. The only permission is whether a file can be written to, and files have no owners: all of the disk belongs to who owns the directory where it is mounted. That is root, until root gives it to somebody with `chown`. A program's local socket cannot have its name there, and there are no links. Times are taken to be in UTC, because the clock of the PC is.
 
-Left out: exFAT, which sticks and cards above 32 GiB are usually sold with, NTFS, ext4 and other filesystems, sectors that are not 512 bytes, making partitions, and formatting. At most 15 volumes can be mounted besides the one with the root directory. All of this was tested with disks made by `mkfs.fat`, `mcopy` and `sfdisk` and checked by `fsck.fat`, after thousands of random changes and power cuts, and in QEMU, but never with a real stick, nor with one that Windows, a Mac or a camera has formatted.
+Left out: exFAT, which sticks and cards above 32 GiB are usually sold with, NTFS, ext4 and other filesystems, sectors that are not 512 bytes, and making partitions of one's own. [`omg-sticks`](sticks/README.md) formats a stick. At most 15 volumes can be mounted besides the one with the root directory. All of this was tested with disks made by `mkfs.fat`, `mcopy` and `sfdisk` and checked by `fsck.fat`, after thousands of random changes and power cuts, and in QEMU, but never with a real stick, nor with one that Windows, a Mac or a camera has formatted.
 
 ### Disks as Files
 

@@ -1,0 +1,279 @@
+;;;omg
+
+# tools/os/sticks/work.omg
+#
+# What can be done with USB sticks: say what is on them, open encrypted ones, take them
+# out, and make new ones. For sticks.omg, which runs as root. Everything of the computer
+# comes from `o`, so that it can be tried without one:
+#
+#   disks()                 as in ../install/targets.omg
+#   look(name, size)        a disk or partition to read from: {size, read, close}
+#   change(name, size)      the same to write to, too. It fails while something is in use
+#   mounts()                [device, directory] of all that is mounted
+#   opened()                the open encrypted partitions: {name, on, count}, as in
+#                           {name: "crypt1", on: "sda1", count: 2048}
+#   crypt(line)             tells the kernel something about those: ../kernel/crypt.omg
+#   unmount(directory, force)   "" or why not. With `force` also when it is in use
+#   cost()                  what it costs to try a password: ../crypt/passwords.omg
+#   now()                   in seconds; now_ms() and wait(ms) are for waiting
+#
+# Only disks that can be pulled out are touched, and never the one that the system runs
+# from.
+
+import "../install/table.omg" as table
+import "../install/look.omg" as look
+import "../install/fat32.omg" as fat32
+import "../crypt/luks.omg" as luks
+import "../crypt/recovery.omg" as recovery
+import "../crypt/passwords.omg" as passwords
+import "../omgfs.omg" as fs
+import "std/bytes" as bytes
+import "std/str" as str
+
+alloc SECTOR := 512
+alloc FIRST := 2048                      # where the partition begins, as everywhere today
+alloc MOST := 0xFFFF_F800                # sectors that a table of this kind can speak of
+alloc PATIENCE := 10_000                 # ms until the files of a stick are there
+
+alloc FAT := 0x0C
+alloc OTHER := 0x83                      # Windows leaves these alone, and offers no formatting
+
+# --- what there is ------------------------------------------------------------------
+
+# The sticks: {name, model, size, use, parts}. `use` is why this one is not to be touched,
+# or "". Each of the parts is {name, first, size, what, locked, open, at}: what is in it, for
+# people; whether it waits for a password, or somebody has said it; and where its files are, or "".
+proc sticks(o) {
+    alloc out := []
+    for d in o.disks() {
+        if not d.removable { continue }
+        append(out, {name: d.name, model: d.model, size: d.size, use: is_ours(o, d.name) ? "OMG OS is running from it" : "", parts: parts(o, d)})
+    }
+    return out
+}
+
+proc stick(o, name) {
+    alloc found := [s for s in sticks(o) if s.name == name]
+    if length(found) == 0 { panic(f"there is no stick {name}") }
+    if found[0].use != "" { panic(found[0].use) }
+    return found[0]
+}
+
+# The one whose files are in this directory.
+proc stick_at(o, path) {
+    for s in sticks(o) { for p in s.parts { if p.at == path { return s.name } } }
+    panic(f"there are no files of a stick in {path}")
+}
+
+# Whether the running system is on this disk.
+proc is_ours(o, name) {
+    for [device, at] in o.mounts() { if at == "/" and is_on(below(o, device), name) { return true } }
+    return false
+}
+
+# /dev/sda1 for /dev/crypt1 that is in there, and itself for all others.
+proc below(o, device) {
+    for c in o.opened() { if device == "/dev/" + c.name { return "/dev/" + c.on } }
+    return device
+}
+
+proc is_on(device, name) {
+    if not str.starts_with(device, "/dev/" + name) { return false }
+    for c in device[length("/dev/" + name):] { if str_find("0123456789", c) < 0 { return false } }
+    return true
+}
+
+proc parts(o, d) {
+    alloc out := []
+    alloc disk := none
+    try {
+        disk := o.look(d.name, d.size)
+        alloc found := table.read(disk).parts
+        if length(found) == 0 { found := [{nr: 0, first: 0, count: d.size // SECTOR, use: ""}] }
+        for p in found { append(out, part(o, d, disk, p)) }
+    } except e {
+        append(out, {name: d.name, first: 0, size: d.size, what: "cannot be read", locked: false, open: false, at: ""})
+    }
+    if disk != none { disk.close() }
+    return out
+}
+
+proc part(o, d, disk, p) {
+    alloc name := p.nr == 0 ? d.name : f"{d.name}{p.nr}"
+    alloc size := p.count * SECTOR
+    alloc what := "outside of the stick"
+    alloc inside := p.first * SECTOR + size <= disk.size
+    if inside { what := look.content(disk, p.first * SECTOR, size) }
+    alloc at := place(o, name)
+    alloc open := length([c for c in o.opened() if c.on == name]) > 0
+    alloc locked := inside and what == look.LOCKED and not open
+    if what == look.LOCKED { what := "encrypted" }
+    if what == "" { what := "empty" }
+    return {name: name, first: p.first, size: size, what: what, locked: locked, open: open, at: at}
+}
+
+# The directory with the files of a partition, or "".
+proc place(o, name) {
+    for [device, at] in o.mounts() { if below(o, device) == "/dev/" + name { return at } }
+    return ""
+}
+
+# The partitions of sticks that wait for a password, for somebody who looks often.
+proc locked(o) {
+    alloc out := []
+    for s in sticks(o) { for p in s.parts { if p.locked { append(out, p.name) } } }
+    return out
+}
+
+# --- opening ------------------------------------------------------------------------
+
+# Open an encrypted partition. Returns where its files are, and none when that is not the
+# password.
+proc open(o, name, password) {
+    alloc found := none
+    for s in sticks(o) {
+        for p in s.parts { if p.name == name { found := {stick: s, part: p} } }
+    }
+    if found == none { panic(f"there is no {name} on a stick") }
+    if not found.part.locked { panic(f"{name} does not wait for a password") }
+    alloc disk := o.look(found.stick.name, found.stick.size)
+    alloc h := none
+    alloc key := none
+    try {
+        h := luks.read(disk, found.part.first * SECTOR)
+        key := recovery.open(h, password)
+    } finally { disk.close() }
+    if key == none { return none }
+    alloc inside := unlock(o, name, h.first, key.key)
+    alloc at := files_of(o, inside)
+    if at == "" {
+        o.crypt("close " + inside)
+        panic("that is the password, but there are no files in it that can be used here")
+    }
+    return at
+}
+
+# Tell the kernel the key: the name of the disk that is there then.
+proc unlock(o, name, first, key) {
+    o.crypt(f"open {name} {first // SECTOR} 0 {bytes.to_hex(key)}")
+    alloc open := [c for c in o.opened() if c.on == name]
+    if length(open) == 0 { panic("it was pulled out") }
+    return open[0].name
+}
+
+# The kernel looks at a new disk by itself, and puts its files in a directory.
+proc files_of(o, name) {
+    alloc until := o.now_ms() + PATIENCE
+    loop true {
+        for [device, at] in o.mounts() { if device == "/dev/" + name { return at } }
+        if o.now_ms() >= until { return "" }
+        o.wait(50)
+    }
+}
+
+# --- taking out ---------------------------------------------------------------------
+
+# Unmount it and close what is open, so that everything is written.
+proc eject(o, name) { return let_go(o, stick(o, name).name, false) }
+
+proc let_go(o, name, force) {
+    for [device, at] in o.mounts() {
+        if not is_on(below(o, device), name) { continue }
+        alloc why := o.unmount(at, force)
+        if why != "" { panic(f"{at}: {why}") }
+    }
+    for c in o.opened() { if is_on("/dev/" + c.on, name) { o.crypt("close " + c.name) } }
+    return none
+}
+
+# Close all encrypted sticks, also when they are in use: whoever logs in next has not said
+# their passwords. Returns what could not be closed.
+proc close_all(o) {
+    alloc left := []
+    for s in sticks(o) {
+        if s.use != "" or length([c for c in o.opened() if is_on("/dev/" + c.on, s.name)]) == 0 { continue }
+        try { let_go(o, s.name, true) } except e { append(left, f"{s.name}: {reason(e)}") }
+    }
+    return left
+}
+
+# What an error says, without its kind.
+proc reason(e) {
+    alloc text := f"{e}"
+    alloc at := str_find(text, "Error: ")
+    return at < 0 ? text : text[at + 7:]
+}
+
+# --- a new one ----------------------------------------------------------------------
+
+# What a new stick needs at least: FAT32 cannot be smaller.
+proc room(encrypted) { return (encrypted ? 56 : 40) * 1_048_576 }
+
+# "" or why this cannot be done.
+proc fault(size, label, password) {
+    alloc why := fat32.label_fault(label)
+    if why != "" { return f"The name: {why}" }
+    if size < room(password != none) { return "The stick is too small for that" }
+    if password != none {
+        why := passwords.length_fault(password)
+        if why != "" { return f"The password: {why}" }
+    }
+    return ""
+}
+
+# Write a stick anew: one partition with FAT32 and this name, encrypted if there is a
+# password (none: it is not). `held` is an open disk as from look(): when that one cannot
+# be read any more, another stick may have its name. say(step, done, of) hears how far it
+# is. Returns where the files are.
+proc format(o, held, name, label, password, say) {
+    alloc s := stick(o, name)
+    alloc why := fault(s.size, label, password)
+    if why != "" { panic(why) }
+    eject(o, name)
+    alloc count := (s.size // SECTOR - FIRST) // FIRST * FIRST
+    if count > MOST - FIRST { count := MOST - FIRST }
+    alloc key := none
+    alloc disk := o.change(name, s.size)
+    try {
+        held.read(0, SECTOR)                        # still the one that was chosen
+        say("Preparing", 0, 1)
+        # What was at both ends could still be taken for a partition table, and what is
+        # at the beginning of the partition for another file system.
+        alloc nothing := bytes_repeat(0, 1_048_576)
+        for at in [0, s.size // SECTOR * SECTOR - length(nothing), FIRST * SECTOR] { disk.write(at, nothing) }
+        if password == none {
+            fat32.empty(disk, FIRST, count, str.to_upper(label), o.now(), random_bytes(4), proc(done, of) { return say("Writing", done, of) })
+        } else {
+            key := luks.make(disk, FIRST * SECTOR, string_bytes(password), o.cost(), {})
+        }
+        disk.write(0, begin(count, key == none ? FAT : OTHER))
+    } finally { disk.close() }
+    if key == none { return files_of(o, name + "1") }
+
+    alloc inside := unlock(o, name + "1", luks.FIRST, key)
+    alloc room := count - luks.FIRST // SECTOR
+    try {
+        disk := o.change(inside, room * SECTOR)
+        try {
+            fat32.empty(disk, 0, room, str.to_upper(label), o.now(), random_bytes(4), proc(done, of) { return say("Writing", done, of) })
+        } finally { disk.close() }
+    } except e {
+        # Not even that may work, when it was pulled out.
+        try { o.crypt("close " + inside) } except e2 { }
+        panic(reason(e))
+    }
+    return files_of(o, inside)
+}
+
+# The first sector: a table with one partition, and a program that asks a BIOS for the
+# next disk.
+proc begin(count, type) {
+    alloc b := bytes_repeat(0, SECTOR)
+    fs.put_bytes(b, 0, [0xCD, 0x18, 0xF4, 0xEB, 0xFD])
+    fs.put_bytes(b, 440, random_bytes(4))
+    fs.put_bytes(b, 446, [0, 0xFE, 0xFF, 0xFF, type, 0xFE, 0xFF, 0xFF])
+    fs.put32(b, 454, FIRST)
+    fs.put32(b, 458, count)
+    fs.put_bytes(b, 510, [0x55, 0xAA])
+    return b
+}

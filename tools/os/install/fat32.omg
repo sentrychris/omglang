@@ -2,8 +2,9 @@
 
 # tools/os/install/fat32.omg
 #
-# Makes a FAT32 file system with a few files in it, for the partition that UEFI
-# starts a computer from. A disk is anything with write(at, bytes).
+# Makes FAT32 file systems: one with a few files in it, for the partition that UEFI
+# starts a computer from, and an empty one for a stick. A disk is anything with
+# write(at, bytes).
 
 import "../omgfs.omg" as fs
 
@@ -68,43 +69,103 @@ proc make(disk, first, count, label, files, when, number) {
         _put(disk, first + data + dir.cluster - 2, b)
     }
 
+    disk.write(first * SECTOR, _start({first: first, count: count, reserved: reserved, each: each, per: 1, label: label,
+        number: number, free: clusters - (used - 2), next: used}))
+    return none
+}
+
+# The sectors in front of the FATs.
+proc _start(v) {
     alloc boot := bytes_repeat(0, SECTOR)
     fs.put_bytes(boot, 0, [0xEB, 0x58, 0x90])
     fs.put_bytes(boot, 3, string_bytes("OMG-OS  "))
     _put16(boot, 11, SECTOR)
-    boot[13] := 1                       # sectors in a cluster
-    _put16(boot, 14, reserved)
+    boot[13] := v.per                   # sectors in a cluster
+    _put16(boot, 14, v.reserved)
     boot[16] := FATS
     boot[21] := 0xF8                    # a disk that stays
     _put16(boot, 24, 63)                # sectors in a track, heads
     _put16(boot, 26, 255)
-    fs.put32(boot, 28, first)
-    fs.put32(boot, 32, count)
-    fs.put32(boot, 36, each)
+    fs.put32(boot, 28, v.first)
+    fs.put32(boot, 32, v.count)
+    fs.put32(boot, 36, v.each)
     fs.put32(boot, 44, 2)               # the root directory
     _put16(boot, 48, 1)                 # where `info` is
     _put16(boot, 50, 6)                 # and a copy of these sectors
     boot[64] := 0x80
     boot[66] := 0x29
-    fs.put_bytes(boot, NUMBER, number)
-    fs.put_bytes(boot, 71, _padded(label, 11))
+    fs.put_bytes(boot, NUMBER, v.number)
+    fs.put_bytes(boot, 71, _padded(v.label, 11))
     fs.put_bytes(boot, 82, string_bytes("FAT32   "))
     fs.put_bytes(boot, 90, [0xF4, 0xEB, 0xFD])                  # hlt, and again
     _put16(boot, 510, 0xAA55)
     alloc info := bytes_repeat(0, SECTOR)
     fs.put32(info, 0, 0x4161_5252)
     fs.put32(info, 484, 0x6141_7272)
-    fs.put32(info, 488, clusters - (used - 2))
-    fs.put32(info, 492, used)
+    fs.put32(info, 488, v.free)
+    fs.put32(info, 492, v.next)
     fs.put32(info, 508, 0xAA55_0000)
-    alloc start := bytes_repeat(0, reserved * SECTOR)
+    alloc start := bytes_repeat(0, v.reserved * SECTOR)
     for at in [0, 6] {
         bytes_copy(boot, 0, start, at * SECTOR, SECTOR)
         bytes_copy(info, 0, start, (at + 1) * SECTOR, SECTOR)
         fs.put32(start, (at + 2) * SECTOR + 508, 0xAA55_0000)
     }
-    disk.write(first * SECTOR, start)
+    return start
+}
+
+# --- an empty one ------------------------------------------------------------------
+
+# How many sectors a cluster gets in a file system with `count` sectors: what Windows
+# takes for that size.
+proc cluster(count) {
+    for [most, per] in [[532_480, 1], [16_777_216, 8], [33_554_432, 16], [67_108_864, 32]] {
+        if count <= most { return per }
+    }
+    return 64
+}
+
+# Make one without files. The disk is told what is new there only at the end.
+# step(done, of) hears how far it is, in bytes.
+proc empty(disk, first, count, label, when, number, step) {
+    alloc per := cluster(count)
+    alloc each := (count // per + 2 + 127) // 128
+    # The first cluster begins where all clusters could begin, for the memory in a stick.
+    alloc aligned := per < 8 ? 8 : per
+    alloc reserved := 32
+    loop (first + reserved + FATS * each) % aligned != 0 { reserved += 1 }
+    alloc data := reserved + FATS * each
+    alloc clusters := (count - data) // per
+    if clusters < LEAST { panic("it is too small") }
+
+    disk.write(first * SECTOR, bytes_repeat(0, reserved * SECTOR))
+    alloc piece := bytes_repeat(0, 1_048_576)
+    alloc at := reserved * SECTOR
+    alloc end := (data + per) * SECTOR              # with the root directory
+    loop at < end {
+        alloc n := end - at < length(piece) ? end - at : length(piece)
+        disk.write(first * SECTOR + at, n == length(piece) ? piece : piece[:n])
+        at += n
+        step(at, end)
+    }
+    alloc fat := bytes_repeat(0, SECTOR)
+    for i, v in [0x0FFF_FFF8, END, END] { fs.put32(fat, i * 4, v) }
+    for k in 0..FATS { disk.write((first + reserved + k * each) * SECTOR, fat) }
+    _put(disk, first + data, _entry(label, 8, 0, 0, _stamp(when)))
+    disk.write(first * SECTOR, _start({first: first, count: count, reserved: reserved, each: each, per: per, label: label,
+        number: number, free: clusters - 1, next: 3}))
     return none
+}
+
+# What a name has to be like: "" or what is wrong with it. In the file system it has
+# capitals only.
+proc label_fault(label) {
+    if label == "" { return "it needs a name" }
+    if length(label) > 11 { return "it has more than 11 letters" }
+    for c in label {
+        if str_find("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_", c) < 0 { return f"it cannot have {c} in it" }
+    }
+    return label[0] == " " or label[length(label) - 1] == " " ? "it cannot begin or end with a space" : ""
 }
 
 proc _put(disk, sector, content) {
