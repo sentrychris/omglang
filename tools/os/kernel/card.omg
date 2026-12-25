@@ -7,9 +7,11 @@
 #   igb.omg         igb_*   Intel's newer ones for servers and better boards
 #   realtek.omg     rtk_*   Realtek's, which most cheap boards have
 #   virtio_net.omg  vn_*    the card that only virtual machines have
+#   usb_net.omg     un_*    adapters on USB, and phones
 #
 # One card is in use at a time. A computer with several often has a cable in only one of
 # them, so while the one in use has none, sys/netd tries the next (net_look_for_cable).
+# The last kind comes and goes while the machine runs (card_add, card_remove).
 
 alloc CARD_MOST         := 8
 
@@ -30,7 +32,7 @@ alloc CD_LOOPBACK       := 96              # (on) or 0: it cannot
 alloc CD_SIZE           := 104
 
 # A card that one of the drivers knows.
-alloc CT_ENT            := 0               # its row in the table of PCI devices
+alloc CT_ENT            := 0               # its row in the table of PCI devices, or UN_*
 alloc CT_DRIVER         := 8
 alloc CT_KEPT           := 16              # card_kept
 alloc CT_MSI            := 24              # msi_attach
@@ -39,6 +41,7 @@ alloc CT_FAILED         := 40              # it did not start
 alloc CT_SIZE           := 48
 
 alloc card_drivers      := 0               # rows of procs, up to one of zeros
+alloc card_usb          := 0               # and the row for adapters on USB
 alloc card_table        := 0
 alloc card_count        := 0
 alloc card_now          := -1              # which one is in use
@@ -46,7 +49,7 @@ alloc card_driver       := 0               # its driver, or 0
 
 # Find the cards. Returns how many there are.
 proc card_init() {
-    card_drivers := kcalloc(5 * CD_SIZE)
+    card_drivers := kcalloc(6 * CD_SIZE)
     card_table := kcalloc(CARD_MOST * CT_SIZE)
     if card_drivers == 0 or card_table == 0 {
         return 0
@@ -55,6 +58,8 @@ proc card_init() {
     igb_driver(card_drivers + CD_SIZE)
     rtk_driver(card_drivers + 2 * CD_SIZE)
     vn_driver(card_drivers + 3 * CD_SIZE)
+    card_usb := card_drivers + 5 * CD_SIZE
+    un_driver(card_usb)
     alloc i := 0
     loop i < pci_dev_count and card_count < CARD_MOST {
         alloc ent := pci_entry_ptr(i)
@@ -70,7 +75,47 @@ proc card_init() {
         }
         i += 1
     }
+    # Those that the USB task has found by now.
+    alloc un := un_first
+    loop un != 0 {
+        card_add(un)
+        un := __peek64(un + UN_NEXT)
+    }
     return card_count
+}
+
+# An adapter was plugged in. Under the lock of the network, as is the next one.
+proc card_add(un) {
+    if card_usb == 0 or card_count == CARD_MOST {
+        return 0                            # card_init will ask for it, or there are too many
+    }
+    alloc row := card_row(card_count)
+    __memset(row, 0, CT_SIZE)
+    __poke64(row + CT_ENT, un)
+    __poke64(row + CT_DRIVER, card_usb)
+    card_count += 1
+    return 1
+}
+
+# It was pulled out. If it was in use, none is now, and sys/netd takes the next.
+proc card_remove(un) {
+    alloc row := card_of(un)
+    if row == 0 {
+        return 0
+    }
+    alloc n := __udiv(row - card_table, CT_SIZE)
+    if n == card_now {
+        card_stop()
+        card_now := -1
+    } elif n < card_now {
+        card_now -= 1
+    }
+    card_count -= 1
+    loop n < card_count {
+        __memcpy(card_row(n), card_row(n + 1), CT_SIZE)
+        n += 1
+    }
+    return 1
 }
 
 proc card_row(n) {
@@ -88,7 +133,9 @@ proc card_start(n, mac) {
     card_stop()
     alloc row := card_row(n)
     alloc d := __peek64(row + CT_DRIVER)
-    card_power(__peek64(row + CT_ENT))
+    if d != card_usb {
+        card_power(__peek64(row + CT_ENT))
+    }
     if __icall2(__peek64(d + CD_START), __peek64(row + CT_ENT), mac) == 0 {
         __poke64(row + CT_FAILED, 1)
         return 0
@@ -188,11 +235,15 @@ proc card_on_message(arg) {
 }
 
 alloc CARD_BY_MESSAGE   := -1
+alloc CARD_BY_USB       := -2
 
-# Ask for interrupts. Returns the line, CARD_BY_MESSAGE, or 0 when somebody has to look
+# Ask for interrupts. Returns the line, one of these two, or 0 when somebody has to look
 # for frames instead.
 proc card_irq_on() {
     alloc row := card_row(card_now)
+    if card_driver == card_usb {
+        return CARD_BY_USB
+    }
     alloc how := CARD_BY_MESSAGE
     if __peek64(row + CT_MSI) == 0 {
         how := __peek8(__peek64(row + CT_ENT) + PCI_OFF_IRQ)

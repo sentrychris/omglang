@@ -39,23 +39,33 @@ osn_wait() {
 
 # osn_peer <name> <card> <options> [arguments]: boot a machine with this network
 # card whose cable ends in tests/os-net/<name>.omg, and wait for that program to
-# finish.
+# finish. The card usb:<kind> is an adapter that tests/os-net/usb_adapter.omg imitates.
 osn_peer() {
-    local name="$1" card="$2" options="$3" run="$OSN_W/$1-$2" port peer qemu i
+    local name="$1" card="$2" options="$3" run="$OSN_W/$1-$2" port peer qemu i adapter="" cable
     shift 3
     timeout $((OSN_TIMEOUT * 4)) "$OSN_W/$name" "$@" > "$run.out" 2>&1 &
     peer=$!
     osn_wait "$run.out" '^port '
     port=$(sed -n 's/^port //p' "$run.out" | tr -d '\r')
+    cable=(-netdev "socket,id=n0,connect=127.0.0.1:$port" -device "$card,netdev=n0")
+    case "$card" in
+        usb-net*) cable=(-nic none -device qemu-xhci "${cable[@]}") ;;
+        usb:*)
+            "$OSN_W/usb_adapter" "${card#usb:}" "$port" > "$run.usb" 2>&1 &
+            adapter=$!
+            osn_wait "$run.usb" '^port '
+            port=$(sed -n 's/^port //p' "$run.usb" | tr -d '\r')
+            cable=(-nic none -device qemu-xhci -chardev "socket,id=u0,nodelay=on,host=127.0.0.1,port=$port" -device usb-redir,chardev=u0)
+            ;;
+    esac
     "$OSN_QEMU" -m 128M -display none -snapshot \
         -drive "format=raw,file=$OSN_W/omgos.img" -serial "file:$run.log" \
-        -fw_cfg "name=opt/omgos/cmdline,string=$options" \
-        -netdev "socket,id=n0,connect=127.0.0.1:$port" -device "$card,netdev=n0" \
+        -fw_cfg "name=opt/omgos/cmdline,string=$options" "${cable[@]}" \
         > "$run.qemu" 2>&1 &
     qemu=$!
     wait "$peer"
-    kill "$qemu" 2>/dev/null
-    wait "$qemu" 2>/dev/null
+    kill "$qemu" $adapter 2>/dev/null
+    wait "$qemu" $adapter 2>/dev/null
     return 0
 }
 
@@ -209,6 +219,74 @@ osn_deaf() {
     wait "$qemu"
 }
 osn_deaf &
+osn_jobs="$osn_jobs $!"
+
+# Adapters on USB: QEMU's own one, which speaks RNDIS too, and some that a program
+# imitates.
+osn_build=$("$OMG_NATIVE" --build tests/os-net/usb_adapter.omg "$OSN_W/usb_adapter" 2>&1)
+assert_contains "the adapter that is a program builds" "built:" "$osn_build"
+(osn_peer peer_ip usb-net "net=echo net=rndis") &
+osn_jobs="$osn_jobs $!"
+(osn_peer peer_tcp usb:ncm "net=echo") &
+osn_jobs="$osn_jobs $!"
+(osn_peer peer_frag usb:maker "net=echo") &
+osn_jobs="$osn_jobs $!"
+(osn_peer peer_ip usb:bad "net=echo") &
+osn_jobs="$osn_jobs $!"
+
+# osn_phone: a machine without a card gets its connection from a phone, whose own goes
+# away for a while. Then somebody plugs in an adapter and takes the phone away, and in the
+# end the adapter too. The phone's network is QEMU's, through a hub.
+osn_phone() {
+    local run="$OSN_W/phone" qemu phone port cable
+    trap '' PIPE
+    mkfifo "$run.mon"
+    cable=$((12000 + ($$ * 13 + RANDOM) % 7000))    # the peers take theirs above 20000
+    "$OSN_W/usb_adapter" rndis "$cable" > "$run.usb" 2>&1 &
+    phone=$!
+    osn_wait "$run.usb" '^port '
+    port=$(sed -n 's/^port //p' "$run.usb" | tr -d '\r')
+    "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/omgos.img" \
+        -serial "file:$run.log" -monitor stdio -nic none \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" -device qemu-xhci,id=usb \
+        -chardev "socket,id=u0,nodelay=on,host=127.0.0.1,port=$port" -device usb-redir,chardev=u0,id=phone \
+        -netdev user,id=n0 -netdev hubport,hubid=1,id=h0,netdev=n0 \
+        -netdev "socket,id=n1,listen=127.0.0.1:$cable" -netdev hubport,hubid=1,id=h1,netdev=n1 \
+        -netdev user,id=n2 < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    osn_wait "$run.log" '^\[NET\] address 10\.'
+    osn_type "ping 10.0.2.2"
+    osn_wait "$run.log" '^\[TERM\] 4 sent, '
+    kill -USR1 "$phone"
+    osn_wait "$run.log" '^\[NET\] address given up'
+    kill -USR1 "$phone"
+    osn_times 2 "$run.log" '^\[NET\] address 10\.'
+    # What is on its way fails, but nothing after that.
+    kill -USR2 "$phone"
+    osn_type "ping 10.0.2.2"
+    osn_times 2 "$run.log" '^\[TERM\] 4 sent, '
+    osn_wait "$run.usb" '^cleared 130'
+    osn_wait "$run.usb" '^cleared 2'
+    osn_type "ping 10.0.2.2 3"
+    osn_wait "$run.log" '^\[TERM\] 3 sent, '
+    echo "device_add usb-net,netdev=n2,id=adapter,mac=52:54:00:00:00:07" >&8
+    osn_times 2 "$run.log" 'network adapter$\|network adapter.$'
+    echo "device_del phone" >&8
+    osn_times 2 "$run.log" '^\[NET\] address given up'
+    osn_times 3 "$run.log" '^\[NET\] address 10\.'
+    osn_type "ping 10.0.2.2 2"
+    osn_wait "$run.log" '^\[TERM\] 2 sent, '
+    echo "device_del adapter" >&8
+    osn_times 3 "$run.log" '^\[NET\] address given up'
+    osn_type "net"
+    osn_wait "$run.log" '^\[TERM\] No network card'
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+    kill "$phone" 2>/dev/null
+}
+osn_phone &
 osn_jobs="$osn_jobs $!"
 
 # A web server on this computer, which the machine sees as 10.0.2.2.
@@ -641,6 +719,36 @@ osn_report peer_ip rtl8139
 
 section "OMG-OS: TCP with an Intel card for servers"
 osn_report peer_tcp igb
+
+section "OMG-OS: network adapters on USB, against the same hostile networks"
+osn_report peer_ip usb-net
+osn_report peer_tcp usb:ncm
+osn_report peer_frag usb:maker
+osn_report peer_ip usb:bad
+assert_eq "and an adapter finds nothing wrong with what it gets" "" \
+    "$(cat "$OSN_W"/*.usb | grep '^FAIL')"
+assert_eq "of two configurations it takes the one that follows the standard" "configuration 2" \
+    "$(grep '^configuration' "$OSN_W/peer_frag-usb:maker.usb" | tr -d '\r')"
+
+section "OMG-OS: a phone that shares its connection, and an adapter"
+assert_eq "the machine uses the phone, then the adapter, and in the end has none" \
+    "no supported card
+USB 0 port 5: Test adapter (rndis) (1209:0001), network adapter
+USB adapter (RNDIS) 52:54:00:12:34:56 irq=usb
+4 sent, 4 answered
+3 sent, 3 answered
+USB 0 port 6: RNDIS/QEMU USB Network Device (0525:A4A2), network adapter
+USB 0 port 5: Test adapter (rndis) (1209:0001), network adapter unplugged
+USB adapter (ECM) 40:54:00:00:00:07 irq=usb
+2 sent, 2 answered
+USB 0 port 6: RNDIS/QEMU USB Network Device (0525:A4A2), network adapter unplugged
+No network card that OMG-OS has a driver for." \
+    "$(tr -d '\r' < "$OSN_W/phone.log" | grep '^\[OMG-OS\] Network: \|network adapter\|answered\|No network card' \
+        | awk '/ 4 sent/ && seen++ { next } { print }' | sed 's/^\[[^ ]* //; s/^Network: //; s/, fastest.*//')"
+assert_eq "each network has given it an address, which it gives up with the network" "3 3" \
+    "$(grep -c '^\[NET\] address 10\.0\.2\.15 ' "$OSN_W/phone.log") $(grep -c '^\[NET\] address given up' "$OSN_W/phone.log")"
+assert_eq "the phone hears that the machine is still there" "1" "$(grep -c '^ok' "$OSN_W/phone.usb")"
+assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSN_W/phone.log")"
 
 section "OMG-OS: several network cards, and one that does not interrupt"
 osn_cards() { grep '^\[OMG-OS\] Network: \|^\[NET\] address fe80\|answered' "$OSN_W/$1.log" | tr -d '\r' | sed 's/^\[[^ ]* //; s/, fastest.*//; s/ irq=[0-9][0-9]*/ irq/'; }

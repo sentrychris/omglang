@@ -1,0 +1,802 @@
+# tools/os/kernel/usb_net.omg
+#
+# Network adapters on USB, and phones that share their connection. They follow one of
+# three standards for how frames go over USB:
+#
+#   ECM    each transfer is one frame
+#   NCM    each is a block of several, with a table of where they are
+#   RNDIS  Microsoft's: each frame has a header, and messages set the device up
+#          (usb_rndis.omg). Most Android phones speak it, newer ones speak NCM
+#
+# Some adapters have a configuration for the driver of their maker and a second one that
+# follows ECM or NCM, which is the one we take (usb_pick_config). One that knows only its
+# maker's own way has no driver here.
+#
+# Tested in QEMU with its own adapter (ECM and RNDIS), and with adapters that a program
+# imitates (tests/os-net/usb_adapter.omg). NOBODY HAS TRIED A REAL ADAPTER OR PHONE.
+#
+# The USB task takes an adapter on and keeps it going; from then on it receives all the
+# time. card.omg uses it like any other card. What arrives while another card is in use
+# is thrown away.
+
+alloc UN_ECM            := 1
+alloc UN_NCM            := 2
+alloc UN_RNDIS          := 3
+
+# === Records ================================================================
+
+alloc UN_DEV            := 0
+alloc UN_NEXT           := 8
+
+# What it says about itself (un_find).
+alloc UN_KIND           := 16
+alloc UN_COMM           := 24              # the interface for requests and news
+alloc UN_DATA           := 32              # the one for frames,
+alloc UN_ALT            := 40              # and which of its settings has endpoints
+alloc UN_IN             := 48              # what the controller calls the endpoints
+alloc UN_OUT            := 56
+alloc UN_NEWS           := 64              # 0: it has none for news
+alloc UN_IN_PACKET      := 72
+alloc UN_OUT_PACKET     := 80
+alloc UN_NEWS_PACKET    := 88
+alloc UN_IN_BURST       := 96
+alloc UN_OUT_BURST      := 104
+alloc UN_NEWS_EVERY     := 112
+alloc UN_MAC_AT         := 120             # which string is its address
+alloc UN_ABLE           := 128             # which requests an NCM adapter knows
+alloc UN_FOUND_SIZE     := 136
+
+alloc UN_MAC            := 136             # 6 bytes
+alloc UN_LINK           := 144
+alloc UN_HALTED         := 152             # endpoints that met an error, UN_BAD_*
+alloc UN_FAILS          := 160             # how often, with nothing good in between
+alloc UN_ASKED          := 168             # it has a message for us (RNDIS)
+alloc UN_IN_RING        := 176
+alloc UN_OUT_RING       := 208
+alloc UN_NEWS_RING      := 240
+alloc UN_PAGES          := 272             # one for each ring, the last also for news
+alloc UN_ROOM           := 280             # memory for what comes, and in it
+alloc UN_BUFS           := 288             # the first buffer, aligned to 64 KiB
+alloc UN_BUF_LEN        := 296
+alloc UN_PLACES         := 304             # how many there are
+alloc UN_RX_AT          := 312             # the one that is filled next
+alloc UN_ROUND          := 320             # counts how often UN_RX_AT began again
+alloc UN_TX_BUFS        := 328
+alloc UN_TX_NEXT        := 336
+alloc UN_TX_USED        := 344
+alloc UN_HEADER         := 352             # bytes in front of each frame that we send
+alloc UN_NDP            := 360             # NCM: where the table is in them
+alloc UN_SERIAL         := 368             # NCM: number of the block
+alloc UN_GOT            := 376             # for each buffer a u32: how much came
+alloc UN_SIZE           := 632
+
+alloc UN_PLACES_MOST    := 64
+alloc UN_NOTHING        := 0xFFFFFFFF      # in UN_GOT: not filled yet
+alloc UN_ROOM_LEN       := 131072
+alloc UN_ROOM_ALIGN     := 65536           # no transfer may cross such a border
+alloc UN_TX_MOST        := 64
+alloc UN_TX_BUF         := 2048
+alloc UN_NEWS_BUF       := 2048            # where in the last page the news comes to
+
+alloc UN_BAD_IN         := 1
+alloc UN_BAD_OUT        := 2
+alloc UN_BAD_NEWS       := 4
+alloc UN_FAILS_MOST     := 10
+
+alloc CDC_FILTER        := 0x43            # requests
+alloc CDC_NTB_ABOUT     := 0x80
+alloc CDC_NTB_FORMAT    := 0x84
+alloc CDC_NTB_SIZE      := 0x86
+alloc CDC_CRC_MODE      := 0x8A
+alloc CDC_WANTED        := 0x000E          # frames to us, to all, and to every group
+
+alloc NCM_BLOCK         := 0x484D434E      # "NCMH"
+alloc NCM_TABLE         := 0x304D434E      # "NCM0"
+alloc NCM_FRAMES_MOST   := 1024            # in one block, whatever it says
+alloc NCM_TABLES_MOST   := 32
+
+alloc un_first          := 0               # all adapters; the network's lock guards it
+alloc un_now            := 0               # the one in use, or 0
+
+# === What a Device Is =======================================================
+
+proc un_kind(cls, subclass, protocol) {
+    if cls == 2 and subclass == 0x06 { return UN_ECM }
+    if cls == 2 and subclass == 0x0D { return UN_NCM }
+    if cls == 2 and subclass == 0x02 and protocol == 0xFF { return UN_RNDIS }
+    if cls == 0xE0 and subclass == 0x01 and protocol == 0x03 { return UN_RNDIS }
+    if cls == 0xEF and subclass == 0x04 and protocol == 0x01 { return UN_RNDIS }
+    return 0
+}
+
+proc un_complete(un) {
+    return __peek64(un + UN_IN) != 0 and __peek64(un + UN_OUT) != 0
+}
+
+# An endpoint of the interface for news or of the one for frames. `burst` is how many
+# packets more it can take at once.
+proc un_endpoint(un, number, alt, d, burst) {
+    alloc address := __peek8(d + 2)
+    alloc endpoint := (address & 15) * 2
+    alloc packet := __peek16(d + 4) & 0x7FF
+    alloc kind := __peek8(d + 3) & 3
+    if endpoint == 0 or packet == 0 {
+        return 0
+    }
+    if number == __peek64(un + UN_COMM) and kind == 3 and (address & 0x80) != 0 {
+        __poke64(un + UN_NEWS, endpoint + 1)
+        __poke64(un + UN_NEWS_PACKET, packet)
+        __poke64(un + UN_NEWS_EVERY, __peek8(d + 6))
+        return 1
+    }
+    if number != __peek64(un + UN_DATA) or kind != 2 {
+        return 0
+    }
+    __poke64(un + UN_ALT, alt)
+    if (address & 0x80) != 0 {
+        __poke64(un + UN_IN, endpoint + 1)
+        __poke64(un + UN_IN_PACKET, packet)
+        __poke64(un + UN_IN_BURST, burst)
+    } else {
+        __poke64(un + UN_OUT, endpoint)
+        __poke64(un + UN_OUT_PACKET, packet)
+        __poke64(un + UN_OUT_BURST, burst)
+    }
+    return 1
+}
+
+# Look for an adapter in a configuration and note what it says. Returns its kind, or 0.
+proc un_find(un, config, length) {
+    alloc at := 0
+    alloc number := -1
+    alloc alt := 0
+    __memset(un + UN_KIND, 0, UN_FOUND_SIZE - UN_KIND)
+    loop at + 2 <= length {
+        alloc d := config + at
+        alloc size := __peek8(d)
+        if size < 2 or at + size > length {
+            break
+        }
+        alloc what := __peek8(d + 1)
+        alloc known := __peek64(un + UN_KIND) != 0
+        if what == 4 and size >= 9 {
+            if un_complete(un) {
+                break
+            }
+            number := __peek8(d + 2)
+            alt := __peek8(d + 3)
+            alloc kind := un_kind(__peek8(d + 5), __peek8(d + 6), __peek8(d + 7))
+            if kind != 0 and (known == 0 or number != __peek64(un + UN_COMM)) {
+                __memset(un + UN_KIND, 0, UN_FOUND_SIZE - UN_KIND)
+                __poke64(un + UN_KIND, kind)
+                __poke64(un + UN_COMM, number)
+                __poke64(un + UN_DATA, number + 1)
+            }
+            # Both endpoints have to be in the same setting.
+            __poke64(un + UN_IN, 0)
+            __poke64(un + UN_OUT, 0)
+        } elif what == 0x24 and size >= 5 and known != 0 and number == __peek64(un + UN_COMM) {
+            alloc about := __peek8(d + 2)
+            if about == 0x06 {
+                __poke64(un + UN_DATA, __peek8(d + 4))
+            }
+            if about == 0x0F and size >= 13 {
+                __poke64(un + UN_MAC_AT, __peek8(d + 3))
+            }
+            if about == 0x1A and size >= 6 {
+                __poke64(un + UN_ABLE, __peek8(d + 5))
+            }
+        } elif what == 5 and size >= 7 and known != 0 {
+            alloc burst := 0
+            if at + size + 6 <= length and __peek8(d + size + 1) == 0x30 {
+                burst := __peek8(d + size + 2) & 15
+            }
+            un_endpoint(un, number, alt, d, burst)
+        }
+        at += size
+    }
+    if un_complete(un) == 0 {
+        return 0
+    }
+    return __peek64(un + UN_KIND)
+}
+
+# How much we would like this configuration: 0 when there is no adapter in it. The
+# messages of RNDIS are the most trouble. (net=rndis is for the tests.)
+proc un_worth(config, length) {
+    alloc un := kcalloc(UN_SIZE)
+    if un == 0 {
+        return 0
+    }
+    alloc kind := un_find(un, config, length)
+    kfree(un)
+    if kind == 0 {
+        return 0
+    }
+    if (kind == UN_RNDIS) == (boot_opt("net=rndis") != 0) {
+        return 2
+    }
+    return 1
+}
+
+# === Setting One Up =========================================================
+
+proc un_buf(un) {
+    return __peek64(__peek64(__peek64(un + UN_DEV) + UD_HC) + HC_BUF) + USB_ANSWER
+}
+
+# A request of the class to the adapter.
+proc un_tell(un, request, value, length) {
+    return usb_control(__peek64(un + UN_DEV), 0x21, request, value, __peek64(un + UN_COMM), length, un_buf(un)) >= 0
+}
+
+# The address is in a string of 12 digits.
+proc un_read_mac(un) {
+    alloc buf := un_buf(un)
+    alloc which := __peek64(un + UN_MAC_AT)
+    alloc good := 0
+    if which != 0 and usb_descriptor(__peek64(un + UN_DEV), UD_TYPE_STRING | which, 0x0409, 255, buf) >= 26 {
+        good := 1
+        alloc i := 0
+        loop i < 6 {
+            alloc high := un_digit(__peek16(buf + 2 + i * 4))
+            alloc low := un_digit(__peek16(buf + 4 + i * 4))
+            if high < 0 or low < 0 {
+                good := 0
+            }
+            __poke8(un + UN_MAC + i, (high << 4) | low)
+            i += 1
+        }
+    }
+    return un_check_mac(un, good)
+}
+
+proc un_digit(ch) {
+    if ch >= 48 and ch <= 57 { return ch - 48 }
+    if ch >= 65 and ch <= 70 { return ch - 55 }
+    if ch >= 97 and ch <= 102 { return ch - 87 }
+    return -1
+}
+
+# An address that cannot be one is replaced by one that we make up (see vn_set_up).
+proc un_check_mac(un, good) {
+    alloc mac := un + UN_MAC
+    if good == 0 or (__peek8(mac) & 1) != 0 or (__peek64(mac) & 0xFFFFFFFFFFFF) == 0 {
+        __poke64(mac, rng_next() & 0xFFFFFFFFFFFF)
+        __poke8(mac, (__peek8(mac) & 0xFC) | 2)
+    }
+    return 1
+}
+
+# Agree with an NCM adapter on how blocks look. It has to be in setting 0 for that.
+proc un_ncm_start(un) {
+    alloc dev := __peek64(un + UN_DEV)
+    alloc buf := un_buf(un)
+    usb_control(dev, 1, UR_SET_SETTING, 0, __peek64(un + UN_DATA), 0, 0)
+    if usb_control(dev, 0xA1, CDC_NTB_ABOUT, 0, __peek64(un + UN_COMM), 28, buf) < 28 {
+        return 0
+    }
+    alloc formats := __peek16(buf + 2)
+    alloc in_most := __peek32(buf + 4)
+    alloc out_most := __peek32(buf + 16)
+    alloc divisor := max2(__peek16(buf + 20), 1)
+    alloc remainder := __peek16(buf + 22)
+    alloc align := max2(__peek16(buf + 24), 4)
+    # The short form of tables, and no checksums.
+    if (formats & 2) != 0 and un_tell(un, CDC_NTB_FORMAT, 0, 0) == 0 {
+        return 0
+    }
+    if (__peek64(un + UN_ABLE) & 0x10) != 0 {
+        un_tell(un, CDC_CRC_MODE, 0, 0)
+    }
+    if in_most > 16384 {
+        __poke64(buf, 16384)
+        if un_tell(un, CDC_NTB_SIZE, 0, 4) != 0 {
+            in_most := 16384
+        }
+    }
+    if in_most > UN_ROOM_ALIGN {
+        return 0
+    }
+    loop __peek64(un + UN_BUF_LEN) < in_most {
+        __poke64(un + UN_BUF_LEN, __peek64(un + UN_BUF_LEN) * 2)
+    }
+    # In front of each frame: 12 bytes about the block, the table, and what it takes to
+    # begin where the adapter wants it.
+    if align > 256 or divisor > 256 or remainder >= divisor {
+        return 0
+    }
+    alloc ndp := __udiv(12 + align - 1, align) * align
+    alloc header := ndp + 16
+    loop __umod(header, divisor) != remainder {
+        header += 1
+    }
+    __poke64(un + UN_NDP, ndp)
+    __poke64(un + UN_HEADER, header)
+    return header + ETH_MAX < min2(out_most, UN_TX_BUF)
+}
+
+proc un_set_up(un) {
+    alloc dev := __peek64(un + UN_DEV)
+    alloc kind := __peek64(un + UN_KIND)
+    alloc pages := dma_alloc(3 * PAGE_SIZE)
+    alloc room := dma_alloc(UN_ROOM_LEN + UN_ROOM_ALIGN)
+    alloc tx := dma_alloc(UN_TX_MOST * UN_TX_BUF)
+    __poke64(un + UN_PAGES, pages)
+    __poke64(un + UN_ROOM, room)
+    __poke64(un + UN_TX_BUFS, tx)
+    if pages == 0 or room == 0 or tx == 0 {
+        return 0
+    }
+    __poke64(un + UN_BUFS, phys_to_virt((virt_to_phys(room) + UN_ROOM_ALIGN - 1) & ~(UN_ROOM_ALIGN - 1)))
+    __poke64(un + UN_BUF_LEN, 2048)
+    # It has a cable until it says otherwise, except that NCM adapters always say so.
+    __poke64(un + UN_LINK, kind != UN_NCM or __peek64(un + UN_NEWS) == 0)
+    if kind == UN_RNDIS {
+        __poke64(un + UN_BUF_LEN, RN_MOST)
+        if rn_start(un) == 0 { return 0 }
+    } else {
+        un_read_mac(un)
+        if kind == UN_NCM and un_ncm_start(un) == 0 { return 0 }
+    }
+    alloc places := min2(__udiv(UN_ROOM_LEN, __peek64(un + UN_BUF_LEN)), UN_PLACES_MOST)
+    __poke64(un + UN_PLACES, places)
+    ring_reset(un + UN_IN_RING, pages, places + 1, 1)
+    ring_reset(un + UN_OUT_RING, pages + PAGE_SIZE, UN_TX_MOST + 2, 1)
+    ring_reset(un + UN_NEWS_RING, pages + 2 * PAGE_SIZE, 16, 1)
+    if usb_open(dev, __peek64(un + UN_IN), 6, __peek64(un + UN_IN_PACKET), __peek64(un + UN_IN_BURST), 0, un + UN_IN_RING, 0) == 0 {
+        return 0
+    }
+    if usb_open(dev, __peek64(un + UN_OUT), 2, __peek64(un + UN_OUT_PACKET), __peek64(un + UN_OUT_BURST), 0, un + UN_OUT_RING, 0) == 0 {
+        return 0
+    }
+    if __peek64(un + UN_NEWS) != 0 {
+        if usb_open_interrupt(dev, __peek64(un + UN_NEWS), __peek64(un + UN_NEWS_PACKET), __peek64(un + UN_NEWS_EVERY), un + UN_NEWS_RING) == 0 {
+            return 0
+        }
+    }
+    if __peek64(un + UN_ALT) != 0 and usb_control(dev, 1, UR_SET_SETTING, __peek64(un + UN_ALT), __peek64(un + UN_DATA), 0, 0) < 0 {
+        return 0
+    }
+    if kind == UN_RNDIS {
+        return rn_filter(un)
+    }
+    # Not all know this one, and those give us everything.
+    un_tell(un, CDC_FILTER, CDC_WANTED, 0)
+    return 1
+}
+
+# See if there is an adapter in the configuration that the device is in. Returns 1 when
+# it is in use, 0 when there is none, and -1 when it does not do as it should.
+proc un_add(dev, config, length) {
+    alloc un := kcalloc(UN_SIZE)
+    if un == 0 {
+        return -1
+    }
+    if un_find(un, config, length) == 0 {
+        kfree(un)
+        return 0
+    }
+    __poke64(un + UN_DEV, dev)
+    __poke64(dev + UD_NET, un)                  # from here on usb_free frees it
+    if un_set_up(un) == 0 {
+        return -1
+    }
+    __poke64(dev + UD_KIND, __peek64(dev + UD_KIND) | USB_IS_NET)
+    un_listen(un, UN_BAD_IN | UN_BAD_NEWS)
+    net_acquire()
+    __poke64(un + UN_NEXT, un_first)
+    un_first := un
+    card_add(un)
+    net_release()
+    return 1
+}
+
+# The adapter is gone. Wait until nobody is using it any more.
+proc un_forget(dev) {
+    alloc un := __peek64(dev + UD_NET)
+    if un == 0 {
+        return 0
+    }
+    net_acquire()
+    alloc at := 0
+    alloc u := un_first
+    loop u != 0 and u != un {
+        at := u
+        u := __peek64(u + UN_NEXT)
+    }
+    if u == un {
+        if at == 0 {
+            un_first := __peek64(un + UN_NEXT)
+        } else {
+            __poke64(at + UN_NEXT, __peek64(un + UN_NEXT))
+        }
+        card_remove(un)
+    }
+    net_release()
+    return 0
+}
+
+# Once the controller does not know it any more.
+proc un_free(dev) {
+    alloc un := __peek64(dev + UD_NET)
+    if un == 0 {
+        return 0
+    }
+    __poke64(dev + UD_NET, 0)
+    dma_free(__peek64(un + UN_PAGES), 3 * PAGE_SIZE)
+    dma_free(__peek64(un + UN_ROOM), UN_ROOM_LEN + UN_ROOM_ALIGN)
+    dma_free(__peek64(un + UN_TX_BUFS), UN_TX_MOST * UN_TX_BUF)
+    kfree(un)
+    return 1
+}
+
+# === Receiving ==============================================================
+#
+# The buffers are filled in turn, and the transfer at place n of the ring fills buffer n.
+# One place is always free, and UN_RX_AT is the one after it.
+
+# Give the controller one more buffer to fill. Interrupts are off.
+proc un_queue(un) {
+    alloc ring := un + UN_IN_RING
+    alloc place := __peek64(ring + XR_AT)
+    alloc size := __peek64(un + UN_BUF_LEN)
+    __poke32(un + UN_GOT + place * 4, UN_NOTHING)
+    trb_put(ring, virt_to_phys(__peek64(un + UN_BUFS) + place * size), size, (TRB_NORMAL << 10) | TRB_IOC)
+    return 0
+}
+
+proc un_queue_news(un) {
+    alloc page := __peek64(un + UN_PAGES) + 2 * PAGE_SIZE
+    trb_put(un + UN_NEWS_RING, virt_to_phys(page + UN_NEWS_BUF), __peek64(un + UN_NEWS_PACKET), (TRB_NORMAL << 10) | TRB_IOC)
+    return un_bell(un, __peek64(un + UN_NEWS))
+}
+
+proc un_bell(un, endpoint) {
+    alloc dev := __peek64(un + UN_DEV)
+    return xhci_ring_bell(__peek64(dev + UD_HC), __peek64(dev + UD_SLOT), endpoint)
+}
+
+# Start with the empty rings of these endpoints.
+proc un_listen(un, which) {
+    alloc flags := hal_irq_save()
+    if (which & UN_BAD_IN) != 0 {
+        __poke64(un + UN_RX_AT, 0)
+        __poke64(un + UN_ROUND, __peek64(un + UN_ROUND) + 1)
+        alloc n := 1
+        loop n < __peek64(un + UN_PLACES) {
+            un_queue(un)
+            n += 1
+        }
+        un_bell(un, __peek64(un + UN_IN))
+    }
+    if (which & UN_BAD_OUT) != 0 {
+        __poke64(un + UN_TX_USED, 0)
+        __poke64(un + UN_TX_NEXT, 0)
+    }
+    if (which & UN_BAD_NEWS) != 0 and __peek64(un + UN_NEWS) != 0 {
+        un_queue_news(un)
+    }
+    __poke64(un + UN_HALTED, __peek64(un + UN_HALTED) & ~which)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# An event for one of its endpoints. Interrupts are off. Returns 0 when it is not for one
+# of them.
+proc un_on_transfer(un, endpoint, trb, cc, left) {
+    alloc which := 0
+    if endpoint == __peek64(un + UN_IN)   { which := UN_BAD_IN }
+    if endpoint == __peek64(un + UN_OUT)  { which := UN_BAD_OUT }
+    if endpoint == __peek64(un + UN_NEWS) { which := UN_BAD_NEWS }
+    if which == 0 {
+        return 0
+    }
+    if cc != CC_OK and cc != CC_SHORT {
+        if cc < 26 or cc > 28 {                 # these say that we stopped it
+            __poke64(un + UN_HALTED, __peek64(un + UN_HALTED) | which)
+            usb_wanted := 1
+            sched_wake(CHAN_USB)
+        }
+        return 1
+    }
+    if which == UN_BAD_NEWS {
+        un_heard(un, __peek64(un + UN_NEWS_PACKET) - left)
+        un_queue_news(un)
+        return 1
+    }
+    __poke64(un + UN_FAILS, 0)
+    if which == UN_BAD_OUT {
+        if __peek64(un + UN_TX_USED) > 0 {
+            __poke64(un + UN_TX_USED, __peek64(un + UN_TX_USED) - 1)
+        }
+        return 1
+    }
+    alloc place := __lsr(trb - virt_to_phys(__peek64(un + UN_IN_RING + XR_TRBS)), 4)
+    if place < 0 or place >= __peek64(un + UN_PLACES) {
+        return 1
+    }
+    __poke32(un + UN_GOT + place * 4, __peek64(un + UN_BUF_LEN) - left)
+    if un == un_now {
+        net_on_irq()
+    } else {
+        un_take(un, 0)
+    }
+    return 1
+}
+
+# News: a cable, or a message that we should fetch.
+proc un_heard(un, nbytes) {
+    alloc news := __peek64(un + UN_PAGES) + 2 * PAGE_SIZE + UN_NEWS_BUF
+    if nbytes < 8 {
+        return 0
+    }
+    if __peek64(un + UN_KIND) == UN_RNDIS {
+        __poke64(un + UN_ASKED, 1)
+        usb_wanted := 1
+        return sched_wake(CHAN_USB)
+    }
+    if __peek16(news) == 0x00A1 {
+        __poke64(un + UN_LINK, __peek16(news + 2) != 0)
+    }
+    return 0
+}
+
+# Give every frame in the buffers that are full to `sink`, or to nobody if it is 0, and
+# the buffers back to the controller. One caller at a time. Returns how many buffers.
+proc un_take(un, sink) {
+    alloc round := __peek64(un + UN_ROUND)
+    alloc places := __peek64(un + UN_PLACES)
+    alloc seen := 0
+    loop seen < places {
+        alloc place := __peek64(un + UN_RX_AT)
+        alloc got := __peek32(un + UN_GOT + place * 4)
+        if got == UN_NOTHING {
+            break
+        }
+        if sink != 0 {
+            un_unpack(un, __peek64(un + UN_BUFS) + place * __peek64(un + UN_BUF_LEN), got, sink)
+        }
+        alloc flags := hal_irq_save()
+        # The USB task may have started it anew, or be about to.
+        alloc same := __peek64(un + UN_ROUND) == round and (__peek64(un + UN_HALTED) & UN_BAD_IN) == 0
+        if same != 0 {
+            __poke32(un + UN_GOT + place * 4, UN_NOTHING)
+            __poke64(un + UN_RX_AT, __umod(place + 1, places))
+            un_queue(un)
+        }
+        hal_irq_restore(flags)
+        if same == 0 {
+            break
+        }
+        seen += 1
+    }
+    if seen > 0 {
+        un_bell(un, __peek64(un + UN_IN))
+    }
+    return seen
+}
+
+# === Frames in a Transfer ===================================================
+
+proc un_unpack(un, buf, got, sink) {
+    alloc kind := __peek64(un + UN_KIND)
+    if kind == UN_RNDIS { return rn_unpack(un, buf, got, sink) }
+    if kind == UN_NCM   { return un_ncm_unpack(un, buf, got, sink) }
+    if got == 0 {
+        return 0                                # the end of a frame of only full packets
+    }
+    return un_frame(un, buf, got, sink)
+}
+
+# One frame. Some adapters give us all that they hear.
+proc un_frame(un, frame, len, sink) {
+    if len < 14 or len > 1518 {
+        net_rx_errors += 1
+        return 0
+    }
+    if (__peek8(frame) & 1) != 0 or __memcmp(frame, un + UN_MAC, 6) == 0 {
+        __icall2(sink, frame, len)
+    }
+    return 1
+}
+
+# A block begins with 12 bytes that say where its first table is. A table has 8 bytes,
+# in them where the next one is, and then place and length of each frame up to a 0. The
+# adapter may be anything, so nothing of it is believed.
+proc un_ncm_unpack(un, buf, got, sink) {
+    if got < 28 or __peek32(buf) != NCM_BLOCK {
+        net_rx_errors += got != 0
+        return 0
+    }
+    alloc table := __peek16(buf + 10)
+    alloc tables := 0
+    alloc frames := 0
+    loop table != 0 and tables < NCM_TABLES_MOST {
+        if table < 12 or table + 16 > got or __peek32(buf + table) != NCM_TABLE {
+            net_rx_errors += 1
+            return 0
+        }
+        alloc end := min2(table + __peek16(buf + table + 4), got)
+        alloc at := table + 8
+        loop at + 4 <= end and frames < NCM_FRAMES_MOST {
+            alloc where := __peek16(buf + at)
+            alloc len := __peek16(buf + at + 2)
+            if where == 0 or len == 0 {
+                break
+            }
+            if where + len > got {
+                net_rx_errors += 1
+                return 0
+            }
+            un_frame(un, buf + where, len, sink)
+            frames += 1
+            at += 4
+        }
+        table := __peek16(buf + table + 6)
+        tables += 1
+    }
+    return 1
+}
+
+# What goes in front of a frame that we send: a block with this one frame.
+proc un_ncm_header(un, buf, len, total) {
+    alloc ndp := __peek64(un + UN_NDP)
+    alloc serial := __peek64(un + UN_SERIAL)
+    __poke64(un + UN_SERIAL, serial + 1)
+    __memset(buf, 0, __peek64(un + UN_HEADER))
+    __poke32(buf, NCM_BLOCK)
+    __poke16(buf + 4, 12)
+    __poke16(buf + 6, serial & 0xFFFF)
+    __poke16(buf + 8, total)
+    __poke16(buf + 10, ndp)
+    __poke32(buf + ndp, NCM_TABLE)
+    __poke16(buf + ndp + 4, 16)
+    __poke16(buf + ndp + 8, __peek64(un + UN_HEADER))
+    __poke16(buf + ndp + 10, len)
+    return 0
+}
+
+# === The Card in Use (card.omg) =============================================
+
+proc un_driver(d) {
+    __poke64(d + CD_MODEL, un_model_omg)
+    __poke64(d + CD_START, un_start)
+    __poke64(d + CD_STOP, un_stop)
+    __poke64(d + CD_LISTEN, un_nothing)
+    __poke64(d + CD_ON_IRQ, un_nothing)
+    __poke64(d + CD_LINK_UP, un_link_up)
+    __poke64(d + CD_HAS_ROOM, un_has_room)
+    __poke64(d + CD_SEND, un_send)
+    __poke64(d + CD_FLUSH, un_flush)
+    __poke64(d + CD_POLL, un_poll)
+    return 0
+}
+
+proc un_model_omg(un) {
+    alloc kind := __peek64(un + UN_KIND)
+    if kind == UN_ECM { return "USB adapter (ECM)" }
+    if kind == UN_NCM { return "USB adapter (NCM)" }
+    return "USB adapter (RNDIS)"
+}
+
+# The controller interrupts for it, and xhci.omg calls un_on_transfer.
+proc un_nothing() {
+    return 0
+}
+
+proc un_start(un, mac) {
+    __memcpy(mac, un + UN_MAC, 6)
+    alloc flags := hal_irq_save()
+    un_take(un, 0)
+    un_now := un
+    hal_irq_restore(flags)
+    return 1
+}
+
+proc un_stop() {
+    un_now := 0
+    return 1
+}
+
+proc un_link_up() {
+    return un_now != 0 and __peek64(un_now + UN_LINK) != 0 and __peek64(un_now + UN_FAILS) < UN_FAILS_MOST
+}
+
+proc un_has_room(frames) {
+    if un_now == 0 or (__peek64(un_now + UN_HALTED) & UN_BAD_OUT) != 0 {
+        return 0
+    }
+    return __peek64(un_now + UN_TX_USED) + frames <= UN_TX_MOST
+}
+
+# Put one frame where the controller finds it with the next un_flush. It is copied, so
+# the caller can reuse its memory at once.
+proc un_send(frame, len) {
+    if len < 14 or len > ETH_MAX {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    if un_has_room(1) == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc un := un_now
+    alloc place := __peek64(un + UN_TX_NEXT)
+    alloc buf := __peek64(un + UN_TX_BUFS) + place * UN_TX_BUF
+    alloc header := __peek64(un + UN_HEADER)
+    alloc total := header + len
+    __memcpy(buf + header, frame, len)
+    if __umod(total, __peek64(un + UN_OUT_PACKET)) == 0 {
+        # A transfer ends with a packet that is not full. An empty one would do, but not
+        # all devices can take one, and nobody minds one byte more.
+        __poke8(buf + total, 0)
+        total += 1
+    }
+    if __peek64(un + UN_KIND) == UN_RNDIS { rn_header(buf, len, total) }
+    if __peek64(un + UN_KIND) == UN_NCM   { un_ncm_header(un, buf, len, total) }
+    trb_put(un + UN_OUT_RING, virt_to_phys(buf), total, (TRB_NORMAL << 10) | TRB_IOC)
+    __poke64(un + UN_TX_NEXT, __umod(place + 1, UN_TX_MOST))
+    __poke64(un + UN_TX_USED, __peek64(un + UN_TX_USED) + 1)
+    hal_irq_restore(flags)
+    return 1
+}
+
+proc un_flush() {
+    if un_now == 0 {
+        return 0
+    }
+    return un_bell(un_now, __peek64(un_now + UN_OUT))
+}
+
+proc un_poll(sink) {
+    if un_now == 0 {
+        return 0
+    }
+    alloc seen := un_take(un_now, sink)
+    if seen == __peek64(un_now + UN_PLACES) {
+        net_work := 1                           # there may be more: come back at once
+    }
+    return seen
+}
+
+# === Putting Things Right ===================================================
+
+# What the USB task does for an adapter now and then: start the endpoints again that met
+# an error, and fetch messages.
+proc un_look_after(dev) {
+    alloc un := __peek64(dev + UD_NET)
+    if un == 0 {
+        return 0
+    }
+    alloc bad := __peek64(un + UN_HALTED)
+    if bad != 0 and __peek64(un + UN_FAILS) < UN_FAILS_MOST {
+        __poke64(un + UN_FAILS, __peek64(un + UN_FAILS) + 1)
+        if __peek64(un + UN_FAILS) == UN_FAILS_MOST {
+            usb_say(dev, " keeps failing and is not used any more")
+            return 0
+        }
+        if (bad & UN_BAD_IN) != 0   { un_again(un, UN_BAD_IN, __peek64(un + UN_IN), un + UN_IN_RING) }
+        if (bad & UN_BAD_OUT) != 0  { un_again(un, UN_BAD_OUT, __peek64(un + UN_OUT), un + UN_OUT_RING) }
+        if (bad & UN_BAD_NEWS) != 0 { un_again(un, UN_BAD_NEWS, __peek64(un + UN_NEWS), un + UN_NEWS_RING) }
+    }
+    if __peek64(un + UN_ASKED) != 0 {
+        __poke64(un + UN_ASKED, 0)
+        rn_fetch(un)
+    }
+    return 1
+}
+
+# While an endpoint is in UN_HALTED, nobody else touches its ring.
+proc un_again(un, which, endpoint, ring) {
+    alloc dev := __peek64(un + UN_DEV)
+    usb_endpoint_command(dev, TRB_RESET_EP, endpoint, 0)
+    if usb_control(dev, 2, UR_CLEAR, 0, ((endpoint & 1) << 7) | __lsr(endpoint, 1), 0, 0) < 0 {
+        return 0
+    }
+    ring_reset(ring, __peek64(ring + XR_TRBS), __peek64(ring + XR_SIZE), 1)
+    if usb_endpoint_command(dev, TRB_MOVE_EP, endpoint, ring_next(ring)) != CC_OK {
+        return 0
+    }
+    return un_listen(un, which)
+}

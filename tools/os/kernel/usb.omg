@@ -3,8 +3,8 @@
 # USB devices: what happens between plugging one in and using it. A task,
 # sys/usbd, looks after every port of every xHCI controller and every hub. It
 # gives a new device an address, asks what it is, and hands keyboards and mice
-# to usb_hid.omg and sticks to usb_disk.omg. When a device is pulled out, the task
-# takes it apart again.
+# to usb_hid.omg, sticks to usb_disk.omg and network adapters to usb_net.omg.
+# When a device is pulled out, the task takes it apart again.
 #
 # Only that task gives commands and makes control transfers, so there is nothing
 # to lock. The events come in through interrupts (xhci.omg). Before
@@ -23,6 +23,7 @@ alloc UR_CLEAR         := 1
 alloc UR_SET           := 3
 alloc UR_DESCRIPTOR    := 6
 alloc UR_CONFIGURE     := 9
+alloc UR_SET_SETTING   := 11            # of an interface
 
 alloc UD_TYPE_DEVICE   := 0x0100
 alloc UD_TYPE_CONFIG   := 0x0200
@@ -67,7 +68,8 @@ alloc UD_ENDPOINTS     := 168           # what usb_hid.omg reads from
 alloc UD_NAME          := 176           # 48 bytes with the NUL
 alloc UD_FAILED        := 224           # interfaces that should work but do not
 alloc UD_DISK          := 232           # what usb_disk.omg keeps, or 0
-alloc UD_SIZE          := 240
+alloc UD_NET           := 240           # and usb_net.omg
+alloc UD_SIZE          := 248
 
 alloc UD_NAME_MAX      := 48
 
@@ -75,6 +77,7 @@ alloc USB_IS_HUB       := 1
 alloc USB_IS_KEYBOARD  := 2
 alloc USB_IS_POINTER   := 4
 alloc USB_IS_DISK      := 8
+alloc USB_IS_NET       := 16
 
 alloc USB_REFUSED      := 1             # in a table of devices: one that failed
 alloc USB_LIMIT_US     := 2_000_000
@@ -120,6 +123,10 @@ proc usb_on_transfer(dev, endpoint, trb, cc, left) {
             if endpoint == __peek64(us + US_IN) or endpoint == __peek64(us + US_OUT) {
                 return usb_disk_on_transfer(us, trb, cc)
             }
+        }
+        alloc un := __peek64(dev + UD_NET)
+        if un != 0 and un_on_transfer(un, endpoint, trb, cc, left) != 0 {
+            return 0
         }
         return hid_on_transfer(dev, endpoint, trb, cc, left)
     }
@@ -250,7 +257,7 @@ proc usb_input_give(dev, kind, which) {
 proc usb_open_interrupt(dev, endpoint, packet, interval, ring) {
     # The interval is a power of two of 1/8 ms. Slow devices give theirs in ms.
     alloc exponent := interval - 1
-    if __peek64(dev + UD_SPEED) != USB_HIGH {
+    if __peek64(dev + UD_SPEED) < USB_HIGH {
         exponent := 3
         loop exponent < 10 and (2 << exponent) <= interval * 8 {
             exponent += 1
@@ -295,6 +302,7 @@ proc usb_free(dev) {
     hid_forget(dev)
     hal_irq_restore(flags)
     usb_disk_forget(dev)
+    un_forget(dev)
     if slot != 0 {
         if xhci_command(hc, 0, 0, (TRB_FREE_SLOT << 10) | (slot << 24)) != CC_OK {
             xhci_quiet(hc)                      # it may still use what we free here
@@ -303,6 +311,7 @@ proc usb_free(dev) {
     }
     hid_free(dev)
     usb_disk_free(dev)
+    un_free(dev)
     dma_free(__peek64(dev + UD_CTX), PAGE_SIZE)
     dma_free(__peek64(dev + UD_RING + XR_TRBS), PAGE_SIZE)
     if __peek64(dev + UD_PORT_DEV) != 0 {
@@ -500,6 +509,37 @@ proc usb_hub_start(dev) {
     return 1
 }
 
+# Read one of the device's configurations. Returns how much of it there is, or 0.
+proc usb_read_config(dev, index, buf) {
+    if usb_descriptor(dev, UD_TYPE_CONFIG | index, 0, 9, buf) < 9 {
+        return 0
+    }
+    alloc length := min2(__peek16(buf + 2), USB_CONFIG_MOST)
+    length := usb_descriptor(dev, UD_TYPE_CONFIG | index, 0, length, buf)
+    if length < 9 {
+        return 0
+    }
+    return length
+}
+
+# Nearly all devices have one configuration. With network adapters the first can be for
+# the driver of their maker, and a later one for everybody.
+proc usb_pick_config(dev, count, buf) {
+    alloc best := 0
+    alloc most := 0
+    alloc i := 0
+    loop count > 1 and i < count and i < 8 {
+        alloc length := usb_read_config(dev, i, buf)
+        alloc worth := un_worth(buf, length)
+        if worth > most {
+            most := worth
+            best := i
+        }
+        i += 1
+    }
+    return best
+}
+
 # Find out what a device is and start using it.
 proc usb_configure(dev) {
     alloc hc := __peek64(dev + UD_HC)
@@ -510,16 +550,10 @@ proc usb_configure(dev) {
     alloc cls := __peek8(buf + 4)
     __poke64(dev + UD_VENDOR, __peek16(buf + 8))
     __poke64(dev + UD_PRODUCT, __peek16(buf + 10))
+    alloc configs := __peek8(buf + 17)
     usb_read_name(dev, __peek8(buf + 15))
-    if usb_descriptor(dev, UD_TYPE_CONFIG, 0, 9, buf) < 9 {
-        return 0
-    }
-    alloc length := __peek16(buf + 2)
-    if length > USB_CONFIG_MOST {
-        length := USB_CONFIG_MOST
-    }
-    length := usb_descriptor(dev, UD_TYPE_CONFIG, 0, length, buf)
-    if length < 9 or usb_control(dev, 0, UR_CONFIGURE, __peek8(buf + 5), 0, 0, 0) < 0 {
+    alloc length := usb_read_config(dev, usb_pick_config(dev, configs, buf), buf)
+    if length == 0 or usb_control(dev, 0, UR_CONFIGURE, __peek8(buf + 5), 0, 0, 0) < 0 {
         return 0
     }
     if cls == 9 {
@@ -529,6 +563,9 @@ proc usb_configure(dev) {
         return 1
     }
     usb_take_interfaces(dev, buf, length)
+    if un_add(dev, buf, length) < 0 {
+        __poke64(dev + UD_FAILED, __peek64(dev + UD_FAILED) + 1)
+    }
     return 1
 }
 
@@ -768,6 +805,7 @@ proc usb_look_after(hc) {
                 port += 1
             }
             hid_look_after(dev)
+            un_look_after(dev)
             if __peek64(dev + UD_DISK) != 0 {
                 usb_disk_look_after(__peek64(dev + UD_DISK))
             }
@@ -850,6 +888,7 @@ proc usb_describe(dev, buf, max_len) {
     if (kind & USB_IS_KEYBOARD) != 0 { cstr_cat_omg(buf, ", keyboard", max_len) }
     if (kind & USB_IS_POINTER) != 0 { cstr_cat_omg(buf, ", mouse", max_len) }
     if (kind & USB_IS_DISK) != 0 { cstr_cat_omg(buf, ", disk", max_len) }
+    if (kind & USB_IS_NET) != 0 { cstr_cat_omg(buf, ", network adapter", max_len) }
     if kind == 0 { cstr_cat_omg(buf, ", not used", max_len) }
     return 0
 }

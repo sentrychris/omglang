@@ -112,9 +112,25 @@ The kernel drives these cards. Each is tested in QEMU on every pull request; non
 | Intel I210, I211, I350, I354, 82575, 82580 | Servers and better boards |
 | Intel 82571, 82572, 82573, 82583 | Older cards and boards |
 
-There is no driver for the cards with 2.5 Gbit/s (Realtek RTL8125, Intel I225 and I226), for wireless ones, or for adapters on USB.
+There is no driver for the cards with 2.5 Gbit/s (Realtek RTL8125, Intel I225 and I226) or for wireless ones.
 
-If there are several cards, one is used at a time: the first that has a cable in it. When that is pulled out, the others are tried after five seconds. `net` says which one it is.
+#### Network adapters on USB, and phones
+
+An adapter can be plugged in and pulled out while the system runs, and so can a phone that shares its connection (on Android the setting is called USB tethering). It has to be on an xHCI controller, directly or behind a hub, and to follow one of the standards for this:
+
+| Standard | Who follows it |
+| -------- | -------------- |
+| CDC ECM | Adapters; some have it as a second configuration next to one for the driver of their maker, and then it is chosen |
+| CDC NCM | Adapters for USB 3, newer Android phones |
+| RNDIS | Most Android phones |
+
+`lsusb` shows whether it is taken for a `network adapter`. If it is `not used`, it knows only its maker's own way, and there is no driver for that. An iPhone does not work, because Apple has a way of its own too.
+
+**Nobody has tried a real adapter or phone.** The tests use QEMU's adapter (`-device qemu-xhci -netdev user,id=n0 -device usb-net,netdev=n0`), which speaks ECM and RNDIS, and a program that imitates others: NCM with USB 3, one with two configurations, a phone, and one that sends nonsense. Please tell us how it goes with yours.
+
+#### Several cards
+
+If there are several cards, one is used at a time: the first that has a cable in it. When that is pulled out, the others are tried after five seconds, and at once when it was an adapter on USB and is gone. An adapter that is plugged in while another card has a cable waits for its turn. `net` says which one is in use.
 
 Cards on PCI Express interrupt by message (MSI), because what UEFI says about interrupt lines is often nothing at all. If a card's interrupts do not arrive, the kernel notices, says so on COM1, and looks at the card a hundred times a second.
 
@@ -174,6 +190,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
 | [`tools/os/kernel/usb_hid.omg`](kernel/usb_hid.omg) | USB keyboards (boot protocol, key repeat, Caps Lock light) and mice and tablets (from their report descriptors) |
 | [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, and being pulled out |
+| [`tools/os/kernel/usb_net.omg`](kernel/usb_net.omg) | Network adapters on USB and phones that share their connection: which standard one follows (ECM, NCM or RNDIS), its transfers, news about its cable, and putting right what went wrong |
+| [`tools/os/kernel/usb_rndis.omg`](kernel/usb_rndis.omg) | The messages of RNDIS, which phones want to be set up with |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
 | [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |

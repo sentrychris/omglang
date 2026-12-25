@@ -1,0 +1,174 @@
+# tools/os/kernel/usb_rndis.omg
+#
+# RNDIS, Microsoft's way to have a network card on USB (their document MS-RNDIS). Most
+# Android phones speak it when they share their connection. Besides the frames, which
+# usb_net.omg moves, there are messages: a request goes to the device as the data of a
+# control transfer, and another one fetches the answer. All of them are made of 32-bit
+# words, and begin with what they are, their length and a number that the answer repeats.
+
+alloc RN_FRAME          := 1
+alloc RN_START          := 2
+alloc RN_QUERY          := 4
+alloc RN_SET            := 5
+alloc RN_NEWS           := 7
+alloc RN_KEEPALIVE      := 8
+alloc RN_DONE           := 0x80000000      # in the answer to one of these
+
+alloc RN_ABOUT_MAC      := 0x01010101      # what to query or set
+alloc RN_ABOUT_LINK     := 0x00010114      # 0: there is a connection
+alloc RN_ABOUT_FILTER   := 0x0001010E
+alloc RN_WANTED         := 0x0D            # frames to us, to all, and to every group
+
+alloc RN_LINK_UP        := 0x4001000B      # news
+alloc RN_LINK_DOWN      := 0x4001000C
+
+alloc RN_MOST           := 16384           # so much it may send at once
+alloc RN_HEADER         := 44              # in front of each frame
+alloc RN_TRIES          := 100             # ticks to wait for an answer
+
+alloc rn_serial         := 0
+
+# Fetch a message, which can also be news. Returns its length, or 0.
+proc rn_get(un, buf) {
+    alloc got := usb_control(__peek64(un + UN_DEV), 0xA1, 1, 0, __peek64(un + UN_COMM), 1024, buf)
+    if got < 12 or __peek32(buf + 4) > got {
+        return 0
+    }
+    alloc what := __peek32(buf)
+    if what == RN_NEWS {
+        alloc news := __peek32(buf + 8)
+        if news == RN_LINK_UP   { __poke64(un + UN_LINK, 1) }
+        if news == RN_LINK_DOWN { __poke64(un + UN_LINK, 0) }
+    } elif what == RN_KEEPALIVE {
+        # It wants to know if we are still here. The number stays as it is.
+        __poke32(buf, RN_KEEPALIVE | RN_DONE)
+        __poke32(buf + 4, 16)
+        __poke32(buf + 12, 0)
+        un_tell(un, 0, 0, 16)
+    }
+    return got
+}
+
+# When it says that it has messages, and nobody has asked for one.
+proc rn_fetch(un) {
+    alloc n := 0
+    loop n < 16 and rn_get(un, un_buf(un)) != 0 {
+        n += 1
+    }
+    return n
+}
+
+# Send the message in un_buf and wait for the answer, which takes its place. Returns its
+# length, or 0 when none comes or the device refuses.
+proc rn_ask(un, what, length) {
+    alloc buf := un_buf(un)
+    rn_serial += 1
+    __poke32(buf, what)
+    __poke32(buf + 4, length)
+    __poke32(buf + 8, rn_serial)
+    if un_tell(un, 0, 0, length) == 0 {
+        return 0
+    }
+    alloc tries := 0
+    loop tries < RN_TRIES {
+        alloc got := rn_get(un, buf)
+        if got >= 16 and __peek32(buf) == (what | RN_DONE) and __peek32(buf + 8) == (rn_serial & 0xFFFFFFFF) {
+            if __peek32(buf + 12) != 0 {
+                return 0
+            }
+            return got
+        }
+        # News may be in front of it.
+        if got == 0 { usb_sleep(1) }
+        tries += 1
+    }
+    return 0
+}
+
+# Ask about something. The answer is copied to `to` if it has `length` bytes.
+proc rn_query(un, about, to, length) {
+    alloc buf := un_buf(un)
+    # Some devices want room for the answer in the question.
+    __memset(buf, 0, 28 + 48)
+    __poke32(buf + 12, about)
+    __poke32(buf + 16, 48)
+    __poke32(buf + 20, 20)
+    alloc got := rn_ask(un, RN_QUERY, 28 + 48)
+    if got < 24 or __peek32(buf + 16) < length or 8 + __peek32(buf + 20) + length > got {
+        return 0
+    }
+    __memcpy(to, buf + 8 + __peek32(buf + 20), length)
+    return 1
+}
+
+# Say hello, and learn the address. Returns 0 when the device does not play along.
+proc rn_start(un) {
+    alloc buf := un_buf(un)
+    __memset(buf, 0, 24)
+    __poke32(buf + 12, 1)                       # version 1.0
+    __poke32(buf + 20, RN_MOST)
+    if rn_ask(un, RN_START, 24) < 44 {
+        return 0
+    }
+    # It has to be Ethernet, and to take our longest frame.
+    if __peek32(buf + 28) != 0 or __peek32(buf + 36) < RN_HEADER + ETH_MAX + 1 {
+        return 0
+    }
+    un_check_mac(un, rn_query(un, RN_ABOUT_MAC, un + UN_MAC, 6))
+    alloc link := kcalloc(8)
+    if link != 0 {
+        if rn_query(un, RN_ABOUT_LINK, link, 4) != 0 {
+            __poke64(un + UN_LINK, __peek32(link) == 0)
+        }
+        kfree(link)
+    }
+    __poke64(un + UN_HEADER, RN_HEADER)
+    return 1
+}
+
+# Which frames we want. The device sends none before it knows.
+proc rn_filter(un) {
+    alloc buf := un_buf(un)
+    __memset(buf, 0, 32)
+    __poke32(buf + 12, RN_ABOUT_FILTER)
+    __poke32(buf + 16, 4)
+    __poke32(buf + 20, 20)
+    __poke32(buf + 28, RN_WANTED)
+    return rn_ask(un, RN_SET, 32) != 0
+}
+
+# === Frames =================================================================
+
+# The message is as long as the transfer, also where that has a byte that says nothing at
+# its end: QEMU's adapter takes such a byte for the beginning of the next message.
+proc rn_header(buf, len, total) {
+    __memset(buf, 0, RN_HEADER)
+    __poke32(buf, RN_FRAME)
+    __poke32(buf + 4, total)
+    __poke32(buf + 8, RN_HEADER - 8)
+    __poke32(buf + 12, len)
+    return 0
+}
+
+# Several can come at once. Nothing that the device says about them is believed.
+proc rn_unpack(un, buf, got, sink) {
+    alloc at := 0
+    loop at + RN_HEADER <= got {
+        alloc length := __peek32(buf + at + 4)
+        if length < RN_HEADER or at + length > got {
+            net_rx_errors += 1
+            return 0
+        }
+        alloc where := 8 + __peek32(buf + at + 8)
+        alloc len := __peek32(buf + at + 12)
+        if __peek32(buf + at) == RN_FRAME {
+            if where + len > length {
+                net_rx_errors += 1
+                return 0
+            }
+            un_frame(un, buf + at + where, len, sink)
+        }
+        at += length
+    }
+    return 1
+}
