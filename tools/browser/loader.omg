@@ -1,0 +1,360 @@
+;;;omg
+
+# tools/browser/loader.omg
+#
+# Finds the modules that scripts name: `import "./a.js"`, `import("a")`,
+# <script type="module">. What a module is, and in which order they run,
+# is known to js/lib_module.omg; this file knows where they are, reads each
+# once for the page, and reads what they need.
+#
+# A page can say in an import map (<script type="importmap">) what names
+# without an address stand for.
+
+import "js/core.omg" as c
+import "js/engine.omg" as js
+import "js/lib_module.omg" as module
+import "../../std/json.omg" as json
+import "../../std/list.omg" as list
+import "url.omg" as url
+import "site.omg" as site
+import "util.omg" as u
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc throw_type := X["throw_type"]
+alloc caught := X["caught"]
+alloc get := X["get"]
+alloc call := X["call"]
+alloc new_object := X["new_object"]
+alloc put := X["put"]
+
+# How a script is fetched: proc(address, who, more), which gives what
+# net.fetch() does. `who` is the element that wants it, or something with as
+# much of one as the rules of the page ask for (see heir()).
+alloc fetch := false
+alloc say := false                   # proc(text): something for the console
+
+# Every text read, by its type and address: {no: its module, or -1, error:
+# [what is wrong with it] or false, to: [address, type] for each that it
+# names, address, who}. false: there is none.
+alloc known := {}
+
+# What the import maps say: names -> address, or none for a name that is not
+# to be used; the same for the modules under an address; the checksums of
+# what is at an address.
+alloc names := {}
+alloc scopes := {}
+alloc sums := {}
+# Which text asks: what it is known by -> {base: its address, or the page's, who: as
+# for heir()}.
+alloc askers := {}
+alloc asked := []                    # [name, address or none, by whom]: too late to change these
+
+proc begin(how, tell) {
+    fetch := how
+    say := tell
+    known := {}
+    names := {}
+    scopes := {}
+    sums := {}
+    askers := {}
+    asked := []
+}
+
+# --- names ----------------------------------------------------------------------------
+
+# The address that `name` spells out in a text from `base`, or none.
+proc spelled(name, base) {
+    if u.starts_with(name, "/") or u.starts_with(name, "./") or u.starts_with(name, "../") {
+        alloc to := url.resolve(base, name)
+        return to == "" ? none : to
+    }
+    alloc p := url.scheme_len(name) > 0 ? url.parse(name) : false
+    return p == false ? none : url.to_string(p)
+}
+
+# What the map `m` makes of a name: an address, or none.
+proc looked_up(name, address, m) {
+    for key in list.reverse(list.sort([key for key in m])) {
+        if key == name {
+            if m[key] == none {
+                throw_type(f"Failed to resolve module specifier \"{name}\" because it is blocked by a null entry")
+            }
+            return m[key]
+        }
+        if u.ends_with(key, "/") and u.starts_with(name, key) and (address == none or is_special(address)) {
+            alloc to := m[key] == none ? "" : url.resolve(m[key], name[length(key):])
+            if to == "" or not u.starts_with(to, m[key]) {
+                throw_type(f"Failed to resolve module specifier \"{name}\" because of the entry \"{key}\" of the import map")
+            }
+            return to
+        }
+    }
+    return none
+}
+
+proc is_special(address) {
+    alloc p := url.parse(address)
+    return p != false and (p.scheme == "http" or p.scheme == "https" or p.scheme == "file")
+}
+
+proc is_under(address, scope) {
+    return address == scope or (u.ends_with(scope, "/") and u.starts_with(address, scope))
+}
+
+# The address of the module that a text from `base` calls `name`.
+proc resolve(name, base) {
+    alloc address := spelled(name, base)
+    alloc usual := address == none ? name : address
+    append(asked, [usual, address, base])
+    for scope in list.reverse(list.sort([scope for scope in scopes])) {
+        if is_under(base, scope) {
+            alloc to := looked_up(usual, address, scopes[scope])
+            if to != none {
+                return to
+            }
+        }
+    }
+    alloc to2 := looked_up(usual, address, names)
+    if to2 != none {
+        return to2
+    }
+    if address == none {
+        throw_type(f"Failed to resolve module specifier \"{name}\". Relative references must start with either \"/\", \"./\", or \"../\".")
+    }
+    return address
+}
+
+# --- import maps ----------------------------------------------------------------------
+
+proc is_dict(v) { return type_of(v) == 6 }
+
+# One part of a map: names -> addresses.
+proc read_names(from, base) {
+    alloc out := {}
+    for name, to in from {
+        if name == "" {
+            continue
+        }
+        alloc key := spelled(name, base)
+        key := key == none ? name : key
+        alloc address := type_of(to) == 4 ? spelled(to, base) : none
+        if address == none or (u.ends_with(name, "/") and not u.ends_with(address, "/")) {
+            say(f"Ignored an import map value of \"{name}\": it is no address that fits")
+            address := none
+        }
+        out[key] := address
+    }
+    return out
+}
+
+# What was asked for already means what it did then.
+proc is_late(key, from) {
+    for [name, address, base] in asked {
+        alloc fits := name == key or (u.ends_with(key, "/") and u.starts_with(name, key) and (address == none or is_special(address)))
+        if fits and (from == none or is_under(base, from)) {
+            return true
+        }
+    }
+    return false
+}
+
+proc join(into, more, from) {
+    for key, address in more {
+        if not is_late(key, from) and not has_key(into, key) {
+            into[key] := address
+        }
+    }
+}
+
+# The text of an import map on a page at `base`.
+proc add_map(text, base) {
+    alloc all := none
+    try {
+        all := json.parse(text)
+    } except _ {
+        X["throw_syntax"]("Failed to parse import map: invalid JSON")
+    }
+    if not is_dict(all) {
+        throw_type("Failed to parse import map: not an object")
+    }
+    for part in ["imports", "scopes", "integrity"] {
+        if has_key(all, part) and not is_dict(all[part]) {
+            throw_type(f"Failed to parse import map: \"{part}\" top-level key must be an object.")
+        }
+    }
+    alloc more := has_key(all, "scopes") ? all["scopes"] : {}
+    for scope, inside in more {
+        if not is_dict(inside) {
+            throw_type(f"Failed to parse import map: \"scopes\" value for \"{scope}\" must be an object.")
+        }
+    }
+    for scope2, inside2 in more {
+        alloc under := url.resolve(base, scope2)
+        if under == "" {
+            continue
+        }
+        if not has_key(scopes, under) {
+            scopes[under] := {}
+        }
+        join(scopes[under], read_names(inside2, base), under)
+    }
+    for name, sum in has_key(all, "integrity") ? all["integrity"] : {} {
+        alloc to := spelled(name, base)
+        if to != none and type_of(sum) == 4 and not has_key(sums, to) {
+            sums[to] := sum
+        }
+    }
+    join(names, read_names(has_key(all, "imports") ? all["imports"] : {}, base), none)
+}
+
+# --- reading --------------------------------------------------------------------------
+
+# What the modules that one needs are fetched as: the element that wanted it
+# stands for them as well, but what it says about itself does not hold.
+proc heir(node) {
+    alloc out := {attrs: {}, tag: "script"}
+    for key in ["nonce", "parsed"] {
+        if has_key(node, key) {
+            out[key] := node[key]
+        }
+    }
+    for name in ["nonce", "crossorigin", "referrerpolicy"] {
+        if has_key(node.attrs, name) {
+            out.attrs[name] := node.attrs[name]
+        }
+    }
+    return out
+}
+
+# Remember who a text came with, for the import() in it.
+proc note(key, base, node) { askers[key] := {base: base, who: heir(node)} }
+
+proc asker(key, base) {
+    return has_key(askers, key) ? askers[key] : {base: base, who: {attrs: {}, tag: "script"}}
+}
+
+# The entry of a module in the text `bytes`, which is from `address`: its own,
+# or the page's when it stands in it, from line `line` on. `key` is what
+# note() is to know it by.
+proc of_text(bytes, key, line, address, who) {
+    alloc e := {no: -1, error: false, to: [], address: address, who: heir(who)}
+    note(key, address, who)
+    try {
+        alloc about := new_object()
+        put(about, "url", address)
+        put(about, "resolve", X["new_native_with"](n_resolve, "resolve", 1, address))
+        H[about][1] := 0
+        e.no := js.careful(address, proc() { return module.read(bytes, [address, key], line, about) })
+        for [which, type] in module.requests(e.no) {
+            if type != "" and type != "json" {
+                throw_type(f"\"{type}\" is not a valid module type.")
+            }
+            append(e.to, [resolve(which, address), type])
+        }
+    } except err {
+        alloc v := caught(err)
+        if e.no >= 0 {
+            X["set_place"](v, "", 0)
+        }
+        e.error := [v]
+    }
+    return e
+}
+
+proc n_resolve(this, args) {
+    alloc which := X["to_str"](X["arg"](args, 0))
+    return resolve(which, X["native_data"]())
+}
+
+proc of_json(bytes, name) {
+    alloc e := {no: -1, error: false, to: [], address: name, who: false}
+    try {
+        alloc parser := get(X["global_object"](), "JSON")
+        e.no := module.made(name, call(get(parser, "parse"), parser, [bytes_to_string(bytes)]))
+    } except err {
+        e.error := [caught(err)]
+    }
+    return e
+}
+
+# The entry of the module at `address`, false when it cannot be had. `from`
+# is the address of the text that names it.
+proc one(address, type, who, from) {
+    alloc key := f"{type} {address}"
+    if has_key(known, key) {
+        return known[key]
+    }
+    alloc more := {mode: "cors"}
+    if not has_key(who.attrs, "crossorigin") {
+        more["credentials"] := "same-origin"
+    }
+    if from != "" {
+        more["source"] := url.parse(from)
+    }
+    if has_key(sums, address) and not has_key(who.attrs, "integrity") {
+        more["integrity"] := sums[address]
+    }
+    alloc r := fetch(address, who, more)
+    if r.status < 200 or r.status >= 300 {
+        return false
+    }
+    alloc what := site.kind_of(r.headers)
+    alloc fits := type == "json" ? what in ["application/json", "text/json"] or u.ends_with(what, "+json") : what in site.SCRIPTS
+    if not fits {
+        say(f"Failed to load module script: Expected a {type == "json" ? "JSON" : "JavaScript-or-Wasm"} module script but the server responded with a MIME type of \"{what}\". Strict MIME type checking is enforced for module scripts per HTML spec.")
+        return false
+    }
+    alloc e := type == "json" ? of_json(r.body, r.url) : of_text(r.body, r.url, 1, r.url, who)
+    known[key] := e
+    return e
+}
+
+# Read everything that module `e` needs. "" when all of it is there, "gone"
+# when some of it is not, or [what is wrong with some of it].
+proc complete(e) {
+    alloc seen := {}
+    alloc queue := [e]
+    alloc i := 0
+    loop i < length(queue) {
+        alloc m := queue[i]
+        i += 1
+        if m.error != false {
+            return m.error
+        }
+        if has_key(seen, m.no) {
+            continue
+        }
+        seen[m.no] := 1
+        alloc needs := []
+        for [address, type] in m.to {
+            alloc next := one(address, type, m.who, m.address)
+            if next == false {
+                return "gone"
+            }
+            append(needs, next.no)
+            append(queue, next)
+        }
+        module.set_needs(m.no, needs)
+    }
+    return ""
+}
+
+# Everything ready to run? "" , "gone", or [the error].
+proc ready(e) {
+    alloc wrong := complete(e)
+    if wrong != "" {
+        return wrong
+    }
+    try {
+        module.link(e.no)
+    } except err {
+        return [caught(err)]
+    }
+    return ""
+}
+
+# The errors that are kept, for the collector.
+proc gc_roots() {
+    return [known[key].error for key in known if known[key] != false]
+}

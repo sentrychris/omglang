@@ -4,7 +4,10 @@
 #
 # JavaScript, from the tree parse.omg makes to the code core.omg runs.
 #
-#     alloc t := jscompile.script(tree, "page.js", false)
+#     alloc t := jscompile.script(tree, ["page.js", "page.js"], false)
+#
+# The second is what the text is called (in errors, for people and for
+# scripts) and what the embedder knows it by.
 #
 # A function becomes a "template":
 #
@@ -19,6 +22,7 @@
 #     [7] source    the name of the file
 #     [8] length    what f.length says
 #     [9] names     pc of a call, what it calls, ... for "x is not a function"
+#     [10] key      what the embedder knows the text by
 #
 # Where a variable lives is decided here. A function with no function
 # inside it keeps its variables in registers. One with functions
@@ -27,10 +31,17 @@
 # function inside it gets a record of its own each time it is entered,
 # so that every turn of a loop gives its closures their own variables.
 # At the top of a script, variables are properties of the global
-# object.
+# object. Those of a module are in a record of the module's own, which
+# is there before anything of it runs (see module() at the end), and a
+# name taken from another module is read in the record of that one, each
+# time: it is the same variable.
 #
-# Not done: the "temporal dead zone" (a let read before its
-# declaration is undefined, not an error), and const is let.
+# A let, const or class read before its declaration has run is an
+# error. Where the reading stands in the same function that is known
+# here, and the code just throws. A function inside may be called too
+# early or not: it looks (GETEARLY), and the record starts with holes
+# where such variables go. Not done for the variables at the top of a
+# script and those of a switch, which are undefined until then.
 
 alloc N_NUM := 1
 alloc N_STR := 2
@@ -63,6 +74,8 @@ alloc N_YIELD := 28
 alloc N_AWAIT := 29
 alloc N_OPTCHAIN := 30
 alloc N_NEWTARGET := 31
+alloc N_IMPORT := 32
+alloc N_META := 33
 alloc S_EXPR := 50
 alloc S_VAR := 51
 alloc S_FUNC := 52
@@ -207,6 +220,11 @@ alloc OP_ROT3 := 118
 alloc OP_SETPROTO := 119
 alloc OP_THROWCONST := 120
 alloc OP_TOKEY := 121
+alloc OP_GETCELL := 122
+alloc OP_IMPORT := 123
+alloc OP_PUSHHOLES := 124
+alloc OP_GETEARLY := 125
+alloc OP_THROWEARLY := 126
 
 alloc BINOPS := {
     "+": 10, "-": 25, "*": 26, "/": 32, "%": 33, "**": 66,
@@ -238,13 +256,20 @@ alloc NCTRL := 0
 alloc RRET := -1               # the register a return value waits in while finally blocks run
 alloc OPTS := false            # the jumps of the ?. chain being compiled
 alloc SRC := ""
+alloc KEY := ""
+alloc META := false            # the cell of import.meta in the module being compiled
 alloc SAVED := []              # the above, of the functions around this one
 alloc NSAVED := 0
 
 # Scopes, innermost last, through all the functions being compiled.
 # One is [names, owns a record?, slots in the record, where its
-# PUSHENV is, global?]; a name gives [0, register], [1, slot, index of
-# the scope whose record it is in] or [2].
+# PUSHENV is, global?, slots that start as holes or false]; a name gives
+# [0, register], [1, slot, index of the scope whose record it is in], [2],
+# or [3, cell] for a name taken from another module. A cell is [the
+# record of that module, slot, name], and empty until the two are linked.
+# With let, const and class two more follow: whether the declaration has
+# been compiled, and whether it is a constant ("quiet": one that nobody
+# is told about).
 alloc SC := []
 alloc NSC := 0
 
@@ -326,6 +351,14 @@ proc kany(v) {
     return length(KS) - 1
 }
 
+proc kcell(name, cell) {
+    alloc key := "c" + name
+    if not has_key(KMAP, key) {
+        KMAP[key] := kany(cell)
+    }
+    return KMAP[key]
+}
+
 proc new_reg() {
     NREG := NREG + 1
     return NREG - 1
@@ -352,7 +385,7 @@ proc line_of(s) {
 # --- scopes -----------------------------------------------------------------------------
 
 proc push_scope(owns) {
-    alloc sc := [{}, owns, 1, -1, false]
+    alloc sc := [{}, owns, 1, -1, false, false]
     if NSC < length(SC) {
         SC[NSC] := sc
     } else {
@@ -368,10 +401,94 @@ proc push_scope(owns) {
 proc pop_scope() {
     NSC := NSC - 1
     alloc sc := SC[NSC]
-    if sc[1] {
+    if sc[1] and sc[5] != false {
+        CODE[sc[3] - 1] := OP_PUSHHOLES
+        CODE[sc[3]] := kany(with_holes(sc[2] - 1, sc[5]))
+    } elif sc[1] {
         CODE[sc[3]] := sc[2] - 1
     }
     return true
+}
+
+# What a new record of n variables is a copy of, when some of them are
+# holes: a list is no value of JavaScript.
+proc with_holes(n, holes) {
+    alloc e := list_repeat(none, n + 2)
+    for slot in holes {
+        e[slot] := []
+    }
+    return e
+}
+
+# Declare what let, const and class declare right in these statements.
+proc declare_lexicals(stmts, si) {
+    for s in stmts {
+        alloc names := []
+        if s[0] == S_VAR and s[1] != "var" {
+            for d in s[2] {
+                pattern_names(d[0], names)
+            }
+        } elif s[0] == S_CLASS {
+            append(names, s[1][1])
+        }
+        for name in names {
+            alloc known := has_key(SC[si][0], name)
+            alloc e := declare_in(name, si)
+            if not known and e[0] < 2 {
+                SC[si][0][name] := [e[0], e[1], e[0] == 1 ? e[2] : si, false, s[0] == S_VAR and s[1] == "const"]
+            }
+        }
+    }
+}
+
+# Is e, what resolve() gave, a variable that may not be there yet? "" for
+# no, "here" when the code that runs now is too early for sure, "inside" for
+# a function that may be called before or after.
+proc early(e) {
+    if length(e) < 5 or e[3] {
+        return ""
+    }
+    return e[2] >= FN_SCOPE ? "here" : "inside"
+}
+
+# [] -> [variable `name`], or an error when it is not there yet.
+proc load_early(name, e) {
+    if early(e) == "here" {
+        return emit2(OP_THROWEARLY, kstr(name))
+    }
+    alloc sc := SC[e[2]]
+    if sc[5] == false {
+        sc[5] := []
+    }
+    if not (e[1] in sc[5]) {
+        append(sc[5], e[1])
+    }
+    emit3(OP_GETEARLY, depth_to(e[2]), e[1])
+    append(CODE, kstr(name))
+    return true
+}
+
+# The names have their first value from now on. With `locked`, none after it.
+proc settled(names, locked) {
+    for name in names {
+        alloc e := resolve(name)
+        if e[0] < 2 {
+            loop length(e) < 5 {
+                append(e, length(e) == 3)
+            }
+            e[3] := true
+            e[4] := locked
+        }
+    }
+}
+
+# Give a variable its first value, in its declaration.
+proc store_first(name, locked) {
+    settled([name], false)
+    store(name)
+    if locked {
+        settled([name], true)
+    }
 }
 
 # Declare `name` in scope number si; gives where it lives.
@@ -506,7 +623,9 @@ proc load_callee(name) {
 proc load_plain(name) {
     alloc e := resolve(name)
     alloc k := e[0]
-    if k == 0 {
+    if early(e) != "" {
+        load_early(name, e)
+    } elif k == 0 {
         emit2(OP_GETR, e[1])
     } elif k == 1 {
         alloc d := depth_to(e[2])
@@ -515,6 +634,8 @@ proc load_plain(name) {
         } else {
             emit3(OP_GETE, d, e[1])
         }
+    } elif k == 3 {
+        emit2(OP_GETCELL, kcell(name, e[1]))
     } elif name == "undefined" {
         emit1(OP_UNDEF)
     } else {
@@ -544,7 +665,15 @@ proc store(name) {
 proc store_plain(name) {
     alloc e := resolve(name)
     alloc k := e[0]
-    if k == 0 {
+    if early(e) != "" {
+        load_early(name, e)
+        emit1(OP_POP)
+    }
+    if length(e) == 5 and e[4] != false {
+        if e[4] == true {
+            emit1(OP_THROWCONST)
+        }
+    } elif k == 0 {
         emit2(OP_SETR, e[1])
     } elif k == 1 {
         alloc d := depth_to(e[2])
@@ -553,6 +682,8 @@ proc store_plain(name) {
         } else {
             emit3(OP_SETE, d, e[1])
         }
+    } elif k == 3 {
+        emit1(OP_THROWCONST)
     } else {
         emit2(OP_SETG, kstr(name))
     }
@@ -856,7 +987,14 @@ proc array_of(items) {
 
 # An expression that may be a function or class with no name of its
 # own, which then takes `name`.
+# What `export default` gives calls itself "default", but nobody can
+# write the name it is kept under.
+proc said(name) {
+    return name == "*default*" ? "default" : name
+}
+
 proc expr_named(n, name) {
+    name := said(name)
     if n[0] == N_FUNC and n[1] == "" {
         emit2(OP_CLOSURE, kany(function(n, name)))
         return true
@@ -1302,7 +1440,7 @@ proc class_expr(n, hint) {
     emit2(OP_DEFCLASS, hs)
     if inner {
         emit1(OP_SWAP)
-        store(n[1])
+        store_first(n[1], true)
         emit1(OP_SWAP)
     }
     mi := -1
@@ -1592,6 +1730,18 @@ proc expr(n) {
     if k == N_NEWTARGET {
         return emit1(OP_NEWTARGET)
     }
+    if k == N_META {
+        return emit2(OP_GETCELL, kcell("import.meta", META))
+    }
+    if k == N_IMPORT {
+        expr(n[1])
+        if n[2] == false {
+            emit1(OP_UNDEF)
+        } else {
+            expr(n[2])
+        }
+        return emit1(OP_IMPORT)
+    }
     if k == N_SUPER {
         fail("'super' keyword unexpected here")
     }
@@ -1620,7 +1770,7 @@ proc hoist_functions(stmts) {
     for s in stmts {
         if s[0] == S_FUNC {
             alloc f := s[1]
-            emit2(OP_CLOSURE, kany(function(f, f[1])))
+            emit2(OP_CLOSURE, kany(function(f, said(f[1]))))
             store(f[1])
             emit1(OP_POP)
         }
@@ -1665,9 +1815,7 @@ proc block(stmts, has_fn, param) {
     for nm in pnames {
         declare_in(nm, si)
     }
-    for nm2 in lex {
-        declare_in(nm2, si)
-    }
+    declare_lexicals(stmts, si)
     if param != -1 {
         if param == false {
             emit1(OP_POP)
@@ -1692,16 +1840,27 @@ proc var_statement(s) {
         if d[1] == false {
             if kind != "var" and t[0] == N_ID {
                 emit1(OP_UNDEF)
-                store(t[1])
+                store_first(t[1], kind == "const")
                 emit1(OP_POP)
             }
         } elif t[0] == N_ID {
             expr_named(d[1], t[1])
-            store(t[1])
+            if kind == "var" {
+                store(t[1])
+            } else {
+                store_first(t[1], kind == "const")
+            }
             emit1(OP_POP)
         } else {
             expr(d[1])
+            alloc names := pattern_names(t, [])
+            if kind != "var" {
+                settled(names, false)
+            }
             store_to(t, false)
+            if kind == "const" {
+                settled(names, true)
+            }
         }
     }
     return true
@@ -1817,6 +1976,9 @@ proc for_each(s, labels, is_of) {
         emit1(OP_AWAIT)
     }
     store_to(target, false)
+    if kind == "const" {
+        settled(pattern_names(target, []), true)
+    }
     loop_body(s[4])
     if scoped {
         if owns {
@@ -2023,7 +2185,7 @@ proc statement(s, labels) {
     }
     if k == S_CLASS {
         class_expr(s[1], "")
-        store(s[1][1])
+        store_first(s[1][1], false)
         return emit1(OP_POP)
     }
     if k == S_LABEL {
@@ -2165,6 +2327,7 @@ proc function(n, name) {
         flags := flags | 512
     }
     alloc names := SC[si][0]
+    alloc own_name := false
     if n[6] and (flags & 1) == 0 and has_key(names, "arguments") == false {
         declare_in("arguments", si)
         emit1(OP_ARGUMENTS)
@@ -2178,12 +2341,15 @@ proc function(n, name) {
         emit1(OP_CALLEE)
         store(n[1])
         emit1(OP_POP)
+        own_name := true
     }
-    for v in collect_vars(body, [], true) {
+    alloc vars := collect_vars(body, [], true)
+    for v in vars {
         declare_in(v, si)
     }
-    for l in lexicals(body) {
-        declare_in(l, si)
+    declare_lexicals(body, si)
+    if own_name and not (n[1] in vars) and length(names[n[1]]) < 5 {
+        settled([n[1]], (flags & 64) != 0 ? true : "quiet")
     }
     hoist_functions(body)
     statements(body)
@@ -2192,16 +2358,15 @@ proc function(n, name) {
     if NSC != outer_nsc {
         fail("internal: scopes out of step")
     }
-    alloc t := [CODE, KS, NREG, np, flags, name, LINES, SRC, declared, NAMES]
+    alloc t := [CODE, KS, NREG, np, flags, name, LINES, SRC, declared, NAMES, KEY]
     restore_state()
     return t
 }
 
-# The template of a whole script. With want_value, the script returns
-# the value of its last statement when that is an expression (eval).
-proc script(tree, source, want_value) {
-    alloc body := tree[0]
-    SRC := source
+# Start on the text `source`, with nothing but the global object around it.
+proc begin(source) {
+    SRC := source[0]
+    KEY := source[1]
     SC := []
     NSC := 0
     SAVED := []
@@ -2218,11 +2383,19 @@ proc script(tree, source, want_value) {
     NCTRL := 0
     RRET := -1
     OPTS := false
+    META := false
+    alloc g := push_scope(false)
+    g[4] := true
+}
+
+# The template of a whole script. With want_value, the script returns
+# the value of its last statement when that is an expression (eval).
+proc script(tree, source, want_value) {
+    alloc body := tree[0]
+    begin(source)
     IS_SCRIPT := true
     IS_ENV := tree[2]
     # scope 0: the global object; scope 1: the record for what blocks declare
-    alloc g := push_scope(false)
-    g[4] := true
     FN_SCOPE := 1
     push_scope(IS_ENV)
     for v in collect_vars(body, [], true) {
@@ -2248,28 +2421,92 @@ proc script(tree, source, want_value) {
     if tree[1] {
         flags := flags | 64
     }
-    return [CODE, KS, NREG, 0, flags, "", LINES, source, 0, NAMES]
+    return [CODE, KS, NREG, 0, flags, "", LINES, SRC, 0, NAMES, KEY]
 }
 
 # The template of one function, written at the top level (what
 # `new Function` makes). `node` is its N_FUNC.
 proc toplevel_function(node, source) {
-    SRC := source
-    SC := []
-    NSC := 0
-    SAVED := []
-    NSAVED := 0
-    WITHS := []
+    begin(source)
+    IS_SCRIPT := false
+    IS_ENV := false
+    FN_SCOPE := 0
+    alloc t := function(node, node[1])
+    pop_scope()
+    return t
+}
+
+# What parse.module() read, compiled: {
+#
+#   first     the template that makes the functions the module declares,
+#             so that others can call them before its turn has come
+#   rest      the template of everything else
+#   record    its variables, before anything has run
+#   slots     where each of them is
+#   cells     for each of `takes`, the cell of the name
+#   meta      the cell of import.meta, or false when it is not used
+# }
+proc module(tree, source) {
+    begin(source)
+    IS_SCRIPT := false
+    IS_ENV := true
+    META := [0, 0, "import.meta"]
+    FN_SCOPE := 1
+    alloc sc := push_scope(false)
+    sc[1] := true                      # its record is made by whoever links it
+    alloc names := sc[0]
+    alloc cells := []
+    for [_, _, here, _] in tree.takes {
+        if has_key(names, here) {
+            fail(f"Identifier '{here}' has already been declared")
+        }
+        alloc cell := [0, 0, here]
+        append(cells, cell)
+        names[here] := [3, cell]
+    }
+    alloc own := collect_vars(tree.body, [], true)
+    alloc later := lexicals(tree.body)
+    for name in [*own, *later] {
+        if has_key(names, name) and names[name][0] == 3 {
+            fail(f"Identifier '{name}' has already been declared")
+        }
+    }
+    for name2 in own {
+        declare_in(name2, 1)
+    }
+    declare_lexicals(tree.body, 1)
+    hoist_functions(tree.body)
+    emit1(OP_RETU)
+    alloc first := [CODE, KS, NREG, 0, 64, "", LINES, SRC, 0, NAMES, KEY]
     CODE := []
     KS := []
     KMAP := {}
     NREG := 0
-    IS_SCRIPT := false
-    IS_ENV := false
-    FN_SCOPE := 0
-    alloc g := push_scope(false)
-    g[4] := true
-    alloc t := function(node, node[1])
-    pop_scope()
-    return t
+    LINES := []
+    NAMES := []
+    LAST_LINE := 0
+    statements(tree.body)
+    emit1(OP_RETU)
+    alloc rest := [CODE, KS, NREG, 0, tree.waits ? 68 : 64, "", LINES, SRC, 0, NAMES, KEY]
+    alloc slots := {name: names[name][1] for name in names if names[name][0] == 1}
+    # others may look at any of them too early
+    alloc record := with_holes(sc[2] - 1, [slots[name] for name in later])
+    alloc out := {first: first, rest: rest, record: record, slots: slots, cells: cells, meta: META}
+    NSC := 0
+    return out
+}
+
+# The names that the statements with an `export` before them declare.
+proc shown(tree) {
+    alloc out := []
+    for s in tree.shown {
+        if s[0] == S_VAR {
+            for d in s[2] {
+                pattern_names(d[0], out)
+            }
+        } else {
+            append(out, s[1][1])
+        }
+    }
+    return out
 }
