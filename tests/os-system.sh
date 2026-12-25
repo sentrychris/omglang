@@ -207,15 +207,20 @@ assert_eq "the commands about files do what GNU's do on Linux" "" \
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login sound:soundd" \
+    "ada:edit ada:omg-desktop ada:omg-shell ada:settings names:namesd root:init root:namesd root:omg-login sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "the service for names runs, and all programs ask it" "Others on the network find this computer as bare.local.
+Name servers: 10.0.2.3
+nameserver 127.0.0.53" "$(oss_file check/names)"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
 assert_eq "nobody can call it, until somebody may" "  1  in allow ping from network
-  2  in refuse
+  2  in allow udp 5353 from network
+  3  in refuse
 What no rule is about is allowed.
   1  in allow tcp 8080 from network
   2  in allow ping from network
-  3  in refuse
+  3  in allow udp 5353 from network
+  4  in refuse
 What no rule is about is allowed." "$(oss_file check/firewall)"
 assert_eq "who the shell in the terminal was" "uid=0(root) gid=0(root) groups=0(root)" "$(oss_file check/root)"
 if [ ${#oss_stick[@]} -gt 0 ]; then
