@@ -370,16 +370,14 @@ assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
 # Every object with a method used to hold closures that held the object,
 # so its count never reached 0 and a program that made objects grew by
 # about a kilobyte for each. The program prints a second line if it grows.
-if [ -r /proc/self/statm ]; then
-    section "Regression: objects are freed"
-    OBJ="$REPO_ROOT/tests/regression/object_memory.omg"
-    assert_eq "objects are freed on the VM" "20000900000" "$("$OMG_NATIVE" "$OBJ" 2>&1)"
-    "$OMG_NATIVE" --build "$OBJ" "$TMPDIR_TEST/object_memory" >/dev/null 2>&1
-    assert_eq "objects are freed in x86-64 builds" "20000900000" "$("$TMPDIR_TEST/object_memory" 2>&1)"
-    if [ -n "$(omg_c_compiler)" ]; then
-        "$OMG_NATIVE" --build "$OBJ" "$TMPDIR_TEST/object_memory_c" --target c >/dev/null 2>&1
-        assert_eq "objects are freed in C builds" "20000900000" "$("$TMPDIR_TEST/object_memory_c" 2>&1)"
-    fi
+section "Regression: objects are freed"
+OBJ="$REPO_ROOT/tests/regression/object_memory.omg"
+assert_eq "objects are freed on the VM" "20000900000" "$("$OMG_NATIVE" "$OBJ" 2>&1)"
+"$OMG_NATIVE" --build "$OBJ" "$TMPDIR_TEST/object_memory" >/dev/null 2>&1
+assert_eq "objects are freed in x86-64 builds" "20000900000" "$("$TMPDIR_TEST/object_memory" 2>&1)"
+if [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build "$OBJ" "$TMPDIR_TEST/object_memory_c" --target c >/dev/null 2>&1
+    assert_eq "objects are freed in C builds" "20000900000" "$("$TMPDIR_TEST/object_memory_c" 2>&1)"
 fi
 
 # === Memory of strings ====================================================
@@ -387,18 +385,16 @@ fi
 # through C, every one of them used to stay until the program ended. One
 # line is left out there: what the failing expression was working with is
 # not freed in a C build (docs/agents/known-issues.md).
-if [ -r /proc/self/statm ]; then
-    section "Regression: strings are freed"
-    STR="$REPO_ROOT/tests/regression/string_memory.omg"
-    STR_WANT=$(printf '%s: freed\n' joined converted keys raised "runtime error" closure)
-    assert_eq "strings are freed on the VM" "$STR_WANT" "$("$OMG_NATIVE" "$STR" 2>&1)"
-    "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory" >/dev/null 2>&1
-    assert_eq "strings are freed in x86-64 builds" "$STR_WANT" "$("$TMPDIR_TEST/string_memory" 2>&1)"
-    if [ -n "$(omg_c_compiler)" ]; then
-        "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory_c" --target c >/dev/null 2>&1
-        assert_eq "strings are freed in C builds" "$(printf '%s\n' "$STR_WANT" | grep -v '^runtime error')" \
-            "$("$TMPDIR_TEST/string_memory_c" 2>&1 | grep -v '^runtime error')"
-    fi
+section "Regression: strings are freed"
+STR="$REPO_ROOT/tests/regression/string_memory.omg"
+STR_WANT=$(printf '%s: freed\n' joined converted keys raised "runtime error" closure)
+assert_eq "strings are freed on the VM" "$STR_WANT" "$("$OMG_NATIVE" "$STR" 2>&1)"
+"$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory" >/dev/null 2>&1
+assert_eq "strings are freed in x86-64 builds" "$STR_WANT" "$("$TMPDIR_TEST/string_memory" 2>&1)"
+if [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory_c" --target c >/dev/null 2>&1
+    assert_eq "strings are freed in C builds" "$(printf '%s\n' "$STR_WANT" | grep -v '^runtime error')" \
+        "$("$TMPDIR_TEST/string_memory_c" 2>&1 | grep -v '^runtime error')"
 fi
 
 # === Every operator with every kind of value ==============================
