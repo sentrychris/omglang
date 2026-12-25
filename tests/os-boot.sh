@@ -544,8 +544,9 @@ osb_terminal() {
     osb_keys ctrl-o
     osb_look "saves the file" '.*Wrote 2 lines'
     osb_keys ctrl-x
-    osb_type "cat new.txt"
-    osb_seen "and ends" '^\[TERM\] hellox$'
+    # Until then the keys are the editor's.
+    osb_look "it ends, and what was on the screen before is back" 'omg@bare:/$ nano new.txt$'
+    osb_expect "the file has what was typed" "cat new.txt" '^\[TERM\] hellox$'
 
     osb_type "tetris"
     osb_look "a game starts" ' score: 0 '
@@ -932,7 +933,7 @@ assert_eq "no fault was the kernel's" "" \
 osb_part_terminal() {
 section "OMG-OS: the terminal"
 osb_terminal > "$OSB_W/terminal.res"
-osb_report terminal 15
+osb_report terminal 16
 assert_eq "no fault there" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSB_W/terminal.log")"
 }
 
@@ -1073,7 +1074,11 @@ osb_failing sata "SATA port 0" ide-hd,drive=os,bus=ide.0
 mkdir -p "$OSB_W/deaf"
 cp "$OSB_W/build_os" "$OSB_W/deaf/build_os"
 cp -r tools/os/kernel tools/os/efi "$OSB_W/deaf/"
-sed 's/MSI_FIRST + msi_count)$/MSI_FIRST + 14)/' tools/os/kernel/msi.omg > "$OSB_W/deaf/kernel/msi.omg"
+# It only misses one when a command takes a while, which on a fast disk is too seldom to
+# count on. So here it never looks before it waits.
+sed -e 's/MSI_FIRST + msi_count)$/MSI_FIRST + 14)/' -e 's/^alloc MSI_LOOK_US .*/alloc MSI_LOOK_US := 0/' \
+    tools/os/kernel/msi.omg > "$OSB_W/deaf/kernel/msi.omg"
+assert_eq "the kernel is changed in two places" "2" "$(diff tools/os/kernel/msi.omg "$OSB_W/deaf/kernel/msi.omg" | grep -c '^>')"
 osb_build=$("$OSB_W/deaf/build_os" "$OSB_W/deaf" 2>&1)
 osb_start deaf - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -drive "if=none,id=os,format=raw,file=$OSB_W/deaf.img" -device ide-hd,drive=os,bus=ide.0
