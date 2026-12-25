@@ -76,15 +76,24 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   strings that name them.
 - A proc named like a builtin is never called; the builtin wins.
 
-## Not implemented (candidates for work)
+## Memory
 
-Ask the maintainer before starting any of these; they are ideas, not
-plans.
+- An instance of a class that has methods is never freed: it holds its
+  bound methods and they hold it (L1 in the
+  [backlog](../../BACKLOG.md)).
+- C builds leak a little on f-strings and slices, dict literals and
+  caught errors (L3), and look dict keys up one by one, so a dict with
+  tens of thousands of keys is very slow there (L2).
+
+## Not implemented
+
+Planned work, with its order and size, is in
+[BACKLOG.md](../../BACKLOG.md). Also missing, and not planned yet:
 
 - HTTP server: TLS, HTTP/2, WebSockets, compression, more than one
   core.
 - Video: smooth playback above 640x360, fragmented MP4, macOS.
 - Browser: SVG, WebP, HTTP/2, `:hover`, animations, `@font-face`,
   IPv6; JavaScript modules, BigInt, Intl.
-- x86-64 back end for ARM64 or macOS (the maintainer has said these are
-  not of interest for now).
+
+A machine-code back end for ARM64 or macOS is not planned.

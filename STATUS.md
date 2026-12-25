@@ -1,0 +1,115 @@
+# Status
+
+Where OMG and OMG OS stand, subsystem by subsystem, and what the rating
+rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
+x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
+[the audit journal](docs/engineering/2026-12-24-audit.md).
+
+| Level | Name | Means |
+| ----: | ---- | ----- |
+| 0 | Absent | Nothing there |
+| 1 | Experimental | A first proof of concept |
+| 2 | Functional | The basics work |
+| 3 | Integrated | Works correctly with the other parts |
+| 4 | Reliable | Well tested and stable |
+| 5 | Production-grade | Secure, fast, robust and maintainable |
+
+Nothing is rated 5. A rating goes up only with evidence that someone
+else can repeat: a suite in CI, a benchmark, a boot log.
+
+## In short
+
+- **The language is the strong half.** It compiles itself, runs four
+  ways, and all 873 checks of `tests/run.sh` pass on Linux. Its weak
+  spots are memory that is not given back, errors found only when a
+  program runs, and no way to use more than one core.
+- **The operating system is a working demonstration, not yet a
+  platform.** It boots to a desktop in about 0.7 seconds and keeps files
+  across a reset. But everything, applications included, is one program
+  in kernel mode, so it cannot run a program built with `omg`, and one
+  fault stops the machine.
+- **Never tried on real hardware**, as far as anything in the repository
+  shows.
+
+## The language
+
+| Subsystem | Level | Evidence | Largest gap |
+| --------- | ----: | -------- | ----------- |
+| Lexer, parser, code generator | 4 | `syntax` and `conformance` suites (260 checks); 47,000 mutated programs gave one crash | The crash: a file that ends inside a list or dict literal (L4) |
+| Static checking (`omg --check`) | 2 | Finds undefined names, and missing or wrongly called module exports | No types: `1 - [1]` is found when it runs |
+| Type system | 0 | Values carry their types at run time only | Optional annotations and a checker (L9) |
+| Diagnostics | 2 | One clear line, with file and line number | Stops at the first error; no column, no source line shown (L8) |
+| Errors and tracebacks | 4 | `try` / `except` / `finally` and tracebacks agree on every back end | |
+| Bytecode VM | 4 | Runs the whole corpus and the REPL | 200 to 700 times slower than a built program on loops (L12) |
+| x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI | Loops run at half the speed of the C route (L14) |
+| C back end and runtime | 2 | Corpus passes; no memory errors under AddressSanitizer | Dict lookup scans every key (L2); common operations leak (L3) |
+| JavaScript back end and runtime | 3 | Corpus passes under node; runs the web playground | No sockets, windows or sound |
+| Memory management | 2 | Reference counting; no growth for lists, dicts, closures, errors on x86-64 | Every instance of a class that has a method leaks (L1); cycles are never freed |
+| Concurrency | 1 | One event loop over `tcp_poll`; `fork` on Unix | No threads, tasks or use of a second core (L11) |
+| Foreign function interface | 3 | All ten builtins, callbacks included, on Windows and in C builds | A normal Linux build cannot load a shared library |
+| Standard library | 3 | 17 modules with conformance programs | No dates, no processes, no compression, no TLS as a module |
+| Compile-time evaluation | 1 | Constants are folded | Nothing the programmer can ask for |
+| Low-level code (raw mode) | 2 | The runtime and the OS kernel are written in it | No named layouts: fields are read by adding offsets by hand (L10) |
+| Building and cross-compiling | 4 | Builds itself in about 1.2 s; Linux and Windows build for each other | ARM and macOS need a C compiler |
+| Formatter and test runner | 3 | `omg --fmt`, `omg --test`, `std/test` | |
+| Debugging and profiling | 1 | Tracebacks, `--disasm` | No debugger, no profiler, no debug information in executables (L15) |
+| Editor support | 4 | VS Code extension with a language server, 61 tests in CI | Written in TypeScript as a second front end, so every syntax change is made twice |
+| Packages | 0 | | No manifest, versions or way to fetch one (L16) |
+| Releases | 0 | Version 0.2.0, no tags and no release on GitHub | Nothing to download except the repository (T6) |
+
+## OMG OS
+
+| Subsystem | Level | Evidence | Largest gap |
+| --------- | ----: | -------- | ----------- |
+| BIOS boot | 3 | Boots in QEMU with 32 MiB to 2 GiB, on the `pc` and `q35` boards | |
+| UEFI boot | 0 | OVMF finds nothing to boot | Most machines sold today have no BIOS mode (K6) |
+| Physical memory | 2 | Page bitmap and a heap that merges free blocks | Uses 512 MiB at most; the heap is at most 16 MiB (K7) |
+| Memory protection | 0 | The first 4 GiB are mapped one to one, writable and executable; address 0 is valid | Everything (K1) |
+| Interrupts and timer | 2 | 8259 PIC, 100 Hz PIT, 48 vectors | No APIC, so no second core and no message interrupts (K8) |
+| Scheduler | 2 | 16 kernel tasks, preemptive, round robin | Floating-point registers are not saved between tasks (K2) |
+| Processes, system calls, program loading | 0 | | OMG OS cannot run a built OMG program (K2) |
+| Faults | 1 | Vector, address and CR2 on the serial port, then the machine stops | Ending the task that faulted (K1) |
+| PCI | 2 | Finds the devices of both QEMU boards | |
+| ACPI, power | 1 | Power off by writing to three ports that virtual machines watch | Real machines will not switch off |
+| Keyboard and mouse | 2 | PS/2, with a wheel | No USB (K10) |
+| Disk drivers | 2 | ATA PIO on the first IDE disk | No AHCI, so no disk on a `q35` board (K4); no NVMe (K13) |
+| File system (OMGFS) | 1 | Files survive a reset; 120 files in one flat folder | A file over 64 KiB is cut off and reported as saved; a crash while saving can lose the old contents (K3, K5) |
+| Network | 0 | | Driver, IP, TCP (K9) |
+| Audio | 2 | Sound Blaster 16 and PC speaker, four voices | Hardware that real machines no longer have |
+| Graphics | 2 | 1024 × 768 frame buffer set up through VESA, only what changed is redrawn | One display, one fixed mode |
+| Window manager and shell | 3 | Move, resize, tile, taskbar, start menu, clipboard | Applications are part of it, not programs that talk to it (K11) |
+| Text | 1 | One 8 × 12 bitmap font | |
+| Accessibility, scaling, notifications, drag and drop | 0 | | |
+| Terminal and shell | 2 | 30 or so commands, history | Fixed commands, no pipes, no programs |
+| Editor, files, system monitor, paint, calculator, synth, 3D, snake | 2 | All open and draw | The editor holds 4 KiB; there is one folder |
+| Running OMG programs | 1 | A separate interpreter for a small part of the language: whole numbers and strings only, one statement to a line | No lists, dicts, floats, `for`, classes or imports; retire it once K2 lands ([ADR 2](docs/adr/0002-programs-on-omg-os.md)) |
+| Users, permissions | 0 | | |
+| Installing, updating, recovery | 0 | An image to write to a disk by hand | |
+| Real hardware | 0 | No record of any machine it was tried on | Needs a person with a machine |
+
+## Programs in `tools/`
+
+| Program | Level | Evidence |
+| ------- | ----: | -------- |
+| HTTP server library | 4 | 114 checks; no TLS on the server side |
+| Web browser, JavaScript engine, TLS | 3 | 77 checks offline against reference vectors, Node and Chromium. The cryptography has had no outside review and is not claimed to be constant-time |
+| Video player (H.264, AAC, MP4) | 4 | Matches ffmpeg's checksums; 42 checks |
+| Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |
+| SQL database | 3 | 19 checks; no indexes, joins or transactions |
+| Unix tools, JSON, Markdown, editor | 3 | 13 checks |
+| Pulse, OMG-GPT, OMG-Craft | 3 | 119, 109 and 170 checks of their own pass on Linux, but CI does not run them |
+| OMG-DOOM | 2 | Builds and renders on Linux; no tests |
+| RG35XXSP edition | 1 | Passes `--check`. Needs the device, and was not run for this audit |
+
+## The project itself
+
+| Thing | Level | Evidence |
+| ----- | ----: | -------- |
+| Tests | 4 | 17 suites, 873 checks, 236 s when run four at a time |
+| Continuous integration | 3 | Linux, Windows, macOS and bare systems. macOS had been failing on most commits since 2026-12-07 |
+| Bootstrap | 4 | `bin/omg` rebuilds itself to the same bytes; the frozen Rust seed was not tried in this audit |
+| Benchmarks | 2 | [`benchmarks/`](benchmarks/README.md), run by hand |
+| Fuzzing, sanitizers | 1 | Done once by hand for the audit (T2, T3) |
+| Website | 2 | Failed to build from `3dc7759` until the fix that came with this page |
+
+The codes (L1, K2, T3) are items in [BACKLOG.md](BACKLOG.md).
