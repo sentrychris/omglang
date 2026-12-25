@@ -100,7 +100,8 @@ omg --build calc.omg calc
 The resulting `calc` is about 32 KB and depends on nothing: on Linux
 it is a static ELF file that talks to the kernel directly, on Windows
 a `.exe` that needs only `kernel32.dll`. Copy it to another machine
-and it runs.
+and it runs. (A program that loads [shared libraries](03-language-tour.md#built-in-functions)
+with `ffi_open` needs them, and the C library, where it runs.)
 
 ## Building for the other system
 

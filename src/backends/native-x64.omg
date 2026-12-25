@@ -3022,6 +3022,13 @@ proc rw_intrinsic(name) {
     }
     if name == "__sym" {
         alloc nm := rw_const_text("__sym")
+        if nm == "libraries" and has_key(gen_syms, nm) == false {
+            x_data_align(8)
+            gen_syms[nm] := [DATA, length(x_data)]
+            for i in 0..length(ELF_LIBC) * 8 {
+                append(x_data, 0)
+            }
+        }
         if has_key(gen_syms, nm) == false {
             rw_fail("__sym: unknown symbol " + nm)
         }
@@ -8935,9 +8942,97 @@ proc img_pad(out, size) {
 # A static ELF executable for Linux: one read+execute segment holding
 # the headers and the code, one read+write segment holding the data and
 # the zero-filled area after it. No sections, no symbols, no interpreter;
-# the first two come with debug information.
+# the first two come with debug information, and the last with shared
+# libraries.
 alloc ELF_BASE := 4194304          # 0x400000
-alloc ELF_HEADERS := 240           # ELF header + three program headers, padded
+
+# --- Shared libraries ---
+#
+# A program that loads a shared library itself (ffi_open) needs the
+# system's dynamic linker and C library in its process. So it is an
+# executable that the dynamic linker starts: its path is in the file, and a
+# table asks for a few procs of the C library. The linker writes their
+# addresses into the five words of __sym("libraries") before the first
+# instruction runs; in every other program they stay 0. Nothing else is
+# taken from the C library, and all other programs stay static.
+alloc ELF_LIBC := ["dlopen", "dlsym", "dlclose", "dlerror", "exit"]
+alloc elf_libraries := false       # is it such a program?
+alloc elf_linker := "/lib64/ld-linux-x86-64.so.2"
+
+# Does this program (parsed bytecode) load shared libraries?
+proc uses_libraries(program) {
+    for instr in program[0] {
+        if instr[0] == "BUILTIN" and (instr[1][0] == "ffi_open" or instr[1][0] == "ffi_sym") {
+            return true
+        }
+    }
+    return false
+}
+
+# The dynamic linker to name in such a program.
+proc set_linker(path) {
+    elf_linker := path
+}
+
+# The tables for the dynamic linker, for the address `at`. `slots` is
+# where it is to write the addresses. Returns the bytes, and where in them
+# the path of the linker and the main table begin.
+proc elf_dynamic(at, slots) {
+    alloc out := string_bytes(elf_linker)
+    append(out, 0)
+    alloc names := to_bytes([0])
+    # In a C library since 2021 the second is empty. In musl's both names
+    # mean the linker itself, which is the whole library there.
+    alloc needed := []
+    for name in ["libc.so.6", "libdl.so.2"] {
+        append(needed, length(names))
+        dwarf.text(names, name)
+    }
+    alloc symbols := bytes_repeat(0, 24)
+    for name in ELF_LIBC {
+        img_u32(symbols, length(names))
+        append(symbols, 34)             # weak, a proc: 0 if it is missing
+        append(symbols, 0)
+        img_u16(symbols, 0)
+        img_u64(symbols, 0)
+        img_u64(symbols, 0)
+        dwarf.text(names, name)
+    }
+    alloc names_at := length(out)
+    out := out + names
+    img_pad(out, pe_align(length(out), 8))
+    alloc symbols_at := length(out)
+    out := out + symbols
+    # A hash table of what the program itself offers: nothing.
+    alloc hash_at := length(out)
+    img_u32(out, 1)
+    img_u32(out, length(ELF_LIBC) + 1)
+    img_u32(out, 0)
+    for i in 0..=length(ELF_LIBC) {
+        img_u32(out, 0)
+    }
+    img_pad(out, pe_align(length(out), 8))
+    alloc places_at := length(out)
+    for i in 0..length(ELF_LIBC) {
+        img_u64(out, slots + i * 8)
+        img_u64(out, ((i + 1) << 32) | 6)   # R_X86_64_GLOB_DAT
+        img_u64(out, 0)
+    }
+    alloc table_at := length(out)
+    alloc rows := [
+        [1, needed[0]], [1, needed[1]],
+        [4, at + hash_at], [5, at + names_at], [6, at + symbols_at], [10, length(names)], [11, 24],
+        [7, at + places_at], [8, length(ELF_LIBC) * 24], [9, 24],
+        [30, 8],                        # all of it before the program starts
+        [21, 0],                        # for debuggers
+        [0, 0]
+    ]
+    for row in rows {
+        img_u64(out, row[0])
+        img_u64(out, row[1])
+    }
+    return [out, table_at]
+}
 
 proc elf_header(entry, segments) {
     alloc out := to_bytes([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -8957,23 +9052,48 @@ proc elf_header(entry, segments) {
     return out
 }
 
+# The header of a part of the data that has a meaning of its own.
+proc elf_segment(out, kind, offset, at, size, align) {
+    img_u32(out, kind)
+    img_u32(out, 6)
+    img_u64(out, offset)
+    img_u64(out, at)
+    img_u64(out, at)
+    img_u64(out, size)
+    img_u64(out, size)
+    img_u64(out, align)
+}
+
 proc elf_image(entry_label) {
     alloc code_len := length(x_code)
     x_data_align(8)
-    alloc data_len := length(x_data)
-    alloc data_off := ((ELF_HEADERS + code_len + 4095) // 4096) * 4096
-    alloc code_addr := ELF_BASE + ELF_HEADERS
+    # The ELF header and the program headers, padded.
+    alloc headers := elf_libraries ? 352 : 240
+    alloc data_off := ((headers + code_len + 4095) // 4096) * 4096
+    alloc code_addr := ELF_BASE + headers
     alloc data_addr := ELF_BASE + data_off
+    alloc tables_at := length(x_data)
+    alloc tables := false
+    if elf_libraries {
+        tables := elf_dynamic(data_addr + tables_at, data_addr + gen_syms["libraries"][1])
+        x_data := x_data + tables[0]
+    }
+    alloc data_len := length(x_data)
     x_link(code_addr, data_addr, data_addr + data_len)
-    alloc out := elf_header(code_addr + x_label_pos(entry_label), 3)
+    alloc out := elf_header(code_addr + x_label_pos(entry_label), elf_libraries ? 5 : 3)
+    if elf_libraries {
+        # PT_INTERP and PT_DYNAMIC.
+        elf_segment(out, 3, data_off + tables_at, data_addr + tables_at, length(string_bytes(elf_linker)) + 1, 1)
+        elf_segment(out, 2, data_off + tables_at + tables[1], data_addr + tables_at + tables[1], length(tables[0]) - tables[1], 8)
+    }
     # Code.
     img_u32(out, 1)
     img_u32(out, 5)
     img_u64(out, 0)
     img_u64(out, ELF_BASE)
     img_u64(out, ELF_BASE)
-    img_u64(out, ELF_HEADERS + code_len)
-    img_u64(out, ELF_HEADERS + code_len)
+    img_u64(out, headers + code_len)
+    img_u64(out, headers + code_len)
     img_u64(out, 4096)
     # Data and bss.
     img_u32(out, 1)
@@ -8993,12 +9113,12 @@ proc elf_image(entry_label) {
     img_u64(out, 0)
     img_u64(out, 0)
     img_u64(out, 16)
-    img_pad(out, ELF_HEADERS)
+    img_pad(out, headers)
     out := out + x_code
     img_pad(out, data_off)
     out := out + x_data
     if x_debug {
-        return elf_with_sections(out, ELF_HEADERS, code_addr, data_off, data_addr)
+        return elf_with_sections(out, headers, code_addr, data_off, data_addr)
     }
     return out
 }
@@ -9844,6 +9964,7 @@ proc gen_reset(os) {
     gen_places := {}
     gen_trig := -1
     gen_ffi_cb_tramp := -1
+    elf_libraries := false
     gen_os := os
     pe_imports := []
     pe_import_ix := {}
@@ -9911,10 +10032,17 @@ proc gen_program(program, argv) {
 # `program` and `runtime` are parsed bytecode; `os` is "linux" or
 # "windows". Returns the executable as a list of bytes.
 proc generate(program, runtime, os, source_path) {
+    return generate_with(program, runtime, os, source_path, [])
+}
+
+# The same with `argv`: what comes before the program's arguments, when that
+# is not the path of the executable.
+proc generate_with(program, runtime, os, source_path, argv) {
     gen_reset(os)
     debug_source := source_path
+    elf_libraries := os == "linux" and uses_libraries(program)
     rw_setup(runtime)
-    alloc entry := gen_program(program, [])
+    alloc entry := gen_program(program, argv)
     rw_emit_init()
     rw_emit_pending()
     if gen_ffi_cb_tramp >= 0 {

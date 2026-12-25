@@ -391,10 +391,13 @@ One self-contained module. Entry point
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
   `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
 - Output is position independent with no relocations; 64 MiB stack.
-  Linux: raw syscalls, no libc (static ELF with no `PT_INTERP`, so
-  `ffi_alloc`/`ffi_free`/`ffi_read`/`ffi_write` and
-  `ffi_callback`/`ffi_callback_free` work natively while
-  `ffi_open`/`ffi_sym` raise `ValueError` pointing to `--target c`).
+  Linux: raw syscalls, no libc, a static ELF file. A program with
+  `ffi_open` or `ffi_sym` in its bytecode (`uses_libraries`) becomes a
+  dynamic one instead (`elf_dynamic`): the dynamic linker writes the
+  addresses of `dlopen`, `dlsym`, `dlclose`, `dlerror` and `exit` into
+  `__sym("libraries")` before `_start`, and `os_ffi_*` call those. `omg
+  foo.omg` cannot run such a program in its own process, so
+  `run_with_libraries` builds it in memory and `native_exec` becomes it.
   Windows: imports only the kernel32 and ws2_32 functions the program
   reaches (including `LoadLibraryW`, `GetProcAddress`, `FreeLibrary`,
   `HeapAlloc`, and `HeapFree` for full C FFI across all 10 builtins).

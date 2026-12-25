@@ -6,7 +6,7 @@
 #   - `std/ffi.omg` OOP wrapper (`Library`, `Buffer`, `Struct`, `StructInstance`, `Callback`)
 #   - live calls & callbacks into freshly compiled C shared libraries (`.dll` / `.so`) and `qsort`
 #   - `examples/ffi_demo.omg` & `examples/win32_window.omg` end-to-end showcases
-#   - catchable `ValueError` in JavaScript output and static Linux ELF.
+#   - catchable `ValueError` in JavaScript output and, on Linux, on the VM.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -16,6 +16,15 @@ FFI_CC="$(omg_c_compiler)"
 FFI_DEFAULT_TARGET="$(omg_default_target)"
 FFI_HAS_NODE=""
 command -v node >/dev/null 2>&1 && FFI_HAS_NODE=1
+
+# Can programs that omg makes without a C compiler load libraries here, and
+# how does `omg` run one that does?
+FFI_LIBRARIES=1
+FFI_RUN=--vm
+if [ "$FFI_DEFAULT_TARGET" = "linux-x64" ]; then
+    FFI_RUN=""
+    [ -e /lib64/ld-linux-x86-64.so.2 ] || [ -e /lib/ld-musl-x86_64.so.1 ] || FFI_LIBRARIES=""
+fi
 
 ffi_norm() {
     tr -d '\r'
@@ -82,7 +91,7 @@ ffi_assert_native_paths() {
 # Run a program that calls `ffi_open` across every backend that supports
 # dynamic library loading on this host:
 #   - Windows x64: VM, native x64 `--build`, and `--target c` (if CC present)
-#   - Linux x64 (static ELF): `--target c` (if CC present); static ELF tested separately
+#   - Linux x64: run as machine code, native `--build`, and `--target c` (if CC present)
 #   - macOS / C-built omg: VM and `--build` (which uses C)
 ffi_assert_dl_paths() {
     local name="$1" src="$2" expected="$3"
@@ -90,13 +99,15 @@ ffi_assert_dl_paths() {
     local stem got rc problems="" ran=0
     stem="$TMPDIR_TEST/$(basename "$src" .omg)"
 
-    if [ "$FFI_DEFAULT_TARGET" != "linux-x64" ]; then
+    if [ -n "$FFI_LIBRARIES" ]; then
         ran=1
-        got=$("$OMG_NATIVE" --vm "$src" "$@" 2>&1); rc=$?
+        # The VM of Linux is part of a static program, which has no C
+        # library: there it is machine code that runs.
+        got=$("$OMG_NATIVE" $FFI_RUN "$src" "$@" 2>&1); rc=$?
         got=$(printf '%s' "$got" | ffi_norm)
         if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
             problems="$problems
-      interpreted (rc=$rc): $(printf '%q' "$got")"
+      run${FFI_RUN:+ with $FFI_RUN} (rc=$rc): $(printf '%q' "$got")"
         fi
 
         if "$OMG_NATIVE" --build "$src" "$stem-built" >/dev/null 2>&1; then
@@ -128,7 +139,7 @@ ffi_assert_dl_paths() {
     fi
 
     if [ "$ran" = 0 ]; then
-        echo "  skip  $name (no C compiler on static Linux ELF host)"
+        echo "  skip  $name (no C library here)"
     elif [ -z "$problems" ]; then
         pass "$name"
     else
@@ -632,29 +643,66 @@ ValueError
 ValueError"
 
 if [ "$FFI_DEFAULT_TARGET" = "linux-x64" ]; then
-    section "FFI: static Linux ELF dynamic-loading diagnostic"
-    cat > "$TMPDIR_TEST/ffi_linux_static.omg" <<'EOF'
+    section "FFI: the C library on Linux, without a C compiler"
+    cat > "$TMPDIR_TEST/ffi_linux.omg" <<'EOF'
 ;;;omg
 proc err_kind(e) {
     alloc i := str_find(e, ":")
     if i < 0 { return e }
     return e[0:i]
 }
+alloc libc := none
 try {
-    ffi_open("libc.so.6")
-    emit "no-error"
+    libc := ffi_open("libc.so.6")
 } except e {
     emit err_kind(e)
+    exit(4)
 }
+emit ffi_call(ffi_sym(libc, "strlen"), "i64:str", ["hello"])
+# What C prints stays between the lines around it, in a pipe as well.
+emit "before"
+ffi_call(ffi_sym(libc, "puts"), "i32:str", ["from C"])
+emit "after"
+try { ffi_open("libnot-there.so") } except e { emit e[0:length("ValueError: ffi_open: cannot load 'libnot-there.so': ")] }
+try { ffi_sym(libc, "not_there") } except e { emit err_kind(e) }
+emit [length(args), args[-1]]
+# What is left in C's buffers is written when the program ends.
+ffi_call(ffi_sym(libc, "printf"), "i32:str", ["the end"])
+if args[-1] == "panic" { panic("oh") }
+exit(3)
 EOF
-    got_vm=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_linux_static.omg" 2>&1 | ffi_norm)
-    assert_eq "static Linux ELF (VM) raises catchable ValueError on ffi_open" "ValueError" "$got_vm"
-    if "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_linux_static.omg" "$TMPDIR_TEST/ffi_linux_static-bin" >/dev/null 2>&1; then
-        got_elf=$(ffi_run_bin "$TMPDIR_TEST/ffi_linux_static-bin" 2>&1 | ffi_norm)
-        assert_eq "static Linux ELF (--build) raises catchable ValueError on ffi_open" "ValueError" "$got_elf"
+    ffi_wanted="5
+before
+from C
+after
+ValueError: ffi_open: cannot load 'libnot-there.so': 
+ValueError
+[2, one]
+the end 3"
+    if [ -n "$FFI_LIBRARIES" ]; then
+        got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_linux.omg" one 2>&1; echo " $?")
+        assert_eq "libc in a program that omg runs" "$ffi_wanted" "$got"
+        "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_linux.omg" "$TMPDIR_TEST/ffi_linux" >/dev/null 2>&1
+        got=$("$TMPDIR_TEST/ffi_linux" one 2>&1; echo " $?")
+        assert_eq "libc in an executable" "$ffi_wanted" "$got"
+        "$OMG_NATIVE" --build --debug "$TMPDIR_TEST/ffi_linux.omg" "$TMPDIR_TEST/ffi_linux_debug" >/dev/null 2>&1
+        got=$("$TMPDIR_TEST/ffi_linux_debug" one 2>&1; echo " $?")
+        assert_eq "libc in an executable with debug information" "$ffi_wanted" "$got"
+        got=$("$TMPDIR_TEST/ffi_linux" panic 2>/dev/null | tail -1; echo " ${PIPESTATUS[0]}")
+        assert_eq "C's buffers are written after an error too" "the end 1" "$got"
     else
-        fail "static Linux ELF (--build) compile" "failed to build"
+        got=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_linux.omg" 2>&1; echo " $?")
+        assert_eq "no C library here: a ValueError that can be caught" "ValueError
+ 4" "$got"
     fi
+    got=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_linux.omg" 2>&1; echo " $?")
+    assert_eq "the VM has no C library: a ValueError that can be caught" "ValueError
+ 4" "$got"
+    # A program that loads no library stays one that needs nothing.
+    printf ';;;omg\nalloc p := ffi_alloc(8)\nemit ffi_read(p, "i64", 0)\n' > "$TMPDIR_TEST/ffi_static.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_static.omg" "$TMPDIR_TEST/ffi_static" >/dev/null 2>&1
+    assert_eq "no dynamic linker in a program without ffi_open" "0" \
+        "$(grep -c 'ld-linux' "$TMPDIR_TEST/ffi_static")"
 fi
 
 section "FFI: compiled C shared library (.dll / .so)"
@@ -942,10 +990,10 @@ verify_demo_output() {
     fi
 }
 
-if [ "$FFI_DEFAULT_TARGET" != "linux-x64" ]; then
+if [ -n "$FFI_LIBRARIES" ]; then
     demo_out=$("$OMG_NATIVE" "$REPO_ROOT/examples/ffi_demo.omg" 2>&1); demo_rc=$?
     demo_out=$(printf '%s' "$demo_out" | ffi_norm)
-    verify_demo_output "interpreted" "$demo_out" "$demo_rc"
+    verify_demo_output "run" "$demo_out" "$demo_rc"
 
     if "$OMG_NATIVE" --build "$REPO_ROOT/examples/ffi_demo.omg" "$TMPDIR_TEST/ffi_demo-built" >/dev/null 2>&1; then
         demo_out=$(ffi_run_bin "$TMPDIR_TEST/ffi_demo-built" 2>&1); demo_rc=$?

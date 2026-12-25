@@ -784,7 +784,7 @@ typed memory access, and re-entrant C callbacks:
 
 | Call | Result |
 | ---- | ------ |
-| `ffi_open(path)` | load a shared library (`.dll` via `LoadLibraryW` on Windows; `.so`/`.dylib` via `dlopen` on POSIX `--target c`) and return an Int handle; failure raises ValueError |
+| `ffi_open(path)` | load a shared library (`.dll` via `LoadLibraryW` on Windows; `.so`/`.dylib` via `dlopen` on Linux and macOS) and return an Int handle; failure raises ValueError |
 | `ffi_sym(lib, name)` | resolve an exported C symbol address (`GetProcAddress` / `dlsym`) as an Int pointer; missing symbol raises ValueError |
 | `ffi_call(fn_ptr, sig, args)` | call a C function with up to 6 typed arguments (`args` is a list). `sig` is `"<ret>:<t0>,<t1>,..."` (empty after `:` for 0 args) using type codes `void`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `ptr` (also accepts `none` as `NULL` and a byte list as zero-copy `uint8_t*`), and `str` |
 | `ffi_close(lib)` | unload a shared library (`FreeLibrary` / `dlclose`); returns `none` |
@@ -804,12 +804,14 @@ Platform notes:
   FFI including callbacks (`LoadLibraryW`/`dlopen` with `-ldl` on POSIX;
   zero-`libffi` dispatch and static trampoline pools for Windows x64,
   System V AMD64, and AArch64).
-- **Static Linux x86-64 ELF (`--build` on Linux)**: `ffi_alloc`,
-  `ffi_free`, `ffi_read`, `ffi_write`, `ffi_callback`, and
-  `ffi_callback_free` work natively; `ffi_open` and `ffi_sym` raise a
-  catchable `ValueError` pointing to `--target c` because static Linux
-  ELF executables have no `PT_INTERP`/dynamic loader (use `--target c`
-  for full shared-library + callback support).
+- **Linux x86-64 (`omg foo.omg` and `--build`)**: full C FFI with the
+  C library of the system, and no C compiler. A program with `ffi_open`
+  or `ffi_sym` in it (or in what it imports, such as `std/ffi`) is
+  started by the system's dynamic linker, so it needs a C library
+  (glibc or musl) where it runs; every other program stays static and
+  needs nothing. The VM (`omg --vm`, the REPL) and a system without a C
+  library raise a catchable `ValueError` in `ffi_open` and `ffi_sym`;
+  the other eight builtins work there too.
 - **JavaScript (`--emit-js` / browser)**: all 10 `ffi_*` builtins raise a
   catchable `ValueError`.
 - Higher-level OOP wrappers (`Library`, `Buffer`, ABI-aligned `Struct`,

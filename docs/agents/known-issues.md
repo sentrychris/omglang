@@ -20,7 +20,7 @@ and so behaves like the x86-64 column. Two things differ:
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | no |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
-| Native C FFI (`ffi_*`) | matches host `omg` build (full on Windows & C builds; memory ops & callbacks on static Linux ELF) | Windows: full (all 10 builtins incl. callbacks); static Linux ELF: `ffi_alloc`/`ffi_free`/`ffi_read`/`ffi_write`/`ffi_callback`/`ffi_callback_free` work natively (`ffi_open`/`ffi_sym` raise ValueError → use `--target c`) | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX) | no (ValueError) |
+| Native C FFI (`ffi_*`) | full on Windows and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise ValueError | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX) | no (ValueError) |
 
 Deep recursion fails cleanly everywhere with a catchable RuntimeError,
 and so does comparing two values that contain themselves.
@@ -33,15 +33,11 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 - No TLS in the runtime (the browser does TLS in OMG) and no
   `tcp_shutdown`.
-- Native C FFI on static Linux x86-64 ELF: `ffi_alloc`, `ffi_free`,
-  `ffi_read`, `ffi_write`, `ffi_callback`, and `ffi_callback_free` work
-  natively, while `ffi_open` and `ffi_sym` raise a catchable `ValueError`
-  pointing to `--target c` because static Linux ELF executables have no
-  `PT_INTERP`/dynamic loader (use `--target c` for full shared-library +
-  callback support). Windows x86-64 builds (and `bin/omg.exe`) and
-  `--target c` builds on all OSes support full C FFI across all 10
-  builtins (up to 6 typed arguments, static 64-slot re-entrant callback
-  trampolines, zero `libffi`, zero RWX/W^X JIT).
+- A program on Linux that loads shared libraries (`ffi_open`) needs the
+  system's C library: it is started by the dynamic linker, which is named
+  in the file. One built where there is glibc does not run where there is
+  only musl, and the other way round. `omg --profile` runs such a program
+  without its libraries, so `ffi_open` raises there.
 - `pow`, `sin`, `cos`, `tan` and `log` use x87 instructions and can
   differ from a C library or a JavaScript engine in the last digit;
   `tan(1.0)` differs by one ulp between the Linux and Windows runtimes.
