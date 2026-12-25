@@ -1,0 +1,400 @@
+;;;omg
+
+# ss: the sockets of this machine, what is at their other end, and what waits in
+# them. It reads /proc/net, so it works on Linux as well as on OMG OS.
+# PROC_ROOT in the environment is a folder to read in place of /proc.
+
+import "../lib/address.omg" as address
+import "lib/cmd.omg" as cmd
+import "lib/nets.omg" as nets
+import "lib/proc.omg" as processes
+import "std/str" as str
+
+cmd.st.usage := "[-t] [-u] [-x] [-w] [-a|-l] [-n] [-4|-6] [-e] [-o] [-p] [-H] [-s] [state NAME] [FILTER]\n\nFILTER: sport|dport = :PORT, src|dst ADDRESS[/BITS][:PORT], with and, or, not, ( )"
+
+# As they are numbered in /proc.
+alloc STATES := ["", "ESTAB", "SYN-SENT", "SYN-RECV", "FIN-WAIT-1", "FIN-WAIT-2", "TIME-WAIT", "UNCONN", "CLOSE-WAIT", "LAST-ACK", "LISTEN", "CLOSING"]
+alloc ESTAB := 1
+alloc CLOSED := 7
+alloc LISTEN := 10
+alloc NAMES := {
+    established: [1], "syn-sent": [2], "syn-recv": [3], "fin-wait-1": [4], "fin-wait-2": [5], "time-wait": [6], closed: [7],
+    unconnected: [7], "close-wait": [8], "last-ack": [9], listening: [10], closing: [11],
+    connected: [1, 2, 3, 4, 5, 6, 8, 9, 11], synchronized: [1, 4, 5, 6, 8, 9, 11], all: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+}
+alloc TIMERS := ["off", "on", "keepalive", "timewait", "persist", "unknown"]
+alloc UNIX_KINDS := ["", "u_str", "u_dgr", "", "", "u_seq"]
+alloc TICK := 10                        # the times in /proc are hundredths of a second
+
+alloc st := {ports: {}, users: none}
+
+proc main() {
+    nets.st.proc_ := env_get("PROC_ROOT") ?? "/proc"
+    if nets.st.proc_ == "" { nets.st.proc_ := "/proc" }
+    alloc o := cmd.options("tuxwaln46eopHsr", {
+        tcp: "t", udp: "u", unix: "x", raw: "w", all: "a", listening: "l", numeric: "n", ipv4: "4", ipv6: "6",
+        extended: "e", options: "o", processes: "p", "no-header": "H", summary: "s"
+    })
+    if o.r > 0 { cmd.fail("names of machines are not looked up") }
+    if o.s > 0 { return summary() }
+    alloc kinds := [k for k in ["x", "w", "u", "t"] if o[k] > 0]
+    if length(kinds) == 0 { kinds := o["4"] + o["6"] > 0 ? ["w", "u", "t"] : ["x", "w", "u", "t"] }
+    if o.n == 0 { st.ports := services() }
+
+    # Which states, and then the filter.
+    alloc states := o.a > 0 ? NAMES.all : o.l > 0 ? [LISTEN, CLOSED] : [1, 2, 4, 5, 8, 9, 11]
+    alloc words := o.rest
+    alloc said := false
+    loop length(words) > 1 and (words[0] == "state" or words[0] == "exclude") {
+        if not has_key(NAMES, words[1]) { cmd.fail(f"there is no state {words[1]}, only {list_join(dict_keys(NAMES), ", ")}") }
+        alloc these := NAMES[words[1]]
+        if words[0] == "exclude" {
+            states := [s for s in said or o.a > 0 ? states : NAMES.all if not (s in these)]
+        } else {
+            states := said ? states + these : these
+        }
+        said := true
+        words := words[2:]
+    }
+    alloc test := filter(words)
+
+    alloc rows := []
+    for k in kinds {
+        for s in k == "x" ? local_sockets() : inet(k) {
+            if not (s.state in states) or (k == "x" and length(words) > 0) { continue }
+            if (o["4"] > 0 or o["6"] > 0) and (s.six == none or (s.six and o["6"] == 0) or (not s.six and o["4"] == 0)) { continue }
+            if test == none or fits(test, s) { append(rows, s) }
+        }
+    }
+    show(o, kinds, rows, said and length(states) == 1)
+    return none
+}
+
+# === reading ================================================================
+
+proc service(port, udp) {
+    alloc key := (udp ? "u" : "t") + port
+    return has_key(st.ports, key) ? st.ports[key] : f"{port}"
+}
+
+# The names of ports, if this machine has a list.
+proc services() {
+    alloc out := {}
+    for line in cmd.fields_of(processes.text_of("/etc/services"), "\n") {
+        alloc words := processes.words(cmd.fields_of(line, "#")[0])
+        if length(words) < 2 { continue }
+        alloc parts := cmd.fields_of(words[1], "/")
+        if length(parts) != 2 or not cmd.digits(parts[0]) { continue }
+        alloc key := (parts[1] == "udp" ? "u" : parts[1] == "tcp" ? "t" : "-") + int(parts[0])
+        if not has_key(out, key) { out[key] := words[0] }
+    }
+    return out
+}
+
+# "0F02000A:0016" and the same with IPv6, whose numbers have their last byte first too.
+proc place(text) {
+    alloc parts := cmd.fields_of(text, ":")
+    alloc b := nets.hex_bytes(parts[0])
+    alloc out := to_bytes([])
+    for i in 0..length(b) // 4 { out := out + nets.turned(b[i * 4:i * 4 + 4]) }
+    return [out, nets.of_hex(parts[1])]
+}
+
+proc inet(kind) {
+    alloc out := []
+    for [name, six] in kind == "t" ? [["tcp", false], ["tcp6", true]] : kind == "u" ? [["udp", false], ["udp6", true]] : [["raw", false], ["raw6", true]] {
+        for w in nets.table(f"/proc/net/{name}") {
+            if w[0] == "sl" or length(w) < 10 { continue }
+            alloc queues := cmd.fields_of(w[4], ":")
+            alloc timer := cmd.fields_of(w[5], ":")
+            append(out, {
+                kind: kind == "t" ? "tcp" : kind == "u" ? "udp" : "raw", six: six, state: nets.of_hex(w[3]),
+                here: place(w[1]), there: place(w[2]), out_: nets.of_hex(queues[0]), in_: nets.of_hex(queues[1]),
+                timer: nets.of_hex(timer[0]), left: nets.of_hex(timer[1]) * TICK, again: nets.of_hex(w[6]), user: int(w[7]), inode: int(w[9])
+            })
+        }
+    }
+    return out
+}
+
+# Sockets between programs on this machine. A name can have blanks in it.
+proc local_sockets() {
+    alloc out := []
+    for line in cmd.fields_of(nets.text_of("/proc/net/unix"), "\n") {
+        alloc w := processes.words(line)
+        if length(w) < 7 or w[0] == "Num" { continue }
+        alloc type := nets.of_hex(w[4])
+        alloc listens := (nets.of_hex(w[3]) & 0x10000) != 0
+        alloc at := length(w) > 7 ? str_find(line, " " + w[7]) + 1 : length(line)
+        append(out, {
+            kind: type < length(UNIX_KINDS) and UNIX_KINDS[type] != "" ? UNIX_KINDS[type] : "u_str", six: none,
+            state: listens ? LISTEN : w[5] == "03" ? ESTAB : w[5] == "02" ? 2 : CLOSED, name: line[at:], inode: int(w[6]),
+            out_: 0, in_: 0, timer: 0, left: 0, again: 0, user: 0
+        })
+    }
+    return out
+}
+
+# === filters ================================================================
+
+alloc AND := ["and", "&&", "&"]
+alloc OR := ["or", "||", "|"]
+alloc NOT := ["not", "!"]
+alloc SAME := {"=": "=", "==": "=", eq: "=", "!=": "!", ne: "!", "<=": "l", le: "l", "leq": "l", ">=": "g", ge: "g", "geq": "g", "<": "<", lt: "<", ">": ">", gt: ">"}
+
+proc filter(words) {
+    if length(words) == 0 { return none }
+    # Brackets can stand right at a word.
+    alloc all := []
+    for w in words {
+        for part in processes.words(str.replace_all(str.replace_all(w, "(", " ( "), ")", " ) ")) { append(all, part) }
+    }
+    alloc p := {w: all, at: 0}
+    alloc out := any_of(p)
+    if p.at < length(all) { cmd.fail(f"I do not understand {all[p.at]} in the filter") }
+    return out
+}
+
+proc next_is(p, these) {
+    if p.at < length(p.w) and p.w[p.at] in these {
+        p.at += 1
+        return true
+    }
+    return false
+}
+
+proc any_of(p) {
+    alloc out := {op: "or", all: [all_of(p)]}
+    loop next_is(p, OR) { append(out.all, all_of(p)) }
+    return out
+}
+
+proc all_of(p) {
+    alloc out := {op: "and", all: [one_of(p)]}
+    loop next_is(p, AND) or (p.at < length(p.w) and not (p.w[p.at] in OR) and p.w[p.at] != ")") { append(out.all, one_of(p)) }
+    return out
+}
+
+proc one_of(p) {
+    if next_is(p, NOT) { return {op: "not", all: [one_of(p)]} }
+    if next_is(p, ["("]) {
+        alloc out := any_of(p)
+        if not next_is(p, [")"]) { cmd.fail("a ) is missing in the filter") }
+        return out
+    }
+    if p.at + 1 >= length(p.w) { cmd.fail("the filter ends too early") }
+    alloc what := p.w[p.at]
+    p.at += 1
+    alloc how := "="
+    if has_key(SAME, p.w[p.at]) {
+        how := SAME[p.w[p.at]]
+        p.at += 1
+    }
+    if p.at >= length(p.w) { cmd.fail("the filter ends too early") }
+    alloc value := p.w[p.at]
+    p.at += 1
+    if what == "sport" or what == "dport" { return {op: what, how: how, port: port_of(value[:1] == ":" ? value[1:] : value)} }
+    if what == "src" or what == "dst" {
+        # An address, one with a port behind it, or only that. IPv6 is in [ ] then.
+        alloc bits := -1
+        alloc port := -1
+        alloc text := value
+        alloc colon := last_of(text, ":")
+        if colon >= 0 and (text[:1] == "[" ? colon > last_of(text, "]") : str_find(text, ":") == colon) {
+            port := port_of(text[colon + 1:])
+            text := text[:colon]
+        }
+        text := str.replace_all(str.replace_all(text, "[", ""), "]", "")
+        alloc slash := str_find(text, "/")
+        if slash >= 0 {
+            bits := cmd.number(text[slash + 1:], "the size of a network")
+            text := text[:slash]
+        }
+        alloc b := text == "" or text == "*" ? none : address.read(text)
+        if b == none and text != "" and text != "*" { cmd.fail(f"{value} is not an address") }
+        if how != "=" and how != "!" { cmd.fail("addresses are the same or not") }
+        return {op: what, how: how, address: b, bits: b == none ? 0 : bits < 0 ? length(b) * 8 : bits, port: port}
+    }
+    cmd.fail(f"I do not understand {what} in the filter")
+}
+
+proc last_of(text, c) {
+    alloc i := length(text) - 1
+    loop i >= 0 and text[i] != c { i -= 1 }
+    return i
+}
+
+proc port_of(text) {
+    if cmd.digits(text) and int(text) < 65536 { return int(text) }
+    for key, name in length(dict_keys(st.ports)) > 0 ? st.ports : services() {
+        if name == text { return int(key[1:]) }
+    }
+    cmd.fail(f"there is no port {text}")
+}
+
+proc fits(t, s) {
+    if t.op == "or" {
+        for one in t.all {
+            if fits(one, s) { return true }
+        }
+        return false
+    }
+    if t.op == "and" {
+        for one in t.all {
+            if not fits(one, s) { return false }
+        }
+        return true
+    }
+    if t.op == "not" { return not fits(t.all[0], s) }
+    alloc side := t.op == "sport" or t.op == "src" ? s.here : s.there
+    if t.op == "sport" or t.op == "dport" {
+        if t.how == "=" { return side[1] == t.port }
+        if t.how == "!" { return side[1] != t.port }
+        if t.how == "l" { return side[1] <= t.port }
+        if t.how == "g" { return side[1] >= t.port }
+        return t.how == "<" ? side[1] < t.port : side[1] > t.port
+    }
+    alloc same := t.port < 0 or side[1] == t.port
+    if t.address != none { same := same and address.same_network(plain(side[0]), t.address, t.bits) }
+    return same == (t.how == "=")
+}
+
+# An IPv4 address on a socket for both kinds of IP.
+proc plain(b) { return length(b) == 16 and b[:12] == to_bytes(list_repeat(0, 10) + [255, 255]) ? b[12:] : b }
+
+# === showing ================================================================
+
+proc spaces(n) { return n > 0 ? list_join(list_repeat(" ", n), "") : "" }
+
+proc place_text(s, side) {
+    if s.six == none { return side == "here" ? [s.name == "" ? "*" : s.name, f"{s.inode}"] : ["*", "0"] }
+    alloc [b, port] := s[side]
+    alloc text := address.text(b)
+    if s.six { text := b == bytes_repeat(0, 16) ? "*" : plain(b) != b ? "[::ffff:" + address.text(plain(b)) + "]" : f"[{text}]" }
+    alloc p := port == 0 ? "*" : s.kind == "raw" ? (port == 1 and has_key(st.ports, "t80") ? "icmp" : f"{port}") : service(port, s.kind == "udp")
+    return [text, p]
+}
+
+proc time_text(ms) {
+    alloc s := ms // 1000
+    ms := ms % 1000
+    alloc min := s // 60
+    s := s % 60
+    alloc out := ""
+    if min > 0 {
+        ms := 0
+        out := f"{min}min"
+        if min > 9 { s := 0 }
+    }
+    if s > 0 {
+        if s > 9 { ms := 0 }
+        out := out + s + (ms > 0 ? "." : "sec")
+    }
+    if ms > 0 { out := out + (ms < 100 ? "0" : "") + (ms < 10 ? "0" : "") + ms + "ms" }
+    return out
+}
+
+proc about(o, s) {
+    alloc out := []
+    if o.p > 0 {
+        alloc who := users_of(s.inode)
+        if who != "" { append(out, who) }
+    }
+    if s.kind == "tcp" and s.timer != 0 and o.o + o.e > 0 {
+        append(out, f"timer:({TIMERS[s.timer < 5 ? s.timer : 5]},{time_text(s.left)},{s.again})")
+    }
+    if o.e > 0 and s.six != none {
+        if s.user != 0 { append(out, f"uid:{s.user}") }
+        append(out, f"ino:{s.inode}")
+        append(out, "sk:0")
+    }
+    return list_join(out, " ")
+}
+
+# Which programs have it open: users:(("name",pid=1,fd=3)). /proc says that for our own
+# programs, for root all, and in OMG OS not yet.
+proc users_of(inode) {
+    if st.users == none {
+        st.users := {}
+        for pid in read_dir(nets.st.proc_) {
+            if not cmd.digits(pid) { continue }
+            try {
+                alloc name := cmd.fields_of(nets.text_of(f"/proc/{pid}/comm"), "\n")[0]
+                for fd in read_dir(f"{nets.st.proc_}/{pid}/fd") {
+                    alloc to := link_of(f"{nets.st.proc_}/{pid}/fd/{fd}")
+                    if str.starts_with(to, "socket:[") {
+                        alloc key := to[8:length(to) - 1]
+                        if not has_key(st.users, key) { st.users[key] := [] }
+                        append(st.users[key], f"(\"{name}\",pid={pid},fd={fd})")
+                    }
+                }
+            } except { }
+        }
+    }
+    return has_key(st.users, f"{inode}") ? "users:(" + list_join(st.users[f"{inode}"], ",") + ")" : ""
+}
+
+proc link_of(path) {
+    try {
+        return link_target(path)
+    } except { return "" }
+}
+
+proc show(o, kinds, rows, one_state) {
+    # {text, side}: which side the words of a column are at; the colon of an address
+    # stands above the others.
+    alloc heads := ["Netid", "State", "Recv-Q", "Send-Q", "Local Address", "Port", "Peer Address", "Port", "Process"]
+    alloc table := []
+    for s in rows {
+        alloc here := place_text(s, "here")
+        alloc there := place_text(s, "there")
+        append(table, [s.kind, STATES[s.state < length(STATES) ? s.state : 0], f"{s.in_}", f"{s.out_}", here[0], here[1], there[0], there[1], about(o, s)])
+    }
+    alloc wide := [length(h) for h in heads]
+    for r in table {
+        for i, text in r {
+            if length(text) > wide[i] { wide[i] := length(text) }
+        }
+    }
+    for r in (o.H > 0 ? [] : [heads]) + table {
+        alloc out := ""
+        for i, text in r {
+            if (i == 0 and length(kinds) == 1 and kinds[0] != "x") or (i == 1 and one_state) { continue }
+            alloc room := spaces(wide[i] - length(text))
+            alloc colon := r[0] == heads[0] or r[0][:2] != "u_" ? ":" : " "
+            if i == 4 or i == 6 { out := out + room + text + colon } else { out := out + text + room + " " }
+        }
+        cmd.line(str.trim_right(out))
+    }
+    return none
+}
+
+# How many there are of each kind.
+proc summary() {
+    alloc n := {tcp: [0, 0], udp: [0, 0], raw: [0, 0]}
+    alloc open := 0
+    alloc over := 0
+    alloc closed := 0
+    for [kind, name] in [["t", "tcp"], ["u", "udp"], ["w", "raw"]] {
+        for s in inet(kind) {
+            if kind == "t" {
+                if s.state == ESTAB { open += 1 }
+                if s.state == 6 { over += 1 }
+                if s.state == 6 or s.state == CLOSED { closed += 1 }
+                if s.state == 6 { continue }
+            }
+            n[name][s.six ? 1 : 0] += 1
+        }
+    }
+    alloc all := n.tcp[0] + n.tcp[1] + n.udp[0] + n.udp[1] + n.raw[0] + n.raw[1]
+    cmd.line(f"Total: {all + length(local_sockets())}")
+    cmd.line(f"TCP:   {n.tcp[0] + n.tcp[1] + over} (estab {open}, closed {closed}, orphaned 0, timewait {over})")
+    cmd.line("")
+    cmd.line("Transport Total     IP        IPv6")
+    for [head, a] in [["RAW", n.raw], ["UDP", n.udp], ["TCP", n.tcp]] {
+        cmd.line(f"{head}\t  {a[0] + a[1]}" + spaces(10 - length(f"{a[0] + a[1]}")) + f"{a[0]}" + spaces(10 - length(f"{a[0]}")) + f"{a[1]}")
+    }
+    return none
+}
+
+cmd.run("ss", main)
