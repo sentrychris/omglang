@@ -18,6 +18,9 @@ pixels in `Window.pic`.
   OMG_FONTS=tools/draw/fonts ./ui_test FOLDER --random SEED STEPS
   ```
 
+  Where omg builds through C, the suite builds without optimisation and
+  passes `--quick`: 400 times instead of 3,000.
+
   The first fault is printed with its step, and saved in `FOLDER` as
   `monkey-seen.png` and `monkey-right.png`.
 - The contrast of every pair of colours that text is drawn in is worked

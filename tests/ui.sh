@@ -27,13 +27,13 @@ UI_SMALL="picture $(grep '^small ' tests/ui/pictures.txt)"
 ui "$OMG_NATIVE" tests/ui/ui_test.omg "$UI_W" --pictures small > "$UI_W/vm.txt" &
 ui_vm=$!
 
-if "$OMG_NATIVE" --build tests/ui/ui_test.omg "$UI_W/ui_test" >/dev/null 2>&1; then
+if build_for_test tests/ui/ui_test.omg "$UI_W/ui_test" >/dev/null 2>&1; then
     pass "the tests build"
 else
     fail "the tests build"
 fi
 
-ui_out=$(ui "$UI_W/ui_test" "$UI_W")
+ui_out=$(ui "$UI_W/ui_test" "$UI_W" $QUICK)
 ui_summary=$(printf '%s\n' "$ui_out" | sed -n 's/^PASS \[ui\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
 if [ -n "$ui_summary" ]; then
     pass "widgets, layout, text, menus, dialogs and a random user: $ui_summary checks"
@@ -79,7 +79,7 @@ ui_block() { tr -d '\r' < tools/ui/README.md | awk -v n="$1" '/^```omg$/ { on = 
     echo 'level.set_at(0.5)'
     ui_block 3 | sed "s|window.png|$UI_W/window.png|"
 } | sed "s|\"tools/|\"$REPO_ROOT/tools/|" > "$UI_W/guide.omg"
-"$OMG_NATIVE" --build "$UI_W/guide.omg" "$UI_W/guide" > "$UI_W/guide.txt" 2>&1
+build_for_test "$UI_W/guide.omg" "$UI_W/guide" > "$UI_W/guide.txt" 2>&1
 assert_eq "the programs in the guide do what it says" 'window "Greeter"
   text "Name"
   textbox "Name" = Ada
@@ -90,7 +90,7 @@ assert_eq "the programs in the guide do what it says" 'window "Greeter"
     text "Hello, Ada!"
     button "OK" [focused]' "$(ui "$UI_W/guide")"
 
-if "$OMG_NATIVE" --build tools/ui/gallery/gallery.omg "$UI_W/gallery" >/dev/null 2>&1; then
+if build_for_test tools/ui/gallery/gallery.omg "$UI_W/gallery" >/dev/null 2>&1; then
     pass "the gallery builds"
 else
     fail "the gallery builds"

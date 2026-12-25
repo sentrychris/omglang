@@ -56,7 +56,7 @@ same as when the user chooses.
 | `Space()` | nothing: it takes what room is left and pushes the rest to the far side |
 | `Scroll(kid)` | a part of a window that scrolls |
 | `Tabs([["General", widget], ...])` | pages, one at a time; `turn_to(at)`, `on_change` |
-| `Split(a, b)` | two widgets with a border that can be moved |
+| `Split(a, b)` | two widgets with a border that can be moved; `upright` puts one over the other. While one is not shown, the other has all the room |
 | `Section(title, kid)` | a title over what belongs to it |
 | `form([widgets])`, `labelled(widget)` | widgets with their names beside them, or above |
 
@@ -75,7 +75,7 @@ same as when the user chooses.
 | `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
 | `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `bad` (what is wrong with the text), `on_enter` |
 | `Number(name, low, high, at, fn)` | the number. `step` |
-| `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`, `inks` (colours for parts of a line) |
+| `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `framed: false` where it fills a window |
 | `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
 | `Table(name, columns, rows, fn)` | the same, with heads that sort; see `column()` |
 | `MenuBar([["File", items], ...])` | nothing |
