@@ -580,8 +580,8 @@ A large article of 30,000 Hebrew words is laid out in half a second.
 What does not have room for itself there sticks out at the right, not at
 the left, because the window cannot scroll to the left of the page.
 
-**Text from an input method.** While the keyboard writes Chinese, Japanese
-or Korean, the keys go to it before the page hears of them, in every field
+**Text from an input method.** While the keyboard writes Chinese, Japanese,
+Korean, Vietnamese or Amharic, the keys go to it before the page hears of them, in every field
 but those for a password, in the bar for the address and in the one that
 looks for text. What is not finished stands underlined where it will be,
 but is not in the field yet. When it is, scripts are told in the order of
