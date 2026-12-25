@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # עורך טקסט
 
@@ -11,6 +11,7 @@
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: טקסט חדש, פותח טקסט, שומר אותו
 - `Ctrl+Shift+S`: שומר אותו בשם אחר
+- `Ctrl+P`: [מדפיס](print.md) אותו, שמור או לא
 - `Ctrl+W`: סוגר את הטקסט הזה; `Ctrl+Page Up`, `Ctrl+Page Down` עוברים לאחרים
 - `Ctrl+F`, `F3`: מחפש, ומחפש את הבא; `Ctrl+H` מחליף
 - `Ctrl+G`: עובר לשורה
