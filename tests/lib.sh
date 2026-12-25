@@ -71,6 +71,21 @@ omg_c_compiler() {
     fi
 }
 
+# `build_for_test <in.omg> <out>`: a large test program as an executable.
+# Where omg builds through C it asks for the best code there is, which
+# takes the C compiler minutes for a program with a window and all that
+# is under it. A test runs once, so it does without. The program is then
+# ten times slower: $QUICK is "--quick" there, for tests that can do less.
+QUICK=""
+[ "$(omg_default_target)" = c ] && QUICK="--quick"
+build_for_test() {
+    if [ "$(omg_default_target)" != c ]; then
+        "$OMG_NATIVE" --build "$1" "$2"
+        return
+    fi
+    "$OMG_NATIVE" --emit-c "$1" "$2.c" && "$(omg_c_compiler)" -O0 -w "$2.c" -o "$2" -lm -ldl
+}
+
 # The first four bytes of a file, in hex: 7f454c46 for ELF, 4d5a.... for
 # a Windows executable.
 file_magic() {
