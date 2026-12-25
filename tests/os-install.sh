@@ -100,9 +100,9 @@ osi_start install os.img new.img
 osi_check login "a machine starts with an empty disk beside its own"
 osi_keys a d a tab tab e n g i n e tab e n g i n e ret
 osi_check desktop "Ada is its first user"
-osi_keys meta_l
+osi_keys meta_l i n s
 osi_check launcher "she opens the launcher"
-osi_keys i n s t a l l ret
+osi_keys t a l l ret
 osi_check "installer: the password" "the installer wants her password"
 osi_keys e n g i n e ret
 osi_check "installer: the disks" "and shows the disks"
