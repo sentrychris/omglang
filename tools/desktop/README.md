@@ -175,8 +175,9 @@ desktops on X11 share (EWMH):
   answer, and so all of its windows; one that answers loses nothing.
 - `x11.screen_picture` is the screen as it was when the user pressed the
   key Print, without the pointer. The server gives it only to the program
-  that has asked for that key with `x11.grab_key`, the shell, and only for
-  five seconds after it was pressed. `_NET_FRAME_EXTENTS` says how wide the
+  that has asked for that key with `x11.grab_key`, the shell, and only once:
+  when the lowest row was read it is gone, and after a minute in any case,
+  because a shell can be waiting for a slow disk. `_NET_FRAME_EXTENTS` says how wide the
   frame of a window is on each side.
 - `x11.bare` makes a window without a frame that lies over the others and
   is in no list, for a menu. It gets the keyboard only when it asks with
