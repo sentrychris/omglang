@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Pisanie po chińsku, japońsku, koreańsku i nie tylko
 
@@ -60,4 +60,4 @@ metody.
 
 Wybrane słowa następnym razem są na początku. Są w pliku, który możesz czytać tylko ty, i
 nigdy nie opuszczają komputera. „Zapomnij wybrane przeze mnie słowa” na stronie „Klawiatura”
-je usuwa.
+je usuwa. Okno prywatne przeglądarki niczego w nim nie zapisuje.

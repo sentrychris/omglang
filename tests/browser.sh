@@ -418,7 +418,7 @@ click 4 Select me:24 Select me:24 none ""' \
     # the picture is taken.
     br_writes() {
         echo "-- $1"
-        XDG_DATA_HOME="$BR_W/words" br_page --write-with "$1" --keys "$2" --size 700x500 --screenshot "$BR_W/compose.png" tests/browser/pages/js/compose.html
+        XDG_DATA_HOME="$BR_W/${3:-words}" br_page ${4:-} --write-with "$1" --keys "$2" --size 700x500 --screenshot "$BR_W/compose.png" tests/browser/pages/js/compose.html
     }
     assert_eq "what a page hears of text from an input method" \
         "$(tr -d '\r' < tests/browser/want/js-compose.txt)" \
@@ -426,6 +426,9 @@ click 4 Select me:24 Select me:24 none ""' \
            br_writes cn "Tab Tab Tab Home n i h a o Space w o Escape x i"
            br_writes kr "Control+f g k s r n r d j Escape Tab"
            br_writes de "Tab End Control+. k a t z e Down Enter x")"
+    br_writes de "Tab End Control+. k a t z e Down Enter x" private-words --private >/dev/null
+    assert_eq "... and what is chosen is remembered, but not from a private window" "signs.txt | " \
+        "$(cd "$BR_W/words/omg/typing" && echo *) | $(find "$BR_W/private-words" -type f 2>/dev/null)"
     # pages twice as large in a window twice as large
     assert_eq "scripts measure the same on a page that is enlarged" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
