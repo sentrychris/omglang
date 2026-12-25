@@ -457,6 +457,7 @@ files that `omg` runs with no source required.
 | Stage          | Where                             |
 | -------------- | --------------------------------- |
 | Lexer, parser, code generator, `.omgb` writer | `src/compiler.omg` |
+| Where a syntax error is, and hints | `src/diagnostics.omg` |
 | Bytecode VM    | `src/vm.omg`                      |
 | Bytecode reader for the back ends | `src/bytecode.omg` |
 | Bytecode → x86-64, ELF, PE | `src/backends/native-x64.omg` |

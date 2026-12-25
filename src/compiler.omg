@@ -358,6 +358,15 @@ proc append_utf8_cp(sb, cp) {
     }
 }
 
+# Every error of the tokenizer goes through here. `at` is the byte the
+# problem is at. cc_error_at keeps it for src/diagnostics.omg, which
+# shows the line with a marker under that place.
+proc lex_error(msg, at, line, file) {
+    cc_error_at := cc_text_base + at
+    cc_error_end := cc_error_at + 1
+    panic("SyntaxError: " + msg + " on line " + line + " in " + file)
+}
+
 # Decode a backslash escape starting at b[i] == 92 (with i + 1 < n),
 # appending its UTF-8 bytes to `sb` and returning the next byte index.
 proc decode_string_escape(b, i, n, sb, line, file) {
@@ -369,7 +378,7 @@ proc decode_string_escape(b, i, n, sb, line, file) {
             append_utf8_cp(sb, cp)
             return i + 4
         }
-        panic("SyntaxError: Invalid \\x escape sequence on line " + line + " in " + file)
+        lex_error("Invalid \\x escape sequence", i, line, file)
     }
     if c == 117 {
         # \u{H...} or \uNNNN
@@ -385,7 +394,7 @@ proc decode_string_escape(b, i, n, sb, line, file) {
                 j := j + 1
             }
             if nd == 0 or nd > 6 or j >= n or b[j] != 125 or cp > 1114111 or (cp >= 55296 and cp <= 57343) {
-                panic("SyntaxError: Invalid \\u escape sequence on line " + line + " in " + file)
+                lex_error("Invalid \\u escape sequence", i, line, file)
             }
             append_utf8_cp(sb, cp)
             return j + 1
@@ -393,12 +402,12 @@ proc decode_string_escape(b, i, n, sb, line, file) {
         if i + 5 < n and is_hex_digit(b[i + 2]) and is_hex_digit(b[i + 3]) and is_hex_digit(b[i + 4]) and is_hex_digit(b[i + 5]) {
             alloc cp := ((hex_val(b[i + 2]) * 16 + hex_val(b[i + 3])) * 16 + hex_val(b[i + 4])) * 16 + hex_val(b[i + 5])
             if cp >= 55296 and cp <= 57343 {
-                panic("SyntaxError: Invalid \\u escape sequence on line " + line + " in " + file)
+                lex_error("Invalid \\u escape sequence", i, line, file)
             }
             append_utf8_cp(sb, cp)
             return i + 6
         }
-        panic("SyntaxError: Invalid \\u escape sequence on line " + line + " in " + file)
+        lex_error("Invalid \\u escape sequence", i, line, file)
     }
     alloc esc := decode_escape(c)
     append(sb, esc[0])
@@ -564,7 +573,7 @@ proc char_at(b, i) {
 # that don't fit in a signed 64-bit integer are a SyntaxError here —
 # accumulating digit by digit would instead trip the VM's overflow
 # check and surface as an internal error inside the compiler.
-proc parse_int_literal(text, line, file) {
+proc parse_int_literal(text, at, line, file) {
     alloc k := 0
     alloc m := length(text)
     loop k < m - 1 and text[k] == "0" {
@@ -573,7 +582,7 @@ proc parse_int_literal(text, line, file) {
     alloc digits := text[k:]
     alloc nd := length(digits)
     if nd > 19 or (nd == 19 and digits > "9223372036854775807") {
-        panic("SyntaxError: Invalid integer literal '" + text + "' on line " + line + " in " + file)
+        lex_error("Invalid integer literal '" + text + "'", at, line, file)
     }
     alloc num := 0
     alloc j := 0
@@ -592,12 +601,52 @@ proc tokenize(src, file) {
     return tokenize_at(b, file, res[0], res[1])
 }
 
+# What src/diagnostics.omg uses to say where in a line an error is. A
+# compile that goes well pays for none of it: with `cc_places` false a
+# token is [kind, value, line], with it true the byte where the token
+# starts and the byte after its end follow.
+alloc cc_places := false
+# Where the text being tokenized starts in the file. Not 0 only for an
+# expression in an f-string, which the parser tokenizes on its own.
+alloc cc_text_base := 0
+# The first byte of the last error and the byte after it, or -1.
+alloc cc_error_at := -1
+alloc cc_error_end := -1
+
+proc keep_places(on) {
+    cc_places := on
+    cc_text_base := 0
+    cc_error_at := -1
+    cc_error_end := -1
+}
+
+proc error_place() {
+    return [cc_error_at, cc_error_end]
+}
+
+# Tokens before number `placed` have their place. If there is one more,
+# it is the one that was read from `start` up to `end`.
+proc place_token(tokens, placed, start, end) {
+    if placed == length(tokens) {
+        return placed
+    }
+    append(tokens[placed], cc_text_base + start)
+    append(tokens[placed], cc_text_base + end)
+    return placed + 1
+}
+
 proc tokenize_at(b, file, start_i, start_line) {
     alloc i := start_i
     alloc line := start_line
     alloc n := length(b)
     alloc tokens := []
+    alloc first := i
+    alloc placed := 0
     loop i < n {
+        if cc_places {
+            placed := place_token(tokens, placed, first, i)
+        }
+        first := i
         alloc c := b[i]
         alloc d := -1
         if i + 1 < n {
@@ -617,6 +666,7 @@ proc tokenize_at(b, file, start_i, start_line) {
         } elif c == 47 and d == 42 {
             # /* block comment */
             alloc comment_line := line
+            alloc comment_start := i
             i := i + 2
             loop i + 1 < n and (b[i] != 42 or b[i + 1] != 47) {
                 if b[i] == 10 {
@@ -630,7 +680,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                 # Ran off the end without finding the closing marker.
                 # Swallowing the rest of the file silently would turn a
                 # typo into a program that just stops early.
-                panic("SyntaxError: Unterminated block comment starting on line " + comment_line + " in " + file)
+                lex_error("Unterminated block comment starting", comment_start, comment_line, file)
             }
         } elif c == 48 and (d == 98 or d == 66) {
             # 0b... binary literal
@@ -647,7 +697,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                         bin_sig := bin_sig + 1
                     }
                     if bin_sig > 63 {
-                        panic("SyntaxError: Invalid binary literal on line " + line + " in " + file + ": number too large to fit in target type")
+                        lex_error("Invalid binary literal", first, line, file)
                     }
                     bin_num := bin_num * 2 + (b[i] - 48)
                     i := i + 1
@@ -658,7 +708,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                 }
             }
             if bin_digits == 0 {
-                panic("SyntaxError: Empty binary literal on line " + line + " in " + file)
+                lex_error("Empty binary literal", first, line, file)
             }
             append(tokens, ["NUM", bin_num, line])
         } elif c == 48 and (d == 120 or d == 88) {
@@ -679,7 +729,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                         hex_sig := hex_sig + 1
                     }
                     if hex_sig > 16 or (hex_sig == 16 and hex_first >= 8) {
-                        panic("SyntaxError: Invalid hex literal on line " + line + " in " + file)
+                        lex_error("Invalid hex literal", first, line, file)
                     }
                     hex_num := hex_num * 16 + hv
                     i := i + 1
@@ -690,7 +740,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                 }
             }
             if hex_digits == 0 {
-                panic("SyntaxError: Empty hex literal on line " + line + " in " + file)
+                lex_error("Empty hex literal", first, line, file)
             }
             append(tokens, ["NUM", hex_num, line])
         } elif c == 48 and (d == 111 or d == 79) {
@@ -707,7 +757,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                         oct_sig := oct_sig + 1
                     }
                     if oct_sig > 21 {
-                        panic("SyntaxError: Invalid octal literal on line " + line + " in " + file)
+                        lex_error("Invalid octal literal", first, line, file)
                     }
                     oct_num := oct_num * 8 + ov
                     i := i + 1
@@ -718,7 +768,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                 }
             }
             if oct_digits == 0 {
-                panic("SyntaxError: Empty octal literal on line " + line + " in " + file)
+                lex_error("Empty octal literal", first, line, file)
             }
             append(tokens, ["NUM", oct_num, line])
         } elif is_digit(c) {
@@ -778,7 +828,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                         }
                     }
                     if exp_start == i {
-                        panic("SyntaxError: Float exponent has no digits in '" + bytes_to_string(b[start:i]) + "' on line " + line + " in " + file)
+                        lex_error("Float exponent has no digits in '" + bytes_to_string(b[start:i]) + "'", start, line, file)
                     }
                 }
                 # Slice the literal text out so the runtime can convert it
@@ -798,7 +848,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                 } else {
                     itext := bytes_to_string(b[start:int_end])
                 }
-                append(tokens, ["NUM", parse_int_literal(itext, line, file), line])
+                append(tokens, ["NUM", parse_int_literal(itext, start, line, file), line])
             }
         } elif c == 34 {
             # "string literal"
@@ -817,7 +867,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                 }
             }
             if i >= n {
-                panic("SyntaxError: Unterminated string starting on line " + first_line + " in " + file)
+                lex_error("Unterminated string starting", first, first_line, file)
             }
             i := i + 1
             append(tokens, ["STR", bytes_to_string(sb), first_line])
@@ -843,13 +893,13 @@ proc tokenize_at(b, file, start_i, start_line) {
                         alloc expr_line := line
                         alloc er := scan_fstr_expr(b, expr_start, n, line)
                         if er[0] < 0 {
-                            panic("SyntaxError: Unterminated expression in f-string on line " + expr_line + " in " + file)
+                            lex_error("Unterminated expression in f-string", i, expr_line, file)
                         }
                         alloc expr_end := er[0]
                         if fstr_expr_is_blank(b, expr_start, expr_end) {
-                            panic("SyntaxError: Empty expression in f-string on line " + expr_line + " in " + file)
+                            lex_error("Empty expression in f-string", i, expr_line, file)
                         }
-                        append(parts, ["expr", bytes_to_string(b[expr_start:expr_end]), expr_line])
+                        append(parts, ["expr", bytes_to_string(b[expr_start:expr_end]), expr_line, cc_text_base + expr_start])
                         i := expr_end + 1
                         line := er[1]
                     }
@@ -858,7 +908,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                         append(sb, 125)
                         i := i + 2
                     } else {
-                        panic("SyntaxError: Single '}' in f-string on line " + line + " in " + file)
+                        lex_error("Single '}' in f-string", i, line, file)
                     }
                 } else {
                     if b[i] == 10 {
@@ -869,7 +919,7 @@ proc tokenize_at(b, file, start_i, start_line) {
                 }
             }
             if i >= n {
-                panic("SyntaxError: Unterminated string starting on line " + first_line + " in " + file)
+                lex_error("Unterminated string starting", first, first_line, file)
             }
             if length(sb) > 0 {
                 append(parts, ["lit", bytes_to_string(sb)])
@@ -974,11 +1024,16 @@ proc tokenize_at(b, file, start_i, start_line) {
                 kind := CC_SINGLE_CHAR_TOKS[c]
             }
             if kind == "" {
-                panic("SyntaxError: Unexpected character '" + char_at(b, i) + "' on line " + line + " in " + file)
+                lex_error("Unexpected character '" + char_at(b, i) + "'", i, line, file)
             }
             append(tokens, [kind, "", line])
             i := i + 1
         }
+    }
+    if cc_places {
+        place_token(tokens, placed, first, i)
+        append(tokens, ["EOF", "", line, cc_text_base + n, cc_text_base + n])
+        return tokens
     }
     append(tokens, ["EOF", "", line])
     return tokens
@@ -1028,6 +1083,10 @@ proc tok_line(i) {
 
 proc syntax_error(msg, i) {
     alloc t := tok_at(i)
+    if length(t) > 3 {
+        cc_error_at := t[3]
+        cc_error_end := t[4]
+    }
     panic("SyntaxError: " + msg + " on line " + t[2] + " in " + parse_file())
 }
 
@@ -1521,12 +1580,13 @@ proc parse_primary(i) {
             } else {
                 alloc expr_src := part[1]
                 alloc expr_line := part[2]
+                cc_text_base := part[3]
                 alloc sub_toks := tokenize_at(string_bytes(expr_src), saved_state[0], 0, expr_line)
+                cc_text_base := 0
                 set_parse_state(saved_state[0], sub_toks)
                 alloc sj := skip_newlines(0)
                 if tok_kind(sj) == "EOF" {
-                    parse_state := saved_state
-                    panic("SyntaxError: Empty expression in f-string on line " + expr_line + " in " + saved_state[0])
+                    syntax_error("Empty expression in f-string", sj)
                 }
                 alloc er := parse_expr(sj)
                 alloc after := skip_newlines(er[1])
@@ -7729,7 +7789,7 @@ proc compile_stmt(stmt) {
         # Drain SETUP_EXCEPT blocks and run finally blocks opened *between*
         # the enclosing loop and this break.
         if length(cc_break_stack) == 0 {
-            panic("SyntaxError: 'break' outside of loop in " + cc_current_file)
+            panic("SyntaxError: 'break' outside of loop on line " + cc_current_line + " in " + cc_current_file)
         }
         alloc cur_loop_depth := length(cc_break_stack)
         alloc ltd_top := length(cc_loop_try_depth) - 1
@@ -7759,7 +7819,7 @@ proc compile_stmt(stmt) {
     }
     if kind == "continue" {
         if length(cc_loop_starts) == 0 {
-            panic("SyntaxError: 'continue' outside of loop in " + cc_current_file)
+            panic("SyntaxError: 'continue' outside of loop on line " + cc_current_line + " in " + cc_current_file)
         }
         # Like `break`: run any finally blocks and leave try blocks opened
         # inside the loop, then go back to the loop's test.
@@ -8577,6 +8637,7 @@ proc cc_decode_floats(code) {
 # so each turn compiles in a clean compiler context (the persistent
 # state lives in the VM's globals/funcs, not here).
 proc compile_reset() {
+    keep_places(false)
     cc_code := []
     cc_lines := []
     cc_src_files := []

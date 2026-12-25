@@ -1,0 +1,539 @@
+;;;omg
+
+# diagnostics.omg: what a person sees when a program has a syntax error.
+#
+#     SyntaxError: Expected ')' but got 'newline' on line 3 in /tmp/t.omg
+#       3:12 | emit (1 + 2
+#            |            ^
+#
+# The compiler stops at the first error and says only its line, because
+# a compile that goes well should not pay for more. When one has failed,
+# the `omg` command calls `explain` with the message. That reads the
+# program again, now with the place of every token, goes on after each
+# error to look for the next one, and shows them all: the line, a marker
+# under the place, and a hint for what people coming from other
+# languages write.
+#
+# The first line of each error is the compiler's own, word for word.
+# Editors read it, and the tests compare it.
+
+import "compiler.omg" as cc
+
+# So many errors are shown, and so many are looked for at all.
+alloc MOST_SHOWN := 10
+alloc MOST_FOUND := 100
+# A longer line is shown in part.
+alloc MOST_COLUMNS := 100
+
+# An error is a dict: `what` the compiler says, the `line`, and the place
+# in the file, the byte `at` up to the byte `end`. `at` is -1 when the
+# place is not known.
+
+proc begins(text, with) { return text[:length(with)] == with }
+
+# The error in "SyntaxError: WHAT on line N in FILE", with its `file`, or
+# none for any other text.
+proc read_message(message) {
+    alloc kind := "SyntaxError: "
+    if begins(message, kind) == false { return none }
+    alloc mark := " on line "
+    alloc at := str_find(message, mark)
+    loop at >= 0 {
+        alloc i := at + length(mark)
+        alloc line := 0
+        alloc digits := 0
+        loop i < length(message) and message[i] >= "0" and message[i] <= "9" and digits < 9 {
+            line := line * 10 + ascii(message[i]) - 48
+            digits += 1
+            i += 1
+        }
+        if digits > 0 and message[i:i + 4] == " in " {
+            return {what: message[length(kind):at], line: line, file: message[i + 4:], at: -1, end: -1}
+        }
+        at := str_find(message, mark, at + 1)
+    }
+    return none
+}
+
+# The error that `err`, caught from the compiler, is about.
+proc read_error(err) {
+    alloc raised := "RuntimeError: "
+    alloc message := "" + err
+    if begins(message, raised) { message := message[length(raised):] }
+    alloc e := read_message(message)
+    if e == none { panic(message) }          # a mistake in the compiler
+    alloc place := cc.error_place()
+    e.at := place[0]
+    e.end := place[1]
+    cc.keep_places(true)
+    return e
+}
+
+# === The text, line by line ===============================================
+
+# Where each line starts.
+proc line_starts(b) {
+    alloc starts := [0]
+    for i in 0..length(b) {
+        if b[i] == 10 { append(starts, i + 1) }
+    }
+    return starts
+}
+
+# The number of the line that byte `at` is in.
+proc line_of(starts, at) {
+    alloc low := 0
+    alloc high := length(starts)
+    loop high - low > 1 {
+        alloc middle := (low + high) // 2
+        if starts[middle] <= at { low := middle } else { high := middle }
+    }
+    return low + 1
+}
+
+# === Finding the errors ===================================================
+
+# The tokens of the whole text, with their places. What cannot be read
+# goes into `errors` and leaves a token BROKEN, and the reading goes on
+# with the next line. A string or a comment without an end has taken all
+# the rest with it: then there is nothing to be said about that rest, and
+# the answer is none.
+proc all_tokens(b, starts, file, errors) {
+    alloc tokens := []
+    alloc head := cc.strip_header(b)
+    alloc at := head[0]
+    alloc line := head[1]
+    loop true {
+        alloc bad := none
+        try {
+            for t in cc.tokenize_at(b, file, at, line) { append(tokens, t) }
+        } except err {
+            bad := read_error(err)
+        }
+        if bad == none { return tokens }
+        append(errors, bad)
+        # Once more, up to the token that it is about.
+        alloc before := none
+        alloc upto := bad.at
+        loop before == none {
+            try {
+                before := cc.tokenize_at(b[:upto], file, at, line)
+            } except err {
+                upto := read_error(err).at
+            }
+        }
+        list_pop(before)                     # its <eof>
+        for t in before { append(tokens, t) }
+        if begins(bad.what, "Unterminated") {
+            bad.text_before := multi_line_string(tokens)
+            return none
+        }
+        if length(errors) >= MOST_FOUND {
+            append(tokens, ["EOF", "", bad.line, bad.at, bad.end])
+            return tokens
+        }
+        append(tokens, ["BROKEN", "", bad.line, bad.at, bad.end])
+        line := line_of(starts, bad.at)
+        at := line < length(starts) ? starts[line] - 1 : length(b)
+    }
+}
+
+# The first string that goes over several lines: when a later one has no
+# end, this one probably lacks its closing quote.
+proc multi_line_string(tokens) {
+    for t in tokens {
+        if t[0] == "STR" and str_find(t[1], "\n") >= 0 { return t }
+    }
+    return none
+}
+
+# The number of the token that byte `at` is in, from token `from` on.
+proc token_at(tokens, at, from) {
+    alloc i := from
+    loop i < length(tokens) - 1 and tokens[i][4] <= at { i += 1 }
+    return i
+}
+
+# No statement starts with these.
+alloc NOT_A_START := freeze({
+    NL: true, BROKEN: true, LBRACE: true, RBRACE: true, RPAREN: true, RBRACK: true, COMMA: true,
+    ELSE: true, ELIF: true, EXCEPT: true, FINALLY: true, CASE: true
+})
+
+# Where to go on after an error at token `j` in the statement that starts
+# at token `i`: at the next one that begins a line at the left margin.
+# Inside of the broken statement nearly everything would look wrong.
+proc next_statement(b, tokens, i, j) {
+    alloc k := j > i ? j : i + 1
+    loop k < length(tokens) - 1 {
+        alloc t := tokens[k]
+        if (t[3] == 0 or b[t[3] - 1] == 10) and has_key(NOT_A_START, t[0]) == false { return k }
+        k += 1
+    }
+    return length(tokens) - 1
+}
+
+proc parse_errors(b, tokens, file, errors) {
+    cc.set_parse_state(file, tokens)
+    alloc i := cc.skip_newlines(0)
+    loop tokens[i][0] != "EOF" and length(errors) < MOST_FOUND {
+        alloc bad := none
+        try {
+            i := cc.skip_newlines(cc.parse_stmt(i)[1])
+        } except err {
+            bad := read_error(err)
+        }
+        if bad != none {
+            alloc j := token_at(tokens, bad.at, i)
+            if tokens[j][0] != "BROKEN" { append(errors, bad) }
+            cc.set_parse_state(file, tokens)
+            i := next_statement(b, tokens, i, j)
+        }
+    }
+}
+
+# What the compiler finds after the parser is about a name. Its place is
+# where the name stands in the line.
+proc place_of_name(e, tokens) {
+    alloc open := str_find(e.what, "'")
+    alloc close := str_find(e.what, "'", open + 1)
+    if open < 0 or close < 0 { return none }
+    alloc name := e.what[open + 1:close]
+    alloc found := [t for t in tokens if t[2] == e.line and t[0] != "STR" and t[1] == name]
+    if length(found) == 0 { return none }
+    # Which of several calls is the wrong one is not known.
+    if length(found) > 1 and begins(e.what, "function ") { return none }
+    e.at := found[0][3]
+    e.end := found[0][4]
+    if str_find(e.what, "is already declared") >= 0 {
+        e.first := first_declared(tokens, name, e.at)
+    }
+}
+
+proc first_declared(tokens, name, before) {
+    alloc depth := 0
+    for i, t in tokens {
+        if t[3] >= before { return none }
+        if t[0] == "LBRACE" { depth += 1 }
+        if t[0] == "RBRACE" { depth -= 1 }
+        if depth == 0 and t[1] == name and t[0] == "ID" and i > 0 and tokens[i - 1][0] in ["ALLOC", "FUNC", "CLASS"] {
+            return t
+        }
+    }
+    return none
+}
+
+# === Brackets =============================================================
+
+alloc CLOSES := freeze({RBRACE: "LBRACE", RPAREN: "LPAREN", RBRACK: "LBRACK"})
+
+# How far the line of this token is indented, in bytes.
+proc indent_of(b, starts, t) {
+    alloc start := starts[line_of(starts, t[3]) - 1]
+    alloc i := start
+    loop i < length(b) and (b[i] == 32 or b[i] == 9) { i += 1 }
+    return i - start
+}
+
+# The bracket that is still open at token `j`: the innermost one, or, at
+# the end of the file, the one that a '}' less indented than its line
+# has closed by mistake, if there is one.
+proc open_bracket(b, starts, tokens, j) {
+    alloc open := []
+    alloc suspect := none
+    for i in 0..j {
+        alloc t := tokens[i]
+        if t[0] in ["LBRACE", "LPAREN", "LBRACK"] {
+            append(open, t)
+        } elif has_key(CLOSES, t[0]) and length(open) > 0 and open[-1][0] == CLOSES[t[0]] {
+            alloc from := list_pop(open)
+            if suspect == none and t[0] == "RBRACE" and from[2] != t[2] {
+                if indent_of(b, starts, t) < indent_of(b, starts, from) { suspect := from }
+            }
+        }
+    }
+    if tokens[j][0] == "EOF" and suspect != none { return suspect }
+    return length(open) > 0 ? open[-1] : none
+}
+
+# === Hints ================================================================
+
+# What people write who know another language, and what it is here.
+alloc WORDS := freeze({
+    "while": "a loop is written 'loop CONDITION { ... }'",
+    "foreach": "a loop over a list is written 'for x in xs { ... }'",
+    "def": "a function is written 'proc name(a, b) { ... }'",
+    "fn": "a function is written 'proc name(a, b) { ... }'",
+    "fun": "a function is written 'proc name(a, b) { ... }'",
+    "func": "a function is written 'proc name(a, b) { ... }'",
+    "function": "a function is written 'proc name(a, b) { ... }'",
+    "let": "a variable is made with 'alloc name := value'",
+    "var": "a variable is made with 'alloc name := value'",
+    "const": "a variable is made with 'alloc name := value'",
+    "print": "a line is printed with 'emit VALUE'",
+    "println": "a line is printed with 'emit VALUE'",
+    "echo": "a line is printed with 'emit VALUE'",
+    "puts": "a line is printed with 'emit VALUE'",
+    "switch": "a choice is written 'match VALUE { case 1 { ... } else { ... } }'",
+    "catch": "errors are caught with 'try { ... } except e { ... }'",
+    "throw": "an error is raised with 'raise(\"what went wrong\")'",
+    "elseif": "it is written 'elif'",
+    "elsif": "it is written 'elif'"
+})
+
+# What can follow one of these words where it is meant as such a word. A
+# variable or a proc may well have the name.
+alloc AFTER_A_WORD := freeze({
+    ID: true, NUM: true, FNUM: true, STR: true, FSTR: true, TRUE: true, FALSE: true, NONE: true,
+    NOT: true, SELF: true, LBRACE: true, BROKEN: true
+})
+
+# The words that a statement starts with, for one with a typing mistake.
+alloc FIRST_WORDS := ["alloc", "break", "class", "continue", "elif", "else", "emit", "except",
+    "facts", "finally", "import", "loop", "match", "proc", "return", "static"]
+
+# Is `a` the word `b` with one letter too many, too few or wrong, or two
+# that have changed places?
+proc nearly(a, b) {
+    alloc i := 0
+    loop i < length(a) and i < length(b) and a[i] == b[i] { i += 1 }
+    alloc more := length(a) - length(b)
+    if more == 1 { return a[i + 1:] == b[i:] }
+    if more == -1 { return a[i:] == b[i + 1:] }
+    if more != 0 or i == length(a) { return false }
+    return a[i + 1:] == b[i + 1:] or a[i:i + 2] == b[i + 1:i + 2] + b[i:i + 1] and a[i + 2:] == b[i + 2:]
+}
+
+proc word_hint(tokens, j) {
+    alloc line := tokens[j][2]
+    alloc first := j
+    loop first > 0 and tokens[first - 1][2] == line { first -= 1 }
+    for i in first..(j + 1) {
+        alloc t := tokens[i]
+        if t[0] == "ID" and i + 1 < length(tokens) {
+            alloc next := tokens[i + 1][0]
+            if has_key(AFTER_A_WORD, next) or (next == "LPAREN" and tokens[j][0] == "LBRACE") {
+                if has_key(WORDS, t[1]) { return WORDS[t[1]] }
+                if i == first {
+                    for word in FIRST_WORDS { if nearly(t[1], word) { return "did you mean '" + word + "'?" } }
+                }
+            }
+        }
+    }
+    return none
+}
+
+# Is token `j` one of two of this kind with nothing between them?
+proc doubled(tokens, j, kind) {
+    if tokens[j][0] != kind { return false }
+    if j > 0 and tokens[j - 1][0] == kind and tokens[j - 1][4] == tokens[j][3] { return true }
+    return j + 1 < length(tokens) and tokens[j + 1][0] == kind and tokens[j + 1][3] == tokens[j][4]
+}
+
+proc character_hint(b, at) {
+    alloc c := b[at]
+    alloc d := at + 1 < length(b) ? b[at + 1] : 0
+    if c == 61 and d == 62 { return "a function without a name is written 'proc(x) { return ... }'" }
+    if c == 61 { return "':=' gives a variable a value, '==' compares" }
+    if c == 33 { return "it is written 'not'" }
+    if c == 39 { return "text goes in double quotes" }
+    if c == 59 { return "a statement ends with its line, there is no ';'" }
+    return none
+}
+
+alloc KEY_HINT := "a key that is a word of the language goes in quotes"
+
+# A hint for the error `e` at token `j`, or none.
+proc hint_for(e, b, tokens, j, open) {
+    alloc t := tokens[j]
+    alloc hint := word_hint(tokens, j)
+    if hint != none { return hint }
+    if begins(e.what, "Unexpected character") { return character_hint(b, e.at) }
+    if e.at < t[3] or e.at >= t[4] and t[0] != "EOF" { return none }
+    if t[0] == "FSTR" { return none }
+    if begins(e.what, "Expected identifier after '.'") {
+        return cc.keyword_kind(t[1]) != "" ? "a key that is a word of the language is read with [\"" + t[1] + "\"]" : none
+    }
+    if begins(e.what, "Expected identifier after 'for'") and t[0] == "LPAREN" {
+        return "it is written without the parentheses: 'for x in xs { ... }'"
+    }
+    if begins(e.what, "Expected string literal after 'import'") and t[0] == "ID" {
+        return "a file is imported with 'import \"" + t[1] + ".omg\" as " + t[1] + "'"
+    }
+    if begins(e.what, "Invalid dict key") {
+        if cc.keyword_kind(t[1]) != "" { return KEY_HINT }
+        if t[0] == "NUM" { return "the keys of a dict are strings" }
+        return none
+    }
+    alloc wants_name := str_find(e.what, "identifier") >= 0 or str_find(e.what, " name") >= 0
+    if begins(e.what, "Expected ") and wants_name and cc.keyword_kind(t[1]) != "" {
+        return "'" + t[1] + "' is a word of the language and cannot be a name"
+    }
+    if begins(e.what, "Expected '{' but got") {
+        if t[0] == "NL" { return "the '{' goes on the same line" }
+        if t[0] == "COLON" { return "a block is written in braces: '{ ... }'" }
+        return none
+    }
+    if open != none and open[0] == "LBRACE" {
+        alloc k := token_at(tokens, open[3], 0)
+        if k > 0 and tokens[k - 1][0] == "LOOP" { return "'loop' needs a condition: 'loop true { ... }'" }
+        if cc.keyword_kind(t[1]) != "" and j + 1 < length(tokens) and tokens[j + 1][0] == "COLON" { return KEY_HINT }
+    }
+    if doubled(tokens, j, "AMP") { return "'and' joins two conditions, '&' is for bits" }
+    if doubled(tokens, j, "PIPE") { return "'or' joins two conditions, '|' is for bits" }
+    if doubled(tokens, j, "PLUS") { return "one is added with 'x += 1'" }
+    if doubled(tokens, j, "MINUS") { return "one is taken off with 'x -= 1'" }
+    if t[0] == "DSLASH" and (j == 0 or tokens[j - 1][0] == "NL") { return "a comment starts with '#'" }
+    return none
+}
+
+# === Showing them =========================================================
+
+proc repeat(s, n) { return list_join(list_repeat(s, n), "") }
+
+# A line of the text with the bytes from `at` to `end` marked and a note
+# behind the marker: [label, line, marker]. The marker is "" when the
+# place is not known, and the answer is none for an empty line.
+proc excerpt(b, starts, line, at, end, note) {
+    alloc from := starts[line - 1]
+    alloc to := from
+    loop to < length(b) and b[to] != 10 { to += 1 }
+    if to > from and b[to - 1] == 13 { to -= 1 }
+    if at > to { at := to }
+    if end > to { end := to }
+    # One entry for each column that is shown.
+    alloc shown := []
+    alloc column := 1
+    alloc first := -1
+    alloc last := -1
+    alloc i := from
+    loop i < to {
+        if i == at { first := length(shown) }
+        alloc next := i + 1
+        loop next < to and (b[next] & 192) == 128 { next += 1 }
+        if b[i] == 9 {
+            for _ in 0..4 { append(shown, " ") }
+        } elif b[i] < 32 or b[i] == 127 {
+            append(shown, "?")               # nothing that a terminal acts on
+        } else {
+            append(shown, bytes_to_string(b[i:next]))
+        }
+        if i < at { column += 1 }
+        i := next
+        if i <= end { last := length(shown) }
+    }
+    alloc blank := true
+    for c in shown { if c != " " { blank := false } }
+    if blank { return none }
+    if at < 0 { return ["" + line, list_join(shown[:MOST_COLUMNS], ""), ""] }
+    if first < 0 { first := length(shown) }
+    alloc before := ""
+    if length(shown) > MOST_COLUMNS and first > MOST_COLUMNS - 30 {
+        alloc cut := first - MOST_COLUMNS // 2
+        shown := shown[cut:]
+        first -= cut
+        last -= cut
+        before := "... "
+    }
+    alloc after := length(shown) > MOST_COLUMNS ? " ..." : ""
+    shown := shown[:MOST_COLUMNS]
+    if last > length(shown) { last := length(shown) }
+    alloc marks := last > first ? last - first : 1
+    alloc marker := repeat(" ", length(before) + first) + repeat("^", marks)
+    if note != "" { marker := marker + " " + note }
+    return [line + ":" + column, before + list_join(shown, "") + after, marker]
+}
+
+# Everything that is said about one error.
+proc describe(e, b, starts, tokens, file) {
+    alloc j := e.at < 0 ? 0 : token_at(tokens, e.at, 0)
+    alloc parts := [excerpt(b, starts, e.line, e.at, e.end, "")]
+    alloc at_end := tokens[j][0] == "EOF" and e.at >= tokens[j][3]
+    alloc open := none
+    if has_key(e, "text_before") {
+        if e.text_before != none and begins(e.what, "Unterminated string") and e.text_before[3] < e.at {
+            alloc t := e.text_before
+            append(parts, excerpt(b, starts, t[2], t[3], t[4], "does this one lack its closing quote?"))
+        }
+    } elif e.at >= 0 and (at_end or begins(e.what, "Expected '") or begins(e.what, "Unexpected token")) {
+        open := open_bracket(b, starts, tokens, j)
+        if open != none and (at_end or open[2] != e.line and e.what[:12] in ["Expected '}'", "Expected ')'", "Expected ']'"]) {
+            append(parts, excerpt(b, starts, open[2], open[3], open[4], "this is not closed"))
+        }
+    }
+    if has_key(e, "first") and e.first != none {
+        append(parts, excerpt(b, starts, e.first[2], e.first[3], e.first[4], "it is declared here first"))
+    }
+    parts := [p for p in parts if p != none]
+    alloc width := 0
+    for p in parts { if length(p[0]) > width { width := length(p[0]) } }
+    alloc lines := ["SyntaxError: " + e.what + " on line " + e.line + " in " + file]
+    for p in parts {
+        append(lines, "  " + p[0] + repeat(" ", width - length(p[0])) + " | " + p[1])
+        if p[2] != "" { append(lines, "  " + repeat(" ", width) + " | " + p[2]) }
+    }
+    alloc hint := has_key(e, "text_before") or e.at < 0 ? none : hint_for(e, b, tokens, j, open)
+    if hint != none { append(lines, "  hint: " + hint) }
+    return list_join(lines, "\n")
+}
+
+proc explain_text(said, b) {
+    alloc starts := line_starts(b)
+    alloc errors := []
+    alloc tokens := all_tokens(b, starts, said.file, errors)
+    if tokens == none {
+        # Only the string or the comment without an end is worth a word.
+        errors := errors[-1:]
+        tokens := [["EOF", "", 0, length(b), length(b)]]
+    } else {
+        parse_errors(b, tokens, said.file, errors)
+    }
+    alloc known := false
+    for e in errors { if e.what == said.what and e.line == said.line { known := true } }
+    if known == false {
+        place_of_name(said, tokens)
+        errors := [said]
+    }
+    # In the order of the text; there are never many.
+    alloc sorted := []
+    for e in errors {
+        alloc at := length(sorted)
+        loop at > 0 and sorted[at - 1].at > e.at { at -= 1 }
+        sorted := sorted[:at] + [e] + sorted[at:]
+    }
+    alloc out := [describe(e, b, starts, tokens, said.file) for e in sorted[:MOST_SHOWN]]
+    if length(sorted) >= MOST_FOUND {
+        append(out, "and many more")
+    } elif length(sorted) > MOST_SHOWN {
+        append(out, "and " + (length(sorted) - MOST_SHOWN) + " more")
+    }
+    return list_join(out, "\n")
+}
+
+# The message of a failed compile, with all that can be shown. `text` is
+# the text of `file` when it is not in a file of that name, or none.
+# Every other message, and one about a file that cannot be read any more,
+# comes back as it is.
+proc explain(message, file, text) {
+    alloc said := read_message(message)
+    if said == none { return message }
+    if text == none or said.file != file {
+        try {
+            text := read_file(said.file)
+        } except err {
+            return message
+        }
+    }
+    if text == false { return message }
+    cc.compile_reset()
+    cc.keep_places(true)
+    alloc out := message
+    try {
+        out := explain_text(said, string_bytes(text))
+    } except err {
+        # A mistake here must not hide the error in the program.
+        if env_get("OMG_DEBUG_DIAGNOSTICS") != none { out := out + "\n(diagnostics.omg: " + err + ")" }
+    }
+    cc.compile_reset()
+    return out
+}

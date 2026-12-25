@@ -38,6 +38,12 @@ function names (`UndefinedIdentError` candidates that would otherwise
 surface only if a branch is reached at run time) as well as missing
 exports or wrong argument counts on static top-level module calls.
 
+A syntax error comes with its line, the column (`12:18` is line 12,
+column 18, counted in characters) and often a hint. Errors further down
+are shown as well, so that one run is enough to mend several. When a `}`
+is missing, look at the second marker: it points at the `{` that was
+left open, judging by how the lines are indented.
+
 ### Disassembling bytecode
 
 ```sh

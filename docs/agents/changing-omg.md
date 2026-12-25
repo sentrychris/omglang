@@ -77,7 +77,8 @@ lands in all four in one change, with a test that runs on all four.
 existing opcodes where possible. Then the editor grammar in
 `vscode/syntaxes/`, the docs ([language.md](language.md), the README,
 `docs/03-language-tour.md`), and conformance cases, including a
-`tests/syntax.sh` check if it adds a new syntax error.
+`tests/syntax.sh` check if it adds a new syntax error. Words that people
+bring from other languages get a hint in `src/diagnostics.omg`.
 
 ### Shared code
 
@@ -145,7 +146,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `builtins` | process, file, stdin and socket builtins, interpreted and built |
 | `driver` | every `omg` mode, opcode tables agree |
 | `repl` | the REPL |
-| `syntax` | bad programs give one SyntaxError line, exit 1, no output file |
+| `syntax` | bad programs give a SyntaxError, exit 1, no output file; what is shown of the source |
 | `regression` | specific old bugs |
 | `tools` | the programs in `tools/`, interpreted and built |
 | `http` | the HTTP server library against real requests |

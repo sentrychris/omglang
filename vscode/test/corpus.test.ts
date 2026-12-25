@@ -37,8 +37,15 @@ function omgFiles(dir: string, out: string[] = []): string[] {
 
 const FILES = omgFiles(REPO).sort();
 
-/** What `omg --compile` says about a source text: undefined when it compiles. */
-function compilerVerdict(file: string): { message: string; line: number } | undefined {
+type Verdict = { message: string; line: number };
+
+/**
+ * What `omg --compile` says about a source text: undefined when it compiles.
+ * It lists every syntax error it finds, in the order of the text. The one that
+ * the compiler itself stops at need not be the first: it reads all the tokens
+ * before it parses. `ours`, if it is in the list, is the one to compare.
+ */
+function compilerVerdict(file: string, ours?: Verdict): Verdict | undefined {
     const out = path.join(os.tmpdir(), 'omg-lsp-test-' + process.pid + '.omgb');
     try {
         execFileSync(OMG, ['--compile', file, out], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 });
@@ -46,13 +53,16 @@ function compilerVerdict(file: string): { message: string; line: number } | unde
     } catch (e) {
         const err = e as { stderr?: Buffer; stdout?: Buffer };
         const text = String(err.stderr ?? '') + String(err.stdout ?? '');
+        // Each error starts with its message; the source line, a marker
+        // and further errors follow.
         const lines = text.trim().split('\n');
-        const last = lines[lines.length - 1] ?? '';
-        const m = /^SyntaxError: (.*?) on line (\d+) in /.exec(last) ?? /^SyntaxError: (.*?) on line (\d+)/.exec(last);
-        if (m) return { message: m[1], line: Number(m[2]) };
-        const m2 = /^SyntaxError: (.*?) in /.exec(last);
-        if (m2) return { message: m2[1], line: -1 };
-        return { message: last, line: -1 };
+        const found: Verdict[] = [];
+        for (const l of lines) {
+            const m = /^SyntaxError: (.*?) on line (\d+) in /.exec(l);
+            if (m) found.push({ message: m[1], line: Number(m[2]) });
+        }
+        if (found.length === 0) return { message: lines[lines.length - 1] ?? '', line: -1 };
+        return found.find((v) => v.message === ours?.message && v.line === ours?.line) ?? found[0];
     } finally {
         fs.rmSync(out, { force: true });
     }
@@ -128,9 +138,9 @@ test('syntax errors match the compiler, message and line', { skip: !haveOmg }, (
             const file = path.join(dir, 'm.omg');
             fs.writeFileSync(file, mutated);
             const a = new FileAnalysis(pathToUri(file), mutated);
-            const verdict = compilerVerdict(file);
-            checked++;
             const ours = a.syntaxErrors[0];
+            const verdict = compilerVerdict(file, ours);
+            checked++;
             if (!verdict) {
                 if (ours) mismatches.push('compiles, but we say: ' + ours.message + ' (line ' + ours.line + ')\n' + mutated);
                 continue;
