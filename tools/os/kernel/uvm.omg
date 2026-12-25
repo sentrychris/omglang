@@ -15,7 +15,8 @@
 # A program that forks shares its pages with its child until one of them writes.
 # Both have them read-only then, and as_page makes the copy.
 #
-# An area can also show a file: maps.omg has that part.
+# An area can also show a file: maps.omg has that part. And several threads can run
+# in the same memory (threads.omg), on several cores: see as_page_threads.
 
 # === Layout =================================================================
 
@@ -42,13 +43,16 @@ alloc AS_ARGS_LEN      := 56
 alloc AS_BRK_START     := 64                      # the memory that brk gives: from here
 alloc AS_BRK           := 72                      # to here
 alloc AS_USERS         := 80                      # programs that run in it: two after vfork
-alloc AS_OOM           := 88                      # 1: as_page found no memory left
+alloc AS_THREADS       := 88                      # 1: several threads run in it, or did
 alloc AS_ENV_LEN       := 96                      # the environment, right behind the arguments
 alloc AS_USER          := 104                     # the user it was started as
-alloc AS_BUS           := 112                     # not 0: a file does not have it (map_failed)
-alloc AS_FILES         := 120                     # areas that show a file
-alloc AS_NEXT          := 128                     # the next one that has such areas
+alloc AS_CHANGING      := 112                     # not 0: its areas are being changed (maps_enter)
+alloc AS_FILES         := 120                     # areas that show a file, and 1 more for AS_THREADS
+alloc AS_NEXT          := 128                     # the next one where that is not 0
 alloc AS_TAKEN         := 136                     # AS_PAGES counts so many too many
+alloc AS_NLATE         := 144                     # how many pages are in AS_LATE:
+alloc AS_LATE          := 152                     # no longer used, but a core may not know that
+alloc AS_LATE_MAX      := 8
 alloc AS_SECRET        := 232                     # as_secret
 alloc AS_SIZE          := 240
 
@@ -369,36 +373,62 @@ proc as_pte(space, va) {
     return t + vmm_index(va, 0) * 8
 }
 
+# Why as_page has no page for the current task: uvm_why(TASK_OOM) is 1 when there is
+# too little memory, and uvm_why(TASK_BUS) is not 0 when a file does not have it.
+proc uvm_why_not(oom, bus) {
+    alloc s := sched_slot_ptr(sched_self())
+    __poke64(s + TASK_OOM, oom)
+    __poke64(s + TASK_BUS, bus)
+    return 0
+}
+
+proc uvm_why(what) {
+    return __peek64(sched_slot_ptr(sched_self()) + what)
+}
+
+# Whether an area may be used that way.
+proc area_allows(a, how) {
+    alloc flags := __peek64(a + AREA_FLAGS)
+    if (flags & AREA_NONE) != 0 or (how == UVM_WRITE and (flags & AREA_WRITE) == 0) {
+        return 0
+    }
+    return how != UVM_EXEC or (flags & AREA_EXEC) != 0
+}
+
+# What the table says about a new page of an area.
+proc area_bits(a) {
+    alloc flags := __peek64(a + AREA_FLAGS)
+    alloc bits := PTE_U
+    if (flags & AREA_WRITE) != 0 { bits := bits | PTE_W }
+    if (flags & AREA_EXEC) == 0 { bits := bits | vmm_nx }
+    return bits
+}
+
 # The kernel's address for the page of a program that holds `va`, given memory
-# if it has none yet. 0 when the program may not use it that way, when there is
-# no memory left (AS_OOM is then 1), or when a file does not have it (AS_BUS).
+# if it has none yet. 0 when the program may not use it that way, or for one of the
+# reasons that uvm_why knows.
 #
-# Where an area shows a file, the page can be gone again when this returns:
-# see uvm_there. And with interrupts off the file cannot be read, which looks
-# like no memory.
+# Where an area shows a file, or where there are threads, the page can be gone
+# again when this returns: see uvm_there. And with interrupts off no file can be
+# read, which looks like too little memory.
 proc as_page(space, va, how) {
-    __poke64(space + AS_OOM, 0)
-    __poke64(space + AS_BUS, 0)
+    uvm_why_not(0, 0)
     if va < USER_MIN or va >= USER_END {
         return 0
+    }
+    if __peek64(space + AS_THREADS) != 0 {
+        return as_page_threads(space, va & (-4096), how)
     }
     alloc a := as_find(space, va)
     if a == 0 {
         return 0
     }
-    alloc flags := __peek64(a + AREA_FLAGS)
-    if (flags & AREA_NONE) != 0 {
-        return 0
-    }
-    if how == UVM_WRITE and (flags & AREA_WRITE) == 0 {
-        return 0
-    }
-    if how == UVM_EXEC and (flags & AREA_EXEC) == 0 {
+    if area_allows(a, how) == 0 {
         return 0
     }
     alloc page := va & (-4096)
     if __peek64(a + AREA_FILE) != 0 {
-        return map_page(space, a, page, how)
+        return map_page(space, page, how)
     }
     alloc pte := as_pte(space, page)
     if pte != 0 {
@@ -411,24 +441,161 @@ proc as_page(space, va, how) {
         }
     }
     if pmm_free_pages < UVM_KEEP_FREE {
-        __poke64(space + AS_OOM, 1)
-        return 0
+        return uvm_why_not(1, 0)
     }
     alloc mem := pmm_alloc_page()
     if mem == 0 {
-        __poke64(space + AS_OOM, 1)
-        return 0
+        return uvm_why_not(1, 0)
     }
-    alloc bits := PTE_U
-    if (flags & AREA_WRITE) != 0 { bits := bits | PTE_W }
-    if (flags & AREA_EXEC) == 0 { bits := bits | vmm_nx }
-    if vmm_map(__peek64(space + AS_PML4), page, virt_to_phys(mem), bits) == 0 {
+    if vmm_map(__peek64(space + AS_PML4), page, virt_to_phys(mem), area_bits(a)) == 0 {
         pmm_free_page(mem)
-        __poke64(space + AS_OOM, 1)
-        return 0
+        return uvm_why_not(1, 0)
     }
     __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
     return mem
+}
+
+# The same where there are threads, for the page at `page`. Three can come here at
+# the same time: another thread that touches the same page, one that changes the
+# areas, and one that is about to use the page's address.
+#
+#   * What a fault changes in memory that shows no file, it changes in one step, with
+#     interrupts off. A page for it is there before.
+#   * Whoever changes areas has the lock of the filesystem and says so (AS_CHANGING).
+#     A fault waits for the lock then.
+#   * A page that another one takes the place of is given back when no core remembers
+#     it any more (core_forget). That takes interrupts. Without them, it is kept for
+#     later, in AS_LATE.
+alloc PAGE_IS_THERE    := 0
+alloc PAGE_NOT_ALLOWED := 1
+alloc PAGE_OF_FILE     := 2
+alloc PAGE_NEEDS_ONE   := 3
+alloc PAGE_NOT_NOW     := 4
+alloc PAGE_CHANGING    := 5
+
+proc as_page_threads(space, page, how) {
+    alloc tables := __peek64(space + AS_PML4)
+    alloc can_wait := (__get_rflags() & 0x200) != 0
+    alloc fresh := 0
+    alloc mem := 0
+    alloc next := PAGE_NEEDS_ONE
+    if can_wait != 0 and __peek64(space + AS_NLATE) != 0 { as_late_free(space) }
+    loop next == PAGE_NEEDS_ONE or (next == PAGE_CHANGING and can_wait != 0) {
+        alloc old := 0
+        alloc flags := hal_irq_save()
+        alloc a := as_find(space, page)
+        next := PAGE_IS_THERE
+        if __peek64(space + AS_CHANGING) != 0 {
+            next := PAGE_CHANGING
+        } elif a == 0 {
+            next := PAGE_NOT_ALLOWED
+        } elif area_allows(a, how) == 0 {
+            next := PAGE_NOT_ALLOWED
+        } elif __peek64(a + AREA_FILE) != 0 {
+            next := PAGE_OF_FILE
+        } else {
+            alloc pte := as_pte(space, page)
+            alloc e := 0
+            if pte != 0 { e := __peek64(pte) }
+            mem := phys_to_virt(e & PTE_ADDR_MASK)
+            if (e & PTE_P) != 0 and (how != UVM_WRITE or (e & PTE_W) != 0) {
+                next := PAGE_IS_THERE
+            } elif (e & PTE_P) != 0 and pmm_is_shared(mem) == 0 {
+                __poke64(pte, e | PTE_W)
+                __invlpg(page)
+            } elif fresh == 0 {
+                next := PAGE_NEEDS_ONE
+            } elif (e & PTE_P) == 0 {
+                if vmm_map(tables, page, virt_to_phys(fresh), area_bits(a)) == 0 {
+                    next := PAGE_NOT_NOW
+                } else {
+                    __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
+                    mem := fresh
+                    fresh := 0
+                }
+            } elif can_wait == 0 and __peek64(space + AS_NLATE) == AS_LATE_MAX {
+                next := PAGE_NOT_NOW
+            } else {
+                old := mem
+                __memcpy(fresh, old, PAGE_SIZE)
+                __poke64(pte, (e & (-1 ^ PTE_ADDR_MASK)) | virt_to_phys(fresh) | PTE_W)
+                __invlpg(page)
+                mem := fresh
+                fresh := 0
+                if can_wait == 0 {
+                    core_forget_soon(virt_to_phys(tables))
+                    __poke64(space + AS_LATE + __peek64(space + AS_NLATE) * 8, old)
+                    __poke64(space + AS_NLATE, __peek64(space + AS_NLATE) + 1)
+                    old := 0
+                }
+            }
+        }
+        hal_irq_restore(flags)
+        if old != 0 {
+            core_forget(virt_to_phys(tables))
+            as_drop(space, old)
+        }
+        if next == PAGE_CHANGING and can_wait != 0 {
+            if fs_owner == sched_self() + 1 { kernel_panic("a program's memory is used while it changes") }
+            fs_enter()
+            fs_leave()
+        }
+        if next == PAGE_NEEDS_ONE {
+            if pmm_free_pages >= UVM_KEEP_FREE { fresh := pmm_alloc_page() }
+            if fresh == 0 { next := PAGE_NOT_NOW }
+        }
+    }
+    if fresh != 0 { as_drop(space, fresh) }
+    if next == PAGE_IS_THERE {
+        return mem
+    }
+    if next == PAGE_NOT_ALLOWED {
+        return 0
+    }
+    if next == PAGE_OF_FILE {
+        return map_page(space, page, how)
+    }
+    return uvm_why_not(1, 0)
+}
+
+# Give back the pages that were kept until all cores have forgotten them. Interrupts
+# are on.
+proc as_late_free(space) {
+    core_forget(virt_to_phys(__peek64(space + AS_PML4)))
+    alloc page := 1
+    loop page != 0 {
+        page := 0
+        alloc flags := hal_irq_save()
+        alloc n := __peek64(space + AS_NLATE)
+        if n != 0 {
+            page := __peek64(space + AS_LATE + (n - 1) * 8)
+            __poke64(space + AS_NLATE, n - 1)
+        }
+        hal_irq_restore(flags)
+        if page != 0 { as_drop(space, page) }
+    }
+    return 0
+}
+
+# Where there are threads, other cores can remember what a table no longer says.
+proc as_forget(space) {
+    if __peek64(space + AS_THREADS) != 0 { core_forget(virt_to_phys(__peek64(space + AS_PML4))) }
+    return 0
+}
+
+# vmm_map for a program. A thread of it can need the same new table at the same time.
+proc as_map(space, va, phys, bits) {
+    alloc flags := hal_irq_save()
+    alloc r := vmm_map(__peek64(space + AS_PML4), va, phys, bits)
+    hal_irq_restore(flags)
+    return r
+}
+
+proc as_count(space, n) {
+    alloc flags := hal_irq_save()
+    __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + n)
+    hal_irq_restore(flags)
+    return 0
 }
 
 # There is too little memory for a program: take some from files, first from those
@@ -454,23 +621,26 @@ proc as_own_page(space, page, pte, e) {
     if (e & PTE_W) != 0 {
         return mem
     }
+    alloc old := 0
     if pmm_is_shared(mem) != 0 {
         if pmm_free_pages < UVM_KEEP_FREE {
-            __poke64(space + AS_OOM, 1)
-            return 0
+            return uvm_why_not(1, 0)
         }
         alloc copy := pmm_alloc_page()
         if copy == 0 {
-            __poke64(space + AS_OOM, 1)
-            return 0
+            return uvm_why_not(1, 0)
         }
         __memcpy(copy, mem, PAGE_SIZE)
         e := (e & (-1 ^ PTE_ADDR_MASK)) | virt_to_phys(copy)
-        as_drop(space, mem)                 # the others may have ended by now
+        old := mem
         mem := copy
     }
     __poke64(pte, (e | PTE_W) & (-1 ^ PTE_FILE))
     __invlpg(page)
+    if old != 0 {
+        as_forget(space)
+        as_drop(space, old)
+    }
     return mem
 }
 
@@ -552,8 +722,13 @@ proc as_fork_now(space) {
         }
         i += 1
     }
-    # The CPU may still remember that the pages were writable.
-    __write_cr3(virt_to_phys(__peek64(space + AS_PML4)))
+    # The CPU may still remember that the pages were writable, and with threads other
+    # cores as well.
+    if __peek64(space + AS_THREADS) != 0 {
+        as_forget(space)
+    } else {
+        __write_cr3(virt_to_phys(__peek64(space + AS_PML4)))
+    }
     if ok == 0 {
         as_free(made)
         return 0
@@ -691,7 +866,7 @@ proc as_protect_now(space, start, end, flags) {
         }
         va += PAGE_SIZE
     }
-    return 0
+    return as_forget(space)
 }
 
 # Make one area of those that touch and allow the same.
@@ -764,6 +939,13 @@ proc as_unmap_now(space, start, end) {
 
 # Give back the memory in [va, end) of the current program. Its areas stay.
 proc as_drop_pages(space, va, end) {
+    if __peek64(space + AS_THREADS) != 0 {
+        if as_drop_round(space, va, end, 0) != 0 {
+            as_forget(space)
+            as_drop_round(space, va, end, 1)
+        }
+        return 0
+    }
     loop va < end {
         alloc pte := as_pte(space, va)
         if pte == 0 {
@@ -783,6 +965,32 @@ proc as_drop_pages(space, va, end) {
     return 0
 }
 
+# With threads this takes two rounds: first no core can find the pages any more, then
+# they are given back. Returns how many there were.
+proc as_drop_round(space, va, end, free) {
+    alloc count := 0
+    loop va < end {
+        alloc pte := as_pte(space, va)
+        if pte == 0 {
+            va := (va | 0x1FFFFF) + 1
+            continue
+        }
+        alloc e := __peek64(pte)
+        if e != 0 {
+            count += 1
+            if free == 0 {
+                __poke64(pte, e & (-1 ^ PTE_P))
+            } else {
+                __poke64(pte, 0)
+                as_drop(space, phys_to_virt(e & PTE_ADDR_MASK))
+            }
+        }
+        va += PAGE_SIZE
+    }
+    if free != 0 { as_count(space, 0 - count) }
+    return count
+}
+
 # === Copying ================================================================
 
 # Move n bytes between the kernel and a program, a page at a time. Returns 1,
@@ -799,7 +1007,7 @@ proc uvm_copy(space, kptr, uva, n, how) {
         alloc va := uva + done
         alloc page := as_page(space, va, how)
         if page == 0 {
-            if __peek64(space + AS_OOM) == 0 or uvm_reclaim() == 0 {
+            if uvm_why(TASK_OOM) == 0 or uvm_reclaim() == 0 {
                 return 0
             }
             page := as_page(space, va, how)

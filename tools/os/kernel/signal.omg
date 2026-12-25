@@ -50,14 +50,28 @@ proc sig_bit(sig) {
     return 1 << (sig - 1)
 }
 
+# The signals that a program ignores, and those that it has a handler for.
+proc ignored_by(p) {
+    return __peek64(__peek64(p + P_SIGNALS) + SIGNALS_IGNORED)
+}
+
+proc caught_by(p) {
+    return __peek64(__peek64(p + P_SIGNALS) + SIGNALS_CAUGHT)
+}
+
+# Those that wait for this thread, or for any thread of its program.
+proc pending_for(p) {
+    return __peek64(p + P_PENDING) | __peek64(__peek64(p + P_SIGNALS) + SIGNALS_PENDING)
+}
+
 proc sig_is_ignored(p, sig) {
-    return (__peek64(p + P_IGNORED) & sig_bit(sig)) != 0
+    return (ignored_by(p) & sig_bit(sig)) != 0
 }
 
 # Whether a call that waits for `p` has to stop doing so: the program was told to
 # end, or a signal is there that it does not hold back.
 proc called_away(p) {
-    return __peek64(p + P_KILL) != 0 or (__peek64(p + P_PENDING) & (-1 ^ __peek64(p + P_BLOCKED))) != 0
+    return __peek64(p + P_KILL) != 0 or (pending_for(p) & (-1 ^ __peek64(p + P_BLOCKED))) != 0
 }
 
 # What a call returns then that has moved `done` bytes.
@@ -110,7 +124,7 @@ proc signal_by(me, p, sig, code) {
     if me == 0 {
         return proc_signal(p, sig)
     }
-    return signal_send(p, sig, code, __peek64(me + P_PID), __peek64(me + P_UID), 0, 0)
+    return signal_send(p, sig, code, prog_pid(me), __peek64(me + P_UID), 0, 0)
 }
 
 # The rest is what a handler can learn about the signal; `status` and `value` mean
@@ -120,52 +134,114 @@ proc signal_by(me, p, sig, code) {
 # A program that is stopped gets its signals when it goes on, but for SIGKILL.
 proc signal_send(p, sig, code, pid, uid, status, value) {
     alloc flags := hal_irq_save()
-    alloc bit := sig_bit(sig)
-    if __peek64(p + P_STATE) == P_RUNNING {
-        alloc init := __peek64(p + P_PID) == PID_INIT
-        alloc held := (__peek64(p + P_BLOCKED) & bit) != 0
-        if (SIG_STOPS & bit) != 0 { signal_drop(p, SIGCONT) }
-        if sig == SIGCONT {
-            __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ SIG_STOPS))
-            proc_continue(p)
-        }
-        alloc stopped := __peek64(p + P_STOPPED) != 0
-        alloc waits := 0                        # has it to wait until the program runs?
-        if sig == SIGKILL {
-            if init == 0 { proc_end_by(p, sig) }
-        } elif held or (__peek64(p + P_CAUGHT) & bit) != 0 {
-            waits := 1
-        } elif init == 0 and sig_is_ignored(p, sig) == 0 and (SIG_HARMLESS & bit) == 0 {
-            waits := stopped or (SIG_STOPS & bit) != 0
-            if waits == 0 { proc_end_by(p, sig) }
-        }
-        if waits != 0 and (__peek64(p + P_PENDING) & bit) == 0 {
-            alloc about := signal_about(p, sig)
-            __poke32(about + ABOUT_CODE, code)
-            __poke32(about + ABOUT_PID, pid)
-            __poke32(about + ABOUT_UID, uid)
-            __poke32(about + ABOUT_STATUS, status)
-            __poke64(about + ABOUT_VALUE, value)
-            __poke64(p + P_PENDING, __peek64(p + P_PENDING) | bit)
-        }
-        if waits != 0 and held {
-            sched_wake(CHAN_SIGNAL)
-            poll_wake()
-        } elif waits != 0 and stopped == 0 {
-            sched_wake_slot(__peek64(p + P_SLOT))
-        }
-    }
+    alloc t := signal_taker(__peek64(p + P_LEAD), sig_bit(sig))
+    signal_put(__peek64(p + P_LEAD), t, 0, sig, code, pid, uid, status, value)
     hal_irq_restore(flags)
     return 0
 }
 
-# This signal goes to p and to others at once: see proc_fork_start. As in what is
-# pending, one that stops programs and SIGCONT take each other away.
+# This signal goes to program p and to others at once, and any of its threads can be in
+# the middle of a fork: see proc_fork_start. As in what is pending, one that stops
+# programs and SIGCONT take each other away.
 proc signal_note(p, sig) {
-    alloc sent := __peek64(p + P_SENT) | sig_bit(sig)
-    if sig == SIGCONT { sent := sent & (-1 ^ SIG_STOPS) }
-    if (SIG_STOPS & sig_bit(sig)) != 0 { sent := sent & (-1 ^ sig_bit(SIGCONT)) }
-    __poke64(p + P_SENT, sent)
+    alloc t := __peek64(p + P_LEAD)
+    loop t != 0 {
+        alloc sent := __peek64(t + P_SENT) | sig_bit(sig)
+        if sig == SIGCONT { sent := sent & (-1 ^ SIG_STOPS) }
+        if (SIG_STOPS & sig_bit(sig)) != 0 { sent := sent & (-1 ^ sig_bit(SIGCONT)) }
+        __poke64(t + P_SENT, sent)
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    return 0
+}
+
+# The same to one thread and no other.
+proc signal_thread(t, sig, code, pid, uid, value) {
+    alloc flags := hal_irq_save()
+    signal_put(__peek64(t + P_LEAD), t, 1, sig, code, pid, uid, 0, value)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Thread `t` has written to something that nobody reads any more.
+proc signal_no_reader(t) {
+    return signal_thread(t, SIGPIPE, SI_USER, prog_pid(t), __peek64(t + P_UID), 0)
+}
+
+# A thread of the program that does not hold this signal back, or 0.
+proc signal_taker(lead, bit) {
+    alloc t := lead
+    loop t != 0 {
+        if (__peek64(t + P_BLOCKED) & bit) == 0 and __peek64(t + P_LEFT) == 0 {
+            return t
+        }
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    return 0
+}
+
+# `t` is the thread that it is for, or that is to have its handler run, or 0 when
+# all hold it back. With `own` it waits for that thread alone. Interrupts are off.
+proc signal_put(lead, t, own, sig, code, pid, uid, status, value) {
+    alloc bit := sig_bit(sig)
+    if __peek64(lead + P_STATE) != P_RUNNING {
+        return 0
+    }
+    alloc init := __peek64(lead + P_PID) == PID_INIT
+    alloc held := t == 0
+    if own != 0 { held := (__peek64(t + P_BLOCKED) & bit) != 0 }
+    if (SIG_STOPS & bit) != 0 { signals_drop(lead, sig_bit(SIGCONT)) }
+    if sig == SIGCONT {
+        signals_drop(lead, SIG_STOPS)
+        proc_continue(lead)
+    }
+    alloc stopped := __peek64(lead + P_STOPPED) != 0
+    alloc waits := 0                            # has it to wait until the program runs?
+    if sig == SIGKILL {
+        if init == 0 { proc_end_by(lead, sig) }
+    } elif held or (caught_by(lead) & bit) != 0 {
+        waits := 1
+    } elif init == 0 and sig_is_ignored(lead, sig) == 0 and (SIG_HARMLESS & bit) == 0 {
+        waits := stopped or (SIG_STOPS & bit) != 0
+        if waits == 0 { proc_end_by(lead, sig) }
+    }
+    if waits == 0 {
+        return 0
+    }
+    alloc set := __peek64(lead + P_SIGNALS) + SIGNALS_PENDING
+    alloc about := __peek64(lead + P_SIGNALS) + SIGNALS_ABOUT + (sig - 1) * ACT_SIZE
+    if own != 0 {
+        set := t + P_PENDING
+        about := __peek64(t + P_ABOUT) + (sig - 1) * ACT_SIZE
+    }
+    if (__peek64(set) & bit) == 0 {
+        __poke32(about + ABOUT_CODE, code)
+        __poke32(about + ABOUT_PID, pid)
+        __poke32(about + ABOUT_UID, uid)
+        __poke32(about + ABOUT_STATUS, status)
+        __poke64(about + ABOUT_VALUE, value)
+        __poke64(set, __peek64(set) | bit)
+    }
+    if held {
+        sched_wake(CHAN_SIGNAL)
+        poll_wake()
+    } elif stopped == 0 {
+        sched_wake_slot(__peek64(t + P_SLOT))
+    }
+    return 0
+}
+
+# A thread has ended or holds more signals back. If one waits for the program that
+# it could have had, another thread is to have it. Interrupts are off.
+proc signals_pass_on(lead) {
+    if __peek64(lead + P_THREADS) == 1 or __peek64(__peek64(lead + P_SIGNALS) + SIGNALS_PENDING) == 0 {
+        return 0
+    }
+    alloc t := lead
+    loop t != 0 {
+        if __peek64(t + P_LEFT) == 0 and called_away(t) != 0 { sched_wake_slot(__peek64(t + P_SLOT)) }
+        t := __peek64(t + P_NEXT_THREAD)
+    }
     return 0
 }
 
@@ -210,9 +286,8 @@ proc group_signal_from(me, group, sig) {
 }
 
 # `pid`: a program; 0 the caller's group; -1 every program but the caller; less,
-# the group -pid. Signal 0 only asks whether there is one. `code` is SI_USER, or
-# SI_TKILL for the calls that name a thread.
-proc sys_kill(me, pid, sig, code) {
+# the group -pid. Signal 0 only asks whether there is one.
+proc sys_kill(me, pid, sig) {
     pid := (pid << 32) >> 32
     if sig < 0 or sig > 64 {
         return 0 - EINVAL
@@ -226,7 +301,7 @@ proc sys_kill(me, pid, sig, code) {
             if signal_may(me, p, sig) == 0 {
                 count := -1
             } elif sig != 0 {
-                signal_by(me, p, sig, code)
+                signal_by(me, p, sig, SI_USER)
             }
         }
         hal_irq_restore(flags)
@@ -236,11 +311,11 @@ proc sys_kill(me, pid, sig, code) {
         alloc flags := hal_irq_save()
         alloc p := proc_list
         loop p != 0 {
-            if p != me and __peek64(p + P_STATE) == P_RUNNING and signal_may(me, p, sig) != 0 {
+            if p != __peek64(me + P_LEAD) and __peek64(p + P_STATE) == P_RUNNING and signal_may(me, p, sig) != 0 {
                 count += 1
                 if sig != 0 {
                     signal_note(p, sig)
-                    signal_by(me, p, sig, code)
+                    signal_by(me, p, sig, SI_USER)
                 }
             }
             p := __peek64(p + P_NEXT)
@@ -256,6 +331,31 @@ proc sys_kill(me, pid, sig, code) {
         return 0 - EPERM
     }
     return 0
+}
+
+# tkill and tgkill: to one thread. `pid` is that of its program, or -1 for any.
+proc sys_tkill(me, pid, tid, sig) {
+    pid := to_int(pid)
+    tid := to_int(tid)
+    sig := to_int(sig)
+    if tid <= 0 or pid == 0 or pid < -1 or sig < 0 or sig > 64 {
+        return 0 - EINVAL
+    }
+    alloc r := 0 - ESRCH
+    alloc flags := hal_irq_save()
+    alloc t := thread_find(tid)
+    if t != 0 {
+        if pid == -1 or pid == prog_pid(t) {
+            r := 0
+            if signal_may(me, t, sig) == 0 {
+                r := 0 - EPERM
+            } elif sig != 0 {
+                signal_thread(t, sig, SI_TKILL, prog_pid(me), __peek64(me + P_UID), 0)
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    return r
 }
 
 proc sys_sigprocmask(p, how, uset, uold, size) {
@@ -288,7 +388,10 @@ proc sys_sigprocmask(p, how, uset, uold, size) {
         }
     }
     # The ones that were held back until now have their effect when the call returns.
+    alloc flags := hal_irq_save()
     __poke64(p + P_BLOCKED, blocked)
+    signals_pass_on(__peek64(p + P_LEAD))
+    hal_irq_restore(flags)
     return 0
 }
 
@@ -318,7 +421,7 @@ proc sys_sigtimedwait(p, uset, uinfo, utime, size) {
     set := set & SIG_CAN_HOLD
     alloc until := pit_ticks + left
     alloc flags := hal_irq_save()
-    loop (__peek64(p + P_PENDING) & set) == 0 {
+    loop (pending_for(p) & set) == 0 {
         alloc err := 0
         if left == 0 { err := EAGAIN }
         if called_away(p) != 0 { err := EINTR }
@@ -332,9 +435,9 @@ proc sys_sigtimedwait(p, uset, uinfo, utime, size) {
             if left < 0 { left := 0 }
         }
     }
-    alloc sig := signal_first(__peek64(p + P_PENDING) & set)
+    alloc sig := signal_first(pending_for(p) & set)
     siginfo_put(p, sig, buf)
-    __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ sig_bit(sig)))
+    signal_taken(p, sig)
     hal_irq_restore(flags)
     if uinfo != 0 {
         if copy_to_user(space, uinfo, buf, SIGINFO_SIZE) == 0 {
@@ -379,7 +482,7 @@ proc sigfd_read(p, d, ubuf, n) {
     }
     alloc set := __peek64(d + FD_FILE)
     alloc flags := hal_irq_save()
-    loop (__peek64(p + P_PENDING) & set) == 0 {
+    loop (pending_for(p) & set) == 0 {
         if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
             hal_irq_restore(flags)
             return 0 - EAGAIN
@@ -390,23 +493,28 @@ proc sigfd_read(p, d, ubuf, n) {
         }
         sched_wait(CHAN_SIGNAL, -1)
     }
-    alloc got := __peek64(p + P_PENDING) & set
     hal_irq_restore(flags)
     alloc buf := __peek64(p + P_BUF)
     alloc done := 0
     alloc sig := 1
     loop sig <= 64 and n - done >= SIGINFO_SIZE {
-        if (got & sig_bit(sig)) != 0 {
+        flags := hal_irq_save()
+        alloc there := (pending_for(p) & set & sig_bit(sig)) != 0
+        if there {
             sigfd_record(p, sig, buf)
+            signal_taken(p, sig)
+        }
+        hal_irq_restore(flags)
+        if there {
             if copy_to_user(__peek64(p + P_AS), ubuf + done, buf, SIGINFO_SIZE) == 0 {
                 return 0 - EFAULT
             }
-            flags := hal_irq_save()
-            __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ sig_bit(sig)))
-            hal_irq_restore(flags)
             done += SIGINFO_SIZE
         }
         sig += 1
+    }
+    if done == 0 {
+        return CALL_AGAIN                       # another thread was faster
     }
     return done
 }

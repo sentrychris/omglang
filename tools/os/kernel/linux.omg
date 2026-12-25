@@ -34,6 +34,13 @@ proc to_int(x) {
 # when it cannot be changed.
 proc sys_brk(p, want) {
     alloc space := __peek64(p + P_AS)
+    alloc held := maps_enter(space)
+    alloc r := brk_to(space, want)
+    maps_done(held)
+    return r
+}
+
+proc brk_to(space, want) {
     alloc start := __peek64(space + AS_BRK_START)
     alloc now := __peek64(space + AS_BRK)
     if want < start or want >= USER_MMAP_BASE {
@@ -84,16 +91,16 @@ proc give_64(p, uat, value) {
 
 # === Programs ===============================================================
 
-# Only what fork, vfork and posix_spawn ask for. A child that would share its
-# parent's memory until it starts another program gets a copy instead. The one
-# difference: a parent does not learn why a program could not be started, only
-# that its child ended with 127.
-proc sys_clone(p, frame, how, stack, uchild) {
+# What fork, vfork and posix_spawn ask for, and threads.
+proc sys_clone(p, frame, how, stack, uparent, uchild, tls) {
+    if (how & CLONE_THREAD) != 0 {
+        return thread_new(p, frame, how, stack, uparent, uchild, tls)
+    }
     alloc known := 255 | CLONE_VM | CLONE_VFORK | CLONE_CLEARTID | CLONE_SETTID
     if (how & 255) != SIGCHLD or (how & (-1 ^ known)) != 0 {
         return 0 - EINVAL
     }
-    # In the same memory and at the same time would be a thread.
+    # In the same memory and at the same time, but not a thread: nobody needs that.
     if (how & (CLONE_VM | CLONE_VFORK)) != 0 and (how & (CLONE_VM | CLONE_VFORK)) != (CLONE_VM | CLONE_VFORK) {
         return 0 - EINVAL
     }
@@ -147,14 +154,6 @@ proc sys_uname(p, uat) {
 
 # === Time ===================================================================
 
-proc proc_ticks(p, user) {
-    alloc s := sched_slot_ptr(__peek64(p + P_SLOT))
-    if user != 0 {
-        return __peek64(s + TASK_USER)
-    }
-    return __peek64(s + TASK_TICKS) - __peek64(s + TASK_USER)
-}
-
 proc timeval_put(at, ticks) {
     __poke64(at, ticks // 100)
     return __poke64(at + 8, (ticks % 100) * 10_000)
@@ -175,11 +174,15 @@ proc rusage_put(p, uat, user, system) {
 
 proc sys_getrusage(p, who, uat) {
     who := to_int(who)
-    if who == 0 or who == 1 {                   # itself, or its only thread
+    if who == 0 {
         return rusage_put(p, uat, proc_ticks(p, 1), proc_ticks(p, 0))
     }
+    if who == 1 {                               # this thread
+        return rusage_put(p, uat, thread_ticks(p, 1), thread_ticks(p, 0))
+    }
     if who == -1 {                              # the children it has waited for
-        return rusage_put(p, uat, __peek64(p + P_CHILD_USER), __peek64(p + P_CHILD_SYSTEM))
+        alloc lead := __peek64(p + P_LEAD)
+        return rusage_put(p, uat, __peek64(lead + P_CHILD_USER), __peek64(lead + P_CHILD_SYSTEM))
     }
     return 0 - EINVAL
 }
@@ -189,8 +192,8 @@ proc sys_times(p, uat) {
         alloc buf := __peek64(p + P_BUF)
         __poke64(buf, proc_ticks(p, 1))
         __poke64(buf + 8, proc_ticks(p, 0))
-        __poke64(buf + 16, __peek64(p + P_CHILD_USER))
-        __poke64(buf + 24, __peek64(p + P_CHILD_SYSTEM))
+        __poke64(buf + 16, __peek64(__peek64(p + P_LEAD) + P_CHILD_USER))
+        __poke64(buf + 24, __peek64(__peek64(p + P_LEAD) + P_CHILD_SYSTEM))
         if copy_to_user(__peek64(p + P_AS), uat, buf, 32) == 0 {
             return 0 - EFAULT
         }
@@ -206,7 +209,10 @@ proc sys_getaffinity(p, pid, size, umask) {
     if size < 8 or (size & 7) != 0 {
         return 0 - EINVAL
     }
-    if pid != 0 and proc_find(pid) == 0 {
+    alloc flags := hal_irq_save()
+    alloc known := pid == 0 or thread_find(pid) != 0
+    hal_irq_restore(flags)
+    if known == 0 {
         return 0 - ESRCH
     }
     alloc buf := __peek64(p + P_BUF)
@@ -336,7 +342,7 @@ proc sys_sysinfo(p, uat) {
 # The directory that a path means something in, for a call that names one with an
 # open descriptor. For an absolute path that does not matter.
 proc at_dir(p, fd, upath) {
-    alloc cwd := __peek64(p + P_CWD)
+    alloc cwd := dir_keep(p)
     fd := to_int(fd)
     if fd == AT_FDCWD {
         return cwd
@@ -361,7 +367,7 @@ proc at_dir(p, fd, upath) {
     return __peek64(d + FD_FILE)
 }
 
-# Make the call `nr` with a path in that directory. A program does one call at a
+# Make the call `nr` with a path in that directory. A thread does one call at a
 # time, so its current directory can be another one meanwhile. The open
 # descriptor holds the directory.
 proc at_call(p, fd, nr, upath, b, c) {
@@ -369,7 +375,9 @@ proc at_call(p, fd, nr, upath, b, c) {
     if dir < 0 {
         return dir
     }
-    __poke64(p + P_HOME, __peek64(p + P_CWD))
+    alloc was := __peek64(p + P_CWD)
+    alloc kept := __peek64(p + P_HOME) != 0     # then dir_let_go puts the right one back
+    if kept == 0 { __poke64(p + P_HOME, was + 1) }
     __poke64(p + P_CWD, dir)
     alloc r := 0 - ENOSYS
     if nr == 2  { r := sys_open(p, upath, b, c) }
@@ -384,7 +392,12 @@ proc at_call(p, fd, nr, upath, b, c) {
     if nr == 92 { r := sys_chown(p, upath, b, c, 1) }
     if nr == 94 { r := sys_chown(p, upath, b, c, 0) }
     if nr == 132 { r := sys_utimes(p, upath, b, c) }
-    __poke64(p + P_CWD, __peek64(p + P_HOME))
+    if kept {
+        __poke64(p + P_CWD, was)
+    } else {
+        __poke64(p + P_CWD, prog_dir(p))
+        __poke64(p + P_HOME, 0)
+    }
     return r
 }
 
@@ -452,9 +465,9 @@ proc sys_fchdir(p, fd) {
     if fs_may(__peek64(d + FD_FILE), MAY_RUN) == 0 {
         return 0 - EACCES
     }
-    alloc old := __peek64(p + P_CWD)
-    __poke64(p + P_CWD, fs_hold(__peek64(d + FD_FILE)))
-    fs_unhold(old)
+    fs_enter()
+    prog_go_to(p, __peek64(d + FD_FILE))
+    fs_leave()
     return 0
 }
 
@@ -788,7 +801,7 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 34 or nr == 36 or nr == 37 or nr == 38 or nr == 127 or (nr >= 129 and nr <= 131) or nr == 15 {
         return syscall_signals(p, nr, a, b, c, frame)
     }
-    if nr == 56  { return sys_clone(p, frame, a, b, r10) }
+    if nr == 56  { return sys_clone(p, frame, a, b, c, r10, r8) }
     if nr == 63  { return sys_uname(p, a) }
     if nr == 81  { return sys_fchdir(p, a) }
     if nr == 85  { return sys_open(p, a, O_CREAT | O_WRONLY | O_TRUNC, b) }
@@ -804,13 +817,21 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 100 { return sys_times(p, a) }
     if nr == 157 { return sys_prctl(p, a, b) }
     if nr == 158 { return sys_arch_prctl(p, a, b) }
-    if nr == 186 or nr == 218 { return __peek64(p + P_PID) }    # gettid, set_tid_address
-    if nr == 200 { return sys_kill(p, max2(to_int(a), 1), b, SI_TKILL) }    # tkill
+    if nr == 186 { return __peek64(p + P_PID) }                 # gettid
+    if nr == 200 { return sys_tkill(p, -1, a, b) }
+    if nr == 202 { return sys_futex(p, a, b, c, r10, r8, r9) }
+    if nr == 218 {                                              # set_tid_address
+        __poke64(p + P_CLEAR_TID, a)
+        return __peek64(p + P_PID)
+    }
     if nr == 201 { return sys_time(p, a) }
     if nr == 204 { return sys_getaffinity(p, a, b, c) }
     if nr == 229 { return sys_clock_getres(p, a, b) }
     if nr == 230 { return sys_clock_nanosleep(p, a, b, c, r10) }
-    if nr == 234 { return sys_kill(p, max2(to_int(a), 1), c, SI_TKILL) }    # tgkill
+    if nr == 234 {                                              # tgkill
+        if to_int(a) <= 0 { return 0 - EINVAL }
+        return sys_tkill(p, a, b, c)
+    }
     if nr == 257 { return at_call(p, a, 2, b, c, r10) }
     if nr == 258 { return at_call(p, a, 83, b, c, 0) }
     if nr == 262 { return sys_fstatat(p, a, b, c, r10) }
@@ -847,10 +868,11 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
         }
         return sys_poll_for(p, a, b, ticks)
     }
-    if nr == 273 { return 0 }                   # set_robust_list: for threads that die
+    if nr == 273 { return sys_set_robust_list(p, a, b) }
+    if nr == 274 { return sys_get_robust_list(p, a, b, c) }
     if nr == 280 { return sys_utimensat(p, a, b, c, r10) }
     if nr == 302 {                              # prlimit64
-        if a != 0 and a != __peek64(p + P_PID) {
+        if a != 0 and a != prog_pid(p) {
             return 0 - ESRCH
         }
         if c != 0 {
@@ -858,6 +880,7 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
         }
         return sys_getrlimit(p, b, r10)
     }
+    if nr == 297 { return sys_sigqueue(p, a, b, c, r10) }       # rt_tgsigqueueinfo
     if nr == 316 { return sys_renameat(p, a, b, c, r10, r8) }
     return syscall_net(p, nr, a, b, c, r10, r8, r9)
 }
