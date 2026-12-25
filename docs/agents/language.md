@@ -780,7 +780,8 @@ mouse event ends with `held`: 1 Shift, 2 Ctrl, 4 Alt, added up),
 `window_title`, `window_cursor(win, shape)` (`"arrow"`, `"hand"`,
 `"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"`,
 `"size-up"`), `window_close`; up to 64 windows, each polled by its own
-handle. `clipboard_get(win)`,
+handle, also so that the desktop sees that the program still listens.
+`clipboard_get(win)`,
 `clipboard_set(win, text)`; `audio_open(rate, channels)`,
 `audio_write(a, samples, from)`, `audio_played`, `audio_pause`,
 `audio_close`. Linux (X11, PulseAudio protocol) and Windows, on the VM
