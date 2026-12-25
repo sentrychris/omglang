@@ -47,8 +47,9 @@ alloc LFLAG_ECHO       := 8
 alloc LFLAG_ECHOE      := 0x10
 alloc LFLAG_ECHOK      := 0x20
 alloc LFLAG_ECHONL     := 0x40
+alloc LFLAG_TOSTOP     := 0x100           # who writes from the background is stopped
 alloc LFLAG_ECHOCTL    := 0x200
-alloc TERMIOS_CC       := 17              # Ctrl+C, Ctrl+\, erase, kill, end, VTIME, VMIN, ..., word erase
+alloc TERMIOS_CC       := 17              # Ctrl+C, Ctrl+\, erase, kill, end, VTIME, VMIN, ..., 10: Ctrl+Z, 14: word erase
 
 alloc pty_table        := 0
 
@@ -234,6 +235,12 @@ proc pty_slave_write(p, d, ubuf, n) {
     alloc t := __peek64(d + FD_FILE)
     alloc buf := __peek64(p + P_BUF)
     alloc done := 0
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_TOSTOP) {
+        alloc may := pty_ask(p, t, SIGTTOU)
+        if may != 0 {
+            return may
+        }
+    }
     loop done < n {
         alloc part := min2(n - done, PAGE_SIZE)
         if copy_from_user(__peek64(p + P_AS), buf, ubuf + done, part) == 0 {
@@ -390,6 +397,7 @@ proc pty_key(t, ch) {
         alloc sig := 0
         if ch == __peek8(cc) { sig := SIGINT }
         if ch == __peek8(cc + 1) { sig := SIGQUIT }
+        if ch == __peek8(cc + 10) { sig := SIGTSTP }
         if sig != 0 {
             # What was typed and shown before it does not matter any more.
             __poke64(t + PTY_LINE_LEN, 0)
@@ -470,6 +478,10 @@ proc pty_typed(t) {
 # What a program reads from its terminal: a line, or keys.
 proc pty_slave_read(p, d, ubuf, n) {
     alloc t := __peek64(d + FD_FILE)
+    alloc may := pty_ask(p, t, SIGTTIN)
+    if may != 0 {
+        return may
+    }
     alloc buf := __peek64(p + P_BUF)
     alloc want := min2(n, PAGE_SIZE)
     alloc least := 1
@@ -556,6 +568,15 @@ proc pty_ioctl(p, d, request, uarg) {
     alloc space := __peek64(p + P_AS)
     alloc buf := __peek64(p + P_BUF)
     alloc master := __peek64(d + FD_KIND) == FD_PTY_MASTER
+    if (request >= 0x5402 and request <= 0x5404) or request == 0x5410 or request == 0x5409 or request == 0x540B {
+        alloc may := pty_ask(p, t, SIGTTOU)
+        if may == 0 - EIO and request == 0x5410 {
+            return 0 - ENOTTY
+        }
+        if may != 0 {
+            return may
+        }
+    }
     if request >= 0x5401 and request <= 0x5404 {
         alloc r := termios_ioctl(p, t + PTY_TERMIOS, request, uarg)
         if request != 0x5401 and r == 0 {
@@ -598,6 +619,24 @@ proc pty_ioctl(p, d, request, uarg) {
     }
     if request == 0x540E and master == 0 {      # TIOCSCTTY
         return pty_adopt(p, t)
+    }
+    if request == 0x5409 and master == 0 {      # TCSBRK: what was written is out already
+        return 0
+    }
+    if request == 0x540B and master == 0 {      # TCFLSH: forget what was typed (0), written (1), both (2)
+        if uarg < 0 or uarg > 2 {
+            return 0 - EINVAL
+        }
+        alloc flags := hal_irq_save()
+        if uarg != 1 {
+            __poke64(t + PTY_LINE_LEN, 0)
+            __poke64(t + PTY_IN_TAIL, __peek64(t + PTY_IN_HEAD))
+        }
+        if uarg != 0 { __poke64(t + PTY_OUT_TAIL, __peek64(t + PTY_OUT_HEAD)) }
+        sched_wake(t)
+        poll_wake()
+        hal_irq_restore(flags)
+        return 0
     }
     if request == 0x540F or request == 0x5410 {
         if master == 0 and __peek64(p + P_TTY) != t {

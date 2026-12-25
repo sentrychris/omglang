@@ -150,10 +150,11 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/uvm.omg`](kernel/uvm.omg) | Address spaces of programs: which ranges a program may use, memory given to it on first use, pages that two programs share after a `fork` until one writes to them, and copying to and from it with every address checked |
 | [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting (`fork` and `execve` too), ending and killing them, their descriptors, and the console between them and OMG Terminal |
 | [`tools/os/kernel/users.omg`](kernel/users.omg) | Users and groups: who a program runs as, what the permissions of a file allow it, and the system calls about both |
-| [`tools/os/kernel/signal.omg`](kernel/signal.omg) | Signals, waiting for programs to end, process groups and sessions |
+| [`tools/os/kernel/signal.omg`](kernel/signal.omg) | Signals: sending them, holding them back, and what each does |
 | [`tools/os/kernel/handlers.omg`](kernel/handlers.omg) | Handlers for signals: the way into one and back, a stack of its own for it, faults that become signals, and alarms |
+| [`tools/os/kernel/jobs.omg`](kernel/jobs.omg) | Programs that are stopped and go on, waiting for them, process groups, sessions, and who may use a terminal |
 | [`tools/os/kernel/pipe.omg`](kernel/pipe.omg) | Pipes |
-| [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C and Ctrl+D between a terminal emulator and the programs in it |
+| [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C, Ctrl+Z and Ctrl+D between a terminal emulator and the programs in it |
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The names in `/dev`, and the simple devices |
 | [`tools/os/kernel/screen.omg`](kernel/screen.omg) | The screen as a file, and who has it: the desktop or a program |
 | [`tools/os/kernel/events.omg`](kernel/events.omg) | The keyboard and the mouse as files |
@@ -264,9 +265,9 @@ bin/omg --build examples/games/tetris.omg tetris
 bin/omg tools/os/build_os.omg --add nano --add tetris omgos
 ```
 
-`Ctrl+C` sends SIGINT to the program in the foreground and those it has started (its process group), which ends them unless they ignore it or, like a program that calls `interrupted()`, take it over. `Ctrl+Shift+C` ends them whatever they do.
+`Ctrl+C` sends SIGINT to the program in the foreground and those it has started (its process group), which ends them unless they ignore it or, like a program that calls `interrupted()`, take it over. `Ctrl+Shift+C` ends them whatever they do. `Ctrl+Z` stops the job that a shell has started, until the shell lets it go on (`fg` and `bg`). It does nothing to a program that was started from OMG Terminal itself, because nobody could continue that one.
 
-Programs can start others: `subprocess`, `fork` and `pty_spawn` work as on Linux, with `PATH` set to `/bin`. After a `fork` the two share their memory until one of them writes to it. A pseudo-terminal (`/dev/ptmx` and `/dev/pts/N`) does what the terminal of a Unix system does: it shows what is typed, lets the line be corrected with Backspace, Ctrl+W and Ctrl+U, and turns Ctrl+C into a signal. Other devices are `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` and `/dev/tty`.
+Programs can start others: `subprocess`, `fork` and `pty_spawn` work as on Linux, with `PATH` set to `/bin`. After a `fork` the two share their memory until one of them writes to it. A pseudo-terminal (`/dev/ptmx` and `/dev/pts/N`) does what the terminal of a Unix system does: it shows what is typed, lets the line be corrected with Backspace, Ctrl+W and Ctrl+U, and turns Ctrl+C and Ctrl+Z into signals. Other devices are `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` and `/dev/tty`.
 
 A program can take over the screen, which is how a window server can be an ordinary program:
 
@@ -302,13 +303,13 @@ The kernel answers these Linux system calls:
 
 - Files: `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `open`, `creat`, `close`, `stat`, `lstat`, `fstat`, `lseek`, `truncate`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `mount` and `umount2` (the kernel sees itself which filesystem it is; the only flag is the one for reading only), `statfs`, `fstatfs`, `sync`, `chmod`, `fchmod`, `umask`, `access`, `utimensat` (the time of the last change), `fchdir`, `symlink`, `readlink`, `link` (always "not permitted": a file has one name), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `ppoll`, `select`, `pselect6`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
 - The same with a directory to start from: `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `renameat`, `renameat2` (with `RENAME_NOREPLACE`), `symlinkat`, `readlinkat`, `fchmodat`, `faccessat`, `faccessat2`
-- Programs: `fork`, `vfork`, `clone` (for these two, not for threads), `execve`, `exit`, `exit_group`, `wait4`, `getpid`, `gettid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `sched_yield`, `prctl` (the name), `arch_prctl` (the register `fs`), `set_tid_address`, `getrusage` and `times` (processor time only)
+- Programs: `fork`, `vfork`, `clone` (for these two, not for threads), `execve`, `exit`, `exit_group`, `wait4`, `waitid`, `getpid`, `gettid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `sched_yield`, `prctl` (the name), `arch_prctl` (the register `fs`), `set_tid_address`, `getrusage` and `times` (processor time only)
 - Users: `getuid`, `getgid`, `geteuid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `chown`, `fchown`, `lchown`, `fchownat`
 - Signals: `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_sigaction`, `rt_sigreturn`, `sigaltstack`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `signalfd4`, `alarm`, `setitimer` and `getitimer` (the timer for real time only)
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
 - The rest: `brk`, `mmap` (private anonymous memory only), `munmap`, `mprotect` (no memory can be both written and run), `getrlimit`, `prlimit64` (to ask), `nanosleep`, `clock_nanosleep`, `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `uname`, `sysinfo`, `getrandom`
 
-A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program sound raises an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
+A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program sound raises an error.
 
 A program can have a handler for a signal, which runs as on Linux: with the registers, the signal mask and the reason where a C library looks for them, on a stack of its own if the program wants that, and a call that waits is cut short (`EINTR`) or made again (`SA_RESTART`). A fault in a program is a signal too: `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL` or `SIGTRAP`. Without a handler for it the program ends, and the terminal shows what went wrong and where. Of each signal one can wait at a time; Linux keeps several of those from 32 on.
 

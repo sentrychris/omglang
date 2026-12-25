@@ -1,0 +1,421 @@
+# tools/os/kernel/jobs.omg
+#
+# Programs together (raw-mode x86-64): waiting for children, groups and sessions,
+# and programs that are stopped for a while. As on Linux, a shell makes a group of
+# each command line that it starts, a job, and says which of them has the keyboard
+# of the terminal. Ctrl+Z stops that one, and SIGCONT lets it go on.
+#
+# A program is only stopped when it is about to run in ring 3, like it only gets
+# to a handler there. A signal that stops it cuts its call short, and the call is
+# made again when it goes on, so it never sits half way in the kernel, and does
+# not take a line that was typed for somebody else.
+#
+# Other programs can end at any time, and are gone then. So whoever looks at one
+# does it with interrupts off.
+
+alloc CHAN_STOPPED     := 10              # nobody wakes this one: see proc_continue
+
+alloc NEWS_STOPPED     := 1               # P_NEWS: what its parent has not been told yet
+alloc NEWS_CONTINUED   := 2
+
+# === Stopping and Continuing ================================================
+
+# Stop the program that is about to run. 0 when the signal has no effect on it:
+# one from a terminal does not stop programs that no shell looks after.
+proc proc_stop(p, sig) {
+    if __peek64(p + P_PID) == PID_INIT or (sig != SIGSTOP and group_is_alone(__peek64(p + P_GROUP)) != 0) {
+        return 0
+    }
+    __poke64(p + P_STOPPED, sig)
+    __poke64(p + P_NEWS, NEWS_STOPPED)
+    parent_hears(p, 5, sig)                     # CLD_STOPPED
+    return 1
+}
+
+proc proc_continue(p) {
+    if __peek64(p + P_STOPPED) == 0 {
+        return 0
+    }
+    __poke64(p + P_STOPPED, 0)
+    __poke64(p + P_NEWS, NEWS_CONTINUED)
+    sched_wake_slot(__peek64(p + P_SLOT))
+    return parent_hears(p, 6, SIGCONT)          # CLD_CONTINUED
+}
+
+proc parent_hears(p, code, status) {
+    alloc parent := __peek64(p + P_PARENT)
+    if parent == 0 {
+        return 0
+    }
+    sched_wake(CHAN_CHILD)
+    if (__peek64(signal_act(parent, SIGCHLD) + ACT_FLAGS) & SA_NOCLDSTOP) != 0 {
+        return 0
+    }
+    return signal_child(parent, p, code, status)
+}
+
+# The program of `frame` has just been stopped. Its registers stay where they are,
+# and another task goes on instead: the result is the frame of that one.
+proc proc_stand_still(frame) {
+    alloc s := sched_slot_ptr(sched_cur)
+    __poke64(s + TASK_WAKE, WAKE_NEVER)
+    __poke64(s + TASK_CHAN, CHAN_STOPPED)
+    __poke64(s + TASK_STATE, TASK_SLEEPING)
+    return sched_on_tick(frame, 1)
+}
+
+# === Waiting for Children ===================================================
+
+# Whether a call with this `pid` is about the program c: one program, a group for
+# a negative one, the caller's group for 0, and any for -1.
+proc wait_is_for(p, c, pid) {
+    if __peek64(c + P_PARENT) != p {
+        return 0
+    }
+    if pid > 0 {
+        return __peek64(c + P_PID) == pid
+    }
+    if pid == 0 {
+        return __peek64(c + P_GROUP) == __peek64(p + P_GROUP)
+    }
+    return pid == -1 or __peek64(c + P_GROUP) == 0 - pid
+}
+
+# The options are those of waitid: what about a child is wanted.
+alloc WAIT_NOT         := 1               # do not wait for it to happen
+alloc WAIT_STOPPED     := 2
+alloc WAIT_ENDED       := 4
+alloc WAIT_CONTINUED   := 8
+alloc WAIT_LEAVE       := 0x1000000       # the next call may tell the same again
+
+# A child that has something to tell, 0 when there is none yet, or an error. It
+# is called with interrupts off, and they are off until its caller has looked.
+proc wait_for_child(p, pid, options) {
+    loop 1 {
+        alloc c := proc_list
+        alloc some := 0
+        loop c != 0 {
+            if wait_is_for(p, c, pid) != 0 {
+                some := 1
+                alloc news := __peek64(c + P_NEWS)
+                if __peek64(c + P_STATE) == P_ENDED {
+                    if (options & WAIT_ENDED) != 0 { return c }
+                } elif news == NEWS_STOPPED and (options & WAIT_STOPPED) != 0 {
+                    return c
+                } elif news == NEWS_CONTINUED and (options & WAIT_CONTINUED) != 0 {
+                    return c
+                }
+            }
+            c := __peek64(c + P_NEXT)
+        }
+        if some == 0 {
+            return 0 - ECHILD
+        }
+        if (options & WAIT_NOT) != 0 {
+            return 0
+        }
+        if called_away(p) != 0 {
+            return CALL_AGAIN
+        }
+        sched_wait(CHAN_CHILD, -1)
+    }
+    return 0
+}
+
+# What the parent now knows, it is not told again. Returns 1 for a child that has
+# ended: that is the caller's now, to look at and to free.
+proc wait_take(p, c) {
+    if __peek64(c + P_STATE) != P_ENDED {
+        __poke64(c + P_NEWS, 0)
+        return 0
+    }
+    __poke64(c + P_PARENT, 0)
+    __poke64(p + P_CHILD_USER, __peek64(p + P_CHILD_USER) + __peek64(c + P_USER) + __peek64(c + P_CHILD_USER))
+    __poke64(p + P_CHILD_SYSTEM, __peek64(p + P_CHILD_SYSTEM) + __peek64(c + P_SYSTEM) + __peek64(c + P_CHILD_SYSTEM))
+    return 1
+}
+
+# The time that a child has used, with interrupts off.
+proc wait_usage(c, at) {
+    alloc user := __peek64(c + P_USER)
+    alloc system := __peek64(c + P_SYSTEM)
+    if __peek64(c + P_STATE) != P_ENDED {
+        alloc s := sched_slot_ptr(__peek64(c + P_SLOT))
+        user := __peek64(s + TASK_USER)
+        system := __peek64(s + TASK_TICKS) - user
+    }
+    __poke64(at, user + __peek64(c + P_CHILD_USER))
+    __poke64(at + 8, system + __peek64(c + P_CHILD_SYSTEM))
+    return 0
+}
+
+proc sys_wait4(p, pid, ustatus, options, uusage) {
+    if (options & (-1 ^ (WAIT_NOT | WAIT_STOPPED | WAIT_CONTINUED))) != 0 {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc flags := hal_irq_save()
+    alloc c := wait_for_child(p, to_int(pid), options | WAIT_ENDED)
+    if c <= 0 {
+        hal_irq_restore(flags)
+        return c
+    }
+    alloc status := __peek64(c + P_STATUS)
+    if __peek64(c + P_STATE) != P_ENDED {
+        status := 0xFFFF
+        if __peek64(c + P_NEWS) == NEWS_STOPPED { status := __peek64(c + P_STOPPED) << 8 | 0x7F }
+    }
+    alloc r := __peek64(c + P_PID)
+    wait_usage(c, buf + 8)
+    alloc over := wait_take(p, c)
+    hal_irq_restore(flags)
+    if over != 0 { proc_free(c) }
+    alloc user := __peek64(buf + 8)
+    alloc system := __peek64(buf + 16)
+    __poke32(buf, status)
+    if ustatus != 0 {
+        if copy_to_user(__peek64(p + P_AS), ustatus, buf, 4) == 0 {
+            r := 0 - EFAULT
+        }
+    }
+    if uusage != 0 {
+        if rusage_put(p, uusage, user, system) != 0 {
+            r := 0 - EFAULT
+        }
+    }
+    return r
+}
+
+# waitid: the same, told as a struct siginfo. `which`: 0 any child, 1 a program,
+# 2 a group.
+proc sys_waitid(p, which, id, uinfo, options, uusage) {
+    alloc known := WAIT_NOT | WAIT_STOPPED | WAIT_ENDED | WAIT_CONTINUED | WAIT_LEAVE
+    id := to_int(id)
+    if (options & (-1 ^ known)) != 0 or (options & (WAIT_STOPPED | WAIT_ENDED | WAIT_CONTINUED)) == 0 {
+        return 0 - EINVAL
+    }
+    if which < 0 or which > 2 or (which == 1 and id <= 0) or (which == 2 and id < 0) {
+        return 0 - EINVAL
+    }
+    alloc pid := -1
+    if which == 1 { pid := id }
+    if which == 2 { pid := 0 - id }
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, SIGINFO_SIZE + 16)
+    alloc flags := hal_irq_save()
+    alloc c := wait_for_child(p, pid, options)
+    if c < 0 {
+        hal_irq_restore(flags)
+        return c
+    }
+    alloc over := 0
+    if c != 0 {
+        alloc code := 6
+        alloc status := SIGCONT
+        if __peek64(c + P_STATE) == P_ENDED {
+            status := __peek64(c + P_STATUS)
+            code := child_code(status)
+            status := child_status(status)
+        } elif __peek64(c + P_NEWS) == NEWS_STOPPED {
+            code := 5
+            status := __peek64(c + P_STOPPED)
+        }
+        __poke32(buf, SIGCHLD)
+        __poke32(buf + 8, code)
+        __poke32(buf + 16, __peek64(c + P_PID))
+        __poke32(buf + 20, __peek64(c + P_UID))
+        __poke32(buf + 24, status)
+        wait_usage(c, buf + SIGINFO_SIZE)
+        if (options & WAIT_LEAVE) == 0 { over := wait_take(p, c) }
+    }
+    hal_irq_restore(flags)
+    if over != 0 { proc_free(c) }
+    alloc user := __peek64(buf + SIGINFO_SIZE)
+    alloc system := __peek64(buf + SIGINFO_SIZE + 8)
+    if uinfo != 0 {
+        if copy_to_user(__peek64(p + P_AS), uinfo, buf, SIGINFO_SIZE) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    if uusage != 0 and c != 0 {
+        return rusage_put(p, uusage, user, system)
+    }
+    return 0
+}
+
+# === Groups and Sessions ====================================================
+
+proc sys_getppid(p) {
+    alloc pid := 0                              # the kernel started it, or it has ended
+    alloc flags := hal_irq_save()
+    alloc parent := __peek64(p + P_PARENT)
+    if parent != 0 { pid := __peek64(parent + P_PID) }
+    hal_irq_restore(flags)
+    return pid
+}
+
+# The program with this PID, or the caller for 0.
+proc proc_or_self(p, pid) {
+    pid := (pid << 32) >> 32
+    if pid == 0 {
+        return p
+    }
+    return proc_find(pid)
+}
+
+proc sys_setpgid(p, pid, group) {
+    alloc flags := hal_irq_save()
+    alloc r := group_set(p, pid, group)
+    hal_irq_restore(flags)
+    return r
+}
+
+proc group_set(p, pid, group) {
+    alloc q := proc_or_self(p, pid)
+    if q == 0 {
+        return 0 - ESRCH
+    }
+    if q != p and __peek64(q + P_PARENT) != p {
+        return 0 - ESRCH
+    }
+    group := (group << 32) >> 32
+    if group < 0 {
+        return 0 - EINVAL
+    }
+    if group == 0 { group := __peek64(q + P_PID) }
+    if __peek64(q + P_SESSION) != __peek64(p + P_SESSION) or __peek64(q + P_SESSION) == __peek64(q + P_PID) {
+        return 0 - EPERM
+    }
+    if group != __peek64(q + P_PID) and group_in_session(group, __peek64(q + P_SESSION)) == 0 {
+        return 0 - EPERM
+    }
+    __poke64(q + P_GROUP, group)
+    return 0
+}
+
+proc group_in_session(group, session) {
+    alloc found := 0
+    alloc flags := hal_irq_save()
+    alloc q := proc_list
+    loop q != 0 and found == 0 {
+        found := __peek64(q + P_GROUP) == group and __peek64(q + P_SESSION) == session
+        q := __peek64(q + P_NEXT)
+    }
+    hal_irq_restore(flags)
+    return found
+}
+
+proc sys_getpgid(p, pid, field) {
+    alloc r := 0 - ESRCH
+    alloc flags := hal_irq_save()
+    alloc q := proc_or_self(p, pid)
+    if q != 0 { r := __peek64(q + field) }
+    hal_irq_restore(flags)
+    return r
+}
+
+# A session of its own, with no terminal.
+proc sys_setsid(p) {
+    alloc pid := __peek64(p + P_PID)
+    if __peek64(p + P_GROUP) == pid {
+        return 0 - EPERM
+    }
+    __poke64(p + P_GROUP, pid)
+    __poke64(p + P_SESSION, pid)
+    __poke64(p + P_TTY, 0)
+    return pid
+}
+
+# === Groups That Nobody Looks After =========================================
+#
+# Whether anybody could continue a group that is stopped: a program outside of it,
+# in the same session, that has a child in it. A shell is that for its jobs. What
+# the desktop's terminal starts has nobody.
+
+proc group_is_alone(group) {
+    alloc q := proc_list
+    loop q != 0 {
+        if __peek64(q + P_GROUP) == group and __peek64(q + P_STATE) == P_RUNNING and is_job_of(q, __peek64(q + P_PARENT)) != 0 {
+            return 0
+        }
+        q := __peek64(q + P_NEXT)
+    }
+    return 1
+}
+
+proc is_job_of(q, parent) {
+    if parent == 0 {
+        return 0
+    }
+    return __peek64(parent + P_GROUP) != __peek64(q + P_GROUP) and __peek64(parent + P_SESSION) == __peek64(q + P_SESSION)
+}
+
+# `q` had the parent `parent`, and one of the two has just ended. If that leaves
+# programs behind that are stopped and that nobody could continue, they are told
+# to hang up, and continued.
+proc group_left_alone(q, parent) {
+    alloc group := __peek64(q + P_GROUP)
+    if is_job_of(q, parent) == 0 {
+        return 0
+    }
+    if group_is_alone(group) == 0 {
+        return 0
+    }
+    alloc stopped := 0
+    alloc c := proc_list
+    loop c != 0 {
+        if __peek64(c + P_GROUP) == group and __peek64(c + P_STOPPED) != 0 { stopped := 1 }
+        c := __peek64(c + P_NEXT)
+    }
+    if stopped != 0 {
+        group_signal(group, SIGHUP)
+        group_signal(group, SIGCONT)
+    }
+    return stopped
+}
+
+# === Terminals ==============================================================
+
+# A program wants to read from its terminal (`sig` is SIGTTIN) or to change it
+# (SIGTTOU), and `group` has the keyboard. 0 when it may; otherwise its group is
+# stopped, or the result is an error when that is not possible. Called with
+# interrupts off.
+proc tty_ask(p, group, sig) {
+    if group == 0 or group == __peek64(p + P_GROUP) {
+        return 0
+    }
+    if ((__peek64(p + P_IGNORED) | __peek64(p + P_BLOCKED)) & sig_bit(sig)) != 0 {
+        if sig == SIGTTIN {
+            return 0 - EIO
+        }
+        return 0
+    }
+    if group_is_alone(__peek64(p + P_GROUP)) != 0 {
+        return 0 - EIO
+    }
+    group_signal(__peek64(p + P_GROUP), sig)
+    return CALL_AGAIN
+}
+
+# The same for the terminal of the desktop. Who has nothing to do with the program
+# in its foreground finds it closed.
+proc con_ask(p, sig) {
+    alloc flags := hal_irq_save()
+    alloc r := 0 - EIO
+    if con_is_mine(p) != 0 {
+        r := 0
+    } elif con_fg != 0 {
+        if __peek64(con_fg + P_SESSION) == __peek64(p + P_SESSION) { r := tty_ask(p, con_group, sig) }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# And for a pty, which may not be the program's own terminal at all.
+proc pty_ask(p, t, sig) {
+    alloc flags := hal_irq_save()
+    alloc r := 0
+    if __peek64(p + P_TTY) == t { r := tty_ask(p, __peek64(t + PTY_GROUP), sig) }
+    hal_irq_restore(flags)
+    return r
+}

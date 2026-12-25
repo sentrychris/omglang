@@ -216,7 +216,7 @@ assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks usignals uusers uscreen ukmsg usound; do
+for osb_p in uproc ulocal ulinux ulinks usignals ujobs uusers uscreen ukmsg usound; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
@@ -235,7 +235,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((23 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((24 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -566,6 +566,15 @@ osb_spawn() {
     osb_expect "and those that programs of other compilers make" "ulinux" '^\[TERM\] linux done$'
     osb_expect "and those for symbolic links" "ulinks" '^\[TERM\] links done$'
     osb_expect "and those for signals and their handlers" "usignals" '^\[TERM\] signals done$'
+    osb_expect "and those for programs that are stopped and go on" "ujobs" '^\[TERM\] jobs done$'
+    osb_type "ujobs keys"
+    osb_wait '^\[TERM\] press Ctrl+Z$'
+    osb_keys ctrl-z
+    osb_wait '^\[TERM\] type a line$'
+    osb_type "for the shell"
+    osb_wait '^\[TERM\] type another line$'
+    osb_type "for the job"
+    osb_seen "Ctrl+Z stops a job, and it goes on later" '^\[TERM\] jobs done$' 2
     osb_expect "and those for users and permissions" "uusers" '^\[TERM\] users done$'
     osb_expect "a link that image.omg made leads to its file" "cat bin/by-link" '^\[TERM\] ;;;omg$'
     if [ "$osb_c" -eq 1 ]; then
@@ -833,15 +842,18 @@ osb_part_spawn() {
 section "OMG-OS: programs that start programs"
 osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn $((19 + osb_c))
+osb_report spawn $((21 + osb_c))
 
-osb_ran=(uproc ulocal ulinux ulinks usignals)
+osb_ran=(uproc ulocal ulinux ulinks usignals ujobs)
 if [ "$osb_c" -eq 1 ]; then osb_ran+=(uclib); fi
 for osb_p in "${osb_ran[@]}"; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
     assert_eq "every one of the calls of $osb_p gives what it gives on Linux" \
         "$(cat "$OSB_W/$osb_p.linux")" "$(osb_shown "$osb_p")"
 done
+assert_eq "with Ctrl+Z the keyboard goes from the job to its shell and back" "stopped by 20|[T]|[for the shell<10>]|[for the job<10>]|ended with 1" \
+    "$(tr -d '\r' < "$osb_log" | sed -n '/^\[TERM\] .*\$ ujobs keys$/,/^\[TERM\] jobs done$/p' |
+        sed -n 's/^\[TERM\] \(with that\|its state\|this one gets it\|it reads\|then it ends\) = //p' | paste -sd '|')"
 for osb_p in uspawn uinfo; do
     (cd "$OSB_W" && PATH="$OSB_W:$PATH" timeout 60 "./$osb_p" > "$osb_p.linux" 2>&1)
     assert_eq "and so does each of the builtins in $osb_p" \
