@@ -1,0 +1,411 @@
+;;;omg
+
+# tests/ssh/parts.omg
+#
+# The parts of tools/ssh by themselves: the curves with the numbers of their RFCs, the
+# key files, and two ends of a connection that talk to each other here, with somebody in
+# between who changes what they say. Prints a line for each check; one that has
+# "FAILED" in it says what was seen instead. Its argument is a directory with files
+# that OpenSSH has written.
+
+import "../../tools/browser/aead.omg" as aead
+import "../../tools/browser/pk.omg" as pk
+import "../../tools/browser/sha.omg" as sha
+import "../../tools/lib/curve25519.omg" as curve
+import "../../tools/lib/mlkem.omg" as mlkem
+import "../../tools/lib/sha3.omg" as sha3
+import "../../tools/ssh/lib/bcrypt.omg" as bcrypt
+import "../../tools/ssh/lib/ciphers.omg" as ciphers
+import "../../tools/ssh/lib/config.omg" as config
+import "../../tools/ssh/lib/keys.omg" as keys
+import "../../tools/ssh/lib/known.omg" as known
+import "../../tools/ssh/lib/link.omg" as link
+import "../../tools/ssh/lib/server.omg" as server
+import "../../tools/ssh/lib/wire.omg" as wire
+import "../../tools/unix/lib/cmd.omg" as cmd
+
+alloc of_hex := pk.hex_bytes
+
+proc hex(b) {
+    alloc letters := "0123456789abcdef"
+    return list_join([letters[c >> 4] + letters[c & 15] for c in b], "")
+}
+
+proc same(what, wanted, seen) {
+    emit wanted == seen ? what : f"{what}: FAILED, {seen} and not {wanted}"
+    return none
+}
+
+# What is raised, or "nothing".
+proc trouble(f) {
+    try { f() } except e { return cmd.why(e) }
+    return "nothing"
+}
+
+proc write_file(name, text) {
+    alloc h := file_open(name, "wb")
+    file_write(h, to_bytes(text))
+    file_close(h)
+    return none
+}
+
+proc changed(b, at) {
+    alloc c := b[:]
+    c[at] := c[at] ^ 1
+    return c
+}
+
+# --- curves ---------------------------------------------------------------------------------
+
+proc curves() {
+    # RFC 7748, 5.2 and 6.1
+    same("X25519, the first example", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+        hex(curve.agree(of_hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+            of_hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))))
+    same("X25519, the second", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+        hex(curve.agree(of_hex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"),
+            of_hex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))))
+    alloc k := of_hex("0900000000000000000000000000000000000000000000000000000000000000")
+    alloc u := k
+    alloc i := 0
+    loop i < 1000 {
+        alloc r := curve.agree(k, u)
+        u := k
+        k := r
+        i += 1
+    }
+    same("X25519, a thousand times", "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51", hex(k))
+    alloc a := of_hex("77076d0a7318a57d3c16c17251b26645a6a28b9e2cd96f2ab8f6b2c0e3f5b2a0")
+    alloc b := random_bytes(32)
+    same("both come to the same", hex(curve.agree(a, curve.agree_public(b))), hex(curve.agree(b, curve.agree_public(a))))
+
+    # RFC 8032, 7.1
+    alloc examples := [
+        ["9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"],
+        ["4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"],
+        ["c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82",
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"]
+    ]
+    for n, [seed, pub, message, signature] in examples {
+        seed := of_hex(seed)
+        message := message == "" ? to_bytes([]) : of_hex(message)
+        alloc p := curve.public_key(seed)
+        same(f"Ed25519, example {n + 1}: the key", pub, hex(p))
+        alloc s := curve.sign(seed, message, p)
+        same(f"Ed25519, example {n + 1}: the signature", signature, hex(s))
+        same(f"Ed25519, example {n + 1}: fits", true, curve.verify(p, message, s))
+    }
+    alloc seed := random_bytes(32)
+    alloc p := curve.public_key(seed)
+    alloc m := random_bytes(300)
+    alloc s := curve.sign(seed, m, p)
+    alloc taken := 0
+    i := 0
+    loop i < 64 {
+        if curve.verify(p, m, changed(s, i)) { taken += 1 }
+        if i < 32 and curve.verify(changed(p, i), m, s) { taken += 1 }
+        if curve.verify(p, changed(m, i * 4), s) { taken += 1 }
+        i += 1
+    }
+    same("no changed signature, key or message fits", 0, taken)
+    # The same number written another way: S + L. Whoever takes it takes two signatures for one.
+    alloc order := of_hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    alloc more := s[:]
+    alloc over := 0
+    i := 0
+    loop i < 32 {
+        over += s[32 + i] + order[i]
+        more[32 + i] := over & 255
+        over >>= 8
+        i += 1
+    }
+    same("a signature has only one form", false, curve.verify(p, m, more))
+    # RFC 8439, 2.5.2: 34 bytes, so the last block is not a whole one
+    same("Poly1305 of any length", "a8061dc1305136c6c22b8baf0c0127a9",
+        hex(aead.poly1305(of_hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), to_bytes("Cryptographic Forum Research Group"), 0, 34)))
+    return none
+}
+
+# --- a secret in a box ----------------------------------------------------------------------
+
+proc sum_of(all) {
+    alloc b := to_bytes([])
+    for x in all { b += x }
+    return hex(sha.sha256(b))
+}
+
+# The sums of many results are those of Python's hashlib and of kyber-py 1.2.0, a program
+# by other people (https://github.com/GiacomoPope/kyber-py), for the same bytes.
+proc boxes() {
+    alloc all := []
+    for n in 0..256 {
+        alloc b := bytes_repeat(n, n)
+        append(all, sha3.sha3_256(b))
+        append(all, sha3.sha3_512(b))
+        append(all, sha3.shake256(b, 300))
+    }
+    same("SHA-3 and SHAKE", "b9d504a805d23332c645252bd751afd92c48afd1d3f547b2b177ad54a859bf2d", sum_of(all))
+
+    all := []
+    for n in 0..20 {
+        alloc k := mlkem.pair_of(bytes_repeat(n + 1, 32), bytes_repeat(n + 77, 32))
+        alloc w := mlkem.wrap_with(k.public, bytes_repeat(n * 3, 32))
+        alloc bad := w.box[:]
+        bad[n * 37 % mlkem.BOX] ^= 1 << (n & 7)
+        for b in [k.public, k.private, w.box, w.secret, mlkem.open(k.private, w.box), mlkem.open(k.private, bad)] { append(all, b) }
+    }
+    same("ML-KEM-768, keys, boxes, and boxes that somebody changed", "4be315fb57cea63077bbc8ce82eced30a24c1d9ae111b6a583abd68449133cd4",
+        sum_of(all))
+
+    alloc right := 0
+    alloc other := 0
+    for n in 0..100 {
+        alloc k := mlkem.pair()
+        alloc w := mlkem.wrap(k.public)
+        if mlkem.open(k.private, w.box) == w.secret { right += 1 }
+        if mlkem.open(mlkem.pair().private, w.box) != w.secret { other += 1 }
+    }
+    same("what is in the box comes out, for one key only", "100 100", f"{right} {other}")
+    alloc k := mlkem.pair()
+    alloc large := k.public[:]
+    # 3329, the first number that is too large
+    large[0] := 1
+    large[1] := large[1] & 240 | 13
+    same("keys and boxes that are none", [none, none, none, none], [mlkem.wrap(large), mlkem.wrap(k.public[1:]), mlkem.wrap(to_bytes([])), mlkem.open(k.private, bytes_repeat(0, 1087))])
+    return none
+}
+
+# --- keys and their files -------------------------------------------------------------------
+
+proc files(there) {
+    same("a key from a password, as OpenBSD has it", "5bbf0cc293587f1c3635555c27796598d47e579071bf427e9d8fbe842aba34d9",
+        hex(bcrypt.key(to_bytes("password"), to_bytes("salt"), 4, 32)))
+    alloc text := read_file(there + "/hidden.key")
+    alloc line := read_file(there + "/hidden.key.pub")
+    alloc asked := [0]
+    alloc k := keys.of_file(text, proc() {
+        asked[0] += 1
+        return asked[0] == 1 ? "wrong" : "secret"
+    })
+    same("OpenSSH's file with a password", line, k.line() + "\n")
+    same("which was asked for again", 2, asked[0])
+    same("its public half needs no password", hex(k.blob()), hex(keys.blob_of_file(text)))
+    same("a file with a password looks like one", true, keys.is_hidden(text))
+    same("how people compare it", "ED25519 256 SHA256:", f"{keys.describe(k.blob())[0]} {keys.describe(k.blob())[1]} {keys.fingerprint(k.blob())[:7]}")
+
+    alloc mine := keys.create("me@here")
+    same("a file of our own", mine.line(), keys.of_file(mine.file(""), none).line())
+    alloc hidden := mine.file("two words")
+    same("and with a password", mine.line(), keys.of_file(hidden, proc() { return "two words" }).line())
+    same("broken files are no keys", "true true true", list_join([f"{trouble(proc() { return keys.of_file(t, none) }) != "nothing"}" for t in [
+        "", "nonsense", mine.file("")[:200]]], " "))
+
+    alloc data := random_bytes(100)
+    alloc s := mine.sign("ssh-ed25519", data)
+    same("what a key signs, it has signed", true, keys.verify("ssh-ed25519", mine.blob(), s, data))
+    same("another key has not", false, keys.verify("ssh-ed25519", k.blob(), s, data))
+    same("a signature by another algorithm is none", false, keys.verify("rsa-sha2-512", mine.blob(), s, data))
+    same("one with something behind it is none", false, keys.verify("ssh-ed25519", mine.blob(), s + to_bytes([0]), data))
+    return none
+}
+
+# --- a connection ---------------------------------------------------------------------------
+
+alloc host := keys.create("host")
+
+proc pair(o) {
+    alloc c := link.Link(link.CLIENT, {algs: keys.ALGS, trust: proc(blob, alg) { return blob == host.blob() }, **o})
+    alloc s := link.Link(link.SERVER, {keys: [host], user_algs: keys.ALGS})
+    return [c, s]
+}
+
+# Carries what the two have to say until both are silent. `between(from, n, packet)` may
+# change it: from is "c" or "s", n counts. Returns the messages that came out.
+proc carry(c, s, between) {
+    alloc out := []
+    alloc sent := {c: 0, s: 0}
+    loop length(c.out) + length(s.out) > 0 {
+        for [name, from, to] in [["c", c, s], ["s", s, c]] {
+            alloc all := from.out
+            from.out := []
+            for p in all {
+                sent[name] += 1
+                for q in (between == none ? [p] : between(name, sent[name], p)) {
+                    to.feed(q)
+                    loop true {
+                        alloc m := to.next()
+                        if m == none { break }
+                        append(out, [name, m])
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+proc connection() {
+    for way in link.WAYS {
+        alloc [c, s] := pair({ways: [way]})
+        carry(c, s, none)
+        same(f"agreed by {way}", "true true true", f"{c.ready() and s.ready()} {c.id == s.id} {c.strict and s.strict}")
+    }
+    # The halves of a secret: too short, none at all, and X25519's zero, which leads everybody
+    # to the same secret.
+    alloc kept := []
+    for way in link.WAYS {
+        for from in ["c", "s"] {
+            for what in ["short", "none", "zero"] {
+                alloc [x, y] := pair({ways: [way]})
+                alloc why := trouble(proc() {
+                    return carry(x, y, proc(name, k, p) {
+                        if name != from or k != 3 { return [p] }
+                        alloc i := wire.In(p[5:length(p) - p[4]])
+                        alloc o := wire.Out().byte(i.byte())
+                        if from == "s" { o.text(i.text()) }
+                        alloc half := i.text()
+                        alloc last := length(half) - 32
+                        o.text(what == "short" ? half[1:] : what == "none" ? to_bytes([]) : half[:last] + bytes_repeat(0, 32))
+                        if from == "s" { o.text(i.text()) }
+                        alloc b := o.bytes()
+                        alloc fill := 16 - (length(b) + 5) % 8
+                        return [wire.Out().number(length(b) + 1 + fill).byte(fill).plain(b).plain(bytes_repeat(0, fill)).bytes()]
+                    })
+                })
+                if (from == "s" ? x : y).ready() or why != "the other side's half of the secret is no good" { append(kept, f"{way} {from} {what}: {why}") }
+            }
+        }
+    }
+    same("halves of a secret that are no good", [], kept)
+
+    alloc wrong := []
+    for cipher in ciphers.CIPHERS {
+        for sum in (ciphers.about(cipher)[1] ? [""] : ciphers.SUMS) {
+            alloc [c, s] := pair({ciphers: [cipher], sums: sum == "" ? none : [sum]})
+            alloc sizes := [1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 100, 255, 256, 257, 5000, 32768, 40000]
+            alloc sent := [to_bytes([60]) + random_bytes(n) for n in sizes]
+            carry(c, s, none)
+            for m in sent {
+                c.send(m)
+                s.send(m)
+            }
+            # new keys while there is something to say
+            c._offer()
+            for m in sent { c.send(m) }
+            alloc got := carry(c, s, none)
+            if [m for [from, m] in got if from == "c"] != sent + sent or [m for [from, m] in got if from == "s"] != sent {
+                append(wrong, f"{cipher} {sum}: {length(got)}")
+            }
+            # one bit changed, the same twice, one left out
+            for what in ["changed", "twice", "missing", "cut"] {
+                alloc [a, b] := pair({ciphers: [cipher], sums: sum == "" ? none : [sum]})
+                carry(a, b, none)
+                a.send(to_bytes([60]) + random_bytes(50))
+                a.send(to_bytes([61]) + random_bytes(500))
+                alloc why := trouble(proc() {
+                    alloc got := carry(a, b, proc(from, n, p) {
+                        if n > 1 { return [p] }
+                        alloc at := random_bytes(2)
+                        return what == "changed" ? [changed(p, (at[0] * 256 + at[1]) % length(p))] : what == "twice" ? [p, p] : what == "missing" ? [] : [p[:length(p) - 1]]
+                    })
+                    if length(got) > 0 { append(wrong, f"{cipher} {sum}: {what}, and nobody saw it") }
+                    return none
+                })
+                # A length that was changed can also mean that the rest has yet to come.
+                if why not in ["a packet was changed on its way", "a packet has a wrong length", "nothing"] { append(wrong, f"{cipher} {sum}: {what}, {why}") }
+            }
+        }
+    }
+    same("every cipher and sum, new keys, and changed packets", "", list_join(wrong, "; "))
+
+    alloc [c, s] := pair({trust: proc(blob, alg) { return false }})
+    same("a server with another key", true, trouble(proc() { return carry(c, s, none) }) != "nothing")
+    same("and nothing was agreed", false, c.ready())
+
+    # Somebody in between changes one bit of what is said before there are keys. Either it
+    # makes no sense or the signature does not fit; the client never has agreed keys then.
+    # The first packet is the hello, the second the offer, the third a half of the secret.
+    alloc through := []
+    alloc n := 0
+    loop n < 60 {
+        for from in ["c", "s"] {
+            for packet in [2, 3] {
+                alloc [x, y] := pair({})
+                alloc spot := random_bytes(2)
+                alloc why := trouble(proc() {
+                    return carry(x, y, proc(name, k, p) {
+                        if name != from or k != packet { return [p] }
+                        # not in the filling at the end, which says nothing
+                        return [changed(p, 5 + (spot[0] * 256 + spot[1]) % (length(p) - 5 - p[4]))]
+                    })
+                })
+                if x.ready() { append(through, f"{from} {packet} {why}") }
+            }
+        }
+        n += 1
+    }
+    same("nobody changes the offers", [], through)
+
+    # Terrapin (CVE-2023-48795): something ignored before the keys, and one packet less behind them
+    for from in ["c", "s"] {
+        alloc [x, y] := pair({})
+        alloc ignored := to_bytes([0, 0, 0, 12, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        same("nothing is slipped in before the keys are there", "something came between the first keys that does not belong there",
+            trouble(proc() { return carry(x, y, proc(name, k, p) { return name == from and k == 3 ? [ignored, p] : [p] }) }))
+    }
+    same("what is no SSH", "this is no SSH", trouble(proc() {
+        alloc [x, y] := pair({})
+        y.feed(to_bytes("GET / HTTP/1.1\r\nHost: here\r\n\r\n"))
+        return y.next()
+    }))
+    same("a hello without end", "this is no SSH", trouble(proc() {
+        alloc [x, y] := pair({})
+        y.feed(bytes_repeat(65, 10000))
+        return y.next()
+    }))
+    return none
+}
+
+# --- names, settings, and what a key may do ---------------------------------------------------
+
+proc settings(there) {
+    alloc w := there + "/known"
+    alloc a := keys.create("a")
+    alloc b := keys.create("b")
+    write_file(w, list_join(["# a comment", "one.example,two.example,10.0.0.? " + a.line(), "[one.example]:2022 " + b.line(),
+        "*.net,!bad.net " + a.line(), "@revoked * " + b.line(), "nonsense", ""], "\n"))
+    proc state(name, k) { return known.look([w], name, k.blob()).state }
+    same("which keys are known", "good good good new good new new other revoked",
+        list_join([state("one.example", a), state("two.example", a), state("10.0.0.7", a), state("10.0.0.77", a), state("x.net", a),
+            state("bad.net", a), state("three.example", a), state("[one.example]:2022", a), state("one.example", b)], " "))
+    same("names with another port", "[one.example]:2022 one.example", known.name_of("ONE.example", 2022) + " " + known.name_of("One.Example", 22))
+    write_file(w, "|1|2TMESch/Wxg3m0e/g2F+rz7eSPo=|a8bHRtYMmlCfGkc/ObUjk0DnXpc= " + a.line() + "\n")
+    same("a name that is only there as a sum", "good new", state("192.168.1.61", a) + " " + state("192.168.1.62", a))
+    same("big and small letters", "true false true", f"{known.fits_any(["Ada*"], "ada")} {known.fits_exactly(["ada"], "Ada")} {known.fits_exactly(["A?a"], "Ada")}")
+    same("lines of settings", "port=22 port=22 port=22 host=a b none none",
+        list_join([p == none ? "none" : p[0] + "=" + p[1] for p in [config.pair(l) for l in ["Port 22", "port = 22", "  PORT=22  ", "Host a b", "# Port 3", ""]]], " "))
+
+    # Lines of authorized_keys: what they let a key from 192.168.1.5 do.
+    alloc line := a.line()
+    for [options, wanted] in [
+        ["", "pty forward -"], ["restrict ", "- - -"], ["restrict,pty ", "pty - -"], ["no-pty,no-port-forwarding ", "- - -"],
+        ["command=\"say \\\"hello, you\\\"\" ", "pty forward say \"hello, you\""], ["command=\"x\",restrict ", "- - x"],
+        ["from=\"192.168.1.*\" ", "pty forward -"], ["from=\"192.168.1.*,!192.168.1.5\" ", "none"], ["from=\"10.*\" ", "none"],
+        ["expiry-time=\"20200101\" ", "none"], ["expiry-time=\"20990101\" ", "pty forward -"], ["expiry-time=\"soon\" ", "none"],
+        ["cert-authority ", "none"], ["no-such-thing ", "none"], ["# ", "none"]
+    ] {
+        alloc e := server.entry(options + line)
+        alloc r := e == none ? none : server.judge(e.options, "192.168.1.5")
+        same(f"a key with {options == "" ? "nothing before it" : options[:length(options) - 1]}", wanted,
+            r == none ? "none" : f"{r.pty ? "pty" : "-"} {r.forward ? "forward" : "-"} {r.command ?? "-"}")
+    }
+    return none
+}
+
+curves()
+boxes()
+files(args[1])
+connection()
+settings(args[2])
