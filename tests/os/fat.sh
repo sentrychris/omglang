@@ -6,13 +6,18 @@
 #
 #   fat.sh <program> <directory for the images>
 #
+# Those with "4k" in their name are for disks with sectors of 4096 bytes, which <program>
+# goes by.
+#
 # Prints "ok <what>" for each part, or what was wrong.
 
 FAT=$1
 W=$2
-export FAT W LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 PATH="$PATH:/usr/sbin:/sbin"
+HERE=$(cd "$(dirname "$0")" && pwd)
+OMG_NATIVE=${OMG_NATIVE:-"$HERE/../../bin/omg"}
+export FAT W HERE OMG_NATIVE LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 PATH="$PATH:/usr/sbin:/sbin"
 # shellcheck source=tests/os/exfat.sh
-. "$(dirname "$0")/exfat.sh"
+. "$HERE/exfat.sh"
 mkdir -p "$W"
 cd "$W" || exit 1
 
@@ -36,6 +41,9 @@ format() {
         fat16-large) size=300 how="-F 16 -s 64" ;;
         fat32) size=40 how="-F 32 -s 1" ;;
         fat32-large) size=600 how="-F 32 -s 16 -a" ;;
+        fat12-4k) size=9 how="-F 12 -s 1 -S 4096" ;;
+        fat16-4k) size=40 how="-F 16 -s 1 -S 4096" ;;
+        fat32-4k) size=300 how="-F 32 -s 1 -S 4096" ;;
         fat12-full) size=1 how="-F 12 -s 8" ;;
         fat16-full) size=3 how="-F 16 -s 1" ;;
         fat32-full) size=2 how="-F 32 -s 1" ;;
@@ -44,8 +52,14 @@ format() {
         exfat-large) size=600 how="-c 128K" ;;
         exfat-full) size=1 how="-c 512 -b 4K" ;;
         exfat-6-gb) size=6000 how="-c 32K" ;;
+        exfat-4k) size=40 ;;
     esac
     rm -f "$2"
+    # mkfs.exfat only does this for a real disk.
+    case $1 in exfat*4k)
+        "$OMG_NATIVE" "$HERE/../fixtures/os/exfat-disk.omg" "$2" "$size" 4096
+        return ;;
+    esac
     truncate -s "${size}M" "$2"
     # shellcheck disable=SC2086
     "mkfs.${1%%[0-9-]*}" $how "$2" >/dev/null 2>&1 || echo "formatting with $how failed"
@@ -153,7 +167,11 @@ cut() {
         list=allowed
         case $1 in exfat*) list=allowed-exfat ;; esac
         case "$out" in *"got another name"*) list=$list-rename ;; esac
-        case "$out" in *WRONG* | *left:*) echo "WRONG $1, seed $2, cut at $at: $out" | head -n 5 ;; esac
+        case "$out" in
+            *WRONG* | *left:*) echo "WRONG $1, seed $2, cut at $at: $out" | head -n 5 ;;
+            *changes:*) ;;
+            *) echo "WRONG $1, seed $2, cut at $at: it does not work: $out" | head -n 5 ;;
+        esac
         judge "$1" "$img.now" | grep -v -f "$list" | sed "s/^/WRONG $1, seed $2, cut at $at: /" | head -n 5
         case $1 in exfat*) exfat_look_at_map "$img.now" lost | sed "s/^/WRONG $1, seed $2, cut at $at: /" ;; esac
     done
@@ -216,7 +234,8 @@ jobs_of() {
 export -f format judge exfat_listed exfat_take_out exfat_look_at_map take_out random cut damaged hostile worst special
 
 lines=()
-for kind in $(kinds fat12 fat12-large fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-large); do
+for kind in $(kinds fat12 fat12-large fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-large \
+    fat12-4k fat16-4k fat32-4k exfat-4k); do
     for seed in 1 2; do lines+=("random $kind $seed"); done
 done
 jobs_of "random changes" "${lines[@]}"
@@ -228,13 +247,13 @@ done
 jobs_of "until it is full" "${lines[@]}"
 
 lines=()
-for kind in $(kinds fat12 fat16 fat32 fat32-large exfat exfat-small); do
+for kind in $(kinds fat12 fat16 fat32 fat32-large exfat exfat-small fat12-4k fat32-4k exfat-4k); do
     for seed in 4 5 8; do lines+=("cut $kind $seed"); done
 done
 jobs_of "power cuts" "${lines[@]}"
 
 lines=()
-for kind in $(kinds fat12 fat16 fat32 exfat-small); do
+for kind in $(kinds fat12 fat16 fat32 exfat-small exfat-4k); do
     format $kind full-$kind.img
     "$FAT" random full-$kind.img 5 400 >/dev/null
     for seed in 1 41 81 121; do lines+=("damaged $kind $seed $((seed + 39))"); done
@@ -245,7 +264,7 @@ jobs_of "damaged disks" "${lines[@]}"
 # OMGFS that tests/os.sh has made.
 lines=()
 disks=()
-for kind in $(kinds fat12 fat16 fat32 exfat exfat-small); do
+for kind in $(kinds fat12 fat16 fat32 exfat exfat-small fat16-4k exfat-4k); do
     format $kind stranger-$kind.img
     "$FAT" random stranger-$kind.img 5 400 >/dev/null
     disks+=("stranger-$kind")
@@ -258,14 +277,20 @@ for table in dos gpt; do
     [ ! -e stranger-exfat-small.img ] || dd if=stranger-exfat-small.img of=stranger-$table.img bs=512 seek=2048 conv=notrunc status=none
     disks+=("stranger-$table")
 done
+# The same for a disk with large sectors, which is only a GPT with one volume.
+disks+=(stranger-gpt-4k)
+truncate -s 45M stranger-gpt-4k.img
+printf 'g\nn\n1\n256\n+10239\nw\n' | fdisk -b 4096 stranger-gpt-4k.img >/dev/null
+dd if=stranger-fat16-4k.img of=stranger-gpt-4k.img bs=1M seek=1 conv=notrunc status=none
 for disk in "${disks[@]}"; do
     for seed in 1 31 61; do lines+=("hostile $disk $seed $((seed + 29))"); done
-    case $disk in *fat12 | *exfat-small | *dos | *gpt) ;; *) lines+=("worst $disk") ;; esac
+    case $disk in *fat12 | *exfat-small | *dos | *gpt | *4k) ;; *) lines+=("worst $disk") ;; esac
 done
 jobs_of "disks from strangers" "${lines[@]}"
 
 lines=()
-for kind in $(kinds fat12 fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-6-gb); do lines+=("special $kind"); done
+for kind in $(kinds fat12 fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-6-gb \
+    fat16-4k fat32-4k exfat-4k); do lines+=("special $kind"); done
 jobs_of "special cases" "${lines[@]}"
 
 # Tables of partitions as sfdisk writes them. It is asked where they start.
@@ -303,12 +328,27 @@ truncate -s 60M was-fat.img
 mkfs.fat -F 32 was-fat.img >/dev/null
 printf 'label: dos\nstart=2048,size=16384,type=e\nstart=20480,size=16384,type=e\n' | sfdisk -q --wipe never was-fat.img
 [ "$(dd if=was-fat.img bs=1 skip=82 count=5 status=none)" = FAT32 ] || echo "sfdisk took the old FAT away"
+# Disks with sectors of 4096 bytes, which only fdisk makes in a file. Ours are in 512.
+truncate -s 60M gpt-4k.img
+cp gpt-4k.img mbr-4k.img
+printf 'g\nn\n1\n256\n+2559\nn\n2\n\n+1023\nn\n3\n\n\nw\n' | fdisk -b 4096 gpt-4k.img >/dev/null
+printf 'o\nn\np\n1\n256\n+2559\nn\ne\n2\n\n\nn\n\n+1023\nn\n\n+511\nw\n' | fdisk -b 4096 mbr-4k.img >/dev/null
+cp gpt-4k.img gpt-first-4k.img
+dd if=/dev/zero of=gpt-first-4k.img bs=4096 seek=1 count=3 conv=notrunc 2>/dev/null
+starts_4k() {
+    fdisk -b 4096 -l -o Start,Type "$1" | sed '1,/^ *Start/d' | grep -v Extended | awk '{ print $1 * 8 }'
+}
 want=$(starts gpt.img)
 out=""
 [ "$(ours mbr.img)" = "$(starts mbr.img)" ] || out="$out mbr"
 for img in gpt gpt-first gpt-entry; do
     [ "$(ours $img.img)" = "$want" ] || out="$out $img"
 done
+for img in gpt-4k mbr-4k; do
+    [ "$(ours $img.img)" = "$(starts_4k $img.img)" ] || out="$out $img"
+    [ "$(ours $img.img | wc -l)" = 3 ] || out="$out fdisk"
+done
+[ "$(ours gpt-first-4k.img)" = "$(starts_4k gpt-4k.img)" ] || out="$out gpt-first-4k"
 [ "$(ours was-fat.img)" = "2048
 20480" ] || out="$out was-fat"
 [ "$(echo "$want" | wc -l)" = 3 ] || out="$out sfdisk"

@@ -33,14 +33,15 @@ exfat_listed() {
 # exfat_take_out <image> <directory>: everything that is on it. icat gives what is on
 # the disk also where the file was never written, which is zeros for everybody else.
 exfat_take_out() {
-    local kind nr path heap valid length
+    local kind nr path heap sector valid length
     heap=$(od -A n -t u4 -j 88 -N 4 "$1" | tr -d ' ')
+    sector=$((1 << $(od -A n -t u1 -j 108 -N 1 "$1" | tr -d ' ')))
     exfat_listed "$1" | while read -r kind nr path; do
         case $kind in
             d/*) mkdir -p "$2/$path" ;;
             *)
                 # The number says which slot of the disk the file starts with.
-                read -r valid _ length < <(od -A n -w24 -t u8 -j $((heap * 512 + (nr - 3) * 32 + 40)) -N 24 "$1")
+                read -r valid _ length < <(od -A n -w24 -t u8 -j $((heap * sector + (nr - 3) * 32 + 40)) -N 24 "$1")
                 icat "$1" "$nr" | head -c "$valid" > "$2/$path"
                 truncate -s "$length" "$2/$path" ;;
         esac

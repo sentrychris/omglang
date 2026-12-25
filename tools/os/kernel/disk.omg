@@ -7,6 +7,10 @@
 # and gets a line in disk_describe, disk_io, disk_mark, disk_flush and disk_shutdown.
 # An encrypted partition that is open is a disk too, which is on another one
 # (crypt.omg).
+#
+# A sector is 512 bytes everywhere here, and in everything that counts in them. Some disks
+# have sectors of 4096 bytes and can only read and write whole ones. DK_BIG says so, and
+# disk_io makes whole ones of what it is asked for; the drivers only see those.
 
 alloc DISK_ATA         := 1
 alloc DISK_AHCI        := 2
@@ -17,7 +21,7 @@ alloc DISK_VSCSI       := 6             # a disk at a virtio SCSI controller
 alloc DISK_CRYPT       := 7
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 144
+alloc DISK_STRIDE      := 152
 alloc DK_KIND          := 0             # 0 when it has been unplugged
 alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
@@ -31,6 +35,8 @@ alloc DK_FILES_LEN     := 112           # with DK_FILES: how many sectors it can
 alloc DK_BORN          := 120           # a number that no other disk ever has
 alloc DK_LOCKED        := 128           # it has the files of an OMG OS, but encrypted
 alloc DK_LETTER        := 136           # 1 for sda, 2 for sdb; 0 for those with other names
+
+alloc DK_BIG           := 144           # its own sectors have 512 << this bytes: 0 or 3
 
 alloc DISK_SHUTDOWN_US := 30_000_000
 
@@ -50,6 +56,7 @@ alloc disk_news        := 0             # there is a new disk: disk_on_news
 alloc disk_losses      := 0
 alloc disk_lock        := 0             # task slot + 1 of whoever is using a disk
 alloc disk_using       := 0             # and which one
+alloc disk_whole       := 0             # a page for one large sector, for whoever has the lock
 
 proc disk_ptr(idx) {
     if disk_table == 0 or idx < 0 or idx >= disk_count {
@@ -86,6 +93,18 @@ proc disk_free_letter(kind) {
 
 # Returns the disk's row in the table, or 0 when there is no room.
 proc disk_add(kind, unit, port, sectors, model_cstr) {
+    return disk_add_big(kind, unit, port, sectors, 0, model_cstr)
+}
+
+# The same for one whose own sectors have 512 << big bytes. `sectors` are of 512 all the
+# same.
+proc disk_add_big(kind, unit, port, sectors, big, model_cstr) {
+    if big != 0 and disk_whole == 0 {
+        disk_whole := pmm_alloc_page()
+        if disk_whole == 0 {
+            return 0
+        }
+    }
     alloc flags := hal_irq_save()
     alloc idx := 0
     loop idx < disk_count and disk_row_taken(disk_ptr(idx)) != 0 {
@@ -108,6 +127,7 @@ proc disk_add(kind, unit, port, sectors, model_cstr) {
     __poke64(d + DK_NEW, 1)
     __poke64(d + DK_LOOK, kind != DISK_CRYPT)           # crypt_open knows more about those
     __poke64(d + DK_LETTER, letter)
+    __poke64(d + DK_BIG, big)
     cstr_copy(d + DK_MODEL, model_cstr, 41)
     disk_lose(d)
     __poke64(d + DK_BORN, disk_losses)
@@ -298,7 +318,19 @@ proc disk_io(d, writing, lba, count, buf) {
         return crypt_rw(d, writing, lba, count, buf)
     }
     disk_acquire(d)
-    kind := __peek64(d + DK_KIND)       # it may have gone meanwhile
+    alloc ok := 0
+    if __peek64(d + DK_BIG) == 0 {
+        ok := disk_drive(d, writing, lba, count, buf)
+    } else {
+        ok := disk_large(d, writing, lba, count, buf)
+    }
+    disk_release()
+    return ok
+}
+
+# Give it to the driver, with the lock.
+proc disk_drive(d, writing, lba, count, buf) {
+    alloc kind := __peek64(d + DK_KIND)         # it may have gone meanwhile
     alloc ok := 0
     if kind == DISK_AHCI {
         ok := ahci_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
@@ -315,8 +347,40 @@ proc disk_io(d, writing, lba, count, buf) {
             ok := ata_read_sectors(lba, count, buf)
         }
     }
-    disk_release()
     return ok
+}
+
+# The same for a disk with large sectors. What is less than one of them is read as a whole,
+# and written as a whole with what is beside it. The disk writes a whole one or nothing, so
+# that is as safe as a small one.
+proc disk_large(d, writing, lba, count, buf) {
+    alloc each := 1 << __peek64(d + DK_BIG)
+    loop count > 0 {
+        alloc skip := lba & (each - 1)
+        alloc n := count & ~(each - 1)
+        if skip == 0 and n != 0 {
+            if disk_drive(d, writing, lba, n, buf) == 0 {
+                return 0
+            }
+        } else {
+            n := min2(each - skip, count)
+            if disk_drive(d, 0, lba - skip, each, disk_whole) == 0 {
+                return 0
+            }
+            if writing != 0 {
+                __memcpy(disk_whole + skip * 512, buf, n * 512)
+                if disk_drive(d, 1, lba - skip, each, disk_whole) == 0 {
+                    return 0
+                }
+            } else {
+                __memcpy(buf, disk_whole + skip * 512, n * 512)
+            }
+        }
+        lba += n
+        buf += n * 512
+        count -= n
+    }
+    return 1
 }
 
 # These are about the disk with the file system, and return 1 when all of it worked
