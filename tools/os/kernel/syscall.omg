@@ -18,11 +18,17 @@
 # error. It means something in directory P_CWD. The only links there are, some
 # in /proc, are followed.
 proc path_get(p, uva) {
+    return path_get_as(p, uva, 1)
+}
+
+# With 0 in `last` for a call that means a link itself, if the path ends with one:
+# one that gives names or takes them away.
+proc path_get_as(p, uva, last) {
     alloc buf := path_copy(p, uva)
     if buf < 0 {
         return buf
     }
-    alloc r := link_follow(p, buf, 1)
+    alloc r := link_follow(p, buf, last)
     if r < 0 {
         return r
     }
@@ -54,6 +60,7 @@ alloc O_TRUNC          := 512
 alloc O_APPEND         := 1024
 alloc O_NONBLOCK       := 2048
 alloc O_DIRECTORY      := 65536
+alloc O_NOFOLLOW       := 131072
 alloc O_CLOEXEC        := 524288
 
 alloc S_IFREG          := 0x81A4          # a file, rw-r--r--
@@ -63,7 +70,7 @@ alloc S_IFCHR          := 0x2190          # a terminal, rw--w----
 alloc S_IFCHR_ALL      := 0x21B6          # another device, rw-rw-rw-
 alloc S_IFCHR_SOME     := 0x21B0          # the screen, keyboard and mouse, rw-rw----
 alloc S_IFIFO          := 0x1180          # a pipe, rw-------
-alloc S_IFLNK          := 0xA1FF          # a link in /proc, rwxrwxrwx
+alloc S_IFLNK          := 0xA1FF          # a link, rwxrwxrwx
 alloc S_IFSOCK         := 0xC1FF          # a socket, rwxrwxrwx
 alloc MS_RDONLY        := 1
 
@@ -92,7 +99,8 @@ proc sys_umask(p, mask) {
 }
 
 proc sys_open(p, upath, flags, mode) {
-    alloc path := path_get(p, upath)
+    alloc new_only := (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)
+    alloc path := path_get_as(p, upath, new_only == 0 and (flags & O_NOFOLLOW) == 0)
     if path < 0 {
         return path
     }
@@ -133,11 +141,20 @@ proc sys_open(p, upath, flags, mode) {
 proc sys_open_locked(p, d, path, flags, mode) {
     alloc cwd := __peek64(p + P_CWD)
     alloc writing := (flags & O_ACCMODE) != 0
-    alloc idx := fs_find(cwd, path)
-    if idx >= 0 {
-        if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+    if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+        if fs_find_as(cwd, path, 0) >= 0 {
             return 0 - EEXIST
         }
+    } elif (flags & O_NOFOLLOW) != 0 {
+        if fs_node_kind(fs_find_as(cwd, path, 0)) == ENT_LINK {
+            if (flags & O_DIRECTORY) != 0 {
+                return 0 - ENOTDIR
+            }
+            return 0 - ELOOP
+        }
+    }
+    alloc idx := fs_find(cwd, path)
+    if idx >= 0 {
         if fs_is_dir(idx) {
             if writing or (flags & O_CREAT) != 0 {
                 return 0 - EISDIR
@@ -416,6 +433,7 @@ proc stat_entry(p, idx, ustat) {
         size := fs_entry_size(idx)
         kind := S_IFREG & 0xF000
         if (fs_mode(idx) & MODE_TYPE) != 0 { kind := 0 }      # it says so itself
+        if fs_node_kind(idx) == ENT_LINK { kind := S_IFLNK & 0xF000 }
         alloc f := of_find(fs_vol_of(idx), idx & NODE_MASK)
         if f != 0 {
             if __peek64(f + OF_CHANGED) != 0 { mtime := clock_unix() }
@@ -453,7 +471,7 @@ proc sys_stat(p, upath, ustat, last) {
     r := 0 - ENOENT
     if cstr_starts_omg(path, "/proc/") == 0 {
         fs_enter()
-        r := fs_find(__peek64(p + P_CWD), path)
+        r := fs_find_as(__peek64(p + P_CWD), path, last)
         if r >= 0 {
             r := stat_entry(p, r, ustat)
         }
@@ -597,6 +615,7 @@ proc dir_read(p, d, ubuf, n) {
             }
             if fs_is_dir(node) == 0 { type := DIRENT_FILE }
             if (fs_mode(node) & MODE_TYPE) == MODE_SOCKET { type := DIRENT_SOCKET }
+            if fs_node_kind(node) == ENT_LINK { type := DIRENT_LINK }
             ino := (node & NODE_MASK) + 1
             cstr_copy(ent + DIRENT_NAME, fs_name(node), 1024)
         }
@@ -618,7 +637,7 @@ proc dir_read(p, d, ubuf, n) {
 }
 
 proc sys_unlink(p, upath) {
-    alloc path := path_get(p, upath)
+    alloc path := path_get_as(p, upath, 0)
     if path < 0 {
         return path
     }
@@ -626,7 +645,7 @@ proc sys_unlink(p, upath) {
 }
 
 proc sys_rmdir(p, upath) {
-    alloc path := path_get(p, upath)
+    alloc path := path_get_as(p, upath, 0)
     if path < 0 {
         return path
     }
@@ -634,7 +653,7 @@ proc sys_rmdir(p, upath) {
 }
 
 proc sys_mkdir(p, upath, mode) {
-    alloc path := path_get(p, upath)
+    alloc path := path_get_as(p, upath, 0)
     if path < 0 {
         return path
     }
@@ -678,6 +697,25 @@ proc sys_fchmod(p, fd, mode) {
     return 0 - EPERM                            # what the kernel makes up stays as it is
 }
 
+# symlink: `upath` leads to `utarget` from now on.
+proc sys_symlink(p, utarget, upath) {
+    alloc target := path_copy(p, utarget)
+    if target < 0 {
+        return target
+    }
+    alloc saved := kmalloc(PATH_MAX)
+    if saved == 0 {
+        return 0 - ENOMEM
+    }
+    cstr_copy(saved, target, PATH_MAX)
+    alloc r := path_get_as(p, upath, 0)
+    if r >= 0 {
+        r := fs_symlink(__peek64(p + P_CWD), saved, r)
+    }
+    kfree(saved)
+    return r
+}
+
 proc sys_rename(p, uold, unew) {
     alloc cwd := __peek64(p + P_CWD)
     return rename_between(p, cwd, uold, cwd, unew, 1)
@@ -685,7 +723,7 @@ proc sys_rename(p, uold, unew) {
 
 # With 0 in `over` there must be nothing by the new name.
 proc rename_between(p, old_dir, uold, new_dir, unew, over) {
-    alloc old := path_get(p, uold)
+    alloc old := path_get_as(p, uold, 0)
     if old < 0 {
         return old
     }
@@ -695,7 +733,7 @@ proc rename_between(p, old_dir, uold, new_dir, unew, over) {
         return 0 - ENOMEM
     }
     cstr_copy(saved, old, PATH_MAX)
-    alloc r := path_get(p, unew)
+    alloc r := path_get_as(p, unew, 0)
     if r >= 0 {
         r := fs_rename_to(old_dir, saved, new_dir, r, over)
     }
@@ -785,6 +823,26 @@ proc statfs_put(p, v, ustat) {
     return 0
 }
 
+proc sys_truncate(p, upath, len) {
+    alloc path := path_get(p, upath)
+    if path < 0 {
+        return path
+    }
+    if len < 0 or dev_find(path) > 0 {
+        return 0 - EINVAL
+    }
+    fs_enter()
+    alloc r := of_open(__peek64(p + P_CWD), path, 0)
+    if r > 0 {
+        alloc f := r
+        r := of_truncate(f, len)
+        alloc saved := of_put(f)
+        if r == 0 { r := saved }
+    }
+    fs_leave()
+    return r
+}
+
 proc sys_truncate_fd(p, fd, len) {
     alloc d := fd_ptr(p, fd)
     if d == 0 {
@@ -854,7 +912,20 @@ proc sys_readlink(p, upath, ubuf, n) {
     if r < 0 {
         return r
     }
+    if n <= 0 {
+        return 0 - EINVAL
+    }
     alloc len := link_read(p, buf, buf + PATH_MAX)
+    if len == 0 - EINVAL and cstr_starts_omg(buf, "/proc/") == 0 {
+        fs_enter()
+        len := fs_find_as(__peek64(p + P_CWD), buf, 0)
+        if len >= 0 {
+            alloc node := len
+            len := 0 - EINVAL
+            if fs_node_kind(node) == ENT_LINK { len := fs_link_text(node, buf + PATH_MAX) }
+        }
+        fs_leave()
+    }
     if len < 0 {
         return len
     }
@@ -1335,6 +1406,7 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 62  { return sys_kill(p, a, b) }
     if nr == 72  { return sys_fcntl(p, a, b, c) }
     if nr == 74 or nr == 75 { return sys_fsync(p, a) }
+    if nr == 76  { return sys_truncate(p, a, b) }
     if nr == 77  { return sys_truncate_fd(p, a, b) }
     if nr == 79  { return sys_getcwd(p, a, b) }
     if nr == 80  { return sys_chdir(p, a) }
@@ -1342,6 +1414,7 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 83  { return sys_mkdir(p, a, b) }
     if nr == 84  { return sys_rmdir(p, a) }
     if nr == 87  { return sys_unlink(p, a) }
+    if nr == 88  { return sys_symlink(p, a, b) }
     if nr == 89  { return sys_readlink(p, a, b, c) }
     if nr == 90  { return sys_chmod(p, a, b) }
     if nr == 91  { return sys_fchmod(p, a, b) }
