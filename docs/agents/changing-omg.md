@@ -25,7 +25,9 @@ lands in all four in one change, with a test that runs on all four.
 
 ### A new builtin
 
-1. `src/compiler.omg`: add the name to `cc_builtins`.
+1. `src/compiler.omg`: add the name to `cc_builtins`, and to
+   `cc_builtin_counts` unless it takes exactly one argument. A call with
+   a count that is not in that table compiles to a TypeError.
 2. `src/runtime/x64/builtins.omg`: a raw-mode proc `bi_<name>` (or
    `bi_<name>_<argc>` per argument count when it is overloaded), **and**
    an `rt_bi_add("<name>", bi_<name>, argc)` line in `rt_bi_init`.
@@ -36,8 +38,9 @@ lands in all four in one change, with a test that runs on all four.
    `src/backends/native-c.omg`.
 4. `src/runtime/omg_rt.js`: the function and its entry in the builtin
    table; then a case in `emit_builtin` in
-   `src/backends/native-js.omg`. If it cannot work in JavaScript, make
-   it raise a clear RuntimeError there.
+   `src/backends/native-js.omg`. If its last argument may be left
+   out, add the name to `_omg_builtins_spare` too. If it cannot work in
+   JavaScript, make it raise a clear RuntimeError there.
 5. Nothing in `native-x64.omg` (it finds `bi_<name>` by name) or
    `vm.omg` (it uses `call_builtin`).
 6. Up to five arguments are wired through every route, `call_builtin`

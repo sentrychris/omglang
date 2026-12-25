@@ -21,11 +21,11 @@ Windows, and then the C runtime in detail.
 
 | File | Lines | What is in it |
 | ---- | ----: | ------------- |
-| `core.omg`     | ~2280 | Memory, reference counts, NUL-safe strings, output, errors, frame unwinding and tracebacks, closures, lists, dicts, equality, checked arithmetic, indexing, start-up |
-| `float.omg`    | ~740  | Floats to text and back, exactly, using its own big-number arithmetic |
-| `builtins.omg` | ~2640 | Every builtin, one `bi_` proc each, and the table `call_builtin` uses |
-| `linux.omg`    | ~2720 | The `os_*` procs on Linux system calls, a window by speaking X11 to the display's socket, and sound by speaking to the sound server's |
-| `windows.omg`  | ~1740 | The same `os_*` procs on `kernel32.dll` and `ws2_32.dll`, a window through `user32.dll` and `gdi32.dll`, and sound through `winmm.dll` |
+| `core.omg`     | ~2550 | Memory, reference counts, NUL-safe strings, output, errors, frame unwinding and tracebacks, closures, lists, dicts, equality, checked arithmetic, indexing, start-up |
+| `float.omg`    | ~780  | Floats to text and back, exactly, using its own big-number arithmetic |
+| `builtins.omg` | ~3710 | Every builtin, one `bi_` proc each, and the table `call_builtin` uses |
+| `linux.omg`    | ~2790 | The `os_*` procs on Linux system calls, a window by speaking X11 to the display's socket, and sound by speaking to the sound server's |
+| `windows.omg`  | ~1850 | The same `os_*` procs on `kernel32.dll` and `ws2_32.dll`, a window through `user32.dll` and `gdi32.dll`, and sound through `winmm.dll` |
 
 `omg` joins `core`, `float`, `builtins` and one of the system files
 into a single unit, compiles it with the ordinary compiler, and hands
@@ -194,10 +194,14 @@ layer in between.
 ## Floats
 
 Arithmetic is SSE2; `sin`, `cos`, `tan`, `log` and `pow` use the x87
-instructions. Printing gives the shortest decimal that reads back as
-the same double, and parsing is correctly rounded. `float.omg` does
-both with whole-number arithmetic of arbitrary size, which is slow
-next to the published fast algorithms but short and easy to check.
+instructions. Printing gives the fewest digits that read back as the
+same double, and of those the nearest to it; parsing is correctly
+rounded. `float.omg` tries the quick way first: up to 15 digits, scaled
+with one multiplication or division and read back to see if they are
+enough, which they are for nearly every number people write. Only when
+they are not does it use whole-number arithmetic of arbitrary size (Steele
+and White's method), which is slow next to the published fast algorithms
+but short and easy to check.
 
 ## The system layer
 
@@ -270,10 +274,11 @@ Windows side is described in [08-windows.md](08-windows.md).
 
 ```c
 typedef enum {
-    OMG_INT, OMG_STR, OMG_BOOL, OMG_NONE,
-    OMG_CLOSURE, OMG_LIST, OMG_DICT, OMG_FLOAT,
-    OMG_BYTES,
-    OMG_UNSET   /* a variable slot nothing has been stored into */
+    OMG_INT, OMG_BOOL, OMG_FLOAT,
+    OMG_UNSET,  /* a variable slot nothing has been stored into */
+    OMG_NONE,
+    /* from here on: a pointer to an object that starts with its count */
+    OMG_STR, OMG_CLOSURE, OMG_LIST, OMG_DICT, OMG_BYTES
 } omg_tag;
 
 typedef struct {
@@ -286,6 +291,7 @@ typedef struct {
         struct OmgList *l;
         struct OmgDict *d;
         struct OmgBytes *y;
+        int *rc;    /* the count, first in every object */
         double f;
     } v;
 } Value;
@@ -297,13 +303,12 @@ Primitives (`int`, `float`, `bool`, `none`) are stored inline.
 Heap types (`str`, `closure`, `list`, `bytes`, `dict`) are pointers —
 the actual data lives on the heap.
 
-**Strings are `OmgStr` values**: length-tracked, NUL-safe structs
-(`size_t len`, cached UTF-8 code-point count `size_t chars`, and
-`const char *data` with a trailing `data[len] == '\0'` for OS APIs).
-Generated string literals use zero-allocation static `OmgStr` wrappers
-(`omg_str_lit`); dynamic strings are heap-allocated (`omg_str_alloc_raw`)
-and not refcounted, so their leak stays bounded while keeping string
-operations fast.
+**Strings are `OmgStr` values**: length-tracked, NUL-safe structs with a
+reference count, like every heap value. The strings written in a program
+are static structs that the generated code points to; their count is
+`OMG_RC_STATIC`, which `omg_inc` and `omg_dec` leave alone, so a literal
+costs no allocation. All others are allocated (`omg_str_alloc_raw`) and
+freed when the last reference goes.
 
 ## Refcounting
 
@@ -317,6 +322,7 @@ OMG uses a CPython-style transfer-ownership protocol. The rules:
   Pop and discard          dec       omg_dec(stack[--sp])
   Pop and transfer         no        sp--; new owner inherits
   Binop                    dec both  After computing result
+  Call a builtin           dec all   The builtin borrows its arguments
   Store to slot            transfer  omg_assign(&slot, popped)
 ```
 
@@ -342,12 +348,15 @@ half its refcount traffic is a significant win.
 
 ### What about strings?
 
-`omg_inc`/`omg_dec` are no-ops for `OMG_STR`, `OMG_INT`, `OMG_BOOL`,
-`OMG_NONE`, `OMG_FLOAT`. Only the refcounted heap tags (`OMG_LIST`,
-`OMG_BYTES`, `OMG_DICT`, `OMG_CLOSURE`) actually count.
+They are counted like the rest. `omg_inc` and `omg_dec` do nothing for
+the tags without a heap object (`OMG_INT`, `OMG_BOOL`, `OMG_FLOAT`,
+`OMG_NONE`, `OMG_UNSET`), which come first in `omg_tag` so that one
+comparison tells. Every heap object starts with its count, so one
+`omg_inc` serves them all.
 
 ```c
 typedef struct OmgStr {
+    int rc;             /* OMG_RC_STATIC for a literal */
     size_t len;
     size_t chars;       /* cached UTF-8 codepoint count */
     const char *data;   /* always NUL-terminated at data[len] */
@@ -671,21 +680,19 @@ from every other way of running the program.
 
 ## Float formatting
 
-OMG specifies "shortest round-trippable" formatting for floats
-(e.g. `0.1` should print as `0.1`, not `0.10000000000000000555`). C's
-`printf` doesn't ship this primitive, so we walk precision 1-17:
+A Float prints with the fewest digits that read back as the same number,
+and with the nearest of those when there are several: `0.1`, not
+`0.10000000000000000555`. It is written in plain decimal from `0.0001` up
+to (not including) `1e+17`, outside of that with an exponent of at least
+two digits (`1e-05`, `1.5e+300`), and a whole number ends in `.0`. All
+four ways of running a program do the same, with their own code, and
+`tests/conformance/float_text.omg` holds them to it.
 
-```c
-for (int p = 1; p <= 17; p++) {
-    snprintf(buf, bufsize, "%.*g", p, f);
-    if (strchr(buf, 'e') || strchr(buf, 'E')) continue;  // prefer decimal
-    double r;
-    if (sscanf(buf, "%lf", &r) == 1 && r == f) { settled = 1; break; }
-}
-```
-
-The first decimal form that round-trips wins. For very large/tiny values
-where decimal would be unwieldy, falls back to `%.17g` scientific notation.
+C's `printf` has no such format. `omg_float_digits` first looks for a
+whole number of up to 15 digits and a power of ten that give this double,
+which finds the answer for nearly every number people write. For the rest
+it asks for one more digit at a time with `%.*e` and takes the first text
+that `strtod` reads back as the same number.
 
 ## How big is everything?
 

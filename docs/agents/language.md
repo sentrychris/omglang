@@ -55,8 +55,10 @@ an empty `{}` or lone `}` is a SyntaxError. Standard escapes and nested
 `f"..."` strings work inside them.
 
 How values print with `emit`: strings without quotes, also inside
-lists (`[1, a, [2], {k: v}]`); floats always with a `.` (`2.0`,
-`1e+20`, `0.30000000000000004`); none as nothing.
+lists (`[1, a, [2], {k: v}]`); none as nothing; floats with the fewest
+digits that read back as the same number, in plain decimal from `0.0001`
+up to `1e+17` (`2.0`, `0.1`, `0.30000000000000004`), outside of that with
+an exponent (`1e-05`, `1e+20`), and `nan`, `inf`, `-inf`.
 
 ## Statements
 
@@ -167,7 +169,8 @@ Rules:
   `continue` and `return` work inside `match` arms.
 - A call to a top-level proc with the wrong number of arguments is a
   SyntaxError at compile time. Through a value (a closure, a module
-  member) it is a TypeError at run time.
+  member) it is a TypeError at run time, and so is a call to a builtin
+  with a wrong number of arguments.
 - A call to a name that is never defined compiles, and raises
   UndefinedIdentError only when reached. Run `omg --check file.omg`
   to check for undefined names and static-module missing exports or
@@ -323,6 +326,12 @@ Bool against an Int and raises TypeError.
   flat scope per call. There is no block scope: an `alloc` inside an
   `if` or `loop` is visible in the rest of the proc.
 - A proc reads and assigns globals with plain names and `:=`.
+- A name that a proc `alloc`s is its own variable in the whole proc, also
+  above the `alloc` and when the `alloc` is in a branch that did not run.
+  Reading it before it has a value raises UndefinedIdentError; it never
+  means the global of that name. In a nested proc, the lines above the
+  `alloc` still mean the enclosing proc's variable, so
+  `alloc i := i` makes a copy of it.
 - Procs can be passed around as values (`alloc f := add`,
   `[add, sub]`, `{run: run}`), and so can a string that names a
   proc: `alloc g := "add"  g(1, 2)` works. Builtins cannot be used as
@@ -602,7 +611,7 @@ override it (see [pitfalls.md](pitfalls.md)).
 | `dict_keys(d)` | list of keys in insertion order |
 | `has_key(d, k)` | Bool; `false` if `d` is not a dict |
 | `dict_delete(d, k)` | deletes key `k` from dict `d` in place preserving insertion order; returns `true` if deleted, `false` if absent; raises FrozenWriteError on a frozen dict |
-| `freeze(d)` | read-only dict (writes raise FrozenWriteError); shallow |
+| `freeze(d)` | a read-only copy of a dict (writes raise FrozenWriteError; `d` itself stays writable); shallow |
 
 A byte list behaves like a list (index, slice, `for`, `length`,
 `append`, `list_pop`, `list_truncate`, `+`, printing) but storing

@@ -367,8 +367,10 @@ end:
   using `LoadLibraryW` on Windows and `dlopen`/`dlsym`/`dlclose` with
   `-ldl` passed by `run_c_compiler` in `src/omg.omg` on POSIX) match the
   other back ends (`tests/ffi.sh` tests C FFI and `std/ffi` across VM,
-  x86-64, `--target c`, and JS). Reference counting goes through
-  `omg_assign`. Needs a GNU-compatible C compiler. It is the route for
+  x86-64, `--target c`, and JS). Every heap object, strings included,
+  starts with its reference count; `omg_dec` is what frees one, stores go
+  through `omg_assign`, and string literals are static and not counted.
+  Builtins borrow their arguments and the generated code drops them. Needs a GNU-compatible C compiler. It is the route for
   macOS and other systems, and the bootstrap for them.
 
 ### JavaScript: `src/backends/native-js.omg` + `src/runtime/omg_rt.js`
