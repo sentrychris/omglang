@@ -26,7 +26,7 @@ requests; split it before starting.
 
 | Lane | Now | Then |
 | ---- | --- | ---- |
-| L | L0 (#138), then L1 | L2, L4, L3 |
+| L | L1, L2, L4: finished, waiting for their pull requests | L3 |
 | K | K0 (#137), then K1 and K3 | K2 |
 | D | K4 (#141), then K13; K9 in a thread of its own | K6 |
 | T | T1 (#139); T2 with T3 | T6 |
@@ -37,11 +37,10 @@ Open to anyone, and in nobody's way: T5, T7, T8, T10.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| L0 | S | taken, #138 | **Numbers from text agree on every back end.** Fixes the macOS CI job |
-| L1 | M | next, language thread | **Free class instances.** Every instance of a class with at least one method leaks: 229 bytes each on x86-64, 571 through C. The instance holds its bound methods and they hold the instance, and cycles are never freed. Bind a method when it is looked up instead of when the object is made. Done when 200,000 instances leave memory flat on x86-64 and C, with a test |
-| L2 | S | open | **Hash lookup for dicts in C builds.** `omg_dict_find_nh` compares with every key. 400,000 keys take 83 s against 0.17 s on x86-64, and on macOS the toolchain itself runs on this. Done when `dicts` in `benchmarks/run.sh` is within twice x86-64 |
-| L3 | M | open | **Stop the leaks in C builds.** Per turn of a loop: 97 bytes for an f-string and a slice, 150 for a dict literal, 96 for a caught error. Done when T3 runs with leak checking on |
-| L4 | S | open | **A file that ends inside a list or dict literal** crashes the compiler with an IndexError from `skip_newlines`. Done when it is a SyntaxError and a case in `tests/syntax.sh` |
+| L1 | M | taken, pull request coming | **Free class instances.** Every instance of a class with at least one method leaks: 229 bytes each on x86-64, 571 through C. The instance holds its bound methods and they hold the instance, and cycles are never freed. Bind a method when it is looked up instead of when the object is made. Done when 200,000 instances leave memory flat on x86-64 and C, with a test |
+| L2 | S | taken, pull request coming | **Hash lookup for dicts in C builds.** `omg_dict_find_nh` compares with every key. 400,000 keys take 83 s against 0.17 s on x86-64, and on macOS the toolchain itself runs on this. Done when `dicts` in `benchmarks/run.sh` is within twice x86-64 |
+| L3 | M | next, language thread | **Stop the leaks in C builds.** Per turn of a loop: 97 bytes for an f-string and a slice, 150 for a dict literal, 96 for a caught error. Done when T3 runs with leak checking on |
+| L4 | S | taken, pull request coming | **A file that ends inside a list or dict literal** crashes the compiler with an IndexError from `skip_newlines`. Done when it is a SyntaxError and a case in `tests/syntax.sh` |
 | L5 | S | open | **Shortest text for a Float everywhere.** The VM and x86-64 print `5e-324` as `4.9406564584124654e-324`; JavaScript prints `5e-324` |
 | L8 | M | open | **Better diagnostics.** Column numbers, the source line with a marker, and more than one syntax error per run. The language server's tests compare its messages with the compiler's |
 | L10 | M | open | **Named layouts in raw mode.** The kernel and the runtime read fields as `__peek64(p + TASK_STATE)`. Add a record declaration that raw mode turns into the same load, with sizes checked. Needs a decision record. Helps every K item after it |

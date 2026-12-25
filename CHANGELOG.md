@@ -23,6 +23,10 @@ requests have the rest.
 
 ### Fixed
 
+- Numbers are read from text the same way on every back end. C builds
+  refused very small and very large ones, which kept the macOS CI job
+  red from 2026-12-07 on, and took text such as `" 1.5"` and `"0x10"`
+  that the others refuse (#138).
 - The website builds again. It had failed since 2026-12-08, when a page
   mentioned a template tag that the site's own template engine tried to
   run. Four pages had also lost their double braces.
