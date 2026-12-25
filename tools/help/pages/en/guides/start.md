@@ -13,6 +13,10 @@ opens it too. Type a part of a name, or what you want to do, such as "photo" or
 - [Keys](keys.md): what works without the mouse
 - [Settings](settings.md): colours, the size of everything, the keyboard,
   the clock
+- [Seeing, hearing and hands](access.md): larger, read aloud, without a mouse
+- [Languages and keyboards](languages.md): the desktop in your language, letters and
+  signs that are not on the keys
+- [Writing Chinese, Japanese, Korean and more](typing.md)
 - [The network](network.md): getting on it, and who may call
 - [People and passwords](people.md): several people on one computer
 - [The terminal](terminal.md): typing commands, from the beginning
