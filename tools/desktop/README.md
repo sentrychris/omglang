@@ -11,7 +11,8 @@ What comes next: lane G of the [backlog](../../BACKLOG.md).
 | [`server/`](server/) | The window server |
 | [`shell/`](shell/) | Bar, launcher, background and messages |
 | [`settings.omg`](settings.omg) | What the user wants: read by the server and the shell, written by [`tools/apps/settings`](../apps/settings/README.md) |
-| [`usr/`](usr/) | The desktop's part of `/usr` on OMG OS: its programs for the launcher, and the service that starts it |
+| [`usr/`](usr/) | The desktop's part of `/usr` on OMG OS: its programs for the launcher with their pictures, and the service that starts it |
+| [`icons/`](icons/make_icons.omg) | Draws those pictures |
 | [`x11.omg`](x11.omg) | For programs that `window_open` is too little for: a connection to the window server, and the calls to use it |
 | [`notify.omg`](notify.omg), [`notify-send.omg`](notify-send.omg) | Messages to the user, from a program or a script |
 
@@ -299,9 +300,13 @@ Icon=browser
 Keywords=internet;www;
 ```
 
-Its picture is a PNG file, `icons/hicolor/64x64/apps/browser.png` (or
-another size) beside the directory `applications`. Without one the
-program gets a tile with its first letter. [`apps.omg`](shell/apps.omg)
+Its picture is a PNG file, `icons/hicolor/48x48/apps/browser.png`,
+beside the directory `applications`. The bar and the launcher draw it 24
+and 32 points wide, so 48, 64 and 128 pixels are the sizes to have.
+Without one the program gets a tile with its first letter. The pictures
+of OMG OS's own programs are drawn by
+[`make_icons.omg`](icons/make_icons.omg), which is the place to change
+them or to add one; a test compares. [`apps.omg`](shell/apps.omg)
 says which keys count. A program finds the theme and the scale of the
 user in `OMG_THEME` and `OMG_SCALE`; the [toolkit](../ui/README.md)
 takes care of that.

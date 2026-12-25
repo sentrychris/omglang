@@ -5,6 +5,7 @@
 # scripts wait for that and print it.
 #
 #   parts     installed programs, settings, zones of time: no screen
+#   entries   can all that comes with the system be started? With pictures
 #   launcher  which programs it lists, how one is found, what closes it
 #   bar       buttons, menus, the logo key, more windows than have room
 #   messages  from commands and programs, also nonsense
@@ -116,9 +117,13 @@ else
     cp "$DS/bin/echo" "$DS/bin/other"
 
     mkdir -p "$DS/usr/lib/services"
-    "$DS/bin/parts" "$DS" > "$DS/parts.all" 2>&1
+    XDG_DATA_HOME="$REPO_ROOT/tools/desktop/usr/share" "$DS/bin/parts" "$DS" > "$DS/parts.all" 2>&1
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
+
+    "$OMG_NATIVE" tools/desktop/icons/make_icons.omg "$DS/icons" > /dev/null
+    assert_eq "every program has an entry and a picture" "all of them" \
+        "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
     for name in launcher bar messages settings follow volume keyboards crash leave silent trouble print memory; do ds_run $name & done
     wait
