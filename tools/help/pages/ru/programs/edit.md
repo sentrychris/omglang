@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Текстовый редактор
 
@@ -12,6 +12,7 @@
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: новый текст, открывает текст, сохраняет его
 - `Ctrl+Shift+S`: сохраняет его под другим именем
+- `Ctrl+P`: [печатает](print.md) его, сохранён он или нет
 - `Ctrl+W`: закрывает этот текст; `Ctrl+Page Up`, `Ctrl+Page Down` переходят к другим
 - `Ctrl+F`, `F3`: ищет и ищет дальше; `Ctrl+H` заменяет
 - `Ctrl+G`: переходит к строке

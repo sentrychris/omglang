@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Edytor tekstu
 
@@ -12,6 +12,7 @@ zapiszesz go przez `Ctrl+S`.
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: nowy tekst, otwiera tekst, zapisuje go
 - `Ctrl+Shift+S`: zapisuje go pod inną nazwą
+- `Ctrl+P`: [drukuje](print.md) go, zapisany czy nie
 - `Ctrl+W`: zamyka ten tekst; `Ctrl+Page Up`, `Ctrl+Page Down` przechodzą do innych
 - `Ctrl+F`, `F3`: szuka i szuka następnego; `Ctrl+H` zamienia
 - `Ctrl+G`: przechodzi do wiersza

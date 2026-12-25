@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # 文字編輯器
 
@@ -10,6 +10,7 @@
 
 - `Ctrl+N`、`Ctrl+O`、`Ctrl+S`: 新增文字、開啟、儲存
 - `Ctrl+Shift+S`: 以其他名稱儲存
+- `Ctrl+P`: [列印](print.md)它，無論是否已儲存
 - `Ctrl+W`: 關閉此文字；`Ctrl+Page Up`、`Ctrl+Page Down`移至其他文字
 - `Ctrl+F`、`F3`: 尋找、尋找下一個；`Ctrl+H`取代
 - `Ctrl+G`: 移至某一行
