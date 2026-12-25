@@ -10,8 +10,7 @@
 # memory for them, and they pass on where it is. 10.0.2.15 is ::ffff:10.0.2.15
 # there (RFC 4291). What only IPv4 has, like ARP, uses a number: 0x0A00020F.
 #
-# Left out so far: fragments (dropped and counted), IP options (skipped), and
-# multicast.
+# Left out so far: IP options (skipped), and multicast.
 
 # === Constants ==============================================================
 
@@ -20,8 +19,8 @@ alloc ETH_IP            := 0x0800
 alloc ETH_IP6           := 0x86DD
 
 alloc IP_HDR            := 20
-alloc IP_PAYLOAD        := 54              # where data starts in net_tx: IPv6's header fits
-alloc IP_FRAME          := 20              # and there an IPv4 frame starts
+alloc IP_PAYLOAD        := 62              # where data starts in net_tx: IPv6's headers fit
+alloc IP_MOST           := 65535           # a longer packet cannot say how long it is
 alloc IP_MTU            := 1500
 alloc IP_BROADCAST      := 0xFFFFFFFF
 alloc IP_HOPS           := 64              # how many routers a packet may pass
@@ -30,7 +29,6 @@ alloc IP_TCP            := 6
 alloc IP_UDP            := 17
 
 alloc UDP_HDR           := 8
-alloc UDP_MAX           := 1472            # what fits one frame
 
 alloc NET_EAGAIN        := -11
 alloc NET_ENOMEM        := -12
@@ -61,11 +59,12 @@ alloc ip_dst            := 0
 
 alloc net_hops          := 0               # for the header of the next packet: sk_send
 alloc net_tos           := 0
+alloc net_cut           := 1               # CUT_*
 alloc net_in_hops       := 0               # from the one that is looked at
 alloc net_in_tos        := 0
 
 alloc ip_rx_bad         := 0               # broken headers and checksums
-alloc ip_rx_fragments   := 0
+alloc ip_rx_fragments   := 0               # pieces of packets: frag.omg
 alloc ip_rx_other       := 0               # not for us
 alloc ip_tx_unreachable := 0
 
@@ -384,7 +383,7 @@ proc parse_addr(cstr, out) {
 # === ARP ====================================================================
 #
 # Who has which Ethernet address. While a question is open, the entry keeps the
-# last packet that waits for the answer.
+# packets that wait for the answer.
 
 alloc ARP_MAX           := 32
 alloc ARP_STRIDE        := 64
@@ -393,8 +392,7 @@ alloc ARP_IP            := 8
 alloc ARP_MAC           := 16
 alloc ARP_TIME          := 24              # when to ask again, or to forget it
 alloc ARP_TRIES         := 32
-alloc ARP_HELD          := 40              # a frame to send once it is known
-alloc ARP_HELD_LEN      := 48
+alloc ARP_HELD          := 40              # frames to send once it is known, and what they cost: held_add
 
 alloc ARP_KEEP_TICKS    := 30_000          # five minutes
 alloc ARP_RETRY_TICKS   := 100
@@ -427,7 +425,7 @@ proc arp_find(ip) {
 }
 
 proc arp_drop(e) {
-    kfree(__peek64(e + ARP_HELD))
+    held_drop(e + ARP_HELD)
     __memset(e, 0, ARP_STRIDE)
     return 0
 }
@@ -479,14 +477,7 @@ proc arp_known(e, mac) {
     __memcpy(e + ARP_MAC, mac, 6)
     __poke64(e + ARP_STATE, 2)
     __poke64(e + ARP_TIME, pit_ticks + ARP_KEEP_TICKS)
-    alloc held := __peek64(e + ARP_HELD)
-    if held != 0 {
-        __poke64(e + ARP_HELD, 0)
-        __memcpy(held, mac, 6)
-        net_send_frame(held, __peek64(e + ARP_HELD_LEN))
-        kfree(held)
-    }
-    return 0
+    return held_send(e + ARP_HELD, mac)
 }
 
 proc arp_rival_seen(mac) {
@@ -560,10 +551,11 @@ proc arp_tick() {
                 if st == 1 {
                     ip_tx_unreachable += 1
                     alloc held := __peek64(e + ARP_HELD)
-                    if held != 0 {
-                        fail_4(ICMP_UNREACHABLE, 1, net_ip_addr, __peek64(e + ARP_HELD_LEN) - ETH_HDR - IP_HDR)
+                    loop held != 0 {
+                        fail_4(ICMP_UNREACHABLE, 1, net_ip_addr, __peek64(held + HE_LEN) - ETH_HDR - IP_HDR)
                         net_in_hops := IP_HOPS
-                        ip4_failed(held + ETH_HDR)
+                        ip4_failed(held + HE_FRAME + ETH_HDR)
+                        held := __peek64(held + HE_NEXT)
                     }
                     net_event()
                 }
@@ -714,7 +706,7 @@ proc ip_cannot(src, dst) {
 # its way, as far as this machine can tell, or an error.
 proc ip_send(proto, src, dst, len) {
     if addr_is_v4(dst) {
-        return ip4_send(proto, addr_v4(src), addr_v4(dst), len)
+        return ip4_send(proto, src, dst, len)
     }
     alloc hops := ip6_hops
     if net_hops != 0 { hops := net_hops - 1 }
@@ -723,31 +715,66 @@ proc ip_send(proto, src, dst, len) {
 
 # The same for a socket, which can have its own idea of two fields in the header.
 proc sk_send(sk, proto, src, dst, len) {
-    return ip_send_with(__peek64(sk + SK_HOPS), __peek64(sk + SK_TOS), proto, src, dst, len)
+    return ip_send_with(__peek64(sk + SK_CUT), __peek64(sk + SK_HOPS), __peek64(sk + SK_TOS), proto, src, dst, len)
 }
 
-proc ip_send_with(hops, tos, proto, src, dst, len) {
+proc ip_send_with(cut, hops, tos, proto, src, dst, len) {
+    net_cut := cut
     net_hops := hops
     net_tos := tos
     alloc r := ip_send(proto, src, dst, len)
+    net_cut := CUT_HERE
     net_hops := 0
     net_tos := 0
     return r
 }
 
+# With IPv4. A packet that is too long goes out in pieces. Each has its header right before
+# its data, over the end of the piece before it, which is on its way by then.
 proc ip4_send(proto, src, dst, len) {
-    alloc ours := net_is_ours(dst)
-    if len < 0 or len > LO_ROOM or (len > IP_MTU - IP_HDR and ours == 0) {
+    if len < 0 or len > IP_MOST - IP_HDR {
         return NET_EMSGSIZE
     }
-    alloc frame := net_tx + IP_FRAME
-    alloc h := frame + ETH_HDR
+    alloc from := addr_v4(src)
+    alloc to := addr_v4(dst)
+    alloc at := net_tx + IP_PAYLOAD
+    alloc id := ip_next_id & 0xFFFF
+    ip_next_id += 1
+    alloc room := len
+    if proto != IP_TCP { room := ip_room_for(net_cut, dst) }
+    if len <= room {
+        # Whether routers may split it.
+        alloc keep := net_cut >= CUT_HERE and net_cut <= CUT_PROBE
+        return ip4_put(at, proto, from, to, len, id, keep * 0x4000)
+    }
+    room := room & (-8)
+    alloc done := 0
+    loop done < len {
+        alloc n := min2(room, len - done)
+        alloc more := done + n < len
+        alloc r := ip4_put(at + done, proto, from, to, n, id, __lsr(done, 3) | (more * 0x2000))
+        if r != 1 {
+            return r
+        }
+        done += n
+    }
+    return 1
+}
+
+# One packet, whose data is at `at`. Before that is room for the headers. `split` is what
+# the header says about pieces.
+proc ip4_put(at, proto, src, dst, len, id, split) {
+    alloc ours := net_is_ours(dst)
+    if len > LO_ROOM or (len > IP_MTU - IP_HDR and ours == 0) {
+        return NET_EMSGSIZE
+    }
+    alloc h := at - IP_HDR
+    alloc frame := h - ETH_HDR
     __poke8(h, 0x45)
     __poke8(h + 1, net_tos)
     put_be16(h + 2, IP_HDR + len)
-    put_be16(h + 4, ip_next_id & 0xFFFF)
-    ip_next_id += 1
-    put_be16(h + 6, 0x4000)                 # do not split it on the way
+    put_be16(h + 4, id)
+    put_be16(h + 6, split)
     __poke8(h + 8, IP_HOPS)
     if net_hops != 0 { __poke8(h + 8, net_hops - 1) }
     __poke8(h + 9, proto)
@@ -792,24 +819,64 @@ proc ip4_send(proto, src, dst, len) {
         }
         return 1
     }
-
-    # Keep the packet until the answer comes. Only the newest one is kept.
-    alloc held := kmalloc(total)
-    if held == 0 {
-        return NET_ENOMEM
-    }
-    __memcpy(held, frame, total)
     if e == 0 {
         e := arp_new(hop)
         __poke64(e + ARP_STATE, 1)
         __poke64(e + ARP_TIME, pit_ticks + ARP_RETRY_TICKS)
         arp_send(1, 0, hop)
-    } else {
-        kfree(__peek64(e + ARP_HELD))
     }
-    __poke64(e + ARP_HELD, held)
-    __poke64(e + ARP_HELD_LEN, total)
+    return held_add(e + ARP_HELD, frame, total)
+}
+
+# === Frames That Wait for an Ethernet Address ===============================
+#
+# They are kept until the neighbour has answered, in a list. Its start is in one word of
+# the neighbour's entry, and what it costs in the next. When it costs too much, the
+# oldest frames go. All pieces of the longest packet fit.
+
+alloc HE_NEXT           := 0
+alloc HE_LEN            := 8
+alloc HE_FRAME          := 16
+
+alloc HELD_MAX          := 131072
+alloc HELD_COST         := 512             # of a frame, besides its bytes
+
+proc held_add(at, frame, len) {
+    alloc one := kmalloc(HE_FRAME + len)
+    if one == 0 {
+        return NET_ENOMEM
+    }
+    __poke64(one + HE_NEXT, 0)
+    __poke64(one + HE_LEN, len)
+    __memcpy(one + HE_FRAME, frame, len)
+    alloc last := at
+    loop __peek64(last) != 0 { last := __peek64(last) }
+    __poke64(last, one)
+    __poke64(at + 8, __peek64(at + 8) + len + HELD_COST)
+    loop __peek64(at + 8) > HELD_MAX { held_free_first(at) }
     return 1
+}
+
+proc held_free_first(at) {
+    alloc one := __peek64(at)
+    __poke64(at, __peek64(one + HE_NEXT))
+    __poke64(at + 8, __peek64(at + 8) - __peek64(one + HE_LEN) - HELD_COST)
+    return kfree(one)
+}
+
+proc held_drop(at) {
+    loop __peek64(at) != 0 { held_free_first(at) }
+    return 0
+}
+
+proc held_send(at, mac) {
+    loop __peek64(at) != 0 {
+        alloc one := __peek64(at)
+        __memcpy(one + HE_FRAME, mac, 6)
+        net_send_frame(one + HE_FRAME, __peek64(one + HE_LEN))
+        held_free_first(at)
+    }
+    return 0
 }
 
 # === IPv4: Receiving ========================================================
@@ -843,20 +910,20 @@ proc ip_input(h, len) {
         ip_rx_bad += 1
         return 0
     }
+    addr_set_v4(ip_src, src)
+    addr_set_v4(ip_dst, dst)
     if (get_be16(h + 6) & 0x3FFF) != 0 {
         ip_rx_fragments += 1
-        return 0
+        return fr_input(h, hlen, total)
     }
     alloc proto := __peek8(h + 9)
     alloc p := h + hlen
     alloc plen := total - hlen
-    addr_set_v4(ip_src, src)
-    addr_set_v4(ip_dst, dst)
     net_in_hops := __peek8(h + 8)
     net_in_tos := __peek8(h + 1)
     if proto == IP_UDP {
         if udp_input(ip_src, ip_dst, p, plen) == 0 and ours != 0 {
-            icmp_send_unreachable(h, src, 3)
+            icmp_complain(h, ICMP_UNREACHABLE, 3)
         }
         return 0
     }
@@ -869,7 +936,7 @@ proc ip_input(h, len) {
     if proto == IP_TCP {
         return tcp_input(ip_src, ip_dst, p, plen)
     }
-    return icmp_send_unreachable(h, src, 2)
+    return icmp_complain(h, ICMP_UNREACHABLE, 2)
 }
 
 # One frame from the card (net_input).
@@ -898,8 +965,17 @@ proc eth_input(frame, len) {
 
 # === How Much the Way Takes =================================================
 #
-# Somewhere on the way to a place packets may have to be shorter. We never let them
-# be split on the way, so whoever cannot pass one on says how long it may be.
+# Somewhere on the way to a place packets may have to be shorter. Unless a program wants
+# it, we do not let routers split them, so whoever cannot pass one on says how long it may
+# be. What TCP sends is cut to that. A longer datagram we split ourselves.
+
+# What to do with one that is too long. These are the values of Linux's IP_MTU_DISCOVER.
+alloc CUT_ANYWHERE      := 0               # split it, and let routers do so too
+alloc CUT_HERE          := 1               # split it, but do not let routers
+alloc CUT_NEVER         := 2               # refuse to send it
+alloc CUT_PROBE         := 3               # the same, but what routers have said does not count
+alloc CUT_LINE          := 4               # the same, but routers may split it
+alloc CUT_LINE_HERE     := 5               # and we too
 
 alloc WAY_MAX           := 16
 alloc WAY_SIZE          := 32
@@ -908,14 +984,22 @@ alloc WAY_ROOM          := 16              # bytes behind the IP header
 alloc WAY_UNTIL         := 24              # then we try again
 alloc way_table         := 0
 
-# How many bytes behind its header a packet to `dst` can have.
-proc ip_room(dst) {
+# How many bytes behind its header a packet to `dst` can have on our own line.
+proc ip_line_room(dst) {
     if addr_is_ours(dst) != 0 {
         return LO_ROOM
     }
-    alloc room := IP_MTU - IP_HDR
     if addr_is_v4(dst) == 0 {
-        room := ip6_mtu - IP6_HDR
+        return ip6_mtu - IP6_HDR
+    }
+    return IP_MTU - IP_HDR
+}
+
+# And on the whole way, as far as we know.
+proc ip_room(dst) {
+    alloc room := ip_line_room(dst)
+    if room == LO_ROOM {
+        return room
     }
     alloc e := way_table
     alloc end := e + WAY_MAX * WAY_SIZE
@@ -926,6 +1010,14 @@ proc ip_room(dst) {
         e += WAY_SIZE
     }
     return room
+}
+
+# What counts for a socket that wants CUT_*.
+proc ip_room_for(cut, dst) {
+    if cut < CUT_PROBE {
+        return ip_room(dst)
+    }
+    return ip_line_room(dst)
 }
 
 # Our packet to `dst`, with the first 8 bytes of what was in it at p, was longer than
@@ -946,6 +1038,9 @@ proc ip_too_big(proto, src, dst, p, room) {
     }
     if proto == IP_UDP {
         sk := udp_find(dst, get_be16(p + 2), src, get_be16(p))
+    }
+    if proto == IP_ICMP or proto == IP6_ICMP {
+        sk := ping_find(proto, dst, src, get_be16(p + 4))
     }
     if sk == 0 {
         return 0
@@ -1003,6 +1098,8 @@ alloc SK_WHY            := 1096            # why packets did not arrive: icmp.om
 alloc SK_WHY_COUNT      := 1104
 alloc SK_USER           := 1112            # user and group of the program that has it
 alloc SK_NUMBER         := 1120            # for fstat and /proc/net, 0: no program has it
+alloc SK_CUT            := 1128            # CUT_*: what to do with long packets of IPv4,
+alloc SK_CUT6           := 1136            # and of IPv6
 
 alloc SK_UDP            := 1               # SK_TCP is in tcp.omg
 alloc SK_PING           := 3               # and these two in icmp.omg
@@ -1030,6 +1127,7 @@ alloc SKO_SAY_WHY       := 1024            # and why a packet did not arrive
 alloc SKO_SAY_WHY6      := 2048
 alloc SKO_SAY_TO6_OLD   := 4096            # two of them once had other numbers
 alloc SKO_SAY_HOPS6_OLD := 8192
+alloc SKO_WHOLE6        := 16384           # do not split what goes out with IPv6
 
 # What one datagram can be sent with, instead of what its socket has.
 alloc ONCE_FROM         := 0
@@ -1046,7 +1144,7 @@ alloc DG_TOS            := 72
 alloc DG_WHY            := 80              # only in SK_WHY: a struct sock_extended_err,
 alloc DG_BY             := 96              # and who said so
 alloc DG_HDR            := 112
-alloc UDP_QUEUE_MAX     := 65536           # bytes that may wait in one socket
+alloc UDP_QUEUE_MAX     := 212992          # bytes that may wait in one socket, as with Linux
 
 alloc sk_table          := 0               # SK_MAX pointers
 
@@ -1068,6 +1166,8 @@ proc sk_new(kind, speaks) {
                 __poke64(sk + SK_KIND, kind)
                 __poke64(sk + SK_SPEAKS, speaks)
                 __poke64(sk + SK_OWNER, net_my_pid())
+                __poke64(sk + SK_CUT, CUT_HERE)
+                __poke64(sk + SK_CUT6, CUT_HERE)
                 __poke64(sk_table + i * 8, sk)
             }
             return sk
@@ -1346,13 +1446,31 @@ proc udp_may(sk, addr) {
 alloc dg_src            := 0
 alloc dg_hops           := 0
 alloc dg_tos            := 0
+alloc dg_cut            := 0               # and CUT_*
 
 # Under the lock: before a datagram of `size` bytes behind the IP header is put together.
-# Sets those three. Returns 0 or an error.
-proc dg_begin(sk, once, addr, size) {
-    if size > ip_room(addr) {
+# Sets those four. Returns 0 or an error.
+proc dg_begin(sk, once, addr, port, size) {
+    alloc header := IP_HDR
+    alloc most := IP_MOST - IP_HDR
+    alloc whole := 0
+    dg_cut := __peek64(sk + SK_CUT)
+    if addr_is_v4(addr) == 0 {
+        header := IP6_HDR
+        most := IP_MOST
+        whole := (__peek64(sk + SK_OPTIONS) & SKO_WHOLE6) != 0
+        dg_cut := __peek64(sk + SK_CUT6)
+    }
+    if dg_cut >= CUT_NEVER and dg_cut != CUT_LINE_HERE { whole := 1 }
+    alloc room := ip_room_for(dg_cut, addr)
+    # Inside this machine nothing has to be split that anybody could notice.
+    if whole and room != LO_ROOM { most := room }
+    if size > most {
+        sk_too_long(sk, addr, port, room + header)
         return NET_EMSGSIZE
     }
+    # Every piece needs a place in the card's queue.
+    if size > room and room != LO_ROOM { net_wait_for_card(__udiv(size, room - 16) + 2) }
     if __peek64(sk + SK_KIND) != SK_RAW { udp_name(sk) }
     alloc err := udp_take_error(sk)
     if err != 0 {
@@ -1380,7 +1498,7 @@ proc udp_send(sk, addr, port, data, len) {
 
 # `once` is 0, or where the ONCE_* of this one are.
 proc udp_send_with(sk, once, addr, port, data, len) {
-    if len < 0 or len > UDP_MAX {
+    if len < 0 or len > IP_MOST {
         return NET_EMSGSIZE
     }
     if port <= 0 or port > 65535 {
@@ -1390,7 +1508,7 @@ proc udp_send_with(sk, once, addr, port, data, len) {
         return NET_EACCES
     }
     net_acquire()
-    alloc r := dg_begin(sk, once, addr, UDP_HDR + len)
+    alloc r := dg_begin(sk, once, addr, port, UDP_HDR + len)
     if r < 0 {
         net_release()
         return r
@@ -1401,7 +1519,7 @@ proc udp_send_with(sk, once, addr, port, data, len) {
     put_be16(u + 2, port)
     put_be16(u + 4, UDP_HDR + len)
     __poke16(u + 6, 0)
-    __memcpy(u + UDP_HDR, data, len)
+    mem_copy(u + UDP_HDR, data, len)
     if addr_is_ours(addr) == 0 {
         alloc sum := net_sum_end(net_sum(net_sum_pseudo(src, addr, IP_UDP, UDP_HDR + len), u, UDP_HDR + len))
         if sum == 0 {
@@ -1409,7 +1527,7 @@ proc udp_send_with(sk, once, addr, port, data, len) {
         }
         __poke16(u + 6, sum)
     }
-    r := ip_send_with(dg_hops, dg_tos, IP_UDP, src, addr, UDP_HDR + len)
+    r := ip_send_with(dg_cut, dg_hops, dg_tos, IP_UDP, src, addr, UDP_HDR + len)
     net_release()
     if r == 1 {
         return len
@@ -1547,7 +1665,7 @@ proc udp_input(src, dst, u, len) {
 # === Setup ==================================================================
 
 proc ip_init() {
-    net_tx := kcalloc(IP_PAYLOAD + LO_ROOM)
+    net_tx := kcalloc(IP_PAYLOAD + IP_MOST + 1)
     alloc addrs := kcalloc(16 * 6)
     arp_frame := kcalloc(64)
     arp_table := kcalloc(ARP_MAX * ARP_STRIDE)
@@ -1563,7 +1681,7 @@ proc ip_init() {
     net_ip_addr := addr_set_v4(addrs + 64, 0)
     fail_by := addrs + 80
     way_table := kcalloc(WAY_MAX * WAY_SIZE)
-    if way_table == 0 {
+    if way_table == 0 or fr_init() == 0 {
         return 0
     }
     return ip6_init()
@@ -1573,6 +1691,7 @@ proc ip_init() {
 proc ip_configure(ip, mask, gateway, dns) {
     net_acquire()
     arp_clear()
+    fr_clear()
     dns_forget()
     net_ip := ip
     addr_set_v4(net_ip_addr, ip)

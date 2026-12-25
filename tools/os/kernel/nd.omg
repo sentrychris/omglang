@@ -528,7 +528,7 @@ proc ip6_dns_drop(i) {
 
 # === Neighbours =============================================================
 #
-# As with ARP, an entry keeps the last packet that waits for the answer. One that is
+# As with ARP, an entry keeps the packets that wait for the answer. One that is
 # known can be out of date. Then packets still go there, but if nothing confirms it
 # within five seconds, the neighbour is asked, and forgotten if it does not answer.
 
@@ -539,8 +539,7 @@ alloc N6_ADDR           := 8
 alloc N6_MAC            := 24
 alloc N6_AT             := 32              # when something has to happen
 alloc N6_ASKED          := 40
-alloc N6_HELD           := 48
-alloc N6_HELD_LEN       := 56
+alloc N6_HELD           := 48              # and what they cost: held_add
 alloc N6_USED           := 64              # tick of the last packet
 
 alloc N6_ASKING         := 1               # nothing is known yet
@@ -564,7 +563,7 @@ proc n6_find(a) {
 }
 
 proc n6_drop(e) {
-    kfree(__peek64(e + N6_HELD))
+    held_drop(e + N6_HELD)
     __memset(e, 0, N6_SIZE)
     return 0
 }
@@ -605,7 +604,7 @@ proc nd_ask(a, src, mac) {
         len := 32
     }
     if mac != 0 {
-        __memcpy(net_tx, mac, 6)
+        __memcpy(net_tx + IP_PAYLOAD - IP6_HDR - ETH_HDR, mac, 6)
         return nd_send_direct(src, a, len)
     }
     nd_group_of(nd_group, a)
@@ -624,8 +623,9 @@ proc n6_ask(e, mac) {
 
 # Send a message about neighbours to the Ethernet address that is in the frame.
 proc nd_send_direct(src, dst, len) {
-    alloc h := net_tx + ETH_HDR
     alloc m := net_tx + IP_PAYLOAD
+    alloc h := m - IP6_HDR
+    alloc frame := h - ETH_HDR
     __poke32(h, 0x60)
     put_be16(h + 4, len)
     __poke8(h + 6, IP6_ICMP)
@@ -634,14 +634,14 @@ proc nd_send_direct(src, dst, len) {
     addr_copy(h + 24, dst)
     __poke16(m + 2, 0)
     __poke16(m + 2, net_sum_end(net_sum(net_sum_pseudo(src, dst, IP6_ICMP, len), m, len)))
-    __memcpy(net_tx + 6, net_mac, 6)
-    put_be16(net_tx + 12, ETH_IP6)
-    return net_send_frame(net_tx, ETH_HDR + IP6_HDR + len)
+    __memcpy(frame + 6, net_mac, 6)
+    put_be16(frame + 12, ETH_IP6)
+    return net_send_frame(frame, ETH_HDR + IP6_HDR + len)
 }
 
 # Send the frame of `total` bytes in net_tx, which is complete but for whom it goes
 # to, to the neighbour `hop`.
-proc nd_send(hop, total) {
+proc nd_send(hop, frame, total) {
     alloc e := n6_find(hop)
     if e != 0 {
         __poke64(e + N6_USED, pit_ticks)
@@ -651,30 +651,23 @@ proc nd_send(hop, total) {
                 __poke64(e + N6_STATE, N6_WAITING)
                 __poke64(e + N6_AT, pit_ticks + 500)
             }
-            __memcpy(net_tx, e + N6_MAC, 6)
-            if net_send_frame(net_tx, total) == 0 {
+            __memcpy(frame, e + N6_MAC, 6)
+            if net_send_frame(frame, total) == 0 {
                 return NET_ENOBUFS
             }
             return 1
         }
     }
-    alloc held := kmalloc(total)
-    if held == 0 {
-        return NET_ENOMEM
-    }
-    __memcpy(held, net_tx, total)
     if e == 0 {
         e := n6_new(hop)
         __poke64(e + N6_STATE, N6_ASKING)
         __poke64(e + N6_AT, pit_ticks + 100)
         __poke64(e + N6_ASKED, 1)
+        held_add(e + N6_HELD, frame, total)
         n6_ask(e, 0)
-    } else {
-        kfree(__peek64(e + N6_HELD))
+        return 1
     }
-    __poke64(e + N6_HELD, held)
-    __poke64(e + N6_HELD_LEN, total)
-    return 1
+    return held_add(e + N6_HELD, frame, total)
 }
 
 # Its Ethernet address is known now, or again: `sure` when it has just answered us.
@@ -692,12 +685,8 @@ proc n6_known(e, mac, sure) {
         __poke64(e + N6_STATE, N6_OLD)
         __poke64(e + N6_AT, ND_FOREVER)
     }
-    alloc held := __peek64(e + N6_HELD)
-    if held != 0 {
-        __poke64(e + N6_HELD, 0)
-        __memcpy(held, mac, 6)
-        net_send_frame(held, __peek64(e + N6_HELD_LEN))
-        kfree(held)
+    if __peek64(e + N6_HELD) != 0 {
+        held_send(e + N6_HELD, mac)
         if sure == 0 {
             __poke64(e + N6_STATE, N6_WAITING)
             __poke64(e + N6_AT, pit_ticks + 500)
@@ -755,11 +744,12 @@ proc n6_lost(e) {
     }
     ip_tx_unreachable += 1
     alloc held := __peek64(e + N6_HELD)
-    if held != 0 {
-        alloc h := held + ETH_HDR
+    loop held != 0 {
+        alloc h := held + HE_FRAME + ETH_HDR
         fail_6(ICMP6_UNREACHABLE, 3, h + 8, get_be16(h + 4))
         net_in_hops := ip6_hops
-        ip_failed(__peek8(h + 6), h + 8, h + 24, h + IP6_HDR)
+        ip6_failed(h, get_be16(h + 4), 0)
+        held := __peek64(held + HE_NEXT)
     }
     n6_drop(e)
     return net_event()
