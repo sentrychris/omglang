@@ -88,8 +88,18 @@ proc put_be32(p, v) {
 # byte order, so whole little-endian words will do. Every part but the last
 # must have an even length.
 proc net_sum(sum, p, len) {
-    alloc end4 := p + (len & (-4))
-    loop p < end4 {
+    alloc end := p + (len & (-32))
+    loop p < end {
+        # What the lower half carries over, the end of the sum puts right.
+        alloc a := __peek64(p)
+        alloc b := __peek64(p + 8)
+        alloc c := __peek64(p + 16)
+        alloc d := __peek64(p + 24)
+        sum += (a & 0xFFFFFFFF) + __lsr(a, 32) + (b & 0xFFFFFFFF) + __lsr(b, 32) + (c & 0xFFFFFFFF) + __lsr(c, 32) + (d & 0xFFFFFFFF) + __lsr(d, 32)
+        p += 32
+    }
+    end := p + (len & 28)
+    loop p < end {
         sum += __peek32(p)
         p += 4
     }
@@ -571,31 +581,47 @@ proc arp_clear() {
 
 # === Packets to This Machine Itself =========================================
 #
-# They wait in a list until sys/netd takes them, so that sending never calls
+# They wait in a queue until sys/netd takes them, so that sending never calls
 # back into the code that sends.
+#
+# The queue is a ring of bytes: 8 for the length of a packet and then the packet, up
+# to a multiple of 8. A packet never goes round the end: a length of 0 says that the
+# next one is at the start.
+#
+# Nothing gets lost or damaged on this way, so packets here can be as long as a
+# segment of TCP that is worth the work, and have no checksum of their data.
 
-alloc LO_MAX            := 128
-alloc lo_head           := 0               # blocks of: next, length, packet
-alloc lo_tail           := 0
-alloc lo_count          := 0
+alloc LO_ROOM           := 32768           # bytes behind the IP header
+alloc LO_SIZE           := 262144
+alloc lo_ring           := 0
+alloc lo_in             := 0               # how much has ever gone in,
+alloc lo_out            := 0               # and out
+alloc lo_count          := 0               # packets in it
+alloc lo_now            := 0               # 1: the packet that is looked at is from here
 
 proc lo_send(pkt, len) {
-    if lo_count >= LO_MAX {
+    if lo_ring == 0 {
+        lo_ring := kmalloc(LO_SIZE)
+        if lo_ring == 0 {
+            return NET_ENOMEM
+        }
+    }
+    alloc need := (len + 15) & (-8)
+    alloc at := lo_in & (LO_SIZE - 1)
+    alloc skip := 0
+    if at + need > LO_SIZE {
+        skip := LO_SIZE - at
+    }
+    if lo_in - lo_out + skip + need > LO_SIZE {
         return NET_ENOBUFS
     }
-    alloc b := kmalloc(16 + len)
-    if b == 0 {
-        return NET_ENOMEM
+    if skip > 0 {
+        __poke64(lo_ring + at, 0)
+        at := 0
     }
-    __poke64(b, 0)
-    __poke64(b + 8, len)
-    __memcpy(b + 16, pkt, len)
-    if lo_tail != 0 {
-        __poke64(lo_tail, b)
-    } else {
-        lo_head := b
-    }
-    lo_tail := b
+    __poke64(lo_ring + at, len)
+    mem_copy(lo_ring + at + 8, pkt, len)
+    lo_in += skip + need
     lo_count += 1
     net_work := 1
     sched_wake(CHAN_NET)
@@ -605,21 +631,24 @@ proc lo_send(pkt, len) {
 # Take in what was there when it started. Answers to it wait for the next turn.
 proc lo_poll() {
     alloc n := lo_count
+    lo_now := 1
     loop n > 0 {
-        alloc b := lo_head
-        lo_head := __peek64(b)
-        if lo_head == 0 {
-            lo_tail := 0
+        alloc b := lo_ring + (lo_out & (LO_SIZE - 1))
+        alloc len := __peek64(b)
+        if len == 0 {
+            lo_out += LO_SIZE - (lo_out & (LO_SIZE - 1))
+            continue
         }
-        lo_count -= 1
-        if __lsr(__peek8(b + 16), 4) == 6 {
-            ip6_input(b + 16, __peek64(b + 8))
+        if __lsr(__peek8(b + 8), 4) == 6 {
+            ip6_input(b + 8, len)
         } else {
-            ip_input(b + 16, __peek64(b + 8))
+            ip_input(b + 8, len)
         }
-        kfree(b)
+        lo_out += (len + 15) & (-8)
+        lo_count -= 1
         n -= 1
     }
+    lo_now := 0
     return 0
 }
 
@@ -678,7 +707,8 @@ proc ip_send(proto, src, dst, len) {
 }
 
 proc ip4_send(proto, src, dst, len) {
-    if len < 0 or len > IP_MTU - IP_HDR {
+    alloc ours := net_is_ours(dst)
+    if len < 0 or len > LO_ROOM or (len > IP_MTU - IP_HDR and ours == 0) {
         return NET_EMSGSIZE
     }
     alloc frame := net_tx + IP_FRAME
@@ -696,7 +726,7 @@ proc ip4_send(proto, src, dst, len) {
     put_be32(h + 16, dst)
     __poke16(h + 10, net_sum_end(net_sum(0, h, IP_HDR)))
 
-    if net_is_ours(dst) != 0 {
+    if ours != 0 {
         return lo_send(h, IP_HDR + len)
     }
     if net_present == 0 {
@@ -923,6 +953,9 @@ alloc way_table         := 0
 
 # How many bytes behind its header a packet to `dst` can have.
 proc ip_room(dst) {
+    if addr_is_ours(dst) != 0 {
+        return LO_ROOM
+    }
     alloc room := IP_MTU - IP_HDR
     if addr_is_v4(dst) == 0 {
         room := ip6_mtu - IP6_HDR
@@ -1092,7 +1125,7 @@ proc ping(dst, seq, ticks) {
 # === Sockets ================================================================
 
 alloc SK_MAX            := 128
-alloc SK_SIZE           := 960
+alloc SK_SIZE           := 1024
 
 alloc SK_KIND           := 0
 alloc SK_LPORT          := 8
@@ -1450,11 +1483,13 @@ proc udp_send(sk, addr, port, data, len) {
     put_be16(u + 4, UDP_HDR + len)
     __poke16(u + 6, 0)
     __memcpy(u + UDP_HDR, data, len)
-    alloc sum := net_sum_end(net_sum(net_sum_pseudo(src, addr, IP_UDP, UDP_HDR + len), u, UDP_HDR + len))
-    if sum == 0 {
-        sum := 0xFFFF                       # 0 would mean "no checksum"
+    if addr_is_ours(addr) == 0 {
+        alloc sum := net_sum_end(net_sum(net_sum_pseudo(src, addr, IP_UDP, UDP_HDR + len), u, UDP_HDR + len))
+        if sum == 0 {
+            sum := 0xFFFF                   # 0 would mean "no checksum"
+        }
+        __poke16(u + 6, sum)
     }
-    __poke16(u + 6, sum)
     alloc r := ip_send(IP_UDP, src, addr, UDP_HDR + len)
     net_release()
     if r == 1 {
@@ -1528,7 +1563,7 @@ proc udp_input(src, dst, u, len) {
         return 1
     }
     # Only with IPv4 it may be without a checksum.
-    if __peek16(u + 6) != 0 or addr_is_v4(dst) == 0 {
+    if lo_now == 0 and (__peek16(u + 6) != 0 or addr_is_v4(dst) == 0) {
         if __peek16(u + 6) == 0 or net_sum_end(net_sum(net_sum_pseudo(src, dst, IP_UDP, ulen), u, ulen)) != 0 {
             ip_rx_bad += 1
             return 1
@@ -1568,7 +1603,7 @@ proc udp_input(src, dst, u, len) {
 # === Setup ==================================================================
 
 proc ip_init() {
-    net_tx := kcalloc(IP_FRAME + ETH_MAX + 2)
+    net_tx := kcalloc(IP_PAYLOAD + LO_ROOM)
     alloc addrs := kcalloc(16 * 5)
     arp_frame := kcalloc(64)
     arp_table := kcalloc(ARP_MAX * ARP_STRIDE)
