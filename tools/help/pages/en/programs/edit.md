@@ -10,6 +10,7 @@ file itself changes only when you save it with `Ctrl+S`.
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: a new text, opens one, saves it
 - `Ctrl+Shift+S`: saves it under another name
+- `Ctrl+P`: [prints](print.md) it, saved or not
 - `Ctrl+W`: closes this text; `Ctrl+Page Up`, `Ctrl+Page Down` go to the others
 - `Ctrl+F`, `F3`: finds, and finds the next one; `Ctrl+H` replaces
 - `Ctrl+G`: goes to a line
