@@ -224,7 +224,7 @@ if [ ${#oss_stick[@]} -gt 0 ]; then
         "$(oss_file check/stick.out | sed 's/^\(-rw[^ ]*\) .*/\1/' | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
 fi
-assert_contains "she is told that the disk is nearly full" "MB of 25" "$(oss_file check/disk)"
+assert_contains "she is told that the disk is nearly full" "MB of 52" "$(oss_file check/disk)"
 assert_contains "the password is not in the file" "ada:\$6\$rounds=" "$(oss_file etc/shadow)"
 assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pattern 2 100 % pattern" \
     "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"

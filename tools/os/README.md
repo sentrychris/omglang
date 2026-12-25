@@ -50,7 +50,7 @@ bin/omg tools/os/build_system.omg omgos       # about 6 seconds
 ./tools/os/run-qemu.sh omgos.img -m 256M
 ```
 
-It compiles the programs listed in [`tools/os/system.toml`](system.toml) and puts them on a disk of 256 MiB, of which about 140 are used (`--size` changes that) together with the fonts, the services and the OMG toolchain. The kernel then starts `/bin/init`, which starts the desktop (see [`tools/init`](../init/) and [`tools/desktop`](../desktop/)). To put a program of yours on the disk, add a line to that file, or `--add FILE=bin/NAME`.
+It compiles the programs listed in [`tools/os/system.toml`](system.toml) and puts them on a disk of 512 MiB, of which about 240 are used (`--size` changes that) together with the fonts, the services and the OMG toolchain. The kernel then starts `/bin/init`, which starts the desktop (see [`tools/init`](../init/) and [`tools/desktop`](../desktop/)). To put a program of yours on the disk, add a line to that file, or `--add FILE=bin/NAME`.
 
 Both programs run on OMG OS too: `omg tools/os/build_os.omg` there makes a disk that starts, and `tests/run.sh os-self` checks that. In QEMU without KVM the plain disk takes 40 seconds and one with all of the system about eight minutes.
 
