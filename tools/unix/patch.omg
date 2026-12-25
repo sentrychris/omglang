@@ -1,0 +1,701 @@
+;;;omg
+
+# patch: makes the changes in files that diff has written down.
+#
+# A part of a patch ("hunk") goes where its old lines are. That is looked for
+# at the line it names first, moved as far as the part before it had to be,
+# and then further and further away in both directions. When it is nowhere, the
+# outermost lines that only show the surroundings need not fit: one of them at
+# each end, then two ("fuzz"). What still finds no place is written to
+# FILE.rej, and the file as it was stays as FILE.orig.
+
+import "lib/cmd.omg" as cmd
+import "lib/patches.omg" as patches
+import "lib/quote.omg" as quote
+
+cmd.st.usage := "[-p COUNT] [-R] [-N] [-d DIRECTORY] [-i PATCH] [-b] [-E] [-f] [-t] [-l] [-s] [-F LINES] [-o FILE] [-r FILE] [-z ENDING] [--dry-run] [--no-backup-if-mismatch] [FILE [PATCH]]"
+
+alloc LONG := {
+    "strip": "p", "reverse": "R", "forward": "N", "directory": "d", "input": "i", "backup": "b", "remove-empty-files": "E",
+    "force": "f", "batch": "t", "ignore-whitespace": "l", "quiet": "s", "silent": "s", "fuzz": "F", "output": "o",
+    "reject-file": "r", "suffix": "z", "dry-run": "D", "backup-if-mismatch": "Y", "no-backup-if-mismatch": "Z",
+    "unified": "u", "context": "c", "normal": "n", "verbose": "V", "binary": "B", "reject-format": "J"
+}
+
+# o: the options. turned: the patch is taken backwards. strip: how many
+# folders leave the front of names, -1 for all. out: the file of -o.
+# rejected: the files of rejects that were written.
+#
+# git describes all files as they were before any was changed: b can become c
+# while a becomes b. So of the files that others are made of (sources), what
+# was in them is kept before they change (held), and one that has got a new
+# text (written) does not go when its old one moves away.
+alloc st := {o: none, turned: false, strip: -1, fuzz: 2, tty: none, out: none, rejected: {}, sources: {}, held: {}, written: {}}
+
+proc say(text) { return st.o.s == 0 ? tell(text) : none }
+
+# What nobody should miss is said even with -s.
+proc tell(text) { return st.o.o == "-" ? cmd.to_stderr(text + "\n") : cmd.line(text) }
+
+proc trouble(text) { cmd.fail_with(2, f"**** {text}") }
+
+proc named(name) {
+    for c in name {
+        if c <= " " or str_find("\"$`\\!'#&()*;<=>[^|~?", c) >= 0 { return quote.always(name) }
+    }
+    return name
+}
+
+proc many(n, what) { return f"{n} {what}{n == 1 ? "" : "s"}" }
+
+# The answer to a question, "" when nobody is there. The patch itself often
+# comes on standard input, so it is the terminal that is asked.
+proc ask(question) {
+    cmd.text(question)
+    cmd.flush()
+    if st.tty == none { try { st.tty := file_open("/dev/tty", "rb") } except { st.tty := false } }
+    alloc out := []
+    loop st.tty != false {
+        alloc b := file_read(st.tty, 1)
+        if length(b) == 0 { break }
+        if b[0] == 10 { return bytes_to_string(to_bytes(out)) }
+        append(out, b[0])
+    }
+    cmd.line("")
+    return ""
+}
+
+# The path that a name of the patch is at.
+proc placed(name) { return st.o.d == none or name[:1] == "/" ? name : cmd.under(st.o.d, name) }
+
+# What is there under a name. A link is a link, not what it leads to: that may
+# be outside of the folder that the patch is for.
+proc info(name) { return cmd.info(placed(name), false) }
+
+proc is_there(name) { return info(name) != none }
+
+# === which file =============================================================
+
+# A name without the folders that -p takes away, or none if it has not as many.
+proc stripped(name) { return without_folders(name, st.strip) }
+
+proc without_folders(name, left) {
+    if name == none or name == "/dev/null" { return none }
+    alloc from := 0
+    alloc i := 0
+    loop i < length(name) and left != 0 {
+        if name[i] == "/" {
+            loop i < length(name) and name[i] == "/" { i += 1 }
+            from := i
+            left -= 1
+        } else { i += 1 }
+    }
+    return left > 0 or from >= length(name) ? none : name[from:]
+}
+
+# A patch comes from somebody else: it has no business outside of the folder
+# that it is for.
+proc is_safe(name) {
+    if name[0] == "/" or ".." in cmd.fields_of(name, "/") {
+        cmd.line(f"Ignoring potentially dangerous file name {name}")
+        return false
+    }
+    # nor behind a link that leads out of it
+    alloc parts := cmd.fields_of(name, "/")
+    for n in 1..length(parts) {
+        alloc about := info(list_join(parts[:n], "/"))
+        if about != none and about.kind == "link" {
+            cmd.line(f"Ignoring file name {name}, which is behind a link")
+            return false
+        }
+    }
+    return true
+}
+
+proc folders(name) { return length([p for p in cmd.fields_of(name, "/") if p != ""]) }
+
+# Of several names the one with the fewest folders, then the shortest last
+# part, then the shortest of all.
+proc best(names) {
+    alloc found := none
+    for name in names {
+        if found == none { found := name } else {
+            alloc a := [folders(name), length(cmd.base(name)), length(name)]
+            alloc b := [folders(found), length(cmd.base(found)), length(found)]
+            if a[0] < b[0] or a[0] == b[0] and (a[1] < b[1] or a[1] == b[1] and a[2] < b[2]) { found := name }
+        }
+    }
+    return found
+}
+
+# How many folders have to be made for a name.
+proc missing(name) {
+    alloc parts := cmd.fields_of(name, "/")
+    alloc n := 0
+    for k in 1..length(parts) { n += is_there(list_join(parts[:k], "/")) ? 0 : 1 }
+    return n
+}
+
+# The name of the file that a patch is about, or none.
+proc file_of(p) {
+    alloc names := []
+    alloc seen := []
+    alloc index := stripped(p.names.index)
+    for name in [stripped(p.names.old), stripped(p.names.new), index] {
+        if name == none or name in seen or name == index and length(names) > 0 { continue }
+        append(seen, name)
+        if is_safe(name) { append(names, name) }
+    }
+    alloc there := [n for n in names if is_there(n)]
+    if length(there) > 0 { return best(there) }
+    # it can only be left out if it is to be made, or is gone already
+    if emptiness(p, "old") == 0 and emptiness(p, "new") == 0 { return none }
+    alloc fewest := none
+    for n in names { fewest := fewest == none or missing(n) < fewest ? missing(n) : fewest }
+    alloc good := [n for n in names if missing(n) == fewest]
+    # of two that are as good GNU's takes the second when the file is to go
+    if emptiness(p, st.turned ? "old" : "new") > 0 and length(good) > 1 { good := [good[1], good[0], *good[2:]] }
+    return best(good)
+}
+
+# What a patch says about the file before it ("old") or afterwards ("new"): 2
+# that there is none, 1 that there is nothing in it, 0 that there is something.
+proc emptiness(p, side) {
+    if p.absent[side] { return 2 }
+    if length(p.hunks) == 0 { return p.git != none and p.absent[side == "old" ? "new" : "old"] ? 1 : 0 }
+    if p.form == "normal" { return 0 }
+    alloc h := p.hunks[0]
+    alloc other := side == "old" ? "+" : "-"
+    return h[side] == 1 and length([l for l in h.lines if l[0] != other]) == 0 ? 1 : 0
+}
+
+proc cannot_find(p) {
+    say(f"can't find file to patch at input line {p.line + 1}")
+    if p.names.old != none or p.names.new != none {
+        say(st.o.p == none ? "Perhaps you should have used the -p or --strip option?" : "Perhaps you used the wrong -p or --strip option?")
+    }
+    if length(p.top) > 0 {
+        tell("The text leading up to this was:\n--------------------------")
+        for b in p.top { tell("|" + patches.shown(b)) }
+        tell("--------------------------")
+    }
+    if st.o.f > 0 or st.o.t > 0 {
+        tell("No file to patch.  Skipping patch.")
+        return none
+    }
+    loop true {
+        alloc name := ask("File to patch: ")
+        if name != "" and is_there(name) { return name }
+        if name != "" { cmd.line(f"{name}: No such file or directory") }
+        alloc skip := ask("Skip this patch? [y] ")
+        if skip == "" or skip[0] != "n" {
+            say("Skipping patch.")
+            return none
+        }
+    }
+}
+
+# === finding the place ======================================================
+
+proc is_blank(c) { return c == 32 or c == 9 or c == 13 or c == 11 or c == 12 }
+
+# The same but for how many blanks there are?
+proc alike(a, b) {
+    alloc i := 0
+    alloc k := 0
+    loop true {
+        alloc gap := i < length(a) and is_blank(a[i]) and (k < length(b) and is_blank(b[k]))
+        if gap {
+            loop i < length(a) and is_blank(a[i]) { i += 1 }
+            loop k < length(b) and is_blank(b[k]) { k += 1 }
+        }
+        if i >= length(a) or k >= length(b) { break }
+        if a[i] != b[k] { return false }
+        i += 1
+        k += 1
+    }
+    # blanks at the end do not count
+    loop i < length(a) and is_blank(a[i]) { i += 1 }
+    loop k < length(b) and is_blank(b[k]) { k += 1 }
+    return i >= length(a) and k >= length(b)
+}
+
+# Do the old lines `from` to before `to` of a hunk stand in the file, when its
+# first one is at line `place` (from 1)?
+proc fits(file, old, place, from, to) {
+    alloc n := length(file.lines)
+    for k in from..to {
+        alloc at := place - 1 + k
+        if at < 0 or at >= n { return false }
+        if st.o.l > 0 {
+            if not alike(file.lines[at], old[k][1]) { return false }
+            continue
+        }
+        if file.lines[at] != old[k][1] { return false }
+        if (at == n - 1 and file.open) != old[k][2] { return false }
+    }
+    return true
+}
+
+# How many lines at both ends of a hunk are only there to show the place.
+proc surroundings(h) {
+    alloc n := length(h.lines)
+    alloc before := 0
+    loop before < n and h.lines[before][0] == " " { before += 1 }
+    alloc after := 0
+    loop after < n - before and h.lines[n - 1 - after][0] == " " { after += 1 }
+    return [before, after]
+}
+
+# The line where a hunk belongs, or 0. A hunk with fewer lines in front than
+# behind began at the first line of the file, and one with fewer behind ended
+# at its last: they are looked for only there, until fuzz evens that out.
+proc place_of(file, h, fuzz) {
+    alloc old := [l for l in h.lines if l[0] != "+"]
+    alloc n := length(old)
+    alloc guess := h.old + file.moved
+    if n == 0 { return guess > length(file.lines) ? length(file.lines) + 1 : (guess <= file.done ? file.done + 1 : guess) }
+    alloc [before, after] := surroundings(h)
+    alloc most := before > after ? before : after
+    alloc from := fuzz + before - most
+    alloc short := fuzz + after - most
+    alloc count := length(file.lines)
+    alloc at_start := from < 0 and h.old <= 1
+    if from < 0 { from := 0 }
+    if at_start {
+        if short < 0 and n != count { return 0 }
+        return file.done == 0 and fits(file, old, 1, 0, n - (short < 0 ? 0 : short)) ? 1 : 0
+    }
+    alloc low := file.done + 1
+    if short < 0 {
+        alloc last := count - n + 1
+        return last >= low and fits(file, old, last, from, n) ? last : 0
+    }
+    alloc high := count - (n - short) + 1
+    alloc away := 0
+    loop guess + away <= high or guess - away >= low {
+        if guess + away <= high and guess + away >= low and fits(file, old, guess + away, from, n - short) { return guess + away }
+        if away > 0 and guess - away >= low and guess - away <= high and fits(file, old, guess - away, from, n - short) { return guess - away }
+        away += 1
+    }
+    return 0
+}
+
+# === a file =================================================================
+
+proc reversed(h) {
+    alloc lines := []
+    alloc held := []
+    alloc swap := {" ": " ", "-": "+", "+": "-"}
+    # in each change what goes is written before what comes
+    for [sign, b, open] in h.lines {
+        if sign == "-" {
+            append(held, ["+", b, open])
+            continue
+        }
+        if sign == " " {
+            for l in held { append(lines, l) }
+            held := []
+        }
+        append(lines, [swap[sign], b, open])
+    }
+    for l in held { append(lines, l) }
+    return {old: h.new, new: h.old, lines: lines, mark: h.mark}
+}
+
+proc taken_apart(b) {
+    return {lines: cmd.lines_of(b), open: length(b) > 0 and b[length(b) - 1] != 10, moved: 0, done: 0, out: [], out_open: false}
+}
+
+proc emit_line(file, b, open) {
+    append(file.out, b)
+    file.out_open := open
+    return none
+}
+
+# The lines of the file up to before line `to` stay.
+proc keep(file, to) {
+    alloc n := length(file.lines)
+    loop file.done < to - 1 and file.done < n {
+        emit_line(file, file.lines[file.done], file.done == n - 1 and file.open)
+        file.done += 1
+    }
+    return none
+}
+
+proc change(file, h, place) {
+    alloc at := place
+    for [sign, b, open] in h.lines {
+        # What stays is taken from the file, where it may be another line, and
+        # only up to the last change: the next hunk may show it as well.
+        if sign != " " { keep(file, at) }
+        match sign {
+            case "+" { emit_line(file, b, open) }
+            case "-" { file.done := at }
+        }
+        if sign != "+" { at += 1 }
+    }
+    file.moved := place - h.old
+    return none
+}
+
+proc range(first, count) {
+    if count == 0 { return f"{first - 1},0" }
+    return count == 1 ? f"{first}" : f"{first},{count}"
+}
+
+# Hunks that found no place, as a patch.
+proc rejects(p, list) {
+    alloc out := []
+    alloc add := proc(text) { append(out, string_bytes(text)) }
+    if p.git != none { for b in p.top { if patches.begins(b, "diff --git ") or patches.begins(b, "index ") { append(out, b) } } }
+    if stripped(p.names.index) != none and (p.form == "normal" or length(st.o.rest) > 0) { add(f"Index: {p.names.index}") }
+    for [sign, side] in st.turned ? [["---", "new"], ["+++", "old"]] : [["---", "old"], ["+++", "new"]] {
+        alloc name := p.absent[side] ? "/dev/null" : (stripped(p.names[side]) ?? stripped(p.names.index) ?? "/dev/null")
+        alloc date := p.dates[side]
+        add(f"{sign} {name}" + (date == "" ? "" : "\t" + date))
+    }
+    for [h, shift] in list {
+        alloc old := length([l for l in h.lines if l[0] != "+"])
+        alloc new := length([l for l in h.lines if l[0] != "-"])
+        add(f"@@ -{range(h.old + shift, old)} +{range(h.new + shift, new)} @@{h.mark}")
+        for [sign, b, open] in h.lines {
+            append(out, string_bytes(sign) + b)
+            if open { add("\\ No newline at end of file") }
+        }
+    }
+    return cmd.join([b + to_bytes([10]) for b in out])
+}
+
+proc save_rejects(p, rej, left) {
+    if length(left) == 0 or st.o.D > 0 or rej == "-" { return none }
+    make_folders(rej)
+    # several files can have their rejects in one
+    if st.o.r != none or has_key(st.rejected, rej) {
+        alloc h := file_open(placed(rej), has_key(st.rejected, rej) ? "ab" : "wb")
+        cmd.write_all(h, rejects(p, left))
+        file_close(h)
+    } else { write_file(rej, rejects(p, left), "file", none, none) }
+    st.rejected[rej] := true
+    return none
+}
+
+proc make_folders(name) {
+    alloc parts := cmd.fields_of(name, "/")
+    for n in 1..length(parts) {
+        alloc dir := placed(list_join(parts[:n], "/"))
+        if dir != "" and cmd.info(dir, true) == none { make_dir(dir) }
+    }
+    return none
+}
+
+# Folders that have nothing in them any more go with the last file.
+proc remove_folders(name) {
+    alloc dir := cmd.above(name)
+    loop dir != "." and dir != "/" and dir != "" {
+        try { remove_dir(placed(dir)) } except { break }
+        dir := cmd.above(dir)
+    }
+    return none
+}
+
+# The new text of a file goes to a file beside it, which then takes its place:
+# there is always a whole one, and nothing is written through a link. The text
+# of a link is where it leads.
+proc write_file(name, bytes, kind, mode, about) {
+    alloc path := placed(name)
+    alloc new := f"{path}.new{getpid()}"
+    if cmd.info(new, false) != none { trouble(f"{new}: File exists") }
+    if kind == "link" {
+        try {
+            make_link(bytes_to_string(bytes), new)
+            file_rename(new, path)
+        } except e { trouble(f"Can't create symbolic link {named(name)} : {cmd.why(e)}") }
+        return none
+    }
+    alloc mask := umask(0o077)
+    alloc h := none
+    try { h := file_open(new, "wb") } except e { trouble(f"Can't create file {named(name)} : {cmd.why(e)}") } finally { umask(mask) }
+    try {
+        cmd.write_all(h, bytes)
+        file_close(h)
+        if about != none and about.uid != -1 { try { file_set_owner(new, about.uid, about.gid) } except { } }
+        chmod(new, mode ?? (about != none ? about.mode : 0o666 & ~mask))
+        file_rename(new, path)
+    } except e {
+        file_remove(new)
+        trouble(f"Can't write file {named(name)} : {cmd.why(e)}")
+    }
+    return none
+}
+
+# All that is in a file, or where a link leads.
+proc text_of(name, about) {
+    return about.kind == "link" ? string_bytes(link_target(placed(name))) : cmd.needed(placed(name))
+}
+
+# The file as it was, for -b and where a hunk did not fit well. An empty one
+# says that there was none.
+proc save_old(name, about) {
+    alloc old := name + (st.o.z ?? ".orig")
+    if about == none { write_file(old, to_bytes([]), "file", none, none) } else {
+        write_file(old, text_of(name, about), about.kind, about.mode, none)
+    }
+    return none
+}
+
+# Somebody may have made this change already. Returns whether the patch is to
+# be turned around; `skip` in the answer means that it is left out.
+proc settled(text) {
+    if st.o.N > 0 {
+        tell(text + "  Skipping patch.")
+        return {turn: false, skip: true}
+    }
+    if st.o.f > 0 {
+        tell(text + "  Applying it anyway.")
+        return {turn: false, skip: false}
+    }
+    if st.o.t > 0 {
+        tell(text + (st.turned ? "  Ignoring -R." : "  Assuming -R."))
+        return {turn: true, skip: false}
+    }
+    alloc answer := ask(text + (st.turned ? "  Ignore -R? [n] " : "  Assume -R? [n] "))
+    if answer[:1] == "y" { return {turn: true, skip: false} }
+    answer := ask("Apply anyway? [n] ")
+    if answer[:1] == "y" { return {turn: false, skip: false} }
+    say("Skipping patch.")
+    return {turn: false, skip: true}
+}
+
+# Which file is read and which is written, and how that is said: [from, to,
+# remark]; or none when git says that it is another one, but not which.
+proc from_and_to(p, name) {
+    if st.o.o != none { return [name, st.o.o, name == st.o.o ? "" : f" (read from {named(name)})"] }
+    alloc pair := p.git == none or length(st.o.rest) > 0 ? none : (p.git.rename ?? p.git.copy)
+    if pair == none or pair[1] == none { return [name, name, ""] }
+    alloc copied := p.git.copy != none
+    # these have no a/ and b/ in front
+    alloc less := st.strip > 0 ? st.strip - 1 : st.strip
+    alloc from := without_folders(pair[st.turned ? 1 : 0], less)
+    alloc to := without_folders(pair[st.turned ? 0 : 1], less)
+    alloc unclear := st.strip < 0 and (str_find(pair[0], "/") >= 0 or str_find(pair[1], "/") >= 0)
+    if unclear or from == none or to == none or not is_safe(from) or not is_safe(to) {
+        say(f"Cannot {copied ? "copy" : "rename"} file without two valid file names")
+        return none
+    }
+    # a copy that is taken back goes away
+    if copied and st.turned { return [from, from, f" (was copied from {named(to)})"] }
+    # it can have been moved already
+    if not has_key(st.held, from) and not is_there(from) { return [to, to, copied ? "" : f" (already renamed from {named(from)})"] }
+    return [from, to, copied ? f" (copied from {named(from)})" : f" (renamed from {named(from)})"]
+}
+
+proc ignored(count, name) {
+    if count == 0 { return none }
+    tell(f"{count} out of {many(count, "hunk")} ignored" + (name == none or st.o.D > 0 or st.o.r == "-" ? "" : f" -- saving rejects to file {named(name)}"))
+    cmd.st.code := 1
+    return none
+}
+
+# Makes the changes of one patch in one file.
+proc apply(p, name) {
+    alloc o := st.o
+    alloc dry := o.D > 0
+    alloc way := from_and_to(p, name)
+    if way == none { return ignored(length(p.hunks), none) }
+    alloc [from, to, how] := way
+    alloc rej := o.r ?? to + ".rej"
+    alloc hunks := st.turned ? [reversed(h) for h in p.hunks] : p.hunks
+    alloc held := from != to and has_key(st.held, from) ? st.held[from] : none
+    alloc about := held != none ? held.about : info(from)
+    alloc kind := "file"
+    if p.git != none {
+        alloc [first, second] := st.turned ? [p.git.new_kind, p.git.old_kind] : [p.git.old_kind, p.git.new_kind]
+        # when only the name changes git does not say what it is
+        kind := first ?? second ?? (length(hunks) == 0 and about != none and about.kind == "link" ? "link" : "file")
+    }
+    alloc what := kind == "link" ? "symbolic link" : "file"
+    if about != none and about.kind != kind {
+        say(f"File {named(from)} is not a {kind == "link" ? "symbolic link" : "regular file"} -- refusing to patch")
+        ignored(length(hunks), rej)
+        save_rejects(p, rej, [[h, 0] for h in hunks])
+        return none
+    }
+    alloc turn := none
+    alloc backwards := st.turned ? ", when reversed," : ""
+    alloc before := emptiness(p, st.turned ? "new" : "old")
+    alloc after := emptiness(p, st.turned ? "old" : "new")
+    alloc odd := ""
+    if about == none { if after == 2 or after == 1 and before != 2 { odd := "delete|does not exist" } } elif about.size == 0 {
+        if after == 1 or after == 2 and before != 1 { odd := "empty out|is already empty" }
+    } elif before == 2 { odd := "create|already exists" }
+    if odd != "" {
+        alloc [would, already] := cmd.fields_of(odd, "|")
+        turn := settled(f"The next patch{backwards} would {would} the file {named(o.o != none ? from : to)},\nwhich {already}!")
+    }
+    if turn != none {
+        if turn.skip { return ignored(length(hunks), none) }
+        if turn.turn {
+            st.turned := not st.turned
+            hunks := [reversed(h) for h in hunks]
+        }
+    }
+    say(f"{dry ? "checking" : "patching"} {what} {named(to)}{how}")
+    if p.git != none and p.git.binary {
+        cmd.complain(f"{named(to)}: git's binary patches are not supported")
+        cmd.st.code := 1
+        return none
+    }
+    alloc file := about == none ? {lines: [], open: false, moved: 0, done: 0, out: [], out_open: false} : taken_apart(held != none ? held.bytes : text_of(from, about))
+    alloc shift := 0
+    alloc left := []
+    alloc loose := false
+    alloc skip := false
+    alloc sure := turn != none
+    # turning the patch around changes `hunks`
+    for i in 0..length(hunks) {
+        alloc h := hunks[i]
+        alloc place := 0
+        alloc fuzz := 0
+        alloc [before, after] := surroundings(h)
+        alloc most := before > after ? before : after
+        if most > st.fuzz { most := st.fuzz }
+        loop not skip {
+            place := place_of(file, h, fuzz)
+            if place == 0 and i == 0 and not sure and o.f == 0 and place_of(file, reversed(h), fuzz) > 0 {
+                alloc answer := settled(st.turned ? "Unreversed patch detected!" : "Reversed (or previously applied) patch detected!")
+                sure := true
+                if answer.skip { skip := true } elif answer.turn {
+                    st.turned := not st.turned
+                    loose := true
+                    hunks := [reversed(one) for one in hunks]
+                    h := hunks[0]
+                    place := place_of(file, h, fuzz)
+                } else { fuzz -= 1 }
+            }
+            if place > 0 or fuzz >= most { break }
+            fuzz += 1
+        }
+        # what a new file begins with has no place in front of an old one
+        if place == 1 and about != none and about.size > 0 and emptiness(p, st.turned ? "new" : "old") == 2 { place := 0 }
+        alloc adds := length([l for l in h.lines if l[0] == "+"]) - length([l for l in h.lines if l[0] == "-"])
+        if place == 0 {
+            append(left, [h, shift])
+            if not skip {
+                say(f"Hunk #{i + 1} FAILED at {h.old + shift}.")
+                loose := true
+            }
+            continue
+        }
+        change(file, h, place)
+        if fuzz > 0 or file.moved != 0 {
+            loose := true
+            alloc how_well := (fuzz > 0 ? f" with fuzz {fuzz}" : "") + (file.moved != 0 ? f" (offset {many(file.moved, "line")})" : "")
+            say(f"Hunk #{i + 1} succeeded at {place + shift}{how_well}.")
+        }
+        shift += adds
+    }
+    keep(file, length(file.lines) + 1)
+    alloc failed := length(left)
+    if skip { ignored(length(hunks), rej) } elif failed > 0 {
+        tell(f"{failed} out of {many(length(hunks), "hunk")} FAILED" + (dry or o.r == "-" ? "" : f" -- saving rejects to file {named(rej)}"))
+        cmd.st.code := 1
+    }
+    save_rejects(p, rej, left)
+    if skip { return none }
+    finish_file(p, from, to, file, about, {kind: kind, failed: failed, count: length(hunks), loose: loose})
+    return none
+}
+
+# What is in a file before it changes or goes.
+proc hold(name, about) {
+    if about != none and has_key(st.sources, name) and not has_key(st.held, name) and not has_key(st.written, name) {
+        st.held[name] := {bytes: text_of(name, about), about: about}
+    }
+    return none
+}
+
+proc remove(name) {
+    if has_key(st.written, name) { return none }
+    hold(name, info(name))
+    file_remove(placed(name))
+    remove_folders(name)
+    return none
+}
+
+# Puts the new text where it belongs. A file whose changes all failed stays.
+proc finish_file(p, from, to, file, about, how) {
+    alloc o := st.o
+    alloc undone := st.turned and o.o == none and p.git != none and p.git.copy != none and how.failed == 0
+    alloc gone := p.absent[st.turned ? "old" : "new"] or undone
+    alloc empty := length(file.out) == 0 or undone
+    alloc mode := p.git == none ? none : (st.turned ? p.git.old_mode : p.git.new_mode)
+    if gone and not empty {
+        say(f"Not deleting file {named(to)} as content differs from patch")
+        cmd.st.code := 1
+    }
+    if o.D > 0 { return none }
+    alloc parts := []
+    alloc newline := to_bytes([10])
+    for i, b in file.out {
+        append(parts, b)
+        if i < length(file.out) - 1 or not file.out_open { append(parts, newline) }
+    }
+    alloc bytes := cmd.join(parts)
+    if o.o != none { return o.o == "-" ? cmd.put(bytes) : cmd.write_all(st.out, bytes) }
+    alloc before := from == to ? about : info(to)
+    make_folders(to)
+    if o.b > 0 or how.loose and o.Z == 0 { save_old(to, before) }
+    if how.failed == how.count and how.count > 0 and from == to { return none }
+    if empty and (gone or o.E > 0) and how.failed == 0 {
+        if about != none { remove(from) }
+        return none
+    }
+    hold(to, before)
+    write_file(to, bytes, how.kind, mode, before ?? about)
+    st.written[to] := true
+    if from != to and p.git != none and p.git.rename != none and o.o == none { remove(from) }
+    return none
+}
+
+proc main() {
+    # 1 means that something found no place, 2 that something went wrong
+    cmd.st.wrong := 2
+    alloc o := cmd.options("p:RNd:i:bEftlsF:o:r:z:ucnY|ZDVBJ:", LONG)
+    st.o := o
+    st.turned := o.R > 0
+    if length(o.rest) > 2 { cmd.bad_usage(f"one argument too many: {o.rest[2]}") }
+    if o.p != none { st.strip := cmd.number(o.p, "number of folders") }
+    if o.F != none { st.fuzz := cmd.number(o.F, "number of lines") }
+    if o.J != none and o.J != "unified" { cmd.bad_usage("rejects are only written as diff -u does") }
+    if o.z != none and o.z == "" { cmd.bad_usage("the ending is empty") }
+    if o.d != none and not is_dir(o.d) { cmd.fail(f"Can't change to directory {o.d} : {file_exists(o.d) ? "Not a directory" : "No such file or directory"}") }
+    alloc input := o.i ?? (length(o.rest) == 2 ? o.rest[1] : "-")
+    alloc bytes := cmd.needed(input == "-" ? "-" : placed(input))
+    if o.o != none and o.o != "-" and o.D == 0 { st.out := file_open(placed(o.o), "wb") }
+    alloc list := []
+    try { list := patches.read(bytes, o.B > 0) } except e { trouble(cmd.why(e)) }
+    if length(list) == 0 {
+        if length(bytes) > 0 { trouble("Only garbage was found in the patch input.") }
+        # nothing changes, but -o wants a file all the same
+        if o.o != none and length(o.rest) > 0 { list := [patches.fresh(0)] }
+    }
+    for p in list {
+        alloc pair := p.git == none ? none : (p.git.rename ?? p.git.copy)
+        if pair != none {
+            for name in pair { st.sources[without_folders(name, st.strip > 0 ? st.strip - 1 : st.strip) ?? ""] := true }
+        }
+    }
+    alloc turned := st.turned
+    for p in list {
+        # what was found out about one file is not said of the next
+        st.turned := turned
+        if p.cut { say("(Stripping trailing CRs from patch; use --binary to disable.)") }
+        alloc moved := p.git != none and (p.git.rename != none or p.git.copy != none)
+        alloc name := length(o.rest) > 0 ? o.rest[0] : (file_of(p) ?? (moved ? "" : cannot_find(p)))
+        if name == none { ignored(length(p.hunks), none) } else { apply(p, name) }
+    }
+    return none
+}
+
+cmd.run("patch", main)

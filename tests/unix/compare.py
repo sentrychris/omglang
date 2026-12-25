@@ -242,6 +242,62 @@ def diff():
     return Call([*args, "--label", "x", "--label", "y", "f0", pick(["f1", "f1", "f1", "-"])], made, made["f1"])
 
 
+def changed(lines, letters, width, most):
+    """The same lines after a few changes."""
+    new = list(lines)
+    for _ in range(rnd.randint(0, most)):
+        at = rnd.randint(0, len(new))
+        kind = rnd.random()
+        if kind < 0.35:
+            new[at:at] = [word(letters, width) for _ in range(rnd.randint(1, 4))]
+        elif kind < 0.7:
+            del new[at : at + rnd.randint(1, 4)]
+        elif new:
+            new[min(at, len(new) - 1)] = word(letters, width)
+    return new
+
+
+def patch():
+    """What GNU's diff has found between two files, for a file that may have
+    changed since. Rejected parts are always written as diff -u does, and with
+    the mark for a missing newline, which GNU's leaves out."""
+    files_, text = {}, b""
+    kept = chance(0.5)
+    form = pick([["-u"], ["-u"], ["-u"], ["-U1"], ["-U0"], ["-c"], ["-C1"], []])
+    names = ["f"] if chance(0.75) else ["f", "g"]
+    for name in names:
+        letters, width = pick(["ab", "abc", "a b\t", "abcdefgh"]), pick([1, 2, 6])
+        old = [word(letters, width) for _ in range(rnd.randint(0, pick([5, 20, 40, 100])))]
+        new = changed(old, letters, width, 6)
+
+        def whole(lines):
+            return ("\n".join(lines) + ("\n" if lines and (kept or chance(0.85)) else "")).encode()
+
+        with tempfile.TemporaryDirectory() as at:
+            for n, content in enumerate([whole(old), whole(new)]):
+                with open(f"{at}/{n}", "wb") as f:
+                    f.write(content)
+            labels = ["--label", f"a/{name}", "--label", f"b/{name}"] if form else []
+            made = subprocess.run(["/usr/bin/diff", *form, *labels, f"{at}/0", f"{at}/1"], capture_output=True).stdout
+        text += (f"Index: {name}\n".encode() if chance(0.3) or not form else b"") + (b"some words\n" if chance(0.2) else b"") + made
+        base = pick([old, old, new, changed(old, letters, width, 3), changed(new, letters, width, 1)])
+        files_[name] = whole(base)
+    if form and chance(0.04):
+        text = text.replace(b"\n", b"\r\n")
+    if chance(0.05):
+        files_.pop("f")
+    files_["out"] = b"what was there\n"
+    args = pick([[], [], ["-p1"], ["-p0"]]) + some("RNftlbEs", 0.1)
+    args += pick([[], [], [], ["-F", str(rnd.randint(0, 4))], ["-r", "left"], ["-o", "out"], ["--dry-run"], ["-z", ".old"], ["--no-backup-if-mismatch"]])
+    args += [] if kept and form else ["-r", "-"]
+    args += ["--reject-format=unified"] if form in ([], ["-c"], ["-C1"]) else []
+    if len(names) == 1 and "f" in files_ and chance(0.4):
+        args.append("f")
+    if chance(0.3):
+        return Call([*args, "-i", "p"], {**files_, "p": text})
+    return Call(args, files_, text)
+
+
 # === sed and awk ==============================================================
 
 
@@ -1032,7 +1088,7 @@ COMMANDS = {
         *(head, tail, uniq, wc, sort, cut, tr, cmp, diff, sed, awk, date, words, find, du, df),
         *(stat_, chmod, chown, chgrp, env, xargs),
         *(comm, join, paste, split, nl, tac, rev, fold, expand, unexpand),
-        *(od, strings, base64, base32, tsort, expr, printf, test),
+        *(od, strings, base64, base32, tsort, expr, printf, test, patch),
         *(md5sum, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, cksum),
     ]
 }

@@ -1,0 +1,417 @@
+;;;omg
+
+# tools/unix/lib/patches.omg: reads what `diff` has written, for `patch`
+#
+#   for p in patches.read(bytes, false) { ... }
+#
+# Each one is about one file:
+#
+#   names     {old, new, index}: how the file is called in it, or none
+#   dates     {old, new}: what is written behind the names, or ""
+#   absent    {old, new}: whether the file is not there before, or afterwards
+#   git       none, or what git says besides: {old_mode, new_mode, rename,
+#             copy: [from, to] or none, old_kind, new_kind: "file", "link",
+#             "submodule" or none}
+#   form      "unified", "context" or "normal"
+#   top, line the lines in front of its first hunk, and where that begins
+#   cut       whether carriage returns were left out
+#   hunks     {old, new: the first line there, lines, mark}, where each line is
+#             [sign, bytes, open]: " " stays, "-" goes, "+" comes. An open one
+#             has no newline at its end. `mark` is what follows after @@
+#
+# All three forms are turned into the same hunks. What a mail or git writes
+# between them is passed over.
+
+import "cmd.omg" as cmd
+import "when.omg" as when
+
+# `at` is the next line of `lines`, `st.cut` whether carriage returns at the
+# ends of lines are left out.
+alloc st := {lines: [], at: 0, cut: false}
+
+
+proc malformed(k) { raise(f"malformed patch at line {k + 1}: {shown(st.lines[k])}") }
+
+proc shown(b) {
+    try { return bytes_to_string(b) } except { }
+    return list_join([c >= 32 and c < 127 ? chr(c) : "?" for c in b], "")
+}
+
+proc begins(b, sign) {
+    if length(b) < length(sign) { return false }
+    return b[:length(sign)] == string_bytes(sign)
+}
+
+proc without_cr(b) { return length(b) > 0 and b[length(b) - 1] == 13 ? b[:length(b) - 1] : b }
+
+# The number at the beginning of a text: [number, the rest], or none.
+proc number(text) {
+    alloc n := 0
+    loop n < length(text) and text[n] >= "0" and text[n] <= "9" { n += 1 }
+    return n == 0 or n > 15 ? none : [int(text[:n]), text[n:]]
+}
+
+# "12" or "12,3": [first, second or none, the rest], or none
+proc pair(text) {
+    alloc a := number(text)
+    if a == none { return none }
+    if a[1] == "" or a[1][0] != "," { return [a[0], none, a[1]] }
+    alloc b := number(a[1][1:])
+    return b == none ? none : [a[0], b[0], b[1]]
+}
+
+# === names ==================================================================
+
+# A name between quotes, as git and diff write one with unusual signs:
+# [name, the rest], or none.
+proc quoted(text) {
+    alloc out := []
+    alloc i := 1
+    alloc simple := {"n": 10, "t": 9, "a": 7, "b": 8, "f": 12, "r": 13, "v": 11, "\\": 92, "\"": 34}
+    loop i < length(text) and text[i] != "\"" {
+        if text[i] != "\\" {
+            for c in string_bytes(text[i]) { append(out, c) }
+            i += 1
+            continue
+        }
+        alloc c := text[i + 1:i + 2]
+        if has_key(simple, c) {
+            append(out, simple[c])
+            i += 2
+        } elif c >= "0" and c <= "3" and length(text) > i + 3 {
+            append(out, (ascii(c) - 48) * 64 + (ascii(text[i + 2]) - 48) * 8 + ascii(text[i + 3]) - 48)
+            i += 4
+        } else { return none }
+    }
+    return i < length(text) ? [bytes_to_string(to_bytes(out)), text[i + 1:]] : none
+}
+
+# What follows after "--- ": [name, the date after it]. Only a tab ends a name
+# with blanks in it.
+proc name_and_date(text) {
+    if text != "" and text[0] == "\"" {
+        alloc q := quoted(text)
+        if q != none { return [q[0], cmd_trim(q[1])] }
+    }
+    alloc tab := str_find(text, "\t")
+    if tab < 0 { tab := str_find(text, " ") }
+    return tab < 0 ? [text, ""] : [text[:tab], cmd_trim(text[tab:])]
+}
+
+proc cmd_trim(text) {
+    alloc a := 0
+    alloc b := length(text)
+    loop a < b and text[a] in " \t" { a += 1 }
+    loop b > a and text[b - 1] in " \t\r" { b -= 1 }
+    return text[a:b]
+}
+
+# The beginning of 1970 stands for a file that is not there.
+proc is_absent(name, date) {
+    if name == "/dev/null" { return true }
+    if str_find(date, "19") < 0 { return false }
+    return when.of(date) == 0
+}
+
+# === hunks ==================================================================
+
+# The line at `k`, cut as the patch wants it.
+proc line_at(k) { return st.cut ? without_cr(st.lines[k]) : st.lines[k] }
+
+# "\ No newline at end of file" is about the line before it.
+proc open_mark(list) {
+    if st.at < length(st.lines) and begins(st.lines[st.at], "\\ ") {
+        if length(list) > 0 { list[length(list) - 1][2] := true }
+        st.at += 1
+    }
+    return none
+}
+
+# "@@ -1,2 +3,4 @@ mark": [old, count, new, count, mark], or none
+proc ranges(b) {
+    if not begins(b, "@@ -") { return none }
+    alloc text := shown(b)
+    alloc a := pair(text[4:])
+    if a == none or a[2][:2] != " +" { return none }
+    alloc z := pair(a[2][2:])
+    if z == none or z[2][:3] != " @@" { return none }
+    return [a[0], a[1] ?? 1, z[0], z[1] ?? 1, z[2][3:]]
+}
+
+proc unified_hunk() {
+    alloc r := ranges(line_at(st.at))
+    alloc [old, old_left, new, new_left, mark] := r
+    alloc h := {old: old_left == 0 ? old + 1 : old, new: new_left == 0 ? new + 1 : new, lines: [], mark: mark}
+    st.at += 1
+    loop old_left > 0 or new_left > 0 {
+        if st.at >= length(st.lines) {
+            # empty lines at the end may have got lost
+            if old_left == new_left and old_left < 4 {
+                append(h.lines, [" ", to_bytes([]), false])
+                old_left -= 1
+                new_left -= 1
+                continue
+            }
+            raise("unexpected end of file in patch")
+        }
+        alloc b := line_at(st.at)
+        alloc c := length(b) == 0 ? 32 : b[0]
+        # the blank in front may have got lost
+        alloc rest := c == 9 ? b : b[1:]
+        if c == 32 or c == 9 {
+            old_left -= 1
+            new_left -= 1
+        } elif c == 45 { old_left -= 1 } elif c == 43 { new_left -= 1 } else { malformed(st.at) }
+        if old_left < 0 or new_left < 0 { malformed(st.at) }
+        append(h.lines, [c == 45 ? "-" : (c == 43 ? "+" : " "), rest, false])
+        st.at += 1
+        open_mark(h.lines)
+    }
+    return h
+}
+
+# "*** 1,3 ****" or "--- 4 ----": [first, last], or none
+proc context_range(b, sign) {
+    alloc text := shown(b)
+    if text[:4] != f"{sign}{sign}{sign} " { return none }
+    alloc p := pair(text[4:])
+    if p == none or cmd_trim(p[2]) != f"{sign}{sign}{sign}{sign}" { return none }
+    return [p[0], p[1] ?? p[0]]
+}
+
+# One half of a hunk in the form with two halves: `other` is "-" or "+".
+proc half(range, other) {
+    alloc list := []
+    alloc most := range[0] == 0 ? 0 : range[1] - range[0] + 1
+    loop length(list) < most and st.at < length(st.lines) {
+        alloc b := line_at(st.at)
+        alloc sign := length(b) == 0 ? " " : chr(b[0])
+        if length(b) > 1 and b[1] != 32 and b[1] != 9 { break }
+        if sign != " " and sign != "!" and sign != other { break }
+        append(list, [sign == " " ? " " : other, b[2:], false, sign])
+        st.at += 1
+        open_mark(list)
+    }
+    if length(list) > 0 and length(list) < most { malformed(st.at < length(st.lines) ? st.at : length(st.lines) - 1) }
+    return list
+}
+
+proc context_hunk() {
+    st.at += 1
+    if st.at >= length(st.lines) { raise("unexpected end of file in patch") }
+    alloc old := context_range(line_at(st.at), "*")
+    if old == none { malformed(st.at) }
+    st.at += 1
+    alloc before := half(old, "-")
+    if st.at >= length(st.lines) { raise("unexpected end of file in patch") }
+    alloc new := context_range(line_at(st.at), "-")
+    if new == none { malformed(st.at) }
+    st.at += 1
+    alloc after := half(new, "+")
+    # a half in which nothing changes is left out
+    if length(before) == 0 { before := [l for l in after if l[0] == " "] }
+    if length(after) == 0 { after := [l for l in before if l[0] == " "] }
+    alloc lines := []
+    alloc i := 0
+    alloc k := 0
+    loop i < length(before) or k < length(after) {
+        if i < length(before) and before[i][0] == "-" {
+            append(lines, before[i][:3])
+            i += 1
+        } elif k < length(after) and after[k][0] == "+" {
+            append(lines, after[k][:3])
+            k += 1
+        } else {
+            if i >= length(before) or k >= length(after) or before[i][1] != after[k][1] { malformed(st.at - 1) }
+            append(lines, before[i][:3])
+            i += 1
+            k += 1
+        }
+    }
+    alloc none_there := proc(sign) { return length([l for l in lines if l[0] != sign]) == 0 }
+    return {old: none_there("+") ? old[0] + 1 : old[0], new: none_there("-") ? new[0] + 1 : new[0], lines: lines, mark: ""}
+}
+
+# "5a6,7", "2,3d1" or "4c4": [old, last, letter, new, last], or none
+proc normal_range(b) {
+    if length(b) < 3 or b[0] < 48 or b[0] > 57 { return none }
+    alloc a := pair(shown(b))
+    if a == none or a[2] == "" or a[2][0] not in "acd" { return none }
+    alloc z := pair(a[2][1:])
+    if z == none or z[2] != "" { return none }
+    return [a[0], a[1] ?? a[0], a[2][0], z[0], z[1] ?? z[0]]
+}
+
+proc normal_hunk() {
+    alloc [old, old_last, letter, new, new_last] := normal_range(line_at(st.at))
+    st.at += 1
+    alloc h := {old: letter == "a" ? old + 1 : old, new: letter == "d" ? new + 1 : new, lines: [], mark: ""}
+    alloc take := proc(count, sign, mine) {
+        for _ in 0..count {
+            if st.at >= length(st.lines) { raise("unexpected end of file in patch") }
+            alloc b := line_at(st.at)
+            if length(b) == 0 or b[0] != sign or length(b) > 1 and b[1] != 32 and b[1] != 9 { malformed(st.at) }
+            append(h.lines, [mine, b[2:], false])
+            st.at += 1
+            open_mark(h.lines)
+        }
+        return none
+    }
+    if letter != "a" { take(old_last - old + 1, 60, "-") }
+    if letter == "c" {
+        if st.at >= length(st.lines) or not begins(st.lines[st.at], "---") { malformed(st.at) }
+        st.at += 1
+    }
+    if letter != "d" { take(new_last - new + 1, 62, "+") }
+    return h
+}
+
+# === what is in front of them ===============================================
+
+proc fresh(at) {
+    return {
+        names: {old: none, new: none, index: none}, dates: {old: "", new: ""}, absent: {old: false, new: false}, git: none,
+        form: "", top: [], line: at, cut: false, hunks: []
+    }
+}
+
+proc git_line(p, text) {
+    alloc g := p.git
+    alloc after := proc(sign) { return text[:length(sign)] == sign ? text[length(sign):] : none }
+    alloc name := proc(t) { return t != "" and t[0] == "\"" ? (quoted(t) ?? [t])[0] : t }
+    alloc mode := proc(side, t) {
+        alloc v := 0
+        for c in t[:9] { v := c >= "0" and c <= "7" ? v * 8 + ascii(c) - 48 : v }
+        alloc kind := v >> 12
+        g[side + "_kind"] := kind == 0o12 ? "link" : (kind == 0o16 ? "submodule" : "file")
+        if g[side + "_kind"] == "file" { g[side + "_mode"] := v & 0o777 }
+        return none
+    }
+    alloc t := after("old mode ")
+    if t != none { mode("old", t) }
+    t := after("new mode ")
+    if t != none { mode("new", t) }
+    # behind the names of the contents is what stayed
+    t := after("index ")
+    if t != none and length(cmd.fields_of(t, " ")) == 2 {
+        for side in ["old", "new"] { mode(side, cmd.fields_of(t, " ")[1]) }
+    }
+    t := after("new file mode ")
+    if t != none {
+        mode("new", t)
+        p.absent.old := true
+    }
+    t := after("deleted file mode ")
+    if t != none {
+        mode("old", t)
+        p.absent.new := true
+    }
+    for kind in ["rename", "copy"] {
+        t := after(kind + " from ")
+        if t != none { g[kind] := [name(t), none] }
+        t := after(kind + " to ")
+        if t != none and g[kind] != none { g[kind][1] := name(t) }
+    }
+    if text == "GIT binary patch" { g.binary := true }
+    return none
+}
+
+# "diff --git a/x b/x": both names, when it is clear where the first one ends
+proc git_names(p, text) {
+    alloc rest := text[11:]
+    if rest != "" and rest[0] == "\"" {
+        alloc q := quoted(rest)
+        if q == none { return none }
+        alloc second := cmd_trim(q[1])
+        p.names := {old: q[0], new: second != "" and second[0] == "\"" ? (quoted(second) ?? [second])[0] : second, index: none}
+        return none
+    }
+    alloc half := length(rest) // 2
+    if length(rest) % 2 == 1 and rest[half] == " " { p.names := {old: rest[:half], new: rest[half + 1:], index: none} } else {
+        alloc parts := cmd.fields_of(rest, " ")
+        if length(parts) == 2 { p.names := {old: parts[0], new: parts[1], index: none} }
+    }
+    return none
+}
+
+# Is git's part enough, without any hunk?
+proc says_something(p) {
+    return p.git != none and (p.git.rename != none or p.git.copy != none or p.git.new_kind != none or p.git.binary or p.absent.old or p.absent.new)
+}
+
+# Lines of a patch that was sent through Windows end with a carriage return.
+# It is left out where the lines around the hunks have it too, but not when
+# `binary`.
+proc read(bytes, binary) {
+    st.lines := cmd.lines_of(bytes)
+    st.at := 0
+    alloc out := []
+    alloc p := fresh(0)
+    alloc n := length(st.lines)
+    alloc next := proc(k) { return st.at + k < n ? without_cr(st.lines[st.at + k]) : to_bytes([]) }
+    loop st.at < n {
+        alloc b := without_cr(st.lines[st.at])
+        alloc c := length(b) > 0 ? b[0] : 0
+        alloc hunk := none
+        alloc form := ""
+        st.cut := not binary and length(b) < length(st.lines[st.at])
+        if c == 100 and begins(b, "diff --git ") {
+            if says_something(p) {
+                p.line := st.at - 1
+                append(out, p)
+            }
+            p := fresh(st.at)
+            p.git := {old_mode: none, new_mode: none, old_kind: none, new_kind: none, rename: none, copy: none, binary: false}
+            git_names(p, shown(b))
+        } elif c == 73 and begins(b, "Index: ") {
+            p.names.index := name_and_date(cmd_trim(shown(b)[7:]))[0]
+        } elif c == 45 and begins(b, "--- ") and begins(next(1), "+++ ") {
+            alloc old := name_and_date(shown(b)[4:])
+            alloc new := name_and_date(shown(next(1))[4:])
+            p.names.old := old[0]
+            p.names.new := new[0]
+            p.dates := {old: old[1], new: new[1]}
+            p.absent := {old: is_absent(old[0], old[1]), new: is_absent(new[0], new[1])}
+            append(p.top, st.lines[st.at])
+            append(p.top, st.lines[st.at + 1])
+            st.at += 2
+            continue
+        } elif c == 42 and begins(b, "*** ") and begins(next(1), "--- ") and context_range(b, "*") == none {
+            alloc old := name_and_date(shown(b)[4:])
+            alloc new := name_and_date(shown(next(1))[4:])
+            p.names.old := old[0]
+            p.names.new := new[0]
+            p.dates := {old: old[1], new: new[1]}
+            p.absent := {old: is_absent(old[0], old[1]), new: is_absent(new[0], new[1])}
+            append(p.top, st.lines[st.at])
+            append(p.top, st.lines[st.at + 1])
+            st.at += 2
+            continue
+        } elif c == 64 and ranges(b) != none { form := "unified" } elif c == 42 and begins(b, "***************") and context_range(next(1), "*") != none {
+            form := "context"
+        } elif c >= 48 and c <= 57 and normal_range(b) != none and (begins(next(1), "< ") or begins(next(1), "> ") or next(1) in [string_bytes("<"), string_bytes(">")]) {
+            form := "normal"
+        } elif p.git != none { git_line(p, shown(b)) }
+        if form == "" {
+            append(p.top, st.lines[st.at])
+            st.at += 1
+            continue
+        }
+        p.form := form
+        p.line := st.at
+        p.cut := st.cut
+        loop st.at < n {
+            alloc l := without_cr(st.lines[st.at])
+            if form == "unified" and ranges(l) != none { append(p.hunks, unified_hunk()) } elif form == "context" and begins(l, "***************") and context_range(next(1), "*") != none {
+                append(p.hunks, context_hunk())
+            } elif form == "normal" and normal_range(l) != none { append(p.hunks, normal_hunk()) } else { break }
+        }
+        append(out, p)
+        p := fresh(st.at)
+    }
+    if says_something(p) {
+        p.line := n - 1
+        append(out, p)
+    }
+    return out
+}
