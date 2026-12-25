@@ -7,7 +7,7 @@
 #    exact 20 MiB / 20 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 2,040 KiB budget), OMGFS 3 at
-#    LBA 4096, all 17 files by way of the file table, the EFI system
+#    LBA 4096, all 10 files by way of the file table, the EFI system
 #    partition at LBA 32768 with a BOOTX64.EFI that holds the same kernel, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
@@ -20,7 +20,7 @@
 # 7. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies its sound card.
 # 8. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
 #    on Windows (verifies COM1 self-test: CPUID/MHz, PCI scan, PIT preemption,
-#    OMG-VM fib(15)=610 & sysinfo.omg, SB16 DMA audio, Desktop ready, PNG).
+#    SB16 DMA audio, the console, PNG).
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -307,16 +307,9 @@ proc read_files(h, fs_off, sb) {
         if place >> 56 == 4 { names[f"{file}/{bytes_to_string(data[10:10 + data[9]])}"] := u64_le(data, 0) }
     }
     alloc expected := [
-        ["readme.txt", "Welcome to OMG-OS 2.0"],
-        ["hello.omg", "Hello from OMG-OS!"],
-        ["fib.omg", "fib(15)"],
-        ["primes.omg", "is_prime"],
-        ["melody.omg", "beep("],
-        ["notes.txt", "OMGFS"],
-        ["plasma.omg", "OMG Plasma"],
-        ["mandelbrot.omg", "Mandelbrot"],
-        ["bounce.omg", "Neon Orbs"],
-        ["sysinfo.omg", "cpu_mhz()"],
+        ["readme.txt", "Welcome to OMG OS."],
+        ["hello.omg", "Hello from OMG OS!"],
+        ["fib.omg", "fib(20)"],
         ["bin/about", "It is a compiled OMG program"],
         ["bin/fetch", "give a file name to save"],
         ["bin/omg-install", "To go on, type: "],
@@ -595,7 +588,7 @@ check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 2,040 KiB (2,088,960 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS 3 superblock at LBA 4096 (3584 blocks of 4096 bytes), and its copy at the end" "$verify_out"
-check_verify_tag omgfs_files "All 17 files are in the tree, each block of them has its checksum, and the free blocks are right" "$verify_out"
+check_verify_tag omgfs_files "All 10 files are in the tree, each block of them has its checksum, and the free blocks are right" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 602/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 check_verify_tag efi         "The FAT16 partition has a BOOTX64.EFI for UEFI with the same kernel" "$verify_out"
@@ -869,7 +862,7 @@ FS_OFF=$((4096 * 512))
 
 # How much is free depends on the size of the programs on it.
 OS_NEW=$(image check "$OS_W/files.img")
-assert_eq "a new image has 17 files and nothing wrong" "17 files, 4 directories, N KiB free, 0 problems" \
+assert_eq "a new image has 10 files and nothing wrong" "10 files, 4 directories, N KiB free, 0 problems" \
     "$(printf '%s\n' "$OS_NEW" | sed 's/[0-9]* KiB/N KiB/')"
 image put "$OS_W/files.img" "$OS_W/large.bin" some/where/large.bin
 image put "$OS_W/files.img" "$OS_W/short.txt"
@@ -889,7 +882,7 @@ assert_contains "a directory with something in it stays" "is not empty" "$(image
 assert_contains "a file that is not there is an error" "there is no nothing.txt" "$(image rm "$OS_W/files.img" nothing.txt)"
 image link "$OS_W/files.img" ../../short.txt some/where/link
 assert_contains "a link is shown with what it leads to" "link -> ../../short.txt" "$(image ls "$OS_W/files.img" some/where)"
-assert_contains "check counts it" "19 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
+assert_contains "check counts it" "12 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
 assert_contains "it has no contents of its own" "is a link to ../../short.txt" "$(image get "$OS_W/files.img" some/where/link "$OS_W/link.txt")"
 assert_contains "and is not written over" "is a link to ../../short.txt" "$(image put "$OS_W/files.img" "$OS_W/short.txt" some/where/link)"
 assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_W/files.img" x short.txt)"
@@ -1208,10 +1201,8 @@ if [ "${OMG_OS_LIVE_BOOT:-0}" = "1" ] && [ -n "$OMG_WINDOWS" ]; then
             assert_contains "COM1 log verifies real CPUID & calibrated MHz" "[SELFTEST] CPU:" "$ser_log"
             assert_contains "COM1 log verifies real PCI bus enumeration" "[SELFTEST] PCI:" "$ser_log"
             assert_contains "COM1 log verifies PIT preemptive ticks" "[SELFTEST] PIT ticks=" "$ser_log"
-            assert_contains "COM1 log verifies OMG-VM fib.omg -> fib(15) = 610" "[SELFTEST] OMG-VM fib.omg (rc=0) -> fib(15) = 610" "$ser_log"
-            assert_contains "COM1 log verifies OMG-VM 2.0 sysinfo.omg (rc=0)" "[SELFTEST] OMG-VM sysinfo.omg (rc=0)" "$ser_log"
             assert_contains "COM1 log verifies Sound Blaster 16 ISA DMA presence" "[SELFTEST] SB16: present=1" "$ser_log"
-            assert_contains "COM1 log verifies Desktop ready" "[OMG-OS] Desktop ready" "$ser_log"
+            assert_contains "COM1 log verifies the console" "[OMG-OS] Console ready" "$ser_log"
         else
             fail "VirtualBox headless boot produced COM1 serial log" "$vbox_out"
         fi
