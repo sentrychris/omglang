@@ -1124,9 +1124,7 @@ suite is under [What has been run](#what-has-been-run).
   array has no holes, a string counts characters and not UTF-16
   units, and dates are in UTC. A proxy of a function traps calls and
   `new` only. `eval` runs its text at the top level and does not see
-  the variables of the function that calls it. A `let` at the top of a
-  script (not of a module) can be read before its line, and is
-  undefined then; an error is known by its line, not by its column.
+  the variables of the function that calls it. An error is known by its line, not by its column.
   Setting `arguments[0]` does not change the parameter. Many programs that
   the standard calls wrong are run all the same.
 - **For scripts in a page**: no canvas, WebSocket, workers, service
