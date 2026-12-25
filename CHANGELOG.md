@@ -33,7 +33,10 @@ requests have the rest.
 - [The shell of the desktop](tools/desktop/README.md#the-shell): a bar, a
   launcher that finds installed programs, a background, messages from
   programs, a light and a dark theme, settings in one file.
-- `tools/lib/clock.omg`: the date and the time where the user is.
+- [A window for the settings](tools/apps/settings/README.md) of the
+  desktop, and window frames that follow theme and scale.
+- `tools/lib/clock.omg`: the date and the time where the user is, with
+  the time zones of the world built in.
 - [`tools/ui/`](tools/ui/README.md): a toolkit for programs with a
   window, from buttons to dialogs, and a text editor made with it.
 - [`tools/init/`](tools/init/README.md): the first program of OMG OS,

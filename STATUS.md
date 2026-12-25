@@ -96,7 +96,7 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Drawing library (fonts, shapes, pictures) | 3 | `draw` suite: kerning against HarfBuzz, letters against FreeType. No hinting, no right to left |
 | Shell of the new desktop | 3 | `desktop-shell` suite: six scripted users who read what a screen reader would. On OMG OS by hand, not in its suite yet |
 | Toolkit for programs with a window | 3 | `ui` suite: events in, pictures and spoken text out, at two scales; the shell and the editor are made of it. No right to left, no input methods |
-| Text editor | 3 | `edit` suite, without a screen |
+| Text editor, settings | 3 | `edit` and `settings` suites, without a screen |
 | Window server of the new desktop | 3 | Runs the web browser, OMG-DOOM, the Game Boy emulator and the video player side by side; `desktop` suite with a scripted user and random requests. On Linux in a window; on OMG OS by hand, not in its suite yet |
 | First program and services of OMG OS | 2 | `init` suite on Linux: order, crashes, logs, nonsense requests; started by the kernel of OMG OS by hand, not in its suite yet |
 | Web browser, JavaScript engine, TLS | 3 | 77 checks offline against reference vectors, 5,117 questions of Project Wycheproof, Node and Chromium. The cryptography has had no outside review; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets |

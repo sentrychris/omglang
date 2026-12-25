@@ -29,10 +29,10 @@ and waiting for its pull request. Finished items move to
 
 | Lane | Now | Then |
 | ---- | --- | ---- |
-| L | L25, L26 | L8, L10 |
+| L | L25, L26, L27 | L8, L10 |
 | K | K5, K14, K16, K17 and most of K18, finished, a pull request each; K19 | K20 |
 | D | K6, K10 and K15, finished; K9 (four more parts); K22; K23 | K7 |
-| G | G5; G6; G8; G11; G12 finished | G7, G10 |
+| G | G5; G6; G10; G8, G12 and the first part of G11 finished | G7 |
 | T | | T11 |
 
 ## Language
@@ -51,8 +51,9 @@ and waiting for its pull request. Finished items move to
 | L18 | M | open | **Shared libraries from a normal Linux build.** `ffi_open` works only with `--target c` there |
 | L22 | S | open | **Memory after a caught error.** The values that an expression was working with when it raised stay in memory, and in C builds also the variables of the procs that were left |
 | L23 | S | open | **sin, cos and tan of large numbers** lose digits on x86-64: seven are right at 10^12 |
-| L25 | S | next | **Directories and links.** Nothing can remove a directory, and a program cannot tell a link from what it leads to, so it cannot delete a folder safely. The file manager (G7) and `/bin/init` need both; also how much room a disk has left |
+| L25 | S | next | **Directories and links.** Nothing can remove a directory, and a program cannot tell a link from what it leads to, so it cannot delete a folder safely. The file manager (G7) and `/bin/init` need both |
 | L26 | S | next | **A program's own name.** The runtime tells every sound server that it is called "OMG", so a list of volumes cannot say which program is which, and tells the window server nothing, so the shell has to guess which program a window belongs to |
+| L27 | S | open | **Three calls that programs miss**: ending another process by its number, how full a disk is, and the folder that a program was started in |
 | L24 | S | open | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own |
 
 ## OMG OS
@@ -67,7 +68,7 @@ and waiting for its pull request. Finished items move to
 | K16 | M | finished, after K5 | **Programs start programs.** `fork`, `execve`, `wait4`, `pipe2`, `dup2`, `kill` and the signals the runtime uses. Room for more than 14 tasks. Done when `subprocess`, `fork` and `pty_spawn` work on OMG OS with the checks of `tests/builtins.sh` |
 | K17 | M | finished for programs of the same machine, after K16; the network's with K9 | **Sockets between programs, and `poll`** over sockets, pipes, terminals and the console. Done when the window server (G1) runs on OMG OS and a second program connects to it |
 | K18 | M | finished without sound and whole disks, after K16 | **Devices as files.** The screen (size, and write at an offset), keyboard and mouse events, sound, pseudo-terminals, `null`, `random`, and whole disks for the installer. With Linux's names and formats where the runtime or a program already expects them |
-| K19 | S | taken | **What the system is doing, as files.** `/proc` with the few files that a system monitor and `ps` read, in Linux's format, so that G8 can be written on Linux. The kernel's log too |
+| K19 | S | taken | **What the system is doing, as files.** `/proc` with the files that a system monitor and `ps` read, in Linux's format, and the kernel's log. Done when the monitor of G8 shows the processes of OMG OS and ends one of them, and `monitor_test FOLDER --real` passes there; the second part needs L27 |
 | K20 | L | after K5 | **More than one file system.** A table of mounts, GPT and MBR partitions, and FAT32, which UEFI and USB sticks need. Done when the OS mounts a FAT32 disk made on Linux, changes it, and `fsck.fat` finds nothing wrong |
 | K21 | M | after K16 | **Users and permissions.** An owner for each process and file (OMGFS 2 stores a mode but no owner, so decide this before anyone has a disk worth keeping), and checks on every call. Done when a program of one user cannot read a private file of another |
 
@@ -97,9 +98,9 @@ server, types and clicks, and compares pictures.
 | G5 | M | taken | **A command shell.** Pipes, redirection, background jobs, history, completion, scripts. Done when pipelines of the programs in `tools/unix/` print the same as under `sh`, on Linux and, with K16, on OMG OS |
 | G6 | M | next | **Terminal.** A terminal emulator on `pty_spawn` with colours, scrolling back, selection and resizing. Done when `tools/nano.omg` works in it |
 | G7 | M | open | **Files.** Folders, copy, move, delete to a bin, search, and opening a file with the right program |
-| G8 | M | taken | **System monitor and log viewer.** Reads `/proc`, so it works on Linux today and on OMG OS with K19 |
-| G10 | S | open | **Picture viewer and calculator** |
-| G11 | M | taken | **Settings.** A window for what is in `~/.config/omg/desktop.toml` today, and for what the window server does not take from there yet: the keyboard layout, the theme and the scale of title bars and pointers. Date and time zone, sound with G12; network with K24, users with K21 |
+| G8 | M | finished, next to merge | **System monitor and log viewer.** Reads `/proc`, so it works on Linux today and on OMG OS with K19 |
+| G10 | S | taken | **Picture viewer and calculator** |
+| G11 | M | first part finished | **Settings.** There is a window for look, keyboard, shortcuts, clock and time zone. To come: sound with G12, the network with K24, users with K21, setting the date |
 | G14 | S | after G7 | **Dragging files** from one program to another, on the window server and in the toolkit |
 | G15 | S | open | **Dead keys and more layouts** in the window server: `´` and `e` make `é` |
 | G12 | M | finished, next to merge | **The sound server.** Answers the PulseAudio commands that the runtime sends, mixes several programs, volume for each. Done when the sound checks of `tests/video.sh` pass against it |
