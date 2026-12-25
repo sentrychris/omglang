@@ -12,6 +12,7 @@ so they look and work alike.
 | [`installer/`](installer/README.md) | puts OMG OS on a disk, on OMG OS itself |
 | [`settings/`](settings/README.md) | the settings of the desktop: look, keyboard, date and time, sound |
 | [`files/`](files/README.md) | a file manager: folders, a bin, a search, and what opens which file |
+| [`help/`](help/README.md) | the help: guides, and a page for each program and each command |
 | [`logs/`](logs/README.md) | a log viewer, which shows new lines as they come |
 | [`monitor/`](monitor/README.md) | a system monitor: processes, processors, memory, network, disks |
 | [`space/`](space/README.md) | what takes room on a disk, and the bin |
