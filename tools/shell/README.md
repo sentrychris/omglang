@@ -66,8 +66,8 @@ goes on in the next line.
 - Built in: `.` `:` `[` `alias` `bg` `break` `cd` `command` `continue`
   `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts` `hash`
   `history` `jobs` `kill` `local` `printf` `pwd` `read` `readonly`
-  `return` `set` `shift` `test` `trap` `true` `type` `unalias` `unset`
-  `wait`.
+  `return` `set` `shift` `test` `trap` `true` `type` `umask` `unalias`
+  `unset` `wait`.
 
 ## What is missing
 
@@ -75,18 +75,21 @@ goes on in the next line.
   pipes between them (K16 in the [backlog](../../BACKLOG.md)). Until
   then this runs on Linux only. It does not run on Windows, and on
   macOS it is not tested.
-- **Descriptors above 2 stay in the shell.** `exec 3>file; echo a >&3`
-  works, but a program does not get descriptor 3, and neither does a
-  part of a script that runs beside the rest, such as the `{ …; }` in
-  `{ echo a >&3; } | sort`. It ends with "Bad file descriptor". `zgrep`
-  and `xzdiff` are scripts that need this.
+- **A descriptor that the shell was started with stays open** until it
+  ends, also after `exec 3>&-`, though neither the script nor the
+  programs it starts can use it any more. Whoever reads the other end of
+  a pipe there waits until the shell has ended. A program for which 0, 1
+  or 2 is closed (`>&-`) gets `/dev/null` instead.
 - **No Ctrl-Z**: a job cannot be halted and continued, only started in
   the background.
 - `trap` takes every signal, but only the commands for `EXIT`, `INT` and
   `TERM` are ever run; a `HUP` ends the shell without them. The shell
   cannot tell `INT` from `TERM`: when both have a trap, the one for `INT`
-  is run.
-- No `umask`, `ulimit`, `times`, `fc`, and no `!!`.
+  is run. `trap '' INT` protects the shell only: a program that it starts
+  can still be stopped with Ctrl-C.
+- `exec program` does not replace the shell. It waits for the program and
+  ends with its status.
+- No `ulimit`, `times`, `fc`, and no `!!`.
 
 ## How it works
 
@@ -121,7 +124,7 @@ owner can read; above 100,000 bytes in a file with a random name in
 ## How it is tested
 
 `tests/run.sh shell`. Every test script also runs in `dash`, and both
-must print the same and end with the same status: 253 scripts written by
+must print the same and end with the same status: 291 scripts written by
 hand, 25 pipelines of the programs in [`../unix/`](../unix/), and 500
 made up from a seed. Then a program types at it on a terminal and looks
 at the screen. See [`tests/shell/README.md`](../../tests/shell/README.md).

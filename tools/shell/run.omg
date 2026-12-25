@@ -106,20 +106,38 @@ proc stream_option(sh, fd) {
     if e.kind == "own" and e.n == fd {
         return none
     }
-    if e.kind == "null" or e.kind == "memory" {
-        return "null"
-    }
     if e.kind == "pipe" {
         return "pipe"
     }
+    return handle_for(sh, e) ?? "null"
+}
+
+# A handle that a child can have, or none.
+proc handle_for(sh, e) {
     if e.kind == "text" {
         # From here on others read it as well: make it a real pipe.
         e.h := feeder(sh, e.bytes[e.at:])
         e.kind := "file"
         e.bytes := none
-        return e.h
     }
-    return streams.handle_of(e) ?? "null"
+    return streams.handle_of(e)
+}
+
+# The descriptors above 2 of a child. It has those that this process was
+# started with unless it is told otherwise.
+proc more_options(sh) {
+    alloc out := {}
+    for fd in 3..streams.MOST {
+        alloc e := sh.fds[fd]
+        if e == none {
+            if streams.INHERITED[fd] {
+                out["" + fd] := none
+            }
+        } elif not (e.kind == "own" and e.n == fd) {
+            out["" + fd] := handle_for(sh, e)
+        }
+    }
+    return out
 }
 
 alloc ENOEXEC := 8
@@ -132,6 +150,7 @@ proc start(sh, argv, extra, text) {
     for k, v in extra {
         options.env[k] := v
     }
+    options.fds := more_options(sh)        # may turn a text into a pipe
     alloc in_text := none
     alloc e := sh.fds[0]
     if text and e != none and e.kind == "text" and length(e.bytes) - e.at <= ROOM {
@@ -280,7 +299,8 @@ proc open_file(sh, r, name) {
 # or false after a mistake.
 proc open_one(sh, r) {
     if r.op == "<<" {
-        return streams.of_text(expand.text_of(sh, r.word))
+        alloc text := expand.text_of(sh, r.word)
+        return sh.jump == "" ? streams.of_text(text) : false
     }
     alloc name := expand.text_of(sh, r.word)
     if sh.jump != "" {
@@ -379,6 +399,13 @@ proc kind_of(sh, node) {
     if node.t != "simple" {
         return "part"
     }
+    for r in node.redirs {
+        # `program 3>&1 | ...`: descriptor 3 is the pipe, which is only made
+        # when the program starts. A process of ours has it already.
+        if r.fd > 2 and r.op == ">&" {
+            return "part"
+        }
+    }
     if length(node.words) == 0 {
         return "prompt"
     }
@@ -393,8 +420,9 @@ proc kind_of(sh, node) {
         }
         alloc c := state.copy_of(sh)
         alloc argv := []
-        c.fds[2] := none
+        streams.put(c.fds, 2, none)
         expand.add_fields(c, node.words[0], argv)
+        end_copy(sh, c)
         if c.jump != "" {
             return "prompt"                # it will say what is wrong
         }
@@ -510,7 +538,8 @@ proc run_words(sh, node, argv, functions) {
         }
         return none
     }
-    alloc before := assign(sh, node, not special)
+    # For the program that exec starts they are as for any other.
+    alloc before := assign(sh, node, not special or (name == "exec" and length(argv) > 1))
     if before == none {
         undo(sh, old)
         return none
@@ -631,6 +660,9 @@ proc substitute(sh, part) {
 # What a copy leaves behind.
 proc end_copy(sh, c) {
     streams.release_all(c.fds)
+    if c.mask != sh.mask {
+        umask(sh.mask)
+    }
     for job in c.jobs {
         for one in job.processes {
             append(sh.helpers, one[0])
@@ -875,10 +907,17 @@ proc job_status(job) {
 proc wait_for_job(sh, job) {
     for one in job.processes {
         loop one[2] == none {
-            # With a trap or at a terminal, Ctrl-C ends the waiting.
+            # With a trap or at a terminal, a signal ends the waiting, also
+            # when the script goes on after its trap.
             one[2] := process_wait(one[0], sh.watch ? 50 : -1)
-            if one[2] == none and check_signals(sh) {
-                return 130
+            if one[2] == none {
+                alloc ran := sh.traps_run
+                if check_signals(sh) {
+                    return 130
+                }
+                if sh.traps_run != ran {
+                    return has_key(sh.traps, "INT") ? 130 : 143
+                }
             }
         }
     }
@@ -914,6 +953,14 @@ proc find_job(sh, text) {
     return none
 }
 
+# For fg and bg, where the % can be left out.
+proc job_named(sh, name) {
+    if name == "" {
+        return none
+    }
+    return find_job(sh, name[0] == "%" ? name : "%" + name)
+}
+
 proc job_line(sh, job) {
     alloc n := length(sh.jobs)
     alloc mark := " "
@@ -945,8 +992,8 @@ proc wait(sh, argv) {
     if length(argv) == 1 {
         for job in sh.jobs {
             alloc status := wait_for_job(sh, job)
-            if sh.jump != "" or status == 130 and job_status(job) == none {
-                return 130
+            if sh.jump != "" or job_status(job) == none {
+                return status
             }
         }
         sh.jobs := []
@@ -981,7 +1028,7 @@ proc wait(sh, argv) {
 # the input it was started with.
 proc fg(sh, argv) {
     alloc name := length(argv) > 1 ? argv[1] : "%%"
-    alloc job := find_job(sh, name[0] == "%" ? name : "%" + name)
+    alloc job := job_named(sh, name)
     if job == none {
         return builtins.wrong(sh, argv, f"{name}: no such job")
     }
@@ -995,7 +1042,7 @@ proc fg(sh, argv) {
 
 proc bg(sh, argv) {
     alloc name := length(argv) > 1 ? argv[1] : "%%"
-    if find_job(sh, name[0] == "%" ? name : "%" + name) == none {
+    if job_named(sh, name) == none {
         return builtins.wrong(sh, argv, f"{name}: no such job")
     }
     return 0                               # it is running
@@ -1070,9 +1117,12 @@ proc kill(sh, argv) {
             alloc minus := job.group ? "-" : ""
             pids := [minus + one[1] for one in job.processes if one[2] == none]
         }
-        if job != none and not job.group and (signal == "TERM" or signal == "KILL") {
+        if length(pids) > 0 and job != none and not job.group and (signal == "TERM" or signal == "KILL") {
             stop_job(job, signal == "KILL")
-        } elif length(pids) > 0 and not send(sh, signal, pids) {
+        } elif length(pids) == 0 {
+            builtins.wrong(sh, argv, f"{word}: No such process")
+            status := 1
+        } elif not send(sh, signal, pids) {
             if job != none and (signal == "TERM" or signal == "KILL") {
                 stop_job(job, signal == "KILL")
             } else {
@@ -1105,6 +1155,7 @@ proc check_signals(sh) {
     if text != none {
         if text != "" {
             alloc status := sh.status
+            sh.traps_run += 1
             run_text(sh, text)
             if sh.jump == "" {
                 sh.status := status
@@ -1141,7 +1192,8 @@ proc run_text(sh, text) {
 }
 
 proc run_parser(sh, p) {
-    sh.status := 0
+    # The first command still sees the $? of the one before.
+    alloc ran := false
     loop sh.jump == "" {
         alloc node := none
         try {
@@ -1151,11 +1203,15 @@ proc run_parser(sh, p) {
             return none
         }
         if node == none {
+            if not ran {
+                sh.status := 0
+            }
             return none
         }
         if sh.opts.n and not sh.at_terminal {
             continue
         }
+        ran := true
         run(sh, node)
     }
 }
@@ -1172,7 +1228,6 @@ proc wrong_syntax(sh, err) {
 
 proc eval_builtin(sh, argv) {
     alloc line := sh.line
-    alloc before := sh.status
     run_text(sh, list_join(argv[1:], " "))
     sh.line := line
     return none
@@ -1212,13 +1267,12 @@ proc source(sh, argv) {
     if length(argv) > 2 {
         sh.params := argv[2:]
     }
+    # `return` ends the file. `local` is about the function around it.
     sh.calls += 1
-    append(sh.locals, {})
     run_text(sh, text)
     if sh.jump == "return" {
         sh.jump := ""
     }
-    list_pop(sh.locals)
     sh.calls -= 1
     sh.line := line
     if length(argv) > 2 {
@@ -1388,7 +1442,7 @@ alloc TABLE := {
     "[": builtins.test, "test": builtins.test, "echo": builtins.echo, "printf": builtins.printf,
     "cd": builtins.cd, "pwd": builtins.pwd, "read": builtins.read, "getopts": builtins.getopts,
     "export": builtins.export, "readonly": builtins.readonly, "unset": builtins.unset,
-    "local": builtins.local, "set": builtins.set_builtin, "shift": builtins.shift,
+    "local": builtins.local, "set": builtins.set_builtin, "shift": builtins.shift, "umask": builtins.umask_builtin,
     "alias": builtins.alias, "unalias": builtins.unalias, "trap": builtins.trap,
     "hash": nothing, "eval": eval_builtin, ".": source, "exec": exec_builtin,
     "exit": exit_builtin, "return": return_builtin, "break": leave_loop, "continue": leave_loop,
@@ -1457,7 +1511,9 @@ proc run_for(sh, node) {
             }
         }
     }
-    sh.status := 0
+    if length(values) == 0 {
+        sh.status := 0
+    }
     sh.loops += 1
     for value in values[:] {
         if not expand.set(sh, node.name, value) {
@@ -1476,8 +1532,8 @@ proc run_case(sh, node) {
     if sh.jump != "" {
         return none
     }
-    sh.status := 0
     alloc go := false
+    alloc ran := false
     for arm in node.arms {
         if not go {
             for word in arm.patterns {
@@ -1492,11 +1548,17 @@ proc run_case(sh, node) {
             }
         }
         if go {
-            run(sh, arm.body)
+            if arm.body.t != "seq" or length(arm.body.items) > 0 {
+                ran := true
+                run(sh, arm.body)
+            }
             if not arm.next or sh.jump != "" {
-                return none
+                break
             }
         }
+    }
+    if not ran {
+        sh.status := 0
     }
 }
 
