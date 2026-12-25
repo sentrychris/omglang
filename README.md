@@ -98,7 +98,7 @@ C compiler, no linker and no other language involved.
 | Build for the other system (`--target`)      | ✓ | ✓ | ✓ |
 | Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`), so the games run | ✓ | ✓ | ✓ |
 | Pseudo-terminals and `fork` (`pty_*`, `fork`) | ✓ | raise a catchable `ValueError` | ✓ |
-| Native C FFI (`ffi_*`, `std/ffi`)            | ✓ via `--target c` (static ELF: memory ops & callbacks) | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ (`--target c`) |
+| Native C FFI (`ffi_*`, `std/ffi`)            | ✓, with the C library of the system | ✓ (`bin\omg.exe`, `--build`, `--target c`) | ✓ (`--target c`) |
 
 OMG writes x86-64 machine code for Linux and Windows itself. Anywhere
 else it goes through C: `omg` there is built from one generated C file
@@ -1107,8 +1107,8 @@ Always available, no import needed.
 | `env_get(name)`                | value of environment variable `name` as a string, or `none` if unset |
 | `interrupted()`                | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
 | `executable_path()`            | path of the native OMG executable running the program, or `false` where there is none (in the browser) |
-| **Native C FFI**               | (10 builtins: zero-`libffi` dynamic C calls & 64-slot static callback trampolines; full on Windows x64, VM, and `--target c` on all OSes; static Linux ELF supports memory ops & callbacks while `ffi_open` raises `ValueError`; JS raises `ValueError`; see `std/ffi`) |
-| `ffi_open(path)`               | load a shared library (`.dll` via `LoadLibraryW`, `.so`/`.dylib` via `dlopen` on POSIX `--target c`); returns handle |
+| **Native C FFI**               | (10 builtins: zero-`libffi` dynamic C calls & 64-slot static callback trampolines; full on Windows, Linux and macOS; on Linux not on the VM; JS raises `ValueError`; see `std/ffi`) |
+| `ffi_open(path)`               | load a shared library (`.dll` via `LoadLibraryW`, `.so`/`.dylib` via `dlopen` on Linux and macOS); returns handle |
 | `ffi_sym(lib, name)`           | resolve an exported C symbol address (`GetProcAddress` / `dlsym`) as an int pointer |
 | `ffi_call(fn_ptr, sig, args)`  | call a C function with up to 6 typed args (`sig` = `"<ret>:<t0>,..."` with `void`, `i8`..`u64`, `f32`, `f64`, `ptr` [`none` → `NULL`, bytes → zero-copy `uint8_t*`], `str`) |
 | `ffi_close(lib)`               | unload a shared library (`FreeLibrary` / `dlclose`)   |

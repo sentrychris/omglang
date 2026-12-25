@@ -76,6 +76,8 @@ alloc SYS_ACCEPT4 := 288
 alloc SYS_SIGNALFD4 := 289
 alloc SYS_PIPE2 := 293
 alloc SYS_GETRANDOM := 318
+alloc SYS_MEMFD_CREATE := 319
+alloc SYS_EXECVEAT := 322
 
 alloc ENOENT := 2
 alloc EINTR := 4
@@ -144,8 +146,16 @@ proc os_leave() {
     return 0
 }
 
+alloc os_has_libraries := 0
+
 proc os_exit(code) {
     os_leave()
+    if os_has_libraries {
+        # What the libraries have still to write or to put back. Only once:
+        # that may call a proc of this program, which may fail.
+        os_has_libraries := 0
+        os_libc(LIBC_EXIT, code, 0)
+    }
     os_sys1(SYS_EXIT_GROUP, code)
     return 0
 }
@@ -699,6 +709,21 @@ proc os_cstr_len(p) {
         n := n + 1
     }
     return n
+}
+
+# Become the program whose ELF file these n bytes are, with the arguments
+# and the environment of this one. Returns only on failure.
+proc os_exec_image(p, n) {
+    alloc fd := os_sys2(SYS_MEMFD_CREATE, "omg program" + S_DATA, 1)     # closed by the exec
+    if fd < 0 {
+        return fd
+    }
+    if os_write_all(fd, p, n) == 0 {
+        os_leave()
+        __syscall(SYS_EXECVEAT, fd, "" + S_DATA, os_argv, os_envp, 4096, 0)   # AT_EMPTY_PATH
+    }
+    os_sys1(SYS_CLOSE, fd)
+    return -1
 }
 
 # Replace this process with the program argv[0], looked for along PATH
@@ -3993,21 +4018,68 @@ proc os_snd_close() {
 }
 
 # --- native C FFI ------------------------------------------------------------
-# Static Linux ELF binaries have no dynamic linker; ffi_open / ffi_sym report
-# -1 so the caller raises a clear ValueError pointing to `--target c`.
-# Raw heap allocation works directly via rt_alloc with a 16-byte size header
+# A program that uses ffi_open or ffi_sym was started by the system's dynamic
+# linker (see "Shared libraries" in native-x64.omg), which left the addresses
+# of these procs of the C library in __sym("libraries"). In every other
+# program, omg itself and its interpreter among them, they are 0: -1 then
+# tells the caller to say so. Raw heap allocation works directly via rt_alloc with a 16-byte size header
 # to preserve 16-byte alignment for C structs.
 
+alloc LIBC_DLOPEN := 0
+alloc LIBC_DLSYM := 1
+alloc LIBC_DLCLOSE := 2
+alloc LIBC_DLERROR := 3
+alloc LIBC_EXIT := 4
+
+# Call one of them with two words. -1 when there is no C library here.
+proc os_libc(which, a, b) {
+    alloc fn := __peek64(__sym("libraries") + which * 8)
+    if fn == 0 {
+        return -1
+    }
+    return os_c_call(fn, a, b, 0)
+}
+
+# Call the C function at `fn` with up to three words.
+proc os_c_call(fn, a, b, c) {
+    alloc words := rt_alloc(144)
+    __memset(words, 0, 144)
+    __poke64(words + 48, a)
+    __poke64(words + 56, b)
+    __poke64(words + 64, c)
+    alloc r := __ffi_call(fn, words, words + 96, 0)
+    rt_free(words, 144)
+    return r
+}
+
 proc os_ffi_open(path) {
-    return -1
+    alloc h := os_libc(LIBC_DLOPEN, path + S_DATA, 2)     # RTLD_NOW
+    if h != 0 and h != -1 and os_has_libraries == 0 {
+        os_has_libraries := 1
+        # What C code prints goes out line by line, like what `emit` does,
+        # so that the two stay in order in a file or a pipe as well.
+        alloc out := os_libc(LIBC_DLSYM, 0, "stdout" + S_DATA)
+        alloc set := os_libc(LIBC_DLSYM, 0, "setvbuf" + S_DATA)
+        if out != 0 and set != 0 {
+            os_c_call(set, __peek64(out), 0, 1)     # _IOLBF
+        }
+    }
+    return h
 }
 
 proc os_ffi_sym(lib, name) {
-    return -1
+    return os_libc(LIBC_DLSYM, lib, name + S_DATA)
 }
 
 proc os_ffi_close(lib) {
+    os_libc(LIBC_DLCLOSE, lib, 0)
     return 0
+}
+
+# Why the last os_ffi_open failed, as a C string, or 0.
+proc os_ffi_why() {
+    alloc p := os_libc(LIBC_DLERROR, 0, 0)
+    return p == -1 ? 0 : p
 }
 
 proc os_ffi_alloc(size) {
