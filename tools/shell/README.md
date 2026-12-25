@@ -1,0 +1,131 @@
+# The command shell
+
+A shell for [OMG OS](../os/), written in OMG: commands from a terminal
+or from a script, pipes, redirection, background jobs, history and
+completion. It is an ordinary program, without raw mode, and runs on
+Linux today. OMG OS cannot run it yet, see [what is
+missing](#what-is-missing).
+
+```sh
+bin/omg --build tools/shell/shell.omg shell
+
+./shell                                   # commands from the terminal
+./shell script.sh one two                 # a script with two arguments
+./shell -c 'ls | sort | head -n 3'
+```
+
+Build it for daily use. Interpreted it works too, but takes over a
+second to start, and starts itself again for some parts of a script.
+
+It understands the language of `sh` as POSIX describes it, so scripts
+written for `sh` run in it. bash's additions (`[[ ]]`, arrays, `<( )`,
+`<<<`, `function`, `${x:1:2}`) are not part of that and are mistakes
+here.
+
+## At the terminal
+
+| Key | |
+| --- | --- |
+| Tab | Completes commands, files, `$variables` and `~users`. Tab again lists the choices. |
+| Up, Down; Ctrl-P, Ctrl-N | Older and newer commands |
+| Ctrl-R | Search the history while typing; again for the one before |
+| Left, Right; Ctrl-B, Ctrl-F | One character; with Ctrl or Alt one word |
+| Home, End; Ctrl-A, Ctrl-E | Start and end of the line |
+| Ctrl-W, Ctrl-U, Ctrl-K | Cut a word, to the start, to the end |
+| Ctrl-Y | Put it back |
+| Ctrl-L | Clear the screen |
+| Ctrl-C | Drop the line, or stop the running program |
+| Ctrl-D | On an empty line: leave |
+
+A line may be longer than the screen, and pasted text is not run before
+you press Enter. An unfinished command (`for x in a b`, an open quote)
+goes on in the next line.
+
+- **History** is kept in `$HISTFILE`, `~/.omg_shell_history` if that is
+  not set, which only you can read. The last `$HISTSIZE` commands stay,
+  2,000 without it. `history` lists them, `history 10` the last ten. A
+  line that starts with a blank is not kept.
+- **The prompt** is `PS1`, and `PS2` for the lines that follow, with
+  `$variables` and `$(commands)` in them.
+- **At the start** the shell reads the file that `$ENV` names, or
+  `~/.shellrc`. Aliases go there.
+- **Jobs**: `command &` runs in the background. `jobs` lists them, `fg`
+  waits for one in the foreground, `kill %1` ends one.
+
+## What it can do
+
+- `|`, `&&`, `||`, `;`, `&`, `!`, `( )`, `{ }`, `if`, `while`, `until`,
+  `for`, `case`, functions with `local`.
+- `<`, `>`, `>>`, `<>`, `>|`, `2>&1`, `<&-` and here-documents, on
+  descriptors 0 to 9.
+- `$x` and the whole family of `${x:-word}`, `${x#pattern}`, `${#x}`;
+  `$(command)`, `` `command` ``, `$((sums))` with 64 bits and all
+  operators of C; `*`, `?`, `[a-z]`, `[[:alpha:]]`; `~`.
+- `set -e`, `-u`, `-x`, `-f`, `-n`, `-v`, `-a`, `-C`; `trap` for `EXIT`,
+  `INT` and `TERM`.
+- Built in: `.` `:` `[` `alias` `bg` `break` `cd` `command` `continue`
+  `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts` `hash`
+  `history` `jobs` `kill` `local` `printf` `pwd` `read` `readonly`
+  `return` `set` `shift` `test` `trap` `true` `type` `unalias` `unset`
+  `wait`.
+
+## What is missing
+
+- **OMG OS** has no way yet to start a program from another one with
+  pipes between them (K16 in the [backlog](../../BACKLOG.md)). Until
+  then this runs on Linux only. It does not run on Windows, and on
+  macOS it is not tested.
+- **Descriptors above 2 stay in the shell.** `exec 3>file; echo a >&3`
+  works, but a program does not get descriptor 3, and neither does a
+  part of a script that runs beside the rest, such as the `{ …; }` in
+  `{ echo a >&3; } | sort`. It ends with "Bad file descriptor". `zgrep`
+  and `xzdiff` are scripts that need this.
+- **No Ctrl-Z**: a job cannot be halted and continued, only started in
+  the background.
+- `trap` takes every signal, but only the commands for `EXIT`, `INT` and
+  `TERM` are ever run; a `HUP` ends the shell without them. The shell
+  cannot tell `INT` from `TERM`: when both have a trap, the one for `INT`
+  is run.
+- No `umask`, `ulimit`, `times`, `fc`, and no `!!`.
+
+## How it works
+
+There is no `fork()` in OMG, and OMG OS may never have one. So a part of
+a script that must run beside the rest (`{ …; } | …`, `( … ) &`) runs in
+a second process of this same program. It gets the text of that part
+together with the variables, functions, options and streams it needs.
+Everything else stays in one process: `( … )` in the foreground works on
+a copy of the variables, and `$(echo …)` with built-in commands starts
+nothing at all.
+
+The copy travels in the environment of the new process, which only its
+owner can read; above 100,000 bytes in a file with a random name in
+`$TMPDIR` that nobody else can open and that the reader removes.
+
+| File | What is in it |
+| ---- | ------------- |
+| `shell.omg` | The command line, scripts, the parts that run in a process of their own |
+| `syntax.omg` | Text to a tree of commands and words |
+| `expand.omg` | Variables, and words to arguments: `$x`, fields, `~` |
+| `pattern.omg` | `*`, `?` and `[ ]`, for file names and `case` |
+| `arith.omg` | `$(( ))` |
+| `run.omg` | Runs the tree: pipes, redirection, jobs, traps |
+| `builtins.omg` | `echo`, `test`, `read`, `printf` and the others that need nothing from `run.omg` |
+| `numbers.omg` | Exact `%f`, `%e` and `%g` for `printf` |
+| `streams.omg` | The table of descriptors |
+| `state.omg` | Everything the shell knows, and how it is copied and packed |
+| `terminal.omg` | A session at a terminal: prompts, history, messages about jobs |
+| `line.omg` | Editing a line |
+| `complete.omg` | What Tab offers |
+
+## How it is tested
+
+`tests/run.sh shell`. Every test script also runs in `dash`, and both
+must print the same and end with the same status: 253 scripts written by
+hand, 25 pipelines of the programs in [`../unix/`](../unix/), and 500
+made up from a seed. Then a program types at it on a terminal and looks
+at the screen. See [`tests/shell/README.md`](../../tests/shell/README.md).
+
+Measured on 2026-12-25 on a cloud machine: it starts in 0.75 ms (dash:
+1.5 ms), and a loop that counts to 100,000 takes 1.5 to 2.4 seconds, 10
+to 14 times as long as in dash.
