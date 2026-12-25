@@ -803,9 +803,12 @@ can be set aside and taken up again. An exception is an OMG error
 that `exec`'s caller catches and hands to the nearest `try`.
 
 What the language has: ES2017 and most of what came after, among it
-modules with `import()`, `import.meta` and `await` outside of functions, classes with fields and `super`, destructuring,
-spread, template literals and tagged ones, generators, `async` and
-`await`, `for await`, optional chaining, `??`, getters and setters,
+modules with `import()`, `import.meta` and `await` outside of functions,
+classes with fields, private names, static blocks and `super`,
+destructuring, spread, template literals and tagged ones, generators
+(also asynchronous ones), `async` and `await`, `for await`, the methods
+of iterators, optional chaining, `??`, getters and setters, properties
+that cannot be assigned to (which strict code is told),
 symbols, `Proxy` and `Reflect`, `Map`, `Set` and the weak ones, typed
 arrays and `DataView`, promises, `JSON`, `Date`, `with`, labelled
 statements, and regular expressions with look-behind, named groups
@@ -815,14 +818,15 @@ their own (`lib_regexp.omg`). What it does not have is listed
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `parse.omg` | 2,320 | From the text of a script to a tree. |
-| `compile.omg` | 2,510 | From the tree to code for the stack machine. |
-| `core.omg` | 5,290 | Values, objects, the loop that runs the code, the collector. |
-| `lib_base.omg` | 1,760 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
-| `lib_array.omg`, `lib_string.omg` | 3,090 | `Array`; `String`, `Number`, `Math`. |
+| `parse.omg` | 2,420 | From the text of a script to a tree. |
+| `compile.omg` | 2,790 | From the tree to code for the stack machine. |
+| `core.omg` | 6,160 | Values, objects, the loop that runs the code, the collector. |
+| `lib_base.omg` | 1,820 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
+| `lib_array.omg`, `lib_string.omg` | 3,110 | `Array`; `String`, `Number`, `Math`. |
 | `lib_regexp.omg` | 1,860 | Regular expressions. |
-| `lib_coll.omg`, `lib_typed.omg` | 1,890 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
-| `lib_promise.omg` | 750 | Promises, `async`, timers and the queue of small tasks. |
+| `lib_coll.omg`, `lib_typed.omg` | 1,870 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
+| `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
+| `lib_promise.omg` | 850 | Promises, `async`, timers and the queue of small tasks. |
 | `lib_module.omg` | 550 | Modules: which name of one is which variable of another, and the order in which they run. |
 | `engine.omg`, `run.omg` | 280 | The engine as one module to import; the command-line program. |
 
@@ -1060,7 +1064,7 @@ JavaScript engine. Nothing in it needs the network or a screen.
   Servers that offer only TLS 1.1, only RSA key exchange, or a
   certificate nobody vouches for must be refused. Skipped where
   `openssl` is not installed.
-- **The JavaScript engine**: sixteen scripts in `tests/browser/js/`,
+- **The JavaScript engine**: nineteen scripts in `tests/browser/js/`,
   run by `js/run.omg`. What each
   must print is what Node prints for the same file, byte for byte.
   One of them, `differences.js`, is the other way round: it holds
@@ -1123,6 +1127,8 @@ suite is under [What has been run](#what-has-been-run).
   the variables of the function that calls it. A `let` at the top of a
   script (not of a module) can be read before its line, and is
   undefined then; an error is known by its line, not by its column.
+  Setting `arguments[0]` does not change the parameter. Many programs that
+  the standard calls wrong are run all the same.
 - **For scripts in a page**: no canvas, WebSocket, workers, service
   workers or IndexedDB. A `MutationObserver` is never told anything,
   and custom elements are noted but not made. There is no

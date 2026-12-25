@@ -77,6 +77,8 @@ alloc N_OPTCHAIN := 30
 alloc N_NEWTARGET := 31
 alloc N_IMPORT := 32
 alloc N_META := 33
+alloc N_FIELD := 34             # made here, for the fields of a class: name or false, the variable with the key, value or false
+alloc N_PRIVATE := 35
 alloc S_EXPR := 50
 alloc S_VAR := 51
 alloc S_FUNC := 52
@@ -227,6 +229,20 @@ alloc OP_PUSHHOLES := 124
 alloc OP_GETEARLY := 125
 alloc OP_THROWEARLY := 126
 alloc OP_SETSUPEREL := 127
+alloc OP_GETPRIV := 128
+alloc OP_SETPRIV := 129
+alloc OP_THISD := 130
+alloc OP_FIELD := 131
+alloc OP_FIELDEL := 132
+alloc OP_HOME := 133
+alloc OP_TRYFIN := 134
+alloc OP_ITERGUARD := 135
+alloc OP_ITEREND := 136
+alloc OP_ITERCLOSE := 137
+alloc OP_GETAITER := 138
+alloc OP_DCALL := 139
+alloc OP_DDONE := 140
+alloc OP_ACLOSE := 141
 
 alloc BINOPS := {
     "+": 10, "-": 25, "*": 26, "/": 32, "%": 33, "**": 66,
@@ -261,6 +277,10 @@ alloc SRC := ""
 alloc KEY := ""
 alloc TEXT := false              # its bytes, for Function.prototype.toString
 alloc META := false            # the cell of import.meta in the module being compiled
+alloc PRIVATES := []           # of each class around: its private names, and what they are in objects
+alloc NCLASS := 0              # classes with private names so far
+alloc DERIVED := false         # in the constructor of a class that extends another
+alloc ASYNC_GEN := false       # in an async function*
 alloc SAVED := []              # the above, of the functions around this one
 alloc NSAVED := 0
 
@@ -799,6 +819,7 @@ alloc C_LOOP := 1              # [1, labels, breaks, continues, is a switch?]
 alloc C_TRY := 2               # [2]
 alloc C_FIN := 3               # [3, rt, rv, jumps to the finally block]
 alloc C_ENV := 4               # [4]
+alloc C_ITER := 5              # [5, register with the iterator, asynchronous?]
 alloc C_LABEL := 5             # [5, name, breaks]
 
 proc push_ctrl(entry) {
@@ -832,8 +853,41 @@ proc unwind(i) {
         alloc at := length(CODE) - 1
         append(c[3], jump(OP_JMP))
         CODE[at] := length(CODE)
+    } elif k == C_ITER {
+        close_iterator(c[1], c[2])
     }
     return true
+}
+
+# The iterator in register r is left before its end.
+proc close_iterator(r, asynchronous) {
+    if asynchronous {
+        emit3(OP_ACLOSE, r, 0)
+        emit1(OP_AWAIT)
+        return emit1(OP_POP)
+    }
+    return emit3(OP_ITERCLOSE, r, 0)
+}
+
+# What happens to the iterator in register r when an error comes: the error
+# is on the stack, and goes on once the iterator is closed.
+proc iterator_broken(r, asynchronous) {
+    if asynchronous {
+        # what goes wrong in here does not count
+        alloc kept := new_reg()
+        emit2(OP_SETR, kept)
+        emit1(OP_POP)
+        alloc wrong := jump(OP_TRY)
+        emit3(OP_ACLOSE, r, 1)
+        emit1(OP_AWAIT)
+        emit1(OP_ENDTRY)
+        patch(wrong)
+        emit1(OP_POP)
+        emit2(OP_GETR, kept)
+    } else {
+        emit3(OP_ITERCLOSE, r, 1)
+    }
+    return emit1(OP_THROW)
 }
 
 proc has_label(labels, name) {
@@ -884,7 +938,7 @@ proc do_return(value) {
     alloc crosses := false
     alloc i := NCTRL - 1
     loop i >= 0 {
-        if CTRL[i][0] == C_FIN {
+        if CTRL[i][0] == C_FIN or CTRL[i][0] == C_ITER {
             crosses := true
         }
         i := i - 1
@@ -894,6 +948,9 @@ proc do_return(value) {
             emit1(OP_RETU)
         } else {
             expr(value)
+            if ASYNC_GEN {
+                emit1(OP_AWAIT)
+            }
             emit1(OP_RET)
         }
         return true
@@ -905,6 +962,9 @@ proc do_return(value) {
         emit1(OP_UNDEF)
     } else {
         expr(value)
+        if ASYNC_GEN {
+            emit1(OP_AWAIT)
+        }
     }
     emit2(OP_SETR, RRET)
     emit1(OP_POP)
@@ -933,7 +993,7 @@ proc callee_text(n, depth) {
         return "super"
     }
     if k == N_MEMBER and depth < 4 {
-        return callee_text(n[1], depth + 1) + "." + n[2]
+        return callee_text(n[1], depth + 1) + "." + said(n[2])
     }
     if k == N_INDEX and depth < 4 {
         return callee_text(n[1], depth + 1) + "[...]"
@@ -993,7 +1053,45 @@ proc array_of(items) {
 # What `export default` gives calls itself "default", but nobody can
 # write the name it is kept under.
 proc said(name) {
-    return name == "*default*" ? "default" : name
+    return name == "*default*" ? "default" : (is_private(name) ? name[2:] : name)
+}
+
+# Private names. The parser gives #x as "@@#x". What is behind the name in an
+# object is a property that no script can name otherwise: "@@#x@5", 5 being
+# the number of the class, so that a class and the one that it extends can
+# both have an #x.
+proc is_private(name) {
+    return length(name) > 3 and name[0] == "@" and name[1] == "@" and name[2] == "#"
+}
+
+proc key_of(name) {
+    if is_private(name) {
+        alloc i := length(PRIVATES) - 1
+        loop i >= 0 {
+            if has_key(PRIVATES[i], name) {
+                return PRIVATES[i][name]
+            }
+            i := i - 1
+        }
+        fail(f"Private field '{said(name)}' must be declared in an enclosing class")
+    }
+    return name
+}
+
+# [o] -> [o.name]
+proc get_member(name) {
+    return is_private(name) ? emit2(OP_GETPRIV, kstr(key_of(name))) : emit2(OP_GETP, kstr(name))
+}
+
+# [o v] -> [v]
+proc set_member(name) {
+    return is_private(name) ? emit2(OP_SETPRIV, kstr(key_of(name))) : emit2(OP_SETP, kstr(name))
+}
+
+# In a constructor of a class that extends another, and in the arrow
+# functions in it, `this` is there after super() only.
+proc this_value() {
+    return emit1(DERIVED ? OP_THISD : OP_THIS)
 }
 
 proc expr_named(n, name) {
@@ -1023,21 +1121,27 @@ proc callee(c) {
     if k == N_MEMBER {
         if c[1][0] == N_SUPER {
             emit2(OP_GETSUPER, kstr(c[2]))
-            emit1(OP_THIS)
+            this_value()
             return true
         }
         expr(c[1])
         if c[3] {
             opt_jump(OP_OPTJ)
         }
-        emit2(OP_GETM, kstr(c[2]))
+        if is_private(c[2]) {
+            emit1(OP_DUP)
+            get_member(c[2])
+            emit1(OP_SWAP)
+        } else {
+            emit2(OP_GETM, kstr(c[2]))
+        }
         return true
     }
     if k == N_INDEX {
         if c[1][0] == N_SUPER {
             expr(c[2])
             emit1(OP_GETSUPEREL)
-            emit1(OP_THIS)
+            this_value()
             return true
         }
         expr(c[1])
@@ -1138,15 +1242,15 @@ proc update_expr(n, want) {
     if k == N_MEMBER {
         expr(t[1])
         emit1(OP_DUP)
-        emit2(OP_GETP, kstr(t[2]))
+        get_member(t[2])
         if prefix {
             emit1(op)
-            emit2(OP_SETP, kstr(t[2]))
+            set_member(t[2])
         } else {
             emit1(OP_TONUM)
             emit2(OP_SETR, tmp)
             emit1(op)
-            emit2(OP_SETP, kstr(t[2]))
+            set_member(t[2])
             emit1(OP_POP)
             emit2(OP_GETR, tmp)
         }
@@ -1198,7 +1302,7 @@ proc assign_expr(n) {
         } elif k == N_MEMBER {
             expr(t[1])
             expr(n[3])
-            emit2(OP_SETP, kstr(t[2]))
+            set_member(t[2])
         } elif k == N_INDEX {
             expr(t[1])
             expr(t[2])
@@ -1239,10 +1343,10 @@ proc assign_expr(n) {
         } elif k == N_MEMBER {
             expr(t[1])
             emit1(OP_DUP)
-            emit2(OP_GETP, kstr(t[2]))
+            get_member(t[2])
             alloc j2 := jump(jop)
             expr(n[3])
-            emit2(OP_SETP, kstr(t[2]))
+            set_member(t[2])
             alloc e2 := jump(OP_JMP)
             patch(j2)
             emit1(OP_SWAP)
@@ -1284,10 +1388,10 @@ proc assign_expr(n) {
     } elif k == N_MEMBER {
         expr(t[1])
         emit1(OP_DUP)
-        emit2(OP_GETP, kstr(t[2]))
+        get_member(t[2])
         expr(n[3])
         emit1(bop)
-        emit2(OP_SETP, kstr(t[2]))
+        set_member(t[2])
     } elif k == N_INDEX {
         expr(t[1])
         expr(t[2])
@@ -1329,7 +1433,7 @@ proc store_to(t, declaring) {
     } elif k == N_MEMBER {
         expr(t[1])
         emit1(OP_SWAP)
-        emit2(OP_SETP, kstr(t[2]))
+        set_member(t[2])
         emit1(OP_POP)
     } elif k == N_INDEX {
         expr(t[1])
@@ -1351,6 +1455,8 @@ proc store_to(t, declaring) {
         emit1(OP_GETITER)
         emit2(OP_SETR, r)
         emit1(OP_POP)
+        emit3(OP_ITERGUARD, r, 0)
+        alloc broken := length(CODE) - 1
         for el in t[1] {
             if el == false {
                 emit2(OP_ITERVAL, r)
@@ -1363,6 +1469,11 @@ proc store_to(t, declaring) {
                 store_to(el, declaring)
             }
         }
+        emit3(OP_ITERCLOSE, r, 0)
+        alloc past := jump(OP_JMP)
+        patch(broken)
+        iterator_broken(r, false)
+        patch(past)
     } elif k == N_OBJ {
         alloc seen := []
         for p in t[1] {
@@ -1388,6 +1499,15 @@ proc store_to(t, declaring) {
     return true
 }
 
+# A method of an object that names `super` has to know the object, which is
+# below it on the stack, `under` things further down.
+proc home_of(n, under) {
+    if n[0] == N_FUNC and (n[4] & 0x408) == 0x408 {
+        emit2(OP_HOME, under)
+    }
+    return true
+}
+
 proc object_expr(n) {
     emit1(OP_NEWOBJ)
     for p in n[1] {
@@ -1399,9 +1519,11 @@ proc object_expr(n) {
             expr(p[1])
             if kind == 0 {
                 expr(p[2])
+                home_of(p[2], 1)
                 emit1(OP_INITEL)
             } else {
                 emit2(OP_CLOSURE, kany(function(p[2], "")))
+                home_of(p[2], 1)
                 if kind == 1 {
                     emit1(OP_INITGETEL)
                 } else {
@@ -1410,6 +1532,7 @@ proc object_expr(n) {
             }
         } elif kind == 0 {
             expr_named(p[2], p[1])
+            home_of(p[2], 0)
             if p[1] == "__proto__" and (p[2][0] != N_ID or p[2][1] != "__proto__") {
                 emit1(OP_SETPROTO)
             } else {
@@ -1417,6 +1540,7 @@ proc object_expr(n) {
             }
         } else {
             emit2(OP_CLOSURE, kany(function(p[2], p[1])))
+            home_of(p[2], 0)
             if kind == 1 {
                 emit2(OP_INITGET, kstr(p[1]))
             } else {
@@ -1438,14 +1562,29 @@ proc class_expr(n, hint) {
         expr(n[2])
     }
     alloc inner := n[1] != ""
-    if inner {
+    alloc own := {}
+    alloc keyed := false
+    for m0 in n[3] {
+        if m0[3] {
+            keyed := keyed or m0[0] == 3
+        } elif is_private(m0[1]) and not has_key(own, m0[1]) {
+            if length(own) == 0 {
+                NCLASS := NCLASS + 1
+            }
+            own[m0[1]] := f"{m0[1]}@{NCLASS}"
+        }
+    }
+    append(PRIVATES, own)
+    if inner or keyed {
         # the class can name itself inside its body
         alloc owns := IS_ENV
         push_scope(owns)
         if owns {
             push_ctrl([C_ENV])
         }
-        declare_in(n[1], NSC - 1)
+        if inner {
+            declare_in(n[1], NSC - 1)
+        }
     }
     alloc ctor := false
     alloc ctor_at := -1
@@ -1463,15 +1602,8 @@ proc class_expr(n, hint) {
                 # static { ... }: its statements, as a block
                 st := [S_BLOCK, m[2][3], true, line]
             } else {
-                alloc target := [N_MEMBER, [N_THIS], m[1], false]
-                if m[3] {
-                    target := [N_INDEX, [N_THIS], m[1], false]
-                }
-                alloc v := m[2]
-                if v == false {
-                    v := [N_ID, "undefined"]
-                }
-                st := [S_EXPR, [N_ASSIGN, "=", target, v], line]
+                # a key that is worked out is, once, when the class is made
+                st := [S_EXPR, [N_FIELD, m[3] ? false : m[1], f"@key{mi}", m[2]], line]
             }
             if m[4] {
                 append(statics, st)
@@ -1505,6 +1637,12 @@ proc class_expr(n, hint) {
     for m2 in n[3] {
         mi := mi + 1
         alloc kind := m2[0]
+        if kind == 3 and m2[3] {
+            expr(m2[1])
+            declare_in(f"@key{mi}", NSC - 1)
+            store_plain(f"@key{mi}")
+            emit1(OP_POP)
+        }
         if kind > 2 or mi == ctor_at {
             continue
         }
@@ -1517,8 +1655,8 @@ proc class_expr(n, hint) {
             emit2(OP_CLOSURE, kany(function(m2[2], "")))
             emit2(OP_DEFMETHODEL, flags)
         } else {
-            emit2(OP_CLOSURE, kany(function(m2[2], m2[1])))
-            emit3(OP_DEFMETHOD, kstr(m2[1]), flags)
+            emit2(OP_CLOSURE, kany(function(m2[2], said(m2[1]))))
+            emit3(OP_DEFMETHOD, kstr(key_of(m2[1])), flags)
         }
     }
     if length(fields) > 0 {
@@ -1532,7 +1670,8 @@ proc class_expr(n, hint) {
         emit1(OP_STATICINIT)
     }
     emit1(OP_POP)
-    if inner {
+    list_truncate(PRIVATES, length(PRIVATES) - 1)
+    if inner or keyed {
         if SC[NSC - 1][1] {
             emit1(OP_POPENV)
             pop_ctrl()
@@ -1562,7 +1701,7 @@ proc expr(n) {
         if n[3] {
             opt_jump(OP_OPTJ)
         }
-        return emit2(OP_GETP, kstr(n[2]))
+        return get_member(n[2])
     }
     if k == N_CALL {
         return call_expr(n)
@@ -1588,7 +1727,7 @@ proc expr(n) {
         return assign_expr(n)
     }
     if k == N_THIS {
-        return emit1(OP_THIS)
+        return this_value()
     }
     if k == N_LOGICAL {
         expr(n[2])
@@ -1755,23 +1894,42 @@ proc expr(n) {
         if n[2] {
             # yield* x: yield each thing x gives
             alloc r := new_reg()
+            new_reg()    # r + 1, see DCALL
             expr(n[1])
-            emit1(OP_GETITER)
+            emit1(ASYNC_GEN ? OP_GETAITER : OP_GETITER)
             emit2(OP_SETR, r)
             emit1(OP_POP)
+            emit1(OP_UNDEF)
             alloc top := here()
-            emit3(OP_ITERNEXT, r, 0)
+            # what next(v) of the generator was given goes to x
+            emit3(OP_DCALL, r, 0)
+            alloc answered := here()
+            if ASYNC_GEN {
+                emit1(OP_AWAIT)
+            }
+            emit3(OP_DDONE, r, 0)
             alloc out := length(CODE) - 1
+            alloc told := jump(OP_TRYFIN)
             emit1(OP_YIELD)
-            emit1(OP_POP)
+            emit1(OP_ENDTRY)
             emit2(OP_JMP, top)
+            patch(told)
+            # and so does what throw(v) and return(v) were given; below it is
+            # still what was yielded
+            emit1(OP_SWAP)
+            emit1(OP_POP)
+            emit3(OP_DCALL, r, 1)
+            emit2(OP_JMP, answered)
             patch(out)
-            return emit1(OP_UNDEF)
+            return true
         }
         if n[1] == false {
             emit1(OP_UNDEF)
         } else {
             expr(n[1])
+        }
+        if ASYNC_GEN {
+            emit1(OP_AWAIT)
         }
         return emit1(OP_YIELD)
     }
@@ -1787,6 +1945,21 @@ proc expr(n) {
     }
     if k == N_NEWTARGET {
         return emit1(OP_NEWTARGET)
+    }
+    if k == N_PRIVATE {
+        return emit2(OP_CONST, kstr(key_of(n[1])))
+    }
+    if k == N_FIELD {
+        this_value()
+        if n[1] == false {
+            load_plain(n[2])
+        }
+        if n[3] == false {
+            emit1(OP_UNDEF)
+        } else {
+            expr_named(n[3], n[1] == false ? "" : n[1])
+        }
+        return n[1] == false ? emit1(OP_FIELDEL) : emit2(OP_FIELD, kstr(key_of(n[1])))
     }
     if k == N_META {
         return emit2(OP_GETCELL, kcell("import.meta", META))
@@ -2004,16 +2177,37 @@ proc for_each(s, labels, is_of) {
         has_fn := s[6]
     }
     alloc r := new_reg()
+    alloc waits := is_of and s[5]
+    if waits {
+        new_reg()        # r + 1, see DCALL
+    }
     expr(s[3])
     if is_of {
-        emit1(OP_GETITER)
+        if s[3][0] == N_ID or s[3][0] == N_MEMBER {
+            append(NAMES, length(CODE))
+            append(NAMES, callee_text(s[3], 0))
+        }
+        emit1(waits ? OP_GETAITER : OP_GETITER)
     } else {
         emit1(OP_FORIN)
     }
     emit2(OP_SETR, r)
     emit1(OP_POP)
+    alloc broken := -1
+    if is_of {
+        emit3(OP_ITERGUARD, r, 0)
+        broken := length(CODE) - 1
+        push_ctrl([C_ITER, r, waits])
+    }
     alloc top := here()
-    emit3(OP_ITERNEXT, r, 0)
+    if waits {
+        emit1(OP_UNDEF)
+        emit3(OP_DCALL, r, 0)
+        emit1(OP_AWAIT)
+        emit3(OP_DDONE, r, 0)
+    } else {
+        emit3(OP_ITERNEXT, r, 0)
+    }
     alloc out := length(CODE) - 1
     alloc c := push_ctrl([C_LOOP, labels, [], [], false])
     alloc scoped := kind == "let" or kind == "const"
@@ -2030,9 +2224,6 @@ proc for_each(s, labels, is_of) {
             declare_in(nm, si)
         }
     }
-    if is_of and s[5] {
-        emit1(OP_AWAIT)
-    }
     store_to(target, false)
     if kind == "const" {
         settled(pattern_names(target, []), true)
@@ -2048,8 +2239,26 @@ proc for_each(s, labels, is_of) {
     pop_ctrl()
     patch_all(c[3])
     emit2(OP_JMP, top)
-    patch(out)
-    patch_all(c[2])
+    if is_of {
+        pop_ctrl()
+        alloc past := []
+        if length(c[2]) > 0 {
+            patch_all(c[2])
+            close_iterator(r, waits)
+            append(past, jump(OP_JMP))
+        }
+        patch(broken)
+        iterator_broken(r, waits)
+        patch(out)
+        if waits {
+            emit1(OP_POP)
+        }
+        emit2(OP_ITEREND, r)
+        patch_all(past)
+    } else {
+        patch(out)
+        patch_all(c[2])
+    }
     return true
 }
 
@@ -2064,7 +2273,7 @@ proc try_statement(s) {
         rt := new_reg()
         rv := new_reg()
         emit3(OP_SETRI, rt, 0)
-        fin_handler := jump(OP_TRY)
+        fin_handler := jump(OP_TRYFIN)
         fin := push_ctrl([C_FIN, rt, rv, []])
     }
     if has_catch {
@@ -2282,7 +2491,7 @@ proc statement(s, labels) {
 # --- functions ----------------------------------------------------------------------------------
 
 proc save_state() {
-    alloc st := [CODE, KS, KMAP, NREG, LINES, NAMES, LAST_LINE, IS_ENV, IS_SCRIPT, FN_SCOPE, CTRL, NCTRL, RRET, OPTS]
+    alloc st := [CODE, KS, KMAP, NREG, LINES, NAMES, LAST_LINE, IS_ENV, IS_SCRIPT, FN_SCOPE, CTRL, NCTRL, RRET, OPTS, DERIVED, ASYNC_GEN]
     if NSAVED < length(SAVED) {
         SAVED[NSAVED] := st
     } else {
@@ -2322,6 +2531,8 @@ proc restore_state() {
     NCTRL := st[11]
     RRET := st[12]
     OPTS := st[13]
+    DERIVED := st[14]
+    ASYNC_GEN := st[15]
     return true
 }
 
@@ -2334,6 +2545,10 @@ proc function(n, name) {
     save_state()
     IS_ENV := n[5]
     FN_SCOPE := NSC
+    if (flags & 1) == 0 {
+        DERIVED := (flags & 32) != 0
+    }
+    ASYNC_GEN := (flags & 6) == 6
     mark(n[7])
     alloc np := 0
     alloc declared := -1
@@ -2444,6 +2659,9 @@ proc begin(source) {
     RRET := -1
     OPTS := false
     META := false
+    PRIVATES := []
+    DERIVED := false
+    ASYNC_GEN := false
     alloc g := push_scope(false)
     g[4] := true
 }
