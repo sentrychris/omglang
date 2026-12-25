@@ -64,6 +64,12 @@ osu_while_it_talks() {
     wait "$pid"
 }
 
+# osu_script NAME: where it is. Most are those of the suite unix, some ask OMG OS
+# something that no other system would answer like that.
+osu_script() {
+    if [ -e "tests/os-unix/$1.sh" ]; then echo "tests/os-unix/$1"; else echo "tests/unix/$1"; fi
+}
+
 # osu_machine DIRECTORY SCRIPT...: a disk with these scripts, and a machine
 # that runs them and switches itself off
 osu_machine() {
@@ -81,7 +87,7 @@ osu_machine() {
             add+=(--add "$at/swap=check/swap")
             continue
         fi
-        add+=(--add "tests/unix/$name.sh=check/scripts/$name.sh")
+        add+=(--add "$(osu_script "$name").sh=check/scripts/$name.sh")
         if [ "$name" = unpack ]; then add+=(--add tests/archives/packed=check/archives/packed --add tests/archives/given=check/archives/given); fi
     done
     "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-unix/system.toml --size 128 \
@@ -92,8 +98,8 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk calc dates deep diff edit lines list names patch sums typing unpack)
-osu_two=(bytes extras find modes pages raw signals sort space swap system text xargs)
+osu_one=(awk calc curl dates deep diff edit lines list names patch ss sums typing unpack)
+osu_two=(bytes extras find modes nc net network pages raw signals sort space swap system text wget xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"
     osu_two=()
@@ -118,7 +124,7 @@ for osu_at in one two; do
             assert_eq "somebody swaps a folder for a link while rm, find, chmod and cp work" "everything as wanted" "$(cat "$osu_said")"
             continue
         fi
-        diff -a "tests/unix/$osu_name.expected" "$osu_said" > "$OSU_W/$osu_name.differs"
+        diff -a "$(osu_script "$osu_name").expected" "$osu_said" > "$OSU_W/$osu_name.differs"
         osu_known="tests/os-unix/$osu_name.differs"
         if [ -n "${OS_UNIX_KEEP:-}" ]; then
             if [ -s "$OSU_W/$osu_name.differs" ]; then cp "$OSU_W/$osu_name.differs" "$osu_known"; else rm -f "$osu_known"; fi
