@@ -834,6 +834,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'make_dir("build/out/logs")\nemit is_dir("build/out")      # → true'
     }),
     b({
+        name: 'open_dir',
+        category: 'Files',
+        signatures: ['open_dir(path)'],
+        params: [{ name: 'path', doc: 'A directory.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Opens a folder, for names in it that nobody can lead elsewhere.',
+        details: 'Every builtin that takes the path of a file also takes `[folder, name]`: the thing called `name` in the open folder. It is one name, or `"."` for the folder itself, and a link of that name is not followed. A program that goes through folders to which others can write stays in them this way.',
+        returns: 'A handle. Close it with `file_close`.',
+        returnType: 'int',
+        raises: ['ValueError: there is no directory at the path.'],
+        platform: 'On Windows nobody can rename or remove the folder while it is open. In JavaScript only Linux keeps hold of the folder; elsewhere its path is looked up again.',
+        see: ['read_dir', 'file_open', 'file_close'],
+        example: 'make_dir("logs")\nalloc folder := open_dir("logs")\nfile_close(file_open([folder, "today"], "w"))\nemit read_dir([folder, "."])  # → [today]\nfile_close(folder)'
+    }),
+    b({
         name: 'remove_dir',
         category: 'Files',
         signatures: ['remove_dir(path)'],

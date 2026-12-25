@@ -685,11 +685,11 @@ sync `omg_cwd_str` (see `STORE` in `native-c.omg`).
 File handles use a small static table:
 
 ```c
-static OmgFileEntry omg_file_table[OMG_MAX_FILES];   // 64 slots
+static OmgFileEntry omg_file_table[OMG_MAX_FILES];   // 256 slots
 ```
 
-`file_open` returns a 1-based handle (0 is always invalid). `file_close`
-frees the slot.
+`file_open` and `open_dir` return a 1-based handle (0 is always invalid).
+`file_close` frees the slot.
 
 ## Output buffering
 

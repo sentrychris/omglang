@@ -4076,11 +4076,44 @@ static const char *omg_os_getcwd(void) {
 #endif
 }
 
+/* Every call here that takes a path also takes the folder in which the path
+ * starts: OMG_HERE, or an open one. With such a folder a link at the path is
+ * not followed. On Windows the path is whole in both cases, because its
+ * calls know no folder to start from, and any other number than OMG_HERE
+ * only says that links are not followed. */
+#ifdef _WIN32
+#define OMG_HERE 0
+#else
+#define OMG_HERE AT_FDCWD
+#define OMG_NO_FOLLOW(at) ((at) == OMG_HERE ? 0 : AT_SYMLINK_NOFOLLOW)
+
+static int omg_os_openat(int at, const char *path, int how, int allowed) {
+    return openat(at, path, how | O_CLOEXEC | (at == OMG_HERE ? 0 : O_NOFOLLOW), (mode_t)allowed);
+}
+#endif
+
+#ifdef _WIN32
+/* Is there a link, or a directory mounted, that must not be followed? */
+static int omg_os_link_there(int at, const char *path) {
+    if (at == OMG_HERE) return 0;
+    DWORD a = omg_os_attrs(path);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    wchar_t *w = omg_os_wide(path);
+    WIN32_FIND_DATAW f;
+    HANDLE h = w ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FindClose(h);
+    return f.dwReserved0 == 0xA000000C || f.dwReserved0 == 0xA0000003;
+}
+#endif
+
 /* fopen. `mode` is one of r, w, a, rb, wb, ab, rb+, wb+, and xb and xb+ for
  * a file that must not be there yet; `allowed` the permissions of a file
  * that this makes. */
-static FILE *omg_os_fopen(const char *path, const char *mode, int allowed) {
+static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowed) {
 #ifdef _WIN32
+    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : EACCES; return NULL; }
     /* Always binary: text mode would rewrite line endings. */
     const wchar_t *wm = L"rb";
     if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
@@ -4101,31 +4134,31 @@ static FILE *omg_os_fopen(const char *path, const char *mode, int allowed) {
     (void)allowed;
     return fp;
 #else
-    if (mode[0] == 'r') return fopen(path, mode);
-    int how = strchr(mode, '+') ? O_RDWR : O_WRONLY;
-    how |= O_CREAT | O_CLOEXEC | (mode[0] == 'x' ? O_EXCL : mode[0] == 'a' ? O_APPEND : O_TRUNC);
-    int fd = open(path, how, (mode_t)allowed);
+    int how = strchr(mode, '+') ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY;
+    if (mode[0] != 'r') how |= O_CREAT | (mode[0] == 'x' ? O_EXCL : mode[0] == 'a' ? O_APPEND : O_TRUNC);
+    int fd = omg_os_openat(at, path, how, allowed);
     if (fd < 0) return NULL;
-    return fdopen(fd, mode[0] == 'a' ? "ab" : strchr(mode, '+') ? "wb+" : "wb");
+    return fdopen(fd, mode[0] == 'r' ? mode : mode[0] == 'a' ? "ab" : strchr(mode, '+') ? "wb+" : "wb");
 #endif
 }
 
-static int omg_os_exists(const char *path) {
+static int omg_os_exists(int at, const char *path) {
 #ifdef _WIN32
+    (void)at;
     return omg_os_attrs(path) != INVALID_FILE_ATTRIBUTES;
 #else
     struct stat st;
-    return stat(path, &st) == 0;
+    return fstatat(at, path, &st, OMG_NO_FOLLOW(at)) == 0;
 #endif
 }
 
-static int omg_os_is_dir(const char *path) {
+static int omg_os_is_dir(int at, const char *path) {
 #ifdef _WIN32
     DWORD a = omg_os_attrs(path);
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0 && !omg_os_link_there(at, path);
 #else
     struct stat st;
-    if (stat(path, &st) != 0) return 0;
+    if (fstatat(at, path, &st, OMG_NO_FOLLOW(at)) != 0) return 0;
     return (st.st_mode & S_IFMT) == S_IFDIR;
 #endif
 }
@@ -4140,8 +4173,9 @@ static int64_t omg_os_file_ms(FILETIME f) {
 
 /* Size in bytes and time of the last write (ms since 1970) of `path`.
  * 0 on success; -1 with errno set otherwise. */
-static int omg_os_stat(const char *path, int64_t *size, int64_t *mtime_ms) {
+static int omg_os_stat(int at, const char *path, int64_t *size, int64_t *mtime_ms) {
 #ifdef _WIN32
+    (void)at;
     wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
@@ -4153,7 +4187,7 @@ static int omg_os_stat(const char *path, int64_t *size, int64_t *mtime_ms) {
     return 0;
 #else
     struct stat st;
-    if (stat(path, &st) != 0) return -1;
+    if (fstatat(at, path, &st, OMG_NO_FOLLOW(at)) != 0) return -1;
     *size = (int64_t)st.st_size;
 #ifdef __APPLE__
     *mtime_ms = (int64_t)st.st_mtimespec.tv_sec * 1000 + (int64_t)(st.st_mtimespec.tv_nsec / 1000000);
@@ -4178,8 +4212,9 @@ static int64_t omg_os_ms(struct timespec t) {
 }
 #endif
 
-static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
+static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out) {
 #ifdef _WIN32
+    (void)from;
     wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
@@ -4263,7 +4298,7 @@ static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
     free(w);
 #else
     struct stat st;
-    if ((follow ? stat(path, &st) : lstat(path, &st)) != 0) return -1;
+    if (fstatat(from, path, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) return -1;
     out->kind = S_ISREG(st.st_mode) ? "file" : S_ISDIR(st.st_mode) ? "dir" : S_ISLNK(st.st_mode) ? "link" : "other";
     out->special = S_ISCHR(st.st_mode) ? "char" : S_ISBLK(st.st_mode) ? "block"
                  : S_ISFIFO(st.st_mode) ? "pipe" : S_ISSOCK(st.st_mode) ? "socket" : "";
@@ -4333,20 +4368,20 @@ static int omg_own_stream(const char *path) {
 }
 
 /* Create one directory. 0 on success or if it is already there. */
-static int omg_os_mkdir(const char *path) {
+static int omg_os_mkdir(int at, const char *path) {
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return -1; }
     int rc = _wmkdir(w);
     free(w);
 #else
-    int rc = mkdir(path, 0755);
+    int rc = mkdirat(at, path, 0777);
 #endif
-    if (rc == 0 || errno == EEXIST) return 0;
-    /* "C:" or "/" as the first prefix of a longer path: fine if it is
-     * a directory already, whatever errno says. */
+    if (rc == 0) return 0;
+    /* Whatever errno says: for "C:" or "/" as the first part of a longer
+     * path it need not be EEXIST. */
     int saved = errno;
-    if (omg_os_is_dir(path)) return 0;
+    if (omg_os_is_dir(at, path)) return 0;
     errno = saved;
     return -1;
 }
@@ -5385,14 +5420,19 @@ static const char *omg_path_of(const OmgStr *s) {
 }
 
 typedef struct {
-    FILE *fp;
+    FILE *fp;       /* NULL for a folder */
+#ifdef _WIN32
+    HANDLE folder;
+#else
+    int folder;
+#endif
     int binary;
     int valid;
     int own;    /* a stream of the program itself */
     int reads;  /* opened to read; not every system tells otherwise */
 } OmgFileEntry;
 
-#define OMG_MAX_FILES 64
+#define OMG_MAX_FILES 256
 static OmgFileEntry omg_file_table[OMG_MAX_FILES];
 
 static int omg_file_alloc(FILE *fp, int binary) {
@@ -5409,16 +5449,92 @@ static int omg_file_alloc(FILE *fp, int binary) {
     return -1;
 }
 
-static OmgFileEntry *omg_file_get(int handle) {
-    int idx = handle - 1;
-    if (idx < 0 || idx >= OMG_MAX_FILES || !omg_file_table[idx].valid) return NULL;
-    return &omg_file_table[idx];
+static OmgFileEntry *omg_file_entry(int64_t handle) {
+    if (handle < 1 || handle > OMG_MAX_FILES || !omg_file_table[handle - 1].valid) return NULL;
+    return &omg_file_table[handle - 1];
+}
+
+/* The same without folders, which cannot be read or written. */
+static OmgFileEntry *omg_file_get(int64_t handle) {
+    OmgFileEntry *e = omg_file_entry(handle);
+    return e && e->fp ? e : NULL;
+}
+
+/* Does this byte stand between the names in a path? */
+static int omg_is_mark(char c) {
+#ifdef _WIN32
+    if (c == '\\') return 1;
+#endif
+    return c == '/';
+}
+
+/* Is it one name, or "." for the folder itself, and no way to elsewhere? */
+static int omg_is_name(const OmgStr *s) {
+    if (s->len == 0 || omg_has_nul(s) || strcmp(s->data, "..") == 0) return 0;
+    for (size_t i = 0; i < (size_t)s->len; i++) if (omg_is_mark(s->data[i])) return 0;
+    return 1;
+}
+
+#ifdef _WIN32
+/* The path of a name in an open folder. The handle does not let anybody
+ * rename or remove the folder or one that it is in, so what Windows says of
+ * its place holds until it is closed. The answer is good until this is
+ * called twice more. */
+static const char *omg_os_in_folder(HANDLE folder, const char *name) {
+    static char *kept[2];
+    static int next = 0;
+    DWORD n = GetFinalPathNameByHandleW(folder, NULL, 0, 0);
+    wchar_t *w = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+    char *dir = w && n > 0 && GetFinalPathNameByHandleW(folder, w, n + 1, 0) > 0 ? omg_os_utf8(w) : NULL;
+    free(w);
+    if (!dir) omg_panic("ValueError", "[folder, name]: the system does not know the place of the folder");
+    size_t len = strlen(dir);
+    char *all = (char *)realloc(dir, len + strlen(name) + 2);
+    if (!all) { fprintf(stderr, "out of memory\n"); exit(1); }
+    /* A path of this sort, which begins with \\?\, is taken as it stands:
+     * "." would be a name like any other. */
+    if (strcmp(name, ".") != 0) {
+        if (len > 0 && all[len - 1] != '\\') all[len++] = '\\';
+        strcpy(all + len, name);
+    }
+    free(kept[next]);
+    kept[next] = all;
+    next = 1 - next;
+    return all;
+}
+#endif
+
+/* What a program gives for a path, for the calls of the system: a text, or
+ * [folder, name] for a name in a folder that is open. `at` gets the folder.
+ * Anything else is a TypeError with the words of `expects`. */
+static const char *omg_path_arg(Value path, int *at, const char *expects) {
+    if (path.tag == OMG_STR) {
+        *at = OMG_HERE;
+        return omg_path_of(path.v.s);
+    }
+    if (path.tag != OMG_LIST || path.v.l->len != 2 ||
+        path.v.l->items[0].tag != OMG_INT || path.v.l->items[1].tag != OMG_STR) {
+        omg_panic("TypeError", expects);
+    }
+    OmgFileEntry *e = omg_file_entry(path.v.l->items[0].v.i);
+    const OmgStr *name = path.v.l->items[1].v.s;
+    if (!e || e->fp) omg_panic("ValueError", "[folder, name]: the first is no open folder");
+    if (!omg_is_name(name)) omg_panic("ValueError", "[folder, name]: the second is not the name of something in a folder");
+#ifdef _WIN32
+    *at = 1;
+    return omg_os_in_folder(e->folder, name->data);
+#else
+    *at = e->folder;
+    return name->data;
+#endif
 }
 
 /* file_open(path, mode, permissions): the third says who may do what with
  * the file if this makes one, less what umask holds back. */
 static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
-    if (path.tag != OMG_STR || mode.tag != OMG_STR || allowed.tag != OMG_INT) {
+    int at;
+    const char *full = omg_path_arg(path, &at, "file_open() expects (path: str, mode: str, permissions: int)");
+    if (mode.tag != OMG_STR || allowed.tag != OMG_INT) {
         omg_panic("TypeError", "file_open() expects (path: str, mode: str, permissions: int)");
     }
     if (allowed.v.i < 0 || allowed.v.i > 07777) {
@@ -5442,11 +5558,10 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     else if (strcmp(m, "x") == 0 || strcmp(m, "xb") == 0) fm = "xb";
     else if (strcmp(m, "xb+") == 0) fm = "xb+";
     else omg_panic("ValueError", "invalid file mode");
-    const char *full = omg_path_of(path.v.s);
     int own = omg_own_stream(full);
     if (own >= 0) fflush(stdout);
     FILE *fp = NULL;
-    if (own < 0) fp = omg_os_fopen(full, fm, (int)allowed.v.i);
+    if (own < 0) fp = omg_os_fopen(at, full, fm, (int)allowed.v.i);
     else if (fm[0] == 'x') errno = EEXIST;
     else fp = omg_os_own_stream(own, fm[0] != 'r');
 #ifndef _WIN32
@@ -5469,6 +5584,47 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     int h = omg_file_alloc(fp, binary);
     omg_file_table[h - 1].own = own >= 0;
     omg_file_table[h - 1].reads = fm[0] == 'r' || strchr(fm, '+') != NULL;
+    return omg_int((int64_t)h);
+}
+
+/* open_dir(path): a handle for [folder, name], closed with file_close. */
+static Value omg_builtin_open_dir(Value path) {
+    int at;
+    const char *full = omg_path_arg(path, &at, "open_dir() expects a path");
+    int failed;
+#ifdef _WIN32
+    /* It is opened to be listed, which others may do as well, but not to
+     * rename or remove it. */
+    HANDLE folder = INVALID_HANDLE_VALUE;
+    errno = omg_os_exists(at, full) ? ENOTDIR : ENOENT;
+    if (omg_os_is_dir(at, full)) {
+        wchar_t *w = omg_os_wide(full);
+        if (w) folder = CreateFileW(w, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | (at == OMG_HERE ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
+        free(w);
+        errno = EACCES;
+    }
+    failed = folder == INVALID_HANDLE_VALUE;
+#else
+    /* Whoever may use the names in a folder need not be allowed to list
+     * them. */
+#if defined(O_PATH)
+    int how = O_PATH;
+#elif defined(__linux__)
+    int how = 010000000;    /* O_PATH, for those that do not define _GNU_SOURCE */
+#elif defined(O_SEARCH)
+    int how = O_SEARCH;
+#else
+    int how = O_RDONLY;
+#endif
+    int folder = omg_os_openat(at, full, how | O_DIRECTORY, 0);
+    failed = folder < 0;
+#endif
+    if (failed) {
+        omg_panicf("ValueError", "cannot open the folder '%s': %s (os error %d)", full, strerror(errno), errno);
+    }
+    int h = omg_file_alloc(NULL, 0);
+    omg_file_table[h - 1].folder = folder;
     return omg_int((int64_t)h);
 }
 
@@ -5511,7 +5667,7 @@ static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
 
 static Value omg_builtin_file_read(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "file_read() expects a handle");
-    OmgFileEntry *e = omg_file_get((int)h.v.i);
+    OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
     if (!e->reads) omg_panic("ValueError", "file_read: the file was not opened to read");
     char *buf;
@@ -5533,7 +5689,7 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         omg_panic("TypeError", "file_read() expects (handle: int, max_bytes: int)");
     }
     if (maxbytes.v.i < 0) omg_panic("ValueError", "file_read: max_bytes must be non-negative");
-    OmgFileEntry *e = omg_file_get((int)h.v.i);
+    OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
     if (!e->reads) omg_panic("ValueError", "file_read: the file was not opened to read");
     size_t want = (size_t)maxbytes.v.i, cap = 0, len = 0;
@@ -5573,20 +5729,20 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
 }
 
 static Value omg_builtin_file_size(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "file_size() expects a path");
-    const char *full = omg_path_of(path.v.s);
+    int at;
+    const char *full = omg_path_arg(path, &at, "file_size() expects a path");
     int64_t size = 0, mtime = 0;
-    if (omg_os_stat(full, &size, &mtime) != 0) {
+    if (omg_os_stat(at, full, &size, &mtime) != 0) {
         omg_panicf("ValueError", "cannot stat '%s': %s (os error %d)", full, strerror(errno), errno);
     }
     return omg_int(size);
 }
 
 static Value omg_builtin_file_mtime(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "file_mtime() expects a path");
-    const char *full = omg_path_of(path.v.s);
+    int at;
+    const char *full = omg_path_arg(path, &at, "file_mtime() expects a path");
     int64_t size = 0, mtime = 0;
-    if (omg_os_stat(full, &size, &mtime) != 0) {
+    if (omg_os_stat(at, full, &size, &mtime) != 0) {
         omg_panicf("ValueError", "cannot stat '%s': %s (os error %d)", full, strerror(errno), errno);
     }
     return omg_int(mtime);
@@ -5597,12 +5753,11 @@ static Value omg_builtin_file_mtime(Value path) {
  * None when there is nothing. A link is a link; with a true `follow` it
  * is what it leads to. */
 static Value omg_builtin_file_info2(Value path, Value follow) {
-    if (path.tag != OMG_STR || follow.tag != OMG_BOOL) {
-        omg_panic("TypeError", "file_info() expects (path: str, follow: bool)");
-    }
-    const char *full = omg_path_of(path.v.s);
+    if (follow.tag != OMG_BOOL) omg_panic("TypeError", "file_info() expects (path: str, follow: bool)");
+    int from;
+    const char *full = omg_path_arg(path, &from, "file_info() expects (path: str, follow: bool)");
     OmgFileInfo at;
-    if (omg_os_info(full, omg_truthy(follow), &at) != 0) {
+    if (omg_os_info(from, full, omg_truthy(follow), &at) != 0) {
         if (errno == ENOENT || errno == ENOTDIR) return omg_none();
         omg_panicf("ValueError", "cannot stat '%s': %s (os error %d)", full, strerror(errno), errno);
     }
@@ -5642,8 +5797,8 @@ OMG_NORETURN static void omg_path_panic(const char *what, const char *path) {
 
 /* link_target(path): where a symbolic link leads, as it is written there. */
 static Value omg_builtin_link_target(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "link_target() expects a path string");
-    const char *full = omg_path_of(path.v.s);
+    int from;
+    const char *full = omg_path_arg(path, &from, "link_target() expects a path string");
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
@@ -5682,7 +5837,7 @@ static Value omg_builtin_link_target(Value path) {
     return out;
 #else
     char buf[4096];
-    ssize_t n = readlink(full, buf, sizeof(buf));
+    ssize_t n = readlinkat(from, full, buf, sizeof(buf));
     if (n < 0) omg_path_panic("cannot read the link", full);
     return omg_str_n(buf, (size_t)n);
 #endif
@@ -5691,13 +5846,12 @@ static Value omg_builtin_link_target(Value path) {
 /* make_link(target, path): a symbolic link at `path` that leads to
  * `target`, which need not exist and is taken from the link's place. */
 static Value omg_builtin_make_link(Value target, Value path) {
-    if (target.tag != OMG_STR || path.tag != OMG_STR) {
-        omg_panic("TypeError", "make_link() expects (target: str, path: str)");
-    }
+    if (target.tag != OMG_STR) omg_panic("TypeError", "make_link() expects (target: str, path: str)");
     if (target.v.s->len == 0 || omg_has_nul(target.v.s)) {
         omg_panic("ValueError", "make_link: a link has to lead somewhere");
     }
-    const char *full = omg_path_of(path.v.s), *to = target.v.s->data;
+    int at;
+    const char *full = omg_path_arg(path, &at, "make_link() expects (target: str, path: str)"), *to = target.v.s->data;
     if (!full[0]) omg_panic("ValueError", "cannot make the link: no name for it");
 #ifdef _WIN32
     /* Windows wants to know whether a link will lead to a directory.
@@ -5711,7 +5865,7 @@ static Value omg_builtin_make_link(Value target, Value path) {
     if (!whole) { fprintf(stderr, "out of memory\n"); exit(1); }
     memcpy(whole, full, dir);
     strcpy(whole + dir, to);
-    DWORD flags = 2 | (omg_os_is_dir(whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
+    DWORD flags = 2 | (omg_os_is_dir(OMG_HERE, whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
     free(whole);
     wchar_t *wt = omg_os_wide(to), *w = omg_os_wide(full);
     for (wchar_t *p = wt; p && *p; p++) if (*p == L'/') *p = L'\\';     /* a link knows only that */
@@ -5721,7 +5875,7 @@ static Value omg_builtin_make_link(Value target, Value path) {
     free(w);
     if (!ok) { SetLastError(e); omg_path_panic("cannot make the link", full); }
 #else
-    if (symlink(to, full) != 0) omg_path_panic("cannot make the link", full);
+    if (symlinkat(to, at, full) != 0) omg_path_panic("cannot make the link", full);
 #endif
     return omg_none();
 }
@@ -5729,20 +5883,19 @@ static Value omg_builtin_make_link(Value target, Value path) {
 /* file_set_mtime(path, ms): when a file was written last, in ms since
  * 1970, as file_mtime gives it. */
 static Value omg_builtin_file_set_mtime(Value path, Value ms_v) {
-    if (path.tag != OMG_STR || ms_v.tag != OMG_INT) {
-        omg_panic("TypeError", "file_set_mtime() expects (path: str, ms: int)");
-    }
+    if (ms_v.tag != OMG_INT) omg_panic("TypeError", "file_set_mtime() expects (path: str, ms: int)");
     int64_t ms = ms_v.v.i;
     /* From 1601, where Windows begins to count, to the end of 9999. */
     if (ms < -11644473600000LL || ms > 253402300799999LL) {
         omg_panic("ValueError", "file_set_mtime: that is no time for a file");
     }
-    const char *full = omg_path_of(path.v.s);
+    int at;
+    const char *full = omg_path_arg(path, &at, "file_set_mtime() expects (path: str, ms: int)");
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
-             : CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+             : CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (at == OMG_HERE ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
     DWORD e = GetLastError();
     free(w);
     int ok = 0;
@@ -5764,7 +5917,7 @@ static Value omg_builtin_file_set_mtime(Value path, Value ms_v) {
     t[0].tv_nsec = UTIME_OMIT;      /* when it was read */
     t[1].tv_sec = (time_t)sec;
     t[1].tv_nsec = (long)(rest * 1000000);
-    if (utimensat(AT_FDCWD, full, t, 0) != 0) omg_path_panic("cannot set the time of", full);
+    if (utimensat(at, full, t, OMG_NO_FOLLOW(at)) != 0) omg_path_panic("cannot set the time of", full);
 #endif
     return omg_none();
 }
@@ -5806,8 +5959,8 @@ static Value omg_builtin_terminal_size(Value n) {
  * how many files it can hold and can still take (0 on Windows, which has
  * no such limit), and the size of its blocks. */
 static Value omg_builtin_disk_space(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "disk_space() expects a path string");
-    const char *full = omg_path_of(path.v.s);
+    int from;
+    const char *full = omg_path_arg(path, &from, "disk_space() expects a path string");
     int64_t total, used, left, files = 0, files_left = 0, unit = 0;
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
@@ -5835,16 +5988,19 @@ static Value omg_builtin_disk_space(Value path) {
     used = (int64_t)(all.QuadPart - all_left.QuadPart);
     left = (int64_t)mine.QuadPart;
 #else
+    /* No call for this takes a folder and a name. */
+    int fd = from == OMG_HERE ? -1 : omg_os_openat(from, full, O_RDONLY | O_NONBLOCK | O_NOCTTY, 0);
 #ifdef __APPLE__
     /* Its statvfs counts blocks with 32 bits. */
     struct statfs at;
-    int failed = statfs(full, &at);
+    int failed = from == OMG_HERE ? statfs(full, &at) : fd < 0 ? -1 : fstatfs(fd, &at);
     unit = (int64_t)at.f_bsize;
 #else
     struct statvfs at;
-    int failed = statvfs(full, &at);
+    int failed = from == OMG_HERE ? statvfs(full, &at) : fd < 0 ? -1 : fstatvfs(fd, &at);
     unit = (int64_t)(at.f_frsize ? at.f_frsize : at.f_bsize);
 #endif
+    if (fd >= 0) { int e = errno; close(fd); errno = e; }
     if (failed) {
         omg_panicf("ValueError", "cannot tell the space at '%s': %s (os error %d)", full, strerror(errno), errno);
     }
@@ -5895,18 +6051,21 @@ static Value omg_builtin_user_ids(void) {
  * user or the group as it is. A link is given away itself, not what it
  * points to. */
 static Value omg_builtin_file_set_owner(Value path, Value uid, Value gid) {
-    if (path.tag != OMG_STR || uid.tag != OMG_INT || gid.tag != OMG_INT) {
+    if (uid.tag != OMG_INT || gid.tag != OMG_INT) {
         omg_panic("TypeError", "file_set_owner() expects (path: str, uid: int, gid: int)");
     }
     if (uid.v.i < -1 || gid.v.i < -1 || uid.v.i >= 0xFFFFFFFFLL || gid.v.i >= 0xFFFFFFFFLL) {
         omg_panic("ValueError", "file_set_owner: there is no such user or group");
     }
-    const char *full = omg_path_of(path.v.s);
+    int at;
+    const char *full = omg_path_arg(path, &at, "file_set_owner() expects (path: str, uid: int, gid: int)");
 #ifdef _WIN32
     SetLastError(ERROR_NOT_SUPPORTED);
     omg_path_panic("cannot set the owner of", full);
 #else
-    if (lchown(full, (uid_t)uid.v.i, (gid_t)gid.v.i) != 0) omg_path_panic("cannot set the owner of", full);
+    if (fchownat(at, full, (uid_t)uid.v.i, (gid_t)gid.v.i, AT_SYMLINK_NOFOLLOW) != 0) {
+        omg_path_panic("cannot set the owner of", full);
+    }
 #endif
     return omg_none();
 }
@@ -5942,7 +6101,7 @@ static Value omg_file_wrote(OmgFileEntry *e, size_t wrote, size_t n) {
 
 static Value omg_builtin_file_write(Value h, Value data) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "file_write() expects a handle");
-    OmgFileEntry *e = omg_file_get((int)h.v.i);
+    OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
     if (e->own) fflush(stdout);     /* what `emit` wrote before comes first */
     if (e->binary) {
@@ -5975,8 +6134,17 @@ static Value omg_builtin_file_write(Value h, Value data) {
 
 static Value omg_builtin_file_close(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "file_close() expects handle");
-    OmgFileEntry *e = omg_file_get((int)h.v.i);
+    OmgFileEntry *e = omg_file_entry(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
+    if (!e->fp) {
+        e->valid = 0;
+#ifdef _WIN32
+        CloseHandle(e->folder);
+#else
+        close(e->folder);
+#endif
+        return omg_none();
+    }
     /* What was written last goes out only now. */
     int why = fclose(e->fp) != 0 ? errno : 0;
     e->fp = NULL;
@@ -5994,7 +6162,7 @@ static Value omg_builtin_file_seek(Value h, Value off) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "file_seek() expects a handle");
     if (off.tag != OMG_INT) omg_panic("TypeError", "file_seek() expects an integer offset");
     if (off.v.i < 0) omg_panic("ValueError", "file_seek() expects a non-negative offset");
-    OmgFileEntry *e = omg_file_get((int)h.v.i);
+    OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
     if (omg_os_seek(e->fp, off.v.i) != 0) {
         omg_panicf("ValueError", "file_seek: %s", strerror(errno));
@@ -6005,7 +6173,7 @@ static Value omg_builtin_file_seek(Value h, Value off) {
 /* file_tell(handle): current absolute byte position of the handle. */
 static Value omg_builtin_file_tell(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "file_tell() expects a handle");
-    OmgFileEntry *e = omg_file_get((int)h.v.i);
+    OmgFileEntry *e = omg_file_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid file handle");
     int64_t pos = omg_os_tell(e->fp);
     if (pos < 0) {
@@ -6015,9 +6183,9 @@ static Value omg_builtin_file_tell(Value h) {
 }
 
 static Value omg_builtin_read_file(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "read_file() expects a file path");
-    const char *full = omg_path_of(path.v.s);
-    FILE *fp = omg_os_fopen(full, "r", 0);
+    int at;
+    const char *full = omg_path_arg(path, &at, "read_file() expects a file path");
+    FILE *fp = omg_os_fopen(at, full, "r", 0);
     if (!fp) {
         omg_panicf("ModuleImportError", "failed to read '%s': %s (os error %d)",
                    full, strerror(errno), errno);
@@ -6034,15 +6202,15 @@ static Value omg_builtin_read_file(Value path) {
 }
 
 static Value omg_builtin_file_exists(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "file_exists() expects a path");
-    const char *full = omg_path_of(path.v.s);
-    return omg_bool(omg_os_exists(full));
+    int at;
+    const char *full = omg_path_arg(path, &at, "file_exists() expects a path");
+    return omg_bool(omg_os_exists(at, full));
 }
 
 static Value omg_builtin_is_dir(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "is_dir() expects a path");
-    const char *full = omg_path_of(path.v.s);
-    return omg_bool(omg_os_is_dir(full));
+    int at;
+    const char *full = omg_path_arg(path, &at, "is_dir() expects a path");
+    return omg_bool(omg_os_is_dir(at, full));
 }
 
 static int omg_order_texts(const void *a, const void *b) {
@@ -6051,11 +6219,12 @@ static int omg_order_texts(const void *a, const void *b) {
 }
 
 static Value omg_builtin_read_dir(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "read_dir() expects a directory path");
-    const char *full = omg_path_of(path.v.s);
+    int at;
+    const char *full = omg_path_arg(path, &at, "read_dir() expects a directory path");
     if (!full[0]) omg_panic("ValueError", "cannot read directory: no name for it");
     Value out;
 #ifdef _WIN32
+    if (omg_os_link_there(at, full)) omg_panicf("ValueError", "cannot read directory '%s': a link", full);
     /* FindFirstFile wants a pattern: "<dir>\*". */
     size_t flen = strlen(full);
     char *pattern = (char *)malloc(flen + 3);
@@ -6084,7 +6253,8 @@ static Value omg_builtin_read_dir(Value path) {
     } while (FindNextFileW(find, &fd));
     FindClose(find);
 #else
-    DIR *dir = opendir(full);
+    int from = omg_os_openat(at, full, O_RDONLY | O_DIRECTORY, 0);
+    DIR *dir = from < 0 ? NULL : fdopendir(from);
     if (!dir) {
         omg_panicf("ValueError", "cannot read directory '%s': %s (os error %d)",
                    full, strerror(errno), errno);
@@ -6106,22 +6276,22 @@ static Value omg_builtin_read_dir(Value path) {
 static Value omg_call_builtin(Value name, Value args);
 
 static Value omg_builtin_make_dir(Value path) {
-    if (path.tag != OMG_STR) omg_panic("TypeError", "make_dir() expects a path");
-    const char *full = omg_path_of(path.v.s);
+    int at;
+    const char *full = omg_path_arg(path, &at, "make_dir() expects a path");
     size_t len = strlen(full);
     if (len == 0) omg_panic("ValueError", "cannot create directory: no name for it");
     if (len + 1 > 1024) omg_panic("ValueError", "path too long");
     char buf[1024];
     memcpy(buf, full, len + 1);
-    while (len > 0 && (buf[len - 1] == '/' || buf[len - 1] == '\\')) {
+    while (len > 0 && omg_is_mark(buf[len - 1])) {
         buf[--len] = 0;
     }
-    /* mkdir each prefix; ignore EEXIST. */
-    for (size_t i = 1; i <= len; i++) {
-        if (i == len || buf[i] == '/' || buf[i] == '\\') {
+    /* mkdir each prefix; ignore EEXIST. A name in a folder has none. */
+    for (size_t i = at == OMG_HERE ? 1 : len; i <= len; i++) {
+        if (i == len || omg_is_mark(buf[i])) {
             char saved = buf[i];
             buf[i] = 0;
-            if (omg_os_mkdir(buf) != 0) {
+            if (omg_os_mkdir(at, buf) != 0) {
                 omg_panicf("ValueError", "cannot create directory '%s': %s (os error %d)",
                            full, strerror(errno), errno);
             }
@@ -6136,16 +6306,15 @@ static Value omg_builtin_make_dir(Value path) {
  * runnable. Windows has no such bits, so there it only checks that the
  * file exists. */
 static Value omg_builtin_chmod(Value path, Value mode) {
-    if (path.tag != OMG_STR || mode.tag != OMG_INT) {
-        omg_panic("TypeError", "chmod() expects (path, int)");
-    }
-    const char *full = omg_path_of(path.v.s);
+    if (mode.tag != OMG_INT) omg_panic("TypeError", "chmod() expects (path, int)");
+    int at;
+    const char *full = omg_path_arg(path, &at, "chmod() expects (path, int)");
 #ifdef _WIN32
-    if (!omg_os_exists(full)) {
+    if (!omg_os_exists(at, full)) {
         omg_panicf("ValueError", "cannot chmod '%s': no such file", full);
     }
 #else
-    if (chmod(full, (mode_t)mode.v.i) != 0) {
+    if (fchmodat(at, full, (mode_t)mode.v.i, OMG_NO_FOLLOW(at)) != 0) {
         omg_panicf("ValueError", "cannot chmod '%s': %s (os error %d)",
                    full, strerror(errno), errno);
     }
@@ -6155,14 +6324,10 @@ static Value omg_builtin_chmod(Value path, Value mode) {
 
 /* file_remove(path) takes away a file or a link, whatever that leads
  * to, and remove_dir(path) a directory with nothing in it. */
-static Value omg_remove(Value path, int dir, const char *what) {
-    if (path.tag != OMG_STR) {
-        omg_panicf("TypeError", "%s() expects a path", what);
-    }
-    if (path.v.s->len == 0 || omg_has_nul(path.v.s)) {
-        omg_panicf("ValueError", "%s(): invalid path", what);
-    }
-    const char *full = omg_path_of(path.v.s);
+static Value omg_remove(Value path, int dir) {
+    int at;
+    const char *full = omg_path_arg(path, &at, dir ? "remove_dir() expects a path" : "file_remove() expects a path");
+    if (!full[0]) omg_panicf("ValueError", "%s(): invalid path", dir ? "remove_dir" : "file_remove");
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
     if (!w) {
@@ -6184,7 +6349,7 @@ static Value omg_remove(Value path, int dir, const char *what) {
         omg_panicf("ValueError", "cannot remove '%s': os error %lu", full, (unsigned long)err);
     }
 #else
-    if ((dir ? rmdir(full) : unlink(full)) != 0) {
+    if (unlinkat(at, full, dir ? AT_REMOVEDIR : 0) != 0) {
         omg_panicf("ValueError", "cannot remove '%s': %s (os error %d)",
                    full, strerror(errno), errno);
     }
@@ -6192,20 +6357,14 @@ static Value omg_remove(Value path, int dir, const char *what) {
     return omg_none();
 }
 
-static Value omg_builtin_file_remove(Value path) { return omg_remove(path, 0, "file_remove"); }
-static Value omg_builtin_remove_dir(Value path) { return omg_remove(path, 1, "remove_dir"); }
+static Value omg_builtin_file_remove(Value path) { return omg_remove(path, 0); }
+static Value omg_builtin_remove_dir(Value path) { return omg_remove(path, 1); }
 
 static Value omg_builtin_file_rename(Value old_path, Value new_path) {
-    if (old_path.tag != OMG_STR || new_path.tag != OMG_STR) {
-        omg_panic("TypeError", "file_rename() expects (old_path, new_path)");
-    }
-    if (old_path.v.s->len == 0 || new_path.v.s->len == 0 ||
-        omg_has_nul(old_path.v.s) ||
-        omg_has_nul(new_path.v.s)) {
-        omg_panic("ValueError", "file_rename(): invalid path");
-    }
-    const char *full_old = omg_path_of(old_path.v.s);
-    const char *full_new = omg_path_of(new_path.v.s);
+    int old_at, new_at;
+    const char *full_old = omg_path_arg(old_path, &old_at, "file_rename() expects (old_path, new_path)");
+    const char *full_new = omg_path_arg(new_path, &new_at, "file_rename() expects (old_path, new_path)");
+    if (!full_old[0] || !full_new[0]) omg_panic("ValueError", "file_rename(): invalid path");
 #ifdef _WIN32
     wchar_t *wold = omg_os_wide(full_old);
     wchar_t *wnew = omg_os_wide(full_new);
@@ -6222,7 +6381,7 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
         omg_panicf("ValueError", "cannot rename '%s': os error %lu", full_old, (unsigned long)err);
     }
 #else
-    if (rename(full_old, full_new) != 0) {
+    if (renameat(old_at, full_old, new_at, full_new) != 0) {
         omg_panicf("ValueError", "cannot rename '%s': %s (os error %d)",
                    full_old, strerror(errno), errno);
     }
@@ -6423,7 +6582,7 @@ static OmgTcpEntry omg_stream_get(int64_t handle, int wrong, const char *what) {
         if (e->kind == wrong) omg_panicf("ValueError", "%s: the pipe goes the other way", what);
         return *e;
     }
-    OmgFileEntry *f = handle > 0 && handle <= OMG_MAX_FILES ? omg_file_get((int)handle) : NULL;
+    OmgFileEntry *f = omg_file_get(handle);
     if (!f) omg_panicf("ValueError", "%s: invalid tcp handle", what);
     OmgTcpEntry out;
     memset(&out, 0, sizeof(out));
@@ -7360,7 +7519,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     for (int i = 0; i < n; i++) {
         Value v = i < nr ? reads.v.l->items[i] : writes.v.l->items[i - nr];
         OmgTcpEntry *e = v.tag == OMG_INT ? omg_tcp_get(v.v.i) : NULL;
-        if (!e && v.tag == OMG_INT && v.v.i > 0 && v.v.i <= OMG_MAX_FILES && omg_file_get((int)v.v.i)) {
+        if (!e && v.tag == OMG_INT && omg_file_get(v.v.i)) {
             socks[i] = omg_stream_get(v.v.i, -1, "tcp_poll").fd;
             other[i] = 1;
             continue;
@@ -9536,6 +9695,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "read_dir") == 0)        return omg_builtin_read_dir(a[0]);
         if (strcmp(n, "make_dir") == 0)        return omg_builtin_make_dir(a[0]);
         if (strcmp(n, "remove_dir") == 0)      return omg_builtin_remove_dir(a[0]);
+        if (strcmp(n, "open_dir") == 0)        return omg_builtin_open_dir(a[0]);
         if (strcmp(n, "panic") == 0)           return omg_builtin_panic(a[0]);
         if (strcmp(n, "raise") == 0)           return omg_builtin_raise(a[0]);
         if (strcmp(n, "exit_with_error") == 0) return omg_builtin_exit_with_error(a[0]);

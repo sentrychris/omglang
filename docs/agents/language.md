@@ -594,7 +594,7 @@ OMG ships 19 zero-dependency pure-OMG standard library modules:
 | `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `is_empty`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
 | `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `min`, `max`, `clamp`, `sign`, `lerp`, `approx_eq`, `gcd`, `lcm`, `is_prime`, `factorial`, `deg_to_rad`, `rad_to_deg`, `hypot`, `exp`, `log2`, `log10`, `atan`, `atan2`, `asin`, `acos`, `mean`, `median`, `variance`, `stddev`, deterministic `make_rng(seed)` (xoshiro128++) |
 | `std/path` | Cross-platform POSIX/Windows `is_abs`, `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `split_parts` |
-| `std/files` | `walk(dir)`: every path below it, each directory before what is in it; `remove_tree(path)`: a file, a link or a directory with everything in it. Neither follows a link |
+| `std/files` | `walk(dir)`: every path below it, each directory before what is in it; `remove_tree(path)`: a file, a link or a directory with everything in it. Neither follows a link, and `remove_tree` cannot be led elsewhere by one that somebody puts in its way |
 | `std/test` | `suite(name)` returning a frozen test harness (`check`, `eq`, `ne`, `approx`, `raises`, `passed`, `failed`, `summary`, `finish`) |
 | `std/json` | RFC 8259 `parse`, `stringify`, `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
 | `std/bytes` | `to_hex`, `from_hex`, RFC 4648 `base64_encode`/`base64_decode`, LE/BE `u16`/`u32`/`u64` pack/read/write, `equal`, `concat`, `find`, repeating-key `xor` |
@@ -698,6 +698,10 @@ A path is absolute, or counts from the folder the program is in (`"."`).
 An empty one names nothing, and neither does one with a zero byte in it:
 there is no file, and what needs one raises.
 
+In place of a path every call in this table also takes `[folder, name]`:
+the thing called `name` in a folder that `open_dir` has opened. See
+[below](#names-in-an-open-folder).
+
 | Call | Result |
 | ---- | ------ |
 | `read_file(path)` | whole text file as a string. A missing file raises ModuleImportError |
@@ -711,6 +715,7 @@ there is no file, and what needs one raises.
 | `read_dir(p)` | sorted entry names, no `.` or `..` |
 | `file_info(p)`, `file_info(p, follow)` | `{kind, size, mtime, mode, uid, gid, links, dev, inode, blocks, atime, ctime, special, rdev, block_size}`, or `none` when there is nothing. `kind` is `"file"`, `"dir"`, `"link"` or `"other"`, and `special` tells more of the last: `"char"`, `"block"`, `"pipe"`, `"socket"`, else `""`. `mode` the permission bits; `links` how many names it has; `dev` and `inode` are the same for two names of one file; `blocks` the room it takes, in 512 bytes; `mtime`, `atime` and `ctime` the last write, read and change of any sort, in ms since 1970; `rdev` the number of a device; `block_size` how many bytes are best read or written at once. A link is a link unless `follow` is `true`. For a program that goes through directories: `is_dir` is also true for a link to one |
 | `make_dir(p)` | like `mkdir -p` |
+| `open_dir(p)` | handle for `[folder, name]`; close it with `file_close`. Nothing there, or no directory: ValueError |
 | `remove_dir(p)` | delete an empty directory; returns `none`. Otherwise ValueError. `files.remove_tree` of `std/files` deletes one with everything in it |
 | `file_remove(p)` | delete a file or a link (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |
 | `file_rename(old, new)` | rename or move a file or directory (overwriting an existing destination file); returns `none`. Failure raises ValueError |
@@ -727,6 +732,37 @@ then), and from `emit` and `print`; a program that catches nothing ends
 with exit code 1. In JavaScript output `emit` does not raise it, but the
 program still ends with a message and exit code 1. Opening a directory,
 and reading a file that was opened to write, are ValueErrors too.
+
+#### Names in an open folder
+
+A path is looked up anew by each call. While a program goes through
+directories that others can write to, somebody can put a link where a
+directory was, and `file_remove("a/b/c")` then removes `c` somewhere else.
+`[folder, name]` leads nowhere else:
+
+```omg
+alloc home := open_dir("/home/ada")
+for name in read_dir([home, "."]) {
+    if not is_dir([home, name]) { file_remove([home, name]) }
+}
+file_close(home)
+```
+
+- The folder is the one that was opened, also after it was renamed.
+  Windows does not let anybody rename or remove it, or a directory that
+  it is in, while it is open.
+- `name` is one name, or `"."` for the folder itself. An empty one, `".."`
+  and one with a `/` (or `\` on Windows) are a ValueError.
+- A link of that name is not followed. `is_dir` is false for it,
+  `file_exists` true, `file_size`, `file_mtime` and `file_set_mtime` mean
+  the link, and what would have to follow it raises: `file_open`,
+  `open_dir`, `read_dir`, `read_file`, `chmod`. Only
+  `file_info([folder, name], true)` looks at what it leads to.
+- To go deeper, open the next one: `open_dir([folder, name])`. A program
+  has at most 256 files and folders open, and some systems allow fewer.
+  `remove_tree` of `std/files` works this way at any depth.
+- In JavaScript this holds on Linux. On macOS and Windows Node has no way
+  to do it: there the folder is a path that is looked up again.
 
 ### Console and process
 

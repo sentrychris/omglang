@@ -20,6 +20,9 @@
 alloc CP_UTF8 := 65001
 alloc ERROR_INVALID_HANDLE := 6
 alloc ERROR_NOT_SUPPORTED := 50
+alloc ERROR_DIRECTORY := 267
+alloc ERROR_CANT_ACCESS_FILE := 1920
+alloc ENOENT := 2                    # ERROR_FILE_NOT_FOUND
 alloc ERROR_BROKEN_PIPE := 109
 alloc EEXIST := 80                   # ERROR_FILE_EXISTS
 alloc ERROR_HANDLE_DISK_FULL := 39
@@ -390,10 +393,88 @@ proc os_is_abs(path) {
     return __peek64(path + S_BYTES) >= 2 and __peek8(path + S_DATA + 1) == 58
 }
 
+# Every call here that takes a path also takes the folder in which the path
+# starts: OS_HERE, or the handle of an open one. With such a folder a link
+# at the path is not followed. The path itself is whole in both cases,
+# because these calls of Windows know no folder to start from.
+alloc OS_HERE := -100
+alloc OS_BACKSLASH := 1                    # \ goes between names, too
+
+# The path of a name in an open folder, or 0. Owned. The handle does not
+# let anybody rename or remove the folder or one that it is in, so what
+# Windows says of its place holds until it is closed.
+proc os_in_folder(at, name) {
+    alloc n := os_u32(__wincall4(__import("kernel32.dll!GetFinalPathNameByHandleW"), at, 0, 0, 0))
+    if n == 0 {
+        return 0
+    }
+    alloc w := os_tmp(n * 2 + 2)
+    n := os_u32(__wincall4(__import("kernel32.dll!GetFinalPathNameByHandleW"), at, w, n, 0))
+    alloc dir := os_utf8(w)
+    alloc last := n == 0 ? 0 : __peek16(w + n * 2 - 2)
+    os_tmp_free(w)
+    if n == 0 {
+        rt_drop(T_STR, dir)
+        return 0
+    }
+    # A path of this sort, which begins with \\?\, is taken as it stands:
+    # "." would be a name like any other.
+    if rt_str_eq(name, ".") {
+        return dir
+    }
+    alloc b := rt_buf_new()
+    rt_buf_str(b, dir)
+    if last != 92 {
+        rt_buf_byte(b, 92)
+    }
+    rt_buf_str(b, name)
+    rt_drop(T_STR, dir)
+    return rt_buf_finish(b)
+}
+
+# Is there a link, or a directory mounted, that must not be followed?
+proc os_link_there(at, path) {
+    if at == OS_HERE {
+        return 0
+    }
+    alloc a := os_attrs(path + S_DATA)
+    if a < 0 or (a & 1024) == 0 {          # FILE_ATTRIBUTE_REPARSE_POINT
+        return 0
+    }
+    alloc cell := rt_alloc(INFO_SIZE)
+    alloc link := os_info(at, path, 0, cell) == 0 and __peek64(cell) == INFO_LINK
+    rt_free(cell, INFO_SIZE)
+    return link
+}
+
+# Open a folder for names in it. It is opened to be listed, which others
+# may do as well, but not to rename or remove it.
+proc os_open_dir(at, path) {
+    if os_is_dir(at, path) == 0 {
+        return os_attrs(path + S_DATA) < 0 ? 0 - ENOENT : 0 - ERROR_DIRECTORY
+    }
+    alloc w := os_wide(path + S_DATA)
+    # FILE_LIST_DIRECTORY, and FILE_FLAG_BACKUP_SEMANTICS for a directory
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 1, 3, 0, 3, 33554432 | os_no_follow(at), 0)
+    os_tmp_free(w)
+    if h == -1 or h == 0 {
+        return 0 - os_last_error()
+    }
+    return h
+}
+
+# FILE_FLAG_OPEN_REPARSE_POINT where links are not to be followed.
+proc os_no_follow(at) {
+    return at == OS_HERE ? 0 : 2097152
+}
+
 # Open a file: kind 0 to read, 1 to write from empty, 2 to append,
 # 3 to read and write, 4 to read and write from empty, 5 to write a file
 # that must not be there yet, 6 to read and write such a one.
-proc os_open(path, kind, allowed) {
+proc os_open(at, path, kind, allowed) {
+    if os_link_there(at, path) {
+        return kind >= 5 ? 0 - EEXIST : 0 - ERROR_CANT_ACCESS_FILE
+    }
     alloc access := 2147483648             # GENERIC_READ
     alloc how := 3                         # OPEN_EXISTING
     if kind == 1 {
@@ -417,7 +498,7 @@ proc os_open(path, kind, allowed) {
     }
     alloc w := os_wide(path + S_DATA)
     # Share with readers, writers and deleters; FILE_ATTRIBUTE_NORMAL.
-    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, access, 7, 0, how, 128, 0)
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, access, 7, 0, how, 128 | os_no_follow(at), 0)
     os_tmp_free(w)
     if h == -1 or h == 0 {
         return 0 - os_last_error()
@@ -445,7 +526,7 @@ proc os_user_ids() {
     return 0
 }
 
-proc os_set_owner(path, uid, gid) {
+proc os_set_owner(at, path, uid, gid) {
     return 0 - ERROR_NOT_SUPPORTED
 }
 
@@ -515,7 +596,7 @@ proc os_attrs(cpath) {
 # The size of a path in bytes and the time it was last written, in
 # milliseconds since 1970, into the two words at `out`. Returns 0, or
 # minus the error code.
-proc os_stat(path, out) {
+proc os_stat(at, path, out) {
     alloc w := os_wide(path + S_DATA)
     alloc data := os_tmp(40)
     # GetFileExInfoStandard fills in a WIN32_FILE_ATTRIBUTE_DATA: the
@@ -574,7 +655,7 @@ proc os_info_open(w, follow, out) {
 # What is at a path, into the words at `out` (INFO_SIZE says which).
 # Returns 0, or minus the error code. The one permission of this sort that
 # Windows keeps is the one to write; the others are always there.
-proc os_info(path, follow, out) {
+proc os_info(at, path, follow, out) {
     alloc w := os_wide(path + S_DATA)
     alloc data := os_tmp(592)              # a WIN32_FIND_DATAW is the largest
     alloc r := 0
@@ -648,7 +729,7 @@ alloc os_link_text := 0
 
 # The text of the link at a path into os_link_text. 0, or minus the error
 # code.
-proc os_link_read(path) {
+proc os_link_read(at, path) {
     alloc w := os_wide(path + S_DATA)
     # FILE_FLAG_OPEN_REPARSE_POINT: the link itself, and BACKUP_SEMANTICS
     # for one that leads to a directory.
@@ -693,7 +774,7 @@ proc os_link_read(path) {
 
 # Windows wants to know whether a link will lead to a directory. Making
 # one takes a permission, or the developer mode of Windows 10 and later.
-proc os_link_make(target, path) {
+proc os_link_make(target, at, path) {
     alloc flags := 2                       # ..._ALLOW_UNPRIVILEGED_CREATE
     alloc whole := target
     rt_inc(T_STR, target)
@@ -708,7 +789,7 @@ proc os_link_make(target, path) {
         whole := rt_str_concat(dir, target)
         rt_drop(T_STR, dir)
     }
-    if os_is_dir(whole) {
+    if os_is_dir(OS_HERE, whole) {
         flags := 3
     }
     rt_drop(T_STR, whole)
@@ -730,10 +811,10 @@ proc os_link_make(target, path) {
     return r
 }
 
-proc os_set_mtime(path, ms) {
+proc os_set_mtime(at, path, ms) {
     alloc w := os_wide(path + S_DATA)
     # FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for a directory
-    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 256, 7, 0, 3, 33554432, 0)
+    alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 256, 7, 0, 3, 33554432 | os_no_follow(at), 0)
     alloc r := 0
     if h == -1 or h == 0 {
         r := 0 - os_last_error()
@@ -784,7 +865,7 @@ proc os_terminal_size(n) {
 # path is on, the files it can hold and can still take (0: Windows has no
 # such limit), and the size of its blocks, into the six words at `out`.
 # Returns 0, or minus the error code.
-proc os_disk_space(path, out) {
+proc os_disk_space(at, path, out) {
     alloc w := os_wide(path + S_DATA)
     alloc a := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
     if a == 4294967295 {
@@ -828,17 +909,20 @@ proc os_not_there(r) {
     return r == -2 or r == -3 or r == -123 or r == -53 or r == -67
 }
 
-proc os_exists(path) {
+proc os_exists(at, path) {
     return os_attrs(path + S_DATA) >= 0
 }
 
-proc os_is_dir(path) {
+proc os_is_dir(at, path) {
     alloc a := os_attrs(path + S_DATA)
-    return a >= 0 and (a & 16) != 0
+    return a >= 0 and (a & 16) != 0 and os_link_there(at, path) == 0
 }
 
 # Append the names in a directory to `list`, leaving out . and ..
-proc os_list_dir(path, list) {
+proc os_list_dir(at, path, list) {
+    if os_link_there(at, path) {
+        return 0 - ERROR_DIRECTORY
+    }
     alloc b := rt_buf_new()
     rt_buf_str(b, path)
     alloc n := __peek64(path + S_BYTES)
@@ -874,7 +958,7 @@ proc os_list_dir(path, list) {
 }
 
 # Create one directory; one that is already there is not an error.
-proc os_mkdir(cpath) {
+proc os_mkdir(at, cpath) {
     alloc w := os_wide(cpath)
     alloc ok := os_u32(__wincall2(__import("kernel32.dll!CreateDirectoryW"), w, 0))
     alloc e := 0
@@ -886,14 +970,14 @@ proc os_mkdir(cpath) {
         return 0
     }
     alloc a := os_attrs(cpath)
-    if a >= 0 and (a & 16) != 0 {
+    if a >= 0 and (a & 16) != 0 and (at == OS_HERE or (a & 1024) == 0) {
         return 0
     }
     return 0 - e
 }
 
 # There are no permission bits to set: only check that the file is there.
-proc os_chmod(path, mode) {
+proc os_chmod(at, path, mode) {
     if os_attrs(path + S_DATA) < 0 {
         return -2
     }
@@ -902,7 +986,7 @@ proc os_chmod(path, mode) {
 
 # A link to a directory is a directory of its own kind here, which
 # DeleteFileW does not take.
-proc os_unlink(path) {
+proc os_unlink(at, path) {
     alloc a := os_attrs(path + S_DATA)
     if a >= 0 and (a & 1040) == 1040 {     # a reparse point, a directory
         return os_unlink_with(__import("kernel32.dll!RemoveDirectoryW"), path)
@@ -910,10 +994,10 @@ proc os_unlink(path) {
     return os_unlink_with(__import("kernel32.dll!DeleteFileW"), path)
 }
 
-proc os_rmdir(path) {
+proc os_rmdir(at, path) {
     alloc a := os_attrs(path + S_DATA)
     if a >= 0 and (a & 1040) != 16 {
-        return -267                        # ERROR_DIRECTORY
+        return 0 - ERROR_DIRECTORY
     }
     return os_unlink_with(__import("kernel32.dll!RemoveDirectoryW"), path)
 }
@@ -932,7 +1016,7 @@ proc os_unlink_with(call, path) {
     return 0
 }
 
-proc os_rename(old_path, new_path) {
+proc os_rename(old_at, old_path, new_at, new_path) {
     alloc wold := os_wide(old_path + S_DATA)
     alloc wnew := os_wide(new_path + S_DATA)
     # MOVEFILE_REPLACE_EXISTING = 1
@@ -1239,10 +1323,10 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
             }
         } elif kind == IO_NULL {
             alloc nul := rt_str_from_c("NUL" + S_DATA)
-            h := os_open(nul, i > 0, 0)
+            h := os_open(OS_HERE, nul, i > 0, 0)
             rt_drop(T_STR, nul)
         } elif kind == IO_READ or kind == IO_WRITE or kind == IO_APPEND {
-            h := os_open(__peek64(rec + IO_VALUE), kind - IO_READ, 0)
+            h := os_open(OS_HERE, __peek64(rec + IO_VALUE), kind - IO_READ, 0)
         } elif kind == IO_FD {
             h := os_dup(os_handle(__peek64(rec + IO_VALUE)))
         } elif kind == IO_STDOUT {
@@ -1832,7 +1916,7 @@ proc os_unix_listen(path) {
         if other >= 0 {
             __wincall1(__import("ws2_32.dll!closesocket"), other)
         } elif other == 0 - E_REFUSED and attrs != 4294967295 and (attrs & 1024) != 0 {
-            os_unlink(path)
+            os_unlink(OS_HERE, path)
             r := os_unix_bind(s, sa)
         }
     }

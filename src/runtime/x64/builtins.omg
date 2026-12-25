@@ -2175,20 +2175,121 @@ proc rt_resolve(path) {
 }
 
 # Open files: handle h (1 and up) is entry h - 1 of 16 bytes, the
-# system's descriptor + 1 (0 when free) and whether it is binary.
+# system's descriptor + 1 (0 when free) and what is known of it.
 alloc rt_files := 0
 alloc FILES_MAX := 256
 alloc FILE_BINARY := 1          # bytes, not text
 alloc FILE_OWN := 2             # a stream of the program itself
+alloc FILE_FOLDER := 4          # a folder, for the names in it
+
+# What a program gives for a path, for the calls of the system: a text, or
+# [folder, name] for a name in a folder that is open. Puts the folder into
+# rt_at, and returns the path, owned. 0 when it is neither of the two.
+alloc rt_at := 0
+
+proc rt_path(t, v) {
+    if t == T_STR {
+        rt_at := OS_HERE
+        return rt_resolve(v)
+    }
+    if t != T_LIST or __peek64(v + L_LEN) != 2 {
+        return 0
+    }
+    alloc items := __peek64(v + L_ITEMS)
+    if __peek64(items + 8) != T_INT or __peek64(items + 24) != T_STR {
+        return 0
+    }
+    alloc h := __peek64(items)
+    alloc name := __peek64(items + 16)
+    alloc e := rt_file_known(h)
+    if e == 0 or (__peek64(e + 8) & FILE_FOLDER) == 0 {
+        return rt_value_error("[folder, name]: the first is no open folder")
+    }
+    if rt_is_name(name) == 0 {
+        return rt_value_error("[folder, name]: the second is not the name of something in a folder")
+    }
+    rt_at := __peek64(e) - 1
+    alloc full := os_in_folder(rt_at, name)
+    if full == 0 {
+        return rt_value_error("[folder, name]: the system does not know the place of the folder")
+    }
+    return full
+}
+
+# Does this byte stand between the names in a path?
+proc rt_is_mark(c) {
+    return c == 47 or (OS_BACKSLASH and c == 92)
+}
+
+# Is it one name, or "." for the folder itself, and no way to elsewhere?
+proc rt_is_name(name) {
+    alloc n := __peek64(name + S_BYTES)
+    if n == 0 or rt_str_has_nul(name) or rt_str_eq(name, "..") {
+        return 0
+    }
+    alloc i := 0
+    loop i < n {
+        alloc c := __peek8(name + S_DATA + i)
+        if rt_is_mark(c) {
+            return 0
+        }
+        i := i + 1
+    }
+    return 1
+}
+
+# A free entry for a file, counted from 0.
+proc rt_file_free() {
+    if rt_files == 0 {
+        rt_files := rt_alloc(FILES_MAX * 16)
+        __memset(rt_files, 0, FILES_MAX * 16)
+    }
+    alloc h := 0
+    loop h < FILES_MAX and __peek64(rt_files + h * 16) != 0 {
+        h := h + 1
+    }
+    if h == FILES_MAX {
+        return rt_value_error("too many open files")
+    }
+    return h
+}
+
+# open_dir(path): a handle for [folder, name], closed with file_close.
+proc bi_open_dir(t, path) {
+    alloc full := rt_path(t, path)
+    if full == 0 {
+        return rt_type_error("open_dir() expects a path")
+    }
+    alloc h := rt_file_free()
+    alloc fd := __peek64(full + S_BYTES) == 0 ? 0 - ENOENT : os_open_dir(rt_at, full)
+    if fd < 0 {
+        return rt_os_error("cannot open the folder", full, 0 - fd)
+    }
+    rt_drop(T_STR, full)
+    __poke64(rt_files + h * 16, fd + 1)
+    __poke64(rt_files + h * 16 + 8, FILE_FOLDER)
+    rt_tag := T_INT
+    return h + 1
+}
+
+# The entry of a handle that can be a folder, or 0.
+proc rt_file_known(h) {
+    if rt_files == 0 or h < 1 or h > FILES_MAX {
+        return 0
+    }
+    alloc e := rt_files + (h - 1) * 16
+    return __peek64(e) == 0 ? 0 : e
+}
 
 proc rt_file_entry(t, h, what) {
     if t != T_INT {
         return rt_throw("TypeError", rt_str_concat(what, " expects a handle"))
     }
-    if rt_files == 0 or h < 1 or h > FILES_MAX or __peek64(rt_files + (h - 1) * 16) == 0 {
+    alloc e := rt_file_known(h)
+    if e == 0 or (__peek64(e + 8) & FILE_FOLDER) != 0 {
         return rt_value_error("invalid file handle")
     }
-    return rt_files + (h - 1) * 16
+    return e
 }
 
 proc bi_file_open_2(pt, path, mt, mode) {
@@ -2198,7 +2299,7 @@ proc bi_file_open_2(pt, path, mt, mode) {
 # file_open(path, mode, permissions): the third says who may do what with
 # the file if this makes one, less what umask holds back.
 proc bi_file_open_3(pt, path, mt, mode, at, allowed) {
-    if pt != T_STR or mt != T_STR or at != T_INT {
+    if (pt != T_STR and pt != T_LIST) or mt != T_STR or at != T_INT {
         return rt_type_error("file_open() expects (path: str, mode: str, permissions: int)")
     }
     if allowed < 0 or allowed > 4095 {
@@ -2218,18 +2319,11 @@ proc bi_file_open_3(pt, path, mt, mode, at, allowed) {
     if kind < 0 {
         return rt_value_error("invalid file mode")
     }
-    if rt_files == 0 {
-        rt_files := rt_alloc(FILES_MAX * 16)
-        __memset(rt_files, 0, FILES_MAX * 16)
+    alloc h := rt_file_free()
+    alloc full := rt_path(pt, path)
+    if full == 0 {
+        return rt_type_error("file_open() expects (path: str, mode: str, permissions: int)")
     }
-    alloc h := 0
-    loop h < FILES_MAX and __peek64(rt_files + h * 16) != 0 {
-        h := h + 1
-    }
-    if h == FILES_MAX {
-        return rt_value_error("too many open files")
-    }
-    alloc full := rt_resolve(path)
     alloc own := rt_own_stream(full)
     alloc fd := 0
     if own >= 0 {
@@ -2237,7 +2331,7 @@ proc bi_file_open_3(pt, path, mt, mode, at, allowed) {
         fd := kind >= 5 ? 0 - EEXIST : os_own_stream(own, kind)
         binary := binary | FILE_OWN
     } else {
-        fd := os_open(full, kind, allowed)
+        fd := os_open(rt_at, full, kind, allowed)
     }
     if fd < 0 {
         return rt_os_error("cannot open", full, 0 - fd)
@@ -2351,12 +2445,12 @@ proc bi_file_read_2(t, h, mt, max) {
 # What the system knows about a path: field 0 is its size in bytes,
 # field 1 the time it was last written, in milliseconds since 1970.
 proc rt_file_stat(t, path, field, what) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_throw("TypeError", rt_str_concat(what, " expects a path"))
     }
-    alloc full := rt_resolve(path)
     alloc cell := rt_alloc(16)
-    alloc r := os_stat(full, cell)
+    alloc r := os_stat(rt_at, full, cell)
     alloc v := __peek64(cell + field * 8)
     rt_free(cell, 16)
     if r < 0 {
@@ -2394,12 +2488,12 @@ alloc INFO_SIZE := 112
 # file_info(path) tells what is at a path, and file_info(path, true)
 # what a link there leads to: a dict, or none when there is nothing.
 proc rt_file_info(t, path, follow) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("file_info() expects (path: str, follow: bool)")
     }
-    alloc full := rt_resolve(path)
     alloc cell := rt_alloc(INFO_SIZE)
-    alloc r := os_info(full, follow, cell)
+    alloc r := os_info(rt_at, full, follow, cell)
     if r < 0 {
         rt_free(cell, INFO_SIZE)
         if os_not_there(r) {
@@ -2454,12 +2548,12 @@ proc bi_file_info_2(t, path, ft, follow) {
 
 # link_target(path): where a symbolic link leads, as it is written there.
 proc bi_link_target(t, path) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("link_target() expects a path string")
     }
-    alloc full := rt_resolve(path)
     os_link_text := 0
-    alloc r := os_link_read(full)
+    alloc r := os_link_read(rt_at, full)
     if r < 0 {
         return rt_os_error("cannot read the link", full, 0 - r)
     }
@@ -2471,17 +2565,20 @@ proc bi_link_target(t, path) {
 # make_link(target, path): a symbolic link at `path` that leads to
 # `target`, which need not exist and is taken from the link's place.
 proc bi_make_link(tt, target, pt, path) {
-    if tt != T_STR or pt != T_STR {
+    if tt != T_STR {
         return rt_type_error("make_link() expects (target: str, path: str)")
     }
     if __peek64(target + S_BYTES) == 0 or rt_str_has_nul(target) {
         return rt_value_error("make_link: a link has to lead somewhere")
     }
-    alloc full := rt_resolve(path)
+    alloc full := rt_path(pt, path)
+    if full == 0 {
+        return rt_type_error("make_link() expects (target: str, path: str)")
+    }
     if __peek64(full + S_BYTES) == 0 {
         return rt_os_error("cannot make the link", full, 2)        # no such file
     }
-    alloc r := os_link_make(target, full)
+    alloc r := os_link_make(target, rt_at, full)
     if r < 0 {
         return rt_os_error("cannot make the link", full, 0 - r)
     }
@@ -2493,15 +2590,18 @@ proc bi_make_link(tt, target, pt, path) {
 # file_set_mtime(path, ms): when a file was written last, in ms since
 # 1970, as file_mtime gives it.
 proc bi_file_set_mtime(t, path, mt, ms) {
-    if t != T_STR or mt != T_INT {
+    if mt != T_INT {
         return rt_type_error("file_set_mtime() expects (path: str, ms: int)")
     }
     # From 1601, where Windows begins to count, to the end of 9999.
     if ms < -11644473600000 or ms > 253402300799999 {
         return rt_value_error("file_set_mtime: that is no time for a file")
     }
-    alloc full := rt_resolve(path)
-    alloc r := os_set_mtime(full, ms)
+    alloc full := rt_path(t, path)
+    if full == 0 {
+        return rt_type_error("file_set_mtime() expects (path: str, ms: int)")
+    }
+    alloc r := os_set_mtime(rt_at, full, ms)
     if r < 0 {
         return rt_os_error("cannot set the time of", full, 0 - r)
     }
@@ -2536,12 +2636,12 @@ proc bi_terminal_size(t, n) {
 # it is in use, and how much this user can still write, in bytes; then how
 # many files it can hold and can still take, and the size of its blocks.
 proc bi_disk_space(t, path) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("disk_space() expects a path string")
     }
-    alloc full := rt_resolve(path)
     alloc cell := rt_alloc(48)
-    alloc r := os_disk_space(full, cell)
+    alloc r := os_disk_space(rt_at, full, cell)
     if r < 0 {
         rt_free(cell, 48)
         return rt_os_error("cannot tell the space at", full, 0 - r)
@@ -2589,14 +2689,17 @@ proc bi_user_ids() {
 # user or the group as it is. A link is given away itself, not what it
 # points to.
 proc bi_file_set_owner(t, path, ut, uid, gt, gid) {
-    if t != T_STR or ut != T_INT or gt != T_INT {
+    if ut != T_INT or gt != T_INT {
         return rt_type_error("file_set_owner() expects (path: str, uid: int, gid: int)")
     }
     if uid < -1 or gid < -1 or uid >= 4294967295 or gid >= 4294967295 {
         return rt_value_error("file_set_owner: there is no such user or group")
     }
-    alloc full := rt_resolve(path)
-    alloc r := os_set_owner(full, uid, gid)
+    alloc full := rt_path(t, path)
+    if full == 0 {
+        return rt_type_error("file_set_owner() expects (path: str, uid: int, gid: int)")
+    }
+    alloc r := os_set_owner(rt_at, full, uid, gid)
     if r < 0 {
         return rt_os_error("cannot set the owner of", full, 0 - r)
     }
@@ -2675,7 +2778,13 @@ proc bi_file_write(t, h, dt, data) {
 }
 
 proc bi_file_close(t, h) {
-    alloc e := rt_file_entry(t, h, "file_close()")
+    if t != T_INT {
+        return rt_type_error("file_close() expects a handle")
+    }
+    alloc e := rt_file_known(h)
+    if e == 0 {
+        return rt_value_error("invalid file handle")
+    }
     alloc r := os_close(__peek64(e) - 1)
     __poke64(e, 0)
     if r < 0 and os_is_full(0 - r) {       # some disks say it only now
@@ -2712,11 +2821,11 @@ proc bi_file_tell(t, h) {
 }
 
 proc bi_read_file(t, path) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("read_file() expects a file path")
     }
-    alloc full := rt_resolve(path)
-    alloc fd := os_open(full, 0, 0)
+    alloc fd := os_open(rt_at, full, 0, 0)
     if fd < 0 {
         return rt_os_error_kind("ModuleImportError", "failed to read", full, 0 - fd)
     }
@@ -2732,22 +2841,22 @@ proc bi_read_file(t, path) {
 }
 
 proc bi_file_exists(t, path) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("file_exists() expects a path")
     }
-    alloc full := rt_resolve(path)
-    alloc r := os_exists(full)
+    alloc r := os_exists(rt_at, full)
     rt_drop(T_STR, full)
     rt_tag := T_BOOL
     return r
 }
 
 proc bi_is_dir(t, path) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("is_dir() expects a path")
     }
-    alloc full := rt_resolve(path)
-    alloc r := os_is_dir(full)
+    alloc r := os_is_dir(rt_at, full)
     rt_drop(T_STR, full)
     rt_tag := T_BOOL
     return r
@@ -2755,15 +2864,15 @@ proc bi_is_dir(t, path) {
 
 # read_dir(path): the names in a directory, sorted by their bytes.
 proc bi_read_dir(t, path) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("read_dir() expects a directory path")
     }
-    alloc full := rt_resolve(path)
     if __peek64(full + S_BYTES) == 0 {
         return rt_os_error("cannot read directory", full, 2)       # no such file
     }
     alloc l := rt_list_new()
-    alloc r := os_list_dir(full, l)
+    alloc r := os_list_dir(rt_at, full, l)
     if r < 0 {
         rt_drop(T_LIST, l)
         return rt_os_error("cannot read directory", full, 0 - r)
@@ -2823,26 +2932,26 @@ proc rt_sort_texts(items, n) {
 
 # make_dir(path): create a directory and any missing parents.
 proc bi_make_dir(t, path) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_type_error("make_dir() expects a path")
     }
-    alloc full := rt_resolve(path)
     alloc n := __peek64(full + S_BYTES)
     if n == 0 {
         return rt_os_error("cannot create directory", full, 2)     # no such file
     }
     alloc work := rt_str_from(full + S_DATA, n)
     alloc p := work + S_DATA
-    loop n > 0 and (__peek8(p + n - 1) == 47 or __peek8(p + n - 1) == 92) {
+    loop n > 0 and rt_is_mark(__peek8(p + n - 1)) {
         n := n - 1
         __poke8(p + n, 0)
     }
-    alloc i := 1
+    alloc i := rt_at == OS_HERE ? 1 : n    # nothing before a name in a folder
     loop i <= n {
         alloc c := __peek8(p + i)
-        if i == n or c == 47 or c == 92 {
+        if i == n or rt_is_mark(c) {
             __poke8(p + i, 0)
-            alloc r := os_mkdir(p)
+            alloc r := os_mkdir(rt_at, p)
             if r < 0 {
                 rt_drop(T_STR, work)
                 return rt_os_error("cannot create directory", full, 0 - r)
@@ -2858,30 +2967,20 @@ proc bi_make_dir(t, path) {
 }
 
 proc bi_chmod(t, path, mt, mode) {
-    if t != T_STR or mt != T_INT {
+    if mt != T_INT {
         return rt_type_error("chmod() expects (path, int)")
     }
-    alloc full := rt_resolve(path)
-    alloc r := os_chmod(full, mode)
+    alloc full := rt_path(t, path)
+    if full == 0 {
+        return rt_type_error("chmod() expects (path, int)")
+    }
+    alloc r := os_chmod(rt_at, full, mode)
     if r < 0 {
         return rt_os_error("cannot chmod", full, 0 - r)
     }
     rt_drop(T_STR, full)
     rt_tag := T_BOOL
     return 1
-}
-
-proc rt_has_nul(s) {
-    alloc p := s + S_DATA
-    alloc n := __peek64(s + S_BYTES)
-    alloc i := 0
-    loop i < n {
-        if __peek8(p + i) == 0 {
-            return 1
-        }
-        i := i + 1
-    }
-    return 0
 }
 
 # file_remove(path) takes away a file or a link, whatever that leads to,
@@ -2895,18 +2994,18 @@ proc bi_remove_dir(t, path) {
 }
 
 proc rt_remove(t, path, dir, what) {
-    if t != T_STR {
+    alloc full := rt_path(t, path)
+    if full == 0 {
         return rt_throw("TypeError", rt_str_concat(what, " expects a path"))
     }
-    if __peek64(path + S_BYTES) == 0 or rt_has_nul(path) {
+    if __peek64(full + S_BYTES) == 0 {
         return rt_throw("ValueError", rt_str_concat(what, ": invalid path"))
     }
-    alloc full := rt_resolve(path)
     alloc r := 0
     if dir {
-        r := os_rmdir(full)
+        r := os_rmdir(rt_at, full)
     } else {
-        r := os_unlink(full)
+        r := os_unlink(rt_at, full)
     }
     if r < 0 {
         return rt_os_error("cannot remove", full, 0 - r)
@@ -2917,15 +3016,16 @@ proc rt_remove(t, path, dir, what) {
 }
 
 proc bi_file_rename(ot, old_path, nt, new_path) {
-    if ot != T_STR or nt != T_STR {
+    alloc full_old := rt_path(ot, old_path)
+    alloc old_at := rt_at
+    alloc full_new := rt_path(nt, new_path)
+    if full_old == 0 or full_new == 0 {
         return rt_type_error("file_rename() expects (old_path, new_path)")
     }
-    if __peek64(old_path + S_BYTES) == 0 or __peek64(new_path + S_BYTES) == 0 or rt_has_nul(old_path) or rt_has_nul(new_path) {
+    if __peek64(full_old + S_BYTES) == 0 or __peek64(full_new + S_BYTES) == 0 {
         return rt_value_error("file_rename(): invalid path")
     }
-    alloc full_old := rt_resolve(old_path)
-    alloc full_new := rt_resolve(new_path)
-    alloc r := os_rename(full_old, full_new)
+    alloc r := os_rename(old_at, full_old, rt_at, full_new)
     if r < 0 {
         rt_drop(T_STR, full_new)
         return rt_os_error("cannot rename", full_old, 0 - r)
@@ -3186,14 +3286,15 @@ proc rt_stream_find(h) {
         rt_stream_kind := __peek64(e + 8)
         return __peek64(e) - 1
     }
-    if rt_files == 0 or h < 1 or h > FILES_MAX {
+    e := rt_file_known(h)
+    if e == 0 or (__peek64(e + 8) & FILE_FOLDER) != 0 {
         return -1
     }
     rt_stream_kind := H_FILE
-    if __peek64(rt_files + (h - 1) * 16 + 8) & FILE_OWN {
+    if __peek64(e + 8) & FILE_OWN {
         rt_out_flush()             # what `emit` wrote before comes first
     }
-    return __peek64(rt_files + (h - 1) * 16) - 1
+    return __peek64(e) - 1
 }
 
 # The same for a handle that bytes have to go through. `wrong` is the
@@ -5288,6 +5389,7 @@ proc rt_bi_init() {
     rt_bi_add("process_wait", bi_process_wait, 2)
     rt_bi_add("process_stop", bi_process_stop, 2)
     rt_bi_add("process_kill", bi_process_kill, 2)
+    rt_bi_add("open_dir", bi_open_dir, 1)
     rt_bi_add("file_open", bi_file_open_2, 2)
     rt_bi_add("file_open", bi_file_open_3, 3)
     rt_bi_add("file_read", bi_file_read_1, 1)
