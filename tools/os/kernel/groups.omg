@@ -1,0 +1,597 @@
+# tools/os/kernel/groups.omg
+#
+# Groups of machines, or multicast (raw-mode x86-64). What is sent to the address of a
+# group, 224.0.0.0 to 239.255.255.255 or ff00::/8, goes to every machine that has joined
+# it. A program joins with setsockopt (sockopt.omg), and with that this machine does.
+#
+# Three have to know: the network card, which would not listen otherwise; the routers and
+# switches, which send a group only to where somebody wants it; and udp_input, which gives
+# a copy to every socket that waits for it. Routers and switches are told with IGMP
+# version 3 (RFC 3376) and MLD version 2 (RFC 3810), and with the versions before those as
+# long as a router speaks them: when a group is joined or left, twice in case one gets
+# lost, and whenever a router asks.
+#
+# Joining only from certain senders is not there.
+
+alloc IP_IGMP           := 2
+
+alloc IGMP_QUERY        := 0x11
+alloc IGMP_REPORT_1     := 0x12
+alloc IGMP_REPORT_2     := 0x16
+alloc IGMP_LEAVE        := 0x17
+alloc IGMP_REPORT       := 0x22
+
+alloc MLD_QUERY         := 130
+alloc MLD_REPORT_OLD    := 131             # version 1
+alloc MLD_LEAVE_OLD     := 132
+alloc MLD_REPORT        := 143
+
+# What a report says about a group, the same numbers in both.
+alloc MG_LISTENS        := 2               # we are in it, whoever sends
+alloc MG_LEFT           := 3
+alloc MG_JOINED         := 4
+
+# One membership of a socket, in the list at SK_GROUPS, the latest first.
+alloc MB_NEXT           := 0
+alloc MB_CARD           := 8               # IFACE_LO or NET_IFACE
+alloc MB_ADDR           := 16
+alloc MB_SIZE           := 32
+
+# Linux allows so many for IPv4 too. For IPv6 it counts bytes.
+alloc MB_MOST           := 20
+alloc MB_MOST6          := 64
+
+# A group that at least one socket is in, or that everybody has just left.
+alloc GR_NEXT           := 0
+alloc GR_CARD           := 8
+alloc GR_ADDR           := 16
+alloc GR_USERS          := 32
+alloc GR_SAY            := 40              # how often to say so still
+alloc GR_TOLD           := 48              # 1: the routers have been told that we are in it
+alloc GR_SIZE           := 56
+
+alloc mg_list           := 0               # one of these for its GR_NEXT; the latest first
+alloc mg_scratch        := 0               # an address
+alloc mg_to             := 0               # and another one
+alloc mg_mac            := 0
+
+# When to tell the routers what, for each kind of IP.
+alloc MS_CHANGED        := 0               # tick for telling what is new, 0: nothing
+alloc MS_ALL            := 8               # how often to say all of our groups still
+alloc MS_ASKED          := 16              # tick for answering a router, 0: none has asked
+alloc MS_OLD            := 24              # until then a router only knows the version before
+alloc MS_OLDEST         := 32              # or version 1 of IGMP
+alloc MS_SIZE           := 40
+alloc mg_four           := 0
+alloc mg_six            := 0
+
+alloc mg_ip             := 0               # our IPv4 address when we last told,
+alloc mg_link           := 0               # and whether the cable was in
+
+# === Which We Are In ========================================================
+
+# Whether it is the address of a group.
+proc addr_is_group(a) {
+    if addr_is_v4(a) {
+        return __lsr(addr_v4(a), 28) == 14
+    }
+    return __peek8(a) == 0xFF
+}
+
+# Whether the address is there again on every network, so that a card has to be named too.
+proc addr6_needs_card(a) {
+    if __peek8(a) == 0xFF {
+        return (__peek8(a + 1) & 15) <= 2
+    }
+    return ip6_is_link_local(a)
+}
+
+proc mg_find(card, a) {
+    alloc g := __peek64(mg_list)
+    loop g != 0 {
+        if __peek64(g + GR_CARD) == card and addr_same(g + GR_ADDR, a) {
+            return g
+        }
+        g := __peek64(g + GR_NEXT)
+    }
+    return 0
+}
+
+# Groups that every machine is in, which nobody has to be told: 224.0.0.1, ff02::1, and
+# ff01::1, which never leaves a machine.
+proc mg_is_everybody(a) {
+    if addr_is_v4(a) {
+        return addr_v4(a) == 0xE0000001
+    }
+    return addr_same(a, ip6_group_all) or (__peek64(a) == 0x01FF and __peek64(a + 8) == __peek64(ip6_group_all + 8))
+}
+
+# Whether a packet to the group `a` that comes in at `card` is for this machine.
+proc mg_is_ours(card, a) {
+    if mg_is_everybody(a) {
+        return 1
+    }
+    alloc g := mg_find(card, a)
+    if g != 0 {
+        return __peek64(g + GR_USERS) > 0
+    }
+    if addr_is_v4(a) or card != NET_IFACE {
+        return 0
+    }
+    alloc e := a6_table
+    alloc end := e + A6_MAX * A6_SIZE
+    loop e < end {
+        if __peek64(e + A6_STATE) != 0 {
+            if addr_same(nd_group_of(nd_group, e + A6_ADDR), a) {
+                return 1
+            }
+        }
+        e += A6_SIZE
+    }
+    return 0
+}
+
+proc mg_is_ours4(card, ip) {
+    return mg_is_ours(card, addr_set_v4(mg_scratch, ip))
+}
+
+# The Ethernet address for a group.
+proc mg_mac_of(mac, a) {
+    if addr_is_v4(a) == 0 {
+        return ip6_group_mac(mac, a)
+    }
+    __poke8(mac, 1)
+    __poke8(mac + 1, 0)
+    __poke8(mac + 2, 0x5E)
+    __memcpy(mac + 3, a + 13, 3)
+    __poke8(mac + 3, __peek8(mac + 3) & 127)
+    return 0
+}
+
+# === Joining and Leaving ====================================================
+
+# The card for a group when a program has named none: 0 when there is no way to it.
+proc mg_card(a) {
+    if net_present == 0 {
+        return 0
+    }
+    if addr_is_v4(a) {
+        return (net_ip != 0) * NET_IFACE
+    }
+    return (ip6_on != 0) * NET_IFACE
+}
+
+# The socket joins the group `a` on a card, 0: the usual one. Returns 0 or an error.
+proc mg_join(sk, a, card) {
+    alloc four := addr_is_v4(a)
+    if card == 0 and four { card := mg_card(a) }
+    if (card == 0 and four) or card < 0 or card > NET_IFACE {
+        return 0 - ENODEV
+    }
+    alloc n := 0
+    alloc m := __peek64(sk + SK_GROUPS)
+    loop m != 0 {
+        if addr_same(m + MB_ADDR, a) and (card == 0 or card == __peek64(m + MB_CARD)) {
+            return NET_EADDRINUSE
+        }
+        n += addr_is_v4(m + MB_ADDR) == four
+        m := __peek64(m + MB_NEXT)
+    }
+    if card == 0 { card := mg_card(a) }
+    if card == 0 {
+        return 0 - ENODEV
+    }
+    if n >= MB_MOST and four {
+        return NET_ENOBUFS
+    }
+    if n >= MB_MOST6 {
+        return NET_ENOMEM
+    }
+    m := kmalloc(MB_SIZE)
+    if m == 0 {
+        return NET_ENOMEM
+    }
+    alloc g := mg_find(card, a)
+    if g == 0 {
+        g := kcalloc(GR_SIZE)
+        if g == 0 {
+            kfree(m)
+            return NET_ENOMEM
+        }
+        __poke64(g + GR_CARD, card)
+        addr_copy(g + GR_ADDR, a)
+        mg_first(g)
+    } elif __peek64(g + GR_USERS) == 0 {
+        # It is only there because the routers are still to be told that we have left it.
+        alloc at := mg_list
+        loop __peek64(at) != g { at := __peek64(at) + GR_NEXT }
+        __poke64(at, __peek64(g + GR_NEXT))
+        mg_first(g)
+    }
+    __poke64(g + GR_USERS, __peek64(g + GR_USERS) + 1)
+    if __peek64(g + GR_USERS) == 1 { mg_changed(g) }
+    __poke64(m + MB_CARD, card)
+    addr_copy(m + MB_ADDR, a)
+    __poke64(m + MB_NEXT, __peek64(sk + SK_GROUPS))
+    __poke64(sk + SK_GROUPS, m)
+    return 0
+}
+
+proc mg_first(g) {
+    __poke64(g + GR_NEXT, __peek64(mg_list))
+    return __poke64(mg_list, g)
+}
+
+# It leaves the group again, on a card or, with 0, the one that it joined last.
+proc mg_leave(sk, a, card) {
+    alloc at := sk + SK_GROUPS
+    loop __peek64(at) != 0 {
+        alloc m := __peek64(at)
+        if addr_same(m + MB_ADDR, a) and (card == 0 or card == __peek64(m + MB_CARD)) {
+            __poke64(at, __peek64(m + MB_NEXT))
+            mg_drop(m)
+            return 0
+        }
+        at := m + MB_NEXT
+    }
+    return 0 - EADDRNOTAVAIL
+}
+
+# For a socket that is closed.
+proc mg_leave_all(sk) {
+    loop __peek64(sk + SK_GROUPS) != 0 {
+        alloc m := __peek64(sk + SK_GROUPS)
+        __poke64(sk + SK_GROUPS, __peek64(m + MB_NEXT))
+        mg_drop(m)
+    }
+    return 0
+}
+
+proc mg_drop(m) {
+    alloc g := mg_find(__peek64(m + MB_CARD), m + MB_ADDR)
+    kfree(m)
+    __poke64(g + GR_USERS, __peek64(g + GR_USERS) - 1)
+    if __peek64(g + GR_USERS) == 0 { mg_changed(g) }
+    return 0
+}
+
+# Somebody is in the group now, or nobody is any more. A program that joins and leaves one
+# group after the other must not fill the memory and the network with that: when nobody was
+# told that we are in it, nobody has to be told that we are not.
+proc mg_changed(g) {
+    __poke64(g + GR_SAY, 0)
+    alloc tell := __peek64(g + GR_USERS) > 0 or __peek64(g + GR_TOLD) != 0
+    if tell and __peek64(g + GR_CARD) == NET_IFACE and mg_is_everybody(g + GR_ADDR) == 0 {
+        __poke64(g + GR_SAY, 2)
+        alloc s := mg_six
+        if addr_is_v4(g + GR_ADDR) { s := mg_four }
+        __poke64(s + MS_CHANGED, pit_ticks)
+    }
+    mg_tell_card()
+    return mg_sweep()
+}
+
+# Forget the groups that nobody is in and that need not be spoken of any more.
+proc mg_sweep() {
+    alloc at := mg_list
+    loop __peek64(at) != 0 {
+        alloc g := __peek64(at)
+        if __peek64(g + GR_USERS) == 0 and __peek64(g + GR_SAY) == 0 {
+            __poke64(at, __peek64(g + GR_NEXT))
+            kfree(g)
+        } else {
+            at := g + GR_NEXT
+        }
+    }
+    return 0
+}
+
+# Whether the socket gets a datagram to `dst`, the address of a group or everybody's, that
+# came in at net_in_card. As on Linux it also gets those that another program has joined,
+# unless it has said that it does not want that (IP_MULTICAST_ALL).
+proc mg_wants(sk, dst) {
+    if addr_is_group(dst) == 0 {
+        return 1
+    }
+    alloc four := addr_is_v4(dst)
+    alloc m := __peek64(sk + SK_GROUPS)
+    loop m != 0 {
+        if addr_same(m + MB_ADDR, dst) and (four == 0 or __peek64(m + MB_CARD) == net_in_card) {
+            return 1
+        }
+        m := __peek64(m + MB_NEXT)
+    }
+    if four {
+        return (__peek64(sk + SK_OPTIONS) & SKO_ONLY_MINE) == 0
+    }
+    return (__peek64(sk + SK_OPTIONS) & SKO_ONLY_MINE6) == 0
+}
+
+# === The Card ===============================================================
+
+# Tell the card in use which groups to listen to.
+proc mg_tell_card() {
+    if net_present == 0 {
+        return 0
+    }
+    card_groups_clear()
+    mg_mac_of(mg_mac, addr_set_v4(mg_scratch, 0xE0000001))
+    card_group_add(mg_mac)
+    if ip6_on != 0 {
+        mg_mac_of(mg_mac, ip6_group_all)
+        card_group_add(mg_mac)
+        alloc e := a6_table
+        alloc end := e + A6_MAX * A6_SIZE
+        loop e < end {
+            if __peek64(e + A6_STATE) != 0 {
+                mg_mac_of(mg_mac, nd_group_of(nd_group, e + A6_ADDR))
+                card_group_add(mg_mac)
+            }
+            e += A6_SIZE
+        }
+    }
+    alloc g := __peek64(mg_list)
+    loop g != 0 {
+        if __peek64(g + GR_CARD) == NET_IFACE and __peek64(g + GR_USERS) > 0 {
+            mg_mac_of(mg_mac, g + GR_ADDR)
+            card_group_add(mg_mac)
+        }
+        g := __peek64(g + GR_NEXT)
+    }
+    return 0
+}
+
+# Another card is in use.
+proc mg_new_card() {
+    mg_link := 0
+    return mg_tell_card()
+}
+
+# Our IPv6 addresses are others now, and each has a group of its own (nd.omg). Or this is
+# another network: all of its routers have to be told everything, in `ticks`.
+proc mg_say_all(s, ticks) {
+    __poke64(s + MS_ALL, 2)
+    __poke64(s + MS_CHANGED, pit_ticks + ticks)
+    return 0
+}
+
+# === Telling the Routers ====================================================
+
+alloc mg_n              := 0               # groups in the report that is put together
+alloc MG_AT_ONCE        := 60              # so many fit
+
+# Several times a second.
+proc mg_tick() {
+    alloc link := net_link_up()
+    if link != 0 and (mg_link == 0 or mg_ip != net_ip) {
+        mg_say_all(mg_four, 10)
+        if mg_link == 0 { mg_say_all(mg_six, 10) }
+        mg_ip := net_ip
+    }
+    mg_link := link
+    if link == 0 {
+        return 0
+    }
+    if net_ip != 0 { mg_tick_of(mg_four) }
+    if ip6_on != 0 { mg_tick_of(mg_six) }
+    return 0
+}
+
+proc mg_tick_of(s) {
+    alloc at := __peek64(s + MS_CHANGED)
+    if at != 0 and pit_ticks >= at {
+        __poke64(s + MS_CHANGED, 0)
+        mg_report(s, 1)
+    }
+    at := __peek64(s + MS_ASKED)
+    if at != 0 and pit_ticks >= at {
+        __poke64(s + MS_ASKED, 0)
+        mg_report(s, 0)
+    }
+    return 0
+}
+
+# Tell which groups we are in, or with `news` what has changed.
+proc mg_report(s, news) {
+    alloc all := __peek64(s + MS_ALL)
+    alloc again := news != 0 and all > 1
+    mg_n := 0
+    if s == mg_six and (news == 0 or all > 0) {
+        alloc e := a6_table
+        alloc end := e + A6_MAX * A6_SIZE
+        loop e < end {
+            if __peek64(e + A6_STATE) != 0 {
+                mg_say(s, MG_LISTENS + news * 2, nd_group_of(nd_group, e + A6_ADDR))
+            }
+            e += A6_SIZE
+        }
+    }
+    alloc g := __peek64(mg_list)
+    loop g != 0 {
+        alloc said := __peek64(g + GR_CARD) == NET_IFACE and mg_is_everybody(g + GR_ADDR) == 0
+        if said and addr_is_v4(g + GR_ADDR) == (s == mg_four) {
+            alloc say := __peek64(g + GR_SAY)
+            if __peek64(g + GR_USERS) > 0 { __poke64(g + GR_TOLD, 1) }
+            if news == 0 {
+                if __peek64(g + GR_USERS) > 0 { mg_say(s, MG_LISTENS, g + GR_ADDR) }
+            } elif __peek64(g + GR_USERS) == 0 {
+                mg_say(s, MG_LEFT, g + GR_ADDR)
+            } elif all > 0 or say > 0 {
+                mg_say(s, MG_JOINED, g + GR_ADDR)
+            }
+            if news != 0 and say > 0 {
+                __poke64(g + GR_SAY, say - 1)
+                again := again or say > 1
+            }
+        }
+        g := __peek64(g + GR_NEXT)
+    }
+    mg_send(s)
+    if news == 0 {
+        return 0
+    }
+    __poke64(s + MS_ALL, max2(all - 1, 0))
+    if again { __poke64(s + MS_CHANGED, pit_ticks + 1 + __umod(rng_next() & 0xFFFFFF, 100)) }
+    return mg_sweep()
+}
+
+# Where the message is put together. In front of that of MLD is a header with one option:
+# routers should look at it. For IGMP it is in the IP header (ip4_put).
+proc mg_message(s) {
+    if s == mg_six {
+        return net_tx + IP_PAYLOAD + 8
+    }
+    return net_tx + IP_PAYLOAD
+}
+
+# One group goes into the report. The old versions have a message for each.
+proc mg_say(s, kind, a) {
+    alloc m := mg_message(s)
+    if pit_ticks < __peek64(s + MS_OLD) {
+        return mg_say_old(s, kind, a)
+    }
+    alloc r := m + 8 + mg_n * 8
+    if s == mg_six { r := m + 8 + mg_n * 20 }
+    __memset(r, 0, 4)
+    __poke8(r, kind)
+    if s == mg_six {
+        addr_copy(r + 4, a)
+    } else {
+        put_be32(r + 4, addr_v4(a))
+    }
+    mg_n += 1
+    if mg_n == MG_AT_ONCE { mg_send(s) }
+    return 0
+}
+
+proc mg_send(s) {
+    if mg_n == 0 {
+        return 0
+    }
+    alloc m := mg_message(s)
+    alloc n := mg_n
+    mg_n := 0
+    __memset(m, 0, 8)
+    put_be16(m + 6, n)
+    if s == mg_six {
+        __poke8(m, MLD_REPORT)
+        return mld_send(ip6_group_mld, 8 + n * 20)
+    }
+    __poke8(m, IGMP_REPORT)
+    return igmp_send(addr_set_v4(mg_to, 0xE0000016), 8 + n * 8)
+}
+
+proc mg_say_old(s, kind, a) {
+    alloc m := mg_message(s)
+    alloc left := kind == MG_LEFT
+    __memset(m, 0, 8)
+    if s == mg_six {
+        addr_copy(m + 8, a)
+        if left {
+            __poke8(m, MLD_LEAVE_OLD)
+            return mld_send(ip6_group_routers, 24)
+        }
+        __poke8(m, MLD_REPORT_OLD)
+        return mld_send(addr_copy(mg_to, a), 24)
+    }
+    put_be32(m + 4, addr_v4(a))
+    if pit_ticks < __peek64(s + MS_OLDEST) {
+        if left {
+            return 0                        # they find out by asking
+        }
+        __poke8(m, IGMP_REPORT_1)
+        return igmp_send(addr_copy(mg_to, a), 8)
+    }
+    if left {
+        __poke8(m, IGMP_LEAVE)
+        return igmp_send(addr_set_v4(mg_to, 0xE0000002), 8)
+    }
+    __poke8(m, IGMP_REPORT_2)
+    return igmp_send(addr_copy(mg_to, a), 8)
+}
+
+# These never leave the network: no router passes them on.
+proc igmp_send(dst, len) {
+    alloc m := net_tx + IP_PAYLOAD
+    __poke16(m + 2, net_sum_end(net_sum(0, m, len)))
+    return ip_send_with(CUT_NEVER, 2, 0xC0, IP_IGMP, net_ip_addr, dst, len)
+}
+
+proc mld_send(dst, len) {
+    alloc o := net_tx + IP_PAYLOAD
+    __poke32(o, 0x0205003A)                 # an ICMPv6 message follows; option 5
+    __poke32(o + 4, 0x00010000)
+    return icmp6_send(IP6_HOP_OPTIONS, 8, ip6_source_for(ip6_group_mld), dst, len, 1)
+}
+
+# === Routers That Ask =======================================================
+
+# "Which groups do you want?", or whether somebody wants the group `a`. All that do
+# answer, so each waits a different time, at most `most` ticks.
+proc mg_on_query(s, a, most) {
+    if addr_is_none(a) == 0 and mg_is_ours(NET_IFACE, a) == 0 {
+        return 0
+    }
+    alloc at := pit_ticks + __umod(rng_next() & 0xFFFFFF, max2(most, 1))
+    if __peek64(s + MS_ASKED) == 0 or at < __peek64(s + MS_ASKED) {
+        __poke64(s + MS_ASKED, max2(at, 1))
+    }
+    return 0
+}
+
+# How long to go on in the old way after somebody has asked in the old way, in ticks.
+alloc MG_OLD_TICKS      := 26_000
+
+# The IGMP message at p. A router lowers the 1 in front of it, so it is from here.
+proc igmp_input(h, p, len) {
+    if len < 8 or __peek8(h + 8) != 1 {
+        return 0
+    }
+    if net_sum_end(net_sum(0, p, len)) != 0 {
+        ip_rx_bad += 1
+        return 0
+    }
+    if __peek8(p) != IGMP_QUERY {
+        return 0                            # another machine tells the routers
+    }
+    alloc tenths := __peek8(p + 1)
+    if len < 12 {
+        __poke64(mg_four + MS_OLD, pit_ticks + MG_OLD_TICKS)
+        if tenths == 0 {
+            __poke64(mg_four + MS_OLDEST, pit_ticks + MG_OLD_TICKS)
+            tenths := 100
+        }
+    } elif tenths >= 128 {
+        tenths := ((tenths & 15) | 16) << (((tenths >> 4) & 7) + 3)
+    }
+    return mg_on_query(mg_four, addr_set_v4(mg_to, get_be32(p + 4)), tenths * 10)
+}
+
+# The same with MLD. Version 1 has 24 bytes.
+proc mld_input(h, p, len) {
+    if len < 24 or __peek8(h + 7) != 1 or ip6_is_link_local(h + 8) == 0 {
+        return 0
+    }
+    if len < 28 {
+        __poke64(mg_six + MS_OLD, pit_ticks + MG_OLD_TICKS)
+    }
+    alloc ms := get_be16(p + 4)
+    if len >= 28 and ms >= 0x8000 {
+        ms := ((ms & 0xFFF) | 0x1000) << (((ms >> 12) & 7) + 3)
+    }
+    return mg_on_query(mg_six, p + 8, __udiv(ms, 10))
+}
+
+proc mg_init() {
+    mg_list := kcalloc(GR_SIZE)
+    alloc m := kcalloc(48 + 2 * MS_SIZE)
+    if m == 0 or mg_list == 0 {
+        return 0
+    }
+    mg_scratch := m
+    mg_to := m + 16
+    mg_mac := m + 32
+    mg_four := m + 48
+    mg_six := mg_four + MS_SIZE
+    return 1
+}
