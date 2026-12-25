@@ -42,6 +42,9 @@ requests have the rest.
   ([`tools/unix`](tools/unix/README.md#archives)), and the file manager
   unpacks and makes them. `.xz`, `.bz2` and `.zst`, alone or around a tar,
   are unpacked as well, also by `unxz`, `bunzip2` and `unzstd`.
+- 47 commands for OMG OS that scripts and people expect, among them `less`,
+  `top`, `watch`, `time`, `timeout`, `pkill`, `sha256sum`, `split`, `join`,
+  `comm`, `od`, `tree` and `patch`. What they print was compared with GNU's.
 - The key Print saves a picture of the screen, and with Alt one of the
   window in front. The window server gives the screen to nobody but the
   shell, and to that only when the key was pressed.
@@ -149,6 +152,8 @@ requests have the rest.
 - The boot checks of OMG OS hold on computers that stand still for moments,
   which failed one run in a few. They found a processor core that stopped
   taking interrupts, and a sleep without an end that ended at once (#159).
+- The kernel of OMG OS keeps the right time when one of its first
+  measurements of the processor's speed is wrong (#165).
 - Of several servers that started at the same moment on one socket file, a
   later one could take it from an earlier one (#154).
 - An import that was first met inside a proc crashed the program or left
