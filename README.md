@@ -1197,6 +1197,7 @@ test discovery, static checking, and source emission:
 | `omg` | Start the interactive REPL |
 | `omg <file.omg> [args...]` | Compile and run, as machine code on x86-64 Linux and Windows |
 | `omg --vm <file> [args...]` | Run on the bytecode interpreter |
+| `omg --profile [--stacks <out>] <file> [args...]` | Run, and say which procs and lines took the time ([more](docs/07-debugging.md#measuring)) |
 | `omg -e \| --eval <code> [args...]` | Evaluate an inline OMG snippet |
 | `omg --fmt [--check] <file.omg>...` | Format source files (`--check` exits 1 if any file needs formatting) |
 | `omg --test [path...]` | Discover and run `*_test.omg` suites with timing and pass/fail summary |
@@ -1268,6 +1269,7 @@ omglang/
 │   ├── compiler.omg     the compiler: source to bytecode
 │   ├── bytecode.omg     reads a .omgb file back in
 │   ├── vm.omg           the bytecode interpreter (`omg --vm`, the REPL)
+│   ├── profile.omg      adds up where a program spends its time (`omg --profile`)
 │   ├── backends/        bytecode to something that runs without the VM
 │   │   ├── backend.omg      what the back ends share (scope analysis)
 │   │   ├── native-x64.omg   x86-64 back end: machine code, ELF and PE files (`omg --build`)

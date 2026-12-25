@@ -1,0 +1,493 @@
+;;;omg
+
+# profile.omg
+#
+# omg --profile: where a program spends its time. The program runs in a
+# process of its own, as machine code, and is asked every millisecond (at
+# first four times as often) where it is; the runtime does that
+# (os_profile_tick in runtime/x64). What it says arrives here through a
+# socket and is added up: for every proc and every line, how much time of
+# the processor went by there.
+#
+# First comes a text, hosted_map() of the x86-64 back end, up to an empty
+# line. Then samples of 64-bit words: how many words, nanoseconds of the
+# processor since the sample before, the address, the word on top of the
+# stack, and the return addresses from the innermost call outwards.
+
+import "backends/backend.omg" as be
+
+alloc ROWS := 15               # of each table
+
+# The map: procs by address, and where the code of each line begins.
+alloc starts := []
+alloc names := []
+alloc files := []
+alloc line_at := []
+alloc line_file := []
+alloc line_no := []
+alloc code_from := 0           # the program's own code; the runtime's is below
+alloc code_to := 0
+alloc runtime_to := 0
+
+# What was counted, in nanoseconds.
+alloc total := 0
+alloc samples := 0
+alloc without_place := 0       # in pieces too short to say where
+alloc own := {}                # proc -> time in it, and in the runtime for it
+alloc whole := {}              # proc -> the same with the procs it called
+alloc seen := {}               # proc -> the last sample that has it
+alloc by_line := {}            # "file:line" -> time, as in `own`
+alloc in_runtime := {}         # name -> time in a call of the runtime
+alloc stacks := {}             # "a;b;c" -> time, if somebody asked
+alloc want_stacks := false
+
+alloc OUTSIDE := -1            # a place that is in neither code
+alloc places := {}             # address -> proc or OUTSIDE
+
+# The last entry of the sorted `list` that is not above `x`, or -1.
+proc find(list, x) {
+    alloc lo := 0
+    alloc hi := length(list)
+    loop lo < hi {
+        alloc mid := (lo + hi) // 2
+        if list[mid] <= x {
+            lo := mid + 1
+        } else {
+            hi := mid
+        }
+    }
+    return lo - 1
+}
+
+proc read_map(text) {
+    alloc procs := []
+    alloc from := 0
+    loop from < length(text) {
+        alloc to := str_find(text, "\n", from)
+        if to < 0 {
+            to := length(text)
+        }
+        alloc what := text[from]
+        alloc row := text[from + 2:to]
+        from := to + 1
+        alloc a := str_find(row, " ")
+        if what == "S" {
+            append(procs, [int(row[0:a]), row[a + 1:]])
+        } elif what == "F" {
+            append(files, row)
+        } elif what == "L" {
+            alloc b := str_find(row, " ", a + 1)
+            append(line_at, int(row[0:a]))
+            append(line_file, int(row[a + 1:b]))
+            append(line_no, int(row[b + 1:]))
+        } elif what == "R" {
+            runtime_to := int(row)
+        } elif what == "B" {
+            code_from := int(row)
+        } elif what == "E" {
+            code_to := int(row)
+        }
+    }
+    for p in be.sorted_by_first(procs) {
+        append(starts, p[0])
+        append(names, p[1])
+    }
+}
+
+proc is_ours(address) {
+    return address >= code_from and address < code_to
+}
+
+# The proc that an address is in.
+proc place(address) {
+    if has_key(places, address) {
+        return places[address]
+    }
+    alloc p := OUTSIDE
+    if is_ours(address) or address < runtime_to {
+        p := find(starts, address)
+    }
+    places[address] := p
+    return p
+}
+
+# A name for people: the back end puts "omg:" before the program's own,
+# and the runtime "bi_" before a builtin.
+proc shown(p) {
+    if p < 0 {
+        return "(a library or the system)"
+    }
+    alloc name := names[p]
+    if length(name) > 4 and name[0:4] == "omg:" {
+        return name[4:]
+    }
+    if length(name) > 3 and name[0:3] == "bi_" {
+        return name[3:]
+    }
+    if name[0] == "." {
+        return "giving memory back"
+    }
+    return name
+}
+
+# "file:line", with the file as short as it can be from here.
+proc line_name(i) {
+    alloc file := files[line_file[i]]
+    alloc n := length(current_dir)
+    if n > 0 and length(file) > n + 1 and file[0:n] == current_dir and (file[n] == "/" or file[n] == "\\") {
+        file := file[n + 1:]
+    }
+    return file + ":" + line_no[i]
+}
+
+proc add(counts, key, time) {
+    if has_key(counts, key) {
+        counts[key] := counts[key] + time
+    } else {
+        counts[key] := time
+    }
+}
+
+# One sample: `at` is the address, `calls` the return addresses.
+proc count(time, at, top, calls) {
+    if at == 0 {
+        without_place := without_place + time
+        return none
+    }
+    samples := samples + 1
+    total := total + time
+    alloc p := place(at)
+    alloc chain := [p]
+    alloc spots := [at]
+    # A few pieces of code of the runtime have no frame of their own.
+    if p >= 0 and names[p][0] == "." and (length(calls) == 0 or calls[0] != top) {
+        append(chain, place(top - 1))
+        append(spots, top - 1)
+    }
+    for c in calls {
+        append(chain, place(c - 1))
+        append(spots, c - 1)
+    }
+    alloc i := 0
+    alloc inner := true
+    for at in spots {
+        p := chain[i]
+        if is_ours(at) {
+            if inner {
+                inner := false
+                add(own, p, time)
+                add(by_line, line_name(find(line_at, at)), time)
+                if i > 0 {
+                    add(in_runtime, shown(chain[i - 1]), time)
+                }
+            }
+            if names[p] != "_start" and (has_key(seen, p) == false or seen[p] != samples) {
+                seen[p] := samples
+                add(whole, p, time)
+            }
+        }
+        i := i + 1
+    }
+    if want_stacks {
+        alloc text := ""
+        i := length(chain) - 1
+        loop i >= 0 {
+            alloc name := shown(chain[i])
+            if name != "_start" {
+                text := text == "" ? name : text + ";" + name
+            }
+            i := i - 1
+        }
+        add(stacks, text, time)
+    }
+}
+
+proc word(b, at) {
+    return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) | (b[at + 4] << 32) | (b[at + 5] << 40) | (b[at + 6] << 48) | (b[at + 7] << 56)
+}
+
+# Count the samples that are complete in `b`, and return the rest of it.
+proc take(b) {
+    alloc at := 0
+    alloc n := length(b)
+    loop at + 8 <= n {
+        alloc words := word(b, at)
+        if at + words * 8 > n {
+            break
+        }
+        alloc calls := []
+        alloc i := 4
+        loop i < words {
+            append(calls, word(b, at + i * 8))
+            i := i + 1
+        }
+        count(word(b, at + 8), word(b, at + 16), word(b, at + 24), calls)
+        at := at + words * 8
+    }
+    return b[at:]
+}
+
+# === The report ==========================================================
+
+proc padded(text, width) {
+    loop length(text) < width {
+        text := " " + text
+    }
+    return text
+}
+
+proc share(time) {
+    alloc tenths := total == 0 ? 0 : (time * 1000 + total // 2) // total
+    return padded(f"{tenths // 10}.{tenths % 10}%", 7)
+}
+
+proc seconds(ns) {
+    alloc ms := (ns + 500000) // 1000000
+    alloc rest := "" + (ms % 1000)
+    loop length(rest) < 3 {
+        rest := "0" + rest
+    }
+    return f"{ms // 1000}.{rest} s"
+}
+
+# [time, key] of the largest entries, the largest first. What is less
+# than a thousandth of it all is left out.
+proc largest(counts) {
+    alloc pairs := []
+    for key, time in counts {
+        if time * 1000 >= total {
+            append(pairs, [0 - time, key])
+        }
+    }
+    alloc out := []
+    for p in be.sorted_by_first(pairs)[0:ROWS] {
+        append(out, [0 - p[0], p[1]])
+    }
+    return out
+}
+
+proc proc_row(p) {
+    alloc alone := has_key(own, p) ? own[p] : 0
+    alloc name := shown(int(p))
+    if name != "<top-level>" {
+        name := f"{name}  ({line_name(find(line_at, starts[int(p)]))})"
+    }
+    return f"{share(alone)}     {share(whole[p])}  {name}"
+}
+
+# The text of a line of the program, or "" if its file is not there.
+alloc sources := {}
+proc source_line(name) {
+    alloc a := length(name) - 1
+    loop name[a] != ":" {
+        a := a - 1
+    }
+    alloc file := name[0:a]
+    if has_key(sources, file) == false {
+        alloc lines := []
+        alloc text := read_file(file)
+        if text != false {
+            alloc from := 0
+            loop from <= length(text) {
+                alloc to := str_find(text, "\n", from)
+                if to < 0 {
+                    to := length(text)
+                }
+                append(lines, text[from:to])
+                from := to + 1
+            }
+        }
+        sources[file] := lines
+    }
+    alloc n := int(name[a + 1:])
+    if n < 1 or n > length(sources[file]) {
+        return ""
+    }
+    alloc line := sources[file][n - 1]
+    alloc i := 0
+    loop i < length(line) and (line[i] == " " or line[i] == "\t" or line[i] == "\r") {
+        i := i + 1
+    }
+    return line[i:]
+}
+
+proc report(clock_ms) {
+    alloc out := [f"{seconds(total)} of the processor in {seconds(clock_ms * 1000000)}, {samples} samples"]
+    if without_place > 0 {
+        append(out, f"and {seconds(without_place)} in pieces too short to say where, between waits")
+    }
+    if total == 0 {
+        return out
+    }
+    append(out, "")
+    append(out, "   self  with calls  proc")
+    for row in largest(own) {
+        append(out, proc_row(row[1]))
+    }
+    # Those that mostly call others, which the first table may not have.
+    alloc callers := {}
+    for p, time in whole {
+        if time - (has_key(own, p) ? own[p] : 0) >= total // 200 + 1 {
+            callers[p] := time
+        }
+    }
+    if length(callers) > 1 {
+        append(out, "")
+        append(out, "   self  with calls  proc, by the time with calls")
+        for row in largest(callers) {
+            append(out, proc_row(row[1]))
+        }
+    }
+    append(out, "")
+    append(out, "   self  line")
+    for row in largest(by_line) {
+        append(out, f"{share(row[0])}  {row[1]}  {source_line(row[1])}")
+    }
+    alloc rows := largest(in_runtime)
+    if length(rows) > 0 {
+        append(out, "")
+        append(out, "   time  in the runtime, for")
+        for row in rows {
+            append(out, f"{share(row[0])}  {row[1]}")
+        }
+    }
+    return out
+}
+
+# "outer;inner 1234", with microseconds: what flame graph programs read.
+proc folded() {
+    alloc out := []
+    for stack, time in stacks {
+        append(out, f"{stack} {(time + 500) // 1000}")
+    }
+    return out
+}
+
+# === Watching a program ==================================================
+
+# A socket for one connection from this machine: [handle, what connect()
+# has to know, its file or ""].
+proc listen() {
+    alloc dir := "/tmp"
+    for name in ["TMPDIR", "TEMP"] {
+        alloc value := env_get(name)
+        if value != none and value != "" {
+            dir := value
+            break
+        }
+    }
+    alloc path := f"{dir}/omg-profile-{getpid()}.sock"
+    try {
+        return [tcp_listen("unix:" + path, 0), "0 unix:" + path, path]
+    } except e { }
+    # Older Windows has no such sockets, and a path can be too long.
+    alloc port := 49152 + getpid() % 16000
+    alloc left := 100
+    loop true {
+        try {
+            return [tcp_listen("127.0.0.1", port), f"{port} 127.0.0.1", ""]
+        } except e {
+            left := left - 1
+            if left == 0 {
+                exit_with_error("omg --profile: there is no socket to be had: " + e)
+            }
+        }
+        port := 49152 + (port + 7) % 16000
+    }
+}
+
+# The other end, for the program's process.
+proc connect(to) {
+    alloc space := str_find(to, " ")
+    return tcp_connect(to[space + 1:], int(to[0:space]))
+}
+
+# Start `argv` with the place of a socket after its first two items, count
+# what it says until it is over, and print the report to stderr. Returns
+# the exit code of the program. `stacks_to` is a file for folded(), or "".
+proc watch(argv, stacks_to) {
+    want_stacks := stacks_to != ""
+    alloc place := listen()
+    alloc listener := place[0]
+    alloc child := process_start(argv[0:2] + [place[1]] + argv[2:], {})
+    # Ctrl-C is for the program: it ends it or does not. Who asks only this
+    # process to end means both.
+    alloc asked := interrupted()
+    alloc asked_at := none
+    alloc code := none
+    alloc h := none
+    loop h == none and code == none {
+        if length(tcp_poll([listener], [], 50)[0]) > 0 {
+            h := tcp_accept(listener)
+        } else {
+            code := process_wait(child.process, 0)
+        }
+    }
+    tcp_close(listener)
+    if place[2] != "" {
+        try { file_remove(place[2]) } except e { }
+    }
+    if h == none {
+        return code                 # there was nothing to run
+    }
+    alloc began := time_ms()
+    alloc rest := to_bytes([])
+    alloc map_read := false
+    loop true {
+        if length(tcp_poll([h], [], 250)[0]) > 0 {
+            alloc more := tcp_read(h, 1048576)
+            if length(more) == 0 {
+                break
+            }
+            rest := rest + more
+            if map_read == false {
+                alloc end := end_of_map(rest)
+                if end < 0 {
+                    continue
+                }
+                read_map(bytes_to_string(rest[0:end]))
+                rest := rest[end + 2:]
+                map_read := true
+                began := time_ms()
+            }
+            rest := take(rest)
+        }
+        if asked_at == none and interrupted() > asked {
+            asked_at := time_ms()
+        }
+        if asked_at != none and time_ms() - asked_at > 500 {
+            asked := interrupted()
+            asked_at := none
+            process_stop(child.process, false)
+        }
+    }
+    tcp_close(h)
+    code := process_wait(child.process, -1)
+    if map_read == false {
+        return code
+    }
+    alloc out := file_open("/dev/stderr", "a")
+    for line in report(time_ms() - began) {
+        file_write(out, line + "\n")
+    }
+    file_close(out)
+    if want_stacks {
+        out := file_open(stacks_to, "w")
+        for line in folded() {
+            file_write(out, line + "\n")
+        }
+        file_close(out)
+    }
+    return code
+}
+
+proc end_of_map(b) {
+    alloc i := 0
+    loop i + 1 < length(b) {
+        if b[i] == 10 and b[i + 1] == 10 {
+            return i
+        }
+        i := i + 1
+    }
+    return -1
+}
