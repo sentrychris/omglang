@@ -674,6 +674,54 @@ osn_names() {
 osn_later osn_names
 osn_begin
 
+# osn_clock: a machine whose clock is a day slow. Somebody sets it, and still wrong. Then
+# the time service starts, with three time servers on this computer, of which one is wrong
+# too. Leaves its log in clock.log.
+for osn_p in tools/timed/timed tests/timed/server tools/unix/date; do
+    osn_build=$("$OMG_NATIVE" --build "$osn_p.omg" "$OSN_W/$(basename "$osn_p")" 2>&1)
+    assert_contains "$osn_p builds" "built:" "$osn_build"
+done
+osn_times=""
+for osn_p in 0 0 90000; do
+    "$OSN_W/server" "$osn_p" > "$OSN_W/time.out" 2>&1 &
+    osn_timers="${osn_timers:-} $!"
+    osn_wait "$OSN_W/time.out" '^port '
+    osn_times="$osn_times, \"10.0.2.2:$(sed -n 's/^port //p' "$OSN_W/time.out")\""
+    mv "$OSN_W/time.out" "$OSN_W/time.${osn_times##*:}"
+done
+echo "servers = [${osn_times#, }]" > "$OSN_W/time.toml"
+osn_build=$("$OSN_W/build_os" --add "$OSN_W/timed=bin/timed" --add "$OSN_W/date=bin/setdate" --add "$OSN_W/time.toml=etc/time.toml" "$OSN_W/clock-disk" 2>&1)
+assert_contains "and an image with the time service" "OMG-OS Image Build Complete" "$osn_build"
+osn_clock() {
+    local run="$OSN_W/clock" qemu
+    trap '' PIPE
+    mkfifo "$run.mon"
+    "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/clock-disk.img" \
+        -serial "file:$run.log" -monitor stdio -rtc "base=$(date -u -d '-25 hours' +%Y-%m-%dT%H:%M:%S)" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -netdev user,id=n0 -device virtio-net-pci,netdev=n0 < "$run.mon" > "$run.out" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.log" '^\[NET\] address 10.0.2.15'
+    osn_type "setdate -s 2037-02-03"
+    osn_wait "$run.log" '^\[TERM\] Tue Feb'
+    osn_type "date"
+    osn_wait "$run.log" '^\[TERM\] 20..-..-.. ..:..:..'
+    osn_type "timed &"
+    osn_wait "$run.log" '^\[TERM\] the clock is right, says'
+    osn_type "timed status"
+    osn_wait "$run.log" '^\[TERM\] 10.0.2.2:.*not used'
+    osn_type "date"
+    osn_times 2 "$run.log" '^\[TERM\] 20..-..-.. ..:..:..'
+    date -u +%s > "$run.now"
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+}
+osn_clock &
+osn_jobs="$osn_jobs $!"
+
 # osn_programs: the machine that runs them. Leaves its log in programs.log, and
 # what this computer was given by its web server in programs.host.
 osn_programs() {
@@ -948,6 +996,18 @@ wait $osn_jobs
 
 section "OMG-OS: ARP, IP, ICMP, UDP and DHCP against a hostile network"
 osn_report peer_ip e1000
+
+section "OMG-OS: the time from the network"
+kill $osn_timers 2>/dev/null
+osn_clock_says() { tr -d '\r' < "$OSN_W/clock.log" | sed -n 's/^\[TERM\] //p' | grep -- "$1"; }
+assert_eq "date -s sets the clock" "2037-02-03 00:00" "$(osn_clock_says '^20..-..-.. ..:..:..$' | sed -n '1s/:..$//p')"
+assert_eq "the time service sets it right" "the clock was N days fast, set it" "$(osn_clock_says '^the clock was' | sed 's/[0-9][0-9]*/N/')"
+assert_contains "and it is right then" "The clock is right, to within" "$(osn_clock_says '^The clock is right')"
+assert_eq "a server that says something else than the others is not believed" "1" "$(osn_clock_says 'not used$' | grep -c -- '-90.0 s')"
+osn_clock_off=$(($(date -u -d "$(osn_clock_says '^20..-..-.. ..:..:..$' | sed -n 2p)" +%s) - $(cat "$OSN_W/clock.now")))
+assert_eq "date says what it is on this computer" "yes" "$([ "${osn_clock_off#-}" -le 2 ] && echo yes || echo "$osn_clock_off s off")"
+assert_eq "no task was stopped and nothing panicked" "" \
+    "$(grep '^\[FAULT\] .* in task \|^\[PANIC\]' "$OSN_W/clock.log" | tr -d '\r')"
 
 section "OMG-OS: an address set by hand, and one that somebody else has"
 osn_report peer_addr e1000
