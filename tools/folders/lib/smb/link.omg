@@ -1,0 +1,481 @@
+;;;omg
+
+# tools/folders/lib/smb/link.omg: one connection to a computer with SMB, below its files
+#
+#     alloc l := link.Link(h, {host: "nas", share: "photos"}, on)
+#     l.login({user: "ada", domain: "", password: "..."})
+#     l.ask([[link.CLOSE, body]], proc(answers) { ... })
+#
+# [MS-SMB2], versions 2.0.2 to 3.1.1. Version 1 is not here: it lets everybody on the way read
+# and change what travels. From version 3 on everything is hidden, if the server knows how,
+# and otherwise signed; only somebody who comes as a guest has neither.
+#
+# `on` has begun(), refused(why) when the login did not work, and lost(why, again).
+# Several questions can travel together, each about what the one before has opened: `ask` takes
+# a list of them, and gives a list of [status, message], where numbers count from the
+# beginning of the message, as in the description.
+
+import "../../../browser/aead.omg" as aead
+import "../../../browser/sha.omg" as sha
+import "ntlm.omg" as ntlm
+import "sums.omg" as sums
+import "wire.omg" as wire
+
+alloc NEGOTIATE := 0
+alloc SETUP := 1
+alloc LOGOFF := 2
+alloc TREE := 3
+alloc CREATE := 5
+alloc CLOSE := 6
+alloc FLUSH := 7
+alloc READ := 8
+alloc WRITE := 9
+alloc IOCTL := 11
+alloc ECHO := 13
+alloc LIST := 14
+alloc QUERY := 16
+alloc SET := 17
+alloc BREAK := 18
+
+alloc FROM_SERVER := 1
+alloc LATER := 2
+alloc RELATED := 4
+alloc SIGNED := 8
+
+alloc PENDING := 0x103
+alloc MORE := 0xC0000016
+alloc CREDITS := 256                # that we would like to have
+alloc UNIT := 65536                 # bytes for one of them
+alloc LARGEST := 1 << 23
+alloc IN := 262144
+
+alloc AES128_CCM := 1
+alloc AES128_GCM := 2
+alloc AES256_CCM := 3
+alloc AES256_GCM := 4
+alloc HMAC := 0
+alloc CMAC := 1
+alloc GMAC := 2
+
+class Link {
+    proc init(h, where, on) {
+        self.h := h
+        self.where := where
+        self.on := on
+        self.over := false
+        self.out := []                  # bytes for the server
+        self.now := none                # those that are being sent, and how far that is
+        self.at := 0
+        self.parts := []                # bytes that are no whole message yet
+        self.have := 0
+        self.next := 0                  # number of the next message
+        self.credits := 1
+        self.queue := []                # what waits for credits
+        self.waits := {}                # number of a message: proc(status, message)
+        self.count := 0
+        self.session := 0
+        self.tree := 0
+        self.version := 0
+        self.most := {read: UNIT, write: UNIT, list: UNIT}
+        self.large := false             # one message may need several credits
+        self.guid := random_bytes(16)
+        self.guest := false
+        self.hides := false             # everything is hidden from now on
+        self.cipher := 0
+        self.signs := HMAC
+        self.sign_key := none
+        self.seal_key := none
+        self.open_key := none
+        self.used := 0                  # messages that were hidden with this key
+        self.before := bytes_repeat(0, 64)      # a sum over all until the login is through
+        self.heard := clock_ms()
+        self.spoke := 0
+        tcp_nonblocking(h, true)
+        self._negotiate()
+    }
+
+    # --- the socket ---
+
+    proc busy() { return self.now != none or length(self.out) > 0 }
+    proc asks() { return self.count > 0 }
+    proc wants() { return self.over ? [[], [], -1] : [[self.h], self.busy() ? [self.h] : [], -1] }
+    proc turn(r, w) {
+        if self.over { return none }
+        try {
+            if self.h in r { self._read() }
+            if not self.over and self.busy() { self._write() }
+        } except e { self.fail(_words(e)) }
+        return none
+    }
+    proc _read() {
+        alloc b := tcp_read(self.h, IN)
+        if b == false { return none }
+        if length(b) == 0 { return self.fail("the server has ended the connection") }
+        self.heard := clock_ms()
+        append(self.parts, b)
+        self.have += length(b)
+        loop not self.over and self.have >= 4 {
+            if length(self.parts[0]) < 4 { self.parts := [wire.joined(self.parts)] }
+            alloc p := self.parts[0]
+            alloc n := p[1] << 16 | p[2] << 8 | p[3]
+            if p[0] != 0 or n > LARGEST { raise("this is no SMB") }
+            if self.have < 4 + n { return none }
+            alloc all := wire.joined(self.parts)
+            self.parts := [all[4 + n:]]
+            self.have -= 4 + n
+            self._message(all[4:4 + n])
+        }
+        return none
+    }
+    proc _write() {
+        loop self.busy() {
+            if self.now == none {
+                self.now := wire.joined(self.out)
+                self.out := []
+                self.at := 0
+            }
+            self.at += tcp_write(self.h, self.now, self.at)
+            if self.at < length(self.now) { return none }
+            self.now := none
+        }
+        return none
+    }
+    proc fail(why) { return self._over(why, true) }
+    proc _over(why, again) {
+        if self.over { return none }
+        self.close()
+        return self.on.lost(why, again)
+    }
+    proc close() {
+        if not self.over { tcp_close(self.h) }
+        self.over := true
+        return none
+    }
+
+    # --- messages from the server ---
+
+    proc _message(m) {
+        if length(m) < 64 { raise("a message is shorter than it says") }
+        alloc hidden := m[0] == 0xFD
+        if hidden { m := self._shown(m) }
+        if length(m) < 64 or m[0] != 0xFE or m[1] != 83 or m[2] != 77 or m[3] != 66 { raise(m[0] == 0xFF ? "the server only knows the old SMB 1, which is not safe" : "this is no SMB") }
+        # Several may come together. Each has its own answer to give, and it may end all this.
+        alloc from := 0
+        loop not self.over {
+            alloc next := wire.u32(m, from + 20)
+            if next != 0 and (next < 64 or next & 7 != 0 or from + next + 64 > length(m)) { raise("a message has a wrong length") }
+            self._one(m[from:next == 0 ? length(m) : from + next], hidden)
+            if next == 0 { return none }
+            from += next
+        }
+        return none
+    }
+    proc _one(m, hidden) {
+        alloc status := wire.u32(m, 8)
+        alloc command := wire.u16(m, 12)
+        alloc id := wire.u64(m, 24)
+        alloc flags := wire.u32(m, 16)
+        if flags & FROM_SERVER == 0 { raise("this is no answer") }
+        # It tells that somebody else wants a file, which we never asked to have alone.
+        if command == BREAK and id == -1 { return none }
+        if not has_key(self.waits, id) { raise("an answer came to a question that nobody asked") }
+        self.credits += wire.u16(m, 14)
+        if status == PENDING and flags & LATER != 0 { return self._pump() }
+        alloc then := self.waits[id]
+        if self.sign_key != none and not hidden and not then[1] {
+            if self.hides { raise("an answer came that others could read") }
+            self._check(m, flags, id)
+        }
+        dict_delete(self.waits, f"{id}")
+        self.count -= 1
+        # what is not needed any more after a session has ended by itself
+        if status == 0xC000035C or status == 0xC0000203 and self.tree != 0 { return self.fail("the login has run out") }
+        then[0](status, m)
+        return self.over ? none : self._pump()
+    }
+
+    # --- and to it ---
+
+    # Questions as [command, body, more], where `more` is the size of what comes back if that
+    # is much. They are sent when the server has room for them.
+    proc ask(list, then) {
+        alloc cost := 0
+        for q in list {
+            alloc size := length(q[1]) > 1024 ? length(q[1]) : 0
+            if length(q) > 2 and q[2] > size { size := q[2] }
+            append(q, self.large and size > 0 ? (size - 1) // UNIT + 1 : 1)
+            cost += q[length(q) - 1]
+        }
+        append(self.queue, {list: list, then: then, cost: cost})
+        return self._pump()
+    }
+    proc _pump() {
+        loop length(self.queue) > 0 and (self.queue[0].cost <= self.credits) {
+            alloc q := list_pop(self.queue, 0)
+            self._send(q.list, q.then, false)
+        }
+        return none
+    }
+
+    proc _send(list, then, plain) {
+        alloc answers := [none for q in list]
+        alloc left := length(list)
+        alloc parts := []
+        for i, q in list {
+            alloc cost := q[length(q) - 1]
+            alloc body := q[1]
+            alloc id := self.next
+            self.next += cost
+            self.credits -= cost
+            alloc last := i == length(list) - 1
+            alloc size := 64 + length(body)
+            alloc filled := last ? size : (size + 7) & ~7
+            alloc related := i > 0 and q[0] >= CREATE
+            alloc o := wire.Out().u32(0x424D53FE).u16(64).u16(self.version > 0x202 ? cost : 0).u32(0).u16(q[0])
+            o.u16(cost + (self.credits < CREDITS ? 32 : 0)).u32(related ? RELATED : 0).u32(last ? 0 : filled).u64(id).u32(0)
+            o.u32(related ? 0xFFFFFFFF : q[0] == TREE ? 0 : self.tree)
+            if related { o.u32(0xFFFFFFFF).u32(0xFFFFFFFF) } else { o.u64(self.session) }
+            alloc m := o.zeros(16).plain(body).zeros(filled - size).bytes()
+            if self.sign_key != none and not self.hides and not plain { self._sign(m, id) }
+            append(parts, m)
+            self.waits[id] := [proc(status, answer) {
+                answers[i] := [status, answer]
+                left -= 1
+                return left == 0 ? then(answers) : none
+            }, plain]
+            self.count += 1
+        }
+        self.spoke := clock_ms()
+        alloc all := wire.joined(parts)
+        if self.hides and not plain { all := self._hidden(all) }
+        alloc n := length(all)
+        append(self.out, to_bytes([0, n >> 16, (n >> 8) & 255, n & 255]))
+        append(self.out, all)
+        return all
+    }
+
+    # --- signing and hiding ---
+
+    proc _sum(m, id, server) {
+        if self.signs == GMAC { return aead.seal(self.sign_key, wire.Out().u64(id).u32(server ? 1 : 0).bytes(), m, to_bytes([])) }
+        return self.signs == CMAC ? self.sign_key.sum(m) : sha.hmac("sha256", self.sign_key, m)[:16]
+    }
+    proc _sign(m, id) {
+        m[16] := m[16] | SIGNED
+        bytes_copy(self._sum(m, id, false), 0, m, 48, 16)
+        return none
+    }
+    proc _check(m, flags, id) {
+        alloc said := m[48:64]
+        bytes_copy(bytes_repeat(0, 16), 0, m, 48, 16)
+        if flags & SIGNED == 0 or not sums.same(self._sum(m, id, true), said) { raise("an answer was changed on its way") }
+        return none
+    }
+
+    proc _hidden(m) {
+        alloc ccm := self.cipher == AES128_CCM or self.cipher == AES256_CCM
+        self.used += 1
+        # a number that this key never sees again
+        alloc nonce := wire.Out().u64(self.used).zeros(8).bytes()
+        alloc head := wire.Out().plain(nonce).u32(length(m)).u16(0).u16(1).u64(self.session).bytes()
+        alloc b := ccm ? self.seal_key.seal(nonce[:11], head, m) : aead.seal(self.seal_key, nonce[:12], head, m)
+        return wire.joined([to_bytes([0xFD, 83, 77, 66]), b[length(m):], head, b[:length(m)]])
+    }
+    proc _shown(m) {
+        if self.open_key == none { raise("a hidden message came before there were keys") }
+        alloc ccm := self.cipher == AES128_CCM or self.cipher == AES256_CCM
+        alloc b := m[52:] + m[4:20]
+        alloc plain := ccm ? self.open_key.open(m[20:31], m[20:52], b) : aead.open(self.open_key, m[20:32], m[20:52], b)
+        if plain == false { raise("an answer was changed on its way") }
+        return plain
+    }
+
+    # --- the beginning ---
+
+    proc _add(m) {
+        self.before := sha.sha512(self.before + m)
+        return none
+    }
+
+    proc _negotiate() {
+        alloc versions := self.where.versions ?? [0x202, 0x210, 0x300, 0x302, 0x311]
+        alloc newest := 0x311 in versions
+        alloc o := wire.Out().u16(36).u16(length(versions)).u16(3).u16(0).u32(0x44).plain(self.guid)
+        alloc from := (64 + 36 + 2 * length(versions) + 7) & ~7
+        o.u32(newest ? from : 0).u16(newest ? 4 : 0).u16(0)
+        for v in versions { o.u16(v) }
+        if newest {
+            o.zeros(from - 64 - 36 - 2 * length(versions))
+            alloc name := wire.utf16(self.where.host)
+            alloc ciphers := self.where.ciphers ?? [AES128_GCM, AES256_GCM, AES128_CCM, AES256_CCM]
+            alloc signs := self.where.signs ?? [GMAC, CMAC, HMAC]
+            proc list(n) {
+                alloc l := wire.Out().u16(length(n))
+                for x in n { l.u16(x) }
+                return l.bytes()
+            }
+            for i, c in [[1, wire.Out().u16(1).u16(32).u16(1).plain(random_bytes(32)).bytes()], [2, list(ciphers)], [8, list(signs)], [5, name]] {
+                o.u16(c[0]).u16(length(c[1])).u32(0).plain(c[1])
+                if i < 3 { o.zeros(-length(c[1]) & 7) }
+            }
+        }
+        alloc sent := none
+        sent := self._send([[NEGOTIATE, o.bytes(), 1]], proc(a) { return self._agreed(a[0][0], a[0][1], sent) }, true)
+        return none
+    }
+
+    proc _agreed(status, m, sent) {
+        if status != 0 { return self._over(status == 0xC00000BB ? "the server only knows other versions of SMB" : _why(status), false) }
+        if length(m) < 128 { raise("a message is shorter than it says") }
+        self.version := wire.u16(m, 68)
+        if self.version not in (self.where.versions ?? [0x202, 0x210, 0x300, 0x302, 0x311]) { return self._over("the server only knows other versions of SMB", false) }
+        self.theirs := {guid: m[72:88], can: wire.u32(m, 88), mode: wire.u16(m, 66)}
+        self.large := self.version > 0x202 and self.theirs.can & 4 != 0
+        alloc most := self.large ? 1 << 20 : UNIT
+        for [k, at] in [["list", 92], ["read", 96], ["write", 100]] {
+            alloc n := wire.u32(m, at)
+            if n < 4096 { raise("the server takes too little at once") }
+            self.most[k] := n < most ? n : most
+        }
+        if self.version >= 0x300 {
+            self.signs := CMAC
+            if self.version < 0x311 and self.theirs.can & 0x40 != 0 { self.cipher := AES128_CCM }
+        }
+        if self.version == 0x311 {
+            self._add(sent)
+            self._add(m)
+            self._contexts(m)
+        }
+        return self.on.agreed()
+    }
+    proc _contexts(m) {
+        alloc at := wire.u32(m, 124)
+        alloc sum := false
+        for i in 0..wire.u16(m, 70) {
+            alloc [kind, n] := [wire.u16(wire.cut(m, at, 8), 0), wire.u16(m, at + 2)]
+            alloc b := wire.cut(m, at + 8, n)
+            if kind == 1 { sum := n >= 6 and wire.u16(b, 4) == 1 }
+            if kind == 2 and n >= 4 { self.cipher := wire.u16(b, 2) }
+            if kind == 8 and n >= 4 { self.signs := wire.u16(b, 2) }
+            at := (at + 8 + n + 7) & ~7
+        }
+        if not sum or self.cipher > AES256_GCM or self.signs > GMAC { raise("the server has chosen something that nobody offered") }
+        return none
+    }
+
+    # `who` is {user, domain, password}; an empty user is nobody in particular.
+    proc login(who) {
+        alloc n := ntlm.Ntlm({**who, host: self.where.host})
+        alloc before := self.before
+        self.session := 0
+        return self._setup(n.hello(), proc(status, m) {
+            if status != MORE { return self._refused(status) }
+            self.session := wire.u64(m, 40)
+            alloc blob := _blob(m)
+            if self.version == 0x311 { self._add(m) }
+            return self._setup(n.answer(blob), proc(status, m) {
+                if status != 0 {
+                    self.before := before
+                    return self._refused(status)
+                }
+                return self._inside(n.key, m)
+            })
+        })
+    }
+    proc _setup(blob, then) {
+        alloc o := wire.Out().u16(25).u8(0).u8(1).u32(0).u32(0).u16(88).u16(length(blob)).u64(self.where.old ?? 0).plain(blob)
+        alloc sent := self._send([[SETUP, o.bytes(), 1]], proc(a) { return then(a[0][0], a[0][1]) }, true)
+        if self.version == 0x311 { self._add(sent) }
+        return none
+    }
+    proc _refused(status) {
+        alloc wrong := status in [0xC000006D, 0xC000006A, 0xC0000064]
+        return self.on.refused(wrong, _why(status))
+    }
+
+    proc _inside(key, m) {
+        alloc flags := wire.u16(wire.cut(m, 66, 2), 0)
+        self.guest := flags & 3 != 0
+        if self.guest {
+            if self.where.must { return self._over("the server has let us in as a guest and not as who we are, so nobody vouches for it", false) }
+            return self._tree()
+        }
+        alloc size := self.cipher == AES256_CCM or self.cipher == AES256_GCM ? 32 : 16
+        alloc newest := self.version == 0x311
+        proc made(label, old, context, size) { return sums.derive(key, to_bytes((newest ? label : old) + "\0"), newest ? self.before : to_bytes(context + "\0"), size) }
+        if self.version >= 0x300 {
+            alloc k := made("SMBSigningKey", "SMB2AESCMAC", "SmbSign", 16)
+            self.sign_key := self.signs == GMAC ? aead.new("aes", k) : self.signs == CMAC ? sums.Cmac(k) : k
+        } else { self.sign_key := key }
+        # This one is always signed, and it is the server's proof that it knows the password.
+        self._check(m, wire.u32(m, 16), wire.u64(m, 24))
+        if self.cipher != 0 {
+            alloc [c2s, s2c] := [made("SMBC2SCipherKey", "SMB2AESCCM", "ServerIn ", size), made("SMBS2CCipherKey", "SMB2AESCCM", "ServerOut", size)]
+            alloc ccm := self.cipher == AES128_CCM or self.cipher == AES256_CCM
+            self.seal_key := ccm ? sums.Ccm(c2s) : aead.new("aes", c2s)
+            self.open_key := ccm ? sums.Ccm(s2c) : aead.new("aes", s2c)
+            self.hides := self.where.hides
+        }
+        return self._tree()
+    }
+
+    proc _tree() {
+        alloc path := wire.utf16("\\\\" + self.where.host + "\\" + self.where.share)
+        return self.ask([[TREE, wire.Out().u16(9).u16(0).u16(72).u16(length(path)).plain(path).bytes()]], proc(a) {
+            alloc [status, m] := a[0]
+            if status == 0xC00000CC { return self._over(f"{self.where.host} has no folder {self.where.share}", false) }
+            if status != 0 { return self._over(_why(status), false) }
+            if length(m) < 80 or m[66] != 1 { return self._over(f"{self.where.share} is no folder", false) }
+            self.tree := wire.u32(m, 36)
+            # flags of the login and of the folder that everything has to be hidden
+            if self.cipher != 0 and self.open_key != none and wire.u32(m, 68) & 0x8000 != 0 { self.hides := true }
+            return self.version == 0x300 or self.version == 0x302 ? self._validate() : self.on.begun()
+        })
+    }
+    # Somebody on the way could have made both sides believe that the other is older. The
+    # server says again, signed, what it said at first. From 3.1.1 on the keys tell.
+    proc _validate() {
+        if self.guest { return self.on.begun() }
+        alloc versions := self.where.versions ?? [0x202, 0x210, 0x300, 0x302, 0x311]
+        alloc b := wire.Out().u32(0x44).plain(self.guid).u16(3).u16(length(versions))
+        for v in versions { b.u16(v) }
+        return self.ask([[IOCTL, control(0x00140204, bytes_repeat(255, 16), b.bytes(), 24)]], proc(a) {
+            alloc [status, m] := a[0]
+            if status != 0 { return self._over("the server does not say again what it can do", false) }
+            alloc r := controlled(m)
+            if length(r) < 24 or wire.u32(r, 0) != self.theirs.can or r[4:20] != self.theirs.guid or wire.u16(r, 20) != self.theirs.mode or wire.u16(r, 22) != self.version {
+                return self._over("somebody has changed the first words of this connection", false)
+            }
+            return self.on.begun()
+        })
+    }
+
+    proc echo() { return self.ask([[ECHO, to_bytes([4, 0, 0, 0])]], proc(a) { return none }) }
+}
+
+proc control(code, id, input, most) {
+    return wire.Out().u16(57).u16(0).u32(code).plain(id).u32(120).u32(length(input)).u32(0).u32(0).u32(0).u32(most).u32(1).u32(0).plain(input).bytes()
+}
+proc controlled(m) { return wire.cut(m, wire.u32(wire.cut(m, 64, 48), 32), wire.u32(m, 100)) }
+
+proc _blob(m) { return wire.cut(m, wire.u16(wire.cut(m, 64, 8), 4), wire.u16(m, 70)) }
+
+alloc WORDS := {
+    "c000006d": "the name or the password is not right", "c000006a": "the password is not right", "c0000064": "there is nobody with that name",
+    "c000006e": "this account may not log in like that", "c000006f": "this account may not log in at this time", "c0000070": "this account may not log in from here",
+    "c0000071": "the password has run out; choose a new one at that computer", "c0000072": "this account is switched off", "c0000193": "this account has run out",
+    "c0000224": "the password has to be changed first, at that computer", "c0000234": "this account is locked for now, after too many wrong passwords",
+    "c000015b": "this account may not log in over the network", "c0000022": "that is not permitted", "c00000bb": "the server cannot do that",
+    "c00000cc": "there is no such folder", "c0000205": "the server has no room for one more", "c00000d0": "the server does not take more connections"
+}
+proc _why(status) {
+    alloc t := ""
+    for i in 0..8 { t += "0123456789abcdef"[(status >> (28 - 4 * i)) & 15] }
+    return has_key(WORDS, t) ? WORDS[t] : f"the server says no (0x{t})"
+}
+proc _words(e) {
+    alloc t := f"{e}"
+    alloc from := str_find(t, "Error: ")
+    alloc end := str_find(t, " (os error ")
+    return t[from < 0 ? 0 : from + 7:end < 0 ? length(t) : end]
+}
