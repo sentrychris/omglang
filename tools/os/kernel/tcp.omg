@@ -169,6 +169,7 @@ alloc NET_EINPROGRESS   := -115
 alloc NET_EISCONN       := -106
 alloc NET_ENOTCONN      := -107
 alloc NET_EADDRNOTAVAIL := -99
+alloc NET_EFAULT        := -14
 alloc NET_ECONNRESET    := -104
 alloc NET_ECONNABORTED  := -103
 
@@ -233,6 +234,36 @@ proc ring_get(buf, size, at, dst, len) {
         mem_copy(dst + first, buf, len - first)
     }
     return 0
+}
+
+# The same for memory of a program, if `space` is not 0. They return how many bytes they
+# could move: not all when some of its pages are not there (uvm_copy_there).
+proc ring_fill(buf, size, at, space, src, len) {
+    if space == 0 {
+        ring_put(buf, size, at, src, len)
+        return len
+    }
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    alloc n := uvm_copy_there(space, buf + at, src, first, UVM_READ)
+    if n == first and len > first {
+        n += uvm_copy_there(space, buf, src + first, len - first, UVM_READ)
+    }
+    return n
+}
+
+proc ring_empty(buf, size, at, space, dst, len) {
+    if space == 0 {
+        ring_get(buf, size, at, dst, len)
+        return len
+    }
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    alloc n := uvm_copy_there(space, buf + at, dst, first, UVM_WRITE)
+    if n == first and len > first {
+        n += uvm_copy_there(space, buf, dst + first, len - first, UVM_WRITE)
+    }
+    return n
 }
 
 # === Sockets ================================================================
@@ -1261,7 +1292,7 @@ proc tcp_open_established(sk) {
     }
     tcp_fresh_rto(sk)
     if tcp_keeps(sk) { tcp_look_again(sk) }
-    if tk(sk, TK_PARENT) != 0 { poll_wake_at(tk(sk, TK_PARENT)) }   # it can accept
+    if tk(sk, TK_PARENT) != 0 { net_event_at(tk(sk, TK_PARENT)) }   # it can accept
     return net_event_at(sk)
 }
 
@@ -1612,25 +1643,6 @@ proc tcp_on_segment(sk) {
 # waits, and -1 waits for as long as it takes. Addresses, ports and errors are
 # as in ip.omg.
 
-# Wait for the next change, after a look at the socket under the lock found
-# nothing to do. `seen` is net_events from before that look. Returns 0 when the
-# time is up.
-proc tcp_sleep(seen, until, ticks) {
-    alloc flags := hal_irq_save()
-    alloc ok := 1
-    if net_events == seen {
-        if ticks < 0 {
-            sched_wait(CHAN_NET_EVENT, -1)
-        } elif pit_ticks < until {
-            sched_wait(CHAN_NET_EVENT, until - pit_ticks)
-        } else {
-            ok := 0
-        }
-    }
-    hal_irq_restore(flags)
-    return ok
-}
-
 # A socket that is not connected yet, for the kinds of IP in `speaks` (ip.omg).
 # Returns it, or an error.
 proc stream_open(speaks) {
@@ -1721,7 +1733,7 @@ proc stream_listen(sk, backlog) {
 proc stream_accept(parent, ticks) {
     alloc until := pit_ticks + ticks
     loop 1 {
-        alloc seen := net_events
+        alloc seen := net_news(parent)
         net_acquire()
         alloc listening := tk(parent, TK_STATE) == TS_LISTEN
         alloc sk := tk(parent, TK_CALLS)
@@ -1737,7 +1749,7 @@ proc stream_accept(parent, ticks) {
         if listening == 0 {
             return NET_EINVAL
         }
-        if tcp_sleep(seen, until, ticks) == 0 {
+        if net_sleep(parent, seen, until, ticks) == 0 {
             return NET_EAGAIN
         }
     }
@@ -1790,13 +1802,13 @@ proc stream_connect(sk, addr, port, ticks) {
     }
     net_release()
     loop r == 0 {
-        alloc seen := net_events
+        alloc seen := net_news(sk)
         st := tk(sk, TK_STATE)
         if st == TS_CLOSED {
             r := tcp_call_failed(sk)
         } elif st != TS_SYN_SENT and st != TS_SYN_RCVD {
             return 0
-        } elif tcp_sleep(seen, until, ticks) == 0 {
+        } elif net_sleep(sk, seen, until, ticks) == 0 {
             r := NET_EINPROGRESS
         }
     }
@@ -1827,22 +1839,22 @@ proc tcp_call_failed(sk) {
 # Send up to `len` bytes: as many as there is room for, waiting for room for at
 # least one. Returns how many, or an error.
 proc stream_send(sk, data, len, ticks) {
-    return stream_put(sk, data, len, ticks, 0)
+    return stream_put(sk, 0, data, len, ticks, 0)
 }
 
-# The same. With a `more` of 1 other data will follow at once, so that a part of a segment
-# can wait for the rest (stream_no_more). With 2 the program has said so (MSG_MORE).
-proc stream_put(sk, data, len, ticks, more) {
+# The same for memory of a program, or of the kernel when `space` is 0. NET_EFAULT says
+# that its first page is not there: whoever calls has to bring it (sock_bring). With a
+# `more` of 1 other data will follow at once, so that a part of a segment can wait for the
+# rest (stream_no_more). With 2 the program has said so (MSG_MORE).
+proc stream_put(sk, space, data, len, ticks, more) {
     alloc until := pit_ticks + ticks
     if len <= 0 {
         return 0
     }
     loop 1 {
-        alloc seen := net_events
+        alloc seen := net_news(sk)
         net_acquire()
         alloc r := 0
-        alloc held := tk(sk, TK_MORE) > more
-        tk_set(sk, TK_MORE, more)
         alloc st := tk(sk, TK_STATE)
         if st == TS_CLOSED and tk(sk, TK_ERROR) != 0 {
             r := tcp_take_error(sk)
@@ -1856,7 +1868,11 @@ proc stream_put(sk, data, len, ticks, more) {
                     r := NET_ENOMEM
                 }
                 if r > 0 {
-                    ring_put(tk(sk, TK_TX_BUF), TCP_TX_SIZE, tk(sk, TK_TX_START) + used, data, r)
+                    r := ring_fill(tk(sk, TK_TX_BUF), TCP_TX_SIZE, tk(sk, TK_TX_START) + used, space, data, r)
+                    if r == 0 { r := NET_EFAULT }
+                }
+                tk_set(sk, TK_MORE, r < len ? 1 : more)
+                if r > 0 {
                     tk_set(sk, TK_TX_LEN, used + r)
                     tcp_output(sk)
                 }
@@ -1866,14 +1882,11 @@ proc stream_put(sk, data, len, ticks, more) {
         } else {
             r := NET_EPIPE
         }
-        if r <= 0 and held {
-            tcp_output(sk)                  # nothing follows after all
-        }
         net_release()
         if r != 0 {
             return r
         }
-        if tcp_sleep(seen, until, ticks) == 0 {
+        if net_sleep(sk, seen, until, ticks) == 0 {
             return NET_EAGAIN
         }
     }
@@ -1918,18 +1931,19 @@ proc stream_ended(sk) {
 # Read up to `max` bytes, waiting for at least one. Returns how many, 0 at the
 # end of the stream, or an error.
 proc stream_recv(sk, buf, max, ticks) {
-    return stream_take(sk, buf, max, ticks, -1)
+    return stream_take(sk, 0, buf, max, ticks, -1)
 }
 
-# The same. A `skip` that is not -1 leaves the bytes where they are, and starts that
-# many further on.
-proc stream_take(sk, buf, max, ticks, skip) {
+# The same into memory of a program (`space`, as for stream_put). With 0 for both the
+# bytes are thrown away. A `skip` that is not -1 leaves them where they are, and starts that many
+# further on.
+proc stream_take(sk, space, buf, max, ticks, skip) {
     alloc until := pit_ticks + ticks
     if max < 0 {
         return NET_EINVAL
     }
     loop 1 {
-        alloc seen := net_events
+        alloc seen := net_news(sk)
         net_acquire()
         alloc r := 0
         alloc end := 0
@@ -1938,11 +1952,17 @@ proc stream_take(sk, buf, max, ticks, skip) {
         if skip >= 0 and have > skip {
             r := min2(max, have - skip)
             end := r == 0
-            ring_get(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START) + skip, buf, r)
+            if (buf | space) != 0 and r > 0 {
+                r := ring_empty(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START) + skip, space, buf, r)
+                if r == 0 { r := NET_EFAULT }
+            }
         } elif have > 0 and skip < 0 {
             r := min2(max, have)
             end := r == 0
-            ring_get(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START), buf, r)
+            if (buf | space) != 0 and r > 0 {
+                r := ring_empty(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START), space, buf, r)
+            }
+            alloc away := r == 0 and end == 0       # nothing was moved: say why at the end
             tk_set(sk, TK_RX_START, (tk(sk, TK_RX_START) + r) & (TCP_RX_SIZE - 1))
             tk_set(sk, TK_RX_LEN, have - r)
             if have == r and tk(sk, TK_GAPS) == 0 {
@@ -1964,6 +1984,7 @@ proc stream_take(sk, buf, max, ticks, skip) {
                     tcp_output(sk)
                 }
             }
+            if away { r := NET_EFAULT }
         } elif tk(sk, TK_EOF) != 0 {
             end := 1
             if skip < 0 { tk_set(sk, TK_EOF, 2) }
@@ -1981,7 +2002,7 @@ proc stream_take(sk, buf, max, ticks, skip) {
         if r != 0 or end != 0 {
             return r
         }
-        if tcp_sleep(seen, until, ticks) == 0 {
+        if net_sleep(sk, seen, until, ticks) == 0 {
             return NET_EAGAIN
         }
     }

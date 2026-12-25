@@ -584,8 +584,7 @@ proc arp_clear() {
 # === Packets to This Machine Itself =========================================
 #
 # They wait in a queue, so that sending never calls back into the code that sends.
-# Whoever sent a datagram looks after the queue when that is done (lo_settle), and sys/netd
-# does it for everything else.
+# Whoever has the lock looks after the queue before giving it back (net_release).
 #
 # The queue is a ring of bytes: 8 for the length of a packet and then the packet, up
 # to a multiple of 8. A packet never goes round the end: a length of 0 says that the
@@ -634,8 +633,6 @@ proc lo_send(pkt, len, card) {
     lo_count += 1
     lo_packets += 1
     lo_bytes += len
-    net_work := 1
-    sched_wake(CHAN_NET)
     return 1
 }
 
@@ -665,14 +662,20 @@ proc lo_poll() {
     return 0
 }
 
-# After a datagram has been sent, still under the lock: a datagram to this machine is
-# where it belongs, and an answer that nobody takes it has come back, before the program
-# that sent it goes on. As on Linux.
+# Before the lock is given back: what was sent to this machine is where it belongs, and
+# what comes back is there too, before the program that sent it goes on. As on Linux. Two
+# connections could talk to each other for ever, so at some point sys/netd takes over.
+alloc LO_TURNS          := 64
+
 proc lo_settle() {
     alloc turns := 0
-    loop lo_count > 0 and turns < 4 {
+    loop lo_count > 0 and lo_now == 0 and turns < LO_TURNS {
         lo_poll()
         turns += 1
+    }
+    if lo_count > 0 {
+        net_work := 1
+        sched_wake(CHAN_NET)
     }
     return 0
 }
@@ -1132,7 +1135,7 @@ proc ip_too_big(proto, src, dst, p, room) {
 
 # === Sockets ================================================================
 
-alloc SK_SIZE           := 1424
+alloc SK_SIZE           := 1432
 
 alloc SK_KIND           := 0
 alloc SK_LPORT          := 8
@@ -1174,7 +1177,8 @@ alloc SK_QUEUE          := 1232            # queue of all, in one of tcp.omg,
 alloc SK_BY_PORT        := 1256            # in the chain for its port,
 alloc SK_BY_WAY         := 1272            # and in the one for its connection
 alloc SK_CLOCK          := 1288            # and among those with a timer (tcp.omg)
-                                           # from 1304 on it goes on in tcp.omg
+                                           # from 1304 to 1415: tcp.omg
+alloc SK_NEWS           := 1416            # counts what happens to it, to miss nothing
 
 alloc SK_UDP            := 1               # SK_TCP is in tcp.omg
 alloc SK_PING           := 3               # and these two in icmp.omg
@@ -1231,14 +1235,44 @@ alloc net_events        := 0               # counts them, to miss none
 
 # Something happened that a task may be waiting for.
 proc net_event() {
-    return net_event_at(CHAN_NET_EVENT)
+    net_events += 1
+    poll_wake_at(CHAN_NET_EVENT)
+    return sched_wake(CHAN_NET_EVENT)
 }
 
-# The same when it is about one socket: only who waits for news of that one hears of it.
+# The same when it is about one socket: who waits for news of that one hears of it, and
+# who waits for anything on the network.
 proc net_event_at(sk) {
     net_events += 1
+    __poke64(sk + SK_NEWS, __peek64(sk + SK_NEWS) + 1)
     poll_wake_at(sk)
+    sched_wake(sk)
     return sched_wake(CHAN_NET_EVENT)
+}
+
+# Wait for news of the socket, or of all with 0, after a look at it under the lock found
+# nothing to do. `seen` is net_news from before that look. Returns 0 when the time is up.
+proc net_sleep(sk, seen, until, ticks) {
+    alloc flags := hal_irq_save()
+    alloc ok := 1
+    if net_news(sk) == seen {
+        if ticks < 0 {
+            sched_wait(sk == 0 ? CHAN_NET_EVENT : sk, -1)
+        } elif pit_ticks < until {
+            sched_wait(sk == 0 ? CHAN_NET_EVENT : sk, until - pit_ticks)
+        } else {
+            ok := 0
+        }
+    }
+    hal_irq_restore(flags)
+    return ok
+}
+
+proc net_news(sk) {
+    if sk == 0 {
+        return net_events
+    }
+    return __peek64(sk + SK_NEWS)
 }
 
 proc net_my_pid() {
