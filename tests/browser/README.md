@@ -68,6 +68,7 @@ Where the expected answers come from:
 | `pages/js/back.js`, `end.html`, `want/js-back.txt` | going back and loading again between two sites | Chromium, but for one cookie, see `back.js` |
 | `pages/js/modules.html`, `mod/`, `want/js-modules.txt` | JavaScript modules in a page: when they run, what the page hears of their mistakes, import maps, `import()`, JSON, modules of other sites and what those hear | Chromium, as for `sites.html`, without its warnings; the two lines "Uncaught (in promise)" are on its console, too |
 | `pages/js/webs.html`, `want/js-webs.txt` | 22 webs of up to eight modules that import from each other, in circles too, with `await` in some: the order in which they run and what each sees | the webs were made up at random; Chromium |
+| `pages/js/tops.html`, `want/js-tops.txt` | `let`, `const` and `class` at the top of scripts: seen by later scripts, by handlers and modules, beside properties of the window with the same name, declared twice | Chromium, as for `dom.html` |
 | `pages/js/handlers.html`, `want/js-handlers.txt` | `onclick="..."`: what the names in it mean, the function it becomes, what is wrong with it; `el.onclick` and its turn among the listeners; `AbortSignal` and listeners that go with one | Chromium, as for `dom.html` |
 | `pages/js/broken-off.html` | the scripts of a page that goes to a file which is saved, and then goes on | by hand |
 | `pages/js/arrive.html`, `want/js-arrive.txt` | `load` and `error` of `<link>` and `<style>`, when they are changed, taken out and put back | Chromium, as for `net.html` |

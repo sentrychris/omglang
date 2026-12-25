@@ -243,6 +243,7 @@ alloc OP_GETAITER := 138
 alloc OP_DCALL := 139
 alloc OP_DDONE := 140
 alloc OP_ACLOSE := 141
+alloc OP_SETCELL := 142
 
 alloc BINOPS := {
     "+": 10, "-": 25, "*": 26, "/": 32, "%": 33, "**": 66,
@@ -281,6 +282,7 @@ alloc PRIVATES := []           # of each class around: its private names, and wh
 alloc NCLASS := 0              # classes with private names so far
 alloc DERIVED := false         # in the constructor of a class that extends another
 alloc ASYNC_GEN := false       # in an async function*
+alloc FIRST := false           # what is stored is the first value of a let or const of a script
 alloc SAVED := []              # the above, of the functions around this one
 alloc NSAVED := 0
 
@@ -508,7 +510,9 @@ proc settled(names, locked) {
 # Give a variable its first value, in its declaration.
 proc store_first(name, locked) {
     settled([name], false)
+    FIRST := true
     store(name)
+    FIRST := false
     if locked {
         settled([name], true)
     }
@@ -657,7 +661,7 @@ proc load_plain(name) {
         } else {
             emit3(OP_GETE, d, e[1])
         }
-    } elif k == 3 {
+    } elif k == 3 or k == 4 {
         emit2(OP_GETCELL, kcell(name, e[1]))
     } elif name == "undefined" {
         emit1(OP_UNDEF)
@@ -707,6 +711,14 @@ proc store_plain(name) {
         }
     } elif k == 3 {
         emit1(OP_THROWCONST)
+    } elif k == 4 {
+        if e[2] and not FIRST {
+            emit2(OP_GETCELL, kcell(name, e[1]))
+            emit1(OP_POP)
+            emit1(OP_THROWCONST)
+        } else {
+            emit3(OP_SETCELL, kcell(name, e[1]), FIRST ? 1 : 0)
+        }
     } else {
         emit2(OP_SETG, kstr(name))
     }
@@ -819,7 +831,7 @@ alloc C_LOOP := 1              # [1, labels, breaks, continues, is a switch?]
 alloc C_TRY := 2               # [2]
 alloc C_FIN := 3               # [3, rt, rv, jumps to the finally block]
 alloc C_ENV := 4               # [4]
-alloc C_ITER := 5              # [5, register with the iterator, asynchronous?]
+alloc C_ITER := 6              # [6, register with the iterator, asynchronous?]
 alloc C_LABEL := 5             # [5, name, breaks]
 
 proc push_ctrl(entry) {
@@ -1502,7 +1514,7 @@ proc store_to(t, declaring) {
 # A method of an object that names `super` has to know the object, which is
 # below it on the stack, `under` things further down.
 proc home_of(n, under) {
-    if n[0] == N_FUNC and (n[4] & 0x408) == 0x408 {
+    if n[0] == N_FUNC and (n[4] & 0x808) == 0x808 {
         emit2(OP_HOME, under)
     }
     return true
@@ -2088,7 +2100,9 @@ proc var_statement(s) {
             if kind != "var" {
                 settled(names, false)
             }
+            FIRST := kind != "var"
             store_to(t, false)
+            FIRST := false
             if kind == "const" {
                 settled(names, true)
             }
@@ -2542,6 +2556,8 @@ proc function(n, name) {
     alloc body := n[3]
     alloc flags := n[4]
     alloc outer_nsc := NSC
+    alloc outer_first := FIRST
+    FIRST := false
     save_state()
     IS_ENV := n[5]
     FN_SCOPE := NSC
@@ -2634,10 +2650,15 @@ proc function(n, name) {
     }
     alloc t := [CODE, KS, NREG, np, flags, name, LINES, SRC, declared, NAMES, KEY, [TEXT, n[8], n[9]]]
     restore_state()
+    FIRST := outer_first
     return t
 }
 
-# Start on the text `source`, with nothing but the global object around it.
+# Start on the text `source`, with nothing around it but the global object
+# and what let, const and class of earlier scripts declare: source[3], from
+# name to [4, the place of its value, constant?]. (A name that var declares
+# is in it too, as [2].) source[4] is the record of those values, and
+# source[5] a function that says whether a script may declare a name.
 proc begin(source) {
     SRC := source[0]
     KEY := source[1]
@@ -2662,8 +2683,43 @@ proc begin(source) {
     PRIVATES := []
     DERIVED := false
     ASYNC_GEN := false
+    FIRST := false
     alloc g := push_scope(false)
     g[4] := true
+    if length(source) > 3 {
+        g[0] := source[3]
+    }
+}
+
+# Declare what let, const and class declare at the top of a script, for this
+# script and those after it. `vars` are the names of its var and functions.
+proc script_lexicals(body, vars, source) {
+    alloc known := SC[0][0]
+    alloc seen := {}
+    for name in vars {
+        if has_key(known, name) and known[name][0] == 4 {
+            fail(f"Identifier '{name}' has already been declared")
+        }
+        seen[name] := true
+    }
+    for name2 in lexicals(body) {
+        alloc allowed := source[5]
+        if has_key(known, name2) or has_key(seen, name2) or not allowed(name2) {
+            fail(f"Identifier '{name2}' has already been declared")
+        }
+        seen[name2] := true
+    }
+    for v in vars {
+        known[v] := [2]
+    }
+    for s in body {
+        if s[0] == S_CLASS or s[0] == S_VAR and s[1] != "var" {
+            for name3 in lexicals([s]) {
+                append(source[4], [])
+                known[name3] := [4, [source[4], length(source[4]) - 1, name3], s[0] == S_VAR and s[1] == "const"]
+            }
+        }
+    }
 }
 
 # The template of a whole script. With want_value, the script returns
@@ -2676,7 +2732,14 @@ proc script(tree, source, want_value) {
     # scope 0: the global object; scope 1: the record for what blocks declare
     FN_SCOPE := 1
     push_scope(IS_ENV)
-    for v in collect_vars(body, [], true) {
+    alloc vars := collect_vars(body, [], true)
+    if want_value {
+        # what eval() declares so is its own
+        declare_lexicals(body, 1)
+    } else {
+        script_lexicals(body, vars, source)
+    }
+    for v in vars {
         emit2(OP_DECLG, kstr(v))
     }
     hoist_functions(body)

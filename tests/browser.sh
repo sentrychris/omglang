@@ -493,6 +493,8 @@ module
 async
 DOMContentLoaded interactive
 load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/broken-off.html)"
+    assert_eq "what let, const and class at the top of a script are to the others, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-tops.txt)" "$(br_page tests/browser/pages/js/tops.html)"
     assert_eq "handlers in attributes and properties, their turn among listeners, signals, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \
