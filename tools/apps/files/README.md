@@ -1,0 +1,119 @@
+# OMG Files
+
+A file manager: folders, copying and moving, a bin, a search, and
+opening files with the right program.
+
+```sh
+bin/omg --build tools/apps/files/files.omg omg-files
+./omg-files ~/Documents
+```
+
+Without a folder it begins at home. It runs on Linux (X11) and on
+Windows. Building it through C gives a program that cannot open a window
+yet.
+
+## Nothing is lost
+
+- What is replaced goes to the bin, and so does what is thrown away.
+  Only "Delete for good" and "Empty the bin" destroy something, and both
+  ask first.
+- Copying, moving, renaming, throwing away and making folders can be
+  taken back with Ctrl+Z, fifty steps far, and done again with Ctrl+Y. A
+  copy that is taken back goes to the bin, in case somebody has worked
+  on it.
+- A copy has its name only once it is whole, so a copy that was stopped
+  or that found the disk full leaves nothing behind that looks like the
+  file.
+- When something has the name already, it asks: put the new one in its
+  place, keep both, or skip it, for this one or for all. Two folders can
+  become one.
+- Moving to another disk is copying and deleting. The original goes only
+  when all of it has been copied, and only what has not changed since.
+- What a link leads to is never copied through the link or deleted with
+  it.
+
+The bin is the one of the other Linux desktops
+(`~/.local/share/Trash`, and `.Trash-1000` on other disks for the user
+with the number 1000), so each can bring back what another has thrown
+away. On Windows it is a folder of our own in the same format, in
+`%LOCALAPPDATA%\omg\Trash`, not the recycle bin of Windows. `OMG_TRASH`
+names another folder.
+
+## Keys
+
+| Keys | |
+| --- | --- |
+| Enter, two clicks | go into a folder, open a file |
+| Backspace, Alt+Up | the folder above |
+| Alt+Left, Alt+Right, Alt+Home | back, forward, home |
+| letters | to the next name that begins with them |
+| Shift and the arrows, Ctrl+Space, Ctrl+A | choose several, all |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste |
+| Delete, Shift+Delete | into the bin, delete for good |
+| F2 | rename; the ending is left alone unless you go there |
+| Ctrl+Shift+N | a new folder |
+| Ctrl+Z, Ctrl+Y | take back, do again |
+| Ctrl+F | search; the arrow down goes to what was found, Escape back |
+| Ctrl+L | type a path; `~` is home |
+| Ctrl+H | show hidden files, whose names begin with a dot |
+| Alt+Enter | properties: how much is in it, who may read it, whether it may be run |
+| F4 | a terminal in this folder |
+| F5 | look again; it does so by itself every two seconds |
+
+Copying puts the paths on the clipboard as text, one in each line, so
+they can be pasted into a text or a terminal. Paths that another program
+has copied can be pasted here.
+
+## Searching
+
+It looks for names in the folder that is shown and in all below it. All
+words must be in the name, in any order, and capitals do not matter.
+With `*` or `?` in it, a word is the pattern of a whole name: `*.txt`.
+"Search in the files too", in the View menu, finds texts by what is in
+them.
+
+## What opens a file
+
+1. The program that somebody has chosen for this kind of file: "Open
+   with", "Another program...", "Always use it". The choice is kept in
+   `~/.config/mimeapps.list`, which other desktops read as well.
+2. The one that the system prefers (`mimeapps.list` in `/etc/xdg` and
+   beside the programs' entries).
+3. A program of ours that lies in the same folder as this one, or in
+   `PATH`: `omg-edit`, `omg-pictures`, `omg-play`, `omg-browser`.
+4. One whose entry in `/usr/share/applications` says that it can.
+5. What the system does with it: `xdg-open`, or the Explorer on Windows.
+
+The kind of a file is told by the ending of its name, and where that says
+nothing by how it begins. A program is never run without a question.
+
+## Not there yet
+
+Dragging files with the mouse, tabs, small pictures of what is in a
+file, looking into archives, and changing who may read a file. Links are
+left out of copies, and it says so: OMG cannot make them yet. Copies have
+the time when they were made, for the same reason. When something is moved
+to another disk with a link in it, all of it stays where it was, beside
+the copy.
+
+A folder with tens of thousands of files takes seconds to open; that
+is the sorting in `read_dir`.
+
+## Files
+
+| File | |
+| --- | --- |
+| `files.omg` | the program: opens the window |
+| `manager.omg` | the window: places, menus, going about, what is done on which key |
+| `listing.omg` | the table of files |
+| `ask.omg` | the questions: a name, something in the way, which program |
+| `jobs.omg` | copying, moving, throwing away and deleting, in small pieces, and taking them back |
+| `bin.omg` | the bin |
+| `search.omg` | the search |
+| `kinds.omg` | kinds of files |
+| `opener.omg` | which program opens what, and starting it |
+| `sys.omg` | paths and what is at them |
+
+All that touches files is in `jobs.omg` and `bin.omg`, which know
+nothing of windows. The tests are in
+[`tests/files/`](../../../tests/files/README.md).

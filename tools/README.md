@@ -22,7 +22,7 @@ tools/
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them
-├── apps/        desktop applications: a text editor, a terminal, the settings
+├── apps/        desktop applications: a text editor, a terminal, a file manager, the settings
 ├── desktop/     the OMG desktop: its window server, and the shell with bar, launcher and messages
 ├── gb/          OMG Boy: Game Boy (DMG), Game Boy Color (GBC), and Game Boy Advance (GBA) emulator
 ├── os/          OMG-OS 2.0: bare-metal 64-bit x86-64 bootable operating system

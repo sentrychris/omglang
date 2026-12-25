@@ -40,6 +40,7 @@ BESIDE=(
     ui
     edit
     term
+    files
     settings
     desktop
     desktop-shell

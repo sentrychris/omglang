@@ -196,8 +196,9 @@ of it. Use it for new programs instead of drawing buttons by hand.
 ## Desktop applications: `tools/apps/`
 
 Programs for everyday work, on the toolkit: the text editor in
-[`edit/`](../../tools/apps/edit/README.md) and the terminal in
-[`term/`](../../tools/apps/term/README.md). Their READMEs say what each
+[`edit/`](../../tools/apps/edit/README.md), the terminal in
+[`term/`](../../tools/apps/term/README.md) and the file manager in
+[`files/`](../../tools/apps/files/README.md). Their READMEs say what each
 file is for.
 
 - What a window shows is a class that takes the `Window` (`Editor` in
@@ -214,7 +215,11 @@ file is for.
   `~/.config/omg/desktop.toml`; `tools/desktop/settings.omg` reads and
   changes it for all programs. A new setting goes there first, with a
   check of its value.
-- Suites: `tests/run.sh edit term settings`.
+- A file must never be lost either. All that changes files goes through
+  `files/jobs.omg`; after a change there, run the tests with many more
+  random jobs, also as somebody who is not root
+  ([how](../../tests/files/README.md)).
+- Suites: `tests/run.sh edit term files settings`.
 
 ## Desktop: `tools/desktop/`
 
