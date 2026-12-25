@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Çince, Japonca, Korece ve başkalarını yazmak
 
@@ -58,4 +58,4 @@ Tamil99 ve yöntem gerektirmeyen ikinci bir klavye vardır.
 
 Seçtiğiniz sözcükler bir dahaki sefere önce gelir. Yalnızca sizin okuyabildiğiniz bir
 dosyada dururlar ve bilgisayardan hiç çıkmazlar. “Klavye” sayfasındaki “Seçtiğim sözcükleri
-unut” onları siler.
+unut” onları siler. Tarayıcının gizli penceresi oraya hiçbir şey yazmaz.

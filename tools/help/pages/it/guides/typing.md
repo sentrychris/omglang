@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Scrivere in cinese, giapponese, coreano e altro
 
@@ -60,4 +60,4 @@ ogni vocale, e una seconda tastiera che non ha bisogno di alcun metodo.
 
 Le parole che ha scelto vengono per prime la volta dopo. Sono in un file che solo Lei può
 leggere, e non lasciano mai il computer. «Dimentica le parole che ho scelto» alla pagina
-«Tastiera» le toglie.
+«Tastiera» le toglie. Una finestra privata del browser non vi scrive niente.
