@@ -74,19 +74,24 @@ osi_keys() {
     done
 }
 
-# osi_check <word> <what> [times]: wait until the scripts inside say it, that many times
-# as long as usual. If they do not, the rest is pointless.
+# osi_check <word> <what>: wait until the scripts inside say it. They say how far they are,
+# so what counts is how long they have said nothing: a slow disk makes the installer slow,
+# which is no fault. If it does not come, the rest is pointless.
 osi_check() {
-    local i
-    for ((i = 0; i < OSI_TIMEOUT * 10 * ${3:-1}; i++)); do
+    local i=0 said=0 now
+    while ((i < OSI_TIMEOUT * 10)); do
         if grep -q "test: $1" "$OSI_LOG"; then
             pass "$2"
             return 0
         fi
         kill -0 "$OSI_PID" 2> /dev/null || break
+        now=$(grep -c "test: " "$OSI_LOG")
+        [ "$now" = "$said" ] || i=0
+        said=$now
+        i=$((i + 1))
         sleep 0.1
     done
-    fail "$2" "$(tail -n 15 "$OSI_LOG" | tr -d '\r')"
+    fail "$2" "$(tail -n 25 "$OSI_LOG" | tr -d '\r')"
     osi_quit
     end_suite
 }
@@ -109,7 +114,7 @@ osi_keys tab tab spc
 osi_check "installer: the last question" "wants no password for the disk"
 osi_keys e r a s e spc s d b tab tab spc
 # 200 MB are read and written, which takes 25 seconds, or minutes beside other machines.
-osi_check "installer: installed" "and says that the disk may be erased" 2
+osi_check "installer: installed" "and says that the disk may be erased"
 osi_quit
 
 assert_contains "nothing is wrong with the new disk" "0 problems" "$("$OSI_W/image" check "$OSI_W/new.img" 2>&1)"
