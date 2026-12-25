@@ -1,0 +1,210 @@
+;;;omg
+
+# tools/os/foreign/disk.omg
+#
+# The bytes of a disk that another system has written, for reading only. Whoever made them
+# may have made a mistake, or meant harm: nothing here is believed, and what makes no sense
+# is an error. Pieces that were read a short time ago are kept.
+
+import "std/str" as str
+
+alloc PIECE := 65536
+alloc PIECES := 128                     # 8 MiB
+# Names in one directory, which all have to be in memory, and in those that are remembered.
+alloc MOST_NAMES := 1_000_000
+alloc KEPT_NAMES := 200_000
+
+proc too_many() {
+    panic("not supported: a directory with more than a million names")
+    return none
+}
+
+# An error for the person: whoever reads this file gets told that it cannot be read.
+proc damaged(what) {
+    panic(f"damaged: {what}")
+    return none
+}
+
+# What an error means for a person. Where nothing was checked before, a number that is far
+# out of any range on a damaged disk is found when it is used.
+proc reason(e) {
+    e := f"{e}"
+    for kind in ["RuntimeError: ", "IndexError: ", "KeyError: ", "ValueError: "] {
+        if str_find(e, kind) != 0 { continue }
+        # What the system says about a file is about that one.
+        if kind == "RuntimeError: " or str_find(e, "(os error ") >= 0 { return e[length(kind):] }
+        return "damaged: a number on the disk makes no sense"
+    }
+    return e
+}
+
+# --- numbers in bytes -------------------------------------------------------------------
+
+proc u16(b, at) { return b[at] | (b[at + 1] << 8) }
+proc u32(b, at) { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) }
+proc u48(b, at) { return u32(b, at) | (u16(b, at + 4) << 32) }
+
+# Numbers of 64 bits count something on a disk here, and none is that large.
+proc u64(b, at) {
+    if b[at + 7] > 127 { damaged("a number is too large") }
+    return u32(b, at) | (u32(b, at + 4) << 32)
+}
+proc s32(b, at) {
+    alloc n := u32(b, at)
+    return n < 0x8000_0000 ? n : n - 0x1_0000_0000
+}
+
+# As journals and networks write them.
+proc be16(b, at) { return (b[at] << 8) | b[at + 1] }
+proc be32(b, at) { return (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3] }
+
+# --- checksums --------------------------------------------------------------------------
+
+proc _table() {
+    alloc out := []
+    for i in 0..256 {
+        alloc c := i
+        for k in 0..8 { c := c & 1 == 1 ? (c >> 1) ^ 0x82F6_3B78 : c >> 1 }
+        append(out, c)
+    }
+    return out
+}
+alloc _CRC := _table()
+
+# CRC-32C of n bytes, going on from `c`, without the last step that turns all bits around.
+proc crc32c(c, b, at, n) {
+    alloc i := at
+    alloc end := at + n
+    loop i < end {
+        c := (c >> 8) ^ _CRC[(c ^ b[i]) & 255]
+        i += 1
+    }
+    return c
+}
+
+# --- the disk ---------------------------------------------------------------------------
+
+# `raw(at, n)` reads from a disk of `size` bytes.
+class Disk {
+    proc init(raw, size) {
+        self.raw := raw
+        self.size := size
+        self.kept := {}                 # number of a piece: its bytes
+        self.used := []                 # the numbers, the one that came first in front
+    }
+
+    proc _piece(nr) {
+        if nr in self.kept { return self.kept[nr] }
+        alloc at := nr * PIECE
+        alloc n := self.size - at < PIECE ? self.size - at : PIECE
+        alloc b := self.raw(at, n)
+        if length(b) != n { panic("the disk cannot be read") }
+        if length(self.used) >= PIECES {
+            dict_delete(self.kept, self.used[0])
+            self.used := self.used[1:]
+        }
+        self.kept[nr] := b
+        append(self.used, nr)
+        return b
+    }
+
+    # Exactly n bytes, or an error.
+    proc read(at, n) {
+        if at < 0 or n < 0 or at > self.size or n > self.size - at { damaged("something lies behind the end of the disk") }
+        if n >= PIECE {
+            alloc b := self.raw(at, n)
+            if length(b) != n { panic("the disk cannot be read") }
+            return b
+        }
+        if n == 0 { return to_bytes([]) }
+        alloc nr := at // PIECE
+        alloc from := at - nr * PIECE
+        if from + n <= PIECE { return self._piece(nr)[from:from + n] }
+        return self._piece(nr)[from:] + self._piece(nr + 1)[:from + n - PIECE]
+    }
+}
+
+# How large a disk or a partition is that is a device, "/dev/sda3", or a link to one.
+proc _device_size(path, rdev) {
+    alloc major := ((rdev >> 8) & 0xFFF) | ((rdev >> 32) & 0xFFFF_F000)
+    alloc minor := (rdev & 0xFF) | ((rdev >> 12) & 0xFFFF_FF00)
+    alloc name := str.split(path, "/")[-1]
+    alloc places := [f"/sys/dev/block/{major}:{minor}/size", f"/sys/class/block/{name}/size"]
+    try { for disk in read_dir("/sys/block") { append(places, f"/sys/block/{disk == name ? name : disk + "/" + name}/size") } } except { }
+    for p in places {
+        if file_exists(p) { return int(str.trim(read_file(p))) * 512 }
+    }
+    panic(f"nobody knows how large {path} is")
+    return 0
+}
+
+# A disk or a partition, or a file that has one in it.
+proc open_file(path) { return open_handle(file_open(path, "rb"), size_of(path)) }
+
+proc size_of(path) {
+    alloc i := file_info(path, true)
+    if i == none { panic(f"there is no {path}") }
+    return i.special == "block" ? _device_size(path, i.rdev) : i.size
+}
+
+proc open_handle(h, size) {
+    return Disk(proc(at, n) {
+        file_seek(h, at)
+        return file_read(h, n)
+    }, size)
+}
+
+# A part of another disk.
+proc part_of(disk, first, size) {
+    if first < 0 or size < 0 or first + size > disk.size { damaged("a partition ends behind the disk") }
+    return Disk(proc(at, n) { return disk.raw(first + at, n) }, size)
+}
+
+# The names of some directories, those that were looked up last, and only as many as there is
+# room for: whoever made the disk may have put millions of them everywhere.
+class Names {
+    proc init(limit) {
+        self.limit := limit             # names
+        self.count := 0
+        self.has := {}
+        self.order := []
+    }
+    proc get(key) { return key in self.has ? self.has[key] : none }
+    proc put(key, names) {
+        self.count += length(names) + 1
+        # The last one stays, however large it is.
+        loop length(self.order) > 0 and (self.count > self.limit or length(self.order) >= 64) {
+            alloc old := self.order[0]
+            self.count -= length(self.has[old]) + 1
+            dict_delete(self.has, old)
+            self.order := self.order[1:]
+        }
+        self.has[key] := names
+        append(self.order, key)
+        return names
+    }
+}
+
+# Some things of a kind that were looked up, the last ones: get(key) gives none when it is
+# not there.
+class Memory {
+    proc init(limit) {
+        self.limit := limit
+        self.has := {}
+        self.order := []
+    }
+    proc get(key) { return key in self.has ? self.has[key] : none }
+    proc put(key, value) {
+        if not (key in self.has) {
+            if length(self.order) >= self.limit {
+                # The older half at once, so that this costs little for each.
+                alloc half := self.limit // 2
+                for k in self.order[:half] { dict_delete(self.has, k) }
+                self.order := self.order[half:]
+            }
+            append(self.order, key)
+        }
+        self.has[key] := value
+        return value
+    }
+}

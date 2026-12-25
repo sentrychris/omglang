@@ -1,0 +1,668 @@
+;;;omg
+
+# tools/os/foreign/ntfs.omg
+#
+# Reads the filesystem of Windows. Everything in it is a file, also where the files are: that
+# is file 0, whose records of 1024 bytes hold the attributes of all others. An attribute is
+# in the record if it is small, or in runs of clusters somewhere on the disk. Contents are
+# the attribute DATA, and the names in a directory a sorted tree.
+#
+# What the numbers mean: the documentation of the project linux-ntfs, and Linux's fs/ntfs3.
+# The calls are those of ext4.omg.
+#
+# Windows writes to its own journal ($LogFile) before it changes something. That is not
+# read here: after a crash, or while Windows is only asleep, the latest changes are missing.
+
+import "disk.omg" as disk
+import "lznt1.omg" as lznt1
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u48 := disk.u48
+alloc u64 := disk.u64
+alloc damaged := disk.damaged
+
+alloc STANDARD := 0x10
+alloc LIST := 0x20
+alloc FILE_NAME := 0x30
+alloc VOLUME_NAME := 0x60
+alloc VOLUME_INFO := 0x70
+alloc DATA := 0x80
+alloc INDEX_ROOT := 0x90
+alloc INDEX_BLOCKS := 0xA0
+alloc BITMAP := 0xB0
+alloc REPARSE := 0xC0
+alloc END := 0xFFFF_FFFF
+
+alloc ROOT := 5
+alloc FIRST_USER := 24                  # the numbers below are files of the filesystem itself
+alloc NAMES := "$I30"                   # the index of a directory by names
+
+# A file has the number of its record, and above that how often the record has been used, as
+# far as there is room in 63 bits. So a name that is older than the file is noticed.
+alloc RECORD := 0xFFFF_FFFF_FFFF
+
+alloc IS_COMPRESSED := 0x00FF           # of an attribute
+alloc IS_ENCRYPTED := 0x4000
+alloc AT_SYSTEM := 4                    # of a file
+alloc AT_OFFLINE := 0x1000
+alloc AT_RECALL := 0x0040_0000          # its contents are somewhere else
+
+alloc TAG_LINK := 0xA000_000C
+alloc TAG_JUNCTION := 0xA000_0003
+alloc TAG_LX_LINK := 0xA000_001D        # made by Linux programs on Windows
+# Sockets, pipes and devices of those: the first is 0x8000_0023.
+alloc TYPES_LX := [0o140000, 0o010000, 0o020000, 0o060000]
+alloc TAG_PACKED := 0x8000_0017         # compressed as Windows compresses itself
+alloc TAG_DEDUP := 0x8000_0013
+alloc TAG_CLOUD := 0x9000_001A          # and 0x9000_101A to 0x9000_F01A
+
+alloc SINCE_1601 := 11_644_473_600      # seconds from then to 1970
+alloc MOST := 0x100_0000_0000            # clusters in one file, more than Windows allows
+alloc LARGEST_DIR := 256 * 1_048_576
+alloc LARGEST_PART := 1_048_576         # of an attribute that is read as a whole
+
+proc is_at(d) { return d.size >= 4096 and d.read(3, 8) == string_bytes("NTFS    ") }
+proc is_bitlocker(d) { return d.size >= 4096 and d.read(3, 8) == string_bytes("-FVE-FS-") }
+
+# From UTF-16 to UTF-8. Halves of a character that stand alone, which Windows allows in
+# names, become three bytes, so that no two names are the same.
+proc utf8(b, at, count) {
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < count {
+        alloc c := u16(b, at + i * 2)
+        i += 1
+        if c >= 0xD800 and c < 0xDC00 and i < count {
+            alloc d := u16(b, at + i * 2)
+            if d >= 0xDC00 and d < 0xE000 {
+                c := 0x10000 + ((c - 0xD800) << 10) + d - 0xDC00
+                i += 1
+            }
+        }
+        if c < 0x80 {
+            append(out, c)
+        } elif c < 0x800 {
+            append(out, 0xC0 | (c >> 6))
+            append(out, 0x80 | (c & 63))
+        } elif c < 0x10000 {
+            append(out, 0xE0 | (c >> 12))
+            append(out, 0x80 | ((c >> 6) & 63))
+            append(out, 0x80 | (c & 63))
+        } else {
+            append(out, 0xF0 | (c >> 18))
+            append(out, 0x80 | ((c >> 12) & 63))
+            append(out, 0x80 | ((c >> 6) & 63))
+            append(out, 0x80 | (c & 63))
+        }
+    }
+    return bytes_to_string(out)
+}
+
+# Windows counts pieces of 100 ns since 1601.
+proc _time(b, at) {
+    alloc t := u32(b, at) | (u32(b, at + 4) << 32)
+    alloc seconds := t // 10_000_000 - SINCE_1601
+    # In ns 64 bits are enough for the years 1678 to 2261. Everything else is nonsense.
+    return t < 0 or seconds < -9_200_000_000 or seconds > 9_200_000_000 ? 0 : (t - SINCE_1601 * 10_000_000) * 100
+}
+
+class Ntfs {
+    alloc root := ROOT
+    alloc kind := "ntfs"
+
+    proc init(d) {
+        self.d := d
+        self.notes := []
+        alloc b := d.read(0, 512)
+        if b[3:11] != string_bytes("NTFS    ") { panic("this is no NTFS") }
+        self.sector := u16(b, 0x0B)
+        if not (self.sector in [512, 1024, 2048, 4096]) { damaged("the size of a sector") }
+        alloc per := b[0x0D]
+        if per == 0 or per > 128 and per < 244 { damaged("the size of a cluster") }
+        self.cluster := (per > 128 ? 1 << (256 - per) : per) * self.sector
+        if self.cluster > 2_097_152 or self.cluster & (self.cluster - 1) != 0 { damaged("the size of a cluster") }
+        alloc sectors := u64(b, 0x28)
+        if sectors > d.size // self.sector { damaged("it is larger than the disk") }
+        self.count := sectors * self.sector // self.cluster
+        self.size := self.count * self.cluster
+        self.record := self._size_of(b[0x40])
+        self.index := self._size_of(b[0x44])
+        if self.record < 1024 or self.record > 65536 or self.index < 512 or self.index > 65536 { damaged("the size of a record") }
+        self.nodes := disk.Memory(1024)
+        self.dirs := disk.Names(disk.KEPT_NAMES)
+        self.parts := disk.Memory(64)       # of files that were read a short time ago
+        self.streams := disk.Memory(64)     # where their contents are
+        self.units := disk.Memory(16)       # and what of them was compressed
+        # The file with the records of all files says itself where it is, first in its first
+        # record, and if it is in many pieces, in others that can be found by then.
+        self.table := none
+        alloc at := u64(b, 0x30)
+        if at >= self.count { damaged("where the list of files is") }
+        alloc first := self._fixed(self.d.read(at * self.cluster, self.record), "FILE")
+        alloc runs := []
+        for a in self._attributes(first, 0) {
+            if a.type == DATA and a.name == "" and a.far { runs := self._runs(a, 0) }
+        }
+        if length(runs) == 0 { damaged("the list of files") }
+        self.table := {runs: runs, size: (runs[-1][0] + runs[-1][2]) * self.cluster}
+        self.table := self._stream(self._all(0, first), DATA, "")
+        self.label := ""
+        alloc closed := self._is_closed()
+        for a in self._parts_of(3) {
+            if a.type == VOLUME_NAME and not a.far { self.label := utf8(a.value, 0, length(a.value) // 2) }
+            if a.type == VOLUME_INFO and not a.far and u16(a.value, 10) & 1 != 0 { closed := false }
+        }
+        self.free := self._free()
+        # The file with the memory is only on one of the disks that Windows has open then.
+        alloc help := "To see its latest changes here, restart it once instead of shutting it down, or hold Shift while you click Shut down."
+        if self._is_asleep() {
+            append(self.notes, "Windows is only asleep, and has not written everything to the disk. " + help)
+        } elif not closed {
+            append(self.notes, "Windows is only asleep or was not shut down properly, and has not written everything to this disk. " + help)
+        }
+    }
+
+    # File 2 is the log of changes. Its first two pages say, one like the other in case one is
+    # damaged, whether Windows has closed the disk. All bits are set when it has never had one.
+    proc _is_closed() {
+        try {
+            alloc log := self._stream(self._parts_of(2), DATA, "")
+            alloc b := self._stretch(log, 0, 512)
+            if b == bytes_repeat(255, 512) { return true }
+            alloc size := u32(b, 0x10)
+            if not (size in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]) { size := 4096 }
+            alloc [latest, closed] := [-1, false]
+            for at in [0, size] {
+                try {
+                    alloc p := self._stretch(log, at, size)
+                    p := self._fixed(p, p[0] == 67 ? "CHKD" : "RSTR")
+                    alloc r := u16(p, 0x18)
+                    if u64(p, r) > latest {
+                        latest := u64(p, r)
+                        # Nobody has it open, or it says so.
+                        closed := u16(p, r + 12) == 0xFFFF or u16(p, r + 14) & 2 != 0
+                    }
+                } except e { }
+            }
+            return closed
+        } except e { return false }
+    }
+
+    proc _size_of(n) { return n < 128 ? n * self.cluster : (n < 225 ? 0 : 1 << (256 - n)) }
+
+    # Which clusters are in use: a bit for each, in file 6.
+    proc _free() {
+        try {
+            alloc bits := self._stream(self._parts_of(6), DATA, "")
+            alloc want := self.count // 8
+            alloc of := list_repeat(0, 256)
+            for i in 1..256 { of[i] := of[i >> 1] + (i & 1) }
+            alloc used := 0
+            alloc at := 0
+            # A disk of 1 TB has 32 MiB of them: a few pieces say enough about that.
+            alloc step := want > 4_194_304 ? want // 64 : 65536
+            alloc seen := 0
+            loop at < want {
+                alloc b := self._stretch(bits, at, want - at < 65536 ? want - at : 65536)
+                for v in b { used += of[v] }
+                seen += length(b)
+                at += step
+            }
+            return seen == 0 ? 0 : (self.count - used * want // seen) * self.cluster
+        } except e { return 0 }
+    }
+
+    # Windows writes the memory to a file when it "shuts down", and goes on from there.
+    proc _is_asleep() {
+        try {
+            alloc nr := self.look(ROOT, "hiberfil.sys")
+            if nr == none { return false }
+            alloc b := self.read(nr, 0, 4)
+            return length(b) == 4 and (b == string_bytes("hibr") or b == string_bytes("HIBR"))
+        } except e { return false }
+    }
+
+    # --- records ---
+
+    # In a record the last two bytes of every 512 are a number that shows whether all of it
+    # was written, and what belongs there is at its beginning.
+    proc _fixed(b, magic) {
+        if b[:4] != string_bytes(magic) { damaged(magic == "FILE" ? "the record of a file" : "the names in a directory") }
+        alloc at := u16(b, 4)
+        alloc n := u16(b, 6)
+        if n != length(b) // 512 + 1 or at + n * 2 > 512 - 2 { damaged("a record") }
+        for i in 1..n {
+            alloc end := i * 512 - 2
+            if b[end] != b[at] or b[end + 1] != b[at + 1] { damaged("only a part of a record was written") }
+            b[end] := b[at + i * 2]
+            b[end + 1] := b[at + i * 2 + 1]
+        }
+        return b
+    }
+
+    proc _record(nr) {
+        alloc k := nr & RECORD
+        if nr < 0 or k >= self.table.size // self.record { damaged(f"there is no file {k}") }
+        alloc b := self._fixed(self._stretch(self.table, k * self.record, self.record), "FILE")
+        alloc used := nr >> 48
+        if used != 0 and used != u16(b, 0x10) & 0x7FFF { damaged(f"file {k} is not the one that was meant") }
+        return b
+    }
+
+    # The attributes in a record: {type, name, id, flags, far} with `value`, or for one that
+    # is somewhere else `first`, the number of its first cluster in the file, and `map`.
+    proc _attributes(b, nr) {
+        if u16(b, 0x16) & 1 == 0 { damaged(f"file {nr} is not in use") }
+        alloc end := u32(b, 0x18)
+        alloc at := u16(b, 0x14)
+        if end > length(b) { damaged(f"file {nr}") }
+        alloc out := []
+        loop at + 8 <= end and u32(b, at) != END {
+            alloc size := u32(b, at + 4)
+            if size < 24 or size % 8 != 0 or at + size > end or u16(b, at + 10) + b[at + 9] * 2 > size { damaged(f"file {nr}") }
+            alloc a := {type: u32(b, at), name: utf8(b, at + u16(b, at + 10), b[at + 9]), id: u16(b, at + 14), flags: u16(b, at + 12), far: b[at + 8] != 0}
+            if a.far {
+                if size < 64 { damaged(f"file {nr}") }
+                a.first := u64(b, at + 16)
+                a.map := b[at + u16(b, at + 32):at + size]
+                if a.first == 0 {
+                    a.unit := b[at + 34]
+                    a.size := u64(b, at + 48)
+                    a.valid := u64(b, at + 56)
+                    a.room := u64(b, at + 40)
+                    if a.flags & 0x80FF != 0 and size >= 72 { a.room := u64(b, at + 64) }
+                }
+            } else {
+                alloc n := u32(b, at + 16)
+                alloc from := at + u16(b, at + 20)
+                if from + n > at + size { damaged(f"file {nr}") }
+                a.value := b[from:from + n]
+            }
+            if a.type == FILE_NAME and (a.far or length(a.value) < 0x42) { damaged(f"the name of file {nr}") }
+            append(out, a)
+            at += size
+        }
+        return out
+    }
+
+    # Those of a file, also when they are in several records. Their list is an attribute too.
+    proc _all(nr, b) {
+        alloc here := self._attributes(b, nr)
+        alloc list := [a for a in here if a.type == LIST]
+        if length(list) == 0 { return here }
+        alloc l := list[0].far ? self._whole(self._stream(here, LIST, "")) : list[0].value
+        alloc out := [a for a in here if a.type != LIST]
+        alloc seen := {}
+        seen[nr & RECORD] := true
+        alloc at := 0
+        loop at + 26 <= length(l) {
+            alloc size := u16(l, at + 4)
+            if size < 26 or at + size > length(l) { damaged(f"file {nr}") }
+            alloc other := _reference(l, at + 16)
+            if not (other & RECORD in seen) {
+                seen[other & RECORD] := true
+                alloc r := self._record(other)
+                if u48(r, 0x20) != nr & RECORD { damaged(f"file {nr}") }
+                for a in self._attributes(r, other) { append(out, a) }
+            }
+            at += size
+        }
+        return out
+    }
+
+    proc _parts_of(nr) {
+        alloc known := self.parts.get(nr)
+        if known != none { return known }
+        return self.parts.put(nr, self._all(nr, self._record(nr)))
+    }
+
+    # --- what an attribute has in it ---
+
+    # Where it is: [cluster of the file, cluster of the disk or -1 for zeros, how many].
+    # The first piece begins with cluster `from`.
+    proc _runs(a, from) {
+        alloc b := a.map
+        alloc out := []
+        alloc at := 0
+        alloc where := 0
+        if a.first != from { damaged("a piece of a file is missing") }
+        loop at < length(b) and b[at] != 0 {
+            alloc n := b[at] & 15
+            alloc m := b[at] >> 4
+            if n == 0 or n > 7 or m > 7 or at + 1 + n + m > length(b) { damaged("where a file is") }
+            alloc count := 0
+            for i in 0..n { count := count | (b[at + 1 + i] << (8 * i)) }
+            if count == 0 or count > self.count + 0x1_0000_0000 { damaged("where a file is") }
+            if m > 0 {
+                alloc by := 0
+                for i in 0..m { by := by | (b[at + 1 + n + i] << (8 * i)) }
+                if b[at + n + m] > 127 { by -= 1 << (8 * m) }
+                where += by
+                if where < 0 or where > self.count or count > self.count - where { damaged("where a file is") }
+            }
+            append(out, [from, m > 0 ? where : -1, count])
+            from += count
+            at += 1 + n + m
+        }
+        return out
+    }
+
+    # All of an attribute as one: {size, valid, room, unit, flags} and `value` or `runs`.
+    # What lies behind `valid` was never written, and is zeros. None when there is none.
+    proc _stream(parts, type, name) {
+        alloc mine := [a for a in parts if a.type == type and a.name == name]
+        if length(mine) == 0 { return none }
+        if not mine[0].far {
+            alloc v := mine[0].value
+            return {value: v, size: length(v), valid: length(v), room: 0, unit: 0, flags: mine[0].flags}
+        }
+        alloc pieces := {}
+        for a in mine { if a.far { pieces[a.first] := a } }
+        if not (0 in pieces) { damaged("a piece of a file is missing") }
+        alloc head := pieces[0]
+        alloc runs := []
+        alloc next := 0
+        for i in 0..length(mine) {
+            if not (next in pieces) { damaged("a piece of a file is missing") }
+            for r in self._runs(pieces[next], next) {
+                append(runs, r)
+                next := r[0] + r[2]
+            }
+            if next > MOST { damaged("where a file is") }
+        }
+        if head.size > next * self.cluster or head.valid > head.size { damaged("the size of a file") }
+        if head.unit > 4 and head.flags & IS_COMPRESSED != 0 or head.flags & IS_COMPRESSED > 1 { damaged("how a file is compressed") }
+        return {runs: runs, size: head.size, valid: head.valid, room: head.room, unit: head.unit, flags: head.flags}
+    }
+
+    proc _whole(s) {
+        if s.size > LARGEST_PART { damaged("a list is too large") }
+        return self._stretch(s, 0, s.size)
+    }
+
+    # n bytes from `at` on, which have to be there.
+    proc _stretch(s, at, n) {
+        if at < 0 or n < 0 or at + n > s.size { damaged("something lies behind the end of a file") }
+        if "value" in s { return s.value[at:at + n] }
+        if n == 0 { return to_bytes([]) }
+        alloc runs := s.runs
+        alloc low := _run_at(runs, at // self.cluster)
+        alloc parts := []
+        alloc end := at + n
+        loop at < end {
+            if low >= length(runs) { damaged("a piece of a file is missing") }
+            alloc [first, where, count] := runs[low]
+            alloc skip := at - first * self.cluster
+            alloc take := count * self.cluster - skip
+            if take > end - at { take := end - at }
+            append(parts, where < 0 ? bytes_repeat(0, take) : self.d.read(where * self.cluster + skip, take))
+            at += take
+            low += 1
+        }
+        return _joined(parts)
+    }
+
+    # --- files ---
+
+    proc _node(nr) {
+        alloc known := self.nodes.get(nr)
+        if known != none { return known }
+        alloc b := self._record(nr)
+        if u48(b, 0x20) != 0 { damaged(f"file {nr} is a part of another one") }
+        alloc parts := self._parts_of(nr)
+        alloc std := [a for a in parts if a.type == STANDARD and not a.far]
+        if length(std) == 0 or length(std[0].value) < 48 { damaged(f"file {nr}") }
+        alloc v := std[0].value
+        alloc at := u32(v, 0x20)
+        alloc is_dir := u16(b, 0x16) & 2 != 0
+        alloc node := {nr: nr, kind: is_dir ? "dir" : "file", mode: is_dir ? 0o555 : 0o444, size: 0, uid: 0, gid: 0,
+            mtime: _time(v, 8), ctime: _time(v, 16), atime: _time(v, 24), blocks: 0, attributes: at, reparse: 0, target: none, type: 0, rdev: 0}
+        # A name can be there twice: for people, and as DOS had them.
+        node.links := length([a for a in parts if a.type == FILE_NAME and a.value[0x41] != 2])
+        if node.links == 0 { node.links := 1 }
+        alloc r := self._stream(parts, REPARSE, "")
+        if r != none {
+            alloc p := self._whole(r)
+            node.reparse := u32(p, 0)
+            node.target := self._target(p)
+            alloc lx := node.reparse - 0x8000_0023
+            if lx >= 0 and lx < 4 {
+                node.kind := "other"
+                node.type := TYPES_LX[lx]
+            }
+        }
+        if node.kind == "file" {
+            alloc s := self._stream(parts, DATA, "")
+            if s != none {
+                node.size := s.size
+                node.blocks := (s.room + 511) // 512
+                if at & AT_SYSTEM != 0 and r == none { node.target := self._old_link(s) }
+            }
+        }
+        if node.target != none {
+            node.kind := "link"
+            node.mode := 0o777
+            node.size := length(string_bytes(node.target))
+        }
+        return self.nodes.put(nr, node)
+    }
+
+    proc info(nr) { return self._node(nr) }
+
+    # Where a link leads. In "\\??\\C:\\Users" the letter is one that Windows has given to
+    # some disk, most often to this one. So such a link begins with "/", for the topmost
+    # directory of this disk, and whoever shows them to others puts in front where that is.
+    proc _target(p) {
+        alloc tag := u32(p, 0)
+        if tag == TAG_LX_LINK { return bytes_to_string(p[12:8 + u16(p, 4)]) }
+        if tag != TAG_LINK and tag != TAG_JUNCTION { return none }
+        alloc head := tag == TAG_LINK ? 20 : 16
+        alloc [from, n] := [head + u16(p, 8), u16(p, 10)]
+        if from + n > length(p) { damaged("a link") }
+        alloc text := utf8(p, from, n // 2)
+        alloc out := ""
+        for part in _split(text) { out += (out == "" ? "" : "/") + part }
+        # A relative one can begin at the topmost directory of its disk, "\\Users".
+        if tag == TAG_LINK and u32(p, 16) & 1 != 0 { return text[:1] == "\\" ? "/" + out : out }
+        # Without "\\??\\" and the letter.
+        alloc names := _split(text)
+        if length(names) > 0 and (names[0] == "??" or names[0] == "") { names := names[1:] }
+        loop length(names) > 0 and (names[0] == "" or names[0] == "??") { names := names[1:] }
+        if length(names) == 0 or length(names[0]) != 2 or names[0][1] != ":" { return "/nowhere/" + list_join(names, "/") }
+        return "/" + list_join([x for x in names[1:] if x != ""], "/")
+    }
+
+    # Links as ntfs-3g on Linux makes them: a small file whose contents say so.
+    proc _old_link(s) {
+        if s.size <= 8 or s.size > 8 + 2 * 4096 or s.flags & 0xFFFF != 0 { return none }
+        alloc b := self._stretch(s, 0, s.size)
+        return b[:8] == [*string_bytes("IntxLNK"), 1] ? utf8(b, 8, (s.size - 8) // 2) : none
+    }
+
+    proc target(nr) {
+        alloc node := self._node(nr)
+        if node.kind != "link" { panic("this is no link") }
+        return string_bytes(node.target)
+    }
+
+    proc read(nr, at, n) {
+        alloc node := self._node(nr)
+        if node.kind != "file" { panic("this is no file") }
+        if node.reparse == TAG_PACKED { panic("not supported: Windows has compressed this file in the way of its own files") }
+        if node.reparse == TAG_DEDUP { panic("not supported: the contents of this file are in the store of Windows Server") }
+        if node.attributes & AT_RECALL != 0 or node.reparse != 0 and node.attributes & AT_OFFLINE != 0 {
+            panic("not here: only the name of this file is on this disk, and its contents are in the cloud or an archive")
+        }
+        # A file from the cloud that is here as well. What others mean only their programs know.
+        if node.reparse != 0 and node.reparse & 0xFFFF_0FFF != TAG_CLOUD {
+            panic(f"not supported: a program looks after the contents of this file (0x{hex(node.reparse)})")
+        }
+        alloc s := self.streams.get(nr) ?? self.streams.put(nr, self._stream(self._parts_of(nr), DATA, ""))
+        if s == none or at >= s.size or n <= 0 { return to_bytes([]) }
+        if s.flags & IS_ENCRYPTED != 0 { panic("encrypted: Windows has encrypted this file") }
+        if n > s.size - at { n := s.size - at }
+        if "value" in s { return s.value[at:at + n] }
+        alloc have := at >= s.valid ? 0 : (n > s.valid - at ? s.valid - at : n)
+        alloc parts := []
+        if have > 0 {
+            if s.flags & IS_COMPRESSED == 0 {
+                append(parts, self._stretch(s, at, have))
+            } else {
+                alloc unit := self.cluster << s.unit
+                alloc end := at + have
+                loop at < end {
+                    alloc k := at // unit
+                    alloc skip := at - k * unit
+                    alloc take := unit - skip < end - at ? unit - skip : end - at
+                    append(parts, self._unit(nr, s, k, unit)[skip:skip + take])
+                    at += take
+                }
+            }
+        }
+        if have < n { append(parts, bytes_repeat(0, n - have)) }
+        return _joined(parts)
+    }
+
+    # Compressed files are compressed in units of 16 clusters. One that takes less room than
+    # that has a hole behind it.
+    proc _unit(nr, s, k, unit) {
+        alloc key := f"{nr}:{k}"
+        alloc known := self.units.get(key)
+        if known != none { return known }
+        alloc first := k * unit // self.cluster
+        alloc [clusters, there, holes] := [unit // self.cluster, [], 0]
+        for i in _run_at(s.runs, first)..length(s.runs) {
+            alloc [from, where, count] := s.runs[i]
+            if from >= first + clusters { break }
+            alloc low := from < first ? first : from
+            alloc high := from + count > first + clusters ? first + clusters : from + count
+            if where < 0 {
+                holes += high - low
+            } else {
+                if holes > 0 { damaged("a compressed file") }
+                append(there, self.d.read((where + low - from) * self.cluster, (high - low) * self.cluster))
+            }
+        }
+        alloc b := none
+        if length(there) == 0 {
+            b := bytes_repeat(0, unit)
+        } else {
+            b := _joined(there)
+            if holes > 0 { b := lznt1.unpack(b, unit) }
+        }
+        if length(b) < unit { b := b + bytes_repeat(0, unit - length(b)) }
+        return self.units.put(key, b)
+    }
+
+    # --- directories ---
+
+    proc list(nr) {
+        alloc node := self._node(nr)
+        if node.kind != "dir" { panic("this is no directory") }
+        alloc parts := self._parts_of(nr)
+        alloc root := self._stream(parts, INDEX_ROOT, NAMES)
+        if root == none or root.size < 32 { damaged(f"directory {nr}") }
+        alloc r := self._whole(root)
+        alloc out := []
+        self._names(r, 16, out)
+        # Below it the tree is in blocks. All those in use have names, so there is no need
+        # to go from one to the next.
+        alloc blocks := self._stream(parts, INDEX_BLOCKS, NAMES)
+        if blocks == none { return self._shown(nr, out) }
+        alloc size := u32(r, 8)
+        if size < 512 or size > 65536 or size & (size - 1) != 0 or blocks.size > LARGEST_DIR { damaged(f"directory {nr}") }
+        alloc bits := self._stream(parts, BITMAP, NAMES)
+        if bits == none { damaged(f"directory {nr}") }
+        alloc map := self._whole(bits)
+        for k in 0..blocks.size // size {
+            if k // 8 >= length(map) or map[k // 8] >> (k % 8) & 1 == 0 { continue }
+            self._names(self._fixed(self._stretch(blocks, k * size, size), "INDX"), 24, out)
+            if length(out) > disk.MOST_NAMES { disk.too_many() }
+        }
+        return self._shown(nr, out)
+    }
+
+    proc _shown(nr, out) {
+        return nr & RECORD == ROOT ? [e for e in out if e[1] & RECORD >= FIRST_USER] : out
+    }
+
+    # The names in the root or in a block of the tree, whose head is at `at`.
+    proc _names(b, at, out) {
+        alloc end := at + u32(b, at + 4)
+        if end > length(b) { damaged("the names in a directory") }
+        at += u32(b, at)
+        loop at + 16 <= end {
+            alloc size := u16(b, at + 8)
+            alloc key := u16(b, at + 10)
+            if u16(b, at + 12) & 2 != 0 { return none }
+            if size < 16 + key or key < 0x42 or at + size > end { damaged("the names in a directory") }
+            alloc k := at + 16
+            alloc n := b[k + 0x40]
+            if 0x42 + n * 2 > key { damaged("the names in a directory") }
+            # Not those that DOS had.
+            if b[k + 0x41] != 2 {
+                alloc name := utf8(b, k + 0x42, n)
+                if name == "" or str_find(name, "/") >= 0 or str_find(name, chr(0)) >= 0 or name == ".." { damaged("a name in a directory") }
+                alloc flags := u32(b, k + 0x38)
+                if name != "." { append(out, [name, _reference(b, at), flags & (0x400 | AT_SYSTEM) != 0 ? "other" : (flags & 0x1000_0000 != 0 ? "dir" : "file")]) }
+            }
+            at += size
+        }
+        damaged("the names in a directory have no end")
+        return none
+    }
+
+    proc look(nr, name) {
+        alloc names := self.dirs.get(nr)
+        if names == none {
+            names := {}
+            for [n, child, kind] in self.list(nr) { names[n] := child }
+            self.dirs.put(nr, names)
+        }
+        return name in names ? names[name] : none
+    }
+}
+
+# The number of a file in a directory or a list.
+proc _reference(b, at) { return u48(b, at) | ((u16(b, at + 6) & 0x7FFF) << 48) }
+
+# Which of the runs has this cluster, or is the last one before it.
+proc _run_at(runs, cluster) {
+    alloc [low, high] := [0, length(runs)]
+    loop high - low > 1 {
+        alloc mid := (low + high) // 2
+        if runs[mid][0] <= cluster { low := mid } else { high := mid }
+    }
+    return low
+}
+
+proc _split(text) {
+    alloc [out, part] := [[], ""]
+    for c in text {
+        if c == "\\" {
+            append(out, part)
+            part := ""
+        } else { part += c }
+    }
+    append(out, part)
+    return out
+}
+
+proc _joined(parts) {
+    if length(parts) == 1 { return parts[0] }
+    alloc n := 0
+    for p in parts { n += length(p) }
+    alloc out := bytes_repeat(0, n)
+    alloc to := 0
+    for p in parts {
+        bytes_copy(p, 0, out, to, length(p))
+        to += length(p)
+    }
+    return out
+}
+
+proc open(d) {
+    if is_bitlocker(d) { panic("encrypted: this disk is encrypted with BitLocker, and only Windows can open it") }
+    return Ntfs(d)
+}

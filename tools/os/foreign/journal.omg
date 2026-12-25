@@ -1,0 +1,166 @@
+;;;omg
+
+# tools/os/foreign/journal.omg
+#
+# The journal of ext3 and ext4 (JBD2, in the documentation of the Linux kernel). Linux writes
+# each group of changes there first, and a mark behind it when all of it has arrived. After
+# a crash whatever has its mark counts, and the blocks in their old places may be older.
+# Nothing is written here: it is only found out where the newest copy of each block is.
+
+import "disk.omg" as disk
+
+alloc be16 := disk.be16
+alloc be32 := disk.be32
+
+alloc MAGIC := 0xC03B_3998
+alloc DESCRIPTOR := 1
+alloc COMMIT := 2
+alloc REVOKE := 5
+
+alloc IN_REVOKE := 1
+alloc IN_64BIT := 2
+alloc IN_LATER := 4                     # the mark may arrive before what it is for
+alloc IN_CSUM_2 := 8
+alloc IN_CSUM_3 := 16
+alloc IN_FAST := 32
+
+alloc ESCAPED := 1
+alloc SAME_UUID := 2
+alloc LAST := 8
+
+alloc MOST := 1_000_000                 # blocks that are remembered
+
+proc _be(n) { return to_bytes([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]) }
+
+# `run_of(nr, n)` says where block nr of the journal is, as [where, how many together], and
+# `blocks(at, n)` reads. Returns {newer, notes}: `newer` has for the number of a block
+# {at, escaped}, the place of its newest copy, whose first four bytes were changed when
+# `escaped` says so; `notes` are sentences for a person.
+proc replay(run_of, blocks, size) {
+    alloc out := {newer: {}, notes: []}
+    alloc lost := proc(why) {
+        out.newer := {}
+        out.notes := [f"Linux was not shut down, and {why}. Its latest changes are missing here."]
+        return out
+    }
+    alloc place := proc(nr) {
+        alloc [at, n] := run_of(nr, 1)
+        if at < 0 { disk.damaged("the journal has a hole") }
+        return at
+    }
+    alloc sb := blocks(place(0), 1)
+    alloc type := be32(sb, 4)
+    if be32(sb, 0) != MAGIC or type != 3 and type != 4 or be32(sb, 0xC) != size { return lost("its journal is damaged") }
+    alloc total := be32(sb, 0x10)
+    alloc begins := be32(sb, 0x14)
+    alloc seq := be32(sb, 0x18)
+    alloc start := be32(sb, 0x1C)
+    alloc has := type == 4 ? be32(sb, 0x28) : 0
+    if has & ~63 != 0 { return lost("its journal has something new in it that is not known here") }
+    if start == 0 { return out }
+    if has & IN_FAST != 0 {
+        alloc fast := be32(sb, 0x54) == 0 ? 256 : be32(sb, 0x54)
+        total -= fast
+        append(out.notes, "Linux was not shut down. Its very latest changes may be missing here.")
+    }
+    if begins < 1 or begins >= total or start < begins or start >= total { return lost("its journal is damaged") }
+    alloc sums := has & (IN_CSUM_2 | IN_CSUM_3) != 0
+    alloc seed := disk.crc32c(0xFFFF_FFFF, sb, 0x30, 16)
+    if sums {
+        alloc clear := sb[:1024]
+        for i in 0..4 { clear[0xFC + i] := 0 }
+        if disk.crc32c(0xFFFF_FFFF, clear, 0, 1024) != be32(sb, 0xFC) { return lost("its journal is damaged") }
+    }
+    # The last four bytes of a block are its checksum.
+    alloc is_right := proc(b) {
+        if not sums { return true }
+        return disk.crc32c(disk.crc32c(seed, b, 0, size - 4), to_bytes([0, 0, 0, 0]), 0, 4) == be32(b, size - 4)
+    }
+    alloc after := proc(nr, n) {
+        nr += n
+        return nr >= total ? begins + (nr - total) % (total - begins) : nr
+    }
+    alloc wide := has & IN_64BIT != 0
+    alloc tag_size := has & IN_CSUM_3 != 0 ? 16 : 8 + (has & IN_CSUM_2 != 0 ? 2 : 0) + (wide ? 4 : 0)
+
+    # Where a block has the right number but the wrong checksum, the rest is missing. That is so
+    # when the power failed while Linux wrote it, and when the disk has lost something since.
+    alloc cut := proc() {
+        append(out.notes, "Linux was not shut down, and its journal ends in the middle. Its latest changes may be missing here.")
+    }
+
+    # Group after group, each until its mark. What a group revokes was freed in it: older
+    # copies of such a block do not count any more, because it has been used for the contents
+    # of a file since, which do not go into the journal.
+    alloc nr := start
+    alloc walked := 0
+    alloc copies := []                  # of this group: [block, where in the journal, escaped, checksum]
+    alloc revoked := {}
+    loop walked < total {
+        alloc b := blocks(place(nr), 1)
+        if be32(b, 0) != MAGIC or be32(b, 8) != seq { break }
+        alloc what := be32(b, 4)
+        if what == DESCRIPTOR {
+            if not is_right(b) {
+                cut()
+                break
+            }
+            alloc at := 12
+            alloc end := size - (sums ? 4 : 0)
+            alloc n := 0
+            loop at + tag_size <= end {
+                alloc flags := has & IN_CSUM_3 != 0 ? be32(b, at + 4) : be16(b, at + 6)
+                alloc block := be32(b, at)
+                if wide { block := block | (be32(b, at + 8) << 32) }
+                alloc sum := has & IN_CSUM_3 != 0 ? be32(b, at + 12) : (has & IN_CSUM_2 != 0 ? be16(b, at + 4) : -1)
+                append(copies, [block, after(nr, n + 1), flags & ESCAPED != 0, sum])
+                n += 1
+                at += tag_size + (flags & SAME_UUID != 0 ? 0 : 16)
+                if flags & LAST != 0 { break }
+            }
+            if length(copies) > MOST { return lost("its journal is too large") }
+            nr := after(nr, n + 1)
+            walked += n + 1
+        } elif what == REVOKE {
+            alloc end := be32(b, 12)
+            if not is_right(b) or end > size {
+                cut()
+                break
+            }
+            alloc at := 16
+            alloc each := wide ? 8 : 4
+            loop at + each <= end {
+                revoked[wide ? (be32(b, at) << 32) | be32(b, at + 4) : be32(b, at)] := true
+                at += each
+            }
+            nr := after(nr, 1)
+            walked += 1
+        } elif what == COMMIT {
+            if sums {
+                alloc clear := b[:]
+                for i in 0..4 { clear[16 + i] := 0 }
+                # The mark can be there before the rest is.
+                alloc whole := disk.crc32c(seed, clear, 0, size) == be32(b, 16)
+                for [block, from, escaped, sum] in copies {
+                    alloc c := disk.crc32c(disk.crc32c(seed, _be(seq), 0, 4), blocks(place(from), 1), 0, size)
+                    if (has & IN_CSUM_3 != 0 ? c : c & 0xFFFF) != sum { whole := false }
+                }
+                if not whole {
+                    cut()
+                    break
+                }
+            }
+            for block in revoked { dict_delete(out.newer, block) }
+            for [block, from, escaped, sum] in copies {
+                # Freed in the same group that has a copy of it.
+                if block in revoked { continue }
+                out.newer[block] := {at: place(from), escaped: escaped}
+            }
+            [copies, revoked] := [[], {}]
+            seq := (seq + 1) & 0xFFFF_FFFF
+            nr := after(nr, 1)
+            walked += 1
+        } else { break }
+    }
+    return out
+}
