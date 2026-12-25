@@ -75,8 +75,10 @@ There are 39, by these names:
   need no Space.
 - **A second alphabet**: these have the letters of `us` too, and start
   with them, because names and passwords mostly need those. The logo key
-  with Space goes to the other alphabet and back. Shortcuts are always
-  those of `us`: Ctrl+C is on the same key in both.
+  with Space goes to the other alphabet and back, and so does a click on
+  the sign in the bar that says which one is on (ABC or РУС). Shortcuts
+  are always those of `us`: Ctrl+C is on the same key in both. A locked
+  screen begins with the letters of `us` as well.
 - **Caps Lock** is for letters only, and for all of them: é becomes É,
   also where Shift makes a 2 of that key.
 
@@ -148,6 +150,9 @@ desktops on X11 share (EWMH):
 - Messages ask for something: `_NET_ACTIVE_WINDOW`, `_NET_CLOSE_WINDOW`,
   `WM_CHANGE_STATE` to minimise, `_NET_WM_STATE` for the full screen and
   as large as it goes.
+- `x11.keyboard` says which keyboard it is, whether its second alphabet
+  is on, and Caps Lock (`_OMG_KEYBOARD`); `x11.alphabet` changes the
+  alphabet.
 - `x11.grab_key` hears of a key whatever window is in front, but not of
   one that types something unless Ctrl, Alt or the logo key is held. As
   long as such a key stays down, its owner hears of all others too, and
@@ -179,6 +184,10 @@ out, both end.
   brings it to the front, or minimises it when it is there already; the
   right button opens a menu. What does not fit is in a list at the end.
   A click on the time opens a calendar.
+- **The alphabet** that is on is in the bar for keyboards with two.
+- **The volume** is in the bar while a [sound server](sound/README.md)
+  runs. A click shows a slider for everything and one for each program
+  that plays; the wheel over it changes the first by 5 %.
 - **The background** has a menu too, for the programs and the settings.
 - **The launcher** lists the installed programs. Type a part of a name,
   or of what the program is for, and press Enter. The right button pins
@@ -193,8 +202,10 @@ out, both end.
 | Keys | |
 | ---- | - |
 | The key with the logo | The launcher |
-| Logo + 1 to 9 | That button of the bar |
+| Logo + 1 to 9 | That button of the bar; they are the keys, whatever they write |
+| Quieter, louder, mute (the keys with loudspeakers) | The volume for everything |
 | Logo + D | All windows out of the way, and back |
+| Logo + L | Lock the screen, for who has a password |
 | Alt+Tab, Alt+F4, Alt+F10 | As [above](#the-window-server): these are the server's |
 | Tab, arrows, Enter, Escape | Everything in the bar, the launcher and the menus |
 
@@ -213,6 +224,8 @@ pinned    = []                   # in the bar, by the names of their files: ["br
 clock     = "24"                 # or "12"
 zone      = ""                   # what the computer says; or a place: "Europe/Berlin"
 layout    = ""                   # as the server was started; or one of the keyboards above
+lock      = 10                   # lock the screen after so many minutes without a key or
+                                 # the mouse; 0 is never
 
 [keys]                           # none; what the logo key does with others
 t = "terminal"                   # start this program
@@ -274,7 +287,7 @@ lists and menus.
 | `shell/desk.omg` | The windows of all programs, and starting programs |
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
-| `shell/bar.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
+| `shell/bar.omg`, `volume.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
 - The shell can crash without harm: the server starts it again, and it
   finds the windows in the server's lists.

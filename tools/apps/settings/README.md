@@ -17,6 +17,7 @@ mouse button on the background.
 | Keyboard (`keys`) | What is printed on the keys ([39 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. Only on OMG OS |
+| People (`people`) | Another password for yourself, who uses the computer, and who may change the system. Only where the [login service](../../login/) runs |
 | This computer (`about`) | The system, the processor, the memory, and since when it is on |
 
 A change counts at once. It is written to `~/.config/omg/desktop.toml`,
@@ -26,7 +27,8 @@ it by hand, this window shows that too. If the file is written in a way
 that the program does not know, it says so and leaves it alone.
 
 The network belongs to the computer and not to one user, so that page
-writes `/etc/network`, when "Use this" is pressed. The kernel ignores the
+writes `/etc/network`, when "Use this" is pressed. On OMG OS the login
+service does that, and asks for your password first. The kernel ignores the
 whole file when one line makes no sense; the window checks each field by
 the same rules first. Then the page shows what the kernel says:
 that it is checking whether another computer has the address, that one
@@ -37,14 +39,16 @@ has, or that all is well ([both files](../../os/README.md)).
 | [`settings.omg`](settings.omg) | Opens the window |
 | [`window.omg`](window.omg) | The pages, and what a change does |
 | [`colors.omg`](colors.omg) | Squares of colour to choose from |
+| [`../../desktop/sound/controls.omg`](../../desktop/sound/controls.omg) | The volumes, the same as in the bar |
 | [`network.omg`](network.omg) | Reads and writes the network's files, and knows which addresses can be right |
+| [`people.omg`](people.omg) | The page about people |
 | [`computer.omg`](computer.omg) | What `/proc` and `/etc` say about the computer |
 
 ## Limits
 
 - The date and the time themselves cannot be set.
-- There are no pages for sound and users yet. They come with the parts of
-  the system that they are about.
+- There is no page for users yet. It comes with the part of the system
+  that it is about.
 - Programs that are open keep their theme and scale until they are
   started again.
 - Time zones come from the system's own list where it has one, and from

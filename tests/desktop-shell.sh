@@ -13,6 +13,7 @@
 #             and the window to change them with (tools/apps/settings)
 #   volume    the loudspeaker in the bar and the page of the settings, with
 #             the sound server tools/desktop/sound
+#   keyboards two alphabets on one, and digits that need Shift
 #   crash     the shell is killed and comes back
 #   leave     out of the desktop, with a window that does not close
 #
@@ -107,7 +108,7 @@ else
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
-    for name in launcher bar messages settings follow volume crash leave; do ds_run $name & done
+    for name in launcher bar messages settings follow volume keyboards crash leave; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -117,6 +118,7 @@ else
     ds_check settings "settings change while it runs"
     ds_check follow "frames, keyboard and pointer follow them too"
     ds_check volume "the volume, for everything and for one program"
+    ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
     assert_eq "nothing is left behind" "" "$(find "$DS"/*/run -type s -o -name 'display-*')"
