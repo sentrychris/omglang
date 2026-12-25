@@ -165,7 +165,9 @@ EOF
 case "$(omg_default_target)" in
     linux-x64|windows-x64)
         profile_out=$("$OMG_NATIVE" --profile --stacks "$TMPDIR_TEST/stacks.txt" "$TMPDIR_TEST/hot.omg" hello 2> "$TMPDIR_TEST/report.txt")
-        assert_eq "the program's output and exit code are its own" "3 hello 3000" "$? $(printf '%s' "$profile_out" | tr -d '\r')"
+        profile_code=$?
+        [ "$profile_code" = 3 ] || cat "$TMPDIR_TEST/report.txt"
+        assert_eq "the program's output and exit code are its own" "3 hello 3000" "$profile_code $(printf '%s' "$profile_out" | tr -d '\r')"
         tr -d '\r' < "$TMPDIR_TEST/report.txt" > "$TMPDIR_TEST/report"
         # The busiest proc, its share, and the busiest line.
         assert_eq "the report names the busy proc and its line" "busy most, line 5" \
