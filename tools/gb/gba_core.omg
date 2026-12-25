@@ -147,7 +147,7 @@ alloc opt_render_audio := true
 
 # === ARM7TDMI CPU State ======================================================
 
-alloc reg := list_repeat(0, 16)
+alloc reg := list_repeat(0, 32)         # r0..r15; 16 and 17: see "Decoded Code"
 alloc bank_usr := list_repeat(0, 7)    # r8..r14 (User/System)
 alloc bank_fiq := list_repeat(0, 7)    # r8..r14 (FIQ)
 alloc bank_irq := list_repeat(0, 2)    # r13..r14 (IRQ)
@@ -177,7 +177,7 @@ alloc cpu_cyc := 0
 alloc next_event_cyc := 960
 alloc irq_check_pending := false
 alloc bios_last_read := 0xE129F000
-alloc last_open_bus := 0
+alloc run_end := 0                     # where the frame ends, for run_limit
 
 # Interrupt, keypad, system control registers.
 alloc reg_ie := 0
@@ -507,6 +507,11 @@ proc init_hle_bios() {
     bios_put32(hle_bios, 0x0024, 0xE510F004)
     bios_put32(hle_bios, 0x0028, 0xE8BD500F)
     bios_put32(hle_bios, 0x002C, 0xE25EF004)
+    # What a program reads from the BIOS afterwards is what was fetched last, two
+    # instructions on. These are the words of the real one; 0x00D4 is for the
+    # loop below, which stands in for the end of an SWI.
+    bios_put32(hle_bios, 0x0034, 0xE55EC002)
+    bios_put32(hle_bios, 0x00D4, 0xE3A02004)
 
     # 0x00000080: Race-free IntrWait / VBlankIntrWait ARM loop stub
     #   Inputs: r0 = discard_old, r1 = irq_mask, lr = return addr, SPSR_svc = caller CPSR
@@ -1402,6 +1407,7 @@ proc timer_sync_chain(t) {
 }
 
 proc timer_read_cnt(t) {
+    idle_no := true
     timer_sync_chain(t)
     return tmr_cnt[t] & 0xFFFF
 }
@@ -1969,6 +1975,7 @@ proc apu_push_fifo_b(b) {
 }
 
 proc apu_read8(off) {
+    idle_no := true
     if off >= 0x90 and off <= 0x9F {
         return wave_ram[((ch3_bank ^ 1) << 4) + (off - 0x90)]
     }
@@ -2405,7 +2412,16 @@ proc io_write16(off, val) {
         reg_if &= (0x3FFF ^ (v & 0x3FFF))
         return none
     }
-    if a == 0x204 { reg_waitcnt := v return none }
+    if a == 0x204 {
+        v &= 0x5FFF
+        if v != reg_waitcnt {
+            reg_waitcnt := v
+            timing_rebuild()
+            code_drop_all()              # the costs are part of the decoded code
+            irq_check_pending := true
+        }
+        return none
+    }
     if a == 0x208 {
         reg_ime := v & 1
         if reg_ime != 0 {
@@ -2506,6 +2522,23 @@ proc io_write32(off, val) {
     io_write16(a + 2, (val >> 16) & 0xFFFF)
 }
 
+# What a read finds where nothing answers: the instruction that the processor
+# fetched last, two ahead of the one that runs.
+proc open_bus() {
+    if not thumb_mode { return code_read32(cpu_pc + 8) }
+    alloc a := code_read16(cpu_pc + 4)
+    alloc region := cpu_pc >> 24
+    if region == 0 or region == 7 {
+        if (cpu_pc & 2) == 0 { return a | (code_read16(cpu_pc + 6) << 16) }
+        return code_read16(cpu_pc + 2) | (a << 16)
+    }
+    if region == 3 {
+        if (cpu_pc & 2) == 0 { return a | (code_read16(cpu_pc + 2) << 16) }
+        return code_read16(cpu_pc + 2) | (a << 16)
+    }
+    return a | (a << 16)
+}
+
 proc read8(addr) {
     alloc r := (addr >> 24) & 0xFF
     if r >= 0x08 and r <= 0x0D {
@@ -2536,7 +2569,7 @@ proc read8(addr) {
         if (addr & 0xFFFC) == 0x0800 {
             return (reg_memctrl >> ((addr & 3) << 3)) & 0xFF
         }
-        return (last_open_bus >> ((addr & 3) << 3)) & 0xFF
+        return (open_bus() >> ((addr & 3) << 3)) & 0xFF
     }
     if r == 0x06 {
         alloc off := addr & 0x1FFFF
@@ -2558,12 +2591,12 @@ proc read8(addr) {
             }
             return (bios_last_read >> ((addr & 3) << 3)) & 0xFF
         }
-        return (last_open_bus >> ((addr & 3) << 3)) & 0xFF
+        return (open_bus() >> ((addr & 3) << 3)) & 0xFF
     }
     if r == 0x0E or r == 0x0F {
         return save_read8(addr)
     }
-    return (last_open_bus >> ((addr & 3) << 3)) & 0xFF
+    return (open_bus() >> ((addr & 3) << 3)) & 0xFF
 }
 
 proc read16(addr) {
@@ -2598,8 +2631,8 @@ proc read16(addr) {
             if (a & 2) == 0 { return reg_memctrl & 0xFFFF }
             return (reg_memctrl >> 16) & 0xFFFF
         }
-        if (a & 2) == 0 { return last_open_bus & 0xFFFF }
-        return (last_open_bus >> 16) & 0xFFFF
+        if (a & 2) == 0 { return open_bus() & 0xFFFF }
+        return (open_bus() >> 16) & 0xFFFF
     }
     if r == 0x06 {
         alloc off := a & 0x1FFFE
@@ -2624,13 +2657,13 @@ proc read16(addr) {
             if (a & 2) == 0 { return bios_last_read & 0xFFFF }
             return (bios_last_read >> 16) & 0xFFFF
         }
-        return (last_open_bus >> ((a & 2) << 3)) & 0xFFFF
+        return (open_bus() >> ((a & 2) << 3)) & 0xFFFF
     }
     if r == 0x0E or r == 0x0F {
         alloc b := save_read8(addr)
         return b | (b << 8)
     }
-    return (last_open_bus >> ((a & 2) << 3)) & 0xFFFF
+    return (open_bus() >> ((a & 2) << 3)) & 0xFFFF
 }
 
 proc read32(addr) {
@@ -2664,7 +2697,7 @@ proc read32(addr) {
         if (a & 0xFFFC) == 0x0800 {
             return reg_memctrl
         }
-        return last_open_bus
+        return open_bus()
     }
     if r == 0x06 {
         alloc off := a & 0x1FFFC
@@ -2688,13 +2721,13 @@ proc read32(addr) {
             }
             return bios_last_read
         }
-        return last_open_bus
+        return open_bus()
     }
     if r == 0x0E or r == 0x0F {
         alloc b := save_read8(addr)
         return b | (b << 8) | (b << 16) | (b << 24)
     }
-    return last_open_bus
+    return open_bus()
 }
 
 proc write8(addr, val) {
@@ -2702,10 +2735,12 @@ proc write8(addr, val) {
     alloc r := (addr >> 24) & 0xFF
     if r == 0x03 {
         iwram[addr & 0x7FFF] := v
+        if code_ram[(addr & 0x7FFF) >> 5] != 0 { code_changed((addr & 0x7FFF) >> 5) }
         return none
     }
     if r == 0x02 {
         ewram[addr & 0x3FFFF] := v
+        if code_ram[1024 + ((addr & 0x3FFFF) >> 5)] != 0 { code_changed(1024 + ((addr & 0x3FFFF) >> 5)) }
         return none
     }
     if r == 0x04 {
@@ -2762,12 +2797,14 @@ proc write16(addr, val) {
         alloc off := a & 0x7FFE
         iwram[off] := v & 0xFF
         iwram[off + 1] := (v >> 8) & 0xFF
+        if code_ram[off >> 5] != 0 { code_changed(off >> 5) }
         return none
     }
     if r == 0x02 {
         alloc off := a & 0x3FFFE
         ewram[off] := v & 0xFF
         ewram[off + 1] := (v >> 8) & 0xFF
+        if code_ram[1024 + (off >> 5)] != 0 { code_changed(1024 + (off >> 5)) }
         return none
     }
     if r == 0x04 {
@@ -2826,6 +2863,7 @@ proc write32(addr, val) {
         iwram[off + 1] := (v >> 8) & 0xFF
         iwram[off + 2] := (v >> 16) & 0xFF
         iwram[off + 3] := (v >> 24) & 0xFF
+        if code_ram[off >> 5] != 0 { code_changed(off >> 5) }
         return none
     }
     if r == 0x02 {
@@ -2834,6 +2872,7 @@ proc write32(addr, val) {
         ewram[off + 1] := (v >> 8) & 0xFF
         ewram[off + 2] := (v >> 16) & 0xFF
         ewram[off + 3] := (v >> 24) & 0xFF
+        if code_ram[1024 + (off >> 5)] != 0 { code_changed(1024 + (off >> 5)) }
         return none
     }
     if r == 0x04 {
@@ -4174,6 +4213,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
         return none
     }
 
+    bios_last_read := 0xE3A02004
     if swi_num == 0x00 {
         # SoftReset
         alloc flag := iwram[0x7FFA]
@@ -4619,38 +4659,1055 @@ proc cpu_enter_irq() {
     cpu_cyc += 3
 }
 
+# === Memory Timing ===========================================================
+#
+# Costs are kept the way mGBA counts them. An instruction costs its own fetch
+# (one sequential access), a taken branch adds a refill of the pipeline, and a
+# load or a store adds the wait of the memory it touches. While the processor
+# waits for data, the cartridge prefetch unit reads ahead, so code in the ROM
+# gets part of that time back; `timing_stall` takes it off.
+#
+# The first index of every table is the memory region, address >> 24, 0..15.
+
+alloc ws_n16 := list_repeat(0, 16)     # wait states, first access, 8 and 16 bits
+alloc ws_s16 := list_repeat(0, 16)     # the accesses that follow it
+alloc ws_n32 := list_repeat(0, 16)
+alloc ws_s32 := list_repeat(0, 16)
+alloc tm_f16 := list_repeat(1, 16)     # fetch of one THUMB instruction
+alloc tm_f32 := list_repeat(1, 16)     # fetch of one ARM instruction
+alloc tm_b16 := list_repeat(2, 16)     # refill after a branch to THUMB code there
+alloc tm_b32 := list_repeat(2, 16)     # refill after a branch to ARM code there
+alloc tm_ld := list_repeat(2, 16)      # load from IWRAM by code in that region
+alloc tm_st := list_repeat(1, 16)      # store to IWRAM by code in that region
+# What another region than IWRAM costs on top, by (kind << 8) | (code << 4) | data.
+# Kinds: 0 load 8 or 16 bits, 1 load 32, 2 store 8 or 16, 3 store 32.
+alloc tm_data := list_repeat(0, 1024)
+alloc tm_idle := list_repeat(0, 256)   # internal cycles, by (code << 4) | cycles
+alloc tm_prefetch := false
+
+proc timing_stall(code, wait) {
+    if code < 8 or not tm_prefetch { return wait }
+    alloc s := ws_s16[code]
+    alloc stall := s + 1
+    alloc loads := 1
+    loop stall < wait and loads < 8 {
+        stall += s
+        loads += 1
+    }
+    alloc w := wait
+    if stall > w { w := stall }
+    return w - (ws_n16[code] - s + 1) - (stall - 1)
+}
+
+# The wait of a load or a store, for code in one region and data in another.
+proc timing_access(kind, code, data) {
+    alloc w := 1
+    if kind < 2 { w := 2 }
+    if (kind & 1) == 0 { w += ws_n16[data] } else { w += ws_n32[data] }
+    if data < 8 { w := timing_stall(code, w) }
+    return w + ws_n16[code] - ws_s16[code]
+}
+
+# LDM, STM, PUSH and POP of `n` registers in IWRAM, and what other memory adds.
+proc timing_block(code, n, is_load) {
+    alloc w := n
+    if is_load { w += 1 }
+    return timing_stall(code, w) + ws_n16[code] - ws_s16[code]
+}
+
+proc timing_block_more(data, n) {
+    if data == 3 { return 0 }
+    return n * ws_s32[data] + ws_n32[data] - ws_s32[data]
+}
+
+proc timing_rebuild() {
+    alloc first := [4, 3, 2, 8]
+    alloc i := 0
+    loop i < 16 {
+        ws_n16[i] := 0
+        ws_s16[i] := 0
+        ws_n32[i] := 0
+        ws_s32[i] := 0
+        i += 1
+    }
+    ws_n16[2] := 2 ws_s16[2] := 2 ws_n32[2] := 5 ws_s32[2] := 5
+    ws_n32[5] := 1 ws_s32[5] := 1
+    ws_n32[6] := 1 ws_s32[6] := 1
+    i := 0
+    loop i < 3 {
+        alloc bits := (reg_waitcnt >> (2 + i * 3)) & 7
+        alloc n := int(first[bits & 3])
+        alloc s := 1
+        if (bits & 4) == 0 { s := 2 << i }
+        alloc r := 8 + (i << 1)
+        alloc k := 0
+        loop k < 2 {
+            ws_n16[r + k] := n
+            ws_s16[r + k] := s
+            ws_n32[r + k] := n + s + 1
+            ws_s32[r + k] := (s << 1) + 1
+            k += 1
+        }
+        i += 1
+    }
+    alloc sram := int(first[reg_waitcnt & 3])
+    i := 14
+    loop i < 16 {
+        ws_n16[i] := sram
+        ws_s16[i] := sram
+        ws_n32[i] := sram
+        ws_s32[i] := sram
+        i += 1
+    }
+    tm_prefetch := (reg_waitcnt & 0x4000) != 0
+
+    alloc code := 0
+    loop code < 16 {
+        tm_f16[code] := 1 + ws_s16[code]
+        tm_f32[code] := 1 + ws_s32[code]
+        tm_b16[code] := 2 + ws_n16[code] + ws_s16[code]
+        tm_b32[code] := 2 + ws_n32[code] + ws_s32[code]
+        tm_ld[code] := timing_access(0, code, 3)
+        tm_st[code] := timing_access(2, code, 3)
+        alloc data := 0
+        loop data < 16 {
+            alloc at := (code << 4) | data
+            tm_data[at] := timing_access(0, code, data) - tm_ld[code]
+            tm_data[0x100 | at] := timing_access(1, code, data) - tm_ld[code]
+            tm_data[0x200 | at] := timing_access(2, code, data) - tm_st[code]
+            tm_data[0x300 | at] := timing_access(3, code, data) - tm_st[code]
+            tm_idle[at] := 0
+            if data > 0 {
+                tm_idle[at] := timing_stall(code, data) + ws_n16[code] - ws_s16[code]
+            }
+            data += 1
+        }
+        code += 1
+    }
+}
+
+# The whole cost of a load or a store, without the fetch.
+proc timing_data(kind, code, data) {
+    alloc more := tm_data[(kind << 8) | (code << 4) | data]
+    if kind < 2 { return tm_ld[code] + more }
+    return tm_st[code] + more
+}
+
+# The multiplier looks at one byte of the operand per cycle and stops when the
+# rest is only sign.
+proc timing_mul(v, is_signed) {
+    alloc x := v
+    if is_signed and x >= 0x80000000 { x := x ^ 0xFFFFFFFF }
+    if x < 0x100 { return 1 }
+    if x < 0x10000 { return 2 }
+    if x < 0x1000000 { return 3 }
+    return 4
+}
+
+proc cpu_refill() {
+    if thumb_mode {
+        cpu_cyc += tm_b16[(cpu_pc >> 24) & 15]
+    } else {
+        cpu_cyc += tm_b32[(cpu_pc >> 24) & 15]
+    }
+}
+
+# === Decoded Code ============================================================
+#
+# Every instruction is taken apart once and kept as one 64-bit number, so that
+# running it again costs neither the fetch nor the decoding:
+#
+#   bits  0..7   operation, the OP_ numbers below
+#   bits  8..15  cycles
+#   bits 16..20  rd, the register that is written
+#   bits 21..25  rn, the first register that is read
+#   bits 26..30  rm, the second
+#   bits 32..63  an immediate, or the distance of a branch
+#
+# Registers 16 and 17 do not exist on the real processor: 16 always reads as 0,
+# so that "register plus immediate" serves both forms of an instruction, and
+# 17 takes results that nobody wants (CMP, TST, CMN, TEQ).
+#
+# Code is decoded page by page, on first use. A page is 512 instructions: 1 KB
+# of THUMB code or 2 KB of ARM code. `code_op` holds 256 pages; `code_page`
+# says where a page of guest code is, or -1. An operation of 0 means "not
+# decoded yet". A write to RAM that holds decoded code clears it again
+# (code_changed).
+
+alloc code_op := list_repeat(0, 131072)
+alloc code_op2 := list_repeat(0, 131072)   # the operation behind a condition
+alloc code_ctl := list_repeat(0, 131072)   # register lists, shifts and the like
+alloc code_page := list_repeat(-1, 49616)
+alloc slot_page := list_repeat(-1, 256)    # index into code_page
+alloc slot_pc := list_repeat(0, 256)       # address of the first instruction
+alloc slot_thumb := list_repeat(0, 256)
+alloc slot_next := 0
+alloc code_ram := bytes_repeat(0, 9216)    # 32-byte pieces of IWRAM (1024) and EWRAM (8192) with decoded code
+
+# What code_enter found, for the caller to copy into its locals.
+alloc enter_base := 0                      # address = enter_base + (index << enter_shift)
+alloc enter_shift := 1
+alloc enter_wait := 0                      # region of the code << 4
+alloc enter_cost := 0                      # refill of the pipeline there
+
+alloc OP_LDR := 1
+alloc OP_MOV_I := 2
+alloc OP_ADD := 3
+alloc OP_ADDS_I := 4
+alloc OP_ADDS_R := 5
+alloc OP_SUBS_I := 6
+alloc OP_SUBS_R := 7
+alloc OP_CMP_I := 8
+alloc OP_CMP_R := 9
+alloc OP_MOVS_I := 10
+alloc OP_MOVS_R := 11
+alloc OP_LSLS_I := 12
+alloc OP_LSRS_I := 13
+alloc OP_ASRS_I := 14
+alloc OP_B := 15
+alloc OP_BCC := 16                         # 16..29, by condition
+alloc OP_BL := 30
+alloc OP_BL_FAR := 31
+alloc OP_BX := 32
+alloc OP_STR := 33
+alloc OP_LDRB := 34
+alloc OP_LDRH := 35
+alloc OP_STRB := 36
+alloc OP_STRH := 37
+alloc OP_LDRSB := 38
+alloc OP_LDRSH := 39
+alloc OP_STM := 40
+alloc OP_LDM := 41
+alloc OP_ANDS_R := 42
+alloc OP_ORRS_R := 43
+alloc OP_EORS_R := 44
+alloc OP_BICS_R := 45
+alloc OP_MVNS_R := 46
+alloc OP_NEGS := 47
+alloc OP_MULS := 48
+alloc OP_AND := 49
+alloc OP_ORR := 50
+alloc OP_EOR := 51
+alloc OP_BIC := 52
+alloc OP_MVN := 53
+alloc OP_SUB := 54
+alloc OP_RSB := 55
+alloc OP_LSL_I := 56
+alloc OP_LSR_I := 57
+alloc OP_ASR_I := 58
+alloc OP_ADD_LSL := 59
+alloc OP_ANDS_I := 60
+alloc OP_LSLS_R := 61
+alloc OP_LSRS_R := 62
+alloc OP_ASRS_R := 63
+alloc OP_RORS_R := 64
+alloc OP_ADCS := 65
+alloc OP_SBCS := 66
+alloc OP_ALU := 67
+alloc OP_MEM := 68
+alloc OP_MUL := 69
+alloc OP_B_FAR := 70
+alloc OP_IDLE := 71
+alloc OP_LDR_LSL := 72
+alloc OP_MOV_PC := 73
+alloc OP_NOP := 74
+alloc OP_ONE := 75                         # left to exec_arm and exec_thumb
+alloc OP_IF := 240                         # 240..253, by condition: do code_op2 or nothing
+
+proc enc(op, cost, rd, rn, rm, imm) {
+    return op | (cost << 8) | (rd << 16) | (rn << 21) | (rm << 26) | ((imm & 0xFFFFFFFF) << 32)
+}
+
+proc code_drop_all() {
+    alloc s := 0
+    loop s < 256 {
+        if slot_page[s] >= 0 {
+            code_page[slot_page[s]] := -1
+            slot_page[s] := -1
+        }
+        s += 1
+    }
+    s := 0
+    loop s < 9216 {
+        code_ram[s] := 0
+        s += 1
+    }
+}
+
+# RAM that holds decoded code was written: forget that piece of 32 bytes. What
+# comes just before and after goes too, because the two halves of a BL and the
+# loops that code_idle found reach across.
+proc code_changed(piece) {
+    code_ram[piece] := 0
+    alloc off := piece << 5
+    alloc page := 49152
+    alloc shift := 0
+    if piece >= 1024 {
+        off := (piece - 1024) << 5
+        page := 49200
+        shift := 3
+    }
+    alloc s := code_page[page + (off >> 10)]
+    if s >= 0 {
+        code_clear(s, ((off & 0x3FF) >> 1) - 1, 32)
+    }
+    s := code_page[page + (32 << shift) + (off >> 11)]
+    if s >= 0 {
+        code_clear(s, ((off & 0x7FF) >> 2) - 1, 24)
+    }
+}
+
+proc code_clear(slot, from, count) {
+    alloc i := from
+    alloc end := from + count
+    if i < 0 { i := 0 }
+    if end > 512 { end := 512 }
+    alloc at := slot << 9
+    loop i < end {
+        code_op[at + i] := 0
+        i += 1
+    }
+}
+
+# Finds the decoded page of an address, or makes room for it. Answers the index
+# of the instruction in code_op, or -1 where code is not kept (video memory and
+# other odd places); then the address is left in cpu_pc.
+proc code_enter(pc) {
+    alloc region := pc >> 24
+    alloc page := -1
+    alloc shift := 2
+    enter_wait := (region & 15) << 4
+    if thumb_mode {
+        shift := 1
+        enter_cost := tm_b16[region & 15]
+        if region >= 8 and region < 14 { page := (pc & 0x01FFFFFF) >> 10 }
+        else if region == 3 { page := 49152 + ((pc & 0x7FFF) >> 10) }
+        else if region == 2 { page := 49200 + ((pc & 0x3FFFF) >> 10) }
+        else if pc < 0x4000 { page := 49584 + (pc >> 10) }
+    } else {
+        enter_cost := tm_b32[region & 15]
+        if region >= 8 and region < 14 { page := 32768 + ((pc & 0x01FFFFFF) >> 11) }
+        else if region == 3 { page := 49184 + ((pc & 0x7FFF) >> 11) }
+        else if region == 2 { page := 49456 + ((pc & 0x3FFFF) >> 11) }
+        else if pc < 0x4000 { page := 49600 + (pc >> 11) }
+    }
+    if page < 0 {
+        cpu_pc := pc
+        return -1
+    }
+    alloc index := (pc >> shift) & 511
+    alloc start := pc - (index << shift)
+    alloc s := code_page[page]
+    if s < 0 or slot_pc[s] != start {
+        if s < 0 {
+            s := slot_next
+            slot_next := (slot_next + 1) & 255
+            if slot_page[s] >= 0 { code_page[slot_page[s]] := -1 }
+        }
+        code_clear(s, 0, 512)
+        slot_page[s] := page
+        slot_pc[s] := start
+        slot_thumb[s] := shift & 1
+        code_page[page] := s
+    }
+    enter_shift := shift
+    enter_base := start - (s << (9 + shift))
+    return (s << 9) + index
+}
+
+# The bytes of an instruction, without what a read by the program would do.
+proc code_read16(pc) {
+    alloc region := pc >> 24
+    if region >= 8 and region < 14 {
+        alloc off := pc & 0x01FFFFFE
+        if off + 1 < rom_len { return rom[off] | (rom[off + 1] << 8) }
+        return (pc >> 1) & 0xFFFF
+    }
+    if region == 3 {
+        alloc off := pc & 0x7FFE
+        return iwram[off] | (iwram[off + 1] << 8)
+    }
+    if region == 2 {
+        alloc off := pc & 0x3FFFE
+        return ewram[off] | (ewram[off + 1] << 8)
+    }
+    if region == 6 {
+        alloc off := pc & 0x1FFFE
+        if off >= 0x18000 { off -= 0x8000 }
+        return vram[off] | (vram[off + 1] << 8)
+    }
+    if region == 5 { return pram[pc & 0x3FE] | (pram[(pc & 0x3FE) + 1] << 8) }
+    if region == 7 { return oam[pc & 0x3FE] | (oam[(pc & 0x3FE) + 1] << 8) }
+    if pc < 0x4000 { return bios[pc & 0x3FFE] | (bios[(pc & 0x3FFE) + 1] << 8) }
+    return 0
+}
+
+proc code_read32(pc) {
+    return code_read16(pc & 0xFFFFFFFC) | (code_read16((pc & 0xFFFFFFFC) + 2) << 16)
+}
+
+proc code_decode(at) {
+    alloc s := at >> 9
+    alloc index := at & 511
+    alloc pc := slot_pc[s]
+    # The last one of a page goes the long way round, which finds the next page.
+    alloc w := OP_ONE
+    if slot_thumb[s] != 0 {
+        pc += index << 1
+        if index < 511 { w := decode_thumb(pc, code_read16(pc), at) }
+    } else {
+        pc += index << 2
+        if index < 511 { w := decode_arm(pc, code_read32(pc), at) }
+    }
+    code_op[at] := w
+    alloc region := pc >> 24
+    if region == 3 {
+        code_ram[(pc & 0x7FFF) >> 5] := 1
+        code_ram[((pc + 2) & 0x7FFF) >> 5] := 1
+    } else if region == 2 {
+        code_ram[1024 + ((pc & 0x3FFFF) >> 5)] := 1
+        code_ram[1024 + (((pc + 2) & 0x3FFFF) >> 5)] := 1
+    }
+}
+
+# Registers of a list as 4-bit numbers, lowest first.
+proc code_list(list) {
+    alloc out := 0
+    alloc n := 0
+    alloc r := 0
+    loop r < 16 {
+        if (list & (1 << r)) != 0 {
+            out |= r << (n << 2)
+            n += 1
+        }
+        r += 1
+    }
+    return out
+}
+
+proc bit_count(v) {
+    alloc n := 0
+    alloc x := v
+    loop x != 0 {
+        n += x & 1
+        x := x >> 1
+    }
+    return n
+}
+
+# LDM and STM: where the lowest register goes and how the base moves, both
+# seen from the base; bit 24 says that the PC is loaded as well.
+proc enc_block(op, cost, rn, from, move, n, with_pc) {
+    return enc(op, cost, 16, rn, 16, (from + 64) | ((move + 64) << 8) | (n << 16) | (with_pc << 24))
+}
+
+proc decode_branch(op_near, op_far, cost, cond, pc, target, step) {
+    alloc shift := 2
+    if step == 2 { shift := 1 }
+    alloc more := tm_b32[(pc >> 24) & 15]
+    if step == 2 { more := tm_b16[(pc >> 24) & 15] }
+    if (pc >> (9 + shift)) == (target >> (9 + shift)) {
+        alloc away := (target - (pc + step)) >> shift
+        if away < 0 and away >= -16 and op_near != OP_BL {
+            alloc idle := false
+            if step == 2 { idle := idle_thumb(target, pc) } else { idle := idle_arm(target, pc) }
+            if idle { return enc(OP_IDLE, cost, more & 31, more >> 5, cond, away) }
+        }
+        return enc(op_near, cost, more & 31, more >> 5, cond, away)
+    }
+    return enc(op_far, cost, 0, 0, cond, target)
+}
+
+# A load from the instruction stream. In the ROM the value is known now.
+proc decode_literal(rd, cost, pc, addr) {
+    alloc code := (pc >> 24) & 15
+    alloc c := cost + tm_ld[code]
+    alloc off := addr & 0x01FFFFFF
+    if code >= 8 and code < 14 and (addr >> 24) == (pc >> 24) and off >= 0x100 and off + 3 < rom_len {
+        return enc(OP_MOV_I, c + tm_data[0x100 | (code << 4) | code], rd, 0, 0, code_read32(addr))
+    }
+    return enc(OP_LDR, c, rd, 16, 16, addr)
+}
+
+proc decode_thumb(pc, ins, at) {
+    alloc code := (pc >> 24) & 15
+    alloc f := tm_f16[code]
+    alloc top := ins >> 11
+    alloc rd := ins & 7
+    alloc rs := (ins >> 3) & 7
+    alloc r8 := (ins >> 8) & 7
+    alloc imm8 := ins & 0xFF
+    alloc n := (ins >> 6) & 31
+
+    if top == 0 {
+        if n == 0 { return enc(OP_MOVS_R, f, rd, rs, 16, 0) }
+        return enc(OP_LSLS_I, f, rd, rs, 16, n)
+    }
+    if top == 1 or top == 2 {
+        if n == 0 { n := 32 }
+        if top == 1 { return enc(OP_LSRS_I, f, rd, rs, 16, n) }
+        return enc(OP_ASRS_I, f, rd, rs, 16, n)
+    }
+    if top == 3 {
+        alloc op := (ins >> 9) & 3
+        if op == 0 { return enc(OP_ADDS_R, f, rd, rs, n & 7, 0) }
+        if op == 1 { return enc(OP_SUBS_R, f, rd, rs, n & 7, 0) }
+        if op == 2 { return enc(OP_ADDS_I, f, rd, rs, 16, n & 7) }
+        return enc(OP_SUBS_I, f, rd, rs, 16, n & 7)
+    }
+    if top == 4 { return enc(OP_MOVS_I, f, r8, 0, 0, imm8) }
+    if top == 5 { return enc(OP_CMP_I, f, 17, r8, 16, imm8) }
+    if top == 6 { return enc(OP_ADDS_I, f, r8, r8, 16, imm8) }
+    if top == 7 { return enc(OP_SUBS_I, f, r8, r8, 16, imm8) }
+
+    if top == 8 and (ins & 0x0400) == 0 {
+        alloc op := (ins >> 6) & 15
+        if op == 0 { return enc(OP_ANDS_R, f, rd, rd, rs, 0) }
+        if op == 1 { return enc(OP_EORS_R, f, rd, rd, rs, 0) }
+        if op == 2 { return enc(OP_LSLS_R, f + 1, rd, rd, rs, 0) }
+        if op == 3 { return enc(OP_LSRS_R, f + 1, rd, rd, rs, 0) }
+        if op == 4 { return enc(OP_ASRS_R, f + 1, rd, rd, rs, 0) }
+        if op == 5 { return enc(OP_ADCS, f, rd, rd, rs, 0) }
+        if op == 6 { return enc(OP_SBCS, f, rd, rd, rs, 0) }
+        if op == 7 { return enc(OP_RORS_R, f + 1, rd, rd, rs, 0) }
+        if op == 8 { return enc(OP_ANDS_R, f, 17, rd, rs, 0) }
+        if op == 9 { return enc(OP_NEGS, f, rd, rs, 16, 0) }
+        if op == 10 { return enc(OP_CMP_R, f, 17, rd, rs, 0) }
+        if op == 11 { return enc(OP_ADDS_R, f, 17, rd, rs, 0) }
+        if op == 12 { return enc(OP_ORRS_R, f, rd, rd, rs, 0) }
+        if op == 13 { return enc(OP_MULS, f, rd, rs, rd, 0) }
+        if op == 14 { return enc(OP_BICS_R, f, rd, rd, rs, 0) }
+        return enc(OP_MVNS_R, f, rd, rs, 16, 0)
+    }
+    if top == 8 {
+        alloc op := (ins >> 8) & 3
+        alloc d := rd | ((ins >> 4) & 8)
+        alloc s := (ins >> 3) & 15
+        if op == 3 {
+            if s == 15 { return OP_ONE }
+            return enc(OP_BX, f, 0, s, 16, 0)
+        }
+        if op == 1 {
+            if d == 15 or s == 15 { return OP_ONE }
+            return enc(OP_CMP_R, f, 17, d, s, 0)
+        }
+        if op == 0 {
+            if d == 15 { return OP_ONE }
+            if s == 15 { return enc(OP_ADD, f, d, d, 16, pc + 4) }
+            return enc(OP_ADD, f, d, d, s, 0)
+        }
+        if d == 15 {
+            if s == 15 { return OP_ONE }
+            return enc(OP_MOV_PC, f, 0, s, 16, 0)
+        }
+        if s == 15 { return enc(OP_MOV_I, f, d, 0, 0, pc + 4) }
+        return enc(OP_ADD, f, d, s, 16, 0)
+    }
+    if top == 9 { return decode_literal(r8, f, pc, ((pc + 4) & 0xFFFFFFFC) + (imm8 << 2)) }
+
+    alloc ld := f + tm_ld[code]
+    alloc st := f + tm_st[code]
+    if top == 10 or top == 11 {
+        alloc op := (ins >> 9) & 7
+        alloc ro := n & 7
+        if op == 0 { return enc(OP_STR, st, rd, rs, ro, 0) }
+        if op == 1 { return enc(OP_STRH, st, rd, rs, ro, 0) }
+        if op == 2 { return enc(OP_STRB, st, rd, rs, ro, 0) }
+        if op == 3 { return enc(OP_LDRSB, ld, rd, rs, ro, 0) }
+        if op == 4 { return enc(OP_LDR, ld, rd, rs, ro, 0) }
+        if op == 5 { return enc(OP_LDRH, ld, rd, rs, ro, 0) }
+        if op == 6 { return enc(OP_LDRB, ld, rd, rs, ro, 0) }
+        return enc(OP_LDRSH, ld, rd, rs, ro, 0)
+    }
+    if top == 12 { return enc(OP_STR, st, rd, rs, 16, n << 2) }
+    if top == 13 { return enc(OP_LDR, ld, rd, rs, 16, n << 2) }
+    if top == 14 { return enc(OP_STRB, st, rd, rs, 16, n) }
+    if top == 15 { return enc(OP_LDRB, ld, rd, rs, 16, n) }
+    if top == 16 { return enc(OP_STRH, st, rd, rs, 16, n << 1) }
+    if top == 17 { return enc(OP_LDRH, ld, rd, rs, 16, n << 1) }
+    if top == 18 { return enc(OP_STR, st, r8, 13, 16, imm8 << 2) }
+    if top == 19 { return enc(OP_LDR, ld, r8, 13, 16, imm8 << 2) }
+    if top == 20 { return enc(OP_MOV_I, f, r8, 0, 0, ((pc + 4) & 0xFFFFFFFC) + (imm8 << 2)) }
+    if top == 21 { return enc(OP_ADD, f, r8, 13, 16, imm8 << 2) }
+    if top == 22 or top == 23 {
+        if (ins & 0xFF00) == 0xB000 {
+            alloc off := (ins & 0x7F) << 2
+            if (ins & 0x80) != 0 { off := -off }
+            return enc(OP_ADD, f, 13, 13, 16, off)
+        }
+        alloc pops := (ins >> 11) & 1
+        alloc extra := (ins >> 8) & 1
+        if (ins & 0xF600) != 0xB400 or (imm8 == 0 and extra == 0) { return OP_ONE }
+        alloc cnt := bit_count(imm8)
+        if pops == 0 {
+            alloc list := imm8 | (extra << 14)
+            cnt += extra
+            code_ctl[at] := code_list(list)
+            return enc_block(OP_STM, f + timing_block(code, cnt, false), 13, -(cnt << 2), -(cnt << 2), cnt, 0)
+        }
+        code_ctl[at] := code_list(imm8)
+        return enc_block(OP_LDM, f + timing_block(code, cnt + extra, true), 13, 0, (cnt + extra) << 2, cnt, extra)
+    }
+    if top == 24 or top == 25 {
+        alloc cnt := bit_count(imm8)
+        if cnt == 0 { return OP_ONE }
+        alloc in_list := (imm8 & (1 << r8)) != 0
+        if top == 24 {
+            # The base may only be stored as the first register: before it moves.
+            if in_list and (imm8 & ((1 << r8) - 1)) != 0 { return OP_ONE }
+            code_ctl[at] := code_list(imm8)
+            return enc_block(OP_STM, f + timing_block(code, cnt, false), r8, 0, cnt << 2, cnt, 0)
+        }
+        code_ctl[at] := code_list(imm8)
+        alloc move := cnt << 2
+        if in_list { move := 0 }
+        return enc_block(OP_LDM, f + timing_block(code, cnt, true), r8, 0, move, cnt, 0)
+    }
+    if top == 26 or top == 27 {
+        alloc cond := (ins >> 8) & 15
+        if cond >= 14 { return OP_ONE }
+        alloc off := imm8
+        if off >= 0x80 { off -= 0x100 }
+        return decode_branch(OP_BCC + cond, OP_B_FAR, f, cond, pc, (pc + 4 + (off << 1)) & 0xFFFFFFFF, 2)
+    }
+    if top == 28 {
+        alloc off := ins & 0x7FF
+        if off >= 0x400 { off -= 0x800 }
+        return decode_branch(OP_B, OP_B_FAR, f, 14, pc, (pc + 4 + (off << 1)) & 0xFFFFFFFF, 2)
+    }
+    if top == 30 {
+        alloc next := code_read16(pc + 2)
+        if (next >> 11) != 31 { return OP_ONE }
+        alloc off := ins & 0x7FF
+        if off >= 0x400 { off -= 0x800 }
+        return decode_branch(OP_BL, OP_BL_FAR, f << 1, 14, pc,
+                             (pc + 4 + (off << 12) + ((next & 0x7FF) << 1)) & 0xFFFFFFFE, 2)
+    }
+    return OP_ONE
+}
+
+# What OP_ALU finds in code_ctl: how the second operand is made, and the operation.
+# Shifts: 0 LSL, 1 LSR, 2 ASR, 3 ROR, 4 RRX, 5 none, 6 by a register.
+proc alu_ctl(op, set_flags, shift, amount) {
+    return amount | (shift << 8) | (op << 12) | (set_flags << 16)
+}
+
+proc decode_arm(pc, ins, at) {
+    alloc cond := ins >> 28
+    alloc f := tm_f32[(pc >> 24) & 15]
+    if cond == 15 { return enc(OP_NOP, f, 0, 0, 0, 0) }
+    alloc w := decode_arm_always(pc, ins, at, cond)
+    alloc op := w & 0xFF
+    if cond == 14 or (op >= OP_BCC and op < OP_BCC + 14) or op == OP_IDLE or op == OP_B_FAR {
+        return w
+    }
+    # The condition costs the fetch, so the operation behind it does not.
+    if op == OP_ONE {
+        code_op2[at] := OP_ONE | (f << 16)
+    } else {
+        code_op2[at] := w - (f << 8)
+    }
+    return enc(OP_IF + cond, f, 0, 0, 0, 0)
+}
+
+proc decode_arm_always(pc, ins, at, cond) {
+    alloc code := (pc >> 24) & 15
+    alloc f := tm_f32[code]
+    alloc group := (ins >> 25) & 7
+    alloc rn := (ins >> 16) & 15
+    alloc rd := (ins >> 12) & 15
+    alloc rs := (ins >> 8) & 15
+    alloc rm := ins & 15
+
+    if group == 5 {
+        alloc off := ins & 0xFFFFFF
+        if off >= 0x800000 { off -= 0x1000000 }
+        alloc target := (pc + 8 + (off << 2)) & 0xFFFFFFFF
+        if (ins & 0x01000000) != 0 {
+            return decode_branch(OP_BL, OP_BL_FAR, f, 14, pc, target, 4)
+        }
+        alloc near := OP_B
+        if cond < 14 { near := OP_BCC + cond }
+        return decode_branch(near, OP_B_FAR, f, cond, pc, target, 4)
+    }
+    if group == 2 or group == 3 { return decode_arm_word(pc, ins, at) }
+    if group == 4 { return decode_arm_block(pc, ins, at) }
+    if group >= 6 { return OP_ONE }
+
+    if group == 0 {
+        if (ins & 0x0FFFFFF0) == 0x012FFF10 {
+            if rm == 15 { return OP_ONE }
+            return enc(OP_BX, f, 0, rm, 16, 0)
+        }
+        if (ins & 0x90) == 0x90 {
+            if (ins & 0x60) != 0 { return decode_arm_half(pc, ins, at) }
+            if rn == 15 or rd == 15 or rs == 15 or rm == 15 { return OP_ONE }
+            if (ins & 0x0FC000F0) == 0x90 or (ins & 0x0F8000F0) == 0x00800090 {
+                # rn is the destination here, or the upper half of it.
+                code_ctl[at] := rs | (rd << 4) | (((ins >> 20) & 15) << 8)
+                return enc(OP_MUL, f, rn, rd, rm, 0)
+            }
+            return OP_ONE
+        }
+    }
+
+    alloc op := (ins >> 21) & 15
+    alloc set_flags := (ins >> 20) & 1
+    alloc tests := op >= 8 and op <= 11
+    if tests and (set_flags == 0 or rd == 15) { return OP_ONE }     # MRS, MSR and other uses
+    if tests { rd := 17 }
+
+    if group == 1 {
+        alloc turn := ((ins >> 8) & 15) << 1
+        alloc imm := ins & 0xFF
+        alloc turned := 0
+        if turn != 0 {
+            imm := ((imm >> turn) | (imm << (32 - turn))) & 0xFFFFFFFF
+            turned := 1
+        }
+        if rn == 15 and op != 13 and op != 15 {
+            if set_flags != 0 or rd == 15 { return OP_ONE }
+            if op == 4 { return enc(OP_MOV_I, f, rd, 0, 0, pc + 8 + imm) }
+            if op == 2 { return enc(OP_MOV_I, f, rd, 0, 0, pc + 8 - imm) }
+            return OP_ONE
+        }
+        if rd == 15 { return OP_ONE }
+        if set_flags == 0 {
+            if op == 0 { return enc(OP_AND, f, rd, rn, 16, imm) }
+            if op == 1 { return enc(OP_EOR, f, rd, rn, 16, imm) }
+            if op == 2 { return enc(OP_ADD, f, rd, rn, 16, -imm) }
+            if op == 3 { return enc(OP_RSB, f, rd, rn, 16, imm) }
+            if op == 4 { return enc(OP_ADD, f, rd, rn, 16, imm) }
+            if op == 12 { return enc(OP_ORR, f, rd, rn, 16, imm) }
+            if op == 13 { return enc(OP_MOV_I, f, rd, 0, 0, imm) }
+            if op == 14 { return enc(OP_BIC, f, rd, rn, 16, imm) }
+            if op == 15 { return enc(OP_MOV_I, f, rd, 0, 0, imm ^ 0xFFFFFFFF) }
+        } else {
+            if op == 0 or op == 8 { return enc(OP_ANDS_I, f, rd, rn, turned, imm) }
+            if op == 2 { return enc(OP_SUBS_I, f, rd, rn, 16, imm) }
+            if op == 4 or op == 11 { return enc(OP_ADDS_I, f, rd, rn, 16, imm) }
+            if op == 10 { return enc(OP_CMP_I, f, rd, rn, 16, imm) }
+            if op == 13 and turned == 0 { return enc(OP_MOVS_I, f, rd, 0, 0, imm) }
+        }
+        code_ctl[at] := alu_ctl(op, set_flags, 5, 0) | (turned << 21)
+        return enc(OP_ALU, f, rd, rn, 16, imm)
+    }
+
+    if rm == 15 or rd == 15 or (rn == 15 and op != 13 and op != 15) {
+        if (ins & 0x0FFF0FF0) == 0x01A00000 and rd == 15 and rm != 15 {
+            return enc(OP_MOV_PC, f, 0, rm, 16, 0)
+        }
+        if op == 13 and set_flags == 0 and rd != 15 and (ins & 0xFF0) == 0 {
+            return enc(OP_MOV_I, f, rd, 0, 0, pc + 8)
+        }
+        return OP_ONE
+    }
+    if (ins & 0x10) != 0 {
+        if rs == 15 { return OP_ONE }
+        code_ctl[at] := alu_ctl(op, set_flags, 6, rs) | (((ins >> 5) & 3) << 17)
+        return enc(OP_ALU, f + 1, rd, rn, rm, 0)
+    }
+    alloc type := (ins >> 5) & 3
+    alloc n := (ins >> 7) & 31
+    if type == 0 and n == 0 {
+        if set_flags == 0 {
+            if op == 0 { return enc(OP_AND, f, rd, rn, rm, 0) }
+            if op == 1 { return enc(OP_EOR, f, rd, rn, rm, 0) }
+            if op == 2 { return enc(OP_SUB, f, rd, rn, rm, 0) }
+            if op == 3 { return enc(OP_RSB, f, rd, rn, rm, 0) }
+            if op == 4 { return enc(OP_ADD, f, rd, rn, rm, 0) }
+            if op == 12 { return enc(OP_ORR, f, rd, rn, rm, 0) }
+            if op == 13 { return enc(OP_ADD, f, rd, rm, 16, 0) }
+            if op == 14 { return enc(OP_BIC, f, rd, rn, rm, 0) }
+            if op == 15 { return enc(OP_MVN, f, rd, 16, rm, 0) }
+        } else {
+            if op == 0 or op == 8 { return enc(OP_ANDS_R, f, rd, rn, rm, 0) }
+            if op == 1 or op == 9 { return enc(OP_EORS_R, f, rd, rn, rm, 0) }
+            if op == 2 { return enc(OP_SUBS_R, f, rd, rn, rm, 0) }
+            if op == 4 or op == 11 { return enc(OP_ADDS_R, f, rd, rn, rm, 0) }
+            if op == 5 { return enc(OP_ADCS, f, rd, rn, rm, 0) }
+            if op == 6 { return enc(OP_SBCS, f, rd, rn, rm, 0) }
+            if op == 10 { return enc(OP_CMP_R, f, rd, rn, rm, 0) }
+            if op == 12 { return enc(OP_ORRS_R, f, rd, rn, rm, 0) }
+            if op == 13 { return enc(OP_MOVS_R, f, rd, rm, 16, 0) }
+            if op == 14 { return enc(OP_BICS_R, f, rd, rn, rm, 0) }
+            if op == 15 { return enc(OP_MVNS_R, f, rd, rm, 16, 0) }
+        }
+        code_ctl[at] := alu_ctl(op, set_flags, 5, 0)
+        return enc(OP_ALU, f, rd, rn, rm, 0)
+    }
+    if type == 3 and n == 0 { type := 4 }
+    if (type == 1 or type == 2) and n == 0 { n := 32 }
+    if op == 13 and type < 3 {
+        if set_flags == 0 { return enc(OP_LSL_I + type, f, rd, rm, 16, n) }
+        return enc(OP_LSLS_I + type, f, rd, rm, 16, n)
+    }
+    if op == 4 and set_flags == 0 and type == 0 {
+        return enc(OP_ADD_LSL, f, rd, rn, rm, n)
+    }
+    code_ctl[at] := alu_ctl(op, set_flags, type, n)
+    return enc(OP_ALU, f, rd, rn, rm, 0)
+}
+
+# What OP_MEM finds in code_ctl: 0 LDR, 1 LDRB, 2 LDRH, 3 LDRSB, 4 LDRSH, 5 STR,
+# 6 STRB, 7 STRH; then the shift of an index and whether it goes down, whether
+# the base moves first, and whether it keeps the new address.
+proc mem_ctl(kind, shift, amount, down, before, keeps) {
+    return kind | (shift << 4) | (amount << 8) | (down << 16) | (before << 17) | (keeps << 18)
+}
+
+proc decode_arm_word(pc, ins, at) {
+    alloc code := (pc >> 24) & 15
+    alloc f := tm_f32[code]
+    alloc rn := (ins >> 16) & 15
+    alloc rd := (ins >> 12) & 15
+    alloc rm := ins & 15
+    alloc by_reg := (ins >> 25) & 1
+    if by_reg == 1 and ((ins & 0x10) != 0 or rm == 15) { return OP_ONE }
+    alloc before := (ins >> 24) & 1
+    alloc up := (ins >> 23) & 1
+    alloc is_byte := (ins >> 22) & 1
+    alloc keeps := (ins >> 21) & 1
+    alloc is_load := (ins >> 20) & 1
+    if before == 0 { keeps := 1 }
+    if rd == 15 or (rn == 15 and keeps == 1) { return OP_ONE }
+    alloc cost := f + tm_st[code]
+    if is_load == 1 { cost := f + tm_ld[code] }
+
+    alloc off := ins & 0xFFF
+    if up == 0 { off := -off }
+    if by_reg == 0 and keeps == 0 {
+        if rn == 15 {
+            if is_load == 1 and is_byte == 0 and ((pc + 8 + off) & 3) == 0 { return decode_literal(rd, f, pc, pc + 8 + off) }
+            rn := 16
+            off := (pc + 8 + off) & 0xFFFFFFFF
+        }
+        alloc op := OP_STR
+        if is_load == 1 { op := OP_LDR }
+        if is_byte == 1 {
+            op := OP_STRB
+            if is_load == 1 { op := OP_LDRB }
+        }
+        return enc(op, cost, rd, rn, 16, off)
+    }
+    if rn == 15 { return OP_ONE }
+    alloc kind := is_byte
+    if is_load == 0 { kind := 5 + is_byte }
+    if by_reg == 0 {
+        code_ctl[at] := mem_ctl(kind, 5, 0, 0, before, keeps)
+        return enc(OP_MEM, cost, rd, rn, 16, off)
+    }
+    alloc type := (ins >> 5) & 3
+    alloc n := (ins >> 7) & 31
+    if type == 0 and up == 1 and keeps == 0 and is_load == 1 and is_byte == 0 {
+        return enc(OP_LDR_LSL, cost, rd, rn, rm, n)
+    }
+    if type == 3 and n == 0 { type := 4 }
+    if (type == 1 or type == 2) and n == 0 { n := 32 }
+    code_ctl[at] := mem_ctl(kind, type, n, 1 - up, before, keeps)
+    return enc(OP_MEM, cost, rd, rn, rm, 0)
+}
+
+proc decode_arm_half(pc, ins, at) {
+    alloc code := (pc >> 24) & 15
+    alloc f := tm_f32[code]
+    alloc rn := (ins >> 16) & 15
+    alloc rd := (ins >> 12) & 15
+    alloc rm := ins & 15
+    alloc sort := (ins >> 5) & 3
+    alloc before := (ins >> 24) & 1
+    alloc up := (ins >> 23) & 1
+    alloc by_reg := 1 - ((ins >> 22) & 1)
+    alloc keeps := (ins >> 21) & 1
+    alloc is_load := (ins >> 20) & 1
+    if before == 0 { keeps := 1 }
+    if rd == 15 or rn == 15 or (by_reg == 1 and rm == 15) { return OP_ONE }
+    if is_load == 0 and sort != 1 { return OP_ONE }
+    alloc cost := f + tm_st[code]
+    if is_load == 1 { cost := f + tm_ld[code] }
+    alloc off := 0
+    if by_reg == 0 {
+        rm := 16
+        off := ((ins >> 4) & 0xF0) | (ins & 15)
+        if up == 0 { off := -off }
+        up := 1
+    }
+    if keeps == 0 and up == 1 {
+        if is_load == 0 { return enc(OP_STRH, cost, rd, rn, rm, off) }
+        if sort == 1 { return enc(OP_LDRH, cost, rd, rn, rm, off) }
+        if sort == 2 { return enc(OP_LDRSB, cost, rd, rn, rm, off) }
+        return enc(OP_LDRSH, cost, rd, rn, rm, off)
+    }
+    alloc kind := 7
+    if is_load == 1 { kind := 1 + sort }
+    code_ctl[at] := mem_ctl(kind, 5, 0, 1 - up, before, keeps)
+    return enc(OP_MEM, cost, rd, rn, rm, off)
+}
+
+proc decode_arm_block(pc, ins, at) {
+    alloc code := (pc >> 24) & 15
+    alloc f := tm_f32[code]
+    alloc rn := (ins >> 16) & 15
+    alloc list := ins & 0xFFFF
+    alloc before := (ins >> 24) & 1
+    alloc up := (ins >> 23) & 1
+    alloc keeps := (ins >> 21) & 1
+    alloc is_load := (ins >> 20) & 1
+    if list == 0 or rn == 15 or (ins & 0x00400000) != 0 { return OP_ONE }
+    alloc in_list := (list & (1 << rn)) != 0
+    alloc with_pc := (list >> 15) & 1
+    if is_load == 0 and (with_pc == 1 or (keeps == 1 and in_list and (list & ((1 << rn) - 1)) != 0)) { return OP_ONE }
+    alloc cnt := bit_count(list)
+    alloc from := 0
+    alloc move := cnt << 2
+    if up == 1 {
+        if before == 1 { from := 4 }
+    } else {
+        move := -move
+        from := move
+        if before == 0 { from := move + 4 }
+    }
+    if keeps == 0 or (is_load == 1 and in_list) { move := 0 }
+    alloc cost := f + timing_block(code, cnt, is_load == 1)
+    code_ctl[at] := code_list(list & 0x7FFF)
+    if is_load == 0 { return enc_block(OP_STM, cost, rn, from, move, cnt, 0) }
+    return enc_block(OP_LDM, cost, rn, from, move, cnt - with_pc, with_pc)
+}
+
+# === Loops That Only Wait ====================================================
+#
+# "Read a flag, compare, go back" does nothing until an interrupt or the picture
+# changes the flag, and many games spend most of a frame in such a loop. One is
+# recognised when it is decoded: a short loop inside a page that writes no
+# memory, calls nothing, and never reads a register or a condition that an
+# earlier turn of the loop has written. Every turn is then the same as the one
+# before, and the processor may go straight to the next event. Reading a timer
+# or the sound status sets `idle_no`, as those move without an event.
+
+alloc idle_no := false
+
+proc idle_thumb(target, pc) {
+    alloc read := 0        # registers read before the loop wrote them
+    alloc written := 0
+    alloc tested := false  # the loop has set the conditions itself
+    alloc a := target
+    loop a < pc {
+        alloc ins := code_read16(a)
+        alloc top := ins >> 11
+        alloc rd := 1 << (ins & 7)
+        alloc rs := 1 << ((ins >> 3) & 7)
+        alloc r8 := 1 << ((ins >> 8) & 7)
+        alloc reads := 0
+        alloc writes := 0
+        if top < 3 { reads := rs writes := rd }
+        else if top == 3 {
+            reads := rs
+            if (ins & 0x400) == 0 { reads |= 1 << ((ins >> 6) & 7) }
+            writes := rd
+        }
+        else if top == 4 { writes := r8 }
+        else if top == 5 {
+            reads := r8
+            tested := true
+        }
+        else if top == 6 or top == 7 { reads := r8 writes := r8 }
+        else if top == 8 and (ins & 0x400) == 0 {
+            alloc op := (ins >> 6) & 15
+            if op == 5 or op == 6 { return false }
+            reads := rs | rd
+            if op == 9 or op == 15 { reads := rs }
+            if op != 8 and op != 10 and op != 11 { writes := rd } else { tested := true }
+        }
+        else if top == 8 {
+            alloc op := (ins >> 8) & 3
+            alloc d := 1 << ((ins & 7) | ((ins >> 4) & 8))
+            if op == 3 or d == 0x8000 { return false }
+            reads := 1 << ((ins >> 3) & 15)
+            if op != 2 { reads |= d }
+            if op != 1 { writes := d } else { tested := true }
+        }
+        else if top == 9 or top == 20 { writes := r8 }
+        else if top == 10 or top == 11 {
+            if ((ins >> 9) & 7) < 3 { return false }
+            reads := rs | (1 << ((ins >> 6) & 7))
+            writes := rd
+        }
+        else if top == 13 or top == 15 or top == 17 { reads := rs writes := rd }
+        else if top == 19 or top == 21 { reads := 1 << 13 writes := r8 }
+        else if top == 26 or top == 27 {
+            if ((ins >> 8) & 15) >= 14 or not tested { return false }
+        }
+        else { return false }
+        read |= reads & (written ^ 0x7FFF)
+        written |= writes
+        a += 2
+    }
+    return (read & written) == 0
+}
+
+proc idle_arm(target, pc) {
+    alloc read := 0
+    alloc written := 0
+    alloc tested := false
+    alloc a := target
+    loop a < pc {
+        alloc ins := code_read32(a)
+        alloc group := (ins >> 25) & 7
+        alloc rn := 1 << ((ins >> 16) & 15)
+        alloc rd := 1 << ((ins >> 12) & 15)
+        alloc rm := 1 << (ins & 15)
+        alloc reads := 0
+        alloc writes := 0
+        alloc always := (ins >> 28) == 14
+        if not always and not tested { return false }
+        if group == 0 or group == 1 {
+            alloc op := (ins >> 21) & 15
+            if group == 0 and (ins & 0x90) == 0x90 {
+                # Loads of bytes and halfwords that leave the base alone.
+                if (ins & 0x60) == 0 or (ins & 0x01300000) != 0x01100000 { return false }
+                reads := rn
+                if (ins & 0x00400000) == 0 { reads |= rm }
+                writes := rd
+            } else {
+                alloc tests := op >= 8 and op <= 11
+                if tests and (ins & 0x00100000) == 0 { return false }
+                if op >= 5 and op <= 7 { return false }
+                if op != 13 and op != 15 { reads := rn }
+                if group == 0 {
+                    reads |= rm
+                    if (ins & 0x10) != 0 { reads |= 1 << ((ins >> 8) & 15) }
+                    if (ins & 0xFF0) == 0x060 { return false }
+                }
+                if tests { tested := true } else { writes := rd }
+            }
+        }
+        else if group == 2 or group == 3 {
+            if (ins & 0x01300000) != 0x01100000 { return false }
+            if group == 3 and (ins & 0x10) != 0 { return false }
+            reads := rn
+            if group == 3 { reads |= rm }
+            writes := rd
+        }
+        else if group == 5 {
+            if (ins & 0x01000000) != 0 { return false }
+        }
+        else { return false }
+        if writes == 0x8000 or (writes != 0 and not always) { return false }
+        read |= reads & (written ^ 0x7FFF)
+        written |= writes
+        a += 4
+    }
+    return (read & written) == 0
+}
+
 # === Full ARM7TDMI 32-Bit ARM Execution ======================================
 
 proc exec_arm() {
     alloc cur_pc := cpu_pc
-    alloc hi := (cur_pc >> 24) & 0xFF
-    alloc instr := 0
-    if hi >= 0x08 and hi <= 0x0D {
-        alloc off := cur_pc & 0x01FFFFFC
-        if off + 3 < rom_len {
-            instr := rom[off] | (rom[off + 1] << 8) | (rom[off + 2] << 16) | (rom[off + 3] << 24)
-        } else {
-            instr := read32(cur_pc)
-        }
-        cpu_cyc += 2
-    } else if hi == 0x03 {
-        alloc off := cur_pc & 0x7FFC
-        instr := iwram[off] | (iwram[off + 1] << 8) | (iwram[off + 2] << 16) | (iwram[off + 3] << 24)
-        cpu_cyc += 1
-    } else if hi == 0x02 {
-        alloc off := cur_pc & 0x3FFFC
-        instr := ewram[off] | (ewram[off + 1] << 8) | (ewram[off + 2] << 16) | (ewram[off + 3] << 24)
-        cpu_cyc += 4
-    } else if hi == 0x00 and cur_pc < 0x4000 {
-        alloc off := cur_pc & 0x3FFC
-        instr := bios[off] | (bios[off + 1] << 8) | (bios[off + 2] << 16) | (bios[off + 3] << 24)
-        bios_last_read := instr
-        cpu_cyc += 1
-    } else {
-        instr := read32(cur_pc)
-        cpu_cyc += 2
-    }
-    last_open_bus := instr
+    alloc code := (cur_pc >> 24) & 15
+    alloc instr := code_read32(cur_pc)
+    if cur_pc < 0x4000 { bios_last_read := code_read32(cur_pc + 8) }
+    cpu_cyc += tm_f32[code]
 
     # Short-circuit AL (cond == 14, ~85% of ARM instructions) before COND_LUT lookup.
     alloc cond_hi := (instr >> 24) & 0xF0
@@ -4673,7 +5730,7 @@ proc exec_arm() {
             reg[14] := (cur_pc + 4) & 0xFFFFFFFF
         }
         cpu_pc := (pc8 + (off << 2)) & 0xFFFFFFFC
-        cpu_cyc += 2
+        cpu_refill()
         return none
     }
     cpu_branched := false
@@ -4690,7 +5747,7 @@ proc exec_arm() {
             thumb_mode := false
             cpu_pc := 0x00000004
             cpu_branched := true
-            cpu_cyc += 3
+            cpu_refill()
             return none
         }
         alloc rn := (instr >> 16) & 0x0F
@@ -4752,8 +5809,11 @@ proc exec_arm() {
                 reg[rn] := wb_addr
             }
         }
-        cpu_cyc += 2
-        if not cpu_branched { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
+        alloc kind := 0
+        if not is_ld { kind := 2 }
+        if not is_byte { kind += 1 }
+        cpu_cyc += timing_data(kind, code, (ea >> 24) & 15)
+        if cpu_branched { cpu_refill() } else { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
         return none
     }
 
@@ -4786,8 +5846,8 @@ proc exec_arm() {
                 write32(ea, (reg[15] + 4) & 0xFFFFFFFF)
                 if is_wb { reg[rn] := new_base }
             }
-            cpu_cyc += 3
-            if not cpu_branched { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
+            cpu_cyc += timing_block(code, 1, is_ld) + timing_block_more((ea >> 24) & 15, 1)
+            if cpu_branched { cpu_refill() } else { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
             return none
         }
 
@@ -4863,17 +5923,16 @@ proc exec_arm() {
                 if is_wb { reg[rn] := new_base }
             }
         }
-        cpu_cyc += cnt + 2
-        if not cpu_branched { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
+        cpu_cyc += timing_block(code, cnt, is_ld) + timing_block_more((old_base >> 24) & 15, cnt)
+        if cpu_branched { cpu_refill() } else { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
         return none
     }
 
     if op_top == 7 {
         if (instr & 0x0F000000) == 0x0F000000 {
             exec_swi((instr >> 16) & 0xFF, cur_pc, false)
-            cpu_cyc += 2
         }
-        if not cpu_branched { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
+        if cpu_branched { cpu_refill() } else { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
         return none
     }
 
@@ -4891,7 +5950,7 @@ proc exec_arm() {
             thumb_mode := (target & 1) != 0
             if thumb_mode { cpu_pc := target & 0xFFFFFFFE } else { cpu_pc := target & 0xFFFFFFFC }
             cpu_branched := true
-            cpu_cyc += 2
+            cpu_refill()
             return none
         }
 
@@ -4904,8 +5963,9 @@ proc exec_arm() {
                     alloc rn := (instr >> 12) & 0x0F
                     alloc rs := (instr >> 8) & 0x0F
                     alloc rm := instr & 0x0F
+                    alloc reg_rs := reg[rs]
                     alloc sa := s32(reg[rm])
-                    alloc sb := s32(reg[rs])
+                    alloc sb := s32(reg_rs)
                     alloc res := (sa * sb) & 0xFFFFFFFF
                     if (instr & 0x00200000) != 0 {
                         res := (res + reg[rn]) & 0xFFFFFFFF
@@ -4915,7 +5975,7 @@ proc exec_arm() {
                         flag_n := (res >> 31) & 1
                         if res == 0 { flag_z := 1 } else { flag_z := 0 }
                     }
-                    cpu_cyc += 2
+                    cpu_cyc += tm_idle[(code << 4) | (timing_mul(reg_rs, true) + ((instr >> 21) & 1))]
                     cpu_pc := (cur_pc + 4) & 0xFFFFFFFF
                     return none
                 }
@@ -4927,6 +5987,7 @@ proc exec_arm() {
                     alloc rm := instr & 0x0F
                     alloc is_sig := (instr & 0x00400000) != 0
                     alloc is_acc := (instr & 0x00200000) != 0
+                    alloc reg_rs := reg[rs]
                     alloc lo := 0
                     alloc hi := 0
                     if is_sig {
@@ -4962,7 +6023,7 @@ proc exec_arm() {
                         flag_n := (hi >> 31) & 1
                         if hi == 0 and lo == 0 { flag_z := 1 } else { flag_z := 0 }
                     }
-                    cpu_cyc += 3
+                    cpu_cyc += tm_idle[(code << 4) | (timing_mul(reg_rs, is_sig) + 1 + ((instr >> 21) & 1))]
                     cpu_pc := (cur_pc + 4) & 0xFFFFFFFF
                     return none
                 }
@@ -4981,7 +6042,8 @@ proc exec_arm() {
                         write32(ea, reg[rm])
                         reg[rd] := old_v
                     }
-                    cpu_cyc += 3
+                    alloc wide := ((instr >> 22) & 1) ^ 1
+                    cpu_cyc += timing_data(wide, code, (ea >> 24) & 15) + timing_data(2 + wide, code, (ea >> 24) & 15)
                     cpu_pc := (cur_pc + 4) & 0xFFFFFFFF
                     return none
                 }
@@ -5024,8 +6086,10 @@ proc exec_arm() {
                     write16(ea, sv & 0xFFFF)
                     if (not is_pre) or is_wb { reg[rn] := wb_addr }
                 }
-                cpu_cyc += 2
-                if not cpu_branched { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
+                alloc kind := 0
+                if not is_ld { kind := 2 }
+                cpu_cyc += timing_data(kind, code, (ea >> 24) & 15)
+                if cpu_branched { cpu_refill() } else { cpu_pc := (cur_pc + 4) & 0xFFFFFFFF }
                 return none
             }
         }
@@ -5287,10 +6351,14 @@ proc exec_arm() {
                 cpu_pc := res & 0xFFFFFFFC
             }
             cpu_branched := true
-            cpu_cyc += 2
+            cpu_refill()
             return none
         }
         reg[rd] := res
+    } else if rd == 15 and set_f {
+        # CMP and its like with rd = 15 bring back the CPSR and set nothing.
+        set_cpsr(get_spsr())
+        set_f := false
     }
     if set_f {
         flag_n := (res >> 31) & 1
@@ -5305,35 +6373,10 @@ proc exec_arm() {
 
 proc exec_thumb() {
     alloc cur_pc := cpu_pc
-    alloc hi := (cur_pc >> 24) & 0xFF
-    alloc instr := 0
-    if hi >= 0x08 and hi <= 0x0D {
-        alloc off := cur_pc & 0x01FFFFFE
-        if off + 1 < rom_len {
-            instr := rom[off] | (rom[off + 1] << 8)
-        } else {
-            instr := read16(cur_pc)
-        }
-        cpu_cyc += 2
-    } else if hi == 0x03 {
-        alloc off := cur_pc & 0x7FFE
-        instr := iwram[off] | (iwram[off + 1] << 8)
-        cpu_cyc += 1
-    } else if hi == 0x02 {
-        alloc off := cur_pc & 0x3FFFE
-        instr := ewram[off] | (ewram[off + 1] << 8)
-        cpu_cyc += 3
-    } else if hi == 0x00 and cur_pc < 0x4000 {
-        alloc off := cur_pc & 0x3FFE
-        instr := bios[off] | (bios[off + 1] << 8)
-        alloc woff := cur_pc & 0x3FFC
-        bios_last_read := bios[woff] | (bios[woff + 1] << 8) | (bios[woff + 2] << 16) | (bios[woff + 3] << 24)
-        cpu_cyc += 1
-    } else {
-        instr := read16(cur_pc)
-        cpu_cyc += 2
-    }
-    last_open_bus := instr | (instr << 16)
+    alloc code := (cur_pc >> 24) & 15
+    alloc instr := code_read16(cur_pc)
+    if cur_pc < 0x4000 { bios_last_read := code_read32(cur_pc + 4) }
+    cpu_cyc += tm_f16[code]
 
     alloc pc4 := (cur_pc + 4) & 0xFFFFFFFF
     reg[15] := pc4
@@ -5515,7 +6558,7 @@ proc exec_thumb() {
                 } else if op == 12 { res := a | b }                            # ORR
                 else if op == 13 {                                             # MUL
                     res := (s32(a) * s32(b)) & 0xFFFFFFFF
-                    cpu_cyc += 2
+                    cpu_cyc += tm_idle[(code << 4) | timing_mul(a, true)]
                 } else if op == 14 { res := a & (b ^ 0xFFFFFFFF) }             # BIC
                 else { res := b ^ 0xFFFFFFFF }                                 # MVN
                 if wr { reg[rd] := res }
@@ -5532,7 +6575,7 @@ proc exec_thumb() {
                     if rd == 15 {
                         cpu_pc := res & 0xFFFFFFFE
                         cpu_branched := true
-                        cpu_cyc += 2
+                        cpu_refill()
                     } else {
                         reg[rd] := res
                     }
@@ -5551,7 +6594,7 @@ proc exec_thumb() {
                     if rd == 15 {
                         cpu_pc := res & 0xFFFFFFFE
                         cpu_branched := true
-                        cpu_cyc += 2
+                        cpu_refill()
                     } else {
                         reg[rd] := res
                     }
@@ -5562,7 +6605,7 @@ proc exec_thumb() {
                     thumb_mode := (target & 1) != 0
                     if thumb_mode { cpu_pc := target & 0xFFFFFFFE } else { cpu_pc := target & 0xFFFFFFFC }
                     cpu_branched := true
-                    cpu_cyc += 2
+                    cpu_refill()
                 }
             }
         } else if top5 == 9 {
@@ -5570,7 +6613,7 @@ proc exec_thumb() {
             alloc rd := (instr >> 8) & 7
             alloc ea := ((reg[15] & 0xFFFFFFFC) + ((instr & 0xFF) << 2)) & 0xFFFFFFFF
             reg[rd] := read32(ea)
-            cpu_cyc += 2
+            cpu_cyc += timing_data(1, code, (ea >> 24) & 15)
         } else if top5 == 10 or top5 == 11 {
             alloc rd := instr & 7
             alloc rb := (instr >> 3) & 7
@@ -5590,22 +6633,31 @@ proc exec_thumb() {
                 else if sub == 5 { reg[rd] := cpu_read16_rot(ea) }
                 else { reg[rd] := cpu_read_sh(ea) }
             }
-            cpu_cyc += 2
+            alloc kind := 0
+            if sub < 3 { kind := 2 }
+            if sub == 0 or sub == 4 { kind += 1 }
+            cpu_cyc += timing_data(kind, code, (ea >> 24) & 15)
         } else {
             # Format 9: Load/Store with immediate offset (top5 == 12..15)
             alloc rd := instr & 7
             alloc rb := (instr >> 3) & 7
             alloc imm := (instr >> 6) & 0x1F
+            alloc ea := reg[rb] + imm
+            if top5 < 14 { ea := reg[rb] + (imm << 2) }
+            ea &= 0xFFFFFFFF
             if top5 == 12 {
-                write32((reg[rb] + (imm << 2)) & 0xFFFFFFFF, reg[rd])
+                write32(ea, reg[rd])
+                cpu_cyc += timing_data(3, code, (ea >> 24) & 15)
             } else if top5 == 13 {
-                reg[rd] := cpu_read32_rot((reg[rb] + (imm << 2)) & 0xFFFFFFFF)
+                reg[rd] := cpu_read32_rot(ea)
+                cpu_cyc += timing_data(1, code, (ea >> 24) & 15)
             } else if top5 == 14 {
-                write8((reg[rb] + imm) & 0xFFFFFFFF, reg[rd])
+                write8(ea, reg[rd])
+                cpu_cyc += timing_data(2, code, (ea >> 24) & 15)
             } else {
-                reg[rd] := read8((reg[rb] + imm) & 0xFFFFFFFF)
+                reg[rd] := read8(ea)
+                cpu_cyc += timing_data(0, code, (ea >> 24) & 15)
             }
-            cpu_cyc += 2
         }
         if not cpu_branched { cpu_pc := (cur_pc + 2) & 0xFFFFFFFF }
         return none
@@ -5619,14 +6671,14 @@ proc exec_thumb() {
             alloc ea := (reg[rb] + (((instr >> 6) & 0x1F) << 1)) & 0xFFFFFFFF
             if top5 == 16 { write16(ea, reg[rd] & 0xFFFF) }
             else { reg[rd] := cpu_read16_rot(ea) }
-            cpu_cyc += 2
+            cpu_cyc += timing_data((top5 & 1) == 1 ? 0 : 2, code, (ea >> 24) & 15)
         } else if top5 == 18 or top5 == 19 {
             # Format 11: SP-relative STR / LDR [SP, #imm8*4]
             alloc rd := (instr >> 8) & 7
             alloc ea := (reg[13] + ((instr & 0xFF) << 2)) & 0xFFFFFFFF
             if top5 == 18 { write32(ea, reg[rd]) }
             else { reg[rd] := cpu_read32_rot(ea) }
-            cpu_cyc += 2
+            cpu_cyc += timing_data((top5 & 1) == 1 ? 1 : 3, code, (ea >> 24) & 15)
         } else if top5 == 20 or top5 == 21 {
             # Format 12: Load address ADD Rd, PC/SP, #imm8*4
             alloc rd := (instr >> 8) & 7
@@ -5668,7 +6720,7 @@ proc exec_thumb() {
                     if has_lr_pc {
                         write32(addr, reg[14])
                     }
-                    cpu_cyc += cnt + 1
+                    cpu_cyc += timing_block(code, cnt, false) + timing_block_more((sp >> 24) & 15, cnt)
                 } else {
                     # POP {rlist, pc}
                     alloc addr := reg[13]
@@ -5686,10 +6738,11 @@ proc exec_thumb() {
                         cpu_pc := read32(addr) & 0xFFFFFFFE
                         addr := (addr + 4) & 0xFFFFFFFF
                         cpu_branched := true
-                        cnt += 2
+                        cnt += 1
                     }
+                    cpu_cyc += timing_block(code, cnt, true) + timing_block_more((reg[13] >> 24) & 15, cnt)
+                    if cpu_branched { cpu_refill() }
                     reg[13] := addr
-                    cpu_cyc += cnt + 1
                 }
             }
         }
@@ -5711,7 +6764,8 @@ proc exec_thumb() {
                 cpu_branched := true
             }
             reg[rb] := (base + 0x40) & 0xFFFFFFFF
-            cpu_cyc += 3
+            cpu_cyc += timing_block(code, 1, top5 == 25) + timing_block_more((base >> 24) & 15, 1)
+            if cpu_branched { cpu_refill() }
         } else {
             alloc cnt := 0
             alloc t := rlist
@@ -5745,14 +6799,14 @@ proc exec_thumb() {
                     r += 1
                 }
             }
-            cpu_cyc += cnt + 2
+            cpu_cyc += timing_block(code, cnt, top5 == 25) + timing_block_more((base >> 24) & 15, cnt)
         }
     } else if top5 == 26 or top5 == 27 {
         alloc cond := (instr >> 8) & 0x0F
         if cond == 15 {
             # Format 17: SWI imm8
             exec_swi(instr & 0xFF, cur_pc, true)
-            cpu_cyc += 2
+            if cpu_branched { cpu_refill() }
         } else if cond < 14 {
             # Format 16: Conditional branch B<cond> (short-circuit BEQ / BNE)
             alloc taken := false
@@ -5767,7 +6821,7 @@ proc exec_thumb() {
                 alloc off := instr & 0xFF
                 if off >= 0x80 { off -= 0x100 }
                 cpu_pc := (pc4 + (off << 1)) & 0xFFFFFFFE
-                cpu_cyc += 2
+                cpu_refill()
                 return none
             }
             cpu_pc := (cur_pc + 2) & 0xFFFFFFFF
@@ -5778,7 +6832,7 @@ proc exec_thumb() {
         alloc off := instr & 0x7FF
         if off >= 0x400 { off -= 0x800 }
         cpu_pc := (pc4 + (off << 1)) & 0xFFFFFFFE
-        cpu_cyc += 2
+        cpu_refill()
         return none
     } else if top5 == 30 {
         # Format 19: Long branch with link (prefix)
@@ -5792,13 +6846,792 @@ proc exec_thumb() {
         alloc target := (reg[14] + ((instr & 0x7FF) << 1)) & 0xFFFFFFFE
         reg[14] := ((cur_pc + 2) | 1) & 0xFFFFFFFF
         cpu_pc := target
-        cpu_cyc += 2
+        cpu_refill()
         return none
     }
 
     if not cpu_branched {
         cpu_pc := (cur_pc + 2) & 0xFFFFFFFF
     }
+}
+
+# === Running Decoded Code ====================================================
+
+# The moment up to which the processor may run without looking up: the next
+# event, the end of the frame, or at once when an interrupt has to be looked at.
+proc run_limit() {
+    if irq_check_pending or cpu_halted { return 0 }
+    if next_event_cyc < run_end { return next_event_cyc }
+    return run_end
+}
+
+# Runs until `cpu_cyc` reaches run_limit(). The processor's state lives in
+# locals here and goes back to the globals at the end, and before anything that
+# looks at it. The conditions are kept as the values they come from:
+#   N is bit 31 of `fn`, Z is "fz is 0", C is `fc`, V is bit 31 of `fv`.
+# `at` is the index of the next instruction in code_op.
+#
+# The operations are in the order of how often games use them, for compilers
+# that test one after the other. The numbers are the OP_ constants.
+proc cpu_run() {
+    alloc at := code_enter(cpu_pc)
+    alloc until := run_limit()
+    alloc cyc := cpu_cyc
+    if at < 0 {
+        # Not in kept memory: one instruction at a time.
+        if cpu_cyc < until {
+            if thumb_mode { exec_thumb() } else { exec_arm() }
+        }
+        return none
+    }
+    alloc base := enter_base
+    alloc shift := enter_shift
+    alloc here := enter_wait
+    alloc fn := flag_n << 31
+    alloc fz := 1 - flag_z
+    alloc fc := flag_c
+    alloc fv := flag_v << 31
+    idle_no := true
+
+    loop cyc < until {
+        alloc w := code_op[at & 131071]
+        alloc op := w & 255
+        at += 1
+        cyc += (w >> 8) & 255
+
+        if op >= 240 {
+            alloc ok := false
+            if op == 240 { ok := fz == 0 }
+            elif op == 241 { ok := fz != 0 }
+            elif op == 242 { ok := fc != 0 }
+            elif op == 243 { ok := fc == 0 }
+            elif op == 244 { ok := (fn & 0x80000000) != 0 }
+            elif op == 245 { ok := (fn & 0x80000000) == 0 }
+            elif op == 246 { ok := (fv & 0x80000000) != 0 }
+            elif op == 247 { ok := (fv & 0x80000000) == 0 }
+            elif op == 248 { ok := fc != 0 and fz != 0 }
+            elif op == 249 { ok := fc == 0 or fz == 0 }
+            elif op == 250 { ok := ((fn ^ fv) & 0x80000000) == 0 }
+            elif op == 251 { ok := ((fn ^ fv) & 0x80000000) != 0 }
+            elif op == 252 { ok := fz != 0 and ((fn ^ fv) & 0x80000000) == 0 }
+            else { ok := fz == 0 or ((fn ^ fv) & 0x80000000) != 0 }
+            if not ok { continue }
+            w := code_op2[(at - 1) & 131071]
+            op := w & 255
+            cyc += (w >> 8) & 255
+        }
+
+        if op == 1 {                                                # LDR
+            alloc a := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+            alloc region := a >> 24
+            alloc v := 0
+            if region == 3 {
+                alloc o := a & 0x7FFC
+                v := iwram[o] | (iwram[o + 1] << 8) | (iwram[o + 2] << 16) | (iwram[o + 3] << 24)
+            } elif region == 2 {
+                alloc o := a & 0x3FFFC
+                v := ewram[o] | (ewram[o + 1] << 8) | (ewram[o + 2] << 16) | (ewram[o + 3] << 24)
+                cyc += tm_data[0x102 | here]
+            } else {
+                cpu_cyc := cyc
+                cpu_pc := base + ((at - 1) << shift)
+                v := read32(a)
+                cyc := cpu_cyc + tm_data[0x100 | here | (region & 15)]
+            }
+            if (a & 3) != 0 {
+                alloc turn := (a & 3) << 3
+                v := ((v >> turn) | (v << (32 - turn))) & 0xFFFFFFFF
+            }
+            reg[(w >> 16) & 31] := v
+        } elif op == 2 {                                            # MOV rd, #imm
+            reg[(w >> 16) & 31] := (w >> 32) & 0xFFFFFFFF
+        } elif op == 3 {                                            # ADD, MOV
+            reg[(w >> 16) & 31] := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+        } elif op == 4 {                                            # ADDS #imm
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := (w >> 32) & 0xFFFFFFFF
+            alloc s := x + y
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := (s >> 32) & 1
+            fv := (x ^ fn) & (y ^ fn)
+            reg[(w >> 16) & 31] := fn
+        } elif op == 5 {                                            # ADDS
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := reg[(w >> 26) & 31]
+            alloc s := x + y
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := (s >> 32) & 1
+            fv := (x ^ fn) & (y ^ fn)
+            reg[(w >> 16) & 31] := fn
+        } elif op == 6 {                                            # SUBS #imm
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := (w >> 32) & 0xFFFFFFFF
+            alloc s := x - y
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := ((s >> 32) & 1) ^ 1
+            fv := (x ^ y) & (x ^ fn)
+            reg[(w >> 16) & 31] := fn
+        } elif op == 7 {                                            # SUBS
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := reg[(w >> 26) & 31]
+            alloc s := x - y
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := ((s >> 32) & 1) ^ 1
+            fv := (x ^ y) & (x ^ fn)
+            reg[(w >> 16) & 31] := fn
+        } elif op == 8 {                                            # CMP #imm
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := (w >> 32) & 0xFFFFFFFF
+            alloc s := x - y
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := ((s >> 32) & 1) ^ 1
+            fv := (x ^ y) & (x ^ fn)
+        } elif op == 9 {                                            # CMP
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := reg[(w >> 26) & 31]
+            alloc s := x - y
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := ((s >> 32) & 1) ^ 1
+            fv := (x ^ y) & (x ^ fn)
+        } elif op == 10 {                                           # MOVS #imm
+            fn := (w >> 32) & 0xFFFFFFFF
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 11 {                                           # MOVS
+            fn := reg[(w >> 21) & 31]
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 12 {                                           # LSLS #1..31
+            alloc x := reg[(w >> 21) & 31] << ((w >> 32) & 31)
+            fn := x & 0xFFFFFFFF
+            fz := fn
+            fc := (x >> 32) & 1
+            reg[(w >> 16) & 31] := fn
+        } elif op == 13 {                                           # LSRS #1..32
+            alloc x := reg[(w >> 21) & 31]
+            alloc n := (w >> 32) & 63
+            fn := x >> n
+            fz := fn
+            fc := ((x << 1) >> n) & 1
+            reg[(w >> 16) & 31] := fn
+        } elif op == 14 {                                           # ASRS #1..32
+            alloc x := (reg[(w >> 21) & 31] ^ 0x80000000) - 0x80000000
+            alloc n := (w >> 32) & 63
+            fn := (x >> n) & 0xFFFFFFFF
+            fz := fn
+            fc := ((x << 1) >> n) & 1
+            reg[(w >> 16) & 31] := fn
+        } elif op == 15 {                                           # B
+            cyc += (w >> 16) & 255
+            at += w >> 32
+        } elif op == 16 {                                           # BEQ and the other conditions
+            if fz == 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 17 {
+            if fz != 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 18 {
+            if fc != 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 19 {
+            if fc == 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 20 {
+            if (fn & 0x80000000) != 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 21 {
+            if (fn & 0x80000000) == 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 22 {
+            if (fv & 0x80000000) != 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 23 {
+            if (fv & 0x80000000) == 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 24 {
+            if fc != 0 and fz != 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 25 {
+            if fc == 0 or fz == 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 26 {
+            if ((fn ^ fv) & 0x80000000) == 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 27 {
+            if ((fn ^ fv) & 0x80000000) != 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 28 {
+            if fz != 0 and ((fn ^ fv) & 0x80000000) == 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 29 {
+            if fz == 0 or ((fn ^ fv) & 0x80000000) != 0 { cyc += (w >> 16) & 255 at += w >> 32 }
+        } elif op == 30 {                                           # BL inside the page
+            if shift == 1 { reg[14] := (base + ((at + 1) << 1)) | 1 } else { reg[14] := base + (at << 2) }
+            cyc += (w >> 16) & 255
+            at += w >> 32
+        } elif op == 31 or op == 32 or op == 73 {                   # BL, BX, MOV pc
+            alloc target := 0
+            if op == 31 {
+                if shift == 1 { reg[14] := (base + ((at + 1) << 1)) | 1 } else { reg[14] := base + (at << 2) }
+                target := (w >> 32) & 0xFFFFFFFF
+            } else {
+                target := reg[(w >> 21) & 31]
+                if op == 32 { thumb_mode := (target & 1) != 0 }
+                if thumb_mode { target &= 0xFFFFFFFE } else { target &= 0xFFFFFFFC }
+                if here == 0 { bios_last_read := code_read32(base + ((at + 1) << shift)) }
+            }
+            at := code_enter(target)
+            cyc += enter_cost
+            if at < 0 { until := 0 }
+            base := enter_base
+            shift := enter_shift
+            here := enter_wait
+        } elif op == 33 {                                           # STR
+            alloc a := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+            alloc v := reg[(w >> 16) & 31]
+            alloc region := a >> 24
+            if region == 3 {
+                alloc o := a & 0x7FFC
+                iwram[o] := v & 255
+                iwram[o + 1] := (v >> 8) & 255
+                iwram[o + 2] := (v >> 16) & 255
+                iwram[o + 3] := (v >> 24) & 255
+                if code_ram[o >> 5] != 0 { code_changed(o >> 5) }
+            } elif region == 2 {
+                alloc o := a & 0x3FFFC
+                ewram[o] := v & 255
+                ewram[o + 1] := (v >> 8) & 255
+                ewram[o + 2] := (v >> 16) & 255
+                ewram[o + 3] := (v >> 24) & 255
+                if code_ram[1024 + (o >> 5)] != 0 { code_changed(1024 + (o >> 5)) }
+                cyc += tm_data[0x302 | here]
+            } else {
+                cpu_cyc := cyc
+                cpu_pc := base + ((at - 1) << shift)
+                write32(a, v)
+                cyc := cpu_cyc + tm_data[0x300 | here | (region & 15)]
+                until := run_limit()
+            }
+        } elif op == 34 {                                           # LDRB
+            alloc a := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+            alloc region := a >> 24
+            if region == 3 {
+                reg[(w >> 16) & 31] := iwram[a & 0x7FFF]
+            } elif region == 2 {
+                reg[(w >> 16) & 31] := ewram[a & 0x3FFFF]
+                cyc += tm_data[2 | here]
+            } else {
+                cpu_cyc := cyc
+                cpu_pc := base + ((at - 1) << shift)
+                reg[(w >> 16) & 31] := read8(a)
+                cyc := cpu_cyc + tm_data[here | (region & 15)]
+            }
+        } elif op == 35 {                                           # LDRH
+            alloc a := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+            alloc region := a >> 24
+            alloc v := 0
+            if region == 3 {
+                alloc o := a & 0x7FFE
+                v := iwram[o] | (iwram[o + 1] << 8)
+            } elif region == 2 {
+                alloc o := a & 0x3FFFE
+                v := ewram[o] | (ewram[o + 1] << 8)
+                cyc += tm_data[2 | here]
+            } else {
+                cpu_cyc := cyc
+                cpu_pc := base + ((at - 1) << shift)
+                v := read16(a)
+                cyc := cpu_cyc + tm_data[here | (region & 15)]
+            }
+            if (a & 1) != 0 { v := ((v >> 8) | (v << 24)) & 0xFFFFFFFF }
+            reg[(w >> 16) & 31] := v
+        } elif op == 36 {                                           # STRB
+            alloc a := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+            alloc v := reg[(w >> 16) & 31] & 255
+            alloc region := a >> 24
+            if region == 3 {
+                alloc o := a & 0x7FFF
+                iwram[o] := v
+                if code_ram[o >> 5] != 0 { code_changed(o >> 5) }
+            } elif region == 2 {
+                alloc o := a & 0x3FFFF
+                ewram[o] := v
+                if code_ram[1024 + (o >> 5)] != 0 { code_changed(1024 + (o >> 5)) }
+                cyc += tm_data[0x202 | here]
+            } else {
+                cpu_cyc := cyc
+                cpu_pc := base + ((at - 1) << shift)
+                write8(a, v)
+                cyc := cpu_cyc + tm_data[0x200 | here | (region & 15)]
+                until := run_limit()
+            }
+        } elif op == 37 {                                           # STRH
+            alloc a := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+            alloc v := reg[(w >> 16) & 31]
+            alloc region := a >> 24
+            if region == 3 {
+                alloc o := a & 0x7FFE
+                iwram[o] := v & 255
+                iwram[o + 1] := (v >> 8) & 255
+                if code_ram[o >> 5] != 0 { code_changed(o >> 5) }
+            } elif region == 2 {
+                alloc o := a & 0x3FFFE
+                ewram[o] := v & 255
+                ewram[o + 1] := (v >> 8) & 255
+                if code_ram[1024 + (o >> 5)] != 0 { code_changed(1024 + (o >> 5)) }
+                cyc += tm_data[0x202 | here]
+            } else {
+                cpu_cyc := cyc
+                cpu_pc := base + ((at - 1) << shift)
+                write16(a, v & 0xFFFF)
+                cyc := cpu_cyc + tm_data[0x200 | here | (region & 15)]
+                until := run_limit()
+            }
+        } elif op == 38 or op == 39 {                               # LDRSB, LDRSH
+            alloc a := (reg[(w >> 21) & 31] + reg[(w >> 26) & 31] + (w >> 32)) & 0xFFFFFFFF
+            cpu_cyc := cyc
+            cpu_pc := base + ((at - 1) << shift)
+            if op == 38 or (a & 1) != 0 {
+                reg[(w >> 16) & 31] := ((read8(a) ^ 128) - 128) & 0xFFFFFFFF
+            } else {
+                reg[(w >> 16) & 31] := ((read16(a) ^ 0x8000) - 0x8000) & 0xFFFFFFFF
+            }
+            cyc := cpu_cyc + tm_data[here | ((a >> 24) & 15)]
+        } elif op == 40 {                                           # STM, PUSH
+            alloc rn := (w >> 21) & 31
+            alloc b := reg[rn]
+            alloc i := w >> 32
+            alloc a := (b + (i & 255) - 64) & 0xFFFFFFFC
+            alloc n := (i >> 16) & 31
+            alloc list := code_ctl[(at - 1) & 131071]
+            alloc o := a & 0x7FFC
+            if (a >> 24) == 3 and o + (n << 2) <= 0x8000 {
+                alloc last := (o + (n << 2) - 1) >> 5
+                alloc p := o >> 5
+                loop p <= last {
+                    if code_ram[p & 1023] != 0 { code_changed(p) }
+                    p += 1
+                }
+                loop n > 0 {
+                    alloc v := reg[list & 15]
+                    iwram[o] := v & 255
+                    iwram[o + 1] := (v >> 8) & 255
+                    iwram[o + 2] := (v >> 16) & 255
+                    iwram[o + 3] := (v >> 24) & 255
+                    list := list >> 4
+                    o += 4
+                    n -= 1
+                }
+            } else {
+                cpu_cyc := cyc + timing_block_more((a >> 24) & 15, n)
+                cpu_pc := base + ((at - 1) << shift)
+                loop n > 0 {
+                    write32(a, reg[list & 15])
+                    a := (a + 4) & 0xFFFFFFFF
+                    list := list >> 4
+                    n -= 1
+                }
+                cyc := cpu_cyc
+                until := run_limit()
+            }
+            reg[rn] := (b + ((i >> 8) & 255) - 64) & 0xFFFFFFFF
+        } elif op == 41 {                                           # LDM, POP
+            alloc rn := (w >> 21) & 31
+            alloc b := reg[rn]
+            alloc i := w >> 32
+            alloc a := (b + (i & 255) - 64) & 0xFFFFFFFC
+            alloc n := (i >> 16) & 31
+            alloc with_pc := (i >> 24) & 1
+            alloc list := code_ctl[(at - 1) & 131071]
+            alloc o := a & 0x7FFC
+            alloc target := 0
+            alloc move := ((i >> 8) & 255) - 64
+            if move != 0 { reg[rn] := (b + move) & 0xFFFFFFFF }
+            if (a >> 24) == 3 and o + (n << 2) + 4 <= 0x8000 {
+                loop n > 0 {
+                    reg[list & 15] := iwram[o] | (iwram[o + 1] << 8) | (iwram[o + 2] << 16) | (iwram[o + 3] << 24)
+                    list := list >> 4
+                    o += 4
+                    n -= 1
+                }
+                if with_pc != 0 {
+                    target := iwram[o] | (iwram[o + 1] << 8) | (iwram[o + 2] << 16) | (iwram[o + 3] << 24)
+                }
+            } else {
+                cpu_cyc := cyc + timing_block_more((a >> 24) & 15, n + with_pc)
+                cpu_pc := base + ((at - 1) << shift)
+                loop n > 0 {
+                    reg[list & 15] := read32(a)
+                    a := (a + 4) & 0xFFFFFFFF
+                    list := list >> 4
+                    n -= 1
+                }
+                if with_pc != 0 { target := read32(a) }
+                cyc := cpu_cyc
+            }
+            if with_pc != 0 {
+                if shift == 1 { target &= 0xFFFFFFFE } else { target &= 0xFFFFFFFC }
+                at := code_enter(target)
+                cyc += enter_cost
+                if at < 0 { until := 0 }
+                base := enter_base
+                here := enter_wait
+            }
+        } elif op == 42 {                                           # ANDS, TST
+            fn := reg[(w >> 21) & 31] & reg[(w >> 26) & 31]
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 43 {                                           # ORRS
+            fn := reg[(w >> 21) & 31] | reg[(w >> 26) & 31]
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 44 {                                           # EORS, TEQ
+            fn := reg[(w >> 21) & 31] ^ reg[(w >> 26) & 31]
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 45 {                                           # BICS
+            fn := reg[(w >> 21) & 31] & (reg[(w >> 26) & 31] ^ 0xFFFFFFFF)
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 46 {                                           # MVNS
+            fn := reg[(w >> 21) & 31] ^ 0xFFFFFFFF
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 47 {                                           # NEGS
+            alloc x := reg[(w >> 21) & 31]
+            fn := (0 - x) & 0xFFFFFFFF
+            fz := fn
+            fc := 0
+            if x == 0 { fc := 1 }
+            fv := x & fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 48 {                                           # MULS (THUMB)
+            alloc x := (reg[(w >> 21) & 31] ^ 0x80000000) - 0x80000000
+            alloc y := (reg[(w >> 26) & 31] ^ 0x80000000) - 0x80000000
+            fn := (x * y) & 0xFFFFFFFF
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+            if y < 0 { y := -1 - y }
+            alloc n := 4
+            if y < 256 { n := 1 } elif y < 65536 { n := 2 } elif y < 16777216 { n := 3 }
+            cyc += tm_idle[here | n]
+        } elif op == 49 {                                           # AND
+            reg[(w >> 16) & 31] := reg[(w >> 21) & 31] & (reg[(w >> 26) & 31] | ((w >> 32) & 0xFFFFFFFF))
+        } elif op == 50 {                                           # ORR
+            reg[(w >> 16) & 31] := reg[(w >> 21) & 31] | reg[(w >> 26) & 31] | ((w >> 32) & 0xFFFFFFFF)
+        } elif op == 51 {                                           # EOR
+            reg[(w >> 16) & 31] := reg[(w >> 21) & 31] ^ (reg[(w >> 26) & 31] | ((w >> 32) & 0xFFFFFFFF))
+        } elif op == 52 {                                           # BIC
+            reg[(w >> 16) & 31] := reg[(w >> 21) & 31] & ((reg[(w >> 26) & 31] | ((w >> 32) & 0xFFFFFFFF)) ^ 0xFFFFFFFF)
+        } elif op == 53 {                                           # MVN
+            reg[(w >> 16) & 31] := reg[(w >> 26) & 31] ^ 0xFFFFFFFF
+        } elif op == 54 {                                           # SUB
+            reg[(w >> 16) & 31] := (reg[(w >> 21) & 31] - reg[(w >> 26) & 31]) & 0xFFFFFFFF
+        } elif op == 55 {                                           # RSB
+            reg[(w >> 16) & 31] := (reg[(w >> 26) & 31] + (w >> 32) - reg[(w >> 21) & 31]) & 0xFFFFFFFF
+        } elif op == 56 {                                           # MOV rd, rn LSL #1..31
+            reg[(w >> 16) & 31] := (reg[(w >> 21) & 31] << ((w >> 32) & 31)) & 0xFFFFFFFF
+        } elif op == 57 {                                           # MOV rd, rn LSR #1..32
+            reg[(w >> 16) & 31] := reg[(w >> 21) & 31] >> ((w >> 32) & 63)
+        } elif op == 58 {                                           # MOV rd, rn ASR #1..32
+            reg[(w >> 16) & 31] := (((reg[(w >> 21) & 31] ^ 0x80000000) - 0x80000000) >> ((w >> 32) & 63)) & 0xFFFFFFFF
+        } elif op == 59 {                                           # ADD rd, rn, rm LSL #1..31
+            reg[(w >> 16) & 31] := (reg[(w >> 21) & 31] + ((reg[(w >> 26) & 31] << ((w >> 32) & 31)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        } elif op == 60 {                                           # ANDS #imm, TST #imm
+            alloc y := (w >> 32) & 0xFFFFFFFF
+            fn := reg[(w >> 21) & 31] & y
+            fz := fn
+            if ((w >> 26) & 31) != 0 { fc := y >> 31 }
+            reg[(w >> 16) & 31] := fn
+        } elif op == 61 {                                           # LSLS by a register
+            alloc n := reg[(w >> 26) & 31] & 255
+            fn := reg[(w >> 21) & 31]
+            if n != 0 {
+                if n > 32 { n := 33 }
+                alloc x := fn << n
+                fn := x & 0xFFFFFFFF
+                fc := (x >> 32) & 1
+            }
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 62 {                                           # LSRS by a register
+            alloc n := reg[(w >> 26) & 31] & 255
+            fn := reg[(w >> 21) & 31]
+            if n != 0 {
+                if n > 32 { n := 33 }
+                fc := ((fn << 1) >> n) & 1
+                fn := fn >> n
+            }
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 63 {                                           # ASRS by a register
+            alloc n := reg[(w >> 26) & 31] & 255
+            fn := reg[(w >> 21) & 31]
+            if n != 0 {
+                if n > 32 { n := 32 }
+                alloc x := (fn ^ 0x80000000) - 0x80000000
+                fc := ((x << 1) >> n) & 1
+                fn := (x >> n) & 0xFFFFFFFF
+            }
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 64 {                                           # RORS by a register
+            alloc n := reg[(w >> 26) & 31] & 255
+            fn := reg[(w >> 21) & 31]
+            if n != 0 {
+                n &= 31
+                fn := ((fn >> n) | (fn << (32 - n))) & 0xFFFFFFFF
+                fc := fn >> 31
+            }
+            fz := fn
+            reg[(w >> 16) & 31] := fn
+        } elif op == 65 {                                           # ADCS
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := reg[(w >> 26) & 31]
+            alloc s := x + y + fc
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := (s >> 32) & 1
+            fv := (x ^ fn) & (y ^ fn)
+            reg[(w >> 16) & 31] := fn
+        } elif op == 66 {                                           # SBCS
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := reg[(w >> 26) & 31]
+            alloc s := x - y - 1 + fc
+            fn := s & 0xFFFFFFFF
+            fz := fn
+            fc := ((s >> 32) & 1) ^ 1
+            fv := (x ^ y) & (x ^ fn)
+            reg[(w >> 16) & 31] := fn
+        } elif op == 67 {                                           # any other ARM operation
+            alloc ctl := code_ctl[(at - 1) & 131071]
+            alloc x := reg[(w >> 21) & 31]
+            alloc y := reg[(w >> 26) & 31]
+            alloc how := (ctl >> 8) & 15
+            alloc n := ctl & 63
+            alloc c := fc
+            if how == 6 {
+                n := reg[ctl & 15] & 255
+                how := (ctl >> 17) & 3
+                if n == 0 { how := 5 }
+                elif how == 3 {
+                    n &= 31
+                    if n == 0 { n := 32 }
+                }
+                elif n > 32 {
+                    n := 33
+                    if how == 2 { n := 32 }
+                }
+            }
+            if how == 0 {
+                y := y << n
+                c := (y >> 32) & 1
+                y &= 0xFFFFFFFF
+            } elif how == 1 {
+                c := ((y << 1) >> n) & 1
+                y := y >> n
+            } elif how == 2 {
+                y := (y ^ 0x80000000) - 0x80000000
+                c := ((y << 1) >> n) & 1
+                y := (y >> n) & 0xFFFFFFFF
+            } elif how == 3 {
+                y := ((y >> n) | (y << (32 - n))) & 0xFFFFFFFF
+                c := y >> 31
+            } elif how == 4 {
+                c := y & 1
+                y := (y >> 1) | (fc << 31)
+            } else {
+                y := (y + (w >> 32)) & 0xFFFFFFFF
+                if (ctl & 0x200000) != 0 { c := y >> 31 }
+            }
+            alloc todo := (ctl >> 12) & 15
+            alloc v := 0
+            alloc sums := 0             # 1: x + y, 2: x - y, 3: y - x
+            if todo == 0 or todo == 8 { v := x & y }
+            elif todo == 1 or todo == 9 { v := x ^ y }
+            elif todo == 2 or todo == 10 { v := x - y sums := 2 }
+            elif todo == 3 { v := y - x sums := 3 }
+            elif todo == 4 or todo == 11 { v := x + y sums := 1 }
+            elif todo == 5 { v := x + y + fc sums := 1 }
+            elif todo == 6 { v := x - y - 1 + fc sums := 2 }
+            elif todo == 7 { v := y - x - 1 + fc sums := 3 }
+            elif todo == 12 { v := x | y }
+            elif todo == 13 { v := y }
+            elif todo == 14 { v := x & (y ^ 0xFFFFFFFF) }
+            else { v := y ^ 0xFFFFFFFF }
+            if (ctl & 0x10000) != 0 {
+                fn := v & 0xFFFFFFFF
+                fz := fn
+                if sums == 0 { fc := c }
+                elif sums == 1 {
+                    fc := (v >> 32) & 1
+                    fv := (x ^ fn) & (y ^ fn)
+                } else {
+                    fc := ((v >> 32) & 1) ^ 1
+                    if sums == 2 { fv := (x ^ y) & (x ^ fn) } else { fv := (x ^ y) & (y ^ fn) }
+                }
+            }
+            reg[(w >> 16) & 31] := v & 0xFFFFFFFF
+        } elif op == 68 {                                           # LDR and STR with an index or a moving base
+            alloc ctl := code_ctl[(at - 1) & 131071]
+            alloc rn := (w >> 21) & 31
+            alloc rd := (w >> 16) & 31
+            alloc b := reg[rn]
+            alloc off := reg[(w >> 26) & 31]
+            alloc how := (ctl >> 4) & 15
+            alloc n := (ctl >> 8) & 63
+            if how == 5 { off += w >> 32 }
+            elif how == 0 { off := (off << n) & 0xFFFFFFFF }
+            elif how == 1 { off := off >> n }
+            elif how == 2 { off := ((off ^ 0x80000000) - 0x80000000) >> n }
+            elif how == 3 { off := ((off >> n) | (off << (32 - n))) & 0xFFFFFFFF }
+            else { off := (off >> 1) | (fc << 31) }
+            if (ctl & 0x10000) != 0 { off := -off }
+            alloc moved := (b + off) & 0xFFFFFFFF
+            alloc a := b
+            if (ctl & 0x20000) != 0 { a := moved }
+            alloc region := (a >> 24) & 15
+            alloc kind := ctl & 15
+            cpu_cyc := cyc
+            cpu_pc := base + ((at - 1) << shift)
+            if kind < 5 {
+                alloc v := 0
+                if kind == 0 {
+                    v := cpu_read32_rot(a)
+                    region |= 0x100
+                }
+                elif kind == 1 { v := read8(a) }
+                elif kind == 2 { v := cpu_read16_rot(a) }
+                elif kind == 3 { v := cpu_read_sb(a) }
+                else { v := cpu_read_sh(a) }
+                if (ctl & 0x40000) != 0 { reg[rn] := moved }
+                reg[rd] := v
+                cyc := cpu_cyc + tm_data[here | region]
+            } else {
+                alloc v := reg[rd]
+                if kind == 5 {
+                    write32(a, v)
+                    region |= 0x100
+                }
+                elif kind == 6 { write8(a, v & 255) }
+                else { write16(a, v & 0xFFFF) }
+                if (ctl & 0x40000) != 0 { reg[rn] := moved }
+                cyc := cpu_cyc + tm_data[0x200 | here | region]
+                until := run_limit()
+            }
+        } elif op == 69 {                                           # MUL, MLA and the long ones (ARM)
+            alloc ctl := code_ctl[(at - 1) & 131071]
+            alloc rd := (w >> 16) & 31
+            alloc rn := (w >> 21) & 31
+            alloc todo := (ctl >> 8) & 15        # bit 0 flags, 1 add, 2 signed, 3 long
+            alloc y := reg[ctl & 15]
+            alloc z := (y ^ 0x80000000) - 0x80000000
+            alloc n := 4
+            alloc size := z
+            if size < 0 and (todo & 12) != 8 { size := -1 - size } elif size < 0 { size := y }
+            if size < 256 { n := 1 } elif size < 65536 { n := 2 } elif size < 16777216 { n := 3 }
+            alloc x := reg[(w >> 26) & 31]
+            if todo < 8 {
+                alloc v := (((x ^ 0x80000000) - 0x80000000) * z) & 0xFFFFFFFF
+                if (todo & 2) != 0 {
+                    v := (v + reg[rn]) & 0xFFFFFFFF
+                    n += 1
+                }
+                reg[rd] := v
+                if (todo & 1) != 0 {
+                    fn := v
+                    fz := v
+                }
+            } else {
+                alloc low := 0
+                alloc high := 0
+                if (todo & 4) != 0 {
+                    alloc v := ((x ^ 0x80000000) - 0x80000000) * z
+                    low := v & 0xFFFFFFFF
+                    high := (v >> 32) & 0xFFFFFFFF
+                } else {
+                    alloc upper := x * (y >> 16)
+                    alloc v := x * (y & 0xFFFF) + ((upper & 0xFFFF) << 16)
+                    low := v & 0xFFFFFFFF
+                    high := (upper >> 16) + (v >> 32)
+                }
+                n += 1
+                if (todo & 2) != 0 {
+                    low += reg[rn]
+                    high := (high + reg[rd] + (low >> 32)) & 0xFFFFFFFF
+                    low &= 0xFFFFFFFF
+                    n += 1
+                }
+                reg[rn] := low
+                reg[rd] := high
+                if (todo & 1) != 0 {
+                    fn := high
+                    fz := high | low
+                }
+            }
+            cyc += tm_idle[here | n]
+        } elif op == 70 or op == 71 {                               # B out of the page, and waiting loops
+            alloc cond := (w >> 26) & 31
+            alloc ok := true
+            if cond == 0 { ok := fz == 0 }
+            elif cond == 1 { ok := fz != 0 }
+            elif cond == 2 { ok := fc != 0 }
+            elif cond == 3 { ok := fc == 0 }
+            elif cond == 4 { ok := (fn & 0x80000000) != 0 }
+            elif cond == 5 { ok := (fn & 0x80000000) == 0 }
+            elif cond == 6 { ok := (fv & 0x80000000) != 0 }
+            elif cond == 7 { ok := (fv & 0x80000000) == 0 }
+            elif cond == 8 { ok := fc != 0 and fz != 0 }
+            elif cond == 9 { ok := fc == 0 or fz == 0 }
+            elif cond == 10 { ok := ((fn ^ fv) & 0x80000000) == 0 }
+            elif cond == 11 { ok := ((fn ^ fv) & 0x80000000) != 0 }
+            elif cond == 12 { ok := fz != 0 and ((fn ^ fv) & 0x80000000) == 0 }
+            elif cond == 13 { ok := fz == 0 or ((fn ^ fv) & 0x80000000) != 0 }
+            if ok {
+                if op == 70 {
+                    at := code_enter((w >> 32) & 0xFFFFFFFF)
+                    cyc += enter_cost
+                    if at < 0 { until := 0 }
+                    base := enter_base
+                    here := enter_wait
+                } else {
+                    cyc += (w >> 16) & 255
+                    at += w >> 32
+                    if idle_no { idle_no := false } elif cyc < until { cyc := until }
+                }
+            }
+        } elif op == 72 {                                           # LDR rd, [rn, rm LSL #n]
+            alloc a := (reg[(w >> 21) & 31] + ((reg[(w >> 26) & 31] << ((w >> 32) & 31)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            cpu_cyc := cyc
+            cpu_pc := base + ((at - 1) << shift)
+            reg[(w >> 16) & 31] := cpu_read32_rot(a)
+            cyc := cpu_cyc + tm_data[0x100 | here | ((a >> 24) & 15)]
+        } elif op == 75 {                                           # the rest
+            cpu_pc := base + ((at - 1) << shift)
+            cpu_cyc := cyc - ((w >> 16) & 255)
+            flag_n := (fn >> 31) & 1
+            flag_z := 0
+            if fz == 0 { flag_z := 1 }
+            flag_c := fc
+            flag_v := (fv >> 31) & 1
+            if thumb_mode { exec_thumb() } else { exec_arm() }
+            cyc := cpu_cyc
+            fn := flag_n << 31
+            fz := 1 - flag_z
+            fc := flag_c
+            fv := flag_v << 31
+            until := run_limit()
+            at := code_enter(cpu_pc)
+            if at < 0 { until := 0 }
+            base := enter_base
+            shift := enter_shift
+            here := enter_wait
+        } elif op == 0 {
+            at -= 1
+            code_decode(at)
+        }
+    }
+
+    if at >= 0 { cpu_pc := base + (at << shift) }
+    cpu_cyc := cyc
+    flag_n := (fn >> 31) & 1
+    flag_z := 0
+    if fz == 0 { flag_z := 1 }
+    flag_c := fc
+    flag_v := (fv >> 31) & 1
 }
 
 # === Event-Driven Scheduler ==================================================
@@ -5830,6 +7663,10 @@ proc process_events() {
     }
 }
 
+proc irq_waits() {
+    return (reg_ime & 1) != 0 and not irq_disable and (reg_ie & reg_if) != 0
+}
+
 proc step_instruction() {
     if cpu_halted {
         if (reg_ie & reg_if) != 0 {
@@ -5843,9 +7680,8 @@ proc step_instruction() {
             return cpu_cyc - before_h
         }
     }
-    if (reg_ime & 1) != 0 and not irq_disable and (reg_ie & reg_if) != 0 {
-        cpu_enter_irq()
-    }
+    irq_check_pending := false
+    if irq_waits() { cpu_enter_irq() }
     alloc before := cpu_cyc
     if thumb_mode {
         exec_thumb()
@@ -5857,57 +7693,45 @@ proc step_instruction() {
     }
     if irq_check_pending {
         irq_check_pending := false
-        if (reg_ime & 1) != 0 and not irq_disable and (reg_ie & reg_if) != 0 {
-            cpu_enter_irq()
-        }
+        if irq_waits() { cpu_enter_irq() }
     }
     return cpu_cyc - before
+}
+
+# The moment when the picture is complete, which is where a frame ends: a
+# program that reads the buttons at the start of the blank then gets the ones
+# that were set just before this frame. If that moment has only just passed, or
+# comes within half a frame, it is the next one.
+proc frame_end_cyc() {
+    alloc line := ppu_vcount
+    alloc gone := line * CYCLES_SCANLINE + CYCLES_SCANLINE - (ppu_next_cyc - cpu_cyc)
+    if not ppu_in_hblank { gone := line * CYCLES_SCANLINE + CYCLES_HDRAW - (ppu_next_cyc - cpu_cyc) }
+    alloc left := SCANLINES_VISIBLE * CYCLES_SCANLINE - gone
+    if left < CYCLES_FRAME // 2 { left += CYCLES_FRAME }
+    return cpu_cyc + left
 }
 
 proc step_frame_opts(render_video, render_audio) {
     opt_render_video := not (not render_video)
     opt_render_audio := not (not render_audio)
     audio_len := 0
-    alloc frame_end := cpu_cyc + CYCLES_FRAME
-    loop cpu_cyc < frame_end {
-        alloc target := next_event_cyc
-        if target > frame_end {
-            target := frame_end
-        }
+    run_end := frame_end_cyc()
+    loop cpu_cyc < run_end {
         if cpu_halted {
             if (reg_ie & reg_if) != 0 {
                 cpu_halted := false
             } else {
-                if target > cpu_cyc {
-                    cpu_cyc := target
-                }
+                alloc target := next_event_cyc
+                if target > run_end { target := run_end }
+                if target > cpu_cyc { cpu_cyc := target }
             }
         }
         if not cpu_halted {
-            if (reg_ime & 1) != 0 and not irq_disable and (reg_ie & reg_if) != 0 {
-                cpu_enter_irq()
-            }
-            loop cpu_cyc < target {
-                if cpu_halted {
-                    break
-                }
-                if thumb_mode {
-                    exec_thumb()
-                } else {
-                    exec_arm()
-                }
-                if next_event_cyc < target {
-                    target := next_event_cyc
-                }
-                if irq_check_pending {
-                    irq_check_pending := false
-                    if (reg_ime & 1) != 0 and not irq_disable and (reg_ie & reg_if) != 0 {
-                        cpu_enter_irq()
-                    }
-                }
-            }
+            irq_check_pending := false
+            if irq_waits() { cpu_enter_irq() }
+            cpu_run()
         }
-        process_events()
+        if cpu_cyc >= next_event_cyc { process_events() }
     }
     apu_sync()
     opt_render_video := true
@@ -5960,7 +7784,7 @@ proc reset() {
 
     # Reset CPU registers & banks.
     i := 0
-    loop i < 16 { reg[i] := 0 i += 1 }
+    loop i < 32 { reg[i] := 0 i += 1 }
     i := 0
     loop i < 7 { bank_usr[i] := 0 bank_fiq[i] := 0 i += 1 }
     bank_irq[0] := 0 bank_irq[1] := 0
@@ -5975,7 +7799,6 @@ proc reset() {
     cpu_halted := false
     cpu_cyc := 0
     irq_check_pending := false
-    last_open_bus := 0
 
     if use_real_bios {
         cpu_mode := 0x13
@@ -6100,6 +7923,8 @@ proc reset() {
     rtc_sio_out := 0
     rtc_status := 0x40
 
+    timing_rebuild()
+    code_drop_all()
     rebuild_palettes()
     reschedule()
 }
@@ -6321,7 +8146,7 @@ proc save_state() {
     ss_put_bool(hdr, cpu_halted)
     ss_put_i64(hdr, cpu_cyc)
     ss_put_u32(hdr, bios_last_read)
-    ss_put_u32(hdr, last_open_bus)
+    ss_put_u32(hdr, open_bus())
 
     # Interrupts & system
     ss_put_u16(hdr, reg_ie)
@@ -6539,7 +8364,7 @@ proc load_state(state_bytes) {
     cpu_halted := data[pos] != 0 pos += 1
     cpu_cyc := ss_get_i64(data, pos) pos += 8
     bios_last_read := ss_get_u32(data, pos) pos += 4
-    last_open_bus := ss_get_u32(data, pos) pos += 4
+    pos += 4                       # what an unmapped read found; made up when needed now
     cpu_branched := false
     irq_check_pending := false
 
@@ -6794,6 +8619,8 @@ proc load_state(state_bytes) {
     if ch3_period <= 0 { ch3_period := 8 }
     if ch4_period <= 0 { ch4_period := 32 }
 
+    timing_rebuild()
+    code_drop_all()
     rebuild_palettes()
     reschedule()
     return true
@@ -6842,7 +8669,7 @@ proc crc32_audio() {
 }
 
 proc get_regs() {
-    return reg[:]
+    return reg[0:16]
 }
 
 proc get_pc() {
