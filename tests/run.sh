@@ -34,6 +34,7 @@ BESIDE=(
     regression
     sound
     shell
+    unix
     tools
     http
     db

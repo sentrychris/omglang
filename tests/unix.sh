@@ -1,0 +1,91 @@
+#!/bin/bash
+# The commands of OMG OS (tools/unix): ls, cp, grep and so on.
+#
+# Each file tests/unix/NAME.sh is a script that uses them, and NAME.expected
+# is what it printed with the commands of a GNU system (coreutils 9.4, grep
+# 3.11). It runs here with ours, in a directory of its own. What goes to
+# stderr is not compared: the words are different on purpose.
+#
+#   tests/unix.sh --system NAME...
+#
+# runs scripts with the commands of this machine instead and writes what
+# they say to NAME.expected. Look at the difference before you keep it.
+#
+# A script removes and moves only what it made itself, by names inside its
+# directory. That rm refuses / and the like is tested without rm: stay.omg
+# asks the proc that decides it.
+#
+# Linux only, like OMG OS programs.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+cd "$REPO_ROOT"
+
+# ux_run <name> <PATH>: run a script, print what it says
+ux_run() {
+    local at="$UX/at/$1"
+    mkdir -p "$at"
+    (cd "$at" && env -i PATH="$2" HOME="$at" TZ=UTC LC_ALL=C.UTF-8 /bin/bash --norc "$REPO_ROOT/tests/unix/$1.sh" 2>/dev/null)
+}
+
+# Dates for when.omg: ones that anybody types, the hours that the clocks of
+# a zone skip or show twice, and what is none.
+UX_DATES=(
+    2001-02-03 "2001-02-03 04:05" 2001-02-03T04:05:06 "2001-02-03 04:05:06.789" "2001-02-03 04:05Z" "2001-02-03 04:05 +0100"
+    "2001-02-03 04:05:06-05:30" 1970-01-01 1969-12-31T23:59:59 @0 @981173106 @981173106.5 @-86400 2000-02-29 2038-01-19T03:14:08
+    "2026-07-01 12:00" "2026-03-29 01:59:59" "2026-03-29 03:00" "2026-10-25 01:30" "2026-10-25 03:00" "2026-11-01 00:30"
+    "2026-11-01 03:00" "2026-04-05 03:00" "2026-10-04 03:00" 2001-02-29 2001-13-01 "2001-02-03 24:00" "2001-02-03 04:60" 2001-02 hello "2001-02-03 hello"
+)
+
+if [ "${1:-}" = "--system" ]; then
+    shift
+    UX=$(mktemp -d)
+    if [ "$*" = when ]; then
+        for zone in UTC Europe/Berlin America/New_York Asia/Kolkata Australia/Lord_Howe; do
+            for text in "${UX_DATES[@]}"; do
+                echo "$zone $text: $(TZ="$zone" date -d "$text" +%s%3N 2>/dev/null || echo no)" | sed 's/: 0*\([0-9]\)/: \1/'
+            done
+        done > tests/unix/when.expected
+        exit 0
+    fi
+    for name in "$@"; do
+        ux_run "$name" /usr/bin:/bin > "tests/unix/$name.expected"
+    done
+    exit 0
+fi
+
+require_native_toolchain
+UX="$TMPDIR_TEST/unix"
+
+section "The commands of OMG OS (tools/unix)"
+
+if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
+    echo "  - skipped (Linux only)"
+    exit 0
+fi
+
+mkdir -p "$UX/bin" "$UX/at/stay"
+ux_wrong=""
+for source in tools/unix/*.omg; do
+    name=$(basename "$source" .omg)
+    said=$("$OMG_NATIVE" --check "$source" 2>&1; "$OMG_NATIVE" --build "$source" "$UX/bin/$name" 2>&1 >/dev/null)
+    [ -z "$said" ] || ux_wrong="$ux_wrong$name: $said"$'\n'
+done
+assert_eq "all of them compile, and omg --check finds nothing wrong" "" "$ux_wrong"
+
+assert_eq "rm refuses to remove everything, or the place where you are" "asked" \
+    "$(cd "$UX/at/stay" && "$OMG_NATIVE" "$REPO_ROOT/tests/unix/stay.omg" 2>&1)"
+
+"$OMG_NATIVE" tests/unix/when.omg "${UX_DATES[@]}" > "$UX/when.out" 2>&1
+assert_eq "dates, in five time zones, as date -d reads them" "" "$(diff tests/unix/when.expected "$UX/when.out" | head -n 20)"
+
+for script in tests/unix/*.sh; do
+    name=$(basename "$script" .sh)
+    # only ours: a command that is missing must not be the system's
+    ux_run "$name" "$UX/bin" > "$UX/$name.out"
+    if cmp -s "$UX/$name.out" "tests/unix/$name.expected"; then
+        pass "$name"
+    else
+        fail "$name" "$(diff "tests/unix/$name.expected" "$UX/$name.out" | head -n 20)"
+    fi
+done

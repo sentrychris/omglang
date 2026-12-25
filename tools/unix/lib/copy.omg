@@ -1,0 +1,311 @@
+;;;omg
+
+# tools/unix/lib/copy.omg: copying and removing trees, for cp, mv and rm
+
+import "cmd.omg" as cmd
+import "links.omg" as links
+
+alloc PIECE := 1048576
+
+# How copies are made: keep (mode, time and owner), force, links (as links,
+# not what they lead to), say (a proc that is told every copy). `made` are
+# the links of this run, and `instead` the names that messages use for a
+# copy that has a passing name: [passing, real].
+alloc st := {keep: false, force: false, links: true, say: none, made: {}, instead: none}
+
+proc shown(path) {
+    if st.instead == none { return path }
+    alloc [passing, real] := st.instead
+    return path[:length(passing)] == passing ? real + path[length(passing):] : path
+}
+
+proc failed(from, to, why) {
+    cmd.complain(f"cannot copy '{from}' to '{shown(to)}': {why}")
+    return false
+}
+
+# Are both one file, under one name or two? What has no number, as the
+# files in /proc on OMG OS, is never taken for another.
+proc same(a, b) {
+    return a.inode != 0 and a.dev == b.dev and a.inode == b.inode
+}
+
+# Run `make`, which creates something, so that nobody else can open it. It
+# gets its permissions when it is finished: before that it could be read
+# by those who may not read what it is a copy of.
+proc closed(make) {
+    alloc old := umask(63)
+    try {
+        return make()
+    } finally {
+        umask(old)
+    }
+}
+
+# Give a copy the rights of what it was made from: all of them and the
+# owner with `keep`, otherwise those that new files may have.
+proc rights(to, about, fresh) {
+    if not st.keep {
+        if fresh { allow(to, about.mode & 511 & (511 - mask())) }
+        return none
+    }
+    alloc now := cmd.info(to, true)
+    alloc most := 4095
+    if now != none and (now.uid != about.uid or now.gid != about.gid) {
+        try {
+            file_set_owner(to, about.uid, about.gid)
+        } except e {
+            # Only root may give files away. A program that runs as its owner
+            # must not become one that runs as somebody else.
+            most := 1023
+            try { file_set_owner(to, -1, about.gid) } except e2 { }
+        }
+    }
+    allow(to, about.mode & most)
+    file_set_mtime(to, about.mtime)
+    return none
+}
+
+# A disk with FAT has no rights to keep, and Linux says so for some. The copy
+# is whole all the same.
+proc allow(path, mode) {
+    try { chmod(path, mode) } except e {
+        if cmd.errno(e) != 1 and cmd.errno(e) != 95 { raise(f"{e}") }
+    }
+    return none
+}
+
+# Copies one file. Returns whether it worked.
+proc file(from, to, about) {
+    alloc there := cmd.info(to, true)
+    if there != none and there.kind == "dir" {
+        cmd.complain(f"cannot overwrite directory '{shown(to)}' with a file")
+        return false
+    }
+    # Opening a file to write empties it. When both are the same file that
+    # would be the end of it.
+    if there != none and same(there, about) {
+        cmd.complain(f"'{from}' and '{shown(to)}' are the same file")
+        return false
+    }
+    # What a link leads to is written. Not where it leads to nothing, and not
+    # when it came with this copy: then somebody else has chosen the place.
+    if has_key(st.made, to) or (there == none and cmd.info(to, false) != none) {
+        return failed(from, to, "it is a link that leads somewhere else")
+    }
+    try {
+        alloc in_ := file_open(from, "rb")
+        alloc out := none
+        alloc fresh := there == none
+        try {
+            try {
+                out := fresh ? closed(proc() { return file_open(to, "wb") }) : file_open(to, "wb")
+            } except e {
+                if not st.force or fresh { raise(f"{e}") }
+                file_remove(to)
+                fresh := true
+                out := closed(proc() { return file_open(to, "wb") })
+            }
+            loop true {
+                alloc b := tcp_read(in_, PIECE)
+                if length(b) == 0 { break }
+                cmd.write_all(out, b)
+            }
+        } finally {
+            file_close(in_)
+            if out != none { file_close(out) }
+        }
+        rights(to, about, fresh)
+    } except e {
+        return failed(from, to, cmd.why(e))
+    }
+    return true
+}
+
+# Makes a link that leads where another one does.
+proc link(from, to, about) {
+    try {
+        alloc there := cmd.info(to, false)
+        if there != none {
+            if there.kind == "dir" {
+                cmd.complain(f"cannot overwrite directory '{shown(to)}' with a link")
+                return false
+            }
+            if same(there, about) {
+                cmd.complain(f"'{from}' and '{shown(to)}' are the same file")
+                return false
+            }
+            file_remove(to)
+        }
+        make_link(link_target(from), to)
+        st.made[to] := true
+        if st.keep {
+            try { file_set_owner(to, about.uid, about.gid) } except e { }
+        }
+    } except e {
+        return failed(from, to, cmd.why(e))
+    }
+    return true
+}
+
+alloc known := {mask: -1}
+
+# Which permissions new files do not get.
+proc mask() {
+    if known.mask < 0 {
+        known.mask := umask(18)
+        umask(known.mask)
+    }
+    return known.mask
+}
+
+# Copies whatever is at `from`, a directory with all that is in it.
+proc tree(from, to, about) {
+    if about.kind != "dir" {
+        if about.kind != "file" and about.kind != "link" {
+            cmd.complain(f"cannot copy '{from}': it is not a file")
+            return false
+        }
+        if not (about.kind == "link" ? link(from, to, about) : file(from, to, about)) { return false }
+        if st.say != none { st.say(from, to) }
+        return true
+    }
+    # A link to a directory is in the way too: what comes would go elsewhere.
+    alloc there := cmd.info(to, false)
+    if there != none and there.kind != "dir" {
+        cmd.complain(f"cannot overwrite '{shown(to)}' with a directory")
+        return false
+    }
+    alloc good := true
+    try {
+        # what is in it is read first: the copy may be made inside
+        alloc names := read_dir(from)
+        if there == none { closed(proc() { return make_dir(to) }) }
+        if st.say != none { st.say(from, to) }
+        for name in names {
+            alloc inner := cmd.under(from, name)
+            alloc what := cmd.info(inner, not st.links)
+            if what == none { what := cmd.info(inner, false) }
+            if what == none { continue }
+            if not tree(inner, cmd.under(to, name), what) { good := false }
+        }
+        rights(to, about, there == none)       # after all that was put into it
+    } except e {
+        cmd.complain(f"cannot copy '{from}': {cmd.why(e)}")
+        return false
+    }
+    return good
+}
+
+# Another name for something at `to`, on the same disk, where nothing is.
+proc passing(to) {
+    loop to != "/" and to[length(to) - 1] == "/" { to := to[:length(to) - 1] }
+    alloc dir := to[:length(to) - length(cmd.base(to))]
+    loop true {
+        alloc name := dir + ".mv-" + list_join([f"{b}" for b in random_bytes(6)], "")
+        if cmd.info(name, false) == none { return name }
+    }
+}
+
+# To another disk: a copy under a passing name, which gets the right one
+# when it is whole, and only then the first is removed. So nothing is lost
+# when the disk is full or the power goes, and what was at `to` is replaced
+# and not written into: it can be a link to something else.
+proc move_over(from, to, about) {
+    alloc there := cmd.info(to, false)
+    if there != none and there.kind == "dir" and length(read_dir(to)) > 0 {
+        return failed(from, to, "Directory not empty")
+    }
+    alloc name := passing(to)
+    st.keep := true
+    st.instead := [name, to]
+    alloc good := tree(from, name, about)
+    if good {
+        try {
+            file_rename(name, to)
+        } except e {
+            good := failed(from, to, cmd.why(e))
+        }
+    }
+    if not good {
+        alloc rest := cmd.info(name, false)
+        if rest != none { remove(name, rest, none, none) }
+    }
+    st.instead := none
+    return good and remove(from, about, none, none)
+}
+
+# The path without links. With `itself` a link at its end stays one.
+proc place(path, itself) {
+    alloc whole := cmd.whole_path(path)
+    if itself and whole != "/" {
+        alloc last := cmd.base(whole)
+        alloc above := place(whole[:length(whole) - length(last)], false)
+        return above == "/" ? above + last : above + "/" + last
+    }
+    return links.real(path, "") ?? whole
+}
+
+# Is `inner` the directory `outer`, or somewhere below it?
+proc is_below(inner, outer) {
+    return below(place(inner, false), place(outer, false))
+}
+
+proc below(a, b) {
+    if a == b or b == "/" { return true }
+    return length(a) > length(b) and a[:length(b) + 1] == b + "/"
+}
+
+# Why something must not be removed, whatever was typed, or "".
+proc must_stay(path) {
+    alloc last := cmd.base(path)
+    if last == "." or last == ".." { return "it is where you are, or above it" }
+    # Only with a slash at the end it is what a link leads to.
+    alloc whole := place(path, path[length(path) - 1] != "/")
+    if whole == "/" { return "that is everything" }
+    alloc about := cmd.info(whole, false)
+    if about != none and about.kind == "link" { return "" }
+    if below(place(current_dir, false), whole) { return "you are in it" }
+    return ""
+}
+
+# Removes whatever is at `path`. `each` is asked before every one, and told
+# with true after it.
+proc remove(path, about, asks, tells) {
+    if about.kind == "dir" {
+        if asks != none and not asks(path, about, false) { return true }
+        alloc good := true
+        try {
+            for name in read_dir(path) {
+                alloc inner := cmd.under(path, name)
+                alloc what := cmd.info(inner, false)
+                if what != none and not remove(inner, what, asks, tells) { good := false }
+            }
+        } except e {
+            cmd.complain(f"cannot remove '{path}': {cmd.why(e)}")
+            return false
+        }
+        if not good { return false }
+        if asks != none {
+            if length(read_dir(path)) > 0 { return true }          # something was kept
+            if not asks(path, about, true) { return true }
+        }
+        try {
+            remove_dir(path)
+        } except e {
+            cmd.complain(f"cannot remove '{path}': {cmd.why(e)}")
+            return false
+        }
+        if tells != none { tells(path, true) }
+        return true
+    }
+    if asks != none and not asks(path, about, true) { return true }
+    try {
+        file_remove(path)
+    } except e {
+        cmd.complain(f"cannot remove '{path}': {cmd.why(e)}")
+        return false
+    }
+    if tells != none { tells(path, false) }
+    return true
+}

@@ -12,9 +12,9 @@ cd "$REPO_ROOT"
 # === tools/test-all.omg ===================================================
 section "Tools: tools/test-all.omg"
 
-# It runs all 14 command-line tools against sample input and prints a
+# It runs all 13 command-line tools against sample input and prints a
 # summary line, using a cross-platform scratch directory that it cleans up.
-want="RESULTS: 14 passed, 0 failed (14 total)"
+want="RESULTS: 13 passed, 0 failed (13 total)"
 interp_out=$("$OMG_NATIVE" --vm tools/test-all.omg 2>&1 | tr -d '\r')
 assert_contains "every tool passes (interpreted)" "$want" "$interp_out"
 "$OMG_NATIVE" --build tools/test-all.omg "$TMPDIR_TEST/test-all" >/dev/null 2>&1

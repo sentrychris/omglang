@@ -1,45 +1,349 @@
 ;;;omg
 
-import "../lib/lib.omg" as lib
-
-# grep — print lines containing a literal substring.
+# grep: print the lines that fit an expression.
 #
-# Usage:  omg tools/grep.omg <pattern> <file> [file...]
-#         cat file | omg tools/grep.omg <pattern>     # bare → reads stdin
-#         cat file | omg tools/grep.omg <pattern> -   # `-` → reads stdin
-#
-# Output format:
-#   single file:   <lineno>:<line>
-#   multiple files: <path>:<lineno>:<line>
+# The options of POSIX, and the ones of GNU that people use every day: -r,
+# -w, -o, -A, -B, -C, -m, -h, -H, --include and --exclude. Expressions are
+# explained in lib/pattern.omg.
 
-if length(args) < 2 {
-    panic("usage: omg tools/grep.omg <pattern> [file...]")
+import "lib/cmd.omg" as cmd
+import "lib/pattern.omg" as pattern
+
+cmd.st.usage := "[-EFinvwxclLoqsrhHb] [-m N] [-A N] [-B N] [-C N] PATTERN [FILE...]"
+cmd.st.wrong := 2
+
+alloc LONG := {
+    "extended-regexp": "E", "fixed-strings": "F", "basic-regexp": "G", "ignore-case": "i",
+    "line-number": "n", "invert-match": "v", "word-regexp": "w", "line-regexp": "x",
+    "count": "c", "files-with-matches": "l", "files-without-match": "L", "only-matching": "o",
+    "quiet": "q", "silent": "q", "no-messages": "s", "recursive": "r", "no-filename": "h",
+    "with-filename": "H", "max-count": "m", "after-context": "A", "before-context": "B",
+    "context": "C", "regexp": "e", "file": "f", "byte-offset": "b", "text": "a",
+    "include": "1", "exclude": "2", "exclude-dir": "3", "color": "4", "colour": "4"
 }
 
-alloc pattern := args[1]
-alloc inputs := args[2:]
-if length(inputs) == 0 {
-    inputs := ["-"]
-}
-alloc multi := length(inputs) > 1
-for path in inputs {
-    alloc text := false
-    if path == "-" {
-        text := stdin_read()
-    } else {
-        text := read_file(path)
-    }
-    if text == false {
-        emit f"{path}: cannot read"
-    } else {
-        for j, line in lib.split_lines(text) {
-            if lib.contains(line, pattern) {
-                if multi {
-                    emit f"{path}:{j + 1}:{line}"
-                } else {
-                    emit f"{j + 1}:{line}"
+alloc st := {o: none, re: none, names: false, found: false, after: 0, before: 0, most: -1,
+             include: [], exclude: [], prune: [], printed: false}
+
+# -e and -f may be given more than once, and each of them adds patterns, so
+# their values are taken out of the arguments before the rest is read.
+proc read_patterns(words, texts) {
+    alloc rest := []
+    alloc given := false
+    alloc i := 0
+    loop i < length(words) {
+        alloc word := words[i]
+        i += 1
+        if word == "--" {
+            append(rest, word)
+            for w in words[i:] { append(rest, w) }
+            break
+        }
+        alloc kind := ""
+        alloc value := none
+        if length(word) > 9 and word[:9] == "--regexp=" { kind := "e"  value := word[9:] }
+        if length(word) > 7 and word[:7] == "--file=" { kind := "f"  value := word[7:] }
+        for name, letter in {"--include": "1", "--exclude": "2", "--exclude-dir": "3"} {
+            alloc n := length(name)
+            if word == name or (length(word) > n and word[:n + 1] == name + "=") {
+                kind := letter
+                if length(word) > n { value := word[n + 1:] }
+            }
+        }
+        if kind == "" and length(word) > 1 and word[0] == "-" and word[1] != "-" {
+            for k in 1..length(word) {
+                alloc c := word[k]
+                if c == "e" or c == "f" {
+                    kind := c
+                    if k > 1 { append(rest, word[:k]) }
+                    if k + 1 < length(word) { value := word[k + 1:] }
+                    break
+                }
+                if c in ["m", "A", "B", "C"] {
+                    if k + 1 == length(word) and i < length(words) {
+                        # its value is the next word, whatever that looks like
+                        append(rest, word)
+                        word := words[i]
+                        i += 1
+                    }
+                    break
                 }
             }
         }
+        if kind == "" {
+            append(rest, word)
+            continue
+        }
+        if value == none {
+            if i == length(words) { cmd.bad_usage(f"-{kind} needs a value") }
+            value := words[i]
+            i += 1
+        }
+        match kind {
+            case "1" { append(st.include, value) }
+            case "2" { append(st.exclude, value) }
+            case "3" { append(st.prune, value) }
+            case "e" {
+                given := true
+                add_lines(texts, string_bytes(value))
+            }
+            case "f" {
+                given := true
+                alloc all := cmd.all_of(value)
+                if all == none { exit(2) }
+                for l in cmd.lines_of(all) { append(texts, l) }
+            }
+        }
+    }
+    return [rest, given]
+}
+
+# Each line of a pattern is one of its own.
+proc add_lines(texts, bytes) {
+    alloc from := 0
+    for i, c in bytes {
+        if c == 10 {
+            append(texts, bytes[from:i])
+            from := i + 1
+        }
+    }
+    append(texts, bytes[from:])
+}
+
+# Does the name fit one of these patterns with * and ? in them?
+proc fits(name, globs) {
+    for g in globs {
+        if fits_glob(g, 0, name, 0) { return true }
+    }
+    return false
+}
+
+proc fits_glob(g, i, name, k) {
+    loop i < length(g) {
+        if g[i] == "*" {
+            loop i < length(g) and g[i] == "*" { i += 1 }
+            loop k <= length(name) {
+                if fits_glob(g, i, name, k) { return true }
+                k += 1
+            }
+            return false
+        }
+        if k == length(name) or (g[i] != "?" and g[i] != name[k]) { return false }
+        i += 1
+        k += 1
+    }
+    return k == length(name)
+}
+
+# === one file ===============================================================
+
+proc print_line(name, number, offset, line, mark) {
+    alloc o := st.o
+    alloc head := ""
+    if st.names { head := f"{name}{mark}" }
+    if o.n > 0 { head := head + f"{number}{mark}" }
+    if o.b > 0 { head := head + f"{offset}{mark}" }
+    if head != "" { cmd.text(head) }
+    cmd.line_of(line)
+}
+
+proc search(path) {
+    alloc o := st.o
+    alloc re := st.re
+    alloc name := path == "-" ? "(standard input)" : path
+    alloc h := none
+    try {
+        if path != "-" and is_dir(path) {
+            if o.s == 0 { cmd.complain(f"{path}: Is a directory") }
+            return none
+        }
+        h := path == "-" ? cmd.stdin() : file_open(path, "rb")
+    } except e {
+        if o.s == 0 { cmd.complain(f"{path}: {cmd.why(e)}") }
+        cmd.st.code := 2
+        return none
+    }
+    alloc quiet := o.q > 0 or o.l > 0 or o.L > 0
+    alloc plain := not quiet and o.c == 0
+    alloc want := o.v == 0
+    alloc number := 0                         # of the line
+    alloc offset := 0                         # of its first byte
+    alloc count := 0
+    alloc last := 0                           # the last line that was printed
+    alloc owed := 0                           # lines to print after a match
+    alloc before := []                        # [number, offset, line], the newest last
+    alloc binary := false
+    alloc held := to_bytes([])
+    alloc going := st.most != 0
+    try {
+        loop going {
+            alloc b := cmd.piece(h)
+            alloc n := length(b)
+            alloc at_end := n == 0
+            if at_end {
+                if length(held) == 0 { break }
+                b := held
+                n := length(b)
+                held := to_bytes([])
+            } elif length(held) > 0 {
+                b := cmd.join([held, b])
+                n := length(b)
+                held := to_bytes([])
+            }
+            if number == 0 and offset == 0 and o.a == 0 {
+                for c in b {
+                    if c == 0 {
+                        binary := true
+                        break
+                    }
+                }
+            }
+            alloc from := 0
+            alloc i := 0
+            loop i <= n {
+                if i == n ? (not at_end or from == n) : b[i] != 10 {
+                    i += 1
+                    continue
+                }
+                alloc line := b[from:i]
+                number += 1
+                if pattern.found(re, line) == want {
+                    count += 1
+                    if quiet or (binary and plain) {
+                        going := false
+                        break
+                    }
+                    if plain {
+                        if o.o == 0 {
+                            if st.before + st.after > 0 and st.printed and last + 1 < (length(before) > 0 ? before[0][0] : number) {
+                                cmd.line("--")
+                            }
+                            for old in before { print_line(name, old[0], old[1], old[2], "-") }
+                            before := []
+                            print_line(name, number, offset, line, ":")
+                            st.printed := true
+                            last := number
+                            owed := st.after
+                        } elif want {
+                            alloc at := 0
+                            loop at <= length(line) {
+                                alloc m := pattern.find(re, line, at)
+                                if m == none { break }
+                                if m[1] > m[0] {
+                                    print_line(name, number, offset + m[0], line[m[0]:m[1]], ":")
+                                    at := m[1]
+                                } else {
+                                    at := m[1] + 1
+                                }
+                            }
+                        }
+                    }
+                    if st.most > 0 and count == st.most {
+                        # what comes after it is still printed
+                        if owed == 0 {
+                            going := false
+                            break
+                        }
+                        want := none
+                    }
+                } elif plain and o.o == 0 {
+                    if owed > 0 {
+                        print_line(name, number, offset, line, "-")
+                        last := number
+                        owed -= 1
+                        if owed == 0 and want == none {
+                            going := false
+                            break
+                        }
+                    } elif st.before > 0 {
+                        append(before, [number, offset, line])
+                        if length(before) > st.before { list_pop(before, 0) }
+                    }
+                }
+                offset += i - from + 1
+                i += 1
+                from := i
+            }
+            if going and not at_end and from < n { held := b[from:] }
+            if at_end { break }
+        }
+    } except e {
+        if o.s == 0 { cmd.complain(f"{path}: {cmd.why(e)}") }
+        cmd.st.code := 2
+    }
+    cmd.close(h)
+    if count > 0 { st.found := true }
+    if o.q > 0 {
+        if count > 0 { exit(0) }
+    } elif o.l > 0 {
+        if count > 0 { cmd.line(name) }
+    } elif o.L > 0 {
+        if count == 0 { cmd.line(name) }
+    } elif o.c > 0 {
+        cmd.line(st.names ? f"{name}:{count}" : f"{count}")
+    } elif binary and count > 0 {
+        cmd.line(f"Binary file {name} matches")
+    }
+    return none
+}
+
+# Everything below a directory. Links are not followed, so this ends.
+proc search_below(dir) {
+    alloc names := []
+    try {
+        names := read_dir(dir == "" ? "." : dir)
+    } except e {
+        if st.o.s == 0 { cmd.complain(f"{dir}: {cmd.why(e)}") }
+        cmd.st.code := 2
+    }
+    for name in names {
+        alloc path := cmd.under(dir, name)
+        alloc about := file_info(path, false)
+        if about == none { continue }
+        if about.kind == "dir" {
+            if not fits(name, st.prune) { search_below(path) }
+        } elif about.kind == "file" and (length(st.include) == 0 or fits(name, st.include)) and not fits(name, st.exclude) {
+            search(path)
+        }
     }
 }
+
+proc main() {
+    alloc texts := []
+    alloc words := read_patterns(args[1:], texts)
+    alloc o := cmd.parse(words[0], "EFGinvwxclLoqsrRhHabm:A:B:C:4", LONG)
+    st.o := o
+    if not words[1] {
+        if length(o.rest) == 0 { cmd.bad_usage("a pattern is missing") }
+        add_lines(texts, string_bytes(o.rest[0]))
+        o.rest := o.rest[1:]
+    }
+    if o.m != none { st.most := cmd.number(o.m, "-m") }
+    if o.C != none {
+        st.before := cmd.number(o.C, "-C")
+        st.after := st.before
+    }
+    if o.A != none { st.after := cmd.number(o.A, "-A") }
+    if o.B != none { st.before := cmd.number(o.B, "-B") }
+    try {
+        st.re := pattern.compile(texts, {extended: o.E > 0, fixed: o.F > 0, fold: o.i > 0, words: o.w > 0, whole: o.x > 0})
+    } except e {
+        alloc text := f"{e}"
+        cmd.fail_with(2, text[str_find(text, ": ") + 2:])
+    }
+    alloc deep := o.r + o.R > 0
+    alloc files := o.rest
+    if length(files) == 0 { files := [deep ? "." : "-"] }
+    st.names := o.h == 0 and (o.H > 0 or length(files) > 1 or deep)
+    for file in files {
+        if deep and file != "-" and is_dir(file) {
+            search_below(length(o.rest) == 0 ? "" : file)
+        } else {
+            search(file)
+        }
+    }
+    if cmd.st.code != 0 { cmd.st.code := 2 } elif not st.found { cmd.st.code := 1 }
+    if o.L > 0 and cmd.st.code < 2 { cmd.st.code := st.found ? 0 : 1 }
+}
+
+cmd.run("grep", main)

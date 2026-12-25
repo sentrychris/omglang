@@ -1,0 +1,611 @@
+;;;omg
+
+# tools/unix/lib/cmd.omg: what every command needs
+#
+# Options, reading, writing, and saying what went wrong. A command is
+#
+#   proc main() {
+#       alloc o := cmd.options("nu", {"number": "n"})
+#       for file in o.rest { ... cmd.line(text) ... }
+#   }
+#
+#   cmd.run("name", main)
+#
+# Text is handled as bytes: files may contain anything, and byte lists are
+# also several times faster than strings. Output is collected and written in
+# large pieces. When nobody reads it any more, as in `yes | head`, the
+# program ends without a word.
+
+alloc PIECE := 65536
+
+alloc st := {name: "", code: 0, out: none, parts: [], size: 0, usage: "", wrong: 1, typed: []}
+
+# === the end ================================================================
+
+proc run(name, main) {
+    st.name := name
+    try {
+        main()
+    } except e {
+        complain(why(e))
+    }
+    finish(st.code)
+}
+
+proc finish(code) {
+    flush()
+    exit(code)
+}
+
+# === what went wrong ========================================================
+
+proc to_stderr(text) {
+    try {
+        alloc h := file_open("/dev/fd/2", "ab")
+        try { write_all(h, string_bytes(text)) } finally { file_close(h) }
+    } except e { }
+}
+
+# Something did not work. The command goes on with the rest, and says at the
+# end that not all went well.
+proc complain(text) {
+    flush()
+    to_stderr(f"{st.name}: {text}\n")
+    if st.code == 0 { st.code := 1 }
+}
+
+# There is no point in going on. Most commands then end with 1, and those
+# where 1 means something else, as in grep, set st.wrong to another number.
+proc fail(text) {
+    fail_with(st.wrong, text)
+}
+
+proc fail_with(code, text) {
+    flush()
+    to_stderr(f"{st.name}: {text}\n")
+    exit(code)
+}
+
+proc bad_usage(text) {
+    flush()
+    to_stderr(f"{st.name}: {text}\nusage: {st.name} {st.usage}\n")
+    exit(st.wrong)
+}
+
+# The system's words in an error, without ours around them.
+proc why(e) {
+    alloc text := f"{e}"
+    alloc end := str_find(text, " (os error ")
+    if end < 0 { return text }
+    alloc at := end
+    loop at > 1 and text[at - 2:at] != ": " { at -= 1 }
+    return text[at:end]
+}
+
+# The number of a system error, 0 when it is none.
+proc errno(e) {
+    alloc text := f"{e}"
+    alloc at := str_find(text, "(os error ")
+    if at < 0 { return 0 }
+    alloc n := 0
+    at += 10
+    loop at < length(text) and text[at] >= "0" and text[at] <= "9" {
+        n := n * 10 + int(text[at])
+        at += 1
+    }
+    return n
+}
+
+# === options ================================================================
+
+# Reads the options in `args`. `spec` has a letter for each, with ":" after
+# those that take a value; `long` gives longer names for them. The answer is
+# a dict: a letter that was given is how often, or its value, others are 0 or
+# none, and `rest` is what is left. Options may come after other arguments,
+# except with "+" at the start of `spec`, for commands that run others.
+proc options(spec, long) {
+    return parse(args[1:], spec, long)
+}
+
+proc parse(words, spec, long) {
+    alloc o := {rest: []}
+    alloc takes := {}
+    alloc mixed := true
+    alloc i := 0
+    loop i < length(spec) {
+        if spec[i] == "+" {
+            mixed := false
+        } elif i + 1 < length(spec) and spec[i + 1] == ":" {
+            takes[spec[i]] := true
+            o[spec[i]] := none
+            i += 1
+        } else {
+            takes[spec[i]] := false
+            o[spec[i]] := 0
+        }
+        i += 1
+    }
+    i := 0
+    loop i < length(words) {
+        alloc word := words[i]
+        i += 1
+        if word == "--" {
+            for w in words[i:] { append(o.rest, w) }
+            return o
+        }
+        if length(word) < 2 or word[0] != "-" {
+            append(o.rest, word)
+            if not mixed {
+                for w in words[i:] { append(o.rest, w) }
+                return o
+            }
+            continue
+        }
+        if word[1] == "-" {
+            alloc name := word[2:]
+            alloc value := none
+            alloc eq := str_find(name, "=")
+            if eq >= 0 {
+                value := name[eq + 1:]
+                name := name[:eq]
+            }
+            if name == "help" { help() }
+            if not has_key(long, name) { bad_usage(f"unknown option --{name}") }
+            alloc letter := long[name]
+            if takes[letter] {
+                if value == none {
+                    if i == length(words) { bad_usage(f"--{name} needs a value") }
+                    value := words[i]
+                    i += 1
+                }
+                o[letter] := value
+            } else {
+                if value != none { bad_usage(f"--{name} takes no value") }
+                o[letter] += 1
+            }
+            continue
+        }
+        alloc k := 1
+        loop k < length(word) {
+            alloc letter := word[k]
+            k += 1
+            if not has_key(takes, letter) { bad_usage(f"unknown option -{letter}") }
+            if not takes[letter] {
+                o[letter] += 1
+                continue
+            }
+            if k < length(word) {
+                o[letter] := word[k:]
+            } elif i < length(words) {
+                o[letter] := words[i]
+                i += 1
+            } else {
+                bad_usage(f"-{letter} needs a value")
+            }
+            break
+        }
+    }
+    return o
+}
+
+proc help() {
+    line(f"usage: {st.name} {st.usage}")
+    finish(0)
+}
+
+proc digits(text) {
+    if text == "" { return false }
+    for c in text {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+# A number that is not negative, or a mistake of who typed it.
+proc number(text, what) {
+    if not digits(text) or length(text) > 18 { fail(f"{what}: '{text}' is not a number") }
+    return int(text)
+}
+
+# A size as in `head -c 10K`: K, M and G are powers of 1024, kB, MB and GB
+# of 1000.
+proc size(text, what) {
+    alloc end := length(text)
+    alloc by := 1
+    for unit, n in {"KiB": 1024, "MiB": 1048576, "GiB": 1073741824, "kB": 1000, "KB": 1000,
+                    "MB": 1000000, "GB": 1000000000, "K": 1024, "k": 1024, "M": 1048576,
+                    "G": 1073741824, "b": 512} {
+        alloc len := length(unit)
+        if by == 1 and end > len and text[end - len:] == unit {
+            end -= len
+            by := n
+        }
+    }
+    return number(text[:end], what) * by
+}
+
+# === writing ================================================================
+
+proc write_all(h, bytes) {
+    alloc at := 0
+    loop at < length(bytes) { at += tcp_write(h, bytes, at) }
+}
+
+proc flush() {
+    if st.size == 0 { return none }
+    alloc all := st.parts[0]
+    if length(st.parts) > 1 {
+        all := bytes_repeat(0, st.size)
+        alloc at := 0
+        for part in st.parts {
+            bytes_copy(part, 0, all, at, length(part))
+            at += length(part)
+        }
+    }
+    st.parts := []
+    st.size := 0
+    if st.out == none {
+        try { st.out := file_open("/dev/fd/1", "ab") } except e { st.out := -1 }
+    }
+    try {
+        if st.out == -1 { print(bytes_to_string(all)) } else { write_all(st.out, all) }
+    } except e {
+        if errno(e) != 32 { to_stderr(f"{st.name}: cannot write: {why(e)}\n") }
+        exit(1)
+    }
+    return none
+}
+
+# Bytes, as they are.
+proc put(bytes) {
+    if length(bytes) == 0 { return none }
+    append(st.parts, bytes)
+    st.size += length(bytes)
+    if st.size >= PIECE { flush() }
+    return none
+}
+
+proc text(s) {
+    put(string_bytes(s))
+}
+
+# A line of text.
+proc line(s) {
+    put(string_bytes(s + "\n"))
+}
+
+alloc NEWLINE := to_bytes([10])
+
+# A line of bytes.
+proc line_of(bytes) {
+    put(bytes)
+    put(NEWLINE)
+}
+
+# === reading ================================================================
+
+# Opens a file to read, or standard input for "-". A directory, or a file
+# that is not there, is said, and the answer is none.
+proc open(path) {
+    if path == "-" { return stdin() }
+    try {
+        if is_dir(path) {
+            complain(f"{path}: Is a directory")
+            return none
+        }
+        return file_open(path, "rb")
+    } except e {
+        complain(f"{path}: {why(e)}")
+        return none
+    }
+}
+
+# Windows has no /dev/fd: there all of standard input is read at once, and
+# -1 stands for it.
+proc stdin() {
+    try {
+        return file_open("/dev/fd/0", "rb")
+    } except e {
+        st.typed := stdin_read_bytes()
+        return -1
+    }
+}
+
+proc close(h) {
+    if h != -1 { file_close(h) }
+}
+
+# The next piece, empty at the end.
+proc piece(h) {
+    if h == -1 {
+        alloc all := to_bytes(st.typed)
+        st.typed := []
+        return all
+    }
+    return tcp_read(h, PIECE)
+}
+
+proc join(parts) {
+    if length(parts) == 1 { return parts[0] }
+    alloc n := 0
+    for part in parts { n += length(part) }
+    alloc all := bytes_repeat(0, n)
+    alloc at := 0
+    for part in parts {
+        bytes_copy(part, 0, all, at, length(part))
+        at += length(part)
+    }
+    return all
+}
+
+# All that is in a file, or none when it cannot be read.
+proc all_of(path) {
+    alloc h := open(path)
+    if h == none { return none }
+    alloc parts := []
+    try {
+        loop true {
+            alloc b := piece(h)
+            if length(b) == 0 { break }
+            append(parts, b)
+        }
+    } except e {
+        complain(f"{path}: {why(e)}")
+    }
+    close(h)
+    return join(parts)
+}
+
+# Calls each(line) with every line of a file, as bytes without the newline,
+# until it answers false. Returns whether the file ended with a newline, or
+# none when it cannot be read.
+proc each_line(path, each) {
+    alloc h := open(path)
+    if h == none { return none }
+    alloc held := []                  # the beginning of a line that goes on
+    alloc whole := true
+    alloc going := true
+    try {
+        loop going {
+            alloc b := piece(h)
+            alloc n := length(b)
+            if n == 0 { break }
+            alloc from := 0
+            for at in 0..n {
+                if b[at] == 10 {
+                    alloc one := b[from:at]
+                    if length(held) > 0 {
+                        append(held, one)
+                        one := join(held)
+                        held := []
+                    }
+                    from := at + 1
+                    if each(one) == false {
+                        going := false
+                        break
+                    }
+                }
+            }
+            if going and from < n { append(held, b[from:]) }
+        }
+    } except e {
+        complain(f"{path}: {why(e)}")
+    }
+    close(h)
+    if going and length(held) > 0 {
+        whole := false
+        each(join(held))
+    }
+    return whole
+}
+
+# The lines of some bytes, without their newlines.
+proc lines_of(b) {
+    alloc out := []
+    alloc from := 0
+    for at in 0..length(b) {
+        if b[at] == 10 {
+            append(out, b[from:at])
+            from := at + 1
+        }
+    }
+    if from < length(b) { append(out, b[from:]) }
+    return out
+}
+
+# === files ==================================================================
+
+# What a file may be used for, as in `ls -l`.
+proc mode_text(about) {
+    alloc letters := {"dir": "d", "link": "l", "file": "-", "pipe": "p", "socket": "s"}
+    alloc out := letters[about.kind] ?? "?"
+    if about.kind == "other" { out := "c" }
+    alloc m := about.mode
+    for shift, extra in {"6": ["S", "s", 2048], "3": ["S", "s", 1024], "0": ["T", "t", 512]} {
+        alloc bits := (m >> int(shift)) & 7
+        out := out + ((bits & 4) != 0 ? "r" : "-") + ((bits & 2) != 0 ? "w" : "-")
+        if (m & extra[2]) != 0 {
+            out := out + extra[bits & 1]
+        } else {
+            out := out + ((bits & 1) != 0 ? "x" : "-")
+        }
+    }
+    return out
+}
+
+# A size as people like it: 999, 1.5K, 23M.
+proc short_size(n) {
+    if n < 1024 { return f"{n}" }
+    alloc unit := 1024
+    for letter in ["K", "M", "G", "T", "P"] {
+        if n < unit * 1024 or letter == "P" {
+            # rounded up, so that nothing looks smaller than it is
+            alloc tenths := (n * 10 + unit - 1) // unit
+            if tenths < 100 { return f"{tenths // 10}.{tenths % 10}{letter}" }
+            alloc whole := (n + unit - 1) // unit
+            if whole < 1024 or letter == "P" { return f"{whole}{letter}" }
+        }
+        unit *= 1024
+    }
+}
+
+# The path from the root, without . and .. and doubled slashes.
+proc whole_path(path) {
+    alloc all := path != "" and path[0] == "/" ? path : f"{current_dir}/{path}"
+    alloc parts := []
+    alloc from := 0
+    for i in 0..length(all) + 1 {
+        if i == length(all) or all[i] == "/" {
+            alloc part := all[from:i]
+            from := i + 1
+            if part == ".." {
+                if length(parts) > 0 { list_pop(parts) }
+            } elif part != "" and part != "." {
+                append(parts, part)
+            }
+        }
+    }
+    return "/" + list_join(parts, "/")
+}
+
+alloc names := {}
+
+# The name of a user (from /etc/passwd) or a group (/etc/group), or the
+# number where nobody has given it one.
+proc name_of(file, id) {
+    if not has_key(names, file) {
+        alloc known := {}
+        try {
+            alloc h := file_open(file, "rb")
+            alloc all := file_read(h)
+            file_close(h)
+            for l in lines_of(all) {
+                alloc parts := fields_of(bytes_to_string(l), ":")
+                if length(parts) > 2 and not has_key(known, parts[2]) { known[parts[2]] := parts[0] }
+            }
+        } except e { }
+        names[file] := known
+    }
+    return has_key(names[file], f"{id}") ? names[file][f"{id}"] : f"{id}"
+}
+
+# The parts of a text between signs.
+proc fields_of(text, sign) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc at := str_find(text, sign, from)
+        if at < 0 { break }
+        append(out, text[from:at])
+        from := at + length(sign)
+    }
+    append(out, text[from:])
+    return out
+}
+
+# What is at a path, or none. A link is itself, unless `follow`.
+proc info(path, follow) {
+    try {
+        return file_info(path, follow)
+    } except e {
+        # 20: something on the way to it is a file
+        if errno(e) == 20 or errno(e) == 2 { return none }
+        complain(f"{path}: {why(e)}")
+        return none
+    }
+}
+
+# In order: before(a, b) says whether a comes first. Equal ones stay as they
+# were.
+proc sorted(list, before) {
+    alloc n := length(list)
+    alloc from := list[:]
+    alloc to := list[:]
+    alloc run := 1
+    loop run < n {
+        alloc at := 0
+        loop at < n {
+            alloc a := at
+            alloc end_a := at + run < n ? at + run : n
+            alloc b := end_a
+            alloc end_b := at + 2 * run < n ? at + 2 * run : n
+            alloc k := at
+            loop k < end_b {
+                if a < end_a and (b == end_b or not before(from[b], from[a])) {
+                    to[k] := from[a]
+                    a += 1
+                } else {
+                    to[k] := from[b]
+                    b += 1
+                }
+                k += 1
+            }
+            at += 2 * run
+        }
+        alloc swap := from
+        from := to
+        to := swap
+        run *= 2
+    }
+    return from
+}
+
+# === small things ===========================================================
+
+proc pad_left(s, n) {
+    alloc missing := n - length(s)
+    return missing > 0 ? list_join(list_repeat(" ", missing), "") + s : s
+}
+
+proc pad_right(s, n) {
+    alloc missing := n - length(s)
+    return missing > 0 ? s + list_join(list_repeat(" ", missing), "") : s
+}
+
+proc two(n) {
+    return n < 10 ? f"0{n}" : f"{n}"
+}
+
+# dir/name, without a second slash.
+proc under(dir, name) {
+    if dir == "" { return name }
+    return dir[length(dir) - 1] == "/" ? dir + name : f"{dir}/{name}"
+}
+
+# The last part of a path.
+proc base(path) {
+    alloc end := length(path)
+    loop end > 1 and path[end - 1] == "/" { end -= 1 }
+    alloc at := end
+    loop at > 0 and path[at - 1] != "/" { at -= 1 }
+    return at == end ? path[:end] : path[at:end]
+}
+
+# A path without its last part: "." when there is only one.
+proc above(path) {
+    alloc end := length(path)
+    loop end > 1 and path[end - 1] == "/" { end -= 1 }
+    loop end > 0 and path[end - 1] != "/" { end -= 1 }
+    if end == 0 { return "." }
+    loop end > 1 and path[end - 1] == "/" { end -= 1 }
+    return path[:end]
+}
+
+# Is standard output (1) or input (0) a terminal?
+proc is_terminal(fd) { return terminal_size(fd) != none }
+
+# How many letters fit on a line: what the user says, or the terminal.
+proc width() {
+    alloc n := env_get("COLUMNS") ?? ""
+    if digits(n) and int(n) > 0 { return int(n) }
+    alloc size := terminal_size(1)
+    return size != none and size[1] > 0 ? size[1] : 80
+}
+
+# Asks a person; only an answer that begins with y is a yes.
+proc ask(question) {
+    flush()
+    to_stderr(f"{st.name}: {question} ")
+    alloc answer := stdin_readline()
+    return answer != false and answer != "" and (answer[0] == "y" or answer[0] == "Y")
+}
