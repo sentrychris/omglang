@@ -1,0 +1,477 @@
+;;;omg
+
+# tools/audio/ogg.omg
+#
+# Reads Ogg files (RFC 3533), in which most Vorbis and Opus music is kept.
+#
+#     import "source.omg" as source
+#     import "ogg.omg" as ogg
+#     alloc song := ogg.open(source.File("song.ogg"))      # false: none of ours
+#
+# The song has rate, channels, total, read() and seek() as in mp3.omg.
+#
+# An Ogg file is a row of pages. Each belongs to a stream, which has a
+# number, and holds packets or parts of them. A page also says how far the
+# music has come when it ends. A file may be several songs after each other,
+# which is how radio is recorded: they are played as one. Of several streams at
+# the same time, as in a film, the first with music is played.
+
+import "mix.omg" as mix
+import "vorbis.omg" as vorbis
+
+alloc FAR := 1 << 16                   # a page has at most 65,307 bytes
+alloc SONGS := 300                     # after each other
+
+proc crc_table() {
+    alloc out := []
+    for i in 0..256 {
+        alloc v := i << 24
+        for k in 0..8 { v := (v & 0x80000000 != 0 ? (v << 1) ^ 0x04C11DB7 : v << 1) & 0xFFFFFFFF }
+        append(out, v)
+    }
+    return out
+}
+alloc CRC := crc_table()
+
+proc low32(b, p) { return b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24) }
+
+# --- pages -------------------------------------------------------------------------------------
+
+class Page {
+    proc init(at, b, size, heads) {
+        self.at := at
+        self.size := size
+        self.goes_on := b[5] & 1 != 0       # begins with the rest of a packet
+        self.begins := b[5] & 2 != 0        # the first of its stream
+        self.ends := b[5] & 4 != 0          # the last
+        alloc place := low32(b, 6) | (low32(b, 10) << 32)
+        self.place := place >> 63 != 0 ? -1 : place
+        self.stream := low32(b, 14)
+        self.number := low32(b, 18)
+        self.sizes := b[27:heads]
+        self.body := b[heads:size]
+    }
+}
+
+# The page that begins at `at`, or false.
+proc page_at(src, at) {
+    alloc b := src.bytes(at, 27)
+    if length(b) < 27 or b[0] != 0x4F or b[1] != 0x67 or b[2] != 0x67 or b[3] != 0x53 or b[4] != 0 { return false }
+    alloc heads := 27 + b[26]
+    b := src.bytes(at, heads)
+    if length(b) < heads { return false }
+    alloc size := heads
+    for i in 27..heads { size += b[i] }
+    b := src.bytes(at, size)
+    if length(b) < size { return false }
+    alloc table := CRC
+    alloc sum := 0
+    for i in 0..22 { sum := ((sum << 8) & 0xFFFFFFFF) ^ table[(sum >> 24) ^ b[i]] }
+    for i in 0..4 { sum := ((sum << 8) & 0xFFFFFFFF) ^ table[sum >> 24] }
+    for i in 26..size { sum := ((sum << 8) & 0xFFFFFFFF) ^ table[(sum >> 24) ^ b[i]] }
+    if sum != low32(b, 22) { return false }
+    return Page(at, b, size, heads)
+}
+
+# The first page that begins at `at` or behind it, but before `until`.
+proc find(src, at, until) {
+    loop at < until {
+        alloc page := page_at(src, at)
+        if page != false { return page }
+        at += 1
+        alloc b := src.bytes(at, 4096)
+        alloc p := 0
+        alloc last := length(b) - 3
+        loop p < last and not (b[p] == 0x4F and b[p + 1] == 0x67 and b[p + 2] == 0x67 and b[p + 3] == 0x53) { p += 1 }
+        if length(b) < 4096 and p >= last { return false }
+        at += p
+    }
+    return false
+}
+
+# The last page before `until`, at `from` or behind it, that is fine by
+# test(page).
+proc find_last(src, from, until, test) {
+    alloc back := FAR
+    loop true {
+        alloc at := until - back > from ? until - back : from
+        alloc last := false
+        alloc page := find(src, at, until)
+        loop page != false {
+            if test(page) { last := page }
+            page := find(src, page.at + page.size, until)
+        }
+        if last != false or at == from { return last }
+        until := at
+        back *= 2
+    }
+}
+
+# --- packets -----------------------------------------------------------------------------------
+
+# The packets of one stream, from the page at `from` on.
+class Packets {
+    proc init(src, stream, from, until) {
+        self.src := src
+        self.stream := stream
+        self.next := from
+        self.until := until
+        self.page := false
+        self.piece := 0                # of the page, and where that begins
+        self.at := 0
+        self.number := -1
+        self.lost := false             # something is missing before the packet
+        self.place := -1               # what the page says, with its last packet
+        self.ends := false             # it is the last packet of the stream
+    }
+
+    # Go to the next page of the stream. False when there is none.
+    proc turn() {
+        loop true {
+            alloc page := find(self.src, self.next, self.until)
+            if page == false { return false }
+            self.next := page.at + page.size
+            if page.stream == self.stream {
+                if self.number >= 0 and page.number != (self.number + 1) & 0xFFFFFFFF { self.lost := true }
+                self.number := page.number
+                self.page := page
+                self.piece := 0
+                self.at := 0
+                return true
+            }
+        }
+    }
+
+    # The next packet, or false. `lost` stays true until it is set back.
+    proc packet() {
+        alloc parts := []
+        alloc open := false            # a packet has begun
+        if self.page == false and not self.turn() { return false }
+        loop true {
+            alloc page := self.page
+            alloc sizes := page.sizes
+            alloc many := length(sizes)
+            if self.piece == 0 and page.goes_on != open and many > 0 {
+                # the end of something unknown, or an end that is missing
+                if page.goes_on {
+                    loop self.piece < many {
+                        alloc size := sizes[self.piece]
+                        self.at += size
+                        self.piece += 1
+                        if size < 255 { break }
+                    }
+                }
+                open := false
+                parts := []
+                self.lost := true
+            }
+            alloc from := self.at
+            alloc done := false
+            loop self.piece < many and not done {
+                alloc size := sizes[self.piece]
+                self.at += size
+                self.piece += 1
+                open := true
+                done := size < 255
+            }
+            if self.at > from { append(parts, page.body[from:self.at]) }
+            if done {
+                # is it the last that ends here?
+                alloc more := false
+                for i in self.piece..many {
+                    if sizes[i] < 255 { more := true }
+                }
+                self.place := more ? -1 : page.place
+                self.ends := page.ends and self.piece == many
+                if length(parts) == 1 { return parts[0] }
+                alloc all := to_bytes([])
+                for part in parts { all := all + part }
+                return all
+            }
+            if not self.turn() {
+                self.page := false
+                self.next := self.until
+                return false
+            }
+        }
+    }
+}
+
+# --- the songs in a file -----------------------------------------------------------------------
+
+# What the first packet of a stream begins: "vorbis", "" for what is not ours.
+proc kind(b) {
+    if length(b) >= 30 and b[0:7] == to_bytes([1, 118, 111, 114, 98, 105, 115]) { return "vorbis" }
+    return ""
+}
+
+# One of the songs that stand after each other.
+class Link {
+    proc init(src, stream, from, until) {
+        self.stream := stream
+        self.from := from              # where its pages are
+        self.until := until
+        self.music := from             # where those with music begin
+        self.coder := false            # turns packets into sound
+        self.notes := to_bytes([])     # the packet with the title and so on
+        self.zero := 0                 # what a page says where the song begins
+        self.skip := 0                 # moments before that, which are not played
+        self.first := 0                # the moment of the file at which it begins
+        self.total := 0
+        self.src := src
+    }
+
+    # Read the packets in front, and find out how long it is.
+    proc begin() {
+        alloc packets := Packets(self.src, self.stream, self.from, self.until)
+        alloc heads := []
+        for i in 0..3 {
+            alloc b := packets.packet()
+            if b == false { return false }
+            append(heads, b)
+        }
+        self.notes := heads[1]
+        self.coder := vorbis.start(heads)
+        if self.coder == false { return false }
+        self.music := packets.next      # it begins on a page of its own
+        packets := Packets(self.src, self.stream, self.music, self.until)
+        alloc src := self.src
+        alloc stream := self.stream
+        alloc last := find_last(src, self.music, self.until, proc(page) { return page.stream == stream and page.place >= 0 })
+        if last == false { return true }
+        # What the first page with a place says, less what comes until there, is
+        # where the song begins. It may be before the beginning: then so much is
+        # not to be heard.
+        alloc sizes := []
+        loop true {
+            alloc b := packets.packet()
+            if b == false { break }
+            append(sizes, b)
+            if packets.place >= 0 {
+                alloc begins := packets.place - self.coder.measure(sizes)
+                if begins >= 0 {
+                    self.zero := begins
+                } elif not packets.ends {
+                    self.skip := 0 - begins
+                }
+                break
+            }
+        }
+        self.zero += self.coder.before
+        self.skip += self.coder.before
+        self.total := last.place > self.zero ? last.place - self.zero : 0
+        return true
+    }
+}
+
+class Song {
+    alloc rate := 0
+    alloc channels := 0                # that come out: one or two
+    alloc total := 0
+    alloc at := 0                      # the moment that read() gives next
+
+    proc init(src) {
+        self.src := src
+        self.links := []
+        self.link := false             # what is playing
+        self.which := 0
+        self.packets := false
+        self.now := 0                  # the moment of the link at which the next sound begins
+        self.last := false             # the last page of the file
+        self.mixes := {}
+    }
+
+    proc begin() {
+        alloc src := self.src
+        alloc page := find(src, 0, FAR)
+        if page != false { self.last := find_last(src, page.at, src.size, proc(page) { return true }) }
+        alloc total := 0
+        loop page != false and length(self.links) < SONGS {
+            # All streams begin before the second page of any.
+            alloc from := page.at
+            alloc streams := []
+            alloc chosen := -1
+            loop page != false and page.begins and length(streams) < 100 {
+                append(streams, page.stream)
+                if chosen < 0 and kind(page.body) != "" { chosen := page.stream }
+                page := find(src, page.at + page.size, src.size)
+            }
+            if streams == [] or page == false { break }
+            alloc until := self.end_of(streams, page.at)
+            if chosen >= 0 {
+                alloc link := Link(src, chosen, from, until)
+                if link.begin() {
+                    if self.links == [] {
+                        self.rate := link.coder.rate
+                        self.channels := link.coder.channels == 1 ? 1 : 2
+                    }
+                    # Songs that need other loudspeakers are not played.
+                    if link.coder.rate != self.rate { break }
+                    link.first := total
+                    total += link.total
+                    append(self.links, link)
+                }
+            }
+            page := until < src.size ? find(src, until, src.size) : false
+        }
+        self.total := total
+        if self.links == [] { return false }
+        self.go(0, 0)
+        return true
+    }
+
+    # Where the pages of these streams end, which begin before `at`.
+    proc end_of(streams, at) {
+        alloc src := self.src
+        alloc ours := proc(page) {
+            for s in streams {
+                if s == page.stream { return true }
+            }
+            return false
+        }
+        alloc last := self.last
+        if last == false or ours(last) or last.at < at { return src.size }
+        alloc low := at
+        alloc high := last.at
+        loop high - low > 2 * FAR {
+            alloc middle := (low + high) // 2
+            alloc page := find(src, middle, high)
+            if page == false or not ours(page) {
+                high := middle
+            } else {
+                low := page.at
+            }
+        }
+        alloc page := find(src, low, src.size)
+        loop page != false and ours(page) { page := find(src, page.at + page.size, src.size) }
+        return page == false ? src.size : page.at
+    }
+
+    # Play the song number `which` from its page at `from`.
+    proc go(which, from) {
+        self.which := which
+        self.link := self.links[which]
+        self.packets := Packets(self.src, self.link.stream, from > 0 ? from : self.link.music, self.link.until)
+        self.link.coder.reset()
+        self.now := 0 - self.link.skip
+        return none
+    }
+
+    # The next piece of sound; [] when there is no more.
+    proc read() {
+        loop self.at < self.total {
+            alloc link := self.link
+            alloc packets := self.packets
+            alloc b := self.now < link.total ? packets.packet() : false
+            if b == false {
+                if self.which + 1 >= length(self.links) { break }
+                self.at := self.links[self.which + 1].first
+                self.go(self.which + 1, 0)
+                continue
+            }
+            alloc coder := link.coder
+            alloc pcm := coder.decode(b)
+            alloc many := coder.channels
+            alloc count := length(pcm) // many
+            alloc from := self.now
+            self.now += count
+            if packets.place >= 0 and packets.lost and not packets.ends {
+                # The page knows better.
+                self.now := packets.place - link.zero
+                from := self.now - count
+            }
+            if packets.place >= 0 { packets.lost := false }
+            alloc skip := link.first + from < self.at ? self.at - link.first - from : 0
+            if from + count > link.total { count := link.total - from }
+            if skip >= count { continue }
+            self.at := link.first + from + count
+            if skip > 0 or count * many < length(pcm) { pcm := pcm[skip * many:count * many] }
+            return self.placed(pcm, many)
+        }
+        self.at := self.total
+        return []
+    }
+
+    # The sound of `many` channels for the loudspeakers of the song.
+    proc placed(pcm, many) {
+        if many > 2 {
+            alloc key := f"{many}"
+            if not has_key(self.mixes, key) { self.mixes[key] := mix.parts(mix.OGG[many]) }
+            pcm := mix.down(pcm, many, self.mixes[key])
+            many := 2
+        }
+        if many == self.channels { return pcm }
+        alloc n := length(pcm)
+        if many == 1 {
+            alloc out := list_repeat(0, 2 * n)
+            for i in 0..n {
+                out[2 * i] := pcm[i]
+                out[2 * i + 1] := pcm[i]
+            }
+            return out
+        }
+        return [(pcm[2 * i] + pcm[2 * i + 1]) >> 1 for i in 0..n // 2]
+    }
+
+    proc seek(moment) {
+        if moment > self.total { moment := self.total }
+        if moment < 0 { moment := 0 }
+        self.at := moment
+        alloc which := 0
+        loop which + 1 < length(self.links) and self.links[which + 1].first <= moment { which += 1 }
+        alloc link := self.links[which]
+        alloc src := self.src
+        self.go(which, 0)
+        alloc goal := moment - link.first + link.zero - link.coder.early
+        # Halve the part of the file until the page is known before which the
+        # music is to be found.
+        alloc low := link.music
+        alloc high := link.until
+        alloc ours := proc(page) { return page.stream == link.stream and page.place >= 0 }
+        loop high - low > 2 * FAR {
+            alloc middle := (low + high) // 2
+            alloc page := find(src, middle, high)
+            loop page != false and not ours(page) { page := find(src, page.at + page.size, high) }
+            if page == false or page.place > goal {
+                high := middle
+            } else {
+                low := page.at
+            }
+        }
+        # Of the pages from there on, the last from which on all is known: a
+        # packet begins and ends on it.
+        alloc best := false
+        alloc page := find(src, low, link.until)
+        loop page != false {
+            if ours(page) {
+                if page.place > goal { break }
+                alloc heard := self.heard(page)
+                if heard >= 0 { best := [page.at, page.place - heard - link.zero] }
+            }
+            page := find(src, page.at + page.size, link.until)
+        }
+        if best != false {
+            self.go(which, best[0])
+            self.now := best[1]
+        }
+        return none
+    }
+
+    # How many moments come of the packets that begin and end on this page.
+    # -1 when there are none.
+    proc heard(page) {
+        alloc packets := Packets(self.src, page.stream, page.at, page.at + page.size)
+        alloc all := []
+        loop true {
+            alloc b := packets.packet()
+            if b == false { return length(all) > 0 ? self.link.coder.measure(all) : -1 }
+            append(all, b)
+        }
+    }
+}
+
+# The song in a file, or false when it is none of ours.
+proc open(src) {
+    alloc song := Song(src)
+    return song.begin() ? song : false
+}
