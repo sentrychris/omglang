@@ -196,6 +196,28 @@ Set `win.clock` to a proc that returns milliseconds, so that a test
 decides what time it is, and `OMG_FONTS=tools/draw/fonts`, so that the
 pixels are the same everywhere.
 
+## Dragging
+
+A widget lets things be dragged away from it with `loads`, and takes
+what is dropped on it with `takes`:
+
+```omg
+from.loads := proc(list, row) {
+    return {kind: "fruit", data: list.picks(), text: "2 apples", icon: "file"}
+}
+to.takes := {
+    offer: proc(list, load, row, held) { return load.kind == "fruit" ? "Put into the basket" : "" },
+    take: proc(list, load, row, held) { eat(load.data) },
+    wait: none
+}
+```
+
+The answer of `offer` is what the user reads beside the pointer, and an
+empty one says that this is not the place. Rows that are chosen are
+dragged together, a list scrolls when something is held near its edge,
+`wait` is called when it is held at one place for a second (a folder can
+open then), and Escape stops it. [`drag.omg`](drag.omg) says the rest.
+
 ## Files
 
 | File | What is in it |
@@ -207,6 +229,7 @@ pixels are the same everywhere.
 | [`controls.omg`](controls.omg), [`icons.omg`](icons.omg) | labels, buttons, sliders, tabs; icons drawn from lines |
 | [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
 | [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
+| [`drag.omg`](drag.omg) | what is dragged from one widget to another |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
 | [`files.omg`](files.omg) | a table that shows a folder; asking for a file |
 | [`screen.omg`](screen.omg) | where a window is shown |
@@ -223,7 +246,11 @@ pixels are the same everywhere.
   Chinese, Japanese or Korean.
 - The user cannot be asked "Save first?" when they close the window: it
   is gone when the program hears of it (`win.on_close`).
-- Clicks with Shift or Ctrl, which choose several rows, rely on the keys
-  that the window has seen go down.
+- Clicks with Shift or Ctrl, which choose several rows, and dragging with
+  Ctrl need a window that says which keys are held. The events of
+  `window_poll()` for the mouse do not say it yet, so in those windows
+  several rows are chosen with the keys: Shift and the arrows, or Ctrl
+  with the arrows and Space.
+- Things are dragged inside one window, not from one program to another.
 
 Tests: `tests/run.sh ui` ([`tests/ui/`](../../tests/ui/README.md)).
