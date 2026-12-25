@@ -447,7 +447,9 @@ that folder only.
 
 There is no hinting, and the browser does not use the kerning that
 `font.omg` can read. Fonts whose outlines are in the CFF format (most
-`.otf` files) are drawn too, with `cff.omg`.
+`.otf` files) are drawn too, with `cff.omg`. Of a font with a sliding
+weight the browser draws the usual one: `font.at` can give the others, but
+the browser does not ask it yet.
 
 ## Pictures
 

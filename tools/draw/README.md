@@ -9,6 +9,7 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`canvas.omg`](canvas.omg) | A picture to draw into: rectangles, text, other pictures, gradients, a clip. Saves PNG files |
 | [`font.omg`](font.omg) | TrueType and OpenType fonts: finding and reading them, how wide a text is, letters as pictures |
 | [`cff.omg`](cff.omg) | The outlines of most `.otf` files, and of many icon fonts |
+| [`slide.omg`](slide.omg) | Fonts with a sliding weight: how points and widths change between light and heavy |
 | [`woff.omg`](woff.omg) | The fonts that web pages bring along, WOFF and WOFF2 |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
@@ -66,6 +67,11 @@ A text is a list of Unicode numbers; `utf8.cps("...")` in
   gives it a size. Such files may come from strangers: a damaged one, or
   one that was made to keep a program busy, draws nothing or nonsense and
   does no other harm.
+- `font.at(face, {wght: 650})` is the face of a font with a sliding weight
+  (a "variable font") at that weight, and `face.axes` says what can slide in
+  it: `["wght", 100, 400, 900]` is the weight from 100 to 900, usually 400.
+  Values outside of that are moved to the nearest. For any other font `at`
+  gives the face back, so nobody has to ask first.
 - `font.measure`, `font.places` (where each letter starts: for a caret
   or a selection), `font.fit` (a text cut short with an ellipsis).
   `f.asc`, `f.desc` and `f.line` are the pixels above the baseline,
@@ -89,8 +95,7 @@ over bytes: a pointer, a shadow.
 ## Limits
 
 - No hinting, no ligatures, no text from right to left, no marks placed
-  by the font's rules. Of fonts with a sliding weight only the usual one
-  is drawn.
+  by the font's rules.
 - Colour letters (emoji) are drawn in one colour, if a font has them.
 - `shape.cover` makes maps of up to 4,000 x 4,000 pixels, and nothing
   for larger ones.
