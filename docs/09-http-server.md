@@ -429,7 +429,8 @@ start); `chmod(path, 0o666)` lets everyone in. The path has 1 to
 107 bytes, and the port is not looked at. The file stays when the server
 has ended. The next `tcp_listen` at that path takes its place when
 nobody answers there, and raises a `ValueError` when somebody does or
-when the file is not a socket.
+when the file is not a socket. Of several programs that ask for the same
+path at the same moment, one gets it (not promised on Windows).
 
 `tcp_read`, `tcp_write` and `tcp_poll` take more than sockets: the pipes
 of a program started with
