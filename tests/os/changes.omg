@@ -1,0 +1,2006 @@
+# Changing files that a program looks after (fuse_change.omg of the kernel), as a Linux
+# program, for tests/os.sh. Three programs make calls at random in the directory /m, and here is
+# also the program that has its files, in memory (the server).
+#
+#   changes <seed> <rounds>
+#   changes pairs <part> <parts>
+#
+# The second is for pairs of calls that are made at the same time, in every order, and does one
+# part of them. The first makes calls at random.
+#
+# In some rounds each call is made in /o as well, which is on an ordinary filesystem of OMG OS,
+# and has to have the same result there. In others somebody else changes the files too, calls
+# overlap, signals come, memory runs out, or the server says what is not true and ends. Then
+# this checks that nothing is done twice or not at all, that what the kernel knows is what the
+# server has, and that all memory comes back.
+#
+# Every piece of memory ends where nothing is (`fenced` in tests/os/around.omg).
+
+# === What the Kernel Has Besides ============================================
+#
+# tests/os.sh puts some procs of syscall.omg, users.omg and linux.omg in front of this.
+
+alloc DK_KIND          := 0
+alloc DK_SECTORS       := 24
+alloc DK_LETTER        := 136
+alloc DK_UNIT          := 8
+alloc DK_PORT          := 16
+alloc DISK_VIRTIO      := 5
+alloc ND_NSID          := 0
+alloc DK_LOOK          := 104
+alloc DK_FILES         := 80
+alloc DK_FILES_LEN     := 112
+alloc DK_BIG           := 144
+alloc DISK_NVME        := 3
+alloc DISK_USB         := 4
+alloc disk_count       := 0
+alloc disk_row         := 0
+alloc disk_fs          := 0
+
+proc disk_ptr(i) { return 0 }
+proc disk_present(d) { return 0 }
+proc disk_room(d) { return 0 }
+proc disk_mark_on(d) { return 0 }
+proc disk_io(d, writing, lba, n, buf) { return 0 }
+proc disk_flush_on(d, mark) { return 1 }
+proc disk_name(d, out) { return __poke8(out, 0) }
+
+alloc FD_SCREEN        := 13
+alloc FD_TEXT          := 5
+alloc FD_BLOCK         := 17
+alloc FD_SIZE          := 64
+alloc O_NOFOLLOW       := 131072
+alloc NEWS_OPEN        := 0x20
+alloc MODE_STICKY      := 0x200
+alloc P_FILES_AS       := 1392
+alloc P_NGROUPS        := 1320
+alloc P_GROUPS         := 1328
+alloc P_FORM           := 1696
+alloc P_RDEV           := 1704
+alloc P_NAMES          := 1712
+alloc P_WHEN           := 1264
+alloc P_WHEN_READ      := 1784
+alloc FORM_STATX       := 1
+alloc STATX_SIZE       := 256
+
+proc screen_move(p, pos, ubuf, n, how) { return die("no screen") }
+proc efi_write(p, f, ubuf, n) { return die("no firmware") }
+proc text_read(p, d, pos, ubuf, n) { return die("no text") }
+proc block_move(p, f, pos, ubuf, n, writing) { return die("no disk") }
+proc fifo_hold(f) {
+    of_put(f)
+    return 0 - ENXIO                        # a pipe that nobody else has open
+}
+proc statx_from(to, from) { return 0 }
+proc sched_yield() { return 0 }
+proc fd_ptr(p, fd) { return fd < 100 ? open_one : fd }
+proc prog_pid(p) { return __peek64(p + P_PID) }
+
+alloc P_PID            := 8
+alloc ESTALE           := 116
+
+# === Chance =================================================================
+
+alloc seed             := 0
+
+proc rnd(n) {
+    seed := (seed * 1000005 + 11) & 0x3FFFFFFFFFF
+    return __umod(__lsr(seed, 16), n)
+}
+
+# What this round is like.
+alloc same             := 0               # each call is made in /o as well
+alloc others           := 0               # somebody else changes files, too
+alloc overlap          := 0               # calls begin while others wait
+alloc signals          := 0
+alloc no_memory        := 0
+alloc lies             := 0               # one answer in so many is wrong. 0: none
+alloc true_for         := 0               # how long the server says that its answers are true
+
+# === The Server =============================================================
+
+alloc Inode := __layout({
+    number: 8,                              # 0: this row is free
+    mode: 4, user: 4, group: 4, links: 4,
+    size: 8, stamp: 8,
+    told: 8,                                # how often the kernel has got the number
+    opens: 8,                               # how many handles
+    cut: 8,                                 # it was given another length
+    data: 8                                 # of a link: where it leads
+})
+alloc Naming := __layout({ dir: "Inode", child: "Inode", name: 8 })
+alloc Open := __layout({ number: 8, node: "Inode", how: 8 })
+alloc Waiting := __layout({
+    used: 8,                                # 1: it has a request, 2: and that is done, and it has
+    at: 8,                                  # the answer, which nobody has got yet
+    op: 8
+})
+
+alloc INODES           := 120
+alloc ROWS             := 220
+alloc OPENS            := 96
+alloc WAITING          := 6
+alloc DATA_MOST        := 131072
+alloc REQUEST_MOST     := 135168
+
+alloc inodes           := 0
+alloc rows             := 0
+alloc opens            := 0
+alloc waiting          := 0
+alloc last_number      := 0
+alloc last_open        := 0
+alloc stamp            := 0
+alloc talk             := 0
+alloc server           := 0
+alloc req              := 0
+alloc ans              := 0
+alloc error            := 0               # what comes of a request
+alloc len              := 0
+alloc done_names       := 0               # by program: changes of names that were made,
+alloc done_sets        := 0               # changes of attributes,
+alloc done_bytes       := 0               # and bytes that were written
+alloc answers          := 0
+alloc refused          := 0
+alloc lacks            := 0               # requests that this server does not know
+
+proc wrong(why, n) {
+    put("round ")
+    put_int(round_now)
+    put(", call ")
+    put_int(calls)
+    put(": ")
+    put(why)
+    put(" ")
+    put_int(n)
+    return die("")
+}
+
+# A name of up to 7 letters as a number.
+proc name_word(at) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 7 and __peek8(at + i) != 0 {
+        n := n | (__peek8(at + i) << (i * 8))
+        i += 1
+    }
+    if __peek8(at + i) != 0 { die("a long name") }
+    return n
+}
+
+proc inode_new(mode, user, group) {
+    alloc i := 0
+    loop i < INODES {
+        alloc n := Inode(inodes)[i]
+        if n.number == 0 {
+            last_number += 1
+            alloc data := n.data
+            __memset(n, 0, __sizeof(Inode))
+            n.data := data
+            n.number := last_number
+            n.mode := mode
+            n.user := user
+            n.group := group
+            stamp += 1
+            n.stamp := stamp
+            return n
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc inode_find(number) {
+    alloc i := 0
+    loop i < INODES {
+        if Inode(inodes)[i].number == number { return Inode(inodes)[i] }
+        i += 1
+    }
+    return 0
+}
+
+# Nobody has it any more, perhaps.
+proc inode_let_go(n) {
+    n := Inode(n)
+    if n.links == 0 and n.told == 0 and n.opens == 0 and n.number != 1 { n.number := 0 }
+    return 0
+}
+
+proc inode_is_dir(n) { return (Inode(n).mode & 0xF000) == 0x4000 }
+
+proc inode_changed(n) {
+    stamp += 1
+    return __poke64(n + Inode.stamp, stamp)
+}
+
+proc inode_size(n, size) {
+    n := Inode(n)
+    if size > n.size { __memset(n.data + n.size, 0, size - n.size) }
+    n.size := size
+    return inode_changed(n)
+}
+
+proc row_find(dir, name) {
+    alloc i := 0
+    loop i < ROWS {
+        alloc w := Naming(rows)[i]
+        if w.dir == dir and w.name == name { return w }
+        i += 1
+    }
+    return 0
+}
+
+proc row_new(dir, name, child) {
+    alloc i := 0
+    loop i < ROWS {
+        alloc w := Naming(rows)[i]
+        if w.dir == 0 {
+            w.dir := dir
+            w.name := name
+            w.child := child
+            alloc n := Inode(child)
+            n.links := n.links + 1
+            inode_changed(dir)
+            return w
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc row_drop(w) {
+    w := Naming(w)
+    alloc n := Inode(w.child)
+    n.links := n.links - 1
+    inode_changed(w.dir)
+    inode_changed(n)
+    w.dir := 0
+    return inode_let_go(n)
+}
+
+# Whether directory `dir` is n or somewhere in it.
+proc inode_in(dir, n) {
+    alloc i := 0
+    loop dir != n and i < ROWS {
+        i += 1
+        if Naming(rows)[i - 1].child == dir and Naming(rows)[i - 1].dir != 0 {
+            dir := Naming(rows)[i - 1].dir
+            i := 0
+        }
+    }
+    return dir == n
+}
+
+proc rows_in(dir) {
+    alloc i := 0
+    alloc many := 0
+    loop i < ROWS {
+        if Naming(rows)[i].dir == dir { many += 1 }
+        i += 1
+    }
+    return many
+}
+
+# There must always be room, or the results in /o are other ones.
+proc is_full() {
+    alloc i := 0
+    alloc free := 0
+    loop i < INODES {
+        if Inode(inodes)[i].number == 0 { free += 1 }
+        i += 1
+    }
+    return free < 20
+}
+
+proc put_attr(at, n) {
+    n := Inode(n)
+    __memset(at, 0, 88)
+    __poke64(at, n.number)
+    __poke64(at + 8, inode_is_dir(n) ? 4096 : n.size)
+    __poke64(at + 16, n.size >> 9)
+    __poke64(at + 32, 1_700_000_000)
+    __poke32(at + 52, race_same_time ? 0 : n.stamp)
+    __poke32(at + 60, n.mode)
+    __poke32(at + 64, inode_is_dir(n) ? 1 : n.links)
+    __poke32(at + 68, n.user)
+    return __poke32(at + 72, n.group)
+}
+
+# How long something is true: seconds at `at`, nanoseconds at `nanos`.
+proc put_until(at, nanos) {
+    if true_for < 0 { return __poke64(at, -1) }
+    __poke64(at, 0)
+    return __poke32(nanos, true_for)
+}
+
+proc put_entry(at, n) {
+    n := Inode(n)
+    n.told := n.told + 1
+    __memset(at, 0, 40)
+    __poke64(at, n.number)
+    put_until(at + 16, at + 32)
+    put_until(at + 24, at + 36)
+    put_attr(at + 40, n)
+    return 128
+}
+
+proc open_new(n, how) {
+    alloc i := 0
+    loop i < OPENS {
+        alloc o := Open(opens)[i]
+        if o.number == 0 {
+            last_open += 1
+            o.number := last_open
+            o.node := n
+            o.how := how
+            n := Inode(n)
+            n.opens := n.opens + 1
+            return o
+        }
+        i += 1
+    }
+    return wrong("too many handles", 0)
+}
+
+proc open_find(number, n) {
+    alloc i := 0
+    loop i < OPENS {
+        alloc o := Open(opens)[i]
+        if o.number == number and number != 0 {
+            if o.node != n and lies == 0 { wrong("a handle of another file", number) }
+            return o
+        }
+        i += 1
+    }
+    if lies == 0 { wrong("a handle that there is not", number) }
+    return 0
+}
+
+proc put_open(at, n, how) {
+    __memset(at, 0, 16)
+    __poke64(at, Open(open_new(n, how)).number)
+    # What the kernel has in memory is right, if the file is what it was: that it has to see.
+    __poke32(at + 8, race == 0 ? rnd(2) * 2 | rnd(2) * 8 : race_kind == RACE_REOPEN ? 8 : 10)
+    return 16
+}
+
+proc count(list, by) {
+    alloc pid := __peek32(req + 32)
+    return __poke64(list + pid * 8, __peek64(list + pid * 8) + by)
+}
+
+# Do what the request in `req` says. The answer goes behind the header in `ans`, and its length
+# to `len`, or `error` is negative.
+proc serve() {
+    alloc op := __peek32(req + 4)
+    alloc nr := __peek64(req + 16)
+    alloc body := req + 40
+    alloc out := ans + 16
+    alloc user := __peek32(req + 24)
+    alloc group := __peek32(req + 28)
+    error := 0
+    len := 0
+    __memset(ans, 0, 256)
+    if op == FUSE_INIT {
+        len := 64
+        __poke32(out, 7)
+        __poke32(out + 4, 31)
+        __poke32(out + 12, FUSE_CAN)
+        __poke32(out + 20, 4096 << rnd(6))
+        __poke16(out + 28, 1 + rnd(40))
+        return 0
+    }
+    alloc n := Inode(inode_find(nr))
+    if n == 0 or (n.told <= 0 and nr != 1) {
+        if lies == 0 { wrong("a number that the kernel has forgotten, by request", op) }
+        error := 0 - ESTALE
+        return 0
+    }
+    if op == FUSE_LOOKUP {
+        alloc w := Naming(row_find(n, name_word(body)))
+        if w == 0 {
+            error := 0 - ENOENT
+            if rnd(2) == 0 {
+                error := 0
+                len := 128
+                put_until(out + 16, out + 32)
+            }
+        } else {
+            len := put_entry(out, w.child)
+        }
+    } elif op == FUSE_FORGET {
+        n.told := n.told - __peek64(body)
+        if n.told < 0 and lies == 0 { wrong("forgotten more often than told", n.told) }
+        inode_let_go(n)
+    } elif op == FUSE_GETATTR {
+        len := 104
+        put_until(out, out + 8)
+        put_attr(out + 16, n)
+    } elif op == FUSE_SETATTR {
+        serve_set(n, body, out)
+    } elif op == FUSE_READLINK {
+        len := n.size
+        __memcpy(out, n.data, len)
+    } elif op == FUSE_OPEN or op == FUSE_OPENDIR {
+        if (op == FUSE_OPENDIR) != inode_is_dir(n) and lies == 0 { wrong("the wrong kind is opened", nr) }
+        if (__peek32(body) & (O_CREAT | O_EXCL | O_TRUNC)) != 0 { wrong("flags that this does not get", __peek32(body)) }
+        if (lacks >> (op == FUSE_OPEN ? 0 : 1)) & 1 != 0 { error := 0 - ENOSYS } else { len := put_open(out, n, __peek32(body)) }
+    } elif op == FUSE_RELEASE or op == FUSE_RELEASEDIR {
+        alloc o := Open(open_find(__peek64(body), n))
+        if o != 0 {
+            o.number := 0
+            n.opens := n.opens - 1
+            inode_let_go(n)
+        }
+    } elif op == FUSE_FLUSH or op == FUSE_FSYNC or op == FUSE_FSYNCDIR {
+        if __peek64(body) != 0 { open_find(__peek64(body), n) }
+        if ((lacks >> 2) & 1) != 0 { error := 0 - ENOSYS }
+    } elif op == FUSE_READ {
+        serve_read(n, body, out)
+    } elif op == FUSE_WRITE {
+        serve_write(n, body, out)
+    } elif op == FUSE_READDIR {
+        serve_names(n, body, out)
+    } elif op == FUSE_STATFS {
+        len := 80
+        __poke64(out, 1000)
+        __poke64(out + 8, 500)
+        __poke32(out + 40, 4096)
+        __poke32(out + 48, 4096)
+    } elif op == FUSE_UNLINK or op == FUSE_RMDIR {
+        alloc w := Naming(row_find(n, name_word(body)))
+        if w == 0 {
+            error := 0 - ENOENT
+        } elif (op == FUSE_RMDIR) != inode_is_dir(w.child) {
+            error := 0 - (op == FUSE_RMDIR ? ENOTDIR : EISDIR)
+        } elif rows_in(w.child) != 0 {
+            error := 0 - ENOTEMPTY
+        } else {
+            row_drop(w)
+            count(done_names, 1)
+        }
+    } elif op == FUSE_RENAME or op == FUSE_RENAME2 {
+        serve_rename(n, op, body)
+    } else {
+        serve_new(n, op, body, out, user, group)
+    }
+    return 0
+}
+
+proc serve_set(n, body, out) {
+    n := Inode(n)
+    alloc set := __peek32(body)
+    if (set & SET_HANDLE) != 0 {
+        alloc o := Open(open_find(__peek64(body + 8), n))
+        if o != 0 {
+            if (o.how & O_ACCMODE) == O_RDONLY { wrong("cut with a handle for reading", 0) }
+        }
+    }
+    if (set & SET_MODE) != 0 {
+        if (__peek32(body + 68) & 0xF000) != (n.mode & 0xF000) and lies == 0 { wrong("another kind by chmod", __peek32(body + 68)) }
+        n.mode := (n.mode & 0xF000) | (__peek32(body + 68) & 0xFFF)
+    }
+    if (set & SET_USER) != 0 { n.user := __peek32(body + 76) }
+    if (set & SET_GROUP) != 0 { n.group := __peek32(body + 80) }
+    if (set & SET_SIZE) != 0 and (n.mode & 0xF000) != 0x8000 and lies == 0 { wrong("another length for something that is no file, but", n.mode) }
+    if (set & SET_SIZE) != 0 { n.cut := 1 }
+    if (set & SET_SIZE) != 0 { inode_size(n, min2(__peek64(body + 16), DATA_MOST)) }
+    if (set & SET_WRITTEN) != 0 { inode_changed(n) }
+    count(done_sets, 1)
+    len := 104
+    put_until(out, out + 8)
+    return put_attr(out + 16, n)
+}
+
+proc serve_read(n, body, out) {
+    n := Inode(n)
+    alloc at := __peek64(body + 8)
+    if __peek64(body) != 0 {
+        alloc o := Open(open_find(__peek64(body), n))
+        if o != 0 {
+            if (o.how & O_ACCMODE) == O_WRONLY { wrong("read with a handle for writing", 0) }
+        }
+    }
+    len := min2(__peek32(body + 16), max2(n.size - at, 0))
+    return __memcpy(out, n.data + at, len)
+}
+
+proc serve_write(n, body, out) {
+    n := Inode(n)
+    alloc at := __peek64(body + 8)
+    alloc size := __peek32(body + 16)
+    if __peek32(req) != 80 + size { wrong("a write of another length", size) }
+    if __peek64(body) != 0 {
+        alloc o := Open(open_find(__peek64(body), n))
+        if o != 0 {
+            if (o.how & O_ACCMODE) == O_RDONLY { wrong("written with a handle for reading", 0) }
+            if (o.how & O_APPEND) != 0 and at != n.size and lies == 0 and n.cut == 0 { wrong("it is to be added at the end, and not at", at) }
+        }
+    }
+    if size > most_written and lies == 0 { wrong("more at once than was agreed", size) }
+    if at + size > DATA_MOST {
+        if lies == 0 { wrong("a file that is too long for this test", at + size) }
+        error := 0 - EFBIG                      # it has said that the file is that long
+        return 0
+    }
+    if rnd(12) == 0 and size > 1 and race == 0 { size := 1 + rnd(size) }      # it need not take all
+    if at + size > n.size { inode_size(n, at + size) }
+    __memcpy(n.data + at, body + 40, size)
+    inode_changed(n)
+    count(done_bytes, size)
+    len := 8
+    return __poke32(out, size)
+}
+
+proc serve_names(dir, body, out) {
+    alloc i := __peek64(body + 8)
+    alloc most := min2(__peek32(body + 16), 24 * (1 + rnd(30)) + 8)
+    if __peek64(body) != 0 { open_find(__peek64(body), dir) }
+    # Places are rows and 3, behind "." and "..".
+    loop i < ROWS + 2 and len + 32 <= most {
+        alloc name := 46
+        alloc number := 1
+        if i == 1 { name := 0x2E2E }
+        if i >= 2 {
+            alloc w := Naming(rows)[i - 2]
+            name := 0
+            if w.dir == dir {
+                name := w.name
+                number := w.child.number
+            }
+        }
+        i += 1
+        if name != 0 {
+            __poke64(out + len + 24, name)
+            alloc n := cstr_len(out + len + 24)
+            __poke64(out + len, number)
+            __poke64(out + len + 8, i)
+            __poke32(out + len + 16, n)
+            __poke32(out + len + 20, 0)
+            if i > 2 { __poke32(out + len + 20, Naming(rows)[i - 3].child.mode >> 12) }
+            len += 32
+        }
+    }
+    return 0
+}
+
+proc serve_rename(dir, op, body) {
+    alloc to := inode_find(__peek64(body))
+    body += 8
+    alloc over := 1
+    if op == FUSE_RENAME2 {
+        if ((lacks >> 3) & 1) != 0 {
+            error := 0 - ENOSYS
+            return 0
+        }
+        over := __peek32(body) == 0
+        body += 8
+    }
+    alloc name := name_word(body)
+    alloc new := name_word(body + cstr_len(body) + 1)
+    if to == 0 {
+        error := 0 - ESTALE
+        return 0
+    }
+    if rename_row(dir, name, to, new, over) == 0 { return 0 }
+    return count(done_names, 1)
+}
+
+# Returns whether anything has changed.
+proc rename_row(dir, name, to, new, over) {
+    alloc w := Naming(row_find(dir, name))
+    alloc there := Naming(row_find(to, new))
+    if w == 0 {
+        error := 0 - ENOENT
+        return 0
+    }
+    if Inode(to).links == 0 { error := 0 - ENOENT }
+    if inode_in(to, w.child) { error := 0 - EINVAL }
+    if error != 0 { return 0 }
+    if there != 0 {
+        if over == 0 { error := 0 - EEXIST }
+        if inode_is_dir(there.child) and rows_in(there.child) != 0 { error := 0 - ENOTEMPTY }
+        if inode_is_dir(there.child) != inode_is_dir(w.child) { error := 0 - EISDIR }
+        if there.child == w.child or error != 0 {
+            return 0
+        }
+        row_drop(there)
+    }
+    alloc n := Inode(w.child)
+    n.links := n.links + 1
+    row_drop(w)
+    row_new(to, new, n)
+    n.links := n.links - 1
+    return 1
+}
+
+# Whatever makes a name.
+proc serve_new(dir, op, body, out, user, group) {
+    alloc mode := 0
+    alloc n := Inode(0)
+    alloc made := 0
+    alloc flags := 0
+    if op == FUSE_MKDIR {
+        mode := 0x4000 | __peek32(body)
+        body += 8
+    } elif op == FUSE_MKNOD {
+        mode := __peek32(body)
+        body += 16
+    } elif op == FUSE_CREATE {
+        flags := __peek32(body)
+        mode := __peek32(body + 4)
+        body += 16
+    } elif op == FUSE_SYMLINK {
+        mode := 0xA1FF
+    } elif op == FUSE_LINK {
+        n := Inode(inode_find(__peek64(body)))
+        body += 8
+    } else { wrong("the kernel asks something new", op) }
+    if op == FUSE_CREATE and ((lacks >> 4) & 1) != 0 {
+        error := 0 - ENOSYS
+        return 0
+    }
+    if Inode(dir).links == 0 {
+        error := 0 - ENOENT                     # somebody else has removed it
+        return 0
+    }
+    alloc name := name_word(body)
+    alloc there := Naming(row_find(dir, name))
+    if there != 0 {
+        # Somebody else was faster.
+        if op != FUSE_CREATE or (flags & O_EXCL) != 0 or (there.child.mode & 0xF000) != 0x8000 {
+            error := 0 - EEXIST
+            return 0
+        }
+        n := there.child
+    } else {
+        if op == FUSE_LINK and n == 0 {
+            error := 0 - ESTALE
+            return 0
+        }
+        if n == 0 { n := Inode(inode_new(mode, user, group)) }
+        if n != 0 { made := row_new(dir, name, n) }
+        if made == 0 {
+            if n != 0 { inode_let_go(n) }
+            error := 0 - ENOSPC
+            return 0
+        }
+        if op == FUSE_SYMLINK {
+            alloc target := body + cstr_len(body) + 1
+            n.size := cstr_len(target)
+            __memcpy(n.data, target, n.size)
+        }
+        inode_changed(n)
+        count(done_names, 1)
+    }
+    len := put_entry(out, n)
+    if op == FUSE_CREATE { len += put_open(out + 128, n, flags) }
+    return 0
+}
+
+alloc most_written     := 0
+
+# Do the request in `req`, and put the answer in `ans`.
+proc answer() {
+    alloc unique := __peek64(req + 8)
+    serve()
+    if error != 0 { len := 0 }
+    if __peek32(req + 4) == FUSE_INIT { most_written := __peek32(ans + 36) }
+    __poke32(ans, 16 + len)
+    __poke32(ans + 4, error)
+    return __poke64(ans + 8, unique)
+}
+
+# Give the answer in `ans` to the kernel, which has asked `op`.
+proc give(op) {
+    alloc unique := __peek64(ans + 8)
+    alloc n := __peek32(ans)
+    if op == FUSE_FORGET or op == FUSE_RELEASE or op == FUSE_RELEASEDIR { return 0 }
+    if lies != 0 {
+        if rnd(lies) == 0 and (op != FUSE_INIT or rnd(4) == 0) { n := lie(n) }
+    }
+    # It ends where nothing is: the kernel may not read more than there is.
+    alloc piece := fence_new(n)
+    __memcpy(piece, ans, n)
+    alloc r := talk_write(server, open_one, piece, n)
+    fence_drop(piece, n)
+    if r < 0 {
+        refused += 1
+        if lies != 0 {
+            # Then it says that it cannot do it.
+            __poke32(ans, 16)
+            __poke32(ans + 4, 0 - EIO)
+            __poke64(ans + 8, unique)
+            talk_write(server, open_one, ans, 16)
+        }
+    }
+    if r < 0 and lies == 0 and r != 0 - ENOENT { wrong("a right answer is refused, to request", op) }
+    return r
+}
+
+proc odd_number() {
+    alloc k := rnd(10)
+    if k == 0 { return 0 }
+    if k == 1 { return -1 }
+    if k == 2 { return 1 << 63 }
+    if k == 3 { return 0x7FFFFFFFFFFFFFFF }
+    if k == 4 { return 1 + rnd(last_number) }
+    if k == 5 { return 1 << rnd(64) }
+    if k == 6 { return 4096 * rnd(100) }
+    if k == 7 { return 0xFFFFFFFF }
+    if k == 8 { return 0 - rnd(5000) }
+    return (rnd(1 << 30) << 32) | rnd(1 << 30)
+}
+
+proc lie(n) {
+    alloc k := rnd(8)
+    if k == 0 { n := 16 + rnd(9000) }
+    if k == 1 {
+        __poke32(ans + 4, 0 - rnd(140))
+        n := 16
+    }
+    if k == 2 { n := 16 + rnd(n) }
+    __poke32(ans, n)
+    if k == 3 { __poke64(ans + 8 * rnd(2), odd_number()) }
+    if k > 3 and n > 16 {
+        alloc times := 1 + rnd(5)
+        loop times > 0 {
+            alloc at := ans + 16 + rnd(min2(n - 16, 200))
+            alloc how := rnd(3)
+            if how == 0 { __poke8(at, rnd(256)) }
+            if how == 1 { __poke64(at & (-8), odd_number()) }
+            if how == 2 { __poke32(at & (-4), odd_number()) }
+            times -= 1
+        }
+    }
+    return n
+}
+
+# The server does something: it reads a request and answers it now or later, in any order.
+# Returns 0 if there is nothing to do.
+proc play() {
+    if talk == 0 { return 0 }
+    alloc was := who
+    alloc leaves := who_leaves
+    who := server
+    who_leaves := 0
+    alloc some := Waiting(0)
+    alloc free := Waiting(0)
+    alloc i := 0
+    alloc from := rnd(WAITING)
+    loop i < WAITING {
+        alloc w := Waiting(waiting)[(from + i) % WAITING]
+        if w.used != 0 { some := w } else { free := w }
+        i += 1
+    }
+    alloc did := 0
+    if free != 0 and (some == 0 or rnd(3) != 0) {
+        alloc room := max2(REQUEST_MOST, 0)
+        alloc n := talk_read(server, open_one, free.at, room)
+        if n > 0 {
+            did := 1
+            answers += 1
+            if n != __peek32(free.at) or n > REQUEST_MOST { wrong("a request with a wrong length", n) }
+            alloc op := __peek32(free.at + 4)
+            alloc now := rnd(2) == 0 or op == FUSE_FORGET or op == FUSE_RELEASE or op == FUSE_RELEASEDIR or op == FUSE_INIT
+            if now {
+                req := free.at
+                answer()
+                give(op)
+            } else {
+                free.used := 1
+                free.op := op
+            }
+        } elif n != 0 - EAGAIN and n != 0 - ENODEV {
+            wrong("no request, but", n)
+        }
+    }
+    if did == 0 and some != 0 {
+        # Something can be done long before anybody hears of it.
+        if some.used == 1 {
+            req := some.at
+            answer()
+        } else {
+            __memcpy(ans, some.at, __peek32(some.at))
+        }
+        if some.used == 1 and rnd(2) == 0 {
+            __memcpy(some.at, ans, __peek32(ans))
+            some.used := 2
+        } else {
+            some.used := 0
+            give(some.op)
+        }
+        did := 1
+    }
+    who := was
+    who_leaves := leaves
+    return did
+}
+
+# === The Programs ===========================================================
+
+alloc PROGRAMS         := 3
+alloc FILES            := 4
+
+alloc Prog := __layout({
+    p: 8, busy: 8,
+    path: 8, other: 8,                      # each has room for one in /m and one in /o
+    text: 8,
+    buf: 8, out: 8, back: 8, st: 8,
+    files: 8                                # for each file open files in /m and in /o
+})
+
+alloc progs            := 0
+alloc root             := 0               # one more, that is root, and makes no calls at random
+alloc calls            := 0
+alloc good             := 0
+alloc compared         := 0
+alloc round_now        := 0
+alloc depth            := 0
+alloc in_both          := 0               # the call is made for both, and this is side 0
+alloc BUF_MOST         := 66000
+
+alloc CALL_OPEN        := 0
+alloc CALL_CLOSE       := 1
+alloc CALL_READ        := 2
+alloc CALL_WRITE       := 3
+alloc CALL_CUT_OPEN    := 4
+alloc CALL_CUT         := 5
+alloc CALL_UNLINK      := 6
+alloc CALL_RMDIR       := 7
+alloc CALL_MKDIR       := 8
+alloc CALL_RENAME      := 9
+alloc CALL_LINK        := 10
+alloc CALL_SYMLINK     := 11
+alloc CALL_READLINK    := 12
+alloc CALL_CHMOD       := 13
+alloc CALL_CHOWN       := 14
+alloc CALL_TIMES       := 15
+alloc CALL_STAT        := 16
+alloc CALL_SYNC        := 17
+alloc CALL_MKNOD       := 18
+alloc CALL_NAMES       := 19              # through file k, which is a directory
+alloc CALL_END         := 20              # how long an open file is
+alloc CALLS            := 21
+
+# Names have one or two letters.
+proc some_rel(at) {
+    alloc deep := 1
+    if rnd(3) == 0 { deep := 2 + rnd(2) }
+    loop deep > 0 {
+        # More often than not a to d are files and e to g directories.
+        # Calls that overlap are more often about the same one.
+        __poke8(at, 97 + rnd(overlap ? 2 : 4))
+        if deep > 1 or rnd(6) == 0 { __poke8(at, 101 + rnd(overlap ? 1 : 3)) }
+        at += 1
+        if rnd(30) == 0 {
+            __poke8(at, 97 + rnd(3))
+            at += 1
+        }
+        deep -= 1
+        if deep > 0 {
+            if rnd(20) == 0 {
+                __poke32(at, 0x2E2E652F)        # "/e.." is a name as well
+                __poke8(at, 47)
+                __poke8(at + 1, 101)
+                __poke8(at + 2, 47)
+                __poke8(at + 3, 46)
+                __poke8(at + 4, 46)
+                at += 5
+            }
+            __poke8(at, 47)
+            at += 1
+        }
+    }
+    return __poke8(at, 0)
+}
+
+# A path for both sides.
+proc some_path(two) {
+    __poke32(two, 0x2F6D2F)                     # "/m/"
+    some_rel(two + 3)
+    __memcpy(two + PATH_MAX, two, 64)
+    return __poke8(two + PATH_MAX + 1, 111)     # "/o/"
+}
+
+# The same with the path `from`, or 0 for "a".
+proc path_put(two, from) {
+    __poke32(two, 0x2F6D2F)
+    if from == 0 { __poke16(two + 3, 97) } else { cstr_copy(two + 3, from, 100) }
+    __memcpy(two + PATH_MAX, two, 128)
+    return __poke8(two + PATH_MAX + 1, 111)
+}
+
+proc file_at(g, k, side) { return Prog(g).files + (k * 2 + side) * 8 }
+
+# As in proc.omg: directories of volume k that are open are nowhere now.
+proc proc_dir_gone(k) {
+    alloc i := 0
+    loop i < PROGRAMS * FILES * 2 {
+        alloc d := __peek64(Prog(progs)[i // (FILES * 2)].files + i % (FILES * 2) * 8)
+        if d != 0 {
+            if __peek64(d + FD_KIND) == FD_DIR and __peek64(d + FD_FILE) >> NODE_SHIFT == k { __poke64(d + FD_FILE, fs_hold(FS_NOWHERE)) }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Close open file d, as fd_close does it.
+proc close(d) {
+    handle_close(d)
+    if __peek64(d + FD_KIND) == FD_DISK { of_put(__peek64(d + FD_FILE)) }
+    if __peek64(d + FD_KIND) == FD_DIR { fs_unhold(__peek64(d + FD_FILE)) }
+    return kfree(d)
+}
+
+# One system call, as syscall_dispatch makes it.
+proc call(g, what, side, k, a, b, c) {
+    g := Prog(g)
+    alloc was := who
+    alloc r := CALL_ONCE_MORE
+    alloc times := 0
+    who := g.p
+    __poke64(who + P_BUF, g.st)
+    loop r == CALL_ONCE_MORE {
+        r := one_call(g, what, side, k, a, b, c)
+        if __peek64(who + P_ASKED) != 0 or __peek64(who + P_DOUBT) != 0 { r := asked_end(who, r) }
+        times += 1
+        if times > 2000 { wrong("a call that never ends, of kind", what) }
+        if fs_depth != 0 { wrong("a call has kept the lock, of kind", what) }
+    }
+    if __peek64(who + P_ASKED) != 0 or __peek64(who + P_ASKS) != 0 or __peek64(who + P_DOUBT) != 0 { wrong("a call has forgotten what it asked, of kind", what) }
+    who := was
+    return r
+}
+
+proc one_call(g, what, side, k, a, b, c) {
+    g := Prog(g)
+    alloc p := who
+    alloc path := g.path + side * PATH_MAX
+    alloc other := g.other + side * PATH_MAX
+    alloc at := file_at(g, k, side)
+    alloc d := __peek64(at)
+    if what == CALL_OPEN {
+        # As sys_open.
+        alloc new := kcalloc(FD_SIZE)
+        if new == 0 { return 0 - ENOMEM }
+        __poke64(new + FD_FLAGS, a & (O_ACCMODE | O_APPEND | O_DSYNC | O_DIRECTORY | O_NOFOLLOW))
+        fs_enter()
+        alloc r := sys_open_locked(p, new, path, a, b)
+        fs_leave()
+        if r < 0 {
+            if __peek64(new + FD_HANDLE) != 0 or __peek64(new + FD_KIND) != 0 { wrong("an open file after an error", r) }
+            kfree(new)
+            return r
+        }
+        if side == 1 and __peek64(new + FD_KIND) == FD_DIR {
+            # There, a directory that is open could not be removed.
+            close(new)
+            new := 0
+        }
+        __poke64(at, new)
+        return r
+    }
+    if what == CALL_CLOSE and d == 0 { return 0 }
+    if what == CALL_CLOSE {
+        # As sys_close.
+        alloc saved := 0
+        if __peek64(d + FD_HANDLE) != 0 and __peek64(d + FD_KIND) == FD_DISK {
+            saved := fuse_flush(d)
+            if __peek64(p + P_ASKS) != 0 { return saved }
+        }
+        close(d)
+        __poke64(at, 0)
+        return saved
+    }
+    if what == CALL_READ {
+        alloc r := file_move(p, d, a, g.out, b, OF_READ)
+        return r
+    }
+    if what == CALL_WRITE { return file_move(p, d, a, g.buf, b, OF_WRITE) }
+    if what == CALL_CUT_OPEN { return file_set_len(p, __peek64(d + FD_FILE), a) }
+    if what == CALL_CUT { return file_cut(p, FS_ROOT, path, a) }
+    if what == CALL_UNLINK { return fs_delete(FS_ROOT, path) }
+    if what == CALL_RMDIR { return fs_rmdir(FS_ROOT, path) }
+    if what == CALL_MKDIR { return fs_mkdir_as(FS_ROOT, path, a) }
+    if what == CALL_RENAME { return fs_rename_to(FS_ROOT, path, FS_ROOT, other, a) }
+    if what == CALL_LINK { return fs_link(FS_ROOT, path, 0, FS_ROOT, other) }
+    if what == CALL_SYMLINK { return fs_symlink(FS_ROOT, g.text, path) }
+    if what == CALL_CHMOD { return fs_chmod(FS_ROOT, path, a, 1) }
+    if what == CALL_SYNC {
+        if side == 1 { return 0 }
+        return sys_fsync(p, d)
+    }
+    if what == CALL_MKNOD {
+        alloc f := fs_special_new(FS_ROOT, path, a, 0 - EEXIST)
+        if f > 0 {
+            of_put(f)
+            return 0
+        }
+        return f
+    }
+    if what == CALL_NAMES { return dir_read(p, d, g.out, a) }
+    alloc r := 0
+    fs_enter()
+    if what == CALL_END {
+        r := of_fresh(__peek64(d + FD_FILE))
+        if r == 0 { r := __peek64(__peek64(d + FD_FILE) + OF_LEN) }
+    } elif what == CALL_READLINK {
+        r := fs_find_as(FS_ROOT, path, 0)
+        if r >= 0 { r := fs_node_kind(r) == ENT_LINK ? fs_link_text(r, g.out) : 0 - EINVAL }
+    } elif what == CALL_CHOWN {
+        r := fs_find_as(FS_ROOT, path, 1)
+        if r >= 0 { r := fs_chown_entry(r, a, b) }
+    } elif what == CALL_TIMES {
+        r := fs_find_as(FS_ROOT, path, 1)
+        __poke64(p + P_WHEN_READ, a)
+        __poke64(p + P_WHEN, b)
+        if r >= 0 { r := utimes_set(p, r) }
+    } elif what == CALL_STAT {
+        r := fs_find_as(FS_ROOT, path, a)
+        if r >= 0 { r := stat_entry(p, r, g.back) }
+    }
+    fs_leave()
+    return r
+}
+
+proc done(list, g) {
+    alloc pid := __peek64(Prog(g).p + P_PID)
+    return __peek64(list + pid * 8)
+}
+
+# A call at random, of program g.
+proc some_call(g) {
+    g := Prog(g)
+    alloc what := rnd(CALLS + (overlap ? 30 : 9))
+    if what >= CALLS {
+        what := CALL_WRITE
+        if rnd(2) == 0 { what := CALL_READ }
+        if rnd(4) == 0 { what := CALL_OPEN }
+    }
+    alloc k := rnd(FILES)
+    alloc a := 0
+    alloc b := 0
+    some_path(g.path)
+    some_path(g.other)
+    alloc d := __peek64(file_at(g, k, 0))
+    alloc kind := 0
+    alloc how := 0
+    if d != 0 {
+        kind := __peek64(d + FD_KIND)
+        how := __peek64(d + FD_FLAGS) & O_ACCMODE
+    }
+    if what == CALL_READ or what == CALL_WRITE or what == CALL_CUT_OPEN or what == CALL_END {
+        if kind == FD_DIR { what := CALL_NAMES }
+        if kind == 0 { what := CALL_OPEN }
+        if (what == CALL_READ and how == O_WRONLY) or (what == CALL_WRITE and how == O_RDONLY) or (what == CALL_CUT_OPEN and how == O_RDONLY) { what := CALL_CLOSE }
+    }
+    if what == CALL_NAMES and kind != FD_DIR { what := kind == 0 ? CALL_OPEN : CALL_CLOSE }
+    if (what == CALL_CLOSE or what == CALL_SYNC) and kind == 0 { what := CALL_OPEN }
+    if what == CALL_OPEN and d != 0 { what := CALL_CLOSE }
+    if what == CALL_OPEN {
+        a := rnd(3)
+        if rnd(3) != 0 { a := O_RDWR }
+        if rnd(2) == 0 { a := a | O_CREAT }
+        if rnd(5) == 0 { a := a | O_EXCL }
+        if rnd(5) == 0 { a := a | O_TRUNC }
+        if rnd(5) == 0 { a := a | O_APPEND }
+        if rnd(12) == 0 { a := a | O_DSYNC }
+        if rnd(12) == 0 { a := a | O_NOFOLLOW }
+        if rnd(5) == 0 { a := O_RDONLY | O_DIRECTORY }
+        b := some_mode()
+    }
+    if what == CALL_READ or what == CALL_WRITE {
+        a := -1
+        if rnd(2) == 0 { a := rnd(60000) }
+        if rnd(4) == 0 { a := rnd(300) }
+        b := 1 + rnd(200)
+        if rnd(3) == 0 { b := 1 + rnd(BUF_MOST) }
+        # Where it is left, it does not get longer without end.
+        if what == CALL_WRITE and ((a < 0 and __peek64(d + FD_POS) > 50000) or (__peek64(d + FD_FLAGS) & O_APPEND) != 0) { b := 1 + rnd(100) }
+        if what == CALL_WRITE and __peek64(__peek64(d + FD_FILE) + OF_LEN) > 120000 { what := CALL_CLOSE }
+        alloc i := rnd(50)
+        loop i < b {
+            __poke8(g.buf + i, rnd(256))
+            i += 1 + rnd(40)
+        }
+    }
+    if what == CALL_CUT or what == CALL_CUT_OPEN { a := rnd(3) == 0 ? rnd(300) : rnd(70000) }
+    if what == CALL_MKDIR or what == CALL_CHMOD or what == CALL_MKNOD { a := some_mode() }
+    if what == CALL_RENAME { a := rnd(2) }
+    if what == CALL_SYMLINK {
+        if rnd(3) == 0 { some_rel(g.text) } else { __poke16(g.text, 97 + rnd(8)) }
+    }
+    if what == CALL_MKDIR or what == CALL_RMDIR {
+        # A directory, mostly.
+        alloc end := g.path + cstr_len(g.path) - 1
+        if rnd(4) != 0 {
+            __poke8(end, 101 + rnd(3))
+            __poke8(end + PATH_MAX, __peek8(end))
+        }
+    }
+    if what == CALL_CHOWN {
+        a := rnd(3) == 0 ? ID_SAME : 1000 + rnd(3)
+        b := rnd(3) == 0 ? ID_SAME : 1000 + rnd(3)
+    }
+    if what == CALL_TIMES {
+        a := some_time()
+        b := some_time()
+    }
+    if what == CALL_STAT { a := rnd(2) }
+    if what == CALL_NAMES { a := 24 + rnd(300) }
+    if rnd(40) == 0 and (what == CALL_OPEN or what == CALL_STAT or what == CALL_CHMOD or what == CALL_TIMES) {
+        # The directory itself.
+        __poke8(g.path + 2, 0)
+        __poke8(g.path + PATH_MAX + 2, 0)
+    }
+    if overlap and what == CALL_OPEN and rnd(3) != 0 {
+        # Then calls meet at one file and one directory.
+        path_put(g.path, 0)
+        a := O_RDWR | O_CREAT | rnd(2) * O_APPEND
+        if rnd(3) == 0 {
+            a := O_RDONLY | O_DIRECTORY
+            __poke8(g.path + 2, 0)
+            __poke8(g.path + PATH_MAX + 2, 0)
+        }
+    }
+    if is_full() and (what == CALL_OPEN or what == CALL_MKDIR or what == CALL_MKNOD or what == CALL_SYMLINK) { what := CALL_UNLINK }
+    return this_call(g, what, k, a, b)
+}
+
+proc some_mode() {
+    alloc k := rnd(6)
+    if k == 0 { return rnd(512) }
+    if k == 1 { return 448 }
+    if k == 2 { return 511 | MODE_STICKY }
+    if k == 3 { return 420 }
+    return 511
+}
+
+proc some_time() {
+    alloc k := rnd(3)
+    if k == 0 { return TIME_SAME }
+    if k == 1 { return TIME_NOW }
+    return time_pack(1_600_000_000 + rnd(1000), 0)
+}
+
+proc this_call(g, what, k, a, b) {
+    g := Prog(g)
+    alloc p := g.p
+    alloc names := done(done_names, g)
+    alloc sets := done(done_sets, g)
+    alloc wrote := done(done_bytes, g)
+    alloc d := __peek64(file_at(g, k, 0))
+    alloc pos := 0
+    if d != 0 { pos := __peek64(d + FD_POS) }
+    g.busy := 1
+    calls += 1
+    who_leaves := 0
+    alloc r := call(g, what, 0, k, a, b, 0)
+    who_leaves := 0
+    g.busy := 0
+    if r >= 0 { good += 1 }
+    names := done(done_names, g) - names
+    sets := done(done_sets, g) - sets
+    wrote := done(done_bytes, g) - wrote
+    if lies != 0 or no_memory != 0 { return r }
+    # Whatever is asked for is done once, and nothing else.
+    alloc names_a := what == CALL_UNLINK or what == CALL_RMDIR or what == CALL_MKDIR or what == CALL_LINK or what == CALL_SYMLINK or what == CALL_MKNOD
+    if names_a and names != (r == 0) { wrong("how often this was done, after it said", r) }
+    if what == CALL_RENAME and (names > 1 or (r < 0 and names != 0)) { wrong("how often it was renamed, after it said", r) }
+    if what == CALL_OPEN and (names > 1 or (r < 0 and names != 0)) and same { wrong("how often it was made, after it said", r) }
+    if (what == CALL_CHMOD or what == CALL_CHOWN or what == CALL_TIMES) and (sets > 1 or (r < 0 and sets != 0)) { wrong("how often it was set, after it said", r) }
+    if (what == CALL_CUT or what == CALL_CUT_OPEN or what == CALL_OPEN) and (sets > 1 or (r < 0 and sets != 0)) { wrong("how often it was cut, after it said", r) }
+    if what == CALL_WRITE and wrote != max2(r, 0) { wrong("bytes that were written, and not what it said", wrote) }
+    if what != CALL_WRITE and wrote != 0 { wrong("bytes that nobody wanted to write", wrote) }
+    if r == 0 - EIO or r == 0 - ESTALE or r == 0 - ENOMEM {
+        if overlap == 0 { wrong("a call has failed, and nothing was wrong, of kind", what) }
+    }
+    if same == 0 { return r }
+    __memcpy(g.back + 1024, g.back, 144)
+    if what == CALL_READ and r > 0 { __memcpy(g.back + 4096, g.out, r) }
+    if what == CALL_READLINK and r > 0 { __memcpy(g.back + 4096, g.out, r) }
+    alloc both := 0
+    if what == CALL_WRITE and r < b and r > 0 { b := r }        # the server took less
+    if what != CALL_NAMES { both := call(g, what, 1, k, a, b, 0) }
+    if what == CALL_NAMES or what == CALL_SYNC {
+        if r == 0 - ENOENT and what == CALL_NAMES {
+            if fs_links(__peek64(d + FD_FILE)) == 0 { return r }
+        }
+        if r < 0 { wrong("names cannot be read, or nothing can be saved:", r) }
+        return r
+    }
+    compared += 1
+    if r != both {
+        put("kind ")
+        put_int(what)
+        put(" ")
+        put_at(g.path)
+        put(" ")
+        put_at(g.other)
+        put(" ")
+        put_int(a)
+        put(" ")
+        put_int(b)
+        put(" by ")
+        put_int(files_uid(p))
+        put(": ")
+        put_int(r)
+        put(", and on an ordinary filesystem ")
+        put_int(both)
+        wrong("", 0)
+    }
+    if (what == CALL_READ or what == CALL_READLINK) and r > 0 {
+        if __memcmp(g.back + 4096, g.out, r) != 0 { wrong("it has read something else than there is, at", a < 0 ? pos : a) }
+    }
+    if what == CALL_STAT and r == 0 { compare_stat(g.back + 1024, g.back, g.path) }
+    return r
+}
+
+proc put_at(p) { return write(p, cstr_len(p)) }
+
+proc compare_stat(m, o, path) {
+    alloc is_dir := (__peek32(m + 24) & 0xF000) == 0x4000
+    if __peek32(m + 24) != __peek32(o + 24) or __peek64(m + 28) != __peek64(o + 28) {
+        put_at(path)
+        put_int(__peek32(m + 24))
+        put(" ")
+        put_int(__peek32(o + 24))
+        wrong(" is the mode of another file, or it belongs to another user:", __peek32(m + 28))
+    }
+    if is_dir == 0 and (__peek64(m + 48) != __peek64(o + 48) or __peek64(m + 16) != __peek64(o + 16)) {
+        put_at(path)
+        put(" of ")
+        put_int(__peek64(m + 48))
+        put(" bytes and ")
+        put_int(__peek64(m + 16))
+        put(" names, and not ")
+        put_int(__peek64(o + 48))
+        put(" and ")
+        put_int(__peek64(o + 16))
+        wrong("", 0)
+    }
+    return 0
+}
+
+# === In the Meantime ========================================================
+
+# Somebody waits: things go on until that is over.
+proc go_on() {
+    if signals != 0 and rnd(30) == 0 { who_leaves := 1 }
+    if no_memory != 0 and rnd(20) == 0 { heap_fails := rnd(12) }
+    if no_memory != 0 and rnd(20) == 0 { pages_fail := rnd(6) }
+    if lies != 0 and rnd(3000) == 0 {
+        talk_ends()
+        return 0
+    }
+    if lies != 0 and rnd(3000) == 0 {
+        mount_drop(vol, DROP_NOW)
+        return 0
+    }
+    if overlap != 0 and depth < PROGRAMS - 1 and rnd(3) == 0 {
+        alloc g := Prog(progs)[rnd(PROGRAMS)]
+        if g.busy == 0 {
+            alloc was := who
+            alloc leaves := who_leaves
+            depth += 1
+            some_call(g)
+            depth -= 1
+            who := was
+            who_leaves := leaves
+            return 0
+        }
+    }
+    if play() == 0 and talk != 0 {
+        # What this one waits for, a program further down has. It gives up.
+        if depth > 0 { who_leaves := 1 } elif Talk(talk).vol != 0 { wrong("somebody waits for what was never asked", 0) }
+    }
+    return 0
+}
+
+# One of all names.
+proc check_some() {
+    alloc i := rnd(ROWS)
+    alloc steps := 0
+    loop steps < ROWS {
+        alloc w := Naming(rows)[(i + steps) % ROWS]
+        if w.dir != 0 {
+            alloc path := kmalloc(256)
+            row_path(w, path)
+            alloc calm := signals
+            alloc alone := overlap
+            signals := 0
+            overlap := 0
+            check_one(w, path)
+            signals := calm
+            overlap := alone
+            return kfree(path)
+        }
+        steps += 1
+    }
+    return 0
+}
+
+# Whoever has file n open reads it again.
+proc read_again(n) {
+    alloc i := 0
+    loop i < PROGRAMS * FILES {
+        alloc g := Prog(progs)[i // FILES]
+        alloc d := __peek64(file_at(g, i % FILES, 0))
+        if d != 0 {
+            if __peek64(d + FD_KIND) == FD_DISK {
+                alloc f := File(__peek64(d + FD_FILE))
+                if FNode(f.entry).number == Inode(n).number {
+                    if (__peek64(d + FD_FLAGS) & O_ACCMODE) != O_WRONLY { this_call(g, CALL_READ, i % FILES, rnd(2) * rnd(3000), BUF_MOST) }
+                    if rnd(3) == 0 { this_call(g, CALL_END, i % FILES, 0, 0) }
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+alloc vol              := 0
+
+proc talk_ends() {
+    if talk != 0 { talk_close(talk) }
+    talk := 0
+    alloc i := 0
+    loop i < WAITING {
+        __poke64(waiting + i * __sizeof(Waiting), 0)
+        i += 1
+    }
+    return 0
+}
+
+# Somebody else changes something on the server, and in /o the same is done.
+proc other_change() {
+    alloc me := Prog(root)
+    alloc w := Naming(rows)[rnd(ROWS)]
+    if w.dir == 0 { return 0 }
+    alloc rel := kmalloc(256)
+    if row_path(w, rel) > 100 { return kfree(rel) }
+    path_put(me.path, rel)
+    kfree(rel)
+    alloc n := w.child
+    alloc k := rnd(7)
+    alloc r := 0
+    if k == 0 and (n.mode & 0xF000) == 0x8000 {
+        alloc size := rnd(20000)
+        if call(root, CALL_CUT, 1, 0, size, 0, 0) != 0 { wrong("it cannot be cut there", 0) }
+        inode_size(n, size)
+        read_again(n)
+    } elif k == 1 and (n.mode & 0xF000) == 0x8000 and n.size > 0 {
+        # The same length, but other contents.
+        alloc at := rnd(n.size)
+        __poke8(me.buf, rnd(256))
+        if call(root, CALL_OPEN, 1, 0, O_WRONLY, 0, 0) != 0 { wrong("it cannot be opened there", 0) }
+        if call(root, CALL_WRITE, 1, 0, at, 1, 0) != 1 { wrong("it cannot be written to there", 0) }
+        call(root, CALL_CLOSE, 1, 0, 0, 0, 0)
+        __poke8(n.data + at, __peek8(me.buf))
+        inode_changed(n)
+        read_again(n)
+    } elif k == 2 and rows_in(n) == 0 {
+        r := call(root, inode_is_dir(n) ? CALL_RMDIR : CALL_UNLINK, 1, 0, 0, 0, 0)
+        if r != 0 { wrong("it cannot be removed there", r) }
+        row_drop(w)
+    } elif k == 3 {
+        alloc mode := some_mode()
+        if (n.mode & 0xF000) == 0xA000 { return 0 }
+        if call(root, CALL_CHMOD, 1, 0, mode, 0, 0) != 0 { wrong("its mode cannot be changed there", 0) }
+        n.mode := (n.mode & 0xF000) | mode
+        inode_changed(n)
+    } elif k == 4 and is_full() == 0 {
+        # Something new beside it.
+        alloc name := 97 + rnd(8)
+        alloc end := me.path + cstr_len(me.path)
+        loop __peek8(end) != 47 { end -= 1 }
+        __poke16(end + 1, name)
+        __poke16(end + PATH_MAX + 1, name)
+        alloc kind := rnd(2)
+        r := call(root, kind == 0 ? CALL_MKDIR : CALL_MKNOD, 1, 0, 511, 0, 0)
+        if (r == 0) != (row_find(w.dir, name) == 0) { wrong("the two are not the same any more", r) }
+        if r == 0 { row_new(w.dir, name, inode_new((kind == 0 ? 0x4000 : 0x8000) | 511, 0, 0)) }
+    } elif k == 5 {
+        alloc name := 97 + rnd(8)
+        path_put(me.other, me.path + 3)
+        alloc end := me.other + cstr_len(me.other)
+        loop __peek8(end) != 47 { end -= 1 }
+        __poke16(end + 1, name)
+        __poke16(end + PATH_MAX + 1, name)
+        if row_find(w.dir, name) != 0 { return 0 }
+        r := call(root, CALL_RENAME, 1, 0, 0, 0, 0)
+        if r != 0 { wrong("it cannot be renamed there", r) }
+        error := 0
+        rename_row(w.dir, w.name, w.dir, name, 0)
+        if error != 0 { wrong("it cannot be renamed", error) }
+    }
+    return 0
+}
+
+# Its path in /m, at `at`. Returns the length.
+proc row_path(w, at) {
+    w := Naming(w)
+    alloc n := 0
+    if w.dir.number != 1 {
+        alloc i := 0
+        loop i < ROWS {
+            alloc up := Naming(rows)[i]
+            if up.dir != 0 and up.child == w.dir {
+                n := row_path(up, at)
+                break
+            }
+            i += 1
+        }
+        __poke8(at + n, 47)
+        n += 1
+    }
+    __poke64(at + n, w.name)
+    return n + cstr_len(at + n)
+}
+
+# === What There Is ==========================================================
+
+# All that the kernel says about directory `dir`, whose path is `rel`, is what the server has.
+proc check_tree(dir, rel) {
+    alloc me := Prog(root)
+    alloc i := 0
+    alloc many := 0
+    loop i < ROWS {
+        alloc w := Naming(rows)[i]
+        if w.dir == dir {
+            many += 1
+            alloc path := kmalloc(256)
+            row_path(w, path)
+            check_one(w, path)
+            if inode_is_dir(w.child) { check_tree(w.child, path) }
+            kfree(path)
+        }
+        i += 1
+    }
+    # And there are no other names.
+    if dir == Inode(inodes) { __poke8(rel, 0) }
+    path_put(me.path, rel)
+    if __peek8(rel) == 0 { __poke8(me.path + 2, 0) }
+    if call(root, CALL_OPEN, 0, 0, O_RDONLY | O_DIRECTORY, 0, 0) != 0 { wrong("a directory cannot be opened", 0) }
+    alloc seen := 0
+    alloc r := 1
+    loop r > 0 {
+        r := call(root, CALL_NAMES, 0, 0, 24 + rnd(400), 0, 0)
+        alloc at := 0
+        loop at < r {
+            alloc name := me.out + at + DIRENT_NAME
+            if __peek8(name) != 46 {
+                seen += 1
+                alloc w := Naming(row_find(dir, name_word(name)))
+                if w == 0 { wrong("a name that there is not", __peek8(name)) }
+                if __peek8(me.out + at + 18) != w.child.mode >> 12 { wrong("a name of another kind", __peek8(name)) }
+            }
+            at += __peek16(me.out + at + 16)
+        }
+    }
+    if r < 0 { wrong("names cannot be read", r) }
+    if seen != many { put_int(seen) }
+    if seen != many { wrong(" and so many names there are, and not as many as were read:", many) }
+    return call(root, CALL_CLOSE, 0, 0, 0, 0, 0)
+}
+
+proc check_one(w, path) {
+    alloc me := Prog(root)
+    w := Naming(w)
+    alloc n := w.child
+    path_put(me.path, path)
+    alloc r := call(root, CALL_STAT, 0, 0, 0, 0, 0)
+    alloc st := me.back
+    if r != 0 { wrong("a file is not there", r) }
+    if __peek64(st + 8) != n.number { wrong("the kernel finds another file under this name", __peek64(st + 8)) }
+    if __peek32(st + 24) != n.mode or __peek32(st + 28) != n.user or __peek32(st + 32) != n.group { wrong("the kernel thinks that its mode is", __peek32(st + 24)) }
+    if inode_is_dir(n) { return 0 }
+    if __peek64(st + 48) != n.size or __peek64(st + 16) != n.links { wrong("the kernel thinks that its length is", __peek64(st + 48)) }
+    if (n.mode & 0xF000) == 0xA000 {
+        r := call(root, CALL_READLINK, 0, 0, 0, 0, 0)
+        if r != n.size { wrong("a link of another length", r) }
+        return __memcmp(me.out, n.data, r) == 0 ? 0 : wrong("a link that leads somewhere else", 0)
+    }
+    if call(root, CALL_OPEN, 0, 0, O_RDONLY, 0, 0) != 0 { wrong("a file cannot be opened", 0) }
+    alloc done := 0
+    r := 1
+    loop r > 0 {
+        r := call(root, CALL_READ, 0, 0, -1, 1 + rnd(BUF_MOST), 0)
+        if r > 0 {
+            if done + r > n.size { wrong("more than there is", r) }
+            if __memcmp(me.out, n.data + done, r) != 0 { wrong("the kernel has something else in memory, from", done) }
+            done += r
+        }
+    }
+    if done != n.size { wrong("only so many bytes could be read:", done) }
+    return call(root, CALL_CLOSE, 0, 0, 0, 0, 0)
+}
+
+# Remove everything in /o.
+proc empty_other(rel) {
+    alloc me := Prog(root)
+    alloc i := 0
+    loop i < ROWS {
+        alloc w := Naming(rows)[i]
+        if w.dir != 0 and rows_in(w.child) == 0 {
+            row_path(w, rel)
+            path_put(me.path, rel)
+            alloc r := call(root, inode_is_dir(w.child) ? CALL_RMDIR : CALL_UNLINK, 1, 0, 0, 0, 0)
+            if r != 0 { wrong("something is not there on the ordinary filesystem", r) }
+            row_drop(w)
+            i := -1
+        }
+        i += 1
+    }
+    return 0
+}
+
+# === A Round ================================================================
+
+proc round_of(n) {
+    round_now := n
+    seed := n * 7919 + 1
+    alloc k := n % 8
+    same := k <= 3
+    others := k == 2 or k == 3
+    overlap := k == 4 or k == 5
+    signals := k == 1 or k == 5
+    if k == 1 { same := 0 }
+    no_memory := k == 6
+    lies := 0
+    if k == 7 { lies := 4 + rnd(60) }
+    true_for := rnd(3) == 0 ? 20_000 : -1
+    if others or rnd(3) == 0 { true_for := 0 }
+    lacks := rnd(3) == 0 ? rnd(32) : 0
+    if same { lacks := lacks & 23 }             # without RENAME2 some calls have other results
+    round_begin()
+    # When the server ends, /m is an ordinary directory again. Nothing is to be made there.
+    __poke64(fs_vol + V_READONLY, lies != 0)
+    ents_most := rnd(3) == 0 ? 14 : 400         # how many names the kernel keeps
+    alloc times := 30 + rnd(300)
+    loop times > 0 {
+        alloc g := Prog(progs)[rnd(PROGRAMS)]
+        some_call(g)
+        heap_fails := -1
+        pages_fail := -1
+        if others != 0 and rnd(3) == 0 { other_change() }
+        if lies == 0 and no_memory == 0 and rnd(overlap ? 2 : 8) == 0 { check_some() }
+        if rnd(5) == 0 { play() }
+        times -= 1
+    }
+    signals := 0
+    no_memory := 0
+    overlap := 0
+    if lies == 0 { check_tree(inodes, kept_rel) }
+    return round_end()
+}
+
+# There is one file, the topmost directory.
+proc round_begin() {
+    alloc i := 0
+    loop i < INODES {
+        __poke64(inodes + i * __sizeof(Inode), 0)
+        i += 1
+    }
+    __memset(rows, 0, ROWS * __sizeof(Naming))
+    __memset(opens, 0, OPENS * __sizeof(Open))
+    last_number := 0
+    alloc top := Inode(inode_new(0x4000 | 511, 0, 0))
+    if fs_chmod(FS_ROOT, omg_cstr("o"), 511, 1) != 0 or fs_chown_entry(fs_find(FS_ROOT, omg_cstr("o")), 0, 0) != 0 { die("/o is not as it was") }
+    top.links := 1
+    if talk_open(server, O_NONBLOCK) != 3 { die("there is no /dev/fuse") }
+    talk := __peek64(open_one + FD_FILE)
+    who := server
+    alloc r := fuse_mount(server, omg_cstr("disk"), omg_cstr("/m"), 0,
+        omg_cstr("fd=3,rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other"))
+    who := 0
+    if r != 0 { die("it cannot be mounted") }
+    vol := __peek64(Talk(talk).vol + V_ID)
+    return 0
+}
+
+proc round_end() {
+    alloc i := 0
+    loop i < PROGRAMS * FILES * 2 {
+        alloc g := Prog(progs)[i // (FILES * 2)]
+        alloc d := __peek64(g.files + i % (FILES * 2) * 8)
+        who := g.p
+        if d != 0 { close(d) }
+        __poke64(g.files + i % (FILES * 2) * 8, 0)
+        i += 1
+    }
+    who := 0
+    if lies == 0 {
+        loop play() != 0 { }
+        i := 0
+        loop i < OPENS {
+            # Without memory the kernel cannot tell it.
+            if Open(opens)[i].number != 0 { wrong("a handle was not given back", Open(opens)[i].number) }
+            i += 1
+        }
+        check_tree(inodes, kept_rel)
+        if same { empty_other(kept_rel) }
+        if mount_drop(vol, DROP_IDLE) != 0 { wrong("it is still used", 0) }
+    }
+    talk_ends()
+    __poke64(fs_vol + V_READONLY, 0)
+    if __peek64(fs_vols + 8) != 0 { die("the volume is still there") }
+    return 0
+}
+
+alloc kept_rel         := 0
+
+# === Two at Once ============================================================
+#
+# While one call waits, another is made, from its beginning to its end. What the first one has
+# asked is done before that, but the kernel hears of it later. Or it is done in the middle of
+# the second one, and the kernel hears of it before it gets an answer that is from before that.
+# When both are over, it must not have kept anything that is not so any more.
+
+alloc race             := 0
+alloc race_left        := 0               # so often the first one waits before the second begins
+alloc race_second      := 0               # what the second one does
+alloc race_middle      := 0               # it waits so often before the first one is done. -1: that
+                                          # was before it began
+alloc race_same_time   := 0               # the times of files never say that they have changed
+alloc race_kind        := 0
+alloc race_other       := 0               # what somebody else does just before the first one is done
+
+# This one counts, and not the kernel's.
+proc time_now() { return time_pack(1_700_000_000, race_same_time ? 0 : clock_ns() % 1_000_000_000) }
+
+# How far the first one's request is, which is in the first `waiting`:
+alloc RACE_READ        := 1               # the server has read it
+alloc RACE_DONE        := 2               # and done it, but the kernel does not know
+alloc RACES            := 22
+
+proc race_on() {
+    alloc late := Waiting(waiting)
+    if depth == 0 and race_left == 0 {
+        race_left := -1
+        if talk_take(late.at) > 0 {
+            late.used := RACE_READ
+            if race_middle < 0 { race_do(late) }
+        }
+        depth := 1
+        if race_kind == RACE_LATER { true_for := -1 }
+        race_call(Prog(progs)[1], race_second)
+        depth := 0
+        return race_give(late)
+    }
+    if depth == 0 { race_left -= 1 }
+    alloc now := Waiting(waiting)[1]
+    if talk_take(now.at) > 0 {
+        now.used := RACE_READ
+        race_do(now)
+        if depth != 0 and race_middle >= 0 {
+            if race_middle == 0 { race_give(late) }
+            race_middle -= 1
+        }
+        return race_give(now)
+    }
+    if late.used == 0 {
+        # It waits for the end of the first call, which only goes on when this one gives up.
+        if depth == 0 { wrong("somebody waits for what was never asked", 0) }
+        who_leaves := 1
+        return 0
+    }
+    return race_give(late)
+}
+
+# The server does what it was asked. The answer is in the place of the request.
+proc race_do(w) {
+    w := Waiting(w)
+    req := w.at
+    w.op := __peek32(req + 4)
+    if w == waiting { race_other_change() }
+    answer()
+    w.used := RACE_DONE
+    return __memcpy(w.at, ans, __peek32(ans))
+}
+
+proc race_other_change() {
+    alloc w := Naming(row_find(inodes, 97))
+    if race_other == RACE_BYTES and w != 0 {
+        __poke8(w.child.data + 300, 33)
+        inode_changed(w.child)
+    }
+    if race_other == RACE_LENGTH and w != 0 {
+        inode_size(w.child, 7000)
+        w.child.cut := 1
+    }
+    if race_other == RACE_NAMES or race_other == RACE_REOPEN {
+        w := Naming(row_find(inodes, 108))
+        if w != 0 { row_drop(w) }
+        if row_find(inodes, 122) == 0 { row_new(inodes, 122, inode_new(0x8000 | 511, 0, 0)) }
+    }
+    race_other := -1
+    return 0
+}
+
+proc race_give(w) {
+    w := Waiting(w)
+    if w.used == RACE_READ { race_do(w) }
+    if w.used == 0 { return 0 }
+    w.used := 0
+    __memcpy(ans, w.at, __peek32(w.at))
+    alloc was := who
+    who := server
+    give(w.op)
+    who := was
+    return 0
+}
+
+proc talk_take(at) {
+    alloc was := who
+    who := server
+    alloc n := talk_read(server, open_one, at, REQUEST_MOST)
+    who := was
+    return n
+}
+
+proc race_path(two, first, second) {
+    __poke32(two, 0x2F6D2F)
+    __poke64(two + 3, first)
+    if second != 0 {
+        __poke8(two + 4, 47)
+        __poke64(two + 5, second)
+    }
+    return 0
+}
+
+proc race_call(g, which) {
+    g := Prog(g)
+    race_path(g.path, 97, 0)                    # "a"
+    if which == 0 { return this_call(g, CALL_STAT, 3, 1, 0) }
+    if which == 1 { return this_call(g, CALL_READ, 0, 0, 10000) }
+    if which == 2 { return this_call(g, CALL_WRITE, 0, 100, 5000) }
+    if which == 3 { return this_call(g, CALL_WRITE, 1, -1, 300) }
+    if which == 4 { return this_call(g, CALL_CUT_OPEN, 0, 50, 0) }
+    if which == 5 { return this_call(g, CALL_CUT_OPEN, 0, 20000, 0) }
+    if which == 6 { return this_call(g, CALL_UNLINK, 3, 0, 0) }
+    if which == 12 { return this_call(g, CALL_CHMOD, 3, 448, 0) }
+    if which == 17 {
+        alloc r := this_call(g, CALL_OPEN, 3, O_RDWR | O_TRUNC, 0)
+        if r == 0 { this_call(g, CALL_CLOSE, 3, 0, 0) }
+        return r
+    }
+    if which == 7 { race_path(g.other, 99, 0) }
+    if which == 13 { race_path(g.other, 101, 120) }
+    if which == 13 { return this_call(g, CALL_LINK, 3, 0, 0) }
+    if which == 8 {
+        race_path(g.path, 101, 98)              # "e/b" to "a"
+        race_path(g.other, 97, 0)
+    }
+    if which == 15 {
+        race_path(g.path, 101, 0)               # "e" to "f/e"
+        race_path(g.other, 102, 101)
+    }
+    if which == 7 or which == 8 or which == 15 { return this_call(g, CALL_RENAME, 3, 1, 0) }
+    if which == 10 {
+        __poke64(__peek64(file_at(g, 2, 0)) + FD_POS, 0)
+        return this_call(g, CALL_NAMES, 2, 4000, 0)
+    }
+    if which == 9 { race_path(g.path, 100, 0) }
+    if which == 9 { return this_call(g, CALL_MKDIR, 3, 511, 0) }
+    if which == 11 {
+        race_path(g.path, 99, 0)
+        alloc r := this_call(g, CALL_OPEN, 3, O_RDWR | O_CREAT, 511)
+        if r == 0 { this_call(g, CALL_CLOSE, 3, 0, 0) }
+        return r
+    }
+    if which == 14 { race_path(g.path, 102, 0) }
+    if which == 14 { return this_call(g, CALL_RMDIR, 3, 0, 0) }
+    if which == 16 { race_path(g.path, 101, 98) }
+    if which == 16 { return this_call(g, CALL_STAT, 3, 1, 0) }
+    if which == 21 { race_path(g.path, 99, 0) }
+    if which == 21 { return this_call(g, CALL_UNLINK, 3, 0, 0) }
+    race_path(g.path, 108, 0)                   # "l"
+    if which == 18 { return this_call(g, CALL_READLINK, 3, 0, 0) }
+    if which == 19 { return this_call(g, CALL_UNLINK, 3, 0, 0) }
+    race_path(g.path, 107, 0)
+    __poke16(g.text, 101)
+    return this_call(g, CALL_SYMLINK, 3, 0, 0)
+}
+
+proc race_file(dir, name, mode, size) {
+    alloc n := Inode(inode_new(mode, 0, 0))
+    n.size := size
+    alloc i := 0
+    loop i < size {
+        __poke8(n.data + i, name + i // 64)
+        i += 1
+    }
+    row_new(dir, name, n)
+    return n
+}
+
+# What a server is like: `RACE_ASK`, all has to be asked each time. `RACE_KEEP`, all stays true.
+# `RACE_NO_TIMES`, all stays true, and no time ever changes. Or it is as the first one, and
+# somebody else changes some bytes, the length of a file, or names.
+alloc RACE_ASK         := 0
+alloc RACE_KEEP        := 1
+alloc RACE_NO_TIMES    := 2
+alloc RACE_BYTES       := 3
+alloc RACE_LENGTH      := 4
+alloc RACE_NAMES       := 5
+alloc RACE_REOPEN      := 6               # as RACE_NAMES, and only who opens the directory can know
+alloc RACE_LATER       := 7               # what it says from the second call on stays true
+alloc RACE_KINDS       := 8
+
+# `cold`: the kernel knows nothing before. Returns 1, or 0 if the first one did not wait so
+# often, or -1 if the second did not.
+proc race_of(first, second, left, middle, cold, kind) {
+    round_now := (((first * 100 + second) * 10 + left) * 10 + middle + 1) * 100 + cold * 10 + kind
+    round_begin()
+    true_for := kind == RACE_KEEP or kind == RACE_NO_TIMES ? -1 : 0
+    race_same_time := kind == RACE_NO_TIMES or kind == RACE_REOPEN
+    race_other := -1
+    race_kind := kind
+    race_file(inodes, 97, 0x8000 | 511, 10000)
+    alloc e := race_file(inodes, 101, 0x4000 | 511, 0)
+    race_file(inodes, 102, 0x4000 | 511, 0)
+    race_file(e, 98, 0x8000 | 511, 3000)
+    race_file(inodes, 108, 0xA1FF, 1)
+    who_waits := go_on
+    alloc k := 0
+    loop k < 2 {
+        alloc g := Prog(progs)[k]
+        race_path(g.path, 97, 0)
+        if this_call(g, CALL_OPEN, 0, O_RDWR, 0) != 0 { wrong("it cannot be opened", 0) }
+        if this_call(g, CALL_OPEN, 1, O_RDWR | O_APPEND, 0) != 0 { wrong("it cannot be opened", 0) }
+        __poke8(g.path + 2, 0)
+        if this_call(g, CALL_OPEN, 2, O_RDONLY | O_DIRECTORY, 0) != 0 { wrong("it cannot be opened", 0) }
+        k += 1
+    }
+    if cold == 0 { check_tree(inodes, kept_rel) }
+    loop play() != 0 { }
+    who_waits := race_on
+    race_left := left
+    race_middle := middle
+    race_other := kind
+    race_second := second
+    race_call(Prog(progs)[0], first)
+    alloc happened := 1
+    if race_middle >= 0 { happened := -1 }
+    if race_left >= 0 { happened := 0 }
+    who_waits := go_on
+    check_tree(inodes, kept_rel)
+    round_end()
+    return happened
+}
+
+# Every pair whose number has the remainder `part` if it is divided by `parts`.
+proc races(part, parts) {
+    race := 1
+    overlap := 0
+    alloc many := 0
+    __poke64(Prog(progs)[0].p + P_FILES_AS, 0)
+    __poke64(Prog(progs)[1].p + P_FILES_AS, 0)
+    alloc i := part
+    loop i < RACES * RACES * RACE_KINDS * 2 {
+        alloc pair := i // (RACE_KINDS * 2)
+        alloc left := 0
+        alloc r := 1
+        loop r != 0 {
+            alloc middle := -1
+            r := 1
+            loop r > 0 {
+                r := race_of(pair // RACES, pair % RACES, left, middle, i & 1, (i >> 1) % RACE_KINDS)
+                if r > 0 { many += 1 }
+                middle += 1
+            }
+            left += 1
+        }
+        i += parts
+    }
+    put_int(many)
+    return put(" pairs of calls at once\nall is as it should be\n")
+}
+
+proc prog_new(g, pid, user) {
+    g := Prog(g)
+    g.p := sys_mmap(4096, -1, 0x22)
+    __poke64(g.p + P_AS, 1)
+    __poke64(g.p + P_CWD, FS_ROOT)
+    __poke64(g.p + P_PID, pid)
+    __poke64(g.p + P_EUID, user)
+    __poke64(g.p + P_EGID, user)
+    __poke64(g.p + P_FILES_AS, owner_pack(user, user))
+    alloc room := sys_mmap(0x100000, -1, 0x22)
+    g.path := room
+    g.other := room + 2 * PATH_MAX
+    g.text := room + 4 * PATH_MAX
+    g.st := room + 5 * PATH_MAX
+    g.files := room + 6 * PATH_MAX
+    g.buf := room + 0x10000
+    g.out := room + 0x30000
+    g.back := room + 0x50000
+    return 0
+}
+
+proc main(stack) {
+    alloc args := stack + 8
+    if __peek64(stack) != 3 and __peek64(stack) != 4 { die("usage: changes <seed> <rounds> | pairs <part> <parts>") }
+    fenced := 1
+    pmm_free_pages := 1 << 20
+    if __syscall(9, 1 + AS_FILES, 4096, 3, 0x32, -1, 0) != 1 + AS_FILES { die("no room for a word") }
+    fs_init()
+    # The topmost volume has more room than the one of a kernel without a disk.
+    alloc ram := pmm_alloc_pages(16384)
+    if fs_format_ram(ram, 16384) == 0 { die("no filesystem") }
+    fs_vol := fs_mount(ram, 16384)
+    if fs_vol == 0 { die("it cannot be used") }
+    open_one := sys_mmap(4096, -1, 0x22)
+    done_names := open_one + 1024
+    done_sets := open_one + 1536
+    done_bytes := open_one + 2048
+    kept_rel := open_one + 3072
+    inodes := sys_mmap(INODES * __sizeof(Inode), -1, 0x22)
+    rows := sys_mmap(ROWS * __sizeof(Naming), -1, 0x22)
+    opens := sys_mmap(OPENS * __sizeof(Open), -1, 0x22)
+    waiting := sys_mmap(4096, -1, 0x22)
+    ans := sys_mmap(0x100000, -1, 0x22)
+    alloc i := 0
+    alloc store := sys_mmap(INODES * DATA_MOST, -1, 0x22)
+    loop i < INODES {
+        __poke64(inodes + i * __sizeof(Inode) + Inode.data, store + i * DATA_MOST)
+        i += 1
+    }
+    i := 0
+    loop i < WAITING {
+        __poke64(waiting + i * __sizeof(Waiting) + Waiting.at, sys_mmap(REQUEST_MOST, -1, 0x22))
+        i += 1
+    }
+    server := sys_mmap(4096, -1, 0x22)
+    __poke64(server + P_AS, 1)
+    __poke64(server + P_CWD, FS_ROOT)
+    __poke64(server + P_BUF, fence_new(4096))
+    progs := sys_mmap(4096, -1, 0x22)
+    prog_new(Prog(progs)[0], 1, 1000)
+    prog_new(Prog(progs)[1], 2, 1001)
+    prog_new(Prog(progs)[2], 3, 0)
+    root := Prog(progs)[3]
+    prog_new(root, 4, 0)
+    if fs_mkdir(FS_ROOT, omg_cstr("m")) != 0 or fs_mkdir_as(FS_ROOT, omg_cstr("o"), 511) != 0 { die("no directory") }
+    writer_rest()
+    who_waits := go_on
+    if __peek64(stack) == 4 { return races(number_in(__peek64(args + 16)), number_in(__peek64(args + 24))) }
+    alloc first := number_in(__peek64(args + 8))
+    alloc rounds := number_in(__peek64(args + 16))
+    alloc n := 0
+    loop n < rounds {
+        alloc pieces := heap_out
+        alloc pages := pages_out
+        round_of(first + n)
+        if n > 0 and (heap_out != pieces or pages_out != pages) {
+            put_int(heap_out - pieces)
+            put(" and ")
+            put_int(pages_out - pages)
+            wrong(" pieces and pages of memory are gone:", 0)
+        }
+        n += 1
+    }
+    put_int(calls)
+    put(" calls, ")
+    put_int(good)
+    put(" worked, ")
+    put_int(compared)
+    put(" compared, ")
+    put_int(answers)
+    put(" requests, ")
+    put_int(refused)
+    put(" answers refused\nall is as it should be\n")
+    return 0
+}
+
+proc number_in(at) {
+    alloc n := 0
+    loop __peek8(at) != 0 {
+        n := n * 10 + __peek8(at) - 48
+        at += 1
+    }
+    return n
+}
