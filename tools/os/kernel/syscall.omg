@@ -449,6 +449,8 @@ proc stat_put(p, ustat, mode, size, when, disk, ino) {
     __poke32(st + 24, mode & 0xFFFF)
     __poke32(st + 28, owner_uid(mode >> 16))
     __poke32(st + 32, owner_gid(mode >> 16))
+    __poke64(st + 40, __peek64(p + P_RDEV))
+    __poke64(p + P_RDEV, 0)
     __poke64(st + 48, size)
     __poke64(st + 56, 512)                      # block size
     __poke64(st + 64, __lsr(size + 511, 9))
@@ -458,7 +460,13 @@ proc stat_put(p, ustat, mode, size, when, disk, ino) {
         __poke64(st + i + 8, time_nanos(when))
         i += 16
     }
-    if copy_to_user(__peek64(p + P_AS), ustat, st, 144) == 0 {
+    alloc bytes := 144
+    if __peek64(p + P_FORM) == FORM_STATX {
+        statx_from(st + 512, st)
+        st += 512
+        bytes := STATX_SIZE
+    }
+    if copy_to_user(__peek64(p + P_AS), ustat, st, bytes) == 0 {
         return 0 - EFAULT
     }
     return 0
@@ -514,6 +522,7 @@ proc sys_stat(p, upath, ustat, last) {
         return dev
     }
     if dev != 0 {
+        __poke64(p + P_RDEV, dev_number(dev))
         return stat_put(p, ustat, dev_mode(dev) | (dev_owner(dev) << 16), 0, time_now(), 0, dev)
     }
     r := 0 - ENOENT
@@ -529,6 +538,21 @@ proc sys_stat(p, upath, ustat, last) {
         r := text_stat(p, path, ustat)
     }
     return r
+}
+
+# Which device an open file is, as dev_find would say, or 0.
+proc file_dev(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if kind == FD_DEVICE { return file }
+    if kind == FD_CONSOLE { return DEV_TTY }
+    if kind == FD_PTY { return DEV_PTY + __peek64(file + PTY_NUMBER) }
+    if kind == FD_PTY_MASTER { return DEV_PTMX }
+    if kind == FD_SCREEN { return DEV_SCREEN }
+    if kind == FD_EVENTS { return __peek64(file + EQ_SOURCE) }
+    if kind == FD_SOUND { return DEV_SOUND }
+    if kind == FD_BLOCK { return block_dev(file) }
+    return 0
 }
 
 proc sys_fstat(p, fd, ustat) {
@@ -567,7 +591,9 @@ proc sys_fstat(p, fd, ustat) {
         if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
         if kind == FD_SIGNAL or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER { mode := 0x180 }
-        alloc number := 0
+        alloc dev := file_dev(d)
+        __poke64(p + P_RDEV, dev_number(dev))
+        alloc number := dev
         if kind == FD_SOCKET { number := __peek64(__peek64(d + FD_FILE) + SK_NUMBER) }
         if kind == FD_LOCAL { number := __peek64(__peek64(d + FD_FILE) + LS_NUMBER) }
         return stat_put(p, ustat, mode | (owner << 16), 0, time_now(), 0, number)
@@ -1696,27 +1722,32 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
 }
 
 # A program asks for something that the kernel does not have. That goes to the log
-# once for each number, because it is often why the program then does not work.
+# once for each number, because it is often why the program then does not work. Not
+# more than CALLS_TOLD, or a program that tries them all fills the log.
 alloc calls_missing    := 0                       # a bit for each
+alloc calls_told       := 0
+alloc CALLS_TOLD       := 40
 
 proc call_is_missing(p, nr) {
-    if nr < 0 or nr >= 512 {
+    if nr < 0 or nr >= 512 or calls_told > CALLS_TOLD {
         return 0
     }
     alloc flags := hal_irq_save()
-    if calls_missing == 0 { calls_missing := kcalloc(64) }
-    if calls_missing != 0 {
-        alloc at := calls_missing + (nr >> 6) * 8
-        if (__peek64(at) & (1 << (nr & 63))) == 0 {
-            __poke64(at, __peek64(at) | (1 << (nr & 63)))
-            ser_turn()
-            ser_puts("[PROGRAM] ")
+    alloc at := calls_missing + (nr >> 6) * 8
+    if (__peek64(at) & (1 << (nr & 63))) == 0 {
+        __poke64(at, __peek64(at) | (1 << (nr & 63)))
+        calls_told += 1
+        ser_turn()
+        ser_puts("[PROGRAM] ")
+        if calls_told > CALLS_TOLD {
+            ser_puts("the log has no more of the calls that are not there")
+        } else {
             ser_puts_cstr(p + P_NAME)
             ser_puts(" asked for system call ")
             ser_dec(nr)
             ser_puts(", which is not there")
-            ser_nl()
         }
+        ser_nl()
     }
     hal_irq_restore(flags)
     return 0
