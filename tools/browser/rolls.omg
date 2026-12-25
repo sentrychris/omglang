@@ -1,0 +1,503 @@
+;;;omg
+
+# tools/browser/rolls.omg
+#
+# Boxes that scroll (`overflow` that is not `visible` or `clip`), and boxes
+# that stick to an edge while they do (`position: sticky`).
+#
+#     alloc roll := rolls.roll_of(box, x, y, chain)   # its border corner is at (x, y)
+#     rolls.at(roll)                    # [across, down]: how far it is scrolled
+#     rolls.move(roll, 0, 80)           # false when it is at its end already
+#     rolls.into(chain, x, y)           # from the page into what has scrolled
+#
+# Layout knows nothing of all this: boxes are where they are with nothing
+# scrolled, and the painter's orders too. Only when those are carried out, or
+# somebody asks what is at a place, what is in such a box is shifted. How far
+# is kept on the element (`across` and `down`), so that it outlives a layout.
+#
+# A roll is a dict:
+#   node          the element
+#   x, y, w, h    its room within the border
+#   far           [how wide, how high] what is in it is, at least [w, h]
+#   pad           its padding [left, top, right, bottom]: what sticks stays out of it
+#   users         [may the user scroll it across?, down?]
+#   quiet         no bars are wanted
+#   chain         what cuts it off itself
+# and what sticks is one with `sticks`: how far from the edges [top, right,
+# bottom, left], as the style has it, and `room`, the box that it cannot leave,
+# as [x0, y0, x1, y1].
+#
+# A chain is what cuts something off, the innermost first, as [how many they
+# are, x0, y0, x1, y1, radii, the next one, outline, even-odd?, roll]. The
+# roll, or false, says by how much what is inside is shifted.
+
+import "css.omg" as css
+import "clips.omg" as clips
+import "layout.omg" as lay
+import "moves.omg" as moves
+import "../draw/path.omg" as path
+
+proc max(a, b) { return a > b ? a : b }
+
+proc min(a, b) { return a < b ? a : b }
+
+# --- how large what is in a box is ----------------------------------------------------------
+
+# The room that what was met so far takes up, and what in it belongs to boxes
+# further out, as [x0, y0, x1, y1] each.
+alloc left := 0
+alloc top := 0
+alloc right := 0
+alloc bottom := 0
+alloc apart := []
+alloc AWAY := 1.0e9
+
+# Something that is nowhere wide or high does not count.
+proc grow(x0, y0, x1, y1) {
+    if x1 > x0 + 0.01 and y1 > y0 + 0.01 {
+        left := min(left, x0)
+        top := min(top, y0)
+        right := max(right, x1)
+        bottom := max(bottom, y1)
+    }
+    return true
+}
+
+# Begin anew with a box, or with nothing.
+proc start(x0, y0, x1, y1) {
+    left := x0
+    top := y0
+    right := x1
+    bottom := y1
+    return true
+}
+
+# Count what was kept for boxes further out since it was `n` pieces; what ends
+# before (x, y) nobody gets to. `fixed`: also what is fixed?
+proc take(n, x, y, fixed) {
+    if length(apart) == n {
+        return true
+    }
+    alloc stays := apart[:n]
+    for i in n..length(apart) {
+        alloc r := apart[i]
+        if r[4] and not fixed {
+            append(stays, r)
+        } else {
+            grow(max(x, r[0]), max(y, r[1]), r[2], r[3])
+        }
+    }
+    apart := stays
+    return true
+}
+
+# Everything in `box`, whose corner is at (x, y). Nobody gets to what ends
+# before (x0, y0).
+proc spread(box, x, y, x0, y0) {
+    if has_key(box, "lines") {
+        for line in box.lines {
+            alloc from := AWAY
+            alloc to := 0 - AWAY
+            for fr in line[3] {
+                if fr[0] == 1 {
+                    from := min(from, fr[1])
+                    to := max(to, fr[1] + fr[3])
+                    grow(max(x0, x + fr[1]), max(y0, y + fr[2] - fr[4].asc), x + fr[1] + fr[3], y + fr[2] + fr[4].desc)
+                } elif fr[0] == 2 {
+                    from := min(from, fr[1])
+                    to := max(to, fr[2])
+                    grow(max(x0, x + fr[1]), max(y0, y + fr[3]), x + fr[2], y + fr[4])
+                } else {
+                    from := min(from, fr[1].x - fr[1].ml)
+                    to := max(to, fr[1].x + fr[1].w + fr[1].mr)
+                }
+            }
+            # the line itself, which may be higher than what is in it
+            grow(max(x0, x + from), max(y0, y + line[0]), x + to, y + line[0] + line[1])
+        }
+    }
+    for k in box.kids {
+        alloc kind := k.kind
+        if kind == lay.K_TEXT or kind == lay.K_BR or k.pos == "fixed" and not has_key(k, "held") {
+            continue
+        }
+        alloc inside := lay.holds_placed(k)
+        alloc n := length(apart)
+        if kind == lay.K_INLINE {
+            spread(k, x, y, x0, y0)
+            if inside {
+                take(n, x0, y0, false)
+            }
+            continue
+        }
+        alloc kx := x + k.x + (has_key(k, "rx") ? k.rx : 0)
+        alloc ky := y + k.y + (has_key(k, "rx") ? k.ry : 0)
+        if k.node == false and has_key(box, "split") {
+            spread(k, kx, ky, x0, y0)
+            continue
+        }
+        if has_key(k, "split") {
+            # only the lines and blocks of such a span count, and these take up
+            # a row where they would be if they were not moved in it
+            for b in k.kids {
+                if b.node != false and b.kind != lay.K_TEXT and b.kind != lay.K_BR and not lay.out_of_flow(b) and b.h > 0 {
+                    grow(max(x0, kx), max(y0, ky + b.y), kx + k.w, ky + b.y + b.h)
+                }
+            }
+            spread(k, kx, ky, x0, y0)
+            if inside {
+                take(n, x0, y0, false)
+            }
+            continue
+        }
+        alloc keep := [left, top, right, bottom]
+        within(k, kx, ky, inside, n)
+        alloc r := [left, top, right, bottom]
+        left := keep[0]
+        top := keep[1]
+        right := keep[2]
+        bottom := keep[3]
+        if k.pos == "absolute" or k.pos == "fixed" {
+            append(apart, [*r, k.pos == "fixed"])
+        } elif not has_key(box, "split") or r[2] > r[0] and r[3] > r[1] {
+            grow(max(x0, r[0]), max(y0, r[1]), r[2], r[3])
+        }
+    }
+    return true
+}
+
+# A box at (x, y) with all that belongs to it and is not cut off. `inside`:
+# does it place what is absolute in it, which is in `apart` from `n` on?
+proc within(k, x, y, inside, n) {
+    start(x, y, x + k.w, y + k.h)
+    alloc across := css.get(k.st, "overflow-x") != "visible"
+    alloc down := css.get(k.st, "overflow-y") != "visible"
+    if not across or not down or not inside or has_key(k, "escapes") {
+        spread(k, x, y, 0 - AWAY, 0 - AWAY)
+        if inside {
+            take(n, 0 - AWAY, 0 - AWAY, lay.holds_fixed(k))
+        }
+        start(across ? x : left, down ? y : top, across ? x + k.w : right, down ? y + k.h : bottom)
+    }
+    if k.moves != false {
+        alloc m := path.times(moves.shift(x, y), path.times(moves.matrix(k.moves, k.st, k.w, k.h), moves.shift(0 - x, 0 - y)))
+        alloc at := moves.around(m, left, top, right, bottom)
+        start(at[0], at[1], at[2], at[3])
+    }
+    return true
+}
+
+# How wide and high what is in a box is, counted from the corner within its
+# border: at least as much as there is room in it.
+proc far_of(box) {
+    alloc w := box.w - box.bl - box.br
+    alloc h := box.h - box.bt - box.bb
+    alloc rolling := css.scrolls(box.st)
+    alloc edge := rolling ? 0 : 0 - AWAY
+    start(0, 0, w, h)
+    apart := []
+    spread(box, 0 - box.bl, 0 - box.bt, edge, edge)
+    if lay.holds_placed(box) {
+        take(0, edge, edge, lay.holds_fixed(box))
+    }
+    if rolling {
+        # the padding goes around what is in it, also at the end
+        alloc wide := 0 - AWAY
+        alloc high := 0 - AWAY
+        if box.kind == lay.K_GRID and has_key(box, "lasts") {
+            wide := box.lasts[0]
+            high := box.lasts[1]
+        }
+        alloc lined := has_key(box, "lines") and length(box.lines) > 0
+        for k in box.kids {
+            if box.kind != lay.K_GRID and not lined and k.kind != lay.K_TEXT and k.kind != lay.K_BR and k.kind != lay.K_INLINE and k.pos != "absolute" and k.pos != "fixed" and not k.inl {
+                wide := max(wide, k.x + k.w + k.mr)
+                high := max(high, k.fl == "none" and has_key(k, "end") ? k.end : k.y + k.h + k.mb)
+            }
+        }
+        if box.ifc and has_key(box, "lines") {
+            alloc by := {}
+            for b in has_key(box, "risen") ? box.risen : [] {
+                by[b.no] := has_key(b, "by") and b.by != false ? b.by[0] : 0
+            }
+            for line in box.lines {
+                for fr in line[3] {
+                    # (where it would be if it were not moved)
+                    alloc b := fr[fr[0] == 1 ? 8 : fr[0] == 2 ? 5 : 1]
+                    wide := max(wide, (fr[0] == 1 ? fr[1] + fr[3] : fr[0] == 2 ? fr[2] : b.x + b.w + b.mr) - (has_key(b, "over") ? by[b.over] : 0))
+                }
+            }
+            high := max(high, box.ch - box.pb - box.bb)
+        }
+        wide += box.pr - box.bl
+        high += box.pb - box.bt
+        right := max(right, wide)
+        bottom := max(bottom, high)
+    }
+    return right > left and bottom > top ? [right, bottom] : [w, h]
+}
+
+# How far the page `root` goes, from its corner.
+proc page_of(root) {
+    start(0, 0, max(root.window[0], root.x + root.w), max(root.window[1], root.y + root.h + root.mb))
+    apart := []
+    spread(root, root.x, root.y, 0, 0)
+    take(0, 0, 0, true)
+    return [right, bottom]
+}
+
+# --- boxes that scroll ------------------------------------------------------------------------
+
+# Those of the page in the order in which they are drawn. An element says in
+# `roll` which one is its own, counted on from one layout to the next.
+alloc all := []
+alloc first := 0
+alloc window := [0, 0, 0, 0]   # how far the page is scrolled, and how much of it shows
+
+# A box sticks where it was laid out, whatever is moved, turned or scaled between
+# it and the box that scrolls. For that: how far the painter's corners are from
+# where the layout has them, [across, down], and the chains around the boxes
+# that are turned, as [the one around the innermost, the same for the next].
+alloc aside := [[0, 0], false]
+
+proc begin() {
+    first += length(all)
+    all := []
+    aside := [[0, 0], false]
+    return true
+}
+
+proc set_aside(to) {
+    aside := to
+    return true
+}
+
+# The same within something that is moved by (dx, dy).
+proc moved(to, dx, dy) { return [[to[0][0] + dx, to[0][1] + dy], to[1]] }
+
+# And within something that is turned, which `chain` cuts off.
+proc turned(chain) { return [aside[0], [chain, aside[1]]] }
+
+proc now_aside() { return aside }
+
+proc shown() { return window }
+
+# Is there anything on the page that scrolls?
+proc any() { return length(all) > 0 }
+
+proc set_window(sx, sy, w, h) {
+    window := [sx, sy, w, h]
+    return true
+}
+
+proc roll_of(box, x, y, chain) {
+    alloc node := box.node
+    alloc known := find(node)
+    if known != false {
+        return known
+    }
+    alloc across := css.get(box.st, "overflow-x")
+    alloc down := css.get(box.st, "overflow-y")
+    alloc roll := {node: node, x: x + box.bl, y: y + box.bt, w: box.w - box.bl - box.br, h: box.h - box.bt - box.bb,
+        far: far_of(box), pad: [box.pl, box.pt, box.pr, box.pb], users: [across != "hidden", down != "hidden"], fixed: [across == "clip", down == "clip"], quiet: css.get(box.st, "scrollbar-width") == "none", chain: chain, sticks: false, aside: aside}
+    if node != false {
+        node.roll := first + length(all)
+    }
+    append(all, roll)
+    return roll
+}
+
+# The roll of an element, or false.
+proc find(node) { return node != false and has_key(node, "roll") and node.roll >= first ? all[node.roll - first] : false }
+
+# Does the element `at` place what is inside of it with the position `how`,
+# which is not in the flow?
+proc places(at, how) {
+    if how != "fixed" and css.get(at.style, "position") != "static" {
+        return true
+    }
+    if css.get(at.style, "display") == "inline" {
+        return type_of(css.get(at.style, "filter")) == 5
+    }
+    return has_key(at.style, "-holds") or moves.steps_of(at.style) != false
+}
+
+# The elements whose scrolling moves the first of `line`, the innermost first;
+# at the end false for the page, if it moves with that too. `line` is an
+# element and those around it, up to the root.
+proc around(line) {
+    alloc out := []
+    alloc waits := "static"        # the position of what is not in the flow of the elements around
+    for i, up in line {
+        if not has_key(up, "style") {
+            continue
+        }
+        if i > 0 and (waits == "static" or places(up, waits)) {
+            waits := "static"
+            if find(up) != false {
+                append(out, up)
+            }
+        }
+        alloc its := css.get(up.style, "position")
+        waits := waits == "static" and its in ["absolute", "fixed"] ? its : waits
+    }
+    if waits != "fixed" {
+        append(out, false)
+    }
+    return out
+}
+
+# How far it can be scrolled, in whole pixels of the screen.
+proc most(roll) {
+    return [roll.fixed[0] ? 0 : max(0, round(roll.x + roll.far[0]) - round(roll.x + roll.w)), roll.fixed[1] ? 0 : max(0, round(roll.y + roll.far[1]) - round(roll.y + roll.h))]
+}
+
+# (what is a half but for how numbers with a point are kept is one)
+proc round(x) { return floor(x + 0.501) }
+
+proc at(roll) {
+    alloc node := roll.node
+    if node == false or not has_key(node, "down") and not has_key(node, "across") {
+        return [0, 0]
+    }
+    alloc end := most(roll)
+    return [max(0, min(end[0], has_key(node, "across") ? node.across : 0)), max(0, min(end[1], has_key(node, "down") ? node.down : 0))]
+}
+
+proc put(roll, across, down) {
+    alloc before := at(roll)
+    if roll.node == false {
+        return false
+    }
+    roll.node.across := across
+    roll.node.down := down
+    alloc now := at(roll)
+    roll.node.across := now[0]
+    roll.node.down := now[1]
+    return now[0] != before[0] or now[1] != before[1]
+}
+
+proc move(roll, across, down) {
+    alloc before := at(roll)
+    return put(roll, before[0] + across, before[1] + down)
+}
+
+# --- what is shifted -------------------------------------------------------------------------
+
+# By how much what is inside of one link of a chain is shifted.
+proc shift(roll) {
+    if roll.sticks != false {
+        return stuck(roll)
+    }
+    alloc by := at(roll)
+    return [0 - by[0], 0 - by[1]]
+}
+
+# A box that sticks, with its corner at (x, y). `holder` is the box around it
+# with its corner; in a grid that is the grid, not the area.
+proc sticky(box, x, y, holder, chain) {
+    alloc st := box.st
+    alloc room := [0, 0, 0, 0]
+    alloc b := holder[0]
+    if b != false {
+        room := [b.bl + b.pl, b.bt + b.pt, b.w - b.br - b.pr, b.h - b.bb - b.pb]
+        if box.d == "table-cell" or box.kind == lay.K_ROW or box.kind == lay.K_GROUP {
+            room := [0, 0, b.w, b.h]
+        }
+        alloc own := find(b.node)
+        if own != false {
+            # everything there is to scroll over
+            room := [b.bl + b.pl, b.bt + b.pt, b.bl + own.far[0] - b.pr, b.bt + own.far[1] - b.pb]
+        }
+    }
+    x -= aside[0][0]
+    y -= aside[0][1]
+    alloc hx := holder[1] - aside[0][0]
+    alloc hy := holder[2] - aside[0][1]
+    return {node: false, x: x, y: y, w: box.w, h: box.h, far: [0, 0], users: [false, false], fixed: [false, false], quiet: true, chain: chain,
+        sticks: [css.get(st, name) for name in ["top", "right", "bottom", "left"]],
+        room: [hx + room[0] + box.ml, hy + room[1] + box.mt, hx + room[2] - box.mr, hy + room[3] - box.mb], aside: aside}
+}
+
+# What sticks stays where it is as long as that is within the edges of the box
+# that scrolls, and never leaves the box around it.
+proc stuck(roll) {
+    alloc view := [window[0], window[1], window[0] + window[2], window[1] + window[3]]
+    alloc chain := roll.chain
+    alloc beyond := roll.aside[1]
+    alloc by := [0, 0]         # what has stuck between here and that box
+    alloc open := [true, true] # one that scrolls only one way leaves the other to the next
+    loop chain != false or beyond != false {
+        if chain == false {
+            chain := beyond[0]
+            beyond := beyond[1]
+            continue
+        }
+        alloc r := chain[9]
+        if r != false and r.sticks != false {
+            for i, more in stuck(r) {
+                by[i] += open[i] ? more : 0
+            }
+        } elif r != false {
+            alloc down := at(r)
+            alloc left := r.x - r.aside[0][0] + down[0]
+            alloc top := r.y - r.aside[0][1] + down[1]
+            for i, edge in [left + r.pad[0], top + r.pad[1], left + r.w - r.pad[2], top + r.h - r.pad[3]] {
+                if open[i & 1] and not r.fixed[i & 1] {
+                    view[i] := edge
+                }
+            }
+            open := [open[0] and r.fixed[0], open[1] and r.fixed[1]]
+            if not open[0] and not open[1] {
+                break
+            }
+        }
+        chain := chain[6]
+    }
+    alloc out := [0, 0]
+    for i in 0..2 {
+        alloc from := (i == 0 ? roll.x : roll.y)
+        alloc long := (i == 0 ? roll.w : roll.h)
+        alloc before := css.resolve(roll.sticks[i == 0 ? 3 : 0], view[i + 2] - view[i])
+        alloc after := css.resolve(roll.sticks[i == 0 ? 1 : 2], view[i + 2] - view[i])
+        alloc low := view[i] - by[i]
+        alloc high := view[i + 2] - by[i]
+        alloc d := 0
+        if after != false and from + long > high - after {
+            d := min(0, max(high - after - long - from, roll.room[i] - from))
+        }
+        if before != false and from + d < low + before {
+            d := max(d, min(low + before - from, max(0, roll.room[i + 2] - long - from)))
+        }
+        out[i] := round(d)
+    }
+    return out
+}
+
+# A place of the page as it is seen, counted as inside of the chain; false when
+# something cuts it off.
+proc into(chain, x, y) {
+    if chain == false {
+        return [x, y]
+    }
+    alloc p := into(chain[6], x, y)
+    if p == false or not clips.holds([chain[1], chain[2], chain[3], chain[4], chain[5], chain[7], chain[8]], p[0], p[1]) {
+        return false
+    }
+    if chain[9] == false {
+        return p
+    }
+    alloc by := shift(chain[9])
+    return [p[0] - by[0], p[1] - by[1]]
+}
+
+# Is there anything in the chain that shifts?
+proc is_moved(chain) {
+    loop chain != false {
+        if chain[9] != false {
+            return true
+        }
+        chain := chain[6]
+    }
+    return false
+}

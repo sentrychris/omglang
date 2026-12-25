@@ -397,11 +397,6 @@ proc pseudo_box(st, key, node, link) {
     return box
 }
 
-proc scrolls(st, name) {
-    alloc how := css.get(st, name)
-    return how != "visible" and how != "clip"
-}
-
 # Whether a box floats, where it is positioned, and whether what is
 # inside it is laid out on its own (floats outside it do not reach
 # in, floats inside it do not hang out).
@@ -419,7 +414,7 @@ proc flags(box, st) {
     alloc d := box.d
     if fl != "none" or pos == "absolute" or pos == "fixed" or box.inl or d == "table-cell" or d == "table-caption" or box.kind != K_BLOCK {
         box.bfc := true
-    } elif scrolls(st, "overflow-x") or scrolls(st, "overflow-y") or has_key(st, "contain") and css.any_of(st.contain, ["layout", "paint", "content", "strict"]) or css.get(st, "content-visibility") != "visible" or d == "flow-root" or css.get(st, "align-content") != "normal" {
+    } elif css.scrolls(st) or has_key(st, "contain") and css.any_of(st.contain, ["layout", "paint", "content", "strict"]) or css.get(st, "content-visibility") != "visible" or d == "flow-root" or css.get(st, "align-content") != "normal" {
         box.bfc := true
     }
     return true
@@ -607,12 +602,18 @@ proc anon_block(parent, kids) {
     alloc b := new_box(K_BLOCK, "block", false, anon_style(parent.st), parent.link)
     b.kids := kids
     b.ifc := true
+    if parent.kind == K_BLOCK and trims(parent.st) {
+        b.trims := true
+    }
     return b
 }
 
 proc is_table_part(k) {
     return k.kind == K_GROUP or k.kind == K_ROW or k.kind == K_COLUMNS or k.kind == K_COLUMN or k.d == "table-cell" or k.d == "table-caption"
 }
+
+# Do lines that are too long end with three dots?
+proc trims(st) { return css.get(st, "text-overflow") == "ellipsis" and css.get(st, "overflow-x") != "visible" }
 
 # A block's children: all inline (then the block breaks them into
 # lines), or all blocks, the inline stretches between blocks wrapped.
@@ -627,6 +628,9 @@ proc finish_block(box) {
     }
     if any_block == false {
         box.ifc := length(kids) > 0
+        if trims(box.st) {
+            box.trims := true
+        }
         return true
     }
     box.ifc := false
@@ -863,18 +867,24 @@ proc without_edge(st, side) {
 # A block inside a span: the span becomes a block, one that has neither a
 # size nor edges of its own. The words before, between and after the blocks
 # stay in pieces of the span; the first has its left edge, the last its right.
+# These two are there even when they are empty: the span begins and ends there.
 proc split_inline(box, around) {
     alloc st := box.st
+    # where that is, for what is placed by it: [x, y] each, see meet_spans()
+    alloc span := css.get(st, "position") == "static" ? false : {first: false, last: false}
     alloc out := []
     alloc run := []
     alloc first := true
     alloc piece := proc(last) {
         alloc side := first and last ? "" : first ? "left" : last ? "right" : ""
-        if length(run) > 0 or side != "" and has_edge(st, side) {
+        if length(run) > 0 or side != "" {
             alloc its := first ? st : without_edge(st, "left")
             alloc b := new_box(K_INLINE, "inline", box.node, last ? its : without_edge(its, "right"), box.link)
             b.inl := true
             b.kids := run
+            if span != false {
+                b.span := span
+            }
             append(out, b)
         }
         first := false
@@ -904,6 +914,10 @@ proc split_inline(box, around) {
     box.d := "block"
     box.inl := false
     box.broken := true
+    box.split := true
+    if span != false {
+        box.span := span
+    }
     flags(box, box.st)
     return true
 }
@@ -943,6 +957,13 @@ proc join_ends(box, lines) {
     box.kids := out
     for k in out {
         if has_key(k, "broken") {
+            if has_key(k, "span") or has_key(k, "spans") {
+                # all the pieces are in this box, though not all in the span
+                box.spans := true
+                if has_key(k, "spans") {
+                    dict_delete(k, "spans")
+                }
+            }
             dict_delete(k, "broken")
             finish_block(k)
         }
@@ -992,22 +1013,50 @@ proc fix(box, around) {
 
 alloc numbered := 0            # how many boxes have a number, which says how they follow each other
 
+# Are fixed boxes in this one fixed to it, not to the window?
+proc holds_fixed(box) { return box.moves != false or has_key(box.st, "-holds") }
+
 # How many boxes inside this one are placed by position: absolute
-# or fixed. Layout skips whole branches that hold none.
+# or fixed. Layout skips whole branches that hold none. `inside`: 1 in a box
+# that holds what is fixed, 2 if there is one between that places what is
+# absolute. `escapes` is said of boxes in which something is fixed to a box
+# further out.
+#
+# An inline element that is placed by position, or see-through, is drawn above
+# what is not, so everything in it has its number as `over`, but for what is in
+# a box inside. The box with the lines has a list of them, `risen`.
+alloc risen := []
+
 proc count_placed(box, inside) {
     alloc n := 0
-    # fixed boxes in a box that is moved are fixed to that
-    inside := inside or box.moves != false or has_key(box.st, "-holds")
+    alloc over := box.kind == K_INLINE and has_key(box, "over") ? box.over : false
+    alloc keep := risen
+    if box.kind != K_INLINE {
+        risen := []
+    }
+    alloc escapes := false
+    inside := holds_fixed(box) ? 1 : inside == 1 and box.pos != "static" ? 2 : inside
     for k in box.kids {
+        if over != false {
+            k.over := over
+        }
         if k.kind == K_TEXT or k.kind == K_BR {
             continue
         }
-        if inside and k.pos == "fixed" {
+        if inside == 1 and k.pos == "fixed" {
             k.pos := "absolute"
+            k.fixed := true
+        } elif inside == 2 and k.pos == "fixed" {
+            k.held := true
         }
         numbered += 1
         k.no := numbered
+        if k.kind == K_INLINE and (k.pos == "relative" or k.pos == "sticky" or has_key(k.st, "-context") or css.get(k.st, "opacity") < 1) {
+            k.over := numbered
+            append(risen, k)
+        }
         count_placed(k, inside)
+        escapes := escapes or has_key(k, "escapes") or has_key(k, "held")
         n := n + k.na
         if k.pos == "absolute" or k.pos == "fixed" {
             n := n + 1
@@ -1017,6 +1066,15 @@ proc count_placed(box, inside) {
         }
     }
     box.na := n
+    if box.kind != K_INLINE {
+        if length(risen) > 0 {
+            box.risen := risen
+        }
+        risen := keep
+    }
+    if escapes and not holds_fixed(box) {
+        box.escapes := true
+    }
     return true
 }
 
@@ -1135,7 +1193,7 @@ proc build(doc) {
         flatten(root)
     }
     any_fixed := false
-    count_placed(root, false)
+    count_placed(root, 0)
     return root
 }
 
@@ -1685,7 +1743,7 @@ proc contents(box) {
                 alloc start := css.get(k.st, "box-sizing") == "border-box" ? max(basis[1], hpadding(k.st)) : basis[1] + hpadding(k.st)
                 if css.get(k.st, "flex-grow") == 0 {
                     alloc least := 0
-                    if css.get(k.st, "min-width")[0] == 3 and css.get(k.st, "overflow-x") == "visible" {
+                    if css.get(k.st, "min-width")[0] == 3 and not css.scrolls(k.st) {
                         least := k.imin
                         if k.kind != K_REPL and k.kind != K_TABLE {
                             contents(k)
@@ -2074,6 +2132,7 @@ proc above(box, cbw, cbh, fc, y, so_far) {
     } else {
         open := false
     }
+    box.over := m                  # as if something were at its bottom
     if open {
         m := joined(m, one_margin(margin_at(box, 2, cbw)))
     }
@@ -2216,8 +2275,7 @@ proc wishes(box, cbh, hpb) {
 # is in it has room, unless it is cut off, or the style says something else.
 proc least_by_height(box, shape, w, hpb, cbh, vpb) {
     alloc st := box.st
-    alloc over := css.get(st, "overflow-x")
-    if css.get(st, "min-width")[0] != 3 or over != "visible" and over != "clip" {
+    if css.get(st, "min-width")[0] != 3 or css.scrolls(st) {
         return w
     }
     contents(box)
@@ -2430,7 +2488,7 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
     alloc ch := 0
     if kind == K_FLEX {
         ch := lay_flex(box, inner, mnh == false ? false : max(0, mnh - vpb), mxh == false ? false : max(0, mxh - vpb))
-        if shaped and inner != false and ch > inner and not scrolls(st, "overflow-y") and css.get(st, "min-height")[0] == 3 {
+        if shaped and inner != false and ch > inner and not css.scrolls(st) and css.get(st, "min-height")[0] == 3 {
             # what is in it makes it higher than its shape
             ch := lay_flex(box, ch, false, false)
         }
@@ -2442,20 +2500,17 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
     alloc h := has_key(box, "lone") ? max(ch + vpb, box.lone) : ch + vpb
     alloc own := h
     box.ch := h
-    # something that would scroll in another browser grows instead:
-    # nothing here scrolls inside the page, and this way all of it shows
-    alloc grows := fh == false and scrolls(st, "overflow-y") and css.get(st, "overflow-y") != "hidden"
-    if shaped and not scrolls(st, "overflow-y") and css.get(st, "min-height")[0] == 3 and css.get(st, "height")[0] == 3 {
+    if shaped and not css.scrolls(st) and css.get(st, "min-height")[0] == 3 and css.get(st, "height")[0] == 3 {
         # what is in it may make it higher than its shape
         h := max(h, sh)
         box.ch := h
     } elif shaped {
-        h := grows ? max(h, sh) : sh
+        h := sh
         box.ch := h
-    } elif sh != false and (grows == false or h < sh) {
+    } elif sh != false {
         h := sh
     }
-    if mxh != false and h > mxh and grows == false {
+    if mxh != false and h > mxh {
         h := mxh
     }
     if mnh != false and h < mnh {
@@ -2528,7 +2583,52 @@ proc lay_flow(box, inner, ox, oy, fc) {
             h := bottom
         }
     }
+    if has_key(box.st, "-clamp") {
+        alloc found := {left: box.st["-clamp"], bottom: false, box: false, line: 0, more: false}
+        find_line(box, 0, found)
+        if found.more {
+            h := found.bottom - cy
+            found.box.dots := found.line
+        }
+    }
     return h
+}
+
+# The last line that shows of a box in which only so many do: where it ends,
+# which box it is in, and whether anything comes after it. The box at y.
+# What is laid out by itself inside has lines that do not count.
+proc find_line(box, y, found) {
+    if has_key(box, "dots") {
+        dict_delete(box, "dots")
+    }
+    if box.ifc {
+        for i, line in has_key(box, "lines") ? box.lines : [] {
+            if found.bottom != false {
+                found.more := true
+                return true
+            }
+            found.left -= 1
+            if found.left == 0 {
+                found.bottom := y + line[0] + line[1]
+                found.box := box
+                found.line := i
+            }
+        }
+        return true
+    }
+    for k in box.kids {
+        if k.kind == K_TEXT or k.kind == K_BR or out_of_flow(k) {
+            continue
+        }
+        if found.bottom != false {
+            found.more := true
+            return true
+        }
+        if k.kind == K_BLOCK and not k.bfc {
+            find_line(k, y + k.y, found)
+        }
+    }
+    return true
 }
 
 # Lay out a table, or a box that keeps its floats to itself: it goes beside
@@ -2541,7 +2641,7 @@ proc beside_floats(kid, cw, inner, ox, oy, y, fc) {
     alloc mr := kid.mr
     alloc am := kid.am
     alloc hpb := kid.bl + kid.br + kid.pl + kid.pr
-    alloc told := kid.kind == K_REPL or kid.kind == K_TABLE or sized(kid, "width", cw, hpb, cw, false) != false
+    alloc told := kid.kind == K_REPL or kid.kind == K_TABLE or sized(kid, "width", cw, hpb, cw, false) != false or shape_of(kid) > 0 and css.get(kid.st, "height")[0] == 0
     if told {
         lay(kid, cw, inner, 0, false, false, 0, 0, fc)
     }
@@ -2549,17 +2649,18 @@ proc beside_floats(kid, cw, inner, ox, oy, y, fc) {
         alloc h := 1
         for narrower in 0..4 {
             alloc band := fc_band(fc, oy + y, h, ox, ox + cw)
-            alloc left := band[0] == ox ? ml : max(band[0] - ox, ml)
-            alloc right := band[1] == ox + cw ? cw - mr : min(max(band[0], band[1]) - ox, cw - mr)
+            # (beside a float nothing reaches out of the room)
             alloc free := band[0] == ox and band[1] == ox + cw
-            alloc room := right - left
+            alloc left := free ? ml : max(band[0] - ox, ml)
+            alloc right := free ? cw - mr : min(max(band[0], band[1]) - ox, cw - mr)
+            alloc room := max(0, right - left)
             if not told {
                 kid.ml := 0
                 kid.mr := 0
-                alloc w := max(hpb, wide_as(kid, max(0, room), cw, hpb, false))
+                alloc w := max(hpb, wide_as(kid, room, cw, hpb, false))
                 lay(kid, cw, inner, 2, w, false, 0, 0, fc)
             }
-            if not free and kid.w > room + 0.01 {
+            if not free and (max(kid.w, told ? 0 : 0 - ml - mr) > room + 0.01 or ml > max(band[0], band[1]) - ox + 0.01) {
                 break
             }
             alloc again := fc_band(fc, oy + y, max(1, kid.h), ox, ox + cw)
@@ -2607,6 +2708,13 @@ proc lay_blocks(box, cw, inner, cx, cy, ox, oy, fc) {
         if kid.pos == "absolute" or kid.pos == "fixed" {
             kid.sx := cx
             kid.sy := cy + y + pending[0] + pending[1]
+            if has_key(kid.st, "-inline") {
+                # it would stand in a line of its own, beside the floats
+                alloc band := fc_band(fc, oy + y + pending[0] + pending[1], 0, ox, ox + cw)
+                alloc how := css.get(box.st, "text-align")
+                alloc free := max(0, band[1] - band[0])
+                kid.sx += band[0] - ox + lenpx(css.get(box.st, "text-indent"), cw) + (how == "center" or how == "-center" ? free / 2.0 : how == "right" or how == "end" ? free : 0)
+            }
             continue
         }
         if kid.fl != "none" {
@@ -2660,9 +2768,9 @@ proc lay_blocks(box, cw, inner, cx, cy, ox, oy, fc) {
         }
         kid.y := cy + ky
         if its[2] {
-            if not gone and not floats and (kid.ifc or length(kid.kids) == 0) {
+            if not gone and not floats and has_key(kid, "over") {
                 # what is below it does not move the box itself
-                alloc over := joined(pending, one_margin(has_key(kid, "flat") and kid.flat == 7 ? lenpx(css.get(kid.st, "margin-top"), cw) : margin_at(kid, 1, cw)))
+                alloc over := joined(pending, has_key(kid, "flat") and kid.flat == 7 ? one_margin(lenpx(css.get(kid.st, "margin-top"), cw)) : kid.over)
                 kid.y := cy + y + over[0] + over[1]
             }
             pending := now
@@ -2686,6 +2794,8 @@ proc lay_blocks(box, cw, inner, cx, cy, ox, oy, fc) {
             pending := kid.below
             gone := false
         }
+        # where the margins below it end, for a box around that scrolls
+        kid.end := cy + y + pending[0] + pending[1]
     }
     alloc st := box.st
     if box.bfc == false and box.bb == 0 and box.pb == 0 and box.kind == K_BLOCK and box.root == false and not sealed {
@@ -2815,8 +2925,75 @@ proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
     return true
 }
 
+# How far the spans around that hold blocks are moved, which the painter adds.
+alloc aside := [0, 0]
+
+# Find out where the spans begin and end that hold blocks and place something.
+# Their pieces are all somewhere in `box`, whose corner is at (x, y).
+proc meet_spans(box, x, y) {
+    if has_key(box, "lines") {
+        for line in box.lines {
+            for fr in line[3] {
+                if fr[0] == 2 and has_key(fr[5], "span") {
+                    meet_piece(fr[5], x + fr[1], y + fr[3], x + fr[2], y + fr[4], true)
+                }
+            }
+        }
+        for e in box.empties {
+            if has_key(e[3], "span") {
+                meet_piece(e[3], x + e[0], y + e[1], x + e[2], y + e[4], false)
+            }
+        }
+    }
+    for k in box.kids {
+        if k.kind == K_BLOCK and (k.node == false or has_key(k, "split")) and not out_of_flow(k) {
+            alloc moved := has_key(k, "rx")
+            meet_spans(k, x + k.x + (moved ? k.rx : 0), y + k.y + (moved ? k.ry : 0))
+        }
+    }
+    return true
+}
+
+# One that is in no line, `real`, is the end only of a span that has no other.
+proc meet_piece(k, x0, y0, x1, y1, real) {
+    alloc span := k.span
+    if span.first == false {
+        span.first := [x0 + k.bl, y0 + k.bt]
+        span.last := span.first
+    }
+    if real {
+        span.last := [x1 - k.br, y1 - k.bb]
+    }
+    return true
+}
+
+proc forget_spans(box) {
+    for k in box.kids {
+        if k.kind == K_TEXT or k.kind == K_BR {
+            continue
+        }
+        if has_key(k, "span") {
+            k.span.first := false
+        }
+        if k.kind == K_INLINE or k.kind == K_BLOCK and (k.node == false or has_key(k, "split")) and not out_of_flow(k) {
+            forget_spans(k)
+        }
+    }
+    return true
+}
+
+# The room in such a span, counted as abs_walk() does.
+proc room_of_span(span) {
+    alloc from := span.first
+    return [from[0] - aside[0], from[1] - aside[1], max(0, span.last[0] - from[0]), max(0, span.last[1] - from[1])]
+}
+
 # `room` is where they are placed: [x, y, width, height] in the box `cb`.
 proc abs_walk(cb, box, dx, dy, room) {
+    if has_key(box, "spans") {
+        forget_spans(box)
+        meet_spans(box, dx + aside[0], dy + aside[1])
+    }
     for k in box.kids {
         if k.kind == K_TEXT or k.kind == K_BR {
             continue
@@ -2839,6 +3016,18 @@ proc abs_walk(cb, box, dx, dy, room) {
         if pos == "fixed" or k.na == 0 {
             continue
         }
+        if has_key(k, "span") and k.span.first != false {
+            alloc inside := room_of_span(k.span)
+            if k.kind == K_INLINE {
+                abs_walk(cb, k, dx, dy, inside)
+                continue
+            }
+            alloc keep := aside
+            aside := has_key(k, "rx") ? [aside[0] + k.rx, aside[1] + k.ry] : aside
+            abs_walk(cb, k, dx + k.x, dy + k.y, room_of_span(k.span))
+            aside := keep
+            continue
+        }
         if pos != "static" and k.kind != K_INLINE and not only_piled(k) {
             # it has placed its own
             continue
@@ -2855,9 +3044,17 @@ proc abs_walk(cb, box, dx, dy, room) {
 # Place the positioned boxes that answer to this one, now that its
 # size is known.
 proc resolve_abs(cb) {
-    if cb.na == 0 {
+    if cb.na == 0 or has_key(cb, "span") {
         return true
     }
+    alloc keep := aside
+    aside := [0, 0]
+    resolve_in(cb)
+    aside := keep
+    return true
+}
+
+proc resolve_in(cb) {
     if cb.root and not holds_placed(cb) {
         # the first window full of the page
         abs_walk(cb, cb, 0, 0, [0 - cb.x, 0 - cb.y, view_w, view_h])
@@ -2867,8 +3064,10 @@ proc resolve_abs(cb) {
     return true
 }
 
-# Fixed boxes answer to the window, wherever in the tree they are.
-proc fixed_walk(box, dx, dy) {
+# Fixed boxes answer to the window, wherever in the tree they are, or to a box
+# around them that is moved or filtered. `room`: that of the one they answer to,
+# [x, y, width, height].
+proc fixed_walk(box, dx, dy, room) {
     for k in box.kids {
         if k.kind == K_TEXT or k.kind == K_BR {
             continue
@@ -2878,12 +3077,20 @@ proc fixed_walk(box, dx, dy) {
                 k.sx := 0
                 k.sy := 0
             }
-            lay_abs(k, view_w, view_h, 0, 0, dx + k.sx, dy + k.sy)
+            lay_abs(k, room[2], room[3], room[0], room[1], dx + k.sx, dy + k.sy)
             k.x := k.x - dx
             k.y := k.y - dy
         }
         if k.na > 0 {
-            fixed_walk(k, dx + k.x, dy + k.y)
+            alloc kx := dx + k.x + (has_key(k, "rx") ? k.rx : 0)
+            alloc ky := dy + k.y + (has_key(k, "rx") ? k.ry : 0)
+            if k.kind == K_INLINE {
+                fixed_walk(k, dx, dy, room)
+            } elif holds_fixed(k) {
+                fixed_walk(k, kx, ky, [kx + k.bl, ky + k.bt, k.w - k.bl - k.br, k.h - k.bt - k.bb])
+            } else {
+                fixed_walk(k, kx, ky, room)
+            }
         }
     }
     return true
@@ -2902,7 +3109,7 @@ proc layout(root, w, h) {
     lay(root, w, h, 0, false, false, 0, 0, new_fc())
     root.window := [w, h]
     if any_fixed {
-        fixed_walk(root, root.x, root.y)
+        fixed_walk(root, root.x, root.y, [0, 0, view_w, view_h])
     }
     return true
 }
@@ -3285,7 +3492,7 @@ proc find_baseline(box, last) {
     if has_key(box.st, "contain") and css.any_of(box.st.contain, ["layout", "content", "strict"]) {
         return last ? box.h + box.mb : false
     }
-    if box.kind != K_REPL and box.kind != K_TABLE and scrolls(box.st, "overflow-y") {
+    if box.kind != K_REPL and box.kind != K_TABLE and css.scrolls(box.st) {
         # what scrolls does not say where its lines are
         if last and box.kind == K_BLOCK {
             return box.h + box.mb
@@ -3404,6 +3611,7 @@ proc raised(st, va, pf) {
 #                                         element on this line
 #   [3, box]                              something laid out on its own
 #
+# and at the end where the line has to stop, when that is beside a float,
 # all counted from the block's border corner. Returns the height.
 # What is placed by position in an inline element that is moved itself goes
 # by the room from the start of its first piece to the end of its last one,
@@ -3464,9 +3672,11 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
         }
         # floats that come before anything on this line go at its top
         alloc lead := i
+        alloc led := false         # does the line begin with a float?
         loop lead < n {
             alloc lt := items[lead][0]
             if lt == I_FLOAT and not (has_key(beside, lead) and beside[lead]) {
+                led := true
                 alloc fbx := items[lead][1]
                 alloc fy := oy + y
                 alloc fclr := css.get(fbx.st, "clear")
@@ -3500,7 +3710,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
             alloc band := fc_band(fc, oy + y, tall, ox, ox + cw)
             lx := band[0] - ox
             avail := band[1] - band[0]
-            alloc tight := avail < cw and not one
+            alloc tight := max(0, avail) < cw and not one
             alloc x := 0
             if first_line {
                 x := indent
@@ -3636,7 +3846,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     alloc aw := ab.ml + ab.w + ab.mr
                     alloc here := depth > 0 ? spot : [j, xe, spaces]
                     depth := 0
-                    if x + aw + max(0, closing(items, j)) > avail + 0.01 {
+                    if x + aw + max(0, closing(items, j)) > max(0, avail) + 0.01 {
                         if started and it[2] == false {
                             end := here[0]
                             cut_x := here[1]
@@ -3714,8 +3924,9 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                 }
                 j := j + 1
             }
-            if end == -1 and not retry and not started and tight and xe > avail + 0.01 {
-                # only edges, but they need room as well
+            if end == -1 and not retry and not started and tight and not led and xe > max(0, avail) + 0.01 {
+                # only edges, but they need room as well, unless the float that
+                # leaves none stands in front of them in the same line
                 alloc ny3 := fc_next(fc, oy + y)
                 if ny3 != false {
                     y := ny3 - oy
@@ -3929,6 +4140,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     alloc more := moved_by(ob2.st, cw, inner)
                     by := by == false ? more : [by[0] + more[0], by[1] + more[1]]
                 }
+                ob2.by := by       # (for who counts how far one can scroll)
                 if by != false {
                     append(moved, [of, by])
                 }
@@ -4166,6 +4378,10 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                 }
             }
             append(lines, [cy + y, lh, cy + baseline, frags])
+            if lx + avail < cw {
+                # a float is in the way at its end, for who draws three dots there
+                append(lines[length(lines) - 1], cx + lx + avail)
+            }
             y := y + lh
             first_line := false
         } else {
