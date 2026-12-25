@@ -17,6 +17,8 @@
 #   check.omg revoked FILE         what comes of the lists of revoked
 #                                  certificates and the answers in FILE
 #   check.omg url FILE             resolve the addresses listed in FILE
+#   check.omg rules FILE           what sites may do, and who owns a name
+#   check.omg cookies FILE         what comes of the made-up visits in FILE
 #   check.omg dom FILE             the tree the HTML parser builds
 #   check.omg boxes FILE WIDTH     the boxes the layout makes of a page
 #   check.omg image FILE [OUT]     size and checksum of a decoded picture
@@ -46,6 +48,10 @@ import "../../tools/browser/layout.omg" as lay
 import "../../tools/draw/image.omg" as image
 import "../../tools/lib/inflate.omg" as inflate
 import "../../tools/browser/net.omg" as net
+import "../../tools/browser/names.omg" as host_names
+import "../../tools/browser/cookies.omg" as cookies
+import "../../tools/browser/site.omg" as site
+import "std/json" as json
 import "../../tools/draw/font.omg" as font
 
 alloc HEX := "0123456789abcdef"
@@ -233,6 +239,108 @@ proc names(path) {
         emit p[0] + ": " + got
     }
     emit f"wrong: {wrong}"
+    return wrong
+}
+
+# Lines "RULE ... => ANSWER", see rules.txt. The number of wrong answers.
+proc rules(path) {
+    alloc wrong := 0
+    alloc count := 0
+    for line in lines_of(path) {
+        if line == "" or u.starts_with(line, "#") {
+            continue
+        }
+        count += 1
+        alloc at := str_find(line, " =>")
+        alloc p := u.split(line[:at], " ")
+        alloc want := u.trim(line[at + 3:])
+        alloc got := ""
+        if p[0] == "owner" {
+            got := host_names.owned(url.plain_host(p[1]))
+            want := want == "" ? "" : url.plain_host(want)
+        } elif p[0] == "referrer" {
+            got := site.referrer(url.parse(p[2]), url.parse(p[3]), p[1])
+        } elif p[0] == "may" {
+            alloc from := p[2] == "user" ? false : url.parse(p[2])
+            got := site.refusal(p[1], from, url.parse(p[3]), length(p) > 4) == "" ? "yes" : "no"
+        } elif p[0] == "wildcard" {
+            got := x509.name_matches(p[1], p[2]) ? "yes" : "no"
+        }
+        if got != want {
+            emit f"{line}, not {got}"
+            wrong += 1
+        }
+    }
+    emit f"{count} rules, {wrong} wrong"
+    return wrong
+}
+
+# Made-up visits, one story to a line as JSON: [[[what, from page, to,
+# cookie], ...], the cookies that were sent each time, those that are kept
+# at the end]. "<v*4090>" is a long row of the letter v. The clock stands
+# still, at the end of 2026.
+proc cookie_stories(path) {
+    alloc now := 1798200000000
+    cookies.set_clock(proc() { return now })
+    alloc wrong := 0
+    alloc count := 0
+    for line in lines_of(path) {
+        if line == "" {
+            continue
+        }
+        count += 1
+        for long in ["4090", "5000"] {
+            line := u.replace(line, f"<v*{long}>", bytes_to_string(bytes_repeat(118, int(long))))
+        }
+        alloc [steps, want_sent, want_kept] := json.parse(line)
+        cookies.clear()
+        alloc sent := []
+        for [what, page, address, cookie] in steps {
+            alloc to := url.parse(address)
+            if what == "script" {
+                if cookie != "" {
+                    cookies.set(to, cookie, true, true)
+                }
+                append(sent, cookies.header(to, "near", true))
+                continue
+            }
+            alloc near := what == "visit" or site.same_site(url.parse(page), to)
+            append(sent, cookies.header(to, near ? "near" : {go: "visit", post: "post", fetch: "far"}[what], false))
+            if cookie != "" {
+                cookies.set(to, cookie, false, near or what != "fetch")
+            }
+        }
+        alloc kept := []
+        for c in cookies.all() {
+            alloc left := c.until == 0 ? 0 : (c.until - now) // 1000
+            append(kept, json.stringify([c.name, c.value, (c.alone ? "" : ".") + c.domain, c.path, left > 399 * 86400 ? "far" : left, c.hidden, c.secure, c.site == "" ? "lax" : c.site]))
+        }
+        alloc all_there := length(kept) == length(want_kept)
+        for one in want_kept {
+            all_there := all_there and json.stringify(one) in kept
+        }
+        if json.stringify(sent) != json.stringify(want_sent) or not all_there {
+            wrong += 1
+            emit f"story {count}: sent {json.stringify(sent)}, kept [{list_join(kept, ", ")}]"
+        }
+    }
+    # somebody on the way makes so many that others have to go
+    alloc safe := url.parse("https://shop.example/")
+    alloc open := url.parse("http://shop.example/")
+    cookies.clear()
+    cookies.set(safe, "id=1; Secure", false, true)
+    cookies.set(open, "old=1", false, true)
+    alloc more := 0
+    loop more < 200 {
+        cookies.set(open, f"x{more}=1", true, true)
+        more += 1
+    }
+    alloc left := cookies.header(safe, "near", false)
+    if not u.contains(left, "id=1") or u.contains(left, "old=1") {
+        wrong += 1
+        emit f"after very many: {left}"
+    }
+    emit f"{count} stories, {wrong} wrong"
     return wrong
 }
 
@@ -467,6 +575,12 @@ proc main() {
     if what == "cert" {
         return cert()
     }
+    if what == "rules" {
+        return rules(args[2])
+    }
+    if what == "cookies" {
+        return cookie_stories(args[2])
+    }
     if what == "authorities" {
         return authorities()
     }
@@ -477,7 +591,7 @@ proc main() {
         if length(args) > 3 {
             tls.add_ca_file(args[3])
         }
-        alloc r := net.fetch(args[2], "GET", false, "", "")
+        alloc r := net.fetch(args[2], net.ask("page", ""))
         if r.status == 0 {
             emit "failed: " + r.error
             return 1
@@ -499,7 +613,7 @@ proc main() {
         # certificates of each
         tls.add_ca_file(args[2])
         for address in args[3:] {
-            alloc r := net.fetch(address, "GET", false, "", "")
+            alloc r := net.fetch(address, net.ask("page", ""))
             net.close_all()
             if r.status == 0 {
                 emit "failed: " + r.error

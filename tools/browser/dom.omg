@@ -32,6 +32,7 @@ import "js/lib_typed.omg" as typed
 import "html.omg" as html
 import "css.omg" as css
 import "url.omg" as url
+import "site.omg" as site
 import "util.omg" as u
 import "../lib/utf8.omg" as utf8
 
@@ -4085,6 +4086,10 @@ proc s_cookie(h, node, v) {
     }
 }
 
+proc g_referrer(h, node) {
+    return has_key(HOST, "referrer") ? HOST["referrer"]() : ""
+}
+
 proc g_ready_state(h, node) {
     return READY
 }
@@ -4534,6 +4539,16 @@ proc g_hist_scroll(h, x) {
     return "auto"
 }
 
+# The page has another address from now on. What it names is looked for
+# from there, unless a <base> says from where.
+proc move_to(address) {
+    if BASE == url.without_frag(ADDRESS) {
+        BASE := url.without_frag(address)
+    }
+    ADDRESS := address
+    return true
+}
+
 proc push_state(args, replace) {
     alloc state := arg(args, 0)
     if type_of(state) == 0 {
@@ -4542,8 +4557,8 @@ proc push_state(args, replace) {
     alloc target := ADDRESS
     if length(args) > 2 and is_nullish(args[2]) == false {
         target := url.resolve(BASE, to_str(args[2]))
-        if target == "" {
-            target := ADDRESS
+        if target == "" or not site.may_become(url.parse(ADDRESS), url.parse(target)) {
+            dom_error("SecurityError", f"A history state object with URL '{to_str(args[2])}' cannot be created in a document with origin '{g_loc_origin(0, 0)}' and URL '{ADDRESS}'.")
         }
     }
     if replace {
@@ -4553,7 +4568,7 @@ proc push_state(args, replace) {
         append(HIST, [target, state])
         HIST_AT := length(HIST) - 1
     }
-    ADDRESS := target
+    move_to(target)
     if has_key(HOST, "push_state") {
         HOST["push_state"](target, replace)
     }
@@ -4593,7 +4608,7 @@ proc history_step(step, address) {
         return false
     }
     HIST_AT := to
-    ADDRESS := address
+    move_to(address)
     fire(0, "popstate", false, false, {state: HIST[to][1]}, "PopStateEvent")
     promise.run_microtasks()
     return true
@@ -5488,13 +5503,48 @@ proc n_ce_when_defined(this, args) {
 # request a script makes is put off until the script has returned;
 # the page stands still while it is fetched.
 
-# Ask the browser. Gives the dict net.omg gives: {status, error, url,
-# body, headers}.
-proc host_fetch(where, method, headers, body) {
+# Ask the browser. `kind`, and what may be in `more`, are explained at
+# ask() in net.omg; `node` is the element that wants it, or false. Gives
+# what fetch() there gives.
+proc host_fetch(kind, where, node, more) {
     if has_key(HOST, "fetch") == false {
-        return {status: 0, error: "no network here", url: where, body: bytes_repeat(0, 0), headers: {}}
+        return {status: 0, error: "no network here", url: where, body: bytes_repeat(0, 0), headers: {}, type: "error"}
     }
-    return HOST["fetch"](where, method, headers, body)
+    return HOST["fetch"](kind, where, node, more)
+}
+
+# The headers a script wants sent, each [name, value], as they go out: one
+# of each name, and none that only the browser says. With `harmless`, only
+# what every page can send everywhere.
+proc outgoing(pairs, harmless) {
+    alloc at := {}
+    alloc out := []
+    for [name, value] in pairs {
+        alloc key := u.lower(name)
+        alloc all := has_key(at, key) ? out[at[key]][1] + ", " + value : value
+        if site.is_ours(key, value) or (harmless and (key == "range" or not site.is_harmless(key, all))) {
+            continue
+        }
+        if has_key(at, key) {
+            out[at[key]][1] := all
+        } else {
+            at[key] := length(out)
+            append(out, [name, value])
+        }
+    }
+    return out
+}
+
+# A header as a script gives it: [name, value], or a TypeError.
+proc header_pair(name, value) {
+    if not site.is_token(name) {
+        throw_type(f"'{name}' is not a valid HTTP header field name.")
+    }
+    value := u.trim(value)
+    if not site.is_value(value) {
+        throw_type("Invalid value of a header")
+    }
+    return [name, value]
 }
 
 proc body_text(r) {
@@ -5530,14 +5580,14 @@ proc new_headers(d) {
 
 # `bytes` is the body as it came, or false when the text is all
 # there is (then the bytes are the text's, when a script asks).
-proc new_response(text, bytes, status, where, headers) {
+proc new_response(text, bytes, status, where, headers, kind) {
     alloc o := new_obj(0, P["Response"])
     put(o, "status", status * 1.0)
     put(o, "ok", status >= 200 and status < 300)
     put(o, "statusText", status_text(status))
     put(o, "url", where)
     put(o, "redirected", false)
-    put(o, "type", "basic")
+    put(o, "type", kind)
     put(o, "bodyUsed", false)
     put(o, "headers", headers)
     define_hidden(o, "@@body", text)
@@ -5584,6 +5634,16 @@ proc new_blob(bytes, kind) {
     return o
 }
 
+# What a script calls the kind of a blob; "" when that is no kind.
+proc blob_kind(text) {
+    for c in string_bytes(text) {
+        if c < 32 or c > 126 {
+            return ""
+        }
+    }
+    return u.lower(text)
+}
+
 proc blob_bytes(this) {
     if type_of(this) != 2 or this == 0 or has_own(this, "@@blob") == false {
         throw_type("Illegal invocation")
@@ -5609,7 +5669,7 @@ proc n_blob_ctor(this, args) {
     alloc kind := ""
     alloc init := arg(args, 1)
     if type_of(init) == 2 and init != 0 and type_of(get(init, "type")) != 0 {
-        kind := u.lower(to_str(get(init, "type")))
+        kind := blob_kind(to_str(get(init, "type")))
     }
     return new_blob(all, kind)
 }
@@ -5653,7 +5713,7 @@ proc n_blob_slice(this, args) {
     }
     alloc kind := ""
     if type_of(arg(args, 2)) != 0 {
-        kind := u.lower(to_str(args[2]))
+        kind := blob_kind(to_str(args[2]))
     }
     return new_blob(b[from:to], kind)
 }
@@ -5710,7 +5770,7 @@ proc n_response_clone(this, args) {
     if has_own(this, "@@bytes") {
         bytes := typed.bytes_of(get(this, "@@bytes"))
     }
-    alloc copy := new_response(text, bytes, int(to_num(get(this, "status"))), to_str(get(this, "url")), get(this, "headers"))
+    alloc copy := new_response(text, bytes, int(to_num(get(this, "status"))), to_str(get(this, "url")), get(this, "headers"), to_str(get(this, "type")))
     put(copy, "redirected", get(this, "redirected"))
     return copy
 }
@@ -5742,7 +5802,7 @@ proc n_response_ctor(this, args) {
         }
         H[headers][3][0] := pairs_from(get(init, "headers"), H[headers][3])
     }
-    return new_response(text, given, status, "", headers)
+    return new_response(text, given, status, "", headers, "default")
 }
 
 # What a script may give as the body of a request, as text, and the
@@ -5777,88 +5837,141 @@ proc has_header(pairs, name) {
     return false
 }
 
-proc n_fetch(this, args) {
-    alloc p := promise.new_promise()
-    alloc input := arg(args, 0)
+# Take over what an object says about how to ask. A script can also write
+# to a Request that it has made, so that one is not to be trusted either.
+proc choices(w, from) {
+    for [name, words] in [["mode", ["cors", "no-cors", "same-origin"]], ["credentials", ["omit", "same-origin", "include"]], ["redirect", ["follow", "error", "manual"]]] {
+        alloc given := get(from, name)
+        if type_of(given) != 0 {
+            if not (to_str(given) in words) {
+                throw_type(f"The value '{to_str(given)}' for '{name}' is not one a script can use")
+            }
+            w[name] := to_str(given)
+        }
+    }
+    return true
+}
+
+# What fetch(input, init) and new Request(input, init) ask for: [address,
+# what goes with it (see ask() in net.omg), body as given, signal]. Throws
+# what a script gets that asks for something impossible.
+proc request_from(input, init) {
     alloc where := ""
-    alloc method := "GET"
     alloc headers := []
-    alloc body := [false, ""]
-    alloc init := arg(args, 1)
+    alloc body := U
+    alloc signal := U
+    alloc w := {method: "GET", mode: "cors", credentials: "same-origin", redirect: "follow"}
+    alloc policy := ""
     if type_of(input) == 2 and input != 0 and has_own(input, "@@request") {
-        where := to_str(get(input, "url"))
-        method := to_str(get(input, "method"))
+        where := url.resolve(BASE, to_str(get(input, "url")))
         headers := pairs_from(get(input, "headers"), [[], 0, true])
-        body := request_body(get(input, "@@reqbody"))
+        body := get(input, "@@reqbody")
+        signal := get(input, "signal")
+        policy := to_str(get(input, "referrerPolicy"))
+        w.method := to_str(get(input, "method"))
+        choices(w, input)
     } else {
         where := to_str(input)
+        alloc target := url.resolve(BASE, where)
+        if target == "" {
+            throw_type("Failed to parse URL from " + where)
+        }
+        where := target
     }
     if type_of(init) == 2 and init != 0 {
         if type_of(get(init, "method")) != 0 {
-            method := u.upper(to_str(get(init, "method")))
+            w.method := to_str(get(init, "method"))
         }
+        choices(w, init)
         if type_of(get(init, "headers")) != 0 {
             headers := pairs_from(get(init, "headers"), [[], 0, true])
         }
         if type_of(get(init, "body")) != 0 {
-            body := request_body(get(init, "body"))
+            body := get(init, "body")
         }
-        alloc signal := get(init, "signal")
-        if type_of(signal) == 2 and signal != 0 and to_bool(get(signal, "aborted")) {
-            promise.settle(p, false, get(signal, "reason"))
-            return p
+        if type_of(get(init, "signal")) != 0 {
+            signal := get(init, "signal")
+        }
+        if type_of(get(init, "referrerPolicy")) != 0 {
+            policy := to_str(get(init, "referrerPolicy"))
+        }
+        if type_of(get(init, "referrer")) == 4 and get(init, "referrer") == "" {
+            policy := "no-referrer"
         }
     }
-    alloc target := url.resolve(BASE, where)
-    if target == "" {
-        promise.settle(p, false, make_error(9, "Failed to parse URL from " + where))
+    alloc method := site.method(w.method)
+    if type_of(method) != 4 {
+        throw_type(f"'{w.method}' HTTP method is unsupported.")
+    }
+    w.method := method
+    if (method == "GET" or method == "HEAD") and not is_nullish(body) {
+        throw_type("Request with GET/HEAD method cannot have body.")
+    }
+    if w.mode == "no-cors" and not site.is_simple(method) {
+        throw_type(f"'{method}' is unsupported in no-cors mode.")
+    }
+    w.headers := [header_pair(h[0], h[1]) for h in headers]
+    if policy != "" {
+        w.policy := policy
+    }
+    return [where, w, body, signal]
+}
+
+proc n_fetch(this, args) {
+    alloc p := promise.new_promise()
+    alloc q := []
+    try {
+        q := request_from(arg(args, 0), arg(args, 1))
+    } except e {
+        promise.settle(p, false, caught(e))
         return p
     }
-    if type_of(body[0]) != 1 and body[1] != "" and has_header(headers, "content-type") == false {
-        append(headers, ["content-type", body[1]])
+    alloc [where, w, body, signal] := q
+    if type_of(signal) == 2 and signal != 0 and to_bool(get(signal, "aborted")) {
+        promise.settle(p, false, get(signal, "reason"))
+        return p
     }
-    append(TASKS, [1, p, target, method, headers, body[0]])
+    w.headers := outgoing(w.headers, w.mode == "no-cors")
+    alloc [data, kind] := request_body(body)
+    if type_of(data) != 1 and kind != "" and has_header(w.headers, "content-type") == false {
+        append(w.headers, ["Content-Type", kind])
+    }
+    w.body := type_of(data) == 4 ? string_bytes(data) : data
+    append(TASKS, [1, p, where, w])
     return p
 }
 
 proc run_fetch(task) {
-    alloc r := host_fetch(task[2], task[3], task[4], task[5])
-    if r.status == 0 {
-        promise.settle(task[1], false, make_error(9, "Failed to fetch (" + r.error + ")"))
+    alloc r := host_fetch("data", task[2], false, task[3])
+    if r.status == 0 and r.error != "" {
+        # why is for the user only: a page could tell from it which servers
+        # there are in the home network
+        if has_key(HOST, "log") {
+            HOST["log"]("error", f"Could not fetch {task[2]}: {r.error}")
+        }
+        promise.settle(task[1], false, make_error(9, "Failed to fetch"))
         return true
     }
-    alloc res := new_response(body_text(r), r.body, r.status, r.url, new_headers(r.headers))
-    put(res, "redirected", u.split(r.url, "#")[0] != u.split(task[2], "#")[0])
+    alloc res := new_response(body_text(r), r.body, r.status, url.without_frag(r.url), new_headers(r.headers), r.type)
+    put(res, "redirected", r.status != 0 and url.without_frag(r.url) != url.without_frag(task[2]))
     promise.settle(task[1], true, res)
     return true
 }
 
 proc n_request_ctor(this, args) {
+    alloc [where, w, body, signal] := request_from(arg(args, 0), arg(args, 1))
     alloc o := new_obj(0, P["Request"])
-    alloc input := arg(args, 0)
-    alloc init := arg(args, 1)
-    alloc where := to_str(input)
-    if type_of(input) == 2 and input != 0 and has_own(input, "@@request") {
-        where := to_str(get(input, "url"))
-    }
-    alloc target := url.resolve(BASE, where)
-    put(o, "url", target)
-    put(o, "method", "GET")
     alloc hs := new_headers({})
+    H[hs][3][0] := [[u.lower(h[0]), h[1]] for h in w.headers]
+    put(o, "url", where)
     put(o, "headers", hs)
-    define_hidden(o, "@@request", true)
-    define_hidden(o, "@@reqbody", U)
-    if type_of(init) == 2 and init != 0 {
-        if type_of(get(init, "method")) != 0 {
-            put(o, "method", u.upper(to_str(get(init, "method"))))
-        }
-        if type_of(get(init, "headers")) != 0 {
-            H[hs][3][0] := pairs_from(get(init, "headers"), H[hs][3])
-        }
-        if type_of(get(init, "body")) != 0 {
-            define_hidden(o, "@@reqbody", get(init, "body"))
-        }
+    put(o, "signal", signal)
+    put(o, "referrerPolicy", has_key(w, "policy") ? w.policy : "")
+    for name in ["method", "mode", "credentials", "redirect"] {
+        put(o, name, w[name])
     }
+    define_hidden(o, "@@request", true)
+    define_hidden(o, "@@reqbody", body)
     return o
 }
 
@@ -5895,8 +6008,18 @@ proc xhr_state(h, x, state) {
 
 proc n_xhr_open(this, args) {
     alloc x := xhr_x(this)
-    x[1] := u.upper(to_str(arg(args, 0)))
-    x[2] := url.resolve(BASE, to_str(arg(args, 1)))
+    alloc word := to_str(arg(args, 0))
+    alloc method := site.method(word)
+    if type_of(method) != 4 {
+        alloc kind := site.is_token(word) ? "SecurityError" : "SyntaxError"
+        dom_error(kind, f"Failed to execute 'open' on 'XMLHttpRequest': '{word}' is no method a script can use.")
+    }
+    alloc target := url.resolve(BASE, to_str(arg(args, 1)))
+    if target == "" {
+        dom_error("SyntaxError", "Failed to execute 'open' on 'XMLHttpRequest': Invalid URL")
+    }
+    x[1] := method
+    x[2] := target
     x[3] := true
     if length(args) > 2 and type_of(args[2]) != 0 {
         x[3] := to_bool(args[2])
@@ -5912,7 +6035,15 @@ proc n_xhr_open(this, args) {
 
 proc n_xhr_set_request_header(this, args) {
     alloc x := xhr_x(this)
-    append(x[4], [to_str(arg(args, 0)), to_str(arg(args, 1))])
+    if x[5] != 1 or x[11] {
+        dom_error("InvalidStateError", "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED.")
+    }
+    alloc name := to_str(arg(args, 0))
+    alloc value := u.trim(to_str(arg(args, 1)))
+    if not site.is_token(name) or not site.is_value(value) {
+        dom_error("SyntaxError", f"Failed to execute 'setRequestHeader' on 'XMLHttpRequest': '{name}: {value}' is not a valid header.")
+    }
+    append(x[4], [name, value])
     return U
 }
 
@@ -5922,7 +6053,9 @@ proc run_xhr(h, body) {
         # abort() came first
         return false
     }
-    alloc r := host_fetch(x[2], x[1], x[4], body)
+    alloc w := {method: x[1], headers: outgoing(x[4], false), credentials: x[13] ? "include" : "same-origin"}
+    w.body := type_of(body) == 4 ? string_bytes(body) : body
+    alloc r := host_fetch("data", x[2], false, w)
     alloc progress := {lengthComputable: false, loaded: 0.0, total: 0.0}
     if r.status == 0 {
         x[6] := 0
@@ -5945,14 +6078,30 @@ proc run_xhr(h, body) {
     return true
 }
 
+# "text/plain; charset=UTF-8" for a type with any other charset.
+proc as_utf8(kind) {
+    alloc at := str_find(u.lower(kind), "charset=")
+    if at < 0 {
+        return kind
+    }
+    alloc rest := kind[at + 8:]
+    alloc semi := str_find(rest, ";")
+    alloc name := semi < 0 ? rest : rest[:semi]
+    return u.lower(u.trim(name)) == "utf-8" ? kind : kind[:at + 8] + "UTF-8" + rest[length(name):]
+}
+
 proc n_xhr_send(this, args) {
     alloc x := xhr_x(this)
     if x[5] != 1 {
         dom_error("InvalidStateError", "Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.")
     }
-    alloc body := request_body(arg(args, 0))
+    alloc body := request_body(x[1] == "GET" or x[1] == "HEAD" ? U : arg(args, 0))
     if type_of(body[0]) != 1 and body[1] != "" and has_header(x[4], "content-type") == false {
         append(x[4], ["content-type", body[1]])
+    }
+    if type_of(body[0]) == 4 {
+        # text goes as UTF-8, whatever the script calls it
+        x[4] := [u.lower(h[0]) == "content-type" ? [h[0], as_utf8(h[1])] : h for h in x[4]]
     }
     x[11] := true
     if x[3] {
@@ -6120,7 +6269,7 @@ proc run_script_node(node, later) {
         if where == "" {
             return false
         }
-        alloc r := host_fetch(where, "GET", [], false)
+        alloc r := host_fetch("script", where, node, {})
         if r.status < 200 or r.status >= 300 {
             promise.report("Could not load the script " + where)
             fire(node.nid, "error", false, false, {}, "Event")
@@ -6969,7 +7118,7 @@ proc setup() {
               images: g_images, links: g_links, scripts: g_scripts, anchors: g_links,
               characterSet: g_charset, charset: g_charset, inputEncoding: g_charset,
               compatMode: g_compat_mode, contentType: g_content_type, doctype: g_doctype,
-              referrer: g_empty_text, domain: g_domain, hidden: g_doc_hidden,
+              referrer: g_referrer, domain: g_domain, hidden: g_doc_hidden,
               visibilityState: g_visibility_state, styleSheets: g_style_sheets,
               scrollingElement: g_document_element, fullscreenElement: g_null,
               designMode: g_design_mode, dir: g_empty_text, lastModified: g_empty_text,
@@ -7347,6 +7496,8 @@ proc attach(doc, address, base, host) {
     HOST := host
     DIRTY := false
     SHEETS := false
+    RESTYLE := {}
+    RESTYLE_ALL := false
     VERSION := 0
     ID_VERSION := -1
     ID_MAP := {}

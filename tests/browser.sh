@@ -194,6 +194,10 @@ assert_eq "91 cases of revoked certificates, and of lists and answers that are w
 
 assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
+assert_eq "who owns a name, what a site hears about another, what a page may have" "191 rules, 0 wrong" \
+    "$(br rules tests/browser/rules.txt)"
+assert_eq "151 made-up series of visits leave the cookies that they leave in Chromium" "151 stories, 0 wrong" \
+    "$(br cookies tests/browser/cookies.txt)"
 assert_eq "the HTML parser builds the expected tree" \
     "$(tr -d '\r' < tests/browser/want/dom.txt)" "$(br dom tests/browser/pages/dom.html)"
 assert_eq "a gzip file unpacks to what was packed" \
@@ -343,7 +347,7 @@ assert_eq "the scripts print the same while memory is collected at every chance"
 # without what the browser itself says about a file it could not get.
 br_page() {
     "$BR_W/browser" --console --dump --wait 3000 "$@" 2>&1 | tr -d '\r' |
-        sed '/^<html>/,$d' | grep -v '^Could not load the script'
+        sed '/^<html>/,$d' | grep -v '^Could not \(load the script\|fetch\)'
 }
 if [ "$(br fonts)" = "found" ]; then
     assert_eq "scripts read and change the page as in Chromium" \
@@ -354,6 +358,13 @@ if [ "$(br fonts)" = "found" ]; then
     # the same server for more
     assert_eq "fetch, XMLHttpRequest, cookies and added scripts as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-net.txt)" "$(br_page "$BR_AT/page/net.html")"
+    # the same server as a proxy that plays three sites
+    assert_eq "what the scripts of one site get from another, and what the servers hear, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-sites.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/sites.html)"
+    assert_eq "going back and loading again: who asked stays the same" \
+        "$(tr -d '\r' < tests/browser/want/js-back.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT "http://www.example.com/say/1?h=Content-Type:%20text/html&b=%3Cscript%20src%3D%22/page/back.js%22%3E%3C/script%3E")"
     # elements and listeners that scripts hold in every way there is,
     # while timers make and drop thousands of others
     assert_eq "what scripts still hold is there after timers made garbage" \

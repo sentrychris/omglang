@@ -1,0 +1,385 @@
+;;;omg
+
+# tools/browser/cookies.omg
+#
+# Cookies: what sites have asked the browser to say to them again. The rules
+# are those of RFC 6265bis, the standard as browsers have it today:
+#
+#   - One is for a host alone, or with "Domain" for all hosts of the same
+#     owner (names.omg), never for more.
+#   - "Secure" ones are neither set nor sent without HTTPS, and nothing
+#     without HTTPS can put another in their place.
+#   - "HttpOnly" ones are nothing that scripts see.
+#   - What another site makes the browser do does not carry them along
+#     ("SameSite"), unless they ask for it, and then only with "Secure".
+#
+# They are gone when the browser ends.
+
+import "util.omg" as u
+import "url.omg" as url
+import "names.omg" as names
+
+# {name, value, domain, alone, path, secure, hidden, site, until, born, since, used}.
+# `alone` is for the host itself only, `hidden` HttpOnly; `site` is "none",
+# "lax", "strict", or "" when it did not say, which is nearly as lax.
+alloc jar := []
+alloc born := 0                      # how many there were
+
+alloc LONGEST := 4096                # name and value, in bytes
+alloc FURTHEST := 400 * 86400000     # nobody is remembered longer without coming back
+alloc PER_OWNER := 180
+alloc MOST := 3000
+alloc YOUNG := 120000                # see may_go()
+
+# The time now, in ms; a test has one of its own.
+alloc clock := proc() { return time_ms() }
+proc set_clock(now) { clock := now }
+
+# --- where one belongs ----------------------------------------------------------------------
+
+# Whether nobody on the way can read or change what is said to this
+# address: HTTPS, or this computer itself.
+proc safe_way(p) {
+    if u.starts_with(p.host, "127.") and url.is_address(p.host) {
+        return true
+    }
+    return p.scheme == "https" or p.host == "localhost" or u.ends_with(p.host, ".localhost") or p.host == "[::1]"
+}
+
+proc domain_matches(host, domain) {
+    return host == domain or (u.ends_with(host, "." + domain) and not url.is_address(host))
+}
+
+proc path_matches(path, prefix) {
+    return path == prefix or (u.starts_with(path, prefix) and (u.ends_with(prefix, "/") or path[length(prefix):length(prefix) + 1] == "/"))
+}
+
+# The directory of a path, without the "/" at its end.
+proc directory(path) {
+    alloc parts := u.split(path, "/")
+    list_pop(parts)
+    alloc out := list_join(parts, "/")
+    return u.starts_with(out, "/") ? out : "/"
+}
+
+# --- dates ----------------------------------------------------------------------------------
+
+alloc MONTHS := ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+# The number of `least` to `most` digits that a word starts with, and how
+# many they are. false when there are more or fewer.
+proc digits(b, from, least, most) {
+    alloc v := 0
+    alloc n := 0
+    loop from + n < length(b) and b[from + n] >= 48 and b[from + n] <= 57 {
+        v := v * 10 + b[from + n] - 48
+        n += 1
+        if n > most {
+            return false
+        }
+    }
+    return n < least ? false : [v, n]
+}
+
+# The seconds of "12:30:05", or -1 when it is no time.
+proc time_of(b) {
+    alloc at := 0
+    alloc sum := 0
+    for i in 0..3 {
+        alloc d := digits(b, at, 1, 2)
+        if d == false or (i < 2 and (at + d[1] >= length(b) or b[at + d[1]] != 58)) {
+            return -1
+        }
+        sum := d[0] > (i == 0 ? 23 : 59) ? 1 << 40 : sum * 60 + d[0]
+        at += d[1] + 1
+    }
+    return sum
+}
+
+# The days from the first of 1970 to this date.
+proc days(year, month, day) {
+    if month <= 2 {
+        year -= 1
+        month += 12
+    }
+    return 365 * year + year // 4 - year // 100 + year // 400 + (153 * (month - 3) + 2) // 5 + day - 719469
+}
+
+# When this is, in ms since 1970, or false. Sites write dates in many ways,
+# and the standard says which words to look for, in any order.
+proc moment(text) {
+    alloc [time, day, month, year] := [-1, -1, -1, -1]
+    alloc word := to_bytes([])
+    alloc b := string_bytes(u.lower(text))
+    append(b, 32)
+    for c in b {
+        if not (c == 9 or (c >= 32 and c <= 47) or (c >= 59 and c <= 64) or (c >= 91 and c <= 96) or (c >= 123 and c <= 126)) {
+            append(word, c)
+            continue
+        }
+        if length(word) == 0 {
+            continue
+        }
+        alloc t := time < 0 ? time_of(word) : -1
+        alloc d := day < 0 ? digits(word, 0, 1, 2) : false
+        alloc y := year < 0 ? digits(word, 0, 2, 4) : false
+        if t >= 0 {
+            time := t
+        } elif d != false {
+            day := d[0]
+        } elif month < 0 and length(word) >= 3 and bytes_to_string(word[:3]) in MONTHS {
+            month := 1
+            loop MONTHS[month - 1] != bytes_to_string(word[:3]) {
+                month += 1
+            }
+        } elif y != false {
+            year := y[0]
+        }
+        word := to_bytes([])
+    }
+    if year >= 0 and year < 100 {
+        year += year >= 70 ? 1900 : 2000
+    }
+    if time < 0 or time >= 86400 or day < 1 or month < 1 or year < 1601 {
+        return false
+    }
+    alloc n := days(year, month, day)
+    if n >= (month == 12 ? days(year + 1, 1, 1) : days(year, month + 1, 1)) {
+        return false
+    }
+    return (n * 86400 + time) * 1000
+}
+
+# --- setting one ----------------------------------------------------------------------------
+
+# Whether this text holds a character that has no place in a header.
+proc has_control(text) {
+    for c in string_bytes(text) {
+        if (c < 32 and c != 9) or c == 127 {
+            return true
+        }
+    }
+    return false
+}
+
+# The parts of a line: {name, value, set} with `set` the attributes, the
+# last of each kind. false when there is nothing to remember.
+proc read(line) {
+    if has_control(line) {
+        return false
+    }
+    alloc parts := u.split(line, ";")
+    alloc eq := u.find(parts[0], "=")
+    alloc out := {
+        name: eq < 0 ? "" : u.trim(parts[0][:eq]),
+        value: u.trim(parts[0][eq + 1:]),
+        set: {}
+    }
+    if out.name == "" and (out.value == "" or u.contains(out.value, "=")) {
+        # nothing, or what would come back as another one
+        return false
+    }
+    if length(string_bytes(out.name)) + length(string_bytes(out.value)) > LONGEST {
+        return false
+    }
+    for part in parts[1:] {
+        alloc at := u.find(part, "=")
+        alloc value := at < 0 ? "" : u.trim(part[at + 1:])
+        if length(string_bytes(value)) <= 1024 {
+            out.set[u.lower(u.trim(at < 0 ? part : part[:at]))] := value
+        }
+    }
+    return out
+}
+
+# When it is to be forgotten: a time in ms, or 0 for when the browser ends.
+proc end_of(set, now) {
+    if has_key(set, "max-age") {
+        alloc text := set["max-age"]
+        alloc b := string_bytes(u.starts_with(text, "-") ? text[1:] : text)
+        alloc v := 0
+        for c in b {
+            v := c < 48 or c > 57 or v < 0 ? -1 : u.min(v * 10 + c - 48, FURTHEST)
+        }
+        if length(b) > 0 and v >= 0 {
+            return u.starts_with(text, "-") or v == 0 ? 1 : now + u.min(v * 1000, FURTHEST)
+        }
+    }
+    if has_key(set, "expires") {
+        alloc t := moment(set["expires"])
+        if t != false {
+            return u.max(1, u.min(t, now + FURTHEST))
+        }
+    }
+    return 0
+}
+
+# Remember what `line` says, a Set-Cookie header or what a script gave to
+# document.cookie, for the address in parts `p`. `script` is whether a
+# script did it, and `near` whether the user is on a page of the same site,
+# or was just going there. Returns "" or why not.
+proc set(p, line, script, near) {
+    alloc said := read(line)
+    if said == false {
+        return "it says nothing, or too much"
+    }
+    alloc now := clock()
+    alloc c := {
+        name: said.name, value: said.value, domain: p.host, alone: true, path: directory(p.path),
+        secure: has_key(said.set, "secure"), hidden: has_key(said.set, "httponly"), site: "",
+        until: end_of(said.set, now), born: born, since: now, used: now
+    }
+    if has_key(said.set, "path") and u.starts_with(said.set["path"], "/") {
+        c.path := said.set["path"]
+    }
+    if has_key(said.set, "samesite") and u.lower(said.set["samesite"]) in ["none", "lax", "strict"] {
+        c.site := u.lower(said.set["samesite"])
+    }
+    alloc domain := has_key(said.set, "domain") ? said.set["domain"] : ""
+    if domain != "" {
+        domain := url.plain_host(u.starts_with(domain, ".") ? domain[1:] : domain)
+        if domain == false or not domain_matches(p.host, domain) {
+            return "it is for others"
+        }
+        if domain == names.suffix(domain, true) {
+            # nobody owns that name; whoever has such a one may speak to itself
+            if domain != p.host {
+                return "it is for others"
+            }
+        } elif not url.is_address(domain) {
+            c.domain := domain
+            c.alone := false
+        }
+    }
+    if c.secure and not safe_way(p) {
+        return "it is \"Secure\", and this is not"
+    }
+    if c.hidden and script {
+        return "scripts may not see it"
+    }
+    if c.site == "none" and not c.secure {
+        return "for other sites it has to be \"Secure\""
+    }
+    if c.site != "none" and not near {
+        return "another site asked for this"
+    }
+    # some names promise something, also where they have moved to the value
+    alloc promise := u.lower(c.name != "" ? c.name : c.value)
+    if u.starts_with(promise, "__secure-") or u.starts_with(promise, "__host-") {
+        if c.name == "" or not c.secure or (u.starts_with(promise, "__host-") and (not c.alone or domain != "" or not has_key(said.set, "path") or said.set["path"] != "/")) {
+            return "it does not keep what its name promises"
+        }
+    }
+    alloc kept := []
+    for old in jar {
+        if old.until != 0 and old.until <= now {
+            continue
+        }
+        alloc meets := path_matches(c.path, old.path) and (domain_matches(old.domain, c.domain) or domain_matches(c.domain, old.domain))
+        if old.name == c.name and meets and old.secure and not c.secure and not safe_way(p) {
+            return "there is a \"Secure\" one"
+        }
+        if old.name == c.name and old.domain == c.domain and old.alone == c.alone and old.path == c.path {
+            if old.hidden and script {
+                return "scripts may not see it"
+            }
+            c.born := old.born
+            c.since := old.since
+        } else {
+            append(kept, old)
+        }
+    }
+    born += 1
+    if c.until == 0 or c.until > now {
+        append(kept, c)
+    }
+    jar := kept
+    make_room(c)
+    return ""
+}
+
+# Too many are forgotten beginning with those that were not used for the
+# longest time, but no "Secure" one as long as there are others. Somebody
+# on the way could otherwise push it out with many of theirs, and put
+# another in its place.
+proc make_room(new) {
+    alloc owner := names.owned(new.domain)
+    alloc same := [c for c in jar if c.domain == new.domain or (owner != "" and names.owned(c.domain) == owner)]
+    if length(same) > PER_OWNER {
+        forget_oldest(same)
+    }
+    if length(jar) > MOST {
+        forget_oldest(jar)
+    }
+    return none
+}
+
+proc forget_oldest(list) {
+    alloc oldest := list[0]
+    for c in list {
+        alloc older := c.used < oldest.used or (c.used == oldest.used and c.born < oldest.born)
+        if c.secure == oldest.secure ? older : oldest.secure {
+            oldest := c
+        }
+    }
+    jar := [c for c in jar if c.born != oldest.born]
+    return none
+}
+
+# --- sending them ----------------------------------------------------------------------------
+
+# May this one go along although another site is behind it? When the user
+# goes there, by a link for example, that is so for "lax". `how` is "near"
+# for no other site, "visit" for going there, "post" for going there with a
+# form, and "far" for everything else.
+#
+# One that does not say anything goes along with a form for its first two
+# minutes, because of sites that are used to log in at others.
+proc may_go(c, how, now) {
+    if how == "near" or c.site == "none" {
+        return true
+    }
+    if how == "visit" {
+        return c.site != "strict"
+    }
+    return how == "post" and c.site == "" and now - c.since < YOUNG
+}
+
+# Whether a cookie belongs to this address, and is still to be remembered.
+proc is_for(c, p, now) {
+    if c.until != 0 and c.until <= now {
+        return false
+    }
+    if c.secure and not safe_way(p) {
+        return false
+    }
+    return (p.host == c.domain or (not c.alone and domain_matches(p.host, c.domain))) and path_matches(p.path, c.path)
+}
+
+# Those with the longest path are said first, then the oldest.
+proc before(a, b) {
+    alloc [m, n] := [length(string_bytes(a.path)), length(string_bytes(b.path))]
+    return m > n or (m == n and a.born < b.born)
+}
+
+# What to say to the address in parts `p`: "a=1; b=2". With `script`, what
+# document.cookie is there.
+proc header(p, how, script) {
+    alloc now := clock()
+    alloc out := []
+    for c in jar {
+        if is_for(c, p, now) and not (script and c.hidden) and may_go(c, how, now) {
+            alloc at := length(out)
+            loop at > 0 and before(c, out[at - 1]) {
+                at -= 1
+            }
+            out := [*out[:at], c, *out[at:]]
+            c.used := now
+        }
+    }
+    return list_join([c.name == "" ? c.value : f"{c.name}={c.value}" for c in out], "; ")
+}
+
+# All that there are, and forgetting them.
+proc all() { return jar }
+proc clear() { jar := [] }

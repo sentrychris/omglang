@@ -6,12 +6,21 @@
 # path answers in one of the ways a browser has to cope with. It
 # serves one connection at a time and stops when asked for /quit. The
 # files in FOLDER are lists of revoked certificates, at /lists/NAME.
+#
+# It is also a proxy that plays every site itself, so that a page can ask
+# other sites for something: "GET http://two.test/say?..." is answered here
+# as "two.test". What /say answers stands in the address (see say()).
+
+import "../../tools/browser/url.omg" as url
+import "../../tools/browser/util.omg" as u
 
 alloc port := int(args[1])
 alloc listener := tcp_listen("127.0.0.1", port)
 alloc running := true
 alloc hits := 0
 alloc lists_asked := []
+alloc heard := []                   # what came to /say
+alloc last := ""                    # a header for the last answer on a connection
 
 proc find(b, needle, from) {
     alloc n := length(b)
@@ -40,7 +49,7 @@ proc send(h, text) {
 }
 
 proc answer(h, status, headers, body) {
-    return send(h, "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " + length(string_bytes(body)) + "\r\n\r\n" + body)
+    return send(h, "HTTP/1.1 " + status + "\r\n" + headers + last + "Content-Length: " + length(string_bytes(body)) + "\r\n\r\n" + body)
 }
 
 # The value of a header in the request text, or "".
@@ -66,6 +75,38 @@ proc header(req, name) {
     alloc rest := bytes_to_string(string_bytes(req)[at + length(name) + 4:])
     alloc stop := find(string_bytes(rest), string_bytes("\r\n"), 0)
     return rest[0:stop]
+}
+
+# Answer as the address says, and remember what was asked. Its parts:
+# "s=" the status, "h=" a header, "b=" the body; "ps=" and "ph=" are the
+# same for an OPTIONS request that asks whether other sites may.
+proc say(h, method, host, path, head, body) {
+    alloc words := [method, host + u.split(path, "?")[0]]
+    for name in ["Origin", "Referer", "Cookie", "Access-Control-Request-Method", "Access-Control-Request-Headers", "Content-Type", "Authorization", "X-One", "X-Two", "Sec-X"] {
+        alloc value := header(head, name)
+        if value != "" {
+            append(words, name + "=" + value)
+        }
+    }
+    append(heard, list_join(words, " ") + (body == "" ? "" : " <" + body + ">"))
+    alloc asks := method == "OPTIONS" and header(head, "Access-Control-Request-Method") != ""
+    alloc status := "200"
+    alloc lines := ""
+    alloc text := "said"
+    alloc rest := u.split(path, "?")
+    for part in length(rest) > 1 ? u.split(rest[1], "&") : [] {
+        alloc at := str_find(part, "=")
+        alloc name := part[0:at]
+        alloc value := bytes_to_string(url.unescape_bytes(part[at + 1:]))
+        if name == (asks ? "ps" : "s") {
+            status := value
+        } elif name == (asks ? "ph" : "h") {
+            lines := lines + value + "\r\n"
+        } elif name == "b" {
+            text := value
+        }
+    }
+    return answer(h, status + " Whatever", lines, asks or method == "HEAD" ? "" : text)
 }
 
 # The bytes of a file in `folder`, or false. The name may hold letters,
@@ -99,7 +140,7 @@ proc file_in(folder, name) {
 }
 
 proc send_file(h, kind, bytes) {
-    send(h, "HTTP/1.1 200 OK\r\nContent-Type: " + kind + "\r\nContent-Length: " + length(bytes) + "\r\n\r\n")
+    send(h, "HTTP/1.1 200 OK\r\nContent-Type: " + kind + "\r\n" + last + "Content-Length: " + length(bytes) + "\r\n\r\n")
     alloc sent := 0
     loop sent < length(bytes) {
         sent := sent + tcp_write(h, bytes, sent)
@@ -139,8 +180,24 @@ proc serve(h) {
         alloc sp := find(string_bytes(line), string_bytes(" "), 0)
         alloc method := line[0:sp]
         alloc path := line[sp + 1:find(string_bytes(line), string_bytes(" "), sp + 1)]
+        alloc host := header(head, "Host")
+        if str_find(path, "http://") == 0 {
+            # asked as a proxy
+            alloc slash := str_find(path[7:], "/")
+            host := path[7:7 + slash]
+            path := path[7 + slash:]
+        }
+        # a page of a made-up site asks several sites, each on a
+        # connection of its own, and this server has one at a time
+        last := u.starts_with(host, "127.") ? "" : "Connection: close\r\n"
         hits := hits + 1
-        if path == "/hello" {
+        if str_find(path, "/say") == 0 {
+            say(h, method, host, path, head, body)
+        } elif path == "/heard" {
+            # what came to /say since the last time
+            answer(h, "200 OK", "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n", list_join(heard, "\n"))
+            heard := []
+        } elif path == "/hello" {
             answer(h, "200 OK", "Content-Type: text/html\r\n", "<p>hello " + hits + "</p>")
         } elif path == "/chunked" {
             send(h, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nin th\r\n8;note=1\r\nree part\r\n1\r\ns\r\n0\r\nTrailer: x\r\n\r\n")
@@ -214,6 +271,9 @@ proc serve(h) {
             return false
         } else {
             answer(h, "200 OK", "Content-Type: text/plain\r\n", method + " " + path + " [" + header(head, "Content-Type") + "] " + body)
+        }
+        if last != "" {
+            return true
         }
     }
     return true
