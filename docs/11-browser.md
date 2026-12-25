@@ -67,7 +67,7 @@ them the JavaScript engine.
 | Key | What it does |
 | --- | ------------ |
 | Ctrl+L | Put the cursor in the address bar. Enter goes there. |
-| Tab, Shift+Tab | To the next link, button or field, and back. It gets a ring and is scrolled into sight; behind the last one comes the address bar. |
+| Tab, Shift+Tab | To the next link, button or field, and back. It gets a ring and is scrolled into sight; behind the last one comes the address bar. A page that says which field is to begin with (`autofocus`, or `focus()` in a script) is heard. |
 | Enter, Space | Follow the link, press the button, tick the box, open the list. Arrows go through a list or a group of radio buttons, a letter to the next choice that begins with it. |
 | Ctrl+F | Find text on the page. Enter goes to the next place, Shift+Enter to the one before; after Escape, Tab goes on from what was found. |
 | Ctrl++, Ctrl+-, Ctrl+0 | Pages larger, smaller, as they were. Ctrl and the wheel do it too. |

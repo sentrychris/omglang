@@ -347,6 +347,9 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "text that is found: the keyboard goes on from there" "focus a2
 focus a4" "$(br_page --keys "Control+f B O L D Escape" tests/browser/pages/js/keys.html | grep '^focus')
 $(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/pages/js/keys.html | grep '^focus')"
+    assert_eq "scripts and autofocus: who gets the keyboard is who gets it in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-focus.txt)" \
+        "$(for br_part in "" "#main" "#plain"; do br_page --page-only --size 1000x600 "$BR_AT/page/focus.html$br_part"; done)"
     # pages twice as large in a window twice as large
     assert_eq "scripts measure the same on a page that is enlarged" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
