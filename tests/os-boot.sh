@@ -293,12 +293,17 @@ assert_contains "and with random system calls on it" "17 files" "$osb_build"
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/umap.omg; } > "$OSB_W/umap.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/umap.omg" "$OSB_W/umap" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/umap=bin/umap" "$OSB_W/maps" 2>&1)
-
-# With one that has threads, for those of osb_threads.
-{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uthreads.omg; } > "$OSB_W/uthreads.omg"
-"$OMG_NATIVE" --build --raw "$OSB_W/uthreads.omg" "$OSB_W/uthreads" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --add "$OSB_W/uthreads=bin/uthreads" "$OSB_W/threads" 2>&1)
 assert_contains "and with files in memory on it" "17 files" "$osb_build"
+
+# With those that have to print the same several times: see osb_same.
+osb_add=()
+for osb_p in uthreads uepoll urest unames; do
+    { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
+    "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
+    osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
+done
+osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
+assert_contains "and with threads, and calls that programs seldom make" "20 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -2211,45 +2216,81 @@ for osb_m in one two four large power; do
 done
 }
 
-# === Power cuts =============================================================
-# Threads and the locks that they wait on. What goes wrong there does so now and
-# then, with several cores more often, so each machine runs it several times.
-osb_threads() {
-    local name="$1" times="$2" i
-    shift 2
-    osb_start "$name" "$OSB_W/threads.img" -snapshot "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+# === The Same as Linux ======================================================
+# osb_same <name> <program> <times> [qemu options...]: run it so often on one machine.
+osb_same() {
+    local name="$1" program="$2" times="$3" i
+    shift 3
+    osb_start "$name" "$OSB_W/same.img" -snapshot "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
     osb_wait '^\[OMG-OS\] Desktop ready'
     for ((i = 1; i <= times; i++)); do
-        osb_type "uthreads"
-        osb_wait '^\[TERM\] threads done$' "$i"
+        osb_type "$program"
+        osb_wait "^\[TERM\] $(osb_last "$program")\$" "$i"
     done
     osb_stop
 }
 
-osb_part_threads() {
-section "OMG-OS: threads"
-(osb_threads threads_one 2 -cpu max) &
-(osb_threads threads_two 4 -M q35 -smp 2 -m 64M) &
-(osb_threads threads_four 6 -cpu max -smp 4) &
-(cd "$OSB_W" && timeout 20 ./uthreads > uthreads.linux 2>&1) &
-wait
-local osb_m osb_want osb_all osb_i osb_n
-osb_want=$(cat "$OSB_W/uthreads.linux")
-assert_contains "threads work on Linux" "threads done" "$osb_want"
-for osb_m in one:2 two:4 four:6; do
-    osb_n=${osb_m#*:}
-    osb_m=${osb_m%:*}
-    osb_all="$osb_want"
-    for ((osb_i = 1; osb_i < osb_n; osb_i++)); do
-        osb_all="$osb_all
-$osb_want"
-    done
-    osb_log="$OSB_W/threads_$osb_m.log"
-    assert_eq "the same on OMG OS, $osb_n times, cores: $osb_m" "$osb_all" "$(osb_shown uthreads)"
-    assert_eq "no fault was the kernel's: $osb_m" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
-done
+# The last line that a program prints.
+osb_last() {
+    case $1 in
+        uthreads) echo "threads done" ;;
+        uepoll) echo "epoll done" ;;
+        urest) echo "rest done" ;;
+        *) echo "the end" ;;
+    esac
 }
 
+# osb_as_linux <program> <name>:<times>...: what these machines have to have printed.
+osb_as_linux() {
+    local program="$1" m n i all want
+    shift
+    want=$(cat "$OSB_W/$program.linux")
+    assert_eq "$program gets to its end on Linux" "$(osb_last "$program")" "$(tail -n 1 "$OSB_W/$program.linux")"
+    for m in "$@"; do
+        n=${m#*:}
+        m=${m%:*}
+        all="$want"
+        for ((i = 1; i < n; i++)); do
+            all="$all
+$want"
+        done
+        osb_log="$OSB_W/$m.log"
+        assert_eq "the same on OMG OS, $n times: $m" "$all" "$(osb_shown "$program")"
+        assert_eq "no fault was the kernel's: $m" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+    done
+}
+
+# Threads and the locks that they wait on. What goes wrong there does so now and
+# then, with several cores more often.
+osb_part_threads() {
+section "OMG-OS: threads"
+(osb_same threads_one uthreads 2 -cpu max) &
+(osb_same threads_two uthreads 4 -M q35 -smp 2 -m 64M) &
+(osb_same threads_four uthreads 6 -cpu max -smp 4) &
+(cd "$OSB_W" && timeout 20 ./uthreads > uthreads.linux 2>&1) &
+wait
+osb_as_linux uthreads threads_one:2 threads_two:4 threads_four:6
+}
+
+# Waiting for many files and for time, calls that programs seldom make, and files with
+# several names or none.
+osb_part_calls() {
+section "OMG-OS: epoll, timers, names of files, and other calls"
+(osb_same epoll_two uepoll 2 -cpu max -smp 2) &
+(osb_same rest_one urest 2) &
+(osb_same names_one unames 2 -cpu max) &
+(osb_same names_two unames 2 -M q35 -smp 2 -m 64M) &
+wait
+local osb_p
+for osb_p in uepoll urest unames; do
+    (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
+done
+osb_as_linux uepoll epoll_two:2
+osb_as_linux urest rest_one:2
+osb_as_linux unames names_one:2 names_two:2
+}
+
+# === Power Cuts =============================================================
 osb_part_power() {
 section "OMG-OS: the power goes while a program writes"
 osb_power > "$OSB_W/power.res"
@@ -2786,7 +2827,7 @@ assert_contains "the system still has no problems" "0 problems" "$("$osb_d/locke
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
