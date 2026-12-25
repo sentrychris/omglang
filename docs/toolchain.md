@@ -98,18 +98,20 @@ Everything is in `src/`:
 | `bytecode.omg`  | Reads a `.omgb` file back into instructions. | `omg.omg` |
 | `backends/native-x64.omg` | The machine-code back end: bytecode to x86-64, wrapped as an ELF file (Linux) or a PE file (Windows). Encoder, code generator and linker in one. | `omg.omg` (`--build`) |
 | `backends/native-c.omg`  | The C back end: bytecode to one C file. | `omg.omg` (`--build --target c`, `--emit-c`), the explorer |
+| `backends/raw-c.omg` | [Raw mode](12-raw-mode.md#through-c-for-other-processors) as C, for processors without a machine-code back end. What constants and layouts mean it asks `native-x64.omg`. | `omg.omg` (`--raw` with `--target c` or `--emit-c`) |
 | `backends/native-js.omg` | The JS back end: bytecode to one JavaScript file. | `omg.omg` (`--emit-js`), the explorer |
 | `backends/backend.omg`   | What the back ends have in common: working out, for every name in every proc, whether it is a parameter, a local, captured from an enclosing proc, or a global. | all three back ends |
 | `backends/homes.omg`     | Which variables of a raw-mode proc live in registers. | `native-x64.omg` |
 | `backends/kinds.omg`     | What the variables, lists and results of a program can hold, worked out from all of it at once, and which lists never change their length. | `native-x64.omg`, `native-c.omg` |
 | `runtime/x64/*.omg` | The runtime for machine code, written in OMG: values, memory, NUL-safe UTF-8 strings, full Unicode `chr`/`ascii`, checked 64-bit integer math, floats, builtins (including `list_pop`, `list_truncate`, `dict_delete`, `str_find`, `list_join`), errors and `try`/`except` frame-unwind cleanup (`core`, `float`, `builtins`), and one file per system for talking to it (`linux`, `windows`). Compiled into every executable `--build` writes. | everything `native-x64.omg` produces |
 | `runtime/omg_rt.h`  | The same job in C (including length-tracked NUL-safe `OmgStr`, checked 64-bit overflow, and full Unicode `chr`/`ascii`). Pasted at the top of every generated C file. | everything `native-c.omg` produces |
+| `runtime/raw_rt.h` | The intrinsics of raw mode in C, for x86-64 and 64-bit ARM, without a C library. | everything `raw-c.omg` produces |
 | `runtime/omg_rt.js` | The same job for JavaScript. | everything `native-js.omg` produces |
 | `browser/omg-web.omg` | The playground's driver: compiler + VM, for the browser. | `omg-web.js`, on the site |
 | `browser/omg-explorer.omg` | The compiler explorer's driver: compiler + VM + the C and JS back ends, so the page can show every stage. | `omg-explorer.js`, on the site |
 
 The runtime files are also installed next to the binary (`bin/x64/`,
-`bin/omg_rt.h`, `bin/omg_rt.js`), because `omg` reads them from the
+`bin/omg_rt.h`, `bin/raw_rt.h`, `bin/omg_rt.js`), because `omg` reads them from the
 folder it lives in when it generates a program.
 
 ## Do we need three back ends?

@@ -96,6 +96,16 @@ sum = 0
 \$3 = 1
 \$4 = 1" "$out"
 
+    # Through C the variables have a letter before their name.
+    if command -v cc >/dev/null; then
+        out=$("$OMG_NATIVE" --emit-c --raw tests/gdb/raw.omg "$DEBUG_W/raw.c" 2>&1 &&
+            cc -g -w -ffreestanding -fno-strict-aliasing -fno-stack-protector -nostdlib -static -o "$DEBUG_W/raw_c" "$DEBUG_W/raw.c" 2>&1)
+        printf 'set pagination off\nbreak raw.omg:15\nrun\nbt\np l_p\n' > "$DEBUG_W/raw_c.gdb"
+        out+=$(debug_gdb "$DEBUG_W/raw_c.gdb" "$DEBUG_W/raw_c")
+        assert_contains "raw mode through C: its lines" ", a_k=5) at $PWD/tests/gdb/raw.omg:15" "$out"
+        assert_contains "and the line of the call" "p_main () at $PWD/tests/gdb/raw.omg:23" "$out"
+    fi
+
     assert_contains "the way back is found from 3000 instructions in a row, also in the runtime" \
         "3000 instructions in many procs, 0 wrong" "$(debug_gdb tests/gdb/stacks.py "$DEBUG_W/program" | tail -n 6)"
 fi

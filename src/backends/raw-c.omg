@@ -1,0 +1,393 @@
+;;;omg
+# raw-c.omg: raw mode (docs/12-raw-mode.md) as C, for processors that have no
+# machine code back end: `omg --build --raw --target c`, `omg --emit-c --raw`,
+# and kernels, which call `generate` themselves.
+#
+# A program becomes one C file with raw_rt.h in it, where the intrinsics are.
+# Every value is a `W`, 64 bits without a sign, so that sums wrap the way they
+# do in machine code; what has a sign says so. The operand stack becomes the
+# variables s0, s1, ... of each function, and the C compiler takes them away
+# again.
+#
+#   - A variable outside of a proc is `volatile`: an interrupt may change it,
+#     and machine code from OMG always looks at memory. The same goes for
+#     __peek and __poke, and for a variable whose address is taken.
+#   - Only what is reached from the first procs is written.
+#
+# What constants are, what layouts mean and what is wrong with a program is
+# worked out in native-x64.omg, for both back ends.
+
+import "backend.omg" as be
+import "native-x64.omg" as nx
+
+alloc front := {}              # what nx.raw_front says about the program
+alloc code := []
+alloc funcs := {}
+alloc files := []
+alloc lines := []
+alloc out := []
+alloc at := 0                  # the instruction that is being translated
+alloc in_proc := ""
+alloc depths := []             # values on the operand stack, from depths_from on
+alloc depths_from := 0
+alloc wanted := {}
+alloc queue := []
+alloc texts := {}              # string literal -> its number
+alloc text_list := []
+alloc symbols := {}            # what __sym asks for
+
+# The text of these is an instruction and not a string of the program. `%0`
+# in the text of __asm1 is the operand.
+alloc WITH_TEXT := ["__sym", "__asm0", "__asm1", "__mrs", "__msr"]
+
+# Not here: what calls Windows and C functions, the runtime's own way of
+# leaving many calls at once, functions that need a C library, and what only
+# a kernel for x86-64 does.
+alloc NOT_HERE := [
+    "__import", "__ffi_call", "__ffi_cb_addr", "__ffi_cb_call_omg", "__unwind",
+    "__fsin", "__fcos", "__ftan", "__flog", "__fpow",
+    "__fsin_turns", "__fcos_turns", "__ftan_turns",
+    "__inb", "__inw", "__inl", "__outb", "__outw", "__outl", "__insw", "__outsw", "__io_wait",
+    "__yield", "__lidt", "__lgdt", "__ltr", "__rdmsr", "__wrmsr", "__swapgs", "__invlpg",
+    "__read_cr0", "__read_cr2", "__read_cr3", "__read_cr4", "__write_cr0", "__write_cr3", "__write_cr4"
+]
+
+proc fail(msg) { nx.raw_fail(in_proc, at, msg) }
+
+proc put(text) { append(out, text + "\n") }
+
+# A statement. All that belong to one line of the program are on one line, so
+# that #line is right for each of them.
+proc say(text) { append(out, text + " ") }
+
+proc number(n) {
+    if n >= 0 { return n + "ull" }
+    if n == -9223372036854775807 - 1 { return "0x8000000000000000ull" }
+    return "(W)" + n + "ll"
+}
+
+proc need(name) {
+    if has_key(wanted, name) == false {
+        if is_plain(name) == false { fail("the name " + name + " has letters that C does not know") }
+        wanted[name] := true
+        append(queue, name)
+    }
+    return "p_" + name
+}
+
+proc text_name(text) {
+    if has_key(texts, text) == false {
+        texts[text] := length(text_list)
+        append(text_list, text)
+    }
+    return "t_" + texts[text]
+}
+
+# A string literal as C has it: bytes in octal, so that nothing after an
+# escape is taken for a part of it.
+proc c_text(text) {
+    alloc parts := []
+    for b in string_bytes(text) {
+        if b >= 32 and b < 127 and b != 34 and b != 92 and b != 63 {
+            append(parts, chr(b))
+        } else {
+            append(parts, "\\" + (b >> 6) + ((b >> 3) & 7) + (b & 7))
+        }
+    }
+    return "\"" + list_join(parts, "") + "\""
+}
+
+proc is_plain(name) {
+    for b in string_bytes(name) {
+        if not (b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 48 and b <= 57 or b == 95) { return false }
+    }
+    return true
+}
+
+proc is_global(name) { return has_key(front.globals, name) }
+
+proc variable(name, locals) {
+    if has_key(locals, name) { return "l_" + name }
+    if has_key(front.constants, name) { return number(front.constants[name]) }
+    if is_global(name) { return "g_" + name }
+    if has_key(front.ranges, name) { return "(W)" + need(name) }
+    fail("undefined name " + name)
+}
+
+# Global variables may be seen by other cores: raw_rt.h says what that takes.
+proc read_of(name, locals) {
+    alloc v := variable(name, locals)
+    return has_key(locals, name) == false and is_global(name) ? "GET(" + v + ")" : v
+}
+
+proc depth_at(i) { return i < depths_from ? -1 : depths[i - depths_from] }
+
+# The variable whose address __addr wants.
+proc variable_of(i) {
+    if i < 0 or code[i][0] != "LOAD" { return "" }
+    return code[i][1]
+}
+
+# The text that the call at `at` starts with, which went to stack slot `slot`.
+proc text_of(name, slot) {
+    alloc i := at - 1
+    loop i > depths_from and depth_at(i) != slot { i := i - 1 }
+    if code[i][0] != "PUSH_STR" { fail(name + " needs a string literal") }
+    return code[i][1]
+}
+
+# Whether the string literal of instruction `i` is the text of an intrinsic.
+# It is the first of the arguments, so nothing between it and the call takes
+# the stack lower.
+proc is_operand(i) {
+    alloc d := depth_at(i)
+    alloc k := i + 1
+    loop k < depths_from + length(depths) and depth_at(k) > d {
+        if code[k][0] == "CALL" or code[k][0] == "TCALL" {
+            alloc first := depth_at(k) - nx.pp_call_argc(code[k][1], funcs)
+            if first <= d { return first == d and code[k][1] in WITH_TEXT }
+        }
+        k := k + 1
+    }
+    return false
+}
+
+proc arguments(from, to) {
+    alloc list := []
+    alloc k := from
+    loop k < to {
+        append(list, "s" + k)
+        k := k + 1
+    }
+    return "(" + list_join(list, ", ") + ")"
+}
+
+proc intrinsic(name, argc, d, locals) {
+    alloc first := d - argc
+    alloc into := "s" + first + " = "
+    if name in NOT_HERE { fail(name + " is not available through C") }
+    if name == "__sizeof" { fail("__sizeof needs a layout") }
+    if name == "__addr" {
+        alloc v := variable_of(at - 1)
+        if v != "" and (has_key(locals, v) or is_global(v)) {
+            return say(into + "(W)&" + variable(v, locals) + ";")
+        }
+        fail("__addr needs the name of a variable")
+    }
+    if name in WITH_TEXT {
+        alloc text := text_of(name, first)
+        if name == "__sym" {
+            if is_plain(text) == false { fail("__sym: " + text + " is no name of a symbol") }
+            symbols[text] := true
+            return say(into + "(W)sym_" + text + ";")
+        }
+        text := c_text(text)
+        if name == "__asm0" { return say("asm_0(" + text + "); " + into + "0;") }
+        if name == "__mrs" { return say("asm_mrs(" + text + ", s" + first + ");") }
+        return say((name == "__msr" ? "asm_msr(" : "asm_1(") + text + ", s" + (first + 1) + "); " + into + "0;")
+    }
+    say(into + "i" + name + arguments(first, d) + ";")
+}
+
+alloc SIGNED := {LT: "<", LE: "<=", GT: ">", GE: ">="}
+alloc PLAIN := {ADD: "+", SUB: "-", MUL: "*", BAND: "&", BOR: "|", BXOR: "^"}
+
+proc head(name, params) {
+    alloc list := ["W a_" + p for p in params]
+    return "static W " + (name == "" ? "raw_init" : "p_" + name) + "(" + (length(list) == 0 ? "void" : list_join(list, ", ")) + ")"
+}
+
+# The instructions [lo, hi) as one function.
+proc body(name, params, lo, hi) {
+    in_proc := name
+    depths := nx.raw_proc(name, params, lo, hi)
+    depths_from := lo
+    alloc targets := be.collect_jump_targets(code, lo, hi)
+
+    alloc locals := {}             # name -> is its address taken
+    for p in params { locals[p] := false }
+    alloc deepest := 0
+    for i in lo..hi {
+        if name != "" and code[i][0] == "STORE_LOCAL" and has_key(locals, code[i][1]) == false { locals[code[i][1]] := false }
+        if depths[i - lo] + 1 > deepest { deepest := depths[i - lo] + 1 }
+    }
+    for i in lo + 1..hi {
+        if code[i][0] in ["CALL", "TCALL"] and code[i][1] == "__addr" and has_key(locals, variable_of(i - 1)) {
+            locals[variable_of(i - 1)] := true
+        }
+    }
+
+    put(head(name, params) + " {")
+    for v in locals {
+        put("    " + (locals[v] ? "volatile " : "") + "W l_" + v + " = " + (v in params ? "a_" + v : "0") + ";")
+    }
+    for i in 0..deepest { put("    W s" + i + ";") }
+    alloc line := -1
+    for i in lo..hi {
+        alloc d := depths[i - lo]
+        if d < 0 { continue }
+        at := i
+        alloc op := code[i][0]
+        alloc arg := code[i][1]
+        if i < length(lines) and lines[i][1] != line and op != "NOP" {
+            line := lines[i][1]
+            put("\n#line " + line + " " + c_text(files[lines[i][0]]))
+        }
+        if has_key(targets, i) { say("L" + i + ":;") }
+        instruction(name, op, arg, d, locals)
+    }
+    put("\n#line 1 \"written by raw-c.omg\"\n    __builtin_unreachable();\n}")
+}
+
+# Instruction `at`, before which `d` values are on the stack.
+proc instruction(name, op, arg, d, locals) {
+    alloc top := "s" + (d - 1)
+    alloc below := "s" + (d - 2)
+    if op == "NOP" {
+    } elif op == "MAKE_FUNC" {
+        if name != "" { fail("a proc inside a proc is not available in raw mode") }
+    } elif op == "PUSH_INT" or op == "PUSH_FLOAT_BITS" {
+        say("s" + d + " = " + number(arg) + ";")
+    } elif op == "PUSH_BOOL" {
+        say("s" + d + " = " + (arg ? "1" : "0") + ";")
+    } elif op == "PUSH_NONE" {
+        say("s" + d + " = 0;")
+    } elif op == "PUSH_STR" {
+        say("s" + d + " = " + (is_operand(at) ? "0" : "(W)&" + text_name(arg)) + ";")
+    } elif op == "LOAD" {
+        # __addr looks at the name itself.
+        if code[at + 1][0] in ["CALL", "TCALL"] and code[at + 1][1] == "__addr" { return false }
+        say("s" + d + " = " + read_of(arg, locals) + ";")
+    } elif op == "STORE" or op == "STORE_LOCAL" {
+        if has_key(locals, arg) {
+            say("l_" + arg + " = " + top + ";")
+        } elif is_global(arg) {
+            say("PUT(g_" + arg + ", " + top + ");")
+        } elif has_key(front.constants, arg) {
+            if name != "" { fail("assignment to the constant " + arg) }
+        } else {
+            fail("assignment to the undefined name " + arg)
+        }
+    } elif has_key(PLAIN, op) {
+        say(below + " = " + below + " " + PLAIN[op] + " " + top + ";")
+    } elif has_key(SIGNED, op) {
+        say(below + " = (S)" + below + " " + SIGNED[op] + " (S)" + top + ";")
+    } elif op == "EQ" or op == "NE" {
+        say(below + " = " + below + (op == "EQ" ? " == " : " != ") + top + ";")
+    } elif op == "AND" or op == "OR" {
+        # With a Bool beside it, this is how the front end asks for a truth value.
+        say(below + " = (" + below + " != 0) " + (op == "AND" ? "&" : "|") + " (" + top + " != 0);")
+    } elif op == "SHL" {
+        say(below + " = " + below + " << (" + top + " & 63);")
+    } elif op == "SHR" {
+        say(below + " = (W)((S)" + below + " >> (" + top + " & 63));")
+    } elif op == "FLOOR_DIV" {
+        say(below + " = divide(" + below + ", " + top + ");")
+    } elif op == "MOD" {
+        say(below + " = remain(" + below + ", " + top + ");")
+    } elif op == "NEG" {
+        say(top + " = 0 - " + top + ";")
+    } elif op == "NOT" {
+        say(top + " = ~" + top + ";")
+    } elif op == "TRUTHY" {
+        say(top + " = " + top + " != 0;")
+    } elif op == "LNOT" {
+        say(top + " = " + top + " == 0;")
+    } elif op == "JUMP" {
+        say("goto L" + arg + ";")
+    } elif op == "JUMP_IF_FALSE" {
+        say("if (!" + top + ") goto L" + arg + ";")
+    } elif op == "JUMP_IF_TRUE" {
+        say("if (" + top + ") goto L" + arg + ";")
+    } elif op == "CALL" or op == "TCALL" {
+        alloc argc := nx.pp_call_argc(arg, funcs)
+        if argc < 0 { fail("call to the undefined proc " + arg) }
+        if has_key(funcs, arg) {
+            say("s" + (d - argc) + " = " + need(arg) + arguments(d - argc, d) + ";")
+        } else {
+            intrinsic(arg, argc, d, locals)
+        }
+        if op == "TCALL" { say("return s" + (d - argc) + ";") }
+    } elif op == "ATTR" and type_of(arg) == 5 {
+        if arg[0] != 0 { say(top + " += " + arg[0] + ";") }
+        if arg[1] != 0 { say(top + " = i__peek" + arg[1] + "(" + top + ");") }
+    } elif op == "STORE_ATTR" and type_of(arg) == 5 {
+        say("i__poke" + arg[1] + "(" + below + " + " + arg[0] + ", " + top + ");")
+    } elif op == "INDEX" and type_of(arg) == 5 {
+        say(below + " += " + top + " * " + arg[0] + ";")
+        if arg[1] != 0 { say(below + " = i__peek" + arg[1] + "(" + below + ");") }
+    } elif op == "STORE_INDEX" and type_of(arg) == 5 {
+        say("i__poke" + arg[1] + "(s" + (d - 3) + " + " + below + " * " + arg[0] + ", " + top + ");")
+    } elif op == "POP" {
+        say("(void)" + top + ";")
+    } elif op == "RET" {
+        say("return " + top + ";")
+    } elif op == "HALT" {
+        say("return 0;")
+    } else {
+        alloc what := op
+        if op == "BUILTIN" { what := "the builtin " + arg[0] }
+        if op == "BUILD_DICT" { what := "a dict (outside a __layout at the top level)" }
+        if op == "EXPECT" { fail("types are not available in raw mode, where every value is a 64-bit word") }
+        fail(what + " is not available in raw mode")
+    }
+}
+
+# `parsed` is what bytecode.parse_bytecode gives; `first` are the procs that
+# something outside of OMG calls: they are there under their own names, and
+# `raw_globals()`, to be called before them, gives the variables their values.
+# `heading` comes before the runtime, which is the text of raw_rt.h or a line
+# that includes it.
+proc generate(parsed, first, heading, runtime) {
+    files := parsed[2]
+    lines := parsed[3]
+    out := []
+    wanted := {}
+    queue := []
+    texts := {}
+    text_list := []
+    symbols := {}
+    in_proc := ""
+    at := 0
+    funcs := parsed[1]
+    front := nx.raw_front(parsed)
+    code := front.code
+    for name in first {
+        if has_key(front.ranges, name) == false { fail("there is no proc " + name) }
+        need(name)
+    }
+
+    body("", [], 0, front.top_end)
+    alloc k := 0
+    loop k < length(queue) {
+        alloc range := front.ranges[queue[k]]
+        body(queue[k], funcs[queue[k]][0], range[0], range[1])
+        k += 1
+    }
+
+    alloc top := [heading, runtime, ""]
+    for name in symbols { append(top, "extern char sym_" + name + "[] __asm__(\"" + name + "\");") }
+    for name in queue { append(top, head(name, funcs[name][0]) + ";") }
+    for name in front.globals { append(top, "static volatile W g_" + name + ";") }
+    for n, text in text_list {
+        # As in machine code: the length in bytes is at 16, the bytes at 32.
+        alloc bytes := length(string_bytes(text))
+        append(top, "static struct { W head[4]; char bytes[" + (bytes + 1) + "]; } t_" + n +
+            " = { { 1ull << 62, " + length(text) + ", " + bytes + ", 0 }, " + c_text(text) + " };")
+    }
+    alloc bottom := []
+    for name in first {
+        alloc params := funcs[name][0]
+        append(bottom, "W " + name + "(" + (length(params) == 0 ? "void" : list_join(["W a_" + p for p in params], ", ")) + ") { return p_" + name + "(" + list_join(["a_" + p for p in params], ", ") + "); }")
+    }
+    append(bottom, "W raw_globals(void) { return raw_init(); }")
+    return list_join(top, "\n") + "\n" + list_join(out, "") + list_join(bottom, "\n") + "\n"
+}
+
+# A program for Linux, like the one of nx.generate_raw.
+proc generate_program(parsed, runtime) {
+    if has_key(parsed[1], "main") == false or length(parsed[1]["main"][0]) > 1 {
+        panic("a raw-mode program needs a proc main() or main(stack)")
+    }
+    return generate(parsed, ["main"], "#define RAW_PROGRAM " + (length(parsed[1]["main"][0]) + 1), runtime)
+}

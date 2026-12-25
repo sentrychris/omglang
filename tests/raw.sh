@@ -4,7 +4,9 @@
 # such a program into a Linux executable, so what it does can be tested
 # without an operating system under construction around it.
 #
-# Building works on every host. Running takes Linux on x86-64.
+# Building works on every host. Running takes Linux on x86-64. Through C
+# (--target c) the same programs run on 64-bit ARM too: here on the computer
+# itself, or in qemu-aarch64 if that and a compiler for it are installed.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -41,6 +43,103 @@ raw_out=$("$OMG_NATIVE" --build --raw "$RAW_W/hello.omg" "$RAW_W/hello" 2>&1)
 [ -n "$raw_runs" ] && raw_out=$("$RAW_W/hello" 2>&1)
 assert_contains "the first program in docs/12-raw-mode.md" "${raw_runs:+Hello from raw mode}" "$raw_out"
 
+# raw_through_c <where> <what runs them, or ""> <compiler and its options...>:
+# the same programs from the C that --emit-c writes.
+raw_flags=(-w -O2 -ffreestanding -fno-builtin -fno-strict-aliasing -fno-stack-protector
+    -fno-tree-loop-distribute-patterns -nostdlib -static)
+raw_through_c() {
+    local where=$1 runner=$2 file name out; shift 2
+    for file in tests/raw/*.omg; do
+        name=$(basename "$file" .omg)
+        case "$name:$where" in lib:*|privileged:*|x86:*ARM*) continue ;; esac
+        cat tests/raw/lib.omg "$file" > "$RAW_W/$name.omg"
+        if ! out=$("$OMG_NATIVE" --emit-c --raw "$RAW_W/$name.omg" "$RAW_W/$name.c" 2>&1 &&
+            "$@" "${raw_flags[@]}" -o "$RAW_W/$name.c.out" "$RAW_W/$name.c" -lgcc 2>&1); then
+            fail "$name, through C on $where" "$out"
+            continue
+        fi
+        out=$($runner "$RAW_W/$name.c.out" 2>&1; echo "exit $?")
+        assert_eq "$name, through C on $where" "$(cat "tests/raw/$name.expected")" "$out"
+    done
+}
+
+# raw_line <name> <expected> <runner> <program> <compiler...>: one that needs
+# what only the back end for C has.
+raw_line() {
+    local name=$1 expected=$2 runner=$3 out; shift 3
+    { cat tests/raw/lib.omg; printf '%s\n' "$1"; } > "$RAW_W/line.omg"; shift
+    out=$("$OMG_NATIVE" --emit-c --raw "$RAW_W/line.omg" "$RAW_W/line.c" 2>&1 &&
+        "$@" "${raw_flags[@]}" -o "$RAW_W/line" "$RAW_W/line.c" -lgcc 2>&1 && $runner "$RAW_W/line" 2>&1)
+    assert_eq "$name" "$expected" "$out"
+}
+raw_x86_line='alloc count := 41
+proc twice(v) { __asm1("incq (%0)", v) return __asm0("") }
+proc main() {
+    twice(__addr(count))
+    __asm1("incq (%0)\n\tdecq (%0)", 0 + __addr(count) + 0)
+    show("count", count + __asm0("nop"))
+    return 0
+}'
+raw_arm_line='alloc count := 41
+proc main() {
+    __asm1("str xzr, [%0]", __addr(count))
+    show("count", count)
+    __msr("tpidr_el0", 40 + 2)
+    show("thread", __mrs("tpidr_el0"))
+    __asm0("isb")
+    show("clock", __mrs("cntfrq_el0") > 1000000)
+    return 0
+}'
+
+raw_arm=$(command -v aarch64-linux-gnu-gcc)
+[ -n "$raw_arm" ] && command -v qemu-aarch64 >/dev/null || raw_arm=""
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)
+        if command -v cc >/dev/null; then
+            raw_through_c "x86-64" "" cc
+            raw_line "an instruction in the text of the program" "count 42" "" "$raw_x86_line" cc
+        else
+            echo "  (through C on x86-64 skipped: no cc)"
+        fi ;;
+    Linux-aarch64) raw_arm=cc ;;
+    *) raw_arm="" ;;
+esac
+if [ -n "$raw_arm" ]; then
+    raw_runner=qemu-aarch64
+    [ "$raw_arm" = cc ] && raw_runner=""
+    raw_through_c "64-bit ARM" "$raw_runner" "$raw_arm" -mno-outline-atomics
+    raw_through_c "64-bit ARM, in the order of x86-64" "$raw_runner" "$raw_arm" -mno-outline-atomics -DRAW_ORDERED
+    raw_line "instructions and system registers of ARM" "count 0
+thread 42
+clock 1" "$raw_runner" "$raw_arm_line" "$raw_arm" -mno-outline-atomics
+else
+    echo "  (64-bit ARM skipped: needs aarch64-linux-gnu-gcc and qemu-aarch64)"
+fi
+if [ -n "$raw_runs" ] && command -v cc >/dev/null; then
+    raw_out=$("$OMG_NATIVE" --build --raw --target c "$RAW_W/hello.omg" "$RAW_W/hello.c.out" 2>&1 && "$RAW_W/hello.c.out" 2>&1)
+    assert_eq "omg --build --raw --target c" "built: $RAW_W/hello.c.out
+Hello from raw mode" "$raw_out"
+
+    # Procs of raw mode in a C program, as a kernel has them.
+    cat > "$RAW_W/user.c" <<'C'
+#include <stdint.h>
+#include <stdio.h>
+uint64_t raw_globals(void), next(uint64_t), sum(uint64_t, uint64_t), end_of_program(void);
+extern char __bss_start[];
+int main(void) {
+    uint32_t points[3][2] = {{1, 2}, {3, 4}, {5, 0xffffffff}};
+    raw_globals();
+    next(1);
+    printf("%d %lld %d\n", (int)next(1), (long long)sum((uint64_t)points, 3), end_of_program() == (uint64_t)__bss_start);
+    return 0;
+}
+C
+    raw_out=$("$OMG_NATIVE" tests/raw/check/called.omg "$RAW_W/called.c" 2>&1 &&
+        cc -w -O2 -ffreestanding -fno-strict-aliasing -Isrc/runtime -c -o "$RAW_W/called.o" "$RAW_W/called.c" 2>&1 &&
+        cc -w -o "$RAW_W/user" "$RAW_W/user.c" "$RAW_W/called.o" 2>&1 && "$RAW_W/user" 2>&1)
+    assert_eq "procs that a C program calls" "42 21474836489 1" "$raw_out"
+fi
+
 # Random procs with many variables, in loops and beside calls: the same ones
 # as ordinary OMG have to give the same numbers.
 raw_random() {
@@ -51,6 +150,10 @@ raw_random() {
         "$OMG_NATIVE" "$RAW_W/plain.omg" > "$RAW_W/plain.out" 2>&1
         out+=$("$OMG_NATIVE" --build --raw "$RAW_W/random.omg" "$RAW_W/random" 2>&1 | grep -v '^built')
         out+=$("$RAW_W/random" 2>&1 | diff "$RAW_W/plain.out" - | head -5)
+        if command -v cc >/dev/null; then
+            out+=$("$OMG_NATIVE" --build --raw --target c "$RAW_W/random.omg" "$RAW_W/random.c.out" 2>&1 | grep -v '^built')
+            out+=$("$RAW_W/random.c.out" 2>&1 | diff "$RAW_W/plain.out" - | head -5 | sed 's/^/through C: /')
+        fi
         [ "$(wc -l < "$RAW_W/plain.out")" = 60 ] || out+="60 lines were expected"
         [ -n "$out" ] && { out="seed $seed: $out"; break; }
     done
@@ -80,15 +183,18 @@ section "Raw mode: mistakes are reported, with their line"
 # raw_error <name> <text the message must have> <program>
 raw_error() {
     printf '%s\n' "$3" > "$RAW_W/wrong.omg"
-    local out rc
-    out=$("$OMG_NATIVE" --build --raw "$RAW_W/wrong.omg" "$RAW_W/wrong" 2>&1)
-    rc=$?
-    case "$rc:$out" in
-        0:*) fail "$1" "it was built" ;;
-        *Traceback*) fail "$1" "$out" ;;
-        *"$2"*) pass "$1" ;;
-        *) fail "$1" "$out" ;;
-    esac
+    local out rc way
+    for way in --build --emit-c; do
+        out=$("$OMG_NATIVE" $way --raw "$RAW_W/wrong.omg" "$RAW_W/wrong" 2>&1)
+        rc=$?
+        case "$rc:$out" in
+            0:*) fail "$1" "$way: it was built"; return ;;
+            *Traceback*) fail "$1" "$way: $out"; return ;;
+            *"$2"*) ;;
+            *) fail "$1" "$way: $out"; return ;;
+        esac
+    done
+    pass "$1"
 }
 
 raw_error "too few arguments" 'wrong.omg:2): an intrinsic is called with the wrong number' 'proc main() {
@@ -186,3 +292,12 @@ raw_error "no main" 'needs a proc main()' 'proc other() {
 
 raw_out=$("$OMG_NATIVE" --build --raw --target windows-x64 "$RAW_W/wrong.omg" 2>&1)
 assert_contains "only for Linux" "only linux-x64" "$raw_out"
+
+raw_one_way() {
+    printf 'proc main() {\n    %s\n    return 0\n}\n' "$3" > "$RAW_W/wrong.omg"
+    raw_out=$("$OMG_NATIVE" $1 --raw "$RAW_W/wrong.omg" "$RAW_W/wrong" 2>&1) && raw_out="it was built"
+    assert_contains "$2" "wrong.omg:2): ${4}" "$raw_out"
+}
+raw_one_way --build "an instruction as text, in machine code" '__asm0("nop")' "__asm0 is only there with --target c"
+raw_one_way --emit-c "an instruction that is no text" '__asm0(5)' "__asm0 needs a string literal"
+raw_one_way --emit-c "what only a kernel for x86-64 does" '__outb(128, 0)' "__outb is not available through C"

@@ -21,7 +21,7 @@ fi
 # (src/runtime/x64/ is where the machine-code runtime will live; until
 # then that pattern matches nothing, which is fine.)
 for f in $(ls src/*.omg src/backends/*.omg src/browser/*.omg \
-               src/runtime/omg_rt.h src/runtime/omg_rt.js \
+               src/runtime/omg_rt.h src/runtime/raw_rt.h src/runtime/omg_rt.js \
                src/runtime/x64/*.omg 2>/dev/null | LC_ALL=C sort); do
     printf '%s\n' "$f"
     tr -d '\r' < "$f"

@@ -71,7 +71,8 @@ a restricted dialect ("raw mode") in which every value is one machine
 word and memory and the operating system are reached through a few
 reserved names (`__peek64`, `__poke64`, `__syscall`, ...). The back
 end compiles it with a simpler code generator than the one it uses for
-your program, and links the two together. Nothing in an OMG executable
+your program, and links the two together. (Raw mode on its own, a kernel
+for example, can also become C: `src/backends/raw-c.omg`.) Nothing in an OMG executable
 comes from anywhere else: no libc, no startup files, no linker.
 [06-runtime.md](06-runtime.md) describes it.
 
@@ -84,6 +85,7 @@ bin/
 ├── omg.exe     the same, for Windows x86-64
 ├── x64/        the machine-code runtime, as OMG source
 ├── omg_rt.h    C runtime header  (pasted into every .c omg generates)
+├── raw_rt.h    the same for raw mode (--emit-c --raw)
 └── omg_rt.js   JS runtime        (pasted into every .js omg generates)
 ```
 

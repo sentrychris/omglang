@@ -51,6 +51,7 @@ One program for each system, and the runtime files it reads:
 | `omg`, `omg.exe` | The whole toolchain, for Linux and for Windows: run / REPL / `--check` / `--profile` / `--compile` / `--build` / `--emit-c` / `--emit-js` / `--disasm` |
 | `x64/*.omg` | The runtime for machine code, as OMG source (compiled into every executable `--build` writes) |
 | `omg_rt.h`  | C runtime header (pasted into every `.c` that `omg` generates) |
+| `raw_rt.h`  | The same for programs in raw mode (`--emit-c --raw`)         |
 | `omg_rt.js` | JS runtime (pasted into every `.js` that `omg` generates)   |
 
 `omg` is a native executable built from OMG source by itself. It

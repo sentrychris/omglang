@@ -1239,7 +1239,8 @@ test discovery, static checking, and source emission:
 | `omg --build <in.omg> [<out>] [--target <t>]` | Build a standalone executable (`linux-x64`, `windows-x64`, or `c`) |
 | `omg --build --debug <in.omg> [<out>]` | The same with lines, variables and calls for gdb and perf (Linux x86-64; [more](docs/07-debugging.md#looking-at-a-machine-code-executable)) |
 | `omg --compile <in.omg> <out.omgb>` | Compile to portable `.omgb` bytecode |
-| `omg --emit-c <in> <out.c>` | Emit standalone C source |
+| `omg --build --raw <in.omg> [<out>] [--target c]` | Build a program in [raw mode](docs/12-raw-mode.md), with no runtime in it, for Linux: x86-64, or through C the processor of this computer |
+| `omg --emit-c [--raw] <in> <out.c>` | Emit standalone C source |
 | `omg --emit-js <in> <out.js>` | Emit standalone JavaScript (runs under Node or in browsers) |
 | `omg --disasm <file>` | Disassemble `.omg` or `.omgb` bytecode |
 
@@ -1313,11 +1314,13 @@ omglang/
 │   │   ├── sources.omg      guesses which lists hold bytes
 │   │   ├── homes.omg        gives the variables of raw mode their registers
 │   │   ├── native-c.omg     optimizing, type-specializing C back end (`omg --build --target c`, `omg --emit-c`)
+│   │   ├── raw-c.omg        raw mode as C, for other processors (`--raw --target c`)
 │   │   └── native-js.omg    JS back end (`omg --emit-js`, the browser builds)
 │   ├── runtime/         what a built program carries with it
 │   │   ├── x64/             the runtime for machine code, written in OMG
 │   │   │                    (core, float, builtins, and linux / windows)
 │   │   ├── omg_rt.h         C runtime, pasted into generated C
+│   │   ├── raw_rt.h         the same for raw mode: its intrinsics, no library
 │   │   └── omg_rt.js        JS runtime, pasted into generated JavaScript
 │   └── browser/         entry points of the two web bundles
 │       ├── omg-web.omg      the playground: compiler + VM
@@ -1326,7 +1329,7 @@ omglang/
 │                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`,
 │                    `cli`, `heap`, `set`, `url`, `toml`, `ffi`, `files`, `process`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),
-│                    and the runtime/stdlib copies they read (x64/, std/, omg_rt.h, omg_rt.js)
+│                    and the runtime/stdlib copies they read (x64/, std/, omg_rt.h, raw_rt.h, omg_rt.js)
 ├── scripts/         build and check scripts
 │   ├── build.sh         builds bin/omg and bin/omg.exe from src/
 │   ├── build.ps1        the same build for Windows PowerShell (builds omg.exe)
