@@ -7,7 +7,7 @@
 #    exact 16 MiB / 16 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS v1 superblock at
-#    LBA 2048, all 10 starter files in slots 0..9 of LBA 2049..2063 & their
+#    LBA 2048, all 11 starter files in slots 0..10 of LBA 2049..2063 & their
 #    data slots (LBA 2048 + 16 + slot * 128), and Microsoft Fixed VHD footer +
 #    one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
@@ -236,7 +236,7 @@ proc main() {
         bad("superblock", f"magic={sb_magic} nul={sb_nul} ver={sb_ver} max={sb_max} drel={sb_drel} tsec={sb_tsec}")
     }
 
-    # 6. All 10 starter files at slots 0..9 in LBA 2049..2063 & data at 2048 + 16 + slot * 128
+    # 6. All 11 starter files at slots 0..10 in LBA 2049..2063 & data at 2048 + 16 + slot * 128
     alloc dir := read_at(hi, (FS_LBA_START + 1) * SECTOR_SIZE, 15 * SECTOR_SIZE)
     alloc expected := [
         ["readme.txt", "Welcome to OMG-OS 2.0"],
@@ -249,6 +249,7 @@ proc main() {
         ["mandelbrot.omg", "Mandelbrot"],
         ["bounce.omg", "Neon Orbs"],
         ["sysinfo.omg", "cpu_mhz()"],
+        ["about", "It is a compiled OMG program"],
     ]
     alloc expected_cnt := length(expected)
     alloc active_cnt := 0
@@ -312,7 +313,7 @@ proc main() {
         fs_err := f"expected {expected_cnt} active files, got {active_cnt}"
     }
     if fs_err == "" {
-        ok("omgfs_files", f"{expected_cnt}/{expected_cnt} starter files verified at slots 0..9 (active={active_cnt})")
+        ok("omgfs_files", f"{expected_cnt}/{expected_cnt} starter files verified from slot 0 (active={active_cnt})")
     } else {
         bad("omgfs_files", fs_err)
     }
@@ -402,7 +403,7 @@ check_verify_tag mbr         "MBR signature 0x55 0xAA & active OMGFS partition 1
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS v1 superblock at LBA 2048 (OMGFS01, v1, 120 files, rel=16, 30720 secs)" "$verify_out"
-check_verify_tag omgfs_files "All 10 starter files present at slots 0..9 in LBA 2049..2063 with valid data slots" "$verify_out"
+check_verify_tag omgfs_files "All 11 starter files present at slots 0..10 in LBA 2049..2063 with valid data slots" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 481/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 assert_eq "Pure-OMG image verifier exits 0" "0" "$verify_rc"

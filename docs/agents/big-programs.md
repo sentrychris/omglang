@@ -206,8 +206,9 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
 `mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`,
 `pci.omg`, `ahci.omg`, `nvme.omg`, `disk.omg`, `omg_vm.omg`, `apps_ext.omg`,
-`gui.omg`, `main.omg`) via `native-x64.generate_bare()`, formats a persistent
-OMGFS v1 partition pre-loaded with 10 starter files, and writes bootable
+`gui.omg`, `uvm.omg`, `proc.omg`, `syscall.omg`, `main.omg`) via
+`native-x64.generate_bare()`, formats a persistent
+OMGFS v1 partition pre-loaded with 11 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
 its own page tables (nothing writable is executable, guard pages below
@@ -229,13 +230,20 @@ powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox 
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS v1 + all 10 starter files, VHD checksum, `run-qemu.sh -device sb16`
+OMGFS v1 + all 11 starter files, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
 
+It also runs ordinary compiled programs in ring 3: the ELF files that
+`omg --build` writes for Linux, unchanged. `kernel/syscall.omg` answers the
+Linux system calls that `src/runtime/x64/linux.omg` makes, so a new system
+call there needs one here too, or the builtin that uses it fails on OMG-OS.
+`build_os.omg --add <file>` puts a program on the disk image, and
+`tools/os/programs/` holds the ones every image has.
+
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot`
-(about 15 s): it boots the image in QEMU and reads the kernel's
+(about 40 s): it boots the image in QEMU and reads the kernel's
 self-test verdict from COM1. It needs `qemu-system-x86_64`
 (`apt-get install qemu-system-x86`) and skips itself without it. A new
 kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or

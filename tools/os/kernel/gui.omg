@@ -103,6 +103,7 @@ alloc TERM_COLS         := 78
 alloc TERM_IN_MAX       := 128
 alloc TERM_HIST_MAX     := 16
 alloc TERM_IO_MAX       := 16384
+alloc TERM_WRAP         := 68              # columns shown before a line is broken
 
 alloc EDIT_MAX_BYTES    := 65536           # the text and its NUL: just under the largest file
 alloc EDIT_OUT_MAX      := 4096
@@ -129,6 +130,12 @@ alloc gui_font          := 0
 alloc gui_is_xrgb       := 1
 alloc gui_ready         := 0
 alloc gui_fs_busy       := 0
+
+alloc TERM_JOBS         := 8
+alloc term_jobs         := 0               # the programs started here that have not been reaped
+alloc term_part         := 0               # the unfinished last line of a program's output
+alloc term_part_len     := 0
+alloc term_esc          := 0               # inside an escape sequence: 1 after ESC, 2 after ESC [
 alloc gui_last_fault    := 0
 alloc gui_frames        := 0
 alloc gui_theme         := 0
@@ -1981,7 +1988,7 @@ proc term_print_cstr(cstr, col) {
         __poke8(term_line_tmp + line_len, ch)
         line_len += 1
         p += 1
-        if line_len >= 68 {
+        if line_len >= TERM_WRAP {
             term_push_raw_line(term_line_tmp, line_len, col)
             line_len := 0
         }
@@ -2050,6 +2057,9 @@ proc term_init() {
     term_src_buf := kcalloc(TERM_IO_MAX)
     term_out_buf := kcalloc(TERM_IO_MAX)
     term_line_tmp := kcalloc(TERM_COLS)
+    term_part := kcalloc(TERM_COLS)
+    term_jobs := kcalloc(TERM_JOBS * 8)
+    term_part_len := 0
     term_count := 0
     term_scroll := 0
     term_in_len := 0
@@ -2094,10 +2104,219 @@ proc term_next_token(p, dst, max_len) {
     return term_skip_ws(rest)
 }
 
-proc term_run_file(fname_cstr) {
-    alloc name := gui_norm_fname(fname_cstr)
+# === Programs in the Terminal (proc.omg) ====================================
+#
+# While a program runs, the terminal is its screen and its keyboard: what it
+# prints appears here, the line being typed goes to it on Enter, Ctrl+C stops
+# it and Ctrl+D tells it that there is no more input. With "&" at the end of
+# the command it runs in the background: the shell goes on, and the program's
+# output appears in between.
+
+proc term_part_flush() {
+    term_push_raw_line(term_part, term_part_len, COL_TEXT)
+    term_part_len := 0
+    return 0
+}
+
+# Show one byte of output. Escape sequences (colours and the like) are left
+# out. A character the font does not have becomes a "?".
+proc term_put(byte) {
+    alloc ch := byte
+    if term_esc == 1 {
+        term_esc := 0
+        if ch == 91 { term_esc := 2 }
+        return 0
+    }
+    if term_esc == 2 {
+        if ch >= 64 and ch <= 126 { term_esc := 0 }
+        return 0
+    }
+    if ch == 27 {
+        term_esc := 1
+        return 0
+    }
+    if ch == 10 {
+        return term_part_flush()
+    }
+    if ch == 13 {
+        term_part_len := 0
+        return 0
+    }
+    if ch == 8 {
+        if term_part_len > 0 { term_part_len -= 1 }
+        return 0
+    }
+    alloc count := 1
+    if ch == 9 {
+        ch := 32
+        count := 8 - (term_part_len & 7)
+    } elif ch >= 0xC0 {
+        ch := 63                            # the first byte of a UTF-8 character
+    } elif ch < 32 or ch > 126 {
+        return 0
+    }
+    loop count > 0 {
+        if term_part_len >= TERM_WRAP {
+            term_part_flush()
+        }
+        __poke8(term_part + term_part_len, ch)
+        term_part_len += 1
+        count -= 1
+    }
+    return 0
+}
+
+# Called from the desktop loop: show what programs have printed, and notice
+# when one has ended.
+proc term_poll_programs() {
+    # Look for one that has ended first: everything it printed is then certain
+    # to be in the buffer.
+    alloc ended := 0
+    alloc i := 0
+    loop i < TERM_JOBS and ended == 0 {
+        alloc p := __peek64(term_jobs + i * 8)
+        if p != 0 {
+            if __peek64(p + P_STATE) == P_ENDED {
+                ended := term_jobs + i * 8
+            }
+        }
+        i += 1
+    }
+    alloc budget := CON_OUT_MAX
+    alloc ch := con_next()
+    loop ch >= 0 {
+        term_put(ch)
+        gui_dirty_win(WIN_TERM)
+        budget -= 1
+        if budget == 0 {
+            return 0                        # let the desktop draw in between
+        }
+        ch := con_next()
+    }
+    if ended == 0 {
+        return 0
+    }
+    if term_part_len > 0 {
+        term_part_flush()
+    }
+    term_esc := 0
+    alloc job := __peek64(ended)
+    alloc code := __peek64(job + P_EXIT)
+    if job != con_fg or code != 0 {
+        alloc b := gui_fmt_buf
+        cstr_copy(b, job + P_NAME, 128)
+        cstr_cat_omg(b, " (pid ", 128)
+        fmt_dec(b + cstr_len(b), __peek64(job + P_PID))
+        cstr_cat_omg(b, ") ended, exit code ", 128)
+        fmt_dec(b + cstr_len(b), code)
+        alloc col := COL_MUTED
+        if code != 0 { col := COL_ACCENT_AMBER }
+        term_print_cstr(b, col)
+    }
+    __poke64(ended, 0)
+    proc_free(job)
+    gui_dirty_win(WIN_TERM)
+    return 1
+}
+
+# Enter was pressed while a program runs: the line is the program's.
+proc term_send_line() {
+    alloc i := 0
+    loop i < term_in_len {
+        term_put(__peek8(term_in + i))
+        i += 1
+    }
+    term_part_flush()
+    con_type(term_in, term_in_len)
+    con_type(omg_cstr("\n"), 1)
+    term_in_len := 0
+    __poke8(term_in, 0)
+    return 0
+}
+
+# Start a program. `line` is what was typed, the program's name first.
+proc term_run_program(name, line) {
+    alloc job := 0
+    loop job < TERM_JOBS and __peek64(term_jobs + job * 8) != 0 {
+        job += 1
+    }
+    alloc n := cstr_len(line)
+    alloc fg := 1
+    if __peek8(line + n - 1) == 38 {
+        fg := 0
+        __poke8(line + n - 1, 0)
+    }
+    alloc r := 0 - EAGAIN
+    if job < TERM_JOBS {
+        r := proc_spawn(name, line, fg)
+    }
+    if r > 0 {
+        __poke64(term_jobs + job * 8, r)
+        return 1
+    }
+    if r == 0 - ENOEXEC {
+        term_print_omg("OMG-OS cannot run this file: not a static x86-64 program.", COL_ACCENT_RED)
+    } elif r == 0 - EBUSY {
+        term_print_omg("A program is already running. Ctrl+C stops it.", COL_ACCENT_RED)
+    } elif r == 0 - EAGAIN {
+        term_print_omg("Too many programs are running.", COL_ACCENT_RED)
+    } elif r == 0 - ENOMEM {
+        term_print_omg("There is not enough memory to start it.", COL_ACCENT_RED)
+    } else {
+        term_print_omg("The file could not be read.", COL_ACCENT_RED)
+    }
+    return 0
+}
+
+# Whether a file on the disk starts like an ELF file.
+proc term_is_program(name) {
+    if fs_find(name) < 0 {
+        return 0
+    }
+    __poke32(term_src_buf, 0)
+    if fs_read(name, term_src_buf, 4) != 4 {
+        return 0
+    }
+    return elf_magic(term_src_buf)
+}
+
+# Run a file: a program, or OMG source on the built-in VM. `line` is the file
+# name and, for a program, its arguments.
+proc term_run_file(line) {
+    alloc word := kcalloc(TERM_IN_MAX)
+    if word == 0 {
+        return 0
+    }
+    term_next_token(line, word, TERM_IN_MAX)
+    alloc name := gui_norm_fname(word)
+    if term_is_program(name) != 0 {
+        term_run_program(name, term_skip_ws(line))
+    } else {
+        term_run_source(name)
+    }
+    kfree(word)
+    return 0
+}
+
+# The first word of `line` is not a command. Run the program of that name, if
+# there is one. Returns 0 if there is none.
+proc term_exec_program(line) {
+    alloc word := kcalloc(TERM_IN_MAX)
+    if word == 0 {
+        return 0
+    }
+    term_next_token(line, word, TERM_IN_MAX)
+    alloc is_program := term_is_program(gui_norm_fname(word))
+    if is_program != 0 {
+        term_run_program(gui_norm_fname(word), line)
+    }
+    kfree(word)
+    return is_program
+}
+
+proc term_run_source(name) {
     if name == 0 or __peek8(name) == 0 {
-        term_print_omg("Usage: run <file.omg>", COL_ACCENT_AMBER)
+        term_print_omg("Usage: run <file.omg>, or run <program> [arguments]", COL_ACCENT_AMBER)
         return 0
     }
     if fs_size(name) >= TERM_IO_MAX {
@@ -2572,6 +2791,9 @@ proc term_exec(cmd_cstr) {
         term_print_omg("OMG-OS 2.0 Shell Commands:", COL_ACCENT_AMBER)
         term_print_omg("  Files: ls | cat <f> | write <f> <t> | cp/mv | touch | rm | df", COL_TEXT)
         term_print_omg("  OMG:   run <file.omg> | eval <code> | edit [file]", COL_TEXT)
+        term_print_omg("  Programs: <name> [arguments], for example: about", COL_TEXT)
+        term_print_omg("         Ctrl+C stops one, Ctrl+D ends its input, & at the end runs it", COL_TEXT)
+        term_print_omg("         in the background", COL_TEXT)
         term_print_omg("  HW/OS: lscpu | lspci | lsdisk | e820 | mem | ps | kill <pid> | uptime | date", COL_TEXT)
         term_print_omg("  UX:    theme <0..3> | audio | beep [hz] | synth | calc | 3d | paint | snake", COL_TEXT)
         term_print_omg("  Demos: run plasma.omg | run mandelbrot.omg | run bounce.omg | run sysinfo.omg", COL_ACCENT_CYAN)
@@ -2699,7 +2921,7 @@ proc term_exec(cmd_cstr) {
         }
         synth_note(hz, 180, WAVE_SINE)
         term_print_omg("Beep!", COL_ACCENT_CYAN)
-    } else {
+    } elif term_exec_program(p) == 0 {
         term_print_omg("Unknown command. Type 'help'.", COL_ACCENT_RED)
     }
     return 0
@@ -2709,6 +2931,31 @@ proc term_on_key(key) {
     if key == (KEY_CTRL_MASK | 108) {
         term_clear()
         return 0
+    }
+    if con_fg != 0 {
+        if key == (KEY_CTRL_MASK | 99) {
+            proc_kill(con_fg)
+            term_in_len := 0
+            __poke8(term_in, 0)
+            term_put(94)
+            term_put(67)
+            term_part_flush()
+            return 0
+        }
+        if key == (KEY_CTRL_MASK | 100) {
+            if term_in_len > 0 {
+                con_type(term_in, term_in_len)
+                term_in_len := 0
+                __poke8(term_in, 0)
+            } else {
+                con_type_eof()
+            }
+            gui_dirty_win(WIN_TERM)
+            return 0
+        }
+        if key == KEY_ENTER {
+            return term_send_line()
+        }
     }
     if key == (KEY_CTRL_MASK | 99) {
         # Ctrl+C: copy input line (or last output line) to clipboard and clear input
@@ -2843,9 +3090,18 @@ proc term_draw() {
     # Input bar at bottom of terminal
     alloc prompt_y := iy + ih - 20
     gui_hline(ix - 4, prompt_y - 4, iw + 8, 0x00242C42)
-    gui_draw_omg_str(ix, prompt_y, "omg@bare:/$ ", COL_ACCENT_GREEN)
-    alloc px := ix + 12 * FONT_W
-    alloc avail := max_cols - 13
+    alloc plen := 12
+    if con_fg != 0 {
+        # What a program has printed on its last line is the prompt.
+        plen := term_part_len
+        if plen > max_cols - 5 { plen := max_cols - 5 }
+        __poke8(term_part + term_part_len, 0)
+        gui_draw_cstr_max(ix, prompt_y, term_part, COL_TEXT, plen)
+    } else {
+        gui_draw_omg_str(ix, prompt_y, "omg@bare:/$ ", COL_ACCENT_GREEN)
+    }
+    alloc px := ix + plen * FONT_W
+    alloc avail := max_cols - plen - 1
     if avail < 4 { avail := 4 }
     alloc off := 0
     if term_in_len > avail {
@@ -5390,6 +5646,7 @@ proc gui_main_loop() {
     loop 1 {
         gui_handle_mouse()
         gui_handle_keys()
+        term_poll_programs()
         snake_step()
         synth_ui_step()
         r3d_step()
@@ -5429,7 +5686,7 @@ proc gui_main_loop() {
         if gui_dirty_flag != 0 or gui_cur_drawn == 0 or gui_mx != gui_cur_old_x or gui_my != gui_cur_old_y {
             gui_render_frame()
         } elif kbd_has_key() == 0 {
-            # Input wakes this task at once (kernel_irq).
+            # Input and the output of programs wake this task at once.
             sched_wait(CHAN_DESKTOP, 1)
         }
     }

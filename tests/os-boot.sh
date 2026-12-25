@@ -15,12 +15,16 @@
 #      memory, more memory than the kernel uses, a CPU with every feature,
 #      and one with no sound card and no disk that the kernel can use. One
 #      with a very slow disk still saves a file.
-#   4. SATA and NVMe disks: the same self-test and a file that survives a
+#   4. Ordinary OMG programs, built with `omg --build` and put on the disk, run
+#      with memory of their own: files, keyboard input, the clock, big
+#      allocations, several at once. Ones that reach for the kernel's memory
+#      are stopped, and nothing else is.
+#   5. SATA and NVMe disks: the same self-test and a file that survives a
 #      reboot, the right disk among several with the others left untouched,
 #      and a disk that reports errors.
-#   5. A fault in the kernel itself stops the machine and says why, on COM1
+#   6. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#   6. The test can fail: a kernel that is broken on purpose is reported.
+#   7. The test can fail: a kernel that is broken on purpose is reported.
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -98,6 +102,7 @@ osb_type() {
             ')') key=shift-0 ;;
             '+') key=shift-equal ;;
             '*') key=shift-8 ;;
+            '&') key=shift-7 ;;
             *) echo "osb_type: no key for '$ch'" >&2; return 1 ;;
         esac
         osb_monitor "sendkey $key 20"
@@ -141,7 +146,85 @@ osb_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSB_W/build_os" 2>&1 \
     && "$OSB_W/build_os" "$OSB_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osb_build"
 
+# The same image with the test programs on it.
+osb_add=()
+for osb_p in utest ufiles ubad; do
+    "$OMG_NATIVE" --build "tests/fixtures/os/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
+    osb_add+=(--add "$OSB_W/$osb_p")
+done
+osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/programs" 2>&1)
+assert_contains "and with more programs on it" "14 starter files" "$osb_build"
+
+# === Programs ===============================================================
+#
+# This machine runs while the first one does. It leaves its results in
+# programs.res, one line each: "ok" or "no", a tab, and what was checked.
+
+# osb_expect <what> <command> <pattern> [count]: type a command, wait for a line.
+osb_expect() {
+    osb_type "$2"
+    osb_seen "$1" "$3" "${4:-1}"
+}
+
+osb_seen() {
+    if osb_wait "$2" "${3:-1}"; then
+        printf 'ok\t%s\n' "$1"
+    else
+        printf 'no\t%s\n' "$1"
+    fi
+}
+
+osb_programs() {
+    osb_start programs "$OSB_W/programs.img" -snapshot "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_expect "a program gets its arguments" "about one two" '^\[TERM\] Argument 2: two$'
+    osb_expect "it writes, reads, renames and removes files" "ufiles" '^\[TERM\] files ok$'
+    osb_expect "it uses megabytes of memory and a deep stack" "utest memory" '^\[TERM\] memory ok$'
+    osb_expect "it sleeps as long as it asks to" "utest clock" '^\[TERM\] clock ok$'
+
+    osb_type "utest echo"
+    osb_wait '^\[TERM\] omg@bare:/$ utest echo$'
+    osb_type "first line"
+    osb_expect "it reads what is typed" "second" '^\[TERM\] \[second\]$'
+    osb_monitor "sendkey ctrl-d 20"
+    osb_seen "Ctrl+D is the end of its input" '^\[TERM\] ? 2 lines$'
+
+    # Kernel code, physical memory, a kernel stack, its own code.
+    osb_expect "it cannot read the kernel's code" "ubad read 100000" 'read of 0x100000 (not allowed) in task ubad'
+    osb_expect "or write to it" "ubad write 100000" 'write to 0x100000 (not allowed) in task ubad'
+    osb_expect "or read physical memory" "ubad read 400000400000" 'read of 0x400000400000 (not allowed) in task ubad'
+    osb_expect "or change physical memory" "ubad write 400000500000" 'write to 0x400000500000 (not allowed) in task ubad'
+    osb_expect "or read a kernel stack" "ubad read 40800001f000" 'read of 0x40800001F000 (not allowed) in task ubad'
+    osb_expect "or change its own code" "ubad write 400000" 'write to 0x400000 (not allowed) in task ubad'
+    osb_seen "each time it is stopped with exit code 139" '^\[TERM\] ubad (pid [0-9]*) ended, exit code 139$' 6
+
+    osb_expect "its exit code is shown" "ubad exit 7" 'ended, exit code 7$'
+    osb_type "ubad spin"
+    osb_wait '^\[TERM\] spinning$'
+    osb_monitor "sendkey ctrl-c 20"
+    osb_seen "Ctrl+C stops one that never ends" 'ended, exit code 137$'
+    osb_expect "output longer than the console's buffer arrives whole" "ubad flood 3000" '^\[TERM\] flood over$'
+
+    osb_type "ubad floats 300&"
+    osb_type "ubad floats 300&"
+    osb_expect "three at once all get their sums right" "ubad floats 300" '^\[TERM\] floats ok' 3
+
+    osb_type "ubad spin&"
+    osb_wait '^\[TERM\] spinning$' 2
+    osb_expect "the shell answers while a program hogs the CPU" "eval emit 6*7" '^\[TERM\] 42$'
+    osb_type "ps"
+    osb_wait '^\[TERM\] [0-9]* *RDY .* ubad$'
+    osb_expect "kill ends it" \
+        "kill $(sed -n 's/^\[TERM\] \([0-9]*\) *RDY .* ubad\r*$/\1/p' "$OSB_LOG" | tail -n 1)" \
+        'ended, exit code 137$' 2
+    osb_stop
+}
+
 osb_audio=(-audiodev none,id=snd0 -device sb16,audiodev=snd0)
+
+(osb_programs > "$OSB_W/programs.res") &
+osb_programs_pid=$!
 
 cp "$OSB_W/omgos.img" "$OSB_W/main.img"
 osb_start main "$OSB_W/main.img" "${osb_audio[@]}" \
@@ -208,7 +291,7 @@ fi
 # boots is what shows one.
 assert_eq "it started twice, and never by accident" "2" \
     "$(grep -c '^\[OMG-OS\] Booting' "$OSB_LOG")"
-assert_eq "only the self-test's own tasks were stopped, six in each boot" "12 0" \
+assert_eq "only the self-test's own tasks were stopped, seven in each boot" "14 0" \
     "$(grep -c '^\[FAULT\] .* in task selftest-bad ' "$OSB_LOG") $(grep '^\[FAULT\] .* in task ' "$OSB_LOG" | grep -vc 'in task selftest-bad ')"
 assert_eq "the kernel did not panic" "" "$(grep '^\[PANIC\]' "$OSB_LOG")"
 
@@ -254,6 +337,31 @@ osb_screen() {
     "$OMG_NATIVE" "$OSB_W/screen.omg" "$1" 2>&1 | tr -d '\r'
 }
 assert_eq "the desktop is drawn at 1024x768" "drawn" "$(osb_screen "$OSB_W/main.ppm")"
+
+section "OMG-OS: programs"
+wait "$osb_programs_pid"
+osb_log="$OSB_W/programs.log"
+while IFS=$'\t' read -r osb_r osb_what; do
+    if [ "$osb_r" = ok ]; then
+        pass "$osb_what"
+    else
+        fail "$osb_what" "$(osb_tail "$osb_log")"
+    fi
+done < "$OSB_W/programs.res"
+assert_eq "all 19 of those checks ran" "19" "$(grep -c . "$OSB_W/programs.res")"
+
+osb_time=$(sed -n 's/^\[TERM\] Time (UTC): \(.*[0-9]\)\r*$/\1/p' "$osb_log" | head -n 1)
+osb_late=$(($(date -u +%s) - $(date -u -d "$osb_time" +%s 2>/dev/null || echo 0)))
+if [ "$osb_late" -ge -2 ] && [ "$osb_late" -lt 300 ]; then
+    pass "a program knows the time"
+else
+    fail "a program knows the time" "it said '$osb_time', $osb_late seconds from now"
+fi
+assert_eq "no line of a long output was lost or out of order" "3000 0" \
+    "$(sed -n 's/^\[TERM\] line \([0-9]*\) of the flood\r*$/\1/p' "$osb_log" \
+        | awk '$1 != NR - 1 { bad++ } END { print NR, bad + 0 }')"
+assert_eq "nothing got through" "" "$(grep '^\[TERM\] FAIL' "$osb_log")"
+assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
 
 # === Other machines =========================================================
 section "OMG-OS: boot on other machines"
@@ -530,12 +638,15 @@ assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")
 section "OMG-OS: a broken kernel is caught"
 
 # The scheduler never switches tasks away on a timer tick, and ring 0 ignores
-# read-only pages.
+# read-only pages. The second one forgets the SSE registers of the task it
+# switches to.
 sed 's/sched_quantum < 2/sched_quantum < 1000000/' \
     tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
-sed 's/cpu_read_cr0() | CR0_WP/cpu_read_cr0()/' \
+sed 's/ | CR0_WP//' \
     tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
 osb_build=$("$OSB_W/build_os" "$OSB_W/broken" 2>&1)
+sed 's/^ *cpu_fxrstor(.*$//' tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
+osb_build=$("$OSB_W/build_os" "$OSB_W/broken2" 2>&1)
 osb_start broken "$OSB_W/broken.img" -snapshot \
     -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
 osb_wait '^\[SELFTEST\] RESULT'
@@ -543,6 +654,11 @@ osb_stop
 assert_contains "without preemption the self-test says so" "FAIL preempt" "$(cat "$OSB_LOG")"
 assert_contains "without write protection too" "FAIL fault-write-code" "$(cat "$OSB_LOG")"
 assert_contains "and the verdict is FAIL" "RESULT FAIL" "$(osb_result "$OSB_LOG")"
+
+osb_start broken2 "$OSB_W/broken2.img" -snapshot
+osb_wait '^\[SELFTEST\] RESULT'
+osb_stop
+assert_contains "tasks that share SSE registers are noticed" "FAIL fpu-switch" "$(cat "$OSB_LOG")"
 
 trap - PIPE
 fi

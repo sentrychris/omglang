@@ -1,0 +1,691 @@
+# tools/os/kernel/proc.omg
+#
+# OMG-OS programs (raw-mode x86-64): loading an ELF file into an address space
+# of its own, running it in ring 3, its open files, and the console that joins
+# it to OMG Terminal.
+#
+# The programs are the ones `omg --build` writes for Linux: static x86-64 ELF
+# files that use the kernel through SYSCALL. syscall.omg answers the calls the
+# OMG runtime makes.
+
+# === Process Object =========================================================
+
+alloc P_PID            := 0
+alloc P_STATE          := 8
+alloc P_AS             := 16
+alloc P_EXIT           := 24              # exit code once it has ended
+alloc P_KILL           := 32              # 1: end it before it runs any further
+alloc P_SLOT           := 40              # its task
+alloc P_NAME           := 48              # 32 bytes, the file it was started from
+alloc P_BUF            := 80              # a page the kernel copies through
+alloc P_FDS            := 88              # FD_MAX entries of FD_SIZE bytes
+alloc P_SIZE           := 600
+
+alloc P_RUNNING        := 1
+alloc P_ENDED          := 2
+
+alloc FD_MAX           := 16
+alloc FD_SIZE          := 32
+alloc FD_KIND          := 0
+alloc FD_FLAGS         := 8               # the open flags
+alloc FD_POS           := 16
+alloc FD_FILE          := 24              # open file object
+
+alloc FD_NONE          := 0
+alloc FD_CONSOLE       := 1
+alloc FD_DISK          := 2
+alloc FD_DIR           := 3
+
+# === Open Files =============================================================
+#
+# A file is read into memory when it is first opened, shared by everyone who
+# has it open, and written back when a descriptor that changed it is closed.
+
+alloc OF_MAX           := 16
+alloc OF_NAME          := 0               # 32 bytes
+alloc OF_REFS          := 32
+alloc OF_BUF           := 40
+alloc OF_LEN           := 48
+alloc OF_DIRTY         := 56
+alloc OF_SIZE          := 64
+
+alloc of_table         := 0
+
+# === Error Numbers ==========================================================
+
+alloc EPERM            := 1
+alloc ENOENT           := 2
+alloc EINTR            := 4
+alloc EIO              := 5
+alloc ENOEXEC          := 8
+alloc EBADF            := 9
+alloc EAGAIN           := 11
+alloc ENOMEM           := 12
+alloc EACCES           := 13
+alloc EFAULT           := 14
+alloc EBUSY            := 16
+alloc EEXIST           := 17
+alloc ENOTDIR          := 20
+alloc EISDIR           := 21
+alloc EINVAL           := 22
+alloc EMFILE           := 24
+alloc ENOTTY           := 25
+alloc EFBIG            := 27
+alloc ENOSPC           := 28
+alloc ESPIPE           := 29
+alloc ERANGE           := 34
+alloc ENAMETOOLONG     := 36
+alloc ENOSYS           := 38
+
+# === Console ================================================================
+#
+# What programs print waits in one ring until the desktop shows it. What is
+# typed goes to the foreground program, a line at a time.
+
+alloc CON_OUT_MAX      := 16384           # a power of two, like CON_IN_MAX
+alloc CON_IN_MAX       := 1024
+
+alloc con_out          := 0
+alloc con_out_head     := 0               # bytes ever written
+alloc con_out_tail     := 0               # bytes ever shown
+alloc con_in           := 0
+alloc con_in_head      := 0
+alloc con_in_tail      := 0
+alloc con_in_eof       := 0
+alloc con_fg           := 0               # the process that gets the keyboard, or 0
+
+proc proc_init() {
+    of_table := kcalloc(OF_MAX * OF_SIZE)
+    con_out := kcalloc(CON_OUT_MAX)
+    con_in := kcalloc(CON_IN_MAX)
+    return of_table != 0 and con_out != 0 and con_in != 0
+}
+
+proc proc_current() {
+    return __peek64(sched_slot_ptr(sched_cur) + TASK_PROC)
+}
+
+# Bytes from a program (p != 0) or from the kernel for it to show. Waits while
+# the ring is full. Returns how many were taken.
+proc con_write(p, data, n) {
+    alloc done := 0
+    loop done < n {
+        alloc flags := hal_irq_save()
+        loop con_out_head - con_out_tail >= CON_OUT_MAX and __peek64(p + P_KILL) == 0 {
+            sched_wake(CHAN_DESKTOP)
+            sched_wait(CHAN_CON_SPACE, -1)
+        }
+        if __peek64(p + P_KILL) != 0 {
+            hal_irq_restore(flags)
+            return done
+        }
+        alloc at := con_out_head & (CON_OUT_MAX - 1)
+        alloc part := CON_OUT_MAX - (con_out_head - con_out_tail)
+        if part > CON_OUT_MAX - at { part := CON_OUT_MAX - at }
+        if part > n - done { part := n - done }
+        __memcpy(con_out + at, data + done, part)
+        con_out_head += part
+        done += part
+        sched_wake(CHAN_DESKTOP)
+        hal_irq_restore(flags)
+    }
+    return done
+}
+
+# For the desktop: the next byte to show, or -1.
+proc con_next() {
+    if con_out_tail == con_out_head {
+        return -1
+    }
+    alloc flags := hal_irq_save()
+    alloc ch := __peek8(con_out + (con_out_tail & (CON_OUT_MAX - 1)))
+    con_out_tail += 1
+    if con_out_head - con_out_tail == CON_OUT_MAX >> 1 or con_out_tail == con_out_head {
+        sched_wake(CHAN_CON_SPACE)
+    }
+    hal_irq_restore(flags)
+    return ch
+}
+
+# For the desktop: a line was typed. What does not fit is dropped.
+proc con_type(text, n) {
+    alloc flags := hal_irq_save()
+    alloc i := 0
+    loop i < n and con_in_head - con_in_tail < CON_IN_MAX {
+        __poke8(con_in + (con_in_head & (CON_IN_MAX - 1)), __peek8(text + i))
+        con_in_head += 1
+        i += 1
+    }
+    sched_wake(CHAN_CON_INPUT)
+    hal_irq_restore(flags)
+    return i
+}
+
+proc con_type_eof() {
+    con_in_eof := 1
+    sched_wake(CHAN_CON_INPUT)
+    return 0
+}
+
+# Read at most one line of what was typed. 0 at the end of input.
+proc con_read(p, dst, n) {
+    if p != con_fg {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    loop con_in_head == con_in_tail and con_in_eof == 0 and __peek64(p + P_KILL) == 0 {
+        sched_wait(CHAN_CON_INPUT, -1)
+    }
+    alloc i := 0
+    loop i < n and con_in_tail < con_in_head {
+        alloc ch := __peek8(con_in + (con_in_tail & (CON_IN_MAX - 1)))
+        con_in_tail += 1
+        __poke8(dst + i, ch)
+        i += 1
+        if ch == 10 {
+            break
+        }
+    }
+    if i == 0 {
+        # An end of input is reported once, as on any terminal.
+        con_in_eof := 0
+    }
+    hal_irq_restore(flags)
+    return i
+}
+
+# === Open Files =============================================================
+
+proc of_ptr(i) {
+    return of_table + i * OF_SIZE
+}
+
+# Open the disk file `name`: the object, or a negative error number. The
+# filesystem lock is held throughout, so two programs that open a file at once
+# get the same object.
+proc of_open(name, create, truncate) {
+    fs_enter()
+    alloc r := of_open_locked(name, create, truncate)
+    fs_leave()
+    return r
+}
+
+proc of_open_locked(name, create, truncate) {
+    alloc spare := 0
+    alloc i := 0
+    loop i < OF_MAX {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) == 0 {
+            spare := f
+        }
+        i += 1
+    }
+    alloc open_now := of_find(name)
+    if open_now != 0 {
+        if truncate != 0 {
+            __poke64(open_now + OF_LEN, 0)
+            __poke64(open_now + OF_DIRTY, 1)
+        }
+        __poke64(open_now + OF_REFS, __peek64(open_now + OF_REFS) + 1)
+        return open_now
+    }
+    alloc slot := fs_find(name)
+    if slot < 0 and create == 0 {
+        return 0 - ENOENT
+    }
+    if spare == 0 {
+        return 0 - EMFILE
+    }
+    alloc buf := kcalloc(FS_MAX_FILE_BYTES + 1)
+    if buf == 0 {
+        return 0 - ENOMEM
+    }
+    alloc n := 0
+    if slot < 0 or truncate != 0 {
+        # Take the directory entry now, so that a full disk is reported here
+        # and the name is visible to everyone.
+        if fs_write(name, 0, 0) == 0 {
+            kfree(buf)
+            return 0 - ENOSPC
+        }
+    } else {
+        n := fs_read(name, buf, FS_MAX_FILE_BYTES)
+        if n < 0 {
+            kfree(buf)
+            return 0 - EIO
+        }
+    }
+    cstr_copy(spare + OF_NAME, name, 32)
+    __poke64(spare + OF_BUF, buf)
+    __poke64(spare + OF_LEN, n)
+    __poke64(spare + OF_DIRTY, 0)
+    __poke64(spare + OF_REFS, 1)
+    return spare
+}
+
+proc of_flush(f) {
+    if __peek64(f + OF_DIRTY) == 0 or __peek8(f + OF_NAME) == 0 {
+        return 0
+    }
+    if fs_write(f + OF_NAME, __peek64(f + OF_BUF), __peek64(f + OF_LEN)) == 0 {
+        return 0 - EIO
+    }
+    __poke64(f + OF_DIRTY, 0)
+    return 0
+}
+
+proc of_close(f) {
+    fs_enter()
+    alloc r := of_flush(f)
+    alloc refs := __peek64(f + OF_REFS) - 1
+    if refs == 0 {
+        kfree(__peek64(f + OF_BUF))
+        __poke64(f + OF_BUF, 0)
+    }
+    __poke64(f + OF_REFS, refs)
+    fs_leave()
+    return r
+}
+
+# The object of a file some program has open, or 0.
+proc of_find(name) {
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        if __peek64(of_ptr(i) + OF_REFS) != 0 and cstr_eq(of_ptr(i) + OF_NAME, name) != 0 {
+            return of_ptr(i)
+        }
+        i += 1
+    }
+    return 0
+}
+
+# The filesystem calls this when a file gets another name, or none (""): the
+# programs that have it open keep it, under the new name.
+proc of_renamed(name, new_name) {
+    alloc f := of_find(name)
+    if f != 0 {
+        cstr_copy(f + OF_NAME, new_name, 32)
+    }
+    return 0
+}
+
+proc fd_ptr(p, fd) {
+    if fd < 0 or fd >= FD_MAX {
+        return 0
+    }
+    alloc d := p + P_FDS + fd * FD_SIZE
+    if __peek64(d + FD_KIND) == FD_NONE {
+        return 0
+    }
+    return d
+}
+
+proc fd_close(d) {
+    alloc r := 0
+    if __peek64(d + FD_KIND) == FD_DISK {
+        r := of_close(__peek64(d + FD_FILE))
+    }
+    __memset(d, 0, FD_SIZE)
+    return r
+}
+
+# === Loading an ELF File ====================================================
+
+proc elf_u16(b, off) {
+    return __peek16(b + off)
+}
+
+# Whether the first bytes of a file are those of an ELF file.
+proc elf_magic(b) {
+    return __peek32(b) == 0x464C457F
+}
+
+# Map the segments of the ELF file of n bytes at b. Returns the entry address,
+# or a negative error number. Every number in the file is checked: a damaged
+# or hostile file must not reach past its own bytes or its own memory.
+proc elf_load(space, b, n) {
+    if n < 64 or elf_magic(b) == 0 {
+        return 0 - ENOEXEC
+    }
+    # 64-bit, little-endian, an executable for x86-64.
+    if __peek8(b + 4) != 2 or __peek8(b + 5) != 1 or elf_u16(b, 16) != 2 or elf_u16(b, 18) != 62 {
+        return 0 - ENOEXEC
+    }
+    alloc entry := __peek64(b + 24)
+    alloc phoff := __peek64(b + 32)
+    alloc phnum := elf_u16(b, 56)
+    if elf_u16(b, 54) != 56 or phnum == 0 or phnum > 16 {
+        return 0 - ENOEXEC
+    }
+    if phoff < 64 or phoff > n - phnum * 56 {
+        return 0 - ENOEXEC
+    }
+    alloc i := 0
+    loop i < phnum {
+        alloc ph := b + phoff + i * 56
+        i += 1
+        alloc kind := __peek32(ph)
+        if kind == 3 {
+            # It wants a dynamic linker, and there is none.
+            return 0 - ENOEXEC
+        }
+        if kind != 1 {
+            continue
+        }
+        alloc pflags := __peek32(ph + 4)
+        alloc off := __peek64(ph + 8)
+        alloc va := __peek64(ph + 16)
+        alloc filesz := __peek64(ph + 32)
+        alloc memsz := __peek64(ph + 40)
+        if memsz == 0 {
+            continue
+        }
+        if off < 0 or filesz < 0 or filesz > n or off > n - filesz or memsz < filesz {
+            return 0 - ENOEXEC
+        }
+        if va < USER_MIN or va >= USER_MMAP_BASE or memsz > USER_MMAP_BASE - va {
+            return 0 - ENOEXEC
+        }
+        # Writable or executable, never both.
+        if (pflags & 3) == 3 {
+            return 0 - ENOEXEC
+        }
+        alloc access := 0
+        if (pflags & 2) != 0 { access := access | AREA_WRITE }
+        if (pflags & 1) != 0 { access := access | AREA_EXEC }
+        if as_add(space, va & (-4096), (va + memsz + 4095) & (-4096), access) == 0 {
+            return 0 - ENOEXEC
+        }
+        if uvm_copy(space, b + off, va, filesz, UVM_LOAD) == 0 {
+            return 0 - ENOMEM
+        }
+    }
+    alloc a := as_find(space, entry)
+    if a == 0 {
+        return 0 - ENOEXEC
+    }
+    if (__peek64(a + AREA_FLAGS) & AREA_EXEC) == 0 {
+        return 0 - ENOEXEC
+    }
+    return entry
+}
+
+# Build the stack a program starts with: the argument count, pointers to the
+# arguments, a null, no environment, and one auxiliary entry, the page size.
+# `line` is the arguments separated by spaces, the program's name first.
+# Returns the stack pointer, or a negative error number.
+proc proc_build_stack(space, line) {
+    if as_add(space, USER_STACK_TOP - USER_STACK_MAX, USER_STACK_TOP, AREA_WRITE) == 0 {
+        return 0 - ENOMEM
+    }
+    alloc n := cstr_len(line)
+    alloc text := USER_STACK_TOP - 16 - ((n + 16) & (-16))
+    alloc vec := kcalloc(8 * 80)
+    alloc copy := kcalloc(n + 1)
+    if vec == 0 or copy == 0 {
+        kfree(vec)
+        kfree(copy)
+        return 0 - ENOMEM
+    }
+    # Split in place: spaces become NULs.
+    alloc argc := 0
+    alloc i := 0
+    alloc in_word := 0
+    loop i < n {
+        alloc ch := __peek8(line + i)
+        if ch == 32 or ch == 9 {
+            in_word := 0
+        } else {
+            if in_word == 0 and argc < 64 {
+                argc += 1
+                __poke64(vec + argc * 8, text + i)
+            }
+            in_word := 1
+            __poke8(copy + i, ch)
+        }
+        i += 1
+    }
+    __poke64(vec, argc)
+    # vec: argc, argv..., null, null (no environment), then the auxiliary
+    # vector: 6 (page size), 4096, 0, 0.
+    alloc k := argc + 3
+    __poke64(vec + k * 8, 6)
+    __poke64(vec + (k + 1) * 8, PAGE_SIZE)
+    alloc words := k + 4
+    alloc sp := (text - words * 8) & (-16)
+    alloc ok := uvm_copy(space, copy, text, n + 1, UVM_WRITE)
+    if ok != 0 {
+        ok := uvm_copy(space, vec, sp, words * 8, UVM_WRITE)
+    }
+    kfree(vec)
+    kfree(copy)
+    if ok == 0 {
+        return 0 - ENOMEM
+    }
+    return sp
+}
+
+# === Starting and Ending ====================================================
+
+# The SSE and x87 state a program starts with, in 512 zeroed bytes: every
+# exception masked, as the ABI wants it.
+proc fpu_area_init(fx) {
+    __poke16(fx, 0x037F)                    # x87 control word
+    __poke32(fx + 24, 0x1F80)               # MXCSR
+    return 0
+}
+
+# Start the program in the disk file `name`. `line` is its command line. With
+# `fg` it gets the keyboard, which only one program can have; without, its
+# input is at its end from the start. Returns its process object, or a negative
+# error number. The caller frees the object with proc_free once P_STATE is
+# P_ENDED.
+proc proc_spawn(name, line, fg) {
+    if fg != 0 and con_fg != 0 {
+        return 0 - EBUSY
+    }
+    alloc b := kmalloc(FS_MAX_FILE_BYTES + 1)
+    if b == 0 {
+        return 0 - ENOMEM
+    }
+    alloc n := fs_read(name, b, FS_MAX_FILE_BYTES)
+    if n < 0 {
+        kfree(b)
+        return 0 - ENOENT
+    }
+    alloc p := kcalloc(P_SIZE)
+    alloc fx := kcalloc(512)
+    alloc iobuf := pmm_alloc_page()
+    alloc space := as_new()
+    alloc idx := -1
+    alloc err := 0 - ENOMEM
+    alloc entry := 0
+    alloc sp := 0
+    if p != 0 and fx != 0 and iobuf != 0 and space != 0 {
+        entry := elf_load(space, b, n)
+        err := entry
+        if entry > 0 {
+            sp := proc_build_stack(space, line)
+            err := sp
+            if sp > 0 {
+                idx := sched_take_slot(name)
+                err := 0 - EAGAIN
+            }
+        }
+    }
+    kfree(b)
+    if idx < 0 {
+        as_free(space)
+        pmm_free_page(iobuf)
+        kfree(fx)
+        kfree(p)
+        return err
+    }
+
+    __poke64(p + P_STATE, P_RUNNING)
+    __poke64(p + P_AS, space)
+    __poke64(p + P_BUF, iobuf)
+    __poke64(p + P_SLOT, idx)
+    cstr_copy(p + P_NAME, name, 32)
+    alloc fd := 0
+    loop fd < 3 {
+        __poke64(p + P_FDS + fd * FD_SIZE + FD_KIND, FD_CONSOLE)
+        fd += 1
+    }
+
+    # Its first frame: ring 3, interrupts on, nothing in the registers.
+    alloc s := sched_slot_ptr(idx)
+    alloc top := kstack_top(idx)
+    alloc fr := top - IFRAME_SIZE
+    __memset(fr, 0, IFRAME_SIZE)
+    __poke64(fr + IFRAME_RIP, entry)
+    __poke64(fr + IFRAME_CS, SEL_UCODE)
+    __poke64(fr + IFRAME_RFLAGS, 0x202)
+    __poke64(fr + IFRAME_RSP, sp)
+    __poke64(fr + IFRAME_SS, SEL_UDATA)
+    fpu_area_init(fx)
+    __poke64(s + TASK_RSP, fr)
+    __poke64(s + TASK_STACK, top)
+    __poke64(s + TASK_CR3, virt_to_phys(__peek64(space + AS_PML4)))
+    __poke64(s + TASK_FX, fx)
+    __poke64(s + TASK_PROC, p)
+    if fg != 0 {
+        # Before it runs, or its first read would find no keyboard.
+        con_in_head := 0
+        con_in_tail := 0
+        con_in_eof := 0
+        con_fg := p
+    }
+    __poke64(p + P_PID, sched_start(idx))
+    return p
+}
+
+# End the current program. Runs on its own kernel stack; does not return.
+proc proc_exit(code) {
+    __sti()
+    alloc p := proc_current()
+    alloc fd := 0
+    loop fd < FD_MAX {
+        alloc d := fd_ptr(p, fd)
+        if d != 0 {
+            fd_close(d)
+        }
+        fd += 1
+    }
+    # Leave its page tables before freeing them.
+    alloc s := sched_slot_ptr(sched_cur)
+    alloc fx := __peek64(s + TASK_FX)
+    alloc flags := hal_irq_save()
+    __poke64(s + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
+    __write_cr3(virt_to_phys(vmm_kernel_pml4))
+    __poke64(s + TASK_FX, 0)
+    hal_irq_restore(flags)
+    kfree(fx)
+    as_free(__peek64(p + P_AS))
+    pmm_free_page(__peek64(p + P_BUF))
+    __poke64(p + P_AS, 0)
+
+    __cli()
+    __poke64(s + TASK_PROC, 0)
+    __poke64(p + P_EXIT, code)
+    __poke64(p + P_STATE, P_ENDED)
+    __poke64(s + TASK_STATE, TASK_DEAD)
+    sched_wake(CHAN_DESKTOP)
+    loop 1 {
+        __yield()
+    }
+    return 0
+}
+
+proc proc_exit_killed() {
+    return proc_exit(137)
+}
+
+# The kernel itself faulted while working for a program (fault.omg is about to
+# end the task). What the program held cannot be trusted, so it is not freed.
+proc proc_abandon(p) {
+    __poke64(sched_slot_ptr(sched_cur) + TASK_FX, 0)
+    __poke64(sched_slot_ptr(sched_cur) + TASK_PROC, 0)
+    __poke64(p + P_EXIT, 139)
+    __poke64(p + P_STATE, P_ENDED)
+    sched_wake(CHAN_DESKTOP)
+    return 0
+}
+
+# Ask a program to end. It does so the next time it would run in ring 3.
+proc proc_kill(p) {
+    alloc flags := hal_irq_save()
+    if __peek64(p + P_STATE) == P_RUNNING {
+        __poke64(p + P_KILL, 1)
+        sched_wake_slot(__peek64(p + P_SLOT))
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc proc_free(p) {
+    if con_fg == p {
+        con_fg := 0
+    }
+    return kfree(p)
+}
+
+# Every interrupt ends here. When it is about to resume a program that was
+# told to end, resume proc_exit_killed on its kernel stack instead.
+proc proc_on_return(frame) {
+    if (__peek64(frame + IFRAME_CS) & 3) != 3 {
+        return frame
+    }
+    alloc p := proc_current()
+    if p == 0 {
+        return frame
+    }
+    if __peek64(p + P_KILL) == 0 {
+        return frame
+    }
+    __poke64(frame + IFRAME_RIP, proc_exit_killed)
+    __poke64(frame + IFRAME_CS, SEL_KCODE)
+    __poke64(frame + IFRAME_SS, SEL_KDATA)
+    __poke64(frame + IFRAME_RFLAGS, 0x202)
+    __poke64(frame + IFRAME_RSP, kstack_top(sched_cur) - 8)
+    __poke64(frame + IFRAME_RBP, 0)
+    return frame
+}
+
+# A fault in ring 3. Memory the program is allowed to use but has not touched
+# yet is given to it, and it goes on. Anything else ends it.
+proc proc_on_fault(frame, cr2) {
+    alloc p := proc_current()
+    alloc vec := __peek64(frame + IFRAME_VEC)
+    if vec == VEC_PF {
+        alloc err := __peek64(frame + IFRAME_ERR)
+        alloc how := UVM_READ
+        if (err & 2) != 0 { how := UVM_WRITE }
+        if (err & 16) != 0 { how := UVM_EXEC }
+        # Bit 0: the page was there, so it was the access that was wrong.
+        if (err & 1) == 0 {
+            if as_page(__peek64(p + P_AS), cr2, how) != 0 {
+                return frame
+            }
+        } else {
+            uvm_oom := 0
+        }
+    }
+    if vec == VEC_PF and uvm_oom != 0 {
+        cstr_copy_omg(fault_msg, "it needs more memory than there is", FAULT_MSG_MAX)
+    } else {
+        fault_describe(frame, cr2)
+    }
+    alloc text := __peek64(p + P_BUF)
+    cstr_copy_omg(text, "Stopped: ", PAGE_SIZE)
+    cstr_cat(text, fault_msg, PAGE_SIZE)
+    cstr_cat_omg(text, "\n", PAGE_SIZE)
+    fault_describe_task(frame)
+    ser_puts("[PROGRAM] stopped: ")
+    ser_puts_cstr(fault_msg)
+    ser_nl()
+    # Interrupts have been off until here, because fault_msg is everyone's.
+    __sti()
+    con_write(p, text, cstr_len(text))
+    return proc_exit(139)
+}

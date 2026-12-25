@@ -1,0 +1,633 @@
+# tools/os/kernel/syscall.omg
+#
+# OMG-OS system calls (raw-mode x86-64): what a program can ask the kernel for.
+#
+# The numbers, arguments, structures and error codes are those of Linux on
+# x86-64, because the programs are the ones `omg --build` writes for Linux
+# (their side is src/runtime/x64/linux.omg). Only calls that do what they say
+# are here. Everything else answers ENOSYS, "function not implemented".
+#
+#   rax = number and result; rdi, rsi, rdx, r10, r8, r9 = arguments
+#
+# A call runs on the program's kernel stack with interrupts on, so it can be
+# preempted and can sleep.
+
+# === Paths ==================================================================
+#
+# OMGFS has one directory. "/x", "x" and "./x" are the same file.
+
+# Copy a path in and reduce it to a file name in the program's kernel buffer.
+# Returns the name's address ("" is the root directory), or an error.
+proc path_get(p, uva) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc n := copy_cstr_from_user(__peek64(p + P_AS), buf, uva, 1024)
+    if n < 0 {
+        return 0 - EFAULT
+    }
+    if n == 0 {
+        return 0 - ENOENT
+    }
+    return path_name(buf)
+}
+
+proc path_name(text) {
+    alloc at := text
+    loop 1 {
+        alloc ch := __peek8(at)
+        if ch == 47 {
+            at += 1
+        } elif ch == 46 and (__peek8(at + 1) == 47 or __peek8(at + 1) == 0) {
+            at += 1
+        } elif ch == 46 and __peek8(at + 1) == 46 and (__peek8(at + 2) == 47 or __peek8(at + 2) == 0) {
+            at += 2
+        } else {
+            break
+        }
+    }
+    alloc i := 0
+    loop __peek8(at + i) != 0 {
+        if __peek8(at + i) == 47 {
+            # There are no directories to look in.
+            return 0 - ENOENT
+        }
+        i += 1
+    }
+    if i > 31 {
+        return 0 - ENAMETOOLONG
+    }
+    return at
+}
+
+# === Files ==================================================================
+
+alloc O_ACCMODE        := 3
+alloc O_WRONLY         := 1
+alloc O_CREAT          := 64
+alloc O_EXCL           := 128
+alloc O_TRUNC          := 512
+alloc O_APPEND         := 1024
+alloc O_DIRECTORY      := 65536
+
+alloc S_IFREG          := 0x81A4          # a file, rw-r--r--
+alloc S_IFDIR          := 0x41ED          # a directory, rwxr-xr-x
+alloc S_IFCHR          := 0x2190          # a terminal, rw--w----
+
+proc sys_open(p, upath, flags) {
+    alloc fd := 0
+    loop fd < FD_MAX and fd_ptr(p, fd) != 0 {
+        fd += 1
+    }
+    if fd == FD_MAX {
+        return 0 - EMFILE
+    }
+    alloc name := path_get(p, upath)
+    if name < 0 {
+        return name
+    }
+    alloc d := p + P_FDS + fd * FD_SIZE
+    alloc writing := (flags & O_ACCMODE) != 0
+    if __peek8(name) == 0 {
+        if writing or (flags & O_CREAT) != 0 {
+            return 0 - EISDIR
+        }
+        __poke64(d + FD_FLAGS, flags)
+        __poke64(d + FD_POS, 0)
+        __poke64(d + FD_KIND, FD_DIR)
+        return fd
+    }
+    if (flags & O_DIRECTORY) != 0 {
+        if fs_find(name) < 0 {
+            return 0 - ENOENT
+        }
+        return 0 - ENOTDIR
+    }
+    fs_enter()
+    alloc f := 0 - EEXIST
+    if (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL) or fs_find(name) < 0 {
+        f := of_open(name, (flags & O_CREAT) != 0, writing and (flags & O_TRUNC) != 0)
+    }
+    fs_leave()
+    if f < 0 {
+        return f
+    }
+    __poke64(d + FD_FILE, f)
+    __poke64(d + FD_FLAGS, flags)
+    __poke64(d + FD_POS, 0)
+    __poke64(d + FD_KIND, FD_DISK)
+    return fd
+}
+
+proc sys_close(p, fd) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    return fd_close(d)
+}
+
+proc sys_read(p, fd, ubuf, n) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_DIR {
+        return 0 - EISDIR
+    }
+    if n < 0 {
+        return 0 - EINVAL
+    }
+    if n == 0 {
+        return 0
+    }
+    if kind == FD_CONSOLE {
+        alloc want := n
+        if want > PAGE_SIZE { want := PAGE_SIZE }
+        alloc got := con_read(p, __peek64(p + P_BUF), want)
+        if copy_to_user(__peek64(p + P_AS), ubuf, __peek64(p + P_BUF), got) == 0 {
+            return 0 - EFAULT
+        }
+        return got
+    }
+    if (__peek64(d + FD_FLAGS) & O_ACCMODE) == O_WRONLY {
+        return 0 - EBADF
+    }
+    fs_enter()
+    alloc r := file_read_at(p, d, ubuf, n)
+    fs_leave()
+    return r
+}
+
+# Other programs may have the same file open, so these two run with the
+# filesystem lock held.
+proc file_read_at(p, d, ubuf, n) {
+    alloc f := __peek64(d + FD_FILE)
+    alloc pos := __peek64(d + FD_POS)
+    alloc left := __peek64(f + OF_LEN) - pos
+    if left <= 0 {
+        return 0
+    }
+    if n < left {
+        left := n
+    }
+    if copy_to_user(__peek64(p + P_AS), ubuf, __peek64(f + OF_BUF) + pos, left) == 0 {
+        return 0 - EFAULT
+    }
+    __poke64(d + FD_POS, pos + left)
+    return left
+}
+
+proc sys_write(p, fd, ubuf, n) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    if n < 0 {
+        return 0 - EINVAL
+    }
+    if kind == FD_CONSOLE {
+        alloc want := n
+        if want > PAGE_SIZE { want := PAGE_SIZE }
+        if copy_from_user(__peek64(p + P_AS), __peek64(p + P_BUF), ubuf, want) == 0 {
+            return 0 - EFAULT
+        }
+        return con_write(p, __peek64(p + P_BUF), want)
+    }
+    if kind != FD_DISK or (__peek64(d + FD_FLAGS) & O_ACCMODE) == 0 {
+        return 0 - EBADF
+    }
+    if n == 0 {
+        return 0
+    }
+    fs_enter()
+    alloc r := file_write_at(p, d, ubuf, n)
+    fs_leave()
+    return r
+}
+
+proc file_write_at(p, d, ubuf, n) {
+    alloc f := __peek64(d + FD_FILE)
+    alloc len := __peek64(f + OF_LEN)
+    alloc pos := __peek64(d + FD_POS)
+    if (__peek64(d + FD_FLAGS) & O_APPEND) != 0 {
+        pos := len
+    }
+    if pos >= FS_MAX_FILE_BYTES {
+        return 0 - EFBIG
+    }
+    alloc part := n
+    if part > FS_MAX_FILE_BYTES - pos {
+        part := FS_MAX_FILE_BYTES - pos
+    }
+    alloc buf := __peek64(f + OF_BUF)
+    if pos > len {
+        # Writing past the end leaves zeros in between.
+        __memset(buf + len, 0, pos - len)
+    }
+    if copy_from_user(__peek64(p + P_AS), buf + pos, ubuf, part) == 0 {
+        return 0 - EFAULT
+    }
+    __poke64(f + OF_DIRTY, 1)
+    if pos + part > __peek64(f + OF_LEN) {
+        __poke64(f + OF_LEN, pos + part)
+    }
+    __poke64(d + FD_POS, pos + part)
+    return part
+}
+
+proc sys_lseek(p, fd, off, whence) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) == FD_CONSOLE {
+        return 0 - ESPIPE
+    }
+    alloc base := 0
+    if whence == 1 {
+        base := __peek64(d + FD_POS)
+    } elif whence == 2 and __peek64(d + FD_KIND) == FD_DISK {
+        base := __peek64(__peek64(d + FD_FILE) + OF_LEN)
+    } elif whence != 0 {
+        return 0 - EINVAL
+    }
+    # Both ends bounded, so the sum cannot wrap.
+    if off < 0 - 0x7FFFFFFF or off > 0x7FFFFFFF or base + off < 0 {
+        return 0 - EINVAL
+    }
+    __poke64(d + FD_POS, base + off)
+    return base + off
+}
+
+# struct stat: 144 bytes.
+proc stat_put(p, ustat, mode, size, mtime, ino) {
+    alloc st := __peek64(p + P_BUF)
+    __memset(st, 0, 144)
+    __poke64(st, 1)                             # device
+    __poke64(st + 8, ino)
+    __poke64(st + 16, 1)                        # links
+    __poke32(st + 24, mode)
+    __poke64(st + 48, size)
+    __poke64(st + 56, 512)                      # block size
+    __poke64(st + 64, __lsr(size + 511, 9))
+    __poke64(st + 72, mtime)                    # accessed, written, changed
+    __poke64(st + 88, mtime)
+    __poke64(st + 104, mtime)
+    if copy_to_user(__peek64(p + P_AS), ustat, st, 144) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+proc sys_stat(p, upath, ustat) {
+    alloc name := path_get(p, upath)
+    if name < 0 {
+        return name
+    }
+    if __peek8(name) == 0 {
+        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
+    }
+    return stat_file(p, name, ustat)
+}
+
+proc stat_file(p, name, ustat) {
+    fs_enter()
+    alloc slot := fs_find(name)
+    alloc size := fs_slot_size(slot)
+    alloc mtime := fs_slot_mtime(slot)
+    alloc f := of_find(name)
+    if f != 0 {
+        # Open, and perhaps written to since it was last on the disk.
+        size := __peek64(f + OF_LEN)
+        if __peek64(f + OF_DIRTY) != 0 {
+            mtime := clock_unix()
+        }
+    }
+    fs_leave()
+    if slot < 0 {
+        return 0 - ENOENT
+    }
+    return stat_put(p, ustat, S_IFREG, size, mtime, slot + 2)
+}
+
+proc sys_fstat(p, fd, ustat) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_CONSOLE {
+        return stat_put(p, ustat, S_IFCHR, 0, clock_unix(), 0)
+    }
+    if kind == FD_DIR {
+        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
+    }
+    return stat_file(p, __peek64(d + FD_FILE) + OF_NAME, ustat)
+}
+
+# Directory entries: inode (8), position of the next (8), length (2), type
+# (1), name. The first two are "." and "..".
+proc sys_getdents64(p, fd, ubuf, n) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_DIR {
+        return 0 - ENOTDIR
+    }
+    alloc ent := __peek64(p + P_BUF)
+    alloc pos := __peek64(d + FD_POS)
+    alloc done := 0
+    loop pos < FS_MAX_FILES + 2 {
+        __memset(ent, 0, 64)
+        alloc type := 4                         # a directory
+        if pos == 0 {
+            cstr_copy_omg(ent + 19, ".", 32)
+        } elif pos == 1 {
+            cstr_copy_omg(ent + 19, "..", 32)
+        } else {
+            type := 8                           # a file
+            if fs_slot_active(pos - 2) == 0 {
+                pos += 1
+                continue
+            }
+            cstr_copy(ent + 19, fs_slot_name(pos - 2), 32)
+        }
+        alloc size := (19 + cstr_len(ent + 19) + 1 + 7) & (-8)
+        if size > n - done {
+            if done == 0 {
+                return 0 - EINVAL
+            }
+            break
+        }
+        __poke64(ent, pos + 1)
+        __poke64(ent + 8, pos + 1)
+        __poke16(ent + 16, size)
+        __poke8(ent + 18, type)
+        if copy_to_user(__peek64(p + P_AS), ubuf + done, ent, size) == 0 {
+            return 0 - EFAULT
+        }
+        done += size
+        pos += 1
+    }
+    __poke64(d + FD_POS, pos)
+    return done
+}
+
+proc sys_unlink(p, upath) {
+    alloc name := path_get(p, upath)
+    if name < 0 {
+        return name
+    }
+    if __peek8(name) == 0 {
+        return 0 - EISDIR
+    }
+    fs_enter()
+    alloc r := 0 - ENOENT
+    if fs_find(name) >= 0 {
+        r := 0
+        if fs_delete(name) == 0 {
+            r := 0 - EIO
+        }
+    }
+    fs_leave()
+    return r
+}
+
+proc sys_rename(p, uold, unew) {
+    alloc old := path_get(p, uold)
+    if old < 0 {
+        return old
+    }
+    # The second path goes to the same buffer, so set the first one aside.
+    alloc saved := kcalloc(32)
+    if saved == 0 {
+        return 0 - ENOMEM
+    }
+    cstr_copy(saved, old, 32)
+    alloc r := path_get(p, unew)
+    if r >= 0 {
+        if __peek8(saved) == 0 or __peek8(r) == 0 {
+            r := 0 - EBUSY
+        } else {
+            alloc name := r
+            fs_enter()
+            if fs_find(saved) < 0 {
+                r := 0 - ENOENT
+            } elif cstr_eq(saved, name) != 0 {
+                r := 0
+            } else {
+                r := 0 - EIO
+                if fs_rename_over(saved, name) != 0 {
+                    r := 0
+                }
+            }
+            fs_leave()
+        }
+    }
+    kfree(saved)
+    return r
+}
+
+proc sys_getcwd(p, ubuf, n) {
+    if n < 2 {
+        return 0 - ERANGE
+    }
+    if copy_to_user(__peek64(p + P_AS), ubuf, omg_cstr("/"), 2) == 0 {
+        return 0 - EFAULT
+    }
+    return 2
+}
+
+proc sys_readlink(p, upath, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    if copy_cstr_from_user(__peek64(p + P_AS), buf, upath, 1024) < 0 {
+        return 0 - EFAULT
+    }
+    if cstr_eq_omg(buf, "/proc/self/exe") == 0 {
+        # There are no symbolic links.
+        return 0 - EINVAL
+    }
+    cstr_copy_omg(buf, "/", 64)
+    cstr_cat(buf, p + P_NAME, 64)
+    alloc len := cstr_len(buf)
+    if len > n {
+        len := n
+    }
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf, len) == 0 {
+        return 0 - EFAULT
+    }
+    return len
+}
+
+# === Memory =================================================================
+
+# New, zeroed, private memory is the one kind there is.
+proc sys_mmap(p, size, prot, flags) {
+    if size <= 0 or (flags & 0x32) != 0x22 {    # MAP_PRIVATE | MAP_ANONYMOUS, not MAP_FIXED
+        return 0 - EINVAL
+    }
+    if (prot & 4) != 0 {
+        return 0 - EACCES                       # PROT_EXEC
+    }
+    if size > USER_END {
+        return 0 - ENOMEM
+    }
+    alloc bytes := (size + 4095) & (-4096)
+    alloc space := __peek64(p + P_AS)
+    alloc at := as_find_gap(space, bytes)
+    if at == 0 {
+        return 0 - ENOMEM
+    }
+    alloc access := 0
+    if (prot & 2) != 0 {
+        access := AREA_WRITE
+    }
+    if as_add(space, at, at + bytes, access) == 0 {
+        return 0 - ENOMEM
+    }
+    return at
+}
+
+proc sys_munmap(p, start, size) {
+    if size <= 0 or size > USER_END or start < 0 or start > USER_END {
+        return 0 - EINVAL
+    }
+    alloc end := (start + size + 4095) & (-4096)
+    if as_range_ok(start, end) == 0 {
+        return 0 - EINVAL
+    }
+    if as_unmap(__peek64(p + P_AS), start, end) == 0 {
+        return 0 - ENOMEM
+    }
+    return 0
+}
+
+proc sys_getrlimit(p, what, ubuf) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc limit := -1                           # none
+    if what == 3 {
+        limit := USER_STACK_MAX
+    }
+    __poke64(buf, limit)
+    __poke64(buf + 8, limit)
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf, 16) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# === Time and Chance ========================================================
+
+proc sys_clock_gettime(p, which, uts) {
+    alloc ms := 0
+    if which == 0 {
+        ms := clock_unix_ms()
+    } elif which == 1 {
+        ms := pit_ticks * 10                    # since boot
+    } else {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    __poke64(buf, ms // 1000)
+    __poke64(buf + 8, (ms % 1000) * 1_000_000)
+    if copy_to_user(__peek64(p + P_AS), uts, buf, 16) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+proc sys_nanosleep(p, uts) {
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uts, 16) == 0 {
+        return 0 - EFAULT
+    }
+    alloc sec := __peek64(buf)
+    alloc nsec := __peek64(buf + 8)
+    if sec < 0 or nsec < 0 or nsec >= 1_000_000_000 {
+        return 0 - EINVAL
+    }
+    if sec > 1_000_000_000 {
+        sec := 1_000_000_000
+    }
+    if sec == 0 and nsec == 0 {
+        sched_yield()
+        return 0
+    }
+    # One tick more than it takes: the current one is partly over.
+    alloc until := pit_ticks + sec * 100 + (nsec + 9_999_999) // 10_000_000 + 1
+    loop pit_ticks < until and __peek64(p + P_KILL) == 0 {
+        sched_wait(CHAN_NONE, until - pit_ticks)
+    }
+    return 0
+}
+
+proc sys_getrandom(p, ubuf, n) {
+    if cpu_has_rdrand == 0 {
+        # No source of random numbers, and none is made up.
+        return 0 - ENOSYS
+    }
+    if n < 0 {
+        return 0 - EINVAL
+    }
+    alloc want := n
+    if want > 256 { want := 256 }
+    alloc buf := __peek64(p + P_BUF)
+    alloc i := 0
+    loop i < want {
+        alloc tries := 0
+        loop cpu_rdrand(buf + i) == 0 {
+            tries += 1
+            if tries > 100 {
+                return 0 - EAGAIN
+            }
+        }
+        i += 8
+    }
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf, want) == 0 {
+        return 0 - EFAULT
+    }
+    return want
+}
+
+# === Dispatch ===============================================================
+
+proc syscall_run(p, nr, a, b, c, r10) {
+    if nr == 0   { return sys_read(p, a, b, c) }
+    if nr == 1   { return sys_write(p, a, b, c) }
+    if nr == 2   { return sys_open(p, a, b) }
+    if nr == 3   { return sys_close(p, a) }
+    if nr == 4   { return sys_stat(p, a, b) }
+    if nr == 5   { return sys_fstat(p, a, b) }
+    if nr == 8   { return sys_lseek(p, a, b, c) }
+    if nr == 9   { return sys_mmap(p, b, c, r10) }
+    if nr == 11  { return sys_munmap(p, a, b) }
+    if nr == 35  { return sys_nanosleep(p, a) }
+    if nr == 39  { return __peek64(p + P_PID) }
+    if nr == 60  { return proc_exit(a & 255) }
+    if nr == 79  { return sys_getcwd(p, a, b) }
+    if nr == 82  { return sys_rename(p, a, b) }
+    if nr == 87  { return sys_unlink(p, a) }
+    if nr == 89  { return sys_readlink(p, a, b, c) }
+    if nr == 97  { return sys_getrlimit(p, a, b) }
+    if nr == 102 { return 0 }                   # getuid: there is one user
+    if nr == 217 { return sys_getdents64(p, a, b, c) }
+    if nr == 228 { return sys_clock_gettime(p, a, b) }
+    if nr == 231 { return proc_exit(a & 255) }
+    if nr == 318 { return sys_getrandom(p, a, b) }
+    if nr == 16  { return 0 - ENOTTY }          # ioctl: no terminal modes yet
+    if nr == 83 or nr == 90 or nr == 160 {
+        return 0 - EPERM                        # mkdir, chmod, setrlimit
+    }
+    return 0 - ENOSYS
+}
+
+proc syscall_dispatch(frame) {
+    alloc p := proc_current()
+    __sti()
+    alloc r := syscall_run(p, __peek64(frame + IFRAME_RAX), __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10))
+    __cli()
+    __poke64(frame + IFRAME_RAX, r)
+    return frame
+}
