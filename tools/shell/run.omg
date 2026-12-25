@@ -21,6 +21,8 @@ import "streams.omg" as streams
 import "expand.omg" as expand
 import "state.omg" as state
 import "builtins.omg" as builtins
+import "signals.omg" as signals
+import "../lib/signals.omg" as names
 
 # --- this program --------------------------------------------------------------
 
@@ -164,9 +166,12 @@ proc start(sh, argv, extra, text) {
     }
     options.stdout := stream_option(sh, 1)
     options.stderr := stream_option(sh, 2)
-    if sh.group {
-        options.group := true
-    }
+    options.ignore := [name for name, action in sh.traps if action == "" and name != "EXIT"]
+    for name in sh.unheard { append(options.ignore, name) }
+    if sh.group == none {
+        # Nobody could go on with it after Ctrl-Z.
+        if sh.at_terminal { append(options.ignore, "TSTP") }
+    } elif sh.group.id != none { options.group := sh.group.id } elif sh.group.front { options.foreground := true } else { options.group := true }
     if options.stderr == "pipe" and options.stdout == "pipe" {
         options.stderr := "stdout"
     }
@@ -187,6 +192,7 @@ proc start(sh, argv, extra, text) {
             return [none, explain(sh, argv, err)]
         }
     }
+    if sh.group != none and sh.group.id == none { sh.group.id := p.pid }
     if in_text != none {
         write_all(p.stdin, in_text)
         tcp_close(p.stdin)
@@ -250,11 +256,14 @@ proc start_part(sh, src) {
     return got
 }
 
-# Was Ctrl-C pressed at the terminal since the last command? A program that runs
-# gets one too, and ends by itself. But one that is only just beginning does not,
-# when it was pressed a moment earlier, and the shell would wait for it.
-proc pressed(sh) {
-    return sh.at_terminal and interrupted() != sh.signals
+# Was Ctrl-C (INT) or Ctrl-Z (TSTP) pressed at the terminal since the last
+# command? A program that runs gets it instead of the shell. But one that is
+# only just beginning does not, when it was pressed a moment earlier, so the
+# shell passes it on.
+proc pressed(sh, name) {
+    if not sh.at_terminal { return false }
+    signals.arrived()
+    return name in signals.since(sh.signals)
 }
 
 # The exit status of a program, once it has ended. A program in the background
@@ -263,8 +272,9 @@ proc pressed(sh) {
 proc wait_for(sh, p) {
     loop true {
         look_at_jobs(sh)
-        alloc status := process_wait(p.process, any_job(sh) ? 50 : -1)
+        alloc status := process_wait(p.process, any_job(sh) ? 0 : -1)
         if status != none { return status }
+        signals.nap()
     }
 }
 
@@ -585,14 +595,18 @@ proc run_words(sh, node, argv, functions) {
         for r in node.redirs {
             text := text or r.fd == 0
         }
-        if pressed(sh) {
+        if pressed(sh, "INT") {
             sh.status := 130
         } else {
+            alloc front := controls(sh)
+            sh.group := front ? {id: none, front: true} : none
             alloc [p, status] := start(sh, argv, {}, text)
-            if p != none and pressed(sh) {
-                process_stop(p.process, false)
-            }
-            sh.status := p == none ? status : wait_for(sh, p)
+            alloc group := sh.group
+            sh.group := none
+            if p != none and not front and pressed(sh, "INT") { names.send(p.pid, "INT") }
+            if p == none { sh.status := status } elif front {
+                sh.status := in_front(sh, job_of(sh, [[p, 0]], has_key(node, "src") ? node.src : list_join(argv, " "), group))
+            } else { sh.status := wait_for(sh, p) }
         }
     }
     take_back(sh, before)
@@ -685,6 +699,7 @@ proc end_copy(sh, c) {
     if c.mask != sh.mask {
         umask(sh.mask)
     }
+    for name in dict_keys(c.treated) { builtins.treat(sh, name) }
     for job in c.jobs {
         for one in job.processes {
             append(sh.helpers, one[0])
@@ -748,6 +763,7 @@ proc start_parts(sh, parts, here) {
     alloc last := length(parts) - 1
     for i, part in parts {
         alloc c := state.copy_of(sh)
+        c.group := sh.group
         c.own_text := false
         if input != none {
             c.own_text := input.kind == "text"
@@ -800,7 +816,11 @@ proc run_pipe(sh, node) {
         alloc kind := kind_of(sh, node.parts[n - 1])
         alloc status := -1
         alloc here := none
-        if kind != "program" {
+        alloc front := controls(sh)
+        sh.group := front ? {id: none, front: true} : none
+        # A part of a job runs in a process of its own, so that Ctrl-Z halts
+        # it with the others.
+        if kind != "program" and not front {
             here := proc(c) {
                 run(c, node.parts[n - 1])
                 run_exit_trap(c)
@@ -808,8 +828,14 @@ proc run_pipe(sh, node) {
             }
         }
         alloc started := start_parts(sh, node.parts, here)
-        alloc ended := wait_all(sh, started)
-        sh.status := here == none ? ended : status
+        alloc group := sh.group
+        sh.group := none
+        if front and group.id != none {
+            sh.status := in_front(sh, job_of(sh, started, list_join([part.src for part in node.parts], " | "), group))
+        } else {
+            alloc ended := wait_all(sh, started)
+            sh.status := here == none ? ended : status
+        }
     }
     if node.negate {
         sh.guard -= 1
@@ -821,18 +847,164 @@ proc run_pipe(sh, node) {
 
 # --- jobs ----------------------------------------------------------------------------------------
 #
-# {id, processes [[handle, pid, status or none]], pid, text, group}. The
-# status of a job is that of its last process.
+# {id, processes, pid, text, group, turn, told}. A process is [handle, pid,
+# status or none, the signal that has halted it or none, the signal that has
+# ended it or none]. The status of a job is that of its last process. `group`
+# is the number that its processes have in common, or none when they are in
+# the group of the shell. `turn` grows with everything that somebody does with
+# a job, and `told` says that they were told that it has stopped.
+
+# Do the commands of this shell become jobs that Ctrl-Z can halt?
+proc controls(sh) { return sh.has_terminal and sh.opts.m and not sh.is_copy }
+
+proc job_of(sh, started, text, group) {
+    alloc processes := []
+    alloc pid := 0
+    for [p, status] in started {
+        if p == none { append(processes, [none, 0, status, none, none]) } else {
+            append(processes, [p.process, p.pid, none, none, none])
+            pid := p.pid
+        }
+    }
+    sh.turns += 1
+    return {id: 0, processes: processes, pid: pid, text: expand.cut(text, "\n")[0], group: group == none ? none : group.id, turn: sh.turns, told: false}
+}
+
+# Give it a number, and put it with the others.
+proc keep_job(sh, job) {
+    if job.id == 0 {
+        job.id := 1
+        for one in sh.jobs { if one.id >= job.id { job.id := one.id + 1 } }
+        append(sh.jobs, job)
+    }
+    sh.turns += 1
+    job.turn := sh.turns
+}
+
+# Has something happened to a process?
+proc hear(one) {
+    alloc e := process_event(one[0], 0)
+    if e == none { return false }
+    one[3] := e.what == "stopped" ? names.name_of(e.signal) : none
+    if e.what == "ended" or e.what == "killed" { one[2] := e.code }
+    if e.what == "killed" { one[4] := names.name_of(e.signal) ?? e.signal }
+    return true
+}
+
+# The signal that a job was halted with, or none when something in it goes on.
+proc halted(job) {
+    alloc by := none
+    for one in job.processes {
+        if one[2] == none {
+            if one[3] == none { return none }
+            by := by ?? one[3]
+        }
+    }
+    return by
+}
+
+# Wait for the job that has the terminal, until it has ended or stopped, and
+# take the terminal back. Returns its status.
+proc in_front(sh, job) {
+    for name in ["INT", "TSTP"] { if pressed(sh, name) { send_to(job, name) } }
+    loop true {
+        look_at_jobs(sh)
+        look_at_job(job)
+        if job_status(job) != none or halted(job) != none { break }
+        signals.nap()
+        if pressed(sh, "HUP") and not has_key(sh.traps, "HUP") {
+            # The terminal is gone. The shell ends, and tells all of them.
+            keep_job(sh, job)
+            return 129
+        }
+    }
+    terminal_group(0)
+    alloc by := halted(job)
+    if by != none {
+        # What was to come after it in the line does not: that may need what
+        # the job has not done yet.
+        reset_terminal()
+        keep_job(sh, job)
+        job.told := true
+        streams.write(sh.fds[2], "\n" + job_line(sh, job))
+        sh.jump := "stopped"
+        return 128 + names.number_of(by)
+    }
+    forget_job(sh, job)
+    alloc last := none
+    for one in job.processes {
+        last := one[4]
+        if last == "INT" { interrupt(sh) }
+    }
+    if last != none and last != "INT" and last != "PIPE" {
+        reset_terminal()
+        streams.write(sh.fds[2], ended_by(last) + "\n")
+    }
+    return sh.jump == "interrupt" ? 130 : job_status(job)
+}
+
+proc ended_by(name) { return has_key(names.WORDS, name) ? names.WORDS[name] : f"Ended by {name}" }
+
+# As it was before a program changed how it works, and did not put it back.
+proc reset_terminal() { try { stdin_set_raw(false) } except { } }
+
+# Let a job go on, with the terminal or without.
+proc go_on(sh, job, front) {
+    if front and job.group != none and sh.has_terminal { terminal_group(job.group) }
+    job.told := false
+    keep_job(sh, job)
+    send_to(job, "CONT")
+}
+
+# Returns "", or why it could not be sent.
+proc send_to(job, name) {
+    if name == "CONT" { for one in job.processes { one[3] := none } }
+    if job.group != none { return names.send(-job.group, name) }
+    alloc wrong := "No such process"
+    for one in job.processes { if one[2] == none { wrong := names.send(one[1], name) } }
+    return wrong
+}
+
+# When the shell ends: jobs that stand still would do so for ever.
+proc hang_up(sh, all) {
+    look_at_jobs(sh)
+    for job in sh.jobs {
+        if job_status(job) == none and (all or halted(job) != none) {
+            send_to(job, "HUP")
+            send_to(job, "CONT")
+        }
+    }
+}
+
+# Somebody wants to leave. True when they should know of jobs that have
+# stopped, which are told of once.
+proc keeps_from_leaving(sh) {
+    if not sh.at_terminal or sh.is_copy or sh.warned > 0 { return false }
+    look_at_jobs(sh)
+    for job in sh.jobs {
+        if halted(job) != none {
+            expand.complain(sh, "there are stopped jobs")
+            sh.warned := 2
+            return true
+        }
+    }
+    return false
+}
 
 proc run_background(sh, node) {
     reap(sh)
     look_at_jobs(sh)
     alloc c := state.copy_of(sh)
-    # Jobs do not compete for the terminal.
-    streams.put(c.fds, 0, open_null())
+    if sh.opts.m and not sh.is_copy {
+        # At a terminal, Ctrl-C is for the command in front, not for them.
+        c.group := {id: none, front: false}
+    } else { for name in ["INT", "QUIT"] { append(c.unheard, name) } }
+    if not controls(sh) {
+        # What reads the terminal without having it is halted. Without job
+        # control nobody could go on with it.
+        streams.put(c.fds, 0, open_null())
+    }
     c.own_text := false
-    # At a terminal, Ctrl-C is for the command in front, not for them.
-    c.group := sh.at_terminal
     alloc inner := node.node
     alloc started := []
     if kind_of(sh, inner) == "program" and not any_acts(inner) {
@@ -842,37 +1014,20 @@ proc run_background(sh, node) {
     } else {
         append(started, start_part(c, node.src))
     }
+    alloc group := c.group != none and c.group.id != none ? c.group : none
     end_copy(sh, c)
-    alloc processes := []
-    alloc pid := 0
-    alloc failed := none
-    for [p, status] in started {
-        if p != none {
-            append(processes, [p.process, p.pid, none])
-            pid := p.pid
-        } else {
-            failed := status
-        }
-    }
     sh.status := 0
-    if length(processes) == 0 {
+    alloc job := job_of(sh, started, node.src, group)
+    if job.pid == 0 {
         # It could not be started. `wait $!` is to say so, so it needs a
         # number that no process has.
         sh.failed_jobs += 1
-        pid := (1 << 30) + sh.failed_jobs
-        append(processes, [none, pid, failed])
+        job.pid := (1 << 30) + sh.failed_jobs
     }
-    alloc id := 1
-    for job in sh.jobs {
-        if job.id >= id {
-            id := job.id + 1
-        }
-    }
-    sh.last_job := pid
-    alloc text := expand.cut(node.src, "\n")[0]
-    append(sh.jobs, {id: id, processes: processes, pid: pid, text: text, group: sh.at_terminal})
+    keep_job(sh, job)
+    sh.last_job := job.pid
     if sh.at_terminal {
-        streams.write(sh.fds[2], f"[{id}] {pid}\n")
+        streams.write(sh.fds[2], f"[{job.id}] {job.pid}\n")
     }
 }
 
@@ -909,12 +1064,12 @@ proc any_acts_in(parts) {
 # Ask about every job without waiting.
 proc look_at_jobs(sh) {
     for job in sh.jobs {
-        for one in job.processes {
-            if one[2] == none {
-                one[2] := process_wait(one[0], 0)
-            }
-        }
+        look_at_job(job)
     }
+}
+
+proc look_at_job(job) {
+    for one in job.processes { loop one[2] == none and hear(one) { } }
 }
 
 # Whether a job still runs, as far as was asked.
@@ -939,17 +1094,17 @@ proc job_status(job) {
 proc wait_for_job(sh, job) {
     for one in job.processes {
         loop one[2] == none {
-            # With a trap or at a terminal, a signal ends the waiting, also
-            # when the script goes on after its trap.
-            one[2] := process_wait(one[0], sh.watch ? 50 : -1)
-            if one[2] == none {
+            if sh.at_terminal and halted(job) != none {
+                expand.complain(sh, f"job {job.id} has stopped")
+                return 128 + names.number_of(halted(job))
+            }
+            # A signal that has a trap ends the waiting, also when the script
+            # goes on after it. So does Ctrl-C at a terminal.
+            if not hear(one) {
+                signals.nap()
                 alloc ran := sh.traps_run
-                if check_signals(sh) {
-                    return 130
-                }
-                if sh.traps_run != ran {
-                    return has_key(sh.traps, "INT") ? 130 : 143
-                }
+                if check_signals(sh) { return sh.status }
+                if sh.traps_run != ran { return 128 + names.number_of(sh.last_signal) }
             }
         }
     }
@@ -960,27 +1115,32 @@ proc forget_job(sh, job) {
     sh.jobs := [one for one in sh.jobs if one.id != job.id]
 }
 
+# The jobs in the order in which %+ means them: the last one is the one that
+# was halted last, or the newest.
+proc by_turn(jobs) {
+    alloc out := []
+    for part in [false, true] {
+        alloc some := [job for job in jobs if (halted(job) != none) == part]
+        loop length(some) > 0 {
+            alloc first := some[0]
+            for job in some { if job.turn < first.turn { first := job } }
+            append(out, first)
+            some := [job for job in some if job.id != first.id]
+        }
+    }
+    return out
+}
+
 # The job that %1, %%, %+, %- or %text means, or none.
 proc find_job(sh, text) {
-    alloc n := length(sh.jobs)
+    alloc jobs := by_turn(sh.jobs)
+    alloc n := length(jobs)
     alloc rest := text[1:]
-    if n == 0 {
-        return none
-    }
-    if rest == "" or rest == "%" or rest == "+" {
-        return sh.jobs[n - 1]
-    }
-    if rest == "-" {
-        return sh.jobs[n > 1 ? n - 2 : 0]
-    }
-    for job in sh.jobs {
-        if syntax.is_number(rest) {
-            if rest == "" + job.id {
-                return job
-            }
-        } elif job.text[:length(rest)] == rest or (rest[0] == "?" and rest[1:] in job.text) {
-            return job
-        }
+    if n == 0 { return none }
+    if rest == "" or rest == "%" or rest == "+" { return jobs[n - 1] }
+    if rest == "-" { return jobs[n > 1 ? n - 2 : 0] }
+    for job in jobs {
+        if syntax.is_number(rest) { if rest == f"{job.id}" { return job } } elif job.text[:length(rest)] == rest or rest[0] == "?" and rest[1:] in job.text { return job }
     }
     return none
 }
@@ -993,31 +1153,54 @@ proc job_named(sh, name) {
     return find_job(sh, name[0] == "%" ? name : "%" + name)
 }
 
-proc job_line(sh, job) {
-    alloc n := length(sh.jobs)
-    alloc mark := " "
-    if n > 0 and sh.jobs[n - 1].id == job.id {
-        mark := "+"
-    } elif n > 1 and sh.jobs[n - 2].id == job.id {
-        mark := "-"
-    }
+proc state_of(job) {
     alloc status := job_status(job)
-    alloc state := "Running"
-    if status != none {
-        state := status == 0 ? "Done" : f"Done({status})"
+    if status == none {
+        match halted(job) {
+            case none { return "Running" }
+            case "TTIN" { return "Stopped (tty input)" }
+            case "TTOU" { return "Stopped (tty output)" }
+        }
+        return "Stopped"
     }
-    return f"[{job.id}] {mark} " + (state + "                           ")[:27] + job.text + "\n"
+    alloc by := job.processes[length(job.processes) - 1][4]
+    return status == 0 ? "Done" : (by == none ? f"Done({status})" : ended_by(by))
+}
+
+proc job_line(sh, job) {
+    alloc jobs := by_turn(sh.jobs)
+    alloc n := length(jobs)
+    alloc mark := n > 0 and jobs[n - 1].id == job.id ? "+" : (n > 1 and jobs[n - 2].id == job.id ? "-" : " ")
+    return f"[{job.id}] {mark} " + (state_of(job) + "                           ")[:27] + job.text + "\n"
 }
 
 proc jobs(sh, argv) {
-    look_at_jobs(sh)
-    alloc ids := length(argv) > 1 and argv[1] == "-p"
-    alloc out := []
-    for job in sh.jobs {
-        append(out, ids ? f"{job.pid}\n" : job_line(sh, job))
+    # In $(jobs -p) they are those of the shell around it.
+    alloc outer := sh.is_copy and length(sh.jobs) == 0
+    alloc known := outer ? sh.outer_jobs : sh.jobs
+    look_at_jobs({jobs: known})
+    alloc how := ""
+    alloc wanted := []
+    alloc status := 0
+    for word in argv[1:] {
+        if word == "-p" or word == "-l" { how := word } elif word != "--" {
+            alloc job := job_named({jobs: known}, word)
+            if job == none {
+                builtins.wrong(sh, argv, f"{word}: no such job")
+                status := 1
+            } else { append(wanted, job) }
+        }
     }
-    sh.jobs := [job for job in sh.jobs if job_status(job) == none]
-    return builtins.say(sh, list_join(out, ""))
+    alloc out := []
+    for job in length(wanted) > 0 or status != 0 ? wanted : known {
+        alloc line := job_line({jobs: known}, job)
+        if how == "-l" { line := line[:str_find(line, "]") + 4] + f"{job.pid} " + line[str_find(line, "]") + 4:] }
+        append(out, how == "-p" ? f"{job.group ?? job.pid}\n" : line)
+        job.told := true
+        if job_status(job) != none and not outer { forget_job(sh, job) }
+    }
+    alloc wrote := builtins.say(sh, list_join(out, ""))
+    return wrote != 0 ? wrote : status
 }
 
 proc wait(sh, argv) {
@@ -1056,15 +1239,21 @@ proc wait(sh, argv) {
     return status
 }
 
-# Bring a job to the foreground: tell its name and wait for it. It keeps
-# the input it was started with.
+# Bring a job to the foreground: tell its name, let it go on if it was
+# halted, and wait for it.
 proc fg(sh, argv) {
+    look_at_jobs(sh)
     alloc name := length(argv) > 1 ? argv[1] : "%%"
     alloc job := job_named(sh, name)
     if job == none {
         return builtins.wrong(sh, argv, f"{name}: no such job")
     }
     builtins.say(sh, job.text + "\n")
+    if job.group != none and sh.has_terminal and job_status(job) == none {
+        go_on(sh, job, true)
+        return in_front(sh, job)
+    }
+    if halted(job) != none { go_on(sh, job, false) }
     alloc status := wait_for_job(sh, job)
     if job_status(job) != none {
         forget_job(sh, job)
@@ -1073,51 +1262,42 @@ proc fg(sh, argv) {
 }
 
 proc bg(sh, argv) {
-    alloc name := length(argv) > 1 ? argv[1] : "%%"
-    if job_named(sh, name) == none {
-        return builtins.wrong(sh, argv, f"{name}: no such job")
-    }
-    return 0                               # it is running
-}
-
-proc stop_job(job, force) {
-    for one in job.processes {
-        if one[2] == none {
-            process_stop(one[0], force)
+    look_at_jobs(sh)
+    alloc status := 0
+    for name in length(argv) > 1 ? argv[1:] : ["%%"] {
+        alloc job := job_named(sh, name)
+        if job == none { status := builtins.wrong(sh, argv, f"{name}: no such job") } elif halted(job) != none {
+            go_on(sh, job, false)
+            builtins.say(sh, f"[{job.id}] {job.text} &\n")
         }
     }
+    return status
 }
 
-proc send(sh, signal, pids) {
-    alloc number := signal == "EXIT" ? 0 : builtins.signal_number(signal)
-    alloc [p, failed] := start(sh, ["kill", f"-{number}", "--", *pids], {}, false)
-    return p != none and wait_for(sh, p) == 0
-}
-
-# Signals can be sent to the jobs of this shell. For other processes, and
-# other signals than TERM and KILL, there is the system's own program.
 proc kill(sh, argv) {
-    alloc signal := "TERM"
+    alloc name := "TERM"
     alloc i := 1
     if length(argv) > 1 and argv[1] == "-l" {
-        if length(argv) > 2 {
-            alloc n := syntax.is_number(argv[2]) and length(argv[2]) < 9 ? int(argv[2]) : 0
-            alloc name := builtins.signal_name("" + (n > 128 ? n - 128 : n))
-            return name == none ? builtins.wrong(sh, argv, f"{argv[2]}: no such signal") : builtins.say(sh, name + "\n")
+        if length(argv) == 2 { return builtins.say(sh, list_join(names.NAMES[1:], " ") + "\n") }
+        for word in argv[2:] {
+            alloc n := syntax.is_number(word) and length(word) < 9 ? int(word) : -1
+            alloc known := names.name_of(n > 128 ? f"{n - 128}" : word)
+            if known == none { return builtins.wrong(sh, argv, f"{word}: no such signal") }
+            builtins.say(sh, (n < 0 ? f"{names.number_of(known)}" : known) + "\n")
         }
-        return builtins.say(sh, "HUP INT QUIT KILL TERM CONT STOP TSTP USR1 USR2\n")
+        return 0
     }
     if length(argv) > 2 and argv[1] == "-s" {
-        signal := builtins.signal_name(argv[2])
+        name := names.name_of(argv[2])
         i := 3
     } elif length(argv) > 1 and length(argv[1]) > 1 and argv[1][0] == "-" and argv[1] != "--" {
-        signal := builtins.signal_name(argv[1][1:])
+        name := names.name_of(argv[1][1:])
         i := 2
     }
     if i < length(argv) and argv[i] == "--" {
         i += 1
     }
-    if signal == none {
+    if name == none {
         return builtins.wrong(sh, argv, "no such signal")
     }
     if i >= length(argv) {
@@ -1125,41 +1305,22 @@ proc kill(sh, argv) {
     }
     look_at_jobs(sh)
     alloc status := 0
-    loop i < length(argv) {
-        alloc word := argv[i]
-        i += 1
-        alloc job := none
-        if word != "" and word[0] == "%" {
-            job := find_job(sh, word)
-            if job == none {
-                builtins.wrong(sh, argv, f"{word}: no such job")
-                status := 1
-                continue
-            }
-        } else {
-            for one in sh.jobs {
-                if "" + one.pid == word {
-                    job := one
-                }
-            }
+    for word in argv[i:] {
+        alloc why := ""
+        alloc digits := word[:1] == "-" ? word[1:] : word
+        if word[:1] == "%" {
+            alloc job := find_job(sh, word)
+            why := job == none ? "no such job" : (job_status(job) != none ? "No such process" : send_to(job, name))
+            # one that stands still would hear of it only later
+            if why == "" and halted(job) != none and name in ["TERM", "HUP"] { send_to(job, "CONT") }
+        } elif not syntax.is_number(digits) or length(digits) > 9 { why := "a number or a %job is expected" } else {
+            alloc pid := int(word)
+            if pid == 0 { pid := -signals.own_group() }
+            why := pid == 0 or pid == -1 ? "that is not possible here" : names.send(pid, name)
         }
-        alloc pids := [word]
-        if job != none {
-            # A minus means all that this process has started as well.
-            alloc minus := job.group ? "-" : ""
-            pids := [minus + one[1] for one in job.processes if one[2] == none]
-        }
-        if length(pids) > 0 and job != none and not job.group and (signal == "TERM" or signal == "KILL") {
-            stop_job(job, signal == "KILL")
-        } elif length(pids) == 0 {
-            builtins.wrong(sh, argv, f"{word}: No such process")
+        if why != "" {
+            builtins.wrong(sh, argv, f"{word}: {why}")
             status := 1
-        } elif not send(sh, signal, pids) {
-            if job != none and (signal == "TERM" or signal == "KILL") {
-                stop_job(job, signal == "KILL")
-            } else {
-                status := 1
-            }
         }
     }
     return status
@@ -1167,42 +1328,45 @@ proc kill(sh, argv) {
 
 # --- signals -----------------------------------------------------------------------------------------
 
-# Did somebody press Ctrl-C, or ask the shell to end? Runs the trap for
-# it. Returns true when the commands of the script should stop.
+# Run the traps for the signals that came since the last time. Returns true
+# when the commands of the script should stop.
 proc check_signals(sh) {
-    if not sh.watch {
-        return false
-    }
-    # Those it is deaf to are collected with the others, and look the same then.
-    alloc waiting := sh.deaf != none and length(sh.deaf) > 0 ? builtins.signals_in("ShdPnd") : {}
-    alloc now := interrupted()
-    if now == sh.signals {
-        return false
-    }
+    if not signals.any_counted() { return false }
+    alloc now := signals.arrived()
+    if now == sh.signals { return false }
+    alloc some := signals.since(sh.signals)
     sh.signals := now
-    if length(waiting) > 0 and length([name for name in waiting if not has_key(sh.deaf, name)]) == 0 {
-        return false
-    }
-    alloc text := none
-    for name in ["TERM", "INT"] {
-        if has_key(sh.traps, name) and (sh.deaf == none or not has_key(sh.deaf, name)) {
-            text := sh.traps[name]
-        }
-    }
-    if text != none {
-        if text != "" {
+    for name in some {
+        if has_key(sh.traps, name) {
+            if sh.traps[name] == "" { continue }
             alloc status := sh.status
+            alloc jump := sh.jump
+            sh.jump := ""
             sh.traps_run += 1
-            run_text(sh, text)
-            if sh.jump == "" {
-                sh.status := status
+            sh.last_signal := name
+            run_text(sh, sh.traps[name])
+            if sh.jump != "" { return true }
+            sh.jump := jump
+            sh.status := status
+        } elif name == "INT" or name == "HUP" and sh.at_terminal or has_key(sh.treated, name) and not name in signals.HARMLESS {
+            # In a copy of the shell, too: Ctrl-C is for all who are at the
+            # terminal. Other signals are for the shell itself, which looks at
+            # them when the copy has done its work.
+            if name == "INT" and sh.at_terminal { interrupt(sh) } else {
+                sh.status := 128 + names.number_of(name)
+                sh.jump := "exit"
             }
+            return true
         }
-        return sh.jump != ""
     }
+    return false
+}
+
+# Ctrl-C at the terminal: nothing of what was typed goes on.
+proc interrupt(sh) {
+    if sh.jump != "interrupt" and not sh.is_copy { streams.write(sh.fds[2], "\n") }
+    sh.jump := "interrupt"
     sh.status := 130
-    sh.jump := sh.at_terminal ? "interrupt" : "exit"
-    return true
 }
 
 # The trap for EXIT, once.
@@ -1320,7 +1484,7 @@ proc source(sh, argv) {
 
 # exec with a command: run it, and end with its status. The language
 # cannot replace a program by another, so the shell waits for it, and
-# passes on a request to end.
+# passes on what other programs send. Ctrl-C it hears by itself.
 proc exec_builtin(sh, argv) {
     if length(argv) > 1 and argv[1] == "--" {
         argv := [argv[0], *argv[2:]]
@@ -1330,16 +1494,22 @@ proc exec_builtin(sh, argv) {
         sh.kept := none
         return 0
     }
-    alloc seen := interrupted()
     alloc [p, status] := start(sh, argv[1:], {}, true)
     if p != none {
-        status := none
-        loop status == none {
-            status := process_wait(p.process, 100)
-            if status == none and interrupted() != seen {
-                seen := interrupted()
-                process_stop(p.process, false)
+        for name in ["INT", "QUIT", "TERM", "HUP", "USR1", "USR2"] {
+            if not signals.deaf(name) { signals.treat(name, "count") }
+        }
+        alloc seen := signals.arrived()
+        loop true {
+            alloc e := process_event(p.process, 0)
+            if e != none and (e.what == "ended" or e.what == "killed") {
+                status := e.code
+                break
             }
+            signals.nap()
+            alloc now := signals.arrived()
+            for name in signals.since(seen) { if name != "INT" and name != "QUIT" { names.send(p.pid, name) } }
+            seen := now
         }
     }
     sh.status := status
@@ -1363,6 +1533,7 @@ proc leave(sh, argv, jump) {
 }
 
 proc exit_builtin(sh, argv) {
+    if keeps_from_leaving(sh) { return 1 }
     return leave(sh, argv, "exit")
 }
 
@@ -1703,6 +1874,14 @@ proc run(sh, node) {
         case "case" { run_case(sh, node) }
         case "sub" {
             alloc c := state.copy_of(sh)
+            if controls(sh) {
+                c.group := {id: none, front: true}
+                alloc [p, status] := start_part(c, node.inner.src)
+                end_copy(sh, c)
+                sh.status := p == none ? status : in_front(sh, job_of(sh, [[p, 0]], f"({node.inner.src})", c.group))
+                undo(sh, old)
+                return none
+            }
             run(c, node.body)
             run_exit_trap(c)
             end_copy(sh, c)
