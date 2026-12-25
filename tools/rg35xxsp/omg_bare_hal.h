@@ -363,6 +363,7 @@ static struct {
     struct { int down; const char *name; } q[BARE_QUEUE];
     int head, len;
     int menu, start, escape, lid;
+    int64_t opened;         /* when, in us */
 } bare_in;
 
 /* The names are those the launcher knows from omg_sdl_hal.h. The letters on
@@ -400,6 +401,7 @@ static const char *bare_button(int code) {
 }
 
 static void bare_open_inputs(void) {
+    bare_in.opened = bare_us();
     for (int i = 0; i < 32 && bare_in.count < BARE_MAX_INPUTS; i++) {
         char path[32], name[80] = "?";
         snprintf(path, sizeof path, "/dev/input/event%d", i);
@@ -427,7 +429,9 @@ static void bare_key(int code, int down) {
         return;
     }
     if (code == KEY_POWER) {            /* save the game, back to the list, switch off */
-        if (down) bare_push(-1, NULL);
+        /* Not the end of the press that switched the handheld on, or an
+         * impatient second one. */
+        if (down && bare_us() - bare_in.opened > 3 * 1000000LL) bare_push(-1, NULL);
         return;
     }
     const char *name = bare_button(code);

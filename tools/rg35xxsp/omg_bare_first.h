@@ -148,6 +148,13 @@ static void bare_ask_screen(void) {
 
 static struct { int64_t last_cpu, last_wall, sum, most, frames, late, begin; } bare_cost;
 
+static long bare_number(const char *path) {
+    long v = 0;
+    FILE *f = fopen(path, "re");
+    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+    return v;
+}
+
 static void bare_note_frame(void) {
     struct timespec t;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
@@ -162,9 +169,11 @@ static void bare_note_frame(void) {
     bare_cost.last_cpu = cpu;
     bare_cost.last_wall = wall;
     if (bare_cost.frames >= 600) {
-        bare_say("600 pictures in %lld ms: %lld us of processor time each, %lld at most, %lld came late",
+        bare_say("600 pictures in %lld ms: %lld us of processor time each, %lld at most, %lld came late; %ld MHz, %ld degrees",
                  (long long)((wall - bare_cost.begin) / 1000), (long long)(bare_cost.sum / bare_cost.frames),
-                 (long long)bare_cost.most, (long long)bare_cost.late);
+                 (long long)bare_cost.most, (long long)bare_cost.late,
+                 bare_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000,
+                 bare_number("/sys/class/thermal/thermal_zone0/temp") / 1000);
         bare_cost.sum = bare_cost.most = bare_cost.frames = bare_cost.late = 0;
         bare_cost.begin = wall;
     }
