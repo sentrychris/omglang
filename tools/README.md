@@ -20,7 +20,7 @@ tools/
 ├── video/       an MP4 reader, an H.264 decoder and a video player
 ├── desktop/     the OMG desktop: its window server, the shell with bar, launcher and messages, a screen reader
 ├── speech/      a voice that reads English aloud, and `omg-say`
-├── typing/      input methods for Chinese, Japanese and Korean
+├── typing/      input methods: Chinese, Japanese, Korean, Vietnamese, Amharic
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them

@@ -308,7 +308,7 @@ again. [`drag.omg`](drag.omg) says the rest.
 - There is no tree.
 - Times of files are told by how long ago they were, and by the date in
   UTC after a day, because OMG does not know the time zone.
-- Chinese, Japanese and Korean are written with
+- Chinese, Japanese, Korean, Vietnamese and Amharic are written with
   [input methods](../typing/README.md) of our own; those of other desktops
   are not used.
 - Text in Arabic and Hebrew runs from right to left (page "Languages" of
