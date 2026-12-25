@@ -284,13 +284,13 @@ assert_contains "and with files in memory on it" "16 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ulimits; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ulimits uclock; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "24 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "25 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -1911,6 +1911,7 @@ osb_last() {
         ushares) echo "shares done" ;;
         ucpu) echo "cpu done" ;;
         ulocks) echo "locks done" ;;
+        uclock) echo "clock done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -1981,6 +1982,32 @@ osb_as_linux ulocks locks_one:2 locks_four:2
 osb_as_linux urest rest_one:2
 osb_as_linux unames names_one:2 names_two:2
 osb_as_linux ulimits limits_two:2
+}
+
+# === The Clock ==============================================================
+# Setting and steering it, and what waits for it. The Linux that runs this suite keeps
+# its time: uclock.expected is from another one.
+osb_part_clock() {
+section "OMG-OS: the clock is set and steered"
+(osb_same clock_one uclock 1) &
+(osb_same clock_two uclock 1 -M q35 -smp 2) &
+(
+    osb_start clock_chip "$OSB_W/same.img" -snapshot -rtc base=2020-02-29T23:59:59 -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_type "uclock look"
+    osb_wait '^\[TERM\] a little later than that = 158' || echo "it does not begin with what the chip says"
+    osb_type "uclock set"
+    osb_wait '^\[TERM\] set to 2030 = 0$' || echo "the time cannot be set"
+    osb_type "reboot"
+    osb_wait '^\[OMG-OS\] Desktop ready' 2 || echo "it does not start again"
+    osb_type "uclock look"
+    osb_wait '^\[TERM\] a little later than that = yes$' || echo "the time is lost"
+    osb_stop
+) > "$OSB_W/clock_chip.res" &
+wait
+cp tests/fixtures/os/uclock.expected "$OSB_W/uclock.linux"
+osb_as_linux uclock clock_one:1 clock_two:1
+assert_eq "the clock chip has the new time after a restart" "" "$(cat "$OSB_W/clock_chip.res")"
 }
 
 # === Power Cuts =============================================================
@@ -2304,7 +2331,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
