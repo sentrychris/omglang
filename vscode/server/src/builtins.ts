@@ -762,6 +762,110 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         runnable: false
     }),
     b({
+        name: 'file_set_times',
+        category: 'Files',
+        signatures: ['file_set_times(path, read, written)', 'file_set_times(path, read, written, follow)'],
+        params: [
+            { name: 'path', doc: 'A file or directory.' },
+            { name: 'read', doc: 'When it was read last, in milliseconds since 1970, or `none` to leave that.' },
+            { name: 'written', doc: 'When it was written last, or `none`.' },
+            { name: 'follow', doc: '`false` for the times of a link itself, not of what it leads to.' }
+        ],
+        minArgs: 3, maxArgs: 4,
+        summary: 'Sets when a file was last read and written.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: there is nothing at the path, or it belongs to somebody else.'],
+        see: ['file_set_mtime', 'file_info'],
+        example: 'file_set_times("copy.txt", none, file_mtime("notes.txt"))',
+        runnable: false
+    }),
+    b({
+        name: 'file_truncate',
+        category: 'Files',
+        signatures: ['file_truncate(handle, size)'],
+        params: [
+            { name: 'handle', doc: 'A file that is open for writing.' },
+            { name: 'size', doc: 'How many bytes it has afterwards.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Cuts a file to a length, or makes it that long with zeros.',
+        details: 'Where the handle stands stays the same.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: the file was not opened to write.'],
+        see: ['file_open', 'file_seek'],
+        example: 'alloc h := file_open("data.bin", "rb+")\nfile_truncate(h, 1024)\nfile_close(h)',
+        runnable: false
+    }),
+    b({
+        name: 'file_sync',
+        category: 'Files',
+        signatures: ['file_sync(handle)'],
+        params: [
+            { name: 'handle', doc: 'An open file, or a folder from `open_dir`.' }
+        ],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Waits until the disk has what was written to a file.',
+        details: 'For a folder it waits for the names in it, such as after `file_rename`.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: the disk has a fault or is full.'],
+        see: ['disk_sync', 'file_close', 'open_dir'],
+        example: 'alloc h := file_open("new", "w")\nfile_write(h, "important")\nfile_sync(h)\nfile_close(h)\nfile_rename("new", "settings")',
+        runnable: false
+    }),
+    b({
+        name: 'disk_sync',
+        category: 'Files',
+        signatures: ['disk_sync()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'Waits until all disks have everything that was written.',
+        details: 'Not on Windows.',
+        returns: '`none`.',
+        returnType: 'none',
+        see: ['file_sync'],
+        example: 'disk_sync()',
+        runnable: false
+    }),
+    b({
+        name: 'make_hard_link',
+        category: 'Files',
+        signatures: ['make_hard_link(old, new)'],
+        params: [
+            { name: 'old', doc: 'A file.' },
+            { name: 'new', doc: 'One more name for it, on the same disk.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Gives a file a second name.',
+        details: 'Both are as much its name. The file is gone when the last name is removed.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: there is nothing at `old`, something at `new`, or it is a directory.'],
+        see: ['make_link', 'file_info'],
+        example: 'make_hard_link("notes.txt", "same.txt")\nemit file_info("notes.txt").links   # → 2',
+        runnable: false
+    }),
+    b({
+        name: 'make_fifo',
+        category: 'Files',
+        signatures: ['make_fifo(path, permissions)'],
+        params: [
+            { name: 'path', doc: 'Where it is to be.' },
+            { name: 'permissions', doc: 'Who may use it, such as `0o600`, less what `umask` holds back.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Makes a pipe with a name.',
+        details: 'What one program writes to it another one reads. Opening it waits for somebody at the other end. Not on Windows.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: something is there already.'],
+        see: ['file_open', 'process_start'],
+        example: 'make_fifo("orders", 0o600)',
+        runnable: false
+    }),
+    b({
         name: 'file_set_owner',
         category: 'Files',
         signatures: ['file_set_owner(path, uid, gid)'],
@@ -1297,6 +1401,60 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe"})\ntcp_write(p.stdin, "b\\na\\n")\ntcp_close(p.stdin)\nemit bytes_to_string(tcp_read(p.stdout, 100))\ntcp_close(p.stdout)\nprocess_wait(p.process, -1)',
         runnable: false,
         see: ['process_wait', 'process_event', 'process_stop', 'tcp_poll', 'subprocess']
+    }),
+    b({
+        name: 'process_exec',
+        category: 'Time and process',
+        signatures: ['process_exec(argv, options)'],
+        params: [
+            { name: 'argv', doc: 'The program and its arguments, as strings.' },
+            { name: 'options', doc: 'As for `process_start`, but no `"pipe"` and no `pty`. All can be left out.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'This program becomes another one, in the same process.',
+        details: 'It keeps its number, and whoever waits for it gets the exit code of the other program. On Windows this program stays, waits for the other one, and ends with its exit code.',
+        returns: 'Nothing: it returns only by an error, and then nothing has changed.',
+        raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],
+        example: 'process_exec(["sort", "names.txt"], {stdout: ">sorted.txt"})',
+        runnable: false,
+        see: ['process_start', 'subprocess']
+    }),
+    b({
+        name: 'process_nice',
+        category: 'Time and process',
+        signatures: ['process_nice(pid)', 'process_nice(pid, nice)'],
+        params: [
+            { name: 'pid', doc: 'The number of a process; 0 is this one, and `-g` the process group g.' },
+            { name: 'nice', doc: 'From -20 (it goes first) to 19 (it lets all others go first). Only root may lower it.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'Tells or changes how much a process gives way to others.',
+        details: 'Not on Windows.',
+        returns: 'What it was.',
+        returnType: 'int',
+        raises: ['ValueError: there is no such process, or this user may not do that.'],
+        example: 'process_nice(0, 10)',
+        runnable: false,
+        see: ['process_start', 'process_limit']
+    }),
+    b({
+        name: 'process_limit',
+        category: 'Time and process',
+        signatures: ['process_limit(name)', 'process_limit(name, now, most)'],
+        params: [
+            { name: 'name', doc: '`"cpu_time"` in seconds, `"file_size"`, `"data"`, `"stack"`, `"core"`, `"memory"` in bytes, `"open_files"`, `"processes"` and others.' },
+            { name: 'now', doc: 'The limit from now on, or `none` for no limit.' },
+            { name: 'most', doc: 'As far as it can be raised again. Only root may raise this one.' }
+        ],
+        minArgs: 1, maxArgs: 3,
+        summary: 'Tells or changes how much this program, and those that it starts, may have of something.',
+        details: 'Not on Windows.',
+        returns: 'What it was: `[now, most]`, with `none` where there is no limit.',
+        returnType: 'list',
+        raises: ['ValueError: there is no such limit, or this user may not do that.'],
+        example: 'emit process_limit("open_files")   # → [1024, 524288]',
+        runnable: false,
+        see: ['process_nice', 'process_start']
     }),
     b({
         name: 'process_wait',
