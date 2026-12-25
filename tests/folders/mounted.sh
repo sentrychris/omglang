@@ -2,7 +2,7 @@
 # tests/folders/mounted.sh BIN DIR: folders that are mounted, compared with an ordinary disk.
 #
 # tests/folders.sh starts this as root, which mounting needs. BIN has the programs (omg-folder,
-# inmemory, calls, between, neighbours, sshd, sftp-server, ssh-keygen, mv), DIR is for files. Each line that
+# inmemory, calls, between, neighbours, window_test, sshd, sftp-server, ssh-keygen, mv), DIR is for files. Each line that
 # this prints is a check: "ok ..." or "FAILED ...".
 
 set -u
@@ -263,6 +263,9 @@ G="smb://guest@127.0.0.1:$SMB/ft-guests"
 echo open > "$D/ft-share/for all"
 is "which folders it has" "smb://root@127.0.0.1:$SMB/ft|smb://root@127.0.0.1:$SMB/ft-guests" "$("$F" shares "smb://root@127.0.0.1:$SMB" 2> /dev/null | sort | paste -sd '|')"
 is "a guest may see them too" "2" "$("$F" shares "smb://guest@127.0.0.1:$SMB" 2> /dev/null | grep -c "^smb://guest@")"
+while IFS= read -r line; do
+    case "$line" in *FAILED*) echo "FAILED ${line/: FAILED/}" ;; *) echo "ok $line" ;; esac
+done < <(SECRET="$("$D/right.sh")" timeout 100 "$BIN/window_test" "$D/window" "$F" "smb://127.0.0.1:$SMB" root 2>&1)
 is "as a guest" "/net/127.0.0.1-ft-guests open" "$("$F" open "$G" 2>&1 | xargs) $(cat "/net/127.0.0.1-ft-guests/for all")"
 "$F" close "$G"
 rm "$D/ft-share/for all"
