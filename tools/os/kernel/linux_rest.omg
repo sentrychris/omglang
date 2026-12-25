@@ -1,0 +1,352 @@
+# tools/os/kernel/linux_rest.omg
+#
+# Linux calls that programs seldom make, or that have little to do on this system
+# (raw-mode x86-64): other forms of calls that are elsewhere, attributes that files do
+# not have here, wishes about memory and processor time.
+
+alloc STATX_BASIC      := 0x7FF           # everything stat has; there is no time of creation
+alloc STATX_SIZE       := 256
+alloc AT_STATX_SYNC    := 0x6000          # how fresh the answer has to be: it always is
+alloc CLOSE_UNSHARE    := 2
+alloc CLOSE_ON_EXEC    := 4
+
+# P_FORM: the form that structs of this call have. 0 is that of the usual call.
+alloc FORM_STATX       := 1               # stat_put gives a struct statx
+alloc FORM_MICROSECONDS := 2              # utimes_want gets microseconds
+
+proc sys_statx(p, fd, upath, how, want, uat) {
+    if want < 0 or (want & 0x80000000) != 0 or (how & AT_STATX_SYNC) == AT_STATX_SYNC {
+        return 0 - EINVAL
+    }
+    __poke64(p + P_FORM, FORM_STATX)
+    alloc r := sys_fstatat(p, fd, upath, uat, how & (-1 ^ AT_STATX_SYNC))
+    __poke64(p + P_FORM, 0)
+    return r
+}
+
+# A struct statx at `to` from a struct stat at `st`.
+proc statx_from(to, st) {
+    __memset(to, 0, STATX_SIZE)
+    __poke32(to, STATX_BASIC)
+    __poke32(to + 4, __peek64(st + 56))         # block size
+    __poke32(to + 16, __peek64(st + 16))        # links
+    __poke32(to + 20, __peek32(st + 28))        # user
+    __poke32(to + 24, __peek32(st + 32))        # group
+    __poke16(to + 28, __peek32(st + 24))        # mode
+    __poke64(to + 32, __peek64(st + 8))         # number
+    __poke64(to + 40, __peek64(st + 48))        # size
+    __poke64(to + 48, __peek64(st + 64))        # blocks
+    statx_time(to + 64, st + 72)                # read
+    statx_time(to + 96, st + 104)               # changed
+    statx_time(to + 112, st + 88)               # written
+    statx_device(to + 128, __peek64(st + 40))   # the device that it is
+    return statx_device(to + 136, __peek64(st)) # and the one that it is on
+}
+
+proc statx_time(to, from) {
+    __poke64(to, __peek64(from))
+    return __poke32(to + 8, __peek64(from + 8))
+}
+
+proc statx_device(to, dev) {
+    __poke32(to, __lsr(dev, 8) & 0xFFF)
+    return __poke32(to + 4, dev & 0xFF | __lsr(dev, 12) & 0xFFF00)
+}
+
+proc sys_utimes_us(p, fd, upath, utimes) {
+    __poke64(p + P_FORM, FORM_MICROSECONDS)
+    alloc r := at_call(p, fd, 132, upath, utimes, 1)
+    __poke64(p + P_FORM, 0)
+    return r
+}
+
+proc sys_close_range(p, first, last, how) {
+    first := first & 0xFFFFFFFF
+    last := last & 0xFFFFFFFF
+    if (how & (-1 ^ (CLOSE_UNSHARE | CLOSE_ON_EXEC))) != 0 or first > last {
+        return 0 - EINVAL
+    }
+    if (how & CLOSE_UNSHARE) != 0 and prog_has_threads(p) {
+        return 0 - EINVAL                       # threads always share their descriptors
+    }
+    last := min2(last, FD_MAX - 1)
+    loop first <= last {
+        if (how & CLOSE_ON_EXEC) != 0 {
+            sys_fcntl(p, first, 2, 1)
+        } else {
+            sys_close(p, first)
+        }
+        first += 1
+    }
+    return 0
+}
+
+# readv and writev at a place, which stays as it is.
+proc sys_vector_at(p, fd, uvec, n, at, how, writing) {
+    if how != 0 {
+        return 0 - EOPNOTSUPP
+    }
+    if at < 0 or n < 0 or n > 1024 {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc total := 0
+    alloc i := 0
+    loop i < n {
+        if copy_from_user(__peek64(p + P_AS), buf, uvec + i * 16, 16) == 0 {
+            return total_or(total, 0 - EFAULT)
+        }
+        alloc len := __peek64(buf + 8)
+        alloc r := sys_move_at(p, fd, __peek64(buf), len, at + total, writing)
+        if r < 0 {
+            return total_or(total, r)
+        }
+        total += r
+        if r < len {
+            break
+        }
+        i += 1
+    }
+    return total
+}
+
+# What a program plans to do with a file. The kernel keeps files in memory as long as
+# there is room, whatever it says.
+proc sys_fadvise(p, fd, advice) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
+        return 0 - ESPIPE
+    }
+    advice := to_int(advice)
+    if advice < 0 or advice > 5 {
+        return 0 - EINVAL
+    }
+    return 0
+}
+
+# Files have no extended attributes. `what` is 0 for a list of them, which is empty.
+proc sys_xattr(p, upath, last, what) {
+    alloc how := 0
+    if last == 0 { how := AT_NOFOLLOW }
+    alloc r := sys_faccessat(p, AT_FDCWD, upath, 0, how)
+    if r == 0 and what != 0 { r := 0 - EOPNOTSUPP }
+    return r
+}
+
+proc sys_fxattr(p, fd, what) {
+    if fd_ptr(p, fd) == 0 {
+        return 0 - EBADF
+    }
+    if what != 0 {
+        return 0 - EOPNOTSUPP
+    }
+    return 0
+}
+
+# === Memory =================================================================
+
+# The program does not want to wait for this memory later. It gets all of it now, and
+# memory is never written to a disk to make room.
+proc sys_mlock(p, start, size, how) {
+    if (how & (-2)) != 0 {
+        return 0 - EINVAL
+    }
+    alloc end := (start + size + 4095) & (-4096)
+    start := start & (-4096)
+    if end == start {
+        return 0
+    }
+    if size < 0 or as_range_ok(start, end) == 0 {
+        return 0 - ENOMEM
+    }
+    loop start < end and __peek64(p + P_KILL) == 0 {
+        if (how & 1) == 0 {
+            if uvm_bring(__peek64(p + P_AS), start, UVM_READ) == 0 {
+                return 0 - ENOMEM
+            }
+        }
+        start += PAGE_SIZE
+    }
+    return 0
+}
+
+# One byte for each page: whether it is in memory.
+proc sys_mincore(p, start, size, uvec) {
+    if (start & 4095) != 0 {
+        return 0 - EINVAL
+    }
+    alloc pages := (size + 4095) >> 12
+    if size < 0 or (pages > 0 and as_range_ok(start, start + (pages << 12)) == 0) {
+        return 0 - ENOMEM
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc i := 0
+    loop i < pages {
+        alloc n := 0
+        loop n < PAGE_SIZE and i + n < pages {
+            alloc va := start + ((i + n) << 12)
+            alloc flags := hal_irq_save()
+            alloc known := as_find(space, va) != 0
+            __poke8(buf + n, uvm_there(space, va, UVM_READ) != 0)
+            hal_irq_restore(flags)
+            if known == 0 {
+                return 0 - ENOMEM
+            }
+            n += 1
+        }
+        if copy_to_user(space, uvec + i, buf, n) == 0 {
+            return 0 - EFAULT
+        }
+        i += n
+    }
+    return 0
+}
+
+# All cores that run threads of this program see its memory in the same state after
+# this. Only this kind is there, and what a program asks before it.
+proc sys_membarrier(p, command, flags) {
+    command := to_int(command)
+    if flags != 0 {
+        return 0 - EINVAL
+    }
+    if command == 0 {
+        return 8 | 16
+    }
+    if command == 8 {
+        as_forget(__peek64(p + P_AS))
+        return 0
+    }
+    if command == 16 {
+        return 0
+    }
+    return 0 - EINVAL
+}
+
+# === Processor Time =========================================================
+
+# All programs take turns. There are no others, so nothing else can be chosen.
+proc sched_plain(policy) {
+    return policy == 0 or policy == 3 or policy == 5
+}
+
+proc sys_sched(p, nr, a, b, c) {
+    a := to_int(a)
+    if nr == 146 or nr == 147 {                 # the highest and the lowest priority of a kind
+        if a == 1 or a == 2 {
+            if nr == 146 { return 99 }
+            return 1
+        }
+        if sched_plain(a) {
+            return 0
+        }
+        return 0 - EINVAL
+    }
+    if a < 0 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc known := a == 0 or thread_find(a) != 0
+    hal_irq_restore(flags)
+    if known == 0 {
+        return 0 - ESRCH
+    }
+    if nr == 145 {
+        return 0
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if nr == 143 {
+        __poke32(buf, 0)
+        if copy_to_user(__peek64(p + P_AS), b, buf, 4) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    if nr == 148 {                              # a turn has two ticks
+        __poke64(buf, 0)
+        __poke64(buf + 8, 20_000_000)
+        if copy_to_user(__peek64(p + P_AS), b, buf, 16) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    alloc policy := 0
+    if nr == 144 {
+        policy := to_int(b) & (-1 ^ 0x40000000) # SCHED_RESET_ON_FORK
+        b := c
+    }
+    if copy_from_user(__peek64(p + P_AS), buf, b, 4) == 0 {
+        return 0 - EFAULT
+    }
+    if policy == 1 or policy == 2 {
+        return 0 - EPERM
+    }
+    if sched_plain(policy) == 0 or __peek32(buf) != 0 {
+        return 0 - EINVAL
+    }
+    return 0
+}
+
+# === Dispatch ===============================================================
+
+proc syscall_rest(p, nr, a, b, c, r10, r8, r9) {
+    if nr == 27  { return sys_mincore(p, a, b, c) }
+    if nr == 135 {                              # personality: 0 is the only one
+        if a == 0 or (a & 0xFFFFFFFF) == 0xFFFFFFFF { return 0 }
+        return 0 - EINVAL
+    }
+    if nr >= 142 and nr <= 148 { return sys_sched(p, nr, a, b, c) }
+    if nr == 149 { return sys_mlock(p, a, b, 0) }
+    if nr == 150 { return sys_mlock(p, a, b, 1) }
+    if nr == 151 {                              # mlockall: 1 what is there, 2 what will be, 4 later
+        if a < 1 or a > 7 or a == 4 { return 0 - EINVAL }
+        return 0
+    }
+    if nr == 152 { return 0 }
+    if nr == 187 or nr == 221 {
+        if nr == 187 { r10 := 3 }
+        return sys_fadvise(p, a, r10)
+    }
+    if nr >= 188 and nr <= 199 {                # set, get, list, remove: a path, a link, a descriptor
+        alloc kind := (nr - 188) % 3
+        if kind == 2 { return sys_fxattr(p, a, (nr - 188) // 3 != 2) }
+        return sys_xattr(p, a, kind == 0, (nr - 188) // 3 != 2)
+    }
+    if nr == 235 { return sys_utimes_us(p, AT_FDCWD, a, b) }
+    if nr == 261 { return sys_utimes_us(p, a, b, c) }
+    if nr == 277 { return sys_fsync(p, a) }                     # sync_file_range
+    if nr == 282 { return sys_signalfd(p, a, b, c, 0) }
+    if nr == 285 { return 0 - EOPNOTSUPP }                      # fallocate
+    if nr == 295 or nr == 296 { return sys_vector_at(p, a, b, to_int(c), r10, 0, rest_way(nr == 296)) }
+    if nr == 327 or nr == 328 {
+        if r10 == -1 and r9 == 0 { return sys_vector(p, a, b, to_int(c), nr == 328) }
+        return sys_vector_at(p, a, b, to_int(c), r10, r9, rest_way(nr == 328))
+    }
+    if nr == 324 { return sys_membarrier(p, a, b) }
+    if nr == 325 {                              # mlock2: 1 is to wait until the memory is used
+        if (c & (-2)) != 0 { return 0 - EINVAL }
+        return sys_mlock(p, a, b, c)
+    }
+    if nr == 332 { return sys_statx(p, a, b, c, r10, r8) }
+    if nr == 334 or nr == 435 or nr == 437 {    # programs have another way for these
+        return 0 - ENOSYS
+    }
+    if nr == 436 { return sys_close_range(p, a, b, c) }
+    if nr == 452 {                              # fchmodat2
+        if r10 == AT_NOFOLLOW { return 0 - EOPNOTSUPP }
+        if r10 != 0 { return 0 - EINVAL }
+        return at_call(p, a, 90, b, c, 0)
+    }
+    return syscall_net(p, nr, a, b, c, r10, r8, r9)
+}
+
+proc rest_way(writes) {
+    if writes {
+        return OF_WRITE
+    }
+    return OF_READ
+}
