@@ -2362,7 +2362,7 @@ static Value omg_builtin_bytes_copy(Value src, Value from, Value dst, Value to, 
 typedef struct {
     char *key;          /* owned, NUL-terminated; NULL marks a hole */
     size_t klen;
-    uint32_t hash;      /* FNV-1a of the key */
+    uint64_t hash;      /* see omg_str_hash_n */
     Value val;
 } OmgDictEntry;
 
@@ -2379,8 +2379,36 @@ typedef struct OmgDict {
     uint8_t has_class;  /* a key "__class__" has been stored: perhaps an object */
 } OmgDict;
 
-/* FNV-1a 32-bit over explicit byte length (NUL-safe). */
-static inline uint32_t omg_str_hash_n(const char *s, size_t len) {
+/* The hash of a key. A text that is a whole number, written as `"" + n`
+ * writes it, has n itself for a hash, with one bit more: no other text has
+ * the same, so whoever looks for a number in a dict needs no text. All
+ * others have FNV-1a of their bytes, 32 bits, NULs included. */
+#define OMG_HASH_NUMBER ((uint64_t)1 << 62)
+
+/* The hash of the number n, or 0 for one of more than 18 characters. */
+static inline uint64_t omg_number_hash(int64_t n) {
+    if (n >= 1000000000000000000 || n <= -100000000000000000) return 0;
+    return ((uint64_t)n & (OMG_HASH_NUMBER - 1)) | OMG_HASH_NUMBER;
+}
+
+/* The hash of a text that is a whole number, or 0. */
+static uint64_t omg_digits_hash(const char *s, size_t len) {
+    size_t minus = len > 0 && s[0] == '-';
+    if (len > 18 || len == minus) return 0;
+    if (s[minus] == '0' && len > 1) return 0;
+    int64_t v = 0;
+    for (size_t i = minus; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10 + (s[i] - '0');
+    }
+    return omg_number_hash(minus ? -v : v);
+}
+
+static inline uint64_t omg_str_hash_n(const char *s, size_t len) {
+    if (len > 0 && (unsigned char)s[0] <= '9') {
+        uint64_t number = omg_digits_hash(s, len);
+        if (number) return number;
+    }
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < len; i++) {
         h ^= (unsigned char)s[i];
@@ -2667,20 +2695,32 @@ OMG_NOINLINE static void omg_collect(void) {
     omg_big_limit = omg_big_bytes + (more < OMG_BIG_FIRST ? OMG_BIG_FIRST : more);
 }
 
-static inline int omg_dict_entry_is(const OmgDictEntry *e, const char *key, size_t klen, uint32_t h) {
-    return e->hash == h && e->klen == klen && e->key &&
-           (klen == 0 || memcmp(e->key, key, klen) == 0);
+/* Is the key of an entry this one? For a number the hash says it all, and
+ * `key` can be NULL. */
+static inline int omg_dict_entry_is(const OmgDictEntry *e, const char *key, size_t klen, uint64_t h) {
+    if (e->hash != h || !e->key) return 0;
+    return h >= OMG_HASH_NUMBER || (e->klen == klen && (klen == 0 || memcmp(e->key, key, klen) == 0));
+}
+
+/* An entry is in the index where the lowest bits of its hash say, so numbers
+ * that follow each other are next to each other. If that place is taken, it
+ * is at the first free one from where all the bits of the hash together say. */
+static inline uint32_t omg_second_place(uint64_t h) {
+    return (uint32_t)(h * 2177342782468422677u >> 32);
 }
 
 /* The number of the entry for a key whose hash is known, or -1. */
-static int omg_dict_find_nh(OmgDict *d, const char *key, size_t klen, uint32_t h) {
+static int omg_dict_find_nh(OmgDict *d, const char *key, size_t klen, uint64_t h) {
     if (!d->index) {
         for (int i = 0; i < d->used; i++) {
             if (omg_dict_entry_is(&d->entries[i], key, klen, h)) return i;
         }
         return -1;
     }
-    for (uint32_t i = h & d->mask; d->index[i]; i = (i + 1) & d->mask) {
+    uint32_t first = d->index[h & d->mask];
+    if (!first) return -1;
+    if (omg_dict_entry_is(&d->entries[first - 1], key, klen, h)) return (int)(first - 1);
+    for (uint32_t i = omg_second_place(h) & d->mask; d->index[i]; i = (i + 1) & d->mask) {
         int at = (int)(d->index[i] - 1);
         if (omg_dict_entry_is(&d->entries[at], key, klen, h)) return at;
     }
@@ -2691,9 +2731,25 @@ static int omg_dict_find_n(OmgDict *d, const char *key, size_t klen) {
     return omg_dict_find_nh(d, key, klen, omg_str_hash_n(key, klen));
 }
 
+/* The same for a key of any kind. */
+static int omg_dict_find_val(OmgDict *d, Value key) {
+    uint64_t h = key.tag == OMG_INT ? omg_number_hash(key.v.i) : 0;
+    if (h) return omg_dict_find_nh(d, NULL, 0, h);
+    char buf[64];
+    size_t klen = 0;
+    const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
+    int at = omg_dict_find_n(d, k, klen);
+    omg_bytes_done(key, k);
+    return at;
+}
+
 static void omg_dict_index_add(OmgDict *d, int at) {
-    uint32_t i = d->entries[at].hash & d->mask;
-    while (d->index[i]) i = (i + 1) & d->mask;
+    uint64_t h = d->entries[at].hash;
+    uint32_t i = h & d->mask;
+    if (d->index[i]) {
+        i = omg_second_place(h) & d->mask;
+        while (d->index[i]) i = (i + 1) & d->mask;
+    }
     d->index[i] = (uint32_t)at + 1;
 }
 
@@ -2727,8 +2783,8 @@ static void omg_dict_refit(OmgDict *d) {
     for (int i = 0; i < n; i++) omg_dict_index_add(d, i);
 }
 
-static void omg_dict_set_nh(OmgDict *d, const char *key, size_t klen, uint32_t h, Value v) {
-    int idx = omg_dict_find_nh(d, key, klen, h);
+/* Store under a key whose entry is number idx, or -1 for a new one. */
+static void omg_dict_put(OmgDict *d, int idx, const char *key, size_t klen, uint64_t h, Value v) {
     if (idx >= 0) {
         if (d->frozen) {
             omg_panic("FrozenWriteError", "Imported modules are read-only");
@@ -2757,6 +2813,10 @@ static void omg_dict_set_nh(OmgDict *d, const char *key, size_t klen, uint32_t h
     if (h == OMG_HASH_CLASS) d->has_class = 1;
 }
 
+static void omg_dict_set_nh(OmgDict *d, const char *key, size_t klen, uint64_t h, Value v) {
+    omg_dict_put(d, omg_dict_find_nh(d, key, klen, h), key, klen, h, v);
+}
+
 static void omg_dict_set_n(OmgDict *d, const char *key, size_t klen, Value v) {
     omg_dict_set_nh(d, key, klen, omg_str_hash_n(key, klen), v);
 }
@@ -2768,6 +2828,13 @@ static void omg_dict_set(OmgDict *d, const char *key, Value v) {
 static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
     char buf[64];
     size_t klen = 0;
+    uint64_t h = key.tag == OMG_INT ? omg_number_hash(key.v.i) : 0;
+    if (h) {
+        int idx = omg_dict_find_nh(d, NULL, 0, h);
+        if (idx < 0) klen = omg_int_text(buf, key.v.i);
+        omg_dict_put(d, idx, buf, klen, h, v);
+        return;
+    }
     const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
     omg_dict_set_n(d, k, klen, v);
     omg_bytes_done(key, k);
@@ -2798,7 +2865,7 @@ OMG_NOINLINE static Value omg_dict_build(Value *kv, int n) {
  * omg_method_of. */
 
 /* The method of an object: its class keeps the reference. Or NULL. */
-static OmgClosure *omg_method_of(OmgDict *d, const char *key, size_t klen, uint32_t h) {
+static OmgClosure *omg_method_of(OmgDict *d, const char *key, size_t klen, uint64_t h) {
     if (!d->has_class) return NULL;
     int i = omg_dict_find_nh(d, "__class__", 9, OMG_HASH_CLASS);
     if (i < 0 || d->entries[i].val.tag != OMG_DICT) return NULL;
@@ -2856,7 +2923,7 @@ static Value omg_builtin_method_self(Value p) {
     return p.v.c->captured[0];
 }
 
-static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint32_t h) {
+static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint64_t h) {
     int idx = omg_dict_find_nh(d, key, klen, h);
     if (idx < 0) {
         OmgClosure *m = omg_method_of(d, key, klen, h);
@@ -2952,10 +3019,14 @@ static Value omg_has_key(Value v, Value k) {
         r.v.b = 0;
         return r;
     }
+    if (k.tag == OMG_INT) {
+        r.v.b = omg_dict_find_val(v.v.d, k) >= 0;
+        if (r.v.b || !v.v.d->has_class) return r;
+    }
     char kbuf[64];
     size_t klen = 0;
     const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
-    uint32_t h = omg_str_hash_n(ks, klen);
+    uint64_t h = omg_str_hash_n(ks, klen);
     r.v.b = (omg_dict_find_nh(v.v.d, ks, klen, h) >= 0 || omg_method_of(v.v.d, ks, klen, h)) ? 1 : 0;
     omg_bytes_done(k, ks);
     return r;
@@ -3082,11 +3153,7 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
     if (dict->frozen) {
         omg_panic("FrozenWriteError", "Cannot delete from a frozen dict");
     }
-    char kbuf[64];
-    size_t klen = 0;
-    const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
-    int idx = omg_dict_find_n(dict, ks, klen);
-    omg_bytes_done(k, ks);
+    int idx = omg_dict_find_val(dict, k);
     if (idx < 0) {
         return omg_bool(0);
     }
@@ -3650,6 +3717,13 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
     if (base.tag == OMG_DICT) {
         char buf[64];
         size_t klen = 0;
+        if (idx.tag == OMG_INT) {
+            int at = omg_dict_find_val(base.v.d, idx);
+            if (at >= 0) {
+                omg_inc(base.v.d->entries[at].val);
+                return base.v.d->entries[at].val;
+            }
+        }
         const char *k = omg_value_to_bytes(idx, buf, sizeof(buf), &klen);
         Value found = omg_dict_get_n(base.v.d, k, klen);
         omg_bytes_done(idx, k);
@@ -3770,7 +3844,7 @@ static inline void omg_store_index(Value base, Value idx, Value v) {
 
 /* ATTR / STORE_ATTR — only meaningful on dicts. The compiler knows the
  * name, so it passes the length and the hash. */
-static Value omg_attr_nh(Value base, const char *name, size_t klen, uint32_t h) {
+static Value omg_attr_nh(Value base, const char *name, size_t klen, uint64_t h) {
     if (base.tag == OMG_DICT) return omg_dict_get_nh(base.v.d, name, klen, h);
     omg_panicf("TypeError", "%s has no attribute '%s'",
                base.tag == OMG_STR ? "string" : "value", name);
@@ -3779,12 +3853,12 @@ static Value omg_attr_nh(Value base, const char *name, size_t klen, uint32_t h) 
 
 /* What `base.name(...)` calls with base as its first argument, or NULL
  * when that is not a method (then the value of the field is called). */
-static inline OmgClosure *omg_find_method(Value base, const char *name, size_t klen, uint32_t h) {
+static inline OmgClosure *omg_find_method(Value base, const char *name, size_t klen, uint64_t h) {
     if (base.tag != OMG_DICT || omg_dict_find_nh(base.v.d, name, klen, h) >= 0) return NULL;
     return omg_method_of(base.v.d, name, klen, h);
 }
 
-static void omg_store_attr_nh(Value base, const char *name, size_t klen, uint32_t h, Value v) {
+static void omg_store_attr_nh(Value base, const char *name, size_t klen, uint64_t h, Value v) {
     if (base.tag == OMG_DICT) {
         omg_dict_set_nh(base.v.d, name, klen, h, v);
         return;

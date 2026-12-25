@@ -910,10 +910,57 @@ proc rt_str_from_c(p) {
     return rt_str_from(p, n)
 }
 
+# The hash of a text, kept in it once it is known. One that is a whole
+# number, written as `"" + n` writes it, has n itself for a hash, with one bit
+# more: no other text has the same, so whoever looks for a number in a dict
+# needs no text. All others have FNV-1a of their bytes, 32 bits, and bit 32 set.
+alloc HASH_NUMBER := 4611686018427387904       # set in the hash of a number
+alloc MOST_NUMBER := 1000000000000000000       # with 18 characters or fewer
+alloc LEAST_NUMBER := -100000000000000000
+
+proc rt_number_hash(n) {
+    if n >= MOST_NUMBER or n <= LEAST_NUMBER {
+        return 0
+    }
+    return (n & (HASH_NUMBER - 1)) | HASH_NUMBER
+}
+
+# The hash of n bytes that are a whole number, or 0.
+proc rt_digits_hash(p, n) {
+    alloc c := __peek8(p)
+    alloc minus := c == 45
+    if minus {
+        p := p + 1
+        n := n - 1
+        c := __peek8(p)
+    }
+    if n < 1 or (c == 48 and (n > 1 or minus)) {
+        return 0
+    }
+    alloc v := 0
+    alloc end := p + n
+    loop p < end {
+        c := __peek8(p)
+        if c < 48 or c > 57 {
+            return 0
+        }
+        v := v * 10 + c - 48
+        p := p + 1
+    }
+    return rt_number_hash(minus ? 0 - v : v)
+}
+
 proc rt_str_hash(s) {
     alloc h := __peek64(s + S_HASH)
     if h != 0 {
         return h
+    }
+    if __peek8(s + S_DATA) <= 57 and __peek64(s + S_BYTES) <= 18 {
+        h := rt_digits_hash(s + S_DATA, __peek64(s + S_BYTES))
+        if h != 0 {
+            __poke64(s + S_HASH, h)
+            return h
+        }
     }
     h := 2166136261
     alloc p := s + S_DATA
@@ -1070,8 +1117,6 @@ proc rt_str_offset(s, idx) {
 }
 
 alloc rt_digits_end := 0       # where the last digit goes in the room for them
-alloc rt_key_str := 0          # rt_int_key's string
-alloc rt_key_int := 0          # and what it says, 0 for nothing yet
 
 # Write the digits of n, and a minus, to the room for them, where nothing
 # but zeros follows. Returns where they start.
@@ -1108,8 +1153,6 @@ proc rt_chars_init() {
     alloc room := rt_alloc(64)
     __memset(room, 0, 64)
     rt_digits_end := room + 24
-    rt_key_str := rt_str_alloc(24)
-    __poke64(rt_key_str, IMMORTAL)
     rt_chars := rt_alloc(1024)
     alloc i := 0
     loop i < 128 {
@@ -1237,42 +1280,6 @@ proc rt_int_to_str(n) {
         i := i + 8
     }
     return s
-}
-
-# The text of n to look something up with, hash and all: always the same
-# string, which the next call writes over. Nothing may keep it.
-proc rt_int_key(n) {
-    if n >= 0 and n < 10 {
-        return rt_char_str(48 + n)
-    }
-    alloc s := rt_key_str
-    if n == rt_key_int {
-        # has_key(d, n) and then d[n], as often as not
-        return s
-    }
-    rt_key_int := n
-    alloc from := rt_digits(n)
-    alloc len := rt_digits_end - from
-    __poke64(s + S_CHARS, len)
-    __poke64(s + S_BYTES, len)
-    __poke64(s + S_DATA, __peek64(from))
-    __poke64(s + S_DATA + 8, __peek64(from + 8))
-    __poke64(s + S_DATA + 16, __peek64(from + 16))
-    __poke64(s + S_HASH, 0)
-    rt_str_hash(s)
-    return s
-}
-
-# The text to look up a key of any kind with, for rt_key_done afterwards.
-proc rt_key_text(tag, v) {
-    return tag == T_INT ? rt_int_key(v) : rt_to_str(tag, v)
-}
-
-proc rt_key_done(key) {
-    if key != rt_key_str {
-        rt_drop(T_STR, key)
-    }
-    return 0
 }
 
 # Append the text of any value, as `emit` and string concatenation show
@@ -2568,7 +2575,44 @@ proc rt_dict_empty() {
     return rt_dict_new()
 }
 
-# The entry for `key` (a string with hash h), or 0.
+# The entry for a key that is no text, or 0.
+proc rt_dict_lookup(d, tag, k) {
+    if tag == T_INT {
+        alloc h := rt_number_hash(k)
+        if h != 0 {
+            return rt_dict_find(d, 0, h)
+        }
+    }
+    alloc key := rt_to_str(tag, k)
+    alloc e := rt_dict_find(d, key, rt_str_hash(key))
+    rt_drop(T_STR, key)
+    return e
+}
+
+# The index of a dict has the numbers of its entries, from 1 on, and 0 where
+# there is none. An entry is at the place that the lowest bits of its hash
+# say, so numbers that follow each other are next to each other. If that is
+# taken, it is at the first free place from the one that all the bits of the
+# hash say together.
+proc rt_second_place(h) {
+    return (h * 2177342782468422677 >> 32) & 4294967295
+}
+
+# Put entry number n, whose hash is h, into an index.
+proc rt_index_put(index, mask, h, n) {
+    alloc i := h & mask
+    if __peek32(index + i * 4) != 0 {
+        i := rt_second_place(h) & mask
+        loop __peek32(index + i * 4) != 0 {
+            i := (i + 1) & mask
+        }
+    }
+    __poke32(index + i * 4, n)
+    return 0
+}
+
+# The entry for `key` (a string with hash h), or 0. A number needs its hash
+# alone.
 proc rt_dict_find(d, key, h) {
     alloc entries := __peek64(d + D_ENTRIES)
     alloc index := __peek64(d + D_INDEX)
@@ -2577,7 +2621,7 @@ proc rt_dict_find(d, key, h) {
         alloc end := entries + __peek64(d + D_LEN) * 32
         loop e < end {
             if __peek64(e + 8) == h {
-                if __peek64(e) == key {
+                if __peek64(e) == key or h >= HASH_NUMBER {
                     return e
                 }
                 if rt_str_eq(__peek64(e), key) {
@@ -2589,15 +2633,28 @@ proc rt_dict_find(d, key, h) {
         return 0
     }
     alloc mask := __peek64(d + D_MASK)
-    alloc i := h & mask
+    alloc slot := __peek32(index + (h & mask) * 4)
+    if slot == 0 {
+        return 0
+    }
+    alloc first := entries + (slot - 1) * 32
+    if __peek64(first + 8) == h {
+        if __peek64(first) == key or h >= HASH_NUMBER {
+            return first
+        }
+        if rt_str_eq(__peek64(first), key) {
+            return first
+        }
+    }
+    alloc i := rt_second_place(h) & mask
     loop true {
-        alloc slot := __peek32(index + i * 4)
+        slot := __peek32(index + i * 4)
         if slot == 0 {
             return 0
         }
         alloc e := entries + (slot - 1) * 32
         if __peek64(e + 8) == h {
-            if __peek64(e) == key {
+            if __peek64(e) == key or h >= HASH_NUMBER {
                 return e
             }
             if rt_str_eq(__peek64(e), key) {
@@ -2658,12 +2715,8 @@ proc rt_dict_resize(d, cap) {
     alloc mask := size - 1
     alloc k := 0
     loop k < n {
-        alloc i := __peek64(entries + k * 32 + 8) & mask
-        loop __peek32(index + i * 4) != 0 {
-            i := (i + 1) & mask
-        }
         k := k + 1
-        __poke32(index + i * 4, k)
+        rt_index_put(index, mask, __peek64(entries + k * 32 - 24), k)
     }
     __poke64(d + D_INDEX, index)
     __poke64(d + D_MASK, mask)
@@ -2721,12 +2774,7 @@ proc rt_dict_add(d, key, h, tag, v) {
     }
     alloc index := __peek64(d + D_INDEX)
     if index != 0 {
-        alloc mask := __peek64(d + D_MASK)
-        alloc i := h & mask
-        loop __peek32(index + i * 4) != 0 {
-            i := (i + 1) & mask
-        }
-        __poke32(index + i * 4, n + 1)
+        rt_index_put(index, __peek64(d + D_MASK), h, n + 1)
     }
     return 0
 }
@@ -2781,17 +2829,18 @@ proc rt_dict_store(d, ktag, k, tag, v) {
         return rt_dict_put(d, k, tag, v)
     }
     if ktag == T_INT {
-        alloc known := rt_int_key(k)
-        alloc h := rt_str_hash(known)
-        alloc e := rt_dict_find(d, known, h)
-        if e != 0 {
-            return rt_entry_put(e, tag, v)
+        alloc h := rt_number_hash(k)
+        if h != 0 {
+            alloc e := rt_dict_find(d, 0, h)
+            if e != 0 {
+                return rt_entry_put(e, tag, v)
+            }
+            alloc fresh := rt_int_to_str(k)
+            __poke64(fresh + S_HASH, h)
+            rt_dict_add(d, fresh, h, tag, v)
+            rt_drop(T_STR, fresh)
+            return 0
         }
-        alloc fresh := rt_int_to_str(k)
-        __poke64(fresh + S_HASH, h)
-        rt_dict_add(d, fresh, h, tag, v)
-        rt_drop(T_STR, fresh)
-        return 0
     }
     alloc key := rt_to_str(ktag, k)
     rt_dict_put(d, key, tag, v)
@@ -3450,16 +3499,14 @@ proc rt_index(bt, base, it, idx) {
         if it == T_STR {
             return rt_dict_get(base, idx)
         }
-        alloc key := rt_key_text(it, idx)
-        alloc h := rt_str_hash(key)
-        alloc e := rt_dict_find(base, key, h)
+        alloc e := rt_dict_lookup(base, it, idx)
         if e == 0 {
-            alloc m := rt_method_of(base, key, h)
+            alloc key := rt_to_str(it, idx)
+            alloc m := rt_method_of(base, key, rt_str_hash(key))
             alloc text := m == 0 ? rt_key_missing(key) : 0
-            rt_key_done(key)
+            rt_drop(T_STR, key)
             return m == 0 ? rt_throw("KeyError", text) : rt_bind(base, m)
         }
-        rt_key_done(key)
         alloc t := __peek64(e + 24)
         alloc v := __peek64(e + 16)
         if t >= T_STR {
