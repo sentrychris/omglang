@@ -1,0 +1,953 @@
+# tools/os/kernel/maps.omg
+#
+# Files in the memory of programs (mmap), and memory that programs share.
+#
+# An area can show a file (AREA_FILE). A page of it is one that the file has in
+# memory anyway (fs.omg), and gets there when it is touched. There are two kinds:
+#
+#   private   The program sees the file, and a page that it writes to becomes one
+#             of its own. The file never learns of it.
+#   shared    What the program writes is written to the file, and everybody sees
+#             it at once: those that have the file in memory too, and read().
+#
+# For the second kind the file must have one page for each block and keep it: it is
+# pinned (of_pin). A page that the disk does not have yet is marked in the file, as
+# after write(). A program can only write to a page that is marked: at first it is
+# read-only, the first write is a fault that marks it (map_page_now), and before the
+# file is written to the disk all its pages are read-only again (maps_protect).
+#
+# So another program can change what is in the tables of this one, and that needs
+# order:
+#
+#   * The lock of the filesystem is held for every change to the areas of a program
+#     that has such an area, and to its pages there.
+#   * A core that runs the program may remember the old state. maps_walk has it
+#     forget that before a page gets another use (core_forget).
+#   * The kernel uses the address of such a page only as long as interrupts are off
+#     (uvm_there), because maps_walk waits for the kernel lock before it goes on.
+
+alloc PTE_FILE         := 0x200                   # the page is the file's, not a copy
+
+alloc maps_first       := 0                       # programs' memory that has such areas
+alloc maps_none        := 0                       # the volume of what is not on any disk
+
+alloc MAP_NEAR         := 16                      # pages that one fault can bring
+
+# === The Lock ===============================================================
+
+# Before changing the areas of a program. The result is for maps_done.
+proc maps_enter(space) {
+    if __peek64(space + AS_FILES) == 0 {
+        return 0
+    }
+    fs_enter()
+    return 1
+}
+
+proc maps_done(held) {
+    if held != 0 { fs_leave() }
+    return 0
+}
+
+# === Areas and Their Files ==================================================
+
+# One more area of `space` shows file f. The lock is held for this and all that
+# follows.
+proc map_hold(space, f, flags) {
+    __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+    __poke64(f + OF_MAPS, __peek64(f + OF_MAPS) + 1)
+    if (flags & AREA_SHARED) != 0 { __poke64(f + OF_SHARED, __peek64(f + OF_SHARED) + 1) }
+    if __peek64(space + AS_FILES) == 0 {
+        __poke64(space + AS_NEXT, maps_first)
+        maps_first := space
+    }
+    __poke64(space + AS_FILES, __peek64(space + AS_FILES) + 1)
+    return 0
+}
+
+# And one less. Its pages are out of the tables already.
+proc map_drop(space, f, flags) {
+    alloc left := __peek64(space + AS_FILES) - 1
+    __poke64(space + AS_FILES, left)
+    if left == 0 {
+        alloc at := maps_first
+        if at == space {
+            maps_first := __peek64(space + AS_NEXT)
+        } else {
+            loop __peek64(at + AS_NEXT) != space {
+                at := __peek64(at + AS_NEXT)
+            }
+            __poke64(at + AS_NEXT, __peek64(space + AS_NEXT))
+        }
+    }
+    __poke64(f + OF_MAPS, __peek64(f + OF_MAPS) - 1)
+    if (flags & AREA_SHARED) != 0 {
+        of_clear_tail(f)
+        alloc shared := __peek64(f + OF_SHARED) - 1
+        __poke64(f + OF_SHARED, shared)
+        if shared == 0 { of_unpin(f) }
+    }
+    return of_put(f)
+}
+
+# The program is about to give all its memory back.
+proc maps_leave(space) {
+    if __peek64(space + AS_FILES) == 0 {
+        return 0
+    }
+    fs_enter()
+    alloc i := 0
+    loop i < __peek64(space + AS_NAREAS) {
+        alloc a := as_area(space, i)
+        if __peek64(a + AREA_FILE) != 0 {
+            as_unmap_now(space, __peek64(a + AREA_START), __peek64(a + AREA_END))
+        } else {
+            i += 1
+        }
+    }
+    return fs_leave()
+}
+
+# Show file f from byte `off` on in [start, end), where nothing is. Returns 1, or 0
+# if there are too many areas.
+proc map_add(space, start, end, flags, f, off) {
+    alloc n := __peek64(space + AS_NAREAS)
+    alloc at := 0
+    loop at < n and __peek64(as_area(space, at) + AREA_START) < start {
+        at += 1
+    }
+    if as_insert_at(space, at, start, end, flags) == 0 {
+        return 0
+    }
+    alloc a := as_area(space, at)
+    __poke64(a + AREA_FILE, f)
+    __poke64(a + AREA_OFF, off)
+    map_hold(space, f, flags)
+    __poke64(space + AS_BYTES, __peek64(space + AS_BYTES) + end - start)
+    as_join(space)
+    return 1
+}
+
+# === Pages ==================================================================
+
+# What as_page does where an area shows a file.
+proc map_page(space, a, page, how) {
+    if (__get_rflags() & 0x200) == 0 {
+        alloc there := uvm_there(space, page, how)
+        __poke64(space + AS_OOM, there == 0)
+        return there
+    }
+    fs_enter()
+    alloc mem := map_page_now(space, a, page, how)
+    fs_leave()
+    return mem
+}
+
+alloc MAP_BEHIND       := 1                       # behind the end of the file
+
+proc map_failed(space, err) {
+    if err == 0 - ENOMEM {
+        __poke64(space + AS_OOM, 1)
+    } else {
+        __poke64(space + AS_BUS, err)
+    }
+    return 0
+}
+
+# The page of block i of a file that programs share, or an error.
+proc map_shared_page(f, i, how) {
+    alloc mem := of_pin(f, i)
+    if how != UVM_WRITE or (mem < 0 and mem > -4096) {
+        return mem
+    }
+    # Not more changed pages than can be written to the disk in one go.
+    if __peek64(f + OF_DIRTY) >= max2(OF_DIRTY_MAX, pmm_total_pages // 16) {
+        alloc wrote := of_write_pages(f)
+        if wrote != 0 {
+            return wrote
+        }
+        mem := of_pin(f, i)
+        if mem < 0 and mem > -4096 {
+            return mem
+        }
+    }
+    return of_page(f, i, 1)
+}
+
+proc map_page_now(space, a, page, how) {
+    alloc flags := __peek64(a + AREA_FLAGS)
+    alloc f := __peek64(a + AREA_FILE)
+    alloc shared := flags & AREA_SHARED
+    alloc pte := as_pte(space, page)
+    alloc e := 0
+    if pte != 0 { e := __peek64(pte) }
+    if (e & PTE_P) != 0 {
+        if how != UVM_WRITE or (e & PTE_W) != 0 {
+            return phys_to_virt(e & PTE_ADDR_MASK)
+        }
+        if (e & PTE_FILE) == 0 {
+            return as_own_page(space, page, pte, e)
+        }
+    }
+    if pmm_free_pages < UVM_KEEP_FREE {
+        return map_failed(space, 0 - ENOMEM)
+    }
+    alloc v := __peek64(f + OF_VOL)
+    alloc at := page - __peek64(a + AREA_START) + __peek64(a + AREA_OFF)
+    if at >= __peek64(f + OF_LEN) {
+        return map_failed(space, MAP_BEHIND)
+    }
+    if __peek64(v + V_DEAD) != 0 {
+        return map_failed(space, 0 - EIO)
+    }
+    alloc i := __lsr(at, 12)
+    alloc copy := 0                             # 1: `mem` is for this program alone
+    alloc mem := 0
+    if __peek64(v + V_KIND) == VOL_FAT {
+        mem := map_copy_fat(f, at)
+        copy := 1
+    } elif shared != 0 {
+        mem := map_shared_page(f, i, how)
+        if mem == 0 - ENOSPC and fs_squeeze(v) != 0 { mem := map_shared_page(f, i, how) }
+    } else {
+        mem := of_page(f, i, 0)
+        if mem >= 0 or mem <= -4096 {
+            alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+            if how == UVM_WRITE or (__peek64(rec + REC_PAGE) & REC_PINNED) != 0 {
+                alloc own := pmm_alloc_page()
+                if own != 0 { __memcpy(own, mem, PAGE_SIZE) }
+                mem := own
+                copy := 1
+            }
+        }
+    }
+    if mem == 0 { mem := 0 - ENOMEM }
+    if mem < 0 and mem > -4096 {
+        return map_failed(space, mem)
+    }
+
+    alloc bits := PTE_U
+    if (flags & AREA_EXEC) == 0 { bits := bits | vmm_nx }
+    if copy != 0 {
+        if (flags & AREA_WRITE) != 0 { bits := bits | PTE_W }
+    } else {
+        bits := bits | PTE_FILE
+        if how == UVM_WRITE { bits := bits | PTE_W }
+        if pmm_share(mem) == 0 {
+            return map_failed(space, 0 - ENOMEM)
+        }
+    }
+    # Reading the file can have taken pages from this program.
+    pte := as_pte(space, page)
+    e := 0
+    if pte != 0 { e := __peek64(pte) }
+    if vmm_map(__peek64(space + AS_PML4), page, virt_to_phys(mem), bits) == 0 {
+        pmm_free_page(mem)
+        return map_failed(space, 0 - ENOMEM)
+    }
+    if (e & PTE_P) != 0 {
+        as_drop(space, phys_to_virt(e & PTE_ADDR_MASK))
+    } else {
+        __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
+    }
+    if copy == 0 and how != UVM_WRITE { map_near(space, a, page, i, bits) }
+    return mem
+}
+
+# A FAT volume has no pages of its files. What a program sees is a copy.
+proc map_copy_fat(f, at) {
+    alloc mem := pmm_alloc_page()
+    if mem == 0 {
+        return 0
+    }
+    alloc want := min2(__peek64(f + OF_LEN) - at, PAGE_SIZE)
+    alloc got := of_move(f, at, 0, mem, want, OF_READ, 0)
+    if got == want {
+        return mem
+    }
+    pmm_free_page(mem)
+    if got < 0 {
+        return got
+    }
+    return 0 - EIO
+}
+
+# A program that has read page `page` will read the next ones: give it those that
+# are in memory already. A fault takes longer than that.
+proc map_near(space, a, page, i, bits) {
+    alloc f := __peek64(a + AREA_FILE)
+    alloc shared := __peek64(a + AREA_FLAGS) & AREA_SHARED
+    alloc n := min2(MAP_NEAR, __lsr(__peek64(a + AREA_END) - page, 12))
+    n := min2(n, __lsr(__peek64(f + OF_LEN) + PAGE_SIZE - 1, 12) - i)
+    n := min2(n, __peek64(f + OF_NRECS) - i)
+    alloc k := 1
+    loop k < n {
+        alloc va := page + k * PAGE_SIZE
+        alloc rec := __peek64(f + OF_RECS) + (i + k) * REC_SIZE
+        alloc have := __peek64(rec + REC_PAGE)
+        alloc pte := as_pte(space, va)
+        alloc e := 0
+        if pte != 0 { e := __peek64(pte) }
+        # Pinned pages are for those that share the file, and only for them.
+        if have != 0 and (e & PTE_P) == 0 and ((have & REC_PINNED) != 0) == (shared != 0) {
+            alloc mem := have & (-FS_BLOCK)
+            if pmm_share(mem) == 0 {
+                break
+            }
+            if vmm_map(__peek64(space + AS_PML4), va, virt_to_phys(mem), bits) == 0 {
+                pmm_free_page(mem)
+                break
+            }
+            __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
+        }
+        k += 1
+    }
+    return 0
+}
+
+# === What Others Do to a Program's Pages ====================================
+
+alloc MAPS_PROTECT     := 0                       # writing to the file is a fault again
+alloc MAPS_CUT         := 1                       # the file ends before them
+alloc MAPS_LET_GO      := 2                       # they can be had from the file again
+
+# Do that to the pages that show file f from block `from` on, or with 0 any file,
+# in all programs.
+proc maps_walk(f, from, what) {
+    alloc space := maps_first
+    loop space != 0 {
+        if maps_walk_in(space, f, from, what, 0) != 0 {
+            core_forget(virt_to_phys(__peek64(space + AS_PML4)))
+            if what != MAPS_PROTECT { maps_walk_in(space, f, from, what, 1) }
+        }
+        space := __peek64(space + AS_NEXT)
+    }
+    return 0
+}
+
+# The pages of one program. They are taken away in two rounds: in the first the
+# processor loses them, in the second, with `free`, they are given back. Returns how
+# many there were.
+proc maps_walk_in(space, f, from, what, free) {
+    alloc count := 0
+    alloc i := 0
+    loop i < __peek64(space + AS_NAREAS) {
+        alloc a := as_area(space, i)
+        i += 1
+        alloc file := __peek64(a + AREA_FILE)
+        if file == 0 or (f != 0 and file != f) {
+            continue
+        }
+        if what == MAPS_PROTECT and (__peek64(a + AREA_FLAGS) & (AREA_SHARED | AREA_WRITE)) != (AREA_SHARED | AREA_WRITE) {
+            continue
+        }
+        alloc va := __peek64(a + AREA_START)
+        alloc end := __peek64(a + AREA_END)
+        if from * PAGE_SIZE > __peek64(a + AREA_OFF) {
+            va += from * PAGE_SIZE - __peek64(a + AREA_OFF)
+        }
+        loop va < end {
+            alloc pte := as_pte(space, va)
+            if pte == 0 {
+                va := (va | 0x1FFFFF) + 1
+                continue
+            }
+            va += PAGE_SIZE
+            alloc e := __peek64(pte)
+            if free != 0 {
+                if e != 0 and (e & PTE_P) == 0 {
+                    __poke64(pte, 0)
+                    as_drop(space, phys_to_virt(e & PTE_ADDR_MASK))
+                    count += 1
+                }
+            } elif (e & PTE_P) != 0 {
+                if what == MAPS_PROTECT {
+                    if (e & PTE_W) != 0 {
+                        __poke64(pte, e ^ PTE_W)
+                        count += 1
+                    }
+                } elif what == MAPS_CUT or (e & (PTE_FILE | PTE_W)) == PTE_FILE {
+                    __poke64(pte, e ^ PTE_P)
+                    count += 1
+                }
+            }
+        }
+    }
+    if free != 0 { __poke64(space + AS_TAKEN, __peek64(space + AS_TAKEN) + count) }
+    return count
+}
+
+# File f is about to be written to the disk. Whoever writes to it after this
+# marks the page again.
+proc maps_protect(f) {
+    return maps_walk(f, 0, MAPS_PROTECT)
+}
+
+# File f is about to lose its blocks from number `from` on.
+proc maps_cut(f, from) {
+    return maps_walk(f, from, MAPS_CUT)
+}
+
+# Take the pages of file f from the programs, but not those that they can write to.
+proc maps_let_go(f) {
+    maps_walk(f, 0, MAPS_LET_GO)
+    return of_unpin(f)
+}
+
+# Memory is short: take what can be read from files again, also from files that
+# are open, and if that is not enough, after writing what has changed in them.
+proc maps_shrink() {
+    fs_enter()
+    maps_drop_clean()
+    if pmm_free_pages < UVM_KEEP_FREE * 2 and maps_write_some() != 0 { maps_drop_clean() }
+    return fs_leave()
+}
+
+proc maps_write_some() {
+    alloc wrote := 0
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_DIRTY) != 0 and __peek64(f + OF_KEEP) == 0 and f != of_busy {
+            of_write_pages(f)
+            wrote := 1
+        }
+        i += 1
+    }
+    return wrote
+}
+
+proc maps_drop_clean() {
+    maps_walk(0, 0, MAPS_LET_GO)
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_CLEAN) != 0 {
+            if __peek64(f + OF_PINNED) != 0 { of_unpin(f) }
+            of_trim(f, 0)
+        }
+        i += 1
+    }
+    return 0
+}
+
+# === Copying ================================================================
+
+# The kernel's address for the page of a program that holds `va`, if it is there
+# and may be used that way now, or 0. Interrupts are off, and the address is only
+# good until they are on.
+proc uvm_there(space, va, how) {
+    alloc a := as_find(space, va)
+    if a == 0 {
+        return 0
+    }
+    alloc flags := __peek64(a + AREA_FLAGS)
+    if (flags & AREA_NONE) != 0 or (how == UVM_WRITE and (flags & AREA_WRITE) == 0) {
+        return 0
+    }
+    alloc pte := as_pte(space, va)
+    if pte == 0 {
+        return 0
+    }
+    alloc e := __peek64(pte)
+    if (e & PTE_P) == 0 or (how == UVM_WRITE and (e & PTE_W) == 0) {
+        return 0
+    }
+    return phys_to_virt(e & PTE_ADDR_MASK)
+}
+
+# See to it that the page of a program that holds `va` is there. Returns 0 when that
+# cannot be. Another program can take it away again at once.
+proc uvm_bring(space, va, how) {
+    if as_page(space, va, how) != 0 {
+        return 1
+    }
+    if __peek64(space + AS_OOM) == 0 or uvm_reclaim() == 0 {
+        return 0
+    }
+    return as_page(space, va, how) != 0
+}
+
+# The same for n bytes. A caller that has to copy with interrupts off does this
+# first, or when the copy did not work: with interrupts off no file can be read.
+proc uvm_bring_all(space, uva, n, how) {
+    if n < 0 or uva < USER_MIN or uva > USER_END or n > USER_END - uva {
+        return 0
+    }
+    alloc va := uva & (-4096)
+    loop va < uva + n {
+        if uvm_bring(space, va, how) == 0 {
+            return 0
+        }
+        va += PAGE_SIZE
+    }
+    return 1
+}
+
+# Whether n bytes can be copied now, with interrupts off. If not, uvm_bring_all brings
+# them, with interrupts on, and then the caller has to look again. A program without
+# files in its memory gets its pages while they are copied.
+proc uvm_ready(space, uva, n, how) {
+    if __peek64(space + AS_FILES) == 0 {
+        return 1
+    }
+    if n < 0 or uva < USER_MIN or uva > USER_END or n > USER_END - uva {
+        return 0
+    }
+    alloc va := uva & (-4096)
+    loop va < uva + n {
+        if uvm_there(space, va, how) == 0 {
+            return 0
+        }
+        va += PAGE_SIZE
+    }
+    return 1
+}
+
+# uvm_copy for a program that has files in its memory.
+proc uvm_copy_maps(space, kptr, uva, n, how) {
+    alloc done := 0
+    loop done < n {
+        alloc va := uva + done
+        alloc part := min2(PAGE_SIZE - (va & 4095), n - done)
+        alloc flags := hal_irq_save()
+        alloc page := uvm_there(space, va, how)
+        if page != 0 {
+            if how == UVM_READ {
+                __memcpy(kptr + done, page + (va & 4095), part)
+            } else {
+                __memcpy(page + (va & 4095), kptr + done, part)
+            }
+        }
+        hal_irq_restore(flags)
+        if page != 0 {
+            done += part
+        } elif uvm_bring(space, va, how) == 0 {
+            return 0
+        }
+    }
+    return 1
+}
+
+# copy_cstr_from_user for a program that has files in its memory.
+proc copy_cstr_maps(space, dst, uva, max) {
+    alloc i := 0
+    loop i < max {
+        alloc va := uva + i
+        alloc part := min2(PAGE_SIZE - (va & 4095), max - i)
+        if uvm_copy(space, dst + i, va, part, UVM_READ) == 0 {
+            return -1
+        }
+        alloc end := i + part
+        loop i < end {
+            if __peek8(dst + i) == 0 {
+                return i
+            }
+            i += 1
+        }
+    }
+    return -2
+}
+
+# === System Calls ===========================================================
+
+alloc MAP_SHARED       := 1
+alloc MAP_PRIVATE      := 2
+alloc MAP_VALIDATE     := 3                       # shared, and only with flags that are known
+alloc MAP_TYPE         := 15
+alloc MAP_FIXED        := 0x10
+alloc MAP_ANONYMOUS    := 0x20
+alloc MAP_NOREPLACE    := 0x100000
+alloc MAP_KNOWN        := 0x7C07F9F3              # what Linux has for every kind of file
+
+# mmap: memory of its own that starts out as zeros, or memory that shows a file from
+# byte `off` on. `want` is where the program would like to have it. It gets another
+# place if that one is taken, unless it asks for exactly that one.
+proc sys_mmap(p, want, size, prot, flags, fd, off) {
+    alloc kind := flags & MAP_TYPE
+    alloc d := 0
+    if (off & 4095) != 0 {
+        return 0 - EINVAL
+    }
+    if (flags & MAP_ANONYMOUS) == 0 {
+        d := fd_ptr(p, fd)
+        if d == 0 { return 0 - EBADF }
+    }
+    if size <= 0 or kind == 0 or kind > MAP_VALIDATE {
+        return 0 - EINVAL
+    }
+    if size > USER_END {
+        return 0 - ENOMEM
+    }
+    alloc bytes := (size + 4095) & (-4096)
+    if d != 0 and (off < 0 or off > 0x7FFFFFFFFFFFFFFF - bytes) {
+        return 0 - EOVERFLOW
+    }
+    if kind == MAP_VALIDATE and d != 0 and (flags & (-1 ^ MAP_KNOWN)) != 0 {
+        return 0 - EOPNOTSUPP
+    }
+    alloc access := prot_access(prot)
+    if access < 0 {
+        return 0 - EACCES
+    }
+    alloc f := 0
+    if d != 0 {
+        f := map_file(d, kind != MAP_PRIVATE, prot)
+        if f < 0 {
+            return f
+        }
+    }
+    if kind != MAP_PRIVATE { access := access | AREA_SHARED }
+    if d != 0 and kind != MAP_PRIVATE and map_can_write(d, f) == 0 {
+        access := access | AREA_FIXED
+    }
+
+    alloc space := __peek64(p + P_AS)
+    if (flags & (MAP_FIXED | MAP_NOREPLACE)) != 0 {
+        if (want & 4095) != 0 {
+            return 0 - EINVAL
+        }
+        if as_range_ok(want, want + bytes) == 0 {
+            return 0 - ENOMEM
+        }
+        if (flags & MAP_NOREPLACE) == 0 {
+            if as_unmap(space, want, want + bytes) == 0 { return 0 - ENOMEM }
+        } elif as_is_free(space, want, want + bytes) == 0 {
+            return 0 - EEXIST
+        }
+    } else {
+        want := want & (-4096)
+        if as_range_ok(want, want + bytes) == 0 or as_is_free(space, want, want + bytes) == 0 {
+            want := as_find_gap(space, bytes)
+        }
+        if want == 0 {
+            return 0 - ENOMEM
+        }
+    }
+
+    if f == 0 and kind == MAP_PRIVATE {
+        if as_add(space, want, want + bytes, access) == 0 {
+            return 0 - ENOMEM
+        }
+        return want
+    }
+    fs_enter()
+    alloc made := 0
+    if f == 0 {
+        # Shared, but no file: those that fork from this program have it too.
+        made := map_memory(bytes)
+        f := made
+        off := 0
+    }
+    alloc r := 0 - ENOMEM
+    if f > 0 {
+        if map_add(space, want, want + bytes, access, f, off) != 0 { r := want }
+    }
+    if made > 0 { of_put(made) }
+    fs_leave()
+    return r
+}
+
+# The open file object behind a descriptor that is to be shown in memory, 0 for
+# /dev/zero, or an error.
+proc map_file(d, shared, prot) {
+    alloc how := __peek64(d + FD_FLAGS) & O_ACCMODE
+    alloc kind := __peek64(d + FD_KIND)
+    if shared != 0 and (prot & PROT_WRITE) != 0 and how != O_RDWR {
+        return 0 - EACCES
+    }
+    if how == O_WRONLY {
+        return 0 - EACCES
+    }
+    if kind == FD_DEVICE and __peek64(d + FD_FILE) == DEV_ZERO {
+        return 0
+    }
+    if kind != FD_DISK {
+        return 0 - ENODEV
+    }
+    alloc f := __peek64(d + FD_FILE)
+    if shared != 0 and (prot & PROT_WRITE) != 0 and __peek64(__peek64(f + OF_VOL) + V_KIND) == VOL_FAT {
+        return 0 - ENODEV                       # see map_copy_fat
+    }
+    return f
+}
+
+# Whether mprotect may let the program write to it.
+proc map_can_write(d, f) {
+    if (__peek64(d + FD_FLAGS) & O_ACCMODE) != O_RDWR {
+        return 0
+    }
+    return f == 0 or __peek64(__peek64(f + OF_VOL) + V_KIND) != VOL_FAT
+}
+
+# A file of `bytes` zeros that is only in memory, open once, or an error.
+proc map_memory(bytes) {
+    if maps_none == 0 {
+        alloc v := kcalloc(V_SIZE)
+        if v == 0 {
+            return 0 - ENOMEM
+        }
+        __poke64(v + V_KIND, VOL_OMGFS)
+        __poke64(v + V_FREE, 1 << 40)           # memory runs out first
+        __poke64(v + V_BLOCKS, 1 << 40)
+        maps_none := v
+    }
+    alloc f := of_new(maps_none)
+    if f > 0 {
+        __poke64(f + OF_KEEP, 1)
+        __poke64(f + OF_LEN, bytes)
+    }
+    return f
+}
+
+# memfd_create: a file that has no name and is only in memory. What it is called is
+# only for looking at.
+alloc MFD_CLOEXEC      := 1
+alloc MFD_SEALING      := 2
+
+proc sys_memfd_create(p, uname, flags) {
+    if (flags & (-1 ^ (MFD_CLOEXEC | MFD_SEALING))) != 0 {
+        return 0 - EINVAL
+    }
+    alloc n := copy_cstr_from_user(__peek64(p + P_AS), __peek64(p + P_BUF), uname, 250)
+    if n < 0 {
+        if n == -2 { return 0 - EINVAL }
+        return 0 - EFAULT
+    }
+    alloc how := O_RDWR
+    if (flags & MFD_CLOEXEC) != 0 { how := how | O_CLOEXEC }
+    fs_enter()
+    alloc r := map_memory(0)
+    if r > 0 {
+        alloc fd := fd_open(p, FD_DISK, how, r)
+        if fd < 0 { of_put(r) }
+        r := fd
+    }
+    fs_leave()
+    return r
+}
+
+# The first area that has something of [start, end) and does not begin before
+# `start`, once the areas have been cut there. For walking over a range.
+proc map_next(space, start, end) {
+    alloc a := as_find(space, start)
+    if a != 0 or start >= end {
+        return a
+    }
+    alloc i := 0
+    loop i < __peek64(space + AS_NAREAS) {
+        a := as_area(space, i)
+        if __peek64(a + AREA_START) >= start {
+            if __peek64(a + AREA_START) >= end { return 0 }
+            return a
+        }
+        i += 1
+    }
+    return 0
+}
+
+# msync: what was written to shared memory is on the disk after this.
+alloc MS_ASYNC         := 1
+alloc MS_INVALIDATE    := 2
+alloc MS_SYNC          := 4
+
+proc sys_msync(p, start, size, flags) {
+    if (start & 4095) != 0 or (flags & (-8)) != 0 or (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC) {
+        return 0 - EINVAL
+    }
+    if size < 0 or start < 0 or size > USER_END or start > USER_END {
+        return 0 - ENOMEM
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc at := start
+    alloc end := start + ((size + 4095) & (-4096))
+    alloc r := 0
+    loop at < end {
+        alloc a := map_next(space, at, end)
+        if a == 0 {
+            return 0 - ENOMEM
+        }
+        if __peek64(a + AREA_START) > at { r := 0 - ENOMEM }     # but the rest all the same
+        alloc f := __peek64(a + AREA_FILE)
+        alloc shared := __peek64(a + AREA_FLAGS) & AREA_SHARED
+        at := __peek64(a + AREA_END)
+        if f != 0 and shared != 0 and (flags & MS_SYNC) != 0 {
+            alloc saved := of_settle(f)
+            if saved != 0 { return saved }
+        }
+    }
+    return r
+}
+
+# madvise: what the program is going to do with its memory. Only what gives memory
+# back has an effect, and what can be refused is.
+alloc MADV_DONTNEED    := 4
+alloc MADV_FREE        := 8
+
+proc sys_madvise(p, start, size, advice) {
+    advice := to_int(advice)
+    if advice < 0 or (advice > 4 and advice != MADV_FREE and advice != 16 and advice != 17) {
+        return 0 - EINVAL
+    }
+    if (start & 4095) != 0 or size < 0 {
+        return 0 - EINVAL
+    }
+    if size == 0 {
+        return 0
+    }
+    alloc end := start + ((size + 4095) & (-4096))
+    if size > USER_END or as_range_ok(start, end) == 0 {
+        return 0 - ENOMEM
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc held := maps_enter(space)
+    alloc r := 0
+    alloc at := start
+    loop at < end and r != 0 - EINVAL {
+        alloc a := map_next(space, at, end)
+        if a == 0 {
+            r := 0 - ENOMEM
+            break
+        }
+        if __peek64(a + AREA_START) > at {
+            r := 0 - ENOMEM
+            at := __peek64(a + AREA_START)
+        }
+        alloc to := min2(end, __peek64(a + AREA_END))
+        if advice == MADV_FREE and __peek64(a + AREA_FILE) != 0 {
+            r := 0 - EINVAL
+        } elif advice == MADV_DONTNEED or advice == MADV_FREE {
+            as_drop_pages(space, at, to)
+        }
+        at := to
+    }
+    maps_done(held)
+    return r
+}
+
+# mremap: make a piece of memory longer or shorter, at another place if need be.
+alloc MREMAP_MAYMOVE   := 1
+alloc MREMAP_FIXED     := 2
+
+proc sys_mremap(p, old, old_size, new_size, flags, want) {
+    if (old & 4095) != 0 or (flags & (-4)) != 0 or (flags & (MREMAP_MAYMOVE | MREMAP_FIXED)) == MREMAP_FIXED {
+        return 0 - EINVAL
+    }
+    if old_size < 0 or new_size <= 0 or old_size > USER_END or new_size > USER_END {
+        return 0 - EINVAL
+    }
+    old_size := (old_size + 4095) & (-4096)
+    new_size := (new_size + 4095) & (-4096)
+    if old_size == 0 {
+        return 0 - EINVAL
+    }
+    if (flags & MREMAP_FIXED) != 0 {
+        if (want & 4095) != 0 or as_range_ok(want, want + new_size) == 0 {
+            return 0 - EINVAL
+        }
+        if want < old + old_size and old < want + new_size {
+            return 0 - EINVAL
+        }
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc held := maps_enter(space)
+    alloc r := map_resize(space, old, old_size, new_size, flags, want)
+    maps_done(held)
+    return r
+}
+
+proc map_resize(space, old, old_size, new_size, flags, want) {
+    alloc end := old + old_size
+    alloc a := as_find(space, old)
+    if a == 0 or as_range_ok(old, end) == 0 {
+        return 0 - EFAULT
+    }
+    if __peek64(a + AREA_END) < end and old_size <= new_size {
+        return 0 - EFAULT                       # more than one area
+    }
+    if new_size < old_size {
+        if as_unmap_now(space, old + new_size, end) == 0 {
+            return 0 - ENOMEM
+        }
+        end := old + new_size
+        old_size := new_size
+        a := as_find(space, old)
+    }
+    if __peek64(a + AREA_END) < end and (flags & MREMAP_FIXED) != 0 {
+        return 0 - EFAULT                       # what is left is more than one as well
+    }
+    if (flags & MREMAP_FIXED) == 0 {
+        if new_size == old_size {
+            return old
+        }
+        alloc more := old + new_size
+        if __peek64(a + AREA_END) == end and as_range_ok(old, more) != 0 {
+            if as_is_free(space, end, more) != 0 {
+                __poke64(a + AREA_END, more)
+                __poke64(space + AS_BYTES, __peek64(space + AS_BYTES) + more - end)
+                as_join(space)
+                return old
+            }
+        }
+        if (flags & MREMAP_MAYMOVE) == 0 {
+            return 0 - ENOMEM
+        }
+        want := as_find_gap(space, new_size)
+        if want == 0 {
+            return 0 - ENOMEM
+        }
+    } elif as_unmap_now(space, want, want + new_size) == 0 {
+        return 0 - ENOMEM
+    }
+
+    # An area of its own at the new place, so that it can be taken away again.
+    a := as_find(space, old)
+    alloc file := __peek64(a + AREA_FILE)
+    alloc access := __peek64(a + AREA_FLAGS)
+    alloc off := __peek64(a + AREA_OFF) + old - __peek64(a + AREA_START)
+    alloc n := __peek64(space + AS_NAREAS)
+    alloc at := 0
+    loop at < n and __peek64(as_area(space, at) + AREA_START) < want {
+        at += 1
+    }
+    if as_insert_at(space, at, want, want + new_size, access) == 0 {
+        return 0 - ENOMEM
+    }
+    if file != 0 {
+        __poke64(as_area(space, at) + AREA_FILE, file)
+        __poke64(as_area(space, at) + AREA_OFF, off)
+        map_hold(space, file, access)
+    }
+    __poke64(space + AS_BYTES, __peek64(space + AS_BYTES) + new_size)
+    if map_move_pages(space, old, want, old_size) == 0 {
+        map_move_pages(space, want, old, old_size)
+        as_unmap_now(space, want, want + new_size)
+        return 0 - ENOMEM
+    }
+    as_unmap_now(space, old, end)
+    as_join(space)
+    return want
+}
+
+# The pages in the n bytes at `from` are at `to` from now on. Returns 0 if there was
+# no memory for a table on the way. Going back needs none.
+proc map_move_pages(space, from, to, n) {
+    alloc at := 0
+    loop at < n {
+        alloc pte := as_pte(space, from + at)
+        if pte == 0 {
+            at := ((from + at) | 0x1FFFFF) + 1 - from
+            continue
+        }
+        alloc e := __peek64(pte)
+        if (e & PTE_P) != 0 {
+            if vmm_map(__peek64(space + AS_PML4), to + at, e & PTE_ADDR_MASK, e & (-1 ^ PTE_ADDR_MASK)) == 0 {
+                return 0
+            }
+            __poke64(pte, 0)
+            __invlpg(from + at)
+        }
+        at += PAGE_SIZE
+    }
+    return 1
+}

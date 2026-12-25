@@ -289,6 +289,12 @@ assert_contains "and with programs that start programs on it" "$((31 + osb_c)) f
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustorm=bin/ustorm" "$OSB_W/storm" 2>&1)
 assert_contains "and with random system calls on it" "17 files" "$osb_build"
 
+# With one that has files in its memory, for those of osb_maps.
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/umap.omg; } > "$OSB_W/umap.omg"
+"$OMG_NATIVE" --build --raw "$OSB_W/umap.omg" "$OSB_W/umap" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/umap=bin/umap" "$OSB_W/maps" 2>&1)
+assert_contains "and with files in memory on it" "17 files" "$osb_build"
+
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/uinit.omg" "$OSB_W/uinit" >/dev/null 2>&1
@@ -824,6 +830,56 @@ osb_power() {
     osb_wait '^\[OMG-OS\] Desktop ready'
     osb_expect "and every file in it is whole, the old one or the new one" "ufiles churned" '^\[TERM\] churned ok, '
     osb_stop
+}
+
+# Machines that show files in the memory of programs. One, or with several cores so
+# that one core writes to a page while another takes it away.
+osb_maps() {
+    local name="$1" times="$2" i
+    shift 2
+    osb_start "$name" "$OSB_W/maps.img" -snapshot "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    for ((i = 1; i <= times; i++)); do
+        osb_type "umap"
+        osb_wait '^\[TERM\] maps done$' "$i"
+    done
+    osb_stop
+}
+
+# The file has 10 MiB and the program keeps 14 more. Of 48 MiB about 20 are free, and
+# the disk has room for the file once, not twice.
+osb_maps_large() {
+    osb_start maps_large "$OSB_W/maps.img" -snapshot -m 48M -smp 2 \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_type "umap big 2 10 14"
+    osb_wait '^\[TERM\] maps done$'
+    osb_stop
+}
+
+# A machine that is cut off while a program makes such a file permanent again and
+# again. It says each time that it has.
+osb_maps_power() {
+    local round last bad=""
+    cp "$OSB_W/maps.img" "$OSB_W/maps_power.img"
+    for round in 1 2 3; do
+        osb_start maps_power "$OSB_W/maps_power.img" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+        osb_wait '^\[OMG-OS\] Desktop ready'
+        if [ "$round" -gt 1 ]; then
+            osb_type "umap kept $last"
+            osb_wait '^\[TERM\] the file is what it was = 1$' || bad="$bad after round $((round - 1)), $last times."
+        fi
+        osb_type "umap keep"
+        osb_wait '^\[TERM\] safe = 3$' || bad="$bad round $round did not start."
+        sleep "1.$((RANDOM % 10))"
+        kill -9 "$OSB_PID"
+        exec 9>&-
+        wait "$OSB_PID" 2>/dev/null
+        last=$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] safe = \([0-9]*\)$/\1/p' | tail -n 1)
+        "$OSB_W/image" check "$OSB_W/maps_power.img" > "$OSB_W/maps_power.check" 2>&1 \
+            || bad="$bad after round $round: $(head -n 3 "$OSB_W/maps_power.check")"
+    done
+    printf '%s\n' "$bad" > "$OSB_W/maps_power.res"
 }
 
 # osb_report <name> <count>: pass or fail for what is in <name>.res.
@@ -2116,6 +2172,40 @@ assert_eq "each time the files are those on the disk that was started from" "gpt
     done | paste -sd' ')"
 }
 
+# === Files in memory ========================================================
+#
+# Linux is the reference again: the same file runs there.
+osb_part_maps() {
+section "OMG-OS: files in the memory of programs"
+(osb_maps maps_one 1 -cpu max) &
+(osb_maps maps_two 2 -M q35 -smp 2) &
+(osb_maps maps_four 3 -cpu max -smp 4) &
+(osb_maps_large) &
+(osb_maps_power) &
+(cd "$OSB_W" && timeout 20 ./umap > umap.linux 2>&1) &
+wait
+local osb_m osb_want
+osb_want=$(cat "$OSB_W/umap.linux")
+assert_contains "the calls for memory work on Linux" "maps done" "$osb_want"
+osb_log="$OSB_W/maps_one.log"
+assert_eq "every one of them gives the same on OMG OS" "$osb_want" "$(osb_shown umap)"
+osb_log="$OSB_W/maps_two.log"
+assert_eq "also with two cores, twice" "$osb_want
+$osb_want" "$(osb_shown umap)"
+osb_log="$OSB_W/maps_four.log"
+assert_eq "and with four, three times" "$osb_want
+$osb_want
+$osb_want" "$(osb_shown umap)"
+osb_log="$OSB_W/maps_large.log"
+assert_eq "a file that is larger than what is left of the memory" \
+    "room for it = 0|wrong = 0|and as its own = 1|the other memory = 3584|unmap = 0|close = 0|unlink = 0|maps done" \
+    "$(osb_shown "umap big 2 10 14" | paste -sd '|')"
+assert_eq "what msync made permanent is there after a power cut" "" "$(cat "$OSB_W/maps_power.res")"
+for osb_m in one two four large power; do
+    assert_eq "no fault was the kernel's: $osb_m" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$OSB_W/maps_$osb_m.log")"
+done
+}
+
 # === Power cuts =============================================================
 osb_part_power() {
 section "OMG-OS: the power goes while a program writes"
@@ -2653,7 +2743,7 @@ assert_contains "the system still has no problems" "0 problems" "$("$osb_d/locke
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi

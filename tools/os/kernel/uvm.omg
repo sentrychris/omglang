@@ -14,6 +14,8 @@
 #
 # A program that forks shares its pages with its child until one of them writes.
 # Both have them read-only then, and as_page makes the copy.
+#
+# An area can also show a file: maps.omg has that part.
 
 # === Layout =================================================================
 
@@ -43,13 +45,19 @@ alloc AS_USERS         := 80                      # programs that run in it: two
 alloc AS_OOM           := 88                      # 1: as_page found no memory left
 alloc AS_ENV_LEN       := 96                      # the environment, right behind the arguments
 alloc AS_USER          := 104                     # the user it was started as
-alloc AS_SECRET        := 112                     # as_secret
-alloc AS_SIZE          := 120
+alloc AS_BUS           := 112                     # not 0: a file does not have it (map_failed)
+alloc AS_FILES         := 120                     # areas that show a file
+alloc AS_NEXT          := 128                     # the next one that has such areas
+alloc AS_TAKEN         := 136                     # AS_PAGES counts so many too many
+alloc AS_SECRET        := 232                     # as_secret
+alloc AS_SIZE          := 240
 
 alloc AREA_START       := 0
 alloc AREA_END         := 8
 alloc AREA_FLAGS       := 16
-alloc AREA_SIZE        := 24
+alloc AREA_FILE        := 24                      # the open file object that it shows, or 0
+alloc AREA_OFF         := 32                      # from where on
+alloc AREA_SIZE        := 40
 
 # More than this many separate areas is refused, so that no program can use up
 # the kernel's heap with them.
@@ -58,6 +66,9 @@ alloc AS_MAX_AREAS     := 1024
 alloc AREA_WRITE       := 1
 alloc AREA_EXEC        := 2
 alloc AREA_NONE        := 4                       # there, but not to be touched
+alloc AREA_SHARED      := 8                       # what is written is written to the file
+alloc AREA_FIXED       := 16                      # AREA_WRITE cannot be added: not opened for that
+alloc AREA_ACCESS      := 7                       # what mprotect changes
 
 alloc UVM_READ         := 0
 alloc UVM_WRITE        := 1
@@ -165,6 +176,7 @@ proc as_free(space) {
     if users > 0 {
         return 0
     }
+    maps_leave(space)
     alloc pml4 := __peek64(space + AS_PML4)
     alloc pdpt := phys_to_virt(__peek64(pml4) & PTE_ADDR_MASK)
     # Entries 0 and 1 of the first directory are the kernel's.
@@ -239,6 +251,8 @@ proc as_insert_at(space, at, start, end, flags) {
     __poke64(a + AREA_START, start)
     __poke64(a + AREA_END, end)
     __poke64(a + AREA_FLAGS, flags)
+    __poke64(a + AREA_FILE, 0)
+    __poke64(a + AREA_OFF, 0)
     __poke64(space + AS_NAREAS, n + 1)
     return 1
 }
@@ -254,9 +268,25 @@ proc as_remove_at(space, at) {
     return 0
 }
 
+# Whether two areas that touch can be one.
+proc as_same(a, b) {
+    alloc f := __peek64(a + AREA_FILE)
+    if __peek64(a + AREA_END) != __peek64(b + AREA_START) or __peek64(a + AREA_FLAGS) != __peek64(b + AREA_FLAGS) or f != __peek64(b + AREA_FILE) {
+        return 0
+    }
+    return f == 0 or __peek64(a + AREA_OFF) + __peek64(a + AREA_END) - __peek64(a + AREA_START) == __peek64(b + AREA_OFF)
+}
+
 # Add an area. Refuses one that overlaps another; grows a neighbour with the
 # same access where it can.
 proc as_add(space, start, end, flags) {
+    alloc held := maps_enter(space)
+    alloc r := as_add_now(space, start, end, flags)
+    maps_done(held)
+    return r
+}
+
+proc as_add_now(space, start, end, flags) {
     if as_range_ok(start, end) == 0 {
         return 0
     }
@@ -272,7 +302,7 @@ proc as_add(space, start, end, flags) {
         if __peek64(p + AREA_END) > start {
             return 0
         }
-        if __peek64(p + AREA_END) == start and __peek64(p + AREA_FLAGS) == flags {
+        if __peek64(p + AREA_END) == start and __peek64(p + AREA_FLAGS) == flags and __peek64(p + AREA_FILE) == 0 {
             before := p
         }
     }
@@ -281,7 +311,7 @@ proc as_add(space, start, end, flags) {
         if __peek64(q + AREA_START) < end {
             return 0
         }
-        if __peek64(q + AREA_START) == end and __peek64(q + AREA_FLAGS) == flags {
+        if __peek64(q + AREA_START) == end and __peek64(q + AREA_FLAGS) == flags and __peek64(q + AREA_FILE) == 0 {
             after := q
         }
     }
@@ -340,10 +370,15 @@ proc as_pte(space, va) {
 }
 
 # The kernel's address for the page of a program that holds `va`, given memory
-# if it has none yet. 0 when the program may not use it that way, or when
-# there is no memory left (AS_OOM is then 1).
+# if it has none yet. 0 when the program may not use it that way, when there is
+# no memory left (AS_OOM is then 1), or when a file does not have it (AS_BUS).
+#
+# Where an area shows a file, the page can be gone again when this returns:
+# see uvm_there. And with interrupts off the file cannot be read, which looks
+# like no memory.
 proc as_page(space, va, how) {
     __poke64(space + AS_OOM, 0)
+    __poke64(space + AS_BUS, 0)
     if va < USER_MIN or va >= USER_END {
         return 0
     }
@@ -362,6 +397,9 @@ proc as_page(space, va, how) {
         return 0
     }
     alloc page := va & (-4096)
+    if __peek64(a + AREA_FILE) != 0 {
+        return map_page(space, a, page, how)
+    }
     alloc pte := as_pte(space, page)
     if pte != 0 {
         alloc e := __peek64(pte)
@@ -393,15 +431,16 @@ proc as_page(space, va, how) {
     return mem
 }
 
-# There is too little memory for a program: take some from files that nobody has
-# open. Returns 0 when that does not help, or cannot be done now because
-# interrupts are off.
+# There is too little memory for a program: take some from files, first from those
+# that nobody has open. Returns 0 when that does not help, or cannot be done now
+# because interrupts are off.
 proc uvm_reclaim() {
     if (__get_rflags() & 0x200) == 0 {
         return 0
     }
     loop pmm_free_pages < UVM_KEEP_FREE * 2 {
         if of_shrink() == 0 {
+            maps_shrink()
             break
         }
     }
@@ -430,13 +469,20 @@ proc as_own_page(space, page, pte, e) {
         as_drop(space, mem)                 # the others may have ended by now
         mem := copy
     }
-    __poke64(pte, e | PTE_W)
+    __poke64(pte, (e | PTE_W) & (-1 ^ PTE_FILE))
     __invlpg(page)
     return mem
 }
 
 # A copy of the current program's address space, or 0 when there is no memory.
 proc as_fork(space) {
+    alloc held := maps_enter(space)
+    alloc r := as_fork_now(space)
+    maps_done(held)
+    return r
+}
+
+proc as_fork_now(space) {
     alloc made := as_new()
     if made == 0 or pmm_shares == 0 {
         as_free(made)
@@ -454,6 +500,12 @@ proc as_fork(space) {
     __poke64(made + AS_NAREAS, n)
     __poke64(made + AS_CAP, __peek64(space + AS_CAP))
     __poke64(made + AS_BYTES, __peek64(space + AS_BYTES))
+    alloc k := 0
+    loop k < n {
+        alloc file := __peek64(areas + k * AREA_SIZE + AREA_FILE)
+        if file != 0 { map_hold(made, file, __peek64(areas + k * AREA_SIZE + AREA_FLAGS)) }
+        k += 1
+    }
     __poke64(made + AS_ARGS, __peek64(space + AS_ARGS))
     __poke64(made + AS_ARGS_LEN, __peek64(space + AS_ARGS_LEN))
     __poke64(made + AS_ENV_LEN, __peek64(space + AS_ENV_LEN))
@@ -466,6 +518,8 @@ proc as_fork(space) {
     loop i < n and ok != 0 {
         alloc va := __peek64(areas + i * AREA_SIZE + AREA_START)
         alloc end := __peek64(areas + i * AREA_SIZE + AREA_END)
+        alloc copied := PTE_W                   # what nobody may do until there is a copy
+        if (__peek64(areas + i * AREA_SIZE + AREA_FLAGS) & AREA_SHARED) != 0 { copied := 0 }
         loop va < end and ok != 0 {
             alloc pte := as_pte(space, va)
             if pte == 0 {
@@ -474,15 +528,23 @@ proc as_fork(space) {
             }
             alloc e := __peek64(pte)
             if (e & PTE_P) != 0 {
-                e := e & (-1 ^ PTE_W)
-                alloc mem := e & PTE_ADDR_MASK
                 if pmm_free_pages < UVM_KEEP_FREE and uvm_reclaim() == 0 {
                     ok := 0
+                    break
+                }
+                e := __peek64(pte)              # that may have taken it away
+                if (e & PTE_P) == 0 {
+                    continue
+                }
+                e := e & (-1 ^ copied)
+                alloc mem := e & PTE_ADDR_MASK
+                if pmm_share(phys_to_virt(mem)) == 0 {
+                    ok := 0
                 } elif vmm_map(__peek64(made + AS_PML4), va, mem, e & (-1 ^ PTE_ADDR_MASK) & (-1 ^ 0x60)) == 0 {
+                    pmm_free_page(phys_to_virt(mem))
                     ok := 0
                 } else {
                     __poke64(pte, e)
-                    pmm_share(phys_to_virt(mem))
                     __poke64(made + AS_PAGES, __peek64(made + AS_PAGES) + 1)
                 }
             }
@@ -507,6 +569,9 @@ proc as_share(space, va, page) {
     if a == 0 or (va & 4095) != 0 or pmm_shares == 0 {
         return 0
     }
+    if __peek64(a + AREA_FILE) != 0 {
+        return 0
+    }
     alloc pte := as_pte(space, va)
     if pte != 0 {
         if (__peek64(pte) & PTE_P) != 0 {
@@ -515,10 +580,13 @@ proc as_share(space, va, page) {
     }
     alloc bits := PTE_U
     if (__peek64(a + AREA_FLAGS) & AREA_EXEC) == 0 { bits := bits | vmm_nx }
-    if vmm_map(__peek64(space + AS_PML4), va, virt_to_phys(page), bits) == 0 {
+    if pmm_share(page) == 0 {
         return 0
     }
-    pmm_share(page)
+    if vmm_map(__peek64(space + AS_PML4), va, virt_to_phys(page), bits) == 0 {
+        pmm_free_page(page)
+        return 0
+    }
     __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
     return 1
 }
@@ -537,6 +605,24 @@ proc as_is_free(space, start, end) {
     return 1
 }
 
+# Make area i end at `at`, and another one go on from `from`.
+proc as_split(space, i, at, from) {
+    alloc a := as_area(space, i)
+    alloc file := __peek64(a + AREA_FILE)
+    alloc off := __peek64(a + AREA_OFF) + from - __peek64(a + AREA_START)
+    alloc flags := __peek64(a + AREA_FLAGS)
+    if as_insert_at(space, i + 1, from, __peek64(a + AREA_END), flags) == 0 {
+        return 0
+    }
+    __poke64(as_area(space, i) + AREA_END, at)
+    if file != 0 {
+        __poke64(as_area(space, i + 1) + AREA_FILE, file)
+        __poke64(as_area(space, i + 1) + AREA_OFF, off)
+        map_hold(space, file, flags)
+    }
+    return 1
+}
+
 # Make an area end at `at`, and another one go on from there.
 proc as_cut(space, at) {
     alloc n := __peek64(space + AS_NAREAS)
@@ -545,11 +631,7 @@ proc as_cut(space, at) {
         alloc a := as_area(space, i)
         alloc end := __peek64(a + AREA_END)
         if __peek64(a + AREA_START) < at and at < end {
-            if as_insert_at(space, i + 1, at, end, __peek64(a + AREA_FLAGS)) == 0 {
-                return 0
-            }
-            __poke64(as_area(space, i) + AREA_END, at)
-            return 1
+            return as_split(space, i, at, at)
         }
         i += 1
     }
@@ -557,24 +639,35 @@ proc as_cut(space, at) {
 }
 
 # Change what the program may do in [start, end). All of it has to be there.
+# Returns 0 or an error.
 proc as_protect(space, start, end, flags) {
+    alloc held := maps_enter(space)
+    alloc r := as_protect_now(space, start, end, flags)
+    maps_done(held)
+    return r
+}
+
+proc as_protect_now(space, start, end, flags) {
     alloc va := start
     loop va < end {
         alloc a := as_find(space, va)
         if a == 0 {
-            return 0
+            return 0 - ENOMEM
+        }
+        if (flags & AREA_WRITE) != 0 and (__peek64(a + AREA_FLAGS) & AREA_FIXED) != 0 {
+            return 0 - EACCES
         }
         va := __peek64(a + AREA_END)
     }
     if as_cut(space, start) == 0 or as_cut(space, end) == 0 {
         as_join(space)
-        return 0
+        return 0 - ENOMEM
     }
     alloc i := 0
     loop i < __peek64(space + AS_NAREAS) {
         alloc a := as_area(space, i)
         if __peek64(a + AREA_START) >= start and __peek64(a + AREA_END) <= end {
-            __poke64(a + AREA_FLAGS, flags)
+            __poke64(a + AREA_FLAGS, (__peek64(a + AREA_FLAGS) & (-1 ^ AREA_ACCESS)) | flags)
         }
         i += 1
     }
@@ -598,7 +691,7 @@ proc as_protect(space, start, end, flags) {
         }
         va += PAGE_SIZE
     }
-    return 1
+    return 0
 }
 
 # Make one area of those that touch and allow the same.
@@ -607,9 +700,11 @@ proc as_join(space) {
     loop i + 1 < __peek64(space + AS_NAREAS) {
         alloc a := as_area(space, i)
         alloc b := as_area(space, i + 1)
-        if __peek64(a + AREA_END) == __peek64(b + AREA_START) and __peek64(a + AREA_FLAGS) == __peek64(b + AREA_FLAGS) {
+        if as_same(a, b) != 0 {
+            alloc file := __peek64(a + AREA_FILE)
             __poke64(a + AREA_END, __peek64(b + AREA_END))
             as_remove_at(space, i + 1)
+            if file != 0 { map_drop(space, file, __peek64(a + AREA_FLAGS)) }
         } else {
             i += 1
         }
@@ -620,12 +715,20 @@ proc as_join(space) {
 # Take [start, end) away from a program: the pages, and the areas or the parts
 # of them that lie inside.
 proc as_unmap(space, start, end) {
+    alloc held := maps_enter(space)
+    alloc r := as_unmap_now(space, start, end)
+    maps_done(held)
+    return r
+}
+
+proc as_unmap_now(space, start, end) {
     alloc i := 0
     loop i < __peek64(space + AS_NAREAS) {
         alloc a := as_area(space, i)
         alloc s := __peek64(a + AREA_START)
         alloc e := __peek64(a + AREA_END)
         alloc flags := __peek64(a + AREA_FLAGS)
+        alloc file := __peek64(a + AREA_FILE)
         if e <= start or s >= end {
             i += 1
             continue
@@ -636,39 +739,48 @@ proc as_unmap(space, start, end) {
         if hi > end { hi := end }
         if lo > s and hi < e {
             # A hole in the middle: the area becomes two.
-            if as_insert_at(space, i + 1, hi, e, flags) == 0 {
+            if as_split(space, i, lo, hi) == 0 {
                 return 0
             }
-            __poke64(as_area(space, i) + AREA_END, lo)
+            file := 0
         } elif lo > s {
             __poke64(a + AREA_END, lo)
+            file := 0
         } elif hi < e {
             __poke64(a + AREA_START, hi)
+            __poke64(a + AREA_OFF, __peek64(a + AREA_OFF) + hi - s)
+            file := 0
         } else {
             as_remove_at(space, i)
             i -= 1
         }
         __poke64(space + AS_BYTES, __peek64(space + AS_BYTES) - (hi - lo))
-        alloc va := lo
-        loop va < hi {
-            alloc pte := as_pte(space, va)
-            if pte == 0 {
-                # No table here: go on at the next 2 MiB boundary.
-                va := (va | 0x1FFFFF) + 1
-                continue
-            }
-            alloc old := __peek64(pte)
-            if (old & PTE_P) != 0 {
-                __poke64(pte, 0)
-                __invlpg(va)
-                as_drop(space, phys_to_virt(old & PTE_ADDR_MASK))
-                __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) - 1)
-            }
-            va += PAGE_SIZE
-        }
+        as_drop_pages(space, lo, hi)
+        if file != 0 { map_drop(space, file, flags) }
         i += 1
     }
     return 1
+}
+
+# Give back the memory in [va, end) of the current program. Its areas stay.
+proc as_drop_pages(space, va, end) {
+    loop va < end {
+        alloc pte := as_pte(space, va)
+        if pte == 0 {
+            # No table here: go on at the next 2 MiB boundary.
+            va := (va | 0x1FFFFF) + 1
+            continue
+        }
+        alloc old := __peek64(pte)
+        if (old & PTE_P) != 0 {
+            __poke64(pte, 0)
+            __invlpg(va)
+            as_drop(space, phys_to_virt(old & PTE_ADDR_MASK))
+            __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) - 1)
+        }
+        va += PAGE_SIZE
+    }
+    return 0
 }
 
 # === Copying ================================================================
@@ -678,6 +790,9 @@ proc as_unmap(space, start, end) {
 proc uvm_copy(space, kptr, uva, n, how) {
     if n < 0 or uva < USER_MIN or uva > USER_END or n > USER_END - uva {
         return 0
+    }
+    if __peek64(space + AS_FILES) != 0 {
+        return uvm_copy_maps(space, kptr, uva, n, how)
     }
     alloc done := 0
     loop done < n {
@@ -718,6 +833,9 @@ proc copy_to_user(space, uva, src, n) {
 # Copy a NUL-terminated string in. Returns its length, -1 when it is not
 # readable, or -2 when it does not fit in `max` bytes with its NUL.
 proc copy_cstr_from_user(space, dst, uva, max) {
+    if __peek64(space + AS_FILES) != 0 {
+        return copy_cstr_maps(space, dst, uva, max)
+    }
     alloc i := 0
     alloc page := 0
     loop i < max {

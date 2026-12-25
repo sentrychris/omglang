@@ -30,8 +30,10 @@ The kernel's own work is short, except for moving data.
 5. **Nothing is taken away from the kernel's address space, or made read-only,
    once the other cores run**, and a program's memory is changed only by the
    core that runs the program. So no core can hold an outdated translation,
-   and cores never wait for each other to forget one. This ends when programs
-   get threads.
+   and cores never wait for each other to forget one. Files in the memory of
+   programs are the exception: when such a page is taken away or made
+   read-only, the core that does it waits until the others have forgotten it
+   (`core_forget`). With threads that will be needed for all memory.
 6. **Four places have interrupts off and not the lock**, and say so: the way
    into and out of a system call, a core that starts, the interrupts that
    nothing can hold back (NMI, double fault, machine check), and short work
