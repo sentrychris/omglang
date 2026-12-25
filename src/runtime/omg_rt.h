@@ -6123,7 +6123,6 @@ static Value omg_remove(Value path, int dir, const char *what) {
                    full, strerror(errno), errno);
     }
 #endif
-    if (full != path.v.s->data) free((void *)full);
     return omg_none();
 }
 
@@ -6162,8 +6161,6 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
                    full_old, strerror(errno), errno);
     }
 #endif
-    if (full_new != new_path.v.s->data) free((void *)full_new);
-    if (full_old != old_path.v.s->data) free((void *)full_old);
     return omg_none();
 }
 
