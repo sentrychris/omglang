@@ -55,6 +55,13 @@ chan_twice=$(cat tools/os/kernel/*.omg | awk '
     }')
 assert_eq "every kind of waiting in the kernel has its own number" "" "$chan_twice"
 
+# All its files make one program, where the later of two procs with one name
+# counts for whoever calls either of them.
+name_twice=$(awk '
+    /^(proc|alloc) / { split($2, part, "("); if (part[1] in where) print part[1] ": " where[part[1]] " and " FILENAME; where[part[1]] = FILENAME; n++ }
+    END { if (n < 1000) print "nothing found" }' tools/os/kernel/*.omg)
+assert_eq "every name in the kernel is there once" "" "$name_twice"
+
 # Copy the sources beside the temporary AOT-built builder so module_file
 # resolution finds them without writing build artifacts into tools/os/.
 rm -rf "$OS_W/kernel" "$OS_W/efi"
