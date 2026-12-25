@@ -9,11 +9,16 @@
 #   tests/unix.sh --system NAME...
 #
 # runs scripts with the commands of this machine instead and writes what
-# they say to NAME.expected. Look at the difference before you keep it.
+# they say to NAME.expected. Look at the difference before you keep it. For
+# programs that this machine does not have, UNIX_SYSTEM=DIRECTORY names a
+# place where they are (extras.sh says which ones it wants).
 #
 # A script removes and moves only what it made itself, by names inside its
 # directory. That rm refuses / and the like is tested without rm: stay.omg
 # asks the proc that decides it.
+#
+# The bytes that expected files hold for the text commands were also compared
+# by hundreds of random calls: tests/unix/compare.py, by hand.
 #
 # Linux only, like OMG OS programs.
 
@@ -49,7 +54,7 @@ if [ "${1:-}" = "--system" ]; then
         exit 0
     fi
     for name in "$@"; do
-        ux_run "$name" /usr/bin:/bin > "tests/unix/$name.expected"
+        ux_run "$name" "${UNIX_SYSTEM:+$UNIX_SYSTEM:}/usr/bin:/bin" > "tests/unix/$name.expected"
     done
     exit 0
 fi
@@ -65,12 +70,18 @@ if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
 fi
 
 mkdir -p "$UX/bin" "$UX/at/stay"
-ux_wrong=""
-for source in tools/unix/*.omg; do
-    name=$(basename "$source" .omg)
-    said=$("$OMG_NATIVE" --check "$source" 2>&1; "$OMG_NATIVE" --build "$source" "$UX/bin/$name" 2>&1 >/dev/null)
-    [ -z "$said" ] || ux_wrong="$ux_wrong$name: $said"$'\n'
-done
+# ux_build <source>: check a command and build it, print only what is wrong
+ux_build() {
+    local name said
+    name=$(basename "$1" .omg)
+    said=$("$OMG_NATIVE" --check "$1" 2>&1; "$OMG_NATIVE" --build "$1" "$UX/bin/$name" 2>&1 >/dev/null)
+    [ -z "$said" ] || echo "$name: $said"
+}
+export -f ux_build
+export OMG_NATIVE UX
+ux_wrong=$(printf '%s\n' tools/unix/*.omg | xargs -P 4 -I{} bash -c 'ux_build {}')
+# some commands start others through a shell
+ux_wrong="$ux_wrong$("$OMG_NATIVE" --build tools/shell/shell.omg "$UX/bin/sh" 2>&1 >/dev/null)"
 assert_eq "all of them compile, and omg --check finds nothing wrong" "" "$ux_wrong"
 
 assert_eq "rm refuses to remove everything, or the place where you are" "asked" \
@@ -89,3 +100,8 @@ for script in tests/unix/*.sh; do
         fail "$name" "$(diff "tests/unix/$name.expected" "$UX/$name.out" | head -n 20)"
     fi
 done
+
+# less, more, top and watch take the whole screen: screens.omg types at them
+# on a terminal of its own and reads what is on it.
+"$OMG_NATIVE" --build tests/unix/screens.omg "$UX/screens" > /dev/null 2>&1
+assert_eq "less, more, top, watch and cal on a terminal" "everything as wanted" "$("$UX/screens" "$UX" 2>&1)"

@@ -64,8 +64,8 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk dates diff unpack)
-osu_two=(find modes sort space text xargs)
+osu_one=(awk dates diff lines sums unpack)
+osu_two=(bytes extras find modes sort space system text xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"
     osu_two=()

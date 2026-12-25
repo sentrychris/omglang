@@ -1,0 +1,296 @@
+;;;omg
+
+# split: a file in pieces, xaa, xab and so on.
+
+import "lib/cmd.omg" as cmd
+import "lib/run.omg" as run
+
+cmd.st.usage := "[-l LINES | -b SIZE | -C SIZE | -n PIECES] [-a LENGTH] [-d | -x] [-e] [-t SIGN] [--additional-suffix=TEXT] [--filter=COMMAND] [--verbose] [FILE [BEGINNING]]"
+
+alloc LONG := {"lines": "l", "bytes": "b", "line-bytes": "C", "number": "n", "suffix-length": "a", "elide-empty-files": "e", "separator": "t",
+    "additional-suffix": "S", "filter": "F", "verbose": "V", "numeric-suffixes": "D", "hex-suffixes": "X"}
+
+alloc st := {beginning: "x", ending: "", digits: "abcdefghijklmnopqrstuvwxyz", length: 2, fixed: false, count: 0, first: 0,
+    verbose: false, filter: none, out: none, process: none, size: 0, name: ""}
+
+# These two may stand without a value.
+proc completed(words) {
+    alloc out := []
+    for w in words {
+        if w == "--numeric-suffixes" { w := "-d" }
+        if w == "--hex-suffixes" { w := "-x" }
+        # -100 is short for -l 100
+        if length(w) > 1 and w[0] == "-" and cmd.digits(w[1:]) { w := "-l" + w[1:] }
+        append(out, w)
+    }
+    return out
+}
+
+# The ending of piece n: aa to yz, then zaaa to zyzz, and so on, so that they
+# stay in order; with -a, or numbers that begin elsewhere, only that long.
+proc ending(n) {
+    n += st.first
+    alloc base := length(st.digits)
+    alloc long := st.length
+    alloc front := ""
+    if not st.fixed {
+        loop true {
+            alloc room := (base - 1) * power(base, long - 1)
+            if n < room { break }
+            n -= room
+            front := front + st.digits[base - 1]
+            long += 1
+        }
+    } elif n >= power(base, long) {
+        cmd.fail("there are no more names for pieces")
+    }
+    alloc out := ""
+    for _ in 0..long {
+        out := st.digits[n % base] + out
+        n := n // base
+    }
+    return front + out
+}
+
+proc power(b, n) {
+    alloc out := 1
+    for _ in 0..n {
+        if out > 1000000000000 { return out }
+        out *= b
+    }
+    return out
+}
+
+proc next_piece() {
+    done()
+    st.name := st.beginning + ending(st.count) + st.ending
+    st.count += 1
+    if st.verbose { cmd.line(st.filter == none ? f"creating file '{st.name}'" : f"executing with FILE={st.name}") }
+    if st.filter == none {
+        st.out := file_open(st.name, "wb")
+    } else {
+        st.process := run.start([run.SHELL, "-c", st.filter], {stdin: "pipe", env: {FILE: st.name}})
+        if st.process.process == none { cmd.finish(1) }
+        st.out := st.process.stdin
+    }
+    st.size := 0
+    return none
+}
+
+proc done() {
+    if st.out == none { return none }
+    if st.process == none { file_close(st.out) } else { tcp_close(st.out) }
+    st.out := none
+    if st.process != none {
+        alloc code := process_wait(st.process.process, -1)
+        st.process := none
+        if code != 0 { cmd.fail(f"with FILE={st.name}, the command ended with {code}") }
+    }
+    return none
+}
+
+proc give(b) {
+    if length(b) == 0 { return none }
+    if st.out == none { next_piece() }
+    try {
+        cmd.write_all(st.out, b)
+    } except e {
+        # a command that has read enough is no mistake
+        if st.filter == none or cmd.errno(e) != 32 { cmd.fail(f"{st.name}: {cmd.why(e)}") }
+    }
+    st.size += length(b)
+    return none
+}
+
+proc by_bytes(h, most) {
+    loop true {
+        alloc b := cmd.piece(h)
+        if length(b) == 0 { return none }
+        alloc at := 0
+        loop at < length(b) {
+            if st.out != none and st.size == most { done() }
+            alloc room := st.out == none ? most : most - st.size
+            alloc to := at + room < length(b) ? at + room : length(b)
+            give(b[at:to])
+            at := to
+        }
+    }
+}
+
+proc by_lines(h, most, sign) {
+    alloc n := 0
+    loop true {
+        alloc b := cmd.piece(h)
+        if length(b) == 0 { return none }
+        alloc from := 0
+        for i, c in b {
+            if c != sign { continue }
+            n += 1
+            if n == most {
+                give(b[from:i + 1])
+                done()
+                from := i + 1
+                n := 0
+            }
+        }
+        give(b[from:])
+    }
+}
+
+# As many whole lines as fit into so many bytes. One that is longer is broken.
+proc by_both(path, most, sign) {
+    alloc b := cmd.needed(path)
+    alloc from := 0
+    alloc size := length(b)
+    loop from < size {
+        alloc full := from + most <= size
+        alloc to := full ? from + most : size
+        if full {
+            alloc end := to
+            loop end > from and b[end - 1] != sign { end -= 1 }
+            if end > from { to := end }
+        }
+        done()
+        next_piece()
+        give(b[from:to])
+        from := to
+    }
+    return none
+}
+
+# "4", "2/4", "l/4", "l/2/4", "r/4", "r/2/4": {how, only, of}
+proc pieces(text) {
+    alloc parts := cmd.fields_of(text, "/")
+    alloc how := ""
+    if parts[0] == "l" or parts[0] == "r" {
+        how := parts[0]
+        parts := parts[1:]
+    }
+    if length(parts) == 0 or length(parts) > 2 { cmd.bad_usage(f"'{text}' says no number of pieces") }
+    alloc of := cmd.number(parts[length(parts) - 1], "number of pieces")
+    alloc only := length(parts) == 2 ? cmd.number(parts[0], "piece") : 0
+    if of == 0 or only > of or (length(parts) == 2 and only == 0) { cmd.fail(f"there is no piece {text}") }
+    return {how: how, only: only, of: of}
+}
+
+proc by_number(path, n, leave_empty, sign) {
+    alloc b := cmd.needed(path)
+    alloc size := length(b)
+    alloc each := size // n.of
+    alloc more := size % n.of
+    alloc parts := [[] for _ in 0..n.of]
+    if n.how == "r" {
+        alloc from := 0
+        alloc k := 0
+        for i, c in b {
+            if c == sign {
+                append(parts[k], b[from:i + 1])
+                from := i + 1
+                k := (k + 1) % n.of
+            }
+        }
+        if from < size { append(parts[k], b[from:]) }
+    } elif n.how == "l" {
+        # a line belongs to the piece that it begins in
+        alloc from := 0
+        alloc k := 0
+        alloc end := each + (more > 0 ? 1 : 0)
+        loop from < size {
+            loop k < n.of - 1 and from >= end {
+                k += 1
+                end += each + (k < more ? 1 : 0)
+            }
+            alloc to := from
+            loop to < size and b[to] != sign { to += 1 }
+            if to < size { to += 1 }
+            append(parts[k], b[from:to])
+            from := to
+        }
+    } else {
+        alloc from := 0
+        for k in 0..n.of {
+            alloc to := from + each + (k < more ? 1 : 0)
+            append(parts[k], b[from:to])
+            from := to
+        }
+    }
+    if n.only > 0 {
+        for part in parts[n.only - 1] { cmd.put(part) }
+        return none
+    }
+    for part in parts {
+        alloc empty := true
+        for one in part { empty := empty and length(one) == 0 }
+        if empty and leave_empty { continue }
+        next_piece()
+        for one in part { give(one) }
+        done()
+    }
+    return none
+}
+
+proc main() {
+    alloc o := cmd.parse(completed(args[1:]), "l:b:C:n:a:edxt:|S:F:VD:X:", LONG)
+    alloc ways := 0
+    for way in ["l", "b", "C", "n"] { ways += o[way] == none ? 0 : 1 }
+    if ways > 1 { cmd.fail("a file cannot be split in two ways at once") }
+    if length(o.rest) > 2 { cmd.bad_usage(f"one argument too many: {o.rest[2]}") }
+    alloc path := length(o.rest) > 0 ? o.rest[0] : "-"
+    if length(o.rest) == 2 { st.beginning := o.rest[1] }
+    st.ending := o.S ?? ""
+    if str_find(st.ending, "/") >= 0 { cmd.fail("an ending cannot have a / in it") }
+    st.verbose := o.V > 0
+    st.filter := o.F
+    alloc sign := 10
+    if o.t != none {
+        alloc t := string_bytes(o.t == "\\0" ? "\x00" : o.t)
+        if length(t) != 1 { cmd.fail("-t takes one sign") }
+        sign := t[0]
+    }
+    alloc how := o.n == none ? none : pieces(o.n)
+    if st.filter != none and how != none and how.only > 0 { cmd.bad_usage("one piece alone goes to standard output, not to a command") }
+    alloc start := none
+    for [letter, value] in o.given {
+        if letter == "d" or letter == "D" { st.digits := "0123456789"  start := value }
+        if letter == "x" or letter == "X" { st.digits := "0123456789abcdef"  start := value }
+    }
+    if start != none {
+        alloc n := 0
+        for c in start {
+            alloc d := str_find(st.digits, c)
+            if d < 0 { cmd.fail(f"'{start}' is no number to begin with") }
+            n := n * length(st.digits) + d
+        }
+        st.first := n
+        st.fixed := true
+        if length(start) > st.length { st.length := length(start) }
+    }
+    if o.a != none and o.a != "0" {
+        st.length := cmd.number(o.a, "length")
+        st.fixed := true
+    }
+    if how != none {
+        # all names are as long as the last one needs
+        alloc need := 1
+        loop power(length(st.digits), need) < how.of + st.first { need += 1 }
+        if o.a != none and o.a != "0" and need > st.length { cmd.fail(f"names that are {st.length} long are not enough") }
+        if need > st.length { st.length := need }
+        st.fixed := true
+        by_number(path, how, o.e > 0, sign)
+    } elif o.C != none {
+        alloc most := cmd.size(o.C, "size")
+        if most == 0 { cmd.fail("a piece cannot have 0 bytes") }
+        by_both(path, most, sign)
+    } else {
+        alloc most := o.b != none ? cmd.size(o.b, "size") : cmd.number(o.l ?? "1000", "number of lines")
+        if most == 0 { cmd.fail("a piece cannot be empty") }
+        alloc h := cmd.open(path)
+        if h == none { return none }
+        if o.b != none { by_bytes(h, most) } else { by_lines(h, most, sign) }
+        cmd.close(h)
+    }
+    done()
+    return none
+}
+
+cmd.run("split", main)

@@ -16,14 +16,19 @@ mistake, never ignored.
 
 | Command | Options | Notes |
 | ------- | ------- | ----- |
+| `admin` | `[PROGRAM [ARGUMENT...]]` | One program as root, or a shell, after your password. Through the login service as well |
 | `awk` | `-F SIGN -v NAME=VALUE -f FILE -e PROGRAM`, `--sandbox` | The language of POSIX and most of what GNU's adds. See [awk](#awk) |
+| `base32`, `base64` | `-d -i -w COLUMNS` | |
 | `basename`, `dirname` | `-a -s ENDING -z` | |
 | `bunzip2`, `bzcat` | `-c -f -k -q -t -v` | Only unpack. See [archives](#archives) |
+| `cal` | `-3 -m -y`, `[[MONTH] YEAR]` | `-m`: weeks begin on Monday. Counts as we do now, also before 1582 |
 | `cat` | `-n -b -s -E -T -v -A` | |
 | `chgrp`, `chown` | `-R -h -H -L -P -v -c -f --from=OWNER --reference=FILE` | `USER`, `USER:GROUP`, `USER:`, `:GROUP`, names or numbers |
 | `chmod` | `-R -v -c -f --reference=FILE` | `644`, `u+x,go-w`, `a=rX`, `g=u` |
+| `cksum` | `-a NAME -c -w -z`, `--untagged`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | Without `-a` the short one of POSIX; with it `bsd sysv md5 sha1 sha224 sha256 sha384 sha512` |
 | `clear` | | |
 | `cmp` | `-b -l -s -n BYTES -i SKIP[:SKIP2]` | |
+| `comm` | `-1 -2 -3 -z`, `--total`, `--check-order`, `--nocheck-order`, `--output-delimiter=TEXT` | |
 | `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
 | `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |
 | `date` | `-d DATE -f FILE -r FILE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT` | Only shows the clock, and does not set it. Dates are explained [below](#dates) |
@@ -33,42 +38,68 @@ mistake, never ignored.
 | `du` | `-a -b -c -h -k -m -s -B UNIT -d LEVELS -D -L -l -S -t SIZE -x -X FILE -0`, `--si`, `--inodes`, `--time`, `--time-style`, `--exclude`, `--files0-from` | |
 | `echo`, `true`, `false` | `-n` | The shell has its own; these are for programs that start others |
 | `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | |
+| `expand`, `unexpand` | `-i -t STOPS`; `-a -t STOPS`, `--first-only` | `-t 4`, `-t 2,8,20`, `-t 4,/8`, `-t 4,+8` |
+| `expr` | | Whole numbers of any size. `:`, `match`, `substr`, `index`, `length` |
 | `find` | `-H -L -P`; `-name -path -regex -lname` and the same with `i`; `-type -xtype -size -empty -perm -links -inum -samefile -user -group -uid -gid -nouser -nogroup -readable -writable -executable -mtime -mmin -newer` and the same with `a` and `c`; `-newerXY -daystart -fstype -maxdepth -mindepth -depth -xdev -prune -quit`; `-print -print0 -printf -ls -exec -execdir -ok -delete` and the ones that write to a file; `! -a -o , ( )` | Lists each folder in the order of the alphabet |
+| `fold` | `-b -s -w WIDTH` | Counts characters; GNU's counts bytes |
 | `free` | `-b -k -m -g -h` | |
-| `gzip`, `gunzip`, `zcat` | `-c -d -f -k -l -n -N -q -r -S ENDING -t -v -1`...`-9` | Only gzip; the others have commands of their own |
 | `grep` | `-E -F -i -n -v -w -x -c -l -L -o -q -s -r -h -H -b -a -m -A -B -C -e -f`, `--include`, `--exclude`, `--exclude-dir` | See [expressions](#expressions) |
+| `groups`, `logname`, `tty`, `nproc` | `-s` for `tty`; `--all`, `--ignore=N` for `nproc` | |
+| `gzip`, `gunzip`, `zcat` | `-c -d -f -k -l -n -N -q -r -S ENDING -t -v -1`...`-9` | Only gzip; the others have commands of their own |
 | `head` | `-n LINES -c BYTES -q -v -z`, `-5` | `-n -5`: all but the last five |
 | `hex` | | A small one, made to be read: bytes and letters side by side |
 | `hostname` | `-s` | Only says it |
 | `id`, `whoami` | `-u -g -G -n` | `id NAME` says it about somebody else |
+| `install` | `-c -d -D -m MODE -o OWNER -g GROUP -p -T -v -t DIR` | A file that is there is replaced, not written into, so a program that is running goes on as it was |
+| `join` | `-a FILE -v FILE -e TEXT -i -j FIELD -1 FIELD -2 FIELD -o FORMAT -t SIGN -z`, `--header`, `--check-order`, `--nocheck-order` | |
 | `kill` | `-TERM -KILL -0 -s -l` | Other signals cannot be sent yet |
+| `killall` | `-TERM -KILL -0 -I -q -v -w -u USER` | By the exact name |
+| `less`, `more` | `-N -S -i -I -F -X -R`, `+LINE`, `+/TEXT` | See [on a terminal](#on-a-terminal) |
 | `ln` | `-s -f -n -T -v -t DIR` | Only with `-s`: OMG cannot give a file a second name of the other kind yet |
 | `ls` | `-1 -a -A -C -d -F -g -h -l -L -n -o -p -r -R -s -S -t -U`, `--color` | Columns and colours on a terminal |
+| `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum` | `-b -t -c -w -z`, `--tag`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | |
 | `mkdir` | `-p -v -m MODE` | |
+| `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | See [known gaps](#known-gaps) |
 | `mv` | `-f -i -n -T -v -t DIR` | To another disk it copies under a passing name, renames, then removes: nothing is lost when that ends in the middle |
+| `nl` | `-b -h -f STYLE -d SIGNS -i STEP -l LINES -n FORM -p -s TEXT -v FIRST -w WIDTH` | |
+| `od` | `-A BASE -j SKIP -N COUNT -t TYPE -v -w WIDTH -S LENGTH`, `--endian`, `-a -b -c -d -f -h -i -l -o -s -x` | |
 | `passwd` | | Your own password, through the [login service](../login/) |
-| `admin` | `[PROGRAM [ARGUMENT...]]` | One program as root, or a shell, after your password. Through the login service as well |
+| `paste` | `-s -z -d SIGNS` | |
+| `pgrep`, `pkill` | `-c -f -i -l -n -o -v -x -a -d TEXT -u USERS -P PARENTS -g GROUPS`; the signal for `pkill` | |
 | `poweroff`, `reboot` | | They ask [`/bin/init`](../init/) |
+| `printenv`, `pwd` | `-0`; `-L -P` | |
+| `printf`, `test` | | The same as in the shell; these are for programs that start others |
 | `ps` | `-e -f -l -o COLUMNS -p NUMBERS`, `aux` | Without options: what runs on this terminal |
 | `readlink`, `realpath` | `-e -f -m -n -z`; `-e -m -s -z` | |
+| `rev`, `tac` | `-b -s TEXT` for `tac` | `rev` keeps the bytes of a letter together |
 | `rm` | `-r -f -i -d -v` | Refuses `/`, and the directory you are in or one above it, also through links |
 | `rmdir` | `-p -v`, `--ignore-fail-on-non-empty` | |
 | `sed` | `-n -E -s -u -z -i[ENDING] -e SCRIPT -f FILE -l N`, `--posix`, `--follow-symlinks`, `--sandbox` | All commands of POSIX and GNU's but `e`, which runs programs, and `v` |
 | `seq` | `-w -s TEXT` | |
+| `shuf` | `-e -i FIRST-LAST -n COUNT -o FILE -r -z` | With random numbers of the system |
 | `sleep` | | `0.5`, `2m`, `1h`, several add up |
 | `sort` | `-b -d -f -g -h -i -M -n -r -R -V -c -C -m -s -u -z -k FROM[,TO] -t SIGN -o FILE`, `--files0-from` | By bytes, as GNU's does with `LC_ALL=C` |
+| `split` | `-l LINES -b SIZE -C SIZE -n PIECES -a LENGTH -d -x -e -t SIGN`, `--additional-suffix`, `--filter=COMMAND`, `--verbose` | |
 | `stat` | `-L -f -t -c FORMAT`, `--printf=FORMAT` | When a file was made is not known |
+| `strings` | `-a -f -n LENGTH -t BASE` | |
 | `tail` | `-n LINES -c BYTES -f -F -q -v -z -s SECONDS`, `--pid`, `--retry`, `-5`, `+5` | `-f` looks every second, or as `-s` says |
 | `tar` | `-c -x -t -f FILE -z -j -J -a -v -C DIR -k -m -p -O -h -T FILE -X FILE`, `--exclude`, `--strip-components`, `--owner`, `--group`, `--numeric-owner`, `--mtime`, `--sort=name` and more, see `--help` | See [archives](#archives) |
 | `tee` | `-a -i` | |
+| `time` | `-p -a -o FILE` | The shell has none of its own, so this one also measures no pipelines |
+| `timeout` | `-s TERM -s KILL -k TIME -p -f -v` | Ends all that the command has started |
+| `top` | `-b -n TIMES -d SECONDS -o ORDER -u USER -p NUMBERS -c -i` | See [on a terminal](#on-a-terminal). `-b` writes lists |
 | `touch` | `-c -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
 | `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
+| `tree` | `-a -d -f -F -h -s -L DEPTH`, `--noreport` | |
+| `tsort` | | |
 | `uname` | `-a -m -n -r -s -v` | |
 | `uniq` | `-c -d -D -u -i -z -f FIELDS -s SIGNS -w SIGNS`, `--group`, `--all-repeated` | |
+| `unlink` | | |
 | `unxz`, `xzcat` | `-c -f -k -q -t -v` | Only unpack |
 | `unzip` | `-l -t -p -o -j -n -q -C -D -L -d DIR -x PATTERN` | See [archives](#archives) |
 | `unzstd`, `zstdcat` | `-c -f -k -q -t -v -o FILE`, `--rm` | Only unpack. As with `zstd` the packed file stays, unless `--rm` is given |
 | `uptime` | `-p -s` | |
+| `watch` | `-n SECONDS -t -e -g -x` | Shows only what a command writes, without colours |
 | `wc` | `-c -m -l -w -L`, `--total`, `--files0-from` | |
 | `which` | `-a` | |
 | `xargs` | `-0 -a FILE -d SIGN -E END -I NAME -L LINES -n COUNT -o -P COUNT -p -r -s SIZE -t -x` | |
@@ -147,6 +178,19 @@ GNU's took 11, and `xzcat` 30 MB of memory. Unpacking bzip2 takes three
 times as long as with its own program, and Zstandard eight times, which is
 still 150 MB in a second.
 
+## On a terminal
+
+`less` reads only as much as it needs, so it opens a long file at once and
+follows a pipe that is still written to. Space, `b`, `d`, `u`, the arrows,
+Page Up and Down, Home and End move; `g` and `G` go to the line whose number
+was typed before them; `/` and `?` search, `n` and `N` go to the next place;
+`m` and `'` mark a place and return to it; `-N`, `-S` and `-i` can be typed
+while it runs; `F` follows a file that grows; `h` lists the keys. It starts
+no other programs. `more` is the same but that it ends when the text does.
+
+`top` shows what keeps the computer busy. `P M T N` are its orders, `R` turns
+them around, `k` ends a program, `u` shows one user's, `h` lists the rest.
+
 ## Different from GNU's
 
 What a command prints is meant to be the same to the byte, but for messages
@@ -166,6 +210,11 @@ about mistakes, which are in our own words. Known differences:
 - `xargs` takes the exit statuses 129 to 159 for the end by a signal, and stops.
 - Moments are exact to milliseconds: `date +%N` ends in six zeros.
 - `chown -v` does not make up whose a file was that it cannot reach.
+- `fold` counts characters, not bytes, and never cuts one.
+- `strings` finds text in UTF-8 as GNU's does with `LC_ALL=C`: only ASCII.
+- `split --hex-suffixes=a` begins at `a` and goes on with `b`. GNU's goes on
+  with other numbers.
+- `cksum -c` ignores a line whose name is empty.
 - `gzip` and `zip` pack a little differently, so the bytes of an archive are
   not the same. 16 MB of sources became 0.6 % larger than GNU's `gzip` makes
   them, and took 1.4 seconds instead of 0.6.
@@ -208,8 +257,13 @@ only a moment. GNU's commands hold on to directories instead, for which OMG
 has no calls yet (L34 in the [backlog](../../BACKLOG.md)). For the same
 reason a tree deeper than 4,096 bytes of names is out of reach.
 
-`sed -i` cannot ask the system for a file that nobody else has made in the
-same moment, so it looks first whether there is one of that name.
+`sed -i` and `mktemp` cannot ask the system for a file that nobody else has
+made in the same moment, so they look first whether there is one of that
+name. `mktemp -d` has no such gap.
+
+`kill`, `pkill`, `killall`, `timeout` and `top` can only send TERM and KILL,
+and look with 0. There is no `nohup`, `sync`, `truncate` or `link` yet, and
+`date` does not set the clock: OMG has no calls for these.
 
 ## Tests
 
