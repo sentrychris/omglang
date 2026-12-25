@@ -82,7 +82,7 @@ work.
 | [`near.omg`](near.omg) | Multicast DNS: this computer's name, and those of others |
 | [`servers.omg`](servers.omg) | Name servers, and what they have said |
 | [`message.omg`](message.omg) | Messages as they are in packets |
-| [`address.omg`](address.omg) | Addresses as text and as bytes |
+| [`address.omg`](../lib/address.omg) | Addresses as text and as bytes |
 | [`real.omg`](real.omg) | The sockets and files of this computer |
 
 `service.omg` and what is below it touch no socket and no clock. The tests give
