@@ -90,7 +90,7 @@ The same image also starts from UEFI. QEMU's UEFI firmware is the package `ovmf`
 
 #### Network cards
 
-The kernel drives four Intel gigabit cards and the virtio card that only virtual machines have. Each is tested in QEMU on every pull request; none has been tried on a real machine or with another hypervisor yet. If there are several, it uses the first one that starts.
+The kernel drives these cards. Each is tested in QEMU on every pull request; none has been tried on a real machine or with another hypervisor yet.
 
 | Card | PCI id | Where it is found | QEMU option |
 | ---- | ------ | ----------------- | ----------- |
@@ -98,7 +98,25 @@ The kernel drives four Intel gigabit cards and the virtio card that only virtual
 | 82545EM | `8086:100F` | VMware, VirtualBox | `-nic user,model=e1000-82545em` |
 | 82544GC | `8086:100C` | | `-nic user,model=e1000-82544gc` |
 | 82574L | `8086:10D3` | Real boards, QEMU's default on `-M q35` | `-nic user,model=e1000e` |
+| 82576 | `8086:10C9` | Servers, cards with several sockets | `-nic user,model=igb` |
+| RTL8139C+ | `10EC:8139`, revision 20 and up | Older computers | `-nic user,model=rtl8139` |
 | Virtio | `1AF4:1000`, `1AF4:1041` | Virtual machines: KVM with libvirt or Proxmox, clouds, a choice in VirtualBox | `-nic user,model=virtio` |
+
+**Nobody has tried these yet, not even in QEMU, because it does not have them.** They are close relatives of the cards above, and the drivers were written for them too, by what their makers' documents and other systems' drivers say. Please tell us if you have one, whether it works or not: the lines with `Network` on COM1, or what `net` and `lspci` say.
+
+| Cards | Where they are found |
+| ----- | -------------------- |
+| Realtek RTL8168, RTL8111, RTL8169, RTL8101 to RTL8106 | Most cheap boards and laptops |
+| Intel I217, I218, I219 | Desktops and laptops with Intel's chipsets since 2013 |
+| Intel 82566, 82567, 82577, 82578, 82579 | The same, 2006 to 2012 |
+| Intel I210, I211, I350, I354, 82575, 82580 | Servers and better boards |
+| Intel 82571, 82572, 82573, 82583 | Older cards and boards |
+
+There is no driver for the cards with 2.5 Gbit/s (Realtek RTL8125, Intel I225 and I226), for wireless ones, or for adapters on USB.
+
+If there are several cards, one is used at a time: the first that has a cable in it. When that is pulled out, the others are tried after five seconds. `net` says which one it is.
+
+Cards on PCI Express interrupt by message (MSI), because what UEFI says about interrupt lines is often nothing at all. If a card's interrupts do not arrive, the kernel notices, says so on COM1, and looks at the card a hundred times a second.
 
 ### 4. Boot on Real x86-64 Hardware
 
@@ -161,9 +179,11 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |
 | [`tools/os/kernel/mount.omg`](kernel/mount.omg) | Partition tables (MBR with logical partitions, GPT), which volume is at which directory, and the task `sys/diskd`, which finishes the changes on FAT disks a second or so after the last one |
 | [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
-| [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
+| [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC, 82574L and the ones in Intel's chipsets, interrupt driven, 128 receive and 256 send buffers |
+| [`tools/os/kernel/igb.omg`](kernel/igb.omg) | The same for Intel's cards with several queues: 82576, I210, I350 and others |
+| [`tools/os/kernel/realtek.omg`](kernel/realtek.omg) | Realtek's: RTL8139C+, RTL8169, RTL8168 and others |
 | [`tools/os/kernel/virtio_net.omg`](kernel/virtio_net.omg) | Virtio network card, interrupt driven, 128 receive and 128 send buffers |
-| [`tools/os/kernel/card.omg`](kernel/card.omg) | The network card, whichever driver it has |
+| [`tools/os/kernel/card.omg`](kernel/card.omg) | The network card in use, whichever driver it has |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, UDP sockets, and packets to the machine itself. No multicast |
 | [`tools/os/kernel/icmp.omg`](kernel/icmp.omg) | ICMP: answers pings, reports closed ports, tells the socket whose packet did not arrive, and the sockets of `ping` and `traceroute` |
@@ -773,6 +793,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
 | `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8, and look up the names that arrive on UDP port 9 |
+| `net=deaf` | For tests: a network card that never interrupts |
 | `init=none` | `/bin/init` is not started, if there is one |
 | `cpus=2` | Use no more than two processor cores |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |

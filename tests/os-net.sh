@@ -146,6 +146,71 @@ osn_jobs="$osn_jobs $!"
 (osn_peer peer_tcp virtio-net-pci,disable-modern=on "net=echo") &
 osn_jobs="$osn_jobs $!"
 
+# And cards of real computers: Realtek's with rings, Intel's for servers.
+(osn_peer peer_ip rtl8139 "net=echo" small) &
+osn_jobs="$osn_jobs $!"
+(osn_peer peer_tcp igb "net=echo") &
+osn_jobs="$osn_jobs $!"
+
+# osn_cables: a machine with two cards. The cable is in the second, and later in the
+# first.
+osn_cables() {
+    local run="$OSN_W/cables" qemu
+    trap '' PIPE
+    mkfifo "$run.mon"
+    "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/omgos.img" \
+        -serial "file:$run.log" -monitor stdio \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -netdev user,id=n0 -device rtl8139,netdev=n0,id=one,mac=52:54:00:00:00:01 \
+        -netdev user,id=n1 -device igb,netdev=n1,id=two,mac=52:54:00:00:00:02 \
+        < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    echo "set_link one off" >&8
+    osn_wait "$run.log" '^\[OMG-OS\] Network: .* card 2 of 2'
+    osn_wait "$run.log" '^\[NET\] address 10\.'
+    osn_wait "$run.log" '^\[NET\] address fe80:'
+    echo "set_link two off" >&8
+    echo "set_link one on" >&8
+    osn_times 2 "$run.log" '^\[OMG-OS\] Network: .* card 1 of 2'
+    osn_times 2 "$run.log" '^\[NET\] address 10\.'
+    osn_times 2 "$run.log" '^\[NET\] address fe80:'
+    osn_type "ping 10.0.2.2"
+    osn_wait "$run.log" '^\[TERM\] 4 sent, '
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+}
+osn_cables &
+osn_jobs="$osn_jobs $!"
+
+# osn_deaf: a machine whose card does not interrupt.
+osn_deaf() {
+    local run="$OSN_W/deaf" qemu
+    trap '' PIPE
+    mkfifo "$run.mon"
+    "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/omgos.img" \
+        -serial "file:$run.log" -monitor stdio \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial net=deaf" \
+        -netdev user,id=n0 -device e1000e,netdev=n0 \
+        < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.log" '^\[NET\] address 10\.'
+    osn_type "ping 10.0.2.2"
+    osn_wait "$run.log" '^\[TERM\] 4 sent, '
+    osn_type "ping 10.0.2.2"
+    osn_times 2 "$run.log" '^\[TERM\] 4 sent, '
+    osn_type "ping 10.0.2.2"
+    osn_times 3 "$run.log" '^\[TERM\] 4 sent, '
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+}
+osn_deaf &
+osn_jobs="$osn_jobs $!"
+
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
 assert_contains "the web server builds" "built:" "$osn_build"
@@ -570,4 +635,23 @@ osn_report peer_ip virtio-net-pci,disable-legacy=on
 
 section "OMG-OS: TCP with a virtio card of the older kind"
 osn_report peer_tcp virtio-net-pci,disable-modern=on
+
+section "OMG-OS: ARP, IP, ICMP, UDP and DHCP with a card of Realtek"
+osn_report peer_ip rtl8139
+
+section "OMG-OS: TCP with an Intel card for servers"
+osn_report peer_tcp igb
+
+section "OMG-OS: several network cards, and one that does not interrupt"
+osn_cards() { grep '^\[OMG-OS\] Network: \|^\[NET\] address fe80\|answered' "$OSN_W/$1.log" | tr -d '\r' | sed 's/^\[[^ ]* //; s/, fastest.*//; s/ irq=[0-9][0-9]*/ irq/'; }
+assert_eq "the card with the cable is used, and the other when the cable is moved" \
+    "Network: Realtek RTL8139C+ 52:54:00:00:00:01 irq, card 1 of 2
+Network: Intel 82576 52:54:00:00:00:02 irq=message, card 2 of 2
+address fe80::5054:ff:fe00:2/64
+Network: Realtek RTL8139C+ 52:54:00:00:00:01 irq, card 1 of 2
+address fe80::5054:ff:fe00:1/64
+4 sent, 4 answered" "$(osn_cards cables)"
+assert_eq "a card whose interrupts get lost is looked at instead" "1 3" \
+    "$(grep -c 'WARN: the interrupts of the network card get lost' "$OSN_W/deaf.log") $(grep -c '^\[TERM\] 4 sent, 4 answered' "$OSN_W/deaf.log")"
+assert_eq "and nothing panicked" "" "$(cat "$OSN_W/cables.log" "$OSN_W/deaf.log" | grep '^\[FAULT\]\|^\[PANIC\]')"
 fi

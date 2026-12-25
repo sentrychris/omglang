@@ -18,7 +18,9 @@ alloc net_ready         := 0               # 1: net_init had the memory it needs
 alloc net_present       := 0               # 1: a card was found and started
 alloc net_model         := 0               # its name, an OMG string
 alloc net_mac           := 0               # its address, 6 bytes
-alloc net_irq_line      := 0               # 0: the card is only polled
+alloc net_irq_line      := 0               # or CARD_BY_MESSAGE, or 0: the card is only polled
+alloc net_card_said     := 0
+alloc net_irq_missed    := 0               # frames that nothing had told of, one after the other
 alloc net_lock          := 0               # the holder's task slot + 1
 alloc net_pid           := 0
 
@@ -31,6 +33,8 @@ alloc net_tx_frames     := 0
 alloc net_tx_bytes      := 0
 alloc net_tx_dropped    := 0
 alloc net_tx_waiting    := 0               # frames that the card has not been told of
+alloc NET_IRQ_MISSED    := 8               # after so many its interrupts do not arrive
+alloc NET_CABLE_WAIT    := 500             # ticks: a card needs up to 4 s to find out who is there
 alloc NET_TX_BATCH      := 16              # so many at the most
 
 # === Lock ===================================================================
@@ -136,7 +140,9 @@ proc daemon_net() {
     alloc next_tick := 0
     alloc next_reap := 0
     alloc next_tcp := 0
+    alloc unplugged := pit_ticks
     loop 1 {
+        alloc irqs := net_irqs
         alloc flags := hal_irq_save()
         if net_work == 0 {
             # At least once per tick when the card cannot interrupt.
@@ -146,11 +152,17 @@ proc daemon_net() {
             }
             sched_wait(CHAN_NET, ticks)
         }
+        alloc told := net_work
         net_work := 0
         hal_irq_restore(flags)
 
         net_acquire()
-        card_poll(net_input)
+        alloc seen := card_poll(net_input)
+        if net_irqs != irqs {
+            net_irq_missed := 0
+        } elif seen != 0 and told == 0 and net_irq_line != 0 {
+            net_irqs_get_lost()
+        }
         lo_poll()
         if lo_count > 0 {
             net_work := 1
@@ -160,6 +172,15 @@ proc daemon_net() {
             arp_tick()
             nd_tick()
             fr_tick()
+            if card_count > 1 {
+                if net_link_up() {
+                    unplugged := pit_ticks
+                    if net_card_said != card_now { net_say_card() }
+                } elif pit_ticks - unplugged >= NET_CABLE_WAIT {
+                    net_look_for_cable()
+                    unplugged := pit_ticks
+                }
+            }
         }
         if pit_ticks >= next_reap {
             next_reap := pit_ticks + 100
@@ -173,6 +194,37 @@ proc daemon_net() {
         }
     }
     return 0
+}
+
+# There were frames, and the card had not interrupted for them. That happens when it is
+# just about to, but not again and again.
+proc net_irqs_get_lost() {
+    net_irq_missed += 1
+    if net_irq_missed < NET_IRQ_MISSED {
+        return 0
+    }
+    net_irq_missed := 0
+    net_irq_line := 0
+    ser_puts("[OMG-OS] WARN: the interrupts of the network card get lost, going on without")
+    ser_nl()
+    return 1
+}
+
+# The card in use has no cable. Take the next one, and look at that for a while.
+proc net_look_for_cable() {
+    alloc n := card_after(card_now)
+    if n < 0 or (n == card_now and card_driver != 0) {
+        return 0
+    }
+    net_tx_waiting := 0
+    if card_start(n, net_mac) == 0 {
+        return 0
+    }
+    net_model := card_model_omg(n)
+    net_irq_line := card_irq_on()
+    # Our addresses had the number of the other card in them.
+    nd_new_card()
+    return 1
 }
 
 # Find the card and switch it on. Interrupts and the scheduler must be running.
@@ -210,42 +262,61 @@ proc net_start_card() {
     if net_mac == 0 {
         return 0
     }
-    alloc nth := 0
-    alloc ent := card_find(0)
-    loop ent != 0 {
-        net_model := card_model_omg(ent)
-        if card_start(ent, net_mac) != 0 {
+    if card_init() == 0 {
+        ser_puts("[OMG-OS] Network: no supported card")
+        ser_nl()
+        return 0
+    }
+    alloc n := 0
+    loop n < card_count {
+        net_model := card_model_omg(n)
+        if card_start(n, net_mac) != 0 {
             break
         }
         ser_puts("[OMG-OS] Network: ")
         ser_puts(net_model)
         ser_puts(" did not start")
         ser_nl()
-        nth += 1
-        ent := card_find(nth)
+        n += 1
     }
-    if ent == 0 {
-        ser_puts("[OMG-OS] Network: no supported card")
-        ser_nl()
+    if n == card_count {
         return 0
     }
     net_present := 1
-    if card_irq_on() != 0 {
-        net_irq_line := __peek8(ent + PCI_OFF_IRQ)
-    }
+    net_irq_line := card_irq_on()
 
+    net_say_card()
+    return 1
+}
+
+# On COM1: which card is in use.
+proc net_say_card() {
+    net_card_said := card_now
     alloc text := kcalloc(24)
-    if text != 0 {
-        fmt_mac(text, net_mac)
-        ser_puts("[OMG-OS] Network: ")
-        ser_puts(net_model)
-        ser_puts(" ")
-        ser_puts_cstr(text)
+    if text == 0 {
+        return 0
+    }
+    fmt_mac(text, net_mac)
+    alloc flags := ser_turn()
+    ser_puts("[OMG-OS] Network: ")
+    ser_puts(net_model)
+    ser_puts(" ")
+    ser_puts_cstr(text)
+    if net_irq_line == CARD_BY_MESSAGE {
+        ser_puts(" irq=message")
+    } else {
         ser_puts(" irq=")
         ser_dec(net_irq_line)
-        ser_nl()
-        kfree(text)
     }
+    if card_count > 1 {
+        ser_puts(", card ")
+        ser_dec(card_now + 1)
+        ser_puts(" of ")
+        ser_dec(card_count)
+    }
+    ser_nl()
+    hal_irq_restore(flags)
+    kfree(text)
     return 1
 }
 

@@ -1786,13 +1786,17 @@ osb_nic() {
     osb_try "$1" "$2" "$osb_img" "${osb_audio[@]}" -nic "$3" \
         -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
 }
-osb_nics="nic82545 nic82544 nic82574 nonic"
+osb_nics="nic82545 nic82544 nic82574 nic82576 nic8139 nonic"
 osb_pids=()
 (osb_nic nic82545 "Intel 82545EM" user,model=e1000-82545em) &
 osb_pids+=($!)
 (osb_nic nic82544 "Intel 82544GC" user,model=e1000-82544gc) &
 osb_pids+=($!)
 (osb_nic nic82574 "Intel 82574L" user,model=e1000e) &
+osb_pids+=($!)
+(osb_nic nic82576 "Intel 82576" user,model=igb) &
+osb_pids+=($!)
+(osb_nic nic8139 "Realtek RTL8139C+" user,model=rtl8139) &
 osb_pids+=($!)
 (osb_nic nonic "no card at all" none) &
 osb_pids+=($!)
