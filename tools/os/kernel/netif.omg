@@ -1,0 +1,290 @@
+# tools/os/kernel/netif.omg
+#
+# What programs can ask about the network cards (raw-mode x86-64), with ioctl on a
+# socket of any kind: which there are, their addresses and what they can do. ifconfig,
+# arp and many others do it this way; ip asks through netlink.omg.
+#
+# There are two: lo, the machine itself, is number 1, and eth0 is number NET_IFACE when
+# there is a card. Settings come from /etc/network and DHCP (netcfg.omg), and cannot be
+# changed from here.
+
+alloc IFACE_LO         := 1
+
+alloc EPFNOSUPPORT     := 96
+
+# What a card is, in the bits of Linux.
+alloc IFF_UP           := 0x1
+alloc IFF_BROADCAST    := 0x2
+alloc IFF_LOOPBACK     := 0x8
+alloc IFF_RUNNING      := 0x40
+alloc IFF_MULTICAST    := 0x1000
+alloc IFF_LOWER_UP     := 0x10000         # the cable is in; only netlink tells
+
+alloc IFREQ_SIZE       := 40              # 16 bytes for the name, 24 for the answer
+alloc IFREQ_VALUE      := 16
+
+proc iface_count() {
+    return 1 + (net_present != 0)
+}
+
+proc iface_name(iface, out) {
+    if iface == IFACE_LO { return cstr_copy_omg(out, "lo", 16) }
+    return cstr_copy_omg(out, "eth0", 16)
+}
+
+# The number of the one with that name, or 0. What follows a colon is another address of
+# the same card, which we never have.
+proc iface_named(name) {
+    if cstr_eq_omg(name, "lo") != 0 { return IFACE_LO }
+    if net_present != 0 and cstr_eq_omg(name, "eth0") != 0 { return NET_IFACE }
+    return 0
+}
+
+proc iface_flags(iface) {
+    if iface == IFACE_LO { return IFF_UP | IFF_LOOPBACK | IFF_RUNNING }
+    alloc flags := IFF_UP | IFF_BROADCAST | IFF_MULTICAST
+    if net_link_up() != 0 { flags := flags | IFF_RUNNING }
+    return flags
+}
+
+proc iface_mtu(iface) {
+    if iface == IFACE_LO { return LO_ROOM + IP_HDR }
+    return IP_MTU
+}
+
+# Its IPv4 address and mask, 0 when it has none.
+proc iface_ip(iface) {
+    if iface == IFACE_LO { return 0x7F000001 }
+    return net_ip
+}
+
+proc iface_mask(iface) {
+    if iface == IFACE_LO { return 0xFF000000 }
+    return net_mask
+}
+
+proc iface_broadcast(iface) {
+    if iface == IFACE_LO { return 0 }
+    return net_ip | (net_mask ^ 0xFFFFFFFF)
+}
+
+# A struct sockaddr_in at `at`, which is empty.
+proc ifreq_ip(at, ip) {
+    __poke16(at, AF_INET)
+    return put_be32(at + 4, ip)
+}
+
+proc iface_ioctl(p, d, request, uarg) {
+    if request == 0x8912 {                      # SIOCGIFCONF
+        return iface_list(p, uarg)
+    }
+    if request == 0x8954 {                      # SIOCGARP
+        return iface_arp(p, uarg)
+    }
+    if request == 0x8946 {                      # SIOCETHTOOL
+        return iface_ethtool(p, uarg)
+    }
+    alloc b := __peek64(p + P_BUF)
+    alloc at := b + IFREQ_VALUE
+    if iface_is_change(request) {
+        if user_is_root(p) == 0 {
+            return 0 - EPERM
+        }
+        if request != 0x8914 {
+            return 0 - EOPNOTSUPP
+        }
+    }
+    if copy_from_user(__peek64(p + P_AS), b, uarg, IFREQ_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    if request == 0x8910 {                      # SIOCGIFNAME
+        alloc n := __peek32(at)
+        if n < 1 or n > iface_count() {
+            return 0 - ENODEV
+        }
+        __memset(b, 0, 16)
+        iface_name(n, b)
+        return iface_give(p, uarg, b)
+    }
+    __poke8(b + 15, 0)
+    alloc i := 0
+    loop i < 15 {
+        if __peek8(b + i) == 58 { __poke8(b + i, 0) }
+        i += 1
+    }
+    alloc iface := iface_named(b)
+    if iface == 0 {
+        return 0 - ENODEV
+    }
+    if request == 0x8914 {                      # SIOCSIFFLAGS: it is on, and stays on
+        if (__peek16(at) & IFF_UP) != 0 {
+            return 0
+        }
+        return 0 - EOPNOTSUPP
+    }
+    # Only a socket for IPv4 knows such addresses.
+    alloc has_ip := 0
+    if __peek64(d + FD_KIND) == FD_SOCKET { has_ip := __peek64(__peek64(d + FD_FILE) + SK_SPEAKS) == SPEAKS_4 }
+    if copy_from_user(__peek64(p + P_AS), b, uarg, 16) == 0 {
+        return 0 - EFAULT
+    }
+    if request == 0x8915 or request == 0x8917 or request == 0x8919 or request == 0x891B {
+        if has_ip == 0 {
+            return 0 - ENOTTY
+        }
+        if iface_ip(iface) == 0 {
+            return 0 - EADDRNOTAVAIL
+        }
+        __memset(at, 0, 16)
+        # SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR and SIOCGIFNETMASK
+        if request == 0x8915 or request == 0x8917 { ifreq_ip(at, iface_ip(iface)) }
+        if request == 0x8919 { ifreq_ip(at, iface_broadcast(iface)) }
+        if request == 0x891B { ifreq_ip(at, iface_mask(iface)) }
+        return iface_give(p, uarg, b)
+    }
+    if request == 0x8913 {                      # SIOCGIFFLAGS
+        __poke16(at, iface_flags(iface))
+    } elif request == 0x891D {                  # SIOCGIFMETRIC
+        __poke32(at, 0)
+    } elif request == 0x8921 {                  # SIOCGIFMTU
+        __poke32(at, iface_mtu(iface))
+    } elif request == 0x8927 {                  # SIOCGIFHWADDR
+        __memset(at, 0, 24)
+        __poke16(at, iface_type(iface))
+        if iface != IFACE_LO { __memcpy(at + 2, net_mac, 6) }
+    } elif request == 0x8933 {                  # SIOCGIFINDEX
+        __poke32(at, iface)
+    } elif request == 0x8942 {                  # SIOCGIFTXQLEN
+        __poke32(at, IFACE_QUEUE)
+    } elif request == 0x8970 {                  # SIOCGIFMAP
+        __memset(at, 0, 24)
+    } else {
+        return 0 - ENOTTY
+    }
+    return iface_give(p, uarg, b)
+}
+
+# Of the many questions of ethtool only one: whether the cable is in.
+proc iface_ethtool(p, uarg) {
+    alloc space := __peek64(p + P_AS)
+    alloc b := __peek64(p + P_BUF)
+    if copy_from_user(space, b, uarg, IFREQ_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    alloc uvalue := __peek64(b + IFREQ_VALUE)
+    if copy_from_user(space, b + IFREQ_SIZE, uvalue, 4) == 0 {
+        return 0 - EFAULT
+    }
+    __poke8(b + 15, 0)
+    alloc iface := iface_named(b)
+    if iface == 0 {
+        return 0 - ENODEV
+    }
+    if __peek32(b + IFREQ_SIZE) != 10 {         # ETHTOOL_GLINK
+        return 0 - EOPNOTSUPP
+    }
+    if num_give(p, uvalue + 4, iface == IFACE_LO or net_link_up() != 0, 4) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+alloc IFACE_QUEUE      := 1000            # packets that may wait to be sent
+
+# Ethernet, or the machine itself.
+proc iface_type(iface) {
+    if iface == IFACE_LO { return 772 }
+    return 1
+}
+
+proc iface_give(p, uarg, b) {
+    if copy_to_user(__peek64(p + P_AS), uarg, b, IFREQ_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# Those that would change something: routes, neighbours, and what a card has.
+proc iface_is_change(request) {
+    if request == 0x890B or request == 0x890C or request == 0x8953 or request == 0x8955 {
+        return 1
+    }
+    return request == 0x8914 or request == 0x8916 or request == 0x8918 or request == 0x891A or request == 0x891C or request == 0x891E or request == 0x8922 or request == 0x8923 or request == 0x8924 or request == 0x8943
+}
+
+# A struct ifconf: how much room there is, and where. Each that has an IPv4 address
+# gets a struct ifreq. Without a place it says how much room they need.
+proc iface_list(p, uarg) {
+    alloc space := __peek64(p + P_AS)
+    alloc b := __peek64(p + P_BUF)
+    if copy_from_user(space, b, uarg, 16) == 0 {
+        return 0 - EFAULT
+    }
+    alloc room := __peek32(b)
+    if room >= 0x80000000 { room := 0 }
+    alloc to := __peek64(b + 8)
+    alloc done := 0
+    alloc iface := 1
+    loop iface <= iface_count() {
+        if iface_ip(iface) != 0 {
+            if to != 0 {
+                if done + IFREQ_SIZE > room {
+                    break
+                }
+                __memset(b + 16, 0, IFREQ_SIZE)
+                iface_name(iface, b + 16)
+                ifreq_ip(b + 16 + IFREQ_VALUE, iface_ip(iface))
+                if copy_to_user(space, to + done, b + 16, IFREQ_SIZE) == 0 {
+                    return 0 - EFAULT
+                }
+            }
+            done += IFREQ_SIZE
+        }
+        iface += 1
+    }
+    if num_give(p, uarg, done, 4) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# A struct arpreq: the address of a neighbour, then its Ethernet address, flags, a mask
+# and the name of the card.
+proc iface_arp(p, uarg) {
+    alloc space := __peek64(p + P_AS)
+    alloc b := __peek64(p + P_BUF)
+    if copy_from_user(space, b, uarg, 68) == 0 {
+        return 0 - EFAULT
+    }
+    if __peek16(b) != AF_INET {
+        return 0 - EPFNOSUPPORT
+    }
+    __poke8(b + 67, 0)
+    if iface_named(b + 52) == 0 {
+        return 0 - ENODEV
+    }
+    alloc ip := get_be32(b + 4)
+    alloc r := 0 - ENXIO
+    if net_present != 0 {
+        net_acquire()
+        alloc i := 0
+        loop i < ARP_MAX {
+            alloc e := arp_table + i * ARP_STRIDE
+            if __peek64(e + ARP_STATE) == 2 and __peek64(e + ARP_IP) == ip {
+                __memset(b + 16, 0, 16)
+                __poke16(b + 16, iface_type(NET_IFACE))
+                __memcpy(b + 18, e + ARP_MAC, 6)
+                __poke32(b + 32, 2)
+                __memset(b + 52, 0, 16)
+                iface_name(NET_IFACE, b + 52)
+                r := 0
+            }
+            i += 1
+        }
+        net_release()
+    }
+    if r == 0 and copy_to_user(space, uarg, b, 68) == 0 {
+        return 0 - EFAULT
+    }
+    return r
+}
