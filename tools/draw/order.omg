@@ -1,0 +1,771 @@
+;;;omg
+
+# tools/draw/order.omg
+#
+# The order in which the letters of a syllable are drawn, in the scripts
+# of India and South East Asia. The short i of Hindi is written after its
+# consonant and stands before it, an r that begins a cluster becomes a hook
+# above the end of it, and which of three consonants is the one that all
+# others are drawn around depends on which forms the font has. A font says
+# what the outlines of a cluster are, but it wants them in that order, and
+# some of them have to be found before the others can be moved. So
+# shaping.omg stops at certain places of its work and asks this.
+#
+# A syllable is c.list[from:to], each a dict as shaping.omg describes it,
+# with these fields for here:
+#
+#   sort    what it is, one bit: see syllables_data.omg
+#   place   where in the syllable it goes, a number that grows
+#   part_of the number of its syllable
+#   what    what that syllable is: "consonant", ..., "broken"
+#   did     whether the font put another outline there, made one of
+#           several, or several of one: CHANGED, JOINED and SPLIT
+#
+# This follows HarfBuzz step by step (hb-ot-shaper-indic.cc, -khmer.cc,
+# -myanmar.cc and -use.cc, whose comments say what Windows was seen to do in
+# every case), because fonts are made for what it and Windows do. Its
+# terms:
+#
+#   Copyright (c) 2011, 2012, 2013, 2015 Google, Inc.
+#   Copyright (c) 2015 Mozilla Foundation.
+#
+#   Permission is hereby granted, without written agreement and without
+#   license or royalty fees, to use, copy, modify, and distribute this
+#   software and its documentation for any purpose, provided that the
+#   above copyright notice and the following two paragraphs appear in
+#   all copies of this software.
+#
+#   IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE TO ANY PARTY FOR
+#   DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES
+#   ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS DOCUMENTATION, EVEN
+#   IF THE COPYRIGHT HOLDER HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH
+#   DAMAGE.
+#
+#   THE COPYRIGHT HOLDER SPECIFICALLY DISCLAIMS ANY WARRANTIES, INCLUDING,
+#   BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+#   FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
+#   ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
+#   PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
+
+import "truetype.omg" as truetype
+import "unicode.omg" as unicode
+import "syllables.omg" as syllables
+import "syllables_data.omg" as data
+
+# What a font did with an outline.
+alloc CHANGED := 1
+alloc JOINED := 2
+alloc SPLIT := 4
+
+# Features that are for some of the outlines only, as bits of `mask`.
+# shaping.omg has those below.
+alloc RPHF := 256                  # an r at the start that goes above
+alloc PREF := 512                  # one that goes before its consonant
+alloc BLWF := 1024                 # forms below, above and behind it, and halves
+alloc ABVF := 2048
+alloc HALF := 4096
+alloc PSTF := 8192
+alloc INIT := 16384                # a vowel at the start of a word
+alloc CFAR := 32768                # what comes after an r in Khmer
+alloc FORMS := {rphf: RPHF, pref: PREF, blwf: BLWF, abvf: ABVF, half: HALF, pstf: PSTF, init: INIT, cfar: CFAR}
+
+# Places in a syllable.
+proc at(name) { return syllables.number(data.PLACES, name) }
+alloc REPH := at("RA_TO_BECOME_REPH")
+alloc PRE_M := at("PRE_M")
+alloc PRE_C := at("PRE_C")
+alloc BASE_C := at("BASE_C")
+alloc AFTER_MAIN := at("AFTER_MAIN")
+alloc BEFORE_SUB := at("BEFORE_SUB")
+alloc BELOW_C := at("BELOW_C")
+alloc AFTER_SUB := at("AFTER_SUB")
+alloc BEFORE_POST := at("BEFORE_POST")
+alloc POST_C := at("POST_C")
+alloc AFTER_POST := at("AFTER_POST")
+alloc SMVD := at("SMVD")
+alloc END := at("END")
+
+# What characters are.
+proc sort_of(names) { return syllables.bits(data.KINDS, names) }
+alloc CONSONANTS := sort_of(["C", "CS", "Ra", "CM", "V", "PLACEHOLDER", "DOTTEDCIRCLE"])
+alloc JOINERS := sort_of(["ZWJ", "ZWNJ"])
+alloc ZWJ := sort_of(["ZWJ"])
+alloc ZWNJ := sort_of(["ZWNJ"])
+alloc RA := sort_of(["Ra"])
+alloc H := sort_of(["H"])                        # what takes the vowel from a consonant
+alloc VOWELS := sort_of(["M", "MPst"])
+alloc VOWEL_BEHIND := sort_of(["MPst"])
+alloc NUKTA := sort_of(["N"])
+alloc REPHA := sort_of(["Repha"])
+alloc SIGN := sort_of(["SM"])
+alloc FOLLOW := sort_of(["ZWJ", "ZWNJ", "N", "RS", "CM", "H"])   # they go where the one before goes
+alloc CIRCLE := sort_of(["DOTTEDCIRCLE"])
+alloc NO_WORD := sort_of(["X", "PLACEHOLDER", "DOTTEDCIRCLE"])
+alloc BUT_LETTERS := [0x980, 0x9FC]              # two of them in Bengali are letters
+
+# Is it one of these? Not when it became one with others: then nobody knows.
+proc one(x, sorts) { return (x.did & JOINED) == 0 and (x.sort & sorts) != 0 }
+# Did several become one here, and that not several again?
+proc united(x) { return (x.did & (JOINED | SPLIT)) == JOINED }
+
+# --- moving --------------------------------------------------------------------------------
+
+# Move list[from] to the place `to`; what is between makes room.
+proc move(list, from, to) {
+    alloc x := list[from]
+    loop from < to {
+        list[from] := list[from + 1]
+        from += 1
+    }
+    loop from > to {
+        list[from] := list[from - 1]
+        from -= 1
+    }
+    list[to] := x
+}
+
+proc turn(list, from, to) {
+    loop from < to - 1 {
+        to -= 1
+        alloc x := list[from]
+        list[from] := list[to]
+        list[to] := x
+        from += 1
+    }
+}
+
+# By their places; those of one place stay as they are.
+proc sort(list, from, to) {
+    for i in from + 1..to {
+        alloc x := list[i]
+        alloc j := i
+        loop j > from and list[j - 1].place > x.place {
+            list[j] := list[j - 1]
+            j -= 1
+        }
+        list[j] := x
+    }
+}
+
+# Vowels that stand before the consonant are in the wrong order after that:
+# the last one is written first. What belongs to each stays behind it.
+proc turn_vowels(list, from, to, vowels) {
+    alloc first := -1
+    alloc last := -1
+    for i in from..to {
+        if list[i].place == PRE_M {
+            if first < 0 { first := i }
+            last := i
+        }
+    }
+    if first == last { return none }
+    turn(list, first, last + 1)
+    alloc i := first
+    for j in first..last + 1 {
+        if (list[j].sort & vowels) != 0 {
+            turn(list, i, j + 1)
+            i := j + 1
+        }
+    }
+}
+
+# --- syllables -----------------------------------------------------------------------------
+
+# Say of each outline to which syllable it belongs.
+proc mark_syllables(c) {
+    alloc list := c.list
+    if c.way != "others" {
+        alloc grammar := c.way == "khmer" ? syllables.KHMER : (c.way == "burmese" ? syllables.BURMESE : syllables.INDIC)
+        for k, s in syllables.find(grammar, [x.kind_of for x in list]) { name_syllable(list, s[0], s[1], k + 1, s[2]) }
+        return none
+    }
+    # Some characters do not count: joiners and the like, and a non-joiner
+    # that has a mark behind it.
+    alloc places := []
+    alloc n := length(list)
+    for i, x in list {
+        if x.sort == USE_JOINER { continue }
+        if x.sort == USE_ZWNJ {
+            alloc j := i + 1
+            loop j < n and list[j].sort == USE_JOINER { j += 1 }
+            if j < n and unicode.is_mark(list[j].cp) { continue }
+        }
+        append(places, i)
+    }
+    name_syllable(list, 0, n, 0, "")
+    alloc many := length(places)
+    for k, s in syllables.find(syllables.OTHERS, [list[i].kind_of for i in places]) {
+        name_syllable(list, places[s[0]], s[1] < many ? places[s[1]] : n, k + 1, s[2])
+    }
+}
+proc name_syllable(list, from, to, number, what) {
+    for i in from..to {
+        list[i].part_of := number
+        list[i].what := what
+    }
+}
+
+# Where the syllables of the list begin, and its end.
+proc starts(list) {
+    alloc out := []
+    for i, x in list { if i == 0 or x.part_of != list[i - 1].part_of { append(out, i) } }
+    append(out, length(list))
+    return out
+}
+
+# Signs without a letter get a circle of dots to stand on, behind an r
+# that goes above.
+proc put_circles(c, sort, repha, place) {
+    alloc g := truetype.glyph_index(c.face, 0x25CC)
+    alloc list := c.list
+    alloc broken := false
+    for x in list { if x.what == "broken" { broken := true } }
+    if g == 0 or not broken { return none }
+    alloc out := []
+    alloc cuts := starts(list)
+    for k in 0..length(cuts) - 1 {
+        alloc i := cuts[k]
+        if list[i].what == "broken" {
+            loop i < cuts[k + 1] and list[i].sort == repha {
+                append(out, list[i])
+                i += 1
+            }
+            append(out, {**list[cuts[k]], g: g, cp: 0x25CC, sort: sort, place: place, kind: 0, skip: 0, lig: 0, part: 0, parts: 1, split: false, order: 0, did: 0})
+        }
+        for x in list[i:cuts[k + 1]] { append(out, x) }
+    }
+    c.list := out
+}
+
+# --- the scripts of India ------------------------------------------------------------------
+
+alloc IMPLICIT := 0                # "r virama" at the start of a cluster goes above
+alloc EXPLICIT := 1                # only "r virama joiner" does
+alloc ENCODED := 2                 # there is a character for it
+
+alloc INDIA := {
+    Devanagari: {virama: 0x94D, reph_at: BEFORE_POST, reph: IMPLICIT, below_first: true},
+    Bengali: {virama: 0x9CD, reph_at: AFTER_SUB, reph: IMPLICIT, below_first: true},
+    Gurmukhi: {virama: 0xA4D, reph_at: BEFORE_SUB, reph: IMPLICIT, below_first: true},
+    Gujarati: {virama: 0xACD, reph_at: BEFORE_POST, reph: IMPLICIT, below_first: true},
+    Oriya: {virama: 0xB4D, reph_at: AFTER_MAIN, reph: IMPLICIT, below_first: true},
+    Tamil: {virama: 0xBCD, reph_at: AFTER_POST, reph: IMPLICIT, below_first: true},
+    Telugu: {virama: 0xC4D, reph_at: AFTER_POST, reph: EXPLICIT, below_first: false},
+    Kannada: {virama: 0xCCD, reph_at: AFTER_POST, reph: IMPLICIT, below_first: false},
+    Malayalam: {virama: 0xD4D, reph_at: AFTER_MAIN, reph: ENCODED, below_first: true}
+}
+
+# Would the font change these outlines when they stand alone, for one of
+# these features?
+proc would(c, names, glyphs) {
+    for name in names { if c.would(c, name, glyphs) { return true } }
+    return false
+}
+
+# Where a consonant goes that follows another one: the font says it by
+# having a form for it. Old fonts have the virama behind it and new ones
+# before; both count.
+proc place_by_font(c, g, virama) {
+    alloc known := c.plan.known
+    if not has_key(known, g) {
+        alloc place := BASE_C
+        if would(c, ["blwf", "vatu"], [virama, g]) or would(c, ["blwf", "vatu"], [g, virama]) {
+            place := BELOW_C
+        } elif would(c, ["pstf", "pref"], [virama, g]) or would(c, ["pstf", "pref"], [g, virama]) {
+            place := POST_C
+        }
+        known[g] := place
+    }
+    return known[g]
+}
+
+# Before the font has done anything but its own preparations.
+proc india_first(c) {
+    c.virama := truetype.glyph_index(c.face, c.india.virama)
+    if c.virama != 0 {
+        for x in c.list { if x.place == BASE_C { x.place := place_by_font(c, x.g, c.virama) } }
+    }
+    put_circles(c, CIRCLE, REPHA, END)
+    alloc cuts := starts(c.list)
+    for k in 0..length(cuts) - 1 {
+        if c.list[cuts[k]].what in ["consonant", "vowel", "broken", "alone"] { india_syllable(c, c.list, cuts[k], cuts[k + 1]) }
+    }
+}
+
+proc india_syllable(c, list, start, end) {
+    alloc india := c.india
+    alloc have := c.plan.have
+    # Old text in Kannada: Ra virama ZWJ means Ra ZWJ virama.
+    if c.script == "Kannada" and start + 3 <= end and one(list[start], RA) and one(list[start + 1], H) and one(list[start + 2], ZWJ) { move(list, start + 1, start + 2) }
+
+    # The consonant that the others are drawn around: the last one that has
+    # no form for being below or behind another. An r at the start that goes
+    # above is not one of them.
+    alloc base := end
+    alloc reph := false
+    alloc limit := start
+    if (have & RPHF) != 0 and start + 3 <= end and (india.reph == IMPLICIT and not one(list[start + 2], JOINERS) or india.reph == EXPLICIT and list[start + 2].sort == ZWJ) {
+        alloc glyphs := [list[start].g, list[start + 1].g]
+        if would(c, ["rphf"], glyphs) or india.reph == EXPLICIT and would(c, ["rphf"], [*glyphs, list[start + 2].g]) {
+            limit += 2
+            reph := true
+        }
+    } elif india.reph == ENCODED and list[start].sort == REPHA {
+        limit += 1
+        reph := true
+    }
+    if reph {
+        loop limit < end and one(list[limit], JOINERS) { limit += 1 }
+        base := start
+    }
+    alloc i := end
+    alloc below := false
+    loop true {
+        i -= 1
+        alloc x := list[i]
+        if one(x, CONSONANTS) {
+            base := i
+            if x.place != BELOW_C and (x.place != POST_C or below) { break }
+            if x.place == BELOW_C { below := true }
+        } elif start < i and x.sort == ZWJ and list[i - 1].sort == H {
+            break                                # a joiner behind a virama asks for a half form
+        }
+        if i <= limit { break }
+    }
+    if reph and base == start and limit - base <= 2 { reph := false }     # there is no other consonant
+
+    # Where everything goes.
+    for k in start..base { if list[k].place > PRE_C { list[k].place := PRE_C } }
+    if base < end { list[base].place := BASE_C }
+    if reph { list[start].place := REPH }
+    if c.plan.old { old_virama(c, list, base, end) }
+    follow(list, start, end)
+    # What stands between two consonants behind the base goes with the second.
+    alloc last := base
+    for k in base + 1..end {
+        if one(list[k], CONSONANTS) {
+            for j in last + 1..k { if list[j].place < SMVD { list[j].place := list[k].place } }
+            last := k
+        } elif (list[k].sort & VOWELS) != 0 {
+            last := k
+        }
+    }
+    sort(list, start, end)
+    turn_vowels(list, start, end, VOWELS)
+    base := start
+    loop base < end and list[base].place != BASE_C { base += 1 }
+
+    # Which features are for which of them.
+    i := start
+    loop i < end and list[i].place == REPH {
+        list[i].mask := list[i].mask | (have & RPHF)
+        i += 1
+    }
+    alloc before := HALF | (not c.plan.old and india.below_first ? BLWF : 0)
+    for k in start..base { list[k].mask := list[k].mask | (have & before) }
+    for k in base + 1..end { list[k].mask := list[k].mask | (have & (BLWF | ABVF | PSTF)) }
+    if c.plan.old and c.script == "Devanagari" {
+        for k in start..base - 1 {
+            if list[k].sort == RA and list[k + 1].sort == H and (k + 2 == base or list[k + 2].sort != ZWJ) {
+                list[k].mask := list[k].mask | (have & BLWF)
+                list[k + 1].mask := list[k + 1].mask | (have & BLWF)
+            }
+        }
+    }
+    if (have & PREF) != 0 and base + 2 < end {
+        for k in base + 1..end - 1 {
+            if would(c, ["pref"], [list[k].g, list[k + 1].g]) {
+                list[k].mask := list[k].mask | PREF
+                list[k + 1].mask := list[k + 1].mask | PREF
+                break
+            }
+        }
+    }
+    # A non-joiner forbids halves.
+    for k in start + 1..end {
+        if not one(list[k], ZWNJ) { continue }
+        alloc j := k
+        loop true {
+            j -= 1
+            list[j].mask := list[j].mask & ~HALF
+            if j <= start or one(list[j], CONSONANTS) { break }
+        }
+    }
+}
+
+# Fonts from before 2005 want the first virama behind the base after the last
+# consonant.
+proc old_virama(c, list, base, end) {
+    alloc once := c.script == "Kannada"
+    for i in base + 1..end {
+        if list[i].sort != H { continue }
+        alloc j := end - 1
+        loop j > i and not one(list[j], CONSONANTS) and not (once and list[j].sort == H) { j -= 1 }
+        if list[j].sort != H and j > i { move(list, i, j) }
+        return none
+    }
+}
+
+# Nuktas, viramas and joiners go where the one before them goes.
+proc follow(list, start, end) {
+    alloc last := 0
+    for i in start..end {
+        alloc x := list[i]
+        if (x.sort & FOLLOW) != 0 {
+            x.place := last
+            if x.sort == H and last == PRE_M {
+                # but a virama does not go to the left with a vowel
+                alloc j := i
+                loop j > start {
+                    if list[j - 1].place != PRE_M {
+                        x.place := list[j - 1].place
+                        break
+                    }
+                    j -= 1
+                }
+            }
+        } elif x.place != SMVD {
+            if x.sort == VOWEL_BEHIND and i > start and list[i - 1].sort == SIGN { list[i - 1].place := x.place }
+            last := x.place
+        }
+    }
+}
+
+# When the font has made its forms and halves.
+proc india_last(c) {
+    alloc cuts := starts(c.list)
+    for k in 0..length(cuts) - 1 { india_finish(c, c.list, cuts[k], cuts[k + 1]) }
+}
+
+proc india_finish(c, list, start, end) {
+    alloc have := c.plan.have
+    # A virama that was made one with something and taken apart again is one.
+    if c.virama != 0 {
+        for x in list[start:end] {
+            if x.g == c.virama and (x.did & JOINED) != 0 and (x.did & SPLIT) != 0 {
+                x.sort := H
+                x.did := x.did & ~(JOINED | SPLIT)
+            }
+        }
+    }
+    alloc pref := (have & PREF) != 0
+    alloc base := start
+    loop base < end and list[base].place < BASE_C { base += 1 }
+    if base < end {
+        if pref and base + 1 < end {
+            for i in base + 1..end {
+                if (list[i].mask & PREF) == 0 { continue }
+                if (list[i].did & CHANGED) == 0 or not united(list[i]) {
+                    # It could have been one that goes before, and is not.
+                    base := i
+                    loop base < end and one(list[base], H) { base += 1 }
+                    if base < end { list[base].place := BASE_C }
+                    pref := false
+                }
+                break
+            }
+        }
+        if base < end {
+            if c.script == "Malayalam" { base := over_below(list, base, end) }
+            if start < base and list[base].place > BASE_C { base -= 1 }
+        }
+    }
+    if base == end and start < base and one(list[base - 1], ZWJ) { base -= 1 }
+    if base < end { loop start < base and one(list[base], NUKTA | H) { base -= 1 } }
+
+    base := place_vowels(c, list, start, base, end)
+    if start + 1 < end and list[start].place == REPH and (list[start].sort == REPHA) != united(list[start]) {
+        alloc to := place_reph(c, list, start, base, end)
+        move(list, start, to)
+        if start < base and base <= to { base -= 1 }
+    }
+    if pref and base + 1 < end { place_pref(c, list, start, base, end) }
+
+    # A vowel at the start of a word may look different.
+    if list[start].place == PRE_M and (start == 0 or (list[start - 1].sort & NO_WORD) != 0 and not (list[start - 1].cp in BUT_LETTERS)) { list[start].mask := list[start].mask | (have & INIT) }
+}
+
+# In Malayalam a consonant that could be below another and is not becomes the
+# base.
+proc over_below(list, base, end) {
+    alloc i := base + 1
+    loop i < end {
+        loop i < end and one(list[i], JOINERS) { i += 1 }
+        if i == end or not one(list[i], H) { break }
+        i += 1
+        loop i < end and one(list[i], JOINERS) { i += 1 }
+        if i < end and one(list[i], CONSONANTS) and list[i].place == BELOW_C {
+            base := i
+            list[base].place := BASE_C
+        }
+        i += 1
+    }
+    return base
+}
+
+# Vowels that stand before the consonant go closer to it: behind the last
+# consonant that kept its virama.
+proc place_vowels(c, list, start, base, end) {
+    if start + 1 >= end or start >= base { return base }
+    alloc to := base == end ? base - 2 : base - 1
+    if c.script != "Malayalam" and c.script != "Tamil" {
+        loop true {
+            loop to > start and not one(list[to], VOWELS | H) { to -= 1 }
+            if not one(list[to], H) or list[to].place == PRE_M {
+                to := start
+                break
+            }
+            # not when a joiner behind it asks for a half form
+            if to + 1 < end and list[to + 1].sort == ZWJ and to > start {
+                to -= 1
+                continue
+            }
+            break
+        }
+    }
+    if start < to and list[to].place != PRE_M {
+        alloc i := to
+        loop i > start {
+            if list[i - 1].place == PRE_M {
+                if i - 1 < base and base <= to { base -= 1 }
+                move(list, i - 1, to)
+                to -= 1
+            }
+            i -= 1
+        }
+    }
+    return base
+}
+
+# Where an r goes that is drawn above.
+proc place_reph(c, list, start, base, end) {
+    alloc want := c.india.reph_at
+    # Behind the first consonant that kept its virama, if there is one,
+    alloc to := start + 1
+    loop to < base and not one(list[to], H) { to += 1 }
+    if to < base and one(list[to], H) {
+        return to + 1 < base and one(list[to + 1], JOINERS) ? to + 1 : to
+    }
+    # else behind the base and what the font made of it,
+    if want == AFTER_MAIN {
+        to := base
+        loop to + 1 < end and list[to + 1].place <= AFTER_MAIN { to += 1 }
+        if to < end { return to }
+    }
+    if want == AFTER_SUB {
+        to := base
+        loop to + 1 < end and not (list[to + 1].place in [POST_C, AFTER_POST, SMVD]) { to += 1 }
+        if to < end { return to }
+    }
+    # or at the end, but before the signs there, and before a virama that
+    # belongs to a vowel.
+    to := end - 1
+    loop to > start and list[to].place == SMVD { to -= 1 }
+    if one(list[to], H) {
+        alloc last := to
+        for i in base + 1..last {
+            if i < to and (list[i].sort & VOWELS) != 0 { to -= 1 }
+        }
+    }
+    return to
+}
+
+# An r that goes before the consonant.
+proc place_pref(c, list, start, base, end) {
+    for i in base + 1..end {
+        if (list[i].mask & PREF) == 0 { continue }
+        if united(list[i]) {
+            alloc to := base
+            if c.script != "Malayalam" and c.script != "Tamil" {
+                loop to > start and not one(list[to - 1], VOWELS | H) { to -= 1 }
+            }
+            if to > start and one(list[to - 1], H) and to < end and one(list[to], JOINERS) { to += 1 }
+            move(list, i, to)
+        }
+        return none
+    }
+}
+
+# --- Khmer ---------------------------------------------------------------------------------
+
+alloc KHMER_BEFORE := sort_of(["VPre"])
+
+proc khmer(c) {
+    put_circles(c, CIRCLE, -1, 0)
+    alloc cuts := starts(c.list)
+    for k in 0..length(cuts) - 1 {
+        if c.list[cuts[k]].what != "" { khmer_syllable(c, c.list, cuts[k], cuts[k + 1]) }
+    }
+}
+
+proc khmer_syllable(c, list, start, end) {
+    alloc have := c.plan.have
+    for i in start + 1..end { list[i].mask := list[i].mask | (have & (BLWF | ABVF | PSTF)) }
+    alloc below := 0
+    for i in start + 1..end {
+        if list[i].sort == H and below <= 2 and i + 1 < end {
+            below += 1
+            if list[i + 1].sort == RA {
+                # An r below goes to the front, and what follows is to know.
+                list[i].mask := list[i].mask | (have & PREF)
+                list[i + 1].mask := list[i + 1].mask | (have & PREF)
+                move(list, i + 1, start)
+                move(list, i + 1, start)
+                for j in i + 2..end { list[j].mask := list[j].mask | (have & CFAR) }
+                below := 2
+            }
+        } elif list[i].sort == KHMER_BEFORE {
+            move(list, i, start)
+        }
+    }
+}
+
+# --- Burmese -------------------------------------------------------------------------------
+
+alloc BURMESE_CONSONANTS := sort_of(["C", "CS", "Ra", "V", "PLACEHOLDER", "DOTTEDCIRCLE"])
+alloc ASAT := sort_of(["As"])
+alloc MEDIAL_R := sort_of(["MR"])
+alloc VARIANT := sort_of(["VS"])
+alloc BURMESE_BELOW := sort_of(["VBlw"])
+alloc ANUSVARA := sort_of(["A"])
+
+proc burmese(c) {
+    put_circles(c, CIRCLE, -1, 0)
+    alloc cuts := starts(c.list)
+    for k in 0..length(cuts) - 1 {
+        if c.list[cuts[k]].what != "" { burmese_syllable(c.list, cuts[k], cuts[k + 1]) }
+    }
+}
+
+proc burmese_syllable(list, start, end) {
+    alloc from := start
+    if start + 3 <= end and list[start].sort == RA and list[start + 1].sort == ASAT and list[start + 2].sort == H { from := start + 3 }
+    alloc base := start
+    for i in from..end {
+        if one(list[i], BURMESE_CONSONANTS) {
+            base := i
+            break
+        }
+    }
+    for i in start..from { list[i].place := AFTER_MAIN }
+    for i in from..base { list[i].place := PRE_C }
+    alloc i := base > from ? base : from
+    if i < end {
+        list[i].place := BASE_C
+        i += 1
+    }
+    alloc place := AFTER_MAIN
+    loop i < end {
+        alloc x := list[i]
+        if x.sort == MEDIAL_R {
+            x.place := PRE_C
+        } elif x.sort == KHMER_BEFORE {
+            x.place := PRE_M
+        } elif x.sort == VARIANT {
+            x.place := list[i - 1].place
+        } elif place == AFTER_MAIN and x.sort == BURMESE_BELOW {
+            place := BELOW_C
+            x.place := place
+        } elif place == BELOW_C and x.sort == ANUSVARA {
+            x.place := BEFORE_SUB
+        } elif place == BELOW_C and x.sort == BURMESE_BELOW {
+            x.place := place
+        } else {
+            if place == BELOW_C { place := AFTER_SUB }
+            x.place := place
+        }
+        i += 1
+    }
+    sort(list, start, end)
+    turn_vowels(list, start, end, KHMER_BEFORE)
+}
+
+# --- all the others ------------------------------------------------------------------------
+
+proc use_of(names) { return syllables.bits(data.USE, names) }
+alloc USE_JOINER := use_of(["CGJ"])
+alloc USE_ZWNJ := use_of(["ZWNJ"])
+alloc USE_BASE := use_of(["B"])
+alloc USE_REPHA := use_of(["R"])
+alloc USE_VIRAMAS := use_of(["H", "HVM", "IS"])
+alloc USE_BEFORE := use_of(["VPre", "VMPre"])
+alloc USE_VOWEL_BEFORE := use_of(["VPre"])
+alloc USE_BEHIND := use_of(["FAbv", "FBlw", "FPst", "FMAbv", "FMBlw", "FMPst", "MAbv", "MBlw", "MPst", "MPre", "VAbv", "VBlw", "VPst", "VPre", "VMAbv", "VMBlw", "VMPst", "VMPre"])
+
+# An r at the start may be one that goes above.
+proc others_first(c) {
+    alloc list := c.list
+    if (c.plan.have & RPHF) == 0 { return none }
+    alloc cuts := starts(list)
+    for k in 0..length(cuts) - 1 {
+        alloc many := list[cuts[k]].sort == USE_REPHA ? 1 : 3
+        for i in cuts[k]..cuts[k + 1] { if i < cuts[k] + many { list[i].mask := list[i].mask | RPHF } }
+    }
+}
+
+# In some of these scripts syllables join their neighbours, as letters do in
+# Arabic. `forms` are the bits of the features for that: alone, first, in the
+# middle, last.
+proc others_join(c, forms) {
+    alloc list := c.list
+    alloc all := forms[0] | forms[1] | forms[2] | forms[3]
+    if (c.plan.have & all) == 0 { return none }
+    alloc cuts := starts(list)
+    alloc last := -1
+    for k in 0..length(cuts) - 1 {
+        if list[cuts[k]].what in ["", "hieroglyph"] {
+            last := -1
+            continue
+        }
+        alloc join := last == 3 or last == 0
+        if join { wear(list, cuts[k - 1], cuts[k], all, c.plan.have & forms[last == 3 ? 2 : 1]) }
+        last := join ? 3 : 0
+        wear(list, cuts[k], cuts[k + 1], all, c.plan.have & forms[last])
+    }
+}
+proc wear(list, from, to, all, form) { for x in list[from:to] { x.mask := (x.mask & ~all) | form } }
+
+# The font has just looked for an r that goes above, or for signs that go
+# before: what it changed is one.
+proc others_found(c, reph) {
+    alloc list := c.list
+    alloc cuts := starts(list)
+    for k in 0..length(cuts) - 1 {
+        for x in list[cuts[k]:cuts[k + 1]] {
+            if reph and (x.mask & c.plan.have & RPHF) == 0 { break }
+            if (x.did & CHANGED) != 0 {
+                x.sort := reph ? USE_REPHA : USE_VOWEL_BEFORE
+                break
+            }
+        }
+    }
+}
+
+proc others_order(c) {
+    put_circles(c, USE_BASE, USE_REPHA, 0)
+    alloc cuts := starts(c.list)
+    for k in 0..length(cuts) - 1 {
+        if c.list[cuts[k]].what in ["killed", "stacked", "consonant", "symbol", "broken"] { others_syllable(c.list, cuts[k], cuts[k + 1]) }
+    }
+}
+
+proc others_syllable(list, start, end) {
+    if list[start].sort == USE_REPHA and end - start > 1 {
+        # to the end, but before the signs there
+        for i in start + 1..end {
+            alloc behind := (list[i].sort & USE_BEHIND) != 0 or one(list[i], USE_VIRAMAS)
+            if behind or i == end - 1 {
+                move(list, start, behind ? i - 1 : i)
+                break
+            }
+        }
+    }
+    alloc to := start
+    for i in start..end {
+        if one(list[i], USE_VIRAMAS) {
+            to := i + 1
+        } elif (list[i].sort & USE_BEFORE) != 0 and list[i].part == 0 and to < i {
+            move(list, i, to)
+        }
+    }
+}
