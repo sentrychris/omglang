@@ -498,6 +498,10 @@ osb_programs() {
     osb_expect "it uses megabytes of memory and a deep stack" "utest memory" '^\[TERM\] memory ok$'
     osb_expect "it sleeps as long as it asks to" "utest clock" '^\[TERM\] clock ok$'
 
+    osb_type "utest slow"
+    osb_expect "what is typed while a program runs that does not read it is the next command" "eval emit 5*5" '^\[TERM\] 25$'
+    osb_seen "and it has a prompt of its own" '^\[TERM\] omg@bare:/$ eval emit 5\*5$'
+
     osb_type "utest echo"
     osb_wait '^\[TERM\] omg@bare:/$ utest echo$'
     osb_type "first line"
@@ -912,9 +916,10 @@ osb_report() {
 # osb_shown <command>: what the terminal showed after that command, without the
 # kernel's word on the program that was to be stopped.
 osb_shown() {
-    tr -d '\r' < "$osb_log" | awk -v start="[TERM] omg@bare:/\$ $1" '
+    tr -d '\r' < "$osb_log" | awk -v name="$1" -v start="[TERM] omg@bare:/\$ $1" '
         $0 == start { on = 1; next }
         /^\[TERM\] omg@bare:/ { on = 0 }
+        $0 == "[TERM] " name { next }           # typed before the last one had ended
         on && /^\[TERM\] / && !/^\[TERM\] Stopped: / { print substr($0, 8) }'
 }
 
@@ -991,7 +996,7 @@ osb_part_programs() {
 section "OMG-OS: programs"
 osb_programs > "$OSB_W/programs.res"
 osb_log="$OSB_W/programs.log"
-osb_report programs 18
+osb_report programs 20
 
 osb_time=$(sed -n 's/^\[TERM\] Time (UTC): \(.*[0-9]\)\r*$/\1/p' "$osb_log" | head -n 1)
 osb_late=$(($(date -u +%s) - $(date -u -d "$osb_time" +%s 2>/dev/null || echo 0)))
