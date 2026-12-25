@@ -24,6 +24,7 @@ replaced it.
 | [16](0016-workers-are-copies.md) | Work on several processors is done by copies of the program | accepted; built |
 | [17](0017-pages-kept-apart.md) | The browser keeps pages apart as the standards say, with Chromium as the judge | accepted; built |
 | [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
+| [20](0020-what-the-browser-remembers.md) | What the browser remembers stands in files that running browsers share without a lock | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
 | [23](0023-usb-sticks.md) | Whoever is logged in may open, eject and erase USB sticks | accepted; built |
 | [24](0024-filesystem.md) | OMGFS 3: nothing is written over, everything has a checksum | accepted; built |
