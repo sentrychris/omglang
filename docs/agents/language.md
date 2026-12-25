@@ -881,6 +881,8 @@ Single packets (UDP): `udp_open(host, port)`, `udp_send(h, data, host,
 port)` (the number of bytes) and `udp_recv(h, ms)` → `[bytes, host,
 port]`, or `none` when the time is up or a counted signal came.
 `tcp_local`, `tcp_close` and `tcp_poll` take these handles too.
+`udp_open` with the address of a group (`"224.0.0.251"`, `"ff02::fb"`)
+enters it, at a port that others can have open as well.
 `dns_lookup(name)` gives the addresses of a name as strings, IPv4 first,
 and raises a ValueError when it has none.
 `tcp_read`, `tcp_write` and `tcp_poll` also take the pipes of

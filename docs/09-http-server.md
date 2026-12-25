@@ -485,6 +485,26 @@ ends a `udp_recv` early, with `none`. A handle at `"::"` sends to and
 hears from both kinds of addresses, and an IPv4 sender is written as
 such.
 
+The address of a group (multicast, `224.0.0.0` to `239.255.255.255` and
+what begins with `ff`) can be sent to like any other. `udp_open` with one
+enters the group: the handle gets what is sent to that group and to this
+machine, at a port that other programs can have open the same way. It
+leaves the group when it is closed. This is how a printer is found by its
+name:
+
+```omg
+alloc h := udp_open("224.0.0.251", 5353)
+udp_send(h, question, "224.0.0.251", 5353)
+alloc packet := udp_recv(h, 1000)
+```
+
+A group is entered at the usual network card, or for IPv6 at the one that
+the address names (`"ff02::fb%2"`). Packets to it get as far as the next
+router. When the group ends there anyway (`224.0.0.x` and `ff02::`), all
+that the handle sends has 255 steps to go, by which others can tell that
+it comes from no further away. Without a network there is no way to a group, and
+`udp_open` or `udp_send` raises an error.
+
 ### Where they work
 
 All of these work interpreted and in built executables (machine code and
