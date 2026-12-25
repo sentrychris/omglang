@@ -43,4 +43,11 @@ t("counter", () => { const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i)
 t("in a class", () => { class A { static x = 1; static y = A.x + 1; static f() { return A.y } } return A.f() });
 t("own name", () => { class A { m() { A = 1 } } new A().m(); return typeof A });
 t("function name", () => { const f = function g() { g = 1; return typeof g }; return f() });
+t("own name, let", () => (function n() { let n = 0; function inc() { n = n + 1 } inc(); return n })());
+t("own name, let, strict", () => { "use strict"; return (function n() { let n = 0; const inc = () => { n++ }; inc(); return n })() });
+t("own name, var", () => (function n() { var r = typeof n; var n = 1; return r + n })());
+t("own name, function", () => (function n() { function n() { return 5 } return n() })());
+t("own name, argument", () => (function n(n) { n = n + 1; return n })(1));
+t("own name, class", () => (function n() { class n { } return typeof n + n.name })());
+t("own name, inside", () => (function n() { n = 1; return (() => { n = 2; return typeof n })() })());
 t("function name, strict", () => { "use strict"; const f = function g() { g = 1; return typeof g }; return f() });
