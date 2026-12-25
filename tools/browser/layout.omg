@@ -27,7 +27,9 @@
 # the size out to the border. Margins, borders and padding are in
 # mt/mr/mb/ml, bt/br/bb/bl and pt/pr/pb/pl. Boxes point at their
 # children only, never back up: OMG counts references, so a box that
-# pointed at its parent would never be freed.
+# pointed at its parent would never be freed. `pr2l` is there when
+# writing runs from right to left in the parent, which puts the box at
+# the right of it.
 #
 # A block either holds blocks (`ifc` false), which stack downwards, or
 # holds only inline things (`ifc` true), which are broken into lines.
@@ -37,6 +39,8 @@
 import "util.omg" as u
 import "../lib/utf8.omg" as utf8
 import "../draw/font.omg" as font
+import "../draw/unicode.omg" as unicode
+import "../draw/bidi.omg" as bidi
 import "css.omg" as css
 
 alloc K_BLOCK := 1
@@ -358,6 +362,7 @@ proc element_box(node, st, d, link) {
 
 proc build_kids(parent, node, link) {
     alloc st := node.style
+    alloc rtl := css.is_rtl(st)
     alloc before := pseudo_box(st, "-before", node, link)
     if before != false {
         append(parent.kids, before)
@@ -399,6 +404,9 @@ proc build_kids(parent, node, link) {
         if css.get(st, "text-align") == "-center" {
             # inside <center>: blocks are centred too
             box.pc := true
+        }
+        if rtl {
+            box.pr2l := true
         }
         if d == "list-item" {
             if has_key(k.attrs, "value") {
@@ -485,6 +493,9 @@ proc finish_block(box) {
                 if table == false {
                     table := new_box(K_TABLE, "table", false, anon_style(box.st), box.link)
                     table.bfc := true
+                    if css.is_rtl(box.st) {
+                        table.pr2l := true
+                    }
                     append(fresh, table)
                 }
                 append(table.kids, k2)
@@ -1145,6 +1156,8 @@ proc size_replaced(box, cbw, cbh, mode, fw, fh) {
                 box.ml := box.ml + free
             } elif has_key(box, "pc") {
                 box.ml := box.ml + floor(free / 2)
+            } elif (am & 2) == 0 and has_key(box, "pr2l") {
+                box.ml := box.ml + free
             }
         }
     }
@@ -1490,7 +1503,7 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
         alloc rb := css.resolve(css.get(st, "bottom"), cbh)
         box.rx := 0
         box.ry := 0
-        if rl != false {
+        if rl != false and (rr == false or has_key(box, "pr2l") == false) {
             box.rx := rl
         } elif rr != false {
             box.rx := 0 - rr
@@ -1553,6 +1566,8 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
                     box.ml := box.ml + free
                 } elif (am & 2) == 0 and has_key(box, "pc") {
                     box.ml := box.ml + floor(free / 2)
+                } elif (am & 2) == 0 and has_key(box, "pr2l") {
+                    box.ml := box.ml + free
                 }
             }
         }
@@ -1654,7 +1669,7 @@ proc lay_blocks(box, cw, inner, cx, cy, ox, oy, fc) {
     alloc ctop := box.bfc == false and box.bt == 0 and box.pt == 0 and box.kind == K_BLOCK
     for kid in box.kids {
         if kid.pos == "absolute" or kid.pos == "fixed" {
-            kid.sx := cx
+            kid.sx := has_key(kid, "pr2l") ? cx + cw : cx
             kid.sy := cy + y + pending
             continue
         }
@@ -1740,10 +1755,12 @@ proc lay_blocks(box, cw, inner, cx, cy, ox, oy, fc) {
 
 # Place an absolutely positioned box in the room of the box it
 # answers to: that room is cbw x cbh, its corner at (px0, py0); the
-# place the box would have had in the flow is (sx, sy). All in the
-# coordinates of the answering box's border corner.
+# place the box would have had in the flow is (sx, sy), which is its
+# right corner where writing runs from there. All in the coordinates of
+# the answering box's border corner.
 proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
     alloc st := box.st
+    alloc rtl := has_key(box, "pr2l")
     edges(box, cbw)
     alloc l := css.resolve(css.get(st, "left"), cbw)
     alloc r := css.resolve(css.get(st, "right"), cbw)
@@ -1778,7 +1795,7 @@ proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
             } elif r != false {
                 room := room - r
             } else {
-                room := max(0, cbw - (sx - px0))
+                room := max(0, rtl ? sx - px0 : cbw - (sx - px0))
             }
         }
     }
@@ -1794,7 +1811,7 @@ proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
         lay(box, room, cbh, 1, false, fh, 0, 0, false)
     }
     alloc am := box.am
-    alloc x := sx + box.ml
+    alloc x := rtl ? sx - box.mr - box.w : sx + box.ml
     if l != false {
         x := px0 + l + box.ml
         if r != false {
@@ -1802,7 +1819,7 @@ proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
             if free > 0 {
                 if (am & 3) == 3 {
                     x := x + floor(free / 2)
-                } elif (am & 1) != 0 {
+                } elif (am & 1) != 0 or (rtl and (am & 2) == 0) {
                     x := x + free
                 }
             }
@@ -1908,7 +1925,11 @@ proc layout(root, w, h) {
 # The inline content of a block is first flattened into a list of
 # items, in reading order:
 #
-#   [1, box, from, to, width, nowrap, anywhere]   a word: box.cps[from:to]
+#   [1, box, from, to, width, nowrap, anywhere]   a word: box.cps[from:to];
+#                                                 one in writing that needs more
+#                                                 than letters in a row has also
+#                                                 its line from font.omg, and
+#                                                 whether that runs to the left
 #   [2, box, width, 0, nowrap, kept, from, to]    a space (kept: one that
 #                                                 does not vanish at a line's ends)
 #   [3, box]   an inline element starts       [4, box]   it ends
@@ -1932,6 +1953,8 @@ alloc I_WBR := 9
 
 alloc g_space := true          # the last thing put out was a space that folds
 alloc next_tid := 1            # text boxes are numbered, to tell them apart cheaply
+alloc g_turns := false         # something may have to be put in another order
+alloc LONGEST := 500           # letters of such a word that are worked out as one
 
 # Does a line end freely on either side of this character? (Chinese,
 # Japanese and Korean writing has no spaces.)
@@ -1941,6 +1964,40 @@ proc is_cjk(c) {
     }
     return (c >= 0x2E80 and c <= 0x9FFF) or (c >= 0xAC00 and c <= 0xD7A3) or (c >= 0xF900 and c <= 0xFAFF) or (c >= 0xFF00 and c <= 0xFFEF and (c < 0xFF10 or c > 0xFF5A)) or (c >= 0x20000 and c <= 0x3134F)
 }
+
+# A word: the characters from start on of the box k. `special` when it has
+# characters that font.advance() does not do justice to.
+proc word(k, f, start, w, nb, anywhere, special) {
+    alloc cps := k.cps
+    alloc end := length(cps)
+    if special == false {
+        return [I_TEXT, k, start, end, w, nb, anywhere]
+    }
+    alloc rtl := font.from_right(cps, start, end, font.FROM_LEFT)
+    alloc l := run_of(f, cps, start, end, rtl)
+    return [I_TEXT, k, start, end, l.width, nb, anywhere, l, rtl]
+}
+
+# Characters that all run the same way, drawn: a line from font.omg, without
+# the places of its characters. The same words come again and again in a
+# text, and in the next layout of the page.
+alloc MOST_RUNS := 6000
+proc run_of(f, cps, from, to, rtl) {
+    if has_key(f, "runs") == false or f.runs[2] > MOST_RUNS {
+        f.runs := [{}, {}, 0]
+    }
+    alloc known := f.runs[rtl ? 1 : 0]
+    alloc key := utf8.encode_range(cps, from, to)
+    if has_key(known, key) == false {
+        alloc l := font.run(f, cps[from:to], 0, to - from, rtl)
+        l.cells := []
+        known[key] := l
+        f.runs[2] := f.runs[2] + 1
+    }
+    return known[key]
+}
+
+proc is_thai(c) { return c >= 0xE00 and c <= 0xE7F }
 
 proc text_items(k, out) {
     alloc st := k.st
@@ -1954,9 +2011,15 @@ proc text_items(k, out) {
     alloc wb := css.get(st, "word-break")
     alloc anywhere := nb == false and (ow != "normal" or wb == "break-all" or wb == "break-word")
     alloc cps := []
+    k.cps := cps
     alloc n := length(raw)
     alloc i := 0
     alloc col := 0
+    if ls != 0 and font.needs_line(raw, 0, n) {
+        # letters that join, and marks, are not pulled apart
+        ls := 0
+        k.tight := true
+    }
     alloc sp := font.advance(f, 32) + ls
     loop i < n {
         alloc c := raw[i]
@@ -2006,6 +2069,7 @@ proc text_items(k, out) {
         }
         alloc start := length(cps)
         alloc w := 0
+        alloc special := false
         loop i < n {
             c := raw[i]
             if c == 32 or c == 10 or c == 9 or c == 13 or c == 12 {
@@ -2016,7 +2080,7 @@ proc text_items(k, out) {
             if c == 8203 or c == 173 {
                 # a place the word may be split, with nothing to draw
                 if length(cps) > start {
-                    append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
+                    append(out, word(k, f, start, w, nb, anywhere, special))
                     start := length(cps)
                     w := 0
                 }
@@ -2028,9 +2092,27 @@ proc text_items(k, out) {
             if c == 160 {
                 c := 32
             }
-            alloc cjk := c >= 11904 and is_cjk(c)
-            if cjk and length(cps) > start and nb == false {
-                append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
+            alloc cjk := false
+            alloc syllable := false
+            if c >= 0x300 {
+                cjk := is_cjk(c)
+                if font.is_special(c) {
+                    if special == false {
+                        special := true
+                        g_turns := g_turns or is_thai(c) == false
+                    }
+                    if length(cps) - start >= LONGEST {
+                        append(out, word(k, f, start, w, nb, anywhere, true))
+                        start := length(cps)
+                        w := 0
+                    } elif is_thai(c) and nb == false {
+                        anywhere := true
+                        syllable := i > 1 and unicode.new_syllable(raw[i - 2], c)
+                    }
+                }
+            }
+            if (cjk or syllable) and length(cps) > start and nb == false {
+                append(out, word(k, f, start, w, nb, anywhere, special))
                 append(out, [I_WBR])
                 start := length(cps)
                 w := 0
@@ -2044,7 +2126,7 @@ proc text_items(k, out) {
                     split := true
                 }
                 if split and (nx == 32 or nx == 10 or nx == 9 or nx == 13) == false {
-                    append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
+                    append(out, word(k, f, start, w, nb, anywhere, special))
                     append(out, [I_WBR])
                     start := length(cps)
                     w := 0
@@ -2052,11 +2134,10 @@ proc text_items(k, out) {
             }
         }
         if length(cps) > start {
-            append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
+            append(out, word(k, f, start, w, nb, anywhere, special))
         }
         g_space := false
     }
-    k.cps := cps
     k.tid := next_tid
     next_tid := next_tid + 1
     return true
@@ -2081,6 +2162,7 @@ proc gen_items(box, out) {
         } elif k.fl != "none" {
             append(out, [I_FLOAT, k])
         } elif kind == K_INLINE {
+            g_turns := g_turns or css.is_rtl(k.st)
             append(out, [I_OPEN, k])
             gen_items(k, out)
             append(out, [I_CLOSE, k])
@@ -2098,9 +2180,285 @@ proc items_of(box) {
     }
     alloc out := []
     g_space := true
+    g_turns := css.is_rtl(box.st)
     gen_items(box, out)
     box.items := out
+    box.ways := g_turns ? directions(box, out) : false
     return out
+}
+
+# --- writing that runs from right to left ------------------------------------------------------------
+#
+# The items of a block are in reading order, and so lines are filled. How
+# the pieces of a line then stand from left to right is up to Unicode's
+# rules (../draw/bidi.omg), which look at whole paragraphs: directions()
+# asks them, once for a block, and in_order() does what they say to a line.
+# A block in which nothing runs to the left has no part in any of this.
+
+# The signs that stand for an inline element in the text of its paragraph,
+# where it begins and where it ends.
+proc signs_of(st) {
+    alloc rtl := css.is_rtl(st)
+    alloc kind := css.get(st, "unicode-bidi")
+    if kind == "isolate" { return [[rtl ? 0x2067 : 0x2066], [0x2069]] }
+    if kind == "plaintext" { return [[0x2068], [0x2069]] }
+    if kind == "embed" { return [[rtl ? 0x202B : 0x202A], [0x202C]] }
+    if kind == "bidi-override" { return [[rtl ? 0x202E : 0x202D], [0x202C]] }
+    if kind == "isolate-override" { return [[rtl ? 0x2067 : 0x2066, rtl ? 0x202E : 0x202D], [0x202C, 0x2069]] }
+    return [EMPTY, EMPTY]
+}
+
+# Is an element a world of its own to the text around it?
+proc set_apart(st) {
+    alloc kind := css.get(st, "unicode-bidi")
+    return kind == "isolate" or kind == "plaintext" or kind == "isolate-override"
+}
+
+# {at, of, paragraphs}: where the characters of each item are in the text
+# of the block, in which of its paragraphs, and those as bidi.paragraph()
+# gives them. false when all of it runs from left to right.
+proc directions(box, items) {
+    alloc text := []
+    alloc at := []
+    alloc of := []
+    alloc paragraphs := []
+    alloc plain := true
+    alloc base := css.is_rtl(box.st) ? 1 : 0
+    alloc kind := css.get(box.st, "unicode-bidi")
+    alloc around := []             # the signs of the elements that are open
+    if kind == "plaintext" {
+        base := bidi.AUTO
+    } elif kind == "bidi-override" or kind == "isolate-override" {
+        append(around, [[base == 1 ? 0x202E : 0x202D], [0x202C]])
+    }
+    alloc began := 0
+    alloc fresh := true
+    for i in 0..length(items) + 1 {
+        if fresh {
+            for s in around {
+                text := [*text, *s[0]]
+            }
+            fresh := false
+        }
+        append(at, length(text))
+        append(of, length(paragraphs))
+        if i == length(items) or items[i][0] == I_BR {
+            alloc p := bidi.paragraph(text, began, length(text), base)
+            append(paragraphs, p)
+            plain := plain and p.plain
+            append(text, 0x2029)
+            began := length(text)
+            fresh := true
+            continue
+        }
+        alloc it := items[i]
+        alloc t := it[0]
+        if t == I_TEXT {
+            for cp in it[1].cps[it[2]:it[3]] {
+                append(text, cp)
+            }
+        } elif t == I_SPACE {
+            for cp in it[1].cps[it[6]:it[7]] {
+                append(text, cp)
+            }
+        } elif t == I_ATOM {
+            append(text, 0xFFFC)
+        } elif t == I_OPEN {
+            alloc s := signs_of(it[1].st)
+            append(around, s)
+            for cp in s[0] {
+                append(text, cp)
+            }
+        } elif t == I_CLOSE and length(around) > 0 {
+            for cp in list_pop(around)[1] {
+                append(text, cp)
+            }
+        }
+    }
+    return plain ? false : {at: at, of: of, paragraphs: paragraphs}
+}
+
+# What lay_inline() collects of a line to be put in order. A unit is
+#
+#   [level, width, elements, kind, item, from, to, shift, at, gap]
+#
+# elements: the inline elements around it, outermost first, each a dict
+# made by around_unit(). kind: I_TEXT, I_SPACE, I_ATOM (item is then what
+# lay_inline() has noted of the box), I_CLOSE for an element with nothing
+# in it, or I_WBR for the sign before or after one that is set apart, which
+# keeps what is on either side of it from being turned around together.
+# at: where its characters are in the text of the block.
+alloc next_mark := 1
+
+proc around_unit(box, shift, starts, at) {
+    next_mark := next_mark + 1
+    return {id: next_mark, box: box, shift: shift, starts: starts, ends: false, at: at, first: -1, last: -1}
+}
+
+# The pieces of a line from left to right, as lay_inline() describes them,
+# counted from 0, and how wide they are together: [pieces, width].
+proc in_order(units, p) {
+    # the spaces the line ended on do not show
+    alloc last := length(units) - 1
+    loop last >= 0 and units[last][3] != I_TEXT and units[last][3] != I_ATOM and (units[last][3] == I_SPACE and units[last][4][5]) == false {
+        last := last - 1
+    }
+    alloc from := -1
+    alloc to := 0
+    alloc some := []
+    for i, un in units {
+        if i > last and un[3] == I_SPACE {
+            continue
+        }
+        append(some, un)
+        if un[3] != I_CLOSE {
+            if from < 0 {
+                from := un[8]
+            }
+            to := un[8] + un[6] - un[5]
+        }
+    }
+    alloc levels := from < 0 ? EMPTY : bidi.line_levels(p, from, to)
+    # cut words that hold more than one level
+    alloc cut := []
+    alloc level := p.base
+    for un in some {
+        if un[3] == I_CLOSE {
+            un[0] := level
+            append(cut, un)
+            continue
+        }
+        alloc a := un[8] - from
+        alloc n := un[6] - un[5]
+        alloc i := 0
+        loop i < n {
+            level := levels[a + i]
+            alloc j := i + 1
+            loop j < n and levels[a + j] == level {
+                j := j + 1
+            }
+            if i == 0 and j == n {
+                un[0] := level
+                append(cut, un)
+            } else {
+                alloc f := font_of(un[4][1].st)
+                alloc w := run_of(f, un[4][1].cps, un[5] + i, un[5] + j, (level & 1) == 1).width + un[9] * (j - i)
+                append(cut, [level, w, un[2], un[3], un[4], un[5] + i, un[5] + j, un[7], un[8] + i, un[9]])
+            }
+            i := j
+        }
+    }
+    alloc row := [cut[k] for k in bidi.order([un[0] for un in cut])]
+    for i, un in row {
+        for e in un[2] {
+            if e.first < 0 {
+                e.first := i
+            }
+            e.last := i
+        }
+    }
+    alloc out := []
+    return [out, put_down(row, 0, length(row), 0, 0, out)]
+}
+
+# The units a to b of a line, which are all inside the same `depth` elements,
+# from x on. An element that is torn into several pieces has its left edge
+# at the first and its right edge at the last of them.
+proc put_down(row, a, b, depth, x, out) {
+    alloc i := a
+    loop i < b {
+        alloc un := row[i]
+        if length(un[2]) > depth {
+            alloc e := un[2][depth]
+            alloc j := i + 1
+            loop j < b and length(row[j][2]) > depth and row[j][2][depth].id == e.id {
+                j := j + 1
+            }
+            alloc box := e.box
+            alloc rtl := css.is_rtl(box.st)
+            alloc left := i <= e.first and (rtl ? e.ends : e.starts)
+            alloc right := j > e.last and (rtl ? e.starts : e.ends)
+            if left {
+                x := x + box.ml
+            }
+            alloc piece := [2, x, x, 0, 0, box, left, right, e.shift]
+            append(out, piece)
+            if left {
+                x := x + box.bl + box.pl
+            }
+            x := put_down(row, i, j, depth + 1, x, out)
+            if right {
+                x := x + box.pr + box.br
+            }
+            if e.starts == false and j == i + 1 and un[3] == I_CLOSE and length(un[2]) == depth + 1 {
+                # only the end of the element is here: nothing to draw
+                piece[1] := x
+            }
+            piece[2] := x
+            if right {
+                x := x + box.mr
+            }
+            i := j
+            continue
+        }
+        alloc kind := un[3]
+        if kind == I_ATOM {
+            alloc atom := un[4][0]
+            un[4][1] := x + atom.ml
+            append(out, [3, atom])
+        } elif kind == I_TEXT or kind == I_SPACE {
+            alloc tb := un[4][1]
+            alloc f := font_of(tb.st)
+            alloc cps := tb.cps
+            alloc piece := [1, x, un[7], un[1], f, cps, un[5], un[6], tb, un[9]]
+            alloc rtl := (un[0] & 1) == 1
+            if kind == I_TEXT and (rtl or font.needs_line(cps, un[5], un[6])) {
+                alloc it := un[4]
+                if length(it) > 7 and it[8] == rtl and un[5] == it[2] and un[6] == it[3] {
+                    append(piece, it[7])
+                } else {
+                    append(piece, run_of(f, cps, un[5], un[6], rtl))
+                }
+            }
+            append(out, piece)
+        }
+        x := x + un[1]
+        i := i + 1
+    }
+    return x
+}
+
+# How many characters of cps[from:to] have room, in writing that needs more
+# than letters in a row; at least one where a line begins.
+proc fits(f, cps, from, to, room, begins) {
+    # no letters are so narrow that more of them have room
+    to := min(to, from + 40 + floor(room / f.px * 8))
+    alloc wide := {}
+    for c in font.run(f, cps, from, to, font.from_right(cps, from, to, font.FROM_LEFT)).cells {
+        wide[f"{c[0]}"] := c
+    }
+    alloc k := from
+    alloc x := 0
+    loop k < to and has_key(wide, f"{k}") {
+        alloc c := wide[f"{k}"]
+        x := x + c[3] - c[2]
+        if x > room and (k > from or begins == false) {
+            break
+        }
+        k := c[1]
+    }
+    return k < to ? unicode.whole_syllable(cps, from, k) : k
+}
+
+# What one side of an inline element adds, as far as its style alone says.
+proc edge_wants(st, side) {
+    alloc e := css.get(st, f"border-{side}-width")
+    alloc v := css.get(st, "padding-" + side)
+    if v[0] == 0 {
+        e := e + v[1]
+    }
+    v := css.get(st, "margin-" + side)
+    return v[0] == 0 ? e + v[1] : e
 }
 
 # [narrowest, widest] the inline content of a block can be: the
@@ -2147,29 +2505,11 @@ proc inline_widths(box) {
             }
             run := 0
         } elif t == I_OPEN {
-            alloc st := it[1].st
-            alloc e := css.get(st, "border-left-width")
-            alloc v := css.get(st, "padding-left")
-            if v[0] == 0 {
-                e := e + v[1]
-            }
-            v := css.get(st, "margin-left")
-            if v[0] == 0 {
-                e := e + v[1]
-            }
+            alloc e := edge_wants(it[1].st, css.is_rtl(it[1].st) ? "right" : "left")
             cur := cur + e
             run := run + e
         } elif t == I_CLOSE {
-            alloc st2 := it[1].st
-            alloc e2 := css.get(st2, "border-right-width")
-            alloc v2 := css.get(st2, "padding-right")
-            if v2[0] == 0 {
-                e2 := e2 + v2[1]
-            }
-            v2 := css.get(st2, "margin-right")
-            if v2[0] == 0 {
-                e2 := e2 + v2[1]
-            }
+            alloc e2 := edge_wants(it[1].st, css.is_rtl(it[1].st) ? "left" : "right")
             cur := cur + e2
             run := run + e2
         } elif t == I_ATOM {
@@ -2294,13 +2634,31 @@ proc valign_shift(st, pm, m) {
     return 0 - va[1]
 }
 
+# Is there nothing more to see from item j on until the line is ended?
+proc ends_here(items, j) {
+    loop j < length(items) and items[j][0] != I_BR {
+        if items[j][0] == I_TEXT or items[j][0] == I_ATOM or (items[j][0] == I_SPACE and items[j][5]) {
+            return false
+        }
+        j := j + 1
+    }
+    return true
+}
+
+# What an inline element adds to a line at its left or its right side.
+proc edge(box, right) {
+    return right ? box.mr + box.br + box.pr : box.ml + box.bl + box.pl
+}
+
 # Break the inline content of a block into lines. cw is the width
 # for them; (cx, cy) is where the block's content starts inside its
 # border; (ox, oy) the same place among the floats of fc. Leaves
 # box.lines, each [top, height, baseline, pieces], the pieces being
 #
-#   [1, x, baseline, width, font, cps, from, to, box, gap]   text (gap: extra
-#                                         room after each character)
+#   [1, x, baseline, width, font, cps, from, to, box, gap, line]   text (gap:
+#                                         extra room after each character;
+#                                         line, which most have not: what
+#                                         font.omg made of it)
 #   [2, x0, x1, top, bottom, box, starts, ends]   the part of an inline
 #                                         element on this line
 #   [3, box]                              something laid out on its own
@@ -2312,7 +2670,8 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
     alloc st := box.st
     alloc m0 := metrics(st)
     alloc lh0 := m0[1] + m0[2]
-    alloc ta := css.get(st, "text-align")
+    alloc ways := box.ways
+    alloc align := css.get(st, "text-align")
     alloc indent := lenpx(css.get(st, "text-indent"), cw)
     for it0 in items {
         alloc t0 := it0[0]
@@ -2338,6 +2697,13 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
         guard := guard + 1
         if guard > n * 4 + 100 {
             break
+        }
+        alloc rtl := ways != false and ways.paragraphs[ways.of[i]].base == 1
+        alloc ta := align
+        if ta == "start" {
+            ta := rtl ? "right" : "left"
+        } elif ta == "end" {
+            ta := rtl ? "left" : "right"
         }
         # floats that come before anything on this line go at its top
         alloc lead := i
@@ -2377,9 +2743,13 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                 x := indent
             }
             alloc started := false
+            alloc bare := true          # nothing since the last place where the line may end
             alloc bk := -1
             alloc bk_x := 0
             alloc bk_sp := 0
+            alloc before := -1         # and the last but one
+            alloc before_x := 0
+            alloc gap := 0             # the space there
             alloc spaces := 0
             alloc xe := x
             alloc j := i
@@ -2417,7 +2787,10 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                             alloc tcps := it[1].cps
                             alloc k := from
                             alloc acc := 0
-                            loop k < it[3] {
+                            if length(it) > 7 {
+                                k := fits(tf, tcps, from, it[3], avail - x, started == false)
+                            }
+                            loop k < it[3] and length(it) == 7 {
                                 alloc a := font.advance(tf, tcps[k])
                                 if x + acc + a > avail and (k > from or started) {
                                     break
@@ -2439,12 +2812,18 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                     x := x + w
                     xe := x
                     started := true
+                    bare := false
                 } elif t == I_SPACE {
                     if it[5] or started {
                         if it[4] == false and (started or j > i) {
-                            bk := j
+                            before := bk
+                            before_x := bk_x
+                            gap := it[5] ? 0 : it[2]
+                            # after one that is kept, which may stand out
+                            bk := it[5] ? j + 1 : j
                             bk_x := xe
                             bk_sp := spaces
+                            bare := true
                         }
                         x := x + it[2]
                         if it[5] {
@@ -2461,20 +2840,45 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                         bk_sp := spaces
                     }
                 } elif t == I_OPEN {
-                    alloc ob := it[1]
-                    x := x + ob.ml + ob.bl + ob.pl
+                    alloc e := edge(it[1], css.is_rtl(it[1].st))
+                    x := x + e
+                    if e > 0 and bk >= 0 and x > avail + 0.01 {
+                        end := bk
+                        cut_x := bk_x
+                        cut_sp := bk_sp
+                        break
+                    }
                 } elif t == I_CLOSE {
-                    alloc cb := it[1]
-                    x := x + cb.pr + cb.br + cb.mr
+                    alloc e := edge(it[1], css.is_rtl(it[1].st) == false)
+                    x := x + e
+                    if e > 0 and bare and before >= 0 and x - gap > avail + 0.01 and ends_here(items, j + 1) {
+                        # the space before it goes, and it stands at the word
+                        end := before
+                        cut_x := before_x
+                        cut_sp := bk_sp - 1
+                        break
+                    }
+                    if e > 0 and bk >= 0 and x > avail + 0.01 and bare == false {
+                        end := bk
+                        cut_x := bk_x
+                        cut_sp := bk_sp
+                        break
+                    }
                     if started {
                         xe := x
                     }
                 } elif t == I_ATOM {
                     alloc ab := it[1]
                     alloc aw := ab.ml + ab.w + ab.mr
+                    # a line that ends before it leaves the beginnings of
+                    # the elements around it to the next one
+                    alloc ahead := j
+                    loop ahead > i and items[ahead - 1][0] == I_OPEN {
+                        ahead := ahead - 1
+                    }
                     if x + aw > avail + 0.01 {
                         if started and it[2] == false {
-                            end := j
+                            end := ahead
                             cut_x := xe
                             cut_sp := spaces
                             break
@@ -2495,7 +2899,7 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                         }
                     }
                     if started and it[2] == false {
-                        bk := j
+                        bk := ahead
                         bk_x := xe
                         bk_sp := spaces
                     }
@@ -2517,6 +2921,17 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
         }
         if end == -1 {
             end := n
+        }
+        if split_at < 0 and end > i and end < n and items[end][0] == I_SPACE and items[end][4] == false {
+            # the ends of elements that come after the space belong here
+            alloc more := end
+            loop more < n and (items[more][0] == I_CLOSE or (items[more][0] == I_SPACE and items[more][4] == false and items[more][5] == false)) {
+                more := more + 1
+            }
+            loop more > end and items[more - 1][0] != I_CLOSE {
+                more := more - 1
+            }
+            end := more
         }
         if end <= i {
             end := i + 1
@@ -2557,6 +2972,21 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
         alloc last := false             # the text piece just made, to grow
         alloc last_box := 0
         alloc last_to := -1
+        # the same once more for in_order(), which needs it another way
+        alloc units := []
+        alloc inside := []              # the elements around what comes next
+        if ways != false {
+            o := 0
+            loop o < nopen {
+                append(inside, around_unit(open[o], sh[o], false, 0))
+                o := o + 1
+            }
+        }
+        # the last item that shows
+        alloc solid := end - 1
+        loop solid >= i and items[solid][0] != I_TEXT and items[solid][0] != I_ATOM and (items[solid][0] == I_SPACE and items[solid][5]) == false {
+            solid := solid - 1
+        }
         alloc k2 := i
         loop k2 < end {
             alloc it2 := items[k2]
@@ -2587,11 +3017,14 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                     if nopen > 0 {
                         s := sh[nopen - 1]
                     }
-                    last := [1, px, s, w2, tm[0], tb.cps, from2, to2, tb, css.get(tb.st, "letter-spacing")]
+                    last := [1, px, s, w2, tm[0], tb.cps, from2, to2, tb, has_key(tb, "tight") ? 0 : css.get(tb.st, "letter-spacing")]
                     append(frags, last)
                     last_box := tb.tid
                     asc := max(asc, tm[1] - s)
                     desc := max(desc, tm[2] + s)
+                }
+                if ways != false {
+                    append(units, [0, w2, inside, I_TEXT, it2, from2, to2, nopen > 0 ? sh[nopen - 1] : 0, ways.at[k2] + from2 - it2[2], last[9]])
                 }
                 last_to := to2
                 px := px + w2
@@ -2622,6 +3055,9 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                         if jadd != 0 {
                             last_to := -1
                         }
+                    }
+                    if ways != false {
+                        append(units, [0, sw, inside, I_SPACE, it2, it2[6], it2[7], nopen > 0 ? sh[nopen - 1] : 0, ways.at[k2], 0])
                     }
                     px := px + sw
                     if it2[5] {
@@ -2655,6 +3091,12 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                     append(ofr, of)
                 }
                 nopen := nopen + 1
+                if ways != false {
+                    if set_apart(ob2.st) {
+                        append(units, [0, 0, inside, I_WBR, it2, 0, 1, 0, ways.at[k2], 0])
+                    }
+                    inside := [*inside, around_unit(ob2, os, true, length(units))]
+                }
                 px := px + ob2.bl + ob2.pl
                 asc := max(asc, om2[1] - os)
                 desc := max(desc, om2[2] + os)
@@ -2666,6 +3108,13 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
             } elif t2 == I_CLOSE {
                 if nopen > 0 {
                     alloc cb2 := it2[1]
+                    if k2 > solid and pend < px {
+                        # the space before it does not show
+                        if last != false {
+                            last[3] := max(0, last[3] - (px - pend))
+                        }
+                        px := pend
+                    }
                     px := px + cb2.pr + cb2.br
                     alloc cfr := ofr[nopen - 1]
                     if begun == false and cfr[6] == false {
@@ -2674,6 +3123,17 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                     }
                     cfr[2] := px
                     cfr[7] := true
+                    if ways != false {
+                        alloc done := inside[nopen - 1]
+                        done.ends := true
+                        if done.at == length(units) {
+                            append(units, [0, 0, inside, I_CLOSE, it2, 0, 0, 0, 0, 0])
+                        }
+                        inside := inside[:nopen - 1]
+                        if set_apart(done.box.st) {
+                            append(units, [0, 0, inside, I_WBR, it2, 0, 1, 0, ways.at[k2 + 1] - 1, 0])
+                        }
+                    }
                     nopen := nopen - 1
                     px := px + cb2.mr
                     if cb2.pr + cb2.br + cb2.mr != 0 {
@@ -2730,6 +3190,9 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                 }
                 px := px + ab2.ml
                 append(atoms, [ab2, px, mode, off])
+                if ways != false {
+                    append(units, [0, ab2.ml + ab2.w + ab2.mr, inside, I_ATOM, atoms[length(atoms) - 1], 0, 1, 0, ways.at[k2], 0])
+                }
                 append(frags, [3, ab2])
                 px := px + ab2.w + ab2.mr
                 pend := px
@@ -2745,7 +3208,7 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
                 }
             } elif t2 == I_ABS {
                 alloc pb := it2[1]
-                pb.sx := cx + px
+                pb.sx := cx + (has_key(pb, "pr2l") ? 2 * lx + avail - px : px)
                 pb.sy := cy + y
             }
             k2 := k2 + 1
@@ -2777,13 +3240,35 @@ proc lay_inline(box, cw, cx, cy, ox, oy, fc) {
             }
             alloc baseline := y + asc
             alloc shift := 0
-            alloc spare2 := avail - (pend - lx)
-            if spare2 > 0 {
-                if ta == "center" or ta == "-center" {
-                    shift := floor(spare2 / 2)
-                } elif ta == "right" {
-                    shift := spare2
+            # spaces that are kept, where the text goes on in the next line,
+            # stand beside this one
+            alloc beside := 0
+            if forced == false and end < n {
+                alloc back := end - 1
+                loop back >= i and items[back][0] != I_TEXT and items[back][0] != I_ATOM {
+                    if items[back][0] == I_SPACE and items[back][5] {
+                        if items[back][4] {
+                            break
+                        }
+                        beside := beside + items[back][2]
+                    }
+                    back := back - 1
                 }
+            }
+            alloc spare2 := avail - (pend - lx) + beside
+            if ways != false {
+                alloc made := in_order(units, ways.paragraphs[ways.of[i]])
+                frags := made[0]
+                spare2 := avail - (line_x0 - lx) - made[1] + beside
+                # what they are counted from; an indent is at the right
+                # where lines begin there
+                shift := rtl ? lx - beside : line_x0
+            }
+            # a line that is too long begins where lines begin
+            if spare2 > 0 and (ta == "center" or ta == "-center") {
+                shift := shift + floor(spare2 / 2)
+            } elif spare2 > 0 ? ta == "right" or (rtl and ta == "justify") : rtl {
+                shift := shift + spare2
             }
             alloc dx := cx + shift
             for fr in frags {
@@ -2938,6 +3423,12 @@ proc table_grid(table) {
             }
         }
         ri := ri + 1
+    }
+    if css.is_rtl(table.st) {
+        # the first column is at the right: count them from the left
+        for cell in cells {
+            cell[2] := ncols - cell[2] - cell[4]
+        }
     }
     alloc tg := {rows: rows, cells: cells, ncols: ncols, caps: caps, groups: groups}
     table.tg := tg
@@ -3350,6 +3841,8 @@ proc lay_table(box, cbw, cbh, mode, fw, fh) {
                 box.ml := box.ml + free
             } elif (am & 2) == 0 and has_key(box, "pc") {
                 box.ml := box.ml + floor(free / 2)
+            } elif (am & 2) == 0 and has_key(box, "pr2l") {
+                box.ml := box.ml + free
             }
         }
     }
@@ -3539,7 +4032,7 @@ proc flex_items(box, cx, cy) {
     alloc ordered := false
     for k in box.kids {
         if k.pos == "absolute" or k.pos == "fixed" {
-            k.sx := cx
+            k.sx := has_key(k, "pr2l") ? box.w - box.br - box.pr : cx
             k.sy := cy
             continue
         }
@@ -3605,6 +4098,11 @@ proc lay_flex(box, inner, least) {
     if dir == "column" or dir == "column-reverse" {
         return flex_column(box, items, inner, least, cx, cy, cw, ai, jc, rev)
     }
+    # from here on: does the row begin at the right?
+    if css.is_rtl(st) {
+        rev := rev == false
+    }
+    alloc before := rev ? 2 : 1          # the margin that comes first
     alloc wrap := css.get(st, "flex-wrap") != "nowrap"
     alloc gap := lenpx(css.get(st, "column-gap"), cw)
     alloc rgap := lenpx(css.get(st, "row-gap"), cw)
@@ -3830,7 +4328,7 @@ proc lay_flex(box, inner, least) {
         }
         for e9 in line2 {
             alloc b := e9[0]
-            if (b.am & 1) != 0 {
+            if (b.am & before) != 0 {
                 x := x + each_auto
             }
             alloc align := css.get(b.st, "align-self")
@@ -3873,7 +4371,7 @@ proc lay_flex(box, inner, least) {
             b.x := cx + floor(bx + 0.5)
             b.y := cy + y + floor(off) + b.mt
             x := x + b.ml + e9[2] + b.mr + between
-            if (b.am & 2) != 0 {
+            if (b.am & (3 - before)) != 0 {
                 x := x + each_auto
             }
         }
@@ -3885,6 +4383,7 @@ proc lay_flex(box, inner, least) {
 
 proc flex_column(box, items, inner, least, cx, cy, cw, ai, jc, rev) {
     alloc st := box.st
+    alloc rtl := css.is_rtl(st)
     alloc gap := lenpx(css.get(st, "row-gap"), cw)
     alloc total := 0
     alloc grow := 0
@@ -4011,7 +4510,7 @@ proc flex_column(box, items, inner, least, cx, cy, cw, ai, jc, rev) {
             } elif (b.am & 2) == 0 {
                 if b.fa == "center" {
                     off := space / 2
-                } elif b.fa == "flex-end" {
+                } elif (b.fa == "flex-end") != rtl {
                     off := space
                 }
             }
@@ -4256,9 +4755,14 @@ proc lay_grid(box, inner) {
         i := i + 1
     }
     alloc ai := css.get(st, "align-items")
+    alloc rtl := css.is_rtl(st)
     for p3 in placed {
         alloc b2 := p3[0]
-        b2.x := cx + floor(colx[p3[1]] + 0.5) + b2.ml
+        if rtl {
+            b2.x := cx + cw - floor(colx[p3[1]] + 0.5) - b2.mr - b2.w
+        } else {
+            b2.x := cx + floor(colx[p3[1]] + 0.5) + b2.ml
+        }
         b2.y := cy + rowy[p3[3]] + b2.mt
         alloc align := css.get(b2.st, "align-self")
         if align == "auto" {
