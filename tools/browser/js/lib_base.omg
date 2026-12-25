@@ -192,6 +192,15 @@ proc is_hidden(o, k) {
 
 # Object.defineProperty, the part that does the work.
 proc define_from(o, key, desc) {
+    alloc done := define_as(o, key, desc)
+    if type_of(done) == 4 {
+        throw_type(done)
+    }
+    return true
+}
+
+# Gives true, or what is wrong when the object does not allow it.
+proc define_as(o, key, desc) {
     if is_object(desc) == false {
         throw_type("Property description must be an object: " + to_str(desc))
     }
@@ -199,30 +208,66 @@ proc define_from(o, key, desc) {
         alloc px := H[o][3]
         alloc trap := X["trap_of"](H[o], "defineProperty")
         if trap == false {
-            return define_from(px[0], key, desc)
+            return define_as(px[0], key, desc)
         }
-        return to_bool(call(trap, px[1], [px[0], X["key_value"](key), desc]))
+        return to_bool(call(trap, px[1], [px[0], X["key_value"](key), desc])) ? true : f"'defineProperty' on proxy: trap returned falsish for property '{key}'"
     }
-    alloc existed := has_own(o, key)
-    alloc g := get(desc, "get")
-    alloc s := get(desc, "set")
-    if is_callable(g) or is_callable(s) {
-        if existed {
-            alloc raw := own_raw(o, key)
-            if type_of(raw) != 5 {
-                # a value becomes an accessor: start from nothing
-                H[o][2][key] := [0, 0]
-                H[o][4] := H[o][4] | 1
-            }
+    alloc raw := own_raw(o, key)
+    # a value is a list of 4 when it cannot be assigned to, a getter and a
+    # setter are one of 2, what is not there is one of 1
+    alloc kind := type_of(raw) == 5 ? length(raw) : 0
+    alloc existed := kind != 1
+    alloc of_get := has_prop(desc, "get")
+    alloc of_set := has_prop(desc, "set")
+    alloc of_value := has_prop(desc, "value")
+    alloc of_writable := has_prop(desc, "writable")
+    alloc g := of_get ? get(desc, "get") : none
+    alloc s := of_set ? get(desc, "set") : none
+    if type_of(g) != 0 and not is_callable(g) {
+        throw_type("Getter must be a function: " + to_str(g))
+    }
+    if type_of(s) != 0 and not is_callable(s) {
+        throw_type("Setter must be a function: " + to_str(s))
+    }
+    if (of_get or of_set) and (of_value or of_writable) {
+        throw_type("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+    }
+    alloc writable := of_writable ? to_bool(get(desc, "writable")) : (kind == 0)
+    alloc given := of_value ? get(desc, "value") : none
+    alloc obj := H[o]
+    if not existed and (obj[4] & 8) != 0 {
+        return f"Cannot define property {key}, object is not extensible"
+    }
+    if existed and (kind == 4 and raw[3] == false or (obj[4] & 2) != 0 and obj[0] != 21) {
+        # it stays as it is, and may only be asked to
+        alloc now := kind == 4 ? raw[2] : raw
+        alloc other := of_get or of_set or of_writable and writable or of_value and kind != 2 and not same_value(given, now)
+        if other or has_prop(desc, "configurable") and to_bool(get(desc, "configurable")) or has_prop(desc, "enumerable") and to_bool(get(desc, "enumerable")) == is_hidden(o, key) {
+            return f"Cannot redefine property: {key}"
         }
-        if is_callable(g) {
-            define_accessor(o, key, 0, g)
+        return true
+    }
+    if of_get or of_set {
+        alloc pair := kind == 2 ? raw : [0, 0]
+        if of_get {
+            pair[0] := type_of(g) == 0 ? 0 : g
         }
-        if is_callable(s) {
-            define_accessor(o, key, 1, s)
+        if of_set {
+            pair[1] := type_of(s) == 0 ? 0 : s
         }
-    } elif has_prop(desc, "value") or existed == false {
-        define(o, key, get(desc, "value"))
+        obj[2][key] := pair
+        obj[4] := obj[4] | 1
+    } elif of_value or of_writable or not existed {
+        alloc v := of_value ? given : (kind == 0 ? raw : (kind == 4 ? raw[2] : none))
+        if writable or (obj[0] == 1 or obj[0] == 19) and X["index_of_key"](key) >= 0 {
+            define(o, key, v)
+        } else {
+            alloc free := has_prop(desc, "configurable") ? to_bool(get(desc, "configurable")) : (kind == 4 ? raw[3] : existed)
+            obj[2][key] := [0, 0, v, free]
+            obj[4] := obj[4] | 1
+        }
+    } elif kind == 4 and has_prop(desc, "configurable") {
+        raw[3] := to_bool(get(desc, "configurable"))
     }
     if has_prop(desc, "enumerable") {
         if to_bool(get(desc, "enumerable")) {
@@ -301,11 +346,18 @@ proc descriptor(o, key) {
     }
     alloc raw := own_raw(o, key)
     if type_of(raw) == 5 {
-        if length(raw) != 2 {
+        if length(raw) == 1 {
             return U
         }
         alloc d := new_object()
         alloc dp := H[d][2]
+        if length(raw) == 4 {
+            dp["value"] := raw[2]
+            dp["writable"] := false
+            dp["enumerable"] := is_hidden(o, key) == false
+            dp["configurable"] := raw[3] and (H[o][4] & 2) == 0
+            return d
+        }
         if raw[0] == 0 {
             dp["get"] := U
         } else {
@@ -323,9 +375,13 @@ proc descriptor(o, key) {
     alloc d2 := new_object()
     alloc dp2 := H[d2][2]
     dp2["value"] := raw
-    dp2["writable"] := (H[o][4] & 2) == 0
+    dp2["writable"] := (H[o][4] & 2) == 0 and not (H[o][0] == 2 and (key == "name" or key == "length") and not has_key(H[o][2], key))
     dp2["enumerable"] := is_hidden(o, key) == false
     dp2["configurable"] := (H[o][4] & 2) == 0 and H[o][0] != 21
+    if key == "prototype" and H[o][0] == 2 {
+        dp2["configurable"] := false
+        dp2["writable"] := H[o][3][0] == 0 and (H[o][3][1][4] & 16) == 0
+    }
     return d2
 }
 
@@ -349,6 +405,15 @@ proc n_get_own_property_names(this, args) {
     alloc cls := H[o][0]
     if cls == 1 or cls == 6 {
         append(keys, "length")
+    } elif cls == 2 {
+        # what a function has without anybody having set it
+        alloc more := []
+        for k in ["length", "name", "prototype"] {
+            if not (k in keys) and has_own(o, k) {
+                append(more, k)
+            }
+        }
+        keys := more + keys
     }
     return new_array(keys)
 }
@@ -488,7 +553,7 @@ proc n_function(this, args) {
             i := i + 1
         }
     }
-    return FUNCTION_HOOK(params, body, type_of(kind) == 2 and kind == 1)
+    return FUNCTION_HOOK(params, body, type_of(kind) == 2 ? kind : 0)
 }
 
 proc n_fn_call(this, args) {
@@ -821,8 +886,7 @@ proc n_reflect_define_property(this, args) {
     if is_object(o) == false {
         throw_type("Reflect.defineProperty called on non-object")
     }
-    define_from(o, to_key(arg(args, 1)), arg(args, 2))
-    return true
+    return type_of(define_as(o, to_key(arg(args, 1)), arg(args, 2))) != 4
 }
 
 proc n_reflect_delete_property(this, args) {
@@ -1562,6 +1626,9 @@ proc inspect(v, depth, top) {
     alloc keys := own_keys(v, false)
     for k in keys {
         alloc raw := own_raw(v, k)
+        if type_of(raw) == 5 and length(raw) == 4 {
+            raw := raw[2]
+        }
         if type_of(raw) == 5 {
             append(parts, f"{k}: [Getter]")
         } else {
@@ -1701,14 +1768,19 @@ proc setup() {
     def(bp, "toString", n_boolean_to_string, 0)
     def(bp, "valueOf", n_boolean_value_of, 0)
 
-    # async functions have a prototype of their own, whose constructor
-    # makes one from text
-    alloc afp := I[27]
-    H[afp][1] := I[2]
-    alloc afc := X["new_native_with"](n_function, "AsyncFunction", 1, 1)
-    define_hidden(afc, "prototype", afp)
-    define_hidden(afp, "constructor", afc)
-    define_hidden(afp, "@@toStringTag", "AsyncFunction")
+    # async functions and generators have prototypes of their own, whose
+    # constructors make one from text
+    for [afp, name, kind, made] in [[I[27], "AsyncFunction", 1, 0], [I[32], "GeneratorFunction", 2, I[14]], [I[33], "AsyncGeneratorFunction", 3, I[28]]] {
+        H[afp][1] := I[2]
+        alloc fc := X["new_native_with"](n_function, name, 1, kind)
+        define_hidden(fc, "prototype", afp)
+        define_hidden(afp, "constructor", fc)
+        define_hidden(afp, "@@toStringTag", name)
+        if made != 0 {
+            define_hidden(afp, "prototype", made)
+            define_hidden(made, "constructor", afp)
+        }
+    }
 
     alloc px := new_native(n_proxy, "Proxy", 2)
     define_hidden(g, "Proxy", px)
