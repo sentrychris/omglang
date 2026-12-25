@@ -1,0 +1,1774 @@
+# tools/os/kernel/files.omg
+#
+# Open files (raw-mode x86-64).
+#
+# There is one object (File) for every file that is open, however many have it open. It
+# keeps what was used in memory, in pages. On OMGFS, which most of this is about,
+# changed pages go to free blocks; the tree learns about them, and the old blocks become
+# free, when the file is closed or synced: of_sync. Until then a power cut leaves the
+# file as it was. For files on FAT volumes see fat.omg.
+#
+# Where the blocks of a file are is known for 256 of them at a time (Chunk). That is
+# also the reach of one item of the tree, a stretch: tools/os/OMGFS.md.
+
+alloc File := __layout({
+    vol: 8,
+    refs: 8,                                # how many have it open
+    ent: 8,                                 # its number. -1: none, or (on FAT) deleted
+    len: 8,
+    changed: 8,                             # differs from what the volume says
+    failed: 8,                              # what was written was lost: say so once
+    used: 8,                                # kept though nobody has it open: since when
+    since: 8,                               # `changed` was seen at this tick: fs_sync_old
+    maps: 8,                                # areas of programs' memory that show it: maps.omg
+    shared: 8,                              # those of them that change it when they are written
+    pinned: 8,                              # its pages with REC_PINNED
+    keep: 8,                                # 1: it is only memory, there is no disk behind it
+    when: 8,                                # when it was changed last, if `changed`: time_pack
+    clean: 8,                               # pages in memory that are on the disk
+    dirty: 8,                               # and that are not yet
+    entry: "Ent",                           # what OMGFS knows about it: fsents.omg
+    gone: 8,                                # it has no name any more
+    end: 8,                                 # from this block on there is nothing
+    cut: 8,                                 # the tree may have something about chunks from
+                                            # this one on, and it does not count
+    small: 8,                               # what is on the disk is in the tree (PLACE_SMALL)
+    top: 8, height: 8,                      # finds the chunks: chunk_at
+    chunks: 8,                              # how many there are
+    newest: "Chunk", oldest: "Chunk",
+    busy: "Chunk", busy_last: "Chunk",      # those that of_sync has to look at
+    first: 8,                               # FAT: its first cluster, 0 = none
+    old: 8,                                 # and that of what the disk still has
+    cur_i: 8, cur_c: 8,                     # a cluster of it, counted from 0, and which it is
+    step: 8,                                # `list` has every (1 << this)th one
+    list: 8, nlist: 8,
+    next: "File", prev: "File",             # all of them: of_first
+    newer: "File", older: "File"            # those that are kept
+})
+
+alloc OF_VOL           := File.vol
+alloc OF_REFS          := File.refs
+alloc OF_ENT           := File.ent
+alloc OF_LEN           := File.len
+alloc OF_CHANGED       := File.changed
+alloc OF_FAILED        := File.failed
+alloc OF_USED          := File.used
+alloc OF_SINCE         := File.since
+alloc OF_MAPS          := File.maps
+alloc OF_SHARED        := File.shared
+alloc OF_PINNED        := File.pinned
+alloc OF_KEEP          := File.keep
+alloc OF_WHEN          := File.when
+alloc OF_CLEAN         := File.clean
+alloc OF_DIRTY         := File.dirty
+alloc OF_FIRST         := File.first
+alloc OF_OLD           := File.old
+alloc OF_CUR_I         := File.cur_i
+alloc OF_CUR_C         := File.cur_c
+alloc OF_STEP          := File.step
+alloc OF_LIST          := File.list
+alloc OF_NLIST         := File.nlist
+alloc OF_NEXT          := File.next
+
+alloc CHUNK_SHIFT      := 8
+alloc CHUNK_BLOCKS     := 256
+alloc CHUNK_NONE       := 0x7FFFFFFF      # File.cut: everything counts
+
+# What is known about 256 blocks of a file.
+alloc Chunk := __layout({
+    index: 8,
+    recs: "Rec",
+    cap: 4,                                 # how many: small files need few
+    seen: 4,                                # it was used lately
+    pages: 4,                               # in memory
+    dirty: 4,                               # and those of them that the disk does not have
+    busy: 4,                                # it is in File.busy
+    changed: 4,                             # other blocks than the tree says
+    items: 4, _: 4,                         # how many the tree has for it
+    next_busy: "Chunk",
+    newer: "Chunk", older: "Chunk"
+})
+
+alloc Rec := __layout({
+    page: 8,                                # the page and REC_*, or 0
+    block: 8,                               # where it is on the disk, 0 = zeros
+    crc: 4, _: 4
+}, 24)
+
+alloc REC_DIRTY        := 1
+alloc REC_PINNED       := 2               # programs share the file, and this page: it is
+                                          # changed in place and not dropped
+alloc REC_LOOSE        := 4               # the tree does not know about the block
+alloc REC_FLAGS        := 7
+
+alloc OF_CLEAN_MAX     := 256             # pages of a file that may always stay
+alloc OF_DIRTY_MAX     := 512
+alloc FS_SPARE         := 4               # blocks that a file leaves, besides V_KEEP
+alloc FS_MAX_FILE      := 0x100000000000  # 16 TiB
+alloc SMALL_MOST       := 1024            # bytes that are kept in the tree itself
+alloc STRETCH_CUT      := 128             # none that we write reaches over a multiple of this
+
+alloc of_first         := 0               # all objects
+
+# A file that is closed stays in memory, as long as nothing else needs the room.
+# Its object has no users then, and a number in `used`.
+alloc of_clean         := 0               # `clean` of all files
+alloc of_unsaved       := 0               # and `dirty` of all
+alloc of_kept          := 0               # `clean` of those that nobody has open
+alloc of_clock         := 0               # counts the files that were kept
+alloc of_kept_old      := 0               # the one that was closed first
+alloc of_kept_new      := 0
+
+# === Objects ================================================================
+
+# The object of a file that is open, or 0.
+proc of_find(v, idx) {
+    if __peek64(v + V_KIND) == VOL_OMGFS {
+        alloc e := Ent(ent_known(v, idx))
+        if e == 0 {
+            return 0
+        }
+        alloc known := File(e.file)
+        if known != 0 {
+            if known.refs != 0 { return known }
+        }
+        return 0
+    }
+    alloc f := File(of_first)
+    loop f != 0 {
+        if f.refs != 0 and f.ent == idx and f.vol == v { return f }
+        f := f.next
+    }
+    return 0
+}
+
+# An object that is no file yet, and perhaps never will be: memory with a file's
+# interface. Or an error.
+proc of_new(v) {
+    alloc f := File(of_ready)
+    if f != 0 {
+        of_ready := 0
+        f.vol := v
+        return f
+    }
+    f := File(kcalloc(__sizeof(File)))
+    if f == 0 {
+        if of_shrink() != 0 {
+            return of_new(v)
+        }
+        return 0 - ENOMEM
+    }
+    f.vol := v
+    f.refs := 1
+    f.ent := -1
+    f.cut := CHUNK_NONE
+    alloc second := File(of_first)
+    f.next := second
+    if second != 0 { second.prev := f }
+    of_first := f
+    return f
+}
+
+# Nobody needs it any more. What has been written and not synced is lost.
+proc of_free(f) {
+    f := File(f)
+    loop f.newest != 0 { chunk_drop(f, f.newest) }
+    alloc e := Ent(f.entry)
+    if e != 0 { e.file := 0 }
+    alloc next := File(f.next)
+    alloc prev := File(f.prev)
+    if next != 0 { next.prev := prev }
+    if prev != 0 { prev.next := next } else { of_first := next }
+    return kfree(f)
+}
+
+# The object of file `idx`, with one more user, or an error.
+proc of_get(v, idx) {
+    if __peek64(v + V_KIND) == VOL_FAT {
+        alloc open := File(of_find(v, idx))
+        if open != 0 {
+            open.refs += 1
+            return open
+        }
+        open := of_new(v)
+        if open < 0 {
+            return open
+        }
+        return fat_open(open, idx)
+    }
+    alloc e := Ent(ent_get(v, idx))
+    if e == 0 {
+        if ent_error == 0 { return 0 - ENOENT }
+        return ent_error
+    }
+    alloc f := File(e.file)
+    if f != 0 {
+        if f.refs == 0 { of_kept_out(f) }
+        f.refs += 1
+        return f
+    }
+    f := of_new(v)
+    if f < 0 {
+        return f
+    }
+    e.file := f
+    f.entry := e
+    f.ent := idx
+    f.len := e.size
+    f.end := (e.size + FS_BLOCK - 1) >> 12
+    f.gone := e.links == 0
+    return f
+}
+
+# Its last name goes. Returns whether somebody has it open. If not, nothing of it stays
+# in memory.
+proc of_unnamed(f) {
+    f := File(f)
+    f.gone := 1
+    if f.refs != 0 {
+        return 1
+    }
+    of_drop_kept(f)
+    return 0
+}
+
+proc of_is_open(f) {
+    return File(f).refs != 0
+}
+
+# Whether a file on a volume is open.
+proc of_any(v) {
+    alloc f := File(of_first)
+    loop f != 0 {
+        if f.refs != 0 and f.vol == v { return 1 }
+        f := f.next
+    }
+    return 0
+}
+
+# What was written to files of a volume may be lost, and there is no way to find out
+# which ones: so all of them hear of it.
+proc of_all_failed(v) {
+    alloc f := File(of_first)
+    loop f != 0 {
+        if f.refs != 0 and f.vol == v and f.ent >= 0 { f.failed := 1 }
+        f := f.next
+    }
+    return 0
+}
+
+# The volume goes back to what the disk has. First its files forget all contents...
+proc of_all_drop(v) {
+    of_forget(v)
+    alloc f := File(of_first)
+    loop f != 0 {
+        if f.vol == v {
+            if f.maps != 0 { maps_cut(f, 0) }
+            loop f.newest != 0 { chunk_drop(f, f.newest) }
+        }
+        f := f.next
+    }
+    return 0
+}
+
+# ... and when it is there, they are what they were then.
+proc of_all_again(v) {
+    alloc f := File(of_first)
+    loop f != 0 {
+        alloc e := Ent(f.entry)
+        if f.vol == v and e != 0 {
+            f.cut := CHUNK_NONE
+            f.len := e.size
+            f.end := (f.len + FS_BLOCK - 1) >> 12
+            f.changed := 0
+            f.failed := 1
+            f.gone := e.links == 0
+        }
+        f := f.next
+    }
+    return 0
+}
+
+# The files that are open on a volume that is gone are like deleted ones.
+proc of_disown(v) {
+    alloc f := File(of_first)
+    loop f != 0 {
+        if f.refs != 0 and f.vol == v {
+            if f.changed != 0 { f.failed := 1 }
+            f.ent := -1
+            f.gone := 1
+        }
+        f := f.next
+    }
+    return 0
+}
+
+# === Closed Files that Stay in Memory =======================================
+
+proc of_kept_in(f) {
+    f := File(f)
+    of_clock += 1
+    f.used := of_clock
+    f.refs := 0
+    of_kept += f.clean
+    alloc last := File(of_kept_new)
+    f.newer := 0
+    f.older := last
+    if last != 0 { last.newer := f } else { of_kept_old := f }
+    of_kept_new := f
+    return 0
+}
+
+proc of_kept_out(f) {
+    f := File(f)
+    of_kept -= f.clean
+    f.used := 0
+    alloc newer := File(f.newer)
+    alloc older := File(f.older)
+    if newer != 0 { newer.older := older } else { of_kept_new := older }
+    if older != 0 { older.newer := newer } else { of_kept_old := newer }
+    return 0
+}
+
+proc of_drop_kept(f) {
+    of_kept_out(f)
+    return of_free(f)
+}
+
+# Give back the memory of the one that was closed first. Returns 0 if there is
+# none.
+proc of_shrink() {
+    fs_enter()
+    alloc f := of_kept_old
+    if f != 0 { of_drop_kept(f) }
+    fs_leave()
+    return f != 0
+}
+
+# Forget all of them, or with a volume the ones on it.
+proc of_forget(v) {
+    fs_enter()
+    alloc f := File(of_kept_old)
+    loop f != 0 {
+        alloc newer := f.newer
+        if v == 0 or f.vol == v { of_drop_kept(f) }
+        f := File(newer)
+    }
+    fs_leave()
+    return 0
+}
+
+# Before `n` more pages of files come into memory: files get at most a quarter
+# of it, and leave an eighth free. Returns how many pages of one file may stay.
+proc of_make_room(n) {
+    alloc most := pmm_total_pages // 4
+    loop of_clean + n > most or pmm_free_pages < n + pmm_total_pages // 8 {
+        if of_shrink() == 0 {
+            return OF_CLEAN_MAX             # it is all in files that are open
+        }
+    }
+    return max2(most // 2, OF_CLEAN_MAX)
+}
+
+# === Chunks =================================================================
+#
+# They are found through pages with 512 addresses each, one above the other: `height`
+# of them. With 0 there is only the first chunk, and `top` is its address.
+
+# The chunk with this index if it is in memory, or 0.
+proc chunk_at(f, index) {
+    f := File(f)
+    alloc h := f.height
+    alloc at := f.top
+    if __lsr(index, h * 9) != 0 {
+        return 0
+    }
+    loop h > 0 and at != 0 {
+        h -= 1
+        at := __peek64(at + (__lsr(index, h * 9) & 511) * 8)
+    }
+    return at
+}
+
+# Where the address of a chunk belongs, or 0 if there is no memory for getting there.
+proc chunk_place(f, index) {
+    f := File(f)
+    loop __lsr(index, f.height * 9) != 0 {
+        if f.top != 0 {
+            alloc above := pmm_alloc_page()
+            if above == 0 {
+                return 0
+            }
+            __poke64(above, f.top)
+            f.top := above
+        }
+        f.height += 1
+    }
+    alloc h := f.height
+    alloc at := f + File.top
+    loop h > 0 {
+        if __peek64(at) == 0 {
+            alloc page := pmm_alloc_page()
+            if page == 0 {
+                return 0
+            }
+            __poke64(at, page)
+        }
+        h -= 1
+        at := __peek64(at) + (__lsr(index, h * 9) & 511) * 8
+    }
+    return at
+}
+
+# Take it out of there, and the pages that are empty then.
+proc chunk_unplace(f, at, h, index) {
+    if h == 0 {
+        return __poke64(at, 0)
+    }
+    alloc page := __peek64(at)
+    chunk_unplace(f, page + (__lsr(index, (h - 1) * 9) & 511) * 8, h - 1, index)
+    if __memcmp(page, page + 8, PAGE_SIZE - 8) != 0 or __peek64(page) != 0 {
+        return 0
+    }
+    pmm_free_page(page)
+    return __poke64(at, 0)
+}
+
+proc chunk_first(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    alloc newest := Chunk(f.newest)
+    c.newer := 0
+    c.older := newest
+    if newest != 0 { newest.newer := c } else { f.oldest := c }
+    f.newest := c
+    return 0
+}
+
+proc chunk_out(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    alloc newer := Chunk(c.newer)
+    alloc older := Chunk(c.older)
+    if newer != 0 { newer.older := older } else { f.newest := older }
+    if older != 0 { older.newer := newer } else { f.oldest := newer }
+    return 0
+}
+
+# Something in it is not as the tree says, or will not be.
+proc chunk_busy(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    if c.busy != 0 {
+        return 0
+    }
+    __poke64(f.vol + V_BUSY, __peek64(f.vol + V_BUSY) + 1)
+    c.busy := 1
+    c.next_busy := 0
+    if f.busy == 0 {
+        f.busy := c
+    } else {
+        alloc last := Chunk(f.busy_last)
+        last.next_busy := c
+    }
+    f.busy_last := c
+    return 0
+}
+
+proc chunk_calm(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    if c.busy == 0 {
+        return 0
+    }
+    alloc before := Chunk(0)
+    alloc at := Chunk(f.busy)
+    loop at != c {
+        before := at
+        at := at.next_busy
+    }
+    if before == 0 { f.busy := c.next_busy } else { before.next_busy := c.next_busy }
+    if f.busy_last == c { f.busy_last := before }
+    __poke64(f.vol + V_BUSY, __peek64(f.vol + V_BUSY) - 1)
+    c.busy := 0
+    return 0
+}
+
+# Forget a chunk, with what is in it.
+proc chunk_drop(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    chunk_clear(f, c, 0)
+    chunk_calm(f, c)
+    chunk_out(f, c)
+    chunk_unplace(f, f + File.top, f.height, c.index)
+    f.chunks -= 1
+    kfree(c.recs)
+    return kfree(c)
+}
+
+# Forget what is in the blocks from number `from` of it on.
+proc chunk_clear(f, c, from) {
+    c := Chunk(c)
+    alloc i := from
+    loop i < c.cap {
+        alloc rec := Rec(c.recs)[i]
+        of_drop_page(f, c, rec)
+        if (rec.page & REC_LOOSE) != 0 { loose_free(__peek64(File(f).vol + V_TREE), rec.block, 1) }
+        rec.page := 0
+        rec.block := 0
+        i += 1
+    }
+    return 0
+}
+
+# Room for the records of its first n blocks. Returns 0 if there is no memory.
+proc chunk_grow(c, n) {
+    c := Chunk(c)
+    if n <= c.cap {
+        return 1
+    }
+    alloc cap := 4
+    loop cap < n { cap := cap << 2 }
+    alloc recs := kcalloc(cap * __sizeof(Rec))
+    if recs == 0 {
+        return 0
+    }
+    __memcpy(recs, c.recs, c.cap * __sizeof(Rec))
+    kfree(c.recs)
+    c.recs := recs
+    c.cap := cap
+    return 1
+}
+
+# The chunk with this index and room for `n` records at least, or an error.
+proc chunk_get(f, index, n) {
+    f := File(f)
+    alloc c := Chunk(chunk_at(f, index))
+    if c != 0 {
+        c.seen := 1
+        if chunk_grow(c, n) == 0 { return 0 - ENOMEM }
+        return c
+    }
+    c := kcalloc(__sizeof(Chunk))
+    if c == 0 {
+        return 0 - ENOMEM
+    }
+    c.index := index
+    c.seen := 1
+    # As many as there are in the file, so that it need not grow while it is read.
+    n := max2(n, min2(f.end - (index << CHUNK_SHIFT), CHUNK_BLOCKS))
+    alloc r := 0
+    if chunk_grow(c, n) == 0 { r := 0 - ENOMEM }
+    if r == 0 and f.entry != 0 and index < f.cut { r := chunk_load(f, c) }
+    alloc at := 0
+    if r == 0 {
+        at := chunk_place(f, index)
+        if at == 0 { r := 0 - ENOMEM }
+    }
+    if r != 0 {
+        kfree(c.recs)
+        kfree(c)
+        return r
+    }
+    __poke64(at, c)
+    chunk_first(f, c)
+    f.chunks += 1
+    return c
+}
+
+# What the tree says about it. Returns 0 or an error.
+proc chunk_load(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    alloc v := f.vol
+    alloc t := __peek64(v + V_TREE)
+    alloc file := f.ent + 1
+    alloc from := PLACE_STRETCH | (c.index << CHUNK_SHIFT)
+    alloc it := Item(0)
+    if c.index == 0 {
+        it := Item(tree_seek(t, file, PLACE_SMALL))
+        f.small := 0
+        if it != 0 {
+            if it.file == file and it.place == PLACE_SMALL {
+                f.small := 1
+                return 0
+            }
+        }
+    } else {
+        it := Item(tree_seek(t, file, from))
+    }
+    loop it != 0 {
+        if it.file != file or it.place >= from + CHUNK_BLOCKS {
+            return 0
+        }
+        alloc s := Stretch(Node(way_node(0)).page + it.at)
+        alloc at := it.place - from
+        alloc n := it.len
+        if at < 0 or stretch_is_right(v, s, n) == 0 or at + s.count > CHUNK_BLOCKS {
+            fs_damaged(v, "a stretch of a file makes no sense")
+            return 0 - EIO
+        }
+        n := s.count
+        if chunk_grow(c, at + n) == 0 {
+            return 0 - ENOMEM
+        }
+        alloc k := 0
+        loop k < n {
+            alloc rec := Rec(c.recs)[at + k]
+            rec.block := s.block + k
+            rec.crc := __peek32(s + 16 + k * 4)
+            k += 1
+        }
+        c.items += 1
+        it := Item(tree_step(t))
+    }
+    return tree_error
+}
+
+# The record of block i if it is in memory, or 0.
+proc of_rec(f, i) {
+    alloc c := Chunk(chunk_at(f, i >> CHUNK_SHIFT))
+    if c == 0 {
+        return 0
+    }
+    i := i & (CHUNK_BLOCKS - 1)
+    if i >= c.cap {
+        return 0
+    }
+    return Rec(c.recs)[i]
+}
+
+# === Pages ==================================================================
+
+proc of_drop_page(f, c, rec) {
+    f := File(f)
+    c := Chunk(c)
+    rec := Rec(rec)
+    alloc page := rec.page
+    if (page & (-FS_BLOCK)) == 0 {
+        return 0
+    }
+    if (page & REC_PINNED) != 0 { f.pinned -= 1 }
+    if (page & REC_DIRTY) != 0 {
+        alloc v := f.vol
+        __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - 1)
+        f.dirty -= 1
+        c.dirty -= 1
+        of_unsaved -= 1
+    } else {
+        of_clean -= 1
+        f.clean -= 1
+    }
+    c.pages -= 1
+    pmm_free_page(page & (-FS_BLOCK))
+    rec.page := page & REC_LOOSE
+    return 0
+}
+
+# Drop pages that are on the disk until no more than `keep` are left.
+proc of_trim(f, keep) {
+    f := File(f)
+    of_trim_round(f, keep)
+    if f.clean > keep and f.pinned != 0 {
+        # The rest is in the memory of programs. They get it back when they touch it
+        # again, which takes time, so this is worth doing for more than a few pages.
+        maps_let_go(f)
+        of_trim_round(f, keep - keep // 4)
+    }
+    return 0
+}
+
+proc of_trim_round(f, keep) {
+    f := File(f)
+    alloc c := Chunk(f.oldest)
+    alloc left := f.chunks * 2                  # `seen` saves a chunk only once
+    loop c != 0 and left > 0 and f.clean > keep {
+        alloc newer := c.newer
+        if c.seen != 0 {
+            c.seen := 0
+        } else {
+            alloc i := 0
+            loop i < c.cap and f.clean > keep {
+                alloc rec := Rec(c.recs)[i]
+                if rec.page > REC_FLAGS and (rec.page & (REC_DIRTY | REC_PINNED)) == 0 { of_drop_page(f, c, rec) }
+                i += 1
+            }
+        }
+        if c.pages == 0 and c.busy == 0 {
+            chunk_drop(f, c)
+        } elif newer != 0 {
+            chunk_out(f, c)
+            chunk_first(f, c)
+        }
+        c := Chunk(newer)
+        if c == 0 { c := Chunk(f.oldest) }
+        left -= 1
+    }
+    return 0
+}
+
+# Bring block i into memory, and with it the ones after it that are next to it
+# on the disk. Returns 0 or an error.
+proc of_load(f, i) {
+    f := File(f)
+    if f.keep != 0 {
+        return of_load_none(f, i)
+    }
+    alloc v := f.vol
+    alloc most := of_make_room(FS_BOUNCE)
+    if f.clean > most { of_trim(f, most - FS_BOUNCE) }
+    alloc at := i & (CHUNK_BLOCKS - 1)
+    alloc c := Chunk(chunk_get(f, i >> CHUNK_SHIFT, at + 1))
+    if c < 0 {
+        return c
+    }
+    alloc rec := Rec(c.recs)[at]
+    alloc start := rec.block
+    if start == 0 {
+        alloc page := pmm_alloc_page()
+        if page == 0 {
+            return 0 - ENOMEM
+        }
+        if i == 0 and f.small != 0 and f.cut != 0 {
+            if of_load_small(f, page) == 0 {
+                pmm_free_page(page)
+                return 0 - EIO
+            }
+        }
+        return of_loaded(f, c, rec, page)
+    }
+    alloc n := 1
+    loop n < FS_BOUNCE and at + n < c.cap {
+        alloc next := Rec(c.recs)[at + n]
+        if next.page > REC_FLAGS or next.block != start + n {
+            break
+        }
+        n += 1
+    }
+    if fs_block_read(v, start, n, __peek64(v + V_BUF)) == 0 {
+        return 0 - EIO
+    }
+    alloc k := 0
+    loop k < n {
+        rec := Rec(c.recs)[at + k]
+        alloc page := pmm_alloc_page()
+        if page == 0 {
+            if k == 0 {
+                return 0 - ENOMEM
+            }
+            break
+        }
+        __memcpy(page, __peek64(v + V_BUF) + k * FS_BLOCK, FS_BLOCK)
+        if __peek64(v + V_STORE) == 0 {
+            if fs_sum(page, FS_BLOCK) != rec.crc {
+                pmm_free_page(page)
+                if k == 0 {
+                    fs_damaged(v, "a block of a file is not what was written")
+                    return 0 - EIO
+                }
+                break                           # somebody else may want it
+            }
+        }
+        of_loaded(f, c, rec, page)
+        k += 1
+    }
+    return 0
+}
+
+proc of_loaded(f, c, rec, page) {
+    f := File(f)
+    c := Chunk(c)
+    rec := Rec(rec)
+    rec.page := page | (rec.page & REC_LOOSE)
+    c.pages += 1
+    f.clean += 1
+    of_clean += 1
+    return 0
+}
+
+# What is in the tree itself.
+proc of_load_small(f, page) {
+    f := File(f)
+    alloc at := tree_find(__peek64(f.vol + V_TREE), f.ent + 1, PLACE_SMALL)
+    if at == 0 {
+        return 0
+    }
+    __memcpy(page, at, tree_len)
+    return 1
+}
+
+# The same without a disk: it starts out as zeros. The page counts as changed, so
+# that it stays.
+proc of_load_none(f, i) {
+    f := File(f)
+    if pmm_free_pages < UVM_KEEP_FREE and uvm_reclaim() == 0 {
+        return 0 - ENOMEM
+    }
+    alloc at := i & (CHUNK_BLOCKS - 1)
+    alloc c := Chunk(chunk_get(f, i >> CHUNK_SHIFT, at + 1))
+    if c < 0 {
+        return c
+    }
+    alloc page := pmm_alloc_page()
+    if page == 0 {
+        return 0 - ENOMEM
+    }
+    alloc rec := Rec(c.recs)[at]
+    rec.page := page | REC_DIRTY
+    c.pages += 1
+    c.dirty += 1
+    f.dirty += 1
+    of_unsaved += 1
+    alloc v := f.vol
+    __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) + 1)
+    if i >= f.end { f.end := i + 1 }
+    return 0
+}
+
+# The page of block i, or an error. With `writing`, a block on the disk is set
+# aside for it, so that running out of room shows now and not at the end.
+proc of_page(f, i, writing) {
+    f := File(f)
+    alloc rec := Rec(of_rec(f, i))
+    alloc there := 0
+    if rec != 0 { there := rec.page > REC_FLAGS }
+    if there == 0 {
+        alloc r := of_load(f, i)
+        if r != 0 {
+            return r
+        }
+        rec := Rec(of_rec(f, i))
+    }
+    if writing != 0 {
+        if of_own(rec) == 0 {
+            return 0 - ENOMEM
+        }
+        if (rec.page & REC_DIRTY) == 0 {
+            alloc v := f.vol
+            if __peek64(v + V_READONLY) != 0 {
+                return 0 - EROFS
+            }
+            if fs_room(v) <= FS_SPARE {
+                if fs_make_room(v) == 0 or fs_room(v) <= FS_SPARE {
+                    return 0 - ENOSPC
+                }
+            }
+            of_dirty(f, i)
+        }
+    }
+    alloc c := Chunk(chunk_at(f, i >> CHUNK_SHIFT))
+    c.seen := 1
+    return rec.page & (-FS_BLOCK)
+}
+
+# The page of block i is there, and is not what the disk has any more.
+proc of_dirty(f, i) {
+    f := File(f)
+    alloc v := f.vol
+    alloc c := Chunk(chunk_at(f, i >> CHUNK_SHIFT))
+    alloc rec := Rec(c.recs)[i & (CHUNK_BLOCKS - 1)]
+    rec.page := rec.page | REC_DIRTY
+    __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) + 1)
+    of_clean -= 1
+    f.clean -= 1
+    f.dirty += 1
+    c.dirty += 1
+    of_unsaved += 1
+    if i >= f.end { f.end := i + 1 }
+    chunk_busy(f, c)
+    return of_changed(f)
+}
+
+# The page of a record is about to be changed. A program that was started from the
+# file, or has it in its memory for itself, may have the page too and keeps it as
+# it is. Those that share the file see the change. Returns 0 if there is no memory.
+proc of_own(rec) {
+    rec := Rec(rec)
+    alloc page := rec.page
+    if (page & REC_PINNED) != 0 or pmm_is_shared(page & (-FS_BLOCK)) == 0 {
+        return 1
+    }
+    alloc own := pmm_alloc_page()
+    if own == 0 {
+        return 0
+    }
+    __memcpy(own, page & (-FS_BLOCK), FS_BLOCK)
+    pmm_free_page(page & (-FS_BLOCK))
+    rec.page := own | (page & REC_FLAGS)
+    return 1
+}
+
+# The page of block i for programs that share the file: from now on it is the only
+# one that this block has. Or an error.
+proc of_pin(f, i) {
+    alloc r := of_page(f, i, 0)
+    if r < 0 and r > -4096 {
+        return r
+    }
+    f := File(f)
+    alloc rec := Rec(of_rec(f, i))
+    if (rec.page & REC_PINNED) == 0 {
+        if of_own(rec) == 0 {
+            return 0 - ENOMEM
+        }
+        rec.page := rec.page | REC_PINNED
+        f.pinned += 1
+    }
+    return rec.page & (-FS_BLOCK)
+}
+
+# No program has the pages any more that nobody else has.
+proc of_unpin(f) {
+    f := File(f)
+    alloc c := Chunk(f.newest)
+    loop f.pinned != 0 and c != 0 {
+        alloc i := 0
+        loop i < c.cap {
+            alloc rec := Rec(c.recs)[i]
+            if (rec.page & REC_PINNED) != 0 {
+                if pmm_is_shared(rec.page & (-FS_BLOCK)) == 0 {
+                    rec.page := rec.page ^ REC_PINNED
+                    f.pinned -= 1
+                }
+            }
+            i += 1
+        }
+        c := c.older
+    }
+    return 0
+}
+
+# Programs that share a file can write behind its end, in the last page. That is
+# not part of the file, and must not become it when the file grows.
+proc of_clear_tail(f) {
+    f := File(f)
+    alloc off := f.len & (FS_BLOCK - 1)
+    if off == 0 or f.pinned == 0 {
+        return 0
+    }
+    alloc rec := Rec(of_rec(f, f.len >> 12))
+    if rec == 0 {
+        return 0
+    }
+    if (rec.page & REC_PINNED) != 0 { __memset((rec.page & (-FS_BLOCK)) + off, 0, FS_BLOCK - off) }
+    return 0
+}
+
+# === Reading and Writing ====================================================
+
+alloc OF_READ          := 0
+alloc OF_WRITE         := 1
+alloc of_busy          := 0               # a program is writing to a page of this file right now
+
+# Copy n bytes between the file at `pos` and memory at `addr`, which is in the
+# address space `space`, or in the kernel when that is 0. `how` is access for
+# uvm_copy: what a program may do to the memory. Returns how much was copied,
+# or an error if that is nothing.
+proc of_move(f, pos, space, addr, n, writing, how) {
+    f := File(f)
+    alloc v := f.vol
+    if __peek64(v + V_DEAD) != 0 {
+        return 0 - EIO
+    }
+    alloc want := n
+    alloc most := FS_MAX_FILE
+    if __peek64(v + V_KIND) == VOL_FAT { most := FAT_FILE_MAX }
+    if writing == OF_READ {
+        if pos >= f.len {
+            return 0
+        }
+        if want > f.len - pos { want := f.len - pos }
+    } else {
+        if pos >= most and n > 0 {
+            return 0 - EFBIG
+        }
+        if want > most - pos { want := most - pos }
+        if want <= 0 {
+            return 0
+        }
+        if pos + want > f.len { of_clear_tail(f) }
+    }
+    if __peek64(v + V_KIND) == VOL_FAT {
+        return fat_move(f, pos, space, addr, want, writing, how)
+    }
+    alloc done := 0
+    alloc err := 0
+    loop done < want {
+        alloc off := (pos + done) & (FS_BLOCK - 1)
+        alloc part := min2(FS_BLOCK - off, want - done)
+        alloc page := of_page(f, (pos + done) >> 12, writing)
+        if page < 0 and page > -4096 {
+            err := page
+            break
+        }
+        if space != 0 {
+            alloc ok := 0
+            if how == UVM_LOAD and part == FS_BLOCK and f.shared == 0 {
+                ok := as_share(space, addr + done, page)
+            }
+            if ok == 0 {
+                # The program's memory may be a file as well, or there may be too
+                # little of it. Then files drop pages, but not this one.
+                alloc held := __peek64(space + AS_FILES) != 0 and writing == 0 and pmm_share(page) != 0
+                if writing != 0 { of_busy := f }
+                ok := uvm_copy(space, page + off, addr + done, part, how)
+                of_busy := 0
+                if held { pmm_free_page(page) }
+            }
+            if ok == 0 {
+                err := 0 - EFAULT
+                if writing != 0 {
+                    # What is after the end is always zeros.
+                    alloc keep := max2(f.len - (pos + done - off), 0)
+                    if keep < FS_BLOCK { __memset(page + keep, 0, FS_BLOCK - keep) }
+                }
+                break
+            }
+        } elif writing != 0 {
+            __memcpy(page + off, addr + done, part)
+        } else {
+            __memcpy(addr + done, page + off, part)
+        }
+        done += part
+        if writing != 0 {
+            if pos + done > f.len { f.len := pos + done }
+            if f.dirty >= OF_DIRTY_MAX {
+                err := of_write_pages(f)
+                if err != 0 { break }
+            }
+        }
+    }
+    if done == 0 {
+        return err
+    }
+    if writing != 0 { of_changed(f) }
+    return done
+}
+
+# The file is not what the volume says any more, since now. That time goes there
+# with the rest: later, when it is written to the disk.
+proc of_changed(f) {
+    f := File(f)
+    alloc now := time_now()
+    if __peek64(f.vol + V_KIND) == VOL_FAT { now := time_seconds(now) & (-2) }
+    f.changed := 1
+    f.when := now
+    return 0
+}
+
+# The same for the kernel's own memory. Reading is all or an error; `n` must
+# not go past the end.
+proc of_read(f, pos, addr, n) {
+    fs_enter()
+    alloc r := of_move(f, pos, 0, addr, n, OF_READ, 0)
+    fs_leave()
+    return r
+}
+
+proc of_write(f, pos, addr, n) {
+    fs_enter()
+    alloc r := of_move(f, pos, 0, addr, n, OF_WRITE, 0)
+    fs_leave()
+    if r >= 0 and r < n {
+        return 0 - ENOSPC
+    }
+    return r
+}
+
+proc of_truncate(f, len) {
+    f := File(f)
+    alloc v := f.vol
+    if __peek64(v + V_KIND) == VOL_FAT and len >= 0 and len <= FAT_FILE_MAX {
+        if len == f.len {
+            return 0
+        }
+        return fat_truncate(f, len)
+    }
+    if len < 0 or len > FS_MAX_FILE {
+        return 0 - EFBIG
+    }
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    if len == f.len {
+        return 0
+    }
+    alloc keep := (len + FS_BLOCK - 1) >> 12
+    if len > f.len { of_clear_tail(f) }
+    if len < f.len and (len & (FS_BLOCK - 1)) != 0 and keep <= f.end {
+        # What is cut off must not come back when the file grows again.
+        alloc page := of_page(f, keep - 1, 1)
+        if page < 0 and page > -4096 {
+            return page
+        }
+        alloc off := len & (FS_BLOCK - 1)
+        __memset(page + off, 0, FS_BLOCK - off)
+    }
+    alloc r := of_cut(f, keep)
+    if r != 0 {
+        return r
+    }
+    f.len := len
+    return of_changed(f)
+}
+
+# Forget what is in the blocks from number `from` on. Returns 0 or an error, and then
+# nothing has changed.
+proc of_cut(f, from) {
+    f := File(f)
+    if from >= f.end {
+        return 0
+    }
+    if (from & (CHUNK_BLOCKS - 1)) != 0 {
+        # A part of this one stays. So it has to be known now, before the rest of what
+        # the tree says about the file is not true any more.
+        alloc c := Chunk(chunk_get(f, from >> CHUNK_SHIFT, 0))
+        if c < 0 {
+            return c
+        }
+        if f.maps != 0 { maps_cut(f, from) }
+        chunk_clear(f, c, from & (CHUNK_BLOCKS - 1))
+        c.changed := 1
+        chunk_busy(f, c)
+    } elif f.maps != 0 {
+        maps_cut(f, from)
+    }
+    alloc first := (from + CHUNK_BLOCKS - 1) >> CHUNK_SHIFT
+    alloc c := Chunk(f.newest)
+    loop c != 0 {
+        alloc older := c.older
+        if c.index >= first { chunk_drop(f, c) }
+        c := Chunk(older)
+    }
+    f.cut := min2(f.cut, first)
+    f.end := from
+    return 0
+}
+
+# === To the Disk ============================================================
+
+# Write the changed pages to free blocks. The tree does not know about them
+# yet, so a power cut now leaves the file as it was.
+proc of_write_pages(f) {
+    f := File(f)
+    if f.keep != 0 or f.dirty == 0 {
+        return 0
+    }
+    alloc v := f.vol
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    if f.shared != 0 { maps_protect(f) }
+    of_clear_tail(f)
+    alloc c := Chunk(f.busy)
+    loop c != 0 {
+        alloc r := chunk_write(f, c)
+        if r != 0 {
+            return r
+        }
+        c := c.next_busy
+    }
+    of_trim(f, of_make_room(0))
+    return 0
+}
+
+proc chunk_write(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    alloc v := f.vol
+    alloc t := __peek64(v + V_TREE)
+    alloc buf := __peek64(v + V_BUF)
+    alloc i := 0
+    loop i < c.cap and c.dirty != 0 {
+        alloc run := 0
+        loop i + run < c.cap and run < FS_BOUNCE {
+            alloc rec := Rec(c.recs)[i + run]
+            if (rec.page & REC_DIRTY) == 0 {
+                break
+            }
+            run += 1
+        }
+        if run == 0 {
+            i += 1
+            continue
+        }
+        alloc start := loose_run(t, run)
+        if start == 0 {
+            return 0 - ENOSPC
+        }
+        run := fs_got
+        # The checksum is of the copy that is written: programs may go on writing to
+        # the page itself.
+        alloc k := 0
+        loop k < run {
+            __memcpy(buf + k * FS_BLOCK, Rec(c.recs)[i + k].page & (-FS_BLOCK), FS_BLOCK)
+            k += 1
+        }
+        if fs_block_write(v, start, run, buf) == 0 {
+            loose_free(t, start, run)
+            return 0 - EIO
+        }
+        k := 0
+        loop k < run {
+            alloc rec := Rec(c.recs)[i + k]
+            if (rec.page & REC_LOOSE) != 0 { loose_free(t, rec.block, 1) }
+            rec.block := start + k
+            if __peek64(v + V_STORE) == 0 { rec.crc := fs_sum(buf + k * FS_BLOCK, FS_BLOCK) }
+            rec.page := (rec.page & (-1 ^ REC_DIRTY)) | REC_LOOSE
+            k += 1
+        }
+        __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - run)
+        c.changed := 1
+        c.dirty -= run
+        f.dirty -= run
+        of_unsaved -= run
+        f.clean += run
+        of_clean += run
+        i += run
+    }
+    return 0
+}
+
+# Make what was written part of the filesystem. Returns 0 or an error. After an
+# error the file on the disk is what it was.
+proc of_sync(f) {
+    f := File(f)
+    if f.failed != 0 {
+        f.failed := 0
+        return 0 - EIO
+    }
+    if f.changed == 0 or f.ent < 0 or f.gone != 0 {
+        return 0
+    }
+    alloc v := f.vol
+    if __peek64(v + V_KIND) == VOL_FAT {
+        return fat_sync(f)
+    }
+    if __peek64(v + V_DEAD) != 0 {
+        return 0 - EIO
+    }
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    alloc r := of_cut(f, (f.len + FS_BLOCK - 1) >> 12)  # from a write that failed after the end
+    if r != 0 {
+        return r
+    }
+    if f.len <= SMALL_MOST { r := of_sync_small(f) } else { r := of_sync_large(f) }
+    if r != 0 {
+        return r
+    }
+    alloc e := Ent(ent_touch(v, f.entry))
+    e.size := f.len
+    e.mtime := f.when
+    e.ctime := f.when
+    r := fs_commit(v)
+    if r != 0 {
+        return r
+    }
+    f.cut := CHUNK_NONE
+    f.changed := 0
+    return 0
+}
+
+# Contents that are small go into the tree, with everything else about the file.
+proc of_sync_small(f) {
+    f := File(f)
+    alloc v := f.vol
+    alloc t := __peek64(v + V_TREE)
+    # Whether there is anything but a hole.
+    alloc some := 0
+    if f.len != 0 {
+        alloc c := Chunk(chunk_get(f, 0, 1))
+        if c < 0 {
+            return c
+        }
+        some := (f.small != 0 and f.cut != 0) or Rec(c.recs)[0].page != 0 or Rec(c.recs)[0].block != 0
+    }
+    if some {
+        alloc r := of_page(f, 0, 0)
+        if r < 0 and r > -4096 {
+            return r
+        }
+    }
+    alloc r := fs_begin(v, 4, LEAVE_SOME)
+    if r != 0 {
+        return r
+    }
+    if stretches_remove(f, 0) == 0 {
+        return fs_commit(v)                     # it is broken
+    }
+    if some {
+        if f.shared != 0 { maps_protect(f) }
+        alloc c := Chunk(chunk_at(f, 0))
+        alloc rec := Rec(c.recs)[0]
+        alloc to := tree_put(t, f.ent + 1, PLACE_SMALL, f.len)
+        if to == 0 {
+            tree_break(t, "a small file cannot be written")
+            return fs_commit(v)
+        }
+        __memcpy(to, rec.page & (-FS_BLOCK), f.len)
+        if (rec.page & REC_LOOSE) != 0 { loose_free(t, rec.block, 1) }
+        if (rec.page & REC_DIRTY) != 0 {
+            __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - 1)
+            f.dirty -= 1
+            of_unsaved -= 1
+            f.clean += 1
+            of_clean += 1
+        }
+        rec.page := rec.page & (-1 ^ (REC_DIRTY | REC_LOOSE))
+        rec.block := 0
+        c.dirty := 0
+        c.changed := 0
+        c.items := 0
+        chunk_calm(f, c)
+    } else {
+        tree_remove(t, f.ent + 1, PLACE_SMALL)
+        loop f.busy != 0 { chunk_calm(f, f.busy) }
+    }
+    f.small := some
+    return 0
+}
+
+proc of_sync_large(f) {
+    f := File(f)
+    alloc v := f.vol
+    alloc t := Tree(__peek64(v + V_TREE))
+    # What was small goes to a block of its own.
+    alloc c := Chunk(chunk_get(f, 0, 1))
+    if c < 0 {
+        return c
+    }
+    if f.small != 0 and f.cut != 0 {
+        alloc page := of_page(f, 0, 1)
+        if page < 0 and page > -4096 {
+            return page
+        }
+    }
+    alloc r := of_write_pages(f)
+    if r != 0 {
+        return r
+    }
+    # How much of the tree this will change. fs_room has kept that free.
+    alloc chunks := 1
+    alloc blocks := 0
+    alloc items := 0
+    c := Chunk(f.busy)
+    loop c != 0 {
+        chunks += 1
+        alloc i := 0
+        alloc next := 0
+        loop i < c.cap {
+            alloc rec := Rec(c.recs)[i]
+            if (rec.page & REC_LOOSE) != 0 {
+                blocks += 1
+                if rec.block != next { items += LOOSE_ITEMS }
+                next := rec.block + 1
+            } else {
+                next := 0
+            }
+            i += 1
+        }
+        c := c.next_busy
+    }
+    r := fs_begin_room(v, fs_growth(chunks, min2(blocks, items)) + tree_needs(t, 2), LEAVE_SOME)
+    if r != 0 {
+        return r
+    }
+    if stretches_remove(f, f.cut) == 0 {
+        return fs_commit(v)
+    }
+    loop f.busy != 0 {
+        tree_prepare(t)                          # the last one may have used what there was
+        c := Chunk(f.busy)
+        if c.changed != 0 {
+            if chunk_put(f, c) == 0 {
+                tree_break(t, "where the blocks of a file are cannot be written")
+                return fs_commit(v)
+            }
+        }
+        chunk_calm(f, c)
+    }
+    if f.small != 0 or f.cut == 0 {
+        tree_remove(t, f.ent + 1, PLACE_SMALL)
+        f.small := 0
+    }
+    return 0
+}
+
+# What the tree says about the chunks from number `from` on goes away, and the blocks
+# become free. Returns 0 if that does not work, and then the tree is broken.
+proc stretches_remove(f, from) {
+    f := File(f)
+    if from == CHUNK_NONE {
+        return 1
+    }
+    alloc e := Ent(f.entry)
+    alloc v := f.vol
+    alloc t := __peek64(v + V_TREE)
+    alloc file := f.ent + 1
+    loop true {
+        tree_prepare(t)
+        alloc it := Item(tree_seek(t, file, PLACE_STRETCH | (from << CHUNK_SHIFT)))
+        if it == 0 { return tree_error == 0 }
+        alloc page := Node(way_node(0)).page
+        alloc n := 0
+        loop way_slot(0) + n < Head(page).count {
+            it := Item(item_of(page, way_slot(0) + n))
+            if it.file != file or __lsr(it.place, 56) != 3 { break }
+            alloc s := page + it.at
+            if stretch_is_right(v, s, it.len) != 0 { e.blocks := max2(e.blocks - Stretch(s).count, 0) }
+            stretch_free(v, s, it.len)
+            n += 1
+        }
+        if n == 0 {
+            return 1
+        }
+        if tree_remove_here(t, n) == 0 {
+            return 0
+        }
+    }
+    return 0
+}
+
+alloc of_starts        := 0               # u16 for each block of a chunk: how long the stretch
+                                          # is that begins there, or 0
+alloc of_olds          := 0               # u64: the block that the tree has for it
+
+# How the blocks of a chunk are divided into stretches: into of_starts. Returns how many
+# there are.
+proc chunk_divide(c) {
+    c := Chunk(c)
+    __memset(of_starts, 0, CHUNK_BLOCKS * 2)
+    alloc many := 0
+    alloc i := 0
+    loop i < c.cap {
+        alloc start := Rec(c.recs)[i].block
+        if start == 0 {
+            i += 1
+            continue
+        }
+        alloc n := 1
+        loop i + n < c.cap and ((i + n) & (STRETCH_CUT - 1)) != 0 {
+            if Rec(c.recs)[i + n].block != start + n { break }
+            n += 1
+        }
+        __poke16(of_starts + i * 2, n)
+        many += 1
+        i += n
+    }
+    return many
+}
+
+# Tell the tree what is in a chunk now. Returns 0 if that does not work.
+proc chunk_put(f, c) {
+    f := File(f)
+    c := Chunk(c)
+    alloc v := f.vol
+    alloc t := __peek64(v + V_TREE)
+    alloc file := f.ent + 1
+    alloc from := PLACE_STRETCH | (c.index << CHUNK_SHIFT)
+    alloc e := Ent(f.entry)
+    c.items := chunk_divide(c)
+    __memset(of_olds, 0, CHUNK_BLOCKS * 8)
+    # What the tree has. A stretch that is still right stays.
+    alloc it := Item(tree_seek(t, file, from))
+    loop it != 0 {
+        if it.file != file or it.place >= from + CHUNK_BLOCKS {
+            break
+        }
+        alloc s := Stretch(Node(way_node(0)).page + it.at)
+        alloc at := it.place - from
+        if stretch_is_right(v, s, it.len) == 0 {
+            return 0
+        }
+        alloc n := s.count
+        if at + n > CHUNK_BLOCKS {
+            return 0
+        }
+        alloc same := __peek16(of_starts + at * 2) == n
+        alloc k := 0
+        loop k < n {
+            __poke64(of_olds + (at + k) * 8, s.block + k)
+            if same {
+                alloc rec := Rec(c.recs)[at + k]
+                if rec.block != s.block + k or rec.crc != __peek32(s + 16 + k * 4) { same := 0 }
+            }
+            k += 1
+        }
+        e.blocks -= n
+        if same {
+            __poke16(of_starts + at * 2, 0)
+            e.blocks += n
+            it := Item(tree_step(t))
+        } else {
+            alloc place := it.place
+            if tree_remove_here(t, 1) == 0 {
+                return 0
+            }
+            it := Item(tree_seek(t, file, place + 1))
+        }
+    }
+    if tree_error != 0 {
+        return 0
+    }
+    # The old blocks are not a part of the file any more, and the new ones are.
+    alloc i := 0
+    loop i < CHUNK_BLOCKS {
+        alloc old := __peek64(of_olds + i * 8)
+        alloc now := 0
+        if i < c.cap {
+            alloc rec := Rec(c.recs)[i]
+            now := rec.block
+            if (rec.page & REC_LOOSE) != 0 {
+                loose_keep(t, now, 1)
+                rec.page := rec.page ^ REC_LOOSE
+            }
+        }
+        if old != 0 and old != now { free_later(t, old, 1) }
+        i += 1
+    }
+    i := 0
+    loop i < c.cap {
+        alloc n := __peek16(of_starts + i * 2)
+        if n != 0 {
+            alloc s := Stretch(tree_put(t, file, from + i, 16 + n * 4))
+            if s == 0 {
+                return 0
+            }
+            s.block := Rec(c.recs)[i].block
+            s.flags := 0
+            s.count := n
+            alloc k := 0
+            loop k < n {
+                __poke32(s + 16 + k * 4, Rec(c.recs)[i + k].crc)
+                k += 1
+            }
+            e.blocks += n
+        }
+        i += 1
+    }
+    c.changed := 0
+    return 1
+}
+
+# One user less. What was changed becomes part of the filesystem. Returns 0 or an
+# error; the object is given back either way.
+proc of_put(f) {
+    f := File(f)
+    fs_enter()
+    alloc r := of_sync(f)
+    if f.refs > 1 {
+        f.refs -= 1
+        fs_leave()
+        return r
+    }
+    alloc v := f.vol
+    if __peek64(v + V_KIND) == VOL_FAT {
+        fat_close(f)
+        f.entry := 0
+        of_free(f)
+    } elif r == 0 and f.ent >= 0 and f.gone == 0 and f.clean != 0 and __peek64(v + V_DEAD) == 0 and __peek64(v + V_RAM) == 0 {
+        of_kept_in(f)
+        fs_leave()
+        return 0
+    } else {
+        alloc gone := f.gone != 0 and f.entry != 0
+        of_free(f)
+        if gone and __peek64(v + V_DEAD) == 0 {
+            __poke64(v + V_REAP, 1)
+            fs_reap(v)
+        }
+    }
+    fs_bury(v)
+    fs_leave()
+    return r
+}
+
+# The same when it is not whoever has the file open that wants it. They are told of
+# an error when they close the file or call fsync themselves.
+proc of_sync_all(f) {
+    f := File(f)
+    alloc failed := f.failed
+    f.failed := 0
+    if of_sync(f) != 0 and f.changed == 0 { failed := 1 }
+    f.failed := f.failed | failed
+    return 0
+}
+
+# What was written to a file, and everything before it, is on the disk after this.
+proc of_settle(f) {
+    fs_enter()
+    alloc r := of_sync(f)
+    if r == 0 { r := fs_settle(File(f).vol) }
+    fs_leave()
+    return r
+}
+
+# sys/diskd calls this every few seconds, for files that a program writes to and
+# does not close, such as logs.
+proc fs_sync_old() {
+    fs_enter()
+    alloc f := File(of_first)
+    loop f != 0 {
+        if f.refs == 0 or f.changed == 0 {
+            f.since := 0
+        } elif f.since == 0 {
+            f.since := pit_ticks
+        } elif pit_ticks - f.since > FS_OPEN_TICKS {
+            of_sync_all(f)
+            f.since := 0
+        }
+        f := f.next
+    }
+    return fs_leave()
+}
+
+proc of_sync_volume(v) {
+    alloc f := File(of_first)
+    loop f != 0 {
+        if f.refs != 0 and (f.vol == v or v == 0) { of_sync_all(f) }
+        f := f.next
+    }
+    return 0
+}
+
+# The same for all files of one volume. Returns 0 or an error.
+proc fs_sync_volume(v) {
+    fs_enter()
+    of_sync_volume(v)
+    if __peek64(v + V_KIND) == VOL_FAT { fat_rest(v) }
+    alloc r := fs_settle(v)
+    fs_leave()
+    return r
+}
+
+# A disk is full, but open files may hold two blocks for one page: that with what
+# was there before, and that for what is there now. Give up the old ones. Returns 1
+# if that has made room. Not in the middle of a change to a file.
+proc fs_squeeze(v) {
+    # A file that is only in memory is on a volume that has no tree: see map_memory.
+    if __peek64(v + V_TREE) == 0 or __peek64(v + V_DEAD) != 0 or __peek64(v + V_READONLY) != 0 {
+        return 0
+    }
+    alloc before := fs_left(v)
+    of_sync_volume(v)
+    fs_settle(v)
+    return fs_left(v) > before
+}
+
+# Before the machine stops: what programs have written so far, also to files
+# that they still have open.
+proc fs_sync_all() {
+    fs_enter()
+    of_sync_volume(0)
+    alloc i := 1
+    loop i < VOL_MAX and fs_vols != 0 {
+        alloc v := __peek64(fs_vols + i * 8)
+        if v != 0 {
+            if __peek64(v + V_KIND) == VOL_FAT { fat_rest(v) }
+        }
+        i += 1
+    }
+    fs_settle_all()
+    return fs_leave()
+}
+
+# === Opening by Name ========================================================
+
+alloc of_made          := 0               # of_open has made the file
+alloc of_ready         := 0               # an object for it, so that there is one when it is made
+
+# Open the file that a path names. `create` makes an empty one if there is
+# none: 1 at once, 2 as part of the next commit, which the caller sees to.
+proc of_open(dir, path, create) {
+    return of_open_as(dir, path, create, 0x1A4)
+}
+
+# `mode` is what a new file gets.
+proc of_open_as(dir, path, create, mode) {
+    fs_enter()
+    alloc v := 0
+    of_made := 0
+    alloc idx := fs_walk(dir, path, 1)
+    if idx >= 0 {
+        v := fs_vol_of(idx)
+        idx := idx & NODE_MASK
+    }
+    if idx == 0 - ENOENT and create != 0 and fs_missing >= 0 {
+        # Of a link that leads nowhere, this makes what it leads to.
+        v := fs_vol_of(fs_missing)
+        # "new/" can only be a directory.
+        if __peek8(fs_leaf + fs_leaf_len) == 47 {
+            idx := 0 - EISDIR
+        } else {
+            alloc ready := of_new(v)
+            if ready < 0 {
+                idx := ready
+            } else {
+                idx := fs_new_entry(v, fs_missing & NODE_MASK, fs_leaf, fs_leaf_len, ENT_FILE, mode & 0x1FF)
+                of_made := idx > 0
+                of_ready := ready
+            }
+        }
+        if idx > 0 and create == 1 {
+            alloc r := fs_commit_any(v)
+            if r < 0 { idx := r }
+        }
+    }
+    alloc f := idx
+    if idx >= 0 {
+        if fs_kind(v, idx) == ENT_DIR {
+            f := 0 - EISDIR
+        } elif (__peek32(fs_ent(v, idx) + E_MODE) & MODE_TYPE) != 0 {
+            f := 0 - ENXIO                      # the name of a socket
+        } else {
+            f := of_get(v, idx)
+        }
+        if f < 0 and of_made != 0 and create == 2 { fs_unmake(v, idx) }
+    }
+    if of_ready != 0 {
+        alloc left := of_ready
+        of_ready := 0
+        of_free(left)
+    }
+    fs_leave()
+    return f
+}
+
+# Writing a whole file did not work: it is what it was, or there is none if there
+# was none before.
+proc of_undo(f, made) {
+    f := File(f)
+    alloc v := f.vol
+    alloc idx := f.ent
+    of_revert(f)
+    if made != 0 and idx >= 0 {
+        if __peek64(v + V_KIND) == VOL_FAT { f.ent := -1 }
+        fs_unmake(v, idx)
+    }
+    return 0
+}
+
+# Forget what was written since the last sync.
+proc of_revert(f) {
+    f := File(f)
+    if __peek64(f.vol + V_KIND) == VOL_FAT {
+        return fat_revert(f)
+    }
+    if f.maps != 0 { maps_cut(f, 0) }
+    alloc c := Chunk(f.newest)
+    loop c != 0 {
+        alloc older := c.older
+        if c.busy != 0 or c.index >= f.cut { chunk_drop(f, c) }
+        c := Chunk(older)
+    }
+    f.cut := CHUNK_NONE
+    alloc e := Ent(f.entry)
+    f.len := 0
+    if e != 0 { f.len := e.size }
+    f.end := (f.len + FS_BLOCK - 1) >> 12
+    f.changed := 0
+    return 0
+}

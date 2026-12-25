@@ -1,0 +1,3085 @@
+# The filesystem of OMG OS (OMGFS 3) as a Linux program, for tests/os.sh, which puts it
+# behind the kernel's code and tests/os/around.omg. The disk is memory, or a file for
+# other programs to look at.
+#
+#   files random <seed> <changes> <blocks> [image]
+#                      change files and names by chance, and compare with a model
+#   files cut <seed> <changes> <blocks> <runs>
+#                      the power goes at every write of some changes: what is there
+#                      afterwards is one of the states that the files were in
+#                      One more number is the run to begin with, and with yet
+#                      another one it tells about every change.
+#   files errors <seed> <changes> <blocks> <runs>
+#                      the same with a disk that refuses one write, read or flush
+#   files memory <seed> <changes> <blocks> <runs>
+#                      the same with memory that is not to be had
+#   files hostile <seed> <changes> <blocks> <runs>
+#                      disks that somebody made to do harm: the kernel may say that they
+#                      are damaged, but not touch memory that is not its own, go on for
+#                      ever, or show names that lead somewhere else
+#   files special [name]
+#                      what chance does not find
+#   files look <image>
+#                      check a filesystem that another program has made, and list all
+#                      that is in it as omgfs-rules.omg does
+#   files speed <files>
+#                      processor time, and what the disk has to do, without the disk's
+#
+# After each of these `check_disk` looks at all of the disk with its own eyes, going only
+# by tools/os/OMGFS.md.
+
+# === The Disk ===============================================================
+#
+# Writes are kept in a list until the next flush, as the disk's cache would: when the
+# power goes, any of those may be lost.
+
+alloc DK_KIND          := 0
+alloc DK_UNIT          := 8
+alloc DK_PORT          := 16
+alloc DK_SECTORS       := 24
+alloc DK_FILES         := 80
+alloc DK_LOOK          := 104
+alloc DK_FILES_LEN     := 112
+alloc DISK_NVME        := 3
+alloc DISK_USB         := 4
+alloc DISK_VIRTIO      := 5
+alloc ND_NSID          := 0
+alloc CACHE_MAX        := 1 << 18
+
+alloc disk_row         := 0
+alloc disk_count       := 1
+alloc disk_fs          := 0
+alloc disk_mem         := 0
+alloc disk_blocks      := 0
+alloc disk_old         := 0               # what the sectors in the list were before
+alloc disk_list        := 0
+alloc disk_n           := 0
+alloc disk_writes      := 0               # sectors so far
+alloc disk_cut         := -1              # the power goes when so many have been written
+alloc disk_dead        := 0
+alloc disk_calls       := 0               # reads, writes and flushes
+alloc disk_refuse      := -1              # the first of them that fails
+alloc disk_refuse_n    := 1               # and how many fail then
+alloc disk_lost        := 0               # how often it has forgotten what was in its cache
+alloc disk_bad         := -1              # a block that takes no writes
+alloc disk_refused     := 0
+alloc disk_lies        := 0               # one of so many reads fails or gives something else
+
+proc disk_ptr(i) { return disk_row }
+proc disk_present(d) { return 1 }
+proc disk_room(d) { return disk_blocks * 8 }
+proc disk_mark_on(d) { return disk_lost }
+
+proc disk_io(d, writing, lba, n, buf) {
+    if lba < 0 or n <= 0 or lba + n > disk_blocks * 8 { die("outside of the disk") }
+    if disk_dead != 0 {
+        return 0
+    }
+    disk_calls += 1
+    if disk_calls >= disk_refuse and disk_calls - disk_refuse < disk_refuse_n and disk_refuse >= 0 {
+        disk_refused := max2(disk_refused, 1 + writing)
+        if writing != 0 and rnd(2) == 0 { disk_loses() }
+        return 0
+    }
+    if writing != 0 and disk_bad >= lba >> 3 and disk_bad <= (lba + n - 1) >> 3 {
+        disk_refused := max2(disk_refused, 2)
+        return 0
+    }
+    if writing == 0 {
+        __memcpy(buf, disk_mem + lba * 512, n * 512)
+        if disk_lies != 0 {
+            if rnd(disk_lies) == 0 {
+                if rnd(3) == 0 { return 0 }
+                worsen_word(buf + rnd(n * 64) * 8, 8)
+            }
+        }
+        return 1
+    }
+    alloc i := 0
+    loop i < n {
+        if disk_writes == disk_cut { return disk_power_off() }
+        disk_writes += 1
+        if disk_n == CACHE_MAX { die("too many writes without a flush") }
+        __memcpy(disk_old + disk_n * 512, disk_mem + (lba + i) * 512, 512)
+        __poke64(disk_list + disk_n * 8, lba + i)
+        disk_n += 1
+        __memcpy(disk_mem + (lba + i) * 512, buf + i * 512, 512)
+        i += 1
+    }
+    return 1
+}
+
+proc disk_flush_on(d, mark) {
+    if disk_dead != 0 { return 0 }
+    disk_calls += 1
+    if disk_calls >= disk_refuse and disk_calls - disk_refuse < disk_refuse_n and disk_refuse >= 0 {
+        disk_refused := 3
+        return disk_loses()
+    }
+    if mark != disk_lost { return 0 }
+    if disk_writes == disk_cut { return disk_power_off() }
+    disk_writes += 1
+    disk_n := 0
+    return 1
+}
+
+# Some of what was in the cache is lost: from the last one on, put back what was there
+# before.
+proc disk_power_off() {
+    disk_dead := 1
+    return disk_forget()
+}
+
+# What was written since the last flush may be gone, as when a flush fails.
+proc disk_loses() {
+    disk_lost += 1
+    return disk_forget()
+}
+
+proc disk_forget() {
+    alloc how := rnd(4)                         # none, or all, or half, or some
+    loop disk_n > 0 {
+        disk_n -= 1
+        alloc sec := __peek64(disk_list + disk_n * 8)
+        alloc lose := how == 1 or (how == 2 and (rnd_of(sec >> 3) & 1) != 0) or (how == 3 and (rnd_of(sec) & 7) == 0)
+        if lose { __memcpy(disk_mem + sec * 512, disk_old + disk_n * 512, 512) }
+    }
+    return 0
+}
+
+proc rnd_of(x) {
+    x := (x + disk_cut * 1_000_003 ^ __lsr(x, 31)) * 0x7FB5D329728EA185
+    return x ^ __lsr(x, 33)
+}
+
+# === Chance =================================================================
+
+alloc seed             := 1
+
+proc rnd(n) {
+    seed := seed ^ (seed << 13)
+    seed := seed ^ __lsr(seed, 7)
+    seed := seed ^ (seed << 17)
+    return __umod(seed, n)
+}
+
+proc mix(a, b) {
+    alloc x := (a ^ __lsr(a, 29)) * 0x7FB5D329728EA185 + b
+    x := (x ^ __lsr(x, 27)) * 0x41DADEF4BC2DD44D
+    return x ^ __lsr(x, 33)
+}
+
+proc mix_bytes(p, n) {
+    alloc h := n
+    alloc i := 0
+    loop i + 8 <= n {
+        h := (h ^ __peek64(p + i)) * 0x41DADEF4BC2DD44D
+        h := h ^ __lsr(h, 29)
+        i += 8
+    }
+    loop i < n {
+        h := (h ^ __peek8(p + i)) * 0x41DADEF4BC2DD44D
+        i += 1
+    }
+    return h ^ __lsr(h, 32)
+}
+
+# === The Model ==============================================================
+
+alloc DATA_MOST        := 3 * 1024 * 1024 + 5000
+alloc THINGS           := 80
+alloc NAMES            := 160
+
+# Files, directories and links.
+alloc Thing := __layout({
+    kind: 8,                                # as ENT_, 0 = not used
+    mode: 8, links: 8,
+    len: 8, data: 8,                        # as whoever has it open sees it
+    disk_len: 8, disk_data: 8,              # and as it was synced last
+    disk_hash: 8,
+    unsaved: 8,
+    file: 8, opens: 8,
+    names: 8                                # of a directory: how many are in it
+})
+
+alloc Called := __layout({ thing: 8, dir: 8, used: 8, len: 8, text: [1, 256] })
+
+alloc things           := 0
+alloc called           := 0
+alloc buf              := 0
+alloc back             := 0
+alloc changes          := 0
+alloc bad              := 0
+alloc full_seen        := 0
+alloc memory_seen      := 0
+alloc path1            := 0
+alloc path2            := 0
+
+proc thing(i) { return Thing(things)[i] }
+proc call(i) { return Called(called)[i] }
+
+proc wrong(what, i) {
+    bad += 1
+    put("WRONG in run ")
+    put_int(run_nr)
+    put(", after change ")
+    put_int(changes)
+    put(" (")
+    put(doing)
+    put("): ")
+    put(what)
+    put(" ")
+    put_int(i)
+    put_char(10)
+    if bad > 10 { die("too much is wrong") }
+    return 0
+}
+
+alloc run_nr           := 0
+alloc run_first        := 0
+alloc doing            := "nothing"
+
+proc model_new() {
+    alloc i := 0
+    loop i < THINGS {
+        alloc t := Thing(thing(i))
+        if t.kind != 0 and t.data != 0 {
+            __memset(t.data, 0, t.len)
+            __memset(t.disk_data, 0, t.disk_len)
+        }
+        t.kind := 0
+        i += 1
+    }
+    __memset(called, 0, NAMES * __sizeof(Called))
+    alloc root := Thing(thing(0))
+    root.kind := ENT_DIR
+    root.links := 1
+    root.mode := 0x1ED
+    root.names := 0
+    root.opens := 0
+    return 0
+}
+
+proc thing_new(kind) {
+    alloc i := 1
+    loop i < THINGS {
+        alloc t := Thing(thing(i))
+        if t.kind == 0 {
+            if t.data == 0 {
+                t.data := sys_mmap(DATA_MOST, -1, 0x4022)
+                t.disk_data := sys_mmap(DATA_MOST, -1, 0x4022)
+            }
+            t.kind := kind
+            t.links := 0
+            t.len := 0
+            t.disk_len := 0
+            t.disk_hash := mix_bytes(t.data, 0)
+            t.unsaved := 0
+            t.file := 0
+            t.opens := 0
+            t.names := 0
+            t.mode := 0x1A4
+            if kind == ENT_DIR { t.mode := 0x1ED }
+            if kind == ENT_LINK { t.mode := 0x1FF }
+            return i
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Without a name and not open: it is gone.
+proc thing_drop(i) {
+    alloc t := Thing(thing(i))
+    if t.links != 0 or t.opens != 0 { return 0 }
+    __memset(t.data, 0, t.len)
+    __memset(t.disk_data, 0, t.disk_len)
+    t.kind := 0
+    return 0
+}
+
+# What is open becomes what is on the disk.
+proc thing_saved(i) {
+    alloc t := Thing(thing(i))
+    if t.disk_len > t.len { __memset(t.disk_data + t.len, 0, t.disk_len - t.len) }
+    __memcpy(t.disk_data, t.data, t.len)
+    t.disk_len := t.len
+    t.disk_hash := mix_bytes(t.data, t.len)
+    t.unsaved := 0
+    return 0
+}
+
+# And the other way round.
+proc thing_lost(i) {
+    alloc t := Thing(thing(i))
+    if t.len > t.disk_len { __memset(t.data + t.disk_len, 0, t.len - t.disk_len) }
+    __memcpy(t.data, t.disk_data, t.disk_len)
+    t.len := t.disk_len
+    t.unsaved := 0
+    return 0
+}
+
+proc call_find(dir, text, len) {
+    alloc i := 0
+    loop i < NAMES {
+        alloc c := Called(call(i))
+        if c.used != 0 and c.dir == dir and c.len == len {
+            if __memcmp(c.text, text, len) == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+proc call_add(dir, text, len, what) {
+    alloc i := 0
+    loop i < NAMES {
+        alloc c := Called(call(i))
+        if c.used == 0 {
+            c.used := 1
+            c.dir := dir
+            c.thing := what
+            c.len := len
+            __memcpy(c.text, text, len)
+            __poke8(c.text + len, 0)
+            alloc d := Thing(thing(dir))
+            d.names += 1
+            alloc t := Thing(thing(what))
+            t.links += 1
+            return i
+        }
+        i += 1
+    }
+    die("the model has no more names")
+    return 0
+}
+
+proc call_remove(i) {
+    alloc c := Called(call(i))
+    c.used := 0
+    alloc d := Thing(thing(c.dir))
+    d.names -= 1
+    alloc t := Thing(thing(c.thing))
+    t.links -= 1
+    return thing_drop(c.thing)
+}
+
+proc calls_free() {
+    alloc n := 0
+    alloc i := 0
+    loop i < NAMES {
+        n += Called(call(i)).used == 0
+        i += 1
+    }
+    return n
+}
+
+# Some name by chance, or -1.
+proc call_some() {
+    alloc at := rnd(NAMES)
+    alloc i := 0
+    loop i < NAMES {
+        if Called(call((at + i) % NAMES)).used != 0 { return (at + i) % NAMES }
+        i += 1
+    }
+    return -1
+}
+
+# Some directory by chance.
+proc dir_some() {
+    alloc at := rnd(THINGS)
+    alloc i := 0
+    loop i < THINGS and rnd(4) != 0 {
+        if Thing(thing((at + i) % THINGS)).kind == ENT_DIR { return (at + i) % THINGS }
+        i += 1
+    }
+    return 0
+}
+
+# Some file that is open, or -1.
+proc open_some() {
+    alloc at := rnd(THINGS)
+    alloc i := 0
+    loop i < THINGS {
+        if Thing(thing((at + i) % THINGS)).opens != 0 { return (at + i) % THINGS }
+        i += 1
+    }
+    return -1
+}
+
+# The path of a directory, with a slash at the end. Returns its length.
+proc path_of_dir(d, out) {
+    if d == 0 {
+        __poke8(out, 47)
+        __poke8(out + 1, 0)
+        return 1
+    }
+    alloc i := 0
+    loop Called(call(i)).used == 0 or Called(call(i)).thing != d { i += 1 }
+    alloc c := Called(call(i))
+    alloc n := path_of_dir(c.dir, out)
+    __memcpy(out + n, c.text, c.len)
+    __poke8(out + n + c.len, 47)
+    __poke8(out + n + c.len + 1, 0)
+    return n + c.len + 1
+}
+
+proc path_of(i, out) {
+    alloc c := Called(call(i))
+    alloc n := path_of_dir(c.dir, out)
+    __memcpy(out + n, c.text, c.len + 1)
+    return n + c.len
+}
+
+# How deep a directory is. Paths may only have PATH_MAX bytes.
+proc depth_of(d) {
+    alloc n := 0
+    loop d != 0 {
+        alloc i := 0
+        loop Called(call(i)).used == 0 or Called(call(i)).thing != d { i += 1 }
+        d := Called(call(i)).dir
+        n += 1
+    }
+    return n
+}
+
+alloc new_text         := 0               # a name, from name_some
+alloc new_len          := 0
+
+proc name_some() {
+    alloc k := rnd(24)
+    if k < 20 {
+        cstr_copy_omg(new_text, "name-", 64)
+        cstr_append_char(new_text, 97 + k, 64)
+    } else {
+        # A long one, up to 255 bytes.
+        __memset(new_text, 97 + k, 256)
+        __poke8(new_text + 90 + rnd(4) * 55, 0)
+    }
+    new_len := cstr_len(new_text)
+    return 0
+}
+
+# Fill n bytes at p by chance: often with something that is easy to see in a dump.
+proc fill(p, n) {
+    alloc s := rnd(1 << 40)
+    alloc i := 0
+    loop i + 8 <= n {
+        __poke64(p + i, mix(s, i))
+        i += 8
+    }
+    loop i < n {
+        __poke8(p + i, s + i)
+        i += 1
+    }
+    return 0
+}
+
+proc some_size() {
+    alloc k := rnd(20)
+    if k < 2 { return rnd(4) }
+    if k < 10 { return rnd(1100) }
+    if k < 15 { return rnd(20000) }
+    if k < 19 { return rnd(200_000) }
+    if small_only != 0 { return rnd(20000) }
+    return rnd(DATA_MOST - 5000)
+}
+
+alloc small_only       := 0
+
+# === States =================================================================
+#
+# One number for everything that the names on a disk lead to. The model can say it, and
+# what the filesystem has comes to the same.
+
+proc model_hash(d) {
+    alloc h := 0
+    alloc i := 0
+    loop i < NAMES {
+        alloc c := Called(call(i))
+        if c.used != 0 and c.dir == d {
+            alloc t := Thing(thing(c.thing))
+            alloc one := mix(mix_bytes(c.text, c.len), t.kind * 65536 + t.mode)
+            one := mix(one, t.links)
+            if t.kind == ENT_DIR {
+                one := mix(one, model_hash(c.thing))
+            } else {
+                one := mix(one, t.disk_hash)
+            }
+            h += one
+        }
+        i += 1
+    }
+    return h
+}
+
+proc real_hash(dir) {
+    alloc l := List(fs_list(dir))
+    if l == 0 {
+        wrong("a directory cannot be read", dir)
+        return 0
+    }
+    alloc h := 0
+    alloc i := 0
+    loop i < l.n {
+        alloc node := names_node(l, i)
+        alloc text := names_text(l, i)
+        alloc kind := fs_node_kind(node)
+        if kind == ENT_FREE { wrong("a name leads nowhere", node) }
+        alloc one := mix(mix_bytes(text, cstr_len(text)), kind * 65536 + fs_mode(node))
+        one := mix(one, fs_links(node))
+        if kind == ENT_DIR {
+            if fs_up(node) != dir { wrong("a directory is in another one", node) }
+            one := mix(one, real_hash(node))
+        } else {
+            alloc f := of_get(fs_vol, node)
+            if f < 0 {
+                wrong("a file cannot be opened", f)
+            } else {
+                alloc len := __peek64(f + OF_LEN)
+                alloc r := of_move(f, 0, 0, back, DATA_MOST, OF_READ, 0)
+                if r != len { wrong("a file cannot be read", r) }
+                one := mix(one, mix_bytes(back, len))
+                of_put(f)
+            }
+        }
+        h += one
+        i += 1
+    }
+    names_free(l)
+    return h
+}
+
+# The states that a restart may find: all since the last one that is on the disk for sure.
+alloc STATES           := 4096
+alloc states           := 0
+alloc states_n         := 0
+
+proc state_push() { return state_add(model_hash(0)) }
+
+proc state_add(hash) {
+    if states_n == STATES { die("too many states") }
+    __poke64(states + states_n * 8, hash)
+    states_n += 1
+    return 0
+}
+
+# After a change that worked.
+proc state_next() {
+    if __peek64(fs_vol + V_PENDING) == 0 and disk_dead == 0 and fell_back() == 0 { states_n := 0 }
+    return state_push()
+}
+
+# === Changes ================================================================
+
+alloc BEST             := 1               # what a change should come to, if nothing goes wrong
+
+# The volume has gone back to what the disk has, or is about to.
+proc fell_back() {
+    alloc t := Tree(__peek64(fs_vol + V_TREE))
+    if t.broken != 0 or t != model_tree { model_old := 1 }
+    return model_old
+}
+
+alloc model_old        := 0               # so the model is ahead of it
+alloc model_tree       := 0               # the tree that the volume had when it was mounted
+
+# What a change has come to, and what it should have been. Returns whether it counts.
+proc expect(got, want) {
+    if disk_dead != 0 {
+        return want == 0                        # the disk may have it or not
+    }
+    if disk_refused != 0 and got < 0 and want == 0 {
+        noticed := 1
+        return got != 0 - EROFS and __peek64(fs_vol + V_READONLY) != 0 and fell_back() == 0
+    }
+    if disk_refused != 0 and got == 0 - EIO and Tree(__peek64(fs_vol + V_TREE)).broken != 0 {
+        noticed := 1                            # nothing can be changed before it has gone back
+        return 0
+    }
+    if want == 0 and got == 0 - ENOSPC {
+        full_seen += 1
+        return 0
+    }
+    if got == 0 - ENOMEM and no_memory != 0 {
+        memory_seen += 1
+        return 0
+    }
+    if got != want {
+        wrong("a change came to", got)
+        wrong("and not to", want)
+        return 0
+    }
+    return got == 0
+}
+
+alloc no_memory        := 0
+alloc noticed          := 0               # somebody has got an error from the disk
+
+# What a change to an open file has come to.
+proc after_sync(i, r) {
+    alloc t := Thing(thing(i))
+    if r == 0 or disk_dead != 0 {
+        if t.links != 0 and t.unsaved != 0 { thing_saved(i) }
+        return 0
+    }
+    if disk_refused != 0 {
+        noticed := 1
+        if r != 0 - EROFS and __peek64(fs_vol + V_READONLY) != 0 and fell_back() == 0 and t.links != 0 and t.unsaved != 0 { thing_saved(i) }
+        return 0
+    }
+    if r == 0 - ENOSPC {
+        full_seen += 1
+    } elif r == 0 - ENOMEM and no_memory != 0 {
+        memory_seen += 1
+    } else {
+        wrong("a file cannot be synced", r)
+    }
+    return 0
+}
+
+proc change_write() {
+    doing := "write a file"
+    alloc d := dir_some()
+    name_some()
+    alloc old := call_find(d, new_text, new_len)
+    alloc n := some_size()
+    fill(buf, n)
+    alloc len := path_of_dir(d, path1)
+    __memcpy(path1 + len, new_text, new_len + 1)
+    alloc want := 0
+    alloc i := 0
+    if old >= 0 {
+        i := Called(call(old)).thing
+        if Thing(thing(i)).kind == ENT_DIR { want := 0 - EISDIR }
+        if Thing(thing(i)).kind == ENT_LINK { want := 0 - ENOENT }
+    } else {
+        if calls_free() == 0 { return 0 }
+        i := thing_new(ENT_FILE)
+        if i == 0 { return 0 }
+    }
+    alloc r := 0
+    if rnd(3) == 0 { r := fs_write(FS_ROOT, path1, buf, n) } else { r := fs_write_now(FS_ROOT, path1, buf, n) }
+    alloc counts := expect(r, want)
+    alloc t := Thing(thing(i))
+    if counts {
+        if old < 0 { call_add(d, new_text, new_len, i) }
+        if t.len > n { __memset(t.data + n, 0, t.len - n) }
+        __memcpy(t.data, buf, n)
+        t.len := n
+        thing_saved(i)
+        return state_next()
+    }
+    if old < 0 { return thing_drop(i) }
+    if want == 0 { thing_lost(i) }              # whoever had it open, too
+    return 0
+}
+
+proc change_open() {
+    doing := "open a file"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    alloc i := Called(call(c)).thing
+    path_of(c, path1)
+    alloc want := 0
+    alloc t := Thing(thing(i))
+    if t.kind == ENT_DIR { want := 0 - EISDIR }
+    if t.kind == ENT_LINK { want := 0 - ENOENT }
+    alloc f := of_open(FS_ROOT, path1, 0)
+    alloc r := f
+    if f > 0 { r := 0 }
+    if expect(r, want) == 0 or f <= 0 { return 0 }
+    if t.opens != 0 and t.file != f { wrong("a file has two objects", i) }
+    t.file := f
+    t.opens += 1
+    return 0
+}
+
+# With an empty file made by opening it.
+proc change_make() {
+    doing := "make a file and keep it open"
+    alloc d := dir_some()
+    name_some()
+    if call_find(d, new_text, new_len) >= 0 or calls_free() == 0 { return 0 }
+    alloc i := thing_new(ENT_FILE)
+    if i == 0 { return 0 }
+    alloc len := path_of_dir(d, path1)
+    __memcpy(path1 + len, new_text, new_len + 1)
+    alloc f := of_open(FS_ROOT, path1, 1)
+    alloc r := f
+    if f > 0 { r := 0 }
+    if expect(r, 0) == 0 { return thing_drop(i) }
+    alloc t := Thing(thing(i))
+    call_add(d, new_text, new_len, i)
+    state_next()
+    if f > 0 {
+        t.file := f
+        t.opens := 1
+    }
+    return 0
+}
+
+proc change_into() {
+    doing := "write into a file"
+    alloc i := open_some()
+    if i < 0 { return 0 }
+    alloc t := Thing(thing(i))
+    alloc at := rnd(t.len + 1)
+    if rnd(3) == 0 { at := t.len }
+    if rnd(6) == 0 { at := t.len + some_size() }
+    alloc n := some_size()
+    if rnd(3) != 0 { n := rnd(6000) }
+    if at + n > DATA_MOST { return 0 }
+    fill(buf, n)
+    alloc r := of_move(t.file, at, 0, buf, n, OF_WRITE, 0)
+    if r > 0 {
+        __memcpy(t.data + at, buf, r)
+        t.len := max2(t.len, at + r)
+        t.unsaved := 1
+    } elif n != 0 {
+        expect(r, 0)
+    }
+    if r > 0 and r < n { full_seen += 1 }
+    if __peek64(t.file + OF_LEN) != t.len { wrong("the length of a file after writing", __peek64(t.file + OF_LEN)) }
+    return 0
+}
+
+proc change_cut() {
+    doing := "make a file longer or shorter"
+    alloc i := open_some()
+    if i < 0 { return 0 }
+    alloc t := Thing(thing(i))
+    alloc n := rnd(t.len + 1)
+    if rnd(3) == 0 { n := min2(t.len + some_size(), DATA_MOST) }
+    if rnd(6) == 0 { n := 0 }
+    alloc r := of_truncate(t.file, n)
+    if expect(r, 0) == 0 or r != 0 { return 0 }
+    if n < t.len { __memset(t.data + n, 0, t.len - n) }
+    if n != t.len { t.unsaved := 1 }
+    t.len := n
+    return 0
+}
+
+proc change_sync() {
+    doing := "sync a file"
+    alloc i := open_some()
+    if i < 0 { return 0 }
+    alloc r := 0
+    if rnd(3) == 0 { r := of_settle(Thing(thing(i)).file) } else { r := of_sync(Thing(thing(i)).file) }
+    after_sync(i, r)
+    return state_next()
+}
+
+proc change_close() {
+    doing := "close a file"
+    alloc i := open_some()
+    if i < 0 { return 0 }
+    return close_one(i)
+}
+
+proc close_one(i) {
+    alloc t := Thing(thing(i))
+    alloc r := of_put(t.file)
+    after_sync(i, r)
+    t.opens -= 1
+    if t.opens == 0 {
+        t.file := 0
+        if t.unsaved != 0 { thing_lost(i) }
+        thing_drop(i)
+    }
+    return state_next()
+}
+
+proc close_all() {
+    alloc i := 0
+    loop i < THINGS {
+        loop Thing(thing(i)).opens != 0 { close_one(i) }
+        i += 1
+    }
+    return 0
+}
+
+proc change_mkdir() {
+    doing := "make a directory"
+    alloc d := dir_some()
+    if depth_of(d) > 1 { return 0 }
+    name_some()
+    alloc want := 0
+    if call_find(d, new_text, new_len) >= 0 { want := 0 - EEXIST }
+    if calls_free() == 0 { return 0 }
+    alloc i := thing_new(ENT_DIR)
+    if i == 0 { return 0 }
+    alloc len := path_of_dir(d, path1)
+    __memcpy(path1 + len, new_text, new_len + 1)
+    if expect(fs_mkdir(FS_ROOT, path1), want) == 0 { return thing_drop(i) }
+    call_add(d, new_text, new_len, i)
+    return state_next()
+}
+
+proc change_link() {
+    doing := "make a symbolic link"
+    alloc d := dir_some()
+    name_some()
+    alloc want := 0
+    if call_find(d, new_text, new_len) >= 0 { want := 0 - EEXIST }
+    if calls_free() == 0 { return 0 }
+    alloc i := thing_new(ENT_LINK)
+    if i == 0 { return 0 }
+    alloc t := Thing(thing(i))
+    alloc n := 10 + rnd(1010)
+    fill(t.data, n)
+    alloc k := 0
+    loop k < n {
+        __poke8(t.data + k, 97 + (__peek8(t.data + k) & 15))
+        k += 1
+    }
+    __memcpy(t.data, omg_cstr("/nowhere/"), 9)
+    t.len := n
+    thing_saved(i)
+    alloc len := path_of_dir(d, path1)
+    __memcpy(path1 + len, new_text, new_len + 1)
+    if expect(fs_symlink(FS_ROOT, t.data, path1), want) == 0 { return thing_drop(i) }
+    call_add(d, new_text, new_len, i)
+    return state_next()
+}
+
+proc change_name() {
+    doing := "give a file one more name"
+    alloc c := call_some()
+    if c < 0 or calls_free() == 0 { return 0 }
+    alloc i := Called(call(c)).thing
+    alloc d := dir_some()
+    name_some()
+    alloc want := 0
+    if Thing(thing(i)).kind == ENT_DIR { want := 0 - EPERM }
+    if call_find(d, new_text, new_len) >= 0 { want := 0 - EEXIST }
+    path_of(c, path1)
+    alloc len := path_of_dir(d, path2)
+    __memcpy(path2 + len, new_text, new_len + 1)
+    if expect(fs_link(FS_ROOT, path1, 0, FS_ROOT, path2), want) == 0 { return 0 }
+    call_add(d, new_text, new_len, i)
+    return state_next()
+}
+
+proc change_delete() {
+    doing := "delete a file"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    alloc want := 0
+    alloc t := Thing(thing(Called(call(c)).thing))
+    path_of(c, path1)
+    alloc r := 0
+    if t.kind == ENT_DIR {
+        doing := "remove a directory"
+        if t.names != 0 { want := 0 - ENOTEMPTY }
+        r := fs_rmdir(FS_ROOT, path1)
+    } else {
+        r := fs_delete(FS_ROOT, path1)
+    }
+    if r == 0 - ENOSPC { wrong("there is no room for deleting something", c) }
+    if expect(r, want) == 0 { return 0 }
+    call_remove(c)
+    return state_next()
+}
+
+proc change_rename() {
+    doing := "rename something"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    alloc i := Called(call(c)).thing
+    alloc t := Thing(thing(i))
+    alloc d := dir_some()
+    name_some()
+    alloc there := call_find(d, new_text, new_len)
+    alloc over := rnd(4) != 0
+    alloc want := 0
+    alloc same := 0
+    # A directory cannot go into itself, and nothing gets too deep.
+    alloc up := d
+    loop up != 0 and want == 0 {
+        if up == i { want := 0 - EINVAL }
+        alloc k := 0
+        loop Called(call(k)).used == 0 or Called(call(k)).thing != up { k += 1 }
+        up := Called(call(k)).dir
+    }
+    if t.kind == ENT_DIR and want == 0 and depth_of(d) > 0 { return 0 }
+    if want == 0 and there >= 0 {
+        alloc other := Thing(thing(Called(call(there)).thing))
+        if other == t {
+            same := 1
+            if over == 0 and there != c { want := 0 - EEXIST }
+        } elif over == 0 {
+            want := 0 - EEXIST
+        } elif other.kind == ENT_DIR {
+            if t.kind != ENT_DIR { want := 0 - EISDIR } elif other.names != 0 { want := 0 - ENOTEMPTY }
+        } elif t.kind == ENT_DIR {
+            want := 0 - ENOTDIR
+        }
+    }
+    path_of(c, path1)
+    alloc len := path_of_dir(d, path2)
+    __memcpy(path2 + len, new_text, new_len + 1)
+    alloc r := fs_rename_to(FS_ROOT, path1, FS_ROOT, path2, over)
+    if expect(r, want) == 0 or same != 0 { return 0 }
+    if there >= 0 { call_remove(there) }
+    alloc cc := Called(call(c))
+    alloc old := Thing(thing(cc.dir))
+    alloc new := Thing(thing(d))
+    old.names -= 1
+    new.names += 1
+    cc.dir := d
+    cc.len := new_len
+    __memcpy(cc.text, new_text, new_len + 1)
+    return state_next()
+}
+
+proc change_mode() {
+    doing := "change permissions"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    alloc t := Thing(thing(Called(call(c)).thing))
+    if t.kind == ENT_LINK { return 0 }
+    path_of(c, path1)
+    alloc mode := rnd(0x200)
+    if expect(fs_chmod(FS_ROOT, path1, mode), 0) == 0 { return 0 }
+    t.mode := mode
+    return state_next()
+}
+
+proc change_time() {
+    doing := "change the time"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    alloc i := Called(call(c)).thing
+    alloc t := Thing(thing(i))
+    path_of(c, path1)
+    alloc node := fs_find_as(FS_ROOT, path1, 0)
+    if node < 0 {
+        expect(node, 0)
+        return 0
+    }
+    alloc when := time_pack(rnd(1 << 32), rnd(1_000_000_000))
+    alloc r := fs_set_mtime(node, when)
+    # That syncs the file.
+    if disk_dead != 0 { state_next() }
+    if t.opens != 0 and r != 0 - ENOSPC and r != 0 - ENOMEM { after_sync(i, 0) }
+    if t.opens != 0 and r != 0 and disk_dead == 0 and disk_refused == 0 {
+        if __peek64(t.file + OF_CHANGED) == 0 and t.unsaved != 0 { thing_saved(i) }
+    }
+    if expect(r, 0) == 0 { return state_next() }
+    if disk_dead == 0 and disk_refused == 0 {
+        if fs_mtime(node) != when { wrong("the time of a file", c) }
+    }
+    return state_next()
+}
+
+proc change_read() {
+    doing := "read a file"
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    return read_one(Called(call(c)).thing, path_of(c, path1))
+}
+
+# At some place, and then compare.
+proc read_one(i, len) {
+    alloc t := Thing(thing(i))
+    if t.kind == ENT_DIR { return 0 }
+    alloc node := fs_find_as(FS_ROOT, path1, 0)
+    if node < 0 {
+        expect(node, 0)
+        return 0
+    }
+    if t.kind == ENT_LINK {
+        alloc n := fs_link_text(node, back)
+        if n < 0 {
+            expect(n, 0)
+            return 0
+        }
+        if (n != t.len or __memcmp(back, t.data, t.len) != 0) and fell_back() == 0 { wrong("where a link leads", i) }
+        return 0
+    }
+    alloc size := fs_entry_size(node)
+    if size != t.len and disk_refused == 0 { wrong("the size of a file", size) }
+    alloc at := rnd(t.len + 10)
+    alloc n := rnd(100_000)
+    if rnd(3) == 0 {
+        at := 0
+        n := t.len
+    }
+    alloc want := max2(min2(n, t.len - at), 0)
+    alloc f := of_open(FS_ROOT, path1, 0)
+    if f < 0 {
+        expect(f, 0)
+        return 0
+    }
+    alloc r := of_move(f, at, 0, back, n, OF_READ, 0)
+    of_put(f)
+    if r != want {
+        if disk_refused == 0 and no_memory == 0 { wrong("how much can be read", r) }
+        return 0
+    }
+    if __memcmp(back, t.data + at, want) != 0 and fell_back() == 0 { wrong("what is in a file", i) }
+    # of_put has synced what somebody else wrote.
+    if t.opens != 0 {
+        if t.unsaved != 0 and t.links != 0 and __peek64(f + OF_CHANGED) == 0 { thing_saved(i) }
+    }
+    return state_next()
+}
+
+proc change_settle() {
+    doing := "settle"
+    alloc r := fs_settle(fs_vol)
+    expect(r, 0)
+    return state_next()
+}
+
+# What sys/diskd does.
+proc change_daemon() {
+    doing := "wait"
+    pit_ticks += rnd(150)
+    fs_settle_old(fs_vol)
+    state_next()
+    alloc n := rnd(5)
+    loop n > 0 and disk_dead == 0 {
+        alloc r := fs_reap(fs_vol)
+        if r < 0 {
+            expect(r, 0)
+            break
+        }
+        n -= 1
+    }
+    return state_next()
+}
+
+proc change_memory() {
+    doing := "let go of memory"
+    alloc how := rnd(9)
+    if how == 0 {
+        fs_forget_known()
+        return state_next()
+    }
+    if how <= 4 { of_shrink() } else { fs_crowded := 2 }
+    return 0
+}
+
+alloc loud             := 0
+
+proc say_change() {
+    put_int(changes)
+    put(" ")
+    put(doing)
+    put(": states ")
+    put_int(states_n)
+    put(", disk calls ")
+    put_int(disk_calls)
+    put(", refused ")
+    put_int(disk_refused)
+    put(", serial ")
+    put_int(Tree(__peek64(fs_vol + V_TREE)).serial)
+    put(", waiting ")
+    put_int(__peek64(fs_vol + V_PENDING))
+    put(", no memory ")
+    put_int(memory_seen)
+    put(", names ")
+    put_int(Tree(__peek64(fs_vol + V_TREE)).files + Tree(__peek64(fs_vol + V_TREE)).dirs)
+    put(" ")
+    ser_puts_cstr(path1)
+    if __peek64(fs_vol + V_READONLY) != 0 { put(", only for reading") }
+    return put_char(10)
+}
+
+proc change() {
+    changes += 1
+    alloc k := rnd(100)
+    if k < 14 { change_write() }
+    elif k < 20 { change_open() }
+    elif k < 24 { change_make() }
+    elif k < 42 { change_into() }
+    elif k < 46 { change_cut() }
+    elif k < 51 { change_sync() }
+    elif k < 60 { change_close() }
+    elif k < 64 { change_mkdir() }
+    elif k < 67 { change_link() }
+    elif k < 71 { change_name() }
+    elif k < 78 { change_delete() }
+    elif k < 85 { change_rename() }
+    elif k < 87 { change_mode() }
+    elif k < 89 { change_time() }
+    elif k < 94 { change_read() }
+    elif k < 95 { change_settle() }
+    elif k < 99 { change_daemon() }
+    else { change_memory() }
+    if loud != 0 { say_change() }
+    # As fs_enter does.
+    tidy()
+    return 0
+}
+
+# Everything against everything: names, and what is in files as whoever opens them sees it.
+proc compare_all() {
+    alloc old := doing
+    doing := "compare"
+    alloc i := 0
+    loop i < NAMES {
+        if Called(call(i)).used != 0 {
+            path_of(i, path1)
+            alloc node := fs_find_as(FS_ROOT, path1, 0)
+            alloc t := Thing(thing(Called(call(i)).thing))
+            if node < 0 {
+                wrong("a name is not there", node)
+            } else {
+                if fs_node_kind(node) != t.kind { wrong("the kind of something", i) }
+                if fs_links(node) != t.links { wrong("how many names something has", i) }
+                if fs_mode(node) != t.mode { wrong("the permissions of something", i) }
+                if t.kind == ENT_DIR {
+                    alloc l := List(fs_list(node))
+                    if l == 0 {
+                        wrong("a directory cannot be listed", i)
+                    } else {
+                        if l.n != t.names { wrong("how many names a directory has", l.n) }
+                        names_free(l)
+                    }
+                } else {
+                    read_one(Called(call(i)).thing, 0)
+                }
+            }
+        }
+        i += 1
+    }
+    i := 0
+    loop i < THINGS {
+        alloc t := Thing(thing(i))
+        if t.opens != 0 {
+            alloc r := of_move(t.file, 0, 0, back, DATA_MOST, OF_READ, 0)
+            if r != t.len { wrong("how much of an open file can be read", r) }
+            if __memcmp(back, t.data, t.len) != 0 { wrong("what is in an open file", i) }
+        }
+        i += 1
+    }
+    doing := old
+    return 0
+}
+
+# === A Look at the Disk =====================================================
+#
+# This knows nothing of what the kernel has in memory.
+
+alloc SEEN_MOST        := 4096
+alloc Seen := __layout({
+    file: 8, kind: 8, links: 8, names: 8, up: 8, place: 8, ok: 8, seconds: 8, gone: 8
+})
+
+alloc look_used        := 0               # a byte for each block
+alloc look_seen        := 0
+alloc look_n           := 0
+alloc look_last_file   := 0               # the key before
+alloc look_last_place  := 0
+alloc look_end         := 0               # where the last stretch ended
+alloc look_blocks      := 0
+alloc look_size        := 0
+alloc look_want        := 0               # what the record says
+alloc look_names       := 0
+alloc look_state       := 0
+alloc look_owner       := 0
+alloc look_quiet       := 0
+alloc look_bad         := 0
+
+alloc tree_blocks      := 0               # those of the tree: what `hostile` changes
+alloc tree_blocks_n    := 0
+
+proc look_wrong(what, i) {
+    look_bad += 1
+    if look_quiet != 0 { return 0 }
+    return wrong(what, i)
+}
+
+proc block_at(b) { return disk_mem + b * FS_BLOCK }
+
+# The checksum of a block whose own is in it.
+proc sum_without(p, at) {
+    alloc old := __peek32(p + at)
+    __poke32(p + at, 0)
+    alloc sum := fs_sum(p, 4096)
+    __poke32(p + at, old)
+    return sum
+}
+
+proc look_use(b, n) {
+    if b <= 0 or b + n > disk_blocks {
+        look_wrong("a block outside of the disk", b)
+        return 0
+    }
+    loop n > 0 {
+        if __peek8(look_used + b) != 0 { look_wrong("a block is used twice", b) }
+        __poke8(look_used + b, 1)
+        b += 1
+        n -= 1
+    }
+    return 1
+}
+
+proc look_find(file) {
+    alloc lo := 0
+    alloc hi := look_n
+    loop lo < hi {
+        alloc mid := (lo + hi) >> 1
+        if Seen(look_seen)[mid].file < file { lo := mid + 1 } else { hi := mid }
+    }
+    if lo < look_n {
+        if Seen(look_seen)[lo].file == file { return Seen(look_seen)[lo] }
+    }
+    return 0
+}
+
+proc check_disk() {
+    tree_blocks_n := 0
+    __memset(look_used, 0, disk_blocks)
+    look_n := 0
+    look_last_file := -1
+    look_last_place := 0
+    look_want := 0
+    look_bad := 0
+    alloc s := block_at(0)
+    if fs_sum(s, 508) != __peek32(s + 508) or __memcmp(s, omg_cstr("OMGFS03"), 8) != 0 { return look_wrong("the superblock", 0) }
+    if __memcmp(s, block_at(disk_blocks - 1), 4096) != 0 { look_wrong("the copy of the superblock", 0) }
+    look_owner := __peek64(s + 24)
+    alloc best := 0
+    alloc k := 1
+    loop k < 3 {
+        alloc st := block_at(k)
+        if __memcmp(st, omg_cstr("OMGSTATE"), 8) == 0 and sum_without(st, 4092) == __peek32(st + 4092) and __peek64(st + 16) == look_owner {
+            if __peek64(st + 8) > best {
+                best := __peek64(st + 8)
+                look_state := st
+            }
+        }
+        k += 1
+    }
+    if best == 0 { return look_wrong("there is no state", 0) }
+    alloc st := look_state
+    if (best & 1) != (st - block_at(1)) >> 12 { look_wrong("the place of a state", best) }
+    look_node(__peek64(st + 24), __peek32(st + 32), __peek32(st + 36) - 1, 0, 0, -1, -1)
+    look_file_ends()
+    look_all_files(st)
+    # The bits.
+    alloc desc_blocks := __peek32(s + 160)
+    alloc groups := (disk_blocks + 32767) >> 15
+    alloc descs := block_at(__peek64(s + 144 + (best & 1) * 8))
+    k := 0
+    loop k < desc_blocks {
+        if fs_sum(descs + k * 4096, 4096) != __peek32(st + 512 + k * 4) { look_wrong("a block with descriptors", k) }
+        k += 1
+    }
+    alloc g := 0
+    alloc free := 0
+    loop g < groups {
+        alloc places := g * 32768
+        if g == 0 { places := 16 + 2 * desc_blocks }
+        alloc d := descs + g * 8
+        alloc bits := block_at(places + (__peek16(d + 6) & 1))
+        alloc fresh := __peek16(d + 6) == 2
+        if fresh == 0 {
+            if fs_sum(bits, 4096) != __peek32(d) { look_wrong("the bits of a group", g) }
+        } elif __peek32(d) != 0 {
+            look_wrong("the checksum of a group without bits", g)
+        }
+        alloc here := 0
+        alloc i := 0
+        loop i < 32768 {
+            alloc b := g * 32768 + i
+            alloc bit := (__peek8(bits + (i >> 3)) >> (i & 7)) & 1
+            if fresh { bit := i < places + 2 - g * 32768 or b >= disk_blocks - 1 }
+            alloc want := 1
+            if b < disk_blocks - 1 {
+                want := __peek8(look_used + b)
+                if b == places or b == places + 1 or (g == 0 and i < places) { want += 1 }
+                if want > 1 { look_wrong("a block has two uses", b) }
+            }
+            if bit != want {
+                if bit { look_wrong("a block is in use for nothing", b) } else { look_wrong("a block counts as free and is not", b) }
+            }
+            here += bit == 0
+            i += 1
+        }
+        if here != __peek16(d + 4) { look_wrong("how many blocks of a group are free", here) }
+        free += here
+        g += 1
+    }
+    if free != __peek64(st + 48) { look_wrong("how many blocks are free", free) }
+    return 0
+}
+
+# A block of the tree. Its keys are not below the first one, and below the second.
+proc look_node(b, crc, level, lo_file, lo_place, hi_file, hi_place) {
+    if look_use(b, 1) == 0 { return 0 }
+    if tree_blocks_n < SEEN_MOST {
+        __poke64(tree_blocks + tree_blocks_n * 8, b)
+        tree_blocks_n += 1
+    }
+    alloc p := block_at(b)
+    if __peek32(p) != 0x4E474D4F or sum_without(p, 4) != crc or __peek32(p + 4) != crc { return look_wrong("a block of the tree", b) }
+    if __peek64(p + 8) != b or __peek64(p + 16) > __peek64(look_state + 8) or __peek32(p + 24) != (look_owner & 0xFFFFFFFF) or __peek8(p + 28) != level {
+        return look_wrong("the head of a block of the tree", b)
+    }
+    alloc n := __peek16(p + 30)
+    if n == 0 and b != __peek64(look_state + 24) { look_wrong("an empty block of the tree", b) }
+    alloc i := 0
+    if level > 0 {
+        loop i < n {
+            alloc e := p + 40 + i * 32
+            alloc f := __peek64(e)
+            alloc q := __peek64(e + 8)
+            alloc nf := hi_file
+            alloc nq := hi_place
+            if i == 0 {
+                f := lo_file
+                q := lo_place
+            }
+            if i + 1 < n {
+                nf := __peek64(e + 32)
+                nq := __peek64(e + 40)
+            }
+            if __ult(f, lo_file) or (f == lo_file and __ult(q, lo_place)) or __ult(nf, f) or (nf == f and __ult(q, nq) == 0) {
+                look_wrong("the order in a block of the tree", b)
+            }
+            look_node(__peek64(e + 16), __peek32(e + 24), level - 1, f, q, nf, nq)
+            i += 1
+        }
+        return 0
+    }
+    alloc bytes := 0
+    loop i < n {
+        alloc e := p + 40 + i * 24
+        alloc f := __peek64(e)
+        alloc q := __peek64(e + 8)
+        alloc at := __peek16(e + 16)
+        alloc len := __peek16(e + 18)
+        if __ult(f, lo_file) or (f == lo_file and __ult(q, lo_place)) or __ult(hi_file, f) or (f == hi_file and __ult(q, hi_place) == 0) {
+            look_wrong("an item is in the wrong block", b)
+        }
+        if at < 40 + n * 24 or at + len > 4096 or len > 2004 or at < __peek16(p + 32) { look_wrong("where an item is", b) }
+        bytes += len
+        look_item(f, q, p + at, len)
+        i += 1
+    }
+    if 4096 - 40 - n * 24 - bytes != __peek16(p + 34) { look_wrong("how many bytes are free in a leaf", b) }
+    return 0
+}
+
+proc look_item(file, place, p, len) {
+    if file < look_last_file or (file == look_last_file and place <= look_last_place) { look_wrong("the order of items", file) }
+    if file != look_last_file { look_file_ends() }
+    look_last_file := file
+    look_last_place := place
+    alloc kind := __lsr(place, 56)
+    alloc rest := place & 0x00FFFFFFFFFFFFFF
+    if file == 0 {
+        if kind != 7 or len != 0 { look_wrong("an item of file 0", place) }
+        look_gone(rest)
+        return 0
+    }
+    if kind == 1 {
+        if rest != 0 or len < 144 or look_n == SEEN_MOST { look_wrong("what is known about a file", file) }
+        alloc s := Seen(look_seen)[look_n]
+        __memset(s, 0, __sizeof(Seen))
+        look_n += 1
+        s.file := file
+        s.kind := __peek32(p) >> 12
+        s.links := __peek32(p + 4)
+        s.up := __peek64(p + 64)
+        s.place := __peek64(p + 72)
+        look_size := __peek64(p + 16)
+        look_want := __peek64(p + 24)
+        return 0
+    }
+    alloc s := Seen(look_find(file))
+    if s == 0 {
+        # Only of a file that is being removed, some items may be gone.
+        look_loose := 1
+    } elif s.kind == 4 and kind != 4 {
+        look_wrong("a directory has something else in it than names", file)
+    } elif s.kind != 4 and kind == 4 {
+        look_wrong("a file has names in it", file)
+    }
+    if kind == 2 {
+        if len > 2004 or (len != look_size and s != 0) or rest != 0 { look_wrong("a small file", file) }
+        look_small := 1
+    } elif kind == 3 {
+        alloc n := __peek32(p + 12)
+        alloc b := __peek64(p)
+        if look_small != 0 { look_wrong("a small file has blocks", file) }
+        if n == 0 or n > 256 or len != 16 + n * 4 or rest < look_end or (rest & 255) + n > 256 or __peek32(p + 8) != 0 { look_wrong("a stretch of a file", file) }
+        if (rest + n - 1) * 4096 >= look_size and s != 0 { look_wrong("a stretch behind the end of a file", file) }
+        look_end := rest + n
+        look_blocks += n
+        if look_use(b, n) != 0 {
+            alloc i := 0
+            loop i < n {
+                if fs_sum(block_at(b + i), 4096) != __peek32(p + 16 + i * 4) { look_wrong("a block of a file", b + i) }
+                i += 1
+            }
+            # What is behind the end of a file is zeros.
+            if (look_size >> 12) == rest + n - 1 and s != 0 {
+                alloc off := look_size & 4095
+                loop off < 4096 {
+                    if __peek8(block_at(b + n - 1) + off) != 0 {
+                        look_wrong("something is behind the end of a file", file)
+                        break
+                    }
+                    off += 1
+                }
+            }
+        }
+    } elif kind == 4 {
+        alloc n := __peek8(p + 9)
+        if n == 0 or len != n + 10 { look_wrong("a name", file) }
+        alloc h := name_hash(__peek64(block_at(0) + 168), p + 10, n) & HASH_MASK
+        if __lsr(rest, 4) != h { look_wrong("the hash of a name", file) }
+        look_names += 1
+        look_name(file, place, __peek64(p), __peek8(p + 8))
+    } elif kind == 6 {
+        if len != 16 { look_wrong("a second name", file) }
+        alloc h := name_hash(__peek64(block_at(0) + 168), p, 16) & HASH_MASK
+        if __lsr(rest, 4) != h { look_wrong("the hash of a second name", file) }
+        look_pair(2, file, __peek64(p), __peek64(p + 8))
+        if s != 0 { s.seconds += 1 }
+    } else {
+        look_wrong("an item of an unknown kind", place)
+    }
+    return 0
+}
+
+alloc look_small       := 0
+alloc look_loose       := 0
+
+# All items of a file have been seen.
+proc look_file_ends() {
+    if look_last_file > 0 {
+        alloc s := Seen(look_find(look_last_file))
+        if s != 0 {
+            if s.kind == 4 {
+                if look_names != look_size { look_wrong("how many names a directory has", look_last_file) }
+            } elif look_blocks != look_want and s.links != 0 {
+                look_wrong("how many blocks a file has", look_last_file)
+            }
+        } elif look_is_gone(look_last_file) == 0 {
+            look_wrong("items of no file", look_last_file)
+        }
+    }
+    look_small := 0
+    look_end := 0
+    look_blocks := 0
+    look_names := 0
+    look_size := 0
+    return 0
+}
+
+# Names lead to files that come later, so they are kept until the end. Kind 0: a name,
+# 1: a file that is to be removed, 2: a second name.
+alloc PAIRS_MOST       := 16384
+alloc Pair := __layout({ kind: 8, file: 8, dir: 8, place: 8, type: 8 })
+alloc pairs            := 0
+alloc pairs_n          := 0
+
+proc look_pair(kind, file, dir, place) {
+    if pairs_n == PAIRS_MOST { die("too many names for the test") }
+    alloc p := Pair(pairs)[pairs_n]
+    pairs_n += 1
+    p.kind := kind
+    p.file := file
+    p.dir := dir
+    p.place := place
+    return p
+}
+
+proc look_name(dir, place, file, type) {
+    alloc p := Pair(look_pair(0, file, dir, place))
+    p.type := type
+    return 0
+}
+
+proc look_gone(file) { return look_pair(1, file, 0, 0) }
+
+proc look_is_gone(file) {
+    alloc i := 0
+    loop i < pairs_n {
+        alloc p := Pair(pairs)[i]
+        if p.kind == 1 and p.file == file { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+proc look_all_files(st) {
+    alloc i := 0
+    loop i < pairs_n {
+        alloc p := Pair(pairs)[i]
+        alloc s := Seen(look_find(p.file))
+        if s == 0 {
+            if p.kind == 0 { look_wrong("a name leads to nothing", p.file) }
+        } elif p.kind == 0 {
+            s.names += 1
+            if s.kind != p.type { look_wrong("the type with a name", p.file) }
+            if s.up == p.dir and s.place == p.place { s.ok := 1 }
+        } elif p.kind == 1 {
+            s.gone := 1
+        } else {
+            # One more name: it has to be there.
+            alloc k := 0
+            loop k < pairs_n {
+                alloc q := Pair(pairs)[k]
+                if q.kind == 0 and q.file == p.file and q.dir == p.dir and q.place == p.place { break }
+                k += 1
+            }
+            if k == pairs_n or (s.up == p.dir and s.place == p.place) { look_wrong("a second name is not there", p.file) }
+        }
+        i += 1
+    }
+    alloc files := 0
+    alloc dirs := 0
+    i := 0
+    loop i < look_n {
+        alloc s := Seen(look_seen)[i]
+        if s.file == 1 {
+            if s.kind != 4 or s.names != 0 { look_wrong("the root", s.kind) }
+        } else {
+            if s.names != s.links { look_wrong("how many names a file has", s.file) }
+            if (s.links == 0) != s.gone { look_wrong("whether a file is to be removed", s.file) }
+            if s.links != 0 and (s.ok == 0 or s.seconds != s.links - 1) { look_wrong("the names that a file knows", s.file) }
+            if s.kind == 4 and s.links > 1 { look_wrong("a directory has two names", s.file) }
+        }
+        if s.file >= __peek64(st + 40) { look_wrong("the number of a file", s.file) }
+        if s.links != 0 { if s.kind == 4 { dirs += 1 } else { files += 1 } }
+        # Every directory is in the root, some way up.
+        alloc up := s
+        alloc steps := 0
+        loop up.file != 1 and steps < 1000 and up.links != 0 {
+            up := Seen(look_find(up.up))
+            if up == 0 { break }
+            steps += 1
+        }
+        if up == 0 or steps == 1000 { look_wrong("a file is in no directory", s.file) }
+        i += 1
+    }
+    if files != __peek64(st + 56) or dirs != __peek64(st + 64) { look_wrong("how many files there are", files) }
+    pairs_n := 0
+    return 0
+}
+
+# === Runs ===================================================================
+
+alloc start_heap       := 0
+alloc start_pages      := 0
+alloc image_fd         := -1
+
+proc disk_new() {
+    __memset(disk_mem, 0, disk_blocks * FS_BLOCK)
+    if fs_format_ram(disk_mem, disk_blocks) == 0 { die("no memory for an empty filesystem") }
+    disk_reset()
+    return attach()
+}
+
+proc disk_reset() {
+    disk_n := 0
+    disk_writes := 0
+    disk_cut := -1
+    disk_dead := 0
+    disk_calls := 0
+    disk_refuse := -1
+    disk_refused := 0
+    return 0
+}
+
+proc attach() {
+    fs_vol := fs_mount_disk(disk_row, 0, __peek64(disk_row + DK_SECTORS))
+    if fs_vol == 0 {
+        die("the disk cannot be mounted")
+    }
+    __poke64(fs_vols, fs_vol)
+    fs_changing := 0
+    model_tree := __peek64(fs_vol + V_TREE)
+    return 0
+}
+
+proc detach() {
+    of_forget(0)
+    tree_prepare(__peek64(fs_vol + V_TREE))     # it keeps some memory for the next change
+    fs_close_volume(fs_vol)
+    fs_vol := 0
+    if of_first != 0 { wrong("a file is still open", File(of_first).refs) }
+    if heap_out != start_heap or pages_out != start_pages {
+        wrong("blocks of memory are left over", heap_out - start_heap)
+        wrong("pages of memory are left over", pages_out - start_pages)
+        start_heap := heap_out
+        start_pages := pages_out
+    }
+    return 0
+}
+
+# Nothing is open: what the volume counts has to be nothing too.
+proc check_counts() {
+    alloc t := Tree(__peek64(fs_vol + V_TREE))
+    if t.loose != 0 { wrong("blocks that the tree does not know", t.loose) }
+    if __peek64(fs_vol + V_RESERVED) != 0 { wrong("blocks are kept free for nothing", __peek64(fs_vol + V_RESERVED)) }
+    if __peek64(fs_vol + V_BUSY) != 0 { wrong("chunks wait for a sync", __peek64(fs_vol + V_BUSY)) }
+    if of_unsaved != 0 { wrong("pages that are not saved", of_unsaved) }
+    alloc more := 1
+    loop more > 0 { more := fs_reap(fs_vol) }
+    if more < 0 { wrong("files without a name cannot be removed", more) }
+    if fs_settle(fs_vol) != 0 { wrong("the last commit", 0) }
+    return 0
+}
+
+proc run_random(many) {
+    disk_new()
+    model_new()
+    states_n := 0
+    state_push()
+    model_old := 0
+    alloc i := 0
+    alloc mounts := 0
+    loop i < many {
+        change()
+        if rnd(400) == 0 { compare_all() }
+        if rnd(1500) == 0 {
+            doing := "mount again"
+            close_all()
+            check_counts()
+            detach()
+            check_disk()
+            attach()
+            compare_all()
+            if real_hash(FS_ROOT) != model_hash(0) { wrong("the state after mounting", i) }
+            mounts += 1
+        }
+        i += 1
+    }
+    close_all()
+    compare_all()
+    check_counts()
+    detach()
+    check_disk()
+    put_int(changes)
+    put(" changes, mounted ")
+    put_int(mounts)
+    put(" times, full ")
+    put_int(full_seen)
+    return put(" times\n")
+}
+
+# What a restart finds is one of the states that the files were in.
+proc check_after() {
+    alloc n := disk_writes
+    disk_reset()
+    doing := "look at the disk after that"
+    check_disk()
+    attach()
+    alloc h := real_hash(FS_ROOT)
+    alloc i := states_n - 1
+    loop i >= 0 and __peek64(states + i * 8) != h { i -= 1 }
+    if i < 0 {
+        wrong("the files are in a state that never was, of", states_n)
+        detach()
+        return -1
+    }
+    # And it goes on from there.
+    doing := "go on after that"
+    of_forget(0)
+    cstr_copy_omg(path1, "/after", 64)
+    fill(buf, 30000)
+    fs_delete(FS_ROOT, path1)
+    alloc r := fs_write(FS_ROOT, path1, buf, 30000)
+    if r != 0 and r != 0 - ENOSPC { wrong("a file cannot be written after that", r) }
+    if r == 0 {
+        if fs_read(FS_ROOT, path1, back, 30001) != 30000 or __memcmp(buf, back, 30000) != 0 { wrong("the file after that", 0) }
+    }
+    check_counts()
+    detach()
+    check_disk()
+    return states_n - 1 - i
+}
+
+# The same changes again and again, each time with the power going one write later.
+# With `step` more than 1 not every write is tried.
+proc run_cut(many, runs) {
+    alloc cuts := 0
+    alloc newest := 0
+    alloc older := 0
+    alloc run := run_first
+    alloc first := seed
+    loop run < runs {
+        run_nr := run
+        alloc start := mix(first, run)
+        alloc cut := -1
+        alloc all := 0
+        alloc step := 1
+        loop cut <= all {
+            seed := start
+            changes := 0
+            disk_new()
+            model_new()
+            alloc warm := rnd(40)
+            alloc i := 0
+            loop i < warm {
+                change()
+                i += 1
+            }
+            if fs_settle(fs_vol) != 0 { die("the changes before the power cut") }
+            states_n := 0
+            state_push()
+            alloc from := disk_writes
+            if cut >= 0 { disk_cut := from + cut }
+            loop i < warm + many and disk_dead == 0 {
+                change()
+                i += 1
+            }
+            if cut < 0 {
+                all := disk_writes - from
+                step := 1 + all // 300
+                close_all()
+                compare_all()
+                check_counts()
+                detach()
+                check_disk()
+                cut := rnd(step)
+                continue
+            }
+            if disk_dead == 0 { disk_power_off() }
+            forget_open()
+            detach()
+            alloc back_by := check_after()
+            if back_by == 0 { newest += 1 } else { older += 1 }
+            cuts += 1
+            cut += step
+        }
+        run += 1
+    }
+    put_int(cuts)
+    put(" power cuts, ")
+    put_int(newest)
+    put(" left the newest state and ")
+    put_int(older)
+    return put(" one before it\n")
+}
+
+# Programs are gone, and with them everything that was open.
+proc forget_open() {
+    alloc i := 0
+    loop i < THINGS {
+        alloc t := Thing(thing(i))
+        loop t.opens != 0 {
+            of_put(t.file)
+            t.opens -= 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+# One read, write or flush fails, and nothing after it.
+# What the kernel does when somebody comes to the filesystem and nobody else is there.
+proc tidy() {
+    if fs_crowded != 0 { fs_tidy() }
+    return 0
+}
+
+# The disk has refused a commit, and the files are what they were at the one before. It
+# goes on with that, and whoever has files open can write to them.
+proc run_on() {
+    doing := "go on after an error"
+    disk_refuse := -1
+    tidy()
+    alloc h := real_hash(FS_ROOT)
+    alloc i := states_n - 1
+    loop i >= 0 and __peek64(states + i * 8) != h { i -= 1 }
+    if i < 0 { wrong("the files have gone back to a state that never was, of", states_n) }
+    fill(buf, 40000)
+    alloc f := of_open(FS_ROOT, omg_cstr("/goes-on"), 1)
+    if f < 0 {
+        if f != 0 - ENOSPC { wrong("a file cannot be made after an error", f) }
+        return 0
+    }
+    i := 0
+    loop i < 5 {
+        alloc r := of_move(f, i * 8000, 0, buf + i * 8000, 8000, OF_WRITE, 0)
+        if r != 8000 and r != 0 - ENOSPC { wrong("a write after an error", r) }
+        i += 1
+    }
+    i := 0
+    loop i < THINGS {
+        alloc t := Thing(thing(i))
+        if t.opens != 0 { of_move(t.file, 100, 0, buf, 5000, OF_WRITE, 0) }
+        i += 1
+    }
+    alloc r := of_put(f)
+    if r == 0 {
+        r := fs_read(FS_ROOT, omg_cstr("/goes-on"), back, DATA_MOST)
+        if r != 40000 or __memcmp(buf, back, 40000) != 0 { wrong("the file after an error", r) }
+    } elif r != 0 - ENOSPC {
+        wrong("a file cannot be written after an error", r)
+    }
+    # Whatever has become of the files that were open: this is the only state from now on.
+    i := 0
+    loop i < THINGS {
+        alloc t := Thing(thing(i))
+        loop t.opens > 0 {
+            of_put(t.file)
+            t.opens -= 1
+        }
+        i += 1
+    }
+    check_counts()
+    states_n := 0
+    state_add(real_hash(FS_ROOT))
+    return 1
+}
+
+proc run_errors(many, runs) {
+    alloc again := 0
+    alloc run := run_first
+    alloc seen := 0
+    alloc first := seed
+    loop run < runs {
+        run_nr := run
+        seed := mix(first, run)
+        changes := 0
+        disk_new()
+        model_new()
+        states_n := 0
+        state_next()
+        disk_refuse := disk_calls + rnd(many * 2)
+        disk_refuse_n := 1
+        if rnd(3) == 0 { disk_refuse_n := 2 + rnd(6) }
+        if rnd(10) == 0 { disk_refuse_n := 1 << 40 }
+        noticed := 0
+        model_old := 0
+        alloc i := 0
+        loop i < many and disk_refused == 0 {
+            change()
+            i += 1
+        }
+        alloc on := 0
+        alloc reading := disk_refused == 1
+        if disk_refused != 0 {
+            seen += 1
+            # Whatever comes now: what is read is right or an error, and nothing else happens.
+            i := 0
+            loop i < 20 {
+                change_read()
+                i += 1
+            }
+            if reading == 0 and __peek64(fs_vol + V_READONLY) == 0 and __peek64(fs_vol + V_PENDING) == 0 and noticed == 0 and fell_back() == 0 { wrong("nobody has noticed", disk_refused) }
+            if fell_back() != 0 and __peek64(fs_vol + V_READONLY) == 0 { on := run_on() }
+        }
+        if disk_refuse_n == 1 and __peek64(fs_vol + V_READONLY) != 0 { wrong("one error, and nothing can be written any more", disk_refused) }
+        again += on
+        doing := "close everything after an error"
+        if on == 0 {
+            close_all()
+            fs_settle(fs_vol)
+            state_next()
+        }
+        detach()
+        check_after()
+        run += 1
+    }
+    put_int(seen)
+    put(" errors of the disk, and after ")
+    put_int(again)
+    return put(" of them it went on from the last commit\n")
+}
+
+# Memory runs out in the middle of some changes: those do not happen, or fall back, and
+# nothing else is lost.
+proc run_memory(many, runs) {
+    alloc run := run_first
+    alloc first := seed
+    no_memory := 1
+    fs_quiet := 0
+    loop run < runs {
+        run_nr := run
+        seed := mix(first, run)
+        changes := 0
+        disk_new()
+        model_new()
+        states_n := 0
+        state_push()
+        alloc i := 0
+        loop i < many {
+            alloc how := rnd(8)
+            if how < 2 {
+                heap_dry := how
+                heap_fails := rnd(30)
+            }
+            if how == 2 { pool_fails := rnd(30) }
+            if how == 3 {
+                heap_dry := 1
+                heap_fails := 0
+                pool_fails := 0
+            }
+            change()
+            heap_dry := 0
+            heap_fails := -1
+            pool_fails := -1
+            if __peek64(fs_vol + V_READONLY) != 0 { die("the disk is not written any more, because there was no memory") }
+            i += 1
+        }
+        close_all()
+        compare_all()
+        check_counts()
+        detach()
+        check_disk()
+        run += 1
+    }
+    put_int(memory_seen)
+    put(" changes had no memory\n")
+    return 0
+}
+
+# === Disks That Somebody Made to Do Harm ====================================
+
+# A number that is likely to be trouble.
+proc nasty(was, bytes) {
+    alloc k := rnd(16)
+    if k == 0 { return 0 }
+    if k == 1 { return -1 }
+    if k == 2 { return 1 << (bytes * 8 - 1) }
+    if k == 3 { return (1 << (bytes * 8 - 1)) - 1 }
+    if k == 4 { return was + 1 }
+    if k == 5 { return was - 1 }
+    if k <= 7 { return was ^ (1 << rnd(bytes * 8)) }
+    if k == 8 { return was << 1 }
+    if k == 9 { return rnd(4) }
+    if k == 10 { return rnd(300) }
+    if k == 11 { return disk_blocks - 2 + rnd(5) }
+    if k == 12 { return rnd(disk_blocks) }
+    if k == 13 { return __peek64(tree_blocks + rnd(tree_blocks_n) * 8) }
+    if k == 14 { return 0 - was }
+    return 0xFFFFFFF0 + rnd(20)
+}
+
+proc worsen_word(p, bytes) {
+    if bytes == 1 { return __poke8(p, nasty(__peek8(p), 1)) }
+    if bytes == 2 { return __poke16(p, nasty(__peek16(p), 2)) }
+    if bytes == 4 { return __poke32(p, nasty(__peek32(p), 4)) }
+    return __poke64(p, nasty(__peek64(p), 8))
+}
+
+# Change something in a block of the tree: what a leaf has, what a block above has, or
+# just anything.
+proc worsen_node() {
+    alloc p := block_at(__peek64(tree_blocks + rnd(tree_blocks_n) * 8))
+    alloc other := block_at(__peek64(tree_blocks + rnd(tree_blocks_n) * 8))
+    alloc n := __peek16(p + 30)
+    alloc k := rnd(12)
+    if k == 0 { return worsen_word(p + rnd(20) * 2, 2) }
+    if k == 1 { return worsen_word(p + rnd(512) * 8, 1 << rnd(4)) }
+    if k == 2 { return __memcpy(p + 40 + rnd(100) * 8, other + 40 + rnd(100) * 8, 8 << rnd(4)) }
+    if k == 3 { return __memcpy(p, other, 4096) }
+    if n == 0 or n > 160 { return 0 }
+    if __peek8(p + 28) != 0 {
+        alloc c := p + 40 + rnd(n) * 32
+        if k < 6 { return worsen_word(c + rnd(3) * 8, 8) }
+        if k < 8 { return __memcpy(c + 16, p + 40 + rnd(n) * 32 + 16, 16) }     # the same block twice
+        return __poke64(c + 16, __peek64(tree_blocks + rnd(tree_blocks_n) * 8))
+    }
+    alloc e := p + 40 + rnd(n) * 24
+    alloc at := __peek16(e + 16)
+    alloc len := __peek16(e + 18)
+    if k == 4 { return worsen_word(e + rnd(2) * 8, 8) }
+    if k == 5 { return worsen_word(e + 16 + rnd(2) * 2, 2) }
+    if at + len > 4096 or len == 0 { return 0 }
+    # Inside of what is known about a file, where its blocks are, or a name.
+    alloc size := 1 << rnd(4)
+    alloc to := rnd(len) & (0 - size)
+    if len >= 144 and rnd(3) != 0 { to := rnd(96) & (0 - size) }
+    if to + size > len { return 0 }
+    if k == 6 and __peek8(e + 15) == 4 and len > 12 {
+        __poke8(p + at + 10, 46)
+        if rnd(2) == 0 { __poke8(p + at + 11, 46) } else { __poke8(p + at + 11, 47 * rnd(2)) }
+        return 0
+    }
+    if k <= 8 and __peek8(e + 15) == 3 {
+        # More blocks than there are checksums, or other blocks.
+        if k == 7 { return __poke32(p + at + 12, 1 + rnd(256)) }
+        if rnd(2) == 0 { return __poke64(p + at, disk_blocks - 256 + rnd(300)) }
+        return __poke64(p + at, rnd(disk_blocks))
+    }
+    if k <= 8 and __peek8(e + 15) == 4 and len > 12 {
+        # A name for something else, best of all for a directory above it.
+        if k == 7 { return __poke64(p + at, 1) }
+        return __poke64(p + at, 16 + rnd(80))
+    }
+    return worsen_word(p + at + to, size)
+}
+
+# Make all checksums right again, as somebody would who wants to be believed.
+proc reseal(b, level, depth) {
+    if b <= 0 or b >= disk_blocks or depth > 12 { return 0 }
+    alloc p := block_at(b)
+    if __peek8(look_used + b) != 0 { return __peek32(p + 4) }
+    __poke8(look_used + b, 1)
+    alloc n := min2(__peek16(p + 30), 126)
+    alloc i := 0
+    if __peek8(p + 28) != 0 {
+        loop i < n {
+            __poke32(p + 40 + i * 32 + 24, reseal(__peek64(p + 40 + i * 32 + 16), level - 1, depth + 1))
+            i += 1
+        }
+    }
+    if rnd(8) != 0 {
+        __poke64(p + 8, b)
+        __poke8(p + 28, level)
+    }
+    __poke32(p + 4, sum_without(p, 4))
+    return __peek32(p + 4)
+}
+
+proc reseal_all() {
+    alloc s := block_at(0)
+    __poke32(s + 508, fs_sum(s, 508))
+    __memcpy(block_at(disk_blocks - 1), s, 4096)
+    alloc k := 1
+    loop k < 3 {
+        alloc st := block_at(k)
+        if __peek64(st) != 0 {
+            __memset(look_used, 0, disk_blocks)
+            __poke32(st + 32, reseal(__peek64(st + 24), __peek32(st + 36) - 1, 0))
+            alloc descs := __peek64(s + 144 + (k - 1) * 8)
+            # A commit with an odd number has block 2, and descriptors B.
+            alloc blocks := min2(__peek32(s + 160), 2)
+            alloc i := 0
+            loop i < blocks and descs > 0 and descs + blocks < disk_blocks {
+                alloc g := 0
+                loop g < (disk_blocks + 32767) >> 15 {
+                    alloc d := block_at(descs) + g * 8
+                    alloc places := g * 32768
+                    if g == 0 { places := 16 + 2 * blocks }
+                    if (__peek16(d + 6) & 2) == 0 or rnd(4) == 0 { __poke32(d, fs_sum(block_at(places + (__peek16(d + 6) & 1)), 4096)) }
+                    g += 1
+                }
+                __poke32(st + 512 + i * 4, fs_sum(block_at(descs + i), 4096))
+                i += 1
+            }
+            __poke32(st + 4092, sum_without(st, 4092))
+        }
+        k += 1
+    }
+    return 0
+}
+
+proc worsen_disk() {
+    alloc n := 1
+    if rnd(3) != 0 { n := 1 + rnd(20) }
+    alloc seal := rnd(8) != 0
+    loop n > 0 {
+        alloc k := rnd(16)
+        if k == 0 { worsen_word(block_at(0) + rnd(32) * 8, 8) }
+        elif k <= 2 { worsen_word(block_at(1 + rnd(2)) + rnd(11) * 8, 8) }
+        elif k == 3 { worsen_word(block_at(16 + rnd(4)) + rnd(4) * 2, 2) }
+        elif k == 4 { __memset(block_at(18 + rnd(2)) + rnd(3000), rnd(2) * 255, 1 + rnd(1000)) }
+        elif k == 5 { __memset(block_at(__peek64(tree_blocks + rnd(tree_blocks_n) * 8)), rnd(2) * 255, 4096) }
+        else { worsen_node() }
+        n -= 1
+    }
+    if seal { reseal_all() }
+    return 0
+}
+
+# How long one call takes, in reads and in time of the processor.
+alloc calls_from       := 0
+alloc calls_most       := 0
+alloc time_from        := 0
+alloc time_most        := 0
+alloc time_doing       := 0
+
+proc cpu_time() {
+    __syscall(228, 2, path2 + 4096, 0, 0, 0, 0)
+    return __peek64(path2 + 4096) * 1_000_000_000 + __peek64(path2 + 4104)
+}
+
+proc begin(what) {
+    doing := what
+    calls_from := disk_calls
+    time_from := cpu_time()
+    return 0
+}
+
+proc done(r) {
+    calls_most := max2(calls_most, disk_calls - calls_from)
+    alloc took := cpu_time() - time_from
+    if took > time_most {
+        time_most := took
+        time_doing := doing
+    }
+    return r
+}
+
+# Everything that names lead to, as deep as it goes.
+proc look_around(dir, depth) {
+    begin("list a directory")
+    alloc l := List(done(fs_list(dir)))
+    if l == 0 { return 0 }
+    alloc i := 0
+    loop i < min2(l.n, 300) {
+        alloc node := names_node(l, i)
+        alloc text := names_text(l, i)
+        i += 1
+        alloc n := cstr_len(text)
+        if n == 0 or n > 255 or cstr_eq_omg(text, ".") != 0 or cstr_eq_omg(text, "..") != 0 { die("a name that must not be") }
+        alloc k := 0
+        loop k < n {
+            if __peek8(text + k) == 47 { die("a name with a slash") }
+            k += 1
+        }
+        begin("the path of something")
+        done(fs_path_of(node, path1, 4096))
+        done(fs_entry_size(node))
+        begin("find something")
+        alloc there := done(fs_find_as(dir, text, 0))
+        if there < 0 { continue }
+        if fs_is_dir(there) {
+            if depth > 40 { die("directories without an end") }
+            look_around(there, depth + 1)
+        } else {
+            begin("read a file")
+            alloc f := done(of_open(dir, text, 0))
+            if f > 0 {
+                alloc len := __peek64(f + OF_LEN)
+                if len < 0 { die("a file with less than nothing in it") }
+                done(of_move(f, 0, 0, back, 1 + rnd(65536), OF_READ, 0))
+                done(of_move(f, __umod(mix(len, i), len + 1), 0, back, 1 + rnd(65536), OF_READ, 0))
+                done(of_put(f))
+            }
+            begin("read a link")
+            done(fs_link_text(there, path1))
+        }
+    }
+    return names_free(l)
+}
+
+# One thing that a program could do, to something that is there or was once.
+proc touch_something() {
+    alloc c := call_some()
+    if c < 0 { return 0 }
+    path_of(c, path1)
+    alloc c2 := call_some()
+    path_of(c2, path2)
+    if rnd(2) == 0 { cstr_cat_omg(path2, "x", 2000) }
+    alloc k := rnd(12)
+    if k <= 3 {
+        begin("open")
+        alloc f := done(of_open(FS_ROOT, path1, 0))
+        if f > 0 {
+            begin("change an open file")
+            if k == 0 { done(of_move(f, __umod(rnd(1 << 45), __peek64(f + OF_LEN) + 5000), 0, buf, rnd(20000), OF_WRITE, 0)) }
+            if k == 1 { done(of_truncate(f, __umod(rnd(1 << 45), __peek64(f + OF_LEN) + 30000))) }
+            if k == 2 { done(fs_delete(FS_ROOT, path1)) }
+            if k == 3 { done(of_move(f, __peek64(f + OF_LEN), 0, buf, rnd(3000), OF_WRITE, 0)) }
+            done(of_sync(f))
+            begin("close")
+            done(of_put(f))
+        }
+    }
+    if k == 4 { begin("write a file")  done(fs_write(FS_ROOT, path2, buf, rnd(9000))) }
+    if k == 5 { begin("make a directory")  done(fs_mkdir(FS_ROOT, path2)) }
+    if k == 6 { begin("delete")  done(fs_delete(FS_ROOT, path1)) }
+    if k == 7 { begin("remove a directory")  done(fs_rmdir(FS_ROOT, path1)) }
+    if k == 8 { begin("rename")  done(fs_rename_to(FS_ROOT, path1, FS_ROOT, path2, 1)) }
+    if k == 9 { begin("one more name")  done(fs_link(FS_ROOT, path1, 0, FS_ROOT, path2)) }
+    if k == 10 { begin("permissions")  done(fs_chmod(FS_ROOT, path1, rnd(512))) }
+    if k == 11 {
+        begin("what the kernel does by itself")
+        pit_ticks += 200
+        done(fs_settle_old(fs_vol))
+        done(fs_reap(fs_vol))
+    }
+    begin("tidy")
+    if fs_crowded != 0 or rnd(10) == 0 {
+        fs_crowded := 1 + rnd(2)
+        done(fs_tidy())
+    }
+    return 0
+}
+
+proc run_hostile(many, runs) {
+    alloc run := run_first
+    alloc first := seed
+    alloc mounted := 0
+    loop run < runs {
+        run_nr := run
+        seed := mix(first, run)
+        changes := 0
+        disk_new()
+        model_new()
+        states_n := 0
+        alloc i := 0
+        loop i < many {
+            change()
+            if states_n > 1000 { states_n := 0 }
+            i += 1
+        }
+        forget_open()
+        check_counts()
+        detach()
+        check_disk()
+        disk_lies := 0
+        if rnd(4) != 0 { worsen_disk() } else { disk_lies := 2 << rnd(7) }
+        disk_reset()
+        disk_n := 0
+        i := 0
+        loop i < 2 {
+            begin("mount")
+            fs_vol := done(fs_mount_disk(disk_row, 0, disk_blocks * 8))
+            if fs_vol == 0 { break }
+            __poke64(fs_vols, fs_vol)
+            fs_changing := 0
+            mounted += 1
+            look_around(FS_ROOT, 0)
+            alloc k := 0
+            loop k < many {
+                touch_something()
+                k += 1
+                if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+            }
+            look_around(FS_ROOT, 0)
+            begin("unmount")
+            done(fs_settle(fs_vol))
+            detach()
+            i += 1
+        }
+        disk_lies := 0
+        run += 1
+    }
+    if fs_damages < runs - run_first { wrong("nobody has noticed what is wrong with the disks", fs_damages) }
+    if calls_most > 1000 { wrong("so many calls of the disk for one thing", calls_most) }
+    put_int(mounted)
+    put(" times mounted, slowest ")
+    put_int(time_most // 1000)
+    put(" us (")
+    put(time_doing)
+    put("), most calls of the disk ")
+    put_int(calls_most)
+    return put(": survived\n")
+}
+
+# === What Chance Does Not Find ==============================================
+
+alloc O_NEW            := 1               # of_open: make it if it is not there
+
+proc sure(ok, what, got) {
+    if ok == 0 { wrong(what, got) }
+    return ok
+}
+
+# `text` and a number, in path1.
+proc numbered(text, n) {
+    cstr_copy_omg(path1, text, 300)
+    alloc digits := 1
+    alloc x := n
+    loop x > 9 {
+        x := x // 10
+        digits += 1
+    }
+    alloc end := path1 + cstr_len(path1) + digits
+    __poke8(end, 0)
+    loop digits > 0 {
+        end -= 1
+        __poke8(end, 48 + n % 10)
+        n := n // 10
+        digits -= 1
+    }
+    return path1
+}
+
+# An empty disk with another size, mounted. What is on it already is no zeros.
+proc disk_of(blocks, junk) {
+    __syscall(11, disk_mem, __peek64(disk_row + DK_SECTORS) * 512, 0, 0, 0, 0)
+    __syscall(11, look_used, __peek64(disk_row + DK_SECTORS) >> 3, 0, 0, 0, 0)
+    disk_blocks := fs_fit(blocks)
+    disk_mem := sys_mmap(blocks * FS_BLOCK, -1, 0x4022)
+    look_used := sys_mmap(blocks, -1, 0x4022)
+    __poke64(disk_row + DK_SECTORS, blocks * 8)
+    if junk != 0 { __memset(disk_mem, 0xA5, blocks * FS_BLOCK) }
+    if fs_format_ram(disk_mem, blocks) == 0 { die("no memory for an empty filesystem") }
+    disk_reset()
+    return attach()
+}
+
+# As if the machine started again, with a look at the disk.
+proc again() {
+    check_counts()
+    detach()
+    check_disk()
+    return attach()
+}
+
+proc free_now_on() { return fs_free_blocks(fs_vol) }
+
+# From another program, which was compared with the official test vectors of the hash.
+proc special_hash() {
+    doing := "checksums"
+    sure(sum_run(sum_table, omg_cstr("123456789"), 9) == 0xE3069283, "CRC-32C with the table", 0)
+    sure(sum_run(crc_table, omg_cstr("123456789"), 9) == 0xCBF43926, "CRC-32", 0)
+    fill(buf, 8192)
+    alloc n := 0
+    alloc code := cpu_sum_code()
+    loop n <= 4100 and code != 0 {
+        if __icall2(code, buf + n % 13, n) != sum_run(sum_table, buf + n % 13, n) { wrong("CRC-32C with the instruction", n) }
+        n += 1
+    }
+    doing := "the hash of names"
+    alloc x := 0
+    alloc i := 0
+    loop i < 256 {
+        alloc j := 0
+        loop j < i {
+            __poke8(buf + j, (j * 7 + i) & 255)
+            j += 1
+        }
+        x := (x * 31) ^ name_hash(0x0706050403020100 + i * 0x1234567, buf, i)
+        i += 1
+    }
+    sure(x == 0x5C1808C64BB2209A, "the hash of 256 texts", x)
+    return sure(name_hash(0x0706050403020100, omg_cstr("hello.txt"), 9) == (0xCF7738EF << 32 | 0x84BF0C0B), "the hash of a name", 0)
+}
+
+# All sizes around those where something changes.
+proc special_sizes() {
+    doing := "sizes of disks"
+    alloc from := 0
+    loop from <= 2 {
+        alloc blocks := max2(from * GROUP_BLOCKS - 3, FS_LEAST_BLOCKS)
+        alloc end := blocks + 9
+        if from == 0 { end := blocks + 70 }
+        loop blocks < end {
+            run_nr := blocks
+            disk_of(blocks, 1)
+            alloc free := free_now_on()
+            # Five files that go, one after the other, so that all groups are used.
+            alloc i := 0
+            loop i < 5 {
+                sure(fs_write(FS_ROOT, numbered("/file", i), buf, 5000) == 0, "a file cannot be written", i)
+                i += 1
+            }
+            if blocks > 40000 {
+                alloc f := of_open(FS_ROOT, omg_cstr("/large"), O_NEW)
+                alloc r := 0
+                loop r >= 0 {
+                    r := of_move(f, __peek64(f + OF_LEN), 0, buf, DATA_MOST, OF_WRITE, 0) - 1
+                    if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+                }
+                sure(r == -1 - ENOSPC, "a disk that never gets full", r)
+                sure(__peek64(f + OF_LEN) >> 12 > (free * 9) // 10, "how much of a disk can be used", __peek64(f + OF_LEN))
+                of_sync(f)
+                of_put(f)
+            }
+            again()
+            sure(fs_delete(FS_ROOT, omg_cstr("/large")) == 0 or blocks < 40000, "a large file cannot be deleted", 0)
+            i := 0
+            loop i < 5 {
+                sure(fs_read(FS_ROOT, numbered("/file", i), back, DATA_MOST) == 5000, "a file cannot be read", i)
+                sure(__memcmp(back, buf, 5000) == 0, "what is in a file", i)
+                sure(fs_delete(FS_ROOT, path1) == 0, "a file cannot be deleted", i)
+                i += 1
+            }
+            again()
+            sure(free_now_on() == free, "how much is free afterwards", free_now_on() - free)
+            detach()
+            blocks += 1
+        }
+        from += 1
+    }
+    return 0
+}
+
+proc special_offset(i) {
+    if i == 0 { return 0 }
+    if i == 1 { return 5000 }
+    if i == 2 { return (1 << 20) + 4094 }
+    if i == 3 { return (1 << 32) + 123 }
+    if i == 4 { return (1 << 40) + 77 }
+    return FS_MAX_FILE - 5
+}
+
+# A few bytes far away from each other.
+proc special_holes() {
+    doing := "holes"
+    disk_of(3000, 1)
+    alloc free := free_now_on()
+    alloc name := omg_cstr("/holes")
+    alloc f := of_open(FS_ROOT, name, O_NEW)
+    alloc i := 5
+    loop i >= 0 {
+        sure(of_move(f, special_offset(i), 0, omg_cstr("12345"), 5, OF_WRITE, 0) == 5, "a write far away", i)
+        i -= 1
+    }
+    sure(of_move(f, FS_MAX_FILE, 0, buf, 1, OF_WRITE, 0) == 0 - EFBIG, "a write behind the largest size", 0)
+    sure(of_move(f, FS_MAX_FILE - 2, 0, omg_cstr("456"), 3, OF_WRITE, 0) == 2, "a write across the largest size", 0)
+    sure(of_truncate(f, FS_MAX_FILE + 1) == 0 - EFBIG, "larger than the largest size", 0)
+    sure(of_sync(f) == 0, "a sync", 0)
+    of_put(f)
+    again()
+    f := of_open(FS_ROOT, name, 0)
+    sure(__peek64(f + OF_LEN) == FS_MAX_FILE, "the size", __peek64(f + OF_LEN))
+    i := 0
+    loop i < 6 {
+        alloc at := special_offset(i)
+        __memset(back, 1, 9000)
+        alloc n := of_move(f, max2(at - 100, 0), 0, back, 9000, OF_READ, 0)
+        alloc skip := min2(at, 100)
+        sure(n == min2(9000, FS_MAX_FILE - at + skip), "how much can be read there", n)
+        alloc text := omg_cstr("12345")
+        if i == 5 { text := omg_cstr("12345") }
+        sure(__memcmp(back + skip, text, 5) == 0, "what was written there", i)
+        alloc sum := 0
+        alloc k := 0
+        loop k < min2(n, 4000) {
+            if k < skip or k >= skip + 5 { sum += __peek8(back + k) }
+            k += 1
+        }
+        sure(sum == 0, "something is in a hole", i)
+        i += 1
+    }
+    sure(free - free_now_on() < 20, "how much holes take", free - free_now_on())
+    sure(of_truncate(f, (1 << 32) + 125) == 0, "make it shorter", 0)
+    sure(of_truncate(f, FS_MAX_FILE) == 0, "and longer again", 0)
+    of_sync(f)
+    of_put(f)
+    again()
+    f := of_open(FS_ROOT, name, 0)
+    of_move(f, (1 << 32) + 120, 0, back, 100, OF_READ, 0)
+    sure(__peek64(back) == 0x3231000000, "the end that was cut off", __peek64(back))
+    of_move(f, (1 << 40) + 70, 0, back, 100, OF_READ, 0)
+    sure(__peek64(back) == 0 and __peek64(back + 8) == 0, "what was cut off is back", 0)
+    of_move(f, FS_MAX_FILE - 8, 0, back, 100, OF_READ, 0)
+    sure(__peek64(back) == 0, "the last bytes are back", 0)
+    of_put(f)
+    sure(fs_delete(FS_ROOT, name) == 0, "delete it", 0)
+    again()
+    sure(free_now_on() == free, "how much is free afterwards", free_now_on() - free)
+    return detach()
+}
+
+# As many names for one file as there may be.
+proc special_links() {
+    doing := "names for one file"
+    disk_of(60000, 0)
+    alloc free := free_now_on()
+    fs_write(FS_ROOT, omg_cstr("/first"), omg_cstr("something"), 9)
+    fs_mkdir(FS_ROOT, omg_cstr("/a"))
+    fs_mkdir(FS_ROOT, omg_cstr("/b"))
+    alloc i := 1
+    loop i < 1500 {
+        alloc r := 0
+        if i & 1 { r := fs_link(FS_ROOT, omg_cstr("/first"), 0, FS_ROOT, numbered("/a/name", i)) } else { r := fs_link(FS_ROOT, omg_cstr("/first"), 0, FS_ROOT, numbered("/b/name", i)) }
+        if r != 0 {
+            wrong("one more name", r)
+            break
+        }
+        i += 1
+    }
+    again()
+    loop i < LINKS_PER_FILE {
+        alloc r := fs_link(FS_ROOT, omg_cstr("/first"), 0, FS_ROOT, numbered("/b/name", i))
+        if r != 0 {
+            wrong("one more name", r)
+            break
+        }
+        i += 1
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+    }
+    sure(fs_link(FS_ROOT, omg_cstr("/first"), 0, FS_ROOT, omg_cstr("/one-more")) == 0 - EMLINK, "too many names", 0)
+    sure(fs_delete(FS_ROOT, omg_cstr("/first")) == 0, "delete the first name", 0)
+    alloc node := fs_find(FS_ROOT, omg_cstr("/a/name77"))
+    sure(fs_links(node) == LINKS_PER_FILE - 1, "how many names there are", fs_links(node))
+    check_counts()
+    detach()
+    attach()
+    i := 1
+    loop i < LINKS_PER_FILE {
+        if i != 777 {
+            alloc r := 0
+            if i < 1500 and (i & 1) != 0 { r := fs_delete(FS_ROOT, numbered("/a/name", i)) } else { r := fs_delete(FS_ROOT, numbered("/b/name", i)) }
+            if r != 0 {
+                wrong("a name cannot be deleted", i)
+                break
+            }
+        }
+        i += 1
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+    }
+    again()
+    sure(fs_read(FS_ROOT, omg_cstr("/a/name777"), back, 100) == 9, "the file with its last name", 0)
+    sure(__memcmp(back, omg_cstr("something"), 9) == 0, "what is in it", 0)
+    sure(fs_links(fs_find(FS_ROOT, omg_cstr("/a/name777"))) == 1, "how many names are left", 0)
+    fs_delete(FS_ROOT, omg_cstr("/a/name777"))
+    sure(fs_rmdir(FS_ROOT, omg_cstr("/a")) == 0 and fs_rmdir(FS_ROOT, omg_cstr("/b")) == 0, "the directories are not empty", 0)
+    again()
+    sure(free_now_on() == free, "how much is free afterwards", free_now_on() - free)
+    return detach()
+}
+
+# Until nothing more goes on the disk, and then all of it away again.
+proc special_full(blocks, bytes) {
+    doing := "a full disk"
+    run_nr := blocks
+    disk_of(blocks, 1)
+    alloc free := free_now_on()
+    alloc made := 0
+    alloc r := 0
+    loop r == 0 {
+        r := fs_write(FS_ROOT, numbered("/file", made), buf, bytes)
+        if r == 0 { made += 1 }
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+    }
+    sure(r == 0 - ENOSPC, "what a full disk says", r)
+    if bytes >= 4096 and blocks >= 500 { sure(made * ((bytes + 4095) >> 12) >= (free * 8) // 10, "how much of a disk can be used", made) }
+    # Still nothing for a directory after some tries, and nothing is half there.
+    alloc tries := 0
+    loop fs_mkdir(FS_ROOT, numbered("/dir", tries)) == 0 and tries < 20000 {
+        tries += 1
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+    }
+    sure(fs_mkdir(FS_ROOT, omg_cstr("/one-more")) == 0 - ENOSPC, "a directory on a full disk", tries)
+    check_counts()
+    detach()
+    if made + tries < SEEN_MOST - 2 { check_disk() }
+    attach()
+    alloc i := 0
+    loop i < tries {
+        r := fs_rmdir(FS_ROOT, numbered("/dir", i))
+        if r != 0 {
+            wrong("a directory cannot be removed from a full disk", r)
+            break
+        }
+        i += 1
+    }
+    i := 0
+    loop i < made {
+        alloc n := fs_read(FS_ROOT, numbered("/file", i), back, DATA_MOST)
+        if n != bytes or __memcmp(back, buf, bytes) != 0 { wrong("a file on a full disk", n) }
+        r := fs_delete(FS_ROOT, path1)
+        if r != 0 {
+            wrong("a file cannot be deleted from a full disk", r)
+            break
+        }
+        i += 1
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+    }
+    again()
+    sure(free_now_on() == free, "how much is free afterwards", free_now_on() - free)
+    return detach()
+}
+
+# A place of the disk that takes no writes. The change that comes to it is lost, whoever
+# made it hears of it, and the next ones find another place.
+proc special_refused() {
+    doing := "a bad place on the disk"
+    alloc run := 0
+    alloc lost := 0
+    loop run < 400 {
+        run_nr := run
+        disk_of(1500, 1)
+        sure(fs_write(FS_ROOT, omg_cstr("/before"), buf, 50000) == 0, "a file before it", 0)
+        # Not where everything has to go: the states and the descriptors.
+        alloc t := Tree(__peek64(fs_vol + V_TREE))
+        disk_bad := 24 + rnd(400)
+        loop disk_bad < t.desc_b + t.desc_blocks + 2 { disk_bad += 1 }
+        alloc i := 0
+        loop i < 40 {
+            alloc tries := 0
+            alloc r := -1
+            loop r != 0 and tries < 6 {
+                r := fs_write(FS_ROOT, numbered("/file", i), buf + i * 8, 12000)
+                if r != 0 { lost += 1 }
+                tidy()
+                tries += 1
+            }
+            if r != 0 {
+                wrong("a file cannot be written beside a bad place", r)
+                break
+            }
+            i += 1
+        }
+        i := 0
+        loop i < 40 {
+            alloc n := fs_read(FS_ROOT, numbered("/file", i), back, DATA_MOST)
+            if n != 12000 or __memcmp(back, buf + i * 8, 12000) != 0 { wrong("a file beside a bad place", i) }
+            i += 1
+        }
+        alloc n := fs_read(FS_ROOT, omg_cstr("/before"), back, DATA_MOST)
+        if n != 50000 or __memcmp(back, buf, 50000) != 0 { wrong("a file from before", n) }
+        check_counts()
+        detach()
+        check_disk()
+        disk_bad := -1
+        attach()
+        if fs_read(FS_ROOT, numbered("/file", 39), back, DATA_MOST) != 12000 { wrong("the last file after a restart", 0) }
+        detach()
+        run += 1
+    }
+    sure(lost > 50, "how many changes came to it", lost)
+    # One that takes nothing any more: this ends, and what was there can be read.
+    disk_of(1500, 1)
+    sure(fs_write(FS_ROOT, omg_cstr("/before"), buf, 50000) == 0, "a file before the end", 0)
+    disk_refuse := disk_calls + 1
+    disk_refuse_n := 1 << 40
+    sure(fs_write(FS_ROOT, omg_cstr("/after"), buf, 50000) < 0, "a file that cannot be written", 0)
+    disk_refuse := -1
+    tidy()
+    sure(fs_write(FS_ROOT, omg_cstr("/after"), buf, 50000) == 0 - EROFS, "after a disk that took nothing", 0)
+    alloc n := fs_read(FS_ROOT, omg_cstr("/before"), back, DATA_MOST)
+    sure(n == 50000 and __memcmp(back, buf, 50000) == 0, "a file from before the end", n)
+    return detach()
+}
+
+proc special_names() {
+    doing := "names"
+    disk_of(500, 1)
+    alloc c := 1
+    loop c < 256 {
+        # One of each byte alone, and as long as names can be.
+        if c != 47 {
+            __poke8(path1, 47)
+            __poke8(path1 + 1, c)
+            __poke8(path1 + 2, 0)
+            alloc want := 0
+            if c == 46 { want := 0 - EEXIST }
+            alloc r := fs_mkdir(FS_ROOT, path1)
+            sure(r == want, "a name of one byte", c)
+            __memset(path1 + 1, c, 255)
+            __poke8(path1 + 256, 0)
+            sure(fs_write(FS_ROOT, path1, buf, c) == 0, "a name of 255 bytes", c)
+            __poke8(path1 + 256, c)
+            __poke8(path1 + 257, 0)
+            sure(fs_write(FS_ROOT, path1, buf, c) == 0 - ENAMETOOLONG, "a name of 256 bytes", c)
+        }
+        c += 1
+    }
+    again()
+    c := 1
+    loop c < 256 {
+        if c != 47 {
+            __memset(path1 + 1, c, 255)
+            __poke8(path1 + 256, 0)
+            sure(fs_read(FS_ROOT, path1, back, 1000) == c, "the file with a long name", c)
+        }
+        c += 1
+    }
+    alloc l := List(fs_list(FS_ROOT))
+    sure(l.n == 507, "how many names there are", l.n)
+    names_free(l)
+    return detach()
+}
+
+proc no_disk(what) {
+    fs_vol := fs_mount_disk(disk_row, 0, disk_blocks * 8)
+    if fs_vol != 0 {
+        wrong(what, 0)
+        __poke64(fs_vols, fs_vol)
+        detach()
+    }
+    return 0
+}
+
+proc super_sum(b) {
+    __poke32(block_at(b) + 508, fs_sum(block_at(b), 508))
+    return 0
+}
+
+# Other versions, and damage where a disk begins. `kept` is a copy of the whole disk.
+proc special_versions() {
+    doing := "other versions"
+    disk_of(400, 1)
+    fs_write(FS_ROOT, omg_cstr("/file"), buf, 6000)
+    check_counts()
+    fs_mkdir(FS_ROOT, omg_cstr("/newest"))
+    check_counts()
+    detach()
+    alloc size := disk_blocks * FS_BLOCK
+    alloc kept := sys_mmap(size, -1, 0x22)
+    alloc now := sys_mmap(size, -1, 0x22)
+    __memcpy(kept, disk_mem, size)
+    alloc last := disk_blocks - 1
+    alloc i := 0
+    loop i < 12 {
+        run_nr := i
+        __memcpy(disk_mem, kept, size)
+        disk_n := 0
+        alloc how := 2                          # 0 = not at all, 1 = only for reading, 2 = as always
+        if i == 0 { how := 0  __memcpy(disk_mem, omg_cstr("OMGFS02"), 8) }
+        if i == 1 { how := 0  __memcpy(disk_mem, omg_cstr("OMGFS02"), 8)  super_sum(0) }
+        if i == 2 { how := 0  __poke64(disk_mem + Super.must_know, 1)  super_sum(0)  __memcpy(block_at(last), disk_mem, 4096) }
+        if i == 3 { how := 1  __poke64(disk_mem + Super.can_read, 1 << 40)  super_sum(0)  __memcpy(block_at(last), disk_mem, 4096) }
+        if i == 4 { how := 2  __poke64(disk_mem + Super.can_ignore, 1 << 63)  super_sum(0)  __memcpy(block_at(last), disk_mem, 4096) }
+        if i == 5 { how := 0  __poke32(disk_mem + Super.version, 4)  super_sum(0)  __memcpy(block_at(last), disk_mem, 4096) }
+        if i == 6 { __memset(disk_mem, 0, 4096) }
+        if i == 7 { how := 0  __memset(disk_mem, 0, 4096)  __poke8(block_at(last) + 100, 77) }
+        if i == 8 { __poke8(block_at(last) + 100, 77) }
+        if i == 9 { how := 0  __memset(block_at(1), 0, 8192) }
+        if i == 10 { how := 0  __memset(disk_mem, 0, size) }
+        if i == 11 { how := 0  __poke64(disk_mem + Super.blocks, disk_blocks + 1)  super_sum(0)  __memcpy(block_at(last), disk_mem, 4096) }
+        __memcpy(now, disk_mem, size)
+        if how == 0 {
+            no_disk("a disk that must not be used")
+        } else {
+            attach()
+            sure(fs_read(FS_ROOT, omg_cstr("/file"), back, 9000) == 6000, "a file on it", i)
+            alloc r := fs_mkdir(FS_ROOT, omg_cstr("/more"))
+            if how == 1 { sure(r == 0 - EROFS, "a disk that is only for reading", r) } else { sure(r == 0, "a disk that can be written to", r) }
+            if how == 2 { check_counts() }
+            detach()
+        }
+        if how != 2 { sure(__memcmp(disk_mem, now, size) == 0, "the disk was changed", i) }
+        i += 1
+    }
+    # Without the newest state there is the one before, only for reading.
+    __memcpy(disk_mem, kept, size)
+    alloc newest := 1 + (__peek64(block_at(2) + 8) > __peek64(block_at(1) + 8))
+    __poke8(block_at(newest) + 3000, 1)
+    attach()
+    sure(fs_find(FS_ROOT, omg_cstr("/file")) > 0, "what was there before the last commit", 0)
+    detach()
+    # A partition that is larger than what is on it.
+    __memcpy(disk_mem, kept, size)
+    fs_vol := fs_mount_disk(disk_row, 0, disk_blocks * 8 + 80)
+    sure(fs_vol != 0, "a partition that is larger", 0)
+    __poke64(fs_vols, fs_vol)
+    detach()
+    __syscall(11, kept, size, 0, 0, 0, 0)
+    __syscall(11, now, size, 0, 0, 0, 0)
+    return 0
+}
+
+# As large as disks can be. Memory is only there for what is written.
+proc special_large() {
+    doing := "large disks"
+    alloc i := 0
+    loop i < 2 {
+        run_nr := i
+        if i == 0 { disk_of(1 << 26, 0) } else { disk_of(DESC_BLOCKS_MOST * GROUPS_IN_BLOCK * GROUP_BLOCKS, 0) }
+        alloc free := free_now_on()
+        alloc k := 0
+        loop k < 300 {
+            sure(fs_write(FS_ROOT, numbered("/file", k), buf, 100 + k * 100) == 0, "a file cannot be written", k)
+            k += 1
+        }
+        if i == 0 { again() } else {
+            check_counts()
+            detach()
+            attach()
+        }
+        k := 0
+        loop k < 300 {
+            sure(fs_read(FS_ROOT, numbered("/file", k), back, DATA_MOST) == 100 + k * 100, "a file on a large disk", k)
+            sure(fs_delete(FS_ROOT, path1) == 0, "a file cannot be deleted", k)
+            k += 1
+        }
+        check_counts()
+        sure(free_now_on() == free, "how much is free afterwards", free_now_on() - free)
+        detach()
+        i += 1
+    }
+    return 0
+}
+
+proc special(name) {
+    fill(buf, DATA_MOST)
+    alloc all := cstr_len(name) == 0
+    if all or cstr_eq_omg(name, "hash") { special_hash() }
+    if all or cstr_eq_omg(name, "sizes") { special_sizes() }
+    if all or cstr_eq_omg(name, "holes") { special_holes() }
+    if all or cstr_eq_omg(name, "links") { special_links() }
+    if all or cstr_eq_omg(name, "full") {
+        special_full(64, 4096)
+        special_full(100, 100)
+        special_full(500, 1024)
+        special_full(2000, 12000)
+        special_full(3000, 1)
+        special_full(40000, DATA_MOST)
+    }
+    if all or cstr_eq_omg(name, "refused") { special_refused() }
+    if all or cstr_eq_omg(name, "names") { special_names() }
+    if all or cstr_eq_omg(name, "versions") { special_versions() }
+    if all or cstr_eq_omg(name, "large") { special_large() }
+    return put("the special cases are done\n")
+}
+
+# === A Filesystem from Elsewhere ============================================
+
+# A line for each name below a directory: the path, the type, the mode, the size, how many
+# names it has, and the checksum of what is in it.
+proc list_all(dir, path, n) {
+    alloc l := List(fs_list(dir))
+    if l == 0 { die("a directory cannot be read") }
+    alloc i := 0
+    loop i < l.n {
+        alloc node := names_node(l, i)
+        alloc text := names_text(l, i)
+        alloc len := cstr_len(text)
+        if n + len + 2 > 4096 { die("a path is too long") }
+        __poke8(path + n, 47)
+        __memcpy(path + n + 1, text, len + 1)
+        alloc kind := fs_node_kind(node)
+        alloc size := 0
+        alloc sum := 0
+        if kind != ENT_DIR {
+            alloc f := of_get(fs_vol, node & NODE_MASK)
+            if f < 0 { die("a file cannot be opened") }
+            size := __peek64(f + OF_LEN)
+            if size > DATA_MOST { die("a file is too large for this") }
+            if of_move(f, 0, 0, back, size, OF_READ, 0) != size { die("a file cannot be read") }
+            sum := fs_sum(back, size)
+            of_put(f)
+        }
+        write(path, cstr_len(path))
+        alloc k := 0
+        loop k < 5 {
+            put(" ")
+            if k == 0 { put_int(kind) }
+            if k == 1 { put_int(fs_mode(node) & 0xFFF) }
+            if k == 2 { put_int(size) }
+            if k == 3 { put_int(fs_links(node)) }
+            if k == 4 { put_int(sum) }
+            k += 1
+        }
+        put("\n")
+        if kind == ENT_DIR { list_all(node, path, n + len + 1) }
+        i += 1
+    }
+    return names_free(l)
+}
+
+proc run_look(path) {
+    doing := "look at an image"
+    alloc fd := __syscall(2, path, 0, 0, 0, 0, 0)
+    if fd < 0 { die("there is no such image") }
+    disk_blocks := __syscall(8, fd, 0, 2, 0, 0, 0) >> 12
+    disk_mem := sys_mmap(disk_blocks * FS_BLOCK, fd, 2)
+    __poke64(disk_row + DK_SECTORS, disk_blocks * 8)
+    check_disk()
+    attach()
+    list_all(FS_ROOT, kcalloc(4200), 0)
+    fs_settle(fs_vol)
+    return 0
+}
+
+# === Speed ==================================================================
+
+alloc speed_from       := 0
+alloc speed_calls      := 0
+alloc speed_writes     := 0
+
+proc speed_begin() {
+    disk_n := 0
+    speed_calls := disk_calls
+    speed_writes := disk_writes
+    speed_from := cpu_time()
+    return 0
+}
+
+proc speed_end(what, n, unit) {
+    alloc took := cpu_time() - speed_from
+    put(what)
+    put(": ")
+    put_int(took // n)
+    put(" ns each, ")
+    put_int((disk_calls - speed_calls) * 1000 // n)
+    put(" calls of the disk and ")
+    put_int((disk_writes - speed_writes) * 1000 // n)
+    put(" sectors written for 1000 ")
+    return put(unit)
+}
+
+proc speed_path(i) {
+    numbered("/dir", i // 100)
+    alloc n := cstr_len(path1)
+    __memcpy(path2, path1, n)
+    numbered("/some-file-", i)
+    __memcpy(path2 + n, path1, cstr_len(path1) + 1)
+    return path2
+}
+
+proc speed_rest() {
+    disk_n := 0
+    fs_settle(fs_vol)
+    detach()
+    return attach()
+}
+
+proc run_speed(files) {
+    disk_of(1 << 19, 0)
+    fill(buf, DATA_MOST)
+    alloc i := 0
+    speed_begin()
+    loop i * 100 < files {
+        fs_mkdir(FS_ROOT, numbered("/dir", i))
+        i += 1
+    }
+    i := 0
+    loop i < files {
+        alloc f := of_open(FS_ROOT, speed_path(i), O_NEW)
+        of_move(f, 0, 0, buf, 200 + i % 4 * 2000, OF_WRITE, 0)
+        of_put(f)
+        if i % 1000 == 999 { fs_sync_volume(fs_vol) }
+        i += 1
+    }
+    fs_sync_volume(fs_vol)
+    speed_end("make files of 200 to 6200 bytes", files, "files\n")
+    speed_rest()
+    speed_begin()
+    i := 0
+    loop i < files {
+        fs_find(FS_ROOT, speed_path(__umod(mix(5, i), files)))
+        i += 1
+    }
+    speed_end("find them by chance", files, "files\n")
+    speed_begin()
+    i := 0
+    loop i < files {
+        fs_find(FS_ROOT, speed_path(__umod(mix(5, i), files)))
+        i += 1
+    }
+    speed_end("once more", files, "files\n")
+    speed_rest()
+    speed_begin()
+    i := 0
+    loop i * 100 < files {
+        names_free(fs_list(fs_find(FS_ROOT, numbered("/dir", i))))
+        i += 1
+    }
+    speed_end("list all directories", files, "names\n")
+    speed_rest()
+    speed_begin()
+    i := 0
+    loop i < files {
+        fs_read(FS_ROOT, speed_path(i), back, DATA_MOST)
+        i += 1
+    }
+    speed_end("read all files", files, "files\n")
+    speed_begin()
+    i := 0
+    loop i < files {
+        fs_delete(FS_ROOT, speed_path(i))
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+        i += 1
+    }
+    fs_settle(fs_vol)
+    speed_end("delete them", files, "files\n")
+    alloc blocks := 32768
+    alloc f := of_open(FS_ROOT, omg_cstr("/large"), O_NEW)
+    speed_begin()
+    i := 0
+    loop i < blocks {
+        of_move(f, i * 4096, 0, buf + (i & 511) * 4096, 65536, OF_WRITE, 0)
+        if disk_n > CACHE_MAX >> 1 { disk_n := 0 }
+        i += 16
+    }
+    of_sync(f)
+    speed_end("write a file of 128 MiB", blocks, "blocks\n")
+    of_put(f)
+    speed_rest()
+    f := of_open(FS_ROOT, omg_cstr("/large"), 0)
+    speed_begin()
+    i := 0
+    loop i < blocks {
+        of_move(f, i * 4096, 0, back, 65536, OF_READ, 0)
+        i += 16
+    }
+    speed_end("read it", blocks, "blocks\n")
+    speed_begin()
+    i := 0
+    loop i < 4000 {
+        of_move(f, __umod(mix(9, i), blocks) * 4096, 0, buf, 4096, OF_WRITE, 0)
+        if i % 10 == 9 { of_sync(f) }
+        i += 1
+    }
+    speed_end("write blocks by chance, with a sync for ten", 4000, "blocks\n")
+    of_put(f)
+    return detach()
+}
+
+proc number(p) {
+    alloc n := 0
+    loop __peek8(p) >= 48 and __peek8(p) <= 57 {
+        n := n * 10 + __peek8(p) - 48
+        p += 1
+    }
+    return n
+}
+
+proc main(stack) {
+    alloc args := stack + 8
+    alloc count := __peek64(stack)
+    if count < 2 { die("usage: see the start of tests/os/files.omg") }
+    alloc what := __peek8(__peek64(args + 8))
+    alloc changes_most := 0
+    fenced := what == 104
+    disk_blocks := 20000
+    if count > 4 {
+        seed := number(__peek64(args + 16)) * 0x9E3779B97F4A7C1 + 1
+        changes_most := number(__peek64(args + 24))
+        disk_blocks := number(__peek64(args + 32))
+    }
+    if what == 114 and count > 5 {
+        image_fd := __syscall(2, __peek64(args + 40), 0x242, 0x1A4, 0, 0, 0)
+        if image_fd < 0 { die("the image cannot be made") }
+        __syscall(77, image_fd, disk_blocks * FS_BLOCK, 0, 0, 0, 0)
+        disk_mem := sys_mmap(disk_blocks * FS_BLOCK, image_fd, 1)
+    } else {
+        disk_mem := sys_mmap(disk_blocks * FS_BLOCK, -1, 0x22)
+    }
+    disk_old := sys_mmap(CACHE_MAX * 512, -1, 0x22)
+    disk_list := sys_mmap(CACHE_MAX * 8, -1, 0x22)
+    disk_row := kcalloc(256)
+    __poke64(disk_row + DK_KIND, DISK_USB)
+    __poke64(disk_row + DK_SECTORS, disk_blocks * 8)
+    things := sys_mmap(THINGS * __sizeof(Thing), -1, 0x22)
+    called := sys_mmap(NAMES * __sizeof(Called), -1, 0x22)
+    buf := sys_mmap(DATA_MOST + 8192, -1, 0x22)
+    back := sys_mmap(DATA_MOST + 8192, -1, 0x22)
+    path1 := sys_mmap(8192, -1, 0x22)
+    path2 := sys_mmap(8192, -1, 0x22)
+    new_text := kcalloc(300)
+    states := kcalloc(STATES * 8)
+    look_used := sys_mmap(disk_blocks, -1, 0x22)
+    look_seen := sys_mmap(SEEN_MOST * __sizeof(Seen), -1, 0x22)
+    tree_blocks := sys_mmap(SEEN_MOST * 8, -1, 0x22)
+    pairs := sys_mmap(PAIRS_MOST * __sizeof(Pair), -1, 0x22)
+    if __syscall(9, 1 + AS_FILES, 4096, 3, 0x32, -1, 0) != 1 + AS_FILES { die("no room for a word") }
+    # What is made only once.
+    fs_init()
+    tree_prepare(__peek64(fs_vol + V_TREE))
+    fs_close_volume(fs_vol)
+    fs_vol := 0
+    start_heap := heap_out
+    start_pages := pages_out
+    fs_quiet := 1
+    if count > 6 { run_first := number(__peek64(args + 48)) }
+    loud := count > 7
+    if what == 114 { run_random(changes_most) }
+    if what == 99 {
+        small_only := 1
+        run_cut(changes_most, number(__peek64(args + 40)))
+    }
+    if what == 101 {
+        small_only := 1
+        run_errors(changes_most, number(__peek64(args + 40)))
+    }
+    if what == 115 and __peek8(__peek64(args + 8) + 2) == 101 and __peek8(__peek64(args + 8) + 3) == 101 {
+        alloc files := 20000
+        if count > 2 { files := number(__peek64(args + 16)) }
+        run_speed(files)
+        return bad != 0
+    }
+    if what == 115 {
+        alloc name := omg_cstr("")
+        if count > 2 { name := __peek64(args + 16) }
+        special(name)
+    }
+    if what == 108 { run_look(__peek64(args + 16)) }
+    if what == 104 { run_hostile(changes_most, number(__peek64(args + 40))) }
+    if what == 109 { run_memory(changes_most, number(__peek64(args + 40))) }
+    return bad != 0
+}
