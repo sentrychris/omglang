@@ -1,0 +1,455 @@
+;;;omg
+
+# tools/apps/files/apart.omg
+#
+# Long work in a process of its own. A stick that is slow and a computer that has gone away
+# keep everybody waiting who reads or writes there, and a window that waits is taken for one
+# that hangs. So the same program is started once more ("--work", which serve() answers) and
+# does it, while the window asks from time to time how far it is:
+#
+#     alloc job := apart.Job(helper, "copy", ops, the_bin)       # like jobs.Job
+#     alloc s := apart.Search(helper, "/home/ada", "letter", o)  # like search.Search
+#     alloc c := apart.Count(helper, paths)                      # like jobs.Count
+#
+# `helper` is what own.again() gives. Without one, or when it cannot be started, the same is
+# done here, a little in each step(). pace() says how many milliseconds to let pass before the
+# next step; 0 when that step does some of the work.
+#
+# Each side writes lines of JSON. When the window goes, however it goes, its end of the pipe is
+# closed: the other process then takes away what is unfinished, and ends.
+
+import "std/json" as json
+import "../../ui/core.omg" as core
+import "bin.omg" as bins
+import "jobs.omg" as jobs
+import "search.omg" as searching
+import "sys.omg" as sys
+
+alloc NEWS := 60                   # ms from one message to the next
+alloc PIECE := 40                  # ms of work in between
+alloc QUICK := 250                 # ms in which most of what people do is done
+alloc PATIENT := 5000              # ms that one waits for somebody who was told to stop
+
+# say: "the program that did this has ended in the middle of it", "this disk does not answer, so nobody knows how far it got"
+
+# --- the pipe --------------------------------------------------------------------------------
+
+class Wire {
+    proc init(from, to) {
+        self.from := from
+        self.to := to
+        self.parts := []               # the beginning of a line
+        self.lines := []
+        self.gone := false             # nobody is at the other end any more
+    }
+    proc say(m) {
+        if self.gone { return none }
+        alloc b := string_bytes(json.stringify(m) + "\n")
+        alloc sent := 0
+        try { loop sent < length(b) { sent += tcp_write(self.to, b, sent) } } except e { self.gone := true }
+        return none
+    }
+    # The next message, or none when there is none within `ms`; negative: wait for it.
+    proc hear(ms) {
+        loop length(self.lines) == 0 and not self.gone {
+            if length(tcp_poll([self.from], [], ms)[0]) == 0 { return none }
+            alloc b := to_bytes([])
+            try { b := tcp_read(self.from, 65536) } except e { }
+            if length(b) == 0 {
+                self.gone := true
+                break
+            }
+            alloc begin := 0
+            for i, c in b {
+                if c != 10 { continue }
+                append(self.parts, b[begin:i])
+                append(self.lines, joined(self.parts))
+                self.parts := []
+                begin := i + 1
+            }
+            if begin < length(b) { append(self.parts, b[begin:]) }
+        }
+        if length(self.lines) == 0 { return none }
+        alloc line := self.lines[0]
+        self.lines := self.lines[1:]
+        try { return json.parse(bytes_to_string(line)) } except e { self.gone := true }        # this is somebody else
+        return none
+    }
+}
+proc joined(parts) {
+    if length(parts) == 1 { return parts[0] }
+    alloc size := 0
+    for p in parts { size += length(p) }
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for p in parts {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return out
+}
+
+# --- the process that works ------------------------------------------------------------------
+
+# False when the program was started for something else.
+proc serve(args) {
+    if length(args) != 2 or args[1] != "--work" { return false }
+    # without this it would end in the middle of a file when the window goes
+    if not sys.windows[0] { signal_action("PIPE", "ignore") }
+    alloc wire := Wire(file_open("/dev/stdin", "rb"), file_open("/dev/stdout", "wb"))
+    wire.say({kind: "here"})
+    alloc m := wire.hear(-1)
+    if m == none { return true }
+    match m.do {
+        case "job" { _job(wire, m) }
+        case "search" { _search(wire, m) }
+        case "count" { _count(wire, m) }
+    }
+    return true
+}
+
+proc _job(wire, m) {
+    alloc bin := bins.Bin(m.bin.home)
+    bin.disks := m.bin.disks
+    bin.user := m.bin.user
+    bin.used := m.bin.used
+    alloc job := jobs.Job(m.kind, m.ops, bin)
+    alloc told := clock_ms()
+    alloc known := 0                   # so much of `did` has been told
+    proc tell() {
+        told := clock_ms()
+        alloc n := length(job.did)
+        wire.say({
+            kind: "at", planning: job.planning, files: job.files, files_done: job.files_done, size: job.size, size_done: job.size_done, part: job.part(), now: job.now,
+            temp: job.busy == none ? "" : job.busy.temp, did: job.did[known:]
+        })
+        known := n
+        return none
+    }
+    loop job.step(PIECE) {
+        alloc q := job.question
+        if q != none {
+            tell()
+            alloc asks := {**q}
+            asks.task := none
+            wire.say({kind: "question", question: asks})
+        }
+        alloc more := wire.hear(q == none ? 0 : -1)
+        if more == none and wire.gone or more != none and more.do == "stop" {
+            job.stop()
+        } elif more != none and more.do == "answer" { job.answer(more.how, more.all) }
+        if clock_ms() - told >= NEWS { tell() }
+    }
+    tell()
+    return wire.say({kind: "over", stopped: job.stopped, skipped: job.skipped, errors: job.errors, did: job.did, results: job.results, used: bin.used})
+}
+
+proc _search(wire, m) {
+    alloc s := searching.Search(m.folder, m.text, m.o)
+    alloc told := 0
+    alloc more := true
+    loop more and not wire.gone {
+        more := s.step(NEWS)
+        wire.hear(0)
+        alloc new := []
+        for i in told..length(s.found) {
+            alloc p := s.found[i]
+            append(new, [p, sys.look(p), sys.look_through(p)])
+        }
+        told := length(s.found)
+        wire.say({kind: "found", found: new, looked: s.looked, full: s.full, over: not more})
+    }
+    return none
+}
+
+proc _count(wire, m) {
+    alloc c := jobs.Count(m.paths)
+    alloc more := true
+    loop more and not wire.gone {
+        more := c.step(NEWS)
+        wire.hear(0)
+        wire.say({kind: "count", files: c.files, folders: c.folders, size: c.size, over: not more})
+    }
+    return none
+}
+
+# --- the window's side -----------------------------------------------------------------------
+
+# Processes that nobody listens to any more. One that waits for its disk ends only with that.
+alloc left := [[]]
+proc reap(more) {
+    left[0] := [p for p in [*left[0], *more] if process_wait(p, 0) == none]
+    return none
+}
+
+class Apart {
+    alloc over := false
+    alloc p := none
+    alloc wire := none
+    alloc local := none                # what does the work when no other process does
+    alloc began := -1
+    alloc heard := 0                   # when the last message came
+    alloc is_there := false            # the other process has begun to listen
+
+    proc init(helper, task) {
+        self.helper := helper
+        self.task := task              # the first message
+    }
+    # For those who extend this: here(), what does it without another process; take(m), a message
+    # that is no other's; see(local), how far that is; broken(), the other has ended too early.
+
+    proc pace() {
+        if self.local != none or self.helper == none { return 0 }
+        return self.began < 0 or clock_ms() - self.began < QUICK ? 4 : 25
+    }
+    proc start() {
+        self.began := clock_ms()
+        reap([])
+        if self.helper != none {
+            try {
+                self.p := process_start([*self.helper, "--work"], {stdin: "pipe", stdout: "pipe", stderr: "null", group: true})
+                self.wire := Wire(self.p.stdout, self.p.stdin)
+            } except e { }
+        }
+        if self.p == none { self.local := self.here() }
+        return none
+    }
+    # Go on for up to `ms`. False when it is over.
+    proc step(ms) {
+        if self.over { return false }
+        if self.began < 0 { self.start() }
+        alloc until := clock_ms() + ms
+        loop not self.over and self.local == none {
+            alloc rest := until - clock_ms()
+            alloc m := self.wire.hear(rest < 0 ? 0 : rest)
+            if m != none {
+                self.heard := clock_ms()
+                if m.kind == "here" {
+                    self.is_there := true
+                    self.wire.say(self.task)
+                } else {
+                    self.take(m)
+                    if self.waits() { break }
+                }
+            } elif self.wire.gone {
+                self.end()
+                # nothing has been done yet when it did not even begin
+                if self.is_there { self.broken() } else { self.local := self.here() }
+            } else {
+                self.silent()
+                return not self.over
+            }
+        }
+        if self.local != none and not self.over {
+            alloc more := self.local.step(ms)
+            self.see(self.local)
+            self.over := not more
+        }
+        return not self.over
+    }
+    # Is it for somebody else to do something now?
+    proc waits() { return false }
+    proc silent() { return none }
+    # Do not listen to the other process any more.
+    proc end() {
+        alloc p := self.p
+        self.p := none
+        if p == none { return none }
+        tcp_close(p.stdin)
+        tcp_close(p.stdout)
+        return reap([p.process])
+    }
+    proc stop() {
+        if self.p != none { process_kill(self.p.pid, true) }
+        self.over := true
+        return self.end()
+    }
+}
+
+class Job extends Apart {
+    alloc question := none
+    alloc stopped := false
+    alloc skipped := 0
+    alloc planning := false
+    alloc now := ""
+    alloc files := 0
+    alloc files_done := 0
+    alloc size := 0
+    alloc size_done := 0
+    alloc temp := ""                   # an unfinished file
+    alloc stopping := -1               # since when it is to stop
+    alloc patient := PATIENT
+    alloc far := 0
+
+    proc init(helper, kind, ops, bin) {
+        super.init(helper, {do: "job", kind: kind, ops: ops, bin: {home: bin.home, disks: bin.disks, user: bin.user, used: bin.used}})
+        self.kind := kind
+        self.bin := bin
+        self.errors := []
+        self.did := []
+        self.results := []
+    }
+    proc here() { return jobs.Job(self.kind, self.task.ops, self.bin) }
+    proc see(j) {
+        self.question := j.question
+        self.stopped := j.stopped
+        self.skipped := j.skipped
+        self.errors := j.errors
+        self.did := j.did
+        self.results := j.results
+        return self.see_how_far(j, j.part())
+    }
+    proc see_how_far(j, part) {
+        self.planning := j.planning
+        self.now := j.now
+        self.files := j.files
+        self.files_done := j.files_done
+        self.size := j.size
+        self.size_done := j.size_done
+        self.far := part
+        return none
+    }
+    proc part() { return self.far }
+
+    proc take(m) {
+        match m.kind {
+            case "at" {
+                self.see_how_far(m, m.part)
+                self.temp := m.temp
+                for d in m.did { append(self.did, d) }
+            }
+            case "question" { if self.stopping < 0 { self.question := m.question } }
+            case "over" {
+                self.stopped := m.stopped
+                self.skipped := m.skipped
+                self.errors := m.errors
+                self.did := m.did
+                self.results := m.results
+                for folder, top in m.used { self.bin.used[folder] := top }
+                self.over := true
+                self.end()
+            }
+        }
+        return none
+    }
+    proc waits() { return self.question != none }
+    proc answer(how, all) {
+        if self.question == none { return none }
+        self.question := none
+        if self.local != none {
+            self.local.answer(how, all)
+            return self.see(self.local)
+        }
+        return how == "stop" ? self.stop() : self.wire.say({do: "answer", how: how, all: all})
+    }
+    # Leave it at what has been done so far. What is unfinished goes away in the next steps.
+    proc stop() {
+        if self.over or self.stopping >= 0 { return none }
+        self.question := none
+        if self.local != none {
+            self.local.stop()
+            self.see(self.local)
+            self.over := self.local.over
+            return none
+        }
+        if not self.is_there {             # it does not know yet what to do
+            self.stopped := true
+            return super.stop()
+        }
+        self.stopping := clock_ms()
+        return self.wire.say({do: "stop"})
+    }
+    proc silent() {
+        if self.stopping < 0 or clock_ms() - core.most_of(self.stopping, self.heard) < self.patient { return none }
+        # it cleans up and ends by itself when its disk lets it
+        self.end()
+        self.give_up("this disk does not answer, so nobody knows how far it got")
+        return none
+    }
+    proc broken() {
+        if self.temp != "" and sys.there(self.temp) { try { file_remove(self.temp) } except e { } }
+        return self.give_up("the program that did this has ended in the middle of it")
+    }
+    proc give_up(why) {
+        append(self.errors, {path: self.now, why: why, op: none})
+        self.stopped := self.stopping >= 0
+        self.over := true
+        return none
+    }
+    # The window goes and nobody asks any more.
+    proc leave() {
+        self.stop()
+        if self.began >= 0 and self.local == none { self.step(300) }
+        loop self.local != none and self.step(1000) { }
+        self.over := true
+        return self.end()
+    }
+}
+
+class Search extends Apart {
+    alloc full := false
+    alloc looked := 0
+
+    # `o`: hidden, inside, as in search.omg.
+    proc init(helper, folder, text, o) {
+        super.init(helper, {do: "search", folder: folder, text: text, o: o})
+        self.found := []
+        self.known := {}               # path -> what was seen there: [look(), look_through()]
+        self.told := 0
+    }
+    proc here() { return searching.Search(self.task.folder, self.task.text, self.task.o) }
+    proc see(s) {
+        for i in self.told..length(s.found) { append(self.found, s.found[i]) }
+        self.told := length(s.found)
+        self.full := s.full
+        self.looked := s.looked
+        return none
+    }
+    proc take(m) {
+        for [p, look, end] in m.found {
+            append(self.found, p)
+            self.known[p] := [look, end]
+        }
+        self.full := m.full
+        self.looked := m.looked
+        self.over := m.over
+        return self.over ? self.end() : none
+    }
+    # These things have changed: what was seen of them holds no longer.
+    proc forget(did) {
+        for d in did {
+            for k in ["from", "to", "path"] { if has_key(d, k) and has_key(self.known, d[k]) { dict_delete(self.known, d[k]) } }
+            if d.did == "binned" and has_key(self.known, d.entry.path) { dict_delete(self.known, d.entry.path) }
+        }
+        return none
+    }
+    # What was found remains.
+    proc broken() {
+        self.over := true
+        return none
+    }
+}
+
+class Count extends Apart {
+    alloc files := 0
+    alloc folders := 0
+    alloc size := 0
+
+    proc init(helper, paths) { super.init(helper, {do: "count", paths: paths}) }
+    proc here() { return jobs.Count(self.task.paths) }
+    proc see(c) {
+        self.files := c.files
+        self.folders := c.folders
+        self.size := c.size
+        return none
+    }
+    proc take(m) {
+        self.see(m)
+        self.over := m.over
+        return self.over ? self.end() : none
+    }
+    proc broken() {
+        self.over := true
+        return none
+    }
+}

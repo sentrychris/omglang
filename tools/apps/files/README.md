@@ -30,10 +30,17 @@ server; that was never tried.
 - Moving to another disk is copying and deleting. The original goes only
   when all of it has been copied, and only what has not changed since.
 - Closing the window stops what is going on: what has been copied or
-  moved by then stays, and the file in hand is left alone.
+  moved by then stays, and the file in hand is left alone. It is the
+  same when the window ends in another way.
 - A link is copied as a link that says the same, and what it leads to is
   never copied through it or deleted with it. Copies keep the times and
   the rights of the originals.
+
+A second process does all of this (`apart.omg`), and the searching too.
+A stick that is slow, or a disk that does not answer any more, makes the
+panel at the bottom stand still, but not the window. When *Stop* has no
+answer after five seconds, the window goes on without: the other process
+cleans up as soon as the disk lets it.
 
 The bin is the one of the other Linux desktops
 (`~/.local/share/Trash`, and `.Trash-1000` on other disks for the user
@@ -108,11 +115,9 @@ Those that are open below `/net` ([`tools/folders`](../../folders/README.md)) st
 and "Network folders..." in the menu Go opens the window that opens and closes them. They work
 like any other folder, with one difference: the computer behind them may be slow or gone. So
 what is in one is found out by a second process (`far.omg`), and the window never waits for it.
-After five seconds without an answer it says so, and goes on trying.
-
-This holds for looking at them. Copying, throwing away and searching there still happen in the
-window, and stop it for as long as the other computer takes, at most 20 seconds at a time.
-A file that is thrown away goes to a bin in that folder, as on every other disk.
+After five seconds without an answer it says so, and goes on trying. The one thing for which it
+can still have to wait, up to 20 seconds, is the last step of an archive that is unpacked or made
+there. A file that is thrown away goes to a bin in that folder, as on every other disk.
 
 ## What opens a file
 
@@ -160,6 +165,7 @@ another disk, all of it stays where it was, beside the copy.
 | `manager.omg` | the window: places, menus, going about, what is done on which key |
 | `listing.omg` | the table of files |
 | `far.omg` | what is in a folder of another computer, by a second process |
+| `apart.omg` | jobs, searches and counting in a second process, and what the window does when that one stands still |
 | `ask.omg` | the questions: a name, something in the way, which program |
 | `jobs.omg` | copying, moving, throwing away and deleting, in small pieces, and taking them back |
 | `archive.omg` | unpacking and compressing, by a second process |
