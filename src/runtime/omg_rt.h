@@ -97,6 +97,7 @@
 #include <signal.h>
 #include <sys/resource.h> /* getrlimit / setrlimit for the stack guard */
 #ifdef __APPLE__
+#include <pthread.h>      /* pthread_get_stacksize_np, for the same */
 #include <sys/param.h>
 #include <sys/mount.h>    /* statfs */
 #else
@@ -667,8 +668,10 @@ OMG_NORETURN static void omg_panicf(const char *prefix, const char *fmt, ...) {
  * On Linux the main thread's stack grows on demand up to the soft
  * RLIMIT_STACK *currently* in force, so omg_stack_init first raises a
  * small soft limit to 64 MiB (the size of the thread the Rust VM runs
- * on) to allow deeper recursion. Elsewhere the size is fixed when the
- * process starts, so the limit is used as found.
+ * on) to allow deeper recursion. On macOS the size is written into the
+ * executable, where `omg --build` asks the linker for 64 MiB as well; the
+ * limit says nothing about it, so the system is asked. Elsewhere the size
+ * is fixed when the process starts, and the limit is used as found.
  *
  * On Windows a thread's stack is reserved in one piece when the thread
  * is created, so the runtime asks the system where that reservation
@@ -704,6 +707,10 @@ static void omg_stack_init(void *base) {
         if (rl.rlim_cur == RLIM_INFINITY) size = (size_t)256 * 1024 * 1024;
         else size = (size_t)rl.rlim_cur;
     }
+#ifdef __APPLE__
+    size_t whole = pthread_get_stacksize_np(pthread_self());
+    if (whole > 0) size = whole;
+#endif
     /* Keep room for the environment block above main's frame and for
      * the frames that format and report the error. */
     size_t reserve = size >= (size_t)4 * 1024 * 1024 ? (size_t)1024 * 1024 : size / 4;
@@ -9505,6 +9512,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "time_ms") == 0)           return omg_builtin_time_ms();
         if (strcmp(n, "executable_path") == 0)   return omg_builtin_executable_path();
         if (strcmp(n, "fork") == 0)              return omg_builtin_fork();
+        if (strcmp(n, "tcp_pair") == 0)          return omg_builtin_tcp_pair();
         if (strcmp(n, "interrupted") == 0)       return omg_builtin_interrupted();
     }
     if (argc == 1) {

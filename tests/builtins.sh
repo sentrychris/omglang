@@ -1677,3 +1677,10 @@ ValueError
 ValueError
 TypeError
 TypeError" yes "$TMPDIR_TEST/mv_a.txt" "$TMPDIR_TEST/mv_b.txt" "$TMPDIR_TEST/mv_c.txt"
+
+section "Every builtin can be called by its name"
+
+# call_builtin is how the interpreter reaches them, and each runtime has a
+# table of its own for it. What is missing there is missing in `omg --vm`
+# where omg was built with that runtime.
+assert_stdout "the compiler's builtins are in the tables of all three runtimes" "true" "$OMG_NATIVE" tests/lists/builtins.omg

@@ -77,6 +77,10 @@ else
     EXE=
     CC_CANDIDATES="cc"
     LINK_FLAGS="-lm -ldl"
+    # The same stack as `omg --build` asks for there.
+    if [ "$(uname -s)" = Darwin ]; then
+        LINK_FLAGS="$LINK_FLAGS -Wl,-stack_size,0x4000000"
+    fi
 fi
 OMG_BIN="$BIN_DIR/omg$EXE"
 RUST_OMG="rust/target/release/omg$EXE"

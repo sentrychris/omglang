@@ -16,7 +16,7 @@ and so behaves like the x86-64 column. Two things differ:
 | Behaviour | VM | x86-64 | C | JavaScript |
 | --------- | -- | ------ | - | ---------- |
 | `module_file` | path | path | path | `""` (use `args[0]`) |
-| Recursion depth | 1,048,576 calls | one to two million small frames | about 800,000 small frames on Linux (fewer on macOS, whose stack is 8 MB) | engine's limit (about 4,000) |
+| Recursion depth | 1,048,576 calls | one to two million small frames | about 800,000 small frames | engine's limit (about 4,000) |
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | no |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
