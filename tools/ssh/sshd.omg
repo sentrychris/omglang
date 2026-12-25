@@ -1,0 +1,261 @@
+;;;omg
+
+# sshd: lets people in from other computers, for ssh, scp and sftp.
+#
+# It listens, and has a process of its own for each connection (lib/server.omg). The
+# settings are in /etc/ssh/sshd_config, with the words of OpenSSH; one that is not
+# known here is a mistake, so that nobody relies on something that is not done.
+
+import "../lib/users.omg" as users
+import "../unix/lib/cmd.omg" as cmd
+import "lib/config.omg" as config
+import "lib/forward.omg" as forward
+import "lib/keys.omg" as keys
+import "lib/known.omg" as known
+import "lib/server.omg" as server
+
+cmd.st.usage := "[-t] [-p PORT] [-f FILE] [-h HOSTKEY]... [-o 'WORD=VALUE']...\n\n-t only looks whether the settings make sense."
+
+alloc WORDS := {
+    port: "22", listenaddress: "", hostkey: "/etc/ssh/ssh_host_ed25519_key", permitrootlogin: "prohibit-password", passwordauthentication: "yes",
+    pubkeyauthentication: "yes", authorizedkeysfile: ".ssh/authorized_keys", strictmodes: "yes", maxauthtries: "6", logingracetime: "60",
+    allowtcpforwarding: "yes", gatewayports: "no", clientaliveinterval: "300", maxstartups: "10", allowusers: "", denyusers: "", allowgroups: "",
+    denygroups: "", persourcepenalties: "yes", banner: "none", forcecommand: "none", subsystem: "sftp internal-sftp"
+}
+alloc MANY := ["port", "listenaddress", "hostkey"]
+# These say what is so here anyway.
+alloc FIXED := {permitemptypasswords: ["no"], x11forwarding: ["no"], usepam: ["no"], kbdinteractiveauthentication: ["no"], allowagentforwarding: ["no"],
+    compression: ["no"], printmotd: ["no"], permittunnel: ["no"], usedns: ["no"], hostbasedauthentication: ["no"], permituserenvironment: ["no"],
+    printlastlog: ["no"]}
+
+alloc st := {children: [], bad: {}, stop: false}
+
+proc main() {
+    if length(args) == 4 and args[1] == "--join" { return server.join(args[2], int(args[3])) }
+    alloc o := cmd.options("tDdep:f:h:o:|H", {help: "H"})
+    if o.H > 0 { cmd.help() }
+    if length(o.rest) > 0 { cmd.bad_usage(f"what is {o.rest[0]} for?") }
+    alloc s := settings(o)
+    if o.t > 0 { return none }
+    alloc listeners := listen(s)
+    signal_action("TERM", "count")
+    signal_action("INT", "count")
+    signal_action("PIPE", "ignore")
+    # nobody asks how a connection ended
+    signal_action("CHLD", "ignore")
+    loop not st.stop { round(s, listeners) }
+    # Those who are in stay in: each has a process of its own.
+    for l in listeners { tcp_close(l) }
+    return none
+}
+
+proc say(text) {
+    print(text + "\n")
+    return none
+}
+
+# --- settings -----------------------------------------------------------------------------
+
+proc settings(o) {
+    alloc of := {}
+    proc put(word, value, where) {
+        if has_key(FIXED, word) {
+            if known.str_lower(value) not in FIXED[word] { cmd.fail(f"{where}: {word} can only be {FIXED[word][0]} here") }
+            return none
+        }
+        if not has_key(WORDS, word) { cmd.fail(f"{where}: {word} is not known here") }
+        if word in MANY {
+            if not has_key(of, word) { of[word] := [] }
+            append(of[word], value)
+        } elif not has_key(of, word) {
+            of[word] := value
+        }
+        return none
+    }
+    if o.p != none { put("port", o.p, "-p") }
+    for [letter, value] in o.given {
+        if letter == "h" { put("hostkey", value, "-h") }
+        if letter == "o" {
+            alloc p := config.pair(value)
+            if p == none { cmd.bad_usage(f"-o {value} says nothing") }
+            put(p[0], config.value_of(p[1]), "-o")
+        }
+    }
+    alloc given := {}
+    for word in MANY { if has_key(of, word) { given[word] := true } }
+    alloc file := o.f ?? "/etc/ssh/sshd_config"
+    if file_exists(file) {
+        for i, line in known.lines(read_file(file)) {
+            alloc p := config.pair(line)
+            if p == none or has_key(given, p[0]) { continue }
+            put(p[0], config.value_of(p[1]), f"{file}, line {i + 1}")
+        }
+    } elif o.f != none { cmd.fail(f"{file}: there is no such file") }
+    proc get(word) { return has_key(of, word) ? of[word] : WORDS[word] }
+    proc yes(word) {
+        alloc v := known.str_lower(get(word))
+        if v != "yes" and v != "no" { cmd.fail(f"{word} is yes or no, not {v}") }
+        return v == "yes"
+    }
+    proc number(word, least, most) {
+        alloc v := get(word)
+        if not cmd.digits(v) or length(v) > 9 or int(v) < least or int(v) > most { cmd.fail(f"{word} is a number from {least} to {most}, not {v}") }
+        return int(v)
+    }
+    proc text(word) { return get(word) == "none" ? "" : get(word) }
+    alloc root := known.str_lower(get("permitrootlogin"))
+    if root == "without-password" { root := "prohibit-password" }
+    if root not in ["yes", "no", "prohibit-password"] { cmd.fail(f"permitrootlogin is yes, no or prohibit-password, not {root}") }
+    alloc files := config.words(get("subsystem"))
+    if length(files) != 2 or files[0] != "sftp" { cmd.fail("the only subsystem is sftp") }
+    alloc own := executable_path()
+    alloc lists := [config.words(get(w)) for w in ["allowusers", "denyusers", "allowgroups", "denygroups"]]
+    alloc ports := has_key(of, "port") ? of.port : ["22"]
+    # 0 is any port that is free; the line in the log says which
+    for p in ports { if p != "0" and config.port(p) == none { cmd.fail(f"there is no port {p}") } }
+    alloc r := {
+        ports: [int(p) for p in ports], places: has_key(of, "listenaddress") ? of.listenaddress : ["::"], root: root, by_password: yes("passwordauthentication"),
+        by_key: yes("pubkeyauthentication"), key_files: config.words(get("authorizedkeysfile")), strict: yes("strictmodes"), tries: number("maxauthtries", 1, 100),
+        grace: number("logingracetime", 1, 3600), forward: yes("allowtcpforwarding"), wide: yes("gatewayports"), waits: yes("persourcepenalties"), alive: number("clientaliveinterval", 0, 86400),
+        most: number("maxstartups", 1, 1000), banner: text("banner") == "" ? "" : read_file(text("banner")),
+        command: text("forcecommand") == "" ? none : text("forcecommand"),
+        files: files[1] == "internal-sftp" ? cmd.above(own) + "/sftp-server" : files[1], say: say, keys: []
+    }
+    r.db := proc() { return users.read("") }
+    r.fits := proc(name, password) { return users.fits("", name, password) }
+    r.lets_in := proc(p) {
+        alloc db := users.read("")
+        alloc groups := [users.group_name(db, g) for g in users.groups_of(db, p)]
+        proc any_group(list) {
+            for g in groups { if known.fits_exactly(list, g) { return true } }
+            return false
+        }
+        if known.fits_exactly(lists[1], p.name) or any_group(lists[3]) { return false }
+        if length(lists[0]) > 0 and not known.fits_exactly(lists[0], p.name) { return false }
+        return length(lists[2]) == 0 or any_group(lists[2])
+    }
+    for f in (has_key(of, "hostkey") ? of.hostkey : [WORDS.hostkey]) { append(r.keys, host_key(f, not has_key(of, "hostkey") and o.t == 0)) }
+    return r
+}
+
+# The key that this computer proves itself with. The first start makes it.
+proc host_key(file, makes) {
+    try {
+        if not file_exists(file) and makes {
+            make_dir(cmd.above(file))
+            alloc name := "this computer"
+            try { name := "root@" + cmd.fields_of(read_file("/etc/hostname"), "\n")[0] } except e { }
+            alloc k := keys.create(name)
+            alloc h := file_open(file + ".new", "wb", 0o600)
+            chmod(file + ".new", 0o600)
+            file_write(h, to_bytes(k.file("")))
+            file_close(h)
+            h := file_open(file + ".pub", "wb", 0o644)
+            file_write(h, to_bytes(k.line() + "\n"))
+            file_close(h)
+            file_rename(file + ".new", file)
+            say(f"this computer has a new key: {keys.fingerprint(k.blob())}")
+            return k
+        }
+        if not file_exists(file) { raise("there is no such file") }
+        if file_info(file, true).mode & 0o077 != 0 { raise("others can read this key") }
+        return keys.of_file(read_file(file), proc() { raise("a key with a password cannot be used here") })
+    } except e { cmd.fail(f"{file}: {cmd.why(e)}") }
+}
+
+# --- listening ----------------------------------------------------------------------------
+
+proc listen(s) {
+    alloc out := []
+    for port in s.ports {
+        for place in s.places {
+            alloc p := config.place(place, true)
+            if p == none { cmd.fail(f"listenaddress {place} is no address") }
+            alloc host := place == "::" ? "::" : p.host
+            alloc at := place == "::" ? port : p.port ?? port
+            try {
+                append(out, tcp_listen(host, at))
+            } except e {
+                # IPv6 can be switched off
+                if host != "::" { cmd.fail(f"{host} port {at}: {cmd.why(e)}") }
+                try { append(out, tcp_listen("0.0.0.0", at)) } except again { cmd.fail(f"port {at}: {cmd.why(again)}") }
+            }
+        }
+    }
+    for l in out { say(f"waiting at {tcp_local(l)}") }
+    return out
+}
+
+# The address that is remembered for what somebody did wrong: of IPv6 the network,
+# as one computer has many addresses there.
+proc origin(peer) {
+    alloc host := forward.apart(peer)[0]
+    alloc parts := cmd.fields_of(host, ":")
+    return length(parts) == 8 ? list_join(parts[:4], ":") : host
+}
+
+proc round(s, listeners) {
+    alloc waits := [c.pipe for c in st.children]
+    alloc [r, w] := tcp_poll([*listeners, *waits], [], 60000)
+    alloc now := clock_ms()
+    for c in st.children[:] {
+        if c.pipe not in r { continue }
+        alloc b := tcp_read(c.pipe, 100)
+        for word in b {
+            if word == 105 { c.in_ := true }                # "i"
+            if word == 119 and s.waits {                    # "w"
+                # five seconds for each mistake, and nobody is heard who has more
+                # than fifteen of them left
+                alloc until := has_key(st.bad, c.from) and st.bad[c.from] > now ? st.bad[c.from] : now
+                st.bad[c.from] := until + 5000 < now + 600000 ? until + 5000 : now + 600000
+            }
+        }
+        if length(b) == 0 {
+            tcp_close(c.pipe)
+            c.pipe := none
+        }
+    }
+    st.children := [c for c in st.children if c.pipe != none]
+    for from in dict_keys(st.bad) { if st.bad[from] < now { dict_delete(st.bad, from) } }
+    for l in listeners { if l in r { caller(s, l, listeners) } }
+    for name in signals_seen() { if name == "TERM" or name == "INT" { st.stop := true } }
+    return none
+}
+
+proc caller(s, l, listeners) {
+    alloc h := none
+    try { h := tcp_accept(l) } except e { return none }
+    alloc from := origin(tcp_peer(h))
+    alloc unknown := 0
+    alloc same := 0
+    for c in st.children {
+        if not c.in_ {
+            unknown += 1
+            if c.from == from { same += 1 }
+        }
+    }
+    # One address must not keep all others out.
+    if unknown >= s.most or same >= (s.most + 1) // 2 or has_key(st.bad, from) and st.bad[from] > clock_ms() + 15000 {
+        tcp_close(h)
+        return none
+    }
+    alloc [ours, theirs] := tcp_pair()
+    if fork() == 0 {
+        tcp_close(ours)
+        for x in listeners { tcp_close(x) }
+        for c in st.children { tcp_close(c.pipe) }
+        # TERM and INT stay counted, and lib/server.omg looks for them: to change that
+        # here would change it for the one that listens as well.
+        server.serve(h, s, say, proc(word) {
+            try { tcp_write(theirs, to_bytes(word == "in" ? "i" : "w")) } except e { }
+            return none
+        })
+        exit(0)
+    }
+    tcp_close(theirs)
+    tcp_close(h)
+    append(st.children, {pipe: ours, from: from, in_: false})
+    return none
+}
+
+cmd.run("sshd", main)

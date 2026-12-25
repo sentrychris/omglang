@@ -1,0 +1,349 @@
+;;;omg
+
+# sftp-server: gives files to somebody on another computer and takes some, over
+# standard input and output. sshd starts it, with the rights of whoever is logged in:
+# it can do what they can, and no more.
+#
+# SFTP version 3, as OpenSSH has it: draft-ietf-secsh-filexfer-02.
+
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/links.omg" as links
+import "../lib/clock.omg" as clock
+import "../lib/users.omg" as users
+import "../unix/lib/moment.omg" as moment
+import "lib/wire.omg" as wire
+
+cmd.st.usage := "[-R]\n\n-R changes nothing: files can only be read."
+
+alloc LARGEST := 256 * 1024 + 1024      # of a question
+alloc MOST := 200                       # files and directories open at the same time
+
+alloc END := 1
+alloc MISSING := 2
+alloc FORBIDDEN := 3
+alloc FAILED := 4
+alloc SENSELESS := 5
+alloc CANNOT := 8
+
+alloc st := {still: false, open: {}, next: 0, db: none, year: 0}
+
+proc main() {
+    alloc o := cmd.options("R|h", {help: "h"})
+    if o.h > 0 { cmd.help() }
+    st.still := o.R > 0
+    alloc in_ := cmd.stdin()
+    alloc out := file_open("/dev/fd/1", "ab")
+    alloc b := to_bytes([])
+    loop true {
+        alloc more := tcp_read(in_, 65536)
+        if length(more) == 0 { return none }
+        b := length(b) == 0 ? more : b + more
+        alloc at := 0
+        alloc answers := []
+        loop length(b) - at >= 4 {
+            alloc n := wire.number_at(b, at)
+            if n < 1 or n > LARGEST { cmd.fail("a question has a wrong length") }
+            if length(b) - at < 4 + n { break }
+            alloc a := answer(wire.In(b[at + 4:at + 4 + n]))
+            append(answers, wire.of_number(length(a)))
+            append(answers, a)
+            at += 4 + n
+        }
+        b := b[at:]
+        alloc all := wire.joined(answers)
+        alloc sent := 0
+        loop sent < length(all) { sent += tcp_write(out, all, sent) }
+    }
+}
+
+# --- answers ------------------------------------------------------------------------------
+
+proc status(id, code, text) { return wire.Out().byte(101).number(id).number(code).text(text).text("en").bytes() }
+
+alloc WORDS := ["Success", "End of file", "No such file", "Permission denied", "Failure", "Bad message", "No connection", "Connection lost", "Operation unsupported"]
+
+proc said(id, code) { return status(id, code, WORDS[code]) }
+
+proc failed(id, e) {
+    alloc n := cmd.errno(e)
+    if n == 2 or n == 20 { return said(id, MISSING) }
+    if n == 1 or n == 13 or n == 30 { return said(id, FORBIDDEN) }
+    return status(id, FAILED, cmd.why(e))
+}
+
+proc answer(i) {
+    alloc kind := i.byte()
+    if kind == 1 {
+        alloc o := wire.Out().byte(2).number(3)
+        for [name, version] in [["posix-rename", "1"], ["statvfs", "2"], ["lsetstat", "1"], ["limits", "1"], ["expand-path", "1"]] {
+            o.text(name + "@openssh.com").text(version)
+        }
+        return o.bytes()
+    }
+    alloc id := i.number()
+    try { return done(kind, id, i) } except e { return failed(id, e) }
+}
+
+# "" is where we are.
+proc path_of(i) {
+    alloc p := i.name()
+    return p == "" ? "." : p
+}
+
+# Something that changes files.
+alloc CHANGES := [6, 9, 10, 13, 14, 15, 18, 20]
+
+proc done(kind, id, i) {
+    if st.still and kind in CHANGES { return said(id, FORBIDDEN) }
+    match kind {
+        case 3 { return open(id, i) }
+        case 4 {
+            alloc key := i.name()
+            alloc f := handle(key)
+            dict_delete(st.open, key)
+            if f.h != none { file_close(f.h) }
+            return said(id, 0)
+        }
+        case 5 {
+            alloc f := handle(i.name())
+            alloc at := i.long()
+            alloc n := i.number()
+            if f.h == none or at < 0 { return said(id, FAILED) }
+            if n > 255 * 1024 { n := 255 * 1024 }
+            # one after the other needs no search
+            if f.at != at { file_seek(f.h, at) }
+            alloc b := file_read(f.h, n)
+            f.at := at + length(b)
+            return length(b) == 0 and n > 0 ? said(id, END) : wire.Out().byte(103).number(id).text(b).bytes()
+        }
+        case 6 {
+            alloc f := handle(i.name())
+            alloc at := i.long()
+            alloc b := i.text()
+            if f.h == none or at < 0 { return said(id, FAILED) }
+            if not f.adds and f.at != at { file_seek(f.h, at) }
+            f.at := -1
+            cmd.write_all(f.h, b)
+            f.at := at + length(b)
+            return said(id, 0)
+        }
+        case 7, 17, 8 {
+            alloc path := kind == 8 ? handle(i.name()).path : path_of(i)
+            alloc a := file_info(path, kind != 7)
+            return a == none ? said(id, MISSING) : wire.Out().byte(105).number(id).plain(attributes(a)).bytes()
+        }
+        case 9, 10 {
+            alloc path := kind == 10 ? handle(i.name()).path : path_of(i)
+            return change(id, path, i, true)
+        }
+        case 11 {
+            alloc path := path_of(i)
+            return kept(id, {path: path, h: none, at: 0, adds: false, names: read_dir(path)})
+        }
+        case 12 { return names(id, handle(i.name())) }
+        case 13 {
+            file_remove(path_of(i))
+            return said(id, 0)
+        }
+        case 14 {
+            alloc path := path_of(i)
+            if file_info(path) != none { return status(id, FAILED, "File exists") }
+            alloc a := given(i)
+            # one directory, not those above it
+            if not is_dir(cmd.above(path) == "" ? "." : cmd.above(path)) { return said(id, MISSING) }
+            make_dir(path)
+            if a.mode != none { chmod(path, a.mode & 0o777 & ~umask()) }
+            return said(id, 0)
+        }
+        case 15 {
+            remove_dir(path_of(i))
+            return said(id, 0)
+        }
+        case 16 {
+            alloc path := path_of(i)
+            return one_name(id, links.real(path, "above") ?? cmd.whole_path(path))
+        }
+        case 18 {
+            alloc from := path_of(i)
+            alloc to := path_of(i)
+            if file_info(to) != none { return status(id, FAILED, "File exists") }
+            file_rename(from, to)
+            return said(id, 0)
+        }
+        case 19 { return one_name(id, link_target(path_of(i))) }
+        case 20 {
+            # the other way round than in the description, like everybody
+            alloc target := i.name()
+            make_link(target, path_of(i))
+            return said(id, 0)
+        }
+        case 200 { return extra(id, i) }
+    }
+    return said(id, CANNOT)
+}
+
+proc extra(id, i) {
+    alloc name := i.words()
+    if st.still and name in ["posix-rename@openssh.com", "lsetstat@openssh.com"] { return said(id, FORBIDDEN) }
+    if name == "posix-rename@openssh.com" {
+        alloc from := path_of(i)
+        file_rename(from, path_of(i))
+        return said(id, 0)
+    }
+    if name == "statvfs@openssh.com" {
+        alloc r := disk_space(path_of(i))
+        alloc size := r.block_size
+        alloc o := wire.Out().byte(201).number(id)
+        for n in [size, size, r.total // size, (r.total - r.used) // size, r.free // size, r.files, r.files_free, r.files_free, 0, 0, 255] { o.long(n) }
+        return o.bytes()
+    }
+    if name == "lsetstat@openssh.com" {
+        alloc path := path_of(i)
+        return change(id, path, i, false)
+    }
+    if name == "limits@openssh.com" { return wire.Out().byte(201).number(id).long(LARGEST).long(255 * 1024).long(255 * 1024).long(MOST).bytes() }
+    if name == "expand-path@openssh.com" {
+        alloc path := i.name()
+        if path[:1] == "~" {
+            alloc slash := str_find(path, "/")
+            alloc who := slash < 0 ? path[1:] : path[1:slash]
+            alloc home := env_get("HOME") ?? "/"
+            if who != "" {
+                alloc p := users.person(people(), who)
+                if p == none { return said(id, MISSING) }
+                home := p.home
+            }
+            path := home + (slash < 0 ? "" : path[slash:])
+        }
+        return one_name(id, cmd.whole_path(path))
+    }
+    return said(id, CANNOT)
+}
+
+# --- open files ---------------------------------------------------------------------------
+
+proc handle(key) {
+    if not has_key(st.open, key) { raise("there is no such open file") }
+    return st.open[key]
+}
+
+proc kept(id, f) {
+    if length(st.open) >= MOST {
+        if f.h != none { file_close(f.h) }
+        return status(id, FAILED, "Too many open files")
+    }
+    alloc key := f"{st.next}"
+    st.next += 1
+    st.open[key] := f
+    return wire.Out().byte(102).number(id).text(key).bytes()
+}
+
+proc open(id, i) {
+    alloc path := path_of(i)
+    alloc flags := i.number()
+    alloc mode := given(i).mode
+    mode := mode == none ? 0o666 : mode & 0o777
+    alloc reads := flags & 1 != 0
+    alloc writes := flags & 2 != 0
+    alloc adds := flags & 4 != 0
+    alloc makes := flags & 8 != 0
+    alloc empties := flags & 16 != 0
+    if (writes or adds or makes or empties) and st.still { return said(id, FORBIDDEN) }
+    if is_dir(path) { return status(id, FAILED, "Is a directory") }
+    alloc h := none
+    if not writes and not adds {
+        h := file_open(path, "rb")
+    } elif makes and flags & 32 != 0 {
+        h := file_open(path, "xb+", mode)
+    } elif not makes and not file_exists(path) {
+        return said(id, MISSING)
+    } elif adds {
+        h := file_open(path, "ab", mode)
+    } elif empties {
+        h := reads ? file_open(path, "wb+", mode) : file_open(path, "wb", mode)
+    } elif file_exists(path) {
+        h := file_open(path, "rb+")
+    } else {
+        h := file_open(path, "xb+", mode)
+    }
+    return kept(id, {path: cmd.whole_path(path), h: h, at: 0, adds: adds, names: none})
+}
+
+# --- what is known of files ---------------------------------------------------------------
+
+proc attributes(a) {
+    alloc sort := {"file": 0o100000, "dir": 0o040000, "link": 0o120000, "char": 0o020000, "block": 0o060000, "pipe": 0o010000, "socket": 0o140000}
+    alloc kind := cmd.sort_of(a)
+    alloc o := wire.Out().number(15).long(a.size).number(a.uid).number(a.gid).number(a.mode | (has_key(sort, kind) ? sort[kind] : 0))
+    return o.number(a.atime // 1000).number(a.mtime // 1000).bytes()
+}
+
+proc one_name(id, name) { return wire.Out().byte(104).number(id).number(1).text(name).text(name).number(0).bytes() }
+
+proc people() {
+    if st.db == none { st.db := users.read("") }
+    return st.db
+}
+
+# The next hundred names of a directory.
+proc names(id, f) {
+    if f.names == none { return said(id, FAILED) }
+    alloc o := wire.Out()
+    alloc n := 0
+    loop f.at < length(f.names) + 2 and n < 100 {
+        alloc name := f.at == 0 ? "." : f.at == 1 ? ".." : f.names[f.at - 2]
+        f.at += 1
+        alloc a := none
+        try { a := file_info(f.path == "/" ? "/" + name : f.path + "/" + name, false) } except e { }
+        if a == none { continue }
+        o.text(name).text(long_line(name, a)).plain(attributes(a))
+        n += 1
+    }
+    if n == 0 { return said(id, END) }
+    return wire.Out().byte(104).number(id).number(n).plain(o.bytes()).bytes()
+}
+
+# As `ls -l` writes it.
+proc long_line(name, a) {
+    alloc now := time_ms()
+    alloc recent := a.mtime > now - 15_768_000_000 and a.mtime < now + 86_400_000
+    alloc when := moment.text(recent ? "%b %e %H:%M" : "%b %e  %Y", a.mtime, clock.local(a.mtime))
+    alloc owner := users.name_of(people(), a.uid)
+    alloc group := users.group_name(people(), a.gid)
+    return f"{cmd.mode_text(a)} {cmd.pad_left(f"{a.links}", 4)} {cmd.pad_right(owner, 8)} {cmd.pad_right(group, 8)} {cmd.pad_left(f"{a.size}", 8)} {when} {name}"
+}
+
+# What a question says of a file, none for what it leaves out.
+proc given(i) {
+    alloc a := {size: none, uid: none, gid: none, mode: none, atime: none, mtime: none}
+    alloc flags := i.number()
+    if flags & 1 != 0 { a.size := i.long() }
+    if flags & 2 != 0 {
+        a.uid := i.number()
+        a.gid := i.number()
+    }
+    if flags & 4 != 0 { a.mode := i.number() }
+    if flags & 8 != 0 {
+        a.atime := i.number()
+        a.mtime := i.number()
+    }
+    return a
+}
+
+proc change(id, path, i, follow) {
+    alloc a := given(i)
+    alloc now := file_info(path, follow)
+    if now == none { return said(id, MISSING) }
+    if now.kind == "link" and (a.mode != none or a.size != none) { return said(id, CANNOT) }
+    if a.size != none and a.size != now.size {
+        # OMG cannot cut a file in the middle yet
+        if a.size != 0 { return said(id, CANNOT) }
+        file_close(file_open(path, "wb"))
+    }
+    if a.uid != none and (a.uid != now.uid or a.gid != now.gid) { file_set_owner(follow and now.kind != "link" ? links.real(path, "all") ?? path : path, a.uid, a.gid) }
+    if a.mode != none { chmod(path, a.mode & 0o7777) }
+    if a.mtime != none { file_set_mtime(path, a.mtime * 1000) }
+    return said(id, 0)
+}
+
+cmd.run("sftp-server", main)
