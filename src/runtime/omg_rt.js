@@ -149,6 +149,13 @@ function _omg_str_cmp(a, b) {
     return i < la ? 1 : (j < lb ? -1 : 0);
 }
 
+// An Int as it is; anything else is a TypeError with this message. For
+// what does not convert its arguments.
+function omg_want_int(v, message) {
+    if (typeof v !== 'bigint') omg_panic('TypeError', message);
+    return v;
+}
+
 function omg_as_int(v) {
     if (typeof v === 'bigint') return v;
     if (typeof v === 'boolean') return v ? 1n : 0n;
@@ -469,16 +476,17 @@ function omg_mul(a, b) {
 // and the Rust VM. BigInt operands are widened. Use `//` (omg_floor_div)
 // for integer division.
 function omg_div(a, b) {
-    const bd = omg_as_float(b);
+    // Both operands have to be numbers before a zero counts.
+    const ad = omg_as_float(a), bd = omg_as_float(b);
     if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-    return omg_as_float(a) / bd;
+    return ad / bd;
 }
 
 function omg_floor_div(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
-        const bd = omg_as_float(b);
+        const ad = omg_as_float(a), bd = omg_as_float(b);
         if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-        return Math.floor(omg_as_float(a) / bd);
+        return Math.floor(ad / bd);
     }
     const x = omg_as_int(a), y = omg_as_int(b);
     if (y === 0n) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
@@ -489,9 +497,8 @@ function omg_floor_div(a, b) {
 
 function omg_mod(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
-        const bd = omg_as_float(b);
+        const ad = omg_as_float(a), bd = omg_as_float(b);
         if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-        const ad = omg_as_float(a);
         return ad - Math.floor(ad / bd) * bd;
     }
     const x = omg_as_int(a), y = omg_as_int(b);
@@ -688,8 +695,8 @@ function omg_slice(base, start_v, end_v) {
         omg_panic('TypeError', 'cannot slice value');
     }
 
-    let start = (start_v === null) ? 0 : Number(omg_as_int(start_v));
-    let end   = (end_v   === null) ? n : Number(omg_as_int(end_v));
+    let start = (start_v === null) ? 0 : Number(omg_want_int(start_v, 'slice bounds must be integers'));
+    let end   = (end_v   === null) ? n : Number(omg_want_int(end_v, 'slice bounds must be integers'));
     if (start < 0) start += n;
     if (end   < 0) end   += n;
     if (start < 0) start = 0;
@@ -875,7 +882,10 @@ function omg_pow(a, b) {
         }
         return res;
     }
-    return Math.pow(omg_as_float(a), omg_as_float(b));
+    const x = omg_as_float(a), y = omg_as_float(b);
+    /* C's pow() gives 1 here, JavaScript's gives NaN. */
+    if (x === 1 || (x === -1 && Math.abs(y) === Infinity)) return 1;
+    return Math.pow(x, y);
 }
 function omg_log(v) {
     const x = omg_as_float(v);
@@ -887,12 +897,12 @@ function omg_cos(v) { return Math.cos(omg_as_float(v)); }
 function omg_tan(v) { return Math.tan(omg_as_float(v)); }
 
 function omg_hex(n) {
-    let i = omg_as_int(n);
+    const i = omg_want_int(n, 'hex() expects one integer');
     if (i < 0n) return '-' + (-i).toString(16);
     return i.toString(16);
 }
 function omg_binary(n, w) {
-    const i = omg_as_int(n);
+    const i = omg_want_int(n, 'binary() expects one or two integers');
     if (w === undefined) {
         return i < 0n ? '-' + (-i).toString(2) : i.toString(2);
     }
@@ -900,16 +910,18 @@ function omg_binary(n, w) {
     // `width` and zero-padded — binary(-1, 8) is "11111111" and
     // binary(300, 8) is "00101100". Values are 64-bit, so widths past
     // 64 only add leading zeros.
-    const width = Number(omg_as_int(w));
+    const width = Number(omg_want_int(w, 'binary() expects one or two integers'));
     if (width <= 0) omg_panic('ValueError', 'binary() width must be positive');
     if (width > 4096) omg_panic('ValueError', 'binary() width ' + width + ' is too large (max 4096)');
     return BigInt.asUintN(Math.min(width, 64), i).toString(2).padStart(width, '0');
 }
 
+// freeze(d): a copy of the dict that cannot be changed.
 function omg_freeze(d) {
     if (!(d instanceof Map)) omg_panic('TypeError', 'freeze() expects a dict');
-    d.__omg_frozen = true;
-    return d;
+    const out = new Map(d);
+    out.__omg_frozen = true;
+    return out;
 }
 
 function omg_dict_keys(d) {
@@ -1124,7 +1136,7 @@ function omg_float_bits(s) {
     return new DataView(buf).getBigInt64(0, true);
 }
 function omg_bits_to_float(i) {
-    const bi = omg_as_int(i);
+    const bi = omg_want_int(i, 'bits_to_float() expects one integer');
     const buf = new ArrayBuffer(8);
     new DataView(buf).setBigInt64(0, bi, true);
     return new DataView(buf).getFloat64(0, true);

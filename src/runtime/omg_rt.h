@@ -1235,20 +1235,21 @@ static inline Value omg_mul(Value a, Value b) {
 
 /* `/` is true division: always returns a float, matching Python 3 and
  * the Rust VM. Integer operands are widened to double. Use `//` when
- * you want integer (floor) division. */
+ * you want integer (floor) division. In all three, both operands have to
+ * be numbers before a zero counts. */
 static inline Value omg_div(Value a, Value b) {
-    double bd = omg_as_double(b);
+    double ad = omg_as_double(a), bd = omg_as_double(b);
     if (bd == 0.0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
-    return omg_float(omg_as_double(a) / bd);
+    return omg_float(ad / bd);
 }
 
 /* Explicit floor division. int÷int stays int; any-float returns the
  * floor as a double (matches the OMG VM's `10.5 // 3 == 3.0`). */
 OMG_NOINLINE static Value omg_floor_div_slow(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) {
-        double bd = omg_as_double(b);
+        double ad = omg_as_double(a), bd = omg_as_double(b);
         if (bd == 0.0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
-        return omg_float(floor(omg_as_double(a) / bd));
+        return omg_float(floor(ad / bd));
     }
     int64_t x = omg_as_int(a), y = omg_as_int(b);
     if (y == 0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
@@ -1268,9 +1269,8 @@ static inline Value omg_floor_div(Value a, Value b) {
 
 OMG_NOINLINE static Value omg_mod_slow(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) {
-        double bd = omg_as_double(b);
+        double ad = omg_as_double(a), bd = omg_as_double(b);
         if (bd == 0.0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
-        double ad = omg_as_double(a);
         /* Python-style floor modulo: result has the sign of the divisor. */
         return omg_float(ad - floor(ad / bd) * bd);
     }
@@ -1622,18 +1622,19 @@ static Value omg_str_index(Value base, int64_t idx) {
     return omg_str_n_chars(s->data + off, clen, 1);
 }
 
+static void omg_check_slice_bounds(Value start, Value end) {
+    if ((start.tag != OMG_NONE && start.tag != OMG_INT) || (end.tag != OMG_NONE && end.tag != OMG_INT)) {
+        omg_panic("TypeError", "slice bounds must be integers");
+    }
+}
+
 /* Slice s[start:end]. start/end may be OMG_NONE meaning "default"
  * (0 / length). Out-of-range bounds clamp into [0, len], matching
  * Python and the OMG VM. */
 static Value omg_str_slice(Value base, Value start_v, Value end_v) {
     OmgStr *s = base.v.s;
     int64_t total = (int64_t)omg_str_char_count(s);
-    if (start_v.tag != OMG_NONE && start_v.tag != OMG_INT) {
-        omg_panic("TypeError", "slice bounds must be integers");
-    }
-    if (end_v.tag != OMG_NONE && end_v.tag != OMG_INT) {
-        omg_panic("TypeError", "slice bounds must be integers");
-    }
+    omg_check_slice_bounds(start_v, end_v);
     int64_t start = start_v.tag == OMG_NONE ? 0     : start_v.v.i;
     int64_t end   = end_v.tag   == OMG_NONE ? total : end_v.v.i;
     if (start < 0) start += total;
@@ -3104,6 +3105,7 @@ static inline Value omg_index(Value base, Value idx) {
 
 /* Update SLICE dispatch (was string-only in phase 4). */
 static Value omg_list_slice(OmgList *l, Value start_v, Value end_v) {
+    omg_check_slice_bounds(start_v, end_v);
     int total = l->len;
     int64_t start = start_v.tag == OMG_NONE ? 0     : start_v.v.i;
     int64_t end   = end_v.tag   == OMG_NONE ? total : end_v.v.i;
@@ -3126,6 +3128,7 @@ static Value omg_list_slice(OmgList *l, Value start_v, Value end_v) {
 }
 
 static Value omg_bytes_slice(OmgBytes *b, Value start_v, Value end_v) {
+    omg_check_slice_bounds(start_v, end_v);
     int total = b->len;
     int64_t start = start_v.tag == OMG_NONE ? 0     : start_v.v.i;
     int64_t end   = end_v.tag   == OMG_NONE ? total : end_v.v.i;
