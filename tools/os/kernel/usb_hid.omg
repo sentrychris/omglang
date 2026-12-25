@@ -1,0 +1,757 @@
+# tools/os/kernel/usb_hid.omg
+#
+# USB keyboards and mice (Device Class Definition for HID 1.11).
+#
+# Keyboards are used in their boot protocol, which all of them have: a report
+# lists the keys that are down. Differences from the last report become the key
+# codes of an old keyboard and go the same way as those (kbd_key). Unlike an
+# old keyboard, this one does not repeat a key that stays down; the timer does.
+#
+# Mice describe their reports themselves, in a small language of their own.
+# hid_parse finds in it where the buttons, the two axes and the wheel are, and
+# whether the axes say how far it moved or, as with a tablet or the mouse of a
+# virtual machine, where it is.
+
+# === Records ================================================================
+
+alloc UE_DEV           := 0
+alloc UE_NEXT          := 8             # the next one of the same device
+alloc UE_NUM           := 16            # what xHCI calls the endpoint
+alloc UE_IFACE         := 24
+alloc UE_RING          := 32            # a ring, in the page with the buffers
+alloc UE_BUFS          := 64            # one for each place in the ring
+alloc UE_BUF_LEN       := 72            # how far apart they are
+alloc UE_KIND          := 80            # USB_IS_KEYBOARD or USB_IS_POINTER
+alloc UE_HALTED        := 88            # it met an error and has to be cleared
+alloc UE_KEYS          := 96            # keyboards: the last report, 8 bytes
+alloc UE_REPEAT        := 104           # the key that is held down, or 0
+alloc UE_REPEAT_AT     := 112           # when it counts again
+alloc UE_LIGHTS        := 120           # what its lights were last told
+alloc UE_NUMBERED      := 128           # mice: reports start with their number
+alloc UE_BUTTONS       := 136           # which are down
+alloc UE_F_BUTTONS     := 144           # fields
+alloc UE_F_X           := 184
+alloc UE_F_Y           := 224
+alloc UE_F_WHEEL       := 264
+alloc UE_ASK           := 304           # how many bytes to ask for
+alloc UE_LONGEST       := 312           # mice: bits in the longest report
+alloc UE_SIZE          := 320
+
+# A field: where in which report, how long, and between which values.
+alloc UF_AT            := 0             # in bits
+alloc UF_BITS          := 8             # 0: there is no such field
+alloc UF_MIN           := 16
+alloc UF_MAX           := 24
+alloc UF_REPORT        := 32            # number of the report << 1 | relative
+
+alloc HID_REPORT       := 0x2200        # descriptor
+alloc HID_SET_REPORT   := 9
+alloc HID_SET_IDLE     := 10
+alloc HID_SET_PROTOCOL := 11
+alloc HID_REPORT_MOST  := 2048          # bytes of a description
+
+alloc KEY_REPEAT_FIRST := 50            # ticks until a held key repeats
+alloc KEY_REPEAT_NEXT  := 3
+
+# Key codes of an old keyboard for the keys 0x04 to 0x65.
+alloc HID_KEYS_FIRST   := 0x04
+alloc HID_KEYS_LAST    := 0x65
+alloc HID_KEYS         := "1E302E2012212223172425263231181910131F14162F112D152C02030405060708090A0B1C010E0F390C0D1A1B2B2B2728293334353A3B3C3D3E3F40414243445758374600524749534F514D4B50484535374A4E1C4F50514B4C4D4748495253565D"
+
+# === Keyboards ==============================================================
+
+# Tell the rest of the kernel about a key, as an old keyboard would.
+proc hid_key(usage, released) {
+    if usage < HID_KEYS_FIRST or usage > HID_KEYS_LAST {
+        return 0
+    }
+    alloc at := omg_cstr(HID_KEYS) + (usage - HID_KEYS_FIRST) * 2
+    alloc code := (hid_digit(__peek8(at)) << 4) | hid_digit(__peek8(at + 1))
+    alloc extended := usage >= 0x49 and usage <= 0x52
+    if usage == 0x46 or usage == 0x54 or usage == 0x58 or usage == 0x65 {
+        extended := 1
+    }
+    return kbd_key(code, extended, released)
+}
+
+proc hid_digit(ch) {
+    if ch >= 65 {
+        return ch - 55
+    }
+    return ch - 48
+}
+
+proc hid_holds(keys, usage) {
+    alloc i := 2
+    loop i < 8 {
+        if __peek8(keys + i) == usage {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Shift, Ctrl, Alt and the key with the logo, left and right: a bit for each.
+proc hid_modifiers(was, now) {
+    alloc codes := omg_cstr("1D2A385B1D36385C")
+    alloc i := 0
+    loop i < 8 {
+        alloc bit := 1 << i
+        if ((was ^ now) & bit) != 0 {
+            alloc code := (hid_digit(__peek8(codes + i * 2)) << 4) | hid_digit(__peek8(codes + i * 2 + 1))
+            kbd_key(code, i == 3 or i == 4 or i > 5, (now & bit) == 0)
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc hid_on_keys(ue, now) {
+    alloc was := ue + UE_KEYS
+    if __peek8(now + 2) == 1 {
+        return 0                                # too many keys to tell which
+    }
+    hid_modifiers(__peek8(was), __peek8(now))
+    alloc i := 2
+    loop i < 8 {
+        alloc old := __peek8(was + i)
+        if old != 0 and hid_holds(now, old) == 0 {
+            hid_key(old, 1)
+            if __peek64(ue + UE_REPEAT) == old {
+                __poke64(ue + UE_REPEAT, 0)
+            }
+        }
+        i += 1
+    }
+    i := 2
+    loop i < 8 {
+        alloc new := __peek8(now + i)
+        if new != 0 and hid_holds(was, new) == 0 {
+            hid_key(new, 0)
+            __poke64(ue + UE_REPEAT, 0)
+            if new != 0x39 and new != 0x47 and new != 0x53 {    # not the locks
+                __poke64(ue + UE_REPEAT, new)
+                __poke64(ue + UE_REPEAT_AT, pit_ticks + KEY_REPEAT_FIRST)
+            }
+        }
+        i += 1
+    }
+    __poke64(was, __peek64(now))
+    sched_wake(CHAN_DESKTOP)
+    return 0
+}
+
+# === Mice ===================================================================
+
+# The value of a field in a report of n bytes.
+proc hid_value(f, report) {
+    alloc at := __peek64(f + UF_AT)
+    alloc bits := __peek64(f + UF_BITS)
+    alloc p := report + __lsr(at, 3)
+    alloc v := __lsr(__peek64(p), at & 7) & ((1 << bits) - 1)
+    if __peek64(f + UF_MIN) < 0 and (v & (1 << (bits - 1))) != 0 {
+        v -= 1 << bits
+    }
+    return v
+}
+
+# Whether this report has the field.
+proc hid_has(f, number, nbytes) {
+    if __peek64(f + UF_BITS) == 0 or __peek64(f + UF_AT) < 0 or __lsr(__peek64(f + UF_REPORT), 1) != number {
+        return 0
+    }
+    return __peek64(f + UF_AT) + __peek64(f + UF_BITS) <= nbytes * 8
+}
+
+# Where on the screen, 0 to `most`, an axis that says where it is means.
+proc hid_place(f, report, most) {
+    alloc low := __peek64(f + UF_MIN)
+    alloc range := __peek64(f + UF_MAX) - low
+    alloc v := hid_value(f, report) - low
+    if range <= 0 or v < 0 {
+        return 0
+    }
+    if v > range {
+        return most
+    }
+    return __udiv(v * most + __lsr(range, 1), range)
+}
+
+# The buttons that are down on any USB mouse, `ue` among them if it is not 0.
+proc hid_buttons(ue) {
+    alloc down := 0
+    if ue != 0 {
+        down := __peek64(ue + UE_BUTTONS)
+    }
+    alloc nth := 0
+    alloc dev := usb_nth(0)
+    loop dev != 0 {
+        ue := __peek64(dev + UD_ENDPOINTS)
+        loop ue != 0 {
+            down := down | __peek64(ue + UE_BUTTONS)
+            ue := __peek64(ue + UE_NEXT)
+        }
+        nth += 1
+        dev := usb_nth(nth)
+    }
+    return down
+}
+
+proc hid_on_pointer(ue, report, nbytes) {
+    alloc number := 0
+    if __peek64(ue + UE_NUMBERED) != 0 {
+        number := __peek8(report)
+    }
+    alloc fx := ue + UE_F_X
+    alloc fy := ue + UE_F_Y
+    alloc known := 0
+    if hid_has(ue + UE_F_BUTTONS, number, nbytes) != 0 {
+        __poke64(ue + UE_BUTTONS, hid_value(ue + UE_F_BUTTONS, report))
+        known := 1
+    }
+    alloc wheel := 0
+    if hid_has(ue + UE_F_WHEEL, number, nbytes) != 0 {
+        wheel := hid_value(ue + UE_F_WHEEL, report)
+        known := 1
+    }
+    alloc x := mouse_x
+    alloc y := mouse_y
+    if hid_has(fx, number, nbytes) != 0 and hid_has(fy, number, nbytes) != 0 {
+        if (__peek64(fx + UF_REPORT) & 1) != 0 {
+            x += hid_value(fx, report)
+            y += hid_value(fy, report)
+        } else {
+            x := hid_place(fx, report, mouse_max_x())
+            y := hid_place(fy, report, mouse_max_y())
+        }
+        known := 1
+    }
+    if known != 0 {
+        mouse_btns_usb := hid_buttons(ue)
+        mouse_set(x, y, wheel)
+        sched_wake(CHAN_DESKTOP)
+    }
+    return 0
+}
+
+proc hid_field(f, report, relative, at, bits, low, high) {
+    __poke64(f + UF_AT, at)
+    __poke64(f + UF_BITS, bits)
+    __poke64(f + UF_MIN, low)
+    __poke64(f + UF_MAX, high)
+    __poke64(f + UF_REPORT, (report << 1) | (relative != 0))
+    return 0
+}
+
+# One value in a report, `usage` being what it is for: which of the fields we
+# look for it is, if any. Those that were found first stay.
+proc hid_found(ue, usage, report, relative, at, bits, low, high) {
+    alloc buttons := ue + UE_F_BUTTONS
+    if usage == 0x90001 and __peek64(buttons + UF_BITS) == 0 {
+        return hid_field(buttons, report, 0, at, bits, 0, 1)
+    }
+    if usage == 0x90002 or usage == 0x90003 {
+        # The next buttons follow the first.
+        alloc have := __peek64(buttons + UF_BITS)
+        if have == usage - 0x90001 and at == __peek64(buttons + UF_AT) + have and bits == 1 {
+            __poke64(buttons + UF_BITS, have + 1)
+        }
+        return 0
+    }
+    alloc f := 0
+    if usage == 0x10030 { f := ue + UE_F_X }
+    if usage == 0x10031 { f := ue + UE_F_Y }
+    if usage == 0x10038 { f := ue + UE_F_WHEEL }
+    if f != 0 and __peek64(f + UF_BITS) == 0 {
+        return hid_field(f, report, relative, at, bits, low, high)
+    }
+    return 0
+}
+
+# What hid_parse keeps while it reads: the settings that hold until they are
+# changed, which can be put aside and taken back, the uses given for the next
+# values, and how long each report is so far.
+alloc HP_PAGE          := 0
+alloc HP_MIN           := 8
+alloc HP_MAX           := 16
+alloc HP_BITS          := 24
+alloc HP_COUNT         := 32
+alloc HP_REPORT        := 40
+alloc HP_ASIDE         := 48            # four times the above
+alloc HP_USES          := 240           # sixteen
+alloc HP_LENGTHS       := 368           # one for each number of a report
+alloc HP_SIZE          := 2416
+
+alloc HID_BITS_MOST    := 8192          # in one report
+
+# Only what is in a collection for a mouse or a pointer counts: a game pad has
+# buttons and axes too. Returns whether there is enough for a mouse.
+proc hid_parse(ue, p, nbytes) {
+    alloc hp := kcalloc(HP_SIZE)
+    if hp == 0 {
+        return 0
+    }
+    alloc aside := 0
+    alloc uses := 0
+    alloc use_low := 0
+    alloc use_high := 0
+    alloc depth := 0
+    alloc mouse := 0
+    alloc at := 0
+    loop at < nbytes {
+        alloc head := __peek8(p + at)
+        alloc size := head & 3
+        if size == 3 { size := 4 }
+        if head == 0xFE {                       # a long item, which nobody uses
+            at += 3 + __peek8(p + at + 1)
+            continue
+        }
+        if at + 1 + size > nbytes {
+            break
+        }
+        alloc v := 0
+        alloc i := 0
+        loop i < size {
+            v := v | (__peek8(p + at + 1 + i) << (i * 8))
+            i += 1
+        }
+        alloc signed := v
+        if size > 0 and (v & (1 << (size * 8 - 1))) != 0 {
+            signed := v - (1 << (size * 8))
+        }
+        at += 1 + size
+
+        alloc item := head & 0xFC
+        alloc use := v
+        if size < 4 {
+            use := (__peek64(hp + HP_PAGE) << 16) | v
+        }
+        if item == 0x04 {
+            __poke64(hp + HP_PAGE, v)
+        } elif item == 0x14 {
+            __poke64(hp + HP_MIN, signed)
+        } elif item == 0x24 {
+            __poke64(hp + HP_MAX, signed)
+            if __peek64(hp + HP_MIN) >= 0 {
+                __poke64(hp + HP_MAX, v)
+            }
+        } elif item == 0x74 {
+            __poke64(hp + HP_BITS, v)
+        } elif item == 0x94 {
+            __poke64(hp + HP_COUNT, v)
+        } elif item == 0x84 {
+            __poke64(hp + HP_REPORT, v & 255)
+            __poke64(ue + UE_NUMBERED, 1)
+        } elif item == 0xA4 {
+            if aside < 4 {
+                __memcpy(hp + HP_ASIDE + aside * 48, hp, 48)
+                aside += 1
+            }
+        } elif item == 0xB4 {
+            if aside > 0 {
+                aside -= 1
+                __memcpy(hp, hp + HP_ASIDE + aside * 48, 48)
+            }
+        } elif item == 0x08 {
+            if uses < 16 {
+                __poke64(hp + HP_USES + uses * 8, use)
+                uses += 1
+            }
+        } elif item == 0x18 {
+            use_low := use
+        } elif item == 0x28 {
+            use_high := use
+        }
+        if item == 0xA0 {
+            if depth == 0 {
+                use := 0
+                if uses > 0 {
+                    use := __peek64(hp + HP_USES + (uses - 1) * 8)
+                }
+                mouse := use == 0x10001 or use == 0x10002
+            }
+            depth += 1
+        } elif item == 0xC0 {
+            depth -= 1
+        }
+        if item == 0x80 {
+            alloc report := __peek64(hp + HP_REPORT)
+            alloc bits := __peek64(hp + HP_BITS)
+            alloc count := __peek64(hp + HP_COUNT)
+            alloc length := hp + HP_LENGTHS + report * 8
+            alloc place := __peek64(length)
+            # These numbers are the device's. Do not count beyond what is sane.
+            if bits > HID_BITS_MOST or count > HID_BITS_MOST or place + bits * count > HID_BITS_MOST {
+                kfree(hp)
+                return 0
+            }
+            if __peek64(ue + UE_NUMBERED) != 0 {
+                place += 8
+            }
+            if (v & 3) == 2 and bits > 0 and bits <= 32 and mouse != 0 {
+                i := 0
+                loop i < count and i < 256 {
+                    if i < uses {
+                        use := __peek64(hp + HP_USES + i * 8)
+                    } elif use_high != 0 {
+                        use := use_low + i - uses
+                        if use > use_high { use := use_high }
+                    } elif uses > 0 {
+                        use := __peek64(hp + HP_USES + (uses - 1) * 8)
+                    } else {
+                        use := 0
+                    }
+                    hid_found(ue, use, report, v & 4, place + i * bits, bits, __peek64(hp + HP_MIN), __peek64(hp + HP_MAX))
+                    i += 1
+                }
+            }
+            __poke64(length, __peek64(length) + bits * count)
+            if place + bits * count > __peek64(ue + UE_LONGEST) {
+                __poke64(ue + UE_LONGEST, place + bits * count)
+            }
+        }
+        if item == 0x80 or item == 0x90 or item == 0xA0 or item == 0xB0 or item == 0xC0 {
+            uses := 0
+            use_low := 0
+            use_high := 0
+        }
+    }
+    kfree(hp)
+    return __peek64(ue + UE_F_X + UF_BITS) != 0 and __peek64(ue + UE_F_Y + UF_BITS) != 0 and __peek64(ue + UE_F_BUTTONS + UF_BITS) != 0
+}
+
+# === Reports ================================================================
+
+# Give the controller one more buffer to fill.
+proc hid_queue(ue) {
+    alloc ring := ue + UE_RING
+    alloc buf := __peek64(ue + UE_BUFS) + __peek64(ring + XR_AT) * __peek64(ue + UE_BUF_LEN)
+    trb_put(ring, virt_to_phys(buf), __peek64(ue + UE_ASK), (TRB_NORMAL << 10) | TRB_IOC)
+    return 0
+}
+
+proc hid_bell(ue) {
+    alloc dev := __peek64(ue + UE_DEV)
+    return xhci_ring_bell(__peek64(dev + UD_HC), __peek64(dev + UD_SLOT), __peek64(ue + UE_NUM))
+}
+
+# A buffer has been filled, or something went wrong. Interrupts are off.
+proc hid_on_transfer(dev, endpoint, trb, cc, left) {
+    alloc ue := __peek64(dev + UD_ENDPOINTS)
+    loop ue != 0 and __peek64(ue + UE_NUM) != endpoint {
+        ue := __peek64(ue + UE_NEXT)
+    }
+    if ue == 0 {
+        return 0
+    }
+    if cc != CC_OK and cc != CC_SHORT {
+        if cc < 26 or cc > 28 {                 # these say that we stopped it
+            __poke64(ue + UE_HALTED, 1)
+            sched_wake(CHAN_USB)
+        }
+        return 0
+    }
+    alloc place := __lsr(trb - virt_to_phys(__peek64(ue + UE_RING + XR_TRBS)), 4)
+    if place < 0 or place >= __peek64(ue + UE_RING + XR_SIZE) {
+        return 0
+    }
+    alloc buf := __peek64(ue + UE_BUFS) + place * __peek64(ue + UE_BUF_LEN)
+    alloc nbytes := __peek64(ue + UE_ASK) - left
+    if __peek64(ue + UE_KIND) == USB_IS_KEYBOARD {
+        if nbytes >= 8 {
+            hid_on_keys(ue, buf)
+        }
+    } else {
+        hid_on_pointer(ue, buf, nbytes)
+    }
+    hid_queue(ue)
+    return hid_bell(ue)
+}
+
+# Start with an empty ring and fill it. One place stays free, as a full ring
+# looks like an empty one.
+proc hid_listen(ue) {
+    alloc flags := hal_irq_save()
+    alloc n := __peek64(ue + UE_RING + XR_SIZE) - 2
+    if n > 4 {
+        n := 4
+    }
+    loop n > 0 {
+        hid_queue(ue)
+        n -= 1
+    }
+    __poke64(ue + UE_HALTED, 0)
+    hid_bell(ue)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === Taking One On ==========================================================
+
+# Make the page of an endpoint: a ring of up to 16, and a buffer for each place
+# in it. A transfer is over when the buffer is full or a packet comes that is
+# shorter than it could be. So ask for just the packets that the longest report
+# takes: with more room, a report of only full packets would stay with the
+# controller until the next ones have filled it up.
+proc hid_make_room(ue, page, packet) {
+    alloc size := (packet & 0x7FF) * ((__lsr(packet, 11) & 3) + 1)
+    alloc longest := __lsr(__peek64(ue + UE_LONGEST) + 7, 3)
+    if size == 0 or size > 1024 {
+        return 0
+    }
+    if longest < 1 { longest := 1 }
+    if longest > 1024 { longest := 1024 }
+    alloc ask := __udiv(longest + size - 1, size) * size
+    alloc apart := (ask + 63) & ~63
+    alloc places := __udiv(PAGE_SIZE - 256, apart)
+    if places > 15 { places := 15 }
+    ring_reset(ue + UE_RING, page, places + 1, 1)
+    __poke64(ue + UE_BUFS, page + 256)
+    __poke64(ue + UE_BUF_LEN, apart)
+    __poke64(ue + UE_ASK, ask)
+    return places >= 2
+}
+
+# An interface of the device that is for people, with an endpoint that sends
+# reports. `kind` is its subclass and protocol: 0x101 is a keyboard and 0x102 a
+# mouse that a BIOS could use. Others can still be mice. Returns 1 when it is in
+# use, 0 when it is something else, and -1 when it does not do as it should.
+proc hid_add(dev, iface, kind, number, packet, interval, described) {
+    alloc keyboard := kind == 0x0101
+    alloc ue := kcalloc(UE_SIZE)
+    alloc page := dma_alloc(PAGE_SIZE)
+    alloc good := ue != 0 and page != 0 and number != 0
+    if good != 0 {
+        __poke64(ue + UE_DEV, dev)
+        __poke64(ue + UE_NUM, number * 2 + 1)
+        __poke64(ue + UE_IFACE, iface)
+        __poke64(ue + UE_LIGHTS, -1)
+    }
+    alloc ours := 1
+    if good != 0 {
+        if keyboard != 0 {
+            __poke64(ue + UE_KIND, USB_IS_KEYBOARD)
+            __poke64(ue + UE_LONGEST, 64)
+            good := usb_control(dev, 0x21, HID_SET_PROTOCOL, 0, iface, 0, 0) >= 0
+        } else {
+            __poke64(ue + UE_KIND, USB_IS_POINTER)
+            ours := hid_learn(dev, ue, kind, iface, described)
+            good := ours > 0
+        }
+    }
+    if good != 0 {
+        good := hid_make_room(ue, page, packet)
+    }
+    if good != 0 {
+        # Speak only when something changes. Not all know this request.
+        usb_control(dev, 0x21, HID_SET_IDLE, 0, iface, 0, 0)
+        good := usb_open_interrupt(dev, number * 2 + 1, packet, interval, ue + UE_RING)
+    }
+    if good == 0 {
+        if page != 0 { dma_free(page, PAGE_SIZE) }
+        if ue != 0 { kfree(ue) }
+        if ours == 0 {
+            return 0
+        }
+        return -1
+    }
+    alloc flags := hal_irq_save()
+    __poke64(ue + UE_NEXT, __peek64(dev + UD_ENDPOINTS))
+    __poke64(dev + UD_ENDPOINTS, ue)
+    __poke64(dev + UD_KIND, __peek64(dev + UD_KIND) | __peek64(ue + UE_KIND))
+    hal_irq_restore(flags)
+    hid_listen(ue)
+    return 1
+}
+
+# Read how a device describes its reports. A mouse that does so in a way we do
+# not understand still has the boot protocol. Returns 1 for a mouse, 0 for
+# something else, and -1 when the device does not answer.
+proc hid_learn(dev, ue, kind, iface, described) {
+    alloc got := 0
+    alloc buf := __peek64(__peek64(dev + UD_HC) + HC_BUF) + USB_ANSWER
+    if described > HID_REPORT_MOST {
+        described := HID_REPORT_MOST
+    }
+    if described > 0 {
+        got := usb_control(dev, 0x81, UR_DESCRIPTOR, HID_REPORT, iface, described, buf)
+        if got > 0 and hid_parse(ue, buf, got) != 0 {
+            if (kind & 0xFF00) == 0x0100 {
+                usb_control(dev, 0x21, HID_SET_PROTOCOL, 1, iface, 0, 0)
+            }
+            return 1
+        }
+    }
+    if kind != 0x0102 {
+        if got < 0 {
+            return -1
+        }
+        return 0
+    }
+    if usb_control(dev, 0x21, HID_SET_PROTOCOL, 0, iface, 0, 0) < 0 {
+        return -1
+    }
+    __poke64(ue + UE_LONGEST, 24)
+    __poke64(ue + UE_NUMBERED, 0)
+    hid_field(ue + UE_F_BUTTONS, 0, 0, 0, 3, 0, 1)
+    hid_field(ue + UE_F_X, 0, 1, 8, 8, -127, 127)
+    hid_field(ue + UE_F_Y, 0, 1, 16, 8, -127, 127)
+    __poke64(ue + UE_F_WHEEL + UF_BITS, 0)
+    return 1
+}
+
+# The device is going away. Let go of what it held down. Interrupts are off.
+proc hid_forget(dev) {
+    alloc ue := __peek64(dev + UD_ENDPOINTS)
+    loop ue != 0 {
+        if __peek64(ue + UE_KIND) == USB_IS_KEYBOARD {
+            alloc empty := ue + UE_REPEAT       # any 8 bytes that are zero
+            __poke64(empty, 0)
+            hid_on_keys(ue, empty)
+        } elif __peek64(ue + UE_BUTTONS) != 0 {
+            mouse_btns_usb := hid_buttons(0)
+            mouse_set(mouse_x, mouse_y, 0)
+        }
+        ue := __peek64(ue + UE_NEXT)
+    }
+    return 0
+}
+
+# Once the controller does not know the device any more.
+proc hid_free(dev) {
+    alloc ue := __peek64(dev + UD_ENDPOINTS)
+    loop ue != 0 {
+        alloc next := __peek64(ue + UE_NEXT)
+        dma_free(__peek64(ue + UE_RING + XR_TRBS), PAGE_SIZE)
+        kfree(ue)
+        ue := next
+    }
+    __poke64(dev + UD_ENDPOINTS, 0)
+    return 0
+}
+
+# What the USB task does for a device now and then: put an endpoint right that
+# met an error, and keep the light for Caps Lock up to date.
+proc hid_look_after(dev) {
+    alloc ue := __peek64(dev + UD_ENDPOINTS)
+    loop ue != 0 {
+        alloc number := __peek64(ue + UE_NUM)
+        if __peek64(ue + UE_HALTED) != 0 {
+            alloc ring := ue + UE_RING
+            usb_endpoint_command(dev, TRB_RESET_EP, number, 0)
+            if usb_control(dev, 2, UR_CLEAR, 0, 0x80 | __lsr(number, 1), 0, 0) >= 0 {
+                ring_reset(ring, __peek64(ring + XR_TRBS), __peek64(ring + XR_SIZE), 1)
+                if usb_endpoint_command(dev, TRB_MOVE_EP, number, ring_next(ring)) == CC_OK {
+                    hid_listen(ue)
+                }
+            }
+        }
+        if __peek64(ue + UE_KIND) == USB_IS_KEYBOARD {
+            alloc lights := kbd_caps << 1
+            if lights != __peek64(ue + UE_LIGHTS) {
+                __poke64(ue + UE_LIGHTS, lights)
+                alloc buf := __peek64(__peek64(dev + UD_HC) + HC_BUF) + USB_ANSWER
+                __poke8(buf, lights)
+                usb_control(dev, 0x21, HID_SET_REPORT, 0x0200, __peek64(ue + UE_IFACE), 1, buf)
+            }
+        }
+        ue := __peek64(ue + UE_NEXT)
+    }
+    return 0
+}
+
+# Every tick of the clock: keys that are held down.
+proc hid_tick() {
+    alloc hc := xhci_first
+    loop hc != 0 {
+        alloc slot := 1
+        loop slot <= XH_SLOT_MOST {
+            alloc dev := __peek64(__peek64(hc + HC_DEVS) + slot * 8)
+            if dev != 0 and (__peek64(dev + UD_KIND) & USB_IS_KEYBOARD) != 0 and __peek64(hc + HC_DEAD) == 0 {
+                alloc ue := __peek64(dev + UD_ENDPOINTS)
+                loop ue != 0 {
+                    if __peek64(ue + UE_REPEAT) != 0 and pit_ticks >= __peek64(ue + UE_REPEAT_AT) {
+                        __poke64(ue + UE_REPEAT_AT, pit_ticks + KEY_REPEAT_NEXT)
+                        hid_key(__peek64(ue + UE_REPEAT), 0)
+                        sched_wake(CHAN_DESKTOP)
+                    }
+                    ue := __peek64(ue + UE_NEXT)
+                }
+            }
+            slot += 1
+        }
+        hc := __peek64(hc + HC_NEXT)
+    }
+    return 0
+}
+
+# === Self-Test ==============================================================
+
+proc hid_bytes(hex_s, dst) {
+    alloc src := omg_cstr(hex_s)
+    alloc n := 0
+    loop __peek8(src + n * 2) != 0 {
+        __poke8(dst + n, (hid_digit(__peek8(src + n * 2)) << 4) | hid_digit(__peek8(src + n * 2 + 1)))
+        n += 1
+    }
+    return n
+}
+
+# Describe a mouse, give it one report, and see where the pointer went from the
+# middle of the screen.
+proc selftest_mouse(described, report_s, x, y, wheel, btns) {
+    alloc ue := kcalloc(UE_SIZE)
+    alloc buf := kcalloc(256)
+    if ue == 0 or buf == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc was_x := mouse_x
+    alloc was_y := mouse_y
+    alloc was_wheel := mouse_wheel
+    alloc was_btns := mouse_btns_usb
+    mouse_set(512, 384, 0)
+    alloc ok := hid_parse(ue, buf, hid_bytes(described, buf))
+    hid_on_pointer(ue, buf, hid_bytes(report_s, buf))
+    ok := ok != 0 and mouse_x == x and mouse_y == y and mouse_wheel == was_wheel + wheel and mouse_btns_usb == btns
+    mouse_btns_usb := was_btns
+    mouse_set(was_x, was_y, 0)
+    mouse_wheel := was_wheel
+    hal_irq_restore(flags)
+    kfree(ue)
+    kfree(buf)
+    return ok
+}
+
+# A description that is not for a mouse, or that makes no sense, is refused.
+proc selftest_not_mouse(described) {
+    alloc ue := kcalloc(UE_SIZE)
+    alloc buf := kcalloc(256)
+    if ue == 0 or buf == 0 {
+        return 0
+    }
+    alloc ok := hid_parse(ue, buf, hid_bytes(described, buf)) == 0
+    kfree(ue)
+    kfree(buf)
+    return ok
+}
+
+proc selftest_hid() {
+    # Like many wireless mice: numbered reports, sixteen buttons, axes of 12
+    # bits. The report says 5 to the right, 3 up, one step down, left button.
+    alloc wireless := "05010902A10185020901A1000509190129101500250195107501810205011601F826FF07750C95020930093181061581257F7508950109388106050C0A380295018106C0C0"
+    # Like the mouse of a virtual machine, which says where it is: in the middle
+    # and at the bottom, right button.
+    alloc virtual := "05010902A1010901A10005091901290315002501950375018102950175058101050109300931150026FF7F350046FF7F751095028102050109381581257F35004500750895018106C0C0"
+    # A game pad, and a mouse whose reports begin with 2^64 bits of nothing.
+    alloc pad := "05010905A10105091901290315002501950375018102950175058101050109300931150026FF00750895028102C0"
+    alloc huge := "05010902A10177FFFFFFFF97FFFFFFFF810105091901290315002501950375018102050109300931750895028106C0"
+    if selftest_not_mouse(pad) == 0 or selftest_not_mouse(huge) == 0 {
+        return 0
+    }
+    if selftest_mouse(wireless, "02010005D0FFFF00", 517, 381, -1, 1) == 0 {
+        return 0
+    }
+    return selftest_mouse(virtual, "020040FF7F00", __lsr(mouse_max_x() + 1, 1), mouse_max_y(), 0, 2)
+}

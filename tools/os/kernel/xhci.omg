@@ -1,0 +1,562 @@
+# tools/os/kernel/xhci.omg
+#
+# USB through xHCI controllers (eXtensible Host Controller Interface 1.2),
+# which every PC since about 2012 has and through which the ones since about
+# 2016 reach all of their USB ports.
+#
+# How it works: the controller takes work from rings of 16-byte records (TRBs)
+# in memory. One ring is for commands to the controller itself, and each
+# endpoint of each device has one for its transfers. A doorbell register says
+# that a ring has something new. Everything that happens comes back in one more
+# ring, of events. A bit in each record, the cycle bit, turns over with every
+# lap of a ring, which is how a new record is told from an old one.
+#
+# This file has the controller, its ports, and what it takes to move data.
+# usb.omg has the devices: finding out what they are, hubs, and unplugging.
+# usb_hid.omg has keyboards and mice.
+#
+# The controller raises no interrupts here. The timer looks at the event ring a
+# hundred times a second, which is as often as a mouse has news.
+#
+# Not here: the older controllers (EHCI, OHCI, UHCI), power saving, and
+# isochronous transfers.
+
+# === Registers (BAR 0) ======================================================
+
+alloc XH_CAPS          := 0x00          # length of this part, version
+alloc XH_PARAMS1       := 0x04
+alloc XH_PARAMS2       := 0x08
+alloc XH_CPARAMS       := 0x10
+alloc XH_DBOFF         := 0x14
+alloc XH_RTOFF         := 0x18
+
+# From HC_OP on.
+alloc XH_CMD           := 0x00
+alloc XH_STS           := 0x04
+alloc XH_PAGESIZE      := 0x08
+alloc XH_CRCR          := 0x18          # 64 bits
+alloc XH_DCBAAP        := 0x30          # 64 bits
+alloc XH_CONFIG        := 0x38
+alloc XH_PORTS         := 0x400         # 16 bytes for each port
+
+alloc XH_CMD_RUN       := 0x01
+alloc XH_CMD_RESET     := 0x02
+alloc XH_CMD_INTE      := 0x04
+alloc XH_STS_HALTED    := 0x0001
+alloc XH_STS_NOT_READY := 0x0800
+alloc XH_STS_BAD       := 0x1004        # it met an error it cannot go on from
+
+# From HC_RT on: interrupter 0.
+alloc XH_IMAN          := 0x20
+alloc XH_ERSTSZ        := 0x28
+alloc XH_ERSTBA        := 0x30          # 64 bits
+alloc XH_ERDP          := 0x38          # 64 bits
+
+# A port's status register. Writing a one to a change bit clears it, and so does
+# writing one to PORT_ENABLED to the port: PORT_KEEP is what may be written back.
+alloc PORT_CONNECTED   := 0x00000001
+alloc PORT_ENABLED     := 0x00000002
+alloc PORT_RESET       := 0x00000010
+alloc PORT_POWER       := 0x00000200
+alloc PORT_CONN_CHANGE := 0x00020000
+alloc PORT_RESET_DONE  := 0x00200000
+alloc PORT_CHANGES     := 0x00FE0000
+alloc PORT_WARM_RESET  := 0x80000000
+alloc PORT_KEEP        := 0x0E00C200
+
+# === TRBs ===================================================================
+
+alloc TRB_NORMAL       := 1
+alloc TRB_SETUP        := 2
+alloc TRB_DATA         := 3
+alloc TRB_STATUS       := 4
+alloc TRB_LINK         := 6
+alloc TRB_NEW_SLOT     := 9
+alloc TRB_FREE_SLOT    := 10
+alloc TRB_ADDRESS      := 11
+alloc TRB_CONFIGURE    := 12
+alloc TRB_EVALUATE     := 13
+alloc TRB_RESET_EP     := 14
+alloc TRB_STOP_EP      := 15
+alloc TRB_MOVE_EP      := 16
+alloc TRB_NOTHING      := 23
+alloc TRB_EV_TRANSFER  := 32
+alloc TRB_EV_COMMAND   := 33
+alloc TRB_EV_PORT      := 34
+
+alloc TRB_IOC          := 0x20          # tell when this one is done
+alloc TRB_IDT          := 0x40          # the data is in the record itself
+alloc TRB_IN           := 0x10000       # towards the PC
+alloc TRB_TOGGLE       := 0x02          # in a link: the next lap starts
+
+alloc CC_OK            := 1
+alloc CC_STALL         := 6             # the device refuses
+alloc CC_SHORT         := 13            # it had less to say, which is fine
+alloc CC_RING_STOPPED  := 24            # not about the command it names
+alloc CC_NONE          := -1            # no answer at all
+
+# === Records ================================================================
+
+# A ring. The last of its entries links back to the first.
+alloc XR_TRBS          := 0
+alloc XR_AT            := 8
+alloc XR_CYCLE         := 16
+alloc XR_SIZE          := 24
+
+alloc HC_REGS          := 0
+alloc HC_OP            := 8
+alloc HC_RT            := 16
+alloc HC_BELLS         := 24
+alloc HC_NUM           := 32
+alloc HC_PORTS         := 40            # how many
+alloc HC_CTX           := 48            # the size of a context: 32 or 64 bytes
+alloc HC_DEAD          := 56            # it stopped working
+alloc HC_CHANGED       := 64            # something happened at a port
+alloc HC_CMD           := 72            # a ring
+alloc HC_EVENTS        := 104           # a ring
+alloc HC_PENDING       := 136           # the address of the command on its way
+alloc HC_CC            := 144           # how it ended, and which slot it was for
+alloc HC_SLOT          := 152
+
+# From here to HC_BUF, a page each for the controller to see, and then to
+# HC_PORT_INFO, a table each with 256 entries (xhci_add).
+alloc HC_SLOTS         := 160           # the contexts of each slot
+alloc HC_ERST          := 168           # where the event ring is
+alloc HC_INPUT         := 176           # contexts for the controller to read
+alloc HC_BUF           := 184           # what devices say about themselves
+alloc HC_DEVS          := 192           # the device in each slot
+alloc HC_PORT_DEV      := 200           # the device at each port
+alloc HC_PORT_INFO     := 208           # USB version << 8 | slot type
+alloc HC_NEXT          := 216
+alloc HC_FAILS         := 224           # how often it stopped working lately
+alloc HC_FAILED_AT     := 232           # and when it last did
+alloc HC_ENT           := 240           # its row in the table of PCI devices
+alloc HC_SIZE          := 248
+
+alloc XH_RING          := 256           # entries in one page
+alloc XH_LIMIT_US      := 5_000_000
+alloc XH_SLOT_MOST     := 64
+alloc CHAN_USB         := 48            # something for the USB task to do
+
+alloc xhci_first       := 0
+alloc xhci_count       := 0
+
+proc xhci_put64(at, v) {
+    __poke32(at, v & 0xFFFFFFFF)
+    __poke32(at + 4, __lsr(v, 32))
+    return 0
+}
+
+proc xhci_warn(hc, omg_s) {
+    ser_puts("[OMG-OS] WARN: USB controller ")
+    ser_dec(__peek64(hc + HC_NUM))
+    ser_puts(omg_s)
+    ser_nl()
+    return 0
+}
+
+# === Rings ==================================================================
+
+# Start a ring over in memory that is there already.
+proc ring_reset(r, trbs, size, linked) {
+    __memset(trbs, 0, size * 16)
+    __poke64(r + XR_TRBS, trbs)
+    __poke64(r + XR_AT, 0)
+    __poke64(r + XR_CYCLE, 1)
+    __poke64(r + XR_SIZE, size)
+    if linked != 0 {
+        __poke64(trbs + (size - 1) * 16, virt_to_phys(trbs))
+    }
+    return 0
+}
+
+# Put a record into a ring. The cycle bit comes last: with it, it is the
+# controller's. Returns where the record is.
+proc trb_put(r, param, status, control) {
+    alloc at := __peek64(r + XR_AT)
+    alloc cycle := __peek64(r + XR_CYCLE)
+    alloc trb := __peek64(r + XR_TRBS) + at * 16
+    __poke64(trb, param)
+    __poke32(trb + 8, status)
+    __poke32(trb + 12, control | cycle)
+    at += 1
+    if at == __peek64(r + XR_SIZE) - 1 {
+        __poke32(__peek64(r + XR_TRBS) + at * 16 + 12, (TRB_LINK << 10) | TRB_TOGGLE | cycle)
+        at := 0
+        __poke64(r + XR_CYCLE, cycle ^ 1)
+    }
+    __poke64(r + XR_AT, at)
+    return trb
+}
+
+# Where the next record goes, with the cycle bit it will have, as the
+# controller wants to be told.
+proc ring_next(r) {
+    return virt_to_phys(__peek64(r + XR_TRBS) + __peek64(r + XR_AT) * 16) | __peek64(r + XR_CYCLE)
+}
+
+proc xhci_ring_bell(hc, slot, target) {
+    __poke32(__peek64(hc + HC_BELLS) + slot * 4, target)
+    return 0
+}
+
+# === Events =================================================================
+
+# Take what the controller has to say. Interrupts must be off: this runs in the
+# timer's interrupt, and in tasks that wait.
+proc xhci_poll(hc) {
+    alloc r := hc + HC_EVENTS
+    alloc taken := 0
+    loop taken < XH_RING {
+        alloc e := __peek64(r + XR_TRBS) + __peek64(r + XR_AT) * 16
+        alloc control := __peek32(e + 12)
+        if (control & 1) != __peek64(r + XR_CYCLE) {
+            break
+        }
+        alloc kind := __lsr(control, 10) & 63
+        alloc cc := __lsr(__peek32(e + 8), 24)
+        if kind == TRB_EV_TRANSFER {
+            alloc dev := __peek64(__peek64(hc + HC_DEVS) + __lsr(control, 24) * 8)
+            if dev != 0 {
+                usb_on_transfer(dev, __lsr(control, 16) & 31, __peek64(e), cc, __peek32(e + 8) & 0xFFFFFF)
+            }
+        } elif kind == TRB_EV_COMMAND {
+            if __peek64(e) == __peek64(hc + HC_PENDING) and cc != CC_RING_STOPPED {
+                __poke64(hc + HC_CC, cc)
+                __poke64(hc + HC_SLOT, __lsr(control, 24))
+                __poke64(hc + HC_PENDING, 0)
+            }
+        } elif kind == TRB_EV_PORT {
+            __poke64(hc + HC_CHANGED, 1)
+            sched_wake(CHAN_USB)
+        }
+        alloc at := __peek64(r + XR_AT) + 1
+        if at == XH_RING {
+            at := 0
+            __poke64(r + XR_CYCLE, __peek64(r + XR_CYCLE) ^ 1)
+        }
+        __poke64(r + XR_AT, at)
+        taken += 1
+    }
+    if taken > 0 {
+        alloc next := __peek64(r + XR_TRBS) + __peek64(r + XR_AT) * 16
+        xhci_put64(__peek64(hc + HC_RT) + XH_ERDP, virt_to_phys(next) | 8)
+    }
+    return taken
+}
+
+# The command on its way takes too long, perhaps because it waits for a device
+# that does not answer. Have the controller drop it. Returns whether it did.
+proc xhci_abort(hc, trb) {
+    alloc crcr := __peek64(hc + HC_OP) + XH_CRCR
+    xhci_put64(crcr, ring_next(hc + HC_CMD) | 4)
+    alloc stopped := poll_reg32(crcr, 8, 0, XH_LIMIT_US)
+    alloc flags := hal_irq_save()
+    xhci_poll(hc)
+    __poke64(hc + HC_PENDING, 0)
+    # If it was not even begun, it would be when the ring goes on.
+    __poke32(trb + 12, (TRB_NOTHING << 10) | (__peek32(trb + 12) & 1))
+    hal_irq_restore(flags)
+    return stopped
+}
+
+# Give the command ring one command and wait until it is done. Returns how it
+# ended, CC_OK if well. Only the USB task gives commands.
+proc xhci_command(hc, param, status, control) {
+    if __peek64(hc + HC_DEAD) != 0 {
+        return CC_NONE
+    }
+    alloc flags := hal_irq_save()
+    alloc trb := trb_put(hc + HC_CMD, param, status, control)
+    __poke64(hc + HC_PENDING, virt_to_phys(trb))
+    xhci_ring_bell(hc, 0, 0)
+    hal_irq_restore(flags)
+
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(XH_LIMIT_US)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        flags := hal_irq_save()
+        xhci_poll(hc)
+        hal_irq_restore(flags)
+        if __peek64(hc + HC_PENDING) == 0 {
+            return __peek64(hc + HC_CC)
+        }
+        alloc bad := (__peek32(__peek64(hc + HC_OP) + XH_STS) & (XH_STS_BAD | XH_STS_HALTED)) != 0
+        if late != 0 or bad != 0 {
+            if bad != 0 or xhci_abort(hc, trb) == 0 {
+                __poke64(hc + HC_DEAD, 1)
+            }
+            return CC_NONE
+        }
+        poll_relax(since)
+    }
+    return CC_NONE
+}
+
+# === Ports ==================================================================
+
+proc xhci_port(hc, n) {
+    return __peek64(hc + HC_OP) + XH_PORTS + (n - 1) * 16
+}
+
+# Change a port without touching what else its register holds.
+proc xhci_port_set(hc, n, bits) {
+    alloc reg := xhci_port(hc, n)
+    __poke32(reg, (__peek32(reg) & PORT_KEEP) | bits)
+    return 0
+}
+
+# Bring the device at a port to its first state. Returns whether the port is
+# ready for it.
+proc xhci_port_reset(hc, n) {
+    alloc reg := xhci_port(hc, n)
+    alloc usb3 := __lsr(__peek64(__peek64(hc + HC_PORT_INFO) + n * 8), 8) >= 3
+    if usb3 != 0 {
+        # These ports get ready by themselves.
+        if poll_reg32(reg, PORT_ENABLED, PORT_ENABLED, 200_000) != 0 {
+            return 1
+        }
+        xhci_port_set(hc, n, PORT_WARM_RESET)
+    } else {
+        xhci_port_set(hc, n, PORT_RESET)
+    }
+    poll_reg32(reg, PORT_RESET_DONE, PORT_RESET_DONE, 800_000)
+    xhci_port_set(hc, n, PORT_CHANGES & ~PORT_CONN_CHANGE)
+    return (__peek32(reg) & (PORT_ENABLED | PORT_CONNECTED)) == (PORT_ENABLED | PORT_CONNECTED)
+}
+
+# === Starting a Controller ==================================================
+
+# The firmware may be using the controller, to make a USB keyboard look like an
+# old one. Ask it to let go, and switch off its interrupts.
+proc xhci_take_over(hc, at) {
+    alloc deadline := deadline_us(1_000_000)
+    __poke32(at, __peek32(at) | 0x01000000)
+    loop (__peek32(at) & 0x00010000) != 0 {
+        if deadline_passed(deadline) != 0 {
+            xhci_warn(hc, ": the firmware does not let go of it")
+            __poke32(at, 0x01000000)
+            break
+        }
+        __pause()
+    }
+    __poke32(at + 4, (__peek32(at + 4) & 0x000E1FEE) | 0xE0000000)
+    return 0
+}
+
+# Go through the list of extra abilities: who owns the controller, and which
+# ports are for which version of USB.
+proc xhci_abilities(hc) {
+    alloc regs := __peek64(hc + HC_REGS)
+    alloc at := regs + (__lsr(__peek32(regs + XH_CPARAMS), 16) << 2)
+    alloc info := __peek64(hc + HC_PORT_INFO)
+    alloc left := 64
+    loop at != regs and left > 0 {
+        alloc head := __peek32(at)
+        if (head & 0xFF) == 1 {
+            xhci_take_over(hc, at)
+        } elif (head & 0xFF) == 2 {
+            alloc ports := __peek32(at + 8)
+            alloc p := ports & 0xFF
+            alloc end := p + (__lsr(ports, 8) & 0xFF)
+            loop p < end and p < 256 {
+                __poke64(info + p * 8, (__lsr(head, 24) << 8) | (__peek32(at + 12) & 31))
+                p += 1
+            }
+        }
+        if (head & 0xFF00) == 0 {
+            break
+        }
+        at += (__lsr(head, 8) & 0xFF) << 2
+        left -= 1
+    }
+    return 0
+}
+
+proc xhci_halt(hc) {
+    alloc op := __peek64(hc + HC_OP)
+    __poke32(op + XH_CMD, __peek32(op + XH_CMD) & ~(XH_CMD_RUN | XH_CMD_INTE))
+    return poll_reg32(op + XH_STS, XH_STS_HALTED, XH_STS_HALTED, 100_000)
+}
+
+# Whatever state the controller is in: from here on it does not touch memory,
+# and what it was given can be used for something else.
+proc xhci_quiet(hc) {
+    __poke64(hc + HC_DEAD, 1)
+    xhci_halt(hc)
+    alloc ent := __peek64(hc + HC_ENT)
+    alloc cmd := pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF
+    pci_ent_write32(ent, PCI_REG_COMMAND, cmd & (0xFFFF ^ PCI_CMD_MASTER))
+    return 0
+}
+
+# Bring the controller from any state to one where it works, with no devices.
+proc xhci_start(hc) {
+    alloc regs := __peek64(hc + HC_REGS)
+    alloc op := __peek64(hc + HC_OP)
+    alloc rt := __peek64(hc + HC_RT)
+    if __peek32(op + XH_STS) == 0xFFFFFFFF or poll_reg32(op + XH_STS, XH_STS_NOT_READY, 0, 1_000_000) == 0 {
+        return 0
+    }
+    xhci_halt(hc)
+    pci_enable(__peek64(hc + HC_ENT))
+    __poke32(op + XH_CMD, XH_CMD_RESET)
+    udelay(1000)                                # some must not be asked at once
+    if poll_reg32(op + XH_CMD, XH_CMD_RESET, 0, 1_000_000) == 0 {
+        return 0
+    }
+    if poll_reg32(op + XH_STS, XH_STS_NOT_READY, 0, 1_000_000) == 0 {
+        return 0
+    }
+
+    alloc flags := hal_irq_save()
+    __memset(__peek64(hc + HC_DEVS), 0, 256 * 8)
+    __memset(__peek64(hc + HC_PORT_DEV), 0, 256 * 8)
+    __memset(__peek64(hc + HC_SLOTS) + 8, 0, PAGE_SIZE - 8)     # entry 0 stays
+    ring_reset(hc + HC_CMD, __peek64(hc + HC_CMD + XR_TRBS), XH_RING, 1)
+    ring_reset(hc + HC_EVENTS, __peek64(hc + HC_EVENTS + XR_TRBS), XH_RING, 0)
+    __poke64(hc + HC_PENDING, 0)
+    hal_irq_restore(flags)
+
+    alloc slots := __peek32(regs + XH_PARAMS1) & 0xFF
+    if slots > XH_SLOT_MOST {
+        slots := XH_SLOT_MOST
+    }
+    __poke32(op + XH_CONFIG, slots)
+    xhci_put64(op + XH_DCBAAP, virt_to_phys(__peek64(hc + HC_SLOTS)))
+    xhci_put64(op + XH_CRCR, ring_next(hc + HC_CMD))
+    alloc events := virt_to_phys(__peek64(hc + HC_EVENTS + XR_TRBS))
+    alloc table := __peek64(hc + HC_ERST)
+    __poke64(table, events)
+    __poke64(table + 8, XH_RING)
+    __poke32(rt + XH_ERSTSZ, 1)
+    xhci_put64(rt + XH_ERDP, events)
+    xhci_put64(rt + XH_ERSTBA, virt_to_phys(table))
+    __poke32(op + XH_CMD, XH_CMD_RUN)
+    if poll_reg32(op + XH_STS, XH_STS_HALTED, 0, 100_000) == 0 {
+        return 0
+    }
+    alloc n := 1
+    loop n <= __peek64(hc + HC_PORTS) {
+        if (__peek32(xhci_port(hc, n)) & PORT_POWER) == 0 {
+            xhci_port_set(hc, n, PORT_POWER)
+        }
+        n += 1
+    }
+    __poke64(hc + HC_CHANGED, 1)
+    __poke64(hc + HC_DEAD, 0)
+    return 1
+}
+
+# Memory that the controller wants for itself.
+proc xhci_scratch(hc) {
+    alloc p2 := __peek32(__peek64(hc + HC_REGS) + XH_PARAMS2)
+    alloc n := ((__lsr(p2, 21) & 31) << 5) | (__lsr(p2, 27) & 31)
+    if n == 0 {
+        return 1
+    }
+    alloc list := dma_alloc(n * 8)
+    if list == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < n {
+        alloc page := dma_alloc(PAGE_SIZE)
+        if page == 0 {
+            return 0
+        }
+        __poke64(list + i * 8, virt_to_phys(page))
+        i += 1
+    }
+    __poke64(__peek64(hc + HC_SLOTS), virt_to_phys(list))
+    return 1
+}
+
+# The Intel chipsets of 2012 to 2015 have ports that belong to either an EHCI or
+# an xHCI controller. Give them to this one. Later ones have no EHCI any more.
+proc xhci_route_ports(ent) {
+    alloc nth := 0
+    alloc ehci := pci_find_class(0x0C, 0x03, 0x20, 0)
+    loop ehci != 0 and __peek16(ehci + PCI_OFF_VENDOR) != 0x8086 {
+        nth += 1
+        ehci := pci_find_class(0x0C, 0x03, 0x20, nth)
+    }
+    if ehci == 0 or __peek16(ent + PCI_OFF_VENDOR) != 0x8086 {
+        return 0
+    }
+    pci_ent_write32(ent, 0xD8, pci_ent_read32(ent, 0xDC))
+    pci_ent_write32(ent, 0xD0, pci_ent_read32(ent, 0xD4))
+    return 1
+}
+
+proc xhci_add(ent) {
+    pci_enable(ent)
+    alloc regs := pci_bar(ent, 0)
+    alloc hc := kcalloc(HC_SIZE)
+    if regs == 0 or hc == 0 {
+        return 0
+    }
+    alloc caps := __peek32(regs + XH_CAPS)
+    __poke64(hc + HC_NUM, xhci_count)
+    __poke64(hc + HC_ENT, ent)
+    if caps == 0xFFFFFFFF {
+        xhci_warn(hc, " does not answer")
+        return 0
+    }
+    __poke64(hc + HC_REGS, regs)
+    __poke64(hc + HC_OP, regs + (caps & 0xFF))
+    __poke64(hc + HC_RT, regs + (__peek32(regs + XH_RTOFF) & ~31))
+    __poke64(hc + HC_BELLS, regs + (__peek32(regs + XH_DBOFF) & ~3))
+    __poke64(hc + HC_PORTS, __lsr(__peek32(regs + XH_PARAMS1), 24))
+    __poke64(hc + HC_CTX, 32)
+    if (__peek32(regs + XH_CPARAMS) & 4) != 0 {
+        __poke64(hc + HC_CTX, 64)
+    }
+    if (__peek32(__peek64(hc + HC_OP) + XH_PAGESIZE) & 1) == 0 {
+        xhci_warn(hc, " is not one this driver can use")
+        return 0
+    }
+    __poke64(hc + HC_CMD + XR_TRBS, dma_alloc(PAGE_SIZE))
+    __poke64(hc + HC_EVENTS + XR_TRBS, dma_alloc(PAGE_SIZE))
+    alloc pages := __peek64(hc + HC_CMD + XR_TRBS) != 0 and __peek64(hc + HC_EVENTS + XR_TRBS) != 0
+    alloc field := HC_SLOTS
+    loop field <= HC_PORT_INFO {
+        alloc p := 0
+        if field >= HC_DEVS {
+            p := kcalloc(256 * 8)
+        } else {
+            p := dma_alloc(PAGE_SIZE)
+        }
+        pages := pages and p != 0
+        __poke64(hc + field, p)
+        field += 8
+    }
+    if pages == 0 or xhci_scratch(hc) == 0 {
+        xhci_warn(hc, ": not enough memory")
+        return 0
+    }
+    xhci_abilities(hc)
+    xhci_route_ports(ent)
+    if xhci_start(hc) == 0 {
+        xhci_warn(hc, " does not start")
+        return 0
+    }
+    __poke64(hc + HC_NEXT, xhci_first)
+    xhci_first := hc
+    xhci_count += 1
+    return 1
+}
+
+proc xhci_init() {
+    alloc nth := 0
+    loop 1 {
+        alloc ent := pci_find_class(0x0C, 0x03, 0x30, nth)
+        if ent == 0 {
+            break
+        }
+        xhci_add(ent)
+        nth += 1
+    }
+    return xhci_count
+}

@@ -75,7 +75,9 @@ alloc kbd_e0            := 0
 
 alloc mouse_x           := 0
 alloc mouse_y           := 0
-alloc mouse_btns        := 0
+alloc mouse_btns        := 0             # down on any mouse
+alloc mouse_btns_ps2    := 0
+alloc mouse_btns_usb    := 0
 alloc mouse_prev_btns   := 0
 alloc mouse_dirty       := 0
 alloc mouse_ready       := 0
@@ -240,9 +242,13 @@ proc kbd_on_irq() {
 
     alloc is_e0 := kbd_e0
     kbd_e0 := 0
-    alloc released := (sc & 0x80) != 0
-    alloc code := sc & 0x7F
+    return kbd_key(sc & 0x7F, is_e0, (sc & 0x80) != 0)
+}
 
+# A key went down or up: its code in the first scancode set, whether 0xE0 came
+# before it, and which of the two. USB keyboards come in here as well.
+# Interrupts are off.
+proc kbd_key(code, is_e0, released) {
     # Track left/right modifier states accurately.
     if code == 0x2A and is_e0 == 0 {
         kbd_lshift := released == 0
@@ -275,6 +281,7 @@ proc kbd_on_irq() {
     if code == 0x3A and is_e0 == 0 {
         if released == 0 {
             kbd_caps := kbd_caps ^ 1
+            sched_wake(CHAN_USB)            # for the light
         }
         return 0
     }
@@ -373,7 +380,31 @@ proc mouse_take_wheel() {
     return w
 }
 
+# Newer PCs have no 8042 controller, and nothing answers at its ports.
+proc ps2_missing() {
+    return __inb(KBD_STAT_PORT) == 0xFF
+}
+
 proc mouse_init() {
+    mouse_has_wheel := 0
+    if ps2_missing() == 0 {
+        mouse_start()
+    }
+    mouse_x         := __lsr(mouse_max_x() + 1, 1)
+    mouse_y         := __lsr(mouse_max_y() + 1, 1)
+    mouse_wheel     := 0
+    mouse_btns      := 0
+    mouse_prev_btns := 0
+    mouse_cycle     := 0
+    mouse_b0        := 0
+    mouse_b1        := 0
+    mouse_b2        := 0
+    mouse_dirty     := 1
+    mouse_ready     := 1
+    return 0
+}
+
+proc mouse_start() {
     # Flush any pending output bytes before configuring the auxiliary port.
     alloc spins := 64
     loop spins > 0 {
@@ -403,8 +434,6 @@ proc mouse_init() {
     mouse_read()
 
     # IntelliMouse magic sample-rate sequence: 200, 100, 80 -> device ID 3 enables 4-byte packets.
-    mouse_has_wheel := 0
-    mouse_wheel     := 0
     mouse_set_rate(200)
     mouse_set_rate(100)
     mouse_set_rate(80)
@@ -420,25 +449,6 @@ proc mouse_init() {
 
     mouse_write(0xF4)
     mouse_read()
-
-    if bi_fb_w > 0 {
-        mouse_x := __udiv(bi_fb_w, 2)
-    } else {
-        mouse_x := 512
-    }
-    if bi_fb_h > 0 {
-        mouse_y := __udiv(bi_fb_h, 2)
-    } else {
-        mouse_y := 384
-    }
-    mouse_btns      := 0
-    mouse_prev_btns := 0
-    mouse_cycle     := 0
-    mouse_b0        := 0
-    mouse_b1        := 0
-    mouse_b2        := 0
-    mouse_dirty     := 1
-    mouse_ready     := 1
     return 0
 }
 
@@ -490,42 +500,46 @@ proc mouse_on_irq() {
     }
 
     # IntelliMouse Z-axis scroll wheel (signed low 4 bits of byte 3):
-    # PS/2 sends dz < 0 for scroll UP and dz > 0 for scroll DOWN, so
-    # subtracting dz accumulates positive (+1) for UP and negative (-1) for DOWN.
+    # PS/2 sends dz < 0 for scroll UP and dz > 0 for scroll DOWN.
     # Require valid 8-bit sign-extended 4-bit delta (-8..+7 => 0..7 or 248..255)
     # so any transient 1-packet desync never injects a spurious jump.
-    if mouse_has_wheel != 0 {
-        if b3 <= 7 or b3 >= 248 {
-            alloc dz := b3 & 0x0F
-            if dz >= 8 {
-                dz -= 16
-            }
-            if dz != 0 {
-                mouse_wheel -= dz
-            }
+    alloc dz := 0
+    if mouse_has_wheel != 0 and (b3 <= 7 or b3 >= 248) {
+        dz := b3 & 0x0F
+        if dz >= 8 {
+            dz -= 16
         }
     }
+    mouse_btns_ps2 := mouse_b0 & 7
+    return mouse_set(mouse_x + dx, mouse_y - dy, 0 - dz)
+}
 
-    alloc max_x := bi_fb_w - 1
-    if max_x < 0 {
-        max_x := 1023
+proc mouse_max_x() {
+    if bi_fb_w <= 0 {
+        return 1023
     }
-    alloc max_y := bi_fb_h - 1
-    if max_y < 0 {
-        max_y := 767
+    return bi_fb_w - 1
+}
+
+proc mouse_max_y() {
+    if bi_fb_h <= 0 {
+        return 767
     }
+    return bi_fb_h - 1
+}
 
-    alloc nx := mouse_x + dx
-    if nx < 0 { nx := 0 }
-    if nx > max_x { nx := max_x }
-
-    alloc ny := mouse_y - dy
-    if ny < 0 { ny := 0 }
-    if ny > max_y { ny := max_y }
-
-    mouse_x     := nx
-    mouse_y     := ny
-    mouse_btns  := mouse_b0 & 7
+# News from a mouse of any kind: where the pointer should be, and how far the
+# wheel was turned (up is positive). The buttons that are down (1 left, 2 right,
+# 4 middle) are in mouse_btns_ps2 or mouse_btns_usb. Interrupts are off.
+proc mouse_set(x, y, wheel) {
+    if x < 0 { x := 0 }
+    if x > mouse_max_x() { x := mouse_max_x() }
+    if y < 0 { y := 0 }
+    if y > mouse_max_y() { y := mouse_max_y() }
+    mouse_x     := x
+    mouse_y     := y
+    mouse_wheel += wheel
+    mouse_btns  := mouse_btns_ps2 | mouse_btns_usb
     mouse_dirty := 1
     return 0
 }
