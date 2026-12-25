@@ -286,19 +286,20 @@ proc cores_halt() {
 # === Starting the Others ====================================================
 #
 # A core starts in 16-bit mode, in the page CORE_START. The code there takes it to
-# 64-bit mode on the boot loader's page tables, and jumps to OP_CORE_START, which
-# is in the kernel's page tables too and changes to them. What it needs to know
-# lies behind the code. One core starts at a time.
+# 64-bit mode on the boot loader's page tables, and jumps to OP_CORE_START. That
+# page is at its physical address in those tables, and at DIRECT_BASE as well, where
+# it goes on before it changes to the kernel's. What it needs to know lies behind the
+# code. One core starts at a time.
 
-alloc CORE_START       := 0x00031000
-alloc CS_TR            := 0x00031F00      # selector of its TSS
-alloc CS_CR0           := 0x00031F08
-alloc CS_CR3           := 0x00031F10
-alloc CS_CR4           := 0x00031F18
-alloc CS_EFER          := 0x00031F20
-alloc CS_STACK         := 0x00031F28
-alloc CS_ENTRY         := 0x00031F30
-alloc CS_HERE          := 0x00031F38      # 1: it has arrived in core_main, 2: it takes part
+alloc CORE_START       := DIRECT_BASE + 0x31000
+alloc CS_TR            := DIRECT_BASE + 0x31F00      # selector of its TSS
+alloc CS_CR0           := DIRECT_BASE + 0x31F08
+alloc CS_CR3           := DIRECT_BASE + 0x31F10
+alloc CS_CR4           := DIRECT_BASE + 0x31F18
+alloc CS_EFER          := DIRECT_BASE + 0x31F20
+alloc CS_STACK         := DIRECT_BASE + 0x31F28
+alloc CS_ENTRY         := DIRECT_BASE + 0x31F30
+alloc CS_HERE          := DIRECT_BASE + 0x31F38      # 1: it has arrived in core_main, 2: it takes part
 
 alloc cs_time          := 0               # for core_compare_clocks
 alloc cs_warp          := 0
@@ -329,20 +330,26 @@ proc core_code_init() {
 # This part, and the ways into system calls, have to be there before vmm_init makes
 # the page read-only.
 proc core_ops_init() {
+    # lgdt [GDTR_ADDR], all of the address this time
+    alloc p := cpu_asm_to(cpu_asm(OP_CORE_START, "0f0115"), GDTR_ADDR, 0)
     # mov eax,0x10; mov ds,eax; mov es,eax; mov ss,eax; xor eax,eax; mov fs,eax;
     # mov gs,eax
-    alloc p := cpu_asm(OP_CORE_START, "b810000000 8ed8 8ec0 8ed0 31c0 8ee0 8ee8")
+    p := cpu_asm(p - CPU_OPS, "b810000000 8ed8 8ec0 8ed0 31c0 8ee0 8ee8")
     # mov eax,[CS_TR]; ltr ax; mov rax,[CS_CR4]; mov cr4,rax
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "8b0425"), CS_TR)
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f00d8 488b0425"), CS_CR4)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "8b05"), CS_TR, 0)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "0f00d8 488b05"), CS_CR4, 0)
     # mov rax,[CS_CR0]; mov cr0,rax; mov ecx,MSR_EFER; xor edx,edx; mov eax,[CS_EFER]
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f22e0 488b0425"), CS_CR0)
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f22c0 b9800000c0 31d2 8b0425"), CS_EFER)
-    # wrmsr; mov rsp,[CS_STACK]; mov rbx,[CS_ENTRY]; mov rax,[CS_CR3]; mov cr3,rax
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f30 488b2425"), CS_STACK)
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "488b1c25"), CS_ENTRY)
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "488b0425"), CS_CR3)
-    # xor ebp,ebp; push 0; jmp rbx
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "0f22e0 488b05"), CS_CR0, 0)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "0f22c0 b9800000c0 31d2 8b05"), CS_EFER, 0)
+    # wrmsr; mov rsp,[CS_STACK]; mov rbx,[CS_ENTRY]; mov rax,[CS_CR3]
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "0f30 488b25"), CS_STACK, 0)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "488b1d"), CS_ENTRY, 0)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "488b05"), CS_CR3, 0)
+    # mov rdx,the next instruction but one, at DIRECT_BASE; jmp rdx
+    p := cpu_asm(p - CPU_OPS, "48ba")
+    __poke64(p, p + 10)
+    p := cpu_asm(p + 8 - CPU_OPS, "ffe2")
+    # mov cr3,rax; xor ebp,ebp; push 0; jmp rbx
     cpu_asm(p - CPU_OPS, "0f22d8 31ed 6a00 ffe3")
     alloc c := 0
     loop c < CORE_MAX {
@@ -449,7 +456,7 @@ proc core_start(core, id) {
     alloc tries := 0
     loop tries < 2 and __peek32(CS_HERE) == 0 {
         flags := hal_irq_save()
-        lapic_send(id, ICR_START | __lsr(CORE_START, 12))
+        lapic_send(id, ICR_START | __lsr(virt_to_phys(CORE_START), 12))
         hal_irq_restore(flags)
         alloc deadline := deadline_us(200 + tries * 2_000_000)
         loop __peek32(CS_HERE) == 0 and deadline_passed(deadline) == 0 {
@@ -482,6 +489,7 @@ proc core_say(core, what) {
 # The page where the cores start is free memory after a start from a BIOS. After
 # UEFI the firmware can still have something there.
 proc core_page_free() {
+    alloc page := virt_to_phys(CORE_START)
     alloc i := 0
     alloc free := 0
     loop i < pmm_e820_count() {
@@ -489,11 +497,11 @@ proc core_page_free() {
         alloc base := __peek64(e)
         alloc end := base + __peek64(e + 8)
         i += 1
-        if base < CORE_START + PAGE_SIZE and end > CORE_START {
+        if base < page + PAGE_SIZE and end > page {
             if __peek32(e + 16) != 1 {
                 return 0
             }
-            if base <= CORE_START and end >= CORE_START + PAGE_SIZE {
+            if base <= page and end >= page + PAGE_SIZE {
                 free := 1
             }
         }

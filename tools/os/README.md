@@ -399,13 +399,14 @@ This is tested in QEMU with up to 16 cores, started by a BIOS, and with 4, start
 
 ### Memory Protection
 
-The bootloader maps the first 4 GiB onto itself, all of it writable and executable. `vmm_init` replaces that map early in the boot:
+The bootloader maps the first 4 GiB twice, onto itself and from `0x0000_4000_0000_0000` (`DIRECT_BASE`) on, all of it writable and executable, and starts the kernel at its address in the second map. `vmm_init` replaces both early in the boot:
 
 | Virtual Address | What | Access |
 | --------------- | ---- | ------ |
-| `0x0000_0000_0000_0000` – `0x0000_0000_003F_FFFF` | The low 4 MiB, same virtual as physical, only the pages in use | Kernel code: read, execute. Kernel data, TSS, DMA buffer, boot stack: read, write. GDT, IDT, E820 map, BootInfo, BIOS area: read. Everything else, page 0 included: absent |
-| `0x0000_0000_0040_0000` – `0x0000_3FFF_FFFF_FFFF` | The running program, if there is one ([Programs](#programs)). Different for each | As the program's areas say, never both write and execute |
-| `0x0000_4000_0040_0000` – `0x0000_407F_FFFF_FFFF` | The direct map: physical 4 MiB – 4 GiB, and above that what the firmware calls free, up to 512 GiB. Pages from `pmm_alloc_page` and the heap are used through it (`phys_to_virt`, `virt_to_phys`) | Read, write |
+| `0x0000_0000_0000_0000` – `0x0000_0000_0000_FFFF` | Nothing, so that address 0 and what is near it is an error | Absent |
+| `0x0000_0000_0001_0000` – `0x0000_3FFF_FFFF_FFFF` | The running program, if there is one ([Programs](#programs)). Different for each | As the program's areas say, never both write and execute |
+| `0x0000_4000_0000_0000` – `0x0000_4000_003F_FFFF` | The direct map begins: the low 4 MiB of physical memory, with the kernel, only the pages in use | Kernel code: read, execute. Kernel data, TSS, DMA buffer, boot stack: read, write. GDT, IDT, E820 map, BootInfo, BIOS area: read. Everything else, page 0 included: absent |
+| `0x0000_4000_0040_0000` – `0x0000_407F_FFFF_FFFF` | The rest of the direct map: physical 4 MiB – 4 GiB, and above that what the firmware calls free, up to 512 GiB. Pages from `pmm_alloc_page` and the heap are used through it (`phys_to_virt`, `virt_to_phys`) | Read, write |
 | `0x0000_4080_0000_0000`+ | Kernel stacks, one per 64 KiB: 16 KiB of stack at the top, nothing below it | Read, write |
 | `0x0000_4100_0000_0000`+ | The screen (writes are gathered), and registers of devices that lie above 4 GiB (not cached) | Read, write |
 
@@ -588,7 +589,7 @@ Then `omg --build hello.omg hello` on the console makes a program, and `./hello`
 
 ### Physical Memory Map
 
-This is the layout the bootloader leaves. Addresses below 4 MiB are also their virtual addresses.
+This is the layout the bootloader leaves. The kernel sees all of it at `DIRECT_BASE` more than that.
 
 | Physical Address | Size | Purpose |
 | ---------------- | ---- | ------- |
@@ -599,7 +600,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0000_7C00` – `0x0000_7DFF` | 512 B | Stage 1 MBR bootloader |
 | `0x0000_7E00` – `0x0000_8DFF` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `0x0001_0000` – `0x0001_3FFF` | 16 KiB | Stage 2 INT 13h disk bounce buffer (32 sectors per read) |
-| `0x0002_0000` – `0x0002_5FFF` | 24 KiB | 64-bit page tables: PML4 (`0x20000`), PDPT (`0x21000`), 4× PD (`0x22000`–`0x25FFF` → 2,048 × 2 MiB identity pages = 4 GiB) |
+| `0x0002_0000` – `0x0002_5FFF` | 24 KiB | 64-bit page tables: PML4 (`0x20000`), PDPT (`0x21000`), 4× PD (`0x22000`–`0x25FFF` → 2,048 × 2 MiB pages = 4 GiB). Entries 0 and 128 of the PML4 are the same |
 | `0x0002_8000` – `0x0002_8219` | 538 B | 64-bit GDT (`0x28000`), with a TSS descriptor for each processor core, its GDTR (`0x28200`) and the IDTR (`0x28210`); the bootloader's own GDTR is at `0x28030` |
 | `0x0002_9000` – `0x0002_9FFF` | 4 KiB | 256-entry 64-bit IDT |
 | `0x0002_A000` – `0x0002_AFFF` | 4 KiB | Hand-assembled privileged instructions (`cpu.omg`) |
@@ -611,7 +612,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0010_0000` – `0x003F_FFFF` | ≤ 3 MiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000`+ | 32 KiB per GiB | The bitmap of free pages. It goes into the first free piece of memory above 4 MiB that is large enough, which is nearly always here |
 | behind it | dynamic | PMM-allocated physical pages: kernel heap (1–8 MiB at the start, more when it is needed), the picture of the console, task stacks |
-| MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer (identity-mapped within 0–4 GiB) |
+| MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer |
 
 Started by UEFI, the kernel finds the same things in the same places, except those that belong to the BIOS boot loader (below `0x5000`, and Stage 1, Stage 2 and the bounce buffer). `0x0002_6000` holds one more page table then, if the firmware put the loader above 4 GiB.
 
