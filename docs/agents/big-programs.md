@@ -205,7 +205,13 @@ Things to know before changing it:
 - After any change to the layout, compare with Chromium on pages made up
   at random: `node tests/browser/layouts.js BROWSER SEED COUNT KINDS`.
   It cuts what differs down to a few boxes. What it finds and is mended
-  goes into `tests/browser/pages/js/layout.html`.
+  goes into `tests/browser/pages/js/layout.html`. Whole pages, with and
+  without a doctype: `node tests/browser/whole.js --random SEED COUNT >
+  FILE` writes them with Chromium's answers, `check whole FILE` compares.
+- **Old pages** (`doc.quirks`, `doc.nearly`): `css.by_old_rules()` has to
+  be told before a style sheet is read, and `layout.build()` looks at the
+  document. `old_rules` and `low_lines` in `layout.omg` are for all boxes
+  of the page.
 - JavaScript numbers are Floats always; `undefined` is OMG's none;
   `null` is handle 0.
 - Options: `--screenshot FILE`, `--size WxH`, `--scroll N`,
