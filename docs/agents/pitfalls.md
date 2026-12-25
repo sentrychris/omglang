@@ -52,7 +52,7 @@ them are in [language.md](language.md).
   a second `alloc` of the same name in a proc silently rebinds.
 - At the top level, `alloc` of a name twice is a SyntaxError, even in
   two separate loops. Declare once above both, or move the code into
-  a proc.
+  a proc. So is a second `proc` or `class` of the same name.
 - A nested proc may only use enclosing locals declared above it.
   Put all `alloc` state first, then the nested procs.
 - Closures created in a loop at the **top level** all share one global;

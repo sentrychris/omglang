@@ -1313,6 +1313,8 @@ emit [rex.describe(), fido.speak(), Animal.count, Dog.kingdom(), is_a, is_not_s,
     assert.deepEqual(problems(';;;omg\nclass A {}\nclass B extends A {\n    alloc x := super.foo()\n}\n'), ['4 super-outside-method 1']);
     assert.deepEqual(problems(';;;omg\nclass A {\n    proc f() { return super.foo() }\n}\n'), ['3 super-without-parent 1']);
     assert.deepEqual(problems(';;;omg\nclass A {}\nclass A {}\n'), ['3 duplicate-alloc 1']);
+    assert.deepEqual(problems(';;;omg\nproc f() {}\nproc f() {}\nf()\n'), ['3 duplicate-alloc 1']);
+    assert.deepEqual(problems(';;;omg\nif true { proc f() {} }\nproc f() {}\nf()\n'), ['3 redefined 2']);
     assert.deepEqual(problems(';;;omg\nimport "./models.omg" as models\nalloc b := models.Box()\nemit b\n'), ['3 arity 2']);
 });
 
