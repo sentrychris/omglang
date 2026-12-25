@@ -39,6 +39,19 @@ bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--
 
 `--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports. `--add <file>[=path]` puts another file, or a directory with all that is in it, on the disk; it may be repeated. [`tools/os/image.omg`](image.omg) does the same with an image that exists already (see [Filesystem](#filesystem)).
 
+`--size <MiB>` makes the disk larger than 20 MiB.
+
+#### All of the system
+
+That disk has the kernel and its own desktop. One with everything, the window server, the shell of the desktop, the applications, the command shell and the tools, comes from a second program:
+
+```sh
+bin/omg tools/os/build_system.omg omgos       # about 6 seconds
+./tools/os/run-qemu.sh omgos.img -m 256M
+```
+
+It compiles the programs listed in [`tools/os/system.toml`](system.toml) and puts them on a disk of 128 MiB (`--size` changes that) together with the fonts, the services and the OMG toolchain. The kernel then starts `/bin/init`, which starts the desktop (see [`tools/init`](../init/) and [`tools/desktop`](../desktop/)). To put a program of yours on the disk, add a line to that file, or `--add FILE=bin/NAME`.
+
 ### 2. Boot in Oracle VirtualBox (Windows)
 
 Launch an interactive graphical VM (`128 MiB` RAM, VBoxVGA, PS/2 keyboard/mouse, PIIX4 IDE, and **Sound Blaster 16** hardware audio via `--audio-controller sb16`):

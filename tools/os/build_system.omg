@@ -1,0 +1,185 @@
+;;;omg
+# tools/os/build_system.omg
+#
+# Builds a disk with all of OMG OS on it: the kernel, the first program, the
+# desktop, the applications, the command shell and the tools.
+#
+#   bin/omg tools/os/build_system.omg [options] [PREFIX]
+#
+# writes PREFIX.img and PREFIX.vhd. What goes on the disk is in system.toml.
+# This program compiles what is listed there, several programs at once, and
+# hands the rest over to build_os.omg, which knows how a disk is laid out.
+# build_os.omg is compiled first too: that takes seconds and saves a minute.
+
+import "std/path" as path
+import "std/toml" as toml
+
+proc help() {
+    emit "Usage: bin/omg tools/os/build_system.omg [options] [PREFIX]"
+    emit ""
+    emit "Writes PREFIX.img and PREFIX.vhd (default: omgos), a disk with all of OMG OS."
+    emit "The compiled programs stay in PREFIX.parts."
+    emit ""
+    emit "  --size MIB        How large the disk is (default: 128)"
+    emit "  --add FILE[=PATH] Also put this file, or directory, on the disk"
+    emit "  --list FILE       What goes on the disk (default: tools/os/system.toml)"
+    emit "  --omg FILE        The toolchain to compile with (default: bin/omg)"
+    emit "  --jobs N          Compile this many programs at once (default: 4)"
+}
+
+proc fail(text) {
+    exit_with_error(f"build_system: {text}")
+}
+
+proc read_options() {
+    alloc o := {"size": "128", "list": "", "omg": "", "jobs": "4", "add": [], "prefix": ""}
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        if a == "-h" or a == "--help" {
+            help()
+            exit(0)
+        }
+        if a[:2] == "--" {
+            alloc name := a[2:]
+            if name == "prefix" or not (name in o) {
+                fail(f"unknown option '{a}'")
+            }
+            if i + 1 == length(args) {
+                fail(f"{a} needs a value")
+            }
+            if name == "add" {
+                append(o.add, args[i + 1])
+            } else {
+                o[name] := args[i + 1]
+            }
+            i += 2
+        } elif o.prefix == "" {
+            o.prefix := a
+            i += 1
+        } else {
+            fail(f"unexpected argument '{a}'")
+        }
+    }
+    if o.prefix == "" { o.prefix := "omgos" }
+    return o
+}
+
+proc number(text, what) {
+    alloc n := 0
+    try {
+        n := int(text)
+    } except err {
+        n := 0
+    }
+    if n < 1 {
+        fail(f"{what} is a number, not '{text}'")
+    }
+    return n
+}
+
+proc text_of(file) {
+    alloc h := file_open(file, "r")
+    alloc text := file_read(h)
+    file_close(h)
+    return text
+}
+
+# Runs all of `work`, a list of {name, argv}, `jobs` at a time. What a program
+# says goes to a file, and is shown when it fails.
+proc run_all(work, jobs, parts) {
+    alloc waiting := work
+    alloc running := []
+    alloc failed := []
+    loop length(waiting) + length(running) > 0 {
+        loop length(running) < jobs and length(waiting) > 0 {
+            alloc job := waiting[0]
+            waiting := waiting[1:]
+            job.log := path.join(parts, f"{path.basename(job.name)}.log")
+            job.process := process_start(job.argv, {"stdin": "null", "stdout": f">{job.log}", "stderr": "stdout"}).process
+            append(running, job)
+        }
+        alloc still := []
+        for job in running {
+            alloc code := process_wait(job.process, 20)
+            if code == none {
+                append(still, job)
+            } elif code != 0 {
+                emit f"{job.name}: failed"
+                print(text_of(job.log))
+                append(failed, job.name)
+            } else {
+                emit f"  {job.name}"
+            }
+        }
+        running := still
+    }
+    if length(failed) > 0 {
+        fail(f"{length(failed)} of {length(work)} programs did not compile")
+    }
+}
+
+# The programs of the list, with those in a directory one by one.
+proc all_programs(root, list) {
+    alloc out := {}
+    for target, source in list {
+        if source[length(source) - 1] != "/" {
+            out[target] := source
+            continue
+        }
+        for name in read_dir(path.join(root, source)) {
+            if path.ext(name) == ".omg" { out[target + path.stem(name)] := source + name }
+        }
+    }
+    return out
+}
+
+# The same file seen from any directory. An absolute one stays as it is.
+proc whole(file) { return path.join(current_dir, file) }
+
+proc main() {
+    alloc o := read_options()
+    alloc root := whole(path.join(path.dirname(module_file), "../.."))
+    alloc windows := file_exists("C:\\")
+    alloc exe := ""
+    if windows { exe := ".exe" }
+    if o.omg == "" { o.omg := path.join(root, f"bin/omg{exe}") }
+    if o.list == "" { o.list := path.join(root, "tools/os/system.toml") }
+    alloc omg := o.omg
+    alloc jobs := number(o.jobs, "--jobs")
+    if not file_exists(omg) { fail(f"there is no {omg}") }
+    if not file_exists(o.list) { fail(f"there is no {o.list}") }
+    alloc list := toml.parse(text_of(o.list))
+
+    alloc parts := whole(f"{o.prefix}.parts")
+    make_dir(parts)
+    alloc builder := path.join(parts, f"build_os{exe}")
+    alloc work := [{"name": "build_os", "argv": [omg, "--build", path.join(root, "tools/os/build_os.omg"), builder]}]
+    alloc argv := [builder, "--source", path.join(root, "tools/os"), "--size", o.size]
+    alloc programs := all_programs(root, list.programs)
+    for target in programs {
+        alloc source := path.join(root, programs[target])
+        alloc out := path.join(parts, path.basename(target))
+        if not file_exists(source) { fail(f"there is no {source}") }
+        append(work, {"name": target, "argv": [omg, "--build", source, out, "--target", "linux-x64"]})
+        append(argv, "--add")
+        append(argv, f"{out}={target}")
+    }
+    for target in list.files {
+        append(argv, "--add")
+        append(argv, f"{path.join(root, list.files[target])}={target}")
+    }
+    for item in o.add {
+        append(argv, "--add")
+        append(argv, whole(item))
+    }
+    append(argv, whole(o.prefix))
+
+    emit f"Compiling {length(work)} programs"
+    run_all(work, jobs, parts)
+    # The builder compiles too, and finds std/ from where it is started.
+    alloc code := process_wait(process_start(argv, {"dir": root}).process, -1)
+    if code != 0 { exit(code) }
+}
+
+main()

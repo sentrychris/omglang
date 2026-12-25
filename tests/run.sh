@@ -59,6 +59,7 @@ BESIDE=(
     gdb
     os
     os-boot
+    os-system
     os-net
     web
     scripts
