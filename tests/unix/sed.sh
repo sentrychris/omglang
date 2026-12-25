@@ -424,8 +424,10 @@ sed -i s/b/e/ real
 
 # -u: no more is read than is needed, and nothing is held back
 seq 5 | (sed -u 2q; cat)
-(echo a; sleep 0.8; echo b) | sed -u 's/^/>/' > slow &
-sleep 0.4; cat slow; wait; cat slow
+# Waits until something is so: a busy machine may need a moment for it.
+soon() { tries=0; until "$@" 2> /dev/null; do [ $tries -lt 200 ] || return 1; sleep 0.1; tries=$((tries+1)); done; }
+(echo a; soon test -e go; echo b) | sed -u 's/^/>/' > slow &
+soon test -s slow; cat slow; : > go; wait; cat slow
 for range in 2,1~3 2,2~3 2,5~0 /3/,1~4 3~3,2~4 0~4,1~3; do echo "$range:" $(seq 12 | sed -n "$range p"); done
 # a whole file as one text
 seq 60000 | sed ':a;N;$!ba;s/\n/,/g' | wc

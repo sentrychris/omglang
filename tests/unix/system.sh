@@ -8,7 +8,7 @@ t timeout 0.1 sleep 5
 t timeout -s KILL 0.1 sleep 5
 t timeout --signal=TERM .1s sleep 5
 t timeout --preserve-status 0.1 sleep 5
-t timeout -k 0.1 0.1 sh -c 'trap "" TERM; while :; do sleep 0.05; done'
+t timeout -k 0.1 1 sh -c 'trap "" TERM; while :; do sleep 0.05; done'
 t timeout 0 true
 t timeout 5 nosuchprogram
 t timeout 5 /
@@ -17,7 +17,7 @@ t timeout 5
 t timeout
 echo abc | timeout 5 cat
 # what the command started ends too
-timeout 0.2 sh -c 'sleep 78 & echo $! > pid; wait'; echo "= $?"
+timeout 1 sh -c 'sleep 78 & echo $! > pid; wait'; echo "= $?"
 n=0; while kill -0 "$(cat pid)" 2> /dev/null && [ $n -lt 40 ]; do sleep 0.05; n=$((n+1)); done
 kill -0 "$(cat pid)" 2> /dev/null; echo "still there: $?"
 echo "-- pgrep and pkill"
@@ -27,7 +27,10 @@ cp "$(which sleep)" $name
 PATH="$PWD:$PATH"
 $name 71 & a=$!
 $name 72 & b=$!
-sleep 0.3
+# Waits until something is so: a busy machine may need a moment for it.
+soon() { tries=0; until "$@" 2> /dev/null; do [ $tries -lt 200 ] || return 1; sleep 0.1; tries=$((tries+1)); done; }
+called() { [ "$(cat /proc/$1/comm)" = $name ]; }
+soon called $a; soon called $b
 ours() { sed "s/\b$a\b/A/g; s/\b$b\b/B/g; s/$name/NAME/g"; }
 pgrep $name | ours; echo "= $?"
 pgrep -x $name | ours
