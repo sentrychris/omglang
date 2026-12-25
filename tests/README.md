@@ -27,7 +27,8 @@ is no `omg` that runs here.
 Suites run beside each other, as many as there are processors, and each
 prints its part when it is done. `conformance`, `parity`, `bench` and
 `rebuild` run after the others. On four processors a full run takes
-about four minutes.
+about ten minutes, half of it for OMG OS in QEMU, which is left out where
+QEMU is not installed.
 
 A suite that takes longer than 25 minutes (`OMG_TEST_LIMIT`, in seconds)
 is ended and counts as failed, with what it had printed and what it was

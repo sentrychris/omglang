@@ -1,8 +1,9 @@
 # 4. The desktop is ordinary programs that speak what OMG programs already speak
 
-2026-12-25. Accepted. The window server is built and runs on Linux
-([`tools/desktop/`](../../tools/desktop/README.md)); the rest is lane G
-of the [backlog](../../BACKLOG.md).
+2026-12-25. Accepted. Built, on Linux and on OMG OS in QEMU
+([`tools/desktop/`](../../tools/desktop/README.md)). The desktop inside
+the kernel, which it replaces, is still there (K11 in the
+[backlog](../../BACKLOG.md)).
 
 ## Context
 

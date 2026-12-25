@@ -77,7 +77,7 @@ bin/omg --disasm foo.omg            # bytecode listing
 
 scripts/build.sh                    # rebuild bin/ after changing src/ (about 6 s)
 scripts/check-bin.sh                # is bin/ current for src/?
-tests/run.sh                        # every suite (about 4 minutes)
+tests/run.sh                        # every suite (about 10 minutes)
 tests/run.sh conformance syntax     # chosen suites
 tests/standalone.sh                 # the toolchain with no compilers installed
 benchmarks/run.sh                   # a page of figures: speed, sizes, OMG OS (40 s)
@@ -135,7 +135,10 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh`, `release.sh` and `check-release.sh`, `gdb-omg.py` (OMG's values in gdb) |
 | `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
 | `examples/` | Small programs, `games/` (terminal games) |
-| `tools/` | Large programs in OMG: unix tools, HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
+| `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
+| `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/` | Its desktop: window server, shell, sound server; the toolkit; the drawing library; the applications |
+| `tools/init/`, `tools/login/`, `tools/shell/`, `tools/unix/` | Its first program, users and passwords, the command shell, commands |
+| `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |
 | `benchmarks/` | Two runners, 13 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |

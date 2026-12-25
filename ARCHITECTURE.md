@@ -8,11 +8,11 @@ details have pages of their own, linked below; this one is the map.
 ```
  programs        tools/ and examples/        browser, HTTP server, database, player, editor, ...
                           │
- language        std/ ────┤                  17 modules, plain OMG
+ language        std/ ────┤                  19 modules, plain OMG
                           │
  toolchain       src/omg.omg                 one program, written in OMG
-                   compiler ─► bytecode ─┬─► VM            runs it now
-                                         ├─► x86-64        ELF, PE, or a bare image
+                   compiler ─► bytecode ─┬─► x86-64        runs it now; ELF, PE, or a bare image
+                                         ├─► VM            the REPL, and systems without x86-64
                                          ├─► C             other systems
                                          └─► JavaScript    browsers and node
                           │
@@ -43,46 +43,50 @@ counting, checked arithmetic, tracebacks.
 **Raw mode** is the same syntax with every value one 64-bit word, no
 runtime underneath, and names such as `__peek64` and `__outb` for memory
 and hardware. The x86-64 runtime and the OMG OS kernel are written in
-it. It is what makes OMG a systems language, and its weakest part today:
-structures are offsets added by hand (L10 in the
-[backlog](BACKLOG.md)).
+it. It is what makes OMG a systems language.
+[Layouts](docs/adr/0008-layouts-in-raw-mode.md) give the places in a
+structure names and sizes; older code adds offsets by hand.
 
-## OMG OS as it is
-
-One program in kernel mode, in one address space.
+## OMG OS
 
 ```
- desktop loop (task 0)    window manager + ten applications + small OMG interpreter
- two background tasks     clock, system monitor
- kernel                   scheduler, heap, pages, OMGFS
- drivers                  PS/2, ATA PIO, VESA frame buffer, SB16, PIT, RTC, PCI scan
- boot                     two stages from the BIOS, written as bytes by build_os.omg
-```
-
-Two things follow from that shape. A program built with `omg` cannot run
-on it, and an application that is slow holds up the whole desktop. A
-fault ends only the task that made it: address 0 is not mapped, and no
-page is both writable and executable. That protects from mistakes and
-not from hostile code, since all of it runs in kernel mode.
-
-All of the memory is mapped once more in the lower half of the address
-space, from entry 128 of the topmost page table on, because raw mode
-compares signed numbers. Drivers wait on numbered channels: 16 to 31 are
-the network's, 32 to 47 the disks'.
-
-## OMG OS as it is going to be
-
-```
- user mode      terminal   editor   files   browser   omg ...   each a program built with omg
-                    │ system calls, Linux numbers      │ window server, over messages
- kernel         processes, address spaces, files, sockets, windows and input
- drivers        AHCI, NVMe, virtio, USB, network, frame buffer
+ user mode      browser  editor  files  terminal  settings ...    each a program built with omg
+                    │ X11 and PulseAudio over local sockets, as on Linux
+                omg-desktop (windows)   soundd (sound)   omg-shell (bar, launcher)
+                    │                        │
+                omg-login ── passwords, `admin`, who may do what
+                    │
+                init ── services in /etc and /usr/lib, as TOML
+ ───────────────────┼──────────────────────────── Linux's system calls, with Linux's numbers
+ kernel         processes, signals, memory, OMGFS and FAT, terminals, sockets, TCP/IP, /proc, /dev
+ drivers        IDE, SATA, NVMe, USB, PS/2, e1000, HD Audio, SB16, frame buffer, ACPI
  boot           BIOS and UEFI, one image
 ```
 
-The step between the two pictures is
-[decision 2](docs/adr/0002-programs-on-omg-os.md), and the order of the
-work is in the [roadmap](ROADMAP.md).
+- **Linux's calls, with Linux's numbers.** One back end serves both
+  systems, a program is written and tested on Linux, and where the kernel
+  differs from Linux the test fails.
+  ([Decision 2](docs/adr/0002-programs-on-omg-os.md).)
+- **The desktop is programs** that speak the protocols which OMG programs
+  spoke on Linux already
+  ([decision 4](docs/adr/0004-the-desktop-is-programs.md)). A program that
+  crashes leaves the others running.
+- **No program gets more rights than who started it.** There is no setuid
+  bit. What needs root is asked of `omg-login`, over a socket that only
+  the person who is logged in can open
+  ([decision 10](docs/adr/0010-users-and-logging-in.md)).
+- **Where things are** is written down in
+  [decision 5](docs/adr/0005-layout-and-start.md), and on an installed
+  disk in [decision 9](docs/adr/0009-an-installed-disk.md).
+
+The kernel still has a desktop of its own inside, with ten applications
+and a small interpreter. It is what a disk without `/bin/init` starts, and
+it goes with K11 in the [backlog](BACKLOG.md).
+
+For whoever works on the kernel: all of the memory is mapped once more in
+the lower half of the address space, from entry 128 of the topmost page
+table on, because raw mode compares signed numbers. Drivers wait on
+numbered channels: 16 to 31 are the network's, 32 to 47 the disks'.
 
 ## Principles
 

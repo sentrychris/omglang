@@ -19,6 +19,11 @@ x86-64 (with inline SSE2 floats), C, and JavaScript back ends. It exists
 so I could see what it takes to build a working programming language, all
 the way up to writing OMG's own compiler **in OMG**.
 
+It is also what [OMG OS](tools/os/README.md) is written in: an operating
+system for PCs, from the boot sector to the web browser, that runs the
+same programs as Linux does. It has been seen running in QEMU only, not
+on a real machine yet. [STATUS](STATUS.md) says how far each part is.
+
 You can try it without installing anything: the
 [playground](https://versyx.digital/omglang/playground/) runs OMG in
 your browser, and shows what the compiler makes of your program at
@@ -1287,7 +1292,7 @@ omglang/
 │       └── omg-explorer.omg the compiler explorer: + the C and JS back ends
 ├── std/             19-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
 │                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`,
-│                    `cli`, `heap`, `set`, `url`, `toml`, `ffi`)
+│                    `cli`, `heap`, `set`, `url`, `toml`, `ffi`, `files`, `process`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),
 │                    and the runtime/stdlib copies they read (x64/, std/, omg_rt.h, omg_rt.js)
 ├── scripts/         build and check scripts
@@ -1300,7 +1305,12 @@ omglang/
 ├── examples/        programs to read and run: one language feature each
 │   └── games/           interactive terminal games (snake, pong, tetris, rogue)
 ├── tests/           shell-driven test suite (conformance, parity, regression, REPL, builtins)
-├── tools/           programs written in OMG (wc, grep, sort, omgdb, an editor, a web server, a video player, a web browser)
+├── tools/           programs written in OMG (a web server, a web browser, a video player, a database,
+│   │                a command shell, commands, desktop applications)
+│   ├── os/              OMG OS: the kernel, its drivers, the installer
+│   ├── desktop/         its desktop: window server, bar and launcher, sound server
+│   ├── ui/, draw/       buttons to dialogs, letters and shapes, for every program with a window
+│   └── apps/            the applications
 ├── web/             two pages that forward old playground links to the site
 ├── docs/            the manual: quickstart, language tour, architecture, extending, Windows
 └── vscode/          VS Code extension (highlighting, themes, language server)
@@ -1370,11 +1380,17 @@ Some interesting starting points:
   scripts of pages (jQuery, Vue and React among them). One executable
   of about 10 MB with no library behind it. See
   [`docs/11-browser.md`](docs/11-browser.md).
-- [`tools/desktop/`](tools/desktop/): the beginning of a **desktop**
-  written in OMG: a window server that shows the windows of OMG programs
-  side by side, with frames, keyboard layouts and a clipboard, and a
-  shell with a bar, a launcher and messages. It runs in a window on
-  Linux, and on the screen of OMG OS. See
+- [`tools/os/`](tools/os/): **OMG OS**, an operating system written in
+  OMG. It starts from BIOS and UEFI, has processes, users, a file system,
+  a network and drivers for the disks, USB and sound of today's PCs, and
+  runs what `omg --build` makes for Linux, unchanged. One command builds
+  a disk with all of it, which starts in QEMU. See
+  [`tools/os/README.md`](tools/os/README.md#all-of-the-system).
+- [`tools/desktop/`](tools/desktop/): the **desktop** of OMG OS: a window
+  server, a shell with a bar, a launcher and messages, a sound server. It
+  also runs in a window on Linux. The [applications](tools/apps/README.md)
+  are an editor, a terminal, a file manager, a system monitor, a picture
+  viewer, a calculator and the settings. See
   [`tools/desktop/README.md`](tools/desktop/README.md).
 - [`tools/doom/`](tools/doom/): **OMG-DOOM: Neon Citadel** — a pure-OMG
   3D textured raycaster FPS engine with OOP enemies, multi-floor levels,

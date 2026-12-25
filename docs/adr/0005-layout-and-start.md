@@ -1,8 +1,8 @@
 # 5. How OMG OS is laid out, and what starts what
 
-2026-12-25. Accepted. The first program is built and tested on Linux
-([`tools/init/`](../../tools/init/README.md)). The kernel does not start
-it yet; tried by hand on OMG OS, it runs there.
+2026-12-25. Accepted. Built: the first program is
+[`tools/init/`](../../tools/init/README.md), the kernel starts it, and the
+suite `os-system` uses the system that comes of it in QEMU.
 
 ## Context
 
