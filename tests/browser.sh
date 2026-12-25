@@ -26,9 +26,26 @@ mkdir -p "$BR_W"
 
 br() { "$BR_W/check" "$@" 2>&1 | tr -d '\r'; }
 
+# The five programs of this suite are built at the same time, the largest
+# first. Where omg builds through a C compiler (macOS) each of them keeps
+# a processor busy for up to a minute. `br_built NAME` waits for one.
+br_build() {
+    "$OMG_NATIVE" --build "$2" "$BR_W/$1" >/dev/null 2>&1 &
+    eval "BR_BUILD_$1=$!"
+}
+br_built() {
+    local pid="BR_BUILD_$1"
+    wait "${!pid}"
+}
+br_build browser tools/browser/browser.omg
+br_build check tests/browser/check.omg
+br_build js tools/browser/js/run.omg
+br_build wycheproof tests/browser/wycheproof.omg
+br_build server tests/browser/server.omg
+
 section "Browser: its parts (tools/browser)"
 
-"$OMG_NATIVE" --build tests/browser/check.omg "$BR_W/check" >/dev/null 2>&1
+br_built check
 if is_executable "$BR_W/check"; then
     pass "the checker builds"
 else
@@ -62,7 +79,7 @@ wrong: 0" \
 # 5117 questions of Project Wycheproof, made to catch the mistakes that
 # code like this is known to make. A run takes about half a minute of
 # one processor, so four files are done at a time.
-"$OMG_NATIVE" --build tests/browser/wycheproof.omg "$BR_W/wycheproof" >/dev/null 2>&1
+br_built wycheproof
 assert_eq "the Wycheproof vectors: ciphers, key agreement, signatures" \
 "aes_gcm_test: 133, wrong: 0
 chacha20_poly1305_test: 316, wrong: 0
@@ -184,7 +201,7 @@ EOF
 # === Layout and painting =====================================================
 section "Browser: layout and painting"
 
-"$OMG_NATIVE" --build tools/browser/browser.omg "$BR_W/browser" >/dev/null 2>&1
+br_built browser
 if is_executable "$BR_W/browser"; then
     pass "the browser builds"
 else
@@ -227,7 +244,7 @@ assert_exit_code "an unknown option is refused" 2 "$BR_W/browser" --no-such-opti
 # === HTTP ====================================================================
 section "Browser: HTTP"
 
-"$OMG_NATIVE" --build tests/browser/server.omg "$BR_W/server" >/dev/null 2>&1
+br_built server
 "$BR_W/server" $BR_PORT > "$BR_W/server.log" 2>&1 &
 BR_PID=$!
 br_tries=0
@@ -264,7 +281,7 @@ section "Browser: JavaScript"
 # lines, and want/ holds what Node prints for the same script
 # (differences.js is the exception: it holds what this engine does
 # differently, on purpose or not yet, and its answers are its own).
-"$OMG_NATIVE" --build tools/browser/js/run.omg "$BR_W/js" >/dev/null 2>&1
+br_built js
 if is_executable "$BR_W/js"; then
     pass "the JavaScript engine builds"
 else

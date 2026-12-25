@@ -25,9 +25,9 @@ Exit code is `0` on full success, `1` if anything failed, `2` if there
 is no `omg` that runs here.
 
 Suites run beside each other, as many as there are processors, and each
-prints its part when it is done. `conformance`, `fuzz`, `parity`,
-`bench` and `rebuild` run after the others. On four processors a full run takes about four
-minutes.
+prints its part when it is done. `conformance`, `parity`, `bench` and
+`rebuild` run after the others. On four processors a full run takes
+about four minutes.
 
 After changing anything under `src/`, run `scripts/build.sh` first:
 the tests exercise `bin/omg`.
@@ -82,7 +82,7 @@ take its place:
 | `tests/os.sh`          | The OMG-OS disk image (`tools/os/`), byte by byte: boot sectors, kernel, OMGFS, VHD footer; boots it in VirtualBox on Windows with `OMG_OS_LIVE_BOOT=1` |
 | `tests/os-boot.sh`     | OMG-OS booted in QEMU: the kernel's self-test, commands typed on the emulated keyboard, a file kept across a reboot, shutdown, a screen dump, other machine types, and a kernel broken on purpose. Skipped without `qemu-system-x86_64`, unless `OMG_OS_REQUIRE_QEMU=1` |
 | `tests/web.sh`         | The browser bundles: built by `scripts/build-web.sh`, then loaded and run the way the site's playground loads them (`tests/web-bundles.mjs`): the playground bundle, every stage of the explorer bundle, and the JavaScript the explorer generates, linked with the runtime. Needs `node` |
-| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS; and that `side_by_side` adds up counts and notices a suite that stops early |
+| `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS; and that `side_by_side` adds up counts and notices a suite that stops early; and that `scripts/cc-cache/cc`, which keeps what the C compiler made on the macOS machines of CI, compiles whatever is new and nothing twice |
 | `tests/docs.sh`        | The Markdown pages: every relative link and heading exists, and no page holds a template tag that would stop the website from building (`tests/docs/check.omg`) |
 | `tests/process.sh`     | Programs that a program starts: `process_start`, `process_wait` and `process_stop` with pipes, files, a directory and an environment of their own, `std/process`, `fork` beside them; sockets that are a file on this machine; `tcp_poll` with pipes and files. On the VM, built, and through C (`tests/process/*.omg`) |
 | `tests/release.sh`     | The notes that `scripts/release-notes.omg` takes out of the changelog. The files of a release are built and tried by the Release workflow instead (`docs/agents/releasing.md`) |
