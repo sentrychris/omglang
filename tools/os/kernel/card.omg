@@ -1,111 +1,266 @@
 # tools/os/kernel/card.omg
 #
-# The network card, whichever it is. Each driver has the same procs, and these here pass
-# a call on to the one whose card this machine has:
+# The network card, whichever it is. A driver is a row of procs, and the ones here pass
+# a call on to the driver whose card is in use:
 #
 #   e1000.omg       e1k_*   Intel gigabit cards, which most virtual machines imitate
+#   igb.omg         igb_*   Intel's newer ones for servers and better boards
+#   realtek.omg     rtk_*   Realtek's, which most cheap boards have
 #   virtio_net.omg  vn_*    the card that only virtual machines have
 #
-# There is one card at a time. If there are several, it is the first one that starts.
+# One card is in use at a time. A computer with several often has a cable in only one of
+# them, so while the one in use has none, sys/netd tries the next (net_look_for_cable).
 
-alloc CARD_NONE         := 0
-alloc CARD_E1K          := 1
-alloc CARD_VIRTIO       := 2
+alloc CARD_MOST         := 8
 
-alloc card_kind         := 0
-alloc card_ent          := 0               # its row in the table of PCI devices
+# A driver.
+alloc CD_MODEL          := 0               # (ent) what this card is called, or 0: not one of its own
+alloc CD_START          := 8               # (ent, mac) from any state to sending and receiving, or 0
+alloc CD_STOP           := 16              # () it neither sends nor receives nor interrupts
+alloc CD_LISTEN         := 24              # () from now on it interrupts
+alloc CD_ON_IRQ         := 32              # () whether it was this card. Quiets it
+alloc CD_LINK_UP        := 40              # ()
+alloc CD_HAS_ROOM       := 48              # (frames)
+alloc CD_SEND           := 56              # (frame, len)
+alloc CD_FLUSH          := 64              # ()
+alloc CD_POLL           := 72              # (sink)
+alloc CD_GROUPS_CLEAR   := 80              # () or 0: it always listens to all groups
+alloc CD_GROUP_ADD      := 88              # (mac) the same
+alloc CD_LOOPBACK       := 96              # (on) or 0: it cannot
+alloc CD_SIZE           := 104
 
-# The name of a network card that one of the drivers knows, or 0.
-proc card_model_omg(ent) {
-    if __peek16(ent + PCI_OFF_VENDOR) == 0x8086 {
-        return e1k_model_omg(__peek16(ent + PCI_OFF_DEVICE))
+# A card that one of the drivers knows.
+alloc CT_ENT            := 0               # its row in the table of PCI devices
+alloc CT_DRIVER         := 8
+alloc CT_KEPT           := 16              # card_kept
+alloc CT_MSI            := 24              # msi_attach
+alloc CT_LINE           := 32              # the line that card_on_irq is attached to
+alloc CT_FAILED         := 40              # it did not start
+alloc CT_SIZE           := 48
+
+alloc card_drivers      := 0               # rows of procs, up to one of zeros
+alloc card_table        := 0
+alloc card_count        := 0
+alloc card_now          := -1              # which one is in use
+alloc card_driver       := 0               # its driver, or 0
+
+# Find the cards. Returns how many there are.
+proc card_init() {
+    card_drivers := kcalloc(5 * CD_SIZE)
+    card_table := kcalloc(CARD_MOST * CT_SIZE)
+    if card_drivers == 0 or card_table == 0 {
+        return 0
     }
-    return vn_model_omg(ent)
-}
-
-# The nth network card (from 0) that one of the drivers knows, or 0.
-proc card_find(nth) {
+    e1k_driver(card_drivers)
+    igb_driver(card_drivers + CD_SIZE)
+    rtk_driver(card_drivers + 2 * CD_SIZE)
+    vn_driver(card_drivers + 3 * CD_SIZE)
     alloc i := 0
-    loop i < pci_dev_count {
+    loop i < pci_dev_count and card_count < CARD_MOST {
         alloc ent := pci_entry_ptr(i)
-        if card_model_omg(ent) != 0 {
-            if nth == 0 {
-                return ent
+        alloc d := card_drivers
+        loop __peek64(d) != 0 {
+            if __icall1(__peek64(d + CD_MODEL), ent) != 0 {
+                __poke64(card_table + card_count * CT_SIZE + CT_ENT, ent)
+                __poke64(card_table + card_count * CT_SIZE + CT_DRIVER, d)
+                card_count += 1
+                break
             }
-            nth -= 1
+            d += CD_SIZE
         }
         i += 1
+    }
+    return card_count
+}
+
+proc card_row(n) {
+    return card_table + n * CT_SIZE
+}
+
+proc card_model_omg(n) {
+    alloc row := card_row(n)
+    return __icall1(__peek64(__peek64(row + CT_DRIVER) + CD_MODEL), __peek64(row + CT_ENT))
+}
+
+# Use card n from now on. `mac` gets its 6-byte address. Returns 0 if it does not work,
+# and then none is in use.
+proc card_start(n, mac) {
+    card_stop()
+    alloc row := card_row(n)
+    alloc d := __peek64(row + CT_DRIVER)
+    card_power(__peek64(row + CT_ENT))
+    if __icall2(__peek64(d + CD_START), __peek64(row + CT_ENT), mac) == 0 {
+        __poke64(row + CT_FAILED, 1)
+        return 0
+    }
+    card_now := n
+    card_driver := d
+    return 1
+}
+
+# A system that ran before may have put it to sleep, and a restart does not have to wake
+# it (PCI power management, 3.2).
+proc card_power(ent) {
+    alloc at := pci_capability(ent, 0x01)
+    if at == 0 or (pci_ent_read32(ent, at + 4) & 3) == 0 {
+        return 0
+    }
+    pci_ent_write32(ent, at + 4, pci_ent_read32(ent, at + 4) & 0xFFFF & ~3)
+    sched_sleep(2)
+    return 1
+}
+
+proc card_stop() {
+    alloc d := card_driver
+    if d == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    card_driver := 0
+    __icall0(__peek64(d + CD_STOP))
+    hal_irq_restore(flags)
+    return 1
+}
+
+# The card after card n that is not known to be broken. It can be the same one.
+proc card_after(n) {
+    alloc tries := 0
+    loop tries < card_count {
+        n := __umod(n + 1, card_count)
+        if __peek64(card_row(n) + CT_FAILED) == 0 {
+            return n
+        }
+        tries += 1
+    }
+    return -1
+}
+
+# === For the Drivers ========================================================
+
+proc card_of(ent) {
+    alloc n := 0
+    loop n < card_count {
+        if __peek64(card_row(n) + CT_ENT) == ent {
+            return card_row(n)
+        }
+        n += 1
     }
     return 0
 }
 
-# Start it. `mac` gets its 6-byte address. Returns 0 if it does not work.
-proc card_start(ent, mac) {
-    alloc kind := CARD_E1K
-    alloc ok := 0
-    if __peek16(ent + PCI_OFF_VENDOR) == VIRTIO_VENDOR {
-        kind := CARD_VIRTIO
-        ok := vn_init(ent, mac)
-    } else {
-        ok := e1k_init(ent, mac)
-    }
-    if ok != 0 {
-        card_kind := kind
-        card_ent := ent
-    }
-    return ok
+# A place for 8 bytes that a driver wants to find again when it starts this card once
+# more. They are 0 at first.
+proc card_kept(ent) {
+    return card_of(ent) + CT_KEPT
 }
 
-# Ask for interrupts. Returns 0 when somebody has to look for frames instead.
-proc card_irq_on() {
-    if card_kind == CARD_VIRTIO { return vn_irq_on() }
-    return e1k_irq_on()
+# Where the registers in memory BAR n are. They are mapped only once.
+proc card_bar(ent, n) {
+    alloc at := card_kept(ent)
+    if __peek64(at) == 0 {
+        __poke64(at, pci_bar(ent, n))
+    }
+    return __peek64(at)
 }
+
+# Have the card interrupt by message (msi.omg). `regs` is where BAR `bar` is. Returns 0
+# when it cannot, and card_irq_on takes its line then.
+proc card_messages(ent, bar, regs) {
+    alloc row := card_of(ent)
+    if __peek64(row + CT_MSI) == 0 {
+        __poke64(row + CT_MSI, msi_attach(ent, bar, regs, card_on_message, 0))
+    }
+    return __peek64(row + CT_MSI)
+}
+
+# === Interrupts =============================================================
+
+proc card_on_irq() {
+    if card_driver == 0 or __icall0(__peek64(card_driver + CD_ON_IRQ)) == 0 {
+        return 0
+    }
+    net_on_irq()
+    return 1
+}
+
+proc card_on_message(arg) {
+    return card_on_irq()
+}
+
+alloc CARD_BY_MESSAGE   := -1
+
+# Ask for interrupts. Returns the line, CARD_BY_MESSAGE, or 0 when somebody has to look
+# for frames instead.
+proc card_irq_on() {
+    alloc row := card_row(card_now)
+    alloc how := CARD_BY_MESSAGE
+    if __peek64(row + CT_MSI) == 0 {
+        how := __peek8(__peek64(row + CT_ENT) + PCI_OFF_IRQ)
+        # Two cards can be on the same line.
+        alloc have := 0
+        alloc n := 0
+        loop n < card_count {
+            if __peek64(card_row(n) + CT_LINE) == how { have := 1 }
+            n += 1
+        }
+        if have == 0 and irq_attach(how, card_on_irq) == 0 {
+            return 0
+        }
+        __poke64(row + CT_LINE, how)
+    }
+    # For the tests: a card whose interrupts never arrive.
+    if boot_opt("net=deaf") == 0 {
+        __icall0(__peek64(card_driver + CD_LISTEN))
+    }
+    return how
+}
+
+# === The Card in Use ========================================================
 
 proc card_link_up() {
-    if card_kind == CARD_VIRTIO { return vn_link_up() }
-    return e1k_link_up()
+    if card_driver == 0 { return 0 }
+    return __icall0(__peek64(card_driver + CD_LINK_UP))
 }
 
 proc card_has_room(frames) {
-    if card_kind == CARD_VIRTIO { return vn_has_room(frames) }
-    return e1k_has_room(frames)
+    if card_driver == 0 { return 0 }
+    return __icall1(__peek64(card_driver + CD_HAS_ROOM), frames)
 }
 
 proc card_send(frame, len) {
-    if card_kind == CARD_VIRTIO { return vn_send(frame, len) }
-    return e1k_send(frame, len)
+    if card_driver == 0 { return 0 }
+    return __icall2(__peek64(card_driver + CD_SEND), frame, len)
 }
 
 # Frames wait for this, so that the card is told once about many.
 proc card_flush() {
-    if card_kind == CARD_VIRTIO { return vn_flush() }
-    return e1k_flush()
+    if card_driver == 0 { return 0 }
+    return __icall0(__peek64(card_driver + CD_FLUSH))
 }
 
 proc card_poll(sink) {
-    if card_kind == CARD_VIRTIO { return vn_poll(sink) }
-    return e1k_poll(sink)
+    if card_driver == 0 { return 0 }
+    return __icall1(__peek64(card_driver + CD_POLL), sink)
 }
 
-# Listen to no group, or to one more. Virtio gives us all of them, and who is not in a
+# Listen to no group, or to one more. Some cards give us all of them, and who is not in a
 # group does not look at what comes for it.
 proc card_groups_clear() {
-    if card_kind == CARD_E1K { return e1k_groups_clear() }
-    return 0
+    if card_driver == 0 or __peek64(card_driver + CD_GROUPS_CLEAR) == 0 { return 0 }
+    return __icall0(__peek64(card_driver + CD_GROUPS_CLEAR))
 }
 
 proc card_group_add(mac) {
-    if card_kind == CARD_E1K { return e1k_group_add(mac) }
-    return 0
+    if card_driver == 0 or __peek64(card_driver + CD_GROUP_ADD) == 0 { return 0 }
+    return __icall1(__peek64(card_driver + CD_GROUP_ADD), mac)
 }
 
 # For the self-test: whether it can send every frame back to us, and make it do so.
 proc card_can_loop() {
-    return card_kind == CARD_E1K
+    return card_driver != 0 and __peek64(card_driver + CD_LOOPBACK) != 0
 }
 
 proc card_loopback(on) {
-    if card_kind == CARD_E1K { return e1k_loopback(on) }
-    return 0
+    if card_can_loop() == 0 { return 0 }
+    return __icall1(__peek64(card_driver + CD_LOOPBACK), on)
 }

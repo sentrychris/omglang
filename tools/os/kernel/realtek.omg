@@ -1,0 +1,440 @@
+# tools/os/kernel/realtek.omg
+#
+# Driver for Realtek's Ethernet controllers that work with rings of descriptors:
+#
+#   10EC:8139  RTL8139C+ (revision 20 and up), 100 Mbit/s, QEMU's rtl8139
+#   10EC:8167, 8169   RTL8169, RTL8110
+#   10EC:8168, 8161   RTL8168, RTL8111, on most cheap boards since 2006
+#   10EC:8136         RTL8101E to RTL8106E, the same with 100 Mbit/s
+#
+# Only the first is tested, in QEMU (tests/os-boot.sh). NOBODY HAS TRIED THE OTHERS.
+# They have the same descriptors and nearly the same registers; what is different is in
+# rtk_old and rtk_wake. It comes from Realtek's documents "RTL8139C(L)+ datasheet 1.6"
+# and "RTL8111B/RTL8168B registers datasheet 1.0", and for the newer ones, which have no
+# public documents, from what OpenBSD's driver re(4) knows about them. They also have
+# corrections for their inside (firmware) that Linux loads and we do not.
+#
+# Nothing here writes to the memory for settings that survive without power.
+#
+# The RTL8139 without the C+ works another way and has no driver. Neither has the RTL8125
+# (2.5 Gbit/s).
+
+alloc RTK_IDR           := 0x00            # our address, 6 bytes
+alloc RTK_MAR           := 0x08            # filter for groups, 8 bytes
+alloc RTK_TX_RING       := 0x20
+alloc RTK_COMMAND       := 0x37            # u8
+alloc RTK_TX_POLL       := 0x38            # u8
+alloc RTK_IMR           := 0x3C            # u16, what may interrupt
+alloc RTK_ISR           := 0x3E            # u16, what has; writing ones clears it
+alloc RTK_TX_CONFIG     := 0x40
+alloc RTK_RX_CONFIG     := 0x44
+alloc RTK_LOCK          := 0x50            # u8
+alloc RTK_CONFIG2       := 0x53            # u8
+alloc RTK_PHY           := 0x60            # reads and writes the PHY's registers
+alloc RTK_PHY_STATUS    := 0x6C            # u8
+alloc RTK_POWER         := 0x6F            # u8
+alloc RTK_RX_MOST       := 0xDA            # u16, the longest frame
+alloc RTK_CPLUS         := 0xE0            # u16
+alloc RTK_RX_RING       := 0xE4
+alloc RTK_TX_MOST       := 0xEC            # u8
+alloc RTK_MISC          := 0xF0
+
+alloc RTK_OLD_STATUS    := 0x58            # u8: the RTL8139C+ says there if it has a link
+alloc RTK_OLD_POLL      := 0xD9            # u8
+
+alloc RTK_CMD_RESET     := 0x10
+alloc RTK_CMD_ON        := 0x0C            # receive and send
+alloc RTK_CMD_STOP      := 0x80            # end what is under way; newer ones only
+alloc RTK_POLL_NOW      := 0x40
+
+alloc RTK_INT_RX        := 0x0053          # a frame, a bad one, no descriptor, no room
+alloc RTK_INT_LINK      := 0x0020
+alloc RTK_INT_TX_EMPTY  := 0x0080          # nothing left to send
+alloc RTK_INT_ALL       := 0x00F3
+
+alloc RTK_TX_NORMAL     := 0x03000700      # the usual gap, DMA of any length
+alloc RTK_TX_LOOP       := 0x00020000      # send to ourselves,
+alloc RTK_TX_LOOP_OLD   := 0x00060000      # in two dialects
+alloc RTK_RX_NORMAL     := 0x0000E70E      # whole frames, any length of DMA; for us, groups, all
+alloc RTK_VERSION       := 0x7CC00000      # in RTK_TX_CONFIG: which one it is
+
+alloc RTK_CPLUS_OLD     := 0x000B          # RTL8139C+ and RTL8169: rings on, long PCI reads
+alloc RTK_CPLUS_NEW     := 0x0089          # and since the RTL8168C
+
+# A descriptor: u32 flags and length, u32 about VLANs, u64 address.
+alloc RTK_OWN           := 0x80000000      # it is the card's
+alloc RTK_LAST          := 0x40000000      # of the ring
+alloc RTK_WHOLE         := 0x30000000      # a frame begins and ends here
+alloc RTK_RX_BAD        := 0x00200000
+alloc RTK_RX_BAD_OLD    := 0x00100000
+
+alloc RTK_MOST          := 256             # in each ring,
+alloc RTK_MOST_OLD      := 64              # and an RTL8139C+ knows no more than these
+alloc RTK_BUF           := 2048
+alloc RTK_LONGEST       := 1522            # with a VLAN's mark and the checksum
+
+alloc rtk_regs          := 0               # 0: no card
+alloc rtk_old           := 0               # it is an RTL8139C+
+alloc rtk_count         := 0               # descriptors in each ring, a power of 2
+alloc rtk_rx_ring       := 0
+alloc rtk_rx_bufs       := 0
+alloc rtk_rx_next       := 0
+alloc rtk_tx_ring       := 0
+alloc rtk_tx_bufs       := 0
+alloc rtk_tx_next       := 0
+
+proc rtk_model_omg(ent) {
+    if __peek16(ent + PCI_OFF_VENDOR) != 0x10EC { return 0 }
+    alloc device := __peek16(ent + PCI_OFF_DEVICE)
+    if device == 0x8139 and (pci_ent_read32(ent, 8) & 0xFF) >= 0x20 { return "Realtek RTL8139C+" }
+    if device == 0x8167 or device == 0x8169 { return "Realtek RTL8169" }
+    if device == 0x8168 or device == 0x8161 { return "Realtek RTL8168" }
+    if device == 0x8136 { return "Realtek RTL8101E" }
+    return 0
+}
+
+proc rtk_driver(d) {
+    __poke64(d + CD_MODEL, rtk_model_omg)
+    __poke64(d + CD_START, rtk_start)
+    __poke64(d + CD_STOP, rtk_stop)
+    __poke64(d + CD_LISTEN, rtk_listen)
+    __poke64(d + CD_ON_IRQ, rtk_on_irq)
+    __poke64(d + CD_LINK_UP, rtk_link_up)
+    __poke64(d + CD_HAS_ROOM, rtk_has_room)
+    __poke64(d + CD_SEND, rtk_send)
+    __poke64(d + CD_FLUSH, rtk_flush)
+    __poke64(d + CD_POLL, rtk_poll)
+    __poke64(d + CD_LOOPBACK, rtk_loopback)
+    return 0
+}
+
+proc rtk_link_up() {
+    if rtk_regs == 0 {
+        return 0
+    }
+    if rtk_old != 0 {
+        return (__peek8(rtk_regs + RTK_OLD_STATUS) & 4) == 0
+    }
+    return (__peek8(rtk_regs + RTK_PHY_STATUS) & 2) != 0
+}
+
+# === Interrupt ==============================================================
+
+proc rtk_on_irq() {
+    if rtk_regs == 0 {
+        return 0
+    }
+    alloc mine := 0
+    alloc looks := 4
+    loop looks > 0 {
+        # As a message, the next interrupt only comes when everything was cleared once.
+        alloc cause := __peek16(rtk_regs + RTK_ISR)
+        if cause == 0xFFFF or (cause & RTK_INT_ALL) == 0 {
+            break
+        }
+        __poke16(rtk_regs + RTK_ISR, cause)
+        mine := 1
+        if (cause & RTK_INT_TX_EMPTY) != 0 {
+            rtk_flush()
+        }
+        looks -= 1
+    }
+    return mine
+}
+
+# === Starting the Card ======================================================
+
+# Write a register of the PHY, whose first 16 are the same everywhere (IEEE 802.3,
+# clause 22).
+proc rtk_phy_write(reg, val) {
+    __poke32(rtk_regs + RTK_PHY, 0x80000000 | (reg << 16) | val)
+    alloc ok := poll_reg32(rtk_regs + RTK_PHY, 0x80000000, 0, 5000)
+    udelay(20)
+    return ok
+}
+
+# Whether it is one of the versions that came after the RTL8168B. The numbers are in no
+# order.
+proc rtk_is_new(version) {
+    if rtk_old != 0 { return 0 }
+    if version >= 0x24000000 and version < 0x30000000 { return 1 }
+    if version >= 0x34800000 and version < 0x38000000 { return 1 }
+    return version >= 0x3C000000 and version < 0x60000000
+}
+
+# What the firmware may have switched off to save power.
+proc rtk_wake(ent, version) {
+    # Some of them lose frames when the bus sleeps in between (PCI Express, link control).
+    alloc at := pci_capability(ent, 0x10)
+    if at != 0 {
+        alloc link := pci_ent_read32(ent, at + 0x10) & 0xFFFF
+        pci_ent_write32(ent, at + 0x10, link & 0xFEFC)
+    }
+    if rtk_is_new(version) {
+        if version >= 0x40000000 or (version >= 0x28000000 and version < 0x30000000) {
+            __poke8(rtk_regs + RTK_POWER, __peek8(rtk_regs + RTK_POWER) | 0x80)
+        }
+        if version >= 0x4C000000 {
+            # Since the RTL8168G, frames wait outside until this bit is gone.
+            __poke32(rtk_regs + RTK_MISC, __peek32(rtk_regs + RTK_MISC) & 0xFFF7FFFF)
+        }
+    }
+    # The first page of its registers, no saving, all speeds, and agree on one again.
+    rtk_phy_write(0x1F, 0)
+    if version != 0 and version != 0x00800000 and version != 0x04000000 {
+        rtk_phy_write(0x0E, 0)
+    }
+    rtk_phy_write(4, 0x05E1)
+    if __peek16(ent + PCI_OFF_DEVICE) != 0x8136 {
+        rtk_phy_write(9, 0x0300)
+    }
+    return rtk_phy_write(0, 0x1200)
+}
+
+proc rtk_reset() {
+    __poke8(rtk_regs + RTK_COMMAND, RTK_CMD_RESET)
+    alloc deadline := deadline_us(100_000)
+    loop (__peek8(rtk_regs + RTK_COMMAND) & RTK_CMD_RESET) != 0 {
+        if deadline_passed(deadline) != 0 {
+            return 0
+        }
+        udelay(10)
+    }
+    return 1
+}
+
+# Fill a ring: buffers of RTK_BUF bytes from `bufs` on, and `flags` in each descriptor.
+proc rtk_ring_fill(ring, bufs, flags) {
+    alloc i := 0
+    loop i < rtk_count {
+        __poke64(ring + i * 16 + 8, virt_to_phys(bufs + i * RTK_BUF))
+        __poke32(ring + i * 16 + 4, 0)
+        alloc last := 0
+        if i == rtk_count - 1 { last := RTK_LAST }
+        __poke32(ring + i * 16, flags | last)
+        i += 1
+    }
+    return 0
+}
+
+proc rtk_poke_ring(reg, ring) {
+    alloc phys := virt_to_phys(ring)
+    __poke32(rtk_regs + reg + 4, __lsr(phys, 32))
+    __poke32(rtk_regs + reg, phys & 0xFFFFFFFF)
+    return 0
+}
+
+proc rtk_start(ent, mac) {
+    pci_enable(ent)
+    # Behind the ports come the registers as memory, in the second place on PCI and in the
+    # third on PCI Express.
+    alloc bar := 1
+    alloc regs := card_bar(ent, 1)
+    if regs == 0 {
+        bar := 2
+        regs := card_bar(ent, 2)
+    }
+    if regs == 0 {
+        return 0
+    }
+    if rtk_rx_ring == 0 {
+        rtk_rx_ring := dma_alloc(RTK_MOST * 16)
+        rtk_rx_bufs := dma_alloc(RTK_MOST * RTK_BUF)
+        rtk_tx_ring := dma_alloc(RTK_MOST * 16)
+        rtk_tx_bufs := dma_alloc(RTK_MOST * RTK_BUF)
+    }
+    if rtk_rx_ring == 0 or rtk_rx_bufs == 0 or rtk_tx_ring == 0 or rtk_tx_bufs == 0 {
+        return 0
+    }
+    rtk_regs := regs
+    rtk_old := __peek16(ent + PCI_OFF_DEVICE) == 0x8139
+    rtk_count := RTK_MOST
+    if rtk_old != 0 { rtk_count := RTK_MOST_OLD }
+    __poke16(regs + RTK_IMR, 0)
+    alloc version := __peek32(regs + RTK_TX_CONFIG) & RTK_VERSION
+    if rtk_is_new(version) {
+        __poke8(regs + RTK_COMMAND, RTK_CMD_STOP | RTK_CMD_ON)
+        sched_sleep(1)
+    }
+    if rtk_reset() == 0 {
+        rtk_regs := 0
+        return 0
+    }
+    alloc lo := __peek32(regs + RTK_IDR)
+    alloc hi := __peek32(regs + RTK_IDR + 4) & 0xFFFF
+    if (lo == 0 and hi == 0) or (lo & 1) != 0 {
+        rtk_regs := 0
+        return 0
+    }
+    __poke32(mac, lo)
+    __poke16(mac + 4, hi)
+
+    # This comes before all else. It says that there are rings.
+    if rtk_is_new(version) {
+        __poke16(regs + RTK_CPLUS, RTK_CPLUS_NEW)
+    } else {
+        __poke16(regs + RTK_CPLUS, RTK_CPLUS_OLD)
+    }
+    rtk_ring_fill(rtk_rx_ring, rtk_rx_bufs, RTK_OWN | RTK_BUF)
+    rtk_ring_fill(rtk_tx_ring, rtk_tx_bufs, 0)
+    rtk_rx_next := 0
+    rtk_tx_next := 0
+    rtk_poke_ring(RTK_RX_RING, rtk_rx_ring)
+    rtk_poke_ring(RTK_TX_RING, rtk_tx_ring)
+    if rtk_old == 0 {
+        rtk_wake(ent, version)
+        # What it can do about messages depends on what RTK_CPLUS says by now. Some also
+        # want to be told in a register that is locked.
+        if card_messages(ent, bar, regs) != 0 {
+            __poke8(regs + RTK_LOCK, 0xC0)
+            __poke8(regs + RTK_CONFIG2, __peek8(regs + RTK_CONFIG2) | 0x20)
+            __poke8(regs + RTK_LOCK, 0)
+        }
+    }
+    # Some only take the settings when they are on already.
+    __poke8(regs + RTK_COMMAND, RTK_CMD_ON)
+    __poke32(regs + RTK_TX_CONFIG, RTK_TX_NORMAL)
+    __poke8(regs + RTK_TX_MOST, 16)
+    if rtk_old == 0 {
+        __poke16(regs + RTK_RX_MOST, RTK_LONGEST)
+    }
+    alloc filter := RTK_RX_NORMAL
+    if version == 0x48000000 or version == 0x48800000 or version == 0x2C800000 {
+        filter := filter | 0x3800               # no more than one frame in a DMA
+    } elif rtk_is_new(version) and version >= 0x4C000000 {
+        filter := filter | 0x0800
+    }
+    __poke32(regs + RTK_RX_CONFIG, filter)
+    # Every group. Who is not in one does not look at what comes for it.
+    __poke32(regs + RTK_MAR, 0xFFFFFFFF)
+    __poke32(regs + RTK_MAR + 4, 0xFFFFFFFF)
+    __poke16(regs + RTK_ISR, 0xFFFF)
+    return 1
+}
+
+proc rtk_listen() {
+    __poke16(rtk_regs + RTK_IMR, RTK_INT_ALL)
+    return 0
+}
+
+proc rtk_stop() {
+    if rtk_regs == 0 {
+        return 0
+    }
+    __poke16(rtk_regs + RTK_IMR, 0)
+    __poke32(rtk_regs + RTK_RX_CONFIG, 0)
+    __poke8(rtk_regs + RTK_COMMAND, RTK_CMD_RESET)
+    rtk_regs := 0
+    return 1
+}
+
+# === Sending and Receiving ==================================================
+
+# Whether that many frames can be sent at once.
+proc rtk_has_room(frames) {
+    if rtk_regs == 0 or frames >= rtk_count {
+        return 0
+    }
+    alloc last := (rtk_tx_next + frames - 1) & (rtk_count - 1)
+    return (__peek32(rtk_tx_ring + last * 16) & RTK_OWN) == 0
+}
+
+# Put one frame where the card finds it with the next rtk_flush. It is copied, so the
+# caller can reuse its memory at once. Returns 0 when every buffer is still waiting to be
+# sent.
+proc rtk_send(frame, len) {
+    if rtk_regs == 0 or len < 14 or len > 1514 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc cur := rtk_tx_next
+    alloc d := rtk_tx_ring + cur * 16
+    alloc was := __peek32(d)
+    if (was & RTK_OWN) != 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc buf := rtk_tx_bufs + cur * RTK_BUF
+    __memcpy(buf, frame, len)
+    if len < 60 {
+        # The shortest Ethernet frame, with zeros and not with old data.
+        __memset(buf + len, 0, 60 - len)
+        len := 60
+    }
+    alloc last := 0
+    if cur == rtk_count - 1 { last := RTK_LAST }
+    __poke32(d + 4, 0)
+    __mfence()
+    __poke32(d, RTK_OWN | RTK_WHOLE | last | len)
+    rtk_tx_next := (cur + 1) & (rtk_count - 1)
+    hal_irq_restore(flags)
+    return 1
+}
+
+# Send everything that rtk_send has put there, if there is anything.
+proc rtk_flush() {
+    if rtk_regs == 0 {
+        return 0
+    }
+    alloc before := (rtk_tx_next - 1) & (rtk_count - 1)
+    if (__peek32(rtk_tx_ring + before * 16) & RTK_OWN) == 0 {
+        return 0
+    }
+    __mfence()
+    if rtk_old != 0 {
+        __poke8(rtk_regs + RTK_OLD_POLL, RTK_POLL_NOW)
+    } else {
+        __poke8(rtk_regs + RTK_TX_POLL, RTK_POLL_NOW)
+    }
+    return 1
+}
+
+# Give every frame that has arrived to `sink(frame, len)`, which must be done with it when
+# it returns. One caller at a time. Returns how many there were.
+proc rtk_poll(sink) {
+    if rtk_regs == 0 {
+        return 0
+    }
+    alloc bad := RTK_RX_BAD
+    alloc longest := 0x3FFF
+    if rtk_old != 0 {
+        bad := RTK_RX_BAD_OLD
+        longest := 0x1FFF
+    }
+    alloc seen := 0
+    loop seen < rtk_count {
+        alloc d := rtk_rx_ring + rtk_rx_next * 16
+        alloc st := __peek32(d)
+        if (st & RTK_OWN) != 0 {
+            break
+        }
+        alloc len := (st & longest) - 4          # its checksum is at the end
+        if (st & RTK_WHOLE) == RTK_WHOLE and (st & bad) == 0 and len >= 14 and len <= 1518 {
+            __icall2(sink, rtk_rx_bufs + rtk_rx_next * RTK_BUF, len)
+        } else {
+            net_rx_errors += 1
+        }
+        alloc last := 0
+        if rtk_rx_next == rtk_count - 1 { last := RTK_LAST }
+        __poke32(d + 4, 0)
+        __mfence()
+        __poke32(d, RTK_OWN | last | RTK_BUF)
+        rtk_rx_next := (rtk_rx_next + 1) & (rtk_count - 1)
+        seen += 1
+    }
+    # A wish to send that came just when the card had finished can get lost.
+    rtk_flush()
+    return seen
+}
+
+# For the self-test: every frame comes back to us, or no longer.
+proc rtk_loopback(on) {
+    if rtk_regs == 0 {
+        return 0
+    }
+    alloc how := RTK_TX_NORMAL
+    if on != 0 and rtk_old != 0 { how := how | RTK_TX_LOOP_OLD }
+    if on != 0 and rtk_old == 0 { how := how | RTK_TX_LOOP }
+    __poke32(rtk_regs + RTK_TX_CONFIG, how)
+    return 1
+}

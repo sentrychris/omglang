@@ -1,0 +1,358 @@
+# tools/os/kernel/igb.omg
+#
+# Driver for Intel's gigabit Ethernet controllers with several queues and the "advanced"
+# descriptor format. They are on boards for servers, on better ones for desktops and on
+# most cards with two or four sockets:
+#
+#   8086:10C9  82576     QEMU's igb
+#   igb_model_omg        82575, 82580, I350, I354, I210, I211
+#
+# The first is tested in QEMU (tests/os-boot.sh). NOBODY HAS TRIED THE OTHERS, and none
+# has run in a real computer. Register names follow Intel's datasheets of the 82576 and
+# the I210. The registers that the driver uses are the same in all of them.
+#
+# One queue is enough for us. Most of the registers can also be found where the older
+# cards have them (e1000.omg), and those places and names are used here.
+#
+# On some boards the card's settings lie in the same flash memory as the firmware.
+# Nothing here writes to it.
+
+alloc IGB_EEC           := 0x0010
+alloc IGB_EEC_READ      := 0x00000200      # it has read its settings
+alloc IGB_RDBAL         := 0xC000
+alloc IGB_RDBAH         := 0xC004
+alloc IGB_RDLEN         := 0xC008
+alloc IGB_SRRCTL        := 0xC00C
+alloc IGB_RDH           := 0xC010
+alloc IGB_RDT           := 0xC018
+alloc IGB_RXDCTL        := 0xC028
+alloc IGB_TDBAL         := 0xE000
+alloc IGB_TDBAH         := 0xE004
+alloc IGB_TDLEN         := 0xE008
+alloc IGB_TDH           := 0xE010
+alloc IGB_TDT           := 0xE018
+alloc IGB_TXDCTL        := 0xE028
+
+alloc IGB_SRRCTL_OURS   := 0x02000002      # advanced descriptors, one buffer of 2 KiB
+alloc IGB_QUEUE_ON      := 0x02000000
+alloc IGB_RXDCTL_OURS   := 0x02010808      # fetch 8 at a time, and tell of each at once
+alloc IGB_TXDCTL_OURS   := 0x02010000
+
+# To send: u64 address, u32 length and command, u32 length of the frame. To receive: two
+# u64 addresses. When the card is done, the third word says how it went.
+alloc IGB_DESC_COMMAND  := 8
+alloc IGB_DESC_STATUS   := 12              # u32
+alloc IGB_DESC_LEN      := 12              # where the length of the frame to send goes
+alloc IGB_RXD_LEN       := 12              # u16, behind the status
+alloc IGB_TX_COMMAND    := 0x2B300000      # a frame, all in here; add the checksum; tell when done
+
+alloc IGB_DD            := 0x00000001      # the card is done with it
+alloc IGB_RX_EOP        := 0x00000002      # the frame ends here
+alloc IGB_RX_BAD        := 0x80000000      # it was not received well
+
+alloc IGB_COUNT         := 256             # in each ring
+alloc IGB_BUF           := 2048
+
+alloc igb_regs          := 0               # 0: no card
+alloc igb_rx_ring       := 0
+alloc igb_rx_bufs       := 0
+alloc igb_rx_next       := 0
+alloc igb_tx_ring       := 0
+alloc igb_tx_bufs       := 0
+alloc igb_tx_next       := 0
+
+proc igb_read(reg) {
+    return __peek32(igb_regs + reg)
+}
+
+proc igb_write(reg, val) {
+    __poke32(igb_regs + reg, val)
+    return 0
+}
+
+# Only those with a socket for copper; for glass fibres there is more to set.
+proc igb_model_omg(ent) {
+    if __peek16(ent + PCI_OFF_VENDOR) != 0x8086 { return 0 }
+    alloc device := __peek16(ent + PCI_OFF_DEVICE)
+    if device == 0x10C9 or device == 0x10E8 or device == 0x1526 or device == 0x150A { return "Intel 82576" }
+    if device == 0x10A7 or device == 0x10D6 { return "Intel 82575" }
+    if device == 0x150E or device == 0x1516 { return "Intel 82580" }
+    if device == 0x1521 { return "Intel I350" }
+    if device == 0x1F41 { return "Intel I354" }
+    if device == 0x1533 or device == 0x157B { return "Intel I210" }
+    if device == 0x1539 { return "Intel I211" }
+    return 0
+}
+
+proc igb_driver(d) {
+    __poke64(d + CD_MODEL, igb_model_omg)
+    __poke64(d + CD_START, igb_start)
+    __poke64(d + CD_STOP, igb_stop)
+    __poke64(d + CD_LISTEN, igb_listen)
+    __poke64(d + CD_ON_IRQ, igb_on_irq)
+    __poke64(d + CD_LINK_UP, igb_link_up)
+    __poke64(d + CD_HAS_ROOM, igb_has_room)
+    __poke64(d + CD_SEND, igb_send)
+    __poke64(d + CD_FLUSH, igb_flush)
+    __poke64(d + CD_POLL, igb_poll)
+    __poke64(d + CD_GROUPS_CLEAR, igb_groups_clear)
+    __poke64(d + CD_GROUP_ADD, igb_group_add)
+    __poke64(d + CD_LOOPBACK, igb_loopback)
+    return 0
+}
+
+proc igb_link_up() {
+    if igb_regs == 0 {
+        return 0
+    }
+    return (igb_read(E1K_STATUS) & E1K_STATUS_LU) != 0
+}
+
+# === Groups =================================================================
+
+# As e1k_groups_clear and e1k_group_add.
+proc igb_groups_clear() {
+    alloc i := 0
+    loop i < 128 {
+        igb_write(E1K_MTA + i * 4, 0)
+        i += 1
+    }
+    return 0
+}
+
+proc igb_group_add(mac) {
+    alloc bit := __lsr(__peek16(mac + 4), 4)
+    alloc reg := E1K_MTA + __lsr(bit, 5) * 4
+    return igb_write(reg, igb_read(reg) | (1 << (bit & 31)))
+}
+
+# === Interrupt ==============================================================
+
+proc igb_on_irq() {
+    if igb_regs == 0 {
+        return 0
+    }
+    # Reading the register lets go of the interrupt line.
+    return (igb_read(E1K_ICR) & E1K_INT_ALL) != 0
+}
+
+# === Starting the Card ======================================================
+
+proc igb_wait(reg, mask, want) {
+    return poll_reg32(igb_regs + reg, mask, want, 100_000)
+}
+
+proc igb_phy(reg, val) {
+    igb_write(E1K_MDIC, (1 << 26) | (1 << 21) | (reg << 16) | val)
+    return igb_wait(E1K_MDIC, 0x10000000, 0x10000000)
+}
+
+proc igb_poke_ring(reg, ring) {
+    alloc phys := virt_to_phys(ring)
+    igb_write(reg, phys & 0xFFFFFFFF)
+    igb_write(reg + 4, __lsr(phys, 32))
+    return igb_write(reg + 8, IGB_COUNT * 16)
+}
+
+proc igb_quiet() {
+    igb_write(E1K_IMC, 0xFFFFFFFF)
+    igb_write(E1K_RCTL, 0)
+    igb_write(E1K_TCTL, E1K_TCTL_PSP)
+    return 0
+}
+
+proc igb_start(ent, mac) {
+    alloc regs := card_bar(ent, 0)
+    if regs == 0 {
+        return 0
+    }
+    if igb_rx_ring == 0 {
+        igb_rx_ring := dma_alloc(IGB_COUNT * 16)
+        igb_rx_bufs := dma_alloc(IGB_COUNT * IGB_BUF)
+        igb_tx_ring := dma_alloc(IGB_COUNT * 16)
+        igb_tx_bufs := dma_alloc(IGB_COUNT * IGB_BUF)
+    }
+    if igb_rx_ring == 0 or igb_rx_bufs == 0 or igb_tx_ring == 0 or igb_tx_bufs == 0 {
+        return 0
+    }
+    pci_enable(ent)
+    igb_regs := regs
+
+    # Stop everything, let what is under way finish, then reset. It may not be touched
+    # for 3 ms after that, and then has to read its settings.
+    igb_quiet()
+    sched_sleep(2)
+    igb_write(E1K_CTRL, igb_read(E1K_CTRL) | E1K_CTRL_RST)
+    sched_sleep(2)
+    if igb_wait(E1K_CTRL, E1K_CTRL_RST, 0) == 0 {
+        igb_regs := 0
+        return 0
+    }
+    # Without a memory for settings it never says that it has read them.
+    igb_wait(IGB_EEC, IGB_EEC_READ, IGB_EEC_READ)
+    igb_quiet()
+    igb_read(E1K_ICR)
+
+    alloc lo := igb_read(E1K_RAL0)
+    alloc hi := igb_read(E1K_RAH0)
+    if (hi & E1K_RAH_VALID) == 0 or (lo == 0 and (hi & 0xFFFF) == 0) or (lo & 1) != 0 {
+        igb_regs := 0
+        return 0
+    }
+    __poke32(mac, lo)
+    __poke16(mac + 4, hi & 0xFFFF)
+
+    # Take speed and duplex from the PHY, which agrees on them once more: it may have
+    # been switched off to save power.
+    alloc ctrl := igb_read(E1K_CTRL)
+    igb_write(E1K_CTRL, (ctrl & (E1K_CTRL_CLEAR ^ 0xFFFFFFFF)) | E1K_CTRL_SLU)
+    igb_phy(E1K_PHY_BMCR, 0x1200)
+    igb_groups_clear()
+
+    alloc i := 0
+    loop i < IGB_COUNT {
+        __poke64(igb_rx_ring + i * 16, virt_to_phys(igb_rx_bufs + i * IGB_BUF))
+        __poke64(igb_rx_ring + i * 16 + 8, 0)
+        # Free to send: the card has marked it as done.
+        __poke64(igb_tx_ring + i * 16, 0)
+        __poke64(igb_tx_ring + i * 16 + 8, IGB_DD << 32)
+        i += 1
+    }
+    igb_rx_next := 0
+    igb_tx_next := 0
+    igb_poke_ring(IGB_RDBAL, igb_rx_ring)
+    igb_write(IGB_SRRCTL, IGB_SRRCTL_OURS)
+    igb_write(IGB_RDH, 0)
+    igb_write(IGB_RDT, 0)
+    igb_write(IGB_RXDCTL, IGB_RXDCTL_OURS)
+    igb_poke_ring(IGB_TDBAL, igb_tx_ring)
+    igb_write(IGB_TDH, 0)
+    igb_write(IGB_TDT, 0)
+    igb_write(IGB_TXDCTL, IGB_TXDCTL_OURS)
+    if igb_wait(IGB_RXDCTL, IGB_QUEUE_ON, IGB_QUEUE_ON) == 0 or igb_wait(IGB_TXDCTL, IGB_QUEUE_ON, IGB_QUEUE_ON) == 0 {
+        igb_quiet()
+        igb_regs := 0
+        return 0
+    }
+    card_messages(ent, 0, regs)
+    igb_write(E1K_TCTL, igb_read(E1K_TCTL) | E1K_TCTL_EN | E1K_TCTL_PSP | E1K_TCTL_CT)
+    igb_write(E1K_RCTL, E1K_RCTL_EN | E1K_RCTL_BAM | E1K_RCTL_SECRC)
+    # The card owns the descriptors up to this one, so all but one, or a full ring would
+    # look like an empty one.
+    igb_write(IGB_RDT, IGB_COUNT - 1)
+    return 1
+}
+
+proc igb_listen() {
+    return igb_write(E1K_IMS, E1K_INT_ALL)
+}
+
+proc igb_stop() {
+    if igb_regs == 0 {
+        return 0
+    }
+    igb_quiet()
+    igb_write(IGB_RXDCTL, 0)
+    igb_write(IGB_TXDCTL, 0)
+    igb_regs := 0
+    return 1
+}
+
+# === Sending and Receiving ==================================================
+
+proc igb_tx_done(n) {
+    return __peek32(igb_tx_ring + (n & (IGB_COUNT - 1)) * 16 + IGB_DESC_STATUS) & IGB_DD
+}
+
+# Whether that many frames can be sent at once.
+proc igb_has_room(frames) {
+    if igb_regs == 0 or frames >= IGB_COUNT {
+        return 0
+    }
+    return igb_tx_done(igb_tx_next + frames) != 0
+}
+
+# Put one frame where the card finds it with the next igb_flush. It is copied, so the
+# caller can reuse its memory at once. Returns 0 when every buffer is still waiting to be
+# sent.
+proc igb_send(frame, len) {
+    if igb_regs == 0 or len < 14 or len > 1514 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc cur := igb_tx_next
+    # One descriptor always stays unused: the tail catching up with the head would mean an
+    # empty ring to the card.
+    if (igb_tx_done(cur) & igb_tx_done(cur + 1)) == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc buf := igb_tx_bufs + cur * IGB_BUF
+    __memcpy(buf, frame, len)
+    if len < 60 {
+        # The shortest Ethernet frame, with zeros and not with old data.
+        __memset(buf + len, 0, 60 - len)
+        len := 60
+    }
+    alloc d := igb_tx_ring + cur * 16
+    __poke64(d, virt_to_phys(buf))              # the card may have written over it
+    __poke32(d + IGB_DESC_COMMAND, IGB_TX_COMMAND | len)
+    __poke32(d + IGB_DESC_LEN, len << 14)
+    igb_tx_next := (cur + 1) & (IGB_COUNT - 1)
+    hal_irq_restore(flags)
+    return 1
+}
+
+# Send everything that igb_send has put there.
+proc igb_flush() {
+    if igb_regs == 0 {
+        return 0
+    }
+    return igb_write(IGB_TDT, igb_tx_next)
+}
+
+# Give every frame that has arrived to `sink(frame, len)`, which must be done with it when
+# it returns. One caller at a time. Returns how many there were.
+proc igb_poll(sink) {
+    if igb_regs == 0 {
+        return 0
+    }
+    alloc seen := 0
+    alloc last := 0
+    loop seen < IGB_COUNT {
+        alloc d := igb_rx_ring + igb_rx_next * 16
+        alloc st := __peek32(d + 8)
+        if (st & IGB_DD) == 0 {
+            break
+        }
+        alloc len := __peek16(d + IGB_RXD_LEN)
+        alloc buf := igb_rx_bufs + igb_rx_next * IGB_BUF
+        if (st & IGB_RX_EOP) != 0 and (st & IGB_RX_BAD) == 0 and len >= 14 and len <= 1518 {
+            __icall2(sink, buf, len)
+        } else {
+            net_rx_errors += 1
+        }
+        # It has written over the addresses.
+        __poke64(d, virt_to_phys(buf))
+        __poke64(d + 8, 0)
+        last := igb_rx_next
+        igb_rx_next := (igb_rx_next + 1) & (IGB_COUNT - 1)
+        seen += 1
+    }
+    if seen > 0 {
+        igb_write(IGB_RDT, last)
+    }
+    return seen
+}
+
+# For the self-test: the PHY sends every frame back, or no longer.
+proc igb_loopback(on) {
+    if igb_regs == 0 {
+        return 0
+    }
+    if on != 0 {
+        # At full speed, and without agreeing on it with somebody.
+        return igb_phy(E1K_PHY_BMCR, E1K_BMCR_LOOPBACK | 0x0140)
+    }
+    return igb_phy(E1K_PHY_BMCR, 0x1200)
+}
