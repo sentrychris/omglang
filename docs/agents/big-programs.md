@@ -368,7 +368,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
 `fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`,
-`net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
+`virtio.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
@@ -440,7 +440,9 @@ every finished line goes to COM1 as `[TERM] ...`, and F12 prints the whole
 screen as `[SCREEN] ...`, which is how `osb_look` in `tests/os-boot.sh` sees
 what a full-screen program has drawn.
 
-The network is `random.omg`, `pci.omg`, `e1000.omg`, `net.omg` (the task that
+The network is `random.omg`, `pci.omg`, `e1000.omg`, `virtio.omg` (what all
+virtio devices share), `virtio_net.omg`, `card.omg` (passes calls on to the
+driver whose card is there), `net.omg` (the task that
 does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
 `icmp.omg` (ICMP, and who is told that a packet did not arrive),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours, groups),
