@@ -765,7 +765,7 @@ emit [type_of(i.uid), type_of(i.gid), i.links]
 for ms in [1000000000000, 0, -86400000, 1234567890123 // 1000 * 1000, 4102444800000] {
     file_set_mtime(f, ms)
     # On Windows, Node takes a time before 1970 for one after 2106.
-    alloc off := ms < 0 and executable_path() == false and current_dir[1] == ":" ? 4294967296000 : 0
+    alloc off := ms < 0 and current_dir[1] == ":" and str_find(executable_path(), "node") >= 0 ? 4294967296000 : 0
     emit [file_mtime(f) - ms - off, file_info(f).mtime - ms - off]
 }
 file_set_mtime(args[1], 1000000000000)
