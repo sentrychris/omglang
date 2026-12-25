@@ -79,6 +79,7 @@ BESIDE=(
     installer
     sticks
     backup
+    print
     foreign
     gb
     gba

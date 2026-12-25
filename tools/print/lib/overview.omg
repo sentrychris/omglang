@@ -1,0 +1,271 @@
+;;;omg
+
+# tools/print/lib/overview.omg
+#
+# The window with all printers, and with what waits for them:
+#
+#     alloc o := Overview(win)
+#     win.show(o.root)
+#     o.begin()
+#
+# Printers are asked in second processes, because one that is switched off lets everybody
+# wait for its answer.
+
+import "../../lang/say.omg" as say
+import "../../ui/icons.omg" as icons
+import "../../ui/ui.omg" as ui
+import "../../unix/lib/cmd.omg" as cmd
+import "choose.omg" as choose
+import "find.omg" as find
+import "known.omg" as known
+import "queue.omg" as queue
+import "task.omg" as task
+import "testpage.omg" as testpage
+import "std/json" as json
+import "std/list" as lists
+import "std/str" as str
+
+alloc AGAIN := 10000            # ms until the printers are asked again
+
+icons.ICONS["print"] := [["line", [4.4, 5.6, 4.4, 2, 11.6, 2, 11.6, 5.6]], ["line", [4.4, 11, 2, 11, 2, 5.8, 14, 5.8, 14, 11, 11.6, 11]], ["loop", [4.4, 9, 11.6, 9, 11.6, 14, 4.4, 14]]]
+
+class Overview {
+    proc init(win) {
+        self.win := win
+        self.tasks := []
+        self.printers := []             # {name, uri, wish, mine, known}
+        self.near := []                 # those that say that they are there
+        self.how := {}                  # address: what the printer said, or none when it does not answer
+        self.asking := {}               # address: true
+        self.usual := ""
+        self.jobs := []
+        self.drawn := ["", ""]          # what is in the two lists
+        self.adding := none             # the dialog, while an address is tried
+        self.make()
+    }
+
+    proc make() {
+        self.list := ui.set(ui.List("Printers", [], proc(l) { return self.tell() }), {row: 34, height: 176})
+        self.about := ui.set(ui.paragraph(""), {kind: "small", color: "muted"})
+        self.choose := ui.Button("Make it the usual one", proc() { self.make_usual() })
+        self.test := ui.Button("Test page", proc() { self.print_test() })
+        self.remove := ui.Button("Remove", proc() { self.forget() })
+        self.add := ui.set(ui.Button("Add…", proc() { self.ask_address() }), {icon: "plus"})
+        self.queue := ui.set(ui.List("Print jobs", [], proc(l) { return self.tell() }), {row: 30, height: 120, grow: 1})
+        self.stop := ui.Button("Cancel printing", proc() { self.cancel() })
+        self.none_yet := ui.set(ui.Label(""), {color: "muted", grow: 1, role: "status"})
+        self.root := ui.set(ui.Column([
+            ui.Section("Printers", ui.set(ui.Column([self.list, self.about, ui.Row([self.add, self.choose, self.test, self.remove])]), {gap: 10})),
+            ui.set(ui.Section("Print jobs", ui.set(ui.Column([self.queue, ui.Row([self.stop, self.none_yet])]), {gap: 10})), {grow: 1})
+        ]), {pad: 14, gap: 18})
+        self.tell()
+    }
+
+    proc begin() {
+        self.read()
+        self.look()
+        self.win.every(60, proc() { self.step() })
+        self.win.every(1000, proc() { self.read() })
+        self.win.every(AGAIN, proc() { self.look() })
+        return none
+    }
+
+    # --- what is there ---
+
+    # The files, which others change too.
+    proc read() {
+        alloc was := self.chosen()
+        try {
+            self.printers := [{**p, known: true} for p in known.all()]
+            self.usual := known.usual()
+        } except e {
+            self.about.set_text(say.fill("Your printers could not be read: {1}", [cmd.why(e)]))
+            return none
+        }
+        for p in self.near { if known.one(self.printers, p.name) == none { append(self.printers, {name: p.name, uri: p.uri, wish: {}, mine: false, known: false}) } }
+        for p in self.printers { if not has_key(self.how, p.uri) { self.ask(p.uri) } }
+        alloc usual := known.one(self.printers, self.usual)
+        alloc rows := [{text: p.name, icon: "print", note: say.joined([self.state(p), *(usual != none and p.name == usual.name ? [say.of("the usual one")] : [])])} for p in self.printers]
+        if self.drawn[0] != json.stringify(rows) {
+            self.drawn[0] := json.stringify(rows)
+            alloc at := was == none ? self.list.at : place(self.printers, proc(p) { return p.name == was.name })
+            self.list.set_items(rows)
+            self.list.set_at(at < 0 and length(rows) > 0 ? 0 : at)
+        }
+
+        alloc job := self.job()
+        # the last one first
+        self.jobs := lists.reverse(queue.all())
+        rows := [{text: j.title, icon: "", note: say.joined([j.printer, *choose.how_far(j)])} for j in self.jobs]
+        if self.drawn[1] != json.stringify(rows) {
+            self.drawn[1] := json.stringify(rows)
+            alloc at := job == none ? 0 : place(self.jobs, proc(j) { return j.id == job.id })
+            self.queue.set_items(rows)
+            self.queue.set_at(length(rows) == 0 ? -1 : at < 0 ? 0 : at)
+        }
+        return self.tell()
+    }
+    proc chosen() { return self.list.at >= 0 and self.list.at < length(self.printers) ? self.printers[self.list.at] : none }
+    proc job() { return self.queue.at >= 0 and self.queue.at < length(self.jobs) ? self.jobs[self.queue.at] : none }
+
+    # In a few words, for the list.
+    proc state(p) {
+        if not has_key(self.how, p.uri) { return say.of("being asked…") }
+        alloc now := self.how[p.uri]
+        if now == none or now.away != "" { return say.of("the printer does not answer") }
+        for t in now.trouble { if t.bad { return choose.trouble_text(t) } }
+        if now.state == 5 { return say.of("it has stopped") }
+        return now.state == 4 ? say.of("printing") : p.known ? say.of("ready") : say.of("found on this network")
+    }
+
+    # What else there is to say about the one that is chosen, and what can be done.
+    proc tell() {
+        alloc p := self.chosen()
+        alloc now := p == none or not has_key(self.how, p.uri) ? none : self.how[p.uri]
+        self.choose.enable(p != none and (not p.known or known.one([p], self.usual) == none))
+        self.test.enable(now != none)
+        self.remove.enable(p != none and p.known and p.mine)
+        alloc text := []
+        if now != none {
+            alloc more := [w for w in [now.model == p.name ? "" : now.model, now.place] if w != ""]
+            if length(more) > 0 { append(text, say.joined(more)) }
+            for t in now.trouble { append(text, say.sentence(choose.trouble_text(t))) }
+            alloc inks := [say.about(i.name, say.percent(i.level)) for i in now.inks if i.level >= 0]
+            if length(inks) > 0 { append(text, say.joined(inks)) }
+        }
+        if p != none { append(text, p.uri) }
+        self.about.set_text(p == none ? say.of("No printer yet. One that is on this network joins the list by itself; another can be added by its address.") : list_join(text, "\n"))
+        alloc j := self.job()
+        self.stop.enable(j != none and j.state in queue.GOING)
+        # say: "Nothing has been printed today."
+        self.none_yet.set_text(length(self.jobs) == 0 ? "Nothing has been printed today." : "")
+        return none
+    }
+
+    # --- asking ---
+
+    proc look() {
+        self.start(proc(tell) { for p in find.printers() { tell(json.stringify({name: p.name, uri: p.uri, serves: p.serves})) } }, "near")
+        for p in self.printers { self.ask(p.uri) }
+        return none
+    }
+    proc ask(uri) {
+        if has_key(self.asking, uri) { return none }
+        self.asking[uri] := true
+        alloc t := task.Task(proc(tell) { tell(json.stringify(queue.meet(uri))) },
+            proc(line) { self.how[uri] := str.starts_with(line, "error ") ? none : json.parse(line) },
+            proc() {
+                dict_delete(self.asking, uri)
+                self.read()
+            })
+        append(self.tasks, t)
+        return none
+    }
+    proc start(work, what) {
+        if has_key(self.asking, what) { return none }
+        self.asking[what] := true
+        alloc found := []
+        append(self.tasks, task.Task(work, proc(line) { append(found, line) }, proc() {
+            dict_delete(self.asking, what)
+            alloc said := [line for line in found if str.starts_with(line, "error ")]
+            if what == "near" {
+                if length(said) == 0 { self.near := [p for p in [json.parse(line) for line in found] if p.serves] }
+            } elif length(said) > 0 {
+                ui.message(self.win, "It cannot be printed", say.sentence(choose.reason(cmd.why(said[0][6:]))), "error")
+            }
+            self.read()
+        }))
+        return none
+    }
+    proc step() {
+        for t in self.tasks[:] { t.step() }
+        self.tasks := [t for t in self.tasks if t.h != none]
+        return none
+    }
+    proc end() {
+        for t in self.tasks { t.stop() }
+        self.tasks := []
+        return none
+    }
+
+    # --- changes ---
+
+    proc change(fn) {
+        try { fn() } except e { ui.message(self.win, "Your printers could not be written down", cmd.why(e), "error") }
+        return self.read()
+    }
+    proc keep(p) {
+        if not p.known { known.add(p.name, p.uri) }
+        return none
+    }
+    proc make_usual() {
+        alloc p := self.chosen()
+        return self.change(proc() {
+            self.keep(p)
+            known.choose(p.name)
+        })
+    }
+    proc forget() {
+        alloc p := self.chosen()
+        return self.change(proc() { known.remove(p.name) })
+    }
+    proc print_test() {
+        alloc p := self.chosen()
+        self.start(proc(tell) { testpage.print({**queue.meet(p.uri), name: p.name, wish: p.wish}) }, "test")
+        return none
+    }
+    proc cancel() {
+        alloc j := self.job()
+        self.start(proc(tell) { queue.cancel(j) }, "cancel")
+        return none
+    }
+
+    # For a printer that does not say that it is there, or is in another network.
+    proc ask_address() {
+        alloc field := ui.set(ui.Field("Address", "", proc(f) { return f.set_bad("") }), {width: 260, limit: 300})
+        alloc bar := ui.set(ui.Progress("Looking for the printer", -1), {shown: false})
+        alloc state := {layer: none, task: none}
+        state.layer := ui.dialog(self.win, "Add a printer", ui.set(ui.Column([
+            ui.form([field]), ui.set(ui.paragraph("Its name or number in the network, such as 192.168.1.20. The printer can print it, or shows it in its menu."), {kind: "small", color: "muted"}), bar
+        ]), {gap: 10}), [
+            ["Cancel", none, ""],
+            ["Add", proc() {
+                alloc word := str.trim(field.text())
+                if word == "" or str.contains(word, " ") {
+                    field.set_bad("An address has no spaces in it")
+                    self.win.set_focus(field)
+                    return false
+                }
+                if state.task != none { return false }
+                bar.show(true)
+                # say: "it broke off"
+                alloc end := ""
+                state.task := task.Task(proc(tell) { tell(json.stringify(find.at(word))) }, proc(line) { end := line }, proc() {
+                    state.task := none
+                    bar.show(false)
+                    if str.starts_with(end, "error ") or end == "" {
+                        field.set_bad(say.fill("There is no printer: {1}", [choose.reason(end == "" ? "it broke off" : cmd.why(end[6:]))]))
+                        return self.win.set_focus(field)
+                    }
+                    self.win.take_layer(state.layer)
+                    alloc p := json.parse(end)
+                    self.change(proc() {
+                        alloc first := length(known.all()) == 0
+                        known.add(p.name, p.uri)
+                        if first { known.choose(p.name) }
+                    })
+                    self.list.set_at(place(self.printers, proc(q) { return q.name == p.name }))
+                    return self.tell()
+                })
+                append(self.tasks, state.task)
+                return false
+            }, "primary"]
+        ], proc() { if state.task != none { state.task.stop() } })
+        return none
+    }
+}
+
+proc place(list, fits) {
+    for i, x in list { if fits(x) { return i } }
+    return -1
+}

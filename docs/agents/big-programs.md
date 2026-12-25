@@ -501,6 +501,20 @@ The time from the network ([`tools/timed/`](../../tools/timed/README.md)):
   `/etc/time.toml` with a server of the test, or give it no network.
 - Suite: `tests/run.sh timed`; on OMG OS itself `os-net` and `os-system`.
 
+Printing ([`tools/print/`](../../tools/print/README.md)):
+
+- What a printer sends is not to be trusted: values are read with `ipp.first` and
+  `ipp.some`, which look at the type, and never by `[0]`. `parts.omg` feeds it
+  thousands of damaged answers.
+- Only the sender writes `job.json` once a job is there. Others leave a file
+  (`cancel`) and knock at its door.
+- A window never asks a printer itself: `task.omg` does it in a second process,
+  because one that is switched off takes seconds to say nothing.
+- A new reason why something does not go on is a constant in a list with
+  `# say these`, so that the windows can say it in every language. The commands
+  are in English.
+- Suites: `tests/run.sh print`, `reader` (its script `print`), `edit`, `pictures`.
+
 The system monitor ([`monitor/`](../../tools/apps/monitor/README.md)) and
 the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
 
