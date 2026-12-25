@@ -63,6 +63,15 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   CI checks `bin/` by source-hash stamp for that reason.
 - A raw-mode runtime proc may not have 500 or more locals.
 
+## Processes
+
+- `process_start` with `foreground` or `group` can wait for ever, in
+  machine code, in C and on the VM. The new process has the terminal a
+  moment before it is the program. When Ctrl-Z (or any TSTP or STOP) comes
+  in between, it is halted there, and never says that it has begun. At the
+  shell that looks like a terminal which is dead. Rare: seen once in
+  hundreds of runs on a machine that was kept busy. L40 in the backlog.
+
 ## Windows
 
 - `fork` and `pty_*` raise ValueError.

@@ -66,6 +66,7 @@ has to pass on top of the one before. In this order:
 | L37 | M | open | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
 | L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
 | L39 | M | open | **Calls that commands and the shell still miss**: to become another program (`exec`; `env`, `nohup` and `admin` have to stay beside what they start), to wait until the disk has everything (`sync`, `fsync`), to cut a file to a length, a second name for a file, `nice`, the settings of a terminal, a pipe with a name, limits, when a file was read (`touch -a`) and the times of a link. Also a path of 4,094 or 4,095 bytes, which Linux takes and `omg` refuses |
+| L40 | S | open | **Ctrl-Z in the moment when a program begins.** `process_start` with `foreground` waits for ever when the new process is halted before it is the program: the shell stands still. The repair is written and tried on Linux (the parent looks, lets the child go on, and halts the program once it runs); it needs its test and macOS |
 
 ## OMG OS
 
