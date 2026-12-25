@@ -205,12 +205,12 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
 `mem_sched.omg`, `vmm.omg`, `lapic.omg`, `fault.omg`, `drivers.omg`,
-`hw_ext.omg`, `random.omg`, `pci.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
-`disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`, `fs.omg`,
-`e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`, `net_test.omg`,
-`dhcp.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`, `net_cmds.omg`,
-`uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`,
-`local.omg`, `syscall.omg`, `syssock.omg`, `main.omg`) via
+`hw_ext.omg`, `random.omg`, `pci.omg`, `msi.omg`, `hda.omg`, `ahci.omg`,
+`nvme.omg`, `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
+`fs.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
+`net_test.omg`, `dhcp.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
+`net_cmds.omg`, `uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`,
+`dev.omg`, `local.omg`, `syscall.omg`, `syssock.omg`, `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
@@ -218,7 +218,7 @@ on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
 its own page tables (nothing writable is executable, guard pages below
-every stack, a faulting task is ended), 8259A PIC + 48-vector IDT + 100 Hz PIT preemptive
+every stack, a faulting task is ended), 8259A PIC + 64-vector IDT + 100 Hz PIT preemptive
 multitasking, E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
 calibration, PCI bus scanner, HD Audio and Sound Blaster 16 sound with a
 4-voice synthesizer (+ PC speaker fallback), PS/2 and USB (xHCI) keyboards
