@@ -39,5 +39,8 @@ pinned = ["echo"]' ;;
     install)
         printf '[Desktop Entry]\nType=Application\nName=Settings\nExec=%s/settings %%f\n' "$BIN" > "$DIR/data/applications/settings.desktop"
         settings <<< 'pinned = ["settings"]' ;;
+    tone) echo $$ > "$DIR/tone.pid"; exec "$BIN/tone" 60 ;;
+    quiet) kill "$(cat "$DIR/tone.pid")" ;;
+    silence) kill "$(cat "$DIR/pulse.pid")" ;;
     kill) kill -9 "$(cat "$DIR/pid")" ;;
 esac

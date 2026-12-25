@@ -4,8 +4,8 @@ Programs that play sound do not open the sound card. They connect to a
 sound server, which plays all of them at once and gives each a volume.
 On a Linux desktop that is PipeWire or PulseAudio. This is one written in
 OMG, for [OMG OS](../../os/). It is an ordinary program, without raw
-mode, and runs on Linux today. OMG OS cannot run it yet, see
-[what is missing](#what-is-missing).
+mode. On OMG OS `/bin/init` starts it as the service `sound`; it runs on
+Linux as well.
 
 ```sh
 bin/omg --build tools/desktop/sound/soundd.omg soundd
@@ -41,12 +41,13 @@ Build it: interpreted, it is too slow for more than one program.
 | `--out`    | |
 | ---------- | --- |
 | `none`     | Nowhere; time passes all the same. The default. |
+| `/dev/dsp` | The sound card of OMG OS ([how it works there](../../os/README.md)). |
 | `play`     | Through the `audio_` builtins: to the sound server of a Linux desktop, or to another one of these. |
 | `FILE.wav` | A sound file with everything that was played. |
 | `FILE`     | Bare samples, for a device or a pipe: `./soundd --out /dev/stdout \| aplay -f S16_LE -c 2 -r 48000`. |
 
-The output is kept 40 milliseconds ahead of what is heard, `play` 200
-(`--lead` changes it). That is how long a change of volume or a pause
+The output is kept 40 milliseconds ahead of what is heard, the card 60
+and `play` 200 (`--lead` changes it). That is how long a change of volume or a pause
 takes to be heard.
 
 Without `--socket` it listens where programs look by themselves:
@@ -64,6 +65,7 @@ send is not looked at. Stop it with Ctrl-C or SIGTERM.
 | `mixer.omg`  | Streams, other rates, volumes, the sum. No sockets and no clock in it |
 | `out.omg`    | The outputs |
 | `client.omg` | For programs that show or set volumes, such as a control on the desktop: `connect`, `programs`, `set_volume`, `set_muted`, and `changed` to hear of changes |
+| `controls.omg` | Sliders for all volumes, for windows made with [`tools/ui`](../../ui/README.md). The bar of the desktop and the settings show them |
 | `volume.omg` | The command, made with `client.omg` |
 
 `client.omg` and `volume.omg` work with a real PulseAudio as well.
@@ -100,12 +102,10 @@ With nothing playing it wakes up once a second.
 
 ## What is missing
 
-- **A sound card.** On OMG OS there is no device file for sound yet
-  (K18 in the [backlog](../../../BACKLOG.md)), and no way for ordinary
-  programs to run with sockets between them (K16, K17). `--out FILE`
-  was tried with files and pipes and never with a real device. It goes
-  by the computer's clock; a card whose clock is faster will run dry for
-  a moment now and then until the device can be asked how far it is.
+- **Real cards.** `/dev/dsp` was tried with QEMU's HD Audio on OMG OS and
+  never on a real machine. `--out FILE` was tried with files and pipes,
+  and goes by the computer's clock: a device whose clock is faster will
+  run dry for a moment now and then.
 - **Volumes are forgotten** when a program ends and when the server does.
 - Too much at once is cut off at 16 bits, without a limiter.
 
