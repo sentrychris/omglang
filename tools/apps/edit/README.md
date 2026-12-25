@@ -9,8 +9,9 @@ bin/omg --build tools/apps/edit/edit.omg omg-edit
 ```
 
 A number after a file is a line to go to. Without files it opens what
-was open the last time. It runs on Linux (X11) and on Windows. Building
-it through C gives a program that cannot open a window yet.
+was open the last time. It runs on Linux (X11), also when it is built
+through C, and on Windows. On macOS it would need an X server; that was
+never tried.
 
 ## Nothing is lost
 
@@ -55,6 +56,10 @@ again. If there are changes here too, it asks which to keep.
 
 Everything else that text fields know works too: see
 [the toolkit](../../ui/README.md#the-keyboard).
+
+With the mouse, a selected text can be dragged to another place, with
+Ctrl to have it in both, and on an X server to other programs and from
+them. Files that are dropped on the window are opened.
 
 ## Programs
 

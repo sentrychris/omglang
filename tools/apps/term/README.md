@@ -9,8 +9,9 @@ bin/omg --build tools/apps/term/term.omg omg-term
 ./omg-term top -d 1             # another program
 ```
 
-It runs on Linux (X11). On Windows an OMG program cannot give another one
-a terminal yet, and on macOS, or built through C, it cannot open a window.
+It runs on Linux (X11), also when it is built through C. On Windows an
+OMG program cannot give another one a terminal yet. On macOS it would need
+an X server; that was never tried.
 
 The shell is the one that `SHELL` names. A tab closes when its shell
 ends. One that was started for another program stays until you press
@@ -37,10 +38,13 @@ With the mouse, two clicks select a word or the name of a file, three a
 line, and the middle button pastes what was selected last. The last
 10,000 rows are kept.
 
-Some programs use the mouse themselves. "Programs can use the mouse" in
-the menu takes it from them, to select and to look back. (Other terminals
-do that while Shift is held, but a window does not know yet which keys are
-held during a click.)
+Text that is selected can be dragged to other programs. A text that is
+dropped here is typed, and files are typed as their names, with quotes
+where the shell needs them.
+
+Some programs use the mouse themselves. Hold Shift to select in spite of
+that, or take the mouse from them with "Programs can use the mouse" in the
+menu.
 
 ## What programs can count on
 
