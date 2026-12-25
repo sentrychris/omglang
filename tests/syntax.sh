@@ -147,6 +147,7 @@ bad_program "duplicate static method"    'class A { static proc f() {}\nstatic p
 bad_program "duplicate static field"     'class A { static alloc x := 1\nstatic alloc x := 2 }\n' "Duplicate static field 'x'"
 bad_program "duplicate class member"     'class A { alloc x := 1\nproc x() {} }\n' "Duplicate member 'x'"
 bad_program "duplicate top-level class"  'class A {}\nclass A {}\n'             "already declared"
+bad_program "duplicate top-level proc"   'proc f() { return 1 }\nproc f() { return 2 }\n' "already declared"
 bad_program "invalid stmt in class body" 'class A { emit 1 }\n'                 "Only 'alloc', 'proc', and 'static' declarations are allowed in a class body"
 bad_program "bad static in class body"   'class A { static emit 1 }\n'          "Expected 'alloc' or 'proc' after 'static' in class body"
 bad_program "a type that is not there"   'proc f(x: ) { return x }\n'          "Expected a type"

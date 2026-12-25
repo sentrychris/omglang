@@ -181,6 +181,7 @@ Rules:
 
 - `alloc` of a name already declared at the top level of the same file
   is a SyntaxError. Inside a proc, `alloc` again just rebinds.
+- Two procs of one name at the top level of a file are a SyntaxError too.
 - `:=` and compound assignment (`+=`, etc.) to a name that was never
   declared raise UndefinedIdentError when they run. For `a[i] += v` and
   `a.k += v`, the base object and index are evaluated once.

@@ -403,6 +403,8 @@ class Walker {
     private readonly nested: { name: string; sym: Sym; depth: number }[] = [];
     /** First top-level `proc` statement of each name: the compiler's arity table. */
     private readonly topArity = new Map<string, Arity>();
+    /** Top-level `proc` statements after the first of their name, which the compiler refuses. */
+    private readonly secondProcs = new Map<FuncStmt, FuncStmt>();
     private readonly topAllocated = new Set<string>();
     private readonly topClassNames = new Set<string>();
     private methodCtx: MethodCtx = { allowSelf: false, hasParent: false, allowSuper: false };
@@ -436,8 +438,14 @@ class Walker {
         this.scopes.push(top);
         this.predeclare(f.stmts, top, undefined, true);
         this.collectTopClasses(f.stmts);
+        const firstProcs = new Map<string, FuncStmt>();
         for (const s of f.stmts) {
-            if (s.type === 'func' && !this.topArity.has(s.name.name)) {
+            if (s.type !== 'func') continue;
+            const first = firstProcs.get(s.name.name);
+            if (first) {
+                this.secondProcs.set(s, first);
+            } else {
+                firstProcs.set(s.name.name, s);
                 this.topArity.set(s.name.name, arityOf(s.params));
             }
         }
@@ -863,7 +871,15 @@ class Walker {
                 start: s.name.start, end: s.name.end,
                 target: { t: 'sym', sym }, call: false, decl: true, write: true
             });
-            if (!isFirst) {
+            const first = this.secondProcs.get(s);
+            if (first) {
+                f.diagnostics.push({
+                    severity: 'error', code: 'duplicate-alloc',
+                    message: "SyntaxError: '" + s.name.name + "' is already declared at the top level",
+                    start: s.name.start, end: s.name.end,
+                    related: [{ span: first.name, message: 'First declared here.' }]
+                });
+            } else if (!isFirst) {
                 f.diagnostics.push({
                     severity: 'warning', code: 'redefined',
                     message: "'" + s.name.name + "' is already defined in this " + (nested ? 'proc' : 'file') +
