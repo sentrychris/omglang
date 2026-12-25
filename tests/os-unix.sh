@@ -14,7 +14,11 @@
 # /dev/full. A name has at most 63 bytes on its disk, so one file of an
 # archive is not unpacked.
 #
-#   OS_UNIX="sed awk" tests/run.sh os-unix      only these scripts
+# Two programs run there as well: `typing` types at the shell
+# (tests/shell/typing.omg), and `swap` puts links in the way of commands
+# (tests/unix/swap.omg).
+#
+#   OS_UNIX="sed awk" tests/run.sh os-unix      only these
 #
 # sed.sh takes over two minutes in QEMU, so it runs only when it is asked for.
 # OS_UNIX_KEEP=1 writes the differences anew: look at them before you keep
@@ -58,6 +62,11 @@ osu_machine() {
             add+=(--add "$at/typing=check/typing")
             continue
         fi
+        if [ "$name" = swap ]; then
+            "$OMG_NATIVE" --build tests/unix/swap.omg "$at/swap" > "$at/build" 2>&1 || return 1
+            add+=(--add "$at/swap=check/swap")
+            continue
+        fi
         add+=(--add "tests/unix/$name.sh=check/scripts/$name.sh")
         if [ "$name" = unpack ]; then add+=(--add tests/archives/packed=check/archives/packed --add tests/archives/given=check/archives/given); fi
     done
@@ -69,8 +78,8 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk calc dates diff edit lines names patch sums typing unpack)
-osu_two=(bytes extras find modes pages raw sort space system text xargs)
+osu_one=(awk calc dates deep diff edit lines names patch sums typing unpack)
+osu_two=(bytes extras find modes pages raw signals sort space swap system text xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"
     osu_two=()
@@ -89,6 +98,10 @@ for osu_at in one two; do
         osu_image get "$OSU_W/$osu_at/os.img" "check/said/$osu_name" "$osu_said" > /dev/null 2>&1 || : > "$osu_said"
         if [ "$osu_name" = typing ]; then
             assert_contains "typing at the shell ($(tail -n 1 "$osu_said"))" " passed, 0 failed" "$(cat "$osu_said")"
+            continue
+        fi
+        if [ "$osu_name" = swap ]; then
+            assert_eq "somebody swaps a folder for a link while rm, find, chmod and cp work" "everything as wanted" "$(cat "$osu_said")"
             continue
         fi
         diff -a "tests/unix/$osu_name.expected" "$osu_said" > "$OSU_W/$osu_name.differs"

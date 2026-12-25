@@ -104,7 +104,28 @@ for script in tests/unix/*.sh; do
     fi
 done
 
+# GNU's cp cannot do this one, so there is nothing to compare it with.
+ux_deep() {
+    local long=a_folder_with_quite_a_long_name_so_that_not_many_are_needed part path i
+    for part in 1 2 3; do
+        path=$part
+        for i in {1..40}; do path=$path/$long$i; done
+        mkdir -p "$path"
+        echo "$part" > "$path/file"
+    done
+    (cd "2${path:1}" && mv "$PWD0/3" .)
+    (cd "1${path:1}" && mv "$PWD0/2" .)
+    "$UX/bin/cp" -r 1 copy && "$UX/bin/find" copy | wc -l && "$UX/bin/rm" -r 1 copy && ls
+}
+mkdir -p "$UX/at/deeper"
+assert_eq "cp -r copies folders deeper than a path can be long" "126" \
+    "$(cd "$UX/at/deeper" && PWD0=$PWD && ux_deep 2>&1)"
+
+"$OMG_NATIVE" --build tests/unix/swap.omg "$UX/swap" > /dev/null 2>&1
+assert_eq "somebody swaps a folder for a link while rm, find, chmod and cp work" "everything as wanted" \
+    "$("$UX/swap" "$UX/bin" "$UX/at/swap" 2>&1)"
+
 # less, more, top and watch take the whole screen: screens.omg types at them
 # on a terminal of its own and reads what is on it.
 "$OMG_NATIVE" --build tests/unix/screens.omg "$UX/screens" > /dev/null 2>&1
-assert_eq "less, more, top, watch and cal on a terminal" "everything as wanted" "$("$UX/screens" "$UX" 2>&1)"
+assert_eq "less, more, top, watch, cal and nohup on a terminal" "everything as wanted" "$("$UX/screens" "$UX" 2>&1)"
