@@ -359,8 +359,9 @@ One self-contained module. Entry point
 - Every proc is compiled twice (`mg_body` runs `mg_run` twice): a fast
   version that guesses Int operands and in-range Int indexes, and the
   careful version. A wrong guess jumps (`mg_deopt`) to the same point
-  in the careful version; loop heads can jump back. Top-level code gets
-  only the careful version. `mg_opt := false` turns the fast version
+  in the careful version; loop heads can jump back. Of the careful
+  version only what can be reached that way is written
+  (`mg_find_live`). Top-level code gets only the careful version, whole. `mg_opt := false` turns the fast version
   off, which is the first thing to try when a built program misbehaves
   and the VM does not.
 - **Variables of loops are in registers**, in the fast version only.
