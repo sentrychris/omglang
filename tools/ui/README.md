@@ -130,7 +130,8 @@ On an X server (every Linux desktop, and that of OMG OS) a window speaks
 to the server itself, in [`xwindow.omg`](xwindow.omg); elsewhere, and with
 `OMG_WINDOW=runtime`, it is a window of the runtime, that of
 `window_open()`. Those of the runtime cannot be asked before they close,
-and nothing can be dragged from them to other programs.
+nothing can be dragged from them to other programs, and they do not know
+dead keys: `´` and `e` make é in the others, on any desktop.
 
 ## The keyboard
 
@@ -139,7 +140,7 @@ and nothing can be dragged from them to other programs.
 | Tab, Shift+Tab | to the next widget, or the one before |
 | Space, Enter | push the button; Enter elsewhere pushes the `primary` one |
 | arrows, Home, End, Page Up, Page Down | choose in a list, a table, tabs, a slider, a menu |
-| letters | in a list or a menu, to the next row that starts with them |
+| letters | in a list or a menu, to the next row that starts with them, one letter or several |
 | F10, or Alt with the first letter of a menu | to the menu bar |
 | Shift+F10 | the menu of the right mouse button |
 | Ctrl+Page Up, Ctrl+Page Down | turn the pages of `Tabs` |
