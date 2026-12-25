@@ -1,0 +1,120 @@
+#!/bin/bash
+# A `cc` that does not compile the same C twice. The macOS job of
+# .github/workflows/ci.yml puts this directory first on PATH, because
+# there every program omg builds goes through the C compiler, at -O3,
+# and that is most of what the job does.
+#
+# omg writes a program as one C file with nothing but system headers in
+# it, so the executable depends on that text, the options and the
+# compiler. The name of an executable kept here is the hash of all
+# three. A C file that differs in one byte is compiled; so is anything
+# this script does not recognise as such a build. What comes out is then
+# what the compiler wrote for the same question, and the program is
+# still run and tested as ever.
+#
+#   OMG_CC_CACHE        the directory to keep them in (must be set)
+#   OMG_CC_CACHE_SALT   added to the hash: the version of the machine's
+#                       image in CI, where headers and linker come from
+#   OMG_CC_JOBS         how many may compile at the same time (default:
+#                       the number of processors)
+#
+# In the directory, `log` has a line for each build: "made" or "kept",
+# the seconds the compiler took and the hash. Files that were not used since
+# DIRECTORY/started was written can go; CI removes them before it saves
+# the directory, which keeps it at what one run needs.
+set -u
+
+# The compiler: the first other `cc` on PATH.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+real=
+while IFS= read -r found; do
+    [ "$(cd "$(dirname "$found")" && pwd)" = "$here" ] || { real=$found; break; }
+done < <(type -ap cc)
+if [ -z "$real" ]; then
+    echo "scripts/cc-cache/cc: there is no other cc on PATH" >&2
+    exit 127
+fi
+
+# Only `cc [-O.] [-w] [-lm] [-ldl] FILE.c -o OUT`, in any order.
+source='' out='' options='' known=1
+args=("$@")
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out=${2:-}; [ $# -lt 2 ] || shift ;;
+        -O?|-w|-lm|-ldl) options="$options $1" ;;
+        -*) known= ;;
+        *.c) [ -z "$source" ] || known=; source=$1 ;;
+        *) known= ;;
+    esac
+    shift
+done
+if [ -z "$known" ] || [ -z "$source" ] || [ -z "$out" ] || [ -z "${OMG_CC_CACHE:-}" ] ||
+        [ ! -f "$source" ] || grep -q '^[[:space:]]*#[[:space:]]*include[[:space:]]*"' "$source"; then
+    exec "$real" ${args[@]+"${args[@]}"}
+fi
+
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
+key=$({
+    printf '%s\n' "$options" "${OMG_CC_CACHE_SALT:-}" "$(uname -sm)"
+    "$real" --version 2>&1
+    env | LC_ALL=C grep -E '^(CPATH|C_INCLUDE_PATH|LIBRARY_PATH|SDKROOT|DEVELOPER_DIR|MACOSX_DEPLOYMENT_TARGET|CCC_OVERRIDE_OPTIONS|SOURCE_DATE_EPOCH)=' | LC_ALL=C sort
+    sha < "$source"
+} | sha)
+mkdir -p "$OMG_CC_CACHE"
+kept="$OMG_CC_CACHE/$key"
+
+# `take FILE`: make FILE with our process number in it, or fail because
+# somebody else has it. One left behind by a process that is gone is
+# removed, so that the next try succeeds.
+take() {
+    (set -C; echo $$ > "$1") 2>/dev/null && return 0
+    local owner
+    owner=$(cat "$1" 2>/dev/null)
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then rm -f "$1"; fi
+    return 1
+}
+slot=
+trap 'rm -f "$kept.lock" "$kept.$$" ${slot:+"$slot"}' EXIT
+
+# Whoever is compiling the same thing now will be done with it sooner.
+until take "$kept.lock"; do sleep 0.2; done
+
+# A copy goes to a new file and is then renamed: macOS does not run a
+# file that was written over, and nobody sees half of one.
+if [ -f "$kept" ]; then
+    if cp "$kept" "$out.$$" && mv -f "$out.$$" "$out"; then
+        touch "$kept"
+        echo "kept 0 $key" >> "$OMG_CC_CACHE/log"
+        exit 0
+    fi
+    rm -f "$out.$$"
+fi
+
+# As many at a time as there are processors, since the tests ask for a
+# dozen at once and a large program takes a gigabyte of memory to
+# compile. A file of over 10 MB does not queue: it takes minutes, and
+# whatever starts last had better be short.
+if [ "$(wc -c < "$source")" -lt 10000000 ]; then
+    slots=${OMG_CC_JOBS:-$(getconf _NPROCESSORS_ONLN)}
+    while [ -z "$slot" ]; do
+        for ((i = 1; i <= slots; i++)); do
+            if take "$OMG_CC_CACHE/slot$i.lock"; then
+                slot="$OMG_CC_CACHE/slot$i.lock"
+                break
+            fi
+        done
+        [ -n "$slot" ] || sleep 0.2
+    done
+fi
+
+# What the compiler says is passed on, and a build it had something to
+# say about is not kept, so that it says it again.
+SECONDS=0
+said=$("$real" "${args[@]}" 2>&1)
+rc=$?
+[ -z "$said" ] || printf '%s\n' "$said" >&2
+if [ $rc = 0 ] && [ -z "$said" ] && cp "$out" "$kept.$$"; then
+    mv -f "$kept.$$" "$kept"
+fi
+echo "made $SECONDS $key" >> "$OMG_CC_CACHE/log"
+exit $rc

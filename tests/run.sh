@@ -19,10 +19,12 @@ cd "$(dirname "$0")/.."
 
 # Suites that can run beside each other. They write only to their own
 # $TMPDIR_TEST and to files nobody else uses, and each listens on ports
-# of its own. The three that take longest come first, so that they do not
+# of its own. The ones that take longest come first, so that they do not
 # start last.
 BESIDE=(
+    browser
     apps
+    fuzz
     ffi
     video
     builtins
@@ -34,7 +36,6 @@ BESIDE=(
     tools
     http
     db
-    browser
     draw
     gb
     gba
@@ -48,12 +49,11 @@ BESIDE=(
     release
 )
 
-# Suites that run after those, one at a time: the first three keep every
+# Suites that run after those, one at a time: the first two keep every
 # processor busy themselves, `bench` measures, and `rebuild` replaces
 # bin/omg, which all the others use.
 ALONE=(
     conformance
-    fuzz
     parity
     bench
     rebuild

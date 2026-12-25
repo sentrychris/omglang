@@ -135,10 +135,10 @@ in the pull request. The Speed workflow compares `bin/` with the one on
 larger: read it before you merge.
 
 Suites, run as `tests/run.sh NAME...`. A full run takes about four
-minutes on four processors: suites run beside each other, except the last
-five, which run after the rest because the first three use every
-processor themselves, `bench` measures, and `rebuild` replaces
-`bin/omg`. Put a new suite in one of the two lists in `tests/run.sh`.
+minutes on four processors: suites run beside each other, except
+`conformance`, `parity`, `bench` and `rebuild`, which run after the rest
+because the first two use every processor themselves, `bench` measures,
+and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `tests/run.sh`.
 
 | Suite | Checks |
 | ----- | ------ |
@@ -157,7 +157,7 @@ processor themselves, `bench` measures, and `rebuild` replaces
 | `raw` | raw mode: programs with no runtime, privileged instruction bytes, interrupt stubs |
 | `draw` | the drawing library: kerning against HarfBuzz, letters against FreeType, one picture on every back end |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
-| `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side |
+| `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side; the compile cache of the macOS job |
 | `docs` | links, headings and template tags in the Markdown pages |
 | `release` | the notes of a release, taken out of the changelog |
 | `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
@@ -218,6 +218,15 @@ fixed ports (19876 to 19882): do not run two copies at once.
 | `native` (ubuntu, macos, windows) | `check-bin.sh`; on macOS builds `omg` from `omg.c` with `cc`; rebuilds with `build.sh` (and `build.ps1` on Windows); runs `tests/run.sh` |
 | `standalone-linux`, `standalone-windows` | `tests/standalone.sh` with every compiler removed from `PATH` |
 | `editor` | the VS Code extension's tests and package |
+
+On macOS every program goes through the C compiler at `-O3`, which is
+most of the time that job takes. Its `cc` is `scripts/cc-cache/cc`: a C
+file that has been compiled before, with the same options, compiler and
+system, is not compiled again. Pull requests start with what earlier runs
+compiled, so one that leaves the generated C alone compiles little; runs
+on main start from nothing. To see on Linux what a change does to that
+job, build `omg` with `scripts/build.sh --target c` (and do not commit
+it): with clang as `cc`, `tests/run.sh` then does what macOS does.
 
 No job installs Rust. `codeql.yml` scans the code, Rust included; leave
 it alone.

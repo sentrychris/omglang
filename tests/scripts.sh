@@ -40,3 +40,89 @@ assert_eq "what they print is shown in order" "five one two three four quits" \
     "$(sed -n 's/^  [^ ]* \([a-z]*\).*/\1/p' "$TMPDIR_TEST/side.out" | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "one at a time gives the same" "4 tests, 4 passed, 0 failed" \
     "$(OMG_TEST_JOBS=1 side_counts good good)"
+
+section "The compiler that does not compile twice (scripts/cc-cache/cc)"
+
+# With a compiler of our own behind it, which writes down that it was
+# asked and "compiles" by copying: `error` in the C is an error,
+# `warning` a warning.
+if [ -n "$OMG_WINDOWS" ]; then
+    echo "  (Windows: not used there)"
+else
+    CCC="$TMPDIR_TEST/cc-cache"
+    mkdir -p "$CCC/bin"
+    cat > "$CCC/bin/cc" <<'CC'
+#!/bin/bash
+if [ "$1" = --version ]; then echo "a compiler, version ${CCC_VERSION:-1}"; exit; fi
+echo "$*" >> "$CCC_ASKED"
+echo begin >> "$CCC_ASKED.when"
+sleep "${CCC_SLEEP:-0}"
+echo end >> "$CCC_ASKED.when"
+while [ $# -gt 0 ]; do
+    case "$1" in -o) out=$2; shift ;; *.c) in=$1 ;; esac
+    shift
+done
+if grep -q error "$in"; then echo "$in: error" >&2; exit 3; fi
+if grep -q warning "$in"; then echo "$in: warning" >&2; fi
+{ echo '#!/bin/sh'; echo "echo built from: $(cat "$in")"; } > "$out"
+chmod +x "$out"
+CC
+    chmod +x "$CCC/bin/cc"
+    export CCC_ASKED="$CCC/asked"
+    ccc() {
+        PATH="$REPO_ROOT/scripts/cc-cache:$CCC/bin:$PATH" OMG_CC_CACHE="$CCC/kept" cc "$@"
+    }
+    # how often the compiler was asked while running a command
+    ccc_asked() {
+        : > "$CCC_ASKED"
+        "$@" >/dev/null 2>&1
+        wc -l < "$CCC_ASKED" | tr -d ' '
+    }
+    echo one > "$CCC/a.c"
+    echo one > "$CCC/same.c"
+    echo two > "$CCC/b.c"
+    assert_eq "the first time it compiles" "1" "$(ccc_asked ccc -O3 -w "$CCC/a.c" -o "$CCC/a" -lm)"
+    assert_eq "the second time it does not, also under other names" "0" \
+        "$(ccc_asked ccc -O3 -w "$CCC/same.c" -o "$CCC/same" -lm)"
+    assert_eq "... and the program is the same" "built from: one built from: one" \
+        "$("$CCC/a") $("$CCC/same")"
+    assert_eq "another text is compiled" "1" "$(ccc_asked ccc -O3 -w "$CCC/b.c" -o "$CCC/a" -lm)"
+    assert_eq "... and replaces the program" "built from: two" "$("$CCC/a")"
+    assert_eq "so are other options" "1" "$(ccc_asked ccc -O0 -w "$CCC/a.c" -o "$CCC/a" -lm)"
+    assert_eq "so is it with another compiler" "1" \
+        "$(CCC_VERSION=2 ccc_asked ccc -O3 -w "$CCC/a.c" -o "$CCC/a" -lm)"
+    assert_eq "so is it on another version of the machine" "1" \
+        "$(OMG_CC_CACHE_SALT=2 ccc_asked ccc -O3 -w "$CCC/a.c" -o "$CCC/a" -lm)"
+    ccc_twice() { ccc "$@"; ccc "$@"; }
+    printf '  # include "other.h"\n' > "$CCC/header.c"
+    assert_eq "a file that includes another is compiled each time" "2" \
+        "$(ccc_asked ccc_twice -O3 "$CCC/header.c" -o "$CCC/a")"
+    assert_eq "so is what it was not made for" "2" \
+        "$(ccc_asked ccc_twice -shared -O3 "$CCC/a.c" -o "$CCC/a")"
+    echo "an error" > "$CCC/wrong.c"
+    echo "a warning" > "$CCC/doubtful.c"
+    assert_exit_code "an error is still an error" 3 ccc -O3 "$CCC/wrong.c" -o "$CCC/a"
+    assert_eq "... each time" "2" "$(ccc_asked ccc_twice -O3 "$CCC/wrong.c" -o "$CCC/a")"
+    assert_eq "a warning is given again" "$CCC/doubtful.c: warning $CCC/doubtful.c: warning" \
+        "$(ccc_twice -O3 "$CCC/doubtful.c" -o "$CCC/a" 2>&1 | tr '\n' ' ' | sed 's/ $//')"
+    ccc_at_once() {
+        for n in 1 2 3 4; do CCC_SLEEP=0.5 ccc -O3 "$CCC/four.c" -o "$CCC/four$n" & done
+        wait
+    }
+    echo four > "$CCC/four.c"
+    assert_eq "four at the same time are compiled once" "1" "$(ccc_asked ccc_at_once)"
+    assert_eq "... and all four get the program" "built from: four 4" \
+        "$(for n in 1 2 3 4; do "$CCC/four$n"; done | sort | uniq -c | awk '{ print $2, $3, $4, $1 }')"
+    ccc_apart() {
+        for n in 1 2 3; do
+            echo "apart $n" > "$CCC/apart$n.c"
+            CCC_SLEEP=0.3 OMG_CC_JOBS=1 ccc -O3 "$CCC/apart$n.c" -o "$CCC/apart$n" &
+        done
+        wait
+    }
+    : > "$CCC_ASKED.when"
+    ccc_apart
+    assert_eq "no more are compiled at a time than there may be" "begin end begin end begin end" \
+        "$(tr '\n' ' ' < "$CCC_ASKED.when" | sed 's/ $//')"
+    assert_eq "nothing is left locked" "" "$(ls "$CCC/kept" | grep lock)"
+fi
