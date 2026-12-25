@@ -1,0 +1,438 @@
+;;;omg
+
+# tools/speech/make_english.omg
+#
+# Writes english_data.omg: how English words are said. It learns that from
+# two files that are not part of OMG:
+#
+#   - the CMU Pronouncing Dictionary, cmudict.dict, which says it for
+#     117,000 words (https://github.com/cmusphinx/cmudict; the package
+#     cmudict on PyPI has it as well),
+#   - the lists of SCOWL, which say how common words are (the package scowl
+#     of Debian and Ubuntu has them in /usr/share/dict/scowl).
+#
+# Run it from the root of the repository:
+#
+#   bin/omg --build tools/speech/make_english.omg make_english
+#   ./make_english cmudict.dict /usr/share/dict/scowl
+#
+# What it makes has two parts. The first are rules: which sounds a letter
+# makes between the letters around it. The second are the common words that
+# the rules get wrong. How well the rules do on words that they have not
+# seen is what it prints with --test. (endings.omg says how the two are put
+# together.)
+#
+# The rules are found like this. First the sounds of every word are shared
+# out among its letters, each of which makes none, one or two of them; the
+# likeliest way of doing that is found by counting how often each letter
+# makes each sound, sharing out again, and so on. Then there is a tree for
+# each letter. Its root knows what the letter makes most often; its branches
+# ask for the next letter, then the one before, the second next and so on,
+# and know what the letter makes most often there. A branch that says the
+# same as what it grew from is cut off.
+
+import "std/str" as str
+import "sounds.omg" as sounds
+import "endings.omg" as endings
+
+alloc MOST := 2                    # sounds that one letter can make
+alloc NEAR := [1, -1, 2, -2, 3, -3, 4, -4, 5, -5]
+alloc LEAST := 8.0                 # so much must speak for a rule: see weight()
+alloc COMMON := 50                 # words of SCOWL up to this size are common
+
+proc lines(path) {
+    alloc h := file_open(path, "rb")
+    alloc b := to_bytes(file_read(h))
+    file_close(h)
+    alloc out := []
+    alloc from := 0
+    for i, c in b {
+        if c == 10 {
+            append(out, bytes_to_string(b[from:i]))
+            from := i + 1
+        }
+    }
+    return out
+}
+
+proc only_letters(b) {
+    for c in b {
+        if c < 97 or c > 122 { return false }
+    }
+    return length(b) > 0
+}
+
+# How the words are said: word -> list of sounds, each with its stress.
+proc read_words(path) {
+    alloc out := {}
+    for line in lines(path) {
+        line := str.split(line, "#")[0]
+        alloc parts := [p for p in str.split(str.trim(line), " ") if p != ""]
+        if length(parts) < 2 or only_letters(string_bytes(parts[0])) == false or has_key(out, parts[0]) { continue }
+        out[parts[0]] := [sounds.places[p] for p in parts[1:]]
+    }
+    return out
+}
+
+# How common words are: 10 for the most common ones, up to 70.
+proc read_sizes(dir) {
+    alloc out := {}
+    for size in [10, 20, 35, 40, 50, 55, 60, 70] {
+        for kind in ["english-words", "american-words", "english-upper", "american-upper", "english-proper-names", "american-proper-names"] {
+            alloc path := f"{dir}/{kind}.{size}"
+            if file_exists(path) == false { continue }
+            for line in lines(path) {
+                alloc w := str.to_lower(str.trim(line))
+                if has_key(out, w) == false { out[w] := size }
+            }
+        }
+    }
+    return out
+}
+
+# How much a word counts when rules are made.
+proc weight(w, sizes) {
+    if has_key(sizes, w) == false { return 0.5 }
+    return sizes[w] <= 35 ? 8.0 : (sizes[w] <= COMMON ? 4.0 : 2.0)
+}
+
+# --- sharing out ---------------------------------------------------------------------------------
+
+# A sound without its stress.
+proc plain(p) { return sounds.is_vowel(p) ? sounds.stressed(p, 0) : p }
+
+# What sounds i..i + k are called in the tables.
+proc called(list, i, k) { return k == 0 ? 0 : (k == 1 ? 1 + list[i] : 1 + list[i] + 100 * (1 + list[i + 1])) }
+
+# How likely a letter is to make the sounds with this name.
+proc chance(table, c, name) {
+    if table == none { return name < 100 ? 1.0 : 0.1 }
+    alloc t := table[c - 97]
+    return has_key(t, name) ? t[name] : 0.0000001
+}
+
+# From how likely each letter makes each sound, count how often it does.
+proc count_once(words, prons, table) {
+    alloc counts := [{} for i in 0..26]
+    for w in words {
+        alloc letters := string_bytes(w)
+        alloc list := [plain(p) for p in prons[w]]
+        alloc n := length(letters)
+        alloc m := length(list)
+        if m > MOST * n { continue }
+        # ways to have said the first j sounds after i letters, and to go on from there
+        alloc fore := [list_repeat(0.0, m + 1) for i in 0..n + 1]
+        alloc back := [list_repeat(0.0, m + 1) for i in 0..n + 1]
+        fore[0][0] := 1.0
+        back[n][m] := 1.0
+        for i in 0..n {
+            for j in 0..m + 1 {
+                if fore[i][j] == 0.0 { continue }
+                for k in 0..MOST + 1 {
+                    if j + k <= m { fore[i + 1][j + k] := fore[i + 1][j + k] + fore[i][j] * chance(table, letters[i], called(list, j, k)) }
+                }
+            }
+        }
+        alloc whole := fore[n][m]
+        if whole == 0.0 { continue }
+        alloc i := n - 1
+        loop i >= 0 {
+            alloc t := counts[letters[i] - 97]
+            for j in 0..m + 1 {
+                for k in 0..MOST + 1 {
+                    if j + k > m or back[i + 1][j + k] == 0.0 { continue }
+                    alloc name := called(list, j, k)
+                    alloc v := chance(table, letters[i], name) * back[i + 1][j + k]
+                    back[i][j] := back[i][j] + v
+                    if fore[i][j] > 0.0 { t[name] := (has_key(t, name) ? t[name] : 0.0) + fore[i][j] * v / whole }
+                }
+            }
+            i -= 1
+        }
+    }
+    alloc out := []
+    for t in counts {
+        alloc sum := 0.0
+        for name in t { sum += t[name] }
+        alloc u := {}
+        for name, v in t { u[name] := v / sum }
+        append(out, u)
+    }
+    return out
+}
+
+# The likeliest way to share out the sounds of a word: for each letter a list
+# of them. None when there is none.
+proc share(w, list, table) {
+    alloc letters := string_bytes(w)
+    alloc flat := [plain(p) for p in list]
+    alloc n := length(letters)
+    alloc m := length(list)
+    alloc best := [list_repeat(-1.0, m + 1) for i in 0..n + 1]
+    alloc took := [list_repeat(0, m + 1) for i in 0..n + 1]
+    best[0][0] := 1.0
+    for i in 0..n {
+        for j in 0..m + 1 {
+            if best[i][j] < 0.0 { continue }
+            for k in 0..MOST + 1 {
+                if j + k > m { continue }
+                alloc v := best[i][j] * chance(table, letters[i], called(flat, j, k))
+                if v > best[i + 1][j + k] {
+                    best[i + 1][j + k] := v
+                    took[i + 1][j + k] := k
+                }
+            }
+        }
+    }
+    if best[n][m] < 0.0 { return none }
+    alloc out := list_repeat([], n)
+    alloc j := m
+    alloc i := n
+    loop i > 0 {
+        alloc k := took[i][j]
+        out[i - 1] := list[j - k:j]
+        j -= k
+        i -= 1
+    }
+    return out
+}
+
+# --- rules ---------------------------------------------------------------------------------------
+
+# The letter so far away from the one at i, or 35 beyond the ends.
+proc letter_at(letters, i) { return i >= 0 and i < length(letters) ? letters[i] : 35 }
+
+# The tree for the cases `list`, each [letters, place, what it makes, weight].
+# `made` is what the branch below makes. None if it is not needed.
+proc grow(list, depth, made) {
+    alloc sums := {}
+    for c in list { sums[c[2]] := (has_key(sums, c[2]) ? sums[c[2]] : 0.0) + c[3] }
+    alloc best := ""
+    alloc most := -1.0
+    for name, v in sums {
+        if v > most or v == most and name > best {
+            best := name
+            most := v
+        }
+    }
+    alloc says := none
+    if made == none or best != made and most - (has_key(sums, made) ? sums[made] : 0.0) >= LEAST {
+        says := best
+        made := best
+    }
+    alloc kids := {}
+    if depth < length(NEAR) and length(dict_keys(sums)) > 1 {
+        alloc by := {}
+        for c in list {
+            alloc k := chr(letter_at(c[0], c[1] + NEAR[depth]))
+            if has_key(by, k) == false { by[k] := [] }
+            append(by[k], c)
+        }
+        for k in by {
+            alloc kid := grow(by[k], depth + 1, made)
+            if kid != none { kids[k] := kid }
+        }
+    }
+    if says == none and length(dict_keys(kids)) == 0 { return none }
+    return {says: says, kids: kids}
+}
+
+proc learn(words, shared, sizes) {
+    alloc cases := [[] for i in 0..26]
+    for w in words {
+        alloc letters := string_bytes(w)
+        for i, c in letters {
+            append(cases[c - 97], [letters, i, list_join([sounds.sign(p) for p in shared[w][i]], ""), weight(w, sizes)])
+        }
+    }
+    return [grow(list, 0, none) for list in cases]
+}
+
+# What the rules say.
+proc say(trees, w) {
+    alloc letters := string_bytes(w)
+    alloc out := ""
+    for i, c in letters {
+        alloc t := trees[c - 97]
+        alloc says := t.says
+        for d in NEAR {
+            alloc k := chr(letter_at(letters, i + d))
+            if has_key(t.kids, k) == false { break }
+            t := t.kids[k]
+            if t.says != none { says := t.says }
+        }
+        out += says
+    }
+    return out
+}
+
+# --- writing ------------------------------------------------------------------------------------
+
+# Digits to the base 64, from 0 on; a string that has only these and other
+# characters above them needs no escapes.
+alloc DIGITS := "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-+"
+
+# A tree as a string: the sign of what it makes, among those the letter has
+# (`all`), or a space; then its branches, each the letter that it asks for,
+# and for one with branches of its own a capital letter and how many
+# characters it takes, as three digits.
+proc written(tree, all) {
+    alloc out := tree.says == none ? " " : sign_of(all, tree.says)
+    alloc keys := dict_keys(tree.kids)
+    for k in "#abcdefghijklmnopqrstuvwxyz" {
+        if has_key(tree.kids, k) == false { continue }
+        alloc body := written(tree.kids[k], all)
+        if length(body) == 1 {
+            out += k + body
+        } else {
+            alloc n := length(body)
+            out += (k == "#" ? "$" : str.to_upper(k)) + DIGITS[n // 4096] + DIGITS[n // 64 % 64] + DIGITS[n % 64] + body
+        }
+    }
+    return out
+}
+proc sign_of(all, says) {
+    alloc i := 0
+    loop i < length(all) and all[i] != says { i += 1 }
+    if i == length(all) { append(all, says) }
+    # any character from ! on but a quote and a backslash
+    i += 33
+    if i >= 34 { i += 1 }
+    if i >= 92 { i += 1 }
+    if i > 126 { raise("a letter makes too many different things") }
+    return chr(i)
+}
+
+proc put_long(out, name, text) {
+    append(out, f"alloc {name} := list_join([")
+    alloc i := 0
+    loop i < length(text) {
+        append(out, "    \"" + text[i:i + 110] + "\",")
+        i += 110
+    }
+    append(out, "], \"\")")
+    append(out, "")
+    return none
+}
+
+proc main() {
+    alloc test := args[length(args) - 1] == "--test"
+    alloc prons := read_words(args[1])
+    alloc sizes := read_sizes(args[2])
+    alloc words := dict_keys(prons)
+    alloc some := [w for i, w in words if i % 6 == 0]
+    alloc table := none
+    for i in 0..6 { table := count_once(some, prons, table) }
+    alloc shared := {}
+    for w in words {
+        alloc s := share(w, prons[w], table)
+        if s != none { shared[w] := s }
+    }
+    words := dict_keys(shared)
+    alloc common := [w for w in words if has_key(sizes, w) and sizes[w] <= COMMON]
+    emit f"{length(words)} words, {length(common)} of them common"
+    proc as_text(list) { return list_join([sounds.sign(p) for p in list], "") }
+    if test {
+        # learn from nine words in ten, ask for the tenth
+        alloc hidden := {}
+        for i, w in common {
+            if i % 10 == 7 { hidden[w] := true }
+        }
+        alloc trees := learn([w for w in words if has_key(hidden, w) == false], shared, sizes)
+        alloc right := 0
+        alloc nearly := 0
+        for w in hidden {
+            alloc got := endings.one_stress(say(trees, w))
+            if got == as_text(prons[w]) { right += 1 }
+            if as_text([plain(sounds.place(c)) for c in string_bytes(got)]) == as_text([plain(p) for p in prons[w]]) { nearly += 1 }
+        }
+        alloc n := length(dict_keys(hidden))
+        emit f"of {n} common words that were left out {right * 100 // n} % come out right, {nearly * 100 // n} % when stress is not counted"
+        return 0
+    }
+    alloc trees := learn(words, shared, sizes)
+    # short words first: what is known of them serves the longer ones
+    alloc known := {}
+    alloc odd := []
+    proc rule(w) { return say(trees, w) }
+    for n in 1..40 {
+        for w in common {
+            if length(w) != n or endings.say(w, known, rule) == as_text(prons[w]) { continue }
+            known[w] := as_text(prons[w])
+            append(odd, w)
+        }
+    }
+    emit f"{length(odd)} common words do not follow the rules"
+    alloc out := [
+        ";;;omg", "",
+        "# tools/speech/english_data.omg", "#",
+        "# How English words are said, for english.omg, which says how to read it.",
+        "# Written by make_english.omg from the CMU Pronouncing Dictionary and the",
+        "# word lists of SCOWL. Their terms are at the end of this file.", "",
+        "# For each letter what it can make, and its rules.", "alloc MAKES := ["
+    ]
+    alloc rules := []
+    for t in trees {
+        alloc all := []
+        append(rules, written(t, all))
+        append(out, "    [" + list_join(["\"" + a + "\"" for a in all], ", ") + "],")
+    }
+    append(out, "]")
+    append(out, "")
+    append(out, "# How long the rules of each letter are, and all of them.")
+    append(out, "alloc LENGTHS := [" + list_join([f"{length(r)}" for r in rules], ", ") + "]")
+    put_long(out, "RULES", list_join(rules, ""))
+    append(out, "# Words that do not follow the rules, and how they are said.")
+    alloc text := list_join([w + "!" + as_text(prons[w]) + " " for w in odd], "")
+    put_long(out, "WORDS", text)
+    for line in TERMS { append(out, line == "" ? "#" : "# " + line) }
+    alloc h := file_open("tools/speech/english_data.omg", "w")
+    file_write(h, list_join(out, "\n") + "\n")
+    file_close(h)
+    emit f"rules {length(list_join(rules, ""))} characters, words {length(text)}"
+    return 0
+}
+
+alloc TERMS := [
+    "The tables above are made from these files and are not the files.", "",
+    "SCOWL, from which comes only which words are here:", "",
+    "Copyright 2000-2011 by Kevin Atkinson", "",
+    "Permission to use, copy, modify, distribute and sell these word lists, the",
+    "associated scripts, the output created from the scripts, and its",
+    "documentation for any purpose is hereby granted without fee, provided that",
+    "the above copyright notice appears in all copies and that both that copyright",
+    "notice and this permission notice appear in supporting documentation. Kevin",
+    "Atkinson makes no representations about the suitability of this array for any",
+    "purpose. It is provided \"as is\" without express or implied warranty.", "",
+    "The CMU Pronouncing Dictionary:", "",
+    "Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.", "",
+    "Redistribution and use in source and binary forms, with or without",
+    "modification, are permitted provided that the following conditions",
+    "are met:", "",
+    "1. Redistributions of source code must retain the above copyright",
+    "   notice, this list of conditions and the following disclaimer.",
+    "   The contents of this file are deemed to be source code.", "",
+    "2. Redistributions in binary form must reproduce the above copyright",
+    "   notice, this list of conditions and the following disclaimer in",
+    "   the documentation and/or other materials provided with the",
+    "   distribution.", "",
+    "This work was supported in part by funding from the Defense Advanced",
+    "Research Projects Agency, the Office of Naval Research and the National",
+    "Science Foundation of the United States of America, and by member",
+    "companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge",
+    "the contributions of many volunteers to the expansion and improvement of",
+    "this dictionary.", "",
+    "THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND",
+    "ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,",
+    "THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR",
+    "PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY",
+    "NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,",
+    "SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT",
+    "LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,",
+    "DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY",
+    "THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT",
+    "(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE",
+    "OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE."
+]
+
+exit(main())
