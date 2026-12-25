@@ -389,13 +389,13 @@ strings_freed() {
     local label="$1" but="$2"
     shift 2
     assert_eq "$label" \
-        "$(printf '%s: freed\n' joined converted keys raised "runtime error" closure | grep -Ev "^($but):")" \
+        "$(printf '%s: freed\n' joined converted keys raised "runtime error" closure sometimes | grep -Ev "^($but):")" \
         "$("$@" 2>&1 | grep -Ev "^($but):")"
 }
 vm_but=none
 built_but=none
 if [ "$(omg_default_target)" = c ]; then
-    vm_but="raised|runtime error"
+    vm_but="raised|runtime error|sometimes"
     built_but="runtime error"
 fi
 strings_freed "strings are freed on the VM" "$vm_but" "$OMG_NATIVE" --vm "$STR"
