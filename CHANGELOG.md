@@ -94,6 +94,14 @@ requests have the rest.
   sticks when they are plugged in (#149).
 - Drivers for NVMe, USB, HD Audio and Intel's e1000 network cards, UEFI
   start, ACPI, all of the memory; TCP/IP with sockets for programs (#149).
+- OMG OS speaks IPv6, and its sockets answer as Linux's do: `ping`,
+  `ip`, `netstat` and `traceroute` of BusyBox run on it unchanged (#168).
+- **A firewall** for OMG OS. A whole system starts with a rule that lets
+  nobody in, and the command `firewall` opens a port (#168).
+- Drivers for the disks and network cards of virtual machines (virtio),
+  for Realtek's and Intel's network cards, and for network adapters on
+  USB. QEMU has one card of each family; nobody has tried the others
+  (#168).
 - **OMG OS starts into the desktop made of programs** (#156, as everything
   about the desktop below). One command,
   [`build_system.omg`](tools/os/README.md#all-of-the-system), puts the
@@ -168,8 +176,13 @@ requests have the rest.
   three systems, and a run there is no longer cut short by the next
   merge.
 
+- Connections between two programs on OMG OS carry about seven times as
+  much: 73 MiB/s instead of 10 in QEMU, with calls of 64 KiB (#168).
+
 ### Fixed
 
+- In the command shell Ctrl-Z is no longer lost when it comes between two
+  programs of a line, and a trap for `CHLD` no longer ends the shell.
 - In machine code a loop inside another loop could spoil the counter of the
   outer one, which then ran for ever or counted wrong (#158).
 - `""` is no path any more. It was the current folder, so
