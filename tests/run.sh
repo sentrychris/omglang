@@ -73,6 +73,7 @@ BESIDE=(
     crash
     archives
     keep
+    lang
     installer
     sticks
     backup
