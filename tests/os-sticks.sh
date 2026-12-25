@@ -1,0 +1,141 @@
+#!/bin/bash
+# USB sticks in the desktop of OMG OS, in QEMU.
+#
+# A machine with the whole system has two sticks in it. One is encrypted: the desktop
+# offers to open it, Ada types its password, and its files are there. The other one is
+# empty: she erases it, wants a password for it, writes something and ejects it. Then she
+# logs out, and the first one is closed, although a program still uses it. What is on the
+# sticks after that is judged by cryptsetup, fsck.fat and mtools.
+#
+# What is refused, and what happens when something goes wrong, is tested in sticks.sh. Needs
+# qemu-system-x86_64, or is skipped, unless OMG_OS_REQUIRE_QEMU=1, when that is a failure.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+OSK_W="$TMPDIR_TEST/os-sticks"
+OSK_QEMU="${QEMU:-qemu-system-x86_64}"
+OSK_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-150}"
+mkdir -p "$OSK_W"
+PATH="$PATH:/usr/sbin:/sbin"
+
+section "OMG OS: USB sticks in the desktop"
+
+osk_all=yes
+for tool in "$OSK_QEMU" cryptsetup fsck.fat mtype; do
+    if command -v "$tool" > /dev/null && [ -z "$OMG_WINDOWS" ]; then continue; fi
+    osk_all=no
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "$tool is installed" "OMG_OS_REQUIRE_QEMU is set and there is no $tool"
+    else
+        echo "  (skipped: that needs $tool on Linux)"
+    fi
+done
+[ "$osk_all" = yes ] || return 0
+trap '' PIPE
+
+build_for_test tests/sticks/sticks_test.omg "$OSK_W/sticks_test" > /dev/null 2>&1
+"$OMG_NATIVE" --build tests/os-system/as.omg "$OSK_W/as" > /dev/null
+osk_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSK_W/as=check/as" \
+    --add tests/os-system/inside.sh=check/inside.sh --add tests/os-system/check.toml=etc/services/check.toml \
+    --add tests/os-system/desktop.toml=etc/services/desktop.toml \
+    --add tests/sticks/inside.sh=check/sticks.sh --add tests/sticks/inside.toml=etc/services/sticks.toml "$OSK_W/os" 2>&1)
+assert_eq "the disk with the system is built" "0" "$?"
+[ -e "$OSK_W/os.img" ] || { echo "$osk_said" | tail -n 20; return 0; }
+"$OMG_NATIVE" --build tools/os/image.omg "$OSK_W/image" > /dev/null
+"$OSK_W/sticks_test" make "$OSK_W" locked
+truncate -s 64M "$OSK_W/empty.img"
+mkfifo "$OSK_W/monitor"
+
+OSK_LOG="$OSK_W/os-sticks.log"
+: > "$OSK_LOG"
+"$OSK_QEMU" -M q35 -m 512M -smp 2 -display none -vga std -drive "format=raw,file=$OSK_W/os.img" -device qemu-xhci,id=usb \
+    -drive "if=none,id=one,format=raw,file=$OSK_W/locked.img" -device usb-storage,bus=usb.0,port=1,drive=one,removable=on \
+    -drive "if=none,id=two,format=raw,file=$OSK_W/empty.img" -device usb-storage,bus=usb.0,port=2,drive=two,removable=on \
+    -serial "file:$OSK_LOG" -monitor stdio < "$OSK_W/monitor" > "$OSK_W/qemu.out" 2>&1 &
+OSK_PID=$!
+exec 9> "$OSK_W/monitor"
+
+osk_quit() {
+    kill -0 "$OSK_PID" 2> /dev/null && echo quit 2> /dev/null >&9
+    exec 9>&-
+    wait "$OSK_PID" 2> /dev/null
+}
+
+# osk_keys <key...>: press keys, by QEMU's names for them
+osk_keys() {
+    local key
+    for key in "$@"; do
+        echo "sendkey $key 20" 2> /dev/null >&9
+        sleep 0.05
+    done
+}
+
+# osk_check <word> <what>: wait until the scripts inside say it
+osk_check() {
+    local i
+    for ((i = 0; i < OSK_TIMEOUT * 10; i++)); do
+        if grep -q "test: $1" "$OSK_LOG"; then
+            pass "$2"
+            return 0
+        fi
+        kill -0 "$OSK_PID" 2> /dev/null || break
+        sleep 0.1
+    done
+    fail "$2" "$(tail -n 15 "$OSK_LOG" | tr -d '\r')"
+    return 1
+}
+
+# Every step needs the one before it.
+osk_steps() {
+    osk_check login "a machine starts with two sticks in it" || return
+    osk_keys a d a tab tab e n g i n e tab e n g i n e ret
+    osk_check desktop "Ada is its first user" || return
+    osk_check "sticks: a message" "the desktop offers to open the encrypted stick" || return
+    osk_keys meta_l-m shift-tab spc
+    osk_check "sticks: a question" "it asks for the password" || return
+    osk_keys w r o n g ret
+    osk_check "sticks: refused" "a wrong one is refused" || return
+    osk_keys o p e n spc s e s a m e ret
+    osk_check "sticks: its files" "the right one shows its files, and they are Ada's" || return
+    osk_keys meta_l
+    osk_check launcher "she opens the launcher" || return
+    osk_keys u s b spc s t i c k s ret
+    osk_check "sticks: the window" "and the window for sticks" || return
+    osk_keys end tab tab spc
+    osk_check "sticks: erase" "it asks before it erases one" || return
+    osk_keys ctrl-a s e c r e t tab spc tab e n g i n e e n g i n e tab e n g i n e e n g i n e tab tab spc
+    osk_check "sticks: ready" "a new encrypted stick" || return
+    osk_check "sticks: written" "takes files" || return
+    osk_keys ret
+    sleep 1
+    osk_keys tab tab tab spc
+    osk_check "sticks: ejected, and 1 with 1 left" "she ejects it" || return
+    osk_check "sticks: in use" "a program has a file of the other one open" || return
+    osk_keys ret
+    sleep 1
+    osk_keys meta_l
+    sleep 1
+    osk_keys shift-tab spc down down ret
+    osk_check "sticks: closed, and 0 left" "she logs out, and that one is closed all the same" || return
+}
+osk_steps
+osk_quit
+
+# osk_judge <image> <password> <name> <what is in ada.txt>
+osk_judge() {
+    # Partition 1 begins at 1 MiB.
+    dd if="$OSK_W/$1" of="$OSK_W/part" bs=1M skip=1 count=20 2> /dev/null
+    assert_eq "$1: cryptsetup knows its password" "0" \
+        "$(printf '%s' "$2" | cryptsetup open --test-passphrase --key-file - "$OSK_W/part" 2>&1; echo "${PIPESTATUS[1]}")"
+    "$OSK_W/sticks_test" plain "$OSK_W/$1" "$2" "$OSK_W/plain"
+    assert_contains "$1: fsck.fat finds nothing wrong" "2 files, " "$(fsck.fat -n "$OSK_W/plain" 2>&1)"
+    assert_eq "$1: nor anything unusual" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
+    assert_eq "$1: what Ada wrote is in there" "$3: $4" \
+        "$(mlabel -s -i "$OSK_W/plain" :: 2>&1 | sed 's/ *Volume label is \([A-Z]*\).*/\1/'): $(mtype -i "$OSK_W/plain" ::ada.txt 2>&1)"
+}
+osk_judge locked.img "open sesame" LOCKED "from Ada"
+osk_judge empty.img engineengine SECRET "a secret"
