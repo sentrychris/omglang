@@ -42,6 +42,7 @@ BESIDE=(
     http
     db
     draw
+    audio
     ui
     edit
     term

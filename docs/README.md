@@ -20,6 +20,7 @@ VM, the back ends and the runtimes are put together.
 | ...use it on Windows                               | [08-windows.md](08-windows.md) |
 | ...serve web pages from an OMG program             | [09-http-server.md](09-http-server.md) |
 | ...open a window, play sound, or play a video      | [10-video.md](10-video.md) |
+| ...read music files: MP3, FLAC, Ogg, Opus, M4A     | [tools/audio](../tools/audio/README.md) |
 | ...browse the web, or see how a browser works      | [11-browser.md](11-browser.md) |
 | ...write code with nothing under it, or a kernel   | [12-raw-mode.md](12-raw-mode.md) |
 | ...work here as a coding agent                     | [../AGENTS.md](../AGENTS.md) and [agents/](agents/) |

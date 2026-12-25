@@ -1,0 +1,337 @@
+;;;omg
+
+# tools/audio/alac.omg
+#
+# Apple Lossless: music in .m4a files that has lost nothing.
+#
+#     import "alac.omg" as alac
+#     alloc coder := alac.start(bytes)      # what the file says about it ("alac"), false: unknown
+#     alloc pcm := coder.decode(packet)     # 16 bits a number, the channels in turn
+#
+# The coder has rate, channels (1 or 2 that come out) and block, how many
+# moments a packet has at most. Files have 16, 20, 24 or 32 bits and up to
+# eight channels; the loudspeakers get the upper 16 bits, and more than two
+# channels are mixed down.
+#
+# Like in FLAC the numbers are foretold from those before, and what the file
+# holds is by how much that was wrong. But the weights for it change with
+# every number, and so does the length of the codes.
+
+import "mix.omg" as mix
+
+# Where the channels are, by how many there are; see mix.omg.
+alloc PLACES := ["", "b", "lr", "blr", "blrb", "blrlr", "blrlr-", "blrlrb-", "blrlrlr-"]
+
+alloc MOST := 1 << 16                  # moments of a packet
+
+# --- bits --------------------------------------------------------------------------------------
+
+# For every byte the four from there on as one number.
+alloc words := list_repeat(0, 1 << 15)
+alloc pos := 0
+alloc end := 0
+
+proc load(b) {
+    alloc n := length(b)
+    if length(words) < n + 64 { words := list_repeat(0, n + 64) }
+    alloc w := words
+    for i in n..n + 64 { w[i] := 0 }
+    alloc four := 0
+    alloc i := n - 1
+    loop i >= 0 {
+        four := (four >> 8) | (b[i] << 24)
+        w[i] := four
+        i -= 1
+    }
+    pos := 0
+    end := n * 8
+    return none
+}
+
+# The next n bits, 0 to 25; behind the end they are 0.
+proc bits(n) {
+    alloc p := pos
+    if p >= end { return 0 }
+    pos := p + n
+    return (words[p >> 3] >> (32 - n - (p & 7))) & ((1 << n) - 1)
+}
+
+# ... up to 32 of them, as a number that may be below 0.
+proc signed(n) {
+    alloc v := n <= 25 ? bits(n) : (bits(n - 16) << 16) | bits(16)
+    return v >> (n - 1) == 1 ? v - (1 << n) : v
+}
+
+# How many bits a number has, less one.
+proc size(v) {
+    alloc n := 0
+    loop v > 1 {
+        v := v >> 1
+        n += 1
+    }
+    return n
+}
+alloc SIZES := [size(v) for v in 0..256]
+
+# --- one channel -------------------------------------------------------------------------------
+
+# By how much the foretold numbers are wrong. `wide`: bits of a number that is
+# written out; `first`, `quick`, `longest`: how the length of the codes changes.
+proc rest(out, count, wide, first, quick, longest) {
+    alloc w := words
+    alloc sizes := SIZES
+    alloc p := pos
+    alloc stop := end
+    alloc past := first
+    alloc one := 0                     # behind zeros comes no zero
+    alloc i := 0
+    loop i < count {
+        alloc v := (past >> 9) + 3
+        alloc k := v < 256 ? sizes[v] : 8 + sizes[v >> 8]
+        if k > longest { k := longest }
+        # up to eight times 1, then k bits that count from 1; or nine, and the number as it is
+        if p >= stop { raise("ended") }
+        alloc four := (w[p >> 3] << (p & 7)) & 0xFFFFFFFF
+        alloc many := 0
+        loop many < 9 and four & 0x80000000 != 0 {
+            four := four << 1
+            many += 1
+        }
+        if many == 9 {
+            pos := p + 9
+            v := wide <= 25 ? bits(wide) : (bits(wide - 16) << 16) | bits(16)
+            p := pos
+        } else {
+            p += many + 1
+            v := many
+            if k != 1 {
+                alloc low := (w[p >> 3] >> (32 - k - (p & 7))) & ((1 << k) - 1)
+                v := (many << k) - many
+                if low > 1 {
+                    v += low - 1
+                    p += k
+                } else {
+                    p += k - 1
+                }
+            }
+        }
+        v += one
+        one := 0
+        out[i] := v & 1 == 1 ? -1 - (v >> 1) : v >> 1
+        i += 1
+        past := v > 0xFFFF ? 0xFFFF : past + v * quick - (past * quick >> 9)
+        if past < 128 and i < count {
+            # so soft that zeros are counted
+            k := 7 - sizes[past] + (past + 16 >> 6)
+            if k > longest { k := longest }
+            four := (w[p >> 3] << (p & 7)) & 0xFFFFFFFF
+            many := 0
+            loop many < 9 and four & 0x80000000 != 0 {
+                four := four << 1
+                many += 1
+            }
+            if many == 9 {
+                pos := p + 9
+                v := bits(16)
+                p := pos
+            } else {
+                p += many + 1
+                v := many
+                if k != 1 {
+                    alloc low := (w[p >> 3] >> (32 - k - (p & 7))) & ((1 << k) - 1)
+                    v := (many << k) - many
+                    if low > 1 {
+                        v += low - 1
+                        p += k
+                    } else {
+                        p += k - 1
+                    }
+                }
+            }
+            if v > count - i { raise("broken") }
+            for j in i..i + v { out[j] := 0 }
+            i += v
+            one := v < 0xFFFF ? 1 : 0
+            past := 0
+        }
+    }
+    pos := p
+    return none
+}
+
+# x holds what rest() gave, and gets the numbers themselves. They have `wide`
+# bits; the weights are for the numbers before, the oldest last.
+proc foretold(x, count, wide, weights, fine) {
+    alloc order := length(weights)
+    if order == 0 { return none }
+    alloc half := 1 << (wide - 1)
+    alloc all := (1 << wide) - 1
+    alloc warm := order == 31 ? count - 1 : order < count ? order : count - 1
+    for i in 1..warm + 1 { x[i] := ((x[i - 1] + x[i] + half) & all) - half }
+    if order == 31 { return none }
+    alloc more := 1 << (fine - 1)
+    alloc i := order + 1
+    loop i < count {
+        alloc wrong := x[i]
+        alloc from := x[i - order - 1]
+        alloc sum := more
+        for j in 1..order + 1 { sum += (x[i - j] - from) * weights[j - 1] }
+        sum := (sum + 0x80000000 & 0xFFFFFFFF) - 0x80000000          # as others do, who have 32 bits
+        x[i] := (((sum >> fine) + from + wrong + half) & all) - half
+        # the weights go a step to where they would have been better
+        alloc j := order
+        if wrong > 0 {
+            loop j > 0 and wrong > 0 {
+                alloc v := from - x[i - j]
+                if v != 0 {
+                    weights[j - 1] -= v > 0 ? 1 : -1
+                    wrong -= ((v > 0 ? v : 0 - v) >> fine) * (order - j + 1)
+                }
+                j -= 1
+            }
+        } elif wrong < 0 {
+            loop j > 0 and wrong < 0 {
+                alloc v := from - x[i - j]
+                if v != 0 {
+                    weights[j - 1] += v > 0 ? 1 : -1
+                    wrong -= ((v > 0 ? 0 - v : v) >> fine) * (order - j + 1)
+                }
+                j -= 1
+            }
+        }
+        i += 1
+    }
+    return none
+}
+
+# --- a packet ----------------------------------------------------------------------------------
+
+class Coder {
+    proc init(block, depth, first, quick, longest, inside, rate) {
+        self.rate := rate
+        self.channels := inside == 1 ? 1 : 2
+        self.block := block
+        self.depth := depth
+        self.first := first
+        self.quick := quick
+        self.longest := longest
+        self.inside := inside
+        self.x := [list_repeat(0, block) for c in 0..inside]
+        self.mix := inside > 2 ? mix.parts(PLACES[inside]) : false
+        if inside == 8 {
+            # the pair nearer to the middle comes before the main one
+            for side in self.mix {
+                for i in 1..3 {
+                    alloc v := side[i]
+                    side[i] := side[i + 2]
+                    side[i + 2] := v
+                }
+            }
+        }
+    }
+
+    # One channel, or two that belong together: self.x[at]. Gives how many
+    # moments there are.
+    proc element(at, two) {
+        bits(16)
+        alloc told := bits(1) == 1
+        alloc less := 8 * bits(2)          # so many bits of each number stand beside
+        alloc plain := bits(1) == 1
+        alloc count := told ? (bits(16) << 16) | bits(16) : self.block
+        if count > self.block or count == 0 or less >= self.depth { raise("broken") }
+        alloc lists := two ? [self.x[at], self.x[at + 1]] : [self.x[at]]
+        if plain {
+            alloc depth := self.depth
+            if pos + count * depth * length(lists) > end { raise("ended") }
+            for i in 0..count {
+                for x in lists { x[i] := signed(depth) }
+            }
+            return count
+        }
+        alloc shift := bits(8)
+        alloc weight := bits(8)
+        if weight >= 128 { weight -= 256 }
+        alloc wide := self.depth - less + (two ? 1 : 0)
+        alloc ways := []
+        for x in lists {
+            alloc way := bits(4)
+            alloc fine := bits(4)
+            alloc quick := bits(3)
+            alloc order := bits(5)
+            alloc weights := [signed(16) for i in 0..order]
+            if fine == 0 and order > 0 and order < 31 or way != 0 and way != 15 { raise("unknown") }
+            append(ways, [way, fine, quick * self.quick // 4, weights])
+        }
+        alloc beside := pos
+        pos += less * length(lists) * count
+        for c, x in lists {
+            alloc way := ways[c]
+            rest(x, count, wide, self.first, way[2], self.longest)
+            if way[0] == 15 { foretold(x, count, wide, list_repeat(0, 31), 1) }
+            foretold(x, count, wide, way[3], way[1])
+        }
+        if two and weight != 0 {
+            alloc [left, right] := lists
+            for i in 0..count {
+                alloc b := right[i]
+                alloc a := left[i] - (b * weight >> shift)
+                left[i] := a + b
+                right[i] := a
+            }
+        }
+        if less > 0 {
+            alloc after := pos
+            pos := beside
+            for i in 0..count {
+                for x in lists { x[i] := (x[i] << less) | bits(less) }
+            }
+            pos := after
+        }
+        return count
+    }
+
+    proc decode(b) {
+        load(b)
+        alloc at := 0
+        alloc count := 0
+        loop at < self.inside {
+            alloc what := bits(3)
+            if what == 7 or pos >= end { break }
+            alloc two := what == 1
+            if what > 3 or what == 2 or two and at + 2 > self.inside { raise("unknown") }
+            alloc many := self.element(at, two)
+            if at > 0 and many != count { raise("broken") }
+            count := many
+            at += two ? 2 : 1
+        }
+        if at < self.inside { raise("ended") }
+        alloc less := self.depth - 16
+        alloc inside := self.inside
+        alloc pcm := list_repeat(0, count * inside)
+        for c in 0..inside {
+            alloc x := self.x[c]
+            alloc p := c
+            for i in 0..count {
+                pcm[p] := ((x[i] >> less) + 32768 & 0xFFFF) - 32768
+                p += inside
+            }
+        }
+        return self.mix == false ? pcm : mix.down(pcm, inside, self.mix)
+    }
+
+    # Every packet stands for itself.
+    proc reset() { return none }
+}
+
+# `b`: 24 bytes that belong to the format, behind the four that every such
+# part of an MP4 file has.
+proc start(b) {
+    alloc p := 4
+    if length(b) < p + 24 { return false }
+    alloc block := (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
+    alloc depth := b[p + 5]
+    alloc rate := (b[p + 20] << 24) | (b[p + 21] << 16) | (b[p + 22] << 8) | b[p + 23]
+    if b[p + 4] > 0 or block < 1 or block > MOST or depth != 16 and depth != 20 and depth != 24 and depth != 32 { return false }
+    if b[p + 8] == 0 or b[p + 8] > 23 or b[p + 9] < 1 or b[p + 9] > 8 or rate < 1 or rate > 1000000 { return false }
+    return Coder(block, depth, b[p + 7], b[p + 6], b[p + 8], b[p + 9], rate)
+}

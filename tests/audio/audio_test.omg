@@ -1,0 +1,333 @@
+;;;omg
+
+# tests/audio/audio_test.omg
+#
+# Tests of the music readers, tools/audio. Run from the root of the repository:
+#
+#     omg --build tests/audio/audio_test.omg audio_test
+#     ./audio_test FOLDER                              everything; FOLDER: for files of its own
+#     ./audio_test FOLDER --sums LIST...               only what the music sounds like
+#     ./audio_test FOLDER --make FILE...               the lines of such a list for these files
+#     ./audio_test FOLDER --tags LIST                  only titles, artists, covers
+#     ./audio_test FOLDER --damage SEED COUNT FILE...  files with mistakes at random, COUNT of each
+#
+# A line of a list: name, format, rate, channels, moments and a sum of all the
+# numbers. Where they come from is said in tests/audio/README.md.
+
+import "std/test" as test
+import "std/str" as str
+import "../../tools/audio/audio.omg" as audio
+import "../../tools/audio/source.omg" as source
+import "../../tools/audio/tags.omg" as tags
+import "../../tools/audio/ogg.omg" as ogg
+
+alloc t := test.suite("audio")
+alloc HERE := "tests/audio/"
+alloc KINDS := ["mp3", "flac", "vorbis", "opus", "m4a", "wav", "real"]
+
+proc folder_of(path) {
+    alloc end := 0
+    for i, c in to_bytes(path) {
+        if c == 47 { end := i + 1 }
+    }
+    return path[0:end]
+}
+
+proc lines(path) {
+    return [line for line in str.split_lines(read_file(path)) if line != ""]
+}
+
+proc bytes_of(path) {
+    alloc door := file_open(path, "rb")
+    alloc b := file_read(door)
+    file_close(door)
+    return b
+}
+
+proc put(path, b) {
+    alloc door := file_open(path, "wb")
+    file_write(door, b)
+    file_close(door)
+    return none
+}
+
+# All of a song. strict: nothing may be missing between two pieces.
+proc whole(song, strict) {
+    alloc out := []
+    loop true {
+        alloc pcm := song.read()
+        if length(pcm) == 0 { break }
+        if length(pcm) % song.channels != 0 { raise("half a moment") }
+        for v in pcm { append(out, v) }
+        if strict and song.at * song.channels != length(out) { raise(f"at {song.at} after {length(out)} numbers") }
+    }
+    return out
+}
+
+proc sum_of(pcm) {
+    alloc a := 1
+    alloc b := 0
+    for v in pcm {
+        a := (a + (v & 0xFFFF)) % 65521
+        b := (b + a) % 65521
+    }
+    return hex((b << 16) | a)
+}
+
+proc line_of(path) {
+    alloc song := audio.open(path, false)
+    if song == false { return "unknown" }
+    alloc pcm := whole(song, true)
+    alloc out := f"{str.join(str.split(audio.kind(song), " "), "-")} {song.rate} {song.channels} {song.total} {sum_of(pcm)}"
+    if length(pcm) != song.total * song.channels { out := out + f" but {length(pcm)} numbers" }
+    audio.close(song)
+    return out
+}
+
+# [how many are right, the others]
+proc sums(lists) {
+    alloc right := 0
+    alloc wrong := []
+    for list in lists {
+        for line in lines(list) {
+            alloc name := str.split(line, " ")[0]
+            alloc got := name + " " + line_of(folder_of(list) + name)
+            if got == line { right += 1 } else { append(wrong, got) }
+        }
+    }
+    return [right, wrong]
+}
+
+# --- jumping about -----------------------------------------------------------------------------
+
+alloc seed := 12345
+proc random(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed >> 8) % n
+}
+
+# After a jump the sound is the same as when all is played. Opus remembers
+# much of what came before, and only nearly forgets it.
+proc test_jumps() {
+    alloc wrong := []
+    for kind in KINDS {
+        for line in lines(HERE + kind + "/list.txt") {
+            alloc name := HERE + kind + "/" + str.split(line, " ")[0]
+            alloc song := audio.open(name, true)
+            alloc all := whole(song, true)
+            alloc opus := audio.kind(song) == "Opus"
+            # random packets are much louder than music, so what is left of them is too
+            alloc some := opus ? (kind == "real" ? 300 : 65536) : 0
+            for turn in 0..8 {
+                alloc goal := turn == 0 ? 0 : turn == 1 ? song.total : random(song.total + 1)
+                song.seek(goal)
+                if song.at != goal { append(wrong, f"{name}: at {song.at}, not {goal}") }
+                alloc p := goal * song.channels
+                for piece in 0..2 {
+                    alloc pcm := song.read()
+                    if length(pcm) == 0 and p < length(all) { append(wrong, f"{name}: nothing at {goal}") }
+                    alloc most := 0
+                    for i, v in pcm {
+                        alloc d := v - all[p + i]
+                        if d > most { most := d }
+                        if 0 - d > most { most := 0 - d }
+                    }
+                    if most > some { append(wrong, f"{name}: {most} beside after {goal}") }
+                    p += length(pcm)
+                }
+            }
+            audio.close(song)
+        }
+    }
+    t.eq(wrong, [], "after a jump the sound is the same")
+    return none
+}
+
+# --- titles and covers -------------------------------------------------------------------------
+
+proc told(path) {
+    alloc src := source.File(path)
+    alloc x := tags.read(src, true)
+    alloc quick := tags.read(src, false)
+    src.close()
+    alloc sum := 0
+    if x.picture != false {
+        for v in x.picture { sum := (sum * 31 + v) & 0xFFFFFFFF }
+    }
+    if quick.title != x.title or quick.artist != x.artist or quick.track != x.track or quick.picture != false { return "other without covers" }
+    alloc size := x.picture == false ? 0 : length(x.picture)
+    return str.join([f"{v}" for v in [x.title, x.artist, x.album, x.album_artist, x.genre, x.year, x.track, x.tracks, x.disc, x.discs,
+        hundredths(x.gain), hundredths(x.album_gain), size, sum]], "\t")
+}
+
+proc hundredths(v) {
+    if v == false { return "false" }
+    alloc n := int((v < 0 ? 0.0 - v : v) * 100.0 + 0.5)
+    return f"{v < 0 and n > 0 ? "-" : ""}{n // 100}.{n // 10 % 10}{n % 10}"
+}
+
+proc notes(list) {
+    alloc right := 0
+    alloc wrong := []
+    for line in lines(list) {
+        alloc name := str.split(line, "\t")[0]
+        alloc got := name + "\t" + told(folder_of(list) + name)
+        if got == line { right += 1 } else { append(wrong, got) }
+    }
+    return [right, wrong]
+}
+
+proc test_real_notes() {
+    proc few(name) {
+        alloc src := source.File(HERE + "real/" + name)
+        alloc x := tags.read(src, true)
+        src.close()
+        return [x.title, x.artist, x.album, x.genre, x.year, x.track, x.tracks, x.picture != false]
+    }
+    t.eq(few("stereo.mp3"), ["Titel", "Jemand", "Tests", "Folk", 2021, 3, 12, true], "what LAME writes")
+    t.eq(few("stereo.flac"), ["Titel", "Jemand", "", "", 0, 0, 0, false], "what flac writes")
+    t.eq(few("long.ogg"), ["Titel", "Jemand", "", "", 0, 0, 0, false], "what oggenc writes")
+    t.eq(few("stereo.opus"), ["Titel", "", "", "", 0, 0, 0, false], "what opusenc writes")
+    t.eq(few("stereo.m4a"), ["Titel", "", "", "", 0, 0, 0, false], "what ffmpeg writes into MP4")
+    t.eq(few("slow.mp3"), ["", "", "", "", 0, 0, 0, false], "a file that says nothing")
+    return none
+}
+
+# --- files that are broken ---------------------------------------------------------------------
+
+proc page_sum(b, from, to) {
+    alloc v := 0
+    for i in from..to { v := ((v << 8) & 0xFFFFFFFF) ^ ogg.CRC[(v >> 24) ^ b[i]] }
+    return v
+}
+
+# Make the sums of the pages of an Ogg file right again, else a mistake in a
+# page would only be a page that is missing.
+proc mend(b) {
+    alloc p := 0
+    loop p + 27 < length(b) {
+        alloc size := 27 + b[p + 26]
+        if b[p] != 79 or b[p + 1] != 103 or b[p + 2] != 103 or b[p + 3] != 83 or p + size > length(b) {
+            p += 1
+            continue
+        }
+        for i in p + 27..p + 27 + b[p + 26] { size += b[i] }
+        if p + size > length(b) {
+            p += 1
+            continue
+        }
+        for i in 22..26 { b[p + i] := 0 }
+        alloc v := page_sum(b, p, p + size)
+        for i in 0..4 { b[p + 22 + i] := (v >> (8 * i)) & 255 }
+        p += size
+    }
+    return none
+}
+
+# Plays `count` copies of each file with mistakes in them. Gives the longest
+# time one took, in milliseconds.
+proc damage(folder, paths, count) {
+    alloc slowest := 0
+    for path in paths {
+        alloc b := bytes_of(path)
+        for turn in 0..count {
+            alloc c := b[:]
+            for k in 0..1 + random(1 + turn % 40) { c[random(length(c))] := random(256) }
+            if turn % 5 == 4 { c := c[0:random(length(c))] }
+            if turn % 5 == 3 { c := c[random(length(c)):] }
+            if turn % 3 > 0 { mend(c) }
+            alloc from := clock_ms()
+            tags.read(source.Memory(c), true)
+            # MP4 files are read by name
+            alloc src := length(c) > 8 and c[4] == 102 and c[5] == 116 ? false : source.Memory(c)
+            if src == false {
+                put(folder + "/broken", c)
+                src := source.File(folder + "/broken")
+            }
+            alloc song := audio.from(src, turn % 2 == 0)
+            if song != false {
+                whole(song, false)
+                if song.total > 0 {
+                    song.seek(random(song.total))
+                    song.read()
+                }
+                audio.close(song)
+            }
+            alloc took := clock_ms() - from
+            if took > slowest { slowest := took }
+        }
+    }
+    return slowest
+}
+
+proc test_damage(folder) {
+    alloc paths := []
+    for kind in KINDS + ["tags"] {
+        for line in lines(HERE + kind + "/list.txt") {
+            alloc name := HERE + kind + "/" + str.split(str.split(line, "\t")[0], " ")[0]
+            if file_size(name) < 20000 { append(paths, name) }
+        }
+    }
+    damage(folder, paths, 3)
+    t.check(true, "broken files do no harm")
+    return none
+}
+
+proc test_words() {
+    proc genres(list) { return [tags.genre(one) for one in list] }
+    t.eq(genres(["(17)", "17", "Rock", "(4)Eurodisco", "(17)Rock", "(8)(17)", "(RX)", "(CR)", "((sic)", "(999)", "999", "(new)", ""]),
+        ["Rock", "Rock", "Rock", "Disco, Eurodisco", "Rock", "Jazz, Rock", "Remix", "Cover", "(sic)", "", "999", "(new)", ""], "kinds of music")
+    t.eq([tags.year(one) for one in ["2004", "2004-03-01", "1 March 2004", "20040301", "04", "", "in 1999, or 2001"]], [2004, 2004, 2004, 0, 0, 0, 1999], "years")
+    t.eq([tags.pair(one) for one in ["3", "3/12", "03 / 12", "/12", "x", "3-12", "9999999"]], [[3, 0], [3, 12], [3, 12], [0, 12], [0, 0], [3, 0], [999999, 0]], "numbers")
+    t.eq([hundredths(tags.decibels(one)) for one in ["-7.03 dB", "+1.5", "2", "1,25 dB", "loud", "", "-", "1e9", "12345"]],
+        ["-7.03", "1.50", "2.00", "1.25", "false", "false", "false", "1.00", "false"], "decibels")
+    t.eq(tags.from_latin(to_bytes([0xC4, 0x93, 0x80])), "\u00C4\u201C\u20AC", "letters as Windows has them")
+    t.eq(tags.from_latin(to_bytes([32, 0xC3, 0x84, 7, 32, 32, 65, 32])), "\u00C4 A", "UTF-8 where it should not be")
+    t.eq(tags.from_utf16(to_bytes([0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE, 0x41, 0, 0x3D, 0xD8]), true), "\u{1F600}A", "UTF-16 with half a letter at its end")
+    return none
+}
+
+proc test_others(folder) {
+    put(folder + "/empty", to_bytes([]))
+    put(folder + "/text", to_bytes("This is not music. " + str.repeat("Nor is this. ", 500)))
+    t.eq(audio.open(folder + "/empty", false), false, "an empty file is no music")
+    t.eq(audio.open(folder + "/text", false), false, "a text is no music")
+    t.eq(audio.open("tools/draw/image.omg", false), false, "a program is no music")
+    alloc x := tags.read(source.Memory(to_bytes([])), true)
+    t.eq([x.title, x.year, x.gain, x.picture], ["", 0, false, false], "an empty file has no title")
+    return none
+}
+
+proc main() {
+    alloc folder := args[1]
+    alloc mode := length(args) > 2 ? args[2] : ""
+    if mode == "--sums" {
+        emit sums(args[3:])
+        return none
+    } elif mode == "--tags" {
+        emit notes(args[3])
+        return none
+    } elif mode == "--make" {
+        for path in args[3:] { emit f"{path[length(folder_of(path)):]} {line_of(path)}" }
+        return none
+    } elif mode == "--damage" {
+        seed := int(args[3])
+        emit f"the slowest took {damage(folder, args[5:], int(args[4]))} ms"
+        return none
+    }
+    for kind in KINDS {
+        alloc got := sums([HERE + kind + "/list.txt"])
+        t.eq(got[1], [], f"{kind}: {got[0]} files sound right")
+    }
+    test_jumps()
+    alloc got := notes(HERE + "tags/list.txt")
+    t.eq(got[1], [], f"{got[0]} files say what they are")
+    test_real_notes()
+    test_words()
+    test_others(folder)
+    test_damage(folder)
+    t.finish()
+    return none
+}
+
+main()

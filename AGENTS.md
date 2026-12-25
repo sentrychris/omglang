@@ -139,7 +139,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
 | `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/` | Its desktop: window server, shell, sound server; the toolkit; the drawing library; the applications |
 | `tools/init/`, `tools/login/`, `tools/shell/`, `tools/unix/` | Its first program, users and passwords, the command shell, commands |
-| `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
+| `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, readers for music files (`tools/audio`), web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |
 | `benchmarks/` | Two runners, 13 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
