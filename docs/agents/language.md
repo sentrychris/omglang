@@ -644,7 +644,7 @@ list; `[] + b` turns one into a plain list.
 | `file_size(p)`, `file_mtime(p)` | bytes; ms since 1970. Missing path raises ValueError |
 | `file_set_mtime(p, ms)` | set the time of the last write, also of a directory; follows a link |
 | `read_dir(p)` | sorted entry names, no `.` or `..` |
-| `file_info(p)`, `file_info(p, follow)` | `{kind, size, mtime, mode, uid, gid, links}`, or `none` when there is nothing. `kind` is `"file"`, `"dir"`, `"link"` or `"other"`; `mode` the permission bits; `links` how many names it has. A link is a link unless `follow` is `true`. For a program that goes through directories: `is_dir` is also true for a link to one |
+| `file_info(p)`, `file_info(p, follow)` | `{kind, size, mtime, mode, uid, gid, links, dev, inode, blocks, atime, ctime, special, rdev}`, or `none` when there is nothing. `kind` is `"file"`, `"dir"`, `"link"` or `"other"`, and `special` tells more of the last: `"char"`, `"block"`, `"pipe"`, `"socket"`, else `""`. `mode` the permission bits; `links` how many names it has; `dev` and `inode` are the same for two names of one file; `blocks` the room it takes, in 512 bytes; `mtime`, `atime` and `ctime` the last write, read and change of any sort, in ms since 1970; `rdev` the number of a device. A link is a link unless `follow` is `true`. For a program that goes through directories: `is_dir` is also true for a link to one |
 | `make_dir(p)` | like `mkdir -p` |
 | `remove_dir(p)` | delete an empty directory; returns `none`. Otherwise ValueError. `files.remove_tree` of `std/files` deletes one with everything in it |
 | `file_remove(p)` | delete a file or a link (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |

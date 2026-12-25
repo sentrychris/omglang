@@ -646,6 +646,42 @@ ValueError
 [false, true, true]" yes "$TMPDIR_TEST/links"
 fi
 
+# The numbers of the system, against what its own stat says: GNU's, or the
+# one of macOS.
+if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
+    mkdir -p "$TMPDIR_TEST/stat/dir"
+    printf 12345 > "$TMPDIR_TEST/stat/file"
+    ln "$TMPDIR_TEST/stat/file" "$TMPDIR_TEST/stat/again"
+    ln -s file "$TMPDIR_TEST/stat/link"
+    mkfifo "$TMPDIR_TEST/stat/pipe"
+    touch -a -t 200102030405.06 "$TMPDIR_TEST/stat/file"
+    cat > "$TMPDIR_TEST/file_stat.omg" <<'EOF'
+;;;omg
+alloc d := args[1] + "/"
+for name in ["file", "again", "link", "pipe", "dir"] {
+    alloc i := file_info(d + name)
+    emit [i.dev, i.inode, i.blocks, i.links, i.atime // 1000, i.mtime // 1000, i.ctime // 1000, i.special]
+}
+alloc null := file_info("/dev/null")
+emit [null.kind, null.special, null.rdev > 0]
+EOF
+    stat_lines() {
+        local name what
+        for name in file again link pipe dir; do
+            what=""
+            [ "$name" = pipe ] && what=pipe
+            if [ "$(uname -s)" = Darwin ]; then
+                echo "[$(/usr/bin/stat -f '%d, %i, %b, %l, %a, %m, %c' "$TMPDIR_TEST/stat/$name"), $what]"
+            else
+                echo "[$(stat -c '%d, %i, %b, %h, %X, %Y, %Z' "$TMPDIR_TEST/stat/$name"), $what]"
+            fi
+        done
+        echo "[other, char, true]"
+    }
+    assert_every_path "file_info says what the system's stat says" "$TMPDIR_TEST/file_stat.omg" \
+        "$(stat_lines)" yes "$TMPDIR_TEST/stat"
+fi
+
 cat > "$TMPDIR_TEST/disk_space.omg" <<'EOF'
 ;;;omg
 alloc d := disk_space(".")

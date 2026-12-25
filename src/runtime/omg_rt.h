@@ -3852,7 +3852,17 @@ static int omg_os_stat(const char *path, int64_t *size, int64_t *mtime_ms) {
 
 /* What is at a path, for file_info: 0, or -1 with errno. With `follow`
  * a link is what it leads to. */
-typedef struct { const char *kind; int64_t size, mtime, mode, uid, gid, links; } OmgFileInfo;
+typedef struct {
+    const char *kind, *special;
+    int64_t size, mtime, mode, uid, gid, links;
+    int64_t dev, inode, blocks, atime, ctime, rdev;
+} OmgFileInfo;
+
+#ifndef _WIN32
+static int64_t omg_os_ms(struct timespec t) {
+    return (int64_t)t.tv_sec * 1000 + (int64_t)(t.tv_nsec / 1000000);
+}
+#endif
 
 static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
 #ifdef _WIN32
@@ -3875,6 +3885,7 @@ static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
             if (ok) {
                 d.dwFileAttributes = at.dwFileAttributes;
                 d.ftLastWriteTime = at.ftLastWriteTime;
+                d.ftLastAccessTime = at.ftLastAccessTime;
                 d.nFileSizeHigh = at.nFileSizeHigh;
                 d.nFileSizeLow = at.nFileSizeLow;
             }
@@ -3890,8 +3901,8 @@ static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
         }
     }
     DWORD e = GetLastError();
-    free(w);
     if (!ok) {
+        free(w);
         errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME ||
                 e == ERROR_BAD_NETPATH || e == ERROR_BAD_NET_NAME ? ENOENT : EACCES;
         return -1;
@@ -3905,21 +3916,60 @@ static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
     out->mode = dir ? 0777 : 0666;
     if (d.dwFileAttributes & FILE_ATTRIBUTE_READONLY) out->mode &= 0555;
     out->uid = out->gid = 0;    /* it has no numbers for these */
+    out->special = "";
+    out->rdev = 0;
+    out->atime = omg_os_file_ms(d.ftLastAccessTime);
+    /* The rest only an open file tells, which here means: opened to look
+     * at it, not to read. Where that is refused, this is what is left. */
     out->links = 1;
+    out->dev = out->inode = 0;
+    out->blocks = (out->size + 511) / 512;
+    out->ctime = out->mtime;
+    HANDLE h = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION at;
+        FILE_STANDARD_INFO room;
+        FILE_BASIC_INFO times;
+        if (GetFileInformationByHandle(h, &at)) {
+            out->links = (int64_t)at.nNumberOfLinks;
+            out->dev = (int64_t)at.dwVolumeSerialNumber;
+            out->inode = (int64_t)(((uint64_t)at.nFileIndexHigh << 32) | (uint64_t)at.nFileIndexLow);
+        }
+        if (GetFileInformationByHandleEx(h, FileStandardInfo, &room, sizeof room)) {
+            out->blocks = (int64_t)(room.AllocationSize.QuadPart / 512);
+        }
+        if (GetFileInformationByHandleEx(h, FileBasicInfo, &times, sizeof times) && times.ChangeTime.QuadPart > 0) {
+            FILETIME t = { times.ChangeTime.LowPart, (DWORD)times.ChangeTime.HighPart };
+            out->ctime = omg_os_file_ms(t);
+        }
+        CloseHandle(h);
+    }
+    free(w);
 #else
     struct stat st;
     if ((follow ? stat(path, &st) : lstat(path, &st)) != 0) return -1;
     out->kind = S_ISREG(st.st_mode) ? "file" : S_ISDIR(st.st_mode) ? "dir" : S_ISLNK(st.st_mode) ? "link" : "other";
+    out->special = S_ISCHR(st.st_mode) ? "char" : S_ISBLK(st.st_mode) ? "block"
+                 : S_ISFIFO(st.st_mode) ? "pipe" : S_ISSOCK(st.st_mode) ? "socket" : "";
     out->size = (int64_t)st.st_size;
 #ifdef __APPLE__
-    out->mtime = (int64_t)st.st_mtimespec.tv_sec * 1000 + (int64_t)(st.st_mtimespec.tv_nsec / 1000000);
+    out->mtime = omg_os_ms(st.st_mtimespec);
+    out->atime = omg_os_ms(st.st_atimespec);
+    out->ctime = omg_os_ms(st.st_ctimespec);
 #else
-    out->mtime = (int64_t)st.st_mtim.tv_sec * 1000 + (int64_t)(st.st_mtim.tv_nsec / 1000000);
+    out->mtime = omg_os_ms(st.st_mtim);
+    out->atime = omg_os_ms(st.st_atim);
+    out->ctime = omg_os_ms(st.st_ctim);
 #endif
     out->mode = (int64_t)(st.st_mode & 07777);
     out->uid = (int64_t)st.st_uid;
     out->gid = (int64_t)st.st_gid;
     out->links = (int64_t)st.st_nlink;
+    out->dev = (int64_t)st.st_dev;
+    out->inode = (int64_t)st.st_ino;
+    out->blocks = (int64_t)st.st_blocks;
+    out->rdev = (int64_t)st.st_rdev;
 #endif
     return 0;
 }
@@ -4972,6 +5022,13 @@ static Value omg_builtin_file_info2(Value path, Value follow) {
     omg_dict_set(out.v.d, "uid", omg_int(at.uid));
     omg_dict_set(out.v.d, "gid", omg_int(at.gid));
     omg_dict_set(out.v.d, "links", omg_int(at.links));
+    omg_dict_set(out.v.d, "dev", omg_int(at.dev));
+    omg_dict_set(out.v.d, "inode", omg_int(at.inode));
+    omg_dict_set(out.v.d, "blocks", omg_int(at.blocks));
+    omg_dict_set(out.v.d, "atime", omg_int(at.atime));
+    omg_dict_set(out.v.d, "ctime", omg_int(at.ctime));
+    omg_dict_set(out.v.d, "special", omg_str(at.special));
+    omg_dict_set(out.v.d, "rdev", omg_int(at.rdev));
     return out;
 }
 
