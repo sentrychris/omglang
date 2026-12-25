@@ -1,0 +1,220 @@
+# tools/os/kernel/cputime.omg
+#
+# How long programs have used the processor (raw-mode x86-64): getrusage, times, the
+# clocks for it, and the timers that go by it (setitimer).
+#
+# How long a task has run is known to the cycle (turn_charge in turns.omg). How much of
+# that it was in the kernel is an estimate, as on Linux: each tick of the clock sees
+# where it is, and the time is divided as the ticks are. What was said once is never
+# taken back. All times are in nanoseconds.
+
+alloc CPU_USER         := 1
+alloc CPU_SYSTEM       := 0
+
+proc cycles_ns(cycles) {
+    return __udiv(cycles, tsc_per_us) * 1000 + __udiv(__umod(cycles, tsc_per_us) * 1000, tsc_per_us)
+}
+
+# All the time that the task in slot `s` has run. Interrupts are off.
+proc task_ran(s) {
+    alloc cycles := __peek64(s + TASK_CYCLES)
+    alloc core := __peek64(s + TASK_CORE) - 1
+    if core >= 0 { cycles += max2(__rdtsc() - __peek64(core_row(core) + CO_SINCE), 0) }
+    return cycles_ns(cycles)
+}
+
+# Of that, the part in the program itself or in the kernel for it.
+proc task_time(s, what) {
+    alloc flags := hal_irq_save()
+    alloc all := task_ran(s)
+    alloc user := __peek64(s + TASK_SAID_USER)
+    alloc system := __peek64(s + TASK_SAID_SYSTEM)
+    if user + system < all {
+        alloc ticks := __peek64(s + TASK_TICKS)
+        alloc inside := ticks - __peek64(s + TASK_USER)
+        alloc now := 0
+        if ticks != 0 { now := __udiv(all, ticks) * inside + __udiv(__umod(all, ticks) * inside, ticks) }
+        system := min2(max2(now, system), all - user)
+        user := all - system
+        __poke64(s + TASK_SAID_USER, user)
+        __poke64(s + TASK_SAID_SYSTEM, system)
+    }
+    hal_irq_restore(flags)
+    if what == CPU_USER {
+        return user
+    }
+    return system
+}
+
+proc thread_time(t, what) {
+    return task_time(sched_slot_ptr(__peek64(t + P_SLOT)), what)
+}
+
+# The whole program, with the threads that have ended.
+proc proc_time(p, what) {
+    alloc flags := hal_irq_save()
+    alloc t := __peek64(p + P_LEAD)
+    alloc n := 0
+    if __peek64(t + P_STATE) == P_ENDED {
+        n := __peek64(t + P_SYSTEM)
+        if what == CPU_USER { n := __peek64(t + P_USER) }
+    } else {
+        n := __peek64(t + P_GONE_SYSTEM)
+        if what == CPU_USER { n := __peek64(t + P_GONE_USER) }
+        loop t != 0 {
+            n += thread_time(t, what)
+            t := __peek64(t + P_NEXT_THREAD)
+        }
+    }
+    hal_irq_restore(flags)
+    return n
+}
+
+proc proc_ran(p) {
+    return proc_time(p, CPU_USER) + proc_time(p, CPU_SYSTEM)
+}
+
+# In hundredths of a second, as Linux says it in places.
+proc in_ticks(ns) {
+    return __udiv(ns, 10_000_000)
+}
+
+# === Clocks =================================================================
+
+# The time on a clock of a program or a thread, or an error: 2 and 3 are the caller's,
+# and the numbers below 0 have a PID in them (clock_getcpuclockid).
+proc cpu_clock_ns(p, which) {
+    which := to_int(which)
+    if which == 2 {
+        return proc_ran(p)
+    }
+    if which == 3 {
+        return thread_time(p, CPU_USER) + thread_time(p, CPU_SYSTEM)
+    }
+    if which >= 0 or (which & 3) == 3 {
+        return 0 - EINVAL
+    }
+    alloc r := 0 - EINVAL
+    alloc pid := -1 ^ (which >> 3)
+    alloc flags := hal_irq_save()
+    alloc t := p
+    if pid != 0 { t := thread_find(pid) }
+    if t != 0 {
+        if (which & 4) != 0 {
+            # Only of threads of the same program.
+            if __peek64(t + P_LEAD) == __peek64(p + P_LEAD) { r := cpu_kind(thread_time(t, CPU_USER), thread_time(t, CPU_SYSTEM), which & 3) }
+        } elif pid == 0 or __peek64(t + P_LEAD) == t {
+            r := cpu_kind(proc_time(t, CPU_USER), proc_time(t, CPU_SYSTEM), which & 3)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# 0 and 2 are everything, and 1 is what was in the program itself.
+proc cpu_kind(user, system, kind) {
+    if kind == 1 {
+        return user
+    }
+    return user + system
+}
+
+# === Asking =================================================================
+
+proc timeval_put(at, ns) {
+    __poke64(at, __udiv(ns, 1_000_000_000))
+    return __poke64(at + 8, __udiv(__umod(ns, 1_000_000_000), 1000))
+}
+
+# struct rusage: the processor time. Everything else in it is 0, as Linux leaves
+# most of it.
+proc rusage_put(p, uat, user, system) {
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, 144)
+    timeval_put(buf, user)
+    timeval_put(buf + 16, system)
+    if copy_to_user(__peek64(p + P_AS), uat, buf, 144) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+proc sys_getrusage(p, who, uat) {
+    who := to_int(who)
+    if who == 0 {
+        return rusage_put(p, uat, proc_time(p, CPU_USER), proc_time(p, CPU_SYSTEM))
+    }
+    if who == 1 {                               # this thread
+        return rusage_put(p, uat, thread_time(p, CPU_USER), thread_time(p, CPU_SYSTEM))
+    }
+    if who == -1 {                              # the children it has waited for
+        alloc lead := __peek64(p + P_LEAD)
+        return rusage_put(p, uat, __peek64(lead + P_CHILD_USER), __peek64(lead + P_CHILD_SYSTEM))
+    }
+    return 0 - EINVAL
+}
+
+proc sys_times(p, uat) {
+    if uat != 0 {
+        alloc lead := __peek64(p + P_LEAD)
+        alloc buf := __peek64(p + P_BUF)
+        __poke64(buf, in_ticks(proc_time(p, CPU_USER)))
+        __poke64(buf + 8, in_ticks(proc_time(p, CPU_SYSTEM)))
+        __poke64(buf + 16, in_ticks(__peek64(lead + P_CHILD_USER)))
+        __poke64(buf + 24, in_ticks(__peek64(lead + P_CHILD_SYSTEM)))
+        if copy_to_user(__peek64(p + P_AS), uat, buf, 32) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return pit_ticks
+}
+
+# === Timers =================================================================
+#
+# Two that every program has beside the one of alarm: 1 counts the time in the program
+# itself and sends SIGVTALRM, 2 counts all of it and sends SIGPROF. They are timers as in
+# timers.omg with the numbers -1 and -2, which are looked at with every tick.
+
+alloc CLOCK_USER       := 100             # TM_CLOCK, for the first kind
+
+proc cpu_timer_every(p, which) {
+    alloc flags := hal_irq_save()
+    alloc t := timer_find(p, 0 - which)
+    alloc every := 0
+    if t != 0 { every := __peek64(t + TM_EVERY) }
+    hal_irq_restore(flags)
+    return every
+}
+
+proc cpu_timer_left(p, which) {
+    alloc flags := hal_irq_save()
+    alloc t := timer_find(p, 0 - which)
+    alloc left := 0
+    if t != 0 {
+        if __peek64(t + TM_AT) != 0 { left := max2(__peek64(t + TM_AT) - timer_now(t), 1) }
+    }
+    hal_irq_restore(flags)
+    return left
+}
+
+proc cpu_timer_set(p, which, first, every) {
+    alloc flags := hal_irq_save()
+    alloc t := timer_find(p, 0 - which)
+    if t == 0 and first != 0 {
+        t := timer_new(which == 1 ? CLOCK_USER : 2)
+        if t == 0 {
+            hal_irq_restore(flags)
+            return 0 - ENOMEM
+        }
+        __poke64(t + TM_OWNER, __peek64(p + P_LEAD))
+        __poke64(t + TM_ID, 0 - which)
+        __poke64(t + TM_SIGNAL, which == 1 ? SIGVTALRM : SIGPROF)
+        timer_join(t)
+    }
+    if t != 0 {
+        __poke64(t + TM_EVERY, every)
+        __poke64(t + TM_AT, first == 0 ? 0 : timer_now(t) + first)
+    }
+    hal_irq_restore(flags)
+    return 0
+}

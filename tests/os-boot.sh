@@ -297,13 +297,13 @@ assert_contains "and with files in memory on it" "18 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ushares urest unames ulimits; do
+for osb_p in uthreads uepoll ufine ucpu ushares urest unames ulimits; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "24 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "25 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -2239,6 +2239,7 @@ osb_last() {
         urest) echo "rest done" ;;
         ulimits) echo "limits done" ;;
         ushares) echo "shares done" ;;
+        ucpu) echo "cpu done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -2284,19 +2285,21 @@ section "OMG-OS: epoll, timers, names of files, limits, and other calls"
 (osb_same fine_two ufine 2 -M q35 -smp 2) &
 (osb_same shares_one ushares 1) &
 (osb_same shares_four ushares 2 -M q35 -smp 4) &
+(osb_same cpu_two ucpu 2 -smp 2) &
 (osb_same rest_one urest 2) &
 (osb_same names_one unames 2 -cpu max) &
 (osb_same names_two unames 2 -M q35 -smp 2 -m 64M) &
 (osb_same limits_two ulimits 2 -smp 2) &
 wait
 local osb_p
-for osb_p in uepoll ufine urest unames ulimits; do
+for osb_p in uepoll ufine ucpu urest unames ulimits; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
 osb_as_linux ufine fine_one:2 fine_two:2
 cp tests/fixtures/os/ushares.expected "$OSB_W/ushares.linux"
 osb_as_linux ushares shares_one:1 shares_four:2
+osb_as_linux ucpu cpu_two:2
 osb_as_linux urest rest_one:2
 osb_as_linux unames names_one:2 names_two:2
 osb_as_linux ulimits limits_two:2
