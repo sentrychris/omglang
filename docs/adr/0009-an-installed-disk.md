@@ -2,7 +2,11 @@
 
 Accepted, December 2026. [Decision 12](0012-updates-that-can-be-undone.md)
 made the first partition 32 MiB, with room for two systems, and `/bin` and
-`/usr` links into one of them. The numbers here are those of today.
+`/usr` links into one of them. The numbers here are those of today, in
+sectors of 512 bytes. On a disk whose sectors have 4096, the places are the
+same ones in bytes, but the second partition has 260 MiB: FAT32 has at
+least 65,525 clusters, and none can be smaller than a sector. Such a disk
+starts only from UEFI.
 
 ## Context
 

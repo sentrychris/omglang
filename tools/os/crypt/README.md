@@ -43,7 +43,7 @@ sudo cryptsetup open /dev/sdb3 omgos          # or: losetup -P -f --show disk.im
 
 Linux does not know OMGFS, so that gives the decrypted partition and not yet the files.
 
-What `cryptsetup luksFormat --sector-size 512` makes can be opened here, if it is AES-XTS with 256 bits (`--key-size 512`) and Argon2id, which it takes by itself, and no other sector size. Others are refused with a reason. A password that was made with much memory (`--pbkdf-memory`, which `cryptsetup` chooses by itself, up to 1 GiB) can only be tried on a computer that has twice as much.
+What `cryptsetup luksFormat` makes can be opened here, if it is AES-XTS with 256 bits (`--key-size 512`) and Argon2id, which it takes by itself, with 512 or 4096 bytes encrypted together (`--sector-size`). Here that is as many as a sector of the disk has; `cryptsetup` often takes 4096 on a disk with sectors of 512 bytes too. Others are refused with a reason. A password that was made with much memory (`--pbkdf-memory`, which `cryptsetup` chooses by itself, up to 1 GiB) can only be tried on a computer that has twice as much.
 
 ## An encrypted disk by hand
 
@@ -51,7 +51,7 @@ The kernel only knows keys. A root program tells it one by writing a line to `/d
 
 | Line | What it does |
 | ---- | ------------ |
-| `open sda3 32768 0 KEY` | What is in `sda3` from sector 32,768 on becomes `/dev/crypt0`. The 0 is its size in sectors: all that is left. KEY is 128 hexadecimal digits: the key for the data, then the one for the sector numbers |
+| `open sda3 32768 0 KEY` | What is in `sda3` from sector 32,768 on becomes `/dev/crypt0`. The 0 is its size in sectors: all that is left. KEY is 128 hexadecimal digits: the key for the data, then the one for the sector numbers. With ` 4096` behind it so many bytes were encrypted together, and not 512; the numbers in the line are sectors of 512 bytes all the same |
 | `close crypt0` | Forgets the key. Refused while something on it is in use |
 | `root crypt0` | The files of the system are there. Only before the first program of the system runs |
 
