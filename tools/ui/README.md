@@ -75,7 +75,7 @@ same as when the user chooses.
 | `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
 | `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `set_bad(s)` (what is wrong with the text, "" for nothing), `on_enter` |
 | `Number(name, low, high, at, fn)` | the number. `step` |
-| `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `framed: false` where it fills a window |
+| `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `way: "left"` for lines that all begin at the left, whatever they are written in, `framed: false` where it fills a window |
 | `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
 | `Table(name, columns, rows, fn)` | the same, with heads that sort; see `column()` |
 | `MenuBar([["File", items], ...])` | nothing |
@@ -283,8 +283,10 @@ again. [`drag.omg`](drag.omg) says the rest.
 - There is no tree.
 - Times of files are told by how long ago they were, and by the date in
   UTC after a day, because OMG does not know the time zone.
-- Text runs from left to right only, and there is no input method for
-  Chinese, Japanese or Korean.
+- There is no input method for Chinese, Japanese or Korean.
+- Text in Arabic and Hebrew runs from right to left (page "Languages" of
+  the gallery), but the window around it does not: menus, lists and rows
+  of buttons begin at the left.
 - On Windows, and with `OMG_WINDOW=runtime`, the user cannot be asked
   "Save first?" when they close the window, and things are dragged only
   inside one window.
