@@ -100,6 +100,16 @@ alloc obj_stamp := 0
 
 # Frame-step render options (restored to true after step_frame_opts).
 alloc opt_render_video := true
+
+# The LCD shows nothing while it is off, and nor does it show the first picture
+# after it has been switched on. A GBC keeps the last picture instead when the
+# LCD was off for a few lines only.
+alloc lcd_new := false      # the first picture after switching on is being made
+alloc lcd_keep := false     # and the last one stays in its place
+alloc lcd_off_t := 0        # when the last line below the picture began before
+                            # the LCD was switched off, or a long time ago
+alloc lcd_blank := false    # `fb` is blank already
+alloc drawing := true       # the picture being made goes to `fb`
 alloc opt_render_audio := true
 
 # Pre-decoded RGB palette caches (updated on palette register writes).
@@ -757,6 +767,16 @@ proc raise_irq_outside(bits) {
     }
 }
 
+# The four lines of the joypad, 0 for a button that is down in a row that P1
+# selects. A line that goes from 1 to 0 asks for an interrupt, whether it was the
+# button or P1 that did it.
+proc joy_lines() {
+    alloc v := 0x0F
+    if (reg_p1 & 0x10) == 0 { v &= joy_dpad }
+    if (reg_p1 & 0x20) == 0 { v &= joy_btns }
+    return v
+}
+
 # === Timer ===================================================================
 
 # The 16-bit counter behind DIV. It runs with the CPU, twice as fast in double
@@ -818,8 +838,11 @@ proc timer_tick_once() {
     }
 }
 
-proc timer_write_div() {
-    alloc d := div_counter()
+proc timer_write_div() { timer_reset_div(0) }
+
+# `late` is how much later than now TIMA sees the reset.
+proc timer_reset_div(late) {
+    alloc d := div_counter() + late
     tima_sync()
     apu_write_div(d)
     if (reg_tac & 4) != 0 and ((d >> TAC_BIT[reg_tac & 3]) & 1) != 0 {
@@ -1455,6 +1478,9 @@ proc wy_event() {
 }
 
 proc lcd_on() {
+    lcd_new := true
+    lcd_keep := is_gbc and now - lcd_off_t < 1820
+    drawing := false
     line_t := now - 8
     m3_off := 2
     cur_line := 0
@@ -1484,6 +1510,12 @@ proc lcd_off() {
         hdma_go := true
         set_attn()
     }
+    lcd_new := false
+    lcd_off_t := now - 70224
+    if cur_line >= 144 {
+        lcd_off_t := line_t
+        if cur_line == 153 { lcd_off_t := line_t - 456 }
+    }
     cur_line := 0
     reg_ly := 0
     ly_cmp := 0
@@ -1498,6 +1530,19 @@ proc lcd_off() {
     ppu_at := NEVER
     wy_at := NEVER
     plan_events()
+}
+
+# Makes the picture blank, as the LCD is when nothing drives it.
+proc blank_fb() {
+    if lcd_blank { return none }
+    lcd_blank := true
+    alloc rgb := dmg_shade0_rgb
+    if is_gbc { rgb := cgb_active_lut[0x7FFF] }
+    alloc i := 0
+    loop i < 23040 {
+        fb[i] := rgb
+        i += 1
+    }
 }
 
 proc ppu_event() {
@@ -1620,6 +1665,11 @@ proc ppu_event() {
         stat_update()
         win_line := -1
         frame_vblank_hit := true
+        if lcd_new {
+            lcd_new := false
+            drawing := opt_render_video
+            if drawing and not lcd_keep { blank_fb() }
+        }
         # The frame ends here, unless it has only just begun.
         if now - frame_t >= 456 { end_at := now }
         ppu_st := PPU_LINE
@@ -1774,7 +1824,10 @@ proc end_mode3() {
         if window_x() >= 0 {
             win_line += 1
         }
-        if opt_render_video { render_scanline(cur_line) }
+        if drawing {
+            lcd_blank := false
+            render_scanline(cur_line)
+        }
     }
     m3_state := 0
 }
@@ -1975,7 +2028,8 @@ proc dot_out() {
         dot_x += 1
         return none
     }
-    if dot_lcd < 160 and opt_render_video {
+    if dot_lcd < 160 and drawing {
+        lcd_blank := false
         alloc rgb := 0
         alloc show := oc != 0 and (reg_lcdc & 0x02) != 0
         if is_gbc {
@@ -2814,14 +2868,7 @@ proc io_read(addr) {
         return apu_read(addr)
     }
     if addr == 0xFF00 {
-        alloc res := 0xC0 | (reg_p1 & 0x30) | 0x0F
-        if (reg_p1 & 0x10) == 0 {
-            res &= (0xF0 | joy_dpad)
-        }
-        if (reg_p1 & 0x20) == 0 {
-            res &= (0xF0 | joy_btns)
-        }
-        return res
+        return 0xC0 | (reg_p1 & 0x30) | joy_lines()
     }
     if addr == 0xFF01 { return reg_sb }
     if addr == 0xFF02 {
@@ -2923,7 +2970,9 @@ proc io_write(addr, val) {
         return none
     }
     if addr == 0xFF00 {
+        alloc was := joy_lines()
         reg_p1 := val & 0x30
+        if (was & ~joy_lines()) != 0 { raise_irq(0x10) }
         return none
     }
     if addr == 0xFF01 {
@@ -3775,20 +3824,25 @@ proc sleep_on() {
 }
 
 proc cpu_stop() {
-    timer_write_div()
+    alloc switching := is_gbc and speed_switch
+    if not switching { timer_write_div() }
     if (attn & 0x1F) == 0 {
         tick()
         reg_pc := (reg_pc + 1) & 0xFFFF
     }
-    if is_gbc and speed_switch {
+    if switching {
+        # Measured with gambatte's tests: the slowest rate of TIMA is the odd one.
+        if (reg_tac & 3) == 0 { timer_reset_div(1) } else { timer_reset_div(4) }
         apu_sync()
         double_speed := not double_speed
         speed_switch := false
         ds := 0
         mc := 4
         if double_speed { ds := 1 mc := 2 }
-        div_zero := now
-        tima_t := now
+        # DIV stays at 0 a little longer.
+        div_zero := now + 9
+        if ds != 0 { div_zero := now + 4 }
+        tima_t := div_zero
         plan_timer()
         plan_serial()
         if (attn & 0x1F) == 0 {
@@ -4214,15 +4268,38 @@ proc cpu_run() {
 
 proc reset() {
     # Clear internal RAMs (preserve battery-backed eram).
-    vram := bytes_repeat(0, 16384)
-    oam_more := bytes_repeat(0, 104)
-    wram := bytes_repeat(0, 32768)
-    oam := bytes_repeat(0, 160)
-    hram := bytes_repeat(0, 128)
-    io := bytes_repeat(0, 128)
-    bg_cram := bytes_repeat(0xFF, 64)
-    obj_cram := bytes_repeat(0xFF, 64)
-    wave_ram := bytes_repeat(0, 16)
+    # Written in place: arrays that are never replaced keep a fixed address.
+    for i in 0..32768 { wram[i] := 0 }
+    for i in 0..16384 { vram[i] := 0 }
+    for i in 0..160 { oam[i] := 0 }
+    for i in 0..104 { oam_more[i] := 0 }
+    for i in 0..128 { hram[i] := 0 io[i] := 0 }
+    for i in 0..64 { bg_cram[i] := 0xFF obj_cram[i] := 0 }
+
+    # The boot program leaves the logo from the cartridge in the tiles 1 to 24, each
+    # dot twice as wide and high, and tile 25 is the sign beside it.
+    for i in 0..48 {
+        alloc b := int(rom[0x104 + i])
+        if is_gbc { hram[i] := b }
+        for half in 0..2 {
+            alloc wide := 0
+            for k in 0..4 {
+                if (b & (0x80 >> (half * 4 + k))) != 0 { wide |= 0xC0 >> (k * 2) }
+            }
+            vram[0x10 + i * 8 + half * 4] := wide
+            vram[0x12 + i * 8 + half * 4] := wide
+        }
+    }
+    alloc sign := [0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C]
+    for i in 0..8 { vram[0x190 + i * 2] := sign[i] }
+    if not is_gbc {
+        for i in 0..12 {
+            vram[0x1904 + i] := i + 1
+            vram[0x1924 + i] := i + 13
+        }
+        vram[0x1910] := 0x19
+    }
+
     if is_gbc {
         alloc wi := 0
         loop wi < 16 {
@@ -4382,6 +4459,10 @@ proc reset() {
     frame_vblank_hit := false
     opt_render_video := true
     opt_render_audio := true
+    lcd_new := false
+    lcd_keep := false
+    lcd_blank := false
+    drawing := true
 
     # APU post-boot state (powered on, channels quiet until triggered).
     apu_power := true
@@ -4463,6 +4544,9 @@ proc init(rom_bytes) {
         mbc_kind := 5
     } else if cart_type >= 0x0B and cart_type <= 0x0D {
         mbc_kind := 1
+    } else if raw_len > 32768 {
+        # Too large for the plain cartridge that the header speaks of.
+        mbc_kind := 3
     } else {
         mbc_kind := 0
     }
@@ -4473,7 +4557,7 @@ proc init(rom_bytes) {
         ram_size := 8192
         ram_banks := 1
     }
-    eram := bytes_repeat(0, ram_size)
+    eram := bytes_repeat(0xFF, ram_size)
     sram_dirty_flag := false
 
     reset()
@@ -4502,9 +4586,17 @@ proc step_frame_opts(render_video, render_audio) {
     audio_len := 0
     frame_vblank_hit := false
     frame_t := now
+    # A frame lasts until the picture is finished, which ends it, or as long while
+    # the LCD is off. The line more keeps those two apart.
     end_at := now + 70224
+    if (reg_lcdc & 0x80) != 0 { end_at += 456 }
+    drawing := opt_render_video and not lcd_new
     cpu_run()
     apu_sync()
+    if opt_render_video and not frame_vblank_hit {
+        # No picture has come for a whole frame, so the LCD is or was off.
+        if (reg_lcdc & 0x80) == 0 or (lcd_new and not lcd_keep) { blank_fb() }
+    }
     opt_render_video := true
     opt_render_audio := true
     total_cycles += (now - frame_t) << ds
@@ -4541,29 +4633,13 @@ proc set_button(btn, pressed) {
         wake_at := now
         plan_events()
     }
+    alloc was := joy_lines()
     if code < 4 {
-        alloc mask := 1 << code
-        alloc was_up := (joy_dpad & mask) != 0
-        if is_down {
-            joy_dpad &= (0x0F ^ mask)
-            if was_up and (reg_p1 & 0x10) == 0 {
-                raise_irq_outside(0x10)
-            }
-        } else {
-            joy_dpad |= mask
-        }
+        if is_down { joy_dpad &= ~(1 << code) } else { joy_dpad |= 1 << code }
     } else {
-        alloc mask := 1 << (code - 4)
-        alloc was_up := (joy_btns & mask) != 0
-        if is_down {
-            joy_btns &= (0x0F ^ mask)
-            if was_up and (reg_p1 & 0x20) == 0 {
-                raise_irq_outside(0x10)
-            }
-        } else {
-            joy_btns |= mask
-        }
+        if is_down { joy_btns &= ~(1 << (code - 4)) } else { joy_btns |= 1 << (code - 4) }
     }
+    if (was & ~joy_lines()) != 0 { raise_irq_outside(0x10) }
 }
 
 proc clear_buttons() {
