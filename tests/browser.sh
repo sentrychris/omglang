@@ -279,9 +279,9 @@ if [ "$(br fonts)" = "found" ]; then
         "$(br alike "$BR_W/behind.png" tests/browser/shown/behind.png 133 103 1.5)"
 
     # and things that are larger than any screen, of which a part is seen
-    "$BR_W/browser" tests/browser/shown/large.html --page-only --size 800x309 \
+    "$BR_W/browser" tests/browser/shown/large.html --page-only --size 800x412 \
         --screenshot "$BR_W/large.png" >/dev/null 2>&1
-    assert_eq "enormous boxes, shadows and pictures look as in Chromium" "21 parts, 0 differ" \
+    assert_eq "enormous boxes, shadows and pictures look as in Chromium" "28 parts, 0 differ" \
         "$(br alike "$BR_W/large.png" tests/browser/shown/large.png 133 103 1.5)"
 
     # Letters filled with a gradient, behind other things in the same line:
@@ -427,6 +427,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-rules.txt)" "$(br_page tests/browser/pages/js/rules.html)"
     assert_eq "what scripts are told about styles, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-computed.txt)" "$(br_page tests/browser/pages/js/computed.html)"
+    assert_eq "floats in a line, margins that are auto, sizes of letters as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-places.txt)" "$(br_page tests/browser/pages/js/places.html)"
+    # to ask for a transform that is not there costs no layout of the page
+    printf '%s' '<p>a<p>b<p>c<p>d<p>e<script>for (var p of document.querySelectorAll("p")) { p.style.color = "red"; console.log(getComputedStyle(p).transform) }</script>' > "$BR_W/asked.html"
+    assert_eq "questions about styles do not lay the page out again and again" "5 answers, 2 layouts" \
+        "$("$BR_W/browser" --verbose --dump "$BR_W/asked.html" 2>&1 | awk '/^console.log: none/ { n++ } /layout/ { l++ } END { print n " answers, " l " layouts" }')"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
