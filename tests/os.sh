@@ -7,7 +7,7 @@
 #    exact 16 MiB / 16 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS 2 superblock at
-#    LBA 2048, all 11 starter files by way of the file table, and
+#    LBA 2048, all 12 starter files by way of the file table, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
 #    valid custom.{img,vhd} images with a distinct kernel-derived VHD UUID.
@@ -238,7 +238,7 @@ proc main() {
         bad("superblock", f"magic={sb_magic} ver={sb_ver} block={sb_bs} blocks={sb_blocks} table={sb_table}")
     }
 
-    # 6. All 11 starter files, by the newer copy of the file table: blocks 1 and
+    # 6. All 12 starter files, by the newer copy of the file table: blocks 1 and
     # 2 have the serial numbers of the copies, which start at blocks 3 and 33
     alloc copy_at := 3
     if u32_le(read_at(hi, fs_off + 2 * FS_BLOCK, 16), 8) > u32_le(read_at(hi, fs_off + FS_BLOCK, 16), 8) {
@@ -257,6 +257,7 @@ proc main() {
         ["bounce.omg", "Neon Orbs"],
         ["sysinfo.omg", "cpu_mhz()"],
         ["about", "It is a compiled OMG program"],
+        ["fetch", "give a file name to save"],
     ]
     alloc fs_err := ""
     alloc active_cnt := 0
@@ -274,7 +275,7 @@ proc main() {
         }
         alloc ent := places[exp_name] * 128
         alloc parent := 0
-        if exp_name == "about" { parent := places["bin"] }
+        if exp_name == "about" or exp_name == "fetch" { parent := places["bin"] }
         alloc fsize := u32_le(table, ent + 8)
         alloc start := u32_le(table, ent + 40)
         if u32_le(table, ent + 4) != parent or fsize == 0 or u32_le(table, ent + 16) == 0 {
@@ -385,7 +386,7 @@ check_verify_tag mbr         "MBR signature 0x55 0xAA & active OMGFS partition 1
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS 2 superblock at LBA 2048 (3840 blocks of 4096 bytes, 30 for the file table)" "$verify_out"
-check_verify_tag omgfs_files "All 11 starter files are in the file table, with their contents where it says" "$verify_out"
+check_verify_tag omgfs_files "All 12 starter files are in the file table, with their contents where it says" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 481/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 assert_eq "Pure-OMG image verifier exits 0" "0" "$verify_rc"
@@ -459,8 +460,10 @@ head -c 300000 "$OS_W/omgos.img" > "$OS_W/large.bin"
 printf 'short\n' > "$OS_W/short.txt"
 FS_OFF=$((2048 * 512))
 
-assert_eq "a new image has 11 files and nothing wrong" "11 files, 1 directories, 15012 KiB free, 0 problems" \
-    "$(image check "$OS_W/files.img")"
+# How much is free depends on the size of the programs on it.
+OS_NEW=$(image check "$OS_W/files.img")
+assert_eq "a new image has 12 files and nothing wrong" "12 files, 1 directories, N KiB free, 0 problems" \
+    "$(printf '%s\n' "$OS_NEW" | sed 's/[0-9]* KiB/N KiB/')"
 image put "$OS_W/files.img" "$OS_W/large.bin" some/where/large.bin
 image put "$OS_W/files.img" "$OS_W/short.txt"
 image get "$OS_W/files.img" some/where/large.bin "$OS_W/large.back"
@@ -479,7 +482,7 @@ image rm "$OS_W/files.img" some/where/large.bin
 image rm "$OS_W/files.img" some/where
 image rm "$OS_W/files.img" some
 image rm "$OS_W/files.img" short.txt
-assert_eq "after removing it all the image is as full as before" "11 files, 1 directories, 15012 KiB free, 0 problems" \
+assert_eq "after removing it all the image is as full as before" "$OS_NEW" \
     "$(image check "$OS_W/files.img")"
 image put "$OS_W/files.vhd" "$OS_W/short.txt"
 assert_eq "a .vhd keeps its size and footer" "$(tail -c 512 "$OS_W/omgos.vhd" | cksum) $(wc -c < "$OS_W/omgos.vhd")" \

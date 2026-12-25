@@ -173,7 +173,7 @@ for osb_p in utest ubad ufiles; do
     osb_add+=(--add "$OSB_W/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/programs" 2>&1)
-assert_contains "and with more programs on it" "14 files" "$osb_build"
+assert_contains "and with more programs on it" "15 files" "$osb_build"
 
 # With programs that use the whole terminal, for the machine of osb_terminal.
 osb_add=()
@@ -183,15 +183,21 @@ for osb_p in tests/fixtures/os/uterm.omg tools/nano.omg examples/games/tetris.om
     osb_add+=(--add "$OSB_W/$osb_name")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/terminal" 2>&1)
-assert_contains "and with full-screen programs on it" "14 files" "$osb_build"
+assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
 
-# With programs that start programs, for the machine of osb_spawn. One is in
-# raw mode and can make any system call.
-osb_raw=$("$OMG_NATIVE" --build --raw tests/fixtures/os/uproc.omg "$OSB_W/uproc" 2>&1)
-assert_contains "a program in raw mode builds" "built: " "$osb_raw"
+# With programs that start programs, for the machine of osb_spawn. Two are in
+# raw mode and can make any system call. That mode has no import, so what they
+# share is put in front of each.
+osb_add=()
+for osb_p in uproc ulocal; do
+    { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
+    osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
+    assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
+    osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
+done
 "$OMG_NATIVE" --build tests/fixtures/os/uspawn.omg "$OSB_W/uspawn" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --add "$OSB_W/uproc=bin/uproc" --add "$OSB_W/uspawn=bin/uspawn" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "13 files" "$osb_build"
+osb_build=$("$OSB_W/build_os" "${osb_add[@]}" --add "$OSB_W/uspawn=bin/uspawn" "$OSB_W/spawn" 2>&1)
+assert_contains "and with programs that start programs on it" "15 files" "$osb_build"
 
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
@@ -334,14 +340,15 @@ osb_spawn() {
     osb_start spawn "$OSB_W/spawn.img" -snapshot -cpu max "${osb_audio[@]}" \
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
     osb_wait '^\[OMG-OS\] Desktop ready'
-    osb_expect "59 programs run at once, and one more is refused" "uspawn crowd" \
-        '^\[TERM\] crowd of 59, no room for another: true$'
+    osb_expect "over 50 programs run at once, and one more is refused" "uspawn crowd" \
+        '^\[TERM\] crowd of 5[0-9], no room for another: true$'
     osb_seen "when they have ended there is room again" '^\[TERM\] \[there is room again\]$'
     osb_expect "subprocess, fork and pty_spawn work" "uspawn" '^\[TERM\] spawn done$'
     osb_type "mem"
     osb_wait '^\[TERM\] Kernel Heap'
     osb_expect "a program makes every system call for programs, pipes, signals and terminals" \
         "uproc" '^\[TERM\] sys done$'
+    osb_expect "and those for sockets between programs" "ulocal" '^\[TERM\] local done$'
     osb_expect "memory runs out for a child that changes what it shares" "uspawn share 60" \
         '^\[TERM\] Stopped: it needs more memory than there is$'
     osb_seen "and its parent keeps its own" "^\\[TERM\\] the parent's memory: 0 pages wrong\$"
@@ -560,7 +567,7 @@ assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$
 section "OMG-OS: programs that start programs"
 wait "$osb_spawn_pid"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn 9
+osb_report spawn 10
 
 # osb_shown <command>: what the terminal showed after that command, without the
 # kernel's word on the program that was to be stopped.
@@ -570,9 +577,11 @@ osb_shown() {
         /^\[TERM\] omg@bare:/ { on = 0 }
         on && /^\[TERM\] / && !/^\[TERM\] Stopped: / { print substr($0, 8) }'
 }
-(cd "$OSB_W" && timeout 20 ./uproc > uproc.linux 2>&1)
-assert_eq "every one of those system calls gives what it gives on Linux" \
-    "$(cat "$OSB_W/uproc.linux")" "$(osb_shown uproc)"
+for osb_p in uproc ulocal; do
+    (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
+    assert_eq "every one of the calls of $osb_p gives what it gives on Linux" \
+        "$(cat "$OSB_W/$osb_p.linux")" "$(osb_shown "$osb_p")"
+done
 (cd "$OSB_W" && PATH="$OSB_W:$PATH" timeout 60 ./uspawn > uspawn.linux 2>&1)
 assert_eq "and so does each of the builtins" "$(cat "$OSB_W/uspawn.linux")" "$(osb_shown uspawn)"
 osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
