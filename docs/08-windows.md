@@ -105,7 +105,7 @@ places where Windows shows through.
 | Sockets | The `tcp_*` builtins, `tcp_poll` included, behave as elsewhere, so the [HTTP server](09-http-server.md) serves many connections at once here too. |
 | A window | The `window_` builtins work as on Linux. An executable that uses them imports `user32.dll` and `gdi32.dll` beside `kernel32.dll`; others do not. While the user drags or resizes a window the program waits inside `window_poll`. See [10-video.md](10-video.md). |
 | Sound | The `audio_` builtins work as on Linux, through the `waveOut` functions of `winmm.dll`, which only an executable that uses them imports. See [10-video.md](10-video.md#sound). |
-| `pty_spawn`, `pty_write`, `process_start` with `pty` | Raise a catchable `ValueError`. `pty_read` returns `false`; `pty_close` and `pty_resize` do nothing. |
+| `pty_spawn`, `pty_write`, `process_start` with `pty` | Raise a catchable `ValueError`. `pty_read` returns `false`; `pty_close` does nothing, nor does `pty_resize` for such a handle; for 0, 1 and 2 it is a `ValueError`. |
 | `terminal_settings` | Raises a catchable `ValueError`: a console has other settings. `terminal_size` knows the console by 0, 1 and 2, not by a path. |
 | Paths | `/` and `\` both work as separators, and `C:\dir` and `\\server\share` are absolute. `current_dir` and `executable_path()` are spelled the way Windows spells them, with backslashes. |
 | Files | Always bytes. Nothing turns `\n` into `\r\n` on the way out or back on the way in, for files or for standard input and output. |

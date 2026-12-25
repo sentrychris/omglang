@@ -996,8 +996,9 @@ OMG OS, and macOS has others for many of the bits.
 
 A terminal is 0, 1 or 2 for the one behind standard input, output or
 errors, the `pty` of a program that was started, or a path such as
-`"/dev/tty"` or `"/dev/ttyS0"`. `terminal_size` takes the same. The
-result is `none` for what is no terminal, and changing that is a
+`"/dev/tty"` or `"/dev/ttyS0"`. `terminal_size` takes the same, and so
+does `pty_resize(terminal, rows, columns)`, which gives it another size.
+The result is `none` for what is no terminal, and changing that is a
 `ValueError`.
 
 What is changed is changed for every program that uses the terminal, and
