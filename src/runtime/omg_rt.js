@@ -399,6 +399,16 @@ function omg_print(v) {
     _omg_print_raw(v);
 }
 
+// Writing to a pipe in node returns before the pipe has taken everything,
+// and process.exit throws the rest away. Make a write wait instead, so
+// that a slow reader gets all a program said before it ended.
+if (typeof process !== 'undefined') {
+    for (const stream of [process.stdout, process.stderr]) {
+        const handle = stream && stream._handle;
+        if (handle && typeof handle.setBlocking === 'function') handle.setBlocking(true);
+    }
+}
+
 // === Stack helper for compound emit ========================================
 // (Used by the generated code to manage operand stacks; no-op here
 // since we just give programs direct access to a JS array.)
