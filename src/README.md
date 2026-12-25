@@ -31,7 +31,7 @@ src/
 | Source                           | Role |
 | -------------------------------- | ---- |
 | [`compiler.omg`](compiler.omg)   | Source to bytecode: lexer, parser, code generator, `.omgb` writer. A single file with no imports, so it can be embedded anywhere. |
-| [`vm.omg`](vm.omg)               | The VM: runs bytecode. It is what `omg foo.omg`, `omg foo.omgb` and the REPL execute on. |
+| [`vm.omg`](vm.omg)               | The VM: runs bytecode. It is behind the REPL and `omg --vm`, and behind `omg foo.omg` where there is no x86-64 code. |
 | [`bytecode.omg`](bytecode.omg)   | Reads a `.omgb` file back into instructions, for the back ends and `--disasm`. |
 | [`backends/native-x64.omg`](backends/native-x64.omg) | The machine-code back end: bytecode to x86-64, written out as an ELF (Linux) or PE (Windows) executable. Instruction encoder, code generator, linker and file writers in one module. Used by `--build`. |
 | [`backends/native-c.omg`](backends/native-c.omg)   | The C back end: bytecode to one C file with `omg_rt.h` pasted in. Used by `--build --target c` and `--emit-c`. |
@@ -42,12 +42,12 @@ None of these is a program in its own right. There used to be a binary
 for three of them (`omgc`, `omgcc`, `omgjs`); `omg --compile`,
 `omg --emit-c` and `omg --emit-js` do those jobs now.
 
-`omg.omg` can also be *run* as a script, by `omg` itself, which puts
-the whole toolchain on the VM. It is slow, and it is one of the
+`omg.omg` can also be *run* as a script, by `omg` itself. With `--vm`
+that puts the whole toolchain on the VM. It is slow, and it is one of the
 checks in `tests/parity.sh`:
 
 ```sh
-bin/omg src/omg.omg --compile src/compiler.omg /tmp/compiler.omgb
+bin/omg --vm src/omg.omg --compile src/compiler.omg /tmp/compiler.omgb
 ```
 
 ## The browser drivers

@@ -46,8 +46,9 @@ There is no second implementation to compare against. Four things
 take its place:
 
 - **Stated answers.** Every program in `tests/conformance/` comes with
-  the output it must print, and is run interpreted, built to machine
-  code, built through C, and as JavaScript.
+  the output it must print, and is run as `omg` runs it, interpreted
+  (`omg --vm`), built to machine code, built through C, and as
+  JavaScript.
 - **The back ends against each other.** For the examples, the tools
   and many individual checks, what a built program prints must equal
   what the interpreter prints.
@@ -129,7 +130,7 @@ cat > "$TMPDIR_TEST/myfeature.omg" <<'EOF'
 emit "hello"
 EOF
 
-assert_stdout "feature works interpreted" "hello" "$OMG_NATIVE" "$TMPDIR_TEST/myfeature.omg"
+assert_stdout "feature works interpreted" "hello" "$OMG_NATIVE" --vm "$TMPDIR_TEST/myfeature.omg"
 
 "$OMG_NATIVE" --build "$TMPDIR_TEST/myfeature.omg" "$TMPDIR_TEST/myfeature" >/dev/null
 assert_stdout "feature works built"       "hello" "$TMPDIR_TEST/myfeature"

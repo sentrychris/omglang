@@ -168,11 +168,10 @@ closure could never see it. Move the `alloc foo` (or the sibling
 
 ### `RuntimeError: maximum recursion depth exceeded`
 
-A built executable (or a program transpiled to JavaScript) ran out of
-native stack. It is catchable. A machine-code executable has a 64 MiB
-stack, good for several hundred thousand nested calls; the VM keeps
-its frames on the heap and has no such limit. To go deeper in a built
-program, turn the recursion into a loop or a tail call (`return
+The program ran out of native stack. It is catchable. Machine code has a
+64 MiB stack, good for several hundred thousand nested calls; the VM
+(`omg --vm`) keeps its frames on the heap and has no such limit. To go
+deeper, turn the recursion into a loop or a tail call (`return
 f(...)` replaces the frame instead of adding one).
 
 ### `builtin 'foo' ...` errors, or `UndefinedIdentError: foo`, for a builtin you just added
@@ -272,7 +271,7 @@ never in your program: OMG code cannot touch memory directly.
 
 Cut the program down until the crash disappears, then add back the
 smallest piece that reintroduces it. Run each step interpreted too
-(`omg foo.omg`), and with `--target c` if you have a C compiler: a
+(`omg --vm foo.omg`), and with `--target c` if you have a C compiler: a
 crash that happens only one way points at that back end.
 
 ### In the machine-code runtime

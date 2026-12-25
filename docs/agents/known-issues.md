@@ -2,11 +2,16 @@
 
 What is known to be wrong, limited, or different depending on how a
 program runs. The differences below were reproduced by running the
-same program on the VM (`bin/omg f.omg`), as an x86-64 build, through
+same program on the VM (`bin/omg --vm f.omg`), as an x86-64 build, through
 C, and as JavaScript under node. If you fix one, remove it here and
 add a conformance case.
 
 ## Differences between ways of running
+
+`bin/omg f.omg` runs the same machine code as an x86-64 build, in memory,
+and so behaves like the x86-64 column. Two things differ:
+`executable_path()` is `omg`, and `args[0]` is the program's file. An
+`omg` that was built through C runs it on the VM.
 
 | Behaviour | VM | x86-64 | C | JavaScript |
 | --------- | -- | ------ | - | ---------- |

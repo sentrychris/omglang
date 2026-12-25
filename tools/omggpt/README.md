@@ -27,7 +27,7 @@ bin\omg.exe --build tools\omggpt\omggpt.omg omggpt.exe
 .\omggpt.exe
 ```
 
-Or run directly on the OMG bytecode VM:
+Or run it without a build:
 
 ```powershell
 # Launch live interactive 960x600 Win32 Neural Studio (default on Windows)

@@ -1181,7 +1181,8 @@ test discovery, static checking, and source emission:
 | Command | What it does |
 | ------- | ------------ |
 | `omg` | Start the interactive REPL |
-| `omg <file.omg> [args...]` | Compile and run on the VM |
+| `omg <file.omg> [args...]` | Compile and run, as machine code on x86-64 Linux and Windows |
+| `omg --vm <file> [args...]` | Run on the bytecode interpreter |
 | `omg -e \| --eval <code> [args...]` | Evaluate an inline OMG snippet |
 | `omg --fmt [--check] <file.omg>...` | Format source files (`--check` exits 1 if any file needs formatting) |
 | `omg --test [path...]` | Discover and run `*_test.omg` suites with timing and pass/fail summary |
@@ -1252,7 +1253,7 @@ omglang/
 │   ├── omg.omg          the `omg` command; imports the modules below
 │   ├── compiler.omg     the compiler: source to bytecode
 │   ├── bytecode.omg     reads a .omgb file back in
-│   ├── vm.omg           the bytecode interpreter (`omg foo.omg`, the REPL)
+│   ├── vm.omg           the bytecode interpreter (`omg --vm`, the REPL)
 │   ├── backends/        bytecode to something that runs without the VM
 │   │   ├── backend.omg      what the back ends share (scope analysis)
 │   │   ├── native-x64.omg   x86-64 back end: machine code, ELF and PE files (`omg --build`)

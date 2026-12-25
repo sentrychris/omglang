@@ -21,7 +21,7 @@ bin\omg.exe --build tools\gb\omggb.omg omggb.exe
 bin/omg --build tools/gb/omggb.omg omggb.exe --target windows-x64
 ```
 
-You can also run `omggb` directly on the OMG bytecode VM without building (`bin/omg tools/gb/omggb.omg --demo-gba --info`), though native `--build` is strongly recommended for full-speed 60 FPS interactive play.
+You can also run `omggb` without building it (`bin/omg tools/gb/omggb.omg --demo-gba --info`); on x86-64 Linux and Windows that is the same machine code.
 
 ---
 

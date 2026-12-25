@@ -11,7 +11,8 @@ the territory.
                  ┌─────────────┐
    foo.omg ────► │  compiler   │ ────► bytecode (.omgb) ────► one of:
                  └─────────────┘
-                                         run it now      the VM
+                                         run it now      the x86-64 back end, in memory
+                                                         (or the VM)
                                          make a program  the x86-64 back end
                                                          (or the C back end, then `cc`)
                                          make a web page the JS back end
@@ -32,7 +33,7 @@ the territory.
 |                                   | Linux, Windows (x86-64)        | macOS, Linux on ARM, others |
 | --------------------------------- | ------------------------------ | --------------------------- |
 | Where it is                       | `bin/omg`, `bin\omg.exe`, checked in | built once from generated C (see below) |
-| Run a program, REPL, `--check`, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing | nothing |
+| Run a program (as machine code on x86-64, on the VM elsewhere), REPL, `--check`, `--compile`, `--disasm`, `--emit-c`, `--emit-js` | nothing | nothing |
 | `--build` (native executable)     | nothing                        | a C compiler (`cc`)         |
 | Rebuild `omg` itself              | nothing                        | a C compiler (`cc`)         |
 
