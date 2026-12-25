@@ -14,6 +14,12 @@ keeps your text all the same.
 
 `Ctrl+Alt+Backspace` ends it and all programs in it, and brings the login screen.
 
+## The computer does not start after an update
+
+Start it again: after a try that failed, the system from before the update comes back
+by itself. To choose by hand, hold the space bar while the computer starts. If neither
+of the two starts, [a stick repairs the disk](install.md).
+
 ## The disk is full
 
 Empty the bin, and look with [Disk space](../programs/space.md) at what is large. As
