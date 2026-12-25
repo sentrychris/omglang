@@ -1,0 +1,322 @@
+;;;omg
+# Where the lists of a program come from.
+#
+# A list, a byte list, a dictionary and a text are all read with a[i], and
+# each needs code of its own. The code generator has one of them first and
+# the others further away, so it wants to know which one a variable probably
+# holds. This module says so by going back to where the value was made: a
+# parameter gets what the callers of the proc pass, a field what is stored in
+# fields of that name anywhere in the program, a call what the proc returns,
+# an item what is put into the list or dictionary under the name it has there.
+#
+# The answer is a guess. A field is known by its name alone, a list can have
+# another name where it is filled, and of what comes from a file or a value
+# that is called only UNSURE is known. So whoever asks has to test the value
+# all the same, once.
+
+import "backend.omg" as be
+
+alloc LISTS := 1
+alloc BYTES := 2
+alloc DICTS := 4
+alloc TEXTS := 8
+alloc UNSURE := 16             # something else as well, and nobody knows what
+alloc EMPTY := 32              # [], which often stands there until there is something else
+
+alloc code := []
+alloc funcs := {}
+alloc info := {}
+alloc calls := {}              # proc -> [who calls it, instruction] of every call
+alloc by_name := {}            # method -> the same for x.method(...)
+alloc fields := {}             # field -> [who, the instruction that makes what is stored] of every store
+alloc globals := {}            # global variable -> the same
+alloc values := {}             # procs that are used as values: anybody can call them
+alloc items := {}              # variable or field, by its key -> the same for what is put into what it holds
+alloc inside := {}             # proc -> [variable -> instructions that store into it, its RETs]
+alloc known := {}              # what has been found out
+
+alloc MADE_BY := freeze({
+    BUILD_DICT: 4, PUSH_STR: 8, PUSH_INT: 0, PUSH_BOOL: 0, PUSH_NONE: 0, PUSH_FLOAT_BITS: 0,
+    SUB: 0, MUL: 0, DIV: 0, FLOOR_DIV: 0, MOD: 0, BAND: 0, BOR: 0, BXOR: 0, SHL: 0, SHR: 0, NEG: 0, NOT: 0,
+    EQ: 0, NE: 0, LT: 0, LE: 0, GT: 0, GE: 0, AND: 0, OR: 0, TRUTHY: 0, LNOT: 0
+})
+# The builtins that are not here give nothing that has an index, or nobody
+# knows what.
+alloc BUILTINS := freeze({
+    list_repeat: 1, dict_keys: 1, read_dir: 1, dns_lookup: 1, signals_seen: 1,
+    bytes_repeat: 2, to_bytes: 2, string_bytes: 2, random_bytes: 2, stdin_read_bytes: 2, value_to_bytes: 2,
+    tcp_read: 2, pty_read: 2, file_read: 2 + 8,
+    file_info: 4, disk_space: 4,
+    chr: 8, hex: 8, binary: 8, bytes_to_string: 8, type_of: 8, list_join: 8, read_file: 8, env_get: 8, link_target: 8,
+    length: 0, ascii: 0, str_find: 0, int: 0, float: 0, float_bits: 0, bits_to_float: 0, abs: 0, floor: 0, ceil: 0,
+    round: 0, sqrt: 0, log: 0, sin: 0, cos: 0, tan: 0, pow: 0, has_key: 0, file_exists: 0, is_dir: 0, file_size: 0,
+    time_ms: 0, time_us: 0, clock_ms: 0, clock_us: 0
+})
+alloc NOTED := freeze({
+    CALL: 1, TCALL: 1, CALL_METHOD: 1, STORE_ATTR: 1, BUILD_DICT: 1, STORE_INDEX: 1, STORE: 1, STORE_LOCAL: 1, LOAD: 1, BUILTIN: 1
+})
+
+proc note(where, name, who, i) {
+    if has_key(where, name) {
+        append(where[name], [who, i])
+    } else {
+        where[name] := [[who, i]]
+    }
+}
+
+proc is_local(who, name) {
+    return who != "" and (has_key(info[who]["locals"], name) or name in info[who]["params"] or name in info[who]["captured_list"])
+}
+
+# Take in a program: its instructions, its procs and what
+# be.analyze_all_functions says about them. Its first `main_end`
+# instructions are those that are in no proc.
+proc start(program, procs, about, main_end) {
+    code := program
+    funcs := procs
+    info := about
+    calls := {}
+    by_name := {}
+    fields := {}
+    globals := {}
+    values := {}
+    items := {}
+    inside := {}
+    known := {}
+    go_through("", 0, main_end)
+    for name in dict_keys(funcs) { go_through(name, info[name]["body_start"], info[name]["body_end"]) }
+}
+
+proc go_through(who, lo, hi) {
+    alloc i := lo
+    loop i < hi {
+        alloc op := code[i][0]
+        if has_key(NOTED, op) == false {
+            i := i + 1
+            continue
+        }
+        alloc arg := code[i][1]
+        if op == "LOAD" {
+            # The methods of a class are put into it, and called by name.
+            if has_key(funcs, arg) and (i + 1 >= hi or code[i + 1][0] != "STORE_ATTR") { values[arg] := true }
+        } elif op == "STORE" or op == "STORE_LOCAL" {
+            if is_local(who, arg) == false { note(globals, arg, who, maker(i, 0)) }
+        } elif op == "CALL" or op == "TCALL" {
+            note(calls, arg, who, i)
+        } elif op == "CALL_METHOD" {
+            note(by_name, arg[0], who, i)
+        } elif op == "STORE_ATTR" {
+            note(fields, arg, who, maker(i, 0))
+        } elif op == "STORE_INDEX" {
+            alloc all := makers(i, 3)
+            if length(all) > 1 and code[all[1]][0] == "PUSH_STR" { note(fields, code[all[1]][1], who, all[0]) }
+            if length(all) > 2 { note_item(who, all[2], all[0]) }
+        } elif op == "BUILTIN" {
+            if arg[0] == "append" {
+                alloc all := makers(i, 2)
+                if length(all) > 1 { note_item(who, all[1], all[0]) }
+            }
+        } else {
+            alloc all := makers(i, 2 * arg)
+            alloc k := 1
+            loop k < length(all) {
+                if code[all[k]][0] == "PUSH_STR" { note(fields, code[all[k]][1], who, all[k - 1]) }
+                k := k + 2
+            }
+        }
+        i := i + 1
+    }
+}
+
+# What instruction `made` leaves is put into what `where` leaves.
+proc note_item(who, where, made) {
+    alloc key := key_of(who, where)
+    if key != "" { note(items, key, who, made) }
+}
+
+# The name in `items` and `known` of the variable or the field that
+# instruction i reads, or "".
+proc key_of(who, i) {
+    alloc op := code[i][0]
+    if op == "LOAD" { return (is_local(who, code[i][1]) ? who : "") + "=" + code[i][1] }
+    return op == "ATTR" ? "." + code[i][1] : ""
+}
+
+# The instructions that make the uppermost n operands of instruction i, the
+# uppermost first. Fewer when one of them is made in more than one way.
+proc makers(i, n) {
+    alloc found := []
+    alloc under := 0           # how many values are over the next one asked for
+    loop i > 0 and length(found) < n {
+        i := i - 1
+        alloc op := code[i][0]
+        alloc effect := false
+        if op == "TRUTHY" or op == "LNOT" {
+            effect := [1, 1]
+        } elif op != "NOP" {
+            effect := be.stack_effect(code[i], funcs)
+            if effect == false or (effect[1] == 0 and op != "STORE" and op != "STORE_LOCAL") { return found }
+        }
+        if effect != false {
+            if effect[1] == 1 {
+                if under == 0 {
+                    append(found, i)
+                } else {
+                    under := under - 1
+                }
+            }
+            under := under + effect[0]
+        }
+    }
+    return found
+}
+
+# The instruction that makes the operand with k others over it, or -1.
+proc maker(i, k) {
+    alloc all := makers(i, k + 1)
+    return length(all) > k ? all[k] : -1
+}
+
+# What the value that instruction i of the proc `who` leaves can be.
+proc of(who, i) {
+    if i < 0 { return UNSURE }
+    alloc op := code[i][0]
+    alloc arg := code[i][1]
+    if has_key(MADE_BY, op) { return MADE_BY[op] }
+    if op == "BUILD_LIST" { return arg == 0 ? EMPTY : LISTS }
+    if op == "LOAD" or op == "ATTR" {
+        # While it is being found out nothing is known about it, which is
+        # right: what comes back to it that way is what was there before.
+        alloc key := key_of(who, i)
+        if has_key(known, key) == false {
+            known[key] := 0
+            known[key] := of_all(sources_of(who, i))
+        }
+        return known[key]
+    }
+    if op == "INDEX" {
+        alloc all := makers(i, 2)
+        if length(all) > 0 and code[all[0]][0] == "PUSH_STR" { return of_field(code[all[0]][1]) }
+        return length(all) > 1 ? of_items(who, all[1]) : UNSURE
+    }
+    if op == "SLICE" { return of(who, maker(i, 2)) }
+    if op == "ADD" { return (of(who, maker(i, 0)) | of(who, maker(i, 1))) & (LISTS | BYTES | TEXTS | EMPTY) }
+    if op == "EXPECT" { return of(who, maker(i, 0)) }
+    if op == "CALL" { return of_result(arg) }
+    if op == "BUILTIN" {
+        if arg[0] == "freeze" { return of(who, maker(i, 0)) }
+        if has_key(BUILTINS, arg[0]) { return BUILTINS[arg[0]] }
+    }
+    return UNSURE
+}
+
+proc of_all(places) {
+    alloc all := 0
+    for place in places { all := all | of(place[0], place[1]) }
+    return all
+}
+
+# What can be in the list or dictionary that instruction i leaves.
+proc of_items(who, i) {
+    if i < 0 { return UNSURE }
+    alloc op := code[i][0]
+    alloc arg := code[i][1]
+    if op == "BUILD_LIST" or op == "BUILD_DICT" {
+        alloc all := 0
+        for k, made in makers(i, op == "BUILD_LIST" ? arg : 2 * arg) {
+            if op == "BUILD_LIST" or k % 2 == 0 { all := all | of(who, made) }
+        }
+        return all
+    }
+    if op == "SLICE" { return of_items(who, maker(i, 2)) }
+    if op == "ADD" { return of_items(who, maker(i, 0)) | of_items(who, maker(i, 1)) }
+    if op == "BUILTIN" and arg[0] == "list_repeat" { return of(who, maker(i, 1)) }
+    if op == "BUILTIN" and arg[0] == "freeze" { return of_items(who, maker(i, 0)) }
+    if op == "BUILTIN" and has_key(BUILTINS, arg[0]) and BUILTINS[arg[0]] == BYTES { return 0 }
+    alloc name := key_of(who, i)
+    if name == "" { return op == "PUSH_NONE" ? 0 : UNSURE }
+    alloc key := name + "[]"
+    if has_key(known, key) == false {
+        known[key] := 0
+        alloc all := has_key(items, name) ? of_all(items[name]) : 0
+        for place in sources_of(who, i) { all := all | of_items(place[0], place[1]) }
+        known[key] := all
+    }
+    return known[key]
+}
+
+# Everything that the variable or the field that instruction i reads can have
+# been given: [who, the instruction that makes it], -1 for what is not known.
+proc sources_of(who, i) {
+    alloc name := code[i][1]
+    if code[i][0] == "ATTR" { return has_key(fields, name) ? fields[name] : [["", -1]] }
+    if is_local(who, name) == false { return has_key(globals, name) ? globals[name] : [["", -1]] }
+    alloc about := info[who]
+    # Other procs store into it too.
+    if has_key(about["boxed_set"], name) { return [["", -1]] }
+    alloc stores := look_inside(who)[0]
+    alloc all := has_key(stores, name) ? stores[name] : []
+    return name in about["params"] ? all + passed_for(who, about["params"], name) : all
+}
+
+proc of_field(name) {
+    alloc key := "." + name
+    if has_key(known, key) == false {
+        known[key] := 0
+        known[key] := has_key(fields, name) ? of_all(fields[name]) : UNSURE
+    }
+    return known[key]
+}
+
+proc look_inside(who) {
+    if has_key(inside, who) == false {
+        alloc stores := {}
+        alloc results := []
+        alloc i := info[who]["body_start"]
+        loop i < info[who]["body_end"] {
+            alloc op := code[i][0]
+            if op == "STORE" or op == "STORE_LOCAL" {
+                note(stores, code[i][1], who, maker(i, 0))
+            } elif op == "RET" {
+                append(results, [who, maker(i, 0)])
+            }
+            i := i + 1
+        }
+        inside[who] := [stores, results]
+    }
+    return inside[who]
+}
+
+proc of_result(name) {
+    alloc key := name + "()"
+    if has_key(known, key) == false {
+        known[key] := 0
+        known[key] := has_key(info, name) ? of_all(look_inside(name)[1]) : UNSURE
+    }
+    return known[key]
+}
+
+# What the callers of a proc pass for one of its parameters, as sources_of
+# gives it.
+proc passed_for(who, params, name) {
+    if has_key(values, who) { return [["", -1]] }
+    alloc k := 0               # how many are pushed after it
+    loop params[length(params) - 1 - k] != name { k := k + 1 }
+    alloc all := []
+    if has_key(calls, who) {
+        for place in calls[who] { append(all, [place[0], maker(place[1], k)]) }
+    }
+    # A method. Whose object it is that has a method of this name is not
+    # known, so all calls of the name count.
+    if be.hidden_params(who) == 1 and k < length(params) - 1 {
+        alloc method := be.strip_mod_prefix(who)
+        method := method == false ? who : method
+        method := method[str_find(method, "$", str_find(method, "$") + 1) + 1:]
+        if has_key(by_name, method) {
+            for place in by_name[method] {
+                if code[place[1]][1][1] == length(params) - 1 { append(all, [place[0], maker(place[1], k)]) }
+            }
+        }
+    }
+    return length(all) == 0 ? [["", -1]] : all
+}
