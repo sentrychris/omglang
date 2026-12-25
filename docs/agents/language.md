@@ -278,6 +278,10 @@ Bool against an Int and raises TypeError.
 - `/` always gives a Float (`10 / 5` is `2.0`). `//` and `%` floor
   (`-7 // 2` is `-4`, `-7 % 3` is `2`, the sign follows the divisor).
   On Floats they give Floats (`7.5 // 2` is `3.0`).
+- `%` and `//` on Floats are exact: `x % y` is what is left of `x`, with
+  the sign of `y`, rounded once if at all, and `x // y` how often `y`
+  goes into it as a whole Float. `7.3 % 0.1` is `0.09999999999999942`
+  and `7.3 // 0.1` is `72.0`, although `7.3 / 0.1` rounds to `73.0`.
 - Division or modulo by zero, Int or Float, raises ZeroDivisionError.
 - Signed 64-bit Int overflow on `+`, `-`, `*`, unary `-`, `abs`, `//`
   (`INT64_MIN // -1`) and `pow` raises ValueError on all four back
