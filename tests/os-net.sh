@@ -597,14 +597,14 @@ osn_said() { grep -c -- "^\[TERM\] $1" "$OSN_LOG"; }
 
 # The same executable, here and there. Not every Linux has IPv6: what one that has
 # it says (6.8) is in usys6.expected, and must be true here as well if it can be.
-(ulimit -n 64; timeout 20 "$OSN_W/usys" > "$OSN_W/usys.linux" 2>&1)
+(timeout 20 "$OSN_W/usys" > "$OSN_W/usys.linux" 2>&1)
 assert_eq "every system call for sockets gives what it gives on Linux" "$(cat "$OSN_W/usys.linux")" \
     "$(sed -n 's/^\[TERM\] sys /sys /p' "$OSN_LOG" | tr -d '\r' | sed '/^sys done/q')"
 osn_six=$(cat tests/os-net/usys6.expected)
 assert_eq "and with IPv6" "$osn_six" \
     "$(sed -n 's/^\[TERM\] sys /sys /p' "$OSN_LOG" | tr -d '\r' | sed '1,/^sys done/d')"
 if grep -q '^0*1 .* lo$' /proc/net/if_inet6 2>/dev/null; then
-    assert_eq "which is what this computer says too" "$osn_six" "$(ulimit -n 64; timeout 20 "$OSN_W/usys" 6 2>&1)"
+    assert_eq "which is what this computer says too" "$osn_six" "$(timeout 20 "$OSN_W/usys" 6 2>&1)"
 fi
 assert_eq "messages, time limits and options of sockets are as on Linux" "$(cat tests/os-net/umsg.expected)" \
     "$(sed -n 's/^\[TERM\] msg /msg /p' "$OSN_LOG" | tr -d '\r' | sed '/^msg done/q')"
