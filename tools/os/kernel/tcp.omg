@@ -75,7 +75,8 @@ alloc TK_CWND           := 472
 alloc TK_SSTHRESH       := 480
 alloc TK_DUPACKS        := 488
 alloc TK_RECOVER        := 496             # in fast recovery up to here, or -1
-alloc TK_ISS            := 504             # the last field: SK_SIZE is 512
+alloc TK_ISS            := 504
+alloc TK_CALLED         := 512             # 1: has had its connection. SK_SIZE is 520
 
 alloc TCP_PARTS         := 4
 
@@ -247,22 +248,25 @@ proc tcp_new() {
     return sk
 }
 
-# The buffers come only when the other side has shown that it is there.
-proc tcp_buffers(sk) {
-    if tk(sk, TK_TX_BUF) == 0 {
-        tk_set(sk, TK_TX_BUF, kmalloc(TCP_TX_SIZE))
+# A connection has buffers only while there is data in them, so that a hundred
+# quiet ones cost next to nothing. `buf` is TK_TX_BUF or TK_RX_BUF. Returns 0
+# when there is no memory.
+proc tcp_need_buffer(sk, buf, size) {
+    if tk(sk, buf) == 0 {
+        tk_set(sk, buf, kmalloc(size))
     }
-    if tk(sk, TK_RX_BUF) == 0 {
-        tk_set(sk, TK_RX_BUF, kmalloc(TCP_RX_SIZE))
-    }
-    return tk(sk, TK_TX_BUF) != 0 and tk(sk, TK_RX_BUF) != 0
+    return tk(sk, buf) != 0
+}
+
+proc tcp_drop_buffer(sk, buf) {
+    kfree(tk(sk, buf))
+    tk_set(sk, buf, 0)
+    return 0
 }
 
 proc tcp_free_buffers(sk) {
-    kfree(tk(sk, TK_TX_BUF))
-    kfree(tk(sk, TK_RX_BUF))
-    tk_set(sk, TK_TX_BUF, 0)
-    tk_set(sk, TK_RX_BUF, 0)
+    tcp_drop_buffer(sk, TK_TX_BUF)
+    tcp_drop_buffer(sk, TK_RX_BUF)
     tk_set(sk, TK_TX_LEN, 0)
     return 0
 }
@@ -288,8 +292,7 @@ proc tcp_end(sk, err) {
         return 0
     }
     # What has arrived can still be read.
-    kfree(tk(sk, TK_TX_BUF))
-    tk_set(sk, TK_TX_BUF, 0)
+    tcp_drop_buffer(sk, TK_TX_BUF)
     tk_set(sk, TK_TX_LEN, 0)
     return 0
 }
@@ -761,6 +764,9 @@ proc tcp_on_ack(sk) {
     alloc bytes := min2(acked, tk(sk, TK_TX_LEN))
     tk_set(sk, TK_TX_START, (tk(sk, TK_TX_START) + bytes) & (TCP_TX_SIZE - 1))
     tk_set(sk, TK_TX_LEN, tk(sk, TK_TX_LEN) - bytes)
+    if tk(sk, TK_TX_LEN) == 0 {
+        tcp_drop_buffer(sk, TK_TX_BUF)
+    }
     una := sg_ack
     tk_set(sk, TK_SND_UNA, una)
     if seq_diff(tk(sk, TK_SND_NXT), una) < 0 {
@@ -899,6 +905,11 @@ proc tcp_on_data(sk) {
     }
     len := min2(len, tcp_room(sk) - off)
     if len > 0 {
+        if tcp_need_buffer(sk, TK_RX_BUF, TCP_RX_SIZE) == 0 {
+            len := 0                        # it will be sent again
+        }
+    }
+    if len > 0 {
         if off == 0 or tcp_note_part(sk, seq_add(nxt, off), seq_add(nxt, off + len)) != 0 {
             ring_put(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START) + tk(sk, TK_RX_LEN) + off, data, len)
         }
@@ -1016,6 +1027,7 @@ proc tcp_begin(sk, state) {
     tk_set(sk, TK_SND_NXT, seq_add(iss, 1))
     tk_set(sk, TK_SND_MAX, seq_add(iss, 1))
     tk_set(sk, TK_STATE, state)
+    tk_set(sk, TK_CALLED, 1)
     tk_set(sk, TK_RTT_FROM, pit_ticks)
     tk_set(sk, TK_RTX_TRIES, 0)
     tk_set(sk, TK_RTO, TCP_RTO_FIRST)
@@ -1101,10 +1113,6 @@ proc tcp_on_syn_sent(sk) {
         # Both sides called each other at the same moment.
         tk_set(sk, TK_STATE, TS_SYN_RCVD)
         return tcp_send_syn(sk)
-    }
-    if tcp_buffers(sk) == 0 {
-        tcp_reset(sk)
-        return tcp_end(sk, NET_ENOMEM)
     }
     tk_set(sk, TK_SND_UNA, sg_ack)
     tcp_open_established(sk)
@@ -1257,10 +1265,6 @@ proc tcp_on_segment(sk) {
         if sg_ack != tk(sk, TK_SND_NXT) {
             return tcp_refuse()
         }
-        if tcp_buffers(sk) == 0 {
-            tcp_reset(sk)
-            return tcp_end(sk, NET_ENOMEM)
-        }
         tk_set(sk, TK_SND_UNA, sg_ack)
         tk_set(sk, TK_SND_WND, sg_window << tk(sk, TK_SND_SCALE))
         tk_set(sk, TK_SND_WND_MAX, tk(sk, TK_SND_WND))
@@ -1370,7 +1374,7 @@ proc stream_listen(sk, backlog) {
     alloc r := 0
     net_acquire()
     alloc st := tk(sk, TK_STATE)
-    if (st != TS_CLOSED and st != TS_LISTEN) or tk(sk, SK_LPORT) == 0 or tk(sk, TK_RX_BUF) != 0 {
+    if (st != TS_CLOSED and st != TS_LISTEN) or tk(sk, SK_LPORT) == 0 or tk(sk, TK_CALLED) != 0 {
         r := NET_EINVAL
     } else {
         tk_set(sk, TK_BACKLOG, min2(max2(backlog, 1), 32))
@@ -1431,7 +1435,7 @@ proc stream_connect(sk, ip, port, ticks) {
     net_acquire()
     alloc r := 0
     alloc st := tk(sk, TK_STATE)
-    if st == TS_CLOSED and tk(sk, TK_RX_BUF) != 0 {
+    if st == TS_CLOSED and tk(sk, TK_CALLED) != 0 {
         r := NET_EISCONN                    # it has had its connection
     } elif st == TS_CLOSED {
         alloc lip := tk(sk, TK_LIP)
@@ -1502,6 +1506,9 @@ proc stream_send(sk, data, len, ticks) {
             } else {
                 alloc used := tk(sk, TK_TX_LEN)
                 r := min2(len, TCP_TX_SIZE - used)
+                if r > 0 and tcp_need_buffer(sk, TK_TX_BUF, TCP_TX_SIZE) == 0 {
+                    r := NET_ENOMEM
+                }
                 if r > 0 {
                     ring_put(tk(sk, TK_TX_BUF), TCP_TX_SIZE, tk(sk, TK_TX_START) + used, data, r)
                     tk_set(sk, TK_TX_LEN, used + r)
@@ -1544,6 +1551,9 @@ proc stream_recv(sk, buf, max, ticks) {
             ring_get(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START), buf, r)
             tk_set(sk, TK_RX_START, (tk(sk, TK_RX_START) + r) & (TCP_RX_SIZE - 1))
             tk_set(sk, TK_RX_LEN, have - r)
+            if have == r and tk(sk, TK_GAPS) == 0 {
+                tcp_drop_buffer(sk, TK_RX_BUF)
+            }
             # Tell the other side when a good deal of room has come free.
             if st == TS_ESTABLISHED or st == TS_FIN_WAIT1 or st == TS_FIN_WAIT2 {
                 alloc told := seq_diff(tk(sk, TK_RCV_ADV), tk(sk, TK_RCV_NXT))
@@ -1559,7 +1569,7 @@ proc stream_recv(sk, buf, max, ticks) {
         } elif st == TS_CLOSED or st == TS_LISTEN {
             r := tcp_take_error(sk)
             if r == 0 {
-                if tk(sk, TK_RX_BUF) != 0 {
+                if tk(sk, TK_CALLED) != 0 {
                     end := 1                # there was a connection, and it is over
                 } else {
                     r := NET_ENOTCONN
@@ -1596,7 +1606,7 @@ proc stream_poll(sk) {
         }
     } else {
         # Nothing more will come in, and nothing more can go out.
-        alloc no_in := tk(sk, TK_EOF) != 0 or (st == TS_CLOSED and tk(sk, TK_RX_BUF) != 0)
+        alloc no_in := tk(sk, TK_EOF) != 0 or (st == TS_CLOSED and tk(sk, TK_CALLED) != 0)
         alloc no_out := tk(sk, TK_FIN) != 0 or st == TS_CLOSED
         if tk(sk, TK_RX_LEN) > 0 or no_in {
             r := 1
