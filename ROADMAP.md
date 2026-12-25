@@ -77,7 +77,7 @@ test reads pages that OMG OS serves. The first was not tried.*
 - UEFI, SATA and NVMe disks, USB input, every core, all the memory.
 - **Done when** someone has booted it on hardware and written down which.
 
-*Items: K8, K27, T9. Done: K4, K6, K10, K13, K15, K22, K23, K25, all of it
+*Items: K27, T9. Done: K4, K6, K8, K10, K13, K15, K22, K23, K25, all of it
 seen in QEMU only. T9 needs a person with a machine.*
 
 ### 7. Something people can install
