@@ -299,8 +299,7 @@ One self-contained module. Entry point
   `GT`, `GE`), `sqrt` (`SQRTSD`), and `int(float)` (`CVTTSD2SI` with
   range/NaN guard) execute inline using SSE2 scalar-double registers,
   with float-loop tracking (`mg_float_ranges`) avoiding unnecessary
-  deopts in float-heavy loops (giving a `4×–8×` speedup on float
-  workloads such as raytracing and math benchmarks). Non-finite/special
+  deopts in float-heavy loops. Non-finite/special
   cases and mixed types fall back cleanly to deferred runtime helpers.
 - Every proc is compiled twice (`mg_body` runs `mg_run` twice): a fast
   version that guesses Int operands and in-range Int indexes, and the
@@ -309,6 +308,33 @@ One self-contained module. Entry point
   only the careful version. `mg_opt := false` turns the fast version
   off, which is the first thing to try when a built program misbehaves
   and the VM does not.
+- **Variables of loops are in registers**, in the fast version only.
+  `mg_facts` maps a frame slot to `[slot, tag, register]`: what the
+  variable holds for certain, and where a copy of it is (-1: nowhere;
+  16 and up: xmm). A register is only ever a *copy*: every assignment
+  also goes to the frame, so the careful version, handlers, tracebacks
+  and unwinding need to know nothing about registers. RBX and R12 to R15
+  hold Ints, xmm10 to xmm15 Floats, xmm6 to xmm9 what an expression
+  leaves on the way (the entry kind `VK_XMM`). Raw-mode code keeps all of
+  them; a call of managed code keeps none (`mg_lose_regs`).
+  - `mg_choose_homes` gives them out at the head of a loop, by how often
+    the loop uses each variable (`mg_count_uses`, inner loops weigh 8
+    times as much). `mg_heads` is what the head may rely on; every jump
+    back tests and loads what is missing (`mg_back_checks`), and a jump
+    into the loop goes to a place in front of it that does the same.
+  - `mg_guess_kinds` guesses for a whole proc what is a Float and what
+    an Int: forward from constants and operations, then backward from
+    what a value is used for. A guess may be wrong; it is tested where
+    it is used and costs a detour through the careful version.
+  - `mg_arith` and `mg_float_arith` compute straight into the register
+    of a variable when the next instruction stores there; they do that
+    store as well and set `mg_stored`, so `mg_run` skips it.
+- **A place remembers where it found a field.** `a.b`, `a.b := v`,
+  `a["b"]` and `a.b()` each have a word of their own (`mg_site`) with the
+  number of the entry the name was in last time. The next time that entry
+  is looked at first, and the name is compared by its address.
+- **Division by a constant** is a multiplication and a shift
+  (`mg_div_const`, and `rw_div_magic` in raw mode).
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
   `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
 - Output is position independent with no relocations; 64 MiB stack.
