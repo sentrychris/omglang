@@ -963,6 +963,7 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
 | `std/cli` | Declarative CLI parser `make_parser` (`--long`, `-s`, bundled `-vf`, `--no-flag`, typed `"str"`/`"int"`/`"float"`, `--`, auto `-h`/`--help`) |
 | `std/process` | Run programs and pipelines: `run(argv, options)`, `pipeline(commands, options)` with `input`, `timeout_ms`, and the output and exit codes as the result |
+| `std/workers` | `map(work, items)`: the same work for many items, spread over the processors, with the results in order |
 | `std/heap` | Binary heap & priority queue `make_heap` / `make_min_heap` / `make_max_heap`, O(N log N) `heap_sort`, O(N log k) `nlargest` / `nsmallest` |
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make` / `from_list` with `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` (IPv6, userinfo, ports) |
@@ -1028,6 +1029,8 @@ Always available, no import needed.
 | `list_repeat(item, n)`         | a new list holding `item` `n` times                   |
 | `bytes_repeat(value, n)`       | a new byte list holding `value` (0–255) `n` times     |
 | `to_bytes(x)`                  | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
+| `value_to_bytes(v)`            | any value as a byte list, to send or keep it; objects need `value_to_bytes(v, [Class, ...])` |
+| `bytes_to_value(b)`            | the value again; `bytes_to_value(b, [Class, ...])` with the same classes |
 | `bytes_copy(src, from, dst, to, count)` | copy `count` bytes of byte list `src`, from index `from`, into byte list `dst` at index `to` |
 | **File I/O**                   |                                                       |
 | `read_file(path)`              | read a whole text file as a string (raises `ModuleImportError` if missing) |
@@ -1071,6 +1074,7 @@ Always available, no import needed.
 | `tcp_listen(host, port)`       | a listening TCP socket; with the host `"unix:<path>"`, one that is a file on this machine |
 | `tcp_accept(listener)`         | the next connection to it                             |
 | `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then |
+| `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not on Windows |
 | `tcp_read(h, max)`             | up to `max` bytes as a byte list; empty once the other side has closed |
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
 | `tcp_close(h)`                 | close a socket                                        |

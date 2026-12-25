@@ -85,6 +85,7 @@ optional):
 - Math, paths, testing, CLI: `std/math`, `std/path`, `std/test`,
   `std/cli`
 - Other programs: `std/process`
+- The same work for many items, on all processors: `std/workers`
 - Data formats & crypto: `std/json`, `std/toml`, `std/csv`, `std/url`,
   `std/regex`, `std/bytes`, `std/crypto`
 

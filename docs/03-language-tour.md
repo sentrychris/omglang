@@ -593,6 +593,7 @@ pure OMG under [`std/`](../std/). Import any module with
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints) |
 | `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run other programs, feed them, and keep what they print ([Starting programs](#starting-programs)) |
+| `std/workers` | `map(work, items)`: the same work for many items, on all processors ([below](#work-on-several-processors)) |
 
 See [`examples/stdlib_tour.omg`](../examples/stdlib_tour.omg) for a
 pipeline combining `toml`, `cli`, `regex`, `set`, `heap`, `url`,
@@ -626,7 +627,8 @@ surrogates), `ascii(s)`, `str_find(s, sub)` or `str_find(s, sub, start)`
 `bytes_repeat(value, n)` (a byte list of `n` times `value`),
 `to_bytes(x)` (a new byte list from a list, a string or a byte list),
 `bytes_copy(src, from, dst, to, count)` (a run of bytes from one byte
-list into another)
+list into another), `value_to_bytes(v)` and `bytes_to_value(b)` (any
+value as bytes, and back; `value_to_bytes(v, [Class])` for objects)
 
 **File I/O**
 `read_file(path)` (returns string),
@@ -665,6 +667,7 @@ exit code 1.)
 **Networking**
 `tcp_listen(host, port)`, `tcp_accept(listener)`, `tcp_connect(host, port)`
 and `tcp_connect(host, port, ms)` (waits no longer than `ms`),
+`tcp_pair()` (two sockets connected with each other, for `fork`),
 `tcp_read(h, max)` (a byte list; empty once the other side has closed),
 `tcp_write(h, data)` and `tcp_write(h, data, offset)` (return the bytes
 sent), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`),
@@ -823,6 +826,44 @@ and the rest of the environment are yours to set, with `env`.
 A pipe holds only so much. A program that writes a lot to one pipe while
 nobody empties the other waits for ever, so when both are in use wait
 for either with `tcp_poll`, or leave it to `std/process`.
+
+## Work on several processors
+
+A program uses one processor. When the same work is to be done for many
+items, `std/workers` spreads it over all of them:
+
+```omg
+;;;omg
+import "std/workers" as workers
+
+proc primes_below(n) {
+    alloc found := 0
+    for k in 2..n {
+        alloc d := 2
+        loop d * d <= k and k % d != 0 { d += 1 }
+        if d * d > k { found += 1 }
+    }
+    return found
+}
+emit workers.map(primes_below, [10000, 20000, 30000, 40000])
+```
+
+It gives what `[primes_below(n) for n in ...]` gives, in the same order.
+The work is done by copies of the program, which see everything it has at
+that moment. What `work` changes, it changes in its copy; only what it
+returns comes back. That can be anything but a proc; for objects, name
+their classes: `workers.map_with(work, items, {classes: [Point]})`. An
+error in `work` is an error of `map`, which names the item.
+
+It is worth it when the work takes longer than starting the copies, which
+is about half a millisecond for four. On Windows and in JavaScript
+programs cannot copy themselves, and the work is done one item after the
+other.
+
+The copies send their results with `value_to_bytes(v)`, which makes a
+byte list of any value, and `bytes_to_value(b)`, which gives the value
+again. Both are there for programs too: to keep a value in a file, or to
+send it to another program.
 
 ## CLI args
 

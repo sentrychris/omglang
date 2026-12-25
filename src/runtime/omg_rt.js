@@ -118,6 +118,142 @@ function omg_to_bytes(x) {
     return new OmgBytes(a, x.length);
 }
 
+// === Values as bytes =======================================================
+//
+// value_to_bytes and bytes_to_value. The format is described in
+// src/runtime/x64/builtins.omg; it is the same on every back end.
+
+const _OMG_PK_DEPTH = 1000;
+
+function _omg_pk_known(v) {
+    if (v === undefined) return [];
+    if (!Array.isArray(v) || !v.every(omg_is_dict)) {
+        omg_panic('TypeError', 'the second argument is a list of classes');
+    }
+    return v;
+}
+
+function omg_value_to_bytes(value, classes) {
+    const known = _omg_pk_known(classes);
+    let a = new Uint8Array(64), n = 0;
+    const text = new TextEncoder();
+    function room(k) {
+        if (n + k <= a.length) return;
+        const na = new Uint8Array(Math.max(a.length * 2, n + k));
+        na.set(a);
+        a = na;
+    }
+    function byte(c) { room(1); a[n++] = c; }
+    function num(u) {                       // a Number, or a BigInt when it may be large
+        if (typeof u === 'bigint') {
+            for (; u > 0xffffffffn; u >>= 7n) byte(Number(u & 127n) | 128);
+            u = Number(u);
+        }
+        for (; u > 127; u = Math.floor(u / 128)) byte((u % 128) | 128);
+        byte(u);
+    }
+    function bytes(b, k) { num(k); room(k); a.set(b.subarray(0, k), n); n += k; }
+    function str(s) { const b = text.encode(s); bytes(b, b.length); }
+    function put(v, depth) {
+        if (v === null || v === undefined) return byte(0);
+        if (typeof v === 'boolean') return byte(v ? 2 : 1);
+        if (typeof v === 'bigint') { byte(3); return num(v < 0n ? (-1n - v) * 2n + 1n : v * 2n); }
+        if (typeof v === 'number') {
+            byte(4);
+            room(8);
+            new DataView(a.buffer).setFloat64(n, v, true);
+            n += 8;
+            return;
+        }
+        if (typeof v === 'string') { byte(5); return str(v); }
+        if (v instanceof OmgBytes) { byte(7); return bytes(v.a, v.n); }
+        const place = known.indexOf(v);
+        if (place >= 0) { byte(10); return num(place); }
+        if (!Array.isArray(v) && !omg_is_dict(v)) {
+            omg_panic('TypeError', 'value_to_bytes: a proc cannot be bytes, nor a class or an object of one that is not among the second argument');
+        }
+        if (depth === _OMG_PK_DEPTH) {
+            omg_panic('ValueError', 'value_to_bytes: more than 1000 lists and dicts in each other, or one that contains itself');
+        }
+        if (Array.isArray(v)) {
+            byte(6);
+            num(v.length);
+            for (const x of v) put(x, depth + 1);
+            return;
+        }
+        byte(v.__omg_frozen ? 9 : 8);
+        num(v.size);
+        for (const [k, x] of v) { str(k); put(x, depth + 1); }
+    }
+    put(value, 0);
+    return new OmgBytes(a, n);
+}
+
+function omg_bytes_to_value(v, classes) {
+    const known = _omg_pk_known(classes);
+    if (!Array.isArray(v) && !(v instanceof OmgBytes)) omg_panic('TypeError', 'bytes_to_value() expects a byte list');
+    const b = v instanceof OmgBytes ? v : omg_to_bytes(v);
+    const a = b.a, end = b.n, text = new TextDecoder('utf-8', { ignoreBOM: true });
+    let at = 0;
+    function broken() { omg_panic('ValueError', 'bytes_to_value: these are not the bytes of a value'); }
+    function num() {                        // a Number, or a BigInt when it is large
+        let u = 0;
+        for (let i = 0; i < 7 && at < end; i++) {
+            const c = a[at++];
+            u += (c & 127) * 2 ** (7 * i);
+            if (c < 128) return u;
+        }
+        u = BigInt(u);
+        for (let shift = 49n; shift < 64n && at < end; shift += 7n) {
+            const c = a[at++];
+            if (shift === 63n && c > 1) break;
+            u |= BigInt(c & 127) << shift;
+            if (c < 128) return u;
+        }
+        return broken();
+    }
+    function len() {
+        const n = num();
+        if (n > end - at) broken();
+        return Number(n);
+    }
+    function str() { const n = len(); at += n; return text.decode(a.subarray(at - n, at)); }
+    function get(depth) {
+        const what = at < end ? a[at++] : 255;
+        if (what === 3) {
+            const u = num();
+            if (typeof u === 'number') return BigInt(u % 2 ? -1 - (u - 1) / 2 : u / 2);
+            return u & 1n ? -1n - (u >> 1n) : u >> 1n;
+        }
+        if (what === 5) return str();
+        if (what === 0) return null;
+        if (what === 1 || what === 2) return what === 2;
+        if (what === 4 && end - at >= 8) {
+            at += 8;
+            return new DataView(a.buffer, a.byteOffset).getFloat64(at - 8, true);
+        }
+        if (what === 7) { const n = len(); at += n; return new OmgBytes(a.slice(at - n, at), n); }
+        if (what === 10) {
+            const i = Number(num());
+            if (i < known.length) return known[i];
+        }
+        if ((what !== 6 && what !== 8 && what !== 9) || depth === _OMG_PK_DEPTH) broken();
+        let n = len();
+        if (what === 6) {
+            const l = [];
+            while (n-- > 0) l.push(get(depth + 1));
+            return l;
+        }
+        const d = new Map();
+        while (n-- > 0) { const k = str(); d.set(k, get(depth + 1)); }
+        if (what === 9) d.__omg_frozen = true;
+        return d;
+    }
+    const out = get(0);
+    if (at !== end) broken();
+    return out;
+}
+
 // === Coercion (mirror of omg_as_int / omg_as_double in omg_rt.h) ==========
 
 const OMG_I64_MIN = -9223372036854775808n;
@@ -1805,6 +1941,8 @@ const _omg_builtins = {
     pty_write: omg_pty_write,
     pty_close: omg_pty_close,
     pty_resize: omg_pty_resize,
+    value_to_bytes: omg_value_to_bytes,
+    bytes_to_value: omg_bytes_to_value,
     subprocess: omg_subprocess,
     process_start: omg_process_start,
     process_wait: omg_process_wait,
@@ -1816,6 +1954,7 @@ const _omg_builtins = {
     tcp_listen: omg_tcp_listen,
     tcp_accept: omg_tcp_accept,
     tcp_connect: omg_tcp_connect,
+    tcp_pair: omg_tcp_pair,
     tcp_read: omg_tcp_read,
     tcp_write: omg_tcp_write,
     tcp_close: omg_tcp_close,
@@ -1935,6 +2074,9 @@ function omg_tcp_listen(_host, _port) {
 }
 function omg_tcp_accept(_h) {
     omg_panic('RuntimeError', 'tcp_accept is not supported in the JS runtime');
+}
+function omg_tcp_pair() {
+    omg_panic('RuntimeError', 'tcp_pair is not supported in the JS runtime');
 }
 function omg_tcp_connect(_host, _port, _ms) {
     omg_panic('RuntimeError', 'tcp_connect is not supported in the JS runtime');
@@ -2121,7 +2263,7 @@ function omg_call_builtin(name, args) {
     return fn(...args);
 }
 _omg_builtins.call_builtin = omg_call_builtin;
-const _omg_builtins_spare = new Set(['binary', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_connect', 'tcp_write', 'umask']);
+const _omg_builtins_spare = new Set(['binary', 'bytes_to_value', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_connect', 'tcp_write', 'umask', 'value_to_bytes']);
 
 // === Closure helper =======================================================
 

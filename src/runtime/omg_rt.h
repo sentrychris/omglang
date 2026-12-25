@@ -4190,6 +4190,236 @@ static Value omg_builtin_stdin_readline(void) {
     return omg_str_take(buf, len);
 }
 
+/* === Values as bytes ===================================================
+ *
+ * value_to_bytes and bytes_to_value. The format is described in
+ * src/runtime/x64/builtins.omg; it is the same on every back end. */
+#define OMG_PK_DEPTH 1000
+enum { OMG_PK_OK, OMG_PK_PROC, OMG_PK_DEEP };
+
+typedef struct { unsigned char *p; size_t len, cap; } OmgPacked;
+
+static unsigned char *omg_pk_room(OmgPacked *b, size_t n) {
+    if (b->len + n > b->cap) {
+        while (b->len + n > b->cap) b->cap = b->cap ? b->cap * 2 : 64;
+        b->p = (unsigned char *)realloc(b->p, b->cap);
+        if (!b->p) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    return b->p + b->len;
+}
+
+static void omg_pk_byte(OmgPacked *b, int c) { *omg_pk_room(b, 1) = (unsigned char)c; b->len++; }
+
+static void omg_pk_num(OmgPacked *b, uint64_t u) {
+    unsigned char *p = omg_pk_room(b, 10);
+    for (; u > 127; u >>= 7) { *p++ = (unsigned char)(u | 128); b->len++; }
+    *p = (unsigned char)u;
+    b->len++;
+}
+
+static void omg_pk_text(OmgPacked *b, const void *p, size_t n) {
+    omg_pk_num(b, n);
+    if (n) memcpy(omg_pk_room(b, n), p, n);
+    b->len += n;
+}
+
+static int omg_pk_put(OmgPacked *b, Value v, const OmgList *known, int depth) {
+    switch (v.tag) {
+        case OMG_NONE: omg_pk_byte(b, 0); return OMG_PK_OK;
+        case OMG_BOOL: omg_pk_byte(b, v.v.b ? 2 : 1); return OMG_PK_OK;
+        case OMG_INT:
+            omg_pk_byte(b, 3);
+            omg_pk_num(b, v.v.i < 0 ? ((uint64_t)(-1 - v.v.i) << 1) | 1 : (uint64_t)v.v.i << 1);
+            return OMG_PK_OK;
+        case OMG_FLOAT: {
+            uint64_t bits;
+            memcpy(&bits, &v.v.f, 8);
+            omg_pk_byte(b, 4);
+            unsigned char *p = omg_pk_room(b, 8);
+            for (int i = 0; i < 8; i++) p[i] = (unsigned char)(bits >> (8 * i));
+            b->len += 8;
+            return OMG_PK_OK;
+        }
+        case OMG_STR:
+            omg_pk_byte(b, 5);
+            omg_pk_text(b, v.v.s->data, v.v.s->len);
+            return OMG_PK_OK;
+        case OMG_BYTES:
+            omg_pk_byte(b, 7);
+            omg_pk_text(b, v.v.y->data, (size_t)v.v.y->len);
+            return OMG_PK_OK;
+        case OMG_LIST:
+            if (depth == OMG_PK_DEPTH) return OMG_PK_DEEP;
+            omg_pk_byte(b, 6);
+            omg_pk_num(b, (uint64_t)v.v.l->len);
+            for (int i = 0; i < v.v.l->len; i++) {
+                int r = omg_pk_put(b, v.v.l->items[i], known, depth + 1);
+                if (r) return r;
+            }
+            return OMG_PK_OK;
+        case OMG_DICT:
+            for (int i = 0; known && i < known->len; i++) {
+                if (known->items[i].v.d == v.v.d) {
+                    omg_pk_byte(b, 10);
+                    omg_pk_num(b, (uint64_t)i);
+                    return OMG_PK_OK;
+                }
+            }
+            if (depth == OMG_PK_DEPTH) return OMG_PK_DEEP;
+            omg_pk_byte(b, v.v.d->frozen ? 9 : 8);
+            omg_pk_num(b, (uint64_t)v.v.d->len);
+            for (int i = 0; i < v.v.d->used; i++) {
+                OmgDictEntry *e = &v.v.d->entries[i];
+                if (!e->key) continue;
+                omg_pk_text(b, e->key, e->klen);
+                int r = omg_pk_put(b, e->val, known, depth + 1);
+                if (r) return r;
+            }
+            return OMG_PK_OK;
+        default: return OMG_PK_PROC;
+    }
+}
+
+/* The list of dicts that both sides have. */
+static const OmgList *omg_pk_known(Value v) {
+    if (v.tag != OMG_LIST) omg_panic("TypeError", "the second argument is a list of classes");
+    for (int i = 0; i < v.v.l->len; i++) {
+        if (v.v.l->items[i].tag != OMG_DICT) omg_panic("TypeError", "the second argument is a list of classes");
+    }
+    return v.v.l;
+}
+
+static Value omg_pk_make(Value v, const OmgList *known) {
+    OmgPacked b = { NULL, 0, 0 };
+    int r = omg_pk_put(&b, v, known, 0);
+    if (r == OMG_PK_OK && b.len > INT32_MAX) {
+        free(b.p);
+        omg_panic("ValueError", "value_to_bytes: more than 2 GB");
+    }
+    if (r != OMG_PK_OK) {
+        free(b.p);
+        if (r == OMG_PK_DEEP) {
+            omg_panic("ValueError", "value_to_bytes: more than 1000 lists and dicts in each other, or one that contains itself");
+        }
+        omg_panic("TypeError", "value_to_bytes: a proc cannot be bytes, nor a class or an object of one that is not among the second argument");
+    }
+    Value out;
+    out.tag = OMG_BYTES;
+    out.v.y = omg_bytes_alloc(0);
+    out.v.y->data = b.p;
+    out.v.y->len = (int)b.len;
+    out.v.y->cap = b.cap > INT32_MAX ? INT32_MAX : (int)b.cap;
+    return out;
+}
+
+static Value omg_builtin_value_to_bytes(Value v) { return omg_pk_make(v, NULL); }
+static Value omg_builtin_value_to_bytes2(Value v, Value known) { return omg_pk_make(v, omg_pk_known(known)); }
+
+typedef struct { const unsigned char *p, *end; const OmgList *known; int broken; } OmgUnpack;
+
+/* A number; what is broken gives 0 and says so. */
+static uint64_t omg_pk_get_num(OmgUnpack *u) {
+    uint64_t n = 0;
+    for (int shift = 0; shift < 64 && u->p < u->end; shift += 7) {
+        unsigned char c = *u->p++;
+        if (shift == 63 && c > 1) break;
+        n |= (uint64_t)(c & 127) << shift;
+        if (c < 128) return n;
+    }
+    u->broken = 1;
+    return 0;
+}
+
+/* A length: no more than there are bytes left, since each item has one. */
+static size_t omg_pk_get_len(OmgUnpack *u) {
+    uint64_t n = omg_pk_get_num(u);
+    if (n > (uint64_t)(u->end - u->p)) { u->broken = 1; return 0; }
+    return (size_t)n;
+}
+
+static Value omg_pk_get(OmgUnpack *u, int depth) {
+    int what = u->p < u->end ? *u->p++ : 255;
+    Value out;
+    size_t n;
+    switch (what) {
+        case 0: return omg_none();
+        case 1: case 2: return omg_bool(what - 1);
+        case 3: {
+            uint64_t z = omg_pk_get_num(u);
+            return omg_int(z & 1 ? -1 - (int64_t)(z >> 1) : (int64_t)(z >> 1));
+        }
+        case 4: {
+            if (u->end - u->p < 8) break;
+            uint64_t bits = 0;
+            double f;
+            for (int i = 0; i < 8; i++) bits |= (uint64_t)*u->p++ << (8 * i);
+            memcpy(&f, &bits, 8);
+            return omg_float(f);
+        }
+        case 5:
+            n = omg_pk_get_len(u);
+            out = omg_str_n((const char *)u->p, n);
+            u->p += n;
+            return out;
+        case 7:
+            n = omg_pk_get_len(u);
+            out.tag = OMG_BYTES;
+            out.v.y = omg_bytes_alloc((int)n);
+            if (n) memcpy(out.v.y->data, u->p, n);
+            out.v.y->len = (int)n;
+            u->p += n;
+            return out;
+        case 10: {
+            uint64_t i = omg_pk_get_num(u);
+            if (!u->known || i >= (uint64_t)u->known->len) break;
+            out = u->known->items[i];
+            omg_inc(out);
+            return out;
+        }
+        case 6:
+            if (depth == OMG_PK_DEPTH) break;
+            n = omg_pk_get_len(u);
+            /* Not all of the room at once: the length is only what it says. */
+            out.tag = OMG_LIST;
+            out.v.l = omg_list_alloc((int)(n < 4096 ? n : 4096));
+            while (n-- > 0 && !u->broken) omg_list_push(out.v.l, omg_pk_get(u, depth + 1));
+            return out;
+        case 8: case 9:
+            if (depth == OMG_PK_DEPTH) break;
+            n = omg_pk_get_len(u);
+            out.tag = OMG_DICT;
+            out.v.d = omg_dict_alloc();
+            while (n-- > 0 && !u->broken) {
+                size_t size = omg_pk_get_len(u);
+                const char *key = (const char *)u->p;
+                u->p += size;
+                omg_dict_set_n(out.v.d, key, size, omg_pk_get(u, depth + 1));
+            }
+            out.v.d->frozen = what == 9;
+            return out;
+    }
+    u->broken = 1;
+    return omg_none();
+}
+
+static Value omg_pk_read(Value v, const OmgList *known) {
+    Value held = v;
+    if (v.tag == OMG_LIST) held = omg_builtin_to_bytes(v);     /* a plain list of bytes does as well */
+    else if (v.tag != OMG_BYTES) omg_panic("TypeError", "bytes_to_value() expects a byte list");
+    OmgUnpack u = { held.v.y->data, held.v.y->data + held.v.y->len, known, 0 };
+    Value out = omg_pk_get(&u, 0);
+    if (u.p != u.end) u.broken = 1;
+    if (v.tag == OMG_LIST) omg_dec(held);
+    if (u.broken) {
+        omg_dec(out);
+        omg_panic("ValueError", "bytes_to_value: these are not the bytes of a value");
+    }
+    return out;
+}
+
+static Value omg_builtin_bytes_to_value(Value v) { return omg_pk_read(v, NULL); }
+static Value omg_builtin_bytes_to_value2(Value v, Value known) { return omg_pk_read(v, omg_pk_known(known)); }
+
 /* stdin_read(): slurp all of stdin to EOF as a UTF-8 string. The
  * pipe-friendly counterpart to read_file() — `cat input | tool` works
  * once the tool calls stdin_read(). Returns the empty string when stdin
@@ -6151,6 +6381,28 @@ static Value omg_builtin_tcp_accept(Value h) {
     omg_sock_prepare(client_fd);
     if (e->local) return omg_local_socket(client_fd, OMG_H_CONN);
     return omg_int((int64_t)omg_tcp_alloc(client_fd, OMG_H_CONN));
+}
+
+/* tcp_pair(): two sockets that are connected with each other, for a
+ * program that forks. */
+static Value omg_builtin_tcp_pair(void) {
+#ifdef _WIN32
+    omg_panicf("ValueError", "tcp_pair: (os error %d)", ERROR_NOT_SUPPORTED);
+    return omg_none();
+#else
+    int both[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, both) != 0) {
+        omg_panicf("ValueError", "tcp_pair: %s (os error %d)", strerror(errno), errno);
+    }
+    Value out;
+    out.tag = OMG_LIST;
+    out.v.l = omg_list_alloc(2);
+    for (int i = 0; i < 2; i++) {
+        omg_no_inherit(both[i]);
+        omg_list_push(out.v.l, omg_int((int64_t)omg_tcp_alloc(both[i], OMG_H_CONN)));
+    }
+    return out;
+#endif
 }
 
 /* Milliseconds on a clock that nobody sets. */
@@ -8955,6 +9207,8 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "string_bytes") == 0)    return omg_builtin_string_bytes(a[0]);
         if (strcmp(n, "bytes_to_string") == 0) return omg_builtin_bytes_to_string(a[0]);
         if (strcmp(n, "to_bytes") == 0)        return omg_builtin_to_bytes(a[0]);
+        if (strcmp(n, "value_to_bytes") == 0)  return omg_builtin_value_to_bytes(a[0]);
+        if (strcmp(n, "bytes_to_value") == 0)  return omg_builtin_bytes_to_value(a[0]);
         if (strcmp(n, "float_bits") == 0)      return omg_builtin_float_bits(a[0]);
         if (strcmp(n, "bits_to_float") == 0)   return omg_builtin_bits_to_float(a[0]);
         if (strcmp(n, "file_read") == 0)       return omg_builtin_file_read(a[0]);
@@ -9040,6 +9294,8 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "call_builtin") == 0) return omg_call_builtin(a[0], a[1]);
         if (strcmp(n, "tcp_listen") == 0)  return omg_builtin_tcp_listen(a[0], a[1]);
         if (strcmp(n, "tcp_connect") == 0) return omg_builtin_tcp_connect(a[0], a[1]);
+        if (strcmp(n, "value_to_bytes") == 0) return omg_builtin_value_to_bytes2(a[0], a[1]);
+        if (strcmp(n, "bytes_to_value") == 0) return omg_builtin_bytes_to_value2(a[0], a[1]);
         if (strcmp(n, "make_link") == 0)   return omg_builtin_make_link(a[0], a[1]);
         if (strcmp(n, "file_set_mtime") == 0) return omg_builtin_file_set_mtime(a[0], a[1]);
         if (strcmp(n, "process_start") == 0) return omg_builtin_process_start(a[0], a[1]);

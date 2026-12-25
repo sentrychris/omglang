@@ -1,0 +1,142 @@
+;;;omg
+# The copies behind std/workers, where there are any (not on Windows).
+# Run by tests/process.sh, once for each way of running a program:
+#
+#   workers_test DIR COMMAND...
+
+import "std/workers" as workers
+
+alloc DIR := args[1]
+alloc COMMAND := args[2:]
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+}
+
+proc text_of(path) { return file_exists(path) ? read_file(path) : "" }
+
+proc note(path, text) {
+    alloc h := file_open(path, "a")
+    file_write(h, text)
+    file_close(h)
+}
+
+# How often something says true within 20 seconds: once is enough.
+proc soon(is_so) {
+    for i in 0..2000 {
+        if is_so() { return true }
+        sleep_ms(10)
+    }
+    return false
+}
+
+if length(args) > 1 and args[length(args) - 1] == "--long" {
+    # Two copies that say who they are and then take a while.
+    workers.map_with(proc(i) {
+        note(env_get("OMG_TEST_FILE") + i, "" + getpid())
+        sleep_ms(1000)
+        return i
+    }, [0, 1], {workers: 2})
+    exit(0)
+}
+
+proc test_copies() {
+    alloc pids := workers.map_with(proc(x) {
+        sleep_ms(30)
+        return getpid()
+    }, [i for i in 0..12], {workers: 3})
+    alloc seen := {}
+    for pid in pids { seen[pid] := true }
+    check("three copies did it", [length(seen), has_key(seen, getpid())], [3, false])
+    # What they change stays with them.
+    alloc shared := {n: 0}
+    workers.map_with(proc(x) { shared.n += 1 }, [1, 2, 3], {workers: 2})
+    check("nothing changed here", shared.n, 0)
+    check("one worker is this program", workers.map_with(proc(x) { return getpid() }, [1, 2], {workers: 1}), [getpid(), getpid()])
+}
+
+proc test_ends() {
+    alloc said := ""
+    alloc t := time_ms()
+    try {
+        workers.map_with(proc(i) {
+            if i == 1 { process_kill(getpid(), true) }
+            sleep_ms(i == 0 ? 60000 : 1)
+            return i
+        }, [0, 1], {workers: 2})
+    } except e { said := e }
+    check("a copy that ends early is an error", said, "RuntimeError: items 1 to 1: the copy that had them ended")
+    check("and nobody waits for the others", time_ms() - t < 20000, true)
+    # A result that comes after an error is not waited for either.
+    t := time_ms()
+    try {
+        workers.map_with(proc(i) {
+            if i == 0 { panic("at once") }
+            sleep_ms(60000)
+        }, [0, 1, 2], {workers: 3})
+    } except e { said := e }
+    check("the error comes at once", [said, time_ms() - t < 20000], ["RuntimeError: item 0: RuntimeError: at once", true])
+}
+
+# Is that process over? One that nobody has asked about yet is.
+proc is_over(pid) {
+    alloc p := process_start(["/bin/ps", "-o", "stat=", "-p", "" + pid], {stdout: "pipe"})
+    alloc said := bytes_to_string(tcp_read(p.stdout, 100))
+    tcp_close(p.stdout)
+    process_wait(p.process, -1)
+    return said == "" or said[0] == "Z"
+}
+
+# When the program is ended, its copies end as soon as they are done with
+# what they have.
+proc test_orphans() {
+    alloc p := process_start(COMMAND + ["--long"], {env: {OMG_TEST_FILE: DIR + "/pid"}, stdout: "null", stderr: "null"})
+    check("both copies are at work", soon(proc() { return text_of(DIR + "/pid0") != "" and text_of(DIR + "/pid1") != "" }), true)
+    alloc pids := [int(text_of(DIR + "/pid" + i)) for i in 0..2]
+    process_stop(p.process, true)
+    process_wait(p.process, -1)
+    if file_exists("/bin/ps") {
+        check("they end as well", soon(proc() { return is_over(pids[0]) and is_over(pids[1]) }), true)
+    }
+}
+
+proc test_handles() {
+    # A hundred times over leaves nothing open.
+    alloc first := file_open(DIR + "/one", "w")
+    file_close(first)
+    for i in 0..100 { workers.map_with(proc(x) { return x }, [1, 2], {workers: 2}) }
+    alloc second := file_open(DIR + "/one", "w")
+    file_close(second)
+    alloc pair := tcp_pair()
+    check("no sockets are left over", pair[1] - pair[0], 1)
+    tcp_write(pair[0], "over")
+    check("a pair is connected", bytes_to_string(tcp_read(pair[1], 100)), "over")
+    tcp_write(pair[1], "and back")
+    check("both ways", bytes_to_string(tcp_read(pair[0], 100)), "and back")
+    check("who it is", tcp_peer(pair[0]), "unix")
+    tcp_close(pair[0])
+    check("and ends", length(tcp_read(pair[1], 100)), 0)
+    tcp_close(pair[1])
+}
+
+if executable_path()[1:2] == ":" {
+    alloc said := ""
+    try { tcp_pair() } except e { said := e[0:10] }
+    check("no pairs on Windows", said, "ValueError")
+    check("the work is done here", workers.map(proc(x) { return getpid() }, [1, 2]), [getpid(), getpid()])
+} else {
+    for test in [test_copies, test_ends, test_orphans, test_handles] {
+        try { test() } except e {
+            emit "NOT OK: an error: " + e
+            append(failed, e)
+        }
+    }
+}
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)

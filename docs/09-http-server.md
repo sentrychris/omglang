@@ -409,6 +409,7 @@ of socket builtins, available on every system OMG runs on:
 | `tcp_listen(host, port)`             | A listening socket. |
 | `tcp_accept(listener)`               | The next connection. |
 | `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | A connection to somewhere else. With `ms`, a `ValueError` when nobody has answered in that time; without, that can take minutes. |
+| `tcp_pair()` | `[a, b]`, two sockets that are connected with each other: what is written to one is read from the other. For a program that calls `fork()`, which then has both twice and closes one of them on each side. Not on Windows |
 | `tcp_read(h, max)`                   | Up to `max` bytes, as a byte list; empty when the other side has closed. |
 | `tcp_write(h, data)`                 | Send a string, a byte list or a list of bytes. Returns the number of bytes sent. |
 | `tcp_write(h, data, offset)`         | The same, starting `offset` bytes in: for carrying on after a partial write. |
