@@ -259,7 +259,7 @@ A program can take over the screen, which is how a window server can be an ordin
 
 What the machine and its programs are doing is in files below `/proc`, in the format that Linux has for them, so that a program that shows it works on both:
 
-- `uptime`, `loadavg`, `stat` (processor time in hundredths of a second, switches between tasks, when the machine started), `meminfo`, `cpuinfo`, `version`, `mounts` and `net/dev`.
+- `uptime`, `loadavg`, `stat` (processor time in hundredths of a second, switches between tasks, when the machine started), `meminfo`, `cpuinfo`, `version`, `mounts` and `net/dev`, and in `sys/kernel` the names `hostname`, `ostype` and `osrelease`.
 - For the program with PID N, `N/stat`, `N/statm`, `N/status`, `N/cmdline` and `N/comm`, and the links `N/exe` and `N/cwd` to its file and its directory. `self` is a link to the directory of the program that asks. The tasks of the kernel are there too, without arguments and memory; the desktop is the exception, its PID is 0.
 - Reading such a file from its start again gives the present state. What the kernel does not count, such as page faults, is 0 where the format has a place for it, and otherwise the line is not there. Processor time is what a program was found doing at each of the 100 ticks in a second, so one that never works for long may show none.
 
@@ -271,11 +271,11 @@ If the disk has a program `/bin/init`, the kernel starts it as `/bin/init --boot
 
 The kernel answers these Linux system calls, which are the ones the OMG runtime needs and what else belongs to them:
 
-- Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (of the links in `/proc`; the filesystem has none), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
+- Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `lstat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `fchmod`, `umask`, `readlink` (of the links in `/proc`; the filesystem has none), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
 - Programs: `fork`, `vfork` (the same as `fork`), `execve`, `exit`, `exit_group`, `wait4` (without the resources used), `getpid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `getuid` (always 0)
 - Signals: `kill`, `rt_sigaction` (the usual effect or none: there are no handlers), `rt_sigprocmask`, `rt_sigtimedwait`, `signalfd4` (which signal, not who sent it)
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
-- The rest: `mmap` (private anonymous memory only), `munmap`, `getrlimit`, `nanosleep`, `clock_gettime`, `getrandom`
+- The rest: `mmap` (private anonymous memory only), `munmap`, `mprotect` (no memory can be both written and run), `getrlimit`, `nanosleep`, `clock_gettime`, `getrandom`
 
 A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program sound raises an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
 
