@@ -14,6 +14,7 @@ outline from left to right "outline,character,width,x,y" in font units.
 import argparse
 import os
 import random
+import unicodedata
 
 import uharfbuzz as hb
 
@@ -46,6 +47,35 @@ WANTED = [
     ("LiberationSerif-Regular", "Latin", "Latn", LATIN, "ltr", 20),
 ]
 
+# Scripts that are written in syllables, or whose letters join: font, script,
+# its tag, where its characters are, how many words.
+SYLLABLES = [
+    ("NotoSansDevanagari-Regular", "Devanagari", "Deva", (0x900, 0x97F), 40),
+    ("NotoSansDevanagari-Bold", "Devanagari", "Deva", (0x900, 0x97F), 10),
+    ("NotoSansBengali-Regular", "Bengali", "Beng", (0x980, 0x9FE), 30),
+    ("NotoSansGurmukhi-Regular", "Gurmukhi", "Guru", (0xA00, 0xA76), 20),
+    ("NotoSansGujarati-Regular", "Gujarati", "Gujr", (0xA80, 0xAFF), 20),
+    ("NotoSansOriya-Regular", "Oriya", "Orya", (0xB00, 0xB77), 20),
+    ("NotoSansTamil-Regular", "Tamil", "Taml", (0xB80, 0xBFA), 20),
+    ("NotoSansTelugu-Regular", "Telugu", "Telu", (0xC00, 0xC7F), 20),
+    ("NotoSansKannada-Regular", "Kannada", "Knda", (0xC80, 0xCF2), 20),
+    ("NotoSansMalayalam-Regular", "Malayalam", "Mlym", (0xD00, 0xD7F), 30),
+    ("NotoSansSinhala-Regular", "Sinhala", "Sinh", (0xD80, 0xDF4), 20),
+    ("NotoSansLao-Regular", "Lao", "Laoo", (0xE80, 0xEDF), 10),
+    ("NotoSerifTibetan-Regular", "Tibetan", "Tibt", (0xF00, 0xFDA), 20),
+    ("NotoSansMyanmar-Regular", "Myanmar", "Mymr", (0x1000, 0x109F), 40),
+    ("NotoSansEthiopic-Regular", "Ethiopic", "Ethi", (0x1200, 0x137C), 5),
+    ("NotoSansKhmer-Regular", "Khmer", "Khmr", (0x1780, 0x17F9), 40),
+    ("NotoSansTifinagh-Regular", "Tifinagh", "Tfng", (0x2D30, 0x2D7F), 10),
+    ("NotoSansJavanese-Regular", "Javanese", "Java", (0xA980, 0xA9DF), 20),
+    ("NotoSansMeeteiMayek-Regular", "Meetei_Mayek", "Mtei", (0xABC0, 0xABF9), 10),
+    ("NotoSansSyriac-Regular", "Syriac", "Syrc", (0x700, 0x74F), 20),
+    ("NotoSansThaana-Regular", "Thaana", "Thaa", (0x780, 0x7B1), 10),
+    ("NotoSansNKo-Regular", "Nko", "Nkoo", (0x7C0, 0x7FF), 15),
+    ("NotoSansAdlam-Regular", "Adlam", "Adlm", (0x1E900, 0x1E95F), 10),
+]
+FROM_RIGHT = ("Syriac", "Thaana", "Nko", "Adlam")
+
 
 def word(script, letters, marks):
     if script == "Arabic" and random.random() < 0.3:
@@ -62,9 +92,60 @@ def word(script, letters, marks):
             out.append(random.choice([0x200C, 0x200D]))
         elif r < 0.11:
             out.append(random.choice([ord("("), ord(")"), ord("."), ord("1")]))
-    # A joiner before the Thai vowel AM means nothing. HarfBuzz leaves its
-    # ring where the pen is then, and we put it on the letter before.
-    return [c for i, c in enumerate(out) if c not in (0x200C, 0x200D) or out[i + 1:i + 2] != [0xE33]]
+    return ring_after_letter(out)
+
+
+def ring_after_letter(out):
+    """A joiner before the vowel AM of Thai and Lao means nothing. HarfBuzz
+    leaves its ring where the pen is then, and we put it on the letter before."""
+    return [c for i, c in enumerate(out) if c not in (0x200C, 0x200D) or out[i + 1:i + 2] not in ([0xE33], [0xEB3])]
+
+
+def kinds(first, last):
+    """The characters of a script by what they do in a syllable."""
+    out = {"letter": [], "vowel": [], "stack": [], "sign": [], "all": []}
+    for c in range(first, last + 1):
+        name = unicodedata.name(chr(c), "")
+        # characters of a later Unicode than that of tools/draw are left out
+        if not name or c in (0xC5C, 0xCDC, 0x1C89):
+            continue
+        out["all"].append(c)
+        if unicodedata.category(chr(c))[0] == "L":
+            out["letter"].append(c)
+        elif name.endswith(("VIRAMA", "COENG", "PANGKON", "HALANTA")):
+            out["stack"].append(c)
+        elif "VOWEL SIGN" in name:
+            out["vowel"].append(c)
+        elif unicodedata.category(chr(c))[0] == "M":
+            out["sign"].append(c)
+    return out
+
+
+def syllables(of):
+    out = []
+
+    def add(chance, kind):
+        if of[kind] and random.random() < chance:
+            out.append(random.choice(of[kind]))
+
+    for _ in range(random.randint(1, 3)):
+        if random.random() < 0.1:
+            # anything, in any order
+            out += random.choices(of["all"] + [0x200C, 0x200D, 0x25CC, 32], k=random.randint(1, 4))
+            continue
+        add(1, "letter")
+        while of["stack"] and random.random() < 0.4:
+            add(1, "stack")
+            if random.random() < 0.1:
+                out.append(random.choice([0x200C, 0x200D]))
+            add(0.95, "letter")
+        add(0.2, "sign")
+        add(0.55, "vowel")
+        add(0.08, "vowel")
+        add(0.2, "sign")
+        if random.random() < 0.08:
+            out.append(32)
+    return out
 
 
 def main():
@@ -74,23 +155,31 @@ def main():
     options = ask.parse_args()
     random.seed(options.seed)
     for name, script, tag, (letters, marks), direction, many in WANTED:
-        font = hb.Font(hb.Face(hb.Blob.from_file_path(FONTS + name + ".ttf")))
-        space = font.get_nominal_glyph(32)
-        for _ in range(many * options.times):
-            text = word(script, letters, marks)
-            buffer = hb.Buffer()
-            buffer.add_codepoints(text)
-            buffer.script, buffer.direction, buffer.language = tag, direction, "en"
-            # tools/draw leaves these out for Latin: see STAGES_PLAIN
-            plain = dict.fromkeys(["liga", "clig", "calt", "rclt"], False)
-            hb.shape(font, buffer, plain if script == "Latin" else {})
-            out = []
-            for info, pos in zip(buffer.glyph_infos, buffer.glyph_positions):
-                # it leaves a space without width for what is not to be seen
-                if info.codepoint == space and pos.x_advance == 0:
-                    continue
-                out.append(f"{info.codepoint},{info.cluster},{pos.x_advance},{pos.x_offset},{pos.y_offset}")
-            print(name, script, ",".join(f"{c:x}" for c in text), *out)
+        words = [word(script, letters, marks) for _ in range(many * options.times)]
+        shape(name, script, tag, direction, words)
+    for name, script, tag, (first, last), many in SYLLABLES:
+        of = kinds(first, last)
+        words = [ring_after_letter(syllables(of)) for _ in range(many * options.times)]
+        shape(name, script, tag, "rtl" if script in FROM_RIGHT else "ltr", words)
+
+
+def shape(name, script, tag, direction, words):
+    font = hb.Font(hb.Face(hb.Blob.from_file_path(FONTS + name + ".ttf")))
+    space = font.get_nominal_glyph(32)
+    for text in words:
+        buffer = hb.Buffer()
+        buffer.add_codepoints(text)
+        buffer.script, buffer.direction, buffer.language = tag, direction, "en"
+        # tools/draw leaves these out for Latin: see STAGES_PLAIN
+        plain = dict.fromkeys(["liga", "clig", "calt", "rclt"], False)
+        hb.shape(font, buffer, plain if script == "Latin" else {})
+        out = []
+        for info, pos in zip(buffer.glyph_infos, buffer.glyph_positions):
+            # it leaves a space without width for what is not to be seen
+            if info.codepoint == space and pos.x_advance == 0:
+                continue
+            out.append(f"{info.codepoint},{info.cluster},{pos.x_advance},{pos.x_offset},{pos.y_offset}")
+        print(name, script, ",".join(f"{c:x}" for c in text), *out)
 
 
 main()
