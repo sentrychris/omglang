@@ -3783,10 +3783,12 @@ alloc mg_fhomes := {}          # fast: the same for when it holds a Float: 16 + 
 alloc mg_home_at := {}         # fast: instruction -> [mg_homes, mg_fhomes] from there on
 alloc mg_from_bytes := {}      # fast: INDEX and STORE_INDEX of what is probably a byte list
 alloc mg_want_float := {}      # fast: arithmetic whose operands are probably Floats
+alloc mg_no_ints := {}         # fast: additions and orderings of what is no number
 alloc mg_loop_uses := {}       # loop head -> how much the loop computes with each slot
 alloc mg_loop_first := {}      # loop head -> the slots worth having in registers there
 alloc mg_loop_calls := {}      # the heads of the loops that call other procs
 alloc mg_loop_in := {}         # loop head -> the head of the loop around it, or -1
+alloc mg_loop_slots := {}      # head of an outermost loop -> the slots that it and the loops in it use
 alloc mg_loop_all := {}        # loop head -> the last instruction of it and of the loops in it
 alloc mg_pre := {}             # loop head -> where jumps from before the loop go
 alloc mg_jl := {}              # the jump labels of the version being generated
@@ -4314,11 +4316,17 @@ proc mg_label_facts(i) {
     if has_key(mg_loop_end, i) {
         # What the loop assigns something other than arithmetic to is
         # not worth promising.
+        # Neither is what the loop has nothing to do with: a promise that
+        # the careful version cannot keep would keep it out of the loop.
+        # In a loop within a loop it may be for the one around it.
         alloc kills := mg_loop_kill[i]
         alloc fkills := mg_loop_kill_float[i]
         alloc k2 := {}
         for key in dict_keys(k) {
             alloc tag := k[key][1]
+            if mg_loop_in[i] < 0 and has_key(mg_loop_slots[i], k[key][0]) == false {
+                continue
+            }
             if (tag == TAG_INT and has_key(kills, k[key][0]) == false) or (tag == TAG_FLOAT and has_key(fkills, k[key][0]) == false) {
                 k2[key] := k[key]
             }
@@ -4530,6 +4538,52 @@ proc mg_gk_arith(op, a, b) {
     return op == "MOD" or op == "FLOOR_DIV" ? GK_INT : GK_ANY
 }
 
+# Note in mg_no_ints the ADDs and orderings of [lo, hi) with an operand
+# that cannot be a number: guessing one there would leave the fast version
+# for certain. mg_kinds alone does not say so, because a variable that is
+# none at first and a number later has the kind GK_OTHER as well.
+proc mg_find_no_ints(lo, hi, loads, stores) {
+    alloc not_sure := {}       # slots that may hold a number
+    alloc sure := []
+    alloc more := true
+    loop more {
+        more := false
+        sure := []
+        alloc i := lo
+        loop i < hi {
+            alloc op := mg_code[i][0]
+            alloc yes := false
+            if op == "LOAD" {
+                yes := has_key(loads, i) and loads[i] < 0 and has_key(not_sure, loads[i]) == false
+            } elif op == "ADD" {
+                alloc m := mg_makers[i - lo]
+                yes := m != false and ((m[0] >= 0 and sure[m[0] - lo]) or (m[1] >= 0 and sure[m[1] - lo]))
+            } elif op != "PUSH_NONE" {
+                yes := mg_kinds[i - lo] >= GK_OTHER
+            }
+            append(sure, yes)
+            i := i + 1
+        }
+        for s in stores {
+            if has_key(not_sure, s[1]) == false and (s[2] < 0 or sure[s[2] - lo] == false) {
+                not_sure[s[1]] := true
+                more := true
+            }
+        }
+    }
+    alloc i := lo
+    loop i < hi {
+        alloc op := mg_code[i][0]
+        alloc m := mg_makers[i - lo]
+        if m != false and (op == "ADD" or op == "LT" or op == "LE" or op == "GT" or op == "GE") {
+            if (m[0] >= 0 and sure[m[0] - lo]) or (m[1] >= 0 and sure[m[1] - lo]) {
+                mg_no_ints[i] := true
+            }
+        }
+        i := i + 1
+    }
+}
+
 # Fill mg_kinds and mg_makers for [lo, hi), and note in mg_want_float and
 # mg_spec_index where a value of an unknown kind is best taken for a Float
 # or for an Int. First forward, from constants and operations to what is
@@ -4640,6 +4694,7 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
             more := true
         }
     }
+    mg_find_no_ints(lo, hi, loads, stores)
     # Backward: what the values of unknown kind should be.
     alloc want := list_repeat(GK_ANY, n)
     alloc vwant := {}
@@ -4747,7 +4802,9 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
     mg_loop_first := {}
     mg_loop_calls := {}
     mg_loop_in := {}
+    mg_loop_slots := {}
     mg_want_float := {}
+    mg_no_ints := {}
     mg_from_bytes := {}
     mg_float_ranges := []
     alloc i := lo
@@ -4892,11 +4949,18 @@ proc mg_count_uses(lo, hi, targets, depths) {
                 mg_loop_in[t] := o
             }
         }
+        alloc slots := {}
         alloc k := t
         loop k <= end {
             mg_deep[k - lo] := mg_deep[k - lo] + 1
+            alloc op := mg_code[k][0]
+            if mg_loop_in[t] < 0 and (op == "LOAD" or op == "STORE" or op == "STORE_LOCAL") {
+                alloc slot := mg_plain_slot(mg_code[k][1])
+                if slot != false { slots[slot] := true }
+            }
             k := k + 1
         }
+        mg_loop_slots[t] := slots
     }
     # Which LOAD left each entry of the operand stack, or -1.
     alloc from := []
@@ -5847,6 +5911,9 @@ proc mg_arith(op) {
         }
     }
     if mg_intish(lt) == false or mg_intish(rt) == false or l[0] == VK_FLOAT or r[0] == VK_FLOAT or l[0] == VK_NONE or r[0] == VK_NONE or l[0] == VK_STR or r[0] == VK_STR {
+        return mg_generic(helper, 2, extras, rty)
+    }
+    if mg_fast and has_key(mg_no_ints, mg_at) {
         return mg_generic(helper, 2, extras, rty)
     }
     if l[0] == VK_INT and r[0] == VK_INT and mg_small(l[1]) and mg_small(r[1]) and op != "MUL" {
@@ -6989,7 +7056,7 @@ proc mg_compare(op, jop, target) {
         }
         # An ordering of two things that may be Ints: guess that they are,
         # unless inside a float loop where neither side is known to be an Int.
-        if is_eq == false and (mg_ty(l) != TY_INT or mg_ty(r) != TY_INT) and mg_intish(mg_ty(l)) and mg_intish(mg_ty(r)) and l[0] != VK_FLOAT and r[0] != VK_FLOAT and l[0] != VK_NONE and r[0] != VK_NONE and l[0] != VK_STR and r[0] != VK_STR and (mg_in_float_loop(mg_at) == false or mg_ty(l) == TY_INT or mg_ty(r) == TY_INT) {
+        if is_eq == false and has_key(mg_no_ints, mg_at) == false and (mg_ty(l) != TY_INT or mg_ty(r) != TY_INT) and mg_intish(mg_ty(l)) and mg_intish(mg_ty(r)) and l[0] != VK_FLOAT and r[0] != VK_FLOAT and l[0] != VK_NONE and r[0] != VK_NONE and l[0] != VK_STR and r[0] != VK_STR and (mg_in_float_loop(mg_at) == false or mg_ty(l) == TY_INT or mg_ty(r) == TY_INT) {
             mg_int_check2(l, offs[1], r, offs[2], mg_deopt())
             mg_learn_home(l)
             mg_learn_home(r)
