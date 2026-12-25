@@ -1,0 +1,1345 @@
+;;;omg
+
+# A second opinion on what an OMG program means: a small interpreter that
+# walks the syntax tree directly.
+#
+# All four ways of running a program share one compiler, so comparing
+# them with each other cannot show a mistake in the compiler: they would
+# all be wrong together. This file shares nothing with the compiler's
+# code generator, the optimiser, the VM or the back ends. It takes the
+# tree the parser makes (src/compiler.omg, "Parser") and follows
+# docs/agents/language.md. Everything the compiler lowers to smaller
+# steps (ranges, `in`, stepped slices, comprehensions, destructuring,
+# `match`, `finally`, `??`, spread, classes) is written out here a second
+# time, from plain loops and calls. Only single operations on two values
+# (`+`, `<`, a builtin) are left to the program this runs in.
+#
+# It covers what tests/fuzz/generate.omg writes, not the whole language:
+# there are no imports, for one.
+
+import "../../src/compiler.omg" as cc
+
+# === State ================================================================
+
+alloc rf_out := []          # what the program has printed, a piece per emit
+alloc rf_globals := {}      # name -> value
+alloc rf_procs := {}        # top-level procs: name -> value
+alloc rf_steps := 0
+alloc rf_step_limit := 0
+# Why the run was given up, or "": too many steps, or a behaviour that is
+# known to differ (see `taint`). A program cannot catch this.
+alloc rf_abort := ""
+alloc rf_depth := 0
+# Set by `run_known`: a program with stated answers is run for what it
+# prints, so the limits and known differences below do not apply.
+alloc rf_lenient := false
+
+# Procs of the program that are done here instead: name -> proc. The
+# prelude's show_float is one, because it copes with what `needs_text`
+# would give up on.
+proc native_show_float(argv) {
+    alloc v := argv[0]
+    if v != v { return "fnan" }
+    if v == 0.0 { return "f0" }
+    if v > 1.7976931348623157e308 { return "finf" }
+    if v < -1.7976931348623157e308 { return "f-inf" }
+    return "f" + float_bits("" + v)
+}
+
+alloc SIZE_LIMIT := 4000
+alloc DEPTH_LIMIT := 150
+
+proc give_up(why) {
+    if rf_abort == "" {
+        rf_abort := why
+    }
+    raise("gave up: " + rf_abort)
+}
+
+proc step() {
+    rf_steps += 1
+    if rf_steps > rf_step_limit {
+        give_up("too many steps")
+    }
+}
+
+# === Behaviour that is known to differ ====================================
+#
+# A file in tests/fuzz/known/ shows a difference between back ends that
+# has been reported and not fixed yet. A program that depends on one is
+# set aside, so that it does not hide the next bug. Once the file is
+# deleted, such programs count again.
+
+alloc rf_known := {}
+
+proc set_known(names) {
+    rf_known := names
+}
+
+proc known(name) {
+    if has_key(rf_known, name) and rf_lenient == false {
+        give_up("known: " + name)
+    }
+}
+
+proc starts_with(s, prefix) {
+    return length(s) >= length(prefix) and s[0:length(prefix)] == prefix
+}
+
+# See known/float-text.omg.
+proc float_text_differs(v) {
+    if v != v {
+        return true
+    }
+    alloc size := v
+    if v < 0.0 {
+        size := 0.0 - v
+    }
+    if size == 0.0 {
+        return (("" + v)[0]) == "-"
+    }
+    return size >= 1e15 or size < 0.001
+}
+
+proc text_differs(v) {
+    alloc t := type_of(v)
+    if t == 3 {
+        if has_key(rf_known, "float-text") and float_text_differs(v) {
+            return "known: float-text"
+        }
+    } elif t == 5 {
+        for item in v {
+            alloc why := text_differs(item)
+            if why != "" {
+                return why
+            }
+        }
+    } elif t == 6 {
+        if is_object(v) {
+            return "text of an object"
+        }
+        for k, item in v {
+            alloc why := text_differs(item)
+            if why != "" {
+                return why
+            }
+        }
+    } elif t == 7 {
+        return "text of a proc"
+    }
+    return ""
+}
+
+proc needs_text(v) {
+    alloc why := text_differs(v)
+    if why != "" and rf_lenient == false {
+        give_up(why)
+    }
+}
+
+# === Errors ===============================================================
+
+proc type_error(msg) {
+    _omg_vm_type_error_handle(msg)
+}
+
+proc value_error(msg) {
+    _omg_vm_value_error_handle(msg)
+}
+
+proc undefined(name) {
+    _omg_vm_undef_ident_error_handle(name)
+}
+
+proc kind_of(err) {
+    alloc i := str_find(err, ":")
+    if i < 0 {
+        return err
+    }
+    return err[0:i]
+}
+
+# Raise `err`, a caught error, once more.
+proc reraise(err) {
+    alloc k := kind_of(err)
+    alloc rest := err[length(k):]
+    if starts_with(rest, ": ") {
+        rest := rest[2:]
+    }
+    if k == "RuntimeError"        { raise(rest) }
+    if k == "TypeError"           { _omg_vm_type_error_handle(rest) }
+    if k == "ValueError"          { _omg_vm_value_error_handle(rest) }
+    if k == "UndefinedIdentError" { _omg_vm_undef_ident_error_handle(rest) }
+    if k == "SyntaxError"         { _omg_vm_syntax_error_handle(rest) }
+    if k == "ModuleImportError"   { _omg_vm_module_import_error_handle(rest) }
+    alloc nothing := []
+    if k == "IndexError"          { emit nothing[0] }
+    alloc no_keys := {}
+    if k == "KeyError"            { emit no_keys["key"] }
+    if k == "ZeroDivisionError"   { emit 1 // length(nothing) }
+    if k == "AssertionError"      { facts length(nothing) == 1 }
+    if k == "FrozenWriteError"    {
+        alloc fixed := freeze({})
+        fixed.a := 1
+    }
+    raise("reference: unknown error kind in: " + err)
+}
+
+# === Names ================================================================
+#
+# A frame is {cells, captured, comps, top}. `cells` maps the names of this
+# call to one-element lists, so that a closure can hold on to the
+# variable and not only its value. `comps` is a stack of the same, for
+# the variables of the comprehensions being worked out. At the top level
+# names are globals and hold plain values.
+
+proc new_frame(captured) {
+    return {cells: {}, captured: captured, comps: [], top: false}
+}
+
+proc cell_of(frame, name) {
+    alloc i := length(frame.comps) - 1
+    loop i >= 0 {
+        if has_key(frame.comps[i], name) {
+            return frame.comps[i][name]
+        }
+        i -= 1
+    }
+    if has_key(frame.cells, name) {
+        return frame.cells[name]
+    }
+    if has_key(frame.captured, name) {
+        return frame.captured[name]
+    }
+    return false
+}
+
+proc load(frame, name) {
+    alloc cell := cell_of(frame, name)
+    if type_of(cell) == 5 {
+        return cell[0]
+    }
+    if has_key(rf_globals, name) {
+        return rf_globals[name]
+    }
+    undefined(name)
+}
+
+proc store(frame, name, value) {
+    alloc cell := cell_of(frame, name)
+    if type_of(cell) == 5 {
+        cell[0] := value
+        return none
+    }
+    if has_key(rf_globals, name) {
+        rf_globals[name] := value
+        return none
+    }
+    undefined(name)
+}
+
+proc declare(frame, name, value) {
+    if frame.top {
+        rf_globals[name] := value
+    } else {
+        frame.cells[name] := [value]
+    }
+}
+
+# Every variable a closure made here can see, by reference.
+proc visible(frame) {
+    alloc all := {}
+    for name, cell in frame.captured {
+        all[name] := cell
+    }
+    for name, cell in frame.cells {
+        all[name] := cell
+    }
+    for vars in frame.comps {
+        for name, cell in vars {
+            all[name] := cell
+        }
+    }
+    return all
+}
+
+# === Procs ================================================================
+#
+# A proc of the program is a proc here that takes the list of arguments.
+
+proc make_proc(name, params, body, captured) {
+    alloc me := [none]
+    proc run(argv) {
+        step()
+        if length(argv) != length(params) {
+            type_error("wrong number of arguments")
+        }
+        alloc frame := new_frame(captured)
+        if name != "" {
+            frame.cells[name] := me
+        }
+        alloc i := 0
+        loop i < length(params) {
+            frame.cells[params[i]] := [argv[i]]
+            i += 1
+        }
+        if rf_depth >= DEPTH_LIMIT and rf_lenient == false {
+            give_up("too many calls inside each other")
+        }
+        rf_depth += 1
+        alloc done := exec_block(frame, body)
+        rf_depth -= 1
+        if done != false and done[0] == "return" {
+            return done[1]
+        }
+        return none
+    }
+    me[0] := run
+    return run
+}
+
+proc call_value(f, argv) {
+    alloc hops := 0
+    loop type_of(f) == 6 {
+        if is_object(f) == false and has_key(f, "__call__") == false {
+            type_error("not callable")
+        }
+        if has_key(f, "__call__") == false {
+            type_error("not callable")
+        }
+        f := f["__call__"]
+        hops += 1
+        if hops > 16 {
+            type_error("not callable")
+        }
+    }
+    if type_of(f) == 4 {
+        if has_key(rf_procs, f) == false {
+            undefined(f)
+        }
+        f := rf_procs[f]
+    }
+    if type_of(f) != 7 {
+        type_error("not callable")
+    }
+    return f(argv)
+}
+
+# === Classes ==============================================================
+#
+# A class and an object are dicts here as well, because a program can see
+# that (`type_of`), but how they are laid out is nobody's business:
+# printing or comparing one gives the run up.
+
+proc is_object(v) {
+    return type_of(v) == 6 and (has_key(v, "__rf_object__") or has_key(v, "__rf_class__"))
+}
+
+proc bind_method(obj, method) {
+    proc bound(argv) {
+        alloc all := [obj]
+        for a in argv {
+            append(all, a)
+        }
+        return method(all)
+    }
+    return bound
+}
+
+proc make_class(frame, stmt) {
+    alloc parent := false
+    if stmt[2] != false {
+        parent := eval(frame, stmt[2])
+        if type_of(parent) != 6 or has_key(parent, "__rf_class__") == false {
+            type_error("not a class")
+        }
+    }
+    alloc cls := {}
+    alloc methods := {}
+    alloc field_steps := []
+    if parent != false {
+        for name, m in parent["__rf_class__"].methods {
+            methods[name] := m
+        }
+        for s in parent["__rf_class__"].field_steps {
+            append(field_steps, s)
+        }
+        for name in parent["__rf_class__"].static_procs {
+            cls[name] := parent[name]
+        }
+    }
+    alloc static_procs := []
+    if parent != false {
+        for name in parent["__rf_class__"].static_procs {
+            append(static_procs, name)
+        }
+    }
+    # The class is known by its own name inside its methods.
+    alloc info := {methods: methods, field_steps: field_steps, parent: parent, static_procs: static_procs}
+    cls["__rf_class__"] := info
+    declare(frame, stmt[1], cls)
+    alloc captured := {}
+    if frame.top == false {
+        captured := visible(frame)
+    }
+    captured["super"] := [parent]
+    proc method(params, body) {
+        return make_proc("", ["self"] + params, body, captured)
+    }
+    if parent == false {
+        # Without an `init` of its own a class takes no arguments, and
+        # `super.init()` in a class made from it does nothing.
+        methods["init"] := make_proc("", ["self"], ["block", [], 0], {})
+    }
+    for m in stmt[5] {
+        methods[m[0]] := method(m[1], m[2])
+    }
+    for m in stmt[6] {
+        cls[m[0]] := make_proc("", m[1], m[2], captured)
+        append(static_procs, m[0])
+    }
+    append(field_steps, [stmt[3], captured])
+    proc construct(argv) {
+        step()
+        alloc obj := {"__rf_object__": cls}
+        for name, m in methods {
+            obj[name] := bind_method(obj, m)
+        }
+        for s in field_steps {
+            alloc init_frame := new_frame(s[1])
+            init_frame.cells["self"] := [obj]
+            for f in s[0] {
+                obj[f[0]] := eval(init_frame, f[1])
+            }
+        }
+        obj["init"](argv)
+        return obj
+    }
+    cls["__call__"] := construct
+    # Static fields come last: they may make objects of this class.
+    for f in stmt[4] {
+        cls[f[0]] := eval(frame, f[1])
+    }
+    return cls
+}
+
+proc is_instance(v, cls) {
+    if type_of(cls) != 6 or has_key(cls, "__rf_class__") == false {
+        type_error("not a class")
+    }
+    if type_of(v) != 6 or has_key(v, "__rf_object__") == false {
+        return false
+    }
+    alloc c := v["__rf_object__"]
+    loop c != false {
+        if same_object(c, cls) {
+            return true
+        }
+        c := c["__rf_class__"].parent
+        if type_of(c) != 6 {
+            return false
+        }
+    }
+    return false
+}
+
+# Classes hold procs, and a proc is equal only to itself.
+proc same_object(a, b) {
+    return a["__call__"] == b["__call__"]
+}
+
+# === Operations ===========================================================
+
+proc truthy(v) {
+    if v {
+        return true
+    }
+    return false
+}
+
+proc check_size(v) {
+    alloc t := type_of(v)
+    if (t == 4 or t == 5) and length(v) > SIZE_LIMIT and rf_lenient == false {
+        give_up("value too large")
+    }
+    return v
+}
+
+proc no_objects(v) {
+    alloc t := type_of(v)
+    if t == 7 {
+        return true
+    }
+    if t == 6 {
+        if is_object(v) {
+            give_up("comparing an object")
+        }
+        for k, item in v {
+            no_objects(item)
+        }
+    } elif t == 5 {
+        for item in v {
+            no_objects(item)
+        }
+    }
+}
+
+proc equal(a, b) {
+    no_objects(a)
+    no_objects(b)
+    return a == b
+}
+
+proc binary_op(op, a, b) {
+    if op == "add" {
+        if type_of(a) == 4 {
+            needs_text(b)
+        } elif type_of(b) == 4 {
+            needs_text(a)
+        }
+        return check_size(a + b)
+    }
+    if op == "sub"       { return a - b }
+    if op == "mul"       { return a * b }
+    if op == "div"       { return a / b }
+    if op == "floor_div" { return a // b }
+    if op == "mod"       { return a % b }
+    if op == "pow"       { return pow(a, b) }
+    if op == "band"      { return a & b }
+    if op == "bor"       { return a | b }
+    if op == "bxor"      { return a ^ b }
+    if op == "shl"       { return a << b }
+    if op == "shr"       { return a >> b }
+    if op == "eq"        { return equal(a, b) }
+    if op == "ne"        { return equal(a, b) == false }
+    if op == "lt"        { return a < b }
+    if op == "le"        { return a <= b }
+    if op == "gt"        { return a > b }
+    if op == "ge"        { return a >= b }
+    raise("reference: unknown operator " + op)
+}
+
+proc index_of(base, i) {
+    if type_of(base) == 6 and type_of(i) != 4 {
+        needs_text(i)
+    }
+    return base[i]
+}
+
+proc int_range(lo, hi, inclusive) {
+    if type_of(lo) != 2 or type_of(hi) != 2 {
+        type_error("range bounds must be Ints")
+    }
+    alloc xs := []
+    if lo > hi or (lo == hi and inclusive == false) {
+        return xs
+    }
+    alloc i := lo
+    loop true {
+        if inclusive == false and i == hi {
+            return xs
+        }
+        append(xs, i)
+        check_size(xs)
+        if i == hi {
+            return xs
+        }
+        i += 1
+    }
+}
+
+proc contains(needle, hay) {
+    alloc t := type_of(hay)
+    if t == 6 {
+        if type_of(needle) != 4 {
+            needs_text(needle)
+        }
+        return has_key(hay, "" + needle)
+    }
+    if t == 4 {
+        if type_of(needle) != 4 {
+            type_error("in a string only a string can be looked for")
+        }
+        return str_find(hay, needle) >= 0
+    }
+    if t == 5 {
+        alloc i := 0
+        loop i < length(hay) {
+            if equal(hay[i], needle) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    type_error("cannot look inside this")
+}
+
+# `x in a..b`: a number between the bounds with no fraction.
+proc in_range(v, lo, hi, inclusive) {
+    if type_of(lo) != 2 or type_of(hi) != 2 {
+        type_error("range bounds must be Ints")
+    }
+    alloc t := type_of(v)
+    if t != 2 and t != 3 {
+        return false
+    }
+    if v != v or v < lo or v > hi or (v == hi and inclusive == false) {
+        return false
+    }
+    return t == 2 or v == floor(v)
+}
+
+# x[start:stop:step], the way Python defines it.
+proc stepped_slice(x, start, stop, by) {
+    alloc t := type_of(x)
+    if t != 4 and t != 5 {
+        type_error("cannot slice this")
+    }
+    for b in [start, stop, by] {
+        if type_of(b) != 0 and type_of(b) != 2 {
+            type_error("slice bounds must be Ints")
+        }
+    }
+    if type_of(by) == 0 {
+        by := 1
+    }
+    if by == 0 {
+        value_error("slice step is 0")
+    }
+    alloc n := length(x)
+    alloc lowest := 0
+    alloc highest := n
+    if by < 0 {
+        lowest := -1
+        highest := n - 1
+    }
+    proc bound(b, missing) {
+        if type_of(b) == 0 {
+            return missing
+        }
+        if b < 0 {
+            b := b + n
+            if b < lowest {
+                return lowest
+            }
+            return b
+        }
+        if b > highest {
+            return highest
+        }
+        return b
+    }
+    alloc i := 0
+    alloc last := 0
+    if by > 0 {
+        i := bound(start, lowest)
+        last := bound(stop, highest)
+    } else {
+        i := bound(start, highest)
+        last := bound(stop, lowest)
+    }
+    alloc picked := x[0:0]
+    loop (by > 0 and i < last) or (by < 0 and i > last) {
+        picked := picked + x[i:i + 1]
+        if (by > 0 and last - i <= by) or (by < 0 and last - i >= by) {
+            break
+        }
+        i += by
+    }
+    return picked
+}
+
+# The items a `for` or a comprehension goes over: pairs of what its first
+# and second variable get. Lists are read as the loop goes, so `next`
+# gives one pair at a time, or false at the end.
+proc iterate(frame, node, pairs) {
+    if node[0] == "range" {
+        alloc lo := eval(frame, node[1])
+        alloc hi := eval(frame, node[2])
+        if type_of(lo) != 2 or type_of(hi) != 2 {
+            type_error("range bounds must be Ints")
+        }
+        alloc at := [lo, 0]
+        alloc inclusive := node[3]
+        proc next_int() {
+            if at[0] == none or at[0] > hi or (at[0] == hi and inclusive == false) {
+                return false
+            }
+            alloc v := at[0]
+            alloc i := at[1]
+            if v == hi {
+                at[0] := none
+            } else {
+                at[0] := v + 1
+            }
+            at[1] := i + 1
+            if pairs {
+                return [i, v]
+            }
+            return [v]
+        }
+        return next_int
+    }
+    alloc seq := eval(frame, node)
+    alloc keys := false
+    alloc t := type_of(seq)
+    if t == 6 {
+        if is_object(seq) {
+            give_up("looping over an object")
+        }
+        keys := dict_keys(seq)
+    } elif t != 4 and t != 5 {
+        type_error("cannot loop over this")
+    }
+    alloc at := [0]
+    proc next() {
+        alloc i := at[0]
+        if keys != false {
+            if i >= length(keys) {
+                return false
+            }
+            at[0] := i + 1
+            if pairs {
+                return [keys[i], seq[keys[i]]]
+            }
+            return [keys[i]]
+        }
+        if i >= length(seq) {
+            return false
+        }
+        at[0] := i + 1
+        if pairs {
+            return [i, seq[i]]
+        }
+        return [seq[i]]
+    }
+    return next
+}
+
+# === Expressions ==========================================================
+
+proc eval_args(frame, nodes) {
+    alloc argv := []
+    for a in nodes {
+        append(argv, eval(frame, a))
+    }
+    return argv
+}
+
+proc eval_call(frame, node) {
+    alloc callee := node[1]
+    if callee[0] == "id" {
+        alloc name := callee[1]
+        if name == "raise" or name == "panic" {
+            alloc argv := eval_args(frame, node[2][0:1])
+            if length(argv) == 0 {
+                raise("")
+            }
+            needs_text(argv[0])
+            raise(argv[0])
+        }
+        if cc.cc_is_builtin(name) {
+            alloc argv := eval_args(frame, node[2])
+            return call_builtin_checked(name, argv)
+        }
+        if type_of(cell_of(frame, name)) != 5 and has_key(rf_procs, name) {
+            # A direct call: the proc itself, whatever its name holds.
+            return rf_procs[name](eval_args(frame, node[2]))
+        }
+        if type_of(cell_of(frame, name)) != 5 and has_key(rf_globals, name) == false {
+            # Nothing has this name; that is found out when the call is made.
+            eval_args(frame, node[2])
+            undefined(name)
+        }
+    }
+    alloc f := eval(frame, callee)
+    return call_value(f, eval_args(frame, node[2]))
+}
+
+proc call_builtin_checked(name, argv) {
+    if (name == "hex" or name == "binary") and length(argv) > 0 and type_of(argv[0]) != 2 {
+        known("hex-of-non-int")
+    }
+    if name == "has_key" and length(argv) == 2 and type_of(argv[1]) != 4 {
+        needs_text(argv[1])
+    }
+    if name == "dict_delete" and length(argv) == 2 and type_of(argv[1]) != 4 {
+        needs_text(argv[1])
+    }
+    for a in argv {
+        if name == "length" or name == "dict_keys" {
+            if is_object(a) {
+                give_up("looking inside an object")
+            }
+        }
+    }
+    return check_size(call_builtin(name, argv))
+}
+
+proc bind(frame, target, value) {
+    if type_of(target) == 4 {
+        declare(frame, target, value)
+    } else {
+        proc declare_it(name, v) {
+            declare(frame, name, v)
+        }
+        destructure(target, value, declare_it)
+    }
+}
+
+proc destructure(pattern, value, assign) {
+    if type_of(value) != 5 {
+        type_error("cannot destructure this")
+    }
+    alloc items := pattern[1]
+    if length(items) != length(value) {
+        value_error("wrong number of items to destructure")
+    }
+    alloc i := 0
+    loop i < length(items) {
+        if items[i][0] == "pattern" {
+            destructure(items[i], value[i], assign)
+        } elif items[i][1] != "_" {
+            assign(items[i][1], value[i])
+        }
+        i += 1
+    }
+}
+
+proc eval_comprehension(frame, var1, var2, iter, cond, add) {
+    alloc next := iterate(frame, iter, var2 != false)
+    loop true {
+        alloc got := next()
+        if got == false {
+            return none
+        }
+        step()
+        alloc vars := {}
+        proc declare_here(name, v) {
+            vars[name] := [v]
+        }
+        proc bind_here(target, v) {
+            if type_of(target) == 4 {
+                if target != "_" {
+                    vars[target] := [v]
+                }
+            } else {
+                destructure(target, v, declare_here)
+            }
+        }
+        bind_here(var1, got[0])
+        if var2 != false {
+            bind_here(var2, got[1])
+        }
+        append(frame.comps, vars)
+        alloc failed := ""
+        try {
+            if cond == false or truthy(eval(frame, cond)) {
+                add()
+            }
+        } except err {
+            failed := err
+        }
+        list_pop(frame.comps)
+        if failed != "" {
+            reraise(failed)
+        }
+    }
+}
+
+proc eval(frame, node) {
+    step()
+    alloc kind := node[0]
+    if kind == "num" or kind == "str" or kind == "bool" {
+        return node[1]
+    }
+    if kind == "fnum" {
+        return bits_to_float(float_bits(node[1]))
+    }
+    if kind == "none" {
+        return none
+    }
+    if kind == "id" {
+        return load(frame, node[1])
+    }
+    if kind == "self" {
+        return load(frame, "self")
+    }
+    if kind == "fstr" {
+        alloc text := ""
+        for part in node[1] {
+            alloc v := eval(frame, part)
+            needs_text(v)
+            text := check_size(text + v)
+        }
+        return text
+    }
+    if kind == "bin" {
+        if node[1] == "and" {
+            if truthy(eval(frame, node[2])) == false {
+                return false
+            }
+            return truthy(eval(frame, node[3]))
+        }
+        if node[1] == "or" {
+            if truthy(eval(frame, node[2])) {
+                return true
+            }
+            return truthy(eval(frame, node[3]))
+        }
+        alloc a := eval(frame, node[2])
+        alloc b := eval(frame, node[3])
+        return binary_op(node[1], a, b)
+    }
+    if kind == "unary" {
+        alloc v := eval(frame, node[2])
+        if node[1] == "not"  { return truthy(v) == false }
+        if node[1] == "neg"  { return -v }
+        if node[1] == "bnot" { return ~v }
+        return v
+    }
+    if kind == "ternary" {
+        if truthy(eval(frame, node[1])) {
+            return eval(frame, node[2])
+        }
+        return eval(frame, node[3])
+    }
+    if kind == "coalesce" {
+        alloc v := eval(frame, node[1])
+        if type_of(v) == 0 {
+            return eval(frame, node[2])
+        }
+        return v
+    }
+    if kind == "range" {
+        alloc lo := eval(frame, node[1])
+        return int_range(lo, eval(frame, node[2]), node[3])
+    }
+    if kind == "in" or kind == "not_in" {
+        alloc needle := eval(frame, node[1])
+        alloc found := false
+        if node[2][0] == "range" {
+            alloc lo := eval(frame, node[2][1])
+            found := in_range(needle, lo, eval(frame, node[2][2]), node[2][3])
+        } else {
+            found := contains(needle, eval(frame, node[2]))
+        }
+        if kind == "in" {
+            return found
+        }
+        return found == false
+    }
+    if kind == "is" or kind == "is_not" {
+        alloc v := eval(frame, node[1])
+        alloc yes := is_instance(v, eval(frame, node[2]))
+        if kind == "is" {
+            return yes
+        }
+        return yes == false
+    }
+    if kind == "call" {
+        return eval_call(frame, node)
+    }
+    if kind == "super_call" {
+        alloc parent := load(frame, "super")
+        alloc methods := parent["__rf_class__"].methods
+        alloc method := methods[node[1]]
+        alloc obj := load(frame, "self")
+        return method([obj] + eval_args(frame, node[2]))
+    }
+    if kind == "anon_func" {
+        alloc captured := {}
+        if frame.top == false or length(frame.comps) > 0 {
+            captured := visible(frame)
+        }
+        return make_proc("", node[1], node[2], captured)
+    }
+    if kind == "index" {
+        alloc base := eval(frame, node[1])
+        return index_of(base, eval(frame, node[2]))
+    }
+    if kind == "dot" {
+        alloc base := eval(frame, node[1])
+        if type_of(base) != 6 {
+            type_error("no attributes")
+        }
+        return base[node[2]]
+    }
+    if kind == "slice" {
+        alloc base := eval(frame, node[1])
+        alloc start := eval(frame, node[2])
+        alloc stop := none
+        if node[3] != false {
+            stop := eval(frame, node[3])
+        }
+        for b in [start, stop] {
+            if type_of(b) != 0 and type_of(b) != 2 {
+                known("slice-bounds")
+            }
+        }
+        return stepped_slice(base, start, stop, 1)
+    }
+    if kind == "slice_step" {
+        alloc base := eval(frame, node[1])
+        alloc bounds := [none, none, none]
+        for i in 0..3 {
+            if node[2 + i] != false {
+                bounds[i] := eval(frame, node[2 + i])
+            }
+        }
+        return stepped_slice(base, bounds[0], bounds[1], bounds[2])
+    }
+    if kind == "list" {
+        alloc xs := []
+        for item in node[1] {
+            if item[0] == "spread" {
+                alloc more := eval(frame, item[1])
+                if type_of(more) != 5 {
+                    type_error("only a list can be spread in a list")
+                }
+                for v in more {
+                    append(xs, v)
+                }
+            } else {
+                append(xs, eval(frame, item))
+            }
+        }
+        return check_size(xs)
+    }
+    if kind == "dict" {
+        alloc d := {}
+        for pair in node[1] {
+            if length(pair) == 3 {
+                alloc more := eval(frame, pair[1])
+                if type_of(more) != 6 {
+                    type_error("only a dict can be spread in a dict")
+                }
+                if is_object(more) {
+                    give_up("looking inside an object")
+                }
+                for k, v in more {
+                    d[k] := v
+                }
+            } else {
+                d[pair[0]] := eval(frame, pair[1])
+            }
+        }
+        return d
+    }
+    if kind == "list_comp" {
+        alloc xs := []
+        proc add_item() {
+            append(xs, eval(frame, node[1]))
+        }
+        eval_comprehension(frame, node[2], node[3], node[4], node[5], add_item)
+        return check_size(xs)
+    }
+    if kind == "dict_comp" {
+        alloc d := {}
+        proc add_pair() {
+            alloc k := eval(frame, node[1])
+            alloc v := eval(frame, node[2])
+            if type_of(k) != 4 {
+                needs_text(k)
+            }
+            d[k] := v
+        }
+        eval_comprehension(frame, node[3], node[4], node[5], node[6], add_pair)
+        return d
+    }
+    raise("reference: unknown expression " + kind)
+}
+
+# === Statements ===========================================================
+#
+# exec gives false when the statement simply ended, or how it left:
+# ["break"], ["continue"], ["return", value].
+
+proc exec_block(frame, block) {
+    for stmt in block[1] {
+        alloc done := exec(frame, stmt)
+        if done != false {
+            return done
+        }
+    }
+    return false
+}
+
+# One pass through a loop's body: "go on", "stop", or how to leave.
+proc exec_body(frame, body) {
+    step()
+    alloc done := exec_block(frame, body)
+    if done == false or done[0] == "continue" {
+        return "go on"
+    }
+    if done[0] == "break" {
+        return "stop"
+    }
+    return done
+}
+
+proc set_index(base, i, value) {
+    if type_of(base) == 6 {
+        if type_of(i) != 4 {
+            needs_text(i)
+        }
+    }
+    base[i] := value
+}
+
+proc set_attr(base, name, value) {
+    if type_of(base) != 6 {
+        type_error("no attributes")
+    }
+    base[name] := value
+}
+
+# Run a block and turn an error into ["error", text].
+proc attempt(frame, block) {
+    alloc done := false
+    alloc depth := length(frame.comps)
+    alloc call_depth := rf_depth
+    try {
+        done := exec_block(frame, block)
+    } except err {
+        if rf_abort != "" {
+            raise(err)
+        }
+        done := ["error", err]
+    }
+    list_truncate(frame.comps, depth)
+    rf_depth := call_depth
+    return done
+}
+
+proc exec(frame, stmt) {
+    step()
+    alloc kind := stmt[0]
+    if kind == "decl" {
+        declare(frame, stmt[1], eval(frame, stmt[2]))
+        return false
+    }
+    if kind == "assign" {
+        alloc v := eval(frame, stmt[2])
+        store(frame, stmt[1], v)
+        return false
+    }
+    if kind == "aug_assign" {
+        alloc old := load(frame, stmt[1])
+        alloc by := eval(frame, stmt[3])
+        store(frame, stmt[1], binary_op(stmt[2], old, by))
+        return false
+    }
+    if kind == "destr_decl" {
+        alloc v := eval(frame, stmt[2])
+        bind(frame, stmt[1], v)
+        return false
+    }
+    if kind == "destr_assign" {
+        alloc v := eval(frame, stmt[2])
+        proc store_it(name, item) {
+            store(frame, name, item)
+        }
+        destructure(stmt[1], v, store_it)
+        return false
+    }
+    if kind == "index_assign" {
+        alloc base := eval(frame, stmt[1])
+        alloc i := eval(frame, stmt[2])
+        set_index(base, i, eval(frame, stmt[3]))
+        return false
+    }
+    if kind == "attr_assign" {
+        alloc base := eval(frame, stmt[1])
+        set_attr(base, stmt[2], eval(frame, stmt[3]))
+        return false
+    }
+    if kind == "aug_index_assign" {
+        alloc base := eval(frame, stmt[1])
+        alloc i := eval(frame, stmt[2])
+        alloc old := index_of(base, i)
+        alloc by := eval(frame, stmt[4])
+        set_index(base, i, binary_op(stmt[3], old, by))
+        return false
+    }
+    if kind == "aug_attr_assign" {
+        alloc base := eval(frame, stmt[1])
+        if type_of(base) != 6 {
+            type_error("no attributes")
+        }
+        alloc old := base[stmt[2]]
+        alloc by := eval(frame, stmt[4])
+        set_attr(base, stmt[2], binary_op(stmt[3], old, by))
+        return false
+    }
+    if kind == "emit" {
+        alloc v := eval(frame, stmt[1])
+        needs_text(v)
+        append(rf_out, "" + v)
+        return false
+    }
+    if kind == "expr_stmt" {
+        eval(frame, stmt[1])
+        return false
+    }
+    if kind == "if" {
+        if truthy(eval(frame, stmt[1])) {
+            return exec_block(frame, stmt[2])
+        }
+        if stmt[3] == false {
+            return false
+        }
+        if stmt[3][0] == "if" {
+            return exec(frame, stmt[3])
+        }
+        return exec_block(frame, stmt[3])
+    }
+    if kind == "loop" {
+        loop truthy(eval(frame, stmt[1])) {
+            alloc went := exec_body(frame, stmt[2])
+            if went == "stop" {
+                return false
+            }
+            if went != "go on" {
+                return went
+            }
+        }
+        return false
+    }
+    if kind == "for" {
+        alloc next := iterate(frame, stmt[2], stmt[4] != false)
+        loop true {
+            alloc got := next()
+            if got == false {
+                return false
+            }
+            bind(frame, stmt[1], got[0])
+            if stmt[4] != false {
+                bind(frame, stmt[4], got[1])
+            }
+            alloc went := exec_body(frame, stmt[3])
+            if went == "stop" {
+                return false
+            }
+            if went != "go on" {
+                return went
+            }
+        }
+    }
+    if kind == "break" or kind == "continue" {
+        return [kind]
+    }
+    if kind == "return" {
+        return ["return", eval(frame, stmt[1])]
+    }
+    if kind == "match" {
+        alloc subject := eval(frame, stmt[1])
+        for arm in stmt[2] {
+            for candidate in arm[0] {
+                if equal(subject, eval(frame, candidate)) {
+                    return exec_block(frame, arm[1])
+                }
+            }
+        }
+        if stmt[3] == false {
+            return false
+        }
+        return exec_block(frame, stmt[3])
+    }
+    if kind == "try" {
+        alloc done := attempt(frame, stmt[1])
+        if stmt[3] != false and done != false and done[0] == "error" {
+            if stmt[2] != false {
+                declare(frame, stmt[2], done[1])
+            }
+            done := attempt(frame, stmt[3])
+        }
+        if stmt[4] != false {
+            alloc last := attempt(frame, stmt[4])
+            if last != false {
+                done := last
+            }
+        }
+        if done != false and done[0] == "error" {
+            reraise(done[1])
+        }
+        return done
+    }
+    if kind == "facts" {
+        if truthy(eval(frame, stmt[1])) == false {
+            alloc nothing := []
+            facts length(nothing) == 1
+        }
+        return false
+    }
+    if kind == "func" {
+        if frame.top {
+            rf_globals[stmt[1]] := rf_procs[stmt[1]]
+            return false
+        }
+        declare(frame, stmt[1], none)
+        alloc cell := frame.cells[stmt[1]]
+        cell[0] := make_proc(stmt[1], stmt[2], stmt[3], visible(frame))
+        return false
+    }
+    if kind == "class" {
+        make_class(frame, stmt)
+        return false
+    }
+    if kind == "block" {
+        return exec_block(frame, stmt)
+    }
+    raise("reference: unknown statement " + kind)
+}
+
+# === Entry point ==========================================================
+
+# Run a program, given as the list of its statements.
+#
+#   out    what it prints, one piece per `emit`
+#   error  the error that ended it, "" when it ended by itself
+#   abort  why the run was given up, "" when it was not
+proc run(program, step_limit) {
+    return run_with({}, program, step_limit)
+}
+
+proc run_with(globals, program, step_limit) {
+    rf_out := []
+    rf_globals := globals
+    rf_procs := {}
+    rf_steps := 0
+    rf_step_limit := step_limit
+    rf_abort := ""
+    rf_depth := 0
+    alloc frame := new_frame({})
+    frame.top := true
+    # A top-level proc can be called from the start. Its name holds it as
+    # a value only once the statement that defines it has run.
+    for stmt in program {
+        if stmt[0] == "func" {
+            alloc f := make_proc("", stmt[2], stmt[3], {})
+            rf_procs[stmt[1]] := f
+        }
+    }
+    if has_key(rf_procs, "show_float") {
+        rf_procs["show_float"] := native_show_float
+    }
+    alloc failed := ""
+    try {
+        for stmt in program {
+            exec(frame, stmt)
+        }
+    } except err {
+        failed := err
+    }
+    return {out: rf_out, error: failed, abort: rf_abort, steps: rf_steps}
+}
+
+# The same for a program with stated answers, kept in the file `path`.
+proc run_known(program, path) {
+    rf_lenient := true
+    alloc done := run_with({args: [path], module_file: path, current_dir: current_dir}, program, 1000000000)
+    rf_lenient := false
+    return done
+}

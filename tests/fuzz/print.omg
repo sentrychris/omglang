@@ -1,0 +1,572 @@
+;;;omg
+
+# Turns a syntax tree back into source text. The tree has the shape the
+# parser in src/compiler.omg makes, so parsing the text again must give
+# the same tree: that is one of the properties the fuzzer checks.
+#
+# Parentheses are left out wherever docs/agents/language.md says they are
+# not needed, because a missing pair is what shows a mistake in the
+# parser's precedence. With a random source (`set_random`) the layout
+# varies too: spare parentheses, no spaces round operators, other ways
+# to write the same number or string, comments, line breaks in lists.
+
+# Binding strength, from the table in docs/agents/language.md.
+alloc P_EXPR := 1
+alloc P_COALESCE := 2
+alloc P_PIPE := 3
+alloc P_NOT := 6
+alloc P_CMP := 7
+alloc P_RANGE := 8
+alloc P_BOR := 9
+alloc P_UNARY := 15
+alloc P_POW := 16
+alloc P_POSTFIX := 17
+alloc P_PRIMARY := 18
+
+alloc BINARY := freeze({
+    "or": [4, "or"], "and": [5, "and"],
+    eq: [7, "=="], ne: [7, "!="], lt: [7, "<"], le: [7, "<="], gt: [7, ">"], ge: [7, ">="],
+    bor: [9, "|"], bxor: [10, "^"], band: [11, "&"],
+    shl: [12, "<<"], shr: [12, ">>"],
+    add: [13, "+"], sub: [13, "-"],
+    mul: [14, "*"], div: [14, "/"], floor_div: [14, "//"], mod: [14, "%"],
+    pow: [16, "**"]
+})
+
+alloc UNARY := freeze({neg: "-", plus: "+", bnot: "~"})
+
+# === Random layout ========================================================
+
+alloc pr_random := false        # a proc: pr_random(n) gives 0 .. n-1
+alloc pr_in_fstring := 0        # inside f"{...}": keep to one line
+alloc pr_known := {}            # see tests/fuzz/known/
+alloc pr_in_return := false
+
+proc set_known(names) {
+    pr_known := names
+}
+
+proc set_random(below) {
+    pr_random := below
+}
+
+proc chance(percent) {
+    if type_of(pr_random) != 7 {
+        return false
+    }
+    return pr_random(100) < percent
+}
+
+# === Literals =============================================================
+
+proc print_int(v) {
+    if v >= 0 and chance(6) {
+        return "0x" + hex(v)
+    }
+    if v >= 0 and chance(3) {
+        return "0b" + binary(v)
+    }
+    alloc text := "" + v
+    if length(text) > 3 and chance(10) {
+        return text[0:length(text) - 3] + "_" + text[length(text) - 3:]
+    }
+    return text
+}
+
+proc print_char(c, in_fstring) {
+    alloc code := ascii(c)
+    if c == "\"" { return "\\\"" }
+    if c == "\\" { return "\\\\" }
+    if c == "\n" and (pr_in_fstring > 0 or pr_in_return or chance(90)) { return "\\n" }
+    if c == "\t" and chance(80) { return "\\t" }
+    if c == "\r" { return "\\r" }
+    if code == 0 { return "\\0" }
+    if in_fstring and (c == "{" or c == "}") { return c + c }
+    if code < 32 and c != "\n" and c != "\t" { return "\\x" + pad_hex(code, 2) }
+    if chance(2) {
+        if code < 256 and chance(50) { return "\\x" + pad_hex(code, 2) }
+        if code < 65536 and chance(50) { return "\\u" + pad_hex(code, 4) }
+        return "\\u{" + hex(code) + "}"
+    }
+    return c
+}
+
+proc pad_hex(n, width) {
+    alloc text := hex(n)
+    loop length(text) < width {
+        text := "0" + text
+    }
+    return text
+}
+
+proc print_chars(s, in_fstring) {
+    alloc parts := []
+    for c in s {
+        append(parts, print_char(c, in_fstring))
+    }
+    return list_join(parts, "")
+}
+
+proc print_string(s) {
+    return "\"" + print_chars(s, false) + "\""
+}
+
+proc print_fstring(parts) {
+    alloc text := "f\""
+    pr_in_fstring += 1
+    for part in parts {
+        if part[0] == "str" {
+            text += print_chars(part[1], true)
+        } else {
+            alloc inner := print_expr(part, P_EXPR)
+            if inner[0] == "{" {
+                inner := " " + inner
+            }
+            text += "{" + inner + "}"
+        }
+    }
+    pr_in_fstring -= 1
+    return text + "\""
+}
+
+# === Expressions ==========================================================
+
+proc wrap(text, own, wanted) {
+    if own < wanted or chance(4) {
+        return "(" + text + ")"
+    }
+    return text
+}
+
+proc infix(left, op, right) {
+    # Letters need spaces; anything else can do without them.
+    if chance(12) and str_find("abcdefghijklmnopqrstuvwxyz", op[0]) < 0 {
+        return left + op + right
+    }
+    return left + " " + op + " " + right
+}
+
+proc comma_list(texts, open, close) {
+    if length(texts) == 0 {
+        return open + close
+    }
+    alloc sep := ", "
+    alloc tail := ""
+    if pr_in_fstring == 0 and chance(5) {
+        sep := ",\n    "
+    }
+    if chance(5) {
+        tail := ","
+    }
+    return open + list_join(texts, sep) + tail + close
+}
+
+proc print_args(args) {
+    alloc texts := []
+    for a in args {
+        append(texts, print_expr(a, P_EXPR))
+    }
+    return comma_list(texts, "(", ")")
+}
+
+proc print_target(target) {
+    if type_of(target) == 4 {
+        return target
+    }
+    alloc texts := []
+    for item in target[1] {
+        if item[0] == "pattern" {
+            append(texts, print_target(item))
+        } else {
+            append(texts, item[1])
+        }
+    }
+    return comma_list(texts, "[", "]")
+}
+
+proc print_targets(var1, var2) {
+    if var2 == false {
+        return print_target(var1)
+    }
+    return print_target(var1) + ", " + print_target(var2)
+}
+
+proc print_comp_tail(var1, var2, iter, cond) {
+    alloc text := " for " + print_targets(var1, var2) + " in " + print_expr(iter, P_EXPR)
+    if cond != false {
+        text += " if " + print_expr(cond, P_EXPR)
+    }
+    return text
+}
+
+proc is_name(s) {
+    if length(s) == 0 or is_keyword(s) {
+        return false
+    }
+    for i, c in s {
+        if str_find("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c) < 0 {
+            if i == 0 or str_find("0123456789", c) < 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+alloc KEYWORDS := ["alloc", "emit", "if", "elif", "else", "loop", "for", "in",
+    "break", "continue", "proc", "return", "match", "case", "try", "except",
+    "finally", "class", "extends", "super", "self", "static", "is", "facts",
+    "import", "as", "not", "and", "or", "true", "false", "none"]
+
+proc is_keyword(s) {
+    return s in KEYWORDS
+}
+
+proc print_key(k) {
+    if is_name(k) and chance(10) == false {
+        return k
+    }
+    return print_string(k)
+}
+
+proc ends_with_digit(s) {
+    return length(s) > 0 and str_find("0123456789", s[-1]) >= 0
+}
+
+# The part before `(`, `[` or `.`.
+proc print_base(node) {
+    if node[0] == "num" or node[0] == "fnum" {
+        return "(" + print_expr(node, P_EXPR) + ")"
+    }
+    return print_expr(node, P_POSTFIX)
+}
+
+# Source text of `node`, in parentheses if it binds less tightly than
+# `wanted`.
+proc print_expr(node, wanted) {
+    alloc kind := node[0]
+    if kind == "num"  { return wrap(print_int(node[1]), P_PRIMARY, wanted) }
+    if kind == "fnum" { return wrap(node[1], P_PRIMARY, wanted) }
+    if kind == "str"  { return wrap(print_string(node[1]), P_PRIMARY, wanted) }
+    if kind == "fstr" { return wrap(print_fstring(node[1]), P_PRIMARY, wanted) }
+    if kind == "none" { return "none" }
+    if kind == "id"   { return wrap(node[1], P_PRIMARY, wanted) }
+    if kind == "self" { return "self" }
+    if kind == "bool" {
+        if node[1] { return "true" }
+        return "false"
+    }
+    if kind == "bin" {
+        alloc own := BINARY[node[1]][0]
+        alloc op := BINARY[node[1]][1]
+        if node[1] == "pow" {
+            return wrap(infix(print_base(node[2]), op, print_expr(node[3], P_UNARY)), own, wanted)
+        }
+        return wrap(infix(print_expr(node[2], own), op, print_expr(node[3], own + 1)), own, wanted)
+    }
+    if kind == "unary" {
+        if node[1] == "not" {
+            return wrap("not " + print_expr(node[2], P_NOT), P_NOT, wanted)
+        }
+        return wrap(UNARY[node[1]] + print_expr(node[2], P_UNARY), P_UNARY, wanted)
+    }
+    if kind == "in" or kind == "not_in" or kind == "is" or kind == "is_not" {
+        alloc word := kind
+        if kind == "not_in" { word := "not in" }
+        if kind == "is_not" { word := "is not" }
+        return wrap(print_expr(node[1], P_CMP) + " " + word + " " + print_expr(node[2], P_RANGE), P_CMP, wanted)
+    }
+    if kind == "range" {
+        alloc op := ".."
+        if node[3] { op := "..=" }
+        return wrap(infix(print_expr(node[1], P_BOR), op, print_expr(node[2], P_BOR)), P_RANGE, wanted)
+    }
+    if kind == "ternary" {
+        alloc text := infix(print_expr(node[1], P_COALESCE), "?", print_expr(node[2], P_EXPR))
+        return wrap(infix(text, ":", print_expr(node[3], P_EXPR)), P_EXPR, wanted)
+    }
+    if kind == "coalesce" {
+        return wrap(infix(print_expr(node[1], P_COALESCE), "??", print_expr(node[2], P_PIPE)), P_COALESCE, wanted)
+    }
+    if kind == "call" {
+        if length(node[2]) > 0 and chance(8) {
+            # f(a, b) is also a |> f(b).
+            alloc right := print_base(node[1])
+            if length(node[2]) > 1 or node[1][0] == "call" or chance(30) {
+                right += print_args(node[2][1:])
+            }
+            return wrap(infix(print_expr(node[2][0], P_PIPE), "|>", right), P_PIPE, wanted)
+        }
+        return wrap(print_base(node[1]) + print_args(node[2]), P_POSTFIX, wanted)
+    }
+    if kind == "super_call" {
+        return "super." + node[1] + print_args(node[2])
+    }
+    if kind == "index" {
+        return wrap(print_base(node[1]) + "[" + print_expr(node[2], P_EXPR) + "]", P_POSTFIX, wanted)
+    }
+    if kind == "dot" {
+        return wrap(print_base(node[1]) + "." + node[2], P_POSTFIX, wanted)
+    }
+    if kind == "slice" {
+        alloc start := ""
+        if node[2] != ["num", 0, 0] or chance(50) {
+            start := print_expr(node[2], P_EXPR)
+        }
+        return wrap(print_base(node[1]) + "[" + start + ":" + print_bound(node[3]) + "]", P_POSTFIX, wanted)
+    }
+    if kind == "slice_step" {
+        alloc text := print_bound(node[2]) + ":" + print_bound(node[3]) + ":" + print_bound(node[4])
+        return wrap(print_base(node[1]) + "[" + text + "]", P_POSTFIX, wanted)
+    }
+    if kind == "list" {
+        alloc texts := []
+        for item in node[1] {
+            if item[0] == "spread" {
+                append(texts, "*" + print_expr(item[1], P_EXPR))
+            } else {
+                append(texts, print_expr(item, P_EXPR))
+            }
+        }
+        return comma_list(texts, "[", "]")
+    }
+    if kind == "dict" {
+        alloc texts := []
+        for pair in node[1] {
+            if length(pair) == 3 {
+                append(texts, "**" + print_expr(pair[1], P_EXPR))
+            } else {
+                append(texts, print_key(pair[0]) + ": " + print_expr(pair[1], P_EXPR))
+            }
+        }
+        return comma_list(texts, "{", "}")
+    }
+    if kind == "list_comp" {
+        return "[" + print_expr(node[1], P_EXPR) + print_comp_tail(node[2], node[3], node[4], node[5]) + "]"
+    }
+    if kind == "dict_comp" {
+        return "{" + print_expr(node[1], P_EXPR) + ": " + print_expr(node[2], P_EXPR) + print_comp_tail(node[3], node[4], node[5], node[6]) + "}"
+    }
+    if kind == "anon_func" {
+        return "proc(" + list_join(node[1], ", ") + ") " + print_block(node[2], "    ")
+    }
+    panic("print: unknown expression " + kind)
+}
+
+proc print_bound(node) {
+    if node == false {
+        return ""
+    }
+    return print_expr(node, P_EXPR)
+}
+
+# === Statements ===========================================================
+
+proc print_block(block, indent) {
+    if length(block[1]) == 0 {
+        return "{ }"
+    }
+    alloc inner := indent + "    "
+    return "{\n" + print_stmts(block[1], inner) + indent + "}"
+}
+
+# Can `stmt` follow `before` on the same line? It has to start with a
+# word that cannot carry on the expression before it.
+proc can_share_line(before, stmt) {
+    if before == false or before[0] == "return" {
+        return false
+    }
+    return stmt[0] in ["decl", "emit", "if", "loop", "for", "assign", "try", "facts"]
+}
+
+proc print_stmts(stmts, indent) {
+    alloc parts := []
+    alloc before := false
+    for stmt in stmts {
+        if before != false {
+            if can_share_line(before, stmt) and chance(4) {
+                append(parts, " ")
+            } else {
+                if chance(2) {
+                    append(parts, "  # a comment; with \"quotes\" {")
+                } elif chance(1) {
+                    append(parts, " /* and\nanother } */")
+                }
+                append(parts, "\n" + indent)
+            }
+        } else {
+            append(parts, indent)
+        }
+        append(parts, print_stmt(stmt, indent))
+        before := stmt
+    }
+    append(parts, "\n")
+    return list_join(parts, "")
+}
+
+proc print_else(tail, indent) {
+    if tail == false {
+        return ""
+    }
+    alloc gap := " "
+    if chance(5) {
+        gap := "\n" + indent
+    }
+    if tail[0] == "if" {
+        alloc word := "elif "
+        if chance(20) { word := "else if " }
+        return gap + word + print_expr(tail[1], P_EXPR) + " " + print_block(tail[2], indent) + print_else(tail[3], indent)
+    }
+    return gap + "else " + print_block(tail, indent)
+}
+
+proc print_proc(name, params, body, indent) {
+    alloc tail := ""
+    if length(params) > 0 and chance(5) {
+        tail := ","
+    }
+    return "proc " + name + "(" + list_join(params, ", ") + tail + ") " + print_block(body, indent)
+}
+
+proc print_class(stmt, indent) {
+    alloc text := "class " + stmt[1]
+    if stmt[2] != false {
+        text += " extends " + print_base(stmt[2])
+    }
+    text += " {\n"
+    alloc inner := indent + "    "
+    for f in stmt[3] {
+        text += inner + "alloc " + f[0] + " := " + print_expr(f[1], P_EXPR) + "\n"
+    }
+    for f in stmt[4] {
+        text += inner + "static alloc " + f[0] + " := " + print_expr(f[1], P_EXPR) + "\n"
+    }
+    for m in stmt[5] {
+        text += inner + print_proc(m[0], m[1], m[2], inner) + "\n"
+    }
+    for m in stmt[6] {
+        text += inner + "static " + print_proc(m[0], m[1], m[2], inner) + "\n"
+    }
+    return text + indent + "}"
+}
+
+proc print_assign(target, value) {
+    return infix(target, ":=", print_expr(value, P_EXPR))
+}
+
+proc print_aug(target, op, value) {
+    return infix(target, BINARY[op][1] + "=", print_expr(value, P_EXPR))
+}
+
+proc print_stmt(stmt, indent) {
+    alloc kind := stmt[0]
+    if kind == "decl"        { return "alloc " + print_assign(stmt[1], stmt[2]) }
+    if kind == "destr_decl"  { return "alloc " + print_assign(print_target(stmt[1]), stmt[2]) }
+    if kind == "assign"      { return print_assign(stmt[1], stmt[2]) }
+    if kind == "destr_assign" { return print_assign(print_target(stmt[1]), stmt[2]) }
+    if kind == "index_assign" {
+        return print_assign(print_place(stmt[1]) + "[" + print_expr(stmt[2], P_EXPR) + "]", stmt[3])
+    }
+    if kind == "attr_assign" { return print_assign(print_place(stmt[1]) + "." + stmt[2], stmt[3]) }
+    if kind == "aug_assign"  { return print_aug(stmt[1], stmt[2], stmt[3]) }
+    if kind == "aug_index_assign" {
+        return print_aug(print_place(stmt[1]) + "[" + print_expr(stmt[2], P_EXPR) + "]", stmt[3], stmt[4])
+    }
+    if kind == "aug_attr_assign" { return print_aug(print_place(stmt[1]) + "." + stmt[2], stmt[3], stmt[4]) }
+    if kind == "emit"        { return "emit " + print_expr(stmt[1], P_EXPR) }
+    if kind == "facts"       { return "facts " + print_expr(stmt[1], P_EXPR) }
+    if kind == "expr_stmt"   { return print_call_stmt(stmt[1]) }
+    if kind == "if" {
+        return "if " + print_expr(stmt[1], P_EXPR) + " " + print_block(stmt[2], indent) + print_else(stmt[3], indent)
+    }
+    if kind == "loop" {
+        return "loop " + print_expr(stmt[1], P_EXPR) + " " + print_block(stmt[2], indent)
+    }
+    if kind == "for" {
+        return "for " + print_targets(stmt[1], stmt[4]) + " in " + print_expr(stmt[2], P_EXPR) + " " + print_block(stmt[3], indent)
+    }
+    if kind == "break" or kind == "continue" { return kind }
+    if kind == "return" {
+        if stmt[1][0] == "none" and chance(50) {
+            return "return"
+        }
+        pr_in_return := has_key(pr_known, "return-long-string")
+        alloc value := print_expr(stmt[1], P_EXPR)
+        pr_in_return := false
+        return "return " + value
+    }
+    if kind == "match" {
+        alloc text := "match " + print_expr(stmt[1], P_EXPR) + " {\n"
+        alloc inner := indent + "    "
+        for arm in stmt[2] {
+            alloc texts := []
+            for p in arm[0] {
+                alloc t := print_expr(p, P_EXPR)
+                if length(texts) > 0 and t[0] == "{" {
+                    # After a comma, `{` starts the body of the arm.
+                    t := "(" + t + ")"
+                }
+                append(texts, t)
+            }
+            text += inner + "case " + list_join(texts, ", ") + " " + print_block(arm[1], inner) + "\n"
+        }
+        if stmt[3] != false {
+            text += inner + "else " + print_block(stmt[3], inner) + "\n"
+        }
+        return text + indent + "}"
+    }
+    if kind == "try" {
+        alloc text := "try " + print_block(stmt[1], indent)
+        if stmt[3] != false {
+            text += " except "
+            if stmt[2] != false {
+                text += stmt[2] + " "
+            }
+            text += print_block(stmt[3], indent)
+        }
+        if stmt[4] != false {
+            text += " finally " + print_block(stmt[4], indent)
+        }
+        return text
+    }
+    if kind == "func"  { return print_proc(stmt[1], stmt[2], stmt[3], indent) }
+    if kind == "class" { return print_class(stmt, indent) }
+    if kind == "block" { return print_block(stmt, indent) }
+    if kind == "import" { return "import " + print_string(stmt[1]) + " as " + stmt[2] }
+    panic("print: unknown statement " + kind)
+}
+
+# What stands left of `:=`: names, indexes and attributes, with no
+# parentheses of their own.
+proc print_place(node) {
+    if node[0] == "id"   { return node[1] }
+    if node[0] == "self" { return "self" }
+    if node[0] == "dot"  { return print_place(node[1]) + "." + node[2] }
+    if node[0] == "index" {
+        return print_place(node[1]) + "[" + print_expr(node[2], P_EXPR) + "]"
+    }
+    panic("print: cannot assign to " + node[0])
+}
+
+# A call that is a statement has to start with a name.
+proc print_call_stmt(node) {
+    if node[0] != "call" {
+        return print_expr(node, P_PIPE)
+    }
+    return print_callee(node[1]) + print_args(node[2])
+}
+
+proc print_callee(node) {
+    if node[0] == "id" or node[0] == "self" { return print_place(node) }
+    if node[0] == "dot"  { return print_callee(node[1]) + "." + node[2] }
+    if node[0] == "index" {
+        return print_callee(node[1]) + "[" + print_expr(node[2], P_EXPR) + "]"
+    }
+    if node[0] == "call" { return print_callee(node[1]) + print_args(node[2]) }
+    return print_expr(node, P_POSTFIX)
+}
+
+proc print_program(stmts) {
+    pr_in_fstring := 0
+    return ";;;omg\n" + print_stmts(stmts, "")
+}

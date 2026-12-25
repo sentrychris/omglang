@@ -12,6 +12,7 @@ add a conformance case.
 | --------- | -- | ------ | - | ---------- |
 | `module_file` | path | path | path | `""` (use `args[0]`) |
 | Recursion depth | memory only | about a million small frames | about 15,000 (under 2,000 on macOS) | engine's limit |
+| Last digits of a Float `%`, as in `1.1 % 0.1` | 0.0; as C where `omg` is built through C (macOS) | 0.0 | 0.0, but 2.7755575615628914e-17 where the C compiler makes one instruction of `a - q * b`: on ARM, and with clang on x86-64 too when it knows both numbers | 0.0 |
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | no |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |

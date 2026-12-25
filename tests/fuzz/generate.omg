@@ -1,0 +1,1689 @@
+;;;omg
+
+# Writes random programs, as syntax trees of the shape the parser in
+# src/compiler.omg makes.
+#
+# A program is a few globals, classes and procs, and then a number of
+# cases that use them, each inside a `try` that prints the kind of error
+# that ended it. Expressions are built for a type, so most of them work;
+# now and then one of another type is put in, because the back ends guess
+# types to go faster and a wrong guess is what we are after. Loops are
+# counted and procs only call procs made before them, so programs end.
+#
+# Types: "int" "float" "str" "bool" "none" "bytes", ["list", T],
+# ["dict", T], ["proc", [T...], T] and ["obj", class number].
+
+alloc gn_below := false     # gn_below(n): 0 .. n-1
+alloc gn_names := 0         # counter for fresh names
+alloc gn_taken := {}        # names from FOREIGN in use
+alloc gn_vars := []         # names in reach, innermost last: {name, type, fixed}
+alloc gn_procs := []        # top-level procs so far: {name, params, result}
+alloc gn_classes := []      # classes so far
+alloc gn_budget := 0        # nodes left for this case
+alloc gn_result := false    # type the proc being written returns, or false
+alloc gn_in_proc := false
+alloc gn_loops := 0         # loops around this statement in this proc
+alloc gn_blocks := 0        # blocks around it
+alloc gn_self := -1         # class whose method is being written, or -1
+alloc gn_method_limit := 0  # methods of `self` numbered below this may be called
+alloc gn_plain := 0         # above 0: no procs written inside expressions
+
+# Differences that are known and not fixed: see tests/fuzz/known/. What
+# the reference cannot tell while it runs is left out here instead.
+alloc gn_known := {}
+
+proc set_known(names) {
+    gn_known := names
+}
+
+# === Choosing =============================================================
+
+proc below(n) {
+    return gn_below(n)
+}
+
+proc chance(percent) {
+    return gn_below(100) < percent
+}
+
+proc pick(xs) {
+    return xs[gn_below(length(xs))]
+}
+
+# pick_weighted([[weight, value], ...])
+proc pick_weighted(table) {
+    alloc total := 0
+    for row in table {
+        total += row[0]
+    }
+    alloc at := gn_below(total)
+    for row in table {
+        if at < row[0] {
+            return row[1]
+        }
+        at -= row[0]
+    }
+}
+
+# Names that mean something in the languages OMG is turned into. Taken
+# from the front, so that each is used once.
+alloc FOREIGN := ["constructor", "var", "function", "this", "new", "delete", "typeof", "void", "with",
+    "yield", "await", "let", "const", "arguments", "eval", "undefined", "null", "NaN", "Infinity",
+    "Object", "Math", "Map", "BigInt", "Number", "prototype", "__proto__", "hasOwnProperty", "toString",
+    "valueOf", "require", "module", "process", "globalThis", "double", "char", "long", "struct",
+    "union", "switch", "goto", "sizeof", "main", "printf", "malloc", "errno", "NULL", "stdout", "register",
+    "volatile", "inline", "memcpy", "Value", "sp", "locals", "globals", "stack", "frame", "pc", "rax"]
+
+proc fresh(prefix) {
+    gn_names += 1
+    if gn_below(16) == 0 {
+        alloc name := pick(FOREIGN)
+        if has_key(gn_taken, name) == false {
+            gn_taken[name] := true
+            return name
+        }
+    }
+    return prefix + gn_names
+}
+
+# === Building trees =======================================================
+
+proc num(v) {
+    if v < 0 {
+        return ["unary", "neg", ["num", 0 - v, 0], 0]
+    }
+    return ["num", v, 0]
+}
+
+proc str(s) {
+    return ["str", s, 0]
+}
+
+proc id(name) {
+    return ["id", name, 0]
+}
+
+proc bin(op, a, b) {
+    if (op == "eq" or op == "ne") and has_key(gn_known, "bool-equals-none") {
+        if a[0] == "none" { a := int_literal() }
+        if b[0] == "none" { b := int_literal() }
+    }
+    return ["bin", op, a, b, 0]
+}
+
+proc call(f, args) {
+    return ["call", f, args, 0]
+}
+
+proc call_name(name, args) {
+    return ["call", ["id", name, 0], args, 0]
+}
+
+proc block(stmts) {
+    return ["block", stmts, 0]
+}
+
+proc do(expr) {
+    return ["expr_stmt", expr, 0]
+}
+
+proc out(expr) {
+    return do(call_name("out", [expr]))
+}
+
+proc decl(name, value) {
+    return ["decl", name, value, 0]
+}
+
+# === Types ================================================================
+
+proc is_list(t) {
+    return type_of(t) == 5 and t[0] == "list"
+}
+
+proc is_dict(t) {
+    return type_of(t) == 5 and t[0] == "dict"
+}
+
+proc is_proc(t) {
+    return type_of(t) == 5 and t[0] == "proc"
+}
+
+proc is_obj(t) {
+    return type_of(t) == 5 and t[0] == "obj"
+}
+
+proc scalar_type() {
+    return pick_weighted([[8, "int"], [4, "float"], [5, "str"], [3, "bool"]])
+}
+
+# Something `out` can print.
+proc data_type(depth) {
+    if depth <= 0 or chance(65) {
+        return scalar_type()
+    }
+    return pick_weighted([
+        [6, ["list", data_type(depth - 1)]],
+        [4, ["dict", data_type(depth - 1)]],
+        [2, "bytes"],
+        [1, "none"]
+    ])
+}
+
+proc any_type() {
+    if chance(8) {
+        alloc params := []
+        for i in 0..below(3) {
+            append(params, scalar_type())
+        }
+        return ["proc", params, scalar_type()]
+    }
+    if length(gn_classes) > 0 and chance(10) {
+        return ["obj", below(length(gn_classes))]
+    }
+    return data_type(2)
+}
+
+# === Variables ============================================================
+
+proc add_var(name, type, fixed) {
+    append(gn_vars, {name: name, type: type, fixed: fixed})
+}
+
+# Does the entry at `i` mean something, or has a later one its name?
+proc is_shadowed(i) {
+    alloc k := i + 1
+    loop k < length(gn_vars) {
+        if gn_vars[k].name == gn_vars[i].name {
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+proc in_reach(name) {
+    for v in gn_vars {
+        if v.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+# Variables of type `type`; only ones that may be assigned to when
+# `to_change`. Later names are preferred by the callers.
+proc vars_of(type, to_change) {
+    alloc found := []
+    for i, v in gn_vars {
+        if v.type == type and (to_change == false or v.fixed == false) and is_shadowed(i) == false {
+            append(found, v.name)
+        }
+    }
+    return found
+}
+
+proc pick_var(names) {
+    # Favour what was declared last.
+    if length(names) > 3 and chance(60) {
+        return names[length(names) - 1 - below(3)]
+    }
+    return pick(names)
+}
+
+# A loop variable: one of a few names used again and again, unless it is
+# in use already.
+proc loop_name() {
+    alloc name := pick(["i", "j", "k", "n", "item"])
+    if in_reach(name) {
+        return fresh("i")
+    }
+    return name
+}
+
+# === Literals =============================================================
+
+alloc INTS := [0, 0, 1, 1, 2, 3, 4, 5, 7, 8, 10, 12, 16, 31, 63, 64, 100, 127, 128,
+    255, 256, 1000, 1023, 4096, 65535, 65536]
+alloc BIG_INTS := [2147483647, 2147483648, 4294967295, 4294967296,
+    999999999999, 9007199254740991, 9007199254740992, 9007199254740993,
+    4611686018427387904, 9223372036854775806, 9223372036854775807]
+alloc FLOATS := ["0.0", "1.0", "2.0", "0.5", "0.25", "1.5", "2.5", "3.75", "10.0",
+    "0.1", "0.2", "0.3", "100.125", "1e3", "1.5e2", "3.141592653589793", "1000000.0"]
+alloc BIG_FLOATS := ["1e15", "1e16", "1e22", "1e100", "1e308", "1.7976931348623157e308",
+    "2.2250738585072014e-308", "5e-324", "1e-7", "1e-300",
+    "9007199254740992.0", "9223372036854775807.0", "4503599627370496.5", "4294967295.5"]
+alloc STRINGS := ["", "", "a", "b", "x", "ab", "abc", "hello", "omg", "Hello World", "0", "1",
+    "10", "-3", "2.5", " ", "  x ", "true", "none", "héllo", "日本", "😀", "a😀b",
+    "{x}", "a\"q\"", "back\\slash", "tab\there", "two\nlines", "nul\0in", "aXbXc", "k1"]
+alloc KEYS := ["a", "b", "c", "k1", "two words", "é", "", "1", "if", "__proto__", "constructor", "length"]
+alloc ATTRS := ["a", "b", "c", "k1", "__proto__", "constructor", "toString"]
+
+proc int_literal() {
+    alloc v := 0
+    if chance(5) {
+        v := pick(BIG_INTS)
+    } elif chance(50) {
+        v := below(10)
+    } else {
+        v := pick(INTS)
+    }
+    if chance(22) {
+        return num(0 - v)
+    }
+    return num(v)
+}
+
+proc float_literal() {
+    alloc text := pick(FLOATS)
+    if chance(6) {
+        text := pick(BIG_FLOATS)
+    }
+    alloc node := ["fnum", text, 0]
+    if chance(20) {
+        return ["unary", "neg", node, 0]
+    }
+    return node
+}
+
+proc literal(type) {
+    if type == "int"   { return int_literal() }
+    if type == "float" { return float_literal() }
+    if type == "str"   { return str(pick(STRINGS)) }
+    if type == "bool"  { return ["bool", chance(50), 0] }
+    if type == "none"  { return ["none", 0] }
+    if type == "bytes" {
+        if chance(50) {
+            return call_name("to_bytes", [str(pick(STRINGS))])
+        }
+        return call_name("bytes_repeat", [num(below(256)), num(below(6))])
+    }
+    if is_list(type) {
+        alloc items := []
+        for i in 0..pick([0, 1, 2, 2, 3, 3, 4, 6]) {
+            append(items, literal(type[1]))
+        }
+        return ["list", items, 0]
+    }
+    if is_dict(type) {
+        alloc pairs := []
+        for k in some_keys() {
+            append(pairs, [k, literal(type[1])])
+        }
+        return ["dict", pairs, 0]
+    }
+    if is_proc(type) {
+        return anon_proc(type, 1)
+    }
+    if is_obj(type) {
+        return new_object(type[1], 0)
+    }
+    panic("generate: no literal for " + type)
+}
+
+# Mostly the keys that reading expressions ask for.
+proc some_keys() {
+    alloc keys := []
+    if chance(92) { append(keys, "a") }
+    if chance(85) { append(keys, "b") }
+    for i in 0..below(3) {
+        append(keys, pick(KEYS))
+    }
+    return keys
+}
+
+# === Expressions ==========================================================
+
+proc leaf(type) {
+    alloc names := vars_of(type, false)
+    if length(names) > 0 and chance(75) {
+        return id(pick_var(names))
+    }
+    return literal(type)
+}
+
+# An expression of type `type`, or now and then of another one.
+proc expr(type, depth) {
+    gn_budget -= 1
+    if gn_below(1000) < 12 {
+        alloc other := data_type(1)
+        return typed(other, depth - 1)
+    }
+    return typed(type, depth)
+}
+
+proc typed(type, depth) {
+    if depth <= 0 or gn_budget <= 0 {
+        return leaf(type)
+    }
+    if chance(22) {
+        return leaf(type)
+    }
+    if chance(16) {
+        alloc common := any_shape(type, depth)
+        if common != false {
+            return common
+        }
+    }
+    if type == "int"   { return int_expr(depth) }
+    if type == "float" { return float_expr(depth) }
+    if type == "str"   { return str_expr(depth) }
+    if type == "bool"  { return bool_expr(depth) }
+    if type == "bytes" { return bytes_expr(depth) }
+    if is_list(type)   { return list_expr(type, depth) }
+    if is_dict(type)   { return dict_expr(type, depth) }
+    if is_proc(type)   { return anon_proc(type, depth) }
+    if is_obj(type)    { return new_object(type[1], depth) }
+    return leaf(type)
+}
+
+# Shapes that can give a value of any type.
+proc any_shape(type, depth) {
+    alloc shape := pick(["ternary", "coalesce", "index", "key", "call", "call", "method", "field", "pop", "anon"])
+    alloc d := depth - 1
+    if shape == "ternary" {
+        return ["ternary", condition(d), expr(type, d), expr(type, d), 0]
+    }
+    if shape == "coalesce" {
+        alloc first := expr(type, d)
+        if chance(50) {
+            first := typed("none", d)
+        }
+        return ["coalesce", first, expr(type, d), 0]
+    }
+    if shape == "index" {
+        if type == "none" { return false }
+        return ["index", expr(["list", type], d), small_index(d), 0]
+    }
+    if shape == "key" {
+        if type == "none" { return false }
+        return read_key(expr(["dict", type], d))
+    }
+    if shape == "call" {
+        return call_for(type, d)
+    }
+    if shape == "method" {
+        return method_call(type, d)
+    }
+    if shape == "field" {
+        return field_read(type)
+    }
+    if shape == "pop" {
+        alloc names := vars_of(["list", type], true)
+        if length(names) == 0 { return false }
+        if chance(60) {
+            return call_name("list_pop", [id(pick_var(names))])
+        }
+        return call_name("list_pop", [id(pick_var(names)), small_index(0)])
+    }
+    # A proc written on the spot and called.
+    if gn_plain > 0 {
+        return false
+    }
+    alloc params := []
+    alloc args := []
+    for i in 0..below(3) {
+        alloc t := scalar_type()
+        append(params, t)
+        append(args, expr(t, d))
+    }
+    return call(anon_proc(["proc", params, type], d), args)
+}
+
+proc read_key(base) {
+    alloc key := pick(["a", "a", "a", "b", "b", "c", "k1"])
+    if chance(50) and base[0] != "num" and base[0] != "fnum" {
+        return ["dot", base, key, 0]
+    }
+    if chance(10) {
+        return ["index", base, str(pick(KEYS)), 0]
+    }
+    return ["index", base, str(key), 0]
+}
+
+proc small_index(depth) {
+    if depth > 0 and chance(15) {
+        return expr("int", depth)
+    }
+    return num(pick([0, 0, 0, 0, 0, 0, -1, -1, -1, 1, 1, -2, 2, 7]))
+}
+
+# A call of something in reach that gives `type`, or false.
+proc call_for(type, depth) {
+    alloc found := []
+    for p in gn_procs {
+        if p.result == type {
+            append(found, [id(p.name), p.params])
+        }
+    }
+    for i, v in gn_vars {
+        if is_proc(v.type) and v.type[2] == type and is_shadowed(i) == false {
+            append(found, [id(v.name), v.type[1]])
+            append(found, [id(v.name), v.type[1]])
+        }
+    }
+    for c in gn_classes {
+        for m in c.static_procs {
+            if m.result == type {
+                append(found, [["dot", id(c.name), m.name, 0], m.params])
+            }
+        }
+    }
+    if gn_plain > 0 {
+        found := [f for f in found if no_procs(f[1])]
+    }
+    if length(found) == 0 {
+        return false
+    }
+    alloc f := pick(found)
+    alloc args := []
+    for p in f[1] {
+        append(args, expr(p, depth))
+    }
+    if chance(1) {
+        # The wrong number of arguments, through a value.
+        append(args, num(1))
+        return call(["index", ["list", [f[0]], 0], num(0), 0], args)
+    }
+    return call(f[0], args)
+}
+
+# Inside an f-string no proc is written, so nothing that wants one can be
+# called.
+proc no_procs(types) {
+    for t in types {
+        if is_proc(t) {
+            return false
+        }
+    }
+    return true
+}
+
+# All methods, or fields, an object of class `c` has.
+proc members(c, what) {
+    alloc all := []
+    loop c >= 0 {
+        for m in gn_classes[c][what] {
+            append(all, m)
+        }
+        c := gn_classes[c].parent
+    }
+    return all
+}
+
+proc some_object() {
+    if gn_self >= 0 and chance(70) {
+        return [["self", 0], gn_self]
+    }
+    alloc found := []
+    for i, v in gn_vars {
+        if is_obj(v.type) and is_shadowed(i) == false {
+            append(found, [id(v.name), v.type[1]])
+        }
+    }
+    if length(found) == 0 {
+        return false
+    }
+    return pick(found)
+}
+
+proc method_call(type, depth) {
+    alloc target := some_object()
+    if target == false {
+        return false
+    }
+    alloc found := []
+    for m in members(target[1], "methods") {
+        if m.result == type and (target[0][0] != "self" or m.number < gn_method_limit) and (gn_plain == 0 or no_procs(m.params)) {
+            append(found, m)
+        }
+    }
+    if length(found) == 0 {
+        return false
+    }
+    alloc m := pick(found)
+    alloc args := []
+    for p in m.params {
+        append(args, expr(p, depth))
+    }
+    return call(["dot", target[0], m.name, 0], args)
+}
+
+proc field_read(type) {
+    alloc target := some_object()
+    if target == false {
+        return false
+    }
+    for f in members(target[1], "fields") {
+        if f.type == type and chance(60) {
+            return ["dot", target[0], f.name, 0]
+        }
+    }
+    return false
+}
+
+proc new_object(c, depth) {
+    # An object of a class made from `c` is one of `c` as well.
+    alloc made := [c]
+    for i, other in gn_classes {
+        alloc p := other.parent
+        loop p >= 0 {
+            if p == c {
+                append(made, i)
+                break
+            }
+            p := gn_classes[p].parent
+        }
+    }
+    alloc chosen := gn_classes[pick(made)]
+    alloc args := []
+    for p in chosen.init {
+        append(args, expr(p, depth - 1))
+    }
+    return call_name(chosen.name, args)
+}
+
+# Anything goes where only the truth of a value counts.
+proc condition(depth) {
+    if chance(80) {
+        return expr("bool", depth)
+    }
+    return expr(data_type(1), depth)
+}
+
+proc divisor(type, depth) {
+    if chance(80) {
+        if type == "int" {
+            return num(pick([1, 2, 3, 5, 7, 8, 10, 16, 1000, -1, -2, -3]))
+        }
+        return ["fnum", pick(["0.5", "1.0", "2.0", "3.0", "0.1"]), 0]
+    }
+    return expr(type, depth)
+}
+
+proc int_expr(depth) {
+    alloc d := depth - 1
+    alloc op := below(26)
+    if op < 6 {
+        return bin(pick(["add", "add", "sub", "sub", "mul"]), expr("int", d), expr("int", d))
+    }
+    if op < 8 {
+        return bin(pick(["floor_div", "mod"]), expr("int", d), divisor("int", d))
+    }
+    if op < 10 {
+        return bin(pick(["band", "bor", "bxor"]), expr("int", d), expr("int", d))
+    }
+    if op == 10 {
+        alloc by := num(pick([0, 1, 1, 2, 3, 8, 31, 32, 63]))
+        if chance(10) { by := expr("int", d) }
+        return bin(pick(["shl", "shr"]), expr("int", d), by)
+    }
+    if op == 11 {
+        return bin("pow", expr("int", d), num(pick([0, 1, 2, 2, 3, 5])))
+    }
+    if op < 14 {
+        return ["unary", pick(["neg", "bnot", "neg", "plus"]), expr("int", d), 0]
+    }
+    if op < 17 {
+        return call_name("length", [expr(pick(["str", "bytes", ["list", scalar_type()], ["dict", scalar_type()]]), d)])
+    }
+    if op == 17 {
+        return call_name(pick(["floor", "ceil", "round", "int"]), [expr("float", d)])
+    }
+    if op == 18 {
+        return call_name("abs", [expr("int", d)])
+    }
+    if op == 19 {
+        alloc args := [expr("str", d), str(pick(["a", "b", "l", "o", "", "é", "X"]))]
+        if chance(30) {
+            append(args, small_index(d))
+        }
+        return call_name("str_find", args)
+    }
+    if op == 20 {
+        return call_name("ascii", [["index", expr("str", d), small_index(0), 0]])
+    }
+    if op == 21 {
+        return ["index", expr("bytes", d), small_index(d), 0]
+    }
+    if op == 22 {
+        return call_name("type_of", [expr(data_type(1), d)])
+    }
+    if op == 23 {
+        return bin(pick(["add", "sub", "mul"]), expr("bool", d), expr("int", d))
+    }
+    if op == 24 {
+        return call_name("int", [str(pick(["0", "12", "-7", "+3", "007", "x", "", "9223372036854775807", "1.5"]))])
+    }
+    return leaf("int")
+}
+
+proc float_expr(depth) {
+    alloc d := depth - 1
+    alloc op := below(14)
+    if op < 5 {
+        alloc left := pick(["float", "float", "int"])
+        alloc right := "float"
+        if left == "float" and chance(35) { right := "int" }
+        return bin(pick(["add", "sub", "mul"]), expr(left, d), expr(right, d))
+    }
+    if op < 7 {
+        return bin("div", expr(pick(["int", "float"]), d), divisor(pick(["int", "float"]), d))
+    }
+    if op == 7 {
+        return bin(pick(["floor_div", "mod"]), expr("float", d), divisor(pick(["int", "float"]), d))
+    }
+    if op == 8 {
+        return call_name("float", [expr(pick(["int", "float", "int"]), d)])
+    }
+    if op == 9 {
+        return call_name("sqrt", [call_name("abs", [expr(pick(["int", "float"]), d)])])
+    }
+    if op == 10 {
+        return ["unary", pick(["neg", "neg", "plus"]), expr("float", d), 0]
+    }
+    if op == 11 {
+        return call_name("abs", [expr("float", d)])
+    }
+    if op == 12 {
+        return call_name("float", [str(pick(["0", "1.5", "-2.25", "1e3", ".5", "5.", "x", "", "0.1"]))])
+    }
+    return leaf("float")
+}
+
+proc fstring(depth) {
+    alloc parts := []
+    gn_plain += 1
+    alloc text_last := false
+    for i in 0..1 + below(4) {
+        if text_last == false and chance(50) {
+            append(parts, str(pick(["x", "=", " and ", "{", "}}", "é", "\"", "\n"])))
+            text_last := true
+        } else {
+            append(parts, expr(data_type(1), depth - 1))
+            text_last := parts[-1][0] == "str"
+            if text_last {
+                # A literal in braces is a part of its own.
+                parts[-1] := call_name("length", [parts[-1]])
+                text_last := false
+            }
+        }
+    }
+    gn_plain -= 1
+    return ["fstr", parts, 0]
+}
+
+proc slice_of(base, depth) {
+    proc bound() {
+        if chance(25) {
+            return false
+        }
+        if depth > 0 and chance(15) {
+            return expr("int", depth)
+        }
+        return num(pick([0, 0, 1, 1, 2, 3, 5, -1, -1, -2, -3, 100, -100]))
+    }
+    if chance(35) {
+        alloc by := num(pick([1, 2, 3, -1, -1, -2, -3]))
+        if chance(10) { by := false }
+        return ["slice_step", base, bound(), bound(), by, 0]
+    }
+    alloc start := bound()
+    if start == false {
+        start := num(0)
+    }
+    return ["slice", base, start, bound(), 0]
+}
+
+proc str_expr(depth) {
+    alloc d := depth - 1
+    alloc op := below(16)
+    if op < 4 {
+        if chance(70) {
+            return bin("add", expr("str", d), expr("str", d))
+        }
+        if chance(50) {
+            return bin("add", expr("str", d), expr(data_type(1), d))
+        }
+        return bin("add", expr(data_type(1), d), expr("str", d))
+    }
+    if op < 7 {
+        return fstring(depth)
+    }
+    if op < 9 {
+        return ["index", expr("str", d), small_index(d), 0]
+    }
+    if op < 11 {
+        return slice_of(expr("str", d), d)
+    }
+    if op == 11 {
+        return call_name("chr", [num(pick([0, 10, 48, 65, 97, 127, 128, 233, 8364, 128512, 55296]))])
+    }
+    if op == 12 {
+        return call_name("hex", [expr("int", d)])
+    }
+    if op == 13 {
+        if chance(50) {
+            return call_name("binary", [expr("int", d)])
+        }
+        return call_name("binary", [expr("int", d), num(pick([1, 4, 8, 64]))])
+    }
+    if op == 14 {
+        return call_name("list_join", [expr(["list", "str"], d), str(pick(["", ",", "--"]))])
+    }
+    return call_name("bytes_to_string", [call_name("string_bytes", [expr("str", d)])])
+}
+
+proc class_name() {
+    return id(pick(gn_classes).name)
+}
+
+proc bool_expr(depth) {
+    alloc d := depth - 1
+    alloc op := below(18)
+    if op < 5 {
+        alloc t := pick(["int", "int", "float", "str"])
+        alloc other := t
+        if t == "float" and chance(40) { other := "int" }
+        return bin(pick(["lt", "le", "gt", "ge", "eq", "ne"]), expr(t, d), expr(other, d))
+    }
+    if op < 7 {
+        alloc t := data_type(1)
+        return bin(pick(["eq", "ne"]), expr(t, d), expr(t, d))
+    }
+    if op == 7 {
+        return bin(pick(["eq", "ne"]), expr(data_type(1), d), expr(data_type(1), d))
+    }
+    if op < 10 {
+        return bin(pick(["and", "or"]), condition(d), condition(d))
+    }
+    if op == 10 {
+        return ["unary", "not", condition(d), 0]
+    }
+    if op < 15 {
+        return [pick(["in", "in", "not_in"])] + membership(d) + [0]
+    }
+    if op == 15 {
+        return call_name("has_key", [expr(["dict", scalar_type()], d), str(pick(KEYS))])
+    }
+    if op == 16 and length(gn_classes) > 0 {
+        alloc target := some_object()
+        if target == false {
+            target := [expr(data_type(1), d)]
+        }
+        return [pick(["is", "is", "is_not"]), target[0], class_name(), 0]
+    }
+    return leaf("bool")
+}
+
+proc membership(d) {
+    alloc where := below(5)
+    if where == 0 {
+        return [expr("str", d), expr("str", d)]
+    }
+    if where == 1 {
+        return [str(pick(KEYS)), expr(["dict", scalar_type()], d)]
+    }
+    if where == 2 {
+        return [expr(pick(["int", "int", "float", "bool"]), d), ["range", expr("int", d), expr("int", d), chance(50), 0]]
+    }
+    if where == 3 {
+        return [expr("int", d), expr("bytes", d)]
+    }
+    alloc t := scalar_type()
+    return [expr(t, d), expr(["list", t], d)]
+}
+
+proc bytes_expr(depth) {
+    alloc d := depth - 1
+    alloc op := below(6)
+    if op == 0 { return call_name("string_bytes", [expr("str", d)]) }
+    if op == 1 { return call_name("to_bytes", [expr("bytes", d)]) }
+    if op == 2 { return bin("add", expr("bytes", d), expr("bytes", d)) }
+    if op == 3 { return slice_of(expr("bytes", d), d) }
+    if op == 4 { return call_name("bytes_repeat", [num(below(256)), num(below(9))]) }
+    return leaf("bytes")
+}
+
+proc small_range(depth) {
+    if chance(75) {
+        alloc lo := below(6) - 2
+        return ["range", num(lo), num(lo + below(6)), chance(40), 0]
+    }
+    # A computed end, kept small.
+    return ["range", num(0), bin("mod", expr("int", depth), num(5)), chance(40), 0]
+}
+
+# What a loop or a comprehension goes over, and the types of its first
+# variable alone, and of both when there are two.
+proc loop_over(depth) {
+    alloc op := below(9)
+    if op < 4 {
+        return [small_range(depth), "int", "int", "int"]
+    }
+    if op < 6 {
+        alloc t := scalar_type()
+        return [expr(["list", t], depth), t, "int", t]
+    }
+    if op == 6 {
+        return [expr("str", depth), "str", "int", "str"]
+    }
+    if op == 7 {
+        alloc t := scalar_type()
+        return [expr(["dict", t], depth), "str", "str", t]
+    }
+    return [expr("bytes", depth), "int", "int", "int"]
+}
+
+# A list of pairs, for `for [a, b] in ...`.
+proc pairs_literal(t1, t2, depth) {
+    alloc items := []
+    for i in 0..1 + below(3) {
+        append(items, ["list", [expr(t1, depth), expr(t2, depth)], 0])
+    }
+    return ["list", items, 0]
+}
+
+proc comprehension(is_dict, type, depth) {
+    alloc d := depth - 1
+    alloc mark := length(gn_vars)
+    alloc over := loop_over(d)
+    alloc var1 := loop_name()
+    alloc var2 := false
+    if chance(8) {
+        # A name that hides another one for as long as it lasts.
+        alloc names := vars_of("int", false)
+        if length(names) > 0 { var1 := pick(names) }
+    }
+    alloc iter := over[0]
+    if chance(12) {
+        alloc t1 := scalar_type()
+        alloc t2 := scalar_type()
+        iter := pairs_literal(t1, t2, d - 1)
+        alloc a := fresh("p")
+        alloc b := fresh("p")
+        var1 := ["pattern", [id(a), id(b)], 0]
+        add_var(a, t1, true)
+        add_var(b, t2, true)
+    } elif chance(30) {
+        var2 := fresh("v")
+        add_var(var1, over[2], true)
+        add_var(var2, over[3], true)
+    } else {
+        add_var(var1, over[1], true)
+    }
+    alloc cond := false
+    if chance(35) {
+        cond := condition(d)
+    }
+    alloc node := false
+    if is_dict {
+        alloc key := expr(pick(["str", "str", "int"]), d)
+        node := ["dict_comp", key, expr(type, d), var1, var2, iter, cond, 0]
+    } else {
+        node := ["list_comp", expr(type, d), var1, var2, iter, cond, 0]
+    }
+    list_truncate(gn_vars, mark)
+    return node
+}
+
+proc list_expr(type, depth) {
+    alloc d := depth - 1
+    alloc item := type[1]
+    alloc op := below(12)
+    if op < 4 {
+        alloc items := []
+        for i in 0..1 + below(4) {
+            if chance(12) {
+                append(items, ["spread", expr(type, d), 0])
+            } else {
+                append(items, expr(item, d))
+            }
+        }
+        return ["list", items, 0]
+    }
+    if op < 6 {
+        return comprehension(false, item, depth)
+    }
+    if op == 6 {
+        return bin("add", expr(type, d), expr(type, d))
+    }
+    if op == 7 {
+        return slice_of(expr(type, d), d)
+    }
+    if op == 8 {
+        return call_name("list_repeat", [expr(item, d), num(below(5))])
+    }
+    if op == 9 and item == "int" {
+        return small_range(d)
+    }
+    if op == 9 and item == "str" {
+        return call_name("dict_keys", [expr(["dict", scalar_type()], d)])
+    }
+    return leaf(type)
+}
+
+proc dict_expr(type, depth) {
+    alloc d := depth - 1
+    alloc op := below(8)
+    if op < 4 {
+        alloc pairs := []
+        if chance(20) {
+            append(pairs, ["spread", expr(type, d), 0])
+        }
+        for k in some_keys() {
+            append(pairs, [k, expr(type[1], d)])
+            if chance(5) {
+                append(pairs, ["spread", expr(type, d), 0])
+            }
+        }
+        return ["dict", pairs, 0]
+    }
+    if op < 6 {
+        return comprehension(true, type[1], depth)
+    }
+    if op == 6 {
+        alloc inside := expr(type, d)
+        if has_key(gn_known, "freeze-in-place") {
+            # Freeze something that nothing else holds.
+            inside := ["dict", [["spread", inside, 0]], 0]
+        }
+        return call_name("freeze", [inside])
+    }
+    return leaf(type)
+}
+
+# === Procs ================================================================
+
+# Write a proc's body. `params` are pairs [name, type]. The names in
+# reach outside stay in reach, except at the top level where only
+# globals are.
+proc proc_body(params, result, size, self_class) {
+    alloc saved := [gn_result, gn_in_proc, gn_loops, gn_blocks, gn_self]
+    alloc mark := length(gn_vars)
+    gn_result := result
+    gn_in_proc := true
+    gn_loops := 0
+    gn_blocks := 0
+    gn_self := self_class
+    alloc stmts := []
+    for p in params {
+        add_var(p[0], p[1], false)
+    }
+    if chance(10) {
+        # A local that hides a global, declared before anything uses it.
+        alloc names := vars_of("int", true)
+        if length(names) > 0 {
+            alloc name := pick(names)
+            alloc t := scalar_type()
+            append(stmts, decl(name, literal(t)))
+            add_var(name, t, false)
+        }
+    }
+    fill(stmts, size)
+    if result != "none" or chance(30) {
+        append(stmts, ["return", expr(result, 3), 0])
+    }
+    list_truncate(gn_vars, mark)
+    gn_result := saved[0]
+    gn_in_proc := saved[1]
+    gn_loops := saved[2]
+    gn_blocks := saved[3]
+    gn_self := saved[4]
+    return block(stmts)
+}
+
+proc new_params(types) {
+    alloc params := []
+    for t in types {
+        append(params, [fresh("p"), t])
+    }
+    return params
+}
+
+proc names_of(params) {
+    return [p[0] for p in params]
+}
+
+proc anon_proc(type, depth) {
+    alloc params := new_params(type[1])
+    alloc size := 0
+    if depth > 1 and chance(40) {
+        size := 1 + below(2)
+    }
+    return ["anon_func", names_of(params), proc_body(params, type[2], size, gn_self), 0]
+}
+
+proc param_types() {
+    alloc types := []
+    for i in 0..below(4) {
+        if chance(12) {
+            append(types, any_type())
+        } else {
+            append(types, data_type(1))
+        }
+    }
+    return types
+}
+
+proc top_proc() {
+    alloc types := param_types()
+    alloc result := data_type(1)
+    alloc params := new_params(types)
+    alloc name := fresh("f")
+    gn_budget := 60
+    alloc body := proc_body(params, result, 1 + below(5), -1)
+    append(gn_procs, {name: name, params: types, result: result})
+    return ["func", name, names_of(params), body, 0]
+}
+
+# A proc that calls itself `n` times, as its last act or not.
+proc recursive_proc() {
+    alloc name := fresh("f")
+    alloc t := pick(["int", "int", "float", "str", ["list", "int"]])
+    gn_budget := 40
+    alloc n := fresh("n")
+    alloc acc := fresh("p")
+    alloc mark := length(gn_vars)
+    add_var(n, "int", true)
+    add_var(acc, t, false)
+    alloc saved := gn_in_proc
+    gn_in_proc := true
+    gn_result := t
+    alloc stop := ["if", bin("le", id(n), num(0)), block([["return", id(acc), 0]]), false, 0]
+    alloc again := call_name(name, [bin("sub", id(n), num(1)), expr(t, 2)])
+    alloc stmts := [stop]
+    fill(stmts, below(2))
+    if chance(60) {
+        append(stmts, ["return", again, 0])
+    } elif t == "int" or t == "float" {
+        append(stmts, ["return", bin("add", again, expr("int", 1)), 0])
+    } else {
+        append(stmts, ["return", bin("add", again, literal(t)), 0])
+    }
+    list_truncate(gn_vars, mark)
+    gn_in_proc := saved
+    gn_result := false
+    alloc node := ["func", name, [n, acc], block(stmts), 0]
+    # Callers go through a proc that keeps the count small.
+    alloc entry := fresh("f")
+    alloc x := fresh("p")
+    append(gn_procs, {name: entry, params: [t], result: t})
+    return [node, ["func", entry, [x], block([["return", call_name(name, [num(below(12)), id(x)]), 0]]), 0]]
+}
+
+proc nested_proc(stmts) {
+    alloc types := param_types()
+    alloc result := data_type(1)
+    alloc params := new_params(types)
+    alloc name := fresh("g")
+    append(stmts, ["func", name, names_of(params), proc_body(params, result, 1 + below(3), gn_self), 0])
+    add_var(name, ["proc", types, result], true)
+}
+
+# === Classes ==============================================================
+
+proc new_class(stmts) {
+    alloc number := length(gn_classes)
+    alloc parent := -1
+    if number > 0 and chance(55) {
+        parent := below(number)
+    }
+    alloc name := fresh("C")
+    alloc cls := {name: name, parent: parent, fields: [], methods: [], static_procs: [], init: []}
+    alloc fields := []
+    alloc methods := []
+    alloc statics := []
+    alloc static_fields := []
+    alloc parent_node := false
+    if parent >= 0 {
+        parent_node := id(gn_classes[parent].name)
+        cls.init := gn_classes[parent].init
+    }
+    append(gn_classes, cls)
+    gn_budget := 30
+    for i in 0..below(4) {
+        alloc t := data_type(1)
+        alloc f := fresh("m")
+        append(fields, [f, literal(t), 0])
+        append(cls.fields, {name: f, type: t})
+    }
+    if chance(60) {
+        alloc types := [scalar_type() for i in 0..below(3)]
+        alloc params := new_params(types)
+        gn_method_limit := 0
+        alloc body := proc_body(params, "none", 1 + below(3), number)
+        if parent >= 0 and chance(80) {
+            alloc args := [literal(p) for p in gn_classes[parent].init]
+            body := block([do(["super_call", "init", args, 0])] + body[1])
+        }
+        cls.init := types
+        append(methods, ["init", names_of(params), body, 0])
+    }
+    for i in 0..1 + below(4) {
+        gn_budget := 30
+        gn_names += 1
+        alloc m := {name: "m" + gn_names, number: gn_names, params: param_types(), result: data_type(1)}
+        alloc inherited := []
+        if parent >= 0 {
+            inherited := members(parent, "methods")
+        }
+        alloc overrides := length(inherited) > 0 and chance(50)
+        if overrides {
+            m := pick(inherited)
+            if m.name in [x[0] for x in methods] {
+                continue
+            }
+        }
+        alloc params := new_params(m.params)
+        gn_method_limit := m.number
+        alloc body := proc_body(params, m.result, below(3), number)
+        if overrides and chance(70) {
+            alloc args := [id(p[0]) for p in params]
+            alloc up := ["super_call", m.name, args, 0]
+            body := block([decl(fresh("x"), up)] + body[1])
+        }
+        append(methods, [m.name, names_of(params), body, 0])
+        if overrides == false {
+            append(cls.methods, m)
+        }
+    }
+    gn_method_limit := 0
+    if chance(30) {
+        gn_budget := 30
+        alloc types := param_types()
+        alloc result := data_type(1)
+        alloc params := new_params(types)
+        alloc s := fresh("s")
+        append(statics, [s, names_of(params), proc_body(params, result, below(3), -1), 0])
+        append(cls.static_procs, {name: s, params: types, result: result})
+    }
+    append(stmts, ["class", name, parent_node, fields, static_fields, methods, statics, 0])
+}
+
+# === Statements ===========================================================
+
+# Add about `n` statements to `stmts`.
+proc fill(stmts, n) {
+    for i in 0..n {
+        if gn_budget <= 0 {
+            return none
+        }
+        statement(stmts)
+    }
+}
+
+# A block of its own. Names declared in it are out of reach after it: it
+# may not have run.
+proc inner_block(n) {
+    alloc mark := length(gn_vars)
+    gn_blocks += 1
+    alloc stmts := []
+    fill(stmts, n)
+    gn_blocks -= 1
+    list_truncate(gn_vars, mark)
+    return stmts
+}
+
+proc loop_block(n) {
+    gn_loops += 1
+    alloc stmts := inner_block(n)
+    if chance(15) {
+        # Leave the loop, or skip the rest, somewhere in the middle.
+        alloc jump := ["if", condition(2), block([[pick(["break", "continue"]), 0]]), false, 0]
+        alloc at := below(length(stmts) + 1)
+        stmts := stmts[0:at] + [jump] + stmts[at:]
+    }
+    gn_loops -= 1
+    return stmts
+}
+
+proc statement(stmts) {
+    gn_budget -= 1
+    alloc kind := pick_weighted([
+        [18, "decl"], [12, "assign"], [12, "aug"], [8, "store"], [16, "out"],
+        [8, "if"], [8, "for"], [4, "loop"], [4, "match"], [6, "try"], [4, "nested"],
+        [4, "return"], [2, "raise"], [6, "call"], [3, "destructure"], [2, "facts"],
+        [4, "hot loop"], [2, "jump"]
+    ])
+    if gn_blocks >= 3 and kind in ["if", "for", "loop", "match", "try", "hot loop"] {
+        kind := "assign"
+    }
+    if kind == "decl" {
+        alloc t := any_type()
+        alloc value := expr(t, 3)
+        alloc name := fresh("x")
+        append(stmts, decl(name, value))
+        add_var(name, t, false)
+        return none
+    }
+    if kind == "out" {
+        alloc e := expr(data_type(2), 3)
+        if chance(25) {
+            append(stmts, ["emit", e, 0])
+        } else {
+            append(stmts, out(e))
+        }
+        return none
+    }
+    if kind == "assign" {
+        alloc t := scalar_type()
+        if chance(30) { t := data_type(2) }
+        alloc names := vars_of(t, true)
+        if length(names) == 0 {
+            append(stmts, out(expr(t, 3)))
+            return none
+        }
+        append(stmts, ["assign", pick_var(names), expr(t, 3), 0])
+        return none
+    }
+    if kind == "aug" {
+        return augmented(stmts)
+    }
+    if kind == "store" {
+        return store_inside(stmts)
+    }
+    if kind == "if" {
+        alloc tail := false
+        if chance(45) {
+            tail := block(inner_block(1 + below(2)))
+        }
+        if chance(25) {
+            tail := ["if", condition(2), block(inner_block(1 + below(2))), tail, 0]
+        }
+        append(stmts, ["if", condition(3), block(inner_block(1 + below(3))), tail, 0])
+        return none
+    }
+    if kind == "for" {
+        return for_loop(stmts)
+    }
+    if kind == "loop" {
+        alloc counter := fresh("n")
+        alloc turns := below(6)
+        append(stmts, decl(counter, num(0)))
+        add_var(counter, "int", true)
+        alloc cond := bin("lt", id(counter), num(turns))
+        if chance(25) {
+            cond := bin("and", cond, condition(2))
+        }
+        alloc body := [["aug_assign", counter, "add", num(1), 0]] + loop_block(1 + below(3))
+        append(stmts, ["loop", cond, block(body), 0])
+        return none
+    }
+    if kind == "match" {
+        alloc t := scalar_type()
+        alloc arms := []
+        for i in 0..1 + below(3) {
+            alloc cases := []
+            for j in 0..1 + below(3) {
+                append(cases, expr(t, 1))
+            }
+            append(arms, [cases, block(inner_block(1 + below(2))), 0])
+        }
+        alloc other := false
+        if chance(60) { other := block(inner_block(1)) }
+        append(stmts, ["match", expr(t, 2), arms, other, 0])
+        return none
+    }
+    if kind == "try" {
+        return try_statement(stmts)
+    }
+    if kind == "nested" {
+        if gn_in_proc and gn_blocks == 0 {
+            nested_proc(stmts)
+        }
+        return none
+    }
+    if kind == "return" {
+        if gn_in_proc and gn_blocks > 0 {
+            append(stmts, ["if", condition(2), block([["return", expr(gn_result, 2), 0]]), false, 0])
+        }
+        return none
+    }
+    if kind == "raise" {
+        alloc what := call_name(pick(["raise", "panic"]), [str("user " + below(10))])
+        append(stmts, ["if", condition(2), block([do(what)]), false, 0])
+        return none
+    }
+    if kind == "call" {
+        return call_statement(stmts)
+    }
+    if kind == "destructure" {
+        return destructure(stmts)
+    }
+    if kind == "facts" {
+        append(stmts, ["facts", bin("or", condition(2), ["bool", chance(85), 0]), 0])
+        return none
+    }
+    if kind == "hot loop" {
+        return hot_loop(stmts)
+    }
+    if gn_loops > 0 {
+        append(stmts, ["if", condition(2), block([[pick(["break", "continue"]), 0]]), false, 0])
+    }
+}
+
+proc aug_value(t) {
+    if t == "int" {
+        alloc op := pick(["add", "add", "add", "sub", "sub", "mul", "floor_div", "mod", "band", "bor", "bxor", "shl", "shr"])
+        if op == "floor_div" or op == "mod" { return [op, divisor("int", 1)] }
+        if op == "shl" or op == "shr" { return [op, num(below(9))] }
+        return [op, expr("int", 2)]
+    }
+    if t == "float" {
+        alloc op := pick(["add", "add", "sub", "mul", "div", "floor_div", "mod"])
+        if op == "add" or op == "sub" or op == "mul" { return [op, expr(pick(["float", "int"]), 2)] }
+        return [op, divisor("float", 1)]
+    }
+    if t == "str" { return ["add", expr(data_type(1), 2)] }
+    return ["add", expr(t, 2)]
+}
+
+proc augmented(stmts) {
+    alloc t := pick(["int", "int", "int", "float", "float", "str", "bytes", ["list", "int"], ["list", "str"]])
+    alloc by := aug_value(t)
+    alloc names := vars_of(t, true)
+    if length(names) == 0 {
+        return none
+    }
+    append(stmts, ["aug_assign", pick_var(names), by[0], by[1], 0])
+}
+
+proc store_inside(stmts) {
+    # Lists, dicts and objects in reach that can be written to.
+    alloc found := []
+    for i, v in gn_vars {
+        if (is_list(v.type) or is_dict(v.type) or v.type == "bytes") and is_shadowed(i) == false {
+            append(found, [id(v.name), v.type])
+        }
+    }
+    alloc target := some_object()
+    if target != false and chance(50) {
+        for f in members(target[1], "fields") {
+            if chance(50) {
+                if (f.type == "int" or f.type == "float" or f.type == "str") and chance(50) {
+                    alloc by := aug_value(f.type)
+                    append(stmts, ["aug_attr_assign", target[0], f.name, by[0], by[1], 0])
+                } else {
+                    append(stmts, ["attr_assign", target[0], f.name, expr(f.type, 2), 0])
+                }
+                return none
+            }
+        }
+    }
+    if length(found) == 0 {
+        return none
+    }
+    alloc place := pick(found)
+    alloc item := "int"
+    if place[1] != "bytes" { item := place[1][1] }
+    alloc in_dict := is_dict(place[1])
+    alloc key := small_index(1)
+    if in_dict { key := str(pick(KEYS)) }
+    if (item == "int" or item == "float" or item == "str") and chance(50) {
+        alloc by := aug_value(item)
+        if in_dict and chance(60) {
+            append(stmts, ["aug_attr_assign", place[0], pick(["a", "b"]), by[0], by[1], 0])
+        } else {
+            append(stmts, ["aug_index_assign", place[0], key, by[0], by[1], 0])
+        }
+        return none
+    }
+    alloc value := expr(item, 2)
+    if place[1] == "bytes" and chance(80) {
+        value := num(below(256))
+    }
+    if in_dict and chance(50) {
+        append(stmts, ["attr_assign", place[0], pick(ATTRS), value, 0])
+    } else {
+        append(stmts, ["index_assign", place[0], key, value, 0])
+    }
+}
+
+proc for_loop(stmts) {
+    alloc mark := length(gn_vars)
+    if chance(15) {
+        alloc t1 := scalar_type()
+        alloc t2 := scalar_type()
+        alloc pairs := pairs_literal(t1, t2, 1)
+        alloc a := fresh("p")
+        alloc b := fresh("p")
+        add_var(a, t1, false)
+        add_var(b, t2, false)
+        alloc pattern := ["pattern", [id(a), id(b)], 0]
+        if chance(20) {
+            pattern := ["pattern", [id("_"), id(b)], 0]
+            gn_vars[mark].fixed := true
+            gn_vars[mark].type := "gone"
+        }
+        append(stmts, ["for", pattern, pairs, block(loop_block(1 + below(3))), false, 0])
+        list_truncate(gn_vars, mark)
+        return none
+    }
+    alloc over := loop_over(2)
+    alloc var1 := loop_name()
+    alloc var2 := false
+    if chance(30) {
+        var2 := fresh("v")
+        add_var(var1, over[2], false)
+        add_var(var2, over[3], false)
+    } else {
+        add_var(var1, over[1], false)
+    }
+    append(stmts, ["for", var1, over[0], block(loop_block(1 + below(3))), var2, 0])
+    list_truncate(gn_vars, mark)
+}
+
+proc try_statement(stmts) {
+    alloc body := inner_block(1 + below(3))
+    alloc name := false
+    alloc handler := false
+    alloc last := false
+    if chance(80) {
+        name := fresh("e")
+        if chance(20) { name := false }
+        handler := inner_block(1 + below(2))
+        if name != false and chance(85) {
+            handler := [do(call_name("caught", [id(name)]))] + handler
+        }
+    }
+    if handler == false or chance(35) {
+        last := inner_block(1 + below(2))
+    }
+    alloc handler_node := false
+    if handler != false { handler_node := block(handler) }
+    alloc last_node := false
+    if last != false { last_node := block(last) }
+    append(stmts, ["try", block(body), name, handler_node, last_node, 0])
+}
+
+proc call_statement(stmts) {
+    alloc op := below(6)
+    alloc lists := []
+    alloc dicts := []
+    for i, v in gn_vars {
+        if is_shadowed(i) == false and v.type != "gone" {
+            if is_list(v.type) { append(lists, v) }
+            if is_dict(v.type) { append(dicts, v) }
+        }
+    }
+    if op < 3 and length(lists) > 0 {
+        alloc v := pick(lists)
+        if op == 2 and chance(40) {
+            append(stmts, do(call_name("list_truncate", [id(v.name), num(below(4))])))
+        } else {
+            append(stmts, do(call_name("append", [id(v.name), expr(v.type[1], 2)])))
+        }
+        return none
+    }
+    if op == 3 and length(dicts) > 0 {
+        append(stmts, do(call_name("dict_delete", [id(pick(dicts).name), str(pick(KEYS))])))
+        return none
+    }
+    alloc made := false
+    if chance(50) {
+        made := method_call(data_type(1), 2)
+    }
+    if made == false {
+        made := call_for(data_type(1), 2)
+    }
+    if made != false and made[0] == "call" and made[1][0] in ["id", "dot"] {
+        append(stmts, do(made))
+    }
+}
+
+proc destructure(stmts) {
+    alloc t1 := scalar_type()
+    alloc t2 := scalar_type()
+    if chance(40) {
+        alloc names := vars_of(t1, true)
+        if length(names) >= 2 {
+            # A swap.
+            alloc a := pick(names)
+            alloc b := pick(names)
+            append(stmts, ["destr_assign", ["pattern", [id(a), id(b)], 0], ["list", [id(b), id(a)], 0], 0])
+            return none
+        }
+    }
+    alloc a := fresh("x")
+    alloc b := fresh("x")
+    alloc values := [expr(t1, 2), expr(t2, 2)]
+    if chance(4) {
+        append(values, num(1))
+    }
+    if chance(30) {
+        alloc c := fresh("x")
+        append(stmts, ["destr_decl", ["pattern", [id(a), ["pattern", [id(b), id(c)], 0]], 0],
+            ["list", [values[0], ["list", [values[1], expr(t1, 1)], 0]], 0], 0])
+        add_var(c, t1, false)
+    } else {
+        append(stmts, ["destr_decl", ["pattern", [id(a), id(b)], 0], ["list", values, 0], 0])
+    }
+    add_var(a, t1, false)
+    add_var(b, t2, false)
+}
+
+# Numbers worked on in a loop: the back ends keep these in registers when
+# they think they know the types, so this is where a wrong guess shows.
+proc hot_loop(stmts) {
+    alloc names := []
+    for i in 0..1 + below(3) {
+        alloc t := pick(["int", "int", "float"])
+        alloc name := fresh("h")
+        append(stmts, decl(name, literal(t)))
+        add_var(name, t, false)
+        append(names, name)
+    }
+    alloc counter := fresh("n")
+    append(stmts, decl(counter, num(0)))
+    add_var(counter, "int", true)
+    gn_loops += 1
+    gn_blocks += 1
+    alloc body := []
+    alloc mark := length(gn_vars)
+    for i in 0..1 + below(4) {
+        alloc name := pick(names)
+        alloc t := "int"
+        for v in gn_vars {
+            if v.name == name { t := v.type }
+        }
+        if chance(12) {
+            # Change its type on some turn.
+            alloc other := expr(pick(["int", "float", "str"]), 1)
+            append(body, ["if", bin("eq", id(counter), num(below(12))), block([["assign", name, other, 0]]), false, 0])
+        } elif chance(60) {
+            alloc by := aug_value(t)
+            append(body, ["aug_assign", name, by[0], by[1], 0])
+        } else {
+            append(body, ["assign", name, expr(t, 2), 0])
+        }
+    }
+    if chance(15) {
+        append(body, ["if", condition(2), block([[pick(["break", "continue"]), 0]]), false, 0])
+    }
+    list_truncate(gn_vars, mark)
+    gn_loops -= 1
+    gn_blocks -= 1
+    alloc step := ["aug_assign", counter, "add", num(1), 0]
+    append(stmts, ["loop", bin("lt", id(counter), num(pick([3, 8, 20, 40]))), block([step] + body), 0])
+    append(stmts, out(["list", [id(x) for x in names], 0]))
+}
+
+# === Programs =============================================================
+
+# A random program: the list of its statements. `random_below(n)` gives a
+# whole number from 0 to n-1, `cases` says how many cases to write.
+proc program(random_below, cases) {
+    gn_below := random_below
+    gn_names := 0
+    gn_taken := {}
+    gn_vars := []
+    gn_procs := []
+    gn_classes := []
+    gn_result := false
+    gn_in_proc := false
+    gn_loops := 0
+    gn_blocks := 0
+    gn_self := -1
+    gn_method_limit := 0
+    gn_plain := 0
+    alloc stmts := []
+    alloc procs := []
+    for i in 0..3 + below(5) {
+        alloc t := data_type(2)
+        alloc name := fresh("x")
+        append(stmts, decl(name, literal(t)))
+        add_var(name, t, false)
+    }
+    for i in 0..2 + below(5) {
+        alloc kind := below(10)
+        if kind < 6 {
+            append(procs, top_proc())
+        } elif kind < 8 {
+            for f in recursive_proc() {
+                append(procs, f)
+            }
+        } else {
+            new_class(stmts)
+        }
+    }
+    for i in 0..cases {
+        gn_budget := 70
+        if chance(75) {
+            alloc name := fresh("case")
+            alloc result := data_type(2)
+            alloc body := proc_body([], result, 3 + below(6), -1)
+            append(procs, ["func", name, [], body, 0])
+            append(stmts, guarded([out(call_name(name, []))]))
+        } else {
+            alloc mark := length(gn_vars)
+            gn_blocks += 1
+            alloc body := []
+            fill(body, 2 + below(5))
+            gn_blocks -= 1
+            list_truncate(gn_vars, mark)
+            append(stmts, guarded(body))
+        }
+    }
+    if chance(20) {
+        # End with an error that nothing catches.
+        gn_budget := 30
+        append(stmts, pick([
+            ["facts", ["bool", false, 0], 0],
+            do(call_name("raise", [str("user end")])),
+            out(["index", ["list", [], 0], num(0), 0]),
+            out(expr("int", 3))
+        ]))
+    }
+    # Procs exist from the start, so they can be written anywhere.
+    for p in procs {
+        alloc at := below(length(stmts) + 1)
+        stmts := stmts[0:at] + [p] + stmts[at:]
+    }
+    return stmts
+}
+
+proc guarded(body) {
+    alloc err := fresh("e")
+    return ["try", block(body), err, block([do(call_name("caught", [id(err)]))]), false, 0]
+}

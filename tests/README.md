@@ -42,7 +42,7 @@ lives somewhere else.
 
 ## Who is the referee?
 
-There is no second implementation to compare against. Three things
+There is no second implementation to compare against. Four things
 take its place:
 
 - **Stated answers.** Every program in `tests/conformance/` comes with
@@ -51,6 +51,9 @@ take its place:
 - **The back ends against each other.** For the examples, the tools
   and many individual checks, what a built program prints must equal
   what the interpreter prints.
+- **A small reference interpreter**, `tests/fuzz/reference.omg`, which
+  shares only the parser with the compiler. It covers part of the
+  language, and says what random programs must print.
 - **Fixed points.** The compiler, compiled and interpreted, must emit
   the same bytecode for its own source; and `omg` rebuilding itself
   twice must give the same file.
@@ -68,6 +71,7 @@ take its place:
 | `tests/regression.sh`  | Specific bugs we've fixed: control-flow inside `try`, float-bits decoding in `compile_source`, `args[0]` semantics, doubled `RuntimeError:` prefix, `;;;omg` header is optional, line numbers in a file with no header, stdout/stderr ordering |
 | `tests/conformance.sh` | The conformance corpus every way: interpreter, machine code, through C, JavaScript; plus stack-limit checks that only make sense for an executable, and the errors only the machine-code runtime raises (a result that does not fit in 64 bits, a list or nothing in arithmetic, a Bool in an ordering) |
 | `tests/conformance/`   | The corpus itself: `NAME.omg` must print `NAME.expected`; `fail/NAME.omg` must die with the error kind on its `# expect:` line, and with the frames in `NAME.traceback` if there is one |
+| `tests/fuzz.sh`        | Damaged copies of real programs through the compiler, the back ends and the formatter; random programs every way against an interpreter written for the purpose. Fixed seeds, so the same every time. `tests/fuzz/README.md` says how to search further |
 | `tests/tools.sh`       | The programs in `tools/`: their own test suite interpreted and built, and the HTTP server answering real requests both ways |
 | `tests/db.sh`          | `omgdb`: SQL results and the on-disk format, with files written by the interpreted database read by the built one and back |
 | `tests/video.sh`       | The video tools: the H.264 decoder against checksums from ffmpeg, for clips in the Baseline, Main and High profile; the AAC decoder against its checksums on every back end; the `window_` builtins and the player on a display (Xvfb on Linux, when installed); the `audio_` builtins and the player's sound against a sound server that plays into nothing (PulseAudio on Linux, when installed) |
