@@ -1,0 +1,245 @@
+# tools/os/kernel/sockets.omg
+#
+# How the sockets are found (raw-mode x86-64). There can be many thousands of them, and
+# every packet asks for one, so nobody walks through them all for that.
+#
+# Every socket is in the queue sk_all, the oldest first. Those that were given a port are
+# also in a chain for that port: whoever listens, and those for UDP and for echo requests.
+# Connections of TCP are in another chain, by both addresses and both ports together. The
+# other side chooses most of these, so which chain that is depends on a secret: it cannot
+# call from places that all end up in the same one. A connection that somebody has
+# accepted is not in the chain of its port, which would be as long as there are
+# connections.
+#
+# How many sockets there can be depends on how much memory there is: they may take one
+# part in SK_SHARE of it. When there are that many, connections that only wait for their
+# end make room (tcp_make_room).
+#
+# All of this happens under net_lock.
+
+# === Chains and Queues ======================================================
+#
+# A chain is a word with its first socket. What is in one has two words for it, at the
+# offset `hook`: the next one, and where the word is that points to itself. So it can be
+# taken out without a search. That second word is 0 for a socket that is in none.
+#
+# A queue has three words: its first socket, its last one, and how many there are. What
+# is in one has a third word, which says in which queue.
+
+alloc QU_FIRST          := 0
+alloc QU_LAST           := 8
+alloc QU_COUNT          := 16
+alloc QU_SIZE           := 24
+
+proc chain_put(chain, sk, hook) {
+    alloc next := __peek64(chain)
+    __poke64(sk + hook, next)
+    __poke64(sk + hook + 8, chain)
+    if next != 0 { __poke64(next + hook + 8, sk + hook) }
+    __poke64(chain, sk)
+    return 0
+}
+
+proc chain_out(sk, hook) {
+    alloc from := __peek64(sk + hook + 8)
+    if from == 0 {
+        return 0
+    }
+    alloc next := __peek64(sk + hook)
+    __poke64(from, next)
+    if next != 0 { __poke64(next + hook + 8, from) }
+    __poke64(sk + hook + 8, 0)
+    return 1
+}
+
+# Put it at the end.
+proc queue_join(queue, sk, hook) {
+    alloc from := queue
+    if __peek64(queue + QU_LAST) != 0 { from := __peek64(queue + QU_LAST) + hook }
+    __poke64(sk + hook, 0)
+    __poke64(sk + hook + 8, from)
+    __poke64(sk + hook + 16, queue)
+    __poke64(from, sk)
+    __poke64(queue + QU_LAST, sk)
+    __poke64(queue + QU_COUNT, __peek64(queue + QU_COUNT) + 1)
+    return 0
+}
+
+proc queue_leave(sk, hook) {
+    alloc from := __peek64(sk + hook + 8)
+    alloc queue := __peek64(sk + hook + 16)
+    if from == 0 {
+        return 0
+    }
+    alloc last := __peek64(queue + QU_LAST) == sk
+    chain_out(sk, hook)
+    if last {
+        if from == queue {
+            __poke64(queue + QU_LAST, 0)
+        } else {
+            __poke64(queue + QU_LAST, from - hook)
+        }
+    }
+    __poke64(queue + QU_COUNT, __peek64(queue + QU_COUNT) - 1)
+    return 1
+}
+
+# === The Table ==============================================================
+
+alloc SK_SHARE          := 8               # part of the memory that sockets may take
+alloc SK_LEAST          := 256             # but at least so many may be there,
+alloc SK_MOST           := 262144          # and never more than this
+alloc SK_PORT_CHAINS    := 1024
+alloc SK_SECRETS        := 9
+
+alloc sk_all            := 0               # the queue of all
+alloc sk_most           := 0               # how many there may be
+alloc sk_ports          := 0               # the chains by port
+alloc sk_ways           := 0               # the chains by connection,
+alloc sk_ways_bits      := 0               # and how many bits their number has
+alloc sk_secrets        := 0
+
+proc sk_init() {
+    alloc most := __udiv(pmm_total_pages * PAGE_SIZE, SK_SHARE * SK_SIZE)
+    sk_most := min2(max2(most, SK_LEAST), SK_MOST)
+    sk_ways_bits := 8
+    loop (2 << sk_ways_bits) <= sk_most { sk_ways_bits += 1 }
+    sk_all := kcalloc(QU_SIZE)
+    sk_ports := kcalloc(SK_PORT_CHAINS * 8)
+    sk_ways := kcalloc(8 << sk_ways_bits)
+    sk_secrets := kcalloc(SK_SECRETS * 8)
+    if sk_all == 0 or sk_ports == 0 or sk_ways == 0 or sk_secrets == 0 {
+        return 0
+    }
+    rng_bytes(sk_secrets, SK_SECRETS * 8)
+    return 1
+}
+
+proc sk_first() {
+    return __peek64(sk_all)
+}
+
+proc sk_after(sk) {
+    return __peek64(sk + SK_ALL)
+}
+
+proc sk_new(kind, speaks) {
+    if __peek64(sk_all + QU_COUNT) >= sk_most {
+        if tcp_make_room() == 0 { return 0 }
+    }
+    alloc sk := kcalloc(SK_SIZE)
+    if sk == 0 and tcp_make_room() != 0 {
+        sk := kcalloc(SK_SIZE)
+    }
+    if sk != 0 {
+        __poke64(sk + SK_KIND, kind)
+        __poke64(sk + SK_SPEAKS, speaks)
+        __poke64(sk + SK_OWNER, net_my_pid())
+        __poke64(sk + SK_CUT, CUT_HERE)
+        __poke64(sk + SK_CUT6, CUT_HERE)
+        queue_join(sk_all, sk, SK_ALL)
+    }
+    return sk
+}
+
+proc sk_free(sk) {
+    chain_out(sk, SK_BY_PORT)
+    chain_out(sk, SK_BY_WAY)
+    chain_out(sk, SK_CLOCK)
+    queue_leave(sk, SK_QUEUE)
+    queue_leave(sk, SK_ALL)
+    return kfree(sk)
+}
+
+# === By Port ================================================================
+
+# The first socket that may have this port. Others follow with sk_port_next.
+proc sk_port_first(port) {
+    return __peek64(sk_ports + (port & (SK_PORT_CHAINS - 1)) * 8)
+}
+
+proc sk_port_next(sk) {
+    return __peek64(sk + SK_BY_PORT)
+}
+
+# Give it a port that belongs to it alone, or that it shares on purpose. It goes to the
+# end: among several with the same port, who gets what depends on their order.
+proc sk_take_port(sk, port) {
+    chain_out(sk, SK_BY_PORT)
+    __poke64(sk + SK_LPORT, port)
+    alloc at := sk_ports + (port & (SK_PORT_CHAINS - 1)) * 8
+    loop __peek64(at) != 0 { at := __peek64(at) + SK_BY_PORT }
+    return chain_put(at, sk, SK_BY_PORT)
+}
+
+# The number of sockets of this kind on a local port that get one of the kinds of
+# packets in `hears`. Without those that have been accepted, or that called somebody and
+# did not say from which port.
+proc sk_count(kind, port, hears) {
+    alloc n := 0
+    alloc sk := sk_port_first(port)
+    loop sk != 0 {
+        if __peek64(sk + SK_KIND) == kind and __peek64(sk + SK_LPORT) == port {
+            n += (sk_hears(__peek64(sk + SK_SPEAKS), sk + SK_LADDR) & hears) != 0
+        }
+        sk := sk_port_next(sk)
+    }
+    return n
+}
+
+# The ports that are set aside for whoever does not mind which one it gets, as on Linux.
+alloc PORT_FREE_FIRST   := 32768
+alloc PORT_FREE_COUNT   := 28232
+
+# A port that nobody uses. The search begins anywhere, so that nobody can tell which one
+# is next.
+proc sk_free_port(kind) {
+    alloc start := __umod(rng_next(), PORT_FREE_COUNT)
+    alloc i := 0
+    loop i < PORT_FREE_COUNT {
+        alloc port := PORT_FREE_FIRST + __umod(start + i, PORT_FREE_COUNT)
+        if sk_count(kind, port, SPEAKS_BOTH) == 0 {
+            return port
+        }
+        i += 1
+    }
+    return 0
+}
+
+# The same for a call from `here` to a port of `there`. Another call from the same port
+# is not in the way if it goes somewhere else.
+proc sk_free_way(here, there, rport) {
+    alloc start := __umod(rng_next(), PORT_FREE_COUNT)
+    alloc i := 0
+    loop i < PORT_FREE_COUNT {
+        alloc port := PORT_FREE_FIRST + __umod(start + i, PORT_FREE_COUNT)
+        if tcp_find(here, port, there, rport) == 0 {
+            if sk_count(SK_TCP, port, SPEAKS_BOTH) == 0 { return port }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# === By Connection ==========================================================
+
+proc sk_way_part(secret, v) {
+    alloc s := sk_secrets + secret * 8
+    return __peek64(s) * (v & 0xFFFFFFFF) + __peek64(s + 8) * __lsr(v, 32)
+}
+
+# The chain for a connection. Each 32 bits of the addresses and ports are multiplied with
+# a secret of their own, and the upper bits of the sum are as good as chance.
+proc sk_way(laddr, lport, raddr, rport) {
+    alloc h := __peek64(sk_secrets) * ((lport << 16) | rport)
+    h += sk_way_part(1, __peek64(raddr)) + sk_way_part(3, __peek64(raddr + 8))
+    h += sk_way_part(5, __peek64(laddr)) + sk_way_part(7, __peek64(laddr + 8))
+    return sk_ways + __lsr(h, 64 - sk_ways_bits) * 8
+}
+
+# From now on packets between its addresses and ports are for this socket.
+proc sk_take_way(sk) {
+    chain_out(sk, SK_BY_WAY)
+    alloc way := sk_way(sk + SK_LADDR, __peek64(sk + SK_LPORT), sk + SK_RADDR, __peek64(sk + SK_RPORT))
+    return chain_put(way, sk, SK_BY_WAY)
+}
