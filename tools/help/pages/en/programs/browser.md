@@ -9,8 +9,16 @@ link leads before you click on it.
 - `Alt+Left`, `Alt+Right`: back, forward
 - `F5`: loads the page again; `Escape` stops
 - `Space`, `Page Down`, `Page Up`: moves the page
-- `Ctrl+A`, `Ctrl+C`, `Ctrl+V`: selects the address, copies it, pastes
+- `Tab`, `Shift+Tab`: from link to link; `Enter` follows it
+- `Ctrl+F`: finds a text on the page
+- `Ctrl+Shift+H`: a list of the headings; `Enter` goes to one
+- `Ctrl` and `+`, `-`, `0`: larger, smaller, as it was
+- `F7`: a caret in the page, for selecting text with `Shift` and the arrows. `H` goes to the
+  next heading
+- `Ctrl+A`, `Ctrl+C`, `Ctrl+V`: selects everything, copies, pastes
 - `Ctrl+Q`: leaves
+
+Pull the mouse over a text to select it. Two clicks take a word, three a paragraph.
 
 ## Before you type a password
 
