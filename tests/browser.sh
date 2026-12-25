@@ -211,6 +211,10 @@ assert_eq "sums and colours in style sheets come to what they do in Chromium" "3
     "$(br values tests/browser/values.txt)"
 assert_eq "the same rules win as in Chromium" "92 style sheets, 0 wrong" \
     "$(br sheets tests/browser/sheets.txt)"
+if [ "$(br fonts)" = "found" ]; then
+    assert_eq "lists, counters and quotation marks are written as in Chromium" "290 pages, 0 wrong" \
+        "$(br written tests/browser/written.txt)"
+fi
 assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
@@ -435,6 +439,8 @@ if [ "$(br fonts)" = "found" ]; then
     printf '%s' '<p>a<p>b<p>c<p>d<p>e<script>for (var p of document.querySelectorAll("p")) { p.style.color = "red"; console.log(getComputedStyle(p).transform) }</script>' > "$BR_W/asked.html"
     assert_eq "questions about styles do not lay the page out again and again" "5 answers, 2 layouts" \
         "$("$BR_W/browser" --verbose --dump "$BR_W/asked.html" 2>&1 | awk '/^console.log: none/ { n++ } /layout/ { l++ } END { print n " answers, " l " layouts" }')"
+    assert_eq "what stands in <noscript> is text while scripts run, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-noscript.txt)" "$(br_page tests/browser/pages/js/noscript.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
