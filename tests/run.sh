@@ -88,6 +88,7 @@ BESIDE=(
     os-backup
     os-self
     os-net
+    os-ssh
     os-processors
     names
     timed
