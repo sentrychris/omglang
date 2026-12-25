@@ -14,8 +14,8 @@ alloc BOOT_MAGIC       := 0x3436534F474D4F21   # "!OMGOS64"
 alloc E820_ADDR        := 0x5004
 alloc E820_ENTRY_SIZE  := 24
 alloc IDT_ADDR         := 0x00029000
-alloc IDTR_ADDR        := 0x00029400
-alloc IDT_ENTRIES      := 64              # as many as fit before IDTR_ADDR
+alloc IDTR_ADDR        := 0x00028210      # behind GDTR_ADDR
+alloc IDT_ENTRIES      := 256
 
 # Kernel command line: NUL-terminated options separated by spaces, such as
 # "console=serial selftest=full". See boot_cmdline_init.
@@ -108,16 +108,44 @@ alloc beep_active      := 0
 alloc boot_has_cmdline := 0
 alloc con_serial       := 0       # 1: mirror OMG Terminal output to COM1
 
-# === IRQ Save / Restore Helpers =============================================
+# === Interrupts Off, and the Kernel Lock =====================================
+#
+# What several tasks or an interrupt share is only touched with interrupts off.
+# On one core that is enough. For several there is one lock, and it goes with
+# the interrupt flag: a core that runs kernel code with interrupts off has the
+# lock, one with interrupts on does not. So all of this belongs together, and
+# the bare __cli and __sti are only for the few places that know about the lock:
+# the way into and out of an interrupt (isr_dispatch, cpu_isr_init) and into a
+# system call, a core that starts, and a machine that stops.
+#
+# A core that waits for the lock has interrupts off. Nothing that runs with them
+# off may wait for another core to do something, other than to give the lock back.
 
 proc hal_irq_save() {
     alloc flags := __get_rflags()
     __cli()
+    if (flags & 0x200) != 0 {
+        klock_take()
+    }
     return flags
 }
 
 proc hal_irq_restore(flags) {
     if (flags & 0x200) != 0 {
+        klock_drop()
+        __sti()
+    }
+    return 0
+}
+
+# The same for code that does not come back to where it was.
+proc hal_irq_off() {
+    return hal_irq_save()
+}
+
+proc hal_irq_on() {
+    if (__get_rflags() & 0x200) == 0 {
+        klock_drop()
         __sti()
     }
     return 0
@@ -691,6 +719,25 @@ proc boot_opt(word) {
     return 0
 }
 
+# The number behind an option such as "cpus=", or `none_given`.
+proc boot_opt_number(word, none_given) {
+    if boot_has_cmdline == 0 {
+        return none_given
+    }
+    alloc n := omg_slen(word)
+    alloc p := BOOT_CMDLINE
+    loop __peek8(p) != 0 {
+        if (p == BOOT_CMDLINE or __peek8(p - 1) == 32) and __memcmp(p, omg_cstr(word), n) == 0 {
+            alloc digit := __peek8(p + n)
+            if digit >= 48 and digit <= 57 {
+                return parse_dec(p + n)
+            }
+        }
+        p += 1
+    }
+    return none_given
+}
+
 # === 8259A Dual Programmable Interrupt Controller ===========================
 
 proc pic_init() {
@@ -988,7 +1035,8 @@ proc sys_reboot() {
     fs_sync_all()
     disk_shutdown(0)
     hda_shutdown()
-    __cli()
+    hal_irq_off()
+    cores_halt()
     acpi_reset()
     # No reset register, or it does nothing: ask the keyboard controller.
     alloc spins := 100_000
@@ -1013,7 +1061,8 @@ proc sys_shutdown() {
     fs_sync_all()
     disk_shutdown(1)
     hda_shutdown()
-    __cli()
+    hal_irq_off()
+    cores_halt()
     acpi_power_off()
     ser_puts("[OMG-OS] This machine did not switch itself off. It is safe to do that by hand now.")
     ser_nl()

@@ -1,0 +1,449 @@
+# tools/os/kernel/cores.omg
+#
+# More than one processor core. All of them run the same kernel with one list of
+# tasks (mem_sched.omg) and one lock (see hal_irq_save); docs/adr/0006 says why.
+#
+# The first core starts the others, one after the other, with the ids that the
+# firmware's ACPI tables name. Device interrupts and the clock stay with it. It
+# passes the clock on to the cores that are busy, and whoever has work for an idle
+# core wakes it. Both are interrupts from one core to another.
+#
+# `cpus=1` on the kernel's command line leaves the others off, `cpus=3` starts two.
+
+alloc CORE_MAX         := 16
+
+# A row for each core, only touched by the one that has the kernel lock.
+alloc CO_TASK          := 0               # the slot it runs
+alloc CO_QUANTUM       := 8               # for how many ticks already
+alloc CO_LAST          := 16              # the slot it ran last that was not idle
+alloc CO_FS            := 24              # what its register fs holds
+alloc CO_APIC          := 32              # the id of its local APIC
+alloc CO_ASKED         := 40              # ASK_*: what it is to look at
+alloc CO_USER          := 48              # ticks in programs, in the kernel, and
+alloc CO_SYSTEM        := 56              # with nothing to do
+alloc CO_IDLE          := 64
+alloc CO_WAITS         := 72              # how often it waited for the kernel lock,
+alloc CO_WAITED        := 80              # how long, and the longest time, all in
+alloc CO_WAIT_MAX      := 88              # cycles of the time stamp counter
+alloc CO_ASKS          := 96              # how often others have asked it something
+alloc CO_SIZE          := 128
+
+alloc ASK_LOOK         := 1               # there may be something to run, or to end
+alloc ASK_TICK         := 2               # the clock has ticked
+alloc VEC_CORE         := 0xF0            # the interrupt that brings it
+
+alloc core_rows        := 0
+alloc core_count       := 1               # how many run
+alloc cores_found      := 1               # how many there are
+alloc cores_halted     := 0               # 1: all others are to stand still
+
+proc cores_init() {
+    core_rows := kcalloc(CORE_MAX * CO_SIZE)
+    if core_rows == 0 {
+        kernel_panic("not enough memory for the processor cores")
+    }
+    return 0
+}
+
+proc core_row(core) {
+    return core_rows + core * CO_SIZE
+}
+
+# The row of the core that runs this. Interrupts are off.
+proc core_here() {
+    return core_rows + core_self() * CO_SIZE
+}
+
+# === Waiting for the Kernel Lock ============================================
+
+# Another core has it. Reading does not disturb that one, trying to take it does.
+#
+# If the kernel ever has to ask all cores to forget an address (it does not: see
+# docs/adr/0006), the answer has to come from this loop too.
+proc klock_wait() {
+    if __peek32(KLOCK) == __icall0(CPU_OPS + OP_STR) {
+        kernel_panic("this core waits for the kernel lock, and has it")
+    }
+    alloc t0 := __rdtsc()
+    loop 1 {
+        loop __peek32(KLOCK) != 0 {
+            __pause()
+        }
+        if __icall0(CPU_OPS + OP_KLOCK_TRY) == 0 {
+            break
+        }
+    }
+    alloc me := core_here()
+    alloc t := __rdtsc() - t0
+    __poke64(me + CO_WAITS, __peek64(me + CO_WAITS) + 1)
+    __poke64(me + CO_WAITED, __peek64(me + CO_WAITED) + t)
+    if t > __peek64(me + CO_WAIT_MAX) {
+        __poke64(me + CO_WAIT_MAX, t)
+    }
+    return 0
+}
+
+# === Asking Another Core ====================================================
+
+alloc LAPIC_ICR        := 0x300
+alloc LAPIC_ICR_HIGH   := 0x310
+alloc ICR_BUSY         := 0x1000
+alloc ICR_NMI          := 0x4400
+alloc ICR_INIT         := 0x4500
+alloc ICR_START        := 0x4600          # and the number of a page below 1 MiB
+alloc ICR_FIXED        := 0x4000          # and the vector
+alloc ICR_ALL_OTHERS   := 0xC0000
+
+# Interrupt the core with this APIC id. Interrupts are off.
+proc lapic_send(id, what) {
+    if lapic_regs == 0 {
+        return cpu_wrmsr(MSR_X2APIC + __lsr(LAPIC_ICR, 4), (id << 32) | what)
+    }
+    lapic_write(LAPIC_ICR_HIGH, id << 24)
+    lapic_write(LAPIC_ICR, what)
+    alloc looks := 100_000
+    loop (lapic_read(LAPIC_ICR) & ICR_BUSY) != 0 and looks > 0 {
+        __pause()
+        looks -= 1
+    }
+    return 0
+}
+
+# Both sides have the kernel lock when they touch CO_ASKED, so one interrupt is
+# enough for everything asked until the core gets to it.
+proc core_ask(core, what) {
+    alloc row := core_row(core)
+    alloc before := __peek64(row + CO_ASKED)
+    __poke64(row + CO_ASKED, before | what)
+    if before == 0 {
+        __poke64(row + CO_ASKS, __peek64(row + CO_ASKS) + 1)
+        lapic_send(__peek64(row + CO_APIC), ICR_FIXED | VEC_CORE)
+    }
+    return 0
+}
+
+# `n` tasks are ready to run. Wake as many of the other cores as have nothing to
+# do. Returns how many of the tasks they will take. Interrupts are off.
+proc core_share(n) {
+    if core_count == 1 or n <= 0 {
+        return 0
+    }
+    alloc mine := core_self()
+    alloc taken := 0
+    alloc c := 0
+    loop c < core_count and taken < n {
+        if c != mine and __peek64(core_row(c) + CO_TASK) >= TASK_IDLE_SLOT {
+            core_ask(c, ASK_LOOK)
+            taken += 1
+        }
+        c += 1
+    }
+    return taken
+}
+
+# This core has been asked.
+proc core_on_asked(frame_ptr) {
+    alloc me := core_here()
+    alloc what := __peek64(me + CO_ASKED)
+    __poke64(me + CO_ASKED, 0)
+    lapic_write(LAPIC_EOI, 0)
+    if (what & ASK_TICK) != 0 {
+        return sched_on_tick(frame_ptr, 0)
+    }
+    alloc cur := __peek64(me + CO_TASK)
+    if cur >= TASK_IDLE_SLOT or __peek64(sched_slot_ptr(cur) + TASK_DOOMED) != 0 {
+        return sched_on_tick(frame_ptr, 1)
+    }
+    # A program that is to end does so on its way back (proc_on_return).
+    return frame_ptr
+}
+
+# The first core's clock has ticked.
+proc cores_tick() {
+    alloc c := 1
+    loop c < core_count {
+        alloc row := core_row(c)
+        if __peek64(row + CO_TASK) < TASK_IDLE_SLOT {
+            core_ask(c, ASK_TICK)
+        } else {
+            account_add(row, CO_IDLE)
+        }
+        c += 1
+    }
+    return 0
+}
+
+# Make all other cores stand still, for good, whatever they are doing: the
+# machine has a fault, or is about to go off. Interrupts are off.
+proc cores_halt() {
+    if core_count == 1 or cores_halted != 0 {
+        return 0
+    }
+    cores_halted := 1
+    lapic_send(0, ICR_NMI | ICR_ALL_OTHERS)
+    return udelay(1000)
+}
+
+# === Starting the Others ====================================================
+#
+# A core starts in 16-bit mode, in the page CORE_START. The code there takes it to
+# 64-bit mode on the boot loader's page tables, and jumps to OP_CORE_START, which
+# is in the kernel's page tables too and changes to them. What it needs to know
+# lies behind the code. One core starts at a time.
+
+alloc CORE_START       := 0x00031000
+alloc CS_TR            := 0x00031F00      # selector of its TSS
+alloc CS_CR0           := 0x00031F08
+alloc CS_CR3           := 0x00031F10
+alloc CS_CR4           := 0x00031F18
+alloc CS_EFER          := 0x00031F20
+alloc CS_STACK         := 0x00031F28
+alloc CS_ENTRY         := 0x00031F30
+alloc CS_HERE          := 0x00031F38      # 1: it has arrived in core_main, 2: it takes part
+
+alloc cs_time          := 0               # for core_compare_clocks
+alloc cs_warp          := 0
+alloc cs_turn          := 0               # whose turn it is
+alloc cs_verdict       := 0               # whether the new core may take part
+alloc CORE_TURNS       := 400
+alloc CORE_WARP_MAX    := 1000            # cycles that two clocks may differ by
+alloc CORE_JOINS       := 1
+alloc CORE_STAYS_OFF   := 2
+
+proc core_code_init() {
+    alloc nxe := cpu_rdmsr(MSR_EFER) & EFER_NXE
+    # cli; cld; mov ax,GDT page >> 4; mov ds,ax; lgdt [GDTR_ADDR - GDT_ADDR]
+    alloc p := cpu_asm(CORE_START - CPU_OPS, "fa fc b80028 8ed8 660f0116 0002")
+    # mov eax,cr4; or eax,0x20 (PAE); mov cr4,eax; mov eax,BOOT_PML4; mov cr3,eax
+    p := cpu_asm(p - CPU_OPS, "0f20e0 6683c820 0f22e0 66b8")
+    p := cpu_asm32(p, BOOT_PML4)
+    # mov ecx,MSR_EFER; rdmsr; or eax,LME and perhaps NXE; wrmsr
+    p := cpu_asm(p - CPU_OPS, "0f22d8 66b9800000c0 0f32 660d")
+    p := cpu_asm32(p, 0x100 | nxe)
+    # mov eax,PG | PE; mov cr0,eax; jmp far 0x08:OP_CORE_START
+    p := cpu_asm(p - CPU_OPS, "0f30 66b801000080 0f22c0 66ea")
+    p := cpu_asm32(p, CPU_OPS + OP_CORE_START)
+    cpu_asm(p - CPU_OPS, "0800")
+    return 0
+}
+
+# This part, and the ways into system calls, have to be there before vmm_init makes
+# the page read-only.
+proc core_ops_init() {
+    # mov eax,0x10; mov ds,eax; mov es,eax; mov ss,eax; xor eax,eax; mov fs,eax;
+    # mov gs,eax
+    alloc p := cpu_asm(OP_CORE_START, "b810000000 8ed8 8ec0 8ed0 31c0 8ee0 8ee8")
+    # mov eax,[CS_TR]; ltr ax; mov rax,[CS_CR4]; mov cr4,rax
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "8b0425"), CS_TR)
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f00d8 488b0425"), CS_CR4)
+    # mov rax,[CS_CR0]; mov cr0,rax; mov ecx,MSR_EFER; xor edx,edx; mov eax,[CS_EFER]
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f22e0 488b0425"), CS_CR0)
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f22c0 b9800000c0 31d2 8b0425"), CS_EFER)
+    # wrmsr; mov rsp,[CS_STACK]; mov rbx,[CS_ENTRY]; mov rax,[CS_CR3]; mov cr3,rax
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "0f30 488b2425"), CS_STACK)
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "488b1c25"), CS_ENTRY)
+    p := cpu_asm32(cpu_asm(p - CPU_OPS, "488b0425"), CS_CR3)
+    # xor ebp,ebp; push 0; jmp rbx
+    cpu_asm(p - CPU_OPS, "0f22d8 31ed 6a00 ffe3")
+    alloc c := 0
+    loop c < CORE_MAX {
+        cpu_syscall_stub_init(c)
+        c += 1
+    }
+    return 0
+}
+
+# Where a new core arrives, on the stack of its idle task, with interrupts off and
+# without the kernel lock.
+proc core_main() {
+    alloc core := core_self()
+    __lidt(IDTR_ADDR)
+    klock_take()
+    if (cpu_cpuid_reg(1, 0, 3) & 0x10000) != 0 {
+        cpu_wrmsr(MSR_PAT, core_pat)
+    }
+    cpu_fpu_on()
+    syscall_init(core)
+    cpu_wrmsr(MSR_FS_BASE, 0)
+    lapic_join()
+    klock_drop()
+    __poke32(CS_HERE, 1)
+    core_compare_clocks(1)
+    loop cs_verdict == 0 {
+        __pause()
+    }
+    if cs_verdict == CORE_STAYS_OFF {
+        panic_stop()
+    }
+    __poke32(CS_HERE, 2)
+    klock_take()
+    hal_irq_on()
+    return sched_idle()
+}
+
+alloc core_pat         := 0
+
+# The local APIC of a core that has just started: no interrupts of devices, only
+# those of other cores and NMIs.
+proc lapic_join() {
+    alloc base := cpu_rdmsr(MSR_APIC_BASE) | APIC_BASE_ON
+    if lapic_regs == 0 and (base & APIC_BASE_X2) == 0 {
+        cpu_wrmsr(MSR_APIC_BASE, base)
+        base := base | APIC_BASE_X2
+    }
+    cpu_wrmsr(MSR_APIC_BASE, base)
+    lapic_write(LAPIC_SVR, 0x100 | LAPIC_STRAY)
+    lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)
+    lapic_write(LAPIC_LVT_LINT0, LVT_MASKED)
+    lapic_write(LAPIC_LVT_LINT1, LVT_NMI)
+    return lapic_write(LAPIC_TPR, 0)
+}
+
+# Two cores read their time stamp counters in turns. If one ever reads less than the
+# other did just before, the clocks differ by at least that much. Tasks change
+# cores, and time must not go back for them. Interrupts are off.
+proc core_compare_clocks(second) {
+    loop cs_turn < CORE_TURNS {
+        if (cs_turn & 1) != second {
+            __pause()
+            continue
+        }
+        alloc t := __rdtsc()
+        if cs_time - t > cs_warp {
+            cs_warp := cs_time - t
+        }
+        cs_time := t
+        cs_turn += 1
+    }
+    return 0
+}
+
+# Start the core with this APIC id as number `core`. Returns 0 if it does not come.
+proc core_start(core, id) {
+    alloc row := core_row(core)
+    if sched_idle_init(core) == 0 or fault_stacks_get(core) == 0 {
+        return 0
+    }
+    __poke64(row + CO_APIC, id)
+    __poke64(row + CO_TASK, TASK_IDLE_SLOT + core)
+    __poke64(sched_slot_ptr(TASK_IDLE_SLOT + core) + TASK_CORE, core + 1)
+    tss_set_rsp0(core, kstack_top(TASK_IDLE_SLOT + core))
+    __poke64(CS_TR, SEL_TSS + core * 16)
+    __poke64(CS_CR0, cpu_read_cr0())
+    __poke64(CS_CR3, virt_to_phys(vmm_kernel_pml4))
+    __poke64(CS_CR4, cpu_read_cr4())
+    __poke64(CS_EFER, cpu_rdmsr(MSR_EFER))
+    __poke64(CS_STACK, kstack_top(TASK_IDLE_SLOT + core))
+    __poke64(CS_ENTRY, core_main)
+    __poke64(CS_HERE, 0)
+    cs_time := 0
+    cs_warp := 0
+    cs_turn := 0
+    cs_verdict := 0
+
+    # The times are Intel's: 10 ms after INIT, and a second try after 200 us.
+    alloc flags := hal_irq_save()
+    lapic_send(id, ICR_INIT)
+    hal_irq_restore(flags)
+    sched_sleep(2)
+    alloc tries := 0
+    loop tries < 2 and __peek32(CS_HERE) == 0 {
+        flags := hal_irq_save()
+        lapic_send(id, ICR_START | __lsr(CORE_START, 12))
+        hal_irq_restore(flags)
+        alloc deadline := deadline_us(200 + tries * 100_000)
+        loop __peek32(CS_HERE) == 0 and deadline_passed(deadline) == 0 {
+            __pause()
+        }
+        tries += 1
+    }
+    if __peek32(CS_HERE) == 0 {
+        flags := hal_irq_save()
+        lapic_send(id, ICR_INIT)            # and it stays off
+        hal_irq_restore(flags)
+        return 0
+    }
+
+    # It has given the lock back by now, so keeping it from others does no harm.
+    flags := hal_irq_save()
+    core_compare_clocks(0)
+    hal_irq_restore(flags)
+    return 1
+}
+
+proc core_say(core, what) {
+    ser_puts("[OMG-OS] Processor core ")
+    ser_dec(core)
+    ser_puts(what)
+    ser_nl()
+    return 0
+}
+
+# The page where the cores start is free memory after a start from a BIOS. After
+# UEFI the firmware can still have something there.
+proc core_page_free() {
+    alloc i := 0
+    alloc free := 0
+    loop i < pmm_e820_count() {
+        alloc e := pmm_e820_at(i)
+        alloc base := __peek64(e)
+        alloc end := base + __peek64(e + 8)
+        i += 1
+        if base < CORE_START + PAGE_SIZE and end > CORE_START {
+            if __peek32(e + 16) != 1 {
+                return 0
+            }
+            if base <= CORE_START and end >= CORE_START + PAGE_SIZE {
+                free := 1
+            }
+        }
+    }
+    return free
+}
+
+proc cores_start() {
+    cores_found := max2(acpi_cpu_count, 1)
+    alloc want := min2(min2(cores_found, CORE_MAX), boot_opt_number("cpus=", CORE_MAX))
+    if want < 2 or lapic_init() == 0 {
+        return 0
+    }
+    if core_page_free() == 0 {
+        core_say(1, " stays off: the firmware needs the memory that cores start in")
+        return 0
+    }
+    alloc mine := lapic_id()
+    __poke64(core_row(0) + CO_APIC, mine)
+    core_pat := cpu_rdmsr(MSR_PAT)
+    core_code_init()
+    alloc i := 0
+    loop i < acpi_cpu_count and core_count < want {
+        alloc id := __peek64(acpi_cpus + i * 8)
+        i += 1
+        if id == mine or (lapic_regs != 0 and id > 254) {
+            continue
+        }
+        if core_start(core_count, id) == 0 {
+            core_say(core_count, " does not start")
+            break
+        }
+        if cs_warp > CORE_WARP_MAX {
+            cs_verdict := CORE_STAYS_OFF
+            core_say(core_count, " stays off: its clock differs from the first one's")
+            break
+        }
+        alloc flags := hal_irq_save()
+        core_count += 1
+        cs_verdict := CORE_JOINS
+        hal_irq_restore(flags)
+        # It has to be on its way before the next one gets this page.
+        loop __peek32(CS_HERE) != 2 {
+            __pause()
+        }
+    }
+    ser_puts("[OMG-OS] Processor cores: ")
+    ser_dec(core_count)
+    ser_puts(" of ")
+    ser_dec(cores_found)
+    ser_nl()
+    return core_count
+}

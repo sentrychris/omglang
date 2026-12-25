@@ -206,7 +206,7 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `timing.omg`, `cpu.omg`, `pmm.omg`, `mem_sched.omg`, `vmm.omg`,
 `lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
-`pci.omg`, `acpi.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
+`pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
 `fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`, `net.omg`, `ip.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
