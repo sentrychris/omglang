@@ -163,6 +163,9 @@ for osn_p in usys udns; do
     osn_build=$("$OMG_NATIVE" --build --raw "tests/os-net/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p, which makes its own system calls" "built:" "$osn_build"
 done
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/os-net/umsg.omg; } > "$OSN_W/umsg.omg"
+osn_build=$("$OMG_NATIVE" --build --raw "$OSN_W/umsg.omg" "$OSN_W/umsg" 2>&1)
+assert_contains "and umsg too" "built:" "$osn_build"
 # Two servers for https. /etc/ca.pem says that the first one can be trusted.
 osn_tls=""
 osn_ca="$OSN_W/motd=etc/no-ca"
@@ -185,7 +188,7 @@ if command -v openssl >/dev/null 2>&1; then
     done
 fi
 osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
-    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
+    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
     --add "$OSN_W/network=etc/network" \
     --add "$OSN_W/www/page.txt=www/page.txt" --add "$OSN_W/www/big.bin=www/big.bin" "$OSN_W/programs-disk" 2>&1)
 assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
@@ -266,6 +269,10 @@ osn_programs() {
     osn_wait "$log" '^\[TERM\] sys done\|^\[TERM\] usys .* ended'
     osn_type "usys 6"
     osn_times 2 "$log" '^\[TERM\] sys done\|^\[TERM\] usys .* ended'
+    osn_type "umsg"
+    osn_wait "$log" '^\[TERM\] msg done\|^\[TERM\] umsg .* ended'
+    osn_type "umsg 6"
+    osn_times 2 "$log" '^\[TERM\] msg done\|^\[TERM\] umsg .* ended'
     osn_type "usock dns"
     osn_wait "$log" '^\[TERM\] nameserver '
     osn_type "usock refused"
@@ -379,6 +386,10 @@ assert_eq "and with IPv6" "$osn_six" \
 if grep -q '^0*1 .* lo$' /proc/net/if_inet6 2>/dev/null; then
     assert_eq "which is what this computer says too" "$osn_six" "$(ulimit -n 64; timeout 20 "$OSN_W/usys" 6 2>&1)"
 fi
+assert_eq "messages, time limits and options of sockets are as on Linux" "$(cat tests/os-net/umsg.expected)" \
+    "$(sed -n 's/^\[TERM\] msg /msg /p' "$OSN_LOG" | tr -d '\r' | sed '/^msg done/q')"
+assert_eq "and with IPv6" "$(cat tests/os-net/umsg6.expected)" \
+    "$(sed -n 's/^\[TERM\] msg /msg /p' "$OSN_LOG" | tr -d '\r' | sed '1,/^msg done/d')"
 assert_eq "/etc/resolv.conf names the DNS server that /etc/network says" "1" "$(osn_said 'nameserver 10.0.2.4')"
 assert_eq "what goes wrong raises an error" "5 1" "$(osn_said 'raises: ') $(osn_said 'refused ok')"
 osn_page=$("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /page.txt)

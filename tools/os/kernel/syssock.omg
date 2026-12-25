@@ -6,6 +6,8 @@
 #
 # Those are asked without waiting, always. The waiting is done here, where it
 # can stop when a signal comes for the program (called_away in signal.omg).
+#
+# What goes through a socket is in sockmsg.omg, and its options in sockopt.omg.
 
 alloc FD_SOCKET         := 4               # FD_POS: SOCK_STREAM or SOCK_DGRAM
 
@@ -24,7 +26,6 @@ alloc SOCK_ADDR         := 4064
 alloc SOCK_PORT         := 4080
 
 alloc MSG_DONTWAIT      := 64
-alloc MSG_NOSIGNAL      := 16384           # an error instead of SIGPIPE
 
 alloc ENOTSOCK          := 88
 alloc EDESTADDRREQ      := 89
@@ -64,8 +65,25 @@ proc sock_is_six(d) {
     return (__peek64(__peek64(d + FD_FILE) + SK_SPEAKS) & SPEAKS_6) != 0
 }
 
-proc sock_waits(d, msg_flags) {
-    return (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0 and (msg_flags & MSG_DONTWAIT) == 0
+# Until when a call may wait that reads, or that writes: see wait_left. A program can
+# set a limit with SO_RCVTIMEO and SO_SNDTIMEO.
+proc sock_until(d, msg_flags, writes) {
+    if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 or (msg_flags & MSG_DONTWAIT) != 0 {
+        return 0
+    }
+    alloc ticks := __peek64(sock_wait_at(d, writes))
+    if ticks == 0 {
+        return 1
+    }
+    return pit_ticks + ticks + 1            # the current one is partly over
+}
+
+# Where that limit is kept.
+proc sock_wait_at(d, writes) {
+    if sock_is_local(d) {
+        return __peek64(d + FD_FILE) + LS_IN_WAIT + writes * 8
+    }
+    return __peek64(d + FD_FILE) + SK_IN_WAIT + writes * 8
 }
 
 # Sleep until something happens on the network that was not counted in `seen`
@@ -234,6 +252,29 @@ proc sock_close(d) {
     return udp_close(__peek64(d + FD_FILE))
 }
 
+# Before the last descriptor of `d` is closed: with SO_LINGER wait until the other side
+# has everything, for at most that many seconds.
+proc sock_linger(p, d) {
+    if __peek64(d + FD_KIND) != FD_SOCKET or __peek64(d + FD_REFS) > 1 {
+        return 0
+    }
+    alloc sk := __peek64(d + FD_FILE)
+    if sock_is_stream(d) == 0 or (tk(sk, SK_OPTIONS) & SKO_LINGER) == 0 or tk(sk, SK_LINGER) == 0 or tk(sk, TK_RX_LEN) > 0 {
+        return 0
+    }
+    stream_shutdown(sk)
+    alloc until := pit_ticks + min2(tk(sk, SK_LINGER), 86400) * pit_hz
+    loop called_away(p) == 0 and wait_left(until) != 0 {
+        alloc seen := net_events
+        alloc st := tk(sk, TK_STATE)
+        if st != TS_FIN_WAIT1 and st != TS_CLOSING and st != TS_LAST_ACK {
+            return 0
+        }
+        sock_sleep(p, seen, wait_left(until))
+    }
+    return 0
+}
+
 proc sys_bind(p, fd, uaddr, len) {
     alloc d := sock_get(p, fd)
     if d < 0 {
@@ -335,7 +376,7 @@ proc sys_connect(p, fd, uaddr, len) {
         return d
     }
     if sock_is_local(d) {
-        return local_connect(p, __peek64(d + FD_FILE), sock_waits(d, 0), uaddr, len)
+        return local_connect(p, __peek64(d + FD_FILE), sock_until(d, 0, 1), uaddr, len)
     }
     alloc r := sock_addr_get(p, d, uaddr, len, sock_is_stream(d) == 0)
     if r < 0 {
@@ -367,14 +408,15 @@ proc sys_connect(p, fd, uaddr, len) {
     if r != NET_EINPROGRESS {
         return r
     }
-    if sock_waits(d, 0) == 0 {
+    alloc until := sock_until(d, 0, 1)
+    if until == 0 {
         __poke64(d + FD_POS, __peek64(d + FD_POS) | SOCK_CALLS)
         if again != 0 {
             return 0 - EALREADY
         }
         return r
     }
-    loop called_away(p) == 0 {
+    loop called_away(p) == 0 and wait_left(until) != 0 {
         alloc seen := net_events
         alloc st := tk(sk, TK_STATE)
         if st == TS_CLOSED {
@@ -383,10 +425,13 @@ proc sys_connect(p, fd, uaddr, len) {
         if st >= TS_ESTABLISHED {
             return 0
         }
-        sock_sleep(p, seen, -1)
+        sock_sleep(p, seen, wait_left(until))
     }
     __poke64(d + FD_POS, __peek64(d + FD_POS) | SOCK_CALLS)
-    return CALL_AGAIN
+    if wait_left(until) == 0 {
+        return NET_EINPROGRESS
+    }
+    return wait_cut(until)
 }
 
 proc sys_accept(p, fd, uaddr, ulen, flags) {
@@ -398,7 +443,7 @@ proc sys_accept(p, fd, uaddr, ulen, flags) {
         return 0 - EINVAL
     }
     if sock_is_local(d) {
-        return local_accept(p, d, sock_waits(d, 0), uaddr, ulen, flags)
+        return local_accept(p, d, sock_until(d, 0, 0), uaddr, ulen, flags)
     }
     if sock_is_stream(d) == 0 {
         return 0 - EOPNOTSUPP
@@ -410,16 +455,17 @@ proc sys_accept(p, fd, uaddr, ulen, flags) {
     }
     alloc parent := __peek64(d + FD_FILE)
     alloc sk := NET_EAGAIN
+    alloc until := sock_until(d, 0, 0)
     loop sk == NET_EAGAIN {
         alloc seen := net_events
         sk := stream_accept(parent, 0)
         if sk == NET_EAGAIN {
-            if sock_waits(d, 0) == 0 {
+            if wait_left(until) == 0 {
                 break
             }
-            sock_sleep(p, seen, -1)
+            sock_sleep(p, seen, wait_left(until))
             if called_away(p) != 0 {
-                sk := CALL_AGAIN
+                sk := wait_cut(until)
             }
         }
     }
@@ -463,281 +509,7 @@ proc sock_shutdown(p, fd, how) {
     return 0
 }
 
-# === Data ===================================================================
-
-# All of it on a socket that waits, otherwise as much as there is room for.
-proc sock_send_stream(p, d, ubuf, n, msg_flags) {
-    alloc sk := __peek64(d + FD_FILE)
-    alloc r := sock_send_parts(p, d, sk, ubuf, n, msg_flags)
-    stream_more(sk, 0)
-    return r
-}
-
-proc sock_send_parts(p, d, sk, ubuf, n, msg_flags) {
-    alloc buf := __peek64(p + P_BUF)
-    alloc done := 0
-    loop done < n and __peek64(p + P_KILL) == 0 {
-        alloc seen := net_events
-        if done > 0 and tk(sk, TK_STATE) == TS_CLOSED {
-            break                           # the next call says why
-        }
-        alloc part := min2(n - done, PAGE_SIZE)
-        if copy_from_user(__peek64(p + P_AS), buf, ubuf + done, part) == 0 {
-            if done > 0 {
-                break
-            }
-            return 0 - EFAULT
-        }
-        stream_more(sk, done + part < n)
-        alloc r := stream_send(sk, buf, part, 0)
-        if r > 0 {
-            done += r
-        } elif r == NET_EAGAIN {
-            if sock_waits(d, msg_flags) == 0 {
-                if done > 0 {
-                    break
-                }
-                return r
-            }
-            if called_away(p) != 0 {
-                return cut_short(done)
-            }
-            sock_sleep(p, seen, -1)
-        } elif done > 0 {
-            break
-        } else {
-            if r == 0 - EPIPE and (msg_flags & MSG_NOSIGNAL) == 0 {
-                signal_by(p, p, SIGPIPE, SI_USER)
-            }
-            return r
-        }
-    }
-    return done
-}
-
-proc sock_send(p, d, ubuf, n, msg_flags, uaddr, addr_len) {
-    if n < 0 or (msg_flags & ((MSG_NOSIGNAL | MSG_DONTWAIT) ^ 0x7FFFFFFF)) != 0 {
-        return 0 - EINVAL
-    }
-    if sock_is_local(d) {
-        if uaddr != 0 {
-            return 0 - EISCONN
-        }
-        return local_send(p, __peek64(d + FD_FILE), sock_waits(d, msg_flags), ubuf, n, (msg_flags & MSG_NOSIGNAL) == 0)
-    }
-    if sock_is_stream(d) {
-        return sock_send_stream(p, d, ubuf, n, msg_flags)
-    }
-    alloc sk := __peek64(d + FD_FILE)
-    alloc buf := __peek64(p + P_BUF)
-    alloc addr := sk + SK_RADDR
-    alloc port := __peek64(sk + SK_RPORT)
-    if uaddr != 0 {
-        alloc r := sock_addr_get(p, d, uaddr, addr_len, 1)
-        if r < 0 {
-            return r
-        }
-        addr := buf + SOCK_ADDR
-        port := __peek64(addr + 16)
-        sock_addr_self(d, addr)
-        if sk_hears(__peek64(sk + SK_SPEAKS), addr) == 0 {
-            return 0 - ENETUNREACH
-        }
-    }
-    if addr_is_none(addr) {
-        return 0 - EDESTADDRREQ
-    }
-    if n > UDP_MAX {
-        return NET_EMSGSIZE
-    }
-    if copy_from_user(__peek64(p + P_AS), buf, ubuf, n) == 0 {
-        return 0 - EFAULT
-    }
-    return udp_send(sk, addr, port, buf, n)
-}
-
-proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
-    if n < 0 or (msg_flags & ((MSG_NOSIGNAL | MSG_DONTWAIT) ^ 0x7FFFFFFF)) != 0 {
-        return 0 - EINVAL
-    }
-    alloc sk := __peek64(d + FD_FILE)
-    if sock_is_local(d) {
-        alloc got := local_recv(p, sk, sock_waits(d, msg_flags), ubuf, n)
-        if got >= 0 and uaddr != 0 and ulen != 0 {
-            __poke32(__peek64(p + P_BUF), 0)            # nobody has a name here
-            if copy_to_user(__peek64(p + P_AS), ulen, __peek64(p + P_BUF), 4) == 0 {
-                return 0 - EFAULT
-            }
-        }
-        return got
-    }
-    alloc buf := __peek64(p + P_BUF)
-    alloc from := buf + SOCK_ADDR
-    alloc stream := sock_is_stream(d)
-    if stream and (__peek64(d + FD_POS) & SOCK_SHUT_READ) != 0 {
-        return 0
-    }
-    alloc done := 0
-    loop 1 {
-        alloc seen := net_events
-        alloc r := 0
-        if stream {
-            r := stream_recv(sk, buf, min2(n - done, PAGE_SIZE), 0)
-        } else {
-            r := udp_recv(sk, buf, SOCK_ADDR, from, 0)
-        }
-        if r == NET_EAGAIN {
-            if sock_waits(d, msg_flags) == 0 {
-                return r
-            }
-            if called_away(p) != 0 {
-                return cut_short(done)
-            }
-            sock_sleep(p, seen, -1)
-            continue
-        }
-        if r < 0 {
-            return r
-        }
-        alloc part := min2(r, n - done)
-        if copy_to_user(__peek64(p + P_AS), ubuf + done, buf, part) == 0 {
-            return 0 - EFAULT
-        }
-        done += part
-        if stream == 0 {
-            r := sock_addr_put(p, d, uaddr, ulen, from, __peek64(from + 16))
-            if r < 0 {
-                return r
-            }
-            return done
-        }
-        # Whatever else is there already goes along.
-        if r == 0 or done == n or tk(sk, TK_RX_LEN) == 0 or __peek64(p + P_KILL) != 0 {
-            return done
-        }
-    }
-    return 0
-}
-
-proc sys_sendto(p, fd, ubuf, n, msg_flags, uaddr, len) {
-    alloc d := sock_get(p, fd)
-    if d < 0 {
-        return d
-    }
-    return sock_send(p, d, ubuf, n, msg_flags, uaddr, len)
-}
-
-proc sys_recvfrom(p, fd, ubuf, n, msg_flags, uaddr, ulen) {
-    alloc d := sock_get(p, fd)
-    if d < 0 {
-        return d
-    }
-    return sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen)
-}
-
-# === Options ================================================================
-
-alloc IPPROTO_IPV6      := 41
-alloc IPV6_V6ONLY       := 26
-
-proc sys_setsockopt(p, fd, level, name, uval, len) {
-    alloc d := sock_get(p, fd)
-    if d < 0 {
-        return d
-    }
-    if len < 4 {
-        return 0 - EINVAL
-    }
-    alloc buf := __peek64(p + P_BUF)
-    if copy_from_user(__peek64(p + P_AS), buf, uval, 4) == 0 {
-        return 0 - EFAULT
-    }
-    if level == 1 and name == 2 {
-        # SO_REUSEADDR: a port is free as soon as nobody listens on it, always.
-        return 0
-    }
-    if level == IP_TCP and name == 1 and sock_is_stream(d) {
-        return stream_nodelay(__peek64(d + FD_FILE), __peek32(buf) != 0)
-    }
-    if level == IPPROTO_IPV6 and name == IPV6_V6ONLY and sock_is_local(d) == 0 {
-        alloc sk := __peek64(d + FD_FILE)
-        if sock_is_six(d) == 0 {
-            return 0 - ENOPROTOOPT
-        }
-        if tk(sk, SK_LPORT) != 0 {
-            return 0 - EINVAL
-        }
-        tk_set(sk, SK_SPEAKS, SPEAKS_BOTH)
-        if __peek32(buf) != 0 {
-            tk_set(sk, SK_SPEAKS, SPEAKS_6)
-        }
-        return 0
-    }
-    return 0 - ENOPROTOOPT
-}
-
-proc sys_getsockopt(p, fd, level, name, uval, ulen) {
-    alloc d := sock_get(p, fd)
-    if d < 0 {
-        return d
-    }
-    alloc space := __peek64(p + P_AS)
-    alloc buf := __peek64(p + P_BUF)
-    if copy_from_user(space, buf, ulen, 4) == 0 {
-        return 0 - EFAULT
-    }
-    if __peek32(buf) < 4 or __peek32(buf) >= 0x80000000 {
-        return 0 - EINVAL
-    }
-    alloc v := 0
-    if sock_is_local(d) {
-        return local_getsockopt(p, __peek64(d + FD_FILE), level, name, uval, ulen, __peek32(buf))
-    }
-    if level == 1 and name == 3 {
-        v := __peek64(d + FD_POS) & 15      # SO_TYPE
-    } elif level == 1 and name == 4 {
-        # SO_ERROR: how a call ended.
-        if sock_is_stream(d) {
-            v := 0 - tcp_take_error(__peek64(d + FD_FILE))
-        } else {
-            v := 0 - udp_take_error(__peek64(d + FD_FILE))
-        }
-    } elif level == IPPROTO_IPV6 and sock_is_six(d) == 0 {
-        return 0 - EOPNOTSUPP
-    } elif level == IPPROTO_IPV6 and name == IPV6_V6ONLY {
-        v := __peek64(__peek64(d + FD_FILE) + SK_SPEAKS) == SPEAKS_6
-    } else {
-        return 0 - ENOPROTOOPT
-    }
-    __poke32(buf, v)
-    __poke32(buf + 4, 4)
-    if copy_to_user(space, uval, buf, 4) == 0 or copy_to_user(space, ulen, buf + 4, 4) == 0 {
-        return 0 - EFAULT
-    }
-    return 0
-}
-
-proc local_getsockopt(p, s, level, name, uval, ulen, room) {
-    alloc buf := __peek64(p + P_BUF)
-    alloc size := 4
-    __memset(buf, 0, 16)
-    if level == 1 and name == 3 {
-        __poke32(buf, SOCK_STREAM)          # SO_TYPE
-    } elif level == 1 and name == 17 {
-        size := 12                          # SO_PEERCRED: PID, user and group
-        __poke32(buf, __peek64(s + LS_PID))
-        __poke32(buf + 4, owner_uid(__peek64(s + LS_OWNER)))
-        __poke32(buf + 8, owner_gid(__peek64(s + LS_OWNER)))
-    } elif level != 1 or name != 4 {        # SO_ERROR: none is kept
-        return 0 - ENOPROTOOPT
-    }
-    size := min2(size, room)
-    __poke32(buf + 16, size)
-    if copy_to_user(__peek64(p + P_AS), uval, buf, size) == 0 or copy_to_user(__peek64(p + P_AS), ulen, buf + 16, 4) == 0 {
-        return 0 - EFAULT
-    }
-    return 0
-}
+# === Being Ready ============================================================
 
 # What a socket of the network is ready for, in the bits of poll. `d` is its
 # open file.
@@ -768,6 +540,8 @@ proc syscall_net(p, nr, a, b, c, r10, r8, r9) {
     if nr == 43  { return sys_accept(p, a, b, c, 0) }
     if nr == 44  { return sys_sendto(p, a, b, c, r10, r8, r9) }
     if nr == 45  { return sys_recvfrom(p, a, b, c, r10, r8, r9) }
+    if nr == 46  { return sys_sendmsg(p, a, b, c) }
+    if nr == 47  { return sys_recvmsg(p, a, b, c) }
     if nr == 48  { return sock_shutdown(p, a, b) }
     if nr == 49  { return sys_bind(p, a, b, c) }
     if nr == 50  { return sys_listen(p, a, b) }
@@ -777,5 +551,7 @@ proc syscall_net(p, nr, a, b, c, r10, r8, r9) {
     if nr == 54  { return sys_setsockopt(p, a, b, c, r10, r8) }
     if nr == 55  { return sys_getsockopt(p, a, b, c, r10, r8) }
     if nr == 288 { return sys_accept(p, a, b, c, r10) }
+    if nr == 299 { return sys_recvmmsg(p, a, b, c, r10, r8) }
+    if nr == 307 { return sys_sendmmsg(p, a, b, c, r10) }
     return 0 - ENOSYS
 }
