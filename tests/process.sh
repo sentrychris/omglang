@@ -79,13 +79,31 @@ process_suite() {
         label="${target:+through C}"
         "$OMG_NATIVE" --build tests/process/race_test.omg "$PROC_W/race$target" ${target:+--target $target} >/dev/null 2>&1
         dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
+        # Each one that does not get the name has called who has it. Three
+        # times 40 calls fit into anybody's queue: with a full one, the
+        # program that listens would wait for itself.
         (
             cd "$dir" || exit 1
-            for _ in 1 2 3 4; do "$PROC_W/race$target" name.sock 1000 2>&1 & done
-            wait
+            for _ in {1..25}; do
+                for _ in 1 2 3 4; do "$PROC_W/race$target" name.sock 40 2>&1 & done
+                wait
+            done
         ) > "$PROC_W/race.txt"
-        assert_eq "each one that listens is the one that is reached (${label:-built})" "4 programs, 0 not reached" \
-            "$(awk '$1 > 0 && NF == 2 { n++; lost += $2 } END { print n " programs, " lost " not reached" }' "$PROC_W/race.txt")"
+        assert_eq "each one that listens is the one that is reached (${label:-built})" "100 programs, 0 not reached" \
+            "$(awk 'NF == 2 { n++; had += $1; lost += $2 } END { print n " programs, " (had > 0 ? lost : "all") " not reached" }' "$PROC_W/race.txt")"
+        rm -rf "$dir"
+    done
+
+    # On Linux a call to a server whose queue is full waits, but asking for
+    # its name must not.
+    [ "$(uname)" = Linux ] || return 0
+    for target in "" c; do
+        [ "$target" = c ] && [ -z "$(omg_c_compiler)" ] && continue
+        label="${target:+through C}"
+        "$OMG_NATIVE" --build tests/process/busy_test.omg "$PROC_W/busy$target" ${target:+--target $target} >/dev/null 2>&1
+        dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
+        assert_eq "a server that does not answer keeps its name (${label:-built})" "in use" \
+            "$(within 20 "$PROC_W/busy$target" "$dir/name.sock" 2>&1)"
         rm -rf "$dir"
     done
 }
