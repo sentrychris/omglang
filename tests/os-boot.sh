@@ -287,7 +287,9 @@ osb_check() {
     { read -r up; read -r what; read -r verdict; } < "$OSB_W/$name.res"
     case "$up $verdict" in
         "0 "*"RESULT PASS "*) pass "$what: ${verdict#*RESULT }" ;;
-        *) fail "$what" "$(osb_tail "$OSB_W/$name.log")" ;;
+        # Which test it was, with what the kernel said about it, and how it ended.
+        *) fail "$what" "$(grep -a -B 3 '^\[SELFTEST\] FAIL' "$OSB_W/$name.log")
+$(osb_tail "$OSB_W/$name.log")" ;;
     esac
 }
 
