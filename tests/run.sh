@@ -31,6 +31,7 @@ BESIDE=(
     driver
     repl
     syntax
+    types
     regression
     sound
     shell

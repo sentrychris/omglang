@@ -29,6 +29,7 @@ alloc rf_step_limit := 0
 # Why the run was given up, or "": too many steps, or a behaviour that is
 # known to differ (see `taint`). A program cannot catch this.
 alloc rf_abort := ""
+alloc rf_alarms := []
 alloc rf_depth := 0
 # Set by `run_known`: a program with stated answers is run for what it
 # prints, so the limits and known differences below do not apply.
@@ -181,8 +182,76 @@ proc reraise(err) {
 # comprehensions being worked out. At the top level names are globals and
 # hold plain values.
 
-proc new_frame(captured, own) {
-    return {cells: {}, captured: captured, own: own, comps: [], top: false}
+#
+# `types` has the types of the variables in reach that have one, except for
+# globals, which are in rf_types.
+
+alloc rf_types := {}
+
+proc new_frame(captured, own, types) {
+    return {cells: {}, captured: captured, own: own, comps: [], top: false, types: types, result: false}
+}
+
+# Add to `types` those that are written in a statement.
+proc add_types(stmt, types) {
+    if type_of(stmt) != 5 {
+        return none
+    }
+    alloc kind := stmt[0]
+    if kind == "decl" {
+        if length(stmt) > 4 {
+            types[stmt[1]] := stmt[4]
+        }
+    } elif kind == "block" {
+        for inner in stmt[1] {
+            add_types(inner, types)
+        }
+    } elif kind in ["if", "loop", "for", "try"] {
+        for inner in stmt[2:] {
+            add_types(inner, types)
+        }
+        if kind == "try" {
+            add_types(stmt[1], types)
+        }
+    } elif kind == "match" {
+        for arm in stmt[2] {
+            add_types(arm[1], types)
+        }
+        add_types(stmt[3], types)
+    }
+}
+
+# A type is [kinds, classes, ...], where kinds has a bit for each number
+# that type_of gives.
+proc test_type(frame, type, value) {
+    if type[0] == 255 {
+        return none
+    }
+    alloc classes := [eval(frame, c) for c in type[1]]
+    if (type[0] >> type_of(value)) & 1 == 1 {
+        return none
+    }
+    if type_of(value) == 6 {
+        for c in classes {
+            if is_instance(value, c) {
+                return none
+            }
+        }
+    }
+    type_error("not of the type")
+}
+
+proc test_store(frame, name, value) {
+    for vars in frame.comps {
+        if has_key(vars, name) {
+            return none
+        }
+    }
+    if has_key(frame.types, name) {
+        test_type(frame, frame.types[name], value)
+    } elif has_key(rf_types, name) and has_key(frame.cells, name) == false and has_key(frame.captured, name) == false and has_key(frame.own, name) == false {
+        test_type(frame, rf_types[name], value)
+    }
 }
 
 proc add_target(target, names) {
@@ -272,6 +341,7 @@ proc load(frame, name) {
 }
 
 proc store(frame, name, value) {
+    test_store(frame, name, value)
     alloc cell := cell_of(frame, name)
     if type_of(cell) == 5 {
         cell[0] := value
@@ -286,6 +356,7 @@ proc store(frame, name, value) {
 }
 
 proc declare(frame, name, value) {
+    test_store(frame, name, value)
     if frame.top {
         rf_globals[name] := value
     } else {
@@ -317,16 +388,30 @@ proc visible(frame) {
 #
 # A proc of the program is a proc here that takes the list of arguments.
 
-proc make_proc(name, params, body, captured) {
+# `sig` is [{parameter: type}, type of the result or false], or false, and
+# `around` the types in reach where the proc is written.
+proc make_proc(name, params, body, captured, sig, around) {
     alloc me := [none]
     alloc own := {}
     add_declared(body, own)
+    alloc types := {}
+    for v, type in around {
+        if has_key(own, v) == false and v in params == false {
+            types[v] := type
+        }
+    }
+    if sig != false {
+        for v, type in sig[0] {
+            types[v] := type
+        }
+    }
+    add_types(body, types)
     proc run(argv) {
         step()
         if length(argv) != length(params) {
             type_error("wrong number of arguments")
         }
-        alloc frame := new_frame(captured, own)
+        alloc frame := new_frame(captured, own, types)
         if name != "" {
             frame.cells[name] := me
         }
@@ -338,11 +423,20 @@ proc make_proc(name, params, body, captured) {
         if rf_depth >= DEPTH_LIMIT and rf_lenient == false {
             give_up("too many calls inside each other")
         }
+        if sig != false {
+            frame.result := sig[1]
+            for v, type in sig[0] {
+                test_type(frame, type, frame.cells[v][0])
+            }
+        }
         rf_depth += 1
         alloc done := exec_block(frame, body)
         rf_depth -= 1
         if done != false and done[0] == "return" {
             return done[1]
+        }
+        if sig != false and sig[1] != false {
+            test_type(frame, sig[1], none)
         }
         return none
     }
@@ -478,19 +572,19 @@ proc make_class(frame, stmt) {
         captured := visible(frame)
     }
     captured["super"] := [parent]
-    proc method(params, body) {
-        return make_proc("", ["self"] + params, body, captured)
+    proc method(m) {
+        return make_proc("", ["self"] + m[1], m[2], captured, length(m) > 4 ? m[4] : false, frame.types)
     }
     if parent == false {
         # Without an `init` of its own a class takes no arguments, and
         # `super.init()` in a class made from it does nothing.
-        methods["init"] := make_proc("", ["self"], ["block", [], 0], {})
+        methods["init"] := make_proc("", ["self"], ["block", [], 0], {}, false, {})
     }
     for m in stmt[5] {
-        methods[m[0]] := method(m[1], m[2])
+        methods[m[0]] := method(m)
     }
     for m in stmt[6] {
-        cls[m[0]] := make_proc("", m[1], m[2], captured)
+        cls[m[0]] := make_proc("", m[1], m[2], captured, length(m) > 4 ? m[4] : false, frame.types)
         append(static_procs, m[0])
     }
     append(field_steps, [stmt[3], captured, [m[0] for m in stmt[5]]])
@@ -505,7 +599,7 @@ proc make_class(frame, stmt) {
                     dict_delete(obj, name)
                 }
             }
-            alloc init_frame := new_frame(s[1], {})
+            alloc init_frame := new_frame(s[1], {}, {})
             init_frame.cells["self"] := [obj]
             for f in s[0] {
                 obj[f[0]] := eval(init_frame, f[1])
@@ -1035,7 +1129,21 @@ proc eval_comprehension(frame, var1, var2, iter, cond, add) {
     }
 }
 
+# A node whose line is below zero is one that `omg --check` says can only
+# fail (see mark_failing in fuzz.omg). Getting past it is a false alarm.
 proc eval(frame, node) {
+    alloc v := eval_node(frame, node)
+    if type_of(node[-1]) == 2 and node[-1] < 0 {
+        false_alarm(node)
+    }
+    return v
+}
+
+proc false_alarm(node) {
+    append(rf_alarms, node[0] + " in line " + -node[-1])
+}
+
+proc eval_node(frame, node) {
     step()
     alloc kind := node[0]
     if kind == "num" or kind == "str" or kind == "bool" {
@@ -1140,7 +1248,7 @@ proc eval(frame, node) {
         if frame.top == false or length(frame.comps) > 0 {
             captured := visible(frame)
         }
-        return make_proc("", node[1], node[2], captured)
+        return make_proc("", node[1], node[2], captured, length(node) > 4 ? node[4] : false, frame.types)
     }
     if kind == "index" {
         alloc base := eval(frame, node[1])
@@ -1309,6 +1417,14 @@ proc attempt(frame, block) {
 }
 
 proc exec(frame, stmt) {
+    alloc done := exec_statement(frame, stmt)
+    if type_of(stmt[-1]) == 2 and stmt[-1] < 0 {
+        false_alarm(stmt)
+    }
+    return done
+}
+
+proc exec_statement(frame, stmt) {
     step()
     alloc kind := stmt[0]
     if kind == "decl" {
@@ -1426,7 +1542,11 @@ proc exec(frame, stmt) {
         return [kind]
     }
     if kind == "return" {
-        return ["return", eval(frame, stmt[1])]
+        alloc v := eval(frame, stmt[1])
+        if frame.result != false {
+            test_type(frame, frame.result, v)
+        }
+        return ["return", v]
     }
     if kind == "match" {
         alloc subject := eval(frame, stmt[1])
@@ -1472,7 +1592,7 @@ proc exec(frame, stmt) {
         if frame.top {
             if has_key(rf_procs, stmt[1]) == false {
                 # In a block, so not there from the start.
-                rf_globals[stmt[1]] := make_proc("", stmt[2], stmt[3], {})
+                rf_globals[stmt[1]] := make_proc("", stmt[2], stmt[3], {}, length(stmt) > 5 ? stmt[5] : false, {})
                 return false
             }
             rf_globals[stmt[1]] := rf_procs[stmt[1]]
@@ -1480,7 +1600,7 @@ proc exec(frame, stmt) {
         }
         declare(frame, stmt[1], none)
         alloc cell := frame.cells[stmt[1]]
-        cell[0] := make_proc(stmt[1], stmt[2], stmt[3], visible(frame))
+        cell[0] := make_proc(stmt[1], stmt[2], stmt[3], visible(frame), length(stmt) > 5 ? stmt[5] : false, frame.types)
         return false
     }
     if kind == "class" {
@@ -1500,12 +1620,14 @@ proc exec(frame, stmt) {
 #   out    what it prints, one piece per `emit`
 #   error  the error that ended it, "" when it ended by itself
 #   abort  why the run was given up, "" when it was not
+#   alarms what went well although `omg --check` says that it cannot
 proc run(program, step_limit) {
     return run_with({}, program, step_limit)
 }
 
 proc run_with(globals, program, step_limit) {
     rf_out := []
+    rf_alarms := []
     rf_globals := globals
     rf_procs := {}
     rf_bound := []
@@ -1513,13 +1635,17 @@ proc run_with(globals, program, step_limit) {
     rf_step_limit := step_limit
     rf_abort := ""
     rf_depth := 0
-    alloc frame := new_frame({}, {})
+    alloc frame := new_frame({}, {}, {})
+    rf_types := {}
+    for stmt in program {
+        add_types(stmt, rf_types)
+    }
     frame.top := true
     # A top-level proc can be called from the start. Its name holds it as
     # a value only once the statement that defines it has run.
     for stmt in program {
         if stmt[0] == "func" {
-            alloc f := make_proc("", stmt[2], stmt[3], {})
+            alloc f := make_proc("", stmt[2], stmt[3], {}, length(stmt) > 5 ? stmt[5] : false, {})
             rf_procs[stmt[1]] := f
         }
     }
@@ -1534,7 +1660,7 @@ proc run_with(globals, program, step_limit) {
     } except err {
         failed := err
     }
-    return {out: rf_out, error: failed, abort: rf_abort, steps: rf_steps}
+    return {out: rf_out, error: failed, abort: rf_abort, steps: rf_steps, alarms: rf_alarms}
 }
 
 # The same for a program with stated answers, kept in the file `path`.

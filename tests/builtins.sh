@@ -1073,6 +1073,48 @@ ValueError
 ValueError
 0" yes "$TMPDIR_TEST/unread"
 
+# A path is a String and a handle an Int, and a directory that cannot be
+# read or made is an error, not an empty answer.
+cat > "$TMPDIR_TEST/file_kinds.omg" <<'EOF'
+;;;omg
+alloc d := args[1]
+proc attempt(f) {
+    try {
+        return "" + f()
+    } except err {
+        return err[0:str_find(err, ":")]
+    }
+}
+for name in ["read_file", "file_exists", "is_dir", "read_dir", "make_dir", "file_read", "file_close", "file_tell"] {
+    emit [attempt(proc() { return call_builtin(name, [v]) }) for v in [none, 2.5, [1], {a: 1}]]
+}
+alloc h := file_open(d + "/kinds", "w")
+emit [attempt(proc() { return file_seek(h, v) }) for v in [none, "0", 0]]
+file_close(h)
+emit attempt(proc() { return read_dir(d + "/nowhere") })
+emit attempt(proc() { return make_dir(d + "/kinds/below") })
+emit attempt(proc() { return make_dir(d + "/a/b/c") })
+emit attempt(proc() { return make_dir(d + "/a/b/c") })
+emit is_dir(d + "/a/b/c")
+EOF
+mkdir -p "$TMPDIR_TEST/file_kinds"
+four_type_errors="[TypeError, TypeError, TypeError, TypeError]"
+assert_every_path "file builtins test the kinds of their arguments" "$TMPDIR_TEST/file_kinds.omg" \
+    "$four_type_errors
+$four_type_errors
+$four_type_errors
+$four_type_errors
+$four_type_errors
+$four_type_errors
+$four_type_errors
+$four_type_errors
+[TypeError, TypeError, 0]
+ValueError
+ValueError
+true
+true
+true" yes "$TMPDIR_TEST/file_kinds"
+
 # The names in a directory come in order, however many there are.
 cat > "$TMPDIR_TEST/many_names.omg" <<'EOF'
 ;;;omg

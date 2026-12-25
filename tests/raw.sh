@@ -106,6 +106,10 @@ raw_error "a statement raw mode does not have" 'wrong.omg:3): EMIT is not availa
     emit a
     return 0
 }'
+raw_error "a type" 'wrong.omg:1): types are not available in raw mode' 'proc main(n: Int) {
+    return n
+}
+'
 raw_error "a builtin" 'wrong.omg:2): the builtin length is not available in raw mode' 'proc main() {
     return length("abc")
 }'
