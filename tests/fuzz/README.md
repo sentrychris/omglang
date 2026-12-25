@@ -13,6 +13,8 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --ways vm,built,js,check,fmt
 # only loops that compute with lists and byte lists, 20 procs of them a program
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --loops 20
+# only programs in which the kinds of all values can be known
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --sure 1
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
@@ -34,6 +36,13 @@ byte lists. They are for the guesses that machine code makes about such
 loops, so they are also called with what nobody would guess. After a change
 to how loops are compiled, run programs of nothing else (`--loops 20`): in
 mixed programs a mistake there is found far less often.
+`sure.omg` writes programs of a third sort (`--sure 1`; a larger number makes
+longer ones). In a random program almost any variable may hold almost
+anything, so what the compiler does where it is certain of a kind, of a list's
+length or of a constant (`src/backends/kinds.omg`) hardly happens there. These
+are written the way people write: numbers stay numbers, lists at the top are
+filled and never grow, rows of tests compare one variable with numbers, and
+bytes are put together into words. Here and there one thing is different.
 Then:
 
 - the text parses to the same tree again;
@@ -107,6 +116,8 @@ test the area again.
 | `print.omg` | syntax tree to text |
 | `reference.omg` | says what a program does |
 | `shrink.omg` | makes a failing program smaller |
+| `loops.omg` | writes procs that compute with lists in loops |
+| `sure.omg` | writes programs in which the kinds of all values can be known |
 | `damage.omg` | breaks real programs |
 | `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
