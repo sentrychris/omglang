@@ -484,6 +484,13 @@ proc x_mul(reg)  { x_group_f7(4, reg) }
 proc x_div(reg)  { x_group_f7(6, reg) }
 proc x_idiv(reg) { x_group_f7(7, reg) }
 
+# EAX, EDX := EDX:EAX divided by the low half of reg, and what is left.
+proc x_div32(reg) {
+    x_rex(0, 0, reg)
+    append(x_code, 247)
+    x_modrm_rr(6, reg)
+}
+
 # Sign-extend RAX into RDX:RAX.
 proc x_cqo() {
     x_bytes2(72, 153)
@@ -3535,7 +3542,17 @@ alloc mg_undef := {}
 alloc mg_opt := true           # make a fast version of every proc at all
 alloc mg_fast := false         # the fast version is being generated
 alloc mg_two := false          # this proc gets both versions
-alloc mg_facts := {}           # fast: slot displacement -> true, the slot holds an Int
+alloc mg_facts := {}           # fast: slot displacement -> what is known of the slot (mg_copy_facts)
+alloc mg_homes := {}           # fast: slot displacement -> its register in the loop being compiled
+alloc mg_home_at := {}         # fast: instruction -> the homes from there on
+alloc mg_loop_uses := {}       # loop head -> how much the loop computes with each slot
+alloc mg_loop_first := {}      # loop head -> the slots worth having in registers there
+alloc mg_loop_calls := {}      # the heads of the loops that call other procs
+alloc mg_loop_in := {}         # loop head -> the head of the loop around it, or -1
+alloc mg_loop_all := {}        # loop head -> the last instruction of it and of the loops in it
+alloc mg_pre := {}             # loop head -> where jumps from before the loop go
+alloc mg_jl := {}              # the jump labels of the version being generated
+alloc mg_stored := false       # did mg_arith do the STORE after it as well?
 alloc mg_pending := {}         # fast: instruction -> the facts every jump to it agrees on
 alloc mg_reach := true         # can control fall into the instruction being compiled?
 alloc mg_heads := {}           # loop head -> the facts the fast version assumes there
@@ -3699,10 +3716,21 @@ proc mg_ovf_label(what) {
 # --- the fast version and the careful one ------------------------------------
 
 # A fact is [displacement of a local's slot, the tag it certainly
-# holds], and the only tag is Int. A set of them is a dict keyed by the
-# displacement. (What a variable that is indexed holds is not a fact:
-# it may be a list on one call and a byte list on the next, so every
-# INDEX looks, which costs one compare.)
+# holds, the register that has the same payload or -1], and the tag is
+# Int or Float. A set of them is a dict keyed by the displacement. (What
+# a variable that is indexed holds is not a fact: it may be a list on one
+# call and a byte list on the next, so every INDEX looks, which costs one
+# compare.) A fact is never changed, only replaced: sets share them.
+#
+# Registers are only ever copies. Every assignment goes to the slot as
+# well, so that the careful version, an error handler, a traceback and the
+# proc's way out find everything where it belongs, and a copy can be
+# forgotten at any time: a call to another proc of the program forgets all
+# of them (that proc uses the same registers and saves none), and the next
+# read brings back what is needed. The runtime's own procs leave these
+# registers alone, and so does C code.
+alloc MG_HOME_REGS := [RBX, R12, R13, R14, R15]
+
 proc mg_copy_facts(f) {
     alloc c := {}
     for k in dict_keys(f) {
@@ -3716,7 +3744,11 @@ proc mg_both(a, b) {
     alloc c := {}
     for k in dict_keys(a) {
         if has_key(b, k) and a[k][1] == b[k][1] {
-            c[k] := a[k]
+            if a[k][2] == b[k][2] {
+                c[k] := a[k]
+            } else {
+                c[k] := [a[k][0], a[k][1], -1]
+            }
         }
     }
     return c
@@ -3725,10 +3757,68 @@ proc mg_both(a, b) {
 # An Int test on this entry has just passed in the fast version: if it
 # is a local variable, that holds until the variable is assigned.
 proc mg_learn(e) {
-    if e[0] == VK_VAR and e[1] == RBP {
-        mg_facts[e[2]] := [e[2], TAG_INT]
+    if e[0] == VK_VAR and e[1] == RBP and has_key(mg_facts, e[2]) == false {
+        mg_facts[e[2]] := [e[2], TAG_INT, -1]
     }
     return false
+}
+
+# Learn it, and if the variable has a register in this loop, fill that.
+# Only where every way on passes here: not between a jump to code placed
+# after the body and the place that code comes back to.
+proc mg_learn_home(e) {
+    mg_learn(e)
+    if e[0] == VK_VAR and e[1] == RBP {
+        mg_fetch(e[2])
+    }
+    return false
+}
+
+# `reg` now has the payload of the slot at `disp`, and of no other.
+proc mg_in_reg(disp, reg) {
+    for k in dict_keys(mg_facts) {
+        if mg_facts[k][2] == reg {
+            mg_facts[k] := [mg_facts[k][0], mg_facts[k][1], -1]
+        }
+    }
+    mg_facts[disp] := [mg_facts[disp][0], mg_facts[disp][1], reg]
+    return false
+}
+
+# Bring the slot at `disp` into its register, if it has one, is known to
+# hold an Int and is not there already.
+proc mg_fetch(disp) {
+    if has_key(mg_homes, disp) and has_key(mg_facts, disp) {
+        alloc f := mg_facts[disp]
+        if f[1] == TAG_INT and f[2] != mg_homes[disp] {
+            x_load(mg_homes[disp], RBP, disp)
+            mg_in_reg(disp, mg_homes[disp])
+        }
+    }
+    return false
+}
+
+# Another proc of the program is called: it may use every register.
+proc mg_lose_regs() {
+    if mg_fast {
+        for k in dict_keys(mg_facts) {
+            if mg_facts[k][2] >= 0 {
+                mg_facts[k] := [mg_facts[k][0], mg_facts[k][1], -1]
+            }
+        }
+    }
+    return false
+}
+
+# The register that has the payload of this entry, or -1.
+proc mg_reg_of(e) {
+    if e[0] == VK_VAR and length(e) > 3 {
+        return e[3]
+    }
+    if mg_fast and e[0] == VK_VAR and e[1] == RBP and has_key(mg_facts, e[2]) {
+        return mg_facts[e[2]][2]
+    }
+    return -1
 }
 
 proc mg_unlearn(disp) {
@@ -3855,9 +3945,30 @@ proc mg_back_checks(t) {
         if has_key(mg_facts, k) == false or mg_facts[k][1] != head[k][1] {
             x_alu_mi(ALU_CMP, RBP, head[k][0] + 8, head[k][1])
             x_jcc(CC_NE, mg_deopt())
+            mg_facts[k] := [head[k][0], head[k][1], -1]
+        }
+    }
+    for k in dict_keys(head) {
+        alloc reg := head[k][2]
+        if reg >= 0 and mg_facts[k][2] != reg {
+            x_load(reg, RBP, head[k][0])
+            mg_in_reg(k, reg)
         }
     }
     return false
+}
+
+# The label a jump to instruction `t` goes to. A jump from before a loop
+# to its head goes to a place of its own in front of it, where the fast
+# version makes sure of what it takes for granted in the loop.
+proc mg_to(t) {
+    if mg_two == false or t <= mg_at or has_key(mg_loop_end, t) == false {
+        return mg_jl[t]
+    }
+    if has_key(mg_pre, t) == false {
+        mg_pre[t] := x_new_label()
+    }
+    return mg_pre[t]
 }
 
 # Fast version: a jump forward to instruction `t` leaves from here.
@@ -3901,20 +4012,102 @@ proc mg_label_facts(i) {
         k := k2
         # Variables the loop computes with and never assigns: test
         # them once, here, on the way in.
-        if mg_reach and joined == false {
-            for g in mg_loop_guess[i] {
-                alloc key := g[0]
-                if has_key(k, key) == false {
-                    x_alu_mi(ALU_CMP, RBP, g[0] + 8, g[1])
-                    x_jcc(CC_NE, mg_slow_jl[i])
-                    mg_used_slow := true
-                    k[key] := g
-                }
+        for g in mg_loop_guess[i] {
+            alloc key := g[0]
+            if has_key(k, key) == false {
+                x_alu_mi(ALU_CMP, RBP, g[0] + 8, g[1])
+                x_jcc(CC_NE, mg_slow_jl[i])
+                mg_used_slow := true
+                k[key] := g
+            }
+        }
+        mg_facts := k
+        mg_choose_homes(i)
+        # What is in a register at the head has to be there again at
+        # every jump back, so only what is wanted there is promised.
+        alloc first := mg_loop_first[i]
+        for key in dict_keys(k) {
+            alloc disp := k[key][0]
+            if has_key(mg_homes, disp) and has_key(first, disp) {
+                mg_fetch(disp)
+            }
+        }
+        for key in dict_keys(k) {
+            alloc f := k[key]
+            if f[2] >= 0 and (has_key(mg_homes, f[0]) == false or mg_homes[f[0]] != f[2] or (has_key(mg_loop_calls, i) and has_key(first, f[0]) == false)) {
+                k[key] := [f[0], f[1], -1]
             }
         }
         mg_heads[i] := mg_copy_facts(k)
     }
     mg_facts := k
+    return false
+}
+
+# Decide which variables have a register in the loop with the head `i`:
+# those it computes with most. One that has a register in the loop around
+# this one keeps it, and registers that are left over stay with the loop
+# around. What is known to be a Float needs none.
+proc mg_choose_homes(i) {
+    alloc uses := mg_loop_uses[i]
+    alloc outer := {}
+    if has_key(mg_home_at, i) {
+        outer := mg_home_at[i]
+    }
+    alloc best := []
+    alloc want := {}
+    loop length(best) < length(MG_HOME_REGS) {
+        alloc top := false
+        alloc most := 0
+        for k in dict_keys(uses) {
+            if uses[k] > most and has_key(want, k) == false and (has_key(mg_facts, k) == false or mg_facts[k][1] == TAG_INT) {
+                most := uses[k]
+                top := k
+            }
+        }
+        if top == false {
+            break
+        }
+        want[top] := true
+        append(best, int(top))
+    }
+    alloc homes := {}
+    alloc taken := {}
+    for disp in best {
+        if has_key(outer, disp) {
+            homes[disp] := outer[disp]
+            taken[outer[disp]] := true
+        }
+    }
+    for disp in best {
+        if has_key(homes, disp) == false {
+            for reg in MG_HOME_REGS {
+                if has_key(taken, reg) == false {
+                    homes[disp] := reg
+                    taken[reg] := true
+                    break
+                }
+            }
+        }
+    }
+    for k in dict_keys(outer) {
+        if has_key(taken, outer[k]) == false {
+            homes[k] := outer[k]
+            taken[outer[k]] := true
+        }
+    }
+    mg_homes := homes
+    # The loops inside start from these, and after the loop those of the
+    # loop around it are back.
+    for key in dict_keys(mg_loop_in) {
+        if mg_loop_in[key] == i {
+            mg_home_at[key] := homes
+        }
+    }
+    alloc after := mg_loop_all[i] + 1
+    if has_key(mg_home_at, after) == false {
+        mg_home_at[after] := outer
+    }
     return false
 }
 
@@ -3957,6 +4150,10 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
     mg_loop_kill := {}
     mg_loop_kill_float := {}
     mg_loop_guess := {}
+    mg_loop_uses := {}
+    mg_loop_first := {}
+    mg_loop_calls := {}
+    mg_loop_in := {}
     mg_float_ranges := []
     alloc i := lo
     loop i < hi {
@@ -3967,6 +4164,9 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
             }
         }
         i := i + 1
+    }
+    if length(dict_keys(mg_loop_end)) > 0 {
+        mg_count_uses(lo, hi, targets, depths)
     }
     for key in dict_keys(mg_loop_end) {
         alloc t := int(key)
@@ -4034,7 +4234,7 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
                     alloc disp := mg_plain_slot(nm)
                     if disp != false and has_key(stored, disp) == false and has_key(seen, disp) == false {
                         seen[disp] := true
-                        append(guesses, [disp, TAG_INT])
+                        append(guesses, [disp, TAG_INT, -1])
                     }
                 }
             }
@@ -4043,10 +4243,161 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
         mg_loop_kill[t] := kills
         mg_loop_kill_float[t] := fkills
         mg_loop_guess[t] := guesses
+        mg_loop_wants(t, mg_loop_all[t], targets)
         if has_float {
             append(mg_float_ranges, t)
             append(mg_float_ranges, end)
         }
+    }
+    return false
+}
+
+alloc mg_uses := []            # instruction - lo -> the slot used as a number there, or false
+alloc mg_deep := []            # instruction - lo -> how many loops it is in
+alloc mg_uses_lo := 0
+
+# Go through [lo, hi) once and note at each LOAD of a local variable
+# whether the value is computed with, compared or used as an index, and at
+# each STORE that the variable is written. A guess is enough: it decides
+# what is worth a register, not what is true.
+proc mg_count_uses(lo, hi, targets, depths) {
+    mg_uses_lo := lo
+    mg_uses := list_repeat(false, hi - lo)
+    mg_deep := list_repeat(0, hi - lo + 1)
+    # A loop that ends with another one may have its last jump back in the
+    # middle of that: the jump out of the inner loop goes straight to the
+    # head of the outer one.
+    mg_loop_all := {}
+    for key in dict_keys(mg_loop_end) {
+        mg_loop_all[key] := mg_loop_end[key]
+    }
+    alloc more := true
+    loop more {
+        more := false
+        for a in dict_keys(mg_loop_all) {
+            for b in dict_keys(mg_loop_all) {
+                if int(a) < int(b) and int(b) <= mg_loop_all[a] and mg_loop_all[a] < mg_loop_all[b] {
+                    mg_loop_all[a] := mg_loop_all[b]
+                    more := true
+                }
+            }
+        }
+    }
+    for key in dict_keys(mg_loop_all) {
+        alloc t := int(key)
+        alloc end := mg_loop_all[t]
+        mg_loop_in[t] := -1
+        for other in dict_keys(mg_loop_all) {
+            alloc o := int(other)
+            if o < t and mg_loop_all[o] >= t and o > mg_loop_in[t] {
+                mg_loop_in[t] := o
+            }
+        }
+        alloc k := t
+        loop k <= end {
+            mg_deep[k - lo] := mg_deep[k - lo] + 1
+            k := k + 1
+        }
+    }
+    # Which LOAD left each entry of the operand stack, or -1.
+    alloc from := []
+    alloc i := lo
+    loop i < hi {
+        alloc d := depths[i - lo]
+        if d < 0 {
+            i := i + 1
+            continue
+        }
+        if has_key(targets, i) or length(from) != d {
+            from := list_repeat(-1, d)
+        }
+        alloc op := mg_code[i][0]
+        alloc numbers := []
+        if op == "LOAD" {
+            append(from, i)
+        } elif has_key(MG_GUESS, op) or op == "EQ" or op == "NE" or op == "DIV" {
+            numbers := [d - 2, d - 1]
+        } elif op == "INDEX" {
+            numbers := [d - 1]
+        } elif op == "STORE_INDEX" {
+            numbers := [d - 2, d - 1]
+        } elif op == "NEG" or op == "NOT" {
+            numbers := [d - 1]
+        } elif op == "STORE" or op == "STORE_LOCAL" {
+            mg_uses[i - lo] := mg_plain_slot(mg_code[i][1])
+        }
+        for n in numbers {
+            if n >= 0 and n < length(from) and from[n] >= 0 {
+                mg_uses[from[n] - lo] := mg_plain_slot(mg_code[from[n]][1])
+            }
+        }
+        if op != "LOAD" {
+            # What the instruction leaves did not come from a LOAD.
+            alloc after := i + 1 < hi ? depths[i + 1 - lo] : -1
+            if after < 0 {
+                from := []
+            } else {
+                alloc keep := after < d ? after - 1 : d - 2
+                if length(numbers) == 0 and after == d + 1 {
+                    keep := d
+                }
+                if keep < 0 {
+                    keep := 0
+                }
+                if keep < length(from) {
+                    from := from[0:keep]
+                }
+                loop length(from) < after {
+                    append(from, -1)
+                }
+            }
+        }
+        i := i + 1
+    }
+    return false
+}
+
+# For the loop [t, end]: how much it computes with each slot, where what a
+# loop inside it does counts eight times, and which slots it wants in
+# registers at its head. With a call of another proc in the loop every
+# register is lost once a turn, and only what is read before the first
+# branch is worth bringing back at the end of it.
+proc mg_loop_wants(t, end, targets) {
+    alloc uses := {}
+    alloc first := {}
+    alloc calls := false
+    alloc straight := true
+    alloc early := {}
+    alloc lo := mg_uses_lo
+    alloc level := mg_deep[t - lo]
+    alloc k := t
+    loop k <= end {
+        alloc op := mg_code[k][0]
+        if op == "CALL" or op == "CALL_VALUE" or op == "CALL_METHOD" {
+            calls := true
+        }
+        alloc disp := mg_uses[k - lo]
+        if disp != false {
+            alloc deeper := mg_deep[k - lo] - level
+            alloc w := deeper > 5 ? 32768 : 1 << 3 * deeper
+            uses[disp] := has_key(uses, disp) ? uses[disp] + w : w
+            if op == "LOAD" {
+                first[disp] := true
+                if straight {
+                    early[disp] := true
+                }
+            }
+        }
+        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or (k > t and has_key(targets, k)) {
+            straight := false
+        }
+        k := k + 1
+    }
+    mg_loop_uses[t] := uses
+    mg_loop_first[t] := first
+    if calls {
+        mg_loop_first[t] := early
+        mg_loop_calls[t] := true
     }
     return false
 }
@@ -4134,7 +4485,11 @@ proc mg_materialise(i, own) {
         x_push(RCX)
     } elif k == VK_VAR and mg_ty(e) == TY_INT {
         x_push_i(TAG_INT)
-        x_push_m(e[1], e[2])
+        if mg_reg_of(e) >= 0 {
+            x_push(mg_reg_of(e))
+        } else {
+            x_push_m(e[1], e[2])
+        }
         ne[1] := TY_INT
     } elif k == VK_VAR and mg_ty(e) == TY_FLOAT {
         x_push_i(TAG_FLOAT)
@@ -4233,7 +4588,7 @@ proc mg_take_owned() {
     if k == VK_VAR {
         alloc vt := mg_ty(e)
         if vt == TY_INT {
-            x_load(RAX, e[1], e[2])
+            mg_load(RAX, mg_loc(e, 0))
             x_mov_ri(RDX, TAG_INT)
             return TY_INT
         }
@@ -4273,17 +4628,31 @@ proc mg_take_owned() {
 }
 
 # --- operand access ---------------------------------------------------------
-#
+
+# This entry for code placed after the body, where the registers of that
+# moment are no longer known: it keeps the register it has now.
+proc mg_pin(e) {
+    if mg_reg_of(e) < 0 {
+        return e
+    }
+    return [e[0], e[1], e[2], mg_reg_of(e)]
+}
+
 # Where an operand's payload is: [0, value] an immediate, [1, base, disp]
-# memory, [2] RAX, [3, text] the address of a static string. `off` is
-# the entry's rsp offset when it is on the machine stack.
+# memory, [2] RAX, [3, text] the address of a static string, [4, reg] a
+# register that has a copy of a variable. `off` is the entry's rsp offset
+# when it is on the machine stack.
 
 proc mg_loc(e, off) {
     alloc k := e[0]
     if k == VK_INT or k == VK_BOOL or k == VK_FLOAT { return [0, e[1]] }
     if k == VK_NONE { return [0, 0] }
     if k == VK_STR { return [3, e[1]] }
-    if k == VK_VAR { return [1, e[1], e[2]] }
+    if k == VK_VAR {
+        alloc reg := mg_reg_of(e)
+        if reg >= 0 { return [4, reg] }
+        return [1, e[1], e[2]]
+    }
     if k == VK_STK { return [1, RSP, off] }
     return [2]
 }
@@ -4293,6 +4662,8 @@ proc mg_load(reg, loc) {
         x_mov_ri(reg, loc[1])
     } elif loc[0] == 1 {
         x_load(reg, loc[1], loc[2])
+    } elif loc[0] == 4 {
+        x_mov_rr(reg, loc[1])
     } elif loc[0] == 2 {
         x_mov_rr(reg, RAX)
     } else {
@@ -4423,26 +4794,68 @@ proc mg_generic(name, nops, extras, rty) {
 
 # --- arithmetic and comparison ------------------------------------------------
 
-# RAX := RAX <op> the operand at `loc`.
-proc mg_alu(op, loc) {
+# dst := dst <op> the operand at `loc`.
+proc mg_alu(op, dst, loc) {
+    alloc reg := -1
     if loc[0] == 0 and x_fits32(loc[1]) == false {
         x_mov_ri(RCX, loc[1])
+        reg := RCX
+    } elif loc[0] == 4 {
+        reg := loc[1]
+    } elif loc[0] == 2 {
+        reg := RAX
+    }
+    if reg >= 0 {
         if op == "MUL" {
-            x_imul_rr(RAX, RCX)
+            x_imul_rr(dst, reg)
         } else {
-            x_alu_rr(MG_ALU[op], RAX, RCX)
+            x_alu_rr(MG_ALU[op], dst, reg)
         }
     } elif loc[0] == 0 {
         if op == "MUL" {
-            x_imul_rri(RAX, RAX, loc[1])
+            x_imul_rri(dst, dst, loc[1])
         } else {
-            x_alu_ri(MG_ALU[op], RAX, loc[1])
+            x_alu_ri(MG_ALU[op], dst, loc[1])
         }
     } elif op == "MUL" {
-        x_imul_rm(RAX, loc[1], loc[2])
+        x_imul_rm(dst, loc[1], loc[2])
     } else {
-        x_alu_rm(MG_ALU[op], RAX, loc[1], loc[2])
+        x_alu_rm(MG_ALU[op], dst, loc[1], loc[2])
     }
+    return false
+}
+
+# The result of the arithmetic at hand is Int, and the operands at `lp`
+# and `rp` are where they are. When the next instruction stores it into a
+# variable that has a register and holds an Int already, compute it there:
+# returns that register, with the result in it, or -1 when it is better
+# done in RAX.
+proc mg_arith_home(op, lp, rp) {
+    if mg_fast == false or mg_vn != 2 or has_key(mg_jl, mg_at + 1) {
+        return -1
+    }
+    alloc slot := mg_next_slot()
+    if slot == none or slot[0] != RBP or has_key(mg_homes, slot[1]) == false or has_key(mg_facts, slot[1]) == false or mg_facts[slot[1]][1] != TAG_INT {
+        return -1
+    }
+    alloc home := mg_homes[slot[1]]
+    if lp[0] == 4 and lp[1] == home {
+        mg_alu(op, home, rp)
+        return home
+    }
+    if rp[0] == 4 and rp[1] == home {
+        if op == "SUB" {
+            return -1
+        }
+        mg_alu(op, home, lp)
+        return home
+    }
+    if lp[0] == 2 or rp[0] == 2 {
+        return -1
+    }
+    mg_load(home, lp)
+    mg_alu(op, home, rp)
+    return home
 }
 
 alloc MG_ALU := {ADD: 0, SUB: 5, BAND: 4, BOR: 1, BXOR: 6}
@@ -4707,8 +5120,8 @@ proc mg_arith(op) {
     alloc back := -1
     if need_check and mg_fast and (checked == false or mg_in_float_loop(mg_at) == false or lt == TY_INT or rt == TY_INT) {
         mg_int_check2(l, offs[1], r, offs[2], mg_deopt())
-        mg_learn(l)
-        mg_learn(r)
+        mg_learn_home(l)
+        mg_learn_home(r)
         need_check := false
     }
     if need_check {
@@ -4718,25 +5131,39 @@ proc mg_arith(op) {
     }
     alloc lp := mg_loc(l, offs[1])
     alloc rp := mg_loc(r, offs[2])
-    if l[0] == VK_ACC {
-        mg_alu(op, rp)
+    alloc home := -1
+    if need_check == false and nstk == 0 {
+        home := mg_arith_home(op, lp, rp)
+    }
+    if home >= 0 {
+        need_check := false
+    } elif l[0] == VK_ACC {
+        mg_alu(op, RAX, rp)
     } elif r[0] == VK_ACC {
         if op == "SUB" {
             x_mov_rr(RCX, RAX)
             mg_load(RAX, lp)
             x_alu_rr(ALU_SUB, RAX, RCX)
         } else {
-            mg_alu(op, lp)
+            mg_alu(op, RAX, lp)
         }
     } else {
         mg_load(RAX, lp)
-        mg_alu(op, rp)
+        mg_alu(op, RAX, rp)
     }
     if checked {
         alloc what := "addition"
         if op == "SUB" { what := "subtraction" }
         if op == "MUL" { what := "multiplication" }
         x_jcc(CC_O, mg_ovf_label(what))
+    }
+    if home >= 0 {
+        alloc slot := mg_next_slot()
+        mg_forget(2)
+        x_store(RBP, slot[1], home)
+        mg_in_reg(slot[1], home)
+        mg_stored := true
+        return false
     }
     if nstk > 0 {
         x_lea(RSP, RSP, 16 * nstk)
@@ -4912,6 +5339,12 @@ proc mg_index() {
         x_jcc(CC_AE, slow)
         x_load(RDI, RCX, 24)
         x_lea_x(RSI, RAX, RAX, 0, 0)
+    } elif mg_reg_of(r) >= 0 {
+        alloc reg := mg_reg_of(r)
+        x_alu_rm(ALU_CMP, reg, RCX, 8)
+        x_jcc(CC_AE, slow)
+        x_load(RDI, RCX, 24)
+        x_lea_x(RSI, reg, reg, 0, 0)
     } else {
         mg_load(RSI, mg_loc(r, offs[2]))
         x_alu_rm(ALU_CMP, RSI, RCX, 8)
@@ -4942,7 +5375,7 @@ proc mg_index() {
     }
     mg_forget(2)
     x_bind(back)
-    append(mg_deferred, ["bindex", other, mg_at, l, r, offs, spec, rint, slow, back])
+    append(mg_deferred, ["bindex", other, mg_at, l, mg_pin(r), offs, spec, rint, slow, back])
     if spec {
         mg_push_acc(TY_INT)
         return false
@@ -4976,6 +5409,11 @@ proc mg_index_bytes(d) {
         x_jcc(CC_AE, slow)
         x_load(RDI, RCX, 24)
         x_load8_x(RAX, RDI, RAX)
+    } elif mg_reg_of(r) >= 0 {
+        x_alu_rm(ALU_CMP, mg_reg_of(r), RCX, 8)
+        x_jcc(CC_AE, slow)
+        x_load(RDI, RCX, 24)
+        x_load8_x(RAX, RDI, mg_reg_of(r))
     } else {
         mg_load(RSI, mg_loc(r, offs[2]))
         x_alu_rm(ALU_CMP, RSI, RCX, 8)
@@ -4991,6 +5429,51 @@ proc mg_index_bytes(d) {
         x_lea(RSP, RSP, 16 * offs[0])
     }
     x_jmp(d[9])
+    return false
+}
+
+# RAX := RAX // d or RAX % d for a constant d > 2 that is no power of two,
+# without dividing. For n from 0 to 2^63 - 1, and 2^(k-1) < d < 2^k,
+#
+#     n // d = (n * m) >> (63 + k)    with m = 2^(63+k) // d + 1 < 2^64
+#
+# (Granlund and Montgomery 1994: m is too large by less than 2^k / d, which
+# adds less than 1/d to the quotient.) A negative n is turned into ~n, which
+# is not, and the quotient back: n // d = ~(~n // d) when rounding down.
+proc mg_div_const(op, d) {
+    alloc k := 1
+    loop (1 << k) < d {
+        k := k + 1
+    }
+    alloc m := 0
+    alloc rem := 1
+    alloc i := 0
+    loop i < 63 + k {
+        rem := rem * 2
+        m := m << 1
+        if rem >= d {
+            rem := rem - d
+            m := m | 1
+        }
+        i := i + 1
+    }
+    if op == "MOD" {
+        x_mov_rr(RSI, RAX)
+    }
+    x_mov_rr(RCX, RAX)
+    x_sar_i(RCX, 63)
+    x_alu_rr(ALU_XOR, RAX, RCX)
+    x_mov_ri(RDX, m + 1)
+    x_mul(RDX)
+    x_shr_i(RDX, k - 1)
+    x_alu_rr(ALU_XOR, RDX, RCX)
+    if op == "MOD" {
+        x_imul_rri(RDX, RDX, d)
+        x_mov_rr(RAX, RSI)
+        x_alu_rr(ALU_SUB, RAX, RDX)
+    } else {
+        x_mov_rr(RAX, RDX)
+    }
     return false
 }
 
@@ -5044,6 +5527,11 @@ proc mg_divmod(op) {
         } else {
             x_alu_ri(ALU_AND, RAX, r[1] - 1)
         }
+    } elif r[0] == VK_INT and r[1] > 0 {
+        if l[0] != VK_ACC {
+            mg_load(RAX, mg_loc(l, offs[1]))
+        }
+        mg_div_const(op, r[1])
     } else {
         mg_load(RCX, mg_loc(r, offs[2]))
         if r[0] != VK_INT {
@@ -5056,6 +5544,21 @@ proc mg_divmod(op) {
         if l[0] != VK_ACC {
             mg_load(RAX, mg_loc(l, offs[1]))
         }
+        # Most numbers fit in 32 bits, and dividing those takes a third of
+        # the time on many machines. They are not negative either, so
+        # there is nothing to round.
+        alloc whole := x_new_label()
+        alloc done := x_new_label()
+        x_mov_rr(RDX, RAX)
+        x_alu_rr(ALU_OR, RDX, RCX)
+        x_shr_i(RDX, 32)
+        x_jcc(CC_NE, whole)
+        x_div32(RCX)
+        if op == "MOD" {
+            x_mov_rr(RAX, RDX)
+        }
+        x_jmp(done)
+        x_bind(whole)
         x_cqo()
         x_idiv(RCX)
         # The machine rounds toward zero; OMG rounds down.
@@ -5077,6 +5580,7 @@ proc mg_divmod(op) {
             x_patch_short(p)
             x_patch_short(q)
         }
+        x_bind(done)
     }
     if offs[0] > 0 {
         x_lea(RSP, RSP, 16 * offs[0])
@@ -5173,7 +5677,7 @@ proc mg_store_index() {
     }
     mg_forget(3)
     x_bind(back)
-    append(mg_deferred, ["bstore", other, mg_at, b, x, v, [nstk, boff, xoff, voff], xint, vtag, slow, back])
+    append(mg_deferred, ["bstore", other, mg_at, b, mg_pin(x), mg_pin(v), [nstk, boff, xoff, voff], xint, vtag, slow, back])
     append(mg_deferred, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
     return false
 }
@@ -5478,8 +5982,8 @@ proc mg_compare(op, jop, target) {
         # unless inside a float loop where neither side is known to be an Int.
         if is_eq == false and (mg_ty(l) != TY_INT or mg_ty(r) != TY_INT) and mg_intish(mg_ty(l)) and mg_intish(mg_ty(r)) and l[0] != VK_FLOAT and r[0] != VK_FLOAT and l[0] != VK_NONE and r[0] != VK_NONE and l[0] != VK_STR and r[0] != VK_STR and (mg_in_float_loop(mg_at) == false or mg_ty(l) == TY_INT or mg_ty(r) == TY_INT) {
             mg_int_check2(l, offs[1], r, offs[2], mg_deopt())
-            mg_learn(l)
-            mg_learn(r)
+            mg_learn_home(l)
+            mg_learn_home(r)
             sure := true
         }
     }
@@ -5618,6 +6122,8 @@ proc mg_compare(op, jop, target) {
         } elif bp[0] == 0 {
             x_mov_ri(RCX, bp[1])
             x_alu_rr(ALU_CMP, RAX, RCX)
+        } elif bp[0] == 4 {
+            x_alu_rr(ALU_CMP, RAX, bp[1])
         } else {
             x_alu_rm(ALU_CMP, RAX, bp[1], bp[2])
         }
@@ -5625,8 +6131,28 @@ proc mg_compare(op, jop, target) {
         if ap[0] == 0 {
             x_mov_ri(RCX, ap[1])
             x_alu_rr(ALU_CMP, RCX, RAX)
+        } elif ap[0] == 4 {
+            x_alu_rr(ALU_CMP, ap[1], RAX)
         } else {
             x_alu_mr(ALU_CMP, ap[1], ap[2], RAX)
+        }
+    } elif ap[0] == 4 or bp[0] == 4 {
+        # One of the two is in a register, and the other one anywhere.
+        alloc reg := RCX
+        if ap[0] == 4 {
+            reg := ap[1]
+        } else {
+            mg_load(RCX, ap)
+        }
+        if bp[0] == 4 {
+            x_alu_rr(ALU_CMP, reg, bp[1])
+        } elif bp[0] == 1 {
+            x_alu_rm(ALU_CMP, reg, bp[1], bp[2])
+        } elif x_fits32(bp[1]) {
+            x_alu_ri(ALU_CMP, reg, bp[1])
+        } else {
+            x_mov_ri(RAX, bp[1])
+            x_alu_rr(ALU_CMP, reg, RAX)
         }
     } elif ap[0] == 1 and bp[0] == 0 and x_fits32(bp[1]) {
         x_alu_mi(ALU_CMP, ap[1], ap[2], bp[1])
@@ -5943,6 +6469,9 @@ proc mg_push_var(base, disp, name, check) {
             x_jcc(CC_E, mg_undef_label(name))
         }
     }
+    if mg_fast and base == RBP {
+        mg_fetch(disp)
+    }
     mg_push(e)
     return false
 }
@@ -6016,15 +6545,42 @@ proc mg_store_fast(disp) {
     }
     alloc tag := TAG_INT
     if et == TY_FLOAT { tag := TAG_FLOAT }
+    alloc k := e[0]
+    alloc home := -1
+    if tag == TAG_INT and has_key(mg_homes, disp) {
+        home := mg_homes[disp]
+    }
     if has_key(mg_facts, disp) == false {
         mg_store_slot(RBP, disp)
         mg_unlearn(disp)
-        mg_facts[disp] := [disp, tag]
+        mg_facts[disp] := [disp, tag, -1]
+        if home >= 0 {
+            if k == VK_INT {
+                x_mov_ri(home, e[1])
+            } else {
+                x_mov_rr(home, RAX)
+            }
+            mg_in_reg(disp, home)
+        }
         return false
     }
     alloc old_tag := mg_facts[disp][1]
-    alloc k := e[0]
+    alloc from := mg_reg_of(e)
     mg_forget(1)
+    if home >= 0 and (k == VK_INT or from >= 0) {
+        if k == VK_INT {
+            x_mov_ri(home, e[1])
+        } else {
+            x_mov_rr(home, from)
+        }
+        x_store(RBP, disp, home)
+        if old_tag != tag {
+            x_store_i(RBP, disp + 8, tag)
+        }
+        mg_facts[disp] := [disp, tag, -1]
+        mg_in_reg(disp, home)
+        return false
+    }
     if k == VK_INT and x_fits32(e[1]) {
         x_store_i(RBP, disp, e[1])
     } elif k == VK_INT or k == VK_FLOAT {
@@ -6042,7 +6598,11 @@ proc mg_store_fast(disp) {
     }
     if old_tag != tag {
         x_store_i(RBP, disp + 8, tag)
-        mg_facts[disp] := [disp, tag]
+    }
+    mg_facts[disp] := [disp, tag, -1]
+    if home >= 0 {
+        x_mov_rr(home, RAX)
+        mg_in_reg(disp, home)
     }
     return false
 }
@@ -6150,6 +6710,7 @@ proc mg_call(name) {
     alloc argc := length(mg_funcs[name][0])
     mg_flush_args(argc)
     x_call(mg_fn_labels[name])
+    mg_lose_regs()
     mg_forget(argc)
     mg_push_acc(TY_ANY)
     return false
@@ -6193,6 +6754,7 @@ proc mg_call_value(n) {
     x_alu_mi(ALU_CMP, R10, 24, n)
     x_jcc(CC_NE, slow)
     x_call_m(R10, 8)
+    mg_lose_regs()
     x_bind(back)
     alloc callee := mg_vs[mg_vn - 1 - n]
     append(mg_deferred, ["callv", slow, mg_at, n, back, mg_needs_drop(callee)])
@@ -6225,6 +6787,7 @@ proc mg_call_method(name, n) {
     alloc back := x_new_label()
     x_jcc(CC_E, field)
     x_call_r(RAX)
+    mg_lose_regs()
     x_bind(back)
     append(mg_deferred, ["callm", field, mg_at, back])
     mg_forget(n + 1)
@@ -6501,6 +7064,11 @@ proc mg_emit_deferred() {
                     x_alu_mi(ALU_CMP, RBP, head[k][0] + 8, head[k][1])
                     x_jcc(CC_NE, mg_slow_jl[t])
                 }
+                for k in dict_keys(head) {
+                    if head[k][2] >= 0 {
+                        x_load(head[k][2], RBP, head[k][0])
+                    }
+                }
             }
             x_jmp(mg_fast_jl[t])
         } elif kind == "callv" {
@@ -6571,6 +7139,9 @@ proc mg_reset_vs(depth) {
 # version's label for every jump target.
 proc mg_run(lo, hi, depths, jl) {
     mg_reach := true
+    mg_jl := jl
+    mg_pre := {}
+    mg_homes := {}
     alloc i := lo
     loop i < hi {
         alloc d := depths[i - lo]
@@ -6579,11 +7150,17 @@ proc mg_run(lo, hi, depths, jl) {
             continue
         }
         mg_at := i
+        if mg_fast and has_key(mg_home_at, i) {
+            mg_homes := mg_home_at[i]
+        }
         if has_key(jl, i) {
             mg_flush_canon(0)
+            if has_key(mg_pre, i) {
+                x_bind(mg_pre[i])
+            }
             if mg_fast {
                 mg_label_facts(i)
-            } elif mg_two and mg_reach and has_key(mg_loop_end, i) {
+            } elif mg_two and (mg_reach or has_key(mg_pre, i)) and has_key(mg_loop_end, i) {
                 alloc re := x_new_label()
                 x_jmp(re)
                 append(mg_deferred, ["reenter", re, i])
@@ -6630,7 +7207,7 @@ proc mg_run(lo, hi, depths, jl) {
             }
         } elif op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" {
             mg_jt := arg
-            mg_cond_jump(op, jl[arg])
+            mg_cond_jump(op, mg_to(arg))
             mg_edge(arg)
         } elif op == "JUMP" {
             mg_land()
@@ -6648,20 +7225,24 @@ proc mg_run(lo, hi, depths, jl) {
                 k := k + 1
             }
             if k != arg {
-                x_jmp(jl[arg])
+                x_jmp(mg_to(arg))
                 mg_reach := false
             }
         } elif op == "EQ" or op == "NE" or op == "LT" or op == "LE" or op == "GT" or op == "GE" {
             if jop != "" {
                 mg_jt := mg_code[i + 1][1]
-                mg_compare(op, jop, jl[mg_jt])
+                mg_compare(op, jop, mg_to(mg_jt))
                 mg_edge(mg_jt)
                 i := i + 1
             } else {
                 mg_compare(op, "", -1)
             }
         } elif op == "ADD" or op == "SUB" or op == "MUL" or op == "BAND" or op == "BOR" or op == "BXOR" {
+            mg_stored := false
             mg_arith(op)
+            if mg_stored {
+                i := i + 1
+            }
         } elif op == "INDEX" {
             mg_index()
         } elif op == "BUILTIN" {
@@ -6757,7 +7338,7 @@ proc mg_run(lo, hi, depths, jl) {
             x_push(RBP)
             x_call(rw_need("rt_try_push"))
             x_alu_ri(ALU_ADD, RSP, 24)
-            append(mg_deferred, ["handler", entry, i, jl[arg]])
+            append(mg_deferred, ["handler", entry, i, mg_to(arg)])
         } elif op == "POP_BLOCK" {
             mg_free_acc(0)
             x_call(rw_need("rt_try_pop"))
@@ -6952,6 +7533,7 @@ proc mg_body(name, lo, hi, label) {
     mg_slow_jl := {}
     mg_spec_index := {}
     mg_loop_end := {}
+    mg_home_at := {}
     mg_float_ranges := []
     mg_used_slow := false
     mg_two := false
