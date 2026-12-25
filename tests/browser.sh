@@ -209,6 +209,8 @@ assert_eq "... and those of Chromium for drawings in pages" "130 trees, 0 wrong"
     "$(br trees tests/browser/trees.txt)"
 assert_eq "sums and colours in style sheets come to what they do in Chromium" "352 values, 0 wrong" \
     "$(br values tests/browser/values.txt)"
+assert_eq "the same rules win as in Chromium" "92 style sheets, 0 wrong" \
+    "$(br sheets tests/browser/sheets.txt)"
 assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
@@ -380,6 +382,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-drawing.txt)" "$(br_page tests/browser/pages/js/drawing.html)"
     assert_eq "scripts learn where boxes are that have been moved, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-moved.txt)" "$(br_page tests/browser/pages/js/moved.html)"
+    assert_eq "newer rules of style sheets, seen from a script" \
+        "$(tr -d '\r' < tests/browser/want/js-rules.txt)" "$(br_page tests/browser/pages/js/rules.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
