@@ -16,6 +16,7 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`syllables.omg`](syllables.omg), [`order.omg`](order.omg) | For scripts such as those of India: where the syllables of a text are, and the order in which their letters are drawn |
 | [`bidi.omg`](bidi.omg) | The order of a line in which some parts run from right to left |
 | [`unicode.omg`](unicode.omg) | What Unicode says about characters. Its tables, `unicode_data.omg` and `syllables_data.omg`, are made by [`make_unicode.omg`](make_unicode.omg) |
+| [`words.omg`](words.omg) | Where words begin in Thai, Lao, Khmer and Burmese. Its list, `fonts/words.data`, is made by [`make_words.omg`](make_words.omg) |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG, GIF and WebP files, animated GIFs too (`Film`), turns photographs as the camera was held (`upright`), and scales pictures |
@@ -104,6 +105,13 @@ broken into several lines, `font.paragraph` looks at all of it and
 `font.part_line` gives one of its lines; `font.wrap` says where they end.
 `unicode.breaks` says where a caret may stop: a letter with its marks is one character for a reader.
 
+Thai, Lao, Khmer and Burmese are written without spaces between words.
+`words.omg` cuts them, with a list of 179,000 words, and `font.wrap`, the
+browser and the text fields use it: a line ends between two words, and a
+double click takes one. On the Universal Declaration of Human Rights it
+finds 99 % of the places that Chromium's lists find in Thai and 95 % in
+Burmese; in Lao and Khmer it keeps more compounds in one piece.
+
 Emoji are pictures in colours, and one step for a caret, however many
 characters they are: a family, a flag, a hand with a colour of skin.
 `canvas.over` and `font.glyph` have to do with them too: a sixth item in
@@ -139,9 +147,10 @@ over bytes: a pointer, a shadow.
   no writing from top to bottom.
 - Ligatures of Latin ("fi") are not used, and Arabic needs a font with
   OpenType's tables, which all have had since about 2005.
-- Thai, Lao, Khmer, Burmese and Javanese have no spaces between words, and
-  nothing here knows their words: a line ends where a syllable begins, in
-  Thai and Lao only before a vowel that is written in front of its letter.
+- Javanese and a few others have no spaces between words, and nothing here
+  knows their words: a line ends where a syllable begins. For Thai, Lao,
+  Khmer and Burmese there is a list of words, but none of names, and none
+  that says which of two ways to read a text is the likelier.
 - Nobody who reads the scripts of India and South East Asia every day has
   looked at them here yet. They are the same as HarfBuzz draws them.
 - Colours in fonts are read from the tables COLR (version 0) and CPAL.
