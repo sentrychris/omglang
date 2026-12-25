@@ -1,0 +1,214 @@
+;;;omg
+
+# tools/names/front.omg
+#
+# Where programs ask: port 53 of 127.0.0.53, as packets and over TCP.
+#
+# Only root may open that port, and only so can programs be sure that the system
+# answers there. But what reads messages from the network needs no rights. So this
+# opens the port, starts the program once more as the user "names" to do the work
+# (real.omg), and does nothing but carry questions and answers back and forth. It
+# does not look into them.
+
+import "real.omg" as real
+import "../lib/users.omg" as users
+
+alloc HOST := "127.0.0.53"
+alloc USER := "names"
+alloc LARGEST := 65535
+alloc CALLS := 32                       # connections at the same time
+alloc IDLE := 15_000                    # for so long nothing happens on one
+alloc WAITING := 50_000                 # bytes of questions without an answer, then programs have to wait
+alloc KEPT := 30_000                    # who asked, for so long
+alloc END := 2000                       # for the other one to say goodbye
+
+class Front {
+    proc init(host, port, worker) {
+        self.packets := udp_open(host, port)
+        self.listener := tcp_listen(host, port)
+        tcp_nonblocking(self.listener, true)
+        self.worker := worker
+        # Neither may wait until the other one reads, or both could wait for ever.
+        tcp_nonblocking(worker.stdin, true)
+        self.out := to_bytes([])        # what the other one has not taken yet
+        self.box := {data: to_bytes([])}
+        self.calls := []                # {id, h, got, out, at}
+        self.asked := {}                # by number: {host, port, call, size, at}
+        self.waiting := 0
+        self.count := 0
+    }
+
+    # Until the other one has ended.
+    proc run() {
+        loop interrupted() == 0 {
+            alloc reads := [self.worker.stdout]
+            alloc writes := length(self.out) > 0 ? [self.worker.stdin] : []
+            if self.waiting < WAITING {
+                append(reads, self.packets)
+                if length(self.calls) < CALLS { append(reads, self.listener) }
+            }
+            for c in self.calls {
+                if length(c.out) > 0 { append(writes, c.h) } elif self.waiting < WAITING { append(reads, c.h) }
+            }
+            alloc [ready, free] := tcp_poll(reads, writes, IDLE)
+            for h in ready {
+                if h == self.worker.stdout {
+                    alloc more := tcp_read(h, LARGEST)
+                    if length(more) == 0 { return false }
+                    self.box.data := self.box.data + more
+                    for f in real.frames(self.box) { self.answer(f) }
+                } elif h == self.packets {
+                    alloc got := udp_recv(h, 0)
+                    if got != none and length(got[0]) > 0 { self.ask(got[0], got[1], got[2], none) }
+                } elif h == self.listener {
+                    self.accept()
+                } else {
+                    for c in self.calls {
+                        if c.h == h { self.read(c) }
+                    }
+                }
+            }
+            for c in self.calls {
+                if c.h in free { self.write(c) }
+            }
+            if self.worker.stdin in free {
+                try {
+                    self.out := self.out[tcp_write(self.worker.stdin, self.out):]
+                } except {
+                    return false
+                }
+            }
+            self.tidy()
+        }
+        return true
+    }
+
+    proc accept() {
+        alloc h := false
+        try {
+            h := tcp_accept(self.listener)
+        } except { }
+        if h == false { return none }   # gone already
+        tcp_nonblocking(h, true)
+        self.count += 1
+        append(self.calls, {id: self.count, h: h, got: to_bytes([]), out: to_bytes([]), at: clock_ms()})
+        return none
+    }
+
+    proc ask(data, host, port, call) {
+        self.count := (self.count + 1) & 0x7FFFFFFF
+        self.asked[self.count] := {host: host, port: port, call: call, size: length(data), at: clock_ms()}
+        self.waiting += length(data)
+        self.out := self.out + real.frame(self.count, call != none, data)
+        return none
+    }
+
+    proc answer(f) {
+        if not has_key(self.asked, f.number) { return none }
+        alloc a := self.asked[f.number]
+        self.forget(f.number)
+        if length(f.data) == 0 { return none }
+        if a.call == none {
+            try {
+                udp_send(self.packets, f.data, a.host, a.port)
+            } except { }                # it has not waited
+            return none
+        }
+        for c in self.calls {
+            if c.id == a.call {
+                c.out := c.out + to_bytes([length(f.data) >> 8, length(f.data) & 255]) + f.data
+                c.at := clock_ms()
+                self.write(c)
+            }
+        }
+        return none
+    }
+
+    proc forget(number) {
+        self.waiting -= self.asked[number].size
+        dict_delete(self.asked, number)
+        return none
+    }
+
+    # Over TCP every message has its length in front, two bytes.
+    proc read(c) {
+        alloc more := []
+        try {
+            more := tcp_read(c.h, 4096)
+        } except { }
+        if more == false { return none }
+        if length(more) == 0 { return self.close(c) }
+        c.at := clock_ms()
+        c.got := c.got + more
+        loop length(c.got) >= 2 {
+            alloc size := c.got[0] << 8 | c.got[1]
+            if length(c.got) < 2 + size { return none }
+            self.ask(c.got[2:2 + size], "", 0, c.id)
+            c.got := c.got[2 + size:]
+        }
+        return none
+    }
+
+    proc write(c) {
+        if length(c.out) == 0 { return none }
+        try {
+            c.out := c.out[tcp_write(c.h, c.out):]
+        } except {
+            self.close(c)
+        }
+        return none
+    }
+
+    proc close(c) {
+        tcp_close(c.h)
+        self.calls := [x for x in self.calls if x.h != c.h]
+        return none
+    }
+
+    proc tidy() {
+        alloc now := clock_ms()
+        for c in self.calls {
+            if now - c.at > IDLE { self.close(c) }
+        }
+        for number, a in self.asked {
+            if now - a.at <= KEPT { break }
+            self.forget(number)
+        }
+        return none
+    }
+}
+
+# Whom the work is done as, or none when this is not root.
+proc worker_user() {
+    if user_ids().uid != 0 { return none }
+    for p in users.PEOPLE {
+        if p[0] == USER { return {uid: p[1], gid: p[2], groups: []} }
+    }
+    raise("there is no user " + USER)
+}
+
+proc run(root, host, port, more) {
+    interrupted()
+    alloc options := {stdin: "pipe", stdout: "pipe", group: true}
+    alloc user := worker_user()
+    make_dir(root + "/run/names")
+    if user != none {
+        file_set_owner(root + "/run/names", user.uid, user.gid)
+        options.user := user
+    }
+    alloc worker := process_start([executable_path(), "--worker", "--root", root] + more, options)
+    alloc told := false
+    try {
+        told := Front(host, port, worker).run()
+    } except e {
+        tcp_close(worker.stdin)
+        raise(e)
+    }
+    # When its input ends it says goodbye to the network, and ends too.
+    tcp_close(worker.stdin)
+    alloc code := process_wait(worker.process, END)
+    if code == none { process_stop(worker.process, true) }
+    if file_exists(root + "/run/names/status.json") { file_remove(root + "/run/names/status.json") }
+    if not told { exit_with_error("namesd: the part that does the work has ended") }
+    return none
+}
