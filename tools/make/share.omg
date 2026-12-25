@@ -1,0 +1,137 @@
+;;;omg
+
+# tools/make/share.omg: one number of jobs for a make and all makes in it
+#
+# `make -j4` starts four jobs at a time, and when some of them are makes,
+# four in all. The first make has the places. It listens at a socket that
+# only its user can open, and MAKEFLAGS tells the others where that is.
+# Each make has one place from whoever started it, so nobody waits for
+# ever; for every other job it asks for a place ("+") and gets it ("!"), at
+# once or later, and gives it back ("-"). The places of a make that ends in
+# whatever way are free again, as its connection ends too.
+
+import "../unix/lib/cmd.omg" as cmd
+
+# In front of the path. For GNU's make these are two descriptors that are not
+# open, so it does one thing after the other when a makefile calls it.
+alloc MARK := "-2,-2,"
+
+# === the make that has the places ===========================================
+
+# {path, listener, places, guests: [{handle, has, wants}]}, or none when that
+# is not possible here
+proc open(places) {
+    alloc dir := env_get("TMPDIR") ?? "/tmp"
+    if length(dir) > 60 or not is_dir(dir) { dir := "/tmp" }
+    alloc name := ""
+    for b in random_bytes(8) { name := name + f"{b + 256}" }
+    alloc path := f"{dir}/make-{getpid()}-{name}"
+    try {
+        alloc l := tcp_listen("unix:" + path, 0)
+        tcp_nonblocking(l, true)
+        return {path: path, listener: l, places: places, guests: []}
+    } except { return none }
+}
+
+proc close(s) {
+    for one in s.guests { tcp_close(one.handle) }
+    s.guests := []
+    tcp_close(s.listener)
+    try { file_remove(s.path) } except { }
+}
+
+proc handles(s) { return [s.listener, *[one.handle for one in s.guests]] }
+
+# How many places are left when this make has `mine` jobs. One is always its
+# own.
+proc free(s, mine) {
+    alloc taken := mine
+    for one in s.guests { taken += one.has }
+    return s.places - (taken < 1 ? 1 : taken)
+}
+
+# Looks who has come, has said something or has gone, and gives out what is
+# free. `mine` is how many jobs this make has itself.
+proc serve(s, mine) {
+    loop true {
+        alloc h := none
+        try { h := tcp_accept(s.listener) } except { }
+        if h == none or h == false { break }
+        tcp_nonblocking(h, true)
+        append(s.guests, {handle: h, has: 0, wants: 0})
+    }
+    alloc left := []
+    if length(s.guests) > 0 {
+        alloc ready := tcp_poll([one.handle for one in s.guests], [], 0)[0]
+        for one in s.guests {
+            alloc gone := false
+            if one.handle in ready {
+                alloc said := heard(one.handle)
+                gone := said == none
+                for b in said ?? [] { if b == 43 { one.wants += 1 } elif b == 45 { if one.has > 0 { one.has -= 1 } elif one.wants > 0 { one.wants -= 1 } } }
+            }
+            if gone { tcp_close(one.handle) } else { append(left, one) }
+        }
+    }
+    s.guests := left
+    alloc some := true
+    loop some and free(s, mine) > 0 {
+        # everybody in turn
+        some := false
+        for one in s.guests {
+            if one.wants > 0 and free(s, mine) > 0 {
+                one.wants -= 1
+                one.has += 1
+                some := true
+                say(one.handle, "!")
+            }
+        }
+    }
+}
+
+# What has come: bytes, or none when the other side has gone
+proc heard(h) {
+    try {
+        alloc b := tcp_read(h, 4096)
+        return b == false ? to_bytes([]) : (length(b) == 0 ? none : b)
+    } except { return none }
+}
+
+proc say(h, text) { try { tcp_write(h, string_bytes(text)) } except { } }
+
+# === a make inside of another ===============================================
+
+# {handle, has, asked}, or none when nobody is there
+proc join(path) {
+    try { return {handle: tcp_connect("unix:" + path, 0, 1000), has: 0, asked: 0} } except { return none }
+}
+
+# Asks for places until there are enough for `jobs` and one more.
+proc ask(g, jobs) {
+    loop g.has + g.asked < jobs {
+        g.asked += 1
+        say(g.handle, "+")
+    }
+}
+
+# Hears whether places have come. False when the other make has gone; then
+# there is only the one place left.
+proc look(g) {
+    if not (g.handle in tcp_poll([g.handle], [], 0)[0]) { return true }
+    alloc said := heard(g.handle)
+    if said == none { return false }
+    for b in said {
+        g.has += 1
+        if g.asked > 0 { g.asked -= 1 }
+    }
+    return true
+}
+
+# Gives back what more than `jobs` jobs do not need.
+proc give_back(g, jobs) {
+    alloc needs := jobs > 1 ? jobs - 1 : 0
+    loop g.has > needs {
+        g.has -= 1
+        say(g.handle, "-")
+    }
+}

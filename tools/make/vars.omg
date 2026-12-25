@@ -1,0 +1,800 @@
+;;;omg
+
+# tools/make/vars.omg: the variables and functions of make
+#
+#   vars.set(mk, "CC", "gcc", false, "file")
+#   vars.expand(mk, "$(CC) -c $<", scope)      # a text without variables in it
+#
+# `mk` is what one make knows (state.omg). A variable is a dict:
+#
+#   text      what was written, or its value when `simple` is true
+#   simple    made with := and so not expanded again
+#   origin    who has said it, one of ORIGINS
+#   export    true, false, or none when nobody has said
+#   more      true for += of one target: it goes behind what is known outside
+#   alone     true for `private`: prerequisites do not get it
+#   at        [file, line] where it was said, for messages
+#
+# A scope is {vars, up, target}: where a name is looked up before the variables of the
+# whole makefile. A target has one, whose `up` is that of the target it is
+# made for, and so have a recipe with its $@ and a `foreach`.
+
+import "std/list" as list
+import "std/str" as str
+import "../shell/pattern.omg" as pattern
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/links.omg" as links
+
+# Who may say it anew: only somebody further right, or the same.
+alloc ORIGINS := ["default", "environment", "file", "environment override", "command line", "override", "automatic"]
+
+proc strength(origin) { return list.index_of(ORIGINS, origin) }
+
+# === mistakes ===============================================================
+
+# "Makefile:12: " when something is wrong in a line, or "make: ".
+proc place_of(mk) { return mk.at == none ? mk.me + ": " : f"{mk.at[0]}:{mk.at[1]}: " }
+
+# The line that is read or done now. mk.at may be that of a variable in it.
+proc outer_place(mk) { return mk.base == none ? mk.at : mk.base.at }
+
+proc fatal(mk, text) {
+    cmd.flush()
+    cmd.to_stderr(f"{place_of(mk)}*** {text}.  Stop.\n")
+    mk.stop(2)
+}
+
+proc warning(mk, text) {
+    cmd.flush()
+    cmd.to_stderr(place_of(mk) + text + "\n")
+}
+
+# === words ==================================================================
+
+proc is_blank(c) { return c == " " or (c >= "\t" and c <= "\r") }
+
+proc words(text) {
+    for c in ["\t", "\n", "\r", "\x0b", "\x0c"] { if str_find(text, c) >= 0 { text := str.replace_all(text, c, " ") } }
+    if str_find(text, " ") < 0 { return text == "" ? [] : [text] }
+    return [one for one in str.split(text, " ") if one != ""]
+}
+
+# The names of files in a text. A backslash before a blank or a : makes that
+# a part of the name, and two of them are one.
+proc names(text) {
+    if str_find(text, "\\") < 0 { return words(text) }
+    alloc out := []
+    alloc word := ""
+    alloc inside := false
+    alloc i := 0
+    alloc n := length(text)
+    loop i < n {
+        alloc c := text[i]
+        if is_blank(c) {
+            if inside { append(out, word) }
+            word := ""
+            inside := false
+            i += 1
+            continue
+        }
+        inside := true
+        if c != "\\" {
+            word := word + c
+            i += 1
+            continue
+        }
+        alloc end := i
+        loop end < n and text[end] == "\\" { end += 1 }
+        alloc count := end - i
+        if end < n and (is_blank(text[end]) or text[end] == ":") {
+            word := word + text[i:i + count // 2]
+            if count % 2 == 1 {
+                word := word + text[end]
+                end += 1
+            }
+        } else { word := word + text[i:end] }
+        i := end
+    }
+    if inside { append(out, word) }
+    return out
+}
+
+proc first_word(text) {
+    alloc n := 0
+    loop n < length(text) and not is_blank(text[n]) { n += 1 }
+    return text[:n]
+}
+
+proc joined(some) { return list_join(some, " ") }
+
+proc trim_left(text) {
+    alloc n := 0
+    loop n < length(text) and is_blank(text[n]) { n += 1 }
+    return n == 0 ? text : text[n:]
+}
+
+proc trim(text) {
+    alloc n := length(text)
+    loop n > 0 and is_blank(text[n - 1]) { n -= 1 }
+    return trim_left(text[:n])
+}
+
+# === patterns with a % ======================================================
+
+# What is before the first % and behind it, or none. A backslash before it
+# makes it an ordinary one.
+proc percent(text) {
+    alloc at := str_find(text, "%")
+    if at < 0 { return none }
+    if at == 0 or text[at - 1] != "\\" { return [text[:at], text[at + 1:]] }
+    alloc before := ""
+    alloc from := 0
+    loop at >= 0 {
+        alloc n := at
+        loop n > from and text[n - 1] == "\\" { n -= 1 }
+        alloc count := at - n
+        before := before + text[from:n] + list_join(list_repeat("\\", count // 2), "")
+        if count % 2 == 0 { return [before, text[at + 1:]] }
+        before := before + "%"
+        from := at + 1
+        at := str_find(text, "%", from)
+    }
+    return none
+}
+
+# The same without the backslashes that make a % an ordinary one, when no %
+# is special in it.
+proc unquoted(text) {
+    alloc at := str_find(text, "\\%")
+    if at < 0 { return text }
+    alloc out := ""
+    alloc from := 0
+    loop at >= 0 {
+        alloc n := at
+        loop n > from and text[n - 1] == "\\" { n -= 1 }
+        out := out + text[from:n + (at + 1 - n) // 2] + "%"
+        from := at + 2
+        at := str_find(text, "\\%", from)
+    }
+    return out + text[from:]
+}
+
+# What stands for the % in a word, or none when the pattern does not fit.
+proc stem(ends, word) {
+    alloc a := length(ends[0])
+    alloc b := length(ends[1])
+    alloc n := length(word)
+    if n < a + b { return none }
+    if a > 0 and word[:a] != ends[0] { return none }
+    if b > 0 and word[n - b:] != ends[1] { return none }
+    return word[a:n - b]
+}
+
+proc fits(text, word) {
+    alloc ends := percent(text)
+    return ends == none ? unquoted(text) == word : stem(ends, word) != none
+}
+
+proc patsubst(from, to, text) {
+    alloc ends := percent(from)
+    alloc other := percent(to)
+    alloc plain := other == none ? unquoted(to) : to
+    if ends == none { return words_replaced(text, unquoted(from), plain) }
+    alloc out := []
+    for word in words(text) {
+        alloc middle := stem(ends, word)
+        if middle == none { append(out, word) } elif other == none { append(out, plain) } else { append(out, other[0] + middle + other[1]) }
+    }
+    return joined(out)
+}
+
+proc without(some, name) {
+    alloc out := {}
+    for key in dict_keys(some) { if key != name { out[key] := some[key] } }
+    return out
+}
+
+# Other words for some, and all else as it is, blanks too
+proc words_replaced(text, from, to) {
+    if from == "" { return text == "" or is_blank(text[-1]) ? text + to : text }
+    alloc out := []
+    alloc done := 0
+    alloc at := str_find(text, from)
+    loop at >= 0 {
+        alloc end := at + length(from)
+        if (at == 0 or is_blank(text[at - 1])) and (end == length(text) or is_blank(text[end])) {
+            append(out, text[done:at])
+            append(out, to)
+            done := end
+        }
+        at := str_find(text, from, end)
+    }
+    append(out, text[done:])
+    return list_join(out, "")
+}
+
+# === setting and finding ====================================================
+
+# A variable of the whole makefile, or none.
+proc whole(mk, name) {
+    if has_key(mk.vars, name) { return mk.vars[name] }
+    return none
+}
+
+proc record(text, simple, origin) { return {text: text, simple: simple, origin: origin, export: none, more: false, alone: false, busy: false, at: none} }
+
+# Returns the variable, also when somebody stronger has said what it is.
+proc set_in(mk, vars, name, text, simple, origin) {
+    if name == "" { fatal(mk, "empty variable name") }
+    if not has_key(vars, name) {
+        alloc fresh := record(text, simple, origin)
+        fresh.at := mk.at
+        vars[name] := fresh
+        return fresh
+    }
+    alloc v := vars[name]
+    if mk.env_first and v.origin == "environment" { v.origin := "environment override" }
+    if strength(origin) >= strength(v.origin) {
+        v.text := text
+        v.simple := simple
+        v.origin := origin
+        v.more := false
+        v.at := mk.at
+    }
+    return v
+}
+
+proc set(mk, name, text, simple, origin) { return set_in(mk, mk.vars, name, text, simple, origin) }
+
+# [the variable, the scope it was found in or none], or none
+proc lookup(mk, name, scope) {
+    alloc found := search(mk, name, scope, false)
+    return found == none ? none : found[:2]
+}
+
+# The same with a third: whether that is beyond the target, where nobody sees
+# what is private. `passed`: `scope` is already there.
+proc search(mk, name, scope, passed) {
+    # what an $(eval ...) reads knows the variables around it too
+    alloc around := scope == none ? none : mk.around
+    alloc at := scope ?? mk.around
+    loop at != none {
+        if has_key(at.vars, name) {
+            alloc v := at.vars[name]
+            if not (passed and v.alone) {
+                alloc everywhere := whole(mk, name)
+                if everywhere != none and strength(everywhere.origin) > strength(v.origin) { return [everywhere, none, true] }
+                return [v, at, passed or at.target]
+            }
+        }
+        passed := passed or at.target
+        at := at.up
+        if at == none {
+            at := around
+            around := none
+        }
+    }
+    alloc v := whole(mk, name)
+    return v == none ? none : (passed and v.alone ? none : [v, none, true])
+}
+
+proc value(mk, name, scope) { return value_from(mk, name, scope, false, scope) }
+
+# The value of what is found from `start` on, with the names in it as they
+# are known in `scope`.
+proc value_from(mk, name, start, passed, scope) {
+    alloc found := search(mk, name, start, passed)
+    if found == none {
+        if name == ".VARIABLES" { return joined(dict_keys(mk.vars)) }
+        if mk.telling { said_here(mk, f"warning: undefined variable '{name}'") }
+        return ""
+    }
+    alloc [v, at, beyond] := found
+    alloc said := ""
+    if v.simple { said := v.text } else {
+        # what is wrong in its text is wrong where that was written
+        alloc was := [mk.at, mk.base]
+        if mk.base == none { mk.base := {at: mk.at} }
+        if v.at != none { mk.at := v.at }
+        if v.busy { fatal(mk, f"Recursive variable '{name}' references itself (eventually)") }
+        v.busy := true
+        said := expand(mk, v.text, scope)
+        v.busy := false
+        mk.at := was[0]
+        mk.base := was[1]
+    }
+    if v.more {
+        alloc outside := value_from(mk, name, at.up, beyond, scope)
+        if outside != "" { return said == "" ? outside : outside + " " + said }
+    }
+    return said
+}
+
+# Does what a line says that read.assignment has taken apart, in `into`: the
+# variables of the makefile or those of a target.
+proc assign(mk, into, scope, found, how) {
+    alloc name := trim(expand(mk, found.name, scope))
+    alloc said := found.text
+    alloc simple := false
+    alloc known := has_key(into, name) ? into[name] : none
+    alloc everywhere := scope == none
+    match found.sign {
+        case ":=", "::=" {
+            said := expand(mk, said, scope)
+            simple := true
+        }
+        case "simple" { simple := true }          # expanded when it was read
+        case ":::=" { said := str.replace_all(expand(mk, said, scope), "$", "$$") }
+        case "!=" { said := mk.shell(expand(mk, said, scope), scope, false) }
+        case "?=" { if lookup(mk, name, scope) != none { return marked(lookup(mk, name, scope)[0], how) } }
+        case "+=" {
+            if known != none {
+                if said == "" { return marked(known, how) }
+                if strength(how.origin) < strength(known.origin) { return marked(known, how) }
+                simple := known.simple
+                if simple {
+                    said := expand(mk, said, scope)
+                    if said == "" { return marked(known, how) }
+                }
+                alloc more := known.more
+                if known.text != "" { said := known.text + " " + said }
+                alloc v := set_in(mk, into, name, said, simple, how.origin)
+                v.more := more
+                return marked(v, how)
+            }
+            if not everywhere {
+                alloc v := set_in(mk, into, name, said, false, how.origin)
+                v.more := true
+                alloc outside := lookup(mk, name, scope)
+                if outside != none {
+                    if outside[0].simple {
+                        v.text := expand(mk, said, scope)
+                        v.simple := true
+                    }
+                }
+                return marked(v, how)
+            }
+        }
+    }
+    alloc v := set_in(mk, into, name, said, simple, how.origin)
+    if name == ".RECIPEPREFIX" and everywhere { mk.prefix := v.text == "" ? "\t" : v.text[0] }
+    return marked(v, how)
+}
+
+proc marked(v, how) {
+    if how.export != none { v.export := how.export }
+    if how.alone { v.alone := true }
+    return v
+}
+
+# === expanding ==============================================================
+
+# Where the reference ends that begins with the bracket at `at`: the place
+# of the bracket that closes it, or -1.
+proc closing(text, at) {
+    alloc open := text[at]
+    alloc close := open == "(" ? ")" : "}"
+    alloc depth := 1
+    alloc a := str_find(text, open, at + 1)
+    alloc b := str_find(text, close, at + 1)
+    loop b >= 0 {
+        if a >= 0 and a < b {
+            depth += 1
+            a := str_find(text, open, a + 1)
+        } else {
+            depth -= 1
+            if depth == 0 { return b }
+            b := str_find(text, close, b + 1)
+        }
+    }
+    return -1
+}
+
+proc expand(mk, text, scope) {
+    alloc at := str_find(text, "$")
+    if at < 0 { return text }
+    alloc out := []
+    alloc from := 0
+    alloc n := length(text)
+    loop at >= 0 {
+        if at > from { append(out, text[from:at]) }
+        if at + 1 >= n {
+            from := at
+            break
+        }
+        alloc c := text[at + 1]
+        if c == "$" {
+            append(out, "$")
+            from := at + 2
+        } elif c == "(" or c == "{" {
+            alloc end := closing(text, at + 1)
+            if end < 0 {
+                alloc name := first_word(text[at + 2:])
+                if has_key(FUNCTIONS, name) and at + 2 + length(name) < n { fatal(mk, f"unterminated call to function '{name}': missing '{c == "(" ? ")" : "}"}'") }
+                fatal(mk, "unterminated variable reference")
+            }
+            append(out, reference(mk, text[at + 2:end], c, scope))
+            from := end + 1
+        } else {
+            if not is_blank(c) { append(out, value(mk, c, scope)) }
+            from := at + 2
+        }
+        at := from < n ? str_find(text, "$", from) : -1
+    }
+    if from < n { append(out, text[from:]) }
+    return list_join(out, "")
+}
+
+# What is between the brackets: a function with its arguments, a name, or a
+# name with ":.c=.o".
+proc reference(mk, inner, open, scope) {
+    alloc n := length(first_word(inner))
+    if n > 0 and has_key(FUNCTIONS, inner[:n]) {
+        alloc f := FUNCTIONS[inner[:n]]
+        if n == length(inner) and f.least > 0 and inner != "call" { return value(mk, inner, scope) }
+        return called(mk, inner[:n], arguments(trim_left(inner[n:]), open, f.most), scope)
+    }
+    if str_find(inner, "$") >= 0 { inner := expand(mk, inner, scope) }
+    alloc colon := outside(inner, ":", 0)
+    if colon > 0 {
+        alloc equals := outside(inner, "=", colon + 1)
+        if equals >= 0 {
+            alloc from := inner[colon + 1:equals]
+            alloc to := inner[equals + 1:]
+            alloc text := value(mk, inner[:colon], scope)
+            if percent(from) != none { return patsubst(from, to, text) }
+            from := unquoted(from)
+            alloc k := length(from)
+            return joined([length(word) >= k and word[length(word) - k:] == from ? word[:length(word) - k] + to : word for word in words(text)])
+        }
+    }
+    return value(mk, inner, scope)
+}
+
+# Where a character is that is not in $(...) or ${...}, or -1.
+proc outside(text, c, from) {
+    loop from < length(text) {
+        alloc at := str_find(text, c, from)
+        if at < 0 { return -1 }
+        alloc ref := str_find(text, "$", from)
+        if ref < 0 or ref > at { return at }
+        from := ref + 2
+        if ref + 1 < length(text) and (text[ref + 1] == "(" or text[ref + 1] == "{") {
+            alloc end := closing(text, ref + 1)
+            if end < 0 { return -1 }
+            from := end + 1
+        }
+    }
+    return -1
+}
+
+# At most `most` texts between commas (0: any number); the last one has the
+# rest, commas and all.
+proc arguments(text, open, most) {
+    alloc close := open == "(" ? ")" : "}"
+    alloc out := []
+    alloc depth := 0
+    alloc from := 0
+    if str_find(text, ",") < 0 { return [text] }
+    for i, c in text {
+        if c == open { depth += 1 } elif c == close { depth -= 1 } elif c == "," and depth == 0 and (most == 0 or length(out) < most - 1) {
+            append(out, text[from:i])
+            from := i + 1
+        }
+    }
+    append(out, text[from:])
+    return out
+}
+
+# === functions ==============================================================
+
+# With what it takes at least, where its arguments are cut, and whether it
+# gets them as they are written.
+alloc FUNCTIONS := {
+    "subst": {least: 3, most: 3, raw: false},
+    "patsubst": {least: 3, most: 3, raw: false},
+    "strip": {least: 1, most: 1, raw: false},
+    "findstring": {least: 2, most: 2, raw: false},
+    "filter": {least: 2, most: 2, raw: false},
+    "filter-out": {least: 2, most: 2, raw: false},
+    "sort": {least: 1, most: 1, raw: false},
+    "word": {least: 2, most: 2, raw: false},
+    "wordlist": {least: 3, most: 3, raw: false},
+    "words": {least: 1, most: 1, raw: false},
+    "firstword": {least: 1, most: 1, raw: false},
+    "lastword": {least: 1, most: 1, raw: false},
+    "dir": {least: 1, most: 1, raw: false},
+    "notdir": {least: 1, most: 1, raw: false},
+    "suffix": {least: 1, most: 1, raw: false},
+    "basename": {least: 1, most: 1, raw: false},
+    "addsuffix": {least: 2, most: 2, raw: false},
+    "addprefix": {least: 2, most: 2, raw: false},
+    "join": {least: 2, most: 2, raw: false},
+    "wildcard": {least: 1, most: 1, raw: false},
+    "realpath": {least: 1, most: 1, raw: false},
+    "abspath": {least: 1, most: 1, raw: false},
+    "if": {least: 2, most: 3, raw: true},
+    "or": {least: 1, most: 0, raw: true},
+    "and": {least: 1, most: 0, raw: true},
+    "foreach": {least: 3, most: 3, raw: true},
+    "file": {least: 1, most: 2, raw: false},
+    "call": {least: 1, most: 0, raw: false},
+    "value": {least: 1, most: 1, raw: false},
+    "eval": {least: 1, most: 1, raw: false},
+    "origin": {least: 1, most: 1, raw: false},
+    "flavor": {least: 1, most: 1, raw: false},
+    "shell": {least: 1, most: 1, raw: false},
+    "error": {least: 1, most: 1, raw: false},
+    "warning": {least: 1, most: 1, raw: false},
+    "info": {least: 1, most: 1, raw: false}
+}
+
+proc called(mk, name, given, scope) {
+    alloc f := FUNCTIONS[name]
+    if length(given) < f.least { fatal(mk, f"insufficient number of arguments ({length(given)}) to function '{name}'") }
+    if f.raw { return chosen(mk, name, given, scope) }
+    return done(mk, name, [expand(mk, one, scope) for one in given], scope)
+}
+
+# Those that do not expand all of their arguments.
+proc chosen(mk, name, given, scope) {
+    match name {
+        case "if" {
+            alloc yes := expand(mk, trim(given[0]), scope) != ""
+            return yes ? expand(mk, given[1], scope) : (length(given) > 2 ? expand(mk, given[2], scope) : "")
+        }
+        case "or" {
+            for one in given {
+                alloc said := expand(mk, trim(one), scope)
+                if said != "" { return said }
+            }
+            return ""
+        }
+        case "and" {
+            alloc said := ""
+            for one in given {
+                said := expand(mk, trim(one), scope)
+                if said == "" { return "" }
+            }
+            return said
+        }
+        case "foreach" {
+            alloc variable := trim(expand(mk, given[0], scope))
+            alloc inside := {vars: {}, up: scope, target: false}
+            alloc out := []
+            for word in words(expand(mk, given[1], scope)) {
+                inside.vars[variable] := record(word, true, "automatic")
+                append(out, expand(mk, given[2], inside))
+            }
+            return joined(out)
+        }
+    }
+}
+
+proc number(mk, text, what, name) {
+    alloc said := trim(text)
+    if not cmd.digits(said) { fatal(mk, f"non-numeric {what} argument to '{name}' function: '{text}'") }
+    return int(said)
+}
+
+# The part of a name up to its last slash, or "".
+proc folder(word) {
+    alloc n := length(word)
+    loop n > 0 and word[n - 1] != "/" { n -= 1 }
+    return word[:n]
+}
+
+# Where its suffix begins, or its end.
+proc suffix_at(word) {
+    alloc n := length(word)
+    loop n > 0 and word[n - 1] != "." and word[n - 1] != "/" { n -= 1 }
+    return n > 0 and word[n - 1] == "." ? n - 1 : length(word)
+}
+
+proc done(mk, name, a, scope) {
+    match name {
+        case "subst" { return a[0] == "" ? a[2] + a[1] : str.replace_all(a[2], a[0], a[1]) }
+        case "patsubst" { return patsubst(a[0], a[1], a[2]) }
+        case "strip" { return joined(words(a[0])) }
+        case "findstring" { return str_find(a[1], a[0]) >= 0 ? a[0] : "" }
+        case "filter", "filter-out" {
+            alloc wanted := words(a[0])
+            alloc plain := {}
+            alloc others := []
+            for one in wanted {
+                alloc ends := percent(one)
+                if ends == none { plain[unquoted(one)] := true } else { append(others, ends) }
+            }
+            alloc out := []
+            for word in words(a[1]) {
+                alloc hit := has_key(plain, word)
+                for ends in others {
+                    if hit { break }
+                    hit := stem(ends, word) != none
+                }
+                if hit == (name == "filter") { append(out, word) }
+            }
+            return joined(out)
+        }
+        case "sort" {
+            alloc seen := {}
+            alloc out := []
+            for word in cmd.sorted(words(a[0]), proc(x, y) { return x < y }) {
+                if length(out) == 0 or out[-1] != word { append(out, word) }
+            }
+            return joined(out)
+        }
+        case "word" {
+            alloc n := number(mk, a[0], "first", name)
+            if n == 0 { fatal(mk, "first argument to 'word' function must be greater than 0") }
+            alloc all := words(a[1])
+            return n <= length(all) ? all[n - 1] : ""
+        }
+        case "wordlist" {
+            alloc from := number(mk, a[0], "first", name)
+            alloc to := number(mk, a[1], "second", name)
+            if from == 0 { fatal(mk, f"invalid first argument to 'wordlist' function: '{trim(a[0])}'") }
+            alloc all := words(a[2])
+            if to > length(all) { to := length(all) }
+            if from > to { return "" }
+            # with the blanks between them as they are
+            alloc text := a[2]
+            alloc start := 0
+            alloc end := 0
+            for i in 1..=to {
+                loop is_blank(text[end]) { end += 1 }
+                if i == from { start := end }
+                loop end < length(text) and not is_blank(text[end]) { end += 1 }
+            }
+            return text[start:end]
+        }
+        case "words" { return f"{length(words(a[0]))}" }
+        case "firstword" { return words(a[0])[0:1] == [] ? "" : words(a[0])[0] }
+        case "lastword" {
+            alloc all := words(a[0])
+            return length(all) == 0 ? "" : all[-1]
+        }
+        case "dir" { return joined([folder(word) == "" ? "./" : folder(word) for word in words(a[0])]) }
+        case "notdir" { return joined([word[length(folder(word)):] for word in words(a[0])]) }
+        case "suffix" { return joined([one for one in [word[suffix_at(word):] for word in words(a[0])] if one != ""]) }
+        case "basename" { return joined([word[:suffix_at(word)] for word in words(a[0])]) }
+        case "addsuffix" { return joined([word + a[0] for word in words(a[1])]) }
+        case "addprefix" { return joined([a[0] + word for word in words(a[1])]) }
+        case "join" {
+            alloc one := words(a[0])
+            alloc other := words(a[1])
+            alloc out := []
+            for i in 0..(length(one) > length(other) ? length(one) : length(other)) {
+                append(out, (i < length(one) ? one[i] : "") + (i < length(other) ? other[i] : ""))
+            }
+            return joined(out)
+        }
+        case "wildcard" {
+            alloc out := []
+            for word in words(a[0]) { for path in glob(word) { append(out, path) } }
+            return joined(out)
+        }
+        case "abspath" { return joined([cmd.whole_path(word) for word in words(a[0])]) }
+        case "realpath" {
+            alloc out := []
+            for word in words(a[0]) {
+                alloc path := links.real(word, "all")
+                if path != none { append(out, path) }
+            }
+            return joined(out)
+        }
+        case "value" {
+            alloc found := lookup(mk, trim(a[0]), scope)
+            return found == none ? "" : found[0].text
+        }
+        case "origin" {
+            alloc found := lookup(mk, trim(a[0]), scope)
+            return found == none ? "undefined" : found[0].origin
+        }
+        case "flavor" {
+            alloc found := lookup(mk, trim(a[0]), scope)
+            return found == none ? "undefined" : (found[0].simple ? "simple" : "recursive")
+        }
+        case "eval" {
+            mk.eval(a[0], scope)
+            return ""
+        }
+        case "shell" { return mk.shell(a[0], scope, true) }
+        case "error" { fatal_as_written(mk, a[0]) }
+        case "warning" {
+            said_here(mk, a[0])
+            return ""
+        }
+        case "info" {
+            cmd.line(a[0])
+            cmd.flush()
+            return ""
+        }
+        case "file" { return with_file(mk, trim(a[0]), length(a) > 1 ? a[1] : none) }
+        case "call" {
+            alloc wanted := trim(a[0])
+            if has_key(FUNCTIONS, wanted) {
+                alloc given := a[1:]
+                alloc f := FUNCTIONS[wanted]
+                return length(given) < f.least and wanted != "call" ? "" : called_again(mk, wanted, given, scope)
+            }
+            alloc found := lookup(mk, wanted, scope)
+            if found == none { return "" }
+            alloc inside := {vars: {}, up: scope, target: false}
+            inside.vars["0"] := record(wanted, true, "automatic")
+            # those of a call further out are not meant
+            for i in 1..(length(a) > 10 ? length(a) : 10) { inside.vars[f"{i}"] := record(i < length(a) ? a[i] : "", true, "automatic") }
+            alloc v := found[0]
+            if v.simple { return v.text }
+            # it may call itself
+            alloc was := [v.busy, mk.at, mk.base]
+            v.busy := false
+            if mk.base == none { mk.base := {at: mk.at} }
+            if v.at != none { mk.at := v.at }
+            alloc said := expand(mk, v.text, inside)
+            v.busy := was[0]
+            mk.at := was[1]
+            mk.base := was[2]
+            return said
+        }
+    }
+    return ""
+}
+
+# A function through `call`: its arguments are expanded once more only by
+# those that choose what to expand.
+proc called_again(mk, name, given, scope) { return FUNCTIONS[name].raw ? chosen(mk, name, given, scope) : done(mk, name, given, scope) }
+
+proc said_here(mk, text) {
+    alloc was := mk.at
+    mk.at := outer_place(mk)
+    warning(mk, text)
+    mk.at := was
+}
+
+proc fatal_as_written(mk, text) {
+    cmd.flush()
+    mk.at := outer_place(mk)
+    cmd.to_stderr(f"{place_of(mk)}*** {text}.  Stop.\n")
+    mk.stop(2)
+}
+
+# "> name", ">> name" with a text to write, or "< name".
+proc with_file(mk, said, text) {
+    alloc how := said[:2] == ">>" ? "ab" : (said[:1] == ">" ? "wb" : (said[:1] == "<" ? "rb" : ""))
+    if how == "" { fatal(mk, f"file: invalid file operation: {said}") }
+    alloc name := trim(said[how == "ab" ? 2 : 1:])
+    if name == "" { fatal(mk, "file: missing filename") }
+    if how == "rb" {
+        if text != none { fatal(mk, "file: too many arguments") }
+        if file_info(name, true) == none { return "" }
+        alloc whole := read_file(name)
+        return whole != "" and whole[-1] == "\n" ? whole[:-1] : whole
+    }
+    try {
+        alloc h := file_open(name, how)
+        try {
+            if text != none { cmd.write_all(h, string_bytes(text == "" or text[-1] != "\n" ? text + "\n" : text)) }
+        } finally { file_close(h) }
+    } except e {
+        fatal(mk, f"open: {name}: {cmd.why(e)}")
+    }
+    return ""
+}
+
+# The files that a word with * ? [ names; the word itself when it has none
+# of these and there is such a file.
+proc glob(word) {
+    if word[:1] == "~" { word := at_home(word) }
+    if is_pattern(word) { return pattern.files(word, ".") }
+    return file_info(word, false) == none ? [] : [word]
+}
+
+proc is_pattern(word) { return str_find(word, "*") >= 0 or str_find(word, "?") >= 0 or str_find(word, "[") >= 0 }
+
+proc at_home(word) {
+    alloc home := env_get("HOME") ?? ""
+    return home != "" and (word == "~" or word[:2] == "~/") ? home + word[1:] : word
+}
+
+proc under(dir, name) { return dir == "." ? name : (dir[-1] == "/" ? dir + name : dir + "/" + name) }
