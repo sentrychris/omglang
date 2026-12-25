@@ -159,6 +159,7 @@ proc sys_open(p, upath, flags, mode) {
         if r > 0 {
             __poke64(d + FD_FILE, pipe)
             __poke64(d + FD_KIND, r)
+            notify_open(d, NEWS_OPEN)
         }
     }
     if r == 0 - ENOENT {
@@ -197,6 +198,7 @@ proc sys_open_locked(p, d, path, flags, mode) {
             }
             __poke64(d + FD_FILE, fs_hold(idx))
             __poke64(d + FD_KIND, FD_DIR)
+            notify_open(d, NEWS_OPEN)
             return 0
         }
     }
@@ -216,6 +218,7 @@ proc sys_open_locked(p, d, path, flags, mode) {
         }
     }
     alloc f := of_open_as(cwd, path, (flags & O_CREAT) != 0, mode)
+    alloc made := of_made
     if f < 0 {
         return f
     }
@@ -228,6 +231,8 @@ proc sys_open_locked(p, d, path, flags, mode) {
     }
     __poke64(d + FD_FILE, f)
     __poke64(d + FD_KIND, FD_DISK)
+    notify_open(d, NEWS_OPEN)
+    if writing and (flags & O_TRUNC) != 0 and made == 0 { notify_open(d, NEWS_MODIFY) }
     return 0
 }
 
@@ -320,6 +325,7 @@ proc sys_read(p, fd, ubuf, n) {
     if kind == FD_EVENTS     { return ev_read(p, d, ubuf, n) }
     if kind == FD_COUNT      { return count_read(p, d, ubuf, n) }
     if kind == FD_TIMER      { return timerfd_read(p, d, ubuf, n) }
+    if kind == FD_NOTIFY     { return notify_read(p, d, ubuf, n) }
     if fd_has_place(kind) == 0 {
         return 0 - EINVAL
     }
@@ -388,6 +394,7 @@ proc file_move(p, d, at, ubuf, n, writing) {
         __poke64(d + FD_POS, pos + r)
     }
     if kind == FD_DISK {
+        if r > 0 { notify_open(d, writing == OF_READ ? NEWS_ACCESS : NEWS_MODIFY) }
         alloc safe := fs_leave()
         if safe != 0 and r > 0 { r := safe }
     }
@@ -437,6 +444,7 @@ proc file_set_len(p, f, len) {
     if old >= 0 {
         r := of_truncate(f, len)
         if r != 0 and __peek64(f + OF_LEN) > old and len > old { of_truncate(f, old) }
+        if r == 0 and __peek64(f + OF_ENT) >= 0 { notify_file(fs_node(v, __peek64(f + OF_ENT)), NEWS_MODIFY) }
     }
     fs_leave()
     return r
@@ -516,7 +524,7 @@ proc sys_lseek(p, fd, off, whence) {
     if kind == FD_DEVICE and __peek64(d + FD_FILE) == DEV_KMSG {
         return klog_seek(d, off, whence)
     }
-    if kind == FD_DEVICE or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER {
+    if kind == FD_DEVICE or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER or kind == FD_NOTIFY {
         return 0                                # every place is the same
     }
     if fd_has_place(kind) == 0 and kind != FD_DIR and kind != FD_LIST {
@@ -742,7 +750,7 @@ proc file_stat(p, d, ustat) {
         }
         if fd_is_pipe(kind) { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
-        if kind == FD_SIGNAL or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER { mode := 0x180 }
+        if kind == FD_SIGNAL or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER or kind == FD_NOTIFY { mode := 0x180 }
         alloc dev := file_dev(d)
         __poke64(p + P_RDEV, dev_number(dev))
         alloc number := dev
@@ -806,6 +814,7 @@ proc sys_getdents64(p, fd, ubuf, n) {
     }
     fs_enter()
     alloc r := dir_read(p, d, ubuf, n)
+    if r >= 0 { notify_open(d, NEWS_ACCESS) }
     fs_leave()
     return r
 }
@@ -1609,12 +1618,14 @@ proc sys_ioctl(p, fd, request, uarg) {
         __poke64(d + FD_FLAGS, how)
         return 0
     }
-    if request == 0x541B and (kind == FD_DISK or kind == FD_SOCKET or kind == FD_LOCAL or fd_is_pipe(kind)) {
+    if request == 0x541B and (kind == FD_DISK or kind == FD_NOTIFY or kind == FD_SOCKET or kind == FD_LOCAL or fd_is_pipe(kind)) {
         alloc n := 0                            # FIONREAD: how much there is to read
         if kind == FD_DISK {
             n := max2(__peek64(__peek64(d + FD_FILE) + OF_LEN) - __peek64(d + FD_POS), 0)
         } elif fd_is_pipe(kind) {
             n := pipe_used(__peek64(d + FD_FILE))
+        } elif kind == FD_NOTIFY {
+            n := notify_waiting(__peek64(d + FD_FILE))
         } else {
             n := sock_waiting(d)
         }
@@ -1793,6 +1804,9 @@ proc file_ready(p, d) {
     }
     if kind == FD_TIMER {
         return timerfd_ready(__peek64(d + FD_FILE))
+    }
+    if kind == FD_NOTIFY {
+        return notify_ready(__peek64(d + FD_FILE))
     }
     if kind == FD_DEVICE and __peek64(d + FD_FILE) == DEV_KMSG and __peek64(d + FD_POS) >= klog_next {
         return POLL_OUT
