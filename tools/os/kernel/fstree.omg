@@ -1,0 +1,1253 @@
+# tools/os/kernel/fstree.omg
+#
+# The tree that a filesystem is (raw-mode x86-64). The format is described in
+# tools/os/OMGFS.md: items with a key of two numbers (a file, and a place in it), sorted
+# in blocks, and blocks above them that say what is where.
+#
+# The blocks that were used lately are in memory. One that is about to change moves to
+# a free block first, so the disk always has the whole tree as it was after the last
+# commit. tree_commit writes everything that has changed, and then the state, which
+# says where the tree begins.
+#
+# Everything here is called with the lock of the filesystem. While a proc goes down the
+# tree, it leaves its way in tree_way and tree_slots, for each level: which block, and
+# which entry in it. tree_here and what goes on from there are about that way, so
+# nothing else may use the tree in between.
+
+alloc TREE_LEVELS      := 12
+alloc NODE_HEAD        := 40
+alloc NODE_ROOM        := 4056            # what is left of a block for its entries
+alloc ITEM_ROOM        := 24              # what a leaf has for an item besides its contents
+alloc CHILD_ROOM       := 32
+alloc CHILDREN_MOST    := 126
+alloc ITEM_MAX         := 2004            # bytes in an item: two always fit in a leaf
+alloc NODE_MAGIC       := 0x4E474D4F      # "OMGN"
+
+# What a block of the tree begins with.
+alloc Head := __layout({
+    magic: 4, crc: 4,
+    block: 8,
+    serial: 8,
+    owner: 4,
+    level: 1, _: 1,
+    count: 2,
+    low: 2,                                 # leaf: where the contents begin
+    free: 2,                                # leaf: bytes that are free in all
+    _: 4
+}, NODE_HEAD)
+
+# An entry of a leaf, and one of a block above.
+alloc Item := __layout({ file: 8, place: 8, at: 2, len: 2, _: 4 }, ITEM_ROOM)
+alloc Child := __layout({
+    file: 8, place: 8,
+    block: 8,
+    crc: 4,
+    changed: 4                              # the block below has changed. 0 on the disk
+}, CHILD_ROOM)
+
+# A block of the tree in memory.
+alloc Node := __layout({
+    block: 8,
+    page: 8,
+    next: "Node",                           # in its list: see tree_list
+    newer: "Node", older: "Node",
+    after: "Node",                          # while a commit is written
+    changed: 4,                             # since the last commit
+    level: 4
+})
+
+alloc Tree := __layout({
+    vol: 8,
+    serial: 8,                              # the number of the last commit
+    root: 8, root_crc: 4,                   # where the tree begins
+    levels: 4,
+    next_file: 8,
+    files: 8, dirs: 8,
+    marks: 8,                               # STATE_...
+    owner: 8,                               # the first bytes of the filesystem's number
+    seed: 8,                                # for the hash of names
+    in_memory: 4,                           # it never gets to a disk
+    broken: 4,                              # a change stopped in the middle
+    refused: 8,                             # commits that the disk did not take, one after the other
+
+    # Blocks of the tree that are in memory.
+    lists: 8, mask: 8,
+    count: 8, changed: 8, most: 8,
+    newest: "Node", oldest: "Node",
+    spare: 8, spare_n: 8,                   # free blocks that were taken for the tree
+
+    # Which blocks are free: see fsfree.omg.
+    groups: 8, group_list: 8,
+    descs: 8, desc_blocks: 8, desc_a: 8, desc_b: 8,
+    desc_stale: 8,                          # for each block of them, a bit for each copy
+                                            # on the disk that is not like this one
+    desc_crcs: 8,                           # and the checksums of both copies
+    free: 8,                                # blocks
+    freed: 8,                               # and those that will be after the commit
+    loose: 8,                               # given to files, but not in the tree yet
+    loose_runs: 8,                          # and at most so many more items for them
+    unread: 8,                              # free in groups whose bits cannot be read
+    hint: 8,
+    bits_pages: 8
+})
+
+alloc tree_way         := 0               # the way that was gone last, for each level
+alloc tree_slots       := 0
+alloc tree_len         := 0               # the length of what tree_find has found
+alloc tree_error       := 0               # why the last call returned 0, or 0: it is not there
+
+proc way_node(l) { return Node(__peek64(tree_way + l * 8)) }
+proc way_slot(l) { return __peek64(tree_slots + l * 8) }
+proc way_set(l, n) { return __poke64(tree_way + l * 8, n) }
+proc way_set_slot(l, i) { return __poke64(tree_slots + l * 8, i) }
+
+proc item_of(page, i) { return Item(page + NODE_HEAD)[i] }
+proc child_of(page, i) { return Child(page + NODE_HEAD)[i] }
+
+# === Blocks in Memory =======================================================
+
+proc tree_list(t, block) {
+    return Tree(t).lists + ((block ^ __lsr(block, 11)) & Tree(t).mask) * 8
+}
+
+proc tree_known(t, block) {
+    alloc n := Node(__peek64(tree_list(t, block)))
+    loop n != 0 {
+        if n.block == block { return n }
+        n := n.next
+    }
+    return 0
+}
+
+proc node_enlist(t, n) {
+    n := Node(n)
+    alloc list := tree_list(t, n.block)
+    n.next := __peek64(list)
+    return __poke64(list, n)
+}
+
+proc node_unlist(t, n) {
+    n := Node(n)
+    alloc at := tree_list(t, n.block)
+    loop __peek64(at) != n { at := __peek64(at) + Node.next }
+    return __poke64(at, n.next)
+}
+
+proc node_first(t, n) {
+    t := Tree(t)
+    n := Node(n)
+    n.newer := 0
+    n.older := t.newest
+    if t.newest != 0 { t.newest.newer := n } else { t.oldest := n }
+    t.newest := n
+    return 0
+}
+
+proc node_out(t, n) {
+    t := Tree(t)
+    n := Node(n)
+    if n.newer != 0 { n.newer.older := n.older } else { t.newest := n.older }
+    if n.older != 0 { n.older.newer := n.newer } else { t.oldest := n.newer }
+    return 0
+}
+
+proc node_new(t, page, block, level) {
+    t := Tree(t)
+    alloc n := Node(kcalloc(__sizeof(Node)))
+    if n == 0 {
+        if spare_nodes == 0 { return 0 }
+        n := Node(spare_nodes)
+        spare_nodes := n.next
+        spare_nodes_n -= 1
+        n.next := 0
+    }
+    n.page := page
+    n.block := block
+    n.level := level
+    node_enlist(t, n)
+    node_first(t, n)
+    t.count += 1
+    if t.count > t.most and t.in_memory == 0 { fs_crowded := 1 }
+    return n
+}
+
+# A change must not stop in the middle because there is no memory. So there are always
+# some pages and Nodes for one that has begun, and some more, so that it can be taken back
+# when something else goes wrong.
+alloc SPARE_MOST       := 48
+alloc SPARE_LEAST      := 24
+
+alloc spare_pages      := 0               # each has the address of the next one
+alloc spare_pages_n    := 0
+alloc spare_nodes      := 0
+alloc spare_nodes_n    := 0
+
+# Before a change to a tree. Returns how many blocks of it can come into memory during
+# the change for sure.
+proc tree_prepare(t) {
+    loop spare_pages_n < SPARE_MOST {
+        alloc page := pmm_alloc_page()
+        if page != 0 {
+            __poke64(page, spare_pages)
+            spare_pages := page
+            spare_pages_n += 1
+        } elif of_shrink() == 0 {
+            if tree_trim(t, Tree(t).count >> 1) == 0 { break }
+        }
+    }
+    loop spare_nodes_n < SPARE_MOST {
+        alloc n := Node(kcalloc(__sizeof(Node)))
+        if n == 0 { break }
+        n.next := spare_nodes
+        spare_nodes := n
+        spare_nodes_n += 1
+    }
+    return min2(spare_pages_n, spare_nodes_n)
+}
+
+proc tree_page_new() {
+    alloc page := pmm_alloc_page()
+    if page == 0 and spare_pages != 0 {
+        page := spare_pages
+        spare_pages := __peek64(page)
+        spare_pages_n -= 1
+        __memset(page, 0, FS_BLOCK)
+    }
+    return page
+}
+
+proc node_forget(t, n) {
+    t := Tree(t)
+    n := Node(n)
+    node_unlist(t, n)
+    node_out(t, n)
+    if n.changed != 0 { t.changed -= 1 }
+    t.count -= 1
+    pmm_free_page(n.page)
+    return kfree(n)
+}
+
+# Let go of blocks that nobody has asked for lately. Not while somebody has a way.
+# Returns how many those were.
+proc tree_trim(t, keep) {
+    t := Tree(t)
+    alloc n := Node(t.oldest)
+    alloc left := t.count
+    alloc gone := t.count
+    loop left > 0 and t.count > keep {
+        alloc newer := n.newer
+        if n.changed == 0 {
+            node_forget(t, n)
+        } else {
+            node_out(t, n)                      # so that nobody looks at it again soon
+            node_first(t, n)
+        }
+        n := Node(newer)
+        left -= 1
+    }
+    return gone - t.count
+}
+
+# A block of the tree. `crc` and `level` are what the block above says of it. Returns 0
+# with tree_error if the disk does not have what it should.
+proc tree_node(t, block, crc, level) {
+    t := Tree(t)
+    alloc n := Node(tree_known(t, block))
+    if n != 0 {
+        if n.level != level {
+            tree_error := 0 - EIO
+            return 0
+        }
+        if t.newest != n {
+            node_out(t, n)
+            node_first(t, n)
+        }
+        return n
+    }
+    alloc page := tree_page_new()
+    if page == 0 {
+        tree_error := 0 - ENOMEM
+        return 0
+    }
+    alloc ok := fs_block_read(t.vol, block, 1, page)
+    if ok != 0 {
+        ok := node_is_right(t, page, block, crc, level)
+        if ok == 0 { fs_damaged(t.vol, "a block of the tree is not what was written there") }
+    }
+    if ok != 0 {
+        n := node_new(t, page, block, level)
+        if n != 0 { return n }
+        tree_error := 0 - ENOMEM
+    } else {
+        tree_error := 0 - EIO
+    }
+    pmm_free_page(page)
+    return 0
+}
+
+# Whether this is the block that was written there, and one that cannot lead anywhere
+# outside of itself: a disk may have been made by somebody who wants to do harm. That
+# every key is in the right block is up to tree_down and tree_next_leaf. So there is no
+# way through the tree that does not end.
+proc node_is_right(t, page, block, crc, level) {
+    t := Tree(t)
+    alloc h := Head(page)
+    if h.magic != NODE_MAGIC or h.crc != crc or h.block != block or h.level != level {
+        return 0
+    }
+    if h.owner != (t.owner & 0xFFFFFFFF) or h.serial > t.serial {
+        return 0
+    }
+    h.crc := 0
+    alloc sum := fs_sum(page, FS_BLOCK)
+    h.crc := crc
+    if sum != crc {
+        return 0
+    }
+    alloc n := h.count
+    alloc i := 0
+    if level != 0 {
+        if n == 0 or n > CHILDREN_MOST { return 0 }
+        loop i < n {
+            alloc c := Child(child_of(page, i))
+            if c.file < 0 or c.place < 0 or c.block <= 0 or c.block >= __peek64(t.vol + V_BLOCKS) or c.changed != 0 { return 0 }
+            if i > 1 {                              # the first key does not count
+                if key_before(child_of(page, i - 1), c.file, c.place) == 0 { return 0 }
+            }
+            i += 1
+        }
+        return 1
+    }
+    if n == 0 and t.levels != 1 {
+        return 0
+    }
+    if (n + 1) * ITEM_ROOM > NODE_ROOM + ITEM_ROOM or h.low < NODE_HEAD + n * ITEM_ROOM or h.low > FS_BLOCK {
+        return 0
+    }
+    alloc used := 0
+    loop i < n {
+        alloc it := Item(item_of(page, i))
+        if it.file < 0 or it.place < 0 or it.at < h.low or it.at + it.len > FS_BLOCK or it.len > ITEM_MAX { return 0 }
+        if i > 0 {
+            if key_before(item_of(page, i - 1), it.file, it.place) == 0 { return 0 }
+        }
+        used += it.len + ITEM_ROOM
+        i += 1
+    }
+    return h.free == NODE_ROOM - used
+}
+
+# === Finding ================================================================
+
+# Whether the key of an entry (of either kind) comes before this one.
+proc key_before(e, file, place) {
+    alloc f := __peek64(e)
+    return f < file or (f == file and __peek64(e + 8) < place)
+}
+
+# The first item of a leaf that is not before a key.
+proc leaf_slot(page, file, place) {
+    alloc low := 0
+    alloc high := Head(page).count
+    loop low < high {
+        alloc mid := (low + high) >> 1
+        if key_before(item_of(page, mid), file, place) != 0 { low := mid + 1 } else { high := mid }
+    }
+    return low
+}
+
+# Which block below has a key, if any does.
+proc child_slot(page, file, place) {
+    alloc low := 1
+    alloc high := Head(page).count
+    loop low < high {
+        alloc mid := (low + high) >> 1
+        alloc c := Child(child_of(page, mid))
+        if c.file < file or (c.file == file and c.place <= place) { low := mid + 1 } else { high := mid }
+    }
+    return low - 1
+}
+
+# Go to where a key is or would be. Returns 1, or 0 with tree_error.
+proc tree_down(t, file, place) {
+    t := Tree(t)
+    alloc l := t.levels - 1
+    alloc block := t.root
+    alloc crc := t.root_crc
+    tree_error := 0
+    if t.broken != 0 {
+        tree_error := 0 - EIO
+        return 0
+    }
+    # What the blocks above say of the keys in the leaf: they are not before the one of
+    # `low`, and before the one of `high`. 0 = nothing.
+    alloc low := Child(0)
+    alloc high := Child(0)
+    loop true {
+        alloc n := Node(tree_node(t, block, crc, l))
+        if n == 0 {
+            return 0
+        }
+        way_set(l, n)
+        if l == 0 {
+            way_set_slot(0, leaf_slot(n.page, file, place))
+            alloc many := Head(n.page).count
+            alloc ok := 1
+            if many != 0 {
+                if low != 0 { ok := key_before(item_of(n.page, 0), low.file, low.place) == 0 }
+                if high != 0 and ok { ok := key_before(item_of(n.page, many - 1), high.file, high.place) }
+            }
+            if ok != 0 { return 1 }
+            return tree_disorder(t)
+        }
+        alloc i := child_slot(n.page, file, place)
+        way_set_slot(l, i)
+        alloc c := Child(child_of(n.page, i))
+        if i > 0 {
+            if low == 0 { low := c } elif key_before(low, c.file, c.place) { low := c }
+        }
+        if i + 1 < Head(n.page).count {
+            alloc next := Child(child_of(n.page, i + 1))
+            if high == 0 { high := next } elif key_before(next, high.file, high.place) { high := next }
+        }
+        block := c.block
+        crc := c.crc
+        l -= 1
+    }
+    return 0
+}
+
+proc tree_disorder(t) {
+    fs_damaged(Tree(t).vol, "a block of the tree has keys that belong into another one")
+    tree_error := 0 - EIO
+    return 0
+}
+
+# The item that the way leads to, or 0 when that is the end of its leaf.
+proc tree_here() {
+    alloc page := Node(way_node(0)).page
+    if way_slot(0) >= Head(page).count {
+        return 0
+    }
+    return item_of(page, way_slot(0))
+}
+
+# The contents of the item with this key, with its length in tree_len. 0 if there is
+# none (tree_error is 0), or it cannot be read.
+proc tree_find(t, file, place) {
+    if tree_down(t, file, place) == 0 {
+        return 0
+    }
+    alloc it := Item(tree_here())
+    if it == 0 {
+        return 0
+    }
+    if it.file != file or it.place != place {
+        return 0
+    }
+    tree_len := it.len
+    return Node(way_node(0)).page + it.at
+}
+
+# Go to the first item that is not before a key, in whatever leaf. Returns it, or 0 at
+# the end of the tree or with tree_error.
+proc tree_seek(t, file, place) {
+    if tree_down(t, file, place) == 0 {
+        return 0
+    }
+    alloc it := tree_here()
+    if it != 0 {
+        return it
+    }
+    return tree_next_leaf(t)
+}
+
+# And the one after it.
+proc tree_step(t) {
+    way_set_slot(0, way_slot(0) + 1)
+    alloc it := tree_here()
+    if it != 0 {
+        return it
+    }
+    return tree_next_leaf(t)
+}
+
+proc tree_next_leaf(t) {
+    t := Tree(t)
+    alloc l := 1
+    loop l < t.levels and way_slot(l) + 1 >= Head(Node(way_node(l)).page).count { l += 1 }
+    if l >= t.levels {
+        return 0
+    }
+    alloc page := Node(way_node(0)).page
+    alloc last := Item(item_of(page, max2(Head(page).count - 1, 0)))
+    way_set_slot(l, way_slot(l) + 1)
+    loop l > 0 {
+        alloc c := Child(child_of(Node(way_node(l)).page, way_slot(l)))
+        alloc n := tree_node(t, c.block, c.crc, l - 1)
+        if n == 0 {
+            return 0
+        }
+        l -= 1
+        way_set(l, n)
+        way_set_slot(l, 0)
+    }
+    if key_before(last, Item(tree_here()).file, Item(tree_here()).place) == 0 {
+        return tree_disorder(t)
+    }
+    return tree_here()
+}
+
+# === Changing ===============================================================
+
+# A change could not be finished. What is in memory may not be a whole tree any more,
+# so nothing of it gets to the disk, which has everything as it was after the last commit.
+proc tree_break(t, why) {
+    t := Tree(t)
+    if t.broken == 0 {
+        t.broken := 1
+        fs_crowded := 1                         # fs_tidy makes something whole of it
+        __poke64(t.vol + V_READONLY, 1)
+        if fs_quiet == 0 {
+            ser_puts("[FS] A change could not be finished: ")
+            ser_puts(why)
+            ser_puts(". The disk keeps the files as they were a moment ago, and nothing more is written.\n")
+        }
+    }
+    tree_error := 0 - EIO
+    return 0
+}
+
+# Give up what is in memory, and go on from the last commit, for writing too: fs_tidy does
+# it, as soon as nobody is in the middle of anything.
+proc tree_go_back(t) {
+    t := Tree(t)
+    if t.broken == 0 { t.broken := 2 }
+    fs_crowded := 1
+    tree_error := 0 - EIO
+    return 0
+}
+
+# A block for the tree. They are taken several at a time, so that they are together.
+proc tree_block(t) {
+    t := Tree(t)
+    if t.in_memory != 0 {
+        t.spare += 1                            # any number that no other block has
+        return t.spare
+    }
+    if t.spare_n == 0 {
+        t.spare := free_run(t, 16)
+        if t.spare == 0 {
+            return 0
+        }
+        t.spare_n := fs_got
+    }
+    t.spare_n -= 1
+    t.spare += 1
+    return t.spare - 1
+}
+
+# Block l of the way is about to change: from now on it is another block. Returns 0 if
+# that did not work.
+proc node_own(t, l) {
+    t := Tree(t)
+    alloc n := Node(way_node(l))
+    if n.changed != 0 {
+        return 1
+    }
+    alloc was := n.block
+    alloc block := was
+    if t.in_memory == 0 {
+        block := tree_block(t)
+        if block == 0 { return tree_break(t, "there is no free block for the tree") }
+        node_unlist(t, n)
+        n.block := block
+        node_enlist(t, n)
+        free_later(t, was, 1)
+    }
+    n.changed := 1
+    t.changed += 1
+    alloc h := Head(n.page)
+    h.block := block
+    h.serial := t.serial + 1
+    if l == t.levels - 1 {
+        t.root := block
+    } else {
+        alloc c := Child(child_of(Node(way_node(l + 1)).page, way_slot(l + 1)))
+        c.block := block
+        c.changed := 1
+    }
+    return 1
+}
+
+# The same for all of the way, from the root down.
+proc tree_own(t) {
+    alloc l := Tree(t).levels - 1
+    loop l >= 0 {
+        if node_own(t, l) == 0 { return 0 }
+        l -= 1
+    }
+    return 1
+}
+
+# A new, empty block of the tree.
+proc node_make(t, level) {
+    t := Tree(t)
+    alloc page := tree_page_new()
+    alloc block := 0
+    if page != 0 { block := tree_block(t) }
+    alloc n := Node(0)
+    if block != 0 { n := Node(node_new(t, page, block, level)) }
+    if n == 0 {
+        if page != 0 { pmm_free_page(page) }
+        return tree_break(t, "there is no memory or no free block for the tree")
+    }
+    n.changed := 1
+    t.changed += 1
+    alloc h := Head(page)
+    __memset(page, 0, NODE_HEAD)
+    h.magic := NODE_MAGIC
+    h.block := block
+    h.serial := t.serial + 1
+    h.owner := t.owner
+    h.level := level
+    h.low := FS_BLOCK
+    h.free := NODE_ROOM
+    return n
+}
+
+# A block is not part of the tree any more.
+proc node_drop(t, n) {
+    t := Tree(t)
+    n := Node(n)
+    if t.in_memory == 0 {
+        if n.changed != 0 { free_now(t, n.block, 1) } else { free_later(t, n.block, 1) }
+    }
+    return node_forget(t, n)
+}
+
+# Move entries from number `at` on by n places. `size` is that of an entry.
+proc node_shift(page, at, n, size) {
+    alloc from := page + NODE_HEAD + at * size
+    alloc bytes := (Head(page).count - at) * size
+    if n > 0 {
+        alloc i := bytes - 8
+        loop i >= 0 {
+            __poke64(from + n * size + i, __peek64(from + i))
+            i -= 8
+        }
+    } elif bytes > 0 {
+        __memcpy(from + n * size, from, bytes)
+    }
+    return 0
+}
+
+# Put the contents of a leaf together, so that what is free is in one piece.
+proc leaf_squeeze(page) {
+    alloc h := Head(page)
+    alloc copy := tree_page
+    __memcpy(copy + h.low, page + h.low, FS_BLOCK - h.low)
+    alloc low := FS_BLOCK
+    alloc i := 0
+    loop i < h.count {
+        alloc it := Item(item_of(page, i))
+        low -= it.len
+        __memcpy(page + low, copy + it.at, it.len)
+        it.at := low
+        i += 1
+    }
+    h.low := low
+    return 0
+}
+
+alloc tree_page        := 0
+
+# Make an item number i in a leaf that has room for it. Returns where its contents go.
+proc leaf_insert(page, i, file, place, len) {
+    alloc h := Head(page)
+    if h.low - (NODE_HEAD + h.count * ITEM_ROOM) < len + ITEM_ROOM { leaf_squeeze(page) }
+    node_shift(page, i, 1, ITEM_ROOM)
+    h.count := h.count + 1
+    h.low := h.low - len
+    h.free := h.free - len - ITEM_ROOM
+    alloc it := Item(item_of(page, i))
+    it.file := file
+    it.place := place
+    it.at := h.low
+    it.len := len
+    __poke32(it + 20, 0)
+    return page + h.low
+}
+
+proc leaf_remove(page, i, n) {
+    alloc h := Head(page)
+    alloc k := i
+    loop k < i + n {
+        h.free := h.free + Item(item_of(page, k)).len + ITEM_ROOM
+        k += 1
+    }
+    node_shift(page, i + n, 0 - n, ITEM_ROOM)
+    h.count := h.count - n
+    if h.count == 0 { h.low := FS_BLOCK }
+    return 0
+}
+
+# Append n items of one leaf from number i on to another one.
+proc leaf_give(from, i, n, to) {
+    loop n > 0 {
+        alloc it := Item(item_of(from, i))
+        alloc at := leaf_insert(to, Head(to).count, it.file, it.place, it.len)
+        __memcpy(at, from + it.at, it.len)
+        i += 1
+        n -= 1
+    }
+    return 0
+}
+
+# Make an item with `len` bytes, or give the one that is there this length. Returns
+# where its contents go, which are any bytes at first, or 0 with tree_error.
+proc tree_put(t, file, place, len) {
+    t := Tree(t)
+    if tree_down(t, file, place) == 0 {
+        return 0
+    }
+    if tree_own(t) == 0 {
+        return 0
+    }
+    alloc it := Item(tree_here())
+    if it != 0 {
+        if it.file == file and it.place == place {
+            if it.len == len { return Node(way_node(0)).page + it.at }
+            leaf_remove(Node(way_node(0)).page, way_slot(0), 1)
+        }
+    }
+    if Head(Node(way_node(0)).page).free < len + ITEM_ROOM {
+        if leaf_split(t, file, place, len + ITEM_ROOM) == 0 { return 0 }
+    }
+    return leaf_insert(Node(way_node(0)).page, way_slot(0), file, place, len)
+}
+
+# Make two leaves of the one at the end of the way, so that an item of `need` bytes
+# fits in where the way leads to.
+proc leaf_split(t, file, place, need) {
+    alloc page := Node(way_node(0)).page
+    alloc h := Head(page)
+    alloc n := h.count
+    alloc at := way_slot(0)
+    alloc all := NODE_ROOM - h.free + need
+    # How many items stay, and whether the new one goes with them.
+    alloc keep := n
+    alloc stays := 0
+    if at < n {
+        alloc best := all + 1
+        alloc left := 0
+        alloc k := 0
+        loop k <= n {
+            alloc side := 0
+            loop side < 2 {
+                alloc a := left + side * need
+                alloc b := all - a
+                if a > 0 and b > 0 and a <= NODE_ROOM and b <= NODE_ROOM and ((side == 1 and at <= k) or (side == 0 and at >= k)) {
+                    if max2(a, b) < best {
+                        best := max2(a, b)
+                        keep := k
+                        stays := side
+                    }
+                }
+                side += 1
+            }
+            if k < n { left += Item(item_of(page, k)).len + ITEM_ROOM }
+            k += 1
+        }
+    }
+    alloc right := Node(node_make(t, 0))
+    if right == 0 {
+        return 0
+    }
+    leaf_give(page, keep, n - keep, right.page)
+    alloc first_file := file
+    alloc first_place := place
+    if keep < n and (stays != 0 or at > keep) {
+        first_file := Item(item_of(page, keep)).file
+        first_place := Item(item_of(page, keep)).place
+    }
+    if keep < n { leaf_remove(page, keep, n - keep) }
+    if child_add(t, 1, right, first_file, first_place) == 0 {
+        return 0
+    }
+    if stays == 0 {
+        way_set(0, right)
+        way_set_slot(0, at - keep)
+        way_set_slot(1, way_slot(1) + 1)
+    }
+    return 1
+}
+
+# Block n of level l - 1 comes right after the one that the way goes through.
+proc child_add(t, l, n, file, place) {
+    t := Tree(t)
+    n := Node(n)
+    if l == t.levels {
+        # That was the root. The new one has it as its only block at first.
+        if l == TREE_LEVELS { return tree_break(t, "the tree is too high") }
+        alloc root := Node(node_make(t, l))
+        if root == 0 {
+            return 0
+        }
+        alloc c := Child(child_of(root.page, 0))
+        c.file := 0
+        c.place := 0
+        c.block := t.root
+        c.crc := 0
+        c.changed := 1
+        alloc top := Head(root.page)
+        top.count := 1
+        t.root := root.block
+        t.levels := l + 1
+        way_set(l, root)
+        way_set_slot(l, 0)
+    }
+    if Head(Node(way_node(l)).page).count == CHILDREN_MOST {
+        if above_split(t, l) == 0 { return 0 }
+    }
+    alloc page := Node(way_node(l)).page
+    alloc i := way_slot(l) + 1
+    node_shift(page, i, 1, CHILD_ROOM)
+    alloc h := Head(page)
+    h.count := h.count + 1
+    alloc c := Child(child_of(page, i))
+    c.file := file
+    c.place := place
+    c.block := n.block
+    c.crc := 0
+    c.changed := 1
+    return 1
+}
+
+# Make two blocks of the one at level l of the way.
+proc above_split(t, l) {
+    alloc page := Node(way_node(l)).page
+    alloc h := Head(page)
+    alloc keep := h.count >> 1
+    if way_slot(l) == h.count - 1 { keep := h.count - 8 }      # what grows does so at its end
+    alloc right := Node(node_make(t, l))
+    if right == 0 {
+        return 0
+    }
+    alloc n := h.count - keep
+    __memcpy(child_of(right.page, 0), child_of(page, keep), n * CHILD_ROOM)
+    alloc other := Head(right.page)
+    other.count := n
+    h.count := keep
+    if child_add(t, l + 1, right, Child(child_of(right.page, 0)).file, Child(child_of(right.page, 0)).place) == 0 {
+        return 0
+    }
+    if way_slot(l) >= keep {
+        way_set(l, right)
+        way_set_slot(l, way_slot(l) - keep)
+        way_set_slot(l + 1, way_slot(l + 1) + 1)
+    }
+    return 1
+}
+
+# Remove the item with this key. Returns 1, or 0 when there is none, or with tree_error.
+proc tree_remove(t, file, place) {
+    if tree_find(t, file, place) == 0 {
+        return 0
+    }
+    return tree_remove_here(t, 1)
+}
+
+# Remove n items of one leaf, the first of which is where the way leads to. The way
+# leads nowhere after that.
+proc tree_remove_here(t, n) {
+    if tree_own(t) == 0 {
+        return 0
+    }
+    leaf_remove(Node(way_node(0)).page, way_slot(0), n)
+    return tree_thin(t, 0)
+}
+
+# Something was removed from level l of the way: if there is little left, put it together
+# with the block beside it.
+proc tree_thin(t, l) {
+    t := Tree(t)
+    alloc n := Node(way_node(l))
+    alloc h := Head(n.page)
+    if l == t.levels - 1 {
+        # The root goes when there is only one block below it.
+        loop t.levels > 1 and h.count == 1 {
+            alloc c := Child(child_of(n.page, 0))
+            t.root := c.block
+            t.root_crc := c.crc
+            t.levels -= 1
+            node_drop(t, n)
+            n := Node(tree_node(t, t.root, t.root_crc, t.levels - 1))
+            if n == 0 { return tree_break(t, "a block of the tree cannot be read") }
+            h := Head(n.page)
+        }
+        return 1
+    }
+    if h.count == 0 {
+        node_drop(t, n)
+        child_remove(t, l + 1, way_slot(l + 1))
+        return tree_thin(t, l + 1)
+    }
+    alloc used := node_used(n, l)
+    if used * 4 > NODE_ROOM {
+        return 1
+    }
+    alloc above := Node(way_node(l + 1)).page
+    alloc i := way_slot(l + 1)
+    if i + 1 < Head(above).count {
+        alloc c := Child(child_of(above, i + 1))
+        alloc other := Node(tree_node(t, c.block, c.crc, l))
+        if other == n { return tree_break(t, "a block of the tree is in there twice") }
+        if other != 0 {
+            if node_used(other, l) + used <= NODE_ROOM * 3 // 4 {
+                node_join(n.page, other.page, l, c)
+                node_drop(t, other)
+                child_remove(t, l + 1, i + 1)
+                return tree_thin(t, l + 1)
+            }
+        }
+    } elif i > 0 {
+        alloc c := Child(child_of(above, i - 1))
+        alloc other := Node(tree_node(t, c.block, c.crc, l))
+        if other == n { return tree_break(t, "a block of the tree is in there twice") }
+        if other != 0 {
+            if node_used(other, l) + used <= NODE_ROOM * 3 // 4 {
+                way_set(l, other)
+                way_set_slot(l + 1, i - 1)
+                if node_own(t, l) == 0 { return 0 }
+                node_join(other.page, n.page, l, child_of(above, i))
+                node_drop(t, n)
+                child_remove(t, l + 1, i)
+                return tree_thin(t, l + 1)
+            }
+        }
+    }
+    tree_error := 0                             # if the other one cannot be read, it stays
+    return 1
+}
+
+# How much of a block is in use, of NODE_ROOM.
+proc node_used(n, l) {
+    alloc h := Head(Node(n).page)
+    if l == 0 { return NODE_ROOM - h.free }
+    return h.count * (NODE_ROOM // CHILDREN_MOST)
+}
+
+# Append what is in `from` to the block before it. `c` is what the block above says of
+# `from`: its key is not after anything in there, which the first one in it may be.
+proc node_join(to, from, l, c) {
+    alloc h := Head(to)
+    alloc n := Head(from).count
+    if l == 0 {
+        return leaf_give(from, 0, n, to)
+    }
+    alloc at := Child(child_of(to, h.count))
+    __memcpy(at, child_of(from, 0), n * CHILD_ROOM)
+    at.file := Child(c).file
+    at.place := Child(c).place
+    h.count := h.count + n
+    return 0
+}
+
+proc child_remove(t, l, i) {
+    alloc page := Node(way_node(l)).page
+    alloc h := Head(page)
+    node_shift(page, i + 1, -1, CHILD_ROOM)
+    h.count := h.count - 1
+    return 0
+}
+
+# How many free blocks a change needs, when it touches n items: for each of them the
+# leaf and what is above it, and as many again as there are levels when blocks have to be
+# split.
+proc tree_needs(t, n) {
+    return (n + 1) * Tree(t).levels + 1
+}
+
+# === Commit =================================================================
+
+# Give block n and all changed ones below it their checksums, and put them in a list
+# (Node.after) from seal_first to seal_last. Returns how many that are, or -1 if it is not
+# possible. There may be no memory left, so nothing here takes any.
+alloc seal_first       := 0
+alloc seal_last        := 0
+
+proc tree_seal(t, n) {
+    n := Node(n)
+    alloc h := Head(n.page)
+    alloc many := 1
+    if n.level != 0 {
+        alloc i := 0
+        loop i < h.count {
+            alloc c := Child(child_of(n.page, i))
+            if c.changed != 0 {
+                alloc below := Node(tree_known(t, c.block))
+                if below == 0 { return -1 }
+                if below.level != n.level - 1 { return -1 }
+                alloc more := tree_seal(t, below)
+                if more < 0 { return -1 }
+                many += more
+                c.crc := Head(below.page).crc
+                c.changed := 0
+            }
+            i += 1
+        }
+    }
+    h.crc := 0
+    h.crc := fs_sum(n.page, FS_BLOCK)
+    alloc last := Node(seal_last)
+    if last == 0 { seal_first := n } else { last.after := n }
+    seal_last := n
+    n.after := 0
+    return many
+}
+
+# Write all blocks of the tree that have changed. Returns 0 or an error.
+proc tree_write(t) {
+    t := Tree(t)
+    if t.changed == 0 {
+        return 0
+    }
+    alloc root := Node(tree_known(t, t.root))
+    alloc many := -1
+    seal_first := 0
+    seal_last := 0
+    if root != 0 { many := tree_seal(t, root) }
+    if many != t.changed {
+        tree_break(t, "the tree in memory is not whole")
+        return 0 - EIO
+    }
+    t.root_crc := Head(root.page).crc
+    alloc buf := __peek64(t.vol + V_BUF)
+    alloc n := Node(nodes_sort(seal_first))
+    loop n != 0 {
+        alloc first := n.block
+        alloc run := 0
+        loop n != 0 and run < FS_BOUNCE {
+            if n.block != first + run { break }
+            __memcpy(buf + run * FS_BLOCK, n.page, FS_BLOCK)
+            run += 1
+            n := n.after
+        }
+        if fs_block_write(t.vol, first, run, buf) == 0 {
+            return 0 - EIO
+        }
+    }
+    return 0
+}
+
+# Sort such a list by where the blocks go: pairs first, then fours, and so on. Returns
+# the first one.
+proc nodes_sort(list) {
+    alloc size := 1
+    loop true {
+        alloc a := Node(list)
+        alloc last := Node(0)
+        alloc merges := 0
+        list := 0
+        loop a != 0 {
+            merges += 1
+            alloc b := Node(a)
+            alloc na := 0
+            loop na < size and b != 0 {
+                na += 1
+                b := b.after
+            }
+            alloc nb := size
+            loop na > 0 or (nb > 0 and b != 0) {
+                alloc from_a := nb == 0 or b == 0
+                if from_a == 0 and na > 0 { from_a := a.block < b.block }
+                alloc one := Node(a)
+                if from_a {
+                    a := a.after
+                    na -= 1
+                } else {
+                    one := b
+                    b := b.after
+                    nb -= 1
+                }
+                if last == 0 { list := one } else { last.after := one }
+                last := one
+            }
+            a := b
+        }
+        if last != 0 { last.after := 0 }
+        if merges <= 1 { return list }
+        size := size * 2
+    }
+    return 0
+}
+
+# What says where everything is.
+alloc State := __layout({
+    magic: 8,
+    serial: 8,
+    owner: 8,
+    root: 8, root_crc: 4, levels: 4,
+    next_file: 8,
+    free: 8, files: 8, dirs: 8,
+    when: 8,
+    marks: 8,
+    _: [1, 424],
+    desc_crcs: [4, 895],
+    crc: 4
+}, 4096)
+
+alloc STATE_MAGIC      := 0x45544154_53474D4F         # "OMGSTATE"
+alloc STATE_CHECK      := 1                           # a mark: something was damaged
+
+# Make everything so far permanent. Returns 0 or an error. After an error nobody knows
+# what of it is on the disk, except that it still has the last commit.
+proc tree_commit(t) {
+    t := Tree(t)
+    if t.in_memory != 0 {
+        return 0
+    }
+    if t.broken != 0 {
+        return 0 - EIO
+    }
+    if t.spare_n != 0 {
+        free_now(t, t.spare, t.spare_n)
+        t.spare_n := 0
+    }
+    alloc copy := (t.serial + 1) & 1
+    alloc r := tree_write(t)
+    if r == 0 { r := free_write(t, copy) }
+    # All of that has to be there before the state says that it is.
+    if r == 0 and fs_block_flush(t.vol) == 0 { r := 0 - EIO }
+    if r == 0 {
+        alloc s := State(__peek64(t.vol + V_PAGE))
+        __memset(s, 0, FS_BLOCK)
+        s.magic := STATE_MAGIC
+        s.serial := t.serial + 1
+        s.owner := t.owner
+        s.root := t.root
+        s.root_crc := t.root_crc
+        s.levels := t.levels
+        s.next_file := t.next_file
+        s.free := t.free + t.freed + t.loose + t.unread
+        s.files := t.files
+        s.dirs := t.dirs
+        s.when := time_now()
+        s.marks := t.marks
+        alloc i := 0
+        loop i < t.desc_blocks {
+            s.desc_crcs[i] := __peek32(t.desc_crcs + i * 8 + copy * 4)
+            i += 1
+        }
+        s.crc := fs_sum(s, FS_BLOCK)
+        if fs_block_write(t.vol, 1 + copy, 1, s) == 0 or fs_block_flush(t.vol) == 0 { r := 0 - EIO }
+    }
+    if r != 0 {
+        return r
+    }
+    t.serial += 1
+    free_done(t)
+    alloc n := Node(t.newest)
+    loop n != 0 and t.changed != 0 {
+        if n.changed != 0 {
+            n.changed := 0
+            t.changed -= 1
+        }
+        n := n.older
+    }
+    return 0
+}
+
+# === Opening ================================================================
+
+# An empty object for the tree of volume v. Returns 0 if there is no memory.
+proc tree_new(v, groups, desc_blocks) {
+    if tree_way == 0 {
+        tree_way := kcalloc(TREE_LEVELS * 8)
+        tree_slots := kcalloc(TREE_LEVELS * 8)
+        tree_page := pmm_alloc_page()
+        if tree_way == 0 or tree_slots == 0 or tree_page == 0 { return 0 }
+    }
+    alloc t := Tree(kcalloc(__sizeof(Tree)))
+    if t == 0 {
+        return 0
+    }
+    t.vol := v
+    t.most := max2(pmm_total_pages >> 6, 64)
+    alloc lists := 64
+    loop lists < t.most { lists := lists * 2 }
+    t.mask := lists - 1
+    t.lists := kcalloc(lists * 8)
+    t.groups := groups
+    t.desc_blocks := desc_blocks
+    if t.lists == 0 or free_open(t) == 0 {
+        tree_close(t)
+        return 0
+    }
+    return t
+}
+
+proc tree_close(t) {
+    if t == 0 {
+        return 0
+    }
+    t := Tree(t)
+    loop t.newest != 0 { node_forget(t, t.newest) }
+    free_close(t)
+    kfree(t.lists)
+    return kfree(t)
+}
+
+# A state from the disk, at `s`. Returns its number, or -1 if it is not whole.
+proc state_is_whole(t, s) {
+    t := Tree(t)
+    s := State(s)
+    alloc crc := s.crc
+    s.crc := 0
+    alloc sum := fs_sum(s, FS_BLOCK)
+    s.crc := crc
+    if sum != crc or s.magic != STATE_MAGIC or s.owner != t.owner or s.serial <= 0 or s.levels == 0 or s.levels > TREE_LEVELS {
+        return -1
+    }
+    if s.next_file < 16 or s.next_file >= NODE_MASK {
+        return -1
+    }
+    return s.serial
+}
+
+# Take over what the state in block 1 + copy says. Returns 1, or 0 if it leads to
+# something that is not whole.
+proc tree_open(t, copy) {
+    t := Tree(t)
+    alloc s := State(__peek64(t.vol + V_PAGE))
+    if fs_block_read(t.vol, 1 + copy, 1, s) == 0 {
+        return 0
+    }
+    if state_is_whole(t, s) < 0 {
+        return 0
+    }
+    t.serial := s.serial
+    t.root := s.root
+    t.root_crc := s.root_crc
+    t.levels := s.levels
+    t.next_file := s.next_file
+    t.files := s.files
+    t.dirs := s.dirs
+    t.marks := s.marks
+    alloc first := t.desc_a
+    if copy != 0 { first := t.desc_b }
+    alloc i := 0
+    loop i < t.desc_blocks {
+        alloc at := t.descs + i * FS_BLOCK
+        alloc want := s.desc_crcs[i]
+        if fs_block_read(t.vol, first + i, 1, at) == 0 { return 0 }
+        if fs_sum(at, FS_BLOCK) != want { return 0 }
+        __poke32(t.desc_crcs + i * 8 + copy * 4, want)
+        __poke8(t.desc_stale + i, 2 >> copy)    # nothing is known about the other copy
+        i += 1
+    }
+    t.hint := 0
+    free_counts(t)
+    return tree_node(t, t.root, t.root_crc, t.levels - 1) != 0
+}

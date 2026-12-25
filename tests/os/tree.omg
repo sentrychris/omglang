@@ -1,0 +1,521 @@
+# The tree of OMGFS 3 (fsfree.omg, fstree.omg) as a Linux program, for tests/os.sh, which
+# puts it behind that code. The disk is memory, and what the tree should have is in a
+# table beside it.
+#
+#   tree random <seed> <changes> <blocks>   change items by chance, commit now and then, and
+#                                           lose the power now and then
+#   tree speed <items>                      how long it takes to make and to find them
+
+# === The Volume =============================================================
+
+alloc FS_BLOCK         := 4096
+alloc NODE_MASK        := 0xFFFFFFFFFFFF
+alloc FS_BOUNCE        := 32
+alloc EIO              := 5
+alloc ENOMEM           := 12
+alloc V_BLOCKS         := 8
+alloc V_READONLY       := 112
+alloc V_BUF            := 128
+alloc V_PAGE           := 136
+alloc V_STORE          := 384
+alloc fs_got           := 0
+alloc vol              := 0
+alloc disk             := 0
+alloc blocks           := 0
+alloc damaged          := 0
+alloc fs_crowded       := 0
+alloc fs_quiet         := 0
+
+proc time_now() { return clock_unix() }
+proc shm_take_run(store, block, n) { return n }
+proc shm_give_run(store, block, n) { return 0 }
+proc of_shrink() { return 0 }
+
+proc fs_damaged(v, what) {
+    damaged += 1
+    put("damaged: ")
+    put(what)
+    return put_char(10)
+}
+
+proc fs_block_read(v, block, n, buf) {
+    if block < 0 or block + n > blocks { return 0 }
+    __memcpy(buf, disk + block * FS_BLOCK, n * FS_BLOCK)
+    return 1
+}
+
+# Writes since the last flush may be lost: what was there before is kept.
+alloc old_n            := 0
+alloc old_blocks       := 0
+alloc old_pages        := 0
+alloc OLD_MOST         := 65536
+alloc writes           := 0
+alloc cut_at           := -1              # the power goes at this write
+
+proc fs_block_write(v, block, n, buf) {
+    if block <= 0 or block + n > blocks { die("a write outside of the disk") }
+    alloc i := 0
+    loop i < n {
+        if writes == cut_at { return 0 }
+        writes += 1
+        if old_n == OLD_MOST { die("too many writes without a flush") }
+        __poke64(old_blocks + old_n * 8, block + i)
+        __memcpy(old_pages + old_n * FS_BLOCK, disk + (block + i) * FS_BLOCK, FS_BLOCK)
+        old_n += 1
+        __memcpy(disk + (block + i) * FS_BLOCK, buf + i * FS_BLOCK, FS_BLOCK)
+        i += 1
+    }
+    return 1
+}
+
+proc fs_block_flush(v) {
+    if writes == cut_at { return 0 }
+    old_n := 0
+    return 1
+}
+
+# The power is gone: of the writes that were not flushed some are there, some not, and
+# some half.
+proc power_goes() {
+    loop old_n > 0 {
+        old_n -= 1
+        alloc to := disk + __peek64(old_blocks + old_n * 8) * FS_BLOCK
+        alloc what := random(4)
+        if what == 0 { __memcpy(to, old_pages + old_n * FS_BLOCK, FS_BLOCK) }
+        if what == 1 { __memcpy(to, old_pages + old_n * FS_BLOCK, 512 * (1 + random(7))) }
+    }
+    return 0
+}
+
+alloc seed             := 1
+
+proc random(n) {
+    seed := seed ^ (seed << 13)
+    seed := seed ^ __lsr(seed, 7)
+    seed := seed ^ (seed << 17)
+    return __umod(seed, n)
+}
+
+# === Contents of Files ======================================================
+#
+# Blocks that are given to files (loose_run), and which the tree knows about then
+# (loose_keep) or does not need (loose_free, free_later).
+
+alloc RUNS             := 200
+alloc LOOSE            := 1
+alloc KEPT             := 2
+alloc Run := __layout({ block: 8, n: 8, state: 8 })
+
+alloc runs             := 0
+alloc runs_disk        := 0               # after the last commit
+alloc runs_try         := 0
+
+# After a commit only those are left that the tree knows.
+proc runs_copy(to, from) {
+    __memcpy(to, from, RUNS * __sizeof(Run))
+    alloc i := 0
+    loop i < RUNS {
+        alloc run := Run(to)[i]
+        if run.state == LOOSE { run.state := 0 }
+        i += 1
+    }
+    return 0
+}
+
+proc change_run(t) {
+    alloc run := Run(runs)[random(RUNS)]
+    if run.state == 0 {
+        if Tree(t).free < 1000 { return 0 }
+        run.block := loose_run(t, 1 + random(32))
+        run.n := fs_got
+        if run.block == 0 { wrong("there are no blocks for a file", Tree(t).free) }
+        run.state := LOOSE
+    } elif run.state == KEPT {
+        free_later(t, run.block, run.n)
+        run.state := 0
+    } elif random(3) == 0 {
+        loose_free(t, run.block, run.n)
+        run.state := 0
+    } else {
+        loose_keep(t, run.block, run.n)
+        run.state := KEPT
+    }
+    return 0
+}
+
+# === Making One =============================================================
+
+alloc DESC_AT          := 16
+
+proc make_disk() {
+    alloc t := Tree(new_tree())
+    t.levels := 1
+    free_all(t)
+    t.next_file := 16
+    alloc root := Node(node_make(t, 0))
+    t.root := root.block
+    if tree_commit(t) != 0 { die("the first commit") }
+    return t
+}
+
+proc new_tree() {
+    alloc groups := (blocks + GROUP_BLOCKS - 1) >> GROUP_SHIFT
+    alloc n := (groups + 511) >> 9
+    alloc t := Tree(tree_new(vol, groups, n))
+    if t == 0 { die("no memory for a tree") }
+    t.owner := 0x1234567
+    t.desc_a := DESC_AT
+    t.desc_b := DESC_AT + n
+    t.most := 64
+    return t
+}
+
+# What the kernel does when it mounts: the newer state, or the older one if that is not
+# whole.
+proc open_disk() {
+    alloc t := Tree(new_tree())
+    alloc best := -1
+    alloc copy := 0
+    alloc c := 0
+    loop c < 2 {
+        fs_block_read(vol, 1 + c, 1, __peek64(vol + V_PAGE))
+        alloc serial := state_is_whole(t, __peek64(vol + V_PAGE))
+        if serial > best {
+            best := serial
+            copy := c
+        }
+        c += 1
+    }
+    if best < 0 { die("there is no state on the disk") }
+    if tree_open(t, copy) == 0 { die("the newest state leads to something that is not whole") }
+    return t
+}
+
+# === The Model ==============================================================
+#
+# Every key that can be is a number from 0 to KEYS - 1. For each the model has the length
+# of its item plus 1, or 0 when there is none, and what the contents are made from.
+
+alloc KEYS             := 40000
+alloc model            := 0
+alloc model_disk       := 0               # as it was at the last commit
+alloc model_try        := 0               # and at the one that was cut off
+
+proc key_file(k) { return k // 100 * 7 }
+proc key_place(k) { return ((1 + k % 5) << 56) | (k % 100 * 1000) }
+
+proc fill(at, len, from) {
+    alloc i := 0
+    loop i < len {
+        __poke8(at + i, from + i * 7)
+        i += 1
+    }
+    return 0
+}
+
+proc is_filled(at, len, from) {
+    alloc i := 0
+    loop i < len {
+        if __peek8(at + i) != ((from + i * 7) & 255) { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+proc wrong(what, k) {
+    put("WRONG: ")
+    put(what)
+    put(", key ")
+    put_int(k)
+    die("")
+    return 0
+}
+
+proc check_key(t, k) {
+    alloc m := __peek64(model + k * 8)
+    alloc at := tree_find(t, key_file(k), key_place(k))
+    if at == 0 {
+        if tree_error != 0 or m != 0 { wrong("an item is not there", k) }
+        return 0
+    }
+    if m == 0 { wrong("an item is there that should not be", k) }
+    if tree_len != (m & 0xFFFF) - 1 { wrong("the length of an item", k) }
+    if is_filled(at, tree_len, m >> 16) == 0 { wrong("what is in an item", k) }
+    return 0
+}
+
+# All of the tree against all of the model.
+proc check_all(t) {
+    alloc it := Item(tree_seek(t, 0, 0))
+    alloc k := 0
+    alloc order := 0
+    loop order < KEYS {
+        k := in_order(order)
+        alloc m := __peek64(model + k * 8)
+        if m != 0 {
+            if it == 0 { wrong("the tree ends too early", k) }
+            if it.file != key_file(k) or it.place != key_place(k) { wrong("the next item is another one", k) }
+            alloc page := Node(way_node(0)).page
+            if it.len != (m & 0xFFFF) - 1 { wrong("the length of an item", k) }
+            if is_filled(page + it.at, it.len, m >> 16) == 0 { wrong("what is in an item", k) }
+            it := Item(tree_step(t))
+        }
+        order += 1
+    }
+    if it != 0 { wrong("there is more in the tree", it.file) }
+    return check_blocks(t)
+}
+
+# Keys of one file are sorted by kind first.
+proc in_order(i) {
+    alloc rest := i % 100
+    return i - rest + rest // 20 + rest % 20 * 5
+}
+
+# Every block of the tree is in use, and no other one is.
+alloc used             := 0
+
+proc check_blocks(t) {
+    t := Tree(t)
+    __memset(used, 0, blocks)
+    __poke8(used + blocks - 1, 1)               # the copy of the superblock
+    check_node(t, t.root, t.root_crc, t.levels - 1)
+    alloc r := 0
+    alloc loose := 0
+    loop r < RUNS {
+        alloc run := Run(runs)[r]
+        if run.state != 0 { __memset(used + run.block, 1, run.n) }
+        if run.state == LOOSE { loose += run.n }
+        r += 1
+    }
+    if loose != t.loose { wrong("how many blocks the tree does not know", t.loose) }
+    alloc g := 0
+    alloc free := 0
+    loop g < t.groups {
+        alloc first := 2
+        if g == 0 { first := DESC_AT + 2 * t.desc_blocks + 2 }
+        alloc i := 0
+        alloc bits := free_bits(t, g)
+        alloc freed := Group(t.group_list)[g].freed
+        alloc here := 0
+        loop i < GROUP_BLOCKS {
+            alloc b := g * GROUP_BLOCKS + i
+            alloc bit := (__peek8(bits + (i >> 3)) >> (i & 7)) & 1
+            alloc want := i < first or b >= blocks
+            if b < blocks { want := want | __peek8(used + b) }
+            if b >= t.spare and b < t.spare + t.spare_n { want := 1 }
+            if freed != 0 { want := want | ((__peek8(freed + (i >> 3)) >> (i & 7)) & 1) }
+            if bit != want { wrong("whether a block is in use", b) }
+            here += bit == 0
+            i += 1
+        }
+        if here != Group(t.group_list)[g].free { wrong("how many blocks of a group are free", here) }
+        free += here
+        g += 1
+    }
+    if free != t.free { wrong("how many blocks are free", free) }
+    return 0
+}
+
+proc check_node(t, block, crc, level) {
+    alloc n := Node(tree_node(t, block, crc, level))
+    if n == 0 { wrong("a block of the tree", block) }
+    if __peek8(used + block) != 0 { wrong("a block is in the tree twice", block) }
+    __poke8(used + block, 1)
+    alloc count := Head(n.page).count
+    if count == 0 and block != Tree(t).root { wrong("an empty block", block) }
+    if level == 0 {
+        return 0
+    }
+    alloc page := n.page
+    alloc i := 0
+    loop i < count {
+        alloc c := Child(child_of(page, i))
+        check_node(t, c.block, c.crc, level - 1)
+        i += 1
+    }
+    return 0
+}
+
+# === Changes ================================================================
+
+proc change(t, most) {
+    alloc k := random(KEYS)
+    alloc what := random(10)
+    if what < most {
+        alloc len := random(60)
+        if random(8) == 0 { len := random(ITEM_MAX + 1) }
+        if random(40) == 0 { len := ITEM_MAX }
+        alloc from := random(1 << 30)
+        alloc at := tree_put(t, key_file(k), key_place(k), len)
+        if at == 0 { wrong("an item cannot be made", tree_error) }
+        fill(at, len, from)
+        __poke64(model + k * 8, from << 16 | (len + 1))
+    } else {
+        # Some at once, as when a file goes.
+        alloc n := 1
+        if random(4) == 0 { n := random(100) }
+        loop n > 0 and k < KEYS {
+            alloc r := tree_remove(t, key_file(k), key_place(k))
+            if r != (__peek64(model + k * 8) != 0) or tree_error != 0 { wrong("removing an item", k) }
+            __poke64(model + k * 8, 0)
+            k += 1
+            n -= 1
+        }
+    }
+    return check_key(t, random(KEYS))
+}
+
+proc run_random(changes) {
+    model := sys_mmap(KEYS * 8, -1, 0x22)
+    model_disk := sys_mmap(KEYS * 8, -1, 0x22)
+    model_try := sys_mmap(KEYS * 8, -1, 0x22)
+    used := sys_mmap(blocks, -1, 0x22)
+    runs := sys_mmap(RUNS * __sizeof(Run), -1, 0x22)
+    runs_disk := sys_mmap(RUNS * __sizeof(Run), -1, 0x22)
+    runs_try := sys_mmap(RUNS * __sizeof(Run), -1, 0x22)
+    alloc t := Tree(make_disk())
+    alloc i := 0
+    alloc cuts := 0
+    alloc kept := 0
+    alloc commits := 0
+    alloc phase := 7
+    alloc high := 0
+    loop i < changes {
+        if random(2000) == 0 { phase := 2 + random(8) }
+        if t.free < 400 { phase := 2 }
+        if t.free < 200 { commits += save(t) }
+        change(t, phase)
+        if random(4) == 0 { change_run(t) }
+        if t.levels > high { high := t.levels }
+        if random(50) == 0 { tree_trim(t, 20) }
+        if random(300) == 0 { commits += save(t) }
+        if random(3000) == 0 { check_all(t) }
+        if random(1500) == 0 {
+            # The power goes, in half of the cases in the middle of a commit.
+            __memcpy(model_try, model, KEYS * 8)
+            runs_copy(runs_try, runs)
+            if random(2) == 0 {
+                cut_at := writes + random(t.changed + 6)
+                tree_commit(t)
+                cut_at := -1
+            }
+            alloc serial := t.serial
+            power_goes()
+            tree_close(t)
+            t := Tree(open_disk())
+            __memcpy(model, model_disk, KEYS * 8)
+            runs_copy(runs, runs_disk)
+            if t.serial != last_serial {
+                if t.serial != last_serial + 1 { wrong("the number of the commit", t.serial) }
+                __memcpy(model, model_try, KEYS * 8)
+                __memcpy(model_disk, model_try, KEYS * 8)
+                runs_copy(runs, runs_try)
+                runs_copy(runs_disk, runs_try)
+                last_serial := t.serial
+                kept += 1
+            }
+            check_all(t)
+            cuts += 1
+        }
+        i += 1
+    }
+    check_all(t)
+    tree_close(t)
+    if heap_out != heap0 or pages_out != pages1 { wrong("memory is left over", pages_out - pages1) }
+    if damaged != 0 { wrong("something was damaged", damaged) }
+    put_int(commits)
+    put(" commits, ")
+    put_int(cuts)
+    put(" times without power, ")
+    put_int(high)
+    put(" levels, everything is there\n")
+    return 0
+}
+
+alloc last_serial      := 1
+alloc heap0            := 0
+alloc pages1           := 0
+
+proc save(t) {
+    if tree_commit(t) != 0 { wrong("a commit", Tree(t).serial) }
+    last_serial := Tree(t).serial
+    __memcpy(model_disk, model, KEYS * 8)
+    runs_copy(runs_disk, runs)
+    return 1
+}
+
+proc run_speed(items) {
+    alloc t := Tree(make_disk())
+    t.most := 1 << 20
+    alloc round := 0
+    loop round < 3 {
+        alloc from := __rdtsc()
+        alloc i := 0
+        loop i < items {
+            # Like files that are made one after the other in directories, by hash.
+            alloc file := i
+            if round == 1 { file := __umod(i * 0x9E3779B1, items) }
+            alloc at := 0
+            if round == 0 { at := tree_put(t, file, 1 << 56, 144) } else { at := tree_find(t, file, 1 << 56) }
+            if at == 0 { die("an item is not there") }
+            if round == 0 { __memset(at, i, 144) }
+            i += 1
+        }
+        put_int((__rdtsc() - from) // items)
+        put(" cycles for one item, ")
+        i := __rdtsc()
+        if tree_commit(t) != 0 { die("a commit") }
+        put_int((__rdtsc() - i) // items)
+        put(" for its part of the commit\n")
+        round += 1
+    }
+    put_int(t.count)
+    put(" blocks, ")
+    put_int(t.levels)
+    put(" levels\n")
+    alloc page := pmm_alloc_page()
+    alloc from := __rdtsc()
+    alloc i := 0
+    loop i < 1000 {
+        fs_sum(page, 4096)
+        i += 1
+    }
+    put_int((__rdtsc() - from) // 1000)
+    return put(" cycles for the checksum of a block\n")
+}
+
+proc number(p) {
+    alloc n := 0
+    loop __peek8(p) >= 48 and __peek8(p) <= 57 {
+        n := n * 10 + __peek8(p) - 48
+        p += 1
+    }
+    return n
+}
+
+proc main(stack) {
+    alloc args := stack + 8
+    alloc what := __peek8(__peek64(args + 8))
+    alloc n := number(__peek64(args + 16))
+    blocks := 300000
+    if what == 114 {
+        seed := n * 0x9E3779B97F4A7C1 + 1
+        blocks := number(__peek64(args + 32))
+    }
+    disk := sys_mmap(blocks * FS_BLOCK, -1, 0x22)
+    old_blocks := sys_mmap(OLD_MOST * 8, -1, 0x22)
+    old_pages := sys_mmap(OLD_MOST * FS_BLOCK, -1, 0x22)
+    sums_init()
+    vol := kcalloc(400)
+    __poke64(vol + V_BLOCKS, blocks)
+    __poke64(vol + V_BUF, pmm_alloc_pages(FS_BOUNCE))
+    __poke64(vol + V_PAGE, pmm_alloc_page())
+    alloc first := new_tree()                   # what is made only once
+    tree_prepare(first)
+    tree_close(first)
+    heap0 := heap_out
+    pages1 := pages_out
+    if what == 114 { run_random(number(__peek64(args + 24))) } else { run_speed(n) }
+    return __syscall(231, 0, 0, 0, 0, 0, 0)
+}
