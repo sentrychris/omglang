@@ -52,6 +52,8 @@ bin/omg tools/os/build_system.omg omgos       # about 6 seconds
 
 It compiles the programs listed in [`tools/os/system.toml`](system.toml) and puts them on a disk of 160 MiB (`--size` changes that) together with the fonts, the services and the OMG toolchain. The kernel then starts `/bin/init`, which starts the desktop (see [`tools/init`](../init/) and [`tools/desktop`](../desktop/)). To put a program of yours on the disk, add a line to that file, or `--add FILE=bin/NAME`.
 
+Both programs run on OMG OS too: `omg tools/os/build_os.omg` there makes a disk that starts, and `tests/run.sh os-self` checks that. In QEMU without KVM the plain disk takes 40 seconds and one with all of the system about eight minutes.
+
 ### 2. Boot in Oracle VirtualBox (Windows)
 
 Launch an interactive graphical VM (`128 MiB` RAM, VBoxVGA, PS/2 keyboard/mouse, PIIX4 IDE, and **Sound Blaster 16** hardware audio via `--audio-controller sb16`):
