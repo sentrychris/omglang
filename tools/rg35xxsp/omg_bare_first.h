@@ -61,6 +61,14 @@ static void bare_hud(uint32_t *mem, int stride) {
 
 static char bare_cmdline[2048];
 
+static void bare_read_cmdline(void) {
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, bare_cmdline, sizeof bare_cmdline - 1);
+    bare_cmdline[n > 0 ? n : 0] = 0;
+    close(fd);
+}
+
 static int bare_option(const char *name, char *to, size_t room) {
     size_t n = strlen(name);
     for (const char *p = bare_cmdline; (p = strstr(p, name)) != NULL; p += n)
@@ -91,20 +99,22 @@ static void bare_choose_screen(const char *which, int sure) {
 
 static void bare_ask_screen(void) {
     char which[8] = "", sure[8] = "1";
+    bare_read_cmdline();
     if (!bare_option("omg.screen", which, sizeof which)) return;
     bare_option("omg.sure", sure, sizeof sure);
     if (strcmp(sure, "1") == 0) return;
     const char *other = strcmp(which, "a") == 0 ? "b" : "a";
     bare_choose_screen(other, 0);
-    BareBuffer *b = &bare.buf[0];
-    uint32_t *mem = (uint32_t *)b->mem;
-    int stride = (int)(b->pitch / 4), l = 0, r = 0;
+    int l = 0, r = 0;
     int64_t begin = bare_us();
     for (int left = -1;;) {
         int now = 45 - (int)((bare_us() - begin) / 1000000);
         if (now <= 0) break;
         if (now != left) {
             char line[64];
+            BareBuffer *b = bare_next_buffer();
+            uint32_t *mem = (uint32_t *)b->mem;
+            int stride = (int)(b->pitch / 4);
             left = now;
             for (int y = 0; y < bare.h; y++)
                 for (int x = 0; x < bare.w; x++) mem[y * stride + x] = 0x0B1020;
@@ -122,7 +132,7 @@ static void bare_ask_screen(void) {
             bare_text(mem, stride, 40, 244, 2, 0x9AA6BD, "tries the other kind of screen.");
             snprintf(line, sizeof line, "Screen %s   %d seconds left", which, now);
             bare_text(mem, stride, 40, 290, 2, 0x9AA6BD, line);
-            bare_changed(b);
+            bare_show_buffer(b);
         }
         for (int i = 0; i < bare_in.count; i++) {
             struct input_event ev;
@@ -180,183 +190,6 @@ static void bare_note_frame(void) {
     if (bare_cost.begin == 0) bare_cost.begin = wall;
 }
 
-/* === The machine ========================================================== */
-
-static void bare_light(int on) {
-    DIR *d = opendir("/sys/class/backlight");
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        char path[320];
-        snprintf(path, sizeof path, "/sys/class/backlight/%s/bl_power", e->d_name);
-        int fd = open(path, O_WRONLY | O_CLOEXEC);
-        if (fd >= 0) { if (write(fd, on ? "0" : "4", 1) < 0) { } close(fd); }
-    }
-    closedir(d);
-}
-
-static void bare_brightness(int percent) {
-    DIR *d = opendir("/sys/class/backlight");
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        char path[320];
-        int most = 0;
-        snprintf(path, sizeof path, "/sys/class/backlight/%s/max_brightness", e->d_name);
-        FILE *f = fopen(path, "re");
-        if (f) { if (fscanf(f, "%d", &most) != 1) most = 0; fclose(f); }
-        snprintf(path, sizeof path, "/sys/class/backlight/%s/brightness", e->d_name);
-        f = most > 0 ? fopen(path, "we") : NULL;
-        if (f) { fprintf(f, "%d\n", most * percent / 100); fclose(f); }
-        bare_say("light %s: %d of %d", e->d_name, most * percent / 100, most);
-    }
-    closedir(d);
-}
-
-static void bare_copy_out(FILE *out, const char *path) {
-    char buf[4096];
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    fprintf(out, "--- %s\n", path);
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof buf)) > 0)
-        for (ssize_t i = 0; i < n; i++) fputc(buf[i] ? buf[i] : ' ', out);
-    fputc('\n', out);
-    close(fd);
-}
-
-static void bare_copy_dir(FILE *out, const char *dir, const char *const *names) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        for (int i = 0; names[i]; i++) {
-            char path[512];
-            snprintf(path, sizeof path, "%s/%s/%s", dir, e->d_name, names[i]);
-            bare_copy_out(out, path);
-        }
-    }
-    closedir(d);
-}
-
-/* Registers as the kernel's drivers have set them. Our own kernel will have
- * to set the same ones, and this shows what is right on this very machine.
- * Only blocks that are switched on and can be read without side effects:
- * no FIFO, nothing that clears itself. */
-static void bare_registers(FILE *out) {
-    static const struct { uint32_t at, bytes; const char *what; } parts[] = {
-        { 0x03001000, 0x1000, "clocks (CCU)" },
-        { 0x0300B000, 0x0400, "pins (PIO)" },
-        { 0x07010000, 0x0320, "clocks of the always-on part (PRCM)" },
-        { 0x07022000, 0x0100, "pins of the always-on part" },
-        { 0x0300A000, 0x0100, "brightness (PWM)" },
-        { 0x06510000, 0x0100, "screen paths (TCON top)" },
-        { 0x06511000, 0x0200, "screen timing (TCON LCD0)" },
-        { 0x01008000, 0x0100, "display engine clocks" },
-        { 0x01008100, 0x0040, "display engine top" },
-        { 0x01280000, 0x0200, "display engine mixer" },
-        { 0x01100000, 0x0200, "display engine plane 0" },
-        { 0x05096000, 0x0004, "sound codec, first register" },
-    };
-    int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
-    if (fd < 0) { fprintf(out, "no /dev/mem: %s\n", strerror(errno)); return; }
-    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
-        uint32_t page = parts[i].at & ~4095u, in = parts[i].at & 4095u;
-        size_t len = (in + parts[i].bytes + 4095u) & ~4095u;
-        void *p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, page);
-        fprintf(out, "--- %08x %s\n", parts[i].at, parts[i].what);
-        if (p == MAP_FAILED) { fprintf(out, "cannot be read: %s\n", strerror(errno)); continue; }
-        fflush(out);
-        const volatile uint32_t *r = (const volatile uint32_t *)((const uint8_t *)p + in);
-        for (uint32_t o = 0; o < parts[i].bytes; o += 16) {
-            uint32_t v[4] = {0};
-            for (uint32_t k = 0; k < 4 && o + k * 4 < parts[i].bytes; k++) v[k] = r[o / 4 + k];
-            if (v[0] | v[1] | v[2] | v[3])
-                fprintf(out, "%08x: %08x %08x %08x %08x\n", parts[i].at + o, v[0], v[1], v[2], v[3]);
-        }
-        munmap(p, len);
-    }
-    close(fd);
-}
-
-static void bare_kernel_log(const char *path) {
-    int n = klogctl(10, NULL, 0);           /* how large it is */
-    if (n <= 0) return;
-    char *buf = (char *)malloc((size_t)n);
-    if (!buf) return;
-    n = klogctl(3, buf, n);                 /* all of it */
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        if (n > 0 && write(fd, buf, (size_t)n) < 0) bare_say("cannot write %s: %s", path, strerror(errno));
-        fsync(fd);
-        close(fd);
-    }
-    free(buf);
-}
-
-static void bare_facts(const char *path) {
-    FILE *f = fopen(path, "we");
-    if (!f) return;
-    static const char *const files[] = {
-        "/proc/version", "/proc/cmdline", "/proc/device-tree/model", "/proc/device-tree/compatible",
-        "/proc/cpuinfo", "/proc/meminfo", "/proc/partitions", "/proc/interrupts", "/proc/asound/cards",
-        "/proc/bus/input/devices", "/sys/devices/system/cpu/online",
-        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies",
-        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
-        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
-        "/sys/kernel/debug/clk/clk_summary", "/sys/kernel/debug/regulator/regulator_summary",
-        "/sys/kernel/debug/dri/0/state", "/sys/kernel/debug/gpio", NULL };
-    for (int i = 0; files[i]; i++) bare_copy_out(f, files[i]);
-    static const char *const power[] = { "type", "status", "capacity", "voltage_now", "current_now", "online", NULL };
-    bare_copy_dir(f, "/sys/class/power_supply", power);
-    static const char *const heat[] = { "type", "temp", NULL };
-    bare_copy_dir(f, "/sys/class/thermal", heat);
-    fflush(f);
-    fsync(fileno(f));
-    bare_registers(f);
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
-}
-
-static int bare_mount_card(void) {
-    mkdir("/mnt", 0755);
-    mkdir(BARE_CARD, 0755);
-    mkdir("/mnt/sdcard", 0755);
-    int mine = 0;
-    for (int turn = 0; turn < 100 && !mine; turn++) {
-        static const char *const names[] = { "mmcblk0p1", "mmcblk1p1", "mmcblk2p1", "vda1", "vdb1", NULL };
-        for (int i = 0; names[i]; i++) {
-            char dev[32];
-            snprintf(dev, sizeof dev, "/dev/%s", names[i]);
-            if (access(dev, F_OK) != 0) continue;
-            if (!mine && mount(dev, BARE_CARD, "vfat", MS_NOATIME, "utf8,flush,errors=continue") == 0) {
-                if (access(BARE_CARD "/omgos/card.txt", F_OK) == 0) { mine = 1; bare_say("card %s", dev); continue; }
-                umount(BARE_CARD);
-            }
-        }
-        if (!mine) usleep(100000);
-    }
-    /* The second slot, for games: whatever file system Windows gave it. */
-    if (mine) {
-        static const char *const second[] = { "mmcblk1p1", "mmcblk2p1", "mmcblk0p1", NULL };
-        for (int i = 0; second[i]; i++) {
-            char dev[32];
-            snprintf(dev, sizeof dev, "/dev/%s", second[i]);
-            if (access(dev, F_OK) != 0) continue;
-            if (mount(dev, "/mnt/sdcard", "exfat", MS_NOATIME, "") == 0 || mount(dev, "/mnt/sdcard", "vfat", MS_NOATIME, "utf8,flush") == 0) {
-                if (access("/mnt/sdcard/omgos/card.txt", F_OK) == 0) { umount("/mnt/sdcard"); continue; }
-                bare_say("second card %s", dev);
-                break;
-            }
-        }
-    }
-    return mine;
-}
-
 static int bare_boot_number(void) {
     int n = 0;
     FILE *f = fopen(BARE_LOGS "/count.txt", "re");
@@ -367,36 +200,12 @@ static int bare_boot_number(void) {
     return n;
 }
 
-static void bare_end(int again) {
-    /* The log is a file on the card: let go of it, or the card stays in use
-     * and Windows wants to repair it. */
-    int nowhere = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    fflush(stdout);
-    if (chdir("/") < 0) { }
-    dup2(nowhere, 1);
-    dup2(nowhere, 2);
-    sync();
-    static const char *const cards[] = { "/mnt/sdcard", BARE_CARD, NULL };
-    for (int i = 0; cards[i]; i++)
-        if (umount(cards[i]) < 0 && errno == EBUSY) mount(NULL, cards[i], NULL, MS_REMOUNT | MS_RDONLY, NULL);
-    sync();
-    reboot(again ? RB_AUTOBOOT : RB_POWER_OFF);
-    for (;;) pause();
-}
-
-__attribute__((constructor)) static void omg_first_program(void) {
+__attribute__((constructor)) static void omg_first_program(int argc, char **argv) {
     if (getpid() != 1) return;
-    mkdir("/dev", 0755); mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/tmp", 0777);
-    mount("dev", "/dev", "devtmpfs", 0, "");
-    mount("proc", "/proc", "proc", 0, "");
-    mount("sys", "/sys", "sysfs", 0, "");
-    mount("debug", "/sys/kernel/debug", "debugfs", 0, "");
-    mount("tmp", "/tmp", "tmpfs", 0, "");
+    bare_begin();
     int c = open("/dev/console", O_RDWR | O_CLOEXEC);
     if (c >= 0) { dup2(c, 0); dup2(c, 1); dup2(c, 2); }
-    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) { ssize_t n = read(fd, bare_cmdline, sizeof bare_cmdline - 1); if (n > 0) bare_cmdline[n] = 0; close(fd); }
-    bare_say("OMG OS for the RG35XXSP, first card");
+    bare_say("OMG OS for the RG35XXSP, " BARE_WHICH);
 
     int have_card = bare_mount_card();
     char base[96], path[128];
@@ -419,6 +228,10 @@ __attribute__((constructor)) static void omg_first_program(void) {
             setsid();
             if (have_card && chdir(BARE_CARD "/omgos") < 0) bare_say("no omgos on the card");
             setenv("HOME", "/tmp", 1);
+            /* OMG OS says "--boot" to its first program; the launcher does
+             * not know that word. */
+            char *alone[] = { argv[0], NULL };
+            if (argc > 1) execv(argv[0], alone);
             return;                         /* and main() begins */
         }
         int64_t begin = bare_us(), noted = 0;
