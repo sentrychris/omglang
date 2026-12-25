@@ -4,7 +4,11 @@
 #
 # Messages to the user, in the corner over the bar. They come from
 # programs through the socket of ../notify.omg, and from the shell
-# itself. While a window fills the whole screen they wait.
+# itself. While a window fills the whole screen they wait, except those
+# that are urgent.
+#
+# Those of the shell can have buttons, and stay until one is chosen.
+# Programs get none: whoever clicks here talks to the desktop.
 
 import "std/json" as json
 import "std/str" as str
@@ -43,7 +47,8 @@ class Card extends core.Row {
         return true
     }
     proc release(x, y, button) {
-        if self.pressed and self.hot { open_message(self.message) }
+        # a click beside a button is no answer
+        if self.pressed and self.hot and length(self.message.buttons) == 0 { open_message(self.message) }
         self.pressed := false
         return none
     }
@@ -57,8 +62,15 @@ class Card extends core.Row {
         self.message.until := later(self.message.for_ms)
         return super.leave()
     }
+    # Escape is the cross, for one that has the keyboard.
+    proc key(name, held) {
+        if name != "escape" { return false }
+        take_away(self.message)
+        return true
+    }
     proc paint() {
-        canvas.fill(self.x, self.y, self.w, self.h, self.hot and self.message.app != "" ? theme.color.hover : theme.color.surface)
+        alloc opens := self.message.app != "" and length(self.message.buttons) == 0
+        canvas.fill(self.x, self.y, self.w, self.h, self.hot and opens ? theme.color.hover : theme.color.surface)
         return canvas.frame(self.x, self.y, self.w, self.h, theme.px(1), theme.color.line)
     }
 }
@@ -77,7 +89,19 @@ proc put_up(m) {
     alloc a := m.app == "" ? none : desk.app(m.app)
     alloc words := [ui.set(ui.paragraph(m.title), {kind: "strong"})]
     if m.text != "" { append(words, ui.paragraph(m.text)) }
-    alloc kids := [ui.set(ui.Column(words), {gap: 3, grow: 1})]
+    alloc column := ui.set(ui.Column(words), {gap: 3, grow: 1})
+    if length(m.buttons) > 0 {
+        alloc row := [ui.Space()]
+        for each in m.buttons {
+            alloc [text, fn] := each
+            append(row, ui.Button(text, proc() {
+                take_away(m)
+                return fn == none ? none : fn()
+            }))
+        }
+        column := ui.set(ui.Column([column, ui.Row(row)]), {gap: 10, grow: 1})
+    }
+    alloc kids := [column]
     if a != none {
         alloc p := ui.set(ui.Picture(pictures.of(a.id, a.name, a.icon).im, a.name), {width: 32, height: 32})
         kids := [p, *kids]
@@ -94,6 +118,7 @@ proc put_up(m) {
     m.until := later(m.for_ms)
     append(st.shown, m)
     win.start()
+    win.set_focus(none)                # until answer_by_key()
     return arrange()
 }
 
@@ -110,7 +135,7 @@ proc arrange() {
 
 proc take_away(m) {
     m.win.quit()
-    st.shown := [each for each in st.shown if each.id != m.id]
+    st.shown := without(st.shown, m.id)
     return arrange()
 }
 
@@ -137,14 +162,35 @@ proc busy() {
 proc turn() {
     alloc now := time_ms()
     for m in st.shown[:] {
-        if m.until > 0 and now >= m.until and not m.held { take_away(m) }
+        # sooner than it can be: the clock was set back
+        if m.until > 0 and (now >= m.until or m.until - now > m.for_ms) and not m.held { take_away(m) }
     }
-    loop length(st.queue) > 0 and length(st.shown) < AT_ONCE and not busy() {
-        alloc m := st.queue[0]
-        list_pop(st.queue, 0)
-        put_up(m)
+    alloc quiet := length(st.queue) > 0 and busy()
+    for m2 in st.queue[:] {
+        if m2.urgent or (length(st.shown) < AT_ONCE and not quiet) {
+            st.queue := without(st.queue, m2.id)
+            put_up(m2)
+        }
     }
     return none
+}
+
+proc without(list, id) { return [m for m in list if m.id != id] }
+
+# Give the keyboard to the newest message that asks something, or from
+# one that has it to the next. It starts at the last button, which is the
+# one that changes nothing.
+proc answer_by_key() {
+    alloc list := [m for m in st.shown if length(m.buttons) > 0]
+    if length(list) == 0 { return none }
+    alloc at := length(list) - 1
+    for i, m in list {
+        if m.win.host.active { at := (i + length(list) - 1) % length(list) }
+    }
+    alloc win := list[at].win
+    win.host.take_keyboard()
+    alloc stops := win.stops()
+    return win.set_focus(stops[length(stops) - 1])
 }
 
 # How long until turn() has something to do, in ms, and `most` at most.
@@ -174,21 +220,25 @@ proc add(d) {
     if type_of(ms) != 2 or ms < 0 or ms > 86400000 { raise("for_ms is a number of milliseconds") }
     alloc m := {
         id: 0, title: title, text: text_of(d, "text", 1000), app: text_of(d, "app", 200),
-        for_ms: ms > 0 and ms < 1000 ? 1000 : ms, until: 0, held: false, win: none
+        for_ms: ms > 0 and ms < 1000 ? 1000 : ms, until: 0, held: false, win: none,
+        buttons: [], urgent: false
     }
     if has_key(d, "id") {
         # the same message with something new in it
         for old in [*st.shown, *st.queue] {
-            if old.id == d.id {
+            if old.id == d.id and length(old.buttons) == 0 {
                 m.id := old.id
-                if old.win != none { take_away(old) }
-                st.queue := [each for each in st.queue if each.id != m.id]
+                withdraw(m.id)
                 st.queue := [m, *st.queue]
                 return m.id
             }
         }
     }
     if length(st.queue) >= WAITING { raise("there are too many messages") }
+    return number(m)
+}
+
+proc number(m) {
     st.last += 1
     m.id := st.last
     append(st.queue, m)
@@ -197,6 +247,30 @@ proc add(d) {
 
 # A message of the shell itself.
 proc tell(title, text) { return add({title: title, text: text}) }
+
+# One that stays until the user has chosen one of the `buttons`,
+# [[text, proc() or none], ...], or has closed it. `app` is the program it
+# is about, or "". With `urgent` it does not wait for anything.
+proc ask(title, text, app, buttons, urgent) {
+    return number({
+        id: 0, title: title, text: text, app: app, for_ms: 0, until: 0, held: false, win: none,
+        buttons: buttons, urgent: urgent
+    })
+}
+
+# Is this one still to be seen, or waiting for that?
+proc pending(id) {
+    return length([m for m in [*st.shown, *st.queue] if m.id == id]) > 0
+}
+
+# It is no longer true.
+proc withdraw(id) {
+    for m in st.shown[:] {
+        if m.id == id { take_away(m) }
+    }
+    st.queue := without(st.queue, id)
+    return none
+}
 
 proc setup(act, bar_high) {
     st.act := act

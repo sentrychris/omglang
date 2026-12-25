@@ -55,6 +55,13 @@ and further back while Alt stays down; Alt+F4 closes; Alt+F10 fills the
 screen or comes back. Inside a window (`--window`) the desktop around it
 may keep some of these for itself.
 
+**A program that does not answer:** when somebody types or clicks in a
+window, or closes it, its program is asked whether it is still there.
+After five seconds without an answer the window turns pale and its title
+says so, and the [shell](#the-shell) offers to end the program. When the
+program answers again, all of that is gone. A program that nobody uses is
+not asked.
+
 ### Keyboards
 
 There are 39, by these names:
@@ -115,6 +122,7 @@ loop around `tcp_poll`.
 | `frames.omg` | Title bars, buttons, pointers, drawn with [`tools/draw`](../draw/README.md) |
 | `screen.omg` | The picture on the screen and which parts of it changed |
 | `input.omg` | Who hears of a key or a click; dragging; shortcuts |
+| `pulse.omg` | Which programs do not answer |
 | `keyboard.omg` | What the keys write, with [`compose.omg`](compose.omg) for dead keys |
 | `layouts.omg` | The keyboards, written by `make_layouts.omg` |
 | `clipboard.omg` | Copy and paste |
@@ -157,12 +165,22 @@ desktops on X11 share (EWMH):
   one that types something unless Ctrl, Alt or the logo key is held. As
   long as such a key stays down, its owner hears of all others too, and
   the window in front of none.
+- `_OMG_SILENT` is a property of a window: 0 when its program answers;
+  otherwise how often the user has tried to close it since, and one more.
+  `_OMG_PROCESS` has the numbers of its process and of its user, as the
+  system told the server. No program can write either.
 - `x11.bare` makes a window without a frame that lies over the others and
   is in no list, for a menu. It gets the keyboard only when it asks with
   `_NET_ACTIVE_WINDOW`, and hears that it lost it (`x11.FOCUS`) when the
   user goes elsewhere.
 
 `tests/desktop/protocol.omg` does all of this and is a good example.
+
+A program that uses `x11.omg` for a window of its own can take part in
+the question whether it still answers: it adds `_NET_WM_PING` to the
+window's `WM_PROTOCOLS`, and calls `x11.answer_ping` for a message that
+says so, in the loop that does its work. The [toolkit](../ui/README.md)
+does that.
 
 ## The shell
 
@@ -188,6 +206,9 @@ out, both end.
 - **The volume** is in the bar while a [sound server](sound/README.md)
   runs. A click shows a slider for everything and one for each program
   that plays; the wheel over it changes the first by 5 %.
+- **The battery** is in the bar of a computer that has one, with how full
+  it is; a click says for how long that lasts. It comes from the files
+  that Linux has for it (`/sys/class/power_supply`).
 - **The background** has a menu too, for the programs and the settings.
 - **The launcher** lists the installed programs. Type a part of a name,
   or of what the program is for, and press Enter. The right button pins
@@ -198,6 +219,20 @@ out, both end.
 - **Messages** come up in the corner above the bar for six seconds, and
   stay while the mouse is on them. They wait while a window fills the
   whole screen. A program that ends with an error leaves one too.
+- **When something is wrong** a message stays until it is answered or no
+  longer true, and most of them do not wait for a window that fills the
+  screen:
+  - A program that does not answer can be ended, or be waited for. Then
+    nobody asks again until its window is closed once more. It is told
+    to end first; three seconds later it is ended without being asked.
+    The menu of its button in the bar has "End program" as well.
+  - A disk that is nearly full, that of the user's files or that of the
+    system: once when less than a tenth of it is free and less than 2 GB,
+    and once more when less than a fiftieth is and less than 200 MB, or
+    when it takes hardly any more files. "Make room" opens
+    [Disk space](../apps/space/README.md).
+  - A battery that is used and holds 10 percent, and again at 5 percent,
+    with "Switch off".
 
 | Keys | |
 | ---- | - |
@@ -206,6 +241,7 @@ out, both end.
 | Quieter, louder, mute (the keys with loudspeakers) | The volume for everything |
 | Logo + D | All windows out of the way, and back |
 | Logo + L | Lock the screen, for who has a password |
+| Logo + M | The keyboard goes to a message with buttons, and with the next press to the one before it |
 | Alt+Tab, Alt+F4, Alt+F10 | As [above](#the-window-server): these are the server's |
 | Tab, arrows, Enter, Escape | Everything in the bar, the launcher and the menus |
 
@@ -287,13 +323,16 @@ lists and menus.
 | `shell/desk.omg` | The windows of all programs, and starting programs |
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
+| `shell/silent.omg`, `disk.omg`, `battery.omg` | What to do about programs that do not answer, a full disk, an empty battery |
 | `shell/bar.omg`, `volume.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
 - The shell can crash without harm: the server starts it again, and it
   finds the windows in the server's lists.
 - With `--outline FILE` it writes down what a screen reader would say
   about its windows, whenever that changes. The tests wait for that
-  instead of comparing pictures.
+  instead of comparing pictures. With `OMG_TROUBLE=FOLDER` it looks there
+  for how full the disk and the battery are, and not at the computer
+  (`tests/desktop-shell/do.sh` writes the files).
 - On Linux, at 1024 x 768 with nothing to do, it used less than a
   hundredth of a second of processor time in ten seconds, the server
   0.03 seconds, and each had about 9 MB of memory (December 2026, a
@@ -314,6 +353,14 @@ Tests: `tests/run.sh desktop-shell`.
   not how it moved, do nothing.
 - Other people's X11 programs do not run on it: there are no windows
   inside windows, no drawing by the server, no fonts and no extensions.
+- Only programs with windows of the [toolkit](../ui/README.md) say that
+  they answer. One that opens its window with `window_open` is noticed
+  when it was told to close and then sends nothing at all for five
+  seconds, but not while somebody types into it.
+- OMG OS does not know about batteries yet, so there the bar shows none and
+  nobody is warned. On Linux it was tried with made-up files only, never on
+  a real laptop. When the battery is empty nothing is switched off by
+  itself.
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.

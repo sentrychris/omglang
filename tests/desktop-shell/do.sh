@@ -15,6 +15,25 @@ case $2 in
     speak) exec "$BIN/speak" "$DIR/spoken" ;;
     full) exec "$BIN/full" ;;
     deaf) exec "$BIN/deaf" ;;
+    busy)
+        printf '[Desktop Entry]\nType=Application\nName=Busy\nExec=%s/hang Work 208040 %s/wake\n' "$BIN" "$DIR" > "$DIR/data/applications/hang.desktop"
+        settings <<< 'pinned = ["hang"]' ;;
+    wake) : > "$DIR/wake" ;;
+    # bytes in all and free, files in all and free
+    disk) echo "$3 $4 $5 $6" > "$DIR/trouble/disks.new" && mv "$DIR/trouble/disks.new" "$DIR/trouble/disks" ;;
+    # battery STATUS PERCENT WATTS, one of 50 watt hours; or battery none
+    battery)
+        rm -rf "$DIR/trouble/power" "$DIR/trouble/power.new"
+        mkdir -p "$DIR/trouble/power.new/AC" "$DIR/trouble/power.new/mouse" "$DIR/trouble/power.new/BAT0"
+        cd "$DIR/trouble/power.new" || exit
+        echo Mains > AC/type
+        echo Battery > mouse/type; echo Device > mouse/scope; echo Discharging > mouse/status; echo 1 > mouse/capacity
+        [ "$3" = none ] && rm -r BAT0
+        [ "$3" = none ] || (cd BAT0 && echo Battery > type && echo "$3" > status && echo "$4" > capacity &&
+            echo 50000000 > energy_full && echo $(($4 * 500000)) > energy_now && echo $(($5 * 1000000)) > power_now)
+        mv "$DIR/trouble/power.new" "$DIR/trouble/power" ;;
+    space)
+        printf '[Desktop Entry]\nType=Application\nName=Disk space\nExec=%s/other "Disk space" 300 200 886644 %s/space\n' "$BIN" "$DIR" > "$DIR/data/applications/space.desktop" ;;
     dark)
         settings <<< 'theme = "dark"
 scale = 1.5

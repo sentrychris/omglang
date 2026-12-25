@@ -16,6 +16,8 @@
 #   keyboards two alphabets on one, and digits that need Shift
 #   crash     the shell is killed and comes back
 #   leave     out of the desktop, with a window that does not close
+#   silent    a program that does not answer: waiting, and ending it
+#   trouble   a disk that fills up and a battery that runs down
 #
 # Linux only, like the server.
 
@@ -57,7 +59,9 @@ ds_run() {
         sound=$!
         echo "$sound" > "$at/pulse.pid"
     fi
-    PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere USER=ada TZ=UTC \
+    # the disk and the battery of this machine are none of our business
+    mkdir "$at/trouble"
+    OMG_TROUBLE="$at/trouble" PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere USER=ada TZ=UTC \
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
     [ -z "$sound" ] || kill "$sound" 2> /dev/null
@@ -91,6 +95,7 @@ else
         ds_build echo tests/desktop/echo.omg &
         ds_build parts tests/desktop-shell/parts.omg &
         ds_build deaf tests/desktop-shell/deaf.omg &
+        ds_build hang tests/desktop/hang.omg &
         ds_build full tests/desktop-shell/full.omg &
         ds_build speak tests/desktop-shell/speak.omg &
         ds_build settings tools/apps/settings/settings.omg &
@@ -108,7 +113,7 @@ else
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
-    for name in launcher bar messages settings follow volume keyboards crash leave; do ds_run $name & done
+    for name in launcher bar messages settings follow volume keyboards crash leave silent trouble; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -121,5 +126,7 @@ else
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
+    ds_check silent "a program that does not answer can be ended"
+    ds_check trouble "a disk that is nearly full, and a battery that is nearly empty"
     assert_eq "nothing is left behind" "" "$(find "$DS"/*/run -type s -o -name 'display-*')"
 fi
