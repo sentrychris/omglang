@@ -94,14 +94,15 @@ and the runtime.
 
 It is produced by `scripts/build.sh`, which:
 
-1. Copies the runtime files from `src/runtime/` into `bin/`, so that
-   what is generated next is built on the current runtime.
+1. Copies the C and JavaScript runtimes and the library into `bin/`.
 2. Runs `omg --build src/omg.omg` into a temporary folder: the driver
    compiles its own source (and everything it imports) to bytecode and
    puts that through the x86-64 back end. This is "stage 1": the new
-   source, built by the old `omg`.
-3. Runs stage 1 on the same source. This is the new source built by
-   itself, and it is what goes into `bin/`.
+   source, built by the old `omg` on the old runtime, `bin/x64/`.
+3. Runs stage 1 on the same source, with the runtime from
+   `src/runtime/x64/`. This is the new source and the new runtime built
+   by themselves, and it is what goes into `bin/`, the runtime too. So
+   the runtime may use what the back end beside it has just learned.
 4. On Linux, has stage 1 write `bin/omg.exe` as well, with
    `--target windows-x64`.
 
