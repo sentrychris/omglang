@@ -31,7 +31,7 @@ alloc HEAP_MAGIC          := 0x48454150424C4B31   # "HEAPBLK1"
 
 alloc TASK_MAX            := 16
 alloc TASK_IDLE_SLOT      := 15            # runs only when nothing else can
-alloc TASK_STRIDE         := 96
+alloc TASK_STRIDE         := 128
 alloc TASK_STACK_SIZE     := 16384
 
 alloc TASK_FREE           := 0
@@ -49,6 +49,9 @@ alloc TASK_TICKS          := 32
 alloc TASK_WAKE           := 40
 alloc TASK_NAME           := 48            # 24-byte NUL-terminated name (+48..+71)
 alloc TASK_CHAN           := 72            # what a sleeping task waits for
+alloc TASK_CR3            := 80            # physical address of its page tables
+alloc TASK_PROC           := 88            # its process (proc.omg), or 0 for a kernel task
+alloc TASK_FX             := 96            # 512 bytes for its SSE and x87 state, or 0
 
 # A wake time that never comes.
 alloc WAKE_NEVER          := 0x7FFFFFFFFFFFFFFF
@@ -57,6 +60,9 @@ alloc WAKE_NEVER          := 0x7FFFFFFFFFFFFFFF
 # to 47 the disk drivers'.
 alloc CHAN_NONE           := -1            # only the clock
 alloc CHAN_DESKTOP        := 1             # keyboard, mouse, or anything to show
+alloc CHAN_CON_SPACE      := 2             # room in the console's output buffer
+alloc CHAN_CON_INPUT      := 3             # a line typed for a program
+alloc CHAN_FS             := 4             # the filesystem lock
 alloc CHAN_TEST           := 15
 
 # === PMM Globals ============================================================
@@ -87,6 +93,8 @@ alloc sched_switches      := 0
 alloc sched_force         := 0
 alloc sched_in_irq        := 0
 alloc sched_prefer        := -1            # the task an interrupt has just woken
+alloc fs_owner            := 0             # slot + 1 of the task in the filesystem
+alloc fs_depth            := 0
 
 # === Physical <-> Virtual Addresses =========================================
 
@@ -567,6 +575,7 @@ proc sched_init() {
     __poke64(s0 + TASK_STACK, 0)
     __poke64(s0 + TASK_TICKS, 0)
     __poke64(s0 + TASK_WAKE, 0)
+    __poke64(s0 + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
     cstr_copy_omg(s0 + TASK_NAME, "kernel/wm", 24)
 
     sched_cur      := 0
@@ -612,6 +621,7 @@ proc sched_make_frame(slot, top, entry_fn) {
     __poke64(fr + IFRAME_SS, SEL_KDATA)
     __poke64(slot + TASK_RSP, fr)
     __poke64(slot + TASK_STACK, top)
+    __poke64(slot + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
     return 0
 }
 
@@ -641,6 +651,11 @@ proc sched_release_locks(slot_idx) {
     if disk_lock == slot_idx + 1 {
         disk_lock := 0
     }
+    if fs_owner == slot_idx + 1 {
+        fs_owner := 0
+        fs_depth := 0
+        sched_wake(CHAN_FS)
+    }
     return 0
 }
 
@@ -658,12 +673,13 @@ proc sched_task_exit() {
     return 0
 }
 
-proc sched_spawn_cstr(name_cstr, entry_fn) {
-    if sched_table == 0 or entry_fn == 0 {
+# Take a free slot, with a kernel stack, for a task that is not ready to run
+# yet. Returns the slot number, or -1.
+proc sched_take_slot(name_cstr) {
+    if sched_table == 0 {
         return -1
     }
     sched_reap()
-
     alloc flags := hal_irq_save()
     alloc idx := -1
     alloc i := 1
@@ -682,22 +698,36 @@ proc sched_spawn_cstr(name_cstr, entry_fn) {
     __memset(s, 0, TASK_STRIDE)
     __poke64(s + TASK_STATE, TASK_NEW)
     hal_irq_restore(flags)
-
-    alloc top := kstack_get(idx)
-    if top == 0 {
+    if kstack_get(idx) == 0 {
         __poke64(s + TASK_STATE, TASK_FREE)
         return -1
     }
-    sched_make_frame(s, top, entry_fn)
     cstr_copy(s + TASK_NAME, name_cstr, 24)
+    return idx
+}
 
-    flags := hal_irq_save()
+# Give a task its PID and let it run.
+proc sched_start(idx) {
+    alloc flags := hal_irq_save()
+    alloc s := sched_slot_ptr(idx)
     alloc pid := sched_next_pid
     sched_next_pid += 1
     __poke64(s + TASK_PID, pid)
     __poke64(s + TASK_STATE, TASK_READY)
     hal_irq_restore(flags)
     return pid
+}
+
+proc sched_spawn_cstr(name_cstr, entry_fn) {
+    if entry_fn == 0 {
+        return -1
+    }
+    alloc idx := sched_take_slot(name_cstr)
+    if idx < 0 {
+        return -1
+    }
+    sched_make_frame(sched_slot_ptr(idx), kstack_top(idx), entry_fn)
+    return sched_start(idx)
 }
 
 proc sched_spawn(name_omg_s, entry_fn) {
@@ -772,6 +802,18 @@ proc sched_on_tick(frame_ptr, force_switch) {
     __poke64(next + TASK_STATE, TASK_RUNNING)
     sched_quantum := 0
     if pick != sched_cur {
+        # The kernel itself uses no SSE or x87 registers, so they still hold
+        # what the last program left there.
+        if __peek64(cur_slot + TASK_FX) != 0 {
+            cpu_fxsave(__peek64(cur_slot + TASK_FX))
+        }
+        if __peek64(next + TASK_FX) != 0 {
+            cpu_fxrstor(__peek64(next + TASK_FX))
+        }
+        if __peek64(next + TASK_CR3) != __peek64(cur_slot + TASK_CR3) {
+            __write_cr3(__peek64(next + TASK_CR3))
+        }
+        tss_set_rsp0(kstack_top(pick))
         sched_cur := pick
         sched_switches += 1
     }
@@ -831,6 +873,18 @@ proc sched_wake(chan) {
     return 0
 }
 
+# Wake one task from whatever it waits for.
+proc sched_wake_slot(idx) {
+    alloc flags := hal_irq_save()
+    alloc s := sched_slot_ptr(idx)
+    if __peek64(s + TASK_STATE) == TASK_SLEEPING {
+        __poke64(s + TASK_CHAN, 0)
+        __poke64(s + TASK_STATE, TASK_READY)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
 # Around every device interrupt but the timer's (main.omg).
 proc sched_irq_enter() {
     sched_in_irq := 1
@@ -879,6 +933,12 @@ proc sched_kill(pid) {
         alloc s := sched_slot_ptr(i)
         alloc st := __peek64(s + TASK_STATE)
         if st != TASK_FREE and st != TASK_DEAD and __peek64(s + TASK_PID) == pid {
+            if __peek64(s + TASK_PROC) != 0 {
+                # A program ends itself, so that what it holds is given back.
+                proc_kill(__peek64(s + TASK_PROC))
+                hal_irq_restore(flags)
+                return 1
+            }
             __poke64(s + TASK_STATE, TASK_DEAD)
             sched_release_locks(i)
             alloc is_self := i == sched_cur

@@ -1,0 +1,455 @@
+# tools/os/kernel/uvm.omg
+#
+# OMG-OS user address spaces (raw-mode x86-64).
+#
+# Every program has page tables of its own. Its memory lies between USER_MIN
+# and USER_END; the kernel is mapped in the same tables, but only ring 0 can
+# reach it. What a program may use is a sorted list of areas (start, end,
+# access). A page of an area gets real memory the first time it is touched, so
+# a large stack or allocation costs nothing until it is used.
+#
+# The kernel never follows a pointer it got from a program. It looks the page
+# up in the program's tables (making it if the area allows it) and copies
+# through the direct map, so a bad pointer is an error code and not a fault.
+
+# === Layout =================================================================
+
+alloc USER_MIN         := 0x0000000000400000
+alloc USER_END         := 0x0000400000000000      # first address past user space
+alloc USER_MMAP_BASE   := 0x0000100000000000
+alloc USER_STACK_TOP   := 0x00003FFFFFFF0000
+alloc USER_STACK_MAX   := 0x04000000              # 64 MiB, what the OMG runtime asks for
+
+# Programs may not take the last of the memory: the kernel needs some to end
+# them with.
+alloc UVM_KEEP_FREE    := 256                     # pages
+
+# === Address Space Object ===================================================
+
+alloc AS_PML4          := 0
+alloc AS_AREAS         := 8                       # array of areas, sorted by start
+alloc AS_NAREAS        := 16
+alloc AS_CAP           := 24
+alloc AS_PAGES         := 32                      # pages of memory it has now
+alloc AS_SIZE          := 48
+
+alloc AREA_START       := 0
+alloc AREA_END         := 8
+alloc AREA_FLAGS       := 16
+alloc AREA_SIZE        := 24
+
+# More than this many separate areas is refused, so that no program can use up
+# the kernel's heap with them.
+alloc AS_MAX_AREAS     := 1024
+
+alloc AREA_WRITE       := 1
+alloc AREA_EXEC        := 2
+
+alloc UVM_READ         := 0
+alloc UVM_WRITE        := 1
+alloc UVM_EXEC         := 2
+alloc UVM_LOAD         := 3                       # the kernel filling in a read-only page
+
+# === Making and Ending One ==================================================
+
+proc as_new() {
+    alloc space := kcalloc(AS_SIZE)
+    if space == 0 {
+        return 0
+    }
+    alloc pml4 := pmm_alloc_page()
+    alloc pdpt := pmm_alloc_page()
+    alloc pd := pmm_alloc_page()
+    alloc areas := kcalloc(16 * AREA_SIZE)
+    if pml4 == 0 or pdpt == 0 or pd == 0 or areas == 0 {
+        if pml4 != 0 { pmm_free_page(pml4) }
+        if pdpt != 0 { pmm_free_page(pdpt) }
+        if pd != 0 { pmm_free_page(pd) }
+        kfree(areas)
+        kfree(space)
+        return 0
+    }
+    # The kernel's half, shared: the direct map and the kernel stacks.
+    alloc i := PML4_DIRECT
+    loop i < 512 {
+        __poke64(pml4 + i * 8, __peek64(vmm_kernel_pml4 + i * 8))
+        i += 1
+    }
+    # The low 4 MiB, shared too: the kernel's own page tables, reached through
+    # directory entries without the user bit. Programs start right above.
+    __poke64(pml4, virt_to_phys(pdpt) | PTE_P | PTE_W | PTE_U)
+    __poke64(pdpt, virt_to_phys(pd) | PTE_P | PTE_W | PTE_U)
+    alloc kpdpt := phys_to_virt(__peek64(vmm_kernel_pml4) & PTE_ADDR_MASK)
+    alloc kpd := phys_to_virt(__peek64(kpdpt) & PTE_ADDR_MASK)
+    __poke64(pd, __peek64(kpd))
+    __poke64(pd + 8, __peek64(kpd + 8))
+
+    __poke64(space + AS_PML4, pml4)
+    __poke64(space + AS_AREAS, areas)
+    __poke64(space + AS_CAP, 16)
+    return space
+}
+
+# Free a table and everything below it. Level 0 entries are pages.
+proc as_free_table(table, level, first) {
+    alloc i := first
+    loop i < 512 {
+        alloc e := __peek64(table + i * 8)
+        if (e & PTE_P) != 0 {
+            alloc below := phys_to_virt(e & PTE_ADDR_MASK)
+            if level > 0 {
+                as_free_table(below, level - 1, 0)
+            } else {
+                pmm_free_page(below)
+            }
+        }
+        i += 1
+    }
+    pmm_free_page(table)
+    return 0
+}
+
+# Give back all of a program's memory. The CPU must not be using its tables.
+proc as_free(space) {
+    if space == 0 {
+        return 0
+    }
+    alloc pml4 := __peek64(space + AS_PML4)
+    alloc pdpt := phys_to_virt(__peek64(pml4) & PTE_ADDR_MASK)
+    # Entries 0 and 1 of the first directory are the kernel's.
+    as_free_table(phys_to_virt(__peek64(pdpt) & PTE_ADDR_MASK), 1, 2)
+    __poke64(pdpt, 0)
+    as_free_table(pdpt, 2, 0)
+    alloc i := 1
+    loop i < PML4_DIRECT {
+        alloc e := __peek64(pml4 + i * 8)
+        if (e & PTE_P) != 0 {
+            as_free_table(phys_to_virt(e & PTE_ADDR_MASK), 2, 0)
+        }
+        i += 1
+    }
+    pmm_free_page(pml4)
+    kfree(__peek64(space + AS_AREAS))
+    kfree(space)
+    return 0
+}
+
+# === Areas ==================================================================
+
+proc as_area(space, i) {
+    return __peek64(space + AS_AREAS) + i * AREA_SIZE
+}
+
+proc as_find(space, va) {
+    alloc n := __peek64(space + AS_NAREAS)
+    alloc i := 0
+    loop i < n {
+        alloc a := as_area(space, i)
+        if va < __peek64(a + AREA_START) {
+            return 0
+        }
+        if va < __peek64(a + AREA_END) {
+            return a
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Whether [start, end) is page-aligned and inside user space.
+proc as_range_ok(start, end) {
+    if ((start | end) & 4095) != 0 {
+        return 0
+    }
+    return start >= USER_MIN and start < end and end <= USER_END
+}
+
+proc as_insert_at(space, at, start, end, flags) {
+    alloc n := __peek64(space + AS_NAREAS)
+    if n == AS_MAX_AREAS {
+        return 0
+    }
+    if n == __peek64(space + AS_CAP) {
+        alloc bigger := kcalloc(n * 2 * AREA_SIZE)
+        if bigger == 0 {
+            return 0
+        }
+        __memcpy(bigger, __peek64(space + AS_AREAS), n * AREA_SIZE)
+        kfree(__peek64(space + AS_AREAS))
+        __poke64(space + AS_AREAS, bigger)
+        __poke64(space + AS_CAP, n * 2)
+    }
+    alloc i := n
+    loop i > at {
+        __memcpy(as_area(space, i), as_area(space, i - 1), AREA_SIZE)
+        i -= 1
+    }
+    alloc a := as_area(space, at)
+    __poke64(a + AREA_START, start)
+    __poke64(a + AREA_END, end)
+    __poke64(a + AREA_FLAGS, flags)
+    __poke64(space + AS_NAREAS, n + 1)
+    return 1
+}
+
+proc as_remove_at(space, at) {
+    alloc n := __peek64(space + AS_NAREAS) - 1
+    alloc i := at
+    loop i < n {
+        __memcpy(as_area(space, i), as_area(space, i + 1), AREA_SIZE)
+        i += 1
+    }
+    __poke64(space + AS_NAREAS, n)
+    return 0
+}
+
+# Add an area. Refuses one that overlaps another; grows a neighbour with the
+# same access where it can.
+proc as_add(space, start, end, flags) {
+    if as_range_ok(start, end) == 0 {
+        return 0
+    }
+    alloc n := __peek64(space + AS_NAREAS)
+    alloc at := 0
+    loop at < n and __peek64(as_area(space, at) + AREA_START) < start {
+        at += 1
+    }
+    alloc before := 0
+    alloc after := 0
+    if at > 0 {
+        alloc p := as_area(space, at - 1)
+        if __peek64(p + AREA_END) > start {
+            return 0
+        }
+        if __peek64(p + AREA_END) == start and __peek64(p + AREA_FLAGS) == flags {
+            before := p
+        }
+    }
+    if at < n {
+        alloc q := as_area(space, at)
+        if __peek64(q + AREA_START) < end {
+            return 0
+        }
+        if __peek64(q + AREA_START) == end and __peek64(q + AREA_FLAGS) == flags {
+            after := q
+        }
+    }
+    if before != 0 and after != 0 {
+        __poke64(before + AREA_END, __peek64(after + AREA_END))
+        as_remove_at(space, at)
+        return 1
+    }
+    if before != 0 {
+        __poke64(before + AREA_END, end)
+        return 1
+    }
+    if after != 0 {
+        __poke64(after + AREA_START, start)
+        return 1
+    }
+    return as_insert_at(space, at, start, end, flags)
+}
+
+# The lowest free range of `size` bytes at or above USER_MMAP_BASE, or 0. One
+# page is left free below the stack.
+proc as_find_gap(space, size) {
+    alloc limit := USER_STACK_TOP - USER_STACK_MAX - PAGE_SIZE
+    alloc at := USER_MMAP_BASE
+    alloc n := __peek64(space + AS_NAREAS)
+    alloc i := 0
+    loop i < n {
+        alloc a := as_area(space, i)
+        if __peek64(a + AREA_END) > at {
+            if __peek64(a + AREA_START) - at >= size {
+                break
+            }
+            at := __peek64(a + AREA_END)
+        }
+        i += 1
+    }
+    if size > limit or at > limit - size {
+        return 0
+    }
+    return at
+}
+
+# === Pages ==================================================================
+
+# The entry for one 4 KiB page of a program, or 0 when its table is absent.
+proc as_pte(space, va) {
+    alloc t := __peek64(space + AS_PML4)
+    alloc level := 3
+    loop level > 0 {
+        alloc e := __peek64(t + vmm_index(va, level) * 8)
+        if (e & PTE_P) == 0 {
+            return 0
+        }
+        t := phys_to_virt(e & PTE_ADDR_MASK)
+        level -= 1
+    }
+    return t + vmm_index(va, 0) * 8
+}
+
+# The kernel's address for the page of a program that holds `va`, given memory
+# if it has none yet. 0 when the program may not use it that way, or when
+# there is no memory left (uvm_oom is then 1).
+alloc uvm_oom          := 0
+
+proc as_page(space, va, how) {
+    uvm_oom := 0
+    if va < USER_MIN or va >= USER_END {
+        return 0
+    }
+    alloc a := as_find(space, va)
+    if a == 0 {
+        return 0
+    }
+    alloc flags := __peek64(a + AREA_FLAGS)
+    if how == UVM_WRITE and (flags & AREA_WRITE) == 0 {
+        return 0
+    }
+    if how == UVM_EXEC and (flags & AREA_EXEC) == 0 {
+        return 0
+    }
+    alloc page := va & (-4096)
+    alloc pte := as_pte(space, page)
+    if pte != 0 {
+        alloc e := __peek64(pte)
+        if (e & PTE_P) != 0 {
+            return phys_to_virt(e & PTE_ADDR_MASK)
+        }
+    }
+    if pmm_free_pages < UVM_KEEP_FREE {
+        uvm_oom := 1
+        return 0
+    }
+    alloc mem := pmm_alloc_page()
+    if mem == 0 {
+        uvm_oom := 1
+        return 0
+    }
+    alloc bits := PTE_U
+    if (flags & AREA_WRITE) != 0 { bits := bits | PTE_W }
+    if (flags & AREA_EXEC) == 0 { bits := bits | vmm_nx }
+    if vmm_map(__peek64(space + AS_PML4), page, virt_to_phys(mem), bits) == 0 {
+        pmm_free_page(mem)
+        uvm_oom := 1
+        return 0
+    }
+    __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
+    return mem
+}
+
+# Take [start, end) away from a program: the pages, and the areas or the parts
+# of them that lie inside.
+proc as_unmap(space, start, end) {
+    alloc i := 0
+    loop i < __peek64(space + AS_NAREAS) {
+        alloc a := as_area(space, i)
+        alloc s := __peek64(a + AREA_START)
+        alloc e := __peek64(a + AREA_END)
+        alloc flags := __peek64(a + AREA_FLAGS)
+        if e <= start or s >= end {
+            i += 1
+            continue
+        }
+        alloc lo := s
+        if lo < start { lo := start }
+        alloc hi := e
+        if hi > end { hi := end }
+        if lo > s and hi < e {
+            # A hole in the middle: the area becomes two.
+            if as_insert_at(space, i + 1, hi, e, flags) == 0 {
+                return 0
+            }
+            __poke64(as_area(space, i) + AREA_END, lo)
+        } elif lo > s {
+            __poke64(a + AREA_END, lo)
+        } elif hi < e {
+            __poke64(a + AREA_START, hi)
+        } else {
+            as_remove_at(space, i)
+            i -= 1
+        }
+        alloc va := lo
+        loop va < hi {
+            alloc pte := as_pte(space, va)
+            if pte == 0 {
+                # No table here: go on at the next 2 MiB boundary.
+                va := (va | 0x1FFFFF) + 1
+                continue
+            }
+            alloc old := __peek64(pte)
+            if (old & PTE_P) != 0 {
+                __poke64(pte, 0)
+                __invlpg(va)
+                pmm_free_page(phys_to_virt(old & PTE_ADDR_MASK))
+                __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) - 1)
+            }
+            va += PAGE_SIZE
+        }
+        i += 1
+    }
+    return 1
+}
+
+# === Copying ================================================================
+
+# Move n bytes between the kernel and a program, a page at a time. Returns 1,
+# or 0 when some of the range is not the program's to use that way.
+proc uvm_copy(space, kptr, uva, n, how) {
+    if n < 0 or uva < USER_MIN or uva > USER_END or n > USER_END - uva {
+        return 0
+    }
+    alloc done := 0
+    loop done < n {
+        alloc va := uva + done
+        alloc page := as_page(space, va, how)
+        if page == 0 {
+            return 0
+        }
+        alloc off := va & 4095
+        alloc part := PAGE_SIZE - off
+        if part > n - done {
+            part := n - done
+        }
+        if how == UVM_READ {
+            __memcpy(kptr + done, page + off, part)
+        } else {
+            __memcpy(page + off, kptr + done, part)
+        }
+        done += part
+    }
+    return 1
+}
+
+proc copy_from_user(space, dst, uva, n) {
+    return uvm_copy(space, dst, uva, n, UVM_READ)
+}
+
+proc copy_to_user(space, uva, src, n) {
+    return uvm_copy(space, src, uva, n, UVM_WRITE)
+}
+
+# Copy a NUL-terminated string in. Returns its length, or -1 when it is not
+# readable or does not fit in `max` bytes with its NUL.
+proc copy_cstr_from_user(space, dst, uva, max) {
+    alloc i := 0
+    alloc page := 0
+    loop i < max {
+        alloc va := uva + i
+        if page == 0 or (va & 4095) == 0 {
+            page := as_page(space, va, UVM_READ)
+            if page == 0 {
+                return -1
+            }
+        }
+        alloc ch := __peek8(page + (va & 4095))
+        __poke8(dst + i, ch)
+        if ch == 0 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}

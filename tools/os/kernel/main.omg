@@ -10,6 +10,7 @@ proc daemon_clock() {
         if gui_fs_busy == 0 {
             alloc flags := hal_irq_save()
             rtc_read()
+            clock_sync()
             hal_irq_restore(flags)
         }
         sched_sleep(50)
@@ -33,6 +34,9 @@ proc kernel_isr_dispatch(frame_ptr) {
     # Vectors 0..31: CPU exceptions (fault.omg).
     if vec < 32 {
         return fault_on_exception(frame_ptr)
+    }
+    if vec == VEC_SYSCALL {
+        return syscall_dispatch(frame_ptr)
     }
 
     # Vector 32 (IRQ 0): 100 Hz PIT timer or voluntary software __yield().
@@ -110,7 +114,10 @@ proc kernel_irq(vec) {
 }
 
 proc isr_dispatch(frame_ptr) {
-    return kernel_isr_dispatch(frame_ptr)
+    if (__peek64(frame_ptr + IFRAME_RFLAGS) & RFLAGS_AC) != 0 {
+        cpu_clac()
+    }
+    return proc_on_return(kernel_isr_dispatch(frame_ptr))
 }
 
 # === Automated COM1 Boot Self-Test ==========================================
@@ -460,6 +467,253 @@ proc selftest_fs_limit() {
     return ok
 }
 
+# An address space: areas join, split and refuse to overlap; memory comes on
+# first use and goes back; and nothing outside the areas can be reached.
+proc selftest_uvm() {
+    alloc free0 := pmm_free_pages
+    alloc used0 := heap_used_bytes
+    alloc space := as_new()
+    alloc buf := kcalloc(8192)
+    if space == 0 or buf == 0 {
+        return 0
+    }
+    alloc ok := 1
+    alloc base := USER_MMAP_BASE
+    # Four areas that touch, added out of order, become one.
+    if as_add(space, base + 0x3000, base + 0x4000, AREA_WRITE) == 0 { ok := 0 }
+    if as_add(space, base, base + 0x1000, AREA_WRITE) == 0 { ok := 0 }
+    if as_add(space, base + 0x1000, base + 0x3000, AREA_WRITE) == 0 { ok := 0 }
+    if __peek64(space + AS_NAREAS) != 1 { ok := 0 }
+    if as_add(space, base + 0x2000, base + 0x6000, AREA_WRITE) != 0 { ok := 0 }
+    if as_add(space, USER_MIN - 0x1000, USER_MIN + 0x1000, 0) != 0 { ok := 0 }
+    if as_add(space, USER_END - 0x1000, USER_END + 0x1000, 0) != 0 { ok := 0 }
+    if as_find_gap(space, 0x5000) != base + 0x4000 { ok := 0 }
+    if as_find_gap(space, USER_END) != 0 { ok := 0 }
+
+    # Copy across a page boundary and back.
+    st_fill(buf, 6000, 5)
+    if copy_to_user(space, base + 0x800, buf, 6000) == 0 { ok := 0 }
+    __memset(buf, 0, 8192)
+    if copy_from_user(space, buf, base + 0x800, 6000) == 0 { ok := 0 }
+    if st_filled(buf, 6000, 5) == 0 { ok := 0 }
+    if __peek64(space + AS_PAGES) != 2 { ok := 0 }
+
+    # Out of the area, into the kernel, and lengths that wrap around.
+    if copy_to_user(space, base + 0x3800, buf, 0x1000) != 0 { ok := 0 }
+    if copy_from_user(space, buf, 0x00100000, 8) != 0 { ok := 0 }
+    if copy_from_user(space, buf, DIRECT_BASE + 0x400000, 8) != 0 { ok := 0 }
+    if copy_from_user(space, buf, 0, 8) != 0 { ok := 0 }
+    if copy_from_user(space, buf, base, -1) != 0 { ok := 0 }
+    if copy_from_user(space, buf, base, 0x7FFFFFFFFFFFFFFF) != 0 { ok := 0 }
+    if copy_from_user(space, buf, 1 << 63, 8) != 0 { ok := 0 }
+
+    # A string must end inside the area.
+    __memset(buf, 65, 8192)
+    if copy_to_user(space, base + 0x3000, buf, 0x1000) == 0 { ok := 0 }
+    if copy_cstr_from_user(space, buf, base + 0x3FF0, 1024) != -1 { ok := 0 }
+    __poke8(buf, 0)
+    if copy_to_user(space, base + 0x3FFF, buf, 1) == 0 { ok := 0 }
+    if copy_cstr_from_user(space, buf, base + 0x3FF0, 1024) != 15 { ok := 0 }
+    if copy_cstr_from_user(space, buf, base + 0x3FF0, 15) != -1 { ok := 0 }
+
+    # A read-only area can be read, not written.
+    if as_add(space, base + 0x10000, base + 0x11000, 0) == 0 { ok := 0 }
+    if copy_from_user(space, buf, base + 0x10000, 8) == 0 or __peek64(buf) != 0 { ok := 0 }
+    if copy_to_user(space, base + 0x10000, buf, 8) != 0 { ok := 0 }
+
+    # A hole in the middle makes two areas, and its page is gone.
+    if as_unmap(space, base + 0x1000, base + 0x2000) == 0 { ok := 0 }
+    if __peek64(space + AS_NAREAS) != 3 { ok := 0 }
+    if copy_from_user(space, buf, base + 0x1000, 8) != 0 { ok := 0 }
+    if copy_from_user(space, buf, base + 0xFF8, 8) == 0 { ok := 0 }
+    if copy_from_user(space, buf, base + 0x2000, 8) == 0 { ok := 0 }
+
+    # As many areas as there may be, which is more than the list starts with
+    # room for.
+    alloc i := 0
+    loop i < AS_MAX_AREAS and as_add(space, base + 0x100000 + i * 0x2000, base + 0x101000 + i * 0x2000, AREA_WRITE) != 0 {
+        i += 1
+    }
+    if i != AS_MAX_AREAS - 3 or __peek64(space + AS_NAREAS) != AS_MAX_AREAS { ok := 0 }
+    if as_unmap(space, USER_MIN, USER_END) == 0 or __peek64(space + AS_NAREAS) != 0 { ok := 0 }
+    if __peek64(space + AS_PAGES) != 0 { ok := 0 }
+
+    as_free(space)
+    kfree(buf)
+    if pmm_free_pages != free0 or heap_used_bytes != used0 {
+        ok := 0
+    }
+    return ok
+}
+
+# Load a program whose headers have been damaged, one byte at a time. Whatever
+# the loader decides, it must decide it, and give the memory back.
+proc selftest_elf() {
+    alloc name := omg_cstr("about")
+    if fs_find(name) < 0 {
+        return -1
+    }
+    alloc free0 := pmm_free_pages
+    alloc used0 := heap_used_bytes
+    alloc b := kmalloc(FS_MAX_FILE_BYTES)
+    if b == 0 {
+        return 0
+    }
+    alloc n := fs_read(name, b, FS_MAX_FILE_BYTES)
+    alloc ok := n > 0
+    alloc refused := 0
+    alloc at := 0
+    # at = 0 leaves it whole.
+    loop at < 64 + 3 * 56 {
+        alloc old := __peek8(b + at)
+        alloc how := 0
+        loop how < 3 {
+            if at > 0 {
+                if how == 0 { __poke8(b + at, old ^ 0x80) }
+                elif how == 1 { __poke8(b + at, 0xFF) }
+                else { __poke8(b + at, old ^ 1) }
+            }
+            alloc space := as_new()
+            alloc r := elf_load(space, b, n)
+            as_free(space)
+            if at == 0 and r <= 0 { ok := 0 }
+            if r < 0 { refused += 1 }
+            how += 1
+        }
+        __poke8(b + at, old)
+        at += 1
+    }
+    # And cut short.
+    at := 0
+    loop at < n {
+        alloc space2 := as_new()
+        if elf_load(space2, b, at) > 0 { ok := 0 }
+        as_free(space2)
+        at += 997
+    }
+    kfree(b)
+    if refused == 0 or pmm_free_pages != free0 or heap_used_bytes != used0 {
+        ok := 0
+    }
+    return ok
+}
+
+alloc st_fpu       := 0          # two patterns and two results, 512 bytes each
+alloc st_fpu_n     := 0
+alloc st_fpu_done  := 0
+alloc st_fpu_bad   := 0
+
+# Load the SSE registers with a pattern, spin while the other task does the
+# same with another one, and see whether the pattern is still there.
+proc selftest_fpu_task() {
+    alloc flags := hal_irq_save()
+    alloc want := st_fpu + st_fpu_n * 512
+    st_fpu_n += 1
+    hal_irq_restore(flags)
+    cpu_fxrstor(want)
+    alloc until := pit_ticks + 12
+    loop pit_ticks < until {
+        __pause()
+    }
+    cpu_fxsave(want + 1024)
+    # xmm0 to xmm15 are the 256 bytes from 160.
+    if __memcmp(want + 160, want + 1024 + 160, 256) != 0 {
+        st_fpu_bad += 1
+    }
+    st_fpu_done += 1
+    return 0
+}
+
+proc selftest_fpu() {
+    alloc tasks0 := sched_task_count()
+    st_fpu := kcalloc(2048)
+    alloc areas := kcalloc(1024)
+    if st_fpu == 0 or areas == 0 {
+        return 0
+    }
+    st_fpu_n := 0
+    st_fpu_done := 0
+    st_fpu_bad := 0
+    alloc i := 0
+    loop i < 2 {
+        fpu_area_init(st_fpu + i * 512)
+        fpu_area_init(areas + i * 512)
+        st_fill(st_fpu + i * 512 + 160, 256, 11 + i)
+        alloc idx := sched_take_slot(omg_cstr("selftest"))
+        if idx < 0 {
+            return 0
+        }
+        sched_make_frame(sched_slot_ptr(idx), kstack_top(idx), selftest_fpu_task)
+        __poke64(sched_slot_ptr(idx) + TASK_FX, areas + i * 512)
+        sched_start(idx)
+        i += 1
+    }
+    alloc limit := pit_ticks + 200
+    loop pit_ticks < limit and (st_fpu_done < 2 or sched_task_count() != tasks0) {
+        sched_sleep(1)
+    }
+    if st_fpu_done < 2 or sched_task_count() != tasks0 {
+        return 0
+    }
+    kfree(areas)
+    kfree(st_fpu)
+    return st_fpu_bad == 0
+}
+
+# A fault in the kernel while it works for a program ends that program. The
+# "program" here is a kernel task with a process object.
+proc selftest_bad_syscall() {
+    __poke64(sched_slot_ptr(sched_cur) + TASK_PROC, st_block)
+    st_survived := __peek64(0x30) | 1
+    return 0
+}
+
+# Run the `about` program: it ends by itself with code 0, has printed what it
+# should, and leaves no memory behind.
+proc selftest_program() {
+    alloc name := omg_cstr("about")
+    if fs_find(name) < 0 {
+        return -1
+    }
+    sched_reap()
+    alloc free0 := pmm_free_pages
+    alloc used0 := heap_used_bytes
+    alloc p := proc_spawn(name, omg_cstr("about x"), 1)
+    if p < 0 {
+        return 0
+    }
+    alloc until := pit_ticks + 300
+    loop pit_ticks < until and __peek64(p + P_STATE) != P_ENDED {
+        sched_wait(CHAN_DESKTOP, 1)
+    }
+    alloc want := "Argument 1: x"
+    alloc hit := 0
+    alloc ch := con_next()
+    loop ch >= 0 {
+        if ch == __peek8(omg_cstr(want) + hit) {
+            hit += 1
+            if hit == omg_slen(want) {
+                break
+            }
+        } else {
+            hit := 0
+        }
+        ch := con_next()
+    }
+    loop con_next() >= 0 { }
+    if __peek64(p + P_STATE) != P_ENDED {
+        proc_kill(p)
+        return 0
+    }
+    alloc code := __peek64(p + P_EXIT)
+    proc_free(p)
+    sched_reap()
+    # Its slot keeps its kernel stack, which may be a new one: at most the
+    # stack's pages and one table.
+    alloc kept := free0 - pmm_free_pages
+    return code == 0 and hit == omg_slen(want) and heap_used_bytes == used0 and kept >= 0 and kept <= 5
+}
+
 # Tasks that do something they must not. Each one would set st_survived if the
 # kernel let it go on.
 proc selftest_bad_read() {
@@ -533,6 +787,10 @@ proc selftest_faults() {
     }
     kfree(st_block)
     st_check("fault-stack-overflow", st_must_fault(selftest_bad_stack, 8, 0) and kstack_is_guard(fault_addr) != 0)
+    st_block := kcalloc(P_SIZE)
+    __poke64(st_block + P_STATE, P_RUNNING)
+    st_check("fault-in-syscall", st_must_fault(selftest_bad_syscall, 14, 0x30) and __peek64(st_block + P_STATE) == P_ENDED and __peek64(st_block + P_EXIT) == 139)
+    kfree(st_block)
     st_check("fault-divide", st_must_fault(selftest_bad_divide, 0, 0))
     st_check("fault-frees-lock", st_must_fault(selftest_bad_lock, 14, 0x20) and ata_lock == 0)
     return 0
@@ -608,6 +866,11 @@ proc kernel_boot_selftest() {
     st_report("vm-fib", selftest_vm("fib.omg", "fib(15) = 610"))
     st_report("vm-sysinfo", selftest_vm("sysinfo.omg", 0))
 
+    st_check("fpu-switch", selftest_fpu())
+    st_check("address-space", selftest_uvm())
+    st_report("elf-loader", selftest_elf())
+    st_report("program", selftest_program())
+
     if sb16_present != 0 {
         if sb16_irqs == 0 {
             sched_sleep(22)
@@ -681,6 +944,7 @@ proc kernel_main() {
     pit_init(100)
     timing_init()
     rtc_read()
+    clock_sync()
     ser_puts("[OMG-OS] PIC + IDT(48) + PIT(100Hz) + RTC ready")
     ser_nl()
 
@@ -691,6 +955,7 @@ proc kernel_main() {
     heap_init()
     fault_init()
     cpu_ops_init()
+    alloc has_syscall := cpu_syscall_stub_init()
     gdt_init()
     if vmm_init() == 0 {
         kernel_panic("not enough memory for the kernel's page tables")
@@ -710,6 +975,11 @@ proc kernel_main() {
 
     # 4. CPUID hardware identification & PCI Configuration Space bus scan.
     cpu_init()
+    if has_syscall == 0 {
+        kernel_panic("the interrupt stubs are not what the system call entry expects")
+    }
+    syscall_init()
+    alloc guards := cpu_user_guards()
     pci_init()
     alloc feat_buf := kcalloc(128)
     if feat_buf != 0 {
@@ -733,6 +1003,15 @@ proc kernel_main() {
 
     # 5. Preemptive task scheduler, PS/2 input drivers & Sound Blaster 16 audio.
     sched_init()
+    proc_init()
+    ser_puts("[OMG-OS] User mode ready (smep=")
+    ser_dec((guards & CR4_SMEP) != 0)
+    ser_puts(" smap=")
+    ser_dec((guards & CR4_SMAP) != 0)
+    ser_puts(" umip=")
+    ser_dec((guards & CR4_UMIP) != 0)
+    ser_puts(")")
+    ser_nl()
     kbd_init()
     mouse_init()
     sb16_init()

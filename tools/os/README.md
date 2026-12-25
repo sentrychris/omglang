@@ -2,9 +2,9 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 10 starter OMG scripts and docs, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 11 starter files, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
-Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE, SATA (AHCI) or NVMe disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
+OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE, SATA (AHCI) or NVMe disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
 ---
 
@@ -37,7 +37,7 @@ You can also package any standalone custom raw-mode OMG kernel with `--kernel`:
 bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--isr isr_dispatch] custom
 ```
 
-`--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports.
+`--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports. `--add <file>[=name]` puts another file on the disk; it may be repeated.
 
 ### 2. Boot in Oracle VirtualBox (Windows)
 
@@ -82,10 +82,10 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 
 | File | Role |
 | ---- | ---- |
-| [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), OMGFS v1 formatter (10 starter files), and Fixed VHD writer |
+| [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), OMGFS v1 formatter (11 starter files, one of them a compiled program), and Fixed VHD writer |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 48-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
-| [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`), assembled into one page at boot; the kernel's GDT and TSS |
+| [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `fxrstor`, `rdrand`), assembled into one page at boot; the kernel's GDT and TSS; the `SYSCALL` entry point |
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (15 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
@@ -98,6 +98,10 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
+| [`tools/os/kernel/uvm.omg`](kernel/uvm.omg) | Address spaces of programs: which ranges a program may use, memory given to it on first use, and copying to and from it with every address checked |
+| [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting, ending and killing them, their open files, and the console between them and OMG Terminal |
+| [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
+| [`tools/os/programs/`](programs/) | OMG programs that `build_os.omg` compiles onto the disk |
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
@@ -109,6 +113,7 @@ The bootloader maps the first 4 GiB onto itself, all of it writable and executab
 | Virtual Address | What | Access |
 | --------------- | ---- | ------ |
 | `0x0000_0000_0000_0000` – `0x0000_0000_003F_FFFF` | The low 4 MiB, same virtual as physical, only the pages in use | Kernel code: read, execute. Kernel data, TSS, DMA buffer, boot stack: read, write. GDT, IDT, E820 map, BootInfo, BIOS area: read. Everything else, page 0 included: absent |
+| `0x0000_0000_0040_0000` – `0x0000_3FFF_FFFF_FFFF` | The running program, if there is one ([Programs](#programs)). Different for each | As the program's areas say, never both write and execute |
 | `0x0000_4000_0040_0000` – `0x0000_4000_FFFF_FFFF` | The direct map: physical 4 MiB – 4 GiB. Pages from `pmm_alloc_page`, the heap and the framebuffer are used through it (`phys_to_virt`, `virt_to_phys`) | Read, write |
 | `0x0000_4080_0000_0000`+ | Kernel stacks, one per 64 KiB: 16 KiB of stack at the top, nothing below it | Read, write |
 
@@ -116,7 +121,32 @@ No page is both writable and executable (on CPUs with NX; the kernel prints `no-
 
 When a task faults, the kernel ends that task, frees the disk lock if it held it, prints a `[FAULT]` report on COM1 and a line in OMG Terminal, and goes on. It stops the machine (`[PANIC]`, and a red box on the screen) when the fault is in the desktop task or happened with interrupts off, because kernel data may then be half-changed. The addresses in a report can be looked up in the file that `build_os.omg --map` writes.
 
-All tasks still run in ring 0 and share one address space: this protects against bugs, not against hostile programs.
+The desktop, its built-in apps, the OMG-VM and the drivers all run in ring 0 and share the kernel's memory. Between them this protects against bugs, not against hostile code. Programs are kept apart from the kernel and from each other by the CPU.
+
+### Programs
+
+A program is a static x86-64 ELF file, such as `omg --build` writes on Linux. Build one, put it on the disk image, and type its name in OMG Terminal:
+
+```sh
+bin/omg --build hello.omg hello
+bin/omg tools/os/build_os.omg --add hello omgos
+```
+
+Each program has page tables of its own and runs in ring 3. Memory it asks for costs nothing until it is touched; its stack can grow to 64 MiB. A program that touches anything outside its memory is stopped with exit code 139, and one stopped with `Ctrl+C` or `kill` ends with 137. When it ends, for whatever reason, its files are closed and all of its memory is given back.
+
+While a program runs in the foreground, the terminal is its screen and keyboard. Input goes to it a line at a time; `Ctrl+D` is the end of input. With `&` at the end of the command it runs in the background, with its input at its end from the start. Escape sequences in the output are left out, and characters outside ASCII are shown as `?`.
+
+The kernel answers these Linux system calls, which are the ones the OMG runtime needs for files, the console, memory, the clock and random numbers: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (private anonymous memory only), `munmap`, `nanosleep`, `getpid`, `exit`, `exit_group`, `getcwd`, `rename`, `unlink`, `readlink` (`/proc/self/exe` only), `getrlimit`, `getuid`, `getdents64`, `clock_gettime` and `getrandom`. The last needs a CPU with `RDRAND`; without one it fails, because the kernel has no other source of random numbers. Any other call fails with "function not implemented", so in a program `subprocess`, `fork`, sockets, windows, sound, pseudo-terminals and raw key input raise an error.
+
+Limits to know about:
+
+- A file holds at most 64 KiB, and so does a program. `hello` is about 17 KiB; importing `std/str` adds about 80 KiB.
+- There is one directory, `/`. What a program writes to a file reaches the disk when it closes the file.
+- 14 tasks can exist at once, two of which are the kernel's own; the terminal starts at most 8 programs.
+- Programs may not use the last 1 MiB of free memory, so that the kernel can still end them.
+- The time of day comes from the RTC, which is taken to be in UTC, in steps of 10 ms.
+
+When the CPU offers them, SMEP, SMAP and UMIP are on: the kernel cannot run or touch a program's pages by mistake, and a program cannot read where the kernel's tables are. There is no protection against side channels such as Meltdown and Spectre: the kernel stays mapped while programs run.
 
 ### Physical Memory Map
 
@@ -160,7 +190,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 
 ## Performance & Desktop UX Highlights
 
-- **Hardware-Accelerated Dirty-Rect Compositor:** Uses raw x86-64 `__memset32` (`rep stosd`) fills and `__memcpy64` (`rep movsq`) / `__memcpy32` scanline blits with scissor-clipped dirty rectangles so only changed regions are re-rendered and blitted to VRAM. When idle, the desktop loop executes `__hlt` to minimize host CPU usage.
+- **Hardware-Accelerated Dirty-Rect Compositor:** Uses raw x86-64 `__memset32` (`rep stosd`) fills and `__memcpy64` (`rep movsq`) / `__memcpy32` scanline blits with scissor-clipped dirty rectangles so only changed regions are re-rendered and blitted to VRAM. When there is nothing to do, the desktop sleeps and the idle task halts the CPU until the next interrupt.
 - **14×18 Direct-VRAM Cursor Fast Path:** The backbuffer stays 100% cursor-free; pointer movement restores the old `14×18` cursor patch from the backbuffer and stamps the arrow directly into VRAM without triggering a full-screen redraw.
 - **Modern Window Management:** Draggable Z-ordered windows with **Minimize**, **Maximize/Restore** (titlebar button or double-click), a `14×14` **bottom-right corner resize grip**, **Tile Windows**, **Cascade Windows**, and **`Ctrl+Tab`** window cycling.
 - **4 Live-Switchable Wallpaper Themes:** **0** *Midnight Nebula*, **1** *Synthwave Sunset*, **2** *Emerald Matrix*, and **3** *Solar Amber* — switchable anytime via the Start Menu, right-click context menu, or `theme 0..3` in Terminal.
@@ -188,9 +218,10 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `df` | Show OMGFS v1 slot usage and payload capacity |
 | `edit [file]` | Open **OMG Edit** (optionally loading or creating `<file>`) |
 | `run <file.omg>` | Execute an OMG script from OMGFS on **OMG-VM 2.0** (CLI or live **OMG App** canvas) |
+| `<program> [arguments] [&]` | Run a compiled program from the disk ([Programs](#programs)), such as `about`; `run <program>` does the same. `Ctrl+C` stops it |
 | `eval <code>` | Evaluate an inline OMG snippet directly on **OMG-VM 2.0** |
 | `ps` | Show all preemptive kernel tasks (`PID`, state, ticks, name) |
-| `kill <pid>` | Terminate a background task (PID 0 `kernel/wm` is protected) |
+| `kill <pid>` | Terminate a program or a background task (PID 0 `kernel/wm` is protected) |
 | `mem` | Inspect E820 physical RAM pages and coalescing kernel heap stats |
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
@@ -328,9 +359,9 @@ Hosted in the **OMG App** window (`64×64` up to `384×260×32bpp`):
 | `gfx_mouse_y()` | Current mouse Y coordinate relative to the canvas |
 | `gfx_mouse_btn()` | Current mouse button bitmask (bit 0 = left, bit 1 = right) |
 
-### Pre-Installed Starter Files (10 Files on OMGFS v1)
+### Pre-Installed Starter Files (11 Files on OMGFS v1)
 
-Every freshly built image ships with 10 files pre-populated in slots `0..9` on OMGFS:
+Every freshly built image ships with 11 files pre-populated in slots `0..10` on OMGFS:
 
 1. `readme.txt` — OMG-OS 2.0 welcome guide and command quick-reference
 2. `hello.omg` — prints live uptime ticks and free physical RAM
@@ -342,24 +373,25 @@ Every freshly built image ships with 10 files pre-populated in slots `0..9` on O
 8. `mandelbrot.omg` — fixed-point (`scale = 256`) multi-color `240×180` Mandelbrot fractal renderer
 9. `bounce.omg` — interactive `320×220` neon bouncing orbs with `arr_*` physics, mouse magnet attraction (`gfx_mouse_*`), and SB16 `synth_play` chimes
 10. `sysinfo.omg` — full hardware/OS telemetry report (`cpu_mhz()`, `pci_count()`, RAM, tasks, OMGFS, uptime — also verified during boot self-test)
+11. `about` — a compiled program ([`programs/about.omg`](programs/about.omg)) that says where and when it runs (run by the boot self-test)
 
 ---
 
 ## Running the Test Suite
 
-Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~2 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS v1 superblock & all 10 starter files at slots `0..9`, Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
+Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~2 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS v1 superblock & all 11 starter files at slots `0..10`, Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
 
 ```sh
 tests/run.sh os
 ```
 
-Boot it for real in QEMU with no window (~30 seconds; needs `qemu-system-x86_64`, and skips itself without it). CI runs this on every pull request:
+Boot it for real in QEMU with no window (~60 seconds; needs `qemu-system-x86_64`, and skips itself without it). CI runs this on every pull request:
 
 ```sh
 tests/run.sh os-boot
 ```
 
-It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
+It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, runs compiled OMG programs on a second machine (files, input, memory, three at once, and ones that reach for the kernel's memory), boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
 
 ### Boot Self-Test
 
@@ -369,7 +401,7 @@ The kernel tests itself on every boot and prints one line per check on COM1, the
 [SELFTEST] ok   pmm
 [SELFTEST] ok   preempt
 [SELFTEST] skip omgfs-write
-[SELFTEST] RESULT PASS ok=10 fail=0 skip=1
+[SELFTEST] RESULT PASS ok=15 fail=0 skip=2
 ```
 
 ### Kernel Command Line
@@ -383,7 +415,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | Option | Effect |
 | ------ | ------ |
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
-| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), and starts six tasks that break the rules to see that each is stopped |
+| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), and starts seven tasks that break the rules to see that each is stopped |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.
