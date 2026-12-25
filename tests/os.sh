@@ -636,6 +636,13 @@ image put "$OS_W/files.img" "$OS_W/short.txt" some/where/large.bin
 assert_eq "putting a file replaces the one before" "large.bin  6" "$(image ls "$OS_W/files.img" some/where)"
 assert_contains "a directory with something in it stays" "is not empty" "$(image rm "$OS_W/files.img" some)"
 assert_contains "a file that is not there is an error" "there is no nothing.txt" "$(image rm "$OS_W/files.img" nothing.txt)"
+image link "$OS_W/files.img" ../../short.txt some/where/link
+assert_contains "a link is shown with what it leads to" "link -> ../../short.txt" "$(image ls "$OS_W/files.img" some/where)"
+assert_contains "check counts it" "14 files, 3 directories, 1 links, " "$(image check "$OS_W/files.img")"
+assert_contains "it has no contents of its own" "is a link to ../../short.txt" "$(image get "$OS_W/files.img" some/where/link "$OS_W/link.txt")"
+assert_contains "and is not written over" "is a link to ../../short.txt" "$(image put "$OS_W/files.img" "$OS_W/short.txt" some/where/link)"
+assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_W/files.img" x short.txt)"
+image rm "$OS_W/files.img" some/where/link
 image rm "$OS_W/files.img" some/where/large.bin
 image rm "$OS_W/files.img" some/where
 image rm "$OS_W/files.img" some
