@@ -35,7 +35,7 @@ rawc_programs() {
         case $name in lib|privileged) continue ;; esac      # the second is only about x86-64
         cat tests/raw/lib.omg "$src" > "$RAWC_W/$name.omg"
         # fxsave is an instruction of x86-64.
-        [ "$what" = "64-bit ARM" ] &&
+        [[ $what == "64-bit ARM"* ]] &&
             sed -i 's/^    state()$/    show("mxcsr", 8064)\n    show("changed", 7936)/' "$RAWC_W/$name.omg"
         if ! out=$("$RAWC_W/raw-to-c" "$RAWC_W/$name.c" "$RAWC_W/$name.omg" 2>&1 &&
             "$@" "${RAWC_FLAGS[@]}" -o "$RAWC_W/$name" "$RAWC_W/$name.c" 2>&1); then
@@ -53,6 +53,8 @@ case "$(uname -m)" in
 esac
 if command -v aarch64-linux-gnu-gcc > /dev/null && command -v qemu-aarch64 > /dev/null; then
     rawc_programs "64-bit ARM" qemu-aarch64 aarch64-linux-gnu-gcc -O2 -fno-tree-loop-distribute-patterns -mno-outline-atomics
+    # As the kernel for the handheld is built, for several cores.
+    rawc_programs "64-bit ARM, in order" qemu-aarch64 aarch64-linux-gnu-gcc -O2 -fno-tree-loop-distribute-patterns -mno-outline-atomics -DRAW_ORDERED
 elif [ "$(uname -m)" != aarch64 ]; then
     echo "  (64-bit ARM skipped: needs aarch64-linux-gnu-gcc and qemu-aarch64)"
 fi

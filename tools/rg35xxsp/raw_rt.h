@@ -52,6 +52,37 @@ typedef union { uint32_t w; float f; } raw_float;
 /* --- memory ------------------------------------------------------------ */
 
 #define AT(type, p) (*(volatile type *)(uintptr_t)(p))
+
+/* A core of x86-64 shows the others what it writes in the order it was
+ * written in, and reads in order too. One of 64-bit ARM does neither, and a
+ * program for several cores that was written for x86-64 relies on it all over.
+ * With RAW_ORDERED every __peek and __poke and every global variable is read
+ * by a load-acquire and written by a store-release, which gives the same
+ * order. Those instructions want an address that is a multiple of their size;
+ * for others a barrier does it. __memcpy and __memset stay as they are: they
+ * are in order against the __peek and __poke before and after them. */
+#if defined(__aarch64__) && defined(RAW_ORDERED)
+#define FIT(type, p) __builtin_expect(((p) & (sizeof(type) - 1)) == 0, 1)
+#define ORDERED(type, name) \
+    ALWAYS W i__peek##name(W p) { \
+        if (FIT(type, p)) return __atomic_load_n((type *)(uintptr_t)p, __ATOMIC_ACQUIRE); \
+        W v = AT(type, p); \
+        __asm__ volatile("dmb ishld" : : : "memory"); \
+        return v; \
+    } \
+    ALWAYS W i__poke##name(W p, W v) { \
+        if (FIT(type, p)) { __atomic_store_n((type *)(uintptr_t)p, (type)v, __ATOMIC_RELEASE); return 0; } \
+        __asm__ volatile("dmb ish" : : : "memory"); \
+        AT(type, p) = (type)v; \
+        return 0; \
+    }
+ORDERED(uint8_t, 8)
+ORDERED(uint16_t, 16)
+ORDERED(uint32_t, 32)
+ORDERED(uint64_t, 64)
+#define GET(v) __atomic_load_n(&(v), __ATOMIC_ACQUIRE)
+#define PUT(v, to) __atomic_store_n(&(v), (to), __ATOMIC_RELEASE)
+#else
 ALWAYS W i__peek8(W p) { return AT(uint8_t, p); }
 ALWAYS W i__peek16(W p) { return AT(uint16_t, p); }
 ALWAYS W i__peek32(W p) { return AT(uint32_t, p); }
@@ -60,6 +91,9 @@ ALWAYS W i__poke8(W p, W v) { AT(uint8_t, p) = (uint8_t)v; return 0; }
 ALWAYS W i__poke16(W p, W v) { AT(uint16_t, p) = (uint16_t)v; return 0; }
 ALWAYS W i__poke32(W p, W v) { AT(uint32_t, p) = (uint32_t)v; return 0; }
 ALWAYS W i__poke64(W p, W v) { AT(uint64_t, p) = v; return 0; }
+#define GET(v) (v)
+#define PUT(v, to) ((v) = (to))
+#endif
 
 /* For a compiler that writes a call of them by itself. */
 void *memcpy(void *to, const void *from, __SIZE_TYPE__ n);

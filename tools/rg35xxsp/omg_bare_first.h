@@ -165,6 +165,18 @@ static long bare_number(const char *path) {
     return v;
 }
 
+/* The warmest of the processor's sensors, in degrees; 0: not known. */
+static long bare_heat(void) {
+    char path[] = "/sys/class/thermal/thermal_zone0/temp";
+    long most = 0;
+    for (int i = 0; i < 4; i++) {
+        path[sizeof "/sys/class/thermal/thermal_zone" - 1] = '0' + i;
+        long v = bare_number(path);
+        if (v > most) most = v;
+    }
+    return most / 1000;
+}
+
 static void bare_note_frame(void) {
     struct timespec t;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
@@ -183,7 +195,7 @@ static void bare_note_frame(void) {
                  (long long)((wall - bare_cost.begin) / 1000), (long long)(bare_cost.sum / bare_cost.frames),
                  (long long)bare_cost.most, (long long)bare_cost.late,
                  bare_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000,
-                 bare_number("/sys/class/thermal/thermal_zone0/temp") / 1000);
+                 bare_heat());
         bare_cost.sum = bare_cost.most = bare_cost.frames = bare_cost.late = 0;
         bare_cost.begin = wall;
     }

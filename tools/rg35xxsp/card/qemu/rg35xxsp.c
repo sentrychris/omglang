@@ -367,6 +367,10 @@ static void sp_key(DeviceState *dev, QemuConsole *src, InputEvent *e)
     };
     InputKeyEvent *k = e->u.key.data;
     int q = qemu_input_key_value_to_qcode(k->key);
+    /* 54 degrees, and 100 while H is held down. */
+    if (q == Q_KEY_CODE_H) for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, k->down ? 2107 : 2675);
+    /* The power key is at the power chip, which notes both ends of a press. */
+    if (q == Q_KEY_CODE_F12) PMIC(s->pmic)->regs[0x49] |= k->down ? 0x02 : 0x01;
     for (int i = 0; i < ARRAY_SIZE(map); i++)
         if (map[i].key == q) pin_set(s, map[i].bank, map[i].pin, !k->down);
 }
@@ -386,6 +390,7 @@ static void sp_reset(void *o)
     memcpy(s->reg + (RTC - DEV_BASE), keep, sizeof keep);
     for (int b = 0; b < 9; b++)                 /* pins sleep until told otherwise */
         for (int i = 0; i < 4; i++) wr(s, PIO + b * 0x24 + i * 4, 0x77777777);
+    for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, 2675);     /* 54 degrees */
     PMIC(s->pmic)->ptr = 0;
     for (int i = 0; i < 4; i++) cpu_reset(CPU(s->cpu[i]));
     if (!s->card || blk_pread(s->card, 8 * KiB, 512, head, 0) < 0) { error_report("no card"); return; }
@@ -473,6 +478,7 @@ static void sp_init(MachineState *m)
         qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di), &error_fatal);
         qdev_realize_and_unref(card, qdev_get_child_bus(DEVICE(&s->mmc[i]), "sd-bus"), &error_fatal);
         if (i == 0) s->card = blk_by_legacy_dinfo(di);
+        if (i == 2) s->level[4] &= ~(1u << 22);     /* the second slot */
     }
 
     object_initialize_child(OBJECT(m), "r-i2c", &s->r_i2c, TYPE_AW_I2C_SUN6I);
