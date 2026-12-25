@@ -25,7 +25,7 @@ requests have the rest.
   some (#139).
 - [`tools/desktop/`](tools/desktop/README.md): a window server written in
   OMG. It shows the windows of OMG programs side by side, unchanged, with
-  frames, four keyboard layouts and a clipboard, in a window on Linux or
+  frames, keyboard layouts and a clipboard, in a window on Linux or
   driven by a script with no screen. The first part of a desktop made of
   programs ([ADR 4](docs/adr/0004-the-desktop-is-programs.md)).
 - The window server shows itself on a bare screen too, on OMG OS and
@@ -49,8 +49,48 @@ requests have the rest.
 - Programs can start others and talk to them (`process_start`,
   `std/process`), use sockets that are a file on this machine, and have
   up to 64 windows (#151).
-- OMG OS runs programs built with `omg`, unchanged, in user mode (#149),
-  and has drivers for NVMe disks (#150) and the e1000 network card (#148).
+- `omg foo.omg` runs machine code: `fib(30)` takes 8 ms instead of 2.2
+  seconds. `omg --vm` is the interpreter
+  ([ADR 7](docs/adr/0007-omg-runs-machine-code.md), #154).
+- `omg --profile` says which procs and lines take the time, and
+  `omg --build --debug` makes programs that gdb and perf can read (#154).
+- Layouts name the fields of what is in memory in raw mode
+  ([ADR 8](docs/adr/0008-layouts-in-raw-mode.md), #154).
+- Calls for directories, links, owners, terminals, other processes and
+  other users, and `std/files` (#154).
+- OMG OS runs ordinary programs built with `omg`, unchanged, in user mode,
+  and static C programs, bash and busybox among them: about 145 of
+  Linux's system calls, signals, job control, terminals, `/proc` (#149).
+- OMG OS has a file system with folders, owners and an order of writes
+  that survives losing power, reads and writes FAT disks, and finds USB
+  sticks when they are plugged in (#149).
+- Drivers for NVMe, USB, HD Audio and Intel's e1000 network cards, UEFI
+  start, ACPI, all of the memory; TCP/IP with sockets for programs (#149).
+- **OMG OS starts into the desktop made of programs.** One command,
+  [`build_system.omg`](tools/os/README.md#all-of-the-system), puts the
+  kernel, the desktop, all applications, the commands and the compiler on
+  one disk, and a test uses that system as a person would.
+- **OMG OS builds itself**: on it, `omg` compiles its own source to the same
+  bytes as on Linux, and what comes out builds a disk that starts.
+- Applications for it: a terminal, a file manager, a system monitor with a
+  log viewer, a picture viewer, a calculator ([list](tools/apps/README.md)).
+- Files and text can be dragged from one program to another, also to and
+  from programs of others on Linux.
+- 39 keyboards with dead keys, second alphabets, and a sign in the bar
+  that says which alphabet is on.
+- The desktop asks what to do with a program that does not answer, and
+  says in time that the disk is nearly full or the battery nearly empty.
+- [A command shell](tools/shell/README.md) that does what `dash` does, and
+  [commands](tools/unix/README.md) from `ls` to `awk` that print what GNU's
+  print: 58 of them.
+- [Users](tools/login/README.md): a login screen, passwords, the command
+  `admin`, a screen that locks itself, home directories that are private
+  ([ADR 10](docs/adr/0010-users-and-logging-in.md)).
+- [Sound](tools/desktop/sound/README.md) on OMG OS, with a volume for each
+  program, in the bar and in the settings.
+- [An installer](tools/os/install/README.md) that puts OMG OS on a whole
+  disk and erases what was there, after asking, in text or in a window
+  ([ADR 9](docs/adr/0009-an-installed-disk.md)).
 - [A fuzzer](tests/fuzz/README.md) for the compiler and the back ends,
   and the C runtime under sanitizers in CI (#143).
 - [Releases](docs/agents/releasing.md) from a tag, and a comparison of
@@ -67,8 +107,19 @@ requests have the rest.
 
 ### Changed
 
-- The tests run side by side: a full run takes about four minutes on
-  four processors, down from more than ten.
+- Loops, fields of objects and dicts are faster on x86-64: the planets of
+  `nbody` 308 → 49 ms, `mandelbrot` 143 → 55 ms
+  ([figures](https://github.com/sentrychris/omglang/pull/154)). Sorting with
+  a proc that compares is 12% slower (#154).
+- A syntax error shows its line and what is wrong with it, and up to ten
+  are reported at once (#154).
+- A full disk is an error for the program that writes. Before, what did
+  not fit was lost without a word (#154).
+- Windows of the toolkit speak to the X server themselves, so they can ask
+  before they close. `OMG_WINDOW=runtime` brings the old way back.
+- `grep` in `tools/unix/` takes regular expressions, as GNU's does.
+- The tests run side by side: about four minutes on four processors
+  without OMG OS, down from more than ten.
 - CI leaves macOS out of pull requests that only touch pages, OMG OS,
   benchmarks or the editor extension. `main` is always tested on all
   three systems, and a run there is no longer cut short by the next
@@ -76,6 +127,10 @@ requests have the rest.
 
 ### Fixed
 
+- Of several servers that started at the same moment on one socket file, a
+  later one could take it from an earlier one (#154).
+- An import that was first met inside a proc crashed the program or left
+  its names unset (#154).
 - Objects of classes with methods are given back, and strings in C
   builds: 100,000 rounds of three objects kept 105 MB, now under 1 MB
   (#151).
