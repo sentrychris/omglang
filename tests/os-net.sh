@@ -437,6 +437,71 @@ osn_fire() {
     wait "$qemu"
 }
 osn_later osn_fire
+
+# osn_names: two machines on one cable that find each other by their names (tools/names).
+# The cable is QEMU's network, through a hub in the first one. On the second one the
+# service runs until Ctrl+C is pressed.
+osn_build=$("$OMG_NATIVE" --build tools/names/namesd.omg "$OSN_W/namesd" 2>&1)
+assert_contains "the service that finds names builds" "built:" "$osn_build"
+for osn_p in one two; do
+    echo "$osn_p" > "$OSN_W/$osn_p"
+    osn_build=$("$OSN_W/build_os" --add "$OSN_W/namesd=bin/namesd" --add "$OSN_W/usock=bin/usock" --add "$OSN_W/$osn_p=etc/hostname" \
+        --add tools/desktop/usr/lib/firewall=usr/lib/firewall "$OSN_W/names-$osn_p" 2>&1)
+    assert_contains "and a disk for the computer $osn_p" "OMG-OS Image Build Complete" "$osn_build"
+done
+osn_names() {
+    local run="$OSN_W/names" name qemu cable
+    local -a net
+    trap '' PIPE
+    cable=$((12000 + ($$ * 17 + RANDOM) % 7000))
+    for name in one two; do
+        mkfifo "$run-$name.mon"
+        if [ "$name" = one ]; then
+            net=(-netdev user,id=n0 -netdev hubport,hubid=1,id=h0,netdev=n0
+                -netdev "socket,id=n1,listen=127.0.0.1:$cable" -netdev hubport,hubid=1,id=h1,netdev=n1
+                -netdev hubport,hubid=1,id=h2 -device e1000e,netdev=h2,mac=52:54:00:00:00:01)
+        else
+            net=(-netdev "socket,id=n0,connect=127.0.0.1:$cable" -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:02)
+        fi
+        "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/names-$name.img" \
+            -serial "file:$run-$name.log" -monitor stdio \
+            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" "${net[@]}" \
+            < "$run-$name.mon" > "$run-$name.qemu" 2>&1 &
+        qemu="${qemu:-} $!"
+        [ "$name" = one ] && exec 7> "$run-one.mon" || exec 9> "$run-two.mon"
+        osn_wait "$run-$name.log" '^\[OMG-OS\] Desktop ready'
+        osn_wait "$run-$name.log" '^\[NET\] address 10\.'
+    done
+    exec 8>&7
+    osn_type "namesd &"
+    osn_wait "$run-one.log" '^\[TERM\] this computer is one.local'
+    exec 8>&9
+    osn_type "namesd"
+    osn_wait "$run-two.log" '^\[TERM\] this computer is two.local'
+    exec 8>&7
+    osn_type "ping two.local 1"
+    osn_wait "$run-one.log" '^\[TERM\] 1 sent, '
+    osn_type "usock find two.local"
+    osn_wait "$run-one.log" '^\[TERM\] found '
+    osn_type "namesd find two.local a"
+    osn_wait "$run-one.log" '^\[TERM\] two.local  \|^\[TERM\] namesd: '
+    osn_type "usock show /etc/resolv.conf"
+    osn_wait "$run-one.log" '^\[TERM\] nameserver '
+    exec 8>&9
+    osn_type "^"
+    sleep 2                             # it says goodbye first
+    osn_type "usock show /etc/resolv.conf"
+    osn_wait "$run-two.log" '^\[TERM\] nameserver '
+    exec 8>&7
+    osn_type "host two.local"
+    osn_wait "$run-one.log" '^\[TERM\] two.local: no such name'
+    echo quit >&7 2>/dev/null
+    echo quit >&9 2>/dev/null
+    exec 7>&- 8>&- 9>&-
+    # shellcheck disable=SC2086
+    wait $qemu
+}
+osn_later osn_names
 osn_begin
 
 # osn_programs: the machine that runs them. Leaves its log in programs.log, and
@@ -510,7 +575,7 @@ osn_programs() {
     osn_type "^"
     osn_wait "$log" '^\[TERM\] stopped$'
     osn_type "firewall allow tcp 8080 from 10.0.2.0/24"
-    osn_wait "$log" '^\[NET\] firewall: 3 rules'
+    osn_wait "$log" '^\[NET\] firewall: 4 rules'
     osn_type "firewall"
     osn_wait "$log" '^\[TERM\] Turned away:'
     osn_type "http_server /www 8080 --quiet --host 0.0.0.0"
@@ -644,7 +709,8 @@ assert_eq "and stops by itself when Ctrl+C is pressed" "2" "$(osn_said 'stopped'
 assert_eq "the rules of a new system let nobody call it" "0" "$(grep -c '^got status 200' "$OSN_W/programs.host.refused")"
 assert_eq "firewall says who may call, and who was turned away" "  1  in allow tcp 8080 from 10.0.2.0/24
   2  in allow ping from network
-  3  in refuse                           once
+  3  in allow udp 5353 from network
+  4  in refuse                           once
 What no rule is about is allowed.
 Turned away:
   tcp 8080 from 10.0.2.2, once, N s ago" \
@@ -776,4 +842,15 @@ address fe80::5054:ff:fe00:1/64
 assert_eq "a card whose interrupts get lost is looked at instead" "1 3" \
     "$(grep -c 'WARN: the interrupts of the network card get lost' "$OSN_W/deaf.log") $(grep -c '^\[TERM\] 4 sent, 4 answered' "$OSN_W/deaf.log")"
 assert_eq "and nothing panicked" "" "$(cat "$OSN_W/cables.log" "$OSN_W/deaf.log" | grep '^\[FAULT\]\|^\[PANIC\]')"
+
+section "OMG-OS: computers find each other by their names (tools/names)"
+osn_named() { sed -n "s/^\[TERM\] $2/$3/p" "$OSN_W/names-$1.log" | tr -d '\r' | tail -n 1; }
+osn_two=$(sed -n 's/^\[NET\] address \(10[0-9.]*\) .*/\1/p' "$OSN_W/names-two.log" | head -n 1)
+assert_eq "ping, in the kernel, finds another computer by its name" "1 answered" "$(osn_named one '1 sent, \(1 answered\),.*' '\1')"
+assert_eq "so does a program that knows nothing of all this" "$osn_two" "$(osn_named one 'found \([0-9.]*\).*' '\1')"
+assert_eq "and the command" "two.local  $osn_two" "$(osn_named one '\(two.local  \)' '\1')"
+assert_eq "/etc/resolv.conf names the service while it runs, and then the server again" "127.0.0.53 10.0.2.3" \
+    "$(osn_named one 'nameserver \(.*\)' '\1') $(osn_named two 'nameserver \(.*\)' '\1')"
+assert_eq "who goes says so" "no such name" "$(osn_named one 'two.local: \(no such name\)' '\1')"
+assert_eq "and nothing panicked" "" "$(cat "$OSN_W/names-one.log" "$OSN_W/names-two.log" | grep '^\[FAULT\]\|^\[PANIC\]\|Traceback')"
 fi
