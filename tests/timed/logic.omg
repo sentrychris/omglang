@@ -1,0 +1,317 @@
+;;;omg
+
+# tests/timed/logic.omg
+#
+# What the time service does in a network that is made up (world.omg): which
+# servers it believes, how right the clock is then, and how often it asks. Some
+# hours each, in a moment. Prints a line for each check; one that has "FAILED" in
+# it says what was seen instead.
+
+import "world.omg" as w
+import "../../tools/timed/packet.omg" as packet
+import "../../tools/timed/service.omg" as service
+
+alloc MINUTE := 60 * w.NS
+alloc HOUR := 60 * MINUTE
+
+proc check(what, ok, seen) {
+    emit ok ? what : f"{what}: FAILED, {seen}"
+    return none
+}
+
+proc pool() {
+    return {
+        a: w.like({}), b: w.like({there: 20000, back: 19000}),
+        c: w.like({noise: 8000}), d: w.like({there: 3000, back: 3100, noise: 300})
+    }
+}
+alloc NAMES := {pool: ["a", "b", "c", "d"], one: ["a"]}
+
+# Lets the service work for so long, and calls each() every few seconds. Returns
+# by how much the clock was wrong at most, after `calm`.
+proc work(s, long, calm, each) {
+    alloc world := s.w
+    alloc begin := world.truth
+    alloc due := world.now().raw
+    alloc worst := 0
+    loop world.truth - begin < long {
+        if world.now().raw >= due {
+            due := s.turn()
+        } else {
+            alloc nap := due - world.now().raw + 1
+            world.pass(nap > 5_000_000 ? 5_000_000 : nap)
+        }
+        if world.truth - begin >= calm and abs(world.wrong()) > worst { worst := abs(world.wrong()) }
+        if each != none { each(world.truth - begin) }
+    }
+    return worst
+}
+
+proc said(world, text) {
+    for line in world.log {
+        if str_find(line, text) >= 0 { return true }
+    }
+    return false
+}
+
+proc main() {
+    alloc world := w.World(pool(), NAMES, 40, 3_600_000_000)
+    alloc s := service.Service(world, ["pool"], none)
+    s.turn()
+    check("a clock that is an hour off is set at once", abs(world.wrong()) < 20_000 and world.back, world.wrong())
+    alloc worst := work(s, 24 * HOUR, 10 * MINUTE, none)
+    check("after ten minutes it is less than 5 ms off, for a day", worst < 5000, worst)
+    check("and was set only once", world.jumps == 1, world.jumps)
+    check("and the kernel knows that it is right", (world.status & 0x40) == 0 and world.maxerror < 200_000, world.status)
+    check("what it says", said(world, "set it") and length(world.log) == 2, world.log)
+    alloc asked := 0
+    alloc soonest := 0
+    for k, v in world.servers {
+        asked += v.asked
+        if soonest == 0 or v.soonest < soonest { soonest := v.soonest }
+    }
+    check("a server is asked less than 150 times in a day", asked < 600, asked)
+    check("and never sooner than after two seconds", soonest >= 1_990_000, soonest)
+
+    # What it knows about the clock helps the next time, also without a network.
+    alloc state := world.kept[length(world.kept) - 1]
+    check("it remembers how fast the clock goes", abs(state.ppm + 40.0) < 0.5, state)
+    world := w.World({}, {}, 40, 0)
+    world.truth := state.time * 1000
+    world.wall := world.truth - world.counted
+    s := service.Service(world, ["pool"], state)
+    worst := work(s, 24 * HOUR, 0, none)
+    check("so that it is right for a day without a network", worst < 50_000, worst)
+    check("what it says", length(world.log) == 1 and said(world, "no address found for pool"), world.log)
+
+    world := w.World(pool(), NAMES, 40, 90_000)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 6 * HOUR, 10 * MINUTE, none)
+    check("a clock that is 90 ms off becomes right without a jump", worst < 5000 and world.jumps == 0, worst)
+
+    world := w.World(pool(), NAMES, -2300, 1_000_000)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 12 * HOUR, 30 * MINUTE, none)
+    check("a clock that loses three minutes a day becomes right", worst < 5000, worst)
+
+    # A counter goes faster when it is warm.
+    world := w.World(pool(), NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 48 * HOUR, 10 * MINUTE, proc(t) {
+        world.rate := (20 + 3 * sin(t / HOUR / 24.0 * 6.283)) / 1_000_000
+    })
+    check("a day is warm and a night is cold: less than 3 ms off", worst < 3000, worst)
+
+    # --- who is believed ---
+
+    alloc f := pool()
+    f.b.wrong := 5_000_000
+    world := w.World(f, NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 6 * HOUR, 0, none)
+    check("one of four servers is wrong: it does not matter", worst < 10_000 and world.jumps == 0, worst)
+    check("the wrong one is not named", not said(world, "(b)") and said(world, "(a)"), world.log)
+
+    f := pool()
+    f.b.wrong := 5_000_000
+    f.d.wrong := 5_000_000
+    world := w.World(f, NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, HOUR, 0, none)
+    check("two against two: the clock is left alone", worst < 100_000 and world.jumps == 0, worst)
+    check("and the log says so", world.log == ["the servers do not agree what time it is"], world.log)
+
+    f := pool()
+    for k, v in f { v.liar := true }
+    world := w.World(f, NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 6 * HOUR, 10 * MINUTE, none)
+    check("answers to a question that was not asked do not count", worst < 5000 and world.jumps == 0, worst)
+
+    f := pool()
+    f.a.says := "nonsense"
+    f.b.says := "unsure"
+    world := w.World(f, NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 6 * HOUR, 10 * MINUTE, none)
+    check("nor do nonsense and servers that do not know the time", worst < 5000 and world.jumps == 0, worst)
+
+    f := pool()
+    for k, v in f {
+        v.says := "unsure"
+        v.wrong := 60_000_000
+    }
+    world := w.World(f, NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 6 * HOUR, 0, none)
+    check("when none of them knows, the clock is left alone", worst < 500_000 and world.jumps == 0, worst)
+    alloc why := [row.why for row in world.shown.servers]
+    check("and programs that ask see why", why[0] != "" and not world.shown.right, why)
+    check("and does not count as right", (world.status & 0x40) != 0 and not s.right, world.status)
+
+    f := pool()
+    for k, v in f {
+        v.noise := 20_000
+        v.lost := 20
+    }
+    world := w.World(f, NAMES, 20, 1_000_000)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 24 * HOUR, 60 * MINUTE, none)
+    check("a slow network that loses packets: less than 20 ms off", worst < 20_000 and world.jumps == 1, worst)
+
+    # --- how they are asked ---
+
+    f := pool()
+    f.a.says := "DENY"
+    f.b.says := "RATE"
+    world := w.World(f, NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    work(s, 6 * HOUR, 0, none)
+    check("who does not want to be asked is asked once", f.a.asked == 1, f.a.asked)
+    check("who wants to be asked less often is asked less often", f.b.asked < 12 and f.b.asked > 1, f.b.asked)
+
+    f := pool()
+    f.a.says := "nothing"
+    f.e := w.like({})
+    world := w.World(f, {pool: ["a", "b", "c", "d", "e"]}, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    work(s, HOUR, 0, none)
+    check("another one takes the place of one that does not answer", f.e.asked > 4 and f.a.asked == 8, f.a.asked)
+
+    # Such as IPv4 addresses where there is only IPv6.
+    f := pool()
+    for k in ["e", "f", "g", "h"] { f[k] := w.like({says: "far away"}) }
+    world := w.World(f, {pool: ["e", "f", "g", "h", "a", "b", "c", "d"]}, 20, 60_000_000)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, HOUR, MINUTE, none)
+    check("no way to the first four: the others are asked within a minute", worst < 20_000, worst)
+    f := {}
+    for k in ["a", "b", "c", "d", "e", "f"] { f[k] := w.like({says: "far away"}) }
+    world := w.World(f, {pool: ["a", "b", "c", "d", "e", "f"]}, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    work(s, 12 * HOUR, 0, none)
+    alloc sum := 0
+    for k, v in f { sum += v.asked }
+    check("no way to any: it does not try all the time", sum < 6000 and sum > 1000, sum)
+
+    alloc names := {}
+    world := w.World(pool(), names, 20, 60_000_000)
+    s := service.Service(world, ["pool"], none)
+    worst := work(s, 12 * HOUR, 6 * HOUR, proc(t) {
+        if t > 3 * HOUR { names.pool := ["a", "b", "c", "d"] }
+    })
+    check("the network comes three hours later", worst < 5000 and world.jumps == 1, worst)
+
+    # Two names, one of which is known only later.
+    names := {near: ["a"]}
+    world := w.World(pool(), names, 20, 60_000)
+    s := service.Service(world, ["near", "pool"], none)
+    work(s, HOUR, 0, none)
+    check("one name is enough to begin", length(s.good) == 1 and said(world, "no address found for pool"), world.log)
+    names.pool := ["b", "c", "d", "e"]
+    work(s, 2 * HOUR, 0, none)
+    check("the other one is looked up again", length(s.good) == 4 and s.servers[1].name == "pool", length(s.good))
+    check("which is said only once", length(world.log) == 2, world.log)
+    alloc known := s.servers[2]
+    s.use(["pool"])
+    alloc kept := s.servers[1].address == "c" and s.servers[1].asked == known.asked and known.asked > 0
+    alloc shown := [row.address for row in world.shown.servers]
+    check("and programs that ask see the new ones at once", length(shown) == 4 and not ("a" in shown), shown)
+    check("other names: what is known of those that stay is kept", kept and length(s.servers) == 4, s.servers[1].asked)
+    worst := work(s, 2 * HOUR, 0, none)
+    check("and the clock stays right", worst < 5000 and world.jumps == 0, worst)
+
+    # --- when something happens ---
+
+    # A machine that stood still: its counter did too.
+    world := w.World(pool(), NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    alloc stood := [false, 0]
+    work(s, 6 * HOUR, 0, proc(t) {
+        if t > 3 * HOUR and not stood[0] {
+            stood[0] := true
+            world.truth += 2 * HOUR
+        } elif stood[0] and stood[1] == 0 and abs(world.wrong()) < 20_000 {
+            stood[1] := t - 5 * HOUR
+        }
+    })
+    check("after a machine stood still for two hours, its clock is set", abs(world.wrong()) < 5000 and world.jumps == 1,
+        world.log)
+    check("that takes a while, because it has to be sure", stood[1] > 5 * MINUTE and stood[1] < 30 * MINUTE,
+        stood[1] // w.NS)
+
+    f := pool()
+    world := w.World(f, NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    alloc lies := 0
+    worst := work(s, 6 * HOUR, 5 * MINUTE, proc(t) {
+        if t < 5 * MINUTE { s.pause := service.SOONEST }
+        alloc wrong := t > 5 * MINUTE and t < 9 * MINUTE ? 10_000_000 : 0
+        for k, v in f { v.wrong := wrong }
+        if wrong > 0 and length(s.servers[0].odd) > lies { lies := length(s.servers[0].odd) }
+    })
+    check("all servers wrong for four minutes: nothing happens", worst < 10_000 and world.jumps == 0, worst)
+    check("though each was asked several times then", lies >= 3, lies)
+
+    world := w.World(pool(), NAMES, 20, 0)
+    s := service.Service(world, ["pool"], none)
+    alloc once := [false]
+    work(s, 6 * HOUR, 0, proc(t) {
+        if t > 3 * HOUR and not once[0] {
+            once[0] := true
+            world.wall += 24 * HOUR
+        }
+    })
+    check("somebody sets the clock to another day: it is set back", abs(world.wrong()) < 5000 and world.jumps == 1,
+        world.wrong())
+
+    # --- a computer without a battery ---
+
+    world := w.World({}, {}, 0, -1_700_000_000_000_000)
+    s := service.Service(world, ["pool"], none)
+    check("a clock that begins in 1973 is set to when this was written",
+        world.now().time // 1_000_000 == packet.OLDEST, world.now().time)
+    world := w.World({}, {}, 0, -86_400_000_000)
+    s := service.Service(world, ["pool"], {ppm: 0.0, time: world.truth // 1000 - 60_000_000})
+    check("or to when it was used last", abs(world.wrong() + 60_000_000) < 1000, world.wrong())
+
+    # --- leap seconds ---
+
+    f := pool()
+    for k, v in f { v.leap := 1 }
+    f.d.leap := 0
+    world := w.World(f, NAMES, 20, 0)
+    world.truth := (1_814_313_600 - 3 * 3600) * w.NS      # 2027-06-30, 0:00
+    world.wall := world.truth - world.counted
+    s := service.Service(world, ["pool"], none)
+    alloc flags := [0, 0]
+    work(s, 6 * HOUR, 0, proc(t) { flags[t < 2 * HOUR ? 0 : 1] |= world.status & 0x30 })
+    check("a leap second is announced on its day, not before", flags == [0, 0x10], flags)
+
+    check_packets()
+}
+
+proc check_packets() {
+    alloc mark := to_bytes([1, 2, 3, 4, 5, 6, 7, 8])
+    alloc q := packet.question(mark)
+    alloc empty := bytes_repeat(0, 39)
+    check("a question says nothing about us", q[0] == 0x23 and q[1:40] == empty and q[40:] == mark, q)
+    alloc data := bytes_repeat(0, 48)
+    data[0] := 0x24
+    data[1] := 1
+    data[3] := 256 - 20
+    for i in 0..8 { data[24 + i] := mark[i] }
+    # 2036-02-07 06:28:16 is where the seconds begin again, at 0.
+    w.put(data, 32, 0xFFFFFFFF)
+    w.put(data, 36, 0x80000000)
+    w.put(data, 40, 1)
+    alloc a := packet.read_answer(data)
+    alloc times := [a.came, a.went]
+    check("the count of seconds begins again in 2036", times == [2_085_978_495_500_000, 2_085_978_497_000_000], a)
+    check("whose question it was", packet.answers(data, mark), "")
+    data[31] := 9
+    check("or was not", not packet.answers(data, mark) and not packet.answers(data[:47], mark), "")
+    return none
+}
+
+main()
