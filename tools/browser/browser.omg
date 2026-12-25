@@ -54,6 +54,8 @@ import "paint.omg" as paint
 import "url.omg" as url
 import "io.omg" as io
 import "net.omg" as net
+import "site.omg" as site
+import "cookies.omg" as cookies
 import "tls.omg" as tls
 import "../draw/image.omg" as image
 import "dom.omg" as dom
@@ -73,13 +75,15 @@ alloc ui := false              # the font of the bar
 alloc doc := false
 alloc root := false
 alloc page_url := "about:blank"
+alloc page_policy := site.USUAL   # what it lets others know about its address, see site.referrer
+alloc page_from := ""         # what the server heard about where we came from
 alloc base_url := "about:blank"
 alloc title := ""
 alloc sx := 0
 alloc sy := 0
 alloc doc_w := 0
 alloc doc_h := 0
-alloc pictures := {}           # address -> [w, h, data], or false for one that failed
+alloc pictures := {}           # see picture_key: -> [w, h, data], or false for one that failed
 alloc forms := {}              # uid -> the <form>, <details> or <label> element
 alloc next_uid := 1
 
@@ -94,7 +98,7 @@ alloc layout_stale := false    # styles are up to date (a script asked for one) 
 alloc style_fresh := false     # for the next reflow: leave the styles alone
 alloc js_stale := false        # scripts changed the page since it was last laid out
 alloc console_out := false     # --console: what scripts log goes to the terminal
-alloc sheet_cache := {}        # address -> [bytes, where they came from], for this page
+alloc sheet_cache := {}        # see sheet_key: -> [bytes, where they came from, referrer policy], for this page
 alloc js_down := false         # the element the mouse went down on
 alloc js_over := false         # the element the mouse is over
 alloc js_moved := 0            # when the page was last told the mouse moved
@@ -105,7 +109,7 @@ alloc focus_value := ""        # what was in the field when it got the keyboard
 alloc JS_HOST := {}
 
 # where the user has been
-alloc past := []               # each [address, scroll]
+alloc past := []               # each [address, scroll, how to ask for it again (see once_more)]
 alloc at := -1
 
 # what is going on
@@ -460,7 +464,7 @@ proc index_forms(node, form, details) {
     return true
 }
 
-proc show_document(bytes, charset, address) {
+proc show_document(bytes, charset, address, policy) {
     alloc d := html.parse(html.to_utf8(bytes, charset))
     styled := false
     js_stale := false
@@ -472,7 +476,13 @@ proc show_document(bytes, charset, address) {
     doc := d
     root := false
     page_url := address
+    page_policy := policy
     base_url := url.without_frag(address)
+    for m in html.find_all(d, "meta", []) {
+        if has_key(m.attrs, "name") and has_key(m.attrs, "content") and u.lower(u.trim(m.attrs["name"])) == "referrer" {
+            page_policy := site.policy(m.attrs["content"], page_policy)
+        }
+    }
     forms := {}
     focus := false
     popup := false
@@ -506,35 +516,85 @@ proc show_document(bytes, charset, address) {
 
 alloc sheet_count := 0
 
-# Fetch a style sheet, the sheets it imports first.
-proc load_sheet(address, media, depth) {
+# How the page asks for something it needs, or for another page. `node` is
+# the element that names it, if there is one: it can tell the servers less
+# about the page than others do, or more.
+proc ask_for(kind, node) {
+    alloc w := net.ask(kind, page_url)
+    w.policy := page_policy
+    if node != false {
+        if has_key(node.attrs, "rel") and "noreferrer" in u.words(u.lower(node.attrs["rel"])) {
+            w.policy := "no-referrer"
+        } elif has_key(node.attrs, "referrerpolicy") {
+            w.policy := site.policy(node.attrs["referrerpolicy"], page_policy)
+        }
+        if has_key(node.attrs, "crossorigin") and kind != "page" {
+            w.mode := "cors"
+            w.credentials := u.lower(u.trim(node.attrs["crossorigin"])) == "use-credentials" ? "include" : "same-origin"
+        }
+    }
+    return w
+}
+
+# The same request once more, for going back and for loading again: who
+# asked first still does, so that a page cannot have the user repeat what
+# was held against it.
+proc once_more(w) {
+    alloc again := net.ask("page", "")
+    again.page := w.page
+    again.source := w.page
+    again.policy := w.policy
+    return again
+}
+
+# A page from times when nobody looked at it may call its own style sheets
+# what it likes. Everybody else has to say that it is one.
+proc is_sheet(r) {
+    alloc what := site.kind_of(r.headers)
+    return what == "text/css" or what == "" or (doc.quirks and site.same_origin(url.parse(page_url), url.parse(r.url))) or u.starts_with(r.url, "file:")
+}
+
+# What is fetched in another way may have another outcome.
+proc sheet_key(where, w) {
+    return f"{w.mode} {w.credentials} {where}"
+}
+
+# Fetch a style sheet, the sheets it imports first. `w` says how.
+proc load_sheet(address, media, depth, w) {
     if sheet_count >= 60 or depth > 4 or halt {
         return false
     }
     sheet_count += 1
-    if has_key(sheet_cache, address) {
+    alloc key := sheet_key(address, w)
+    if has_key(sheet_cache, key) {
         # asked for again because a script changed the page
-        alloc had := sheet_cache[address]
+        alloc had := sheet_cache[key]
         if had != false {
-            add_sheet(had[0], had[1], media, depth)
+            add_sheet(had[0], had[1], media, depth, had[2])
         }
         return had != false
     }
     set_status(f"Loading {address}")
     tick()
-    alloc r := net.fetch(address, "GET", false, "", base_url)
+    alloc r := net.fetch(address, w)
+    if r.status == 200 and not is_sheet(r) {
+        r := {status: 415, error: "", body: to_bytes([])}
+    }
     if r.status != 200 or length(r.body) == 0 {
-        if r.status != 0 {
-            sheet_cache[address] := false
+        if r.error != "stopped" {
+            sheet_cache[key] := false
         }
         return false
     }
-    sheet_cache[address] := [r.body, r.url]
-    add_sheet(r.body, r.url, media, depth)
+    alloc policy := has_key(r.headers, "referrer-policy") ? site.policy(r.headers["referrer-policy"], site.USUAL) : site.USUAL
+    sheet_cache[key] := [r.body, r.url, policy]
+    add_sheet(r.body, r.url, media, depth, policy)
     return true
 }
 
-proc add_sheet(bytes, address, media, depth) {
+# `policy` is what others may hear of the address of the sheet when it asks
+# for more; false for one that stands in the page itself.
+proc add_sheet(bytes, address, media, depth, policy) {
     for imp in css.imports_of(bytes) {
         alloc where := url.resolve(address, imp[0])
         if where != "" {
@@ -542,7 +602,12 @@ proc add_sheet(bytes, address, media, depth) {
             if imp[1] != "" {
                 m := css.media_entry(imp[1])
             }
-            load_sheet(where, m, depth + 1)
+            alloc w := ask_for("style", false)
+            if policy != false {
+                w.source := url.parse(address)
+                w.policy := policy
+            }
+            load_sheet(where, m, depth + 1, w)
         }
     }
     css.set_base(address)
@@ -581,11 +646,11 @@ proc load_styles() {
                 # (sheet.insertRule): its rules are the sheet now
                 text := u.join(node.rules, "\n")
             }
-            add_sheet(string_bytes(text), base_url, media, 0)
+            add_sheet(string_bytes(text), base_url, media, 0, false)
         } else {
             alloc where := url.resolve(base_url, node.attrs["href"])
             if where != "" {
-                load_sheet(where, media, 0)
+                load_sheet(where, media, 0, ask_for("style", node))
             }
         }
     }
@@ -637,13 +702,22 @@ proc picture_address(node) {
     return url.resolve(base_url, src)
 }
 
-proc get_picture(where) {
-    if has_key(pictures, where) {
-        return pictures[where]
+# Pictures are kept for the site they were fetched for. Another one could
+# otherwise find out what the user has looked at.
+proc picture_key(where, w) {
+    alloc who := site.is_web(w.page) ? site.origin(w.page) : url.without_frag(page_url)
+    return f"{who} {w.mode} {w.credentials} {where}"
+}
+
+# The picture at an address, or false. `w` says how it is asked for.
+proc get_picture(where, w) {
+    alloc key := picture_key(where, w)
+    if has_key(pictures, key) {
+        return pictures[key]
     }
     alloc im := false
     alloc t0 := time_ms()
-    alloc r := net.fetch(where, "GET", false, "", base_url)
+    alloc r := net.fetch(where, w)
     alloc t1 := time_ms()
     if r.status == 200 and length(r.body) > 0 {
         im := image.decode(r.body)
@@ -658,7 +732,7 @@ proc get_picture(where) {
     if r.status == 0 and r.error == "stopped" {
         return false
     }
-    pictures[where] := im
+    pictures[key] := im
     return im
 }
 
@@ -680,11 +754,12 @@ proc load_pictures() {
             continue
         }
         count += 1
-        if not has_key(pictures, where) {
+        alloc w := ask_for("picture", node)
+        if not has_key(pictures, picture_key(where, w)) {
             set_status(f"Loading {where}")
             tick()
         }
-        alloc im := get_picture(where)
+        alloc im := get_picture(where, w)
         if im != false and (not has_key(node, "img_at") or node.img_at != where) {
             node.img := im
             node.img_at := where
@@ -717,7 +792,7 @@ proc load_pictures() {
             if full != "" {
                 set_status(f"Loading {full}")
                 tick()
-                paint.set_image(where2, get_picture(full))
+                paint.set_image(where2, get_picture(full, ask_for("picture", false)))
             }
         }
         repaint()
@@ -746,9 +821,10 @@ proc charset_of(ctype) {
     return u.trim(u.replace(u.replace(cs, "\"", ""), "'", ""))
 }
 
-# Load an address and show it. `how` is 0 for a new page (it joins
-# the history), 1 for going back or forward or loading again.
-proc load(address, method, body, ctype, how, scroll_to) {
+# Load an address and show it. `w` says who asks for it, and how (see
+# net.ask). `how` is 0 for a new page (it joins the history), 1 for going
+# back or forward or loading again.
+proc load(address, w, how, scroll_to) {
     alloc t_load := time_ms()
     busy := true
     halt := false
@@ -764,7 +840,9 @@ proc load(address, method, body, ctype, how, scroll_to) {
     alloc charset := "utf-8"
     alloc final := address
     alloc refreshes := 0
+    alloc policy := site.USUAL
     loop true {
+        alloc from := ""
         alloc p := url.parse(final)
         if p != false and p.scheme == "about" {
             if p.path == "blank" {
@@ -773,7 +851,7 @@ proc load(address, method, body, ctype, how, scroll_to) {
                 bytes := string_bytes(HOME)
             }
         } else {
-            alloc r := net.fetch(final, method, body, ctype, "")
+            alloc r := net.fetch(final, w)
             if r.status == 0 {
                 if r.error == "stopped" {
                     busy := false
@@ -784,6 +862,8 @@ proc load(address, method, body, ctype, how, scroll_to) {
                 bytes := string_bytes(error_page(final, r.error))
             } else {
                 final := r.url
+                from := r.referrer
+                policy := has_key(r.headers, "referrer-policy") ? site.policy(r.headers["referrer-policy"], site.USUAL) : site.USUAL
                 bytes := r.body
                 kind := "text/html"
                 charset := ""
@@ -813,7 +893,8 @@ proc load(address, method, body, ctype, how, scroll_to) {
                 }
             }
         }
-        show_document(bytes, charset, final)
+        page_from := from
+        show_document(bytes, charset, final, policy)
         # a page that only says "go there"
         alloc next := ""
         if refreshes < 5 {
@@ -833,14 +914,12 @@ proc load(address, method, body, ctype, how, scroll_to) {
                 }
             }
         }
-        if next == "" or next == final {
+        if next == "" or next == final or refused(next, ask_for("page", false)) {
             break
         }
         refreshes += 1
         final := next
-        method := "GET"
-        body := false
-        ctype := ""
+        w := ask_for("page", false)
     }
     alloc t_styles := time_ms()
     load_styles()
@@ -852,10 +931,11 @@ proc load(address, method, body, ctype, how, scroll_to) {
     if how == 0 {
         # what came after this point in the history is forgotten
         list_truncate(past, at + 1)
-        append(past, [final, 0])
+        append(past, [final, 0, once_more(w)])
         at := length(past) - 1
     } else {
         past[at][0] := final
+        past[at][2] := once_more(w)
     }
     set_addr(final)
     addr_focus := false
@@ -911,25 +991,35 @@ proc goto_fragment(address) {
     return true
 }
 
-# Go to an address: now, or as soon as what is under way lets go.
-proc go(address, method, body, ctype, how, scroll_to) {
-    if address == "" {
+# Whether the page on show may not lead to this address: the user is told,
+# and nothing else happens.
+proc refused(address, w) {
+    alloc p := url.parse(address)
+    alloc why := p == false ? "this is not an address the browser understands" : site.refusal("page", w.page, p, false)
+    if w.page == false or why == "" or p != false and p.scheme == "about" {
+        return false
+    }
+    set_status(f"Not opened: {why}")
+    return true
+}
+
+# Go to an address: now, or as soon as what is under way lets go. `w` says
+# who asks (see net.ask).
+proc go(address, w, how, scroll_to) {
+    if address == "" or refused(address, w) {
         return false
     }
     if busy or in_script > 0 {
         # what is under way lets go first: a download, or the script
         # that asked for this
-        pending := [address, method, body, ctype, how, scroll_to]
+        pending := [address, w, how, scroll_to]
         halt := true
         io.stop()
         return true
     }
     # a link to another part of the page on show
-    if how == 0 and method == "GET" and doc != false and url.without_frag(address) == url.without_frag(page_url) and u.contains(address, "#") {
-        past[at][1] := sy
-        list_truncate(past, at + 1)
-        append(past, [address, 0])
-        at := length(past) - 1
+    if how == 0 and w.method == "GET" and doc != false and url.without_frag(address) == url.without_frag(page_url) and u.contains(address, "#") {
+        same_page(address)
         page_url := address
         set_addr(address)
         goto_fragment(address)
@@ -940,7 +1030,7 @@ proc go(address, method, body, ctype, how, scroll_to) {
         return true
     }
     # back or forward between parts of the page on show
-    if how == 1 and method == "GET" and doc != false and address != page_url and url.without_frag(address) == url.without_frag(page_url) {
+    if how == 1 and w.method == "GET" and doc != false and address != page_url and url.without_frag(address) == url.without_frag(page_url) {
         page_url := address
         set_addr(address)
         sy := scroll_to
@@ -954,12 +1044,22 @@ proc go(address, method, body, ctype, how, scroll_to) {
     if at >= 0 and at < length(past) {
         past[at][1] := sy
     }
-    load(address, method, body, ctype, how, scroll_to)
+    load(address, w, how, scroll_to)
     loop pending != false and running {
         alloc p := pending
         pending := false
-        load(p[0], p[1], p[2], p[3], p[4], p[5])
+        load(p[0], p[1], p[2], p[3])
     }
+    return true
+}
+
+# The page on show has another entry in the history, after the present one.
+# Whoever asked for the page asked for that as well.
+proc same_page(address) {
+    past[at][1] := sy
+    list_truncate(past, at + 1)
+    append(past, [address, 0, past[at][2]])
+    at += 1
     return true
 }
 
@@ -968,7 +1068,7 @@ proc go_back() {
         past[at][1] := sy
         at -= 1
         if not js_step(-1) {
-            go(past[at][0], "GET", false, "", 1, past[at][1])
+            go(past[at][0], past[at][2], 1, past[at][1])
         }
     }
     return true
@@ -979,7 +1079,7 @@ proc go_forward() {
         past[at][1] := sy
         at += 1
         if not js_step(1) {
-            go(past[at][0], "GET", false, "", 1, past[at][1])
+            go(past[at][0], past[at][2], 1, past[at][1])
         }
     }
     return true
@@ -987,7 +1087,7 @@ proc go_forward() {
 
 proc reload() {
     if at >= 0 {
-        go(past[at][0], "GET", false, "", 1, sy)
+        go(past[at][0], past[at][2], 1, sy)
     }
     return true
 }
@@ -1076,13 +1176,10 @@ proc send_form(form, by) {
         append(pair_list, f"{url.escape(name, true)}={enc_val}")
     }
     alloc pairs := list_join(pair_list, "&")
-    alloc action := base_url
-    if has_key(form.attrs, "action") and u.trim(form.attrs["action"]) != "" {
-        action := url.resolve(base_url, form.attrs["action"])
-    }
-    if has_key(by.attrs, "formaction") {
-        action := url.resolve(base_url, by.attrs["formaction"])
-    }
+    alloc action := has_key(by.attrs, "formaction") ? by.attrs["formaction"] : has_key(form.attrs, "action") ? form.attrs["action"] : ""
+    # a form that does not say where it goes goes to its page, not to what
+    # <base> has
+    action := u.trim(action) == "" ? url.without_frag(page_url) : url.resolve(base_url, action)
     alloc method := "GET"
     if has_key(form.attrs, "method") and u.lower(u.trim(form.attrs["method"])) == "post" {
         method := "POST"
@@ -1090,8 +1187,12 @@ proc send_form(form, by) {
     if action == "" {
         return false
     }
+    alloc w := ask_for("page", form)
     if method == "POST" {
-        go(action, "POST", string_bytes(pairs), "application/x-www-form-urlencoded", 0, 0)
+        w.method := "POST"
+        w.body := string_bytes(pairs)
+        w.headers := [["Content-Type", "application/x-www-form-urlencoded"]]
+        go(action, w, 0, 0)
     } else {
         alloc p := url.parse(action)
         if p == false {
@@ -1099,7 +1200,7 @@ proc send_form(form, by) {
         }
         p.query := "?" + pairs
         p.frag := ""
-        go(url.to_string(p), "GET", false, "", 0, 0)
+        go(url.to_string(p), w, 0, 0)
     }
     return true
 }
@@ -1288,7 +1389,7 @@ proc key(name, held) {
         if name == "enter" {
             alloc typed := utf8.encode(addr)
             addr_focus := false
-            go(url.from_typed(typed), "GET", false, "", 0, 0)
+            go(url.from_typed(typed), net.ask("page", ""), 0, 0)
             return true
         }
         if ctrl and (name == "a" or name == "A") {
@@ -1768,7 +1869,7 @@ proc activate(node) {
     if link != "" {
         alloc p := url.parse(link)
         if p != false and (p.scheme == "http" or p.scheme == "https" or p.scheme == "file" or p.scheme == "about" or p.scheme == "data") {
-            go(link, "GET", false, "", 0, 0)
+            go(link, ask_for("page", node), 0, 0)
         } else {
             set_status("The browser cannot open " + link)
         }
@@ -2137,7 +2238,7 @@ proc js_idle() {
         alloc p := pending
         pending := false
         halt := false
-        go(p[0], p[1], p[2], p[3], p[4], p[5])
+        go(p[0], p[1], p[2], p[3])
     }
     return true
 }
@@ -2152,8 +2253,7 @@ proc js_step(step) {
     alloc ok := dom.history_step(step, past[at][0])
     in_script -= 1
     if ok {
-        page_url := past[at][0]
-        set_addr(page_url)
+        now_at(past[at][0])
         js_after()
         dirty := true
     }
@@ -2251,35 +2351,32 @@ proc js_move(x, y) {
 
 # -- what the page asks the browser for
 
-proc js_fetch(where, method, headers, body) {
-    alloc b := false
-    alloc ctype := ""
-    if type_of(body) == 5 {
-        # bytes: the script says what they are, or nobody does
-        b := body
-    } elif type_of(body) == 4 {
-        b := string_bytes(body)
-        ctype := "text/plain;charset=UTF-8"
-    }
+# A script asks for something, or is asked for. `node` is the element that
+# names it, or false; `more` has what else is to be said (see net.ask).
+proc js_fetch(kind, where, node, more) {
     set_status("Loading " + where)
-    net.set_extra(headers)
-    alloc r := net.fetch(where, method, b, ctype, page_url)
-    net.set_extra([])
+    alloc w := ask_for(kind, node)
+    for name, value in more {
+        w[name] := value
+    }
+    alloc r := net.fetch(where, w)
     if busy == false {
         set_status("")
     }
     if verbose {
-        emit f"script fetched {where}: {r.status}, {length(r.body)} bytes"
+        emit f"script fetched {where}: {r.status}, {length(r.body)} bytes {r.error}"
     }
     return r
 }
+
+proc js_referrer() { return page_from }
 
 proc js_navigate(where, replace) {
     alloc how := 0
     if replace {
         how := 1
     }
-    go(where, "GET", false, "", how, 0)
+    go(where, ask_for("page", false), how, 0)
     return true
 }
 
@@ -2292,14 +2389,20 @@ proc js_moved_to(target, replace) {
     if replace {
         past[at][0] := target
     } else {
-        past[at][1] := sy
-        list_truncate(past, at + 1)
-        append(past, [target, 0])
-        at := length(past) - 1
+        same_page(target)
     }
-    page_url := target
-    set_addr(target)
+    now_at(target)
     dirty := true
+    return true
+}
+
+# The page on show has another address now, without being loaded.
+proc now_at(address) {
+    if base_url == url.without_frag(page_url) {
+        base_url := url.without_frag(address)
+    }
+    page_url := address
+    set_addr(address)
     return true
 }
 
@@ -2357,16 +2460,13 @@ proc js_set_title(text) {
 
 proc js_cookie_get() {
     alloc p := url.parse(page_url)
-    if p == false or (p.scheme != "http" and p.scheme != "https") {
-        return ""
-    }
-    return net.cookies_for(p)
+    return site.is_web(p) ? cookies.header(p, "near", true) : ""
 }
 
 proc js_cookie_set(text) {
     alloc p := url.parse(page_url)
-    if p != false and (p.scheme == "http" or p.scheme == "https") {
-        net.set_cookie(p, text)
+    if site.is_web(p) {
+        cookies.set(p, text, true, true)
     }
     return true
 }
@@ -2418,6 +2518,8 @@ proc js_activate(node) {
     }
     alloc link := href_of(node)
     if link != "" or tag == "button" or tag == "input" or tag == "summary" or tag == "label" {
+        # one that a script has just made does not know its form yet
+        js_refresh()
         activate(node)
     }
     return true
@@ -2441,7 +2543,7 @@ proc js_picture(node) {
 }
 
 proc js_host() {
-    return {fetch: js_fetch, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
+    return {fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
             history: js_history, history_length: js_history_length, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, title: js_set_title, cookie_get: js_cookie_get,
             cookie_set: js_cookie_set, log: js_log, alert: js_alert, focus: js_focus,
@@ -2532,7 +2634,7 @@ proc main() {
             SB := 0
         }
         gfx.resize(W, H)
-        go(start, "GET", false, "", 0, 0)
+        go(start, net.ask("page", ""), 0, 0)
         # let the page's scripts have their say: timers, requests
         alloc until := time_ms() + patience
         loop js_on or pending != false {
@@ -2566,7 +2668,7 @@ proc main() {
     win := window_open("OMG browser", W, H)
     io.set_idle(tick)
     redraw()
-    go(start, "GET", false, "", 0, 0)
+    go(start, net.ask("page", ""), 0, 0)
     loop running {
         tick()
         js_idle()

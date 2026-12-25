@@ -18,6 +18,7 @@ replaced it.
 | [9](0009-an-installed-disk.md) | An installed disk has a GPT, two ways to start, and one OMGFS | accepted; built |
 | [10](0010-users-and-logging-in.md) | Users, passwords and logging in | accepted; built |
 | [14](0014-revoked-certificates.md) | The browser looks for revoked certificates on the authorities' lists | accepted |
+| [17](0017-pages-kept-apart.md) | The browser keeps pages apart as the standards say, with Chromium as the judge | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

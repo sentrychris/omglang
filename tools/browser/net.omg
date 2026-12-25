@@ -6,8 +6,8 @@
 # back the bytes behind it, whatever kind of address it is:
 #
 #   http:, https:   asked for over HTTP/1.1, connections kept open and
-#                   used again, redirects followed, cookies kept,
-#                   gzip unpacked
+#                   used again, redirects followed, cookies kept
+#                   (cookies.omg), gzip unpacked
 #   file:           read from the disk (a directory becomes a page
 #                   listing it)
 #   data:           decoded from the address itself
@@ -15,9 +15,14 @@
 # The answer is a dict: status (200, 404 ...; 0 when nothing came
 # back), error (why, when status is 0), headers (names in lower
 # case), body (bytes) and url (the address after redirects).
+#
+# Who asks, and what for, is said with ask(). site.omg has the rules for
+# what a page gets, and they are looked at again for each redirect.
 
 import "util.omg" as u
 import "url.omg" as url
+import "cookies.omg" as cookies
+import "site.omg" as site
 import "../lib/inflate.omg" as zip
 import "io.omg" as io
 import "tls.omg" as tls
@@ -25,7 +30,6 @@ import "revoked.omg" as revoked
 
 alloc AGENT := "Mozilla/5.0 (X11; Linux x86_64) OMGBrowser/0.1"
 alloc pool := {}               # "https://host:port" -> connections waiting to be used again
-alloc jar := []                # cookies: [domain, host only, path, name, value, secure]
 alloc proxy := false           # [host, port] of an HTTP proxy to go through
 alloc TIMEOUT := 30000
 alloc MOST_BODY := 0x1000_0000 # the longest body that is read
@@ -34,106 +38,6 @@ alloc MOVED := [301, 302, 303, 307, 308]
 
 proc set_proxy(host, port) {
     proxy := [host, port]
-    return true
-}
-
-# --- cookies ----------------------------------------------------------------------------
-
-proc domain_matches(host, c) {
-    if host == c[0] {
-        return true
-    }
-    return c[1] == false and u.ends_with(host, "." + c[0])
-}
-
-proc cookies_for(p) {
-    alloc parts := []
-    alloc path := p.path
-    for c in jar {
-        if domain_matches(p.host, c) and (not c[5] or p.scheme == "https") {
-            alloc cp := c[2]
-            if u.starts_with(path, cp) and (length(path) == length(cp) or u.ends_with(cp, "/") or path[length(cp):length(cp) + 1] == "/") {
-                append(parts, f"{c[3]}={c[4]}")
-            }
-        }
-    }
-    return list_join(parts, "; ")
-}
-
-proc set_cookie(p, line) {
-    alloc parts := u.split(line, ";")
-    alloc first := u.trim(parts[0])
-    alloc eq := u.find(first, "=")
-    if eq <= 0 {
-        return false
-    }
-    alloc name := u.trim(first[:eq])
-    alloc value := u.trim(first[eq + 1:])
-    alloc domain := p.host
-    alloc host_only := true
-    alloc path := "/"
-    alloc cut := length(p.path) - 1
-    alloc pb := string_bytes(p.path)
-    loop cut > 0 and pb[cut] != 47 {
-        cut -= 1
-    }
-    if cut > 0 {
-        path := p.path[:cut]
-    }
-    alloc secure := false
-    alloc gone := false
-    alloc i := 1
-    loop i < length(parts) {
-        alloc a := u.trim(parts[i])
-        alloc av := ""
-        alloc ae := u.find(a, "=")
-        if ae >= 0 {
-            av := u.trim(a[ae + 1:])
-            a := a[:ae]
-        }
-        a := u.lower(u.trim(a))
-        if a == "domain" and av != "" {
-            if u.starts_with(av, ".") {
-                av := av[1:]
-            }
-            av := u.lower(av)
-            # a site may only set cookies for itself and the sites above it
-            if (p.host == av or u.ends_with(p.host, "." + av)) and u.contains(av, ".") {
-                domain := av
-                host_only := false
-            } else {
-                return false
-            }
-        } elif a == "path" and u.starts_with(av, "/") {
-            path := av
-        } elif a == "secure" {
-            secure := true
-        } elif a == "max-age" {
-            if u.to_int(av, 1) <= 0 {
-                gone := true
-            }
-        } elif a == "expires" {
-            # a date in the past is how a site deletes a cookie; the
-            # year is enough to tell
-            for w in u.words(u.replace(u.replace(av, "-", " "), ",", " ")) {
-                alloc year := u.to_int(w, 0)
-                if length(w) == 4 and year > 1900 and year < 2024 {
-                    gone := true
-                }
-            }
-        }
-        i += 1
-    }
-    alloc kept := []
-    for c in jar {
-        if not (c[0] == domain and c[2] == path and c[3] == name) {
-            append(kept, c)
-        }
-    }
-    if not gone and length(kept) < 3000 {
-        append(kept, [domain, host_only, path, name, value, secure])
-    }
-    jar := kept
     return true
 }
 
@@ -416,23 +320,11 @@ proc open(p) {
     return c
 }
 
-# Headers a script asked to be sent with the next requests, each
-# [name, value]; fetch() and XMLHttpRequest set them and take them
-# off again.
-alloc extra := []
-
-proc set_extra(list) {
-    extra := list
-    return true
-}
-
 # What to ask for on connection c to get p.
+# url.parse has written the parts so that they hold no space, no line
+# end and no control character.
 proc target_of(c, p) {
-    alloc target := p.path + p.query
-    if c.proxied {
-        target := url.origin(p) + target
-    }
-    return url.escape(target, false)
+    return (c.proxied ? url.origin(p) : "") + p.path + p.query
 }
 
 proc host_of(p) {
@@ -442,39 +334,27 @@ proc host_of(p) {
     return p.host
 }
 
-# Send a request on c and read the answer (see read_answer).
-proc exchange(c, p, method, body, ctype, referer) {
-    alloc target := target_of(c, p)
-    alloc host := host_of(p)
+# Send a request on c and read the answer (see read_answer). `more` has
+# headers, each [name, value], besides those that go with every request.
+proc exchange(c, p, method, body, more) {
     alloc accept := "text/html,application/xhtml+xml,image/png,image/jpeg,image/gif,*/*;q=0.8"
-    alloc more := []
-    for h in extra {
-        alloc hn := u.lower(h[0])
-        if hn == "accept" {
-            accept := h[1]
-        } elif hn == "content-type" {
-            ctype := h[1]
-        } elif hn != "host" and hn != "content-length" and hn != "cookie" and hn != "user-agent" and hn != "connection" and hn != "accept-encoding" and hn != "accept-language" and hn != "referer" {
-            alloc hv := u.replace(u.replace(h[1], "\r", " "), "\n", " ")
-            append(more, f"{h[0]}: {hv}\r\n")
+    alloc language := "en"
+    alloc head := [f"{method} {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {AGENT}\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n"]
+    for [name, value] in more {
+        if u.lower(name) == "accept" {
+            accept := value
+        } elif u.lower(name) == "accept-language" {
+            language := value
+        } else {
+            append(head, f"{name}: {value}\r\n")
         }
     }
-    alloc head_parts := [f"{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: {accept}\r\nAccept-Language: en\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n", list_join(more, "")]
-    alloc cookie := cookies_for(p)
-    if cookie != "" {
-        append(head_parts, f"Cookie: {cookie}\r\n")
-    }
-    if referer != "" {
-        append(head_parts, f"Referer: {referer}\r\n")
-    }
+    append(head, f"Accept: {accept}\r\nAccept-Language: {language}\r\n")
     if body != false {
-        if ctype != "" {
-            append(head_parts, f"Content-Type: {ctype}\r\n")
-        }
-        append(head_parts, f"Content-Length: {length(body)}\r\n")
+        append(head, f"Content-Length: {length(body)}\r\n")
     }
-    append(head_parts, "\r\n")
-    alloc out := string_bytes(list_join(head_parts, ""))
+    append(head, "\r\n")
+    alloc out := string_bytes(list_join(head, ""))
     if body != false {
         alloc all := bytes_repeat(0, length(out) + length(body))
         bytes_copy(out, 0, all, 0, length(out))
@@ -486,6 +366,53 @@ proc exchange(c, p, method, body, ctype, referer) {
     }
     return read_answer(c, method)
 }
+
+# The same on a connection that is kept from before, or on a new one:
+# {status ...}, or {err: why}.
+proc talk(p, method, body, more) {
+    alloc key := url.origin(p)
+    alloc tries := 0
+    loop tries < 2 {
+        tries += 1
+        alloc c := false
+        if has_key(pool, key) and length(pool[key]) > 0 and tries == 1 {
+            c := list_pop(pool[key])
+        } else {
+            c := open(p)
+            if c.err != "" {
+                return {err: c.err}
+            }
+            tries := 2
+        }
+        alloc r := exchange(c, p, method, body, more)
+        if r == false {
+            conn_close(c)
+            if io.is_stopped() {
+                return {err: "stopped"}
+            }
+            continue
+        }
+        if r.keep and length(c.buf) == c.pos {
+            if not has_key(pool, key) {
+                pool[key] := []
+            }
+            if length(pool[key]) < 6 {
+                append(pool[key], c)
+            } else {
+                conn_close(c)
+            }
+        } else {
+            conn_close(c)
+        }
+        r.err := ""
+        return r
+    }
+    return {err: "the connection was lost"}
+}
+
+# Headers of which the last one counts, when a server sends several. What
+# the others say is joined.
+alloc ONCE := ["content-encoding", "content-length", "content-type", "location", "transfer-encoding"]
 
 # Read what comes back for a request: {status, headers, cookies, body,
 # keep}, or false if the connection failed.
@@ -522,6 +449,8 @@ proc read_answer(c, method) {
                 alloc value := u.trim(hl[colon + 1:])
                 if name == "set-cookie" {
                     append(cookies, value)
+                } elif has_key(headers, name) and not (name in ONCE) {
+                    headers[name] += ", " + value
                 } else {
                     headers[name] := value
                 }
@@ -599,7 +528,7 @@ proc read_answer(c, method) {
 }
 
 proc failure(address, why) {
-    return {status: 0, error: why, headers: {}, body: to_bytes([]), url: address}
+    return {status: 0, error: why, headers: {}, body: to_bytes([]), url: address, type: "error", referrer: ""}
 }
 
 # --- other kinds of address ---------------------------------------------------------------
@@ -653,7 +582,7 @@ proc fetch_file(address, p) {
             append(page_parts, f"<li><a href=\"{html_escape(url.escape(name, false))}\">{html_escape(name)}</a>")
         }
         append(page_parts, "</ul>")
-        return {status: 200, error: "", headers: {"content-type": "text/html; charset=utf-8"}, body: string_bytes(list_join(page_parts, "")), url: base}
+        return {status: 200, error: "", headers: {"content-type": "text/html; charset=utf-8"}, body: string_bytes(list_join(page_parts, "")), url: base, type: "basic", referrer: ""}
     }
     alloc bytes := u.read_bytes(path)
     if bytes == false {
@@ -671,7 +600,7 @@ proc fetch_file(address, p) {
             kind := TYPES[ext]
         }
     }
-    return {status: 200, error: "", headers: {"content-type": kind}, body: bytes, url: address}
+    return {status: 200, error: "", headers: {"content-type": kind}, body: bytes, url: address, type: "basic", referrer: ""}
 }
 
 alloc b64 := false
@@ -721,21 +650,130 @@ proc fetch_data(address, p) {
     if meta != "" {
         kind := meta
     }
-    return {status: 200, error: "", headers: {"content-type": kind}, body: payload, url: address}
+    return {status: 200, error: "", headers: {"content-type": kind}, body: payload, url: address, type: "basic", referrer: ""}
 }
 
 # --- fetch ---------------------------------------------------------------------------------
 
-# Fetch an address. method is "GET" or "POST"; body (bytes) and
-# ctype go with a POST, otherwise false and ""; referer is the page
-# the request comes from, or "".
-proc fetch(address, method, body, ctype, referer) {
+# What fetch() has to know about a request. `kind` is what it is for (see
+# site.refusal), and `page` the address of the page that asks, or "" when
+# the user does. What can be changed after that:
+#
+#   method, body     "GET" and no body, or for example "POST" and bytes
+#   headers          more headers, each [name, value]
+#   source           the address that servers may hear of: the page's, or
+#                    that of the style sheet that asks for another one
+#   policy           what they may know about it
+#   mode             "cors": what another origin has is given only when it
+#                    says that this page may have it; "same-origin": never;
+#                    "no-cors": it is given to the browser, but a script
+#                    (kind "data") learns nothing about it
+#   credentials      to which servers cookies go: "same-origin", "include"
+#                    or "omit"
+#   redirect         "follow", "error" or "manual"
+proc ask(kind, page) {
+    alloc from := page == "" ? false : url.parse(page)
+    if from != false and from.scheme == "about" and kind == "page" {
+        from := false                    # the browser's own page is as good as the user
+    }
+    return {
+        kind: kind, page: from, source: from, method: "GET", body: false, headers: [],
+        policy: site.USUAL, mode: kind == "data" ? "cors" : "no-cors",
+        credentials: kind == "data" ? "same-origin" : "include", redirect: "follow"
+    }
+}
+
+# What servers have said about requests from other origins: key -> {until,
+# headers}. So that not each request takes two.
+alloc said := {}
+
+# Ask the server of `p` whether the origin `who` may send it a request with
+# this method and the headers in `names`. "" when it may.
+proc preflight(p, who, method, names, with_cookies, policy, source, far) {
+    alloc key := f"{who} {url.without_frag(url.to_string(p))} {with_cookies}"
+    if has_key(said, key) {
+        if said[key].until > time_ms() and site.unwanted(said[key].headers, method, names, with_cookies) == "" {
+            return ""
+        }
+        dict_delete(said, key)
+    }
+    alloc more := [["Accept", "*/*"], ["Origin", who], ["Access-Control-Request-Method", method], *site.introduction("data", "cors", far, p)]
+    if length(names) > 0 {
+        append(more, ["Access-Control-Request-Headers", list_join(names, ",")])
+    }
+    alloc from := source == false ? "" : site.referrer(source, p, policy)
+    if from != "" {
+        append(more, ["Referer", from])
+    }
+    alloc r := talk(p, "OPTIONS", false, more)
+    if r.err != "" {
+        return r.err
+    }
+    alloc why := site.closed_to(r.headers, who, with_cookies)
+    if why == "" and (r.status < 200 or r.status > 299) {
+        why := f"the server does not answer whether other sites may ask it ({r.status})"
+    }
+    if why == "" {
+        why := site.unwanted(r.headers, method, names, with_cookies)
+    }
+    if why == "" {
+        alloc age := has_key(r.headers, "access-control-max-age") ? u.to_int(r.headers["access-control-max-age"], 5) : 5
+        if length(said) > 1000 {
+            said := {}
+        }
+        said[key] := {until: time_ms() + 1000 * u.max(0, u.min(age, 7200)), headers: r.headers}
+    }
+    return why
+}
+
+# Whether the address `p` was changed to ask over HTTPS for what the page
+# wants over HTTP.
+proc secured(kind, page, p) {
+    if not site.wants_https(kind, page, p) {
+        return false
+    }
+    p.scheme := "https"
+    p.port := p.port == 80 ? 443 : p.port
+    return true
+}
+
+# Fetch an address; `w` is what ask() made. Besides what is said at the
+# top, the answer has `type`: "basic", "cors" when another origin allowed a
+# script to read it, and "opaque" when a script may not know anything about
+# it.
+proc fetch(address, w) {
+    if not (w.mode in ["cors", "no-cors", "same-origin"] and w.credentials in ["omit", "same-origin", "include"] and w.redirect in ["follow", "error", "manual"]) {
+        return failure(address, "nobody asks like that")
+    }
+    alloc method := w.method
+    alloc body := w.body
+    alloc headers := w.headers
+    alloc page := w.page
+    alloc policy := w.policy
+    alloc source := w.source             # what the servers may still hear of where this comes from
+    alloc cross := false                 # has it left the origin of the page?
+    alloc who := site.origin(page)
+    if w.kind == "data" and w.mode == "no-cors" {
+        # only what a form or a link could do as well
+        headers := [h for h in headers if site.is_harmless(u.lower(h[0]), h[1]) and u.lower(h[0]) != "range"]
+        if not site.is_simple(method) {
+            return failure(address, f"{method} needs the server's word that other sites may use it")
+        }
+    }
+    alloc far := 0                       # see site.introduction
     alloc hops := 0
-    loop hops < 12 {
+    loop hops < 21 {
         hops += 1
         alloc p := url.parse(address)
         if p == false {
             return failure(address, "this is not an address the browser understands")
+        }
+        if secured(w.kind, page, p) {
+            address := url.to_string(p)
+        }
+        alloc why := site.refusal(w.kind, page, p, hops > 1)
+        if why != "" {
+            return failure(address, why)
         }
         if p.scheme == "file" {
             return fetch_file(address, p)
@@ -743,88 +781,137 @@ proc fetch(address, method, body, ctype, referer) {
         if p.scheme == "data" {
             return fetch_data(address, p)
         }
-        if p.scheme != "http" and p.scheme != "https" {
-            return failure(address, f"the browser cannot open {p.scheme}: addresses")
+        cross := cross or not site.same_origin(page, p)
+        far := u.max(far, site.distance(page, p))
+        if cross and w.kind == "data" and (w.mode == "same-origin" or (w.mode == "no-cors" and w.redirect != "follow")) {
+            return failure(address, "it is on another site")
         }
-        alloc key := url.origin(p)
-        alloc r := false
-        alloc tries := 0
-        alloc why := "the connection was lost"
-        loop tries < 2 and r == false {
-            tries += 1
-            alloc c := false
-            if has_key(pool, key) and length(pool[key]) > 0 and tries == 1 {
-                c := list_pop(pool[key])
-            } else {
-                c := open(p)
-                if c.err != "" {
-                    return failure(address, c.err)
+        alloc asking := cross and w.mode == "cors"   # does the server have a say?
+        alloc with_cookies := w.credentials == "include" or (w.credentials == "same-origin" and not cross)
+        if asking {
+            alloc names := site.to_ask(headers)
+            if length(names) > 0 or not site.is_simple(method) {
+                why := preflight(p, who, method, names, with_cookies, policy, source, far)
+                if why != "" {
+                    return failure(address, why)
                 }
-                tries := 2
-            }
-            r := exchange(c, p, method, body, ctype, referer)
-            if r == false {
-                conn_close(c)
-                if io.is_stopped() {
-                    return failure(address, "stopped")
-                }
-            } elif r.keep and length(c.buf) == c.pos {
-                if not has_key(pool, key) {
-                    pool[key] := []
-                }
-                if length(pool[key]) < 6 {
-                    append(pool[key], c)
-                } else {
-                    conn_close(c)
-                }
-            } else {
-                conn_close(c)
             }
         }
-        if r == false {
-            return failure(address, why)
+        alloc more := [*headers, *site.introduction(w.kind, w.mode, far, p)]
+        if asking {
+            append(more, ["Origin", who])
+        } elif page != false and method != "GET" and method != "HEAD" {
+            append(more, ["Origin", who == "null" or w.mode == "cors" ? who : site.origin_for(page, p, policy)])
         }
-        for line in r.cookies {
-            set_cookie(p, line)
+        alloc from := source == false ? "" : site.referrer(source, p, policy)
+        source := from == "" ? false : url.parse(from)
+        if from != "" {
+            append(more, ["Referer", from])
+        }
+        # Cookies go along when the user is on the same site, or goes to
+        # this one.
+        alloc near := page == false or site.same_site(page, p)
+        if with_cookies {
+            alloc how := near ? "near" : (w.kind != "page" ? "far" : (method == "GET" or method == "HEAD" ? "visit" : "post"))
+            alloc cookie := cookies.header(p, how, false)
+            if cookie != "" {
+                append(more, ["Cookie", cookie])
+            }
+        }
+        for [name, value] in more {
+            if not site.is_token(name) or not site.is_value(value) {
+                return failure(address, f"the header {name} is not one")
+            }
+        }
+        alloc r := talk(p, method, body, more)
+        if r.err != "" {
+            return failure(address, r.err)
+        }
+        if with_cookies {
+            for line in r.cookies {
+                cookies.set(p, line, false, near or w.kind == "page")
+            }
+        }
+        if asking {
+            why := site.closed_to(r.headers, who, with_cookies)
+            if why != "" {
+                return failure(address, why)
+            }
         }
         alloc status := r.status
-        if status in MOVED and has_key(r.headers, "location") {
+        if status in MOVED and has_key(r.headers, "location") and w.redirect != "manual" {
+            if w.redirect == "error" {
+                return failure(address, "it is somewhere else now")
+            }
             alloc next := url.resolve(address, r.headers["location"])
-            if next == "" {
+            alloc to := url.parse(next)
+            if next == "" or to == false {
                 return failure(address, "the site sent the browser to an address that makes no sense")
             }
+            if secured(w.kind, page, to) {
+                next := url.to_string(to)
+            }
             # a "#part" survives a redirect that names none
-            alloc old := url.parse(address)
-            if old.frag != "" and not u.contains(next, "#") {
-                next += old.frag
+            if p.frag != "" and not u.contains(next, "#") {
+                next += p.frag
+            }
+            if not site.same_origin(p, to) {
+                # what is meant for one server is not for the next
+                headers := [h for h in headers if u.lower(h[0]) != "authorization"]
+                if not site.same_origin(page, p) {
+                    # and nobody can speak for the page any more
+                    who := "null"
+                }
             }
             address := next
-            if status != 307 and status != 308 and method == "POST" {
+            if has_key(r.headers, "referrer-policy") {
+                policy := site.policy(r.headers["referrer-policy"], policy)
+            }
+            if (status == 303 and method != "GET" and method != "HEAD") or ((status == 301 or status == 302) and method == "POST") {
                 method := "GET"
                 body := false
-                ctype := ""
+                headers := [h for h in headers if not (u.lower(h[0]) in ["content-type", "content-encoding", "content-language", "content-location"])]
             }
             continue
         }
-        alloc data := r.body
-        if has_key(r.headers, "content-encoding") and length(data) > 0 {
-            alloc enc := u.lower(u.trim(r.headers["content-encoding"]))
-            alloc plain := data
-            if enc == "gzip" or enc == "x-gzip" {
-                plain := zip.gunzip(data)
-            } elif enc == "deflate" {
-                plain := zip.deflated(data)
-            } elif enc != "identity" and enc != "" {
-                return failure(address, f"the site packed the page in a way the browser does not know ({enc})")
-            }
-            if plain == false {
-                return failure(address, "the page arrived damaged")
-            }
-            data := plain
+        if status in MOVED and w.kind == "data" and w.redirect == "manual" {
+            return {status: 0, error: "", headers: {}, body: to_bytes([]), url: address, type: "opaqueredirect"}
         }
-        return {status: status, error: "", headers: r.headers, body: data, url: address}
+        if w.kind == "data" and cross and not asking {
+            return {status: 0, error: "", headers: {}, body: to_bytes([]), url: "", type: "opaque"}
+        }
+        why := site.misfit(w.kind, r.headers)
+        if why != "" {
+            return failure(address, why)
+        }
+        alloc data := unpacked(r)
+        if type_of(data) != 5 {
+            return failure(address, data)
+        }
+        return {
+            status: status, error: "", headers: asking ? site.visible(r.headers, with_cookies) : r.headers, body: data, url: address,
+            type: asking ? "cors" : "basic", referrer: from
+        }
     }
     return failure(address, "the site keeps sending the browser somewhere else")
+}
+
+# The body of an answer as it was before the server packed it, or why that
+# is not to be had.
+proc unpacked(r) {
+    alloc enc := has_key(r.headers, "content-encoding") ? u.lower(u.trim(r.headers["content-encoding"])) : ""
+    if length(r.body) == 0 or enc == "" or enc == "identity" {
+        return r.body
+    }
+    alloc plain := false
+    if enc == "gzip" or enc == "x-gzip" {
+        plain := zip.gunzip(r.body)
+    } elif enc == "deflate" {
+        plain := zip.deflated(r.body)
+    } else {
+        return f"the site packed the page in a way the browser does not know ({enc})"
+    }
+    return plain == false ? "the page arrived damaged" : plain
 }
 
 # Close every connection kept for later.
