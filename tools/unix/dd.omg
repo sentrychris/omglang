@@ -1,0 +1,466 @@
+;;;omg
+
+# dd: copies a file in blocks, or a part of it to a place in another. What it
+# is told is written NAME=VALUE, not with a dash.
+
+import "lib/cmd.omg" as cmd
+
+cmd.st.usage := "[if=FILE] [of=FILE] [bs=BYTES] [ibs=BYTES] [obs=BYTES] [cbs=BYTES] [count=N] [skip=N] [seek=N] [conv=WAY,...] [iflag=WAY,...] [oflag=WAY,...] [status=none|noxfer|progress]
+  conv: lcase ucase swab sync noerror notrunc nocreat excl sparse block unblock ascii ebcdic ibm
+  iflag: count_bytes skip_bytes fullblock   oflag: append seek_bytes
+  A number may end in c (1), w (2), b (512), K, M, G (1024), kB, MB, GB (1000), and be a product: 2x512. With B behind it, count, skip and seek are bytes."
+
+alloc CONV := ["lcase", "ucase", "swab", "sync", "noerror", "notrunc", "nocreat", "excl", "sparse", "block", "unblock", "ascii", "ebcdic", "ibm", "fsync", "fdatasync"]
+alloc IFLAG := ["count_bytes", "skip_bytes", "fullblock"]
+alloc OFLAG := ["append", "seek_bytes"]
+# These change how the system goes about it, not what comes out.
+alloc PASSED := ["direct", "dsync", "sync", "nonblock", "noatime", "nocache", "noctty"]
+
+alloc set := {source: none, target: none, ibs: 512, obs: 512, cbs: 0, bs: false, count: none, skip: 0, seek: 0, status: "", conv: {}, iflag: {}, oflag: {}, table: none, blank: 32, newline: 10}
+
+# read and written: [whole, part] blocks. held: what waits for a whole one.
+# at: the bytes that went out. odd: a byte that waits for its partner in swab.
+alloc st := {out: none, read: [0, 0], written: [0, 0], cut: 0, held: [], size: 0, bytes: 0, odd: none, line: [], begun: 0, told: 0, hole: 0}
+
+# === numbers ================================================================
+
+alloc UNITS := {"c": 1, "w": 2, "b": 512, "kB": 1000, "KB": 1000, "K": 1024, "k": 1024, "KiB": 1024, "MB": 1000000, "M": 1048576, "MiB": 1048576, "xM": 1048576,
+    "GB": 1000000000, "G": 1073741824, "GiB": 1073741824, "TB": 1000000000000, "T": 1099511627776, "TiB": 1099511627776, "PB": 1000000000000000,
+    "P": 1125899906842624, "PiB": 1125899906842624}
+
+proc number(text) {
+    alloc all := 1
+    for part in cmd.fields_of(text, "x") {
+        alloc end := 0
+        loop end < length(part) and cmd.digits(part[end]) { end += 1 }
+        alloc unit := part[end:]
+        if end == 0 or end > 18 or unit != "" and not has_key(UNITS, unit) { cmd.fail(f"'{text}' is no number") }
+        try { all *= int(part[:end]) * (unit == "" ? 1 : UNITS[unit]) } except { cmd.fail(f"'{text}' is too large") }
+    }
+    return all
+}
+
+proc size(text) {
+    alloc n := number(text)
+    if n == 0 { cmd.fail("a block has at least one byte") }
+    if n > 1073741824 { cmd.fail(f"blocks of {text} are too large") }
+    return n
+}
+
+# count, skip and seek: [number, whether it means bytes]
+proc amount(text) {
+    alloc last := length(text) - 1
+    if last > 0 and text[last] == "B" and not has_key(UNITS, text[last - 1:]) { return [number(text[:last]), true] }
+    return [number(text), false]
+}
+
+proc ways(text, known, what) {
+    alloc out := {}
+    for one in cmd.fields_of(text, ",") {
+        if one in PASSED and what != "conv" { continue }
+        if one not in known { cmd.bad_usage(f"{what}: '{one}' is not known here") }
+        out[one] := true
+    }
+    return out
+}
+
+proc read_words(words) {
+    for word in words {
+        alloc at := str_find(word, "=")
+        if at < 1 { cmd.bad_usage(f"'{word}' says nothing: it needs a =") }
+        alloc value := word[at + 1:]
+        match word[:at] {
+            case "if" { set.source := value }
+            case "of" { set.target := value }
+            case "bs" {
+                set.ibs := size(value)
+                set.bs := true
+            }
+            case "ibs" { if not set.bs { set.ibs := size(value) } }
+            case "obs" { set.obs := size(value) }
+            case "cbs" { set.cbs := size(value) }
+            case "count" {
+                alloc [n, bytes] := amount(value)
+                set.count := n
+                if bytes { set.iflag["count_bytes"] := true }
+            }
+            case "skip", "iseek" {
+                alloc [n, bytes] := amount(value)
+                set.skip := n
+                if bytes { set.iflag["skip_bytes"] := true }
+            }
+            case "seek", "oseek" {
+                alloc [n, bytes] := amount(value)
+                set.seek := n
+                if bytes { set.oflag["seek_bytes"] := true }
+            }
+            case "status" {
+                if value not in ["none", "noxfer", "progress"] { cmd.bad_usage(f"status: '{value}' is not known") }
+                set.status := value
+            }
+            case "conv" { set.conv := {**set.conv, **ways(value, CONV, "conv")} }
+            case "iflag" { set.iflag := {**set.iflag, **ways(value, IFLAG, "iflag")} }
+            case "oflag" { set.oflag := {**set.oflag, **ways(value, OFLAG, "oflag")} }
+            else { cmd.bad_usage(f"'{word[:at]}=' is not known") }
+        }
+    }
+    if set.bs { set.obs := set.ibs }
+    if set.cbs == 0 {
+        set.conv := {k: true for k in set.conv if k != "block" and k != "unblock"}
+    }
+    for pair in [["lcase", "ucase"], ["block", "unblock"], ["ascii", "block"], ["ebcdic", "unblock"], ["ibm", "unblock"], ["excl", "nocreat"]] {
+        if does(pair[0]) and does(pair[1]) { cmd.fail(f"conv={pair[0]} and conv={pair[1]} do not go together") }
+    }
+    if (does("ascii") ? 1 : 0) + (does("ebcdic") ? 1 : 0) + (does("ibm") ? 1 : 0) > 1 { cmd.fail("conv=ascii, conv=ebcdic and conv=ibm do not go together") }
+    make_table()
+    return none
+}
+
+# What the letters of ASCII are in EBCDIC, as POSIX has it for dd.
+alloc EBCDIC := "00010203372d2e2f1605250b0c0d0e0f101112133c3d322618193f271c1d1e1f405a7f7b5b6c507d4d5d5c4e6b604b61f0f1f2f3f4f5f6f7f8f97a5e4c7e6e6f" + "7cc1c2c3c4c5c6c7c8c9d1d2d3d4d5d6d7d8d9e2e3e4e5e6e7e8e9ade0bd9a6d79818283848586878889919293949596979899a2a3a4a5a6a7a8a9c04fd05f07" + "202122232415061728292a2b2c090a1b30311a333435360838393a3b04143ee14142434445464748495152535455565758596263646566676869707172737475" + "767778808a8b8c8d8e8f906a9b9c9d9e9fa0aaabac4aaeafb0b1b2b3b4b5b6b7b8b9babbbca1bebfcacbcccdcecfdadbdcdddedfeaebecedeeeffafbfcfdfeff"
+# and where conv=ibm has something else
+alloc IBM := [[0x5e, 0x5f], [0x7e, 0xa1], [0xcb, 0x9a], [0xd5, 0xad], [0xe5, 0xbd]]
+
+# What becomes of each byte, when conv= changes letters.
+proc make_table() {
+    alloc table := [i for i in 0..256]
+    alloc ebcdic := [str_find("0123456789abcdef", EBCDIC[2 * i]) * 16 + str_find("0123456789abcdef", EBCDIC[2 * i + 1]) for i in 0..256]
+    if does("ascii") {
+        for i, e in ebcdic { table[e] := i }
+        if set.cbs > 0 { set.conv["unblock"] := true }
+    }
+    if does("lcase") { table := [c >= 65 and c <= 90 ? c + 32 : c for c in table] }
+    if does("ucase") { table := [c >= 97 and c <= 122 ? c - 32 : c for c in table] }
+    if does("ebcdic") or does("ibm") {
+        if does("ibm") { for [at, to] in IBM { ebcdic[at] := to } }
+        table := [ebcdic[c] for c in table]
+        set.blank := 0x40
+        set.newline := 0x25
+        if set.cbs > 0 { set.conv["block"] := true }
+    }
+    for way in ["ascii", "ebcdic", "ibm", "lcase", "ucase"] { if does(way) { set.table := table } }
+    return none
+}
+
+proc does(way) { return has_key(set.conv, way) }
+
+# === writing ================================================================
+
+proc give(b) {
+    if length(b) == 0 { return none }
+    if does("sparse") and set.target != none and bytes_count(b, 0) == length(b) {
+        # nothing but zeros: left out, and the file is made long enough later
+        st.hole += length(b)
+        file_seek(st.out, file_tell(st.out) + length(b))
+    } else {
+        st.hole := 0
+        if st.out == none { cmd.put(b) } else { cmd.write_all(st.out, b) }
+    }
+    st.bytes += length(b)
+    st.written[length(b) == set.obs ? 0 : 1] += 1
+    return none
+}
+
+proc bytes_count(b, value) {
+    alloc n := 0
+    for c in b { n += c == value ? 1 : 0 }
+    return n
+}
+
+# What is to be written, in blocks of obs. With bs= every block that was read
+# is one that is written.
+proc write(b) {
+    if set.bs and not does("block") and not does("unblock") and not does("swab") and set.table == none { return give(b) }
+    append(st.held, b)
+    st.size += length(b)
+    if st.size < set.obs { return none }
+    alloc all := cmd.join(st.held)
+    alloc at := 0
+    loop at + set.obs <= length(all) {
+        give(all[at:at + set.obs])
+        at += set.obs
+    }
+    st.held := at < length(all) ? [all[at:]] : []
+    st.size := length(all) - at
+    return none
+}
+
+# === changing ===============================================================
+
+proc swapped(b) {
+    alloc all := st.odd == none ? to_bytes(b) : cmd.join([st.odd, b])
+    st.odd := none
+    if length(all) % 2 == 1 {
+        st.odd := all[length(all) - 1:]
+        all := all[:length(all) - 1]
+    }
+    alloc i := 0
+    loop i + 1 < length(all) {
+        alloc c := all[i]
+        all[i] := all[i + 1]
+        all[i + 1] := c
+        i += 2
+    }
+    return all
+}
+
+# Lines become blocks of cbs bytes, with blanks behind them.
+proc block(b, last) {
+    append(st.line, b)
+    alloc all := cmd.join(st.line)
+    alloc out := []
+    alloc from := 0
+    alloc put := proc(line) {
+        if length(line) > set.cbs { st.cut += 1 }
+        append(out, line[:set.cbs])
+        if length(line) < set.cbs { append(out, bytes_repeat(set.blank, set.cbs - length(line))) }
+    }
+    for i, c in all {
+        if c == set.newline {
+            put(all[from:i])
+            from := i + 1
+        }
+    }
+    if last and from < length(all) {
+        put(all[from:])
+        from := length(all)
+    }
+    st.line := [all[from:]]
+    return length(out) == 0 ? to_bytes([]) : cmd.join(out)
+}
+
+# And back: the blanks at the end of each block go, and a newline comes.
+proc unblock(b, last) {
+    append(st.line, b)
+    alloc all := cmd.join(st.line)
+    alloc out := []
+    alloc from := 0
+    loop from + set.cbs <= length(all) or last and from < length(all) {
+        alloc to := from + set.cbs < length(all) ? from + set.cbs : length(all)
+        alloc end := to
+        loop end > from and all[end - 1] == set.blank { end -= 1 }
+        append(out, all[from:end])
+        append(out, cmd.NEWLINE)
+        from := to
+    }
+    st.line := [all[from:]]
+    return length(out) == 0 ? to_bytes([]) : cmd.join(out)
+}
+
+proc changed(b, last) {
+    if last {
+        b := st.odd ?? to_bytes([])
+        st.odd := none
+    } elif does("swab") { b := swapped(b) }
+    if set.table != none {
+        alloc table := set.table
+        b := to_bytes([table[c] for c in b])
+    }
+    if does("block") { return block(b, last) }
+    return does("unblock") ? unblock(b, last) : b
+}
+
+# === reading ================================================================
+
+# At most so many bytes, as they come; with fullblock as many as there are.
+proc piece(h, most) {
+    alloc b := tcp_read(h, most)
+    if not has_key(set.iflag, "fullblock") or length(b) == 0 { return b }
+    alloc parts := [b]
+    alloc n := length(b)
+    loop n < most {
+        b := tcp_read(h, most - n)
+        if length(b) == 0 { break }
+        append(parts, b)
+        n += length(b)
+    }
+    return cmd.join(parts)
+}
+
+proc pass_over(h, count) {
+    alloc about := set.source == none ? none : cmd.info(set.source, true)
+    if about != none and about.kind == "file" {
+        if count > about.size { cmd.warn(f"{set.source}: there are only {about.size} bytes") }
+        file_seek(h, count < about.size ? count : about.size)
+        return none
+    }
+    if about != none and about.kind == "other" and about.special == "block" {
+        file_seek(h, count)
+        return none
+    }
+    loop count > 0 {
+        alloc b := tcp_read(h, count < 65536 ? count : 65536)
+        if length(b) == 0 {
+            cmd.warn("there is not so much to skip")
+            return none
+        }
+        count -= length(b)
+    }
+    return none
+}
+
+proc copy(h) {
+    alloc left := set.count
+    alloc by_bytes := has_key(set.iflag, "count_bytes")
+    loop left == none or left > 0 {
+        alloc want := by_bytes and left != none and left < set.ibs ? left : set.ibs
+        alloc b := none
+        try { b := piece(h, want) } except e {
+            cmd.complain(f"{set.source ?? "standard input"}: {cmd.why(e)}")
+            if not does("noerror") { return none }
+            tell()
+            # the bad block is left out, or zeros stand for it
+            if not does("sync") or set.source == none { return none }
+            file_seek(h, file_tell(h) + set.ibs)
+            b := to_bytes([])
+        }
+        alloc n := length(b)
+        if n == 0 and cmd.st.code == 0 { break }
+        st.read[n == set.ibs ? 0 : 1] += 1
+        if left != none { left -= by_bytes ? n : 1 }
+        if n < set.ibs and does("sync") {
+            b := cmd.join([b, bytes_repeat(does("block") or does("unblock") ? 32 : 0, set.ibs - n)])
+        }
+        write(changed(b, false))
+        if set.status == "progress" and time_ms() - st.told > 1000 {
+            cmd.to_stderr("\r" + summary())
+            st.told := time_ms()
+        }
+    }
+    return none
+}
+
+# === telling ================================================================
+
+proc digits_after(value, n) {
+    alloc by := 1
+    for _ in 0..n { by *= 10 }
+    alloc whole := int(value * by + 0.5)
+    if n == 0 { return f"{whole}" }
+    alloc rest := f"{whole % by}"
+    loop length(rest) < n { rest := "0" + rest }
+    return f"{whole // by}.{rest}"
+}
+
+proc short(n, base, units) {
+    alloc value := n * 1.0
+    alloc k := 0
+    loop value >= base and k < length(units) - 1 {
+        value := value / base
+        k += 1
+    }
+    return digits_after(value, value < 10 and k > 0 ? 1 : 0) + " " + units[k]
+}
+
+proc summary() {
+    alloc ms := time_ms() - st.begun
+    alloc n := st.bytes
+    alloc sizes := []
+    if n >= 1000 { append(sizes, short(n, 1000, ["B", "kB", "MB", "GB", "TB"])) }
+    if n >= 1024 { append(sizes, short(n, 1024, ["B", "KiB", "MiB", "GiB", "TiB"])) }
+    alloc speed := ms > 0 ? f", {short(n * 1000 // ms, 1000, ["B", "kB", "MB", "GB", "TB"])}/s" : ""
+    return f"{n} byte{n == 1 ? "" : "s"}{length(sizes) > 0 ? f" ({list_join(sizes, ", ")})" : ""} copied, {digits_after(ms / 1000.0, 3)} s{speed}"
+}
+
+proc tell() {
+    if set.status == "none" { return none }
+    if set.status == "progress" and st.told > 0 { cmd.to_stderr("\n") }
+    cmd.to_stderr(f"{st.read[0]}+{st.read[1]} records in\n{st.written[0]}+{st.written[1]} records out\n")
+    if st.cut > 0 { cmd.to_stderr(f"{st.cut} truncated record{st.cut == 1 ? "" : "s"}\n") }
+    if set.status != "noxfer" { cmd.to_stderr(summary() + "\n") }
+    return none
+}
+
+# === all of it ==============================================================
+
+# Opens what is written to, at its place. What was in the file before stays in
+# front of that place, and behind it only with notrunc.
+proc open_target(at) {
+    alloc path := set.target
+    alloc about := cmd.info(path, true)
+    if about == none and does("nocreat") { cmd.fail(f"{path}: No such file or directory") }
+    alloc end := has_key(set.oflag, "append")
+    alloc plain := about == none or about.kind == "file"
+    try {
+        if does("excl") { return file_open(path, "xb") }
+        if end {
+            if plain and not does("notrunc") { file_close(file_open(path, "wb")) }
+            return file_open(path, "ab")
+        }
+        if not plain {
+            alloc h := file_open(path, about.kind == "other" and about.special == "block" ? "rb+" : "wb")
+            if at > 0 { file_seek(h, at) }
+            return h
+        }
+        if about == none or at == 0 and not does("notrunc") {
+            alloc h := file_open(path, "wb")
+            if at > 0 and does("notrunc") { file_seek(h, at) } elif at > 0 { make_long(h, at) }
+            return h
+        }
+        if not does("notrunc") and about.size > at { return shortened(path, at, about) }
+        alloc h := file_open(path, "rb+")
+        if at > about.size and not does("notrunc") { make_long(h, at) }
+        file_seek(h, at)
+        return h
+    } except e { cmd.fail(f"{path}: {cmd.why(e)}") }
+}
+
+# Makes a file so long, with zeros, and goes to its end.
+proc make_long(h, size) {
+    file_seek(h, size - 1)
+    cmd.write_all(h, to_bytes([0]))
+    return none
+}
+
+# There is no call that makes a file shorter: what stays is read, and written
+# again.
+proc shortened(path, at, about) {
+    alloc h := file_open(path, "rb")
+    alloc parts := []
+    alloc left := at
+    loop left > 0 {
+        alloc b := tcp_read(h, left < 1048576 ? left : 1048576)
+        if length(b) == 0 { break }
+        append(parts, b)
+        left -= length(b)
+    }
+    file_close(h)
+    alloc out := file_open(path, "wb")
+    for b in parts { cmd.write_all(out, b) }
+    return out
+}
+
+proc main() {
+    alloc words := args[1:]
+    if length(words) > 0 and words[0] == "--help" { cmd.help() }
+    if length(words) > 0 and words[0] == "--" { words := words[1:] }
+    read_words(words)
+    for way in ["fsync", "fdatasync"] {
+        if does(way) { cmd.warn(f"conv={way}: OMG has no call that waits until the disk has everything") }
+    }
+    alloc h := none
+    if set.source == none { h := cmd.stdin() } else {
+        try { h := file_open(set.source, "rb") } except e { cmd.fail(f"{set.source}: {cmd.why(e)}") }
+    }
+    alloc to := set.seek * (has_key(set.oflag, "seek_bytes") ? 1 : set.obs)
+    if set.target != none { st.out := open_target(to) } elif to > 0 { cmd.fail("seek= needs of=") }
+    st.begun := time_ms()
+    alloc from := set.skip * (has_key(set.iflag, "skip_bytes") ? 1 : set.ibs)
+    if from > 0 { pass_over(h, from) }
+    copy(h)
+    alloc rest := changed(none, true)
+    if length(rest) > 0 { write(rest) }
+    if st.size > 0 { give(cmd.join(st.held)) }
+    if st.out != none {
+        if st.hole > 0 {
+            file_seek(st.out, file_tell(st.out) - 1)
+            cmd.write_all(st.out, to_bytes([0]))
+        }
+        file_close(st.out)
+    }
+    cmd.flush()
+    tell()
+    return none
+}
+
+cmd.run("dd", main)
