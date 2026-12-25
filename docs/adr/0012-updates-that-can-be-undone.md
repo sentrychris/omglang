@@ -48,7 +48,7 @@ which came with it, and in `/etc/update-keys`, which its owner added. It
 refuses one that is older than itself unless told otherwise.
 
 **A disk that does not start is repaired from a stick**:
-`omg-install --repair` puts the system of the stick into the slot that does
+`omg-install --repair`, or the installer's window, puts the system of the stick into the slot that does
 not count, and writes what is missing of everything a disk starts from.
 
 ## Why not something else

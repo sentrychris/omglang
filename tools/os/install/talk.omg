@@ -11,14 +11,20 @@
 #   {"do": "install", "name": "attic", "zone": "Europe/Berlin", "words": "erase sdb"}
 #                                    with "password" and "keyboard", as in "de", the files
 #                                    are encrypted
+#   {"do": "hold", "disk": "sdb", "repair": true}     the same, to repair the OMG OS on it
+#   {"do": "repair", "disk": "sdb"}  put this system beside it: engine.omg. With "password"
+#                                    when the files are encrypted
 #
 # and each line of the output an answer:
 #
-#   {"disks": [...], "encrypts": true}    as in choices.omg, each with `about` as well,
-#                                    and whether this system can have encrypted files
-#   {"held": {...}}                  the same for one disk
+#   {"disks": [...], "encrypts": true, "repairs": ["sdb"]}    as in choices.omg, each with
+#                                    `about` as well, whether this system can have encrypted
+#                                    files, and which disks have a system to repair
+#   {"held": {...}}                  the same for one disk. To repair it also "encrypted",
+#                                    and "system", the name of the one that it gets
 #   {"step": "Copying", "done": 1, "of": 7}
-#   {"installed": "sdb"}
+#   {"installed": "sdb"}             or "repaired"
+#   {"wrong": "sdb"}                 that is not its password. The disk is still held
 #   {"fault": "...", "erased": false}
 #
 # A request can have a number, "nr", and all of its answers have the same one then. So
@@ -33,8 +39,8 @@ import "engine.omg" as engine
 import "look.omg" as look
 import "../crypt/passwords.omg" as passwords
 
-# `o` has hear() -> a line, or false at the end, and say(line); disks() and about(d)
-# as in choices.omg, disk(name) as in targets.omg, `system` as in engine.omg, and
+# `o` has hear() -> a line, or false at the end, and say(line); disks(), about(d) and
+# disks_to_repair() as in choices.omg, disk(name) as in targets.omg, `system` as in engine.omg, and
 # now(), in seconds, and memory(), as in ../crypt/passwords.omg.
 proc serve(o) {
     alloc talk := begin()
@@ -48,7 +54,7 @@ proc serve(o) {
 }
 
 # One line at a time, for tests.
-proc begin() { return {held: none, erased: false, nr: none} }
+proc begin() { return {held: none, mends: false, erased: false, nr: none} }
 proc take(o, talk, line) {
     talk.erased := false
     talk.nr := none
@@ -77,18 +83,24 @@ proc reason(e) {
 proc answer(o, talk, q) {
     alloc what := q["do"]
     if what == "disks" {
-        return tell(o, talk, {"disks": [told(o, d) for d in o.disks()], "encrypts": engine.can_ask(o.system)})
+        return tell(o, talk, {"disks": [told(o, d) for d in o.disks()], "encrypts": engine.can_ask(o.system), "repairs": [d.name for d in to_repair(o) if d.use == ""]})
     }
     if what == "hold" {
         if talk.held != none { talk.held.close() }
         talk.held := none
+        talk.mends := "repair" in q and q["repair"] == true
         alloc disk := o.disk(q["disk"])
         try {
-            alloc d := [x for x in o.disks() if x.name == disk.name][0]
+            alloc d := [x for x in (talk.mends ? to_repair(o) : o.disks()) if x.name == disk.name][0]
             if d.use != "" { panic(f"{disk.name} cannot be used: {d.use}") }
             # From the disk that is open now, and not from what has its name.
             d.lines := look.at(disk)
-            tell(o, talk, {"held": told(o, d)})
+            alloc held := told(o, d)
+            if talk.mends {
+                held["encrypted"] := engine.is_encrypted(disk)
+                held["system"] := engine.release_of(o.system).name
+            }
+            tell(o, talk, {"held": held})
         } except e {
             disk.close()
             panic(reason(e))
@@ -98,8 +110,12 @@ proc answer(o, talk, q) {
         return none
     }
     if what == "install" { return install(o, talk, q) }
+    if what == "repair" { return repair(o, talk, q) }
     panic(f"what does '{what}' mean?")
 }
+
+# None where that cannot be done.
+proc to_repair(o) { return "disks_to_repair" in o ? o.disks_to_repair() : [] }
 
 proc told(o, d) {
     return {"name": d.name, "size": d.size, "use": d.use, "about": o.about(d), "lines": d.lines}
@@ -107,7 +123,7 @@ proc told(o, d) {
 
 proc install(o, talk, q) {
     alloc disk := talk.held
-    if disk == none { panic("no disk was chosen") }
+    if disk == none or talk.mends { panic("no disk was chosen") }
     if q["words"] != "erase " + disk.name { panic(f"these are not the words, nothing was changed: erase {disk.name}") }
     alloc fault := engine.name_fault(q["name"])
     if fault != "" { panic(f"that cannot be the name of a computer: {fault}") }
@@ -122,19 +138,47 @@ proc install(o, talk, q) {
     }
     # It is held no longer, whatever comes of it: this is done once.
     talk.held := none
-    alloc last := {step: "", part: -1}
+    alloc step := steps(o, talk)
     try {
-        engine.install(disk, o.system, more, secret, o.now(), proc(step, done, of) {
+        engine.install(disk, o.system, more, secret, o.now(), proc(name, done, of) {
             talk.erased := true
-            # a hundred lines for a step, and not one for each piece
-            alloc part := of > 0 ? done * 100 // of : 100
-            if step == last.step and part == last.part { return none }
-            last.step := step
-            last.part := part
-            return tell(o, talk, {"step": step, "done": done, "of": of})
+            return step(name, done, of)
         })
     } finally {
         disk.close()
     }
     return tell(o, talk, {"installed": disk.name})
+}
+
+# A hundred lines for a step, and not one for each piece.
+proc steps(o, talk) {
+    alloc last := {step: "", part: -1}
+    return proc(step, done, of) {
+        alloc part := of > 0 ? done * 100 // of : 100
+        if step == last.step and part == last.part { return none }
+        last.step := step
+        last.part := part
+        return tell(o, talk, {"step": step, "done": done, "of": of})
+    }
+}
+
+# No words are wanted for this: nothing is lost by it.
+proc repair(o, talk, q) {
+    alloc disk := talk.held
+    if disk == none or not talk.mends or q["disk"] != disk.name { panic("no disk was chosen") }
+    alloc key := none
+    if engine.is_encrypted(disk) {
+        key := engine.unlock(disk, q["password"])
+        if key == none { return tell(o, talk, {"wrong": disk.name}) }
+        # Only now can that be seen.
+        alloc fault := engine.repair_fault(disk, key)
+        if fault != "" { panic(f"{disk.name} cannot be repaired: {fault}") }
+    }
+    talk.held := none
+    try {
+        engine.repair(disk, o.system, key, o.now(), steps(o, talk))
+    } finally {
+        disk.close()
+    }
+    return tell(o, talk, {"repaired": disk.name})
 }
