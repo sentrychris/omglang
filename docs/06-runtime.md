@@ -150,8 +150,17 @@ in a variable or on the operand stack owns one count; moving a value
 moves the count, copying takes a new one, and the count reaching zero
 frees the object and releases what it holds (`rt_destroy`), one object
 after another and not inside each other, so that how deeply a value is
-nested does not matter. Literals are static and marked immortal. As in any reference-counted system, a
-cycle (a list that contains itself) is never freed.
+nested does not matter. Literals are static and marked immortal.
+
+Counts alone never free values that hold each other, such as a parent
+and a child that know each other. `rt_collect` finds those. It takes away
+from each count what other lists, dicts, closures and cells hold; what
+is left over is held by the program, and everything that cannot be reached
+from there is freed. So that it can visit them all, these four live in
+pages of their own (`rt_node_alloc`). It runs when enough memory was asked
+for, and only where the program is about to make a list, a dict or a
+cell. [ADR 18](adr/0018-values-that-hold-each-other.md) says what was weighed and
+what it costs. The C runtime does the same in `omg_collect`.
 
 ## Errors and tracebacks
 

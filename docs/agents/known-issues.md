@@ -55,7 +55,9 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 - When an error is caught, the parameters and variables of the procs it
   left are freed. What an expression was still working with is not: the
   first list of `[1, 2] + f()` stays when `f` raises.
-- Reference counting: cycles are never freed.
+- Values that hold each other are freed by a search now and then, and the
+  program stands still for it: about 60 ns for each list, dict, closure and
+  captured variable in use ([ADR 18](../adr/0018-values-that-hold-each-other.md)).
 - A built executable contains the absolute paths of its sources (for
   tracebacks), so builds are byte-identical only within one checkout.
   CI checks `bin/` by source-hash stamp for that reason.

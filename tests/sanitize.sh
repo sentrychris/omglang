@@ -24,6 +24,9 @@ section "Sanitizers: the C runtime"
 
 export SAN_CC="${OMG_SANITIZE_CC:-cc -O0 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all}"
 export SAN_DIR="$TMPDIR_TEST/sanitize"
+# How often the runtime looks for values that hold each other: at every
+# 50th chance, and then a count that is too small ends the program.
+SAN_CC+=" -DOMG_SEARCH_EVERY=50"
 export OMG_NATIVE
 mkdir -p "$SAN_DIR"
 
@@ -42,9 +45,12 @@ export -f san_binary
 # log and no binary.
 san_build() {
     local bin
+    local often=""
     bin=$(san_binary "$1")
+    # 500,000 lists in each other: to follow them so often takes hours.
+    [ "$(basename "$1")" = deep_values.omg ] && often="-UOMG_SEARCH_EVERY"
     "$OMG_NATIVE" --emit-c "$1" "$bin.c" >"$bin.log" 2>&1 &&
-        $SAN_CC "$bin.c" -o "$bin" -lm -ldl >>"$bin.log" 2>&1
+        $SAN_CC $often "$bin.c" -o "$bin" -lm -ldl >>"$bin.log" 2>&1
     rm -f "$bin.c"
 }
 export -f san_build
@@ -82,7 +88,7 @@ for f in examples/*.omg; do
         *) SAN_EXAMPLES+=("$f") ;;
     esac
 done
-printf '%s\0' tests/conformance/*.omg tests/conformance/fail/*.omg "${SAN_EXAMPLES[@]}" |
+printf '%s\0' tests/conformance/*.omg tests/conformance/fail/*.omg tests/regression/cycle_memory.omg "${SAN_EXAMPLES[@]}" |
     xargs -0 -n 1 -P "$SAN_JOBS" bash -c 'san_build "$1"' _
 
 CONF_DIR="$SAN_DIR"
@@ -111,6 +117,10 @@ for f in "${SAN_EXAMPLES[@]}"; do
 $(tail -n 6 "$CONF_DIR/err")"
     fi
 done
+
+section "Sanitizers: values that hold each other"
+assert_eq "are freed once, and nothing else is" "$(printf '%s\n' tree button counter even_odd lists local_class ring thrown '[]')" \
+    "$("$(san_binary tests/regression/cycle_memory.omg)" 200 2>&1)"
 
 section "Sanitizers: random programs"
 if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$SAN_DIR/fuzz" >"$SAN_DIR/fuzz.log" 2>&1; then

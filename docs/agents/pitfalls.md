@@ -159,9 +159,11 @@ them are in [language.md](language.md).
   manages about a million small frames, C-built programs about 800,000
   (fewer on macOS), JavaScript about 4,000. Keep tests
   under a few hundred levels deep.
-- In machine-code and C builds, memory is reference counted. A cycle
-  (a child that points back at its parent) is never freed. Keep trees
-  pointing one way, or use indexes into a list.
+- In machine-code and C builds, memory is reference counted: a value is
+  freed when the last one that holds it lets go. Values that hold each
+  other (a child that knows its parent) are freed too, but later, by a
+  search. Runtime code must hold a count for every list, dict, closure and
+  cell it still needs when it makes another.
 - `scripts/build.sh` rewrites `bin/omg.exe` even when no source
   changed. Do not commit that noise: `git checkout bin/`.
 - A change to `src/` that uses a feature added in the same change
