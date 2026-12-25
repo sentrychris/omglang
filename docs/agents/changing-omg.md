@@ -169,6 +169,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `files` | the file manager: random jobs that must lose nothing, the bin, undo, search, opening files, a random user, its window |
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
+| `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side; the compile cache of the macOS job |
 | `docs` | links, headings and template tags in the Markdown pages |

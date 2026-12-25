@@ -48,6 +48,7 @@ BESIDE=(
     init
     monitor
     pictures
+    calculator
     gb
     gba
     process
