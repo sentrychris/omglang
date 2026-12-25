@@ -474,6 +474,42 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['bytes_repeat', 'string_bytes', 'bytes_to_string', 'bytes_copy']
     }),
     b({
+        name: 'value_to_bytes',
+        category: 'Strings and collections',
+        signatures: ['value_to_bytes(value)', 'value_to_bytes(value, classes)'],
+        params: [
+            { name: 'value', doc: 'Anything but a proc: numbers, strings, lists, dicts, and objects of `classes`.' },
+            { name: 'classes', doc: 'A list of the classes whose objects may be in it. The other side gives the same list.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'A value as bytes, to send it to another program or to keep it in a file.',
+        details: 'The bytes are the same however the program is run. Lists and dicts are copied; `bytes_to_value` makes new ones.',
+        returns: 'A byte list.',
+        returnType: 'list',
+        raises: [
+            'TypeError: there is a proc in it, or an object of a class that is not in `classes`.',
+            'ValueError: a list or dict contains itself, or more than 1,000 are in each other.'
+        ],
+        example: 'alloc b := value_to_bytes({name: "Ada", born: 1815})\nemit bytes_to_value(b).name   # → Ada',
+        see: ['bytes_to_value', 'to_bytes', 'tcp_write']
+    }),
+    b({
+        name: 'bytes_to_value',
+        category: 'Strings and collections',
+        signatures: ['bytes_to_value(bytes)', 'bytes_to_value(bytes, classes)'],
+        params: [
+            { name: 'bytes', doc: 'What `value_to_bytes` made.' },
+            { name: 'classes', doc: 'The list of classes that was given to `value_to_bytes`, in the same order.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'The value that `value_to_bytes` made bytes of.',
+        returns: 'The value.',
+        returnType: 'any',
+        raises: ['ValueError: these are not the bytes of a value.'],
+        example: 'emit bytes_to_value(value_to_bytes([1, 2.5, "three"]))   # → [1, 2.5, three]',
+        see: ['value_to_bytes']
+    }),
+    b({
         name: 'bytes_copy',
         category: 'Strings and collections',
         signatures: ['bytes_copy(src, from, dst, to, count)'],
@@ -1373,6 +1409,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         raises: ['ValueError: the connection cannot be made, or not in time.'],
         see: ['tcp_read', 'tcp_write'],
         example: 'alloc conn := tcp_connect("127.0.0.1", 8080)\ntcp_write(conn, "GET / HTTP/1.0\\r\\n\\r\\n")\nemit bytes_to_string(tcp_read(conn, 4096))\ntcp_close(conn)',
+        runnable: false
+    }),
+    b({
+        name: 'tcp_pair',
+        category: 'Networking',
+        signatures: ['tcp_pair()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'Two sockets that are connected with each other: what is written to one is read from the other.',
+        details: 'For a program that calls `fork()`: both programs then have both, and each closes one.',
+        returns: 'A list of two int handles.',
+        returnType: 'list',
+        raises: ['ValueError: there are none on Windows.'],
+        example: 'alloc pair := tcp_pair()\ntcp_write(pair[0], "hi")\nemit bytes_to_string(tcp_read(pair[1], 10))',
+        see: ['fork', 'tcp_read', 'tcp_write', 'tcp_close'],
         runnable: false
     }),
     b({

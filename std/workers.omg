@@ -1,0 +1,285 @@
+;;;omg
+
+# std/workers.omg: spread work over the processors of the machine.
+#
+#   import "std/workers" as workers
+#
+#   proc primes_below(n) { ... }
+#   alloc counts := workers.map(primes_below, [10000, 20000, 30000, 40000])
+#
+# `map` gives what `[primes_below(x) for x in list]` gives, in the same
+# order. It starts copies of this program, one for each processor (fork),
+# which see everything the program has at that moment and work on their
+# own from there: what `work` changes, it changes in its copy. Only what
+# it returns comes back. So there is nothing to lock.
+#
+# It is worth it when the work takes much longer than moving the results:
+# a copy is started in about a third of a millisecond, and results travel
+# at some hundred megabytes a second.
+#
+# What `work` returns can be anything that value_to_bytes takes: no procs,
+# and objects only of the classes that are named in the options. An error
+# in `work` is an error of `map`: a RuntimeError with the number of the
+# item and what was wrong, for the first item that has one.
+#
+#   workers.map_with(work, items, {workers: 2, classes: [Point]})
+#
+#   workers   how many copies, at most one for each item
+#   classes   of the objects in the results
+#
+# Where programs cannot copy themselves (Windows, JavaScript), and with
+# one worker, the work is done here, one item after the other, with the
+# same result.
+
+# In a copy, more copies would only be in each other's way.
+alloc _is_copy := false
+
+# How many processors this program may use.
+proc count() {
+    if file_exists("/proc/self/status") {
+        # Cpus_allowed_list:  0-3,8
+        alloc n := 0
+        for line in _lines(_text_of("/proc/self/status")) {
+            if line[0:18] == "Cpus_allowed_list:" { n := _count_ranges(line[18:]) }
+        }
+        if n > 0 { return n }
+    }
+    if file_exists("/usr/sbin/sysctl") {
+        alloc p := process_start(["/usr/sbin/sysctl", "-n", "hw.logicalcpu"], {stdout: "pipe", stderr: "null"})
+        alloc said := _digits(bytes_to_string(tcp_read(p.stdout, 100)))
+        tcp_close(p.stdout)
+        process_wait(p.process, -1)
+        if said > 0 { return said }
+    }
+    alloc told := env_get("NUMBER_OF_PROCESSORS")
+    return told == none or _digits(told) < 1 ? 1 : _digits(told)
+}
+
+proc _text_of(path) {
+    alloc h := file_open(path, "r")
+    alloc text := file_read(h)
+    file_close(h)
+    return text
+}
+
+proc _lines(text) {
+    alloc out := []
+    loop length(text) > 0 {
+        alloc end := str_find(text, "\n")
+        if end < 0 { end := length(text) }
+        append(out, text[0:end])
+        text := end + 1 < length(text) ? text[end + 1:] : ""
+    }
+    return out
+}
+
+# The number that a text begins with, after blanks.
+proc _digits(text) {
+    alloc n := 0
+    for b in string_bytes(text) {
+        if b >= 48 and b <= 57 { n := n * 10 + b - 48 } elif b != 32 and b != 9 { break }
+    }
+    return n
+}
+
+proc _count_ranges(text) {
+    alloc n := 0
+    alloc low := 0
+    alloc here := 0
+    alloc span := false
+    for b in string_bytes(text + ",") {
+        if b >= 48 and b <= 57 {
+            here := here * 10 + b - 48
+        } elif b == 45 {
+            low := here
+            here := 0
+            span := true
+        } elif b == 44 {
+            n += span ? here - low + 1 : 1
+            here := 0
+            span := false
+        }
+    }
+    return n
+}
+
+proc map(work, items) { return map_with(work, items, {}) }
+
+proc map_with(work, items, options) {
+    for name in dict_keys(options) {
+        if name != "workers" and name != "classes" { _omg_vm_value_error_handle(f"workers: there is no option '{name}'") }
+    }
+    alloc classes := has_key(options, "classes") ? options["classes"] : []
+    alloc copies := has_key(options, "workers") ? options["workers"] : (_is_copy ? 1 : count())
+    if type_of(copies) != 2 or copies < 1 { _omg_vm_value_error_handle("workers: 'workers' is a number from 1 on") }
+    if copies > length(items) { copies := length(items) }
+    alloc out := list_repeat(none, length(items))
+    alloc crew := copies > 1 ? _hire(copies, work, items, classes) : []
+    if length(crew) > 0 {
+        _lead(crew, out, classes)
+    } else {
+        # The results are copies here too, so that nothing works on one
+        # system that is an error on another.
+        for i in 0..length(items) {
+            alloc did := _do(work, items, i, i + 1, classes)
+            did := bytes_to_value(did, classes)
+            if did.error != none { raise(did.error) }
+            out[i] := did.results[0]
+        }
+    }
+    return out
+}
+
+# What `work` makes of the items from `from` to before `to`, as bytes.
+proc _do(work, items, from, to, classes) {
+    alloc results := []
+    alloc at := from
+    alloc why := none
+    try {
+        for i in from..to {
+            at := i
+            append(results, work(items[i]))
+        }
+    } except e { why := e }
+    if why == none {
+        try { return value_to_bytes({results: results, error: none, at: to}, classes) } except e { why := e }
+        # One of the results is nothing that can be sent. Which one?
+        at := from
+        for i, r in results {
+            try { value_to_bytes(r, classes) } except e {
+                at := from + i
+                why := e
+                break
+            }
+        }
+    }
+    return value_to_bytes({results: [], error: f"item {at}: {why}", at: at})
+}
+
+# --- the copies ---------------------------------------------------------------
+#
+# Each has a socket. It is sent two numbers of 4 bytes, the first item it
+# is to do and the one after the last, and answers with a length of 8
+# bytes and what _do gives. When the socket ends, so does the copy.
+
+proc _put32(b, at, n) {
+    for i in 0..4 { b[at + i] := n >> 8 * i & 255 }
+}
+
+proc _get32(b, at) { return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24 }
+
+# Read exactly n bytes, or none when the other side is gone.
+proc _read_all(h, n) {
+    alloc out := bytes_repeat(0, n)
+    alloc have := 0
+    loop have < n {
+        alloc part := tcp_read(h, n - have)
+        if length(part) == 0 { return none }
+        bytes_copy(part, 0, out, have, length(part))
+        have += length(part)
+    }
+    return out
+}
+
+proc _serve(h, work, items, classes) {
+    loop true {
+        alloc order := _read_all(h, 8)
+        if order == none { return none }
+        alloc did := _do(work, items, _get32(order, 0), _get32(order, 4), classes)
+        alloc size := bytes_repeat(0, 8)
+        _put32(size, 0, length(did) & 4294967295)
+        _put32(size, 4, length(did) >> 32)
+        tcp_write(h, size)
+        tcp_write(h, did)
+    }
+}
+
+# Start the copies. Fewer than asked for when the system has no more, and
+# none where there are none.
+proc _hire(copies, work, items, classes) {
+    alloc crew := []
+    for i in 0..copies {
+        alloc pair := none
+        alloc pid := -1
+        try {
+            pair := tcp_pair()
+            pid := fork()
+        } except e { }
+        if pid == 0 {
+            # From here on this is the copy. It must not hold on to the
+            # sockets of the others, or they never end.
+            _is_copy := true
+            try {
+                tcp_close(pair[0])
+                for other in crew { tcp_close(other.socket) }
+                _serve(pair[1], work, items, classes)
+            } except e { }
+            exit(0)
+        }
+        if pair != none { tcp_close(pair[1]) }
+        if pid < 0 {
+            if pair != none { tcp_close(pair[0]) }
+            break
+        }
+        append(crew, {socket: pair[0], pid: pid, from: -1, to: -1})
+    }
+    return crew
+}
+
+# Hand out the items and gather the results in `out`.
+proc _lead(crew, out, classes) {
+    alloc next := 0                     # the first item nobody has yet
+    alloc busy := 0
+    alloc failed := {at: length(out), error: none}
+    try {
+        for one in crew {
+            next := _give(one, next, length(out), length(crew))
+            if one.to > one.from { busy += 1 }
+        }
+        loop busy > 0 {
+            alloc ready := tcp_poll([one.socket for one in crew if one.to > one.from], [], -1)[0]
+            for one in crew {
+                if one.to == one.from or not (one.socket in ready) { continue }
+                alloc size := _read_all(one.socket, 8)
+                alloc did := size == none ? none : _read_all(one.socket, _get32(size, 0) | _get32(size, 4) << 32)
+                if did == none { raise(f"items {one.from} to {one.to - 1}: the copy that had them ended") }
+                did := bytes_to_value(did, classes)
+                for i, r in did.results { out[one.from + i] := r }
+                if did.error != none and did.at < failed.at { failed := did }
+                # After an error only what comes before it counts.
+                if failed.error != none { next := length(out) }
+                next := _give(one, next, length(out), length(crew))
+                if one.to == one.from { busy -= 1 }
+                if failed.error != none {
+                    busy := 0
+                    for other in crew { if other.to > other.from and other.from < failed.at { busy += 1 } }
+                    if busy == 0 { break }
+                }
+            }
+        }
+    } finally {
+        for one in crew {
+            tcp_close(one.socket)
+            if one.to > one.from { try { process_kill(one.pid, true) } except e { } }
+        }
+    }
+    if failed.error != none { raise(failed.error) }
+}
+
+# The next items for one of the copies: large pieces first, then smaller
+# ones, so that all are done at about the same time. Returns the first
+# item that is left.
+proc _give(one, next, end, crew) {
+    alloc n := (end - next) / (crew * 3)
+    n := n < 1 ? 1 : int(n)
+    if n > end - next { n := end - next }
+    one.from := next
+    one.to := next + n
+    if n > 0 {
+        alloc order := bytes_repeat(0, 8)
+        _put32(order, 0, next)
+        _put32(order, 4, next + n)
+        tcp_write(one.socket, order)
+    }
+    return next + n
+}

@@ -607,6 +607,7 @@ OMG ships 19 zero-dependency pure-OMG standard library modules:
 | `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers) |
 | `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run programs, feed them `input`, and get `{code, codes, stdout, stderr, timed_out}`; options also `stdin`, `stdout`, `stderr`, `dir`, `env`, `user`, `timeout_ms`, `bytes`. Not in JavaScript |
+| `std/workers` | `map(work, items)` and `map_with(work, items, {workers, classes})`: what `[work(x) for x in items]` gives, made by copies of the program on all processors (one after the other on Windows and in JavaScript). What `work` changes stays in its copy; results are what `value_to_bytes` takes. An error is a RuntimeError `item N: ...`, for the first item that has one. `count()`: how many processors |
 | `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), plus `sizeof`, `alignof`, `libc` |
 
 ## Errors
@@ -676,6 +677,8 @@ override it (see [pitfalls.md](pitfalls.md)).
 | `list_repeat(v, n)` | new list of `n` copies of `v` |
 | `bytes_repeat(v, n)` | new byte list of `n` copies of `v` (0..255) |
 | `to_bytes(x)` | new byte list from a list of 0..255, a string's UTF-8, or a byte list. `to_bytes([])` is an empty one |
+| `value_to_bytes(v)`, `value_to_bytes(v, classes)` | any value as a byte list, the same on all back ends: for a socket, a file, another program. Lists and dicts are copied. A proc, or an object of a class that is not in the list `classes`, is a TypeError; more than 1,000 lists and dicts in each other, or a cycle, a ValueError |
+| `bytes_to_value(b)`, `bytes_to_value(b, classes)` | the value again; `classes` as it was given before, in the same order. Anything else than such bytes is a ValueError, never harm |
 | `bytes_copy(src, from, dst, to, count)` | copy bytes between byte lists (may overlap, never grows `dst`, no negative indexes) |
 | `dict_keys(d)` | list of keys in insertion order |
 | `has_key(d, k)` | Bool; `false` if `d` is not a dict |
@@ -753,6 +756,7 @@ and reading a file that was opened to write, are ValueErrors too.
 name is not counted, and a negative number is no limit),
 `tcp_read(h, max)` (byte list, empty at end), `tcp_write(h, data
 [, offset])` (bytes sent), `tcp_close(h)`, `tcp_peer(h)`,
+`tcp_pair()` (two connected sockets, for `fork`; not on Windows),
 `tcp_nonblocking(h, on)`, `tcp_poll(reads, writes, ms)` →
 `[readable, writable]`. Not available in JavaScript output. Details:
 [`docs/09-http-server.md`](../09-http-server.md#the-builtins-underneath).

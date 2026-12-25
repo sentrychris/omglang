@@ -803,6 +803,341 @@ proc bi_to_bytes(t, v) {
     return b
 }
 
+# --- values as bytes ------------------------------------------------------------
+#
+# value_to_bytes and bytes_to_value. A value is a byte that says what it
+# is and then what it takes:
+#
+#   0 none   1 false   2 true   3 Int, a number   4 Float, its 8 bytes
+#   5 String, a length and its bytes    6 list, a length and its items
+#   7 byte list, a length and its bytes
+#   8 dict, a length, and for each entry the key like a String, without
+#     the 5, and the value     9 the same, frozen
+#   10 a dict that both sides have, a number: its place among them
+#
+# Lengths and numbers go seven bits a byte, the lowest first; the top bit
+# says that there is more. An Int is twice its value, or for a negative
+# one twice the number below it (-1 is 1, -2 is 3), so small ones are
+# short. The same on every back end.
+
+alloc PK_DEPTH := 1000                     # lists and dicts in each other
+alloc PK_OK := 0
+alloc PK_PROC := 1
+alloc PK_DEEP := 2
+alloc PK_BROKEN := 3
+alloc rt_pk_at := 0                        # where the next value is read
+alloc rt_pk_end := 0
+alloc rt_pk_why := 0                       # PK_OK, or why it was given up
+
+proc rt_pk_num(b, u) {
+    rt_buf_reserve(b, 10)
+    alloc start := __peek64(b) + __peek64(b + 8)
+    alloc p := start
+    loop u > 127 or u < 0 {
+        __poke8(p, (u & 127) | 128)
+        u := (u >> 7) & 144115188075855871
+        p := p + 1
+    }
+    __poke8(p, u)
+    __poke64(b + 8, __peek64(b + 8) + p + 1 - start)
+    return 0
+}
+
+# Its place in the list `known` if the dict d is in it, or -1.
+proc rt_pk_place(known, d) {
+    alloc i := 0
+    alloc n := 0
+    if known != 0 {
+        n := __peek64(known + L_LEN)
+    }
+    loop i < n {
+        if __peek64(__peek64(known + L_ITEMS) + i * 16) == d {
+            return i
+        }
+        i := i + 1
+    }
+    return -1
+}
+
+# Returns PK_OK, or why not.
+proc rt_pk_put(b, tag, v, known, depth) {
+    if tag == T_INT {
+        rt_buf_byte(b, 3)
+        if v < 0 {
+            rt_pk_num(b, ((-1 - v) << 1) | 1)
+        } else {
+            rt_pk_num(b, v << 1)
+        }
+        return PK_OK
+    }
+    if tag == T_STR {
+        rt_buf_byte(b, 5)
+        rt_pk_num(b, __peek64(v + S_BYTES))
+        rt_buf_str(b, v)
+        return PK_OK
+    }
+    if tag == T_NONE {
+        rt_buf_byte(b, 0)
+        return PK_OK
+    }
+    if tag == T_BOOL {
+        rt_buf_byte(b, 1 + (v != 0))
+        return PK_OK
+    }
+    if tag == T_FLOAT {
+        rt_buf_reserve(b, 9)
+        alloc p := __peek64(b) + __peek64(b + 8)
+        __poke8(p, 4)
+        __poke64(p + 1, v)
+        __poke64(b + 8, __peek64(b + 8) + 9)
+        return PK_OK
+    }
+    if tag == T_BYTES {
+        rt_buf_byte(b, 7)
+        rt_pk_num(b, __peek64(v + L_LEN))
+        rt_buf_add(b, __peek64(v + L_ITEMS), __peek64(v + L_LEN))
+        return PK_OK
+    }
+    if tag == T_DICT {
+        alloc place := rt_pk_place(known, v)
+        if place >= 0 {
+            rt_buf_byte(b, 10)
+            rt_pk_num(b, place)
+            return PK_OK
+        }
+    }
+    if tag != T_LIST and tag != T_DICT {
+        return PK_PROC
+    }
+    if depth == PK_DEPTH {
+        return PK_DEEP
+    }
+    if tag == T_LIST {
+        alloc n := __peek64(v + L_LEN)
+        rt_buf_byte(b, 6)
+        rt_pk_num(b, n)
+        alloc it := __peek64(v + L_ITEMS)
+        alloc end := it + n * 16
+        loop it < end {
+            alloc r := rt_pk_put(b, __peek64(it + 8), __peek64(it), known, depth + 1)
+            if r != PK_OK {
+                return r
+            }
+            it := it + 16
+        }
+        return PK_OK
+    }
+    rt_buf_byte(b, 8 + (__peek32(v + D_FROZEN) != 0))
+    rt_pk_num(b, __peek64(v + D_LEN))
+    alloc e := __peek64(v + D_ENTRIES)
+    alloc last := e + __peek64(v + D_USED) * 32
+    loop e < last {
+        alloc key := __peek64(e)
+        if key != 0 {
+            rt_pk_num(b, __peek64(key + S_BYTES))
+            rt_buf_str(b, key)
+            alloc r := rt_pk_put(b, __peek64(e + 24), __peek64(e + 16), known, depth + 1)
+            if r != PK_OK {
+                return r
+            }
+        }
+        e := e + 32
+    }
+    return PK_OK
+}
+
+proc rt_value_to_bytes(t, v, known) {
+    alloc b := rt_buf_new()
+    alloc r := rt_pk_put(b, t, v, known, 0)
+    if r == PK_OK {
+        rt_tag := T_BYTES
+        return rt_buf_to_bytes(b)
+    }
+    rt_free(__peek64(b), __peek64(b + 16))
+    rt_free(b, 24)
+    if r == PK_DEEP {
+        return rt_value_error("value_to_bytes: more than 1000 lists and dicts in each other, or one that contains itself")
+    }
+    return rt_type_error("value_to_bytes: a proc cannot be bytes, nor a class or an object of one that is not among the second argument")
+}
+
+# The list of dicts that both sides have.
+proc rt_pk_known(t, v) {
+    if t != T_LIST {
+        return rt_throw2("TypeError", "the second argument is a list of classes, not ", t, v)
+    }
+    alloc i := 0
+    loop i < __peek64(v + L_LEN) {
+        alloc it := __peek64(v + L_ITEMS) + i * 16
+        if __peek64(it + 8) != T_DICT {
+            return rt_throw2("TypeError", "the second argument is a list of classes, and this is none: ", __peek64(it + 8), __peek64(it))
+        }
+        i := i + 1
+    }
+    return v
+}
+
+proc bi_value_to_bytes(t, v) {
+    return rt_value_to_bytes(t, v, 0)
+}
+
+proc bi_value_to_bytes_2(t, v, kt, k) {
+    return rt_value_to_bytes(t, v, rt_pk_known(kt, k))
+}
+
+# A number; what is broken gives 0 and says so in rt_pk_why.
+proc rt_pk_get_num() {
+    alloc u := 0
+    alloc shift := 0
+    alloc p := rt_pk_at
+    loop p < rt_pk_end and shift < 64 {
+        alloc c := __peek8(p)
+        p := p + 1
+        # The tenth byte has room for one bit.
+        if shift == 63 and c > 1 {
+            break
+        }
+        u := u | ((c & 127) << shift)
+        if c < 128 {
+            rt_pk_at := p
+            return u
+        }
+        shift := shift + 7
+    }
+    rt_pk_why := PK_BROKEN
+    return 0
+}
+
+# A length: no more than there are bytes left, since each item has one.
+proc rt_pk_get_len() {
+    alloc n := rt_pk_get_num()
+    if n < 0 or n > rt_pk_end - rt_pk_at {
+        rt_pk_why := PK_BROKEN
+        return 0
+    }
+    return n
+}
+
+# The next value, with its tag in rt_tag. When rt_pk_why says that
+# something is wrong it is none.
+proc rt_pk_get(known, depth) {
+    rt_tag := T_NONE
+    if rt_pk_at >= rt_pk_end {
+        rt_pk_why := PK_BROKEN
+        return 0
+    }
+    alloc what := __peek8(rt_pk_at)
+    rt_pk_at := rt_pk_at + 1
+    if what == 3 {
+        alloc u := rt_pk_get_num()
+        rt_tag := T_INT
+        if (u & 1) != 0 {
+            return -1 - ((u >> 1) & 9223372036854775807)
+        }
+        return (u >> 1) & 9223372036854775807
+    }
+    if what == 5 {
+        alloc n := rt_pk_get_len()
+        alloc s := rt_str_from(rt_pk_at, n)
+        rt_pk_at := rt_pk_at + n
+        rt_tag := T_STR
+        return s
+    }
+    if what == 0 {
+        return 0
+    }
+    if what == 1 or what == 2 {
+        rt_tag := T_BOOL
+        return what - 1
+    }
+    if what == 4 and rt_pk_end - rt_pk_at >= 8 {
+        alloc bits := __peek64(rt_pk_at)
+        rt_pk_at := rt_pk_at + 8
+        rt_tag := T_FLOAT
+        return bits
+    }
+    if what == 7 {
+        alloc n := rt_pk_get_len()
+        alloc y := rt_bytes_from(rt_pk_at, n)
+        rt_pk_at := rt_pk_at + n
+        rt_tag := T_BYTES
+        return y
+    }
+    if what == 10 and known != 0 {
+        alloc i := rt_pk_get_num()
+        if i >= 0 and i < __peek64(known + L_LEN) {
+            alloc d := __peek64(__peek64(known + L_ITEMS) + i * 16)
+            __poke64(d, __peek64(d) + 1)
+            rt_tag := T_DICT
+            return d
+        }
+    }
+    if (what != 6 and what != 8 and what != 9) or depth == PK_DEPTH {
+        rt_pk_why := PK_BROKEN
+        return 0
+    }
+    alloc n := rt_pk_get_len()
+    if what == 6 {
+        # Not all of the room at once: the length is only what it says.
+        alloc l := rt_list_alloc(n < 4096 ? n : 4096)
+        loop n > 0 and rt_pk_why == PK_OK {
+            alloc x := rt_pk_get(known, depth + 1)
+            rt_list_push(l, rt_tag, x)
+            n := n - 1
+        }
+        rt_tag := T_LIST
+        return l
+    }
+    alloc d := rt_dict_new()
+    loop n > 0 and rt_pk_why == PK_OK {
+        alloc size := rt_pk_get_len()
+        alloc key := rt_str_from(rt_pk_at, size)
+        rt_pk_at := rt_pk_at + size
+        alloc x := rt_pk_get(known, depth + 1)
+        rt_dict_put(d, key, rt_tag, x)
+        rt_drop(T_STR, key)
+        n := n - 1
+    }
+    __poke32(d + D_FROZEN, what == 9)
+    rt_tag := T_DICT
+    return d
+}
+
+proc rt_bytes_to_value(t, v, known) {
+    alloc held := v
+    if t == T_LIST {
+        # A plain list of bytes does as well.
+        held := bi_to_bytes(t, v)
+    } elif t != T_BYTES {
+        return rt_type_error("bytes_to_value() expects a byte list")
+    }
+    rt_pk_at := __peek64(held + L_ITEMS)
+    rt_pk_end := rt_pk_at + __peek64(held + L_LEN)
+    rt_pk_why := PK_OK
+    alloc x := rt_pk_get(known, 0)
+    alloc tag := rt_tag
+    if rt_pk_at != rt_pk_end {
+        rt_pk_why := PK_BROKEN
+    }
+    if t == T_LIST {
+        rt_drop(T_BYTES, held)
+    }
+    if rt_pk_why != PK_OK {
+        rt_drop(tag, x)
+        return rt_value_error("bytes_to_value: these are not the bytes of a value")
+    }
+    rt_tag := tag
+    return x
+}
+
+proc bi_bytes_to_value(t, v) {
+    return rt_bytes_to_value(t, v, 0)
+}
+
+proc bi_bytes_to_value_2(t, v, kt, k) {
+    return rt_bytes_to_value(t, v, rt_pk_known(kt, k))
+}
+
 proc bi_append(lt, l, t, v) {
     if lt == T_BYTES {
         rt_bytes_push(l, rt_byte_check(t, v))
@@ -2959,6 +3294,24 @@ proc bi_tcp_connect_3(ht, host, pt, port, mt, ms) {
     return rt_sock_new(s, kind)
 }
 
+# tcp_pair(): two sockets that are connected with each other, for a
+# program that forks.
+proc bi_tcp_pair() {
+    alloc both := rt_alloc(8)
+    alloc r := os_tcp_pair(both)
+    alloc a := __peek32(both)
+    alloc b := __peek32(both + 4)
+    rt_free(both, 8)
+    if r < 0 {
+        return rt_os_error("tcp_pair", 0, 0 - r)
+    }
+    alloc l := rt_list_alloc(2)
+    rt_list_push(l, T_INT, rt_sock_new(a, 0))
+    rt_list_push(l, T_INT, rt_sock_new(b, 0))
+    rt_tag := T_LIST
+    return l
+}
+
 # Bytes out of and into any handle that rt_stream gave, as os_tcp_read
 # and os_tcp_write do it for a socket.
 proc rt_stream_read(fd, kind, p, n) {
@@ -4870,6 +5223,10 @@ proc rt_bi_init() {
     rt_bi_add("bytes_repeat", bi_bytes_repeat, 2)
     rt_bi_add("to_bytes", bi_to_bytes, 1)
     rt_bi_add("bytes_copy", bi_bytes_copy, 5)
+    rt_bi_add("value_to_bytes", bi_value_to_bytes, 1)
+    rt_bi_add("value_to_bytes", bi_value_to_bytes_2, 2)
+    rt_bi_add("bytes_to_value", bi_bytes_to_value, 1)
+    rt_bi_add("bytes_to_value", bi_bytes_to_value_2, 2)
     rt_bi_add("panic", bi_panic, 1)
     rt_bi_add("raise", bi_raise, 1)
     rt_bi_add("exit_with_error", bi_exit_with_error, 1)
@@ -4937,6 +5294,7 @@ proc rt_bi_init() {
     rt_bi_add("tcp_accept", bi_tcp_accept, 1)
     rt_bi_add("tcp_connect", bi_tcp_connect, 2)
     rt_bi_add("tcp_connect", bi_tcp_connect_3, 3)
+    rt_bi_add("tcp_pair", bi_tcp_pair, 0)
     rt_bi_add("tcp_read", bi_tcp_read, 2)
     rt_bi_add("tcp_write", bi_tcp_write_2, 2)
     rt_bi_add("tcp_write", bi_tcp_write_3, 3)
