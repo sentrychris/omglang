@@ -70,7 +70,7 @@ cleared outside the kernel lock. The way out of a system call does not take it.
   through again, for deadlocks too. The other way round, `lscpu` shows how long
   the one lock is waited for, and what the numbers show can be split off.
 - **A list of tasks for each core.** Better with dozens of cores and thousands
-  of tasks. There are 64 tasks.
+  of tasks. How the one list works now is in [decision 25](0025-who-runs-next.md).
 - **One core for the kernel, the others for programs only.** Every system call
   would have to be sent to another core and waited for.
 
