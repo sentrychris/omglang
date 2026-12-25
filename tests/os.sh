@@ -716,7 +716,7 @@ section "OMG-OS: the filesystem"
 kernel_files() {
     cat tests/raw/lib.omg
     sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    for file in ${2:-checksum fstree fsfree fsents fsdisk files fs fat memfs mount}; do
+    for file in ${2:-checksum fstree fsfree fsents fsdisk files fs fat exfat memfs mount}; do
         cat "tools/os/kernel/$file.omg"
     done
     cat tests/os/around.omg "tests/os/$1.omg"
@@ -794,6 +794,12 @@ else
     assert_contains "partitions are where sfdisk puts them" "ok partitions" "$fat_out"
     assert_contains "a stick that Windows has encrypted is no FAT" "ok sticks that Windows has encrypted" "$fat_out"
     assert_contains "a volume covers the directory it is mounted on" "ok two volumes" "$fat_out"
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        assert_eq "exfatprogs and sleuthkit are installed, for the same with exFAT" "" \
+            "$(printf '%s\n' "$fat_out" | grep 'skipped exFAT')"
+    else
+        case "$fat_out" in *"skipped exFAT"*) echo "  (exFAT skipped: exfatprogs or sleuthkit is not installed)" ;; esac
+    fi
 fi
 
 # === Custom --kernel Mode ====================================================
