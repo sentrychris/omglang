@@ -1,0 +1,387 @@
+;;;omg
+
+# tools/os/crypt/luks.omg
+#
+# Encrypted partitions as Linux has them: LUKS2, with AES-256-XTS and
+# Argon2id. What this makes, `cryptsetup` opens, and what that makes with
+# these ciphers, this opens. The format is described in "LUKS2 On-Disk Format
+# Specification" (Milan Broz).
+#
+#     key := luks.make(disk, at, password, {keyboard: "de"})
+#     h := luks.read(disk, at)               # what is written in front of the files
+#     key := luks.open(h, password)          # or none, when it is the wrong one
+#     files := luks.over(disk, at + h.first, key)   # a disk that can be read and written
+#     luks.add(h, key, password)             # another password
+#     luks.remove(h, number)
+#     luks.mend(h)                           # both copies are whole again
+#
+# `disk` is {size, read(at, n), write(at, bytes)}, a write is done when it returns, and
+# `at` is the place of the partition in it, in bytes.
+#
+# The files are encrypted with a key that is drawn once and never changes. It is
+# in front of them once for each password, encrypted with what Argon2id makes of
+# the password, and spread over 256 KB so that no trace of it is left when these
+# are written over. What says all that is a text (JSON), there twice.
+
+import "../../browser/sha.omg" as sha
+import "../../lib/argon2.omg" as argon2
+import "../../lib/xts.omg" as xts
+import "std/bytes" as bytes
+import "std/json" as json
+
+alloc MAGIC := [0x4C, 0x55, 0x4B, 0x53, 0xBA, 0xBE]        # "LUKS" and two more
+alloc MAGIC_2 := [0x53, 0x4B, 0x55, 0x4C, 0xBA, 0xBE]      # the second copy: "SKUL"
+alloc HEAD := 4096                  # the first part of a copy; the text is behind it
+alloc COPY := 16_384                # a copy as we make it
+alloc FIRST := 16_777_216           # where the files begin, 16 MiB, as cryptsetup has it
+alloc KEY := 64                     # two keys for AES-256
+alloc STRIPES := 4000
+alloc AREA := 258_048               # room for one key: 64 * 4000 bytes, in whole blocks
+alloc SLOTS := 8                    # passwords, at most
+alloc CIPHER := "aes-xts-plain64"
+alloc ALL := "sha256"
+alloc OURS := "omg-os"              # a note of ours that others leave alone
+
+# --- small things -------------------------------------------------------------------
+
+proc _text(b, at, n) {
+    alloc end := at
+    loop end < at + n and b[end] != 0 { end += 1 }
+    return bytes_to_string(b[at:end])
+}
+
+proc _put(b, at, text) { return bytes_copy(string_bytes(text), 0, b, at, length(string_bytes(text))) }
+
+# A number that the text has as a text, because JSON has no whole numbers of 64 bits.
+proc _number(v) {
+    if type_of(v) == 2 { return v }
+    if type_of(v) != 4 or length(v) == 0 or length(v) > 18 { panic(DAMAGED) }
+    for c in v { if str_find("0123456789", c) < 0 { panic(DAMAGED) } }
+    return int(v)
+}
+
+alloc DAMAGED := "what is written about the encryption is damaged"
+
+proc _same(a, b) {
+    if length(a) != length(b) { return false }
+    alloc differ := 0
+    for i, v in a { differ := differ | (v ^ b[i]) }
+    return differ == 0
+}
+
+# PBKDF2 with SHA-256, for 32 bytes (RFC 8018). It only has to tell whether a key is the
+# right one. The key was drawn at random, so nobody gets it by trying.
+proc _digest(key, salt, times) {
+    alloc u := sha.hmac(ALL, key, salt + to_bytes([0, 0, 0, 1]))
+    alloc out := u[:]
+    for i in 1..times {
+        u := sha.hmac(ALL, key, u)
+        for k in 0..32 { out[k] := out[k] ^ u[k] }
+    }
+    return out
+}
+
+# --- a key spread over many bytes ----------------------------------------------------
+
+# Every byte of the result depends on all bytes of the same 32 of `b`.
+proc _spread(b) {
+    alloc out := to_bytes([])
+    for i in 0..length(b) // 32 { out += sha.sha256(to_bytes([0, 0, 0, i]) + b[i * 32:i * 32 + 32]) }
+    return out
+}
+
+proc _split(key) {
+    alloc out := random_bytes(KEY * (STRIPES - 1))
+    alloc d := bytes_repeat(0, KEY)
+    for i in 0..STRIPES - 1 { d := _spread(bytes.xor(d, out[i * KEY:i * KEY + KEY])) }
+    return out + bytes.xor(d, key)
+}
+
+proc _merge(b) {
+    alloc d := bytes_repeat(0, KEY)
+    for i in 0..STRIPES - 1 { d := _spread(bytes.xor(d, b[i * KEY:i * KEY + KEY])) }
+    return bytes.xor(d, b[(STRIPES - 1) * KEY:STRIPES * KEY])
+}
+
+# --- the copies ----------------------------------------------------------------------
+
+# Whether something encrypted in this way begins at `at`. The first copy may be damaged.
+proc is_at(disk, at) {
+    if at + COPY + HEAD > disk.size { return false }
+    return disk.read(at, 512)[:8] == to_bytes([*MAGIC, 0, 2]) or disk.read(at + COPY, 512)[:8] == to_bytes([*MAGIC_2, 0, 2])
+}
+
+# One copy: {number, text, size, uuid}, or none.
+proc _copy(disk, at, place, magic) {
+    if at + place + HEAD > disk.size { return none }
+    alloc b := disk.read(at + place, HEAD)
+    if b[:8] != to_bytes([*magic, 0, 2]) or _text(b, 72, 32) != ALL { return none }
+    alloc size := bytes.read_u64_be(b, 8)
+    if bytes.read_u64_be(b, 256) != place or size < COPY or size > 4_194_304 or at + place + size > disk.size { return none }
+    alloc all := disk.read(at + place, size)
+    bytes_copy(bytes_repeat(0, 64), 0, all, 448, 64)
+    if sha.sha256(all) != b[448:480] { return none }
+    return {number: bytes.read_u64_be(b, 16), text: _text(all, HEAD, size - HEAD), size: size, uuid: _text(b, 168, 40)}
+}
+
+# What is written in front of the files that begin at `at`: {disk, at, number, uuid, size,
+# text, first}. An error when it cannot be used. `hurt` says that only one of the copies
+# has all of that, and `second` that it is the first one. `memory` is what this computer has.
+proc read(disk, at) {
+    if not is_at(disk, at) { panic("it is not encrypted in a way that is known here") }
+    alloc h := _copy(disk, at, 0, MAGIC)
+    alloc other := _copy(disk, at, h == none ? COPY : h.size, MAGIC_2)
+    alloc hurt := h == none or other == none or h.number != other.number
+    alloc second := h != none and (other == none or other.number < h.number)
+    if h == none or (other != none and other.number > h.number) { h := other }
+    if h == none { panic(DAMAGED) }
+    alloc text := none
+    alloc first := 0
+    try {
+        text := json.parse(h.text)
+        alloc part := text.segments["0"]
+        if part.type != "crypt" or part.encryption != CIPHER or part.sector_size != 512 or _number(part.iv_tweak) != 0 or part.size != "dynamic" {
+            panic("only AES-XTS in sectors of 512 bytes is known here")
+        }
+        first := _number(part.offset)
+    } except e {
+        panic(str_find(e, "known here") >= 0 ? "it is encrypted in a way that is not known here" : DAMAGED)
+    }
+    if first < h.size * 2 or first % 512 != 0 or at + first >= disk.size { panic(DAMAGED) }
+    return {disk: disk, at: at, number: h.number, uuid: h.uuid, size: h.size, text: text, first: first, hurt: hurt, second: second, memory: computer_memory()}
+}
+
+# Write to the disk, and see whether it has kept that.
+proc _keep(disk, at, b) {
+    disk.write(at, b)
+    if disk.read(at, length(b)) != b { panic("the disk does not keep what is written to it") }
+    return none
+}
+
+# Write both copies, one once the other is on the disk. The only one that is whole comes
+# last.
+proc _write(h) {
+    h.number += 1
+    alloc text := string_bytes(json.stringify(h.text))
+    if length(text) >= h.size - HEAD { panic("there is no more room for what has to be written about the encryption") }
+    alloc both := [[0, MAGIC], [h.size, MAGIC_2]]
+    for [place, magic] in h.second ? [both[1], both[0]] : both {
+        alloc b := bytes_repeat(0, h.size)
+        bytes_copy(to_bytes([*magic, 0, 2]), 0, b, 0, 8)
+        bytes.write_u64_be(b, 8, h.size)
+        bytes.write_u64_be(b, 16, h.number)
+        _put(b, 72, ALL)
+        bytes_copy(random_bytes(64), 0, b, 104, 64)
+        _put(b, 168, h.uuid)
+        bytes.write_u64_be(b, 256, place)
+        bytes_copy(text, 0, b, HEAD, length(text))
+        bytes_copy(sha.sha256(b), 0, b, 448, 32)
+        _keep(h.disk, h.at + place, b)
+    }
+    h.hurt := false
+    h.second := false
+    return none
+}
+
+proc mend(h) { return h.hurt ? _write(h) : none }
+
+# --- keys ------------------------------------------------------------------------------
+
+# How hard it is to try a password: {passes, memory} for about two seconds on this
+# computer. `most` is the memory that can be used, in KiB.
+proc cost(most) {
+    alloc memory := most < 65_536 ? (most < 8192 ? 8192 : most) : 65_536
+    alloc start := time_ms()
+    argon2.id(to_bytes("how fast"), bytes_repeat(0, 16), 1, memory, 1, 32)
+    alloc took := time_ms() - start
+    alloc passes := 2000 // (took < 1 ? 1 : took)
+    return {passes: passes < 4 ? 4 : (passes > 100 ? 100 : passes), memory: memory}
+}
+
+proc numbers(h) { return dict_keys(h.text.keyslots) }
+
+# The memory of this computer in KiB, or 0 on a system that does not say it here.
+proc computer_memory() {
+    alloc text := ""
+    try {
+        alloc f := file_open("/proc/meminfo", "r")
+        try { text := file_read(f) } finally { file_close(f) }
+    } except e { return 0 }
+    # MemTotal:       16473184 kB
+    alloc n := 0
+    for c in text {
+        alloc d := str_find("0123456789", c)
+        if d >= 0 { n := n * 10 + d }
+        if c == "\n" { break }
+    }
+    return n
+}
+
+# The key that `password` (bytes) opens, or none.
+proc open(h, password) {
+    alloc wrong := none
+    for number in numbers(h) {
+        alloc key := none
+        try { key := _try(h, number, password) } except e { wrong := e }
+        if key != none { return {key: key, number: number} }
+    }
+    # Somebody whose password is right has to hear that something else is not.
+    if wrong != none { panic(wrong) }
+    return none
+}
+
+proc _try(h, number, password) {
+    alloc slot := h.text.keyslots[number]
+    if slot.type != "luks2" or slot.key_size != KEY or slot.kdf.type != "argon2id" or slot.area.encryption != CIPHER or slot.area.key_size != KEY {
+        panic("a password is kept in a way that is not known here")
+    }
+    if slot.af.stripes != STRIPES or slot.af.hash != ALL { panic("a password is kept in a way that is not known here") }
+    if slot.kdf.memory > 4_194_304 or slot.kdf.time > 10_000 or slot.kdf.cpus > 64 { panic(DAMAGED) }
+    # Linux may have made it on a computer with more memory. A program that wants more than
+    # there is ends at once, and here nobody could try another password after that.
+    alloc wants := slot.kdf.memory * 2 + 65_536
+    if h.memory > 0 and wants > h.memory { panic(f"password {number} takes {wants // 1024} MiB of memory to try, and this computer has {h.memory // 1024}") }
+    alloc place := _number(slot.area.offset)
+    if place < h.size * 2 or place + KEY * STRIPES > h.first { panic(DAMAGED) }
+    alloc hides := argon2.id(password, bytes.base64_decode(slot.kdf.salt), slot.kdf.time, slot.kdf.memory, slot.kdf.cpus, KEY)
+    alloc b := h.disk.read(h.at + place, KEY * STRIPES)
+    xts.open(xts.key(hides), b, 0, length(b), 0)
+    alloc key := _merge(b)
+    return _is_key(h, number, key) ? key : none
+}
+
+proc _is_key(h, number, key) {
+    for name, d in h.text.digests {
+        if not (number in d.keyslots) or not ("0" in d.segments) { continue }
+        if d.type != "pbkdf2" or d.hash != ALL { panic("a password is kept in a way that is not known here") }
+        if _same(_digest(key, bytes.base64_decode(d.salt), d.iterations), bytes.base64_decode(d.digest)) { return true }
+    }
+    return false
+}
+
+# Keep `key` for one more password. The place for it is one that nothing uses, and it is
+# written there before anything says so.
+proc add(h, key, password, how) {
+    alloc number := 0
+    alloc taken := []
+    for name, slot in h.text.keyslots { append(taken, _number(slot.area.offset)) }
+    loop f"{number}" in h.text.keyslots { number += 1 }
+    alloc place := h.size * 2
+    loop length([t for t in taken if t < place + AREA and place < t + AREA]) > 0 { place += AREA }
+    if number >= SLOTS or place + AREA > h.first { panic("there is no room for one more password") }
+    alloc salt := random_bytes(32)
+    alloc hides := argon2.id(password, salt, how.passes, how.memory, 1, KEY)
+    alloc b := _split(key)
+    xts.seal(xts.key(hides), b, 0, length(b), 0)
+    _keep(h.disk, h.at + place, b)
+    alloc name := f"{number}"
+    h.text.keyslots[name] := {
+        type: "luks2", key_size: KEY,
+        af: {type: "luks1", stripes: STRIPES, hash: ALL},
+        area: {type: "raw", offset: f"{place}", size: f"{AREA}", encryption: CIPHER, key_size: KEY},
+        kdf: {type: "argon2id", time: how.passes, memory: how.memory, cpus: 1, salt: bytes.base64_encode(salt)}
+    }
+    append(h.text.digests["0"].keyslots, name)
+    _write(h)
+    return name
+}
+
+# Forget a password. What it opened is written over at the end, so that a cut before
+# that leaves either the one or the other.
+proc remove(h, number) {
+    if length(numbers(h)) < 2 { panic("the last password has to stay, or nobody can read the files again") }
+    alloc slot := h.text.keyslots[number]
+    dict_delete(h.text.keyslots, number)
+    for name, d in h.text.digests { d.keyslots := [n for n in d.keyslots if n != number] }
+    for name, t in h.text.tokens { t.keyslots := [n for n in t.keyslots if n != number] }
+    alloc own := notes(h)
+    if "recovery" in own { own.recovery := [n for n in own.recovery if n != number] }
+    _write(h)
+    return _keep(h.disk, h.at + _number(slot.area.offset), random_bytes(KEY * STRIPES))
+}
+
+# --- notes ------------------------------------------------------------------------------
+
+# What we have written down for ourselves, such as {keyboard: "de"}. Everybody can read
+# it who has the disk.
+proc notes(h) {
+    for name, t in h.text.tokens { if t.type == OURS { return t } }
+    return {}
+}
+
+# Which of the passwords are recovery keys (recovery.omg).
+proc recoveries(h) {
+    alloc t := notes(h)
+    return "recovery" in t ? t.recovery : []
+}
+
+proc note(h, name, value) {
+    alloc t := notes(h)
+    if length(t) == 0 {
+        t := {type: OURS, keyslots: []}
+        alloc free := 0
+        loop f"{free}" in h.text.tokens { free += 1 }
+        h.text.tokens[f"{free}"] := t
+    }
+    t[name] := value
+    return _write(h)
+}
+
+# --- making one ---------------------------------------------------------------------------
+
+proc _uuid() {
+    alloc b := random_bytes(16)
+    b[6] := (b[6] & 0x0F) | 0x40
+    b[8] := (b[8] & 0x3F) | 0x80
+    alloc x := bytes.to_hex(b)
+    return f"{x[:8]}-{x[8:12]}-{x[12:16]}-{x[16:20]}-{x[20:]}"
+}
+
+# Prepare the partition at `at` for files that `password` (bytes) opens. Returns the key for
+# them. All that was there cannot be read any more. `how` is what cost() says,
+# `more` what is to be noted.
+proc make(disk, at, password, how, more) {
+    alloc key := random_bytes(KEY)
+    alloc salt := random_bytes(32)
+    alloc h := {disk: disk, at: at, number: 0, uuid: _uuid(), size: COPY, first: FIRST, hurt: false, second: false, memory: 0, text: {
+        keyslots: {}, tokens: {"0": {type: OURS, keyslots: [], **more}},
+        segments: {"0": {type: "crypt", offset: f"{FIRST}", size: "dynamic", iv_tweak: "0", encryption: CIPHER, sector_size: 512}},
+        digests: {"0": {type: "pbkdf2", keyslots: [], segments: ["0"], hash: ALL, iterations: 1000,
+            salt: bytes.base64_encode(salt), digest: bytes.base64_encode(_digest(key, salt, 1000))}},
+        config: {json_size: f"{COPY - HEAD}", keyslots_size: f"{FIRST - 2 * COPY}"}
+    }}
+    # An older key could still be in the room for keys.
+    alloc piece := 1_048_576
+    alloc place := 0
+    loop place < FIRST {
+        _keep(disk, at + place, bytes_repeat(0, piece))
+        place += piece
+    }
+    add(h, key, password, how)
+    return key
+}
+
+# The files behind it as a disk: the places are those of `disk`, and only what is at
+# `first` and behind it can be read and written, from the beginning of a sector of 512
+# bytes on.
+proc over(disk, first, key) {
+    alloc k := xts.key(key)
+    alloc read := proc(at, n) {
+        if at < first or (at - first) % 512 != 0 { panic("that is not among the encrypted files") }
+        alloc b := disk.read(at, (n + 511) // 512 * 512)
+        xts.open(k, b, 0, length(b), (at - first) // 512)
+        return length(b) == n ? b : b[:n]
+    }
+    return {
+        size: disk.size,
+        read: read,
+        write: proc(at, b) {
+            alloc rest := length(b) % 512
+            # What is behind it in the last sector stays, and b as it is.
+            b := rest == 0 ? b[:] : b + read(at + length(b) - rest, 512)[rest:]
+            if at < first or (at - first) % 512 != 0 { panic("that is not among the encrypted files") }
+            xts.seal(k, b, 0, length(b), (at - first) // 512)
+            return disk.write(at, b)
+        }
+    }
+}

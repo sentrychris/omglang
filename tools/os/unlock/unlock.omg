@@ -1,0 +1,219 @@
+;;;omg
+
+# tools/os/unlock/unlock.omg
+#
+# Asks for the password when the disk of the system is encrypted. It is the first
+# program, /bin/init, of a small filesystem of its own, which the kernel takes into
+# memory from the partition that the disk starts from (../kernel/crypt.omg, and
+# asks_image in build_os.omg). With the right password it tells the kernel the key,
+# and ends. Then the kernel starts the /bin/init that is on the encrypted disk.
+#
+#   unlock              as process 1, which is what the kernel does
+#   unlock --root DIR   to try it: DIR/dev, DIR/proc and DIR/sys in place of those of
+#                       this machine
+#
+# There is nothing here but the screen and the keyboard, no window server and no log.
+# What goes wrong is said on the screen, and on the serial line for tests.
+
+import "typing.omg" as typing
+import "view.omg" as view
+import "../crypt/luks.omg" as luks
+import "../crypt/recovery.omg" as recovery
+import "../../draw/canvas.omg" as canvas
+import "std/bytes" as bytes
+
+alloc FONTS := ["/usr/share/fonts/Inter-Regular.ttf", "tools/draw/fonts/Inter-Regular.ttf"]
+alloc RECORD := 24                       # bytes that say what a key did
+alloc FED := 5000                        # ms, much less than a new system has to prove itself
+
+alloc st := {root: "", fb: false, stride: 0, dog: none, note: "", bad: false}
+
+proc text_of(file) {
+    alloc h := file_open(st.root + file, "r")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+proc write_text(file, text) {
+    alloc h := file_open(st.root + file, "wb")
+    try { return file_write(h, string_bytes(text)) } finally { file_close(h) }
+}
+
+proc words_of(text) {
+    alloc out := []
+    alloc word := ""
+    for c in text + "\n" {
+        if str_find(" \n,", c) < 0 {
+            word += c
+        } elif word != "" {
+            append(out, word)
+            word := ""
+        }
+    }
+    return out
+}
+
+proc reason(e) {
+    alloc at := str_find(e, "Error: ")
+    return at < 0 ? e : e[at + 7:]
+}
+
+# --- the screen -------------------------------------------------------------------------
+
+proc open_screen() {
+    alloc about := "/sys/class/graphics/fb0/"
+    alloc size := [int(w) for w in words_of(text_of(about + "virtual_size"))]
+    st.stride := int(words_of(text_of(about + "stride"))[0])
+    st.fb := file_open(st.root + "/dev/fb0", "wb")
+    alloc font := [f for f in FONTS if file_exists(f)]
+    if length(font) == 0 { panic("the font for this is missing") }
+    alloc v := view.View(size[0], size[1], font[0])
+    alloc row := to_bytes([view.BACK & 255, view.BACK >> 8 & 255, view.BACK >> 16 & 255, 0])
+    loop length(row) < size[0] * 4 { row += row }
+    row := row[:size[0] * 4]
+    for y in 0..size[1] {
+        file_seek(st.fb, y * st.stride)
+        file_write(st.fb, row)
+    }
+    return v
+}
+
+proc show(v, keys) {
+    v.draw({chars: keys.chars, shown: keys.shown, note: st.note, bad: st.bad, keyboard: keys.title(), caps: keys.caps})
+    alloc row := v.card.w * 4
+    alloc b := bytes_repeat(0, row * v.card.h)
+    canvas.to_bgrx(0, 0, v.card.w, v.card.h, b, 0, row)
+    for y in 0..v.card.h {
+        file_seek(st.fb, (v.y + y) * st.stride + v.x * 4)
+        file_write(st.fb, b[y * row:(y + 1) * row])
+    }
+    return none
+}
+
+# --- the disk ---------------------------------------------------------------------------
+
+# The partition with the files, as the kernel calls it, and how large it is.
+proc wanted() {
+    alloc words := words_of(text_of("/proc/crypt"))
+    for i, w in words { if w == "wanted" { return {name: words[i + 1], size: int(words[i + 3]) * 512} } }
+    panic("no encrypted files were found")
+}
+
+proc open_disk(d) {
+    alloc h := file_open(f"{st.root}/dev/{d.name}", "rb")
+    return {
+        size: d.size,
+        read: proc(at, n) {
+            file_seek(h, at)
+            alloc b := file_read(h, n)
+            if length(b) != n { panic("the disk cannot be read") }
+            return b
+        },
+    }
+}
+
+# A system on trial is given up when nobody writes to this for a while. Waiting for a
+# person is not its fault. Closed without a "V" it goes on counting.
+proc open_watchdog() {
+    try {
+        if "trial" in words_of(text_of("/proc/cmdline")) { st.dog := file_open(st.root + "/dev/watchdog", "wb") }
+    } except e {
+        emit f"unlock: {e}"
+    }
+    return none
+}
+
+proc feed() {
+    if st.dog != none { file_write(st.dog, string_bytes(".")) }
+    return none
+}
+
+# --- the work ---------------------------------------------------------------------------
+
+proc main() {
+    if length(args) == 3 and args[1] == "--root" { st.root := args[2] }
+    open_watchdog()
+    # First of all, so that no key is lost that is typed while the rest gets ready.
+    alloc events := file_open(st.root + "/dev/input/event0", "rb")
+    alloc v := open_screen()
+    alloc name := ""
+    alloc h := none
+    alloc keyboard := ""
+    try {
+        alloc d := wanted()
+        name := d.name
+        h := luks.read(open_disk(d), 0)
+        alloc notes := luks.notes(h)
+        if "keyboard" in notes { keyboard := notes.keyboard }
+        emit f"unlock: asking for the password of {name}"
+    } except e {
+        emit f"unlock: {e}"
+        st.note := "The files cannot be opened: " + reason(e)
+        st.bad := true
+    }
+    alloc keys := typing.Typing(keyboard)
+    alloc draw := true
+    loop true {
+        if draw { show(v, keys) }
+        draw := false
+        # Without a header there is nothing to wait for, and a new system is at its end.
+        if h != none { feed() }
+        if length(tcp_poll([events], [], FED)[0]) == 0 { continue }
+        alloc b := tcp_read(events, 64 * RECORD)
+        if length(b) == 0 { panic("the keyboard is gone") }
+        for i in 0..length(b) // RECORD {
+            alloc at := i * RECORD
+            # 16 bytes say when it was; then what kind, 1 for a key, which one, and how much
+            if b[at + 16] != 1 or b[at + 17] != 0 { continue }
+            alloc what := keys.key(b[at + 18] | b[at + 19] << 8, b[at + 20])
+            if what == "" { continue }
+            draw := true
+            if what == "off" {
+                write_text("/proc/sysrq-trigger", "o")
+            } elif what == "go" {
+                if h != none and length(keys.chars) > 0 and try_it(v, keys, h, name) { return none }
+            } else {
+                st.note := h == none ? st.note : ""
+            }
+        }
+    }
+}
+
+# Whether what was typed opened the files.
+proc try_it(v, keys, h, name) {
+    st.note := "One moment …"
+    st.bad := false
+    show(v, keys)
+    st.bad := true
+    try {
+        alloc found := recovery.open(h, keys.text())
+        keys.clear()
+        if found == none {
+            emit "unlock: that is not the password"
+            st.note := "That is not the password"
+            return false
+        }
+        alloc before := opened()
+        write_text("/dev/crypt", f"open {name} {h.first // 512} 0 {bytes.to_hex(found.key)}\n")
+        alloc new := [d for d in opened() if not (d in before)]
+        if length(new) != 1 { panic("the disk was not opened") }
+        write_text("/dev/crypt", f"root {new[0]}\n")
+        emit f"unlock: {new[0]} is open"
+        return true
+    } except e {
+        emit f"unlock: {e}"
+        st.note := "That did not work: " + reason(e)
+        return false
+    }
+}
+
+# The encrypted disks that are open.
+proc opened() {
+    return [w for w in words_of(text_of("/proc/crypt")) if w[:5] == "crypt"]
+}
+
+try {
+    main()
+} except e {
+    emit f"unlock: {e}"
+    exit(1)
+}

@@ -101,7 +101,9 @@ $P/bin/omg-login --root $P/root --same-user --bin $P/bin --display 9
 
 ## Limits
 
-- The disk is not encrypted.
+- Whoever takes the disk out of the computer can read it without any
+  password, unless it was [encrypted](../os/crypt/README.md) when OMG OS
+  was installed.
 - The name that somebody logs in with cannot be changed, only the one that
   they are called by.
 - Nobody outside the project has reviewed any of this.

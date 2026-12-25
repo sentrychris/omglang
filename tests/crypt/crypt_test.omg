@@ -1,0 +1,343 @@
+;;;omg
+
+# tests/crypt/crypt_test.omg
+#
+# What encrypted disks are made of, without a machine: the ciphers against published
+# examples, the format against itself (Linux's cryptsetup reads it in tests/os.sh),
+# and what happens when the power goes while a password is changed. Run from the root
+# of the repository:
+#
+#     omg --build tests/crypt/crypt_test.omg crypt_test
+#     ./crypt_test                                  all of that
+#     ./crypt_test make FILE PASSWORD               an encrypted disk with nothing in it
+#     ./crypt_test open FILE PASSWORD               the number of the password, or "no"
+#     ./crypt_test add FILE PASSWORD NEW            and with a new one, how much it costs
+#     ./crypt_test remove FILE NUMBER
+#     ./crypt_test sample FILE SEALED NUMBER        a key and 200 sectors, and what they are
+#                                                   when they are encrypted, from sector NUMBER on
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "std/test" as test
+import "../../tools/browser/sha.omg" as sha
+import "../../tools/lib/argon2.omg" as argon2
+import "../../tools/lib/blake2b.omg" as blake
+import "../../tools/lib/xts.omg" as xts
+import "../../tools/os/crypt/luks.omg" as luks
+import "../../tools/os/crypt/passwords.omg" as passwords
+import "../../tools/os/crypt/recovery.omg" as recovery
+import "../../tools/os/unlock/typing.omg" as typing
+
+alloc t := test.suite("crypt")
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+proc says(what, work, part) {
+    alloc got := "nothing"
+    try { work() } except e { got := e }
+    return t.check(str_find(got, part) >= 0, f"{what}: {got}")
+}
+
+# A disk in memory. After `left` writes the power is gone, and with `torn` half of the
+# one after them is still written.
+proc memory(all, left, torn) {
+    alloc st := {left: left}
+    return {size: length(all), all: all,
+        read: proc(at, n) { return all[at:at + n] },
+        write: proc(at, b) {
+            if st.left == 0 {
+                if torn { bytes_copy(b, 0, all, at, length(b) // 1024 * 512) }
+                panic("the power is gone")
+            }
+            st.left -= 1
+            return bytes_copy(b, 0, all, at, length(b))
+        }
+    }
+}
+
+alloc CHEAP := {passes: 1, memory: 64}
+alloc SIZE := luks.FIRST + 1_048_576
+proc secret(text) { return string_bytes(text) }
+
+# --- the ciphers -------------------------------------------------------------------------
+
+proc ciphers() {
+    same("BLAKE2b, the example of RFC 7693", bytes.to_hex(blake.hash(secret("abc"), 64)),
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+    same("Argon2id, the example of RFC 9106", bytes.to_hex(argon2.full(bytes_repeat(1, 32), bytes_repeat(2, 16), bytes_repeat(3, 8), bytes_repeat(4, 12), 3, 32, 4, 32)),
+        "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+    same("two passes, as the reference implementation", bytes.to_hex(argon2.id(secret("correct horse battery staple"), secret("somesalt"), 2, 100, 1, 64)),
+        "3470adcd0b508a0d88a542d49f356ecd96f1ef5cdb2b40fcb8cd2a8b3b2fe93eba93b89e5d04bf1645ba5df75250e138fbe855c10f9b413a0cd8287594937029")
+    same("three lanes, as the reference implementation", bytes.to_hex(argon2.id(secret("correct horse battery staple"), secret("another salt"), 1, 256, 3, 64)),
+        "57a6e7372a9b2fa43972a2c0eded31c8f326a4b427e7ced951a274e21129b18e7901513aff7d1592c073f1ee33605e80a5c1ae9485a89da37cc641905f1fd9b8")
+
+    # Example 10 of IEEE 1619-2007: AES-256-XTS, sector 0xff, the bytes 00 to ff twice.
+    alloc key := bytes.from_hex("27182818284590452353602874713526624977572470936999595749669676273141592653589793238462643383279502884197169399375105820974944592")
+    alloc b := to_bytes([i & 255 for i in 0..512])
+    alloc k := xts.key(key)
+    xts.seal(k, b, 0, 512, 0xFF)
+    same("AES-XTS, example 10 of IEEE 1619", bytes.to_hex(b), list_join([
+        "1c3b3a102f770386e4836c99e370cf9bea00803f5e482357a4ae12d414a3e63b5d31e276f8fe4a8d66b317f9ac683f44680a86ac35adfc3345befecb4bb188fd",
+        "5776926c49a3095eb108fd1098baec70aaa66999a72a82f27d848b21d4a741b0c5cd4d5fff9dac89aeba122961d03a757123e9870f8acf1000020887891429ca",
+        "2a3e7a7d7df7b10355165c8b9a6d0a7de8b062c4500dc4cd120c0f7418dae3d0b5781c34803fa75421c790dfe1de1834f280d7667b327f6c8cd7557e12ac3a0f",
+        "93ec05c52e0493ef31a12d3d9260f79a289d6a379bc70c50841473d1a8cc81ec583e9645e07b8d9670655ba5bbcfecc6dc3966380ad8fecb17b6ba02469a020a",
+        "84e18e8f84252070c13e9f1f289be54fbc481457778f616015e1327a02b140f1505eb309326d68378f8374595c849d84f4c333ec4423885143cb47bd71c5edae",
+        "9be69a2ffeceb1bec9de244fbe15992b11b77c040f12bd8f6a975a44a0f90c29a9abc3d4d893927284c58754cce294529f8614dcd2aba991925fedc4ae74ffac",
+        "6e333b93eb4aff0479da9a410e4450e0dd7ae4c6e2910900575da401fc07059f645e8b7e9bfdef33943054ff84011493c27b3429eaedb4ed5376441a77ed4385",
+        "1ad77f16f541dfd269d50d6a5f14fb0aab1cbb4c1550be97f7ab4066193c4caa773dad38014bd2092fa755c824bb5e54c4f36ffda9fcea70b9c6e693e148c151"
+    ], ""))
+    xts.open(k, b, 0, 512, 0xFF)
+    same("and back", b, to_bytes([i & 255 for i in 0..512]))
+    alloc data := to_bytes([(i * 7 + 3) % 251 for i in 0..4096])
+    b := data[:]
+    xts.seal(k, b, 0, 4096, 0x1_0000_0005)
+    same("behind 2 TiB, as OpenSSL", bytes.to_hex(sha.sha256(b)), "743e69d1a7efaf04bba17eef2572694ba04c7b01f5f49ace29e5479e4b4525ab")
+    xts.open(k, b, 0, 4096, 0x1_0000_0005)
+    same("and back again", b, data)
+    return none
+}
+
+# --- the format --------------------------------------------------------------------------
+
+proc opens(all, password) {
+    alloc found := luks.open(luks.read(memory(all, -1, false), 0), secret(password))
+    return found == none ? none : found.key
+}
+
+proc format() {
+    alloc all := bytes_repeat(7, SIZE)
+    alloc disk := memory(all, -1, false)
+    holds("nothing is encrypted yet", not luks.is_at(disk, 0))
+    says("and that is said", proc() { return luks.read(disk, 0) }, "not encrypted in a way that is known")
+    alloc key := luks.make(disk, 0, secret("first"), CHEAP, {keyboard: "de"})
+    same("a key for AES-256-XTS", length(key), 64)
+    holds("it is found", luks.is_at(disk, 0))
+    same("the password opens it", opens(all, "first"), key)
+    same("another one does not", opens(all, "First"), none)
+    alloc h := luks.read(disk, 0)
+    same("the files begin after 16 MiB", h.first, 16_777_216)
+    same("what was noted", luks.notes(h).keyboard, "de")
+    luks.note(h, "keyboard", "fr")
+    same("something else is noted", luks.notes(luks.read(disk, 0)).keyboard, "fr")
+    holds("the key is nowhere to be seen", str_find(bytes.to_hex(all[:300_000]), bytes.to_hex(key[:16])) < 0)
+
+    alloc second := luks.add(h, key, secret("second"), CHEAP)
+    same("two passwords", luks.numbers(luks.read(disk, 0)), ["0", "1"])
+    same("the first still opens it", opens(all, "first"), key)
+    same("and so does the second", opens(all, "second"), key)
+    luks.note(h, "recovery", [second])
+    same("a recovery key", luks.recoveries(luks.read(disk, 0)), [second])
+    luks.remove(h, "0")
+    same("without the first", opens(all, "first"), none)
+    same("the second is left", opens(all, "second"), key)
+    says("the last one stays", proc() { return luks.remove(h, "1") }, "the last password has to stay")
+    luks.add(h, key, secret("third"), CHEAP)
+    luks.remove(h, second)
+    same("a recovery key that is gone", luks.recoveries(luks.read(disk, 0)), [])
+    for i in 0..7 { luks.add(h, key, secret(f"more {i}"), CHEAP) }
+    says("eight are enough", proc() { return luks.add(h, key, secret("ninth"), CHEAP) }, "no room for one more")
+    same("the last of them", opens(all, "more 6"), key)
+
+    # The two copies.
+    alloc hurt := all[:]
+    hurt[5000] := hurt[5000] ^ 1
+    same("the first copy is damaged", opens(hurt, "third"), key)
+    hurt := all[:]
+    bytes_copy(bytes_repeat(0, 16_384), 0, hurt, 0, 16_384)
+    same("or gone", opens(hurt, "third"), key)
+    luks.mend(luks.read(memory(hurt, -1, false), 0))
+    same("and written again", [hurt[:8], luks.read(memory(hurt, -1, false), 0).hurt, opens(hurt, "third") == key], [all[:8], false, true])
+    hurt := all[:]
+    hurt[luks.COPY + 5000] := hurt[luks.COPY + 5000] ^ 1
+    same("the second is damaged", opens(hurt, "third"), key)
+    hurt[5000] := hurt[5000] ^ 1
+    says("both are", proc() { return opens(hurt, "third") }, "is damaged")
+
+    # Made on a computer with more memory than there is here.
+    alloc large := luks.read(memory(all[:], -1, false), 0)
+    large.memory := 1_000_000
+    large.text.keyslots["0"].kdf.memory := 1_048_576
+    same("a password that takes too much memory is no harm to the others", luks.open(large, secret("more 6")).key, key)
+    says("and is said when no other one fits", proc() { return luks.open(large, secret("nothing")) }, "password 0 takes 2112 MiB of memory to try")
+
+    # The files.
+    alloc files := luks.over(disk, h.first, key)
+    alloc b := to_bytes([i * 13 % 255 + 1 for i in 0..5000])
+    files.write(h.first + 512, b)
+    same("written and read", files.read(h.first + 512, 5000), b)
+    same("a few bytes of it", files.read(h.first + 1024, 100), b[512:612])
+    holds("on the disk it is something else", all[h.first + 512:h.first + 1024] != b[:512])
+    files.write(h.first + 512, b[:700])
+    same("the rest of a sector stays", files.read(h.first + 512, 5000), b)
+    says("nothing in front of the files", proc() { return files.read(h.first - 512, 512) }, "not among the encrypted files")
+    says("nor in the middle of a sector", proc() { return files.write(h.first + 100, b) }, "not among the encrypted files")
+    return none
+}
+
+# A password is changed, and the power goes at every place in between: one of the two
+# always opens the disk. Also when one of the two copies was damaged before.
+proc power() {
+    alloc fine := bytes_repeat(0, SIZE)
+    alloc key := luks.make(memory(fine, -1, false), 0, secret("old"), CHEAP, {})
+    alloc change := proc(disk) {
+        alloc h := luks.read(disk, 0)
+        luks.add(h, key, secret("new"), CHEAP)
+        return luks.remove(h, "0")
+    }
+    alloc cuts := 0
+    alloc good := true
+    alloc after := []
+    for [torn, hurt] in [[false, -1], [true, -1], [false, 5000], [true, 5000], [false, luks.COPY + 5000], [true, luks.COPY + 5000]] {
+        for left in 0..20 {
+            alloc now := fine[:]
+            if hurt >= 0 { now[hurt] := now[hurt] ^ 1 }
+            alloc whole := true
+            try { change(memory(now, left, torn)) } except e { whole := false }
+            alloc opened := [name for name in ["old", "new"] if opens(now, name) == key]
+            if length(opened) == 0 { good := false }
+            if whole { after := opened break }
+            cuts += 1
+        }
+    }
+    holds(f"one of the two passwords opens it after each of {cuts} power cuts", good and cuts >= 30)
+    same("when nothing goes wrong it is the new one", after, ["new"])
+    return none
+}
+
+# --- passwords ---------------------------------------------------------------------------
+
+proc words() {
+    same("a good password", passwords.fault("eight ch", "us"), "")
+    holds("a short one", passwords.fault("seven c", "us") != "")
+    holds("one with a tab", passwords.fault("tab\there and there", "us") != "")
+    holds("one that is too long", passwords.fault(list_join(list_repeat("a", 513), ""), "us") != "")
+    for [password, keyboard, good] in [
+        ["Größe über", "de", true], ["Größe über", "us", false], ["déjà vu là", "de", true], ["пароль abc", "ru", true],
+        ["пароль abc", "de", false], ["ÉÈ eight ch", "fr", true], ["a \u{1F600} smiles", "us", false]
+    ] { same(f"{password} on the keyboard {keyboard}", passwords.fault(password, keyboard) == "", good) }
+    # What everybody expects to work, with no key missing anywhere.
+    for name in passwords.keyboards() {
+        alloc all := ""
+        for c in 32..127 { all += chr(c) }
+        same(f"all of ASCII on {name}", passwords.fault(all, name), "")
+    }
+
+    alloc key := recovery.draw()
+    same("a recovery key has 32 letters", length(key), 32)
+    holds("and the next one is another one", recovery.draw() != key)
+    same("shown in groups", length(recovery.shown(key)), 39)
+    same("typed as it is shown", recovery.plain(recovery.shown(key)), key)
+    same("in capitals, with hyphens", recovery.plain("BCDE-FGHI-JKLN-RTUV-BCDE-FGHI-JKLN-RTUV"), "bcdefghijklnrtuvbcdefghijklnrtuv")
+    alloc all := bytes_repeat(0, SIZE)
+    alloc made := luks.make(memory(all, -1, false), 0, secret(recovery.shown(key)), CHEAP, {})
+    alloc h := luks.read(memory(all, -1, false), 0)
+    luks.add(h, made, secret(key), CHEAP)
+    alloc opened := [recovery.open(h, text) for text in [recovery.shown(key), key, str.to_upper(key), recovery.shown(recovery.draw())]]
+    same("somebody can take one with spaces for a password, and both open", [o == none ? "" : o.number for o in opened], ["0", "1", "1", ""])
+    same("an ordinary password stays as it is", recovery.plain("Be cde-F"), "Be cde-F")
+    same("also with 32 letters", recovery.plain("The quick brown fox jumps over the lazy dogs"), "The quick brown fox jumps over the lazy dogs")
+    return none
+}
+
+# Keys go down and up, as "42+21" for Shift with the key 21.
+proc type_in(k, keys) {
+    alloc did := ""
+    for both in keys {
+        alloc [shift, code] := both > 1000 ? [both // 1000, both % 1000] : [0, both]
+        if shift != 0 { k.key(shift, 1) }
+        did := k.key(code, 1)
+        k.key(code, 0)
+        if shift != 0 { k.key(shift, 0) }
+    }
+    return did
+}
+
+proc keys() {
+    alloc k := typing.Typing("de")
+    type_in(k, [21, 44, 42_021, 100_016, 39])
+    same("a German keyboard: z and y, Shift, AltGr and an umlaut", k.text(), "zyZ@ö")
+    type_in(k, [13, 18, 42_013, 30])
+    same("dead keys", k.text(), "zyZ@öéà")
+    type_in(k, [71, 82, 55])
+    same("the number pad writes, whatever Num Lock says", k.text(), "zyZ@öéà70*")
+    type_in(k, [14, 14, 14, 13, 14])
+    same("Backspace takes a dead key back first", k.text(), "zyZ@öéà")
+    type_in(k, [58, 30, 39, 42_030, 58, 30])
+    same("Caps Lock", k.text(), "zyZ@öéàAÖaa")
+    same("Escape", [type_in(k, [1]), k.text()], ["draw", ""])
+    type_in(k, [29_030, 56_030, 125_030, 59])
+    same("shortcuts write nothing", k.text(), "")
+    same("Enter", type_in(k, [28]), "go")
+    same("the one of the number pad", type_in(k, [96]), "go")
+    same("F12", type_in(k, [88]), "off")
+    type_in(k, [30, 15])
+    same("Tab shows it", [k.shown, k.text()], [true, "a"])
+    same("the next keyboard", [type_in(k, [108]), k.title()], ["draw", "German (Switzerland)"])
+    type_in(k, [103, 103])
+    same("and those before", k.title(), "French (Switzerland)")
+    k.use("ru")
+    type_in(k, [1, 30, 125_057, 30])
+    same("two alphabets", [k.text(), k.title()], ["aф", "Russian, РУС"])
+    same("a keyboard that nobody knows", typing.Typing("xx").layout, "us")
+    k.clear()
+    for i in 0..600 { k.key(30, i == 0 ? 1 : 2) }
+    same("a key that is held repeats, up to a point", length(k.text()), 512)
+    return none
+}
+
+# --- a file, for cryptsetup --------------------------------------------------------------
+
+proc on_file(file) {
+    alloc h := file_open(file, "rb")
+    alloc all := file_read(h)
+    file_close(h)
+    return memory(all, -1, false)
+}
+
+proc save(file, disk) {
+    alloc h := file_open(file, "wb")
+    file_write(h, disk.all)
+    file_close(h)
+    return none
+}
+
+proc sample(file, sealed, number) {
+    alloc key := to_bytes([(i * 29 + 11) & 255 for i in 0..64])
+    alloc b := to_bytes([i * 13 % 251 for i in 0..200 * 512])
+    save(file, {all: key + b})
+    xts.seal(xts.key(key), b, 0, length(b), number)
+    return save(sealed, {all: b})
+}
+
+proc with_file(what, file) {
+    if what == "sample" { return sample(file, args[3], int(args[4])) }
+    if what == "make" {
+        alloc disk := memory(bytes_repeat(0, SIZE), -1, false)
+        luks.make(disk, 0, secret(args[3]), CHEAP, {keyboard: "de"})
+        return save(file, disk)
+    }
+    alloc disk2 := on_file(file)
+    alloc h := luks.read(disk2, 0)
+    if what == "remove" {
+        luks.remove(h, args[3])
+        return save(file, disk2)
+    }
+    alloc found := luks.open(h, secret(args[3]))
+    if what == "open" {
+        emit found == none ? "no" : found.number
+        return none
+    }
+    luks.add(h, found.key, secret(args[4]), CHEAP)
+    return save(file, disk2)
+}
+
+if length(args) > 1 {
+    with_file(args[1], args[2])
+} else {
+    ciphers()
+    format()
+    power()
+    words()
+    keys()
+    t.finish()
+}

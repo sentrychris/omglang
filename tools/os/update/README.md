@@ -37,6 +37,8 @@ Restart whenever it suits. Files in `/home` and `/etc` are the same for both sys
 
 **If neither system starts**, start from a stick with OMG OS and type `admin omg-install --repair`. It keeps the files of the disk, see [the installer](../install/README.md#repairing).
 
+**On an encrypted disk** nothing is different: the password is the same for both systems. The program that asks for it comes with each of them, and an update that has none is refused.
+
 ## Making an update
 
 ```sh
@@ -70,7 +72,7 @@ In sectors from its beginning, which is at sector 2,048 of the disk:
 | ------ | ---------- |
 | 0 | The program that chooses, for a BIOS: `build_chooser` in [`build_os.omg`](../build_os.omg). The one for UEFI is [`efi/chooser.omg`](../efi/chooser.omg), in the EFI partition |
 | 16, 32 | Two copies of the record |
-| 16,384 | Slot 1: stage 2 and the kernel for a BIOS, and 4,096 sectors further the file for UEFI. The second half is free |
+| 16,384 | Slot 1: stage 2 and the kernel for a BIOS, and 4,096 sectors further the file for UEFI, and 8,192 sectors further what [asks for the password](../crypt/README.md) of an encrypted disk |
 | 32,768 | Slot 2, the same |
 
 The record is 512 bytes: `OMGSLOTS`, a version, a serial number (the higher one counts), which slot works, which is to be tried, whether that has been done, which one failed, the seconds for a trial, a name for each slot, and a CRC-32 at the end. [`slots.omg`](slots.omg) has the exact places.

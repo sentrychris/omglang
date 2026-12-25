@@ -48,7 +48,7 @@ cat > "$OSF_W/list.toml" <<'EOF'
 "bin/x64" = "bin/x64"
 EOF
 osf_add=()
-for part in bin src std tools/browser tools/lib tools/os; do
+for part in bin src std tools/browser tools/desktop tools/lib tools/os tools/unix; do
     osf_add+=(--add "$REPO_ROOT/$part=repo/$part")
 done
 osf_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSF_W/list.toml" --size 160 "${osf_add[@]}" \

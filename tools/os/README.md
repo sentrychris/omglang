@@ -39,7 +39,7 @@ bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--
 
 `--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports. `--add <file>[=path]` puts another file, or a directory with all that is in it, on the disk; it may be repeated. [`tools/os/image.omg`](image.omg) does the same with an image that exists already (see [Filesystem](#filesystem)).
 
-`--size <MiB>` makes the disk larger than 20 MiB.
+`--size <MiB>` makes the disk larger than 20 MiB. `--asks <file>[=path]`, which may be repeated, puts a file into `/usr/lib/boot/unlock.img`, the small filesystem that asks for the password of an [encrypted disk](crypt/README.md); `build_system.omg` does that by itself.
 
 #### All of the system
 
@@ -150,6 +150,8 @@ Other disks are only read, to see whether they hold OMGFS and how they are divid
 
 An installed disk has room for two systems. `admin omg-update FILE` puts a new one beside the one that is running, which starts once and has to prove itself; if it does not, the old one comes back by itself. A disk that does not start any more is repaired from a stick. See [`update/README.md`](update/README.md).
 
+The files on an installed disk can be encrypted: the installer asks, and then the computer asks for a password whenever it starts. [`crypt/README.md`](crypt/README.md) says how to change it, and [decision 15](../../docs/adr/0015-encrypted-disks.md) what it protects from and what not. Nobody outside the project has reviewed that code.
+
 ---
 
 ## Architecture
@@ -165,6 +167,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
 | [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
 | [`tools/os/update/`](update/) | `omg-update`, update files and the keys that sign them, and the record of which system starts: see its [README](update/README.md) |
+| [`tools/os/crypt/`](crypt/), [`tools/os/unlock/`](unlock/) | Encrypted disks: LUKS2, the passwords and `omg-disk`, and the program that asks for the password when the computer starts: see their [README](crypt/README.md) |
 | [`tools/os/build_update.omg`](build_update.omg) | Makes keys, and update files from the image of a system |
 | [`tools/os/kernel/trial.omg`](kernel/trial.omg) | A new system that has to prove itself, and `/dev/watchdog` |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 256-entry 64-bit IDT, turning interrupts off and on together with the kernel lock, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
@@ -201,6 +204,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
 | [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |
 | [`tools/os/kernel/mount.omg`](kernel/mount.omg) | Partition tables (MBR with logical partitions, GPT), which volume is at which directory, and the task `sys/diskd`, which finishes the changes on FAT disks a second or so after the last one |
+| [`tools/os/kernel/crypt.omg`](kernel/crypt.omg) | Encrypted partitions as disks, `/dev/crypt`, and the system that waits for its password |
+| [`tools/os/kernel/aes.omg`](kernel/aes.omg) | AES-256-XTS, with the processor's instructions or without them |
 | [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC, 82574L and the ones in Intel's chipsets, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/igb.omg`](kernel/igb.omg) | The same for Intel's cards with several queues: 82576, I210, I350 and others |
@@ -510,6 +515,8 @@ A whole disk is a file in `/dev`, and so is each of its partitions, with the sam
 
 They belong to root and group 6. Writing to a disk with something on it that is mounted is refused (`EBUSY`), and so is writing to a partition that is mounted. That is asked for every write, also when the disk was opened before. Linux lets root do this; here even root cannot damage the running system that way. When a disk is pulled out, a program that has it open gets an error from then on, also when another disk gets the same name.
 
+`/dev/crypt` makes an encrypted partition a disk of its own, `/dev/crypt0`, when root tells it the key. [How that is done](crypt/README.md#an-encrypted-disk-by-hand).
+
 ### Files in an Image
 
 Files can be moved in and out of an image while no machine is running from it. That can also be the image of an installed disk, with a GPT:
@@ -776,7 +783,7 @@ Every freshly built image has these files:
 10. `sysinfo.omg` — full hardware/OS telemetry report (`cpu_mhz()`, `pci_count()`, RAM, tasks, OMGFS, uptime — also verified during boot self-test)
 11. `bin/about` — a compiled program ([`programs/about.omg`](programs/about.omg)) that says where and when it runs (run by the boot self-test)
 12. `bin/fetch` — a program that gets a file from the web ([`programs/fetch.omg`](programs/fetch.omg))
-13. `bin/omg-install` — [the installer](install/README.md), and in `usr/lib/boot` what it writes to a disk: `bios.bin` and `bootx64.efi`, the boot loaders with the kernel, and `choose.bin` and `choose.efi`, which choose one of [two systems](update/README.md)
+13. `bin/omg-install` — [the installer](install/README.md), and in `usr/lib/boot` what it writes to a disk: `bios.bin` and `bootx64.efi`, the boot loaders with the kernel, and `choose.bin` and `choose.efi`, which choose one of [two systems](update/README.md). On the disk with all of the system `unlock.img` is there too
 
 ---
 

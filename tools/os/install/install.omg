@@ -7,8 +7,11 @@
 import "choices.omg" as choices
 import "engine.omg" as engine
 import "look.omg" as look
+import "../crypt/passwords.omg" as passwords
 import "talk.omg" as talk
 import "targets.omg" as targets
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/secret.omg" as hidden
 
 alloc USAGE := "Usage: omg-install [options]
 
@@ -20,6 +23,10 @@ and nothing is written before the last question.
 
   --name NAME     what this computer is called, instead of asking
   --zone ZONE     its time zone, as in Europe/Berlin, instead of asking
+  --password FILE encrypt the files. The first line of FILE is the password
+  --plain         do not encrypt the files, and do not ask about it
+  --keyboard NAME the keyboard that the password is typed on when the computer
+                  starts, as in de or us-dvorak (default: us)
   --image FILE    write to this image file instead of a disk
   --size SIZE     how large the image is, as in 4G or 900M (default: 4G, or as
                   large as the file that is there)
@@ -32,7 +39,7 @@ proc fail(text) {
 }
 
 proc options() {
-    alloc o := {name: none, zone: none, image: none, size: none, from: none, list: false, talk: false, repair: false}
+    alloc o := {name: none, zone: none, password: none, keyboard: none, plain: false, image: none, size: none, from: none, list: false, talk: false, repair: false}
     alloc i := 1
     loop i < length(args) {
         alloc a := args[i]
@@ -43,7 +50,7 @@ proc options() {
         }
         alloc key := a[:2] == "--" ? a[2:] : ""
         if not (key in o) { fail(f"what does '{a}' mean? See omg-install --help") }
-        if key == "list" or key == "talk" or key == "repair" {
+        if key in ["list", "talk", "repair", "plain"] {
             o[key] := true
             continue
         }
@@ -150,6 +157,67 @@ proc choose_zone() {
     }
 }
 
+# Whether the files are to be encrypted, and with what: none, or what engine.install()
+# takes. `most` is as in ../crypt/passwords.omg.
+proc choose_secret(o, system, asks, most) {
+    if o.password == none {
+        if o.plain or not asks or not engine.can_ask(system) { return none }
+        loop true {
+            alloc answer := ask("Shall the files be encrypted? Then nobody can read them without a password, which is\nasked for whenever the computer starts. yes or no; without an answer it is no.")
+            if answer in ["", "n", "no"] { return none }
+            if answer in ["y", "yes"] { break }
+        }
+    }
+    alloc keyboard := o.keyboard ?? (asks ? choose_keyboard() : "us")
+    if o.password == none { return passwords.made(choose_password(keyboard), keyboard, most) }
+    alloc password := first_line(o.password)
+    alloc fault := passwords.fault(password, keyboard)
+    if fault != "" { fail(f"the password in {o.password}: {fault}") }
+    return passwords.made(password, keyboard, most)
+}
+
+proc choose_keyboard() {
+    alloc guess := passwords.keyboard_here()
+    loop true {
+        alloc answer := ask(f"On which keyboard will the password be typed when the computer starts? Its short name,\nas in us, de or fr. Without an answer it is {guess}.")
+        if answer == "" { return guess }
+        if passwords.is_keyboard(answer) { return answer }
+        emit "These are known: " + list_join(passwords.keyboards(), ", ") + "."
+    }
+}
+
+proc choose_password(keyboard) {
+    emit ""
+    loop true {
+        alloc password := ask_hidden("What is the password? If it is forgotten, nobody can open the files again.")
+        alloc fault := passwords.fault(password, keyboard)
+        if fault != "" {
+            emit f"That does not work: {fault}."
+        } elif ask_hidden("Once more:") == password {
+            return password
+        } else {
+            emit "That was another one."
+        }
+    }
+}
+
+proc ask_hidden(question) {
+    emit question
+    if cmd.is_terminal(0) { return hidden.ask("> ") }
+    print("> ")
+    alloc answer := stdin_readline()
+    emit ""
+    if answer == false { stop() }
+    return answer
+}
+
+proc first_line(file) {
+    alloc text := ""
+    try { text := targets.text_of(file) } except e { fail(f"{file} cannot be read") }
+    for i, c in text { if c == "\n" or c == "\r" { return text[:i] } }
+    return text
+}
+
 # The last question. Only the exact words will do.
 proc confirm(words) {
     if ask(f"To go on, type: {words}") != words { stop() }
@@ -179,13 +247,25 @@ proc repair(system) {
     alloc list := choices.disks_to_repair()
     show_disks(list)
     alloc target := targets.disk(choose_disk(list, "There is no disk with an OMG OS that can be repaired.", "Which one is to be repaired?"))
+    alloc key := none
     emit ""
+    if engine.is_encrypted(target) {
+        loop key == none {
+            alloc password := ask_hidden(f"The files on {target.name} are encrypted. What is their password?")
+            if password == "" { stop() }
+            key := engine.unlock(target, password)
+            if key == none { emit "That is not the password." }
+        }
+        # Only now can that be seen.
+        alloc fault := engine.repair_fault(target, key)
+        if fault != "" { fail(f"{target.name} cannot be repaired: {fault}") }
+    }
     emit f"{engine.release_of(system).name} will be put on {target.name}, beside the system that is there. All"
     emit "settings and the files of its users stay."
     confirm(f"repair {target.name}")
     emit f"Repairing {target.name}. Leave the computer on until this has ended."
     try {
-        engine.repair(target, system, time_ms() // 1000, say)
+        engine.repair(target, system, key, time_ms() // 1000, say)
     } except e {
         emit ""
         fail(f"{talk.reason(e)}\n{target.name} is not repaired. The files of its users are still there.")
@@ -226,7 +306,9 @@ proc main() {
     }
     if o.from == none and not targets.on_omg_os() { fail("which OMG OS? --from IMAGE") }
     if o.talk and o.image != none { fail("--talk is for the disks of this computer") }
-    if o.repair and [o.image, o.name, o.zone] != [none, none, none] { fail("--repair is for a disk of this computer, and changes no settings") }
+    if o.keyboard != none and not passwords.is_keyboard(o.keyboard) { fail(f"there is no keyboard '{o.keyboard}'. These are known: " + list_join(passwords.keyboards(), ", ")) }
+    if o.password != none and o.plain { fail("--password or --plain?") }
+    if o.repair and [o.image, o.name, o.zone, o.password, o.keyboard] != [none, none, none, none, none] { fail("--repair is for a disk of this computer, and changes no settings") }
     if o.repair and o.talk { fail("--repair or --talk?") }
     if o.image == none { need_root() }
 
@@ -241,7 +323,7 @@ proc main() {
             return talk.serve({
                 hear: proc() { return stdin_readline() }, say: proc(line) { emit line },
                 disks: proc() { return choices.disks(system) }, about: choices.about, disk: targets.disk,
-                system: system, now: proc() { return time_ms() // 1000 },
+                system: system, now: proc() { return time_ms() // 1000 }, memory: passwords.memory,
             })
         }
         alloc list := choices.disks(system)
@@ -265,10 +347,12 @@ proc main() {
 
     alloc name := o.name ?? (asks ? choose_name() : "omg")
     alloc zone := o.zone ?? (asks ? choose_zone() : "UTC")
+    alloc secret := choose_secret(o, system, asks, o.image == none ? passwords.memory() : 65_536)
+    if secret != none and not engine.can_ask(system) { fail(engine.NO_ASKS) }
     if o.image == none {
         alloc d := [x for x in targets.disks() if x.name == target.name][0]
         emit ""
-        emit f"OMG OS will be installed on {choices.about(d)}."
+        emit f"OMG OS will be installed on {choices.about(d)}" + (secret == none ? "." : ", with encrypted files.")
         emit "All that is on this disk will be lost:"
         show_content(look.at(target))
         confirm(f"erase {target.name}")
@@ -282,7 +366,7 @@ proc main() {
     emit f"Installing on {target.name}. Leave the computer on until this has ended."
     alloc more := engine.settings(name, zone)
     try {
-        engine.install(target, system, more, time_ms() // 1000, say)
+        engine.install(target, system, more, secret, time_ms() // 1000, say)
     } except e {
         emit ""
         fail(f"{talk.reason(e)}\nOMG OS is not installed on {target.name}, and what was there may be gone.")

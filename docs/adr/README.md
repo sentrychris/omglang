@@ -20,6 +20,7 @@ replaced it.
 | [12](0012-updates-that-can-be-undone.md) | Two systems on a disk; an update is tried once and has to prove itself | accepted; built |
 | [13](0013-optional-types.md) | Types may be written, and what is written holds | accepted; built |
 | [14](0014-revoked-certificates.md) | The browser looks for revoked certificates on the authorities' lists | accepted; built |
+| [15](0015-encrypted-disks.md) | Encrypted disks are LUKS2, and the kernel only knows keys | accepted; built |
 | [16](0016-workers-are-copies.md) | Work on several processors is done by copies of the program | accepted; built |
 | [17](0017-pages-kept-apart.md) | The browser keeps pages apart as the standards say, with Chromium as the judge | accepted; built |
 | [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
