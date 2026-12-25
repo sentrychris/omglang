@@ -4,14 +4,18 @@
 #
 # How a disk is divided: reads the two kinds of partition table (MBR and GPT) and
 # makes a GPT. A disk is anything with `size`, read(at, n) and write(at, bytes),
-# as in ../omgfs.omg. read() raises when it cannot give all n bytes.
+# as in ../omgfs.omg. read() raises when it cannot give all n bytes. It may have
+# `sector`, how many bytes its sectors have when that is not 512, and then it can only
+# write whole ones. Everybody here counts in 512 bytes all the same: the tables count
+# in the sectors of their disk, and only this file sees that.
 
 import "../omgfs.omg" as fs
 
 alloc SECTOR := 512
 alloc ENTRIES := 128                    # of a GPT, 128 bytes each
-alloc FRONT := 34                       # sectors before the first that can be used
-alloc BACK := 33                        # and at the end, for the copy
+
+# How many bytes the sectors of a disk have.
+proc sector_of(disk) { return "sector" in disk ? disk.sector : SECTOR }
 
 alloc BIOS_BOOT := "21686148-6449-6e6f-744e-656564454649"
 alloc EFI_SYSTEM := "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -54,16 +58,17 @@ proc new_guid() {
 
 # --- Reading ------------------------------------------------------------------------
 
-# {kind: "gpt", "mbr" or "", parts: [{nr, first, count, use}, ...]}, in sectors, in
-# the order of the table. A damaged GPT counts as none.
+# {kind: "gpt", "mbr" or "", parts: [{nr, first, count, use}, ...]}, in units of 512
+# bytes, in the order of the table. A damaged GPT counts as none.
 proc read(disk) {
-    if disk.size < 2 * SECTOR { return {kind: "", parts: []} }
+    alloc size := sector_of(disk)
+    if disk.size < 2 * size { return {kind: "", parts: []} }
     alloc b := disk.read(0, SECTOR)
     if b[510] != 0x55 or b[511] != 0xAA or _is_to_go(b, disk.size) { return {kind: "", parts: []} }
     for i in 0..4 {
         if b[446 + i * 16 + 4] == 0xEE {
             alloc trouble := false
-            for at in [1, disk.size // SECTOR - 1] {
+            for at in [1, disk.size // size - 1] {
                 try {
                     alloc parts := gpt_at(disk, at)
                     if parts != none { return {kind: "gpt", parts: parts} }
@@ -92,9 +97,12 @@ proc _is_to_go(b, size) {
     return true
 }
 
-# The partitions in the GPT whose header is sector `at`, or none if it is not whole.
+# The partitions in the GPT whose header is sector `at` of the disk, or none if it is not
+# whole.
 proc gpt_at(disk, at) {
-    alloc h := disk.read(at * SECTOR, SECTOR)
+    alloc sector := sector_of(disk)
+    alloc each_has := sector // SECTOR
+    alloc h := disk.read(at * sector, SECTOR)
     alloc size := fs.get32(h, 12)
     if h[:8] != string_bytes("EFI PART") or size < 92 or size > SECTOR { return none }
     alloc crc := fs.get32(h, 16)
@@ -103,8 +111,8 @@ proc gpt_at(disk, at) {
     alloc each := fs.get32(h, 84)
     if fs.crc32(h, 0, size) != crc or each < 128 or each > 4096 or count > 1024 { return none }
     alloc from := fs.get64(h, 72)
-    if from < 2 or from * SECTOR + count * each > disk.size { return none }
-    alloc all := disk.read(from * SECTOR, count * each)
+    if from < 2 or from * sector + count * each > disk.size { return none }
+    alloc all := disk.read(from * sector, count * each)
     if fs.crc32(all, 0, count * each) != fs.get32(h, 88) { return none }
     alloc parts := []
     for i in 0..count {
@@ -112,13 +120,15 @@ proc gpt_at(disk, at) {
         alloc type := guid_text(e)
         if type != "00000000-0000-0000-0000-000000000000" {
             alloc first := fs.get64(e, 32)
-            append(parts, {nr: i + 1, first: first, count: fs.get64(e, 40) - first + 1, use: type in _TYPES ? _TYPES[type] : ""})
+            append(parts, {nr: i + 1, first: first * each_has, count: (fs.get64(e, 40) - first + 1) * each_has, use: type in _TYPES ? _TYPES[type] : ""})
         }
     }
     return parts
 }
 
 proc _mbr(disk, b) {
+    alloc sector := sector_of(disk)
+    alloc each_has := sector // SECTOR
     alloc parts := []
     alloc outer := 0
     for i in 0..4 {
@@ -130,17 +140,17 @@ proc _mbr(disk, b) {
             if outer == 0 { outer := first }
             continue
         }
-        append(parts, {nr: i + 1, first: first, count: fs.get32(b, at + 12), use: type == 0xEF ? "for UEFI" : ""})
+        append(parts, {nr: i + 1, first: first * each_has, count: fs.get32(b, at + 12) * each_has, use: type == 0xEF ? "for UEFI" : ""})
     }
     # Those inside of an extended one: each has a sector like the first one of the
     # disk, with where it is and where the next of these sectors is.
     alloc nr := 5
     alloc at := outer
     loop at != 0 and nr < 64 {
-        if (at + 1) * SECTOR > disk.size { break }
-        alloc e := disk.read(at * SECTOR, SECTOR)
+        if (at + 1) * sector > disk.size { break }
+        alloc e := disk.read(at * sector, SECTOR)
         if e[510] != 0x55 or e[511] != 0xAA { break }
-        if e[450] != 0 { append(parts, {nr: nr, first: at + fs.get32(e, 454), count: fs.get32(e, 458), use: ""}) }
+        if e[450] != 0 { append(parts, {nr: nr, first: (at + fs.get32(e, 454)) * each_has, count: fs.get32(e, 458) * each_has, use: ""}) }
         nr += 1
         at := e[466] != 0 and fs.get32(e, 470) != 0 ? outer + fs.get32(e, 470) : 0
     }
@@ -149,21 +159,29 @@ proc _mbr(disk, b) {
 
 # --- Making a GPT -------------------------------------------------------------------
 
-# The sectors at both ends of a disk of `sectors` sectors that is divided into
-# `parts`, a list of {type, name, first, count}: {front, back}. The program at the
-# beginning of the first sector is the caller's.
-proc make(sectors, parts) {
+# How much a GPT takes at the end of a disk with such sectors, in units of 512 bytes. At
+# the beginning it is one sector more.
+proc at_the_end(sector) { return (sector + ENTRIES * 128) // SECTOR }
+
+# What has to be at both ends of a disk that is divided into `parts`, a list of {type,
+# name, first, count}: {front, back, last}, where `last` is the place of `back` in bytes.
+# The program at the beginning of the first sector is the caller's.
+proc make(disk, parts) {
+    alloc sector := sector_of(disk)
+    alloc each_has := sector // SECTOR
+    alloc sectors := disk.size // sector
     alloc all := bytes_repeat(0, ENTRIES * 128)
     for i, p in parts {
         alloc e := i * 128
         fs.put_bytes(all, e, guid_bytes(p.type))
         fs.put_bytes(all, e + 16, new_guid())
-        fs.put64(all, e + 32, p.first)
-        fs.put64(all, e + 40, p.first + p.count - 1)
+        fs.put64(all, e + 32, p.first // each_has)
+        fs.put64(all, e + 40, (p.first + p.count) // each_has - 1)
         for k, c in string_bytes(p.name) { all[e + 56 + k * 2] := c }           # UTF-16
     }
     alloc id := new_guid()
-    alloc front := bytes_repeat(0, FRONT * SECTOR)
+    alloc back_has := length(all) // sector + 1
+    alloc front := bytes_repeat(0, (back_has + 1) * sector)
     # The first sector tells programs that only know MBRs that the disk is full.
     alloc rest := sectors - 1
     if rest > 0xFFFF_FFFF { rest := 0xFFFF_FFFF }
@@ -171,23 +189,23 @@ proc make(sectors, parts) {
     fs.put32(front, 458, rest)
     front[510] := 0x55
     front[511] := 0xAA
-    bytes_copy(_header(all, id, sectors, 1, sectors - 1, 2), 0, front, SECTOR, SECTOR)
-    bytes_copy(all, 0, front, 2 * SECTOR, length(all))
-    alloc back := bytes_repeat(0, BACK * SECTOR)
+    bytes_copy(_header(all, id, sectors, back_has, 1, sectors - 1, 2), 0, front, sector, SECTOR)
+    bytes_copy(all, 0, front, 2 * sector, length(all))
+    alloc back := bytes_repeat(0, back_has * sector)
     bytes_copy(all, 0, back, 0, length(all))
-    bytes_copy(_header(all, id, sectors, sectors - 1, 1, sectors - BACK), 0, back, length(all), SECTOR)
-    return {front: front, back: back}
+    bytes_copy(_header(all, id, sectors, back_has, sectors - 1, 1, sectors - back_has), 0, back, length(all), SECTOR)
+    return {front: front, back: back, last: (sectors - back_has) * sector}
 }
 
-proc _header(all, id, sectors, here, other, entries) {
+proc _header(all, id, sectors, back_has, here, other, entries) {
     alloc h := bytes_repeat(0, SECTOR)
     fs.put_bytes(h, 0, string_bytes("EFI PART"))
     fs.put32(h, 8, 0x10000)             # version 1.0
     fs.put32(h, 12, 92)
     fs.put64(h, 24, here)
     fs.put64(h, 32, other)
-    fs.put64(h, 40, FRONT)
-    fs.put64(h, 48, sectors - BACK - 1)
+    fs.put64(h, 40, back_has + 1)
+    fs.put64(h, 48, sectors - back_has - 1)
     fs.put_bytes(h, 56, id)
     fs.put64(h, 72, entries)
     fs.put32(h, 80, ENTRIES)

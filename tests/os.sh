@@ -772,7 +772,11 @@ fi
 section "OMG-OS: FAT disks and partitions"
 
 # The kernel's own code for that, as a Linux program that has a file for a disk.
-{ kernel_files fat; cat tests/os/hostile.omg; } > "$OS_W/fat.omg"
+{
+    kernel_files fat
+    sed -n '/^proc disk_large/,/^}/p' tools/os/kernel/disk.omg
+    cat tests/os/hostile.omg
+} > "$OS_W/fat.omg"
 fat_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/fat.omg" "$OS_W/fat" 2>&1)
 if [ "$(file_magic "$OS_W/fat")" != 7f454c46 ]; then
     fail "tests/os/fat.omg builds" "$fat_out"

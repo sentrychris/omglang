@@ -4,35 +4,41 @@
 #
 # Makes an empty exFAT file system on a stick: what sticks above 32 GB are sold with,
 # because files above 4 GB fit on it. ../install/fat32.omg makes FAT32 in the same way. A
-# disk is anything with write(at, bytes). How the kernel reads and writes one is in
-# ../kernel/exfat.omg.
+# disk is anything with write(at, bytes), and `sector` if its sectors do not have 512 bytes.
+# How the kernel reads and writes one is in ../kernel/exfat.omg.
 
 import "../omgfs.omg" as fs
+import "../install/table.omg" as table
 
-alloc SECTOR := 512
 alloc MIB := 1_048_576
 alloc START := 12                       # sectors at the beginning, and as many for their copy
 alloc END := 0xFFFF_FFFF
 
-# How many sectors a cluster gets in a file system with `count` sectors: what Windows
-# takes for that size, 4, 32 and 128 KiB.
-proc cluster(count) { return count <= 524_288 ? 8 : (count <= 67_108_864 ? 64 : 256) }
+# How large a cluster is in a file system with `count` times 512 bytes: what Windows takes
+# for that size.
+proc cluster(count) { return (count <= 524_288 ? 4 : (count <= 67_108_864 ? 32 : 128)) * 1024 }
 
-# Make one without files at sector `first` of the disk, `count` sectors long. `number` is
-# the four bytes that tell volumes apart. step(done, of) hears how far it is, in bytes.
+# Make one without files, 512 * `count` bytes long from 512 * `first` on. `number` is the
+# four bytes that tell volumes apart. step(done, of) hears how far it is, in bytes.
 proc empty(disk, first, count, label, number, step) {
-    alloc per := cluster(count)
+    # From here on everything is in sectors of this disk.
+    alloc sector := table.sector_of(disk)
+    alloc per := cluster(count) // sector
+    first := first * 512 // sector
+    count := count * 512 // sector
+    alloc numbers := sector // 4                    # that fit in a sector of the FAT
     # Both the FAT and the first cluster begin where a block could begin in the memory of
     # the stick.
-    alloc table := _up(first + 2 * START) - first
-    alloc heap := _up(first + table + ((count - table) // per + 2 + 127) // 128) - first
+    alloc up := proc(at) { return (at + MIB // sector - 1) // (MIB // sector) * (MIB // sector) }
+    alloc chains := up(first + 2 * START) - first
+    alloc heap := up(first + chains + ((count - chains) // per + 2 + numbers - 1) // numbers) - first
     alloc clusters := (count - heap) // per
     if clusters < 1024 { panic("it is too small") }
 
     # A map with a bit for each cluster, the table of capitals, and the topmost directory.
     alloc map := bytes_repeat(0, (clusters + 7) // 8)
     alloc letters := capitals()
-    alloc bytes := per * SECTOR
+    alloc bytes := per * sector
     alloc of_map := (length(map) + bytes - 1) // bytes
     alloc of_letters := (length(letters) + bytes - 1) // bytes
     alloc root := 2 + of_map + of_letters
@@ -42,22 +48,28 @@ proc empty(disk, first, count, label, number, step) {
     # is no file system.
     alloc nothing := bytes_repeat(0, MIB)
     alloc at := 0
-    alloc end := (heap + (root - 1) * per) * SECTOR
+    alloc end := (heap + (root - 1) * per) * sector
     loop at < end {
         alloc n := end - at < MIB ? end - at : MIB
-        disk.write(first * SECTOR + at, n == MIB ? nothing : nothing[:n])
+        disk.write(first * sector + at, n == MIB ? nothing : nothing[:n])
         at += n
         step(at, end)
     }
-    alloc fat := bytes_repeat(0, _sectors((root + 1) * 4) * SECTOR)
+    alloc fat := bytes_repeat(0, (root + 1) * 4)
     fs.put32(fat, 0, 0xFFFF_FFF8)
     fs.put32(fat, 4, END)
     for c in 2..root + 1 { fs.put32(fat, c * 4, c in [1 + of_map, root - 1, root] ? END : c + 1) }
-    disk.write((first + table) * SECTOR, fat)
-    alloc place := proc(c) { return (first + heap + (c - 2) * per) * SECTOR }
-    _put(disk, place(2), map)
-    _put(disk, place(2 + of_map), letters)
-    alloc top := bytes_repeat(0, SECTOR)
+    # Whole sectors, whatever there is to write.
+    alloc put := proc(at, content) {
+        alloc whole := bytes_repeat(0, (length(content) + sector - 1) // sector * sector)
+        bytes_copy(content, 0, whole, 0, length(content))
+        disk.write(at, whole)
+    }
+    put((first + chains) * sector, fat)
+    alloc place := proc(c) { return (first + heap + (c - 2) * per) * sector }
+    put(place(2), map)
+    put(place(2 + of_map), letters)
+    alloc top := bytes_repeat(0, sector)
     top[0] := 0x83
     top[1] := length(label)
     for i, c in string_bytes(label) { top[2 + i * 2] := c }
@@ -68,38 +80,39 @@ proc empty(disk, first, count, label, number, step) {
     fs.put32(top, 64 + 4, _sum(letters, []))
     fs.put32(top, 64 + 20, 2 + of_map)
     fs.put64(top, 64 + 24, length(letters))
-    disk.write(place(root), top)
+    put(place(root), top)
 
-    alloc start := _start({first: first, count: count, table: table, each: heap - table, heap: heap, clusters: clusters, root: root,
-        per: per, number: number, full: (root - 1) * 100 // clusters})
-    disk.write((first + START) * SECTOR, start)
-    disk.write(first * SECTOR, start)
+    alloc start := _start({first: first, count: count, chains: chains, each: heap - chains, heap: heap, clusters: clusters, root: root,
+        per: per, number: number, full: (root - 1) * 100 // clusters, sector: sector})
+    disk.write((first + START) * sector, start)
+    disk.write(first * sector, start)
     return none
 }
 
 # The first twelve sectors. The last of them has a checksum of the others.
 proc _start(v) {
-    alloc b := bytes_repeat(0, START * SECTOR)
+    alloc b := bytes_repeat(0, START * v.sector)
     fs.put_bytes(b, 0, [0xEB, 0x76, 0x90])
     fs.put_bytes(b, 3, string_bytes("EXFAT   "))
     fs.put64(b, 64, v.first)
     fs.put64(b, 72, v.count)
-    fs.put32(b, 80, v.table)
+    fs.put32(b, 80, v.chains)
     fs.put32(b, 84, v.each)
     fs.put32(b, 88, v.heap)
     fs.put32(b, 92, v.clusters)
     fs.put32(b, 96, v.root)
     fs.put_bytes(b, 100, v.number)
     b[105] := 1                         # version 1.0
-    b[108] := 9                         # a sector has 2^9 bytes
+    b[108] := _log2(v.sector)           # how many bytes a sector has
     b[109] := _log2(v.per)              # and a cluster that many sectors
     b[110] := 1                         # one FAT
     b[111] := 0x80
     b[112] := v.full                    # percent
     for i in 120..510 { b[i] := 0xF4 }  # hlt, for a BIOS that starts it
-    for i in 0..9 { fs.put32(b, i * SECTOR + 508, 0xAA55_0000) }
-    alloc sum := _sum(b[:11 * SECTOR], [106, 107, 112])         # those change while it is used
-    for i in 0..128 { fs.put32(b, 11 * SECTOR + i * 4, sum) }
+    fs.put32(b, 508, 0xAA55_0000)
+    for i in 1..9 { fs.put32(b, (i + 1) * v.sector - 4, 0xAA55_0000) }
+    alloc sum := _sum(b[:11 * v.sector], [106, 107, 112])       # those change while it is used
+    for i in 0..v.sector // 4 { fs.put32(b, 11 * v.sector + i * 4, sum) }
     return b
 }
 
@@ -116,15 +129,6 @@ proc _log2(n) {
     alloc k := 0
     loop 1 << k < n { k += 1 }
     return k
-}
-
-proc _sectors(n) { return (n + SECTOR - 1) // SECTOR }
-proc _up(sector) { return (sector + 2047) // 2048 * 2048 }
-
-proc _put(disk, at, content) {
-    alloc whole := bytes_repeat(0, _sectors(length(content)) * SECTOR)
-    bytes_copy(content, 0, whole, 0, length(content))
-    disk.write(at, whole)
 }
 
 # --- capitals -----------------------------------------------------------------------
