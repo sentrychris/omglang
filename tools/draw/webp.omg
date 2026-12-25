@@ -1,0 +1,2420 @@
+;;;omg
+
+# tools/draw/webp.omg
+#
+# WebP pictures turned into pixels: lossy ones (VP8), lossless ones
+# (VP8L), with or without transparency. An animation gives its first
+# frame. image.omg calls this for every file that is a WebP; programs
+# ask image.decode().
+#
+# The formats are described in RFC 6386 (VP8) and RFC 9649 (the file,
+# VP8L and transparency). The pixels are the same as those of libwebp,
+# which browsers use, to the last bit.
+#
+# A file that ends too early gives the rows that were read, and the
+# rest is clear.
+
+proc le16(b, i) {
+    return b[i] | (b[i + 1] << 8)
+}
+
+proc le24(b, i) {
+    return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16)
+}
+
+proc le32(b, i) {
+    return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)
+}
+
+proc min2(a, b) {
+    return a < b ? a : b
+}
+
+proc max2(a, b) {
+    return a > b ? a : b
+}
+
+proc fail(what) {
+    raise(f"webp: {what}")
+}
+
+# --- lossy: reading the bits ----------------------------------------------------------------
+#
+# VP8 codes yes-or-no answers, each with the chance that it is a no
+# (of 256). An answer costs less than a bit when it was expected.
+# The reader keeps a window of the file in bv, of which the lowest bb
+# bits are not needed yet, and how wide the interval in play is, less
+# one, in br.
+
+alloc bd := []
+alloc bp := 0
+alloc be := 0
+alloc bv := 0
+alloc bb := 0
+alloc br := 0
+
+# How far to shift a width to bring it to 128 or more.
+proc make_norm() {
+    alloc t := list_repeat(0, 257)
+    alloc i := 1
+    loop i < 128 {
+        alloc n := 0
+        loop (i << n) < 128 {
+            n += 1
+        }
+        t[i] := n
+        i += 1
+    }
+    return t
+}
+alloc NORM := make_norm()
+
+# The next four bytes; zeros after the end.
+proc b_word() {
+    alloc p := bp
+    bp := p + 4
+    if p + 4 <= be {
+        return (bd[p] << 24) | (bd[p + 1] << 16) | (bd[p + 2] << 8) | bd[p + 3]
+    }
+    alloc v := 0
+    alloc i := 0
+    loop i < 4 {
+        v := (v << 8) | (p + i < be ? bd[p + i] : 0)
+        i += 1
+    }
+    return v
+}
+
+proc b_open(d, from, to) {
+    bd := d
+    bp := from
+    be := to
+    bv := b_word()
+    bb := 24
+    br := 254
+    return none
+}
+
+# Has more been read than there was? The next answer needs the eight bits
+# from bb on. Up to seven of them may be missing after the last one,
+# since nothing asks for them any more.
+proc b_past() {
+    return bp * 8 - bb > be * 8 + 7
+}
+
+proc bit(chance) {
+    if bb < 0 {
+        bv := (bv << 32) | b_word()
+        bb += 32
+    }
+    alloc s := (br * chance) >> 8
+    alloc r := s + 1
+    alloc one := 0
+    if (bv >> bb) > s {
+        bv -= r << bb
+        r := br - s
+        one := 1
+    }
+    alloc n := NORM[r]
+    br := (r << n) - 1
+    bb -= n
+    return one
+}
+
+# A number of n bits.
+proc bits(n) {
+    alloc v := 0
+    loop n > 0 {
+        v := (v << 1) | bit(128)
+        n -= 1
+    }
+    return v
+}
+
+# A number of n bits and its sign, or 0 when a first bit says that
+# there is none.
+proc maybe(n) {
+    if bit(128) == 0 {
+        return 0
+    }
+    alloc v := bits(n)
+    return bit(128) == 1 ? 0 - v : v
+}
+
+# --- lossy: the tables of the standard ----------------------------------------------------------
+#
+# From RFC 6386. How likely each guess for a 4x4 block is, by the
+# guesses above it and to its left; how likely it is that a picture
+# replaces a chance of the numbers; those chances to begin with; and
+# the sizes of the steps that numbers are counted in.
+
+# A list of this length is a lot of work for a C compiler, and a text is none.
+proc table(text) {
+    alloc out := []
+    alloc n := -1
+    for c in string_bytes(text) {
+        if c >= 48 {
+            n := (n < 0 ? 0 : n * 10) + c - 48
+        } elif n >= 0 {
+            append(out, n)
+            n := -1
+        }
+    }
+    append(out, n)
+    return out
+}
+
+alloc BMODE_PROBS := table("
+    231 120 48 89 115 113 120 152 112 152 179 64 126 170 118 46 70 95 175 69 143 80 85 82 72 155 103
+    56 58 10 171 218 189 17 13 152 144 71 10 38 171 213 144 34 26 114 26 17 163 44 195 21 10 173
+    121 24 80 195 26 62 44 64 85 170 46 55 19 136 160 33 206 71 63 20 8 114 114 208 12 9 226
+    81 40 11 96 182 84 29 16 36 134 183 89 137 98 101 106 165 148 72 187 100 130 157 111 32 75 80
+    66 102 167 99 74 62 40 234 128 41 53 9 178 241 141 26 8 107 104 79 12 27 217 255 87 17 7
+    74 43 26 146 73 166 49 23 157 65 38 105 160 51 52 31 115 128 87 68 71 44 114 51 15 186 23
+    47 41 14 110 182 183 21 17 194 66 45 25 102 197 189 23 18 22 88 88 147 150 42 46 45 196 205
+    43 97 183 117 85 38 35 179 61 39 53 200 87 26 21 43 232 171 56 34 51 104 114 102 29 93 77
+    107 54 32 26 51 1 81 43 31 39 28 85 171 58 165 90 98 64 34 22 116 206 23 34 43 166 73
+    68 25 106 22 64 171 36 225 114 34 19 21 102 132 188 16 76 124 62 18 78 95 85 57 50 48 51
+    193 101 35 159 215 111 89 46 111 60 148 31 172 219 228 21 18 111 112 113 77 85 179 255 38 120 114
+    40 42 1 196 245 209 10 25 109 100 80 8 43 154 1 51 26 71 88 43 29 140 166 213 37 43 154
+    61 63 30 155 67 45 68 1 209 142 78 78 16 255 128 34 197 171 41 40 5 102 211 183 4 1 221
+    51 50 17 168 209 192 23 25 82 125 98 42 88 104 85 117 175 82 95 84 53 89 128 100 113 101 45
+    75 79 123 47 51 128 81 171 1 57 17 5 71 102 57 53 41 49 115 21 2 10 102 255 166 23 6
+    38 33 13 121 57 73 26 1 85 41 10 67 138 77 110 90 47 114 101 29 16 10 85 128 101 196 26
+    57 18 10 102 102 213 34 20 43 117 20 15 36 163 128 68 1 26 138 31 36 171 27 166 38 44 229
+    67 87 58 169 82 115 26 59 179 63 59 90 180 59 166 93 73 154 40 40 21 116 143 209 34 39 175
+    57 46 22 24 128 1 54 17 37 47 15 16 183 34 223 49 45 183 46 17 33 183 6 98 15 32 183
+    65 32 73 115 28 128 23 128 205 40 3 9 115 51 192 18 6 223 87 37 9 115 59 77 64 21 47
+    104 55 44 218 9 54 53 130 226 64 90 70 205 40 41 23 26 57 54 57 112 184 5 41 38 166 213
+    30 34 26 133 152 116 10 32 134 75 32 12 51 192 255 160 43 51 39 19 53 221 26 114 32 73 255
+    31 9 65 234 2 15 1 118 73 88 31 35 67 102 85 55 186 85 56 21 23 111 59 205 45 37 192
+    55 38 70 124 73 102 1 34 98 102 61 71 37 34 53 31 243 192 69 60 71 38 73 119 28 222 37
+    68 45 128 34 1 47 11 245 171 62 17 19 70 146 85 55 62 70 75 15 9 9 64 255 184 119 16
+    37 43 37 154 100 163 85 160 1 63 9 92 136 28 64 32 201 85 86 6 28 5 64 255 25 248 1
+    56 8 17 132 137 255 55 116 128 58 15 20 82 135 57 26 121 40 164 50 31 137 154 133 25 35 218
+    51 103 44 131 131 123 31 6 158 86 40 64 135 148 224 45 183 128 22 26 17 131 240 154 14 1 209
+    83 12 13 54 192 255 68 47 28 45 16 21 91 64 222 7 1 197 56 21 39 155 60 138 23 102 213
+    85 26 85 85 128 128 32 146 171 18 11 7 63 144 171 4 4 246 35 27 10 146 174 171 12 26 128
+    190 80 35 99 180 80 126 54 45 85 126 47 87 176 51 41 20 32 101 75 128 139 118 146 116 128 85
+    56 41 15 176 236 85 37 9 62 146 36 19 30 171 255 97 27 20 71 30 17 119 118 255 17 18 138
+    101 38 60 138 55 70 43 26 142 138 45 61 62 219 1 81 188 64 32 41 20 117 151 142 20 21 163
+    112 19 12 61 195 128 48 4 24")
+alloc NEW_PROBS := table("
+    255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    176 246 255 255 255 255 255 255 255 255 255 223 241 252 255 255 255 255 255 255 255 255 249 253 253 255 255 255 255 255 255 255 255
+    255 244 252 255 255 255 255 255 255 255 255 234 254 254 255 255 255 255 255 255 255 255 253 255 255 255 255 255 255 255 255 255 255
+    255 246 254 255 255 255 255 255 255 255 255 239 253 254 255 255 255 255 255 255 255 255 254 255 254 255 255 255 255 255 255 255 255
+    255 248 254 255 255 255 255 255 255 255 255 251 255 254 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 253 254 255 255 255 255 255 255 255 255 251 254 254 255 255 255 255 255 255 255 255 254 255 254 255 255 255 255 255 255 255 255
+    255 254 253 255 254 255 255 255 255 255 255 250 255 254 255 254 255 255 255 255 255 255 254 255 255 255 255 255 255 255 255 255 255
+    255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    217 255 255 255 255 255 255 255 255 255 255 225 252 241 253 255 255 254 255 255 255 255 234 250 241 250 253 255 253 254 255 255 255
+    255 254 255 255 255 255 255 255 255 255 255 223 254 254 255 255 255 255 255 255 255 255 238 253 254 254 255 255 255 255 255 255 255
+    255 248 254 255 255 255 255 255 255 255 255 249 254 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 253 255 255 255 255 255 255 255 255 255 247 254 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 253 254 255 255 255 255 255 255 255 255 252 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 254 254 255 255 255 255 255 255 255 255 253 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 254 253 255 255 255 255 255 255 255 255 250 255 255 255 255 255 255 255 255 255 255 254 255 255 255 255 255 255 255 255 255 255
+    255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    186 251 250 255 255 255 255 255 255 255 255 234 251 244 254 255 255 255 255 255 255 255 251 251 243 253 254 255 254 255 255 255 255
+    255 253 254 255 255 255 255 255 255 255 255 236 253 254 255 255 255 255 255 255 255 255 251 253 253 254 254 255 255 255 255 255 255
+    255 254 254 255 255 255 255 255 255 255 255 254 254 254 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 254 255 255 255 255 255 255 255 255 255 254 254 255 255 255 255 255 255 255 255 255 254 255 255 255 255 255 255 255 255 255 255
+    255 255 255 255 255 255 255 255 255 255 255 254 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    248 255 255 255 255 255 255 255 255 255 255 250 254 252 254 255 255 255 255 255 255 255 248 254 249 253 255 255 255 255 255 255 255
+    255 253 253 255 255 255 255 255 255 255 255 246 253 253 255 255 255 255 255 255 255 255 252 254 251 254 254 255 255 255 255 255 255
+    255 254 252 255 255 255 255 255 255 255 255 248 254 253 255 255 255 255 255 255 255 255 253 255 254 254 255 255 255 255 255 255 255
+    255 251 254 255 255 255 255 255 255 255 255 245 251 254 255 255 255 255 255 255 255 255 253 253 254 255 255 255 255 255 255 255 255
+    255 251 253 255 255 255 255 255 255 255 255 252 253 254 255 255 255 255 255 255 255 255 255 254 255 255 255 255 255 255 255 255 255
+    255 252 255 255 255 255 255 255 255 255 255 249 255 254 255 255 255 255 255 255 255 255 255 255 254 255 255 255 255 255 255 255 255
+    255 255 253 255 255 255 255 255 255 255 255 250 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    255 255 255 255 255 255 255 255 255 255 255 254 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255")
+alloc PROBS := table("
+    128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128
+    253 136 254 255 228 219 128 128 128 128 128 189 129 242 255 227 213 255 219 128 128 128 106 126 227 252 214 209 255 255 128 128 128
+    1 98 248 255 236 226 255 255 128 128 128 181 133 238 254 221 234 255 154 128 128 128 78 134 202 247 198 180 255 219 128 128 128
+    1 185 249 255 243 255 128 128 128 128 128 184 150 247 255 236 224 128 128 128 128 128 77 110 216 255 236 230 128 128 128 128 128
+    1 101 251 255 241 255 128 128 128 128 128 170 139 241 252 236 209 255 255 128 128 128 37 116 196 243 228 255 255 255 128 128 128
+    1 204 254 255 245 255 128 128 128 128 128 207 160 250 255 238 128 128 128 128 128 128 102 103 231 255 211 171 128 128 128 128 128
+    1 152 252 255 240 255 128 128 128 128 128 177 135 243 255 234 225 128 128 128 128 128 80 129 211 255 194 224 128 128 128 128 128
+    1 1 255 128 128 128 128 128 128 128 128 246 1 255 128 128 128 128 128 128 128 128 255 128 128 128 128 128 128 128 128 128 128
+    198 35 237 223 193 187 162 160 145 155 62 131 45 198 221 172 176 220 157 252 221 1 68 47 146 208 149 167 221 162 255 223 128
+    1 149 241 255 221 224 255 255 128 128 128 184 141 234 253 222 220 255 199 128 128 128 81 99 181 242 176 190 249 202 255 255 128
+    1 129 232 253 214 197 242 196 255 255 128 99 121 210 250 201 198 255 202 128 128 128 23 91 163 242 170 187 247 210 255 255 128
+    1 200 246 255 234 255 128 128 128 128 128 109 178 241 255 231 245 255 255 128 128 128 44 130 201 253 205 192 255 255 128 128 128
+    1 132 239 251 219 209 255 165 128 128 128 94 136 225 251 218 190 255 255 128 128 128 22 100 174 245 186 161 255 199 128 128 128
+    1 182 249 255 232 235 128 128 128 128 128 124 143 241 255 227 234 128 128 128 128 128 35 77 181 251 193 211 255 205 128 128 128
+    1 157 247 255 236 231 255 255 128 128 128 121 141 235 255 225 227 255 255 128 128 128 45 99 188 251 195 217 255 224 128 128 128
+    1 1 251 255 213 255 128 128 128 128 128 203 1 248 255 255 128 128 128 128 128 128 137 1 177 255 224 255 128 128 128 128 128
+    253 9 248 251 207 208 255 192 128 128 128 175 13 224 243 193 185 249 198 255 255 128 73 17 171 221 161 179 236 167 255 234 128
+    1 95 247 253 212 183 255 255 128 128 128 239 90 244 250 211 209 255 255 128 128 128 155 77 195 248 188 195 255 255 128 128 128
+    1 24 239 251 218 219 255 205 128 128 128 201 51 219 255 196 186 128 128 128 128 128 69 46 190 239 201 218 255 228 128 128 128
+    1 191 251 255 255 128 128 128 128 128 128 223 165 249 255 213 255 128 128 128 128 128 141 124 248 255 255 128 128 128 128 128 128
+    1 16 248 255 255 128 128 128 128 128 128 190 36 230 255 236 255 128 128 128 128 128 149 1 255 128 128 128 128 128 128 128 128
+    1 226 255 128 128 128 128 128 128 128 128 247 192 255 128 128 128 128 128 128 128 128 240 128 255 128 128 128 128 128 128 128 128
+    1 134 252 255 255 128 128 128 128 128 128 213 62 250 255 255 128 128 128 128 128 128 55 93 255 128 128 128 128 128 128 128 128
+    128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128 128
+    202 24 213 235 186 191 220 160 240 175 255 126 38 182 232 169 184 228 174 255 187 128 61 46 138 219 151 178 240 170 255 216 128
+    1 112 230 250 199 191 247 159 255 255 128 166 109 228 252 211 215 255 174 128 128 128 39 77 162 232 172 180 245 178 255 255 128
+    1 52 220 246 198 199 249 220 255 255 128 124 74 191 243 183 193 250 221 255 255 128 24 71 130 219 154 170 243 182 255 255 128
+    1 182 225 249 219 240 255 224 128 128 128 149 150 226 252 216 205 255 171 128 128 128 28 108 170 242 183 194 254 223 255 255 128
+    1 81 230 252 204 203 255 192 128 128 128 123 102 209 247 188 196 255 233 128 128 128 20 95 153 243 164 173 255 203 128 128 128
+    1 222 248 255 216 213 128 128 128 128 128 168 175 246 252 235 205 255 255 128 128 128 47 116 215 255 211 212 255 255 128 128 128
+    1 121 236 253 212 214 255 255 128 128 128 141 84 213 252 201 202 255 219 128 128 128 42 80 160 240 162 185 255 205 128 128 128
+    1 1 255 128 128 128 128 128 128 128 128 244 1 255 128 128 128 128 128 128 128 128 238 1 255 128 128 128 128 128 128 128 128")
+alloc DC_STEPS := table("
+    4 5 6 7 8 9 10 10 11 12 13 14 15 16 17 17 18 19 20 20 21 21 22 22 23 23 24 25 25 26 27 28
+    29 30 31 32 33 34 35 36 37 37 38 39 40 41 42 43 44 45 46 46 47 48 49 50 51 52 53 54 55 56 57 58
+    59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 76 77 78 79 80 81 82 83 84 85 86 87 88 89
+    91 93 95 96 98 100 101 102 104 106 108 110 112 114 116 118 122 124 126 128 130 132 134 136 138 140 143 145 148 151 154 157")
+alloc AC_STEPS := table("
+    4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35
+    36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 60 62 64 66 68 70 72 74 76
+    78 80 82 84 86 88 90 92 94 96 98 100 102 104 106 108 110 112 114 116 119 122 125 128 131 134 137 140 143 146 149 152
+    155 158 161 164 167 170 173 177 181 185 189 193 197 201 205 209 213 217 221 225 229 234 239 245 249 254 259 264 269 274 279 284")
+
+# --- lossy: the numbers of a block ------------------------------------------------------------
+
+alloc ZIGZAG := [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+alloc BANDS := [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+alloc BIG := [[173, 148, 140], [176, 155, 140, 135], [180, 157, 141, 134, 130],
+    [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]]
+
+alloc chances := []            # for each kind of block, place and neighbours: 4 * 17 * 3 * 11
+alloc co := []                 # the numbers of the 24 blocks of a macroblock, and of its Y2
+
+# A number of 2 or more, with the chances from pr[p] on.
+proc big_number(pr, p) {
+    if bit(pr[p + 3]) == 0 {
+        if bit(pr[p + 4]) == 0 {
+            return 2
+        }
+        return 3 + bit(pr[p + 5])
+    }
+    if bit(pr[p + 6]) == 0 {
+        if bit(pr[p + 7]) == 0 {
+            return 5 + bit(159)
+        }
+        alloc v := 7 + 2 * bit(165)
+        return v + bit(145)
+    }
+    alloc kind := bit(pr[p + 8])
+    kind := kind * 2 + bit(pr[p + 9 + kind])
+    alloc v := 0
+    for chance in BIG[kind] {
+        v := v + v + bit(chance)
+    }
+    return v + 3 + (8 << kind)
+}
+
+# Read a block into co[o...]: its numbers from the nth on, multiplied
+# by dc (the first) and ac. `near` says how many of the blocks to the
+# left and above have any. Returns the place after the last number.
+proc numbers(kind, near, n, o, dc, ac) {
+    alloc pr := chances
+    alloc norm := NORM
+    alloc at := kind * 561
+    alloc p := at + n * 33 + near * 11
+    alloc v := bv
+    alloc b := bb
+    alloc r := br
+    alloc s := 0
+    alloc k := 0
+    loop n < 16 {
+        if b < 0 {
+            v := (v << 32) | b_word()
+            b += 32
+        }
+        # is there one more?
+        s := (r * pr[p]) >> 8
+        if (v >> b) <= s {
+            k := norm[s + 1]
+            bv := v
+            bb := b - k
+            br := ((s + 1) << k) - 1
+            return n
+        }
+        v -= (s + 1) << b
+        r -= s
+        k := norm[r]
+        r := (r << k) - 1
+        b -= k
+        # pass over zeros
+        loop true {
+            if b < 0 {
+                v := (v << 32) | b_word()
+                b += 32
+            }
+            s := (r * pr[p + 1]) >> 8
+            if (v >> b) > s {
+                break
+            }
+            r := s + 1
+            k := norm[r]
+            r := (r << k) - 1
+            b -= k
+            n += 1
+            if n == 16 {
+                bv := v
+                bb := b
+                br := r
+                return 16
+            }
+            p := at + n * 33
+        }
+        v -= (s + 1) << b
+        r -= s
+        k := norm[r]
+        r := (r << k) - 1
+        b -= k
+        # 1, or larger?
+        if b < 0 {
+            v := (v << 32) | b_word()
+            b += 32
+        }
+        alloc x := 1
+        s := (r * pr[p + 2]) >> 8
+        if (v >> b) <= s {
+            r := s + 1
+            k := norm[r]
+            r := (r << k) - 1
+            b -= k
+            p := at + n * 33 + 44
+        } else {
+            v -= (s + 1) << b
+            r -= s
+            k := norm[r]
+            bv := v
+            bb := b - k
+            br := (r << k) - 1
+            x := big_number(pr, p)
+            v := bv
+            b := bb
+            r := br
+            p := at + n * 33 + 55
+        }
+        # its sign
+        if b < 0 {
+            v := (v << 32) | b_word()
+            b += 32
+        }
+        s := r >> 1
+        if (v >> b) > s {
+            v -= (s + 1) << b
+            r -= s
+            x := 0 - x
+        } else {
+            r := s + 1
+        }
+        k := norm[r]
+        r := (r << k) - 1
+        b -= k
+        if n == 0 {
+            co[o] := x * dc
+        } else {
+            co[o + ZIGZAG[n]] := x * ac
+        }
+        n += 1
+    }
+    bv := v
+    bb := b
+    br := r
+    return 16
+}
+
+# The Y2 block holds what the first numbers of the 16 luma blocks are
+# made of.
+proc spread_y2() {
+    alloc c := co
+    alloc i := 384
+    loop i < 388 {
+        alloc a0 := c[i] + c[i + 12]
+        alloc a1 := c[i + 4] + c[i + 8]
+        alloc a2 := c[i + 4] - c[i + 8]
+        alloc a3 := c[i] - c[i + 12]
+        c[i] := a0 + a1
+        c[i + 4] := a3 + a2
+        c[i + 8] := a0 - a1
+        c[i + 12] := a3 - a2
+        i += 1
+    }
+    i := 384
+    alloc o := 0
+    loop i < 400 {
+        alloc first := c[i] + 3
+        alloc a0 := first + c[i + 3]
+        alloc a1 := c[i + 1] + c[i + 2]
+        alloc a2 := c[i + 1] - c[i + 2]
+        alloc a3 := first - c[i + 3]
+        c[o] := (a0 + a1) >> 3
+        c[o + 16] := (a3 + a2) >> 3
+        c[o + 32] := (a0 - a1) >> 3
+        c[o + 48] := (a3 - a2) >> 3
+        c[i] := 0
+        c[i + 1] := 0
+        c[i + 2] := 0
+        c[i + 3] := 0
+        i += 4
+        o += 64
+    }
+    return none
+}
+
+# --- lossy: from numbers to samples --------------------------------------------------------------
+
+alloc part := list_repeat(0, 16)
+
+# Turn the 16 numbers at co[at] back into differences and add them to
+# the 4x4 samples at pl[o]. Leaves the numbers 0.
+proc add_block(pl, o, st, at) {
+    alloc c := co
+    alloc t := part
+    alloc i := 0
+    loop i < 16 {
+        alloc a0 := c[at]
+        alloc a1 := c[at + 4]
+        alloc a2 := c[at + 8]
+        alloc a3 := c[at + 12]
+        c[at] := 0
+        c[at + 4] := 0
+        c[at + 8] := 0
+        c[at + 12] := 0
+        alloc e0 := a0 + a2
+        alloc e1 := a0 - a2
+        alloc e2 := ((a1 * 35468) >> 16) - a3 - ((a3 * 20091) >> 16)
+        alloc e3 := a1 + ((a1 * 20091) >> 16) + ((a3 * 35468) >> 16)
+        t[i] := e0 + e3
+        t[i + 1] := e1 + e2
+        t[i + 2] := e1 - e2
+        t[i + 3] := e0 - e3
+        at += 1
+        i += 4
+    }
+    i := 0
+    loop i < 4 {
+        alloc a0 := t[i] + 4
+        alloc a1 := t[i + 4]
+        alloc a2 := t[i + 8]
+        alloc a3 := t[i + 12]
+        alloc e0 := a0 + a2
+        alloc e1 := a0 - a2
+        alloc e2 := ((a1 * 35468) >> 16) - a3 - ((a3 * 20091) >> 16)
+        alloc e3 := a1 + ((a1 * 20091) >> 16) + ((a3 * 35468) >> 16)
+        alloc v := pl[o] + ((e0 + e3) >> 3)
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        pl[o] := v
+        v := pl[o + 1] + ((e1 + e2) >> 3)
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        pl[o + 1] := v
+        v := pl[o + 2] + ((e1 - e2) >> 3)
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        pl[o + 2] := v
+        v := pl[o + 3] + ((e0 - e3) >> 3)
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        pl[o + 3] := v
+        o += st
+        i += 1
+    }
+    return none
+}
+
+# The same when only the first number is not 0.
+proc add_flat(pl, o, st, at) {
+    alloc d := (co[at] + 4) >> 3
+    co[at] := 0
+    if d == 0 {
+        return none
+    }
+    alloc y := 0
+    loop y < 4 {
+        alloc x := 0
+        loop x < 4 {
+            alloc v := pl[o + x] + d
+            if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+            pl[o + x] := v
+            x += 1
+        }
+        o += st
+        y += 1
+    }
+    return none
+}
+
+# --- lossy: guessing a block from its neighbours -----------------------------------------------------
+#
+# Each plane has a column to the left and a row above the picture that
+# are not part of it: 129 and 127, which is what the first blocks are
+# guessed from.
+
+alloc DC := 0
+alloc TM := 1
+alloc VE := 2
+alloc HE := 3
+alloc LD := 4
+alloc RD := 5
+alloc VR := 6
+alloc VL := 7
+alloc HD := 8
+alloc HU := 9
+alloc BLOCKS := 10             # each of the 16 blocks has a guess of its own
+
+# Sixteen bytes of every value, to fill rows with.
+proc make_same() {
+    alloc t := bytes_repeat(0, 4096)
+    alloc i := 0
+    loop i < 4096 {
+        t[i] := i >> 4
+        i += 1
+    }
+    return t
+}
+alloc SAME := make_same()
+
+# The n x n samples at pl[o], n being 16 or 8.
+proc guess(pl, o, st, n, mode, left, above) {
+    alloc up := o - st
+    alloc y := 0
+    if mode == DC {
+        alloc sum := n
+        alloc sh := n == 16 ? 5 : 4
+        if above {
+            alloc i := up
+            loop i < up + n {
+                sum += pl[i]
+                i += 1
+            }
+        }
+        if left {
+            alloc i := o - 1
+            loop y < n {
+                sum += pl[i]
+                i += st
+                y += 1
+            }
+        }
+        alloc v := 128
+        if left and above {
+            v := sum >> sh
+        } elif left or above {
+            v := (sum - (n >> 1)) >> (sh - 1)
+        }
+        y := 0
+        loop y < n {
+            bytes_copy(SAME, v << 4, pl, o, n)
+            o += st
+            y += 1
+        }
+        return none
+    }
+    if mode == VE {
+        loop y < n {
+            bytes_copy(pl, up, pl, o, n)
+            o += st
+            y += 1
+        }
+        return none
+    }
+    if mode == HE {
+        loop y < n {
+            bytes_copy(SAME, pl[o - 1] << 4, pl, o, n)
+            o += st
+            y += 1
+        }
+        return none
+    }
+    alloc corner := pl[up - 1]
+    loop y < n {
+        alloc d := pl[o - 1] - corner
+        alloc x := 0
+        loop x < n {
+            alloc v := pl[up + x] + d
+            if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+            pl[o + x] := v
+            x += 1
+        }
+        o += st
+        y += 1
+    }
+    return none
+}
+
+# The 4x4 samples at pl[o]; ar is where the four samples to the right
+# above are.
+proc guess4(pl, o, st, mode, ar) {
+    alloc up := o - st
+    alloc o1 := o + st
+    alloc o2 := o1 + st
+    alloc o3 := o2 + st
+    if mode == DC {
+        alloc v := (pl[up] + pl[up + 1] + pl[up + 2] + pl[up + 3] + pl[o - 1] + pl[o1 - 1] + pl[o2 - 1] + pl[o3 - 1] + 4) >> 3
+        v := v << 4
+        bytes_copy(SAME, v, pl, o, 4)
+        bytes_copy(SAME, v, pl, o1, 4)
+        bytes_copy(SAME, v, pl, o2, 4)
+        bytes_copy(SAME, v, pl, o3, 4)
+        return none
+    }
+    if mode == TM {
+        alloc corner := pl[up - 1]
+        alloc y := 0
+        loop y < 4 {
+            alloc d := pl[o - 1] - corner
+            alloc x := 0
+            loop x < 4 {
+                alloc v := pl[up + x] + d
+                if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+                pl[o + x] := v
+                x += 1
+            }
+            o += st
+            y += 1
+        }
+        return none
+    }
+    # the samples above, from the corner to the right, and the left ones
+    alloc p := pl[up - 1]
+    alloc a := pl[up]
+    alloc b := pl[up + 1]
+    alloc c := pl[up + 2]
+    alloc d := pl[up + 3]
+    if mode == LD or mode == VL or mode == VE {
+        alloc e := pl[ar]
+        if mode == VE {
+            pl[o] := (p + a + a + b + 2) >> 2
+            pl[o + 1] := (a + b + b + c + 2) >> 2
+            pl[o + 2] := (b + c + c + d + 2) >> 2
+            pl[o + 3] := (c + d + d + e + 2) >> 2
+            bytes_copy(pl, o, pl, o1, 4)
+            bytes_copy(pl, o, pl, o2, 4)
+            bytes_copy(pl, o, pl, o3, 4)
+            return none
+        }
+        alloc f := pl[ar + 1]
+        alloc g := pl[ar + 2]
+        alloc h := pl[ar + 3]
+        if mode == LD {
+            pl[o] := (a + b + b + c + 2) >> 2
+            pl[o + 1] := (b + c + c + d + 2) >> 2
+            pl[o + 2] := (c + d + d + e + 2) >> 2
+            pl[o + 3] := (d + e + e + f + 2) >> 2
+            bytes_copy(pl, o + 1, pl, o1, 3)
+            pl[o1 + 3] := (e + f + f + g + 2) >> 2
+            bytes_copy(pl, o1 + 1, pl, o2, 3)
+            pl[o2 + 3] := (f + g + g + h + 2) >> 2
+            bytes_copy(pl, o2 + 1, pl, o3, 3)
+            pl[o3 + 3] := (g + h + h + h + 2) >> 2
+            return none
+        }
+        pl[o] := (a + b + 1) >> 1
+        pl[o + 1] := (b + c + 1) >> 1
+        pl[o + 2] := (c + d + 1) >> 1
+        pl[o + 3] := (d + e + 1) >> 1
+        pl[o1] := (a + b + b + c + 2) >> 2
+        pl[o1 + 1] := (b + c + c + d + 2) >> 2
+        pl[o1 + 2] := (c + d + d + e + 2) >> 2
+        pl[o1 + 3] := (d + e + e + f + 2) >> 2
+        bytes_copy(pl, o + 1, pl, o2, 3)
+        pl[o2 + 3] := (e + f + f + g + 2) >> 2
+        bytes_copy(pl, o1 + 1, pl, o3, 3)
+        pl[o3 + 3] := (f + g + g + h + 2) >> 2
+        return none
+    }
+    alloc i := pl[o - 1]
+    alloc j := pl[o1 - 1]
+    alloc k := pl[o2 - 1]
+    alloc l := pl[o3 - 1]
+    if mode == HE {
+        bytes_copy(SAME, ((p + i + i + j + 2) >> 2) << 4, pl, o, 4)
+        bytes_copy(SAME, ((i + j + j + k + 2) >> 2) << 4, pl, o1, 4)
+        bytes_copy(SAME, ((j + k + k + l + 2) >> 2) << 4, pl, o2, 4)
+        bytes_copy(SAME, ((k + l + l + l + 2) >> 2) << 4, pl, o3, 4)
+        return none
+    }
+    if mode == RD {
+        pl[o3] := (j + k + k + l + 2) >> 2
+        pl[o3 + 1] := (i + j + j + k + 2) >> 2
+        pl[o3 + 2] := (p + i + i + j + 2) >> 2
+        pl[o3 + 3] := (i + p + p + a + 2) >> 2
+        bytes_copy(pl, o3 + 1, pl, o2, 3)
+        pl[o2 + 3] := (p + a + a + b + 2) >> 2
+        bytes_copy(pl, o2 + 1, pl, o1, 3)
+        pl[o1 + 3] := (a + b + b + c + 2) >> 2
+        bytes_copy(pl, o1 + 1, pl, o, 3)
+        pl[o + 3] := (b + c + c + d + 2) >> 2
+        return none
+    }
+    if mode == VR {
+        pl[o] := (p + a + 1) >> 1
+        pl[o + 1] := (a + b + 1) >> 1
+        pl[o + 2] := (b + c + 1) >> 1
+        pl[o + 3] := (c + d + 1) >> 1
+        pl[o1] := (i + p + p + a + 2) >> 2
+        pl[o1 + 1] := (p + a + a + b + 2) >> 2
+        pl[o1 + 2] := (a + b + b + c + 2) >> 2
+        pl[o1 + 3] := (b + c + c + d + 2) >> 2
+        pl[o2] := (p + i + i + j + 2) >> 2
+        bytes_copy(pl, o, pl, o2 + 1, 3)
+        pl[o3] := (i + j + j + k + 2) >> 2
+        bytes_copy(pl, o1, pl, o3 + 1, 3)
+        return none
+    }
+    if mode == HD {
+        pl[o3] := (k + l + 1) >> 1
+        pl[o3 + 1] := (j + k + k + l + 2) >> 2
+        pl[o3 + 2] := (j + k + 1) >> 1
+        pl[o3 + 3] := (i + j + j + k + 2) >> 2
+        bytes_copy(pl, o3 + 2, pl, o2, 2)
+        pl[o2 + 2] := (i + j + 1) >> 1
+        pl[o2 + 3] := (p + i + i + j + 2) >> 2
+        bytes_copy(pl, o2 + 2, pl, o1, 2)
+        pl[o1 + 2] := (p + i + 1) >> 1
+        pl[o1 + 3] := (i + p + p + a + 2) >> 2
+        bytes_copy(pl, o1 + 2, pl, o, 2)
+        pl[o + 2] := (p + a + a + b + 2) >> 2
+        pl[o + 3] := (a + b + b + c + 2) >> 2
+        return none
+    }
+    # HU
+    pl[o] := (i + j + 1) >> 1
+    pl[o + 1] := (i + j + j + k + 2) >> 2
+    pl[o + 2] := (j + k + 1) >> 1
+    pl[o + 3] := (j + k + k + l + 2) >> 2
+    bytes_copy(pl, o + 2, pl, o1, 2)
+    pl[o1 + 2] := (k + l + 1) >> 1
+    pl[o1 + 3] := (k + l + l + l + 2) >> 2
+    bytes_copy(pl, o1 + 2, pl, o2, 2)
+    bytes_copy(SAME, l << 4, pl, o2 + 2, 2)
+    bytes_copy(SAME, l << 4, pl, o3, 4)
+    return none
+}
+
+# --- lossy: smoothing the edges of blocks ------------------------------------------------------------
+#
+# After all blocks are there, the edges between them are smoothed: the
+# four samples on either side of an edge are looked at, and where the
+# step is small enough to come from the coding, it is evened out. In
+# the procs below pl[o] is the first sample after the edge, `over` the
+# way across the edge, `along` the way to the next place on it.
+
+# The simple kind, for luma only.
+proc smooth_simple(pl, o, over, along, limit) {
+    alloc end := o + along * 16
+    loop o < end {
+        alloc p1 := pl[o - over - over]
+        alloc p0 := pl[o - over]
+        alloc q0 := pl[o]
+        alloc q1 := pl[o + over]
+        alloc d := q0 - p0
+        alloc e := p1 - q1
+        if (d < 0 ? 0 - d : d) * 4 + (e < 0 ? 0 - e : e) <= limit {
+            if e < -128 { e := -128 }
+            if e > 127 { e := 127 }
+            alloc a := d * 3 + e
+            alloc f := (a + 4) >> 3
+            if f > 15 { f := 15 }
+            if f < -16 { f := -16 }
+            alloc g := (a + 3) >> 3
+            if g > 15 { g := 15 }
+            if g < -16 { g := -16 }
+            p0 += g
+            if (p0 & ~0xFF) != 0 { p0 := p0 < 0 ? 0 : 255 }
+            pl[o - over] := p0
+            q0 -= f
+            if (q0 & ~0xFF) != 0 { q0 := q0 < 0 ? 0 : 255 }
+            pl[o] := q0
+        }
+        o += along
+    }
+    return none
+}
+
+# The normal kind, n places long. `inside` tells an edge inside of a
+# macroblock from one between two of them. limit is for the step at the
+# edge, flat for those beside it; steps over `sharp` are a line of the
+# picture, which only its two nearest samples may lose something of.
+proc smooth(pl, o, over, along, n, limit, flat, sharp, inside) {
+    alloc end := o + along * n
+    alloc over2 := over + over
+    loop o < end {
+        alloc p1 := pl[o - over2]
+        alloc p0 := pl[o - over]
+        alloc q0 := pl[o]
+        alloc q1 := pl[o + over]
+        alloc d := q0 - p0
+        alloc e := p1 - q1
+        # nothing to do where there is no step at all, as in drawings
+        if (d | e) != 0 and (d < 0 ? 0 - d : d) * 4 + (e < 0 ? 0 - e : e) <= limit {
+            alloc p2 := pl[o - over2 - over]
+            alloc q2 := pl[o + over2]
+            alloc s := pl[o - over2 - over2] - p2
+            alloc t := pl[o + over2 + over] - q2
+            alloc u := p2 - p1
+            alloc w := q2 - q1
+            alloc x := p1 - p0
+            alloc y := q1 - q0
+            # one of these is negative if any of the six is over `flat`
+            if ((flat - s) | (flat + s) | (flat - t) | (flat + t) | (flat - u) | (flat + u) | (flat - w) | (flat + w) | (flat - x) | (flat + x) | (flat - y) | (flat + y)) >= 0 {
+                if e < -128 { e := -128 }
+                if e > 127 { e := 127 }
+                if ((sharp - x) | (sharp + x) | (sharp - y) | (sharp + y)) < 0 {
+                    alloc a := d * 3 + e
+                    alloc f := (a + 4) >> 3
+                    if f > 15 { f := 15 }
+                    if f < -16 { f := -16 }
+                    alloc g := (a + 3) >> 3
+                    if g > 15 { g := 15 }
+                    if g < -16 { g := -16 }
+                    p0 += g
+                    q0 -= f
+                } elif inside {
+                    alloc a := d * 3
+                    alloc f := (a + 4) >> 3
+                    if f > 15 { f := 15 }
+                    if f < -16 { f := -16 }
+                    alloc g := (a + 3) >> 3
+                    if g > 15 { g := 15 }
+                    if g < -16 { g := -16 }
+                    p0 += g
+                    q0 -= f
+                    f := (f + 1) >> 1
+                    p1 += f
+                    q1 -= f
+                    if (p1 & ~0xFF) != 0 { p1 := p1 < 0 ? 0 : 255 }
+                    if (q1 & ~0xFF) != 0 { q1 := q1 < 0 ? 0 : 255 }
+                    pl[o - over2] := p1
+                    pl[o + over] := q1
+                } else {
+                    alloc a := d * 3 + e
+                    if a < -128 { a := -128 }
+                    if a > 127 { a := 127 }
+                    alloc f := (27 * a + 63) >> 7
+                    p0 += f
+                    q0 -= f
+                    f := (18 * a + 63) >> 7
+                    p1 += f
+                    q1 -= f
+                    f := (9 * a + 63) >> 7
+                    p2 += f
+                    q2 -= f
+                    if (p1 & ~0xFF) != 0 { p1 := p1 < 0 ? 0 : 255 }
+                    if (q1 & ~0xFF) != 0 { q1 := q1 < 0 ? 0 : 255 }
+                    if (p2 & ~0xFF) != 0 { p2 := p2 < 0 ? 0 : 255 }
+                    if (q2 & ~0xFF) != 0 { q2 := q2 < 0 ? 0 : 255 }
+                    pl[o - over2 - over] := p2
+                    pl[o - over2] := p1
+                    pl[o + over] := q1
+                    pl[o + over2] := q2
+                }
+                if (p0 & ~0xFF) != 0 { p0 := p0 < 0 ? 0 : 255 }
+                if (q0 & ~0xFF) != 0 { q0 := q0 < 0 ? 0 : 255 }
+                pl[o - over] := p0
+                pl[o] := q0
+            }
+        }
+        o += along
+    }
+    return none
+}
+
+# --- lossy: a whole picture ------------------------------------------------------------------------------
+
+proc step_of(table, q) {
+    if q < 0 { q := 0 }
+    if q > 127 { q := 127 }
+    return table[q]
+}
+
+# What the head of a picture says, or false: how large it is, its steps
+# and how much to smooth for each of up to four parts, how to read the
+# guesses, and where in the file the streams of numbers are. The guesses
+# are what is read next.
+proc read_head(b, from, to, most) {
+    if to - from < 10 {
+        return false
+    }
+    alloc head := le24(b, from)
+    if (head & 1) != 0 or ((head >> 1) & 7) > 3 or (head & 16) == 0 {
+        return false           # not a whole picture, or not one to show
+    }
+    if b[from + 3] != 0x9D or b[from + 4] != 1 or b[from + 5] != 0x2A {
+        return false
+    }
+    alloc w := le16(b, from + 6) & 0x3FFF
+    alloc h := le16(b, from + 8) & 0x3FFF
+    if w == 0 or h == 0 or w * h > most {
+        return false
+    }
+    alloc mbw := (w + 15) >> 4
+    alloc mbh := (h + 15) >> 4
+    from += 10
+    alloc rest := min2(from + (head >> 5), to)
+    b_open(b, from, rest)
+
+    # what holds for the whole picture
+    bits(2)                    # the kind of colours; whether to limit samples, which is always done
+    alloc parted := bit(128) == 1
+    alloc mapped := false
+    alloc whole := true        # whether the parts have steps of their own, or add to those of the picture
+    alloc part_q := [0, 0, 0, 0]
+    alloc part_l := [0, 0, 0, 0]
+    alloc part_p := [255, 255, 255]
+    alloc i := 0
+    if parted {
+        mapped := bit(128) == 1
+        if bit(128) == 1 {
+            whole := bit(128) == 1
+            i := 0
+            loop i < 4 {
+                part_q[i] := maybe(7)
+                i += 1
+            }
+            i := 0
+            loop i < 4 {
+                part_l[i] := maybe(6)
+                i += 1
+            }
+        }
+        if mapped {
+            i := 0
+            loop i < 3 {
+                if bit(128) == 1 {
+                    part_p[i] := bits(8)
+                }
+                i += 1
+            }
+        }
+    }
+    alloc simple := bit(128) == 1
+    alloc level := bits(6)
+    alloc sharpness := bits(3)
+    alloc intra_l := 0
+    alloc blocks_l := 0
+    if bit(128) == 1 and bit(128) == 1 {
+        i := 0
+        loop i < 8 {
+            alloc v := maybe(6)
+            if i == 0 { intra_l := v }
+            if i == 4 { blocks_l := v }
+            i += 1
+        }
+    }
+    alloc streams := 1 << bits(2)
+    alloc q := bits(7)
+    alloc q_y1 := maybe(4)
+    alloc q_y2 := maybe(4)
+    alloc q_y2a := maybe(4)
+    alloc q_uv := maybe(4)
+    alloc q_uva := maybe(4)
+    bit(128)                   # whether later pictures go on from these chances
+    alloc table := PROBS[:]
+    i := 0
+    loop i < 1056 {
+        if bit(NEW_PROBS[i]) == 1 {
+            table[i] := bits(8)
+        }
+        i += 1
+    }
+    chances := list_repeat(0, 4 * 17 * 33)
+    alloc kind := 0
+    loop kind < 4 {
+        alloc n := 0
+        loop n < 17 {
+            alloc o := (kind * 8 + BANDS[n]) * 33
+            alloc c := (kind * 17 + n) * 33
+            i := 0
+            loop i < 33 {
+                chances[c + i] := table[o + i]
+                i += 1
+            }
+            n += 1
+        }
+        kind += 1
+    }
+    alloc empties := bit(128) == 1
+    alloc p_empty := empties ? bits(8) : 0
+    if b_past() {
+        return false
+    }
+
+    # the steps of the numbers, and how much to smooth, for each part
+    alloc steps := []
+    alloc smooths := []
+    i := 0
+    loop i < 4 {
+        alloc pq := q
+        alloc pl := level
+        if parted {
+            pq := whole ? part_q[i] : q + part_q[i]
+            pl := whole ? part_l[i] : level + part_l[i]
+        }
+        alloc y2a := step_of(AC_STEPS, pq + q_y2a) * 155 // 100
+        append(steps, [step_of(DC_STEPS, pq + q_y1), step_of(AC_STEPS, pq),
+            step_of(DC_STEPS, pq + q_y2) * 2, y2a < 8 ? 8 : y2a,
+            min2(step_of(DC_STEPS, pq + q_uv), 132), step_of(AC_STEPS, pq + q_uva)])
+        alloc small := 0
+        loop small < 2 {
+            alloc l := pl + intra_l + (small == 1 ? blocks_l : 0)
+            if l < 0 { l := 0 }
+            if l > 63 { l := 63 }
+            alloc flat := l
+            if sharpness > 0 {
+                flat := flat >> (sharpness > 4 ? 2 : 1)
+                flat := min2(flat, 9 - sharpness)
+            }
+            if flat < 1 { flat := 1 }
+            append(smooths, [l == 0 ? 0 : l * 2 + flat, flat, l >= 40 ? 2 : (l >= 15 ? 1 : 0)])
+            small += 1
+        }
+        i += 1
+    }
+    return {
+        w: w, h: h, mbw: mbw, mbh: mbh, rest: rest, streams: streams, steps: steps, simple: simple, level: level, smooths: smooths,
+        mapped: mapped, part_p: part_p, empties: empties, p_empty: p_empty
+    }
+}
+
+# How each macroblock is guessed, into f: its part, whether it has no
+# numbers, the guess for its luma (or for each of the 16 blocks in it),
+# and the one for its chroma. f.known is how many rows of them are there.
+proc read_guesses(f) {
+    alloc mbw := f.mbw
+    alloc mbh := f.mbh
+    alloc mapped := f.mapped
+    alloc part_p := f.part_p
+    alloc empties := f.empties
+    alloc p_empty := f.p_empty
+    alloc mb_part := bytes_repeat(0, mbw * mbh)
+    alloc mb_empty := bytes_repeat(0, mbw * mbh)
+    alloc mb_mode := bytes_repeat(0, mbw * mbh)
+    alloc mb_uv := bytes_repeat(0, mbw * mbh)
+    alloc modes := bytes_repeat(0, mbw * mbh * 16)
+    alloc above := bytes_repeat(DC, mbw * 4)
+    alloc before := bytes_repeat(DC, 4)
+    alloc known := 0           # rows of macroblocks
+    alloc m := 0
+    loop known < mbh {
+        before[0] := DC
+        before[1] := DC
+        before[2] := DC
+        before[3] := DC
+        alloc mx := 0
+        loop mx < mbw {
+            if mapped {
+                if bit(part_p[0]) == 0 {
+                    mb_part[m] := bit(part_p[1])
+                } else {
+                    mb_part[m] := 2 + bit(part_p[2])
+                }
+            }
+            if empties {
+                mb_empty[m] := bit(p_empty)
+            }
+            if bit(145) == 1 {
+                alloc mode := DC
+                if bit(156) == 0 {
+                    if bit(163) == 1 { mode := VE }
+                } else {
+                    mode := bit(128) == 1 ? TM : HE
+                }
+                mb_mode[m] := mode
+                bytes_copy(SAME, mode << 4, above, mx * 4, 4)
+                bytes_copy(SAME, mode << 4, before, 0, 4)
+            } else {
+                mb_mode[m] := BLOCKS
+                alloc y := 0
+                loop y < 4 {
+                    alloc mode := before[y]
+                    alloc x := 0
+                    loop x < 4 {
+                        alloc p := (above[mx * 4 + x] * 10 + mode) * 9
+                        alloc t := BMODE_PROBS
+                        if bit(t[p]) == 0 {
+                            mode := DC
+                        } elif bit(t[p + 1]) == 0 {
+                            mode := TM
+                        } elif bit(t[p + 2]) == 0 {
+                            mode := VE
+                        } elif bit(t[p + 3]) == 0 {
+                            if bit(t[p + 4]) == 0 {
+                                mode := HE
+                            } else {
+                                mode := bit(t[p + 5]) == 0 ? RD : VR
+                            }
+                        } elif bit(t[p + 6]) == 0 {
+                            mode := LD
+                        } elif bit(t[p + 7]) == 0 {
+                            mode := VL
+                        } else {
+                            mode := bit(t[p + 8]) == 0 ? HD : HU
+                        }
+                        above[mx * 4 + x] := mode
+                        modes[m * 16 + y * 4 + x] := mode
+                        x += 1
+                    }
+                    before[y] := mode
+                    y += 1
+                }
+            }
+            if bit(142) == 1 {
+                if bit(114) == 0 {
+                    mb_uv[m] := VE
+                } else {
+                    mb_uv[m] := bit(183) == 1 ? TM : HE
+                }
+            }
+            m += 1
+            mx += 1
+        }
+        if b_past() {
+            break
+        }
+        known += 1
+    }
+    f.mb_part := mb_part
+    f.mb_empty := mb_empty
+    f.mb_mode := mb_mode
+    f.mb_uv := mb_uv
+    f.modes := modes
+    f.known := known
+    return none
+}
+
+# The numbers come in up to eight streams, which the rows take in turn:
+# a reader for each of them.
+proc open_streams(f, b, to) {
+    alloc rest := f.rest
+    alloc streams := f.streams
+    alloc readers := []
+    alloc at := rest + (streams - 1) * 3
+    alloc i := 0
+    loop i < streams {
+        alloc end := to
+        if i < streams - 1 and rest + i * 3 + 3 <= to {
+            end := min2(at + le24(b, rest + i * 3), to)
+        }
+        if at > to { at := to }
+        b_open(b, at, end)
+        append(readers, [bv, bb, br, bp, be])
+        at := end
+        i += 1
+    }
+    return readers
+}
+
+# The samples: guess each block and add what its numbers say. Into f go
+# the three planes, how wide their rows are, which macroblocks have
+# numbers, and how many rows of them there are.
+proc add_up(f, readers) {
+    alloc mbw := f.mbw
+    alloc mbh := f.mbh
+    alloc known := f.known
+    alloc streams := f.streams
+    alloc steps := f.steps
+    alloc mb_part := f.mb_part
+    alloc mb_empty := f.mb_empty
+    alloc mb_mode := f.mb_mode
+    alloc mb_uv := f.mb_uv
+    alloc modes := f.modes
+    alloc ys := mbw * 16 + 5
+    alloc cs := mbw * 8 + 1
+    alloc yp := bytes_repeat(129, (mbh * 16 + 1) * ys)
+    alloc up := bytes_repeat(129, (mbh * 8 + 1) * cs)
+    alloc vp := bytes_repeat(129, (mbh * 8 + 1) * cs)
+    bytes_copy(bytes_repeat(127, ys), 0, yp, 0, ys)
+    bytes_copy(yp, 0, up, 0, cs)
+    bytes_copy(yp, 0, vp, 0, cs)
+
+    co := list_repeat(0, 25 * 16)              # a damaged picture before this one may have left some
+    alloc c := co
+    alloc top := bytes_repeat(0, mbw * 9)      # which blocks above have numbers: 4 luma, 2 U, 2 V, Y2
+    alloc left := bytes_repeat(0, 9)
+    alloc mb_full := bytes_repeat(0, mbw * mbh)
+    alloc my := 0
+    alloc m := 0
+    alloc i := 0
+    loop my < known {
+        alloc reader := readers[my & (streams - 1)]
+        bv := reader[0]
+        bb := reader[1]
+        br := reader[2]
+        bp := reader[3]
+        be := reader[4]
+        i := 0
+        loop i < 9 {
+            left[i] := 0
+            i += 1
+        }
+        alloc mx := 0
+        loop mx < mbw {
+            alloc mode := mb_mode[m]
+            alloc t := mx * 9
+            alloc yo := (my * 16 + 1) * ys + mx * 16 + 1
+            alloc uo := (my * 8 + 1) * cs + mx * 8 + 1
+            alloc step := steps[mb_part[m]]
+            alloc numbered := mb_empty[m] == 0
+            alloc full := 0
+            alloc first := 0
+            alloc kind := 3
+            alloc n := 0
+            if mode != BLOCKS {
+                guess(yp, yo, ys, 16, mode, mx > 0, my > 0)
+                if numbered {
+                    n := numbers(1, top[t + 8] + left[8], 0, 384, step[2], step[3])
+                    alloc has := n > 0 ? 1 : 0
+                    top[t + 8] := has
+                    left[8] := has
+                    if n > 0 {
+                        spread_y2()
+                    }
+                    first := 1
+                    kind := 0
+                } else {
+                    top[t + 8] := 0
+                    left[8] := 0
+                }
+            }
+            if numbered or mode == BLOCKS {
+                if mode == BLOCKS and mx == mbw - 1 and my > 0 {
+                    # nothing is to the right above: the last sample again
+                    bytes_copy(SAME, yp[yo - ys + 15] << 4, yp, yo - ys + 16, 4)
+                }
+                alloc y := 0
+                loop y < 4 {
+                    alloc x := 0
+                    alloc has := left[y]
+                    loop x < 4 {
+                        alloc o := yo + (y * ys + x) * 4
+                        alloc block := (y * 4 + x) * 16
+                        if mode == BLOCKS {
+                            guess4(yp, o, ys, modes[m * 16 + y * 4 + x], x == 3 ? yo - ys + 16 : o - ys + 4)
+                        }
+                        if numbered {
+                            n := numbers(kind, top[t + x] + has, first, block, step[0], step[1])
+                            has := n > first ? 1 : 0
+                            top[t + x] := has
+                            if n > 1 {
+                                add_block(yp, o, ys, block)
+                                full := 1
+                            } elif c[block] != 0 {
+                                add_flat(yp, o, ys, block)
+                                full := 1
+                            }
+                        }
+                        x += 1
+                    }
+                    left[y] := has
+                    y += 1
+                }
+            }
+            guess(up, uo, cs, 8, mb_uv[m], mx > 0, my > 0)
+            guess(vp, uo, cs, 8, mb_uv[m], mx > 0, my > 0)
+            if numbered {
+                i := 0
+                loop i < 8 {
+                    alloc col := i & 1
+                    alloc row := (i >> 1) & 1
+                    alloc pair := 4 + ((i >> 2) << 1)
+                    n := numbers(2, top[t + pair + col] + left[pair + row], 0, 256 + i * 16, step[4], step[5])
+                    alloc has := n > 0 ? 1 : 0
+                    top[t + pair + col] := has
+                    left[pair + row] := has
+                    if n > 0 {
+                        full := 1
+                        if n > 1 {
+                            add_block(i < 4 ? up : vp, uo + (row * cs + col) * 4, cs, 256 + i * 16)
+                        } else {
+                            add_flat(i < 4 ? up : vp, uo + (row * cs + col) * 4, cs, 256 + i * 16)
+                        }
+                    }
+                    i += 1
+                }
+            } else {
+                i := 0
+                loop i < 8 {
+                    top[t + i] := 0
+                    left[i] := 0
+                    i += 1
+                }
+            }
+            mb_full[m] := full
+            m += 1
+            mx += 1
+        }
+        if b_past() {
+            break
+        }
+        reader[0] := bv
+        reader[1] := bb
+        reader[2] := br
+        reader[3] := bp
+        my += 1
+    }
+    f.yp := yp
+    f.up := up
+    f.vp := vp
+    f.ys := ys
+    f.cs := cs
+    f.mb_full := mb_full
+    f.rows := my
+    return none
+}
+
+# Smooth the edges between macroblocks, and those inside of the ones
+# that have numbers or 16 guesses. This is done at the end, as the
+# guesses are made from samples that are not smoothed.
+proc smooth_all(f) {
+    alloc mbw := f.mbw
+    alloc my := f.rows
+    alloc simple := f.simple
+    alloc smooths := f.smooths
+    alloc mb_part := f.mb_part
+    alloc mb_mode := f.mb_mode
+    alloc mb_full := f.mb_full
+    alloc yp := f.yp
+    alloc up := f.up
+    alloc vp := f.vp
+    alloc ys := f.ys
+    alloc cs := f.cs
+    alloc m := 0
+    alloc i := 0
+    loop i < my {
+        alloc mx := 0
+        loop mx < mbw {
+            alloc small := mb_mode[m] == BLOCKS
+            alloc s := smooths[mb_part[m] * 2 + (small ? 1 : 0)]
+            alloc limit := s[0]
+            alloc inner := small or mb_full[m] == 1
+            alloc yo := (i * 16 + 1) * ys + mx * 16 + 1
+            if limit > 0 and simple {
+                limit := limit * 2 + 1
+                if mx > 0 { smooth_simple(yp, yo, 1, ys, limit + 8) }
+                if inner {
+                    smooth_simple(yp, yo + 4, 1, ys, limit)
+                    smooth_simple(yp, yo + 8, 1, ys, limit)
+                    smooth_simple(yp, yo + 12, 1, ys, limit)
+                }
+                if i > 0 { smooth_simple(yp, yo, ys, 1, limit + 8) }
+                if inner {
+                    smooth_simple(yp, yo + 4 * ys, ys, 1, limit)
+                    smooth_simple(yp, yo + 8 * ys, ys, 1, limit)
+                    smooth_simple(yp, yo + 12 * ys, ys, 1, limit)
+                }
+            } elif limit > 0 {
+                limit := limit * 2 + 1
+                alloc flat := s[1]
+                alloc sharp := s[2]
+                alloc uo := (i * 8 + 1) * cs + mx * 8 + 1
+                if mx > 0 {
+                    smooth(yp, yo, 1, ys, 16, limit + 8, flat, sharp, false)
+                    smooth(up, uo, 1, cs, 8, limit + 8, flat, sharp, false)
+                    smooth(vp, uo, 1, cs, 8, limit + 8, flat, sharp, false)
+                }
+                if inner {
+                    smooth(yp, yo + 4, 1, ys, 16, limit, flat, sharp, true)
+                    smooth(yp, yo + 8, 1, ys, 16, limit, flat, sharp, true)
+                    smooth(yp, yo + 12, 1, ys, 16, limit, flat, sharp, true)
+                    smooth(up, uo + 4, 1, cs, 8, limit, flat, sharp, true)
+                    smooth(vp, uo + 4, 1, cs, 8, limit, flat, sharp, true)
+                }
+                if i > 0 {
+                    smooth(yp, yo, ys, 1, 16, limit + 8, flat, sharp, false)
+                    smooth(up, uo, cs, 1, 8, limit + 8, flat, sharp, false)
+                    smooth(vp, uo, cs, 1, 8, limit + 8, flat, sharp, false)
+                }
+                if inner {
+                    smooth(yp, yo + 4 * ys, ys, 1, 16, limit, flat, sharp, true)
+                    smooth(yp, yo + 8 * ys, ys, 1, 16, limit, flat, sharp, true)
+                    smooth(yp, yo + 12 * ys, ys, 1, 16, limit, flat, sharp, true)
+                    smooth(up, uo + 4 * cs, cs, 1, 8, limit, flat, sharp, true)
+                    smooth(vp, uo + 4 * cs, cs, 1, 8, limit, flat, sharp, true)
+                }
+            }
+            m += 1
+            mx += 1
+        }
+        i += 1
+    }
+    return none
+}
+
+# The luma and chroma samples of a picture, and how many of its rows
+# are there: {w, h, rows, yp, up, vp, ys, cs}, or false. The rows of
+# macroblocks have 16 of luma and 8 of chroma.
+proc vp8(b, from, to, most) {
+    alloc f := read_head(b, from, to, most)
+    if f == false {
+        return false
+    }
+    read_guesses(f)
+    add_up(f, open_streams(f, b, to))
+    if f.rows == 0 {
+        return false
+    }
+    if f.level > 0 {
+        smooth_all(f)
+    }
+    f.rows := min2(f.h, f.rows * 16)
+    return f
+}
+
+# One row of pixels into out[oo...]. There is one chroma sample for four
+# pixels: each pixel takes 9 parts of the nearest one, 3 of the next in
+# its row, 3 of the next above or below, and 1 of the one across. u and
+# v are worked out together in one number.
+proc colour_row(yp, yo, up, vp, near, far, out, oo, w) {
+    alloc nl := up[near] | (vp[near] << 16)
+    alloc fl := up[far] | (vp[far] << 16)
+    alloc uv := (nl * 3 + fl + 0x20002) >> 2
+    alloc x := 0
+    alloc next := 0            # what the second pixel of a pair takes
+    loop x < w {
+        if (x & 1) == 1 {
+            near += 1
+            far += 1
+            if x + 1 < w {
+                alloc nr := up[near] | (vp[near] << 16)
+                alloc fr := up[far] | (vp[far] << 16)
+                alloc sum := nl + nr + fl + fr + 0x80008
+                uv := (((sum + 2 * (nr + fl)) >> 3) + nl) >> 1
+                next := (((sum + 2 * (nl + fr)) >> 3) + nr) >> 1
+                nl := nr
+                fl := fr
+            } else {
+                uv := (nl * 3 + fl + 0x20002) >> 2
+            }
+        } elif x > 0 {
+            uv := next
+        }
+        alloc u := uv & 0xFF
+        alloc v := (uv >> 16) & 0xFF
+        alloc l := (yp[yo + x] * 19077) >> 8
+        alloc r := (l + ((v * 26149) >> 8) - 14234) >> 6
+        alloc g := (l - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708) >> 6
+        alloc b := (l + ((u * 33050) >> 8) - 17685) >> 6
+        if (r & ~0xFF) != 0 { r := r < 0 ? 0 : 255 }
+        if (g & ~0xFF) != 0 { g := g < 0 ? 0 : 255 }
+        if (b & ~0xFF) != 0 { b := b < 0 ? 0 : 255 }
+        out[oo] := r
+        out[oo + 1] := g
+        out[oo + 2] := b
+        oo += 4
+        x += 1
+    }
+    return none
+}
+
+proc lossy(b, from, to, clear, most) {
+    alloc f := vp8(b, from, to, most)
+    if f == false {
+        return false
+    }
+    alloc w := f.w
+    alloc h := f.h
+    alloc rows := f.rows
+    alloc out := bytes_repeat(255, w * h * 4)
+    alloc last := (rows + 1) // 2 - 1
+    alloc y := 0
+    loop y < rows {
+        alloc near := y >> 1
+        alloc far := (y & 1) == 1 ? min2(near + 1, last) : max2(near - 1, 0)
+        colour_row(f.yp, (y + 1) * f.ys + 1, f.up, f.vp, (near + 1) * f.cs + 1, (far + 1) * f.cs + 1, out, y * w * 4, w)
+        y += 1
+    }
+    if clear != false {
+        see_through(b, clear[0], clear[1], w, h, out)
+    }
+    if rows < h {
+        bytes_copy(bytes_repeat(0, (h - rows) * w * 4), 0, out, rows * w * 4, (h - rows) * w * 4)
+    }
+    return [w, h, out]
+}
+
+# --- lossless: reading the bits --------------------------------------------------------------------------
+#
+# VP8L is packed like a zip file: Huffman codes for pixels and for
+# pieces to repeat from further up. lv holds the next lb bits, the
+# first one lowest.
+
+alloc ld := []
+alloc lp := 0
+alloc le := 0
+alloc lv := 0
+alloc lb := 0
+
+# The next four bytes; zeros after the end.
+proc l_word() {
+    alloc p := lp
+    lp := p + 4
+    if p + 4 <= le {
+        return ld[p] | (ld[p + 1] << 8) | (ld[p + 2] << 16) | (ld[p + 3] << 24)
+    }
+    alloc v := 0
+    alloc i := 0
+    loop i < 4 {
+        if p + i < le {
+            v := v | (ld[p + i] << (i * 8))
+        }
+        i += 1
+    }
+    return v
+}
+
+# A number of n bits, 24 at most.
+proc l_bits(n) {
+    if lb < n {
+        lv := lv | (l_word() << lb)
+        lb += 32
+    }
+    alloc v := lv & ((1 << n) - 1)
+    lv := lv >> n
+    lb -= n
+    return v
+}
+
+proc l_past() {
+    return lp * 8 - lb > le * 8
+}
+
+# --- lossless: Huffman codes ---------------------------------------------------------------------------------
+#
+# All tables of a picture lie in one list. A table is asked with the
+# next bits, 8 at most, and answers with the length of the code times
+# 65536 plus the symbol. For longer codes it answers LONG plus where a
+# second table is and how many more bits that takes.
+
+alloc LONG := 1 << 40
+alloc codes := []
+
+# The table for symbols with codes of these lengths. Returns where it
+# begins and the mask for the bits to ask it with.
+proc make_codes(lens) {
+    alloc count := list_repeat(0, 16)
+    alloc n := 0
+    alloc only := 0
+    alloc s := 0
+    for l in lens {
+        if l > 0 {
+            count[l] := count[l] + 1
+            n += 1
+            only := s
+        }
+        s += 1
+    }
+    alloc at := length(codes)
+    if n == 0 {
+        fail("a code without symbols")
+    }
+    if n == 1 {
+        # it goes without saying
+        append(codes, only)
+        return [at, 0]
+    }
+    alloc deep := 15
+    loop count[deep] == 0 {
+        deep -= 1
+    }
+    # where the symbols of each length begin, and whether the codes add up
+    alloc next := list_repeat(0, 17)
+    alloc code := 0
+    alloc l := 1
+    loop l <= 15 {
+        code := code << 1
+        next[l] := code
+        code += count[l]
+        l += 1
+    }
+    if code != 1 << 15 {
+        fail("codes that do not add up")
+    }
+    alloc root := deep < 8 ? deep : 8
+    alloc more := deep - root
+    alloc mask := (1 << root) - 1
+    alloc i := 0
+    loop i <= mask {
+        append(codes, 0)
+        i += 1
+    }
+    s := 0
+    for l in lens {
+        if l > 0 {
+            # the bits of a code come from the file the other way round
+            alloc c := next[l]
+            next[l] := c + 1
+            alloc turned := 0
+            i := 0
+            loop i < l {
+                turned := (turned << 1) | (c & 1)
+                c := c >> 1
+                i += 1
+            }
+            alloc e := (l << 16) | s
+            if l <= root {
+                alloc step := 1 << l
+                loop turned <= mask {
+                    codes[at + turned] := e
+                    turned += step
+                }
+            } else {
+                alloc second := codes[at + (turned & mask)]
+                if second == 0 {
+                    second := LONG | (more << 32) | length(codes)
+                    codes[at + (turned & mask)] := second
+                    i := 0
+                    loop i < 1 << more {
+                        append(codes, 0)
+                        i += 1
+                    }
+                }
+                second := second & 0xFFFFFFFF
+                alloc step := 1 << (l - root)
+                turned := turned >> root
+                loop turned < 1 << more {
+                    codes[second + turned] := e
+                    turned += step
+                }
+            }
+        }
+        s += 1
+    }
+    return [at, mask]
+}
+
+alloc LENGTHS_ORDER := [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+# The next symbol of a table, for the few places that are not in a hurry.
+proc symbol(at, mask) {
+    if lb < 16 {
+        lv := lv | (l_word() << lb)
+        lb += 32
+    }
+    alloc e := codes[at + (lv & mask)]
+    if e >= LONG {
+        e := codes[(e & 0xFFFFFFFF) + ((lv >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+    }
+    alloc n := e >> 16
+    lv := lv >> n
+    lb -= n
+    return e & 0xFFFF
+}
+
+# Read how long the codes of n symbols are, and make their table.
+proc read_codes(n) {
+    alloc lens := bytes_repeat(0, n)
+    if l_bits(1) == 1 {
+        # one or two symbols
+        alloc two := l_bits(1)
+        alloc s := l_bits(l_bits(1) == 1 ? 8 : 1)
+        if s >= n { fail("a symbol that there is not") }
+        lens[s] := 1
+        if two == 1 {
+            s := l_bits(8)
+            if s >= n { fail("a symbol that there is not") }
+            lens[s] := 1
+        }
+        return make_codes(lens)
+    }
+    alloc first := bytes_repeat(0, 19)
+    alloc many := l_bits(4) + 4
+    alloc i := 0
+    loop i < many {
+        first[LENGTHS_ORDER[i]] := l_bits(3)
+        i += 1
+    }
+    alloc start := length(codes)
+    alloc [at, mask] := make_codes(first)
+    alloc left := n
+    if l_bits(1) == 1 {
+        left := 2 + l_bits(2 + 2 * l_bits(3))
+        if left > n { fail("too many symbols") }
+    }
+    alloc last := 8
+    i := 0
+    loop i < n and left > 0 {
+        left -= 1
+        alloc s := symbol(at, mask)
+        if s < 16 {
+            lens[i] := s
+            if s > 0 { last := s }
+            i += 1
+        } else {
+            alloc again := 0
+            alloc value := 0
+            if s == 16 {
+                again := 3 + l_bits(2)
+                value := last
+            } elif s == 17 {
+                again := 3 + l_bits(3)
+            } else {
+                again := 11 + l_bits(7)
+            }
+            if i + again > n { fail("too many symbols") }
+            loop again > 0 {
+                lens[i] := value
+                i += 1
+                again -= 1
+            }
+        }
+    }
+    if l_past() { fail("the file ends in its codes") }
+    list_truncate(codes, start)
+    return make_codes(lens)
+}
+
+# --- lossless: the pixels ----------------------------------------------------------------------------------------
+
+# How far back "the pixel above, one to the right" and other near
+# places are: rows * 16 + 8 - columns.
+alloc NEAR := table("
+    24 7 23 25 40 6 39 41 22 26 38 42 56 5 55 57 21 27 54 58 37 43 72 4 71 73 20 28 53 59
+    70 74 36 44 88 69 75 52 60 3 87 89 19 29 86 90 35 45 68 76 85 91 51 61 104 2 103 105 18 30
+    102 106 34 46 84 92 67 77 101 107 50 62 120 1 119 121 83 93 17 31 100 108 66 78 118 122 33 47 117 123
+    49 63 99 109 82 94 0 116 124 65 79 16 32 98 110 48 115 125 81 95 64 114 126 97 111 80 113 127 96 112")
+
+# Lengths and distances are written as a symbol for the size and bits
+# for the rest.
+proc large(s) {
+    if s < 4 {
+        return s + 1
+    }
+    alloc n := (s - 2) >> 1
+    return ((2 + (s & 1)) << n) + l_bits(n) + 1
+}
+
+alloc whole_rows := 0          # how many rows of pixels() are there
+
+# Read w x h numbers of 32 bits (alpha, red, green, blue). The picture
+# itself (`main`) may use other codes in each part of it, and may end
+# too early; the small ones that say how it was packed may not.
+proc pixels(w, h, main) {
+    alloc total := w * h
+    alloc cache_bits := 0
+    if l_bits(1) == 1 {
+        cache_bits := l_bits(4)
+        if cache_bits < 1 or cache_bits > 11 { fail("a cache of no size") }
+    }
+    alloc cache := list_repeat(0, 1 << cache_bits)
+    alloc cache_shift := 32 - cache_bits
+    alloc greens := 280 + (cache_bits > 0 ? 1 << cache_bits : 0)
+
+    alloc parts := false
+    alloc part_bits := 30
+    alloc part_w := 0
+    alloc groups := 1
+    if main and l_bits(1) == 1 {
+        part_bits := l_bits(3) + 2
+        part_w := (w + (1 << part_bits) - 1) >> part_bits
+        parts := pixels(part_w, (h + (1 << part_bits) - 1) >> part_bits, false)
+        alloc i := 0
+        loop i < length(parts) {
+            alloc g := (parts[i] >> 8) & 0xFFFF
+            parts[i] := g
+            if g >= groups { groups := g + 1 }
+            i += 1
+        }
+    }
+    codes := []
+    alloc tables := []
+    alloc g := 0
+    loop g < groups {
+        alloc one := [*read_codes(greens), *read_codes(256), *read_codes(256), *read_codes(256), *read_codes(40)]
+        for t in one {
+            append(tables, t)
+        }
+        g += 1
+    }
+
+    alloc out := list_repeat(0, total)
+    alloc c := codes
+    alloc v := lv
+    alloc b := lb
+    alloc at := 0
+    alloc x := 0
+    alloc y := 0
+    alloc kept := 0            # the pixels before this one are in the cache
+    alloc part_mask := (1 << part_bits) - 1
+    alloc moved := true        # look up the codes for this part of the picture
+    alloc gt := 0
+    alloc gm := 0
+    alloc rt := 0
+    alloc rm := 0
+    alloc bt := 0
+    alloc bm := 0
+    alloc xt := 0
+    alloc xm := 0
+    alloc dt := 0
+    alloc dm := 0
+    alloc good := 0
+    loop at < total {
+        if moved or (x & part_mask) == 0 {
+            moved := false
+            alloc t := parts == false ? 0 : parts[(y >> part_bits) * part_w + (x >> part_bits)] * 10
+            gt := tables[t]
+            gm := tables[t + 1]
+            rt := tables[t + 2]
+            rm := tables[t + 3]
+            bt := tables[t + 4]
+            bm := tables[t + 5]
+            xt := tables[t + 6]
+            xm := tables[t + 7]
+            dt := tables[t + 8]
+            dm := tables[t + 9]
+        }
+        if b < 32 {
+            v := v | (l_word() << b)
+            b += 32
+        }
+        alloc e := c[gt + (v & gm)]
+        if e >= LONG {
+            e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+        }
+        alloc n := e >> 16
+        v := v >> n
+        b -= n
+        alloc s := e & 0xFFFF
+        if s < 256 {
+            e := c[rt + (v & rm)]
+            if e >= LONG {
+                e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+            }
+            n := e >> 16
+            v := v >> n
+            b -= n
+            s := (s << 8) | ((e & 0xFF) << 16)
+            if b < 32 {
+                v := v | (l_word() << b)
+                b += 32
+            }
+            e := c[bt + (v & bm)]
+            if e >= LONG {
+                e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+            }
+            n := e >> 16
+            v := v >> n
+            b -= n
+            s := s | (e & 0xFF)
+            e := c[xt + (v & xm)]
+            if e >= LONG {
+                e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+            }
+            n := e >> 16
+            v := v >> n
+            b -= n
+            out[at] := s | ((e & 0xFF) << 24)
+            at += 1
+            x += 1
+        } elif s >= 280 {
+            # a pixel that was there not long ago
+            s -= 280
+            loop kept < at {
+                alloc px := out[kept]
+                cache[((px * 0x1E35A7BD) & 0xFFFFFFFF) >> cache_shift] := px
+                kept += 1
+            }
+            out[at] := cache[s]
+            at += 1
+            x += 1
+        } else {
+            # a piece from further up
+            lv := v
+            lb := b
+            alloc long := large(s - 256)
+            alloc back := large(symbol(dt, dm))
+            v := lv
+            b := lb
+            if back > 120 {
+                back -= 120
+            } else {
+                alloc near := NEAR[back - 1]
+                back := (near >> 4) * w + 8 - (near & 15)
+                if back < 1 { back := 1 }
+            }
+            if back > at or at + long > total {
+                if main and l_past() { break }
+                fail("a piece that is not in the picture")
+            }
+            alloc end := at + long
+            alloc from := at - back
+            loop at < end {
+                out[at] := out[from]
+                at += 1
+                from += 1
+            }
+            x += long
+            moved := true
+        }
+        if x >= w {
+            if lp * 8 - b > le * 8 {
+                break
+            }
+            y += x // w
+            x := x % w
+            good := y
+        }
+    }
+    lv := v
+    lb := b
+    if good < h and not main { fail("the file ends too early") }
+    whole_rows := good
+    codes := []
+    return out
+}
+
+# --- lossless: undoing what made the picture easier to pack ----------------------------------------------------
+#
+# Before packing, pixels were turned into differences from a guess,
+# red and blue into differences from green, or all colours into places
+# in a palette. The file says what was done, in order.
+
+# Two pixels added, each of the four parts for itself.
+proc plus(a, b) {
+    return (((a & 0xFF00FF00) + (b & 0xFF00FF00)) & 0xFF00FF00) | (((a & 0xFF00FF) + (b & 0xFF00FF)) & 0xFF00FF)
+}
+
+# Halfway between two pixels, rounded down.
+proc halfway(a, b) {
+    return (((a ^ b) & 0xFEFEFEFE) >> 1) + (a & b)
+}
+
+# a + b - c, each part kept within 0 to 255.
+proc slope(a, b, c) {
+    alloc out := 0
+    alloc sh := 0
+    loop sh < 32 {
+        alloc v := ((a >> sh) & 0xFF) + ((b >> sh) & 0xFF) - ((c >> sh) & 0xFF)
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        out := out | (v << sh)
+        sh += 8
+    }
+    return out
+}
+
+# a + (a - c) / 2, the same.
+proc half_slope(a, c) {
+    alloc out := 0
+    alloc sh := 0
+    loop sh < 32 {
+        alloc v := (a >> sh) & 0xFF
+        alloc d := v - ((c >> sh) & 0xFF)
+        v += (d < 0 ? d + 1 : d) >> 1
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        out := out | (v << sh)
+        sh += 8
+    }
+    return out
+}
+
+# The left pixel or the one above, whichever is nearer to
+# left + above - corner.
+proc nearer(left, above, corner) {
+    alloc sum := 0
+    alloc sh := 0
+    loop sh < 32 {
+        alloc c := (corner >> sh) & 0xFF
+        sum += abs(((left >> sh) & 0xFF) - c) - abs(((above >> sh) & 0xFF) - c)
+        sh += 8
+    }
+    return sum <= 0 ? above : left
+}
+
+# Pixels were differences from a guess. There are 14 ways to guess, and
+# each square of the picture has its own.
+proc undo_guess(px, w, rows, data, size) {
+    if rows == 0 {
+        return none
+    }
+    alloc across := (w + (1 << size) - 1) >> size
+    px[0] := plus(px[0], 0xFF000000)
+    alloc i := 1
+    loop i < w {
+        px[i] := plus(px[i], px[i - 1])
+        i += 1
+    }
+    alloc y := 1
+    loop y < rows {
+        i := y * w
+        px[i] := plus(px[i], px[i - w])
+        alloc end := i + w
+        alloc square := (y >> size) * across
+        alloc x := 1
+        i += 1
+        loop i < end {
+            alloc mode := (data[square + (x >> size)] >> 8) & 15
+            alloc stop := min2(i + (1 << size) - (x & ((1 << size) - 1)), end)
+            x += stop - i
+            alloc left := px[i - 1]
+            alloc up := i - w
+            if mode == 1 {
+                loop i < stop {
+                    left := plus(px[i], left)
+                    px[i] := left
+                    i += 1
+                }
+            } elif mode == 2 {
+                loop i < stop {
+                    px[i] := plus(px[i], px[up])
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 3 {
+                loop i < stop {
+                    px[i] := plus(px[i], px[up + 1])
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 4 {
+                loop i < stop {
+                    px[i] := plus(px[i], px[up - 1])
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 11 {
+                loop i < stop {
+                    left := plus(px[i], nearer(left, px[up], px[up - 1]))
+                    px[i] := left
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 12 {
+                loop i < stop {
+                    left := plus(px[i], slope(left, px[up], px[up - 1]))
+                    px[i] := left
+                    i += 1
+                    up += 1
+                }
+            } else {
+                loop i < stop {
+                    alloc guessed := 0xFF000000
+                    if mode == 5 {
+                        guessed := halfway(halfway(left, px[up + 1]), px[up])
+                    } elif mode == 6 {
+                        guessed := halfway(left, px[up - 1])
+                    } elif mode == 7 {
+                        guessed := halfway(left, px[up])
+                    } elif mode == 8 {
+                        guessed := halfway(px[up - 1], px[up])
+                    } elif mode == 9 {
+                        guessed := halfway(px[up], px[up + 1])
+                    } elif mode == 10 {
+                        guessed := halfway(halfway(left, px[up - 1]), halfway(px[up], px[up + 1]))
+                    } elif mode == 13 {
+                        guessed := half_slope(halfway(left, px[up]), px[up - 1])
+                    }
+                    left := plus(px[i], guessed)
+                    px[i] := left
+                    i += 1
+                    up += 1
+                }
+            }
+        }
+        y += 1
+    }
+    return none
+}
+
+# A part of a colour as a number from -128 to 127.
+proc signed(v) {
+    v := v & 0xFF
+    return v < 128 ? v : v - 256
+}
+
+# Red and blue were differences from what green, and red, let expect.
+proc undo_mix(px, w, rows, data, size) {
+    alloc across := (w + (1 << size) - 1) >> size
+    alloc i := 0
+    alloc y := 0
+    loop y < rows {
+        alloc square := (y >> size) * across
+        alloc x := 0
+        loop x < w {
+            alloc how := data[square + (x >> size)]
+            alloc green_red := signed(how)
+            alloc green_blue := signed(how >> 8)
+            alloc red_blue := signed(how >> 16)
+            alloc stop := min2(x + (1 << size), w)
+            loop x < stop {
+                alloc p := px[i]
+                alloc g := (p >> 8) & 0xFF
+                if g > 127 { g -= 256 }
+                alloc r := ((p >> 16) + ((green_red * g) >> 5)) & 0xFF
+                alloc b := p + ((green_blue * g) >> 5) + ((red_blue * (r > 127 ? r - 256 : r)) >> 5)
+                px[i] := (p & 0xFF00FF00) | (r << 16) | (b & 0xFF)
+                i += 1
+                x += 1
+            }
+        }
+        y += 1
+    }
+    return none
+}
+
+# Red and blue were what they have more than green.
+proc undo_green(px, n) {
+    alloc i := 0
+    loop i < n {
+        alloc p := px[i]
+        alloc g := (p >> 8) & 0xFF
+        px[i] := (p & 0xFF00FF00) | (((p & 0xFF00FF) + (g << 16) + g) & 0xFF00FF)
+        i += 1
+    }
+    return none
+}
+
+# Pixels were places in a palette, up to eight in one.
+proc undo_palette(px, w, rows, palette, pack) {
+    alloc out := list_repeat(0, w * rows)
+    alloc many := length(palette)
+    alloc wide := 8 >> pack    # bits for a place
+    alloc mask := (1 << wide) - 1
+    alloc last := (1 << pack) - 1
+    alloc i := 0
+    alloc o := 0
+    alloc y := 0
+    loop y < rows {
+        alloc v := 0
+        alloc x := 0
+        loop x < w {
+            if (x & last) == 0 {
+                v := (px[i] >> 8) & 0xFF
+                i += 1
+            }
+            alloc at := v & mask
+            v := v >> wide
+            if at < many {
+                out[o] := palette[at]
+            }
+            o += 1
+            x += 1
+        }
+        y += 1
+    }
+    return out
+}
+
+# The pixels from the place on that l_open was given. A list of w * h
+# numbers, or fewer if the file ends too early.
+proc vp8l(w, h) {
+    alloc steps := []
+    alloc wide := w            # of the pixels as they are packed
+    alloc seen := 0
+    loop l_bits(1) == 1 {
+        alloc kind := l_bits(2)
+        if (seen & (1 << kind)) != 0 { fail("the same step twice") }
+        seen := seen | (1 << kind)
+        if kind == 2 {
+            append(steps, [kind, wide, false, 0])
+        } elif kind == 3 {
+            alloc many := l_bits(8) + 1
+            alloc palette := pixels(many, 1, false)
+            alloc i := 1
+            loop i < many {
+                palette[i] := plus(palette[i], palette[i - 1])
+                i += 1
+            }
+            alloc pack := many <= 2 ? 3 : (many <= 4 ? 2 : (many <= 16 ? 1 : 0))
+            append(steps, [kind, wide, palette, pack])
+            wide := (wide + (1 << pack) - 1) >> pack
+        } else {
+            alloc size := l_bits(3) + 2
+            alloc add := (1 << size) - 1
+            append(steps, [kind, wide, pixels((wide + add) >> size, (h + add) >> size, false), size])
+        }
+    }
+    alloc px := pixels(wide, h, true)
+    alloc rows := whole_rows
+    alloc i := length(steps) - 1
+    loop i >= 0 {
+        alloc [kind, across, data, size] := steps[i]
+        if kind == 0 {
+            undo_guess(px, across, rows, data, size)
+        } elif kind == 1 {
+            undo_mix(px, across, rows, data, size)
+        } elif kind == 2 {
+            undo_green(px, across * rows)
+        } else {
+            px := undo_palette(px, across, rows, data, size)
+        }
+        i -= 1
+    }
+    return px
+}
+
+proc l_open(b, from, to) {
+    ld := b
+    lp := from
+    le := to
+    lv := 0
+    lb := 0
+    return none
+}
+
+proc lossless(b, from, to, most) {
+    if to - from < 5 or b[from] != 0x2F {
+        return false
+    }
+    l_open(b, from + 1, to)
+    alloc w := l_bits(14) + 1
+    alloc h := l_bits(14) + 1
+    alloc clear := l_bits(1) == 1
+    if l_bits(3) != 0 or w * h > most {
+        return false
+    }
+    alloc px := vp8l(w, h)
+    alloc n := whole_rows * w
+    alloc out := bytes_repeat(0, w * h * 4)
+    alloc i := 0
+    alloc o := 0
+    loop i < n {
+        alloc p := px[i]
+        out[o] := (p >> 16) & 0xFF
+        out[o + 1] := (p >> 8) & 0xFF
+        out[o + 2] := p & 0xFF
+        out[o + 3] := clear ? p >> 24 : 255
+        i += 1
+        o += 4
+    }
+    return n == 0 ? false : [w, h, out]
+}
+
+# --- transparency of lossy pictures -----------------------------------------------------------------------------
+#
+# How solid each pixel is comes on its own: plain bytes, or packed as
+# the green of a lossless picture. The bytes may be differences from
+# the byte to the left, the one above, or both.
+
+proc see_through(b, from, to, w, h, out) {
+    if to - from < 2 {
+        fail("no transparency")
+    }
+    alloc how := b[from]
+    alloc n := w * h
+    alloc a := false
+    if (how & 3) == 0 {
+        if to - from - 1 < n {
+            fail("the transparency ends too early")
+        }
+        a := b[from + 1:from + 1 + n]
+    } elif (how & 3) == 1 {
+        l_open(b, from + 1, to)
+        alloc px := vp8l(w, h)
+        if whole_rows < h {
+            fail("the transparency ends too early")
+        }
+        a := bytes_repeat(0, n)
+        alloc i := 0
+        loop i < n {
+            a[i] := (px[i] >> 8) & 0xFF
+            i += 1
+        }
+    } else {
+        fail("an unknown kind of transparency")
+    }
+    alloc filter := (how >> 2) & 3
+    if filter != 0 {
+        alloc i := 1
+        loop i < w {
+            a[i] := (a[i] + a[i - 1]) & 0xFF
+            i += 1
+        }
+        alloc y := 1
+        loop y < h {
+            i := y * w
+            alloc end := i + w
+            a[i] := (a[i] + a[i - w]) & 0xFF
+            i += 1
+            if filter == 1 {
+                loop i < end {
+                    a[i] := (a[i] + a[i - 1]) & 0xFF
+                    i += 1
+                }
+            } elif filter == 2 {
+                loop i < end {
+                    a[i] := (a[i] + a[i - w]) & 0xFF
+                    i += 1
+                }
+            } else {
+                loop i < end {
+                    alloc v := a[i - 1] + a[i - w] - a[i - w - 1]
+                    if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+                    a[i] := (a[i] + v) & 0xFF
+                    i += 1
+                }
+            }
+            y += 1
+        }
+    }
+    alloc i := 0
+    alloc o := 3
+    loop i < n {
+        out[o] := a[i]
+        i += 1
+        o += 4
+    }
+    return none
+}
+
+# --- the file -----------------------------------------------------------------------------------------------------
+
+# Does a piece with this name begin at b[i]?
+proc named(b, i, name) {
+    alloc n := string_bytes(name)
+    return b[i] == n[0] and b[i + 1] == n[1] and b[i + 2] == n[2] and b[i + 3] == n[3]
+}
+
+# The first picture among the pieces of b[at:end], which are a whole file
+# or one frame of it.
+proc picture(b, at, end, most, whole) {
+    alloc clear := false       # where the transparency is
+    alloc cw := 0              # the size of an animation
+    alloc ch := 0
+    loop at + 8 <= end {
+        alloc size := le32(b, at + 4)
+        alloc from := at + 8
+        alloc to := min2(from + size, end)
+        if named(b, at, "VP8 ") {
+            return lossy(b, from, to, clear, most)
+        }
+        if named(b, at, "VP8L") {
+            return lossless(b, from, to, most)
+        }
+        if named(b, at, "ALPH") {
+            clear := [from, to]
+        } elif whole and named(b, at, "VP8X") and to - from >= 10 {
+            cw := le24(b, from + 4) + 1
+            ch := le24(b, from + 7) + 1
+        } elif whole and named(b, at, "ANMF") and to - from >= 16 {
+            alloc x := le24(b, from) * 2
+            alloc y := le24(b, from + 3) * 2
+            alloc im := picture(b, from + 16, to, most, false)
+            if im == false or (im[0] == cw and im[1] == ch) {
+                return im
+            }
+            if cw * ch > most or x + im[0] > cw or y + im[1] > ch {
+                return false
+            }
+            # the frame is smaller than the picture, and the rest is clear
+            alloc out := bytes_repeat(0, cw * ch * 4)
+            alloc row := 0
+            loop row < im[1] {
+                bytes_copy(im[2], row * im[0] * 4, out, ((y + row) * cw + x) * 4, im[0] * 4)
+                row += 1
+            }
+            return [cw, ch, out]
+        }
+        at := from + size + (size & 1)
+    }
+    return false
+}
+
+# The picture in the bytes b: [width, height, data] with four bytes for
+# each pixel (red, green, blue, alpha), or false if this is not a WebP,
+# or one with more than `most` pixels. A damaged file can raise an error.
+proc decode(b, most) {
+    alloc n := length(b)
+    if n < 20 or not named(b, 0, "RIFF") or not named(b, 8, "WEBP") {
+        return false
+    }
+    return picture(b, 12, min2(n, le32(b, 4) + 8), most, true)
+}

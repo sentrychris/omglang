@@ -128,7 +128,7 @@ read by the built one and back).
 
 About 50,000 lines: HTTP/1.1 and HTTPS with TLS 1.3 and 1.2 written in
 OMG, HTML and CSS parsing, layout, TrueType fonts read from the
-system, PNG/JPEG/GIF, painting, forms, history, and a JavaScript engine
+system, PNG/JPEG/GIF/WebP, painting, forms, history, and a JavaScript engine
 with a DOM.
 
 ```sh
@@ -180,7 +180,7 @@ Things to know before changing it:
 
 Fonts, shapes and pictures for every program with a window: `canvas.omg`
 (what is drawn into), `font.omg`, `shape.omg` (curves to pixels),
-`symbols.omg` (pointers, window buttons), `image.omg` (PNG, JPEG, GIF),
+`symbols.omg` (pointers, window buttons), `image.omg` (PNG, JPEG, GIF, WebP),
 and `fonts/` with Inter and Liberation. Start with
 [its README](../../tools/draw/README.md).
 

@@ -10,7 +10,8 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`font.omg`](font.omg) | TrueType fonts: finding and reading them, how wide a text is, letters as pictures |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
-| [`image.omg`](image.omg) | Reads PNG, JPEG and GIF files, animated ones too (`Film`), and scales pictures |
+| [`image.omg`](image.omg) | Reads PNG, JPEG, GIF and WebP files, animated GIFs too (`Film`), and scales pictures |
+| [`webp.omg`](webp.omg) | What it reads WebP files with, lossy and lossless ones |
 | [`png.omg`](png.omg) | Packs a picture into a small PNG file |
 | [`fonts/`](fonts/README.md) | The fonts that come with OMG |
 

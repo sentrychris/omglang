@@ -269,7 +269,7 @@ by the window server too. All keys and what they are when they are left
 out:
 
 ```toml
-wallpaper = "#3B6EA5"            # a colour, or a picture (PNG, JPEG, GIF)
+wallpaper = "#3B6EA5"            # a colour, or a picture (PNG, JPEG, GIF, WebP)
 theme     = "light"              # or "dark"
 scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows
 pinned    = []                   # in the bar, by the names of their files: ["browser"]

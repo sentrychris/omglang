@@ -102,7 +102,7 @@ folders themselves.
 
 An `icon` is the name of one of those in [`icons.omg`](icons.omg), which
 take the colour of the text, or a picture: `ui.icon_of(image)`, with
-what `tools/draw/image.omg` reads from a PNG, JPEG or GIF file.
+what `tools/draw/image.omg` reads from a PNG, JPEG, GIF or WebP file.
 
 Every widget has `grow` (its share of the room that is left), `width`,
 `height`, `align`, `tip` (a hint that pops up), `show(yes)` and
