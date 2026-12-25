@@ -1,0 +1,1281 @@
+;;;omg
+
+# tools/shell/builtins.omg: the built-in commands that run nothing
+#
+# Each is a proc(sh, argv) that returns its exit status. Those that run
+# other commands, or steer the script, are in run.omg.
+
+import "std/list" as list
+import "std/path" as path
+import "syntax.omg" as syntax
+import "pattern.omg" as pattern
+import "arith.omg" as arith
+import "numbers.omg" as numbers
+import "streams.omg" as streams
+import "expand.omg" as expand
+
+# Write to descriptor 1. Nobody reading any more ends the shell, as the
+# signal for that would.
+proc say(sh, text) {
+    alloc err := streams.write(sh.fds[1], text)
+    if err == "" {
+        return 0
+    }
+    if err == streams.EPIPE {
+        sh.status := 141
+        sh.jump := "exit"
+        return 141
+    }
+    expand.complain(sh, "cannot write: " + err)
+    return 1
+}
+
+proc wrong(sh, argv, what) {
+    expand.complain(sh, f"{argv[0]}: {what}")
+    return 2
+}
+
+# --- text ----------------------------------------------------------------------
+
+proc hex_or_octal(c) {
+    return c >= 48 and c <= 55 ? c - 48 : -1
+}
+
+# The byte that \c stands for, or -1.
+proc simple_escape(c) {
+    match c {
+        case 97 { return 7 }           # \a
+        case 98 { return 8 }
+        case 102 { return 12 }
+        case 110 { return 10 }
+        case 114 { return 13 }
+        case 116 { return 9 }
+        case 118 { return 11 }
+        case 92 { return 92 }
+    }
+    return -1
+}
+
+# Add `text` to the byte list `out` with the escapes of echo replaced.
+# Returns true when \c says that nothing follows.
+proc unescape(out, text) {
+    alloc b := string_bytes(text)
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n {
+        alloc c := b[i]
+        i += 1
+        if c != 92 or i == n {
+            append(out, c)
+            continue
+        }
+        c := b[i]
+        i += 1
+        if c == 99 {
+            return true
+        }
+        if c == 48 {
+            alloc v := 0
+            alloc k := 0
+            loop k < 3 and i < n and hex_or_octal(b[i]) >= 0 {
+                v := v * 8 + b[i] - 48
+                i += 1
+                k += 1
+            }
+            append(out, v & 255)
+        } elif simple_escape(c) >= 0 {
+            append(out, simple_escape(c))
+        } else {
+            append(out, 92)
+            append(out, c)
+        }
+    }
+    return false
+}
+
+proc echo(sh, argv) {
+    alloc i := 1
+    alloc newline := true
+    if length(argv) > 1 and argv[1] == "-n" {
+        newline := false
+        i := 2
+    }
+    alloc text := list_join(argv[i:], " ")
+    if "\\" in text {
+        alloc out := to_bytes([])
+        if unescape(out, text) {
+            newline := false
+        }
+        text := bytes_to_string(out)
+    }
+    return say(sh, newline ? text + "\n" : text)
+}
+
+# A number for printf: [value, whether all of the text was one].
+proc whole_number(sh, text) {
+    if text != "" and (text[0] == "'" or text[0] == "\"") {
+        return [length(text) > 1 ? ascii(text[1]) : 0, true]
+    }
+    alloc value := text == "" ? none : arith.plain_number(text)
+    if value != none {
+        return [value, true]
+    }
+    # As much as there is of one.
+    alloc end := length(text)
+    loop end > 0 {
+        end -= 1
+        value := end > 0 ? arith.plain_number(text[:end]) : 0
+        if value != none {
+            return [value, text == ""]
+        }
+    }
+    return [0, text == ""]
+}
+
+proc float_number(text) {
+    if text != "" and (text[0] == "'" or text[0] == "\"") {
+        return [float(length(text) > 1 ? ascii(text[1]) : 0), true]
+    }
+    alloc end := length(text)
+    if end == 0 {
+        return [0.0, true]
+    }
+    loop end > 0 {
+        try {
+            return [float(text[:end]), end == length(text)]
+        } except { }
+        end -= 1
+    }
+    return [0.0, false]
+}
+
+proc printf(sh, argv) {
+    if length(argv) > 1 and argv[1] == "--" {
+        argv := [argv[0], *argv[2:]]
+    }
+    if length(argv) < 2 {
+        return wrong(sh, argv, "a format is missing")
+    }
+    alloc f := string_bytes(argv[1])
+    alloc n := length(f)
+    alloc rest := argv[2:]
+    alloc used := 0
+    alloc out := to_bytes([])
+    alloc status := 0
+
+    proc next_text() {
+        used += 1
+        return used <= length(rest) ? rest[used - 1] : ""
+    }
+
+    proc number_text() {
+        alloc text := next_text()
+        alloc got := whole_number(sh, text)
+        if not got[1] {
+            expand.complain(sh, f"printf: \"{text}\" is not a number")
+            status := 1
+        }
+        return got[0]
+    }
+
+    proc add_padded(bytes, width, left, zeros) {
+        alloc short := width - length(bytes)
+        if short > 0 and not left {
+            alloc i := 0
+            if zeros {
+                # Zeros go after the sign and the 0x.
+                if length(bytes) > 0 and (bytes[0] == 43 or bytes[0] == 45 or bytes[0] == 32) {
+                    append(out, bytes[0])
+                    i := 1
+                }
+                if length(bytes) > i + 1 and bytes[i] == 48 and (bytes[i + 1] | 32) == 120 {
+                    append(out, bytes[i])
+                    append(out, bytes[i + 1])
+                    i += 2
+                }
+            }
+            for _k in 0..short {
+                append(out, zeros ? 48 : 32)
+            }
+            bytes := bytes[i:]
+        }
+        for c in bytes {
+            append(out, c)
+        }
+        if short > 0 and left {
+            for _k in 0..short {
+                append(out, 32)
+            }
+        }
+    }
+
+    loop true {
+        alloc before := used
+        alloc i := 0
+        loop i < n {
+            alloc c := f[i]
+            i += 1
+            if c == 92 and i < n {
+                c := f[i]
+                i += 1
+                if hex_or_octal(c) >= 0 {
+                    alloc v := c - 48
+                    alloc k := 1
+                    loop k < 3 and i < n and hex_or_octal(f[i]) >= 0 {
+                        v := v * 8 + f[i] - 48
+                        i += 1
+                        k += 1
+                    }
+                    append(out, v & 255)
+                } elif simple_escape(c) >= 0 {
+                    append(out, simple_escape(c))
+                } elif c == 34 {
+                    append(out, c)
+                } else {
+                    append(out, 92)
+                    append(out, c)
+                }
+                continue
+            }
+            if c != 37 {
+                append(out, c)
+                continue
+            }
+            if i < n and f[i] == 37 {
+                append(out, 37)
+                i += 1
+                continue
+            }
+            # %[flags][width][.precision]letter
+            alloc left := false
+            alloc zeros := false
+            alloc alternate := false
+            alloc plus := ""
+            loop i < n and f[i] in [45, 48, 35, 43, 32] {
+                match f[i] {
+                    case 45 { left := true }
+                    case 48 { zeros := true }
+                    case 35 { alternate := true }
+                    case 43 { plus := "+" }
+                    else {
+                        if plus == "" {
+                            plus := " "
+                        }
+                    }
+                }
+                i += 1
+            }
+            alloc width := 0
+            if i < n and f[i] == 42 {
+                width := number_text()
+                if width < 0 {
+                    left := true
+                    width := -width
+                }
+                i += 1
+            }
+            loop i < n and f[i] >= 48 and f[i] <= 57 {
+                width := width * 10 + f[i] - 48
+                i += 1
+            }
+            alloc precision := -1
+            if i < n and f[i] == 46 {
+                precision := 0
+                i += 1
+                if i < n and f[i] == 42 {
+                    precision := number_text()
+                    i += 1
+                }
+                loop i < n and f[i] >= 48 and f[i] <= 57 {
+                    precision := precision * 10 + f[i] - 48
+                    i += 1
+                }
+            }
+            if i == n {
+                say(sh, bytes_to_string(out))
+                return wrong(sh, argv, "the format ends after a %")
+            }
+            alloc letter := chr(f[i])
+            i += 1
+            match letter {
+                case "s", "b" {
+                    alloc text := string_bytes(next_text())
+                    alloc stop := false
+                    if letter == "b" {
+                        alloc plain := to_bytes([])
+                        stop := unescape(plain, bytes_to_string(text))
+                        text := plain
+                    }
+                    if precision >= 0 {
+                        text := text[:precision]
+                    }
+                    add_padded(text, width, left, false)
+                    if stop {
+                        say(sh, bytes_to_string(out))
+                        return status
+                    }
+                }
+                case "c" { add_padded(string_bytes(next_text())[:1], width, left, false) }
+                case "d", "i" {
+                    alloc v := number_text()
+                    alloc text := "" + v
+                    alloc sign := plus
+                    if v < 0 {
+                        sign := "-"
+                        text := text[1:]
+                    }
+                    if precision == 0 and v == 0 {
+                        text := ""
+                    }
+                    loop length(text) < precision {
+                        text := "0" + text
+                    }
+                    add_padded(string_bytes(sign + text), width, left, zeros and not left and precision < 0)
+                }
+                case "o", "u", "x", "X" {
+                    alloc v := number_text()
+                    alloc text := unsigned_text(v, letter)
+                    if precision == 0 and v == 0 {
+                        text := ""
+                    }
+                    loop length(text) < precision {
+                        text := "0" + text
+                    }
+                    if alternate and v != 0 {
+                        if letter == "o" {
+                            text := text[0] == "0" ? text : "0" + text
+                        } elif letter != "u" {
+                            text := "0" + letter + text
+                        }
+                    }
+                    add_padded(string_bytes(text), width, left, zeros and not left and precision < 0)
+                }
+                case "e", "E", "f", "F", "g", "G" {
+                    alloc text := next_text()
+                    alloc got := float_number(text)
+                    if not got[1] {
+                        expand.complain(sh, f"printf: \"{text}\" is not a number")
+                        status := 1
+                    }
+                    alloc x := got[0]
+                    alloc sign := plus
+                    if x < 0.0 or ("" + x)[0] == "-" {
+                        sign := "-"
+                        x := -x
+                    }
+                    alloc body := numbers.format(x, letter, precision < 0 ? 6 : precision, alternate)
+                    add_padded(string_bytes(sign + body), width, left, zeros and not left and x - x == 0.0)
+                }
+                else {
+                    say(sh, bytes_to_string(out))
+                    return wrong(sh, argv, f"%{letter} is not known")
+                }
+            }
+        }
+        # The format is used again as long as it takes arguments and there
+        # are any.
+        if used >= length(rest) or used == before {
+            break
+        }
+    }
+    alloc wrote := say(sh, bytes_to_string(out))
+    return wrote != 0 ? wrote : status
+}
+
+proc unsigned_text(v, letter) {
+    alloc shift := letter == "o" ? 3 : 4
+    if letter == "u" {
+        if v >= 0 {
+            return "" + v
+        }
+        # v + 2^64, in two steps because it does not fit.
+        alloc q := (v >> 1) & 9223372036854775807
+        alloc tens := q // 5
+        return "" + tens + ((q - tens * 5) * 2 + (v & 1))
+    }
+    alloc digits := letter == "X" ? "0123456789ABCDEF" : "0123456789abcdef"
+    alloc out := ""
+    loop true {
+        out := digits[v & ((1 << shift) - 1)] + out
+        v := (v >> shift) & ((1 << (64 - shift)) - 1)
+        if v == 0 {
+            return out
+        }
+    }
+}
+
+# --- test ------------------------------------------------------------------------
+
+proc at(sh, name) {
+    return pattern.place(sh.dir, name)
+}
+
+# What OMG cannot tell about a file, the program `test` can, where there
+# is one. `other` is the answer where there is none.
+proc ask_system(sh, argv, other) {
+    alloc options := {dir: sh.dir, stderr: "null"}
+    if argv[0] == "-t" {
+        # It has to look at the same stream, at its descriptor 0.
+        alloc e := sh.fds[int(argv[1])]
+        if e == none or streams.handle_of(e) == none {
+            return false
+        }
+        options.stdin := e.h
+        argv := ["-t", "0"]
+    }
+    try {
+        alloc p := process_start(["test", *argv], options)
+        return process_wait(p.process, -1) == 0
+    } except { }
+    return other
+}
+
+proc modified(sh, name) {
+    try {
+        return file_mtime(at(sh, name))
+    } except { }
+    return -1
+}
+
+proc test_one(sh, op, value) {
+    alloc file := at(sh, value)
+    match op {
+        case "-n" { return value != "" }
+        case "-z" { return value == "" }
+        case "-e" { return file_info(file, true) != none }
+        case "-d" { return is_dir(file) }
+        case "-s" {
+            alloc about := file_info(file, true)
+            return about != none and about.size > 0
+        }
+        case "-t" {
+            if not syntax.is_number(value) or length(value) > 1 {
+                return false
+            }
+            return ask_system(sh, [op, value], false)
+        }
+        case "-f" {
+            alloc about := file_info(file, true)
+            return about != none and about.kind == "file"
+        }
+        case "-L", "-h" {
+            alloc about := file_info(file)
+            return about != none and about.kind == "link"
+        }
+        case "-x" { return can_run(sh, file) }
+        case "-r", "-w" {
+            return file_info(file, true) != none and ask_system(sh, [op, file], true)
+        }
+        case "-b", "-c", "-g", "-p", "-u", "-k", "-O", "-G", "-S" {
+            return file_info(file) != none and ask_system(sh, [op, file], false)
+        }
+    }
+    return none
+}
+
+# May this user run the file? Only when some may and others may not is the
+# system asked, which knows who we are.
+proc can_run(sh, file) {
+    alloc about := file_info(file, true)
+    if about == none or (about.mode & 0o111) == 0 {
+        return false
+    }
+    return (about.mode & 0o111) == 0o111 or ask_system(sh, ["-x", file], true)
+}
+
+alloc PAIRS := {
+    "=": 1, "!=": 1, "<": 1, ">": 1, "-eq": 1, "-ne": 1, "-gt": 1, "-ge": 1, "-lt": 1, "-le": 1,
+    "-nt": 1, "-ot": 1, "-ef": 1
+}
+
+proc test_number(text) {
+    alloc v := none
+    alloc digits := text
+    loop length(digits) > 0 and digits[0] in " \t\n" {
+        digits := digits[1:]
+    }
+    loop length(digits) > 0 and digits[length(digits) - 1] in " \t\n" {
+        digits := digits[:length(digits) - 1]
+    }
+    alloc bare := length(digits) > 0 and digits[0] in "+-" ? digits[1:] : digits
+    if syntax.is_number(bare) {
+        loop length(bare) > 1 and bare[0] == "0" {
+            bare := bare[1:]
+        }
+        v := arith.number(bare)
+        if digits[0] == "-" {
+            v := -v
+        }
+    }
+    if v == none {
+        raise(f"test\x01{text}: a number is expected")
+    }
+    return v
+}
+
+proc test_two(sh, a, op, b) {
+    match op {
+        case "=" { return a == b }
+        case "!=" { return a != b }
+        case "<" { return a < b }
+        case ">" { return a > b }
+        case "-eq" { return test_number(a) == test_number(b) }
+        case "-ne" { return test_number(a) != test_number(b) }
+        case "-gt" { return test_number(a) > test_number(b) }
+        case "-ge" { return test_number(a) >= test_number(b) }
+        case "-lt" { return test_number(a) < test_number(b) }
+        case "-le" { return test_number(a) <= test_number(b) }
+        case "-nt" { return modified(sh, a) > modified(sh, b) }
+        case "-ot" { return modified(sh, a) < modified(sh, b) }
+    }
+    return ask_system(sh, [at(sh, a), op, at(sh, b)], false)
+}
+
+# t is {sh, argv, at}
+proc test_primary(t) {
+    alloc left := length(t.argv) - t.at
+    if left <= 0 {
+        raise("test\x01something is missing at the end")
+    }
+    alloc a := t.argv[t.at]
+    # A word between two others that is an operator makes them its sides.
+    if left >= 3 and has_key(PAIRS, t.argv[t.at + 1]) {
+        t.at += 3
+        return test_two(t.sh, a, t.argv[t.at - 2], t.argv[t.at - 1])
+    }
+    if a == "(" and left > 1 {
+        t.at += 1
+        alloc value := test_or(t)
+        if t.at >= length(t.argv) or t.argv[t.at] != ")" {
+            raise("test\x01a ) is missing")
+        }
+        t.at += 1
+        return value
+    }
+    if left >= 2 and length(a) == 2 and a[0] == "-" {
+        alloc value := test_one(t.sh, a, t.argv[t.at + 1])
+        if value != none {
+            t.at += 2
+            return value
+        }
+    }
+    t.at += 1
+    return a != ""
+}
+
+proc test_not(t) {
+    alloc left := length(t.argv) - t.at
+    if left >= 2 and t.argv[t.at] == "!" and not (left == 3 and has_key(PAIRS, t.argv[t.at + 1])) {
+        t.at += 1
+        return not test_not(t)
+    }
+    return test_primary(t)
+}
+
+proc test_and(t) {
+    alloc value := test_not(t)
+    loop t.at < length(t.argv) and t.argv[t.at] == "-a" {
+        t.at += 1
+        alloc b := test_not(t)
+        value := value and b
+    }
+    return value
+}
+
+proc test_or(t) {
+    alloc value := test_and(t)
+    loop t.at < length(t.argv) and t.argv[t.at] == "-o" {
+        t.at += 1
+        alloc b := test_and(t)
+        value := value or b
+    }
+    return value
+}
+
+proc test(sh, argv) {
+    alloc words := argv[1:]
+    if argv[0] == "[" {
+        if length(words) == 0 or words[length(words) - 1] != "]" {
+            return wrong(sh, argv, "a ] is missing")
+        }
+        words := words[:length(words) - 1]
+    }
+    if length(words) == 0 {
+        return 1
+    }
+    if length(words) == 1 {
+        return words[0] != "" ? 0 : 1
+    }
+    alloc t := {sh: sh, argv: words, at: 0}
+    # With four words, a ! is about the other three.
+    alloc turned := length(words) == 4 and words[0] == "!"
+    if turned {
+        t.at := 1
+    }
+    try {
+        alloc value := test_or(t) != turned
+        if t.at < length(words) {
+            raise(f"test\x01{words[t.at]} is not expected")
+        }
+        return value ? 0 : 1
+    } except err {
+        alloc from := str_find(err, "test\x01")
+        return wrong(sh, argv, from < 0 ? err : err[from + 5:])
+    }
+}
+
+# --- variables -------------------------------------------------------------------
+
+# A text as a word that a shell reads back as the same text.
+proc quote(text) {
+    alloc parts := expand.cut(text, "'")
+    return "'" + list_join(parts, "'\"'\"'") + "'"
+}
+
+# export and readonly: `table` is the dict of the names that are.
+proc mark(sh, argv, table) {
+    alloc i := 1
+    if length(argv) > 1 and (argv[1] == "-p" or argv[1] == "--") {
+        i := 2
+    }
+    if i >= length(argv) {
+        load_environment(sh)
+        alloc out := []
+        for name in list.sort(dict_keys(table)) {
+            alloc value := expand.get(sh, name)
+            append(out, argv[0] + " " + name + (value == none ? "" : "=" + quote(value)) + "\n")
+        }
+        return say(sh, list_join(out, ""))
+    }
+    loop i < length(argv) {
+        alloc word := argv[i]
+        alloc eq := str_find(word, "=")
+        alloc name := eq < 0 ? word : word[:eq]
+        if not syntax.is_name(name) {
+            sh.jump := ""
+            expand.fail(sh, f"{argv[0]}: {name}: not a name for a variable")
+            return 2
+        }
+        if eq >= 0 {
+            if not expand.set(sh, name, word[eq + 1:]) {
+                return 2
+            }
+        } else {
+            expand.get(sh, name)
+        }
+        table[name] := true
+        i += 1
+    }
+    return 0
+}
+
+proc export(sh, argv) {
+    return mark(sh, argv, sh.exported)
+}
+
+proc readonly(sh, argv) {
+    return mark(sh, argv, sh.fixed)
+}
+
+proc unset(sh, argv) {
+    alloc i := 1
+    alloc functions := false
+    alloc variables := false
+    loop i < length(argv) and length(argv[i]) > 1 and argv[i][0] == "-" {
+        functions := functions or argv[i] == "-f"
+        variables := variables or argv[i] == "-v"
+        i += 1
+    }
+    loop i < length(argv) {
+        if functions {
+            dict_delete(sh.functions, argv[i])
+        } elif variables or has_key(sh.vars, argv[i]) or not has_key(sh.functions, argv[i]) {
+            if not expand.unset(sh, argv[i]) {
+                return 2
+            }
+        } else {
+            dict_delete(sh.functions, argv[i])
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Make sure that sh.vars has everything the shell was started with. The
+# language can only look for one name at a time, so ask the system.
+proc load_environment(sh) {
+    try {
+        alloc h := file_open("/proc/self/environ", "rb")
+        alloc text := bytes_to_string(file_read(h))
+        file_close(h)
+        for one in expand.cut(text, "\0") {
+            alloc eq := str_find(one, "=")
+            if eq > 0 and syntax.is_name(one[:eq]) and one[:min_of(eq, 9)] != "OMG_SHELL" {
+                expand.get(sh, one[:eq])
+            }
+        }
+    } except { }
+}
+
+proc min_of(a, b) {
+    return a < b ? a : b
+}
+
+proc list_variables(sh) {
+    load_environment(sh)
+    alloc out := []
+    for name in list.sort(dict_keys(sh.vars)) {
+        append(out, f"{name}={quote(sh.vars[name])}\n")
+    }
+    return say(sh, list_join(out, ""))
+}
+
+alloc LONG_OPTIONS := {
+    allexport: "a", errexit: "e", ignoreeof: "I", monitor: "m", noclobber: "C", noexec: "n",
+    noglob: "f", notify: "b", nounset: "u", verbose: "v", xtrace: "x"
+}
+
+proc set_builtin(sh, argv) {
+    if length(argv) == 1 {
+        return list_variables(sh)
+    }
+    alloc rest := set_options(sh, argv, 1)
+    if rest == none {
+        return 2
+    }
+    if rest >= 0 {
+        sh.params := argv[rest:]
+        sh.option_at := 0
+    }
+    return 0
+}
+
+# Options such as -eu and +x from place i on. Returns where they end, -1
+# when nothing follows them, or none after a mistake.
+proc set_options(sh, argv, i) {
+    loop i < length(argv) {
+        alloc word := argv[i]
+        if word == "--" {
+            return i + 1
+        }
+        if word == "-" {
+            sh.opts.x := false
+            sh.opts.v := false
+            return i + 1 < length(argv) ? i + 1 : -1
+        }
+        if length(word) < 2 or not (word[0] in "+-") {
+            return i
+        }
+        alloc on := word[0] == "-"
+        i += 1
+        for letter in word[1:] {
+            if letter == "o" {
+                if i == length(argv) {
+                    list_options(sh, on)
+                    return -1
+                }
+                if not has_key(LONG_OPTIONS, argv[i]) {
+                    expand.fail(sh, f"set: there is no option {argv[i]}")
+                    return none
+                }
+                sh.opts[LONG_OPTIONS[argv[i]]] := on
+                i += 1
+            } elif has_key(sh.opts, letter) and letter != "i" {
+                sh.opts[letter] := on
+            } else {
+                expand.fail(sh, f"set: there is no option -{letter}")
+                return none
+            }
+        }
+    }
+    return -1
+}
+
+proc list_options(sh, readable) {
+    alloc out := []
+    for name, letter in LONG_OPTIONS {
+        alloc on := has_key(sh.opts, letter) and sh.opts[letter]
+        if readable {
+            append(out, (name + "                ")[:16] + (on ? "on" : "off") + "\n")
+        } else {
+            append(out, f"set {on ? "-o" : "+o"} {name}\n")
+        }
+    }
+    say(sh, list_join(out, ""))
+}
+
+proc shift(sh, argv) {
+    alloc n := 1
+    if length(argv) > 1 {
+        if not syntax.is_number(argv[1]) or length(argv[1]) > 9 {
+            expand.fail(sh, f"shift: {argv[1]}: a number is expected")
+            return 2
+        }
+        n := int(argv[1])
+    }
+    if n > length(sh.params) {
+        expand.fail(sh, "shift: there are not so many parameters")
+        return 2
+    }
+    sh.params := sh.params[n:]
+    return 0
+}
+
+proc local(sh, argv) {
+    if sh.calls == 0 or length(sh.locals) == 0 {
+        expand.fail(sh, "local: only in a function")
+        return 2
+    }
+    alloc saved := sh.locals[length(sh.locals) - 1]
+    for word in argv[1:] {
+        alloc eq := str_find(word, "=")
+        alloc name := eq < 0 ? word : word[:eq]
+        if not syntax.is_name(name) {
+            expand.fail(sh, f"local: {name}: not a name for a variable")
+            return 2
+        }
+        if not has_key(saved, name) {
+            alloc value := expand.get(sh, name)
+            saved[name] := [value, has_key(sh.exported, name)]
+        }
+        if eq >= 0 and not expand.set(sh, name, word[eq + 1:]) {
+            return 2
+        }
+    }
+    return 0
+}
+
+proc restore_locals(sh, saved) {
+    for name, old in saved {
+        if old[0] == none {
+            dict_delete(sh.vars, name)
+            sh.gone[name] := true
+        } else {
+            sh.vars[name] := old[0]
+        }
+        if old[1] {
+            sh.exported[name] := true
+        } else {
+            dict_delete(sh.exported, name)
+        }
+    }
+}
+
+# --- read ------------------------------------------------------------------------
+
+proc read(sh, argv) {
+    alloc i := 1
+    alloc raw := false
+    loop i < length(argv) and length(argv[i]) > 1 and argv[i][0] == "-" {
+        alloc word := argv[i]
+        i += 1
+        if word == "--" {
+            break
+        }
+        if word == "-r" {
+            raw := true
+        } elif word[:2] == "-p" or word == "-rp" {
+            alloc prompt := word[2:]
+            if word == "-rp" or prompt == "" {
+                raw := raw or word == "-rp"
+                prompt := i < length(argv) ? argv[i] : ""
+                i += 1
+            }
+            streams.write(sh.fds[2], prompt)
+        } else {
+            return wrong(sh, argv, f"there is no option {word}")
+        }
+    }
+    alloc names := argv[i:]
+    if length(names) == 0 {
+        return wrong(sh, argv, "the name of a variable is missing")
+    }
+    for name in names {
+        if not syntax.is_name(name) {
+            return wrong(sh, argv, f"{name}: not a name for a variable")
+        }
+    }
+    # The bytes of a line; `kept` marks those that came after a backslash,
+    # which never separate.
+    alloc line := to_bytes([])
+    alloc kept := to_bytes([])
+    alloc status := 0
+    alloc e := sh.fds[0]
+    loop true {
+        alloc c := streams.read_byte(e)
+        if c < 0 {
+            status := 1
+            if c == -2 {
+                return wrong(sh, argv, "cannot read")
+            }
+            break
+        }
+        if c == 10 {
+            break
+        }
+        if c == 0 {
+            continue
+        }
+        if c == 92 and not raw {
+            c := streams.read_byte(e)
+            if c < 0 {
+                status := 1
+                break
+            }
+            if c != 10 {
+                append(line, c)
+                append(kept, 1)
+            }
+            continue
+        }
+        append(line, c)
+        append(kept, 0)
+    }
+    alloc values := split_line(sh, line, kept, length(names))
+    for k, name in names {
+        if not expand.set(sh, name, values[k]) {
+            return 2
+        }
+    }
+    return status
+}
+
+# Cut a line into n texts at the characters of IFS. The last one takes
+# all that is left.
+proc split_line(sh, line, kept, n) {
+    alloc table := expand.split_table(sh)
+    alloc size := length(line)
+
+    proc kind(i) {
+        return i < size and kept[i] == 0 ? table[line[i]] : 0
+    }
+
+    # After the separator that starts at i.
+    proc skip(i) {
+        loop kind(i) == 1 {
+            i += 1
+        }
+        if kind(i) == 2 {
+            i += 1
+            loop kind(i) == 1 {
+                i += 1
+            }
+        }
+        return i
+    }
+
+    alloc out := []
+    alloc i := 0
+    loop kind(i) == 1 {
+        i += 1
+    }
+    loop length(out) < n {
+        alloc from := i
+        loop i < size and kind(i) == 0 {
+            i += 1
+        }
+        alloc to := i
+        i := skip(i)
+        if length(out) == n - 1 and i < size {
+            # More than one field is left: keep them as they are.
+            to := size
+            loop to > from and kind(to - 1) == 1 {
+                to -= 1
+            }
+        }
+        append(out, bytes_to_string(line[from:to]))
+    }
+    return out
+}
+
+# --- getopts -----------------------------------------------------------------------
+
+proc getopts(sh, argv) {
+    if length(argv) < 3 {
+        return wrong(sh, argv, "usage: getopts letters name [arguments]")
+    }
+    alloc letters := argv[1]
+    alloc quiet := letters != "" and letters[0] == ":"
+    alloc words := length(argv) > 3 ? argv[3:] : sh.params
+    alloc index := arith.plain_number(expand.get_or(sh, "OPTIND", "1")) ?? 1
+    if index < 1 {
+        index := 1
+    }
+
+    proc finish(letter, value, status) {
+        alloc place := sh.option_at
+        expand.set(sh, "OPTIND", "" + index)
+        sh.option_at := place
+        if value == none {
+            expand.unset(sh, "OPTARG")
+        } else {
+            expand.set(sh, "OPTARG", value)
+        }
+        return expand.set(sh, argv[2], letter) ? status : 2
+    }
+
+    if sh.option_at == 0 {
+        alloc word := index <= length(words) ? words[index - 1] : ""
+        if length(word) < 2 or word[0] != "-" {
+            return finish("?", none, 1)
+        }
+        if word == "--" {
+            index += 1
+            return finish("?", none, 1)
+        }
+        sh.option_at := 1
+    }
+    alloc word := index <= length(words) ? words[index - 1] : ""
+    if sh.option_at >= length(word) {
+        sh.option_at := 0
+        return finish("?", none, 1)
+    }
+    alloc letter := word[sh.option_at]
+    sh.option_at += 1
+    if sh.option_at == length(word) {
+        index += 1
+        sh.option_at := 0
+    }
+    alloc at := letter == ":" ? -1 : str_find(letters, letter)
+    if at < 0 {
+        if quiet {
+            return finish("?", letter, 0)
+        }
+        expand.complain(sh, f"there is no option -{letter}")
+        return finish("?", none, 0)
+    }
+    if at + 1 < length(letters) and letters[at + 1] == ":" {
+        if sh.option_at > 0 {
+            alloc value := word[sh.option_at:]
+            sh.option_at := 0
+            index += 1
+            return finish(letter, value, 0)
+        }
+        if index > length(words) {
+            if quiet {
+                return finish(":", letter, 0)
+            }
+            expand.complain(sh, f"-{letter} needs an argument")
+            return finish("?", none, 0)
+        }
+        index += 1
+        return finish(letter, words[index - 2], 0)
+    }
+    return finish(letter, none, 0)
+}
+
+# --- places ------------------------------------------------------------------------
+
+proc pwd(sh, argv) {
+    if length(argv) > 1 and argv[1] == "-P" {
+        alloc real := real_dir(sh)
+        if real != none {
+            return say(sh, real + "\n")
+        }
+    }
+    return say(sh, sh.dir + "\n")
+}
+
+# The directory without symbolic links, which the program pwd can tell.
+proc real_dir(sh) {
+    try {
+        alloc p := process_start(["pwd", "-P"], {stdout: "pipe", dir: sh.dir})
+        alloc text := streams.read_all(p.stdout)
+        tcp_close(p.stdout)
+        if process_wait(p.process, -1) == 0 and length(text) > 1 {
+            return text[:length(text) - 1]
+        }
+    } except { }
+    return none
+}
+
+proc cd(sh, argv) {
+    alloc i := 1
+    alloc real := false
+    loop i < length(argv) and (argv[i] == "-L" or argv[i] == "-P" or argv[i] == "--") {
+        real := argv[i] == "-P" or (real and argv[i] == "--")
+        i += 1
+    }
+    alloc to := i < length(argv) ? argv[i] : expand.get(sh, "HOME")
+    alloc tell := false
+    if to == none {
+        return wrong(sh, argv, "HOME is not set")
+    }
+    if to == "-" {
+        to := expand.get(sh, "OLDPWD")
+        if to == none {
+            return wrong(sh, argv, "OLDPWD is not set")
+        }
+        tell := true
+    } elif to != "" and to[0] != "/" and to[0] != "." {
+        for base in expand.cut(expand.get_or(sh, "CDPATH", ""), ":") {
+            if base != "" and is_dir(pattern.place(at(sh, base), to)) {
+                to := pattern.place(at(sh, base), to)
+                tell := true
+                break
+            }
+        }
+    }
+    alloc full := path.normalize(at(sh, to))
+    if not is_dir(full) {
+        return wrong(sh, argv, f"{to}: " + (file_exists(full) ? "not a directory" : "no such directory"))
+    }
+    if not can_enter(full) {
+        return wrong(sh, argv, f"{to}: Permission denied")
+    }
+    expand.set(sh, "OLDPWD", sh.dir)
+    sh.dir := full
+    if real {
+        sh.dir := real_dir(sh) ?? full
+    }
+    expand.set(sh, "PWD", sh.dir)
+    if sh.jump != "" {
+        return 2
+    }
+    return tell ? say(sh, sh.dir + "\n") : 0
+}
+
+# Only starting something there shows it. A directory that can be listed
+# is taken without that.
+proc can_enter(dir) {
+    try {
+        read_dir(dir)
+        return true
+    } except { }
+    try {
+        alloc p := process_start(["true"], {dir: dir})
+        process_wait(p.process, -1)
+        return true
+    } except err {
+        return not ("cannot enter" in err)
+    }
+}
+
+# The file that a command's name stands for, or none.
+proc find_command(sh, name) {
+    if name == "" {
+        return none
+    }
+    if "/" in name {
+        alloc file := at(sh, name)
+        return file_exists(file) and not is_dir(file) ? name : none
+    }
+    alloc path := expand.get_or(sh, "PATH", "/usr/local/bin:/usr/bin:/bin")
+    for dir in expand.cut(path, ":") {
+        alloc file := pattern.place(dir == "" ? "." : dir, name)
+        alloc full := at(sh, file)
+        if file_exists(full) and not is_dir(full) and can_run(sh, full) {
+            return file
+        }
+    }
+    return none
+}
+
+# --- aliases -------------------------------------------------------------------------
+
+proc alias(sh, argv) {
+    if length(argv) == 1 {
+        for name in list.sort(dict_keys(sh.aliases)) {
+            say(sh, f"{name}={quote(sh.aliases[name])}\n")
+        }
+        return 0
+    }
+    alloc status := 0
+    for word in argv[1:] {
+        alloc eq := str_find(word, "=")
+        if eq > 0 {
+            sh.aliases[word[:eq]] := word[eq + 1:]
+        } elif has_key(sh.aliases, word) {
+            say(sh, f"{word}={quote(sh.aliases[word])}\n")
+        } else {
+            wrong(sh, argv, f"{word}: not found")
+            status := 1
+        }
+    }
+    return status
+}
+
+proc unalias(sh, argv) {
+    alloc status := 0
+    for word in argv[1:] {
+        if word == "-a" {
+            for name in dict_keys(sh.aliases) {
+                dict_delete(sh.aliases, name)
+            }
+        } elif not dict_delete(sh.aliases, word) {
+            wrong(sh, argv, f"{word}: not found")
+            status := 1
+        }
+    }
+    return status
+}
+
+# --- traps -----------------------------------------------------------------------------
+
+alloc SIGNALS := {
+    "0": "EXIT", "1": "HUP", "2": "INT", "3": "QUIT", "6": "ABRT", "9": "KILL", "10": "USR1",
+    "12": "USR2", "13": "PIPE", "14": "ALRM", "15": "TERM", "17": "CHLD", "18": "CONT",
+    "19": "STOP", "20": "TSTP", "21": "TTIN", "22": "TTOU"
+}
+
+# The name of a signal given as a name or a number, or none.
+proc signal_name(text) {
+    if has_key(SIGNALS, text) {
+        return SIGNALS[text]
+    }
+    alloc name := length(text) > 3 and text[:3] == "SIG" ? text[3:] : text
+    for number, one in SIGNALS {
+        if one == name {
+            return name
+        }
+    }
+    return none
+}
+
+proc signal_number(name) {
+    for number, one in SIGNALS {
+        if one == name {
+            return int(number)
+        }
+    }
+    return 0
+}
+
+proc trap(sh, argv) {
+    alloc words := argv[1:]
+    if length(words) > 0 and words[0] == "--" {
+        words := words[1:]
+    }
+    if length(words) == 0 {
+        for name, text in sh.traps {
+            say(sh, f"trap -- {quote(text)} {name}\n")
+        }
+        return 0
+    }
+    alloc text := words[0]
+    alloc drop := text == "-"
+    if length(words) == 1 or syntax.is_number(text) {
+        drop := true
+        words := ["-", *words]
+    }
+    alloc status := 0
+    for word in words[1:] {
+        alloc name := signal_name(word)
+        if name == none {
+            wrong(sh, argv, f"{word}: no such signal")
+            status := 1
+        } elif drop {
+            dict_delete(sh.traps, name)
+        } else {
+            sh.traps[name] := text
+            if name == "INT" or name == "TERM" {
+                if not sh.watch {
+                    # From now on they are counted.
+                    sh.watch := true
+                    sh.signals := interrupted()
+                }
+            }
+        }
+    }
+    return status
+}

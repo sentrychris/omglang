@@ -1,0 +1,640 @@
+;;;omg
+
+# tools/shell/line.omg: typing a line at a terminal
+#
+#   alloc ed := line.editor(history, complete, write)
+#   alloc text := line.read(ed, prompt)
+#
+# read gives the line without its newline, none when the input ended
+# (Ctrl-D, or the terminal went away), or raises "interrupt\x01" after
+# Ctrl-C. `history` is a list of texts, the oldest first. complete(text,
+# place) is asked at Tab; see complete.omg for what it returns. write(text)
+# puts text on the terminal.
+#
+# The line is drawn anew after each key, as rows of the width that the
+# terminal has. It can hold newlines, which come from pasted text and from
+# the history.
+
+import "syntax.omg" as syntax
+import "streams.omg" as streams
+
+alloc INTERRUPT := "interrupt\x01"
+
+proc editor(history, complete, write) {
+    alloc h := none
+    try {
+        h := file_open("/dev/stdin", "rb")
+    } except { }
+    return {
+        history: history, complete: complete, write: write,
+        input: h, ready: [],           # bytes that came but were not used
+        next: 0,
+        width: 80, asks: true,         # does the terminal say where it is?
+        text: [], at: 0,               # the characters, and the cursor
+        prompt: "", prompt_width: 0,
+        row: 0,                        # of the cursor, below the prompt's first row
+        cut: [],                       # what Ctrl-Y puts back
+        place: 0, saved: [],           # in the history
+        tabs: 0
+    }
+}
+
+# --- input -----------------------------------------------------------------------
+
+# Wait for bytes for up to `ms` (-1: for ever). False when none came.
+proc more_bytes(ed, ms) {
+    if ed.next < length(ed.ready) {
+        return true
+    }
+    ed.ready := []
+    ed.next := 0
+    if ed.input == none {
+        return false
+    }
+    try {
+        alloc [readable, _w] := tcp_poll([ed.input], [], ms)
+        if length(readable) == 0 {
+            return false
+        }
+        # One at a time: what follows an Enter is for the command that the
+        # line starts.
+        ed.ready := tcp_read(ed.input, 1)
+    } except { }
+    return length(ed.ready) > 0
+}
+
+# The next byte, or -1.
+proc byte(ed, ms) {
+    if not more_bytes(ed, ms) {
+        return -1
+    }
+    ed.next += 1
+    return ed.ready[ed.next - 1]
+}
+
+# One key: [kind, text]. The kind is "text", "end" when the input ended,
+# "ctrl" with a letter, "alt" with a character, or "key" with the end of
+# the sequence that the terminal sent, such as "A" for up.
+proc key(ed) {
+    alloc c := byte(ed, -1)
+    if c < 0 {
+        return ["end", ""]
+    }
+    if c == 27 {
+        # A lone Esc is not followed by anything at once.
+        c := byte(ed, 50)
+        if c < 0 {
+            return ["key", "Esc"]
+        }
+        if c != 91 and c != 79 {
+            return c < 32 or c == 127 ? ["alt", chr(c == 127 ? 8 : c)] : ["alt", chr(c)]
+        }
+        alloc out := []
+        loop length(out) < 16 {
+            c := byte(ed, 50)
+            if c < 0 {
+                break
+            }
+            append(out, chr(c))
+            if c >= 64 and c <= 126 {
+                break
+            }
+        }
+        return ["key", list_join(out, "")]
+    }
+    if c == 127 {
+        return ["ctrl", "H"]
+    }
+    if c < 32 {
+        return ["ctrl", chr(c + 64)]
+    }
+    alloc bytes := to_bytes([c])
+    alloc n := c >= 240 ? 3 : (c >= 224 ? 2 : (c >= 192 ? 1 : 0))
+    loop n > 0 {
+        c := byte(ed, 50)
+        if c < 0 {
+            break
+        }
+        append(bytes, c)
+        n -= 1
+    }
+    return ["text", bytes_to_string(bytes)]
+}
+
+# --- drawing -----------------------------------------------------------------------
+
+# How many columns a character takes.
+proc width_of(c) {
+    if length(string_bytes(c)) < 3 {
+        # Accents that go on the character before them.
+        return c >= "\u0300" and c <= "\u036f" ? 0 : (c < " " or c == "\x7f" ? 2 : 1)
+    }
+    alloc n := ascii(c)
+    if n == 0x200b or n == 0x200d or (n >= 0xfe00 and n <= 0xfe0f) or (n >= 0x20d0 and n <= 0x20ff) {
+        return 0
+    }
+    if (n >= 0x1100 and n <= 0x115f) or (n >= 0x2e80 and n <= 0xa4cf) or (n >= 0xac00 and n <= 0xd7a3) or (n >= 0xf900 and n <= 0xfaff) or (n >= 0xfe30 and n <= 0xfe6f) or (n >= 0xff00 and n <= 0xff60) or (n >= 0xffe0 and n <= 0xffe6) or (n >= 0x1f300 and n <= 0x1faff) or (n >= 0x20000 and n <= 0x3fffd) {
+        return 2
+    }
+    return 1
+}
+
+proc shown(c) {
+    if c < " " {
+        return "^" + chr(ascii(c) + 64)
+    }
+    return c == "\x7f" ? "^?" : c
+}
+
+# The width of a prompt: what ESC [ ... letter does takes no room.
+proc prompt_width(text) {
+    alloc cs := syntax.chars(text)
+    alloc n := 0
+    alloc i := 0
+    loop i < length(cs) {
+        if cs[i] == "\x1b" and i + 1 < length(cs) and cs[i + 1] == "[" {
+            i += 2
+            loop i < length(cs) and not (cs[i] >= "@" and cs[i] <= "~") {
+                i += 1
+            }
+        } elif cs[i] == "\n" {
+            n := 0
+        } elif cs[i] >= " " {
+            n += width_of(cs[i])
+        }
+        i += 1
+    }
+    return n
+}
+
+# Where the cursor is after the first n characters: [row, column].
+proc position(ed, n) {
+    alloc row := ed.prompt_width // ed.width
+    alloc col := ed.prompt_width % ed.width
+    for i in 0..n {
+        alloc c := ed.text[i]
+        if c == "\n" {
+            row += 1
+            col := 0
+        } else {
+            alloc w := width_of(c)
+            if col + w > ed.width {
+                row += 1
+                col := 0
+            }
+            col += w
+            if col == ed.width {
+                row += 1
+                col := 0
+            }
+        }
+    }
+    return [row, col]
+}
+
+proc draw(ed) {
+    alloc out := []
+    if ed.row > 0 {
+        append(out, f"\x1b[{ed.row}A")
+    }
+    append(out, "\r")
+    append(out, ed.prompt)
+    for c in ed.text {
+        append(out, c == "\n" ? "\x1b[K\r\n" : shown(c))
+    }
+    alloc [last_row, last_col] := position(ed, length(ed.text))
+    if last_col == 0 and last_row > 0 and (length(ed.text) == 0 or ed.text[length(ed.text) - 1] != "\n") {
+        append(out, " \r")             # the terminal waits at the edge
+    }
+    append(out, "\x1b[J")
+    alloc [row, col] := position(ed, ed.at)
+    if last_row > row {
+        append(out, f"\x1b[{last_row - row}A")
+    }
+    append(out, "\r")
+    if col > 0 {
+        append(out, f"\x1b[{col}C")
+    }
+    ed.row := row
+    ed.write(list_join(out, ""))
+}
+
+# Go below the text, for what is printed next.
+proc leave(ed) {
+    alloc last := position(ed, length(ed.text))[0]
+    alloc out := last > ed.row ? f"\x1b[{last - ed.row}B" : ""
+    ed.row := 0
+    ed.write(out + "\r\n")
+}
+
+# Ask the terminal for its width, and whether the cursor is at the start
+# of a row. What was typed meanwhile stays in `ready`.
+proc look_at_terminal(ed) {
+    if not ed.asks {
+        return none
+    }
+    ed.write("\x1b[6n\x1b[999C\x1b[6n\r")
+    alloc got := []
+    alloc answers := []
+    alloc until := time_ms() + 300
+    loop length(answers) < 2 {
+        alloc c := byte(ed, until - time_ms() > 0 ? until - time_ms() : 0)
+        if c < 0 {
+            break
+        }
+        append(got, c)
+        if c == 82 {                   # R: ESC [ row ; column R
+            alloc i := length(got) - 2
+            loop i >= 0 and ((got[i] >= 48 and got[i] <= 59) and got[i] != 58) {
+                i -= 1
+            }
+            if i > 0 and got[i] == 91 and got[i - 1] == 27 {
+                alloc text := bytes_to_string(to_bytes(got[i + 1:length(got) - 1]))
+                alloc semi := str_find(text, ";")
+                if semi > 0 {
+                    append(answers, int(text[semi + 1:]))
+                    got := got[:i - 1]
+                }
+            }
+        }
+    }
+    ed.ready := [*got, *ed.ready[ed.next:]]
+    ed.next := 0
+    if length(answers) < 2 {
+        ed.asks := false
+        alloc columns := env_get("COLUMNS")
+        if columns != none and syntax.is_number(columns) and length(columns) < 5 and int(columns) > 9 {
+            ed.width := int(columns)
+        }
+        ed.write("\r")
+        return none
+    }
+    ed.width := answers[1] > 9 ? answers[1] : 10
+    if answers[0] > 1 {
+        # The last output did not end its line. Say so, and end it.
+        ed.write(f"\x1b[{answers[0] - 1}C\x1b[7m%\x1b[0m\r\n")
+    }
+}
+
+# --- editing -------------------------------------------------------------------------
+
+proc insert(ed, cs) {
+    ed.text := [*ed.text[:ed.at], *cs, *ed.text[ed.at:]]
+    ed.at += length(cs)
+}
+
+proc remove(ed, a, b, keep) {
+    if a < b {
+        if keep {
+            ed.cut := ed.text[a:b]
+        }
+        ed.text := [*ed.text[:a], *ed.text[b:]]
+        ed.at := a
+    }
+}
+
+proc is_word(c) {
+    return syntax.is_name_char(c) or length(string_bytes(c)) > 1
+}
+
+proc word_left(ed) {
+    alloc i := ed.at
+    loop i > 0 and not is_word(ed.text[i - 1]) {
+        i -= 1
+    }
+    loop i > 0 and is_word(ed.text[i - 1]) {
+        i -= 1
+    }
+    return i
+}
+
+proc word_right(ed) {
+    alloc i := ed.at
+    loop i < length(ed.text) and not is_word(ed.text[i]) {
+        i += 1
+    }
+    loop i < length(ed.text) and is_word(ed.text[i]) {
+        i += 1
+    }
+    return i
+}
+
+proc go_in_history(ed, step) {
+    alloc to := ed.place + step
+    if to < 0 or to > length(ed.history) {
+        return none
+    }
+    if ed.place == length(ed.history) {
+        ed.saved := ed.text
+    }
+    ed.place := to
+    ed.text := to == length(ed.history) ? ed.saved : syntax.chars(ed.history[to])
+    ed.at := length(ed.text)
+}
+
+# Ctrl-R: look for a text in the history, from the newest line back.
+# Returns the key that ended the search, for the line to act on, or none.
+proc search(ed) {
+    alloc prompt := ed.prompt
+    alloc width := ed.prompt_width
+    alloc before := [ed.text, ed.at]
+    alloc wanted := ""
+    alloc from := length(ed.history)
+    alloc found := -1
+    alloc result := none
+    loop true {
+        alloc missing := wanted != "" and found < 0
+        ed.prompt := missing ? f"(not found) {wanted}: " : f"(search) {wanted}: "
+        ed.prompt_width := prompt_width(ed.prompt)
+        if found >= 0 {
+            ed.text := syntax.chars(ed.history[found])
+            ed.at := length(ed.text)
+        }
+        draw(ed)
+        alloc k := key(ed)
+        alloc start := from
+        if k[0] == "text" {
+            wanted := wanted + k[1]
+            start := found >= 0 ? found + 1 : from
+        } elif k == ["ctrl", "H"] {
+            wanted := wanted[:length(wanted) > 0 ? length(wanted) - 1 : 0]
+            start := length(ed.history)
+        } elif k == ["ctrl", "R"] {
+            start := found >= 0 ? found : from
+        } else {
+            if k == ["ctrl", "G"] or k == ["ctrl", "C"] {
+                ed.text := before[0]
+                ed.at := before[1]
+            } else {
+                result := k
+            }
+            break
+        }
+        alloc i := start - 1
+        alloc hit := -1
+        loop i >= 0 and wanted != "" {
+            if wanted in ed.history[i] {
+                hit := i
+                break
+            }
+            i -= 1
+        }
+        if hit >= 0 or k[1] != "R" {
+            found := hit
+        }
+    }
+    if found >= 0 and result != none {
+        ed.place := found
+    }
+    # Clear the rows of the search before the prompt comes back.
+    ed.prompt := prompt
+    ed.prompt_width := width
+    return result
+}
+
+# Text that was pasted ends with ESC [ 201 ~.
+proc read_paste(ed) {
+    alloc bytes := to_bytes([])
+    alloc end := [27, 91, 50, 48, 49, 126]
+    loop true {
+        alloc c := byte(ed, 1000)
+        if c < 0 {
+            break
+        }
+        append(bytes, c)
+        alloc n := length(bytes)
+        if c == 126 and n >= 6 and bytes[n - 6:] == end {
+            list_truncate(bytes, n - 6)
+            break
+        }
+    }
+    alloc out := []
+    for c in syntax.chars(bytes_to_string(bytes)) {
+        if c == "\r" {
+            append(out, "\n")
+        } elif c >= " " or c == "\n" or c == "\t" {
+            append(out, c)
+        }
+    }
+    # The newline after the last line would only be in the way.
+    if length(out) > 0 and out[length(out) - 1] == "\n" {
+        list_pop(out)
+    }
+    insert(ed, out)
+}
+
+proc common_start(items) {
+    alloc first := syntax.chars(items[0].text)
+    alloc n := length(first)
+    for item in items {
+        alloc cs := syntax.chars(item.text)
+        alloc i := 0
+        loop i < n and i < length(cs) and cs[i] == first[i] {
+            i += 1
+        }
+        n := i
+    }
+    return first[:n]
+}
+
+# The names of all choices in columns, below the line.
+proc list_choices(ed, items) {
+    alloc widest := 0
+    for item in items {
+        alloc w := prompt_width(item.shown)
+        widest := w > widest ? w : widest
+    }
+    widest += 2
+    alloc columns := ed.width // widest
+    columns := columns < 1 ? 1 : columns
+    alloc rows := (length(items) + columns - 1) // columns
+    alloc most := 40
+    alloc out := []
+    for r in 0..(rows < most ? rows : most) {
+        for c in 0..columns {
+            alloc i := c * rows + r
+            if i < length(items) {
+                alloc name := items[i].shown
+                append(out, name)
+                if c < columns - 1 {
+                    append(out, list_join(list_repeat(" ", widest - prompt_width(name)), ""))
+                }
+            }
+        }
+        append(out, "\r\n")
+    }
+    if rows > most {
+        append(out, f"... {length(items)} in all\r\n")
+    }
+    draw(ed)
+    leave(ed)
+    ed.write(list_join(out, ""))
+}
+
+# Tab: put in what is certain; the second time in a row, show the choices.
+proc complete(ed) {
+    alloc ask := ed.complete
+    alloc got := ask(list_join(ed.text, ""), ed.at)
+    alloc items := got.items
+    if length(items) == 0 {
+        ed.write("\x07")
+        return none
+    }
+    alloc start := common_start(items)
+    alloc before := ed.text[got.from:ed.at]
+    if length(items) == 1 {
+        start := [*start, *syntax.chars(items[0].end)]
+    }
+    if start != before and length(start) >= length(before) {
+        remove(ed, got.from, ed.at, false)
+        ed.at := got.from
+        insert(ed, start)
+        ed.tabs := 0
+    } elif ed.tabs > 1 {
+        list_choices(ed, items)
+        ed.tabs := 0
+    } else {
+        ed.write("\x07")
+    }
+}
+
+# --- a line ---------------------------------------------------------------------------
+
+proc read(ed, prompt) {
+    look_at_terminal(ed)
+    # Rows of the prompt above its last one are printed once.
+    alloc cut := 0
+    loop str_find(prompt, "\n", cut) >= 0 {
+        cut := str_find(prompt, "\n", cut) + 1
+    }
+    alloc out := "\x1b[?2004h"
+    for c in syntax.chars(prompt[:cut]) {
+        out := out + (c == "\n" ? "\r\n" : c)
+    }
+    ed.write(out)
+    ed.prompt := prompt[cut:]
+    ed.prompt_width := prompt_width(ed.prompt)
+    ed.text := []
+    ed.at := 0
+    ed.row := 0
+    ed.place := length(ed.history)
+    ed.saved := []
+    ed.tabs := 0
+    draw(ed)
+    alloc k := none
+    loop true {
+        k := k == none ? key(ed) : k
+        alloc again := none
+        alloc tabs := ed.tabs
+        alloc [kind, name] := k
+        if kind == "text" {
+            insert(ed, [name])
+        } elif kind == "end" {
+            finish(ed)
+            return none
+        } elif kind == "ctrl" {
+            match name {
+                case "M", "J" {
+                    finish(ed)
+                    return list_join(ed.text, "")
+                }
+                case "C" {
+                    ed.at := length(ed.text)
+                    finish(ed)
+                    raise(INTERRUPT)
+                }
+                case "D" {
+                    if length(ed.text) == 0 {
+                        finish(ed)
+                        return none
+                    }
+                    if ed.at < length(ed.text) {
+                        remove(ed, ed.at, ed.at + 1, false)
+                    }
+                }
+                case "A" { ed.at := 0 }
+                case "E" { ed.at := length(ed.text) }
+                case "B" { ed.at := ed.at > 0 ? ed.at - 1 : 0 }
+                case "F" { ed.at := ed.at < length(ed.text) ? ed.at + 1 : ed.at }
+                case "H" {
+                    if ed.at > 0 {
+                        remove(ed, ed.at - 1, ed.at, false)
+                    }
+                }
+                case "I" {
+                    ed.tabs := tabs + 1
+                    complete(ed)
+                }
+                case "K" {
+                    remove(ed, ed.at, length(ed.text), true)
+                }
+                case "U" { remove(ed, 0, ed.at, true) }
+                case "W" {
+                    alloc i := ed.at
+                    loop i > 0 and ed.text[i - 1] in " \n\t" {
+                        i -= 1
+                    }
+                    loop i > 0 and not (ed.text[i - 1] in " \n\t") {
+                        i -= 1
+                    }
+                    remove(ed, i, ed.at, true)
+                }
+                case "Y" { insert(ed, ed.cut) }
+                case "T" {
+                    alloc i := ed.at == length(ed.text) ? ed.at - 1 : ed.at
+                    if i > 0 {
+                        alloc c := ed.text[i]
+                        ed.text[i] := ed.text[i - 1]
+                        ed.text[i - 1] := c
+                        ed.at := i + 1
+                    }
+                }
+                case "P" { go_in_history(ed, -1) }
+                case "N" { go_in_history(ed, 1) }
+                case "R" { again := search(ed) }
+                case "L" {
+                    ed.write("\x1b[H\x1b[2J")
+                    ed.row := 0
+                }
+            }
+        } elif kind == "alt" {
+            match name {
+                case "b" { ed.at := word_left(ed) }
+                case "f" { ed.at := word_right(ed) }
+                case "d" { remove(ed, ed.at, word_right(ed), true) }
+                case "\x08" { remove(ed, word_left(ed), ed.at, true) }
+            }
+        } else {
+            match name {
+                case "A" { go_in_history(ed, -1) }
+                case "B" { go_in_history(ed, 1) }
+                case "C" { ed.at := ed.at < length(ed.text) ? ed.at + 1 : ed.at }
+                case "D" { ed.at := ed.at > 0 ? ed.at - 1 : 0 }
+                case "H", "1~", "7~" { ed.at := 0 }
+                case "F", "4~", "8~" { ed.at := length(ed.text) }
+                case "1;5D", "1;3D" { ed.at := word_left(ed) }
+                case "1;5C", "1;3C" { ed.at := word_right(ed) }
+                case "3~" {
+                    if ed.at < length(ed.text) {
+                        remove(ed, ed.at, ed.at + 1, false)
+                    }
+                }
+                case "200~" { read_paste(ed) }
+            }
+        }
+        if not (kind == "ctrl" and name == "I") {
+            ed.tabs := 0
+        }
+        # What was typed in one go is drawn once.
+        if again == none and not more_bytes(ed, 0) {
+            draw(ed)
+        }
+        k := again
+    }
+}
+
+proc finish(ed) {
+    draw(ed)
+    leave(ed)
+    ed.write("\x1b[?2004l")
+}

@@ -1,0 +1,408 @@
+;;;omg
+
+# Run scripts in two shells and compare what they print and their exit
+# status.
+#
+#   compare files <reference> <shell> <directory> <file> ...
+#       The scripts in the files; a line -- separates them.
+#   compare random <reference> <second> <shell> <directory> <seed> <count>
+#       Scripts made up from a seed. Where the two references differ from
+#       each other, POSIX leaves the answer open, and so do we.
+#
+# A shell is given as words with blanks between them: "bash --posix". Each
+# script runs in an empty directory below <directory>. The programs `sh`
+# that it starts are the shell itself: <directory>/bin/sh.
+#
+# OMG_SHELL_PATH is put before PATH for all of them.
+
+import "std/files" as files
+
+alloc AT_ONCE := 6
+alloc LIMIT := 20000           # milliseconds for one script
+
+proc cut(text, separator) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc to := str_find(text, separator, from)
+        if to < 0 {
+            append(out, text[from:])
+            return out
+        }
+        append(out, text[from:to])
+        from := to + length(separator)
+    }
+}
+
+# --- running -----------------------------------------------------------------
+
+alloc running := []
+alloc made := 0
+
+# Start a script; call done(text, status) when it has ended.
+proc start(shell, script, dir, ours, done) {
+    made += 1
+    alloc here := f"{dir}/{made}"
+    make_dir(here)
+    alloc path := (env_get("OMG_SHELL_PATH") ?? "") + ":" + env_get("PATH")
+    if ours {
+        path := f"{dir}/bin:" + path
+    }
+    alloc p := process_start([*cut(shell, " "), "-c", script, "sh"], {
+        dir: here, stdin: "null", stdout: "pipe", stderr: "null", group: true,
+        env: {PATH: path, HOME: "/home/u", LC_ALL: "C.UTF-8", ENV: none, OLDPWD: none, PWD: none}
+    })
+    append(running, {p: p, out: [], end: time_ms() + LIMIT, here: here, done: done})
+}
+
+# Look after the running scripts until at most `most` are left.
+proc work(most) {
+    loop length(running) > most {
+        alloc [ready, _w] := tcp_poll([one.p.stdout for one in running], [], 500)
+        for h in ready {
+            for one in running {
+                if one.p.stdout == h {
+                    alloc b := tcp_read(h, 65536)
+                    if length(b) > 0 {
+                        append(one.out, bytes_to_string(b))
+                    } else {
+                        finish(one, "" + process_wait(one.p.process, -1))
+                    }
+                    break
+                }
+            }
+        }
+        for one in running[:] {
+            if time_ms() > one.end {
+                process_stop(one.p.process, true)
+                process_wait(one.p.process, -1)
+                finish(one, "no end")
+            }
+        }
+    }
+}
+
+proc finish(one, status) {
+    tcp_close(one.p.stdout)
+    running := [other for other in running if other.here != one.here]
+    alloc done := one.done
+    done(list_join(one.out, ""), status)
+    files.remove_tree(one.here)
+}
+
+# --- scripts from a file -------------------------------------------------------
+
+alloc good := 0
+alloc wrong := 0
+
+proc tell(script, wanted, got) {
+    wrong += 1
+    if wrong <= 10 {
+        emit f"FAIL:\n{script}\n--- wanted (exit status {wanted[1]})\n{wanted[0]}\n--- got (exit status {got[1]})\n{got[0]}\n---"
+    }
+}
+
+proc compare(script, reference, shell, dir) {
+    alloc first := []
+    proc ended(text, status) {
+        append(first, [text, status])
+    }
+    alloc second := []
+    proc judge() {
+        if length(first) == 1 and length(second) == 1 {
+            if first[0] == second[0] {
+                good += 1
+            } else {
+                tell(script, first[0], second[0])
+            }
+        }
+    }
+    start(reference, script, dir, false, proc(text, status) {
+        ended(text, status)
+        judge()
+    })
+    start(shell, script, dir, true, proc(text, status) {
+        append(second, [text, status])
+        judge()
+    })
+    work(AT_ONCE)
+}
+
+# --- scripts made up -----------------------------------------------------------------
+
+alloc state := 1
+
+proc below(n) {
+    # xorshift, for numbers that are the same everywhere.
+    state := state ^ (state << 13)
+    state := state ^ ((state >> 7) & ((1 << 57) - 1))
+    state := state ^ (state << 17)
+    return ((state >> 11) & 0xffffffff) % n
+}
+
+proc pick(items) {
+    return items[below(length(items))]
+}
+
+alloc VALUES := [
+    "''", "'a b'", "' x  y '", "'a:b::c:'", "'*'", "'/etc/pas*'", "5", "'-3'", "abc", "'a\\\\b'",
+    "'q\"r'", "\"it's\"", "'x\ny'", "é", "'  '", "':'", "'a'", "0", "'[a-c]'", "'foo.tar.gz'",
+    "'~'", "'$a'"
+]
+alloc PATTERNS := [
+    "*", "?", "a*", "*a", "[a-c]", "'*'", "\\*", "*b*", "*.*", ".*", "\"$b\"", "$b", "[!a]", "x?",
+    "' '*", "*' '", "'a'", "\\?", "[[:alpha:]]", "[[:space:]]*"
+]
+
+proc parameter(quoted, d) {
+    alloc v := pick(["a", "b", "c", "x", "u", "1", "2", "3", "@", "*", "#", "?", "u"])
+    alloc plain := not (v in "@*#?")
+    alloc k := below(100)
+    if k < 40 {
+        return below(2) == 0 ? "$" + v : "${" + v + "}"
+    }
+    if k < 50 and plain {
+        return "${#" + v + "}"
+    }
+    if k < 75 {
+        if v in "#?@*" {
+            v := "a"
+        }
+        return "${" + v + pick(["-", ":-", "+", ":+"]) + word(d - 1, true, quoted) + "}"
+    }
+    if k < 95 and plain {
+        return "${" + v + pick(["#", "##", "%", "%%"]) + pick(PATTERNS) + "}"
+    }
+    if v in "abcxu" {
+        return "${" + v + pick(["=", ":="]) + word(d - 1, true, quoted) + "}"
+    }
+    return "$" + v
+}
+
+proc in_quotes(d) {
+    alloc out := "\""
+    for _i in 0..below(4) {
+        alloc k := below(10)
+        if k < 4 {
+            out += pick(["a", "b c", " ", "*", "~", "'", "\\$", "\\\"", "\\\\", "\\a", ":", "}", "é"])
+        } elif k < 8 or d <= 0 {
+            out += parameter(true, d)
+        } elif k < 9 {
+            out += "$(" + command(d - 1) + ")"
+        } else {
+            out += "$((" + sum(d) + "))"
+        }
+    }
+    return out + "\""
+}
+
+proc sum(d) {
+    alloc k := below(100)
+    if d <= 0 or k < 35 {
+        return pick(["1", "2", "0", "7", "x1", "x2", "010", "0x1f", "-3", "$x1", "100"])
+    }
+    if k < 80 {
+        return sum(d - 1) + pick([
+            " + ", " - ", "*", " / ", " % ", "<<", ">>", " < ", " > ", " <= ", "==", " != ", "&", "|",
+            "^", "&&", "||"
+        ]) + sum(d - 1)
+    }
+    if k < 85 {
+        return "(" + sum(d - 1) + ")"
+    }
+    if k < 90 {
+        return pick(["!", "~", "-", "+"]) + " " + sum(d - 1)
+    }
+    if k < 95 {
+        return "(" + sum(d - 1) + "?" + sum(d - 1) + ":" + sum(d - 1) + ")"
+    }
+    return "(x1" + pick(["=", "+=", "-=", "*=", "|="]) + sum(d - 1) + ")"
+}
+
+proc word(d, brace, quoted) {
+    alloc out := ""
+    for _i in 0..=below(3) {
+        alloc k := below(100)
+        if quoted {
+            out += (k < 50 or d <= 0) ? pick(["a", "b c", ":", "*", "x"]) : parameter(true, d)
+        } elif k < 30 {
+            out += pick(["a", "b", "xyz", "1", "-", ":", "é", ".", *(brace ? ["b c", " "] : [])])
+        } elif k < 40 {
+            out += "'" + pick(["a b", "*", "", "$a", "\"", "\\", " "]) + "'"
+        } elif k < 45 {
+            out += pick(["\\ ", "\\*", "\\\\", "\\\"", "\\$"])
+        } elif k < 65 and d > 0 {
+            out += in_quotes(d - 1)
+        } elif k < 90 or d <= 0 {
+            out += d > 0 ? parameter(false, d - 1) : "$a"
+        } elif k < 95 {
+            out += "$(" + command(d - 1) + ")"
+        } else {
+            out += "$((" + sum(d) + "))"
+        }
+    }
+    return out
+}
+
+proc words(d) {
+    return list_join([word(d, false, false) for _i in 0..=below(3)], " ")
+}
+
+proc show(d) {
+    alloc k := below(10)
+    if k < 6 {
+        return "printf '<%s>' " + words(d) + "; echo"
+    }
+    if k < 8 {
+        return "for i in " + words(d) + "; do printf \"[%s]\" \"$i\"; done; echo"
+    }
+    return "set -- " + words(d) + "; echo $#; printf \"(%s)\" \"$@\"; echo"
+}
+
+proc command(d) {
+    alloc k := below(10)
+    if k < 5 {
+        return "printf '%s,' " + word(d < 0 ? 0 : d, false, false)
+    }
+    return pick(["printf \"a\\nb\\n\\n\"", "exit 3", "x1=$((x1+1)); echo $x1", "echo 'p  q' | tr p P", "false"])
+}
+
+proc test(d) {
+    alloc k := below(10)
+    if k < 3 {
+        return "[ " + pick(["\"$a\"", "x", "\"\"", "5"]) + " " + pick(["=", "!="]) + " " + pick(["\"$b\"", "x", "5"]) + " ]"
+    }
+    if k < 5 {
+        return "[ " + pick(["-n", "-z"]) + " \"$" + pick(["a", "b", "c", "x", "u"]) + "\" ]"
+    }
+    if k < 7 {
+        return pick(["true", "false"])
+    }
+    if k < 8 {
+        return "[ ! " + pick(["x", "''", "-n \"$a\""]) + " ]"
+    }
+    if k < 9 {
+        return "[ " + pick(["1", "2", "$#"]) + " " + pick(["-lt", "-ge", "-eq", "-ne"]) + " " + pick(["1", "2", "$#"]) + " ]"
+    }
+    return "case " + word(1, false, false) + " in " + pick(PATTERNS) + ") true;; *) false;; esac"
+}
+
+proc body(d) {
+    return list_join([statement(d) for _i in 0..=below(2)], "; ")
+}
+
+proc statement(d) {
+    alloc k := below(100)
+    if k < 30 or d <= 0 {
+        return show(2)
+    }
+    if k < 40 {
+        return pick(["a", "b", "c", "x", "u"]) + "=" + word(2, false, false)
+    }
+    if k < 45 {
+        return "IFS=" + pick(["':'", "' :'", "''", "'a'", "' '", "','"])
+    }
+    if k < 48 {
+        return "unset " + pick(["IFS", "a", "b", "u"])
+    }
+    if k < 55 {
+        return "if " + test(d) + "; then " + body(d - 1) + "; else " + body(d - 1) + "; fi"
+    }
+    if k < 60 {
+        # Loops in loops count in variables of their own, so that they end.
+        alloc n := "n" + d
+        return f"{n}=0; while [ ${n} -lt 3 ]; do {n}=$(({n}+1)); " + body(d - 1) + pick(["", f"; [ ${n} = 2 ] && break", f"; [ ${n} = 1 ] && continue; echo c${n}"]) + "; done"
+    }
+    if k < 65 {
+        return "f() { " + body(d - 1) + "; " + pick(["return 2", "true", "local a=1", "shift", "return"]) + "; }; f " + word(1, false, false) + " " + word(1, false, false) + "; echo \"f=$? $a\""
+    }
+    if k < 70 {
+        return "(" + body(d - 1) + ")" + pick(["", "; echo $?"])
+    }
+    if k < 75 {
+        return "{ " + body(d - 1) + "; } | " + pick([
+            "cat", "while IFS= read -r l; do echo \"{$l}\"; done", "sort", "{ read a b; echo \"$b|$a\"; }"
+        ])
+    }
+    if k < 80 {
+        return "case " + word(2, false, false) + " in " + pick(PATTERNS) + ") echo 1;; " + pick(PATTERNS) + "|" + pick(PATTERNS) + ") echo 2;; *) echo 3;; esac"
+    }
+    if k < 85 {
+        return "printf '%s\\n' " + word(1, false, false) + " | { read " + pick(["-r ", ""]) + pick(["a", "a b", "a b c"]) + "; echo \"$a|$b|$c\"; }"
+    }
+    if k < 90 {
+        return test(d) + pick([" && ", " || "]) + show(1) + pick(["", " || echo no", " && echo yes"])
+    }
+    if k < 94 {
+        return "cat <<E\n" + pick(["a $a", "\"$b\"", "${a:-x y}", "\\$a \\\\ \\a", "$(echo hi)", "$((1+2))", "it's"]) + "\nE\n:"
+    }
+    if k < 97 {
+        return "eval '" + pick(["a=1; echo $a", "echo \"$a\"", "set -- p q; echo $#", "false"]) + "'; echo $?"
+    }
+    return "set -- " + list_join([pick(VALUES) for _i in 0..below(4)], " ")
+}
+
+proc script() {
+    alloc out := [f"{v}={pick(VALUES)}" for v in ["a", "b", "c", "x"]]
+    append(out, "x1=3 x2=4")
+    append(out, "set -- " + list_join([pick(VALUES) for _i in 0..below(4)], " "))
+    for _i in 0..=below(4) {
+        append(out, statement(2))
+    }
+    append(out, "echo \"end $?\"")
+    return list_join(out, "\n")
+}
+
+proc same(a, b) {
+    # Two mistakes are alike, whatever number they end with.
+    return a[0] == b[0] and (a[1] == b[1] or (a[1] != "0" and b[1] != "0"))
+}
+
+alloc open := 0
+
+proc compare_three(text, reference, other, shell, dir) {
+    alloc got := {}
+    proc judge() {
+        if length(got) == 3 {
+            if same(got.a, got.c) {
+                good += 1
+            } elif same(got.a, got.b) {
+                tell(text, got.a, got.c)
+            } else {
+                open += 1
+            }
+        }
+    }
+    start(reference, text, dir, false, proc(out, status) {
+        got.a := [out, status]
+        judge()
+    })
+    start(other, text, dir, false, proc(out, status) {
+        got.b := [out, status]
+        judge()
+    })
+    start(shell, text, dir, true, proc(out, status) {
+        got.c := [out, status]
+        judge()
+    })
+    work(AT_ONCE)
+}
+
+if args[1] == "files" {
+    for file in args[5:] {
+        alloc text := read_file(file)
+        for one in cut(text[:length(text) - 1], "\n--\n") {
+            compare(one + "\n", args[2], args[3], args[4])
+        }
+    }
+    work(0)
+    emit f"{good} the same, {wrong} different"
+} else {
+    state := int(args[6]) * 7919 + 1
+    for _i in 0..int(args[7]) {
+        compare_three(script(), args[2], args[3], args[4], args[5])
+    }
+    work(0)
+    emit f"{good} the same, {wrong} different, {open} open"
+}
+exit(wrong == 0 ? 0 : 1)
