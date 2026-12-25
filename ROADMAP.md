@@ -99,12 +99,12 @@ These serve every milestone and wait for none.
 
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
-| Correct | Fuzzing and sanitizers in every run | Memory after a caught error (L22) | |
+| Correct | Fuzzing and sanitizers in every run; nothing stays in memory that nobody holds | Memory after a caught error in C builds (L22) | |
 | Helpful | Several errors at once with their lines, a profiler, debug information on Linux | Debug information on Windows (L33) | A language server in OMG that shares the compiler's front end |
-| Safe | Names checked before running | Optional types (L9) | Back ends that use them |
+| Safe | Optional types; names and kinds of values checked before running | Types in the toolchain and `std/` (L37) | |
 | Low level | Raw mode with named layouts | The kernel uses them throughout | One language from kernel to application |
-| Fast | `omg foo.omg` runs machine code; loops keep their variables in registers | What that left over (L29) | More than one core (L11) |
-| Shared | 19 modules | Packages (L16) | |
+| Fast | `omg foo.omg` runs machine code; loops keep their variables in registers; work on all processors | What that left over (L29), smaller programs (L35) | |
+| Shared | 20 modules | Packages (L16) | |
 
 ## Not planned
 
