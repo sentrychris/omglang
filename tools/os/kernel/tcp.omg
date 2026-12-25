@@ -282,20 +282,25 @@ proc tcp_new() {
     if sk == 0 {
         return 0
     }
-    tk_set(sk, TK_MSS, TCP_MSS_DEFAULT)
     tk_set(sk, TK_TX_MOST, TCP_TX_FIRST)
     tk_set(sk, TK_RX_MOST, TCP_RX_FIRST)
+    tk_set(sk, TK_KEEP_IDLE, 7200)
+    tk_set(sk, TK_KEEP_EVERY, 75)
+    tk_set(sk, TK_KEEP_COUNT, 9)
+    tcp_unused(sk)
+    return sk
+}
+
+# What is not 0 in a socket that has not had a connection yet.
+proc tcp_unused(sk) {
+    tk_set(sk, TK_MSS, TCP_MSS_DEFAULT)
     tk_set(sk, TK_RTO, TCP_RTO_FIRST)
     tk_set(sk, TK_RTT_SEQ, -1)
     tk_set(sk, TK_RCV_FIN, -1)
     tk_set(sk, TK_UNDO, -1)
     tk_set(sk, TK_REO_MULT, 1)
     tk_set(sk, TK_REO_ROUND, -1)
-    tk_set(sk, TK_PROBE_END, -1)
-    tk_set(sk, TK_KEEP_IDLE, 7200)
-    tk_set(sk, TK_KEEP_EVERY, 75)
-    tk_set(sk, TK_KEEP_COUNT, 9)
-    return sk
+    return tk_set(sk, TK_PROBE_END, -1)
 }
 
 proc tcp_destroy(sk) {
@@ -1340,6 +1345,7 @@ proc tcp_child(parent) {
     tk_set(sk, TK_PARENT, parent)
     __memcpy(sk + SK_IN_WAIT, parent + SK_IN_WAIT, SK_TOS + 8 - SK_IN_WAIT)
     __memcpy(sk + TK_KEEP_IDLE, parent + TK_KEEP_IDLE, 24)
+    tk_set(sk, SK_OPTIONS, tk(sk, SK_OPTIONS) & (-1 ^ SKO_OUR_PORT))
     tk_set(sk, TK_TX_MOST, tk(parent, TK_TX_MOST))
     tk_set(sk, TK_RX_MOST, tk(parent, TK_RX_MOST))
     tk_set(sk, TK_FIXED, tk(parent, TK_FIXED))
@@ -1655,6 +1661,7 @@ proc tcp_port_used(sk, addr, port) {
 # we have.
 proc stream_bind(sk, addr, port) {
     alloc r := 0
+    alloc asked := port
     net_acquire()
     # At the address of a group it will never be called, but Linux lets it try.
     if tk(sk, SK_LPORT) != 0 or port < 0 or port > 65535 or (addr_is_none(addr) == 0 and addr_is_ours(addr) == 0 and addr_is_many(addr) == 0) {
@@ -1669,6 +1676,7 @@ proc stream_bind(sk, addr, port) {
     }
     if r == 0 {
         addr_copy(sk + SK_LADDR, addr)
+        sk_was_bound(sk, addr, asked)
     }
     net_release()
     return r
@@ -1791,10 +1799,7 @@ proc tcp_take_error(sk) {
 # good as new and can call again.
 proc tcp_call_failed(sk) {
     alloc err := tcp_take_error(sk)
-    if tk(sk, TK_SND_UNA) == tk(sk, TK_ISS) {
-        tk_set(sk, TK_CALLED, 0)
-        tk_set(sk, TK_FIN, 0)
-    }
+    if tk(sk, TK_SND_UNA) == tk(sk, TK_ISS) { stream_leave(sk) }
     if err == 0 {
         return NET_ECONNABORTED             # somebody else has been told why
     }
@@ -2089,16 +2094,59 @@ proc stream_close(sk) {
     return 0
 }
 
+# A socket stops listening: hang up on those that were waiting.
+proc tcp_hang_up(sk) {
+    loop tk(sk, TK_CALLS) != 0 {
+        alloc waits := tk(sk, TK_CALLS)
+        if tk(waits, TK_STATE) >= TS_ESTABLISHED { tcp_reset(waits) }
+        tcp_destroy(waits)
+    }
+    loop tk(sk, TK_CALLERS) != 0 { tcp_destroy(tk(sk, TK_CALLERS)) }
+    return 0
+}
+
+# Forget the connection at once, whatever is on its way (connect with AF_UNSPEC). After
+# that the socket is as good as new, but for what the program has set.
+proc stream_leave(sk) {
+    net_acquire()
+    alloc st := tk(sk, TK_STATE)
+    if st == TS_LISTEN { tcp_hang_up(sk) }
+    if (st >= TS_SYN_RCVD and st <= TS_CLOSE_WAIT) or ((st == TS_CLOSING or st == TS_LAST_ACK) and tk(sk, TK_TX_LEN) != 0) {
+        tcp_reset(sk)
+        tk_set(sk, TK_ERROR, NET_ECONNRESET)
+    } elif st == TS_SYN_SENT {
+        tk_set(sk, TK_ERROR, NET_ECONNRESET)
+    }
+    tk_set(sk, TK_STATE, TS_CLOSED)
+    tcp_rx_drop(sk)
+    tcp_tx_drop(sk)
+    chain_out(sk, SK_CLOCK)
+    sk_forget_way(sk)
+    alloc nodelay := tk(sk, TK_NODELAY)
+    alloc cork := tk(sk, TK_CORK)
+    alloc fixed := tk(sk, TK_FIXED)
+    alloc tx_most := (fixed & 1) != 0 ? tk(sk, TK_TX_MOST) : TCP_TX_FIRST
+    alloc rx_most := (fixed & 2) != 0 ? tk(sk, TK_RX_MOST) : TCP_RX_FIRST
+    # All that tcp.omg has about it. What lies between is of every socket: see SK_SIZE.
+    __memset(sk + TK_DETACHED, 0, SK_IN_FILE - TK_DETACHED)
+    __memset(sk + TK_MORE, 0, 8)
+    __memset(sk + TK_HEARD, 0, TK_KEEP_IDLE - TK_HEARD)
+    __memset(sk + TK_CALLS, 0, SK_NEWS - TK_CALLS)
+    __memset(sk + TK_TX_SIZE, 0, SK_SIZE - TK_TX_SIZE)
+    tk_set(sk, TK_NODELAY, nodelay)
+    tk_set(sk, TK_CORK, cork)
+    tk_set(sk, TK_FIXED, fixed)
+    tk_set(sk, TK_TX_MOST, tx_most)
+    tk_set(sk, TK_RX_MOST, rx_most)
+    tcp_unused(sk)
+    net_event_at(sk)
+    return net_release()
+}
+
 proc tcp_detach(sk) {
     alloc st := tk(sk, TK_STATE)
     if st == TS_LISTEN {
-        # Hang up on those that were waiting.
-        loop tk(sk, TK_CALLS) != 0 {
-            alloc waits := tk(sk, TK_CALLS)
-            if tk(waits, TK_STATE) >= TS_ESTABLISHED { tcp_reset(waits) }
-            tcp_destroy(waits)
-        }
-        loop tk(sk, TK_CALLERS) != 0 { tcp_destroy(tk(sk, TK_CALLERS)) }
+        tcp_hang_up(sk)
         return tcp_destroy(sk)
     }
     if st == TS_CLOSED or st == TS_SYN_SENT {
