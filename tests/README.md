@@ -26,7 +26,7 @@ is no `omg` that runs here.
 
 Suites run beside each other, as many as there are processors, and each
 prints its part when it is done. `conformance`, `parity` and `rebuild`
-run after the others. On four processors a full run takes about three
+run after the others. On four processors a full run takes about four
 minutes.
 
 After changing anything under `src/`, run `scripts/build.sh` first:

@@ -18,12 +18,17 @@ requests have the rest.
   to boot.
 - A `docs` test suite: links, headings, and template tags that would
   stop the website from building.
+- OMG OS boots in QEMU on every pull request. The kernel's self-test
+  ends with a verdict, and the suite types commands, reboots, and breaks
+  the scheduler on purpose to show that it can fail (#137).
+- The tests of OMG-Craft, OMG-GPT and Pulse run in CI, and OMG-DOOM has
+  some (#139).
 - `scripts/check-bin.sh`, and so CI, fails when `bin/std` is not a copy
   of `std/`.
 
 ### Changed
 
-- The tests run side by side: a full run takes about three minutes on
+- The tests run side by side: a full run takes about four minutes on
   four processors, down from more than ten.
 - CI leaves macOS out of pull requests that only touch pages, OMG OS,
   benchmarks or the editor extension. `main` is always tested on all
@@ -36,6 +41,10 @@ requests have the rest.
   refused very small and very large ones, which kept the macOS CI job
   red from 2026-12-07 on, and took text such as `" 1.5"` and `"0x10"`
   that the others refuse (#138).
+- OMG-DOOM: a door no longer closes on an enemy, and the light of a
+  keycard goes when the card is taken (#139).
+- OMG OS no longer gives up on a disk that takes a second to write out
+  its cache, which lost the file being saved.
 - The website builds again. It had failed since 2026-12-08, when a page
   mentioned a template tag that the site's own template engine tried to
   run. Four pages had also lost their double braces.
