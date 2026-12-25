@@ -4,11 +4,12 @@
 #
 # tests/sticks/sticks_test.omg uses the program on a computer that is only pretended, and
 # tests/sticks/window_test.omg the window, without a screen. Then sticks of many sizes are
-# made as files, for fsck.fat, mtools and cryptsetup. How it is in a whole machine is
+# made as files, for fsck.fat, fsck.exfat, mtools and cryptsetup. How it is in a whole machine is
 # checked in os-sticks.sh.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/os/exfat.sh"
 require_native_toolchain
 
 cd "$REPO_ROOT"
@@ -30,7 +31,7 @@ for name in sticks_test window_test login_test; do
     fi
 done
 
-assert_eq "opening, ejecting, erasing, and every write that fails" "43/43" "$("$SK_W/sticks_test" 2>&1 | tr -d '\r')"
+assert_eq "opening, ejecting, erasing, and every write that fails" "56/56" "$("$SK_W/sticks_test" 2>&1 | tr -d '\r')"
 sk_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts "$SK_W/window_test" 2>&1 | tr -d '\r')
 assert_eq "the window" "PASS" "$(printf '%s\n' "$sk_out" | sed "\$s/^PASS .*/PASS/")"
 mkdir "$SK_W/root"
@@ -38,7 +39,7 @@ assert_eq "what the login service says about them" "PASS" "$("$SK_W/login_test" 
 
 # Only on Linux: the files have holes, or they would be 128 GB.
 sk_all=yes
-for tool in fsck.fat minfo cryptsetup sfdisk; do
+for tool in fsck.fat minfo cryptsetup sfdisk mkfs.exfat fsck.exfat dump.exfat fls; do
     if command -v "$tool" > /dev/null && [ "$(uname -s)" = Linux ]; then continue; fi
     sk_all=no
     if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
@@ -68,8 +69,35 @@ sk_fat more 261 8 66681
 sk_fat large 8999 16 1150745
 sk_fat huge 119999 64 3839030
 
+# sk_exfat <name> <MiB> <bytes in a cluster> <clusters>. The table of capitals has to be
+# the one that mkfs.exfat writes: nobody else says when it is another.
+truncate -s 64M "$SK_W/theirs"
+mkfs.exfat "$SK_W/theirs" > /dev/null 2>&1
+sk_capitals() { icat "$1" "$(fls "$1" | sed -n 's/^r.r \([0-9]*\):.\$UPCASE_TABLE.*/\1/p')" > "$SK_W/capitals"; echo "$(wc -c < "$SK_W/capitals") $(sha256sum < "$SK_W/capitals")"; }
+sk_theirs=$(sk_capitals "$SK_W/theirs")
+assert_contains "mkfs.exfat has a table of capitals" "5836 " "$sk_theirs"
+sk_exfat() {
+    sk_part "$1" 80
+    truncate -s "$2M" "$SK_W/$1.part"
+    assert_eq "$1.img: fsck.exfat finds nothing wrong" "$1.part: clean. directories 1, files 0" "$(cd "$SK_W" && fsck.exfat -n "$1.part" 2>&1 | tail -n +2)"
+    assert_eq "$1.img: nor is the map of clusters" "" "$(exfat_look_at_map "$SK_W/$1.part")"
+    assert_eq "$1.img: its clusters, and its name" "$1 $3 $4 " \
+        "$(dump.exfat "$SK_W/$1.part" 2> /dev/null | tr -d '\t' | sed -n 's/^Cluster size://p; s/^Total Clusters://p; s/^Volume label://p' | tr -d ' ' | tr '\n' ' ')"
+    assert_eq "$1.img: its capitals" "$sk_theirs" "$(sk_capitals "$SK_W/$1.part")"
+    assert_contains "$1.img: sfdisk finds its partition" "HPFS/NTFS/exFAT" "$(sfdisk -l "$SK_W/$1.img" 2>&1 | tail -n 1)"
+    rm "$SK_W/$1.part" "$SK_W/$1.img"
+}
+sk_exfat little 39 4096 9472
+sk_exfat quarter 256 4096 65024
+sk_exfat above 258 32768 8192
+sk_exfat limit 32768 32768 1048416
+sk_exfat over 32771 131072 262144
+sk_exfat terabyte 1999999 131072 15999488
+
 sk_part locked 100
 sk_try() { printf '%s' "$1" | cryptsetup open --test-passphrase --key-file - "$SK_W/locked.part" 2> /dev/null; echo "$?"; }
 assert_eq "locked.img: cryptsetup takes its password and no other" "0 2" "$(sk_try "open sesame") $(sk_try "open sesamE")"
 "$SK_W/sticks_test" plain "$SK_W/locked.img" "open sesame" "$SK_W/plain"
 assert_contains "locked.img: and fsck.fat finds nothing wrong inside" "1 files, 1/" "$(fsck.fat -n "$SK_W/plain" 2>&1)"
+"$SK_W/sticks_test" plain "$SK_W/both.img" "open sesame" "$SK_W/plain"
+assert_contains "both.img: nor does fsck.exfat" "clean. directories 1, files 0" "$(fsck.exfat -n "$SK_W/plain" 2>&1)"

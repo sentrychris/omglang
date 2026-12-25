@@ -5,13 +5,14 @@
 # offers to open it, Ada types its password, and its files are there. The other one is
 # empty: she erases it, wants a password for it, writes something and ejects it. Then she
 # logs out, and the first one is closed, although a program still uses it. What is on the
-# sticks after that is judged by cryptsetup, fsck.fat and mtools.
+# sticks after that is judged by cryptsetup, fsck.fat, mtools, fsck.exfat and sleuthkit.
 #
 # What is refused, and what happens when something goes wrong, is tested in sticks.sh. Needs
 # qemu-system-x86_64, or is skipped, unless OMG_OS_REQUIRE_QEMU=1, when that is a failure.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/os/exfat.sh"
 require_native_toolchain
 
 cd "$REPO_ROOT"
@@ -25,7 +26,7 @@ PATH="$PATH:/usr/sbin:/sbin"
 section "OMG OS: USB sticks in the desktop"
 
 osk_all=yes
-for tool in "$OSK_QEMU" cryptsetup fsck.fat mtype; do
+for tool in "$OSK_QEMU" cryptsetup fsck.fat mtype fsck.exfat icat; do
     if command -v "$tool" > /dev/null && [ -z "$OMG_WINDOWS" ]; then continue; fi
     osk_all=no
     if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
@@ -105,10 +106,12 @@ osk_steps() {
     osk_check launcher "she opens the launcher" || return
     osk_keys u s b spc s t i c k s ret
     osk_check "sticks: the window" "and the window for sticks" || return
-    osk_keys end tab tab spc
+    osk_keys end
+    osk_check "sticks: chosen" "she takes the empty one" || return
+    osk_keys tab tab spc
     osk_check "sticks: erase" "it asks before it erases one" || return
-    osk_keys ctrl-a s e c r e t tab spc tab e n g i n e e n g i n e tab e n g i n e e n g i n e tab tab spc
-    osk_check "sticks: ready" "a new encrypted stick" || return
+    osk_keys ctrl-a s e c r e t tab down tab spc tab e n g i n e e n g i n e tab e n g i n e e n g i n e tab tab spc
+    osk_check "sticks: ready" "a new encrypted stick, with exFAT" || return
     osk_check "sticks: written" "takes files" || return
     osk_keys ret
     sleep 1
@@ -125,17 +128,23 @@ osk_steps() {
 osk_steps
 osk_quit
 
-# osk_judge <image> <password> <name> <what is in ada.txt>
-osk_judge() {
+# osk_open <image> <password>: what is in its partition comes to $OSK_W/plain
+osk_open() {
     # Partition 1 begins at 1 MiB.
     dd if="$OSK_W/$1" of="$OSK_W/part" bs=1M skip=1 count=20 2> /dev/null
     assert_eq "$1: cryptsetup knows its password" "0" \
         "$(printf '%s' "$2" | cryptsetup open --test-passphrase --key-file - "$OSK_W/part" 2>&1; echo "${PIPESTATUS[1]}")"
     "$OSK_W/sticks_test" plain "$OSK_W/$1" "$2" "$OSK_W/plain"
-    assert_contains "$1: fsck.fat finds nothing wrong" "2 files, " "$(fsck.fat -n "$OSK_W/plain" 2>&1)"
-    assert_eq "$1: nor anything unusual" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
-    assert_eq "$1: what Ada wrote is in there" "$3: $4" \
-        "$(mlabel -s -i "$OSK_W/plain" :: 2>&1 | sed 's/ *Volume label is \([A-Z]*\).*/\1/'): $(mtype -i "$OSK_W/plain" ::ada.txt 2>&1)"
 }
-osk_judge locked.img "open sesame" LOCKED "from Ada"
-osk_judge empty.img engineengine SECRET "a secret"
+osk_open locked.img "open sesame"
+assert_contains "locked.img: fsck.fat finds nothing wrong" "2 files, " "$(fsck.fat -n "$OSK_W/plain" 2>&1)"
+assert_eq "locked.img: nor anything unusual" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
+assert_eq "locked.img: what Ada wrote is in there" "LOCKED: from Ada" \
+    "$(mlabel -s -i "$OSK_W/plain" :: 2>&1 | sed 's/ *Volume label is \([A-Z]*\).*/\1/'): $(mtype -i "$OSK_W/plain" ::ada.txt 2>&1)"
+osk_open empty.img engineengine
+assert_contains "empty.img: fsck.exfat finds nothing wrong" "clean. directories 1, files 1" "$(fsck.exfat -n "$OSK_W/plain" 2>&1)"
+assert_eq "empty.img: nor is the map of clusters" "" "$(exfat_look_at_map "$OSK_W/plain")"
+mkdir "$OSK_W/files"
+exfat_take_out "$OSK_W/plain" "$OSK_W/files"
+assert_eq "empty.img: what Ada wrote is in there" "secret: a secret" \
+    "$(tune.exfat -l "$OSK_W/plain" 2> /dev/null | sed -n 's/^label: //p'): $(cat "$OSK_W/files/ada.txt" 2>&1)"

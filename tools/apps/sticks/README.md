@@ -8,8 +8,9 @@ programs on OMG OS and makes sense nowhere else.
 - **Open…** asks for the password of an encrypted stick. The desktop also
   offers that when one is plugged in, and then only the question appears
   and the files after it.
-- **Erase…** shows what will be lost, and asks for a name and whether the
-  stick shall be encrypted. Enter does not push that button. While it
+- **Erase…** shows what will be lost, and asks for a name, for FAT32 or
+  exFAT, and whether the stick shall be encrypted. FAT32 is chosen already
+  for a stick up to 32 GB, and exFAT for a larger one. Enter does not push that button. While it
   writes, the window cannot be closed.
 
 The window runs as whoever is logged in and touches no stick itself.
