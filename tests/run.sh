@@ -47,6 +47,7 @@ BESIDE=(
     drag
     init
     monitor
+    pictures
     gb
     gba
     process
