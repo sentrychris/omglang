@@ -38,6 +38,9 @@ requests have the rest.
   and scale.
 - `tools/lib/clock.omg`: the date and the time where the user is, with
   the time zones of the world built in.
+- Archives: the commands `gzip`, `gunzip`, `zcat`, `tar`, `zip` and `unzip`
+  ([`tools/unix`](tools/unix/README.md#archives)), and the file manager
+  unpacks and makes them.
 - [`tools/ui/`](tools/ui/README.md): a toolkit for programs with a
   window, from buttons to dialogs, and a text editor made with it.
 - [`tools/init/`](tools/init/README.md): the first program of OMG OS,

@@ -1,0 +1,438 @@
+;;;omg
+
+# tools/lib/zip.omg
+#
+# zip files. They have a list of what is in them at the end, so reading
+# needs a file and not a stream:
+#
+#     alloc z := zip.open(path)                 # raises when it is none
+#     for e in z.entries { ... z.read(e, proc(b, from, to) { ... }) ... }
+#     z.close()
+#
+# An entry is as in tar.omg, with `packed` for the bytes that it takes,
+# `method` and `sum`, and `secret` when it needs a password, which cannot be
+# read here. read() raises when it does not come out as the list says.
+#
+#     alloc w := zip.Writer(path, 6)
+#     w.begin(entry, true)  w.data(bytes) ...  w.done()
+#     w.end()
+#
+# writes one, through a name that only gets the right one when it is whole.
+# The format is APPNOTE.TXT of PKWARE, with what Info-ZIP adds for rights,
+# links and times; files of more than 4 GB both ways.
+
+import "std/str" as str
+import "std/list" as list
+import "inflate.omg" as inflate
+import "deflate.omg" as deflate
+import "sum32.omg" as sum32
+import "clock.omg" as clock
+import "utf8.omg" as utf8
+
+alloc PIECE := 65536
+alloc MOST_LIST := 268_435_456         # a list of more than 256 MB is no list
+
+proc wrong(text) { raise(text) }
+
+proc _two(b, at) { return b[at] | (b[at + 1] << 8) }
+proc _four(b, at) { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) }
+
+# Eight bytes. More than any disk has is -1.
+proc _eight(b, at) {
+    if b[at + 7] != 0 or b[at + 6] != 0 { return -1 }
+    return _four(b, at) | (_two(b, at + 4) << 32)
+}
+
+# --- names ------------------------------------------------------------------------------------
+
+# The upper half of code page 437, which names are in when nobody says
+# that they are in UTF-8.
+alloc OLD := "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+
+proc _name(b, marked) {
+    alloc plain := true
+    for c in b { if c > 127 { plain := false } }
+    # Info-ZIP on Unix and others write UTF-8 without saying so
+    if plain or marked or string_bytes(utf8.clean(b)) == b { return bytes_to_string(b) }
+    alloc out := []
+    for c in b { append(out, c < 128 ? chr(c) : OLD[c - 128]) }
+    return list_join(out, "")
+}
+
+# --- reading ----------------------------------------------------------------------------------
+
+class Zip {
+    proc init(path) {
+        self.path := path
+        self.h := file_open(path, "rb")
+        self.size := file_size(path)
+        self.entries := []
+        self.about := ""
+    }
+
+    proc at(pos, n) {
+        if pos < 0 or n < 0 or pos + n > self.size { wrong("the archive ends too early, or is damaged") }
+        file_seek(self.h, pos)
+        alloc b := file_read(self.h, n)
+        loop length(b) < n {
+            alloc more := file_read(self.h, n - length(b))
+            if length(more) == 0 { wrong("the archive ends too early") }
+            b := b + more
+        }
+        return b
+    }
+
+    # The list at the end.
+    proc list() {
+        alloc n := self.size < 65557 ? self.size : 65557
+        alloc b := self.at(self.size - n, n)
+        alloc i := n - 22
+        loop i >= 0 {
+            if b[i] == 80 and b[i + 1] == 75 and b[i + 2] == 5 and b[i + 3] == 6 and i + 22 + _two(b, i + 20) <= n { break }
+            i -= 1
+        }
+        if i < 0 { wrong("this is not a zip archive, or its end is missing") }
+        alloc end := self.size - n + i
+        alloc count := _two(b, i + 10)
+        alloc long := _four(b, i + 12)
+        alloc start := _four(b, i + 16)
+        self.about := bytes_to_string(b[i + 22:i + 22 + _two(b, i + 20)])
+        if _two(b, i + 4) != 0 and _two(b, i + 4) != 0xFFFF { wrong("the archive is one part of several, which cannot be read here") }
+        if (count == 0xFFFF or long == 0xFFFFFFFF or start == 0xFFFFFFFF) and i >= 20 and _four(b, i - 20) == 0x07064B50 {
+            alloc big := self.at(_eight(b, i - 12), 56)
+            if _four(big, 0) != 0x06064B50 { wrong("the archive is damaged: its end") }
+            end := _eight(b, i - 12)
+            count := _eight(big, 32)
+            long := _eight(big, 40)
+            start := _eight(big, 48)
+        }
+        if long > MOST_LIST or long < 0 or count < 0 or count * 46 > long { wrong("the archive is damaged: its list") }
+        # Something can stand before an archive, such as a program that
+        # unpacks it. Then all places are off by its length.
+        alloc off := end - long - start
+        if off < 0 { wrong("the archive is damaged: its list") }
+        alloc table := self.at(start + off, long)
+        alloc p := 0
+        for k in 0..count {
+            if p + 46 > long or _four(table, p) != 0x02014B50 { wrong("the archive is damaged: its list") }
+            alloc next := p + 46 + _two(table, p + 28) + _two(table, p + 30) + _two(table, p + 32)
+            if next > long { wrong("the archive is damaged: its list") }
+            append(self.entries, self.entry(table, p, off))
+            p := next
+        }
+        return self.apart()
+    }
+
+    proc entry(b, p, off) {
+        alloc from := p + 46
+        alloc name_end := from + _two(b, p + 28)
+        alloc flags := _two(b, p + 8)
+        alloc system := b[p + 5]
+        alloc outer := _four(b, p + 38)
+        alloc mode := (outer >> 16) & 0xFFFF
+        alloc e := {
+            name: _name(b[from:name_end], (flags & 0x800) != 0), kind: "file", size: _four(b, p + 24), packed: _four(b, p + 20),
+            method: _two(b, p + 10), sum: _four(b, p + 16), secret: (flags & 1) != 0, place: _four(b, p + 42),
+            mode: none, uid: -1, gid: -1, user: "", group: "", mtime: _time(_two(b, p + 14), _two(b, p + 12)), to: "", local: true
+        }
+        if system == 0 and str_find(e.name, "/") < 0 and str_find(e.name, "\\") >= 0 { e.name := str.replace_all(e.name, "\\", "/") }
+        # rights and kinds, as Unix has them
+        if (system == 3 or system == 19) and mode != 0 {
+            e.mode := mode & 4095
+            alloc kind := mode >> 12
+            if kind == 10 { e.kind := "link" } elif kind == 4 { e.kind := "dir" } elif not (kind in [0, 8]) { e.kind := "other" }
+        } elif (outer & 1) != 0 {
+            e.mode := 292                # read only
+        }
+        if str.ends_with(e.name, "/") or (system == 0 and (outer & 16) != 0) { e.kind := "dir" }
+        # what did not fit, and more exact times
+        alloc x := name_end
+        alloc end := name_end + _two(b, p + 30)
+        loop x + 4 <= end {
+            alloc tag := _two(b, x)
+            alloc n := _two(b, x + 2)
+            alloc q := x + 4
+            alloc stop := q + n
+            if stop > end { break }
+            if tag == 1 {
+                for key in ["size", "packed", "place"] {
+                    if e[key] == 0xFFFFFFFF and q + 8 <= stop {
+                        e[key] := _eight(b, q)
+                        q += 8
+                    }
+                }
+            } elif tag == 0x5455 and n >= 5 and (b[q] & 1) != 0 {
+                alloc sec := _four(b, q + 1)
+                e.mtime := (sec >= 0x80000000 ? sec - 0x100000000 : sec) * 1000
+                e.local := false
+            }
+            x := stop
+        }
+        if e.size < 0 or e.packed < 0 or e.place < 0 { wrong("the archive is damaged: its list") }
+        e.place += off
+        return e
+    }
+
+    # No two entries share their bytes. Archives in which many do are made
+    # to fill a disk: a few megabytes become petabytes.
+    proc apart() {
+        alloc order := list.sort_by([[e.place, e.packed] for e in self.entries], proc(a, b) { return a[0] - b[0] })
+        alloc end := 0
+        for [place, packed] in order {
+            if place < end { wrong("entries of the archive lie on top of one another") }
+            end := place + 30 + packed
+        }
+        if end > self.size { wrong("the archive ends too early, or is damaged") }
+        return none
+    }
+
+    # What is in an entry: take(bytes, from, to) gets it piece by piece.
+    proc read(e, take) {
+        if e.secret { wrong("it needs a password, which cannot be used here") }
+        if e.method != 0 and e.method != 8 { wrong(f"it is packed in a way that is not known here (number {e.method})") }
+        alloc head := self.at(e.place, 30)
+        if _four(head, 0) != 0x04034B50 { wrong("the archive is damaged: here should be this file") }
+        alloc pos := e.place + 30 + _two(head, 26) + _two(head, 28)
+        if pos + e.packed > self.size { wrong("the archive ends too early") }
+        file_seek(self.h, pos)
+        alloc st := {left: e.packed, sum: 0, size: 0}
+        alloc h := self.h
+        alloc more := proc() {
+            alloc b := st.left == 0 ? to_bytes([]) : file_read(h, st.left < PIECE ? st.left : PIECE)
+            st.left -= length(b)
+            return b
+        }
+        alloc out := proc(b, from, to) {
+            st.sum := sum32.add(st.sum, b, from, to)
+            st.size += to - from
+            if st.size > e.size { wrong("more comes out than there should be") }
+            take(b, from, to)
+        }
+        if e.method == 0 {
+            loop true {
+                alloc b := more()
+                if length(b) == 0 { break }
+                out(b, 0, length(b))
+            }
+        } else {
+            if inflate.stream(more(), 0, more, out) == false { wrong("the archive is damaged: this file cannot be unpacked") }
+        }
+        if st.size != e.size or st.sum != e.sum { wrong("the archive is damaged: this file is not what was packed") }
+        return none
+    }
+
+    # The text of a link: where it leads.
+    proc target(e) {
+        if e.size > 65536 { wrong("a link that is longer than any path") }
+        alloc parts := [to_bytes([])]
+        self.read(e, proc(b, from, to) { parts[0] := parts[0] + b[from:to] })
+        return bytes_to_string(parts[0])
+    }
+
+    proc close() {
+        file_close(self.h)
+        return none
+    }
+}
+
+proc open(path) {
+    alloc z := Zip(path)
+    alloc good := false
+    try {
+        z.list()
+        good := true
+    } finally { if not good { z.close() } }
+    return z
+}
+
+# The date and time of MS-DOS, which are those on the clock of whoever made
+# the archive. In ms, as if it had been here.
+proc _time(day, time) {
+    alloc days := clock.days_of(1980 + (day >> 9), (day >> 5) & 15, day & 31)
+    alloc sec := days * 86400 + (time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2
+    alloc shift := clock.local(sec * 1000).offset
+    return (sec - shift) * 1000
+}
+
+proc _dos(ms) {
+    alloc t := clock.local(ms)
+    if t.year < 1980 { return [33, 0] }
+    if t.year > 2107 { return [0xFF9F, 0xBF7D] }
+    return [((t.year - 1980) << 9) | (t.month << 5) | t.day, (t.hour << 11) | (t.minute << 5) | (t.second // 2)]
+}
+
+# --- writing ----------------------------------------------------------------------------------
+
+proc _le(v, n) {
+    alloc b := bytes_repeat(0, n)
+    for i in 0..n { b[i] := (v >> (8 * i)) & 255 }
+    return b
+}
+
+proc _join(parts) {
+    alloc out := to_bytes([])
+    for b in parts { out := out + b }
+    return out
+}
+
+class Writer {
+    # `level` is how hard to look for what was there before, 1 to 9.
+    proc init(path, level) {
+        self.level := level
+        self.path := path
+        self.passing := path + ".part"
+        self.h := file_open(self.passing, "wb")
+        self.at := 0
+        self.list := []
+        self.e := none
+    }
+
+    proc put(b) {
+        file_write(self.h, b)
+        self.at += length(b)
+        return none
+    }
+
+    # With `pack` the bytes are made smaller. A link gives where it leads as
+    # its data, a directory gives none.
+    proc begin(e, pack) {
+        alloc name := string_bytes(e.kind == "dir" and not str.ends_with(e.name, "/") ? e.name + "/" : e.name)
+        alloc sec := e.mtime // 1000
+        alloc plain := true
+        for c in name { if c > 127 { plain := false } }
+        # Room for sizes above 4 GB, when it could come to that. It is not
+        # known before the end what comes out.
+        alloc big := e.size > 0xF0000000
+        self.e := {
+            name: name, flags: plain ? 0 : 0x800, method: pack and e.kind == "file" and e.size > 0 ? 8 : 0, dos: _dos(e.mtime), sum: 0, size: 0,
+            packed: 0, place: self.at, big: big, dir: e.kind == "dir", mode: ({dir: 4, link: 10, file: 8}[e.kind] << 12) | (e.mode & 4095),
+            time: sec >= 0 and sec < 0x80000000 ? to_bytes([0x55, 0x54, 5, 0, 1]) + _le(sec, 4) : to_bytes([])
+        }
+        self.head()
+        self.packer := none
+        # The beginning of what is to be packed waits here. When that is all,
+        # and it does not get smaller, it goes as it is.
+        self.held := self.e.method == 8 ? to_bytes([]) : none
+        return none
+    }
+
+    proc head() {
+        alloc e := self.e
+        alloc extra := e.big ? to_bytes([1, 0, 16, 0]) + _le(e.size, 8) + _le(e.packed, 8) + e.time : e.time
+        return self.put(_join([
+            _le(0x04034B50, 4), _le(e.big ? 45 : 20, 2), _le(e.flags, 2), _le(e.method, 2), _le(e.dos[1], 2), _le(e.dos[0], 2),
+            _le(e.sum, 4), _le(e.big ? 0xFFFFFFFF : e.packed, 4), _le(e.big ? 0xFFFFFFFF : e.size, 4),
+            _le(length(e.name), 2), _le(length(extra), 2), e.name, extra
+        ]))
+    }
+
+    proc out(b) {
+        self.e.packed += length(b)
+        return self.put(b)
+    }
+
+    proc data(b) {
+        self.e.size += length(b)
+        self.e.sum := sum32.add(self.e.sum, b, 0, length(b))
+        if self.packer != none { return self.packer.add(b) }
+        if self.held == none { return self.out(b) }
+        self.held := self.held + b
+        if length(self.held) < PIECE { return none }
+        self.packer := deflate.Packer(proc(x) { self.out(x) }, deflate.places(self.level))
+        self.packer.add(self.held)
+        self.held := none
+        return none
+    }
+
+    # An entry of another archive, as it is packed there.
+    proc again(z, e) {
+        if e.secret { wrong(f"{e.name} needs a password, and cannot be put into another archive here") }
+        alloc extra := e.local ? to_bytes([]) : to_bytes([0x55, 0x54, 5, 0, 1]) + _le(e.mtime // 1000, 4)
+        alloc head := z.at(e.place, 30)
+        alloc name := string_bytes(e.name)
+        alloc plain := true
+        for c in name { if c > 127 { plain := false } }
+        self.e := {
+            name: name, flags: plain ? 0 : 0x800, method: e.method, dos: _dos(e.mtime), sum: e.sum, size: e.size, packed: e.packed, place: self.at,
+            big: e.size > 0xF0000000 or e.packed > 0xF0000000, dir: e.kind == "dir",
+            mode: ((e.kind == "dir" ? 4 : (e.kind == "link" ? 10 : 8)) << 12) | (e.mode ?? (e.kind == "dir" ? 493 : 420)), time: extra
+        }
+        self.head()
+        alloc pos := e.place + 30 + _two(head, 26) + _two(head, 28)
+        alloc left := e.packed
+        loop left > 0 {
+            alloc n := left < PIECE ? left : PIECE
+            self.put(z.at(pos, n))
+            pos += n
+            left -= n
+        }
+        append(self.list, self.e)
+        self.e := none
+        return none
+    }
+
+    # The sizes and the sum are known now: write them into the head. Returns
+    # what became of it: `size`, `packed` and `method`, 0 for as it is.
+    proc done() {
+        if self.packer != none { self.packer.end() }
+        alloc e := self.e
+        if self.held != none {
+            alloc small := deflate.raw(self.held)
+            if length(small) >= length(self.held) { e.method := 0 }
+            self.out(e.method == 0 ? self.held : small)
+            self.held := none
+        }
+        if not e.big and (e.size > 0xFFFFFFFE or e.packed > 0xFFFFFFFE) { wrong("a file grew beyond 4 GB while it was packed") }
+        alloc end := self.at
+        file_seek(self.h, e.place)
+        self.head()
+        file_seek(self.h, end)
+        self.at := end
+        append(self.list, e)
+        self.e := none
+        return e
+    }
+
+    proc end() {
+        alloc start := self.at
+        for e in self.list {
+            alloc big := to_bytes([])
+            if e.size >= 0xFFFFFFFF { big := big + _le(e.size, 8) }
+            if e.packed >= 0xFFFFFFFF { big := big + _le(e.packed, 8) }
+            if e.place >= 0xFFFFFFFF { big := big + _le(e.place, 8) }
+            alloc extra := length(big) > 0 ? to_bytes([1, 0]) + _le(length(big), 2) + big + e.time : e.time
+            self.put(_join([
+                _le(0x02014B50, 4), to_bytes([length(big) > 0 ? 45 : 30, 3]), _le(e.big or length(big) > 0 ? 45 : 20, 2), _le(e.flags, 2),
+                _le(e.method, 2), _le(e.dos[1], 2), _le(e.dos[0], 2), _le(e.sum, 4), _le(_most(e.packed), 4), _le(_most(e.size), 4),
+                _le(length(e.name), 2), _le(length(extra), 2), bytes_repeat(0, 6), _le((e.mode << 16) | (e.dir ? 16 : 0), 4),
+                _le(_most(e.place), 4), e.name, extra
+            ]))
+        }
+        alloc long := self.at - start
+        alloc count := length(self.list)
+        if count >= 0xFFFF or long >= 0xFFFFFFFF or start >= 0xFFFFFFFF {
+            alloc here := self.at
+            self.put(_join([
+                _le(0x06064B50, 4), _le(44, 8), to_bytes([45, 3, 45, 0]), bytes_repeat(0, 8), _le(count, 8), _le(count, 8),
+                _le(long, 8), _le(start, 8), _le(0x07064B50, 4), _le(0, 4), _le(here, 8), _le(1, 4)
+            ]))
+        }
+        alloc few := count >= 0xFFFF ? 0xFFFF : count
+        self.put(_join([_le(0x06054B50, 4), _le(0, 4), _le(few, 2), _le(few, 2), _le(_most(long), 4), _le(_most(start), 4), _le(0, 2)]))
+        alloc h := self.h
+        self.h := none
+        file_close(h)
+        file_rename(self.passing, self.path)
+        return none
+    }
+
+    # Leave nothing behind.
+    proc drop() {
+        if self.h != none { try { file_close(self.h) } except e { } }
+        self.h := none
+        try { file_remove(self.passing) } except e { }
+        return none
+    }
+}
+
+proc _most(v) { return v >= 0xFFFFFFFF ? 0xFFFFFFFF : v }

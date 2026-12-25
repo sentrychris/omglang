@@ -53,6 +53,7 @@ BESIDE=(
     pictures
     space
     calculator
+    archives
     installer
     gb
     gba

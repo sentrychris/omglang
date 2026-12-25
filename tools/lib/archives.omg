@@ -1,0 +1,298 @@
+;;;omg
+
+# tools/lib/archives.omg
+#
+# Whole archives, for programs with a window: what a file is, everything
+# out of it, and files into a new one. zip, tar, and both tar and single
+# files with gzip.
+#
+#     archives.what("a.tgz")                    # "tar", "zip", "gz", or ""
+#     archives.unpack("a.tgz", "/tmp/new", tell, wrong)
+#     archives.pack("b.zip", "/home/ada", ["cat.jpg", "letters"], tell, wrong)
+#
+# tell(done, all) is called now and then, wrong(name, why) for each thing
+# that was left out. Both raise when nothing can be done at all, and when
+# the disk is full.
+
+import "std/str" as str
+import "tar.omg" as tar
+import "zip.omg" as zip
+import "gz.omg" as gz
+import "place.omg" as place
+
+alloc PIECE := 65536
+
+# What others begin with, to say why they cannot be opened.
+alloc OTHERS := {
+    bzip2: [66, 90, 104], xz: [253, 55, 122, 88, 90], zstd: [40, 181, 47, 253], "7-Zip": [55, 122, 188, 175], RAR: [82, 97, 114, 33],
+    compress: [31, 157]
+}
+
+alloc PACKED := [".zip", ".tar.gz", ".tgz", ".tar"]
+
+proc _read(path, n) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h, n) } finally { file_close(h) }
+}
+
+proc _is_tar(b) {
+    if length(b) < 512 { return false }
+    alloc st := {one: false}
+    alloc r := tar.Reader(proc(e) { st.one := true }, proc(x, from, to) { }, proc(e) { })
+    try { r.feed(b, 0, 512) } except e { return false }
+    return st.one or r.count > 0
+}
+
+# What kind of archive a file is, by what is in it.
+proc what(path) {
+    try {
+        alloc b := _read(path, PIECE)
+        if length(b) > 4 and b[0] == 80 and b[1] == 75 and (b[2] == 3 and b[3] == 4 or b[2] == 5 and b[3] == 6) { return "zip" }
+        if not gz.is_gz(b) {
+            if _is_tar(b) { return "tar" }
+            # a program that unpacks itself has the archive behind it
+            try {
+                zip.open(path).close()
+                return "zip"
+            } except e { return "" }
+        }
+        # the beginning of what is packed is enough
+        alloc st := {b: to_bytes([])}
+        alloc h := file_open(path, "rb")
+        try {
+            gz.unpack(file_read(h, PIECE), h, proc(x, from, to) {
+                st.b := st.b + x[from:to]
+                if length(st.b) >= 512 { raise("enough") }
+            })
+        } except e { } finally { file_close(h) }
+        return _is_tar(st.b) ? "tar" : "gz"
+    } except e { return "" }
+}
+
+# "letters.tar.gz" without what says that it is an archive.
+proc bare(name) {
+    alloc low := str.to_lower(name)
+    for ending in [".tar.gz", ".tgz", ".tar", ".zip", ".gz"] {
+        if length(name) > length(ending) and str.ends_with(low, ending) { return name[:length(name) - length(ending)] }
+    }
+    return name
+}
+
+proc on_windows() {
+    alloc root := env_get("SystemRoot")
+    return root != none and root != "" and env_get("OS") == "Windows_NT"
+}
+
+# Everything that is in an archive into the directory `dir`, which is there
+# and should be empty.
+proc unpack(path, dir, tell, wrong) {
+    alloc kind := what(path)
+    if kind == "" {
+        for name, begins in OTHERS {
+            if _read(path, length(begins)) == to_bytes(begins) { raise(f"it is packed with {name}, which cannot be opened here") }
+        }
+        raise("this is no archive that is known here")
+    }
+    alloc to := place.Place(dir, {windows: on_windows()}, wrong)
+    alloc all := file_size(path)
+    if kind == "zip" {
+        alloc z := zip.open(path)
+        try {
+            alloc done := 0
+            for e in z.entries {
+                tell(done, all)
+                _one(z, e, to, wrong, proc(more) { tell(done + (e.size == 0 ? 0 : e.packed * more // e.size), all) })
+                _room(to)
+                done += e.packed
+            }
+        } finally { z.close() }
+        to.end()
+        return none
+    }
+    alloc h := file_open(path, "rb")
+    try {
+        alloc now := {file: false}
+        alloc r := tar.Reader(proc(e) {
+            now.file := false
+            if e.kind == "file" { now.file := to.file(e) } elif e.kind == "dir" { to.dir(e) } elif e.kind == "link" { to.link(e) } elif e.kind == "hard" { to.hard(e) } else {
+                wrong(e.name, "it is not a file, a folder or a link")
+            }
+        }, proc(b, from, end) {
+            if now.file { to.write(b, from, end) }
+        }, proc(e) {
+            if now.file { to.close() }
+            now.file := false
+            _room(to)
+        })
+        if kind == "gz" {
+            alloc e := {name: bare(place.parts(str.replace_all(path, "\\", "/"))[-1]), kind: "file", mode: none, mtime: file_mtime(path), uid: -1, gid: -1, to: ""}
+            if to.file(e) {
+                gz.unpack(file_read(h, PIECE), h, proc(b, from, end) {
+                    to.write(b, from, end)
+                    tell(file_tell(h), all)
+                })
+                to.close()
+            }
+        } else {
+            alloc b := file_read(h, PIECE)
+            alloc feed := proc(x, from, end) {
+                r.feed(x, from, end)
+                tell(file_tell(h), all)
+            }
+            if gz.is_gz(b) { gz.unpack(b, h, feed) } else {
+                loop length(b) > 0 {
+                    feed(b, 0, length(b))
+                    b := file_read(h, PIECE)
+                }
+            }
+            r.end()
+        }
+    } finally {
+        to.drop()
+        file_close(h)
+    }
+    to.end()
+    return none
+}
+
+proc _room(to) {
+    if to.full { raise("the disk is full") }
+    return none
+}
+
+proc _one(z, e, to, wrong, tell) {
+    if e.kind == "dir" { return to.dir(e) }
+    try {
+        if e.kind == "link" { return to.link({**e, to: z.target(e)}) }
+        if e.kind != "file" { return wrong(e.name, "it is not a file, a folder or a link") }
+        if not to.file(e) { return none }
+        alloc n := {done: 0}
+        z.read(e, proc(b, from, end) {
+            to.write(b, from, end)
+            n.done += end - from
+            tell(n.done)
+        })
+        to.close()
+    } except x {
+        to.drop()
+        wrong(e.name, place.why(x))
+    }
+    return none
+}
+
+# --- the other way ----------------------------------------------------------------------------
+
+# What is below `dir`/`name`, as [path, name in the archive, file_info].
+proc _all(dir, name, out, wrong) {
+    alloc path := place.below(dir, name)
+    alloc about := none
+    try { about := file_info(path) } except e { return wrong(name, place.why(e)) }
+    if about == none { return wrong(name, "it is gone") }
+    if about.kind == "other" { return wrong(name, "it is not a file, a folder or a link") }
+    append(out, [path, name, about])
+    if about.kind == "dir" {
+        alloc names := []
+        try { names := read_dir(path) } except e { return wrong(name, place.why(e)) }
+        for n in names { _all(dir, f"{name}/{n}", out, wrong) }
+    }
+    return none
+}
+
+# A new archive at `path`, of the kind that its name says. The names are of
+# files and directories in `dir`. Nothing is there until it is whole.
+proc pack(path, dir, names, tell, wrong) {
+    alloc low := str.to_lower(path)
+    alloc list := []
+    for n in names { _all(dir, n, list, wrong) }
+    alloc all := 0
+    for x in list { all += x[2].kind == "file" ? x[2].size : 0 }
+    if str.ends_with(low, ".zip") { return _zip(path, list, all, tell, wrong) }
+    alloc packs := str.ends_with(low, ".gz") or str.ends_with(low, ".tgz")
+    alloc part := path + ".part"
+    alloc h := file_open(part, "wb")
+    alloc good := false
+    try {
+        alloc put := proc(b) { file_write(h, b) }
+        alloc p := packs ? gz.Packer(put, 6, "", 0) : none
+        alloc out := p == none ? put : proc(b) { p.add(b) }
+        alloc done := {n: 0}
+        for [from, name, about] in list {
+            alloc e := {
+                name: about.kind == "dir" ? name + "/" : name, kind: about.kind, size: about.kind == "file" ? about.size : 0, mode: about.mode,
+                uid: 0, gid: 0, user: "", group: "", mtime: about.mtime, to: about.kind == "link" ? link_target(from) : ""
+            }
+            alloc in_ := none
+            if e.kind == "file" {
+                try { in_ := file_open(from, "rb") } except x {
+                    wrong(name, place.why(x))
+                    continue
+                }
+            }
+            out(tar.head(e))
+            if in_ == none { continue }
+            # so much was promised in the head
+            alloc left := e.size
+            try {
+                loop left > 0 {
+                    alloc b := file_read(in_, left < PIECE ? left : PIECE)
+                    if length(b) == 0 { break }
+                    out(b)
+                    left -= length(b)
+                    done.n += length(b)
+                    tell(done.n, all)
+                }
+            } finally { file_close(in_) }
+            if left > 0 {
+                wrong(name, "it became shorter while it was read")
+                loop left > 0 {
+                    alloc n := left < PIECE ? left : PIECE
+                    out(bytes_repeat(0, n))
+                    left -= n
+                }
+            }
+            out(tar.pad(e.size))
+        }
+        out(tar.END)
+        if p != none { p.end() }
+        good := true
+    } finally {
+        file_close(h)
+        if not good { file_remove(part) }
+    }
+    file_rename(part, path)
+    return none
+}
+
+proc _zip(path, list, all, tell, wrong) {
+    alloc w := zip.Writer(path, 6)
+    alloc good := false
+    try {
+        alloc done := 0
+        for [from, name, about] in list {
+            alloc in_ := none
+            if about.kind == "file" {
+                try { in_ := file_open(from, "rb") } except x {
+                    wrong(name, place.why(x))
+                    continue
+                }
+            }
+            w.begin({name: name, kind: about.kind, size: about.kind == "file" ? about.size : 0, mode: about.mode, mtime: about.mtime}, true)
+            if about.kind == "link" { w.data(string_bytes(link_target(from))) }
+            if in_ != none {
+                try {
+                    loop true {
+                        alloc b := file_read(in_, PIECE)
+                        if length(b) == 0 { break }
+                        w.data(b)
+                        done += length(b)
+                        tell(done, all)
+                    }
+                } finally { file_close(in_) }
+            }
+            w.done()
+        }
+        w.end()
+        good := true
+    } finally { if not good { w.drop() } }
+    return none
+}

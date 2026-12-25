@@ -1,0 +1,278 @@
+;;;omg
+
+# tools/apps/files/archive.omg
+#
+# Unpacking an archive and making one, as jobs like those of jobs.omg:
+#
+#     alloc job := archive.Unpack(helper, "/a/letters.zip", the_bin)
+#     alloc job := archive.Pack(helper, "/a/letters.zip", "/a", ["letters"], the_bin)
+#     loop job.step(10) { }
+#
+# The work is done by the same program, started once more ("--unpack" and
+# "--pack", which serve() answers): the window goes on meanwhile, and an
+# archive that was made to do harm meets a program that does nothing else.
+# `helper` is what own.again() gives.
+#
+# What comes out has its name only when all of it is there. Until then it
+# is in a folder ".omg-part-..." that nobody else can look into. Nothing
+# that was there is replaced: a new name is found instead.
+
+import "std/str" as str
+import "../../lib/archives.omg" as archives
+import "jobs.omg" as jobs
+import "sys.omg" as sys
+
+alloc TYPES := ["application/zip", "application/x-tar", "application/gzip"]
+alloc MOST_ERRORS := 1000
+
+# --- the other process ------------------------------------------------------------------------
+
+# One line for the window: a word, and what belongs to it.
+proc _say(word, list) {
+    alloc out := word
+    for x in list {
+        alloc plain := string_bytes(f"{x}")
+        for i, c in plain { if c < 32 { plain[i] := 32 } }
+        out += "\t" + bytes_to_string(plain)
+    }
+    print(out + "\n")
+    return none
+}
+
+# Do what the arguments of the program ask for. False when it was not
+# started for this.
+proc serve(args) {
+    if length(args) != 4 or args[1] != "--unpack" and args[1] != "--pack" { return false }
+    alloc st := {told: 0, errors: 0}
+    alloc tell := proc(done, all) {
+        alloc now := time_ms()
+        if now - st.told < 50 { return none }
+        st.told := now
+        _say("at", [done, all])
+    }
+    alloc wrong := proc(name, why) {
+        st.errors += 1
+        if st.errors <= MOST_ERRORS { _say("wrong", [name, why]) }
+    }
+    try {
+        if args[1] == "--unpack" {
+            alloc mask := umask(63)                # 0o077
+            try { make_dir(args[3]) } finally { umask(mask) }
+            make_dir(sys.join(args[3], "all"))
+            archives.unpack(args[2], sys.join(args[3], "all"), tell, wrong)
+        } else {
+            alloc names := []
+            alloc b := stdin_read_bytes()
+            alloc from := 0
+            for i, c in b {
+                if c == 0 {
+                    append(names, bytes_to_string(b[from:i]))
+                    from := i + 1
+                }
+            }
+            archives.pack(args[2], args[3], names, tell, wrong)
+        }
+        _say("done", [])
+    } except e { _say("failed", [sys.told(e)]) }
+    return true
+}
+
+# --- jobs -------------------------------------------------------------------------------------
+
+class Job {
+    alloc question := none
+    alloc planning := false
+    alloc files := 0
+    alloc size := 0
+    alloc size_done := 0
+
+    # `path` is what the errors are about when nothing works.
+    proc start(helper, argv, input, path, bin) {
+        self.path := path
+        self.bin := bin
+        self.stopped := false
+        self.over := false
+        self.good := false
+        self.errors := []
+        self.did := []
+        self.results := []
+        self.rest := to_bytes([])
+        self.cleaning := none
+        self.p := none
+        if helper == none { return self.error(path, "this program cannot start itself here") }
+        try {
+            self.p := process_start([*helper, *argv], {stdin: input == none ? "null" : "pipe", stdout: "pipe", stderr: "null"})
+            if input != none {
+                tcp_write(self.p.stdin, input)
+                tcp_close(self.p.stdin)
+            }
+        } except e { self.error(path, sys.told(e)) }
+        return none
+    }
+    proc error(path, why) {
+        append(self.errors, {path: path, why: why, op: none})
+        return none
+    }
+    proc part() { return self.size == 0 ? -1 : self.size_done >= self.size ? 1 : self.size_done / self.size }
+
+    proc step(ms) {
+        if self.over { return false }
+        alloc until := time_ms() + ms
+        loop self.p != none {
+            alloc left := until - time_ms()
+            if length(tcp_poll([self.p.stdout], [], left < 0 ? 0 : left)[0]) == 0 { return true }
+            alloc b := tcp_read(self.p.stdout, 65536)
+            if length(b) == 0 {
+                if not self.good and length(self.errors) == 0 { self.error(self.path, "there was not enough memory for it, or it is damaged") }
+                self.end()
+                break
+            }
+            self.take(b)
+            if time_ms() >= until { return true }
+        }
+        # what is left of it goes away
+        if self.cleaning == none {
+            if self.good and not self.stopped { try { self.arrive() } except e { self.error(self.path, sys.told(e)) } }
+            alloc left := [{do: "delete", from: p, note: ""} for p in self.passing() if sys.there(p)]
+            self.cleaning := jobs.Job("delete", left, self.bin)
+        }
+        alloc left := until - time_ms()
+        if self.cleaning.step(left < 1 ? 1 : left) { return true }
+        for e in self.cleaning.errors { append(self.errors, e) }
+        self.over := true
+        return false
+    }
+
+    # Lines from the other process.
+    proc take(b) {
+        alloc all := self.rest + b
+        alloc from := 0
+        for i, c in all {
+            if c != 10 { continue }
+            alloc words := split_tabs(bytes_to_string(all[from:i]))
+            from := i + 1
+            if words[0] == "at" and length(words) == 3 {
+                self.size_done := int(words[1])
+                self.size := int(words[2])
+            } elif words[0] == "wrong" and length(words) == 3 {
+                self.error(words[1], words[2])
+            } elif words[0] == "failed" and length(words) == 2 {
+                self.error(self.path, words[1])
+            } elif words[0] == "done" { self.good := true }
+        }
+        self.rest := all[from:]
+        return none
+    }
+
+    proc end() {
+        if self.p == none { return none }
+        process_stop(self.p.process, true)
+        process_wait(self.p.process, -1)
+        tcp_close(self.p.stdout)
+        self.p := none
+        return none
+    }
+    # Give up. What is there so far goes away in the next steps.
+    proc stop() {
+        if self.over or self.p == none { return none }
+        self.stopped := true
+        self.end()
+        return none
+    }
+    # Something new has got its name.
+    proc came(path) {
+        append(self.did, {did: "made", path: path})
+        append(self.results, path)
+        return none
+    }
+}
+
+proc split_tabs(s) {
+    alloc out := []
+    alloc b := string_bytes(s)
+    alloc from := 0
+    for i in 0..length(b) + 1 {
+        if i == length(b) or b[i] == 9 {
+            append(out, bytes_to_string(b[from:i]))
+            from := i + 1
+        }
+    }
+    return out
+}
+
+proc passing_path(folder, ending) {
+    jobs.part_number[0] += 1
+    return sys.join(folder, f".omg-part-{time_ms()}-{jobs.part_number[0]}{ending}")
+}
+
+# A folder that is closed to its owner can only be moved after opening it.
+proc rename(from, to) {
+    alloc about := sys.look(from)
+    if about.kind != "dir" or sys.windows[0] or (about.mode & 128) != 0 { return file_rename(from, to) }
+    chmod(from, about.mode | 128)
+    try { file_rename(from, to) } except e {
+        chmod(from, about.mode)
+        raise(sys.raw(e))
+    }
+    chmod(to, about.mode)
+    return none
+}
+
+# Everything out of an archive, beside it.
+class Unpack extends Job {
+    alloc kind := "unpack"
+
+    proc init(helper, path, bin) {
+        self.folder := sys.parent(path)
+        self.temp := passing_path(self.folder, "")
+        self.start(helper, ["--unpack", path, self.temp], none, path, bin)
+    }
+    proc passing() { return [self.temp] }
+    # One thing keeps its name. Several get a folder that is called like the
+    # archive, so that they do not lie about among what is there.
+    proc arrive() {
+        alloc all := sys.join(self.temp, "all")
+        alloc names := read_dir(all)
+        if length(names) == 0 {
+            if length(self.errors) == 0 { self.error(self.path, "there is nothing in it") }
+            return none
+        }
+        alloc one := length(names) == 1
+        alloc to := sys.free_path(self.folder, one ? names[0] : archives.bare(sys.leaf(self.path)))
+        rename(one ? sys.join(all, names[0]) : all, to)
+        return self.came(to)
+    }
+}
+
+# An archive at `path` of these names in `folder`. Its ending says which kind.
+class Pack extends Job {
+    alloc kind := "pack"
+
+    proc init(helper, path, folder, names, bin) {
+        self.to := path
+        self.temp := passing_path(sys.parent(path), ending(path))
+        alloc list := []
+        for n in names {
+            append(list, n)
+            append(list, "\0")
+        }
+        self.start(helper, ["--pack", self.temp, folder], string_bytes(list_join(list, "")), path, bin)
+    }
+    proc passing() { return [self.temp, self.temp + ".part"] }
+    proc arrive() {
+        # somebody else may have been quicker
+        alloc to := sys.free_path(sys.parent(self.to), sys.leaf(self.to))
+        file_rename(self.temp, to)
+        return self.came(to)
+    }
+}
+
+# How the name of an archive that can be made here ends, or "".
+proc ending(path) {
+    alloc b := string_bytes(path)
+    for e in archives.PACKED {
+        alloc n := length(e)
+        if length(sys.leaf(path)) > n and str.to_lower(bytes_to_string(b[length(b) - n:])) == e { return e }
+    }
+    return ""
+}

@@ -1,0 +1,326 @@
+;;;omg
+
+# tools/lib/place.omg
+#
+# Puts what comes out of an archive on the disk, below one directory and
+# nowhere else. Whoever made the archive has chosen the names in it, and an
+# archive can come from anybody. So
+#
+# - a name with ".." in it is refused, and one that begins with "/" counts
+#   from the directory;
+# - nothing is written through a link that came with the archive, or into a
+#   directory behind one;
+# - a file that is in the way is removed and not written into: it can be a
+#   link, or have other names elsewhere;
+# - files are closed to others until they are whole, and get their rights at
+#   the end, directories when everything is in them.
+#
+#     alloc p := place.Place(dir, {}, proc(name, why) { ... what was left out ... })
+#     if p.file(entry) { p.write(bytes, from, to) ... p.close() }
+#     p.dir(entry)  p.link(entry)  p.hard(entry)
+#     p.end()
+#
+# An entry has a name, `mode`, `mtime` in ms or none, and for links `to`; see
+# tar.omg. Options: `keep` what is there already, `rights` just as the
+# archive has them, instead of those that new files may have, `owner` the
+# same for whom it belongs to, `now` as the time of everything, `own` leaves
+# directories alone that were there before, and `windows` for names that
+# Windows cannot have.
+
+import "std/str" as str
+
+alloc PIECE := 1_048_576
+
+proc _info(path, follow) {
+    try { return file_info(path, follow) } except e { }
+    return none
+}
+
+proc why(e) {
+    alloc text := f"{e}"
+    alloc from := str_find(text, "Error: ")
+    alloc end := str_find(text, " (os error ")
+    return text[from < 0 ? 0 : from + 7:end < 0 ? length(text) : end]
+}
+
+# The parts of a name without what means nothing in it, or none when it
+# leads out of where it should stay.
+proc parts(name) {
+    alloc out := []
+    for part in str.split(name, "/") {
+        if part == "" or part == "." { continue }
+        if part == ".." { return none }
+        append(out, part)
+    }
+    return out
+}
+
+alloc DEVICES := ["CON", "PRN", "AUX", "NUL"]
+
+# What Windows takes for something else than a plain name.
+proc strange(part) {
+    for c in part {
+        if string_bytes(c)[0] < 32 or c in "<>:\"|?*\\" { return true }
+    }
+    if part[-1:] in [".", " "] { return true }
+    alloc dot := str_find(part, ".")
+    alloc stem := str.to_upper(dot < 0 ? part : part[:dot])
+    if stem in DEVICES { return true }
+    return length(stem) == 4 and stem[:3] in ["COM", "LPT"] and stem[3] in "123456789"
+}
+
+class Place {
+    proc init(dir, options, wrong) {
+        self.root := dir
+        self.o := {keep: false, rights: false, owner: false, now: false, own: false, windows: false, **options}
+        self.wrong := wrong
+        self.mask := umask(18)
+        umask(self.mask)
+        # The links that came with this archive, by their numbers on the disk:
+        # where a disk takes A and a for the same, names would not do.
+        self.links := {}
+        self.made := {}                # directories that are known to be there, by their paths
+        self.late := []                # what they get at the end
+        self.h := none
+        self.at := none
+        self.entry := none
+        self.count := 0
+        self.full := false             # the disk is
+    }
+
+    # Where something goes. Makes the directories on the way. none, after
+    # saying why, when it goes nowhere.
+    proc path(e) {
+        alloc list := parts(e.name)
+        if list == none { return self.no(e, "a name with \"..\" in it leads out of here") }
+        if length(list) == 0 { return self.root }
+        if self.o.windows {
+            for part in list {
+                if strange(part) { return self.no(e, "Windows has no such names") }
+            }
+        }
+        alloc at := self.root
+        for part in list[:length(list) - 1] {
+            at := below(at, part)
+            if has_key(self.made, at) { continue }
+            if self.came(at) { return self.no(e, f"it would go through {at}, a link that came with the archive") }
+            # A link that was there before is the user's own.
+            alloc there := _info(at, true)
+            if there == none {
+                if _info(at, false) != none { return self.no(e, f"{at} is a link that leads to nothing") }
+                try { make_dir(at) } except why_ { return self.failed(e, why_) }
+            } elif there.kind != "dir" {
+                return self.no(e, f"{at} is not a directory")
+            }
+            self.made[at] := true
+        }
+        return below(at, list[-1])
+    }
+
+    # Is this a link from the archive?
+    proc came(at) {
+        alloc it := _info(at, false)
+        return it != none and it.kind == "link" and has_key(self.links, f"{it.dev}:{it.inode}")
+    }
+
+    proc no(e, text) {
+        self.wrong(e.name, text)
+        return none
+    }
+    proc failed(e, x) {
+        if str_find(f"{x}", "(os error 28)") >= 0 or str_find(f"{x}", "(os error 112)") >= 0 { self.full := true }
+        return self.no(e, why(x))
+    }
+
+    # Nothing is in the way any more at `at`. False, after saying why, when
+    # something has to stay there.
+    proc free(e, at) {
+        alloc there := _info(at, false)
+        if there == none { return true }
+        if there.kind == "dir" {
+            # an empty one can go: nothing is lost with it
+            if not self.o.keep and not has_key(self.made, at) and length(read_dir(at)) == 0 {
+                remove_dir(at)
+                return true
+            }
+            self.no(e, "there is a directory with this name")
+            return false
+        }
+        if self.o.keep {
+            self.no(e, "there is such a file already")
+            return false
+        }
+        file_remove(at)
+        return true
+    }
+
+    # Open a new file. The bytes come with write(), and close() ends it.
+    proc file(e) {
+        alloc at := self.path(e)
+        if at == none { return false }
+        if at == self.root { return self.no(e, "a file needs a name") != none }
+        try {
+            if not self.free(e, at) { return false }
+            alloc old := umask(63)
+            try { self.h := file_open(at, "wb") } finally { umask(old) }
+        } except x { return self.failed(e, x) != none }
+        self.at := at
+        self.entry := e
+        self.count += 1
+        return true
+    }
+
+    proc write(b, from, to) {
+        if self.h == none { return none }
+        try {
+            alloc whole := from == 0 and to == length(b)
+            file_write(self.h, whole ? b : b[from:to])
+        } except x {
+            self.failed(self.entry, x)
+            self.drop()
+        }
+        return none
+    }
+
+    proc close() {
+        if self.h == none { return false }
+        try {
+            alloc h := self.h
+            self.h := none
+            file_close(h)
+            self.finish(self.at, self.entry)
+        } except x {
+            self.failed(self.entry, x)
+            self.drop()
+            return false
+        }
+        self.at := none                # drop() has nothing to do with it any more
+        return true
+    }
+
+    # What was written of a file goes away again.
+    proc drop() {
+        if self.h != none {
+            alloc h := self.h
+            self.h := none
+            try { file_close(h) } except x { }
+        }
+        if self.at != none {
+            try { file_remove(self.at) } except x { }
+        }
+        self.at := none
+        return none
+    }
+
+    # Owner, rights and time.
+    proc finish(at, e) {
+        alloc most := self.o.rights ? 4095 : 511 & (4095 - self.mask)
+        if self.o.owner and e.uid >= 0 {
+            try {
+                file_set_owner(at, e.uid, e.gid)
+            } except x {
+                # A program that runs as its owner must not become one that
+                # runs as somebody else.
+                most := most & 1023
+            }
+        }
+        # with nothing said, what a new file or directory gets
+        chmod(at, e.mode == none ? (e.kind == "dir" ? 511 : 438) & (4095 - self.mask) : e.mode & most)
+        if not self.o.now and e.mtime != none { file_set_mtime(at, e.mtime) }
+        return none
+    }
+
+    proc dir(e) {
+        alloc at := self.path(e)
+        if at == none { return false }
+        try {
+            alloc there := _info(at, false)
+            if there != none and there.kind != "dir" {
+                # a link that somebody has made to a directory elsewhere stays
+                if there.kind == "link" and not self.came(at) {
+                    alloc behind := _info(at, true)
+                    if behind != none and behind.kind == "dir" {
+                        self.made[at] := true
+                        return true
+                    }
+                }
+                if not self.free(e, at) { return false }
+                there := none
+            }
+            if there == none {
+                alloc old := umask(63)
+                try { make_dir(at) } finally { umask(old) }
+                self.count += 1
+            } elif self.o.own {
+                return true
+            }
+            self.made[at] := true
+            append(self.late, [at, e])
+        } except x { return self.failed(e, x) != none }
+        return true
+    }
+
+    proc link(e) {
+        alloc at := self.path(e)
+        if at == none { return false }
+        if at == self.root { return self.no(e, "a link needs a name") != none }
+        try {
+            if not self.free(e, at) { return false }
+            make_link(e.to, at)
+            alloc it := _info(at, false)
+            if it != none { self.links[f"{it.dev}:{it.inode}"] := true }
+            if self.o.owner { try { file_set_owner(at, e.uid, e.gid) } except x { } }
+            self.count += 1
+        } except x { return self.failed(e, x) != none }
+        return true
+    }
+
+    # Another name of a file that came before. OMG cannot give a file a
+    # second name, so it is a copy.
+    proc hard(e) {
+        alloc list := parts(e.to)
+        if list == none or length(list) == 0 { return self.no(e, f"it is the same as {e.to}, which is not in here") != none }
+        alloc from := self.root
+        for part in list {
+            if self.came(from) { return self.no(e, f"it is the same as {e.to}, which is behind a link") != none }
+            from := below(from, part)
+        }
+        alloc there := _info(from, false)
+        if there == none { return self.no(e, f"it is the same as {e.to}, which is not there") != none }
+        if there.kind == "link" { return self.link({**e, to: link_target(from)}) }
+        if there.kind != "file" { return self.no(e, f"it is the same as {e.to}, which is no file") != none }
+        alloc h := none
+        try { h := file_open(from, "rb") } except x { return self.failed(e, x) != none }
+        try {
+            if self.path(e) == from { return true }
+            if not self.file(e) { return false }
+            loop self.h != none {
+                alloc b := file_read(h, PIECE)
+                if length(b) == 0 { break }
+                self.write(b, 0, length(b))
+            }
+        } finally { file_close(h) }
+        return self.close()
+    }
+
+    # The directories, the inner ones first: a time that was set for one
+    # would not outlast the next file in it.
+    proc end() {
+        alloc i := length(self.late) - 1
+        alloc seen := {}
+        loop i >= 0 {
+            alloc [at, e] := self.late[i]
+            i -= 1
+            if has_key(seen, at) { continue }
+            seen[at] := true
+            try { self.finish(at, e) } except x { self.failed(e, x) }
+        }
+        self.late := []
+        return none
+    }
+}
+
+proc below(dir, name) {
+    if dir == "" or dir == "." { return name }
+    return dir[-1:] == "/" ? dir + name : f"{dir}/{name}"
+}

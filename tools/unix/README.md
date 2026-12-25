@@ -34,6 +34,7 @@ mistake, never ignored.
 | `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | |
 | `find` | `-H -L -P`; `-name -path -regex -lname` and the same with `i`; `-type -xtype -size -empty -perm -links -inum -samefile -user -group -uid -gid -nouser -nogroup -readable -writable -executable -mtime -mmin -newer` and the same with `a` and `c`; `-newerXY -daystart -fstype -maxdepth -mindepth -depth -xdev -prune -quit`; `-print -print0 -printf -ls -exec -execdir -ok -delete` and the ones that write to a file; `! -a -o , ( )` | Lists each folder in the order of the alphabet |
 | `free` | `-b -k -m -g -h` | |
+| `gzip`, `gunzip`, `zcat` | `-c -d -f -k -l -n -N -q -r -S ENDING -t -v -1`...`-9` | Only gzip: `.bz2`, `.xz` and `.zst` are refused, and so is the `.Z` of `compress` |
 | `grep` | `-E -F -i -n -v -w -x -c -l -L -o -q -s -r -h -H -b -a -m -A -B -C -e -f`, `--include`, `--exclude`, `--exclude-dir` | See [expressions](#expressions) |
 | `head` | `-n LINES -c BYTES -q -v -z`, `-5` | `-n -5`: all but the last five |
 | `hex` | | A small one, made to be read: bytes and letters side by side |
@@ -57,16 +58,19 @@ mistake, never ignored.
 | `sort` | `-b -d -f -g -h -i -M -n -r -R -V -c -C -m -s -u -z -k FROM[,TO] -t SIGN -o FILE`, `--files0-from` | By bytes, as GNU's does with `LC_ALL=C` |
 | `stat` | `-L -f -t -c FORMAT`, `--printf=FORMAT` | When a file was made is not known |
 | `tail` | `-n LINES -c BYTES -f -F -q -v -z -s SECONDS`, `--pid`, `--retry`, `-5`, `+5` | `-f` looks every second, or as `-s` says |
+| `tar` | `-c -x -t -f FILE -z -v -C DIR -k -m -p -O -h -T FILE -X FILE`, `--exclude`, `--strip-components`, `--owner`, `--group`, `--numeric-owner`, `--mtime`, `--sort=name` and more, see `--help` | See [archives](#archives) |
 | `tee` | `-a -i` | |
 | `touch` | `-c -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
 | `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
 | `uname` | `-a -m -n -r -s -v` | |
 | `uniq` | `-c -d -D -u -i -z -f FIELDS -s SIGNS -w SIGNS`, `--group`, `--all-repeated` | |
+| `unzip` | `-l -t -p -o -j -n -q -C -D -L -d DIR -x PATTERN` | See [archives](#archives) |
 | `uptime` | `-p -s` | |
 | `wc` | `-c -m -l -w -L`, `--total`, `--files0-from` | |
 | `which` | `-a` | |
 | `xargs` | `-0 -a FILE -d SIGN -E END -I NAME -L LINES -n COUNT -o -P COUNT -p -r -s SIZE -t -x` | |
 | `yes` | | |
+| `zip` | `-r -j -D -y -q -0`...`-9 -d -x PATTERN` | See [archives](#archives) |
 
 Exit codes are the usual ones: 0, 1 when something went wrong with a file,
 and for `grep` 1 when nothing was found and 2 when something went wrong.
@@ -117,6 +121,21 @@ which its elements were made, `rand()` has numbers of its own, and
 expressions (`@/x/`), `SYMTAB`, `FUNCTAB`, and the options for other
 programs' dialects.
 
+## Archives
+
+`tar` reads the formats of POSIX (ustar and pax), GNU and Unix V7, and
+writes POSIX. `-z` is only needed for writing: gzip is recognised. `zip`
+and `unzip` know files of any size, rights, links and exact times.
+Whatever an archive says, nothing is put outside the directory that it is
+unpacked in: names with `..` are refused, and nothing is written through a
+link that came with the same archive. As root `tar` gives files their
+owners back, everybody else gets them as their own.
+
+What they do not do: a second name of a file (a hard link) is unpacked as a
+copy, and packed as a file of its own. Pipes, devices and files with holes
+in GNU's or pax's way are left out, and they say so. No passwords, no
+archives in several parts, and of all the ways of packing only gzip's.
+
 ## Different from GNU's
 
 What a command prints is meant to be the same to the byte, but for messages
@@ -136,6 +155,11 @@ about mistakes, which are in our own words. Known differences:
 - `xargs` takes the exit statuses 129 to 159 for the end by a signal, and stops.
 - Moments are exact to milliseconds: `date +%N` ends in six zeros.
 - `chown -v` does not make up whose a file was that it cannot reach.
+- `gzip` and `zip` pack a little differently, so the bytes of an archive are
+  not the same. 16 MB of sources became 0.6 % larger than GNU's `gzip` makes
+  them, and took 1.4 seconds instead of 0.6.
+- `unzip` asks nothing. A file that is there already stays, unless `-o` is
+  given.
 
 ## Writing another one
 

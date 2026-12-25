@@ -33,7 +33,9 @@ General rules for all of them:
 | `tools/dev/http-bench.omg` | HTTP load generator |
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
 | `tools/lib/big.omg` | whole numbers of any size: `add`, `mul`, `split`, `power`, `text`, `parse`, ... |
-| `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib |
+| `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib, as a whole or a piece at a time |
+| `tools/lib/archives.omg` | whole archives for programs with a window. Under it `gz.omg`, `tar.omg`, `zip.omg`, and `place.omg`, which keeps what comes out inside one directory |
+| `tools/lib/own.omg` | how a program starts itself once more, for a second process that does the long or risky part |
 | `tools/test-all.omg` | runs the small tools once, cross-platform on Linux and Windows (cleans up its scratch dir) |
 
 Suite: `tests/run.sh tools`. More in `tools/README.md`.

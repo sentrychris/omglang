@@ -1,0 +1,150 @@
+;;;omg
+
+# zip: many files in one, as Windows and most others can open it. The
+# format is in tools/lib/zip.omg.
+
+import "std/str" as str
+import "../lib/zip.omg" as zip
+import "lib/cmd.omg" as cmd
+import "lib/glob.omg" as glob
+
+cmd.st.usage := "[-r] [-jDyq0123456789] [-d] ARCHIVE[.zip] FILE... [-x PATTERN...]"
+
+alloc st := {quiet: false, deep: false, flat: false, dirs: true, links: false, level: 6, exclude: [], old: {}, own: none, w: none, count: 0}
+
+proc wrong(text) { cmd.complain(text) }
+
+proc left_out(name) {
+    for g in st.exclude { if glob.fits(g, name) { return true } }
+    return false
+}
+
+# The files that are meant, as [path, name, about], in their order.
+proc collect(path, out) {
+    alloc about := cmd.info(path, not st.links)
+    if about == none { return cmd.warn(f"{path}: No such file or directory") }
+    if st.own != none and about.dev == st.own.dev and about.inode == st.own.inode { return none }
+    alloc name := st.flat ? cmd.base(path) : path
+    loop name[:1] == "/" { name := name[1:] }
+    loop name[:2] == "./" { name := name[2:] }
+    if name == "." { name := "" }
+    if about.kind == "dir" {
+        if name != "" and name[-1:] != "/" { name += "/" }
+        if name != "" and st.dirs and not st.flat and not left_out(name) { append(out, [path, name, about]) }
+        if not st.deep { return none }
+        alloc names := []
+        try { names := read_dir(path) } except e { return wrong(f"{path}: {cmd.why(e)}") }
+        for n in names { collect(cmd.under(path, n), out) }
+        return none
+    }
+    if about.kind == "other" { return cmd.warn(f"{path}: neither a file nor a directory; it is left out") }
+    for part in str.split(name, "/") {
+        if part == ".." { return wrong(f"{path}: a name with \"..\" in it cannot be in an archive") }
+    }
+    if not left_out(name) { append(out, [path, name, about]) }
+    return none
+}
+
+proc add(path, name, about) {
+    alloc w := st.w
+    alloc e := {name: name, kind: about.kind, size: about.kind == "file" ? about.size : 0, mode: about.mode, mtime: about.mtime}
+    alloc h := none
+    if e.kind == "file" {
+        try { h := file_open(path, "rb") } except x { return wrong(f"{path}: {cmd.why(x)}") }
+    }
+    w.begin(e, st.level > 0)
+    if h != none {
+        try {
+            loop true {
+                alloc b := tcp_read(h, cmd.PIECE)
+                if length(b) == 0 { break }
+                w.data(b)
+            }
+        } finally { file_close(h) }
+    } elif e.kind == "link" { w.data(string_bytes(link_target(path))) }
+    alloc r := w.done()
+    st.count += 1
+    alloc way := r.method == 8 ? "deflated" : "stored"
+    alloc share := r.size == 0 or r.packed >= r.size ? 0 : (200 * (r.size - r.packed) // r.size + 1) // 2
+    if not st.quiet { cmd.line(f"{has_key(st.old, name) ? "updating" : "  adding"}: {name} ({way} {share}%)") }
+    return none
+}
+
+proc main() {
+    alloc words := []
+    alloc after := false
+    for w in args[1:] {
+        if w == "-x" or w == "-i" { after := true } elif after and w[:1] != "-" { append(st.exclude, glob.compile(w, false)) } else {
+            after := false
+            append(words, w)
+        }
+        if w == "-i" { cmd.bad_usage("unknown option -i") }
+    }
+    alloc o := cmd.parse(words, "rjDyqd0123456789", {"recurse-paths": "r", "junk-paths": "j", "no-dir-entries": "D", "symlinks": "y", "quiet": "q", "delete": "d"})
+    if length(o.rest) == 0 { cmd.bad_usage("which archive?") }
+    st.quiet := o.q > 0
+    st.deep := o.r > 0
+    st.flat := o.j > 0
+    st.dirs := o.D == 0
+    st.links := o.y > 0
+    for [letter, value] in o.given { if letter in "0123456789" { st.level := int(letter) } }
+    alloc path := o.rest[0]
+    if str_find(cmd.base(path), ".") < 0 { path += ".zip" }
+    alloc names := o.rest[1:]
+    if length(names) == 0 { cmd.bad_usage("which files?") }
+    st.own := cmd.info(path, true)
+    alloc before := none
+    if st.own != none {
+        try { before := zip.open(path) } except e { cmd.fail_with(3, f"{path}: {cmd.why(e)}") }
+        for e in before.entries { st.old[e.name] := true }
+    } elif o.d > 0 { cmd.fail_with(13, f"{path}: No such file or directory") }
+    alloc list := []
+    alloc new := {}
+    if o.d > 0 {
+        alloc globs := [glob.compile(n, false) for n in names]
+        for e in before.entries {
+            for g in globs {
+                if glob.fits(g, e.name) and not has_key(new, e.name) {
+                    new[e.name] := true
+                    if not st.quiet { cmd.line(f"deleting: {e.name}") }
+                }
+            }
+        }
+        if length(new) == 0 { cmd.fail_with(12, "Nothing to do!") }
+    } else {
+        for n in names { collect(n, list) }
+        alloc once := []
+        for x in list {
+            if not has_key(new, x[1]) { append(once, x) }
+            new[x[1]] := true
+        }
+        list := once
+        if length(list) == 0 { cmd.fail_with(12, f"Nothing to do! ({path})") }
+    }
+    st.w := zip.Writer(path, st.level)
+    try {
+        # what was there and stays goes over as it is, and what is new comes
+        # to the place of the old
+        if before != none {
+            for e in before.entries {
+                if not has_key(new, e.name) {
+                    st.w.again(before, e)
+                } elif o.d == 0 {
+                    for x in list { if x[1] == e.name { add(x[0], x[1], x[2]) } }
+                    dict_delete(new, e.name)
+                }
+            }
+        }
+        for x in list { if has_key(new, x[1]) { add(x[0], x[1], x[2]) } }
+        if before != none { before.close() }
+        st.w.end()
+        if st.own != none { chmod(path, st.own.mode) }
+    } except e {
+        st.w.drop()
+        cmd.fail_with(14, f"{path}: {cmd.why(e)}")
+    }
+    # 18: something could not be read, but the rest is in it
+    if cmd.st.code != 0 { cmd.st.code := 18 }
+}
+
+cmd.run("zip", main)

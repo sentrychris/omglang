@@ -1,0 +1,231 @@
+;;;omg
+
+# tools/unix/lib/gz_main.omg: what gzip, gunzip and zcat have in common
+
+import "cmd.omg" as cmd
+import "copy.omg" as copy
+import "../../lib/gz.omg" as gz
+import "std/str" as str
+
+cmd.st.usage := "[-cdfklnNqrtv123456789] [-S ENDING] [FILE...]"
+
+alloc st := {unpack: false, print: false, force: false, keep: false, name: false, quiet: false, test: false, list: false, tells: false, level: 6, ending: ".gz", deep: false, bad: false}
+
+proc complain(text) {
+    cmd.complain(text)
+    st.bad := true
+}
+
+# Endings that a packed file can have, and what is left without them.
+proc without(name) {
+    for ending in [st.ending, ".gz", "-gz", ".z", "-z"] {
+        if length(name) > length(ending) and str.ends_with(str.to_lower(name), str.to_lower(ending)) { return name[:length(name) - length(ending)] }
+    }
+    for ending in [".tgz", ".taz"] {
+        if length(name) > 4 and str.ends_with(str.to_lower(name), ending) { return name[:length(name) - 4] + ".tar" }
+    }
+    return none
+}
+
+proc share(small, large) {
+    if large == 0 { return "  0.0%" }
+    alloc tenths := (large - small) * 1000 // large
+    alloc minus := tenths < 0
+    if minus { tenths := -tenths }
+    return cmd.pad_left(f"{minus ? "-" : ""}{tenths // 10}.{tenths % 10}%", 6)
+}
+
+# From the open file h to `out`, a proc for bytes. Returns {size, packed,
+# about}.
+proc through(h, out, name, mtime) {
+    alloc n := {in_: 0, out: 0}
+    if st.unpack {
+        alloc b := tcp_read(h, cmd.PIECE)
+        loop length(b) > 0 and length(b) < 18 {
+            alloc x := tcp_read(h, cmd.PIECE)
+            if length(x) == 0 { break }
+            b := b + x
+        }
+        if not gz.is_gz(b) {
+            alloc other := gz.other(b)
+            if st.force and st.print and other == none {
+                # as cat
+                loop length(b) > 0 {
+                    out(b)
+                    b := tcp_read(h, cmd.PIECE)
+                }
+                return {size: 0, packed: 0, about: {name: "", mtime: 0}}
+            }
+            if length(b) == 0 { raise("unexpected end of file") }
+            raise(other == none ? "not in gzip format" : f"packed with {other}, which is not known here")
+        }
+        alloc about := gz.unpack(b, h, proc(x, from, to) {
+            n.out += to - from
+            out(x[from:to])
+        })
+        if about.more {
+            cmd.warn("decompression OK, trailing garbage ignored")
+            if cmd.st.code == 0 { cmd.st.code := 2 }
+        }
+        return {size: n.out, packed: 0, about: about}
+    }
+    alloc p := gz.Packer(proc(b) {
+        n.out += length(b)
+        out(b)
+    }, st.level, st.name ? name : "", st.name ? mtime : 0)
+    loop true {
+        alloc b := tcp_read(h, cmd.PIECE)
+        if length(b) == 0 { break }
+        n.in_ += length(b)
+        p.add(b)
+    }
+    p.end()
+    return {size: n.in_, packed: n.out, about: none}
+}
+
+proc nothing(b) { }
+
+# Standard input, to standard output.
+proc stream() {
+    if not st.unpack and not st.force and cmd.is_terminal(1) {
+        cmd.fail("compressed data not written to a terminal. Use -f to force compression.")
+    }
+    try {
+        through(cmd.stdin(), st.test ? nothing : cmd.put, "", 0)
+    } except e { complain(f"stdin: {cmd.why(e)}") }
+}
+
+proc file(path) {
+    alloc about := cmd.info(path, st.force or st.print or st.test)
+    if about == none and st.unpack and without(path) == none {
+        # `gunzip a` for a.gz
+        about := cmd.info(path + st.ending, st.force or st.print)
+        if about != none { path := path + st.ending }
+    }
+    if about == none { return complain(f"{path}: No such file or directory") }
+    if about.kind == "dir" {
+        if st.deep {
+            for name in read_dir(path) { file(cmd.under(path, name)) }
+            return none
+        }
+        if cmd.st.code == 0 { cmd.st.code := 2 }
+        return cmd.warn(f"{path} is a directory -- ignored")
+    }
+    if about.kind != "file" { return complain(f"{path} is not a regular file") }
+    alloc to := none
+    if not st.print and not st.test {
+        if st.unpack {
+            to := without(path)
+            if to == none {
+                if cmd.st.code == 0 { cmd.st.code := 2 }
+                return cmd.warn(f"{path}: unknown suffix -- ignored")
+            }
+        } else {
+            if without(path) != none and not st.force {
+                return cmd.warn(f"{path} already has {st.ending} suffix -- unchanged")
+            }
+            to := path + st.ending
+        }
+    }
+    alloc h := none
+    try { h := file_open(path, "rb") } except e { return complain(f"{path}: {cmd.why(e)}") }
+    alloc out := none
+    try {
+        try {
+            if to == none {
+                alloc r := through(h, st.test ? nothing : cmd.put, cmd.base(path), about.mtime)
+                if st.tells { cmd.to_stderr(f"{path}:\t{st.test ? " OK" : (st.unpack ? share(about.size, r.size) : share(r.packed, r.size))}\n") }
+                return none
+            }
+            if cmd.info(to, false) != none {
+                if not st.force and not (cmd.is_terminal(0) and cmd.ask(f"{to} already exists; do you wish to overwrite (y or n)?")) {
+                    if cmd.st.code == 0 { cmd.st.code := 2 }
+                    return cmd.warn(f"{to} already exists; not overwritten")
+                }
+                file_remove(to)
+            }
+            out := copy.closed(proc() { return file_open(to, "wb") })
+            alloc r2 := through(h, proc(b) { cmd.write_all(out, b) }, cmd.base(path), about.mtime)
+            alloc o := out
+            out := none
+            file_close(o)
+            copy.st.keep := true
+            # the name inside of the file is only for -N, and only its last part
+            alloc when := st.unpack and st.name and r2.about.mtime > 0 ? r2.about.mtime : about.mtime
+            copy.rights(to, {**about, mtime: when}, true)
+            if st.unpack and st.name and r2.about.name != "" {
+                alloc right := cmd.under(cmd.above(to), cmd.base(r2.about.name))
+                if right != to and cmd.info(right, false) == none and cmd.base(r2.about.name) != ".." and cmd.base(r2.about.name) != "." {
+                    file_rename(to, right)
+                    to := right
+                }
+            }
+            if st.tells {
+                alloc saved := st.unpack ? share(about.size, r2.size) : share(r2.packed, r2.size)
+                cmd.to_stderr(f"{path}:\t{saved} -- {st.keep ? "created" : "replaced with"} {to}\n")
+            }
+            if not st.keep { file_remove(path) }
+        } except e {
+            complain(f"{path}: {cmd.why(e)}")
+            if out != none {
+                file_close(out)
+                file_remove(to)
+            }
+        }
+    } finally { file_close(h) }
+}
+
+proc table(files) {
+    cmd.line("         compressed        uncompressed  ratio uncompressed_name")
+    alloc all := [0, 0]
+    for path in files {
+        alloc about := cmd.info(path, true)
+        if about == none {
+            complain(f"{path}: No such file or directory")
+            continue
+        }
+        alloc h := cmd.open(path)
+        if h == none { continue }
+        alloc keep := st.print
+        st.print := false
+        try {
+            alloc r := through(h, nothing, "", 0)
+            cmd.line(f"{cmd.pad_left(f"{about.size}", 19)} {cmd.pad_left(f"{r.size}", 19)} {share(about.size, r.size)} {without(path) ?? path}")
+            all[0] += about.size
+            all[1] += r.size
+        } except e { complain(f"{path}: {cmd.why(e)}") } finally { file_close(h) }
+        st.print := keep
+    }
+    if length(files) > 1 { cmd.line(f"{cmd.pad_left(f"{all[0]}", 19)} {cmd.pad_left(f"{all[1]}", 19)} {share(all[0], all[1])} (totals)") }
+}
+
+# `usual` are the options that the name of the command stands for.
+proc work(usual) {
+    alloc o := cmd.options("cdfklnNqrtvS:123456789", {
+        "stdout": "c", "to-stdout": "c", "decompress": "d", "uncompress": "d", "force": "f", "keep": "k", "list": "l",
+        "no-name": "n", "name": "N", "quiet": "q", "recursive": "r", "test": "t", "verbose": "v", "suffix": "S", "fast": "1", "best": "9"
+    })
+    st.unpack := o.d > 0 or o.t > 0 or o.l > 0 or "d" in usual
+    st.print := o.c > 0 or "c" in usual
+    st.force := o.f > 0
+    st.keep := o.k > 0
+    st.test := o.t > 0
+    st.deep := o.r > 0
+    st.tells := o.v > 0 and o.q == 0
+    # The name and the time are written, but only -N reads them.
+    st.name := not st.unpack
+    for [letter, value] in o.given {
+        if letter in "123456789" { st.level := int(letter) }
+        if letter == "n" { st.name := false }
+        if letter == "N" { st.name := true }
+    }
+    if o.S != none {
+        if o.S == "" { cmd.bad_usage("an ending has to have letters") }
+        st.ending := o.S
+    }
+    if o.l > 0 { return table(length(o.rest) == 0 ? ["-"] : o.rest) }
+    if length(o.rest) == 0 { return stream() }
+    for path in o.rest { if path == "-" { stream() } else { file(path) } }
+    # a warning is 2, a mistake 1
+    if st.bad { cmd.st.code := 1 }
+}
