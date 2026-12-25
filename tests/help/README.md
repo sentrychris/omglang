@@ -12,6 +12,9 @@ a screen, as the [toolkit's tests](../ui/README.md) do.
 - **The window**: links with the mouse and with Tab, back and forward to
   the same place in a page, searching while somebody types, copying a
   part of a page and a whole example.
+- **Other languages**: pages in German, Arabic and Japanese that the test
+  writes, a translation that is older than its English page, text from
+  right to left with code in it, lines without blanks.
 - **`F1`**: which page belongs to which program, where the program for it
   is looked for, and that a window which is not run as a program does
   nothing. The login and the lock screen are such windows.
@@ -29,5 +32,7 @@ a screen, as the [toolkit's tests](../ui/README.md) do.
 
 `check.omg` compares the real pages with the programs: every program of
 the system has one, every option that a page speaks of is in the source of
-its program, and the options that a program lists are in its page. It reads
-and runs nothing.
+its program, and the options that a program lists are in its page. And it
+compares each translation with the English page that it was made from: the same
+parts, links and examples in the same order, and names in quotes as they are on
+the screen in that language. It reads and runs nothing.
