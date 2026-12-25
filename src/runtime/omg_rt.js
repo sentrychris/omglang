@@ -1418,19 +1418,28 @@ function omg_file_info(path, follow) {
         omg_panic('TypeError', 'file_info() expects (path: str, follow: bool)');
     }
     let st;
-    try { st = follow ? _omg_fs.statSync(path) : _omg_fs.lstatSync(path); }
+    const exact = { bigint: true };
+    try { st = follow ? _omg_fs.statSync(path, exact) : _omg_fs.lstatSync(path, exact); }
     catch (e) {
         if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return null;
         omg_panic('ValueError', "cannot stat '" + path + "': " + ((e && e.code) || 'error'));
     }
     const out = new Map();
     out.set('kind', st.isFile() ? 'file' : st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'other');
-    out.set('size', BigInt(st.size));
-    out.set('mtime', BigInt(Math.floor(st.mtimeMs)));
-    out.set('mode', BigInt(st.mode & 0o7777));
-    out.set('uid', BigInt(st.uid));
-    out.set('gid', BigInt(st.gid));
-    out.set('links', BigInt(st.nlink));
+    out.set('size', st.size);
+    out.set('mtime', st.mtimeMs);
+    out.set('mode', st.mode & 0o7777n);
+    out.set('uid', st.uid);
+    out.set('gid', st.gid);
+    out.set('links', st.nlink);
+    out.set('dev', st.dev);
+    out.set('inode', BigInt.asIntN(64, st.ino));
+    out.set('blocks', st.blocks);
+    out.set('atime', st.atimeMs);
+    out.set('ctime', st.ctimeMs);
+    out.set('special', st.isCharacterDevice() ? 'char' : st.isBlockDevice() ? 'block'
+        : st.isFIFO() ? 'pipe' : st.isSocket() ? 'socket' : '');
+    out.set('rdev', st.rdev);
     return out;
 }
 

@@ -734,7 +734,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 1, maxArgs: 2,
         summary: 'What is at a path: its kind, size, age and permissions.',
-        returns: 'A dict with `kind` (`"file"`, `"dir"`, `"link"` or `"other"`), `size` in bytes, `mtime` in milliseconds since 1970, `mode`, the permission bits, `uid` and `gid`, its owner and group, and `links`, how many names it has. `none` when nothing is there.',
+        returns: 'A dict with `kind` (`"file"`, `"dir"`, `"link"` or `"other"`), `size` in bytes, `mtime` in milliseconds since 1970, `mode`, the permission bits, `uid` and `gid`, its owner and group, and `links`, how many names it has; `dev` and `inode`, the same for two names of one file; `blocks` of 512 bytes, the room it takes; `atime` and `ctime`, the last read and the last change of any sort; `special`, which for `"other"` is `"char"`, `"block"`, `"pipe"` or `"socket"`; `rdev`, the number of a device. `none` when nothing is there.',
         returnType: 'dict',
         see: ['is_dir', 'file_size', 'file_mtime', 'chmod'],
         example: 'emit file_info(".").kind               # → dir\nemit file_info("no/such/file") == none  # → true'
