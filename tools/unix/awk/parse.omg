@@ -1,0 +1,1142 @@
+;;;omg
+
+# tools/unix/awk/parse.omg: reads an awk program
+#
+# The answer is {begin, main, end, functions, ...}: lists of statements, and
+# rules for the lines. A statement or an expression is a list whose first
+# entry says what it is, for example
+#
+#   ["num", 1.5]   ["str", "a"]   ["re", "a+b"]   ["field", e]
+#   ["var", n]     a variable of the whole program, by its number
+#   ["local", n]   one of the function it is in
+#   ["at", array, [e, ...]]   ["bin", "+", a, b]   ["assign", "+", where, e]
+#   ["call", f, [e, ...]]     ["own", "substr", [e, ...]]
+#   ["if", e, statement, statement]   ["forin", where, array, statement]
+#
+# Which names are arrays is worked out at the end, from how they are used and
+# from what they are given to.
+
+import "../lib/cmd.omg" as cmd
+import "../lib/letters.omg" as letters
+
+# The variables that awk itself has something to do with come first.
+alloc OWN := ["NF", "NR", "FNR", "FS", "RS", "OFS", "ORS", "SUBSEP", "CONVFMT", "OFMT", "FILENAME", "RSTART",
+    "RLENGTH", "RT", "ENVIRON", "ARGC", "ARGV", "IGNORECASE", "FPAT", "FIELDWIDTHS", "PROCINFO", "ERRNO", "ARGIND"]
+alloc NF := 0
+alloc NR := 1
+alloc FNR := 2
+alloc FS := 3
+alloc RS := 4
+alloc OFS := 5
+alloc ORS := 6
+alloc SUBSEP := 7
+alloc CONVFMT := 8
+alloc OFMT := 9
+alloc FILENAME := 10
+alloc RSTART := 11
+alloc RLENGTH := 12
+alloc RT := 13
+alloc ENVIRON := 14
+alloc ARGC := 15
+alloc ARGV := 16
+alloc IGNORECASE := 17
+alloc FPAT := 18
+alloc FIELDWIDTHS := 19
+alloc PROCINFO := 20
+alloc ERRNO := 21
+alloc ARGIND := 22
+
+alloc WORDS := {"BEGIN": 1, "END": 1, "BEGINFILE": 1, "ENDFILE": 1, "function": 1, "func": 1, "if": 1, "else": 1,
+    "while": 1, "for": 1, "do": 1, "break": 1, "continue": 1, "next": 1, "nextfile": 1, "exit": 1,
+    "return": 1, "delete": 1, "in": 1, "getline": 1, "print": 1, "printf": 1, "switch": 1, "case": 1,
+    "default": 1}
+
+# The functions awk has, with the least and the most they are given.
+alloc BUILTINS := {"length": [0, 1], "substr": [2, 3], "index": [2, 2], "split": [2, 4], "sub": [2, 3],
+    "gsub": [2, 3], "gensub": [3, 4], "match": [2, 3], "sprintf": [1, 1000], "sin": [1, 1],
+    "cos": [1, 1], "atan2": [2, 2], "exp": [1, 1], "log": [1, 1], "sqrt": [1, 1], "int": [1, 1],
+    "rand": [0, 0], "srand": [0, 1], "tolower": [1, 1], "toupper": [1, 1], "system": [1, 1],
+    "close": [1, 2], "fflush": [0, 1], "systime": [0, 0], "strftime": [0, 3], "mktime": [1, 2],
+    "and": [2, 1000], "or": [2, 1000], "xor": [2, 1000], "compl": [1, 1], "lshift": [2, 2],
+    "rshift": [2, 2], "strtonum": [1, 1], "asort": [1, 3], "asorti": [1, 3], "patsplit": [2, 4],
+    "typeof": [1, 1], "isarray": [1, 1]}
+
+alloc s := {b: to_bytes([]), at: 0, line: 1, where: "", tok: none, parens: 0}
+
+# `scope` is the function that is being read, or none, and `place` is BEGIN,
+# END and the like while such a rule is read.
+alloc p := {scope: none, globals: {}, arrays: [], functions: {}, calls: [], loops: 0, switches: 0, place: "", included: {}}
+
+proc wrong(text) {
+    cmd.fail_with(1, f"{s.where}, line {s.line}: {text}")
+}
+
+# === words ====================================================================
+#
+# A token is {k, v, at, line}: k is "num", "str", "name", "call" for a name
+# that a ( follows, "own" for a function of awk, "nl", "end", and for signs and
+# words of the language what they are.
+
+proc is_letter(c) { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 }
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+proc byte(i) { return i < length(s.b) ? s.b[i] : -1 }
+
+proc skip_blanks() {
+    loop true {
+        alloc c := byte(s.at)
+        if c == 32 or c == 9 or c == 13 {
+            s.at += 1
+        } elif c == 92 and byte(s.at + 1) == 10 {
+            s.at += 2
+            s.line += 1
+        } elif c == 92 and byte(s.at + 1) == 13 and byte(s.at + 2) == 10 {
+            s.at += 3
+            s.line += 1
+        } elif c == 35 {
+            loop s.at < length(s.b) and s.b[s.at] != 10 { s.at += 1 }
+        } else {
+            return none
+        }
+    }
+}
+
+alloc THREE := ["**="]
+alloc TWO := ["&&", "||", "==", "!=", "<=", ">=", ">>", "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "!~", "**", "|&"]
+alloc ONE := "{}()[];,+-*/%^!<>|?:~$=@"
+
+# Reads the next token into s.tok.
+proc advance() {
+    skip_blanks()
+    alloc from := s.at
+    alloc c := byte(from)
+    alloc t := {k: "", v: none, at: from, line: s.line}
+    s.tok := t
+    if c < 0 {
+        t.k := "end"
+    } elif c == 10 {
+        t.k := "nl"
+        s.at += 1
+        s.line += 1
+    } elif is_digit(c) or (c == 46 and is_digit(byte(from + 1))) {
+        t.k := "num"
+        t.v := number_here()
+    } elif is_letter(c) {
+        loop is_letter(byte(s.at)) or is_digit(byte(s.at)) { s.at += 1 }
+        t.v := bytes_to_string(s.b[from:s.at])
+        t.k := has_key(WORDS, t.v) ? t.v : (has_key(BUILTINS, t.v) ? "own" : (byte(s.at) == 40 ? "call" : "name"))
+        if t.k == "func" { t.k := "function" }
+    } elif c == 34 {
+        t.k := "str"
+        t.v := text_here()
+    } else {
+        alloc two := bytes_to_string(s.b[from:from + 2])
+        if bytes_to_string(s.b[from:from + 3]) in THREE {
+            t.k := "^="
+            s.at += 3
+        } elif two in TWO {
+            t.k := two == "**" ? "^" : two
+            s.at += 2
+        } elif str_find(ONE, two[0]) >= 0 {
+            t.k := two[0]
+            s.at += 1
+        } else {
+            wrong(f"what is '{two[0]}' doing here?")
+        }
+    }
+    return none
+}
+
+proc number_here() {
+    alloc from := s.at
+    if byte(from) == 48 and (byte(from + 1) == 120 or byte(from + 1) == 88) and in_hex(byte(from + 2)) >= 0 {
+        s.at += 2
+        alloc n := 0.0
+        loop in_hex(byte(s.at)) >= 0 {
+            n := n * 16.0 + float(in_hex(byte(s.at)))
+            s.at += 1
+        }
+        return n
+    }
+    loop is_digit(byte(s.at)) { s.at += 1 }
+    alloc whole := true
+    if byte(s.at) == 46 {
+        whole := false
+        s.at += 1
+        loop is_digit(byte(s.at)) { s.at += 1 }
+    }
+    if byte(s.at) == 101 or byte(s.at) == 69 {
+        alloc k := s.at + 1
+        if byte(k) == 43 or byte(k) == 45 { k += 1 }
+        if is_digit(byte(k)) {
+            whole := false
+            loop is_digit(byte(k)) { k += 1 }
+            s.at := k
+        }
+    }
+    if whole and byte(from) == 48 and s.at > from + 1 {
+        # 017 is 15, as in C
+        alloc n := 0.0
+        alloc octal := true
+        for i in from..s.at {
+            if s.b[i] > 55 { octal := false }
+            n := n * 8.0 + float(s.b[i] - 48)
+        }
+        if octal { return n }
+    }
+    alloc text := bytes_to_string(s.b[from:s.at])
+    if text[0] == "." { text := "0" + text }
+    return float(text)
+}
+
+proc in_hex(c) {
+    return is_digit(c) ? c - 48 : (c >= 97 and c <= 102 ? c - 87 : (c >= 65 and c <= 70 ? c - 55 : -1))
+}
+
+proc text_here() {
+    alloc from := s.at + 1
+    alloc i := from
+    loop byte(i) != 34 {
+        if byte(i) < 0 or byte(i) == 10 { wrong("a text without its other \"") }
+        i += byte(i) == 92 ? 2 : 1
+    }
+    s.at := i + 1
+    return unescaped(s.b[from:i])
+}
+
+# A text with its \n, \", \101 and \x41 made what they mean. Other backslashes
+# are dropped.
+proc unescaped(b) {
+    alloc any := false
+    for c in b { if c == 92 { any := true } }
+    if not any { return bytes_to_string(b) }
+    alloc out := to_bytes([])
+    alloc i := 0
+    alloc n := length(b)
+    alloc signs := {"97": 7, "98": 8, "102": 12, "110": 10, "114": 13, "116": 9, "118": 11, "34": 34, "47": 47, "92": 92}
+    loop i < n {
+        alloc c := b[i]
+        i += 1
+        if c != 92 {
+            append(out, c)
+            continue
+        }
+        if i == n {
+            append(out, 92)
+            break
+        }
+        c := b[i]
+        i += 1
+        if has_key(signs, c) {
+            append(out, signs[c])
+        } elif c == 10 {
+            # the text goes on in the next line
+            s.line += 1
+        } elif c >= 48 and c <= 55 {
+            alloc v := c - 48
+            alloc k := 1
+            loop k < 3 and i < n and b[i] >= 48 and b[i] <= 55 {
+                v := v * 8 + b[i] - 48
+                i += 1
+                k += 1
+            }
+            append(out, v & 255)
+        } elif c == 120 and i < n and in_hex(b[i]) >= 0 {
+            alloc v := 0
+            alloc k := 0
+            loop k < 2 and i < n and in_hex(b[i]) >= 0 {
+                v := v * 16 + in_hex(b[i])
+                i += 1
+                k += 1
+            }
+            append(out, v)
+        } else {
+            append(out, c)
+        }
+    }
+    return bytes_to_string(out)
+}
+
+# An expression to search for, whose / is the token now.
+proc expression_here() {
+    alloc from := s.tok.at + 1
+    alloc i := from
+    alloc set := -1
+    alloc out := to_bytes([])
+    loop true {
+        alloc c := byte(i)
+        if c < 0 or c == 10 { wrong("an expression without its other /") }
+        if c == 92 {
+            if byte(i + 1) == 47 {
+                append(out, 47)
+            } elif byte(i + 1) == 10 {
+                s.line += 1
+            } else {
+                append(out, 92)
+                append(out, byte(i + 1))
+            }
+            i += 2
+            continue
+        }
+        if set >= 0 {
+            if c == 93 and i > set { set := -1 }
+            if c == 91 and byte(i + 1) == 58 {
+                # [:alpha:]
+                append(out, c)
+                i += 1
+                loop byte(i) >= 0 and byte(i) != 10 and not (byte(i) == 58 and byte(i + 1) == 93) {
+                    append(out, byte(i))
+                    i += 1
+                }
+                continue
+            }
+        } elif c == 47 {
+            break
+        } elif c == 91 {
+            set := byte(i + 1) == 94 ? i + 2 : i + 1
+        }
+        append(out, c)
+        i += 1
+    }
+    s.at := i + 1
+    advance()
+    return bytes_to_string(out)
+}
+
+proc at(k) { return s.tok.k == k }
+
+proc said() { return s.tok.k == "nl" ? "the end of the line" : (s.tok.k == "end" ? "the end of the program" : f"'{s.tok.v ?? s.tok.k}'") }
+
+proc expect(k) {
+    if s.tok.k != k { wrong(f"{k} is expected, but there is {said()}") }
+    advance()
+}
+
+proc skip_lines() { loop at("nl") { advance() } }
+
+proc skip_ends() { loop at("nl") or at(";") { advance() } }
+
+# === names ====================================================================
+
+# The number of a variable of the whole program.
+proc global(name) {
+    if has_key(p.functions, name) { wrong(f"{name} is a function") }
+    if not has_key(p.globals, name) {
+        p.globals[name] := length(p.arrays)
+        append(p.arrays, false)
+    }
+    return p.globals[name]
+}
+
+proc variable(name) {
+    if p.scope != none and has_key(p.scope.names, name) { return ["local", p.scope.names[name], p.scope] }
+    return ["var", global(name)]
+}
+
+# Says that something is an array. True when that is news.
+proc is_array_now(node) {
+    if node[0] == "var" {
+        if p.arrays[node[1]] { return false }
+        p.arrays[node[1]] := true
+        return true
+    }
+    if node[0] == "local" {
+        if node[2].arrays[node[1]] { return false }
+        node[2].arrays[node[1]] := true
+        return true
+    }
+    return false
+}
+
+proc is_either(node) {
+    return node[0] == "local" and node[1] < length(node[2].either) and node[2].either[node[1]]
+}
+
+proc is_array(node) {
+    return node[0] == "var" ? p.arrays[node[1]] : (node[0] == "local" ? node[2].arrays[node[1]] : false)
+}
+
+proc array_of(node) {
+    is_array_now(node)
+    return node
+}
+
+# A function by its name, which may come later in the program.
+proc function_named(name) {
+    if not has_key(p.functions, name) {
+        p.functions[name] := {name: name, known: false, names: {}, arrays: [], either: [], count: 0, body: none}
+    }
+    return p.functions[name]
+}
+
+# === expressions ==============================================================
+#
+# From what binds least to what binds most. `free` is false right behind print,
+# where a > names a file.
+
+alloc ASSIGN := {"=": "", "+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%", "^=": "^"}
+
+proc expression(free) {
+    alloc a := either(free)
+    if not at("?") { return a }
+    advance()
+    skip_lines()
+    alloc b := expression(free)
+    skip_lines()
+    expect(":")
+    skip_lines()
+    return ["cond", a, b, expression(free)]
+}
+
+proc either(free) {
+    alloc a := both(free)
+    loop at("||") {
+        advance()
+        skip_lines()
+        a := ["or", a, both(free)]
+    }
+    return a
+}
+
+proc both(free) {
+    alloc a := member(free)
+    loop at("&&") {
+        advance()
+        skip_lines()
+        a := ["and", a, member(free)]
+    }
+    return a
+}
+
+proc member(free) {
+    alloc a := matching(free)
+    loop at("in") {
+        advance()
+        a := matching_from(comparison_from(["in", [a], array_here()], free), free)
+    }
+    return a
+}
+
+# The array after "in".
+proc array_here() {
+    if not at("name") { wrong(f"an array is expected, but there is {said()}") }
+    alloc node := variable(s.tok.v)
+    advance()
+    loop at("[") { node := ["at", array_of(node), places()] }
+    return array_of(node)
+}
+
+proc matching(free) { return matching_from(comparison(free), free) }
+
+proc matching_from(a, free) {
+    loop at("~") or at("!~") {
+        alloc no := at("!~")
+        advance()
+        a := ["match", no, a, comparison(free)]
+    }
+    return a
+}
+
+proc comparison(free) { return comparison_from(joined(free), free) }
+
+proc comparison_from(a, free) {
+    loop s.tok.k in ["<", "<=", "==", "!=", ">="] or (free and at(">")) {
+        alloc op := s.tok.k
+        advance()
+        a := ["cmp", op, a, joined(free)]
+    }
+    return a
+}
+
+# Can the token begin something that is joined to what is before it? A sign
+# would have been taken for a sum already.
+proc begins() {
+    return s.tok.k in ["num", "str", "name", "call", "own", "$", "!", "(", "++", "--", "-", "+", "@"]
+}
+
+proc joined(free) {
+    alloc a := sum()
+    loop true {
+        if at("|") or at("|&") {
+            # command | getline
+            alloc kind := s.tok.k
+            alloc held := [s.at, s.line, s.tok]
+            advance()
+            if not at("getline") {
+                s.at := held[0]
+                s.line := held[1]
+                s.tok := held[2]
+                return a
+            }
+            advance()
+            # what it gives can be added to and the like
+            a := sum_from(product_from(["getline", kind == "|" ? "run" : "both", target(), a]))
+        } elif begins() {
+            alloc b := sum()
+            if a[0] == "cat" { append(a[1], b) } else { a := ["cat", [a, b]] }
+        } else {
+            return a
+        }
+    }
+}
+
+# What getline reads into, or none.
+proc target() {
+    if at("$") or at("name") { return place(true) }
+    return none
+}
+
+proc sum() { return sum_from(product()) }
+
+proc sum_from(a) {
+    loop at("+") or at("-") {
+        alloc op := s.tok.k
+        advance()
+        a := ["bin", op, a, product()]
+    }
+    return a
+}
+
+proc product() { return product_from(unary()) }
+
+proc product_from(a) {
+    loop at("*") or at("/") or at("%") {
+        alloc op := s.tok.k
+        advance()
+        a := ["bin", op, a, unary()]
+    }
+    return a
+}
+
+proc unary() {
+    if at("!") {
+        advance()
+        return ["not", unary()]
+    }
+    if at("-") {
+        advance()
+        return ["neg", unary()]
+    }
+    if at("+") {
+        advance()
+        return ["plus", unary()]
+    }
+    return power()
+}
+
+proc power() {
+    alloc a := changed()
+    if not at("^") { return a }
+    advance()
+    return ["bin", "^", a, exponent()]
+}
+
+# After ^ a sign is possible, and another ^ comes first.
+proc exponent() {
+    if at("-") {
+        advance()
+        return ["neg", exponent()]
+    }
+    if at("+") {
+        advance()
+        return ["plus", exponent()]
+    }
+    if at("!") {
+        advance()
+        return ["not", exponent()]
+    }
+    return power()
+}
+
+proc is_place(node) { return node[0] in ["var", "local", "at", "field"] }
+
+# ++x, x++, x = 1 and what is none of them.
+proc changed() {
+    if at("++") or at("--") {
+        alloc by := at("++") ? 1.0 : -1.0
+        advance()
+        return ["before", by, place(true)]
+    }
+    alloc a := primary()
+    if not is_place(a) { return a }
+    if at("++") or at("--") {
+        alloc by := at("++") ? 1.0 : -1.0
+        advance()
+        if (at("++") or at("--")) and a[0] == "field" and is_place(a[1]) {
+            # $$a++++ is $($a++)++
+            alloc inner := ["field", ["after", by, a[1]]]
+            by := at("++") ? 1.0 : -1.0
+            advance()
+            return ["after", by, inner]
+        }
+        return ["after", by, a]
+    }
+    if has_key(ASSIGN, s.tok.k) {
+        alloc op := ASSIGN[s.tok.k]
+        advance()
+        skip_lines()
+        return ["assign", op, a, expression(s.parens > 0 or s.free)]
+    }
+    return a
+}
+
+s.free := true
+
+# Something that can be changed: a variable, an entry of an array or a field.
+proc place(needed) {
+    alloc a := primary()
+    if needed and not is_place(a) { wrong("only a variable, a field or an entry of an array can be changed") }
+    return a
+}
+
+# The places in [ ] of an array.
+proc places() {
+    expect("[")
+    alloc out := listed("]")
+    expect("]")
+    if length(out) == 0 { wrong("an array needs something between [ and ]") }
+    return out
+}
+
+# Expressions with commas between them, up to a sign that is not read.
+proc listed(end) {
+    alloc out := []
+    s.parens += 1
+    skip_lines()
+    if not at(end) {
+        loop true {
+            append(out, expression(true))
+            skip_lines()
+            if not at(",") { break }
+            advance()
+            skip_lines()
+        }
+    }
+    s.parens -= 1
+    return out
+}
+
+proc primary() {
+    alloc t := s.tok
+    match t.k {
+        case "num" {
+            advance()
+            return ["num", t.v]
+        }
+        case "str" {
+            advance()
+            return ["str", t.v]
+        }
+        case "/", "/=" { return ["re", expression_here()] }
+        case "$" {
+            advance()
+            if at("++") or at("--") {
+                alloc by := at("++") ? 1.0 : -1.0
+                advance()
+                return ["field", ["before", by, place(true)]]
+            }
+            if at("-") {
+                advance()
+                return ["field", ["neg", primary()]]
+            }
+            return ["field", primary()]
+        }
+        case "(" {
+            advance()
+            alloc list := listed(")")
+            expect(")")
+            if length(list) == 1 { return ["group", list[0]] }
+            if length(list) == 0 { wrong("there is nothing between ( and )") }
+            if not at("in") { wrong("(a, b) can only stand before in") }
+            advance()
+            return ["in", list, array_here()]
+        }
+        case "name" {
+            advance()
+            alloc node := variable(t.v)
+            loop at("[") { node := ["at", array_of(node), places()] }
+            return node
+        }
+        case "call" {
+            advance()
+            advance()
+            alloc list := listed(")")
+            expect(")")
+            alloc f := function_named(t.v)
+            alloc node := ["call", f, list, s.line]
+            append(p.calls, node)
+            return node
+        }
+        case "own" { return own(t.v) }
+        case "@" {
+            # @/a+/ is an expression as a value
+            advance()
+            if at("/") or at("/=") { return ["str", expression_here()] }
+            # @name() calls the function whose name the variable has
+            if not at("call") { wrong(f"@ needs an expression to search for or a function, but there is {said()}") }
+            alloc name := variable(s.tok.v)
+            advance()
+            advance()
+            alloc list := listed(")")
+            expect(")")
+            return ["indirect", name, list]
+        }
+        case "getline" {
+            advance()
+            alloc where := target()
+            if not at("<") { return ["getline", "main", where, none] }
+            advance()
+            return ["getline", "file", where, primary()]
+        }
+        case "-", "+", "!" { return unary() }
+        case "++", "--" { return changed() }
+    }
+    wrong(f"a value is expected, but there is {said()}")
+}
+
+proc own(name) {
+    advance()
+    alloc list := []
+    if at("(") {
+        advance()
+        list := listed(")")
+        expect(")")
+    } elif name != "length" {
+        wrong(f"{name} needs its (")
+    }
+    alloc [least, most] := BUILTINS[name]
+    if length(list) < least or length(list) > most { wrong(f"{name} is given {length(list)} values, which are too {length(list) < least ? "few" : "many"}") }
+    # those that are given arrays
+    if name == "split" or name == "patsplit" {
+        list[1] := array_argument(name, list[1])
+        if length(list) > 3 { list[3] := array_argument(name, list[3]) }
+    } elif name == "match" and length(list) > 2 {
+        list[2] := array_argument(name, list[2])
+    } elif name == "asort" or name == "asorti" {
+        list[0] := array_argument(name, list[0])
+        if length(list) > 1 { list[1] := array_argument(name, list[1]) }
+    } elif (name == "sub" or name == "gsub") and length(list) > 2 {
+        alloc to := list[2]
+        loop to[0] == "group" { to := to[1] }
+        list[2] := to
+    }
+    return ["own", name, list]
+}
+
+proc array_argument(name, node) {
+    if not (node[0] in ["var", "local", "at"]) { wrong(f"{name} needs an array") }
+    return array_of(node)
+}
+
+# === statements ===============================================================
+
+# After a statement comes ; or the end of a line, or a }.
+proc end_statement() {
+    if at(";") or at("nl") {
+        advance()
+        skip_lines()
+    } elif not at("}") and not at("end") {
+        wrong(f"{said()} does not belong there")
+    }
+}
+
+proc block() {
+    expect("{")
+    alloc out := []
+    skip_ends()
+    loop not at("}") {
+        if at("end") { wrong("a { without its }") }
+        append(out, statement())
+        skip_ends()
+    }
+    advance()
+    return ["block", out]
+}
+
+# What belongs to an if or a loop. A ; alone is nothing.
+proc body() {
+    skip_lines()
+    if at(";") {
+        advance()
+        return ["block", []]
+    }
+    return statement()
+}
+
+proc in_loop() {
+    p.loops += 1
+    alloc out := body()
+    p.loops -= 1
+    return out
+}
+
+proc condition() {
+    expect("(")
+    s.parens += 1
+    skip_lines()
+    alloc out := expression(true)
+    skip_lines()
+    s.parens -= 1
+    expect(")")
+    return out
+}
+
+proc statement() {
+    alloc t := s.tok
+    match t.k {
+        case "{" {
+            alloc out := block()
+            return out
+        }
+        case "if" {
+            advance()
+            alloc c := condition()
+            alloc yes := body()
+            alloc held := [s.at, s.line, s.tok]
+            skip_ends()
+            if at("else") {
+                advance()
+                return ["if", c, yes, body()]
+            }
+            s.at := held[0]
+            s.line := held[1]
+            s.tok := held[2]
+            return ["if", c, yes, none]
+        }
+        case "while" {
+            advance()
+            alloc c := condition()
+            if at(";") {
+                advance()
+                return ["while", c, ["block", []]]
+            }
+            return ["while", c, in_loop()]
+        }
+        case "do" {
+            advance()
+            alloc what := in_loop()
+            skip_ends()
+            if not at("while") { wrong(f"while is expected after do, but there is {said()}") }
+            advance()
+            alloc c := condition()
+            end_statement()
+            return ["do", what, c]
+        }
+        case "for" { return for_loop() }
+        case "switch" { return choice() }
+        case ";" {
+            advance()
+            return ["block", []]
+        }
+        case "}" { wrong("a } without its {") }
+    }
+    alloc out := simple()
+    end_statement()
+    return out
+}
+
+proc for_loop() {
+    advance()
+    expect("(")
+    s.parens += 1
+    # for (name in array), unless there is more behind it
+    if at("name") {
+        alloc held := [s.at, s.line, s.tok]
+        alloc name := s.tok.v
+        advance()
+        if at("in") {
+            advance()
+            if at("name") {
+                alloc array := array_here()
+                if at(")") {
+                    s.parens -= 1
+                    advance()
+                    return ["forin", variable(name), array, in_loop()]
+                }
+            }
+        }
+        s.at := held[0]
+        s.line := held[1]
+        s.tok := held[2]
+    }
+    alloc first := at(";") ? none : simple()
+    expect(";")
+    skip_lines()
+    alloc c := at(";") ? none : expression(true)
+    expect(";")
+    skip_lines()
+    alloc step := at(")") ? none : simple()
+    s.parens -= 1
+    expect(")")
+    if at(";") {
+        advance()
+        return ["for", first, c, step, ["block", []]]
+    }
+    return ["for", first, c, step, in_loop()]
+}
+
+proc choice() {
+    advance()
+    alloc c := condition()
+    skip_lines()
+    expect("{")
+    skip_ends()
+    alloc cases := []
+    p.switches += 1
+    loop not at("}") {
+        alloc value := none
+        if at("default") {
+            advance()
+        } else {
+            if not at("case") { wrong(f"case is expected, but there is {said()}") }
+            advance()
+            alloc sign := at("-")
+            if sign { advance() }
+            value := primary()
+            if sign { value := ["num", -value[1]] }
+            if not (value[0] in ["num", "str", "re"]) { wrong("after case there is a number, a text or an expression to search for") }
+        }
+        expect(":")
+        skip_ends()
+        alloc what := []
+        loop not (s.tok.k in ["case", "default", "}"]) {
+            if at("end") { wrong("a { without its }") }
+            append(what, statement())
+            skip_ends()
+        }
+        append(cases, [value, ["block", what]])
+    }
+    p.switches -= 1
+    advance()
+    return ["switch", c, cases]
+}
+
+# A statement that fits into the parts of a for.
+proc simple() {
+    alloc t := s.tok
+    match t.k {
+        case "print", "printf" { return printing(t.k) }
+        case "next", "nextfile" {
+            if p.place != "" and not (t.k == "nextfile" and p.place == "BEGINFILE") { wrong(f"{t.k} in {p.place}") }
+            advance()
+            return [t.k]
+        }
+        case "break", "continue" {
+            if p.loops == 0 and (t.k == "continue" or p.switches == 0) { wrong(f"{t.k} outside of a loop") }
+            advance()
+            return [t.k]
+        }
+        case "exit", "return" {
+            if t.k == "return" and p.scope == none { wrong("return outside of a function") }
+            advance()
+            return [t.k, s.tok.k in [";", "nl", "}", "end"] ? none : expression(true)]
+        }
+        case "delete" {
+            advance()
+            alloc group := at("(")
+            if group { advance() }
+            if not at("name") { wrong(f"an array is expected after delete, but there is {said()}") }
+            alloc node := variable(s.tok.v)
+            advance()
+            loop at("[") { node := ["at", array_of(node), places()] }
+            if group { expect(")") }
+            if node[0] != "at" { array_of(node) }
+            return ["delete", node]
+        }
+    }
+    return ["expr", expression(true)]
+}
+
+proc printing(kind) {
+    advance()
+    alloc list := []
+    if not (s.tok.k in [";", "nl", "}", "end", ">", ">>", "|", "|&"]) {
+        list := none
+        if at("(") {
+            # (a, b) may be all of it, or only the beginning of the first value
+            alloc held := [s.at, s.line, s.tok]
+            alloc calls := length(p.calls)
+            advance()
+            alloc inner := listed(")")
+            expect(")")
+            if s.tok.k in [";", "nl", "}", "end", ">", ">>", "|", "|&"] and length(inner) > 0 {
+                list := inner
+                if at("|") {
+                    # print ("cmd") | getline
+                    alloc here := [s.at, s.line, s.tok]
+                    advance()
+                    if at("getline") { list := none }
+                    s.at := here[0]
+                    s.line := here[1]
+                    s.tok := here[2]
+                }
+            }
+            if list == none {
+                list_truncate(p.calls, calls)
+                s.at := held[0]
+                s.line := held[1]
+                s.tok := held[2]
+            }
+        }
+        if list == none {
+            list := []
+            s.free := false
+            loop true {
+                append(list, expression(false))
+                if not at(",") { break }
+                advance()
+                skip_lines()
+            }
+            s.free := true
+        }
+    }
+    if kind == "printf" and length(list) == 0 { wrong("printf needs a format") }
+    alloc to := ""
+    alloc where := none
+    if at(">") or at(">>") or at("|") or at("|&") {
+        to := s.tok.k
+        advance()
+        s.free := false
+        where := joined(false)
+        s.free := true
+    }
+    return [kind, list, to, where]
+}
+
+# === the program ==============================================================
+
+proc function_here() {
+    advance()
+    if not (at("name") or at("call")) { wrong(f"a function needs a name of its own, not {said()}") }
+    alloc name := s.tok.v
+    if has_key(p.globals, name) { wrong(f"{name} is a variable already") }
+    alloc f := function_named(name)
+    if f.known { wrong(f"there are two functions {name}") }
+    f.known := true
+    advance()
+    expect("(")
+    skip_lines()
+    loop not at(")") {
+        if not at("name") { wrong(f"the name of a parameter is expected, but there is {said()}") }
+        if s.tok.v == name { wrong(f"{name} is the function and one of its parameters") }
+        if has_key(f.names, s.tok.v) { wrong(f"two parameters {s.tok.v}") }
+        f.names[s.tok.v] := length(f.arrays)
+        append(f.arrays, false)
+        advance()
+        skip_lines()
+        if at(",") {
+            advance()
+            skip_lines()
+        } elif not at(")") {
+            wrong(f") is expected, but there is {said()}")
+        }
+    }
+    f.count := length(f.arrays)
+    advance()
+    skip_lines()
+    p.scope := f
+    f.body := block()
+    p.scope := none
+}
+
+alloc program := {begin: [], main: [], end: [], begin_file: [], end_file: []}
+
+# Reads one text. There may be several, one after the other.
+proc read(b, where) {
+    s.b := b
+    s.at := 0
+    s.line := 1
+    s.where := where
+    advance()
+    loop true {
+        skip_ends()
+        if at("end") { return none }
+        if at("function") {
+            function_here()
+            continue
+        }
+        if at("@") {
+            directive()
+            continue
+        }
+        alloc kinds := {"BEGIN": program.begin, "END": program.end, "BEGINFILE": program.begin_file, "ENDFILE": program.end_file}
+        if has_key(kinds, s.tok.k) {
+            alloc name := s.tok.k
+            advance()
+            if not at("{") { wrong(f"after {name} the {{ has to be in the same line") }
+            p.place := name
+            append(kinds[name], block())
+            p.place := ""
+            continue
+        }
+        alloc rule := {from: none, to: none, what: none, on: false}
+        if not at("{") {
+            rule.from := expression(true)
+            if at(",") {
+                advance()
+                skip_lines()
+                rule.to := expression(true)
+            }
+        }
+        if at("{") {
+            rule.what := block()
+        } elif not (at("nl") or at(";") or at("end")) {
+            wrong(f"{said()} does not belong there")
+        }
+        append(program.main, rule)
+    }
+}
+
+# @include "file" puts another text in this place.
+proc directive() {
+    advance()
+    if not (at("name") and s.tok.v == "include") { wrong(f"@{s.tok.v ?? s.tok.k} is not there") }
+    advance()
+    if not at("str") { wrong("@include needs the name of a file between quotes") }
+    alloc name := s.tok.v
+    alloc held := [s.b, s.at, s.line, s.where]
+    alloc path := name
+    for one in ["", ".awk"] { if file_exists(name + one) and not is_dir(name + one) { path := name + one  break } }
+    # a file is only taken once
+    if not has_key(p.included, path) {
+        p.included[path] := true
+        alloc b := cmd.all_of(path)
+        if b == none { cmd.finish(2) }
+        read(b, path)
+        s.b := held[0]
+        s.at := held[1]
+        s.line := held[2]
+        s.where := held[3]
+    }
+    advance()
+}
+
+# All has been read: every function is there, and arrays are known.
+proc finish() {
+    for node in p.calls {
+        if not node[1].known { cmd.fail_with(2, f"there is no function {node[1].name}") }
+        if length(node[2]) > node[1].count { cmd.complain(f"{node[1].name} is given {length(node[2])} values, but has only {node[1].count}") }
+    }
+    alloc again := true
+    loop again {
+        again := false
+        for node in p.calls {
+            for i, given in node[2] {
+                if i >= node[1].count or not (given[0] == "var" or given[0] == "local") { continue }
+                if node[1].arrays[i] and is_array_now(given) { again := true }
+                # What the function never uses as an array may be one in one
+                # call and not in another: only isarray() and the like ask.
+                loop length(node[1].either) < node[1].count { append(node[1].either, false) }
+                if not (node[1].arrays[i] or node[1].either[i]) and (is_array(given) or is_either(given)) {
+                    node[1].either[i] := true
+                    again := true
+                }
+            }
+        }
+    }
+    return none
+}
+
+for name in OWN { global(name) }
+for i in [ENVIRON, ARGV, PROCINFO] { p.arrays[i] := true }

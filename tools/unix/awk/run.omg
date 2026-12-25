@@ -1,0 +1,2112 @@
+;;;omg
+
+# tools/unix/awk/run.omg: runs an awk program
+#
+# Every expression becomes a function that is called with the list of a
+# function's own variables and gives a value, and every statement one that
+# says how it ended: 0, or one of the numbers below.
+
+import "../lib/cmd.omg" as cmd
+import "../lib/letters.omg" as letters
+import "../lib/moment.omg" as moment
+import "../lib/pattern.omg" as pattern
+import "../lib/proc.omg" as processes
+import "../lib/run.omg" as programs
+import "../lib/who.omg" as who
+import "../../lib/clock.omg" as clock
+import "parse.omg" as parse
+import "values.omg" as values
+import "std/math" as math
+
+alloc BREAK := 1
+alloc CONTINUE := 2
+alloc NEXT := 3
+alloc NEXTFILE := 4
+alloc EXIT := 5
+alloc RETURN := 6
+
+# The variables of the program by their numbers.
+alloc G := []
+
+# `jump` is how a function that is called in the middle of an expression ends
+# the line or all of it.
+alloc st := {code: 0, jump: 0, seed: 1.0, random: 0, result: none, stops: false, terminal: false,
+    sandbox: false}
+
+proc fail(text) {
+    flush_all()
+    cmd.fail_with(2, text)
+}
+
+proc special(i) { return values.text(G[i]) }
+
+# === reading ==================================================================
+#
+# A source of records: {h, b, at, name, process}.
+
+alloc PIECE := 65536
+
+proc source(h, name) { return {h: h, b: to_bytes([]), at: 0, name: name, process: none} }
+
+# Gets more of it behind what is there. False at the end.
+proc fill(o) {
+    if o.h == none { return false }
+    alloc b := to_bytes([])
+    try { b := cmd.piece(o.h) } except e { cmd.complain(f"{o.name}: {cmd.why(e)}")  st.code := 2 }
+    if length(b) == 0 {
+        shut(o)
+        o.h := none
+        return false
+    }
+    # one byte more stays, so that a ^ in RS only fits where all of it begins
+    alloc keep := o.at > 0 ? 1 : 0
+    o.b := o.at < length(o.b) or keep > 0 ? cmd.join([o.b[o.at - keep:], b]) : b
+    o.at := keep
+    return true
+}
+
+proc shut(o) {
+    if o.h == none { return none }
+    if o.process != none { tcp_close(o.h) } else { cmd.close(o.h) }
+    return none
+}
+
+# The next record as bytes, or none. RT is what ended it.
+proc record(o) {
+    alloc sign := special(parse.RS)
+    if sign == "" { return paragraph(o) }
+    if length(sign) > 1 { return until(o, values.search(sign)) }
+    alloc c := string_bytes(sign)
+    if length(c) > 1 { return until(o, values.search(sign)) }
+    c := c[0]
+    alloc from := o.at
+    loop true {
+        alloc b := o.b
+        alloc n := length(b)
+        loop from < n and b[from] != c { from += 1 }
+        if from < n {
+            alloc out := b[o.at:from]
+            o.at := from + 1
+            G[parse.RT] := sign
+            return out
+        }
+        from -= o.at
+        if not fill(o) { return last_of(o) }
+        from += o.at
+    }
+}
+
+# What is left at the end, when there is no sign behind it.
+proc last_of(o) {
+    if o.at >= length(o.b) { return none }
+    alloc out := o.b[o.at:]
+    o.at := length(o.b)
+    G[parse.RT] := ""
+    return out
+}
+
+# Up to something that an expression fits. When it fits at the end of what has
+# been read, more may belong to it.
+proc until(o, re) {
+    loop true {
+        alloc at := o.at
+        alloc hit := none
+        loop at <= length(o.b) {
+            hit := pattern.find(re, o.b, at)
+            if hit == none or hit[1] > hit[0] { break }
+            at := hit[1] + 1
+            hit := none
+        }
+        if hit != none and (hit[1] < length(o.b) or o.h == none) {
+            alloc out := o.b[o.at:hit[0]]
+            G[parse.RT] := bytes_to_string(o.b[hit[0]:hit[1]])
+            o.at := hit[1]
+            return out
+        }
+        if not fill(o) {
+            if hit == none { return last_of(o) }
+        }
+    }
+}
+
+# With RS = "" records are what stands between empty lines.
+proc paragraph(o) {
+    loop true {
+        loop o.at < length(o.b) and o.b[o.at] == 10 { o.at += 1 }
+        if o.at < length(o.b) or not fill(o) { break }
+    }
+    alloc from := o.at
+    loop true {
+        alloc b := o.b
+        alloc n := length(b)
+        loop from + 1 < n and not (b[from] == 10 and b[from + 1] == 10) { from += 1 }
+        if from + 1 < n {
+            alloc end := from
+            loop end < n and b[end] == 10 { end += 1 }
+            if end < n or o.h == none {
+                alloc out := b[o.at:from]
+                G[parse.RT] := bytes_to_string(b[from:end])
+                o.at := end
+                return out
+            }
+        }
+        from := from - o.at
+        if not fill(o) {
+            if from + o.at + 1 < length(o.b) {
+                from := from + o.at
+                continue
+            }
+            alloc out := last_of(o)
+            if out != none and length(out) > 0 and out[length(out) - 1] == 10 {
+                G[parse.RT] := "\n"
+                out := out[:length(out) - 1]
+            }
+            return out
+        }
+        from += o.at
+    }
+}
+
+# --- the files of the command line ----------------------------------------------------
+
+# `bad` says why the file whose turn it is cannot be read: BEGINFILE may see to
+# that. `allowed` are the files that --sandbox lets a program read.
+alloc main := {source: none, next: 1, used: false, over: false, bad: none, allowed: {}}
+
+# NAME=VALUE among the files sets a variable when its turn comes.
+proc assignment(text) {
+    alloc at := str_find(text, "=")
+    if at < 1 or (text[0] >= "0" and text[0] <= "9") { return false }
+    for c in text[:at] { if not (parse.is_letter(ascii(c)) or (c >= "0" and c <= "9")) { return false } }
+    alloc name := text[:at]
+    if has_key(parse.WORDS, name) or has_key(parse.BUILTINS, name) { fail(f"{name} is a word of awk and cannot be set") }
+    alloc value := parse.unescaped(string_bytes(text[at + 1:]))
+    # a name that the program does not have is of no use to anybody
+    if not has_key(parse.p.globals, name) { return true }
+    alloc i := parse.p.globals[name]
+    if parse.p.arrays[i] { fail(f"{name} is an array and cannot be set") }
+    set_global(i, [value, none])
+    return true
+}
+
+# Opens the next file. False when there is none.
+proc next_file() {
+    loop true {
+        alloc argv := G[parse.ARGV].d
+        if main.next >= int(values.whole(values.num(G[parse.ARGC]))) {
+            if main.used { return false }
+            main.used := true
+            return open_main("-", "-")
+        }
+        alloc key := f"{main.next}"
+        main.next += 1
+        if not has_key(argv, key) { continue }
+        alloc name := values.text(argv[key])
+        if name == "" or assignment(name) { continue }
+        if st.sandbox and not has_key(main.allowed, name) { fail(f"{name}: with --sandbox there can be no new file in ARGV") }
+        G[parse.ARGIND] := float(main.next - 1)
+        main.used := true
+        if open_main(name, name) { return true }
+    }
+}
+
+proc open_main(path, name) {
+    if path == "/dev/stdin" { path := "-" }
+    G[parse.FILENAME] := name
+    G[parse.FNR] := 0.0
+    alloc why := none
+    if is_dir(path) {
+        why := "Is a directory"
+    } else {
+        try {
+            main.source := source(path == "-" ? cmd.stdin() : file_open(path, "rb"), path)
+            if length(parse.program.begin_file) > 0 { G[parse.ERRNO] := "" }
+            return true
+        } except e { why := cmd.why(e) }
+    }
+    if length(parse.program.begin_file) > 0 {
+        G[parse.ERRNO] := why
+        main.bad := path
+        return true
+    }
+    bad_file(path, why)
+    return false
+}
+
+# A folder is only passed over.
+proc bad_file(path, why) {
+    if is_dir(path) { return cmd.warn(f"{path}: {why}") }
+    flush_all()
+    cmd.fail_with(2, f"{path}: {why}")
+}
+
+# The next record of the files, or none.
+proc main_record() {
+    loop not main.over {
+        if main.source != none {
+            alloc b := record(main.source)
+            if b != none { return b }
+            main.source := none
+            if st.stops { return none }
+        }
+        if not next_file() { main.over := true } elif st.stops { return none }
+    }
+    return none
+}
+
+# === the record and its fields ================================================
+#
+# `b` are the bytes of $0, `value` its text once somebody asked, and `fields`
+# its fields. Those are found when they are first needed, by the FS that was
+# in force when the record was read. When a field changes, $0 is only put
+# together when it is needed. `made` says that it did not come from outside, and
+# so is a text whatever it looks like.
+
+alloc rec := {b: to_bytes([]), value: ["", false, "absent"], fields: [], split: true, whole: true, made: false, by: none}
+
+# How fields are told apart: {kind, sign, re, list}.
+# `name` is the variable that says it.
+alloc by := {now: {kind: "blanks"}, name: "FS"}
+
+proc splitter(text) {
+    if text == " " { return {kind: "blanks"} }
+    if text == "" { return {kind: "each"} }
+    if length(text) == 1 {
+        alloc b := string_bytes(text)
+        if length(b) == 1 { return {kind: "sign", sign: b[0]} }
+    }
+    return {kind: "expression", re: values.search(text)}
+}
+
+# Are fields told apart by FS, and not by FPAT or FIELDWIDTHS?
+proc by_sign() { return by.name == "FS" }
+
+proc told_by(name, how) {
+    by.name := name
+    by.now := how
+    G[parse.PROCINFO].d["FS"] := name
+}
+
+proc new_splitter() {
+    by.now := splitter(special(parse.FS))
+    if special(parse.RS) == "" and by.now.kind == "sign" {
+        # the end of a line is one more sign
+        alloc fs := special(parse.FS)
+        fs := fs in "\\^]" ? "\\" + fs : f"[{fs}]"
+        by.now := {kind: "expression", re: values.search(f"{fs}|\n")}
+    }
+}
+
+proc set_record(b) {
+    rec.b := b
+    rec.value := none
+    rec.split := false
+    rec.whole := true
+    rec.made := false
+    rec.by := by.now
+}
+
+proc whole_record() {
+    if not rec.whole {
+        alloc ofs := special(parse.OFS)
+        rec.b := string_bytes(list_join([values.text(f) for f in rec.fields], ofs))
+        rec.whole := true
+        rec.value := none
+        rec.made := true
+    }
+    if rec.value == none { rec.value := [bytes_to_string(rec.b), rec.made ? false : none] }
+    return rec.value
+}
+
+proc record_bytes() {
+    if not rec.whole { whole_record() }
+    return rec.b
+}
+
+proc divide() {
+    if rec.split { return none }
+    rec.fields := divided(rec.b, rec.by, none)
+    rec.split := true
+    G[parse.NF] := float(length(rec.fields))
+}
+
+# The fields of some bytes, each as [text, none]. What is between them goes
+# into the list `seps`, if there is one.
+proc divided(b, how, seps) {
+    alloc out := []
+    alloc n := length(b)
+    match how.kind {
+        case "blanks" {
+            alloc i := 0
+            alloc before := 0
+            loop true {
+                loop i < n and (b[i] == 32 or b[i] == 9 or b[i] == 10) { i += 1 }
+                if seps != none { append(seps, bytes_to_string(b[before:i])) }
+                if i >= n { break }
+                alloc from := i
+                loop i < n and b[i] != 32 and b[i] != 9 and b[i] != 10 { i += 1 }
+                append(out, [bytes_to_string(b[from:i]), none])
+                before := i
+            }
+        }
+        case "sign" {
+            if n == 0 { return out }
+            alloc c := how.sign
+            alloc from := 0
+            for i in 0..n {
+                if b[i] == c {
+                    append(out, [bytes_to_string(b[from:i]), none])
+                    if seps != none { append(seps, bytes_to_string([c])) }
+                    from := i + 1
+                }
+            }
+            append(out, [bytes_to_string(b[from:]), none])
+        }
+        case "each" {
+            for c in bytes_to_string(b) {
+                if seps != none and length(out) > 0 { append(seps, "") }
+                append(out, [c, none])
+            }
+        }
+        case "expression" {
+            if n == 0 { return out }
+            alloc from := 0
+            alloc at := 0
+            loop at <= n {
+                alloc hit := pattern.find(how.re, b, at)
+                if hit == none { break }
+                if hit[1] == hit[0] {
+                    at := hit[1] + 1
+                    continue
+                }
+                append(out, [bytes_to_string(b[from:hit[0]]), none])
+                if seps != none { append(seps, bytes_to_string(b[hit[0]:hit[1]])) }
+                from := hit[1]
+                at := from
+            }
+            append(out, [bytes_to_string(b[from:]), none])
+        }
+        case "fields" {
+            # FPAT: the expression fits the fields themselves
+            if n == 0 { return out }
+            alloc at := 0
+            alloc end := 0
+            alloc before := -1
+            loop at <= n {
+                alloc hit := pattern.find(how.re, b, at)
+                if hit == none { break }
+                if hit[0] == hit[1] and hit[0] == before {
+                    # nothing, right behind a field, is none
+                    at := hit[1] + 1
+                    continue
+                }
+                if seps != none { append(seps, bytes_to_string(b[end:hit[0]])) }
+                append(out, [bytes_to_string(b[hit[0]:hit[1]]), none])
+                end := hit[1]
+                before := end
+                at := hit[1] > hit[0] ? hit[1] : hit[1] + 1
+            }
+            if seps != none { append(seps, bytes_to_string(b[end:])) }
+        }
+        case "widths" {
+            alloc text := bytes_to_string(b)
+            alloc from := 0
+            for [skip, width] in how.list {
+                from += skip
+                if from >= length(text) { break }
+                alloc end := width < 0 or from + width > length(text) ? length(text) : from + width
+                append(out, [text[from:end], none])
+                from := end
+            }
+        }
+    }
+    return out
+}
+
+proc widths(text) {
+    alloc list := []
+    for word in cmd.fields_of(text, " ") {
+        if word == "" { continue }
+        alloc skip := 0
+        alloc at := str_find(word, ":")
+        if at > 0 and cmd.digits(word[:at]) {
+            skip := int(word[:at])
+            word := word[at + 1:]
+        }
+        if word == "*" {
+            append(list, [skip, -1])
+        } elif cmd.digits(word) and length(word) < 10 {
+            append(list, [skip, int(word)])
+        } else {
+            fail(f"FIELDWIDTHS: '{word}' is no width")
+        }
+    }
+    return {kind: "widths", list: list}
+}
+
+proc field_number(v) {
+    alloc x := values.num(v)
+    if x < 0.0 { fail(f"there is no field {values.text_of(x, "%.6g")}") }
+    if x > 10000000.0 { fail(f"field {values.text_of(x, "%.6g")} is more than there can be") }
+    return int(x)
+}
+
+proc field(i) {
+    if i == 0 { return whole_record() }
+    if not rec.split { divide() }
+    return i <= length(rec.fields) ? rec.fields[i - 1] : ABSENT
+}
+
+# A field there is none of: an empty text, and no number.
+alloc ABSENT := ["", false, "absent"]
+
+proc set_field(i, v) {
+    if i == 0 {
+        set_record(string_bytes(values.text(v)))
+        if type_of(v) == values.INPUT { rec.value := v } else { rec.made := true }
+        if type_of(v) == values.FLOAT { rec.value := [bytes_to_string(rec.b), v] }
+        return none
+    }
+    divide()
+    loop length(rec.fields) < i { append(rec.fields, ABSENT) }
+    G[parse.NF] := float(length(rec.fields))
+    # a number is written as print would
+    rec.fields[i - 1] := type_of(v) == values.FLOAT ? [values.text(v), v] : (v == none ? ["", none] : v)
+    rec.whole := false
+    return none
+}
+
+proc set_count(v) {
+    alloc n := field_number(v)
+    divide()
+    loop length(rec.fields) < n { append(rec.fields, ABSENT) }
+    if length(rec.fields) > n { list_truncate(rec.fields, n) }
+    G[parse.NF] := float(n)
+    rec.whole := false
+}
+
+# === variables ================================================================
+
+proc set_global(i, v) {
+    if i > parse.ARGIND {
+        G[i] := v
+        return none
+    }
+    if i == parse.NF { return set_count(v) }
+    # a record that has changed is put together with the old OFS
+    if i == parse.OFS { whole_record() }
+    G[i] := v
+    match i {
+        case 3 {                                                            # FS
+            told_by("FS", none)
+            new_splitter()
+        }
+        case 4 { if by_sign() { new_splitter() } }                          # RS
+        case 8 { values.st.conv := values.text(v) }                         # CONVFMT
+        case 17 {                                                           # IGNORECASE
+            values.st.fold := values.truth(v)
+            if by_sign() { new_splitter() }
+        }
+        case 18 {                                                           # FPAT
+            told_by("FPAT", {kind: "fields", re: values.search(values.text(v))})
+        }
+        case 19 {                                                           # FIELDWIDTHS
+            told_by("FIELDWIDTHS", widths(values.text(v)))
+        }
+    }
+    return none
+}
+
+# The place in an array for one or more values.
+proc key_of(v) {
+    match type_of(v) {
+        case 4 { return v }
+        case 5 { return v[0] }
+        case 3 { return values.text_of(v, values.st.conv) }
+    }
+    return ""
+}
+
+# === where print writes =======================================================
+
+# Files and commands by their names: {kind, h, parts, size, process}.
+alloc outputs := {}
+
+# The environment as it was given to us, and what the program has changed in
+# ENVIRON since: that is what the commands it starts get to see.
+alloc given := {}
+
+proc environment() {
+    alloc now := G[parse.ENVIRON].d
+    alloc out := {}
+    for name, v in now {
+        alloc text := type_of(v) == values.ARRAY ? "" : values.text(v)
+        if name == "" or str_find(name, "=") >= 0 { continue }
+        if not has_key(given, name) or given[name] != text { out[name] := text }
+    }
+    for name, _ in given { if not has_key(now, name) { out[name] := none } }
+    return out
+}
+
+proc in_the_sandbox(what) { if st.sandbox { fail(f"{what}: not allowed with --sandbox") } }
+
+alloc inputs := {}
+
+# A program may have only so many files open at a time, 64 on OMG OS. So those
+# that were not written to for the longest time are closed in between, without
+# the awk program noticing, and opened again when more comes.
+alloc MOST := 40
+alloc open := {files: 0, turn: 0}
+
+proc make_room() {
+    if open.files < MOST { return none }
+    alloc old := none
+    for _, o in outputs { if o.kind == ">" and o.h != none and (old == none or o.turn < old.turn) { old := o } }
+    if old == none { return none }
+    flush(old)
+    file_close(old.h)
+    old.h := none
+    open.files -= 1
+}
+
+proc output(kind, name) {
+    if has_key(outputs, name) { return outputs[name] }
+    in_the_sandbox("print into files and commands")
+    if kind == "|&" and name != "" { return both_ways(name).output }
+    if name == "" { fail("print needs the name of a file or a command after > or |") }
+    alloc o := {kind: kind == ">>" ? ">" : kind, name: name, h: none, parts: [], size: 0, process: none, turn: 0}
+    if kind == "|" {
+        flush_all()
+        alloc p := programs.start([programs.SHELL, "-c", name], {stdin: "pipe", env: environment()})
+        if p.process == none { cmd.finish(2) }
+        o.h := p.stdin
+        o.process := p.process
+    } elif name == "/dev/stdout" or name == "-" {
+        o.kind := "out"
+    } else {
+        make_room()
+        try {
+            open.files += 1
+            o.h := file_open(name == "/dev/stderr" ? "/dev/fd/2" : name, kind == ">>" or name[:5] == "/dev/" ? "ab" : "wb")
+        } except e {
+            flush_all()
+            fail(f"{name}: {cmd.why(e)}")
+        }
+        if name == "/dev/stderr" { o.kind := "now" }
+    }
+    outputs[name] := o
+    return o
+}
+
+# A command that is written to with print |& and read from with |& getline.
+proc both_ways(name) {
+    if not has_key(pairs, name) {
+        flush_all()
+        alloc p := programs.start([programs.SHELL, "-c", name], {stdin: "pipe", stdout: "pipe", env: environment()})
+        if p.process == none { cmd.finish(2) }
+        alloc one := {output: {kind: "|", h: p.stdin, parts: [], size: 0, process: none}, input: source(p.stdout, name), process: p.process}
+        one.input.process := p.process
+        pairs[name] := one
+        outputs[name] := one.output
+        inputs[name] := one.input
+    }
+    # what it is to answer it has to have been given
+    flush(pairs[name].output)
+    return pairs[name]
+}
+
+alloc pairs := {}
+
+proc put(o, b) {
+    if o == none or o.kind == "out" {
+        cmd.put(b)
+        if st.terminal { cmd.flush() }
+        return none
+    }
+    append(o.parts, b)
+    o.size += length(b)
+    open.turn += 1
+    o.turn := open.turn
+    if o.kind == "now" or o.size >= PIECE { flush(o) }
+    return none
+}
+
+proc flush(o) {
+    if o.size == 0 { return true }
+    alloc b := cmd.join([p for p in o.parts if length(p) > 0])
+    o.parts := []
+    o.size := 0
+    try {
+        if o.h == none {
+            make_room()
+            o.h := file_open(o.name, "ab")
+            open.files += 1
+        }
+        cmd.write_all(o.h, b)
+    } except e {
+        # a command that does not read on is no mistake
+        if o.kind != "|" { cmd.fail_with(2, f"cannot write: {cmd.why(e)}") }
+        return false
+    }
+    return true
+}
+
+proc flush_all() {
+    cmd.flush()
+    for _, o in outputs { flush(o) }
+}
+
+# Closes what has this name; -1 when nothing has. For a command it is its exit
+# status. `end` is "to" or "from" for one end of a command that has two.
+proc close(name, end) {
+    alloc out := -1.0
+    if end != "from" and has_key(outputs, name) {
+        alloc o := outputs[name]
+        dict_delete(outputs, name)
+        flush(o)
+        out := 0.0
+        if o.kind == "out" {
+            cmd.flush()
+        } elif o.kind == "|" {
+            tcp_close(o.h)
+            if o.process != none { out := float(process_wait(o.process, -1)) }
+        } elif o.h != none {
+            file_close(o.h)
+            open.files -= 1
+        }
+    }
+    if end != "to" and has_key(inputs, name) {
+        alloc o := inputs[name]
+        dict_delete(inputs, name)
+        shut(o)
+        out := o.process == none or has_key(pairs, name) ? 0.0 : float(process_wait(o.process, -1))
+    }
+    if has_key(pairs, name) and not has_key(outputs, name) and not has_key(inputs, name) {
+        out := float(process_wait(pairs[name].process, -1))
+        dict_delete(pairs, name)
+    }
+    if out < 0.0 { G[parse.ERRNO] := "close of redirection that was never opened" }
+    return out
+}
+
+# What was printed comes last when nobody watches: `print | "sort"` is done
+# by then.
+proc close_all() {
+    for name in dict_keys(outputs) { close(name, "") }
+    for name in dict_keys(inputs) { close(name, "") }
+    cmd.flush()
+}
+
+# === getline ==================================================================
+
+# The file or the output of the command that getline reads, or none.
+proc input(kind, name) {
+    if has_key(inputs, name) { return inputs[name] }
+    in_the_sandbox("getline from files and commands")
+    alloc o := none
+    if kind == "both" { return both_ways(name).input }
+    if kind == "run" {
+        flush_all()
+        alloc p := programs.start([programs.SHELL, "-c", name], {stdout: "pipe", env: environment()})
+        if p.process == none { return none }
+        o := source(p.stdout, name)
+        o.process := p.process
+    } else {
+        try {
+            if name == "-" or name == "/dev/stdin" {
+                o := source(cmd.stdin(), name)
+            } elif is_dir(name) {
+                G[parse.ERRNO] := "Is a directory"
+                return none
+            } else {
+                o := source(file_open(name, "rb"), name)
+            }
+        } except e {
+            G[parse.ERRNO] := cmd.why(e)
+            return none
+        }
+    }
+    inputs[name] := o
+    return o
+}
+
+# === the program as functions =================================================
+
+proc list_of(nodes) { return [value(n) for n in nodes] }
+
+# One value for the places in [ ].
+proc subscript(nodes) {
+    if length(nodes) == 1 {
+        alloc a := value(nodes[0])
+        return proc(f) { return key_of(a(f)) }
+    }
+    alloc parts := list_of(nodes)
+    return proc(f) { return list_join([key_of(a(f)) for a in parts], special(parse.SUBSEP)) }
+}
+
+proc fill_array(a, d) { a.d := d }
+
+# A function that gives the array itself.
+proc array(node) {
+    alloc i := node[1]
+    match node[0] {
+        case "var" { return proc(f) { return G[i] } }
+        case "local" {
+            return proc(f) {
+                if f[i] == none { f[i] := {d: {}} }
+                return f[i]
+            }
+        }
+        case "at" {
+            # an array in an array
+            alloc outer := array(node[1])
+            alloc key := subscript(node[2])
+            return proc(f) {
+                alloc a := outer(f)
+                alloc k := key(f)
+                if not has_key(a.d, k) or a.d[k] == none { a.d[k] := {d: {}} }
+                if type_of(a.d[k]) != values.ARRAY { fail("a value is used as an array") }
+                return a.d[k]
+            }
+        }
+    }
+    fail("an array is needed")
+}
+
+proc is_named_array(node) { return (node[0] == "var" or node[0] == "local") and parse.is_array(node) }
+
+# What an entry of an array has that was given the value of a variable without
+# one: 0 and "" at once, but it is not as if the entry had never been set.
+alloc UNSET := ["", 0.0, "unset"]
+
+# A function that changes a place: called with f and the new value.
+proc setter(node) {
+    loop node[0] == "group" { node := node[1] }
+    alloc i := node[1]
+    if is_named_array(node) { fail("an array is used as a value") }
+    match node[0] {
+        case "var" {
+            if i > parse.ARGIND {
+                return proc(f, v) {
+                    G[i] := v
+                    return none
+                }
+            }
+            return proc(f, v) { set_global(i, v) }
+        }
+        case "local" {
+            return proc(f, v) {
+                f[i] := v
+                return none
+            }
+        }
+        case "field" {
+            alloc n := value(node[1])
+            return proc(f, v) { set_field(field_number(n(f)), v) }
+        }
+        case "at" {
+            alloc a := array(node[1])
+            alloc key := subscript(node[2])
+            return proc(f, v) {
+                alloc d := a(f).d
+                d[key(f)] := v == none ? UNSET : v
+                return none
+            }
+        }
+    }
+    # sub(/a/, "b", "text") changes nothing that anybody could see
+    return proc(f, v) { return none }
+}
+
+# For x += 1 and the like, where the place must be worked out only once: the
+# answer is a function that gives [old, new]. What stands on the right,
+# `operand`, comes before what stands on the left.
+proc changer(node, operand, step) {
+    alloc i := node[1]
+    if is_named_array(node) { fail("an array is used as a value") }
+    match node[0] {
+        case "local" {
+            return proc(f) {
+                alloc by := operand(f)
+                alloc old := values.num(f[i])
+                f[i] := step(old, by)
+                return [old, f[i]]
+            }
+        }
+        case "at" {
+            alloc a := array(node[1])
+            alloc key := subscript(node[2])
+            return proc(f) {
+                alloc by := operand(f)
+                alloc k := key(f)
+                alloc d := a(f).d
+                alloc old := has_key(d, k) ? values.num(d[k]) : 0.0
+                alloc new := step(old, by)
+                d[k] := new
+                return [old, new]
+            }
+        }
+        case "field" {
+            alloc n := value(node[1])
+            return proc(f) {
+                alloc by := operand(f)
+                alloc k := field_number(n(f))
+                alloc old := values.num(field(k))
+                alloc new := step(old, by)
+                set_field(k, new)
+                return [old, new]
+            }
+        }
+    }
+    alloc get := value(node)
+    return proc(f) {
+        alloc by := operand(f)
+        alloc old := values.num(get(f))
+        alloc new := step(old, by)
+        set_global(i, new)
+        return [old, new]
+    }
+}
+
+proc arithmetic(op, a, b) {
+    match op {
+        case "+" { return a + b }
+        case "-" { return a - b }
+        case "*" { return a * b }
+        case "/" {
+            if b == 0.0 { fail("something is divided by zero") }
+            return a / b
+        }
+        case "%" {
+            if b == 0.0 { fail("something is divided by zero, in %") }
+            return rest(a, b)
+        }
+        case "^" { return to_power(a, b) }
+    }
+}
+
+# What is left has the sign of a.
+proc rest(a, b) {
+    if b < 0.0 { b := -b }
+    if b == values.INF { return a }
+    return a < 0.0 ? -((-a) % b) : a % b
+}
+
+proc to_power(a, b) {
+    if b == values.whole(b) and b > -1024.0 and b < 1024.0 {
+        alloc n := int(b < 0.0 ? -b : b)
+        alloc out := 1.0
+        alloc by := a
+        loop n > 0 {
+            if (n & 1) == 1 { out *= by }
+            by *= by
+            n := n >> 1
+        }
+        return b < 0.0 ? (out == 0.0 ? values.INF : 1.0 / out) : out
+    }
+    return pow(a, b)
+}
+
+# An expression to search for, as a function that gives it compiled.
+proc searched(node) {
+    loop node[0] == "group" { node := node[1] }
+    if node[0] == "re" {
+        alloc text := node[1]
+        alloc held := {fold: none, re: none}
+        return proc(f) {
+            if held.fold != values.st.fold {
+                held.re := values.search(text)
+                held.fold := values.st.fold
+            }
+            return held.re
+        }
+    }
+    alloc a := value(node)
+    return proc(f) { return values.search(values.text(a(f))) }
+}
+
+proc bytes_of(v) { return v != none and v == rec.value ? rec.b : string_bytes(values.text(v)) }
+
+proc yes(b) { return b ? 1.0 : 0.0 }
+
+# Whether an expression is true. Comparisons need not become numbers first.
+proc truth(node) {
+    loop node[0] == "group" { node := node[1] }
+    match node[0] {
+        case "cmp" {
+            alloc a := value(node[2])
+            alloc b := value(node[3])
+            match node[1] {
+                case "<" { return proc(f) { return values.compare(a(f), b(f)) < 0 } }
+                case "<=" { return proc(f) { return values.compare(a(f), b(f)) <= 0 } }
+                case "==" { return proc(f) { return values.compare(a(f), b(f)) == 0 } }
+                case "!=" { return proc(f) { return values.compare(a(f), b(f)) != 0 } }
+                case ">" { return proc(f) { return values.compare(a(f), b(f)) > 0 } }
+            }
+            return proc(f) { return values.compare(a(f), b(f)) >= 0 }
+        }
+        case "and" {
+            alloc a := truth(node[1])
+            alloc b := truth(node[2])
+            return proc(f) { return a(f) and b(f) }
+        }
+        case "or" {
+            alloc a := truth(node[1])
+            alloc b := truth(node[2])
+            return proc(f) { return a(f) or b(f) }
+        }
+        case "not" {
+            alloc a := truth(node[1])
+            return proc(f) { return not a(f) }
+        }
+        case "re" {
+            alloc re := searched(node)
+            return proc(f) { return pattern.found(re(f), record_bytes()) }
+        }
+        case "match" {
+            alloc a := value(node[2])
+            alloc re := searched(node[3])
+            alloc no := node[1]
+            return proc(f) {
+                alloc b := bytes_of(a(f))
+                return pattern.found(re(f), b) != no
+            }
+        }
+        case "in" {
+            alloc key := subscript(node[1])
+            alloc a := array(node[2])
+            return proc(f) {
+                alloc k := key(f)
+                return has_key(a(f).d, k)
+            }
+        }
+    }
+    alloc a := value(node)
+    return proc(f) { return values.truth(a(f)) }
+}
+
+# --- texts that grow ----------------------------------------------------------------
+#
+# x = x $0 "\n" is how programs collect lines, and copying all of x for each
+# would take for ever. So a long text that such a statement adds to is kept in
+# pieces, as {parts: [...]}, until somebody asks for it. `growing` has the
+# variables for which that may be: whoever reads those has to look.
+
+alloc growing := {}
+
+# Is this x = x ... with nothing in it that could change x on the way?
+proc grows(node) {
+    if node[0] != "assign" or node[1] != "" or node[2][0] != "var" or node[3][0] != "cat" { return false }
+    alloc first := node[3][1][0]
+    if first[0] != "var" or first[1] != node[2][1] or first[1] <= parse.ARGIND or is_named_array(first) { return false }
+    for e in node[3][1][1:] { if not harmless(e) { return false } }
+    return true
+}
+
+proc harmless(e) {
+    match e[0] {
+        case "num", "str", "local" { return true }
+        case "var" { return not is_named_array(e) }
+        case "group", "field" { return harmless(e[1]) }
+    }
+    return false
+}
+
+proc grower(i, more) {
+    return proc(f) {
+        alloc v := G[i]
+        if type_of(v) != values.ARRAY {
+            v := values.text(v)
+            if length(v) < 4096 {
+                G[i] := list_join([v, *[values.text(a(f)) for a in more]], "")
+                return 0
+            }
+            v := {parts: [v]}
+        }
+        # x itself may be among them
+        alloc texts := [values.text(a(f)) for a in more]
+        for t in texts { append(v.parts, t) }
+        G[i] := v
+        return 0
+    }
+}
+
+proc grown(i) {
+    G[i] := list_join(G[i].parts, "")
+    return G[i]
+}
+
+# Before anything is made of the program.
+proc find_growing(node) {
+    if type_of(node) != 5 { return none }
+    if length(node) == 4 and type_of(node[0]) == values.TEXT and node[0] == "assign" and grows(node) { growing[node[2][1]] := true }
+    for one in node { find_growing(one) }
+}
+
+proc value(node) {
+    alloc i := node[1]
+    match node[0] {
+        case "num", "str" { return proc(f) { return i } }
+        case "group" { return value(i) }
+        case "var" {
+            if parse.p.arrays[i] { return proc(f) { return G[i] } }
+            if i == parse.NF {
+                return proc(f) {
+                    if not rec.split { divide() }
+                    return G[0]
+                }
+            }
+            if has_key(growing, i) {
+                return proc(f) { return type_of(G[i]) == values.ARRAY ? grown(i) : G[i] }
+            }
+            return proc(f) { return G[i] }
+        }
+        case "local" { return proc(f) { return f[i] } }
+        case "field" {
+            if i[0] == "num" {
+                alloc n := field_number(i[1])
+                return proc(f) { return field(n) }
+            }
+            alloc a := value(i)
+            return proc(f) { return field(field_number(a(f))) }
+        }
+        case "at" {
+            alloc a := array(node[1])
+            alloc key := subscript(node[2])
+            return proc(f) {
+                alloc d := a(f).d
+                alloc k := key(f)
+                if has_key(d, k) { return d[k] }
+                d[k] := none
+                return none
+            }
+        }
+        case "re", "cmp", "and", "or", "not", "match", "in" {
+            alloc t := truth(node)
+            return proc(f) { return t(f) ? 1.0 : 0.0 }
+        }
+        case "cond" {
+            alloc c := truth(node[1])
+            alloc a := value(node[2])
+            alloc b := value(node[3])
+            return proc(f) { return c(f) ? a(f) : b(f) }
+        }
+        case "cat" {
+            if length(i) == 2 {
+                alloc a := value(i[0])
+                alloc b := value(i[1])
+                return proc(f) {
+                    alloc s := values.text(a(f))
+                    return s + values.text(b(f))
+                }
+            }
+            alloc parts := list_of(i)
+            return proc(f) { return list_join([values.text(a(f)) for a in parts], "") }
+        }
+        case "bin" {
+            alloc a := value(node[2])
+            alloc b := value(node[3])
+            match i {
+                case "+" { return proc(f) { return values.num(a(f)) + values.num(b(f)) } }
+                case "-" { return proc(f) { return values.num(a(f)) - values.num(b(f)) } }
+                case "*" { return proc(f) { return values.num(a(f)) * values.num(b(f)) } }
+            }
+            return proc(f) {
+                alloc x := values.num(a(f))
+                return arithmetic(i, x, values.num(b(f)))
+            }
+        }
+        case "neg" {
+            alloc a := value(i)
+            return proc(f) { return -values.num(a(f)) }
+        }
+        case "plus" {
+            alloc a := value(i)
+            return proc(f) { return values.num(a(f)) }
+        }
+        case "assign" {
+            alloc b := value(node[3])
+            if i == "" {
+                alloc set := setter(node[2])
+                return proc(f) {
+                    alloc v := b(f)
+                    if type_of(v) == values.ARRAY { fail("an array is used as a value") }
+                    set(f, v)
+                    return v
+                }
+            }
+            alloc change := changer(node[2], proc(f) { return values.num(b(f)) }, proc(old, by) { return arithmetic(i, old, by) })
+            return proc(f) { return change(f)[1] }
+        }
+        case "before", "after" {
+            alloc change := changer(node[2], proc(f) { return i }, proc(old, by) { return old + by })
+            alloc which := node[0] == "before" ? 1 : 0
+            return proc(f) { return change(f)[which] }
+        }
+        case "getline" { return line_getter(node) }
+        case "call" { return call(node) }
+        case "indirect" { return indirect(node) }
+        case "own" { return own(i, node[2]) }
+    }
+}
+
+proc line_getter(node) {
+    alloc set := node[2] == none ? none : setter(node[2])
+    # while ((getline a[++n] < "file") > 0) counts the end too
+    alloc touch := node[2] != none and node[2][0] == "at" ? subscript(node[2][2]) : nothing_given
+    if node[1] == "main" {
+        return proc(f) {
+            alloc b := main_record()
+            if b == none {
+                touch(f)
+                return 0.0
+            }
+            count_record(true)
+            if set == none { set_record(b) } else { set(f, [bytes_to_string(b), none]) }
+            return 1.0
+        }
+    }
+    alloc name := value(node[3])
+    alloc kind := node[1]
+    return proc(f) {
+        alloc o := input(kind, values.text(name(f)))
+        alloc b := o == none ? none : record(o)
+        if b == none {
+            touch(f)
+            return o == none ? -1.0 : 0.0
+        }
+        if set == none { set_record(b) } else { set(f, [bytes_to_string(b), none]) }
+        return 1.0
+    }
+}
+
+proc count_record(in_file) {
+    G[parse.NR] := values.num(G[parse.NR]) + 1.0
+    G[parse.FNR] := values.num(G[parse.FNR]) + 1.0
+}
+
+# --- functions of the program ------------------------------------------------------
+
+proc call(node) {
+    alloc fn := node[1]
+    alloc given := []
+    alloc more := []
+    for i, a in node[2] {
+        # more than the function has are worked out and dropped
+        if i >= fn.count {
+            append(more, value(a))
+            continue
+        }
+        append(given, is_named_array(a) or (fn.arrays[i] and a[0] == "at") ? array(a) : value(a))
+    }
+    alloc own_arrays := [i for i in length(given)..fn.count if fn.arrays[i]]
+    alloc missing := list_repeat(none, fn.count - length(given))
+    return proc(f) {
+        alloc frame := [a(f) for a in given] + missing
+        for i in own_arrays { frame[i] := {d: {}} }
+        for a in more { a(f) }
+        st.result := none
+        alloc how := fn.run(frame)
+        if how != 0 and how != RETURN {
+            # next or exit: leave the expression it is called in
+            st.jump := how
+            panic("awk: a jump")
+        }
+        alloc out := st.result
+        st.result := none
+        return out
+    }
+}
+
+# A function whose name is in a variable.
+proc indirect(node) {
+    alloc name := value(node[1])
+    alloc list := node[2]
+    alloc made := {}
+    return proc(f) {
+        alloc which := values.text(name(f))
+        if not has_key(made, which) {
+            if has_key(parse.p.functions, which) {
+                alloc fn := parse.p.functions[which]
+                if length(list) > fn.count { fail(f"{which} is given {length(list)} values, but has {fn.count}") }
+                made[which] := call(["call", fn, list])
+            } elif has_key(parse.BUILTINS, which) {
+                made[which] := own(which, list)
+            } else {
+                fail(f"there is no function {which}")
+            }
+        }
+        return made[which](f)
+    }
+}
+
+# === the functions awk has ====================================================
+
+# As a whole number, and as large a one as there is where that is not enough.
+proc whole_of(v) {
+    alloc x := values.num(v)
+    return x > 9e18 ? 9000000000000000000 : (x > -9e18 ? int(x) : (x != x ? 0 : -9000000000000000000))
+}
+
+# How many characters some bytes are.
+proc characters(b, from, to) { return length(bytes_to_string(b[from:to])) }
+
+# What replaces something: a list of bytes, and of numbers for groups. A & is
+# all that was found. Backslashes before it take turns.
+proc replacement(text, groups) {
+    alloc b := string_bytes(text)
+    alloc out := []
+    alloc part := to_bytes([])
+    alloc n := length(b)
+    alloc i := 0
+    proc add(group) {
+        if length(part) > 0 { append(out, part[:]) }
+        list_truncate(part, 0)
+        append(out, group)
+    }
+    loop i < n {
+        alloc c := b[i]
+        i += 1
+        if c == 38 {
+            add(0)
+        } elif c == 92 and groups and i < n {
+            c := b[i]
+            i += 1
+            if c >= 48 and c <= 57 { add(c - 48) } else { append(part, c) }
+        } elif c == 92 {
+            alloc many := 1
+            loop i < n and b[i] == 92 {
+                many += 1
+                i += 1
+            }
+            if i < n and b[i] == 38 {
+                for _ in 0..many // 2 { append(part, 92) }
+                i += 1
+                if many % 2 == 1 { append(part, 38) } else { add(0) }
+            } else {
+                for _ in 0..many { append(part, 92) }
+            }
+        } else {
+            append(part, c)
+        }
+    }
+    if length(part) > 0 { append(out, part) }
+    return out
+}
+
+# Replaces the one with the number `which`, or with 0 all of them. The answer
+# is [how many, bytes].
+proc replace(re, b, with, which) {
+    alloc n := length(b)
+    alloc parts := []
+    alloc from := 0
+    alloc at := 0
+    alloc before := -1
+    alloc seen := 0
+    alloc done := 0
+    loop at <= n {
+        alloc hit := pattern.find(re, b, at)
+        if hit == none { break }
+        alloc [a, z] := hit
+        if a == z and a == before {
+            at := next_character(b, at)
+            continue
+        }
+        before := z
+        seen += 1
+        if which == 0 or seen == which {
+            done += 1
+            if a > from { append(parts, b[from:a]) }
+            alloc groups := none
+            for one in with {
+                if type_of(one) == values.INPUT {
+                    append(parts, one)
+                } elif one == 0 {
+                    if z > a { append(parts, b[a:z]) }
+                } else {
+                    if groups == none { groups := pattern.groups(re, b, a, z) }
+                    if one < length(groups) and groups[one] != none and groups[one][1] > groups[one][0] {
+                        append(parts, b[groups[one][0]:groups[one][1]])
+                    }
+                }
+            }
+            from := z
+            if which > 0 { break }
+        }
+        at := z == a ? next_character(b, z) : z
+    }
+    if done == 0 { return [0, b] }
+    if from < n { append(parts, b[from:]) }
+    return [done, length(parts) == 0 ? to_bytes([]) : cmd.join(parts)]
+}
+
+proc next_character(b, at) {
+    at += 1
+    loop at < length(b) and b[at] >= 128 and b[at] < 192 { at += 1 }
+    return at
+}
+
+proc keys_in_order(d, how) {
+    alloc keys := dict_keys(d)
+    if how == "" { return keys }
+    alloc before := order(d, how)
+    return cmd.sorted(keys, before)
+}
+
+# How two keys of an array are ordered: by @ind_str_asc and the like, or by a
+# function of the program.
+proc order(d, how) {
+    alloc known := {"@ind_str": 0, "@ind_num": 1, "@val_str": 2, "@val_num": 3, "@val_type": 4}
+    alloc cut := length(how) - (how[length(how) - 4:] == "_asc" ? 4 : 5)
+    if length(how) > 6 and has_key(known, how[:cut]) and (how[cut:] == "_asc" or how[cut:] == "_desc") {
+        alloc kind := known[how[:cut]]
+        alloc down := how[cut:] == "_desc"
+        return proc(a, b) {
+            alloc c := 0
+            match kind {
+                case 1 { c := values.compare(values.leading(a), values.leading(b)) }
+                case 2 { c := by_text(d[a], d[b]) }
+                case 3, 4 { c := by_type(d[a], d[b], kind == 3) }
+            }
+            if c == 0 { c := by_text(a, b) }
+            return down ? c > 0 : c < 0
+        }
+    }
+    if not has_key(parse.p.functions, how) { fail(f"there is no order '{how}', and no function of that name") }
+    alloc fn := parse.p.functions[how]
+    return proc(a, b) {
+        alloc frame := list_repeat(none, fn.count)
+        for i, v in [[a, none], d[a], [b, none], d[b]] { if i < fn.count { frame[i] := v } }
+        st.result := none
+        fn.run(frame)
+        return values.num(st.result) < 0.0
+    }
+}
+
+proc by_text(a, b) {
+    alloc x := type_of(a) == values.ARRAY
+    alloc y := type_of(b) == values.ARRAY
+    if x or y { return x and y ? 0 : (x ? 1 : -1) }
+    if a == none or b == none { return a == none ? (b == none ? 0 : -1) : 1 }
+    alloc s := values.text(a)
+    alloc t := values.text(b)
+    if values.st.fold {
+        alloc u := letters.all_lower(s)
+        alloc v := letters.all_lower(t)
+        if u != v { return u < v ? -1 : 1 }
+    }
+    return s < t ? -1 : (s == t ? 0 : 1)
+}
+
+# What was never set comes first, then numbers, texts and arrays. With
+# `numbers` texts are the numbers they begin with.
+proc by_type(a, b, numbers) {
+    alloc x := place_of_type(a, numbers)
+    alloc y := place_of_type(b, numbers)
+    if x != y { return x < y ? -1 : 1 }
+    if x == 0 or x == 3 { return 0 }
+    alloc c := x == 1 ? values.compare(values.num(a), values.num(b)) : 0
+    return c == 0 ? by_text(a, b) : c
+}
+
+proc place_of_type(v, numbers) {
+    match type_of(v) {
+        case 0 { return 0 }
+        case 5 { if length(v) > 2 { return numbers ? 1 : 2 } }
+        case 6 { return 3 }
+    }
+    return numbers or values.as_number(v) != false ? 1 : 2
+}
+
+proc random() {
+    # the steps of drand48, in halves because the product has more than 64 bits
+    alloc low := (st.random & 0xFFFFFF) * 0x5DEECE66D
+    alloc high := ((st.random >> 24) * 0x5DEECE66D) & 0xFFFFFF
+    st.random := (low + (high << 24) + 11) & 0xFFFFFFFFFFFF
+    return st.random
+}
+
+proc seed(x) {
+    st.seed := x
+    st.random := ((whole_of(x) << 16) | 0x330E) & 0xFFFFFFFFFFFF
+    for _ in 0..4 { random() }
+}
+
+proc typed(v) {
+    match type_of(v) {
+        case 0 { return "untyped" }
+        case 3 { return "number" }
+        case 5 { return length(v) > 2 ? "unassigned" : (values.looks_of(v) == false ? "string" : "strnum") }
+        case 6 { return "array" }
+    }
+    return "string"
+}
+
+proc own(name, nodes) {
+    alloc n := length(nodes)
+    alloc list := none
+    alloc a := none
+    alloc b := none
+    alloc c := none
+    if not (name in ["length", "split", "patsplit", "sub", "gsub", "gensub", "match", "asort", "asorti", "typeof", "isarray"]) {
+        list := list_of(nodes)
+        a := n > 0 ? list[0] : none
+        b := n > 1 ? list[1] : none
+        c := n > 2 ? list[2] : none
+    }
+    match name {
+        case "length" {
+            if n == 0 { return proc(f) { return float(length(whole_record()[0])) } }
+            a := is_named_array(nodes[0]) ? array(nodes[0]) : value(nodes[0])
+            return proc(f) {
+                alloc v := a(f)
+                return float(type_of(v) == values.ARRAY ? length(v.d) : length(values.text(v)))
+            }
+        }
+        case "substr" {
+            return proc(f) {
+                alloc s := values.text(a(f))
+                alloc from := whole_of(b(f))
+                if from < 1 { from := 1 }
+                alloc end := length(s)
+                if c != none {
+                    alloc many := values.whole(values.num(c(f)))
+                    if many < float(end) and from - 1 + int(many) < end { end := from - 1 + int(many) }
+                }
+                return from - 1 >= end ? "" : s[from - 1:end]
+            }
+        }
+        case "index" {
+            return proc(f) {
+                alloc s := values.text(a(f))
+                alloc t := values.text(b(f))
+                if values.st.fold {
+                    s := letters.all_lower(s)
+                    t := letters.all_lower(t)
+                }
+                return float(str_find(s, t) + 1)
+            }
+        }
+        case "split", "patsplit" {
+            a := value(nodes[0])
+            alloc to := array(nodes[1])
+            alloc between := n > 3 ? array(nodes[3]) : none
+            alloc sign := n > 2 ? (nodes[2][0] == "re" ? searched(nodes[2]) : value(nodes[2])) : none
+            alloc by_re := n > 2 and nodes[2][0] == "re"
+            alloc each := by_re and length(nodes[2][1]) == 0            # split(s, a, //)
+            return proc(f) {
+                alloc text := string_bytes(values.text(a(f)))
+                alloc how := none
+                if name == "patsplit" {
+                    how := {kind: "fields", re: sign == none ? values.search(special(parse.FPAT)) : (by_re ? sign(f) : values.search(values.text(sign(f))))}
+                } elif sign != none {
+                    how := each ? {kind: "each"} : by_re ? {kind: "expression", re: sign(f)} : splitter(values.text(sign(f)))
+                } else {
+                    how := splitter(special(parse.FS))
+                }
+                alloc seps := between == none or length(text) == 0 ? none : []
+                alloc out := divided(text, how, seps)
+                alloc d := {}
+                for k, one in out { d[f"{k + 1}"] := one }
+                fill_array(to(f), d)
+                if between != none { fill_array(between(f), {}) }
+                if seps != none {
+                    d := {}
+                    # with blanks and with patsplit there is something before the first one
+                    alloc first := how.kind == "blanks" or how.kind == "fields" ? 0 : 1
+                    for k, one in seps { if one != "" or how.kind != "blanks" { d[f"{k + first}"] := one } }
+                    fill_array(between(f), d)
+                }
+                return float(length(out))
+            }
+        }
+        case "sub", "gsub" {
+            alloc re := searched(nodes[0])
+            b := value(nodes[1])
+            alloc where := n > 2 ? nodes[2] : ["field", ["num", 0.0]]
+            alloc get := value(where)
+            alloc set := setter(where)
+            alloc which := name == "sub" ? 1 : 0
+            return proc(f) {
+                alloc look_for := re(f)
+                alloc with := replacement(values.text(b(f)), false)
+                alloc [many, text] := replace(look_for, bytes_of(get(f)), with, which)
+                if many > 0 { set(f, bytes_to_string(text)) }
+                return float(many)
+            }
+        }
+        case "gensub" {
+            alloc re := searched(nodes[0])
+            b := value(nodes[1])
+            alloc how := value(nodes[2])
+            alloc get := value(n > 3 ? nodes[3] : ["field", ["num", 0.0]])
+            return proc(f) {
+                alloc look_for := re(f)
+                alloc with := replacement(values.text(b(f)), true)
+                alloc h := how(f)
+                alloc text := values.text(h)
+                alloc which := 0
+                if text == "" or not (text[0] == "g" or text[0] == "G") {
+                    which := whole_of(h)
+                    if which < 1 { which := 1 }
+                }
+                return bytes_to_string(replace(look_for, bytes_of(get(f)), with, which)[1])
+            }
+        }
+        case "match" {
+            a := value(nodes[0])
+            alloc re := searched(nodes[1])
+            alloc to := n > 2 ? array(nodes[2]) : none
+            return proc(f) {
+                alloc text := bytes_of(a(f))
+                alloc look_for := re(f)
+                alloc hit := pattern.find(look_for, text, 0)
+                alloc d := {}
+                if hit == none {
+                    G[parse.RSTART] := 0.0
+                    G[parse.RLENGTH] := -1.0
+                } else {
+                    G[parse.RSTART] := float(characters(text, 0, hit[0]) + 1)
+                    G[parse.RLENGTH] := float(characters(text, hit[0], hit[1]))
+                    if to != none {
+                        alloc sep := special(parse.SUBSEP)
+                        for k, g in pattern.groups(look_for, text, hit[0], hit[1]) {
+                            if k == 0 { g := hit }
+                            if g == none { continue }
+                            d[f"{k}"] := [bytes_to_string(text[g[0]:g[1]]), none]
+                            d[f"{k}{sep}start"] := float(characters(text, 0, g[0]) + 1)
+                            d[f"{k}{sep}length"] := float(characters(text, g[0], g[1]))
+                        }
+                    }
+                }
+                if to != none { fill_array(to(f), d) }
+                return G[parse.RSTART]
+            }
+        }
+        case "sprintf" {
+            return proc(f) { return values.format(values.text(a(f)), [x(f) for x in list[1:]]) }
+        }
+        case "sin", "cos", "exp", "log", "sqrt", "int" { return proc(f) { return calculated(name, values.num(a(f))) } }
+        case "atan2" {
+            return proc(f) {
+                alloc y := values.num(a(f))
+                alloc x := values.num(b(f))
+                if x == 0.0 and y == 0.0 { return values.negative(x) ? (values.negative(y) ? -math.PI : math.PI) : y }
+                return math.atan2(y, x)
+            }
+        }
+        case "rand" { return proc(f) { return float(random()) / 281474976710656.0 } }
+        case "srand" {
+            return proc(f) {
+                alloc old := st.seed
+                seed(a == none ? float(time_ms() // 1000) : values.num(a(f)))
+                return old
+            }
+        }
+        case "tolower" { return proc(f) { return letters.all_lower(values.text(a(f))) } }
+        case "toupper" { return proc(f) { return letters.all_upper(values.text(a(f))) } }
+        case "system" {
+            return proc(f) {
+                alloc command := values.text(a(f))
+                in_the_sandbox("system()")
+                flush_all()
+                return float(programs.run([programs.SHELL, "-c", command], {env: environment()}))
+            }
+        }
+        case "close" { return proc(f) { return close(values.text(a(f)), b == none ? "" : values.text(b(f))) } }
+        case "fflush" {
+            return proc(f) {
+                if a == none {
+                    flush_all()
+                    return 0.0
+                }
+                alloc to := values.text(a(f))
+                if to == "" or to == "/dev/stdout" {
+                    flush_all()
+                    return 0.0
+                }
+                if not has_key(outputs, to) { return -1.0 }
+                flush(outputs[to])
+                return 0.0
+            }
+        }
+        case "systime" { return proc(f) { return float(time_ms() // 1000) } }
+        case "strftime" {
+            return proc(f) {
+                alloc form := a == none ? "%a %b %e %H:%M:%S %Z %Y" : values.text(a(f))
+                alloc ms := b == none ? time_ms() : whole_of(b(f)) * 1000
+                alloc t := clock.local(ms)
+                if c != none and values.truth(c(f)) { t := clock.fields(ms // 1000, 0, "GMT") }
+                return moment.text(form, ms, t)
+            }
+        }
+        case "mktime" { return proc(f) { return made_time(values.text(a(f)), b != none and values.truth(b(f))) } }
+        case "and", "or", "xor" {
+            return proc(f) {
+                alloc out := bits(name, a(f))
+                for x in list[1:] {
+                    alloc y := bits(name, x(f))
+                    out := name == "and" ? out & y : (name == "or" ? out | y : out ^ y)
+                }
+                return float(out)
+            }
+        }
+        case "compl" { return proc(f) { return float(~bits(name, a(f)) & 0x1FFFFFFFFFFFFF) } }
+        case "lshift", "rshift" {
+            return proc(f) {
+                alloc x := bits(name, a(f))
+                alloc by := bits(name, b(f))
+                if by > 62 { return 0.0 }
+                return name == "rshift" ? float(x >> by) : float(x) * to_power(2.0, float(by))
+            }
+        }
+        case "strtonum" { return proc(f) { return any_number(a(f)) } }
+        case "asort", "asorti" {
+            alloc from := array(nodes[0])
+            alloc to := n > 1 ? array(nodes[1]) : from
+            alloc how := n > 2 ? value(nodes[2]) : none
+            return proc(f) {
+                alloc d := from(f).d
+                alloc by_name := how == none ? "" : values.text(how(f))
+                if by_name == "" { by_name := name == "asort" ? "@val_type_asc" : "@ind_str_asc" }
+                alloc keys := keys_in_order(d, by_name)
+                alloc out := {}
+                for i, k in keys { out[f"{i + 1}"] := name == "asort" ? d[k] : k }
+                fill_array(to(f), out)
+                return float(length(keys))
+            }
+        }
+        case "typeof" {
+            a := is_named_array(nodes[0]) ? array(nodes[0]) : value(nodes[0])
+            return proc(f) { return typed(a(f)) }
+        }
+        case "isarray" {
+            a := is_named_array(nodes[0]) ? array(nodes[0]) : value(nodes[0])
+            return proc(f) { return yes(type_of(a(f)) == values.ARRAY) }
+        }
+    }
+}
+
+proc calculated(name, x) {
+    match name {
+        case "int" { return values.whole(x) }
+        case "log" {
+            if x != x or x < 0.0 { return values.NAN }
+            return x == 0.0 ? -values.INF : (x == values.INF ? x : log(x))
+        }
+        case "sqrt" { return x < 0.0 ? values.NAN : sqrt(x) }
+        case "exp" { return x > 709.79 ? values.INF : (x < -745.2 ? 0.0 : math.exp(x)) }
+    }
+    if x != x or x == values.INF or x == -values.INF { return values.NAN }
+    return name == "sin" ? sin(x) : cos(x)
+}
+
+proc bits(name, v) {
+    alloc x := values.num(v)
+    if x < 0.0 { fail(f"{name} takes no numbers below zero") }
+    return int(values.whole(x))
+}
+
+# Also 0x1F and 017, when that is how it begins.
+proc any_number(v) {
+    if type_of(v) == values.FLOAT { return v }
+    alloc s := values.text(v)
+    if length(s) < 2 or s[0] != "0" or s[1] in ".eE" { return values.num(v) }
+    alloc base := s[1] in "xX" ? 16.0 : 8.0
+    alloc out := 0.0
+    for c in s[base == 16.0 ? 2 : 1:] {
+        alloc d := parse.in_hex(ascii(c))
+        if d < 0 or float(d) >= base {
+            # 09.5 is no number of eight digits
+            if base == 8.0 and (d >= 0 and d < 10 or c == ".") { return values.num(v) }
+            break
+        }
+        out := out * base + float(d)
+    }
+    return out
+}
+
+# "YYYY MM DD HH MM SS" as seconds since 1970. Numbers that are too large
+# carry over, so that day 32 is one of the next month.
+proc made_time(text, utc) {
+    alloc parts := []
+    for word in cmd.fields_of(text, " ") { if word != "" { append(parts, values.leading(word)) } }
+    if length(parts) < 6 { return -1.0 }
+    alloc [year, month, day, hour, minute, second] := [int(x) for x in parts[:6]]
+    month -= 1
+    year += month // 12
+    month := month % 12 + 1
+    alloc sec := ((clock.days_of(year, month, 1) + day - 1) * 24 + hour) * 3600 + minute * 60 + second
+    if utc { return float(sec) }
+    # what the clock is ahead of UTC then, which depends on the answer
+    alloc guess := sec - clock.local(sec * 1000).offset
+    guess := sec - clock.local(guess * 1000).offset
+    return float(guess)
+}
+
+# === statements ===============================================================
+
+proc nothing(f) { return 0 }
+
+proc block(nodes) {
+    alloc list := [statement(n) for n in nodes]
+    alloc n := length(list)
+    if n == 0 { return nothing }
+    if n == 1 { return list[0] }
+    if n == 2 {
+        alloc a := list[0]
+        alloc b := list[1]
+        return proc(f) {
+            alloc how := a(f)
+            return how != 0 ? how : b(f)
+        }
+    }
+    return proc(f) {
+        for s in list {
+            alloc how := s(f)
+            if how != 0 { return how }
+        }
+        return 0
+    }
+}
+
+proc statement(node) {
+    alloc i := length(node) > 1 ? node[1] : none
+    match node[0] {
+        case "block" { return block(i) }
+        case "expr" {
+            if grows(i) { return grower(i[2][1], [value(e) for e in i[3][1][1:]]) }
+            alloc a := value(i)
+            return proc(f) {
+                a(f)
+                return 0
+            }
+        }
+        case "print" { return printer(node) }
+        case "printf" { return format_printer(node) }
+        case "if" {
+            alloc c := truth(i)
+            alloc a := statement(node[2])
+            alloc b := node[3] == none ? nothing : statement(node[3])
+            return proc(f) { return c(f) ? a(f) : b(f) }
+        }
+        case "while" {
+            alloc c := truth(i)
+            alloc a := statement(node[2])
+            return proc(f) {
+                loop c(f) {
+                    alloc how := a(f)
+                    if how == BREAK { break }
+                    if how > CONTINUE { return how }
+                }
+                return 0
+            }
+        }
+        case "do" {
+            alloc a := statement(i)
+            alloc c := truth(node[2])
+            return proc(f) {
+                loop true {
+                    alloc how := a(f)
+                    if how == BREAK { break }
+                    if how > CONTINUE { return how }
+                    if not c(f) { break }
+                }
+                return 0
+            }
+        }
+        case "for" {
+            alloc first := i == none ? nothing : statement(i)
+            alloc c := node[2] == none ? truth(["num", 1.0]) : truth(node[2])
+            alloc step := node[3] == none ? nothing : statement(node[3])
+            alloc a := statement(node[4])
+            return proc(f) {
+                first(f)
+                loop c(f) {
+                    alloc how := a(f)
+                    if how == BREAK { break }
+                    if how > CONTINUE { return how }
+                    step(f)
+                }
+                return 0
+            }
+        }
+        case "forin" {
+            alloc set := setter(i)
+            alloc a := array(node[2])
+            alloc what := statement(node[3])
+            return proc(f) {
+                alloc info := G[parse.PROCINFO].d
+                alloc how := has_key(info, "sorted_in") ? values.text(info.sorted_in) : ""
+                alloc d := a(f).d
+                for key in how == "@unsorted" ? dict_keys(d) : keys_in_order(d, how) {
+                    set(f, key)
+                    alloc ended := what(f)
+                    if ended == BREAK { break }
+                    if ended > CONTINUE { return ended }
+                }
+                return 0
+            }
+        }
+        case "switch" { return chooser(node) }
+        case "break" { return proc(f) { return BREAK } }
+        case "continue" { return proc(f) { return CONTINUE } }
+        case "next" { return proc(f) { return NEXT } }
+        case "nextfile" { return proc(f) { return NEXTFILE } }
+        case "exit" {
+            alloc a := i == none ? none : value(i)
+            return proc(f) {
+                if a != none { st.code := whole_of(a(f)) & 255 }
+                return EXIT
+            }
+        }
+        case "return" {
+            alloc a := i == none ? nothing_given : value(i)
+            return proc(f) {
+                st.result := a(f)
+                return RETURN
+            }
+        }
+        case "delete" {
+            if i[0] == "at" {
+                alloc a := array(i[1])
+                alloc key := subscript(i[2])
+                return proc(f) {
+                    alloc d := a(f).d
+                    alloc k := key(f)
+                    if has_key(d, k) { dict_delete(d, k) }
+                    return 0
+                }
+            }
+            alloc a := array(i)
+            return proc(f) {
+                fill_array(a(f), {})
+                return 0
+            }
+        }
+    }
+}
+
+proc nothing_given(f) { return none }
+
+proc chooser(node) {
+    alloc c := value(node[1])
+    alloc cases := []
+    alloc usual := -1
+    for i, one in node[2] {
+        if one[0] == none { usual := i }
+        append(cases, [one[0] == none ? none : (one[0][0] == "re" ? searched(one[0]) : one[0][1]), one[0] != none and one[0][0] == "re", statement(one[1])])
+    }
+    return proc(f) {
+        alloc v := c(f)
+        alloc at := usual
+        for i, one in cases {
+            if one[0] == none { continue }
+            if one[1] ? pattern.found(one[0](f), string_bytes(values.text(v))) : values.compare(v, one[0]) == 0 {
+                at := i
+                break
+            }
+        }
+        if at < 0 { return 0 }
+        for one in cases[at:] {
+            alloc how := one[2](f)
+            if how == BREAK { return 0 }
+            if how != 0 { return how }
+        }
+        return 0
+    }
+}
+
+# Where to: a function that gives the output, none for the usual one.
+proc aim(kind, where) {
+    if kind == "" { return nothing_given }
+    alloc a := value(where)
+    return proc(f) { return output(kind, values.text(a(f))) }
+}
+
+proc printer(node) {
+    alloc to := aim(node[2], node[3])
+    if length(node[1]) == 0 {
+        return proc(f) {
+            alloc b := record_bytes()
+            alloc o := to(f)
+            put(o, b)
+            put(o, end_of_record())
+            return 0
+        }
+    }
+    alloc list := list_of(node[1])
+    if length(list) == 1 {
+        alloc a := list[0]
+        return proc(f) {
+            alloc b := string_bytes(values.shown(a(f), special(parse.OFMT)) + special(parse.ORS))
+            put(to(f), b)
+            return 0
+        }
+    }
+    return proc(f) {
+        alloc given := [a(f) for a in list]
+        alloc form := special(parse.OFMT)
+        alloc b := string_bytes(list_join([values.shown(v, form) for v in given], special(parse.OFS)) + special(parse.ORS))
+        put(to(f), b)
+        return 0
+    }
+}
+
+proc end_of_record() { return string_bytes(special(parse.ORS)) }
+
+proc format_printer(node) {
+    alloc to := aim(node[2], node[3])
+    alloc list := list_of(node[1])
+    alloc form := list[0]
+    return proc(f) {
+        alloc how := values.text(form(f))
+        alloc b := string_bytes(values.format(how, [a(f) for a in list[1:]]))
+        put(to(f), b)
+        return 0
+    }
+}
+
+# === the rules ================================================================
+
+# Runs a statement outside of any function.
+proc run(what) {
+    try {
+        return what([])
+    } except e {
+        if st.jump == 0 { panic(e) }
+        alloc how := st.jump
+        st.jump := 0
+        return how
+    }
+}
+
+proc rule(one) {
+    alloc what := one.what == none ? statement(["print", [], "", none]) : statement(one.what)
+    if one.from == none { return what }
+    alloc from := truth(one.from)
+    if one.to == none { return proc(f) { return from(f) ? what(f) : 0 } }
+    alloc to := truth(one.to)
+    return proc(f) {
+        if not one.on {
+            if not from(f) { return 0 }
+            one.on := true
+        }
+        if to(f) { one.on := false }
+        return what(f)
+    }
+}
+
+# All of it: BEGIN, the lines, END. The answer is the exit status.
+proc all(argv) {
+    for i, is_array in parse.p.arrays { append(G, is_array ? {d: {}} : none) }
+    alloc begins := {"3": " ", "4": "\n", "5": " ", "6": "\n", "7": "\x1c", "8": "%.6g", "9": "%.6g", "10": "",
+        "13": "", "17": 0.0, "18": "[^[:space:]]+", "19": ""}
+    for i, v in begins { G[int(i)] := v }
+    for i in [parse.NF, parse.NR, parse.FNR, parse.RSTART] { G[i] := 0.0 }
+    G[parse.RLENGTH] := -1.0
+    G[parse.ARGC] := float(length(argv))
+    for i, a in argv { G[parse.ARGV].d[f"{i}"] := [a, none] }
+    G[parse.ERRNO] := ""
+    G[parse.ARGIND] := 0.0
+    for name, v in about_the_process() { G[parse.PROCINFO].d[name] := v }
+    for [name, v] in programs.environment() {
+        G[parse.ENVIRON].d[name] := [v, none]
+        given[name] := v
+    }
+    st.terminal := cmd.is_terminal(1)
+    seed(0.0)
+    st.seed := 1.0
+    return none
+}
+
+proc about_the_process() {
+    alloc me := who.me()
+    alloc out := {"FS": "FS", "strftime": "%a %b %e %H:%M:%S %Z %Y", "uid": float(me.uid), "gid": float(me.gid),
+        "euid": float(me.uid), "egid": float(me.gid)}
+    alloc parts := processes.words(processes.text_of("/proc/self/stat"))
+    if length(parts) > 4 {
+        out.pid := values.leading(parts[0])
+        out.ppid := values.leading(parts[3])
+        out.pgrpid := values.leading(parts[4])
+    }
+    return out
+}
+
+proc go() {
+    alloc program := parse.program
+    for part in [program.begin, program.end, program.begin_file, program.end_file] { find_growing(part) }
+    for r in program.main { for part in [r.from, r.to, r.what] { find_growing(part) } }
+    for _, fn in parse.p.functions { find_growing(fn.body) }
+    for _, fn in parse.p.functions { fn.run := statement(fn.body) }
+    alloc begin := block(program.begin)
+    alloc rules := [rule(r) for r in program.main]
+    alloc end := block(program.end)
+    alloc begin_file := length(program.begin_file) > 0 ? block(program.begin_file) : none
+    alloc end_file := length(program.end_file) > 0 ? block(program.end_file) : none
+    st.stops := begin_file != none or end_file != none
+    alloc how := run(begin)
+    if how != EXIT and (length(rules) > 0 or length(program.end) > 0 or st.stops) { how := lines(rules, begin_file, end_file) }
+    if how != EXIT or length(program.begin) == 0 or length(program.end) > 0 { how := run(end) }
+    close_all()
+    return st.code
+}
+
+proc leave_file() {
+    shut(main.source)
+    main.source := none
+}
+
+proc lines(rules, begin_file, end_file) {
+    alloc each := length(rules) == 1 ? rules[0] : proc(f) {
+        for r in rules {
+            alloc how := r(f)
+            if how != 0 { return how }
+        }
+        return 0
+    }
+    alloc open := false
+    loop true {
+        alloc b := main_record()
+        if b == none {
+            # with BEGINFILE and ENDFILE there is no record where a file ends
+            # and where the next one has been opened
+            if open {
+                open := false
+                if end_file != none and run(end_file) == EXIT { return EXIT }
+            }
+            if main.over { return 0 }
+            if main.bad != none {
+                alloc path := main.bad
+                main.bad := none
+                alloc why := values.text(G[parse.ERRNO])
+                alloc how := run(begin_file)
+                if how == EXIT { return EXIT }
+                if how != NEXTFILE { bad_file(path, why) }
+            } elif main.source != none {
+                open := true
+                if begin_file != none {
+                    alloc how := run(begin_file)
+                    if how == EXIT { return EXIT }
+                    if how == NEXTFILE {
+                        leave_file()
+                        open := false
+                        if end_file != none and run(end_file) == EXIT { return EXIT }
+                    }
+                }
+            }
+            continue
+        }
+        count_record(true)
+        set_record(b)
+        alloc how := run(each)
+        if how == EXIT { return EXIT }
+        if how == NEXTFILE and main.source != none {
+            leave_file()
+            if open {
+                open := false
+                if end_file != none and run(end_file) == EXIT { return EXIT }
+            }
+        }
+    }
+}
