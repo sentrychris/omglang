@@ -74,7 +74,8 @@ osi_start() {
     shift
     for disk in "$@"; do disks+=(-drive "format=raw,file=$OSI_W/$disk"); done
     : > "$OSI_LOG"
-    "$OSI_QEMU" -M q35 -m 256M -display none -vga std "${disks[@]}" \
+    # No network: these machines would ask the time of servers in the world.
+    "$OSI_QEMU" -M q35 -m 256M -display none -vga std -nic none "${disks[@]}" \
         -serial "file:$OSI_LOG" -monitor stdio < "$OSI_W/monitor" > "$OSI_W/qemu.out" 2>&1 &
     OSI_PID=$!
     exec 9> "$OSI_W/monitor"
