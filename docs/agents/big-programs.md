@@ -208,7 +208,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
 `hw_ext.omg`, `random.omg`, `pci.omg`, `msi.omg`, `hda.omg`, `ahci.omg`,
 `nvme.omg`, `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
 `fs.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
-`net_test.omg`, `dhcp.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
+`net_test.omg`, `dhcp.omg`, `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`,
 `dev.omg`, `local.omg`, `syscall.omg`, `syssock.omg`, `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
@@ -264,7 +264,8 @@ what a full-screen program has drawn.
 
 The network is `random.omg`, `pci.omg`, `e1000.omg`, `net.omg` (the task that
 does all the work on packets, and the lock), `ip.omg` (ARP, IP, ICMP, UDP),
-`tcp.omg`, `dhcp.omg` and `dns.omg`; `syssock.omg` gives it to programs. All
+`tcp.omg`, `dns.omg`, `dhcp.omg` and `netcfg.omg` (the address, from
+`/etc/network` or DHCP); `syssock.omg` gives it to programs. All
 of it runs under `net_lock`, and nothing sleeps while it holds that. TLS stays
 in programs: `tools/os/programs/fetch.omg` uses `tools/browser/net.omg`. In
 `tests/run.sh os-net` an OMG program is the other end of the network cable,

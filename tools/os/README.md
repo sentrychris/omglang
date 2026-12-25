@@ -133,7 +133,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission and congestion control (NewReno), and the defences against forged packets of RFC 5961 |
 | [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS server that DHCP named, over UDP and, for long answers, TCP, and remembers 16 names |
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
-| [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: the `sys/dhcp` task asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
+| [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
+| [`tools/os/kernel/netcfg.omg`](kernel/netcfg.omg) | Where the address comes from: the `sys/address` task does what `/etc/network` says, or asks by DHCP, and checks that nobody else has the address |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/vt.omg`](kernel/vt.omg) | The screen of OMG Terminal: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
@@ -172,7 +173,31 @@ They return a count, 0, or an error, which is the negative of Linux's number for
 
 Programs use the network through Linux's socket calls ([Programs](#programs)), so everything in OMG that needs a network works in them: the `tcp_` and `udp_` builtins, `tools/lib/http.omg`, `tools/site/http_server.omg`. Encryption (TLS) is a matter for programs too. `fetch` uses the one of the OMG browser and accepts a server when one of the authorities built into it vouches for the server, or one in the file `/etc/ca.pem`.
 
-Not there yet: IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives. DHCP does not check whether somebody else has the address already.
+Not there yet: IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives.
+
+The address comes from DHCP, or from the text file `/etc/network`:
+
+```
+# one thing to a line
+address 192.168.1.20/24
+gateway 192.168.1.1
+dns 192.168.1.1
+```
+
+`address dhcp` is the same as no address. With DHCP the file can still name the DNS server; the gateway comes from DHCP. When a line makes no sense, nothing in the file counts, and `net` says which line it is. Changing the file is all it takes to change the network: the kernel reads it again within a second or so after something was written to the disk. The command `net` with an address writes it. Connections survive when the address stays the same.
+
+Before it uses an address, the kernel asks the network three times, in 0.6 seconds, whether somebody has it. If so, it refuses the address (to the DHCP server, too) and tries again after 10 seconds. When another machine takes the address later, the kernel keeps it, contradicts at most every 10 seconds, and `net` names the other one.
+
+Programs can read `/proc/net/status`, which has a word and its value on each line:
+
+| | |
+| --- | --- |
+| `card`, `mac`, `link` | The model (or `none`, and then nothing else follows), its Ethernet address, `up` or `down` |
+| `from` | `dhcp` or `file` |
+| `state` | `none` (no link), `asking` (by DHCP), `checking` (whether somebody has it), `taken` (the one in the file is), `ok` |
+| `address`, `gateway`, `dns`, `lease` | What is in use, and for how many more seconds DHCP granted it. A line is missing when there is no such thing |
+| `rival` | The Ethernet address of another machine with our address, seen in the last ten minutes |
+| `error` | `line 3`: the line of `/etc/network` that makes no sense |
 
 Random numbers for the network and for programs come from ChaCha20. Its key takes in `RDRAND`, where the CPU has it, and the exact time of every interrupt, and is replaced after every use, so that a later look at the kernel's memory does not tell what earlier numbers were. Without `RDRAND`, programs that ask for random numbers in the first 2.6 seconds after the start wait until enough interrupts have come in. Neither this code nor the browser's TLS has been reviewed by a cryptographer.
 
@@ -227,7 +252,7 @@ The kernel answers these Linux system calls, which are the ones the OMG runtime 
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
 - The rest: `mmap` (private anonymous memory only), `munmap`, `getrlimit`, `nanosleep`, `clock_gettime`, `getrandom`
 
-A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP named. Any other call fails with "function not implemented", so in a program windows and sound raise an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
+A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program windows and sound raise an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
 
 Limits to know about:
 
@@ -350,7 +375,8 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
 | `lsusb` | List what is plugged into USB, and where the pointer is |
 | `lsdisk` | List the disks: how each is connected, its model and size, and which one has the files |
-| `net` | Show the network card, the link, the address DHCP gave, and how much was sent and received |
+| `net` | Show the network card, the link, the address and where it comes from, and how much was sent and received |
+| `net <address>/<bits> [gateway] [dns]` | Use this address from now on, such as `net 192.168.1.20/24 192.168.1.1 192.168.1.1`. `net dhcp` asks the network for one again. Both write `/etc/network` |
 | `arp` | List the neighbours whose Ethernet address is known |
 | `sockets` | List what listens and what is connected, how many bytes wait there to be read and to be acknowledged, and whose it is |
 | `ping <name> [count]` | Send echo requests, one a second (default 4), and show how long each answer took. Takes a name or an address |
