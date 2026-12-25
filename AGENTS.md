@@ -128,7 +128,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
-| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `dwarf.omg` (debug information) |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `rows.omg` (rows of tests as one jump), `dwarf.omg` (debug information) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js`, `raw_rt.h` (raw mode through C) |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |

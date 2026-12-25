@@ -45,6 +45,7 @@
 
 import "backend.omg" as be
 import "homes.omg" as homes
+import "inline.omg" as inline
 import "kinds.omg" as kinds
 import "sources.omg" as sources
 import "dwarf.omg" as dwarf
@@ -1400,7 +1401,7 @@ proc pp_depths(code, lo, hi, funcs) {
                 d := d - 2
             } elif op == "STORE_INDEX" or op == "SPLIT" {
                 d := d - 3
-            } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" or op == "ATTR" or op == "EXPECT" or op == "NOP" or op == "POP_BLOCK" or op == "MAKE_FUNC" {
+            } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" or op == "ATTR" or op == "EXPECT" or op == "NOP" or op == "POP_BLOCK" or op == "MAKE_FUNC" or op == "SETTLE" {
                 d := d
             } else {
                 # Every remaining opcode takes two values and leaves one.
@@ -1645,7 +1646,7 @@ proc rw_setup(parsed) {
     rw_code := parsed[0][:]        # it is changed, and the caller may want it again
     rw_funcs := parsed[1]
     rw_files := parsed[2]
-    rw_lines := parsed[3]
+    rw_lines := parsed[3][:]
     rw_ranges := {}
     rw_labels := {}
     rw_nparams := {}
@@ -1730,7 +1731,35 @@ proc rw_setup(parsed) {
         rw_fn := ""
         rw_global_types := rw_types(0, rw_main_end, [])
     }
+    inline.start(rw_code, rw_lines, rw_funcs, rw_ranges, rw_consts, rw_prepare)
     return false
+}
+
+# The proc `name` is about to be compiled, or put in place of a call: work out
+# what it says of layouts, and see that its calls are right. Is every name in
+# it known? Else it is not put anywhere, so that the mistake is reported where
+# it is.
+proc rw_prepare(name) {
+    alloc fn := rw_fn
+    alloc [lo, hi] := rw_ranges[name]
+    alloc params := rw_funcs[name][0]
+    rw_fn := name
+    pp_raw := true
+    if length(rw_layouts) > 0 { rw_var_types := rw_types(lo, hi, params) }
+    pp_run(rw_code, lo, hi)
+    rw_check_balance(pp_depths(rw_code, lo, hi, rw_funcs), lo, hi)
+    rw_fn := fn
+    alloc own := {}
+    for p in params { own[p] := true }
+    for i in lo..hi {
+        if rw_code[i][0] == "STORE_LOCAL" { own[rw_code[i][1]] := true }
+    }
+    for i in lo..hi {
+        alloc [op, arg] := rw_code[i]
+        if (op != "LOAD" and op != "STORE") or has_key(own, arg) or has_key(rw_globals, arg) { continue }
+        if op == "STORE" or has_key(rw_consts, arg) == false { return false }
+    }
+    return true
 }
 
 # --- layouts --------------------------------------------------------------
@@ -3558,17 +3587,38 @@ proc rw_var_entry(name) {
     rw_fail("undefined name " + name)
 }
 
+# Entry `k`, which need not be one of the top ones, reads a variable that may
+# change: read it now.
+proc rw_hold(k) {
+    for r in rw_pool {
+        if rw_reg_busy(r) == false {
+            rw_load_into(r, rw_stack[k])
+            rw_stack[k] := [RK_REG, r, 0]
+            return none
+        }
+    }
+    rw_spill_upto(k)
+}
+
+# A variable is about to change that entries below the top one may still have
+# to read: give these a register of their own. That is only so in the code of a
+# small proc that is in place of its call (inline.omg).
+proc rw_settle(kind, where, disp) {
+    alloc i := 0
+    loop i < rw_sp - 1 {
+        alloc e := rw_stack[i]
+        if e[0] == kind and e[1] == where and (kind == RK_VAR or e[2] == disp) { rw_hold(i) }
+        i := i + 1
+    }
+}
+
 proc rw_store(name) {
     alloc base := BSS
     alloc disp := 0
     if has_key(rw_homes, name) {
-        alloc e := rw_stack[rw_sp - 1]
         alloc home := rw_homes[name]
-        alloc i := 0
-        loop i < rw_sp - 1 {
-            if rw_stack[i][0] == RK_VAR and rw_stack[i][1] == home { rw_fail("internal error: a variable changes while it is read") }
-            i := i + 1
-        }
+        rw_settle(RK_VAR, home, 0)
+        alloc e := rw_stack[rw_sp - 1]
         if e[0] == RK_VAR and e[1] == home and e[2] != 0 {
             x_alu_ri(ALU_ADD, home, e[2])
         } else {
@@ -3580,6 +3630,7 @@ proc rw_store(name) {
     if has_key(rw_locals, name) {
         base := RBP
         disp := rw_locals[name]
+        rw_settle(RK_MEM, RBP, disp)
     } elif has_key(rw_consts, name) {
         if rw_fn != "" {
             rw_fail("assignment to the constant " + name)
@@ -3674,10 +3725,24 @@ proc rw_body(name, params, lo, hi, label) {
     rw_fn := name
     pp_raw := true
     rw_var_types := {}
-    if name != "" and length(dict_keys(rw_layouts)) > 0 { rw_var_types := rw_types(lo, hi, params) }
+    # In a debugger every proc has its frame and its variables.
+    alloc as_written := x_debug and gen_raw
+    if name != "" {
+        if as_written {
+            rw_prepare(name)
+        } else {
+            alloc range := inline.expand(name)
+            lo := range[0]
+            hi := range[1]
+        }
+    }
     pp_run(rw_code, lo, hi)
     alloc depths := pp_depths(rw_code, lo, hi, rw_funcs)
     rw_check_balance(depths, lo, hi)
+    if name != "" and as_written == false {
+        inline.find_rows([lo, hi], depths)
+        depths := pp_depths(rw_code, lo, hi, rw_funcs)
+    }
     alloc targets := be.collect_jump_targets(rw_code, lo, hi)
     alloc jl := {}                 # instruction index -> label
     for t in dict_keys(targets) {
@@ -3685,7 +3750,7 @@ proc rw_body(name, params, lo, hi, label) {
     }
     # Frame: parameters above the return address, locals below RBP.
     rw_locals := {}
-    rw_homes := name != "" and (x_debug and gen_raw) == false ? homes.choose(rw_code, lo, hi, params, rw_funcs) : {}
+    rw_homes := name != "" and as_written == false ? homes.choose(rw_code, lo, hi, params, rw_funcs) : {}
     alloc given := {}
     for v in rw_homes { given[rw_homes[v]] := true }
     rw_pool := length(given) == 0 ? RW_POOL : [r for r in RW_POOL if has_key(given, r) == false]
@@ -3849,6 +3914,11 @@ proc rw_body(name, params, lo, hi, label) {
                 }
                 rw_push([RK_REG, r, 0])
             }
+        } elif op == "SWITCH" {
+            rw_load_into(RAX, rw_stack[rw_sp - 1])
+            rw_sp := rw_sp - 1
+            alloc ways := [[arg[2 * k + 1], jl[arg[2 * k + 2]]] for k in 0..length(arg) // 2]
+            mg_choose(be.sorted_by_first(ways), jl[arg[0]])
         } elif op == "JUMP" {
             rw_flush()
             x_jmp(jl[arg])
@@ -3895,6 +3965,11 @@ proc rw_body(name, params, lo, hi, label) {
             rw_get_element(arg[0], arg[1])
         } elif op == "STORE_INDEX" and type_of(arg) == 5 {
             rw_set_element(arg[0], arg[1])
+        } elif op == "SETTLE" {
+            # What was read before this has to be the value from before it.
+            for k in 0..rw_sp {
+                if rw_stack[k][0] == RK_MEM { rw_hold(k) }
+            }
         } elif op == "POP" {
             if rw_stack[rw_sp - 1][0] == RK_SPILL {
                 x_alu_ri(ALU_ADD, RSP, 8)
