@@ -79,6 +79,21 @@ mkdir "$OSS_W/songs" "$OSS_W/silence"
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
+# A printer beside the machine, at a port that is free: 10.0.2.2 is this computer.
+"$OMG_NATIVE" --build tests/print/printer.omg "$OSS_W/printer" > /dev/null
+"$OMG_NATIVE" --build tests/print/raster.omg "$OSS_W/raster" > /dev/null
+mkdir "$OSS_W/paper"
+for ((oss_i = 0; oss_i < 20; oss_i++)); do
+    oss_port=$((20000 + RANDOM % 20000))
+    "$OSS_W/printer" "$oss_port" "$OSS_W/paper" office > "$OSS_W/printer.out" 2>&1 < /dev/null &
+    OSS_PRINTER=$!
+    for ((oss_j = 0; oss_j < 100; oss_j++)); do
+        grep -q ready "$OSS_W/paper/log" 2> /dev/null && break 2
+        kill -0 "$OSS_PRINTER" 2> /dev/null || break
+        sleep 0.1
+    done
+done
+echo "ipp://10.0.2.2:$oss_port/ipp/print" > "$OSS_W/address"
 "$OMG_NATIVE" --build tests/os-system/eat.omg "$OSS_W/eat" > /dev/null
 "$OMG_NATIVE" --build tests/timed/server.omg "$OSS_W/server" > /dev/null
 timeout 1200 "$OSS_W/server" 0 > "$OSS_W/server.out" 2>&1 &
@@ -90,11 +105,11 @@ echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$
 # as long as the maker's file for that adapter, and nothing else of it
 { printf '\x08\xb0\0\0\0\x04\0\0'; head -c 46112 /dev/urandom; } > "$OSS_W/mt7601u.bin"
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
-    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/address=check/printer" --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add "$OSS_W/eat=check/eat" --add "$OSS_W/mt7601u.bin=usr/lib/firmware/mt7601u.bin" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
-[ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; end_suite; }
+[ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; kill "$OSS_PRINTER"; end_suite; }
 
 mkfifo "$OSS_W/monitor"
 
@@ -113,6 +128,9 @@ oss_quit() {
     kill -0 "$OSS_PID" 2> /dev/null && echo quit 2> /dev/null >&9
     exec 9>&-
     wait "$OSS_PID" 2> /dev/null
+    # it is there for the first start only
+    kill "$OSS_PRINTER" 2> /dev/null
+    wait "$OSS_PRINTER" 2> /dev/null
 }
 
 # oss_until <word>: wait until the script inside says it
@@ -228,6 +246,10 @@ if [ ${#oss_dots[@]} -gt 0 ]; then
     oss_shows '⣋⠊⠗⠎⠞.*⠠⠎⠁⠧⠑⠙'
     assert_eq "the Braille display is there for whoever has logged in" "0" "$?"
 fi
+oss_keys ctrl-p
+oss_check printing "Ctrl+P opens the window for printing"
+oss_check printed "and a printer in the network prints"
+oss_keys esc
 oss_keys f1
 oss_check helped "F1 opens the page about the editor"
 echo "screendump $OSS_W/help.ppm" 2> /dev/null >&9
@@ -308,6 +330,9 @@ assert_contains "nothing is wrong with the disk" "0 problems" "$(oss_image check
 assert_eq "man knows the commands" "ls  Shows what is in a folder." "$(oss_file check/man)"
 assert_contains "and what is typed on the way there is no command" "No such file" "$(oss_file check/typed)"
 assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_file home/ada/note.txt)"
+assert_eq "it was found, and took the text" "Office: $(cat "$OSS_W/address")
+request id is Office-1 (1 file(s))" "$(oss_file check/printers.out)"
+assert_contains "the page has two lines at the top" "1 pages, iso_a4_210x297mm; ink from " "$("$OSS_W/raster" "$OSS_W/paper/1" 2>&1)"
 assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
     "$(oss_file check/screen.png | od -An -tu1 -j 16 -N 8 | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }') $(oss_file check/pictures | awk '{ print $3 }')"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
@@ -339,6 +364,7 @@ assert_eq "what is done at a set time is done as her" "    ada
     not who there is" "$(oss_file var/log/cron/ada.log | sed -n '/job 1/,/^[0-9]/p' | grep '^ ')"
 assert_eq "that goes on when she logs out, and nothing else does" "still there; a minute; /bin/sh" \
     "$(oss_file home/ada/still); $(oss_file home/ada/minutes | head -n 1); $(oss_file check/left | awk '$2 != "sleep" { print $2 }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+# The rules, not how often each was used: QEMU lets in what this network says.
 assert_eq "nobody can call it, until somebody may" "  1  in allow ping from network
   2  in allow udp 5353 from network
   3  in refuse
