@@ -393,6 +393,20 @@ Names on the network ([`tools/names/`](../../tools/names/README.md)):
   (`dns_own` in `dns.omg`). Nothing has to be told to it.
 - Suite: `tests/run.sh names`; between two machines with OMG OS `os-net`.
 
+Printing ([`tools/print/`](../../tools/print/README.md)):
+
+- What a printer sends is not to be trusted: values are read with `ipp.first` and
+  `ipp.some`, which look at the type, and never by `[0]`. `parts.omg` feeds it
+  thousands of damaged answers.
+- Only the sender writes `job.json` once a job is there. Others leave a file
+  (`cancel`) and knock at its door.
+- A window never asks a printer itself: `task.omg` does it in a second process,
+  because one that is switched off takes seconds to say nothing.
+- A new reason why something does not go on is a constant in a list with
+  `# say these`, so that the windows can say it in every language. The commands
+  are in English.
+- Suites: `tests/run.sh print`, `reader` (its script `print`), `edit`, `pictures`.
+
 The system monitor ([`monitor/`](../../tools/apps/monitor/README.md)) and
 the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
 

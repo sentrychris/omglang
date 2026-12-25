@@ -76,6 +76,7 @@ BESIDE=(
     os-self
     os-net
     names
+    print
     web
     scripts
     docs

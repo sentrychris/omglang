@@ -1,0 +1,405 @@
+;;;omg
+
+# tools/print/lib/ipp.omg: how one speaks with printers (IPP, RFC 8010 and 8011)
+#
+# A question has a number that says what is wanted, and groups of attributes. Each
+# attribute is [name, kind, values], where the kind says how a value is written:
+#
+#     alloc q := ipp.question(ipp.PRINT_JOB, "ipp://192.168.1.9/ipp/print")
+#     append(q.about, ["job-name", ipp.NAME, ["Letter"]])
+#     append(q.job, ["copies", ipp.NUMBER, [2]])
+#     alloc a := ipp.ask(q, [{h: file, size: 12345}])
+#     a.ok, a.says, a.groups
+#
+# A value is an int, a bool or a string; a range is [from, to], a resolution
+# [across, along] in dots per inch, and a collection a list of attributes again. In
+# an answer a collection is a dict {name: values}, and what has no value is left out.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/web.omg" as web
+import "std/str" as str
+
+# What is wanted
+alloc PRINT_JOB := 0x0002
+alloc CREATE_JOB := 0x0005
+alloc SEND_DOCUMENT := 0x0006
+alloc CANCEL_JOB := 0x0008
+alloc JOB_ATTRIBUTES := 0x0009
+alloc JOBS := 0x000A
+alloc PRINTER_ATTRIBUTES := 0x000B
+alloc IDENTIFY := 0x003C
+
+# Groups
+alloc ABOUT := 1                # the question itself
+alloc JOB := 2
+alloc END := 3
+alloc PRINTER := 4
+alloc REFUSED := 5              # what the printer does not do
+
+# Kinds of values
+alloc NUMBER := 0x21
+alloc TRUTH := 0x22
+alloc ENUM := 0x23
+alloc BYTES := 0x30
+alloc TIME := 0x31
+alloc RESOLUTION := 0x32
+alloc RANGE := 0x33
+alloc COLLECTION := 0x34
+alloc TEXT_IN := 0x35           # with the name of its language
+alloc NAME_IN := 0x36
+alloc COLLECTION_END := 0x37
+alloc TEXT := 0x41
+alloc NAME := 0x42
+alloc WORD := 0x44              # a keyword
+alloc ADDRESS := 0x45
+alloc CHARSET := 0x47
+alloc LANGUAGE := 0x48
+alloc FORMAT := 0x49
+alloc MEMBER := 0x4A
+
+alloc LARGEST := 8 << 20        # of an answer
+alloc DEEPEST := 8              # of collections in one another
+
+alloc SAYS := [
+    [0x0400, "it does not understand the question"],
+    [0x0401, "it does not allow that"],
+    [0x0402, "it wants to know who is asking"],
+    [0x0403, "it does not let this user print"],
+    [0x0404, "that cannot be done now"],
+    [0x0405, "it took too long"],
+    [0x0406, "it does not have that"],
+    [0x0407, "it does not have that any more"],
+    [0x0408, "the document is too large for it"],
+    [0x0409, "something in the question is too long"],
+    [0x040A, "it cannot print this kind of document"],
+    [0x040B, "it cannot do what was asked for"],
+    [0x040C, "it does not know this kind of address"],
+    [0x040D, "it does not know this alphabet"],
+    [0x040E, "two things that were asked for exclude one another"],
+    [0x040F, "it does not take packed documents"],
+    [0x0410, "it cannot unpack the document"],
+    [0x0411, "the document is damaged"],
+    [0x0412, "it could not fetch the document"],
+    [0x0500, "something went wrong in it"],
+    [0x0501, "it cannot do that"],
+    [0x0502, "it is not ready"],
+    [0x0503, "it speaks another version of IPP"],
+    [0x0504, "something in it is broken"],
+    [0x0505, "it failed for a moment"],
+    [0x0506, "it takes no jobs at the moment"],
+    [0x0507, "it is busy"],
+    [0x0508, "the job was cancelled"],
+    [0x0509, "it does not take several documents"]
+]
+
+# === writing ================================================================
+
+class Out {
+    proc init() { self.parts := [] }
+    proc byte(n) {
+        append(self.parts, to_bytes([n & 255]))
+        return self
+    }
+    proc half(n) {
+        append(self.parts, to_bytes([n >> 8 & 255, n & 255]))
+        return self
+    }
+    proc word(n) {
+        append(self.parts, to_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]))
+        return self
+    }
+    # with its length in front
+    proc plain(b) {
+        if length(b) > 32767 { raise("a value is too long for a printer") }
+        self.half(length(b))
+        append(self.parts, b)
+        return self
+    }
+    proc bytes() {
+        alloc size := 0
+        for p in self.parts { size += length(p) }
+        alloc out := bytes_repeat(0, size)
+        alloc at := 0
+        for p in self.parts {
+            for x in p {
+                out[at] := x
+                at += 1
+            }
+        }
+        return out
+    }
+}
+
+proc word_bytes(n) { return to_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]) }
+
+proc put(o, name, kind, values) {
+    if length(values) == 0 { raise(f"{name} has no value") }
+    for i, v in values {
+        o.byte(kind).plain(to_bytes(i == 0 ? name : ""))
+        if kind == NUMBER or kind == ENUM {
+            o.plain(word_bytes(v))
+        } elif kind == TRUTH {
+            o.plain(to_bytes([v ? 1 : 0]))
+        } elif kind == RANGE {
+            o.plain(word_bytes(v[0]) + word_bytes(v[1]))
+        } elif kind == RESOLUTION {
+            o.plain(word_bytes(v[0]) + word_bytes(v[1]) + to_bytes([3]))
+        } elif kind == COLLECTION {
+            o.half(0)
+            for [n, k, inside] in v {
+                o.byte(MEMBER).half(0).plain(to_bytes(n))
+                put(o, "", k, inside)
+            }
+            o.byte(COLLECTION_END).half(0).half(0)
+        } else {
+            o.plain(to_bytes(v))
+        }
+    }
+    return none
+}
+
+proc packed(code, number, groups) {
+    alloc o := Out()
+    o.byte(2).byte(0).half(code).word(number)
+    for [tag, attributes] in groups {
+        if length(attributes) == 0 { continue }
+        o.byte(tag)
+        for [name, kind, values] in attributes { put(o, name, kind, values) }
+    }
+    return o.byte(END).bytes()
+}
+
+# === reading ================================================================
+
+class In {
+    proc init(b) {
+        self.b := b
+        self.p := 0
+    }
+    proc need(n) {
+        if n > length(self.b) - self.p { raise("the printer's answer ends too early") }
+        return none
+    }
+    proc byte() {
+        self.need(1)
+        self.p += 1
+        return self.b[self.p - 1]
+    }
+    proc half() { return self.byte() << 8 | self.byte() }
+    proc word() { return self.half() << 16 | self.half() }
+    proc plain() {
+        alloc n := self.half()
+        self.need(n)
+        self.p += n
+        return self.b[self.p - n:self.p]
+    }
+}
+
+proc number(b, at) {
+    alloc n := b[at] << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3]
+    return n >= 1 << 31 ? n - (1 << 32) : n
+}
+
+# A text from a printer is shown to people: only letters, and it must be UTF-8.
+proc clean(b) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(b) {
+        alloc c := b[i]
+        alloc more := c < 0x80 ? 0 : c >= 0xC2 and c < 0xE0 ? 1 : c >= 0xE0 and c < 0xF0 ? 2 : c >= 0xF0 and c < 0xF5 ? 3 : -1
+        alloc good := more >= 0 and i + more < length(b)
+        alloc k := 1
+        loop good and k <= more {
+            good := b[i + k] >> 6 == 2
+            k += 1
+        }
+        if good and (c >= 32 and c != 127 and not (c == 0xC2 and b[i + 1] < 0xA0)) {
+            for j in i..=i + more { append(out, b[j]) }
+        } else {
+            # an end of line too: these are names and short messages
+            append(out, 32)
+        }
+        i += good ? 1 + more : 1
+    }
+    return str.trim(bytes_to_string(to_bytes(out)))
+}
+
+# A value, or none when it is one of those that say that there is none.
+proc value(i, kind, b, depth) {
+    if kind < 0x20 { return none }
+    alloc size := length(b)
+    if kind == NUMBER or kind == ENUM {
+        if size != 4 { raise("a number of the printer has a wrong length") }
+        return number(b, 0)
+    }
+    if kind == TRUTH {
+        if size != 1 { raise("the printer says neither yes nor no") }
+        return b[0] != 0
+    }
+    if kind == RANGE {
+        if size != 8 { raise("a range of the printer has a wrong length") }
+        return [number(b, 0), number(b, 4)]
+    }
+    if kind == RESOLUTION {
+        if size != 9 { raise("a resolution of the printer has a wrong length") }
+        # some count dots per centimetre
+        return b[8] == 4 ? [number(b, 0) * 254 // 100, number(b, 4) * 254 // 100] : [number(b, 0), number(b, 4)]
+    }
+    if kind == COLLECTION { return collection(i, depth + 1) }
+    if kind == TEXT_IN or kind == NAME_IN {
+        alloc l := In(b)
+        l.plain()
+        return clean(l.plain())
+    }
+    if kind == BYTES or kind == TIME { return b }
+    return clean(b)
+}
+
+proc collection(i, depth) {
+    if depth > DEEPEST { raise("the printer's answer is nested too deeply") }
+    alloc out := {}
+    alloc name := none
+    loop true {
+        alloc kind := i.byte()
+        i.plain()
+        alloc b := i.plain()
+        if kind == COLLECTION_END { return out }
+        if kind == MEMBER {
+            name := clean(b)
+            out[name] := []
+            continue
+        }
+        if name == none { raise("a value in the printer's answer has no name") }
+        alloc v := value(i, kind, b, depth)
+        if v != none { append(out[name], v) }
+    }
+}
+
+# {code, number, groups}, where a group is {tag, has} and `has` is a dict of values by name.
+proc read(b) {
+    alloc i := In(b)
+    if i.byte() > 2 { raise("the printer speaks another version of IPP") }
+    i.byte()
+    alloc out := {code: i.half(), number: i.word(), groups: []}
+    alloc has := none
+    alloc name := ""
+    loop true {
+        alloc tag := i.byte()
+        if tag == END { return out }
+        if tag < 0x10 {
+            has := {}
+            append(out.groups, {tag: tag, has: has})
+            name := ""
+            continue
+        }
+        if has == none { raise("the printer's answer makes no sense") }
+        alloc called := i.plain()
+        if length(called) > 0 {
+            name := clean(called)
+            has[name] := []
+        }
+        if name == "" { raise("a value in the printer's answer has no name") }
+        alloc v := value(i, tag, i.plain(), 0)
+        if v != none { append(has[name], v) }
+    }
+}
+
+# === asking =================================================================
+
+# ipp://HOST/PATH is HTTP at port 631, ipps: the same with TLS.
+proc web_address(uri) {
+    alloc at := str_find(uri, "://")
+    alloc scheme := at < 0 ? "" : str.to_lower(uri[:at])
+    if not (scheme in ["ipp", "ipps", "http", "https"]) { raise(f"{uri} is no address of a printer, those begin with ipp://") }
+    if scheme == "http" or scheme == "https" { return web.address(uri) }
+    alloc p := web.address((scheme == "ipp" ? "http" : "https") + uri[at:])
+    if not has_port(uri[at + 3:]) { p.port := 631 }
+    return p
+}
+proc has_port(text) {
+    alloc host := str.split(str.split(text, "/")[0], "@")
+    host := host[length(host) - 1]
+    return str_find(host, ":", str_find(host, "]") + 1) >= 0
+}
+
+alloc st := {number: 0}
+
+proc question(what, uri) {
+    return {what: what, uri: uri, about: [], job: []}
+}
+
+# Raises when the printer cannot be reached or what it says is no IPP. `document` is
+# none or a list of parts, bytes or files, as web.omg takes them.
+proc ask(q, document) {
+    st.number += 1
+    alloc first := [["attributes-charset", CHARSET, ["utf-8"]], ["attributes-natural-language", LANGUAGE, ["en"]], ["printer-uri", ADDRESS, [q.uri]]]
+    alloc head := packed(q.what, st.number, [[ABOUT, first + q.about], [JOB, q.job]])
+    alloc w := web.question("POST", web_address(q.uri))
+    # a printer is in the house, and no proxy leads there
+    w.via := none
+    w.headers := [["Content-Type", "application/ipp"], ["Accept", "application/ipp"], ["User-Agent", "OMG-print/1.0 IPP/2.0"]]
+    w.body := [head]
+    w.size := length(head)
+    for part in document ?? [] {
+        append(w.body, part)
+        w.size += web.is_file(part) ? part.size : length(part)
+    }
+    alloc a := web.ask(w)
+    if a.status != 200 {
+        a.done()
+        if a.status == 401 { raise("the printer wants a password, which this cannot give it yet") }
+        if a.status == 426 { raise("the printer wants a connection with TLS: ipps:// in place of ipp://") }
+        raise(f"there is no printer at {q.uri}, but something that answers {a.status} {ipp_safe(a.reason)}")
+    }
+    alloc parts := []
+    alloc size := 0
+    loop true {
+        alloc b := a.next()
+        if length(b) == 0 { break }
+        size += length(b)
+        if size > LARGEST { raise("the printer's answer has no end") }
+        append(parts, b)
+    }
+    a.done()
+    alloc all := bytes_repeat(0, size)
+    alloc at := 0
+    for p in parts {
+        for x in p {
+            all[at] := x
+            at += 1
+        }
+    }
+    alloc r := read(all)
+    r.ok := r.code < 0x0400
+    r.about := group(r, ABOUT)
+    r.says := says(r)
+    return r
+}
+
+proc ipp_safe(text) { return clean(to_bytes(text)) }
+
+# The first group of this kind, as a dict of values by name.
+proc group(r, tag) {
+    for g in r.groups { if g.tag == tag { return g.has } }
+    return {}
+}
+
+# Why it did not do it, in our words and in its own.
+proc says(r) {
+    if r.code < 0x0400 { return "" }
+    alloc text := f"it answers with the error {r.code}"
+    for [code, words] in SAYS { if code == r.code { text := words } }
+    alloc own := first(r.about, "status-message", "")
+    alloc refused := dict_keys(group(r, REFUSED))
+    if length(refused) > 0 { return f"{text}: {list_join(refused, ", ")}" }
+    return own == "" ? text : f"{text} ({own})"
+}
+
+# The first value of an attribute, or `other`, also when it is of another kind than that.
+proc first(has, name, other) {
+    if not has_key(has, name) or length(has[name]) == 0 { return other }
+    return other == none or type_of(has[name][0]) == type_of(other) ? has[name][0] : other
+}
+proc all(has, name) { return has_key(has, name) ? has[name] : [] }
+# Those that are of the same kind as `like`.
+proc some(has, name, like) { return [v for v in all(has, name) if type_of(v) == type_of(like)] }

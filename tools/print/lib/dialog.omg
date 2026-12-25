@@ -1,0 +1,545 @@
+;;;omg
+
+# tools/print/lib/dialog.omg: what the window that prints shows and does, apart from
+# window.omg so that tests/print/dialog_test.omg can drive it with no window on a screen:
+#
+#     alloc d := Dialog(win, files.open("notes.txt", none))
+#     win.show(d.root)
+#     d.begin()
+#
+# On the left is what can be chosen, on the right a page as it will be. What takes time
+# (looking for printers, asking one, drawing a hundred pages) a second process does.
+
+import "../../lang/say.omg" as say
+import "../../ui/text.omg" as text
+import "../../ui/ui.omg" as ui
+import "choose.omg" as choose
+import "find.omg" as find
+import "known.omg" as known
+import "make.omg" as make
+import "pages.omg" as pages
+import "paper.omg" as paper
+import "pdf.omg" as pdf
+import "printer.omg" as printer
+import "queue.omg" as queue
+import "sheet.omg" as sheet
+import "task.omg" as task
+import "../../unix/lib/cmd.omg" as cmd
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+
+alloc AGAIN := 10000            # ms after which the printer is asked again how it is
+alloc SOON := 150               # ms without a change after which the pages are laid out
+
+# say these
+alloc QUALITIES := {draft: "Draft", normal: "Normal", best: "Best"}
+# "Like a book" binds the long side of upright paper, "like a calendar" on a wall the short one.
+# say these
+alloc SIDES := ["One side", "Both, turned like a book", "Both, turned like a calendar"]
+# say these
+alloc LIES := ["As it fits best", "Upright", "On its side"]
+# say these
+alloc LIES_TEXT := ["Upright", "On its side"]
+# say these
+alloc FITS := ["All of it", "Fill the paper", "In its own size"]
+alloc FIT_WORDS := ["fit", "fill", "real"]
+
+# A field that says when the user leaves it.
+class Which extends text.Field {
+    alloc on_leave := none
+    proc blur() {
+        if self.on_leave != none { self.on_leave() }
+        return super.blur()
+    }
+}
+
+class Dialog {
+    proc init(win, thing) {
+        self.win := win
+        self.thing := thing             # from files.open()
+        self.printers := []             # {name, uri, wish, known}
+        self.at := none                 # the one that is chosen, or none for a file
+        self.p := none                  # what it can do, when that is known
+        self.chose := {}                # size, sides, quality and color, where the user has chosen
+        self.doc := none                # all pages
+        self.laid := none               # what they were laid out for
+        self.some := []                 # those that will be printed
+        self.page := 0
+        self.tasks := []
+        self.job := none                # the task that draws the pages, while it does
+        self.number := none             # of the job in the queue, while it is being drawn
+        self.waits := 0
+        self.asked := ""                # the printer that is being asked
+        self.searching := false
+        self.asks_where := ui.save_file
+        self.on_done := none
+        self.make()
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        self.printer := ui.Choice("Printer", [], -1, proc(at) { self.choose(at) })
+        self.trouble := ui.set(ui.Label(""), {kind: "small", color: "muted", wrap: true, widest: 260, role: "status"})
+        self.copies := ui.Number("Copies", 1, 999, 1, proc(n) { self.soon() })
+        self.which := ui.set(Which("Pages", "", proc(f) { self.which.set_bad("")  self.soon() }), {hint: "All, or 1-3, 5"})
+        self.which.on_leave := proc() { self.check_pages() }
+        self.size := ui.Choice("Paper", [], -1, proc(at) { self.chose.size := self.p.sizes[at].name  self.soon() })
+        self.lies := ui.Choice("Direction", self.thing.kind == "text" ? LIES_TEXT : LIES, 0, proc(at) { self.soon() })
+        self.sides := ui.Choice("Sides", SIDES, 0, proc(at) { self.chose.sides := at  self.soon() })
+        self.quality := ui.Choice("Quality", [QUALITIES.draft, QUALITIES.normal, QUALITIES.best], 1, proc(at) { self.chose.quality := at })
+        self.color := ui.Check("In colour", true, proc(on) { self.chose.color := on  self.soon() })
+        self.letters := ui.Number("Size of the letters", 4, 72, 10, proc(n) { self.soon() })
+        self.heading := ui.Check("Name and page numbers", false, proc(on) { self.soon() })
+        self.fit := ui.Choice("Picture", FITS, 0, proc(at) { self.soon() })
+        # Ctrl+P and Enter, that is all for most
+        for c in [self.printer, self.size, self.lies, self.sides, self.quality, self.fit] { c.enter_opens := false }
+        alloc rows := [self.row(self.printer), [ui.Label(""), self.trouble], self.row(self.copies), self.row(self.which), self.row(self.size)]
+        append(rows, self.row(self.lies))
+        for w in [self.sides, self.quality] { append(rows, self.row(w)) }
+        append(rows, [ui.Label(""), self.color])
+        if self.thing.kind == "text" {
+            append(rows, self.row(self.letters))
+            append(rows, [ui.Label(""), self.heading])
+        } elif self.thing.kind == "picture" {
+            append(rows, self.row(self.fit))
+        }
+        alloc form := ui.set(ui.Grid(rows), {columns: [0, 1]})
+
+        self.sheet := ui.set(sheet.Sheet(), {grow: 1})
+        self.sheet.on_turn := proc(by) { self.turn(by) }
+        self.before := ui.set(ui.Button("", proc() { self.turn(-1) }), {icon: "left", flat: true, tip: "Previous page"})
+        self.after := ui.set(ui.Button("", proc() { self.turn(1) }), {icon: "right", flat: true, tip: "Next page"})
+        self.where := ui.set(ui.Label(""), {role: "status"})
+        self.says := ui.set(ui.Label(""), {kind: "small", color: "muted", wrap: true, widest: 420, place: "center", role: "status"})
+        alloc turn := ui.Row([ui.Space(), self.before, self.where, self.after, ui.Space()])
+        alloc right := ui.set(ui.Column([self.sheet, turn, self.says]), {grow: 1, gap: 6})
+
+        self.bar := ui.set(ui.Progress("Printing", 0), {shown: false, grow: 1})
+        self.stop := ui.Button("Cancel", proc() { self.cancel() })
+        self.go := ui.set(ui.Button("Print", proc() { self.print() }), {primary: true})
+        alloc bottom := ui.Row([self.bar, ui.Space(), self.stop, self.go])
+        alloc top := ui.set(ui.Row([ui.set(ui.Scroll(form), {width: 380}), right]), {grow: 1, gap: 16, align: "fill"})
+        self.root := ui.set(ui.Column([top, bottom]), {pad: 14, gap: 12})
+        self.win.shortcut("Escape", proc() { self.cancel() })
+        return none
+    }
+    proc row(w) { return [ui.set(ui.Label(w.name), {color: "muted", whole: true}), w] }
+
+    # --- printers ---
+
+    proc begin() {
+        alloc usual := ""
+        try {
+            self.printers := [{**p, known: true} for p in known.all()]
+            usual := known.usual()
+        } except e {
+            self.tell(say.fill("Your printers could not be read: {1}", [cmd.why(e)]))
+        }
+        self.list()
+        alloc first := known.one(self.printers, usual)
+        if first == none and length(self.printers) > 0 { first := self.printers[0] }
+        self.take(first)
+        self.searching := true
+        self.win.every(60, proc() { self.step() })
+        self.win.every(AGAIN, proc() { if self.at != none and self.job == none { self.ask() } })
+        self.start(proc(tell) { for p in find.printers() { tell(json.stringify(p)) } },
+            proc(line) { self.found(line) },
+            proc() {
+                self.searching := false
+                # say this
+                if self.at == none and length(self.printers) == 0 { self.tell("No printer was found on this network.") }
+            })
+        # say this
+        if self.at == none { self.tell("Looking for printers…") }
+        return none
+    }
+
+    # One that is found while the window is open joins the list and changes nothing else.
+    proc found(line) {
+        if str.starts_with(line, "error ") { return none }
+        alloc f := json.parse(line)
+        if not f.serves or known.one(self.printers, f.name) != none { return none }
+        alloc none_yet := length(self.printers) == 0
+        append(self.printers, {name: f.name, uri: f.uri, wish: {}, known: false})
+        self.list()
+        # with nothing to choose from until now, nobody has chosen
+        if none_yet and self.at == none and self.doc == none { self.take(self.printers[0]) } elif none_yet and self.at == none { self.tell(say.fill("{1} was found.", [f.name])) }
+        return none
+    }
+
+    proc list() {
+        # what is a PDF already need not become one
+        self.printer.set_options([p.name for p in self.printers] + (self.thing.kind == "pdf" ? [] : [say.of("Save as PDF")]))
+        alloc at := length(self.printers)
+        for i, p in self.printers { if self.at != none and p.uri == self.at.uri { at := i } }
+        self.printer.set_at(at)
+        return none
+    }
+    proc choose(at) { return self.take(at < length(self.printers) ? self.printers[at] : none) }
+
+    # Goes on with this printer, or with a file.
+    proc take(p) {
+        self.at := p
+        self.p := none
+        self.list()
+        # say: "Save…"
+        self.go.set_text(p == none ? "Save…" : "Print")
+        if p == none {
+            self.tell("")
+            return self.set_abilities(file_printer(), {})
+        }
+        self.tell("")
+        alloc before := queue.recall(p.uri)
+        if before != none { self.set_abilities(before, p.wish) }
+        return self.ask()
+    }
+
+    # Asks the printer how it is and what it can do.
+    proc ask() {
+        alloc uri := self.at.uri
+        if self.asked == uri { return none }
+        self.asked := uri
+        self.start(proc(tell) { tell(json.stringify(queue.meet(uri))) },
+            proc(line) {
+                if self.at == none or self.at.uri != uri { return none }
+                if str.starts_with(line, "error ") {
+                    self.tell(say.sentence(say.of("the printer does not answer")))
+                    return self.ready()
+                }
+                alloc p := json.parse(line)
+                if self.p == none { self.set_abilities(p, self.at.wish) }
+                alloc bad := [t for t in p.trouble if t.bad] + [t for t in p.trouble if not t.bad]
+                # say: "The printer does not answer. What you print waits until it is there again."
+                if p.away != "" { return self.tell("The printer does not answer. What you print waits until it is there again.") }
+                if length(bad) == 0 and p.state == 5 { return self.tell(say.sentence(say.of("it has stopped"))) }
+                return self.tell(list_join([say.sentence(choose.trouble_text(t)) for t in bad], " "))
+            },
+            proc() { if self.asked == uri { self.asked := "" } })
+        return none
+    }
+
+    proc tell(what) {
+        self.trouble.set_text(what)
+        return none
+    }
+
+    # What can be chosen with this printer. What the user has chosen stays if it can;
+    # everything else is what is usual for the printer.
+    proc set_abilities(p, wish) {
+        self.p := p
+        alloc get := proc(key, other) { return has_key(self.chose, key) ? self.chose[key] : other }
+        alloc usual := has_key(wish, "size") ? wish.size : p.size
+        alloc size := get("size", usual)
+        if length([s for s in p.sizes if s.name == size]) == 0 { size := usual }
+        self.size.set_options([s.label for s in p.sizes])
+        self.size.set_at(0)
+        for i, s in p.sizes { if s.name == size { self.size.set_at(i) } }
+        alloc side := has_key(wish, "sides") ? wish.sides : p.side
+        self.sides.enable(length(p.sides) > 1)
+        self.sides.set_at(length(p.sides) < 2 ? 0 : get("sides", side == "one-sided" ? 0 : side == "two-sided-short-edge" ? 2 : 1))
+        self.color.enable(p.color and self.at != none)
+        self.color.set_on(p.color and get("color", not (has_key(wish, "color") and wish.color == false) and p.color_default != "monochrome"))
+        self.quality.enable(self.at != none)
+        self.quality.set_at(get("quality", place_in(["draft", "normal", "best"], has_key(wish, "quality") ? wish.quality : "normal")))
+        self.copies.enable(self.at != none)
+        self.wish := wish
+        self.lay()
+        return self.ready()
+    }
+
+    # --- pages ---
+
+    # Not at once: who types 12 does not want to wait for 1.
+    proc soon() {
+        if self.waits != 0 { self.win.cancel(self.waits) }
+        self.waits := self.win.after(SOON, proc() {
+            self.waits := 0
+            self.lay()
+        })
+        return none
+    }
+
+    proc way() {
+        alloc w := pages.way()
+        w.lies := self.thing.kind == "text" ? self.lies.at == 1 : self.lies.at == 0 ? none : self.lies.at == 2
+        w.fit := FIT_WORDS[self.fit.at]
+        w.size := self.letters.at * 1.0
+        w.heading := self.heading.on
+        w.numbers := self.heading.on
+        return w
+    }
+
+    proc lay() {
+        if self.waits != 0 {
+            self.win.cancel(self.waits)
+            self.waits := 0
+        }
+        if self.p == none or self.size.at < 0 { return none }
+        if self.thing.kind == "pdf" { return self.show() }
+        alloc size := self.p.sizes[self.size.at]
+        alloc way := self.way()
+        alloc laid := [size.name, size.borders, way]
+        if self.doc == none or laid != self.laid {
+            try {
+                self.doc := pages.of_file(self.thing, size, way)
+            } except e {
+                self.doc := none
+                self.letters.set_bad("The letters are too large for this paper.")
+            }
+            self.laid := laid
+        }
+        return self.show()
+    }
+
+    proc pick() {
+        try {
+            return pages.ranges(self.which.text(), length(self.doc.pages))
+        } except e {
+            return none
+        }
+    }
+    # Is what stands in the field some pages?
+    proc check_pages() {
+        if self.doc == none { return true }
+        alloc list := self.pick()
+        self.which.set_bad(list == none ? "Write pages as 1-3, 5" : length(list) == 0 ? say.many(length(self.doc.pages), "There is only {n} page.", "There are only {n} pages.", []) : "")
+        # the reader says what is written there, but not what is wrong with a field that one has left
+        self.says.set_text(self.which.bad != "" ? self.which.bad : self.glance())
+        return list != none and length(list) > 0
+    }
+
+    proc show() {
+        if self.doc == none {
+            self.sheet.set_page(none, false)
+            self.where.set_text("")
+            # say: "The printer draws the pages of this PDF file itself."
+            self.says.set_text(self.thing.kind == "pdf" ? "The printer draws the pages of this PDF file itself." : "")
+            return self.ready()
+        }
+        alloc list := self.pick()
+        if list != none { self.some := list }
+        if self.page >= length(self.some) { self.page := length(self.some) > 0 ? length(self.some) - 1 : 0 }
+        alloc one := length(self.some) > 0 ? self.doc.pages[self.some[self.page]] : none
+        self.sheet.set_page(one, not self.color.on)
+        alloc now := one == none ? "" : say.fill("Page {1} of {2}", [self.page + 1, length(self.some)])
+        self.sheet.name := now
+        self.where.set_text(now)
+        self.before.enable(self.page > 0)
+        self.after.enable(self.page + 1 < length(self.some))
+        self.says.set_text(self.which.bad != "" ? self.which.bad : self.glance())
+        return self.ready()
+    }
+    proc turn(by) {
+        alloc to := self.page + by
+        if to < 0 or to >= length(self.some) { return none }
+        self.page := to
+        return self.show()
+    }
+
+    # What others see at a glance.
+    proc glance() {
+        alloc n := length(self.some)
+        if n == 0 { return "" }
+        alloc copies := self.at == none ? 1 : self.copies.at
+        alloc sheets := (self.sides.at > 0 ? (n + 1) // 2 : n) * copies
+        alloc out := []
+        if self.at == none { append(out, say.ended(say.many(n, "{n} page", "{n} pages", []))) } else {
+            append(out, say.fill("{1} on {2}.", [say.many(n, "{n} page", "{n} pages", []), say.many(sheets, "{n} sheet", "{n} sheets", [])]))
+        }
+        alloc first := self.doc.pages[self.some[0]]
+        if first.w > first.h { append(out, say.of("The paper lies on its side.")) }
+        if self.thing.kind == "picture" {
+            alloc size := self.p.sizes[self.size.at]
+            alloc q := first.parts[0]
+            alloc cm := proc(points) { return say.number(tenths(points * 25.4 / 72)) }
+            append(out, say.fill("The picture will be {1} × {2} cm.", [cm(q.w), cm(q.h)]))
+            alloc b := pages.look(size).borders
+            if first.w > first.h { b := [b[3], b[0], b[1], b[2]] }
+            alloc wide := q.x < b[0] - 1 or q.x + q.w > first.w - b[2] + 1
+            alloc high := q.y < b[1] - 1 or q.y + q.h > first.h - b[3] + 1
+            if wide and high { append(out, say.of("It is cut off on all sides.")) } elif wide { append(out, say.of("It is cut off at the left and at the right.")) } elif high { append(out, say.of("It is cut off at the top and at the bottom.")) }
+        } else {
+            alloc empty := [i + 1 for i, k in self.some if is_empty(self.doc.pages[k])]
+            if length(empty) == 1 { append(out, say.fill("Page {1} is empty.", [empty[0]])) } elif length(empty) > 1 { append(out, say.many(length(empty), "{n} page is empty.", "{n} pages are empty.", [])) }
+        }
+        return list_join(out, " ")
+    }
+
+    proc ready() {
+        self.go.enable(self.job == none and self.p != none and (self.doc != none or self.thing.kind == "pdf"))
+        return none
+    }
+
+    # --- printing ---
+
+    proc print() {
+        if self.waits != 0 { self.lay() }
+        if self.job != none or self.p == none { return none }
+        if self.thing.kind == "pdf" { return self.at == none ? none : self.pass() }
+        if self.doc == none { return none }
+        if not self.check_pages() { return self.win.set_focus(self.which) }
+        if self.at == none { return self.ask_where() }
+        alloc first := self.doc.pages[self.some[0]]
+        alloc wish := self.wishes(first.w > first.h)
+        alloc d := self.chosen()
+        alloc p := {**self.p, name: self.at.name, uri: self.at.uri}
+        alloc plan := none
+        try {
+            plan := printer.plan(p, wish, make.is_colored(d), length(d.pages))
+        } except e {
+            return ui.message(self.win, "It cannot be printed", say.sentence(choose.reason(cmd.why(e))), "error")
+        }
+        self.remember()
+        return self.work(proc(tell) {
+            queue.st.begun := proc(n) { tell(f"number {n}") }
+            make.job(p, plan, d, proc(i, n) { tell(f"far {i} {n}") })
+            tell("done")
+        }, true)
+    }
+    # What is chosen, for printer.plan(). `lies` is whether the pages are wide.
+    proc wishes(lies) {
+        # like a book is the long side of a page that stands, and the short one of one that lies
+        alloc long := (self.sides.at == 1) != lies
+        alloc wish := {
+            size: self.p.sizes[self.size.at].name, copies: self.copies.at, color: self.color.on, quality: ["draft", "normal", "best"][self.quality.at],
+            sides: self.sides.at == 0 ? "one-sided" : long ? "two-sided-long-edge" : "two-sided-short-edge"
+        }
+        for key in ["source", "type"] { if has_key(self.wish, key) { wish[key] := self.wish[key] } }
+        return wish
+    }
+    # The next time it is there from the start.
+    proc remember() {
+        try {
+            if not self.at.known { known.add(self.at.name, self.at.uri) }
+            if known.usual() == "" { known.choose(self.at.name) }
+        } except e { }
+        return none
+    }
+    # A PDF file goes to the printer as it is.
+    proc pass() {
+        alloc p := {**self.p, name: self.at.name, uri: self.at.uri}
+        try {
+            alloc spans := pages.spans(self.which.text())
+            make.pass(p, printer.plan(p, self.wishes(false), true, 0), self.thing.title, self.thing.bytes, spans)
+        } except e {
+            return ui.message(self.win, "It cannot be printed", say.sentence(choose.reason(cmd.why(e))), "error")
+        }
+        self.remember()
+        return self.sent()
+    }
+    # The window goes, so that a message has to say that it has worked. One about what is
+    # wrong comes from the sender (choose.tell).
+    proc sent() {
+        choose.say_so(self.at.name, say.fill("{1} is being printed.", [self.thing.title]))
+        return self.close()
+    }
+    proc chosen() {
+        alloc d := paper.Document(self.thing.title)
+        d.pages := [self.doc.pages[i] for i in self.some]
+        return d
+    }
+
+    proc ask_where() {
+        alloc name := self.thing.title
+        if path.ext(name) != "" { name := path.stem(name) }
+        name := str.replace_all(name, "/", "-")
+        return self.asks_where(self.win, {title: "Save as PDF", name: name + ".pdf", kinds: [["PDF", [".pdf"]]]}, proc(to) { self.save(to) })
+    }
+    proc save(to) {
+        alloc d := self.chosen()
+        return self.work(proc(tell) {
+            alloc half := to + ".part"
+            try {
+                alloc h := file_open(half, "wb")
+                try { pdf.write(d, proc(b) { file_write(h, b) }) } finally { file_close(h) }
+                file_rename(half, to)
+            } except e {
+                try { file_remove(half) } except e2 { }
+                raise(e)
+            }
+            tell("done")
+        }, false)
+    }
+
+    # `prints`: it goes to a printer, and not into a file.
+    proc work(what, prints) {
+        self.number := none
+        self.bar.set_at(-1)
+        self.bar.show(true)
+        alloc end := ""
+        self.job := self.start(what,
+            proc(line) {
+                alloc w := str.split(line, " ")
+                if w[0] == "number" { self.number := int(w[1]) } elif w[0] == "far" { self.bar.set_at(int(w[1]) / int(w[2])) } else { end := line }
+            },
+            proc() {
+                self.job := none
+                self.bar.show(false)
+                self.ready()
+                if end == "done" { return prints ? self.sent() : self.close() }
+                if self.number != none { queue.drop(self.number) }
+                alloc why := str.starts_with(end, "error ") ? cmd.why(end[6:]) : ""
+                return ui.message(self.win, "It cannot be printed", say.sentence(choose.reason(why == "" ? "it broke off" : why)), "error")
+            })
+        return self.ready()
+    }
+
+    proc cancel() {
+        if self.job == none { return self.close() }
+        self.job.stop()
+        self.tasks := [t for t in self.tasks if t.h != none]
+        self.job := none
+        if self.number != none { queue.drop(self.number) }
+        self.bar.show(false)
+        return self.ready()
+    }
+    proc close() {
+        for t in self.tasks { t.stop() }
+        self.tasks := []
+        if self.on_done != none { return self.on_done() }
+        return self.win.quit()
+    }
+
+    # --- second processes ---
+
+    proc start(work, on_line, on_end) {
+        alloc t := task.Task(work, on_line, on_end)
+        append(self.tasks, t)
+        return t
+    }
+    proc step() {
+        for t in self.tasks[:] { t.step() }
+        self.tasks := [t for t in self.tasks if t.h != none]
+        return none
+    }
+}
+
+proc place_in(list, what) {
+    for i, w in list { if w == what { return i } }
+    return 1
+}
+proc is_empty(p) {
+    for part in p.parts { if part.kind != "text" or str.trim(part.s) != "" { return false } }
+    return true
+}
+# "18.2"
+proc tenths(mm) {
+    alloc n := floor(mm + 0.5)
+    return f"{n // 10}.{n % 10}"
+}
+
+# A printer that writes a file.
+alloc PAPERS := ["iso_a4_210x297mm", "na_letter_8.5x11in", "iso_a5_148x210mm", "iso_a3_297x420mm", "na_legal_8.5x14in", "iso_b5_176x250mm", "jis_b5_182x257mm", "om_small-photo_100x150mm", "na_index-4x6_4x6in"]
+proc file_printer() {
+    alloc sizes := printer.sizes({"media-supported": PAPERS})
+    return {name: "", uri: "", sizes: sizes, size: is_american() ? PAPERS[1] : PAPERS[0], sides: ["one-sided"], side: "one-sided", color: true, color_default: "color", trouble: [], state: 3}
+}
+proc is_american() {
+    for name in ["LC_ALL", "LC_PAPER", "LANG"] {
+        alloc v := env_get(name) ?? ""
+        if v != "" { return length(v) >= 5 and v[2:5] in ["_US", "_CA"] }
+    }
+    return false
+}
