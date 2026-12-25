@@ -4824,8 +4824,14 @@ static const char *omg_resolve_path(const char *p) {
     int absolute = (p[0] == '/') || (p[0] == '\\') || (p[0] && p[1] == ':');
     if (absolute) return p;
     size_t lb = strlen(omg_cwd_str), lp = strlen(p);
-    char *buf = (char *)malloc(lb + 2 + lp);
+    /* The last few answers are kept, so that nobody has to free one.
+     * process_start uses four at a time, and nothing uses more. */
+    static char *kept[8];
+    static int next = 0;
+    free(kept[next]);
+    char *buf = kept[next] = (char *)malloc(lb + 2 + lp);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    next = (next + 1) % 8;
     memcpy(buf, omg_cwd_str, lb);
     if (lb > 0 && omg_cwd_str[lb - 1] != '/' && omg_cwd_str[lb - 1] != '\\') {
         buf[lb] = '/';
@@ -5924,7 +5930,6 @@ static int omg_unix_addr(Value host, OmgUnixAddr *sa, const char *what) {
     strcpy(un.sun_path, path);
     memcpy(sa, &un, sizeof(un));
 #endif
-    if (path != h->data + 5) free((char *)path);
     return 1;
 }
 
