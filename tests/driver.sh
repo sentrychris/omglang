@@ -174,6 +174,24 @@ case "$(omg_default_target)" in
         assert_contains "and what the runtime did for it" "has_key" "$(sed -n '/in the runtime, for/,$p' "$TMPDIR_TEST/report")"
         assert_contains "and the callers" "between" "$(sed -n '/by the time with calls/,/^$/p' "$TMPDIR_TEST/report")"
         assert_contains "--stacks writes the calls from the outermost on" "<top-level>;between;busy;has_key" "$(cat "$TMPDIR_TEST/stacks.txt")"
+        # A sample from before the program itself, and a source that is gone.
+        cat > "$TMPDIR_TEST/samples.omg" <<EOF
+;;;omg
+import "$REPO_ROOT/src/profile.omg" as profile
+profile.read_map("S 1000 _start\nS 1100 omg:busy\nF gone.omg\nL 1000 0 1\nL 1100 0 5\nR 900\nB 1000\nE 2000")
+proc sample(ns, at) {
+    alloc b := []
+    for v in [4, ns, at, 0] {
+        for k in 0..8 { append(b, (v >> (8 * k)) & 255) }
+    }
+    return b
+}
+profile.take(sample(1000000, 1010) + sample(9000000, 1150))
+for line in profile.report(10) { emit line }
+EOF
+        profile_out=$("$OMG_NATIVE" "$TMPDIR_TEST/samples.omg" 2>&1 | tr -d '\r')
+        assert_contains "the start of the program can take time as well" "10.0%       10.0%  _start" "$profile_out"
+        assert_contains "and the source need not be there any more" "90.0%  gone.omg:5" "$profile_out"
         printf ';;;omg\nemit (1\n' > "$TMPDIR_TEST/broken.omg"
         profile_out=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/broken.omg" 2>&1)
         assert_eq "a program that does not compile has no report" "1 SyntaxError" "$? ${profile_out%%:*}"
