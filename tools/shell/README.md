@@ -80,6 +80,8 @@ goes on in the next line.
   programs it starts can use it any more. Whoever reads the other end of
   a pipe there waits until the shell has ended. A program for which 0, 1
   or 2 is closed (`>&-`) gets `/dev/null` instead.
+- **A folder cannot be opened** (`exec 9<dir`, which some scripts do for
+  `flock 9`): `file_open` of the language refuses it.
 - **No Ctrl-Z**: a job cannot be halted and continued, only started in
   the background.
 - `trap` takes every signal, but only the commands for `EXIT`, `INT` and
