@@ -1065,6 +1065,8 @@ Always available, no import needed.
 | `time_ms()`                    | the time of day, in ms since 1970                     |
 | `time_set(ms)`                 | sets the clock of the machine; only its administrator may |
 | `clock_ms()`                   | ms on a clock that nobody sets, for how long something takes |
+| `time_us()`, `clock_us()`      | the same two in microseconds                          |
+| `clock_adjust(changes)`        | how the system steers its clock, for a program that keeps the time; `{}` only asks. Linux only |
 | `sleep_ms(n)`                  | pause the process for `n` milliseconds                |
 | `stdin_set_raw(on)`            | toggle cbreak / no-echo mode (Unix terminals and the Windows console) |
 | `stdin_read_key()`             | non-blocking one-byte read; returns char or `false`   |
@@ -1085,6 +1087,10 @@ Always available, no import needed.
 | `tcp_peer_user(h)`             | who is at the other end of a local socket: a dict with `pid`, `uid` and `gid`; `none` for one over a network |
 | `tcp_nonblocking(h, on)`       | with it on, `tcp_accept` and `tcp_read` return `false` rather than wait, and `tcp_write` sends what fits |
 | `tcp_poll(reads, writes, ms)`  | wait until one of these sockets, pipes or files can be read or written, or `ms` pass; returns `[readable, writable]` |
+| `udp_open(host, port)`         | a handle for single packets at a port of this machine |
+| `udp_send(h, data, host, port)` | send a string or bytes as one packet; returns the number of bytes |
+| `udp_recv(h, ms)`              | the next packet as `[bytes, host, port]`, or `none` when `ms` pass first |
+| `dns_lookup(name)`             | the addresses of a name as strings, IPv4 first       |
 | **A window**                   | (programs run by `omg` or built to machine code, on Linux and Windows; see [docs/10-video.md](docs/10-video.md)) |
 | `window_open(title, w, h)`     | open a window `w` x `h` pixels inside; returns a handle. There can be several |
 | `window_draw(win, pixels, width)` | show a picture: a list with one int per pixel (`red * 65536 + green * 256 + blue`), in rows of `width`; scaled to fit the window |

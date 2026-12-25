@@ -2048,6 +2048,9 @@ const _omg_builtins = {
     stdin_set_raw: omg_stdin_set_raw,
     time_ms: omg_time_ms,
     clock_ms: omg_clock_ms,
+    time_us: omg_time_us,
+    clock_us: omg_clock_us,
+    clock_adjust: omg_clock_adjust,
     time_set: omg_time_set,
     sleep_ms: omg_sleep_ms,
     pty_spawn: omg_pty_spawn,
@@ -2082,6 +2085,10 @@ const _omg_builtins = {
     tcp_local: omg_tcp_local,
     tcp_peer_user: omg_tcp_peer_user,
     tcp_poll: omg_tcp_poll,
+    udp_open: omg_udp_open,
+    udp_send: omg_udp_send,
+    udp_recv: omg_udp_recv,
+    dns_lookup: omg_dns_lookup,
     interrupted: omg_interrupted,
     window_open: omg_window_open,
     window_draw: omg_window_draw,
@@ -2134,6 +2141,19 @@ function omg_time_set(ms) {
 // means nothing.
 function omg_clock_ms() {
     return BigInt(Math.floor(performance.now()));
+}
+
+// time_us() and clock_us(): the same two in microseconds. The time of day
+// moves in steps of a millisecond here.
+function omg_time_us() {
+    return BigInt(Date.now()) * 1000n;
+}
+function omg_clock_us() {
+    return BigInt(Math.floor(performance.now() * 1000));
+}
+
+function omg_clock_adjust(_changes) {
+    omg_panic('RuntimeError', 'clock_adjust is not supported in the JS runtime');
 }
 
 function omg_sleep_ms(n) {
@@ -2294,6 +2314,18 @@ function omg_tcp_peer(_h) {
 }
 function omg_tcp_local(_h) {
     omg_panic('RuntimeError', 'tcp_local is not supported in the JS runtime');
+}
+function omg_udp_open(_host, _port) {
+    omg_panic('RuntimeError', 'udp_open is not supported in the JS runtime');
+}
+function omg_udp_send(_h, _data, _host, _port) {
+    omg_panic('RuntimeError', 'udp_send is not supported in the JS runtime');
+}
+function omg_udp_recv(_h, _ms) {
+    omg_panic('RuntimeError', 'udp_recv is not supported in the JS runtime');
+}
+function omg_dns_lookup(_name) {
+    omg_panic('RuntimeError', 'dns_lookup is not supported in the JS runtime');
 }
 function omg_tcp_poll(_reads, _writes, _timeout) {
     omg_panic('RuntimeError', 'tcp_poll is not supported in the JS runtime');

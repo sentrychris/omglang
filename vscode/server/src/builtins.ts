@@ -1109,6 +1109,48 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['time_ms', 'sleep_ms']
     }),
     b({
+        name: 'time_us',
+        category: 'Time and process',
+        signatures: ['time_us()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'The time of day in microseconds since 1970.',
+        returns: 'An int.',
+        returnType: 'int',
+        platform: 'In JavaScript it moves in steps of a millisecond.',
+        example: 'emit time_us() > 1700000000000000    # → true',
+        see: ['time_ms', 'clock_us']
+    }),
+    b({
+        name: 'clock_us',
+        category: 'Time and process',
+        signatures: ['clock_us()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'Microseconds on a clock that nobody sets and that never goes back.',
+        details: 'As `clock_ms`, for what takes less than a millisecond.',
+        returns: 'An int.',
+        returnType: 'int',
+        example: 'alloc started := clock_us()\nsleep_ms(20)\nemit clock_us() - started >= 20000    # → true',
+        see: ['clock_ms', 'time_us']
+    }),
+    b({
+        name: 'clock_adjust',
+        category: 'Time and process',
+        signatures: ['clock_adjust(changes)'],
+        params: [{ name: 'changes', doc: 'A dict with any of `offset`, `freq`, `maxerror`, `esterror`, `status`, `constant`, `tai`, `tick` and `jump`. `{}` only asks.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'How the system steers its clock, for a program that keeps the time.',
+        details: 'What Linux calls adjtimex. Times are in microseconds, `freq` in ppm times 65536. `jump` moves the clock by so much at once. Everybody may ask; only an administrator may change something.',
+        returns: 'A dict: `state`, `offset`, `freq`, `maxerror`, `esterror`, `status`, `constant`, `tai`, `tick`, `time` (the time of day) and `raw` (a clock that nobody steers, read right after it).',
+        returnType: 'dict',
+        raises: ['ValueError: there is no such thing to change, this user may not, or the system has nothing like it.'],
+        platform: 'Linux only.',
+        example: 'emit clock_adjust({}).maxerror',
+        runnable: false,
+        see: ['time_set', 'time_us']
+    }),
+    b({
         name: 'sleep_ms',
         category: 'Time and process',
         signatures: ['sleep_ms(ms)'],
@@ -1627,6 +1669,75 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         raises: ['ValueError: the handle is not an open socket.'],
         example: 'alloc server := tcp_listen("127.0.0.1", 0)      # the system chooses a port\nemit "listening at " + tcp_local(server)',
         runnable: false
+    }),
+    b({
+        name: 'udp_open',
+        category: 'Networking',
+        signatures: ['udp_open(host, port)'],
+        params: [
+            { name: 'host', doc: 'An address of this machine, or `""` for all of IPv4 and `"::"` for all.' },
+            { name: 'port', doc: 'The port, 0 for one that the system chooses.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Opens a port for single packets (UDP).',
+        details: '`tcp_local`, `tcp_poll` and `tcp_close` take the handle too.',
+        returns: 'A handle.',
+        returnType: 'int',
+        raises: ['ValueError: the port is taken, or this machine has no such address.'],
+        example: 'alloc h := udp_open("", 0)\nudp_send(h, "hello", "127.0.0.1", 9999)\ntcp_close(h)',
+        runnable: false,
+        see: ['udp_send', 'udp_recv', 'tcp_listen']
+    }),
+    b({
+        name: 'udp_send',
+        category: 'Networking',
+        signatures: ['udp_send(handle, data, host, port)'],
+        params: [
+            { name: 'handle', doc: 'A handle from `udp_open`.' },
+            { name: 'data', doc: 'A string, a byte list or a list of bytes, at most 65,507 of them.' },
+            { name: 'host', doc: 'An address or a name.' },
+            { name: 'port', doc: 'The port there.' }
+        ],
+        minArgs: 4, maxArgs: 4,
+        summary: 'Sends bytes as one packet.',
+        details: 'Nobody says whether it arrives.',
+        returns: 'The number of bytes. `false` when the handle does not wait (`tcp_nonblocking`) and the system has no room.',
+        returnType: 'any',
+        raises: ['ValueError: no such host, no way there, or too much for one packet.'],
+        example: 'alloc h := udp_open("", 0)\nudp_send(h, "hello", "127.0.0.1", 9999)',
+        runnable: false,
+        see: ['udp_open', 'udp_recv']
+    }),
+    b({
+        name: 'udp_recv',
+        category: 'Networking',
+        signatures: ['udp_recv(handle, timeout_ms)'],
+        params: [
+            { name: 'handle', doc: 'A handle from `udp_open`.' },
+            { name: 'timeout_ms', doc: 'How long to wait. Negative waits without limit; 0 only looks.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Waits for the next packet.',
+        returns: '`[bytes, host, port]`: what is in it, and who sent it. `none` when none came in that time, or a signal did that the program counts.',
+        returnType: 'any',
+        raises: ['ValueError: the handle is not from `udp_open`.'],
+        example: 'alloc packet := udp_recv(h, 1000)\nif packet != none { emit packet[1] + " says " + bytes_to_string(packet[0]) }',
+        runnable: false,
+        see: ['udp_open', 'udp_send', 'tcp_poll']
+    }),
+    b({
+        name: 'dns_lookup',
+        category: 'Networking',
+        signatures: ['dns_lookup(name)'],
+        params: [{ name: 'name', doc: 'The name of a machine.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'The addresses that a name has.',
+        returns: 'A list of strings, the IPv4 addresses first, at most 8 of each kind.',
+        returnType: 'list',
+        raises: ['ValueError: there is no such name, or no name server answers.'],
+        example: 'emit dns_lookup("localhost")[0]      # 127.0.0.1',
+        runnable: false,
+        see: ['tcp_connect', 'udp_send']
     }),
     b({
         name: 'tcp_peer_user',

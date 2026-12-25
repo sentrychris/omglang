@@ -775,6 +775,8 @@ file_close(home)
 | `time_ms()`, `sleep_ms(n)` | the time of day in ms since 1970, which jumps when somebody sets the clock |
 | `time_set(ms)` | sets the machine's clock, in ms from 1970 to the end of 9999; who may not gets a ValueError |
 | `clock_ms()` | ms on a clock that nobody sets and that never goes back, from a moment that means nothing: for how long something takes, and until when to wait |
+| `time_us()`, `clock_us()` | the same two clocks in microseconds. In JavaScript `time_us` moves in steps of a millisecond |
+| `clock_adjust(changes)` | how the system steers its clock (Linux, adjtimex): for a program that keeps the time. `changes` is a dict with any of `offset`, `freq`, `maxerror`, `esterror`, `status`, `constant`, `tai`, `tick`, and `jump` (move the clock by so much at once); `{}` only asks, and everybody may. Returns `{state, offset, freq, maxerror, esterror, status, constant, tai, tick, time, raw}`, where `time` is the time of day and `raw` a clock that nobody steers, read right after it. Times are in microseconds, `freq` in ppm times 65536. ValueError for another name, for who may not change it, and on other systems |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
 | `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach; a number: that group), `foreground` (`true`: a group of its own that has the terminal), `ignore` (names of signals it is not to hear), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `user` (`{uid, gid, groups}`: runs as that user, in no other groups, and the files of its streams are opened with its rights; only root may, else ValueError; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream, and not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
@@ -845,6 +847,12 @@ to 107 bytes of path; the port is ignored; `tcp_peer` gives `"unix"`,
 and `tcp_peer_user(h)` says who is there: `{pid, uid, gid}`, or `none`
 for a connection over a network; ValueError on Windows).
 Only the same user can connect until the server calls `chmod`.
+Single packets (UDP): `udp_open(host, port)`, `udp_send(h, data, host,
+port)` (the number of bytes) and `udp_recv(h, ms)` → `[bytes, host,
+port]`, or `none` when the time is up or a counted signal came.
+`tcp_local`, `tcp_close` and `tcp_poll` take these handles too.
+`dns_lookup(name)` gives the addresses of a name as strings, IPv4 first,
+and raises a ValueError when it has none.
 `tcp_read`, `tcp_write` and `tcp_poll` also take the pipes of
 `process_start` and the handles of open files; `tcp_nonblocking` and
 `tcp_close` take the pipes.

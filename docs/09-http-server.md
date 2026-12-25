@@ -449,10 +449,48 @@ handles of open files. A file is always ready.
 A non-blocking client is the same loop pointed the other way;
 `tools/dev/http-bench.omg` is one in 400 lines.
 
-These work interpreted and in built executables (machine code and
+### Single packets
+
+Some programs do not talk over connections: they send one packet, and
+perhaps get one back (DNS, network time, games, finding the devices of a
+network).
+
+| Builtin | |
+| ------- | --- |
+| `udp_open(host, port)` | A handle that sends and takes packets at a port of this machine, with the host and the port as for `tcp_listen`. |
+| `udp_send(h, data, host, port)` | Send a string, a byte list or a list of bytes as one packet. Returns the number of bytes. |
+| `udp_recv(h, timeout_ms)` | The next packet as `[bytes, host, port]`: what is in it, and who sent it. `none` when none has come in that time. A negative time waits for ever; `0` only looks. |
+| `dns_lookup(name)` | The addresses that a name has, as strings, the IPv4 ones first, at most 8 of each kind. |
+
+```omg
+;;;omg
+alloc here := udp_open("127.0.0.1", 0)
+alloc port := int(tcp_local(here)[10:])
+alloc client := udp_open("", 0)
+udp_send(client, "what time is it?", "127.0.0.1", port)
+alloc packet := udp_recv(here, 1000)
+udp_send(here, "late", packet[1], packet[2])
+emit bytes_to_string(udp_recv(client, 1000)[0])
+```
+
+A packet arrives whole or not at all: what is sent can get lost, come
+twice or in another order, and the sender is not told. So ask again when
+no answer comes, and look who sent one before believing it: everybody
+can send to an open port. A packet has at most 65,507 bytes, and one of
+more than about 1,400 is easily lost on the way.
+
+`tcp_local`, `tcp_close` and `tcp_poll` take such a handle too. A signal
+that the program counts ([`signal_action`](03-language-tour.md#starting-programs))
+ends a `udp_recv` early, with `none`. A handle at `"::"` sends to and
+hears from both kinds of addresses, and an IPv4 sender is written as
+such.
+
+### Where they work
+
+All of these work interpreted and in built executables (machine code and
 through C) on Linux, macOS and Windows. In JavaScript output the file
-builtins work under Node, and the `tcp_*` ones raise an error when
-called.
+builtins work under Node, and the `tcp_*` and `udp_*` ones and
+`dns_lookup` raise an error when called.
 
 ## What it does not do
 
