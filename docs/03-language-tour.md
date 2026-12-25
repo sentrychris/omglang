@@ -646,6 +646,7 @@ link),
 `link_target(p)` (what a link leads to),
 `is_dir(p)`, `read_dir(p)` (sorted list of names),
 `make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
+`open_dir(p)` (a handle for the names in a folder, as below),
 `file_remove(p)` (delete a file or a link),
 `disk_space(p)` (a dict with the bytes in `total`, `used` and `free` of
 the disk that a path is on, and more),
@@ -659,6 +660,12 @@ Windows it only checks that the file exists)
 An empty path names nothing, and neither does one with a zero byte in it:
 `file_exists("")` is `false` and `read_dir("")` a `ValueError`. The current
 folder is `"."`.
+
+Each of these calls also takes `[folder, name]` for a path, where `folder`
+comes from `open_dir` and `name` is one name in it. A program that goes
+through folders to which others can write uses that: nobody can rename a
+folder, or put a link in its place, and so have it change files
+elsewhere. ([Details](agents/language.md#names-in-an-open-folder))
 
 What cannot be done is a `ValueError`, also when there is no more room:
 `file_write`, `file_close`, `emit` and `print` raise one when the disk
