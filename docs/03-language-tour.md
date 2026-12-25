@@ -525,6 +525,8 @@ emit math.is_prime(97)                # true
 ```
 
 The imported file's top-level bindings become attributes of the alias.
+Its code runs once, where it is first imported. An import inside a proc
+runs it before the statement that defines the proc, not at each call.
 Imports are resolved at compile time and inlined into the bytecode.
 Calls through an unconditional, unreassigned, unshadowed top-level
 import alias (`math.is_prime(97)`) compile directly to a direct call
