@@ -32,10 +32,16 @@ alloc IN_FS_SECTORS    := 48
 
 alloc K_E820           := 0x5000
 alloc K_BOOTINFO       := 0x6000
+alloc K_FIRMWARE       := 0x6400        # BOOT_FIRMWARE in kernel/hal.omg
+alloc REGION_MAX       := 128
 alloc K_TABLES         := 0x20000       # to the GDT at 0x28000 and its page
 alloc K_GDT            := 0x28000
 alloc K_CODE           := 0x100000
-alloc K_LOW_TOP        := 0x31000       # the last of them is the sound buffer
+alloc K_LOW            := 0x1F000       # from SB_DMA_ADDR in kernel/hw_ext.omg to the end of
+alloc K_LOW_TOP        := 0x30000       # the kernel's log. Behind that some firmware has memory
+                                        # that it does not give up (QEMU's, with Secure Boot).
+                                        # The page before it is for the other processor cores,
+                                        # and kernel/cores.omg does without it
 alloc K_STACK_LOW      := 0x60000
 alloc K_STACK_TOP      := 0x9D000       # build_efi_stub in build_os.omg uses it too
 alloc K_LOW_END        := 0x410000      # from here on it looks at the memory map
@@ -151,6 +157,38 @@ proc write_e820(at, with_taken) {
         count += 1
     }
     __poke32(at, count)
+    return count
+}
+
+# The memory that the firmware goes on using, for the kernel to call it (kernel/efi.omg):
+# 16 bytes each, where a piece is, and its size, plus 1 for registers of devices, which must
+# not be cached. Returns how many there are, or 0 when there is no room for all of them.
+proc write_regions(at) {
+    alloc count := 0
+    alloc off := 0
+    loop off + e_map_step <= e_map_size {
+        alloc d := e_work + WK_MAP + off
+        off += e_map_step
+        alloc size := __peek64(d + 24) << 12
+        alloc how := __peek64(d + 32)
+        if how >= 0 or size == 0 {              # the highest bit says so
+            continue
+        }
+        alloc start := __peek64(d + 8)
+        alloc t := __peek32(d)
+        alloc slow := (how & 8) == 0 or t == 11 or t == 12
+        alloc last := at + (count - 1) * 16
+        if count > 0 and (__peek64(last + 8) & 1) == slow and __peek64(last) + (__peek64(last + 8) & ~1) == start {
+            __poke64(last + 8, __peek64(last + 8) + size)
+            continue
+        }
+        if count == REGION_MAX {
+            return 0
+        }
+        __poke64(last + 16, start)
+        __poke64(last + 24, size | slow)
+        count += 1
+    }
     return count
 }
 
@@ -467,6 +505,21 @@ proc find_partition(bi) {
     return 0
 }
 
+# What the firmware does with variables after we have left it: one place to BootInfo, and
+# two in front of the pieces of memory above.
+proc find_runtime(bi, table, systab) {
+    alloc rt := __peek64(systab + ST_RUNTIME)
+    if rt == 0 {
+        return 0
+    }
+    if __peek64(rt) == RT_MAGIC {
+        __poke64(bi + 0x78, __peek64(rt + RT_GET))
+        __poke64(table, __peek64(rt + RT_NEXT))
+        __poke64(table + 8, __peek64(rt + RT_SET))
+    }
+    return 0
+}
+
 proc fill_bootinfo(bi, rsdp) {
     __poke64(bi + 0x00, BOOT_MAGIC)
     __poke64(bi + 0x28, __peek64(e_info + IN_KERNEL_SIZE))
@@ -511,6 +564,7 @@ proc efi_main() {
     screen_init(bi)
     fill_bootinfo(bi, find_rsdp(systab))
     find_partition(bi)
+    find_runtime(bi, e_work + WK_LOW + (K_FIRMWARE - K_E820), systab)
     __memcpy(e_work + WK_KERNEL, base + __peek64(e_info + IN_KERNEL), ksize)
     write_tables(e_work + WK_TABLES, K_TABLES, jump)
     write_gdt(e_work + WK_TABLES + (K_GDT - K_TABLES))
@@ -522,7 +576,7 @@ proc efi_main() {
     if read_map() == 0 {
         give_up("no memory map")
     }
-    if is_free(K_E820, 0x7000) == 0 or is_free(K_TABLES, K_LOW_TOP) == 0 {
+    if is_free(K_E820, 0x7000) == 0 or is_free(K_LOW, K_LOW_TOP) == 0 {
         give_up("the firmware does not give up that memory")
     }
     if is_free(K_STACK_LOW, K_STACK_TOP) == 0 or is_free(K_CODE, K_LOW_END) == 0 {
@@ -554,6 +608,12 @@ proc efi_main() {
     }
     __cli()
     __poke32(bi + 0x20, write_e820(e_work + WK_LOW, 1))
+    alloc table := e_work + WK_LOW + (K_FIRMWARE - K_E820)
+    alloc regions := write_regions(table + 32)
+    __poke64(table + 16, regions)
+    if regions == 0 {
+        __poke64(bi + 0x78, 0)
+    }
     __wincall2(jump, e_work + WK_PLAN, e_work + WK_TABLES2)
     return 0
 }

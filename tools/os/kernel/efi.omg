@@ -1,0 +1,441 @@
+# tools/os/kernel/efi.omg
+#
+# The variables of UEFI, the firmware that started this computer (raw-mode x86-64).
+# Among them is what it starts: Boot0000, Boot0001 and so on, each with a name and a
+# file on some disk, and BootOrder, which of them comes first. As on Linux they are
+# files:
+#
+#   /sys/firmware/efi/efivars/NAME-GUID    four bytes of attributes, then what is in it
+#   /sys/firmware/efi/fw_platform_size     64
+#
+# All of a variable is written at once, and nothing but the attributes removes it. Only
+# root can do that, and only with the few that say what is started: there are computers
+# that never start again when others are missing. Only root can read them, too: while the
+# firmware answers, nothing else runs, and on some computers it takes its time. A computer
+# that was started by a BIOS has none of this.
+#
+# The firmware keeps some of its memory after the kernel has taken over, and code in it
+# that can be called. It was never told of other addresses than the real ones, so it gets
+# page tables of its own that have that memory in its place, and the kernel as in every
+# program. Interrupts are off while it runs. That it makes a mistake is not unheard
+# of: then it is not called again, and everything else goes on.
+
+alloc EFI_REGIONS      := BOOT_FIRMWARE + 32      # from loader.omg: 16 bytes each, where it is,
+alloc EFI_REGION_MAX   := 128             # and its size, plus 1 when it is no memory
+alloc EFI_DIR          := "/sys/firmware/efi/efivars/"
+alloc EFI_DIR_LEN      := 26
+alloc EFI_NAME_MOST    := 200             # characters
+alloc EFI_WALK_MOST    := 2000            # variables
+alloc EFI_ALWAYS       := 7               # attributes: kept, and for us as well
+
+alloc EFI_IS_ERROR     := 1 << 63
+alloc EFI_TOO_SMALL    := EFI_IS_ERROR | 5
+alloc EFI_DEVICE_ERROR := EFI_IS_ERROR | 7
+alloc EFI_INVALID      := EFI_IS_ERROR | 2
+alloc EFI_PROTECTED    := EFI_IS_ERROR | 8
+alloc EFI_FULL         := EFI_IS_ERROR | 9
+alloc EFI_NOT_FOUND    := EFI_IS_ERROR | 14
+alloc EFI_SECURITY     := EFI_IS_ERROR | 26
+
+# One page, where the firmware finds what it is asked and we what it says.
+alloc EFP_ARGS          := 0               # five of them
+alloc EFP_STACK         := 40              # the stack pointer from before the call
+alloc EFP_SIZE          := 48
+alloc EFP_ATTR          := 56
+alloc EFP_GUID          := 64
+alloc EFP_WALK_GUID     := 80              # the variable whose name was listed last
+alloc EFP_NAME          := 128             # characters of 16 bits
+alloc EFP_WALK          := 1024
+alloc EFP_WALK_ROOM     := 1024
+alloc EFP_SAVE          := 2048            # the address of a page for the program's registers,
+alloc EFP_CLEAN         := 2056            # and of one with those of a new program
+
+alloc efi_on           := 0
+alloc efi_page         := 0
+alloc efi_cr3          := 0
+alloc efi_inside       := 0               # the firmware is running
+alloc efi_back         := 0               # where it comes back to
+alloc efi_walk         := 0               # how many names have been listed
+
+# === Calling the Firmware ===================================================
+
+proc efi_init() {
+    if bi_efi_get == 0 {
+        return 0
+    }
+    alloc save := pmm_alloc_page()
+    alloc clean := pmm_alloc_page()
+    efi_page := pmm_alloc_page()
+    alloc space := as_new()
+    if save == 0 or clean == 0 or efi_page == 0 or space == 0 {
+        return 0
+    }
+    __poke64(efi_page + EFP_SAVE, save)
+    __poke64(efi_page + EFP_CLEAN, clean)
+    fpu_area_clear(clean)
+    alloc pml4 := __peek64(space + AS_PML4)
+    if efi_map_all(pml4) == 0 {
+        return 0
+    }
+    efi_cr3 := virt_to_phys(pml4)
+    efi_on := 1
+    ser_puts("[OMG-OS] UEFI variables (")
+    ser_dec(bi_efi_regions)
+    ser_puts(" pieces of the firmware's memory)")
+    ser_nl()
+    return 1
+}
+
+# All of its memory, where programs have theirs.
+proc efi_map_all(pml4) {
+    alloc i := 0
+    loop i < bi_efi_regions {
+        alloc at := __peek64(EFI_REGIONS + i * 16)
+        alloc size := __peek64(EFI_REGIONS + i * 16 + 8)
+        alloc flags := PTE_P | PTE_W
+        if (size & 1) != 0 { flags := flags | PTE_UC | vmm_nx }
+        alloc end := at + (size & (0 - PAGE_SIZE))
+        # Behind that is the direct map.
+        if at < 0 or end < at or __lsr(end, 39) >= PML4_DIRECT {
+            return 0
+        }
+        loop at < end {
+            if (at & 0x1FFFFF) == 0 and end - at >= 0x200000 {
+                alloc t := vmm_table_at(pml4 + vmm_index(at, 3) * 8, PTE_P | PTE_W)
+                if t != 0 { t := vmm_table_at(t + vmm_index(at, 2) * 8, PTE_P | PTE_W) }
+                if t == 0 {
+                    return 0
+                }
+                __poke64(t + vmm_index(at, 1) * 8, at | flags | PTE_PS)
+                at += 0x200000
+            } else {
+                if vmm_map(pml4, at, at, flags) == 0 {
+                    return 0
+                }
+                at += PAGE_SIZE
+            }
+        }
+        i += 1
+    }
+    return 1
+}
+
+# Before the page with the instructions can no longer be written to. The function is the
+# first argument, and where its own five are the second.
+proc efi_asm() {
+    # push rbp; push rbx; push rsi; push rdi; push r12; push r13; push r14; push r15
+    # mov rax,[rsp+0x48]; mov r10,[rsp+0x50]
+    cpu_asm(OP_EFI, "55 53 56 57 4154 4155 4156 4157 488b442448 4c8b542450")
+    # mov [rax+EFP_STACK],rsp; mov rbp,rax; and rsp,-16; sub rsp,48
+    cpu_asm(OP_EFI + 0x16, "48896028 4889c5 4883e4f0 4883ec30")
+    # mov rcx,[rax]; mov rdx,[rax+8]; mov r8,[rax+16]; mov r9,[rax+24]
+    # mov r11,[rax+32]; mov [rsp+32],r11; call r10
+    cpu_asm(OP_EFI + 0x25, "488b08 488b5008 4c8b4010 4c8b4818 4c8b5820 4c895c2420 41ffd2")
+    # back: cli; cld; mov rsp,[rbp+EFP_STACK]; pop r15; pop r14; pop r13; pop r12
+    # pop rdi; pop rsi; pop rbx; pop rbp; ret
+    efi_back := CPU_OPS + OP_EFI + 0x40
+    return cpu_asm(OP_EFI + 0x40, "fa fc 488b6528 415f 415e 415d 415c 5f 5e 5b 5d c3")
+}
+
+# With interrupts off, and what it says is only there until they are on again.
+proc efi_call(function, a, b, c, d, e) {
+    __poke64(efi_page + EFP_ARGS, a)
+    __poke64(efi_page + EFP_ARGS + 8, b)
+    __poke64(efi_page + EFP_ARGS + 16, c)
+    __poke64(efi_page + EFP_ARGS + 24, d)
+    __poke64(efi_page + EFP_ARGS + 32, e)
+    alloc save := __peek64(efi_page + EFP_SAVE)
+    alloc cr3 := __read_cr3()
+    cpu_fxsave(save)
+    cpu_fxrstor(__peek64(efi_page + EFP_CLEAN))
+    __write_cr3(efi_cr3)
+    efi_inside := 1
+    alloc r := __icall2(CPU_OPS + OP_EFI, function, efi_page + EFP_ARGS)
+    efi_inside := 0
+    __write_cr3(cr3)
+    cpu_fxrstor(save)
+    return r
+}
+
+# For fault.omg: something went wrong in the firmware. The call ends as if it had said
+# so itself.
+proc efi_fault(frame, cr2) {
+    alloc vec := __peek64(frame + IFRAME_VEC)
+    if efi_inside == 0 or vec == VEC_NMI or vec == VEC_MC or vec == VEC_DF {
+        return 0
+    }
+    efi_inside := 0
+    efi_on := 0
+    ser_puts("[OMG-OS] The firmware failed and is not called again: ")
+    ser_puts(fault_name(vec))
+    ser_puts(" at 0x")
+    ser_hex(__peek64(frame + IFRAME_RIP))
+    ser_puts(", address 0x")
+    ser_hex(cr2)
+    ser_nl()
+    __poke64(frame + IFRAME_RIP, efi_back)
+    __poke64(frame + IFRAME_RBP, efi_page + EFP_ARGS)
+    __poke64(frame + IFRAME_RAX, EFI_DEVICE_ERROR)
+    return 1
+}
+
+# === Names ==================================================================
+
+# Where byte `i` of a GUID as text is among its bytes.
+proc efi_guid_place(i) {
+    if i < 4 { return 3 - i }
+    if i < 6 { return 9 - i }
+    if i < 8 { return 13 - i }
+    return i
+}
+
+proc efi_is_dash(i) {
+    return i == 8 or i == 13 or i == 18 or i == 23
+}
+
+# "BootOrder-8be4df61-93ca-11d2-aa0d-00e098032b8c" for the firmware, in EFP_NAME and
+# EFP_GUID. Returns 0 when it is no such name.
+proc efi_name_put(name) {
+    alloc n := cstr_len(name) - 37
+    if n < 1 or n > EFI_NAME_MOST or __peek8(name + n) != 45 {
+        return 0
+    }
+    alloc i := 0
+    loop i < n {
+        alloc ch := __peek8(name + i)
+        if ch == 47 or ch >= 127 {
+            return 0
+        }
+        __poke16(efi_page + EFP_NAME + i * 2, ch)
+        i += 1
+    }
+    __poke16(efi_page + EFP_NAME + n * 2, 0)
+    alloc at := name + n + 1
+    alloc digits := 0
+    i := 0
+    loop i < 36 {
+        alloc ch := __peek8(at + i)
+        if efi_is_dash(i) {
+            if ch != 45 {
+                return 0
+            }
+        } else {
+            alloc d := cpu_hex_digit(ch)
+            if d < 0 {
+                return 0
+            }
+            alloc to := efi_page + EFP_GUID + efi_guid_place(digits >> 1)
+            if (digits & 1) == 0 {
+                __poke8(to, d << 4)
+            } else {
+                __poke8(to, __peek8(to) | d)
+            }
+            digits += 1
+        }
+        i += 1
+    }
+    return 1
+}
+
+# The other way, for the variable that was listed last. Returns 0 when its name has
+# characters that no file here can have.
+proc efi_name_get(out) {
+    alloc n := 0
+    loop __peek16(efi_page + EFP_WALK + n * 2) != 0 {
+        alloc ch := __peek16(efi_page + EFP_WALK + n * 2)
+        if ch <= 32 or ch >= 127 or ch == 47 or n == EFI_NAME_MOST {
+            return 0
+        }
+        __poke8(out + n, ch)
+        n += 1
+    }
+    if n == 0 {
+        return 0
+    }
+    __poke8(out + n, 45)
+    out += n + 1
+    alloc i := 0
+    alloc digits := 0
+    loop i < 36 {
+        if efi_is_dash(i) {
+            __poke8(out + i, 45)
+        } else {
+            alloc b := __peek8(efi_page + EFP_WALK_GUID + efi_guid_place(digits >> 1))
+            if (digits & 1) == 0 { b := b >> 4 }
+            __poke8(out + i, klog_digit(b & 15))
+            digits += 1
+        }
+        i += 1
+    }
+    __poke8(out + 36, 0)
+    return 1
+}
+
+# The name with number `i` in the directory, for listing.omg. The firmware only says
+# which comes behind another one, so it goes on where it was.
+proc efi_list_name(i, out) {
+    alloc flags := hal_irq_save()
+    alloc found := 0
+    if i + 1 < efi_walk { efi_walk := 0 }
+    if efi_walk != 0 and i + 1 == efi_walk { found := efi_name_get(out) }
+    if efi_walk == 0 { __poke16(efi_page + EFP_WALK, 0) }
+    alloc steps := 0
+    loop efi_on != 0 and found == 0 and steps < EFI_WALK_MOST {
+        steps += 1
+        __poke64(efi_page + EFP_SIZE, EFP_WALK_ROOM)
+        if efi_call(bi_efi_next, efi_page + EFP_SIZE, efi_page + EFP_WALK, efi_page + EFP_WALK_GUID, 0, 0) != 0 {
+            efi_walk := 0
+            break
+        }
+        if efi_name_get(out) != 0 {
+            efi_walk += 1
+            if efi_walk == i + 1 { found := 1 }
+        }
+    }
+    hal_irq_restore(flags)
+    if found == 0 { return 0 }
+    return DIRENT_FILE
+}
+
+# === Files ==================================================================
+
+# The name of the variable in this path, or 0 when it is no path of one.
+proc efi_path(path) {
+    if efi_on == 0 or cstr_starts_omg(path, EFI_DIR) == 0 {
+        return 0
+    }
+    return path + EFI_DIR_LEN
+}
+
+# For text.omg: what is in a variable, or an error.
+proc efi_text(t, name) {
+    alloc p := proc_current()
+    if p != 0 and user_is_root(p) == 0 {
+        return 0 - EACCES
+    }
+    alloc room := 1024
+    loop 1 {
+        alloc buf := kmalloc(room + 8)
+        if buf == 0 {
+            return 0 - ENOMEM
+        }
+        alloc flags := hal_irq_save()
+        alloc r := EFI_NOT_FOUND
+        alloc n := 0
+        if efi_on != 0 and efi_name_put(name) != 0 {
+            __poke64(efi_page + EFP_SIZE, room)
+            __poke64(efi_page + EFP_ATTR, 0)
+            r := efi_call(bi_efi_get, efi_page + EFP_NAME, efi_page + EFP_GUID, efi_page + EFP_ATTR, efi_page + EFP_SIZE, buf + 8)
+            n := __peek64(efi_page + EFP_SIZE)
+            __poke32(buf + 4, __peek32(efi_page + EFP_ATTR))
+        }
+        hal_irq_restore(flags)
+        if r == 0 and n >= 0 and n <= room {
+            text_bytes(t, buf + 4, n + 4)
+            kfree(buf)
+            return 0
+        }
+        kfree(buf)
+        if r == EFI_NOT_FOUND {
+            return 0 - ENOENT
+        }
+        if r != EFI_TOO_SMALL or n <= room or n > 65536 {
+            return 0 - EIO
+        }
+        room := n
+    }
+    return 0
+}
+
+# Whether this variable can be changed here: those in EFP_NAME that say what is started,
+# and the size that they can have.
+proc efi_may_set(name, size) {
+    alloc n := cstr_len(name) - 37
+    if n < 1 or cstr_eq_omg(name + n, "-8be4df61-93ca-11d2-aa0d-00e098032b8c") == 0 {
+        return 0
+    }
+    if n == 9 and cstr_starts_omg(name, "BootOrder") != 0 { return (size & 1) == 0 }
+    if n == 8 and cstr_starts_omg(name, "BootNext") != 0 { return size == 0 or size == 2 }
+    if n == 13 and cstr_starts_omg(name, "OsIndications") != 0 { return size == 0 or size == 8 }
+    if n != 8 or cstr_starts_omg(name, "Boot") == 0 {
+        return 0
+    }
+    alloc i := 4
+    loop i < 8 {
+        alloc ch := __peek8(name + i)
+        if (ch < 48 or ch > 57) and (ch < 65 or ch > 70) {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+# Whether program p can open a file that text.omg makes, in order to write to it.
+proc efi_may_open(p, path) {
+    alloc name := efi_path(path)
+    if name == 0 or user_may(p, 0, procfs_mode(path), MAY_WRITE) == 0 {
+        return 0 - EACCES
+    }
+    if cstr_len(name) < 38 or efi_may_set(name, 0) == 0 {
+        return 0 - EPERM
+    }
+    return 0
+}
+
+# All of a variable: its attributes and what is in it. Without the second it is removed.
+proc efi_write(p, f, ubuf, n) {
+    alloc name := efi_path(__peek64(f + TF_PATH))
+    if name == 0 {
+        return 0 - EIO
+    }
+    if n < 4 or n > PAGE_SIZE or efi_may_set(name, n - 4) == 0 {
+        return 0 - EINVAL
+    }
+    alloc buf := kmalloc(n)
+    if buf == 0 {
+        return 0 - ENOMEM
+    }
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, n) == 0 {
+        kfree(buf)
+        return 0 - EFAULT
+    }
+    if __peek32(buf) != EFI_ALWAYS {
+        kfree(buf)
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc r := EFI_DEVICE_ERROR
+    if efi_on != 0 and efi_name_put(name) != 0 {
+        r := efi_call(bi_efi_set, efi_page + EFP_NAME, efi_page + EFP_GUID, EFI_ALWAYS, n - 4, buf + 4)
+        efi_walk := 0
+    }
+    hal_irq_restore(flags)
+    kfree(buf)
+    if r == 0 { return n }
+    if r == EFI_NOT_FOUND { return 0 - ENOENT }
+    if r == EFI_FULL { return 0 - ENOSPC }
+    if r == EFI_INVALID { return 0 - EINVAL }
+    if r == EFI_PROTECTED or r == EFI_SECURITY { return 0 - EROFS }
+    return 0 - EIO
+}
+
+# For the self-test: a variable that is there can be read, and with `hard`, that a mistake
+# of the firmware does no harm.
+proc efi_test(hard) {
+    alloc name := kmalloc(256)
+    alloc t := text_new(64)
+    alloc good := 0
+    if name != 0 and t != 0 {
+        good := efi_list_name(0, name) != 0 and efi_text(t, name) == 0 and __peek64(t + T_LEN) >= 4
+    }
+    text_free(t)
+    kfree(name)
+    if hard != 0 and good != 0 {
+        alloc flags := hal_irq_save()
+        good := efi_call(CPU_OPS + 4090, 0, 0, 0, 0, 0) == EFI_DEVICE_ERROR and efi_on == 0
+        efi_on := 1
+        hal_irq_restore(flags)
+    }
+    return good
+}
