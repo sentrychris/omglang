@@ -1,0 +1,639 @@
+;;;omg
+
+# tools/typing/kana.omg
+#
+# Japanese: Latin letters become hiragana (romaji.omg), and with the space
+# bar the text becomes what it is written with, kanji and all. Words are
+# looked up by their sound (data/kana.words, from make_kana.omg), and of all
+# rows of words the one is taken that costs least: each word has a cost,
+# and so has each kind of word before another. What comes out is in parts,
+# a word with its endings and particles; for each part another text can be
+# chosen, and it can be made longer or shorter. What a method is for the
+# rest of the program is said in methods.omg.
+#
+#   Space, Down     what the text becomes, then the next choice, Up the last
+#   Left, Right     the other parts; with Shift this one is shorter, longer
+#   F6 to F10       hiragana, katakana, narrow katakana, wide and plain Latin
+#   Enter           done. Letters go on with a new text
+#   Escape          back to the hiragana, and then nothing
+
+import "std/str" as str
+import "std/list" as list
+import "std/heap" as heap
+import "../lib/utf8.omg" as utf8
+import "files.omg" as files
+import "romaji.omg" as romaji
+
+alloc LONGEST := 60                # characters in one text
+alloc WORD := 15                   # and in the sound of a word
+alloc MANY := 80                   # to choose from
+alloc TRIES := 6000                # steps in looking for them
+
+alloc SIGN := 4                    # the place of a comma: it ends a part (the others are in the file)
+alloc LONG := 87                   # the letters of sounds, as in the file
+alloc KATAKANA := 127
+
+# In 40ths of what Mozc calls a cost, which is 500 times -ln(share).
+alloc UNKNOWN := 250               # a letter that is in no word
+alloc NEW := 100                   # a word of the user's that is not among ours
+alloc MINE := 12                   # by how much one is before others with its sound
+
+alloc NARROW := {}                 # katakana -> narrow katakana
+proc learn_narrow() {
+    alloc wide := utf8.cps("。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜")
+    for i, cp in wide { NARROW[cp] := [0xFF61 + i] }
+    for [plain, marked, sign] in [["カキクケコサシスセソタチツテトハヒフヘホウ", "ガギグゲゴザジズゼゾダヂヅデドバビブベボヴ", 0xFF9E], ["ハヒフヘホ", "パピプペポ", 0xFF9F]] {
+        alloc from := utf8.cps(plain)
+        for i, cp in utf8.cps(marked) { NARROW[cp] := [NARROW[from[i]][0], sign] }
+    }
+    return none
+}
+learn_narrow()
+
+# --- the words ----------------------------------------------------------------------
+
+class Words {
+    proc init(b) {
+        self.b := b
+        self.befores := self.two(6)
+        self.afters := self.two(8)
+        alloc pairs := self.two(10)
+        self.count := self.three(12)
+        self.noun := self.two(15)
+        self.start := self.two(17)         # nothing, before a text
+        self.end := self.two(19)           # and after it
+        # a comma and a full stop: what they are before others and after them
+        self.comma := [self.two(21), self.two(23)]
+        self.stop := [self.two(25), self.two(27)]
+        self.costs := 29
+        self.pairs := self.costs + self.befores * self.afters
+        self.where := self.pairs + pairs * 5
+        self.sounds := self.where + self.count * 3
+    }
+    proc noun_before() { return self.pair(self.noun)[0] }
+    proc noun_after() { return self.pair(self.noun)[1] }
+    proc two(at) { return (self.b[at] << 8) | self.b[at + 1] }
+    proc three(at) { return (self.b[at] << 16) | (self.b[at + 1] << 8) | self.b[at + 2] }
+
+    # What a word of kind `before` costs before one of kind `after`.
+    proc between(before, after) { return self.b[self.costs + before * self.afters + after] * 8 // 5 }
+    # What a pair is: [before others, after others, its place].
+    proc pair(n) {
+        alloc at := self.pairs + n * 5
+        return [self.two(at), self.two(at + 2), self.b[at + 4]]
+    }
+
+    # The first sound of lo..hi whose letter `depth` is `c` or comes after
+    # it; the letters before that are the same in all of them.
+    proc first(depth, lo, hi, c) {
+        alloc b := self.b
+        loop lo < hi {
+            alloc mid := (lo + hi) // 2
+            alloc at := self.sounds + self.three(self.where + mid * 3)
+            alloc here := depth < b[at] ? b[at + 1 + depth] : 0
+            if here < c { lo := mid + 1 } else { hi := mid }
+        }
+        return lo
+    }
+    # The sounds that the letters begin with at place `from`, up to `to`:
+    # [[how many letters, where its words are], ...].
+    proc sounds_at(letters, from, to) {
+        alloc out := []
+        alloc lo := 0
+        alloc hi := self.count
+        for depth in 0..(to - from < WORD ? to - from : WORD) {
+            alloc c := letters[from + depth]
+            if c == 0 { break }
+            lo := self.first(depth, lo, hi, c)
+            hi := self.first(depth, lo, hi, c + 1)
+            if lo >= hi { break }
+            alloc at := self.sounds + self.three(self.where + lo * 3)
+            if self.b[at] == depth + 1 { append(out, [depth + 1, at + depth + 2]) }
+        }
+        return out
+    }
+    # The words there: [[pair, cost, where the text is], ...].
+    proc words_at(at) {
+        alloc b := self.b
+        alloc out := []
+        alloc n := b[at]
+        at += 1
+        for _ in 0..n {
+            append(out, [self.two(at), b[at + 2], at + 3])
+            at += 4 + b[at + 3]
+        }
+        return out
+    }
+    proc text(at, letters) {
+        alloc b := self.b
+        alloc n := b[at]
+        if n == 0 { return kana(letters, false) }
+        if n == 1 and b[at + 1] == KATAKANA { return kana(letters, true) }
+        alloc out := []
+        alloc i := at + 1
+        loop i <= at + n {
+            if b[i] < 128 {
+                append(out, 0x3040 + b[i])
+                i += 1
+                continue
+            }
+            alloc v := ((b[i] & 127) << 8) | b[i + 1]
+            append(out, v < 0x5200 ? 0x4E00 + v : (v < 0x5300 ? 0x3000 + v - 0x5200 : v - 0x5300))
+            i += 2
+        }
+        return utf8.encode(out)
+    }
+}
+
+# Letters as in the file, 0 for what has no sound.
+proc letters_of(cps) { return [cp == 0x30FC ? LONG : (cp >= 0x3041 and cp <= 0x3096 ? cp - 0x3040 : 0) for cp in cps] }
+proc kana(letters, katakana) { return utf8.encode([c == LONG ? 0x30FC : c + (katakana ? 0x30A0 : 0x3040) for c in letters]) }
+
+# --- the method ---------------------------------------------------------------------
+
+alloc shared := {}
+
+proc make() {
+    if not has_key(shared, "kana") {
+        alloc b := files.load("kana.words")
+        shared.kana := b == none ? none : Words(b)
+    }
+    return shared.kana == none ? none : Kana(shared.kana, files.Own("kana.txt"))
+}
+
+class Kana {
+    alloc out := ""
+    alloc other_keys := {}
+    alloc typed := []              # the characters so far: [code point, the letters that made it]
+    alloc waiting := ""            # letters that are no syllable yet
+    alloc letters := []            # `typed` as the file has it
+    # The parts, once it is no kana any more: {from, to, text, before,
+    # after, nodes, items, at, mine}, `before` and `after` are the kinds of its
+    # last and first word, and `items` what there is to choose from
+    alloc parts := []
+    alloc now := 0                 # the part that is being chosen for
+    alloc open := false            # is the list shown?
+
+    proc init(words, own) {
+        self.words := words
+        self.own := own
+    }
+
+    # --- keys ---
+
+    proc key(name, held) {
+        alloc c := name
+        if length(self.parts) > 0 {
+            alloc done := self.key_in_parts(c, held)
+            if done != none { return done }
+            # anything else is a new text
+        }
+        if held > 1 or held == 1 and length(c) > 1 { return false }
+        if length(c) == 1 and c >= "a" and c <= "z" and held == 0 {
+            if self.busy() == false { self.own.look() }
+            if length(self.typed) < LONGEST { self.letter(c) }
+            return true
+        }
+        if self.busy() == false {
+            if not has_key(romaji.SIGNS, c) { return false }
+            self.out += romaji.SIGNS[c]
+            return true
+        }
+        if length(c) == 1 {
+            if c == "'" and self.waiting == "n" {
+                self.letter(c)
+                return true
+            }
+            self.complete()
+            if length(self.typed) < LONGEST {
+                append(self.typed, c == "-" ? [0x30FC, "-"] : [utf8.cps(has_key(romaji.SIGNS, c) ? romaji.SIGNS[c] : c)[0], c])
+            }
+            return true
+        }
+        if c == "space" or c == "down" {
+            self.convert()
+            return true
+        }
+        if c == "enter" {
+            self.finish()
+            return true
+        }
+        if c == "escape" {
+            self.drop()
+            return true
+        }
+        if c == "backspace" {
+            if self.waiting != "" {
+                self.waiting := self.waiting[:length(self.waiting) - 1]
+            } else {
+                list_pop(self.typed)
+            }
+            return true
+        }
+        if c in ["f6", "f7", "f8", "f9", "f10"] {
+            self.complete()
+            self.whole()
+            return self.written_as(c)
+        }
+        return c in ["left", "right", "home", "end", "delete", "tab", "up", "pageup", "pagedown"]
+    }
+
+    proc letter(c) {
+        alloc [made, rest] := romaji.take(self.waiting + c)
+        self.waiting := rest
+        for [syllable, letters] in made {
+            for i, cp in utf8.cps(syllable) { append(self.typed, [cp, i == 0 ? letters : ""]) }
+        }
+        return none
+    }
+    # The letters that wait are all there is of them.
+    proc complete() {
+        if self.waiting == "n" { append(self.typed, [0x3093, "n"]) } else {
+            for c in self.waiting { append(self.typed, [ascii(c), c]) }
+        }
+        self.waiting := ""
+        self.letters := letters_of([t[0] for t in self.typed])
+        return none
+    }
+
+    # Keys for the parts: true when it was one, false when it is for the
+    # program, none when a new text begins.
+    proc key_in_parts(c, held) {
+        if held == 1 and (c == "left" or c == "right") { return self.stretch(c == "right" ? 1 : -1) }
+        if held > 1 { return false }
+        if c == "space" or c == "down" or c == "up" or c == "tab" {
+            alloc back := c == "up" or held == 1
+            if not self.open {
+                self.offer()
+                self.open := true
+            }
+            alloc n := length(self.parts[self.now].items)
+            return self.choose((self.parts[self.now].at + (back ? n - 1 : 1)) % n)
+        }
+        if c == "left" or c == "right" or c == "home" or c == "end" {
+            alloc n := length(self.parts)
+            self.now := c == "home" ? 0 : (c == "end" ? n - 1 : (self.now + (c == "right" ? 1 : n - 1)) % n)
+            self.open := false
+            return true
+        }
+        if c == "enter" {
+            self.finish()
+            return true
+        }
+        if c == "escape" or c == "backspace" {
+            self.parts := []
+            self.open := false
+            return true
+        }
+        if c in ["f6", "f7", "f8", "f9", "f10"] { return self.written_as(c) }
+        if c == "delete" or c == "pageup" or c == "pagedown" { return true }
+        self.finish()
+        return length(c) == 1 ? none : false
+    }
+
+    # --- what methods.omg says that every method has ---
+
+    proc busy() { return length(self.typed) > 0 or self.waiting != "" }
+    proc shown() {
+        if length(self.parts) == 0 {
+            alloc text := utf8.encode([t[0] for t in self.typed]) + self.waiting
+            return {text: text, caret: length(text), parts: [[0, length(text), false]]}
+        }
+        alloc text := ""
+        alloc lines := []
+        alloc caret := 0
+        for i, p in self.parts {
+            alloc from := length(text)
+            text += p.text
+            append(lines, [from, length(text), i == self.now])
+            if i == self.now { caret := length(text) }
+        }
+        return {text: text, caret: caret, parts: lines}
+    }
+    proc list() {
+        if not self.open { return none }
+        alloc from := 0
+        for p in self.parts[:self.now] { from += length(p.text) }
+        return {items: [[i.text, i.note] for i in self.parts[self.now].items], at: self.parts[self.now].at, from: from}
+    }
+    proc go(at) { return self.choose(at) }
+    # The list is closed, and the next part is to be chosen for.
+    proc pick(at) {
+        self.choose(at)
+        self.open := false
+        if self.now < length(self.parts) - 1 { self.now += 1 }
+        return none
+    }
+    proc finish() {
+        if length(self.parts) == 0 {
+            if self.busy() { self.complete() }
+            self.out += utf8.encode([t[0] for t in self.typed])
+        } else {
+            for p in self.parts {
+                self.out += p.text
+                self.learn(p)
+            }
+        }
+        return self.drop()
+    }
+    proc drop() {
+        self.typed := []
+        self.waiting := ""
+        self.letters := []
+        self.parts := []
+        self.now := 0
+        self.open := false
+        return none
+    }
+
+    # --- parts ---
+
+    proc choose(at) {
+        alloc p := self.parts[self.now]
+        alloc i := p.items[at]
+        p.at := at
+        p.text := i.text
+        p.nodes := i.nodes
+        p.mine := true
+        if length(i.nodes) > 0 {
+            p.after := i.nodes[0].after
+            p.before := i.nodes[length(i.nodes) - 1].before
+        }
+        return true
+    }
+
+    # What is chosen for a sound is the first choice the next time, for the
+    # part and for the words in it.
+    proc learn(p) {
+        if not p.mine { return none }
+        alloc sound := self.sound(p.from, p.to)
+        if sound == "" { return none }
+        self.own.learn(sound, p.text)
+        for n in p.nodes {
+            if n.place == 1 or n.to - n.from < 3 or n.to - n.from == p.to - p.from { continue }
+            self.own.learn(self.sound(n.from, n.to), n.text)
+        }
+        return none
+    }
+    # "" when there is something in it that has no sound.
+    proc sound(from, to) {
+        if 0 in self.letters[from:to] { return "" }
+        return kana(self.letters[from:to], false)
+    }
+    proc raw(from, to) { return list_join([t[1] for t in self.typed[from:to]], "") }
+
+    # The part as one of the function keys has it.
+    proc written_as(c) {
+        alloc p := self.parts[self.now]
+        p.text := self.form(p, c)
+        p.nodes := []
+        p.items := []
+        p.at := 0
+        p.mine := c == "f6" or c == "f7"
+        self.open := false
+        return true
+    }
+    proc form(p, c) {
+        alloc cps := [t[0] for t in self.typed[p.from:p.to]]
+        if c == "f6" { return utf8.encode(cps) }
+        if c == "f9" or c == "f10" {
+            alloc raw := self.raw(p.from, p.to)
+            return c == "f10" ? raw : utf8.encode([b + 0xFEE0 for b in string_bytes(raw)])
+        }
+        alloc wide := [cp >= 0x3041 and cp <= 0x3096 ? cp + 0x60 : cp for cp in cps]
+        if c == "f7" { return utf8.encode(wide) }
+        alloc out := []
+        for cp in wide { if has_key(NARROW, cp) { out := [*out, *NARROW[cp]] } else { append(out, cp) } }
+        return utf8.encode(out)
+    }
+
+    # All of it as one part.
+    proc whole() {
+        self.parts := [{from: 0, to: length(self.typed), text: "", before: self.words.noun_before(), after: self.words.noun_after(), nodes: [], items: [], at: 0, mine: false}]
+        self.now := 0
+        return none
+    }
+
+    proc convert() {
+        self.complete()
+        self.now := 0
+        self.open := false
+        self.parts := self.parts_of(0, length(self.typed), self.words.start, 0)
+        return none
+    }
+    # The parts of the characters from..to, which come after a word of kind
+    # `before`. `join` is what it costs more when they do not begin a part.
+    proc parts_of(from, to, before, join) {
+        alloc ends := self.ways(from, to, before, join)
+        alloc best := none
+        for n in ends[to - from] {
+            alloc cost := n.total + self.words.between(n.before, self.words.end)
+            if best == none or cost < best[0] { best := [cost, n] }
+        }
+        alloc nodes := []
+        alloc n := best[1]
+        loop n != none {
+            append(nodes, n)
+            n := n.last
+        }
+        alloc out := []
+        alloc here := []
+        for i in 0..length(nodes) {
+            alloc n := nodes[length(nodes) - 1 - i]
+            alloc last := length(here) == 0 ? 0 : here[length(here) - 1].place
+            alloc joins := last == 2 or n.place == SIGN or n.place == 1 and last != SIGN or n.place == 3 and last == 0
+            if length(here) > 0 and not joins {
+                append(out, self.part(here))
+                here := []
+            }
+            append(here, n)
+        }
+        append(out, self.part(here))
+        return out
+    }
+    proc part(nodes) {
+        alloc last := nodes[length(nodes) - 1]
+        alloc p := {
+            from: nodes[0].from, to: last.to, text: list_join([n.text for n in nodes], ""), before: last.before, after: nodes[0].after,
+            nodes: nodes, items: [], at: 0, mine: false
+        }
+        # chosen before
+        alloc sound := self.sound(p.from, p.to)
+        if has_key(self.own.words, sound) {
+            alloc mine := self.own.words[sound]
+            alloc text := mine[length(mine) - 1]
+            if text != p.text {
+                p.text := text
+                p.nodes := []
+            }
+        }
+        return p
+    }
+
+    # The part that is chosen for gets another end, and what comes after it
+    # is taken apart anew.
+    proc stretch(by) {
+        alloc p := self.parts[self.now]
+        alloc to := p.to + by
+        if to <= p.from or to > length(self.typed) { return true }
+        alloc before := self.now == 0 ? self.words.start : self.parts[self.now - 1].before
+        self.open := false
+        alloc now := {from: p.from, to: to, text: "", before: p.before, after: p.after, nodes: [], items: [], at: 0, mine: true}
+        self.parts := [*self.parts[:self.now], now]
+        self.offer()
+        self.choose(0)
+        if to < length(self.typed) { self.parts := [*self.parts, *self.parts_of(to, length(self.typed), now.before, UNKNOWN)] }
+        return true
+    }
+
+    # Fill the list of the part.
+    proc offer() {
+        alloc p := self.parts[self.now]
+        if length(p.items) > 0 { return none }
+        alloc before := self.now == 0 ? self.words.start : self.parts[self.now - 1].before
+        alloc after := self.now + 1 < length(self.parts) ? self.parts[self.now + 1].after : self.words.end
+        alloc had := {}
+        proc add(text, note, nodes) {
+            if text == "" or has_key(had, text) { return none }
+            had[text] := true
+            append(p.items, {text: text, note: note, nodes: nodes})
+            return none
+        }
+        # what is there stays the first
+        add(p.text, "", p.nodes)
+        alloc sound := self.sound(p.from, p.to)
+        if has_key(self.own.words, sound) {
+            alloc mine := self.own.words[sound]
+            for i in 0..length(mine) { add(mine[length(mine) - 1 - i], "", []) }
+        }
+        for nodes in self.choices(p.from, p.to, before, after) { add(list_join([n.text for n in nodes], ""), "", nodes) }
+        for [c, note] in [["f6", "hiragana"], ["f7", "katakana"], ["f8", "narrow"], ["f9", "wide"], ["f10", "Latin"]] { add(self.form(p, c), note, []) }
+        p.at := 0
+        return none
+    }
+
+    # --- words in a row ---
+
+    # All words that the characters from..to can be, after one of kind
+    # `before`: a list for each place, of those that end there. Each knows the
+    # cheapest way to it: {from, to, text, before, after, place, cost, total,
+    # last}.
+    proc ways(from, to, before, join) {
+        alloc words := self.words
+        alloc n := to - from
+        alloc ends := [[] for _ in 0..n + 1]
+        for i in 0..n {
+            # of the words that end here only the cheapest of each kind
+            # can be on the cheapest way
+            alloc lasts := {}
+            if i == 0 { lasts[before] := [0, none] }
+            for e in ends[i] {
+                if not has_key(lasts, e.before) or lasts[e.before][0] > e.total { lasts[e.before] := [e.total, e] }
+            }
+            alloc ways := [[k, *lasts[k]] for k in dict_keys(lasts)]
+            alloc known := {}
+            proc add(to, text, before, after, place, cost) {
+                if not has_key(known, after) {
+                    alloc best := none
+                    for [kind, total, node] in ways {
+                        alloc sum := total + words.between(int(kind), after)
+                        if best == none or sum < best[0] { best := [sum, node] }
+                    }
+                    known[after] := best
+                }
+                alloc [total, last] := known[after]
+                if i == 0 and place == 1 { cost += join }
+                append(ends[to - from], {
+                    from: from + i, to: to, text: text, before: before, after: after, place: place, cost: cost, total: total + cost, last: last
+                })
+                return none
+            }
+            alloc at := from + i
+            if self.letters[at] == 0 {
+                # a sign, which a sentence can begin or end at, or a digit
+                alloc cp := self.typed[at][0]
+                if cp < 128 { add(at + 1, utf8.char(cp), words.noun_before(), words.noun_after(), 0, 0) } else {
+                    alloc sign := cp == 0x3001 ? words.comma : (cp == 0x3002 ? words.stop : [words.start, words.end])
+                    add(at + 1, utf8.char(cp), sign[0], sign[1], SIGN, 0)
+                }
+                continue
+            }
+            for [k, where] in words.sounds_at(self.letters, at, to) {
+                alloc letters := self.letters[at:at + k]
+                alloc all := words.words_at(where)
+                alloc mine := k < 3 ? none : self.mine_at(letters)
+                alloc least := NEW + MINE
+                for [pair, cost, text] in all {
+                    alloc [b, a, place] := words.pair(pair)
+                    alloc t := words.text(text, letters)
+                    if cost < least { least := cost }
+                    if mine != none and t == mine {
+                        cost := all[0][1] - MINE
+                        mine := none
+                    }
+                    add(at + k, t, b, a, place, cost)
+                }
+                if mine != none { add(at + k, mine, words.noun_before(), words.noun_after(), 0, least - MINE) }
+            }
+            for k in 3..(to - at < WORD ? to - at : WORD) + 1 {
+                # words of the user's whose sound is none of ours
+                alloc letters := self.letters[at:at + k]
+                if 0 in letters { break }
+                alloc mine := self.mine_at(letters)
+                if mine == none { continue }
+                alloc new := true
+                for e in ends[i + k] {
+                    if e.from == at and e.text == mine { new := false }
+                }
+                if new { add(at + k, mine, words.noun_before(), words.noun_after(), 0, NEW) }
+            }
+            add(at + 1, kana([self.letters[at]], false), words.noun_before(), words.noun_after(), 1, UNKNOWN)
+        }
+        return ends
+    }
+    proc mine_at(letters) {
+        alloc sound := kana(letters, false)
+        if not has_key(self.own.words, sound) { return none }
+        alloc mine := self.own.words[sound]
+        return mine[length(mine) - 1]
+    }
+
+    # The cheapest rows of words for from..to between two others, each as a
+    # list of what ways() gives, the cheapest first. They are found from the
+    # end: what it costs to the start is known for each word.
+    proc choices(from, to, before, after) {
+        alloc words := self.words
+        alloc ends := self.ways(from, to, before, 0)
+        alloc queue := heap.make_heap(proc(a, b) { return a[0] - b[0] })
+        for e in ends[to - from] {
+            alloc cost := e.cost + words.between(e.before, after)
+            queue.push([e.total - e.cost + cost, cost, e, none])
+        }
+        alloc out := []
+        alloc had := {}
+        alloc steps := 0
+        loop queue.size() > 0 and length(out) < MANY and steps < TRIES {
+            steps += 1
+            alloc [_, cost, e, rest] := queue.pop()
+            if e.from == from {
+                alloc nodes := []
+                alloc at := [e, rest]
+                loop at != none {
+                    append(nodes, at[0])
+                    at := at[1]
+                }
+                alloc text := list_join([x.text for x in nodes], "")
+                if not has_key(had, text) {
+                    had[text] := true
+                    append(out, nodes)
+                }
+                continue
+            }
+            for d in ends[e.from - from] {
+                alloc sum := cost + d.cost + words.between(d.before, e.after)
+                queue.push([d.total - d.cost + sum, sum, d, [e, rest]])
+            }
+        }
+        return out
+    }
+}
