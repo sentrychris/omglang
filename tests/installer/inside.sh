@@ -16,5 +16,15 @@ until_said 'checkbox "Encrypt the files".*\[focused\]'
 say "installer: encryption"
 until_said 'type: erase sdb'
 say "installer: the last question"
-until_said '"OMG OS is installed"'
+# How long this takes is up to the disk, so it is told how far it is.
+far=; same=0
+until grep -q '"OMG OS is installed"' /tmp/said-installer; do
+    now=$(sed -n 's/.*progressbar "Installing" = //p' /tmp/said-installer)
+    same=$((same + 1))
+    [ "$now" = "$far" ] || { say "installer: $now"; same=0; }
+    far=$now
+    # A minute without a step: what does the window show?
+    [ $same != 120 ] || while IFS= read -r line; do echo "look: $line" > /dev/kmsg; done < /tmp/said-installer
+    sleep 0.5
+done
 say "installer: installed"
