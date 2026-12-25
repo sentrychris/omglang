@@ -1,0 +1,415 @@
+# tools/os/kernel/threads.omg
+#
+# Threads of programs (raw-mode x86-64).
+#
+# A program starts out with one thread, and its object (proc.omg) stands for both.
+# A further thread, made by clone, has an object of its own with a task, a PID, and
+# what a thread does not share: its buffer, its registers, the signals that it
+# holds back, its users. P_LEAD leads from every object to the first one, and
+# P_NEXT_THREAD from that one to the others. Only the first is in proc_list, so
+# whoever looks for programs finds each of them once.
+#
+# What threads share is in one of these places:
+#
+#   * in the first object: descriptors (fd_entry), children, alarms, whether the
+#     program is stopped or about to end;
+#   * in the page behind P_SIGNALS, which all have: handlers, and the signals that
+#     are for the program and not for one thread;
+#   * in every object, because it is read often and seldom changed: the directory,
+#     umask, group, session, terminal. prog_put changes all of them.
+#
+# The first thread always ends last. If the program goes on without it, it waits in
+# the kernel (P_LEFT). So a program has its object, its task and its memory until
+# the very end.
+
+# The program's own PID, which getpid returns, and which others know it by.
+proc prog_pid(p) {
+    return __peek64(__peek64(p + P_LEAD) + P_PID)
+}
+
+proc prog_has_threads(p) {
+    return __peek64(__peek64(p + P_LEAD) + P_THREADS) > 1
+}
+
+# The directory of the program. A call of this thread may have another one for a
+# moment (at_call).
+proc prog_dir(p) {
+    if __peek64(p + P_HOME) != 0 {
+        return __peek64(p + P_HOME) - 1
+    }
+    return __peek64(p + P_CWD)
+}
+
+# The directory that a path means something in, for the call that is being made.
+# Another thread can go to a different one at any moment. So where there are threads,
+# the call keeps the one that it began with (dir_let_go).
+proc dir_keep(p) {
+    if __peek64(p + P_HOME) != 0 or prog_has_threads(p) == 0 {
+        return __peek64(p + P_CWD)
+    }
+    fs_enter()
+    alloc flags := hal_irq_save()
+    alloc dir := __peek64(p + P_CWD)
+    __poke64(p + P_HOME, dir + 1)
+    __poke64(p + P_DIR_KEPT, dir + 1)
+    hal_irq_restore(flags)
+    fs_hold(dir)
+    fs_leave()
+    return dir
+}
+
+proc dir_let_go(p) {
+    if __peek64(p + P_DIR_KEPT) == 0 {
+        return 0
+    }
+    alloc dir := __peek64(p + P_DIR_KEPT) - 1
+    alloc flags := hal_irq_save()
+    __poke64(p + P_CWD, prog_dir(p))
+    __poke64(p + P_HOME, 0)
+    __poke64(p + P_DIR_KEPT, 0)
+    hal_irq_restore(flags)
+    return fs_unhold(dir)
+}
+
+# Change what every thread has a copy of.
+proc prog_put(p, field, value) {
+    alloc flags := hal_irq_save()
+    alloc t := __peek64(p + P_LEAD)
+    loop t != 0 {
+        if field == P_CWD and __peek64(t + P_HOME) != 0 {
+            __poke64(t + P_HOME, value + 1)
+        } else {
+            __poke64(t + field, value)
+        }
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# The thread with this PID, or 0. Interrupts are off.
+proc thread_find(pid) {
+    alloc p := proc_list
+    loop p != 0 {
+        alloc t := p
+        loop t != 0 {
+            if __peek64(t + P_PID) == pid {
+                return t
+            }
+            t := __peek64(t + P_NEXT_THREAD)
+        }
+        p := __peek64(p + P_NEXT)
+    }
+    return 0
+}
+
+# Ticks of the whole program: in itself, or for 0 in the kernel for it.
+proc proc_ticks(p, user) {
+    alloc flags := hal_irq_save()
+    alloc t := __peek64(p + P_LEAD)
+    alloc n := __peek64(t + P_GONE_SYSTEM)
+    if user != 0 { n := __peek64(t + P_GONE_USER) }
+    if __peek64(t + P_STATE) == P_ENDED {
+        n := __peek64(t + P_SYSTEM)
+        if user != 0 { n := __peek64(t + P_USER) }
+        t := 0
+    }
+    loop t != 0 {
+        n += thread_ticks(t, user)
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    hal_irq_restore(flags)
+    return n
+}
+
+proc thread_ticks(t, user) {
+    alloc s := sched_slot_ptr(__peek64(t + P_SLOT))
+    if user != 0 {
+        return __peek64(s + TASK_USER)
+    }
+    return __peek64(s + TASK_TICKS) - __peek64(s + TASK_USER)
+}
+
+# === A New Thread ===========================================================
+
+alloc CLONE_FS         := 0x200
+alloc CLONE_FILES      := 0x400
+alloc CLONE_SIGHAND    := 0x800
+alloc CLONE_THREAD     := 0x10000
+alloc CLONE_SYSVSEM    := 0x40000
+alloc CLONE_SETTLS     := 0x80000
+alloc CLONE_PARENT_TID := 0x100000
+alloc CLONE_DETACHED   := 0x400000        # has had no meaning for long
+alloc CLONE_SHARES     := 0x10F00         # with these it is a thread
+
+# clone, for a thread: it goes on where the caller is, but on the stack `stack`,
+# and finds that the call returned 0. `tls` is what it has in the register fs.
+# `uparent` and `uchild` are where its PID goes, if `how` says so.
+proc thread_new(p, frame, how, stack, uparent, uchild, tls) {
+    alloc known := 255 | CLONE_SHARES | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_TID | CLONE_CLEARTID | CLONE_SETTID | CLONE_DETACHED
+    if (how & CLONE_SHARES) != CLONE_SHARES or (how & (-1 ^ known)) != 0 {
+        return 0 - EINVAL
+    }
+    if (how & CLONE_SETTLS) != 0 and (tls < 0 or tls >= USER_END) {
+        return 0 - EPERM
+    }
+    alloc t := kcalloc(P_SIZE)
+    if t == 0 {
+        return 0 - ENOMEM
+    }
+    alloc lead := __peek64(p + P_LEAD)
+    alloc space := __peek64(p + P_AS)
+    __poke64(t + P_LEAD, lead)
+    __poke64(t + P_PATH, __peek64(p + P_PATH))
+    __poke64(t + P_SIGNALS, __peek64(p + P_SIGNALS))
+    __poke64(t + P_AS, space)
+    __poke64(t + P_BUF, pmm_alloc_page())
+    __poke64(t + P_FX, pmm_alloc_page())
+    __poke64(t + P_ABOUT, kcalloc(ABOUTS_SIZE))
+    __poke64(t + P_SLOT, -1)
+    alloc task := 0
+    if __peek64(t + P_BUF) != 0 and __peek64(t + P_FX) != 0 and __peek64(t + P_ABOUT) != 0 {
+        task := proc_take_task(t, sched_slot_ptr(sched_self()) + TASK_NAME)
+    }
+    if task == 0 {
+        thread_discard(t)
+        return 0 - EAGAIN
+    }
+    __memcpy(task, frame, IFRAME_SIZE)
+    __poke64(task + IFRAME_RAX, 0)
+    if stack != 0 { __poke64(task + IFRAME_RSP, stack) }
+    if (how & CLONE_SETTLS) == 0 { tls := __peek64(sched_slot_ptr(sched_self()) + TASK_FS) }
+    __poke64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_FS, tls)
+    cpu_fxsave(__peek64(t + P_FX))
+
+    # Both know the PID before the thread runs.
+    alloc pid := sched_new_pid()
+    __poke64(t + P_PID, pid)
+    if (how & CLONE_CLEARTID) != 0 { __poke64(t + P_CLEAR_TID, uchild) }
+    alloc buf := __peek64(p + P_BUF)
+    __poke32(buf, pid)
+    if (how & CLONE_PARENT_TID) != 0 { copy_to_user(space, uparent, buf, 4) }
+    if (how & CLONE_SETTID) != 0 { copy_to_user(space, uchild, buf, 4) }
+    maps_threads(space)
+
+    alloc flags := hal_irq_save()
+    if __peek64(p + P_KILL) != 0 {
+        hal_irq_restore(flags)
+        thread_discard(t)
+        return 0 - EAGAIN                       # it does not get to see this
+    }
+    __poke64(t + P_CWD, prog_dir(p))
+    __poke64(t + P_UMASK, __peek64(p + P_UMASK))
+    __poke64(t + P_GROUP, __peek64(p + P_GROUP))
+    __poke64(t + P_SESSION, __peek64(p + P_SESSION))
+    __poke64(t + P_TTY, __peek64(p + P_TTY))
+    __poke64(t + P_BLOCKED, __peek64(p + P_BLOCKED))
+    user_copy(t, p)
+    __poke64(t + P_STATE, P_RUNNING)
+    __poke64(t + P_START, pit_ticks)
+    __poke64(t + P_NEXT_THREAD, __peek64(lead + P_NEXT_THREAD))
+    __poke64(lead + P_NEXT_THREAD, t)
+    __poke64(lead + P_THREADS, __peek64(lead + P_THREADS) + 1)
+    __poke64(lead + P_ACTIVE, __peek64(lead + P_ACTIVE) + 1)
+    sched_start_as(__peek64(t + P_SLOT), pid)
+    hal_irq_restore(flags)
+    return pid
+}
+
+# Undo what thread_new has made, for a thread that never ran.
+proc thread_discard(t) {
+    if __peek64(t + P_SLOT) >= 0 {
+        __poke64(sched_slot_ptr(__peek64(t + P_SLOT)) + TASK_STATE, TASK_FREE)
+    }
+    return thread_free(t)
+}
+
+proc thread_free(t) {
+    if __peek64(t + P_BUF) != 0 { pmm_free_page(__peek64(t + P_BUF)) }
+    if __peek64(t + P_FX) != 0 { pmm_free_page(__peek64(t + P_FX)) }
+    kfree(__peek64(t + P_ABOUT))
+    return kfree(t)
+}
+
+# === The End of a Thread ====================================================
+
+# The whole program is to end, and `status` is what its parent will see. The other
+# threads end the next time they would run in ring 3.
+proc prog_end(p, status) {
+    alloc flags := hal_irq_save()
+    alloc lead := __peek64(p + P_LEAD)
+    if __peek64(lead + P_ENDING) == 0 { __poke64(lead + P_ENDING, status + 1) }
+    threads_kill(p, SIGKILL)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# All threads of the program but `p` are to end. Interrupts are off.
+proc threads_kill(p, sig) {
+    alloc t := __peek64(p + P_LEAD)
+    loop t != 0 {
+        if t != p {
+            if __peek64(t + P_KILL) == 0 { __poke64(t + P_KILL, sig) }
+            sched_wake_slot(__peek64(t + P_SLOT))
+        }
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    return 0
+}
+
+alloc LEFT_WAITS       := 1               # P_LEFT: it waits in thread_exit
+alloc LEFT_BROKEN      := 2               # its task is gone, after a fault in the kernel
+
+# The current thread ends, and with the last one the program, which then has the
+# status of that one. Runs on its own kernel stack; does not return.
+proc thread_exit(status) {
+    hal_irq_off()
+    alloc p := proc_current()
+    alloc lead := __peek64(p + P_LEAD)
+    alloc active := __peek64(lead + P_ACTIVE) - 1
+    __poke64(lead + P_ACTIVE, active)
+    if active == 0 and __peek64(lead + P_ENDING) == 0 { __poke64(lead + P_ENDING, status + 1) }
+    hal_irq_on()
+    files_let_go(p)
+    dir_let_go(p)
+    thread_says_so(p)
+    if lead != p {
+        return thread_leave(p)
+    }
+    alloc flags := hal_irq_save()
+    __poke64(p + P_LEFT, LEFT_WAITS)
+    sched_wake(p)
+    signals_pass_on(p)
+    loop __peek64(p + P_THREADS) > 1 and proc_current() == p {
+        sched_wait(p, -1)
+    }
+    alloc me := proc_current()
+    hal_irq_restore(flags)
+    if me != p {
+        return thread_leave(me)                 # another thread is the program now: threads_end
+    }
+    return proc_finish(p, __peek64(p + P_ENDING) - 1)
+}
+
+# What a thread leaves to the others. Its locks first: whoever waits for one is to
+# learn that nobody has it. Then the word that pthread_join looks at.
+proc thread_says_so(p) {
+    if __peek64(p + P_ROBUST) != 0 { robust_give_back(p) }
+    alloc at := __peek64(p + P_CLEAR_TID)
+    __poke64(p + P_CLEAR_TID, 0)
+    if at == 0 {
+        return 0
+    }
+    alloc space := __peek64(p + P_AS)
+    if prog_has_threads(p) == 0 and __peek64(space + AS_USERS) == 1 {
+        return 0
+    }
+    __poke32(__peek64(p + P_BUF), 0)
+    if copy_to_user(space, at, __peek64(p + P_BUF), 4) != 0 { futex_wake(p, at, 1, -1) }
+    return 0
+}
+
+# Take a thread out of the list of its program.
+proc thread_forget(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc t := lead
+    loop __peek64(t + P_NEXT_THREAD) != p {
+        t := __peek64(t + P_NEXT_THREAD)
+    }
+    __poke64(t + P_NEXT_THREAD, __peek64(p + P_NEXT_THREAD))
+    __poke64(lead + P_THREADS, __peek64(lead + P_THREADS) - 1)
+    return 0
+}
+
+# A thread that is not the first one is gone after this.
+proc thread_leave(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc s := sched_slot_ptr(sched_self())
+    hal_irq_off()
+    __poke64(s + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
+    __write_cr3(virt_to_phys(vmm_kernel_pml4))
+    __poke64(s + TASK_FX, 0)
+    __poke64(lead + P_GONE_USER, __peek64(lead + P_GONE_USER) + thread_ticks(p, 1))
+    __poke64(lead + P_GONE_SYSTEM, __peek64(lead + P_GONE_SYSTEM) + thread_ticks(p, 0))
+    thread_forget(p)
+    __poke64(s + TASK_PROC, 0)
+    __poke64(s + TASK_STATE, TASK_DEAD)
+    thread_free(p)
+    if __peek64(lead + P_LEFT) == LEFT_BROKEN and __peek64(lead + P_THREADS) == 1 {
+        proc_ended(lead, SIGSEGV)
+    } else {
+        signals_pass_on(lead)
+        sched_wake(lead)
+    }
+    loop 1 {
+        __yield()
+    }
+    return 0
+}
+
+# === execve =================================================================
+
+# Another program is about to take the place of this one: end all threads but the
+# current one. Returns the object of the program, which the current task has from
+# then on, whichever thread it was. 0 when the program ends for another reason.
+proc threads_end(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    if __peek64(lead + P_THREADS) == 1 {
+        return p
+    }
+    alloc flags := hal_irq_save()
+    if __peek64(p + P_KILL) != 0 {
+        hal_irq_restore(flags)
+        return 0                                # another thread was first
+    }
+    threads_kill(p, SIGKILL)
+    if p != lead {
+        loop __peek64(lead + P_THREADS) > 2 or __peek64(lead + P_LEFT) == 0 {
+            sched_wait(lead, -1)
+        }
+        thread_becomes(p, lead)
+    }
+    loop __peek64(lead + P_THREADS) > 1 {
+        sched_wait(lead, -1)
+    }
+    hal_irq_restore(flags)
+    return lead
+}
+
+# The task of thread `p` and that of the first thread, which waits in thread_exit,
+# change places. The first one's then ends as the thread that p was. What a task is
+# using goes with it. Interrupts are off.
+proc thread_becomes(p, lead) {
+    alloc mine := sched_slot_ptr(__peek64(p + P_SLOT))
+    alloc other := sched_slot_ptr(__peek64(lead + P_SLOT))
+    threads_swap(p, lead, P_SLOT)
+    threads_swap(p, lead, P_BUF)
+    threads_swap(p, lead, P_FX)
+    threads_swap(p, lead, P_ABOUT)
+    threads_swap(p, lead, P_PENDING)
+    threads_swap(p, lead, P_CWD)
+    threads_swap(p, lead, P_HOME)
+    threads_swap(p, lead, P_DIR_KEPT)
+    alloc i := 0
+    loop i < HELD_MAX {
+        threads_swap(p, lead, P_HELD + i * 8)
+        i += 1
+    }
+    __poke64(lead + P_BLOCKED, __peek64(p + P_BLOCKED))
+    user_copy(lead, p)
+    __poke64(mine + TASK_PROC, lead)
+    __poke64(other + TASK_PROC, p)
+    __poke64(mine + TASK_PID, __peek64(lead + P_PID))
+    __poke64(other + TASK_PID, __peek64(p + P_PID))
+    __poke64(lead + P_LEFT, 0)
+    __poke64(lead + P_KILL, __peek64(p + P_KILL))
+    __poke64(p + P_KILL, SIGKILL)
+    return sched_wake(lead)
+}
+
+proc threads_swap(p, q, field) {
+    alloc was := __peek64(p + field)
+    __poke64(p + field, __peek64(q + field))
+    __poke64(q + field, was)
+    return 0
+}

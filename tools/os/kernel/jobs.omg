@@ -23,11 +23,19 @@ alloc NEWS_CONTINUED   := 2
 # Stop the program that is about to run. 0 when the signal has no effect on it:
 # one from a terminal does not stop programs that no shell looks after.
 proc proc_stop(p, sig) {
-    if __peek64(p + P_PID) == PID_INIT or (sig != SIGSTOP and group_is_alone(__peek64(p + P_GROUP)) != 0) {
+    if prog_pid(p) == PID_INIT or (sig != SIGSTOP and group_is_alone(__peek64(p + P_GROUP)) != 0) {
         return 0
     }
+    p := __peek64(p + P_LEAD)
     __poke64(p + P_STOPPED, sig)
     __poke64(p + P_NEWS, NEWS_STOPPED)
+    # Threads that wait in a system call go on doing that. The others come by
+    # proc_on_return, at the latest with the next tick.
+    alloc t := p
+    loop t != 0 {
+        sched_poke(__peek64(t + P_SLOT))
+        t := __peek64(t + P_NEXT_THREAD)
+    }
     parent_hears(p, 5, sig)                     # CLD_STOPPED
     return 1
 }
@@ -38,7 +46,11 @@ proc proc_continue(p) {
     }
     __poke64(p + P_STOPPED, 0)
     __poke64(p + P_NEWS, NEWS_CONTINUED)
-    sched_wake_slot(__peek64(p + P_SLOT))
+    alloc t := p
+    loop t != 0 {
+        if task_is_stopped(sched_slot_ptr(__peek64(t + P_SLOT))) != 0 { sched_wake_slot(__peek64(t + P_SLOT)) }
+        t := __peek64(t + P_NEXT_THREAD)
+    }
     return parent_hears(p, 6, SIGCONT)          # CLD_CONTINUED
 }
 
@@ -69,7 +81,7 @@ proc proc_stand_still(frame) {
 # Whether a call with this `pid` is about the program c: one program, a group for
 # a negative one, the caller's group for 0, and any for -1.
 proc wait_is_for(p, c, pid) {
-    if __peek64(c + P_PARENT) != p {
+    if __peek64(c + P_PARENT) != __peek64(p + P_LEAD) {
         return 0
     }
     if pid > 0 {
@@ -129,6 +141,7 @@ proc wait_take(p, c) {
         __poke64(c + P_NEWS, 0)
         return 0
     }
+    p := __peek64(p + P_LEAD)
     __poke64(c + P_PARENT, 0)
     __poke64(p + P_CHILD_USER, __peek64(p + P_CHILD_USER) + __peek64(c + P_USER) + __peek64(c + P_CHILD_USER))
     __poke64(p + P_CHILD_SYSTEM, __peek64(p + P_CHILD_SYSTEM) + __peek64(c + P_SYSTEM) + __peek64(c + P_CHILD_SYSTEM))
@@ -137,15 +150,8 @@ proc wait_take(p, c) {
 
 # The time that a child has used, with interrupts off.
 proc wait_usage(c, at) {
-    alloc user := __peek64(c + P_USER)
-    alloc system := __peek64(c + P_SYSTEM)
-    if __peek64(c + P_STATE) != P_ENDED {
-        alloc s := sched_slot_ptr(__peek64(c + P_SLOT))
-        user := __peek64(s + TASK_USER)
-        system := __peek64(s + TASK_TICKS) - user
-    }
-    __poke64(at, user + __peek64(c + P_CHILD_USER))
-    __poke64(at + 8, system + __peek64(c + P_CHILD_SYSTEM))
+    __poke64(at, proc_ticks(c, 1) + __peek64(c + P_CHILD_USER))
+    __poke64(at + 8, proc_ticks(c, 0) + __peek64(c + P_CHILD_SYSTEM))
     return 0
 }
 
@@ -248,7 +254,7 @@ proc sys_waitid(p, which, id, uinfo, options, uusage) {
 proc sys_getppid(p) {
     alloc pid := 0                              # the kernel started it, or it has ended
     alloc flags := hal_irq_save()
-    alloc parent := __peek64(p + P_PARENT)
+    alloc parent := __peek64(__peek64(p + P_LEAD) + P_PARENT)
     if parent != 0 { pid := __peek64(parent + P_PID) }
     hal_irq_restore(flags)
     return pid
@@ -258,7 +264,7 @@ proc sys_getppid(p) {
 proc proc_or_self(p, pid) {
     pid := (pid << 32) >> 32
     if pid == 0 {
-        return p
+        return __peek64(p + P_LEAD)
     }
     return proc_find(pid)
 }
@@ -271,6 +277,7 @@ proc sys_setpgid(p, pid, group) {
 }
 
 proc group_set(p, pid, group) {
+    p := __peek64(p + P_LEAD)
     alloc q := proc_or_self(p, pid)
     if q == 0 {
         return 0 - ESRCH
@@ -289,8 +296,7 @@ proc group_set(p, pid, group) {
     if group != __peek64(q + P_PID) and group_in_session(group, __peek64(q + P_SESSION)) == 0 {
         return 0 - EPERM
     }
-    __poke64(q + P_GROUP, group)
-    return 0
+    return prog_put(q, P_GROUP, group)
 }
 
 proc group_in_session(group, session) {
@@ -316,13 +322,13 @@ proc sys_getpgid(p, pid, field) {
 
 # A session of its own, with no terminal.
 proc sys_setsid(p) {
-    alloc pid := __peek64(p + P_PID)
+    alloc pid := prog_pid(p)
     if __peek64(p + P_GROUP) == pid {
         return 0 - EPERM
     }
-    __poke64(p + P_GROUP, pid)
-    __poke64(p + P_SESSION, pid)
-    __poke64(p + P_TTY, 0)
+    prog_put(p, P_GROUP, pid)
+    prog_put(p, P_SESSION, pid)
+    prog_put(p, P_TTY, 0)
     return pid
 }
 
@@ -384,7 +390,7 @@ proc tty_ask(p, group, sig) {
     if group == 0 or group == __peek64(p + P_GROUP) {
         return 0
     }
-    if ((__peek64(p + P_IGNORED) | __peek64(p + P_BLOCKED)) & sig_bit(sig)) != 0 {
+    if ((ignored_by(p) | __peek64(p + P_BLOCKED)) & sig_bit(sig)) != 0 {
         if sig == SIGTTIN {
             return 0 - EIO
         }

@@ -1,0 +1,733 @@
+;;;omg
+# Threads: starting and ending them, the locks that they wait on (futex), and what
+# they share. tests/os-boot.sh runs this on OMG-OS and on Linux: both must print the
+# same. Only the first thread prints, because lines are put together in one place.
+#
+#   uthreads         all of it
+#   uthreads who     says whether it is the first thread of its program (for execve)
+
+alloc THREAD := 0x3D0F00                # what pthread_create asks for, without SETTID
+alloc PAGE := 4096
+alloc STACK := 0x10000
+alloc MOST := 32                        # threads at a time
+
+alloc code := 0                         # a page of machine code, and the procs in it:
+alloc spawn := 0
+alloc cas_at := 0
+alloc add_at := 0
+alloc own := 0
+alloc set_x := 0
+alloc get_x := 0
+alloc load_from := 0
+alloc give_back := 0
+alloc noted := 0
+alloc stacks := 0
+alloc tids := 0                         # one word for each thread: its PID until it has ended
+alloc tls := 0                          # 64 bytes for each
+alloc room := 0
+alloc lock := 0                         # words that threads wait on
+alloc gate := 0
+alloc count := 0
+alloc total := 0
+alloc results := 0                      # 8 bytes for each thread
+alloc path := 0
+
+proc call(nr, a, b, c, d) {
+    return __syscall(nr, a, b, c, d, 0, 0)
+}
+
+proc put_code(at, digits) {
+    alloc p := text(digits)
+    alloc i := 0
+    alloc v := 0
+    loop __peek8(p) != 0 {
+        alloc c := __peek8(p)
+        if c != 32 {
+            c := c - 48
+            if c > 9 { c := c - 39 }
+            v := (v << 4 | c) & 255
+            i := i + 1
+            if i % 2 == 0 { __poke8(code + at + i // 2 - 1, v) }
+        }
+        p := p + 1
+    }
+    return code + at
+}
+
+proc setup() {
+    code := __syscall(9, 0, PAGE, 3, 34, -1, 0)
+    # The five arguments of clone from the stack; the new thread finds on its own
+    # stack the address of a proc and what that gets, and ends with its result.
+    spawn := put_code(0, "488b7c2428 488b742420 488b542418 4c8b542410 4c8b442408 b838000000 0f05 4885c0 7401 c3 58 ffd0 89c7 b83c000000 0f05")
+    cas_at := put_code(96, "488b4c2418 488b442410 488b542408 f00fb111 c3")
+    add_at := put_code(128, "488b4c2410 488b442408 f00fc101 c3")
+    own := put_code(160, "64488b042500000000 c3")       # mov rax, fs:[0]; ret
+    set_x := put_code(192, "66480f6e442408 c3")
+    get_x := put_code(208, "66480f7ec0 c3")
+    load_from := put_code(224, "488b442408 488b00 c3")
+    give_back := put_code(256, "b80f000000 0f05")
+    noted := put_code(288, "57 56 52 48b80000000000000000 ffd0 4883c418 c3")
+    __poke64(code + 288 + 5, note)
+    call(10, code, PAGE, 5, 0)
+    stacks := __syscall(9, 0, STACK * MOST, 3, 34, -1, 0)
+    room := __syscall(9, 0, 0x10000, 3, 33, -1, 0)      # children see this too
+    tids := room
+    tls := room + 0x1000
+    results := room + 0x2000
+    lock := room + 0x3000
+    gate := room + 0x3040
+    count := room + 0x3080
+    total := room + 0x30C0
+    return 0
+}
+
+proc cas(at, old, new) { return __icall3(cas_at, at, old, new) & 0xFFFFFFFF }
+proc add(at, n) { return __icall2(add_at, at, n) & 0xFFFFFFFF }
+# The whole program ends, and not only this thread.
+proc quit_all(code) { return call(231, code, 0, 0, 0) }
+
+proc my_tid() { return call(186, 0, 0, 0, 0) }
+
+proc start_as(how, slot, what, arg) {
+    alloc top := stacks + (slot + 1) * STACK - 64
+    __poke64(top, what)
+    __poke64(top + 8, arg)
+    __poke64(tls + slot * 64, tls + slot * 64)
+    return __icall5(spawn, how, top, tids + slot * 4, tids + slot * 4, tls + slot * 64)
+}
+
+proc start(slot, what, arg) { return start_as(THREAD, slot, what, arg) }
+
+proc futex(at, op, value, time) { return __syscall(202, at, op, value, time, 0, 0) }
+
+# Until the thread has ended.
+proc join(slot) {
+    loop 1 {
+        alloc tid := __peek32(tids + slot * 4)
+        if tid == 0 { return 0 }
+        futex(tids + slot * 4, 0, tid, 0)
+    }
+    return 0
+}
+
+# The simplest lock with a futex: 0 is free, 1 taken, 2 taken and somebody waits.
+proc take(at) {
+    alloc c := cas(at, 0, 1)
+    if c == 0 { return 0 }
+    loop 1 {
+        if c == 2 or cas(at, 1, 2) != 0 { futex(at, 0, 2, 0) }
+        c := cas(at, 0, 2)
+        if c == 0 { return 0 }
+    }
+    return 0
+}
+
+proc give(at) {
+    if add(at, -1) != 1 {
+        __poke32(at, 0)
+        futex(at, 1, 1, 0)
+    }
+    return 0
+}
+
+# Wait until the word has this value; the other side calls tell.
+proc until(at, value) {
+    loop 1 {
+        alloc now := __peek32(at)
+        if now == value { return 0 }
+        futex(at, 0, now, 0)
+    }
+    return 0
+}
+
+proc tell(at, value) {
+    __poke32(at, value)
+    return futex(at, 1, 0x7FFFFFFF, 0)
+}
+
+# Until n threads sleep in the kernel is not to be seen from here. This is long enough.
+proc settle() { return sleep(60) }
+
+proc clean() {
+    __memset(lock, 0, 0x400)
+    __memset(results, 0, 0x800)
+    return 0
+}
+
+# === One After the Other ====================================================
+
+proc first_thread(arg) {
+    __poke64(results, arg)
+    __poke64(results + 8, my_pid())
+    __poke64(results + 16, my_tid())
+    __poke64(results + 24, __icall0(own))
+    __icall1(set_x, 77)
+    tell(gate, 1)
+    until(gate, 2)
+    __poke64(results + 32, __icall0(get_x))
+    return 0
+}
+
+proc own_nothing(arg) { return 0 }
+
+proc test_start() {
+    clean()
+    got("this is the first thread", my_tid() == my_pid())
+    alloc tid := start(0, first_thread, 4711)
+    got("a thread starts", tid > 0)
+    got("its number is where it was asked for", __peek32(tids) == tid)
+    until(gate, 1)
+    __icall1(set_x, 88)
+    tell(gate, 2)
+    join(0)
+    got("it got", __peek64(results))
+    got("it is in the same program", __peek64(results + 8) == my_pid())
+    got("with a number of its own", __peek64(results + 16) == tid)
+    got("which is not that of the program", tid != my_pid())
+    got("it has its own place for data", __peek64(results + 24) == tls)
+    got("and its own numbers", __peek64(results + 32))
+    got("as this one", __icall0(get_x))
+    got("the word is 0 when it has ended", __peek32(tids))
+    sleep(20)
+    got("nobody has its number then", call(234, my_pid(), tid, 0, 0))
+    got("it is no child", wait_for(-1, 0))
+    got("threads share handlers", start_as(THREAD ^ 0x800, 0, first_thread, 0))
+    got("and handlers need the same memory", start_as(0x800, 0, first_thread, 0))
+    alloc top := stacks + STACK - 64
+    __poke64(top, own_nothing)
+    __poke32(tids, 1)
+    got("the word does not have to be there", __icall5(spawn, THREAD, top, 8, tids, 0) > 0)
+    join(0)
+    return 0
+}
+
+proc counts(times) {
+    loop times > 0 {
+        take(lock)
+        __poke64(total, __peek64(total) + 1)
+        give(lock)
+        times := times - 1
+    }
+    add(count, 1)
+    return 0
+}
+
+proc test_locks() {
+    clean()
+    alloc i := 0
+    loop i < 8 {
+        start(i, counts, 1500)
+        i := i + 1
+    }
+    counts(1500)
+    i := 0
+    loop i < 8 {
+        join(i)
+        i := i + 1
+    }
+    got("nine threads that count together", __peek64(total))
+    got("and all came to the end", __peek32(count))
+    got("the lock is free", __peek32(lock))
+    # Threads that come and go.
+    clean()
+    i := 0
+    loop i < 200 {
+        join(i % 4)
+        if start(i % 4, counts, 3) < 0 { got("not started", i) }
+        i := i + 1
+    }
+    i := 0
+    loop i < 4 {
+        join(i)
+        i := i + 1
+    }
+    got("two hundred, four at a time", __peek64(total))
+    return 0
+}
+
+# === futex ==================================================================
+
+proc time_at(ms) {
+    __poke64(mem + 300, ms // 1000)
+    __poke64(mem + 308, ms % 1000 * 1000000)
+    return mem + 300
+}
+
+proc sleeper(slot) {
+    __poke64(results + slot * 8, __syscall(202, gate, 9, 0, 0, 0, 1 << (slot % 2)))
+    add(count, 1)
+    return 0
+}
+
+proc sleepers(n) {
+    clean()
+    alloc i := 0
+    loop i < n {
+        start(i, sleeper, i)
+        i := i + 1
+    }
+    return settle()
+}
+
+proc joined(n) {
+    alloc i := 0
+    loop i < n {
+        join(i)
+        i := i + 1
+    }
+    return 0
+}
+
+proc passes_on(slot) {
+    __poke64(results + slot * 8, __syscall(202, gate, 0, 0, 0, 0, 0))
+    add(count, 1)
+    futex(lock, 1, 1, 0)
+    return 0
+}
+
+proc test_futex() {
+    clean()
+    __poke32(gate, 5)
+    got("the word is something else", futex(gate, 0, 4, 0))
+    got("nobody comes", futex(gate, 0, 5, time_at(30)))
+    got("nobody comes, for ever is too long", futex(gate, 128, 5, time_at(1)))
+    got("no time at all", futex(gate, 0, 5, time_at(0)))
+    call(228, 1, mem + 300, 0, 0)
+    got("until a time that is over", __syscall(202, gate, 9, 5, mem + 300, 0, -1))
+    call(228, 0, mem + 300, 0, 0)
+    got("on the clock of the wall", __syscall(202, gate, 9 | 256, 5, mem + 300, 0, -1))
+    __poke64(mem + 308, 1000000000)
+    got("no such time", futex(gate, 0, 5, mem + 300))
+    got("no bits", __syscall(202, gate, 9, 5, 0, 0, 0))
+    got("not a word", futex(gate + 2, 0, 5, 0))
+    got("not there", futex(0x5000, 0, 5, 0))
+    got("nobody sleeps where nothing is", futex(0x5000, 129, 1, 0))
+    got("no such call", futex(gate, 77, 1, 0))
+    got("nobody to wake", futex(gate, 1, 1, 0))
+
+    sleepers(6)
+    got("wake one", futex(gate, 1, 1, 0))
+    got("wake those with a bit", __syscall(202, gate, 10, 99, 0, 0, 2) + __peek32(count) * 0 >= 2)
+    got("wake the rest", futex(gate, 1, 99, 0) >= 2)
+    joined(6)
+    got("all woke", __peek32(count))
+    got("the sixth got", __peek64(results + 40))
+
+    # A condition: one wakes, the others wait for the lock then.
+    clean()
+    alloc i := 0
+    loop i < 5 {
+        start(i, passes_on, i)
+        i := i + 1
+    }
+    settle()
+    got("the word has changed", __syscall(202, gate, 4, 1, 99, lock, 1))
+    got("wake one and move the others", __syscall(202, gate, 4, 1, 99, lock, 0))
+    got("nobody is left", futex(gate, 1, 99, 0))
+    joined(5)
+    got("one woke the next", __peek32(count))
+
+    sleepers(3)
+    __poke32(lock, 7)
+    # lock := lock + 5, then wake 2 at gate, and if lock was above 6, 1 at lock
+    got("change one and wake", __syscall(202, gate, 5, 2, 1, lock, 1 << 28 | 4 << 24 | 5 << 12 | 6))
+    got("it was changed", __peek32(lock))
+    got("the last", futex(gate, 1, 9, 0))
+    joined(3)
+
+    # Two programs, in memory that they share.
+    clean()
+    alloc pid := new_child()
+    if pid == 0 {
+        until(gate, 1)
+        tell(gate, 2)
+        quit(3)
+    }
+    settle()
+    got("wake another program", tell(gate, 1))
+    until(gate, 2)
+    ended("and it ends", pid)
+    return 0
+}
+
+# === The End ================================================================
+
+proc for_ever(arg) {
+    loop 1 { futex(gate, 0, 0, 0) }
+    return 0
+}
+
+proc spins(arg) {
+    loop 1 { add(total, 1) }
+    return 0
+}
+
+proc quits(arg) {
+    settle()
+    return quit_all(arg)
+}
+
+proc late(arg) {
+    settle()
+    __poke64(results, my_pid() == arg)
+    __poke64(results + 8, my_tid() == my_pid())
+    return 9
+}
+
+proc faults(arg) {
+    __icall1(load_from, 0x5000)
+    return 0
+}
+
+proc execs(arg) {
+    alloc args := mem + 0x4000
+    __poke64(args, path)
+    __poke64(args + 8, text("who"))
+    __poke64(args + 16, 0)
+    __poke64(args + 24, 0)
+    __poke32(gate, call(59, path, args, args + 24, 0))
+    return 0
+}
+
+proc forks(arg) {
+    alloc pid := new_child()
+    if pid == 0 {
+        if my_tid() != my_pid() or my_pid() == arg { quit(1) }
+        quit(44)
+    }
+    __poke64(results, pid)
+    tell(gate, 1)
+    return 0
+}
+
+proc holds(slot) {
+    alloc head := room + 0x4000 + slot * 256
+    __poke64(head, head + 64)                   # the list: one lock, then the head again
+    __poke64(head + 8, 16)
+    __poke64(head + 16, 0)
+    __poke64(head + 64, head)
+    __poke32(head + 80, my_tid())
+    __poke64(results + slot * 8, call(273, head, 24, 0, 0))
+    tell(gate, 1)
+    settle()
+    return 0
+}
+
+proc test_end() {
+    clean()
+    alloc pid := new_child()
+    if pid == 0 {
+        start(0, for_ever, 0)
+        start(1, spins, 0)
+        start(2, quits, 21)
+        for_ever(0)
+    }
+    ended("one thread ends them all", pid)
+    pid := new_child()
+    if pid == 0 {
+        start(0, spins, 0)
+        start(1, for_ever, 0)
+        settle()
+        quit_all(22)
+    }
+    ended("the first one too", pid)
+    clean()
+    pid := new_child()
+    if pid == 0 {
+        start(0, late, my_pid())
+        call(60, 23, 0, 0, 0)
+    }
+    ended("the first one ends before the other", pid)
+    got("which was still in that program", __peek64(results))
+    got("and not its first", __peek64(results + 8))
+    pid := new_child()
+    if pid == 0 {
+        start(0, spins, 0)
+        start(1, for_ever, 0)
+        for_ever(0)
+    }
+    settle()
+    kill(pid, 9)
+    ended("killed with all threads", pid)
+    pid := new_child()
+    if pid == 0 {
+        start(0, for_ever, 0)
+        start(1, faults, 0)
+        for_ever(0)
+    }
+    ended("a thread does what it may not", pid)
+    pid := new_child()
+    if pid == 0 {
+        start(0, for_ever, 0)
+        start(1, spins, 0)
+        start(2, execs, 0)
+        for_ever(0)
+    }
+    ended("a thread starts another program", pid)
+    pid := new_child()
+    if pid == 0 {
+        start(0, for_ever, 0)
+        start(1, spins, 0)
+        settle()
+        execs(0)
+    }
+    ended("the first one does", pid)
+    clean()
+    pid := new_child()
+    if pid == 0 {
+        start(0, execs, 0)
+        call(60, 23, 0, 0, 0)
+    }
+    ended("a thread does when the first has ended", pid)
+
+    clean()
+    start(0, forks, my_pid())
+    until(gate, 1)
+    ended("a child of a thread is one of the program", __peek64(results))
+    join(0)
+
+    # Whoever waits for a lock learns that the thread that had it is gone.
+    clean()
+    alloc tid := start(0, holds, 0)
+    until(gate, 1)
+    alloc word := room + 0x4000 + 80
+    cas(word, tid, tid | 0x80000000)
+    got("a thread ends with a lock", futex(word, 0, tid | 0x80000000, 0))
+    got("the lock says so", __peek32(word))
+    join(0)
+    got("the kernel had the list", __peek64(results))
+    got("of the right size", call(273, room, 23, 0, 0))
+    call(274, 0, mem + 300, mem + 308, 0)
+    got("and gives its size", __peek64(mem + 308))
+    return 0
+}
+
+# === Signals ================================================================
+
+alloc runs := 0
+alloc ran_in := 0
+
+proc note(sig, info, context) {
+    ran_in := my_tid()
+    add(count, 1)
+    runs := runs + 1
+    return 0
+}
+
+proc handle(sig) {
+    __poke64(mem + 200, noted)
+    __poke64(mem + 208, 0x04000004)
+    __poke64(mem + 216, give_back)
+    __poke64(mem + 224, 0)
+    return __syscall(13, sig, mem + 200, 0, 8, 0, 0)
+}
+
+proc waits(slot) {
+    __poke64(results + slot * 8, futex(gate, 0, 0, 0))
+    return 0
+}
+
+proc holds_back(slot) {
+    __poke64(room + 0x5000, -1)
+    call(14, 2, room + 0x5000, 0, 8)
+    tell(lock, 1)
+    until(gate, 1)
+    call(14, 0, 0, room + 0x5008, 8)            # which it holds back, and which wait
+    call(127, room + 0x5010, 8, 0, 0)
+    return 0
+}
+
+proc pauses(slot) {
+    __poke64(results + slot * 8, call(34, 0, 0, 0, 0))
+    return 0
+}
+
+proc test_signals() {
+    clean()
+    handle(10)
+    handle(12)
+    alloc tid := start(0, waits, 0)
+    settle()
+    got("a signal to one thread", call(234, my_pid(), tid, 10, 0))
+    join(0)
+    got("ran in it", ran_in == tid)
+    got("and ended its wait", __peek64(results))
+    got("not in that program", call(234, my_pid() + 1000000, tid, 10, 0))
+    got("the older call for that", call(200, my_tid(), 10, 0, 0))
+    got("ran here", ran_in == my_tid())
+
+    clean()
+    tid := start(0, pauses, 0)
+    settle()
+    mask(0, 1 << 11)
+    got("a signal to the program", kill(my_pid(), 12))
+    join(0)
+    got("goes to a thread that takes it", ran_in == tid)
+    got("and wakes it", __peek64(results))
+    got("once", __peek32(count))
+    mask(2, 0)
+
+    clean()
+    tid := start(0, holds_back, 0)
+    until(lock, 1)
+    call(234, my_pid(), tid, 10, 0)
+    mask(0, 1 << 11)
+    kill(my_pid(), 12)
+    got("nobody took them", __peek32(count))
+    tell(gate, 1)
+    join(0)
+    got("what a thread holds back", __peek64(room + 0x5008) == (-1 ^ (1 << 8 | 1 << 18)))
+    got("what waits for it", __peek64(room + 0x5010))
+    call(127, mem + 300, 8, 0, 0)
+    got("what waits for this one", __peek64(mem + 300))
+    mask(2, 0)
+    got("and runs", __peek32(count))
+
+    # A signal for the program that comes to a thread which ends.
+    clean()
+    alloc i := 0
+    loop i < 50 {
+        start(0, waits, 0)
+        start(1, counts, 1)
+        kill(my_pid(), 10)
+        tell(gate, 1)
+        joined(2)
+        __poke32(gate, 0)
+        i := i + 1
+    }
+    settle()
+    got("none is lost", runs >= 53)
+    signal(10, 0)
+    signal(12, 0)
+    return 0
+}
+
+# === What They Share ========================================================
+
+proc opens(arg) {
+    __poke64(results, open(text("/dev/zero"), 0))
+    call(80, text("/usr"), 0, 0, 0)
+    __poke64(results + 8, call(95, 63, 0, 0, 0))
+    return 0
+}
+
+proc reads(fd) {
+    __poke64(results, read(fd, room + 0x6000, 100))
+    return 0
+}
+
+proc maps(n) {
+    alloc bad := 0
+    loop n > 0 {
+        alloc at := __syscall(9, 0, PAGE * 5, 3, 34, -1, 0)
+        alloc i := 0
+        loop i < 5 {
+            if __peek64(at + i * PAGE) != 0 { bad := bad + 1 }
+            __poke64(at + i * PAGE, n)
+            i := i + 1
+        }
+        call(10, at + PAGE, PAGE, 1, 0)
+        call(11, at + PAGE * 2, PAGE, 0, 0)
+        if __peek64(at + PAGE) != n { bad := bad + 1 }
+        call(11, at, PAGE * 5, 0, 0)
+        n := n - 1
+    }
+    add(count, bad)
+    return 0
+}
+
+proc touches(at) {
+    loop 1 { __poke64(at, __peek64(at) + 1) }
+    return 0
+}
+
+proc forgets(at) {
+    alloc n := 0
+    loop n < 300 {
+        call(28, at, PAGE, 4, 0)                # MADV_DONTNEED
+        n := n + 1
+    }
+    return 0
+}
+
+proc test_share() {
+    clean()
+    start(0, opens, 0)
+    join(0)
+    alloc fd := __peek64(results)
+    got("a descriptor of another thread", read(fd, mem + 300, 10))
+    call(79, mem + 300, 100, 0, 0)
+    got("the directory it went to", __peek32(mem + 300) == 0x7273752F)
+    got("the umask it set", call(95, __peek64(results + 8), 0, 0, 0))
+    call(80, text("/"), 0, 0, 0)
+    close(fd)
+
+    pipe(0)
+    start(0, reads, rd)
+    settle()
+    got("close what another one reads", close(rd))
+    got("then it is no descriptor", read(rd, mem + 300, 1))
+    write(wr, mem + 300, 5)
+    join(0)
+    got("but it still gets", __peek64(results))
+    got("and now nobody can", poll(wr, 4, 0) & 8)
+    close(wr)
+
+    clean()
+    alloc i := 0
+    loop i < 4 {
+        start(i, maps, 100)
+        i := i + 1
+    }
+    joined(4)
+    got("memory comes and goes", __peek32(count))
+
+    clean()
+    alloc at := __syscall(9, 0, PAGE * 2, 3, 34, -1, 0)
+    alloc pid := new_child()
+    if pid == 0 {
+        start(0, touches, at)
+        start(1, touches, at + PAGE)
+        sleep(10)
+        call(11, at + PAGE, PAGE, 0, 0)
+        for_ever(0)
+    }
+    ended("take away what another one uses", pid)
+    pid := new_child()
+    if pid == 0 {
+        start(0, touches, at)
+        start(1, forgets, at)
+        start(2, forgets, at)
+        start(3, maps, 100)
+        joined(0)
+        join(1)
+        join(2)
+        join(3)
+        alloc more := 0
+        loop more < 5 {                         # a fork while they run
+            alloc child := new_child()
+            if child == 0 { quit(__peek64(at) < 0) }
+            wait_for(child, 0)
+            more := more + 1
+        }
+        quit_all(5)
+    }
+    ended("and what comes back empty", pid)
+    return 0
+}
+
+proc main(stack) {
+    raw_start()
+    if __peek64(stack) > 1 { quit(100 + (my_tid() == my_pid())) }
+    path := mem + 0xA00
+    __syscall(89, text("/proc/self/exe"), path, 500, 0, 0, 0)
+    setup()
+    test_start()
+    test_locks()
+    test_futex()
+    test_end()
+    test_signals()
+    test_share()
+    put(1, "threads done\n")
+    return quit(0)
+}

@@ -2,7 +2,7 @@
 #
 # Handlers for signals, as Linux has them on x86-64 (raw-mode x86-64).
 #
-# A signal that a program has a handler for waits in P_PENDING until the program
+# A signal that a program has a handler for waits (pending_for) until the program
 # is about to run in ring 3 again. Then signals_on_return puts the registers that
 # it would have gone on with on its stack, and lets it go on in the handler. The
 # handler returns to a few instructions of the C library, which call rt_sigreturn,
@@ -18,7 +18,8 @@
 # still waits is lost. On Linux that is so for the first 31 only.
 
 # P_SIGNALS: for each signal the struct sigaction that Linux has, 32 bytes, and
-# behind them, also 32 bytes for each, what is known of the one that waits.
+# behind them, also 32 bytes for each, what is known of the one that waits. All
+# threads have the same (threads.omg).
 alloc ACT_HANDLER      := 0               # 0 the usual effect, 1 none
 alloc ACT_FLAGS        := 8
 alloc ACT_RESTORER     := 16              # what the handler returns to
@@ -32,7 +33,11 @@ alloc ABOUT_STATUS     := 12              # SIGCHLD: the exit code or the signal
 alloc ABOUT_VALUE      := 16              # an address, the sender's value, or a child's two times
 
 alloc SIGNALS_ABOUT    := 2048
-alloc SIGNALS_SIZE     := 4096
+alloc SIGNALS_PENDING  := 4096            # those for the program, whichever thread takes them
+alloc SIGNALS_IGNORED  := 4104
+alloc SIGNALS_CAUGHT   := 4112            # those that it has a handler for
+alloc SIGNALS_SIZE     := 4120
+alloc ABOUTS_SIZE      := 2048            # P_ABOUT: of those in P_PENDING, for this thread
 
 alloc SA_NOCLDSTOP     := 1
 alloc SA_NOCLDWAIT     := 2
@@ -50,8 +55,22 @@ proc signal_act(p, sig) {
     return __peek64(p + P_SIGNALS) + (sig - 1) * ACT_SIZE
 }
 
+# What is known of a signal that waits: if there are two, of the one that is for
+# this thread. That one is also taken first.
 proc signal_about(p, sig) {
+    if (__peek64(p + P_PENDING) & sig_bit(sig)) != 0 {
+        return __peek64(p + P_ABOUT) + (sig - 1) * ACT_SIZE
+    }
     return __peek64(p + P_SIGNALS) + SIGNALS_ABOUT + (sig - 1) * ACT_SIZE
+}
+
+proc signal_taken(p, sig) {
+    alloc flags := hal_irq_save()
+    alloc set := p + P_PENDING
+    if (__peek64(set) & sig_bit(sig)) == 0 { set := __peek64(p + P_SIGNALS) + SIGNALS_PENDING }
+    __poke64(set, __peek64(set) & (-1 ^ sig_bit(sig)))
+    hal_irq_restore(flags)
+    return 0
 }
 
 # The signal of a set that has its effect first, or 0.
@@ -67,10 +86,15 @@ proc signal_first(set) {
     return 0
 }
 
-proc signal_drop(p, sig) {
-    alloc flags := hal_irq_save()
-    __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ sig_bit(sig)))
-    hal_irq_restore(flags)
+# None of the signals in `bits` waits any more, for no thread. Interrupts are off.
+proc signals_drop(p, bits) {
+    alloc set := __peek64(p + P_SIGNALS) + SIGNALS_PENDING
+    __poke64(set, __peek64(set) & (-1 ^ bits))
+    alloc t := __peek64(p + P_LEAD)
+    loop t != 0 {
+        __poke64(t + P_PENDING, __peek64(t + P_PENDING) & (-1 ^ bits))
+        t := __peek64(t + P_NEXT_THREAD)
+    }
     return 0
 }
 
@@ -78,10 +102,12 @@ proc signal_drop(p, sig) {
 
 # After fork the child has the handlers, but not the signals that wait.
 proc signals_copy(to, from) {
+    alloc flags := hal_irq_save()               # another thread may be changing them
     __memcpy(__peek64(to + P_SIGNALS), __peek64(from + P_SIGNALS), SIGNALS_ABOUT)
+    __poke64(__peek64(to + P_SIGNALS) + SIGNALS_IGNORED, ignored_by(from))
+    __poke64(__peek64(to + P_SIGNALS) + SIGNALS_CAUGHT, caught_by(from))
+    hal_irq_restore(flags)
     __poke64(to + P_BLOCKED, __peek64(from + P_BLOCKED))
-    __poke64(to + P_IGNORED, __peek64(from + P_IGNORED))
-    __poke64(to + P_CAUGHT, __peek64(from + P_CAUGHT))
     __poke64(to + P_ALT_STACK, __peek64(from + P_ALT_STACK))
     __poke64(to + P_ALT_SIZE, __peek64(from + P_ALT_SIZE))
     return 0
@@ -97,7 +123,7 @@ proc signals_exec(p) {
         if handler == 1 { __poke64(act, 1) }
         sig += 1
     }
-    __poke64(p + P_CAUGHT, 0)
+    __poke64(__peek64(p + P_SIGNALS) + SIGNALS_CAUGHT, 0)
     __poke64(p + P_ALT_STACK, 0)
     __poke64(p + P_ALT_SIZE, 0)
     return 0
@@ -146,7 +172,11 @@ proc sys_sigaction(p, sig, uact, uold, size) {
         }
     }
     if uold != 0 {
-        if copy_to_user(space, uold, act, ACT_SIZE) == 0 {
+        # Not from where it is: another thread may be changing it.
+        alloc flags := hal_irq_save()
+        __memcpy(buf + ACT_SIZE, act, ACT_SIZE)
+        hal_irq_restore(flags)
+        if copy_to_user(space, uold, buf + ACT_SIZE, ACT_SIZE) == 0 {
             return 0 - EFAULT
         }
     }
@@ -156,15 +186,17 @@ proc sys_sigaction(p, sig, uact, uold, size) {
     alloc bit := sig_bit(sig)
     alloc handler := __peek64(buf)
     alloc flags := hal_irq_save()
+    alloc ignored := ignored_by(p) & (-1 ^ bit)
+    alloc caught := caught_by(p) & (-1 ^ bit)
     __memcpy(act, buf, ACT_SIZE)
     __poke64(act + ACT_FLAGS, __peek64(act + ACT_FLAGS) & SA_KNOWN)
     __poke64(act + ACT_MASK, __peek64(act + ACT_MASK) & SIG_CAN_HOLD)
-    __poke64(p + P_IGNORED, __peek64(p + P_IGNORED) & (-1 ^ bit))
-    __poke64(p + P_CAUGHT, __peek64(p + P_CAUGHT) & (-1 ^ bit))
-    if handler == 1 { __poke64(p + P_IGNORED, __peek64(p + P_IGNORED) | bit) }
-    if handler != 0 and handler != 1 { __poke64(p + P_CAUGHT, __peek64(p + P_CAUGHT) | bit) }
+    if handler == 1 { ignored := ignored | bit }
+    if handler != 0 and handler != 1 { caught := caught | bit }
+    __poke64(__peek64(p + P_SIGNALS) + SIGNALS_IGNORED, ignored)
+    __poke64(__peek64(p + P_SIGNALS) + SIGNALS_CAUGHT, caught)
     if handler == 1 or (handler == 0 and (SIG_HARMLESS & bit) != 0) {
-        signal_drop(p, sig)
+        signals_drop(p, bit)
     }
     hal_irq_restore(flags)
     return 0
@@ -226,7 +258,7 @@ proc sys_sigpending(p, uset, size) {
         return 0 - EINVAL
     }
     alloc buf := __peek64(p + P_BUF)
-    __poke64(buf, __peek64(p + P_PENDING) & __peek64(p + P_BLOCKED))
+    __poke64(buf, pending_for(p) & __peek64(p + P_BLOCKED))
     if copy_to_user(__peek64(p + P_AS), uset, buf, size) == 0 {
         return 0 - EFAULT
     }
@@ -235,15 +267,17 @@ proc sys_sigpending(p, uset, size) {
 
 # sigqueue: a signal with a value. Only a program itself may say that one comes
 # from the kernel or from kill.
-proc sys_sigqueue(me, pid, sig, uinfo) {
+# With a PID in `tid` it is for that thread of the program (rt_tgsigqueueinfo).
+proc sys_sigqueue(me, pid, tid, sig, uinfo) {
     pid := to_int(pid)
+    tid := to_int(tid)
     sig := to_int(sig)
     alloc buf := __peek64(me + P_BUF)
     if copy_from_user(__peek64(me + P_AS), buf, uinfo, SIGINFO_SIZE) == 0 {
         return 0 - EFAULT
     }
     alloc code := to_int(__peek32(buf + 8))
-    if (code >= 0 or code == SI_TKILL) and pid != __peek64(me + P_PID) {
+    if (code >= 0 or code == SI_TKILL) and pid != prog_pid(me) {
         return 0 - EPERM
     }
     if sig < 0 or sig > 64 {
@@ -253,10 +287,18 @@ proc sys_sigqueue(me, pid, sig, uinfo) {
     alloc flags := hal_irq_save()
     alloc p := 0
     if pid > 0 { p := proc_find(pid) }
+    if p != 0 and tid != 0 {
+        p := thread_find(tid)
+        if p != 0 {
+            if prog_pid(p) != pid { p := 0 }
+        }
+    }
     if p != 0 {
         r := 0
         if user_may_touch(me, p) == 0 {
             r := 0 - EPERM
+        } elif sig != 0 and tid != 0 {
+            signal_thread(p, sig, code, __peek32(buf + 16), __peek32(buf + 20), __peek64(buf + 24))
         } elif sig != 0 {
             signal_send(p, sig, code, __peek32(buf + 16), __peek32(buf + 20), 0, __peek64(buf + 24))
         }
@@ -411,7 +453,7 @@ proc fault_signal(vec) {
 
 # The same for this program: SIGBUS if the memory is a file's that has no such part.
 proc fault_signal_of(p, vec) {
-    if vec == VEC_PF and __peek64(__peek64(p + P_AS) + AS_BUS) != 0 {
+    if vec == VEC_PF and uvm_why(TASK_BUS) != 0 {
         return SIGBUS
     }
     return fault_signal(vec)
@@ -450,7 +492,7 @@ proc fault_code(p, frame, vec, at) {
 proc signal_of_fault(p, frame, cr2) {
     alloc vec := __peek64(frame + IFRAME_VEC)
     alloc sig := fault_signal_of(p, vec)
-    if (__peek64(p + P_CAUGHT) & (-1 ^ __peek64(p + P_BLOCKED)) & sig_bit(sig)) == 0 {
+    if (caught_by(p) & (-1 ^ __peek64(p + P_BLOCKED)) & sig_bit(sig)) == 0 {
         return 0
     }
     alloc at := __peek64(frame + IFRAME_RIP)
@@ -458,8 +500,9 @@ proc signal_of_fault(p, frame, cr2) {
     __poke64(p + P_TRAP, vec)
     __poke64(p + P_TRAP_ERR, __peek64(frame + IFRAME_ERR))
     if vec == VEC_PF { __poke64(p + P_TRAP_AT, cr2) }
-    signal_drop(p, sig)                         # this one matters more than one that waits
-    signal_send(p, sig, fault_code(p, frame, vec, at), 0, 0, 0, at)
+    # This one matters more than one that waits.
+    __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ sig_bit(sig)))
+    signal_thread(p, sig, fault_code(p, frame, vec, at), 0, 0, at)
     return 1
 }
 
@@ -515,7 +558,7 @@ proc user_put_now(space, uva, src, n) {
     loop done < n {
         alloc page := as_page(space, uva + done, UVM_WRITE)
         if page == 0 {
-            return 0 - __peek64(space + AS_OOM)
+            return 0 - uvm_why(TASK_OOM)
         }
         alloc off := (uva + done) & 4095
         alloc part := min2(n - done, PAGE_SIZE - off)
@@ -602,7 +645,7 @@ proc handler_enter(p, frame, sig) {
         return done
     }
 
-    signal_drop(p, sig)
+    signal_taken(p, sig)
     __poke64(p + P_AGAIN, 0)
     __poke64(p + P_UNTIL, 0)
     __poke64(p + P_MASK_KEPT, 0)
@@ -611,7 +654,7 @@ proc handler_enter(p, frame, sig) {
     __poke64(p + P_BLOCKED, mask)
     if (how & SA_RESETHAND) != 0 {
         __poke64(act, 0)
-        __poke64(p + P_CAUGHT, __peek64(p + P_CAUGHT) & (-1 ^ sig_bit(sig)))
+        __poke64(__peek64(p + P_SIGNALS) + SIGNALS_CAUGHT, caught_by(p) & (-1 ^ sig_bit(sig)))
     }
     fpu_area_clear(area)
     cpu_fxrstor(area)
@@ -727,12 +770,12 @@ proc signals_after_call(p, nr, r) {
 proc signals_on_return(p, frame) {
     alloc more := 1
     loop more != 0 and __peek64(p + P_KILL) == 0 {
-        alloc sig := signal_first(__peek64(p + P_PENDING) & (-1 ^ __peek64(p + P_BLOCKED)))
+        alloc sig := signal_first(pending_for(p) & (-1 ^ __peek64(p + P_BLOCKED)))
         if sig == 0 {
             more := 0
-        } elif (__peek64(p + P_CAUGHT) & sig_bit(sig)) == 0 {
+        } elif (caught_by(p) & sig_bit(sig)) == 0 {
             # It was held back until now, and has the usual effect or none.
-            signal_drop(p, sig)
+            signal_taken(p, sig)
             if (SIG_STOPS & sig_bit(sig)) != 0 and sig_is_ignored(p, sig) == 0 {
                 if proc_stop(p, sig) != 0 {
                     return 0
@@ -790,6 +833,7 @@ proc alarm_tick() {
 # Ticks until the next one, or 0. The current tick is partly over, so this counts
 # one less than was set.
 proc alarm_left(p) {
+    p := __peek64(p + P_LEAD)
     if __peek64(p + P_ALARM) == 0 {
         return 0
     }
@@ -797,6 +841,7 @@ proc alarm_left(p) {
 }
 
 proc alarm_set(p, ticks, every) {
+    p := __peek64(p + P_LEAD)
     alloc flags := hal_irq_save()
     alloc at := 0
     if ticks != 0 { at := pit_ticks + ticks }
@@ -808,6 +853,7 @@ proc alarm_set(p, ticks, every) {
 }
 
 proc sys_alarm(p, seconds) {
+    p := __peek64(p + P_LEAD)
     alloc left := 0
     if __peek64(p + P_ALARM) != 0 {
         left := max2(__udiv(alarm_left(p) + 50, 100), 1)
@@ -820,6 +866,7 @@ proc sys_alarm(p, seconds) {
 # struct itimerval at `at`: the time from one to the next, and until the next.
 # Seconds and microseconds.
 proc itimer_put(p, at) {
+    p := __peek64(p + P_LEAD)
     alloc left := alarm_left(p)
     alloc every := __peek64(p + P_ALARM_EVERY)
     __poke64(at, __udiv(every, 100))
@@ -878,7 +925,7 @@ proc syscall_signals(p, nr, a, b, c, frame) {
     if nr == 37  { return sys_alarm(p, a) }
     if nr == 38  { return sys_setitimer(p, a, b, c) }
     if nr == 127 { return sys_sigpending(p, a, b) }
-    if nr == 129 { return sys_sigqueue(p, a, b, c) }
+    if nr == 129 { return sys_sigqueue(p, a, 0, b, c) }
     if nr == 130 { return sys_sigsuspend(p, a, b) }
     if nr == 131 { return sys_sigaltstack(p, a, b, __peek64(frame + IFRAME_RSP)) }
     return 0 - ENOSYS
