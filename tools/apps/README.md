@@ -7,3 +7,4 @@ so they look and work alike.
 | | |
 | --- | --- |
 | [`edit/`](edit/README.md) | a text editor, for people and for programmers |
+| [`term/`](term/README.md) | a terminal, for a shell and for programs like nano and vim (Linux) |

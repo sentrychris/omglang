@@ -1,0 +1,834 @@
+;;;omg
+
+# tests/term/term_test.omg
+#
+# Tests of the terminal, tools/apps/term, without a window: what it
+# understands, what it sends, how it looks, and the whole of it with the
+# keys and the mouse of a user. Run from the root of the repository:
+#
+#     omg --build tests/term/term_test.omg term_test
+#     OMG_FONTS=tools/draw/fonts ./term_test FOLDER [OMG] [--quick]
+#
+# FOLDER is where it may write. With OMG, the omg command, it also runs
+# real programs in a terminal, tools/nano.omg among them; only Linux has
+# those. With --quick the user who does things at random takes a seventh
+# of the steps. --random SEED STEPS after FOLDER does only that, for a
+# longer hunt. --states FILE... tells what the screen shows after each
+# of these files: for tests/term/tmux.py.
+
+import "std/test" as test
+import "std/str" as str
+import "std/json" as json
+import "std/crypto" as crypto
+import "../../tools/draw/canvas.omg" as canvas
+import "../../tools/lib/utf8.omg" as utf8
+import "../../tools/ui/ui.omg" as ui
+import "../../tools/ui/core.omg" as core
+import "../../tools/ui/theme.omg" as theme
+import "../../tools/ui/window.omg" as window
+import "../../tools/apps/edit/files.omg" as files
+import "../../tools/apps/term/colors.omg" as colors
+import "../../tools/apps/term/keys.omg" as keys
+import "../../tools/apps/term/program.omg" as program
+import "../../tools/apps/term/screen.omg" as screen
+import "../../tools/apps/term/terminal.omg" as terminal
+import "../../tools/apps/term/view.omg" as view
+import "../../tools/apps/term/width.omg" as width
+
+alloc t := test.suite("term")
+alloc E := "\x1b"
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+# --- the model ----------------------------------------------------------------------
+
+# A screen after a text, and what it answered in `said`.
+alloc said := []
+proc shown(h, w, text) {
+    alloc s := screen.Screen(h, w)
+    list_truncate(said, 0)
+    s.answer := proc(a) { append(said, a) }
+    s.feed(string_bytes(text))
+    return s
+}
+proc rows_of(s) { return [s.text_of(s.end_row() - s.h + i) for i in 0..s.h] }
+proc back_of(s) { return [s.text_of(s.gone + i) for i in 0..length(s.back)] }
+# The looks of a row, as "column:look" where they change.
+proc looks_of(row) {
+    alloc out := []
+    alloc was := -1
+    for x, l in row.looks {
+        if l != was { append(out, f"{x}:{l}") }
+        was := l
+    }
+    return list_join(out, " ")
+}
+proc state_of(s) {
+    return {
+        x: s.x + (s.late ? 1 : 0), y: s.y, second: s.other != none, rows: [str.trim_right(r) for r in rows_of(s)], looks: [looks_of(r) for r in s.rows]
+    }
+}
+
+# What tmux shows for the same bytes. tests/term/tmux.py wrote these.
+proc test_tmux() {
+    alloc cases := json.parse(bytes_to_string(files.read_bytes("tests/term/tmux.json")))
+    for i, c in cases {
+        alloc s := shown(12, 40, c.say)
+        same(f"as in tmux: {i}", state_of(s), {x: c.x, y: c.y, second: c.second, rows: c.rows, looks: c.looks})
+        # a byte at a time makes no difference
+        alloc s2 := screen.Screen(12, 40)
+        for b in string_bytes(c.say) { s2.feed(to_bytes([b])) }
+        if state_of(s2) != state_of(s) { same(f"... and in single bytes: {i}", state_of(s2), state_of(s)) }
+    }
+}
+
+proc test_screen() {
+    same("letters, and a line that goes on below", rows_of(shown(3, 5, "abcdefg\r\nh")), ["abcde", "fg", "h"])
+    same("a line feed does not go to the left", rows_of(shown(3, 5, "ab\nc")), ["ab", "  c", ""])
+    same("what leaves at the top is kept", back_of(shown(2, 5, "1\r\n2\r\n3\r\n4")), ["1", "2"])
+    same("... but not from the second screen", back_of(shown(2, 5, f"1\r\n{E}[?1049h2\r\n3\r\n4\r\n{E}[?1049l5")), [])
+    same("the first screen comes back", rows_of(shown(2, 5, f"1\r\n2{E}[?1049hxxxxx{E}[?1049l3")), ["1", "23"])
+    same("... after ?47 as well", rows_of(shown(2, 5, f"1\r\n2{E}[?47hxxxxx{E}[?47l")), ["1", "2"])
+    same("characters in pieces", [shown(1, 6, "é漢🙂").text_of(0), shown(1, 9, "e\u0301x").text_of(0)], ["é漢🙂", "e\u0301x"])
+    same("a letter with a mark takes one cell", shown(1, 9, "e\u0301x").x, 2)
+    alloc s := screen.Screen(1, 9)
+    s.feed(to_bytes([0x61, 0xC3, 0x62, 0xFF, 0xE2, 0x82, 0x63, 0xC0, 0x80, 0xED, 0xA0, 0x80]))
+    same("what is not UTF-8 is marked", str.starts_with(s.text_of(0), "a\uFFFDb\uFFFD\uFFFDc\uFFFD"), true)
+
+    # answers
+    shown(5, 9, f"{E}[c{E}[>c{E}[5n\r\nab{E}[6n{E}[?6n")
+    same("who are you, how are you, where is the caret", [length(said), said[2], said[3]], [5, f"{E}[0n", f"{E}[2;3R"])
+    shown(5, 9, f"{E}]11;?{E}\\")
+    same("what is the background", said, [f"{E}]11;rgb:ffff/ffff/ffff{E}\\"])
+    shown(5, 9, f"{E}[?2004$p{E}[?2004h{E}[?2004$p{E}[?77$p")
+    same("is this on", said, [f"{E}[?2004;2$y", f"{E}[?2004;1$y", f"{E}[?77;0$y"])
+    shown(5, 9, f"{E}[21t{E}]52;c;?\x07{E}P$qm{E}\\")
+    same("the title and the clipboard are not given away", [a for a in said if str.contains(a, "52") or str.contains(a, "]l")], [])
+
+    # titles
+    same("a title", shown(1, 9, f"{E}]0;one\x07").title, "one")
+    same("a title with commands in it", shown(1, 9, f"{E}]2;a\r\nb\u0085c{E}\\d").title, "abc")
+    holds("a very long one is cut", length(shown(1, 9, f"{E}]2;" + str.repeat("x", 100000) + "\x07").title) <= 200)
+    same("a string that is broken off", rows_of(shown(1, 9, f"{E}]2;abc\x18def")), ["def"])
+    same("unknown commands show nothing", rows_of(shown(1, 9, f"a{E}[?1;2;3zb{E}[<5uc{E}(Bd{E}#3e{E}%Gf{E}P1;2|xx{E}\\g{E}_y{E}\\h")), ["abcdefgh"])
+    same("numbers beyond all sense", rows_of(shown(2, 5, f"{E}[99999999999999999999;99999999999Hx{E}[0;0Hy{E}[999999999Pz")), ["yz", "    x"])
+
+    # modes
+    s := shown(2, 9, f"{E}[?1h{E}[?1002h{E}[?1006h{E}[?1004h{E}[?2004h{E}[?25l{E}[?2026h{E}[3 q{E}[?5h")
+    same(
+        "modes",
+        [s.app_keys, s.mouse, s.mouse_sgr, s.tells_focus, s.brackets_paste, s.caret_shown, s.holds, s.caret_shape, s.reversed],
+        [true, 1002, true, true, true, false, true, 3, true]
+    )
+    s.feed(string_bytes(f"{E}[!p"))
+    same("a soft reset", [s.app_keys, s.caret_shown], [false, true])
+    s.feed(string_bytes(f"x{E}c"))
+    same("a reset", [s.mouse, s.brackets_paste, s.reversed, rows_of(s)], [0, false, false, ["", ""]])
+    same("lines for frames", rows_of(shown(2, 5, f"{E}(0lqk{E}(Bq")), ["┌─┐q", ""])
+    same("the last letter again", rows_of(shown(1, 9, f"ab{E}[3b")), ["abbbb"])
+    same("the rows that were kept can be forgotten", back_of(shown(2, 5, f"1\r\n2\r\n3\r\n4{E}[3J")), [])
+
+    # colours
+    alloc RED := 2
+    alloc looks := proc(text) { return shown(1, 4, text + "x").rows[0].looks[0] }
+    same("a colour", looks(f"{E}[31m"), RED)
+    same("a bright one behind", looks(f"{E}[101m"), 10 << screen.BEHIND)
+    same("one of 256", [looks(f"{E}[38;5;200m"), looks(f"{E}[38:5:200m")], [201, 201])
+    same("one of all", [looks(f"{E}[38;2;1;2;3m"), looks(f"{E}[38:2::1:2:3m"), looks(f"{E}[38:2:1:2:3m")], [screen.RGB | 0x010203, screen.RGB | 0x010203, screen.RGB | 0x010203])
+    same("numbers that are no colour", [looks(f"{E}[38;5;256m"), looks(f"{E}[38;2;1;2;256m"), looks(f"{E}[38;5m")], [0, 0, 0])
+    same("what comes after a colour counts", looks(f"{E}[38;5;1;1m"), 2 | screen.BOLD)
+    same("all of them", looks(f"{E}[1;2;3;4;7;8;9m"), screen.BOLD | screen.DIM | screen.ITALIC | screen.UNDER | screen.INVERSE | screen.HIDDEN | screen.STRIKE)
+    same("and none again", looks(f"{E}[1;2;3;4;7;8;9;31;41m{E}[22;23;24;27;28;29;39;49m"), 0)
+    same("a wave below is a line", [looks(f"{E}[4:3m"), looks(f"{E}[4:3;58;2;1;2;3m"), looks(f"{E}[4m{E}[4:0m")], [screen.UNDER, screen.UNDER, 0])
+}
+
+proc test_size() {
+    alloc text := "the quick brown fox jumps over it\r\nnew 漢字\r\n"
+    alloc s := shown(4, 10, text)
+    same("a long line in four rows", [back_of(s), rows_of(s)], [["the quick ", "brown fox "], ["jumps over", " it", "new 漢字", ""]])
+    s.resize(4, 40)
+    same("wider: it is one again", [back_of(s), rows_of(s), s.y, s.x], [[], ["the quick brown fox jumps over it", "new 漢字", "", ""], 2, 0])
+    s.resize(4, 7)
+    same("a wide letter is not cut in two", [rows_of(s), s.y, s.x], [["er it", "new 漢", "字", ""], 3, 0])
+    s.resize(4, 10)
+    same("and back", [back_of(s), rows_of(s)], [["the quick ", "brown fox "], ["jumps over", " it", "new 漢字", ""]])
+    s.resize(2, 10)
+    same("lower", [length(s.back), rows_of(s)], [4, ["new 漢字", ""]])
+    s.resize(6, 10)
+    same("higher: rows come back", [length(s.back), rows_of(s)[0], s.y], [0, "the quick ", 5])
+    # the program does not see it
+    s := shown(4, 10, f"abcdefghijkl\r\n{E}[?1049hsecond")
+    s.resize(4, 6)
+    same("the second screen is only cut", rows_of(s), ["", "", "second", ""])
+    s.feed(string_bytes(f"{E}[?1049l"))
+    same("the first one has moved behind it", rows_of(s), ["abcdef", "ghijkl", "", ""])
+
+    # many sizes one after another lose nothing
+    alloc lines := [str.repeat(chr(65 + i), 1 + i * 7 % 50) for i in 0..26]
+    s := shown(5, 20, str.join(lines, "\r\n"))
+    for size in [[5, 7], [9, 33], [2, 2], [3, 61], [24, 80], [1, 5], [5, 20]] { s.resize(size[0], size[1]) }
+    same("many sizes later, all of it is there", s.text_in([s.first_row(), 0], [s.end_row() - 1, 20]), str.join(lines, "\n"))
+}
+
+proc test_widths() {
+    same(
+        "how many cells",
+        [width.of(c) for c in [0x41, 0xE9, 0x6F22, 0x1F642, 0xFF21, 0x301, 0x200D, 0xAC00, 0x2500, 0x3000, 0xFE0F, 0x20000]],
+        [1, 1, 2, 2, 2, 0, 0, 2, 1, 2, 0, 2]
+    )
+}
+
+# --- what a program is sent ---------------------------------------------------------
+
+proc test_keys() {
+    alloc s := screen.Screen(24, 80)
+    for want, k in {
+        "a": ["a", 0], "\x01": ["a", 2], "\x1ba": ["a", 4], "\x1b\x01": ["a", 6], "A": ["A", 1], "\r": ["enter", 0], "\x7f": ["backspace", 0],
+        "\x08": ["backspace", 2], "\x1b\x7f": ["backspace", 4], "\t": ["tab", 0], "\x1b[Z": ["tab", 1], "\x1b": ["escape", 0], "\x1c": ["\\", 2],
+        "\x1f": ["_", 3], "\x1d": ["]", 2], "\x1b[A": ["up", 0], "\x1b[1;5C": ["right", 2], "\x1b[1;4D": ["left", 5], "\x1b[H": ["home", 0],
+        "\x1b[1;2F": ["end", 1], "\x1b[5~": ["pageup", 0], "\x1b[3;5~": ["delete", 2], "\x1bOP": ["f1", 0], "\x1b[1;2S": ["f4", 1], "\x1b[15~": ["f5", 0],
+        "\x1b[24;3~": ["f12", 4], "é": ["é", 0], "\x1bé": ["é", 4], " ": ["space", 0], "": ["unknown", 0]
+    } { same(f"{k[0]} with {k[1]}", string_bytes(keys.of(k[0], k[1], s)), string_bytes(want)) }
+    same("Ctrl+Space", string_bytes(keys.of("space", 2, s)), to_bytes([0]))
+    s.app_keys := true
+    same("arrows for a program over the whole screen", [keys.of("up", 0, s), keys.of("home", 0, s), keys.of("up", 1, s)], ["\x1bOA", "\x1bOH", "\x1b[1;2A"])
+
+    same("pasted lines", keys.paste("one\r\ntwo\nthree\tx", s), "one\rtwo\rthree\tx")
+    same("commands in a pasted text do nothing", keys.paste("a\x1b[201~\x03b\u009Bc\x7f é", s), "a[201~bc é")
+    s.brackets_paste := true
+    same("a program that wants to know", keys.paste("a\nb\x1b[201~", s), "\x1b[200~a\rb[201~\x1b[201~")
+
+    same("no mouse", keys.mouse("down", 1, 0, 0, 0, s), "")
+    s.mouse := 1000
+    same("the old way", string_bytes(keys.mouse("down", 3, 4, 5, 0, s)), to_bytes([27, 91, 77, 34, 37, 38]))
+    same("... which ends at 223", keys.mouse("down", 1, 223, 0, 0, s), "")
+    s.mouse_sgr := true
+    same(
+        "the new one",
+        [keys.mouse("down", 1, 300, 5, 2, s), keys.mouse("up", 2, 0, 0, 0, s), keys.mouse("wheel", 1, 0, 0, 0, s), keys.mouse("wheel", -1, 0, 0, 0, s)],
+        ["\x1b[<16;301;6M", "\x1b[<1;1;1m", "\x1b[<64;1;1M", "\x1b[<65;1;1M"]
+    )
+    same("moving is not asked for", [keys.mouse("drag", 1, 0, 0, 0, s), keys.mouse("move", 0, 0, 0, 0, s)], ["", ""])
+    s.mouse := 1003
+    same("or is", [keys.mouse("drag", 1, 0, 0, 0, s), keys.mouse("move", 0, 0, 0, 0, s)], ["\x1b[<32;1;1M", "\x1b[<35;1;1M"])
+}
+
+# --- colours ------------------------------------------------------------------------
+
+proc light_of(c) {
+    alloc sum := 0.0
+    for part in [[(c >> 16) & 255, 0.2126], [(c >> 8) & 255, 0.7152], [c & 255, 0.0722]] {
+        alloc v := part[0] / 255.0
+        v := v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        sum += v * part[1]
+    }
+    return sum
+}
+proc contrast(a, b) {
+    alloc la := light_of(a) + 0.05
+    alloc lb := light_of(b) + 0.05
+    return la > lb ? la / lb : lb / la
+}
+proc test_colors() {
+    for name, c in colors.sets {
+        alloc weak := []
+        for i in [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14] {
+            if contrast(c.sixteen[i], c.back) < 4.5 { append(weak, i) }
+        }
+        same(f"{name}: colours that can be read", weak, [])
+        holds(f"{name}: the text, on what is selected too", contrast(c.text, c.back) > 7 and contrast(c.text, c.pick) > 4.5)
+        holds(f"{name}: black on white", contrast(c.sixteen[0], c.sixteen[7]) > 4.5)
+        alloc of := proc(look) { return colors.of(c, look, false) }
+        same(f"{name}: inverse", of(screen.INVERSE | 2), [c.back, c.sixteen[1]])
+        same(f"{name}: hidden", of(screen.HIDDEN | 2), [c.back, c.back])
+        same(f"{name}: all of it inverse", colors.of(c, 0, true), [c.back, c.text])
+        same(f"{name}: 256 colours", [of(17)[0], of(232)[0], of(233)[0], of(256)[0]], [0xFF000000, 0xFFFFFFFF, 0xFF080808, 0xFFEEEEEE])
+        same(f"{name}: 16 million", of(screen.RGB | 0x123456)[0], 0xFF123456)
+    }
+}
+
+# --- a view, with nothing behind it -------------------------------------------------
+
+alloc now := [0]
+alloc sent := []
+
+proc take() {
+    alloc s := list_join(sent, "")
+    list_truncate(sent, 0)
+    return s
+}
+# A window with a view of h rows and w columns.
+proc viewed(h, w, text) {
+    now[0] := 1000
+    take()
+    alloc size := view.room_for(h, w, 13)
+    alloc win := ui.Window("Test", size[0], size[1])
+    win.clock := proc() { return now[0] }
+    alloc v := view.View(proc(s) { append(sent, s) })
+    win.show(v)
+    win.set_focus(v)
+    win.tick()
+    say(v, text)
+    return v
+}
+proc say(v, text) {
+    v.feed(string_bytes(text))
+    v.refresh()
+    v.win.tick()
+    return none
+}
+proc press(win, list) {
+    for text in str.split(list, " ") {
+        alloc held := 0
+        loop length(text) > 1 and str.contains(text, "+") and text != "+" {
+            alloc i := str.index_of(text, "+")
+            held := held | {Shift: 1, Ctrl: 2, Alt: 4}[text[0:i]]
+            text := text[i + 1:]
+        }
+        win.handle(["key", text, held])
+        win.tick()
+    }
+    return none
+}
+# The middle of a cell.
+proc at(v, row, column) { return [v.x0() + column * v.cw + v.cw // 2, v.y0() + row * v.ch + v.ch // 2] }
+proc mouse(v, kind, row, column, button) {
+    alloc p := at(v, row, column)
+    v.win.handle(kind == "move" ? ["move", *p] : [kind, *p, button])
+    v.win.tick()
+    return none
+}
+# From the left edge of one cell to that of another.
+proc sweep(v, a, b) {
+    alloc half := v.cw // 2
+    alloc p := at(v, a[0], a[1])
+    alloc q := at(v, b[0], b[1])
+    now[0] += 1000
+    v.win.handle(["down", p[0] - half + 1, p[1], 1])
+    v.win.handle(["move", q[0] - half + 1, q[1]])
+    v.win.handle(["up", q[0] - half + 1, q[1], 1])
+    v.win.tick()
+    return v.selected()
+}
+proc clicks(v, row, column, n) {
+    for i in 0..n {
+        mouse(v, "down", row, column, 1)
+        mouse(v, "up", row, column, 1)
+    }
+    now[0] += 1000
+    return v.selected()
+}
+
+proc test_view() {
+    alloc v := viewed(5, 20, "one\r\ntwo three\r\n")
+    same("as many cells as there is room for", [v.screen.h, v.screen.w], [5, 20])
+    same("what a screen reader is told", v.value(), "one\ntwo three")
+    press(v.win, "l s space Ctrl+c up Ctrl+left enter tab")
+    same("keys go to the program", take(), "ls \x03\x1b[A\x1b[1;5D\r\t")
+    say(v, f"{E}[?1004h")
+    v.win.set_focus(none)
+    v.win.set_focus(v)
+    same("... and that it has the keyboard, if it asks", take(), "\x1b[O\x1b[I")
+
+    # selecting
+    v := viewed(5, 20, "one two three\r\ncat ~/a-b_c/file.txt: 12\r\n漢字 end")
+    same("letters", sweep(v, [0, 4], [0, 7]), "two")
+    same("backwards", sweep(v, [0, 7], [0, 4]), "two")
+    same("over several rows", sweep(v, [0, 8], [1, 3]), "three\ncat")
+    same("half of a wide letter is all of it", sweep(v, [3, 1], [3, 5]), "漢字 ")
+    v.drop()
+    same("a word", clicks(v, 0, 5, 2), "two")
+    same("the name of a file, over the end of a row", clicks(v, 1, 9, 2), "~/a-b_c/file.txt")
+    same("a line, over the end of a row", clicks(v, 2, 1, 3), "cat ~/a-b_c/file.txt: 12")
+    same("one click selects nothing", clicks(v, 0, 0, 1), "")
+    clicks(v, 0, 5, 2)
+    v.win.handle(["down", *at(v, 0, 10), 1, core.SHIFT])
+    v.win.handle(["up", *at(v, 0, 10), 1])
+    same("with Shift it goes on", v.selected(), "two thr")
+    v.copy()
+    same("copied", v.win.paste(), "two thr")
+    mouse(v, "down", 4, 0, 2)
+    mouse(v, "up", 4, 0, 2)
+    same("the middle button pastes it", take(), "two thr")
+    say(v, f"{E}[1;1Hone")
+    same("the same text written again leaves it", v.selected(), "two thr")
+    say(v, f"{E}[1;5HTWO")
+    same("another one does not", v.sel, none)
+    v.select_all()
+    same("all of it", v.selected(), "one TWO three\ncat ~/a-b_c/file.txt: 12\n漢字 end")
+    v.win.copy("a\nb")
+    v.paste()
+    same("pasted", take(), "a\rb")
+
+    # going back
+    v := viewed(5, 20, list_join([f"row {i}\r\n" for i in 0..50], ""))
+    same("the end is shown", v.value(), "row 46\nrow 47\nrow 48\nrow 49")
+    v.win.handle(["wheel", *at(v, 2, 2), 1])
+    same("the wheel goes back", v.value(), "row 43\nrow 44\nrow 45\nrow 46\nrow 47")
+    say(v, "more\r\n")
+    same("what comes in does not move it", v.value(), "row 43\nrow 44\nrow 45\nrow 46\nrow 47")
+    press(v.win, "Shift+pageup Shift+pageup")
+    same("by pages", v.first_shown(), 35)
+    press(v.win, "Shift+home")
+    same("to the beginning", [v.first_shown(), str.starts_with(v.value(), "row 0\n")], [0, true])
+    press(v.win, "Shift+end")
+    same("to the end", [v.top, take()], [none, ""])
+    press(v.win, "Shift+home a")
+    same("a key goes to the end as well", [v.top, take()], [none, "a"])
+    v.win.handle(["down", v.bar.x + 3, v.y + 8, 1])
+    v.win.handle(["up", v.bar.x + 3, v.y + 8, 1])
+    holds("the bar", v.top != none and v.bar.shown)
+    v.bar.roll(0)
+    # a selection that is longer than what is seen
+    v.win.handle(["down", *at(v, 0, 0), 1])
+    v.win.handle(["move", at(v, 0, 0)[0], v.y + v.h + 60])
+    for i in 0..5 {
+        now[0] += 50
+        v.win.tick()
+    }
+    v.win.handle(["up", at(v, 0, 0)[0], v.y + v.h + 60, 1])
+    alloc many := length(str.split(v.selected(), "\n"))
+    holds(f"the mouse below the edge scrolls ({many} rows)", many > 8 and v.first_shown() > 4)
+    v.top := none
+
+    # looking for something
+    v.drop()
+    alloc want := string_bytes("row 1")
+    holds("found, from the end up", v.find(want, -1) and v.selected() == "row 1" and v.sel[0][0] == 19)
+    holds("the one before", v.find(want, -1) and v.sel[0][0] == 18)
+    holds("the next one", v.find(want, 1) and v.sel[0][0] == 19 and v.find(want, 1) == false)
+    holds("it can be seen", v.first_shown() <= 19 and v.first_shown() + 5 > 19)
+    same("not there", v.find(string_bytes("nothing"), -1), false)
+    v := viewed(4, 10, "xxxxxxxxNEEDLE")
+    holds("over the end of a row", v.find(string_bytes("needle"), -1) and v.selected() == "NEEDLE")
+
+    # a program with the mouse
+    v := viewed(5, 20, f"some text{E}[?1002h{E}[?1006h")
+    mouse(v, "down", 1, 2, 1)
+    mouse(v, "move", 1, 3, 1)
+    mouse(v, "move", 1, 3, 1)
+    mouse(v, "up", 1, 3, 1)
+    v.win.handle(["wheel", *at(v, 0, 0), -1])
+    same("the mouse goes to a program that wants it", take(), f"{E}[<0;3;2M{E}[<32;4;2M{E}[<0;4;2m{E}[<65;1;1M")
+    same("... the right button too", [v.win.top().kind, v.menu_at(20, 20)], ["base", none])
+    v.win.handle(["down", *at(v, 0, 0), 1, core.CTRL])
+    v.win.handle(["up", *at(v, 0, 0), 1])
+    same("... with what is held", take(), f"{E}[<16;1;1M{E}[<16;1;1m")
+    v.win.handle(["down", *at(v, 0, 0), 1, core.SHIFT])
+    v.win.handle(["up", *at(v, 0, 0), 1])
+    same("Shift keeps it from the program", take(), "")
+    v.gives_mouse := false
+    same("unless the user has other plans", [sweep(v, [0, 0], [0, 4]), take()], ["some", ""])
+    v := viewed(5, 20, f"{E}[?1049h{E}[?1h")
+    v.win.handle(["wheel", *at(v, 0, 0), 1])
+    same("in a program over the whole screen the wheel moves its caret", take(), f"{E}OA{E}OA{E}OA")
+    press(v.win, "Shift+pageup")
+    same("... and the keys for going back are its own", take(), f"{E}[5;2~")
+
+    # a picture that is not finished
+    v := viewed(3, 10, "one")
+    alloc drawn := v.win.drawn
+    say(v, f"{E}[?2026h{E}[Htwo")
+    same("held back", v.win.drawn, drawn)
+    say(v, f" three{E}[?2026l")
+    holds("shown when it is finished", v.win.drawn > drawn and v.value() == "two three")
+    drawn := v.win.drawn
+    say(v, f"{E}[?2026hx")
+    now[0] += view.PATIENCE
+    v.refresh()
+    v.win.tick()
+    holds("or when it takes too long", v.win.drawn > drawn)
+
+    # another size
+    v := viewed(5, 20, "0123456789abcdefghij")
+    alloc sizes := []
+    v.on_size := proc(h, w) { append(sizes, [h, w]) }
+    for w in [300, 250, 200, 160] {
+        v.win.handle(["resize", w, 100])
+        v.win.tick()
+        now[0] += 10
+    }
+    same("while the window is dragged nothing is laid out again", sizes, [])
+    now[0] += 100
+    v.win.tick()
+    same("then once", [sizes, v.screen.w], [[[5, 17]], 17])
+    same("... and nothing is lost", v.value(), "0123456789abcdefg\nhij")
+    v.set_size(20)
+    v.win.tick()
+    now[0] += 100
+    v.win.tick()
+    holds("larger letters, fewer of them", v.screen.w < 12)
+
+    # the bell
+    alloc rung := [0]
+    v.on_bell := proc() { rung[0] := rung[0] + 1 }
+    say(v, "\x07")
+    same("the bell", [rung[0], v.rung], [1, true])
+    now[0] += 200
+    v.win.tick()
+    same("... is over soon", v.rung, false)
+}
+
+# --- pictures -----------------------------------------------------------------------
+
+# Something of everything.
+alloc SHOW := [
+    "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munder\x1b[0m \x1b[9mstrike\x1b[0m \x1b[2mdim\x1b[0m \x1b[7minverse\x1b[0m",
+    list_join([f"\x1b[3{i}mred{i}\x1b[9{i}mred{i}" for i in 0..8], "") + "\x1b[0m",
+    list_join([f"\x1b[4{i}m  \x1b[10{i}m  " for i in 0..8], "") + "\x1b[48;5;208m  \x1b[48;2;20;90;160m  \x1b[0m",
+    "┌─┬─┐ ╔═╦═╗ ╭──╮ ┏━┳┓ ╒═╤═╕ ░▒▓█", "│ │ │ ║ ║ ║ │╱╲│ ┃╳┃┃ │ │ │ ▁▂▃▄▅▆▇", "├─┼─┤ ╠═╬═╣ │╲╱│ ┣━╋┫ ╞═╪═╡ ▏▎▍▌▋▊▉",
+    "└─┴─┘ ╚═╩═╝ ╰──╯ ┗━┻┛ ╘═╧═╛ ⣿⡇⠿ ▚▞", "é e\u0301 É E\u0301 u\u0308\u0301 n\u0323 Привет αβγ € → ✓"
+]
+proc picture_of(win, name) {
+    alloc bytes := bytes_repeat(0, win.w * win.h * 4)
+    alloc before := canvas.target(win.pic)
+    canvas.to_bgrx(0, 0, win.w, win.h, bytes, 0, win.w * 4)
+    canvas.save_png(f"{args[1]}/{name}.png")
+    canvas.target(before)
+    return f"{name} {hex(crypto.crc32(bytes))}"
+}
+proc pictures() {
+    for look in [[1, "dark"], [1, "light"], [2, "dark"]] {
+        ui.apply(look[0], look[1])
+        alloc v := viewed(10, 40, list_join(SHOW, "\r\n") + "\r\n$ ")
+        v.use_set(look[1])
+        if look[0] == 2 { v.pick([1, 5], [3, 10]) }
+        v.refresh()
+        v.win.tick()
+        emit "picture " + picture_of(v.win, f"{look[1]}-{look[0]}")
+    }
+    ui.apply(1, "light")
+}
+
+# --- the window ---------------------------------------------------------------------
+
+# In place of a program: it notes what it is told and says what the test
+# wants.
+class Fake {
+    alloc running := true
+    alloc since := 0
+    alloc got := ""
+    alloc ended := false
+    proc init(argv, h, w) {
+        self.argv := argv
+        self.at := [h, w]
+        self.says := []
+        self.since := time_ms() - 5000
+    }
+    proc poll(ms, say) {
+        alloc some := length(self.says) > 0
+        for s in self.says { say(string_bytes(s)) }
+        self.says := []
+        return some
+    }
+    proc send(text) {
+        self.got := self.got + text
+        return none
+    }
+    proc size(h, w) {
+        self.at := [h, w]
+        return none
+    }
+    proc end() {
+        self.running := false
+        self.ended := true
+        return none
+    }
+}
+
+proc tick(win) {
+    now[0] += 100
+    win.tick()
+    return none
+}
+proc find(k, role, name) {
+    if k.role == role and (k.name == name or str.starts_with(k.name, name)) { return k }
+    for each in k.kids {
+        alloc found := find(each, role, name)
+        if found != none { return found }
+    }
+    return none
+}
+proc click(win, role, name) {
+    alloc k := find(win.describe(), role, name)
+    if k == none { return t.check(false, f"there is no {role} \"{name}\"\n{win.outline()}") }
+    alloc r := k.rect
+    win.handle(["move", r[0] + r[2] // 2, r[1] + r[3] // 2])
+    win.handle(["down", r[0] + r[2] // 2, r[1] + r[3] // 2, 1])
+    win.handle(["up", r[0] + r[2] // 2, r[1] + r[3] // 2, 1])
+    return tick(win)
+}
+
+proc usual() {
+    alloc size := terminal.usual_size()
+    return ui.Window("Test", size[0], size[1])
+}
+
+proc test_window() {
+    now[0] := 1000
+    alloc made := []
+    alloc win := usual()
+    win.clock := proc() { return now[0] }
+    alloc a := terminal.Terminal(win, {
+        shell: ["/bin/shell"], argv: ["/usr/bin/first", "x"], stays: true,
+        start: proc(argv, h, w) {
+            if argv[0] == "/bad" { raise("there is no such program") }
+            append(made, Fake(argv, h, w))
+            return made[length(made) - 1]
+        }
+    })
+    tick(win)
+    same("a program with a terminal of the usual size", [length(made), made[0].argv, made[0].at], [1, ["/usr/bin/first", "x"], [24, 80]])
+    same("it names the tab and the window", [a.row.names, win.title], [["first"], "first"])
+    press(win, "l s enter")
+    same("it is told what is typed", made[0].got, "ls\r")
+    made[0].says := [f"{E}]0;~/work\x07hello", " there"]
+    tick(win)
+    same("it says something", [a.view().value(), a.row.names, win.title], ["hello there", ["~/work"], "~/work"])
+    made[0].says := [f"{E}[6n"]
+    tick(win)
+    same("it asks something", made[0].got, f"ls\r{E}[1;12R")
+
+    press(win, "Ctrl+Shift+T")
+    tick(win)
+    same("another tab, with a shell", [a.row.names, a.at, made[1].argv, made[1].at], [["~/work", "shell"], 1, ["/bin/shell"], [24, 80]])
+    press(win, "x")
+    same("which has the keyboard", [made[0].got == f"ls\r{E}[1;12R", made[1].got], [true, "x"])
+    made[0].says := ["\x07done"]
+    tick(win)
+    same("the bell in the other one", a.row.names, ["• ~/work", "shell"])
+    press(win, "Ctrl+pageup")
+    same("seen", [a.at, a.row.names], [0, ["~/work", "shell"]])
+    click(win, "button", "New tab")
+    same("with the mouse", [length(a.tabs), a.at, win.focus_id == a.view().id], [3, 2, true])
+    press(win, "Ctrl+Shift+W")
+    same("closed", [length(a.tabs), a.at, made[2].ended], [2, 1, true])
+    click(win, "button", "Menu")
+    click(win, "menuitem", "Larger letters")
+    tick(win)
+    same("larger letters in all tabs", [a.tabs[0].view.size, a.tabs[1].view.size, made[1].at[0] < 24], [14, 14, true])
+    press(win, "Ctrl+0")
+    tick(win)
+    same("as they were", made[1].at, [24, 80])
+
+    # finding
+    made[1].says := [list_join([f"row {i}\r\n" for i in 0..100], "")]
+    tick(win)
+    press(win, "Ctrl+Shift+F r o w space 7")
+    same("find", [a.view().selected(), a.view().sel[0][0]], ["row 7", 79])
+    press(win, "enter")
+    same("the one before", a.view().sel[0][0], 78)
+    press(win, "Shift+enter")
+    same("the next one", a.view().sel[0][0], 79)
+    press(win, "z")
+    holds("nothing", a.find.bad != "" and a.view().sel == none)
+    press(win, "escape a")
+    same("back to the program", [a.find_bar.shown, made[1].got], [false, "xa"])
+
+    # programs that end
+    made[1].running := false
+    tick(win)
+    same("a shell that ends takes its tab with it", [length(a.tabs), a.at, a.view().value()], [1, 0, "hello theredone"])
+    made[0].running := false
+    tick(win)
+    holds("what was asked for by name leaves what it said", str.contains(a.view().value(), "done\nThe program has ended. Press Enter to close this tab."))
+    press(win, "x")
+    same("... until Enter", length(a.tabs), 1)
+    a.new_tab(["/bad"], false)
+    tick(win)
+    holds("a program that is not there", str.contains(a.view().value(), "/bad could not be started"))
+    press(win, "enter")
+    same("one tab less", [length(a.tabs), a.ended], [1, false])
+    press(win, "enter")
+    same("the last one ends it", [a.ended, win.ended], [true, true])
+}
+
+# --- real programs ------------------------------------------------------------------
+
+proc wait(a, ms, done) {
+    alloc until := time_ms() + ms
+    loop time_ms() < until and a.ended == false and done() == false {
+        a.win.tick()
+        sleep_ms(2)
+    }
+    return none
+}
+proc type(a, text) {
+    for c in utf8.cps(text) {
+        a.win.handle(["key", c == 32 ? "space" : (c == 10 ? "enter" : utf8.encode([c])), 0])
+    }
+    return none
+}
+proc test_real(omg) {
+    alloc win := usual()
+    alloc start := proc(argv, h, w) { return program.Program(program.in_term(argv), h, w) }
+    alloc a := terminal.Terminal(win, {shell: ["/bin/sh"], argv: ["/bin/sh", "-c", "stty size; echo $TERM $COLORTERM; read x; echo got $x"], stays: true, start: start})
+    wait(a, 5000, proc() { return str.contains(a.view().value(), "truecolor") })
+    same("a real program knows where it is", a.view().value(), "24 80\nxterm-256color truecolor")
+    type(a, "héllo\n")
+    wait(a, 5000, proc() { return str.contains(a.view().value(), "Press Enter") })
+    same("it reads what is typed", str.split(a.view().value(), "\n")[2:4], ["héllo", "got héllo"])
+
+    # more than fits into the pipe at once
+    a.new_tab(["/bin/sh", "-c", "stty raw -echo; echo ready; head -c 100000 | cksum"], true)
+    wait(a, 5000, proc() { return str.contains(a.view().value(), "ready") })
+    a.view().send(str.repeat("0123456789", 10000))
+    wait(a, 10000, proc() { return str.contains(a.view().value(), "100000") })
+    holds("a long text gets there whole", str.contains(a.view().value(), " 100000"))
+    a.shut(a.tab())
+
+    # another size
+    a.new_tab(["/bin/sh", "-c", "trap 'stty size' WINCH; echo ready; while :; do sleep 0.05; done"], true)
+    wait(a, 5000, proc() { return str.contains(a.view().value(), "ready") })
+    win.handle(["resize", win.w - 100, win.h - 100])
+    wait(a, 5000, proc() { return str.contains(a.view().value(), f"{a.view().screen.h} {a.view().screen.w}") and a.view().screen.w < 80 })
+    holds("a program is told of another size", a.view().screen.w < 80 and str.contains(a.view().value(), f"{a.view().screen.h} {a.view().screen.w}"))
+    a.shut(a.tab())
+    win.handle(["resize", win.w + 100, win.h + 100])
+
+    # the editor for terminals that is written in OMG
+    alloc name := args[1] + "/nano.txt"
+    alloc h := file_open(name, "w")
+    file_write(h, "first\nsecond\n")
+    file_close(h)
+    a.new_tab([omg, "tools/nano.omg", name], true)
+    wait(a, 30000, proc() { return str.contains(a.view().value(), "second") })
+    holds("nano.omg shows a file", str.contains(a.view().value(), "first\nsecond"))
+    holds("... over the whole screen, with bars in inverse", str.contains(a.view().value(), "^X Exit") and a.view().screen.rows[0].looks[0] != 0)
+    press(win, "down end")
+    type(a, " line, and more")
+    press(win, "enter")
+    type(a, "third")
+    wait(a, 5000, proc() { return str.contains(a.view().value(), "third") })
+    same("one can write in it", str.split(a.view().value(), "\n")[1:4], ["first", "second line, and more", "third"])
+    press(win, "Ctrl+o")
+    wait(a, 5000, proc() { return str.contains(bytes_to_string(files.read_bytes(name)), "third") })
+    same("save", bytes_to_string(files.read_bytes(name)), "first\nsecond line, and more\nthird\n")
+    press(win, "Ctrl+x")
+    wait(a, 5000, proc() { return str.contains(a.view().value(), "Press Enter") })
+    holds("and leave", str.contains(a.view().value(), "The program has ended."))
+    a.end()
+}
+
+# --- at random ----------------------------------------------------------------------
+
+# A program that writes anything at all, and a user who does the same.
+# What was drawn piece by piece must be what one gets by drawing all of
+# it, and nothing may stop the terminal.
+proc test_random(steps, start) {
+    alloc seed := start
+    proc random(n) {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        return (seed >> 8) % n
+    }
+    alloc size := view.room_for(12, 40, 13)
+    now[0] := 1000
+    proc fresh() {
+        alloc win := ui.Window("Test", size[0], size[1])
+        win.clock := proc() { return now[0] }
+        return terminal.Terminal(win, {shell: ["sh"], argv: ["sh"], stays: true, start: proc(argv, h, w) { return Fake(argv, h, w) }})
+    }
+    alloc a := fresh()
+    alloc win := a.win
+    alloc words := ["abc", "hello world ", "the quick brown fox jumps over it", "漢字", "e\u0301", "🙂", "─┼╬", "\r\n", "\r\n", "\n", "\r", "\t", "\x08", "\x07"]
+    alloc keys2 := ["a", "enter", "up", "Shift+pageup", "Shift+pagedown", "Shift+home", "Shift+end", "Ctrl+Shift+T", "Ctrl+Shift+W", "Ctrl+pageup", "Ctrl+Shift+F", "escape", "Ctrl+Shift+A", "Ctrl+Shift+C", "Ctrl+Shift+V", "Ctrl++", "Ctrl+-", "Ctrl+0"]
+    alloc modes := ["1", "5", "6", "7", "25", "1000", "1002", "1003", "1004", "1006", "1049", "2004", "2026"]
+    proc piece() {
+        alloc k := random(20)
+        if k < 9 { return words[random(length(words))] }
+        if k == 9 { return bytes_to_string(random_bytes_of(random)) }
+        if k == 10 { return f"{E}[?{modes[random(length(modes))]}{random(2) == 0 ? "h" : "l"}" }
+        if k == 11 { return f"{E}[{random(8)};{random(60)}m" }
+        if k == 12 { return f"{E}[{[38, 48][random(2)]};5;{random(256)}m" }
+        if k == 13 { return E + "78DEMcH="[random(8)] }
+        if k == 14 { return f"{E}[{random(6)} q" }
+        return f"{E}[{random(14)};{random(45)}{"@ABCDEFGHIJKLMPSTXZ`adfgrsu"[random(27)]}"
+    }
+    alloc x := 0
+    alloc y := 0
+    alloc wrong := ""
+    for i in 0..steps {
+        alloc what := random(16)
+        if what < 9 {
+            alloc text := ""
+            for n in 0..1 + random(6) { text += piece() }
+            what := text
+            for tab in a.tabs {
+                if tab.program != none and (tab.view.shown or random(4) == 0) { tab.program.says := [text] }
+            }
+        } elif what < 11 {
+            what := keys2[random(length(keys2))]
+            if length(a.tabs) == 1 and what == "Ctrl+Shift+W" { what := "a" }
+            if length(a.tabs) > 3 and what == "Ctrl+Shift+T" { what := "b" }
+            press(win, what)
+        } elif what == 15 and random(6) == 0 {
+            win.handle(["resize", 60 + random(500), 60 + random(350)])
+        } else {
+            alloc kind := ["move", "down", "up", "wheel", "move"][random(5)]
+            x := random(win.w)
+            y := random(win.h)
+            what := kind == "move" ? [kind, x, y] : (kind == "wheel" ? [kind, x, y, random(2) * 2 - 1] : [kind, x, y, kind == "up" and win.held_button != 0 ? win.held_button : 1 + random(3)])
+            win.handle(what)
+        }
+        now[0] += random(150)
+        win.tick()
+        if a.ended {
+            # the last tab was closed, with a cross or from the menu
+            a := fresh()
+            win := a.win
+            win.tick()
+        }
+        if i % 5 != 4 { continue }
+        alloc s := a.view().screen
+        for r in s.rows {
+            if length(r.cells) != s.w or length(r.looks) != s.w { wrong := "the length of a row" }
+        }
+        if s.x < 0 or s.x >= s.w or s.y < 0 or s.y >= s.h { wrong := "the caret" }
+        # what is held back is not drawn yet
+        for each in a.tabs { each.view.screen.holds := false }
+        a.view().refresh()
+        win.tick()
+        alloc seen := win.pic.px
+        win.pic.px := list_repeat(0, win.w * win.h)
+        win.damage_all()
+        win.draw_all()
+        if win.pic.px != seen { wrong := "the picture" }
+        if wrong != "" {
+            wrong := f"{wrong} after step {i}, {what}, seed {start}"
+            canvas.target(win.pic)
+            canvas.save_png(args[1] + "/right.png")
+            canvas.target({px: seen, w: win.w, h: win.h, clip: [0, 0, win.w, win.h]})
+            canvas.save_png(args[1] + "/seen.png")
+            break
+        }
+    }
+    same(f"{steps} things at random", wrong, "")
+    a.end()
+}
+proc random_bytes_of(random) { return to_bytes([random(256) for i in 0..1 + random(12)]) }
+
+if length(args) > 2 and args[1] == "--states" {
+    for i in 2..length(args) {
+        alloc s := shown(12, 40, bytes_to_string(files.read_bytes(args[i])))
+        emit json.stringify(state_of(s))
+    }
+    exit(0)
+}
+if length(args) > 4 and args[2] == "--random" {
+    test_random(int(args[4]), int(args[3]))
+    t.finish()
+    exit(0)
+}
+pictures()
+test_tmux()
+test_screen()
+test_size()
+test_widths()
+test_keys()
+test_colors()
+test_view()
+test_window()
+if length(args) > 2 and args[2] != "--quick" { test_real(args[2]) }
+test_random(args[length(args) - 1] == "--quick" ? 300 : 2000, 7)
+t.finish()

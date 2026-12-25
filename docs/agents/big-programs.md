@@ -195,8 +195,9 @@ of it. Use it for new programs instead of drawing buttons by hand.
 
 ## Desktop applications: `tools/apps/`
 
-Programs for everyday work, on the toolkit. The first is the text editor
-in [`edit/`](../../tools/apps/edit/README.md); its README says what each
+Programs for everyday work, on the toolkit: the text editor in
+[`edit/`](../../tools/apps/edit/README.md) and the terminal in
+[`term/`](../../tools/apps/term/README.md). Their READMEs say what each
 file is for.
 
 - What a window shows is a class that takes the `Window` (`Editor` in
@@ -204,7 +205,12 @@ file is for.
   test can use all of it without a screen.
 - The text of a user must never be lost. Anything new that closes,
   replaces or reloads a text needs a test in `tests/edit/edit_test.omg`.
-- Suite: `tests/run.sh edit`.
+- The terminal's model, `term/screen.omg`, has to do what xterm does.
+  Programs count on details nobody would guess, so look up a sequence
+  before changing it, and compare with tmux (`tests/term/tmux.py`).
+- What a program writes into a terminal must never come back as if the
+  user had typed it: answers hold numbers, not text it has chosen.
+- Suites: `tests/run.sh edit term`.
 
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
