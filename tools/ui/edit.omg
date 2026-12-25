@@ -1,0 +1,331 @@
+;;;omg
+
+# tools/ui/edit.omg
+#
+# A text that is being edited, with a caret, a selection and undo.
+# Nothing here draws: text.omg shows it, and a test can drive it alone.
+#
+# A place in the text is [line, column], both from 0; the column counts
+# characters. `lines` holds each line as a list of Unicode numbers,
+# without its newline. The selection lies between `anchor` and `caret`.
+#
+# Everything that changes the text goes through replace(), which is
+# also all that undo has to know about.
+
+import "../lib/utf8.omg" as utf8
+
+proc before(a, b) {
+    return a[0] < b[0] or a[0] == b[0] and a[1] < b[1]
+}
+
+alloc MARKS := [
+    [0x300, 0x36F], [0x483, 0x489], [0x591, 0x5BD], [0x610, 0x61A], [0x64B, 0x65F], [0x1AB0, 0x1AFF], [0x1DC0, 0x1DFF],
+    [0x200D, 0x200D], [0x20D0, 0x20FF], [0xFE00, 0xFE0F], [0xFE20, 0xFE2F], [0x1F3FB, 0x1F3FF]
+]
+
+# A mark that belongs to the letter before it, such as an accent: the
+# caret does not stop between the two.
+proc is_mark(cp) {
+    if cp < 0x300 { return false }
+    for r in MARKS {
+        if cp >= r[0] and cp <= r[1] { return true }
+    }
+    return false
+}
+
+# 0 for blanks, 1 for what words are made of, 2 for the rest.
+proc kind_of(cp) {
+    if cp == 32 or cp == 9 or cp == 0xA0 { return 0 }
+    if cp >= 48 and cp <= 57 or cp >= 65 and cp <= 90 or cp >= 97 and cp <= 122 or cp == 95 { return 1 }
+    if cp >= 0xC0 and cp != 0xD7 and cp != 0xF7 and not (cp >= 0x2000 and cp <= 0x206F) and not (cp >= 0x3000 and cp <= 0x303F) { return 1 }
+    return 2
+}
+
+proc split_lines(cps) {
+    alloc out := []
+    alloc line := []
+    for i, cp in cps {
+        if cp == 10 {
+            append(out, line)
+            line := []
+        } elif cp == 13 {
+            # with a newline after it, part of that; on its own, one
+            if i + 1 >= length(cps) or cps[i + 1] != 10 {
+                append(out, line)
+                line := []
+            }
+        } else {
+            append(line, cp)
+        }
+    }
+    append(out, line)
+    return out
+}
+
+class Edit {
+    alloc lines := [[]]
+    alloc caret := [0, 0]
+    alloc anchor := [0, 0]
+    alloc past := []               # what undo() takes back
+    alloc future := []             # and redo() brings again
+    alloc joined := ""             # the kind of change that may join the last one
+    alloc edited := none           # proc(line, old, new): so many lines from `line` on became so many
+    alloc saved := 0               # how long `past` was when mark_saved() was called, -1 when that is lost
+
+    proc init(text) { self.set_text(text) }
+
+    # A new text, with nothing to undo.
+    proc set_text(text) {
+        alloc old := length(self.lines)
+        self.lines := split_lines(utf8.cps(text))
+        self.caret := [0, 0]
+        self.anchor := [0, 0]
+        self.past := []
+        self.future := []
+        self.joined := ""
+        self.saved := 0
+        if self.edited != none { self.edited(0, old, length(self.lines)) }
+        return none
+    }
+
+    proc text() { return self.text_in(self.first(), self.last()) }
+    proc first() { return [0, 0] }
+    proc last() {
+        alloc n := length(self.lines) - 1
+        return [n, length(self.lines[n])]
+    }
+
+    # The characters from a to b, with newlines.
+    proc cps_in(a, b) {
+        if a[0] == b[0] { return self.lines[a[0]][a[1]:b[1]] }
+        alloc out := self.lines[a[0]][a[1]:]
+        for i in a[0] + 1..b[0] {
+            append(out, 10)
+            for cp in self.lines[i] { append(out, cp) }
+        }
+        append(out, 10)
+        for cp2 in self.lines[b[0]][0:b[1]] { append(out, cp2) }
+        return out
+    }
+    proc text_in(a, b) { return utf8.encode(self.cps_in(a, b)) }
+
+    # --- the selection ---
+
+    proc has_selection() { return self.caret != self.anchor }
+    proc start() { return before(self.caret, self.anchor) ? self.caret : self.anchor }
+    proc end() { return before(self.caret, self.anchor) ? self.anchor : self.caret }
+    proc selected() { return self.text_in(self.start(), self.end()) }
+    proc select_all() {
+        self.anchor := self.first()
+        self.caret := self.last()
+        self.joined := ""
+        return none
+    }
+
+    # The nearest place that there is.
+    proc place(p) {
+        alloc line := p[0]
+        if line < 0 { return [0, 0] }
+        if line >= length(self.lines) { return self.last() }
+        alloc n := length(self.lines[line])
+        return [line, p[1] < 0 ? 0 : (p[1] > n ? n : p[1])]
+    }
+
+    # Put the caret there; with `extend` the other end of the selection
+    # stays where it is.
+    proc go(p, extend) {
+        self.caret := self.place(p)
+        if not extend { self.anchor := self.caret }
+        self.joined := ""
+        return none
+    }
+
+    # --- ways to go ---
+
+    proc left_of(p) {
+        if p[1] == 0 { return p[0] == 0 ? p : [p[0] - 1, length(self.lines[p[0] - 1])] }
+        alloc c := p[1] - 1
+        loop c > 0 and is_mark(self.lines[p[0]][c]) { c -= 1 }
+        return [p[0], c]
+    }
+    proc right_of(p) {
+        alloc line := self.lines[p[0]]
+        if p[1] >= length(line) { return p[0] + 1 < length(self.lines) ? [p[0] + 1, 0] : p }
+        alloc c := p[1] + 1
+        loop c < length(line) and is_mark(line[c]) { c += 1 }
+        return [p[0], c]
+    }
+    # The start of the word before p, and the end of the one after it.
+    proc word_left(p) {
+        if p[1] == 0 { return self.left_of(p) }
+        alloc line := self.lines[p[0]]
+        alloc c := p[1]
+        loop c > 0 and kind_of(line[c - 1]) == 0 { c -= 1 }
+        if c > 0 {
+            alloc k := kind_of(line[c - 1])
+            loop c > 0 and kind_of(line[c - 1]) == k { c -= 1 }
+        }
+        return [p[0], c]
+    }
+    proc word_right(p) {
+        alloc line := self.lines[p[0]]
+        alloc n := length(line)
+        if p[1] >= n { return self.right_of(p) }
+        alloc c := p[1]
+        loop c < n and kind_of(line[c]) == 0 { c += 1 }
+        if c < n {
+            alloc k := kind_of(line[c])
+            loop c < n and kind_of(line[c]) == k { c += 1 }
+        }
+        return [p[0], c]
+    }
+    # [from, to] of the word at p, or of what is there instead.
+    proc word_at(p) {
+        alloc line := self.lines[p[0]]
+        alloc n := length(line)
+        if n == 0 { return [p, p] }
+        alloc c := p[1] < n ? p[1] : n - 1
+        alloc k := kind_of(line[c])
+        alloc a := c
+        loop a > 0 and kind_of(line[a - 1]) == k { a -= 1 }
+        alloc b := c
+        loop b < n and kind_of(line[b]) == k { b += 1 }
+        return [[p[0], a], [p[0], b]]
+    }
+
+    # --- changing it ---
+
+    # Put `cps` where the text from a to b was. Returns where it ends.
+    proc swap(a, b, cps) {
+        alloc more := split_lines(cps)
+        alloc n := length(more)
+        alloc last_col := length(more[n - 1]) + (n == 1 ? a[1] : 0)
+        more[0] := [*self.lines[a[0]][0:a[1]], *more[0]]
+        more[n - 1] := [*more[n - 1], *self.lines[b[0]][b[1]:]]
+        alloc old := b[0] - a[0] + 1
+        if old == 1 and n == 1 {
+            self.lines[a[0]] := more[0]
+        } else {
+            self.lines := [*self.lines[0:a[0]], *more, *self.lines[b[0] + 1:]]
+        }
+        if self.edited != none { self.edited(a[0], old, n) }
+        return [a[0] + n - 1, last_col]
+    }
+
+    # The one way to change the text: what is from a to b becomes `cps`,
+    # and the caret stands after it. `kind` names changes of which many in
+    # a row are undone at once ("type", "erase"); "" is one of its own.
+    proc replace(a, b, cps, kind) {
+        alloc was := self.cps_in(a, b)
+        if length(was) == 0 and length(cps) == 0 { return none }
+        alloc here := [self.anchor, self.caret]
+        alloc to := self.swap(a, b, cps)
+        self.future := []
+        if self.saved > length(self.past) { self.saved := -1 }
+        alloc n := length(self.past)
+        alloc joins := kind != "" and kind == self.joined and n > 0 and self.saved != n
+        if joins and kind == "type" and length(was) == 0 {
+            alloc p := self.past[n - 1]
+            p.new := [*p.new, *cps]
+            p.end := to
+        } elif joins and kind == "erase" and length(cps) == 0 and (b == self.past[n - 1].a or a == self.past[n - 1].a) {
+            alloc q := self.past[n - 1]
+            q.old := b == q.a ? [*was, *q.old] : [*q.old, *was]
+            q.a := a
+            q.end := to
+        } else {
+            append(self.past, {a: a, old: was, new: cps, end: to, before: here})
+        }
+        self.caret := to
+        self.anchor := to
+        self.joined := kind
+        return none
+    }
+
+    # Type a text over the selection.
+    proc insert(cps, kind) {
+        return self.replace(self.start(), self.end(), cps, self.has_selection() ? "" : kind)
+    }
+
+    # Take away the selection, or what lies between the caret and `to`.
+    proc erase(to) {
+        if self.has_selection() { return self.replace(self.start(), self.end(), [], "") }
+        if before(to, self.caret) { return self.replace(to, self.caret, [], "erase") }
+        return self.replace(self.caret, to, [], "erase")
+    }
+
+    proc can_undo() { return length(self.past) > 0 }
+    proc can_redo() { return length(self.future) > 0 }
+
+    proc undo() {
+        if length(self.past) == 0 { return false }
+        alloc p := list_pop(self.past)
+        self.swap(p.a, p.end, p.old)
+        self.anchor := p.before[0]
+        self.caret := p.before[1]
+        append(self.future, p)
+        self.joined := ""
+        return true
+    }
+    proc redo() {
+        if length(self.future) == 0 { return false }
+        alloc p := list_pop(self.future)
+        self.caret := self.swap(p.a, self.end_of(p.a, p.old), p.new)
+        self.anchor := self.caret
+        append(self.past, p)
+        self.joined := ""
+        return true
+    }
+    # Where a text ends that starts at a.
+    proc end_of(a, cps) {
+        alloc line := a[0]
+        alloc col := a[1]
+        for cp in cps {
+            if cp == 10 {
+                line += 1
+                col := 0
+            } else {
+                col += 1
+            }
+        }
+        return [line, col]
+    }
+
+    # Has it changed since mark_saved()?
+    proc mark_saved() {
+        self.saved := length(self.past)
+        self.joined := ""
+        return none
+    }
+    proc is_changed() { return self.saved != length(self.past) }
+
+    # The next place of `find` from p on, or before it with by -1; around
+    # the end of the text. none when it is nowhere. `find` is one line.
+    proc find(find, p, by, same_case) {
+        alloc n := length(self.lines)
+        alloc m := length(find)
+        if m == 0 { return none }
+        alloc want := same_case ? find : [low(c) for c in find]
+        for k in 0..=n {
+            alloc at := (p[0] + k * by + n * 2) % n
+            alloc line := self.lines[at]
+            alloc last := length(line) - m
+            alloc c := by > 0 ? (k == 0 ? p[1] : 0) : (k == 0 ? (p[1] - 1 < last ? p[1] - 1 : last) : last)
+            loop c >= 0 and c <= last {
+                alloc i := 0
+                loop i < m and (line[c + i] == want[i] or same_case == false and low(line[c + i]) == want[i]) { i += 1 }
+                if i == m { return [at, c] }
+                c += by
+            }
+        }
+        return none
+    }
+}
+
+proc low(cp) {
+    if cp >= 65 and cp <= 90 or cp >= 0xC0 and cp <= 0xDE and cp != 0xD7 { return cp + 32 }
+    if cp >= 0x391 and cp <= 0x3A9 { return cp + 32 }
+    if cp >= 0x410 and cp <= 0x42F { return cp + 32 }
+    if cp >= 0x400 and cp <= 0x40F { return cp + 80 }
+    return cp
+}

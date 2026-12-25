@@ -1,0 +1,539 @@
+;;;omg
+
+# tools/ui/menus.omg
+#
+# Menus: the bar at the top of a window, the ones that open under it or
+# at the pointer, and Choice, which picks one of several.
+#
+# A menu is a list of items, or a proc that returns one, which is asked
+# each time the menu opens. An item is a dict; item() and its like make
+# them:
+#
+#     Bar([
+#         ["File", [
+#             item("Open...", "Ctrl+O", open_file),
+#             line(),
+#             item("Quit", "Ctrl+Q", quit)]],
+#         ["View", proc() { return [tick("Hidden files", hidden, show_hidden)] }]
+#     ])
+#
+# The keys written in the items of a bar work while its window has the
+# keyboard, whether the menu is open or not.
+
+import "../draw/canvas.omg" as canvas
+import "../lib/utf8.omg" as utf8
+import "theme.omg" as theme
+import "icons.omg" as icons
+import "core.omg" as core
+
+alloc ROW := 26
+
+proc item(text, key, fn) {
+    return {text: text, key: key, fn: fn, icon: "", on: none, enabled: true, items: none}
+}
+
+# An item that is on or off. `fn` is told what it becomes.
+proc tick(text, on, fn) {
+    alloc it := item(text, "", proc() { return fn(on == false) })
+    it.on := on
+    return it
+}
+
+# An item that opens another menu.
+proc more(text, items) {
+    alloc it := item(text, "", none)
+    it.items := items
+    return it
+}
+
+proc line() {
+    alloc it := item("", "", none)
+    it.enabled := false
+    return it
+}
+
+proc items_of(m) {
+    return type_of(m) == 5 ? m : m()
+}
+
+# --- an open menu -------------------------------------------------------------------
+
+class Menu extends core.Widget {
+    alloc role := "menu"
+    alloc focusable := true
+    alloc mark := -1               # the item under the pointer or the keys
+    alloc least := 0               # at least this many pixels wide
+    alloc off := 0                 # how far it is scrolled, when it is higher than the window
+    alloc bar := none              # the bar it belongs to
+    alloc sub := none              # the layer of the menu that is open beside it
+    alloc sub_timer := 0
+    alloc since := 0
+
+    proc init(items) {
+        super.init()
+        self.items := items_of(items)
+        self.cps := [utf8.cps(i.text) for i in self.items]
+    }
+    proc row_h(i) { return self.items[i].text == "" ? theme.px(9) : theme.px(ROW) }
+    proc wide() {
+        alloc a := 0
+        alloc b := 0
+        for i, it in self.items {
+            a := core.most_of(a, core.text_width(self.cps[i], "body"))
+            if it.key != "" { b := core.most_of(b, core.text_width(utf8.cps(it.key), "small") + theme.px(28)) }
+            if it.items != none { b := core.most_of(b, theme.px(20)) }
+        }
+        alloc w := core.most_of(self.least, a + b + theme.px(34 + 16))
+        return [w, w]
+    }
+    proc full() {
+        alloc h := theme.px(5) * 2
+        for i, it in self.items { h += self.row_h(i) }
+        return h
+    }
+    proc tall(w) { return [theme.px(60), self.full()] }
+    proc top_of(i) {
+        alloc y := self.y + theme.px(5) - self.off
+        for k in 0..i { y += self.row_h(k) }
+        return y
+    }
+    proc under(x, y) {
+        if x < self.x or x >= self.x + self.w or y < self.y or y >= self.y + self.h { return -1 }
+        alloc top := self.y + theme.px(5) - self.off
+        for i, it in self.items {
+            alloc h := self.row_h(i)
+            if y >= top and y < top + h { return it.text == "" ? -1 : i }
+            top += h
+        }
+        return -1
+    }
+    proc roll(by) {
+        alloc was := self.off
+        self.off := core.most_of(0, core.least_of(self.off + by, self.full() - self.h))
+        if was != self.off { self.damage() }
+        return none
+    }
+    proc set_mark(i) {
+        if i == self.mark { return none }
+        self.mark := i
+        self.damage()
+        if i >= 0 and self.h > 0 {
+            alloc y := self.top_of(i)
+            if y < self.y + theme.px(5) { self.roll(y - self.y - theme.px(5)) }
+            alloc end := y + self.row_h(i) + theme.px(5)
+            if end > self.y + self.h { self.roll(end - self.y - self.h) }
+        }
+        return none
+    }
+    # The next item that can be marked, from i on.
+    proc next(i, by) {
+        alloc n := length(self.items)
+        for k in 0..n {
+            i := (i + by + n) % n
+            if self.items[i].text != "" { return i }
+        }
+        return -1
+    }
+    proc close_sub() {
+        if self.sub_timer != 0 and self.win != none { self.win.cancel(self.sub_timer) }
+        self.sub_timer := 0
+        if self.sub != none {
+            alloc l := self.sub
+            self.sub := none
+            self.win.close_layer(l)
+        }
+        return none
+    }
+    proc open_sub(i, by_key) {
+        self.close_sub()
+        alloc it := self.items[i]
+        if it.items == none or it.enabled == false { return none }
+        alloc m := Menu(it.items)
+        m.name := it.text
+        m.bar := self.bar
+        m.since := self.win.now()
+        if by_key { m.mark := m.next(-1, 1) }
+        self.sub := self.win.popup(m, [self.x, self.top_of(i) - theme.px(5), self.w - theme.px(4), theme.px(ROW)], "right", none)
+        return none
+    }
+    # Do what item i is there for, with all menus closed first.
+    proc pick(i) {
+        if i < 0 { return none }
+        alloc it := self.items[i]
+        if it.enabled == false { return none }
+        if it.items != none { return self.open_sub(i, self.win.by_key) }
+        self.win.close_popups()
+        if it.fn != none { it.fn() }
+        return none
+    }
+    proc moved(x, y) {
+        alloc i := self.under(x, y)
+        if i == self.mark or i < 0 { return none }
+        self.set_mark(i)
+        # a moment later, so that the pointer can cross other items on
+        # its way into the menu beside this one
+        if self.sub_timer != 0 { self.win.cancel(self.sub_timer) }
+        self.sub_timer := self.win.after(180, proc() {
+            self.sub_timer := 0
+            if self.win != none and self.mark == i { self.open_sub(i, false) }
+        })
+        return none
+    }
+    proc leave() {
+        if self.sub == none { self.set_mark(-1) }
+        return super.leave()
+    }
+    proc press(x, y, button, clicks, held) { return true }
+    proc release(x, y, button) { return self.pick(self.under(x, y)) }
+    # The button came up here after it went down on the bar.
+    proc let_up(x, y) {
+        if self.win.now() - self.since > 250 { self.pick(self.under(x, y)) }
+        return none
+    }
+    proc wheel(turn, x, y) {
+        self.roll(0 - turn * theme.px(ROW) * 2)
+        return true
+    }
+    proc key(name, held) {
+        if name == "down" { self.set_mark(self.next(self.mark, 1))  return true }
+        if name == "up" { self.set_mark(self.next(self.mark < 0 ? 0 : self.mark, -1))  return true }
+        if name == "home" { self.set_mark(self.next(-1, 1))  return true }
+        if name == "end" { self.set_mark(self.next(0, -1))  return true }
+        if name == "enter" or name == "space" { self.pick(self.mark)  return true }
+        if name == "right" {
+            if self.mark >= 0 and self.items[self.mark].items != none and self.items[self.mark].enabled {
+                self.open_sub(self.mark, true)
+            } elif self.bar != none {
+                self.bar.step(1)
+            }
+            return true
+        }
+        if name == "left" {
+            alloc below := self.win.layers[length(self.win.layers) - 2].root
+            if below is Menu {
+                below.close_sub()
+            } elif self.bar != none {
+                self.bar.step(-1)
+            }
+            return true
+        }
+        if name == "tab" { return true }
+        if length(name) == 1 and held <= core.SHIFT {
+            # the next one that starts with this letter
+            alloc want := core.lower(name)
+            alloc n := length(self.items)
+            for k in 1..=n {
+                alloc i := (core.most_of(self.mark, -1) + k + n) % n
+                if self.items[i].text != "" and core.lower(self.items[i].text[0:1]) == want {
+                    self.set_mark(i)
+                    break
+                }
+            }
+            return true
+        }
+        return false
+    }
+    proc parts() {
+        alloc out := []
+        for i, it in self.items {
+            alloc rect := [self.x, self.top_of(i), self.w, self.row_h(i)]
+            if it.text == "" {
+                append(out, {role: "separator", name: "", value: "", states: [], rect: rect, kids: []})
+                continue
+            }
+            alloc st := []
+            if it.on != none { append(st, it.on ? "checked" : "unchecked") }
+            if it.items != none { append(st, "has a menu") }
+            if it.enabled == false { append(st, "disabled") }
+            if i == self.mark { append(st, "marked") }
+            append(out, {role: it.on == none ? "menuitem" : "menuitemcheckbox", name: it.text, value: it.key, states: st, rect: rect, kids: []})
+        }
+        return out
+    }
+    proc paint() {
+        alloc c := theme.color
+        alloc clip := canvas.get_clip()
+        alloc edge := theme.px(1)
+        canvas.clip(core.most_of(clip[0], self.x), core.most_of(clip[1], self.y + edge), core.least_of(clip[2], self.x + self.w), core.least_of(clip[3], self.y + self.h - edge))
+        alloc y := self.y + theme.px(5) - self.off
+        for i, it in self.items {
+            alloc h := self.row_h(i)
+            if it.text == "" {
+                canvas.fill(self.x + theme.px(10), y + h // 2, self.w - theme.px(20), edge, c.line)
+            } else {
+                alloc on := i == self.mark and it.enabled
+                if on { canvas.round_rect(self.x + theme.px(5), y, self.w - theme.px(10), h, theme.px(4), 0, c.accent) }
+                alloc ink := on ? c.on_accent : (it.enabled ? c.text : c.off)
+                alloc s := theme.px(16)
+                alloc sign := it.on == true ? "check" : it.icon
+                if sign != "" { icons.draw(sign, self.x + theme.px(11), y + (h - s) // 2, s, ink) }
+                alloc x := self.x + theme.px(34)
+                core.text_in(self.cps[i], "body", x, y, self.x + self.w - theme.px(12) - x, h, "start", ink)
+                if it.key != "" { core.text_in(utf8.cps(it.key), "small", x, y, self.x + self.w - theme.px(14) - x, h, "end", on ? c.on_accent : (it.enabled ? c.muted : c.off)) }
+                if it.items != none { icons.draw("right", self.x + self.w - s - theme.px(8), y + (h - s) // 2, s, ink) }
+            }
+            y += h
+        }
+        canvas.clip(clip[0], clip[1], clip[2], clip[3])
+        return none
+    }
+}
+
+# Open a menu with its corner at (x, y): for the right mouse button.
+proc open_at(win, items, x, y) {
+    alloc m := Menu(items)
+    if length(m.items) == 0 { return none }
+    m.name := "Menu"
+    m.since := win.now()
+    return win.popup(m, [x, y, 1, 1], "", none)
+}
+
+# --- the bar ------------------------------------------------------------------------
+
+class Bar extends core.Widget {
+    alloc role := "menubar"
+    alloc fills := [true, false]
+    alloc mark := -1
+    alloc opened := -1             # the menu that is open
+    alloc layer := none
+
+    # menus: [[name, items], ...]
+    proc init(menus) {
+        super.init()
+        self.menus := menus
+        self.cps := [utf8.cps(m[0]) for m in menus]
+    }
+    proc attach(win, up) {
+        super.attach(win, up)
+        append(win.catchers, self)
+        return none
+    }
+    proc detach() {
+        if self.win != none { self.win.catchers := [k for k in self.win.catchers if k.id != self.id] }
+        return super.detach()
+    }
+    proc spots() {
+        alloc out := []
+        alloc x := self.x + theme.px(4)
+        for c in self.cps {
+            alloc w := core.text_width(c, "body") + theme.px(20)
+            append(out, [x, w])
+            x += w
+        }
+        return out
+    }
+    proc wide() {
+        alloc w := theme.px(8)
+        for c in self.cps { w += core.text_width(c, "body") + theme.px(20) }
+        return [w, w]
+    }
+    proc tall(w) { return [theme.px(30), theme.px(30)] }
+    proc under(x) {
+        for i, s in self.spots() {
+            if x >= s[0] and x < s[0] + s[1] { return i }
+        }
+        return -1
+    }
+    proc open_menu(i, by_key) {
+        self.win.close_popups()
+        if i < 0 { return none }
+        alloc m := Menu(self.menus[i][1])
+        m.name := self.menus[i][0]
+        m.bar := self
+        m.since := self.win.now()
+        if by_key { m.mark := m.next(-1, 1) }
+        alloc s := self.spots()[i]
+        self.layer := self.win.popup(m, [s[0], self.y, s[1], self.h - theme.px(2)], "", proc() {
+            self.opened := -1
+            self.layer := none
+            self.damage()
+        })
+        self.opened := i
+        self.damage()
+        return none
+    }
+    # From an open menu to the one beside it.
+    proc step(by) {
+        alloc n := length(self.menus)
+        return self.open_menu((self.opened + by + n) % n, true)
+    }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        self.open_menu(self.under(x), false)
+        return false                              # the button may come up in the menu
+    }
+    proc moved(x, y) {
+        alloc i := self.under(x)
+        if i != self.mark {
+            self.mark := i
+            self.damage()
+            if self.opened >= 0 and i >= 0 and i != self.opened { self.open_menu(i, false) }
+        }
+        return none
+    }
+    proc leave() {
+        self.mark := -1
+        self.damage()
+        return super.leave()
+    }
+    # A key that no widget wanted: F10, Alt with the first letter of a
+    # menu, or one that is written in an item.
+    proc catch_key(name, held, text) {
+        if text == "f10" { self.open_menu(0, true)  return true }
+        if held == core.ALT and length(name) == 1 {
+            for i, m in self.menus {
+                if core.lower(m[0][0:1]) == core.lower(name) { self.open_menu(i, true)  return true }
+            }
+        }
+        for m2 in self.menus {
+            alloc it := find_key(items_of(m2[1]), text)
+            if it != none {
+                if it.enabled and it.fn != none { it.fn() }
+                return true
+            }
+        }
+        return false
+    }
+    proc parts() {
+        alloc out := []
+        for i, s in self.spots() {
+            append(out, {role: "menuitem", name: self.menus[i][0], value: "", states: i == self.opened ? ["open"] : [], rect: [s[0], self.y, s[1], self.h], kids: []})
+        }
+        return out
+    }
+    proc paint() {
+        alloc c := theme.color
+        canvas.fill(self.x, self.y, self.w, self.h, c.head)
+        canvas.fill(self.x, self.y + self.h - theme.px(1), self.w, theme.px(1), c.line)
+        for i, s in self.spots() {
+            if i == self.opened or i == self.mark {
+                canvas.round_rect(s[0], self.y + theme.px(3), s[1], self.h - theme.px(7), theme.px(4), 0, i == self.opened ? c.pick : c.raised_down)
+            }
+            core.text_in(self.cps[i], "body", s[0], self.y, s[1], self.h - theme.px(1), "center", c.text)
+        }
+        return none
+    }
+}
+
+proc find_key(items, text) {
+    for it in items {
+        if it.key != "" and core.lower(it.key) == text { return it }
+        if it.items != none {
+            alloc r := find_key(items_of(it.items), text)
+            if r != none { return r }
+        }
+    }
+    return none
+}
+
+# --- one of several -----------------------------------------------------------------
+
+# A field that opens a list to choose from. `at` counts from 0, -1 for
+# none; `fn` is told the new one.
+class Choice extends core.Widget {
+    alloc role := "combobox"
+    alloc focusable := true
+    alloc hovers := true
+    alloc fills := [true, false]
+    alloc layer := none
+
+    proc init(name, options, at, fn) {
+        super.init()
+        self.name := name
+        self.at := at
+        self.fn := fn
+        self.set_options(options)
+    }
+    proc set_options(options) {
+        self.options := options
+        self.cps := [utf8.cps(o) for o in options]
+        if self.at >= length(options) { self.at := -1 }
+        self.changed()
+        return none
+    }
+    # Another one; `fn` is not called for it.
+    proc set_at(at) {
+        self.at := at >= 0 and at < length(self.options) ? at : -1
+        self.damage()
+        return none
+    }
+    # The same as when the user does it.
+    proc choose(at) {
+        if at == self.at or at < 0 or at >= length(self.options) { return none }
+        self.set_at(at)
+        if self.fn != none { self.fn(at) }
+        return none
+    }
+    proc value() { return self.at >= 0 ? self.options[self.at] : "" }
+    proc states() { return self.layer != none ? ["open"] : [] }
+    proc wide() {
+        alloc w := theme.px(60)
+        for c in self.cps { w := core.most_of(w, core.text_width(c, "body")) }
+        return [theme.px(80), core.least_of(w + theme.px(40), theme.px(320))]
+    }
+    proc tall(w) { return [theme.px(28), theme.px(28)] }
+    proc open_list() {
+        alloc items := []
+        for i, o in self.options {
+            append(items, self.option(i, o))
+        }
+        if length(items) == 0 { return none }
+        alloc m := Menu(items)
+        m.name := self.name
+        m.mark := core.most_of(self.at, 0)
+        m.least := self.w
+        m.since := self.win.now()
+        self.layer := self.win.popup(m, [self.x, self.y - theme.px(2), self.w, self.h + theme.px(4)], "", proc() {
+            self.layer := none
+            self.damage()
+        })
+        alloc mark := m.mark
+        m.mark := -1
+        m.set_mark(mark)                          # scrolls to it
+        self.damage()
+        return none
+    }
+    proc option(i, text) {
+        alloc it := item(text == "" ? " " : text, "", proc() { self.choose(i) })
+        it.on := i == self.at
+        return it
+    }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        self.open_list()
+        return false
+    }
+    proc key(name, held) {
+        alloc n := length(self.options)
+        if name == "space" or name == "enter" and held == 0 or name == "down" and held == core.ALT { self.open_list()  return true }
+        if held > core.SHIFT { return false }
+        if name == "down" { self.choose(core.least_of(self.at + 1, n - 1))  return true }
+        if name == "up" { self.choose(core.most_of(self.at - 1, 0))  return true }
+        if name == "home" { self.choose(0)  return true }
+        if name == "end" { self.choose(n - 1)  return true }
+        if length(name) == 1 {
+            for k in 1..=n {
+                alloc i := (self.at + k + n) % n
+                if core.lower(self.options[i][0:1]) == core.lower(name) {
+                    self.choose(i)
+                    break
+                }
+            }
+            return true
+        }
+        return false
+    }
+    proc paint() {
+        alloc c := theme.color
+        alloc ok := self.usable()
+        alloc r := theme.px(5)
+        canvas.round_rect(self.x, self.y, self.w, self.h, r, 0, ok and (self.hot or self.layer != none) ? c.raised_hover : c.raised)
+        canvas.round_rect(self.x, self.y, self.w, self.h, r, theme.px(1), ok ? c.edge : c.line)
+        alloc ink := ok ? c.text : c.off
+        if self.at >= 0 { core.text_in(self.cps[self.at], "body", self.x + theme.px(10), self.y, self.w - theme.px(38), self.h, "start", ink) }
+        alloc s := theme.px(16)
+        icons.draw("down", self.x + self.w - s - theme.px(7), self.y + (self.h - s) // 2, s, ink)
+        if self.ringed() { core.ring(self.x, self.y, self.w, self.h, r) }
+        return none
+    }
+}
