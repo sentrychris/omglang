@@ -29,6 +29,7 @@ replaced it.
 | [24](0024-filesystem.md) | OMGFS 3: nothing is written over, everything has a checksum | accepted; built |
 | [25](0025-who-runs-next.md) | Whoever has had least of the processor runs next, and the kernel's memory grows | accepted; built |
 | [27](0027-default-values-of-parameters.md) | A parameter can have a default value | accepted; built |
+| [28](0028-backups.md) | A backup is a directory of ZIP files that any computer can read | accepted; built |
 | [32](0032-machine-code-for-arm.md) | Machine code for ARM comes from the same back end, with its instructions apart | accepted; built |
 | [33](0033-machine-code-for-macos.md) | Programs for macOS call its C library, and `omg` writes and signs the file | accepted; built |
 

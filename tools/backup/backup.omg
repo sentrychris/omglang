@@ -1,0 +1,241 @@
+;;;omg
+
+# tools/backup/backup.omg
+#
+# omg-backup: older versions of files, on a stick or another disk. README.md is the guide.
+
+import "../lib/clock.omg" as clock
+import "../unix/lib/cmd.omg" as cmd
+import "keep.omg" as keep
+import "restore.omg" as restore
+import "save.omg" as save
+import "store.omg" as store
+import "talk.omg" as talk
+import "work.omg" as work
+
+alloc USAGE := "Usage: omg-backup WHAT WHERE [more]
+
+Keeps older versions of your files on a stick or another disk. WHERE is a directory
+there that only this program uses. The first time it makes it.
+
+  save WHERE [FOLDER...]      save them as a new version: only what is new takes room.
+                              Without a FOLDER as the last time, or your home
+      --without PATTERN       but not what is called like that, as in '*.iso'; with a /
+                              in it for one place, as in 'Downloads/old'
+      --keep-all              do not forget old versions. Otherwise all of the last day
+                              stay, of the last month one a day, and before that one a
+                              week
+  list WHERE                  the versions
+  list WHERE PATH             the versions that a file has there, or what is in a folder
+  restore WHERE [PATH...]     give back these files and folders, or everything
+      --version NUMBER        as they were then, and not in the last one
+      --to DIRECTORY          put them there, and not where they were
+      --replace               also in place of files that are different now
+  check WHERE                 read everything, and say what is damaged
+  forget WHERE NUMBER...      remove these versions
+
+Exit code 1: something was left out, or is damaged."
+
+# An error that main() ends with, so that everything that was begun is ended first.
+proc fail(text) { panic(text) }
+proc date(ms) {
+    alloc t := clock.local(ms)
+    return f"{t.year}-{clock.two(t.month)}-{clock.two(t.day)} {clock.two(t.hour)}:{clock.two(t.minute)}"
+}
+proc plural(n, one, many) { return n == 1 ? f"1 {one}" : f"{n} {many}" }
+
+# How far it is, in one line that stays where it is. Only for somebody who looks at it.
+alloc shown := {width: 0}
+proc say_on_line(text) {
+    if not cmd.is_terminal(2) { return none }
+    alloc most := (cmd.width() ?? 80) - 1
+    if length(text) > most { text := text[:most] }
+    alloc wide := length(text)
+    cmd.to_stderr("\r" + cmd.pad_right(text, shown.width) + "\r")
+    shown.width := wide
+    return none
+}
+
+proc some(list, says) {
+    for i, x in list {
+        if i == 20 {
+            cmd.to_stderr(f"  and {length(list) - 20} more\n")
+            break
+        }
+        cmd.to_stderr("  " + says(x) + "\n")
+    }
+    return none
+}
+
+# --- what it can do -----------------------------------------------------------------
+
+proc do_save(dir, folders, without, thin) {
+    alloc r := work.save_to(dir, {folders: folders, without: without, thin: thin, warn: proc(text) {
+        say_on_line("")
+        return cmd.to_stderr(f"omg-backup: {text}\n")
+    }, say: proc(done, of, path) { return say_on_line(f"{of > 0 ? done * 100 // of : 0}%  {path}") }, store: store.usual()})
+    say_on_line("")
+    emit f"Version {r.nr}: {plural(r.files, "file", "files")}, {work.size(r.bytes)}. It takes {work.size(r.fresh)}."
+    if length(r.moving) > 0 {
+        cmd.to_stderr("These changed all the time while they were read, so there may be a mixture of old and new in them:\n")
+        some(r.moving, proc(p) { return p })
+    }
+    if length(r.left_out) > 0 {
+        cmd.to_stderr("These could not be saved:\n")
+        some(r.left_out, proc(p) { return f"{p[0]}: {p[1]}" })
+    }
+    return length(r.left_out) > 0 ? 1 : 0
+}
+
+proc do_forget(s, numbers) {
+    alloc there := [v.nr for v in s.versions()]
+    alloc out := []
+    for n in numbers {
+        alloc nr := cmd.number(n, "the version")
+        if not (nr in there) { fail(f"there is no version {nr}") }
+        if not (nr in out) { append(out, nr) }
+    }
+    alloc made := work.forget(s, out, proc(done, of) { return say_on_line(f"Making room, {done} of {of}") })
+    say_on_line("")
+    if made == none { fail(work.IS_READ) }
+    emit f"{length(out) == 1 ? "It is" : "They are"} gone, and {work.size(made)} are free again."
+    return 0
+}
+
+proc do_list(s, dir) {
+    for v in s.versions() {
+        if "fault" in v {
+            emit f"{cmd.pad_left(f"{v.nr}", 5)}  {v.fault}"
+            continue
+        }
+        alloc files := 0
+        alloc bytes := 0
+        for f in v.folders {
+            files += f["files"]
+            bytes += f["bytes"]
+        }
+        alloc lack := v.left_out > 0 ? f", {v.left_out} could not be saved" : ""
+        emit f"{cmd.pad_left(f"{v.nr}", 5)}  {date(v.made)}  {plural(files, "file", "files")}, {work.size(bytes)}, it takes {work.size(v.new)}{lack}: {list_join([f["path"] for f in v.folders], ", ")}"
+    }
+    if length(s.versions()) == 0 { emit "There is no version in it yet." }
+    return 0
+}
+
+proc do_look(s, wanted) {
+    alloc all := restore.history(s, wanted)
+    if length(all) == 0 { fail(f"there is nothing called {wanted} in any version") }
+    alloc last := all[length(all) - 1]
+    if last.entry["kind"] == "dir" {
+        alloc v := s.version(last.nr)
+        alloc [folder, rel] := restore.place_of(v, wanted)
+        alloc next := restore.entries(s, folder, rel, none)
+        emit f"In version {last.nr}, of {date(last.made)}:"
+        loop true {
+            alloc e := next()
+            if e == none { return 0 }
+            alloc p := save.text_of(e, "path")
+            alloc name := rel == "" ? p : p[length(rel) + 1:]
+            if name == "" or str_find(name, "/") >= 0 { continue }
+            emit e["kind"] == "file" ? f"{cmd.pad_left(work.size(e["size"]), 9)}  {date(e["time"])}  {name}" : f"{cmd.pad_left("", 9)}  {e["kind"] == "missing" ? cmd.pad_right("not saved", 16) : date(e["time"])}  {name}{e["kind"] == "dir" ? "/" : ""}"
+        }
+    }
+    for h in all {
+        if not h.new { continue }
+        emit f"{cmd.pad_left(f"{h.nr}", 5)}  {date(h.made)}  " + (h.entry["kind"] == "file" ? f"{work.size(h.entry["size"])}, last changed {date(h.entry["time"])}" : h.entry["kind"])
+    }
+    return 0
+}
+
+proc do_restore(s, wanted, number, to, replace) {
+    alloc all := [v for v in s.versions() if not ("fault" in v)]
+    alloc v := none
+    if number != none {
+        v := s.version(cmd.number(number, "the version"))
+        if "fault" in v { fail(length([x for x in s.versions() if x.nr == v.nr]) == 0 ? f"there is no version {v.nr}" : f"version {v.nr} cannot be read: {v.fault}") }
+    } elif length(all) == 0 {
+        fail("there is no version that can be read")
+    } else {
+        # The last one that has all of it: whoever looks for something that is gone finds it.
+        alloc i := length(all) - 1
+        loop i >= 0 and v == none {
+            if length([w for w in wanted if not is_in(s, all[i], w)]) == 0 { v := all[i] }
+            i -= 1
+        }
+        if v == none { fail(length(wanted) == 1 ? f"there is nothing called {wanted[0]} in any version" : "no version has all of these") }
+        if length(wanted) > 0 and v.nr != all[length(all) - 1].nr { emit f"From version {v.nr}, of {date(v.made)}, the last one that has it." }
+    }
+    alloc r := restore.restore(s, v, wanted, {to: to, replace: replace, say: proc(files, bytes, path) { return say_on_line(f"{work.size(bytes)}  {path}") }})
+    say_on_line("")
+    emit f"{plural(r.files, "file is", "files are")} back, {work.size(r.bytes)}." + (r.same > 0 ? f" {r.same} {r.same == 1 ? "was" : "were"} there already." : "")
+    if length(r.kept) > 0 {
+        cmd.to_stderr("These are different now and were left as they are. With --replace they are replaced, and with --to the old ones go somewhere else:\n")
+        some(r.kept, proc(p) { return p })
+    }
+    if length(r.failed) > 0 {
+        cmd.to_stderr("These could not be given back:\n")
+        some(r.failed, proc(p) { return f"{p[0]}: {p[1]}" })
+    }
+    if r.lost { cmd.to_stderr("A part of the list of files is damaged, so there may have been more. Try an older version too.\n") }
+    if r.plain > 0 { cmd.to_stderr(f"The disk could not keep who may read {r.plain} of them.\n") }
+    return length(r.kept) + length(r.failed) > 0 or r.lost ? 1 : 0
+}
+
+proc is_in(s, v, wanted) {
+    alloc place := restore.place_of(v, wanted)
+    if place == none { return false }
+    alloc e := none
+    try { e := restore.entries(s, place[0], place[1], proc(name) { return none })() } except e2 { }
+    return e != none and e["kind"] != "missing" and save.text_of(e, "path") == place[1]
+}
+
+proc do_check(s) {
+    alloc r := restore.check(s, proc(done, of) { return done % 16 == 0 ? say_on_line(f"{done * 100 // (of > done ? of : done)}%") : none })
+    say_on_line("")
+    alloc fine := true
+    for v in r.versions {
+        if v.fault == "" and length(v.damaged) == 0 { continue }
+        fine := false
+        emit f"Version {v.nr}{v.made == none ? "" : ", of " + date(v.made)}: " + (v.fault != "" ? v.fault : f"{plural(length(v.damaged), "file is", "files are")} damaged")
+        some(v.damaged, proc(p) { return p })
+    }
+    emit f"{plural(length(r.versions), "version", "versions")}, {plural(r.pieces, "piece", "pieces")}, {fine ? "and everything can be read." : f"{r.bad} damaged. What your files still have is saved again the next time."}"
+    return fine ? 0 : 1
+}
+
+proc main() {
+    alloc o := cmd.options("|w:v:t:rk", {"without": "w", "version": "v", "to": "t", "replace": "r", "keep-all": "k"})
+    if length(o.rest) < 2 { fail("see omg-backup --help") }
+    alloc what := o.rest[0]
+    alloc dir := cmd.whole_path(o.rest[1])
+    alloc more := o.rest[2:]
+    if what == "save" {
+        alloc without := [g[1] for g in o.given if g[0] == "w"]
+        return keep.alone(dir, proc() { return do_save(dir, [cmd.whole_path(p) for p in more], without, o.k == 0) })
+    }
+    if not (what in ["list", "restore", "check", "forget"]) { fail(f"what does '{what}' mean? See omg-backup --help") }
+    if what == "forget" and length(more) == 0 { fail("which versions? See omg-backup list") }
+    # Opened only when nobody else changes it any more.
+    alloc s := proc() { return store.open(dir, store.usual()) }
+    if what == "check" { return keep.alone(dir, proc() { return do_check(s()) }) }
+    if what == "forget" { return keep.alone(dir, proc() { return do_forget(s(), more) }) }
+    if what == "restore" { return work.reading(dir, proc(s) { return do_restore(s, [cmd.whole_path(p) for p in more], o.v, o.t == none ? none : cmd.whole_path(o.t), o.r > 0) }) }
+    return work.reading(dir, proc(s) { return length(more) == 0 ? do_list(s, dir) : do_look(s, cmd.whole_path(more[0])) })
+}
+
+if length(args) < 2 or args[1] == "-h" or args[1] == "--help" {
+    emit USAGE
+    exit(length(args) < 2 ? 1 : 0)
+}
+if length(args) == 2 and args[1] == "--talk" {
+    talk.serve({hear: proc() { return stdin_readline() }, disks: work.disks, say: proc(line) {
+        emit line
+        return none
+    }})
+    exit(0)
+}
+alloc code := 0
+try { code := main() } except e {
+    say_on_line("")
+    exit_with_error("omg-backup: " + store.reason(e))
+}
+exit(code ?? 0)

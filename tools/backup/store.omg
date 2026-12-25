@@ -1,0 +1,612 @@
+;;;omg
+
+# tools/backup/store.omg
+#
+# A backup on a disk: pieces of files, each under its checksum, and the versions that are
+# made of them. A piece that is there is never written again, so a version costs what is new
+# in it. README.md says how it looks, for whoever has to read one without this program.
+#
+#     alloc s := store.open("/media/STICK/backup", store.usual())
+#     alloc name := s.put(bytes)                 # up to PIECE of them
+#     s.add_version({...})                       # which makes them count
+#     s.get(name)
+#
+# What keeps an older version safe is the order of writing: pieces go into new files, which
+# get their names when they are on the disk, and a version is written when all of its pieces
+# are. Nothing that is there is changed. Only clean() removes, and only what no version has.
+
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "std/json" as json
+import "std/str" as str
+import "../lib/deflate.omg" as deflate
+import "../lib/zip.omg" as zip
+
+alloc FORMAT := 1
+alloc PIECE := 1_048_576
+alloc SMALL := 8_388_608
+alloc MANY := 32
+alloc MARK := "omg-backup pieces "       # the comment of each: this, and a checksum of its list
+alloc ABOUT := "backup.json"
+
+# What a store needs of the computer, for tests that let something fail:
+#   changing(what, path)   is called before anything on the disk is changed
+#   write(h, bytes)        writes them
+#   settle(dir)            returns when everything that was written there is on the disk
+#   pack                   how many bytes a file with pieces has, or how many pieces, when it is
+#                          closed
+#   names                  how many pieces the entry of a file names itself, and how many of them
+#                          one piece names for it if it has more
+proc usual() {
+    return {
+        pack: [67_108_864, 8192],
+        names: [1000, 8192],
+        changing: proc(what, path) { return none },
+        write: proc(h, b) { return file_write(h, b) },
+        settle: settle
+    }
+}
+
+# On OMG OS a file is on the disk when it has been closed. Elsewhere `sync` does it, and can do
+# it for one disk on Linux only.
+proc settle(dir) {
+    if not file_exists("/bin/sync") and not file_exists("/usr/bin/sync") { return none }
+    try {
+        if subprocess(["sync", "-f", dir]) != 0 { subprocess(["sync"]) }
+    } except e { }
+    return none
+}
+
+# What an error says, without its kind.
+proc reason(e) {
+    alloc text := f"{e}"
+    alloc at := str_find(text, "Error: ")
+    return at < 0 ? text : text[at + 7:]
+}
+
+proc is_backup(dir) { return file_exists(f"{dir}/{ABOUT}") }
+
+# What backup.json says: {format, name, made, id}, or none when it cannot be read. `id` is
+# different for each backup, also when two sticks have the same name.
+proc about(dir) {
+    alloc a := none
+    try { a := json.parse(read_file(f"{dir}/{ABOUT}")) } except e { }
+    return type_of(a) == 6 ? a : none
+}
+proc id_of(dir) {
+    alloc a := about(dir)
+    return a != none and "id" in a and type_of(a["id"]) == 4 ? a["id"] : ""
+}
+
+# Whether nothing is in there but what create() leaves when it is cut off.
+proc is_empty(dir) {
+    if not is_dir(dir) { return false }
+    for name in read_dir(dir) {
+        if name == "pieces" or name == "versions" {
+            if not is_dir(f"{dir}/{name}") or length(read_dir(f"{dir}/{name}")) > 0 { return false }
+        } elif not (name in ["READ-ME.txt", "recover.py", "READ-ME.txt.new", "recover.py.new", ABOUT + ".new"]) { return false }
+    }
+    return true
+}
+
+# A new one, in a directory that is empty or not there. `about` is what people should know of
+# it: {name, text, script, now}, the last one the time in ms.
+proc create(dir, about, o) {
+    if is_backup(dir) { panic(f"{dir} is a backup already") }
+    if file_exists(dir) and not is_empty(dir) { panic(f"{dir} is not empty, and no backup") }
+    o.changing("make", dir)
+    for d in ["", "/pieces", "/versions"] { make_dir(dir + d) }
+    alloc s := Store(dir, o)
+    s.write_whole("READ-ME.txt", string_bytes(about.text))
+    s.write_whole("recover.py", string_bytes(about.script))
+    # Last, as this makes it one.
+    s.write_about(about)
+    return s
+}
+
+proc open(dir, o) {
+    if not is_backup(dir) { panic(f"there is no backup in {dir}") }
+    alloc a := about(dir)
+    if a != none and "format" in a and a["format"] != FORMAT { panic("this backup was made by a newer version of this program") }
+    alloc s := Store(dir, o)
+    s.load()
+    return s
+}
+
+class Store {
+    proc init(dir, o) {
+        self.dir := dir
+        self.o := o
+        self.index := {}                 # by name: [pack, place, packed, size, method, sum]
+        self.other := {}                 # by name: places that are there besides
+        self.packs := {}                 # by number: {size, whole}
+        self.bad := {}                   # by number: names of pieces that were found damaged there
+        self.doubtful := {}              # by name: their places
+        self.news := []                  # what this run found out: [number, name, whether it is damaged]
+        self.sure := {}                  # by name: pieces that were read or written just now
+        self.made := []                  # numbers of the packs that were written just now
+        self.now := none                 # the pack that is being written
+        self.reading := none             # the pack that was read last: {nr, disk}
+    }
+
+    # --- the files ---
+
+    proc path(name) { return f"{self.dir}/{name}" }
+    proc settle() {
+        alloc settle := self.o.settle
+        return settle(self.dir)
+    }
+
+    # A small file that is there as a whole or not at all.
+    proc write_whole(name, b) {
+        alloc passing := self.path(name) + ".new"
+        self.o.changing("write", passing)
+        alloc h := file_open(passing, "wb")
+        try { self.o.write(h, b) } finally { file_close(h) }
+        self.settle()
+        self.o.changing("rename", passing)
+        file_rename(passing, self.path(name))
+        self.settle()
+        return none
+    }
+
+    proc write_about(about) {
+        return self.write_whole(ABOUT, string_bytes(json.stringify({"format": FORMAT, "name": about.name, "made": about.now, "id": bytes.to_hex(random_bytes(16))}) + "\n"))
+    }
+
+    proc remove(name) {
+        self.o.changing("remove", self.path(name))
+        return file_remove(self.path(name))
+    }
+
+    # The numbers of the files in here that are called like "00000012.zip".
+    proc numbered(dir, end) {
+        alloc out := []
+        for name in is_dir(self.path(dir)) ? read_dir(self.path(dir)) : [] {
+            if length(name) != 8 + length(end) or name[8:] != end { continue }
+            if length([c for c in name[:8] if str_find("0123456789", c) < 0]) == 0 { append(out, int(name[:8])) }
+        }
+        return out
+    }
+
+    # The pack with this number, open until another one is asked for.
+    proc reader(nr) {
+        if self.reading == none or self.reading.nr != nr {
+            self.close()
+            # Without looking at its list: where everything is has been in `index` since load().
+            self.reading := {nr: nr, zip: zip.Zip(self.path(pack_name(nr)))}
+        }
+        return self.reading.zip
+    }
+
+    proc close() {
+        if self.reading != none { self.reading.zip.close() }
+        self.reading := none
+        return none
+    }
+
+    # --- the pieces ---
+
+    proc load() {
+        try {
+            for nr, names in self.damaged() { self.bad[nr] := names }
+        } except e { }
+        for nr in self.numbered("pieces", ".zip") { self.load_pack(nr) }
+        return none
+    }
+
+    proc load_pack(nr) {
+        alloc pack := {size: 0, whole: true}
+        self.packs[f"{nr}"] := pack
+        alloc at := self.path(pack_name(nr))
+        alloc z := none
+        try {
+            pack.size := file_size(at)
+            z := zip.open(at)
+            if z.about != MARK + crypto.sha256_hex(z.at(z.start, pack.size - z.start - 22 - length(z.about))) {
+                z.close()
+                z := none
+            }
+        } except e { }
+        try {
+            # The list at its end is damaged. The pieces may be there all the same.
+            if z == none {
+                pack.whole := false
+                z := zip.open_damaged(at)
+            }
+        } except e { return none }
+        alloc bad := f"{nr}" in self.bad ? self.bad[f"{nr}"] : []
+        for e in z.entries {
+            if length(e.name) != 64 or e.size > PIECE { continue }
+            if length(bad) == 0 or not (e.name in bad) { self.found(e.name, place_of(nr, e)) } else {
+                if not (e.name in self.doubtful) { self.doubtful[e.name] := [] }
+                append(self.doubtful[e.name], place_of(nr, e))
+            }
+        }
+        z.close()
+        return none
+    }
+
+    proc found(name, place) {
+        if name in self.index {
+            if not (name in self.other) { self.other[name] := [] }
+            append(self.other[name], self.index[name])
+        }
+        self.index[name] := place
+        return none
+    }
+
+    proc has(name) { return name in self.index }
+
+    # Keep these bytes, if they are not there. Returns their name.
+    proc put(b) {
+        alloc name := crypto.sha256_hex(b)
+        if name in self.sure { return name }
+        # What is there may have been damaged since then, and now is the time to notice it.
+        if name in self.index or name in self.doubtful { try { self.get(name) } except e { } }
+        self.sure[name] := true
+        if name in self.index { return name }
+        return self.write(name, b)
+    }
+
+    proc write(name, b) {
+        if self.now == none { self.begin_pack() }
+        # What cannot be made smaller at its beginning is a photo, a film or packed already.
+        alloc start := length(b) > 131_072 ? b[:32_768] : none
+        alloc places := start != none and length(deflate.raw_with(start, 4)) > 31_000 ? 0 : 8
+        alloc e := self.now.whole({name: name, kind: "file", size: length(b), mode: 0o644, mtime: 0}, b, places)
+        self.found(name, place_of(self.now.nr, e))
+        if self.now.at >= self.o.pack[0] or length(self.now.list) >= self.o.pack[1] { self.end_pack() }
+        return name
+    }
+
+    proc begin_pack() {
+        alloc nr := 1
+        for n in self.numbered("pieces", ".zip") { if n >= nr { nr := n + 1 } }
+        # From a backup that was cut off.
+        for old in self.numbered("pieces", ".zip.part") { self.remove(pack_name(old) + ".part") }
+        alloc passing := self.path(pack_name(nr)) + ".part"
+        self.o.changing("write", passing)
+        self.now := Pack(self.path(pack_name(nr)), nr, self.o.write)
+        return none
+    }
+
+    # Put its list behind the pieces, and give it its name once it is on the disk.
+    proc end_pack() {
+        alloc p := self.now
+        if p == none { return none }
+        self.now := none
+        try { p.finish(MARK + crypto.sha256_hex(bytes.concat([p.listed(e) for e in p.list]))) } except e {
+            p.drop()
+            panic(reason(e))
+        }
+        self.settle()
+        self.o.changing("rename", p.passing)
+        file_rename(p.passing, p.path)
+        self.packs[f"{p.nr}"] := {size: file_size(p.path), whole: true}
+        append(self.made, f"{p.nr}")
+        self.settle()
+        return none
+    }
+
+    # After an error: nothing of the pack that was being written counts.
+    proc give_up() {
+        alloc p := self.now
+        if p == none { return none }
+        self.now := none
+        self.sure := {}
+        for e in p.list {
+            alloc name := bytes_to_string(e.name)
+            if name in self.index and self.index[name][0] == p.nr { dict_delete(self.index, name) }
+        }
+        try { self.o.changing("remove", p.passing) } except e { }
+        p.drop()
+        return none
+    }
+
+    # Remove also the packs that are finished. No version needs them, as there is none.
+    proc undo() {
+        self.give_up()
+        for nr in self.made { self.drop_pack(nr) }
+        self.made := []
+        self.sure := {}
+        return self.settle()
+    }
+
+    # The bytes with this name. When they are damaged that is an error, and `bad` knows it.
+    proc get(name) {
+        loop name in self.index {
+            alloc place := self.index[name]
+            alloc b := self.read(name, place)
+            if b != none { return b }
+            alloc nr := f"{place[0]}"
+            self.bad[nr] := [*(nr in self.bad ? self.bad[nr] : []), name]
+            append(self.news, [nr, name, true])
+            # Perhaps it is somewhere else, too.
+            if name in self.other and length(self.other[name]) > 0 {
+                self.index[name] := list_pop(self.other[name])
+            } else { dict_delete(self.index, name) }
+        }
+        # Found damaged another time. That may have been the plug or the computer.
+        for place in name in self.doubtful ? self.doubtful[name] : [] {
+            alloc b := self.read(name, place)
+            if b == none { continue }
+            alloc nr := f"{place[0]}"
+            self.bad[nr] := [n for n in self.bad[nr] if n != name]
+            append(self.news, [nr, name, false])
+            self.doubtful[name] := [p for p in self.doubtful[name] if p != place]
+            self.index[name] := place
+            return b
+        }
+        panic("a piece of it is damaged or missing in the backup")
+    }
+
+    # What is at this place, or none if it is not that.
+    proc read(name, place) {
+        alloc [nr, at, packed, size, method, sum] := place
+        alloc b := bytes_repeat(0, size)
+        alloc n := 0
+        try {
+            self.reader(nr).read({place: at, packed: packed, size: size, method: method, sum: sum, secret: false}, proc(part, from, to) {
+                bytes_copy(part, from, b, n, to - from)
+                n += to - from
+            })
+        } except e { return none }
+        return crypto.sha256_hex(b) == name ? b : none
+    }
+
+    # What damaged.json says.
+    proc damaged() {
+        try {
+            alloc all := json.parse(read_file(self.path("damaged.json")))
+            for nr, names in all { if type_of(names) != 5 { return {} } }
+            return all
+        } except e { return {} }
+    }
+
+    # Remember what get() has found damaged. The next version writes it again, if the files still
+    # have it. What others have written down meanwhile stays.
+    proc keep_bad() {
+        alloc before := self.damaged()
+        alloc all := {}
+        for nr in self.numbered("pieces", ".zip") { if f"{nr}" in before { all[f"{nr}"] := before[f"{nr}"] } }
+        for [nr, name, is_bad] in self.news {
+            if not file_exists(self.path(pack_name(int(nr)))) { continue }
+            alloc names := [n for n in (nr in all ? all[nr] : []) if n != name]
+            all[nr] := is_bad ? [*names, name] : names
+        }
+        for nr in dict_keys(all) { if length(all[nr]) == 0 { dict_delete(all, nr) } }
+        if json.stringify(all) != json.stringify(before) { self.write_whole("damaged.json", string_bytes(json.stringify(all) + "\n")) }
+        self.news := []
+        return none
+    }
+
+    # --- the pieces of a file ---
+
+    # Put their names into its entry, or where there are many into pieces: the entry has the
+    # names of those then.
+    proc set_parts(entry, parts) {
+        alloc [most, each] := self.o.names
+        if length(parts) <= most {
+            entry["parts"] := parts
+            return entry
+        }
+        entry["lists"] := []
+        alloc i := 0
+        loop i < length(parts) {
+            append(entry["lists"], self.put(string_bytes(list_join(parts[i:i + each < length(parts) ? i + each : length(parts)], "\n") + "\n")))
+            i += each
+        }
+        return entry
+    }
+    proc parts_of(entry) {
+        if not ("lists" in entry) { return entry["parts"] }
+        alloc out := []
+        for list in entry["lists"] { for name in str.split(bytes_to_string(self.get(list)), "\n") { if name != "" { append(out, name) } } }
+        return out
+    }
+
+    # --- lists of files ---
+
+    # Many small dicts as pieces. They are cut where the path says so and not after so many,
+    # so one new file changes one piece and not all behind it.
+    proc list_writer() {
+        alloc st := {names: [], lines: [], size: 0}
+        alloc cut := proc() {
+            if length(st.lines) > 0 { append(st.names, self.put(string_bytes(list_join(st.lines, "")))) }
+            st.lines := []
+            st.size := 0
+        }
+        return {add: proc(entry) {
+            alloc line := json.stringify(entry) + "\n"
+            alloc n := length(string_bytes(line))
+            if n > PIECE { panic("there is too much to say about one file") }
+            if st.size + n > PIECE { cut() }
+            append(st.lines, line)
+            st.size += n
+            if crypto.crc32(string_bytes(entry["path"])) & 511 == 0 { cut() }
+            return none
+        }, end: proc() {
+            cut()
+            return st.names
+        }}
+    }
+
+    # What such a list has, one after another: next() returns none at the end. What cannot be
+    # read is passed to `lost`, if there is one, and is otherwise an error.
+    proc list_reader(names, lost) {
+        alloc st := {nr: 0, lines: [], at: 0}
+        return proc() {
+            loop st.at >= length(st.lines) {
+                if st.nr >= length(names) { return none }
+                st.nr += 1
+                st.at := 0
+                st.lines := []
+                try { st.lines := [l for l in str.split(bytes_to_string(self.get(names[st.nr - 1])), "\n") if l != ""] } except e {
+                    if lost == none { panic(reason(e)) }
+                    lost(names[st.nr - 1])
+                }
+            }
+            st.at += 1
+            return json.parse(st.lines[st.at - 1])
+        }
+    }
+
+    # --- versions ---
+
+    # Everything of it has to be there before it is.
+    proc add_version(v) {
+        self.end_pack()
+        self.settle()
+        alloc nr := 1
+        for n in self.numbered("versions", ".json") { if n >= nr { nr := n + 1 } }
+        alloc line := json.stringify(v)
+        self.write_whole(version_name(nr), string_bytes(f"{line}\n{crypto.sha256_hex(string_bytes(line))}\n"))
+        self.made := []
+        return nr
+    }
+
+    # All of them, the oldest first, each with its number `nr`. One that cannot be read has
+    # only that and `fault`.
+    proc versions() { return [self.version(nr) for nr in self.numbered("versions", ".json")] }
+
+    proc version(nr) {
+        alloc v := none
+        try {
+            alloc lines := str.split(read_file(self.path(version_name(nr))), "\n")
+            if crypto.sha256_hex(string_bytes(lines[0])) == lines[1] { v := json.parse(lines[0]) }
+        } except e { }
+        if v == none { return {nr: nr, fault: "it is damaged"} }
+        v["nr"] := nr
+        return v
+    }
+
+    proc forget_version(nr) { return self.remove(version_name(nr)) }
+
+    # --- room ---
+
+    # The names of all pieces that some version needs besides those with these numbers, as the
+    # keys of a dict. An error when one of them cannot be read: then nobody knows.
+    proc needed(besides) {
+        alloc out := {}
+        for v in self.versions() {
+            if v.nr in besides { continue }
+            alloc why := self.needs(v, out)
+            if why != "" { panic(f"{why}, so nobody can say what it needs. Forget it first") }
+        }
+        return out
+    }
+    # The same for one version. Returns why that cannot be said, or "".
+    proc needs(v, out) {
+        if "fault" in v { return f"version {v.nr} is damaged" }
+        for f in v.folders {
+            alloc new := [name for name in f["list"] if not (name in out)]
+            for name in new { out[name] := true }
+            try {
+                alloc next := self.list_reader(new, none)
+                alloc e := next()
+                loop e != none {
+                    if e["kind"] == "file" {
+                        for name in "lists" in e ? e["lists"] : [] { out[name] := true }
+                        for name in self.parts_of(e) { out[name] := true }
+                    }
+                    e := next()
+                }
+            } except e { return f"the list of files of version {v.nr} is damaged" }
+        }
+        return ""
+    }
+
+    # Remove what is not `needed`. A pack of which less than half is needed is written anew, and
+    # so are small ones when there are many.
+    # Returns how many bytes that gave back. `say(done, of)` hears how far it is.
+    proc clean(needed, say) {
+        self.end_pack()
+        # Something that is needed and was not found may be where nothing could be read today.
+        alloc lost := length([1 for name in needed if not (name in self.index)]) > 0
+        alloc uses := {}
+        for nr in dict_keys(self.packs) { uses[nr] := {bytes: 0, names: []} }
+        for name in needed {
+            if not (name in self.index) { continue }
+            alloc place := self.index[name]
+            alloc u := uses[f"{place[0]}"]
+            u.bytes += place[2]
+            append(u.names, name)
+        }
+        alloc before := self.size()
+        alloc old := []
+        alloc todo := []
+        alloc small := []
+        for nr, u in uses {
+            if lost and (not self.packs[nr].whole or nr in self.bad) { continue }
+            if length(u.names) == 0 { append(old, nr) } elif u.bytes * 2 < self.packs[nr].size { append(todo, nr) } elif self.packs[nr].size < SMALL { append(small, nr) }
+        }
+        # Every version leaves a small one behind. They become a few large ones.
+        if length(small) >= MANY { todo := todo + small }
+        # First what costs nothing, then one after another, so that a disk that is nearly full
+        # has room for them.
+        for nr in old { self.drop_pack(nr) }
+        alloc moved := []
+        for i, nr in todo {
+            if say != none { say(i, length(todo)) }
+            alloc whole := true
+            for name in uses[nr].names {
+                alloc b := none
+                try { b := self.get(name) } except e { whole := false }
+                if b == none { continue }
+                # It may have been found in another place, as this one is damaged.
+                if f"{self.index[name][0]}" != nr { continue }
+                dict_delete(self.index, name)
+                self.write(name, b)
+            }
+            # A damaged one stays: who knows whether it can be read some other day.
+            if whole { append(moved, nr) }
+            if self.now == none or self.now.at >= self.o.pack[0] // 2 {
+                self.end_pack()
+                for m in moved { self.drop_pack(m) }
+                moved := []
+            }
+        }
+        self.end_pack()
+        for m in moved { self.drop_pack(m) }
+        return before - self.size()
+    }
+
+    proc drop_pack(nr) {
+        self.close()
+        self.remove(pack_name(int(nr)))
+        dict_delete(self.packs, nr)
+        if nr in self.bad { dict_delete(self.bad, nr) }
+        for name, place in self.index { if f"{place[0]}" == nr { dict_delete(self.index, name) } }
+        for name, places in self.other { self.other[name] := [p for p in places if f"{p[0]}" != nr] }
+        for name, places in self.doubtful { self.doubtful[name] := [p for p in places if f"{p[0]}" != nr] }
+        return none
+    }
+
+    # How much all of its pieces take on the disk.
+    proc size() {
+        alloc n := 0
+        for nr, p in self.packs { n += p.size }
+        return n
+    }
+}
+
+# A pack that is being written. Every write goes through `write`.
+class Pack extends zip.Writer {
+    proc init(path, nr, write) {
+        super.init(path, 0)
+        self.nr := nr
+        self.write := write
+    }
+    proc put(b) {
+        alloc write := self.write
+        write(self.h, b)
+        self.at += length(b)
+        return none
+    }
+}
+proc place_of(nr, e) { return [nr, e.place, e.packed, e.size, e.method, e.sum] }
+
+proc digits(nr) { return str.pad_left(f"{nr}", 8, "0") }
+proc pack_name(nr) { return f"pieces/{digits(nr)}.zip" }
+proc version_name(nr) { return f"versions/{digits(nr)}.json" }

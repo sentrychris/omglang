@@ -1,0 +1,300 @@
+;;;omg
+
+# tools/backup/save.omg
+#
+# Makes a version: goes through folders, and keeps what is new in a store (store.omg). A
+# file that looks as it did in the version before is not read: the same size, and the same
+# times of its last change and of the last change of anything about it.
+#
+# Files may change while this runs. One that did while it was read is read again, up to
+# three times, and is marked after that. Only what was there when reading began is taken, so of
+# a log that grows its beginning is right.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../unix/lib/glob.omg" as glob
+import "store.omg" as store
+
+alloc TRIES := 3
+alloc LARGE := 67_108_864                # nobody reads a larger one three times
+alloc MOMENT := 2000                     # ms in which a file may change without a new time
+alloc TAG := "Signature: 8a477f597d28d172789f06886806bc55"      # in CACHEDIR.TAG: what is here can be made again
+
+# What nobody wants back. A pattern with a / in it is for a path in the folder, others for
+# any name.
+alloc WITHOUT := [".cache", ".local/share/Trash"]
+
+# --- paths --------------------------------------------------------------------------
+
+# A name can have any bytes, but what is not UTF-8 is not JSON. Then `key` has something to
+# read, and `key`_raw the bytes.
+proc set_text(entry, key, text) {
+    alloc b := string_bytes(text)
+    if glob.readable(b) {
+        entry[key] := text
+    } else {
+        entry[key] := bytes_to_string(to_bytes([c < 128 ? c : 63 for c in b]))
+        entry[key + "_raw"] := bytes.to_hex(b)
+    }
+    return entry
+}
+proc text_of(entry, key) { return key + "_raw" in entry ? bytes_to_string(bytes.from_hex(entry[key + "_raw"])) : entry[key] }
+
+# Whether `a` comes before `b` when a folder is gone through: each directory before what is
+# in it, and that before the next one.
+proc before(a, b) {
+    alloc n := length(a) < length(b) ? length(a) : length(b)
+    for i in 0..n {
+        if a[i] == b[i] { continue }
+        if a[i] == 47 or b[i] == 47 { return a[i] == 47 }
+        return a[i] < b[i]
+    }
+    return length(a) < length(b)
+}
+
+# --- one version --------------------------------------------------------------------
+
+# Save these folders. `o` has
+#   by, on, now()                who, on which computer, and the time in ms
+#   without                      patterns, besides WITHOUT
+#   say(files, bytes, path)      hears how far it is; may be none
+# Returns {nr, files, bytes, fresh, left_out, moving}: how much that is, how much room it took,
+# what could not be read as [path, why], and what changed all the time.
+proc save(s, folders, o) {
+    alloc run := new_run(s, o)
+    alloc made := o.now()
+    alloc before := s.size()
+    try {
+        alloc out := []
+        for path in folders { append(out, folder(run, path)) }
+        s.end_pack()
+        alloc fresh := s.size() - before
+        alloc nr := s.add_version({"format": store.FORMAT, "made": made, "by": o.by, "on": o.on, "folders": out, "without": o.without, "new": fresh, "left_out": length(run.left_out)})
+        return {nr: nr, files: run.files, bytes: run.bytes, fresh: fresh, left_out: run.left_out, moving: run.moving}
+    } except e {
+        s.give_up()
+        panic(store.reason(e))
+    }
+}
+
+# What the last version was made of, for the next one: {folders, without}, or none.
+proc last_time(s) {
+    alloc out := none
+    for v in s.versions() {
+        if not ("fault" in v) { out := {folders: [text_of(f, "path") for f in v.folders], without: "without" in v ? v.without : []} }
+    }
+    return out
+}
+
+# What save() would have to do: {files, bytes, read}. `read` is how much is in files that are
+# new or look different.
+proc measure(s, folders, o) {
+    alloc run := new_run(s, o)
+    run.dry := true
+    for path in folders { folder(run, path) }
+    return {files: run.files, bytes: run.bytes, read: run.read}
+}
+
+proc new_run(s, o) {
+    alloc without := []
+    for p in [*WITHOUT, *o.without] { append(without, {fits: glob.compile(p, false), path: str_find(p, "/") >= 0}) }
+    alloc here := file_info(s.dir, true)
+    return {s: s, o: o, dry: false, files: 0, bytes: 0, read: 0, left_out: [], moving: [], without: without, here: here, told: 0}
+}
+
+proc folder(run, path) {
+    alloc about := none
+    try { about := file_info(path, true) } except e { }
+    # An empty version of a folder that is only not there today would be worse than none.
+    if about == none or about.kind != "dir" { panic(f"{path} is not there, or no folder. Nothing was saved") }
+    alloc names := none
+    try { names := read_dir(path) } except e { panic(f"{path} cannot be read. Nothing was saved") }
+    alloc old := none
+    for v in run.s.versions() {
+        if "fault" in v { continue }
+        for f in v.folders { if text_of(f, "path") == path { old := f } }
+    }
+    alloc w := {
+        list: run.dry ? none : run.s.list_writer(), root: path, dev: about.dev, files: 0, bytes: 0,
+        next: old == none ? none : run.s.list_reader(old["list"], proc(name) { return none }), e: none, key: none
+    }
+    step(w)
+    add(w, describe(w, "", about, "dir"))
+    into(run, w, "", names)
+    run.files += w.files
+    run.bytes += w.bytes
+    return set_text({"list": run.dry ? [] : w.list.end(), "files": w.files, "bytes": w.bytes}, "path", path)
+}
+
+proc add(w, entry) {
+    if w.list != none { w.list.add(entry) }
+    return none
+}
+
+# The list of the version before goes along: its next entry.
+proc step(w) {
+    w.e := w.next == none ? none : w.next()
+    w.key := w.e == none ? none : string_bytes(text_of(w.e, "path"))
+    return none
+}
+proc was(w, path) {
+    alloc key := string_bytes(path)
+    loop w.e != none and before(w.key, key) { step(w) }
+    return w.e != none and w.key == key ? w.e : none
+}
+
+proc describe(w, path, about, kind) {
+    return set_text({"kind": kind, "mode": about.mode, "time": about.mtime, "owner": [about.uid, about.gid]}, "path", path)
+}
+
+proc unwanted(run, path, name) {
+    for p in run.without { if glob.fits(p.fits, p.path ? path : name) { return true } }
+    return false
+}
+
+proc into(run, w, dir, names) {
+    for name in names {
+        alloc path := dir == "" ? name : f"{dir}/{name}"
+        if unwanted(run, path, name) { continue }
+        alloc real := f"{w.root}/{path}"
+        alloc about := none
+        alloc why := ""
+        try { about := file_info(real) } except e { why := plain(e) }
+        if about == none {
+            # Or it is gone by now.
+            if why != "" { left_out(run, w, path, real, why) }
+            continue
+        }
+        if about.kind == "dir" { directory(run, w, path, real, about) }
+        elif about.kind == "file" { file(run, w, path, real, about) }
+        elif about.kind == "link" {
+            alloc to := none
+            try { to := link_target(real) } except e { left_out(run, w, path, real, plain(e)) }
+            if to != none { add(w, set_text(describe(w, path, about, "link"), "to", to)) }
+        }
+        # The rest are pipes and sockets, which mean nothing without their programs.
+    }
+    return none
+}
+
+proc directory(run, w, path, real, about) {
+    if run.here != none and about.inode != 0 and about.dev == run.here.dev and about.inode == run.here.inode { return none }
+    if about.dev != w.dev {
+        left_out(run, w, path, real, "it is on another disk")
+        return none
+    }
+    alloc names := none
+    try { names := read_dir(real) } except e { return left_out(run, w, path, real, plain(e)) }
+    if "CACHEDIR.TAG" in names and is_cache(real) { return none }
+    add(w, describe(w, path, about, "dir"))
+    return into(run, w, path, names)
+}
+
+proc is_cache(real) {
+    try {
+        alloc h := file_open(real + "/CACHEDIR.TAG", "rb")
+        try { return file_read(h, length(TAG)) == string_bytes(TAG) } finally { file_close(h) }
+    } except e { return false }
+}
+
+# It is in the list, so that whoever looks for it one day knows why it is not there.
+proc left_out(run, w, path, real, why) {
+    # Removed just now: that is no trouble.
+    try { if file_info(real) == none { return none } } except e { }
+    append(run.left_out, [real, why])
+    add(w, set_text({"kind": "missing", "why": why}, "path", path))
+    return none
+}
+
+# "permission denied" and not "file /home/ada/x: permission denied (os error 13)"
+proc plain(e) {
+    alloc text := store.reason(e)
+    alloc end := str_find(text, " (os error")
+    if end >= 0 { text := text[:end] }
+    alloc at := str.last_index_of(text, ": ")
+    return str.to_lower(at < 0 ? text : text[at + 2:])
+}
+
+# --- one file -----------------------------------------------------------------------
+
+proc file(run, w, path, real, about) {
+    alloc old := was(w, path)
+    alloc entry := none
+    if old != none and old["kind"] == "file" and old["size"] == about.size and old["time"] == about.mtime and old["changed"] == about.ctime and not ("again" in old) {
+        try { if length([1 for p in [*("lists" in old ? old["lists"] : []), *run.s.parts_of(old)] if not run.s.has(p)]) == 0 { entry := old } } except e { }
+    }
+    if entry == none {
+        run.read += about.size
+        entry := run.dry ? {"size": about.size} : contents(run, w, path, real, about)
+        if entry == none { return none }
+    }
+    # Whose it is, and who may read it, can be different without another time on some disks.
+    if not run.dry {
+        entry["mode"] := about.mode
+        entry["owner"] := [about.uid, about.gid]
+        add(w, entry)
+    }
+    w.files += 1
+    w.bytes += entry["size"]
+    if run.o.say != none and time_ms() - run.told >= 200 {
+        run.told := time_ms()
+        run.o.say(run.files + w.files, run.bytes + w.bytes, real)
+    }
+    return none
+}
+
+# Read it, and keep what is new. Returns its entry, or none when that did not work.
+proc contents(run, w, path, real, about) {
+    alloc tried := 0
+    loop true {
+        tried += 1
+        alloc began := run.o.now()
+        alloc r := pieces(run, w, path, real, about)
+        if r == none { return none }
+        alloc now := none
+        try { now := file_info(real) } except e { }
+        alloc same := now != none and now.kind == "file" and now.size == about.size and r.size == about.size and now.mtime == about.mtime and now.ctime == about.ctime
+        if not same and now != none and now.kind == "file" and tried < TRIES and now.size <= LARGE {
+            about := now
+            continue
+        }
+        alloc entry := describe(w, path, about, "file")
+        entry["changed"] := about.ctime
+        entry["size"] := r.size
+        run.s.set_parts(entry, r.parts)
+        if not same { append(run.moving, real) }
+        if not same or about.mtime > began - MOMENT or about.ctime > began - MOMENT { entry["again"] := true }
+        return entry
+    }
+}
+
+# {size, parts} of what is in the file, up to the size it had. What goes wrong with the file is
+# told apart from what goes wrong with the backup, which ends everything.
+proc pieces(run, w, path, real, about) {
+    alloc h := none
+    try { h := file_open(real, "rb") } except e { return left_out(run, w, path, real, plain(e)) }
+    alloc parts := []
+    alloc size := 0
+    try {
+        loop size < about.size {
+            alloc b := none
+            alloc why := ""
+            try { b := piece(h, about.size - size < store.PIECE ? about.size - size : store.PIECE) } except e { why := plain(e) }
+            if b == none { return left_out(run, w, path, real, why) }
+            if length(b) == 0 { break }
+            append(parts, run.s.put(b))
+            size += length(b)
+        }
+    } finally { file_close(h) }
+    return {size: size, parts: parts}
+}
+
+proc piece(h, n) {
+    alloc b := file_read(h, n)
+    loop length(b) < n {
+        alloc more := file_read(h, n - length(b))
+        if length(more) == 0 { break }
+        b := b + more
+    }
+    return b
+}

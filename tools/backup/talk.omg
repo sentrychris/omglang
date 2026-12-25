@@ -1,0 +1,165 @@
+;;;omg
+
+# tools/backup/talk.omg
+#
+# omg-backup --talk, for the window (tools/apps/backup). Each line of the input is a request
+# in JSON:
+#
+#   {"do": "look"}                                   what is plugged in, and which backups are there
+#   {"do": "save", "dir": "/media/STICK/Backups/ada on omgos"}
+#   {"do": "files", "dir": ..., "version": 3, "path": "/home/ada"}       what is in a folder of a version;
+#                                                    "" for the folders that it has
+#   {"do": "restore", "dir": ..., "version": 3, "paths": [{"path": ...}...], "to": "/home/ada/back", "replace": false}
+#                                                    without "to" where they were
+#   {"do": "check", "dir": ...}
+#   {"do": "forget", "dir": ..., "version": 3}
+#   {"do": "auto", "dir": ..., "on": true}           make versions of this one without asking
+#
+# and each line of the output an answer:
+#
+#   {"disks": [...]}                                 as look() in work.omg
+#   {"step": "/home/ada/x", "done": 1000, "of": 5000}
+#   {"saved": {"nr", "files", "bytes", "fresh", "left_out": [[path, why]...], "moving": [path...]}}
+#   {"files": [{"name", "kind", "size", "time"}...], "lost": false}
+#   {"restored": {"files", "bytes", "same", "kept": [...], "failed": [[path, why]...], "lost"}}
+#   {"checked": {"versions", "pieces", "bad", "damaged": [[nr, path]...]}}
+#   {"forgotten": 3, "room": 1000}
+#   {"auto": true}
+#   {"fault": "..."}
+#
+# A request can have a number, "nr", and all of its answers have the same one. A path or a name
+# that is not UTF-8 has its bytes in "path_raw" or "name_raw", as in the lists (save.omg).
+# The program can be ended at any moment: what a version needs is written before the version is.
+
+import "std/json" as json
+import "keep.omg" as keep
+import "restore.omg" as restore
+import "save.omg" as save
+import "store.omg" as store
+import "work.omg" as work
+
+alloc MOST := 200                        # paths in an answer: nobody reads more
+
+# `o` has hear() -> a line, or false at the end, say(line), and disks(), as work.disks.
+proc serve(o) {
+    alloc talk := begin()
+    loop true {
+        alloc line := o.hear()
+        if line == false { return none }
+        take(o, talk, line)
+    }
+}
+
+# One line at a time, for tests.
+proc begin() { return {nr: none, tree: none} }
+proc take(o, talk, line) {
+    talk.nr := none
+    try {
+        alloc q := json.parse(line)
+        if "nr" in q { talk.nr := q["nr"] }
+        answer(o, talk, q)
+    } except e { tell(o, talk, {"fault": store.reason(e)}) }
+    return none
+}
+
+proc tell(o, talk, what) {
+    if talk.nr != none { what["nr"] := talk.nr }
+    return o.say(json.stringify(what))
+}
+
+proc answer(o, talk, q) {
+    alloc what := q["do"]
+    if what == "look" { return tell(o, talk, {"disks": work.look(o.disks())}) }
+    if what == "auto" {
+        work.set_by_itself(q["dir"], q["on"])
+        return tell(o, talk, {"auto": q["on"]})
+    }
+    if what == "files" { return tell(o, talk, files(talk, q["dir"], q["version"], save.text_of(q, "path"))) }
+    alloc last := {at: 0}
+    alloc say := proc(step, done, of) {
+        if time_ms() - last.at < 100 { return none }
+        last.at := time_ms()
+        return tell(o, talk, {"step": shown(step), "done": done, "of": of})
+    }
+    if what == "restore" {
+        alloc r := work.reading(q["dir"], proc(s) {
+            alloc v := s.version(q["version"])
+            if "fault" in v { panic(f"version {v.nr} cannot be read: {v.fault}") }
+            return restore.restore(s, v, [save.text_of(p, "path") for p in q["paths"]], {to: "to" in q ? q["to"] : none, replace: q["replace"], say: proc(n, bytes, path) { return say(path, bytes, 0) }})
+        })
+        return tell(o, talk, {"restored": {
+            "files": r.files, "bytes": r.bytes, "same": r.same, "kept": paths(r.kept), "failed": pairs(r.failed), "lost": r.lost
+        }})
+    }
+    alloc dir := q["dir"]
+    if what == "save" {
+        alloc r := keep.alone(dir, proc() {
+            return work.save_to(dir, {folders: [], without: [], thin: true, warn: none, say: proc(done, of, path) { return say(path, done, of) }, store: store.usual()})
+        })
+        return tell(o, talk, {"saved": {
+            "nr": r.nr, "files": r.files, "bytes": r.bytes, "fresh": r.fresh, "left_out": pairs(r.left_out), "moving": paths(r.moving)
+        }})
+    }
+    if what == "check" {
+        talk.tree := none
+        alloc r := keep.alone(dir, proc() { return restore.check(store.open(dir, store.usual()), proc(done, of) { return say("", done, of > done ? of : done) }) })
+        alloc damaged := []
+        for v in r.versions {
+            if v.fault != "" { append(damaged, [v.nr, ""]) }
+            for p in v.damaged { append(damaged, [v.nr, shown(p)]) }
+        }
+        return tell(o, talk, {"checked": {"versions": length(r.versions), "pieces": r.pieces, "bad": r.bad, "damaged": damaged[:MOST]}})
+    }
+    if what == "forget" {
+        talk.tree := none
+        alloc room := keep.alone(dir, proc() { return work.forget(store.open(dir, store.usual()), [q["version"]], proc(done, of) { return say("", done, of) }) })
+        if room == none { panic(work.IS_READ) }
+        return tell(o, talk, {"forgotten": q["version"], "room": room})
+    }
+    panic(f"what does '{what}' mean?")
+}
+
+# For somebody to read, whatever bytes are in it.
+proc shown(p) { return save.set_text({}, "p", p)["p"] }
+proc paths(list) { return [shown(p) for p in list[:MOST]] }
+proc pairs(list) { return [[shown(p[0]), p[1]] for p in list[:MOST]] }
+
+# --- what is in a version ---------------------------------------------------------------
+
+# The list of a version is read once, and kept by folder until another version is asked for.
+proc files(talk, dir, nr, wanted) {
+    # Two sticks can have the same name.
+    alloc id := store.id_of(dir)
+    if talk.tree == none or [talk.tree.dir, talk.tree.id, talk.tree.nr] != [dir, id, nr] { talk.tree := work.reading(dir, proc(s) { return tree(s, id, nr) }) }
+    alloc t := talk.tree
+    if not (wanted in t.folders) { panic(f"{wanted} is not in this version") }
+    return {"files": t.folders[wanted], "lost": t.lost}
+}
+
+proc tree(s, id, nr) {
+    alloc v := s.version(nr)
+    if "fault" in v { panic(f"version {nr} cannot be read: {v.fault}") }
+    alloc t := {dir: s.dir, id: id, nr: nr, lost: false, folders: {"": []}}
+    for f in v.folders {
+        alloc root := save.text_of(f, "path")
+        append(t.folders[""], save.set_text({"kind": "dir", "size": 0, "time": v.made}, "name", root))
+        t.folders[root] := []
+        alloc start := root == "/" ? "/" : root + "/"
+        alloc next := s.list_reader(f["list"], proc(name) { t.lost := true })
+        alloc e := next()
+        loop e != none {
+            alloc p := save.text_of(e, "path")
+            if p != "" and restore.is_path(p) {
+                alloc at := length(p) - 1
+                loop at >= 0 and p[at] != "/" { at -= 1 }
+                alloc above := at < 0 ? root : start + p[:at]
+                # Its own line may be in a piece that is damaged.
+                if not (above in t.folders) { t.folders[above] := [] }
+                append(t.folders[above], save.set_text({"kind": e["kind"], "size": "size" in e ? e["size"] : 0, "time": "time" in e ? e["time"] : 0}, "name", p[at + 1:]))
+                if e["kind"] == "dir" and not (start + p in t.folders) { t.folders[start + p] := [] }
+            }
+            e := next()
+        }
+    }
+    return t
+}

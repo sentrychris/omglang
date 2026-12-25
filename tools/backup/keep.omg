@@ -1,0 +1,131 @@
+;;;omg
+
+# tools/backup/keep.omg
+#
+# Which versions of a backup are still worth their room, and who may do what with one at the
+# same time.
+
+import "std/crypto" as crypto
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/proc.omg" as processes
+
+alloc DAY := 86_400_000
+
+# The numbers of the versions that can go: of the last day all stay, of the last 30 days
+# one a day, and of the time before one a week, each time the last one. That is for versions
+# of the same folders. The newest always stays, and so does one that cannot be read, since nobody
+# knows what it is.
+proc old_ones(versions, now) {
+    alloc out := []
+    alloc seen := {}
+    alloc i := length(versions) - 1
+    loop i >= 0 {
+        alloc v := versions[i]
+        i -= 1
+        if "fault" in v { continue }
+        alloc age := now - v.made
+        if age < DAY { continue }
+        alloc of := age < 30 * DAY ? DAY : 7 * DAY
+        alloc name := json.stringify([of, v.made // of, [f["path"] for f in v.folders], [f["path_raw"] for f in v.folders if "path_raw" in f]])
+        if name in seen { append(out, v.nr) }
+        seen[name] := true
+    }
+    return out
+}
+
+# --- one at a time ------------------------------------------------------------------
+#
+# Marks say what is being done with a backup: "save" by whoever writes to it, "remove" while
+# versions are removed, and "read" while somebody gets files out of it. Each program makes its
+# own, and then looks for those of others. So nobody ever has to take one away that somebody
+# else has made, and of two programs at least one sees the other. A mark is a link that leads to
+# who made it. It is not in the backup, because a disk with FAT has no links, and a stick that
+# was pulled out would keep it.
+
+proc place() {
+    alloc at := env_get("XDG_RUNTIME_DIR") ?? ""
+    return at == "" or not is_dir(at) ? "/tmp" : at
+}
+proc start_of(dir, what) { return f"omg-backup-{crypto.sha256_hex(string_bytes(dir))[:16]}-{what}-" }
+
+# Run `fn` while nobody else on this computer writes to the backup in `dir`.
+proc alone(dir, fn) {
+    alloc tries := 0
+    loop not others(dir, "save") {
+        alloc at := make(dir, "save")
+        try { if not others(dir, "save") { return fn() } } finally { drop(at) }
+        # Both began at the same moment. One of them comes back sooner.
+        tries += 1
+        if tries == 5 { break }
+        sleep_ms(random_bytes(1)[0])
+    }
+    panic("somebody is saving to this backup already, or changing it")
+}
+
+# Run `fn`, which gets files out of it. What it needs is not removed meanwhile.
+proc reading(dir, fn) {
+    alloc at := make(dir, "read")
+    try {
+        loop others(dir, "remove") { sleep_ms(50) }
+        return fn()
+    } finally { drop(at) }
+}
+
+# Run `fn`, which removes something. Returns false, and does nothing, while somebody reads.
+proc removing(dir, fn) {
+    alloc at := make(dir, "remove")
+    try {
+        if others(dir, "read") { return false }
+        fn()
+        return true
+    } finally { drop(at) }
+}
+
+proc make(dir, what) {
+    alloc me := life(getpid())
+    alloc at := f"{place()}/{start_of(dir, what)}{str.replace_all(me, " ", "-")}"
+    # Somebody with the same number has left it, where there is no /proc.
+    drop(at)
+    make_link(me, at)
+    return at
+}
+
+proc drop(at) {
+    try { file_remove(at) } except e { }
+    return none
+}
+
+# Whether another program that is still there has made such a mark.
+proc others(dir, what) {
+    alloc start := start_of(dir, what)
+    for name in read_dir(place()) {
+        if not str.starts_with(name, start) { continue }
+        alloc at := f"{place()}/{name}"
+        alloc who := ""
+        try { who := link_target(at) } except e { continue }
+        if who == life(getpid()) { continue }
+        if lives(who) { return true }
+        # It was killed. Whose it was may be somebody whose files are not ours to remove.
+        drop(at)
+    }
+    return false
+}
+
+# A program: its number, and when it began, since numbers are used again. Only the number where
+# there is no /proc.
+proc life(pid) {
+    alloc p := none
+    try { p := processes.about(pid) } except e { }
+    return p == none ? f"{pid}" : f"{pid} {p.start}"
+}
+proc lives(who) {
+    alloc pid := str.split(who, " ")[0]
+    if not cmd.digits(pid) { return false }
+    if pid != who { return life(int(pid)) == who }
+    try {
+        return process_wait(process_start(["ps", "-p", pid], {stdin: "null", stdout: "null", stderr: "null"}).process, -1) == 0
+    } except e { return true }
+}

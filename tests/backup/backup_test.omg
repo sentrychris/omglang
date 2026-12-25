@@ -1,0 +1,858 @@
+;;;omg
+
+# tests/backup/backup_test.omg
+#
+# tools/backup with folders full of random files: every version has to give back exactly what
+# was there, whatever happens in between.
+#
+#   backup_test DIR SEED TEST [--quick]     DIR is empty, and everything happens in there
+#
+# --quick lets the disk go away at every seventh change only.
+#
+# A folder is remembered as a dict: by path [kind, content or where a link leads, mode, time].
+
+import "std/bytes" as bytes
+import "std/files" as files
+import "std/json" as json
+import "std/str" as str
+import "../../tools/backup/keep.omg" as keep
+import "../../tools/backup/restore.omg" as restore
+import "../../tools/backup/save.omg" as save
+import "../../tools/backup/store.omg" as store
+import "../../tools/backup/words.omg" as words
+import "../../tools/backup/work.omg" as work
+
+# The clock of the program is a minute ahead, so that no file is so new that it is read again.
+alloc st := {ok: 0, all: 0, seed: int(args[2]), dir: args[1], nr: 0, large: true, quick: length(args) > 4, clock: 1_766_650_000_000}
+
+proc check(what, want, got) {
+    st.all += 1
+    if want == got { st.ok += 1 } else {
+        alloc text := f"FAIL {what} (seed {st.seed}): {got}, and not {want}"
+        emit length(text) > 1500 ? text[:1500] : text
+    }
+    return want == got
+}
+
+# What `fn` says is wrong, or "" when nothing is.
+proc wrong(fn) {
+    try { fn() } except e { return store.reason(e) }
+    return ""
+}
+
+proc rnd(n) {
+    st.seed := (st.seed * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+    return (st.seed >> 8) % n
+}
+proc one_of(list) { return list[rnd(length(list))] }
+
+proc place(name) {
+    st.nr += 1
+    return f"{st.dir}/{name}{st.nr}"
+}
+
+# --- folders --------------------------------------------------------------------------
+
+alloc NAMES := ["a", "b.txt", "Größe", "a b", "a-b", "a.b", "zz", "B", "0", "new\nline", "\"quoted\"", "ä"]
+
+proc noise(n) {
+    alloc b := bytes_repeat(0, n)
+    alloc x := rnd(1 << 30) | 1
+    for i in 0..n {
+        x := (x * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+        b[i] := (x >> 16) & 255
+    }
+    return b
+}
+proc text(n) { return string_bytes(str.repeat(f"line {rnd(1000)} of a text that is there many times\n", n // 40 + 1))[:n] }
+proc content() {
+    alloc kind := rnd(20)
+    if kind == 0 { return to_bytes([]) }
+    # Several pieces are slow, so the tests that do something a hundred times have one of them.
+    if kind == 1 and st.large { return text(store.PIECE) }
+    if kind == 2 and st.large { return text(2 * store.PIECE + rnd(1000)) }
+    if kind < 8 { return noise(rnd(3000)) }
+    return text(rnd(5000))
+}
+
+proc put_file(path, b, mode, time) {
+    if file_info(path) != none { file_remove(path) }
+    alloc h := file_open(path, "wb")
+    file_write(h, b)
+    file_close(h)
+    file_set_mtime(path, time)
+    chmod(path, mode)
+    return none
+}
+
+# Change something in a folder a few times.
+proc change(root, times) {
+    make_dir(root)
+    for i in 0..times {
+        alloc all := files.walk(root)
+        alloc dirs := [root, *[p for p in all if file_info(p).kind == "dir"]]
+        alloc others := [p for p in all if file_info(p).kind != "dir"]
+        alloc at := f"{one_of(dirs)}/{one_of(NAMES)}"
+        alloc what := rnd(12)
+        st.clock += 1000 + rnd(100_000)
+        if what < 5 {
+            if file_info(at) == none or file_info(at).kind != "dir" { put_file(at, content(), one_of([0o644, 0o600, 0o755, 0o444]), st.clock) }
+        } elif what < 7 {
+            if file_info(at) == none { make_dir(at) }
+        } elif what == 7 {
+            if file_info(at) == none { make_link(one_of(["a", "/etc/passwd", "../b.txt", "nowhere at all"]), at) }
+        } elif what == 8 and length(others) > 0 {
+            file_remove(one_of(others))
+        } elif what == 9 and length(others) > 0 {
+            alloc from := one_of(others)
+            if file_info(at) == none { file_rename(from, at) }
+        } elif what == 10 and length(dirs) > 4 {
+            files.remove_tree(one_of(dirs[1:]))
+        } elif length(others) > 0 {
+            alloc p := one_of(others)
+            alloc about := file_info(p)
+            if about.kind == "file" and about.size > 0 {
+                # Changed in place.
+                chmod(p, 0o644)
+                alloc h := file_open(p, "rb+")
+                file_seek(h, rnd(about.size))
+                file_write(h, to_bytes([rnd(256)]))
+                file_close(h)
+                file_set_mtime(p, st.clock)
+            }
+        }
+    }
+    return none
+}
+
+proc remember(root) {
+    alloc out := {}
+    for p in [root, *files.walk(root)] {
+        alloc about := file_info(p)
+        alloc rel := p == root ? "" : p[length(root) + 1:]
+        if about.kind == "dir" { out[rel] := ["dir", none, about.mode, about.mtime]
+        } elif about.kind == "link" { out[rel] := ["link", link_target(p), 0, 0]
+        } else {
+            alloc h := file_open(p, "rb")
+            out[rel] := ["file", bytes.to_hex(file_read(h)), about.mode, about.mtime]
+            file_close(h)
+        }
+    }
+    return out
+}
+
+# What is different in b, by path.
+proc differs(a, b) {
+    alloc out := []
+    for p in a { if not (p in b) { append(out, p + " is missing") } elif a[p] != b[p] { append(out, p) } }
+    for p in b { if not (p in a) { append(out, p + " should not be there") } }
+    return out
+}
+
+# --- the program ----------------------------------------------------------------------
+
+proc options() { return {by: "ada", on: "here", without: [], now: proc() { return time_ms() + 60_000 }, say: none} }
+# Whether anything is on the disk is not asked here: a test cannot pull it out. What is told to
+# be written before what is what power_cut() looks at.
+proc usual() {
+    alloc o := store.usual()
+    o.settle := proc(dir) { return none }
+    # So few that some files here have more.
+    o.names := [1, 2]
+    return o
+}
+proc new_store(dir, o) { return store.create(dir, {name: "a test", text: "", script: "", now: 0}, o) }
+proc clean(s, forgotten) {
+    alloc needed := s.needed(forgotten)
+    for nr in forgotten { s.forget_version(nr) }
+    s.settle()
+    return s.clean(needed, none)
+}
+proc save_now(s, root) {
+    return save.save(s, [root], options())
+}
+
+# What comes back of version `nr`: [folder, result].
+proc back(dir, nr, root) {
+    alloc s := store.open(dir, usual())
+    alloc to := place("back")
+    alloc r := restore.restore(s, s.version(nr), [], {to: to, replace: false, say: none})
+    alloc out := remember(f"{to}/{root[length(st.dir) + 1:]}")
+    files.remove_tree(to)
+    return [out, r]
+}
+
+proc only(nr, folder) {
+    alloc out := {}
+    out[f"{nr}"] := folder
+    return out
+}
+
+# All of these versions, {nr: folder}, come back as they were.
+proc all_there(what, dir, root, want) {
+    for nr, folder in want {
+        alloc [got, r] := back(dir, int(nr), root)
+        if not check(f"{what}: version {nr}", [[], [], [], false], [differs(folder, got), r.failed, r.kept, r.lost]) { return false }
+    }
+    return true
+}
+
+# --- the tests ------------------------------------------------------------------------
+
+proc versions() {
+    alloc root := place("files")
+    alloc dir := place("backup")
+    alloc s := new_store(dir, usual())
+    alloc want := {}
+    for i in 0..8 {
+        change(root, i == 0 ? 60 : 12)
+        s := store.open(dir, usual())
+        want[f"{save_now(s, root).nr}"] := remember(root)
+    }
+    all_there("eight versions", dir, root, want)
+    alloc r := save_now(store.open(dir, usual()), root)
+    check("nothing is new", true, r.fresh < 2000)
+    s := store.open(dir, usual())
+    check("nothing to do", 0, save.measure(s, [root], options()).read)
+    alloc c := restore.check(s, none)
+    check("checked", [0, 9, []], [c.bad, length(c.versions), [v for v in c.versions if v.fault != "" or v.damaged != []]])
+    # What nobody needs any more goes, and nothing else.
+    s := store.open(dir, usual())
+    clean(s, [2, 3, 4, 6, 7, 9])
+    for nr in [2, 3, 4, 6, 7] { dict_delete(want, f"{nr}") }
+    all_there("after six were forgotten", dir, root, want)
+    s := store.open(dir, usual())
+    alloc needed := s.needed([])
+    alloc lies := [name for name in s.index if not (name in needed)]
+    alloc room := 0
+    for name in lies { room += s.index[name][2] }
+    check("not much is there for nothing", true, room * 2 <= s.size())
+    clean(s, [int(nr) for nr in dict_keys(want)])
+    check("without versions nothing is left", [0, 0], [length(s.index), length(read_dir(dir + "/pieces"))])
+    return none
+}
+
+# Many small ones become few.
+proc many() {
+    alloc root := place("files")
+    alloc dir := place("backup")
+    make_dir(root)
+    alloc s := new_store(dir, usual())
+    alloc want := {}
+    for i in 0..40 {
+        put_file(root + "/diary", text(100 + i * 50), 0o644, st.clock)
+        want[f"{save_now(s, root).nr}"] := remember(root)
+    }
+    check("one for each", 40, length(read_dir(dir + "/pieces")))
+    clean(s, [])
+    check("one for all", 1, length(read_dir(dir + "/pieces")))
+    return all_there("40 versions in one", dir, root, want)
+}
+
+# The disk loses its power. `log` has what was done since it was told to keep everything: of
+# that anything may be there, or a part, or nothing.
+proc power_cut(log) {
+    alloc i := length(log) - 1
+    loop i >= 0 {
+        alloc [what, path, was] := log[i]
+        i -= 1
+        alloc fate := rnd(3)
+        if fate == 0 { continue }
+        if what == "write" and file_info(path) != none {
+            alloc n := file_size(path)
+            if n == 0 { continue }
+            alloc h := file_open(path, "rb")
+            alloc b := file_read(h)
+            file_close(h)
+            if fate == 1 { b := b[:rnd(n)] } else { for k in rnd(n)..n { b[k] := 0 } }
+            h := file_open(path, "wb")
+            file_write(h, b)
+            file_close(h)
+        } elif what == "rename" {
+            # It has its old name again.
+            alloc now := real_name(path)
+            if file_info(now) != none {
+                file_rename(now, path)
+                if was != none { write_back(now, was) }
+            }
+        } elif what == "remove" and file_info(path) == none { write_back(path, was) }
+    }
+    return none
+}
+# Without what a file has at its end until it is whole.
+proc real_name(path) { return path[:str.last_index_of(path, ".")] }
+proc write_back(path, b) {
+    alloc h := file_open(path, "wb")
+    file_write(h, b)
+    return file_close(h)
+}
+proc bytes_of(path) {
+    if file_info(path) == none or file_info(path).kind != "file" { return none }
+    alloc h := file_open(path, "rb")
+    alloc b := file_read(h)
+    file_close(h)
+    return b
+}
+
+# A disk that goes away at its n-th change. `gone.now` says whether it has.
+proc failing(n, gone, power) {
+    gone.left := n
+    gone.now := false
+    gone.log := []
+    alloc step := proc() {
+        if not gone.now and gone.left == 0 {
+            gone.now := true
+            if power { power_cut(gone.log) }
+        }
+        if gone.now { panic("the disk is not there any more") }
+        gone.left -= 1
+    }
+    return {
+        names: usual().names, pack: [store.PIECE, 8192],
+        changing: proc(what, path) {
+            step()
+            append(gone.log, [what, path, what == "remove" ? bytes_of(path) : (what == "rename" ? bytes_of(real_name(path)) : none)])
+            return none
+        },
+        write: proc(h, b) {
+            if not gone.now and gone.left == 0 { file_write(h, b[:length(b) // 2]) }
+            step()
+            return file_write(h, b)
+        },
+        settle: proc(dir) {
+            if gone.now { panic("the disk is not there any more") }
+            gone.log := []
+            return none
+        }
+    }
+}
+
+# The disk goes away at every single change, while something is saved and while room is made.
+# Versions that were there are there after that, and the next one is right.
+proc cut(power, what) {
+    alloc root := place("files")
+    alloc first := place("backup")
+    st.large := false
+    change(root, 40)
+    put_file(root + "/large", text(store.PIECE + 1000), 0o644, st.clock)
+    alloc s := new_store(first, usual())
+    alloc want := {}
+    for i in 0..4 {
+        want[f"{save_now(s, root).nr}"] := remember(root)
+        change(root, 25)
+    }
+    alloc now := remember(root)
+    alloc n := 0
+    alloc over := false
+    alloc fine := true
+    loop not over and fine and n < 400 {
+        alloc dir := place("cut")
+        check("a copy of the backup", 0, subprocess(["cp", "-a", first, dir]))
+        alloc gone := {}
+        alloc keeps := {}
+        for nr, folder in want { if what == "save" or not (nr in ["1", "3"]) { keeps[nr] := folder } }
+        alloc fail := failing(n, gone, power)
+        alloc why := wrong(proc() {
+            alloc s2 := store.open(dir, fail)
+            if what == "save" { return save_now(s2, root) }
+            return clean(s2, [1, 3])
+        })
+        over := why == ""
+        if not over and why != "the disk is not there any more" { fine := check(f"{what}, change {n}", "the disk is not there any more", why) }
+        if fine { fine := all_there(f"{what} cut off at change {n}", dir, root, keeps) }
+        # The next one works, and has everything.
+        if fine {
+            alloc r := save_now(store.open(dir, usual()), root)
+            keeps[f"{r.nr}"] := now
+            fine := all_there(f"{what} cut off at change {n}, and saved again", dir, root, keeps)
+            clean(store.open(dir, usual()), [])
+            if fine { fine := all_there(f"{what} cut off at change {n}, and made room", dir, root, keeps) }
+        }
+        files.remove_tree(dir)
+        n += st.quick ? 7 : 1
+    }
+    check(f"{what}: the disk went away at every change", [true, true], [over, n > (what == "save" ? 8 : 4)])
+    return none
+}
+
+# The same while the first version is made: there is no backup then, or one that is in order, and
+# trying it again works. What somebody else has in there stays.
+proc beginning(power) {
+    alloc root := place("files")
+    st.large := false
+    change(root, 10)
+    alloc now := remember(root)
+    alloc n := 0
+    alloc over := false
+    alloc fine := true
+    loop not over and fine and n < 100 {
+        alloc dir := place("begun")
+        alloc fail := failing(n, {}, power)
+        over := wrong(proc() { return save_now(new_store(dir, fail), root) }) == ""
+        alloc r := none
+        alloc why := wrong(proc() { r := save_now(store.is_backup(dir) ? store.open(dir, usual()) : new_store(dir, usual()), root) })
+        fine := check(f"the first one, cut off at change {n}, and again", "", why)
+        if fine { fine := all_there(f"the first one, cut off at change {n}", dir, root, only(r.nr, now)) and check("it can be told from others", 32, length(store.id_of(dir))) }
+        n += 1
+    }
+    check("the disk went away at every change", [true, true], [over, n > 12])
+    alloc other := place("other")
+    make_dir(other + "/pieces/x")
+    check("a directory of somebody else", f"{other} is not empty, and no backup", wrong(proc() { return new_store(other, usual()) }))
+    files.remove_tree(other + "/pieces/x")
+    put_file(other + "/mine", text(10), 0o644, st.clock)
+    check("a file of somebody else", f"{other} is not empty, and no backup", wrong(proc() { return new_store(other, usual()) }))
+    return none
+}
+
+# Damage anywhere: whatever comes back is right, and what does not is said.
+proc damaged(times) {
+    st.large := false
+    alloc root := place("files")
+    alloc first := place("backup")
+    alloc s := new_store(first, usual())
+    alloc want := {}
+    for i in 0..3 {
+        change(root, 30)
+        want[f"{save_now(s, root).nr}"] := remember(root)
+    }
+    alloc healed := 0
+    alloc hurt := 0
+    for i in 0..times {
+        alloc dir := place("damaged")
+        subprocess(["cp", "-a", first, dir])
+        for k in 0..1 + rnd(3) {
+            alloc all := [p for p in files.walk(dir) if file_info(p).kind == "file"]
+            alloc p := one_of(all)
+            alloc b := bytes_of(p)
+            alloc how := rnd(5)
+            if how == 0 { file_remove(p)
+            } elif how == 1 and length(b) > 0 { write_back(p, b[:rnd(length(b))])
+            } elif length(b) > 0 {
+                alloc at := rnd(length(b))
+                alloc end := how == 2 ? at + 1 : (at + 600 < length(b) ? at + 600 : length(b))
+                for x in at..end { b[x] := how == 4 ? 0 : b[x] ^ (1 + rnd(255)) }
+                write_back(p, b)
+            }
+        }
+        alloc whole := true
+        for nr, folder in want {
+            alloc got := none
+            alloc r := none
+            alloc why := wrong(proc() {
+                alloc pair := back(dir, int(nr), root)
+                got := pair[0]
+                r := pair[1]
+            })
+            if why != "" {
+                whole := false
+                # The version, or the backup, says so itself.
+                continue
+            }
+            alloc said := {}
+            alloc missing := 0
+            for [p, reason] in r.failed { said[p[str_find(p, root[length(st.dir) + 1:]) + length(root) - length(st.dir):]] := true }
+            for p in got { if p in folder and got[p][1] != folder[p][1] { check(f"{dir}: {p} came back wrong", folder[p][1], got[p][1]) } elif not (p in folder) { check("something that was never there", none, p) } }
+            for p in folder { if not (p in got) and not (p in said) { missing += 1 } }
+            if missing > 0 and not r.lost { check(f"{dir}: {missing} files are missing without a word", true, false) }
+            if length(r.failed) > 0 or r.lost { whole := false }
+        }
+        if whole { st.ok += 0 } else { hurt += 1 }
+        # Checking finds it, and saving again heals what the folder still has.
+        alloc s2 := none
+        try { s2 := store.open(dir, usual()) } except e { }
+        if s2 != none {
+            restore.check(s2, none)
+            alloc r := none
+            alloc why := wrong(proc() { r := save_now(store.open(dir, usual()), root) })
+            if check("saving after that", "", why) {
+                if all_there("the next version", dir, root, only(r.nr, remember(root))) { healed += 1 }
+            }
+        }
+        files.remove_tree(dir)
+    }
+    check("damage was done", true, hurt > times // 4 and healed > times // 2)
+    return none
+}
+
+# Damage that is known, and what may not happen because of it.
+proc doubtful() {
+    st.large := false
+    alloc root := place("files")
+    alloc dir := place("backup")
+    make_dir(root)
+    alloc want := {}
+    alloc s := new_store(dir, usual())
+    for i in 0..4 {
+        alloc b := noise(store.PIECE + 5000)
+        put_file(f"{root}/{i}", b, 0o644, st.clock)
+        if i > 0 { file_remove(f"{root}/{i - 1}") }
+        # In a ZIP file of its own.
+        s.put(b[:store.PIECE])
+        s.end_pack()
+        want[f"{save_now(s, root).nr}"] := remember(root)
+    }
+    # A ZIP file that cannot be read today, while versions go.
+    alloc list := f"{dir}/{store.pack_name(4)}"
+    alloc b := bytes_of(list)
+    write_back(list, bytes_repeat(0, 100))
+    check("one with a list of files", true, str.starts_with(wrong(proc() { return clean(store.open(dir, usual()), [1]) }), "the list of files of version 2 is damaged"))
+    write_back(list, b)
+    all_there("nothing goes then", dir, root, want)
+    alloc piece := f"{dir}/{store.pack_name(3)}"
+    b := bytes_of(piece)
+    write_back(piece, bytes_repeat(0, 100))
+    clean(store.open(dir, usual()), [1])
+    check("one with a file: it stays, and what is not needed goes", ["00000003.zip", "00000004.zip", "00000005.zip", "00000006.zip", "00000007.zip", "00000008.zip"], read_dir(dir + "/pieces"))
+    write_back(piece, b)
+    dict_delete(want, "1")
+    all_there("it can be read again", dir, root, want)
+    # Something that was called damaged and is not.
+    s := store.open(dir, usual())
+    alloc names := [name for name, place in s.index if place[0] == 3]
+    alloc h := file_open(dir + "/damaged.json", "wb")
+    file_write(h, string_bytes(json.stringify({"3": names, "77": names})))
+    file_close(h)
+    all_there("it was the plug", dir, root, want)
+    check("not to be relied on", false, store.open(dir, usual()).has(names[0]))
+    alloc c := restore.check(store.open(dir, usual()), none)
+    check("checking says that all is well", [0, {}], [c.bad, store.open(dir, usual()).damaged()])
+    # And it is there still when its ZIP file is written anew.
+    h := file_open(dir + "/damaged.json", "wb")
+    file_write(h, string_bytes(json.stringify({"3": names})))
+    file_close(h)
+    s := store.open(dir, usual())
+    for name in names { s.get(name) }
+    s.packs["3"].size := 100 * store.PIECE
+    clean(s, [])
+    check("moved", false, file_exists(piece))
+    all_there("what was called damaged was moved", dir, root, want)
+    # A version that is damaged: nobody knows what it needs, so none can go but that one.
+    write_back(f"{dir}/{store.version_name(3)}", string_bytes("rubbish"))
+    check("another one stays", true, str.starts_with(wrong(proc() { return clean(store.open(dir, usual()), [2]) }), "version 3 is damaged"))
+    check("really", [2, 3, 4], [v.nr for v in store.open(dir, usual()).versions()])
+    clean(store.open(dir, usual()), [3])
+    dict_delete(want, "3")
+    all_there("without the damaged one", dir, root, want)
+    # Two folders that are called the same.
+    alloc one := root + "/one/docs"
+    alloc two := root + "/two/docs"
+    make_dir(one)
+    make_dir(two)
+    put_file(one + "/x", text(10), 0o644, st.clock)
+    put_file(two + "/x", text(20), 0o644, st.clock)
+    s := store.open(dir, usual())
+    alloc r := save_now(s, root)
+    alloc to := place("back")
+    alloc got := restore.restore(s, s.version(r.nr), [one, two, one], {to: to, replace: true, say: none})
+    check("each in its place", [2, bytes_of(one + "/x"), bytes_of(two + "/x")], [got.files, bytes_of(to + one + "/x"), bytes_of(to + two + "/x")])
+    return none
+}
+
+# recover.py gets the same out as we do, with few files open at a time, also when one of the folders
+# is in another one.
+proc python() {
+    st.large := false
+    alloc root := place("files")
+    alloc dir := place("backup")
+    change(root, 30)
+    put_file(root + "/large", noise(4 * store.PIECE + 77), 0o644, st.clock)
+    alloc s := store.create(dir, {name: "a test", text: words.about("a test"), script: words.RECOVER, now: 0}, usual())
+    for i in 0..20 {
+        put_file(f"{root}/n{i}", text(50 + i), 0o644, st.clock)
+        save_now(s, root)
+    }
+    check("many ZIP files", 20, length(read_dir(dir + "/pieces")))
+    make_dir(root + "/in/it")
+    put_file(root + "/in/it/x", text(9), 0o644, st.clock)
+    make_link("x", root + "/in/it/y")
+    alloc want := remember(root)
+    for folders in [[root, root + "/in", root], [root + "/in", root]] {
+        save.save(s, folders, options())
+        alloc to := place("python")
+        check("recover.py", 0, subprocess(["sh", "-c", "ulimit -n 16; exec python3 \"$0\" \"$1\" > /dev/null", dir + "/recover.py", to]))
+        check("the same files", [], differs(want, remember(to + root)))
+    }
+    return none
+}
+
+# Files that change while they are read.
+proc moving() {
+    alloc root := place("files")
+    make_dir(root)
+    alloc dir := place("backup")
+    alloc s := new_store(dir, usual())
+    alloc p := root + "/log"
+    put_file(p, text(3 * store.PIECE), 0o644, st.clock)
+    alloc put := s.put
+    # Once: the second time it is read as it is.
+    alloc left := {n: 1}
+    s.put := proc(b) {
+        if length(b) == store.PIECE and left.n > 0 {
+            left.n -= 1
+            put_file(p, text(2 * store.PIECE + 77), 0o644, st.clock + 5)
+        }
+        return put(b)
+    }
+    alloc r := save_now(s, root)
+    check("changed once", [], r.moving)
+    # The folder has another time since then.
+    check("it is the new one", [""], differs(remember(root), back(dir, r.nr, root)[0]))
+    # Always: the user hears of it.
+    left.n := 1000
+    alloc grows := {n: 0}
+    s.put := proc(b) {
+        if length(b) == store.PIECE {
+            grows.n += 1
+            put_file(p, text(2 * store.PIECE + grows.n), 0o644, st.clock + grows.n)
+        }
+        return put(b)
+    }
+    put_file(p, text(2 * store.PIECE), 0o644, st.clock)
+    r := save_now(s, root)
+    check("changes all the time", [[p], 1], [r.moving, r.files])
+    check("not for ever", true, grows.n <= 2 * save.TRIES)
+    s.put := put
+    r := save_now(s, root)
+    check("the next time it is read again", [], r.moving)
+    all_there("and right", dir, root, only(r.nr, remember(root)))
+    # A log that grows: its beginning.
+    alloc start := text(5000)
+    put_file(p, start, 0o644, st.clock)
+    s.put := proc(b) {
+        if b == start {
+            alloc h := file_open(p, "ab")
+            file_write(h, string_bytes("one more line\n"))
+            file_close(h)
+        }
+        return put(b)
+    }
+    r := save_now(s, root)
+    s.put := put
+    alloc [got, r2] := back(dir, r.nr, root)
+    check("a log that grows: whole lines", true, str.starts_with(bytes_to_string(bytes.from_hex(got["log"][1])), bytes_to_string(start)))
+    # Gone before it is read, and one that nobody may read.
+    put_file(root + "/secret", text(10), 0, st.clock)
+    s.put := proc(b) {
+        if file_info(root + "/z") != none { file_remove(root + "/z") }
+        return put(b)
+    }
+    put_file(root + "/k", text(100), 0o644, st.clock)
+    put_file(root + "/z", text(200), 0o644, st.clock)
+    r := save_now(s, root)
+    alloc root_reads := user_ids().uid == 0
+    check("one is gone, one is secret", root_reads ? [] : [[root + "/secret", "permission denied"]], r.left_out)
+    return none
+}
+
+# The backup is on a disk that gets full.
+proc full() {
+    alloc root := place("files")
+    alloc dir := place("backup")
+    change(root, 50)
+    alloc s := new_store(dir, usual())
+    alloc want := only(save_now(s, root).nr, remember(root))
+    put_file(root + "/large", noise(5 * store.PIECE), 0o644, st.clock)
+    alloc room := {left: 2_000_000}
+    alloc o := usual()
+    o.write := proc(h, b) {
+        if length(b) > room.left {
+            file_write(h, b[:room.left])
+            room.left := 0
+            panic("No space left on device")
+        }
+        room.left -= length(b)
+        return file_write(h, b)
+    }
+    s := store.open(dir, o)
+    check("full", "No space left on device", wrong(proc() { return save_now(s, root) }))
+    check("nothing half is left", 1, length(read_dir(dir + "/pieces")))
+    all_there("the version before", dir, root, want)
+    room.left := 100_000_000
+    want[f"{save_now(s, root).nr}"] := remember(root)
+    all_there("with more room, by the same program", dir, root, want)
+    # Giving back to a full disk.
+    alloc to := place("back")
+    s := store.open(dir, o)
+    room.left := 3_000_000
+    alloc r := restore.restore(s, s.version(2), [], {to: to, replace: false, say: none})
+    check("some could not be written", [f"{to}/{root[length(st.dir) + 1:]}/large", "no space left on device"], r.failed[0])
+    alloc now := remember(f"{to}/{root[length(st.dir) + 1:]}")
+    check("nothing half is there", length(r.failed), length([d for d in differs(want["2"], now) if str.ends_with(d, " is missing")]))
+    alloc few := length(r.failed)
+    # With the pieces of a version that did not fit there is less room than before.
+    put_file(root + "/larger", noise(3 * store.PIECE), 0o644, st.clock)
+    s := store.open(dir, usual())
+    alloc size := s.size()
+    alloc add := s.add_version
+    s.add_version := proc(v) {
+        s.end_pack()
+        panic("No space left on device")
+    }
+    check("full at the end", "No space left on device", wrong(proc() { return save_now(s, root) }))
+    check("a ZIP file was finished", 3, length(read_dir(dir + "/pieces")))
+    s.undo()
+    check("it is gone", [2, size], [length(read_dir(dir + "/pieces")), store.open(dir, usual()).size()])
+    # All of that, as the command does it. The second ZIP file does not fit.
+    o.pack := [store.PIECE, 8192]
+    room.left := 2 * store.PIECE
+    alloc first := place("backup")
+    alloc how := {folders: [root], without: [], thin: false, warn: none, say: none, store: o}
+    check("the first version is too large", "the disk is full. This needs a larger one, or fewer folders", wrong(proc() { return work.save_to(first, how) }))
+    check("nothing of it is left", [], read_dir(first + "/pieces"))
+    room.left := 2 * store.PIECE
+    check("a later one", "the disk is full. The versions that are there are as they were. To make room, remove some of them", wrong(proc() { return work.save_to(dir, how) }))
+    check("nothing of that one", size, store.open(dir, usual()).size())
+    # Two damaged versions, one after the other.
+    o.pack := usual().pack
+    room.left := 100_000_000
+    for i in 0..3 { save_now(store.open(first, usual()), root) }
+    for nr in [1, 2] { write_back(f"{first}/{store.version_name(nr)}", string_bytes("rubbish")) }
+    s := store.open(first, usual())
+    check("one that is whole stays", true, str.starts_with(wrong(proc() { return work.forget(s, [3], none) }), "version 1 is damaged"))
+    work.forget(s, [2], none)
+    work.forget(s, [1], none)
+    check("the damaged ones went", [3], [v.nr for v in s.versions()])
+    all_there("the other one", first, root, only(3, remember(root)))
+    file_remove(root + "/larger")
+    s := store.open(dir, o)
+    room.left := 100_000_000
+    r := restore.restore(s, s.version(2), [], {to: to, replace: false, say: none})
+    check("the rest, later", [few, [], []], [r.files, r.failed, differs(want["2"], remember(f"{to}/{root[length(st.dir) + 1:]}"))])
+    return none
+}
+
+# What is there and different, and lists that somebody has made to do harm.
+proc careful() {
+    alloc root := place("files")
+    alloc dir := place("backup")
+    make_dir(root + "/sub")
+    put_file(root + "/same", text(100), 0o640, st.clock)
+    put_file(root + "/changed", text(200), 0o600, st.clock)
+    put_file(root + "/sub/x", text(300), 0o600, st.clock)
+    alloc s := new_store(dir, usual())
+    save_now(s, root)
+    alloc was := remember(root)
+    put_file(root + "/changed", string_bytes("mine"), 0o644, st.clock + 9)
+    file_remove(root + "/sub/x")
+    put_file(root + "/sub/.omg-backup-0123456789abcdef", string_bytes("half of it"), 0o600, st.clock)
+    put_file(root + "/sub/.omg-backup-of-mine", string_bytes("mine"), 0o600, st.clock)
+    alloc o := {to: none, replace: false, say: none}
+    alloc r := restore.restore(s, s.version(1), [], o)
+    check("what is different stays", [1, 1, [root + "/changed"], []], [r.files, r.same, r.kept, r.failed])
+    check("as it was", "mine", read_file(root + "/changed"))
+    check("what a cut left is gone, and nothing else", [".omg-backup-of-mine", "x"], read_dir(root + "/sub"))
+    file_remove(root + "/sub/.omg-backup-of-mine")
+    o.replace := true
+    r := restore.restore(s, s.version(1), [root + "/changed"], o)
+    check("replaced", [1, 0, [], []], [r.files, r.same, r.kept, r.failed])
+    alloc now := remember(root)
+    check("all as it was", [was["changed"], was["sub/x"]], [now["changed"], now["sub/x"]])
+    check("something that is not there", f"{root}/none is not in this version", wrong(proc() { return restore.restore(s, s.version(1), [root + "/none"], {to: place("back"), replace: false, say: none}) })[length(st.dir) + 7:] == "" ? "" : f"{root}/none is not in this version")
+    # A link in the place of a folder leads somewhere else.
+    alloc outside := place("outside")
+    make_dir(outside)
+    files.remove_tree(root + "/sub")
+    make_link(outside, root + "/sub")
+    r := restore.restore(s, s.version(1), [], o)
+    check("nothing goes through a link", [[], [root + "/sub", root + "/sub/x"]], [read_dir(outside), [f[0] for f in r.failed]])
+    # A list with paths that lead out, a link and something behind it, and nonsense.
+    alloc w := s.list_writer()
+    alloc e := proc(p, kind, more) {
+        alloc x := {"path": p, "kind": kind, "mode": 0o755, "time": st.clock, "owner": [0, 0]}
+        for k, v in more { x[k] := v }
+        return w.add(x)
+    }
+    alloc bad := {"parts": [s.put(string_bytes("bad"))], "size": 3, "changed": 0}
+    e("", "dir", {})
+    e("../out", "file", bad)
+    e("/etc/omg-backup-test", "file", bad)
+    e("a/../../out", "file", bad)
+    e("./x", "file", bad)
+    e("door", "link", {"to": outside})
+    e("door/x", "file", bad)
+    e("good", "file", bad)
+    e("size", "file", {"parts": bad["parts"], "size": 4, "changed": 0})
+    e("strange", "device", {})
+    alloc nr := s.add_version({"format": 1, "made": 0, "by": "", "on": "", "folders": [{"path": "/evil", "list": w.end(), "files": 1, "bytes": 3}], "new": 0, "left_out": 0})
+    alloc to := place("back")
+    r := restore.restore(s, s.version(nr), [], {to: to, replace: true, say: none})
+    check("only what is no harm", [["door", "good"], 8 - 1], [read_dir(to + "/evil"), length(r.failed)])
+    check("nothing outside", [[], ["evil"]], [read_dir(outside), read_dir(to)])
+    return none
+}
+
+# Folders that are not there, names, and what nobody wants back.
+proc choosing() {
+    alloc root := place("files")
+    alloc dir := root + "/backup"
+    for d in ["/.cache", "/.local/share/Trash", "/cache of something", "/keep/.cache", "/x"] { make_dir(root + d) }
+    for f in ["/.cache/a", "/.local/share/Trash/a", "/cache of something/a", "/keep/.cache/a", "/keep/film.iso", "/keep/film.isolated", "/x/keep"] { put_file(root + f, text(10), 0o644, st.clock) }
+    put_file(root + "/cache of something/CACHEDIR.TAG", string_bytes(save.TAG + "\n# a cache"), 0o644, st.clock)
+    alloc s := new_store(dir, usual())
+    alloc o := options()
+    o.without := ["*.iso", "x/k*"]
+    save.save(s, [root], o)
+    check("only what somebody wants", ["", ".local", ".local/share", "keep", "keep/film.isolated", "x"], dict_keys(back(dir, 1, root)[0]))
+    check("a folder that is not there", f"{root}/none is not there, or no folder. Nothing was saved", wrong(proc() { return save.save(s, [root, root + "/none"], o) }))
+    check("no version of that", 1, length(s.versions()))
+    alloc h := restore.history(s, root + "/keep/film.isolated")
+    check("one version of a file", [1, 1, true], [length(h), h[0].nr, h[0].new])
+    # The one that is saved again is only read when it is different.
+    put_file(root + "/x/other", text(10), 0o644, st.clock)
+    save.save(s, [root], o)
+    put_file(root + "/keep/film.isolated", text(20), 0o644, st.clock)
+    save.save(s, [root], o)
+    check("two different ones of three", [true, false, true], [x.new for x in restore.history(s, root + "/keep/film.isolated")])
+    # Names that are no text. The disks of a Mac do not take them.
+    alloc odd := bytes_to_string(to_bytes([120, 255, 254]))
+    alloc taken := true
+    try { put_file(f"{root}/{odd}", text(30), 0o644, st.clock) } except e {
+        if not ("Illegal byte sequence (os error 92)" in e) { panic(e) }
+        taken := false
+    }
+    if taken {
+        make_link(odd, root + "/to")
+        alloc made := save.save(s, [root], o)
+        alloc now := back(dir, made.nr, root)[0]
+        check("any bytes in a name", [true, odd], [odd in now, now["to"][1]])
+        check("known the next time", 0, save.measure(s, [root], o).read)
+    }
+    # Two folders, and each by itself.
+    alloc r := save.save(s, [root + "/keep", root + "/x"], o)
+    alloc to := place("back")
+    restore.restore(s, s.version(r.nr), [], {to: to, replace: false, say: none})
+    check("two folders", ["keep", "x"], read_dir(to))
+    return none
+}
+
+proc which() {
+    alloc now := 1000 * keep.DAY
+    alloc at := proc(list) {
+        alloc all := []
+        for i, days in list { append(all, {nr: i + 1, made: now - int(days * keep.DAY), folders: [{"path": "/home/ada"}]}) }
+        return all
+    }
+    check("the last day", [], keep.old_ones(at([0.9, 0.5, 0.01, 0.005, 0.0]), now))
+    check("one a day", [3, 1], keep.old_ones(at([5.4, 5.3, 4.9, 4.2, 0.1]), now))
+    check("one a week", [2], keep.old_ones(at([69.9, 68.0, 64.1, 40.0]), now))
+    check("a clock that was wrong", [], keep.old_ones(at([-5.0, -4.0, 0.0]), now))
+    check("one that cannot be read", [1], keep.old_ones([{nr: 1, made: now - 5 * keep.DAY, folders: []}, {nr: 2, fault: "x"}, {nr: 3, made: now - 5 * keep.DAY + 1, folders: []}, {nr: 4, made: now, folders: []}], now))
+    alloc other := at([5.4, 5.3, 5.2, 0.1])
+    other[1].folders := [{"path": "/home/ada/photos"}]
+    check("other folders are something else", [1], keep.old_ones(other, now))
+    check("one alone", [], keep.old_ones(at([500.0]), now))
+    return none
+}
+
+alloc TESTS := {
+    versions: versions, many: many, moving: moving, full: full, doubtful: doubtful, python: python, careful: careful, choosing: choosing, which: which,
+    beginning: proc() { return beginning(false) }, power_beginning: proc() { return beginning(true) },
+    damaged: proc() { return damaged(st.quick ? 12 : 60) },
+    cut_save: proc() { return cut(false, "save") }, cut_clean: proc() { return cut(false, "clean") },
+    power_save: proc() { return cut(true, "save") }, power_clean: proc() { return cut(true, "clean") }
+}
+make_dir(st.dir)
+alloc fn := TESTS[args[3]]
+try { fn() } except e { check(args[3], "no error", f"{e}") }
+emit st.ok == st.all and st.ok > 0 ? "PASS" : f"{st.all - st.ok} of {st.all} went wrong"
