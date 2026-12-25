@@ -1812,8 +1812,12 @@ proc parse_primary(i) {
 
 # ---- Statements -----------------------------------------------------------
 
+alloc cc_block_depth := 0      # blocks around the statement being parsed
+alloc cc_block_imports := false    # was there an import in one, in any file?
+
 proc parse_block(i) {
     alloc line := tok_line(i)
+    cc_block_depth := cc_block_depth + 1
     alloc j := expect("LBRACE", i)
     j := skip_newlines(j)
     alloc stmts := []
@@ -1822,6 +1826,7 @@ proc parse_block(i) {
         append(stmts, r[0])
         j := skip_newlines(r[1])
     }
+    cc_block_depth := cc_block_depth - 1
     return [["block", stmts, line], j + 1]
 }
 
@@ -2046,6 +2051,9 @@ proc parse_stmt(i) {
         return [["facts", r[0], line], r[1]]
     }
     if k == "IMPORT" {
+        if cc_block_depth > 0 {
+            cc_block_imports := true
+        }
         if tok_kind(i + 1) != "STR" {
             syntax_error("Expected string literal after 'import'", i + 1)
         }
@@ -5949,6 +5957,9 @@ proc cc_resolve_static_import_call(callee, argc) {
     if cc_in_function_scope(alias) or cc_enclosing_nested_key(alias) != false or cc_lookup_comp_var(alias) != false {
         return false
     }
+    if cc_later_name(alias) != false {
+        return false                # a variable of this proc, without a value yet
+    }
     alloc info := cc_static_imports[alias]
     if info[2] != "always" and length(cc_local_scopes) > 1 {
         return false
@@ -6087,6 +6098,36 @@ proc cc_resolve_import_path(raw_path, from_file) {
     return rel_cand
 }
 
+# A module's own code runs once, at the top level, where its variables are
+# globals. That is where the first import of it stands, unless that is in
+# a proc: then it runs before the statement at the top level which has the
+# proc. So this comes before each of those. `inside`: is `node`, a piece of
+# the tree, part of a proc?
+proc cc_load_for_procs(node, inside) {
+    if type_of(node) != 5 or length(node) == 0 {
+        return false
+    }
+    if type_of(node[0]) == 4 {
+        if node[0] == "import" and length(node) == 4 {
+            if inside {
+                alloc resolved := cc_resolve_import_path(node[1], cc_current_file)
+                if cc_is_loading(resolved) == false and cc_find_loaded(resolved) == false {
+                    cc_load_module(node[1], resolved)
+                }
+            }
+            return false
+        }
+        if node[0] == "func" or node[0] == "anon_func" or node[0] == "class" {
+            inside := true
+        }
+    }
+    alloc i := 0
+    loop i < length(node) {
+        cc_load_for_procs(node[i], inside)
+        i := i + 1
+    }
+}
+
 # Compile an `import "path" as alias`.  Each distinct module is inlined
 # at most once across the whole compilation; subsequent imports of the
 # same path reuse the cached prefix and exports to emit only the
@@ -6098,138 +6139,16 @@ proc compile_import(path, alias, line) {
         panic("ModuleImportError: recursive import of '" + resolved + "'")
     }
 
-    alloc prefix := ""
-    alloc exports := []
-    alloc func_exports := {}
+    # No re-inlining: the procs of a module that is loaded are already in
+    # the function table and its `alloc`s already executed.
     alloc cached := cc_find_loaded(resolved)
-    if cached != false {
-        # Reuse the cached prefix + export list.  No re-inlining: the
-        # module's procs are already in the function table and its
-        # `alloc`s already executed at the original import site.
-        prefix := cached[0]
-        exports := cached[1]
-        func_exports := cached[2]
-    } else {
-        cc_module_counter := cc_module_counter + 1
-        prefix := "__mod_" + cc_module_counter + "__"
-        if cc_is_package_import(path) and file_exists(resolved) == false {
-            cc_no_package(path, resolved)
-        }
-        alloc src := read_file(resolved)
-        if src == false {
-            panic("ModuleImportError: cannot read '" + resolved + "'")
-        }
-        alloc tokens := tokenize(src, resolved)
-        alloc ast := parse_program(resolved, tokens)
-        if cc_record_asts {
-            append(cc_parsed_units, [resolved, ast])
-        }
-        # Collect exports first so we can emit them in declaration order.
-        alloc i := 0
-        alloc n := length(ast)
-        loop i < n {
-            alloc s := ast[i]
-            if s[0] == "decl" or s[0] == "class" {
-                append(exports, [s[1], "value"])
-            }
-            if s[0] == "destr_decl" {
-                alloc dpnames := cc_collect_pattern_names(s[1], [])
-                alloc dpi := 0
-                alloc dpn := length(dpnames)
-                loop dpi < dpn {
-                    append(exports, [dpnames[dpi][0], "value"])
-                    dpi := dpi + 1
-                }
-            }
-            if s[0] == "func" {
-                append(exports, [s[1], "func"])
-            }
-            i := i + 1
-        }
-        alloc ed := cc_build_export_dicts(exports)
-        func_exports := ed[0]
-        alloc all_exports := ed[1]
-        # Insert into the cache *before* recursing so a cycle sees the
-        # partially-built entry rather than re-inlining.
-        cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports]
-        append(cc_loading, resolved)
-        # Compile the imported module's top-level statements inline at
-        # this import site, with all globals prefixed. The file_idx swap
-        # is what lets traceback frames inside this module's body show
-        # the imported file's path, not the entry's.
-        alloc saved_prefix := cc_current_prefix
-        alloc saved_file   := cc_current_file
-        alloc saved_file_idx := cc_current_file_idx
-        alloc saved_scopes := cc_local_scopes
-        alloc saved_static_imports := cc_static_imports
-        alloc saved_safe_aliases := cc_safe_aliases
-        alloc saved_nested := cc_nested_procs
-        alloc saved_later := cc_later_decls
-        alloc saved_own := cc_own_names
-        alloc saved_top_names := cc_file_top_names
-        alloc saved_breaks := cc_break_stack
-        alloc saved_try_depth := cc_try_depth
-        alloc saved_loop_try := cc_loop_try_depth
-        alloc saved_loop_starts := cc_loop_starts
-        alloc saved_for_depth := cc_for_depth
-        alloc saved_comp_renames := cc_comp_renames
-        alloc saved_finally_stack := cc_finally_stack
-        alloc saved_skip_top_dup := cc_skip_top_dup_check
-        alloc saved_method_ctx := cc_method_ctx
-        alloc saved_top_classes := cc_top_class_names
-        cc_current_prefix := prefix
-        cc_current_file   := resolved
-        cc_current_file_idx := cc_intern_file(resolved)
-        # The module is its own lexical world: fresh top-level scope,
-        # own static imports, and isolated from the importer's procs,
-        # loops, and try blocks.
-        cc_local_scopes := [{}]
-        cc_static_imports := {}
-        cc_safe_aliases := cc_find_safe_import_aliases(ast)
-        cc_nested_procs := []
-        cc_later_decls := []
-        cc_own_names := []
-        cc_file_top_names := cc_collect_top_names(ast)
-        cc_break_stack := []
-        cc_try_depth := 0
-        cc_loop_try_depth := []
-        cc_loop_starts := []
-        cc_for_depth := 0
-        cc_comp_renames := []
-        cc_finally_stack := []
-        cc_skip_top_dup_check := false
-        cc_method_ctx := [false, false, false]
-        cc_top_class_names := cc_collect_top_classes_list(ast)
-        cc_collect_proc_arity(ast)
-        i := 0
-        loop i < n {
-            compile_stmt(ast[i])
-            i := i + 1
-        }
-        cc_top_class_names := saved_top_classes
-        cc_method_ctx := saved_method_ctx
-        cc_skip_top_dup_check := saved_skip_top_dup
-        cc_finally_stack := saved_finally_stack
-        cc_comp_renames := saved_comp_renames
-        cc_for_depth := saved_for_depth
-        cc_loop_starts := saved_loop_starts
-        cc_loop_try_depth := saved_loop_try
-        cc_try_depth := saved_try_depth
-        cc_break_stack := saved_breaks
-        cc_file_top_names := saved_top_names
-        cc_later_decls := saved_later
-        cc_own_names := saved_own
-        cc_nested_procs := saved_nested
-        cc_safe_aliases := saved_safe_aliases
-        cc_static_imports := saved_static_imports
-        cc_local_scopes := saved_scopes
-        cc_current_prefix := saved_prefix
-        cc_current_file   := saved_file
-        cc_current_file_idx := saved_file_idx
-        # Pop the loading stack.
-        alloc top := length(cc_loading) - 1
-        cc_loading := cc_loading[0:top]
+    if cached == false {
+        cc_load_module(path, resolved)
+        cached := cc_find_loaded(resolved)
     }
+    alloc prefix := cached[0]
+    alloc exports := cached[1]
+    alloc func_exports := cached[2]
 
     # Restore the importer's import-statement line so the namespace-dict
     # instructions carry the import site's line, not the imported module's
@@ -6262,6 +6181,133 @@ proc compile_import(path, alias, line) {
     if length(cc_local_scopes) == 1 and has_key(cc_safe_aliases, alias) {
         cc_static_imports[alias] := [prefix, func_exports, cc_safe_aliases[alias]]
     }
+}
+
+# Read a module and compile its code where we are, which is the top level.
+proc cc_load_module(path, resolved) {
+    cc_module_counter := cc_module_counter + 1
+    alloc prefix := "__mod_" + cc_module_counter + "__"
+    if cc_is_package_import(path) and file_exists(resolved) == false {
+        cc_no_package(path, resolved)
+    }
+    alloc src := read_file(resolved)
+    if src == false {
+        panic("ModuleImportError: cannot read '" + resolved + "'")
+    }
+    alloc tokens := tokenize(src, resolved)
+    alloc ast := parse_program(resolved, tokens)
+    if cc_record_asts {
+        append(cc_parsed_units, [resolved, ast])
+    }
+    # Collect exports first so we can emit them in declaration order.
+    alloc exports := []
+    alloc i := 0
+    alloc n := length(ast)
+    loop i < n {
+        alloc s := ast[i]
+        if s[0] == "decl" or s[0] == "class" {
+            append(exports, [s[1], "value"])
+        }
+        if s[0] == "destr_decl" {
+            alloc dpnames := cc_collect_pattern_names(s[1], [])
+            alloc dpi := 0
+            alloc dpn := length(dpnames)
+            loop dpi < dpn {
+                append(exports, [dpnames[dpi][0], "value"])
+                dpi := dpi + 1
+            }
+        }
+        if s[0] == "func" {
+            append(exports, [s[1], "func"])
+        }
+        i := i + 1
+    }
+    alloc ed := cc_build_export_dicts(exports)
+    alloc func_exports := ed[0]
+    alloc all_exports := ed[1]
+    # Insert into the cache *before* recursing so a cycle sees the
+    # partially-built entry rather than re-inlining.
+    cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports]
+    append(cc_loading, resolved)
+    # Compile the imported module's top-level statements inline at
+    # this import site, with all globals prefixed. The file_idx swap
+    # is what lets traceback frames inside this module's body show
+    # the imported file's path, not the entry's.
+    alloc saved_prefix := cc_current_prefix
+    alloc saved_file   := cc_current_file
+    alloc saved_file_idx := cc_current_file_idx
+    alloc saved_scopes := cc_local_scopes
+    alloc saved_static_imports := cc_static_imports
+    alloc saved_safe_aliases := cc_safe_aliases
+    alloc saved_nested := cc_nested_procs
+    alloc saved_later := cc_later_decls
+    alloc saved_own := cc_own_names
+    alloc saved_top_names := cc_file_top_names
+    alloc saved_breaks := cc_break_stack
+    alloc saved_try_depth := cc_try_depth
+    alloc saved_loop_try := cc_loop_try_depth
+    alloc saved_loop_starts := cc_loop_starts
+    alloc saved_for_depth := cc_for_depth
+    alloc saved_comp_renames := cc_comp_renames
+    alloc saved_finally_stack := cc_finally_stack
+    alloc saved_skip_top_dup := cc_skip_top_dup_check
+    alloc saved_method_ctx := cc_method_ctx
+    alloc saved_top_classes := cc_top_class_names
+    cc_current_prefix := prefix
+    cc_current_file   := resolved
+    cc_current_file_idx := cc_intern_file(resolved)
+    # The module is its own lexical world: fresh top-level scope,
+    # own static imports, and isolated from the importer's procs,
+    # loops, and try blocks.
+    cc_local_scopes := [{}]
+    cc_static_imports := {}
+    cc_safe_aliases := cc_find_safe_import_aliases(ast)
+    cc_nested_procs := []
+    cc_later_decls := []
+    cc_own_names := []
+    cc_file_top_names := cc_collect_top_names(ast)
+    cc_break_stack := []
+    cc_try_depth := 0
+    cc_loop_try_depth := []
+    cc_loop_starts := []
+    cc_for_depth := 0
+    cc_comp_renames := []
+    cc_finally_stack := []
+    cc_skip_top_dup_check := false
+    cc_method_ctx := [false, false, false]
+    cc_top_class_names := cc_collect_top_classes_list(ast)
+    cc_collect_proc_arity(ast)
+    i := 0
+    loop i < n {
+        if cc_block_imports {
+            cc_load_for_procs(ast[i], false)
+        }
+        compile_stmt(ast[i])
+        i := i + 1
+    }
+    cc_top_class_names := saved_top_classes
+    cc_method_ctx := saved_method_ctx
+    cc_skip_top_dup_check := saved_skip_top_dup
+    cc_finally_stack := saved_finally_stack
+    cc_comp_renames := saved_comp_renames
+    cc_for_depth := saved_for_depth
+    cc_loop_starts := saved_loop_starts
+    cc_loop_try_depth := saved_loop_try
+    cc_try_depth := saved_try_depth
+    cc_break_stack := saved_breaks
+    cc_file_top_names := saved_top_names
+    cc_later_decls := saved_later
+    cc_own_names := saved_own
+    cc_nested_procs := saved_nested
+    cc_safe_aliases := saved_safe_aliases
+    cc_static_imports := saved_static_imports
+    cc_local_scopes := saved_scopes
+    cc_current_prefix := saved_prefix
+    cc_current_file   := saved_file
+    cc_current_file_idx := saved_file_idx
+    # Pop the loading stack.
+    alloc top := length(cc_loading) - 1
+    cc_loading := cc_loading[0:top]
 }
 
 proc cc_emit_destr_pattern(pat, tmp_var, is_decl, line) {
@@ -8337,6 +8383,9 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     alloc i := 0
     alloc n := length(ast)
     loop i < n {
+        if cc_block_imports {
+            cc_load_for_procs(ast[i], false)
+        }
         compile_stmt(ast[i])
         i := i + 1
     }

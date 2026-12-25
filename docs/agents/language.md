@@ -501,7 +501,12 @@ emit shapes.area(3)
 
 - The path is relative to the importing file, and is resolved at
   compile time: the module's code is inlined into the program. A module
-  body runs once however many times it is imported.
+  body runs once however many times it is imported: where its first
+  import stands, or, if that is inside a proc, before the top-level
+  statement that has the proc.
+- A first import in an `if` or a loop at the top level runs the module
+  only when it is reached, and an import further down does not run it
+  then. Import what several places need at the top.
 - The alias is a frozen dict built at the import site: each top-level
   proc as a name string (callable), each top-level `alloc` as a
   **snapshot of its value at import time**. A module global that is
