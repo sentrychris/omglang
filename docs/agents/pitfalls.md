@@ -113,16 +113,23 @@ them are in [language.md](language.md).
   UTF-16 surrogates `0xD800..0xDFFF`) across all four back ends, and
   raises ValueError out of range. Embedded NUL bytes (`\0` / `chr(0)`)
   are preserved everywhere, including C builds.
-- `s := s + piece` (or `s += piece`) in a loop is quadratic: 100,000
-  one-character appends take about 140 ms built and 260 ms on the VM.
-  Collect pieces with `append` and join them once with
+- `s := s + piece` (or `s += piece`) in a loop costs what the piece
+  costs in machine code and through C, but only in just that form: the
+  sum goes back to the variable, which is an ordinary one (not
+  `d.text`, not one that a closure has captured) and the only holder of
+  the old text. On the VM and wherever else it copies the text each
+  time, which is quadratic: 100,000 one-character appends take 260 ms on
+  the VM. Collect pieces with `append` and join them once with
   `list_join(parts, "")` (linear time; see
   [writing-programs.md](writing-programs.md#building-strings)), or fill
   a byte list and call `bytes_to_string` once. Use
   `str_find(s, sub[, start])` instead of slicing in a loop to search
   for substrings.
-- `xs := xs + [v]` copies the whole list every time: 20,000 of them
-  take over a second. Use `append(xs, v)`.
+- `xs := xs + [v]` is the same: quick for an ordinary variable that is
+  the list's only holder, in machine code and through C. Otherwise, and
+  always on the VM and in JavaScript, it copies the whole list: 20,000
+  of them take a second. `append(xs, v)` is quick everywhere; it changes
+  the list for every holder, where `+` makes a new one for them.
 
 ## Files and I/O
 

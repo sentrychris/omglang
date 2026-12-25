@@ -156,6 +156,7 @@ typedef struct {
 
 typedef struct OmgStr {
     int rc;
+    int room;           /* see omg_str_extend; 0 for most */
     size_t len;
     size_t chars;
     const char *data;
@@ -223,6 +224,7 @@ static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
     char *buf = (char *)(s + 1);
     buf[len] = '\0';
     s->rc = 1;
+    s->room = 0;
     s->len = len;
     s->chars = chars;
     s->data = buf;
@@ -252,6 +254,7 @@ static Value omg_str_take(const char *data, size_t len) {
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
     if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
     s->rc = 1;
+    s->room = 0;
     s->len = len;
     s->chars = OMG_STR_CHARS_UNSET;
     s->data = data;
@@ -265,7 +268,7 @@ static Value omg_str(const char *s) {
 
 /* Zero-allocation wrapper for generated C string literals (NUL-safe). */
 #define omg_str_lit(lit, n) __extension__({ \
-    static OmgStr _omg_lit = { OMG_RC_STATIC, (size_t)(n), OMG_STR_CHARS_UNSET, (lit) }; \
+    static OmgStr _omg_lit = { OMG_RC_STATIC, 0, (size_t)(n), OMG_STR_CHARS_UNSET, (lit) }; \
     omg_str_from_obj(&_omg_lit); \
 })
 
@@ -3337,6 +3340,108 @@ static inline Value omg_add(Value a, Value b) {
         return omg_int(r);
     }
     return omg_add_slow(a, b);
+}
+
+/* Write the text of b at the end of the string a, whose only holder wants
+ * the two together. From then on the text of a has memory of its own,
+ * 1 << room bytes, which doubles when it is full. */
+static void omg_str_extend(OmgStr *a, Value b) {
+    char small[64];
+    size_t n = 0;
+    const char *text = omg_value_to_bytes(b, small, sizeof(small), &n);
+    int own = text == a->data;              /* s + s */
+    if (a->room == 0 || ((size_t)1 << a->room) <= a->len + n) {
+        int room = 5;
+        while (((size_t)1 << room) <= a->len + n) room++;
+        char *old = a->data == (const char *)(a + 1) ? NULL : (char *)a->data;
+        char *data = (char *)realloc(old, (size_t)1 << room);
+        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        if (!old) memcpy(data, a->data, a->len);
+        a->data = data;
+        a->room = room;
+        if (own) text = data;
+    }
+    char *end = (char *)a->data + a->len;
+    if (n > 0) memcpy(end, text, n);
+    if (n > 0 && ((unsigned char)*end & 0xC0) == 0x80) {
+        /* It may go on with the last character of a. */
+        OmgPlace *place = omg_place(a);
+        if (place->s == a) place->s = NULL;
+        a->chars = OMG_STR_CHARS_UNSET;
+    } else if (a->chars != OMG_STR_CHARS_UNSET) {
+        OmgStr added = { 1, 0, n, OMG_STR_CHARS_UNSET, end };
+        a->chars += omg_str_char_count(&added);
+    }
+    a->len += n;
+    end[n] = '\0';
+    if (!own) omg_bytes_done(b, text);
+}
+
+/* Put the items of the list b, which may be a itself, at the end of a. */
+static void omg_list_extend(OmgList *a, OmgList *b) {
+    int n = b->len;
+    if (a->cap - a->len < n) {
+        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap;
+        if (cap < a->len + n) cap = a->len + n;
+        Value *items = (Value *)realloc(a->items, (size_t)cap * sizeof(Value));
+        if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        a->items = items;
+        a->cap = cap;
+    }
+    for (int i = 0; i < n; i++) {
+        omg_inc(b->items[i]);
+        a->items[a->len + i] = b->items[i];
+    }
+    a->len += n;
+}
+
+static void omg_bytes_extend(OmgBytes *a, OmgBytes *b) {
+    int n = b->len;
+    if (a->cap - a->len < n) {
+        int cap = a->cap < 1 << 29 ? a->cap * 2 : a->cap;
+        if (cap < a->len + n) cap = a->len + n;
+        unsigned char *data = (unsigned char *)realloc(a->data, (size_t)cap);
+        if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        a->data = data;
+        a->cap = cap;
+    }
+    if (n > 0) memcpy(a->data + a->len, b->data, (size_t)n);
+    a->len += n;
+}
+
+/* a + b where the sum may take a's place. One count of a is the caller's
+ * to give up, and what the variable `slot`, which the sum goes to next,
+ * holds until then is given up as well (NULL: it goes elsewhere). When
+ * nobody else holds a, b is written at its end, and going round a loop
+ * with `x := x + [y]` or `s := s + t` does not copy all of it each time. */
+OMG_NOINLINE static Value omg_add_onto_slow(Value a, Value b, const Value *slot) {
+    if (a.tag == OMG_LIST && b.tag == OMG_LIST) {
+        int held = 1 + (slot && slot->tag == OMG_LIST && slot->v.l == a.v.l);
+        if (a.v.l->rc == held) {
+            omg_list_extend(a.v.l, b.v.l);
+            omg_inc(a);
+            return a;
+        }
+    } else if (a.tag == OMG_BYTES && b.tag == OMG_BYTES) {
+        int held = 1 + (slot && slot->tag == OMG_BYTES && slot->v.y == a.v.y);
+        if (a.v.y->rc == held) {
+            omg_bytes_extend(a.v.y, b.v.y);
+            omg_inc(a);
+            return a;
+        }
+    } else if (a.tag == OMG_STR && slot && slot->tag == OMG_STR && slot->v.s == a.v.s && a.v.s->rc == 2) {
+        /* Only for a variable: a text that is made once needs no memory
+         * of its own. */
+        omg_str_extend(a.v.s, b);
+        omg_inc(a);
+        return a;
+    }
+    return omg_add_slow(a, b);
+}
+
+static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
+    if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) return omg_add(a, b);
+    return omg_add_onto_slow(a, b, slot);
 }
 
 /* === Numeric / math builtins ============================================= */

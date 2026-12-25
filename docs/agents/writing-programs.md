@@ -182,7 +182,8 @@ proc of the calling file can be passed into a module.
 
 ## Building strings
 
-`s := s + x` (or `s += x`) copies `s` each time, so a loop of them is
+`s := s + x` (or `s += x`) copies `s` each time wherever its
+[short cut](pitfalls.md) does not apply, and a loop of them is then
 quadratic. For a single formatted string, use `f"..."` interpolation
 (`f"{key}={val}"`); for joining many pieces, collect them with `append`
 and join once in linear time with `list_join(parts, sep)`:
@@ -209,7 +210,8 @@ than building one big string.
 
 ## Lists and records
 
-- Grow with `append(xs, v)`, never `xs := xs + [v]`.
+- Grow with `append(xs, v)`. `xs := xs + [v]` copies the list unless
+  `xs` is an ordinary variable and nothing else holds the list.
 - Pre-size big tables: `list_repeat(0, n)` or `bytes_repeat(0, n)`,
   then write by index.
 - A record is a dict: `{name: "x", size: 3}`, read with `r.name`.

@@ -142,7 +142,8 @@ classes (multiples of 16 up to 1024 bytes, powers of two above) and
 `rt_free(p, size)` takes them back by size, so no block carries a
 header. Small classes are carved from chunks obtained from the system
 (`mmap` on Linux, `VirtualAlloc` on Windows); a block of 256 KiB or
-more is mapped and unmapped on its own.
+more is mapped and unmapped on its own, up to a sixteenth larger than
+asked for.
 
 Memory is reclaimed by reference counting, strings included. A value
 in a variable or on the operand stack owns one count; moving a value
@@ -309,6 +310,15 @@ are static structs that the generated code points to; their count is
 `OMG_RC_STATIC`, which `omg_inc` and `omg_dec` leave alone, so a literal
 costs no allocation. All others are allocated (`omg_str_alloc_raw`) and
 freed when the last reference goes.
+
+**A sum can take the place of its left side.** `a + b` makes a new
+value, but in `x := x + b` the old value of `x` often has no other
+holder, which its count tells. Then `rt_add_onto` (x86-64) and
+`omg_add_onto` (C) write `b` at its end instead of copying it. A list
+has room to grow there. On x86-64 so has a string, since blocks come in
+size classes; in C its text moves to memory of its own that doubles
+(`omg_str_extend`). Nobody can see the difference except by the clock:
+a loop of n such sums takes n steps and not n².
 
 ## Refcounting
 
