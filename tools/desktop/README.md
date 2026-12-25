@@ -91,7 +91,7 @@ not asked.
 
 ### Keyboards
 
-There are 112, by these names:
+There are 116, by these names:
 
 | | |
 | - | - |
@@ -106,7 +106,7 @@ There are 112, by these names:
 | South Asia | `in-hi`, `in-hi-phonetic`, `in-mr`, `np`, `bd`, `in-bn`, `in-bn-probhat`, `in-as`, `in-pa`, `in-gu`, `in-or`, `in-ta`, `in-te`, `in-kn`, `in-ml`, `in-mni` (Manipuri), `in-sat` (Santali), `lk`, `bt`, `bo` (Tibetan) |
 | Southeast Asia | `th`, `la`, `kh`, `mm`, `mm-shn`, `mm-mnw` (Shan, Mon), `jv` (Javanese) |
 | Others | `zgh` (Tamazight), `iu` (Inuktitut), `chr` (Cherokee) |
-| With an [input method](../typing/README.md) | `cn` (Chinese, by pinyin), `jp`, `jp-us` (Japanese), `kr` (Korean) |
+| With an [input method](../typing/README.md) | `cn` (Chinese, by pinyin), `jp`, `jp-us` (Japanese), `kr` (Korean), `vn`, `vn-vni` (Vietnamese, Telex and VNI), `et` (Amharic, Tigrinya), `in-ta99` (Tamil99) |
 
 - **Dead keys**: `´` writes nothing, and `e` after it becomes é. Two of
   them go onto one letter (΄ ¨ ι is ΐ). With Space, or pressed twice, the
@@ -493,8 +493,8 @@ Tests: `tests/run.sh desktop-shell`.
   the program was just started: the runtime does not tell the server a
   name yet (L26 in the backlog). A guess can be wrong.
 - The keyboards were compared with those of X11 by program; nobody has
-  typed on real ones, and nobody who writes Chinese, Japanese or Korean
-  every day has tried the input methods.
+  typed on real ones, and nobody who writes these languages every day has
+  tried them or the input methods.
 
 ## Speed of the window server
 
