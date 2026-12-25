@@ -6,6 +6,7 @@
 # on a page points at, and the %XX spelling of awkward characters.
 
 import "util.omg" as u
+import "../lib/utf8.omg" as utf8
 
 proc is_alpha(c) {
     return (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
@@ -45,21 +46,56 @@ proc default_port(scheme) {
 
 # Spaces and line ends do not belong in an address.
 proc clean(s) {
-    s := u.trim(s)
     alloc b := string_bytes(s)
+    alloc from := 0
+    alloc end := length(b)
+    loop from < end and b[from] <= 32 {
+        from += 1
+    }
+    loop end > from and b[end - 1] <= 32 {
+        end -= 1
+    }
     alloc out := to_bytes([])
-    alloc dirty := false
+    for c in b[from:end] {
+        if c != 10 and c != 13 and c != 9 {
+            append(out, c)
+        }
+    }
+    return length(out) == length(b) ? s : bytes_to_string(out)
+}
+
+# The marks that a part of an address may not hold as they are, besides
+# control characters, the space and all that is not ASCII.
+alloc IN_PATH := string_bytes("\"<>^`{|}")
+alloc IN_QUERY := string_bytes("\"<>'")
+alloc IN_FRAG := string_bytes("\"<>`")
+
+# A part of an address with those marks written as "%22" and the like.
+# What is written so already stays: doing it twice changes nothing.
+proc coded(s, marks) {
+    alloc b := string_bytes(s)
+    alloc first := 0
+    loop first < length(b) and not is_mark(b[first], marks) {
+        first += 1
+    }
+    if first == length(b) {
+        return s
+    }
+    alloc out := to_bytes([])
     for c in b {
-        if c == 10 or c == 13 or c == 9 {
-            dirty := true
+        if is_mark(c, marks) {
+            append(out, 37)
+            append(out, HEX[c >> 4])
+            append(out, HEX[c & 0x0F])
         } else {
             append(out, c)
         }
     }
-    if dirty {
-        return bytes_to_string(out)
-    }
-    return s
+    return bytes_to_string(out)
+}
+
+proc is_mark(c, marks) {
+    return c <= 32 or c >= 127 or c in marks
 }
 
 # Take "." and ".." steps out of a path.
@@ -69,11 +105,12 @@ proc normal_path(path) {
     alloc last_idx := length(parts) - 1
     for i, p in parts {
         alloc last := i == last_idx
-        if p == "." or p == "%2e" or p == "%2E" {
+        alloc dots := length(p) < 7 and u.contains(p, "%") ? u.replace(u.lower(p), "%2e", ".") : p
+        if dots == "." {
             if last {
                 append(out, "")
             }
-        } elif p == ".." {
+        } elif dots == ".." {
             if length(out) > 1 {
                 list_pop(out)
             }
@@ -91,9 +128,220 @@ proc normal_path(path) {
     return s
 }
 
+# --- names of servers ----------------------------------------------------------------------
+
+# A label with other letters than a to z, the way the network has it:
+# Punycode, RFC 3492. "" for one that is too long to be written so.
+proc punycode(cps) {
+    alloc out := to_bytes([])
+    for c in cps {
+        if c < 128 {
+            append(out, c)
+        }
+    }
+    alloc basic := length(out)
+    alloc done := basic
+    if basic > 0 {
+        append(out, 45)
+    }
+    alloc n := 128
+    alloc delta := 0
+    alloc bias := 72
+    loop done < length(cps) {
+        alloc next := 0x110000
+        for c in cps {
+            if c >= n and c < next {
+                next := c
+            }
+        }
+        delta += (next - n) * (done + 1)
+        n := next
+        for c in cps {
+            if c < n {
+                delta += 1
+            } elif c == n {
+                alloc q := delta
+                alloc k := 36
+                loop true {
+                    alloc t := u.max(1, u.min(26, k - bias))
+                    if q < t {
+                        break
+                    }
+                    append(out, letter(t + (q - t) % (36 - t)))
+                    q := (q - t) // (36 - t)
+                    k += 36
+                }
+                append(out, letter(q))
+                delta := done == basic ? delta // 700 : delta // 2
+                delta += delta // (done + 1)
+                k := 0
+                loop delta > 455 {
+                    delta := delta // 35
+                    k += 36
+                }
+                bias := k + 36 * delta // (delta + 38)
+                delta := 0
+                done += 1
+            }
+        }
+        delta += 1
+        n += 1
+        if length(out) > 59 {
+            return ""
+        }
+    }
+    return bytes_to_string(out)
+}
+
+proc letter(d) {
+    return d < 26 ? d + 97 : d + 22
+}
+
+# The small letter for a capital one, for the alphabets of Europe. Others
+# stay as they are, and a name that has them is not found.
+proc small(c) {
+    if (c >= 65 and c <= 90) or (c >= 0xC0 and c <= 0xDE and c != 0xD7) or (c >= 0x391 and c <= 0x3AB) or (c >= 0x410 and c <= 0x42F) {
+        return c + 32
+    }
+    if c >= 0x400 and c <= 0x40F {
+        return c + 80
+    }
+    if (c >= 0x100 and c <= 0x12E) or (c >= 0x132 and c <= 0x136) or (c >= 0x14A and c <= 0x176) or (c >= 0x460 and c <= 0x480) or (c >= 0x48A and c <= 0x4BE) or (c >= 0x4D0 and c <= 0x52E) or (c >= 0x1E00 and c <= 0x1E94) or (c >= 0x1EA0 and c <= 0x1EFE) {
+        return c | 1
+    }
+    if (c >= 0x139 and c <= 0x147) or (c >= 0x179 and c <= 0x17D) {
+        return c + c % 2
+    }
+    if c == 0x178 {
+        return 0xFF
+    }
+    return c
+}
+
+# The number that one part of a numeric address stands for: decimal, octal
+# with a 0 before it, or hexadecimal with 0x. -1 when it is none.
+proc number_part(s) {
+    alloc b := string_bytes(s)
+    alloc base := 10
+    if length(b) >= 2 and b[0] == 48 {
+        base := 8
+        b := b[1:]
+        if b[0] == 120 {
+            base := 16
+            b := b[1:]
+        }
+    }
+    alloc v := 0
+    for c in b {
+        alloc d := hex_digit(c)
+        if d < 0 or d >= base {
+            return -1
+        }
+        v := u.min(v * base + d, 1 << 40)
+    }
+    return length(s) == 0 ? -1 : v
+}
+
+# Whether this host is a number and no name.
+proc is_address(host) {
+    if u.starts_with(host, "[") {
+        return true
+    }
+    alloc parts := u.split(host, ".")
+    alloc last := list_pop(parts)
+    if last == "" and length(parts) > 0 {
+        last := list_pop(parts)
+    }
+    if last == "" {
+        return false
+    }
+    for c in string_bytes(last) {
+        if c < 48 or c > 57 {
+            return u.starts_with(last, "0x") and number_part(last) >= 0
+        }
+    }
+    return true
+}
+
+# "127.0.0.1" for all the ways to write that address: "127.1",
+# "2130706433", "0x7f.0.0.1". Some of them would get around a rule that
+# only knows the usual one. false when it is too large or no number.
+proc plain_address(host) {
+    alloc parts := u.split(host, ".")
+    if length(parts) > 1 and parts[length(parts) - 1] == "" {
+        list_pop(parts)
+    }
+    alloc n := length(parts)
+    if n > 4 {
+        return false
+    }
+    alloc v := 0
+    for i, part in parts {
+        alloc x := number_part(part)
+        alloc most := i < n - 1 ? 255 : (1 << (8 * (5 - n))) - 1
+        if x < 0 or x > most {
+            return false
+        }
+        v += i < n - 1 ? x << (8 * (3 - i)) : x
+    }
+    return f"{v >> 24}.{(v >> 16) & 255}.{(v >> 8) & 255}.{v & 255}"
+}
+
+# The one way in which this browser writes the host `s` of an address, or
+# false when it cannot be one. Everything that compares hosts relies on it.
+proc plain_host(s) {
+    if u.starts_with(s, "[") {
+        if not u.ends_with(s, "]") {
+            return false
+        }
+        for c in string_bytes(s[1:length(s) - 1]) {
+            if hex_digit(c) < 0 and c != 58 and c != 46 {
+                return false
+            }
+        }
+        return u.lower(s)
+    }
+    if u.contains(s, "%") {
+        s := bytes_to_string(unescape_bytes(s))
+    }
+    alloc labels := []
+    alloc label := []
+    alloc wide := false
+    for c in [*utf8.cps(s), 46] {
+        if c == 46 or c == 0x3002 or c == 0xFF0E or c == 0xFF61 {
+            append(labels, wide ? "xn--" + punycode(label) : utf8.encode(label))
+            if wide and labels[length(labels) - 1] == "xn--" {
+                return false
+            }
+            label := []
+            wide := false
+            continue
+        }
+        # what cannot be in a name, or would end it: space # % / : < > ? @ [ \ ] ^ |
+        if c <= 32 or c == 127 or c == 0xFFFD or c == 35 or c == 37 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 64 or (c >= 91 and c <= 94) or c == 124 {
+            return false
+        }
+        # nor what cannot be seen
+        if c == 0xAD or (c >= 0x80 and c <= 0xA0) or (c >= 0x200B and c <= 0x200F) or (c >= 0x2028 and c <= 0x202F) or (c >= 0x2060 and c <= 0x206F) or c == 0x3000 or c == 0xFEFF {
+            return false
+        }
+        append(label, small(c))
+        wide := wide or c >= 128
+    }
+    alloc host := list_join(labels, ".")
+    if host == "" or length(host) > 255 {
+        return false
+    }
+    return is_address(host) ? plain_address(host) : host
+}
+
+# --- addresses ------------------------------------------------------------------------------
+
 # An address in its parts: {scheme, host, port, path, query, frag}.
 # query keeps its "?" and frag its "#"; port is 0 when the scheme's
 # usual one is meant. false when s is not an address this understands.
+# The host is written in one way (plain_host), and so are the marks in
+# the rest (coded).
 proc parse(s) {
     s := clean(s)
     alloc sl := scheme_len(s)
@@ -124,6 +372,9 @@ proc parse(s) {
     alloc path := rest
     if u.starts_with(rest, "//") {
         rest := rest[2:]
+        loop scheme != "file" and u.starts_with(rest, "/") {
+            rest := rest[1:]
+        }
         at := u.find(rest, "/")
         alloc auth := rest
         path := "/"
@@ -131,28 +382,37 @@ proc parse(s) {
             auth := rest[:at]
             path := rest[at:]
         }
-        at := u.find(auth, "@")
-        if at >= 0 {
-            auth := auth[at + 1:]
-        }
+        # what is before the last "@" is a name and a password
+        alloc parts := u.split(auth, "@")
+        auth := parts[length(parts) - 1]
         host := auth
         alloc colon := u.find(auth, ":")
         if u.starts_with(auth, "[") {
             # an IPv6 address in brackets
             alloc close := u.find(auth, "]")
-            colon := -1
-            if close >= 0 {
-                host := auth[:close + 1]
-                if length(auth) > close + 1 and auth[close + 1:close + 2] == ":" {
-                    colon := close + 1
-                }
+            if close < 0 {
+                return false
             }
+            colon := length(auth) > close + 1 ? close + 1 : -1
         }
         if colon >= 0 {
             host := auth[:colon]
-            port := u.to_int(auth[colon + 1:], 0)
+            alloc digits := auth[colon + 1:]
+            port := 0
+            for c in string_bytes(digits) {
+                port := c < 48 or c > 57 or port > 65535 ? 100000 : port * 10 + c - 48
+            }
+            if auth[colon:colon + 1] != ":" or port > 65535 or (port == 0 and digits != "") {
+                return false
+            }
             if port == default_port(scheme) {
                 port := 0
+            }
+        }
+        if scheme != "file" {
+            host := plain_host(host)
+            if host == false {
+                return false
             }
         }
         host := u.lower(host)
@@ -165,7 +425,7 @@ proc parse(s) {
         }
         path := normal_path(path)
     }
-    return {scheme: scheme, host: host, port: port, path: path, query: query, frag: frag}
+    return {scheme: scheme, host: host, port: port, path: coded(path, IN_PATH), query: coded(query, IN_QUERY), frag: coded(frag, IN_FRAG)}
 }
 
 proc to_string(p) {
@@ -230,10 +490,18 @@ proc resolve(base, ref) {
         return to_string(b)
     }
     if u.starts_with(ref, "#") {
-        b.frag := ref
+        b.frag := coded(ref, IN_FRAG)
         return to_string(b)
     }
-    ref := u.replace(ref, "\\", "/")
+    # a "\" stands for a "/", but not in what follows a "?" or "#"
+    alloc stop := length(ref)
+    for mark in ["#", "?"] {
+        alloc there := u.find(ref, mark)
+        if there >= 0 and there < stop {
+            stop := there
+        }
+    }
+    ref := u.replace(ref[:stop], "\\", "/") + ref[stop:]
     if u.starts_with(ref, "//") {
         alloc p2 := parse(f"{b.scheme}:{ref}")
         if p2 == false {
@@ -244,15 +512,16 @@ proc resolve(base, ref) {
     alloc frag := ""
     alloc at := u.find(ref, "#")
     if at >= 0 {
-        frag := ref[at:]
+        frag := coded(ref[at:], IN_FRAG)
         ref := ref[:at]
     }
     alloc query := ""
     at := u.find(ref, "?")
     if at >= 0 {
-        query := ref[at:]
+        query := coded(ref[at:], IN_QUERY)
         ref := ref[:at]
     }
+    ref := coded(ref, IN_PATH)
     b.frag := frag
     if ref == "" {
         if query != "" {
