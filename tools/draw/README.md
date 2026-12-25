@@ -7,7 +7,11 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | File | What it is |
 | ---- | ---------- |
 | [`canvas.omg`](canvas.omg) | A picture to draw into: rectangles, text, other pictures, gradients, a clip. Saves PNG files |
-| [`font.omg`](font.omg) | TrueType fonts: finding and reading them, how wide a text is, letters as pictures |
+| [`font.omg`](font.omg) | Fonts: finding them, how wide a text is, letters as pictures, lines of text of any direction |
+| [`truetype.omg`](truetype.omg) | Reads TrueType files |
+| [`shaping.omg`](shaping.omg) | Which outlines a font takes for a word, and where they go: letters that join, marks on letters |
+| [`bidi.omg`](bidi.omg) | The order of a line in which some parts run from right to left |
+| [`unicode.omg`](unicode.omg) | What Unicode says about characters. Its tables, `unicode_data.omg`, are made by [`make_unicode.omg`](make_unicode.omg) |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG and GIF files, animated ones too (`Film`), and scales pictures |
@@ -58,10 +62,37 @@ A text is a list of Unicode numbers; `utf8.cps("...")` in
 - `font.pick(names, size, bold, italic)` finds a font of the system by
   the names that style sheets use, with letters a whole number of pixels
   wide and no kerning. The browser's layout is made for that.
-- `font.measure`, `font.places` (where each letter starts: for a caret
-  or a selection), `font.fit` (a text cut short with an ellipsis).
+- `font.measure`, and `font.fit` (a text cut short with an ellipsis).
   `f.asc`, `f.desc` and `f.line` are the pixels above the baseline,
   below it, and from one line to the next.
+
+### Every language
+
+`canvas.write`, `canvas.text`, `font.measure` and `font.fit` take text of
+any script. Arabic and Hebrew run from right to left and numbers in them
+from left to right, letters of Arabic join, and marks go to their place
+on a letter. So where a character stands depends on the rest of the line,
+and a program with a caret, a selection or a mouse asks for the line:
+
+```omg
+alloc l := font.line(f, list, 0, length(list), font.AUTO)
+canvas.line(l, x, y, color)       # color: a number, or a proc that gives that of character i
+font.caret(l, i)                  # where a caret before character i stands
+font.index_at(l, px)              # the place in the text next to px
+font.spans(l, a, b)               # the characters a to b: pieces [left, right]
+```
+
+`font.AUTO` takes the direction from the first letter. For a text that is
+broken into several lines, `font.paragraph` looks at all of it and
+`font.part_line` gives one of its lines. `unicode.breaks` says where a
+caret may stop: a letter with its marks is one character for a reader.
+
+Text without such letters takes the short way, and is as fast as it
+would be without all this.
+
+What is compared with what: [tests/draw/README.md](../../tests/draw/README.md).
+
+### Where the fonts are
 
 A program looks for the fonts in the folder that `OMG_FONTS` names, in
 `fonts` beside itself or in the folder it was started from, in
@@ -80,9 +111,16 @@ over bytes: a pointer, a shadow.
 
 ## Limits
 
-- No hinting, no ligatures, no text from right to left, no marks placed
-  by the font's rules. Fonts with CFF outlines (most `.otf` files)
-  cannot be read.
+- No hinting. Fonts with CFF outlines (most `.otf` files) cannot be read.
+- The scripts of India and of much of South East Asia (Devanagari,
+  Bengali, Tamil, Khmer, Burmese ...) are drawn letter by letter, which
+  is wrong for them: their letters change places and melt together by
+  rules of their own. OMG brings no fonts for them, nor for Chinese,
+  Japanese and Korean; those of the system are used.
+- Ligatures of Latin ("fi") are not used, and Arabic needs a font with
+  OpenType's tables, which all have had since about 2005.
+- The library writes a line; it does not say where a line may be broken.
+  Thai has no spaces between words, and nothing here knows its words.
 - Colour letters (emoji) are drawn in one colour, if a font has them.
 - `shape.cover` makes maps of up to 4,000 x 4,000 pixels, and nothing
   for larger ones.
@@ -91,6 +129,8 @@ over bytes: a pointer, a shadow.
 
 Built, on one core of a shared cloud machine (December 2026): about
 30,000 lines of 54 letters a second into a canvas, and 5 to 7 ms to copy
-1000 x 800 pixels to bytes.
+1000 x 800 pixels to bytes. A line of Arabic as long takes half a
+millisecond the first time and as little as a Latin one after that,
+because the last 300 lines of each font are kept.
 
 Tests: `tests/run.sh draw` ([`tests/draw/`](../../tests/draw/README.md)).
