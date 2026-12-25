@@ -79,7 +79,7 @@ same as when the user chooses.
 | `Number(name, low, high, at, fn)` | the number. `step` |
 | `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `way: "left"` for lines that all begin at the left, whatever they are written in, `framed: false` where it fills a window |
 | `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
-| `Table(name, columns, rows, fn)` | the same, with heads that sort; see `column()` |
+| `Table(name, columns, rows, fn)` | the same, with heads that sort: numbers as they are, texts as a dictionary does; see `column()` |
 | `MenuBar([["File", items], ...])` | nothing |
 
 Items of a menu are `item(text, key, fn)`, `tick(text, on, fn)`,
