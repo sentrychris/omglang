@@ -40,7 +40,29 @@ bin/omg benchmarks/run.omg --against /tmp/before/omg --ways x64
 The two take turns, run by run, so a machine that slows down slows both
 of them. `speedup` is the other toolchain's best time over this one's:
 above 1 is faster. On an idle machine the best of five repeats to within
-about 3%; run a smaller difference again before believing it.
+about 3%; run a smaller difference again before believing it. On a
+machine that does other things as well, one in twenty is off by a tenth.
+
+`--moved 10` ends the page with a list of what differs by more than 10%:
+
+```text
+Moved by more than 10%:
+faster      dicts x64       579 ms, was 1959 (-70%)
+```
+
+A time that differs by less than half is measured again, with twice the
+runs, and is listed only if it moved the same way both times. What the
+other toolchain cannot run, because it is older than a feature, is left
+out and is not a failure.
+
+### On a pull request
+
+The Speed workflow ([`speed.yml`](../.github/workflows/speed.yml)) does
+this for every pull request that changes `bin/` or `benchmarks/`, with
+the toolchain on `main` as the other one. What got slower or larger shows
+up as a warning on the pull request, the whole page is in the summary of
+the run. It fails only on a wrong answer, never on a time. Read it before
+you merge, and say in the description why a warning is worth it.
 
 ## What `run.omg` measures
 

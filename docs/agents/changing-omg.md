@@ -130,7 +130,9 @@ For a change meant to make something faster, or one that might make
 something slower, copy `bin/` first and compare the two toolchains:
 `bin/omg benchmarks/run.omg --against /tmp/before/omg`
 ([`benchmarks/README.md`](../../benchmarks/README.md)). Put the numbers
-in the pull request.
+in the pull request. The Speed workflow compares `bin/` with the one on
+`main` there too, and warns about what got more than a tenth slower or
+larger: read it before you merge.
 
 Suites, run as `tests/run.sh NAME...`. A full run takes about four
 minutes on four processors: suites run beside each other, except the last
@@ -161,7 +163,7 @@ processor themselves, `bench` measures, and `rebuild` replaces
 | `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
 | `fuzz` | damaged programs through the compiler, random programs every way, from fixed seeds. [`tests/fuzz/README.md`](../../tests/fuzz/README.md) |
 | `parity` | compiler compiled vs interpreted, examples every way |
-| `bench` | the benchmark programs still give the right answers (times are not judged) |
+| `bench` | the benchmark programs still give the right answers (times are not judged); a comparison of two toolchains notices which one is slow |
 | `rebuild` | the toolchain rebuilds itself twice and gets the same one |
 
 `tests/run.sh sanitize` is not part of a whole run. It puts the corpus,
