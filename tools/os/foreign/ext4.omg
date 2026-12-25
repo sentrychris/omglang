@@ -1,0 +1,464 @@
+;;;omg
+
+# tools/os/foreign/ext4.omg
+#
+# Reads the filesystems of Linux: ext4, and ext3 and ext2, which are the same with less in
+# them. After a crash the last changes are only in the journal. They are read from there,
+# and nothing is written (journal.omg).
+#
+# What the numbers mean: the documentation of the Linux kernel, filesystems/ext4.
+# A filesystem here is an object with
+#
+#   root                   the number of its topmost directory
+#   kind, label            "ext4", and what somebody has called it
+#   notes                  what a person should know, a list of sentences
+#   size, free             in bytes
+#   info(nr)               {kind, size, mode, uid, gid, links, mtime, atime, ctime, blocks}:
+#                          `kind` is "file", "dir", "link" or "other", times are in ns
+#                          since 1970, and blocks have 512 bytes. For "other" also `type`,
+#                          the bits of a pipe, a socket or a device in Unix, and `rdev`,
+#                          the number of the device
+#   list(nr)               what is in a directory: [[name, number, kind], ...]
+#   look(nr, name)         the number of one of them, or none
+#   read(nr, at, n)        bytes of a file, fewer at its end
+#   target(nr)             what a link leads to
+#
+# All of them raise an error when the disk makes no sense there.
+
+import "disk.omg" as disk
+import "journal.omg" as journal
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc damaged := disk.damaged
+
+alloc MAGIC := 0xEF53
+alloc ROOT := 2
+
+alloc IN_FILETYPE := 0x2
+alloc IN_RECOVER := 0x4
+alloc IN_META_BG := 0x10
+alloc IN_64BIT := 0x80
+alloc IN_CSUM_SEED := 0x2000
+# Those, and extents, a block against mounting twice, groups that lie together, large values
+# of attributes, large directories, data in the inode, encryption, names without case.
+alloc IN_KNOWN := 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000
+alloc RO_CSUM := 0x400
+
+alloc IS_ENCRYPTED := 0x800
+alloc IS_INDEXED := 0x1000
+alloc IS_HUGE := 0x40000
+alloc IS_EXTENTS := 0x80000
+alloc IS_INLINE := 0x1000_0000
+
+alloc KINDS := ["", "other", "other", "", "dir", "", "other", "", "file", "", "link", "", "other", "", "", ""]    # mode >> 12
+alloc TYPES := ["other", "file", "dir", "other", "other", "other", "other", "link"]                 # in a directory
+alloc LARGEST_DIR := 64 * 1_048_576     # bytes
+alloc SECOND := 1_000_000_000
+
+# Is there one? Only the first look, at two numbers.
+proc is_at(d) { return d.size >= 4096 and u16(d.read(1024 + 56, 2), 0) == MAGIC }
+
+proc text_of(b) {
+    alloc n := 0
+    loop n < length(b) and b[n] != 0 { n += 1 }
+    return bytes_to_string(b[:n])
+}
+
+class Ext4 {
+    alloc root := ROOT
+    alloc kind := "ext4"
+
+    proc init(d) {
+        self.d := d
+        self.notes := []
+        self._take(d.read(1024, 1024))
+        self.dirs := disk.Names(disk.KEPT_NAMES)
+        self.newer := {}                # blocks that are newer in the journal: where there
+        if self.has & IN_RECOVER != 0 {
+            if self.journal == 0 {
+                append(self.notes, "Linux was not shut down, and its latest changes are on another disk. They are missing here.")
+                return none
+            }
+            alloc found := journal.replay(proc(nr, n) { return self.run_of(self.inode(self.journal), nr, n) }, proc(at, n) { return self.blocks(at, n) }, self.block)
+            self.newer := found.newer
+            for n in found.notes { append(self.notes, n) }
+            # The first block can be newer, too: the disk may have been made larger.
+            alloc nr := 1024 // self.block
+            self._take(self.blocks(nr, 1)[1024 - nr * self.block:][:1024])
+        } elif self.unclean {
+            append(self.notes, "Linux was not shut down, and this disk has no journal. Some files may be damaged.")
+        }
+    }
+
+    # What the first block says about the whole.
+    proc _take(sb) {
+        if u16(sb, 0x38) != MAGIC { panic("this is no ext4") }
+        alloc rev := u32(sb, 0x4C)
+        self.has := rev == 0 ? 0 : u32(sb, 0x60)
+        self.may := rev == 0 ? 0 : u32(sb, 0x64)
+        if self.has & 8 != 0 { panic("this disk has only the journal of another one") }
+        if self.has & ~IN_KNOWN != 0 { panic(f"this ext4 has something new in it that is not known here (0x{hex(self.has & ~IN_KNOWN)})") }
+        alloc wide := self.has & IN_64BIT != 0
+        if u32(sb, 0x18) > 6 { damaged("the size of a block") }
+        self.block := 1024 << u32(sb, 0x18)
+        self.count := u32(sb, 4) | (wide ? u32(sb, 0x150) << 32 : 0)
+        self.per_group := u32(sb, 0x20)
+        self.inodes := u32(sb, 0)
+        self.inodes_per_group := u32(sb, 0x28)
+        self.inode_size := rev == 0 ? 128 : u16(sb, 0x58)
+        self.first := u32(sb, 0x14)
+        self.desc_size := wide ? u16(sb, 0xFE) : 32
+        self.first_meta := self.has & IN_META_BG != 0 ? u32(sb, 0x104) : -1
+        if self.per_group == 0 or self.inodes_per_group == 0 or self.inodes == 0 { damaged("the size of a group") }
+        if self.inode_size < 128 or self.inode_size > self.block or self.block % self.inode_size != 0 { damaged("the size of an inode") }
+        if self.desc_size < 32 or self.desc_size > self.block or self.block % self.desc_size != 0 { damaged("the size of a group's description") }
+        self.sums := self.may & RO_CSUM != 0
+        self.seed := self.has & IN_CSUM_SEED != 0 ? u32(sb, 0x270) : disk.crc32c(0xFFFF_FFFF, sb, 0x68, 16)
+        if self.sums and disk.crc32c(0xFFFF_FFFF, sb, 0, 0x3FC) != u32(sb, 0x3FC) { damaged("its first block") }
+        self.label := text_of(sb[0x78:0x88])
+        if self.count < 0 or self.count > self.d.size // self.block { damaged("it is larger than the disk") }
+        self.size := self.count * self.block
+        alloc free := u32(sb, 0xC) | (wide ? u32(sb, 0x158) << 32 : 0)
+        self.free := free < 0 or free > self.count ? 0 : free * self.block
+        self.nodes := disk.Memory(1024)
+        self.groups := disk.Memory(1024)
+        self.journal := u32(sb, 0xE0)   # the number of its inode
+        self.unclean := u16(sb, 0x3A) & 1 == 0 and self.may & 0x4 == 0 and self.journal == 0
+        # With clusters, blocks are counted from 0 even if the superblock is in block 1.
+        self.shifted := self.block == 1024 and self.first == 0 ? 1 : 0
+        return none
+    }
+
+    # --- blocks ---
+
+    # n blocks from `at` on.
+    proc blocks(at, n) {
+        if at < 0 or n < 0 or at > self.count or n > self.count - at { damaged("something lies behind the end") }
+        if length(self.newer) == 0 { return self.d.read(at * self.block, n * self.block) }
+        alloc out := to_bytes([])
+        alloc i := 0
+        loop i < n {
+            alloc there := at + i in self.newer ? self.newer[at + i] : none
+            if there != none {
+                alloc b := self.d.read(there.at * self.block, self.block)
+                if there.escaped { b := to_bytes([0xC0, 0x3B, 0x39, 0x98]) + b[4:] }
+                out := out + b
+                i += 1
+                continue
+            }
+            alloc run := 1
+            loop i + run < n and not (at + i + run in self.newer) { run += 1 }
+            out := out + self.d.read((at + i) * self.block, run * self.block)
+            i += run
+        }
+        return out
+    }
+
+    proc _has_super(g) {
+        if g < 2 or self.may & 1 == 0 { return true }
+        for k in [3, 5, 7] {
+            alloc n := k
+            loop n < g { n *= k }
+            if n == g { return true }
+        }
+        return false
+    }
+
+    # Where the inodes of a group begin.
+    proc _table_of(g) {
+        alloc known := self.groups.get(g)
+        if known != none { return known }
+        alloc each := self.block // self.desc_size
+        alloc at := self.first + self.shifted + 1 + g // each
+        if self.first_meta >= 0 and g // each >= self.first_meta {
+            alloc head := g // each * each
+            at := self.first + head * self.per_group + (self._has_super(head) ? 1 : 0) + (head == 0 ? self.shifted : 0)
+        }
+        alloc b := self.blocks(at, 1)
+        alloc from := g % each * self.desc_size
+        alloc e := b[from:from + self.desc_size]
+        if self.sums {
+            alloc c := disk.crc32c(self.seed, to_bytes([g & 255, (g >> 8) & 255, (g >> 16) & 255, g >> 24]), 0, 4)
+            c := disk.crc32c(disk.crc32c(c, e, 0, 0x1E), to_bytes([0, 0]), 0, 2)
+            c := disk.crc32c(c, e, 0x20, self.desc_size - 0x20)
+            if c & 0xFFFF != u16(e, 0x1E) { damaged(f"the description of group {g}") }
+        }
+        return self.groups.put(g, u32(e, 8) | (self.desc_size >= 64 ? u32(e, 0x28) << 32 : 0))
+    }
+
+    # --- inodes ---
+
+    proc inode(nr) {
+        alloc known := self.nodes.get(nr)
+        if known != none { return known }
+        if nr < 1 or nr > self.inodes { damaged(f"there is no inode {nr}") }
+        alloc g := (nr - 1) // self.inodes_per_group
+        alloc at := (nr - 1) % self.inodes_per_group * self.inode_size
+        alloc b := self.blocks(self._table_of(g) + at // self.block, 1)
+        b := b[at % self.block:at % self.block + self.inode_size]
+        alloc extra := self.inode_size > 128 ? u16(b, 0x80) : 0
+        if extra > self.inode_size - 128 { damaged(f"inode {nr}") }
+        alloc seed := 0
+        if self.sums {
+            seed := disk.crc32c(self.seed, to_bytes([nr & 255, (nr >> 8) & 255, (nr >> 16) & 255, nr >> 24]) + b[0x64:0x68], 0, 8)
+            alloc clear := b[:]
+            alloc want := u16(b, 0x7C)
+            clear[0x7C] := 0
+            clear[0x7D] := 0
+            alloc mask := 0xFFFF
+            if extra >= 4 {
+                want := want | (u16(b, 0x82) << 16)
+                clear[0x82] := 0
+                clear[0x83] := 0
+                mask := 0xFFFF_FFFF
+            }
+            if disk.crc32c(seed, clear, 0, self.inode_size) & mask != want { damaged(f"inode {nr}") }
+        }
+        alloc mode := u16(b, 0)
+        if mode == 0 or u16(b, 0x1A) == 0 and nr > 10 { damaged(f"inode {nr} is not in use") }
+        alloc kind := KINDS[mode >> 12]
+        if kind == "" { damaged(f"the kind of inode {nr}") }
+        alloc time := proc(at, more) {
+            alloc t := disk.s32(b, at)
+            if more + 4 > 0x80 + extra { return t * SECOND }
+            alloc m := u32(b, more)
+            alloc part := m >> 2
+            t += (m & 3) << 32
+            # In ns 64 bits last until the year 2262, and ext4 goes on until 2446.
+            return t > 9_200_000_000 ? 9_200_000_000 * SECOND : t * SECOND + (part < SECOND ? part : 0)
+        }
+        alloc flags := u32(b, 0x20)
+        alloc blocks := u32(b, 0x1C) | (self.may & 8 != 0 ? u16(b, 0x74) << 32 : 0)
+        if self.may & 8 != 0 and flags & IS_HUGE != 0 { blocks *= self.block // 512 }
+        alloc size := u32(b, 4) | (u32(b, 0x6C) << 32)
+        if flags & IS_INLINE != 0 and kind == "file" { blocks += (size + 511) // 512 }        # as Linux says it
+        if size < 0 or size > 1 << 60 { damaged(f"the size of inode {nr}") }
+        return self.nodes.put(nr, {
+            nr: nr, kind: kind, mode: mode & 0xFFF, size: size, seed: seed, flags: flags, map: b[0x28:0x64],
+            uid: u16(b, 2) | (u16(b, 0x78) << 16), gid: u16(b, 0x18) | (u16(b, 0x7A) << 16), links: u16(b, 0x1A),
+            type: mode & 0xF000, rdev: kind != "other" ? 0 : (u32(b, 0x28) != 0 ? u32(b, 0x28) : u32(b, 0x2C)),
+            atime: time(8, 0x8C), ctime: time(0xC, 0x84), mtime: time(0x10, 0x88), blocks: blocks,
+            inline: flags & IS_INLINE != 0 ? b[0x28:0x64] + self._inline_rest(b, 0x80 + extra) : none
+        })
+    }
+
+    proc info(nr) { return self.inode(nr) }
+
+    # What of a small file did not fit into the first 60 bytes: the attribute system.data.
+    proc _inline_rest(b, at) {
+        if at + 4 > length(b) or u32(b, at) != 0xEA02_0000 { return to_bytes([]) }
+        alloc e := at + 4
+        loop e + 16 <= length(b) and u32(b, e) != 0 {
+            alloc n := b[e]
+            if b[e + 1] == 7 and b[e + 16:e + 16 + n] == string_bytes("data") {
+                alloc from := at + 4 + u16(b, e + 2)
+                alloc size := u32(b, e + 8)
+                if from + size > length(b) { damaged("a small file") }
+                return b[from:from + size]
+            }
+            e += 16 + (n + 3) // 4 * 4
+        }
+        return to_bytes([])
+    }
+
+    # --- where the blocks of a file are ---
+
+    # From block `nr` of a file on, up to `n` that lie together: [where, how many], with -1
+    # for blocks that are nowhere, which are read as zeros.
+    proc run_of(node, nr, n) {
+        if node.flags & IS_EXTENTS != 0 { return self._in_extents(node, nr, n) }
+        alloc first := self._in_map(node, nr)
+        alloc run := 1
+        loop run < n and run < 256 {
+            alloc next := self._in_map(node, nr + run)
+            if next != (first < 0 ? -1 : first + run) { break }
+            run += 1
+        }
+        return [first, run]
+    }
+
+    proc _in_extents(node, nr, n) {
+        alloc b := node.map
+        alloc depth := -1
+        # Where the next piece begins that is somewhere: until there it is a hole.
+        alloc end := nr + n
+        loop true {
+            alloc count := u16(b, 2)
+            if u16(b, 0) != 0xF30A or count > u16(b, 4) or 12 + u16(b, 4) * 12 > length(b) { damaged(f"where the blocks of inode {node.nr} are") }
+            if depth >= 0 and u16(b, 6) != depth or u16(b, 6) > 5 { damaged(f"where the blocks of inode {node.nr} are") }
+            depth := u16(b, 6)
+            # The last one that does not begin behind it.
+            alloc [low, high] := [0, count]
+            loop low < high {
+                alloc mid := (low + high) // 2
+                if u32(b, 12 + mid * 12) <= nr { low := mid + 1 } else { high := mid }
+            }
+            if low < count and u32(b, 12 + low * 12) < end { end := u32(b, 12 + low * 12) }
+            if low == 0 { return [-1, end - nr] }
+            alloc e := 12 + (low - 1) * 12
+            if depth == 0 {
+                alloc first := u32(b, e)
+                alloc long := u16(b, e + 4)
+                alloc empty := long > 0x8000
+                if empty { long -= 0x8000 }
+                if nr >= first + long { return [-1, end - nr] }
+                alloc run := first + long - nr
+                if run > n { run := n }
+                return [empty ? -1 : (u32(b, e + 8) | (u16(b, e + 6) << 32)) + nr - first, run]
+            }
+            alloc at := u32(b, e + 4) | (u16(b, e + 8) << 32)
+            b := self.blocks(at, 1)
+            if self.sums {
+                alloc tail := 12 + u16(b, 4) * 12
+                if tail + 4 > length(b) or disk.crc32c(node.seed, b, 0, tail) != u32(b, tail) { damaged(f"where the blocks of inode {node.nr} are") }
+            }
+            depth -= 1
+        }
+    }
+
+    # The older way: twelve blocks, and then blocks that have the numbers of blocks.
+    proc _in_map(node, nr) {
+        alloc each := self.block // 4
+        if nr < 12 { return self._or_none(u32(node.map, nr * 4)) }
+        nr -= 12
+        alloc span := 1
+        for level in [1, 2, 3] {
+            span *= each
+            if nr < span {
+                alloc at := u32(node.map, (11 + level) * 4)
+                loop span > 1 {
+                    if at == 0 { return -1 }
+                    span := span // each
+                    at := u32(self.blocks(at, 1), nr // span * 4)
+                    nr := nr % span
+                }
+                return self._or_none(at)
+            }
+            nr -= span
+        }
+        return damaged(f"inode {node.nr} is too large")
+    }
+    proc _or_none(at) { return at == 0 ? -1 : at }
+
+    # --- files ---
+
+    proc read(nr, at, n) {
+        alloc node := self.inode(nr)
+        if node.kind != "file" { panic("this is no file") }
+        if node.flags & IS_ENCRYPTED != 0 { panic("encrypted: Linux has encrypted this file") }
+        return self._read(node, at, n)
+    }
+
+    proc _read(node, at, n) {
+        if at >= node.size or n <= 0 { return to_bytes([]) }
+        if n > node.size - at { n := node.size - at }
+        if node.inline != none {
+            if node.size > length(node.inline) { damaged(f"inode {node.nr}") }
+            return node.inline[at:at + n]
+        }
+        alloc parts := []
+        alloc end := at + n
+        loop at < end {
+            alloc nr := at // self.block
+            alloc skip := at % self.block
+            alloc [where, run] := self.run_of(node, nr, (end - at + skip + self.block - 1) // self.block)
+            if run < 1 { damaged(f"where the blocks of inode {node.nr} are") }
+            alloc take := run * self.block - skip
+            if take > end - at { take := end - at }
+            append(parts, where < 0 ? bytes_repeat(0, take) : self.blocks(where, run)[skip:skip + take])
+            at += take
+        }
+        if length(parts) == 1 { return parts[0] }
+        alloc out := bytes_repeat(0, n)
+        alloc to := 0
+        for p in parts {
+            bytes_copy(p, 0, out, to, length(p))
+            to += length(p)
+        }
+        return out
+    }
+
+    proc target(nr) {
+        alloc node := self.inode(nr)
+        if node.kind != "link" { panic("this is no link") }
+        if node.flags & IS_ENCRYPTED != 0 { panic("encrypted: Linux has encrypted this link") }
+        if node.size > 4096 { damaged(f"the link {nr}") }
+        if node.inline == none and node.size < 60 { return node.map[:node.size] }
+        return self._read(node, 0, node.size)
+    }
+
+    # --- directories ---
+
+    proc list(nr) {
+        alloc node := self.inode(nr)
+        if node.kind != "dir" { panic("this is no directory") }
+        if node.flags & IS_ENCRYPTED != 0 { panic("encrypted: Linux has encrypted this directory") }
+        if node.size > LARGEST_DIR { damaged(f"the size of directory {nr}") }
+        alloc out := []
+        if node.inline != none {
+            # The first four bytes are the number of the directory above.
+            self._entries(node.inline[4:60], out)
+            if node.size > 60 { self._entries(node.inline[60:node.size], out) }
+            return out
+        }
+        for k in 0..node.size // self.block {
+            alloc b := self._read(node, k * self.block, self.block)
+            if self.sums and not self._block_is_right(node, k, b) { damaged(f"directory {nr}") }
+            self._entries(b, out)
+            if length(out) > disk.MOST_NAMES { disk.too_many() }
+        }
+        return out
+    }
+
+    # The checksum of a block of a directory is at its end. Those with the index of a large
+    # one have it behind the room for the index.
+    proc _block_is_right(node, k, b) {
+        alloc tail := length(b) - 12
+        # A block of the index looks like one with nothing in it but one empty place.
+        alloc index := node.flags & IS_INDEXED != 0 and (k == 0 or u32(b, 0) == 0 and u16(b, 4) % 65535 == length(b) % 65536)
+        if not index {
+            return u32(b, tail) == 0 and u16(b, tail + 4) == 12 and u16(b, tail + 6) == 0xDE00 and disk.crc32c(node.seed, b, 0, tail) == u32(b, tail + 8)
+        }
+        alloc at := k == 0 ? 0x18 + b[0x1D] : 8
+        alloc [room, count] := [u16(b, at), u16(b, at + 2)]
+        alloc end := at + room * 8
+        if count > room or end + 8 > length(b) { return false }
+        alloc c := disk.crc32c(node.seed, b, 0, at + count * 8)
+        c := disk.crc32c(disk.crc32c(c, b, end, 4), to_bytes([0, 0, 0, 0]), 0, 4)
+        return c == u32(b, end + 4)
+    }
+
+    proc _entries(b, out) {
+        alloc at := 0
+        alloc end := length(b)
+        loop at + 8 <= end {
+            alloc nr := u32(b, at)
+            alloc size := u16(b, at + 4)
+            # In blocks of 64 KiB the number is too small for a whole one.
+            if self.block >= 65536 and (size == 65535 or size == 0) { size := 65536 }
+            alloc n := b[at + 6]
+            if size < 8 + n or size % 4 != 0 or at + size > end { damaged("the names in a directory") }
+            if nr != 0 and n > 0 {
+                alloc name := bytes_to_string(b[at + 8:at + 8 + n])
+                if str_find(name, "/") >= 0 or str_find(name, chr(0)) >= 0 { damaged("a name in a directory") }
+                alloc type := b[at + 7]
+                if name != "." and name != ".." { append(out, [name, nr, self.has & IN_FILETYPE != 0 and type < 8 ? TYPES[type] : "other"]) }
+            }
+            at += size
+        }
+        return none
+    }
+
+    proc look(nr, name) {
+        alloc names := self.dirs.get(nr)
+        if names == none {
+            names := {}
+            for [n, child, kind] in self.list(nr) { names[n] := child }
+            self.dirs.put(nr, names)
+        }
+        return name in names ? names[name] : none
+    }
+}
+
+proc open(d) { return Ext4(d) }
