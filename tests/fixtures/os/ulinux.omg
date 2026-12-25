@@ -1,0 +1,446 @@
+;;;omg
+# The system calls that programs of `omg --build` do not make, and C programs do
+# (tools/os/kernel/linux.omg), and what happens to a program whose file changes.
+# tests/os-boot.sh runs this on OMG-OS and on Linux, and both must print the same.
+
+alloc HERE := -100                  # AT_FDCWD
+alloc iov := 0
+alloc stat := 0                     # a struct stat, and other results
+alloc OLD_MARK := "marker: first"
+
+proc call(nr, a, b, c, d) {
+    return __syscall(nr, a, b, c, d, 0, 0)
+}
+
+# === Memory and Threads =====================================================
+
+proc test_brk() {
+    alloc start := call(12, 0, 0, 0, 0)
+    got("more memory", call(12, start + 100000, 0, 0, 0) - start)
+    __poke8(start + 99999, 7)
+    got("is there and empty", __peek64(start) + __peek8(start + 99999))
+    got("no end below the start", call(12, 0x1000, 0, 0, 0) - start)
+    got("nor too far away", call(12, start + (1 << 46), 0, 0, 0) - start)
+    alloc pid := new_child()
+    if pid == 0 {
+        __poke8(start + 99999, 8)
+        call(12, start, 0, 0, 0)
+        quit(call(12, start + 8192, 0, 0, 0) - start == 8192)
+    }
+    ended("a child can give back its own", pid)
+    got("ours is still there", __peek8(start + 99999))
+    call(12, start, 0, 0, 0)
+    call(12, start + 100000, 0, 0, 0)
+    got("given back it is empty again", __peek8(start + 99999))
+    return 0
+}
+
+# mov rax, fs:[0]; ret
+alloc read_fs := 0
+
+proc test_fs() {
+    read_fs := __syscall(9, 0, 4096, 3, 34, -1, 0)
+    __poke64(read_fs, 0x0000000025048B48 << 8 | 0x64)
+    __poke8(read_fs + 9, 0xC3)
+    call(10, read_fs, 4096, 5, 0)
+    __poke64(mem + 0x100, 4711)
+    __poke64(mem + 0x200, 4712)
+    got("set fs", call(158, 0x1002, mem + 0x100, 0, 0))
+    got("what it points to", __icall0(read_fs))
+    call(158, 0x1003, mem + 0x300, 0, 0)
+    got("ask for it", __peek64(mem + 0x300) == mem + 0x100)
+    alloc pid := new_child()
+    if pid == 0 {
+        alloc had := __icall0(read_fs)
+        call(158, 0x1002, mem + 0x200, 0, 0)
+        alloc i := 0
+        alloc bad := 0
+        loop i < 200 {
+            call(24, 0, 0, 0, 0)
+            if __icall0(read_fs) != 4712 { bad := 1 }
+            i := i + 1
+        }
+        quit((had == 4711) * 2 + (bad == 0))
+    }
+    alloc i := 0
+    alloc bad := 0
+    loop i < 200 {
+        call(24, 0, 0, 0, 0)
+        if __icall0(read_fs) != 4711 { bad := 1 }
+        i := i + 1
+    }
+    ended("a child has its own", pid)
+    got("and neither disturbs the other", bad)
+    got("not into the kernel", call(158, 0x1002, 1 << 62, 0, 0))
+    got("something else", call(158, 0x9999, 0, 0, 0))
+    return 0
+}
+
+proc test_clone() {
+    __poke32(mem + 0x400, 0)
+    alloc pid := call(56, 0x1200011, 0, 0, mem + 0x400)
+    if pid == 0 {
+        quit(__peek32(mem + 0x400) == my_pid() and call(186, 0, 0, 0, 0) == my_pid())
+    }
+    ended("a child finds its PID in memory", pid)
+    got("and its parent not", __peek32(mem + 0x400))
+    alloc quiet := new_child()
+    if quiet == 0 {
+        call(234, my_pid(), my_pid(), 6, 0)
+        quit(1)
+    }
+    ended("a signal to its only thread", quiet)
+    __poke64(mem + 0x500, 0)
+    call(157, 15, "a name of more than 15 bytes" + 32, 0, 0)
+    call(157, 16, mem + 0x500, 0, 0)
+    show("a program names itself", mem + 0x500, 15)
+    got("prctl does not know that", call(157, 9999, 0, 0, 0))
+    got("a limit of another program", __syscall(302, 999999, 3, 0, mem + 0x500, 0, 0))
+    __syscall(302, 0, 3, 0, mem + 0x500, 0, 0)
+    got("the stack may be large", __peek64(mem + 0x500) > 0x10000)
+    return 0
+}
+
+# After vfork the child runs in its parent's memory, and the parent waits. The
+# call has to be here and not in `call`: both return from it on one stack.
+proc test_vfork() {
+    __poke64(mem + 0x500, 1)
+    alloc pid := __syscall(58, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        sleep(30)
+        __poke64(mem + 0x500, __peek64(mem + 0x500) + 1)
+        quit(4)
+    }
+    got("the parent waited and sees what its child did", __peek64(mem + 0x500))
+    ended("the child", pid)
+    __poke64(mem + 0x508, 0)
+    pid := __syscall(58, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        alloc second := __syscall(58, 0, 0, 0, 0, 0, 0)
+        if second == 0 {
+            __poke64(mem + 0x508, call(12, 0, 0, 0, 0))
+            call(12, __peek64(mem + 0x508) + 5000, 0, 0, 0)
+            quit(0)
+        }
+        kill(my_pid(), 9)
+        quit(1)
+    }
+    got("memory that a child of the child asked for is there", call(12, 0, 0, 0, 0) - __peek64(mem + 0x508))
+    __poke8(__peek64(mem + 0x508) + 4999, 1)
+    ended("a child that was killed", pid)
+    # The parent is killed while it waits; the child still has its memory.
+    pipe(0)
+    pid := new_child()
+    if pid == 0 {
+        alloc parent := my_pid()
+        alloc last := __syscall(58, 0, 0, 0, 0, 0, 0)
+        if last == 0 {
+            kill(parent, 9)
+            sleep(50)
+            __memset(mem + 0x10000, 7, 0x8000)
+            write(wr, mem + 0x17FFF, 1)
+            quit(0)
+        }
+        quit(1)
+    }
+    close(wr)
+    ended("the parent", pid)
+    got("its child goes on", read(rd, mem + 0x20000, 5))
+    got("with the memory", __peek8(mem + 0x20000))
+    got("and ends", read(rd, mem + 0x20000, 5))
+    close(rd)
+    return 0
+}
+
+# === Files ==================================================================
+
+proc mode_at(name, dir, path, how) {
+    alloc r := call(262, dir, text(path), stat, how)
+    if r == 0 { r := __peek32(stat + 24) }
+    return got(name, r)
+}
+
+proc test_at() {
+    call(95, 0x12, 0, 0, 0)
+    got("a directory", call(258, HERE, text("at"), 0x1FF, 0))
+    alloc dir := open(text("at"), 0x10000)
+    alloc fd := call(257, dir, text("file"), 66, 0x1B6)
+    fine("a file in it", fd)
+    write(fd, "0123456789" + 32, 10)
+    mode_at("found from there", dir, "file", 0)
+    mode_at("and from here", HERE, "at/file", 0)
+    mode_at("an empty path is the open one", fd, "", 0x1000)
+    got("with its size", __peek64(stat + 48))
+    mode_at("but not without the flag", fd, "", 0)
+    mode_at("an absolute path needs no directory", 77, "/", 0)
+    mode_at("any other does", 77, "file", 0)
+    mode_at("and a file is none", fd, "file", 0)
+    mode_at("a link itself", HERE, "/proc/self", 0x100)
+    got("chmod", call(268, dir, text("file"), 0x100, 0))
+    mode_at("it did", dir, "file", 0)
+    got("may be read", call(269, dir, text("file"), 4, 0))
+    got("not run", call(269, dir, text("file"), 1, 0))
+    got("the directory is not a program but can be entered", call(21, text("at"), 1, 0, 0))
+    got("not there", call(21, text("at/none"), 0, 0, 0))
+    got("a strange question", call(21, text("at"), 99, 0, 0))
+    got("a new name", call(264, dir, text("file"), HERE, "moved" + 32))
+    mode_at("under the old one is nothing", dir, "file", 0)
+    close(open(text("at/two"), 65))
+    got("not over another", __syscall(316, HERE, text("moved"), dir, "two" + 32, 1, 0))
+    got("but if asked to", __syscall(316, HERE, text("moved"), dir, "two" + 32, 0, 0))
+    got("go there", call(81, dir, 0, 0, 0))
+    got("it is here", call(21, text("two"), 0, 0, 0))
+    got("go into a file", call(81, fd, 0, 0, 0))
+    call(80, text(".."), 0, 0, 0)
+    got("remove the directory as a file", call(263, HERE, text("at"), 0, 0))
+    got("while something is in it", call(263, HERE, text("at"), 0x200, 0))
+    got("the file", call(263, dir, text("two"), 0, 0))
+    close(dir)                                  # OMG-OS keeps one that is open
+    got("the directory", call(263, HERE, text("at"), 0x200, 0))
+    got("where does it lead", call(267, HERE, text("/proc/self"), mem + 0x500, 100) > 0)
+
+    __poke64(mem + 0x500, 1)
+    __poke64(mem + 0x508, 5)
+    __poke64(mem + 0x510, 1000000000)
+    __poke64(mem + 0x518, 5)
+    fd := call(85, text("dated"), 0x1A4, 0, 0)
+    write(fd, "x" + 32, 1)
+    got("a time for an open file", call(280, fd, 0, mem + 0x500, 0))
+    got("keeps while it is closed", close(fd))
+    call(4, text("dated"), stat, 0, 0)
+    got("the time", __peek64(stat + 88))
+    __poke64(mem + 0x510, 2000000000)
+    got("another one by name", call(280, HERE, text("dated"), mem + 0x500, 0))
+    __poke64(mem + 0x518, 0x3FFFFFFE)
+    got("none", call(280, HERE, text("dated"), mem + 0x500, 0))
+    call(4, text("dated"), stat, 0, 0)
+    got("the time", __peek64(stat + 88))
+    got("now", call(280, HERE, text("dated"), 0, 0))
+    call(4, text("dated"), stat, 0, 0)
+    alloc late := call(201, 0, 0, 0, 0) - __peek64(stat + 88)
+    got("the time is near", late >= -1 and late < 5)
+    __poke64(mem + 0x518, 1000000000)
+    got("no time", call(280, HERE, text("dated"), mem + 0x500, 0))
+    got("no file", call(280, HERE, text("none"), 0, 0))
+    call(87, text("dated"), 0, 0, 0)
+    return 0
+}
+
+proc piece(i, at, n) {
+    __poke64(iov + i * 16, at)
+    __poke64(iov + i * 16 + 8, n)
+    return 0
+}
+
+proc test_vector() {
+    alloc fd := open(text("pieces"), 66)
+    piece(0, "ab" + 32, 2)
+    piece(1, 0, 0)
+    piece(2, "cde" + 32, 3)
+    got("write pieces", call(20, fd, iov, 3, 0))
+    call(8, fd, 0, 0, 0)
+    __memset(mem + 0x500, 46, 16)
+    piece(0, mem + 0x500, 1)
+    piece(1, mem + 0x504, 3)
+    piece(2, mem + 0x50A, 3)
+    got("read them", call(19, fd, iov, 3, 0))
+    show("where they belong", mem + 0x500, 14)
+    got("at the end", call(19, fd, iov, 3, 0))
+    piece(1, 1, 3)
+    call(8, fd, 0, 0, 0)
+    got("a bad place for the second", call(19, fd, iov, 2, 0))
+    piece(0, 1, 3)
+    got("and for the first", call(19, fd, iov, 2, 0))
+    piece(0, mem, -1)
+    got("less than nothing", call(20, fd, iov, 1, 0))
+    got("too many", call(20, fd, iov, 1025, 0))
+    got("none", call(20, fd, iov, 0, 0))
+    got("no file", call(20, 77, iov, 1, 0))
+    close(fd)
+    call(87, text("pieces"), 0, 0, 0)
+    return 0
+}
+
+# === Waiting and Time =======================================================
+
+proc sets(a, b, c) {
+    __poke64(mem + 0x500, a)
+    __poke64(mem + 0x508, b)
+    __poke64(mem + 0x510, c)
+    return 0
+}
+
+proc select(n, ms) {
+    __poke64(mem + 0x600, __udiv(ms, 1000))
+    __poke64(mem + 0x608, __umod(ms, 1000) * 1000)
+    alloc at := mem + 0x600
+    if ms < 0 { at := 0 }
+    return __syscall(23, n, mem + 0x500, mem + 0x508, mem + 0x510, at, 0)
+}
+
+proc sets_say(name, r) {
+    got(name, r)
+    got("  to read", __lsr(__peek64(mem + 0x500), rd))
+    return got("  to write", __lsr(__peek64(mem + 0x508), rd))
+}
+
+proc now_ms() {
+    call(228, 1, mem + 0x700, 0, 0)
+    return __peek64(mem + 0x700) * 1000 + __udiv(__peek64(mem + 0x708), 1000000)
+}
+
+proc test_waiting() {
+    pipe(0)
+    alloc both := (1 << rd) | (1 << wr)
+    sets(both, both, both)
+    sets_say("room in a pipe", select(wr + 1, -1))
+    sets(1 << rd, 0, 0)
+    alloc t := now_ms()
+    sets_say("nothing comes", select(rd + 1, 60))
+    t := now_ms() - t
+    got("in time", t >= 50 and t < 5000)
+    write(wr, mem, 1)
+    sets(1 << rd, 0, 0)
+    sets_say("a byte", select(rd + 1, -1))
+    got("not asked", select(rd, 0))
+    sets(1 << 50, 0, 0)
+    got("not open", select(51, 0))
+    got("less than none", select(-1, 0))
+    __poke32(mem + 0x500, rd)
+    __poke32(mem + 0x504, 1)
+    __poke64(mem + 0x600, 0)
+    __poke64(mem + 0x608, 50000000)
+    got("ppoll", __syscall(271, mem + 0x500, 1, mem + 0x600, 0, 8, 0))
+    read(rd, mem, 1)
+    got("ppoll with nothing", __syscall(271, mem + 0x500, 1, mem + 0x600, 0, 8, 0))
+    __poke64(mem + 0x608, 1000000000)
+    got("no time", __syscall(271, mem + 0x500, 1, mem + 0x600, 0, 8, 0))
+    close(rd)
+    close(wr)
+
+    t := now_ms()
+    __poke64(mem + 0x600, 0)
+    __poke64(mem + 0x608, 30000000)
+    got("sleep", call(230, 1, 0, mem + 0x600, 0))
+    alloc then := t + 100
+    __poke64(mem + 0x600, __udiv(then, 1000))
+    __poke64(mem + 0x608, __umod(then, 1000) * 1000000)
+    got("until", call(230, 1, 1, mem + 0x600, 0))
+    t := now_ms() - t
+    got("as long as it should", t >= 95 and t < 5000)
+    got("that is over", call(230, 1, 1, mem + 0x600, 0))
+    got("a strange clock", call(230, 99, 0, mem + 0x600, 0))
+    got("how fine a clock is", call(229, 1, mem + 0x600, 0, 0))
+    got("this one is not", call(229, 99, mem + 0x600, 0, 0))
+    call(96, mem + 0x600, 0, 0, 0)
+    alloc off := __peek64(mem + 0x600) - call(201, 0, 0, 0, 0)
+    got("two ways to ask for the time", off >= -1 and off <= 1)
+
+    alloc pid := new_child()
+    if pid == 0 {
+        # Work until 5 hundredths of a second are used up.
+        call(100, stat, 0, 0, 0)
+        loop __peek64(stat) + __peek64(stat + 8) < 5 {
+            alloc i := 0
+            loop i < 100000 { i := i + 1 }
+            call(100, stat, 0, 0, 0)
+        }
+        call(98, 0, stat, 0, 0)
+        alloc us := __peek64(stat) * 1000000 + __peek64(stat + 8) + __peek64(stat + 16) * 1000000 + __peek64(stat + 24)
+        quit(us >= 40000)
+    }
+    __memset(stat, 0, 144)
+    got("wait4 with usage", call(61, pid, mem + 0x600, 0, stat) == pid)
+    got("it knew what it used", __peek32(mem + 0x600))
+    got("and so do we", __peek64(stat) * 1000000 + __peek64(stat + 8) + __peek64(stat + 16) * 1000000 + __peek64(stat + 24) >= 40000)
+    call(98, -1, stat, 0, 0)
+    got("all children", __peek64(stat) * 1000000 + __peek64(stat + 8) + __peek64(stat + 16) * 1000000 + __peek64(stat + 24) >= 40000)
+    got("nobody", call(98, 7, stat, 0, 0))
+    got("the machine", call(99, stat, 0, 0, 0))
+    got("has more memory than is free", __peek64(stat + 32) > __peek64(stat + 40) and __peek64(stat + 40) > 0)
+    got("its name", call(63, stat, 0, 0, 0))
+    got("in six parts", (__peek8(stat) != 0) + (__peek8(stat + 65) != 0) + (__peek8(stat + 130) != 0) + (__peek8(stat + 195) != 0) + (__peek8(stat + 260) != 0) + (__peek8(stat + 325) != 0))
+    show("the processor", stat + 260, 6)
+    return 0
+}
+
+# === A Program Whose File Changes ===========================================
+
+alloc image := 0
+alloc image_n := 0
+
+proc save_image(path) {
+    alloc fd := call(2, text(path), 0x241, 0x1ED, 0)
+    alloc r := write(fd, image, image_n)
+    close(fd)
+    return got("a program of its own", r == image_n)
+}
+
+proc run_copy(path) {
+    alloc pid := new_child()
+    if pid == 0 {
+        __poke64(mem + 0x500, text(path))
+        __poke64(mem + 0x508, "mark" + 32)
+        __poke64(mem + 0x510, 0)
+        call(59, text(path), mem + 0x500, mem + 0x510, 0)
+        quit(99)
+    }
+    return ended("it ended", pid)
+}
+
+proc test_image() {
+    image := __syscall(9, 0, 0x100000, 3, 34, -1, 0)
+    alloc fd := open(text("/proc/self/exe"), 0)
+    image_n := read(fd, image, 0x100000)
+    close(fd)
+    save_image("./ulinux-copy")
+    run_copy("./ulinux-copy")
+    run_copy("./ulinux-copy")
+    # The same file with another text in it.
+    alloc at := 0
+    alloc want := text(OLD_MARK)
+    loop at < image_n - 13 {
+        if __memcmp(image + at, want, 13) == 0 {
+            __memcpy(image + at, "marker: other" + 32, 13)
+        }
+        at := at + 1
+    }
+    save_image("./ulinux-copy")
+    run_copy("./ulinux-copy")
+    # Written over in one place, without making it new.
+    fd := open(text("./ulinux-copy"), 1)
+    at := 0
+    loop at < image_n - 13 {
+        if __memcmp(image + at, "marker: other" + 32, 13) == 0 {
+            __syscall(18, fd, "marker: third" + 32, 13, at, 0, 0)
+        }
+        at := at + 1
+    }
+    close(fd)
+    run_copy("./ulinux-copy")
+    call(87, text("./ulinux-copy"), 0, 0, 0)
+    run_copy("./ulinux-copy")
+    return 0
+}
+
+proc main(start) {
+    raw_start()
+    iov := mem + 0x900
+    stat := mem + 0x1000
+    if __peek64(start) == 2 {               # started by run_copy
+        say(OLD_MARK)
+        say_end()
+        return quit(3)
+    }
+    test_brk()
+    test_fs()
+    test_clone()
+    test_vfork()
+    test_at()
+    test_vector()
+    test_waiting()
+    test_image()
+    say("linux done")
+    say_end()
+    return quit(0)
+}
