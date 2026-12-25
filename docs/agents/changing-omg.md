@@ -123,7 +123,7 @@ tests/run.sh                     # everything, before you commit
 scripts/check-bin.sh             # bin/ matches src/
 ```
 
-Suites, run as `tests/run.sh NAME...`. A full run takes about three
+Suites, run as `tests/run.sh NAME...`. A full run takes about four
 minutes on four processors: suites run beside each other, except the last
 three, which run after the rest because the first two use every
 processor themselves and `rebuild` replaces `bin/omg`. Put a new suite

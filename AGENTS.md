@@ -73,7 +73,7 @@ bin/omg --disasm foo.omg            # bytecode listing
 
 scripts/build.sh                    # rebuild bin/ after changing src/ (about 6 s)
 scripts/check-bin.sh                # is bin/ current for src/?
-tests/run.sh                        # every suite (about 3 minutes)
+tests/run.sh                        # every suite (about 4 minutes)
 tests/run.sh conformance syntax     # chosen suites
 tests/standalone.sh                 # the toolchain with no compilers installed
 benchmarks/run.sh                   # speed and size, about 40 s

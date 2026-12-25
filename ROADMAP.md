@@ -27,7 +27,7 @@ Trust what is there before building on it.
 - The compiler is fuzzed and the C runtime runs under sanitizers in CI.
 - OMG OS boots in QEMU on every pull request.
 
-*Items: L1 to L5, K0, K3, T1 to T3.*
+*Items: L1 to L5, K0 (done), K3, T1 to T3.*
 
 ### 2. OMG programs run on OMG OS
 

@@ -27,9 +27,9 @@ requests; split it before starting.
 | Lane | Now | Then |
 | ---- | --- | ---- |
 | L | L1, L2, L4: finished, waiting for their pull requests | L3 |
-| K | K0 (#137), then K1 and K3 | K2 |
+| K | K1 and K3: finished, waiting for their pull request | K2 |
 | D | K4 (#141), with K13 finished behind it; K6; K9 in a thread of its own | K10, K15 |
-| T | T1 (#139); T2 with T3; T8 | T6 |
+| T | T2 with T3; T8 | T6 |
 
 Open, and in nobody's way: T6. T5 waits for the benchmark runner that
 comes with L1, L2 and L4.
@@ -58,10 +58,9 @@ comes with L1, L2 and L4.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K0 | S | taken, #137 | **Boot in QEMU on every pull request**, with a verdict from the kernel |
-| K1 | M | taken, OS thread | **Memory protection.** Address 0 not mapped, code not writable, data not executable, guard pages under stacks, and a fault ends the task instead of the machine |
+| K1 | M | taken, pull request coming | **Memory protection.** Address 0 not mapped, code not writable, data not executable, guard pages under stacks, and a fault ends the task instead of the machine |
 | K2 | L | blocked by K1 | **User mode.** Load the static ELF files that `omg --build` writes, each in its own address space, and answer the Linux system calls they use ([ADR 2](docs/adr/0002-programs-on-omg-os.md)). Save floating-point registers on a switch. Done when `tools/unix/wc.omg`, built on Linux, runs from the OMG OS terminal |
-| K3 | S | taken, OS thread | **Refuse to save half a file.** `fs_write` cuts anything over 64 KiB and reports success: a script that saved 69,632 bytes was told it worked and read back 65,536. Done when it fails and says so. K5 removes the limit |
+| K3 | S | taken, pull request coming | **Refuse to save half a file.** `fs_write` cuts anything over 64 KiB and reports success: a script that saved 69,632 bytes was told it worked and read back 65,536. Done when it fails and says so. K5 removes the limit |
 | K5 | L | open | **OMGFS 2.** Folders, files of any size, long names, a free map, permissions, and an order of writes that survives losing power. Behind an interface that other file systems can use. Done when a test that stops QEMU during writes never loses an older file |
 | K7 | M | blocked by K1 | **All of the memory.** 512 MiB is the most it uses; memory above 4 GiB is not mapped |
 | K8 | L | blocked by K1 | **APIC and more than one core** |
@@ -83,7 +82,6 @@ comes with L1, L2 and L4.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| T1 | M | taken, #139 | **Tests for the newest apps in CI** (OMG-Craft, OMG-GPT, Pulse, OMG-DOOM) |
 | T2 | S | taken, with T3 | **A fuzzing suite.** Damage real programs and check that the compiler answers with a SyntaxError and never a traceback or a hang. The audit did 47,000 cases in 45 seconds on two cores. A fixed seed in CI, a random one by hand |
 | T3 | S | taken, with T2 | **Sanitizers.** The corpus through C under AddressSanitizer and UndefinedBehaviorSanitizer. Clean today apart from leaks, so start with those off (L3) |
 | T5 | M | blocked by L1 and L2's pull request | **Watch the speed.** Run `benchmarks/run.sh` in CI on the pull request and on main in the same job, and report what moved by more than a tenth |

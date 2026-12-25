@@ -20,7 +20,7 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 ## In short
 
 - **The language is the strong half.** It compiles itself, runs four
-  ways, and all 873 checks of `tests/run.sh` pass on Linux. Its weak
+  ways, and all 915 checks of `tests/run.sh` pass on Linux. Its weak
   spots are memory that is not given back, errors found only when a
   program runs, and no way to use more than one core.
 - **The operating system is a working demonstration, not yet a
@@ -61,7 +61,7 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 
 | Subsystem | Level | Evidence | Largest gap |
 | --------- | ----: | -------- | ----------- |
-| BIOS boot | 3 | Boots in QEMU with 32 MiB to 2 GiB, on the `pc` and `q35` boards | |
+| BIOS boot | 4 | The `os-boot` suite boots five machines in QEMU on every pull request, 32 MiB to 5 GiB, `pc` and `q35`, and reads the verdict of the kernel's self-test | |
 | UEFI boot | 0 | OVMF finds nothing to boot | Most machines sold today have no BIOS mode (K6) |
 | Physical memory | 2 | Page bitmap and a heap that merges free blocks | Uses 512 MiB at most; the heap is at most 16 MiB (K7) |
 | Memory protection | 0 | The first 4 GiB are mapped one to one, writable and executable; address 0 is valid | Everything (K1) |
@@ -97,15 +97,15 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |
 | SQL database | 3 | 19 checks; no indexes, joins or transactions |
 | Unix tools, JSON, Markdown, editor | 3 | 13 checks |
-| Pulse, OMG-GPT, OMG-Craft | 3 | 119, 109 and 170 checks of their own pass on Linux, but CI does not run them |
-| OMG-DOOM | 2 | Builds and renders on Linux; no tests |
+| Pulse, OMG-GPT, OMG-Craft | 3 | 119, 108 and 170 checks of their own, in the `apps` suite |
+| OMG-DOOM | 3 | 227 checks of its own in the `apps` suite, random games among them; its window and sound are not covered |
 | RG35XXSP edition | 1 | Passes `--check`. Needs the device, and was not run for this audit |
 
 ## The project itself
 
 | Thing | Level | Evidence |
 | ----- | ----: | -------- |
-| Tests | 4 | 17 suites, 873 checks, 236 s when run four at a time |
+| Tests | 4 | 22 suites, 915 checks, about four minutes on four processors |
 | Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #138. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
 | Bootstrap | 4 | `bin/omg` rebuilds itself to the same bytes; the frozen Rust seed was not tried in this audit |
 | Benchmarks | 2 | [`benchmarks/`](benchmarks/README.md), run by hand |
