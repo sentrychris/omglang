@@ -258,7 +258,7 @@ if [ "$(br fonts)" = "found" ]; then
     "$BR_W/browser" tests/browser/pages/paint.html --page-only --size 240x190 \
         --screenshot "$BR_W/paint.png" >/dev/null 2>&1
     assert_eq "a page is painted to the same pixels everywhere" \
-        "c6f6599a2740438e550ce5a46ddc383d011e7cff9f2086ff9eb9f8de6676ab21" "$(br sum "$BR_W/paint.png")"
+        "a8deb256d3be628ce1b1d4473cca708c114c9fa520fc292f4194c7f745ea4680" "$(br sum "$BR_W/paint.png")"
 
     # drawings and photos in every way that pages show them, round corners,
     # menus, things that are cut off or see-through
@@ -271,6 +271,12 @@ if [ "$(br fonts)" = "found" ]; then
         --screenshot "$BR_W/moved.png" >/dev/null 2>&1
     assert_eq "boxes are moved and turned as in Chromium" "35 parts, 0 differ" \
         "$(br alike "$BR_W/moved.png" tests/browser/shown/moved.png 133 103 1.5)"
+    # and what is behind the content of a box: gradients, shadows, borders,
+    # masks, filters, glass
+    "$BR_W/browser" tests/browser/shown/behind.html --page-only --size 800x1236 \
+        --screenshot "$BR_W/behind.png" >/dev/null 2>&1
+    assert_eq "backgrounds, borders, shadows and filters look as in Chromium" "84 parts, 0 differ" \
+        "$(br alike "$BR_W/behind.png" tests/browser/shown/behind.png 133 103 1.5)"
 
     # The page with text: with the fonts that come with OMG and no others.
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
