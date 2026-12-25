@@ -1,0 +1,139 @@
+# The desktop in other languages
+
+Every program with a window speaks 18 languages: English, Arabic, Chinese
+(simplified), Dutch, French, German, Hebrew, Hindi, Italian, Japanese,
+Korean, Polish, Portuguese (Brazil), Russian, Spanish, Turkish, Ukrainian and
+Vietnamese. In Arabic and Hebrew the windows run from right to left.
+
+**No native speaker has read the translations.** They were written with
+the English text and the place of each one at hand, and every program was
+looked at in every language, but by nobody who uses a computer in
+that language each day. Expect words that are unusual; a line in a `.po`
+file is quickly made better.
+
+The user chooses the language in the settings, on the login screen or for
+one program with `OMG_LANGUAGE=de`. Without a choice `LC_ALL`, `LC_MESSAGES`
+and `LANG` decide, as on other systems. The desktop and the settings change at
+once, other programs when they are started the next time.
+
+| File | What it is |
+| ---- | ---------- |
+| `say.omg` | looks up texts, and writes numbers, dates and times |
+| `keys.omg` | what keys are called: Ctrl+Shift+Left is Strg+Umschalt+Links |
+| `collect.omg` | finds the texts in the programs, for those who translate |
+| `make_formats.omg` | makes `data/CODE.txt` from Unicode's CLDR |
+| `data/CODE.po` | the translations, in the format of GNU gettext |
+| `data/CODE.txt` | months, days, patterns for dates and numbers, names of languages and countries |
+| `data/texts.pot` | all texts without a translation, the start of a new language |
+
+## In a program
+
+The toolkit looks up what it is given: the text of a `ui.Label`, a
+`ui.Button`, an item of a menu, the title of a window. For those there is
+nothing to do. Everything that is put together goes through `say`:
+
+```omg
+import "../../lang/say.omg" as say
+
+say.of("No disk was found")
+say.fill("Delete {1} for good?", [name])
+say.many(n, "{n} file", "{n} files", [])          # {n} is the number
+say.many(n, "{n} file in {1}", "{n} files in {1}", [folder])
+say.meant("a verb", "Open")                       # one word in English, two in others
+say.number("0.50")                                # 0,50 in German
+say.percent(45)
+say.date(clock.local(time_ms()), "full")          # "long", "day", "month", "short"
+say.about(file, why)                              # "notes.txt: it is not there"
+say.sentence(why)                                 # capital in front, full stop behind
+```
+
+- **Never put sentences together from pieces**, or a name into an f-string
+  with words around it. The order of words is another one elsewhere, so
+  a whole sentence is one text with gaps.
+- Texts are looked up when they are shown, not when the program begins: a
+  table at the top of a file holds the English ones.
+- What programs write into files, what they read, and what goes to a
+  terminal stays in English.
+- Do not count on the length of a text. German and Russian need up to half
+  as much room again. The columns of a table are at least as wide as their
+  titles; `table.fit(k)` makes one as wide as what is in it.
+- In a text from right to left everything that is put in keeps its own
+  direction, with signs that nobody sees around it. `say.bare(text)` takes
+  them away, for the name of a file.
+- Say left and right only for places on the screen. In the code of a
+  widget x grows in the direction of reading ([the toolkit](../ui/README.md#from-right-to-left)).
+
+`collect.omg` finds a text where it stands as it is, as the argument of one
+of those procs or of the toolkit. For a text that is looked up later, a
+comment says so:
+
+```omg
+# say these
+alloc SHOWS := ["All lines", "Warnings", "Errors"]
+# say in these: 2
+alloc PAGES := [["look", "Look"], ["keys", "Keyboard"]]      # the second of each
+# say: "Pages"
+```
+
+After a change, from the root of the repository:
+
+```sh
+omg tools/lang/collect.omg            # writes new texts into all .po files
+omg tools/lang/collect.omg --check    # what is missing or wrong; the suite `lang` does the same
+omg tools/lang/collect.omg --loose    # texts put together, which nobody can translate
+omg tools/lang/collect.omg --rest     # others that look like texts for people
+```
+
+The suite fails until a new text is there in every language. A
+translation that was not checked by somebody who speaks the language is
+better than none, but say in the change that it is one.
+
+## For translators
+
+Any program for `.po` files works, or an editor. For each text there is a
+place:
+
+```po
+#: tools/apps/files/manager.omg
+msgid "{n} file in {1}"
+msgid_plural "{n} files in {1}"
+msgstr[0] "{n} Datei in {1}"
+msgstr[1] "{n} Dateien in {1}"
+```
+
+- `{1}`, `{2}` and `{n}` are filled in. They may stand in another order,
+  but all have to be there. (`{n}` may be left out of the form for one.)
+- `msgctxt` says what is meant where English has one word for two things.
+- A language has as many forms as Unicode gives it for whole numbers: one
+  in Japanese, three in Polish, six in Arabic. The rules are in `say.omg`,
+  `form_of`.
+- What the text is for is easier to see in the program:
+  `OMG_LANGUAGE=de omg tools/apps/files/files.omg`.
+- Say `…` where a dialog follows, and no full stop after a name or a button.
+
+## Another language
+
+1. Its code and its name in `LANGUAGES` of `say.omg`, in `FROM_RIGHT` if it
+   is one, and in `FORMS` and `form_of` if it does not have two forms, one
+   of them for 1. `raised` has to know its small letters.
+2. `make_formats.omg` for dates and numbers; the top of the file says how.
+3. `collect.omg` writes the `.po` file with nothing in it. Translate.
+4. Its code in `tests/lang/expected.js`, and make `expected.txt` with it.
+5. Look at the programs. Is a [font](../draw/README.md#every-language) there
+   for the letters?
+
+## What is not there
+
+- Nobody who speaks one of the languages every day has read the texts.
+- The terminal, the commands and the installer without a window speak
+  English, and so do the [voice](../speech/README.md) that reads the
+  screen and what it says between the names of things.
+- Errors inside of TLS, about settings files written by hand, and the names of
+  time zones are in English.
+- The calculator writes a point in numbers whatever the language.
+- The status line, the panel for finding and the scrollbar of the browser do
+  not run from right to left, but the rest of its window does.
+- Digits are 0 to 9 everywhere, also in Arabic and Hindi, and the calendar
+  is the Gregorian one.
+- Lists are in the order of the letters' numbers in Unicode, with
+  capitals and small ones together, and not in that of a dictionary.

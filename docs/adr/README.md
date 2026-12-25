@@ -31,6 +31,7 @@ replaced it.
 | [23](0023-usb-sticks.md) | Whoever is logged in may open, eject and erase USB sticks | accepted; built |
 | [24](0024-filesystem.md) | OMGFS 3: nothing is written over, everything has a checksum | accepted; built |
 | [25](0025-who-runs-next.md) | Whoever has had least of the processor runs next, and the kernel's memory grows | accepted; built |
+| [26](0026-the-desktop-in-other-languages.md) | Texts stand in the programs in English and are looked up when they are shown | accepted; built |
 | [27](0027-default-values-of-parameters.md) | A parameter can have a default value | accepted; built |
 | [28](0028-backups.md) | A backup is a directory of ZIP files that any computer can read | accepted; built |
 | [29](0029-beside-another-system.md) | OMG OS beside another system: three partitions of its own, and nothing else written | accepted; built |
