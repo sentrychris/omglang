@@ -1,0 +1,959 @@
+;;;omg
+
+# tools/audio/vorbis.omg
+#
+# The sound of Ogg Vorbis files (the specification "Vorbis I" of Xiph.org):
+# turns packets into sound. ogg.omg takes the packets out of the file.
+#
+#     import "vorbis.omg" as vorbis
+#     alloc coder := vorbis.start([the three packets in front])     # or false
+#     alloc pcm := coder.decode(packet)
+#
+# A packet is one block of music. For every channel it holds a rough curve of
+# how loud the frequencies are (the floor) and what is left when the sound is
+# divided by it (the residue). All tables of codes come with the file. The
+# blocks are cut softly and overlap, so the first gives no sound yet.
+
+import "sums.omg" as sums
+import "waves.omg" as waves
+
+# --- bits --------------------------------------------------------------------------------------
+#
+# The lowest bit of a byte comes first. For every byte of a packet `words` has
+# the four from there on as one number.
+
+alloc words := list_repeat(0, 1 << 16)
+alloc pos := 0                         # the next bit
+alloc end := 0                         # how many there are
+
+proc load(b) {
+    alloc n := length(b)
+    if length(words) < n + 8 { words := list_repeat(0, 2 * n + 8) }
+    alloc w := words
+    for i in n..n + 8 { w[i] := 0 }
+    alloc four := 0
+    alloc i := n - 1
+    loop i >= 0 {
+        four := ((four << 8) & 0xFFFFFFFF) | b[i]
+        w[i] := four
+        i -= 1
+    }
+    pos := 0
+    end := n * 8
+    return none
+}
+
+# The next n bits, 0 to 32.
+proc bits(n) {
+    if pos + n > end {
+        pos := end + 1
+        raise("ended")
+    }
+    alloc p := pos
+    pos := p + n
+    if n > 25 { return (words[p >> 3] >> (p & 7)) & 0xFFFF | ((words[(p + 16) >> 3] >> (p & 7)) & ((1 << (n - 16)) - 1)) << 16 }
+    return (words[p >> 3] >> (p & 7)) & ((1 << n) - 1)
+}
+
+# How many bits a number needs.
+proc width(v) {
+    alloc n := 0
+    loop v > 0 {
+        n += 1
+        v >>= 1
+    }
+    return n
+}
+
+# --- books of codes ----------------------------------------------------------------------------
+
+alloc SHORT := 10                      # codes up to here are found with one look
+alloc MOST_ENTRIES := 1 << 18          # of all books of a file, and numbers they stand for
+alloc MOST_VALUES := 1 << 22
+
+class Book {
+    proc init() {
+        self.dim := 0                  # how many numbers an entry stands for
+        self.entries := 0
+        self.table := []               # by the next bits: entry * 64 + length, or -1 - node
+        self.nodes := []               # for longer codes: where 0 and 1 lead, in the same way
+        self.values := []              # dim numbers for each entry; [] for a book of plain codes
+    }
+}
+
+# The next entry of a book.
+proc entry(book) {
+    alloc p := pos
+    alloc v := words[p >> 3] >> (p & 7)
+    alloc e := book.table[v & 1023]
+    if e < 0 { return long_entry(book, e) }
+    p += e & 63
+    if p > end {
+        pos := end + 1
+        raise("ended")
+    }
+    pos := p
+    return e >> 6
+}
+
+proc long_entry(book, e) {
+    alloc nodes := book.nodes
+    alloc p := pos + SHORT
+    loop e < 0 {
+        if p >= end {
+            pos := end + 1
+            raise("ended")
+        }
+        e := nodes[2 * (-1 - e) + ((words[p >> 3] >> (p & 7)) & 1)]
+        p += 1
+    }
+    pos := p
+    return e >> 6
+}
+
+# Give every length its code: always the lowest that is still free. Fills
+# the table of the book. False when codes are missing or left over.
+proc give_codes(book, lengths) {
+    alloc free := list_repeat(-1, 33)  # by length, with the first bit on top of 32
+    alloc table := list_repeat(0, 1 << SHORT)
+    alloc nodes := []
+    alloc begun := false
+    alloc many := 0
+    for i, n in lengths {
+        if n == 0 { continue }
+        many += 1
+        alloc code := 0
+        if not begun {
+            begun := true
+            for k in 1..n + 1 { free[k] := 1 << (32 - k) }
+        } else {
+            alloc z := n
+            loop z > 0 and free[z] < 0 { z -= 1 }
+            if z == 0 { return false }
+            code := free[z]
+            free[z] := -1
+            for k in z + 1..n + 1 { free[k] := code + (1 << (32 - k)) }
+        }
+        # the first bit of the code is the lowest of what is read
+        alloc back := 0
+        for k in 0..(n < SHORT ? n : SHORT) { back := back | (((code >> (31 - k)) & 1) << k) }
+        alloc value := i * 64 + n
+        if n <= SHORT {
+            alloc step := 1 << n
+            loop back < 1 << SHORT {
+                table[back] := value
+                back += step
+            }
+        } else {
+            if table[back] >= 0 {
+                table[back] := -1 - length(nodes) // 2
+                nodes := nodes + [0, 0]
+            }
+            alloc node := -1 - table[back]
+            for k in SHORT..n - 1 {
+                alloc at := 2 * node + ((code >> (31 - k)) & 1)
+                if nodes[at] >= 0 {
+                    nodes[at] := -1 - length(nodes) // 2
+                    append(nodes, 0)
+                    append(nodes, 0)
+                }
+                node := -1 - nodes[at]
+            }
+            nodes[2 * node + ((code >> (32 - n)) & 1)] := value
+        }
+    }
+    if many == 1 {
+        # A book of one entry: one bit, whatever it is.
+        for i, n in lengths {
+            if n > 1 { return false }
+            if n == 1 { table := list_repeat(i * 64 + 1, 1 << SHORT) }
+        }
+    } else {
+        for f in free {
+            if f >= 0 { return false }
+        }
+    }
+    book.table := table
+    book.nodes := nodes
+    return true
+}
+
+# A number of 32 bits with a point in it.
+proc real() {
+    alloc v := bits(32)
+    alloc r := (v & 0x1FFFFF) * 1.0
+    alloc power := ((v >> 21) & 1023) - 788
+    if power > 63 { power := 63 }
+    if power < -63 { power := -63 }
+    r := power < 0 ? r / (1 << (0 - power - 1)) / 2.0 : r * (1 << (power // 2)) * (1 << (power - power // 2))
+    return v >> 31 == 1 ? 0.0 - r : r
+}
+
+# The most numbers of which each of `entries` holds `dim`.
+proc root_of(entries, dim) {
+    alloc r := 1
+    loop true {
+        alloc all := 1
+        alloc k := 0
+        loop k < dim and all <= entries {
+            all *= r + 1
+            k += 1
+        }
+        if all > entries { return r }
+        r += 1
+    }
+}
+
+# A book as the file has it. `room` counts what all books need.
+proc read_book(room) {
+    if bits(24) != 0x564342 { raise("broken") }
+    alloc book := Book()
+    book.dim := bits(16)
+    book.entries := bits(24)
+    alloc dim := book.dim
+    alloc entries := book.entries
+    room[0] += entries
+    if room[0] > MOST_ENTRIES or dim == 0 { raise("too much") }
+    alloc lengths := list_repeat(0, entries)
+    if bits(1) == 1 {
+        # in order: how many there are of each length
+        alloc n := bits(5) + 1
+        alloc i := 0
+        loop i < entries {
+            alloc many := bits(width(entries - i))
+            if i + many > entries or n > 32 { raise("broken") }
+            for k in i..i + many { lengths[k] := n }
+            i += many
+            n += 1
+        }
+    } elif bits(1) == 1 {
+        for i in 0..entries {
+            if bits(1) == 1 { lengths[i] := bits(5) + 1 }
+        }
+    } else {
+        for i in 0..entries { lengths[i] := bits(5) + 1 }
+    }
+    alloc used := 0
+    for n in lengths {
+        if n > 0 { used += 1 }
+    }
+    if used > 0 and not give_codes(book, lengths) { raise("broken") }
+    alloc way := bits(4)
+    if way == 0 { return book }
+    if way > 2 { raise("unknown") }
+    alloc least := real()
+    alloc step := real()
+    alloc wide := bits(4) + 1
+    alloc follow := bits(1) == 1       # each number is counted from the one before
+    alloc many := 0
+    if entries > 0 { many := way == 1 ? root_of(entries, dim) : entries * dim }
+    room[1] += entries * dim + many
+    if room[1] > MOST_VALUES { raise("too much") }
+    alloc given := [bits(wide) * step + least for i in 0..many]
+    alloc values := list_repeat(0.0, entries * dim)
+    alloc at := 0
+    for e in 0..entries {
+        alloc last := 0.0
+        alloc left := e
+        for k in 0..dim {
+            alloc v := (way == 1 ? given[left % many] : given[at]) + last
+            left := left // many
+            if follow { last := v }
+            values[at] := v
+            at += 1
+        }
+    }
+    book.values := values
+    if used == 0 { book.values := [0.0] }
+    return book
+}
+
+# --- floors ------------------------------------------------------------------------------------
+
+# How loud the 256 steps of a curve are: each 140/256 decibels more.
+proc loudness() {
+    alloc r := 10.0
+    for i in 0..8 { r := sums.root(r) }
+    alloc step := r * r * r * r * r * r * r
+    alloc out := list_repeat(1.0, 256)
+    for i in 1..256 { out[255 - i] := out[256 - i] / step }
+    return out
+}
+alloc LOUD := loudness()
+
+# A curve of straight lines between points.
+class Lines {
+    proc init(books) {
+        alloc parts := bits(5)
+        self.classes := [bits(4) for i in 0..parts]
+        alloc most := -1
+        for c in self.classes { most := c > most ? c : most }
+        self.dims := []
+        self.subs := []
+        self.masters := []
+        self.books := []               # by class and choice; false for "is 0"
+        for c in 0..most + 1 {
+            append(self.dims, bits(3) + 1)
+            alloc sub := bits(2)
+            append(self.subs, sub)
+            append(self.masters, sub > 0 ? book_of(books, bits(8)) : false)
+            alloc mine := []
+            for k in 0..1 << sub {
+                alloc b := bits(8)
+                append(mine, b == 0 ? false : book_of(books, b - 1))
+            }
+            append(self.books, mine)
+        }
+        self.step := bits(2) + 1
+        alloc wide := bits(4)
+        alloc xs := [0, 1 << wide]
+        for c in self.classes {
+            for k in 0..self.dims[c] { append(xs, bits(wide)) }
+        }
+        alloc n := length(xs)
+        if n > 65 { raise("too much") }
+        self.xs := xs
+        # for every point its neighbours among those before it, and the order
+        # from left to right
+        self.low := list_repeat(0, n)
+        self.high := list_repeat(1, n)
+        for i in 2..n {
+            for k in 0..i {
+                if xs[k] == xs[i] { raise("broken") }
+                if xs[k] < xs[i] and xs[k] > xs[self.low[i]] { self.low[i] := k }
+                if xs[k] > xs[i] and xs[k] < xs[self.high[i]] { self.high[i] := k }
+            }
+        }
+        self.order := []
+        for i in 0..n {
+            alloc at := length(self.order)
+            loop at > 0 and xs[self.order[at - 1]] > xs[i] { at -= 1 }
+            self.order := self.order[0:at] + [i] + self.order[at:]
+        }
+        self.most := [256, 128, 86, 64][self.step - 1]
+        self.wide := width(self.most - 1)
+    }
+
+    # What a packet says of the curve: a height for every point, 32768 more
+    # where it is none of its own. False for silence.
+    proc read() {
+        if bits(1) == 0 { return false }
+        alloc ys := list_repeat(0, length(self.xs))
+        ys[0] := bits(self.wide)
+        ys[1] := bits(self.wide)
+        alloc at := 2
+        for c in self.classes {
+            alloc sub := self.subs[c]
+            alloc choice := sub > 0 ? entry(self.masters[c]) : 0
+            alloc mine := self.books[c]
+            for k in 0..self.dims[c] {
+                alloc book := mine[choice & ((1 << sub) - 1)]
+                choice >>= sub
+                if book != false { ys[at] := entry(book) }
+                at += 1
+            }
+        }
+        alloc xs := self.xs
+        alloc most := self.most
+        for i in 2..length(xs) {
+            alloc a := self.low[i]
+            alloc b := self.high[i]
+            alloc ya := ys[a] & 0x7FFF
+            alloc yb := ys[b] & 0x7FFF
+            alloc more := yb < ya ? ya - yb : yb - ya
+            more := more * (xs[i] - xs[a]) // (xs[b] - xs[a])
+            alloc guess := yb < ya ? ya - more : ya + more
+            alloc v := ys[i]
+            if v == 0 {
+                ys[i] := guess | 0x8000
+                continue
+            }
+            alloc above := most - guess
+            alloc room := 2 * (above < guess ? above : guess)
+            if v >= room {
+                v := above > guess ? v - guess : above - 1 - v
+            } elif v & 1 == 1 {
+                v := 0 - (v + 1) // 2
+            } else {
+                v := v // 2
+            }
+            ys[i] := (guess + v) & 0x7FFF
+            ys[a] := ya
+            ys[b] := yb
+        }
+        return ys
+    }
+
+    # Multiply x[0..n] by the curve.
+    proc shape(ys, x, n) {
+        alloc xs := self.xs
+        alloc loud := LOUD
+        alloc step := self.step
+        alloc from := 0
+        alloc y := limited((ys[0] & 0x7FFF) * step)
+        for k in self.order {
+            if k == 0 or ys[k] & 0x8000 != 0 { continue }
+            alloc to := xs[k]
+            alloc goal := limited(ys[k] * step)
+            # a straight line in whole steps
+            alloc wide := to - from
+            alloc down := goal < y
+            alloc far := down ? y - goal : goal - y
+            alloc base := far // wide
+            alloc more := far - base * wide
+            alloc sign := down ? -1 : 1
+            base *= sign
+            alloc over := 0
+            alloc stop := to < n ? to : n
+            for i in from..stop {
+                x[i] := x[i] * loud[y]
+                y += base
+                over += more
+                if over >= wide {
+                    over -= wide
+                    y += sign
+                }
+            }
+            from := to
+            y := goal
+        }
+        alloc v := loud[y]
+        for i in from..n { x[i] := x[i] * v }
+        return none
+    }
+}
+
+proc limited(y) { return y > 255 ? 255 : y }
+
+# A smooth curve made of a few angles. Only the first programs used it.
+class Smooth {
+    proc init(books) {
+        self.order := bits(8)
+        self.rate := bits(16)
+        self.map := bits(16)
+        self.wide := bits(6)
+        self.most := bits(8)           # decibels
+        alloc many := bits(4) + 1
+        self.books := [book_of(books, bits(8)) for i in 0..many]
+        self.places := {}              # by the length of a block
+        if self.order < 1 or self.rate < 1 or self.map < 1 { raise("broken") }
+        for b in self.books {
+            if b.values == [] { raise("broken") }
+        }
+    }
+
+    proc read() {
+        alloc loud := 0
+        # up to 63 bits
+        if self.wide > 32 {
+            loud := bits(32)
+            loud := loud | (bits(self.wide - 32) << 32)
+        } else {
+            loud := bits(self.wide)
+        }
+        if loud == 0 { return false }
+        alloc which := bits(width(length(self.books)))
+        if which >= length(self.books) {
+            pos := end + 1             # nothing after this can be understood
+            return false
+        }
+        alloc book := self.books[which]
+        alloc out := []
+        alloc last := 0.0
+        loop length(out) < self.order {
+            alloc e := entry(book) * book.dim
+            for k in 0..book.dim { append(out, book.values[e + k] + last) }
+            last := out[length(out) - 1]
+        }
+        return [loud * 1.0 / ((1 << self.wide) - 1) * self.most, out]
+    }
+
+    # Which step of the ear's scale each frequency is on.
+    proc steps(n) {
+        alloc key := f"{n}"
+        if not has_key(self.places, key) {
+            alloc scale := self.map / ear(self.rate / 2.0)
+            alloc out := list_repeat(0, n)
+            for i in 0..n {
+                alloc v := int(ear(self.rate / 2.0 / n * i) * scale)
+                out[i] := v >= self.map ? self.map - 1 : v
+            }
+            self.places[key] := out
+        }
+        return self.places[key]
+    }
+
+    proc shape(given, x, n) {
+        alloc [loud, angles] := given
+        alloc steps := self.steps(n)
+        alloc twice := [2.0 * sums.cosine(whole_turns(a)) for a in angles]
+        alloc order := self.order
+        alloc i := 0
+        loop i < n {
+            alloc step := steps[i]
+            alloc w := 2.0 * sums.cosine(sums.PI * step / self.map)
+            alloc p := 0.5
+            alloc q := 0.5
+            alloc k := 0
+            loop k + 1 < order {
+                q *= w - twice[k]
+                p *= w - twice[k + 1]
+                k += 2
+            }
+            if k < order {
+                q *= w - twice[k]
+                p := p * p * (4.0 - w * w)
+                q *= q
+            } else {
+                p := p * p * (2.0 - w)
+                q := q * q * (2.0 + w)
+            }
+            alloc r := sums.root(p + q)
+            alloc v := r > 0.0 ? sums.power(0.11512925464970229 * (loud / r - self.most)) : 0.0
+            loop i < n and steps[i] == step {
+                x[i] := x[i] * v
+                i += 1
+            }
+        }
+        return none
+    }
+}
+
+# An angle as one between -pi and pi.
+proc whole_turns(a) {
+    if a > 1000000.0 or a < -1000000.0 or a != a { return 0.0 }
+    return a - 2.0 * sums.PI * floor(a / (2.0 * sums.PI) + 0.5)
+}
+
+proc ear(f) { return 13.1 * sums.arc(0.00074 * f) + 2.24 * sums.arc(f * f * 0.0000000185) + 0.0001 * f }
+
+# --- residues ----------------------------------------------------------------------------------
+
+proc book_of(books, i) {
+    if i >= length(books) or books[i].table == [] { raise("broken") }
+    return books[i]
+}
+
+class Rest {
+    proc init(books) {
+        self.kind := bits(16)
+        if self.kind > 2 { raise("unknown") }
+        self.first := bits(24)
+        self.last := bits(24)
+        self.size := bits(24) + 1
+        alloc classes := bits(6) + 1
+        self.classes := classes
+        self.book := book_of(books, bits(8))
+        alloc which := []
+        for i in 0..classes {
+            alloc low := bits(3)
+            append(which, bits(1) == 1 ? low | (bits(5) << 3) : low)
+        }
+        self.books := []               # by round and class
+        for turn in 0..8 { append(self.books, list_repeat(false, classes)) }
+        self.rounds := 0
+        for i in 0..classes {
+            for turn in 0..8 {
+                if (which[i] >> turn) & 1 == 1 {
+                    alloc b := book_of(books, bits(8))
+                    if b.values == [] { raise("broken") }
+                    self.books[turn][i] := b
+                    if turn + 1 > self.rounds { self.rounds := turn + 1 }
+                }
+            }
+        }
+        # an entry of `book` stands for the classes of so many parts
+        alloc all := 1
+        for k in 0..self.book.dim {
+            all *= classes
+            if all > self.book.entries { raise("broken") }
+        }
+        self.all := all
+    }
+
+    # Add what the packet has to the lists of numbers in `xs`, which have n
+    # each. It may end in the middle: then the rest is nothing.
+    proc read(xs, n) {
+        alloc many := length(xs)
+        alloc mixed := self.kind == 2 and many > 1
+        alloc all := mixed ? n * many : n
+        alloc last := self.last < all ? self.last : all
+        if last <= self.first { return none }
+        alloc size := self.size
+        alloc parts := (last - self.first) // size
+        alloc at_once := self.book.dim
+        alloc outs := xs
+        if mixed {
+            outs := [list_repeat(0.0, all)]
+            many := 1
+        }
+        alloc classes := [list_repeat(0, parts + at_once) for x in outs]
+        try {
+            for turn in 0..self.rounds {
+                alloc books := self.books[turn]
+                alloc part := 0
+                loop part < parts {
+                    if turn == 0 {
+                        for c in 0..many {
+                            alloc e := entry(self.book)
+                            if e >= self.all { raise("ended") }
+                            alloc k := at_once - 1
+                            loop k >= 0 {
+                                classes[c][part + k] := e % self.classes
+                                e := e // self.classes
+                                k -= 1
+                            }
+                        }
+                    }
+                    for i in part..(part + at_once < parts ? part + at_once : parts) {
+                        for c in 0..many {
+                            alloc book := books[classes[c][i]]
+                            if book != false {
+                                if self.kind == 0 {
+                                    spread(book, outs[c], self.first + i * size, size)
+                                } else {
+                                    in_turn(book, outs[c], self.first + i * size, size)
+                                }
+                            }
+                        }
+                    }
+                    part += at_once
+                }
+            }
+        } except e {
+            if str_find(f"{e}", "ended") < 0 { raise(f"{e}") }
+        }
+        if mixed {
+            alloc from := outs[0]
+            many := length(xs)
+            if many == 2 {
+                alloc [a, b] := xs
+                for i in self.first // 2..(last + 1) // 2 {
+                    a[i] := from[2 * i]
+                    b[i] := from[2 * i + 1]
+                }
+            } else {
+                for c in 0..many {
+                    alloc x := xs[c]
+                    for i in 0..n { x[i] := from[i * many + c] }
+                }
+            }
+        }
+        return none
+    }
+}
+
+# Add `size` numbers to out[at..], one after the other.
+proc in_turn(book, out, at, size) {
+    alloc values := book.values
+    alloc table := book.table
+    alloc dim := book.dim
+    alloc w := words
+    alloc stop := at + size
+    alloc p := pos
+    alloc last := end
+    loop at < stop {
+        alloc e := table[(w[p >> 3] >> (p & 7)) & 1023]
+        if e < 0 {
+            pos := p
+            e := long_entry(book, e)
+            p := pos
+        } else {
+            p += e & 63
+            if p > last {
+                pos := last + 1
+                raise("ended")
+            }
+            e >>= 6
+        }
+        e *= dim
+        if at + dim <= stop {
+            for k in 0..dim { out[at + k] := out[at + k] + values[e + k] }
+        } else {
+            for k in 0..stop - at { out[at + k] := out[at + k] + values[e + k] }
+        }
+        at += dim
+    }
+    pos := p
+    return none
+}
+
+# The same, but the numbers of an entry are spread over the whole part.
+proc spread(book, out, at, size) {
+    alloc values := book.values
+    alloc dim := book.dim
+    alloc step := size // dim
+    alloc all := [entry(book) * dim for i in 0..step]     # all or nothing, as the reference has it
+    for i, e in all {
+        for k in 0..dim {
+            alloc o := at + i + k * step
+            out[o] := out[o] + values[e + k]
+        }
+    }
+    return none
+}
+
+# --- the coder ---------------------------------------------------------------------------------
+
+class Mapping {
+    proc init(channels, floors, rests) {
+        if bits(16) != 0 { raise("unknown") }
+        alloc parts := bits(1) == 1 ? bits(4) + 1 : 1
+        self.pairs := []
+        if bits(1) == 1 {
+            alloc wide := width(channels - 1)
+            for i in 0..bits(8) + 1 {
+                alloc a := bits(wide)
+                alloc b := bits(wide)
+                if a == b or a >= channels or b >= channels { raise("broken") }
+                append(self.pairs, [a, b])
+            }
+        }
+        if bits(2) != 0 { raise("broken") }
+        self.part := list_repeat(0, channels)
+        if parts > 1 { self.part := [bits(4) for c in 0..channels] }
+        for p in self.part {
+            if p >= parts { raise("broken") }
+        }
+        self.floors := []
+        self.rests := []
+        for i in 0..parts {
+            bits(8)
+            alloc f := bits(8)
+            alloc r := bits(8)
+            if f >= length(floors) or r >= length(rests) { raise("broken") }
+            append(self.floors, floors[f])
+            append(self.rests, rests[r])
+        }
+    }
+}
+
+# The rising half of the window for a slope of n numbers.
+proc slope(n) {
+    alloc out := list_repeat(0.0, n)
+    for i in 0..n {
+        alloc s := sums.sine(sums.PI * (2 * i + 1) / (4 * n))
+        out[i] := sums.sine(sums.PI / 2 * s * s)
+    }
+    return out
+}
+
+class Coder {
+    alloc rate := 0
+    alloc channels := 0
+    alloc before := 0                  # moments at the beginning that are not to be heard
+    alloc early := 0                   # how much before a moment to begin
+
+    proc init(rate, channels, short, long) {
+        self.rate := rate
+        self.channels := channels
+        self.halves := [1 << (short - 1), 1 << (long - 1)]     # half the lengths of blocks
+        self.modes := []                       # [is long, mapping]
+        self.wide := 0
+        self.plans := [waves.plan(h, 1.0) for h in self.halves]
+        self.slopes := [slope(h) for h in self.halves]
+        self.x := [list_repeat(0.0, self.halves[1]) for c in 0..channels]
+        self.now := [list_repeat(0.0, self.halves[1]) for c in 0..channels]
+        self.old := [list_repeat(0.0, self.halves[1]) for c in 0..channels]
+        self.last := -1                        # was the block before this one long?
+    }
+
+    proc reset() {
+        self.last := -1
+        return none
+    }
+
+    # Whether the block in a packet is long: 0 or 1. -1 when it is no block.
+    proc long(b) {
+        if length(b) == 0 or b[0] & 1 == 1 { return -1 }
+        alloc mode := (b[0] >> 1) & ((1 << self.wide) - 1)
+        if mode >= length(self.modes) { return -1 }
+        # a packet that ends in its first bits is none either
+        alloc long := self.modes[mode][0]
+        return 8 * length(b) < 1 + self.wide + 2 * long ? -1 : long
+    }
+
+    # How many moments these packets give, when nothing was before them.
+    proc measure(packets) {
+        alloc sum := 0
+        alloc last := -1
+        for b in packets {
+            alloc long := self.long(b)
+            if long < 0 { continue }
+            if last >= 0 { sum += (self.halves[last] + self.halves[long]) // 2 }
+            last := long
+        }
+        return sum
+    }
+
+    # The sound of a packet: numbers of 16 bits, channel by channel.
+    proc decode(b) {
+        alloc long := self.long(b)
+        if long < 0 { return [] }
+        load(b)
+        alloc channels := self.channels
+        alloc mode := self.modes[(b[0] >> 1) & ((1 << self.wide) - 1)]
+        alloc n := self.halves[long]
+        pos := 1 + self.wide + (long == 1 ? 2 : 0)
+        alloc map := mode[1]
+        alloc shapes := []
+        alloc loud := []
+        for c in 0..channels {
+            alloc shape := false
+            try { shape := map.floors[map.part[c]].read() } except e { shape := false }
+            append(shapes, shape)
+            append(loud, shape != false)
+        }
+        for c in 0..channels {
+            alloc x := self.x[c]
+            for i in 0..n { x[i] := 0.0 }
+        }
+        for pair in map.pairs {
+            if loud[pair[0]] or loud[pair[1]] {
+                loud[pair[0]] := true
+                loud[pair[1]] := true
+            }
+        }
+        for i, rest in map.rests {
+            alloc xs := []
+            alloc any := false
+            for c in 0..channels {
+                if map.part[c] == i {
+                    if rest.kind == 2 or loud[c] { append(xs, self.x[c]) }
+                    if loud[c] { any := true }
+                }
+            }
+            if any { rest.read(xs, n) }
+        }
+        alloc p := length(map.pairs) - 1
+        loop p >= 0 {
+            alloc pair := map.pairs[p]
+            apart(self.x[pair[0]], self.x[pair[1]], n)
+            p -= 1
+        }
+        alloc keep := self.old
+        self.old := self.now
+        self.now := keep
+        for c in 0..channels {
+            if shapes[c] == false {
+                alloc y := self.now[c]
+                for i in 0..n { y[i] := 0.0 }
+            } else {
+                map.floors[map.part[c]].shape(shapes[c], self.x[c], n)
+                waves.back(self.plans[long], self.x[c], 0, 1, self.now[c])
+            }
+        }
+        alloc last := self.last
+        self.last := long
+        return last < 0 ? [] : self.join(last, long)
+    }
+
+    # The half of the block before this one that is still open, and the first
+    # half of this one, one fading into the other.
+    proc join(last, long) {
+        alloc channels := self.channels
+        alloc a := self.halves[last]           # numbers in half a block
+        alloc b := self.halves[long]
+        alloc count := (a + b) // 2
+        alloc pcm := list_repeat(0, count * channels)
+        alloc soft := a < b ? a : b
+        alloc up := self.slopes[last < long ? last : long]
+        alloc from := (a - soft) // 2          # where they begin to overlap
+        for c in 0..channels {
+            alloc x := self.old[c]
+            alloc y := self.now[c]
+            alloc o := c
+            alloc h := a // 2
+            for i in 0..from {
+                alloc v := (0.0 - x[i < h ? h - 1 - i : i - h]) * 32768.0
+                pcm[o] := v > 32767.0 ? 32767 : v < -32768.0 ? -32768 : int(v + 32768.5) - 32768
+                o += channels
+            }
+            alloc g := b // 2
+            alloc k := (b - soft) // 2         # in this block
+            for i in 0..soft {
+                alloc t := from + i
+                alloc u := k + i
+                alloc v := (u < g ? y[u + g] : 0.0 - y[b - 1 - u + g]) * up[i] - x[t < h ? h - 1 - t : t - h] * up[soft - 1 - i]
+                v *= 32768.0
+                pcm[o] := v > 32767.0 ? 32767 : v < -32768.0 ? -32768 : int(v + 32768.5) - 32768
+                o += channels
+            }
+            for u in k + soft..b {
+                alloc v := (0.0 - y[b - 1 - u + g]) * 32768.0
+                pcm[o] := v > 32767.0 ? 32767 : v < -32768.0 ? -32768 : int(v + 32768.5) - 32768
+                o += channels
+            }
+        }
+        return pcm
+    }
+}
+
+# Two channels are kept as the louder one and the difference.
+proc apart(x, y, n) {
+    for i in 0..n {
+        alloc m := x[i]
+        alloc a := y[i]
+        if a == 0.0 {
+            y[i] := m
+        } elif m > 0.0 {
+            if a > 0.0 {
+                y[i] := m - a
+            } else {
+                y[i] := m
+                x[i] := m + a
+            }
+        } elif a > 0.0 {
+            y[i] := m + a
+        } else {
+            y[i] := m
+            x[i] := m - a
+        }
+    }
+    return none
+}
+
+# Whether a packet is the one in front of number `kind`.
+proc is_head(b, kind) { return length(b) >= 7 and b[0:7] == to_bytes([kind, 118, 111, 114, 98, 105, 115]) }
+
+# A coder for the stream that begins with these three packets, or false.
+proc start(heads) {
+    if length(heads) < 3 or not is_head(heads[0], 1) or not is_head(heads[2], 5) { return false }
+    try {
+        load(heads[0])
+        pos := 56
+        if bits(32) != 0 { return false }
+        alloc channels := bits(8)
+        alloc rate := bits(32)
+        for i in 0..3 { bits(32) }
+        alloc short := bits(4)
+        alloc long := bits(4)
+        if channels < 1 or channels > 8 or rate < 1 or rate > 1000000 or short < 6 or long > 13 or short > long or bits(1) != 1 { return false }
+        load(heads[2])
+        pos := 56
+        alloc room := [0, 0]
+        alloc books := [read_book(room) for i in 0..bits(8) + 1]
+        for i in 0..bits(6) + 1 {
+            if bits(16) != 0 { return false }
+        }
+        alloc floors := []
+        for i in 0..bits(6) + 1 {
+            alloc kind := bits(16)
+            if kind > 1 { return false }
+            append(floors, kind == 1 ? Lines(books) : Smooth(books))
+        }
+        alloc rests := [Rest(books) for i in 0..bits(6) + 1]
+        alloc maps := [Mapping(channels, floors, rests) for i in 0..bits(6) + 1]
+        alloc coder := Coder(rate, channels, short, long)
+        for i in 0..bits(6) + 1 {
+            alloc is_long := bits(1)
+            if bits(32) != 0 { return false }
+            alloc map := bits(8)
+            if map >= length(maps) { return false }
+            append(coder.modes, [is_long, maps[map]])
+        }
+        if bits(1) != 1 { return false }
+        coder.wide := width(length(coder.modes) - 1)
+        return coder
+    } except e { return false }
+}
