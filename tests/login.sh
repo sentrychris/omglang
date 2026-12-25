@@ -114,6 +114,12 @@ exec "$LG/bin/asker" "tests/login/$name-\$n.txt"
 EOF
 done
 
+# It is started for somebody who has not said their password, and gets no words of theirs.
+lg_wrapper "$LG/service" omg-sticks <<EOF
+echo "\$USER \$*" >> "$LG/service/sticks"
+cat > /dev/null
+EOF
+
 # --- and with the real programs ---
 
 lg_wrapper "$LG/screen" omg-desktop <<EOF
@@ -167,6 +173,7 @@ assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/ba
 lg_same service "the service does what it may do, and nothing else"
 assert_eq "and writes the files that it was asked to" "$(printf 'address 10.0.0.5/24\nlayout = "fr"\nlayout = "fr"')" \
     "$(cd "$LG/service/root" && cat etc/network etc/login/omg/desktop.toml home/ada/.config/omg/desktop.toml)"
+assert_eq "nobody needs a password for USB sticks" "root --talk" "$(cat "$LG/service/sticks" 2>&1)"
 lg_same screen "a new system asks who uses it, and lets them in"
 assert_eq "home directories are for their owners" "700 700" \
     "$(stat -c %a "$LG/screen/root/home/"{ada,linus} 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"

@@ -15,5 +15,6 @@ so they look and work alike.
 | [`logs/`](logs/README.md) | a log viewer, which shows new lines as they come |
 | [`monitor/`](monitor/README.md) | a system monitor: processes, processors, memory, network, disks |
 | [`space/`](space/README.md) | what takes room on a disk, and the bin |
+| [`sticks/`](sticks/README.md) | USB sticks: opening encrypted ones, ejecting, erasing; on OMG OS itself |
 | [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG, GIF and WebP files |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |

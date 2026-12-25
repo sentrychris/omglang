@@ -39,7 +39,7 @@ Without a password that is FAT32 (type `0C`) as Windows and `mkfs.fat` make it, 
 | `work.omg` | What can be done with sticks. It gets the computer as an argument, so tests can pretend one |
 | `talk.omg` | `omg-sticks --talk`, for the window: requests and answers as lines of JSON |
 
-[Decision 16](../../../docs/adr/0016-usb-sticks.md) says why nobody needs a password for this, and what follows from it.
+[Decision 23](../../../docs/adr/0023-usb-sticks.md) says why nobody needs a password for this, and what follows from it.
 
 Tests: `tests/run.sh sticks`, and `tests/run.sh os-sticks` in a whole machine.
 

@@ -61,6 +61,7 @@ BESIDE=(
     calculator
     archives
     installer
+    sticks
     gb
     gba
     process
@@ -74,6 +75,7 @@ BESIDE=(
     os-system
     os-unix
     os-install
+    os-sticks
     os-self
     os-net
     web

@@ -25,6 +25,7 @@ replaced it.
 | [17](0017-pages-kept-apart.md) | The browser keeps pages apart as the standards say, with Chromium as the judge | accepted; built |
 | [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
+| [23](0023-usb-sticks.md) | Whoever is logged in may open, eject and erase USB sticks | accepted; built |
 | [24](0024-filesystem.md) | OMGFS 3: nothing is written over, everything has a checksum | accepted; built |
 | [25](0025-who-runs-next.md) | Whoever has had least of the processor runs next, and the kernel's memory grows | accepted; built |
 | [27](0027-default-values-of-parameters.md) | A parameter can have a default value | accepted; built |
