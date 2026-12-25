@@ -1,0 +1,338 @@
+;;;omg
+
+# od: the bytes of files as numbers, letters or both.
+
+import "lib/cmd.omg" as cmd
+import "lib/bases.omg" as bases
+import "../shell/numbers.omg" as numbers
+
+cmd.st.usage := "[-A d|o|x|n] [-j SKIP] [-N COUNT] [-t TYPE]... [-v] [-w WIDTH] [-S LENGTH] [--endian=big|little] [-abcdfhilosx] [FILE...]
+  TYPE is a, c, or one of d, o, u, x and f with a size in bytes; a z behind it adds the text"
+
+alloc LONG := {"address-radix": "A", "skip-bytes": "j", "read-bytes": "N", "strings": "S", "format": "t", "output-duplicates": "v", "width": "w", "endian": "E"}
+
+alloc SHORT := {"a": "a", "b": "o1", "c": "c", "d": "u2", "f": "f4", "h": "x2", "i": "d4", "l": "d8", "o": "o2", "s": "d2", "x": "x2"}
+
+# How wide a number of so many bytes can become.
+alloc WIDE := {"o1": 3, "o2": 6, "o4": 11, "o8": 22, "d1": 4, "d2": 6, "d4": 11, "d8": 20, "u1": 3, "u2": 5, "u4": 10, "u8": 20,
+    "x1": 2, "x2": 4, "x4": 8, "x8": 16, "f4": 15, "f8": 24, "a1": 3, "c1": 3}
+
+alloc NAMES := ["nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel", "bs", "ht", "nl", "vt", "ff", "cr", "so", "si",
+    "dle", "dc1", "dc2", "dc3", "dc4", "nak", "syn", "etb", "can", "em", "sub", "esc", "fs", "gs", "rs", "us", "sp"]
+
+alloc st := {big: false, radix: "o"}
+
+# --- numbers -----------------------------------------------------------------
+
+proc value_of(b, at, size) {
+    alloc v := 0
+    for i in 0..size { v := v << 8 | b[st.big ? at + i : at + size - 1 - i] }
+    return v
+}
+
+# A 4-byte Float: {text of it, as short as it can be read back from}
+proc short_float(bits) {
+    alloc minus := (bits >> 31) == 1
+    alloc power := (bits >> 23) & 255
+    alloc part := bits & 0x7FFFFF
+    if power == 255 { return (minus ? "-" : "") + (part == 0 ? "inf" : "nan") }
+    if power == 0 and part == 0 { return minus ? "-0" : "0" }
+    # as an 8-byte one, which has room for all of its bits
+    alloc whole := power == 0 ? part : part | 0x800000
+    alloc e := (power == 0 ? 1 : power) - 150
+    alloc x := scaled(whole * 2, e - 1)
+    # what lies between the middles to its neighbours is read as it again
+    alloc above := scaled(whole * 2 + 1, e - 1)
+    alloc below := part == 0 and power > 1 ? scaled(whole * 4 - 1, e - 2) : scaled(whole * 2 - 1, e - 1)
+    alloc from := power == 0 ? 1 : 6
+    for digits in from..10 {
+        alloc text := numbers.format(x, "g", digits, false)
+        alloc back := float(text)
+        if (back > below and back < above) or (whole % 2 == 0 and (back == below or back == above)) { return (minus ? "-" : "") + text }
+    }
+    return (minus ? "-" : "") + numbers.format(x, "g", 9, false)
+}
+
+proc scaled(whole, power) {
+    alloc x := float(whole)
+    loop power > 0 {
+        x := x * 2.0
+        power -= 1
+    }
+    loop power < 0 {
+        x := x / 2.0
+        power += 1
+    }
+    return x
+}
+
+proc long_float(bits) {
+    alloc power := (bits >> 52) & 0x7FF
+    alloc minus := bits < 0
+    alloc part := bits & 0xFFFFFFFFFFFFF
+    if power == 0x7FF { return (minus ? "-" : "") + (part == 0 ? "inf" : "nan") }
+    alloc size := bits & 0x7FFFFFFFFFFFFFFF
+    if size == 0 { return minus ? "-0" : "0" }
+    alloc x := bits_to_float(size)
+    for digits in (power == 0 ? 1 : 15)..18 {
+        alloc text := numbers.format(x, "g", digits, false)
+        if float(text) == x { return (minus ? "-" : "") + text }
+    }
+    return (minus ? "-" : "") + numbers.format(x, "g", 17, false)
+}
+
+# --- one field ---------------------------------------------------------------
+
+proc letter(c) {
+    alloc known := {"0": "\\0", "7": "\\a", "8": "\\b", "9": "\\t", "10": "\\n", "11": "\\v", "12": "\\f", "13": "\\r"}
+    if has_key(known, f"{c}") { return known[f"{c}"] }
+    return c >= 32 and c < 127 ? chr(c) : bases.by_bits(c, 3, 3)
+}
+
+proc field(kind, size, b, at) {
+    if kind == "a" {
+        alloc c := b[at] & 127
+        return c <= 32 ? NAMES[c] : (c == 127 ? "del" : chr(c))
+    }
+    if kind == "c" { return letter(b[at]) }
+    alloc v := value_of(b, at, size)
+    if kind == "o" { return bases.by_bits(v, 3, WIDE[f"o{size}"]) }
+    if kind == "x" { return bases.by_bits(v, 4, size * 2) }
+    if kind == "u" { return bases.unsigned(v) }
+    if kind == "f" { return size == 4 ? short_float(v) : long_float(v) }
+    if size < 8 and v >= 1 << size * 8 - 1 { v -= 1 << size * 8 }
+    return f"{v}"
+}
+
+# "x2z", "d", "fD", also several in one word: a list of {kind, size, text}
+proc types_in(word) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(word) {
+        alloc kind := word[i]
+        i += 1
+        alloc size := 1
+        if kind in "doux" {
+            size := 4
+            alloc sizes := {"C": 1, "S": 2, "I": 4, "L": 8}
+            if i < length(word) and has_key(sizes, word[i]) {
+                size := sizes[word[i]]
+                i += 1
+            }
+        } elif kind == "f" {
+            size := 8
+            alloc sizes := {"F": 4, "D": 8}
+            if i < length(word) and has_key(sizes, word[i]) {
+                size := sizes[word[i]]
+                i += 1
+            }
+        } elif kind != "a" and kind != "c" {
+            cmd.bad_usage(f"there is no type '{word}'")
+        }
+        if kind != "a" and kind != "c" {
+            alloc from := i
+            loop i < length(word) and word[i] >= "0" and word[i] <= "9" { i += 1 }
+            if i > from { size := i - from > 2 ? 99 : int(word[from:i]) }
+        }
+        if not has_key(WIDE, f"{kind}{size}") { cmd.fail(f"there is no type {kind} of {size} bytes") }
+        alloc text := i < length(word) and word[i] == "z"
+        if text { i += 1 }
+        append(out, {kind: kind, size: size, text: text, wide: WIDE[f"{kind}{size}"], known: none})
+    }
+    if length(out) == 0 { cmd.bad_usage("a type is needed") }
+    return out
+}
+
+# --- reading -----------------------------------------------------------------
+
+# A number as -j and -N take it: with 0x, with a 0 in front for one in base 8,
+# and with k, m and so on behind it.
+proc amount(text, what) {
+    if length(text) > 2 and text[0] == "0" and text[1] in "xX" {
+        alloc v := 0
+        for c in text[2:] {
+            alloc d := str_find("0123456789abcdefABCDEF", c)
+            if d < 0 { cmd.fail(f"'{text}' is no {what}") }
+            v := v * 16 + (d < 16 ? d : d - 6)
+        }
+        return v
+    }
+    if length(text) > 1 and text[0] == "0" and cmd.digits(text) {
+        alloc v := 0
+        for c in text {
+            if c > "7" { cmd.fail(f"'{text}' is no {what}") }
+            v := v * 8 + int(c)
+        }
+        return v
+    }
+    return cmd.size(text, what)
+}
+
+# The bytes of all files, one after the other.
+proc source(names, skip, most) {
+    alloc s := {at: 0, h: none, left: most, piece: to_bytes([]), from: 0}
+    # up to n bytes, fewer only at the end
+    s.take := proc(n) {
+        alloc parts := []
+        alloc have := 0
+        loop have < n {
+            if s.from == length(s.piece) {
+                if s.h == none {
+                    if s.at == length(names) { break }
+                    s.h := cmd.open(names[s.at])
+                    s.at += 1
+                    if s.h == none { continue }
+                }
+                s.piece := cmd.piece(s.h)
+                s.from := 0
+                if length(s.piece) == 0 {
+                    cmd.close(s.h)
+                    s.h := none
+                    continue
+                }
+            }
+            alloc to := length(s.piece) - s.from > n - have ? s.from + n - have : length(s.piece)
+            append(parts, s.piece[s.from:to])
+            have += to - s.from
+            s.from := to
+        }
+        return length(parts) == 1 ? parts[0] : cmd.join(parts)
+    }
+    loop skip > 0 {
+        alloc b := s.take(skip < 65536 ? skip : 65536)
+        if length(b) == 0 { cmd.fail("there are fewer bytes than are to be skipped") }
+        skip -= length(b)
+    }
+    # and no more than -N allows
+    s.next := proc(n) {
+        if s.left >= 0 and n > s.left { n := s.left }
+        alloc b := s.take(n)
+        if s.left >= 0 { s.left -= length(b) }
+        return b
+    }
+    return s
+}
+
+proc address(at) {
+    if st.radix == "n" { return "" }
+    if st.radix == "d" { return bases.with_zeros(f"{at}", 7) }
+    return st.radix == "x" ? bases.by_bits(at, 4, 6) : bases.by_bits(at, 3, 7)
+}
+
+# --- writing -----------------------------------------------------------------
+
+# One line: a block of `wide` bytes, of which the last may have fewer.
+proc block(b, wide, types, room, at) {
+    alloc n := length(b)
+    alloc whole := n < wide ? cmd.join([b, bytes_repeat(0, wide - n)]) : b
+    for i, t in types {
+        alloc out := [i == 0 ? address(at) : list_join(list_repeat(" ", length(address(at))), "")]
+        alloc fields := wide // t.size
+        # what other types need more room for is shared out among the fields
+        alloc extra := room - fields * (t.wide + 1)
+        alloc spent := 0
+        alloc used := (n + t.size - 1) // t.size
+        for k in 0..used {
+            alloc text := t.known != none ? t.known[whole[k]] : field(t.kind, t.size, whole, k * t.size)
+            alloc share := extra - extra * (fields - k - 1) // fields
+            append(out, cmd.pad_left(text, t.wide + 1 + share - spent))
+            spent := share
+        }
+        if t.text {
+            alloc missing := room - used * (t.wide + 1) - spent
+            append(out, list_join(list_repeat(" ", missing), "") + "  >")
+            for c in b { append(out, c >= 32 and c < 127 ? chr(c) : ".") }
+            append(out, "<")
+        }
+        cmd.line(list_join(out, ""))
+    }
+    return none
+}
+
+# Texts of at least so many letters that end with a 0.
+proc texts(s, least, at) {
+    alloc held := []
+    alloc size := 0
+    loop true {
+        alloc b := s.next(65536)
+        if length(b) == 0 { return at }
+        for c in b {
+            at += 1
+            if c == 0 {
+                if size >= least { cmd.line(address(at - size - 1) + (st.radix == "n" ? "" : " ") + list_join(held, "")) }
+                held := []
+                size := 0
+            } elif c >= 32 and c < 127 {
+                append(held, chr(c))
+                size += 1
+            } else {
+                held := []
+                size := 0
+            }
+        }
+    }
+}
+
+proc main() {
+    alloc words := []
+    for w in args[1:] {
+        if w == "-w" or w == "--width" { w := "-w32" }
+        if w == "--strings" { w := "-S3" }
+        append(words, w)
+    }
+    alloc o := cmd.parse(words, "A:j:N:S:t:vw:abcdfhilosx|E:", LONG)
+    st.radix := o.A ?? "o"
+    if st.radix not in ["d", "o", "x", "n"] { cmd.bad_usage(f"-A takes d, o, x or n, not '{st.radix}'") }
+    if o.E != none {
+        if o.E != "big" and o.E != "little" { cmd.bad_usage(f"--endian takes big or little, not '{o.E}'") }
+        st.big := o.E == "big"
+    }
+    alloc types := []
+    for [letter, value] in o.given {
+        if letter == "t" { for t in types_in(value) { append(types, t) } }
+        if has_key(SHORT, letter) { append(types, types_in(SHORT[letter])[0]) }
+    }
+    alloc at := o.j == none ? 0 : amount(o.j, "number of bytes to skip")
+    alloc s := source(length(o.rest) > 0 ? o.rest : ["-"], at, o.N == none ? -1 : amount(o.N, "number of bytes"))
+    if o.S != none {
+        if length(types) > 0 { cmd.fail("texts have no type") }
+        texts(s, amount(o.S, "length"), at)
+        return none
+    }
+    if length(types) == 0 { types := types_in("o2") }
+    alloc largest := 1
+    for t in types {
+        if t.size > largest { largest := t.size }
+        # of single bytes there are only so many
+        if t.size == 1 { t.known := [field(t.kind, 1, to_bytes([c]), 0) for c in 0..256] }
+    }
+    alloc wide := o.w == none ? 16 : amount(o.w, "width")
+    if wide == 0 or wide % largest != 0 {
+        cmd.warn(f"a width of {wide} does not suit; it is {largest}")
+        wide := largest
+    }
+    alloc room := 0
+    for t in types {
+        if wide // t.size * (t.wide + 1) > room { room := wide // t.size * (t.wide + 1) }
+    }
+    alloc last := none
+    alloc starred := false
+    loop true {
+        alloc b := s.next(wide)
+        if length(b) == 0 { break }
+        if o.v == 0 and last != none and length(b) == wide and b == last {
+            if not starred { cmd.line("*") }
+            starred := true
+        } else {
+            starred := false
+            block(b, wide, types, room, at)
+            last := b
+        }
+        at += length(b)
+        if length(b) < wide { break }
+    }
+    if st.radix != "n" { cmd.line(address(at)) }
+    return none
+}
+
+cmd.run("od", main)
