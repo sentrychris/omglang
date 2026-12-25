@@ -12,9 +12,12 @@
 alloc AT_FDCWD         := -100          # in place of a directory: the current one
 alloc AT_NOFOLLOW      := 0x100         # a link itself, not what it leads to
 alloc AT_REMOVEDIR     := 0x200
+alloc AT_EACCESS       := 0x200         # access for the user that counts
 alloc AT_EMPTY_PATH    := 0x1000        # an empty path is the open file itself
 
-alloc UTIMES_SAME      := 0x7FFFFFFFFFFFFFFF    # leave the time as it is
+alloc UTIMES_SET       := 0
+alloc UTIMES_SAME      := 1             # leave the time as it is
+alloc UTIMES_NOW       := 2
 
 alloc CLONE_VM         := 0x100
 alloc CLONE_VFORK      := 0x4000
@@ -339,6 +342,8 @@ proc at_call(p, fd, nr, upath, b, c) {
     if nr == 88 { r := sys_symlink(p, b, upath) }
     if nr == 89 { r := sys_readlink(p, upath, b, c) }
     if nr == 90 { r := sys_chmod(p, upath, b) }
+    if nr == 92 { r := sys_chown(p, upath, b, c, 1) }
+    if nr == 94 { r := sys_chown(p, upath, b, c, 0) }
     if nr == 132 { r := sys_utimes(p, upath, b, c) }
     __poke64(p + P_CWD, __peek64(p + P_HOME))
     return r
@@ -357,6 +362,19 @@ proc sys_fstatat(p, fd, upath, ustat, how) {
         return sys_fstat(p, to_int(fd), ustat)
     }
     return at_call(p, fd, 4, upath, ustat, (how & AT_NOFOLLOW) == 0)
+}
+
+proc sys_fchownat(p, fd, upath, uid, gid, how) {
+    if (how & (-1 ^ (AT_NOFOLLOW | AT_EMPTY_PATH))) != 0 {
+        return 0 - EINVAL
+    }
+    if (how & AT_EMPTY_PATH) != 0 and to_int(fd) != AT_FDCWD and user_path_is_empty(p, upath) {
+        return sys_fchown(p, to_int(fd), uid, gid)
+    }
+    if (how & AT_NOFOLLOW) != 0 {
+        return at_call(p, fd, 94, upath, uid, gid)
+    }
+    return at_call(p, fd, 92, upath, uid, gid)
 }
 
 proc sys_unlinkat(p, fd, upath, how) {
@@ -392,57 +410,89 @@ proc sys_fchdir(p, fd) {
     if __peek64(d + FD_KIND) != FD_DIR {
         return 0 - ENOTDIR
     }
+    if fs_may(__peek64(d + FD_FILE), MAY_RUN) == 0 {
+        return 0 - EACCES
+    }
     alloc old := __peek64(p + P_CWD)
     __poke64(p + P_CWD, fs_hold(__peek64(d + FD_FILE)))
     fs_unhold(old)
     return 0
 }
 
-# Whether there is such a file, and with 1 in `how` whether it can be run. There
-# is one user, who may read and write everything.
-proc sys_access(p, upath, how, last) {
-    if (how & (-8)) != 0 {
+# May the program do this with a file: 4 read, 2 write, 1 run it, or 0 for
+# whether it is there? The answer is for its real user, not for the one that
+# counts, unless the flags say so.
+proc sys_faccessat(p, fd, upath, how, flags) {
+    if (how & (-8)) != 0 or (flags & (-1 ^ (AT_NOFOLLOW | AT_EACCESS))) != 0 {
         return 0 - EINVAL
     }
+    alloc uid := __peek64(p + P_EUID)
+    alloc gid := __peek64(p + P_EGID)
+    if (flags & AT_EACCESS) == 0 {
+        __poke64(p + P_EUID, __peek64(p + P_UID))
+        __poke64(p + P_EGID, __peek64(p + P_GID))
+    }
+    alloc r := at_call(p, fd, 21, upath, how, (flags & AT_NOFOLLOW) == 0)
+    __poke64(p + P_EUID, uid)
+    __poke64(p + P_EGID, gid)
+    return r
+}
+
+proc sys_access(p, upath, how, last) {
     alloc path := path_get_as(p, upath, last)
     if path < 0 {
         return path
     }
     if list_find(path) != 0 {
-        return 0
+        return access_answer(user_may(p, 0, S_IFDIR, how), S_IFDIR, how)
     }
-    alloc mode := dev_find(path)
-    if mode > 0 { mode := dev_mode(mode) }
-    if mode == 0 {
-        mode := 0 - ENOENT
-        if cstr_starts_omg(path, "/proc/") == 0 {
-            fs_enter()
-            mode := fs_find_as(__peek64(p + P_CWD), path, last)
-            if mode >= 0 {
-                if fs_is_dir(mode) {
-                    mode := S_IFDIR
-                } else {
-                    mode := fs_mode(mode)
-                }
+    alloc dev := dev_find(path)
+    if dev > 0 {
+        return access_answer(user_may(p, dev_owner(dev), dev_mode(dev), how), dev_mode(dev), how)
+    }
+    if dev < 0 {
+        return dev
+    }
+    alloc r := 0 - ENOENT
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        fs_enter()
+        alloc node := fs_find_as(__peek64(p + P_CWD), path, last)
+        r := node
+        if node >= 0 {
+            alloc mode := fs_mode(node)
+            if fs_is_dir(node) != 0 { mode := mode | 0x49 }     # root goes into any
+            r := access_answer(fs_may(node, how), mode, how)
+            if r == 0 and (how & MAY_WRITE) != 0 and __peek64(fs_vol_of(node) + V_READONLY) != 0 {
+                r := 0 - EROFS
             }
-            fs_leave()
         }
-        if mode == 0 - ENOENT { mode := text_mode(path) }
+        fs_leave()
     }
-    if mode < 0 {
-        return mode
+    if r == 0 - ENOENT {
+        alloc mode := text_mode(path)
+        if mode < 0 {
+            return mode
+        }
+        return access_answer(user_may(p, 0, mode, how), mode, how)
     }
-    if (how & 1) != 0 and (mode & 0x49) == 0 {
+    return r
+}
+
+# Root as well can only run what has an x bit.
+proc access_answer(may, mode, how) {
+    if may == 0 or ((how & MAY_RUN) != 0 and (mode & 0x49) == 0) {
         return 0 - EACCES
     }
     return 0
 }
 
 # When a file was changed last. Of the two times in `utimes` only the second is
-# kept anywhere. Without them it is now.
+# kept anywhere. Without them it is now. Puts it in P_WHEN and returns
+# UTIMES_SET, UTIMES_NOW or UTIMES_SAME, or an error.
 proc utimes_want(p, utimes) {
+    __poke64(p + P_WHEN, time_now())
     if utimes == 0 {
-        return clock_unix()
+        return UTIMES_NOW
     }
     alloc buf := __peek64(p + P_BUF)
     if copy_from_user(__peek64(p + P_AS), buf, utimes, 32) == 0 {
@@ -450,21 +500,22 @@ proc utimes_want(p, utimes) {
     }
     alloc nsec := __peek64(buf + 24)
     if nsec == 0x3FFFFFFF {                     # UTIME_NOW
-        return clock_unix()
+        return UTIMES_NOW
     }
     if nsec == 0x3FFFFFFE {                     # UTIME_OMIT
         return UTIMES_SAME
     }
-    if nsec < 0 or nsec >= 1_000_000_000 or __peek64(buf + 16) < 0 {
+    if nsec < 0 or nsec >= 1_000_000_000 {
         return 0 - EINVAL
     }
-    return __peek64(buf + 16)
+    __poke64(p + P_WHEN, time_pack(__peek64(buf + 16), nsec))
+    return UTIMES_SET
 }
 
 proc sys_utimes(p, upath, utimes, last) {
-    alloc when := utimes_want(p, utimes)
-    if when < 0 {
-        return when
+    alloc want := utimes_want(p, utimes)
+    if want < 0 {
+        return want
     }
     alloc path := path_get_as(p, upath, last)
     if path < 0 {
@@ -475,9 +526,26 @@ proc sys_utimes(p, upath, utimes, last) {
     }
     fs_enter()
     alloc r := fs_find_as(__peek64(p + P_CWD), path, last)
-    if r >= 0 and when != UTIMES_SAME { r := fs_set_mtime(r, when) }
+    if r >= 0 { r := utimes_set(p, r, want) }
     fs_leave()
     return min2(r, 0)
+}
+
+# Whoever may write to a file may say that it was changed now, but only its owner
+# that it was at any other time.
+proc utimes_set(p, node, want) {
+    if want == UTIMES_SAME {
+        return 0
+    }
+    if fs_owns(node) == 0 {
+        if want == UTIMES_SET {
+            return 0 - EPERM
+        }
+        if fs_may(node, MAY_WRITE) == 0 {
+            return 0 - EACCES
+        }
+    }
+    return fs_set_mtime(node, __peek64(p + P_WHEN))
 }
 
 proc sys_utimensat(p, fd, upath, utimes, how) {
@@ -488,21 +556,20 @@ proc sys_utimensat(p, fd, upath, utimes, how) {
     if d == 0 {
         return 0 - EBADF
     }
-    alloc when := utimes_want(p, utimes)
-    if when < 0 or when == UTIMES_SAME {
-        return min2(when, 0)
+    alloc want := utimes_want(p, utimes)
+    if want < 0 {
+        return want
     }
     alloc kind := __peek64(d + FD_KIND)
-    alloc file := __peek64(d + FD_FILE)
     if kind != FD_DISK and kind != FD_DIR {
         return 0 - EPERM
     }
     fs_enter()
-    alloc r := 0
-    if kind == FD_DIR {
-        r := fs_set_mtime(file, when)
-    } elif __peek64(file + OF_ENT) >= 0 {
-        r := fs_set_mtime(fs_node(__peek64(file + OF_VOL), __peek64(file + OF_ENT)), when)
+    alloc r := fd_node(d)
+    if r >= 0 {
+        r := utimes_set(p, r, want)
+    } else {
+        r := 0
     }
     fs_leave()
     return r
@@ -663,7 +730,7 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 12  { return sys_brk(p, a) }
     if nr == 19  { return sys_vector(p, a, b, to_int(c), 0) }
     if nr == 20  { return sys_vector(p, a, b, to_int(c), 1) }
-    if nr == 21  { return sys_access(p, a, b, 1) }
+    if nr == 21  { return sys_faccessat(p, AT_FDCWD, a, b, 0) }
     if nr == 23  { return sys_select_for(p, a, b, c, r10, r8, 1000) }
     if nr == 24  {
         sched_yield()
@@ -676,11 +743,13 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 86 or nr == 265 {
         return 0 - EPERM                        # a file has one name
     }
+    if (nr >= 92 and nr <= 94) or nr == 102 or (nr >= 104 and nr <= 108) or (nr >= 113 and nr <= 120) or nr == 260 {
+        return syscall_users(p, nr, a, b, c, r10, r8)
+    }
     if nr == 96  { return sys_gettimeofday(p, a, b) }
     if nr == 98  { return sys_getrusage(p, a, b) }
     if nr == 99  { return sys_sysinfo(p, a) }
     if nr == 100 { return sys_times(p, a) }
-    if nr == 104 or nr == 107 or nr == 108 { return 0 }     # getgid, geteuid, getegid
     if nr == 157 { return sys_prctl(p, a, b) }
     if nr == 158 { return sys_arch_prctl(p, a, b) }
     if nr == 186 or nr == 218 { return __peek64(p + P_PID) }    # gettid, set_tid_address
@@ -697,8 +766,8 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 266 { return at_call(p, b, 88, c, a, 0) }
     if nr == 267 { return at_call(p, a, 89, b, c, r10) }
     if nr == 268 { return at_call(p, a, 90, b, c, 0) }
-    if nr == 269 { return at_call(p, a, 21, b, c, 1) }
-    if nr == 439 { return at_call(p, a, 21, b, c, (r10 & AT_NOFOLLOW) == 0) }
+    if nr == 269 { return sys_faccessat(p, a, b, c, 0) }
+    if nr == 439 { return sys_faccessat(p, a, b, c, r10) }
     if nr == 270 { return sys_select_for(p, a, b, c, r10, r8, 1) }
     if nr == 271 {
         alloc ticks := wait_ticks(p, c, 1)

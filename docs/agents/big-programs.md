@@ -209,9 +209,10 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`, `timing.omg`,
 `nvme.omg`, `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
 `fs.omg`, `fat.omg`, `mount.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
 `net_test.omg`, `dhcp.omg`, `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
-`net_cmds.omg`, `uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`,
-`dev.omg`, `events.omg`, `screen.omg`, `text.omg`, `procfs.omg`,
-`listing.omg`, `local.omg`, `syscall.omg`, `syssock.omg`, `linux.omg`,
+`net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
+`pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`, `screen.omg`,
+`text.omg`, `procfs.omg`, `listing.omg`, `local.omg`, `syscall.omg`,
+`syssock.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel
@@ -250,15 +251,18 @@ call there needs one here too, or the builtin that uses it fails on OMG-OS.
 `build_os.omg --add <file>` puts a program on the disk image, and
 `tools/os/programs/` holds the ones every image has.
 
-Linux is the reference for system calls. `uproc.omg` and `ulocal.omg` in
-`tests/fixtures/os/` make them in raw mode, right and wrong ones, and print
-what comes back; `tests/os-boot.sh` runs the same executables (made by
+Linux is the reference for system calls. `uproc.omg`, `ulocal.omg`,
+`ulinux.omg`, `ulinks.omg` and `uusers.omg` in `tests/fixtures/os/` make
+them in raw mode, right and wrong ones, and print what comes back; `tests/os-boot.sh` runs the same executables (made by
 `omg --build --raw`) on Linux and on OMG-OS and wants the same output. Add a
 line there for each new call. `uscreen.omg` is the same for the screen, the
 keyboard and the mouse as files; a Linux without a screen cannot run it, so
 `uscreen.expected` has what it must print. A new file of the kernel's needs its
 name in `dev_find` or `text_write`, and in `listed()` in `listing.omg`.
-`uinfo.omg` checks `/proc` and `ukmsg.omg` the kernel's log. In the
+`uinfo.omg` checks `/proc` and `ukmsg.omg` the kernel's log. A
+call that opens or changes something has to ask `users.omg` whether the
+program may: `fs_may` for an entry of the filesystem, `user_may` for anything
+else with an owner, `user_is_root` for the machine as a whole. In the
 kernel, whatever can make a descriptor ready for `poll` calls `poll_wake()`,
 and `poll_ready` in `syscall.omg` says what it is ready for.
 

@@ -204,7 +204,7 @@ assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks uscreen ukmsg; do
+for osb_p in uproc ulocal ulinux ulinks uusers uscreen ukmsg; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
@@ -223,7 +223,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((20 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((21 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -528,6 +528,7 @@ osb_spawn() {
     osb_expect "and those for sockets between programs" "ulocal" '^\[TERM\] local done$'
     osb_expect "and those that programs of other compilers make" "ulinux" '^\[TERM\] linux done$'
     osb_expect "and those for symbolic links" "ulinks" '^\[TERM\] links done$'
+    osb_expect "and those for users and permissions" "uusers" '^\[TERM\] users done$'
     osb_expect "a link that image.omg made leads to its file" "cat bin/by-link" '^\[TERM\] ;;;omg$'
     if [ "$osb_c" -eq 1 ]; then
         osb_expect "a C program with its C library runs" "uclib" '^\[TERM\] the end$'
@@ -799,7 +800,7 @@ osb_part_spawn() {
 section "OMG-OS: programs that start programs"
 osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn $((17 + osb_c))
+osb_report spawn $((18 + osb_c))
 
 osb_ran=(uproc ulocal ulinux ulinks)
 if [ "$osb_c" -eq 1 ]; then osb_ran+=(uclib); fi
@@ -813,6 +814,13 @@ for osb_p in uspawn uinfo; do
     assert_eq "and so does each of the builtins in $osb_p" \
         "$(cat "$OSB_W/$osb_p.linux")" "$(osb_shown "$osb_p")"
 done
+assert_eq "users and permissions are what they are on Linux" "$(cat tests/fixtures/os/uusers.expected)" "$(osb_shown uusers)"
+if [ "$(id -u)" = 0 ]; then
+    # Which ports are for root only is a setting there.
+    (cd "$OSB_W" && timeout 20 ./uusers > uusers.linux 2>&1)
+    assert_eq "where that was written down" "$(grep -v '^port 80' tests/fixtures/os/uusers.expected)" \
+        "$(grep -v '^port 80' "$OSB_W/uusers.linux")"
+fi
 assert_eq "what /proc says is true" "" "$(osb_shown uinfo | grep ': NO: ')"
 assert_eq "the kernel's log works as on Linux" "$(cat tests/fixtures/os/ukmsg.expected)" "$(osb_shown ukmsg)"
 osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
