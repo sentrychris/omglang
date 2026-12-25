@@ -4,8 +4,10 @@
 # A machine with the whole system has two sticks in it. One is encrypted: the desktop
 # offers to open it, Ada types its password, and its files are there. She makes a backup of
 # her own on it, in the window for that. The other one is
-# empty: she erases it, wants a password for it, writes something and ejects it. Then she
-# logs out, and the first one is closed, although a program still uses it. What is on the
+# empty: she erases it, wants a password for it, writes something and ejects it. A third one
+# has files of Windows, which are there by themselves, for her alone. So has a disk of the
+# computer, which the file manager shows after her password. Then she logs out, and the first
+# one is closed, although a program still uses it, and so are the others. What is on the
 # sticks after that is judged by cryptsetup, fsck.fat, mtools, fsck.exfat and sleuthkit.
 #
 # What is refused, and what happens when something goes wrong, is tested in sticks.sh. Needs
@@ -50,6 +52,10 @@ assert_eq "the disk with the system is built" "0" "$?"
 "$OMG_NATIVE" --build tools/os/image.omg "$OSK_W/image" > /dev/null
 "$OSK_W/sticks_test" make "$OSK_W" locked
 truncate -s 64M "$OSK_W/empty.img"
+gzip -dc tests/foreign/disks/ntfs.img.gz > "$OSK_W/windows.img"
+cp "$OSK_W/windows.img" "$OSK_W/windows.was"
+gzip -dc tests/foreign/disks/asleep.img.gz > "$OSK_W/inside.img"
+cp "$OSK_W/inside.img" "$OSK_W/inside.was"
 mkfifo "$OSK_W/monitor"
 
 OSK_LOG="$OSK_W/os-sticks.log"
@@ -57,6 +63,8 @@ OSK_LOG="$OSK_W/os-sticks.log"
 "$OSK_QEMU" -M q35 -m 512M -smp 2 -display none -vga std -drive "format=raw,file=$OSK_W/os.img" -device qemu-xhci,id=usb \
     -drive "if=none,id=one,format=raw,file=$OSK_W/locked.img" -device usb-storage,bus=usb.0,port=1,drive=one,removable=on \
     -drive "if=none,id=two,format=raw,file=$OSK_W/empty.img" -device usb-storage,bus=usb.0,port=2,drive=two,removable=on \
+    -drive "if=none,id=three,format=raw,file=$OSK_W/windows.img" -device usb-storage,bus=usb.0,port=3,drive=three,removable=on \
+    -drive "if=none,id=four,format=raw,file=$OSK_W/inside.img" -device virtio-blk-pci,drive=four \
     -serial "file:$OSK_LOG" -monitor stdio < "$OSK_W/monitor" > "$OSK_W/qemu.out" 2>&1 &
 OSK_PID=$!
 exec 9> "$OSK_W/monitor"
@@ -93,16 +101,23 @@ osk_check() {
 
 # Every step needs the one before it.
 osk_steps() {
-    osk_check login "a machine starts with two sticks in it" || return
+    osk_check login "a machine starts with three sticks in it" || return
     osk_keys a d a tab tab e n g i n e tab e n g i n e ret
     osk_check desktop "Ada is its first user" || return
     osk_check "sticks: a message" "the desktop offers to open the encrypted stick" || return
+    osk_check "sticks: files of Windows, hello for Ada and nobody else" "one from Windows shows its files, to her alone" || return
     osk_keys meta_l-m shift-tab spc
     osk_check "sticks: a question" "it asks for the password" || return
     osk_keys w r o n g ret
     osk_check "sticks: refused" "a wrong one is refused" || return
     osk_keys o p e n spc s e s a m e ret
     osk_check "sticks: its files" "the right one shows its files, and they are Ada's" || return
+    osk_keys shift-tab shift-tab end ret
+    osk_check "sticks: a question about the disk" "the disk of a Windows in the computer needs her password" || return
+    osk_keys e n g i n e ret
+    osk_check "sticks: files of the disk, for Ada and nobody else" "and then shows its files to her, and that Windows is only asleep" || return
+    osk_keys ret
+    sleep 1
     osk_keys meta_l
     osk_check launcher "she opens the launcher" || return
     osk_keys b a c k u p s ret
@@ -115,7 +130,7 @@ osk_steps() {
     sleep 2
     osk_keys u s b spc s t i c k s ret
     osk_check "sticks: all sticks" "and the window for sticks" || return
-    osk_keys end
+    osk_keys end up
     osk_check "sticks: chosen" "she takes the empty one" || return
     osk_keys tab tab spc
     osk_check "sticks: erase" "it asks before it erases one" || return
@@ -125,7 +140,7 @@ osk_steps() {
     osk_keys ret
     sleep 1
     osk_keys tab tab tab tab spc
-    osk_check "sticks: ejected, and 1 with 1 left" "she ejects it" || return
+    osk_check "sticks: ejected, and 3 with 1 left" "she ejects it" || return
     osk_check "sticks: in use" "a program has a file of the other one open" || return
     osk_check "sticks: another password" "which gets another password all the same" || return
     osk_keys ret
@@ -133,7 +148,7 @@ osk_steps() {
     osk_keys meta_l
     sleep 1
     osk_keys shift-tab spc down down ret
-    osk_check "sticks: closed, and 0 left" "she logs out, and that one is closed all the same" || return
+    osk_check "sticks: closed, and 0 left" "she logs out, and all are closed all the same" || return
 }
 osk_steps
 osk_quit
@@ -146,6 +161,10 @@ osk_open() {
         "$(printf '%s' "$2" | cryptsetup open --test-passphrase --key-file - "$OSK_W/part" 2>&1; echo "${PIPESTATUS[1]}")"
     "$OSK_W/sticks_test" plain "$OSK_W/$1" "$2" "$OSK_W/plain"
 }
+cmp "$OSK_W/windows.img" "$OSK_W/windows.was" > /dev/null
+assert_eq "windows.img: not a byte was written to it" "0" "$?"
+cmp "$OSK_W/inside.img" "$OSK_W/inside.was" > /dev/null
+assert_eq "nor to the disk in the computer" "0" "$?"
 osk_open locked.img "close sesame"
 assert_eq "locked.img: fsck.fat finds nothing wrong" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
 assert_eq "locked.img: what Ada wrote is in there" "LOCKED: from Ada" \

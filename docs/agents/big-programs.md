@@ -418,9 +418,11 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
 `kinds.omg`, `writes.omg`, `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`, `checksum.omg`,
 `fstree.omg`, `fsfree.omg`, `fsents.omg`, `fsdisk.omg`, `files.omg`,
-`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `exfat.omg`, `mount.omg`, `memfs.omg`, `blockdev.omg`, `e1000.omg`,
-`igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `sockets.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `groups.omg`, `frag.omg`,
-`tcp.omg`, `tcp_memory.omg`, `tcp_cookie.omg`, `tcp_loss.omg`, `tcp_rate.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
+`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `exfat.omg`, `mount.omg`,
+`memfs.omg`, `fuse.omg`, `blockdev.omg`, `e1000.omg`, `igb.omg`, `realtek.omg`, `virtio_net.omg`,
+`card.omg`, `net.omg`, `ip.omg`, `sockets.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `groups.omg`,
+`frag.omg`, `tcp.omg`, `tcp_memory.omg`, `tcp_cookie.omg`, `tcp_loss.omg`, `tcp_rate.omg`,
+`dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `firewall.omg`, `vt.omg`, `draw.omg`, `console.omg`,
 `net_cmds.omg`, `uvm.omg`, `usercopy.omg`, `maps.omg`, `trace.omg`, `proc.omg`, `limits.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
 `cputime.omg`, `users.omg`, `signal.omg`,
@@ -565,6 +567,20 @@ runs the same code as a Linux program on disk images, cuts the power at random
 places and has `fsck.fat` or `fsck.exfat` judge the result (`tests/run.sh os`); it
 needs `dosfstools` and `mtools`, and for exFAT `exfatprogs` and `sleuthkit`.
 `fsck.exfat` does not look at the map of clusters in use; `tests/os/exfat.sh` does.
+
+What each kind of volume does itself is a table of procs (`kernel/kinds.omg`). One
+kind has a program behind it (`kernel/fuse.omg`). Its procs cannot wait, because the
+caller has the lock of the filesystem. They note what they need to know with
+`fuse_ask` and return an error, which has to get back to `syscall_dispatch`: that
+waits, and makes the whole call again. So code between the two must not turn an error
+into something else, and must not have changed anything by then. `file_move`,
+`proc_on_fault`, `proc_exec` and `sys_mmap` wait themselves. Tasks of the kernel get
+the error and nothing more. What a call has learned stays until the call is over
+(`ask_learns`), however little room there is, or it might never end.
+`tests/fixtures/os/ufuse.omg` tries all of it, on Linux as well; it is in the part
+`foreign` of `tests/os-boot.sh`. `tests/os/fuse.omg` makes calls at random in a Linux
+program with the same code; after a change run it with other numbers and more rounds:
+`fuse 100000 6000`.
 
 A stick is mounted as soon as it is plugged in, so whatever is on it may have been
 made to do harm, and it can say something else each time it is read. A number from a
