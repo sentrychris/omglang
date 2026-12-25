@@ -114,6 +114,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
 | [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission and congestion control (NewReno), and the defences against forged packets of RFC 5961 |
+| [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS server that DHCP named, over UDP and, for long answers, TCP, and remembers 16 names |
+| [`tools/os/kernel/http.omg`](kernel/http.omg) | Fetches a page or file from a web server (HTTP/1.0, `http://` only) |
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
 | [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: the `sys/dhcp` task asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
@@ -144,11 +146,12 @@ What tasks use:
 | | |
 | --- | --- |
 | UDP | `udp_open`, `udp_send`, `udp_recv`, `udp_close` |
+| Names | `dns_lookup` |
 | TCP | `stream_open`, `stream_connect`, `stream_bind`, `stream_listen`, `stream_accept`, `stream_send`, `stream_recv`, `stream_poll`, `stream_shutdown`, `stream_close` |
 
 They return a count, 0, or an error, which is the negative of Linux's number for it. Those that can wait take a limit in ticks of 10 ms: 0 never waits, -1 waits for as long as it takes. When a task ends, the kernel closes its sockets.
 
-Not there yet: IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives. DHCP does not check whether somebody else has the address already. Programs cannot use the network yet, only the kernel can.
+Not there yet: encryption (TLS), IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives. DHCP does not check whether somebody else has the address already. Programs cannot use the network yet, only the kernel can.
 
 ### Memory Protection
 
@@ -320,7 +323,9 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `lsdisk` | List the disks: how each is connected, its model and size, and which one has the files |
 | `net` | Show the network card, the link, the address DHCP gave, and how much was sent and received |
 | `arp` | List the neighbours whose Ethernet address is known |
-| `ping <address> [count]` | Send echo requests, one a second (default 4), and show how long each answer took |
+| `ping <name> [count]` | Send echo requests, one a second (default 4), and show how long each answer took. Takes a name or an address |
+| `host <name>` | Look up the address of a name |
+| `fetch <url> [file]` | Get a page or file by `http://` and show its first 40 lines, or save it |
 | `e820` | Dump the BIOS INT 15h E820 physical memory map |
 | `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
 | `uptime` | Show formatted uptime (`h m s`), PIT ticks, and preemptive context switches |
@@ -511,7 +516,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | ------ | ------ |
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
-| `net=echo` | For tests: send back what arrives on UDP and TCP port 7, and call whoever asks for it on UDP port 8 |
+| `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8, and look up the names that arrive on UDP port 9 |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.

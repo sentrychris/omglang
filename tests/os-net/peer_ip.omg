@@ -344,6 +344,159 @@ proc test_fuzz(count) {
     return none
 }
 
+# === DNS ====================================================================
+
+# Tell the machine to look up a name, and return the question it asks for that:
+# {id, port, name}, or none.
+proc lookup(name) {
+    net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 9000, 9, string_bytes(name))))
+    return dns_question(1500)
+}
+
+proc dns_question(ms) {
+    alloc r := net.expect(proc(r) { return r.kind == "udp" and (r.dport == 53 or r.dport == 9000) }, ms)
+    if r == none or r.dport != 53 or length(r.data) < 17 {
+        return none
+    }
+    r.id := w.r16(r.data, 0)
+    r.name := r.data[12:length(r.data) - 4]
+    return r
+}
+
+# What it found: an address, or a negative error; none when nothing comes.
+proc found(ms) {
+    alloc r := net.expect(proc(r) { return r.kind == "udp" and r.sport == 9 }, ms)
+    if r == none {
+        return none
+    }
+    alloc v := w.r32(r.data, 4)
+    if w.r32(r.data, 0) != 0 {
+        return v - 0x100000000
+    }
+    return v
+}
+
+proc tell(q, message) {
+    return net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 53, q.sport, message)))
+}
+
+proc addr(name, ttl, ip) { return w.dns_record(name, 1, ttl, w.be32(ip)) }
+proc alias(name, to) { return w.dns_record(name, 5, 60, to) }
+
+proc test_dns() {
+    alloc q := lookup("WWW.Example.test")
+    alloc name := w.dns_name("www.example.test")
+    if not check("asks for a name", q != none, "no question") {
+        return none
+    }
+    check("the question is well formed", q.bad == "" and q.dip == ME and q.data == w.dns_message(q.id, 0x0100, name, []) and q.sport >= 1024, f"{q.data}")
+    tell(q, w.dns_message(q.id, 0x8180, name, [addr(to_bytes([0xC0, 12]), 1, 0x01020304)]))
+    alloc r := found(1000)
+    check("and takes the answer", r == 0x01020304, f"{r}")
+    lookup("www.example.test")
+    # That did not ask, so its answer was what lookup saw.
+    net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 9000, 9, string_bytes("www.example.test."))))
+    r := found(300)
+    check("remembers it", r == 0x01020304, f"{r}")
+    sleep_ms(1100)
+    alloc q2 := lookup("www.example.test")
+    check("for as long as it is good", q2 != none, "it did not ask again")
+    if q2 != none {
+        check("never asks twice with the same number and port", q2.id != q.id and q2.sport != q.sport, f"{q.id} {q2.id}")
+
+        # Forged answers, before the true one.
+        alloc good := [addr(name, 60, 0x06060606)]
+        tell(q2, w.dns_message(q2.id ^ 1, 0x8180, name, good))
+        tell(q2, w.dns_message(q2.id, 0x0100, name, good))
+        tell(q2, w.dns_message(q2.id, 0x8180, w.dns_name("www.example.tesu"), good))
+        net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 54, q2.sport, w.dns_message(q2.id, 0x8180, name, good))))
+        net.send_ip(w.ip(FAR, OS_IP, w.P_UDP, w.udp(FAR, OS_IP, 53, q2.sport, w.dns_message(q2.id, 0x8180, name, good))))
+        # An answer that is about something else as well.
+        tell(q2, w.dns_message(q2.id, 0x8180, name, [addr(w.dns_name("evil.test"), 9999, 0x06060606), addr(name, 60, 0x05060708)]))
+        r := found(1000)
+        check("does not take forged answers", r == 0x05060708, f"{r}")
+        q := lookup("evil.test")
+        check("nor remembers what it did not ask for", q != none, "it did not ask")
+        if q != none { tell(q, w.dns_message(q.id, 0x8183, q.name, [])) }
+        r := found(1000)
+        check("knows when there is no such name", r == -2, f"{r}")
+    }
+
+    # Aliases, in the wrong order.
+    alloc a := w.dns_name("a.test")
+    alloc b := w.dns_name("b.test")
+    alloc c := w.dns_name("c.test")
+    q := lookup("a.test")
+    tell(q, w.dns_message(q.id, 0x8180, a, [addr(c, 60, 0x0A000001), alias(b, c), alias(a, b)]))
+    r := found(1000)
+    check("follows aliases in any order", r == 0x0A000001, f"{r}")
+    q := lookup("b.test")
+    tell(q, w.dns_message(q.id, 0x8180, b, [alias(b, c), alias(c, b)]))
+    r := found(1000)
+    check("is not led in circles", r != none and r < 0, f"{r}")
+    q := lookup("c.test")
+    tell(q, w.dns_message(q.id, 0x8180, c, [w.dns_record(c, 28, 60, bytes_repeat(1, 16))]))
+    r := found(1000)
+    check("knows when a name has no address", r == -2, f"{r}")
+    q := lookup("c.test")
+    tell(q, w.dns_message(q.id, 0x8182, c, []))
+    r := found(1000)
+    check("knows when the server cannot tell", r == -71, f"{r}")
+
+    # Names that point at themselves, forward, or beyond the end.
+    alloc bad := 0
+    for p in [to_bytes([0xC0, 24]), to_bytes([0xC0, 26]), to_bytes([0xFF, 0xFF]), to_bytes([63, 65]), to_bytes([0x80, 1])] {
+        q := lookup("d.test")
+        if q == none { break }
+        tell(q, w.dns_message(q.id, 0x8180, q.name, [p + w.be16(1) + w.be16(1) + w.be32(60) + w.be16(4) + w.be32(1)]))
+        r := found(1000)
+        if r == -71 { bad += 1 }
+    }
+    check("does not follow broken names", bad == 5, f"{bad} of 5")
+
+    # The first question gets lost.
+    q := lookup("e.test")
+    q2 := dns_question(2500)
+    check("asks again when nobody answers", q2 != none and q2.data == q.data, "it did not")
+    if q2 != none { tell(q2, w.dns_message(q2.id, 0x8180, q2.name, [addr(q2.name, 60, 7)])) }
+    r := found(1000)
+    check("and takes a late answer", r == 7, f"{r}")
+
+    alloc strange := 0
+    alloc long := "x"
+    loop length(long) < 64 { long := long + "x" }
+    for n in ["", ".", "a..b", long + ".test", "a b.test", ".a"] {
+        if lookup(n) != none { strange += 1 }
+    }
+    check("does not ask for what is no name", strange == 0, f"{strange} questions")
+    return none
+}
+
+proc test_dns_fuzz(count) {
+    alloc rng := {s: 77}
+    proc rand(n) {
+        rng.s := (rng.s * 1103515245 + 12345) & 0x7FFFFFFF
+        return (rng.s >> 8) % n
+    }
+    alloc answered := 0
+    for n in 0..count {
+        alloc q := lookup(f"n{n}.test")
+        if q == none { break }
+        alloc x := w.dns_name(f"x{n}.test")
+        alloc m := w.dns_message(q.id, 0x8180, q.name, [alias(to_bytes([0xC0, 12]), x), addr(x, 60, 9), addr(q.name, 60, 9)])
+        for i in 0..1 + rand(5) {
+            m[12 + rand(length(m) - 12)] := [rand(256), 0xC0, 0xFF][rand(3)]
+        }
+        if rand(6) == 0 { m := m[0:12 + rand(length(m) - 12)] }
+        tell(q, m)
+        # The damaged one may not count as an answer; this one does.
+        tell(q, w.dns_message(q.id, 0x8183, q.name, []))
+        if found(1000) != none { answered += 1 }
+    }
+    check(f"gets through {count} damaged answers", answered == count, f"{answered}")
+    return none
+}
+
 proc main() {
     if test_dhcp() {
         net.me.answers_for := [ME]
@@ -352,6 +505,8 @@ proc main() {
         test_icmp()
         test_silence()
         test_udp()
+        test_dns()
+        test_dns_fuzz(400)
         test_fuzz(5000)
     }
     emit "done"

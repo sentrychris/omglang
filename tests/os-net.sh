@@ -5,8 +5,8 @@
 # network:
 #
 #   1. QEMU's own (-netdev user): the machine gets an address from it by DHCP
-#      and pings the gateway, which is QEMU itself, with a command typed on the
-#      keyboard.
+#      and then, with commands typed on the keyboard, pings the gateway, which
+#      is QEMU itself, and fetches a page from a web server on this computer.
 #   2. A program in tests/os-net/, connected straight to the machine's network
 #      card. It plays the rest of the network, and also loses, damages and
 #      forges packets. It prints "ok <check>" or "FAIL <check>: <why>".
@@ -99,6 +99,19 @@ osn_jobs=$!
 (osn_peer peer_tcp e1000e "net=echo") &
 osn_jobs="$osn_jobs $!"
 
+# A web server on this computer, which the machine sees as 10.0.2.2.
+osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
+assert_contains "the web server builds" "built:" "$osn_build"
+mkdir "$OSN_W/www"
+{ echo "Hello from the host"; head -c 50000 /dev/zero | tr '\0' 'x'; } > "$OSN_W/www/page.txt"
+for osn_try in 1 2 3 4 5; do
+    osn_http_port=$((20000 + RANDOM % 20000))
+    "$OSN_W/http_server" "$OSN_W/www" "$osn_http_port" --quiet > "$OSN_W/http.out" 2>&1 &
+    osn_http=$!
+    sleep 0.3
+    kill -0 "$osn_http" 2>/dev/null && break
+done
+
 trap '' PIPE
 OSN_LOG="$OSN_W/user.log"
 : > "$OSN_LOG"
@@ -118,6 +131,8 @@ osn_type() {
         case "$ch" in
             ' ') ch=spc ;;
             '.') ch=dot ;;
+            '/') ch=slash ;;
+            ':') ch=shift-semicolon ;;
         esac
         echo "sendkey $ch 20" >&8 2>/dev/null
         sleep 0.05
@@ -134,8 +149,23 @@ assert_eq "ping, typed in the terminal, reaches the gateway" "0" "$?"
 osn_type "net"
 osn_wait "$OSN_LOG" '^\[TERM\] Address 10.0.2.15 mask'
 assert_eq "net shows the address" "0" "$?"
+osn_type "host 10.0.2.2"
+osn_wait "$OSN_LOG" '^\[TERM\] 10.0.2.2 has address 10.0.2.2'
+assert_eq "host answers for an address" "0" "$?"
+osn_type "fetch 10.0.2.2:$osn_http_port/page.txt page.txt"
+osn_wait "$OSN_LOG" '^\[TERM\] Status 200, 50020 bytes from 10.0.2.2'
+assert_eq "fetch gets a page from a web server" "0" "$?"
+osn_wait "$OSN_LOG" '^\[TERM\] Saved as page.txt'
+osn_type "cat page.txt"
+osn_wait "$OSN_LOG" '^\[TERM\] Hello from the host'
+assert_eq "and saves it" "0" "$?"
+osn_type "fetch 10.0.2.2:$osn_http_port/missing"
+osn_wait "$OSN_LOG" '^\[TERM\] Status 404'
+assert_eq "fetch tells when there is no such page" "0" "$?"
 echo quit >&8 2>/dev/null
 exec 8>&-
+kill "$osn_http" 2>/dev/null
+wait "$osn_http" 2>/dev/null
 wait "$osn_pid"
 trap - PIPE
 
