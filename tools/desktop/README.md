@@ -10,6 +10,7 @@ What comes next: lane G of the [backlog](../../BACKLOG.md).
 | ---- | ---------- |
 | [`server/`](server/) | The window server |
 | [`shell/`](shell/) | Bar, launcher, background and messages |
+| [`reader/`](reader/README.md) | The screen reader: says what is on the screen, with the voice of [`tools/speech`](../speech/README.md) |
 | [`settings.omg`](settings.omg) | What the user wants: read by the server and the shell, written by [`tools/apps/settings`](../apps/settings/README.md) |
 | [`usr/`](usr/) | The desktop's part of `/usr` on OMG OS: its programs for the launcher, and the service that starts it |
 | [`x11.omg`](x11.omg) | For programs that `window_open` is too little for: a connection to the window server, and the calls to use it |
@@ -43,6 +44,8 @@ desktop.
 | | With neither, the picture stays in memory, which is for tests |
 | `--size WxH` | How large the screen is, 1024x768 unless said otherwise. With `--screen` the machine decides |
 | `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` and [many more](#keyboards). One in the [settings](#settings) goes before |
+| `--reader PROGRAM` | What reads the screen aloud when the user wants it: `omg-reader` beside the server, unless said otherwise. With options in one argument: `"./omg-reader --log said"` |
+| `--aloud on`, `--aloud off` | Write that into the settings first. The [login](../login/README.md) uses it: who had the login screen read aloud goes on that way |
 | `--display N` | The number of the display; the first free one from 20 on |
 | `--script FILE` | Take mouse and keyboard from a file. [`script.omg`](server/script.omg) lists the steps |
 | `--run COMMAND ...` | Start this program too. Must come last |
@@ -52,8 +55,31 @@ desktop.
 give it another size, and click the title twice to fill the screen or
 come back. **With the keyboard:** Alt+Tab goes to the window used before,
 and further back while Alt stays down; Alt+F4 closes; Alt+F10 fills the
-screen or comes back. Inside a window (`--window`) the desktop around it
-may keep some of these for itself.
+screen or comes back; Alt+F9 minimises. Alt+F7 moves the window and
+Alt+F8 changes its size, both with the arrows (with Shift in small
+steps) until Enter, or Escape to take it back. The logo key with the
+arrows left and right puts a window into that half of the screen, up
+makes it as large as it goes, and down brings it back. Inside a window
+(`--window`) the desktop around it may keep some of these for itself.
+
+### For eyes, ears and hands
+
+All of this is in the [settings](#settings) too, on the page
+"Accessibility", works at the login screen and on a locked one, and is
+off until somebody wants it.
+
+| | |
+| - | - |
+| Contrast | Few and strong colours, light or dark, in all programs with the [toolkit](../ui/README.md) and on [web pages](../../docs/11-browser.md) |
+| Logo + `+`, `-` | The magnifier: the screen up to eight times as large. What is seen moves along with the pointer, and with what the keyboard is at. The logo key and the wheel do it too, Logo + `0` ends it |
+| Logo + Alt + S | The [screen reader](reader/README.md), which has keys of its own |
+| Shift, Ctrl and Alt one after the other | Pressed alone they count for the next key, pressed twice until the third time |
+| The number pad as a mouse | While Num Lock is off. 5 is a click, `+` two of them, `0` holds the button down and `.` lets go; `/ * -` say which button |
+| Keys that bounce | A key that goes down again too soon does not count |
+
+Everything can be done without a mouse. What the shell shows is reached
+with the keys [below](#the-shell), and what a program shows with those of
+the [toolkit](../ui/README.md#the-keyboard).
 
 **A program that does not answer:** when somebody types or clicks in a
 window, or closes it, its program is asked whether it is still there.
@@ -123,6 +149,9 @@ loop around `tcp_poll`.
 | `screen.omg` | The picture on the screen and which parts of it changed |
 | `input.omg` | Who hears of a key or a click; dragging; shortcuts |
 | `pulse.omg` | Which programs do not answer |
+| `hands.omg` | Shift and its like one after the other, the number pad as a mouse, keys that bounce |
+| `zoom.omg` | The magnifier |
+| `reader.omg` | What the screen reader may know, and nobody else |
 | `keyboard.omg` | What the keys write, with [`compose.omg`](compose.omg) for dead keys |
 | `layouts.omg` | The keyboards, written by `make_layouts.omg` |
 | `clipboard.omg` | Copy and paste |
@@ -140,7 +169,8 @@ loop around `tcp_poll`.
   requests ends its connection only; what it may use of memory, windows
   and names is limited; one that does not read what it is sent is cut
   off; and it cannot look into the windows of another, change them, send
-  them keys, or watch what is typed.
+  them keys, or watch what is typed. What programs tell the screen reader
+  can only be read by the one that the server started.
 - Programs have to know a secret, which the server writes to a file that
   only its own user can read and deletes when it ends.
 
@@ -178,11 +208,24 @@ desktops on X11 share (EWMH):
 
 `tests/desktop/protocol.omg` does all of this and is a good example.
 
+### For any program
+
 A program that uses `x11.omg` for a window of its own can take part in
 the question whether it still answers: it adds `_NET_WM_PING` to the
 window's `WM_PROTOCOLS`, and calls `x11.answer_ping` for a message that
 says so, in the loop that does its work. The [toolkit](../ui/README.md)
 does that.
+
+It can also have its window read aloud and magnified, with two
+properties of it. The toolkit does this too:
+
+- `_OMG_ACCESS`, as JSON: what the user is at. `_OMG_WHOLE`: all that
+  there is, after the reader has asked with a message of that name.
+  [`tools/ui/access.omg`](../ui/access.omg) says what is in them. They
+  are only wanted while the number in `_OMG_READER` of the root window is
+  not 0, and have to be written again when it is another one.
+- `_OMG_FOCUS`, four numbers: the rectangle in the window where the user
+  is. The magnifier follows it.
 
 ## The shell
 
@@ -246,8 +289,9 @@ out, both end.
 | Logo + 1 to 9 | That button of the bar; they are the keys, whatever they write |
 | Quieter, louder, mute (the keys with loudspeakers) | The volume for everything |
 | Logo + D | All windows out of the way, and back |
+| Logo + B | To the bar, and with Escape back again |
+| Logo + M | To the last message, or to its buttons, and with the next press to the one before it. One that has gone from the screen comes back. Delete puts it away |
 | Logo + L | Lock the screen, for who has a password |
-| Logo + M | The keyboard goes to a message with buttons, and with the next press to the one before it |
 | Alt+Tab, Alt+F4, Alt+F10 | As [above](#the-window-server): these are the server's |
 | Tab, arrows, Enter, Escape | Everything in the bar, the launcher and the menus |
 
@@ -261,7 +305,15 @@ out:
 ```toml
 wallpaper = "#3B6EA5"            # a colour, or a picture (PNG, JPEG, GIF)
 theme     = "light"              # or "dark"
-scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows
+contrast  = false                # true: black, white and few strong colours
+scale     = 1.0                  # 1.0 to 3.0
+magnifier = 1.0                  # the screen, up to 8 times as large
+reader    = false                # read the screen aloud
+pace      = 1.0                  # how fast, 0.5 to 4.0
+pitch     = 110                  # of its voice, 60 to 250 vibrations a second
+sticky    = false                # Shift, Ctrl and Alt one after the other with keys
+pad       = false                # the number pad moves the pointer
+steady    = 0                    # ms after which the same key counts again, to 1000
 pinned    = []                   # in the bar, by the names of their files: ["browser"]
 clock     = "24"                 # or "12"
 zone      = ""                   # what the computer says; or a place: "Europe/Berlin"
@@ -295,7 +347,8 @@ Its picture is a PNG file, `icons/hicolor/64x64/apps/browser.png` (or
 another size) beside the directory `applications`. Without one the
 program gets a tile with its first letter. [`apps.omg`](shell/apps.omg)
 says which keys count. A program finds the theme and the scale of the
-user in `OMG_THEME` and `OMG_SCALE`; the [toolkit](../ui/README.md)
+user in `OMG_THEME` and `OMG_SCALE`, and in `_OMG_LOOK` of the root
+window, which changes with the settings; the [toolkit](../ui/README.md)
 takes care of that.
 
 Those of OMG OS itself are in [`usr/`](usr/), together with the service
@@ -370,8 +423,6 @@ Tests: `tests/run.sh desktop-shell`.
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.
-- Programs that are open keep their theme and scale until they are
-  started again.
 - Which program a window belongs to is known from its title, or because
   the program was just started: the runtime does not tell the server a
   name yet (L26 in the backlog). A guess can be wrong.
@@ -396,4 +447,4 @@ and of two runs:
 With nothing to do it uses no processor time that could be measured in
 five seconds, and 5 MB of memory at 1024 x 768.
 
-Tests: `tests/run.sh desktop`.
+Tests: `tests/run.sh desktop` and `tests/run.sh reader`.

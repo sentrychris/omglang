@@ -14,6 +14,7 @@ mouse button on the background.
 | Page | |
 | ---- | - |
 | Look (`look`) | Light or dark, the size of everything from 100 % to 300 %, a colour or a picture for the background |
+| Accessibility (`access`) | Few and strong colours, the magnifier, the [screen reader](../../desktop/reader/) with the speed and height of its voice, and [help for hands](../../desktop/README.md#settings): Shift, Ctrl and Alt one after the other, the number pad as a mouse, keys that bounce |
 | Keyboard (`keys`) | What is printed on the keys ([39 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. Only on OMG OS |
@@ -49,8 +50,6 @@ has, or that all is well ([both files](../../os/README.md)).
 - The date and the time themselves cannot be set.
 - There is no page for users yet. It comes with the part of the system
   that it is about.
-- Programs that are open keep their theme and scale until they are
-  started again.
 - Time zones come from the system's own list where it has one, and from
   a table in [`tools/lib/zones.omg`](../../lib/zones.omg) where not. The
   table knows how clocks go from now on, not how they went in the past.

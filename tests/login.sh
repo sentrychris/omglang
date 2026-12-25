@@ -52,6 +52,8 @@ assert_eq "all programs build" "" "$(
     lg_build omg-greeter tools/login/greeter.omg &
     lg_build omg-desktop tools/desktop/server/server.omg &
     lg_build omg-shell tools/desktop/shell/shell.omg &
+    lg_build omg-reader tools/desktop/reader/reader.omg &
+    lg_build notify-send tools/desktop/notify-send.omg &
     lg_build settings tools/apps/settings/settings.omg &
     wait)"
 
@@ -118,9 +120,9 @@ done
 lg_wrapper "$LG/screen" omg-desktop <<EOF
 n=\$(bash "$LG/next" "$LG/screen" desktop)
 [ -f "$REPO_ROOT/tests/login/desk-\$n.script" ] || { touch "$LG/screen/done"; exec sleep 100; }
-sed -e "s|SAID|$LG/screen/said|; s|BAR|$LG/screen/bar|; s|BIN|$LG/bin|; s|PASSWD|$LG/screen/root/etc/passwd|; s|LOCKED|$LG/screen/locked-linus-locked|" "$REPO_ROOT/tests/login/desk-\$n.script" > "$LG/screen/script-\$n"
+sed -e "s|SAID|$LG/screen/said|; s|BAR|$LG/screen/bar|; s|BIN|$LG/bin|; s|PASSWD|$LG/screen/root/etc/passwd|; s|LOCKED|$LG/screen/locked-linus-locked|; s|HEARD|$LG/screen/heard-\$n|" "$REPO_ROOT/tests/login/desk-\$n.script" > "$LG/screen/script-\$n"
 rm -f "$LG/screen/said" "$LG/screen/bar"
-exec "$LG/bin/omg-desktop" --display "\$3" --script "$LG/screen/script-\$n"
+exec "$LG/bin/omg-desktop" --display "\$3" --script "$LG/screen/script-\$n" --reader "$LG/bin/omg-reader --log $LG/screen/heard-\$n" "\${@:4}"
 EOF
 lg_wrapper "$LG/screen" omg-greeter <<< "exec '$LG/bin/omg-greeter' --outline '$LG/screen/said'"
 lg_wrapper "$LG/screen" omg-shell <<< "XDG_DATA_DIRS=/nowhere OMG_OUTLINE='$LG/screen/locked' exec '$LG/bin/omg-shell' --outline '$LG/screen/bar'"

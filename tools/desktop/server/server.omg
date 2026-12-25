@@ -19,6 +19,9 @@
 #   --layout NAME     what is printed on the keys: us, gb, de, fr and more; what the
 #                     user has chosen in the settings goes before
 #   --devices DIR     with --screen: DIR/dev/fb0 and so on, for tests
+#   --reader PROGRAM  what reads the screen aloud when the user wants that, with
+#                     its options: omg-reader beside this program if left out
+#   --aloud on        read it aloud, or `off`: this changes the settings
 #   --script FILE     do what the file says (see script.omg); without
 #                     --window the picture stays in memory
 #   --run COMMAND ... start this program once the server is up; must come last
@@ -26,6 +29,8 @@
 #                     the same for the shell of the desktop: it is started again
 #                     when it crashes, and when it ends, the server does
 
+import "std/path" as path
+import "std/str" as str
 import "../settings.omg" as settings
 import "peers.omg" as peers
 import "screen.omg" as screen
@@ -33,6 +38,7 @@ import "windows.omg" as windows
 import "zoom.omg" as zoom
 import "requests.omg" as requests
 import "pulse.omg" as pulse
+import "reader.omg" as reader
 import "clipboard.omg" as clipboard
 import "selections.omg" as selections
 import "keyboard.omg" as keyboard
@@ -44,10 +50,10 @@ import "devices.omg" as devices
 
 alloc FRAME := 8                     # the least time between two pictures, in ms
 
-alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: [], devices: ""}
+alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: [], devices: "", reader: "", reader_options: [], aloud: ""}
 
 proc usage(why) {
-    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window | --screen] [--size WxH] [--display N] [--layout NAME] [--script FILE] [--run COMMAND ... | --session COMMAND ...]")
+    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window | --screen] [--size WxH] [--display N] [--layout NAME] [--reader PROGRAM] [--aloud on|off] [--script FILE] [--run COMMAND ... | --session COMMAND ...]")
 }
 
 proc number(text, low, high) {
@@ -85,6 +91,14 @@ proc read_options() {
             keyboard.use(v)
         } elif a == "--devices" {
             opt.devices := v
+        } elif a == "--reader" {
+            alloc words := [x for x in str.split(v, " ") if x != ""]
+            if length(words) == 0 { usage("--reader needs a program") }
+            opt.reader := words[0]
+            opt.reader_options := words[1:]
+        } elif a == "--aloud" {
+            if v != "on" and v != "off" { usage("--aloud is on or off") }
+            opt.aloud := v
         } elif a == "--script" {
             opt.script := v
         } elif a == "--run" {
@@ -145,6 +159,50 @@ proc begin(command, secret) {
 proc start(command, secret) {
     alloc p := begin(command, secret)
     if p != none { append(started, p) }
+    return none
+}
+
+# The program that reads the screen aloud runs while the user wants it to
+# (reader.omg). When it crashes it is started again, and less and less soon.
+alloc helper := {process: none, again: 0, since: 0, delay: 500, ending: 0}
+alloc LAST_WORDS := 5000             # ms that it has to say that it ends
+
+proc keep_reader(secret, now) {
+    if helper.process != none {
+        if process_wait(helper.process, 0) == none {
+            if helper.ending > 0 {
+                if now - helper.ending > LAST_WORDS { process_stop(helper.process, true) }
+            } elif not wish.reader {
+                helper.ending := now
+                process_stop(helper.process, false)
+            }
+            return none
+        }
+        helper.process := none
+        helper.ending := 0
+        helper.delay := now - helper.since > 10000 ? 500 : (helper.delay < 16000 ? helper.delay * 2 : 16000)
+        helper.again := now + helper.delay
+    }
+    if not wish.reader or now < helper.again { return none }
+    helper.since := now
+    helper.again := now + helper.delay
+    try {
+        helper.process := process_start([opt.reader, *opt.reader_options], {
+            env: {"DISPLAY": f":{opt.display}", "XAUTHORITY": secret, "OMG_READER": reader.fresh_key()}
+        }).process
+    } except e {
+        emit f"omg-desktop: cannot start {opt.reader}: {e}"
+        helper.again := now + 60000
+    }
+    return none
+}
+# The key for it was pressed. The setting is changed with it, so that it is
+# so tomorrow; where that cannot be, it is so for now.
+proc turn_reader() {
+    wish.reader := not wish.reader
+    helper.again := 0
+    helper.delay := 500
+    try { settings.put(wish.file, "reader", wish.reader) } except e { }
     return none
 }
 
@@ -252,7 +310,7 @@ proc listen() {
 
 # What the user wants (../settings.omg): scale, theme, keyboard. We look
 # at the file every second, as the shell does.
-alloc wish := {file: settings.file(), seen: none, looked: 0, layout: "", magnifier: 1.0}
+alloc wish := {file: settings.file(), seen: none, looked: 0, layout: "", magnifier: 1.0, reader: false, told: none}
 
 proc look_at_settings(now) {
     if now - wish.looked < 1000 and now >= wish.looked { return none }
@@ -264,6 +322,12 @@ proc look_at_settings(now) {
     alloc s := settings.read(wish.file)
     windows.restyle(s.scale, settings.look(s))
     hands.use(s.sticky, s.pad, s.steady)
+    # What the key has changed stays, also where it could not be written to
+    # the file, as at the login screen, and something else was.
+    if s.reader != wish.told {
+        wish.told := s.reader
+        wish.reader := s.reader
+    }
     if s.magnifier != wish.magnifier {
         wish.magnifier := s.magnifier
         alloc [px, py] := input.place()
@@ -281,6 +345,7 @@ proc look_at_settings(now) {
 proc main() {
     read_options()
     wish.layout := keyboard.layout()
+    if opt.reader == "" { opt.reader := path.join(path.dirname(args[0]), "omg-reader") }
     if opt.kind == "screen" {
         try {
             alloc [ww, h] := devices.size(opt.devices)
@@ -302,6 +367,9 @@ proc main() {
     emit f"DISPLAY=:{opt.display} XAUTHORITY={secret}"
     if length(opt.run) > 0 {
         start(opt.run, secret)
+    }
+    if opt.aloud != "" and settings.read(wish.file).reader != (opt.aloud == "on") {
+        try { settings.put(wish.file, "reader", opt.aloud == "on") } except e { emit f"omg-desktop: {e}" }
     }
     interrupted()
     alloc drawn := 0
@@ -344,6 +412,11 @@ proc main() {
         selections.tick()
         pulse.turn(time_ms())
         ask_after()
+        if input.st.read {
+            input.st.read := false
+            turn_reader()
+        }
+        keep_reader(secret, time_ms())
         if not keep_session(secret, time_ms()) {
             break
         }

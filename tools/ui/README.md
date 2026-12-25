@@ -4,14 +4,16 @@ Buttons, text fields, lists, tables, menus and dialogs for programs that
 open a window. It is written in OMG, draws with
 [`tools/draw`](../draw/README.md), and needs nothing else: no C, no
 system library. A window looks the same on every system, in a light and
-a dark theme and at any scale, and all of it can be used from the
-keyboard.
+a dark theme, both also with high contrast, and at any scale. All of it
+can be used from the keyboard, and on OMG's desktop a
+[screen reader](../desktop/reader/README.md) reads it aloud.
 
 To see everything it has:
 
 ```sh
 bin/omg --build tools/ui/gallery/gallery.omg gallery && ./gallery
 OMG_SCALE=2 OMG_THEME=dark ./gallery
+OMG_THEME=strong-light ./gallery         # or strong-dark
 ```
 
 ## A first window
@@ -118,7 +120,8 @@ each class.
 - `win.shortcut("Ctrl+F", fn)` for keys that are in no menu.
 - `win.restyle(scale, theme)` changes the scale and the theme of the
   whole program at once. `ui.use_wishes()` takes them from `OMG_SCALE` and
-  `OMG_THEME` before the window is made.
+  `OMG_THEME` before the window is made, and on OMG's desktop from the
+  settings while the program runs.
 - `win.copy(text)` and `win.paste()` are the clipboard.
 - `win.set_focus(widget)` gives the keyboard to a widget.
 - `win.may_close := proc() { ... }` is asked when the user closes the
@@ -147,7 +150,7 @@ user is offered to end it.
 | arrows, Home, End, Page Up, Page Down | choose in a list, a table, tabs, a slider, a menu |
 | letters | in a list or a menu, to the next row that starts with them, one letter or several |
 | F10, or Alt with the first letter of a menu | to the menu bar |
-| Shift+F10 | the menu of the right mouse button |
+| Shift+F10, or the key with the menu | the menu of the right mouse button |
 | Ctrl+Page Up, Ctrl+Page Down | turn the pages of `Tabs` |
 | Escape | closes the menu or the dialog |
 | Ctrl+C, X, V, A, Z, Y | in text, as everywhere |
@@ -185,10 +188,32 @@ mouse and the keys. Compare widgets by `id`, never with `==`, which
 would compare all that is in them. A class can hold the names `x`, `y`,
 `w` and `h` only for its place, which `put()` sets.
 
-`role`, `name`, `value()` and `states()` are what a screen reader would
-say, with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
-`win.outline()` gives them as text for the whole window. Nothing passes
-them on to a screen reader yet; the tests read them.
+A widget that draws shades and lines of its own takes its colours from
+`ui.color` and draws lines around what is selected when `theme.now.strong`
+is true, because a shade alone says little there. `shade()` in `core.omg`
+does both.
+
+### For who does not see it
+
+`role`, `name`, `value()` and `states()` are what a screen reader says,
+with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
+`win.outline()` gives them as text for the whole window, which is what
+the tests read. Everything that can be used needs a `name`, also a button
+that shows nothing but an icon. For more there is:
+
+| | |
+| --- | --- |
+| `parts()` | the rows, items or pages in a widget, each with its `role`, `name`, `states` and `rect` |
+| `here()` | which of them the arrow keys have come to; found through the states unless the class says otherwise |
+| `reading()` | for a text: the line with the caret, where in it that is, and what is selected |
+| `spot()` | the rectangle that the magnifier follows |
+| `leads` | a list that the arrow keys go through while this widget has the keyboard, as below a field to search in; what is chosen there is said |
+| `quiet` | true for what changes by itself, like a clock: said only when somebody asks |
+| `role: "status"`, `role: "alert"` | a label that tells the user something: it is said when it changes, at the next pause or at once |
+| `news` | what of that is said by itself, if not all: `"Saved"`, but not the number of the line, which changes with every key |
+
+[`access.omg`](access.omg) makes of these what the reader is told, and
+says how a program without the toolkit can tell the same.
 
 ## Testing a program
 
@@ -270,6 +295,7 @@ again. [`drag.omg`](drag.omg) says the rest.
 | [`controls.omg`](controls.omg), [`icons.omg`](icons.omg) | labels, buttons, sliders, tabs; icons drawn from lines |
 | [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
 | [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
+| [`access.omg`](access.omg) | what a screen reader is told |
 | [`drag.omg`](drag.omg), [`xdnd.omg`](xdnd.omg) | what is dragged from one widget to another, and from one program to another |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
 | [`files.omg`](files.omg) | a table that shows a folder; asking for a file |

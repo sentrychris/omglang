@@ -107,8 +107,9 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 3,350 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `browser.omg` | 3,400 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `reach.omg` | 300 | A page without a mouse: the order of Tab, and where a text stands. |
+| `aloud.omg` | 310 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is. |
 | `url.omg` | 410 | Addresses: taking them apart, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 830 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `tls.omg` | 860 | TLS 1.3 and 1.2, the client's side. |
