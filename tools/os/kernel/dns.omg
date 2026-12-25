@@ -1,0 +1,390 @@
+# tools/os/kernel/dns.omg
+#
+# Finding the address behind a name (RFC 1035), by asking the DNS server that
+# DHCP named. Asks over UDP, and over TCP when the answer says that it was cut
+# off. Remembers a few answers for as long as they are good.
+#
+# Whoever can guess a question could answer it in place of the server. So every
+# question has a random number and comes from a random port, and only an answer
+# to exactly that question, from the server's address, counts.
+
+alloc NET_ENOENT        := -2              # there is no such name
+alloc NET_EPROTO        := -71             # the server cannot tell, or makes no sense
+
+alloc DNS_PORT          := 53
+alloc DNS_NAME          := 256             # a name as it is in a packet, at most 255
+alloc DNS_MSG           := 4096
+alloc DNS_HDR           := 12
+alloc DNS_TRIES         := 4
+alloc DNS_CNAMES        := 8
+
+# What one lookup works with, in one block.
+alloc DW_NAME           := 0               # what we ask for
+alloc DW_TARGET         := 256             # what its aliases lead to so far
+alloc DW_OWNER          := 512
+alloc DW_QUERY          := 768             # two bytes of length for TCP, the question
+alloc DW_MSG            := 1152
+alloc DW_FROM           := 5248
+alloc DW_SIZE           := 5264
+
+alloc DNS_CACHE         := 16
+alloc DC_STRIDE         := 280             # name, address, when it ends
+alloc DC_IP             := 256
+alloc DC_UNTIL          := 264
+alloc dns_cache         := 0
+
+# === Names ==================================================================
+
+# "www.example.com" as a packet has it: every part after its length, then 0,
+# in small letters. Returns the length, or 0 when it is not a name.
+proc dns_encode(cstr, out) {
+    alloc at := 0
+    loop 1 {
+        alloc n := 0
+        loop 1 {
+            alloc ch := __peek8(cstr)
+            if ch == 0 or ch == 46 {
+                break
+            }
+            if ch >= 65 and ch <= 90 {
+                ch += 32
+            }
+            if ch <= 32 or ch >= 127 or n >= 63 or at + n + 3 > 255 {
+                return 0
+            }
+            __poke8(out + at + 1 + n, ch)
+            n += 1
+            cstr += 1
+        }
+        if n == 0 {
+            return 0
+        }
+        __poke8(out + at, n)
+        at += 1 + n
+        if __peek8(cstr) == 46 {
+            cstr += 1                       # "example.com." is fine too
+        }
+        if __peek8(cstr) == 0 {
+            __poke8(out + at, 0)
+            return at + 1
+        }
+    }
+    return 0
+}
+
+# Copy the name at offset `at` of the message, which may go on elsewhere in it.
+# Returns the offset behind it, or -1 when it is broken.
+proc dns_read_name(msg, len, at, out) {
+    alloc after := -1
+    alloc n := 0
+    alloc low := at                         # may only jump back, so it ends
+    loop at < len {
+        alloc c := __peek8(msg + at)
+        if c == 0 {
+            __poke8(out + n, 0)
+            if after < 0 {
+                after := at + 1
+            }
+            return after
+        }
+        if (c & 0xC0) == 0xC0 {
+            if at + 1 >= len {
+                return -1
+            }
+            alloc to := ((c & 0x3F) << 8) | __peek8(msg + at + 1)
+            if after < 0 {
+                after := at + 2
+            }
+            if to >= low {
+                return -1
+            }
+            low := to
+            at := to
+            continue
+        }
+        if c > 63 or at + 1 + c > len or n + c + 2 > 255 {
+            return -1
+        }
+        __poke8(out + n, c)
+        alloc i := 1
+        loop i <= c {
+            alloc ch := __peek8(msg + at + i)
+            if ch >= 65 and ch <= 90 {
+                ch += 32
+            }
+            __poke8(out + n + i, ch)
+            i += 1
+        }
+        n += 1 + c
+        at += 1 + c
+    }
+    return -1
+}
+
+proc dns_same(a, b) {
+    alloc i := 0
+    loop 1 {
+        alloc n := __peek8(a + i)
+        if __peek8(b + i) != n {
+            return 0
+        }
+        if n == 0 {
+            return 1
+        }
+        if __memcmp(a + i, b + i, n + 1) != 0 {
+            return 0
+        }
+        i += n + 1
+    }
+    return 0
+}
+
+# === What It Remembers ======================================================
+
+proc dns_cache_find(name) {
+    alloc r := 0
+    net_acquire()
+    if dns_cache != 0 {
+        alloc i := 0
+        loop i < DNS_CACHE {
+            alloc e := dns_cache + i * DC_STRIDE
+            if __peek64(e + DC_UNTIL) > pit_ticks {
+                if dns_same(e, name) != 0 {
+                    r := __peek64(e + DC_IP)
+                }
+            }
+            i += 1
+        }
+    }
+    net_release()
+    return r
+}
+
+proc dns_cache_add(name, ip, seconds) {
+    if seconds <= 0 {
+        return 0
+    }
+    net_acquire()
+    if dns_cache == 0 {
+        dns_cache := kcalloc(DNS_CACHE * DC_STRIDE)
+    }
+    if dns_cache != 0 {
+        alloc e := dns_cache
+        alloc i := 1
+        loop i < DNS_CACHE {
+            alloc c := dns_cache + i * DC_STRIDE
+            if __peek64(c + DC_UNTIL) < __peek64(e + DC_UNTIL) {
+                e := c
+            }
+            i += 1
+        }
+        __memcpy(e, name, DNS_NAME)
+        __poke64(e + DC_IP, ip)
+        __poke64(e + DC_UNTIL, pit_ticks + min2(seconds, 86400) * pit_hz)
+    }
+    net_release()
+    return 0
+}
+
+# Another network has other servers, which may know other names.
+proc dns_forget() {
+    if dns_cache != 0 {
+        __memset(dns_cache, 0, DNS_CACHE * DC_STRIDE)
+    }
+    return 0
+}
+
+# === One Answer =============================================================
+
+# Look for the address in an answer of `len` bytes. Returns it, 0 when this is
+# no answer to our question, 1 when it was cut off, or an error.
+proc dns_read_answer(w, len) {
+    alloc msg := w + DW_MSG
+    alloc q := w + DW_QUERY + 2
+    if len < DNS_HDR or __peek16(msg) != __peek16(q) or (__peek8(msg + 2) & 0xF8) != 0x80 {
+        return 0
+    }
+    # Exactly one question, and it has to be ours.
+    if get_be16(msg + 4) != 1 {
+        return 0
+    }
+    alloc at := dns_read_name(msg, len, DNS_HDR, w + DW_OWNER)
+    if at < 0 or at + 4 > len or dns_same(w + DW_OWNER, w + DW_NAME) == 0 or get_be32(msg + at) != 0x00010001 {
+        return 0
+    }
+    at += 4
+    if (__peek8(msg + 2) & 2) != 0 {
+        return 1
+    }
+    alloc rcode := __peek8(msg + 3) & 15
+    if rcode == 3 {
+        return NET_ENOENT
+    }
+    if rcode != 0 {
+        return NET_EPROTO
+    }
+
+    # An address of the name, or of what it is an alias for. The records may
+    # come in any order, so look again after every alias.
+    __memcpy(w + DW_TARGET, w + DW_NAME, DNS_NAME)
+    alloc ttl := 0x7FFFFFFF
+    alloc hops := 0
+    alloc first := at
+    loop hops <= DNS_CNAMES {
+        alloc moved := 0
+        alloc left := get_be16(msg + 6)
+        at := first
+        loop left > 0 and moved == 0 {
+            at := dns_read_name(msg, len, at, w + DW_OWNER)
+            if at < 0 or at + 10 > len {
+                return NET_EPROTO
+            }
+            alloc type := get_be32(msg + at)        # and class
+            alloc life := get_be32(msg + at + 4)
+            alloc n := get_be16(msg + at + 8)
+            at += 10
+            if at + n > len {
+                return NET_EPROTO
+            }
+            if life >= 0x80000000 {
+                life := 0
+            }
+            if dns_same(w + DW_OWNER, w + DW_TARGET) != 0 {
+                if type == 0x00010001 and n == 4 {
+                    alloc ip := get_be32(msg + at)
+                    if ip == 0 {
+                        return NET_ENOENT
+                    }
+                    dns_cache_add(w + DW_NAME, ip, min2(ttl, life))
+                    return ip
+                }
+                if type == 0x00050001 {
+                    if dns_read_name(msg, len, at, w + DW_TARGET) < 0 {
+                        return NET_EPROTO
+                    }
+                    ttl := min2(ttl, life)
+                    moved := 1
+                }
+            }
+            at += n
+            left -= 1
+        }
+        if moved == 0 {
+            return NET_ENOENT               # the name is there, but no address
+        }
+        hops += 1
+    }
+    return NET_EPROTO
+}
+
+# === Asking =================================================================
+
+# Ask again over TCP, where an answer can be as long as it has to be.
+proc dns_ask_tcp(w, server, qlen) {
+    alloc sk := stream_open()
+    if sk < 0 {
+        return sk
+    }
+    alloc r := stream_connect(sk, server, DNS_PORT, 300)
+    if r == 0 {
+        put_be16(w + DW_QUERY, qlen)
+        stream_send(sk, w + DW_QUERY, qlen + 2, 0)
+        alloc got := 0
+        alloc want := 2
+        alloc until := pit_ticks + 500
+        loop got < want and pit_ticks < until {
+            alloc n := stream_recv(sk, w + DW_MSG + got, want - got, until - pit_ticks)
+            if n <= 0 {
+                break
+            }
+            got += n
+            if want == 2 and got == 2 {
+                # The length comes first. What it counts goes to the same place.
+                want := get_be16(w + DW_MSG)
+                got := 0
+                if want < DNS_HDR or want > DNS_MSG {
+                    break
+                }
+            }
+        }
+        r := NET_EPROTO
+        if want >= DNS_HDR and got == want {
+            r := dns_read_answer(w, got)
+            if r == 0 or r == 1 {
+                r := NET_EPROTO
+            }
+        }
+    }
+    stream_close(sk)
+    return r
+}
+
+proc dns_ask(w, server, qlen) {
+    alloc sk := udp_open(0)
+    if sk < 0 {
+        return sk
+    }
+    alloc result := 0
+    alloc tries := 0
+    loop result == 0 and tries < DNS_TRIES {
+        alloc r := udp_send(sk, server, DNS_PORT, w + DW_QUERY + 2, qlen)
+        if r < 0 {
+            result := r
+            break
+        }
+        alloc until := pit_ticks + (100 << tries)
+        loop result == 0 and pit_ticks < until {
+            alloc n := udp_recv(sk, w + DW_MSG, DNS_MSG, w + DW_FROM, until - pit_ticks)
+            if n > 0 and __peek64(w + DW_FROM) == server and __peek64(w + DW_FROM + 8) == DNS_PORT {
+                result := dns_read_answer(w, n)
+            }
+        }
+        tries += 1
+    }
+    udp_close(sk)
+    if result == 0 {
+        return NET_ETIMEDOUT
+    }
+    if result == 1 {
+        return dns_ask_tcp(w, server, qlen)
+    }
+    return result
+}
+
+# The address of a name, or of an address that is written out. Waits for up to
+# about 15 seconds. Returns NET_ENOENT when there is no such name, or another
+# error.
+proc dns_lookup(cstr) {
+    alloc ip := parse_ip(cstr)
+    if ip >= 0 {
+        return ip
+    }
+    if cstr_eq_omg(cstr, "localhost") != 0 {
+        return 0x7F000001
+    }
+    alloc w := kcalloc(DW_SIZE)
+    if w == 0 {
+        return NET_ENOMEM
+    }
+    alloc r := NET_ENOENT
+    alloc n := dns_encode(cstr, w + DW_NAME)
+    if n > 0 {
+        r := dns_cache_find(w + DW_NAME)
+        if r == 0 {
+            alloc server := net_dns
+            if net_ip == 0 or server == 0 {
+                r := NET_ENETUNREACH
+            } else {
+                alloc q := w + DW_QUERY + 2
+                put_be16(q, rng_next() & 0xFFFF)
+                put_be16(q + 2, 0x0100)     # "ask others if you do not know"
+                put_be16(q + 4, 1)
+                __memcpy(q + DNS_HDR, w + DW_NAME, n)
+                put_be32(q + DNS_HDR + n, 0x00010001)
+                r := dns_ask(w, server, DNS_HDR + n + 4)
+            }
+        }
+    }
+    kfree(w)
+    return r
+}
