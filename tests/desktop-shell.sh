@@ -18,6 +18,7 @@
 #             points that do not exist
 #   songs     the keys for music are told to the program for them
 #   keyboards two alphabets on one, and digits that need Shift
+#   typing    writing with an input method
 #   crash     the shell is killed and comes back
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
@@ -158,6 +159,7 @@ else
     ds_check wireless "wireless networks, from no adapter to one that is pulled out"
     ds_check songs "the keys for music"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
+    ds_check typing "Korean is written in the launcher, a syllable at a time"
     ds_check keys "all of it without a mouse, and keys one after the other"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
