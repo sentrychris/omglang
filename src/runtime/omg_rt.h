@@ -1564,6 +1564,23 @@ static inline Value omg_or (Value a, Value b) { return omg_bool(omg_truthy(a) ||
 /* Forward declaration. */
 static char *omg_compound_to_bytes(Value v, size_t *out_len);
 
+/* The digits of v and a NUL, into at least 21 bytes. Returns how many
+ * without the NUL. Dicts with Ints for keys ask for this all the time,
+ * and snprintf reads its format each time. */
+static size_t omg_int_text(char *buf, int64_t v) {
+    char room[24];
+    int at = 24;
+    uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    do {
+        room[--at] = (char)('0' + u % 10);
+        u /= 10;
+    } while (u);
+    if (v < 0) room[--at] = '-';
+    memcpy(buf, room + at, (size_t)(24 - at));
+    buf[24 - at] = 0;
+    return (size_t)(24 - at);
+}
+
 /* Stringify any Value, returning both a pointer and exact byte length
  * (preserving embedded NUL bytes in strings and compound values). */
 static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t *out_len) {
@@ -1572,8 +1589,7 @@ static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t
             *out_len = v.v.s->len;
             return v.v.s->data;
         case OMG_INT: {
-            int n = snprintf(buf, bufsize, "%lld", (long long)v.v.i);
-            *out_len = n > 0 ? (size_t)n : 0;
+            *out_len = omg_int_text(buf, v.v.i);
             return buf;
         }
         case OMG_FLOAT: {
@@ -2904,8 +2920,7 @@ static void omg_out_value(OmgOut *out, Value v) {
     char buf[64];
     switch (v.tag) {
         case OMG_INT:
-            snprintf(buf, sizeof(buf), "%lld", (long long)v.v.i);
-            omg_out_puts(out, buf);
+            omg_out_write(out, buf, omg_int_text(buf, v.v.i));
             break;
         case OMG_FLOAT:   omg_out_puts(out, omg_float_format(v.v.f, buf, sizeof(buf))); break;
         case OMG_STR:     omg_out_write(out, v.v.s->data, v.v.s->len); break;
