@@ -1,0 +1,602 @@
+;;;omg
+
+# tools/browser/saving.omg
+#
+# Files from the web that go to the disk: which ones do, what they are
+# called there, and writing them piece by piece while the page stays usable.
+#
+# A server says what a file is called, and may say anything. What comes out
+# of name_for() is one name in one folder, that shows how it ends, and that
+# no system takes for something else.
+
+import "std/path" as path
+import "util.omg" as u
+import "url.omg" as url
+import "net.omg" as net
+import "../lib/utf8.omg" as utf8
+import "../lib/keep.omg" as keep
+import "../apps/files/kinds.omg" as kinds
+import "../apps/files/sys.omg" as sys
+import "../apps/files/opener.omg" as opener
+
+alloc TURN := 20                     # ms for writing before the window has its turn again
+alloc QUIET := 60000                 # ms without a word from the server that are too many
+alloc SPARE := 100000000             # bytes that are left free on the disk
+alloc LONGEST := 180                 # bytes of a name
+
+alloc list := []                     # what this window has saved, or is about to
+alloc folder := ""
+
+# --- which ones ---------------------------------------------------------------------------
+
+alloc SHOWN := ["", "text/html", "application/xhtml+xml", "application/json", "application/xml", "application/javascript", "image/png", "image/x-png", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif"]
+# Text that is for other programs.
+alloc OTHERS := ["text/csv", "text/tab-separated-values", "text/calendar", "text/vcard", "text/x-vcard", "text/rtf", "text/richtext"]
+
+proc is_shown(type) {
+    return type in SHOWN or (u.starts_with(type, "text/") and not (type in OTHERS)) or u.ends_with(type, "+json") or (u.ends_with(type, "+xml") and not u.starts_with(type, "image/"))
+}
+
+# The type that an answer says it has, without what follows it.
+proc type_in(headers) {
+    return has_key(headers, "content-type") ? u.lower(u.trim(u.split(headers["content-type"], ";")[0])) : ""
+}
+
+# Is this answer to be saved, and not shown?
+proc is_for_disk(status, headers) {
+    if status < 200 or status > 299 or status == 204 or status == 205 {
+        return false
+    }
+    return not is_shown(type_in(headers)) or disposition(headers).attached
+}
+
+# What stands there as text but is none: a server that does not know a type
+# calls it text.
+proc is_binary(headers, body) {
+    if not (type_in(headers) in ["", "text/plain"]) or has_key(headers, "x-content-type-options") {
+        return false
+    }
+    if length(body) > 1 and (body[0] == 0xFE and body[1] == 0xFF or body[0] == 0xFF and body[1] == 0xFE) {
+        return false                 # UTF-16
+    }
+    for b in body[:512] {
+        if b < 32 and (b < 9 or b == 11 or b > 13 and b != 27) {
+            return true
+        }
+    }
+    return false
+}
+
+# --- names --------------------------------------------------------------------------------
+
+# What "Content-Disposition" says: {attached, name}.
+proc disposition(headers) {
+    alloc out := {attached: false, name: ""}
+    if not has_key(headers, "content-disposition") {
+        return out
+    }
+    alloc parts := fields(headers["content-disposition"])
+    out.attached := length(parts) > 0 and not (u.lower(parts[0][0]) in ["inline", ""]) and parts[0][1] == none
+    alloc plain := none
+    alloc better := none
+    for [name, value] in parts {
+        if value != none and u.lower(name) == "filename" {
+            # many servers write "my%20file.txt", which the standard does not know
+            alloc meant := bytes_to_string(url.unescape_bytes(value))
+            plain := plain ?? (utf8.encode(utf8.cps(meant)) == meant ? meant : value)
+        } elif value != none and u.lower(name) == "filename*" {
+            better := better ?? extended(value)
+        }
+    }
+    out.name := better ?? plain ?? ""
+    return out
+}
+
+# [name, value] for each part of a header such as `a; b=1; c="2; 3"`, with none
+# for a part that has no value.
+proc fields(text) {
+    alloc out := []
+    alloc cps := utf8.cps(text)
+    alloc i := 0
+    loop i < length(cps) {
+        alloc word := []
+        alloc name := none
+        alloc quoted := false
+        loop i < length(cps) and cps[i] != 59 {
+            if cps[i] == 61 and name == none {
+                name := u.trim(utf8.encode(word))
+                word := []
+            } elif cps[i] == 34 and name != none and u.trim(utf8.encode(word)) == "" {
+                quoted := true
+                word := []
+                i += 1
+                loop i < length(cps) and cps[i] != 34 {
+                    if cps[i] == 92 and i + 1 < length(cps) {
+                        i += 1
+                    }
+                    append(word, cps[i])
+                    i += 1
+                }
+                # what stands after it does not count
+                loop i + 1 < length(cps) and cps[i + 1] != 59 {
+                    i += 1
+                }
+            } else {
+                append(word, cps[i])
+            }
+            i += 1
+        }
+        i += 1
+        alloc value := utf8.encode(word)
+        append(out, name == none ? [u.trim(value), none] : [name, quoted ? value : u.trim(value)])
+    }
+    return out
+}
+
+# UTF-8''na%C3%AFve.txt, or none.
+proc extended(value) {
+    alloc parts := u.split(value, "'")
+    if length(parts) != 3 {
+        return none
+    }
+    alloc bytes := url.unescape_bytes(parts[2])
+    if u.lower(parts[0]) == "utf-8" {
+        return bytes_to_string(bytes)
+    }
+    return u.lower(parts[0]) == "iso-8859-1" ? utf8.encode([b for b in bytes]) : none
+}
+
+# Names that Windows keeps for devices, whatever stands after the dot.
+alloc DEVICES := ["con", "prn", "aux", "nul", "conin$", "conout$", *[f"com{n}" for n in 0..10], *[f"lpt{n}" for n in 0..10]]
+# What a system acts on as soon as it lies in a folder, or shows as something
+# that it is not.
+alloc MAGIC := ["lnk", "url", "scf", "local", "desktop", "library-ms", "searchconnector-ms", "settingcontent-ms", "website", "webloc", "directory"]
+
+# Is this a character that would not be seen, or change how others are read?
+proc is_hidden(c) {
+    return c < 32 or (c >= 127 and c < 160) or c == 0xAD or c == 0x61C or c == 0x180E or (c >= 0x200B and c <= 0x200F) or (c >= 0x2028 and c <= 0x202E) or (c >= 0x2060 and c <= 0x206F) or c == 0xFEFF or c == 0xFFFD or (c >= 0xFFF9 and c <= 0xFFFB) or (c >= 0xE0000 and c <= 0xE0FFF)
+}
+
+# One name in a folder, whatever this says; "" when nothing is left of it.
+proc clean(name) {
+    alloc cps := utf8.cps(name)
+    alloc from := 0
+    for i in 0..length(cps) {
+        from := cps[i] == 47 or cps[i] == 92 ? i + 1 : from
+    }
+    alloc out := []
+    for c in cps[from:] {
+        append(out, is_hidden(c) or c in [34, 42, 58, 60, 62, 63, 124] ? 95 : (c == 0xA0 or c == 0x3000 or (c >= 0x2000 and c <= 0x200A) ? 32 : c))
+    }
+    # no dot in front, which hides it, and none at the end, which Windows drops
+    alloc first := 0
+    alloc end := length(out)
+    loop first < end and out[first] in [32, 46] {
+        first += 1
+    }
+    loop end > first and out[end - 1] in [32, 46] {
+        end -= 1
+    }
+    # one that begins with "-" is an option for many commands
+    if first < end and out[first] == 45 {
+        out[first] := 95
+        first += end - first == 1 ? 1 : 0
+    }
+    return utf8.encode(out[first:end])
+}
+
+# What a name has to be in the end, whoever has put it together: not too long,
+# no device, and nothing that a system acts on.
+proc made_safe(name) {
+    name := shortened(name)
+    loop u.ends_with(name, ".") or u.ends_with(name, " ") {
+        name := name[:length(name) - 1]
+    }
+    if u.lower(u.trim(u.split(name, ".")[0])) in DEVICES {
+        name := "_" + name
+    }
+    alloc parts := u.split(u.lower(name), ".")
+    if length(parts) > 1 and parts[length(parts) - 1] in MAGIC or u.lower(name) == "desktop.ini" {
+        name += ".download"
+    }
+    return name
+}
+
+# Not too long for a disk, with the ending that it has.
+proc shortened(name) {
+    if length(string_bytes(name)) <= LONGEST {
+        return name
+    }
+    alloc parts := sys.stem(name)
+    if length(string_bytes(parts[1])) > 20 {
+        parts := [name, ""]
+    }
+    alloc room := LONGEST - length(string_bytes(parts[1]))
+    alloc cps := utf8.cps(parts[0])
+    loop length(string_bytes(utf8.encode(cps))) > room {
+        list_pop(cps)
+    }
+    return u.trim(utf8.encode(cps)) + parts[1]
+}
+
+# What a file is called: as its server says, else as the page does (`wish`),
+# else as its address ends. One that asks for something says little about what
+# comes, as in "get.php?id=1": there the type decides on the ending.
+proc name_for(headers, wish, address) { return made_safe(chosen(headers, wish, address)) }
+
+proc chosen(headers, wish, address) {
+    alloc name := clean(disposition(headers).name)
+    if name != "" {
+        return name
+    }
+    alloc type := type_in(headers)
+    name := clean(wish)
+    if name != "" {
+        return sys.stem(name)[1] == "" ? name + ending_of(type) : name
+    }
+    alloc p := url.parse(address)
+    alloc asks := false              # for something, and names no file
+    if p != false and p.scheme in ["http", "https"] {
+        asks := p.query != ""
+        alloc parts := u.split(p.path, "/")
+        name := clean(bytes_to_string(url.unescape_bytes(parts[length(parts) - 1])))
+    }
+    if name == "" {
+        return "download" + ending_of(type)
+    }
+    if not asks and sys.stem(name)[1] != "" {
+        return name
+    }
+    alloc row := kinds.row_of(name)
+    return ending_of(type) == "" or (row != none and is_type(row, type)) ? name : sys.stem(name)[0] + ending_of(type)
+}
+
+# A page that the user saves is called after its title, which is no name of a
+# file: "AC/DC", "Version 2.0", "example.com".
+proc for_title(title) {
+    alloc name := u.trim(u.replace(u.replace(title, "/", "-"), "\\", "-"))
+    return name == "" ? "" : name + ".html"
+}
+
+proc is_type(row, type) { return row[0] == type or (has_key(kinds.SAME, row[0]) and type in kinds.SAME[row[0]]) }
+
+# ".pdf" for "application/pdf", "" when it says nothing.
+proc ending_of(type) {
+    for row in kinds.LIST {
+        if is_type(row, type) {
+            return "." + u.split(row[3], " ")[0]
+        }
+    }
+    return ""
+}
+
+# --- the folder ---------------------------------------------------------------------------
+
+proc set_folder(place) { folder := place }
+proc where() { return folder }
+
+# Where files go when nobody says otherwise; "" when there is no such place.
+proc usual() {
+    alloc home := env_get("USERPROFILE") ?? ""
+    if sys.windows[0] {
+        return home == "" ? "" : path.normalize(home) + "/Downloads"
+    }
+    home := env_get("HOME") ?? ""
+    if not u.starts_with(home, "/") {
+        return ""
+    }
+    alloc config := env_get("XDG_CONFIG_HOME") ?? ""
+    config := (u.starts_with(config, "/") ? config : home + "/.config") + "/user-dirs.dirs"
+    if file_exists(config) {
+        try {
+            for line in u.split(read_file(config), "\n") {
+                line := u.trim(line)
+                if u.starts_with(line, "XDG_DOWNLOAD_DIR=\"") and u.ends_with(line, "\"") {
+                    alloc place := u.replace(line[18:length(line) - 1], "$HOME", home)
+                    if u.starts_with(place, "/") and place != home + "/" {
+                        return sys.typed(place, "/", home)
+                    }
+                }
+            }
+        } except e { }               # then the usual one
+    }
+    return (home == "/" ? "" : home) + "/Downloads"
+}
+
+# --- saving -------------------------------------------------------------------------------
+
+# One file on its way. `state` is "runs", "done", "failed" (`why`) or "stopped".
+class Download {
+    proc init(name, address, headers) {
+        self.id := f"{time_ms()}-{keep.random_name()[:8]}"
+        self.name := name
+        self.address := address
+        self.headers := headers
+        self.rest := none
+        self.size := -1
+        self.got := 0
+        self.state := "runs"
+        self.why := ""
+        self.path := ""              # where it is, when it is all there
+        self.part := ""              # and before that
+        self.file := none
+        self.pieces := none          # what came packed is written when it is all there
+        self.since := time_ms()
+        self.heard := self.since     # when something last happened
+        self.put_away := false       # the user has seen how it ended
+        self.noted := false          # and so has what the browser remembers
+    }
+
+    # Save what comes from `rest` (see net.Rest), or when that is none, `bytes`.
+    proc begin(rest, bytes) {
+        self.rest := rest
+        self.size := rest == none ? length(bytes) : rest.size
+        try {
+            if folder == "" {
+                raise("there is no folder for it")
+            }
+            make_dir(folder)
+            if disk_space(folder).free < u.max(self.size, 0) + SPARE {
+                raise("there is not enough room on the disk")
+            }
+            self.part := f"{folder}/{self.name}.{keep.random_name()[:8]}.part"
+            self.file := file_open(self.part, "wb")
+            if self.is_packed() {
+                self.pieces := {b: to_bytes([]), n: 0}
+                self.size := -1
+            }
+            if rest == none {
+                self.write(bytes)
+                self.finish()
+            }
+        } except e {
+            self.fail(sys.told(e))
+        }
+    }
+
+    # A server that packs a file for the way says so. One that is packed for
+    # good, such as "a.tar.gz", stays like that, though some servers say the
+    # same about it.
+    proc is_packed() {
+        alloc h := self.headers
+        if self.rest == none or not has_key(h, "content-encoding") or u.lower(u.trim(h["content-encoding"])) in ["", "identity"] {
+            return false
+        }
+        return not (type_in(h) in ["application/gzip", "application/x-gzip", "application/x-compressed-tar"]) and not (kinds.ending(self.name) in ["gz", "tgz", "tar.gz"])
+    }
+
+    proc write(bytes) {
+        file_write(self.file, bytes)
+        self.got += length(bytes)
+    }
+
+    # Take what has come. True when there was something.
+    proc step(now) {
+        if self.state != "runs" {
+            return false
+        }
+        try {
+            alloc piece := self.rest.take()
+            if piece != none {
+                self.heard := now
+                if self.pieces == none {
+                    alloc before := self.got
+                    self.write(piece)
+                    if before // 16000000 != self.got // 16000000 and disk_space(folder).free < SPARE {
+                        raise("there is not enough room on the disk")
+                    }
+                } elif self.pieces.n + length(piece) > net.MOST_BODY {
+                    raise("it is packed, and too large for that")
+                } else {
+                    net.add_piece(self.pieces, piece)
+                    self.got := self.pieces.n
+                }
+            }
+            if self.rest.err != "" {
+                raise(self.rest.err)
+            }
+            if self.rest.done {
+                if self.pieces != none {
+                    alloc plain := net.unpacked({headers: self.headers, body: self.pieces.b[:self.pieces.n]})
+                    if type_of(plain) != 5 {
+                        raise(plain)
+                    }
+                    self.pieces := none
+                    self.got := 0
+                    self.write(plain)
+                }
+                self.finish()
+                return true
+            }
+            if now - self.heard > QUIET {
+                raise("the server stopped sending")
+            }
+            if now < self.heard {
+                self.heard := now    # the clock was set back
+            }
+            return piece != none
+        } except e {
+            self.fail(sys.told(e))
+            return true
+        }
+    }
+
+    proc finish() {
+        file_close(self.file)
+        self.file := none
+        alloc to := self.claimed()
+        try {
+            file_rename(self.part, to)
+        } except e {
+            if sys.look(to).kind == "link" {
+                file_remove(to)      # our own, see claimed()
+            }
+            raise(sys.raw(e))
+        }
+        self.part := ""
+        self.path := to
+        self.name := sys.leaf(to)
+        self.size := self.got
+        self.heard := time_ms()
+        self.state := "done"
+        self.let_go()
+        if sys.windows[0] {
+            # so that Windows asks before it runs a program from the web
+            try {
+                alloc mark := file_open(to + ":Zone.Identifier", "w")
+                file_write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n")
+                file_close(mark)
+            } except e { }           # a disk that has no room for such notes
+        }
+    }
+
+    # A free name. Another window may look for the same one right now, so a link
+    # is put there first: only one can make it, and the file takes its place.
+    proc claimed() {
+        loop true {
+            alloc to := sys.free_path(folder, self.name)
+            try {
+                make_link(sys.leaf(self.part), to)
+                return to
+            } except e {
+                if not sys.there(to) {
+                    return to        # a disk without links
+                }
+            }
+        }
+    }
+
+    proc fail(why) {
+        self.state := why == "" ? "stopped" : "failed"
+        self.why := why
+        self.put_away := why == ""
+        self.let_go()
+        if self.file != none {
+            try { file_close(self.file) } except e { }
+            self.file := none
+        }
+        if self.part != "" {
+            try { file_remove(self.part) } except e { }
+            self.part := ""
+        }
+    }
+
+    # The user does not want it any more.
+    proc stop() {
+        if self.state == "runs" {
+            self.fail("")
+        }
+    }
+
+    proc let_go() {
+        if self.rest != none {
+            self.rest.close()
+            self.rest := none
+        }
+        self.pieces := none
+    }
+
+    # "2.1 of 40 MB", for the user.
+    proc progress() {
+        if self.state == "failed" {
+            return f"Not saved: {self.why}"
+        }
+        if self.state == "stopped" {
+            return "Stopped"
+        }
+        return self.state == "runs" and self.size > 0 ? f"{amount(self.got)} of {amount(self.size)}" : amount(self.got)
+    }
+}
+
+proc amount(n) {
+    if n < 1000 {
+        return n == 1 ? "1 byte" : f"{n} bytes"
+    }
+    alloc units := ["KB", "MB", "GB", "TB"]
+    alloc i := 0
+    alloc tenths := n // 100
+    loop tenths >= 10000 and i < 3 {
+        tenths := tenths // 1000
+        i += 1
+    }
+    return tenths < 100 ? f"{tenths // 10}.{tenths % 10} {units[i]}" : f"{tenths // 10} {units[i]}"
+}
+
+# Save what an answer has, or `bytes`.
+proc save(name, address, headers, rest, bytes) {
+    alloc d := Download(name, address, headers)
+    append(list, d)
+    d.begin(rest, bytes)
+    return d
+}
+
+# Something that was to be saved is not there.
+proc failed(name, address, why) {
+    alloc d := Download(name, address, {})
+    append(list, d)
+    d.fail(why)
+}
+
+proc running() { return [d for d in list if d.state == "runs"] }
+
+# Go on with all that are under way, for a little while. True when there was
+# something to do.
+proc step() {
+    alloc began := time_ms()
+    alloc any := false
+    alloc now := began
+    loop true {
+        alloc some := false
+        for d in list {
+            some := d.step(now) or some
+        }
+        any := any or some
+        now := time_ms()
+        if some == false or now - began >= TURN or now < began {
+            return any
+        }
+    }
+}
+
+# The browser ends: nothing half stays behind.
+proc end() {
+    for d in list {
+        d.stop()
+    }
+}
+
+# --- opening them -------------------------------------------------------------------------
+
+# What can be opened from here. Nothing in it that a system would run: that is
+# for the user to do, in the folder.
+alloc OPENED := ["text/plain", "text/markdown", "text/html", "text/css", "text/csv", "application/json", "application/pdf", "application/zip"]
+
+proc can_open(file) {
+    alloc row := kinds.row_of(sys.leaf(file))
+    if row == none {
+        return false
+    }
+    alloc type := row[0]
+    return type in OPENED or u.starts_with(type, "image/") or u.starts_with(type, "audio/") or u.starts_with(type, "video/") or u.starts_with(type, "application/vnd.o")
+}
+
+# Open a file, or a folder, with the program that the user has for it. Says
+# what was started: nothing when there is none.
+proc open(place, type) {
+    alloc o := opener.usual()
+    try {
+        alloc programs := o.programs(type)
+        if length(programs) > 0 {
+            o.open_with(programs[0], [place], sys.parent(place))
+        } else {
+            alloc argv := opener.by_system(place)
+            if argv == none {
+                return []
+            }
+            o.start(argv, sys.parent(place), argv[0])
+        }
+    } except e {
+        return []
+    }
+    return [each.process for each in o.running]
+}

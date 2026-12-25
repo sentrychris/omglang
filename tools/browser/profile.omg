@@ -7,8 +7,12 @@
 # where the user has been. All of it is in one folder that only its owner
 # can read, in stores (../lib/keep.omg) that several running browsers share:
 #
-#   cookies.*          cookies that say for how long
+#   cookies.*          cookies
+#   windows.*          which windows are open: when the last one is closed,
+#                      the cookies go that do not say for how long
 #   https.*            see https.omg
+#   bookmarks.*        {address, title}
+#   downloads.*        files that were saved: {name, path, address, size, state, why}
 #   visits.*           {address, title, count}, by a sum of the address: what
 #                      was forgotten is mentioned for a while, and should not
 #                      say what it was
@@ -38,7 +42,14 @@ alloc OWN_ROOM := 52428800           # and for those of one owner
 alloc dir := ""
 alloc jar := none
 alloc secure := none
-alloc visits := none                 # opened when it is first needed
+alloc windows := none
+alloc me := ""                       # what this window is called there,
+alloc seen := 0                      # and when it last said that it is open
+alloc BEAT := 300000                 # it does so again after so many ms,
+alloc SILENT := 900000               # and is taken for gone when it has not for so many
+alloc visits := none                 # opened when it is first needed,
+alloc files_saved := none            # and these as well
+alloc marks := none
 alloc fresh := 0                     # addresses that came since too_many() has looked
 alloc boxes := {}                    # origin -> store, of the page on show and those that still have to write
 alloc current := ""                  # the origin of the page on show
@@ -77,15 +88,65 @@ proc begin(folder) {
         return none
     }
     secure := keep.Store(dir, "https")
-    cookies.keep_in(jar)
+    windows := keep.Store(dir, "windows")
+    me := keep.random_name()
+    # First look, then say that we are here. Of two that start at the same
+    # time each may end what an earlier browser has left, but if both said so
+    # first neither would.
+    cookies.keep_in(jar, alone())
+    be_seen()
     https.keep_in(secure)
     looked := time_ms()
     tidied := looked
     wiped := jar.wiped
 }
 
+proc be_seen() {
+    seen := time_ms()
+    windows.put(me, seen)
+    windows.save()
+}
+
+# Another window is about to open. It counts from now on, also when this one
+# is closed before the other has begun; that one says when it has.
+proc expect() {
+    if dir == "" {
+        return ""
+    }
+    alloc mark := keep.random_name()
+    windows.put(mark, time_ms())
+    windows.save()
+    return mark
+}
+
+proc has_come(mark) {
+    if dir != "" and mark != "" {
+        windows.drop(mark)
+    }
+}
+
+# Is no other window open? One whose program was stopped by force counts for
+# a while: whoever starts the browser again at once is still logged in.
+proc alone() {
+    windows.gather()
+    alloc now := time_ms()
+    for name in windows.names() {
+        alloc ago := now - windows.get(name)
+        if name == me {
+            continue
+        }
+        if ago < SILENT and ago > -SILENT {
+            return false
+        }
+        if ago > DAY {
+            windows.retire(name)
+        }
+    }
+    return true
+}
+
 proc open_ones() {
-    return [store for store in [jar, secure, visits, *[box for origin, box in boxes]] if store != none]
+    return [store for store in [jar, secure, windows, visits, files_saved, marks, *[box for origin, box in boxes]] if store != none]
 }
 
 # Hear what other running browsers have written, and write what is new. To be
@@ -102,7 +163,7 @@ proc tick(now) {
     https.changed(secure.look())
     if jar.wiped > wiped {
         wiped := jar.wiped
-        cookies.forget_before(wiped)
+        cookies.forget_lost()
         all_gone := true
         for origin, box in boxes {
             box.look()
@@ -110,6 +171,16 @@ proc tick(now) {
     }
     if visits != none {
         visits.look()
+    }
+    if files_saved != none {
+        files_saved.look()
+    }
+    if marks != none {
+        marks.look()
+    }
+    windows.look()
+    if now - seen > BEAT or now < seen or not windows.has(me) {
+        be_seen()
     }
     save()
     for origin in dict_keys(boxes) {
@@ -142,6 +213,13 @@ proc save() {
 }
 
 proc end() {
+    if dir != "" {
+        windows.drop(me)
+        if alone() {
+            cookies.changed(jar.look())   # one that was closed just now may have left some
+            cookies.end_session()
+        }
+    }
     alloc good := save()
     for store in open_ones() {
         store.close()
@@ -424,8 +502,8 @@ proc forget_visit(address) {
     }
 }
 
-# Pages that fit what the user has typed so far, the likeliest first: those
-# that have each word in the address or the title.
+# Pages that fit what the user has typed so far, the likeliest first: visited
+# ones and bookmarks that have each word in the address or the title.
 proc fitting(typed, most) {
     alloc words := u.words(u.lower(typed))
     if length(words) == 0 or not open_visits() {
@@ -433,8 +511,10 @@ proc fitting(typed, most) {
     }
     alloc now := time_ms()
     alloc best := []                 # [points, address, title]
-    for name in visits.names() {
-        alloc about := visits.get(name)
+    open_marks()
+    alloc names := [*visits.names(), *[name for name in marks.names() if not visits.has(name)]]
+    for name in names {
+        alloc about := visits.get(name) ?? {**marks.get(name), count: 0}
         alloc plain := u.lower(about.address)
         alloc title := u.lower(about.title)
         alloc fits := true
@@ -448,7 +528,7 @@ proc fitting(typed, most) {
             continue
         }
         # often and lately; and what begins like that
-        alloc points := about.count * 1000 // (1 + u.max(0, now - visits.time_of(name)) // (3 * DAY))
+        alloc points := about.count * 1000 // (1 + u.max(0, now - visits.time_of(name)) // (3 * DAY)) + (marks.has(name) ? 100000 : 0)
         alloc bare := plain
         for start in ["https://", "http://", "www."] {
             if u.starts_with(bare, start) {
@@ -491,8 +571,117 @@ proc latest(most) {
     return out
 }
 
+# --- files that were saved ------------------------------------------------------------------
+
+alloc SAVED := 300                   # the list is not longer than that
+
+proc open_saved() {
+    if files_saved == none and dir != "" {
+        files_saved := keep.Store(dir, "downloads")
+    }
+    return files_saved != none
+}
+
+proc saved(id, about) {
+    if not open_saved() {
+        return none
+    }
+    files_saved.put(id, about)
+    alloc all := downloads()
+    for each in all[u.min(length(all), SAVED):] {
+        files_saved.retire(each.id)
+    }
+}
+
+# The latest first: what was said about each, and its `id`.
+proc downloads() {
+    if not open_saved() {
+        return []
+    }
+    alloc out := []
+    for id in files_saved.names() {
+        alloc at := length(out)
+        loop at > 0 and files_saved.time_of(out[at - 1].id) < files_saved.time_of(id) {
+            at -= 1
+        }
+        out := [*out[:at], {**files_saved.get(id), id: id}, *out[at:]]
+    }
+    return out
+}
+
+proc forget_download(id) {
+    if open_saved() {
+        files_saved.drop(id)
+        files_saved.rewrite()
+    }
+}
+
+# --- bookmarks ------------------------------------------------------------------------------
+
+proc open_marks() {
+    if marks == none and dir != "" {
+        marks := keep.Store(dir, "bookmarks")
+    }
+    return marks != none
+}
+
+# Can there be a bookmark for this?
+proc may_mark(address) {
+    alloc p := url.parse(address)
+    return dir != "" and p != false and p.scheme in ["http", "https", "file"] and length(address) <= 2000
+}
+
+proc is_marked(address) { return open_marks() and marks.has(name_of(address)) }
+
+proc mark(address, title) {
+    if may_mark(address) and open_marks() {
+        marks.put(name_of(address), {address: address, title: title[:300]})
+    }
+}
+
+proc unmark(address) {
+    if open_marks() {
+        marks.drop(name_of(address))
+    }
+}
+
+# All of them, {address, title, time}, in the order of the alphabet.
+proc bookmarks() {
+    if not open_marks() {
+        return []
+    }
+    alloc by_title := {}
+    for name in marks.names() {
+        alloc about := {**marks.get(name), time: marks.time_of(name)}
+        about.title := u.trim(about.title) == "" ? about.address : about.title
+        by_title[u.lower(about.title) + "\n" + about.address] := about
+    }
+    return [by_title[key] for key in ordered(dict_keys(by_title))]
+}
+
+proc ordered(texts) {
+    if length(texts) < 2 {
+        return texts
+    }
+    alloc half := length(texts) // 2
+    alloc [a, b] := [ordered(texts[:half]), ordered(texts[half:])]
+    alloc out := []
+    alloc [i, j] := [0, 0]
+    loop i < length(a) or j < length(b) {
+        if j == length(b) or (i < length(a) and a[i] <= b[j]) {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}
+
 # Forget everything, here and in the other running browsers, and leave
-# nothing of it on the disk. False when that is not possible yet.
+# nothing of it on the disk. The bookmarks stay: the user has made them to
+# last. False when that is not possible yet.
 proc forget_all() {
     cookies.clear()
     https.clear()
@@ -500,6 +689,7 @@ proc forget_all() {
         return true
     }
     open_visits()
+    open_saved()
     alloc good := true
     alloc all := dir + "/storage"
     if is_dir(all) {
@@ -512,7 +702,7 @@ proc forget_all() {
             box.close()
         }
     }
-    for store in open_ones() {
+    for store in [store for store in open_ones() if store.name != "bookmarks"] {
         good := store.clear() and store.trouble == "" and good
     }
     wiped := jar.wiped
