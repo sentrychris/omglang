@@ -32,6 +32,7 @@ General rules for all of them:
 | `tools/dev/omg-fmt.omg`, `omg-bundle.omg`, `omg-deps.omg` | formatter, import inliner, import tree |
 | `tools/dev/http-bench.omg` | HTTP load generator |
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
+| `tools/lib/big.omg` | whole numbers of any size: `add`, `mul`, `split`, `power`, `text`, `parse`, ... |
 | `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib |
 | `tools/test-all.omg` | runs all 14 tools once, cross-platform on Linux and Windows (cleans up its scratch dir) |
 
@@ -292,17 +293,21 @@ the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
   OMG OS has to offer the same ones: add to that list when you read more.
 - Suite: `tests/run.sh monitor`.
 
-The picture viewer ([`pictures/`](../../tools/apps/pictures/README.md)):
+The picture viewer ([`pictures/`](../../tools/apps/pictures/README.md)) and
+the calculator ([`calculator/`](../../tools/apps/calculator/README.md)):
 
 - Work that takes longer than a frame goes to another process, or the
   window stands still. The picture viewer starts itself again for that
   (`read.serve(args)` comes first in `main()`) and reads the pixels from
   a pipe. A test program that uses it does the same.
+- The calculator's numbers are fractions of `tools/lib/big.omg`. Every
+  result says whether it is exact, and what is shown must never claim
+  more: `=` or `≈`.
 - An error with a sentence for people is raised with `raise("...")`, and
   shown without its kind (`pages.plain`). Any other kind of error that
   reaches the window is a mistake in the program, and the tests treat it
   as one.
-- Suite: `tests/run.sh pictures`.
+- Suites: `tests/run.sh pictures calculator`.
 
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
