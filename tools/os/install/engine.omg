@@ -13,6 +13,9 @@
 #   3  the files      the rest, OMGFS, or LUKS2 with an OMGFS in it when they are
 #                     encrypted (docs/adr/0015-encrypted-disks.md)
 #
+# A disk whose sectors have 4096 bytes starts from UEFI only, and its second partition has
+# 260 MiB: a FAT32 has to have 65,525 clusters, and none is smaller than a sector.
+#
 # The files of the system are in /system/1, and an update goes to /system/2
 # (docs/adr/0012-updates-that-can-be-undone.md). /bin and /usr are links to the
 # one of the two that was started, which the kernel calls /system/now.
@@ -37,6 +40,7 @@ alloc MIB := 1_048_576
 alloc BIOS_FIRST := 2048
 alloc EFI_FIRST := BIOS_FIRST + slots.COUNT
 alloc EFI_COUNT := 131_072
+alloc EFI_LARGE := 532_480              # with large sectors
 alloc FILES_FIRST := EFI_FIRST + EFI_COUNT
 alloc FILES_MOST := fs.MOST_BLOCKS * 8  # sectors, 55 TiB
 alloc SPARE := 32 * MIB                 # room for the first files of the person
@@ -208,17 +212,22 @@ proc settings(name, zone) {
 
 # --- installing ---------------------------------------------------------------------
 
-# How many bytes a disk has to have for this system, and later the next one.
-proc room_needed(system) {
+proc _efi_count(disk) { return table.sector_of(disk) == SECTOR ? EFI_COUNT : EFI_LARGE }
+
+# Where the third partition begins on this disk.
+proc files_first(disk) { return EFI_FIRST + _efi_count(disk) }
+
+# How many bytes such a disk has to have for this system, and later the next one.
+proc room_needed(disk, system) {
     # OMG OS keeps a 64th free, and what is known about the files needs a little.
     alloc files := (2 * total(system, fs.BLOCK) + SPARE) * 64 // 62 + MIB
-    return FILES_FIRST * SECTOR + luks.FIRST + files + MIB
+    return files_first(disk) * SECTOR + luks.FIRST + files + MIB
 }
 
 # "" or why the system cannot be put on this disk.
 proc disk_fault(disk, system) {
     if disk.size <= 0 { return "it does not say how large it is" }
-    if disk.size < room_needed(system) { return "it is too small" }
+    if disk.size < room_needed(disk, system) { return "it is too small" }
     return ""
 }
 
@@ -281,11 +290,11 @@ proc install(disk, system, more, secret, when, say) {
     write(start, boot.choose_bios)
     slots.write_both(disk, start, slots.fresh(1, release_of(system).name))
     slots.fill(disk, start, 1, boot)
-    for [at, b] in _efi_partition(boot, random_bytes(4)) { write(at, b) }
+    for [at, b] in _efi_partition(disk, boot, random_bytes(4)) { write(at, b) }
 
     alloc key := none
     if secret != none {
-        key := luks.make(disk, FILES_FIRST * SECTOR, string_bytes(secret.password), secret.how, {keyboard: secret.keyboard})
+        key := luks.make(disk, files_first(disk) * SECTOR, string_bytes(secret.password), secret.how, {keyboard: secret.keyboard})
     }
     alloc files := files_of(disk, key)
     alloc v := fs.format(files.disk, files.at, _room_at(disk, files.at) // fs.BLOCK, when, random_bytes(24))
@@ -300,7 +309,7 @@ proc install(disk, system, more, secret, when, say) {
     _compare_all(disk, written)
 
     # Now, and not before, it is a disk that something starts from.
-    alloc tables := _tables(sectors, boot)
+    alloc tables := _tables(disk, boot)
     for [at, b] in tables { disk.write(at, b) }
     _compare_all(disk, tables)
     say("Done", all, all)
@@ -310,7 +319,7 @@ proc install(disk, system, more, secret, when, say) {
 # Where the files are, {disk, at}. With a key, none when they are not encrypted, the disk
 # is one that encrypts what is written.
 proc files_of(disk, key) {
-    alloc at := FILES_FIRST * SECTOR
+    alloc at := files_first(disk) * SECTOR
     if key == none { return {disk: disk, at: at} }
     alloc h := luks.read(disk, at)
     at += h.first
@@ -321,22 +330,25 @@ proc files_of(disk, key) {
 proc _open(disk, files) { return fs.open_in(files.disk, files.at, _room_at(disk, files.at)) }
 
 # How many bytes it can have from byte `at` of the disk.
-proc _room_at(disk, at) { return (FILES_FIRST + room(disk.size // SECTOR)) * SECTOR - at }
+proc _room_at(disk, at) { return (files_first(disk) + room(disk)) * SECTOR - at }
 
-proc is_encrypted(disk) { return disk.size > FILES_FIRST * SECTOR + luks.FIRST and luks.is_at(disk, FILES_FIRST * SECTOR) }
+proc is_encrypted(disk) {
+    alloc at := files_first(disk) * SECTOR
+    return disk.size > at + luks.FIRST and luks.is_at(disk, at)
+}
 
 # The key of a disk whose files are encrypted, or none when that is not the password.
 proc unlock(disk, password) {
-    alloc found := recovery.open(luks.read(disk, FILES_FIRST * SECTOR), password)
+    alloc found := recovery.open(luks.read(disk, files_first(disk) * SECTOR), password)
     return found == none ? none : found.key
 }
 
 # Where slot n has its files.
 proc home(slot) { return f"/system/{slot}" }
 
-# Sectors for the files on a disk of `sectors`.
-proc room(sectors) {
-    alloc n := (sectors - FILES_FIRST - table.BACK) // 2048 * 2048
+# Sectors for the files on this disk.
+proc room(disk) {
+    alloc n := (disk.size // SECTOR - files_first(disk) - table.at_the_end(table.sector_of(disk))) // 2048 * 2048
     return n > FILES_MOST ? FILES_MOST : n
 }
 
@@ -375,22 +387,22 @@ proc _copy_all(v, system, to, when, all, say) {
 
 # The partition for UEFI, as a list of [place, bytes]. It is always the same for the
 # same chooser and number, so repair() can tell whether it is in order.
-proc _efi_partition(boot, number) {
+proc _efi_partition(disk, boot, number) {
     alloc out := []
-    fat32.make({write: proc(at, b) { append(out, [at, b]) }}, EFI_FIRST, EFI_COUNT, "EFI",
+    fat32.make({sector: table.sector_of(disk), write: proc(at, b) { append(out, [at, b]) }}, EFI_FIRST, _efi_count(disk), "EFI",
         {"/EFI/BOOT/BOOTX64.EFI": boot.choose_efi}, EFI_WHEN, number)
     return out
 }
 
 # The first sector and the tables, those at the end of the disk first.
-proc _tables(sectors, boot) {
-    alloc made := table.make(sectors, [
+proc _tables(disk, boot) {
+    alloc made := table.make(disk, [
         {type: table.BIOS_BOOT, name: "OMG OS boot", first: BIOS_FIRST, count: slots.COUNT},
-        {type: table.EFI_SYSTEM, name: "EFI system", first: EFI_FIRST, count: EFI_COUNT},
-        {type: table.OMG_OS, name: "OMG OS", first: FILES_FIRST, count: room(sectors)},
+        {type: table.EFI_SYSTEM, name: "EFI system", first: EFI_FIRST, count: _efi_count(disk)},
+        {type: table.OMG_OS, name: "OMG OS", first: files_first(disk), count: room(disk)},
     ])
     bytes_copy(_stage1(boot), 0, made.front, 0, STAGE1_MAX)
-    return [[(sectors - table.BACK) * SECTOR, made.back], [0, made.front]]
+    return [[made.last, made.back], [0, made.front]]
 }
 
 proc _stage1(boot) {
@@ -409,8 +421,9 @@ alloc NO_ASKS := "this system cannot be on an encrypted disk: it has nothing tha
 # said about its files.
 proc repair_fault(disk, key) {
     alloc locked := is_encrypted(disk)
+    alloc first := files_first(disk) * SECTOR
     alloc there := locked
-    if disk.size > FILES_FIRST * SECTOR + MIB and not locked { there := fs.is_at(disk, FILES_FIRST * SECTOR, _room_at(disk, FILES_FIRST * SECTOR)) }
+    if disk.size > first + MIB and not locked { there := fs.is_at(disk, first, _room_at(disk, first)) }
     if not there { return "there is no installed OMG OS on it" }
     # The files of an old system stay where they were when a disk is divided for
     # another one.
@@ -420,11 +433,11 @@ proc repair_fault(disk, key) {
     } else {
         # The last one may have another size: a disk can be copied to a larger one.
         alloc places := [p.nr == 3 ? [p.first] : [p.first, p.count] for p in parts]
-        if places != [[BIOS_FIRST, slots.COUNT], [EFI_FIRST, EFI_COUNT], [FILES_FIRST]] { return OTHERS }
+        if places != [[BIOS_FIRST, slots.COUNT], [EFI_FIRST, _efi_count(disk)], [files_first(disk)]] { return OTHERS }
     }
     try {
         if locked and key == none {
-            luks.read(disk, FILES_FIRST * SECTOR)
+            luks.read(disk, first)
             return ""
         }
         alloc files := files_of(disk, key)
@@ -444,11 +457,10 @@ proc repair(disk, system, key, when, say) {
     if key == none and is_encrypted(disk) { panic("its files are encrypted") }
     alloc fault := repair_fault(disk, key)
     if fault != "" { panic(fault) }
-    alloc sectors := disk.size // SECTOR
     alloc boot := boot_files(system)
     if key != none and boot.asks == none { panic(NO_ASKS) }
     # It can be opened with one of two copies, and the kernel should not have to look for it.
-    if key != none { luks.mend(luks.read(disk, FILES_FIRST * SECTOR)) }
+    if key != none { luks.mend(luks.read(disk, files_first(disk) * SECTOR)) }
     alloc all := total(system, 1)
     alloc start := BIOS_FIRST * SECTOR
     alloc files := files_of(disk, key)
@@ -486,8 +498,8 @@ proc repair(disk, system, key, when, say) {
     }
     slots.write_both(disk, start, rec)
     _renew(disk, [[start, boot.choose_bios]])
-    _renew(disk, _efi_partition(boot, disk.read(EFI_FIRST * SECTOR + fat32.NUMBER, 4)))
-    if not _tables_whole(disk, sectors) { _renew(disk, _tables(sectors, boot)) }
+    _renew(disk, _efi_partition(disk, boot, disk.read(EFI_FIRST * SECTOR + fat32.NUMBER, 4)))
+    if not _tables_whole(disk) { _renew(disk, _tables(disk, boot)) }
     _renew(disk, [[0, _stage1(boot) + disk.read(STAGE1_MAX, SECTOR - STAGE1_MAX)]])
     say("Done", all, all)
     return none
@@ -514,15 +526,15 @@ proc _renew(disk, list) {
     return none
 }
 
-# Our three partitions, on a disk of `sectors`.
-proc _places(sectors) {
-    return [[BIOS_FIRST, slots.COUNT], [EFI_FIRST, EFI_COUNT], [FILES_FIRST, room(sectors)]]
+# Our three partitions, on this disk.
+proc _places(disk) {
+    return [[BIOS_FIRST, slots.COUNT], [EFI_FIRST, _efi_count(disk)], [files_first(disk), room(disk)]]
 }
 
 # Whether both tables have them.
-proc _tables_whole(disk, sectors) {
-    alloc want := _places(sectors)
-    for at in [1, sectors - 1] {
+proc _tables_whole(disk) {
+    alloc want := _places(disk)
+    for at in [1, disk.size // table.sector_of(disk) - 1] {
         alloc parts := none
         try { parts := table.gpt_at(disk, at) } except e { }
         if parts == none or [[p.first, p.count] for p in parts] != want { return false }

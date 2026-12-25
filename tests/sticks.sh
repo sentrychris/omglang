@@ -31,7 +31,7 @@ for name in sticks_test window_test login_test; do
     fi
 done
 
-assert_eq "opening, ejecting, erasing, other passwords, and every write that fails" "87/87" "$("$SK_W/sticks_test" 2>&1 | tr -d '\r')"
+assert_eq "opening, ejecting, erasing, other passwords, and every write that fails" "110/110" "$("$SK_W/sticks_test" 2>&1 | tr -d '\r')"
 sk_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts "$SK_W/window_test" 2>&1 | tr -d '\r')
 assert_eq "the window" "PASS" "$(printf '%s\n' "$sk_out" | sed "\$s/^PASS .*/PASS/")"
 mkdir "$SK_W/root"
@@ -39,7 +39,7 @@ assert_eq "what the login service says about them" "PASS" "$("$SK_W/login_test" 
 
 # Only on Linux: the files have holes, or they would be 128 GB.
 sk_all=yes
-for tool in fsck.fat minfo cryptsetup sfdisk mkfs.exfat fsck.exfat dump.exfat fls; do
+for tool in fsck.fat minfo cryptsetup sfdisk fdisk mkfs.exfat fsck.exfat dump.exfat fls; do
     if command -v "$tool" > /dev/null && [ "$(uname -s)" = Linux ]; then continue; fi
     sk_all=no
     if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
@@ -97,7 +97,27 @@ sk_exfat terabyte 1999999 131072 15999488
 sk_part locked 100
 sk_try() { printf '%s' "$1" | cryptsetup open --test-passphrase --key-file - "$SK_W/locked.part" 2> /dev/null; echo "$?"; }
 assert_eq "locked.img: cryptsetup takes its password and no other" "0 2" "$(sk_try "open sesame") $(sk_try "open sesamE")"
-"$SK_W/sticks_test" plain "$SK_W/locked.img" "open sesame" "$SK_W/plain"
+"$SK_W/sticks_test" plain "$SK_W/locked.img" "open sesame" "$SK_W/plain" 512
 assert_contains "locked.img: and fsck.fat finds nothing wrong inside" "1 files, 1/" "$(fsck.fat -n "$SK_W/plain" 2>&1)"
-"$SK_W/sticks_test" plain "$SK_W/both.img" "open sesame" "$SK_W/plain"
+"$SK_W/sticks_test" plain "$SK_W/both.img" "open sesame" "$SK_W/plain" 512
 assert_contains "both.img: nor does fsck.exfat" "clean. directories 1, files 0" "$(fsck.exfat -n "$SK_W/plain" 2>&1)"
+
+# With sectors of 4096 bytes. sfdisk cannot be told that an image has those, fdisk can.
+sk_table() { fdisk -b 4096 -l -o Start,Sectors,Id "$SK_W/$1.img" 2>&1 | tail -n 1 | tr -s ' '; }
+assert_eq "fat-4k.img: fdisk finds its partition" "256 76544 c" "$(sk_table fat-4k | sed 's/^ //')"
+sk_part fat-4k 40
+truncate -s 299M "$SK_W/fat-4k.part"
+assert_eq "fat-4k.img: fsck.fat finds nothing wrong" "fat-4k.part: 1 files, 1/76362 clusters" "$(cd "$SK_W" && fsck.fat -n fat-4k.part 2>&1 | tail -n +2)"
+assert_contains "fat-4k.img: with sectors of that size" "4096 bytes per logical sector" "$(fsck.fat -vn "$SK_W/fat-4k.part" 2>&1)"
+assert_eq "exfat-4k.img: fdisk finds its partition" "256 767999744 7" "$(sk_table exfat-4k | sed 's/^ //')"
+sk_part exfat-4k 200
+truncate -s 2999999M "$SK_W/exfat-4k.part"
+assert_eq "exfat-4k.img: fsck.exfat finds nothing wrong" "exfat-4k.part: clean. directories 1, files 0" "$(cd "$SK_W" && fsck.exfat -n exfat-4k.part 2>&1 | tail -n +2)"
+assert_eq "exfat-4k.img: nor is the map of clusters" "" "$(exfat_look_at_map "$SK_W/exfat-4k.part")"
+assert_eq "exfat-4k.img: its capitals" "$sk_theirs" "$(sk_capitals "$SK_W/exfat-4k.part")"
+sk_part locked-4k 299
+assert_eq "locked-4k.img: cryptsetup takes its password" "0" "$(printf 'open sesame' | cryptsetup open --test-passphrase --key-file - "$SK_W/locked-4k.part" 2> /dev/null; echo "$?")"
+assert_contains "locked-4k.img: and finds units of that size" "sector: 4096 [bytes]" "$(cryptsetup luksDump "$SK_W/locked-4k.part" 2>&1)"
+"$SK_W/sticks_test" plain "$SK_W/locked-4k.img" "open sesame" "$SK_W/plain" 4096
+assert_contains "locked-4k.img: fsck.fat finds nothing wrong inside" "1 files, 1/" "$(fsck.fat -n "$SK_W/plain" 2>&1)"
+rm "$SK_W"/*-4k.*
