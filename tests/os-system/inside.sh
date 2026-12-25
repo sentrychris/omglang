@@ -130,6 +130,26 @@ until ada /bin/volume > /check/volumes; [ "$(grep -c pattern /check/volumes)" = 
 done
 wait $low $high
 say heard
+
+# The music player: three files that are one pattern. Then longer ones, and
+# the keys for music, which the shell of her desktop hears.
+music() { ada /bin/sh -c 'HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 /bin/music "$@"' music "$@"; }
+until_music() { until [ "$(music --status | cut -d ' ' -f 1,2,4-)" = "$1" ]; do sleep 0.2; done; }
+music --play /check/songs
+until_music "paused 1/3 Pattern - Part 1"
+music --play /check/silence
+until_music "playing 1/3 Silence - Part 1"
+say playing
+until_music "playing 2/3 Silence - Part 2"
+say "next song"
+until_music "paused 2/3 Silence - Part 2"
+say held
+until_music "paused 1/3 Silence - Part 1"
+say "song before"
+until_music "playing 1/3 Silence - Part 1"
+say "plays again"
+until_music "paused 1/3 Silence - Part 1"
+say stopped
 while grep -q 'alert "The disk' $said; do sleep 0.2; done
 volume 50
 until_said 'button "Volume" = 50 %'
