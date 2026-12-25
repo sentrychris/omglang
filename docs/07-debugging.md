@@ -15,6 +15,7 @@ problems second.
 | C source      | `omg --emit-c foo.omg foo.c`                         |
 | JS source     | `omg --emit-js foo.omg foo.js`                       |
 | Native binary | gdb, strace, `objdump`                               |
+| Where the time goes | `omg --profile foo.omg`                        |
 
 The most useful tool is the second-last idea in that table turned into
 a habit: **run the program another way**. There are four ways to run
@@ -316,16 +317,54 @@ A NULL means the OMG name isn't in the table.
 
 ### Measuring
 
+`omg --profile` runs a program as `omg` does and says where the time
+went, when it is over or stopped with Ctrl-C. It works on Linux and
+Windows on x86-64, and needs no other program:
+
 ```sh
-omg --build foo.omg foo
-time ./foo
-perf stat ./foo                    # wall time + instruction count
+omg --profile foo.omg [args...]
 ```
 
-A machine-code executable has no symbols, so `perf report` shows
-addresses, not names. For a function-level profile, build the same
-program with `--target c` and profile that; the hot spots are usually
-the same, though not always.
+```
+0.217 s of the processor in 0.224 s, 885 samples
+
+   self  with calls  proc
+  61.3%       61.3%  shortest  (foo.omg:14)
+  30.5%       38.1%  load  (foo.omg:3)
+
+   self  line
+  40.2%  foo.omg:19  if dist[k] < best and not done[k] {
+  ...
+
+   time  in the runtime, for
+   9.6%  has_key
+   7.6%  read_file
+```
+
+- **self** is the time in a proc's own code and in the runtime for it:
+  `append`, `has_key`, comparing texts, giving memory back. **with calls**
+  adds the procs of your program that it called.
+- A proc that ends in `return other(...)` hands over to it, so `other`
+  counts as called by the caller of the first.
+- The third table takes the runtime's part of that and says for what.
+- Only time of the processor counts, not what the program waited for a
+  file, a network or a `sleep_ms`. A program that does very little at a
+  time between two waits is hard to place; what cannot be placed is given
+  as a sum at the top.
+- The program is asked every millisecond, at first four times as often.
+  In a run of a tenth of a second the figures are good to a few percent
+  of the whole, in a longer one to less.
+- A line of the source can stand for the one next to it: the processor
+  is asked between two instructions and works on several at a time.
+
+The report goes to standard error, and the exit code is the program's.
+`omg --profile --stacks out.txt foo.omg` also writes every stack of
+calls with its time in microseconds, one in a line, which
+[speedscope](https://www.speedscope.app) and `flamegraph.pl` turn into a
+picture.
+
+For how long a finished program takes, build it and use `time ./foo` or
+`perf stat ./foo`. Compare two versions by the best of several runs.
 
 Where the time goes in a built program:
 
@@ -343,10 +382,9 @@ procs are compiled in line and are cheap.
 | Pattern                    | Better                                  |
 | -------------------------- | --------------------------------------- |
 | Lots of `emit` in a loop   | collect lines in a list, `list_join(lines, "\n")`, emit once |
-| `s += piece` in a loop     | `append(parts, piece)` and join once with `list_join(parts, "")` |
 | Deep recursion             | rewrite as `loop` if the call isn't tail-recursive |
 | Tail-recursive function    | already optimized — make sure the recursive call is the last thing in the function |
-| A dict used as an array    | use a list; integer keys are turned into strings |
+| A dict used as an array    | use a list: a dict looks each key up |
 
 ### The toolchain no longer rebuilds to the same bytes
 

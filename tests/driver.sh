@@ -144,6 +144,51 @@ EOF
 fi
 
 # === Mode 3: omg --compile =============================================
+section "Driver: omg --profile"
+
+# busy() has nearly all of the time, half of it in the runtime for has_key.
+cat > "$TMPDIR_TEST/hot.omg" <<'EOF'
+;;;omg
+proc busy(n, d) {
+    alloc hits := 0
+    for i in 0..n {
+        if has_key(d, i % 1000) { hits += 1 }
+    }
+    return hits
+}
+proc between(n) {
+    alloc hits := busy(n, {"7": 1})
+    return hits
+}
+emit args[1] + " " + between(3000000)
+exit(3)
+EOF
+case "$(omg_default_target)" in
+    linux-x64|windows-x64)
+        profile_out=$("$OMG_NATIVE" --profile --stacks "$TMPDIR_TEST/stacks.txt" "$TMPDIR_TEST/hot.omg" hello 2> "$TMPDIR_TEST/report.txt")
+        assert_eq "the program's output and exit code are its own" "3 hello 3000" "$? $(printf '%s' "$profile_out" | tr -d '\r')"
+        tr -d '\r' < "$TMPDIR_TEST/report.txt" > "$TMPDIR_TEST/report"
+        # The busiest proc, its share, and the busiest line.
+        assert_eq "the report names the busy proc and its line" "busy most, line 5" \
+            "$(awk '/ self  with calls  proc$/ { getline; share = $1 + 0; name = $3 }
+                    / self  line$/ { getline; n = split($2, at, ":"); line = at[n] }
+                    END { print name, (share > 80 ? "most," : share), "line", line }' "$TMPDIR_TEST/report")"
+        assert_contains "and what the runtime did for it" "has_key" "$(sed -n '/in the runtime, for/,$p' "$TMPDIR_TEST/report")"
+        assert_contains "and the callers" "between" "$(sed -n '/by the time with calls/,/^$/p' "$TMPDIR_TEST/report")"
+        assert_contains "--stacks writes the calls from the outermost on" "<top-level>;between;busy;has_key" "$(cat "$TMPDIR_TEST/stacks.txt")"
+        printf ';;;omg\nemit (1\n' > "$TMPDIR_TEST/broken.omg"
+        profile_out=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/broken.omg" 2>&1)
+        assert_eq "a program that does not compile has no report" "1 SyntaxError" "$? ${profile_out%%:*}"
+        printf ';;;omg\nsleep_ms(400)\nemit "slept"\n' > "$TMPDIR_TEST/sleepy.omg"
+        profile_out=$("$OMG_NATIVE" --profile "$TMPDIR_TEST/sleepy.omg" 2>&1 | tr -d '\r')
+        assert_contains "a program that waits goes on waiting" "slept" "$profile_out"
+        ;;
+    *)
+        assert_contains "omg --profile says that it cannot be done here" "only for programs that run as machine code" \
+            "$("$OMG_NATIVE" --profile "$TMPDIR_TEST/hot.omg" 2>&1)"
+        ;;
+esac
+
 section "Driver: omg --compile"
 
 assert_exit_code "--compile produces a .omgb file" 0 \

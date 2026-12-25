@@ -61,6 +61,20 @@ fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
 An error of the lexer goes through `lex_error(msg, at, line, file)` and
 one of the parser through `syntax_error(msg, i)`, which keep the place.
 
+## `src/profile.omg`: where the time goes
+
+`omg --profile` starts itself again as `omg --profiled SOCKET file...`.
+That process compiles the program, sends `nx.hosted_map` (a text with the
+address of every proc and line), asks `call_builtin("native_profile",
+[socket])` to begin, and becomes the program (`run_as_machine_code`).
+From then on `os_profile_tick` sends samples: on Linux it is the handler
+of a timer's signal, on Windows a second thread that stops the first for
+a moment. It runs between any two instructions, so it may not touch the
+runtime's globals or allocate. `watch` in the first process adds up what
+arrives and prints `report`. Every proc has a frame, and so do the slow
+halves of the stubs in `gen_stubs`: a new stub that calls something needs
+one too, or the proc it was called from is missing from the stack.
+
 ## `src/compiler.omg`: source to bytecode
 
 One file, no imports, no `try`, no closures, no negative slice bounds,

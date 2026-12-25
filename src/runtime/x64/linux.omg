@@ -1262,6 +1262,148 @@ proc os_pipe_nonblocking(fd, on, reading) {
     return os_tcp_nonblocking(fd, on)
 }
 
+# --- where the time goes ---------------------------------------------------------
+#
+# omg --profile. A timer sends SIGPROF, and each time os_profile_tick
+# tells a socket where in the code the program was, by way of which calls,
+# and how much time of the processor it had since the last time. What it
+# needs is in a block of its own, whose address comes with the signal: the
+# globals of the runtime begin anew with the program.
+
+alloc SIGPROF := 27
+alloc SYS_GETTID := 186
+alloc SYS_TIMER_CREATE := 222
+alloc SYS_TIMER_SETTIME := 223
+
+alloc PROFILE_FIRST := 250000              # ns between the first samples
+alloc PROFILE_LATER := 1000000             # and once there are PROFILE_MANY
+alloc PROFILE_MANY := 4000
+alloc PROFILE_WORDS := 1000                # the most of one sample
+alloc PROFILE_SHORT := 5000000             # ns without a place that are told at once
+
+alloc Profile := __layout({
+    fd: 8,
+    top: 8,                                # the stack of the program ends here
+    last: 8,                               # ns of the processor it had by then
+    count: 8,
+    short: 8,                              # ns without a place, not told yet
+    timer: 8,                              # the kernel writes 4 bytes
+    spec: [8, 4],                          # a struct itimerspec
+    out: [8, 1001]
+})
+
+# ns of the processor that this thread has had.
+proc os_profile_now(ts) {
+    os_sys2(SYS_CLOCK_GETTIME, 3, ts)
+    return __peek64(ts) * 1000000000 + __peek64(ts + 8)
+}
+
+# A sample every so many ns; none any more with 0.
+proc os_profile_every(b, ns) {
+    alloc p := Profile(b)
+    p.spec[0] := 0
+    p.spec[1] := ns
+    p.spec[2] := 0
+    p.spec[3] := ns
+    return __syscall(SYS_TIMER_SETTIME, p.timer, 0, p.spec, 0, 0, 0)
+}
+
+# 0, or a negative errno.
+proc os_profile_start(fd, top) {
+    alloc p := Profile(os_alloc(__sizeof(Profile)))
+    p.fd := fd
+    p.top := top
+    p.count := 0
+    p.short := 0
+    p.timer := 0
+    alloc mem := rt_alloc(64)
+    __poke64(mem, __sym("profile_tick"))
+    __poke64(mem + 8, 335544324)           # SA_SIGINFO | SA_RESTART | SA_RESTORER
+    __poke64(mem + 16, __sym("profile_back"))
+    __poke64(mem + 24, 0)
+    alloc r := __syscall(SYS_RT_SIGACTION, SIGPROF, mem, 0, 8, 0, 0)
+    if r >= 0 {
+        # A struct sigevent, to this thread: a library may start others.
+        __memset(mem, 0, 64)
+        __poke64(mem, p)
+        __poke32(mem + 8, SIGPROF)
+        __poke32(mem + 12, 4)              # SIGEV_THREAD_ID
+        __poke32(mem + 16, os_sys1(SYS_GETTID, 0))
+        r := os_sys3(SYS_TIMER_CREATE, 1, mem, p + Profile.timer)
+    }
+    if r >= 0 {
+        p.last := os_profile_now(mem)
+        r := os_profile_every(p, PROFILE_FIRST)
+    }
+    rt_free(mem, 64)
+    return r
+}
+
+# Send what is in the block. When nobody listens any more, the program goes
+# on without: MSG_NOSIGNAL, and no more samples.
+proc os_profile_say(b) {
+    alloc p := Profile(b)
+    if __syscall(SYS_SENDTO, p.fd, p.out, p.out[0] * 8, 16384, 0, 0) < 0 {
+        os_profile_every(p, 0)
+    }
+}
+
+# One sample: how many words it has, the time, where the program was, and
+# the return addresses from there outwards. It runs between any two
+# instructions, so it must not touch what the runtime keeps in globals.
+proc os_profile_tick(info, ctx) {
+    alloc p := Profile(__peek64(info + 24))
+    alloc out := p.out
+    alloc now := os_profile_now(out)
+    alloc ip := __peek64(ctx + 168)
+    if now - p.last < p.spec[1] >> 2 {
+        # It mostly waits. This signal alone takes some of the time that
+        # went by, so where it is now says nothing about the rest: that is
+        # added up without a place.
+        p.short := p.short + now - p.last
+        if p.short > PROFILE_SHORT {
+            out[0] := 4
+            out[1] := p.short
+            out[2] := 0
+            out[3] := 0
+            os_profile_say(p)
+            p.short := 0
+        }
+        p.last := os_profile_now(out)
+        return 0
+    }
+    alloc sp := __peek64(ctx + 160)
+    alloc bp := __peek64(ctx + 120)
+    out[1] := now - p.last
+    out[2] := ip
+    alloc n := 4
+    out[3] := __peek64(sp)
+    # At the very begin or end of a proc its frame is not there.
+    alloc op := __peek8(ip)
+    if op == 85 or op == 195 {             # push rbp; ret
+        out[n] := __peek64(sp)
+        n := n + 1
+    } elif op == 72 and __peek16(ip + 1) == 58761 {      # mov rbp, rsp
+        out[n] := __peek64(sp + 8)
+        n := n + 1
+    }
+    alloc low := sp
+    loop bp >= low and bp < p.top and (bp & 7) == 0 and n < PROFILE_WORDS {
+        out[n] := __peek64(bp + 8)
+        n := n + 1
+        low := bp + 1
+        bp := __peek64(bp)
+    }
+    out[0] := n
+    os_profile_say(p)
+    p.count := p.count + 1
+    if p.count == PROFILE_MANY {
+        os_profile_every(p, PROFILE_LATER)
+    }
+    p.last := os_profile_now(out)
+    return 0
+}
+
 # --- requests to stop ------------------------------------------------------------
 #
 # SIGINT (Ctrl-C) and SIGTERM. Once the program has asked, the two are

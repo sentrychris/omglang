@@ -2853,3 +2853,137 @@ proc os_ffi_free(ptr) {
     __wincall3(__import("kernel32.dll!HeapFree"), heap, 0, ptr)
     return 0
 }
+
+# --- where the time goes ---------------------------------------------------
+#
+# omg --profile; linux.omg has the same with a signal. Here it is a second
+# thread that stops the program for a moment, about every millisecond,
+# and looks. It must not touch the globals of the runtime: they are the
+# program's, and begin anew with it.
+
+alloc PROFILE_WORDS := 1000                # the most of one sample
+alloc PROFILE_SHORT := 5000000             # ns without a place that are told at once
+
+alloc Profile := __layout({
+    fd: 8,
+    top: 8,                                # the stack of the program ends here
+    thread: 8,                             # the program's
+    rate: 8,                               # ticks of the clock in a second
+    clock: 8,                              # what it showed at the last sample
+    cycles: 8,                             # of the processor: the program's by then
+    counter: 8,                            # and all of them
+    short: 8,                              # ns without a place, not told yet
+    cell: [8, 4],
+    out: [8, 1001],
+    room: [1, 16],
+    context: [1, 1232]
+})
+
+# 0, or -1.
+proc os_profile_start(fd, top) {
+    alloc p := Profile(os_alloc(__sizeof(Profile)))
+    p.fd := fd
+    p.top := top
+    p.short := 0
+    alloc me := __wincall0(__import("kernel32.dll!GetCurrentProcess"))
+    alloc thread := __wincall0(__import("kernel32.dll!GetCurrentThread"))
+    if os_u32(__wincall7(__import("kernel32.dll!DuplicateHandle"), me, thread, me, p + Profile.thread, 0, 0, 2)) == 0 {
+        return -1
+    }
+    __wincall1(__import("winmm.dll!timeBeginPeriod"), 1)
+    __wincall1(__import("kernel32.dll!QueryPerformanceFrequency"), p + Profile.rate)
+    __wincall1(__import("kernel32.dll!QueryPerformanceCounter"), p + Profile.clock)
+    if os_u32(__wincall2(__import("kernel32.dll!QueryThreadCycleTime"), p.thread, p + Profile.cycles)) == 0 {
+        p.cycles := -1                     # Wine does not know them
+    }
+    p.counter := __rdtsc()
+    if __wincall6(__import("kernel32.dll!CreateThread"), 0, 0, __sym("profile_tick"), p, 0, 0) == 0 {
+        return -1
+    }
+    return 0
+}
+
+proc os_profile_say(b) {
+    alloc p := Profile(b)
+    return __wincall4(__import("ws2_32.dll!send"), p.fd, p.out, p.out[0] * 8, 0)
+}
+
+# How many ns of the processor the program had since this was asked last:
+# of the time that went by, the part of the processor's cycles that were
+# the program's. All of it where nobody counts them.
+proc os_profile_had(b) {
+    alloc p := Profile(b)
+    __wincall1(__import("kernel32.dll!QueryPerformanceCounter"), p.cell)
+    __wincall2(__import("kernel32.dll!QueryThreadCycleTime"), p.thread, p.cell + 8)
+    alloc counter := __rdtsc()
+    alloc ns := (p.cell[0] - p.clock) * 1000000 // (p.rate // 1000)
+    alloc all := counter - p.counter
+    alloc had := p.cell[1] - p.cycles
+    p.clock := p.cell[0]
+    if p.cycles == -1 {
+        return ns
+    }
+    p.cycles := p.cell[1]
+    p.counter := counter
+    if all <= 0 or had >= all {
+        return ns
+    }
+    return __f2i(__fdiv(__fmul(__i2f(ns), __i2f(had)), __i2f(all)))
+}
+
+# The thread: one sample after the other, until the process is over. A
+# sample has the words that linux.omg says.
+proc os_profile_tick(b) {
+    alloc p := Profile(b)
+    alloc out := p.out
+    alloc context := (p.context + 15) & -16
+    loop true {
+        __wincall1(__import("kernel32.dll!Sleep"), 1)
+        if os_u32(__wincall1(__import("kernel32.dll!SuspendThread"), p.thread)) == 4294967295 {
+            return 0
+        }
+        __poke32(context + 48, 1048579)    # CONTEXT_CONTROL | CONTEXT_INTEGER
+        alloc seen := os_u32(__wincall2(__import("kernel32.dll!GetThreadContext"), p.thread, context))
+        alloc n := 4
+        if seen != 0 {
+            alloc ip := __peek64(context + 248)
+            alloc sp := __peek64(context + 152)
+            alloc bp := __peek64(context + 160)
+            out[2] := ip
+            out[3] := __peek64(sp)
+            alloc op := __peek8(ip)
+            if op == 85 or op == 195 {     # push rbp; ret
+                out[n] := __peek64(sp)
+                n := n + 1
+            } elif op == 72 and __peek16(ip + 1) == 58761 {      # mov rbp, rsp
+                out[n] := __peek64(sp + 8)
+                n := n + 1
+            }
+            alloc low := sp
+            loop bp >= low and bp < p.top and (bp & 7) == 0 and n < PROFILE_WORDS {
+                out[n] := __peek64(bp + 8)
+                n := n + 1
+                low := bp + 1
+                bp := __peek64(bp)
+            }
+        }
+        alloc had := os_profile_had(p)
+        __wincall1(__import("kernel32.dll!ResumeThread"), p.thread)
+        out[0] := n
+        out[1] := had
+        if seen == 0 or had < 100000 {
+            p.short := p.short + had
+            out[0] := 0
+            if p.short > PROFILE_SHORT {
+                out[0] := 4
+                out[1] := p.short
+                out[2] := 0
+                out[3] := 0
+                p.short := 0
+            }
+        }
+        if out[0] > 0 and os_profile_say(p) < 0 {
+            return 0
+        }
+    }
+}
