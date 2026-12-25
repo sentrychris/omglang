@@ -22,7 +22,8 @@ part of a file, or a file onto a stick.
   for zeros, `excl` wants a new file and `nocreat` one that is there; `lcase`
   and `ucase` make small and capital letters, `swab` swaps each two bytes,
   `ascii`, `ebcdic` and `ibm` change the signs, `block` and `unblock` make
-  lines as long as `cbs` says, and back
+  lines as long as `cbs` says, and back; `fsync` and `fdatasync` wait at the
+  end until all of it is on the disk
 - `iflag=WAY`: `fullblock` waits for whole blocks from a pipe, `count_bytes` and
   `skip_bytes` make `count` and `skip` bytes
 - `oflag=WAY`: `append` writes at the end, `seek_bytes` makes `seek` bytes
@@ -30,6 +31,6 @@ part of a file, or a file onto a stick.
 ## Examples
 
     dd if=/dev/urandom of=noise bs=1M count=10
-    dd if=omgos.img of=/dev/sdb bs=4M status=progress
+    dd if=omgos.img of=/dev/sdb bs=4M status=progress conv=fsync
 
-See also [cp](cp.md), [split](split.md).
+See also [cp](cp.md), [split](split.md), [sync](sync.md).
