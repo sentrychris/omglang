@@ -32,7 +32,7 @@ and waiting for its pull request. Finished items move to
 | L | #167 | L22, L37 |
 | K | K31 | K29 |
 | D | K36, K38, K39 | K37 |
-| G | G28, G26, G30 | |
+| G | G28, G30 | |
 | I | | I9 |
 | T | T15 | T17 |
 
@@ -104,7 +104,6 @@ server, types and clicks, and compares pictures.
 | G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: a page for the date and for the server that the time comes from, which comes with K37. The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
 | G24 | L | finished, a pull request of its own | **Typing Chinese, Japanese and Korean** in every program of the toolkit, the terminal and the browser (ADR 21) |
 | G27 | S | mostly finished | **The commands of POSIX that are still missing**: `stty`, `nice`, `renice`, `mkfifo`, `link`, and with them `sync` and `truncate`, which wait for L39. `make`, which more builds need than anything else, and `lex`, `yacc`, `m4` if somebody misses them |
-| G26 | M | taken | **Help on the machine itself.** There is no `man`, and no window that explains the desktop. The guides are in the repository and could come along |
 | G28 | L | taken | **The desktop in other languages**: every word it shows from a file for each language, and dates and numbers as they are written there (ADR 26) |
 | G29 | M | finished, a pull request of its own | **Backups** to a stick, only what has changed since the last one, by themselves when the stick is plugged in, with a window that brings back single files |
 | G30 | M | taken | **Commands for the network** in the terminal of the whole system: `ip`, `ss`, `host`, `nc`, `wget`, `curl`, then `ping` and `traceroute`, which need a little more from the compiler after #167. So far only the kernel's own terminal has `ping` and `net` |

@@ -63,7 +63,7 @@ runs the commands of `tools/unix/` in the shell of OMG OS.*
 
 *Reached, except for the last of the old desktop (K11). Done: the window
 server, the drawing library, the toolkit, the shell, sound, the
-applications and commands (G1 to G17, G21). It goes on with G18 to G26.*
+applications and commands (G1 to G17, G21). It goes on with G18 to G30.*
 
 ### 5. On the network
 
