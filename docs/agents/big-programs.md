@@ -371,7 +371,7 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
-`timing.omg`, `cpu.omg`, `pmm.omg`, `mem_sched.omg`, `vmm.omg`,
+`timing.omg`, `cpu.omg`, `pmm.omg`, `heap.omg`, `mem_sched.omg`, `vmm.omg`,
 `lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
