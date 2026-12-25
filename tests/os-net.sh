@@ -239,7 +239,7 @@ osn_programs() {
     for try in 1 2 3 4 5; do
         port=$((20000 + RANDOM % 20000))
         : > "$log"
-        "$OSN_QEMU" -m 256M -display none -snapshot -drive "format=raw,file=$OSN_W/programs-disk.img" \
+        "$OSN_QEMU" -m 256M -smp 4 -display none -snapshot -drive "format=raw,file=$OSN_W/programs-disk.img" \
             -serial "file:$log" -monitor stdio \
             -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
             -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device e1000e,netdev=n0 \

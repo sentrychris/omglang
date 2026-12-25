@@ -10,6 +10,7 @@ replaced it.
 | [1](0001-engineering-records.md) | Engineering records live in the repository | accepted |
 | [2](0002-programs-on-omg-os.md) | OMG OS runs the Linux executables that `omg` builds | accepted, not built yet |
 | [3](0003-one-writer-for-src-and-bin.md) | One thread at a time changes `src/` and `bin/` | accepted |
+| [6](0006-several-cores.md) | OMG OS runs on several cores under one kernel lock | accepted |
 | [7](0007-omg-runs-machine-code.md) | `omg foo.omg` runs machine code, in its own process | accepted |
 | [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 
