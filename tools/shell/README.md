@@ -3,7 +3,7 @@
 A shell for [OMG OS](../os/), written in OMG: commands from a terminal
 or from a script, pipes, redirection, background jobs, history and
 completion. It is an ordinary program, without raw mode, and runs on
-Linux today. OMG OS cannot run it yet, see [what is
+OMG OS, where it is `/bin/sh`, and on Linux. See also [what is
 missing](#what-is-missing).
 
 ```sh
@@ -71,9 +71,7 @@ goes on in the next line.
 
 ## What is missing
 
-- **OMG OS** has no way yet to start a program from another one with
-  pipes between them (K16 in the [backlog](../../BACKLOG.md)). Until
-  then this runs on Linux only. It does not run on Windows, and on
+- It runs on Linux and on OMG OS. It does not run on Windows, and on
   macOS it is not tested.
 - **A descriptor that the shell was started with stays open** until it
   ends, also after `exec 3>&-`, though neither the script nor the
