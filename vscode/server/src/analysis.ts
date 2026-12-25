@@ -10,11 +10,11 @@
 
 import {
     AnonFuncExpr, CallExpr, ClassField, ClassMethod, ClassStmt, DestrPattern, DictCompExpr, DictExpr,
-    Expr, ForTarget, FuncStmt, IdExpr, ListCompExpr, Name, SelfExpr, Span, Stmt, SuperCallExpr,
+    Expr, ForTarget, FuncStmt, IdExpr, ListCompExpr, Name, SelfExpr, Span, Stmt, SuperCallExpr, TypeRef,
     isBlock, isDestrPattern
 } from './ast';
 import { builtin, isBuiltin, isInternalRaiser, raiser, rawOp, reservedGlobal } from './builtins';
-import { FOREIGN_WORDS } from './language';
+import { FOREIGN_WORDS, TYPE_OTHER_NAMES } from './language';
 import { Comment, FStrPart, LexResult, SyntaxIssue, Token, tokenize } from './lexer';
 import { parse } from './parser';
 
@@ -49,6 +49,8 @@ export interface Sym {
     owner?: Sym;
     node?: Stmt | AnonFuncExpr | ListCompExpr | DictCompExpr | ClassMethod | ClassField;
     params?: Name[];
+    /** The type written behind a variable or a parameter. */
+    typ?: TypeRef;
     init?: Expr;
     /** For a loop variable: what it walks. */
     iter?: Expr;
@@ -485,9 +487,12 @@ class Walker {
     private predeclare(stmts: Stmt[], scope: Scope, owner: ProcInfo | undefined, direct: boolean): void {
         for (const s of stmts) {
             switch (s.type) {
-                case 'decl':
-                    this.declareIn(scope, owner, s.name, 'var', s, direct).init ??= s.init;
+                case 'decl': {
+                    const sym = this.declareIn(scope, owner, s.name, 'var', s, direct);
+                    sym.init ??= s.init;
+                    sym.typ ??= s.name.typ;
                     break;
+                }
                 case 'destr_decl':
                     for (const nm of collectPatternNames(s.pattern)) {
                         this.declareIn(scope, owner, nm, 'var', s, direct);
@@ -602,7 +607,7 @@ class Walker {
         const sym: Sym = {
             name: p.name, kind: 'param', global: false,
             start: p.start, end: p.end, declStart: p.start, declEnd: p.end,
-            file: this.f, owner: owner.sym, node,
+            file: this.f, owner: owner.sym, node, typ: p.typ,
             refs: [], reads: 0, writes: 0, exported: false
         };
         this.f.symbols.push(sym);
@@ -675,6 +680,7 @@ class Walker {
                 }
                 this.expr(s.init);
                 this.declare(s.name);
+                this.type(s.name.typ);
                 break;
             }
             case 'destr_decl': {
@@ -875,6 +881,7 @@ class Walker {
         for (const [name, lsym] of scope.all) info.locals.set(name, lsym);
 
         this.scopes.push(scope);
+        this.headTypes(s);
         this.block(s.body.stmts);
         this.scopes.pop();
         if (nested) this.nested.pop();
@@ -905,6 +912,7 @@ class Walker {
         for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
 
         this.scopes.push(scope);
+        this.headTypes(e);
         this.block(e.body.stmts);
         this.scopes.pop();
     }
@@ -1044,6 +1052,7 @@ class Walker {
         for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
 
         this.scopes.push(scope);
+        this.headTypes(m);
         this.block(m.body.stmts);
         this.scopes.pop();
     }
@@ -1203,6 +1212,33 @@ class Walker {
             message: 'This statement does nothing: the value is worked out and thrown away. Did you mean `emit`, a call, or `:=`?',
             start: e.start, end: e.end
         });
+    }
+
+    // ---- Types ----------------------------------------------------------
+
+    private headTypes(p: FuncStmt | AnonFuncExpr | ClassMethod): void {
+        for (const name of p.params) this.type(name.typ);
+        this.type(p.result);
+    }
+
+    /** The classes in a type are names like any other. */
+    private type(t: TypeRef | undefined): void {
+        for (const part of t?.parts ?? []) {
+            this.type(part.inner);
+            const cls = part.cls;
+            if (!cls) continue;
+            const meant = cls.type === 'id' && Object.prototype.hasOwnProperty.call(TYPE_OTHER_NAMES, cls.name)
+                ? TYPE_OTHER_NAMES[cls.name] : undefined;
+            if (cls.type === 'id' && meant && !this.scopes.some((s) => s.all.has(cls.name))) {
+                this.f.diagnostics.push({
+                    severity: 'error', code: 'unknown-type',
+                    message: "SyntaxError: There is no type '" + cls.name + "'. It is called '" + meant + "'",
+                    start: cls.start, end: cls.end
+                });
+                continue;
+            }
+            this.expr(cls);
+        }
     }
 
     // ---- Expressions ----------------------------------------------------

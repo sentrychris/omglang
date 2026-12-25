@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Types behind names, parameters and results (`proc add(a: Int): Int`) are
+  read, coloured and shown in hovers and signature help. A class in a type
+  is found by go to definition, references and rename, and completion
+  knows the members of what a type names.
+
 ## 0.3.0
 
 A rewrite.

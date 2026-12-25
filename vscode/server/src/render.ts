@@ -2,7 +2,7 @@
 
 import * as path from 'path';
 
-import { ForTarget, isDestrPattern } from './ast';
+import { ForTarget, Name, isDestrPattern, typeText } from './ast';
 import { FileAnalysis, Sym } from './analysis';
 import { BuiltinDoc, GlobalDoc, RawOpDoc } from './builtins';
 import { Inference, Resolved, Value, describeValue } from './infer';
@@ -113,12 +113,17 @@ function groupBits(bits: string): string {
 
 // ---- Things the user wrote ---------------------------------------------------
 
+/** A parameter with its type, when one is written. */
+export function paramLabel(p: Name): string {
+    return p.name + (p.typ ? ': ' + typeText(p.typ) : '');
+}
+
 export function signatureOf(sym: Sym): string {
-    if (sym.kind === 'method') {
-        return (sym.isStatic ? 'static ' : '') + 'proc ' + sym.name + '(' + (sym.params ?? []).map((p) => p.name).join(', ') + ')';
-    }
+    const params = '(' + (sym.params ?? []).map(paramLabel).join(', ') + ')';
+    const result = sym.node && 'result' in sym.node && sym.node.result ? ': ' + typeText(sym.node.result) : '';
+    if (sym.kind === 'method') return (sym.isStatic ? 'static ' : '') + 'proc ' + sym.name + params + result;
     const name = sym.node?.type === 'anon_func' ? '' : ' ' + sym.name;
-    return 'proc' + name + '(' + (sym.params ?? []).map((p) => p.name).join(', ') + ')';
+    return 'proc' + name + params + result;
 }
 
 function callableLabel(sym: Sym): string {
@@ -276,7 +281,7 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
                 out.push(omg(oneLine(file.text.slice(sym.node.start, sym.node.end))));
             } else {
                 const init = sym.init ? file.text.slice(sym.init.start, sym.init.end) : '…';
-                out.push(omg('alloc ' + sym.name + ' := ' + oneLine(init)));
+                out.push(omg('alloc ' + sym.name + (sym.typ ? ': ' + typeText(sym.typ) : '') + ' := ' + oneLine(init)));
             }
             const v = infer.valueOfSym(sym, 0);
             const t = describeValue(v);
@@ -289,7 +294,7 @@ export function symbolMarkdown(infer: Inference, sym: Sym, from: FileAnalysis): 
             break;
         }
         case 'param': {
-            out.push(omg(sym.name));
+            out.push(omg(sym.name + (sym.typ ? ': ' + typeText(sym.typ) : '')));
             const owner = sym.owner;
             out.push('*parameter of `' + (owner ? callableLabel(owner) : '?') + '`*');
             const d = owner ? paramDoc(owner.doc, sym.name) : undefined;

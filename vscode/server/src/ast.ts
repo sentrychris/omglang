@@ -9,6 +9,35 @@ export interface Span {
 
 export interface Name extends Span {
     name: string;
+    /** What is written behind it: `x: Int`. */
+    typ?: TypeRef;
+}
+
+/** A type as it is written: `Int`, `[String]?`, `zoo.Dog | None`. */
+export interface TypeRef extends Span {
+    /** The types it may be. More than one when there is a `|`. */
+    parts: TypePart[];
+}
+
+export interface TypePart extends Span {
+    /** The kind for `Int` and the like, `List` and `Dict` for `[T]` and `{T}`, and undefined for a class. */
+    kind?: string;
+    /** For a class: `Dog` or `zoo.Dog`. */
+    cls?: Expr;
+    /** What the items of a list or the values of a dict are. */
+    inner?: TypeRef;
+    /** There is a `?` behind it. */
+    optional: boolean;
+}
+
+export function typeText(t: TypeRef): string {
+    return t.parts.map((p) => {
+        let text = p.kind ?? '';
+        if (p.inner) text = p.kind === 'List' ? '[' + typeText(p.inner) + ']' : '{' + typeText(p.inner) + '}';
+        if (p.cls?.type === 'id') text = p.cls.name;
+        if (p.cls?.type === 'dot') text = (p.cls.obj.type === 'id' ? p.cls.obj.name : '') + '.' + p.cls.attr.name;
+        return text + (p.optional ? '?' : '');
+    }).join(' | ');
 }
 
 export type Expr =
@@ -76,6 +105,7 @@ export interface CoalesceExpr extends Span { type: 'coalesce'; left: Expr; right
 export interface AnonFuncExpr extends Span {
     type: 'anon_func';
     params: Name[];
+    result?: TypeRef;
     body: Block;
     headEnd: number;
     line: number;
@@ -108,6 +138,7 @@ export interface ClassMethod extends Span {
     type: 'method';
     name: Name;
     params: Name[];
+    result?: TypeRef;
     body: Block;
     headEnd: number;
     isStatic: boolean;
@@ -169,7 +200,7 @@ export interface LoopStmt extends StmtBase { type: 'loop'; cond: Expr; body: Blo
 export interface ForStmt extends StmtBase { type: 'for'; name: ForTarget; name2?: ForTarget | null; iter: Expr; body: Block }
 export interface BreakStmt extends StmtBase { type: 'break' }
 export interface ContinueStmt extends StmtBase { type: 'continue' }
-export interface FuncStmt extends StmtBase { type: 'func'; name: Name; params: Name[]; body: Block; headEnd: number }
+export interface FuncStmt extends StmtBase { type: 'func'; name: Name; params: Name[]; result?: TypeRef; body: Block; headEnd: number }
 export interface ClassStmt extends StmtBase {
     type: 'class';
     name: Name;

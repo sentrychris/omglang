@@ -3,7 +3,7 @@
 // that `add5` is the closure `add(x)`. It never guesses: when it cannot
 // tell, it says nothing.
 
-import { DictExpr, Expr, Stmt, isBlock } from './ast';
+import { DictExpr, Expr, Stmt, TypeRef, isBlock } from './ast';
 import { ClassInfo, FileAnalysis, Field, Occurrence, Sym, Target, classifyFree } from './analysis';
 import {
     BuiltinDoc, GlobalDoc, RawOpDoc, ValueType, builtin, raiser, rawOp, reservedGlobal
@@ -34,6 +34,11 @@ export type Resolved =
     | { k: 'missing-member'; container: Value; name: string };
 
 const MAX_DEPTH = 10;
+
+/** The kinds a type can name that say something about a value. */
+const KIND_VALUES: Record<string, ValueType> = {
+    None: 'none', Bool: 'bool', Int: 'int', Float: 'float', String: 'string', List: 'list', Dict: 'dict'
+};
 
 export class Inference {
     private readonly busy = new Set<Sym>();
@@ -287,11 +292,15 @@ export class Inference {
             case 'except':
                 return { k: 'type', type: 'string' };
             case 'param':
-                return undefined;
+                return this.valueOfType(sym.file, sym.typ, depth + 1);
             case 'loopvar': {
                 if (!sym.iter) return undefined;
                 this.busy.add(sym);
                 try {
+                    const typ = this.typeOf(sym.file, sym.iter);
+                    const part = typ?.typ.parts.length === 1 ? typ.typ.parts[0] : undefined;
+                    const items = part && part.kind === (sym.loopVarIndex === 1 ? 'Dict' : 'List') ? part.inner : undefined;
+                    if (typ && items && sym.loopVarIndex !== 0) return this.valueOfType(typ.file, items, depth + 1);
                     const it = this.valueOf(sym.file, sym.iter, depth + 1);
                     if (sym.loopVarIndex === 0) {
                         if (it && it.k === 'dict') return { k: 'type', type: 'string' };
@@ -328,13 +337,41 @@ export class Inference {
                         }
                     }
                     // A variable that is assigned again later may hold anything.
-                    if (v && (v.k === 'type' || v.k === 'proc') && sym.writes > 0) return undefined;
-                    return v;
+                    if (v && (v.k === 'type' || v.k === 'proc') && sym.writes > 0) v = undefined;
+                    return v ?? this.valueOfType(sym.file, sym.typ, depth + 1);
                 } finally {
                     this.busy.delete(sym);
                 }
             }
         }
+    }
+
+    /** What a type says about a value: the kind, or the class whose members it has. */
+    private valueOfType(file: FileAnalysis, t: TypeRef | undefined, depth: number): Value | undefined {
+        if (!t) return undefined;
+        const parts = t.parts.length > 1 ? t.parts.filter((p) => p.kind !== 'None') : t.parts;
+        if (parts.length !== 1) return undefined;
+        const [part] = parts;
+        if (part.cls) {
+            const cls = this.valueOf(file, part.cls, depth + 1);
+            return cls?.k === 'class' ? { k: 'instance', info: cls.info } : undefined;
+        }
+        if (part.optional || t.parts.length > 1 || !part.kind) return undefined;
+        const type = KIND_VALUES[part.kind];
+        return type ? { k: 'type', type } : undefined;
+    }
+
+    /** The type written for what a name holds or a call gives. */
+    private typeOf(file: FileAnalysis, e: Expr): { file: FileAnalysis; typ: TypeRef } | undefined {
+        if (e.type === 'id') {
+            const t = file.idTargets.get(e);
+            return t?.t === 'sym' && t.sym.typ ? { file: t.sym.file, typ: t.sym.typ } : undefined;
+        }
+        if (e.type !== 'call') return undefined;
+        const callee = this.valueOf(file, e.callee, 1);
+        const node = callee?.k === 'proc' ? callee.sym.node : undefined;
+        if (callee?.k !== 'proc' || !node || !('result' in node) || !node.result) return undefined;
+        return { file: callee.sym.file, typ: node.result };
     }
 
     valueOf(file: FileAnalysis, e: Expr, depth: number): Value | undefined {
@@ -413,6 +450,8 @@ export class Inference {
                 }
                 const o = this.valueOf(file, e.obj, depth + 1);
                 if (o && o.k === 'type' && o.type === 'string') return { k: 'type', type: 'string' };
+                const typ = this.typeOf(file, e.obj);
+                if (typ && typ.typ.parts.length === 1) return this.valueOfType(typ.file, typ.typ.parts[0].inner, depth + 1);
                 return undefined;
             }
             case 'slice': {
@@ -538,6 +577,8 @@ export class Inference {
             // A proc that sometimes returns a plain value we could not
             // name is still worth describing when the rest is an object.
             if (!agreed && result && result.k === 'type') result = undefined;
+            // A dict that is returned says more than `Dict` does.
+            if (result?.k !== 'dict') result = this.valueOfType(sym.file, sym.node.result, depth + 1) ?? result;
         } finally {
             this.busy.delete(sym);
         }

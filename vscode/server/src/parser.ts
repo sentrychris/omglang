@@ -9,7 +9,7 @@
 
 import {
     AnonFuncExpr, Block, CallExpr, ClassField, ClassMethod, ClassStmt, DestrPattern, DestrPatternItem,
-    DictCompExpr, DictEntry, Expr, ForTarget, FuncStmt, IfStmt, MatchArm, Name, Stmt
+    DictCompExpr, DictEntry, Expr, ForTarget, FuncStmt, IfStmt, MatchArm, Name, Stmt, TypePart, TypeRef
 } from './ast';
 import { LexResult, SyntaxIssue, TokKind, Token, tokenize } from './lexer';
 
@@ -64,6 +64,9 @@ const AUG_OPS: Partial<Record<TokKind, string>> = {
 };
 
 type R<T> = [T, number];
+
+/** The names of the kinds of value in a type. Any other name is a class. */
+export const TYPE_KINDS = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Dict', 'Proc', 'Any'];
 
 export function parse(lex: LexResult): ParseResult {
     const res = runParser(lex.tokens, 'program');
@@ -333,30 +336,87 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
         return [left, j];
     }
 
-    function parseParams(i: number): { params: Name[]; headEnd: number; next: number } {
+    /** The parameters of a proc and, behind them, what it returns. */
+    function parseParams(i: number): { params: Name[]; result?: TypeRef; headEnd: number; next: number } {
         let j = expect('LPAREN', i);
         j = skipNewlines(j);
         const params: Name[] = [];
-        if (kind(j) !== 'RPAREN') {
+        while (kind(j) !== 'RPAREN') {
             if (kind(j) !== 'ID') fail('Expected parameter name', j);
-            params.push(name(j));
+            const param = name(j);
+            params.push(param);
             j = skipNewlines(j + 1);
-            while (kind(j) === 'COMMA') {
-                j = skipNewlines(j + 1);
-                if (kind(j) === 'RPAREN') break;
-                if (kind(j) !== 'ID') fail('Expected parameter name', j);
-                params.push(name(j));
-                j = skipNewlines(j + 1);
+            if (kind(j) === 'COLON') {
+                const [typ, next] = parseType(skipNewlines(j + 1));
+                param.typ = typ;
+                j = skipNewlines(next);
             }
+            if (kind(j) !== 'COMMA') break;
+            j = skipNewlines(j + 1);
         }
-        if (kind(j) === 'ASSIGN' || kind(j) === 'COLON') {
-            fail(
-                "Expected ')' but got '" + describeToken(kind(j)) + "'", j,
-                'Parameters are plain names: no default values and no types.'
-            );
+        if (kind(j) === 'ASSIGN') {
+            fail("Expected ')' but got ':='", j, 'A parameter has no default value.');
         }
         j = expect('RPAREN', j);
-        return { params, headEnd: tok(j - 1).end, next: j };
+        let result: TypeRef | undefined;
+        if (kind(j) === 'COLON') [result, j] = parseType(j + 1);
+        return { params, result, headEnd: tok(j - 1).end, next: j };
+    }
+
+    function parseType(i: number): R<TypeRef> {
+        const [first, next] = parseTypePart(i);
+        const parts = [first];
+        let j = next;
+        while (kind(j) === 'PIPE') {
+            const [part, e] = parseTypePart(skipNewlines(j + 1));
+            parts.push(part);
+            j = e;
+        }
+        return [{ parts, start: first.start, end: tok(j - 1).end }, j];
+    }
+
+    function parseTypePart(i: number): R<TypePart> {
+        const k = kind(i);
+        const t = tok(i);
+        const part: TypePart = { optional: false, start: t.start, end: t.end };
+        let j = i + 1;
+        if (k === 'LBRACK' || k === 'LBRACE') {
+            const [inner, next] = parseType(skipNewlines(j));
+            j = expect(k === 'LBRACK' ? 'RBRACK' : 'RBRACE', skipNewlines(next));
+            part.kind = k === 'LBRACK' ? 'List' : 'Dict';
+            part.inner = inner;
+        } else if (k === 'ID') {
+            if (kind(j) === 'DOT') {
+                if (kind(j + 1) !== 'ID') fail("Expected the name of a class after '.'", j + 1);
+                const attr = name(j + 1);
+                part.cls = {
+                    type: 'dot', obj: { type: 'id', name: t.text, start: t.start, end: t.end }, attr,
+                    start: t.start, end: attr.end
+                };
+                j += 2;
+            } else if (TYPE_KINDS.includes(t.text)) {
+                part.kind = t.text;
+            } else {
+                part.cls = { type: 'id', name: t.text, start: t.start, end: t.end };
+            }
+        } else if (k === 'NONE' || k === 'FUNC') {
+            const [wrong, right] = k === 'NONE' ? ['none', 'None'] : ['proc', 'Proc'];
+            fail("There is no type '" + wrong + "'. It is called '" + right + "'", i);
+        } else {
+            fail('Expected a type', i);
+        }
+        if (kind(j) === 'QUESTION') {
+            part.optional = true;
+            j++;
+        }
+        part.end = tok(j - 1).end;
+        return [part, j];
+    }
+
+    function noFieldType(i: number): void {
+        if (kind(i) === 'COLON') {
+            fail('The fields of a class cannot have types, only variables, parameters and results', i);
+        }
     }
 
     function parsePostfix(i: number): R<Expr> {
@@ -539,9 +599,9 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
             case 'NONE':
                 return [{ type: 'none', start: t.start, end: t.end }, i + 1];
             case 'FUNC': {
-                const { params, headEnd, next } = parseParams(i + 1);
+                const { params, result, headEnd, next } = parseParams(i + 1);
                 const [body, e] = parseBlock(next);
-                const fn: AnonFuncExpr = { type: 'anon_func', params, body, headEnd, start: t.start, end: body.end, line: t.line };
+                const fn: AnonFuncExpr = { type: 'anon_func', params, result, body, headEnd, start: t.start, end: body.end, line: t.line };
                 return [fn, e];
             }
             case 'ID':
@@ -941,6 +1001,7 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
                         fail("Duplicate static member '" + sfName.name + "' in class '" + clsName.name + "'", fj);
                     }
                     staticFieldSet.add(sfName.name);
+                    noFieldType(fj + 1);
                     fj = expect('ASSIGN', fj + 1);
                     const [init, next] = parseExpr(fj);
                     const fld: ClassField = {
@@ -961,10 +1022,10 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
                         fail("Duplicate static member '" + smName.name + "' in class '" + clsName.name + "'", mj);
                     }
                     staticMethodSet.add(smName.name);
-                    const { params, headEnd, next } = parseParams(mj + 1);
+                    const { params, result, headEnd, next } = parseParams(mj + 1);
                     const [body, bEnd] = parseBlock(next);
                     const meth: ClassMethod = {
-                        type: 'method', name: smName, params, body, headEnd, isStatic: true,
+                        type: 'method', name: smName, params, result, body, headEnd, isStatic: true,
                         line: mTok.line, start: mTok.start, end: body.end
                     };
                     staticMethods.push(meth);
@@ -984,6 +1045,7 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
                     fail("Duplicate member '" + fName.name + "' in class '" + clsName.name + "'", fj);
                 }
                 instFieldSet.add(fName.name);
+                noFieldType(fj + 1);
                 fj = expect('ASSIGN', fj + 1);
                 const [init, next] = parseExpr(fj);
                 const fld: ClassField = {
@@ -1004,10 +1066,10 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
                     fail("Duplicate member '" + mName.name + "' in class '" + clsName.name + "'", mj);
                 }
                 instMethodSet.add(mName.name);
-                const { params, headEnd, next } = parseParams(mj + 1);
+                const { params, result, headEnd, next } = parseParams(mj + 1);
                 const [body, bEnd] = parseBlock(next);
                 const meth: ClassMethod = {
-                    type: 'method', name: mName, params, body, headEnd, isStatic: false,
+                    type: 'method', name: mName, params, result, body, headEnd, isStatic: false,
                     line: mTok.line, start: mTok.start, end: body.end
                 };
                 instMethods.push(meth);
@@ -1052,7 +1114,9 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
                     fail("Expected identifier after 'alloc'", i + 1, 'Write `alloc name := value`.');
                 }
                 const nm = name(i + 1);
-                const j = expect('ASSIGN', i + 2);
+                let j = i + 2;
+                if (kind(j) === 'COLON') [nm.typ, j] = parseType(j + 1);
+                j = expect('ASSIGN', j);
                 const [init, e] = parseExpr(j);
                 return [{ type: 'decl', name: nm, init, start, end: init.end, line }, e];
             }
@@ -1111,9 +1175,9 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
                     );
                 }
                 const nm = name(i + 1);
-                const { params, headEnd, next } = parseParams(i + 2);
+                const { params, result, headEnd, next } = parseParams(i + 2);
                 const [body, e] = parseBlock(next);
-                const fn: FuncStmt = { type: 'func', name: nm, params, body, headEnd, start, end: body.end, line };
+                const fn: FuncStmt = { type: 'func', name: nm, params, result, body, headEnd, start, end: body.end, line };
                 return [fn, e];
             }
             case 'RETURN': {
