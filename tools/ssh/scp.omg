@@ -1,0 +1,130 @@
+;;;omg
+
+# scp: copies files from one computer to another, through the connection that ssh
+# makes.
+
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/version.omg" as version
+import "../../std/files.omg" as files
+import "lib/client.omg" as client
+import "lib/config.omg" as config
+import "lib/copying.omg" as copying
+import "lib/sftp.omg" as sftp
+
+cmd.st.wrong := 255
+cmd.st.usage := "[-r] [-p] [-q] [-v] [-B] [-l KBIT] [-P PORT] [-i KEYFILE] [-J [USER@]HOST[:PORT]]\n           [-F FILE] [-c CIPHERS] [-o 'WORD=VALUE'] SOURCE... TARGET\n\nSOURCE and TARGET are files here, or [USER@]HOST:FILE and scp://[USER@]HOST[:PORT]/FILE\nthere, where FILE counts from the home directory and may have * ? and [...] in it."
+
+alloc open := {}            # computers that we are connected to
+
+proc main() {
+    alloc o := cmd.options("rpqvBl:P:i:J:F:c:o:CT3OAS:D:s46|h", {help: "h"})
+    if o.h > 0 { cmd.help() }
+    if o.O > 0 { cmd.fail("the older way of copying (-O) is not there, only that of SFTP") }
+    client.st.loud := o.v
+    client.st.quiet := o.q > 0
+    if length(o.rest) < 2 { cmd.bad_usage("what goes where?") }
+    alloc how := {all: o.r > 0, keep: o.p > 0, shown: o.q == 0, most: o.l == none ? 0 : cmd.number(o.l, "a speed in kbit/s") * 125}
+    alloc places := [place(p) for p in o.rest]
+    alloc to := list_pop(places)
+    alloc faults := 0
+    if to.host == none {
+        if length(places) > 1 and not is_dir(to.path) { cmd.fail(f"{to.path}: this is no directory, and there are several files for it") }
+        for p in places {
+            alloc c := copying.Copying(p.host == none ? none : reach(o, p), how)
+            if p.host == none {
+                c.wrong(p.path, "both are files here; cp copies those")
+            } else {
+                fetch(c, p.path, to.path)
+            }
+            faults += c.faults
+        }
+    } else {
+        alloc f := reach(o, to)
+        alloc c := copying.Copying(f, how)
+        alloc path := copying.plain(f, to.path)
+        alloc into := is_dir_there(f, path)
+        if length(places) > 1 and not into { cmd.fail(f"{o.rest[length(o.rest) - 1]}: this is no directory, and there are several files for it") }
+        for p in places {
+            if p.host == none {
+                c.store(p.path, into ? copying.under(path, copying.last_of(real(p.path))) : path)
+            } else {
+                over_here(o, p, c, path, into, how)
+            }
+        }
+        faults := c.faults
+    }
+    for key in dict_keys(open) {
+        open[key].close()
+        open[key].s.close()
+    }
+    cmd.st.code := faults > 0 ? 1 : 0
+}
+
+# "." and ".." have a name too.
+proc real(path) { return copying.last_of(path) == "" ? cmd.whole_path(path) : path }
+
+proc is_dir_there(f, path) {
+    try { return f.is_dir(path) } except e { return false }
+}
+
+# {user, host, port, path}, with the host none for a file here.
+proc place(text) {
+    if text[:6] == "scp://" {
+        alloc slash := str_find(text, "/", 6)
+        alloc p := config.place("ssh://" + (slash < 0 ? text[6:] : text[6:slash]), true)
+        if p == none { cmd.fail(f"{text}: this names no computer") }
+        p.path := slash < 0 ? "" : text[slash + 1:]
+        return p
+    }
+    alloc from := 0
+    alloc open_ := str_find(text, "[")
+    if open_ >= 0 and (open_ == 0 or text[open_ - 1] == "@") { from := str_find(text, "]") + 1 }
+    alloc colon := str_find(text, ":", from)
+    alloc slash := str_find(text, "/")
+    if colon < 1 or slash >= 0 and slash < colon { return {host: none, path: text} }
+    alloc p := config.place(text[:colon], false)
+    if p == none { cmd.fail(f"{text}: this names no computer") }
+    p.path := text[colon + 1:]
+    return p
+}
+
+proc reach(o, p) {
+    alloc key := f"{p.user} {p.host} {p.port}"
+    if has_key(open, key) { return open[key] }
+    alloc words := {P: "port", i: "identityfile", J: "proxyjump", c: "ciphers"}
+    alloc [s, wrong] := config.of_options(o.given, words, {B: ["batchmode", "yes"]})
+    if wrong != "" { cmd.bad_usage(wrong) }
+    # nothing but the files
+    for [word, value] in [["clearallforwardings", "yes"], ["remotecommand", "none"], ["requesttty", "no"]] { s.put(word, value) }
+    alloc f := sftp.open(client.connect(client.wanted(p, s, o.F)), proc(why) { cmd.fail(f"{p.host}: {why}") })
+    open[key] := f
+    return f
+}
+
+proc fetch(c, from, to) {
+    alloc list := []
+    try { list := copying.spread(c.f, copying.plain(c.f, from)) } except e { return c.wrong(from, e) }
+    if length(list) == 0 { return c.wrong(from, "nothing over there has such a name") }
+    if length(list) > 1 and not is_dir(to) { return c.wrong(to, "this is no directory, and there are several files for it") }
+    for [path, about] in list {
+        alloc name := copying.last_of(path)
+        if name == "" { name := copying.last_of(c.f.real(path)) }
+        c.fetch(path, is_dir(to) ? copying.under(to, name) : to, about)
+    }
+    return none
+}
+
+# From one other computer to a third: by way of a directory here that nobody else
+# can look into, as those two may not know each other.
+proc over_here(o, p, c, path, into, how) {
+    alloc dir := client.private_place("scp")
+    try {
+        alloc from := copying.Copying(reach(o, p), how)
+        fetch(from, p.path, dir)
+        for name in read_dir(dir) { c.store(copying.under(dir, name), into ? copying.under(path, name) : path) }
+        c.faults += from.faults
+    } finally { files.remove_tree(dir) }
+    return none
+}
+
+cmd.run("scp", main)
