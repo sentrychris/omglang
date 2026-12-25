@@ -2462,7 +2462,7 @@ OMG_NOINLINE static void omg_free_object(Value v) {
     }
     if (v.tag == OMG_BYTES) {
         omg_block((size_t)v.v.y->cap, 0);
-        free(v.v.y->data);
+        if (v.v.y->cap > 0) free(v.v.y->data);
         free(v.v.y);
         return;
     }
@@ -2472,7 +2472,7 @@ OMG_NOINLINE static void omg_free_object(Value v) {
         OmgList *l = v.v.l;
         for (int i = 0; i < l->len; i++) omg_dec(l->items[i]);
         omg_block((size_t)l->cap * sizeof(Value), 0);
-        free(l->items);
+        if (l->cap > 0) free(l->items);
         omg_node_gone(l->at);
         free(l);
     } else if (v.tag == OMG_DICT) {
@@ -2632,7 +2632,7 @@ OMG_NOINLINE static void omg_collect(void) {
         switch (wait[i] & OMG_NODE_BITS) {
             case OMG_NODE_LIST:
                 omg_block((size_t)((OmgList *)p)->cap * sizeof(Value), 0);
-                free(((OmgList *)p)->items);
+                if (((OmgList *)p)->cap > 0) free(((OmgList *)p)->items);
                 break;
             case OMG_NODE_DICT: {
                 OmgDict *d = (OmgDict *)p;
@@ -3342,7 +3342,31 @@ static char *omg_compound_to_bytes(Value v, size_t *out_len) {
  * Used by native-c.omg on statically typed byte lists, proven int-only
  * lists (TY_INT_LIST), and general lists (TY_LIST). Negative indices,
  * out-of-range accesses, and out-of-range byte values route to cold noinline
- * slow paths that set omg_current_line before raising the exact OMG error. */
+ * slow paths that set omg_current_line before raising the exact OMG error.
+ *
+ * Where the items are and how many come as arguments of their own, because
+ * both are constants for a list whose items have a place in the program. */
+
+/* The items of a list or byte list go to `place`. It is for one that never gets
+ * or loses an item from then on: without a capacity the place counts as nobody's
+ * memory, which is not freed. */
+static inline void omg_items_to(Value v, void *place) {
+    if (v.tag == OMG_BYTES) {
+        OmgBytes *b = v.v.y;
+        memcpy(place, b->data, (size_t)b->len);
+        omg_block((size_t)b->cap, 0);
+        free(b->data);
+        b->data = (unsigned char *)place;
+        b->cap = 0;
+    } else {
+        OmgList *l = v.v.l;
+        memcpy(place, l->items, (size_t)l->len * sizeof(Value));
+        omg_block((size_t)l->cap * sizeof(Value), 0);
+        free(l->items);
+        l->items = (Value *)place;
+        l->cap = 0;
+    }
+}
 
 OMG_NOINLINE static int64_t omg_bget_i64_slow(const OmgBytes *b, int64_t idx, int ln) {
     uint32_t saved_ln = omg_current_line;
@@ -3352,9 +3376,10 @@ OMG_NOINLINE static int64_t omg_bget_i64_slow(const OmgBytes *b, int64_t idx, in
     return (int64_t)b->data[real];
 }
 
-static inline int64_t omg_bget_i64(const OmgBytes *b, int64_t idx, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)b->len, 1)) {
-        return (int64_t)b->data[idx];
+static inline int64_t omg_bget_i64(const OmgBytes *b, const unsigned char *data, int64_t len,
+                                   int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        return (int64_t)data[idx];
     }
     return omg_bget_i64_slow(b, idx, ln);
 }
@@ -3371,9 +3396,10 @@ OMG_NOINLINE static void omg_bset_i64_slow(OmgBytes *b, int64_t idx, int64_t val
     omg_current_line = saved_ln;
 }
 
-static inline void omg_bset_i64(OmgBytes *b, int64_t idx, int64_t val, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)b->len && (uint64_t)val <= 255u, 1)) {
-        b->data[idx] = (unsigned char)val;
+static inline void omg_bset_i64(OmgBytes *b, unsigned char *data, int64_t len,
+                                int64_t idx, int64_t val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len && (uint64_t)val <= 255u, 1)) {
+        data[idx] = (unsigned char)val;
         return;
     }
     omg_bset_i64_slow(b, idx, val, ln);
@@ -3387,9 +3413,10 @@ OMG_NOINLINE static void omg_bset_val_slow(OmgBytes *b, int64_t idx, Value val, 
     omg_current_line = saved_ln;
 }
 
-static inline void omg_bset_val(OmgBytes *b, int64_t idx, Value val, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)b->len && val.tag == OMG_INT && (uint64_t)val.v.i <= 255u, 1)) {
-        b->data[idx] = (unsigned char)val.v.i;
+static inline void omg_bset_val(OmgBytes *b, unsigned char *data, int64_t len,
+                                int64_t idx, Value val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len && val.tag == OMG_INT && (uint64_t)val.v.i <= 255u, 1)) {
+        data[idx] = (unsigned char)val.v.i;
         return;
     }
     omg_bset_val_slow(b, idx, val, ln);
@@ -3403,9 +3430,10 @@ OMG_NOINLINE static int64_t omg_lget_i64_slow(const OmgList *l, int64_t idx, int
     return l->items[real].v.i;
 }
 
-static inline int64_t omg_lget_i64(const OmgList *l, int64_t idx, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        return l->items[idx].v.i;
+static inline int64_t omg_lget_i64(const OmgList *l, const Value *items, int64_t len,
+                                   int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        return items[idx].v.i;
     }
     return omg_lget_i64_slow(l, idx, ln);
 }
@@ -3418,9 +3446,10 @@ OMG_NOINLINE static void omg_lset_i64_fast_slow(OmgList *l, int64_t idx, int64_t
     omg_current_line = saved_ln;
 }
 
-static inline void omg_lset_i64_fast(OmgList *l, int64_t idx, int64_t val, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        l->items[idx].v.i = val;
+static inline void omg_lset_i64_fast(OmgList *l, Value *items, int64_t len,
+                                     int64_t idx, int64_t val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        items[idx].v.i = val;
         return;
     }
     omg_lset_i64_fast_slow(l, idx, val, ln);
@@ -3434,10 +3463,11 @@ OMG_NOINLINE static void omg_lset_int_safe_slow(OmgList *l, int64_t idx, int64_t
     omg_current_line = saved_ln;
 }
 
-static inline void omg_lset_int_safe(OmgList *l, int64_t idx, int64_t val, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        Value old = l->items[idx];
-        l->items[idx] = omg_int(val);
+static inline void omg_lset_int_safe(OmgList *l, Value *items, int64_t len,
+                                     int64_t idx, int64_t val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        Value old = items[idx];
+        items[idx] = omg_int(val);
         omg_dec(old);
         return;
     }
@@ -3452,9 +3482,10 @@ OMG_NOINLINE static double omg_lget_f64_slow(const OmgList *l, int64_t idx, int 
     return l->items[real].v.f;
 }
 
-static inline double omg_lget_f64(const OmgList *l, int64_t idx, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        return l->items[idx].v.f;
+static inline double omg_lget_f64(const OmgList *l, const Value *items, int64_t len,
+                                  int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        return items[idx].v.f;
     }
     return omg_lget_f64_slow(l, idx, ln);
 }
@@ -3467,9 +3498,10 @@ OMG_NOINLINE static void omg_lset_f64_fast_slow(OmgList *l, int64_t idx, double 
     omg_current_line = saved_ln;
 }
 
-static inline void omg_lset_f64_fast(OmgList *l, int64_t idx, double val, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        l->items[idx].v.f = val;
+static inline void omg_lset_f64_fast(OmgList *l, Value *items, int64_t len,
+                                     int64_t idx, double val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        items[idx].v.f = val;
         return;
     }
     omg_lset_f64_fast_slow(l, idx, val, ln);
@@ -3483,10 +3515,11 @@ OMG_NOINLINE static void omg_lset_f64_safe_slow(OmgList *l, int64_t idx, double 
     omg_current_line = saved_ln;
 }
 
-static inline void omg_lset_f64_safe(OmgList *l, int64_t idx, double val, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        Value old = l->items[idx];
-        l->items[idx] = omg_float(val);
+static inline void omg_lset_f64_safe(OmgList *l, Value *items, int64_t len,
+                                     int64_t idx, double val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        Value old = items[idx];
+        items[idx] = omg_float(val);
         omg_dec(old);
         return;
     }
@@ -3501,9 +3534,10 @@ OMG_NOINLINE static void omg_lset_val_slow(OmgList *l, int64_t idx, Value val, i
     omg_current_line = saved_ln;
 }
 
-static inline void omg_lset_val(OmgList *l, int64_t idx, Value val, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        omg_assign(&l->items[idx], val);
+static inline void omg_lset_val(OmgList *l, Value *items, int64_t len,
+                                int64_t idx, Value val, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        omg_assign(&items[idx], val);
         return;
     }
     omg_lset_val_slow(l, idx, val, ln);
@@ -3519,9 +3553,10 @@ OMG_NOINLINE static Value omg_lget_val_slow(const OmgList *l, int64_t idx, int l
     return v;
 }
 
-static inline Value omg_lget_val(const OmgList *l, int64_t idx, int ln) {
-    if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
-        Value v = l->items[idx];
+static inline Value omg_lget_val(const OmgList *l, const Value *items, int64_t len,
+                                 int64_t idx, int ln) {
+    if (__builtin_expect((uint64_t)idx < (uint64_t)len, 1)) {
+        Value v = items[idx];
         omg_inc(v);
         return v;
     }

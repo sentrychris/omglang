@@ -70,6 +70,7 @@ alloc LEAK := 6                # a goes where nobody follows it
 alloc ITEMS := 7               # the items of a are among those of the result, a list of its own
 alloc LETTER := 8              # an ITEM whose items have a rule of their own
 alloc DONE := 9                # an ITEMS that has one
+alloc KEYS := 10               # dict_keys(a): nothing comes of it when a is no dict
 alloc rules := []
 
 # What is in a list or dict is a node too, one for all its items: a variable
@@ -114,6 +115,7 @@ alloc waiting := {}            # label -> the operands that are on the stack the
 alloc touched := {}            # name of a global -> the procs that read or store it
 alloc first_use := {}          # name of a global -> the first instruction of the top level that needs it to be set
 alloc sure_from := {}          # name of a global -> the first store on the top level that no way leads around
+alloc levels := []             # instruction -> how many operands are on the stack before it, or -1
 alloc lost := false            # did the program do something that is not understood here?
 
 proc node(can_be) {
@@ -190,6 +192,7 @@ proc made(what, a, b) {
     if what == ONLY { return a & b }
     if what == ITEM or what == LETTER { return (a & BYTES != 0 ? INT : 0) | (a & TEXT) }
     if what == PIECE { return a & (TEXT | LIST | BYTES) }
+    if what == KEYS { return a & DICT != 0 ? LIST : 0 }
     if what >= LEAK { return 0 }
     # A Bool counts as an Int here, and so does a text with a number in it.
     alloc whole := what == SUM ? INT | BOOL : INT | BOOL | TEXT
@@ -457,6 +460,7 @@ proc body(who, lo, hi) {
         alloc op := code[i][0]
         alloc arg := code[i][1]
         alloc n := length(stack)
+        levels[i] := n
         if has_key(PLAIN, op) {
             alloc effect := PLAIN[op]
             if effect[0] > 0 { list_truncate(stack, n - effect[0]) }
@@ -641,7 +645,13 @@ proc builtin(name, many, stack) {
         alloc to := container(BYTES)
         flow(-INT, items[to])
         return to
-    } elif name == "dict_keys" or name == "read_dir" {
+    } elif name == "dict_keys" and many == 1 {
+        # Every `for` over a list has one, in case that it is a dict.
+        alloc to := container(0)
+        flow(-TEXT, items[to])
+        rule(KEYS, stack[first], -1, to)
+        return to
+    } elif name == "read_dir" {
         alloc to := container(LIST)
         flow(-TEXT, items[to])
         return to
@@ -782,6 +792,7 @@ proc start(program, procs, about, main_end, jumps) {
     by_others := []
     first_run := {}
     left := list_repeat(0, length(code))
+    levels := list_repeat(-1, length(code))
     on := list_repeat(0, length(code))
     uses := []
     news := []
@@ -968,6 +979,164 @@ proc direct(who, i) {
 # Is the variable `name` a global one in the proc `who`?
 proc is_global(who, name) {
     return who == "" or has_key(locals[who], name) == false
+}
+
+# Has the global variable `name` a value for certain when instruction i of the
+# proc `who` runs?
+proc is_set(who, name, i) {
+    if lost or has_key(sure_from, name) == false { return false }
+    return who == "" ? i > sure_from[name] : runs_before(who, sure_from[name]) == false
+}
+
+# The program once more, with the names of imports read from the variables that
+# hold them, and the values of global variables that never change in place of
+# those. Each instruction stays where it is.
+proc shorter(main_end) {
+    alloc out := code[:]
+    alloc constants := {}
+    for name, at in stored_at {
+        if at >= 0 and has_key(sure_from, name) and sure_from[name] == at {
+            alloc value := constant(name)
+            if value != none { constants[name] := value }
+        }
+    }
+    shorten(out, "", 0, main_end, constants)
+    for who, about in info { shorten(out, who, about["body_start"], about["body_end"], constants) }
+    if lost == false {
+        find_switches(out, "", 0, main_end)
+        for who, about in info { find_switches(out, who, about["body_start"], about["body_end"]) }
+    }
+    return out
+}
+
+proc shorten(out, who, lo, hi, constants) {
+    for i in lo..hi {
+        alloc name := code[i][1]
+        if code[i][0] == "ATTR" {
+            alloc value := direct(who, i)
+            if value == none or is_set(who, code[i - 1][1], i - 1) == false { continue }
+            out[i - 1] := ["NOP", false]
+            # The variable was set before the import was.
+            out[i] := value[0] == "LOAD" and has_key(constants, value[1]) ? constants[value[1]] : value
+        } elif code[i][0] == "LOAD" and has_key(constants, name) and is_global(who, name) and is_set(who, name, i) {
+            out[i] := constants[name]
+        }
+    }
+}
+
+# A row of tests like
+#     if op == 1 { ... } elif op == 2 or op == 3 { ... } elif op == 4 { ... }
+# becomes one SWITCH, in place of the second instruction of the row; nothing
+# leads to the rest of it any more. The tests are not looked for by their shape.
+# Instead the program is followed from the first of them on, as far as it does
+# nothing but compute with this variable and numbers: once for each number that
+# it is compared with, and once for all others.
+alloc LEAST := 4               # numbers, or it stays as it is
+
+proc find_switches(out, who, lo, hi) {
+    alloc heads := {}          # where loops begin: they are only entered there
+    for i in lo..hi {
+        for t in be.goes_to(out[i]) {
+            if t <= i { heads[t] := true }
+        }
+    }
+    alloc seen := {}           # the tests that are part of a row
+    for i in lo..hi - 2 {
+        if out[i][0] != "LOAD" or out[i + 1][0] != "PUSH_INT" or out[i + 2][0] != "EQ" or levels[i] != 0 or has_key(seen, i) or has_key(joins, i + 1) { continue }
+        alloc name := out[i][1]
+        if held(who, name) != INT or (is_global(who, name) ? is_set(who, name, i) : always_set(who, name)) == false { continue }
+        alloc numbers := []
+        alloc arg := [follow_tests(out, name, i, none, heads, numbers, seen)]
+        if length(numbers) < LEAST { continue }
+        for number in numbers {
+            append(arg, number)
+            append(arg, follow_tests(out, name, i, number, heads, [], {}))
+        }
+        out[i + 1] := ["SWITCH", arg]
+    }
+}
+
+# Where the program is, with nothing on the stack, once it has done all from
+# instruction i on that depends on nothing but the variable `name`, which holds
+# `value`: none stands for a number that is none of those that it is compared
+# with. These go to `numbers`, and the reads of the variable to `seen`.
+proc follow_tests(out, name, i, value, heads, numbers, seen) {
+    alloc at := i
+    alloc stack := []
+    alloc first := true
+    loop true {
+        alloc n := length(stack)
+        if n == 0 {
+            at := i
+            if first == false and has_key(heads, i) { return at }
+        }
+        first := false
+        alloc op := out[i][0]
+        alloc arg := out[i][1]
+        if op == "LOAD" {
+            if arg != name { return at }
+            seen[i] := true
+            append(stack, value)
+        } elif op == "PUSH_INT" or op == "PUSH_BOOL" {
+            append(stack, arg)
+        } elif op == "JUMP" {
+            if arg <= i { return at }
+            i := arg
+            continue
+        } elif op == "JUMP_IF_FALSE" {
+            if type_of(stack[n - 1]) != 1 or arg <= i { return at }
+            if list_pop(stack) == false {
+                i := arg
+                continue
+            }
+        } elif op == "AND" or op == "OR" {
+            alloc b := list_pop(stack)
+            alloc a := list_pop(stack)
+            if type_of(a) != 1 or type_of(b) != 1 { return at }
+            append(stack, op == "AND" ? a and b : a or b)
+        } elif has_key(COMPARES, op) {
+            alloc b := list_pop(stack)
+            alloc a := list_pop(stack)
+            if a == none or b == none {
+                alloc number := a == none ? b : a
+                if type_of(number) != 2 or (op != "EQ" and op != "NE") { return at }
+                if not_in(numbers, number) { append(numbers, number) }
+                append(stack, op == "NE")
+            } else {
+                if type_of(a) != 2 or type_of(b) != 2 { return at }
+                append(stack, op == "EQ" ? a == b : op == "NE" ? a != b : op == "LT" ? a < b : op == "LE" ? a <= b : op == "GT" ? a > b : a >= b)
+            }
+        } elif op != "NOP" {
+            return at
+        }
+        i := i + 1
+    }
+}
+
+alloc COMPARES := freeze({EQ: 1, NE: 1, LT: 1, LE: 1, GT: 1, GE: 1})
+
+proc not_in(numbers, number) {
+    return (number in numbers) == false
+}
+
+# The global lists and byte lists that have the same number of items from the
+# start to the end, name -> how many. A back end can give the items of these a
+# place in the program itself; all of them together fit into ROOM bytes.
+alloc ROOM := 4194304
+
+proc fixed_lists() {
+    alloc out := {}
+    alloc room := ROOM
+    for name, at in stored_at {
+        if at < 0 or has_key(sure_from, name) == false or sure_from[name] != at { continue }
+        alloc many := fixed_length(name)
+        alloc size := held("", name) == LIST ? 16 * many : many
+        if many > 0 and size <= room {
+            room := room - size
+            out[name] := many
+        }
+    }
+    return out
 }
 
 # Does a list that `from` holds stay as long as it is? It goes on from there

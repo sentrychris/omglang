@@ -23,15 +23,17 @@
 # end and live in backend.omg.
 
 import "backend.omg" as be
+import "kinds.omg" as kinds
 
-# === Type lattice & virtual slot kinds ====================================
+# === Types & virtual slot kinds ===========================================
+#
+# What a variable or a value on the stack holds, for certain, as far as it
+# makes a difference to the C written for it. kinds.omg finds it out.
 
-alloc TY_UNSET      := 0
 alloc TY_INT        := 1
 alloc TY_BOOL       := 2
 alloc TY_FLOAT      := 3
 alloc TY_BYTES      := 4
-alloc TY_EMPTY_LIST := 5
 alloc TY_INT_LIST   := 6
 alloc TY_FLOAT_LIST := 7
 alloc TY_LIST       := 8
@@ -48,18 +50,26 @@ alloc SK_LIST_BORROW      := 7
 
 alloc MAX_SCALAR_DEPTH := 64
 
-proc is_list_ty(t) {
-    return t == TY_EMPTY_LIST or t == TY_INT_LIST or t == TY_FLOAT_LIST or t == TY_LIST
+# Type of a list -> what its items are kept in, the C function that gets one,
+# the field of Value that has the list, and the kind of slot that this makes.
+alloc ITEM_GETTERS := freeze({
+    "4": ["iv", "omg_bget_i64", "y", SK_INT], "6": ["iv", "omg_lget_i64", "l", SK_INT],
+    "7": ["fv", "omg_lget_f64", "l", SK_FLOAT], "8": ["sv", "omg_lget_val", "l", SK_VAL]
+})
+
+# The type for a set of kinds, and of those of the items if it is a list.
+proc ty_of(can_be, items) {
+    if can_be == kinds.INT { return TY_INT }
+    if can_be == kinds.BOOL { return TY_BOOL }
+    if can_be == kinds.FLOAT { return TY_FLOAT }
+    if can_be == kinds.BYTES { return TY_BYTES }
+    if can_be != kinds.LIST { return TY_ANY }
+    return items == kinds.INT ? TY_INT_LIST : items == kinds.FLOAT ? TY_FLOAT_LIST : TY_LIST
 }
 
-proc ty_join(a, b) {
-    if a == TY_UNSET { return b }
-    if b == TY_UNSET { return a }
-    if a == b { return a }
-    if a == TY_EMPTY_LIST and is_list_ty(b) { return b }
-    if b == TY_EMPTY_LIST and is_list_ty(a) { return a }
-    if is_list_ty(a) and is_list_ty(b) { return TY_LIST }
-    return TY_ANY
+# The type of the variable `name` of the proc `who`, "" for the top level.
+proc ty_of_var(who, name) {
+    return ty_of(kinds.held(who, name), kinds.items_held(who, name))
 }
 
 proc ty_to_ctype(ty) {
@@ -111,6 +121,17 @@ proc c_escape(s) {
 
 proc c_var(name) {
     return "v_" + name
+}
+
+# Where the items of a global list are that never changes its length.
+proc c_items(name) {
+    return "omg_items_" + name
+}
+
+# To be done after the store of such a list.
+proc move_items(name, ctx) {
+    if var_is_global_in_ctx(name, ctx) == false or has_key(ctx["analysis"]["fixed"], name) == false { return "" }
+    return " omg_items_to(" + c_var(name) + ", " + c_items(name) + ");"
 }
 
 proc c_fn_name(idx) {
@@ -348,47 +369,6 @@ alloc BUILTIN_FLOAT_SET := freeze({
     bits_to_float: true
 })
 
-alloc BUILTIN_BYTES_SET := freeze({
-    bytes_repeat: true, to_bytes: true, string_bytes: true,
-    stdin_read_bytes: true, random_bytes: true
-})
-
-alloc BUILTIN_LIST_SET := freeze({
-    dict_keys: true, read_dir: true, tcp_poll: true
-})
-
-proc builtin_inferred_type(name, argc, arg0_ty, arg1_ty) {
-    if has_key(BUILTIN_INT_SET, name)   { return TY_INT }
-    if has_key(BUILTIN_BOOL_SET, name)  { return TY_BOOL }
-    if has_key(BUILTIN_FLOAT_SET, name) { return TY_FLOAT }
-    if has_key(BUILTIN_BYTES_SET, name) { return TY_BYTES }
-    if has_key(BUILTIN_LIST_SET, name)  { return TY_LIST }
-    if name == "abs" and argc == 1 {
-        if arg0_ty == TY_INT   { return TY_INT }
-        if arg0_ty == TY_FLOAT { return TY_FLOAT }
-        if arg0_ty == TY_UNSET { return TY_UNSET }
-        return TY_ANY
-    }
-    if name == "pow" and argc == 2 {
-        if arg0_ty == TY_FLOAT or arg1_ty == TY_FLOAT { return TY_FLOAT }
-        if arg0_ty == TY_UNSET or arg1_ty == TY_UNSET { return TY_UNSET }
-        return TY_ANY
-    }
-    if name == "list_repeat" and argc == 2 {
-        if arg0_ty == TY_INT   { return TY_INT_LIST }
-        if arg0_ty == TY_FLOAT { return TY_FLOAT_LIST }
-        if arg0_ty == TY_UNSET { return TY_UNSET }
-        return TY_LIST
-    }
-    if name == "list_pop" and (argc == 1 or argc == 2) {
-        if arg0_ty == TY_BYTES or arg0_ty == TY_INT_LIST { return TY_INT }
-        if arg0_ty == TY_FLOAT_LIST { return TY_FLOAT }
-        if arg0_ty == TY_UNSET or arg0_ty == TY_EMPTY_LIST { return TY_UNSET }
-        return TY_ANY
-    }
-    return TY_ANY
-}
-
 # === Depth & CFG analysis =================================================
 
 # Compute exact entry stack depth for every reachable instruction in [lo, hi).
@@ -415,7 +395,19 @@ proc compute_depths(code, lo, hi, funcs) {
         alloc op := instr[0]
         alloc arg := instr[1]
 
-        if op == "JUMP" {
+        if op == "SWITCH" {
+            for tgt in be.goes_to(instr) {
+                if d < 1 or tgt < lo or tgt >= hi or (depths[tgt - lo] != -1 and depths[tgt - lo] != d - 1) {
+                    ok := false
+                    break
+                }
+                if depths[tgt - lo] == -1 {
+                    depths[tgt - lo] := d - 1
+                    append(work, tgt)
+                    append(work, d - 1)
+                }
+            }
+        } elif op == "JUMP" {
             alloc tgt := arg
             if tgt < lo or tgt >= hi { ok := false break }
             alloc tidx := tgt - lo
@@ -584,6 +576,12 @@ proc stack_need(code, lo, hi, funcs) {
                 d := d - 1
                 append(work, instr[1])
                 append(work, d)
+            } elif op == "SWITCH" {
+                for t in be.goes_to(instr) {
+                    append(work, t)
+                    append(work, d - 1)
+                }
+                stop := true
             } elif op == "SETUP_EXCEPT" {
                 append(work, instr[1])
                 append(work, d + 1)
@@ -640,1048 +638,17 @@ proc is_global_ref(nm, finfo) {
     return true
 }
 
-# Exact barrier BFS: returns true iff EVERY path from `body_start` to any
-# `LOAD nm` or `STORE nm` passes through a `STORE_LOCAL nm` first.
-proc check_local_barrier_init(code, body_start, body_end, nm) {
-    alloc len := body_end - body_start
-    alloc visited := list_repeat(false, len)
-    visited[0] := true
-    alloc work := [body_start]
-    alloc head := 0
-    loop head < length(work) {
-        alloc pc := work[head]
-        head := head + 1
-        alloc instr := code[pc]
-        alloc op := instr[0]
-        alloc arg := instr[1]
-        if (op == "LOAD" or op == "STORE") and arg == nm {
-            return false
-        }
-        if op == "STORE_LOCAL" and arg == nm {
-            # Barrier: nm is now initialized along this path!
-            op := op
-        } elif op == "JUMP" {
-            alloc t := arg - body_start
-            if t >= 0 and t < len and visited[t] == false {
-                visited[t] := true
-                append(work, arg)
-            }
-        } elif op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" {
-            alloc t := arg - body_start
-            if t >= 0 and t < len and visited[t] == false {
-                visited[t] := true
-                append(work, arg)
-            }
-            if pc + 1 < body_end and visited[pc + 1 - body_start] == false {
-                visited[pc + 1 - body_start] := true
-                append(work, pc + 1)
-            }
-        } elif op == "RET" or op == "TCALL" or op == "RAISE" or op == "HALT" {
-            op := op
-        } else {
-            if pc + 1 < body_end and visited[pc + 1 - body_start] == false {
-                visited[pc + 1 - body_start] := true
-                append(work, pc + 1)
-            }
-        }
-    }
-    return true
-}
-
-# Determine which non-boxed, non-param locals in `fname` are provably never
-# read or stored while OMG_UNSET.
-proc compute_local_always_init(code, info, targets) {
-    alloc body_start := info["body_start"]
-    alloc body_end := info["body_end"]
-    alloc locals := info["locals"]
-    alloc boxed_set := info["boxed_set"]
-    alloc self_name := info["self_name"]
-
-    alloc first_branch := body_end
-    alloc first_decl := {}
-    alloc is_mf := {}
-    alloc first_use := {}
-    alloc max_use := {}
-
-    alloc pc := body_start
-    loop pc < body_end {
-        alloc instr := code[pc]
-        alloc op := instr[0]
-        alloc arg := instr[1]
-        if (op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE") and first_branch == body_end {
-            first_branch := pc
-        }
-        if op == "STORE_LOCAL" {
-            if has_key(first_decl, arg) == false {
-                first_decl[arg] := pc
-            }
-        } elif op == "MAKE_FUNC" {
-            alloc tnm := arg
-            alloc stripped := be.strip_mod_prefix(tnm)
-            if stripped != false { tnm := stripped }
-            is_mf[tnm] := true
-        } elif op == "LOAD" or op == "STORE" {
-            if has_key(locals, arg) {
-                if has_key(first_use, arg) == false {
-                    first_use[arg] := pc
-                }
-                max_use[arg] := pc
-            }
-        }
-        pc := pc + 1
-    }
-
-    # Sorted list of jump targets in this function for fast range checks.
-    alloc tkeys := dict_keys(targets)
-    alloc always_init := {}
-    alloc lkeys := dict_keys(locals)
-    alloc i := 0
-    alloc nl := length(lkeys)
-    loop i < nl {
-        alloc nm := lkeys[i]
-        if nm != self_name and has_key(boxed_set, nm) == false and has_key(is_mf, nm) == false and has_key(first_decl, nm) {
-            if has_key(first_use, nm) == false {
-                always_init[nm] := true
-            } else {
-                alloc dpc := first_decl[nm]
-                alloc upc := first_use[nm]
-                if dpc < first_branch and upc > dpc {
-                    always_init[nm] := true
-                } elif upc > dpc {
-                    alloc mpc := max_use[nm]
-                    alloc has_inner_tgt := false
-                    alloc ti := 0
-                    alloc nt := length(tkeys)
-                    loop ti < nt {
-                        alloc tpc := int(tkeys[ti])
-                        if tpc > dpc and tpc <= mpc {
-                            has_inner_tgt := true
-                            break
-                        }
-                        ti := ti + 1
-                    }
-                    if has_inner_tgt == false {
-                        always_init[nm] := true
-                    } elif check_local_barrier_init(code, body_start, body_end, nm) {
-                        always_init[nm] := true
-                    }
-                }
-            }
-        }
-        i := i + 1
-    }
-    return always_init
-}
-
 # === Whole-program static analysis ========================================
 
-# Helper used when CALL happens in scan_call_values_body.
-proc arg_count_safe(fname, funcs) {
-    if has_key(funcs, fname) {
-        return length(funcs[fname][0])
+# label -> the types of what is on the stack there
+proc join_types(targets, depths, lo) {
+    alloc out := {}
+    for key in dict_keys(targets) {
+        alloc t := int(key)
+        alloc many := depths[t - lo]
+        if many > 0 { out[t] := [ty_of(kinds.held_at(t, k), kinds.items_held_at(t, k)) for k in 0..many] }
     }
-    return 0
-}
-
-# Whether the program has classes. Then what is called with n arguments
-# may be a method, whose proc has one more parameter, the object.
-alloc c_has_classes := false
-
-proc c_find_classes(code) {
-    c_has_classes := false
-    for instr in code {
-        if (instr[0] == "STORE_ATTR" or instr[0] == "PUSH_STR") and (instr[1] == "__methods__" or instr[1] == "__new__") {
-            c_has_classes := true
-            return false
-        }
-    }
-    return false
-}
-
-# A call with n arguments whose target is not known.
-proc mark_unknown_call(arities, n) {
-    arities[n] := true
-    if c_has_classes {
-        arities[n + 1] := true
-    }
-    return false
-}
-
-# Scan one body for CALL_VALUE instructions, proving single-target closure
-# locals where possible and marking unknown CALL_VALUE arities otherwise.
-proc scan_call_values_body(code, lo, hi, depths_ok, depths, max_d, targets, finfo, is_main, funcs, indirect_targets, unknown_cv_arities) {
-    if depths_ok == false {
-        alloc pc := lo
-        loop pc < hi {
-            if code[pc][0] == "CALL_VALUE" {
-                mark_unknown_call(unknown_cv_arities, code[pc][1])
-            } elif code[pc][0] == "CALL_METHOD" {
-                mark_unknown_call(unknown_cv_arities, code[pc][1][1])
-            } elif code[pc][0] == "BUILTIN" and code[pc][1][0] == "ffi_callback" {
-                alloc ka := 0
-                loop ka <= 6 {
-                    mark_unknown_call(unknown_cv_arities, ka)
-                    ka := ka + 1
-                }
-            }
-            pc := pc + 1
-        }
-        return false
-    }
-
-    alloc mf_target := {}
-    alloc mf_bad := {}
-    alloc pc := lo
-    loop pc < hi {
-        alloc instr := code[pc]
-        alloc op := instr[0]
-        alloc arg := instr[1]
-        if op == "STORE" or op == "STORE_LOCAL" {
-            mf_bad[arg] := true
-        } elif op == "MAKE_FUNC" {
-            alloc tnm := arg
-            if is_main == false {
-                alloc stripped := be.strip_mod_prefix(tnm)
-                if stripped != false { tnm := stripped }
-            }
-            if has_key(mf_target, tnm) {
-                mf_bad[tnm] := true
-            } else {
-                mf_target[tnm] := arg
-            }
-        }
-        pc := pc + 1
-    }
-    alloc unique_mf := {}
-    alloc mkeys := dict_keys(mf_target)
-    alloc mi := 0
-    loop mi < length(mkeys) {
-        alloc tnm := mkeys[mi]
-        if has_key(mf_bad, tnm) == false and is_main == false {
-            if has_key(finfo["locals"], tnm) and has_key(finfo["boxed_set"], tnm) == false and has_key(finfo["captured_set"], tnm) == false and has_key(finfo["params_set"], tnm) == false {
-                unique_mf[tnm] := mf_target[tnm]
-            }
-        }
-        mi := mi + 1
-    }
-
-    alloc slot_fn := list_repeat("", max_d + 4)
-    pc := lo
-    loop pc < hi {
-        alloc d := depths[pc - lo]
-        if d >= 0 {
-            if has_key(targets, pc) {
-                alloc k := 0
-                loop k < d {
-                    slot_fn[k] := ""
-                    k := k + 1
-                }
-            }
-            alloc instr := code[pc]
-            alloc op := instr[0]
-            alloc arg := instr[1]
-            if op == "LOAD" {
-                if has_key(unique_mf, arg) {
-                    slot_fn[d] := unique_mf[arg]
-                } else {
-                    slot_fn[d] := ""
-                }
-            } elif op == "CALL_VALUE" {
-                alloc base_d := d - arg - 1
-                alloc callee := ""
-                if base_d >= 0 {
-                    callee := slot_fn[base_d]
-                }
-                if callee != "" {
-                    # With fewer arguments that is another version of it.
-                    indirect_targets[has_key(funcs, callee + "$" + arg) ? callee + "$" + arg : callee] := true
-                } else {
-                    mark_unknown_call(unknown_cv_arities, arg)
-                }
-                if base_d >= 0 {
-                    slot_fn[base_d] := ""
-                }
-            } elif op == "CALL_METHOD" {
-                mark_unknown_call(unknown_cv_arities, arg[1])
-                slot_fn[d - arg[1] - 1] := ""
-            } elif op == "PUSH_INT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" {
-                slot_fn[d] := ""
-            } elif op == "INDEX" or op == "ADD" or op == "SUB" or op == "MUL" or op == "DIV" or op == "FLOOR_DIV" or op == "MOD" or op == "EQ" or op == "NE" or op == "LT" or op == "LE" or op == "GT" or op == "GE" or op == "BAND" or op == "BOR" or op == "BXOR" or op == "SHL" or op == "SHR" or op == "AND" or op == "OR" {
-                slot_fn[d - 2] := ""
-            } elif op == "SLICE" {
-                slot_fn[d - 3] := ""
-            } elif op == "NEG" or op == "NOT" or op == "ATTR" {
-                slot_fn[d - 1] := ""
-            } elif op == "BUILD_LIST" {
-                slot_fn[d - arg] := ""
-            } elif op == "BUILD_DICT" {
-                slot_fn[d - 2 * arg] := ""
-            } elif op == "BUILTIN" {
-                if arg[0] == "ffi_callback" {
-                    alloc ka := 0
-                    loop ka <= 6 {
-                        mark_unknown_call(unknown_cv_arities, ka)
-                        ka := ka + 1
-                    }
-                }
-                slot_fn[d - arg[1]] := ""
-            } elif op == "CALL" {
-                alloc ac := arg_count_safe(arg, funcs)
-                if d - ac >= 0 {
-                    slot_fn[d - ac] := ""
-                }
-            }
-        }
-        pc := pc + 1
-    }
-    return false
-}
-
-proc clamp_list_ty(t, no_int, no_flt) {
-    if t == TY_INT_LIST and no_int { return TY_LIST }
-    if t == TY_FLOAT_LIST and no_flt { return TY_LIST }
-    if t == TY_EMPTY_LIST and no_int and no_flt { return TY_LIST }
-    return t
-}
-
-proc is_scalar_nonlist_ty(t) {
-    return t == TY_INT or t == TY_FLOAT or t == TY_BOOL or t == TY_BYTES
-}
-
-# Helper: mark a global (vk==1), local (vk==2), or param (vk==3) as unable to
-# stay TY_INT_LIST, demoting it to TY_LIST if currently TY_INT_LIST (or
-# TY_EMPTY_LIST when also non-float-list). Returns true if any state changed.
-proc mark_non_intlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-    if vk == 1 {
-        if has_key(glob_ty, vn) and is_scalar_nonlist_ty(glob_ty[vn]) { return false }
-        if has_key(glob_non_intlist, vn) == false {
-            glob_non_intlist[vn] := true
-            if has_key(glob_ty, vn) {
-                alloc gt := glob_ty[vn]
-                if gt == TY_INT_LIST or (gt == TY_EMPTY_LIST and has_key(glob_non_fltlist, vn)) {
-                    glob_ty[vn] := TY_LIST
-                }
-            }
-            return true
-        }
-    } elif vk == 2 {
-        if has_key(my_lty, vn) and is_scalar_nonlist_ty(my_lty[vn]) { return false }
-        if has_key(my_lnil, vn) == false {
-            my_lnil[vn] := true
-            if has_key(my_lty, vn) {
-                alloc lt := my_lty[vn]
-                if lt == TY_INT_LIST or (lt == TY_EMPTY_LIST and has_key(my_lnfl, vn)) {
-                    my_lty[vn] := TY_LIST
-                }
-            }
-            return true
-        }
-    } elif vk == 3 {
-        if has_key(my_pty, vn) and is_scalar_nonlist_ty(my_pty[vn]) { return false }
-        if has_key(my_pnil, vn) == false {
-            my_pnil[vn] := true
-            if has_key(my_pty, vn) {
-                alloc pt := my_pty[vn]
-                if pt == TY_INT_LIST or (pt == TY_EMPTY_LIST and has_key(my_pnfl, vn)) {
-                    my_pty[vn] := TY_LIST
-                }
-            }
-            return true
-        }
-    }
-    return false
-}
-
-# Helper: mark a global (vk==1), local (vk==2), or param (vk==3) as unable to
-# stay TY_FLOAT_LIST, demoting it to TY_LIST if currently TY_FLOAT_LIST (or
-# TY_EMPTY_LIST when also non-int-list). Returns true if any state changed.
-proc mark_non_fltlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-    if vk == 1 {
-        if has_key(glob_ty, vn) and is_scalar_nonlist_ty(glob_ty[vn]) { return false }
-        if has_key(glob_non_fltlist, vn) == false {
-            glob_non_fltlist[vn] := true
-            if has_key(glob_ty, vn) {
-                alloc gt := glob_ty[vn]
-                if gt == TY_FLOAT_LIST or (gt == TY_EMPTY_LIST and has_key(glob_non_intlist, vn)) {
-                    glob_ty[vn] := TY_LIST
-                }
-            }
-            return true
-        }
-    } elif vk == 2 {
-        if has_key(my_lty, vn) and is_scalar_nonlist_ty(my_lty[vn]) { return false }
-        if has_key(my_lnfl, vn) == false {
-            my_lnfl[vn] := true
-            if has_key(my_lty, vn) {
-                alloc lt := my_lty[vn]
-                if lt == TY_FLOAT_LIST or (lt == TY_EMPTY_LIST and has_key(my_lnil, vn)) {
-                    my_lty[vn] := TY_LIST
-                }
-            }
-            return true
-        }
-    } elif vk == 3 {
-        if has_key(my_pty, vn) and is_scalar_nonlist_ty(my_pty[vn]) { return false }
-        if has_key(my_pnfl, vn) == false {
-            my_pnfl[vn] := true
-            if has_key(my_pty, vn) {
-                alloc pt := my_pty[vn]
-                if pt == TY_FLOAT_LIST or (pt == TY_EMPTY_LIST and has_key(my_pnil, vn)) {
-                    my_pty[vn] := TY_LIST
-                }
-            }
-            return true
-        }
-    }
-    return false
-}
-
-proc mark_non_homog(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-    alloc c1 := mark_non_intlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl)
-    alloc c2 := mark_non_fltlist(vk, vn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl)
-    return c1 or c2
-}
-
-proc upgrade_empty_list_var(vk, vn, target_ty, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-    if vk == 1 {
-        if has_key(glob_ty, vn) and glob_ty[vn] == TY_EMPTY_LIST {
-            if target_ty == TY_INT_LIST and has_key(glob_non_intlist, vn) == false {
-                glob_ty[vn] := TY_INT_LIST
-                return true
-            }
-            if target_ty == TY_FLOAT_LIST and has_key(glob_non_fltlist, vn) == false {
-                glob_ty[vn] := TY_FLOAT_LIST
-                return true
-            }
-        }
-    } elif vk == 2 {
-        if has_key(my_lty, vn) and my_lty[vn] == TY_EMPTY_LIST {
-            if target_ty == TY_INT_LIST and has_key(my_lnil, vn) == false {
-                my_lty[vn] := TY_INT_LIST
-                return true
-            }
-            if target_ty == TY_FLOAT_LIST and has_key(my_lnfl, vn) == false {
-                my_lty[vn] := TY_FLOAT_LIST
-                return true
-            }
-        }
-    } elif vk == 3 {
-        if has_key(my_pty, vn) and my_pty[vn] == TY_EMPTY_LIST {
-            if target_ty == TY_INT_LIST and has_key(my_pnil, vn) == false {
-                my_pty[vn] := TY_INT_LIST
-                return true
-            }
-            if target_ty == TY_FLOAT_LIST and has_key(my_pnfl, vn) == false {
-                my_pty[vn] := TY_FLOAT_LIST
-                return true
-            }
-        }
-    }
-    return false
-}
-
-# One abstract-interpretation pass over body [lo, hi) for type inference and
-# TY_INT_LIST / TY_FLOAT_LIST escape detection (across globals, locals, and
-# direct-call parameters). Returns true if any inferred type or flag changed.
-proc infer_body_pass(code, lo, hi, depths, max_d, targets, join_ty, cur_fn, finfo, funcs, analysis) {
-    alloc glob_always_init := analysis["glob_always_init"]
-    alloc glob_ty := analysis["glob_ty"]
-    alloc glob_non_intlist := analysis["glob_non_intlist"]
-    alloc glob_non_fltlist := analysis["glob_non_fltlist"]
-    alloc param_ty := analysis["param_ty"]
-    alloc param_non_intlist := analysis["param_non_intlist"]
-    alloc param_non_fltlist := analysis["param_non_fltlist"]
-    alloc local_ty := analysis["local_ty"]
-    alloc local_always_init := analysis["local_always_init"]
-    alloc local_non_intlist := analysis["local_non_intlist"]
-    alloc local_non_fltlist := analysis["local_non_fltlist"]
-    alloc ret_ty := analysis["ret_ty"]
-    alloc can_opt := analysis["can_opt"]
-    alloc indirect_targets := analysis["indirect_targets"]
-    alloc non_escaping_export_load := analysis["non_escaping_export_load"]
-    alloc all_func_info := analysis["func_info"]
-
-    alloc in_fn := cur_fn != ""
-    alloc my_params_set := {}
-    alloc my_locals := {}
-    alloc my_boxed := {}
-    alloc my_captured := {}
-    alloc my_linit := {}
-    alloc my_lty := {}
-    alloc my_lnil := {}
-    alloc my_lnfl := {}
-    alloc my_pty := {}
-    alloc my_pnil := {}
-    alloc my_pnfl := {}
-    if in_fn {
-        my_params_set := finfo["params_set"]
-        my_locals := finfo["locals"]
-        my_boxed := finfo["boxed_set"]
-        my_captured := finfo["captured_set"]
-        my_linit := local_always_init[cur_fn]
-        my_lty := local_ty[cur_fn]
-        my_lnil := local_non_intlist[cur_fn]
-        my_lnfl := local_non_fltlist[cur_fn]
-        my_pty := param_ty[cur_fn]
-        my_pnil := param_non_intlist[cur_fn]
-        my_pnfl := param_non_fltlist[cur_fn]
-    }
-
-    alloc slot_ty := list_repeat(TY_ANY, max_d + 4)
-    alloc slot_vk := list_repeat(0, max_d + 4)
-    alloc slot_vn := list_repeat("", max_d + 4)
-    alloc slot_lpc := list_repeat(-1, max_d + 4)
-    alloc changed := false
-    alloc prev_falls := false
-
-    alloc pc := lo
-    loop pc < hi {
-        alloc d := depths[pc - lo]
-        if d < 0 {
-            prev_falls := false
-            pc := pc + 1
-            continue
-        }
-
-        if has_key(targets, pc) {
-            if prev_falls and d > 0 {
-                alloc jt := join_ty[pc]
-                alloc jk := 0
-                loop jk < d {
-                    alloc nt := ty_join(jt[jk], slot_ty[jk])
-                    if nt != jt[jk] {
-                        jt[jk] := nt
-                        changed := true
-                    }
-                    if slot_vk[jk] != 0 {
-                        if mark_non_homog(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                            changed := true
-                        }
-                    }
-                    jk := jk + 1
-                }
-            }
-            if d > 0 {
-                alloc jt2 := join_ty[pc]
-                alloc jk2 := 0
-                loop jk2 < d {
-                    slot_ty[jk2] := jt2[jk2]
-                    slot_vk[jk2] := 0
-                    slot_vn[jk2] := ""
-                    slot_lpc[jk2] := -1
-                    jk2 := jk2 + 1
-                }
-            }
-        }
-
-        alloc instr := code[pc]
-        alloc op := instr[0]
-        alloc arg := instr[1]
-        prev_falls := true
-
-        if op == "PUSH_INT" {
-            slot_ty[d] := TY_INT
-            slot_vk[d] := 0
-        } elif op == "PUSH_BOOL" {
-            slot_ty[d] := TY_BOOL
-            slot_vk[d] := 0
-        } elif op == "PUSH_FLOAT_BITS" {
-            slot_ty[d] := TY_FLOAT
-            slot_vk[d] := 0
-        } elif op == "PUSH_STR" or op == "PUSH_NONE" {
-            slot_ty[d] := TY_ANY
-            slot_vk[d] := 0
-        } elif op == "LOAD" {
-            alloc nm := arg
-            slot_vk[d] := 0
-            slot_vn[d] := ""
-            slot_lpc[d] := pc
-            if in_fn and (has_key(my_boxed, nm) or has_key(my_captured, nm)) {
-                slot_ty[d] := TY_ANY
-            } elif in_fn and has_key(my_params_set, nm) {
-                slot_ty[d] := my_pty[nm]
-                slot_vk[d] := 3
-                slot_vn[d] := nm
-            } elif in_fn and has_key(my_locals, nm) {
-                if has_key(my_linit, nm) {
-                    slot_ty[d] := my_lty[nm]
-                    slot_vk[d] := 2
-                    slot_vn[d] := nm
-                } else {
-                    slot_ty[d] := TY_ANY
-                }
-            } else {
-                if has_key(glob_always_init, nm) {
-                    slot_ty[d] := glob_ty[nm]
-                    slot_vk[d] := 1
-                    slot_vn[d] := nm
-                } else {
-                    slot_ty[d] := TY_ANY
-                }
-            }
-        } elif op == "STORE" or op == "STORE_LOCAL" {
-            alloc nm := arg
-            alloc vty := slot_ty[d - 1]
-            alloc svk := slot_vk[d - 1]
-            alloc svn := slot_vn[d - 1]
-            alloc target_kind := 0
-            if in_fn and (has_key(my_boxed, nm) or has_key(my_captured, nm)) {
-                target_kind := 0
-            } elif in_fn and has_key(my_params_set, nm) {
-                target_kind := 3
-                alloc np := clamp_list_ty(ty_join(my_pty[nm], vty), has_key(my_pnil, nm), has_key(my_pnfl, nm))
-                if np != my_pty[nm] {
-                    my_pty[nm] := np
-                    changed := true
-                }
-            } elif in_fn and has_key(my_locals, nm) {
-                target_kind := 2
-                if has_key(my_linit, nm) {
-                    alloc nl := clamp_list_ty(ty_join(my_lty[nm], vty), has_key(my_lnil, nm), has_key(my_lnfl, nm))
-                    if nl != my_lty[nm] {
-                        my_lty[nm] := nl
-                        changed := true
-                    }
-                }
-            } else {
-                target_kind := 1
-                if has_key(glob_always_init, nm) {
-                    alloc ng := clamp_list_ty(ty_join(glob_ty[nm], vty), has_key(glob_non_intlist, nm), has_key(glob_non_fltlist, nm))
-                    if ng != glob_ty[nm] {
-                        glob_ty[nm] := ng
-                        changed := true
-                    }
-                }
-            }
-            if svk != 0 {
-                alloc safe_int := false
-                alloc safe_flt := false
-                if target_kind == 1 and has_key(glob_always_init, nm) {
-                    alloc tty := glob_ty[nm]
-                    if has_key(glob_non_intlist, nm) == false and (tty == TY_INT_LIST or tty == TY_EMPTY_LIST or tty == TY_UNSET) {
-                        safe_int := true
-                    }
-                    if has_key(glob_non_fltlist, nm) == false and (tty == TY_FLOAT_LIST or tty == TY_EMPTY_LIST or tty == TY_UNSET) {
-                        safe_flt := true
-                    }
-                } elif target_kind == 2 and has_key(my_linit, nm) {
-                    alloc ltty := my_lty[nm]
-                    if has_key(my_lnil, nm) == false and (ltty == TY_INT_LIST or ltty == TY_EMPTY_LIST or ltty == TY_UNSET) {
-                        safe_int := true
-                    }
-                    if has_key(my_lnfl, nm) == false and (ltty == TY_FLOAT_LIST or ltty == TY_EMPTY_LIST or ltty == TY_UNSET) {
-                        safe_flt := true
-                    }
-                } elif target_kind == 3 {
-                    alloc ptty := my_pty[nm]
-                    if has_key(my_pnil, nm) == false and (ptty == TY_INT_LIST or ptty == TY_EMPTY_LIST or ptty == TY_UNSET) {
-                        safe_int := true
-                    }
-                    if has_key(my_pnfl, nm) == false and (ptty == TY_FLOAT_LIST or ptty == TY_EMPTY_LIST or ptty == TY_UNSET) {
-                        safe_flt := true
-                    }
-                }
-                if safe_int == false {
-                    if mark_non_intlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                        changed := true
-                    }
-                }
-                if safe_flt == false {
-                    if mark_non_fltlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                        changed := true
-                    }
-                }
-            }
-        } elif op == "POP" or op == "EMIT" or op == "ASSERT" {
-            op := op
-        } elif op == "EXPECT" {
-            # A value that has passed the test is one of the kind.
-            alloc known := expected_ty(arg[1])
-            if known != TY_ANY {
-                slot_ty[d - 1] := known
-                slot_vk[d - 1] := 0
-            }
-        } elif op == "ADD" {
-            alloc ta := slot_ty[d - 2]
-            alloc tb := slot_ty[d - 1]
-            alloc res := TY_ANY
-            if ta == TY_INT and tb == TY_INT {
-                res := TY_INT
-            } elif (ta == TY_FLOAT and (tb == TY_FLOAT or tb == TY_INT)) or (ta == TY_INT and tb == TY_FLOAT) {
-                res := TY_FLOAT
-            } elif ta == TY_BYTES and tb == TY_BYTES {
-                res := TY_BYTES
-            } elif is_list_ty(ta) and is_list_ty(tb) {
-                res := ty_join(ta, tb)
-            } elif (is_list_ty(ta) or ta == TY_BYTES) and (is_list_ty(tb) or tb == TY_BYTES) {
-                res := TY_LIST
-            } elif (ta == TY_UNSET and tb != TY_ANY) or (tb == TY_UNSET and ta != TY_ANY) {
-                res := TY_UNSET
-            }
-            slot_ty[d - 2] := res
-            slot_vk[d - 2] := 0
-        } elif op == "SUB" or op == "MUL" or op == "FLOOR_DIV" or op == "MOD" {
-            alloc ta := slot_ty[d - 2]
-            alloc tb := slot_ty[d - 1]
-            alloc res := TY_ANY
-            if ta == TY_INT and tb == TY_INT {
-                res := TY_INT
-            } elif ta == TY_FLOAT or tb == TY_FLOAT {
-                res := TY_FLOAT
-            } elif ta == TY_UNSET or tb == TY_UNSET {
-                res := TY_UNSET
-            }
-            slot_ty[d - 2] := res
-            slot_vk[d - 2] := 0
-        } elif op == "DIV" {
-            slot_ty[d - 2] := TY_FLOAT
-            slot_vk[d - 2] := 0
-        } elif op == "NEG" {
-            alloc ta := slot_ty[d - 1]
-            if ta == TY_INT {
-                slot_ty[d - 1] := TY_INT
-            } elif ta == TY_FLOAT {
-                slot_ty[d - 1] := TY_FLOAT
-            } elif ta == TY_UNSET {
-                slot_ty[d - 1] := TY_UNSET
-            } else {
-                slot_ty[d - 1] := TY_ANY
-            }
-            slot_vk[d - 1] := 0
-        } elif op == "BAND" or op == "BOR" or op == "BXOR" or op == "SHL" or op == "SHR" {
-            slot_ty[d - 2] := TY_INT
-            slot_vk[d - 2] := 0
-        } elif op == "NOT" {
-            slot_ty[d - 1] := TY_INT
-            slot_vk[d - 1] := 0
-        } elif op == "EQ" or op == "NE" or op == "LT" or op == "LE" or op == "GT" or op == "GE" or op == "AND" or op == "OR" {
-            slot_ty[d - 2] := TY_BOOL
-            slot_vk[d - 2] := 0
-        } elif op == "INDEX" {
-            alloc tb := slot_ty[d - 2]
-            if tb == TY_BYTES or tb == TY_INT_LIST {
-                slot_ty[d - 2] := TY_INT
-            } elif tb == TY_FLOAT_LIST {
-                slot_ty[d - 2] := TY_FLOAT
-            } elif tb == TY_UNSET or tb == TY_EMPTY_LIST {
-                slot_ty[d - 2] := TY_UNSET
-            } else {
-                slot_ty[d - 2] := TY_ANY
-            }
-            slot_vk[d - 2] := 0
-        } elif op == "SLICE" {
-            alloc tb := slot_ty[d - 3]
-            if tb == TY_BYTES {
-                slot_ty[d - 3] := TY_BYTES
-            } elif tb == TY_INT_LIST {
-                slot_ty[d - 3] := TY_INT_LIST
-            } elif tb == TY_FLOAT_LIST {
-                slot_ty[d - 3] := TY_FLOAT_LIST
-            } elif tb == TY_EMPTY_LIST {
-                slot_ty[d - 3] := TY_EMPTY_LIST
-            } elif tb == TY_LIST {
-                slot_ty[d - 3] := TY_LIST
-            } elif tb == TY_UNSET {
-                slot_ty[d - 3] := TY_UNSET
-            } else {
-                slot_ty[d - 3] := TY_ANY
-            }
-            slot_vk[d - 3] := 0
-        } elif op == "STORE_INDEX" {
-            alloc bvk := slot_vk[d - 3]
-            alloc bvn := slot_vn[d - 3]
-            alloc vty := slot_ty[d - 1]
-            if bvk != 0 and vty != TY_UNSET {
-                if vty != TY_INT {
-                    if mark_non_intlist(bvk, bvn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                        changed := true
-                    }
-                }
-                if vty != TY_FLOAT {
-                    if mark_non_fltlist(bvk, bvn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                        changed := true
-                    }
-                }
-            }
-            alloc vvk := slot_vk[d - 1]
-            if vvk != 0 {
-                if mark_non_homog(vvk, slot_vn[d - 1], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                    changed := true
-                }
-            }
-        } elif op == "ATTR" {
-            slot_ty[d - 1] := TY_ANY
-            slot_vk[d - 1] := 0
-        } elif op == "STORE_ATTR" {
-            if slot_vk[d - 1] != 0 {
-                if mark_non_homog(slot_vk[d - 1], slot_vn[d - 1], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                    changed := true
-                }
-            }
-        } elif op == "BUILD_LIST" {
-            alloc n := arg
-            alloc base := d - n
-            alloc all_int := n > 0
-            alloc all_flt := n > 0
-            alloc can_int := n > 0
-            alloc can_flt := n > 0
-            alloc k := 0
-            loop k < n {
-                alloc et := slot_ty[base + k]
-                if et != TY_INT { all_int := false }
-                if et != TY_FLOAT { all_flt := false }
-                if et != TY_INT and et != TY_UNSET { can_int := false }
-                if et != TY_FLOAT and et != TY_UNSET { can_flt := false }
-                if slot_vk[base + k] != 0 {
-                    if mark_non_homog(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                        changed := true
-                    }
-                }
-                k := k + 1
-            }
-            if n == 0 {
-                slot_ty[base] := TY_EMPTY_LIST
-            } elif all_int {
-                slot_ty[base] := TY_INT_LIST
-            } elif all_flt {
-                slot_ty[base] := TY_FLOAT_LIST
-            } elif can_int or can_flt {
-                slot_ty[base] := TY_UNSET
-            } else {
-                slot_ty[base] := TY_LIST
-            }
-            slot_vk[base] := 0
-        } elif op == "BUILD_DICT" {
-            alloc n := arg
-            alloc base := d - 2 * n
-            alloc k := 0
-            loop k < 2 * n {
-                if slot_vk[base + k] != 0 and has_key(non_escaping_export_load, slot_lpc[base + k]) == false {
-                    if mark_non_homog(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                        changed := true
-                    }
-                }
-                k := k + 1
-            }
-            slot_ty[base] := TY_ANY
-            slot_vk[base] := 0
-        } elif op == "BUILTIN" {
-            alloc bname := arg[0]
-            alloc bargc := arg[1]
-            alloc base := d - bargc
-            alloc k := 0
-            loop k < bargc {
-                if slot_vk[base + k] != 0 {
-                    alloc svk := slot_vk[base + k]
-                    alloc svn := slot_vn[base + k]
-                    alloc safe_b := false
-                    if bname == "length" and bargc == 1 {
-                        safe_b := true
-                    } elif (bname == "window_draw" or bname == "audio_write") and bargc == 3 and k == 1 {
-                        safe_b := true
-                    } elif bname == "list_truncate" and bargc == 2 and k == 0 {
-                        safe_b := true
-                    } elif bname == "list_pop" and (bargc == 1 or bargc == 2) and k == 0 {
-                        safe_b := true
-                    } elif bname == "type_of" and bargc == 1 {
-                        safe_b := true
-                    } elif bname == "append" and bargc == 2 and k == 0 {
-                        safe_b := true
-                        alloc avty := slot_ty[base + 1]
-                        if avty == TY_INT {
-                            if mark_non_fltlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                                changed := true
-                            }
-                            if upgrade_empty_list_var(svk, svn, TY_INT_LIST, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                                changed := true
-                            }
-                        } elif avty == TY_FLOAT {
-                            if mark_non_intlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                                changed := true
-                            }
-                            if upgrade_empty_list_var(svk, svn, TY_FLOAT_LIST, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                                changed := true
-                            }
-                        } elif avty != TY_UNSET {
-                            if mark_non_homog(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                                changed := true
-                            }
-                        }
-                    }
-                    if safe_b == false {
-                        if mark_non_homog(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                            changed := true
-                        }
-                    }
-                }
-                k := k + 1
-            }
-            alloc a0 := TY_ANY
-            alloc a1 := TY_ANY
-            if bargc >= 1 { a0 := slot_ty[base] }
-            if bargc >= 2 { a1 := slot_ty[base + 1] }
-            slot_ty[base] := builtin_inferred_type(bname, bargc, a0, a1)
-            slot_vk[base] := 0
-        } elif op == "CALL" or op == "TCALL" {
-            alloc callee := arg
-            alloc cparams := funcs[callee][0]
-            alloc np := length(cparams)
-            alloc base := d - np
-            alloc c_can_spec := has_key(can_opt, callee) and can_opt[callee] and has_key(indirect_targets, callee) == false
-            alloc c_pty := param_ty[callee]
-            alloc c_pni := param_non_intlist[callee]
-            alloc c_pnf := param_non_fltlist[callee]
-            alloc c_boxed := all_func_info[callee]["boxed_set"]
-            alloc k := 0
-            loop k < np {
-                alloc aty := slot_ty[base + k]
-                alloc pnm := cparams[k]
-                alloc p_can := c_can_spec and has_key(c_boxed, pnm) == false
-                if p_can {
-                    alloc old_pt := c_pty[pnm]
-                    alloc new_pt := clamp_list_ty(ty_join(old_pt, aty), has_key(c_pni, pnm), has_key(c_pnf, pnm))
-                    if new_pt != old_pt {
-                        c_pty[pnm] := new_pt
-                        changed := true
-                    }
-                }
-                if slot_vk[base + k] != 0 {
-                    alloc svk := slot_vk[base + k]
-                    alloc svn := slot_vn[base + k]
-                    alloc safe_int := false
-                    alloc safe_flt := false
-                    if p_can {
-                        alloc cpt := c_pty[pnm]
-                        if has_key(c_pni, pnm) == false and (cpt == TY_INT_LIST or cpt == TY_EMPTY_LIST or cpt == TY_UNSET) {
-                            safe_int := true
-                        }
-                        if has_key(c_pnf, pnm) == false and (cpt == TY_FLOAT_LIST or cpt == TY_EMPTY_LIST or cpt == TY_UNSET) {
-                            safe_flt := true
-                        }
-                    }
-                    if safe_int == false {
-                        if mark_non_intlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                            changed := true
-                        }
-                    }
-                    if safe_flt == false {
-                        if mark_non_fltlist(svk, svn, glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                            changed := true
-                        }
-                    }
-                }
-                k := k + 1
-            }
-            alloc crt := ret_ty[callee]
-            if op == "CALL" {
-                slot_ty[base] := crt
-                slot_vk[base] := 0
-            } else {
-                if in_fn {
-                    alloc nrt := ty_join(ret_ty[cur_fn], crt)
-                    if nrt == TY_INT_LIST or nrt == TY_FLOAT_LIST or nrt == TY_EMPTY_LIST { nrt := TY_LIST }
-                    if nrt != ret_ty[cur_fn] {
-                        ret_ty[cur_fn] := nrt
-                        changed := true
-                    }
-                }
-                prev_falls := false
-            }
-        } elif op == "CALL_VALUE" or op == "CALL_METHOD" {
-            alloc np := arg
-            if op == "CALL_METHOD" { np := arg[1] }
-            alloc base := d - np - 1
-            alloc k := 0
-            loop k <= np {
-                if slot_vk[base + k] != 0 {
-                    if mark_non_homog(slot_vk[base + k], slot_vn[base + k], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                        changed := true
-                    }
-                }
-                k := k + 1
-            }
-            slot_ty[base] := TY_ANY
-            slot_vk[base] := 0
-        } elif op == "RET" {
-            alloc rv_ty := slot_ty[d - 1]
-            if slot_vk[d - 1] != 0 {
-                if mark_non_homog(slot_vk[d - 1], slot_vn[d - 1], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                    changed := true
-                }
-            }
-            if in_fn {
-                alloc nrt := ty_join(ret_ty[cur_fn], rv_ty)
-                if nrt == TY_INT_LIST or nrt == TY_FLOAT_LIST or nrt == TY_EMPTY_LIST { nrt := TY_LIST }
-                if nrt != ret_ty[cur_fn] {
-                    ret_ty[cur_fn] := nrt
-                    changed := true
-                }
-            }
-            prev_falls := false
-        } elif op == "JUMP" {
-            alloc tgt := arg
-            alloc td := depths[tgt - lo]
-            if td > 0 {
-                alloc jt := join_ty[tgt]
-                alloc jk := 0
-                loop jk < td {
-                    alloc nt := ty_join(jt[jk], slot_ty[jk])
-                    if nt != jt[jk] {
-                        jt[jk] := nt
-                        changed := true
-                    }
-                    if slot_vk[jk] != 0 {
-                        if mark_non_homog(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                            changed := true
-                        }
-                    }
-                    jk := jk + 1
-                }
-            }
-            prev_falls := false
-        } elif op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" {
-            alloc tgt := arg
-            alloc td := depths[tgt - lo]
-            if td > 0 {
-                alloc jt := join_ty[tgt]
-                alloc jk := 0
-                loop jk < td {
-                    alloc nt := ty_join(jt[jk], slot_ty[jk])
-                    if nt != jt[jk] {
-                        jt[jk] := nt
-                        changed := true
-                    }
-                    if slot_vk[jk] != 0 {
-                        if mark_non_homog(slot_vk[jk], slot_vn[jk], glob_ty, glob_non_intlist, glob_non_fltlist, my_lty, my_lnil, my_lnfl, my_pty, my_pnil, my_pnfl) {
-                            changed := true
-                        }
-                    }
-                    jk := jk + 1
-                }
-            }
-        } elif op == "RAISE" or op == "HALT" {
-            prev_falls := false
-        }
-
-        pc := pc + 1
-    }
-    return changed
-}
-
-proc init_join_ty_map(targets, depths, lo) {
-    alloc jm := {}
-    alloc tkeys := dict_keys(targets)
-    alloc i := 0
-    alloc n := length(tkeys)
-    loop i < n {
-        alloc tpc := int(tkeys[i])
-        alloc td := depths[tpc - lo]
-        if td > 0 {
-            jm[tpc] := list_repeat(TY_UNSET, td)
-        }
-        i := i + 1
-    }
-    return jm
+    return out
 }
 
 proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
@@ -1691,15 +658,12 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
 
     # --- 1. Per-function CFG / depth / try / file-uniformity scan ---
     alloc has_try := {}
-    alloc fn_depths_ok := {}
     alloc fn_depths := {}
     alloc fn_max_depth := {}
     alloc fn_targets := {}
     alloc has_direct := {}
     alloc can_opt := {}
-    alloc use_fast_body := {}
     alloc uniform_file := {}
-    alloc all_jump_targets := {}
 
     alloc i := 0
     loop i < nf {
@@ -1721,24 +685,15 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
         has_try[fname] := f_try
 
         alloc dres := compute_depths(code, bs, be_end, funcs)
-        fn_depths_ok[fname] := dres[0]
         fn_depths[fname] := dres[1]
         fn_max_depth[fname] := dres[2]
 
         alloc tgts := be.collect_jump_targets(code, bs, be_end)
         fn_targets[fname] := tgts
-        alloc tk := dict_keys(tgts)
-        alloc ti := 0
-        loop ti < length(tk) {
-            all_jump_targets[tk[ti]] := true
-            ti := ti + 1
-        }
-
         alloc hd := length(info["captured_list"]) == 0 and info["self_name"] == false
         has_direct[fname] := hd
         alloc co := hd and (f_try == false) and dres[0] and dres[2] <= MAX_SCALAR_DEPTH
         can_opt[fname] := co
-        use_fast_body[fname] := co
 
         alloc uf := true
         pc := bs
@@ -1766,505 +721,75 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
         mpc := mpc + 1
     }
     alloc main_dres := compute_depths(code, 0, main_end, funcs)
-    alloc main_depths_ok := main_dres[0]
     alloc main_depths := main_dres[1]
     alloc main_max_depth := main_dres[2]
     alloc main_targets := be.collect_jump_targets(code, 0, main_end)
-    alloc mtk := dict_keys(main_targets)
-    alloc mti := 0
-    loop mti < length(mtk) {
-        all_jump_targets[mtk[mti]] := true
-        mti := mti + 1
-    }
-    alloc main_can_opt := (main_has_try == false) and main_depths_ok
-    alloc main_use_fast := main_can_opt and main_max_depth <= MAX_SCALAR_DEPTH
+    alloc main_use_fast := main_has_try == false and main_dres[0] and main_max_depth <= MAX_SCALAR_DEPTH
 
-    # --- 2. Indirect-call (CALL_VALUE) target analysis ---
-    alloc indirect_targets := {}
-    alloc unknown_cv_arities := {}
-    c_find_classes(code)
-    scan_call_values_body(code, 0, main_end, main_depths_ok, main_depths, main_max_depth, main_targets, {}, true, funcs, indirect_targets, unknown_cv_arities)
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
-        alloc info := func_info[fname]
-        scan_call_values_body(code, info["body_start"], info["body_end"], fn_depths_ok[fname], fn_depths[fname], fn_max_depth[fname], fn_targets[fname], info, false, funcs, indirect_targets, unknown_cv_arities)
-        i := i + 1
-    }
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
-        if has_key(unknown_cv_arities, length(funcs[fname][0])) {
-            indirect_targets[fname] := true
-        }
-        i := i + 1
-    }
-
-    # --- 3. Global initialization safety & immutability ---
-    alloc injected_set := {}
-    alloc ij := 0
-    loop ij < length(be.INJECTED_GLOBALS) {
-        injected_set[be.INJECTED_GLOBALS[ij]] := true
-        ij := ij + 1
-    }
-
-    alloc straight_end := main_end
-    mpc := 0
-    loop mpc < main_end {
-        alloc op := code[mpc][0]
-        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "SETUP_EXCEPT" or op == "HALT" or op == "RAISE" {
-            straight_end := mpc
-            break
-        }
-        mpc := mpc + 1
-    }
-
-    alloc def_pc := {}
-    alloc top_early_use := {}
-    alloc top_calls := []
-    alloc first_top_cv := straight_end
-    alloc mf_globals := {}
-    mpc := 0
-    loop mpc < straight_end {
-        alloc instr := code[mpc]
-        alloc op := instr[0]
-        alloc arg := instr[1]
-        if op == "STORE_LOCAL" {
-            if has_key(def_pc, arg) == false {
-                def_pc[arg] := mpc
-            }
-        } elif op == "LOAD" or op == "STORE" {
-            if has_key(def_pc, arg) == false {
-                top_early_use[arg] := true
-            }
-        } elif op == "CALL" {
-            append(top_calls, [mpc, arg])
-        } elif op == "CALL_VALUE" or op == "CALL_METHOD" or (op == "BUILTIN" and (arg[0] == "ffi_call" or arg[0] == "call_builtin")) {
-            if first_top_cv == straight_end {
-                first_top_cv := mpc
-            }
-        } elif op == "MAKE_FUNC" {
-            mf_globals[arg] := true
-        }
-        mpc := mpc + 1
-    }
-    # Also scan remainder of main_end for top-level MAKE_FUNC bindings.
-    mpc := straight_end
-    loop mpc < main_end {
-        if code[mpc][0] == "MAKE_FUNC" {
-            mf_globals[code[mpc][1]] := true
-        }
-        mpc := mpc + 1
-    }
-
-    # Build direct global-touch and call-graph maps for every proc.
-    alloc fn_glob_touch := {}
+    # --- 2. Which procs call which ---
     alloc fn_callees := {}
     alloc fn_has_unk_call := {}
-    alloc has_direct_caller := {}
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
-        alloc info := func_info[fname]
-        alloc bs := info["body_start"]
-        alloc be_end := info["body_end"]
-        alloc gt := {}
+    for fname in all_func_names {
         alloc cal := {}
         alloc unk := false
-        alloc pc := bs
-        loop pc < be_end {
-            alloc instr := code[pc]
-            alloc op := instr[0]
-            alloc arg := instr[1]
-            if op == "LOAD" or op == "STORE" {
-                if is_global_ref(arg, info) {
-                    gt[arg] := true
-                }
-            } elif op == "CALL" or op == "TCALL" {
-                if has_key(funcs, arg) {
-                    cal[arg] := true
-                    has_direct_caller[arg] := true
-                } else {
-                    unk := true
-                }
-            } elif op == "CALL_VALUE" or op == "CALL_METHOD" or (op == "BUILTIN" and (arg[0] == "ffi_call" or arg[0] == "call_builtin")) {
+        for pc in func_info[fname]["body_start"]..func_info[fname]["body_end"] {
+            alloc op := code[pc][0]
+            alloc arg := code[pc][1]
+            if (op == "CALL" or op == "TCALL") and has_key(funcs, arg) {
+                cal[arg] := true
+            } elif op == "CALL" or op == "TCALL" or op == "CALL_VALUE" or op == "CALL_METHOD" or (op == "BUILTIN" and (arg[0] == "ffi_call" or arg[0] == "call_builtin")) {
                 unk := true
             }
-            pc := pc + 1
         }
-        fn_glob_touch[fname] := gt
         fn_callees[fname] := dict_keys(cal)
         fn_has_unk_call[fname] := unk
-        i := i + 1
-    }
-    # Also collect direct callers from omg_main.
-    mpc := 0
-    loop mpc < main_end {
-        alloc op := code[mpc][0]
-        if op == "CALL" or op == "TCALL" {
-            if has_key(funcs, code[mpc][1]) {
-                has_direct_caller[code[mpc][1]] := true
-            }
-        }
-        mpc := mpc + 1
     }
 
-    # Check which globals can be touched by procs called before their def_pc.
-    alloc used_before_def := {}
-    alloc tci := 0
-    loop tci < length(top_calls) {
-        alloc cpc := top_calls[tci][0]
-        alloc cname := top_calls[tci][1]
-        if has_key(funcs, cname) == false {
-            if cpc < first_top_cv { first_top_cv := cpc }
-        } else {
-            alloc seen_f := {}
-            seen_f[cname] := true
-            alloc fwork := [cname]
-            alloc fhead := 0
-            alloc reach_unk := false
-            loop fhead < length(fwork) {
-                alloc cf := fwork[fhead]
-                fhead := fhead + 1
-                if fn_has_unk_call[cf] {
-                    reach_unk := true
-                }
-                alloc gks := dict_keys(fn_glob_touch[cf])
-                alloc gi := 0
-                loop gi < length(gks) {
-                    alloc g := gks[gi]
-                    if has_key(def_pc, g) and cpc < def_pc[g] {
-                        used_before_def[g] := true
-                    }
-                    gi := gi + 1
-                }
-                alloc cs := fn_callees[cf]
-                alloc ci := 0
-                loop ci < length(cs) {
-                    alloc nxt := cs[ci]
-                    if has_key(seen_f, nxt) == false {
-                        seen_f[nxt] := true
-                        append(fwork, nxt)
-                    }
-                    ci := ci + 1
-                }
-            }
-            if reach_unk and cpc < first_top_cv {
-                first_top_cv := cpc
-            }
-        }
-        tci := tci + 1
-    }
-
+    # --- 3. Types ---
+    # Only a variable that is set wherever it is read can be a C variable of
+    # another type than Value, which has a place for "not set". And only in
+    # procs that emit_body_fast writes are parameters and results anything else.
     alloc glob_always_init := {}
-    alloc gkeys := dict_keys(globals)
-    alloc gi := 0
-    loop gi < length(gkeys) {
-        alloc g := gkeys[gi]
-        if has_key(def_pc, g) and has_key(injected_set, g) == false and has_key(mf_globals, g) == false and has_key(top_early_use, g) == false and has_key(used_before_def, g) == false and def_pc[g] < first_top_cv {
-            glob_always_init[g] := true
-        }
-        gi := gi + 1
-    }
-
-    # Global reassignment map: any STORE g anywhere, or second STORE_LOCAL g.
-    alloc global_reassigned := {}
-    mpc := 0
-    loop mpc < main_end {
-        alloc instr := code[mpc]
-        alloc op := instr[0]
-        alloc arg := instr[1]
-        if op == "STORE" {
-            global_reassigned[arg] := true
-        } elif op == "STORE_LOCAL" {
-            if has_key(def_pc, arg) == false or mpc != def_pc[arg] {
-                global_reassigned[arg] := true
-            }
-        } elif op == "MAKE_FUNC" {
-            global_reassigned[arg] := true
-        }
-        mpc := mpc + 1
-    }
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
-        alloc info := func_info[fname]
-        alloc pc := info["body_start"]
-        alloc be_end := info["body_end"]
-        loop pc < be_end {
-            alloc instr := code[pc]
-            if instr[0] == "STORE" and is_global_ref(instr[1], info) {
-                global_reassigned[instr[1]] := true
-            }
-            pc := pc + 1
-        }
-        i := i + 1
-    }
     alloc global_immutable := {}
-    gi := 0
-    loop gi < length(gkeys) {
-        alloc g := gkeys[gi]
-        if has_key(glob_always_init, g) and has_key(global_reassigned, g) == false {
-            global_immutable[g] := true
-        }
-        gi := gi + 1
-    }
-
-    # --- 4. Module-export BUILD_DICT escape analysis ---
-    # Recognize `... BUILD_DICT ne; BUILTIN ["freeze", 1]; STORE_LOCAL alias`
-    # where `alias` is never reassigned, and check which attributes of `alias`
-    # are ever accessed across the program.
-    alloc non_escaping_export_load := {}
-    mpc := 0
-    loop mpc + 2 < main_end {
-        if code[mpc][0] == "BUILD_DICT" and code[mpc + 1][0] == "BUILTIN" and code[mpc + 1][1][0] == "freeze" and code[mpc + 1][1][1] == 1 and code[mpc + 2][0] == "STORE_LOCAL" {
-            alloc ne := code[mpc][1]
-            alloc alias := code[mpc + 2][1]
-            if ne > 0 and mpc >= 2 * ne and has_key(global_reassigned, alias) == false {
-                alloc shape_ok := true
-                alloc k := 0
-                alloc base_pc := mpc - 2 * ne
-                loop k < ne {
-                    alloc k_op := code[base_pc + 2 * k][0]
-                    alloc v_op := code[base_pc + 2 * k + 1][0]
-                    if k_op != "PUSH_STR" or (v_op != "PUSH_STR" and v_op != "LOAD") {
-                        shape_ok := false
-                        break
-                    }
-                    k := k + 1
-                }
-                if shape_ok {
-                    # Scan every LOAD of global `alias` across the entire program.
-                    alloc used_attrs := {}
-                    alloc alias_escapes := false
-                    alloc spc := 0
-                    loop spc < main_end {
-                        if code[spc][0] == "LOAD" and code[spc][1] == alias {
-                            if spc + 1 < main_end and code[spc + 1][0] == "ATTR" and has_key(all_jump_targets, spc + 1) == false {
-                                used_attrs[code[spc + 1][1]] := true
-                            } else {
-                                alias_escapes := true
-                                break
-                            }
-                        }
-                        spc := spc + 1
-                    }
-                    if alias_escapes == false {
-                        alloc fi2 := 0
-                        loop fi2 < nf {
-                            alloc fn2 := all_func_names[fi2]
-                            alloc inf2 := func_info[fn2]
-                            if is_global_ref(alias, inf2) {
-                                alloc p2 := inf2["body_start"]
-                                alloc e2 := inf2["body_end"]
-                                loop p2 < e2 {
-                                    if code[p2][0] == "LOAD" and code[p2][1] == alias {
-                                        if p2 + 1 < e2 and code[p2 + 1][0] == "ATTR" and has_key(all_jump_targets, p2 + 1) == false {
-                                            used_attrs[code[p2 + 1][1]] := true
-                                        } else {
-                                            alias_escapes := true
-                                            break
-                                        }
-                                    }
-                                    p2 := p2 + 1
-                                }
-                            }
-                            if alias_escapes { break }
-                            fi2 := fi2 + 1
-                        }
-                    }
-                    if alias_escapes == false {
-                        k := 0
-                        loop k < ne {
-                            alloc lpc := base_pc + 2 * k + 1
-                            if code[lpc][0] == "LOAD" {
-                                alloc exp_nm := code[base_pc + 2 * k][1]
-                                if has_key(used_attrs, exp_nm) == false {
-                                    non_escaping_export_load[lpc] := true
-                                }
-                            }
-                            k := k + 1
-                        }
-                    }
-                }
-            }
-        }
-        mpc := mpc + 1
-    }
-
-    # --- 5. Local definite-initialization analysis ---
-    alloc local_always_init := {}
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
-        if can_opt[fname] {
-            local_always_init[fname] := compute_local_always_init(code, func_info[fname], fn_targets[fname])
-        } else {
-            local_always_init[fname] := {}
-        }
-        i := i + 1
-    }
-
-    # --- 6. Fixed-point whole-program type inference ---
     alloc glob_ty := {}
-    alloc glob_non_intlist := {}
-    alloc glob_non_fltlist := {}
-    gi := 0
-    loop gi < length(gkeys) {
-        alloc g := gkeys[gi]
-        if has_key(glob_always_init, g) {
-            glob_ty[g] := TY_UNSET
-        } else {
-            glob_ty[g] := TY_ANY
-            glob_non_intlist[g] := true
-            glob_non_fltlist[g] := true
+    alloc fixed := kinds.fixed_lists()
+    for g in dict_keys(globals) {
+        glob_ty[g] := TY_ANY
+        if kinds.always_there(g) {
+            glob_always_init[g] := true
+            glob_ty[g] := ty_of_var("", g)
+            if kinds.only_store(g) >= 0 { global_immutable[g] := true }
+        } elif has_key(fixed, g) {
+            dict_delete(fixed, g)
         }
-        gi := gi + 1
     }
-
     alloc param_ty := {}
-    alloc param_non_intlist := {}
-    alloc param_non_fltlist := {}
     alloc local_ty := {}
-    alloc local_non_intlist := {}
-    alloc local_non_fltlist := {}
+    alloc local_always_init := {}
     alloc ret_ty := {}
     alloc fn_join_ty := {}
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
+    for fname in all_func_names {
         alloc info := func_info[fname]
-        alloc params := info["params"]
-        alloc boxed_set := info["boxed_set"]
+        alloc fast := can_opt[fname]
         alloc pmap := {}
-        alloc pnil := {}
-        alloc pnfl := {}
-        alloc can_spec_p := can_opt[fname] and has_key(indirect_targets, fname) == false and has_key(has_direct_caller, fname)
-        alloc pi := 0
-        loop pi < length(params) {
-            alloc pnm := params[pi]
-            if can_spec_p and has_key(boxed_set, pnm) == false {
-                pmap[pnm] := TY_UNSET
-            } else {
-                pmap[pnm] := TY_ANY
-                pnil[pnm] := true
-                pnfl[pnm] := true
-            }
-            pi := pi + 1
+        for nm in info["params"] {
+            pmap[nm] := fast and has_key(info["boxed_set"], nm) == false ? ty_of_var(fname, nm) : TY_ANY
         }
         param_ty[fname] := pmap
-        param_non_intlist[fname] := pnil
-        param_non_fltlist[fname] := pnfl
-
         alloc lmap := {}
-        alloc lnil := {}
-        alloc lnfl := {}
-        alloc linit := local_always_init[fname]
-        alloc lkeys := dict_keys(info["locals"])
-        alloc li := 0
-        loop li < length(lkeys) {
-            alloc lnm := lkeys[li]
-            if has_key(linit, lnm) {
-                lmap[lnm] := TY_UNSET
-            } else {
-                lmap[lnm] := TY_ANY
-                lnil[lnm] := true
-                lnfl[lnm] := true
+        alloc linit := {}
+        for nm in dict_keys(info["locals"]) {
+            lmap[nm] := TY_ANY
+            if fast and has_key(info["boxed_set"], nm) == false and kinds.always_set(fname, nm) {
+                linit[nm] := true
+                lmap[nm] := ty_of_var(fname, nm)
             }
-            li := li + 1
         }
         local_ty[fname] := lmap
-        local_non_intlist[fname] := lnil
-        local_non_fltlist[fname] := lnfl
-
-        if can_opt[fname] {
-            ret_ty[fname] := TY_UNSET
-            fn_join_ty[fname] := init_join_ty_map(fn_targets[fname], fn_depths[fname], info["body_start"])
-        } else {
-            ret_ty[fname] := TY_ANY
-            fn_join_ty[fname] := {}
-        }
-        i := i + 1
-    }
-
-    alloc main_join_ty := {}
-    if main_can_opt {
-        main_join_ty := init_join_ty_map(main_targets, main_depths, 0)
-    }
-
-    # Conservative effects of non-opt bodies (try/except, closures, undefined calls).
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
-        if can_opt[fname] == false {
-            alloc info := func_info[fname]
-            alloc pc := info["body_start"]
-            alloc be_end := info["body_end"]
-            loop pc < be_end {
-                alloc instr := code[pc]
-                alloc op := instr[0]
-                alloc arg := instr[1]
-                if op == "STORE" and is_global_ref(arg, info) {
-                    glob_ty[arg] := TY_ANY
-                    glob_non_intlist[arg] := true
-                    glob_non_fltlist[arg] := true
-                } elif op == "LOAD" and is_global_ref(arg, info) {
-                    glob_non_intlist[arg] := true
-                    glob_non_fltlist[arg] := true
-                } elif (op == "CALL" or op == "TCALL") and has_key(funcs, arg) {
-                    alloc cp := funcs[arg][0]
-                    alloc k := 0
-                    loop k < length(cp) {
-                        param_ty[arg][cp[k]] := TY_ANY
-                        param_non_intlist[arg][cp[k]] := true
-                        param_non_fltlist[arg][cp[k]] := true
-                        k := k + 1
-                    }
-                }
-                pc := pc + 1
-            }
-        }
-        i := i + 1
-    }
-
-    # If omg_main cannot be fully type-analyzed (e.g. top-level try/except),
-    # analyze 0..straight_end (if depth-valid) for straight-line globals, and
-    # conservatively mark everything at pc >= straight_end (plus any top-level
-    # CALLs anywhere in omg_main).
-    alloc straight_dres := [false, [], 0]
-    alloc straight_can_opt := false
-    if main_can_opt == false {
-        if straight_end > 0 {
-            straight_dres := compute_depths(code, 0, straight_end, funcs)
-            straight_can_opt := straight_dres[0]
-        }
-        mpc := 0
-        loop mpc < main_end {
-            alloc instr := code[mpc]
-            alloc op := instr[0]
-            alloc arg := instr[1]
-            if (op == "CALL" or op == "TCALL") and has_key(funcs, arg) {
-                alloc cp := funcs[arg][0]
-                alloc k := 0
-                loop k < length(cp) {
-                    param_ty[arg][cp[k]] := TY_ANY
-                    param_non_intlist[arg][cp[k]] := true
-                    param_non_fltlist[arg][cp[k]] := true
-                    k := k + 1
-                }
-            }
-            if mpc >= straight_end or straight_can_opt == false {
-                if op == "STORE" or op == "STORE_LOCAL" {
-                    glob_ty[arg] := TY_ANY
-                    glob_non_intlist[arg] := true
-                    glob_non_fltlist[arg] := true
-                } elif op == "LOAD" and has_key(non_escaping_export_load, mpc) == false {
-                    glob_non_intlist[arg] := true
-                    glob_non_fltlist[arg] := true
-                }
-            }
-            mpc := mpc + 1
-        }
+        local_always_init[fname] := linit
+        alloc rt := fast ? ty_of(kinds.given_by(fname), 0) : TY_ANY
+        ret_ty[fname] := holds_value(rt) ? TY_ANY : rt
+        fn_join_ty[fname] := fast ? join_types(fn_targets[fname], fn_depths[fname], info["body_start"]) : {}
     }
 
     alloc analysis := {
@@ -2272,274 +797,25 @@ proc analyze_program(code, funcs, func_info, globals, main_end, src_lines) {
         glob_always_init: glob_always_init,
         global_immutable: global_immutable,
         glob_ty: glob_ty,
-        glob_non_intlist: glob_non_intlist,
-        glob_non_fltlist: glob_non_fltlist,
+        fixed: fixed,
         param_ty: param_ty,
-        param_non_intlist: param_non_intlist,
-        param_non_fltlist: param_non_fltlist,
         local_ty: local_ty,
         local_always_init: local_always_init,
-        local_non_intlist: local_non_intlist,
-        local_non_fltlist: local_non_fltlist,
         ret_ty: ret_ty,
         can_opt: can_opt,
         has_direct: has_direct,
         has_try: has_try,
-        use_fast_body: use_fast_body,
-        fn_depths_ok: fn_depths_ok,
+        use_fast_body: can_opt,
         fn_depths: fn_depths,
         fn_max_depth: fn_max_depth,
         fn_targets: fn_targets,
         fn_join_ty: fn_join_ty,
         uniform_file: uniform_file,
-        indirect_targets: indirect_targets,
-        non_escaping_export_load: non_escaping_export_load,
-        main_has_try: main_has_try,
-        main_depths_ok: main_depths_ok,
         main_depths: main_depths,
         main_max_depth: main_max_depth,
         main_targets: main_targets,
-        main_can_opt: main_can_opt,
         main_use_fast: main_use_fast,
-        main_join_ty: main_join_ty
-    }
-
-    # Fixed-point rounds (phase 0: converge; phase 1: finalize any remaining
-    # TY_UNSET to TY_ANY and TY_EMPTY_LIST to TY_LIST, then re-converge so
-    # callers/callees stay 100% in sync).
-    # The lattice height per variable/slot is bounded (<= 4 monotone transitions),
-    # so 512 rounds handles even deep forwarding/alias chains. If the guard ever
-    # trips with changed == true, fall back soundly to TY_ANY across the board.
-    alloc converged := true
-    alloc phase := 0
-    loop phase < 2 {
-        alloc iter := 0
-        alloc max_iter := 512
-        alloc phase_changed := true
-        loop iter < max_iter {
-            alloc changed := false
-            if main_can_opt {
-                if infer_body_pass(code, 0, main_end, main_depths, main_max_depth, main_targets, main_join_ty, "", {}, funcs, analysis) {
-                    changed := true
-                }
-            } elif straight_can_opt {
-                if infer_body_pass(code, 0, straight_end, straight_dres[1], straight_dres[2], {}, {}, "", {}, funcs, analysis) {
-                    changed := true
-                }
-            }
-            i := 0
-            loop i < nf {
-                alloc fname := all_func_names[i]
-                if can_opt[fname] {
-                    alloc info := func_info[fname]
-                    if infer_body_pass(code, info["body_start"], info["body_end"], fn_depths[fname], fn_max_depth[fname], fn_targets[fname], fn_join_ty[fname], fname, info, funcs, analysis) {
-                        changed := true
-                    }
-                }
-                i := i + 1
-            }
-            if changed == false {
-                phase_changed := false
-                break
-            }
-            iter := iter + 1
-        }
-        if phase_changed {
-            converged := false
-            break
-        }
-
-        if phase == 0 {
-            alloc any_finalized := false
-            gi := 0
-            loop gi < length(gkeys) {
-                alloc g := gkeys[gi]
-                alloc gt := glob_ty[g]
-                if gt == TY_UNSET {
-                    glob_ty[g] := TY_ANY
-                    any_finalized := true
-                } elif gt == TY_EMPTY_LIST {
-                    glob_ty[g] := TY_LIST
-                    any_finalized := true
-                } elif (gt == TY_INT_LIST and has_key(glob_non_intlist, g)) or (gt == TY_FLOAT_LIST and has_key(glob_non_fltlist, g)) {
-                    glob_ty[g] := TY_LIST
-                    any_finalized := true
-                }
-                gi := gi + 1
-            }
-            i := 0
-            loop i < nf {
-                alloc fname := all_func_names[i]
-                alloc pmap := param_ty[fname]
-                alloc pnil := param_non_intlist[fname]
-                alloc pnfl := param_non_fltlist[fname]
-                alloc pks := dict_keys(pmap)
-                alloc pi := 0
-                loop pi < length(pks) {
-                    alloc pnm := pks[pi]
-                    alloc pt := pmap[pnm]
-                    if pt == TY_UNSET {
-                        pmap[pnm] := TY_ANY
-                        any_finalized := true
-                    } elif pt == TY_EMPTY_LIST {
-                        pmap[pnm] := TY_LIST
-                        any_finalized := true
-                    } elif (pt == TY_INT_LIST and has_key(pnil, pnm)) or (pt == TY_FLOAT_LIST and has_key(pnfl, pnm)) {
-                        pmap[pnm] := TY_LIST
-                        any_finalized := true
-                    }
-                    pi := pi + 1
-                }
-                alloc lmap := local_ty[fname]
-                alloc lnil := local_non_intlist[fname]
-                alloc lnfl := local_non_fltlist[fname]
-                alloc lks := dict_keys(lmap)
-                alloc li := 0
-                loop li < length(lks) {
-                    alloc lnm := lks[li]
-                    alloc lt := lmap[lnm]
-                    if lt == TY_UNSET {
-                        lmap[lnm] := TY_ANY
-                        any_finalized := true
-                    } elif lt == TY_EMPTY_LIST {
-                        lmap[lnm] := TY_LIST
-                        any_finalized := true
-                    } elif (lt == TY_INT_LIST and has_key(lnil, lnm)) or (lt == TY_FLOAT_LIST and has_key(lnfl, lnm)) {
-                        lmap[lnm] := TY_LIST
-                        any_finalized := true
-                    }
-                    li := li + 1
-                }
-                alloc rt := ret_ty[fname]
-                if rt == TY_UNSET {
-                    ret_ty[fname] := TY_ANY
-                    any_finalized := true
-                } elif rt == TY_INT_LIST or rt == TY_FLOAT_LIST or rt == TY_EMPTY_LIST {
-                    ret_ty[fname] := TY_LIST
-                    any_finalized := true
-                }
-                i := i + 1
-            }
-            if any_finalized == false { break }
-        }
-        phase := phase + 1
-    }
-
-    # Final safety clamp: if fixed-point ever failed to converge, downgrade
-    # every inferred type to TY_ANY and demote all specialized lists so codegen
-    # stays 100% sound; otherwise ensure no TY_UNSET or TY_EMPTY_LIST survives
-    # and returns never claim specialized list types.
-    if converged == false {
-        gi := 0
-        loop gi < length(gkeys) {
-            alloc g := gkeys[gi]
-            glob_ty[g] := TY_ANY
-            glob_non_intlist[g] := true
-            glob_non_fltlist[g] := true
-            gi := gi + 1
-        }
-        alloc mjk := dict_keys(main_join_ty)
-        alloc mji := 0
-        loop mji < length(mjk) {
-            alloc mrow := main_join_ty[mjk[mji]]
-            alloc mk := 0
-            loop mk < length(mrow) {
-                mrow[mk] := TY_ANY
-                mk := mk + 1
-            }
-            mji := mji + 1
-        }
-        i := 0
-        loop i < nf {
-            alloc fname := all_func_names[i]
-            alloc pmap := param_ty[fname]
-            alloc pnil := param_non_intlist[fname]
-            alloc pnfl := param_non_fltlist[fname]
-            alloc pks := dict_keys(pmap)
-            alloc pi := 0
-            loop pi < length(pks) {
-                alloc pnm := pks[pi]
-                pmap[pnm] := TY_ANY
-                pnil[pnm] := true
-                pnfl[pnm] := true
-                pi := pi + 1
-            }
-            alloc lmap := local_ty[fname]
-            alloc lnil := local_non_intlist[fname]
-            alloc lnfl := local_non_fltlist[fname]
-            alloc lks := dict_keys(lmap)
-            alloc li := 0
-            loop li < length(lks) {
-                alloc lnm := lks[li]
-                lmap[lnm] := TY_ANY
-                lnil[lnm] := true
-                lnfl[lnm] := true
-                li := li + 1
-            }
-            ret_ty[fname] := TY_ANY
-            alloc fjm := fn_join_ty[fname]
-            alloc fjk := dict_keys(fjm)
-            alloc fji := 0
-            loop fji < length(fjk) {
-                alloc frow := fjm[fjk[fji]]
-                alloc fk := 0
-                loop fk < length(frow) {
-                    frow[fk] := TY_ANY
-                    fk := fk + 1
-                }
-                fji := fji + 1
-            }
-            i := i + 1
-        }
-    }
-    gi := 0
-    loop gi < length(gkeys) {
-        alloc g := gkeys[gi]
-        alloc gt := glob_ty[g]
-        if gt == TY_UNSET { glob_ty[g] := TY_ANY }
-        elif gt == TY_EMPTY_LIST { glob_ty[g] := TY_LIST }
-        elif (gt == TY_INT_LIST and has_key(glob_non_intlist, g)) or (gt == TY_FLOAT_LIST and has_key(glob_non_fltlist, g)) {
-            glob_ty[g] := TY_LIST
-        }
-        gi := gi + 1
-    }
-    i := 0
-    loop i < nf {
-        alloc fname := all_func_names[i]
-        alloc pmap := param_ty[fname]
-        alloc pnil := param_non_intlist[fname]
-        alloc pnfl := param_non_fltlist[fname]
-        alloc pks := dict_keys(pmap)
-        alloc pi := 0
-        loop pi < length(pks) {
-            alloc pnm := pks[pi]
-            alloc pt := pmap[pnm]
-            if pt == TY_UNSET { pmap[pnm] := TY_ANY }
-            elif pt == TY_EMPTY_LIST { pmap[pnm] := TY_LIST }
-            elif (pt == TY_INT_LIST and has_key(pnil, pnm)) or (pt == TY_FLOAT_LIST and has_key(pnfl, pnm)) {
-                pmap[pnm] := TY_LIST
-            }
-            pi := pi + 1
-        }
-        alloc lmap := local_ty[fname]
-        alloc lnil := local_non_intlist[fname]
-        alloc lnfl := local_non_fltlist[fname]
-        alloc lks := dict_keys(lmap)
-        alloc li := 0
-        loop li < length(lks) {
-            alloc lnm := lks[li]
-            alloc lt := lmap[lnm]
-            if lt == TY_UNSET { lmap[lnm] := TY_ANY }
-            elif lt == TY_EMPTY_LIST { lmap[lnm] := TY_LIST }
-            elif (lt == TY_INT_LIST and has_key(lnil, lnm)) or (lt == TY_FLOAT_LIST and has_key(lnfl, lnm)) {
-                lmap[lnm] := TY_LIST
-            }
-            li := li + 1
-        }
-        alloc rt := ret_ty[fname]
-        if rt == TY_UNSET { ret_ty[fname] := TY_ANY }
-        elif rt == TY_INT_LIST or rt == TY_FLOAT_LIST or rt == TY_EMPTY_LIST { ret_ty[fname] := TY_LIST }
-        i := i + 1
+        main_join_ty: main_use_fast ? join_types(main_targets, main_depths, 0) : {}
     }
 
     # --- 7. Acyclic call-depth, can_panic, and same_file_only analysis ---
@@ -2792,7 +1068,7 @@ proc check_body_local_panic(code, fname, info, funcs, analysis) {
         } elif op == "AND" or op == "OR" {
             sty[d - 2] := TY_BOOL
             s_const_ok[d - 2] := false
-        } elif op == "POP" or op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "RET" {
+        } elif op == "POP" or op == "SWITCH" or op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "RET" or op == "NOP" {
             op := op
         } elif op == "BUILTIN" {
             alloc bname := arg[0]
@@ -2996,6 +1272,16 @@ proc box_ret_expr(ret_ty_val, call_expr) {
     return call_expr
 }
 
+proc emit_switch(value, arg) {
+    alloc out := be.buf_new()
+    be.buf_add(out, "    switch (" + value + ") {\n")
+    for k in 0..length(arg) // 2 {
+        be.buf_add(out, "    case " + c_int_lit(arg[2 * k + 1]) + ": goto " + label_for(arg[2 * k + 2]) + ";\n")
+    }
+    be.buf_add(out, "    default: goto " + label_for(arg[0]) + ";\n    }\n")
+    return be.buf_join(out)
+}
+
 proc emit_c_for_instr_classic(instr, next, ctx, file, line) {
     alloc op := instr[0]
     alloc arg := instr[1]
@@ -3016,6 +1302,7 @@ proc emit_c_for_instr_classic(instr, next, ctx, file, line) {
     if op == "EMIT" { return "    { Value v = stack[--sp]; omg_emit(v); omg_dec(v); }\n" }
     if op == "POP"  { return "    omg_dec(stack[--sp]);\n" }
     if op == "HALT" { return "    return 0;\n" }
+    if op == "NOP"  { return "" }
 
     alloc name_lit := ""
     if op == "LOAD" or op == "STORE" {
@@ -3065,7 +1352,7 @@ proc emit_c_for_instr_classic(instr, next, ctx, file, line) {
             if gt == TY_INT   { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.i; }\n" }
             if gt == TY_BOOL  { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.b; }\n" }
             if gt == TY_FLOAT { return "    { Value _v = stack[--sp]; " + c_var(arg) + " = _v.v.f; }\n" }
-            return "    omg_assign(&" + c_var(arg) + ", stack[--sp]);\n"
+            return "    omg_assign(&" + c_var(arg) + ", stack[--sp]);" + move_items(arg, ctx) + "\n"
         }
         if arg == "current_dir" {
             return "    omg_assign(&" + c_var(arg) + ", stack[--sp]); if (" + c_var(arg) + ".tag == OMG_STR) omg_cwd_str = omg_str_data(" + c_var(arg) + ");\n"
@@ -3098,6 +1385,7 @@ proc emit_c_for_instr_classic(instr, next, ctx, file, line) {
     if op == "NOT"  { return emit_unop_classic("omg_bnot") }
 
     if op == "JUMP" { return "    goto " + label_for(arg) + ";\n" }
+    if op == "SWITCH" { return "    sp--;\n" + emit_switch("stack[sp].v.i", arg) }
     if op == "JUMP_IF_FALSE" {
         return "    { Value v = stack[--sp]; int t = omg_truthy(v); omg_dec(v); if (!t) goto " + label_for(arg) + "; }\n"
     }
@@ -3535,6 +1823,17 @@ proc coerce_to_join(out, tgt_pc, td, join_ty, st_kind, st_src, st_imm, st_has_co
 
 # Emit C truthiness test expression + optional dec for slot `k`.
 # Returns [expr_str, dec_stmt_str].
+# The list that slot k borrows, where its items are and how many: what the
+# functions that get and set an item start with.
+proc list_at(prefix, k, st_src, st_len) {
+    if st_len[k] >= 0 {
+        # "v_name"
+        return st_src[k] + (prefix == "by" ? ".v.y, " : ".v.l, ") + c_items(st_src[k][2:]) + ", " + st_len[k]
+    }
+    alloc at := prefix + k
+    return at + ", " + at + (prefix == "by" ? "->data, " : "->items, ") + at + "->len"
+}
+
 proc truthy_of_slot(k, st_kind) {
     alloc sk := st_kind[k]
     if sk == SK_BOOL  { return ["bv" + k, ""] }
@@ -3559,6 +1858,10 @@ proc f64_expr_of_slot(k, st_kind) {
     if st_kind[k] == SK_FLOAT { return "fv" + k }
     return "sv" + k + ".v.f"
 }
+
+# Instructions that leave a value of any kind, and how far below the top of
+# the stack before them that is.
+alloc LEAVES_AT := freeze({LOAD: 0, ATTR: 1, NEG: 1, INDEX: 2, ADD: 2, SUB: 2, MUL: 2, FLOOR_DIV: 2, MOD: 2})
 
 # Emit the body of a depth-valid, try-free, low-depth function (or omg_main)
 # using depth-indexed scalar temporaries. Returns [decls_str, body_str].
@@ -3608,6 +1911,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
 
     alloc glob_always_init := analysis["glob_always_init"]
     alloc global_immutable := analysis["global_immutable"]
+    alloc fixed := analysis["fixed"]
     alloc glob_ty := analysis["glob_ty"]
     alloc param_ty := analysis["param_ty"]
     alloc ret_ty := analysis["ret_ty"]
@@ -3618,6 +1922,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
     alloc nslots := max_d + 4
     alloc st_kind := list_repeat(SK_VAL, nslots)
     alloc st_src := list_repeat("", nslots)
+    alloc st_len := list_repeat(-1, nslots)     # of a list that never changes its length
     alloc st_imm := list_repeat(false, nslots)
     alloc st_has_const := list_repeat(false, nslots)
     alloc st_const := list_repeat(0, nslots)
@@ -3755,6 +2060,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
             st_has_const[d] := false
             st_src[d] := ""
             st_imm[d] := false
+            st_len[d] := -1
             if in_fn and (has_key(my_boxed, nm) or has_key(my_captured, nm)) {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
@@ -3778,6 +2084,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
                         vty := glob_ty[nm]
                         always_set := true
                         is_imm := has_key(global_immutable, nm)
+                        if has_key(fixed, nm) { st_len[d] := fixed[nm] }
                     }
                 }
                 if always_set and vty == TY_INT {
@@ -3874,7 +2181,7 @@ proc emit_body_fast(code, lo, hi, ctx) {
                         if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
                         be.buf_add(out, "    if (__builtin_expect(" + cv + ".tag == OMG_UNSET, 0)) omg_undefined(\"" + c_escape(be.display_name(nm)) + "\"); omg_assign(&" + cv + ", sv" + (d - 1) + ");\n")
                     } else {
-                        be.buf_add(out, "    omg_assign(&" + cv + ", sv" + (d - 1) + ");\n")
+                        be.buf_add(out, "    omg_assign(&" + cv + ", sv" + (d - 1) + ");" + move_items(nm, ctx) + "\n")
                     }
                 }
             }
@@ -4234,6 +2541,9 @@ proc emit_body_fast(code, lo, hi, ctx) {
             }
             be.buf_add(out, "    goto " + label_for(tgt) + ";\n")
             prev_falls := false
+        } elif op == "SWITCH" {
+            be.buf_add(out, emit_switch((st_kind[d - 1] == SK_INT ? "iv" + (d - 1) : "sv" + (d - 1) + ".v.i"), arg))
+            prev_falls := false
         } elif op == "JUMP_IF_FALSE" {
             alloc tgt := arg
             alloc td := depths[tgt - lo]
@@ -4263,23 +2573,31 @@ proc emit_body_fast(code, lo, hi, ctx) {
             if bsk == SK_BYTES_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[s0] := true
-                be.buf_add(out, "    iv" + s0 + " = omg_bget_i64(by" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                be.buf_add(out, "    iv" + s0 + " = omg_bget_i64(" + list_at("by", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
             } elif bsk == SK_INTLIST_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_iv[s0] := true
-                be.buf_add(out, "    iv" + s0 + " = omg_lget_i64(ls" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                be.buf_add(out, "    iv" + s0 + " = omg_lget_i64(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_INT
             } elif bsk == SK_FLOATLIST_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_fv[s0] := true
-                be.buf_add(out, "    fv" + s0 + " = omg_lget_f64(ls" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                be.buf_add(out, "    fv" + s0 + " = omg_lget_f64(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_FLOAT
             } elif bsk == SK_LIST_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 used_sv[s0] := true
-                be.buf_add(out, "    sv" + s0 + " = omg_lget_val(ls" + s0 + ", iv" + s1 + ", " + line + ");\n")
+                be.buf_add(out, "    sv" + s0 + " = omg_lget_val(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", " + line + ");\n")
                 st_kind[s0] := SK_VAL
+            } elif bsk == SK_VAL and isk == SK_INT and has_key(ITEM_GETTERS, ty_of(kinds.worked_on(pc), kinds.items_there(pc))) {
+                # A list that is no variable of its own: it goes when its item is there.
+                alloc get := ITEM_GETTERS[ty_of(kinds.worked_on(pc), kinds.items_there(pc))]
+                if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
+                be.buf_add(out, "    { Value _b = sv" + s0 + "; " + get[0] + s0 + " = " + get[1] + "(_b.v." + get[2] + ", _b.v." + get[2] + (get[2] == "y" ? "->data" : "->items") + ", _b.v." + get[2] + "->len, iv" + s1 + ", " + line + "); omg_dec(_b); }\n")
+                st_kind[s0] := get[3]
+                if get[3] == SK_INT { used_iv[s0] := true }
+                if get[3] == SK_FLOAT { used_fv[s0] := true }
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
@@ -4312,27 +2630,27 @@ proc emit_body_fast(code, lo, hi, ctx) {
             alloc vsk := st_kind[s2]
             if bsk == SK_BYTES_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
-                be.buf_add(out, "    omg_bset_i64(by" + s0 + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
+                be.buf_add(out, "    omg_bset_i64(" + list_at("by", s0, st_src, st_len) + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_BYTES_BORROW and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 mat_to_val(out, s2, st_kind, st_src, st_imm, st_has_const, used_sv)
-                be.buf_add(out, "    omg_bset_val(by" + s0 + ", iv" + s1 + ", sv" + s2 + ", " + line + ");\n")
+                be.buf_add(out, "    omg_bset_val(" + list_at("by", s0, st_src, st_len) + ", iv" + s1 + ", sv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_INTLIST_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
-                be.buf_add(out, "    omg_lset_i64_fast(ls" + s0 + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
+                be.buf_add(out, "    omg_lset_i64_fast(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_FLOATLIST_BORROW and isk == SK_INT and vsk == SK_FLOAT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
-                be.buf_add(out, "    omg_lset_f64_fast(ls" + s0 + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
+                be.buf_add(out, "    omg_lset_f64_fast(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_LIST_BORROW and isk == SK_INT and vsk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
-                be.buf_add(out, "    omg_lset_int_safe(ls" + s0 + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
+                be.buf_add(out, "    omg_lset_int_safe(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", iv" + s2 + ", " + line + ");\n")
             } elif bsk == SK_LIST_BORROW and isk == SK_INT and vsk == SK_FLOAT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
-                be.buf_add(out, "    omg_lset_f64_safe(ls" + s0 + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
+                be.buf_add(out, "    omg_lset_f64_safe(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", fv" + s2 + ", " + line + ");\n")
             } elif (bsk == SK_LIST_BORROW or bsk == SK_INTLIST_BORROW or bsk == SK_FLOATLIST_BORROW) and isk == SK_INT {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 mat_to_val(out, s2, st_kind, st_src, st_imm, st_has_const, used_sv)
-                be.buf_add(out, "    omg_lset_val(ls" + s0 + ", iv" + s1 + ", sv" + s2 + ", " + line + ");\n")
+                be.buf_add(out, "    omg_lset_val(" + list_at("ls", s0, st_src, st_len) + ", iv" + s1 + ", sv" + s2 + ", " + line + ");\n")
             } else {
                 if file != last_file { be.buf_add(out, "    omg_current_file_idx = " + file + ";\n") last_file := file }
                 if line != last_line { be.buf_add(out, "    omg_current_line = " + line + ";\n") last_line := line }
@@ -4430,11 +2748,11 @@ proc emit_body_fast(code, lo, hi, ctx) {
             if bargc >= 2 { orig_sk1 := st_kind[base + 1] }
             if bname == "length" and bargc == 1 and orig_sk0 == SK_BYTES_BORROW {
                 used_iv[base] := true
-                be.buf_add(out, "    iv" + base + " = (int64_t)by" + base + "->len;\n")
+                be.buf_add(out, "    iv" + base + " = " + (st_len[base] >= 0 ? st_len[base] + "LL" : "(int64_t)by" + base + "->len") + ";\n")
                 st_kind[base] := SK_INT
             } elif bname == "length" and bargc == 1 and (orig_sk0 == SK_INTLIST_BORROW or orig_sk0 == SK_FLOATLIST_BORROW or orig_sk0 == SK_LIST_BORROW) {
                 used_iv[base] := true
-                be.buf_add(out, "    iv" + base + " = (int64_t)ls" + base + "->len;\n")
+                be.buf_add(out, "    iv" + base + " = " + (st_len[base] >= 0 ? st_len[base] + "LL" : "(int64_t)ls" + base + "->len") + ";\n")
                 st_kind[base] := SK_INT
             } elif bname == "append" and bargc == 2 and (orig_sk0 == SK_FLOATLIST_BORROW or orig_sk0 == SK_INTLIST_BORROW or orig_sk0 == SK_LIST_BORROW) and (orig_sk1 == SK_FLOAT or orig_sk1 == SK_INT) {
                 used_sv[base] := true
@@ -4870,6 +3188,8 @@ proc emit_body_fast(code, lo, hi, ctx) {
             mat_to_val(out, d - 1, st_kind, st_src, st_imm, st_has_const, used_sv)
             be.buf_add(out, "    omg_raise(" + arg + ", sv" + (d - 1) + ");\n")
             prev_falls := false
+        } elif op == "NOP" {
+            prev_falls := true
         } elif op == "MAKE_FUNC" {
             alloc target := arg
             alloc bare := be.strip_mod_prefix(arg)
@@ -4880,6 +3200,26 @@ proc emit_body_fast(code, lo, hi, ctx) {
             be.buf_add(out, "    { OmgBlock *b = omg_block_take(); if (b) free(b); }\n")
         } else {
             panic("native-c: opcode '" + op + "' not implemented in fast emitter")
+        }
+
+        # A number that came as a Value goes on without its tag when it is
+        # certain what it is.
+        alloc top := has_key(LEAVES_AT, op) ? d - LEAVES_AT[op] : op == "BUILTIN" ? d - arg[1] : op == "CALL" ? d - length(funcs[arg][0]) : -1
+        if top >= 0 and st_kind[top] == SK_VAL {
+            alloc known := kinds.left_by(pc)
+            if known == kinds.INT {
+                used_iv[top] := true
+                be.buf_add(out, "    iv" + top + " = sv" + top + ".v.i;\n")
+                st_kind[top] := SK_INT
+            } elif known == kinds.BOOL {
+                used_bv[top] := true
+                be.buf_add(out, "    bv" + top + " = sv" + top + ".v.b;\n")
+                st_kind[top] := SK_BOOL
+            } elif known == kinds.FLOAT {
+                used_fv[top] := true
+                be.buf_add(out, "    fv" + top + " = sv" + top + ".v.f;\n")
+                st_kind[top] := SK_FLOAT
+            }
         }
 
         pc := pc + 1
@@ -5310,6 +3650,8 @@ proc generate(code, funcs, src_files, src_lines, runtime_header, source_path) {
         j := j + 1
     }
 
+    kinds.start(code, funcs, func_info, main_end, be.collect_jump_targets(code, 0, length(code)))
+    code := kinds.shorter(main_end)
     alloc analysis := analyze_program(code, funcs, func_info, globals, main_end, src_lines)
     analysis["funcs"] := funcs
 
@@ -5349,6 +3691,9 @@ proc generate(code, funcs, src_files, src_lines, runtime_header, source_path) {
             be.buf_add(out, "static double " + c_var(g) + " = 0.0;\n")
         } else {
             be.buf_add(out, "static Value " + c_var(g) + " = OMG_UNSET_INIT;\n")
+            if has_key(analysis["fixed"], g) {
+                be.buf_add(out, "static " + (glob_ty[g] == TY_BYTES ? "unsigned char " : "Value ") + c_items(g) + "[" + analysis["fixed"][g] + "];\n")
+            }
         }
         i := i + 1
     }
