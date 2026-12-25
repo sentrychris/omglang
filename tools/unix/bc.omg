@@ -1,0 +1,986 @@
+;;;omg
+
+# bc: a calculator with as many digits as wanted, and a small language with
+# variables, loops and functions.
+#
+# Statements are read one line at a time (more, while a brace is open), made
+# into procs that do them, and done at once. Numbers: lib/decimal.omg. The
+# functions of -l: lib/curves.omg.
+
+import "lib/cmd.omg" as cmd
+import "lib/decimal.omg" as dec
+import "lib/curves.omg" as curves
+
+cmd.st.usage := "[-lqsw] [-e TEXT] [FILE...]"
+
+alloc WORDS := ["auto", "break", "continue", "define", "else", "for", "halt", "ibase", "if", "last", "length", "limits", "obase", "print", "quit", "read", "return", "scale", "sqrt", "void", "while"]
+alloc BASE_MOST := 2147483647
+alloc SCALE_MOST := 2147483647
+alloc INDEX_MOST := 16777215
+
+# What a statement ends with.
+alloc ON := 0
+alloc BREAK := 1
+alloc AGAIN := 2
+alloc BACK := 3
+
+alloc st := {
+    scale: 0, ibase: 10, obase: 10, last: dec.ZERO,
+    value: dec.ZERO,                       # what a function returned
+    column: 0, wide: 70,
+    saved: []                              # what variables were before a call
+}
+# Where a name is in these lists.
+alloc places := {vars: {}, arrays: {}, procs: {}}
+alloc vars := []
+alloc arrays := []                         # dicts, from an index to a number
+alloc procs := []                          # none until they are defined
+
+proc place(sort, name) {
+    alloc all := places[sort]
+    if has_key(all, name) { return all[name] }
+    alloc at := sort == "vars" ? length(vars) : (sort == "arrays" ? length(arrays) : length(procs))
+    all[name] := at
+    if sort == "vars" { append(vars, dec.ZERO) } elif sort == "arrays" { append(arrays, {}) } else { append(procs, none) }
+    return at
+}
+
+# === what comes in ==========================================================
+
+# The texts one after the other, each {name, h (or none), b, at, line}.
+alloc input := {all: [], now: none, main: none}
+
+proc source(name, h, b) { return {name: name, h: h, b: b, at: 0, line: 0} }
+
+# The next line of a source with its newline, or none at its end.
+proc next_line(s) {
+    alloc from := s.at
+    loop true {
+        alloc n := length(s.b)
+        loop from < n and s.b[from] != 10 { from += 1 }
+        if from < n {
+            alloc out := s.b[s.at:from + 1]
+            s.at := from + 1
+            s.line += 1
+            return out
+        }
+        # whoever waits for an answer must see what there is of it
+        if s.h != none { cmd.flush() }
+        alloc piece := s.h == none ? to_bytes([]) : cmd.piece(s.h)
+        if length(piece) == 0 {
+            if s.at == n { return none }
+            alloc out := cmd.join([s.b[s.at:], cmd.NEWLINE])
+            s.at := n
+            s.line += 1
+            return out
+        }
+        s.b := cmd.join([s.b[s.at:], piece])
+        from := from - s.at
+        s.at := 0
+    }
+}
+
+# === words of the language ==================================================
+
+alloc lx := {b: to_bytes([]), at: 0, kind: "newline", value: none, over: false}
+
+proc wrong(text) { raise("not understood: " + text) }
+proc failed(text) { raise(text) }
+proc warn(text) {
+    cmd.flush()
+    cmd.to_stderr(f"Runtime warning: {text}\n")
+}
+
+# More text, or false at the end of the last source.
+proc more() {
+    loop input.now < length(input.all) {
+        alloc line := next_line(input.all[input.now])
+        if line != none {
+            lx.b := line
+            lx.at := 0
+            return true
+        }
+        input.now += 1
+    }
+    return false
+}
+
+proc is_letter(c) { return c >= 97 and c <= 122 }
+proc is_digit(c) { return c >= 48 and c <= 57 or c >= 65 and c <= 90 }
+
+# Reads the next word into lx.kind: "number", "name", "text", "newline",
+# "end", or the word or sign itself.
+proc next() {
+    loop true {
+        if lx.at >= length(lx.b) and not more() {
+            lx.kind := "end"
+            return none
+        }
+        alloc b := lx.b
+        alloc c := b[lx.at]
+        if c == 32 or c == 9 or c == 13 or c == 12 or c == 11 {
+            lx.at += 1
+            continue
+        }
+        if c == 10 {
+            lx.at += 1
+            lx.kind := "newline"
+            return none
+        }
+        if c == 92 and b[lx.at + 1] == 10 {
+            lx.at += 2
+            continue
+        }
+        if c == 35 {
+            lx.at := length(b) - 1
+            continue
+        }
+        if c == 47 and b[lx.at + 1] == 42 {
+            lx.at += 2
+            loop not (b[lx.at] == 42 and b[lx.at + 1] == 47) {
+                lx.at += 1
+                if lx.at >= length(b) - 1 {
+                    if not more() { wrong("a comment has no end") }
+                    b := lx.b
+                }
+            }
+            lx.at += 2
+            continue
+        }
+        if c == 34 { return next_text() }
+        if is_digit(c) or c == 46 { return next_number() }
+        alloc from := lx.at
+        if is_letter(c) {
+            loop is_letter(c) or c >= 48 and c <= 57 or c == 95 {
+                lx.at += 1
+                c := b[lx.at]
+            }
+            lx.value := bytes_to_string(b[from:lx.at])
+            lx.kind := lx.value in WORDS ? lx.value : "name"
+            return none
+        }
+        lx.kind := bytes_to_string(b[from:from + 1])
+        alloc two := lx.kind + (b[from + 1] < 128 ? bytes_to_string(b[from + 1:from + 2]) : "")
+        if two in ["++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "==", "!=", "<=", ">=", "&&", "||"] { lx.kind := two }
+        lx.at := from + length(lx.kind)
+        return none
+    }
+}
+
+proc next_text() {
+    lx.at += 1
+    alloc parts := []
+    alloc from := lx.at
+    loop lx.b[lx.at] != 34 {
+        lx.at += 1
+        if lx.at == length(lx.b) {
+            append(parts, lx.b[from:])
+            if not more() { wrong("a text has no end") }
+            from := 0
+        }
+    }
+    append(parts, lx.b[from:lx.at])
+    lx.at += 1
+    lx.kind := "text"
+    lx.value := cmd.join(parts)
+    return none
+}
+
+proc next_number() {
+    alloc out := []
+    alloc point := false
+    loop true {
+        alloc c := lx.b[lx.at]
+        if c == 92 and lx.b[lx.at + 1] == 10 {
+            # it goes on in the next line
+            if not more() { break }
+            continue
+        }
+        if c == 46 {
+            if point { break }
+            point := true
+        } elif not is_digit(c) { break }
+        append(out, c)
+        lx.at += 1
+    }
+    # a point alone is the last number that was shown
+    lx.kind := length(out) == 1 and point ? "last" : "number"
+    lx.value := to_bytes(out)
+    return none
+}
+
+proc take(kind) {
+    if lx.kind != kind { wrong(f"'{kind}' is expected") }
+    next()
+    return none
+}
+
+proc skip_lines() {
+    loop lx.kind == "newline" { next() }
+    return none
+}
+
+# === expressions ============================================================
+
+# Each of these reads one and gives a proc that works it out. st.plain says of
+# the last one whether it only set something and is not shown.
+proc truth(yes) { return yes ? dec.ONE : dec.ZERO }
+
+proc either() {
+    alloc a := both()
+    loop lx.kind == "||" {
+        next()
+        alloc x := a
+        alloc y := both()
+        st.sets := false
+        a := proc() { return truth(not dec.is_zero(x()) or not dec.is_zero(y())) }
+    }
+    return a
+}
+
+proc both() {
+    alloc a := opposite()
+    loop lx.kind == "&&" {
+        next()
+        alloc x := a
+        alloc y := opposite()
+        st.sets := false
+        a := proc() { return truth(not dec.is_zero(x()) and not dec.is_zero(y())) }
+    }
+    return a
+}
+
+proc opposite() {
+    if lx.kind != "!" { return compared() }
+    next()
+    alloc a := opposite()
+    st.sets := false
+    return proc() { return truth(dec.is_zero(a())) }
+}
+
+proc compared() {
+    alloc a := sum()
+    loop lx.kind in ["==", "!=", "<", ">", "<=", ">="] {
+        alloc sign := lx.kind
+        next()
+        alloc x := a
+        alloc y := lx.kind == "!" ? opposite() : sum()
+        st.sets := false
+        # both sides are worked out first, whatever they are
+        match sign {
+            case "==" { a := proc() { return truth(dec.order(x(), y()) == 0) } }
+            case "!=" { a := proc() { return truth(dec.order(x(), y()) != 0) } }
+            case "<" { a := proc() { return truth(dec.order(x(), y()) < 0) } }
+            case ">" { a := proc() { return truth(dec.order(x(), y()) > 0) } }
+            case "<=" { a := proc() { return truth(dec.order(x(), y()) <= 0) } }
+            case ">=" { a := proc() { return truth(dec.order(x(), y()) >= 0) } }
+        }
+    }
+    return a
+}
+
+proc calculated(sign, x, y) {
+    match sign {
+        case "+" { return proc() { return dec.add(x(), y()) } }
+        case "-" { return proc() { return dec.sub(x(), y()) } }
+        case "*" { return proc() { return dec.mul(x(), y(), st.scale) } }
+        case "/" { return proc() { return divided(x(), y()) } }
+        case "%" { return proc() { return rest_of(x(), y()) } }
+    }
+    return proc() { return raised(x(), y()) }
+}
+
+proc divided(a, b) {
+    if dec.is_zero(b) { failed("a division by zero") }
+    return dec.div(a, b, st.scale)
+}
+
+proc rest_of(a, b) {
+    if dec.is_zero(b) { failed("a division by zero") }
+    return dec.mod(a, b, st.scale)
+}
+
+proc raised(a, b) {
+    if b[2] > 0 { warn("only the whole part of the exponent counts") }
+    alloc n := dec.small(b, 4611686018427387904)
+    if n >= 4611686018427387904 or n <= -4611686018427387904 { failed("the exponent is too large") }
+    if n < 0 and dec.is_zero(a) { failed("a division by zero") }
+    return dec.power(a, n, st.scale)
+}
+
+proc sum() {
+    alloc a := product()
+    loop lx.kind == "+" or lx.kind == "-" {
+        alloc sign := lx.kind
+        next()
+        a := calculated(sign, a, product())
+        st.sets := false
+    }
+    return a
+}
+
+proc product() {
+    alloc a := exponent()
+    loop lx.kind == "*" or lx.kind == "/" or lx.kind == "%" {
+        alloc sign := lx.kind
+        next()
+        a := calculated(sign, a, exponent())
+        st.sets := false
+    }
+    return a
+}
+
+proc exponent() {
+    alloc a := signed()
+    if lx.kind != "^" { return a }
+    next()
+    a := calculated("^", a, exponent())
+    st.sets := false
+    return a
+}
+
+proc signed() {
+    if lx.kind != "-" { return single() }
+    next()
+    alloc a := signed()
+    st.sets := false
+    return proc() { return dec.negate(a()) }
+}
+
+proc single() {
+    st.sets := false
+    alloc kind := lx.kind
+    alloc value := lx.value
+    match kind {
+        case "number" {
+            next()
+            alloc known := {base: 0, v: none}
+            return proc() {
+                if known.base != st.ibase {
+                    known.v := dec.parse(value, st.ibase)
+                    known.base := st.ibase
+                }
+                return known.v
+            }
+        }
+        case "(" {
+            next()
+            alloc a := either()
+            take(")")
+            st.sets := false
+            return a
+        }
+        case "!" { return opposite() }
+        case "++", "--" {
+            next()
+            alloc where := named(lx.kind, lx.value)
+            alloc by := kind == "++" ? dec.ONE : dec.negate(dec.ONE)
+            st.sets := false
+            return where.changed(proc(old) { return dec.add(old, by) }, false)
+        }
+        case "length", "sqrt" {
+            next()
+            take("(")
+            alloc a := either()
+            take(")")
+            st.sets := false
+            if kind == "length" { return proc() { return dec.of(dec.size(a())) } }
+            return proc() {
+                alloc v := a()
+                if v[0] { failed("the square root of a number below zero") }
+                return dec.root(v, st.scale)
+            }
+        }
+        case "read" {
+            next()
+            take("(")
+            take(")")
+            return typed
+        }
+        case "name", "scale", "ibase", "obase", "last" { return with_name(kind, value) }
+    }
+    wrong(kind == "end" ? "it ends too early" : (kind == "newline" ? "the line ends too early" : f"'{kind}' cannot stand here"))
+}
+
+# A number that is typed while the program runs.
+proc typed() {
+    loop true {
+        alloc line := next_line(input.main)
+        if line == none { return dec.ZERO }
+        alloc from := 0
+        loop line[from] == 32 or line[from] == 9 { from += 1 }
+        if line[from] == 10 { continue }
+        alloc below := line[from] == 45
+        if below or line[from] == 43 { from += 1 }
+        alloc to := from
+        alloc points := 0
+        loop is_digit(line[to]) or line[to] == 46 and points == 0 {
+            if line[to] == 46 { points += 1 }
+            to += 1
+        }
+        if to - from == points { return dec.ZERO }
+        alloc v := dec.parse(line[from:to], st.ibase)
+        return below ? dec.negate(v) : v
+    }
+}
+
+# Something that has a name: a variable, a place in an array, a setting or a
+# function that is called. Perhaps with ++ or -- behind it, or set to a value.
+proc with_name(kind, value) {
+    next()
+    if lx.kind == "(" and kind != "ibase" and kind != "obase" and kind != "last" {
+        if kind == "name" { return call(value) }
+        next()
+        alloc a := either()
+        take(")")
+        st.sets := false
+        return proc() { return dec.of(a()[2]) }
+    }
+    alloc where := after_name(kind, value)
+    alloc sign := lx.kind
+    if sign == "++" or sign == "--" {
+        next()
+        alloc by := sign == "++" ? dec.ONE : dec.negate(dec.ONE)
+        return where.changed(proc(old) { return dec.add(old, by) }, true)
+    }
+    if sign == "=" {
+        next()
+        alloc a := sum()
+        st.sets := true
+        return where.set(a)
+    }
+    if sign in ["+=", "-=", "*=", "/=", "%=", "^="] {
+        next()
+        alloc a := sum()
+        st.sets := true
+        alloc held := {old: dec.ZERO}
+        alloc work := calculated(sign[0], proc() { return held.old }, a)
+        return where.changed(proc(old) {
+            held.old := old
+            return work()
+            }, false)
+    }
+    return where.get
+}
+
+proc named(kind, value) {
+    if not kind in ["name", "scale", "ibase", "obase", "last"] { wrong("a name is expected") }
+    next()
+    return after_name(kind, value)
+}
+
+# {get, set(proc for the value), changed(proc from old to new, give the old)}
+proc after_name(kind, value) {
+    if kind == "name" and lx.kind == "[" {
+        next()
+        alloc a := either()
+        take("]")
+        alloc at := place("arrays", value)
+        return {
+            get: proc() {
+                alloc list := arrays[at]
+                alloc key := index(a(), value)
+                return has_key(list, key) ? list[key] : dec.ZERO
+            },
+            set: proc(v) {
+                return proc() {
+                    alloc key := index(a(), value)
+                    alloc new := v()
+                    arrays[at][key] := new
+                    return new
+                }
+            },
+            changed: proc(how, old) {
+                return proc() {
+                    alloc key := index(a(), value)
+                    alloc was := has_key(arrays[at], key) ? arrays[at][key] : dec.ZERO
+                    alloc new := how(was)
+                    arrays[at][key] := new
+                    return old ? was : new
+                }
+            }
+        }
+    }
+    if kind == "name" {
+        alloc at := place("vars", value)
+        return {
+            get: proc() { return vars[at] },
+            set: proc(v) {
+                return proc() {
+                    alloc new := v()
+                    vars[at] := new
+                    return new
+                }
+            },
+            changed: proc(how, old) {
+                return proc() {
+                    alloc was := vars[at]
+                    alloc new := how(was)
+                    vars[at] := new
+                    return old ? was : new
+                }
+            }
+        }
+    }
+    alloc get := proc() { return kind == "last" ? st.last : dec.of(st[kind]) }
+    return {
+        get: get,
+        set: proc(v) {
+            return proc() {
+                alloc new := v()
+                setting(kind, new)
+                return new
+            }
+        },
+        changed: proc(how, old) {
+            return proc() {
+                alloc was := get()
+                alloc new := how(was)
+                setting(kind, new)
+                return old ? was : new
+            }
+        }
+    }
+}
+
+proc index(v, name) {
+    alloc n := dec.small(v, INDEX_MOST + 1)
+    if n < 0 or n > INDEX_MOST { failed(f"{name}[] has no place {dec.text(v, 10)}") }
+    return n
+}
+
+proc setting(kind, v) {
+    if kind == "last" {
+        st.last := v
+        return none
+    }
+    alloc n := dec.small(v, 1 << 40)
+    alloc least := kind == "scale" ? 0 : 2
+    alloc most := kind == "scale" ? SCALE_MOST : (kind == "ibase" ? 36 : BASE_MOST)
+    if n < least or v[0] { warn(f"{kind} is set to {least}, the smallest there is") } elif n > most { warn(f"{kind} is set to {most}, the largest there is") }
+    st[kind] := n < least or v[0] ? least : (n > most ? most : n)
+    return none
+}
+
+# === functions ==============================================================
+
+proc call(name) {
+    take("(")
+    # each is {value} or {array}
+    alloc given := []
+    loop lx.kind != ")" {
+        if length(given) > 0 { take(",") }
+        append(given, argument())
+    }
+    next()
+    st.sets := false
+    alloc at := place("procs", name)
+    return proc() {
+        alloc f := procs[at]
+        if f == none { failed(f"there is no function {name}") }
+        if has_key(f, "made_of") { return built_in(f, name, given) }
+        if length(given) != length(f.takes) { failed(f"{name} takes {length(f.takes)} values and gets {length(given)}") }
+        # all of them are worked out before any name changes
+        alloc values := []
+        for i, one in given {
+            if has_key(one, "array") != f.takes[i].array { failed(f"what {name} gets as {f.takes[i].name} is of the wrong sort") }
+            append(values, has_key(one, "array") ? (f.takes[i].same ? arrays[one.array] : {**arrays[one.array]}) : one.value())
+        }
+        alloc mark := length(st.saved)
+        for i, p in f.takes { hide(p, values[i]) }
+        for p in f.own { hide(p, p.array ? {} : dec.ZERO) }
+        st.value := dec.ZERO
+        f.body()
+        unhide(mark)
+        alloc out := st.value
+        st.value := dec.ZERO
+        return out
+    }
+}
+
+proc argument() {
+    if lx.kind == "name" {
+        alloc name := lx.value
+        alloc was := {at: lx.at, b: lx.b}
+        next()
+        if lx.kind == "[" {
+            next()
+            if lx.kind == "]" {
+                next()
+                return {array: place("arrays", name)}
+            }
+        }
+        # it was the start of an ordinary value: read it again
+        if lx.b != was.b { wrong("the line ends too early") }
+        lx.at := was.at
+        lx.kind := "name"
+        lx.value := name
+    }
+    return {value: either()}
+}
+
+proc built_in(f, name, given) {
+    alloc values := []
+    for one in given {
+        if has_key(one, "array") { failed(f"{name} takes numbers") }
+        append(values, one.value())
+    }
+    if length(values) != f.made_of { failed(f"{name} takes {f.made_of} values and gets {length(values)}") }
+    return f.work(values, st.scale)
+}
+
+proc hide(p, value) {
+    if p.array {
+        append(st.saved, [p.at, arrays[p.at], true])
+        arrays[p.at] := value
+    } else {
+        append(st.saved, [p.at, vars[p.at], false])
+        vars[p.at] := value
+    }
+    return none
+}
+
+# Gives the names the values back that they had before.
+proc unhide(mark) {
+    loop length(st.saved) > mark {
+        alloc [at, old, array] := list_pop(st.saved)
+        if array { arrays[at] := old } else { vars[at] := old }
+    }
+    return none
+}
+
+# Names after "define f (" or "auto".
+proc names(until) {
+    alloc out := []
+    loop not lx.kind in until {
+        if length(out) > 0 { take(",") }
+        alloc same := lx.kind == "*" or lx.kind == "&"
+        if same { next() }
+        if lx.kind != "name" { wrong("a name is expected") }
+        alloc name := lx.value
+        next()
+        alloc array := lx.kind == "["
+        if array {
+            next()
+            take("]")
+        } elif same { wrong("only an array can be shared") }
+        append(out, {name: name, array: array, same: same, at: place(array ? "arrays" : "vars", name)})
+    }
+    return out
+}
+
+proc define() {
+    next()
+    alloc void := lx.kind == "void"
+    if void { next() }
+    if lx.kind != "name" { wrong("a name is expected") }
+    alloc at := place("procs", lx.value)
+    next()
+    take("(")
+    alloc f := {takes: names([")"]), own: [], body: none, void: void}
+    next()
+    skip_lines()
+    take("{")
+    skip_lines()
+    if lx.kind == "auto" {
+        next()
+        f.own := names([";", "newline", "}"])
+        if lx.kind != "}" { next() }
+    }
+    f.body := block()
+    procs[at] := f
+    return none
+}
+
+# === statements =============================================================
+
+# After "{", to the "}".
+proc block() {
+    alloc list := []
+    loop true {
+        loop lx.kind == "newline" or lx.kind == ";" { next() }
+        if lx.kind == "}" { break }
+        if lx.kind == "end" { wrong("it ends before a '}'") }
+        append(list, statement())
+        if not lx.kind in ["newline", ";", "}"] { wrong(f"'{lx.kind}' cannot stand here") }
+    }
+    next()
+    return in_order(list)
+}
+
+proc in_order(list) {
+    if length(list) == 1 { return list[0] }
+    return proc() {
+        for one in list {
+            alloc how := one()
+            if how != ON { return how }
+        }
+        return ON
+    }
+}
+
+proc condition() {
+    take("(")
+    alloc a := either()
+    take(")")
+    skip_lines()
+    return a
+}
+
+proc nothing() { return ON }
+
+proc statement() {
+    alloc kind := lx.kind
+    alloc value := lx.value
+    match kind {
+        case "{" {
+            next()
+            return block()
+        }
+        case ";", "newline" { return nothing }
+        case "text" {
+            next()
+            return proc() {
+                show(value)
+                return ON
+            }
+        }
+        case "print" {
+            next()
+            return printing()
+        }
+        case "if" {
+            next()
+            alloc test := condition()
+            alloc yes := statement()
+            alloc no := nothing
+            if lx.kind == ";" and ahead() == "else" { next() }
+            if lx.kind == "else" {
+                next()
+                skip_lines()
+                no := statement()
+            }
+            return proc() { return dec.is_zero(test()) ? no() : yes() }
+        }
+        case "while" {
+            next()
+            alloc test := condition()
+            alloc body := statement()
+            return proc() {
+                loop not dec.is_zero(test()) {
+                    alloc how := body()
+                    if how == BREAK { break }
+                    if how == BACK { return BACK }
+                }
+                return ON
+            }
+        }
+        case "for" { return counted() }
+        case "break", "continue" {
+            next()
+            alloc how := kind == "break" ? BREAK : AGAIN
+            return proc() { return how }
+        }
+        case "return" {
+            next()
+            alloc a := lx.kind in [";", "newline", "}"] ? none : either()
+            return proc() {
+                st.value := a == none ? dec.ZERO : a()
+                return BACK
+            }
+        }
+        case "halt" {
+            next()
+            return proc() { cmd.finish(0) }
+        }
+        # this one works as soon as it is read
+        case "quit" { cmd.finish(0) }
+        case "limits" {
+            next()
+            return limits
+        }
+    }
+    alloc a := either()
+    alloc silent := st.sets
+    # a function that gives nothing back is not shown either
+    alloc void := kind == "name" and has_key(places.procs, value) ? places.procs[value] : -1
+    return proc() {
+        alloc v := a()
+        if silent or void >= 0 and procs[void] != none and has_key(procs[void], "void") and procs[void].void { return ON }
+        st.last := v
+        show_text(dec.text(v, st.obase))
+        show(cmd.NEWLINE)
+        return ON
+    }
+}
+
+# The word behind the one that was just read, if it is in the same line.
+proc ahead() {
+    alloc from := lx.at
+    loop lx.b[from] == 32 or lx.b[from] == 9 { from += 1 }
+    return length(lx.b) - from > 4 and not (is_letter(lx.b[from + 4])) ? bytes_to_string(lx.b[from:from + 4]) : ""
+}
+
+proc counted() {
+    next()
+    take("(")
+    alloc start := lx.kind == ";" ? none : either()
+    take(";")
+    alloc test := lx.kind == ";" ? none : either()
+    take(";")
+    alloc step := lx.kind == ")" ? none : either()
+    take(")")
+    skip_lines()
+    alloc body := statement()
+    return proc() {
+        if start != none { start() }
+        loop test == none or not dec.is_zero(test()) {
+            alloc how := body()
+            if how == BREAK { break }
+            if how == BACK { return BACK }
+            if step != none { step() }
+        }
+        return ON
+    }
+}
+
+proc printing() {
+    alloc parts := []
+    loop true {
+        if lx.kind == "text" {
+            alloc text := without_marks(lx.value)
+            next()
+            append(parts, proc() { show(text) })
+        } else {
+            alloc a := either()
+            append(parts, proc() {
+                alloc v := a()
+                st.last := v
+                show_text(dec.text(v, st.obase))
+            })
+        }
+        if lx.kind != "," { break }
+        next()
+    }
+    return proc() {
+        for one in parts { one() }
+        return ON
+    }
+}
+
+# "\n" and others in the texts of print.
+proc without_marks(b) {
+    alloc out := []
+    alloc i := 0
+    alloc known := {"97": 7, "98": 8, "102": 12, "110": 10, "113": 34, "114": 13, "116": 9, "92": 92}
+    loop i < length(b) {
+        if b[i] == 92 and i + 1 < length(b) {
+            i += 1
+            if has_key(known, b[i]) { append(out, known[b[i]]) }
+        } else { append(out, b[i]) }
+        i += 1
+    }
+    return to_bytes(out)
+}
+
+proc limits() {
+    for [name, value] in [["BC_BASE_MAX", BASE_MOST], ["BC_DIM_MAX", INDEX_MOST], ["BC_SCALE_MAX", SCALE_MOST], ["BC_STRING_MAX", 2147483647]] {
+        cmd.line(cmd.pad_right(name, 16) + f"= {value}")
+    }
+    return ON
+}
+
+# === what comes out =========================================================
+
+proc show_text(text) { return show(string_bytes(text)) }
+
+# A line has 70 places; one that is longer goes on after a "\" in the next.
+proc show(b) {
+    alloc n := length(b)
+    if st.wide == 0 {
+        cmd.put(b)
+        return none
+    }
+    alloc from := 0
+    for i, c in b {
+        if c == 10 {
+            st.column := 0
+            continue
+        }
+        st.column += 1
+        if st.column == st.wide - 1 {
+            cmd.put(b[from:i])
+            cmd.text("\\\n")
+            from := i
+            st.column := 1
+        }
+    }
+    cmd.put(from == 0 ? b : b[from:])
+    return none
+}
+
+# === the whole ==============================================================
+
+# One line, or as many as belong together.
+proc once() {
+    alloc list := []
+    alloc defines := false
+    loop true {
+        if lx.kind == "define" {
+            define()
+            defines := true
+        } elif lx.kind != ";" and lx.kind != "newline" and lx.kind != "end" { append(list, statement()) }
+        if lx.kind == "newline" or lx.kind == "end" { break }
+        if lx.kind != ";" { wrong(f"'{lx.kind}' cannot stand here") }
+        next()
+    }
+    for one in list { if one() != ON { break } }
+    return none
+}
+
+proc main() {
+    alloc o := cmd.options("e:f:hilqsw", {"mathlib": "l", "quiet": "q", "standard": "s", "warn": "w", "interactive": "i", "expression": "e", "file": "f"})
+    alloc wide := env_get("BC_LINE_LENGTH") ?? ""
+    if cmd.digits(wide) { st.wide := int(wide) < 3 ? 0 : int(wide) }
+    if o.l > 0 {
+        st.scale := 20
+        for name, f in curves.ALL {
+            alloc at := place("procs", name)
+            procs[at] := f
+        }
+    }
+    input.main := source("standard input", cmd.stdin(), to_bytes([]))
+    alloc only := false
+    for [letter, value] in o.given {
+        if letter == "e" {
+            append(input.all, source("-e", none, string_bytes(value + "\n")))
+            only := true
+        }
+        if letter == "f" { append(o.rest, value) }
+    }
+    for path in o.rest {
+        alloc h := cmd.open(path)
+        if h == none { cmd.finish(1) }
+        append(input.all, source(path, h, to_bytes([])))
+    }
+    if not only { append(input.all, input.main) }
+    input.now := 0
+    loop true {
+        try {
+            next()
+            if lx.kind == "end" { break }
+            once()
+        } except e {
+            # the rest of the line does not count
+            alloc where := input.now < length(input.all) ? input.all[input.now] : input.main
+            lx.at := length(lx.b)
+            unhide(0)
+            st.value := dec.ZERO
+            cmd.flush()
+            cmd.to_stderr(f"bc: {where.name}, line {where.line}: {cmd.why(e)}\n")
+        }
+    }
+    return none
+}
+
+cmd.run("bc", main)
