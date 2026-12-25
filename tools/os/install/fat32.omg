@@ -1,0 +1,166 @@
+;;;omg
+
+# tools/os/install/fat32.omg
+#
+# Makes a FAT32 file system with a few files in it, for the partition that UEFI
+# starts a computer from. A disk is anything with write(at, bytes).
+
+import "../omgfs.omg" as fs
+
+alloc SECTOR := 512
+alloc FATS := 2
+alloc LEAST := 65_525                   # clusters: with fewer it would be a FAT16
+alloc END := 0x0FFF_FFFF
+
+proc _put16(b, at, v) {
+    b[at] := v & 255
+    b[at + 1] := v >> 8
+}
+
+# Make one at sector `first` of the disk, `count` sectors long, with `files`, a dict
+# of paths in capitals ("/EFI/BOOT/BOOTX64.EFI") and their bytes. Clusters are one
+# sector: the files are few and the partition is small. `when` is in seconds since
+# 1970.
+proc make(disk, first, count, label, files, when) {
+    # Each sector of a FAT has the numbers of 128 clusters. The first cluster comes
+    # at a multiple of 4 KiB, which is what the memory of many disks is made of.
+    alloc each := (count + 127) // 128
+    alloc reserved := 32
+    loop (first + reserved + FATS * each) % 8 != 0 { reserved += 1 }
+    alloc data := reserved + FATS * each
+    alloc clusters := count - data
+    if clusters < LEAST { panic("the partition for UEFI is too small") }
+
+    alloc out := {fat: [0x0FFF_FFF8, END], clusters: []}
+    alloc stamp := _stamp(when)
+    # The directories, by their paths, with their entries.
+    alloc dirs := {"": {cluster: _take(out, 1), entries: [_entry(label, 8, 0, 0, stamp)]}}
+    for path, content in files {
+        alloc parts := fs.parts(path)
+        alloc up := ""
+        for part in parts[:length(parts) - 1] {
+            alloc dir := up + "/" + part
+            if not (dir in dirs) {
+                alloc c := _take(out, 1)
+                alloc above := up == "" ? 0 : dirs[up].cluster
+                dirs[dir] := {cluster: c, entries: [_entry(".", 16, c, 0, stamp), _entry("..", 16, above, 0, stamp)]}
+                append(dirs[up].entries, _entry(part, 16, c, 0, stamp))
+            }
+            up := dir
+        }
+        alloc c := _take(out, (length(content) + SECTOR - 1) // SECTOR)
+        append(dirs[up].entries, _entry(parts[length(parts) - 1], 32, c, length(content), stamp))
+        append(out.clusters, [c, content])
+    }
+    alloc used := length(out.fat)
+    if used - 2 > clusters { panic("the partition for UEFI is too small") }
+
+    # The beginning is written last: without it there is no file system.
+    alloc fat := bytes_repeat(0, each * SECTOR)
+    for i, v in out.fat { fs.put32(fat, i * 4, v) }
+    for k in 0..FATS { disk.write((first + reserved + k * each) * SECTOR, fat) }
+    for [c, content] in out.clusters { _put(disk, first + data + c - 2, content) }
+    for path, dir in dirs {
+        if length(dir.entries) > SECTOR // 32 { panic("too many files in a directory") }
+        alloc b := bytes_repeat(0, SECTOR)
+        for i, e in dir.entries { fs.put_bytes(b, i * 32, e) }
+        _put(disk, first + data + dir.cluster - 2, b)
+    }
+
+    alloc boot := bytes_repeat(0, SECTOR)
+    fs.put_bytes(boot, 0, [0xEB, 0x58, 0x90])
+    fs.put_bytes(boot, 3, string_bytes("OMG-OS  "))
+    _put16(boot, 11, SECTOR)
+    boot[13] := 1                       # sectors in a cluster
+    _put16(boot, 14, reserved)
+    boot[16] := FATS
+    boot[21] := 0xF8                    # a disk that stays
+    _put16(boot, 24, 63)                # sectors in a track, heads
+    _put16(boot, 26, 255)
+    fs.put32(boot, 28, first)
+    fs.put32(boot, 32, count)
+    fs.put32(boot, 36, each)
+    fs.put32(boot, 44, 2)               # the root directory
+    _put16(boot, 48, 1)                 # where `info` is
+    _put16(boot, 50, 6)                 # and a copy of these sectors
+    boot[64] := 0x80
+    boot[66] := 0x29
+    fs.put_bytes(boot, 67, random_bytes(4))
+    fs.put_bytes(boot, 71, _padded(label, 11))
+    fs.put_bytes(boot, 82, string_bytes("FAT32   "))
+    fs.put_bytes(boot, 90, [0xF4, 0xEB, 0xFD])                  # hlt, and again
+    _put16(boot, 510, 0xAA55)
+    alloc info := bytes_repeat(0, SECTOR)
+    fs.put32(info, 0, 0x4161_5252)
+    fs.put32(info, 484, 0x6141_7272)
+    fs.put32(info, 488, clusters - (used - 2))
+    fs.put32(info, 492, used)
+    fs.put32(info, 508, 0xAA55_0000)
+    alloc start := bytes_repeat(0, reserved * SECTOR)
+    for at in [0, 6] {
+        bytes_copy(boot, 0, start, at * SECTOR, SECTOR)
+        bytes_copy(info, 0, start, (at + 1) * SECTOR, SECTOR)
+        fs.put32(start, (at + 2) * SECTOR + 508, 0xAA55_0000)
+    }
+    disk.write(first * SECTOR, start)
+    return none
+}
+
+proc _put(disk, sector, content) {
+    alloc n := length(content)
+    alloc whole := bytes_repeat(0, (n + SECTOR - 1) // SECTOR * SECTOR)
+    bytes_copy(content, 0, whole, 0, n)
+    disk.write(sector * SECTOR, whole)
+}
+
+# n clusters in a row: the first of them.
+proc _take(out, n) {
+    if n == 0 { return 0 }
+    alloc c := length(out.fat)
+    for i in 1..n { append(out.fat, c + i) }
+    append(out.fat, END)
+    return c
+}
+
+proc _padded(text, n) {
+    alloc b := bytes_repeat(32, n)
+    fs.put_bytes(b, 0, string_bytes(text))
+    return b
+}
+
+proc _entry(name, what, cluster, size, stamp) {
+    alloc e := bytes_repeat(0, 32)
+    alloc dot := name[0] == "." or what == 8 ? -1 : str_find(name, ".")
+    if dot < 0 {
+        fs.put_bytes(e, 0, _padded(name, 11))
+    } else {
+        fs.put_bytes(e, 0, _padded(name[:dot], 8))
+        fs.put_bytes(e, 8, _padded(name[dot + 1:], 3))
+    }
+    e[11] := what
+    _put16(e, 20, cluster >> 16)
+    _put16(e, 26, cluster & 0xFFFF)
+    for at in [14, 22] {                # made, and changed
+        _put16(e, at, stamp[0])
+        _put16(e, at + 2, stamp[1])
+    }
+    _put16(e, 18, stamp[1])
+    fs.put32(e, 28, size)
+    return e
+}
+
+# The time and the date as a FAT has them.
+proc _stamp(when) {
+    alloc days := when // 86400
+    alloc sec := when % 86400
+    alloc z := days + 719468            # since the first of March of the year 0
+    alloc era := z // 146097
+    alloc day := z % 146097
+    alloc year := (day - day // 1460 + day // 36524 - day // 146096) // 365
+    alloc rest := day - (365 * year + year // 4 - year // 100)
+    alloc m := (5 * rest + 2) // 153
+    alloc month := m < 10 ? m + 3 : m - 9
+    if month <= 2 { year += 1 }
+    alloc date := (year + era * 400 - 1980) * 512 + month * 32 + rest - (153 * m + 2) // 5 + 1
+    return [sec // 3600 * 2048 + sec // 60 % 60 * 32 + sec % 60 // 2, date]
+}

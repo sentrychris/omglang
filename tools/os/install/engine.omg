@@ -1,0 +1,326 @@
+;;;omg
+
+# tools/os/install/engine.omg
+#
+# Puts OMG OS on a disk. Asks nothing and prints nothing: install.omg does that.
+#
+# A disk that OMG OS starts from by itself has a GPT with three partitions
+# (docs/adr/0009-an-installed-disk.md):
+#
+#   1  for a BIOS     8 MiB, stage 2 and the kernel at its beginning. The other half
+#                     is for a second kernel.
+#   2  for UEFI       64 MiB, a FAT32 with /EFI/BOOT/BOOTX64.EFI
+#   3  the files      the rest, OMGFS
+#
+# The first sector has stage 1, which knows where partition 1 is. That sector and
+# the table are written last, so a computer that is switched off half way through
+# has a disk that looks empty, and not one with half a system on it.
+
+import "table.omg" as table
+import "fat32.omg" as fat32
+import "../omgfs.omg" as fs
+import "../../lib/zones.omg" as zones
+import "../../lib/clock.omg" as clock
+
+alloc SECTOR := 512
+alloc MIB := 1_048_576
+alloc BIOS_FIRST := 2048
+alloc BIOS_COUNT := 16_384
+alloc EFI_FIRST := BIOS_FIRST + BIOS_COUNT
+alloc EFI_COUNT := 131_072
+alloc FILES_FIRST := EFI_FIRST + EFI_COUNT
+alloc FILES_MOST := 1 << 32             # sectors, 2 TiB: the kernel keeps 64 MiB in memory for that
+alloc SPARE := 32 * MIB                 # room for the first files of the person
+
+alloc STAGE1_NEXT := 432                # as in build_os.omg
+alloc STAGE1_MAX := 440
+alloc BIOS_FILE := "/usr/lib/boot/bios.bin"
+alloc EFI_FILE := "/usr/lib/boot/bootx64.efi"
+
+# --- the system to install ----------------------------------------------------------
+
+# A system is where it comes from: `files`, a list of {path, size, mode} and, for
+# symbolic links, {path, size, link}, and open(file), which gives {next(n), close()}.
+# The directories that are the system's are copied, and nothing that belongs to a
+# machine or a person.
+alloc PARTS := ["/bin", "/usr"]
+
+# The one that is running, or that is in the directory `root`.
+proc system_here(root) {
+    alloc files := []
+    alloc todo := PARTS[:]
+    loop length(todo) > 0 {
+        alloc path := list_pop(todo)
+        alloc info := file_info(root + path, false)
+        if info == none { continue }
+        if info.kind == "link" {
+            append(files, {path: path, size: 0, link: link_target(root + path)})
+            continue
+        }
+        if info.kind == "dir" {
+            for name in read_dir(root + path) { append(todo, path + "/" + name) }
+        } elif info.kind == "file" {
+            append(files, {path: path, size: info.size, mode: info.mode})
+        }
+    }
+    return {
+        files: files,
+        open: proc(file) {
+            alloc h := file_open(root + file.path, "rb")
+            return {next: proc(n) { return file_read(h, n) }, close: proc() { file_close(h) }}
+        },
+    }
+}
+
+# The one in a disk image as build_os.omg makes it.
+proc system_in(disk) {
+    alloc found := [p for p in table.read(disk).parts if disk.read(p.first * SECTOR, 7) == string_bytes("OMGFS02")]
+    if length(found) == 0 { panic("there is no OMG OS in it") }
+    alloc v := fs.open(disk, found[0].first * SECTOR)
+    alloc files := []
+    for i in 1..v.entries {
+        if fs.kind(v, i) != fs.FILE and fs.kind(v, i) != fs.LINK { continue }
+        alloc path := fs.full_path(v, i)
+        for part in PARTS {
+            if path[:length(part) + 1] != part + "/" { continue }
+            if fs.kind(v, i) == fs.LINK {
+                append(files, {path: path, size: 0, link: fs.target(v, i)})
+            } else {
+                append(files, {path: path, size: fs.size(v, i), mode: fs.mode(v, i), entry: i})
+            }
+        }
+    }
+    return {
+        files: files,
+        open: proc(file) {
+            alloc all := fs.read(v, file.entry)
+            alloc at := 0
+            return {next: proc(n) { at += n return all[at - n:at] }, close: proc() { return none }}
+        },
+    }
+}
+
+proc whole(system, path) {
+    for file in system.files {
+        if file.path == path {
+            alloc f := system.open(file)
+            alloc b := f.next(file.size)
+            f.close()
+            if length(b) != file.size { panic(f"{path} cannot be read") }
+            return b
+        }
+    }
+    panic(f"this system cannot be installed: it has no {path}")
+}
+
+# Its bytes, and with `unit` those that they take up on a disk.
+proc total(system, unit) {
+    alloc n := 0
+    for file in system.files { n += (file.size + unit - 1) // unit * unit }
+    return n
+}
+
+# --- what the answers become ----------------------------------------------------------
+
+# "" or what is wrong with the name of a computer: letters, digits and hyphens, as
+# on the internet.
+proc name_fault(name) {
+    if length(name) < 1 or length(name) > 63 { return "a name has 1 to 63 characters" }
+    for c in name {
+        if str_find("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-", c) < 0 {
+            return "only letters, digits and hyphens can be in it"
+        }
+    }
+    if name[0] == "-" or name[length(name) - 1] == "-" { return "it cannot begin or end with a hyphen" }
+    return ""
+}
+
+# The time zones that somebody can mean by `text`: one when it is the name of a zone
+# or enough of it, with capitals or without.
+proc zones_like(text) {
+    alloc plain := proc(s) {
+        alloc out := ""
+        for c in s {
+            alloc k := str_find("ABCDEFGHIJKLMNOPQRSTUVWXYZ ", c)
+            out += k < 0 ? c : "abcdefghijklmnopqrstuvwxyz_"[k]
+        }
+        return out
+    }
+    alloc want := plain(text)
+    alloc found := []
+    if want == "" { return found }
+    for name in ["UTC"] + zones.names() {
+        alloc here := plain(name)
+        if here == want { return [name] }
+        if str_find(here, want) >= 0 { append(found, name) }
+    }
+    return found
+}
+
+# The file /etc/localtime for a zone (RFC 9636): the rule for all time is at the end,
+# and what is before it says nothing about the past. It has one change, on a day
+# without summer time in 1902, because glibc only looks at the rule after a change.
+proc local_time(zone) {
+    alloc rule := zone == "UTC" ? "UTC0" : zones.rule_of(zone)
+    if rule == "" { panic(f"there is no time zone {zone}") }
+    alloc r := clock.rule(rule)
+    alloc [offset, name] := r.winter
+    alloc change := clock.days_of(1902, 1, 1) * 86400
+    if clock.by_rule(r, change)[0] != offset { change := clock.days_of(1902, 7, 1) * 86400 }
+    alloc big := proc(n, size) { return [(n >> 8 * (size - 1 - i)) & 255 for i in 0..size] }
+    alloc out := []
+    for wide in [4, 8] {                # twice, for programs that only know version 1
+        out := out + string_bytes("TZif2") + bytes_repeat(0, 15)
+        for n in [0, 0, 0, 1, 1, length(name) + 1] { out := out + big(n, 4) }
+        out := out + big(change, wide) + [0] + big(offset, 4) + [0, 0]
+        out := out + string_bytes(name) + [0]
+    }
+    return out + string_bytes("\n" + rule + "\n")
+}
+
+# The files that keep the answers: the name of the computer and its time zone.
+proc settings(name, zone) {
+    return {
+        "/etc/hostname": string_bytes(name + "\n"),
+        "/etc/timezone": string_bytes(zone + "\n"),
+        "/etc/localtime": local_time(zone),
+    }
+}
+
+# --- installing ---------------------------------------------------------------------
+
+# How many bytes a disk has to have for this system.
+proc room_needed(system) {
+    # The table of a small OMGFS takes a 64th of it.
+    alloc files := (total(system, fs.BLOCK) + SPARE) * 64 // 62 + MIB
+    return FILES_FIRST * SECTOR + files + MIB
+}
+
+# "" or why the system cannot be put on this disk.
+proc disk_fault(disk, system) {
+    if disk.size <= 0 { return "it does not say how large it is" }
+    if disk.size < room_needed(system) { return "it is too small" }
+    return ""
+}
+
+# The two files that a disk starts from, {bios, efi}, or an error when this system
+# has none. Ask before anything is erased.
+proc boot_files(system) {
+    alloc bios := whole(system, BIOS_FILE)
+    alloc efi := whole(system, EFI_FILE)
+    if length(bios) < 17 * SECTOR or length(bios) > SECTOR + BIOS_COUNT * SECTOR // 2 or bios[510] != 0x55 or bios[511] != 0xAA {
+        panic(f"{BIOS_FILE} is damaged")
+    }
+    if fs.get64(bios, STAGE1_NEXT) != 1 { panic(f"{BIOS_FILE} is not what it should be") }
+    if length(efi) < 1024 or efi[0] != 77 or efi[1] != 90 { panic(f"{EFI_FILE} is damaged") }
+    return {bios: bios, efi: efi}
+}
+
+# Put `system` on the disk. `more` are further files, a dict of paths and bytes. The
+# disk has `size`, read(at, n) and write(at, bytes), and what write has written is on
+# the medium when it returns. say(what, done, of) is called again and again. After
+# an error nothing starts from the disk, unless it was one of the first two writes
+# that failed: then what was there may still be.
+proc install(disk, system, more, when, say) {
+    alloc fault := disk_fault(disk, system)
+    if fault != "" { panic(fault) }
+    alloc sectors := disk.size // SECTOR
+    alloc boot := boot_files(system)
+    alloc bios := boot.bios
+    alloc all := total(system, 1)
+
+    # First of all what is there now, both tables of it.
+    say("Clearing", 0, all)
+    alloc nothing := [[0, bytes_repeat(0, MIB)], [(sectors - 2048) * SECTOR, bytes_repeat(0, MIB)]]
+    for [at, b] in nothing { disk.write(at, b) }
+    _compare_all(disk, nothing)
+
+    # What is not in the file system, to be compared later.
+    alloc written := []
+    alloc write := proc(at, b) {
+        disk.write(at, b)
+        append(written, [at, b])
+    }
+    write(BIOS_FIRST * SECTOR, bios[SECTOR:])
+    fat32.make({write: write}, EFI_FIRST, EFI_COUNT, "EFI", {"/EFI/BOOT/BOOTX64.EFI": boot.efi}, when)
+
+    alloc room := (sectors - FILES_FIRST - table.BACK) // 2048 * 2048
+    if room > FILES_MOST { room := FILES_MOST }
+    alloc v := fs.format(disk, FILES_FIRST * SECTOR, room * SECTOR // fs.BLOCK, when)
+    alloc done := 0
+    for file in system.files {
+        if "link" in file {
+            fs.link(v, file.path, file.link, when)
+            continue
+        }
+        alloc f := system.open(file)
+        fs.write_from(v, file.path, file.size, file.mode & 0o777, when, proc(n) {
+            alloc b := f.next(n)
+            if length(b) != n { panic(f"{file.path} changed or cannot be read") }
+            done += n
+            say("Copying", done, all)
+            return b
+        })
+        f.close()
+    }
+    for path, content in more { fs.write(v, path, content, when) }
+    fs.commit(v)
+
+    # A bad disk is found now, and not some day.
+    _compare(disk, system, more, all, say)
+    _compare_all(disk, written)
+
+    # Now, and not before, it is a disk that something starts from.
+    alloc made := table.make(sectors, [
+        {type: table.BIOS_BOOT, name: "OMG OS boot", first: BIOS_FIRST, count: BIOS_COUNT},
+        {type: table.EFI_SYSTEM, name: "EFI system", first: EFI_FIRST, count: EFI_COUNT},
+        {type: table.OMG_OS, name: "OMG OS", first: FILES_FIRST, count: room},
+    ])
+    bytes_copy(bios, 0, made.front, 0, STAGE1_MAX)
+    fs.put64(made.front, STAGE1_NEXT, BIOS_FIRST)
+    alloc tables := [[(sectors - table.BACK) * SECTOR, made.back], [0, made.front]]
+    for [at, b] in tables { disk.write(at, b) }
+    _compare_all(disk, tables)
+    say("Done", all, all)
+    return none
+}
+
+alloc bad := "the disk does not keep what is written to it"
+
+proc _compare_all(disk, written) {
+    for [at, b] in written {
+        if disk.read(at, length(b)) != b { panic(bad) }
+    }
+}
+
+# Read all files back.
+proc _compare(disk, system, more, all, say) {
+    alloc v := fs.open(disk, FILES_FIRST * SECTOR)
+    alloc done := 0
+    for file in system.files {
+        alloc entry := fs.find(v, file.path)
+        if entry < 0 { panic(f"{bad} ({file.path})") }
+        if "link" in file {
+            if fs.target(v, entry) != file.link { panic(f"{bad} ({file.path})") }
+            continue
+        }
+        alloc f := system.open(file)
+        for [start, count] in fs.extents(v, entry)[0] {
+            alloc at := 0
+            loop at < count * fs.BLOCK {
+                alloc n := count * fs.BLOCK - at
+                if n > fs.PIECE { n := fs.PIECE }
+                alloc want := f.next(n)
+                if length(want) == 0 { break }
+                if disk.read(FILES_FIRST * SECTOR + start * fs.BLOCK + at, length(want)) != want { panic(f"{bad} ({file.path})") }
+                at += n
+                done += length(want)
+                say("Checking", done, all)
+            }
+        }
+        f.close()
+    }
+    for path, content in more {
+        if fs.read(v, fs.find(v, path)) != content { panic(f"{bad} ({path})") }
+    }
+}

@@ -19,6 +19,7 @@ replaced it.
 | [7](0007-omg-runs-machine-code.md) | `omg foo.omg` runs machine code, in its own process | accepted |
 | [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 | [10](0010-users-and-logging-in.md) | Users, passwords and logging in | accepted; built |
+| [9](0009-an-installed-disk.md) | An installed disk has a GPT, two ways to start, and one OMGFS | accepted |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
