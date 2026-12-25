@@ -262,6 +262,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/programs/`](programs/) | OMG programs that `build_os.omg` compiles onto the disk |
 | [`tools/os/kernel/net_cmds.omg`](kernel/net_cmds.omg) | The terminal's network commands, each run as a task so that the desktop goes on while it waits |
 | [`tools/os/kernel/linux.omg`](kernel/linux.omg) | System calls that programs of other compilers make (`brk`, `clone`, `openat`, `writev`, ...) |
+| [`tools/os/kernel/linux_rest.omg`](kernel/linux_rest.omg) | Linux calls that programs seldom make, or that have little to do here: `statx`, `close_range`, extended attributes (there are none), wishes about memory and processor time |
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
