@@ -1,0 +1,653 @@
+# tools/os/kernel/writes.omg
+#
+# Writing to disks in the background (raw-mode x86-64). What a filesystem writes to a disk
+# is copied into the disk's queue, and a task for each disk, sys/writer, writes it out. So
+# whoever has the lock of the filesystem does not wait for a disk with it, and a slow USB
+# stick keeps nobody from the files on other disks.
+#
+# The order. A flush goes into the queue as well (a mark), and nothing behind a mark is
+# written before all in front of it is safe on the medium. So at every moment the disk has
+# what it would have had if everybody had waited, only as it was a little earlier. That is
+# all that the filesystems need: vol_write and vol_flush in fs.omg work as before.
+#
+# Reading looks into the queue first (wq_read): what is still in there is newer than what
+# is on the disk.
+#
+# Promises. fsync and its like return when the disk has the data. They note down for which
+# mark they want to wait (vol_promise), and wait once they have given back the lock
+# (fs_leave).
+#
+# Room. Whoever has written more than the disk can take in a second waits as well when it
+# gives back the lock, until some of it is gone. The queue never has more than WQ_SHARE of
+# the memory; when that is used up a write waits with the lock.
+#
+# Errors. When the disk does not take a write, or a flush says that something may be lost,
+# all that is in the queue of the volume is worth nothing any more: some of it relied on what is
+# missing. The volume is marked (V_LOST), and as soon as somebody comes to the filesystem
+# it goes on from what is known to be safe, V_SAFE (fs_not_taken), or gives up. Until then
+# what is in the queue can still be read.
+
+alloc Write := __layout({
+    next: "Write",
+    count: 8,                   # sectors, or 0 for a mark
+    lba: 8,                     # where they go. Of a mark: what V_SAFE is once it is passed
+    data: 8, pages: 8,
+    vol: 8,                     # whose it is, or 0 when nobody wants it any more
+    number: 8,                  # of a mark
+    near: [8, 2]                # the next in the lists of the regions that it is in
+})
+
+alloc Queue := __layout({
+    disk: 8,                    # its row in the table of disks. Those that wait for something to
+                                # be over sleep on the address of the queue
+    pid: 8,                     # of the task
+    first: "Write", last: "Write",      # the oldest is the one that is being written
+    kept: "Write",              # not written, only to be read
+    came: 8, gone: 8,           # how many have been put in and are over
+    sectors: 8,                 # how many are waiting
+    enough: 8,                  # with more than that, writers wait
+    put: 8, passed: 8,          # the number of the newest mark, and of the last one that is over
+    lost: 8,                    # how often something was lost
+    mark: 8,                    # disk_mark_on before the first write since the last flush, or -1
+    pace: 8,                    # sectors a second
+    spare: "Write",             # a mark for when there is no memory
+    regions: [8, 64]            # the newest write in some regions of the disk
+})
+
+alloc WQ_REGION        := 9               # a region has 1 << this sectors, and no write has more
+alloc WQ_PART          := 256             # sectors: the most in one write
+alloc WQ_SLOW_PART     := 64              # and in one command, for a slow disk
+alloc WQ_SHARE         := 16              # a queue has at most this part of the memory
+alloc WQ_LEAST         := 2048            # sectors that everybody may write without waiting
+alloc WQ_SPARE         := 128             # pages that are left for others
+
+alloc wq_new_one       := 0               # for a task that begins
+alloc wq_all           := 0               # sectors in all of the queues
+
+# === The Queue ==============================================================
+
+# The queue of a disk, or 0 if it has none.
+proc wq_of(d) {
+    if d == 0 {
+        return 0
+    }
+    return __peek64(d + DK_QUEUE)
+}
+
+# The same for somebody who is going to write, with the lock of the filesystem. There is
+# none before there are tasks, or without memory.
+proc wq_make(d) {
+    if __peek64(d + DK_QUEUE) != 0 or sched_enabled == 0 or wq_new_one != 0 {
+        return __peek64(d + DK_QUEUE)
+    }
+    alloc q := Queue(kcalloc(__sizeof(Queue) + __sizeof(Write)))
+    if q == 0 {
+        return 0
+    }
+    q.spare := q + __sizeof(Queue)
+    q.disk := d
+    q.mark := -1
+    q.enough := WQ_LEAST
+    wq_new_one := q
+    q.pid := sched_spawn("sys/writer", wq_task)
+    if q.pid < 0 {
+        wq_new_one := 0
+        kfree(q)
+        return 0
+    }
+    __poke64(d + DK_QUEUE, q)
+    return q
+}
+
+# Its row in the table belongs to another disk from now on, and it is empty.
+proc wq_other_disk(q) {
+    if q == 0 {
+        return 0
+    }
+    q := Queue(q)
+    q.mark := -1
+    q.pace := 0
+    q.enough := WQ_LEAST
+    return 0
+}
+
+# The sectors that a queue has room for.
+proc wq_most() {
+    return max2(__udiv(pmm_total_pages, WQ_SHARE) << 3, 2 * WQ_PART)
+}
+
+proc wq_link(q, w) {
+    q := Queue(q)
+    w := Write(w)
+    alloc flags := hal_irq_save()
+    if q.last != 0 { q.last.next := w } else { q.first := w }
+    q.last := w
+    q.came += 1
+    if w.count != 0 {
+        q.sectors += w.count
+        wq_all += w.count
+        alloc r := __lsr(w.lba, WQ_REGION)
+        alloc last := __lsr(w.lba + w.count - 1, WQ_REGION)
+        w.near[0] := q.regions[r & 63]
+        q.regions[r & 63] := w
+        if last != r {
+            w.near[1] := q.regions[last & 63]
+            q.regions[last & 63] := w
+        }
+    }
+    sched_wake(q + Queue.first)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Which of its two lists the one of region r is for this write.
+proc wq_side(w, r) {
+    return (__lsr(Write(w).lba, WQ_REGION) & 63) != (r & 63)
+}
+
+proc wq_unlist(q, w, r) {
+    q := Queue(q)
+    alloc next := Write(w).near[wq_side(w, r)]
+    alloc at := Write(q.regions[r & 63])
+    if at == w {
+        q.regions[r & 63] := next
+        return 0
+    }
+    loop at != 0 {
+        alloc side := wq_side(at, r)
+        if at.near[side] == w {
+            at.near[side] := next
+            return 0
+        }
+        at := Write(at.near[side])
+    }
+    return 0
+}
+
+# It is not in any list any more after this. Interrupts are off.
+proc wq_free(q, w) {
+    w := Write(w)
+    if w.count != 0 {
+        alloc r := __lsr(w.lba, WQ_REGION)
+        alloc last := __lsr(w.lba + w.count - 1, WQ_REGION)
+        wq_unlist(q, w, r)
+        if last != r { wq_unlist(q, w, last) }
+        wq_all -= w.count
+        pmm_free_range(w.data, w.pages)
+    }
+    if w == Queue(q).spare {
+        return __memset(w, 0, __sizeof(Write))
+    }
+    return kfree(w)
+}
+
+# The first one is over. Interrupts are off.
+proc wq_out(q, keep) {
+    q := Queue(q)
+    alloc w := q.first
+    q.first := w.next
+    if w.next == 0 { q.last := 0 }
+    q.sectors -= w.count
+    q.gone += 1
+    if keep {
+        w.next := q.kept
+        q.kept := w
+    } else {
+        wq_free(q, w)
+    }
+    return sched_wake(q)
+}
+
+# === Putting Something In ===================================================
+
+# Wait until everything that is in the queue now is over.
+proc wq_drain(q) {
+    if q == 0 {
+        return 0
+    }
+    q := Queue(q)
+    alloc flags := hal_irq_save()
+    alloc all := q.came
+    loop q.gone < all { sched_wait(q, -1) }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Room for n sectors, or for fewer: count says how many. Returns 0 if there is no memory
+# although the queue is empty.
+proc wq_room(q, n) {
+    q := Queue(q)
+    loop 1 {
+        alloc flags := hal_irq_save()
+        loop q.sectors != 0 and q.sectors + n > wq_most() { sched_wait(q, -1) }
+        hal_irq_restore(flags)
+        alloc pages := (n + 7) >> 3
+        alloc w := Write(kcalloc(__sizeof(Write)))
+        alloc data := 0
+        loop w != 0 and data == 0 and pages > 0 {
+            if pmm_free_pages > pages + WQ_SPARE { data := pmm_alloc_pages(pages) }
+            if data == 0 { pages := pages >> 1 }
+        }
+        if data != 0 {
+            w.data := data
+            w.pages := pages
+            w.count := min2(n, pages << 3)
+            return w
+        }
+        kfree(w)
+        flags := hal_irq_save()
+        alloc over := q.gone
+        alloc empty := q.first == 0
+        loop q.first != 0 and q.gone == over { sched_wait(q, -1) }
+        hal_irq_restore(flags)
+        if empty {
+            return 0
+        }
+    }
+    return 0
+}
+
+# For vol_write.
+proc wq_write(q, v, lba, count, buf) {
+    q := Queue(q)
+    loop count > 0 {
+        if __peek64(v + V_LOST) != 0 or __peek64(v + V_DEAD) != 0 {
+            return 0
+        }
+        alloc w := Write(wq_room(q, min2(count, WQ_PART)))
+        if w == 0 {
+            return wq_write_now(q, v, lba, count, buf)
+        }
+        alloc n := w.count
+        __memcpy(w.data, buf, n * 512)
+        w.lba := lba
+        w.vol := v
+        wq_link(q, w)
+        lba += n
+        buf += n * 512
+        count -= n
+    }
+    if q.sectors > q.enough and fs_after_mark == 0 { fs_after := q }
+    return 1
+}
+
+# Without memory: the queue is empty, and only whoever has the lock of the filesystem puts
+# something in, so its task does nothing in the meantime.
+proc wq_write_now(q, v, lba, count, buf) {
+    q := Queue(q)
+    if q.mark < 0 or wq_behind(q, 0) == 0 { q.mark := disk_mark_on(q.disk) }
+    __poke64(v + V_BEHIND, 1)
+    if disk_io(q.disk, 1, lba, count, buf) != 0 {
+        return 1
+    }
+    alloc flags := hal_irq_save()
+    wq_lose(q, v)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# For vol_flush: from here on nothing is written before what is there is safe. With
+# `serial` V_SAFE becomes that then.
+proc wq_flush(q, v, serial) {
+    q := Queue(q)
+    alloc flags := hal_irq_save()
+    if __peek64(v + V_LOST) != 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc new := 1
+    if q.first == 0 and q.mark < 0 {
+        if serial != 0 { __poke64(v + V_SAFE, serial) }
+        new := 0
+    } elif q.last != 0 {
+        # There may be one, and nothing behind it.
+        if q.last.count == 0 and (serial == 0 or q.last.vol == 0) {
+            if serial != 0 {
+                q.last.vol := v
+                q.last.lba := serial
+            }
+            new := 0
+        }
+    }
+    hal_irq_restore(flags)
+    if new == 0 {
+        return 1
+    }
+    alloc w := Write(kcalloc(__sizeof(Write)))
+    if w == 0 {
+        wq_drain(q)
+        w := q.spare
+    }
+    if serial != 0 {
+        w.vol := v
+        w.lba := serial
+    }
+    w.number := q.put + 1
+    q.put := w.number
+    wq_link(q, w)
+    return 1
+}
+
+# === The Task ===============================================================
+
+proc wq_task() {
+    alloc q := Queue(wq_new_one)
+    wq_new_one := 0
+    loop 1 {
+        if wq_step(q) == 0 {
+            alloc flags := hal_irq_save()
+            if q.first == 0 { sched_wait(q + Queue.first, -1) }
+            hal_irq_restore(flags)
+        }
+    }
+    return 0
+}
+
+# Do the next thing. Returns 0 if there is nothing to do.
+proc wq_step(q) {
+    q := Queue(q)
+    alloc flags := hal_irq_save()
+    alloc w := q.first
+    if w == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    if w.count == 0 {
+        hal_irq_restore(flags)
+        return wq_pass(q, w)
+    }
+    alloc wanted := w.vol != 0
+    if wanted { wanted := __peek64(w.vol + V_LOST) == 0 }
+    if wanted == 0 {
+        wq_out(q, w.vol != 0)
+        hal_irq_restore(flags)
+        return 1
+    }
+    alloc fresh := wq_behind(q, 0) == 0
+    hal_irq_restore(flags)
+
+    # What the disk had lost before matters only for what was written before.
+    if fresh or q.mark < 0 { q.mark := disk_mark_on(q.disk) }
+    alloc since := __rdtsc()
+    alloc ok := 1
+    alloc done := 0
+    loop done < w.count and ok != 0 {
+        alloc n := w.count - done
+        if q.pace != 0 and q.pace < WQ_LEAST << 4 { n := min2(n, WQ_SLOW_PART) }
+        ok := disk_io(q.disk, 1, w.lba + done, n, w.data + done * 512)
+        done += n
+    }
+    alloc us := __udiv(__rdtsc() - since, tsc_per_us) + 1
+
+    flags := hal_irq_save()
+    if ok != 0 {
+        # A small write says little about how fast the disk is.
+        if w.count >= WQ_SLOW_PART {
+            alloc pace := __udiv(w.count * 1_000_000, us)
+            if q.pace != 0 { pace := (q.pace * 7 + pace) >> 3 }
+            q.pace := pace
+            q.enough := max2(min2(pace, wq_most() >> 1), WQ_LEAST)
+        }
+        if w.vol != 0 { __poke64(w.vol + V_BEHIND, 1) }
+        wq_out(q, 0)
+    } elif w.vol != 0 {
+        wq_lose(q, w.vol)
+    }
+    hal_irq_restore(flags)
+    return 1
+}
+
+# All in front of a mark has been written: see that it is safe.
+proc wq_pass(q, w) {
+    q := Queue(q)
+    w := Write(w)
+    alloc ok := 1
+    if q.mark >= 0 { ok := disk_flush_on(q.disk, q.mark) }
+    alloc flags := hal_irq_save()
+    q.mark := -1
+    wq_behind(q, 1 + (ok == 0))
+    if w.vol != 0 {
+        if __peek64(w.vol + V_LOST) == 0 { __poke64(w.vol + V_SAFE, w.lba) }
+    }
+    q.passed := w.number
+    wq_out(q, 0)
+    hal_irq_restore(flags)
+    return 1
+}
+
+# How many volumes have written something to this disk since the last flush. With `now` 1
+# that is safe from now on, and with 2 it may be lost. Interrupts are off.
+proc wq_behind(q, now) {
+    alloc n := 0
+    alloc i := 0
+    loop i < VOL_MAX and fs_vols != 0 {
+        alloc v := fs_vol_of(i << NODE_SHIFT)
+        i += 1
+        if v == 0 { continue }
+        if __peek64(v + V_DISK) == Queue(q).disk and __peek64(v + V_BEHIND) != 0 {
+            n += 1
+            if now != 0 { __poke64(v + V_BEHIND, 0) }
+            if now == 2 { wq_lose(q, v) }
+        }
+    }
+    return n
+}
+
+# Something that this volume has written is not on the disk, and never will be. Interrupts
+# are off.
+proc wq_lose(q, v) {
+    q := Queue(q)
+    if __peek64(v + V_LOST) == 0 {
+        __poke64(v + V_LOST, 1)
+        q.lost += 1
+        fs_crowded := max2(fs_crowded, 1)       # fs_tidy sees to it
+    }
+    return 0
+}
+
+# === Reading ================================================================
+
+# As disk_io, but with what is in the queue. For whoever has the lock of the filesystem.
+proc wq_read(q, d, lba, count, buf) {
+    q := Queue(q)
+    loop count > 0 {
+        alloc flags := hal_irq_save()
+        alloc n := count
+        alloc found := Write(0)
+        if q.sectors != 0 or q.kept != 0 {
+            alloc r := __lsr(lba, WQ_REGION)
+            n := min2(n, ((r + 1) << WQ_REGION) - lba)
+            # The newest one that has this sector. Newer ones that begin behind it end the
+            # piece that comes from there.
+            alloc w := Write(q.regions[r & 63])
+            loop w != 0 and found == 0 {
+                if w.vol != 0 {
+                    if w.lba <= lba and lba < w.lba + w.count {
+                        found := w
+                        n := min2(n, w.lba + w.count - lba)
+                    } elif w.lba > lba and w.lba < lba + n {
+                        n := w.lba - lba
+                    }
+                }
+                w := Write(w.near[wq_side(w, r)])
+            }
+            if found != 0 { __memcpy(buf, found.data + (lba - found.lba) * 512, n * 512) }
+        }
+        hal_irq_restore(flags)
+        if found == 0 {
+            # Nobody puts something in now, and what goes out is on the disk.
+            if disk_io(d, 0, lba, n, buf) == 0 {
+                return 0
+            }
+        }
+        lba += n
+        buf += n * 512
+        count -= n
+    }
+    return 1
+}
+
+# === Waiting ================================================================
+
+# Until mark number `mark` is passed. Returns 0, or -EIO if something was lost since there
+# were `lost` losses.
+proc wq_wait(q, mark, lost) {
+    q := Queue(q)
+    alloc flags := hal_irq_save()
+    loop q.passed < mark { sched_wait(q, -1) }
+    alloc r := 0
+    if q.lost != lost { r := 0 - EIO }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Until there is room again for others.
+proc wq_wait_for_room(q) {
+    q := Queue(q)
+    alloc flags := hal_irq_save()
+    loop q.sectors > q.enough - (q.enough >> 2) { sched_wait(q, -1) }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# The same for all disks: what was written so far is safe, or lost.
+proc wq_drain_all() {
+    alloc i := 0
+    loop i < disk_count {
+        wq_drain(wq_of(disk_ptr(i)))
+        i += 1
+    }
+    return 0
+}
+
+# Before somebody looks at a disk itself, and not at the files: what is in its queue has to
+# be there, and in that of an encrypted disk on it.
+proc wq_drain_disk(d) {
+    alloc i := 0
+    loop i < disk_count {
+        alloc other := disk_ptr(i)
+        if other == d or crypt_under(other) == d { wq_drain(wq_of(other)) }
+        i += 1
+    }
+    return 0
+}
+
+# Whether this task writes for one of the disks.
+proc wq_is_writer(pid) {
+    alloc i := 0
+    loop i < disk_count {
+        alloc q := Queue(wq_of(disk_ptr(i)))
+        if q != 0 {
+            if q.pid == pid { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# === Volumes ================================================================
+
+# Whether something of this volume is not on the disk.
+proc wq_has(q, v) {
+    if q == 0 {
+        return 0
+    }
+    q := Queue(q)
+    alloc flags := hal_irq_save()
+    alloc has := __peek64(v + V_BEHIND)
+    alloc w := q.first
+    loop w != 0 and has == 0 {
+        has := w.vol == v
+        w := w.next
+    }
+    hal_irq_restore(flags)
+    return has
+}
+
+# The volume has seen that something was lost, or it is not there any more: nobody wants
+# what it has in the queue.
+proc wq_forget(q, v) {
+    if q == 0 {
+        return 0
+    }
+    q := Queue(q)
+    alloc flags := hal_irq_save()
+    alloc w := q.first
+    loop w != 0 {
+        if w.vol == v { w.vol := 0 }            # its task may be writing it at the moment
+        w := w.next
+    }
+    alloc left := Write(0)
+    w := q.kept
+    loop w != 0 {
+        alloc next := w.next
+        if w.vol == v {
+            wq_free(q, w)
+        } else {
+            w.next := left
+            left := w
+        }
+        w := next
+    }
+    q.kept := left
+    __poke64(v + V_BEHIND, 0)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === Self-Test ==============================================================
+
+alloc ST_WQ_BLOCKS     := 96              # more than one write can have
+
+# Many writes over each other, in blocks that no file uses: whoever reads gets the newest,
+# while they wait, while they are written out, and from the disk itself when that is over.
+# Returns -1 when there are not that many blocks in a row.
+proc selftest_disk_queue() {
+    alloc lba := fs_borrow(ST_WQ_BLOCKS)
+    if lba == 0 {
+        return -1
+    }
+    alloc want := pmm_alloc_pages(ST_WQ_BLOCKS)
+    alloc back := pmm_alloc_pages(ST_WQ_BLOCKS)
+    alloc ok := want != 0 and back != 0
+    if ok {
+        alloc most := ST_WQ_BLOCKS << 3
+        fs_enter()
+        alloc sec := lba - __peek64(fs_vol + V_LBA)
+        alloc seed := lba
+        alloc i := 0
+        loop i < 200 and ok {
+            seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            alloc at := __umod(seed >> 8, most)
+            alloc n := 1 + __umod(seed >> 4, min2(most - at, 40))
+            if i == 0 {
+                at := 0
+                n := most
+            }
+            selftest_disk_fill(want + at * 512, n * 512, i)
+            ok := vol_write(fs_vol, sec + at, n, want + at * 512)
+            if (i & 15) == 0 and vol_flush(fs_vol, 0) == 0 { ok := 0 }
+            # Somewhere else, across what waits and what does not.
+            seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            at := __umod(seed >> 8, most)
+            n := 1 + __umod(seed >> 4, most - at)
+            if vol_read(fs_vol, sec + at, n, back) == 0 { ok := 0 }
+            if __memcmp(back, want + at * 512, n * 512) != 0 { ok := 0 }
+            i += 1
+        }
+        alloc q := Queue(wq_of(__peek64(fs_vol + V_DISK)))
+        if vol_flush(fs_vol, 0) == 0 or vol_promise(fs_vol) != 0 { ok := 0 }
+        alloc mark := q != 0 ? q.put : 1
+        if fs_leave() != 0 { ok := 0 }
+        fs_enter()
+        if q == 0 or q.passed < mark { ok := 0 }    # that is what was promised
+        if vol_wait(fs_vol) == 0 or wq_has(q, fs_vol) != 0 { ok := 0 }
+        if disk_io(__peek64(fs_vol + V_DISK), 0, lba, most, back) == 0 { ok := 0 }
+        if __memcmp(back, want, most * 512) != 0 { ok := 0 }
+        fs_leave()
+    }
+    if want != 0 { pmm_free_range(want, ST_WQ_BLOCKS) }
+    if back != 0 { pmm_free_range(back, ST_WQ_BLOCKS) }
+    fs_give_back(lba, ST_WQ_BLOCKS)
+    return ok
+}

@@ -136,8 +136,8 @@ alloc V_STORE          := 56              # its blocks are pages in memory: see 
 alloc V_BLOCKS         := 64
 alloc V_DEAD           := 72              # its disk is gone: nothing can be read or written
 alloc V_READONLY       := 80
-alloc V_MARK           := 88              # disk_mark() before the first write since the last
-                                          # flush, -1 when there was none
+alloc V_MARK           := 88              # without a queue: disk_mark() before the first write
+                                          # since the last flush, -1 when there was none
 alloc V_BUF            := 96              # FS_BOUNCE blocks for the disk driver
 alloc V_PAGE           := 104             # one block
 alloc V_CHANGES        := 112             # goes up when a name or a file changes
@@ -164,8 +164,11 @@ alloc V_TOUCHED        := 232             # those that the tree has to be told a
 alloc V_SERIAL         := 240             # goes up with every commit: who wants to know whether files have changed
 alloc V_LOOKED         := 248             # names that somebody has looked for, or 0
 
-alloc V_NAME           := 256             # its name in V_UP, and a NUL
-alloc V_SIZE           := 512
+alloc V_SAFE           := 256             # the last commit that is on the disk for sure
+alloc V_LOST           := 264             # something that was written is not: see writes.omg
+alloc V_BEHIND         := 272             # something was written since the last flush
+alloc V_NAME           := 288             # its name in V_UP, and a NUL
+alloc V_SIZE           := 544
 
 alloc LAZY_NEVER       := 2               # V_LAZY: nothing is ever written to a disk
 
@@ -221,12 +224,33 @@ proc fs_enter() {
     return 0
 }
 
+# Whoever has the lock can note down here that it wants to wait for the disk afterwards:
+# until what it has written is safe (vol_promise), or until there is room in the queue of
+# a slow disk for others too.
+alloc fs_after         := 0               # the queue
+alloc fs_after_mark    := 0               # the mark in it, or 0 when it is only about room
+alloc fs_after_lost    := 0               # its losses so far
+
+# Returns 0, or -EIO when what was promised could not be kept. Only whoever gives the lock
+# back for good gets to know that.
 proc fs_leave() {
     if sched_enabled == 0 {
         return 0
     }
+    if tl_depth(fs_lock) != 1 or fs_after == 0 {
+        tl_give(fs_lock)
+        return 0
+    }
+    alloc q := fs_after
+    alloc mark := fs_after_mark
+    alloc lost := fs_after_lost
+    fs_after := 0
+    fs_after_mark := 0
     tl_give(fs_lock)
-    return 0
+    if mark != 0 {
+        return wq_wait(q, mark, lost)
+    }
+    return wq_wait_for_room(q)
 }
 
 # A task ended while it had the lock. The disk is fine, as it always is, but if
@@ -255,36 +279,97 @@ proc fs_lock_lost() {
 # === Sectors ================================================================
 
 # Of the partition that a volume is on. All of these return 1, or 0 when it did
-# not work.
+# not work. What is written goes into the queue of the disk (writes.omg), and what is read
+# may come from there. Before there are tasks it goes to the disk at once.
 proc vol_read(v, sec, n, buf) {
     if __peek64(v + V_DEAD) != 0 {
         return 0
     }
-    return disk_io(__peek64(v + V_DISK), 0, __peek64(v + V_LBA) + sec, n, buf)
+    alloc d := __peek64(v + V_DISK)
+    alloc q := wq_of(d)
+    if q != 0 { return wq_read(q, d, __peek64(v + V_LBA) + sec, n, buf) }
+    return disk_io(d, 0, __peek64(v + V_LBA) + sec, n, buf)
 }
 
-# The write may still be in the disk's cache when this returns.
+# When this returns nobody knows whether it is on the disk.
 proc vol_write(v, sec, n, buf) {
     if __peek64(v + V_DEAD) != 0 {
         return 0
     }
-    if __peek64(v + V_MARK) < 0 { __poke64(v + V_MARK, disk_mark_on(__peek64(v + V_DISK))) }
-    return disk_io(__peek64(v + V_DISK), 1, __peek64(v + V_LBA) + sec, n, buf)
+    alloc d := __peek64(v + V_DISK)
+    alloc q := wq_of(d)
+    if q == 0 and __peek64(v + V_MARK) < 0 { q := wq_make(d) }
+    if q != 0 { return wq_write(q, v, __peek64(v + V_LBA) + sec, n, buf) }
+    if __peek64(v + V_MARK) < 0 { __poke64(v + V_MARK, disk_mark_on(d)) }
+    return disk_io(d, 1, __peek64(v + V_LBA) + sec, n, buf)
 }
 
-# Everything written since the last one that worked.
-proc vol_flush(v) {
+# What is written from now on gets to the medium later than all that was written so far.
+# `serial` is the number of the commit that is complete with this, or 0: V_SAFE becomes
+# that when it is there.
+proc vol_flush(v, serial) {
     if __peek64(v + V_DEAD) != 0 {
         return 0
     }
-    if __peek64(v + V_MARK) < 0 {
-        return 1
+    alloc d := __peek64(v + V_DISK)
+    if __peek64(v + V_MARK) >= 0 {
+        if disk_flush_on(d, __peek64(v + V_MARK)) == 0 {
+            return 0
+        }
+        __poke64(v + V_MARK, -1)
     }
-    if disk_flush_on(__peek64(v + V_DISK), __peek64(v + V_MARK)) == 0 {
+    alloc q := wq_of(d)
+    if q != 0 { return wq_flush(q, v, serial) }
+    if serial != 0 { __poke64(v + V_SAFE, serial) }
+    return 1
+}
+
+# Before whoever has the lock comes back from fs_leave, all up to the last vol_flush is on
+# the medium. Returns 0 or an error.
+proc vol_promise(v) {
+    alloc q := Queue(wq_of(__peek64(v + V_DISK)))
+    # First this: the disk can refuse something at any moment, and whatever it refuses after
+    # the look at V_LOST has to count.
+    alloc lost := 0
+    if q != 0 { lost := q.lost }
+    if __peek64(v + V_LOST) != 0 or (__peek64(v + V_DEAD) != 0 and wq_has(q, v) != 0) {
+        return 0 - EIO
+    }
+    if q == 0 or __peek64(v + V_DEAD) != 0 {
         return 0
     }
+    if fs_after_mark != 0 and fs_after != q {
+        # That is another disk. Only one can be noted down, so this one gets no better.
+        if wq_wait(fs_after, fs_after_mark, fs_after_lost) != 0 { return 0 - EIO }
+    }
+    if q.put != 0 {
+        fs_after := q
+        fs_after_mark := q.put
+        fs_after_lost := lost
+    }
+    return 0
+}
+
+# The same at once, with the lock. Returns 1, or 0 if something was lost.
+proc vol_wait(v) {
+    wq_drain(wq_of(__peek64(v + V_DISK)))
+    return __peek64(v + V_LOST) == 0
+}
+
+# Nobody wants what this volume still has to write, and what was lost does not matter now.
+proc vol_forget(v) {
+    wq_forget(wq_of(__peek64(v + V_DISK)), v)
     __poke64(v + V_MARK, -1)
-    return 1
+    return __poke64(v + V_LOST, 0)
+}
+
+# Whether there is more to write than the disk can do soon.
+proc vol_is_full(v) {
+    alloc q := Queue(wq_of(__peek64(v + V_DISK)))
+    if q == 0 {
+        return 0
+    }
+    return q.sectors > q.enough
 }
 
 # === Blocks =================================================================
@@ -316,7 +401,6 @@ proc fs_block_read(v, block, n, buf) {
     return vol_read(v, block * FS_BLOCK_SECTORS, n * FS_BLOCK_SECTORS, buf)
 }
 
-# The write may still be in the disk's cache when this returns.
 proc fs_block_write(v, block, n, buf) {
     if __peek64(v + V_DEAD) != 0 {
         return 0
@@ -360,7 +444,8 @@ proc fs_ram_write(to, from) {
     return __memcpy(to, from, FS_BLOCK)
 }
 
-proc fs_block_flush(v) {
+# As vol_flush.
+proc fs_block_flush(v, serial) {
     if __peek64(v + V_DEAD) != 0 {
         return 0
     }
@@ -369,9 +454,13 @@ proc fs_block_flush(v) {
             fs_ram_dead := 1
         }
         fs_ram_flushes += 1
-        return (__lsr(fs_ram_refuse, fs_ram_flushes - 1) & 1) == 0
+        if (__lsr(fs_ram_refuse, fs_ram_flushes - 1) & 1) != 0 {
+            return 0
+        }
+        if serial != 0 { __poke64(v + V_SAFE, serial) }
+        return 1
     }
-    return vol_flush(v)
+    return vol_flush(v, serial)
 }
 
 # === Files and Directories by Number ========================================
@@ -1432,7 +1521,8 @@ proc fs_write(dir, path, data, len) {
     fs_at_once := 1
     alloc r := fs_write_now(dir, path, data, len)
     fs_at_once := 0
-    fs_leave()
+    alloc safe := fs_leave()
+    if r == 0 { r := safe }
     return r
 }
 
@@ -1466,6 +1556,8 @@ proc fs_write_now(dir, path, data, len) {
         }
         if r != 0 {
             of_undo(f, made)
+        } else {
+            r := vol_promise(__peek64(f + OF_VOL))
         }
         of_put(f)
     }

@@ -71,6 +71,9 @@ proc disk_present(d) { return 1 }
 proc disk_room(d) { return disk_blocks * 8 }
 proc disk_mark_on(d) { return disk_lost }
 
+alloc disk_unread      := 0               # reads that it has refused
+alloc unread_before    := 0               # and before this change
+
 proc disk_io(d, writing, lba, n, buf) {
     if lba < 0 or n <= 0 or lba + n > disk_blocks * 8 { die("outside of the disk") }
     if disk_dead != 0 {
@@ -79,6 +82,7 @@ proc disk_io(d, writing, lba, n, buf) {
     disk_calls += 1
     if disk_calls >= disk_refuse and disk_calls - disk_refuse < disk_refuse_n and disk_refuse >= 0 {
         disk_refused := max2(disk_refused, 1 + writing)
+        disk_unread += writing == 0
         if writing != 0 and rnd(2) == 0 { disk_loses() }
         return 0
     }
@@ -556,7 +560,29 @@ alloc STATES           := 4096
 alloc states           := 0
 alloc states_n         := 0
 
+# Which of them a commit has, by its number. Of one in the middle of a change it is the one
+# before the change: the disk has nothing older once it has that commit.
+alloc states_first     := 0               # how many were dropped
+alloc states_serial    := 0               # the newest commit that has one
+alloc states_of        := 0
+alloc COMMITS          := 1 << 16
+
 proc state_push() { return state_add(model_hash(0)) }
+
+# From here on the disk has the state that the files are in now.
+proc state_start() {
+    alloc t := Tree(__peek64(fs_vol + V_TREE))
+    if disk_dead == 0 and disk_refused == 0 and vol_wait(fs_vol) == 0 { wrong("the disk does not get everything", 0) }
+    return state_start_with(model_hash(0))
+}
+
+proc state_start_with(hash) {
+    states_first += states_n
+    states_n := 0
+    state_add(hash)
+    states_serial := Tree(__peek64(fs_vol + V_TREE)).serial
+    return __poke64(states_of + (states_serial & (COMMITS - 1)) * 8, states_first)
+}
 
 proc state_add(hash) {
     if states_n == STATES { die("too many states") }
@@ -567,8 +593,29 @@ proc state_add(hash) {
 
 # After a change that worked.
 proc state_next() {
-    if __peek64(fs_vol + V_PENDING) == 0 and disk_dead == 0 and fell_back() == 0 { states_n := 0 }
-    return state_push()
+    state_push()
+    if fell_back() != 0 { return 0 }
+    alloc t := Tree(__peek64(fs_vol + V_TREE))
+    # Something was lost, and it is about to go back, or nothing is written any more.
+    if t.serial < states_serial or __peek64(fs_vol + V_READONLY) != 0 or __peek64(fs_vol + V_LOST) != 0 { return 0 }
+    alloc now := states_first + states_n - 1
+    loop states_serial < t.serial {
+        states_serial += 1
+        __poke64(states_of + (states_serial & (COMMITS - 1)) * 8, now - 1)
+    }
+    if __peek64(fs_vol + V_PENDING) == 0 { __poke64(states_of + (t.serial & (COMMITS - 1)) * 8, now) }
+    # What is older than what the disk has for sure cannot come back.
+    alloc drop := __peek64(states_of + (__peek64(fs_vol + V_SAFE) & (COMMITS - 1)) * 8) - states_first
+    if drop > 0 {
+        alloc i := drop
+        loop i < states_n {
+            __poke64(states + (i - drop) * 8, __peek64(states + i * 8))
+            i += 1
+        }
+        states_first += drop
+        states_n -= drop
+    }
+    return 0
 }
 
 # === Changes ================================================================
@@ -592,10 +639,15 @@ proc expect(got, want) {
     }
     if disk_refused != 0 and got < 0 and want == 0 {
         noticed := 1
-        return got != 0 - EROFS and __peek64(fs_vol + V_READONLY) != 0 and fell_back() == 0
+        # The files are what they were to be, until it goes back, and so may be the disk.
+        return got != 0 - EROFS and (__peek64(fs_vol + V_READONLY) | __peek64(fs_vol + V_LOST)) != 0 and fell_back() == 0
     }
     if disk_refused != 0 and got == 0 - EIO and Tree(__peek64(fs_vol + V_TREE)).broken != 0 {
         noticed := 1                            # nothing can be changed before it has gone back
+        return 0
+    }
+    if got == 0 - EIO and disk_unread != unread_before {
+        noticed := 1                            # something that the change had to read
         return 0
     }
     if want == 0 and got == 0 - ENOSPC {
@@ -1091,6 +1143,7 @@ proc say_change() {
 
 proc change() {
     changes += 1
+    unread_before := disk_unread
     alloc k := rnd(100)
     if k < 14 { change_write() }
     elif k < 20 { change_open() }
@@ -1604,9 +1657,11 @@ proc attach() {
 
 proc detach() {
     of_forget(0)
+    vol_wait(fs_vol)
     tree_prepare(__peek64(fs_vol + V_TREE))     # it keeps some memory for the next change
     fs_close_volume(fs_vol)
     fs_vol := 0
+    writer_rest()
     if of_first != 0 { wrong("a file is still open", File(of_first).refs) }
     if heap_out != start_heap or pages_out != start_pages {
         wrong("blocks of memory are left over", heap_out - start_heap)
@@ -1634,8 +1689,7 @@ proc check_counts() {
 proc run_random(many) {
     disk_new()
     model_new()
-    states_n := 0
-    state_push()
+    state_start()
     model_old := 0
     alloc i := 0
     alloc mounts := 0
@@ -1651,6 +1705,8 @@ proc run_random(many) {
             attach()
             compare_all()
             if real_hash(FS_ROOT) != model_hash(0) { wrong("the state after mounting", i) }
+            state_start()
+            writer_changes(mounts)
             mounts += 1
         }
         i += 1
@@ -1717,6 +1773,7 @@ proc run_cut(many, runs) {
         loop cut <= all {
             seed := start
             changes := 0
+            writer_changes(run)
             disk_new()
             model_new()
             alloc warm := rnd(40)
@@ -1726,8 +1783,7 @@ proc run_cut(many, runs) {
                 i += 1
             }
             if fs_settle(fs_vol) != 0 { die("the changes before the power cut") }
-            states_n := 0
-            state_push()
+            state_start()
             alloc from := disk_writes
             if cut >= 0 { disk_cut := from + cut }
             loop i < warm + many and disk_dead == 0 {
@@ -1735,6 +1791,7 @@ proc run_cut(many, runs) {
                 i += 1
             }
             if cut < 0 {
+                vol_wait(fs_vol)
                 all := disk_writes - from
                 step := 1 + all // 300
                 close_all()
@@ -1780,8 +1837,8 @@ proc forget_open() {
 # One read, write or flush fails, and nothing after it.
 # What the kernel does when somebody comes to the filesystem and nobody else is there.
 proc tidy() {
-    if fs_crowded != 0 { fs_tidy() }
-    return 0
+    fs_enter()
+    return fs_leave()
 }
 
 # The disk has refused a commit, and the files are what they were at the one before. It
@@ -1830,8 +1887,8 @@ proc run_on() {
         i += 1
     }
     check_counts()
-    states_n := 0
-    state_add(real_hash(FS_ROOT))
+    vol_wait(fs_vol)
+    state_start_with(real_hash(FS_ROOT))
     return 1
 }
 
@@ -1844,10 +1901,10 @@ proc run_errors(many, runs) {
         run_nr := run
         seed := mix(first, run)
         changes := 0
+        writer_changes(run)
         disk_new()
         model_new()
-        states_n := 0
-        state_next()
+        state_start()
         disk_refuse := disk_calls + rnd(many * 2)
         disk_refuse_n := 1
         if rnd(3) == 0 { disk_refuse_n := 2 + rnd(6) }
@@ -1869,6 +1926,8 @@ proc run_errors(many, runs) {
                 change_read()
                 i += 1
             }
+            vol_wait(fs_vol)
+            tidy()
             if reading == 0 and __peek64(fs_vol + V_READONLY) == 0 and __peek64(fs_vol + V_PENDING) == 0 and noticed == 0 and fell_back() == 0 { wrong("nobody has noticed", disk_refused) }
             if fell_back() != 0 and __peek64(fs_vol + V_READONLY) == 0 { on := run_on() }
         }
@@ -1901,10 +1960,10 @@ proc run_memory(many, runs) {
         run_nr := run
         seed := mix(first, run)
         changes := 0
+        writer_changes(run)
         disk_new()
         model_new()
-        states_n := 0
-        state_push()
+        state_start()
         alloc i := 0
         loop i < many {
             alloc how := rnd(8)
@@ -2198,7 +2257,7 @@ proc touch_something() {
     begin("tidy")
     if fs_crowded != 0 or rnd(10) == 0 {
         fs_crowded := 1 + rnd(2)
-        done(fs_tidy())
+        done(tidy())
     }
     return 0
 }
@@ -2211,13 +2270,14 @@ proc run_hostile(many, runs) {
         run_nr := run
         seed := mix(first, run)
         changes := 0
+        writer_changes(run)
         disk_new()
         model_new()
-        states_n := 0
+        state_start()
         alloc i := 0
         loop i < many {
             change()
-            if states_n > 1000 { states_n := 0 }
+            if states_n > 1000 { state_start() }
             i += 1
         }
         forget_open()
@@ -2627,8 +2687,8 @@ proc special_refused() {
     disk_refuse := disk_calls + 1
     disk_refuse_n := 1 << 40
     sure(fs_write(FS_ROOT, omg_cstr("/after"), buf, 50000) < 0, "a file that cannot be written", 0)
+    tidy()                                      # it cannot go back to before either
     disk_refuse := -1
-    tidy()
     sure(fs_write(FS_ROOT, omg_cstr("/after"), buf, 50000) == 0 - EROFS, "after a disk that took nothing", 0)
     alloc n := fs_read(FS_ROOT, omg_cstr("/before"), back, DATA_MOST)
     sure(n == 50000 and __memcmp(back, buf, 50000) == 0, "a file from before the end", n)
@@ -3044,6 +3104,7 @@ proc main(stack) {
     path2 := sys_mmap(8192, -1, 0x22)
     new_text := kcalloc(300)
     states := kcalloc(STATES * 8)
+    states_of := kcalloc(COMMITS * 8)
     look_used := sys_mmap(disk_blocks, -1, 0x22)
     look_seen := sys_mmap(SEEN_MOST * __sizeof(Seen), -1, 0x22)
     tree_blocks := sys_mmap(SEEN_MOST * 8, -1, 0x22)
@@ -3054,6 +3115,7 @@ proc main(stack) {
     tree_prepare(__peek64(fs_vol + V_TREE))
     fs_close_volume(fs_vol)
     fs_vol := 0
+    wq_make(disk_row)
     start_heap := heap_out
     start_pages := pages_out
     fs_quiet := 1
