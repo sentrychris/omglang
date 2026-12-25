@@ -8,9 +8,9 @@ bin/omg --build tools/apps/files/files.omg omg-files
 ./omg-files ~/Documents
 ```
 
-Without a folder it begins at home. It runs on Linux (X11) and on
-Windows. Building it through C gives a program that cannot open a window
-yet.
+Without a folder it begins at home. It runs on Linux (X11), also
+when it is built through C, and on Windows. On macOS it would need an X
+server; that was never tried.
 
 ## Nothing is lost
 
@@ -74,7 +74,13 @@ button for the folder above. What stands beside the pointer says what
 will happen: they are moved, or copied when the folder is on another
 disk. A folder opens when they are held over it for a second. Escape
 stops it, and Ctrl+Z takes back what has happened. Out of the bin a file
-comes back by being dragged to where it should be.
+comes back by being dragged to where it should be. With Ctrl held they
+are copied, with Shift they are moved.
+
+Files go to other programs and come from them in the same way: into the
+text editor, which opens them, into the terminal, which types their
+names, to another window of the file manager, or to the file manager of
+another desktop. On Windows they stay inside the window.
 
 ## Searching
 
@@ -101,8 +107,7 @@ nothing by how it begins. A program is never run without a question.
 
 ## Not there yet
 
-Dragging files to and from other programs, tabs, small pictures of what
-is in a file, and looking into archives. A pipe or a device is left out
+Tabs, small pictures of what is in a file, and looking into archives. A pipe or a device is left out
 of copies, and it says so; when something with one in it is moved to
 another disk, all of it stays where it was, beside the copy.
 
