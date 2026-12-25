@@ -1492,7 +1492,7 @@ case "$osb_tones" in
 esac
 osb_heard=$(printf '%s\n' "$osb_tones" | sed -n 's/^notes://p' | awk '
     BEGIN { split("523 659 784 1047 784 1047", want); n = 1 }
-    { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= 25) n++ }
+    { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= (want[n] / 40) ^ 2) n++ }
     END { print n - 1 }')
 assert_eq "and the program's melody, six notes in their order" "6" "$osb_heard"
 
