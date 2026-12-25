@@ -229,7 +229,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
 | `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,400 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
-| `dom.omg` | 7,790 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 7,500 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
 
@@ -506,11 +506,16 @@ hex, `rgb()`, `hsl()`, `currentcolor`, `light-dark()`.
 | | |
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `visibility`, `aspect-ratio` |
-| Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `white-space`, `word-break`, `overflow-wrap`, `text-overflow`, `vertical-align` |
+| Text | `font` and its parts, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `direction`, `unicode-bidi`, `white-space`, `word-break`, `overflow-wrap`, `text-overflow`, `vertical-align` |
 | Paint | `background` (colour, picture, repeat, position, size, linear gradients), `border-radius`, `opacity`, `object-fit` |
 | Lists and tables | `list-style`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
 | Flexbox | `flex` and its parts, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `align-content`, `order`, `gap` |
 | Grid | `grid-template-columns` (with `repeat()`, `fr`, `minmax()`), `grid-column`, `gap` |
+
+The logical names (`margin-inline-start`, `padding-inline`,
+`float: inline-end` and so on) mean left or right by the `direction` of
+the element, and the `dir` attribute, `<bdi>` and `<bdo>` set that as the
+HTML standard says, `dir="auto"` from the first letter.
 
 A declaration that is not understood is dropped, as the standard says,
 so an earlier one that is understood stays in force.
@@ -543,6 +548,20 @@ element looks only at the rules filed under its own.
   positioned box, fixed against the window. A sticky box stays where
   the flow puts it.
 
+**From right to left.** Hebrew, Arabic and the like are kept in the order
+in which they are read. Lines are filled in that order, and then the
+pieces of each are put where Unicode's rules for mixed text want them
+(`bidi.omg`), with the edges of inline elements at their own ends. In an
+element with `direction: rtl` lines begin at the right, and so do
+blocks that are narrower than their room, the bullets of lists, the
+columns of tables and grids, the rows of flexboxes, and the text of
+form fields. Arabic letters join (`shaping.omg`). A block in which
+nothing runs to the left takes no part in this and costs nothing more.
+A large article of 30,000 Hebrew words is laid out in half a second.
+
+What does not have room for itself there sticks out at the right, not at
+the left, because the window cannot scroll to the left of the page.
+
 Boxes point at their children and never back at their parent. OMG
 frees a value when the last reference to it goes, and two values that
 point at each other would never go.
@@ -558,7 +577,8 @@ and quadratic curves. To draw it, the outline is scaled, the curves
 are cut into short lines, and for every pixel the part of it inside
 the outline is worked out exactly, which gives smooth edges without
 drawing large and shrinking. Each letter at each size is drawn once
-and kept. A character the chosen font lacks is looked for in the
+and kept, and so are the words of scripts whose letters join or carry
+marks. A character the chosen font lacks is looked for in the
 others. On a system without fonts the browser takes those that come with
 OMG, and with `OMG_FONTS=FOLDER` in the environment it takes them from
 that folder only.
@@ -964,8 +984,7 @@ suite is under [What has been run](#what-has-been-run).
 - **In HTML**: misnested tags are closed simply, not by the standard's
   full algorithm; no frames or iframes.
 - **In the window**: no tabs, no menu for the right button, no selecting
-  text on the page and no search in it; text is laid out left to right
-  only. Pages and pictures are not cached on disk.
+  text on the page and no search in it. Pages and pictures are not cached on disk.
 - **On Windows**, the build is tested without a window (files, HTTP,
   and the screenshot checksum, under Wine). The window itself uses the
   same builtins as the video player, but the browser has not been
