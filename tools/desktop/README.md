@@ -272,7 +272,8 @@ out:
 ```toml
 wallpaper = "#3B6EA5"            # a colour, or a picture (PNG, JPEG, GIF, WebP)
 theme     = "light"              # or "dark"
-scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows
+scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows. Left out, it
+                                 # follows from the size of the screen (see below)
 pinned    = []                   # in the bar, by the names of their files: ["browser"]
 clock     = "24"                 # or "12"
 zone      = ""                   # what the computer says; or a place: "Europe/Berlin"
@@ -285,6 +286,13 @@ t = "terminal"                   # start this program
 ```
 
 A key that is wrong is passed over, and a message says why.
+
+Without `scale` the desktop takes what suits the screen. Screens say how
+many millimetres they are wide; one with about 100 dots to an inch gets
+1.0, and one of 27 inches with 3840 x 2160 dots gets 1.5. On OMG OS the
+screen's own words are in `/sys/class/graphics/fb0/edid`, if the computer
+started from UEFI. When nobody knows the size, it is 1.0, or 1.75 on a
+screen with 2000 rows or more.
 
 ### Programs
 
