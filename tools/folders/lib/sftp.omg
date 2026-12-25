@@ -1,0 +1,469 @@
+;;;omg
+
+# tools/folders/lib/sftp.omg: a folder on a computer with SSH
+#
+#     alloc b := sftp.Sftp(in, out, "/home/ada/music", {begun: proc() { ... }, lost: proc(why) { ... }})
+#
+# `in` and `out` are pipes of the program that has logged in there (login.omg). What this
+# answers is in tree.omg. SFTP says little about why something did not work, most often only
+# "Failure"; then this looks what may have been the reason, because programs want to know
+# whether a directory is not empty or the disk is full.
+
+import "../../lib/fuse.omg" as fuse
+import "../../ssh/lib/sftp.omg" as files
+import "../../ssh/lib/wire.omg" as wire
+
+alloc PIECE := 32768                # of a file in one message, if the server does not say
+alloc MOST := 131072                # and at most, if it does
+alloc LIST_AT_ONCE := 16            # questions for the rest of a directory at the same time
+alloc IN := 262144
+alloc SMALL := 1 << 20              # a disk with less than this is full
+
+alloc OPEN := 3
+alloc CLOSE := 4
+alloc READ := 5
+alloc WRITE := 6
+alloc ABOUT := 7
+alloc ABOUT_OPEN := 8
+alloc SET := 9
+alloc SET_OPEN := 10
+alloc OPEN_DIR := 11
+alloc READ_DIR := 12
+alloc REMOVE := 13
+alloc MAKE_DIR := 14
+alloc REMOVE_DIR := 15
+alloc REAL := 16
+alloc ABOUT_REAL := 17              # the same as ABOUT, but of what a link leads to
+alloc RENAME := 18
+alloc LINK_OF := 19
+alloc MAKE_LINK := 20
+alloc MORE := 200
+
+alloc STATUS := 101
+alloc HANDLE := 102
+alloc DATA := 103
+alloc NAMES := 104
+alloc FACTS := 105
+
+alloc END := 1
+
+class Sftp {
+    proc init(in_, out_, base, on) {
+        self.in_ := in_
+        self.out_ := out_
+        self.base := base               # as it was asked for, then as the server has it
+        self.on := on                   # {begun(), lost(why)}
+        self.over := false
+        self.waits := []                # bytes for the server
+        self.now := none                # those that are being sent, and how far that is
+        self.at := 0
+        self.piece := PIECE
+        self.f := files.Files({over: false})
+        self.f.ch := {send: proc(b, kind) { append(self.waits, b) }}
+        self.known := false
+        tcp_nonblocking(in_, true)
+        tcp_nonblocking(out_, true)
+        append(self.waits, wire.Out().number(5).byte(1).number(3).bytes())
+    }
+
+    # --- the pipes ---
+
+    proc busy() { return self.now != none or length(self.waits) > 0 }
+    # Whether something has been asked and is not answered.
+    proc asks() { return self.f.count > 0 }
+    proc wants() { return self.over ? [[], [], -1] : [[self.in_], self.busy() ? [self.out_] : [], -1] }
+    proc turn(r, w) {
+        if self.over { return none }
+        try {
+            if self.in_ in r { self._read() }
+            if not self.over and self.busy() { self._write() }
+        } except e { self._lost(e) }
+        return none
+    }
+    proc _read() {
+        alloc b := tcp_read(self.in_, IN)
+        if b == false { return none }
+        if length(b) == 0 { return self._lost("the connection has ended") }
+        self.f._feed(b)
+        if not self.known and self.f.version != none { self._begin() }
+        return none
+    }
+    proc _write() {
+        loop self.busy() {
+            if self.now == none {
+                self.now := wire.joined(self.waits)
+                self.waits := []
+                self.at := 0
+            }
+            self.at += tcp_write(self.out_, self.now, self.at)
+            if self.at < length(self.now) { return none }
+            self.now := none
+        }
+        return none
+    }
+    # Whoever waits for an answer gets none: that is for steady.omg to look after.
+    proc _lost(why) {
+        if self.over { return none }
+        self.close_all()
+        return self.on.lost(why)
+    }
+    proc close_all() {
+        if self.over { return none }
+        self.over := true
+        tcp_close(self.in_)
+        tcp_close(self.out_)
+        return none
+    }
+
+    # Who we have there, and where the folder is.
+    proc _begin() {
+        self.known := true
+        if self.f.version < 3 { return self._lost("the server speaks an SFTP that is too old") }
+        if "limits@openssh.com" in self.f.can {
+            self._ask(MORE, wire.Out().text("limits@openssh.com"), 201, proc(fault, i) {
+                if fault != 0 { return none }
+                i.long()
+                alloc [most_read, most_write] := [i.long(), i.long()]
+                alloc n := most_read < most_write ? most_read : most_write
+                if n > PIECE { self.piece := n > MOST ? MOST : n }
+                return none
+            })
+        }
+        return self._ask(REAL, wire.Out().text(self.base == "" ? "." : self.base), NAMES, proc(fault, i) {
+            if fault != 0 { return self.on.begun(fault) }
+            i.number()
+            self.base := i.name()
+            # a server gives names also to what is not there
+            return self._ask(ABOUT_REAL, wire.Out().text(self.base), FACTS, proc(fault, i) {
+                return self.on.begun(fault != 0 ? fault : files.told_of(i).kind == "dir" ? 0 : fuse.ENOTDIR)
+            })
+        })
+    }
+
+    # --- questions ---
+
+    proc _path(p) {
+        if p == "" { return self.base }
+        return self.base == "/" ? "/" + p : self.base + "/" + p
+    }
+    # Asks, and `then(fault, i)` gets the answer: of the kind `want`, else it is a fault.
+    proc _ask(kind, o, want, then) {
+        return self.f.ask(kind, o, proc(k, i) {
+            if k == want and k != STATUS { return then(0, i) }
+            if k != STATUS { raise("the server's answer makes no sense") }
+            alloc code := i.number()
+            if code == 0 and want != STATUS { raise("the server's answer makes no sense") }
+            return then(_fault(code), i)
+        })
+    }
+    proc _more(name) { return wire.Out().text(name) }
+    proc _can(name) { return name in self.f.can }
+
+    # "It did not work" is not much of an answer. `look(proc(fault))` may find out more.
+    proc _why(fault, look, then) { return fault != fuse.EIO ? then(fault, none) : look(proc(f) { return then(f, none) }) }
+    # Is there something with this name?
+    proc _is_there(path, then) {
+        return self.about(path, proc(fault, a) { return then(fault == 0 ? a : none) })
+    }
+    proc _is_full(then) {
+        return self.space(proc(fault, s) { return then(fault == 0 and s.free < SMALL ? fuse.ENOSPC : fuse.EIO) })
+    }
+
+    # --- what the tree asks for ---
+
+    proc about(path, then) {
+        return self._ask(ABOUT, wire.Out().text(self._path(path)), FACTS, proc(fault, i) { return then(fault, fault == 0 ? _facts(files.told_of(i)) : none) })
+    }
+    proc _about_open(h, then) {
+        return self._ask(ABOUT_OPEN, wire.Out().text(h), FACTS, proc(fault, i) { return then(fault, fault == 0 ? _facts(files.told_of(i)) : none) })
+    }
+
+    proc list(path, then) {
+        return self._ask(OPEN_DIR, wire.Out().text(self._path(path)), HANDLE, proc(fault, i) {
+            if fault != 0 { return then(fault, none) }
+            alloc h := i.text()
+            alloc parts := []               # what came, in the order of the questions
+            alloc [open, end, bad, many] := [0, false, 0, 1]
+            proc next() {
+                loop not end and open < many {
+                    alloc at := length(parts)
+                    append(parts, [])
+                    open += 1
+                    self._ask(READ_DIR, wire.Out().text(h), NAMES, proc(fault, i) {
+                        open -= 1
+                        if fault == 0 {
+                            parts[at] := _names(i)
+                            if many < LIST_AT_ONCE { many *= 2 }
+                        } else {
+                            end := true
+                            if fault != END_OF_IT { bad := fault }
+                        }
+                        return next()
+                    })
+                }
+                if not end or open > 0 { return none }
+                end := false                    # so that this is said once
+                many := 0
+                self._ask(CLOSE, wire.Out().text(h), STATUS, proc(f, i) { return none })
+                alloc all := []
+                for p in parts { all += p }
+                return then(bad, bad == 0 ? all : none)
+            }
+            return next()
+        })
+    }
+
+    proc link_of(path, then) {
+        return self._ask(LINK_OF, wire.Out().text(self._path(path)), NAMES, proc(fault, i) {
+            if fault != 0 { return then(fault, none) }
+            i.number()
+            return then(0, _nearer(i.name(), self.base, path))
+        })
+    }
+
+    proc open(path, how, then) {
+        alloc p := self._path(path)
+        alloc flags := (how.read ? 1 : 0) | (how.write ? 2 : 0) | (how.create ? 8 : 0) | (how.empty ? 16 : 0) | (how.create and how.new ? 32 : 0)
+        alloc o := wire.Out().text(p).number(flags)
+        if how.create { o.number(4).number(how.mode & 0xFFF) } else { o.number(0) }
+        # The server does one after the other, so what the second says is about the open file.
+        alloc [opened, known] := _both(proc(fault, h, f, a) {
+            if fault == 0 { return then(0, [h, f == 0 and a.kind == "file" and not has_key(a, "odd") ? a : none]) }
+            return self._why(fault, proc(say) {
+                if f == 0 and how.create and how.new { return say(fuse.EEXIST) }
+                return f == 0 and a.kind == "dir" ? say(fuse.EISDIR) : self._is_full(say)
+            }, then)
+        })
+        self._ask(OPEN, o, HANDLE, proc(fault, i) { return opened(fault, fault == 0 ? i.text() : none) })
+        return self.about(path, known)
+    }
+    proc close(h, then) { return self._ask(CLOSE, wire.Out().text(h), STATUS, proc(fault, i) { return then(fault, none) }) }
+    proc sync(h, then) {
+        if not self._can("fsync@openssh.com") { return then(0, none) }
+        return self._ask(MORE, self._more("fsync@openssh.com").text(h), STATUS, proc(fault, i) { return self._why(fault, self._is_full, then) })
+    }
+
+    # An answer may be shorter than what was asked for: then the rest is asked again.
+    proc read(h, at, n, then) {
+        alloc parts := []
+        alloc [open, bad] := [0, 0]
+        proc piece(k, from, count) {
+            open += 1
+            return self._ask(READ, wire.Out().text(h).long(from).number(count), DATA, proc(fault, i) {
+                open -= 1
+                if fault == 0 {
+                    alloc b := i.text()
+                    if length(b) == 0 or length(b) > count { raise("the server's answer makes no sense") }
+                    append(parts[k], b)
+                    if length(b) < count { return piece(k, from + length(b), count - length(b)) }
+                } elif fault != END_OF_IT { bad := fault }
+                if open > 0 { return none }
+                if bad != 0 { return then(bad, none) }
+                # up to the first hole: that is where the file ends
+                alloc all := []
+                for j, p in parts {
+                    alloc size := 0
+                    for b in p {
+                        append(all, b)
+                        size += length(b)
+                    }
+                    if size < self._size_of(n, j) { break }
+                }
+                return then(0, length(all) == 1 ? all[0] : wire.joined(all))
+            })
+        }
+        alloc many := (n + self.piece - 1) // self.piece
+        if many == 0 { return then(0, to_bytes([])) }
+        for k in 0..many { append(parts, []) }
+        for k in 0..many { piece(k, at + k * self.piece, self._size_of(n, k)) }
+        return none
+    }
+    proc _size_of(n, k) { return n - k * self.piece < self.piece ? n - k * self.piece : self.piece }
+
+    proc write(h, at, b, then) {
+        alloc [open, bad] := [0, 0]
+        alloc many := (length(b) + self.piece - 1) // self.piece
+        if many == 0 { return then(0, none) }
+        open := many
+        for k in 0..many {
+            alloc from := k * self.piece
+            alloc o := wire.Out().text(h).long(at + from).text(many == 1 ? b : b[from:from + self._size_of(length(b), k)])
+            self._ask(WRITE, o, STATUS, proc(fault, i) {
+                open -= 1
+                if fault != 0 { bad := fault }
+                if open > 0 { return none }
+                return bad == 0 ? then(0, none) : self._why(bad, self._is_full, then)
+            })
+        }
+        return none
+    }
+
+    proc set(path, h, want, then) {
+        # The times travel together: who sets one has to know the other.
+        if has_key(want, "atime") != has_key(want, "mtime") {
+            return self.about(path, proc(fault, a) {
+                if fault != 0 { return then(fault, none) }
+                return self.set(path, h, {atime: a.atime, mtime: a.mtime, **want}, then)
+            })
+        }
+        alloc o := wire.Out()
+        alloc link := has_key(want, "link")
+        if link {
+            if not self._can("lsetstat@openssh.com") { return then(fuse.EOPNOTSUPP, none) }
+            o.text("lsetstat@openssh.com")
+        }
+        o.text(h == none ? self._path(path) : h)
+        alloc times := has_key(want, "atime")
+        o.number((has_key(want, "size") ? 1 : 0) | (has_key(want, "mode") ? 4 : 0) | (times ? 8 : 0))
+        if has_key(want, "size") { o.long(want.size) }
+        if has_key(want, "mode") { o.number(want.mode & 0xFFF) }
+        if times { o.number(_seconds(want.atime)).number(_seconds(want.mtime)) }
+        alloc [done, known] := _both(proc(bad, v, fault, a) { return bad == 0 ? then(fault, a) : self._why(bad, self._is_full, then) })
+        self._ask(link ? MORE : h == none ? SET : SET_OPEN, o, STATUS, proc(fault, i) { return done(fault, none) })
+        return h == none ? self.about(path, known) : self._about_open(h, known)
+    }
+
+    # Something new, and then what it is like.
+    proc _made(kind, o, path, then) {
+        alloc [done, known] := _both(proc(bad, v, fault, a) {
+            if bad == 0 { return then(fault, a) }
+            # there was something with this name
+            return bad == fuse.EIO and fault == 0 ? then(fuse.EEXIST, none) : self._why(bad, self._is_full, then)
+        })
+        self._ask(kind, o, STATUS, proc(fault, i) { return done(fault, none) })
+        return self.about(path, known)
+    }
+    proc make_dir(path, mode, then) { return self._made(MAKE_DIR, wire.Out().text(self._path(path)).number(4).number(mode & 0xFFF), path, then) }
+    # OpenSSH takes these two the other way round than the description, and everybody else
+    # has followed it.
+    proc make_link(path, target, then) { return self._made(MAKE_LINK, wire.Out().text(target).text(self._path(path)), path, then) }
+
+    proc remove(path, then) { return self._ask(REMOVE, wire.Out().text(self._path(path)), STATUS, proc(fault, i) { return then(fault, none) }) }
+    proc remove_dir(path, then) {
+        return self._ask(REMOVE_DIR, wire.Out().text(self._path(path)), STATUS, proc(fault, i) {
+            return self._why(fault, proc(say) {
+                return self.list(path, proc(f, all) { return say(f == 0 and length(all) > 0 ? fuse.ENOTEMPTY : fuse.EIO) })
+            }, then)
+        })
+    }
+
+    proc _rename(from, to, then) { return self._ask(RENAME, wire.Out().text(self._path(from)).text(self._path(to)), STATUS, proc(fault, i) { return then(fault) }) }
+    proc rename(from, to, keep, then) {
+        # The oldest way does not touch what has the new name already.
+        if keep {
+            return self._rename(from, to, proc(fault) {
+                return self._why(fault, proc(say) { return self._is_there(to, proc(a) { return say(a != none ? fuse.EEXIST : fuse.EIO) }) }, then)
+            })
+        }
+        if self._can("posix-rename@openssh.com") {
+            return self._ask(MORE, self._more("posix-rename@openssh.com").text(self._path(from)).text(self._path(to)), STATUS, proc(fault, i) {
+                return self._why(fault, proc(say) {
+                    return self._is_there(to, proc(a) { return say(a != none and a.kind == "dir" ? fuse.ENOTEMPTY : fuse.EIO) })
+                }, then)
+            })
+        }
+        # A server that cannot do both at once: the old one gets out of the way first, and
+        # comes back if the new one does not take its place.
+        return self._rename(from, to, proc(fault) {
+            if fault == 0 or fault != fuse.EIO and fault != fuse.EEXIST { return then(fault, none) }
+            alloc aside := f"{to}.{getpid()}-{self.f.next}.old"
+            return self._is_there(to, proc(a) {
+                if a == none { return then(fault, none) }
+                return self._rename(to, aside, proc(f) {
+                    if f != 0 { return then(f, none) }
+                    return self._rename(from, to, proc(f) {
+                        if f != 0 { return self._rename(aside, to, proc(g) { return then(f, none) }) }
+                        if a.kind != "dir" { return self.remove(aside, proc(g, v) { return then(0, none) }) }
+                        return self.remove_dir(aside, proc(g, v) {
+                            if g == 0 { return then(0, none) }
+                            # it was not empty: all as it was
+                            return self._rename(to, from, proc(h) { return self._rename(aside, to, proc(h) { return then(g, none) }) })
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    proc space(then) {
+        if not self._can("statvfs@openssh.com") { return then(fuse.EOPNOTSUPP, none) }
+        return self._ask(MORE, self._more("statvfs@openssh.com").text(self.base), 201, proc(fault, i) {
+            if fault != 0 { return then(fault, none) }
+            i.long()
+            alloc size := i.long()
+            alloc [blocks, free, ours, count, count_free] := [i.long(), i.long(), i.long(), i.long(), i.long()]
+            return then(0, {total: blocks * size, used: (blocks - free) * size, free: ours * size, files: count, files_free: count_free})
+        })
+    }
+}
+
+# Two answers, in whatever order they come, for then(fault, value, fault, value).
+proc _both(then) {
+    alloc got := [none, none]
+    proc take(k) {
+        return proc(fault, v) {
+            got[k] := [fault, v]
+            return got[0] == none or got[1] == none ? none : then(got[0][0], got[0][1], got[1][0], got[1][1])
+        }
+    }
+    return [take(0), take(1)]
+}
+
+alloc END_OF_IT := -1               # no fault: there is no more
+
+proc _fault(code) {
+    if code == 0 { return 0 }
+    if code == END { return END_OF_IT }
+    if code == 2 { return fuse.ENOENT }
+    if code == 3 { return fuse.EACCES }
+    if code == 5 { return fuse.EINVAL }
+    if code == 8 { return fuse.EOPNOTSUPP }
+    # those of later versions, which some servers use all the same
+    if code == 11 { return fuse.EEXIST }
+    if code == 14 or code == 15 { return code == 14 ? fuse.ENOSPC : fuse.EDQUOT }
+    if code == 18 { return fuse.ENOTEMPTY }
+    if code == 19 { return fuse.ENOTDIR }
+    return fuse.EIO
+}
+
+proc _seconds(ns) {
+    alloc s := ns // 1_000_000_000
+    return s < 0 ? 0 : s > 0xFFFFFFFF ? 0xFFFFFFFF : s
+}
+
+# What SFTP says of a file, as the tree wants it.
+proc _facts(a) {
+    alloc odd := a.kind == "other"
+    alloc out := {kind: odd ? "file" : a.kind, size: a.kind == "dir" ? 4096 : odd or a.size < 0 ? 0 : a.size, mode: a.mode,
+        atime: a.atime * 1_000_000, mtime: a.mtime * 1_000_000, ctime: a.mtime * 1_000_000}
+    if odd { out.odd := true }
+    return out
+}
+
+proc _names(i) {
+    alloc out := []
+    for n in 0..i.number() {
+        alloc name := i.name()
+        alloc line := i.words()
+        alloc a := files.told_of(i)
+        if name == "." or name == ".." { continue }
+        # A name that leads elsewhere would make somebody open what the server wants.
+        if name == "" or length(string_bytes(name)) > 255 or str_find(name, "/") >= 0 or str_find(name, "\0") >= 0 { continue }
+        # a server that does not say what it is
+        if a.mode == 0 and a.kind == "other" and line != "" { a.kind := line[0] == "d" ? "dir" : line[0] == "l" ? "link" : line[0] == "-" ? "file" : "other" }
+        append(out, {**_facts(a), name: name})
+    }
+    return out
+}
+
+# Where a link leads. One that names all directories from the top of that computer would lead
+# to something else here; if it stays in the shared folder, it can be said from where it is.
+proc _nearer(target, base, path) {
+    if target == "" or target[0] != "/" or base == "/" and target == "/" { return target }
+    alloc rest := none
+    if base == "/" { rest := target[1:] } elif target == base { rest := "" } elif target[:length(base) + 1] == base + "/" { rest := target[length(base) + 1:] }
+    if rest == none { return target }
+    alloc up := ""
+    for c in path { if c == "/" { up += "../" } }
+    return up + rest == "" ? "." : up + rest
+}
