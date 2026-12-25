@@ -1,0 +1,306 @@
+;;;omg
+
+# tests/browser/wycheproof.omg
+#
+# Runs the test vectors of Project Wycheproof against the browser's
+# cryptography. They are questions made to catch the mistakes that
+# such code is known to make: signatures that are nearly right, keys
+# off the curve, carries that are easy to lose.
+#
+#   wycheproof.omg run FILE...     each FILE one of the project's own
+#                                  .json files, or a packed one
+#   wycheproof.omg pack FILE.json...
+#                                  print the same questions packed: one
+#                                  to a line, without the explanations
+#
+# The packed files are in tests/browser/wycheproof; README.md says
+# where they come from. Every question goes in where a server's bytes
+# would: signatures to x509.verify, which also takes their DER apart.
+
+import "../../std/json.omg" as json
+import "../../tools/browser/util.omg" as u
+import "../../tools/browser/sha.omg" as sha
+import "../../tools/browser/aead.omg" as aead
+import "../../tools/browser/pk.omg" as pk
+import "../../tools/browser/x509.omg" as x509
+
+proc text_of(path) {
+    alloc b := u.read_bytes(path)
+    if b == false {
+        emit "wycheproof: cannot read " + path
+        exit(2)
+    }
+    return bytes_to_string(b)
+}
+
+# --- packing -------------------------------------------------------------------------
+
+proc hash_of(name) {
+    if name == "SHA-256" {
+        return "sha256"
+    }
+    if name == "SHA-384" {
+        return "sha384"
+    }
+    if name == "SHA-512" {
+        return "sha512"
+    }
+    return ""
+}
+
+proc curve_of(name) {
+    if name == "secp256r1" {
+        return "p256"
+    }
+    if name == "secp384r1" {
+        return "p384"
+    }
+    return ""
+}
+
+proc field_text(hex) {
+    if hex == "" {
+        return "-"
+    }
+    return hex
+}
+
+# The lines of one file: "set NAME", then "key ..." lines, each of
+# which holds for the questions after it, and the questions:
+#
+#   NUMBER RESULT FIELDS...
+#
+# RESULT is v (valid), i (invalid) or a (either will do), an empty
+# field is "-". Questions about sizes that TLS has no use for are left
+# out and counted in a comment.
+proc pack(path) {
+    alloc j := json.parse(text_of(path))
+    alloc name := u.replace(path, "\\", "/")
+    loop u.contains(name, "/") {
+        name := name[u.find(name, "/") + 1:]
+    }
+    name := u.replace(name, ".json", "")
+    alloc out := [
+        "# Packed by tests/browser/wycheproof.omg from " + name + ".json of Project",
+        "# Wycheproof (Apache License 2.0, see LICENSE). Do not edit; see README.md.",
+        "set " + name
+    ]
+    alloc left_out := 0
+    alloc last_key := ""
+    alloc algorithm := j["algorithm"]
+    for g in j["testGroups"] {
+        alloc kind := g["type"]
+        alloc key := ""
+        if kind == "AeadTest" {
+            alloc cipher := "aes"
+            if algorithm == "CHACHA20-POLY1305" {
+                cipher := "chacha"
+            }
+            if g["tagSize"] == 128 and g["ivSize"] == 96 and g["keySize"] != 192 {
+                key := "key aead " + cipher
+            }
+        } elif kind == "XdhComp" and g["curve"] == "curve25519" {
+            key := "key x25519"
+        } elif kind == "EcdhEcpointTest" and curve_of(g["curve"]) != "" {
+            key := "key ecdh " + curve_of(g["curve"])
+        } elif kind == "EcdsaVerify" {
+            alloc pub := g["publicKey"]
+            if hash_of(g["sha"]) != "" and curve_of(pub["curve"]) != "" {
+                key := "key ecdsa " + hash_of(g["sha"]) + " " + curve_of(pub["curve"]) + " " + pub["uncompressed"]
+            }
+        } elif kind == "RsassaPkcs1Verify" {
+            if hash_of(g["sha"]) != "" {
+                key := "key rsa " + hash_of(g["sha"]) + " " + g["publicKey"]["modulus"] + " " + g["publicKey"]["publicExponent"]
+            }
+        } elif kind == "RsassaPssVerify" {
+            alloc alg := hash_of(g["sha"])
+            if alg != "" and g["mgfSha"] == g["sha"] and g["sLen"] == sha.size(alg) {
+                key := "key pss " + alg + " " + g["publicKey"]["modulus"] + " " + g["publicKey"]["publicExponent"]
+            }
+        } elif kind == "MacTest" and u.starts_with(algorithm, "HMACSHA") {
+            key := "key hmac sha" + algorithm[7:]
+        } elif kind == "HkdfTest" {
+            key := "key hkdf sha" + algorithm[9:]
+        } else {
+            emit f"wycheproof: {path} holds {kind}, which this program does not know"
+            exit(2)
+        }
+        if key == "" {
+            left_out += length(g["tests"])
+            continue
+        }
+        if key != last_key {
+            append(out, key)
+            last_key := key
+        }
+        for t in g["tests"] {
+            alloc f := ["" + t["tcId"], t["result"][0]]
+            if kind == "AeadTest" {
+                f += [t["key"], t["iv"], field_text(t["aad"]), field_text(t["msg"]), t["ct"] + t["tag"]]
+            } elif kind == "XdhComp" or kind == "EcdhEcpointTest" {
+                f += [t["private"], field_text(t["public"]), field_text(t["shared"])]
+            } elif kind == "MacTest" {
+                f += [t["key"], field_text(t["msg"]), t["tag"]]
+            } elif kind == "HkdfTest" {
+                f += [t["ikm"], field_text(t["salt"]), field_text(t["info"]), "" + t["size"], field_text(t["okm"])]
+            } else {
+                f += [field_text(t["msg"]), field_text(t["sig"])]
+            }
+            append(out, u.join(f, " "))
+        }
+    }
+    if left_out > 0 {
+        append(out, f"# {left_out} questions left out: sizes and hashes TLS does not use")
+    }
+    return out
+}
+
+# --- running -------------------------------------------------------------------------
+
+proc unhex(s) {
+    if s == "-" {
+        return to_bytes([])
+    }
+    return pk.hex_bytes(s)
+}
+
+# What the browser makes of one question: "yes" when it takes the
+# signature or tag for good (and any bytes it works out are the
+# expected ones), "no" when it refuses, "wrong" when it takes the
+# question for good and works out something else.
+proc answer(key, f) {
+    alloc kind := key[1]
+    if kind == "aead" {
+        alloc c := aead.new(key[2], unhex(f[2]))
+        alloc opened := aead.open(c, unhex(f[3]), unhex(f[4]), unhex(f[6]))
+        if opened == false {
+            return "no"
+        }
+        if opened != unhex(f[5]) or aead.seal(c, unhex(f[3]), unhex(f[4]), opened) != unhex(f[6]) {
+            return "wrong"
+        }
+        return "yes"
+    }
+    if kind == "x25519" {
+        # tls.omg refuses a shared secret that is all zeros
+        if pk.x25519(unhex(f[2]), unhex(f[3])) == unhex(f[4]) {
+            return "yes"
+        }
+        return "wrong"
+    }
+    if kind == "ecdh" {
+        alloc secret := pk.limbs_of(unhex(f[2]), pk.curve(key[2]).k, true)
+        alloc shared := pk.ec_shared(key[2], secret, unhex(f[3]))
+        if shared == false {
+            return "no"
+        }
+        if shared != unhex(f[4]) {
+            return "wrong"
+        }
+        return "yes"
+    }
+    if kind == "hmac" {
+        # some of the tags are cut short
+        alloc want := unhex(f[4])
+        if sha.hmac(key[2], unhex(f[2]), unhex(f[3]))[:length(want)] == want {
+            return "yes"
+        }
+        return "no"
+    }
+    if kind == "hkdf" {
+        # more than 255 hashes' worth is refused with an error
+        alloc okm := false
+        try {
+            okm := sha.hkdf_expand(key[2], sha.hkdf_extract(key[2], unhex(f[3]), unhex(f[2])), unhex(f[4]), int(f[5]))
+        } except e {
+            return "no"
+        }
+        if okm != unhex(f[6]) {
+            return "wrong"
+        }
+        return "yes"
+    }
+    alloc cert := {key_alg: "rsa", curve: "", key: false, rsa_n: false, rsa_e: false}
+    if kind == "ecdsa" {
+        cert.key_alg := "ec"
+        cert.curve := key[3]
+        cert.key := unhex(key[4])
+    } else {
+        cert.rsa_n := unhex(key[3])
+        cert.rsa_e := unhex(key[4])
+    }
+    if x509.verify(cert, kind, key[2], unhex(f[2]), unhex(f[3])) {
+        return "yes"
+    }
+    return "no"
+}
+
+# Run packed lines: how many went wrong.
+proc run(lines) {
+    alloc name := ""
+    alloc key := []
+    alloc count := 0
+    alloc wrong := 0
+    alloc total := 0
+    for line in lines + ["set"] {
+        if line == "" or line[0] == "#" {
+            continue
+        }
+        alloc f := u.split(line, " ")
+        if f[0] == "set" {
+            if name != "" {
+                emit f"{name}: {count}, wrong: {wrong}"
+            }
+            total += wrong
+            count := 0
+            wrong := 0
+            if length(f) > 1 {
+                name := f[1]
+            }
+        } elif f[0] == "key" {
+            key := f
+        } else {
+            count += 1
+            alloc got := ""
+            try {
+                got := answer(key, f)
+            } except e {
+                got := f"an error ({e})"
+            }
+            alloc fine := (f[1] == "v" and got == "yes") or (f[1] == "i" and got == "no") or (f[1] == "a" and (got == "yes" or got == "no"))
+            if not fine {
+                wrong += 1
+                emit f"WRONG: {name} {f[0]}: should be {f[1]}, got {got}"
+            }
+        }
+    }
+    return total
+}
+
+proc main() {
+    if length(args) < 3 or (args[1] != "run" and args[1] != "pack") {
+        emit "usage: wycheproof.omg run FILE... | pack FILE.json..."
+        exit(2)
+    }
+    alloc total := 0
+    for path in args[2:] {
+        alloc lines := []
+        if u.ends_with(path, ".json") {
+            lines := pack(path)
+        } else {
+            lines := u.split(u.replace(text_of(path), "\r", ""), "\n")
+        }
+        if args[1] == "pack" {
+            for line in lines {
+                emit line
+            }
+        } else {
+            total += run(lines)
+        }
+    }
+    if total > 0 {
+        exit(1)
+    }
+}
+
+main()

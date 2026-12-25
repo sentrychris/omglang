@@ -130,7 +130,8 @@ Things to know before changing it:
 - Tests: `tests/run.sh browser` runs offline. `tests/browser/js/*.js`
   must print what Node prints (`want/`); pages under
   `tests/browser/pages/` must log what Chromium logs; crypto against
-  reference vectors; TLS against `openssl s_server` when present.
+  reference vectors and Project Wycheproof's; TLS against `openssl
+  s_server` when present.
   `tests/browser/check.omg` exposes each part on the command line;
   `tests/browser/README.md` says where every fixture came from.
 - Docs, including the full list of what is and is not supported:
