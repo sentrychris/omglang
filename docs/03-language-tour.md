@@ -643,7 +643,7 @@ pure OMG under [`std/`](../std/). Import any module with
 | `std/dict` | `keys`, `values`, `items`, `get`, `merge`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
 | `std/math` | Constants (`PI`, `TAU`, `E`), `clamp`, `gcd`/`lcm`, `is_prime`, `exp`/`log2`/`log10`, inverse trig, `mean`/`median`/`stddev`, `make_rng` |
 | `std/path` | Cross-platform POSIX/Windows `normalize`, `join`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `is_abs` |
-| `std/files` | `walk` and `remove_tree` for whole directories; neither follows a link |
+| `std/files` | `walk` and `remove_tree` for whole directories; neither follows a link. `save` writes a file as a whole: there is the new one or the old one, never half of it |
 | `std/test` | Lightweight `suite(name)` test runner (`check`, `eq`, `ne`, `approx`, `raises`, `summary`, `finish`) |
 | `std/json` | RFC 8259 `parse`, `stringify`, and `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
 | `std/bytes` | Hex & RFC 4648 Base64 codecs, LE/BE `u16`/`u32`/`u64` pack/read/write, `concat`, `find`, `xor` |
@@ -714,6 +714,8 @@ with zeros),
 link),
 `make_link(target, p)` (a link at `p` that leads to `target`),
 `link_target(p)` (what a link leads to),
+`make_hard_link(old, new)` (one more name for the same file),
+`make_fifo(p, permissions)` (a pipe with a name),
 `is_dir(p)`, `read_dir(p)` (sorted list of names),
 `make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
 `open_dir(p)` (a handle for the names in a folder, as below),

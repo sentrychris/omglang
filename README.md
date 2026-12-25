@@ -955,7 +955,7 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
 | `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `clamp`, `gcd`, `lcm`, `is_prime`, `factorial`, `hypot`, `exp`, `log2`, `log10`, `atan`/`atan2`/`asin`/`acos`, `mean`/`median`/`variance`/`stddev`, deterministic `make_rng` (xoshiro128++) |
 | `std/path` | Cross-platform POSIX/Windows `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `is_abs`, `split_parts` |
-| `std/files` | Whole directories: `walk(dir)` (every path below it), `remove_tree(path)`; neither follows a link |
+| `std/files` | Whole directories: `walk(dir)` (every path below it), `remove_tree(path)`; neither follows a link. `save(path, data)` replaces a file as a whole, also when the power fails |
 | `std/test` | Lightweight `suite(name)` test runner (`check`, `eq`, `ne`, `approx`, `raises`, `summary`, `finish`) |
 | `std/json` | RFC 8259 `parse`, `stringify`, and `pretty` (with `\uXXXX` and UTF-16 surrogate pairs) |
 | `std/bytes` | Hex and RFC 4648 Base64 codecs, little/big-endian `u16`/`u32`/`u64` pack/read/write, `concat`, `find`, repeating-key `xor` |
