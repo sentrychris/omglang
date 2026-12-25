@@ -8,6 +8,8 @@ It has been tested in QEMU only, not on a real computer. There are no official u
 
 It needs an [installed](../install/README.md) system. One that runs from a stick or an image has no room for a second one.
 
+In the desktop, open the file in the file manager, or "Updates" in the launcher. That is a page of the [settings](../../apps/settings/README.md), which asks `omg-update --talk`. In a terminal:
+
 ```
 $ admin omg-update new.update
 OMG OS, 2026-12-25, made 2026-12-25, signed by mine
@@ -35,7 +37,7 @@ Restart whenever it suits. Files in `/home` and `/etc` are the same for both sys
 
 **A system proves itself** when every service that came with it (`/usr/lib/services`) has run for 20 seconds, or has ended as it should. The service `update` looks at that, once a second. The desktop only counts as running while somebody can use it: the login screen, or the desktop of whoever is logged in, has been there for five seconds without ending (`/run/login/up`). A service that you added yourself in `/etc/services` does not count: it may have been broken before.
 
-**If neither system starts**, start from a stick with OMG OS and type `admin omg-install --repair`. It keeps the files of the disk, see [the installer](../install/README.md#repairing).
+**If neither system starts**, start from a stick with OMG OS and choose "Repair the system on it" in the installer, or type `admin omg-install --repair`. It keeps the files of the disk, see [the installer](../install/README.md#repairing).
 
 **On an encrypted disk** nothing is different: the password is the same for both systems. The program that asks for it comes with each of them, and an update that has none is refused.
 
@@ -93,6 +95,8 @@ A slot that is empty or cannot be read makes room for the other one.
 | File | What it does |
 | ---- | ------------ |
 | `update.omg` | The command |
+| `talk.omg` | `omg-update --talk`, for the settings: requests and answers as lines of JSON |
+| `machine.omg` | This computer: which system is running, where the disk has both, the keys it trusts |
 | `apply.omg` | Installs, keeps, goes back. Asks nothing and prints nothing |
 | `slots.omg` | The first partition: the record and the slots |
 | `pack.omg` | Update files: makes and reads them |
