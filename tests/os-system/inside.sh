@@ -140,6 +140,19 @@ say filled
 while ps -e -o comm= | grep -q -x documents; do sleep 0.2; done
 say closed
 
+# The file manager copies a file, which a second process does, and takes it back.
+ada /bin/sh -c 'mkdir /home/ada/Letters; echo "Dear Bob" > "/home/ada/Letters/to Bob.txt"'
+ada /bin/files /home/ada/Letters &
+until_said 'button "Letters.*\[open\]'
+say letters
+until [ -s "/home/ada/Letters/to Bob (2).txt" ]; do sleep 0.2; done
+ls -A /home/ada/Letters > /check/letters
+say copied
+until [ ! -e "/home/ada/Letters/to Bob (2).txt" ]; do sleep 0.2; done
+ls -A /home/ada/Letters >> /check/letters
+say back
+while ps -e -o comm= | grep -q -x files; do sleep 0.2; done
+
 # In a terminal Ada becomes root, with her password, and stops a program there.
 OMG_LOGIN=/run/login/1000 /check/as 1000 1000 27,29 /bin/term &
 until_said 'button "/".*\[open\]'
