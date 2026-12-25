@@ -1369,7 +1369,8 @@ proc stream_bind(sk, ip, port) {
 proc stream_listen(sk, backlog) {
     alloc r := 0
     net_acquire()
-    if tk(sk, TK_STATE) != TS_CLOSED or tk(sk, SK_LPORT) == 0 {
+    alloc st := tk(sk, TK_STATE)
+    if (st != TS_CLOSED and st != TS_LISTEN) or tk(sk, SK_LPORT) == 0 or tk(sk, TK_RX_BUF) != 0 {
         r := NET_EINVAL
     } else {
         tk_set(sk, TK_BACKLOG, min2(max2(backlog, 1), 32))
@@ -1509,8 +1510,6 @@ proc stream_send(sk, data, len, ticks) {
             }
         } elif st == TS_SYN_SENT or st == TS_SYN_RCVD {
             r := 0
-        } elif st == TS_CLOSED or st == TS_LISTEN {
-            r := NET_ENOTCONN
         } else {
             r := NET_EPIPE
         }
@@ -1529,8 +1528,8 @@ proc stream_send(sk, data, len, ticks) {
 # end of the stream, or an error.
 proc stream_recv(sk, buf, max, ticks) {
     alloc until := pit_ticks + ticks
-    if max <= 0 {
-        return 0
+    if max < 0 {
+        return NET_EINVAL
     }
     loop 1 {
         alloc seen := net_events
@@ -1541,6 +1540,7 @@ proc stream_recv(sk, buf, max, ticks) {
         alloc have := tk(sk, TK_RX_LEN)
         if have > 0 {
             r := min2(max, have)
+            end := r == 0
             ring_get(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START), buf, r)
             tk_set(sk, TK_RX_START, (tk(sk, TK_RX_START) + r) & (TCP_RX_SIZE - 1))
             tk_set(sk, TK_RX_LEN, have - r)
@@ -1559,7 +1559,11 @@ proc stream_recv(sk, buf, max, ticks) {
         } elif st == TS_CLOSED or st == TS_LISTEN {
             r := tcp_take_error(sk)
             if r == 0 {
-                r := NET_ENOTCONN
+                if tk(sk, TK_RX_BUF) != 0 {
+                    end := 1                # there was a connection, and it is over
+                } else {
+                    r := NET_ENOTCONN
+                }
             }
         }
         net_release()
@@ -1591,17 +1595,24 @@ proc stream_poll(sk) {
             i += 1
         }
     } else {
-        if tk(sk, TK_RX_LEN) > 0 or tk(sk, TK_EOF) != 0 {
+        # Nothing more will come in, and nothing more can go out.
+        alloc no_in := tk(sk, TK_EOF) != 0 or (st == TS_CLOSED and tk(sk, TK_RX_BUF) != 0)
+        alloc no_out := tk(sk, TK_FIN) != 0 or st == TS_CLOSED
+        if tk(sk, TK_RX_LEN) > 0 or no_in {
             r := 1
         }
-        if (st == TS_ESTABLISHED or st == TS_CLOSE_WAIT) and tk(sk, TK_TX_LEN) < TCP_TX_SIZE {
+        # Some room is worth waiting for. Sending does not wait when it fails.
+        if no_out or ((st == TS_ESTABLISHED or st == TS_CLOSE_WAIT) and tk(sk, TK_TX_LEN) <= TCP_TX_SIZE - __lsr(TCP_TX_SIZE, 2)) {
             r := r | 4
         }
-        if st == TS_CLOSED {
+        if no_in {
+            r := r | 0x2000
+        }
+        if st == TS_CLOSED or (no_in and no_out) {
             r := r | 16
-            if tk(sk, TK_ERROR) != 0 {
-                r := r | 8 | 1
-            }
+        }
+        if tk(sk, TK_ERROR) != 0 {
+            r := r | 8
         }
     }
     net_release()
@@ -1620,6 +1631,18 @@ proc tcp_end_stream(sk) {
     }
     tk_set(sk, TK_FIN, 1)
     return tcp_output(sk)
+}
+
+# With `on`, a small piece of data does not wait for the acknowledgement of the
+# one before.
+proc stream_nodelay(sk, on) {
+    net_acquire()
+    tk_set(sk, TK_NODELAY, on)
+    if on != 0 {
+        tcp_output(sk)
+    }
+    net_release()
+    return 0
 }
 
 proc stream_shutdown(sk) {
