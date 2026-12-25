@@ -94,6 +94,12 @@ that it left in the background still has the terminal.
 | `colors.omg` | the 256 colours, for a dark and a light background |
 | `program.omg` | a program with a terminal of its own |
 
+How many cells a character takes is in [`tools/lib/width.omg`](../../lib/width.omg).
+An emoji takes two, and one with a mark such as U+FE0F after it, whose
+letter takes one, is drawn small. The two halves of a flag make one
+picture. A family is one picture for each of its people, because programs
+count the cells that way.
+
 `screen.omg` and `view.omg` know nothing of programs, so another window
 can show a terminal in itself:
 

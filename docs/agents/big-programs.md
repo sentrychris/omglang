@@ -183,7 +183,8 @@ Things to know before changing it:
 Fonts, shapes and pictures for every program with a window: `canvas.omg`
 (what is drawn into), `font.omg`, `shape.omg` (curves to pixels),
 `symbols.omg` (pointers, window buttons), `image.omg` (PNG, JPEG, GIF),
-and `fonts/` with Inter and Liberation. Start with
+and `fonts/` with Inter, Liberation, Noto for other scripts and signs, and
+Twemoji. Start with
 [its README](../../tools/draw/README.md).
 
 - **The browser must go on painting the same pixels.** It uses

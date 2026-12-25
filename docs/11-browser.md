@@ -606,7 +606,7 @@ the outline is worked out exactly, which gives smooth edges without
 drawing large and shrinking. Each letter at each size is drawn once
 and kept, and so are the words of scripts whose letters join or carry
 marks. A character the chosen font lacks is looked for in the
-others. On a system without fonts the browser takes those that come with
+others. Emoji are drawn in colours, with the font of OMG. On a system without fonts the browser takes those that come with
 OMG, and with `OMG_FONTS=FOLDER` in the environment it takes them from
 that folder only.
 

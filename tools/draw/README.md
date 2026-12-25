@@ -90,6 +90,12 @@ broken into several lines, `font.paragraph` looks at all of it and
 `font.part_line` gives one of its lines; `font.wrap` says where they end.
 `unicode.breaks` says where a caret may stop: a letter with its marks is one character for a reader.
 
+Emoji are pictures in colours, and one step for a caret, however many
+characters they are: a family, a flag, a hand with a colour of skin.
+`canvas.over` and `font.glyph` have to do with them too: a sixth item in
+a coverage map is its colours. Signs that are older than emoji, such as
+U+263A, are letters unless U+FE0F follows (`unicode.as_picture`).
+
 Text without such letters takes the short way, and is as fast as it
 would be without all this.
 
@@ -124,7 +130,10 @@ over bytes: a pointer, a shadow.
   Thai and Lao only before a vowel that is written in front of its letter.
 - Nobody who reads the scripts of India and South East Asia every day has
   looked at them here yet. They are the same as HarfBuzz draws them.
-- Colour letters (emoji) are drawn in one colour, if a font has them.
+- Colours in fonts are read from the tables COLR (version 0) and CPAL.
+  Fonts whose emoji are photographs or SVG (CBDT, sbix, SVG) or have
+  gradients (COLR version 1) cannot be used. The emoji of Unicode 18 are
+  not in our font.
 - `shape.cover` makes maps of up to 4,000 x 4,000 pixels, and nothing
   for larger ones.
 
