@@ -7,6 +7,7 @@
 import "std/str" as str
 
 alloc ON_WINDOWS := length(current_dir) > 1 and current_dir[1] == ":"
+alloc ON_LINUX := not ON_WINDOWS and is_dir("/proc/self")
 alloc failed := []
 
 proc check(what, got, want) {
@@ -150,6 +151,107 @@ proc test_groups() {
     }
 }
 
+# How packets are sent: how many hops they may make, and whether they stay
+# whole. Linux also tells the hops of those that come, and what became of
+# those that were sent.
+proc test_settings() {
+    alloc a := udp_open("127.0.0.1", 0)
+    alloc b := udp_open("127.0.0.1", 0)
+    udp_set(b, {hops: 7, whole: true})
+    udp_set(b, {})
+    udp_send(b, "whole", "127.0.0.1", port_of(a))
+    check("it comes", next(a), ["whole", "127.0.0.1", port_of(b)])
+    udp_set(b, {whole: false})
+    for bad in [{hops: 0}, {hops: 256}, {speed: 1}, {hops: 5, colour: true}] {
+        check(f"not {dict_keys(bad)[-1]}", kind_of(proc() { udp_set(b, bad) }), "ValueError")
+    }
+    for bad in [{hops: "7"}, {whole: 1}, {errors: none}] {
+        check(f"no such {dict_keys(bad)[0]}", kind_of(proc() { udp_set(b, bad) }), "TypeError")
+    }
+    check("no dict", kind_of(proc() { udp_set(b, []) }), "TypeError")
+    alloc stream := tcp_listen("127.0.0.1", 0)
+    check("no packets", [kind_of(proc() { udp_set(stream, {hops: 1}) }), kind_of(proc() { udp_error(stream) })],
+        ["ValueError", "ValueError"])
+    tcp_close(stream)
+    if ON_LINUX {
+        udp_set(a, {tell_hops: true})
+        udp_send(b, "seven", "127.0.0.1", port_of(a))
+        check("seven hops", udp_recv(a, 20000)[1:], ["127.0.0.1", port_of(b), 7])
+        udp_set(a, {tell_hops: false})
+        udp_send(b, "again", "127.0.0.1", port_of(a))
+        check("which nobody tells", length(udp_recv(a, 20000)), 3)
+    } else {
+        check("nobody tells the hops", kind_of(proc() { udp_set(a, {tell_hops: true}) }), "ValueError")
+        check("nor errors", [kind_of(proc() { udp_set(a, {errors: true}) }), kind_of(proc() { udp_error(a) })],
+            ["ValueError", "ValueError"])
+        check("no ping", kind_of(proc() { udp_open("icmp:127.0.0.1", 0) }), "ValueError")
+    }
+    tcp_close(a)
+    tcp_close(b)
+}
+
+# What becomes of a packet that nobody waits for.
+proc test_refused(here, to) {
+    alloc h := none
+    try { h := udp_open(here, 0) udp_send(h, "x", to, port_of(h)) } except e {
+        emit "no IPv6 here"
+        return 0
+    }
+    check("itself", next(h)[0], "x")
+    alloc gone := udp_open(to, 0)
+    alloc nobody := port_of(gone)
+    tcp_close(gone)
+    udp_set(h, {errors: true, tell_hops: true, hops: 9})
+    check("nothing yet", udp_error(h), none)
+    udp_send(h, "hello?", to, nobody)
+    check("tcp_poll knows it", tcp_poll([h], [], 20000), [[h], []])
+    check("the wait ends", udp_recv(h, 60000), none)
+    check("also a second time", udp_recv(h, 60000), none)
+    alloc said := udp_error(h)
+    alloc six := str_find(to, ":") >= 0
+    said.data := bytes_to_string(said.data)
+    alloc address := dns_lookup(to)[0]
+    # ECONNREFUSED: "port unreachable"
+    check("refused", said, {error: 111, kind: six ? 1 : 3, code: six ? 4 : 3, info: 0, from: address, host: address, port: nobody, data: "hello?"})
+    check("told once", udp_error(h), none)
+    check("no more to wait for", tcp_poll([h], [], 20), [[], []])
+    udp_send(h, "itself", to, port_of(h))
+    alloc got := udp_recv(h, 20000)
+    check("the next one", [bytes_to_string(got[0]), got[3]], ["itself", 9])
+    udp_send(h, "lost", to, nobody)
+    udp_set(h, {errors: false})
+    tcp_close(h)
+}
+
+proc test_errors() {
+    if not ON_LINUX { return 0 }
+    test_refused("127.0.0.1", "127.0.0.1")
+    test_refused("::", "::1")
+    test_refused("::", "127.0.0.1")
+}
+
+# The messages of ping, for those who may.
+proc test_ping() {
+    if not ON_LINUX { return 0 }
+    for kinds in [["127.0.0.1", 8, 0], ["::1", 128, 129]] {
+        alloc h := none
+        try { h := udp_open("icmp:" + kinds[0], 0) } except e {
+            emit f"no ping here: {e}"
+            continue
+        }
+        alloc address := dns_lookup(kinds[0])[0]
+        # kind, code, two bytes that the system fills in twice, a number, data
+        udp_send(h, [kinds[1], 0, 0, 0, 0, 0, 1, 2] + [i for i in 0..50], kinds[0], 0)
+        alloc got := udp_recv(h, 20000)
+        check("an answer from " + address, [got[0][0], got[0][6], got[0][7], got[0][8:] == to_bytes([i for i in 0..50]), got[1], got[2]],
+            [kinds[2], 1, 2, true, address, 0])
+        udp_set(h, {hops: 5, tell_hops: true, errors: true})
+        udp_send(h, [kinds[1], 0, 0, 0, 0, 0, 1, 3], kinds[0], 0)
+        check("with its hops", udp_recv(h, 20000)[3] > 0, true)
+        tcp_close(h)
+    }
+}
+
 # A counted signal ends the wait, as it does in tcp_poll.
 proc test_signal() {
     if ON_WINDOWS { return 0 }
@@ -204,7 +306,7 @@ proc test_clock() {
     check("no dict", kind_of(proc() { clock_adjust([]) }), "TypeError")
 }
 
-for test in [test_packets, test_six, test_groups, test_signal, test_names, test_clock] {
+for test in [test_packets, test_six, test_groups, test_settings, test_errors, test_ping, test_signal, test_names, test_clock] {
     try { test() } except e {
         emit "NOT OK: an error: " + e
         append(failed, e)

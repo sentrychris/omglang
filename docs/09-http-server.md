@@ -413,6 +413,7 @@ of socket builtins, available on every system OMG runs on:
 | `tcp_read(h, max)`                   | Up to `max` bytes, as a byte list; empty when the other side has closed. |
 | `tcp_write(h, data)`                 | Send a string, a byte list or a list of bytes. Returns the number of bytes sent. |
 | `tcp_write(h, data, offset)`         | The same, starting `offset` bytes in: for carrying on after a partial write. |
+| `tcp_finish(h)`                      | This side has nothing more to write. The other one reads the end, and what it still has to say can be read here. `tcp_close` ends both directions, so an answer that is on its way would be lost. |
 | `tcp_close(h)`                       | |
 | `tcp_nonblocking(h, on)`             | With it on, `tcp_accept` and `tcp_read` return `false` instead of waiting when there is nothing, and `tcp_write` sends what fits and says how much that was. |
 | `tcp_poll(reads, writes, timeout_ms)`| Wait until a socket in `reads` has something to read (or accept), or one in `writes` has room, or the time runs out. Returns `[readable, writable]`. A negative timeout waits for ever; `0` only looks. |
@@ -460,6 +461,8 @@ network).
 | `udp_open(host, port)` | A handle that sends and takes packets at a port of this machine, with the host and the port as for `tcp_listen`. |
 | `udp_send(h, data, host, port)` | Send a string, a byte list or a list of bytes as one packet. Returns the number of bytes. |
 | `udp_recv(h, timeout_ms)` | The next packet as `[bytes, host, port]`: what is in it, and who sent it. `none` when none has come in that time. A negative time waits for ever; `0` only looks. |
+| `udp_set(h, changes)` | How packets are sent and what is told about them, see below. |
+| `udp_error(h)` | What became of a packet that was sent, or `none`, see below. |
 | `dns_lookup(name)` | The addresses that a name has, as strings, the IPv4 ones first, at most 8 of each kind. |
 
 ```omg
@@ -504,6 +507,47 @@ router. When the group ends there anyway (`224.0.0.x` and `ff02::`), all
 that the handle sends has 255 steps to go, by which others can tell that
 it comes from no further away. Without a network there is no way to a group, and
 `udp_open` or `udp_send` raises an error.
+
+#### How far packets go, and what became of them
+
+`udp_set(h, changes)` takes a dict with any of these:
+
+| | |
+| --- | --- |
+| `hops` | 1 to 255: after so many routers a packet is thrown away. |
+| `whole` | `true`: no router may take a packet apart. One that is too large for the way is thrown away then, which tells how much fits. `false`: every one may. |
+| `tell_hops` | `true`: `udp_recv` gives a fourth item, how many hops the packet had left. |
+| `errors` | `true`: what the network says about packets that were sent is kept for `udp_error`. |
+
+`udp_error(h)` gives the next thing that was kept, or `none`. `tcp_poll`
+says that there is something to read then, and a `udp_recv` that waits ends
+with `none`. It is a dict: `from` is who said it (`""` when it was this
+machine), `kind` and `code` are the numbers of the ICMP message, `error` is
+the system's number for it (111 nobody listens there, 113 no way there, 90
+too large), `info` is the size that fits when it was too large, `host` and
+`port` are where the packet was going, and `data` is how it began. With this
+the way to another machine can be found, as `traceroute` does it:
+
+```omg
+alloc h := udp_open("", 0)
+udp_set(h, {errors: true})
+for hops in 1..30 {
+    udp_set(h, {hops: hops})
+    udp_send(h, "", "192.0.2.7", 33434 + hops)
+    udp_recv(h, 1000)
+    alloc said := udp_error(h)
+    emit f"{hops} " + (said == none ? "*" : said.from)
+    if said != none and said.kind == 3 { break }      # it is there
+}
+```
+
+`udp_open("icmp:0.0.0.0", 0)`, or `"icmp:::"` for IPv6, is a handle for the
+messages of `ping`. `udp_send` takes the message as it goes out, with the
+port 0, and the system fills in its sum and its number. Linux allows that
+to the groups in `/proc/sys/net/ipv4/ping_group_range`.
+
+`tell_hops`, `errors`, `udp_error` and `icmp:` are there on Linux and on OMG
+OS. Elsewhere they raise a `ValueError`.
 
 ### Where they work
 

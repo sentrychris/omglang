@@ -1726,6 +1726,39 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['udp_open', 'udp_send', 'tcp_poll']
     }),
     b({
+        name: 'udp_set',
+        category: 'Networking',
+        signatures: ['udp_set(handle, changes)'],
+        params: [
+            { name: 'handle', doc: 'A handle from `udp_open`.' },
+            { name: 'changes', doc: 'A dict with any of `hops` (1 to 255), `whole`, `tell_hops` and `errors` (true or false).' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'How packets are sent, and what is told about them.',
+        details: '`hops`: how many routers a packet may pass. `whole`: no router may take it apart. `tell_hops`: `udp_recv` gives a fourth item, the hops that were left. `errors`: what became of packets is kept for `udp_error`. The last two are for Linux and OMG OS.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: the handle is not from `udp_open`, there is no such setting, or this system does not have it.'],
+        example: 'alloc h := udp_open("", 0)\nudp_set(h, {hops: 3, errors: true})',
+        runnable: false,
+        see: ['udp_error', 'udp_send', 'udp_recv']
+    }),
+    b({
+        name: 'udp_error',
+        category: 'Networking',
+        signatures: ['udp_error(handle)'],
+        params: [{ name: 'handle', doc: 'A handle from `udp_open`, with `errors` set by `udp_set`.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'What became of a packet that was sent.',
+        details: 'For Linux and OMG OS.',
+        returns: '`none`, or a dict: `error` (the number of the system), `kind` and `code` (of the ICMP message), `info` (the size that fits), `from` (who said it), `host` and `port` (where it was going), `data` (how it began).',
+        returnType: 'any',
+        raises: ['ValueError: the handle is not from `udp_open`, or this system does not tell.'],
+        example: 'alloc said := udp_error(h)\nif said != none { emit said.from + " says " + said.kind }',
+        runnable: false,
+        see: ['udp_set', 'tcp_poll']
+    }),
+    b({
         name: 'dns_lookup',
         category: 'Networking',
         signatures: ['dns_lookup(name)'],
@@ -1753,6 +1786,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['tcp_peer', 'user_ids'],
         example: 'alloc conn := tcp_accept(server)\nif tcp_peer_user(conn).uid != user_ids().uid { tcp_close(conn) }',
         runnable: false
+    }),
+    b({
+        name: 'tcp_finish',
+        category: 'Networking',
+        signatures: ['tcp_finish(handle)'],
+        params: [{ name: 'handle', doc: 'The handle of a connection.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Nothing more will be written to a connection.',
+        details: 'The other side reads the end, and its answer can still be read. Calling it twice does no harm.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: the handle is not an open connection.'],
+        example: 'alloc conn := tcp_connect("127.0.0.1", 8080)\ntcp_write(conn, "all I have to say")\ntcp_finish(conn)\nemit bytes_to_string(tcp_read(conn, 1000))',
+        runnable: false,
+        see: ['tcp_close', 'tcp_read']
     }),
     b({
         name: 'tcp_nonblocking',
