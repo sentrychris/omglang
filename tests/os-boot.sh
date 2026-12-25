@@ -283,6 +283,12 @@ fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
 assert_contains "and with programs that start programs on it" "$((31 + osb_c)) files" "$osb_build"
 
+# With one that makes random system calls, for the machine of osb_storm.
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustorm.omg; } > "$OSB_W/ustorm.omg"
+"$OMG_NATIVE" --build --raw "$OSB_W/ustorm.omg" "$OSB_W/ustorm" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustorm=bin/ustorm" "$OSB_W/storm" 2>&1)
+assert_contains "and with random system calls on it" "17 files" "$osb_build"
+
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/uinit.omg" "$OSB_W/uinit" >/dev/null 2>&1
@@ -511,6 +517,33 @@ osb_programs() {
         "kill $(sed -n 's/^\[TERM\] \([0-9]*\) *R[DU][YN][/0-9]* .* ubad\r*$/\1/p' "$OSB_LOG" | tail -n 1)" \
         'ended, exit code 137$'
     osb_stop
+}
+
+# Random system calls, from a user and then from root. The first two rounds are for
+# what the kernel sets up once. The machine keeps its disk.
+osb_storm() {
+    osb_start storm "$OSB_W/storm.img" -cpu max "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_type "ustorm 1 2"
+    osb_wait '^\[TERM\] storm over$'
+    sleep 1
+    osb_type "mem"
+    osb_wait '^\[TERM\] Kernel Heap'
+    osb_expect "a user makes 80,000 random system calls" "ustorm 100 40" '^\[TERM\] storm over$' 2
+    osb_expect "and root as many" "ustorm 5000 40 root" '^\[TERM\] storm over$' 3
+    sleep 1
+    osb_type "mem"
+    osb_wait '^\[TERM\] Kernel Heap' 2
+    osb_type "ps"
+    osb_expect "the machine still works" "eval emit 6*7" '^\[TERM\] 42$'
+    osb_type "shutdown"
+    if osb_gone; then
+        printf 'ok\tand switches itself off\n'
+    else
+        printf 'no\tand switches itself off\n'
+        osb_stop
+    fi
 }
 
 # QEMU puts 3 of 4 GiB below the 4 GiB line and one above. The program uses 1.25
@@ -938,6 +971,19 @@ assert_eq "the kernel's log works as on Linux" "$(cat tests/fixtures/os/ukmsg.ex
 osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
 assert_eq "all of their memory comes back" "2" "$(grep -c . <<< "$osb_mem")"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+}
+
+# === Random system calls ====================================================
+osb_part_storm() {
+section "OMG-OS: random system calls"
+osb_storm > "$OSB_W/storm.res"
+osb_log="$OSB_W/storm.log"
+osb_report storm 4
+osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sed 's/ ([0-9]* allocs)//' | sort -u)
+assert_eq "all of their memory comes back" "2" "$(grep -c . <<< "$osb_mem")"
+assert_eq "none of them is left" "" "$(osb_shown ps | grep ustorm | grep -v DEAD)"
+assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+assert_contains "and nothing is wrong on the disk" ", 0 problems" "$("$OSB_W/image" check "$OSB_W/storm.img" 2>&1)"
 }
 
 # === Screen, keyboard and mouse as files ====================================
@@ -2596,7 +2642,7 @@ assert_contains "the system still has no problems" "0 problems" "$("$osb_d/locke
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
