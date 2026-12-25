@@ -1,0 +1,1007 @@
+;;;omg
+
+# tools/make/build.omg: making what is older than what it is made from
+#
+#   build.goals(mk, ["all"])           # returns 0, 1 (only -q) or 2
+#
+# All files are walked through from the goals down, and what needs a recipe
+# gets its job started. While jobs run, the walk ends early; when one of
+# them has ended it is done once more, until everything is finished.
+
+import "std/list" as list
+import "std/str" as str
+import "../lib/signals.omg" as signals
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/run.omg" as run
+import "rules.omg" as rules
+import "share.omg" as share
+import "vars.omg" as vars
+
+alloc NEW := 1 << 60                 # the time of a file that would just have been made
+alloc FINE := 0
+alloc ASKED := 1                      # -q, and there is something to do
+alloc BAD := 2
+
+proc goals(mk, names) {
+    alloc todo := [{file: rules.known(mk, name), did: false} for name in names]
+    if not mk.makefiles_only { for one in todo { alloc f := one.file  f.wanted := true } }
+    alloc status := FINE
+    loop length(todo) > 0 {
+        mk.round += 1
+        if length(mk.jobs) > 0 { reap(mk, true) }
+        alloc left := []
+        alloc end := false
+        for one in todo {
+            alloc f := one.file
+            if end {
+                append(left, one)
+                continue
+            }
+            alloc before := mk.started
+            mk.goal := f.name
+            time_of(mk, f)
+            f := rules.present(f)
+            one.file := f
+            alloc bad := update(mk, f, 0)
+            if mk.started > before { one.did := true }
+            alloc now := f.state
+            if bad > status { status := bad }
+            if now == 3 or bad != FINE {
+                if f.bad == FINE and bad == FINE and not one.did and not mk.silent and not mk.asking and not mk.makefiles_only {
+                    cmd.line(f"{mk.me}: " + (f.phony or no_recipe(f) ? f"Nothing to be done for '{f.path}'." : f"'{f.path}' is up to date."))
+                }
+                if bad != FINE and not persists(mk) and not mk.asking { end := true }
+            } else { append(left, one) }
+        }
+        if end { return status }
+        # nothing runs and nothing is left to start: they wait for a circle
+        if length(left) == length(todo) and length(mk.jobs) == 0 { mk.idle += 1 } else { mk.idle := 0 }
+        if mk.idle > 2 { vars.fatal(mk, f"cannot go on with '{left[0].file.name}'") }
+        todo := left
+    }
+    return status
+}
+
+proc persists(mk) { return mk.keep_going or mk.makefiles_only }
+
+proc no_recipe(f) {
+    if f.double != none {
+        for one in f.double { if one.recipe != none { return false } }
+        return true
+    }
+    return f.recipe == none
+}
+
+# === times ==================================================================
+
+# When a file was changed, or -1. A VPATH may have it somewhere else.
+proc time_of(mk, f) {
+    f := rules.present(f.of ?? f)
+    if f.time != none { return f.time }
+    alloc about := file_info(f.path, true)
+    if about == none and f.path == f.name and not f.local {
+        alloc path := rules.elsewhere(mk, f.name)
+        if path != none {
+            if has_key(mk.files, path) and same_kind(f, mk.files[path]) { return time_of(mk, one_file(mk, f, mk.files[path])) }
+            f.path := path
+            about := file_info(path, true)
+            alloc plain := rules.trimmed(path)
+            if has_key(mk.new, plain) { f.time := NEW } elif has_key(mk.old, plain) { f.time := 0 }
+            if f.time != none { return f.time }
+            if in_gpath(mk, f) {
+                # it has that name from now on
+                f.name := path
+                mk.files[path] := f
+            }
+        }
+    }
+    f.time := about == none ? -1 : about.mtime
+    if mk.check_links { f.time := newest_link(f.path, f.time) }
+    # said to be on the way, but there before make came: not to be removed
+    if about != none and f.state == 0 and f.between and not f.searched { f.between := false }
+    if f.time > mk.now and f.time != NEW {
+        mk.now := time_ms()
+        if f.time > mk.now + 1000 {
+            mk.skewed := true
+            vars.warning(at_nothing(mk), f"Warning: File '{f.path}' has modification time {(f.time - mk.now) // 1000} s in the future")
+        }
+    }
+    return f.time
+}
+
+# With -L a link counts as well as what it leads to.
+proc newest_link(path, time) {
+    for _ in 0..40 {
+        alloc about := file_info(path, false)
+        if about == none { break }
+        if about.kind != "link" { break }
+        if about.mtime > time { time := about.mtime }
+        alloc to := link_target(path)
+        path := to[0] == "/" ? to : vars.folder(path) + to
+    }
+    return time
+}
+
+proc same_kind(f, other) { return f.double == none and other.double == none and f.of == none }
+
+# A VPATH leads from one name to another that the makefile has too: from now
+# on both are the second one, with all that is said of either.
+proc one_file(mk, f, other) {
+    f.renamed := other
+    if f.recipe != none {
+        if other.recipe != none and other.recipe != f.recipe {
+            mk.at := [f.recipe.file, f.recipe.line]
+            vars.warning(mk, f"Recipe was specified for file '{f.name}' at {other.recipe.file}:{other.recipe.line},")
+            vars.warning(mk, f"but '{f.name}' is now considered the same file as '{other.name}'.")
+            vars.warning(mk, f"Recipe for '{other.name}' will be ignored in favor of the one for '{f.name}'.")
+            mk.at := none
+        }
+        other.recipe := f.recipe
+        other.stem := f.stem ?? other.stem
+    }
+    other.deps := [*other.deps, *f.deps]
+    other.target := other.target or f.target
+    other.phony := other.phony or f.phony
+    other.precious := other.precious or f.precious
+    other.wanted := other.wanted or f.wanted
+    if f.vars != none {
+        if other.vars == none { other.vars := {} }
+        for name in dict_keys(f.vars) { other.vars[name] := f.vars[name] }
+        other.patterns := none
+    }
+    return other
+}
+
+proc at_nothing(mk) {
+    mk.at := none
+    return mk
+}
+
+# The files of -W: as if they had just been changed
+proc these_are_new(mk) {
+    for name in dict_keys(mk.new) {
+        alloc f := rules.file_of(mk, name)
+        f.time := NEW
+    }
+}
+
+# === the walk ===============================================================
+
+proc update(mk, f, depth) {
+    if f.state == 3 and f.unsaid and not f.quiet { complain(mk, f) }
+    if f.round == mk.round { return f.state == 3 ? f.bad : FINE }
+    f.round := mk.round
+    if f.double == none { return update_one(mk, f, depth) }
+    if f.state == 3 { return f.bad }
+    alloc status := FINE
+    # each of its rules goes by the time that it had before the first one ran
+    if f.at_first == none { f.at_first := time_of(mk, f) }
+    for one in f.double {
+        one.up := f.up
+        alloc bad := update_one(mk, one, depth)
+        f.state := one.state
+        if bad != FINE and not persists(mk) {
+            f.bad := bad
+            f.state := 3
+            return bad
+        }
+        # the next rule waits for this one
+        if one.state == 1 or one.state == 2 { return FINE }
+        if bad > status { status := bad }
+    }
+    f.state := 3
+    f.bad := status
+    return status
+}
+
+# It is made for this one now, and gets its variables. For a makefile that
+# need not be there, it need not be there either.
+proc belongs(mk, g, f) {
+    g.up := f
+    if mk.makefiles_only { g.quiet := rules.root_of(f).quiet }
+}
+
+proc is_running(f) { return f.state == 1 or f.state == 2 }
+
+proc expand_later(mk, f) {
+    if not list.any(f.deps, proc(one) { return one.later != none }) { return none }
+    alloc out := []
+    for i, one in f.deps {
+        if one.later == none {
+            append(out, one)
+            continue
+        }
+        alloc scope := {vars: rules.automatic(mk, f, [one for one in [*out, *f.deps[i + 1:]] if one.later == none]), up: rules.scope_of(mk, f), target: false}
+        if one.stem != none { scope.vars["*"] := vars.record(one.stem, true, "automatic") }
+        for k, part in rules.two_kinds(vars.expand(mk, one.later, scope)) {
+            for name in rules.names_of(part) {
+                rules.known(mk, name)
+                append(out, rules.new_dep(name, one.order or k == 1))
+            }
+        }
+    }
+    f.deps := out
+}
+
+proc look_for_rule(mk, f) {
+    expand_later(mk, f)
+    if not rules.root_of(f).phony and f.recipe == none and not f.searched {
+        f.searched := true
+        rules.find(mk, f)
+    }
+    if f.recipe == none and not f.target and mk.usual != none { f.recipe := mk.usual }
+}
+
+proc update_one(mk, f, depth) {
+    if f.state == 3 { return f.bad }
+    if f.state == 2 { return FINE }
+    alloc root := rules.root_of(f)
+    alloc mine := f.of == none ? time_of(mk, f) : root.at_first
+    if f.renamed != none { return update(mk, rules.present(f), depth) }
+    f.busy := true
+    root.busy := true
+    alloc missing := mine == -1
+    alloc must := missing
+    look_for_rule(mk, f)
+
+    # everything it is made from, but not yet what is only on the way
+    alloc status := FINE
+    alloc running := false
+    alloc keep := []
+    alloc others := []
+    if f.of == none { for name in f.also { for d in rules.file_of(mk, name).deps { append(others, d) } } }
+    alloc mine_too := length(f.deps)
+    for i, d in [*f.deps, *others] {
+        alloc g := rules.file_of(mk, d.name)
+        if g.busy {
+            if i < mine_too { circle(mk, f, g) }
+            continue
+        }
+        if i < mine_too { append(keep, d) }
+        if status != FINE and not persists(mk) { continue }
+        alloc was := time_of(mk, g)
+        g := rules.present(g)
+        if g.busy { continue }
+        belongs(mk, g, f)
+        alloc maybe := {must: must}
+        alloc bad := check(mk, g, depth + 1, mine, maybe)
+        if bad > status { status := bad }
+        if not d.order { must := maybe.must }
+        if is_running(g) { running := true } elif not has_key(f.changed, d.name) { if time_of(mk, g) != was or was == -1 { f.changed[d.name] := true } }
+    }
+    f.deps := keep
+
+    # it has to be made, so what is on the way has to be there too
+    if (must or mk.always) and (status == FINE or persists(mk)) {
+        for d in f.deps {
+            alloc g := rules.file_of(mk, d.name)
+            if not g.between { continue }
+            alloc was := time_of(mk, g)
+            g := rules.present(g)
+            belongs(mk, g, f)
+            alloc bad := update(mk, g, depth + 1)
+            if bad > status { status := bad }
+            if is_running(g) { running := true } elif time_of(mk, g) != was { f.changed[d.name] := true }
+            if status != FINE and not persists(mk) { break }
+        }
+    }
+    f.busy := false
+    root.busy := false
+    if running {
+        f.state := 1
+        return FINE
+    }
+    if status != FINE {
+        f.bad := status
+        finished(mk, f, false)
+        if depth == 0 and persists(mk) and not mk.dry and not mk.asking and not mk.makefiles_only { say_error(mk, f"Target '{f.name}' not remade because of errors.") }
+        return status
+    }
+    f.state := 0
+    alloc changed := false
+    f.newer := []
+    for d in f.deps {
+        if d.order or d.hidden { continue }
+        alloc g := rules.file_of(mk, d.name)
+        if has_key(f.changed, d.name) { changed := true }
+        if missing or mk.always or has_key(f.changed, d.name) or time_of(mk, g) > mine { append(f.newer, d.name) }
+    }
+    if f.of != none and length(f.deps) == 0 { must := true } elif not missing and f.target and not changed and f.recipe == none and not mk.always { must := false } elif not must and f.recipe != none and mk.always { must := true }
+    if not must {
+        finished(mk, f, false)
+        return f.bad
+    }
+    # made anew it lies where its name says
+    if root.path != root.name {
+        if not in_gpath(mk, root) {
+            root.path := root.name
+            root.local := true
+        }
+    }
+    make(mk, f)
+    return f.state == 3 ? f.bad : FINE
+}
+
+proc in_gpath(mk, f) {
+    alloc given := vars.whole(mk, "GPATH")
+    if given == none { return false }
+    for word in vars.words(vars.value(mk, "GPATH", none)) { for dir in str.split(word, ":") { if vars.under(dir, f.name) == f.path { return true } } }
+    return false
+}
+
+proc circle(mk, f, g) { say_error(mk, f"Circular {f.name} <- {g.name} dependency dropped.") }
+
+proc say_error(mk, text) {
+    if mk.speaker != none and mk.speaker.output != none { return add_to(mk.speaker.output.err, f"{mk.me}: {text}\n") }
+    cmd.flush()
+    cmd.to_stderr(f"{mk.me}: {text}\n")
+}
+
+# Brings a prerequisite up to date and finds out whether it is newer than
+# `mine`. What is only on the way to something is not made for that.
+proc check(mk, f, depth, mine, maybe) {
+    if f.phony or not f.between {
+        alloc status := update(mk, f, depth)
+        alloc time := time_of(mk, f)
+        if time == -1 or time > mine { maybe.must := true }
+        return status
+    }
+    # of several rules with :: the first one counts here
+    alloc rule := f.double == none ? f : f.double[0]
+    look_for_rule(mk, rule)
+    alloc time := time_of(mk, f)
+    if f.renamed != none { return check(mk, rules.present(f), depth, mine, maybe) }
+    if time != -1 and time > mine {
+        maybe.must := true
+        return FINE
+    }
+    if f.state == 3 { return f.bad }
+    if f.state == 2 { return FINE }
+    alloc status := FINE
+    alloc running := false
+    alloc keep := []
+    f.busy := true
+    for d in rule.deps {
+        alloc g := rules.file_of(mk, d.name)
+        if g.busy {
+            circle(mk, f, g)
+            continue
+        }
+        append(keep, d)
+        if status != FINE and not persists(mk) { continue }
+        belongs(mk, g, f)
+        alloc here := {must: maybe.must}
+        # its time is not asked for here: that would make a file that is on
+        # the way an ordinary one when it is there
+        alloc bad := check(mk, g, depth + 1, mine, here)
+        g := rules.present(g)
+        if bad > status { status := bad }
+        if not d.order { maybe.must := here.must }
+        if is_running(g) { running := true }
+    }
+    f.busy := false
+    rule.deps := keep
+    if running { f.state := 1 } elif f.state == 1 { f.state := 0 }
+    return status
+}
+
+# === making one file ========================================================
+
+proc make(mk, f) {
+    if f.recipe == none {
+        # one that has a rule without a recipe counts as made
+        if not f.phony and not f.target {
+            if not rules.root_of(f).quiet { no_rule(mk, f) }
+            f.bad := BAD
+        }
+        return finished(mk, f, true)
+    }
+    if mk.touching and not recursive(f.recipe) { return finished(mk, f, true) }
+    if is_empty_recipe(f.recipe) { return finished(mk, f, true) }
+    new_job(mk, f)
+}
+
+# It could not be made for a makefile that need not be there, so nobody was
+# told. Now it is wanted for something else.
+proc complain(mk, f) {
+    f.unsaid := false
+    for d in f.deps {
+        alloc g := rules.file_of(mk, d.name)
+        if g.state == 3 and g.bad == BAD and g.unsaid {
+            g.up := f
+            return complain(mk, g)
+        }
+    }
+    if f.recipe == none { no_rule(mk, f) }
+}
+
+proc no_rule(mk, f) {
+    alloc text := f"No rule to make target '{f.name}'" + (f.up == none ? "" : f", needed by '{f.up.name}'")
+    say_missing(mk)
+    if mk.keep_going { return say_error(mk, f"*** {text}.") }
+    vars.fatal(at_nothing(mk), text)
+}
+
+# An included file that is not there is only said when it cannot be made.
+proc say_missing(mk) {
+    if not has_key(mk.missing, mk.goal) { return none }
+    alloc at := mk.missing[mk.goal]
+    cmd.flush()
+    cmd.to_stderr((at == none ? f"{mk.me}: " : f"{at[0]}:{at[1]}: ") + f"{mk.goal}: No such file or directory\n")
+}
+
+proc is_empty_recipe(recipe) {
+    for [line, _] in recipe.lines { for c in line { if not (vars.is_blank(c) or c == "-" or c == "@" or c == "+") { return false } } }
+    return true
+}
+
+proc recursive(recipe) {
+    for [line, _] in recipe.lines { if is_recursive(line) { return true } }
+    return false
+}
+
+proc all_recursive(recipe) {
+    for [line, _] in recipe.lines { if not is_recursive(line) { return false } }
+    return true
+}
+
+proc is_recursive(line) {
+    if str_find(line, "$(MAKE)") >= 0 or str_find(line, "${MAKE}") >= 0 { return true }
+    for c in line { if c == "+" { return true } elif c != "-" and c != "@" and not vars.is_blank(c) { return false } }
+    return false
+}
+
+# Nothing more happens to this file. `must`: it was too old.
+proc finished(mk, f, must) {
+    alloc ran := f.state == 2
+    alloc root := rules.root_of(f)
+    f.state := 3
+    f.unsaid := f.bad == BAD and root.quiet
+    if mk.touching and must and f.bad == FINE and f.recipe != none and not root.phony and not all_recursive(f.recipe) { touch(mk, root) }
+    if ran and not root.phony {
+        # with -n nothing has happened, but it would have
+        root.time := (mk.dry or mk.asking) and not f.all_run ? NEW : none
+    }
+    if ran {
+        for one in f.group {
+            alloc whole := rules.root_of(one)
+            one.state := 3
+            one.bad := f.bad
+            if not whole.phony { whole.time := root.time }
+        }
+    }
+    if f.of == none {
+        for name in f.also {
+            alloc other := rules.file_of(mk, name)
+            if ran {
+                other.state := 3
+                other.bad := f.bad
+                other.target := true
+                if not other.phony { other.time := (mk.dry or mk.asking) and not f.all_run ? NEW : none }
+            }
+        }
+    }
+}
+
+proc touch(mk, f) {
+    if not mk.silent { cmd.line(f"touch {f.name}") }
+    mk.started += 1
+    if mk.dry {
+        f.time := NEW
+        return none
+    }
+    try {
+        if file_info(f.name, true) == none { file_close(file_open(f.name, "ab")) }
+        file_set_mtime(f.name, time_ms())
+    } except e {
+        say_error(mk, f"touch: {f.name}: {cmd.why(e)}")
+        f.bad := BAD
+    }
+    f.time := none
+}
+
+# === variables of a recipe ==================================================
+
+# What programs get to know: changes to the environment of make itself.
+proc environment(mk, scope) {
+    alloc out := {}
+    for name in dict_keys(mk.vars) { say_variable(mk, out, name, scope) }
+    alloc at := scope
+    loop at != none {
+        for name in dict_keys(at.vars) { if at.vars[name].origin != "automatic" { say_variable(mk, out, name, scope) } }
+        at := at.up
+    }
+    for name in mk.inherited { if not has_key(out, name) { out[name] := none } }
+    out["MAKELEVEL"] := f"{mk.level + 1}"
+    out["MAKEFLAGS"] := mk.flags_for_children()
+    # the one of recipes is not the one that somebody types at
+    alloc shell := vars.lookup(mk, "SHELL", scope)
+    if shell != none { if shell[0].export != true { out["SHELL"] := env_get("SHELL") } }
+    return out
+}
+
+proc say_variable(mk, out, name, scope) {
+    if has_key(out, name) { return none }
+    alloc [v, at] := vars.lookup(mk, name, scope) ?? [none, none]
+    if v == none { return none }
+    alloc everywhere := vars.whole(mk, name)
+    alloc export := v.export ?? (everywhere == none ? none : everywhere.export)
+    if export == false { return none }
+    if export == none {
+        if v.origin == "default" or v.origin == "automatic" { return none }
+        if not (mk.export_all or v.origin == "command line") or not is_plain(name) { return none }
+    }
+    if name == "" or str_find(name, "=") >= 0 { return none }
+    out[name] := v.origin == "environment" or str_find(v.text, "$") < 0 and not v.more ? v.text : vars.value(mk, name, scope)
+}
+
+proc is_plain(name) {
+    for i, c in name { if not (c == "_" or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (i > 0 and c >= "0" and c <= "9")) { return false } }
+    return name != ""
+}
+
+# === jobs ===================================================================
+
+# The lines of a recipe with where they are, cut where they are one command
+# each, but not yet expanded.
+proc commands_of(recipe) {
+    alloc out := []
+    for i, [text, line] in recipe.lines {
+        # the text of a `define` can have several
+        alloc from := 0
+        alloc at := str_find(text, "\n")
+        loop at >= 0 {
+            alloc n := at
+            loop n > from and text[n - 1] == "\\" { n -= 1 }
+            if (at - n) % 2 == 0 {
+                append(out, [text[from:at], line])
+                from := at + 1
+            }
+            at := str_find(text, "\n", at + 1)
+        }
+        append(out, [text[from:], line])
+    }
+    return out
+}
+
+# In $(...) a backslash at the end of a line is a blank, as anywhere else in
+# a makefile. Outside it is for the shell.
+proc joined_inside(text) {
+    if str_find(text, "\\\n") < 0 or str_find(text, "$") < 0 { return text }
+    alloc out := []
+    alloc from := 0
+    alloc at := str_find(text, "$")
+    loop at >= 0 {
+        alloc c := text[at + 1:at + 2]
+        alloc next := at + 2
+        if c == "(" or c == "{" {
+            alloc end := vars.closing(text, at + 1)
+            if end < 0 { break }
+            append(out, text[from:at])
+            alloc inner := text[at:end + 1]
+            loop true {
+                alloc k := str_find(inner, "\\\n")
+                if k < 0 { break }
+                alloc n := k + 2
+                loop n < length(inner) and vars.is_blank(inner[n]) { n += 1 }
+                alloc b := k
+                loop b > 0 and vars.is_blank(inner[b - 1]) { b -= 1 }
+                inner := inner[:b] + " " + inner[n:]
+            }
+            append(out, inner)
+            from := end + 1
+            next := from
+        }
+        at := next < length(text) ? str_find(text, "$", next) : -1
+    }
+    append(out, text[from:])
+    return list_join(out, "")
+}
+
+# {silent, careless, always, text}: what the signs before a command say
+proc signs_of(line) {
+    alloc out := {silent: false, careless: false, always: false, text: line}
+    alloc i := 0
+    loop i < length(line) {
+        match line[i] {
+            case "@" { out.silent := true }
+            case "-" { out.careless := true }
+            case "+" { out.always := true }
+            case " ", "\t" { }
+            else { break }
+        }
+        i += 1
+    }
+    out.text := line[i:]
+    return out
+}
+
+proc new_job(mk, f) {
+    alloc root := rules.root_of(f)
+    f.state := 2
+    root.before := time_of(mk, f)
+    root.made := true
+    # what the same recipe makes is on its way too
+    if f.of == none { for name in f.also { alloc other := rules.file_of(mk, name)  other.state := 2 } } else { for one in f.group { one.state := 2 } }
+    alloc scope := {vars: rules.automatic(mk, f, f.deps), up: rules.scope_of(mk, f), target: false}
+    alloc lines := []
+    alloc was := mk.at
+    for [text, line] in commands_of(f.recipe) {
+        mk.at := [f.recipe.file, line]
+        alloc signs := signs_of(text)
+        signs.always := signs.always or is_recursive(text)
+        for one in commands_of({lines: [[vars.expand(mk, joined_inside(text), scope), line]]}) {
+            alloc own := signs_of(one[0])
+            append(lines, {
+                text: own.text, written: one[0], line: line, silent: signs.silent or own.silent,
+                careless: signs.careless or own.careless, always: signs.always or own.always
+            })
+        }
+    }
+    mk.at := was
+    f.all_run := list.all(lines, proc(one) { return one.always })
+    alloc shell := shell_of(mk, scope)
+    if mk.one_shell { lines := together(lines, shell[0]) }
+    alloc job := {
+        file: f, lines: lines, next: 0, p: none, scope: scope, env: none, now: none,
+        shell: shell, flags: quoted_words(vars.value(mk, ".SHELLFLAGS", scope)),
+        input: false, output: none, since: time_ms()
+    }
+    if mk.gathers != "none" and not mk.dry and not mk.asking { job.output := gather(mk) }
+    loop not room(mk) { reap(mk, true) }
+    if mk.stopping { return none }
+    if mk.tracing {
+        alloc place := f"{f.recipe.file}" + (f.recipe.line == 0 ? "" : f":{f.recipe.line}")
+        alloc newer := scope.vars["?"].text
+        cmd.line(newer == "" ? f"{place}: target '{root.name}' does not exist" : f"{place}: update target '{root.name}' due to: {newer}")
+    }
+    next_line(mk, job)
+    if mk.places == 1 or mk.one_at_a_time { loop f.state == 2 and length(mk.jobs) > 0 { reap(mk, true) } }
+}
+
+proc shell_of(mk, scope) {
+    alloc shell := quoted_words(vars.value(mk, "SHELL", scope))
+    return length(shell) == 0 ? ["/bin/sh"] : shell
+}
+
+# Words, where '...', "..." and a backslash work as in a shell
+proc quoted_words(text) {
+    if str_find(text, "'") < 0 and str_find(text, "\"") < 0 and str_find(text, "\\") < 0 { return vars.words(text) }
+    alloc out := []
+    alloc word := none
+    alloc quote := ""
+    alloc i := 0
+    loop i < length(text) {
+        alloc c := text[i]
+        i += 1
+        if quote == "" and vars.is_blank(c) {
+            if word != none { append(out, word) }
+            word := none
+            continue
+        }
+        word := word ?? ""
+        if c == quote { quote := "" } elif quote == "" and (c == "'" or c == "\"") { quote := c } elif c == "\\" and quote != "'" and i < length(text) {
+            word := word + text[i]
+            i += 1
+        } else { word := word + c }
+    }
+    if word != none { append(out, word) }
+    return out
+}
+
+# Whether one more job may start
+proc room(mk) {
+    alloc n := length(mk.jobs)
+    if n == 0 { return true }
+    if mk.highest_load > 0 and load(mk) >= mk.highest_load { return false }
+    if mk.guest != none {
+        # one place is its own, the others are the first make's
+        if not share.look(mk.guest) {
+            tcp_close(mk.guest.handle)
+            mk.guest := none
+            mk.places := 1
+            return false
+        }
+        if mk.guest.has >= n { return true }
+        share.ask(mk.guest, n)
+        return false
+    }
+    if mk.places == 0 { return true }
+    if mk.server == none { return n < mk.places }
+    share.serve(mk.server, n)
+    return share.free(mk.server, n) > 0
+}
+
+# How busy the machine is, with the jobs of the last second, which the
+# kernel has not counted yet
+proc load(mk) {
+    alloc said := 0.0
+    try { said := float(vars.first_word(read_file("/proc/loadavg"))) } except { }
+    alloc now := time_ms()
+    for job in mk.jobs { if now - job.since < 1000 { said += 1.0 } }
+    return said
+}
+
+# === output that is gathered (-O) ===========================================
+
+# Files for what a job writes, so that it can be shown in one piece. When
+# both outputs lead to the same place it is one file, and all stays in order.
+proc gather(mk) {
+    alloc dir := env_get("TMPDIR") ?? "/tmp"
+    if not is_dir(dir) { dir := "/tmp" }
+    mk.gathered += 1
+    alloc name := f"{dir}/make-{getpid()}-{mk.gathered}-"
+    for b in random_bytes(8) { name := name + f"{b + 256}" }
+    alloc one := {out: name + "o", err: name + "o"}
+    alloc a := cmd.info("/dev/fd/1", true)
+    alloc b := cmd.info("/dev/fd/2", true)
+    if a == none or b == none or a.dev != b.dev or a.inode != b.inode { one.err := name + "e" }
+    return one
+}
+
+proc add_to(path, text) {
+    alloc h := file_open(path, "ab")
+    try { cmd.write_all(h, string_bytes(text)) } finally { file_close(h) }
+}
+
+proc show_gathered(mk, job) {
+    alloc said := false
+    for path in job.output.out == job.output.err ? [job.output.out] : [job.output.out, job.output.err] {
+        alloc about := file_info(path, false)
+        if about == none { continue }
+        if about.size > 0 {
+            if given_dir(mk) and not said { cmd.line(f"{mk.me}: Entering directory '{current_dir}'") }
+            said := true
+            alloc h := file_open(path, "rb")
+            loop true {
+                alloc piece := file_read(h, 65536)
+                if length(piece) == 0 { break }
+                if path == job.output.out { cmd.put(piece) } else {
+                    cmd.flush()
+                    cmd.to_stderr(bytes_to_string(piece))
+                }
+            }
+            file_close(h)
+        }
+        file_remove(path)
+    }
+    if said and given_dir(mk) { cmd.line(f"{mk.me}: Leaving directory '{current_dir}'") }
+    cmd.flush()
+}
+
+proc given_dir(mk) { return mk.entered and mk.gathers != "recurse" }
+
+# Shells for which a line with only a colon need not be started
+proc knows_colon(job) {
+    return job.shell[-1][length(vars.folder(job.shell[-1])):] in SHELLS and (job.flags == ["-c"] or job.flags == ["-ec"] or job.flags == ["-e", "-c"])
+}
+
+alloc SHELLS := ["sh", "bash", "dash", "ksh", "rksh", "zsh", "ash"]
+
+# .ONESHELL: the signs of the first line count for all. Those of the others
+# are gone when a shell gets it; in another language they may mean something.
+proc together(lines, shell) {
+    if length(lines) == 0 { return lines }
+    alloc one := lines[0]
+    alloc known := shell[length(vars.folder(shell)):] in SHELLS
+    one.text := list_join([i == 0 or known ? each.text : each.written for i, each in lines], "\n")
+    return [one]
+}
+
+alloc SPECIAL := "#;\"*?[]&|<>(){}$`^~!'\\\n="
+alloc OF_SHELL := [
+    ".", ":", "alias", "bg", "break", "case", "cd", "command", "continue", "eval", "exec", "exit", "export", "fc", "fg",
+    "for", "getopts", "hash", "if", "jobs", "read", "readonly", "return", "set", "shift", "test", "times", "trap",
+    "type", "ulimit", "umask", "unalias", "unset", "wait", "while", "until", "local", "echo", "printf", "true", "false", "["
+]
+
+# The words of a command that needs no shell, or none
+proc simple(text) {
+    for c in text { if str_find(SPECIAL, c) >= 0 { return none } }
+    alloc words := vars.words(text)
+    return length(words) == 0 or words[0] in OF_SHELL ? none : words
+}
+
+# Starts the next line of a job that has something to run. Without one the
+# job is done.
+proc next_line(mk, job) {
+    alloc f := job.file
+    loop job.next < length(job.lines) {
+        alloc one := job.lines[job.next]
+        job.next += 1
+        if vars.trim(one.text) == "" or (one.text[0] == "\\" and vars.trim(str.replace_all(one.text, "\\\n", " ")) == "") { continue }
+        # what is only touched is not made, but makes in it are asked too
+        if mk.touching and not one.always { continue }
+        alloc silent := one.silent or mk.silent or mk.all_silent or has_key(mk.silent_for, f.name)
+        if mk.asking and not one.always {
+            f.bad := ASKED
+            # lines with a + have run, so it is only half made
+            if job.now != none { remove_half(mk, f) }
+            return ended(mk, job)
+        }
+        if mk.dry or mk.tracing or not silent {
+            if job.output == none { cmd.line(one.text) } else { add_to(job.output.out, one.text + "\n") }
+        }
+        mk.started += 1
+        if mk.dry and not one.always { continue }
+        if one.text == ":" and knows_colon(job) { continue }
+        job.now := one
+        start(mk, job, one)
+        if job.p != none { return none }
+        # it did not start
+        if failed(mk, job, 127, none) { return none }
+    }
+    ended(mk, job)
+}
+
+proc start(mk, job, one) {
+    if job.env == none { job.env := environment(mk, job.scope) }
+    if not mk.counting {
+        mk.counting := true
+        run.count()
+    }
+    job.input := not list.any(mk.jobs, proc(other) { return other.input })
+    alloc how := {env: job.env, dir: current_dir}
+    if not job.input { how.stdin := "null" }
+    alloc words := usual_shell(job.shell, job.flags) ? simple(one.text) : none
+    if job.output != none {
+        # makes in it gather their output themselves
+        if one.always and mk.gathers != "recurse" { show_gathered(mk, job) } else {
+            how.stdout := ">>" + job.output.out
+            how.stderr := job.output.out == job.output.err ? "stdout" : ">>" + job.output.err
+        }
+    }
+    cmd.flush()
+    job.p := none
+    alloc begun := run_one(words, [*job.shell, *job.flags, one.text], how)
+    if begun.p == none {
+        mk.speaker := job
+        say_error(mk, begun.why)
+        mk.speaker := none
+        return none
+    }
+    job.p := begun.p
+    append(mk.jobs, job)
+}
+
+proc usual_shell(shell, flags) { return shell == ["/bin/sh"] and (flags == ["-c"] or flags == ["-ec"]) }
+
+# Starts a command by itself where that is possible, and else in a shell.
+# What is no program for the kernel may still be a script for the shell.
+# Returns {p, why}, one of them none.
+proc run_one(words, in_shell, how) {
+    if words != none {
+        try { return {p: process_start(words, how), why: none} } except e {
+            if cmd.errno(e) != 8 { return {p: none, why: f"{words[0]}: {cmd.why(e)}"} }
+        }
+    }
+    try { return {p: process_start(in_shell, how), why: none} } except e { return {p: none, why: f"{in_shell[0]}: {cmd.why(e)}"} }
+}
+
+proc place(job) { return f"[{job.file.recipe.file}{job.now.line == 0 ? "" : f":{job.now.line}"}: {job.file.name}]" }
+
+# A line has failed. True when that is the end of its job.
+proc failed(mk, job, code, signal) {
+    alloc f := job.file
+    mk.speaker := job
+    alloc careless := job.now.careless or mk.ignoring or has_key(mk.ignored_for, f.name)
+    if mk.asking and job.now.always and code == ASKED and signal == none and not careless {
+        # a make in it has found something to do
+        f.bad := ASKED
+        ended(mk, job)
+        return true
+    }
+    alloc what := signal == none ? f"Error {code}" : (has_key(SAID, signal) ? SAID[signal] : signal)
+    alloc quiet := mk.makefiles_only and rules.root_of(f).quiet
+    if mk.makefiles_only and not careless and not quiet { say_missing(mk) }
+    if not (careless ? mk.silent : quiet) { say_error(mk, (careless ? "" : "*** ") + f"{place(job)} {what}" + (careless ? " (ignored)" : "")) }
+    mk.speaker := none
+    if careless { return false }
+    f.bad := BAD
+    if mk.delete_bad or signal != none { remove_half(mk, f) }
+    ended(mk, job)
+    if not persists(mk) or (mk.makefiles_only and not quiet and not mk.keep_going) { mk.stopping := true }
+    return true
+}
+
+alloc SAID := {
+    "HUP": "Hangup", "INT": "Interrupt", "QUIT": "Quit", "ILL": "Illegal instruction", "TRAP": "Trace/breakpoint trap",
+    "ABRT": "Aborted", "BUS": "Bus error", "FPE": "Floating point exception", "KILL": "Killed", "USR1": "User defined signal 1",
+    "SEGV": "Segmentation fault", "USR2": "User defined signal 2", "PIPE": "Broken pipe", "ALRM": "Alarm clock", "TERM": "Terminated"
+}
+
+# What a recipe has begun to write and did not finish must not look new.
+proc remove_half(mk, f) {
+    for name in [rules.root_of(f).path, *f.also] {
+        alloc g := rules.file_of(mk, name)
+        if g.phony or g.precious { continue }
+        alloc about := file_info(name, true)
+        if about == none or about.kind != "file" { continue }
+        if g.before == about.mtime { continue }
+        say_error(mk, f"*** Deleting file '{name}'")
+        try { file_remove(name) } except e { say_error(mk, f"unlink: {name}: {cmd.why(e)}") }
+        g.time := none
+    }
+}
+
+proc ended(mk, job) {
+    job.lines := []
+    if job.output != none { show_gathered(mk, job) }
+    finished(mk, job.file, true)
+}
+
+# Looks which jobs have ended, and waits for one when `wait` is true.
+proc reap(mk, wait) {
+    loop true {
+        alloc some := false
+        for job in [*mk.jobs] {
+            alloc e := process_event(job.p.process, 0)
+            if e == none or not (e.what == "ended" or e.what == "killed") { continue }
+            some := true
+            mk.jobs := [one for one in mk.jobs if one.p.pid != job.p.pid]
+            alloc well := e.what == "ended" and e.code == 0
+            if mk.gathers == "line" and well { show_gathered(mk, job) }
+            if not well { if failed(mk, job, e.code, e.what == "killed" ? e.signal : none) { continue } }
+            next_line(mk, job)
+        }
+        if some and mk.stopping and not mk.ending { mk.stop(BAD) }
+        if mk.guest != none { share.give_back(mk.guest, length(mk.jobs)) }
+        if mk.server != none { share.serve(mk.server, length(mk.jobs)) }
+        if some or not wait or length(mk.jobs) == 0 { return none }
+        if mk.guest != none and mk.guest.asked > 0 {
+            tcp_poll([mk.guest.handle], [], -1)
+            hear(mk)
+            # a place may have come, so that something else can start
+            if room(mk) { return none }
+        } else {
+            tcp_poll(mk.server == none ? [] : share.handles(mk.server), [], -1)
+            hear(mk)
+        }
+    }
+}
+
+# Before the end: what runs may finish what it is at.
+proc settle(mk) {
+    mk.ending := true
+    if length(mk.jobs) > 0 { say_error(mk, "*** Waiting for unfinished jobs....") }
+    loop length(mk.jobs) > 0 { reap(mk, true) }
+}
+
+# Somebody wants make to end: its jobs too, and what they have begun goes.
+proc hear(mk) {
+    for name in signals.seen() {
+        if not (name in ["HUP", "INT", "QUIT", "TERM"]) { continue }
+        # what Ctrl-C sends has come to all of them
+        if not ((name == "INT" or name == "QUIT") and run.in_front()) { for job in mk.jobs { signals.send(job.p.pid, name) } }
+        for job in mk.jobs { process_wait(job.p.process, -1) }
+        for job in mk.jobs {
+            say_error(mk, f"*** {place(job)} {SAID[name]}")
+            remove_half(mk, job.file)
+        }
+        mk.jobs := []
+        mk.died := name
+        mk.stop(BAD)
+    }
+}
+
+# === the end ================================================================
+
+# Removes what was made only on the way to something else.
+proc tidy(mk) {
+    if mk.asking or mk.touching or mk.all_secondary { return none }
+    alloc gone := []
+    for name in dict_keys(mk.files) {
+        alloc f := mk.files[name]
+        if not f.between or f.secondary or f.precious or f.wanted or not (f.made or (mk.dry and f.bad != FINE)) { continue }
+        if mk.dry {
+            append(gone, f.path)
+            continue
+        }
+        if file_info(f.path, true) == none { continue }
+        try {
+            file_remove(f.path)
+            append(gone, f.path)
+        } except e { say_error(mk, f"unlink: {f.path}: {cmd.why(e)}") }
+    }
+    if length(gone) > 0 and not mk.silent { cmd.line("rm " + vars.joined(gone)) }
+}

@@ -1,0 +1,661 @@
+;;;omg
+
+# tools/make/rules.omg: what is made from what
+#
+#   rules.enter(mk, rule)              # a rule as read.omg has it
+#   rules.file_of(mk, "a.o")           # what is known of a file
+#   rules.finish(mk)                   # when all makefiles are read
+#   rules.find(mk, file)               # looks for a rule with a % for it
+#
+# A file is a dict, see new_file, and so is a prerequisite, see new_dep:
+# `order` when it only has to be there first (behind a |), `later` when its
+# text is still to be expanded (.SECONDEXPANSION); it has no name then.
+# A rule with a % is a dict too, see `pattern`.
+
+import "std/list" as list
+import "std/str" as str
+import "../unix/lib/cmd.omg" as cmd
+import "builtin.omg" as builtin
+import "vars.omg" as vars
+
+alloc SPECIAL := [
+    ".PHONY", ".SUFFIXES", ".DEFAULT", ".PRECIOUS", ".INTERMEDIATE", ".SECONDARY", ".SECONDEXPANSION",
+    ".DELETE_ON_ERROR", ".IGNORE", ".LOW_RESOLUTION_TIME", ".SILENT", ".EXPORT_ALL_VARIABLES",
+    ".NOTPARALLEL", ".ONESHELL", ".POSIX"
+]
+
+proc new_file(name) {
+    return {
+        name: name,
+        path: name,              # where it was found, when a VPATH has it
+        deps: [],
+        recipe: none,            # {lines: [[text, line]], file, line}
+        stem: none,
+        target: false,           # it is the target of a rule
+        known: false,            # the makefile has its name
+        phony: false,
+        precious: false,
+        between: false,          # made on the way to something else, and removed again
+        secondary: false,
+        searched: false,         # for a rule with a %
+        double: none,            # with ::, its rules, each a file like this one
+        of: none,                # the file that this one is a rule of
+        also: [],                # what the same recipe makes
+        group: [],               # with &:: the rules for the others that it makes, and itself
+        vars: none,
+        patterns: none,          # the variables from patterns that it fits
+        up: none,                # what it is made for
+        state: 0,                # 0 nothing done, 1 its prerequisites are being made, 2 its recipe runs, 3 finished
+        bad: 0,                  # 0 all is well, 1 -q would make it, 2 it could not be made
+        busy: false,             # to find circles
+        round: 0,
+        time: none,              # none: not looked at, -1: not there
+        at_first: none,          # its time before the first of several rules with :: ran
+        before: none,            # its time before its recipe ran
+        made: false,             # its recipe has run
+        wanted: false,           # somebody has asked for it
+        local: false,            # not to be looked for in the VPATH any more
+        all_run: false,          # -n and -q run all of its lines, as they are for makes in it
+        renamed: none,           # the file that this one turned out to be, see present
+        changed: {},             # the prerequisites that were made anew
+        newer: [],               # the names for $?
+        quiet: false,            # a makefile that need not be there
+        unsaid: false            # nobody was told that it could not be made
+    }
+}
+
+proc file_of(mk, name) {
+    if has_key(mk.files, name) { return present(mk.files[name]) }
+    alloc f := new_file(name)
+    mk.files[name] := f
+    return f
+}
+
+# A name may turn out to be another file, found by the VPATH.
+proc present(f) {
+    loop f.renamed != none { f := f.renamed }
+    return f
+}
+
+proc known(mk, name) {
+    alloc f := file_of(mk, name)
+    f.known := true
+    return f
+}
+
+# Sets a variable of a target, or of all that fit a pattern. For these it
+# is done once it is known which targets there are.
+proc assign(mk, target, found, how) {
+    if vars.percent(target) != none {
+        if found.sign == ":=" or found.sign == "::=" {
+            found := {name: found.name, sign: "simple", text: vars.expand(mk, found.text, none)}
+        }
+        append(mk.pattern_vars, {text: target, ends: vars.percent(target), found: found, how: how, at: mk.at})
+        return none
+    }
+    alloc f := known(mk, target)
+    if f.vars == none { f.vars := {} }
+    vars.assign(mk, f.vars, {vars: f.vars, up: none, target: true}, found, how)
+}
+
+# What all lines for patterns that a target fits come to, those with short
+# patterns first
+proc from_patterns(mk, name) {
+    alloc hits := [one for one in mk.pattern_vars if vars.stem(one.ends, name) != none]
+    if length(hits) == 0 { return none }
+    alloc out := {}
+    alloc was := mk.at
+    for one in cmd.sorted(hits, proc(a, b) { return length(a.text) < length(b.text) }) {
+        mk.at := one.at
+        vars.assign(mk, out, {vars: out, up: none, target: true}, one.found, one.how)
+    }
+    mk.at := was
+    return out
+}
+
+# Where the names in its recipe are looked up: its own variables, those of
+# patterns it fits, and those of what it is made for.
+proc scope_of(mk, f) {
+    alloc root := f.of ?? f
+    alloc up := f.up == none ? none : scope_of(mk, f.up)
+    if root.patterns == none { root.patterns := (length(mk.pattern_vars) == 0 ? none : from_patterns(mk, root.name)) ?? {} }
+    up := {vars: root.patterns, up: up, target: true}
+    return root.vars == none ? up : {vars: root.vars, up: up, target: false}
+}
+
+proc root_of(f) { return f.of ?? f }
+
+# A prerequisite. `hidden`: it is one, but $^ and the like do not know it
+# (.EXTRA_PREREQS).
+proc new_dep(name, order) { return {name: name, order: order, later: none, stem: none, hidden: false} }
+
+# $@, $< and the others, for a file that is made from `deps`
+proc automatic(mk, f, deps) {
+    alloc root := root_of(f)
+    alloc all := [file_of(mk, one.name).path for one in deps if not one.order and not one.hidden]
+    alloc each := unique(all)
+    alloc is_dep := {}
+    for one in each { is_dep[one] := true }
+    alloc order := unique([one for one in [file_of(mk, one.name).path for one in deps if one.order] if not has_key(is_dep, one)])
+    alloc stem := f.stem ?? root.stem
+    if stem == none {
+        stem := ""
+        for one in mk.suffixes {
+            alloc n := length(root.name) - length(one)
+            if n > 0 and root.name[n:] == one {
+                stem := root.name[:n]
+                break
+            }
+        }
+    }
+    alloc out := {}
+    alloc first := length(all) == 0 ? "" : all[0]
+    if f.recipe != none and f.recipe == mk.usual and not root.target { first := root.path }
+    for [name, text] in [
+        ["@", root.path], ["<", first], ["^", vars.joined(each)], ["+", vars.joined(all)],
+        ["?", vars.joined(unique([file_of(mk, one).path for one in f.newer]))], ["*", stem], ["|", vars.joined(order)], ["%", ""]
+    ] { out[name] := vars.record(text, true, "automatic") }
+    return out
+}
+
+proc unique(names) {
+    alloc seen := {}
+    alloc out := []
+    for one in names {
+        if has_key(seen, one) { continue }
+        seen[one] := true
+        append(out, one)
+    }
+    return out
+}
+
+# === rules as they are read =================================================
+
+proc enter(mk, rule) {
+    alloc has_recipe := rule.given or length(rule.recipe) > 0
+    alloc recipe := has_recipe ? {lines: rule.recipe, file: rule.file, line: rule.line} : none
+    alloc with := [one for one in rule.targets if vars.percent(one) != none]
+    if rule.shape == none and length(with) > 0 {
+        if length(with) < length(rule.targets) { vars.fatal(mk, "mixed implicit and normal rules") }
+        pattern(mk, rule.targets, rule.deps, rule.order, rule.later, recipe, rule.double, true)
+        return none
+    }
+    if rule.shape != none and length(with) > 0 { vars.fatal(mk, "mixed implicit and static pattern rules") }
+    if rule.together and recipe == none { vars.fatal(mk, "grouped targets must provide a recipe") }
+    alloc group := []
+    alloc seen := {}
+    for name in rule.targets {
+        name := vars.unquoted(name)
+        if has_key(seen, name) and not rule.double {
+            if recipe != none { complain(mk, f"target '{name}' given more than once in the same rule") }
+            continue
+        }
+        seen[name] := true
+        if name in SPECIAL { special(mk, name, rule, recipe) }
+        alloc f := known(mk, name)
+        alloc stem := none
+        alloc deps := []
+        if rule.shape != none {
+            stem := vars.stem(vars.percent(rule.shape), name)
+            if stem == none { complain(mk, f"target '{name}' doesn't match the target pattern") }
+        }
+        if rule.shape == none or stem != none {
+            if rule.later == none {
+                for one in rule.deps { append(deps, new_dep(filled(one, stem), false)) }
+                for one in rule.order { append(deps, new_dep(filled(one, stem), true)) }
+            } else {
+                for i in 0..2 {
+                    if vars.trim(rule.later[i]) == "" { continue }
+                    # names without a $ need not wait
+                    alloc words := str_find(rule.later[i], "$") < 0 ? [filled(one, stem) for one in vars.names(rule.later[i])] : none
+                    if words != none and not has_wild(words) {
+                        for one in words { append(deps, new_dep(trimmed(one), i == 1)) }
+                    } else {
+                        alloc text := stem == none ? rule.later[i] : list_join([filled(one, "$*") for one in cut(rule.later[i])], " ")
+                        append(deps, {name: "", order: i == 1, later: text, stem: stem, hidden: false})
+                    }
+                }
+            }
+        }
+        # a stem of nothing may leave nothing
+        deps := [one for one in deps if one.later != none or one.name != ""]
+        for one in deps { if one.later == none { known(mk, one.name) } }
+        f.target := true
+        if rule.double {
+            if f.double == none {
+                if f.recipe != none or length(f.deps) > 0 { vars.fatal(mk, f"target file '{name}' has both : and :: entries") }
+                f.double := []
+            }
+            alloc own := new_file(name)
+            own.of := f
+            own.target := true
+            own.deps := deps
+            own.recipe := recipe
+            own.stem := stem
+            append(f.double, own)
+            if rule.together { append(group, own) }
+            continue
+        }
+        if f.double != none { vars.fatal(mk, f"target file '{name}' has both : and :: entries") }
+        if recipe != none {
+            if f.recipe != none and not has_key(f.recipe, "builtin") {
+                alloc was := mk.at
+                complain(mk, f"warning: overriding recipe for target '{name}'")
+                mk.at := [f.recipe.file, f.recipe.line]
+                complain(mk, f"warning: ignoring old recipe for target '{name}'")
+                mk.at := was
+            }
+            f.recipe := recipe
+            if stem != none { f.stem := stem }
+            f.deps := [*deps, *f.deps]
+            f.also := []
+            if rule.together { append(group, f) }
+        } else {
+            if stem != none { f.stem := stem }
+            f.deps := [*f.deps, *deps]
+        }
+    }
+    for f in group { if rule.double { f.group := group } else { f.also := [one.name for one in group if one.name != f.name] } }
+}
+
+proc complain(mk, text) { vars.warning(mk, text) }
+
+proc has_wild(words) {
+    for one in words { if vars.is_pattern(one) or one[:1] == "~" { return true } }
+    return false
+}
+
+proc trimmed(name) {
+    loop length(name) > 2 and name[:2] == "./" {
+        name := name[2:]
+        loop length(name) > 1 and name[0] == "/" { name := name[1:] }
+    }
+    return name
+}
+
+# A name with its first % filled in; as it is without a stem.
+proc filled(name, stem) {
+    if stem == none { return name }
+    alloc ends := vars.percent(name)
+    return ends == none ? vars.unquoted(name) : ends[0] + stem + ends[1]
+}
+
+# What is made when nobody asks for something else
+proc first_goal(mk, name) {
+    if vars.percent(name) != none { return none }
+    name := vars.unquoted(name)
+    if name[0] == "." and str_find(name, "/") < 0 { return none }
+    alloc v := vars.whole(mk, ".DEFAULT_GOAL")
+    if v == none or v.text == "" { vars.set(mk, ".DEFAULT_GOAL", name, true, "file") }
+}
+
+proc special(mk, name, rule, recipe) {
+    match name {
+        case ".SECONDEXPANSION" { mk.second := true }
+        case ".SUFFIXES" {
+            mk.own_suffixes := true
+            mk.suffixes := length(rule.deps) == 0 ? [] : [*mk.suffixes, *[one for one in rule.deps if not (one in mk.suffixes)]]
+        }
+        case ".ONESHELL" { mk.one_shell := true }
+        case ".POSIX" {
+            mk.posix := true
+            for name in dict_keys(builtin.POSIX) { vars.set(mk, name, builtin.POSIX[name], false, "default") }
+        }
+        case ".EXPORT_ALL_VARIABLES" { mk.export_all := true }
+    }
+}
+
+# A rule with a % in its targets. The same rule once more replaces the first
+# one, but those that make knows itself never replace anything.
+proc pattern(mk, targets, deps, order, later, recipe, terminal, ours) {
+    alloc text := [targets, deps, order, later]
+    alloc same := -1
+    for i, one in mk.patterns { if one.text == text { same := i } }
+    if same >= 0 {
+        if not ours { return none }
+        list_pop(mk.patterns, same)
+    }
+    append(mk.patterns, {
+        text: text, targets: targets, ends: [vars.percent(one) for one in targets], deps: deps, order: order, later: later,
+        recipe: recipe, terminal: terminal, busy: false
+    })
+}
+
+# === when all makefiles are read ============================================
+
+proc special_deps(mk, name) {
+    if not has_key(mk.files, name) { return none }
+    alloc f := mk.files[name]
+    return f.target ? [one.name for one in f.deps if one.later == none] : none
+}
+
+proc finish(mk) {
+    for name in special_deps(mk, ".PHONY") ?? [] {
+        alloc f := file_of(mk, name)
+        f.phony := true
+        f.target := true
+        f.time := -1
+    }
+    for name in special_deps(mk, ".PRECIOUS") ?? [] {
+        alloc f := file_of(mk, name)
+        f.precious := true
+    }
+    for name in special_deps(mk, ".INTERMEDIATE") ?? [] {
+        alloc f := file_of(mk, name)
+        f.between := true
+    }
+    alloc second := special_deps(mk, ".SECONDARY")
+    if second != none {
+        if length(second) == 0 {
+            mk.all_secondary := true
+            for name in dict_keys(mk.files) {
+                alloc f := mk.files[name]
+                f.between := true
+            }
+        }
+        for name in second {
+            alloc f := file_of(mk, name)
+            f.between := true
+            f.secondary := true
+        }
+    }
+    mk.extra := extras(mk, ".EXTRA_PREREQS", none)
+    for name in dict_keys(mk.files) {
+        alloc f := mk.files[name]
+        alloc more := []
+        if f.vars != none { if has_key(f.vars, ".EXTRA_PREREQS") { more := extras(mk, ".EXTRA_PREREQS", {vars: f.vars, up: none, target: true}) } } elif f.target { more := mk.extra }
+        if length(more) == 0 or name in more or name in SPECIAL { continue }
+        alloc to := f.double == none ? f : f.double[0]
+        for one in more {
+            alloc last := new_dep(one, false)
+            last.hidden := true
+            to.deps := [*to.deps, last]
+        }
+    }
+    # those of -o are not made, and those of -W have just been changed
+    for name in dict_keys(mk.old) {
+        alloc f := file_of(mk, name)
+        f.time := 0
+        f.state := 3
+    }
+    alloc silent := special_deps(mk, ".SILENT")
+    if silent != none { if length(silent) == 0 { mk.all_silent := true } else { for name in silent { mk.silent_for[name] := true } } }
+    alloc ignore := special_deps(mk, ".IGNORE")
+    if ignore != none { if length(ignore) == 0 { mk.ignoring := true } else { for name in ignore { mk.ignored_for[name] := true } } }
+    if special_deps(mk, ".DELETE_ON_ERROR") != none { mk.delete_bad := true }
+    if special_deps(mk, ".NOTPARALLEL") != none { mk.one_at_a_time := true }
+    if has_key(mk.files, ".DEFAULT") { mk.usual := mk.files[".DEFAULT"].recipe }
+    if mk.posix { vars.set(mk, ".SHELLFLAGS", "-ec", true, "default") }
+
+    if not mk.builtin_rules and not mk.own_suffixes { mk.suffixes := [] }
+
+    # .c.o: is %.o: %.c
+    alloc has := proc(name) {
+        if not has_key(mk.files, name) { return mk.builtin_rules and has_key(builtin.SUFFIX_RULES, name) ? own_recipe(builtin.SUFFIX_RULES[name]) : none }
+        alloc f := mk.files[name]
+        if f.recipe != none and length(f.deps) > 0 {
+            # for POSIX it is a rule like any other then
+            if mk.posix { return none }
+            mk.at := [f.recipe.file, f.recipe.line]
+            complain(mk, "warning: ignoring prerequisites on suffix rule definition")
+        }
+        return f.recipe ?? (mk.builtin_rules and has_key(builtin.SUFFIX_RULES, name) ? own_recipe(builtin.SUFFIX_RULES[name]) : none)
+    }
+    for from in mk.suffixes {
+        # it only says that the names with this end are nothing special
+        pattern(mk, ["%" + from], [], [], none, none, false, false)
+        alloc single := has(from)
+        if single != none { pattern(mk, ["%"], ["%" + from], [], none, single, false, false) }
+        for to in mk.suffixes {
+            alloc recipe := has(from + to)
+            if recipe != none { pattern(mk, ["%" + to], ["%" + from], [], none, recipe, false, false) }
+        }
+    }
+    if mk.builtin_rules { for [targets, deps, lines, terminal] in builtin.PATTERN_RULES { pattern(mk, targets, deps, [], none, own_recipe(lines), terminal, false) } }
+}
+
+# Files that are needed, although no rule says so
+proc extras(mk, name, scope) {
+    if vars.lookup(mk, name, scope) == none { return [] }
+    alloc out := names_of(vars.value(mk, name, scope))
+    for one in out { known(mk, one) }
+    return out
+}
+
+proc own_recipe(lines) { return {lines: [[one, 0] for one in lines], file: "<builtin>", line: 0, builtin: true} }
+
+# === which rule with a % makes it ===========================================
+
+# Finds one and puts what it says into the file. False when there is none.
+proc find(mk, f) {
+    if f.phony { return false }
+    alloc plan := search(mk, f, f.name, 0, {})
+    if plan == none { return false }
+    use(mk, f, plan)
+    return true
+}
+
+proc use(mk, f, plan) {
+    alloc rule := plan.rule
+    f.recipe := rule.recipe
+    f.stem := plan.stem
+    # %.o: under .PRECIOUS keeps all that such a rule makes
+    alloc text := rule.targets[plan.which]
+    if has_key(mk.files, text) and mk.files[text].precious { f.precious := true }
+    alloc deps := []
+    for one in plan.deps {
+        alloc d := none
+        if not has_key(mk.files, one.name) {
+            d := file_of(mk, one.name)
+            if one.plan != none {
+                d.between := true
+                d.secondary := mk.all_secondary
+                d.searched := true
+                use(mk, d, one.plan)
+            }
+        }
+        alloc last := new_dep(one.name, one.order)
+        last.hidden := one.hidden
+        append(deps, last)
+    }
+    f.deps := [*deps, *f.deps]
+    f.also := [plan.dir + rule.ends[i][0] + plan.inner + rule.ends[i][1] for i in 0..length(rule.targets) if i != plan.which]
+    for name in f.also {
+        alloc other := file_of(mk, name)
+        other.target := true
+    }
+}
+
+# {rule, which of its targets, stem, inner: stem without its folder, dir,
+# deps: [{name, order, plan}]} or none. `never` has the names that nothing
+# can make.
+proc search(mk, f, name, depth, never) {
+    alloc dir := vars.folder(name)
+    alloc short := name[length(dir):]
+    alloc tries := []
+    alloc special := false
+    for number, rule in mk.patterns {
+        if rule.recipe == none and (length(rule.deps) > 0 or length(rule.order) > 0 or rule.later != none) { continue }
+        if rule.busy { continue }
+        for i, ends in rule.ends {
+            alloc any := ends[0] == "" and ends[1] == ""
+            if any and depth > 0 and not rule.terminal { continue }
+            alloc inner := none
+            alloc from := ""
+            if dir != "" and str_find(rule.targets[i], "/") < 0 {
+                inner := vars.stem(ends, short)
+                from := dir
+            } else { inner := vars.stem(ends, name) }
+            if inner == none or inner == "" { continue }
+            if not any { special := true }
+            if rule.recipe == none { continue }       # only to say that
+            append(tries, {rule: rule, which: i, inner: inner, dir: from, any: any, number: number})
+        }
+    }
+    if special { tries := [one for one in tries if not one.any or one.rule.terminal] }
+    if length(tries) > 1 {
+        # the shortest stem, and of those the first
+        tries := cmd.sorted(tries, proc(a, b) { return length(a.inner) != length(b.inner) ? length(a.inner) < length(b.inner) : a.number < b.number })
+    }
+    for on_the_way in [false, true] {
+        for one in tries {
+            alloc rule := one.rule
+            alloc deps := []
+            alloc fits := true
+            for [dep, order, hidden] in [*deps_for(mk, f, name, one), *[[extra, false, true] for extra in mk.extra]] {
+                alloc plan := none
+                if not there(mk, dep) {
+                    if has_key(never, dep) { fits := false } elif not on_the_way { fits := false } else {
+                        rule.busy := true
+                        plan := search(mk, new_file(dep), dep, depth + 1, never)
+                        rule.busy := false
+                        if plan == none {
+                            never[dep] := true
+                            fits := false
+                        }
+                    }
+                }
+                if not fits { break }
+                append(deps, {name: dep, order: order, hidden: hidden, plan: plan})
+            }
+            if fits { return {rule: rule, which: one.which, stem: one.dir + one.inner, inner: one.inner, dir: one.dir, deps: deps} }
+        }
+    }
+    return none
+}
+
+# [[name, is it only for the order, false]] of what a rule asks for
+proc deps_for(mk, f, name, one) {
+    alloc rule := one.rule
+    alloc out := []
+    if rule.later == none {
+        for i, some in [rule.deps, rule.order] {
+            for word in some {
+                alloc ends := vars.percent(word)
+                alloc wanted := ends == none ? vars.unquoted(word) : one.dir + ends[0] + one.inner + ends[1]
+                for each in vars.is_pattern(wanted) and length(vars.glob(wanted)) > 0 ? vars.glob(wanted) : [wanted] { append(out, [each, i == 1, false]) }
+            }
+        }
+        return out
+    }
+    alloc behind := false                    # a | came out of a variable
+    alloc scope := none
+    for i in 0..2 {
+        for word in cut(rule.later[i]) {
+            alloc ends := vars.percent(word)
+            # not the stem itself: it may have a $
+            if ends != none { word := ends[0] + "$(* inside)" + ends[1] }
+            if str_find(word, "$") >= 0 {
+                if scope == none {
+                    scope := {vars: automatic(mk, f, [d for d in f.deps if d.later == none]), up: scope_of(mk, f), target: false}
+                    scope.vars["@"] := vars.record(name, true, "automatic")
+                    scope.vars["*"] := vars.record(one.dir + one.inner, true, "automatic")
+                    scope.vars["* inside"] := vars.record(one.inner, true, "automatic")
+                }
+                word := vars.expand(mk, word, scope)
+            }
+            for k, part in two_kinds(word) {
+                if k == 1 { behind := true }
+                for each in names_of(part) { append(out, [ends == none ? each : trimmed(one.dir + each), i == 1 or behind, false]) }
+            }
+        }
+    }
+    return out
+}
+
+# A text with prerequisites, cut at its first |
+proc two_kinds(text) {
+    alloc bar := str_find(text, "|")
+    return bar < 0 ? [text] : [text[:bar], str.replace_all(text[bar + 1:], "|", " ")]
+}
+
+# The names in a text, with the files that a pattern stands for.
+proc names_of(text) {
+    alloc out := []
+    for word in vars.names(text) {
+        if word[0] == "~" { word := vars.at_home(word) }
+        alloc found := vars.is_pattern(word) ? vars.glob(word) : []
+        for name in length(found) == 0 ? [word] : found { append(out, trimmed(name)) }
+    }
+    return out
+}
+
+# Words, but $(a b) is part of one.
+proc cut(text) {
+    alloc out := []
+    alloc i := 0
+    alloc from := -1
+    loop i < length(text) {
+        if vars.is_blank(text[i]) {
+            if from >= 0 { append(out, text[from:i]) }
+            from := -1
+            i += 1
+            continue
+        }
+        if from < 0 { from := i }
+        if text[i] == "$" and i + 1 < length(text) and (text[i + 1] == "(" or text[i + 1] == "{") {
+            alloc end := vars.closing(text, i + 1)
+            if end > 0 { i := end }
+        }
+        i += 1
+    }
+    if from >= 0 { append(out, text[from:]) }
+    return out
+}
+
+# A file that is there, or that the makefile speaks of
+proc there(mk, name) {
+    if has_key(mk.files, name) { return true }
+    if file_info(name, true) != none { return true }
+    return elsewhere(mk, name) != none
+}
+
+# Where VPATH or vpath has a file that is not where its name says, or none.
+proc elsewhere(mk, name) {
+    if name == "" or name[0] == "/" { return name[:2] == "-l" ? library(mk, name) : none }
+    if name[:2] == "-l" { return library(mk, name) }
+    alloc found := looked_for(mk, name)
+    return found == none ? none : found[0]
+}
+
+# [where it is, how many folders were looked at before that], or none
+proc looked_for(mk, name) {
+    alloc n := 0
+    for [text, dirs] in [*mk.vpaths, ["%", mk.vpath]] {
+        if not vars.fits(text, name) {
+            n += length(dirs)
+            continue
+        }
+        for dir in dirs {
+            alloc path := vars.under(dir, name)
+            if is_there(mk, path) { return [path, n] }
+            n += 1
+        }
+    }
+    return none
+}
+
+proc is_there(mk, path) { return file_info(path, true) != none or (has_key(mk.files, path) and mk.files[path].target) }
+
+# -lm is libm.so or libm.a, whatever comes first in the search path
+proc library(mk, name) {
+    alloc best := none
+    for text in vars.words(vars.value(mk, ".LIBPATTERNS", none)) {
+        alloc ends := vars.percent(text)
+        if ends == none {
+            if not has_key(mk.no_patterns, text) { vars.warning(mk, f".LIBPATTERNS element '{text}' is not a pattern") }
+            mk.no_patterns[text] := true
+            continue
+        }
+        alloc file := ends[0] + name[2:] + ends[1]
+        if file_info(file, true) != none { return file }
+        alloc found := looked_for(mk, file)
+        if found == none {
+            for i, dir in ["/lib", "/usr/lib", "/usr/local/lib"] {
+                if found == none and file_info(vars.under(dir, file), true) != none { found := [vars.under(dir, file), (1 << 30) + i] }
+            }
+        }
+        if found != none { if best == none or found[1] < best[1] { best := found } }
+    }
+    return best == none ? none : best[0]
+}
