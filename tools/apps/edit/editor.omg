@@ -1,0 +1,1222 @@
+;;;omg
+
+# tools/apps/edit/editor.omg
+#
+# The editor: what is in its window, and what its menus do. edit.omg
+# starts it; the tests make one without a screen.
+#
+#     alloc win := ui.Window("Editor", 900, 640)
+#     alloc e := editor.Editor(win, {state: folder, omg: "omg"})
+#     e.start(["a.omg:12"])
+#     win.run()
+#     e.end()
+
+import "std/str" as str
+import "std/path" as path
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/dialogs.omg" as dialogs
+import "code.omg" as code
+import "files.omg" as files
+import "syntax.omg" as syntax
+import "search.omg" as search
+import "places.omg" as places
+import "output.omg" as output
+import "task.omg" as task
+import "drafts.omg" as drafts
+
+alloc NAME := "OMG Edit"
+alloc KEEP := 1500                 # how long after a change it is kept, in case of a crash
+alloc LOOK := 2000                 # how often to see whether the file has changed on the disk
+alloc POLL := 40                   # and what a program that runs has said
+alloc LANGUAGES := [
+    ["Text", "text"], ["OMG", "omg"], ["C and C++", "c"], ["CSS", "css"], ["JavaScript", "js"], ["JSON", "json"],
+    ["Markdown", "markdown"], ["Python", "python"], ["Shell", "shell"], ["TOML", "toml"]
+]
+
+alloc of := drafts.of
+
+# --- one file -----------------------------------------------------------------------
+
+class Doc {
+    alloc number := 0              # of one that has no file yet: "Untitled 2"
+    alloc unsaved := false         # the text is not that of the file, whatever the undo list says
+    alloc problems := []           # what the compiler has found: [[line, says], ...]
+    alloc arguments := ""          # for the program, when it is run
+    alloc draft := ""              # the file that keeps the text while it is not saved
+    alloc kept := false            # and whether what it has is the text
+    alloc declined := 0            # the time of a file on the disk that the user did not want
+    alloc gone := false            # the file is not there any more
+
+    proc init(p, f) {
+        self.path := p
+        self.how := {coding: f.coding, eol: f.eol, mixed: f.mixed, mark: f.mark, time: f.time}
+        self.code := code.Code("Text", "", "text")
+        self.id := self.code.id
+        self.code.set_cps(f.cps)
+        self.guess_language()
+        self.code.sign := proc(line) { return self.problem_at(line) == "" ? "" : "danger" }
+    }
+    proc guess_language() {
+        alloc l := syntax.language_of(self.path, utf8.encode(self.code.edit.lines[0]))
+        if l != self.code.syntax.language { self.code.set_language(l) }
+        return none
+    }
+    proc language() { return self.code.syntax.language }
+    proc name() { return self.path == "" ? (self.number < 2 ? "Untitled" : f"Untitled {self.number}") : path.basename(self.path) }
+    proc folder() { return self.path == "" ? "" : path.dirname(self.path) }
+    # Where its program runs: "" for where the editor does.
+    proc home() { return path.is_abs(self.path) ? self.folder() : "" }
+    proc is_changed() { return self.unsaved or self.code.edit.is_changed() }
+    proc cps() { return self.code.edit.cps_in(self.code.edit.first(), self.code.edit.last()) }
+    # Nothing was ever written into it.
+    proc is_blank() { return self.path == "" and self.is_changed() == false and self.code.edit.last() == [0, 0] }
+    proc problem_at(line) {
+        for p in self.problems {
+            if p[0] == line { return p[1] }
+        }
+        return ""
+    }
+}
+
+alloc NOTHING := {cps: [], coding: "UTF-8", eol: "\n", mixed: false, mark: false, time: 0}
+
+# --- the line at the bottom ---------------------------------------------------------
+
+class Status extends core.Widget {
+    alloc role := "status"
+    alloc name := "Status"
+    alloc fills := [true, false]
+    alloc says := ""
+    alloc color := "text"
+    alloc notes := []
+
+    proc tell(says, color, notes) {
+        if says != self.says or color != self.color or notes != self.notes {
+            self.says := says
+            self.color := color
+            self.notes := notes
+            self.damage()
+        }
+        return none
+    }
+    proc value() { return list_join([self.says, *self.notes], " | ") }
+    proc wide() { return [theme.px(100), theme.px(400)] }
+    proc tall(w) { return [theme.px(26), theme.px(26)] }
+    proc paint() {
+        alloc c := theme.color
+        canvas.fill(self.x, self.y, self.w, theme.px(1), c.line)
+        alloc right := self.x + self.w - theme.px(10)
+        for i in 0..length(self.notes) {
+            alloc cps := utf8.cps(self.notes[length(self.notes) - 1 - i])
+            alloc w := core.text_width(cps, "small")
+            if right - w < self.x + self.w * 0.4 { break }
+            core.text_in(cps, "small", right - w, self.y, w, self.h, "start", c.muted)
+            right -= w + theme.px(18)
+        }
+        core.text_in(utf8.cps(self.says), "small", self.x + theme.px(10), self.y, right - self.x - theme.px(20), self.h, "start", c[self.color])
+        return none
+    }
+}
+
+# The files, of which one is shown. All stay in the window, so that
+# turning to a long one does not mean measuring it again.
+class Stage extends core.Widget {
+    proc wide() { return [theme.px(120), theme.px(600)] }
+    proc tall(w) { return [theme.px(40), theme.px(400)] }
+    proc arrange() {
+        for k in self.kids {
+            if k.shown { k.put(self.x, self.y, self.w, self.h) }
+        }
+        return none
+    }
+}
+
+# --- the window ---------------------------------------------------------------------
+
+class Editor {
+    alloc docs := []
+    alloc at := 0
+    alloc says := ""               # the last thing that it told, until something else happens
+    alloc says_color := "text"
+    alloc task := none             # the program that the user has started
+    alloc checker := none          # omg --check, which nobody has to wait for
+    alloc poll_timer := 0
+    alloc keep_timer := 0
+    alloc looking := none          # the search
+    alloc from := [0, 0]           # where it began
+    alloc count := none            # how many there are: {line, n, before, done}
+    alloc count_timer := 0
+    alloc ended := false
+    alloc folder := ""             # of the file that was shown last, for one that has none yet
+
+    # `o` has `state`, the folder for what is not saved ("" for none), and
+    # `omg`, the program that checks and runs others.
+    proc init(win, o) {
+        self.win := win
+        self.omg := o.omg
+        self.store := drafts.Store(o.state, f"{time_ms()}x{random_bytes(1)[0]}")
+        alloc s := self.store.settings()
+        self.settings := {
+            recent: [p for p in of(s, "recent", []) if type_of(p) == 4],
+            wrap: of(s, "wrap", false) == true, numbers: of(s, "numbers", true) == true
+        }
+        self.build()
+        win.on_close := proc() { self.end() }
+    }
+
+    proc build() {
+        self.bar := ui.MenuBar([
+            ["File", proc() { return self.file_menu() }],
+            ["Edit", proc() { return self.edit_menu() }],
+            ["Search", self.search_menu()],
+            ["Program", proc() { return self.program_menu() }],
+            ["View", proc() { return self.view_menu() }]
+        ])
+        self.tabs := ui.TabRow(["Untitled"], 0, proc(at) { self.turn_to(at) })
+        self.tabs.name := "Files"
+        self.tabs.on_shut := proc(at) { self.close_doc(self.docs[at], none) }
+        self.stage := Stage()
+        self.output := output.Output("Output", proc(p, line) { self.go_to_place(p, line) })
+        self.build_find()
+        self.build_panel()
+        self.build_notice()
+        self.split := ui.set(ui.Split(self.stage, self.panel), {upright: true, part: 0.68, grow: 1})
+        self.status := Status()
+        self.win.show(ui.set(ui.Column([self.bar, self.tabs, self.notice, self.split, self.find_bar, self.status]), {gap: 0}))
+        for key, by in {"Ctrl+PageDown": 1, "Ctrl+Tab": 1, "Ctrl+PageUp": -1, "Ctrl+Shift+Tab": -1} {
+            self.win.shortcut(key, self.turner(by))
+        }
+        return none
+    }
+    proc turner(by) {
+        return proc() {
+            alloc n := length(self.docs)
+            return self.turn_to((self.at + by + n) % n)
+        }
+    }
+
+    # --- what the program calls ---
+
+    # Open these files, or what was open the last time.
+    proc start(paths) {
+        alloc now := self.win.now()
+        self.store.beat(now)
+        for each in self.store.left(now) { self.take_over(each[1], length(paths) == 0, each[0]) }
+        for p in paths { self.open_named(p) }
+        if length(self.docs) == 0 { self.new_doc() }
+        self.turn_to(core.least_of(self.at, length(self.docs) - 1))
+        self.keep()
+        self.win.every(LOOK, proc() {
+            self.look_at_disk()
+            self.store.beat(self.win.now())
+        })
+        return none
+    }
+    # The window is gone, or is about to go.
+    proc end() {
+        if self.ended { return none }
+        self.ended := true
+        self.keep()
+        self.store.remove(f"{self.store.id}.alive")
+        if self.task != none { self.task.stop() }
+        if self.checker != none { self.checker.stop() }
+        return none
+    }
+
+    # --- the files that are open ---
+
+    proc doc() { return self.docs[self.at] }
+    proc add_doc(d) {
+        if d.path == "" {
+            alloc n := 1
+            loop self.has_number(n) { n += 1 }
+            d.number := n
+        }
+        d.code.wrap := self.settings.wrap
+        d.code.numbers := self.settings.numbers
+        d.code.fn := proc(a) { self.edited(d) }
+        d.code.on_move := proc() { self.refresh() }
+        d.code.on_change := proc(line, old, new) { self.lines_moved(d, line, old, new) }
+        d.code.shown := false
+        # an empty one that nobody has used makes room
+        alloc blank := length(self.docs) == 1 and self.docs[0].is_blank() ? self.docs[0] : none
+        append(self.docs, d)
+        self.stage.add(d.code)
+        if blank != none { self.forget(blank) }
+        return d
+    }
+    proc has_number(n) {
+        for d in self.docs {
+            if d.number == n { return true }
+        }
+        return false
+    }
+    proc new_doc() {
+        alloc d := self.add_doc(Doc("", NOTHING))
+        return self.turn_to(self.index_of(d))
+    }
+    proc index_of(d) {
+        for i, other in self.docs {
+            if other.id == d.id { return i }
+        }
+        return -1
+    }
+    proc with_path(p) {
+        for d in self.docs {
+            if d.path == p { return d }
+        }
+        return none
+    }
+    proc turn_to(at) {
+        self.at := at
+        for i, d in self.docs { d.code.show(i == at) }
+        if self.docs[at].path != "" { self.folder := self.docs[at].folder() }
+        self.hush()
+        self.search_here()
+        self.look_at_disk()
+        self.refresh()
+        self.to_text()
+        return none
+    }
+    # The keyboard goes to the text, unless a dialog has it.
+    proc to_text() {
+        if self.win.top().kind == "base" { self.win.set_focus(self.doc().code) }
+        return none
+    }
+    # It leaves the window. Its draft goes too.
+    proc forget(d) {
+        alloc i := self.index_of(d)
+        self.stage.take(d.code)
+        self.docs := [x for x in self.docs if x.id != d.id]
+        if d.draft != "" { self.store.remove(d.draft) }
+        d.draft := ""
+        if self.at > i or self.at >= length(self.docs) { self.at := core.most_of(0, self.at - 1) }
+        return none
+    }
+
+    # Open a file, "a.omg" or "a.omg:12". One that is not there will be
+    # when it is saved.
+    proc open_named(name) {
+        alloc line := 0
+        if file_exists(name) == false {
+            alloc i := str.last_index_of(name, ":")
+            alloc n := i > 0 ? places.number_at(name, i + 1) : none
+            if n != none and n[1] == length(name) and file_exists(name[0:i]) {
+                line := n[0]
+                name := name[0:i]
+            }
+        }
+        alloc d := self.open(files.absolute(name), true)
+        if d != none and line > 0 { self.go_to(d, line - 1, 0) }
+        return d
+    }
+    proc open(p, may_be_new) {
+        alloc d := self.with_path(p)
+        if d == none {
+            alloc f := NOTHING
+            if file_exists(p) or may_be_new == false {
+                try {
+                    f := files.load(p)
+                } except e {
+                    ui.message(self.win, "The file cannot be opened", f"{path.basename(p)}: {reason(e)}", "error")
+                    return none
+                }
+            }
+            d := self.add_doc(Doc(p, f))
+        }
+        self.turn_to(self.index_of(d))
+        if d.how.time == 0 { self.tell("This file is new", "text") }
+        self.remember(p)
+        self.keep_soon()
+        return d
+    }
+    proc ask_to_open() {
+        ui.open_file(self.win, {folder: self.folder}, proc(p) { self.open(p, false) })
+        return none
+    }
+    # The files that were open lately, the last one first.
+    proc remember(p) {
+        if path.is_abs(p) == false { return none }
+        self.settings.recent := [p, *[r for r in self.settings.recent if r != p]][0:12]
+        self.store.put_settings(self.settings)
+        return none
+    }
+
+    # Close one, after asking if it is not saved. Then `then`, if not none.
+    proc close_doc(d, then) {
+        proc go() {
+            self.forget(d)
+            if length(self.docs) == 0 { self.new_doc() } else { self.turn_to(self.at) }
+            self.keep_soon()
+            if then != none { then() }
+        }
+        if d.is_changed() == false { return go() }
+        self.turn_to(self.index_of(d))
+        ui.dialog(self.win, "Save the changes?", dialogs.telling("question", f"{d.name()} has changes that are not saved."), [
+            ["Cancel", none, ""],
+            ["Don't save", proc() {
+                go()
+                return true
+                }, ""],
+            ["Save", proc() {
+                self.save(d, go)
+                return true
+                }, "primary"]
+            ], none)
+        return none
+    }
+
+    # --- saving ---
+
+    # Save it, asking for a name if it has none. Then `then`, if not none
+    # and if it worked.
+    proc save(d, then) {
+        if d.path == "" { return self.save_as(d, then) }
+        alloc time := time_of(d.path)
+        if time != 0 and time != d.how.time and time != d.declined {
+            ui.confirm(self.win, "Replace the file?", f"Another program has changed {d.name()} since it was opened here. Saving puts this text in its place.", "Replace", true, proc() {
+                self.write(d, then)
+            })
+            return none
+        }
+        return self.write(d, then)
+    }
+    proc save_as(d, then) {
+        ui.save_file(self.win, {folder: d.path == "" ? self.folder : d.folder(), name: d.path == "" ? "" : d.name()}, proc(p) {
+            alloc other := self.with_path(p)
+            if other != none and other.id != d.id { self.forget(other) }
+            d.path := p
+            d.number := 0
+            d.how.time := 0
+            d.guess_language()
+            self.at := self.index_of(d)
+            self.remember(p)
+            self.write(d, then)
+        })
+        return none
+    }
+    # The text is in the draft until all of it is in the file.
+    proc write(d, then) {
+        d.kept := false
+        d.unsaved := true
+        self.keep()
+        try {
+            files.store(d.path, d.cps(), d.how)
+        } except e {
+            self.refresh()
+            ui.message(self.win, "The file was not saved", f"{d.path}: {reason(e)}", "error")
+            return none
+        }
+        d.unsaved := false
+        d.gone := false
+        d.declined := 0
+        d.code.edit.mark_saved()
+        self.notice.show(false)
+        self.keep()
+        self.tell("Saved", "text")
+        self.refresh()
+        if d.language() == "omg" { self.check(d, false) }
+        if then != none { then() }
+        return none
+    }
+
+    # Has another program changed the file that is shown?
+    proc look_at_disk() {
+        alloc d := self.doc()
+        if d.path == "" or d.how.time == 0 { return self.notice.show(false) }
+        alloc time := time_of(d.path)
+        if time == 0 {
+            if d.gone == false {
+                d.gone := true
+                d.unsaved := true
+                self.tell("The file is not there any more. Saving writes it again.", "danger")
+                self.refresh()
+            }
+            return none
+        }
+        if time == d.how.time or time == d.declined { return self.notice.show(false) }
+        if d.is_changed() == false { return self.load_again(d) }
+        self.notice.show(true)
+        return none
+    }
+    proc load_again(d) {
+        alloc f := none
+        try {
+            f := files.load(d.path)
+        } except e {
+            d.declined := time_of(d.path)
+            return self.tell(f"The file has changed and cannot be read: {reason(e)}", "danger")
+        }
+        d.code.adopt(f.cps)
+        d.code.edit.mark_saved()
+        d.how := {coding: f.coding, eol: f.eol, mixed: f.mixed, mark: f.mark, time: f.time}
+        d.unsaved := false
+        d.gone := false
+        self.notice.show(false)
+        self.tell("Another program has changed the file. This is what it has now.", "text")
+        self.keep_soon()
+        self.refresh()
+        return none
+    }
+    proc build_notice() {
+        self.notice := ui.set(ui.Box(ui.set(ui.Row([
+            ui.set(ui.paragraph("Another program has changed this file, and there are changes here too."), {grow: 1}),
+            ui.Button("Load the file", proc() { self.load_again(self.doc()) }),
+            ui.Button("Keep this text", proc() {
+                alloc d := self.doc()
+                d.declined := time_of(d.path)
+                self.notice.show(false)
+                self.to_text()
+            })
+            ]), {gap: 8})), {pad: 8, fill: "hover", shown: false})
+        return none
+    }
+
+    # --- what must not be lost ---
+
+    proc keep_soon() {
+        if self.keep_timer == 0 { self.keep_timer := self.win.after(KEEP, proc() { self.keep() }) }
+        return none
+    }
+    # Write down what is open, and the texts that are not saved. Returns
+    # whether all of that is on the disk now.
+    proc keep() {
+        if self.keep_timer != 0 { self.win.cancel(self.keep_timer) }
+        self.keep_timer := 0
+        if self.store.works() == false { return false }
+        alloc list := []
+        alloc old := []
+        alloc good := true
+        for d in self.docs {
+            if d.is_changed() {
+                if d.kept == false or d.draft == "" {
+                    # a new one before the old one goes
+                    alloc name := self.store.new_draft()
+                    if self.store.put(name, utf8.encode(d.cps())) {
+                        if d.draft != "" { append(old, d.draft) }
+                        d.draft := name
+                        d.kept := true
+                    } else {
+                        good := false              # the one before is better than none
+                    }
+                }
+            } elif d.draft != "" {
+                append(old, d.draft)
+                d.draft := ""
+            }
+            if d.is_blank() { continue }
+            append(list, {path: d.path, draft: d.draft, caret: d.code.edit.caret, language: d.language(), arguments: d.arguments, how: d.how})
+        }
+        good := self.store.put_session({closed: self.ended, at: self.at, files: list}) and good
+        if good {
+            for name2 in old { self.store.remove(name2) }
+        } else {
+            self.tell("What is not saved cannot be kept for the next time. Is the disk full?", "danger")
+        }
+        return good
+    }
+    # Open what an editor that is gone had open; not `all`: only what is
+    # not saved.
+    proc take_over(session, all, id) {
+        alloc first := length(self.docs)
+        for f in session.files {
+            alloc p := of(f, "path", "")
+            alloc some := of(f, "text", none)
+            if path.is_abs(p) == false { p := "" }       # it was named from another folder
+            if some == none and (all == false or p == "") { continue }
+            if p != "" and self.with_path(p) != none and some == none { continue }
+            alloc d := none
+            if some != none {
+                alloc how := of(f, "how", {})
+                d := Doc(p, {
+                    cps: utf8.decode_range(some, 0, length(some)), coding: of(how, "coding", "UTF-8"), eol: of(how, "eol", "\n"),
+                    mixed: of(how, "mixed", false), mark: of(how, "mark", false), time: of(how, "time", 0)
+                })
+                d.unsaved := true
+            } else {
+                try {
+                    d := Doc(p, files.load(p))
+                } except e {
+                    continue                      # it has gone since
+                }
+            }
+            d.arguments := of(f, "arguments", "")
+            alloc l := of(f, "language", "text")
+            if has_key(syntax.LANGUAGES, l) and l != d.language() { d.code.set_language(l) }
+            self.add_doc(d)
+            alloc c := of(f, "caret", [0, 0])
+            if type_of(c) == 5 and length(c) == 2 { d.code.edit.go(c, false) }
+        }
+        if all { self.at := first + of(session, "at", 0) }
+        # its drafts go once they are in the session of this one
+        if self.keep() { self.store.drop(id) }
+        return none
+    }
+
+    # --- telling what is going on ---
+
+    proc tell(says, color) {
+        self.says := says
+        self.says_color := color
+        self.refresh()
+        return none
+    }
+    proc hush() {
+        self.says := ""
+        self.says_color := "text"
+        return none
+    }
+    proc edited(d) {
+        d.kept := false
+        self.hush()
+        self.keep_soon()
+        if self.looking != none { self.count_soon() }
+        self.refresh()
+        return none
+    }
+    proc lines_moved(d, line, old, new) {
+        if old == new or length(d.problems) == 0 { return none }
+        d.problems := [[p[0] >= line + old ? p[0] + new - old : core.least_of(p[0], line + new - 1), p[1]] for p in d.problems]
+        return none
+    }
+    # The tabs, the title and the line at the bottom say what is so.
+    proc refresh() {
+        if length(self.docs) == 0 { return none }
+        alloc d := self.doc()
+        alloc names := self.names()
+        if names != self.tabs.names {
+            self.tabs.set_names(names, self.at)
+        } elif self.tabs.at != self.at {
+            self.tabs.set_at(self.at)
+        }
+        alloc title := f"{names[self.at]} - {NAME}"
+        if title != self.win.title { self.win.set_title(title) }
+        alloc e := d.code.edit
+        alloc says := self.says
+        alloc color := self.says_color
+        alloc wrong := d.problem_at(e.caret[0])
+        if wrong != "" and color == "text" {
+            says := wrong
+            color := "danger"
+        }
+        if says == "" { says := d.path }
+        alloc notes := [f"Line {e.caret[0] + 1}, column {e.caret[1] + 1}"]
+        if e.has_selection() {
+            alloc n := e.end()[0] - e.start()[0]
+            notes := [n == 0 ? f"{e.end()[1] - e.start()[1]} selected" : f"{n + 1} lines selected", *notes]
+        }
+        append(notes, d.code.unit[0] == 9 ? "Tabs" : f"{length(d.code.unit)} spaces")
+        append(notes, d.how.mark ? f"{d.how.coding} with mark" : d.how.coding)
+        append(notes, d.how.mixed ? "Mixed line ends" : (d.how.eol == "\n" ? "LF" : "CRLF"))
+        for l in LANGUAGES {
+            if l[1] == d.language() { append(notes, l[0]) }
+        }
+        self.status.tell(says, color, notes)
+        return none
+    }
+    # The names of the files; with their folder where two are the same.
+    proc names() {
+        alloc seen := {}
+        for d in self.docs { seen[d.name()] := (has_key(seen, d.name()) ? seen[d.name()] : 0) + 1 }
+        alloc out := []
+        for d2 in self.docs {
+            alloc n := d2.name()
+            if seen[n] > 1 and d2.path != "" { n := f"{n} ({path.basename(d2.folder())})" }
+            append(out, (d2.is_changed() ? "• " : "") + n)
+        }
+        return out
+    }
+
+    # Show a place in a file.
+    proc go_to(d, line, column) {
+        self.turn_to(self.index_of(d))
+        # what is above it can be seen too
+        d.code.show_line(line)
+        d.code.go([line, column], false)
+        return none
+    }
+    proc go_to_place(p, line) {
+        alloc d := self.open(whole(self.output.folder, p), false)
+        if d != none { self.go_to(d, line - 1, code.blanks(d.code.edit.lines[core.least_of(core.most_of(line, 1), length(d.code.edit.lines)) - 1])) }
+        return none
+    }
+
+    # --- finding ---
+
+    proc build_find() {
+        proc again(x) { self.search_again() }
+        self.find := ui.set(ui.Field("Find", "", again), {icon: "search", hint: "Find", grow: 1})
+        self.find.on_enter := proc(f) { self.find_next(1) }
+        self.with := ui.set(ui.Field("Replace with", "", none), {hint: "Replace with", grow: 1})
+        self.with.on_enter := proc(f) { self.replace_one() }
+        self.same_case := ui.set(ui.Check("Match case", false, again), {tip: "A and a are different letters"})
+        self.words := ui.set(ui.Check("Words", false, again), {tip: "Only whole words"})
+        self.pattern := ui.set(ui.Check("Pattern", false, again), {tip: "A regular expression: a+ [0-9] ^ $ | ( )"})
+        self.found := ui.set(ui.Label(""), {color: "muted", width: 110, place: "end"})
+        self.replace_row := ui.set(ui.Row([
+            self.with,
+            ui.Button("Replace", proc() { self.replace_one() }),
+            ui.Button("Replace all", proc() { self.replace_all() })
+            ]), {gap: 6})
+        self.find_bar := ui.set(FindBar(ui.set(ui.Column([
+            ui.set(ui.Row([
+                self.find, self.found,
+                ui.set(ui.Button("", proc() { self.find_next(-1) }), {icon: "up", tip: "The one before (Shift+F3)"}),
+                ui.set(ui.Button("", proc() { self.find_next(1) }), {icon: "down", tip: "The next one (F3)"}),
+                self.same_case, self.words, self.pattern,
+                ui.set(ui.Button("", proc() { self.hide_find() }), {icon: "close", flat: true, tip: "Close (Escape)"})
+                ]), {gap: 6}),
+            self.replace_row
+            ]), {gap: 6})), {pad: 8, shown: false})
+        self.find_bar.on_escape := proc() { self.hide_find() }
+        self.find_bar.on_back := proc() { self.find_next(-1) }
+        return none
+    }
+    proc show_find(replacing) {
+        alloc e := self.doc().code.edit
+        if e.has_selection() and e.start()[0] == e.end()[0] and self.find.focused() == false { self.find.set_text(e.selected()) }
+        self.replace_row.show(replacing)
+        self.find_bar.show(true)
+        self.from := e.start()
+        self.win.set_focus(self.find)
+        self.find.select_all()
+        self.search_again()
+        return none
+    }
+    proc hide_find() {
+        self.find_bar.show(false)
+        self.looking := none
+        self.search_here()
+        self.to_text()
+        return none
+    }
+    # What is looked for has changed.
+    proc search_again() {
+        self.looking := search.Search(self.find.text(), self.same_case.on, self.words.on, self.pattern.on)
+        self.find.bad := self.looking.wrong
+        self.search_here()
+        alloc e := self.doc().code.edit
+        alloc p := self.looking.next(e.lines, self.from, 1)
+        if p == none { p := [self.from, self.from] }
+        self.select(p)
+        return none
+    }
+    # The file that is shown shows what is found, and no other does.
+    proc search_here() {
+        for i, d in self.docs {
+            alloc on := self.looking != none and i == self.at
+            d.code.strong := on
+            d.code.found := on ? self.looker(d) : none
+            d.code.damage()
+        }
+        self.count_soon()
+        return none
+    }
+    proc looker(d) { return proc(line) { return self.looking.in_line(d.code.edit.lines[line]) } }
+    proc select(p) {
+        alloc c := self.doc().code
+        c.show_line(p[1][0])
+        c.go(p[0], false)
+        c.go(p[1], true)
+        return none
+    }
+    proc find_next(by) {
+        if self.looking == none {
+            if self.find.text() == "" { return self.show_find(false) }
+            self.looking := search.Search(self.find.text(), self.same_case.on, self.words.on, self.pattern.on)
+            if self.find_bar.shown { self.search_here() }
+        }
+        alloc e := self.doc().code.edit
+        alloc p := self.looking.next(e.lines, by > 0 ? e.end() : e.start(), by)
+        if p != none {
+            self.select(p)
+            self.from := p[0]
+        } elif self.find_bar.shown == false {
+            self.tell(f"There is no \"{self.find.text()}\"", "text")
+        }
+        if self.find_bar.shown == false { self.looking := none }
+        return none
+    }
+    proc new_text() {
+        alloc cps := utf8.cps(self.with.text())
+        if self.pattern.on == false { return cps }
+        alloc out := []
+        alloc i := 0
+        loop i < length(cps) {
+            alloc c := cps[i]
+            if c == 92 and i + 1 < length(cps) {
+                i += 1
+                c := cps[i] == 110 ? 10 : (cps[i] == 116 ? 9 : cps[i])
+            }
+            append(out, c)
+            i += 1
+        }
+        return out
+    }
+    # Replace the one that is selected, and go to the next.
+    proc replace_one() {
+        if self.looking == none { return none }
+        alloc c := self.doc().code
+        alloc e := c.edit
+        alloc p := self.looking.next(e.lines, e.start(), 1)
+        if p != none and e.has_selection() and p == [e.start(), e.end()] { c.put_in(self.new_text(), "") }
+        return self.find_next(1)
+    }
+    proc replace_all() {
+        if self.looking == none { return none }
+        alloc c := self.doc().code
+        alloc e := c.edit
+        alloc new := self.new_text()
+        alloc n := 0
+        alloc first := -1
+        alloc last := -1
+        for i, l in e.lines {
+            if length(self.looking.in_line(l)) > 0 {
+                if first < 0 { first := i }
+                last := i
+            }
+        }
+        if first < 0 { return self.tell("Nothing to replace", "text") }
+        alloc out := []
+        for i2 in first..=last {
+            alloc l2 := e.lines[i2]
+            alloc at := 0
+            if i2 > first { append(out, 10) }
+            for r in self.looking.in_line(l2) {
+                loop at < r[0] {
+                    append(out, l2[at])
+                    at += 1
+                }
+                for cp in new { append(out, cp) }
+                at := r[1]
+                n += 1
+            }
+            loop at < length(l2) {
+                append(out, l2[at])
+                at += 1
+            }
+        }
+        alloc was := e.caret
+        e.replace([first, 0], [last, length(e.lines[last])], out, "")
+        e.go(was, false)
+        c.told()
+        return self.tell(n == 1 ? "Replaced in one place" : f"Replaced in {n} places", "text")
+    }
+    # How many there are is counted between two pictures.
+    proc count_soon() {
+        self.count := none
+        if self.count_timer != 0 { self.win.cancel(self.count_timer) }
+        self.count_timer := 0
+        if self.looking == none or self.looking.is_empty() {
+            self.found.set_text(self.looking != none and self.looking.wrong != "" ? "Not a pattern" : "")
+            return none
+        }
+        self.count := {line: 0, n: 0}
+        self.count_timer := self.win.after(60, proc() { self.count_on() })
+        return none
+    }
+    proc count_on() {
+        self.count_timer := 0
+        if self.count == none or self.looking == none { return none }
+        alloc lines := self.doc().code.edit.lines
+        alloc end := time_ms() + 12
+        alloc c := self.count
+        loop c.line < length(lines) {
+            c.n += length(self.looking.in_line(lines[c.line]))
+            c.line += 1
+            if c.line % 256 == 0 and time_ms() > end {
+                self.count_timer := self.win.after(1, proc() { self.count_on() })
+                return none
+            }
+        }
+        self.found.set_text(c.n == 0 ? "Nowhere" : (c.n == 1 ? "One place" : f"{c.n} places"))
+        return none
+    }
+    proc ask_for_line() {
+        alloc c := self.doc().code
+        ui.prompt(self.win, "Go to line", f"Line, 1 to {length(c.edit.lines)}", f"{c.edit.caret[0] + 1}", "Go", proc(s) {
+            alloc n := places.number_at(s, 0)
+            if n == none { return none }
+            alloc col := n[1] < length(s) ? places.number_at(s, n[1] + 1) : none
+            self.go_to(self.doc(), core.most_of(1, n[0]) - 1, col == none ? 0 : core.most_of(1, col[0]) - 1)
+        })
+        return none
+    }
+
+    # --- programs ---
+
+    proc build_panel() {
+        self.doing := ui.set(ui.Label(""), {grow: 1, color: "muted"})
+        self.stopper := ui.set(ui.Button("Stop", proc() { self.stop() }), {icon: "stop"})
+        self.stopper.enabled := false
+        self.entry := ui.set(ui.Field("Input", "", none), {hint: "What the program reads, a line at a time", kind: "code"})
+        self.entry.on_enter := proc(f) {
+            if self.task != none and self.task.send(f.text() + "\n") {
+                self.output.say(utf8.cps(f.text() + "\n"))
+                f.set_text("")
+            }
+        }
+        self.entry.shown := false
+        self.panel := ui.set(ui.Column([
+            ui.set(ui.Box(ui.set(ui.Row([
+                self.doing, self.stopper,
+                ui.set(ui.Button("", proc() { self.show_panel(false) }), {icon: "close", flat: true, tip: "Close (Escape in the output)"})
+                ]), {gap: 6})), {pad: 4}),
+            ui.set(self.output, {grow: 1}), self.entry
+            ]), {gap: 0, shown: false})
+        self.output.on_escape := proc() { self.show_panel(false) }
+        return none
+    }
+    proc show_panel(on) {
+        self.panel.show(on)
+        if on == false { self.to_text() }
+        return none
+    }
+    # Look now and then at what the programs say, while there are any.
+    proc watch() {
+        if self.poll_timer == 0 {
+            self.poll_timer := self.win.every(POLL, proc() {
+                if self.task != none { self.task.poll() }
+                if self.checker != none { self.checker.poll() }
+                if self.task == none and self.checker == none {
+                    self.win.cancel(self.poll_timer)
+                    self.poll_timer := 0
+                }
+            })
+        }
+        return none
+    }
+    # Start a program and show what it says. `then` is given its code.
+    proc launch(says, argv, folder, then) {
+        if self.task != none { return self.tell("Another program is running. Stop it first (Shift+F5).", "danger") }
+        self.forget_problems(self.docs)
+        self.output.start(folder)
+        self.show_panel(true)
+        self.doing.set_text(says)
+        try {
+            self.task := task.Task(argv, folder, proc(cps) { self.output.say(cps) }, proc(code) {
+                self.task := none
+                self.stopper.enable(false)
+                self.entry.show(false)
+                alloc n := self.take_problems(self.output.text(), folder)
+                then(code)
+                if n > 0 { self.tell_problems(n) }
+                self.refresh()
+            })
+        } except e {
+            return self.no_omg(argv[0], e)
+        }
+        self.stopper.enable(true)
+        self.watch()
+        return none
+    }
+    proc no_omg(name, e) {
+        self.doing.set_text("")
+        ui.message(self.win, "The program cannot be started", f"{name}: {reason(e)}. Set OMG to the path of the omg command.", "error")
+        return none
+    }
+    proc stop() {
+        if self.task != none { self.task.stop() }
+        return none
+    }
+    # What the compiler found goes to the files that are open.
+    proc take_problems(text, folder) {
+        alloc n := 0
+        for p in places.problems(text) {
+            alloc d2 := self.with_path(whole(folder, p.path))
+            n += 1
+            if d2 != none {
+                alloc it := [core.least_of(core.most_of(p.line, 1), length(d2.code.edit.lines)) - 1, p.says]
+                if (it in d2.problems) == false { append(d2.problems, it) }
+            }
+        }
+        self.doc().code.damage()
+        return n
+    }
+    proc forget_problems(docs) {
+        for d in docs {
+            d.problems := []
+            d.code.damage()
+        }
+        return none
+    }
+    proc tell_problems(n) { return self.tell(f"{n == 1 ? "One problem" : f"{n} problems"}: F8 goes to the next", "text") }
+    # To the next line that something is wrong with.
+    proc next_problem() {
+        alloc d := self.doc()
+        alloc here := d.code.edit.caret[0]
+        alloc best := -1
+        for p in d.problems {
+            if p[0] > here and (best < 0 or best <= here or p[0] < best) { best := p[0] }
+            if p[0] <= here and (best < 0 or best <= here and p[0] < best) { best := p[0] }
+        }
+        if best >= 0 { return self.go_to(d, best, code.blanks(d.code.edit.lines[best])) }
+        for other in self.docs {
+            if length(other.problems) > 0 { return self.go_to(other, other.problems[0][0], 0) }
+        }
+        return self.tell("There are no problems", "text")
+    }
+
+    # Save it and then do this with its file.
+    proc with_file(fn) {
+        alloc d := self.doc()
+        if d.path != "" and d.is_changed() == false and d.gone == false and d.how.time != 0 { return fn(d) }
+        return self.save(d, proc() { return fn(d) })
+    }
+    # Ask the compiler; `aloud` when the user wants to know.
+    proc check(d, aloud) {
+        if self.checker != none { self.checker.stop() }
+        alloc said := []
+        try {
+            self.checker := task.Task([self.omg, "--check", d.path], d.home(), proc(cps) { append(said, utf8.encode(cps)) }, proc(code) {
+                alloc mine := self.checker
+                self.checker := none
+                if mine.asked > 0 { return none }        # there is a later one
+                alloc text := list_join(said, "")
+                self.forget_problems([d])
+                alloc n := self.take_problems(text, d.home())
+                if n > 0 {
+                    self.tell_problems(n)
+                } elif code != 0 {
+                    self.tell(str.trim(text), "danger")
+                } elif aloud {
+                    self.tell("No problems", "text")
+                }
+                self.refresh()
+            })
+        } except e {
+            if aloud { self.no_omg(self.omg, e) }
+            return none
+        }
+        self.watch()
+        return none
+    }
+    proc run_it() {
+        self.with_file(proc(d) {
+            alloc began := time_ms()
+            self.entry.show(true)
+            self.launch(f"{d.name()} is running", [self.omg, d.path, *words_of(d.arguments)], d.home(), proc(code) {
+                alloc s := (time_ms() - began) // 100
+                self.doing.set_text(f"{d.name()} {ended(code)} after {s // 10}.{s % 10} s")
+            })
+        })
+        return none
+    }
+    proc build_it() {
+        self.with_file(proc(d) {
+            self.launch(f"{d.name()} is being built", [self.omg, "--build", d.path], d.home(), proc(code) {
+                self.doing.set_text(code == 0 ? f"{d.name()} is built" : f"{d.name()} was not built")
+            })
+        })
+        return none
+    }
+    # omg --fmt changes the file; the text follows.
+    proc format() {
+        self.with_file(proc(d) {
+            alloc said := []
+            try {
+                task.Task([self.omg, "--fmt", d.path], d.home(), proc(cps) { append(said, utf8.encode(cps)) }, proc(code) {
+                    if code != 0 { return self.tell(str.trim(list_join(said, "")), "danger") }
+                    alloc f := files.load(d.path)
+                    d.code.adopt(f.cps)
+                    d.code.edit.mark_saved()
+                    d.how.time := f.time
+                    self.tell("Formatted", "text")
+                }).wait()
+            } except e {
+                self.no_omg(self.omg, e)
+            }
+        })
+        return none
+    }
+
+    # --- the menus ---
+
+    proc file_menu() {
+        alloc d := self.doc()
+        alloc recent := [self.recent_item(p) for p in self.settings.recent if self.with_path(p) == none]
+        alloc again := ui.more("Open again", recent)
+        again.enabled := length(recent) > 0
+        alloc save := ui.item("Save", "Ctrl+S", proc() { self.save(self.doc(), none) })
+        return [
+            ui.item("New", "Ctrl+N", proc() { self.new_doc() }), ui.item("Open...", "Ctrl+O", proc() { self.ask_to_open() }), again, ui.line(),
+            save, ui.item("Save as...", "Ctrl+Shift+S", proc() { self.save_as(self.doc(), none) }), ui.item("Save all", "", proc() { self.save_all() }), ui.line(),
+            ui.more("Line ends", [
+                ui.tick("LF: Linux, macOS, OMG OS", d.how.eol == "\n", proc(on) { self.set_eol("\n") }),
+                ui.tick("CRLF: Windows", d.how.eol != "\n", proc(on) { self.set_eol("\r\n") })
+            ]), ui.line(),
+            ui.item("Close", "Ctrl+W", proc() { self.close_doc(self.doc(), none) }), ui.item("Quit", "Ctrl+Q", proc() { self.quit() })
+        ]
+    }
+    proc recent_item(p) { return ui.item(p, "", proc() { self.open(p, false) }) }
+    proc save_all() {
+        for d in self.docs {
+            if d.is_changed() and d.path != "" { self.save(d, none) }
+        }
+        return none
+    }
+    proc set_eol(eol) {
+        alloc d := self.doc()
+        if d.how.eol != eol or d.how.mixed {
+            d.how.eol := eol
+            d.how.mixed := false
+            d.unsaved := true
+            self.edited(d)
+        }
+        return none
+    }
+    # Nothing is asked: what is not saved is there again the next time.
+    proc quit() {
+        self.end()
+        self.win.quit()
+        return none
+    }
+
+    proc edit_menu() {
+        proc c() { return self.doc().code }
+        alloc e := c().edit
+        proc does(text, key, fn, can) {
+            alloc it := ui.item(text, key, proc() {
+                fn(c())
+                self.to_text()
+            })
+            it.enabled := can
+            return it
+        }
+        alloc some := e.has_selection()
+        return [
+            does("Undo", "Ctrl+Z", proc(k) { k.undo() }, e.can_undo()), does("Redo", "Ctrl+Y", proc(k) { k.redo() }, e.can_redo()), ui.line(),
+            does("Cut", "Ctrl+X", proc(k) { k.cut() }, some), does("Copy", "Ctrl+C", proc(k) { k.copy() }, some),
+            does("Paste", "Ctrl+V", proc(k) { k.paste() }, true), does("Select all", "Ctrl+A", proc(k) { k.select_all() }, true), ui.line(),
+            does("Comment", "Ctrl+/", proc(k) { k.comment_lines() }, length(c().syntax.line) > 0),
+            does("Indent", "Ctrl+]", proc(k) { k.indent_lines() }, true), does("Unindent", "Ctrl+[", proc(k) { k.unindent_lines() }, true),
+            does("Double the line", "Ctrl+D", proc(k) { k.double_lines() }, true), does("Delete the line", "Ctrl+Shift+K", proc(k) { k.erase_lines() }, true),
+            does("Move the line up", "Alt+Up", proc(k) { k.move_lines(-1) }, true), does("Move the line down", "Alt+Down", proc(k) { k.move_lines(1) }, true)
+        ]
+    }
+    proc search_menu() {
+        return [
+            ui.item("Find...", "Ctrl+F", proc() { self.show_find(false) }), ui.item("Find the next", "F3", proc() { self.find_next(1) }),
+            ui.item("Find the one before", "Shift+F3", proc() { self.find_next(-1) }), ui.item("Replace...", "Ctrl+H", proc() { self.show_find(true) }), ui.line(),
+            ui.item("Go to line...", "Ctrl+G", proc() { self.ask_for_line() }),
+            ui.item("Go to the other bracket", "Ctrl+B", proc() { self.doc().code.go_to_pair() })
+        ]
+    }
+    proc program_menu() {
+        alloc omg := self.doc().language() == "omg"
+        proc does(text, key, fn, can) {
+            alloc it := ui.item(text, key, fn)
+            it.enabled := can
+            return it
+        }
+        return [
+            does("Run", "F5", proc() { self.run_it() }, omg and self.task == none),
+            does("Run with...", "Ctrl+F5", proc() {
+                ui.prompt(self.win, "Run with", "Arguments", self.doc().arguments, "Run", proc(s) {
+                    alloc d := self.doc()
+                    d.arguments := s
+                    self.run_it()
+                })
+                }, omg and self.task == none),
+            does("Build", "F6", proc() { self.build_it() }, omg and self.task == none),
+            does("Stop", "Shift+F5", proc() { self.stop() }, self.task != none), ui.line(),
+            does("Check", "F7", proc() { self.with_file(proc(d) { return self.check(d, true) }) }, omg),
+            does("The next problem", "F8", proc() { self.next_problem() }, true), does("Format", "Ctrl+Shift+I", proc() { self.format() }, omg)
+        ]
+    }
+    proc view_menu() {
+        proc scale(by) {
+            return proc() {
+                self.win.restyle(core.most_of(0.75, core.least_of(3.0, theme.now.scale + by)), theme.now.name)
+            }
+        }
+        proc language(l) { return ui.tick(l[0], self.doc().language() == l[1], proc(on) {
+            self.doc().code.set_language(l[1])
+            self.refresh()
+        }) }
+        return [
+            ui.tick("Break long lines", self.settings.wrap, proc(on) { self.set_view("wrap", on) }),
+            ui.tick("Line numbers", self.settings.numbers, proc(on) { self.set_view("numbers", on) }),
+            ui.tick("Output", self.panel.shown, proc(on) { self.show_panel(on) }), ui.line(), ui.more("Language", [language(l) for l in LANGUAGES]), ui.line(),
+            ui.item("Larger", "Ctrl++", scale(0.25)), ui.item("Smaller", "Ctrl+-", scale(-0.25)),
+            ui.tick("Dark", theme.now.name == "dark", proc(on) { self.win.restyle(theme.now.scale, on ? "dark" : "light") })
+        ]
+    }
+    proc set_view(name, on) {
+        self.settings[name] := on
+        self.store.put_settings(self.settings)
+        for d in self.docs {
+            d.code[name] := on
+            d.code.changed()
+        }
+        self.to_text()
+        return none
+    }
+}
+
+# The find bar: Escape closes it from anywhere in it.
+class FindBar extends core.Box {
+    alloc on_escape := none
+    alloc on_back := none
+    proc key(name, held) {
+        if name == "escape" and held == 0 {
+            self.on_escape()
+            return true
+        }
+        if name == "enter" and held == core.SHIFT {
+            self.on_back()
+            return true
+        }
+        return false
+    }
+}
+
+# --- small things -------------------------------------------------------------------
+
+# The path of a file that a program named which runs in this folder.
+proc whole(folder, p) { return path.normalize(folder == "" or path.is_abs(p) ? p : path.join(folder, p)) }
+
+# When a file was written, or 0 if it is not there.
+proc time_of(p) {
+    try {
+        return file_mtime(p)
+    } except e {
+        return 0
+    }
+}
+# What went wrong, without the kind of the error.
+proc reason(e) {
+    alloc s := f"{e}"
+    alloc at := str_find(s, ": ")
+    return at < 0 ? s : s[at + 2:]
+}
+proc ended(code) { return code == 0 ? "has ended" : (code > 128 ? "was stopped" : f"has ended with code {code}") }
+
+# The words of a command line: "a 'b c'" is a and b c.
+proc words_of(s) {
+    alloc out := []
+    alloc word := ""
+    alloc some := false
+    alloc quote := ""
+    for c in s {
+        if quote != "" {
+            if c == quote { quote := "" } else { word += c }
+        } elif c == "\"" or c == "'" {
+            quote := c
+            some := true
+        } elif c == " " {
+            if some { append(out, word) }
+            word := ""
+            some := false
+        } else {
+            word += c
+            some := true
+        }
+    }
+    if some { append(out, word) }
+    return out
+}

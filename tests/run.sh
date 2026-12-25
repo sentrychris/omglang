@@ -38,6 +38,7 @@ BESIDE=(
     db
     draw
     ui
+    edit
     gb
     gba
     process
