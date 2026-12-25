@@ -216,13 +216,14 @@ file is for.
 
 The window server and, later, the shell and the applications of the
 desktop, as ordinary programs
-([ADR 4](../adr/0004-the-desktop-is-programs.md)). Linux only so far.
+([ADR 4](../adr/0004-the-desktop-is-programs.md)). Linux and OMG OS.
 Guide: [its README](../../tools/desktop/README.md), with a table of the
 files.
 
 ```sh
 bin/omg --build tools/desktop/server/server.omg omg-desktop
 ./omg-desktop --window --run ./browser      # in a window
+./omg-desktop --screen --run ./browser      # on /dev/fb0 with /dev/input
 ./omg-desktop --script steps.txt            # no screen: clicks, types, saves pictures
 ```
 

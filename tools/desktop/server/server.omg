@@ -12,11 +12,12 @@
 #   ./omg-desktop --window
 #
 # Options:
+#   --screen          use the whole screen of this machine (/dev/fb0, /dev/input)
 #   --window          show the screen in a window of the desktop you are on
 #   --size WxH        how large the screen is (1024x768)
-#   --display N       the number of the display, for port 6000 + N of this machine
-#                     (the first free one from 20 on)
+#   --display N       the number of the display (the first free one from 20 on)
 #   --layout NAME     what is printed on the keys: us, gb, de, fr
+#   --devices DIR     with --screen: DIR/dev/fb0 and so on, for tests
 #   --script FILE     do what the file says (see script.omg); without
 #                     --window the picture stays in memory
 #   --run COMMAND ... start this program once the server is up; the last option
@@ -30,13 +31,14 @@ import "keyboard.omg" as keyboard
 import "input.omg" as input
 import "output.omg" as output
 import "script.omg" as script
+import "devices.omg" as devices
 
 alloc FRAME := 8                     # the least time between two pictures, in ms
 
-alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: []}
+alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: [], devices: ""}
 
 proc usage(why) {
-    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window] [--size WxH] [--display N] [--layout us|gb|de|fr] [--script FILE] [--run COMMAND ...]")
+    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window | --screen] [--size WxH] [--display N] [--layout us|gb|de|fr] [--script FILE] [--run COMMAND ...]")
 }
 
 proc number(text, low, high) {
@@ -53,8 +55,8 @@ proc read_options() {
     loop i < length(args) {
         alloc a := args[i]
         i += 1
-        if a == "--window" {
-            opt.kind := "window"
+        if a == "--window" or a == "--screen" {
+            opt.kind := a[2:]
             continue
         }
         if i >= length(args) {
@@ -72,6 +74,8 @@ proc read_options() {
         } elif a == "--layout" {
             if not keyboard.has_layout(v) { usage(f"there is no keyboard {v}") }
             keyboard.use(v)
+        } elif a == "--devices" {
+            opt.devices := v
         } elif a == "--script" {
             opt.script := v
         } elif a == "--run" {
@@ -92,7 +96,7 @@ proc make_secret() {
     if dir == none or dir == "" {
         dir := env_get("HOME")
         if dir == none or dir == "" { dir := "/tmp" }
-        dir := dir + "/.omg-desktop"
+        dir := (dir == "/" ? "" : dir) + "/.omg-desktop"
     } else {
         dir := dir + "/omg-desktop"
     }
@@ -112,23 +116,27 @@ proc make_secret() {
     return path
 }
 
+alloc started := []                  # the programs that this one has started
+
 # Start a program on this display.
-proc start(command, listener, secret) {
-    if fork() != 0 {
-        return none
-    }
-    # the child has a copy of every connection, and lets go of them
-    tcp_close(listener)
-    for p in peers.all() {
-        tcp_close(p.fd)
-    }
-    alloc code := 127
+proc start(command, secret) {
     try {
-        code := subprocess(["/usr/bin/env", f"DISPLAY=127.0.0.1:{opt.display}", f"XAUTHORITY={secret}"] + command)
+        alloc p := process_start(command, {
+            env: {"DISPLAY": f":{opt.display}", "XAUTHORITY": secret}
+        })
+        append(started, p.process)
     } except e {
         emit f"omg-desktop: cannot start {command[0]}: {e}"
     }
-    exit(code)
+    return none
+}
+
+# A program that has ended is remembered by the system until somebody asks.
+proc ask_after() {
+    if length(started) > 0 {
+        started := [p for p in started if process_wait(p, 0) == none]
+    }
+    return none
 }
 
 proc let_in(listener) {
@@ -170,12 +178,35 @@ proc attend(p) {
     return none
 }
 
+# Where programs look for a display of this machine: a socket with a
+# name. Only this user may use it, on top of having to know the secret.
+alloc SOCKETS := "/tmp/.X11-unix"
+
+# A server that crashed leaves its socket behind, and nobody answers there.
+proc clear_away(path) {
+    if not file_exists(path) {
+        return none
+    }
+    try {
+        tcp_close(tcp_connect("unix:" + path, 0))
+    } except e {
+        try { file_remove(path) } except e2 { }
+    }
+    return none
+}
+
 proc listen() {
+    if not is_dir(SOCKETS) {
+        make_dir(SOCKETS)
+        chmod(SOCKETS, 0o1777)       # everybody may have a display of their own
+    }
     alloc n := opt.display < 0 ? 20 : opt.display
     loop true {
+        clear_away(f"{SOCKETS}/X{n}")
         try {
-            alloc l := tcp_listen("127.0.0.1", 6000 + n)
+            alloc l := tcp_listen(f"unix:{SOCKETS}/X{n}", 0)
             opt.display := n
+            chmod(f"{SOCKETS}/X{n}", 0o700)
             return l
         } except e {
             if opt.display >= 0 or n == 200 {
@@ -188,6 +219,15 @@ proc listen() {
 
 proc main() {
     read_options()
+    if opt.kind == "screen" {
+        try {
+            alloc [ww, h] := devices.size(opt.devices)
+            opt.w := ww
+            opt.h := h
+        } except e {
+            exit_with_error(f"omg-desktop: cannot use the screen: {e}")
+        }
+    }
     screen.setup(opt.w, opt.h)
     input.setup()
     alloc listener := listen()
@@ -197,9 +237,9 @@ proc main() {
     if opt.script != false {
         script.load(opt.script)
     }
-    emit f"DISPLAY=127.0.0.1:{opt.display} XAUTHORITY={secret}"
+    emit f"DISPLAY=:{opt.display} XAUTHORITY={secret}"
     if length(opt.run) > 0 {
-        start(opt.run, listener, secret)
+        start(opt.run, secret)
     }
     interrupted()
     alloc drawn := 0
@@ -212,7 +252,7 @@ proc main() {
         } elif opt.script != false and wait > 10 {
             wait := 10
         }
-        alloc reads := [listener]
+        alloc reads := [listener] + output.handles()
         for p in peers.all() {
             append(reads, p.fd)
         }
@@ -220,6 +260,8 @@ proc main() {
         for fd in readable {
             if fd == listener {
                 let_in(listener)
+            } elif output.has(fd) {
+                output.read(fd)
             } else {
                 alloc p := peers.of(fd)
                 if p != false {
@@ -231,12 +273,13 @@ proc main() {
             break
         }
         clipboard.tick()
+        ask_after()
         peers.late()
         bury()
         if opt.script != false {
             alloc next := script.step(length(readable) > 0 or screen.changed())
             if type_of(next) == 5 {
-                start(next, listener, secret)
+                start(next, secret)
             } elif next == false {
                 break
             }
@@ -260,6 +303,8 @@ proc main() {
         tcp_close(p.fd)
     }
     tcp_close(listener)
+    file_remove(f"{SOCKETS}/X{opt.display}")
+    output.close()
     file_remove(secret)
     return none
 }

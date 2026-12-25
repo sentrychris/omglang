@@ -11,6 +11,9 @@
 #   protocol  a program that speaks the protocol itself: who is let in,
 #             what is refused, what a shell can see and do, and thousands
 #             of random requests that must not hurt anybody else.
+#   screen    the server with a screen, a mouse and a keyboard of its own
+#             (--screen), which here are a file and two pipes with the
+#             formats of Linux.
 #   nested    the server in a window of another one, which is how
 #             `--window` works on any desktop.
 #
@@ -39,7 +42,7 @@ dt_build() {
 dt_run() {
     sed -e "s|ECHO|$DT/echo|" -e "s|LOGS|$DT|" -e "s|PROTOCOL|$DT/protocol.sh|" -e "s|INNER|$DT/inner.sh|" \
         "tests/desktop/$1.script" > "$DT/$1.script"
-    "${@:2}" --script "$DT/$1.script" 2>&1 | grep -v '^DISPLAY=' > "$DT/$1.out"
+    "${@:2}" --script "$DT/$1.script" 2>&1 | grep --line-buffered -v '^DISPLAY=' > "$DT/$1.out"
 }
 
 # dt_told <log>: what a program wrote down. It gives the file its name
@@ -51,6 +54,11 @@ dt_told() {
         tries=$((tries + 1))
     done
     cat "$1" 2>&1
+}
+
+# dt_bytes <offset>: a pixel of the made-up screen.
+dt_bytes() {
+    od -An -tx1 -j "$1" -N 4 "$DT/dev/fb0" | tr -d ' \n'
 }
 
 section "Desktop: the window server (tools/desktop/server)"
@@ -90,6 +98,62 @@ else
         "OMG desktop: 640x400 at 192,141 front" "$(cat "$DT/nested.out")"
     assert_eq "keys, clicks and the clipboard go through both" \
         "$(cat tests/desktop/inner.expected)" "$(dt_told "$DT/inner")"
+
+    # A screen of 400 x 300, with 16 more pixels in memory for each row.
+    mkdir -p "$DT/sys/class/graphics/fb0" "$DT/dev/input"
+    echo 400,300 > "$DT/sys/class/graphics/fb0/virtual_size"
+    echo 32 > "$DT/sys/class/graphics/fb0/bits_per_pixel"
+    echo 1664 > "$DT/sys/class/graphics/fb0/stride"
+    : > "$DT/dev/fb0"
+    mkfifo "$DT/dev/input/event0" "$DT/dev/input/event1"
+    exec 7<> "$DT/dev/input/event0" 8<> "$DT/dev/input/event1"
+    source tests/desktop/evdev.sh
+    rm -f "$DT/one"
+    : > "$DT/screen.out"
+    dt_run screen "$DT/server" --screen --devices "$DT" &
+    dt_pid=$!
+    tries=0
+    while ! grep -q '^ready' "$DT/screen.out" && [ $tries -lt 300 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    {
+        # from the middle of the screen, 30 to the left and 10 up, in two parts
+        evdev 2 0 -20; evdev 0 0 0; evdev 2 0 -10; evdev 2 1 -10; evdev 0 0 0
+        evdev 1 272 1; evdev 0 0 0; evdev 1 272 0; evdev 0 0 0        # the left button
+        evdev 1 273 1; evdev 0 0 0; evdev 1 273 0; evdev 0 0 0        # and the right one
+        evdev 2 8 -1; evdev 0 0 0                                     # the wheel
+    } >&8
+    {
+        evdev 1 42 1; evdev 1 30 1; evdev 1 30 2; evdev 1 30 0; evdev 1 42 0   # Shift and a, which repeats
+        evdev 1 35 1; evdev 1 35 0                                             # h
+    } >&7
+    wait "$dt_pid"
+    exec 7>&- 8>&-
+    assert_eq "a screen of its own: what the server says" \
+        "$(printf '%s\n' ready "one: 200x100 at 100,85 front")" "$(cat "$DT/screen.out")"
+    assert_eq "mouse and keyboard come from the devices" \
+        "$(cat tests/desktop/screen.expected)" "$(dt_told "$DT/one")"
+    # byte 1664 * y + 4 * x: the bare screen, the window, the end of the last row
+    assert_eq "the picture is where the screen is" "a56e3bff 40802000 499136" \
+        "$(dt_bytes $((1664 * 5 + 20))) $(dt_bytes $((1664 * 120 + 800))) $(wc -c < "$DT/dev/fb0")"
+
+    # One that was killed leaves its socket there, and the next one of the
+    # same number has to get past it.
+    for again in 1 2; do
+        "$DT/server" --display 187 > "$DT/again.out" 2>&1 &
+        dt_pid=$!
+        tries=0
+        while ! grep -q . "$DT/again.out" && [ $tries -lt 100 ]; do
+            sleep 0.05
+            tries=$((tries + 1))
+        done
+        [ $again = 2 ] && dt_left="$(ls /tmp/.X11-unix/X187)"
+        kill -$((again == 1 ? 9 : 15)) "$dt_pid"
+        wait "$dt_pid" 2> /dev/null
+    done
+    assert_eq "a server starts where another one crashed" "DISPLAY=:187 /tmp/.X11-unix/X187 " \
+        "$(cut -d ' ' -f 1 "$DT/again.out") $dt_left $(ls /tmp/.X11-unix/X187 2> /dev/null)"
 
     # The interpreter runs it too, only slower.
     rm -f "$DT/one" "$DT/two"
