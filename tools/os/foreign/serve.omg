@@ -1,0 +1,268 @@
+;;;omg
+
+# tools/os/foreign/serve.omg
+#
+# Answers what the kernel asks about a filesystem that a program looks after: the protocol of
+# Linux for that, FUSE (include/uapi/linux/fuse.h, version 7), which OMG OS speaks as well.
+# Requests are read from /dev/fuse, one at a time, and answers written there.
+#
+# Nothing can be changed here, so the kernel may remember every answer for as long as it
+# likes. `fs` is a filesystem as in ext4.omg.
+
+import "disk.omg" as disk
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+
+alloc LOOKUP := 1
+alloc FORGET := 2
+alloc GETATTR := 3
+alloc READLINK := 5
+alloc OPEN := 14
+alloc READ := 15
+alloc STATFS := 17
+alloc RELEASE := 18
+alloc INIT := 26
+alloc OPENDIR := 27
+alloc READDIR := 28
+alloc RELEASEDIR := 29
+alloc DESTROY := 38
+alloc FORGET_MANY := 42
+# SETATTR, SYMLINK, MKNOD, MKDIR, UNLINK, RMDIR, RENAME, LINK, WRITE, SETXATTR, REMOVEXATTR,
+# CREATE, FALLOCATE, RENAME2, COPY_FILE_RANGE, TMPFILE
+alloc CHANGES := [4, 6, 8, 9, 10, 11, 12, 13, 16, 21, 24, 35, 43, 45, 47, 51]
+
+alloc ENOENT := 2
+alloc EIO := 5
+alloc EACCES := 13
+alloc EINVAL := 22
+alloc EROFS := 30
+alloc ENOSYS := 38
+alloc ENAMETOOLONG := 36
+alloc EOPNOTSUPP := 95
+alloc ENOMEDIUM := 123
+
+alloc HEAD := 40                        # bytes in front of every request
+# The kernel gives one request at a time to whoever has room for this many bytes, which is
+# more than any has here, and refuses to read into less.
+alloc REQUEST := 8192
+alloc LARGEST_READ := 1_048_576
+alloc LONGEST_LINK := 4095
+alloc FOREVER := 0x7FFF_FFFF            # seconds
+alloc KEEP := 2                         # what is known of a file from the last time still holds
+alloc MODES := {file: 0o100000, dir: 0o040000, link: 0o120000}
+alloc TYPES := {file: 8, dir: 4, link: 10, other: 0}
+alloc SECOND := 1_000_000_000
+
+proc _le(n, size) {
+    alloc out := bytes_repeat(0, size)
+    for i in 0..size { out[i] := (n >> (8 * i)) & 255 }
+    return out
+}
+proc _none(n) { return bytes_repeat(0, n) }
+proc _put(b, at, n, size) {
+    for i in 0..size { b[at + i] := (n >> (8 * i)) & 255 }
+    return none
+}
+# Numbers in requests have 64 bits without a sign, and everything above 2^62 is nonsense.
+proc _u64(b, at) {
+    alloc n := u32(b, at) | (u32(b, at + 4) << 32)
+    return n < 0 ? 1 << 62 : n
+}
+
+# What an error of a filesystem is for a program that reads it.
+proc error_of(e) {
+    for [word, nr] in [["encrypted:", EACCES], ["not supported:", EOPNOTSUPP], ["not here:", ENOMEDIUM]] {
+        if str_find(e, word) >= 0 { return nr }
+    }
+    return EIO
+}
+
+# `o` has `owner`, [uid, gid] of whom everything belongs to and who may read all of it, or
+# none to leave that as it is on the disk; `at`, the path where it is mounted, for links of
+# Windows; and `say`, which gets a line about each kind of trouble.
+class Server {
+    alloc ended := false
+
+    proc init(fs, o) {
+        self.fs := fs
+        self.o := o
+        self.lists := disk.Names(disk.KEPT_NAMES)       # of directories that somebody is reading
+        self.told := {}
+    }
+
+    # The kernel wants the number 1 for the topmost directory.
+    proc _number(id) { return id == 1 ? self.fs.root : id }
+    proc _id(nr) { return nr == self.fs.root ? 1 : nr }
+
+    # The answer to a request, as bytes, or none when it wants none.
+    proc answer(b) {
+        if length(b) < HEAD or u32(b, 0) != length(b) { return none }
+        alloc what := u32(b, 4)
+        if what == FORGET or what == FORGET_MANY { return none }
+        alloc [fault, body] := [0, none]
+        try { [fault, body] := self._do(what, self._number(_u64(b, 16)), b[HEAD:]) } except e {
+            fault := error_of(e)
+            self._tell(e)
+        }
+        if fault != 0 { body := to_bytes([]) }
+        alloc head := bytes_repeat(0, 16)
+        _put(head, 0, 16 + length(body), 4)
+        _put(head, 4, 0 - fault, 4)
+        bytes_copy(b, 8, head, 8, 8)
+        return head + body
+    }
+
+    # The same trouble is told once.
+    proc _tell(e) {
+        e := disk.reason(e)
+        if e in self.told or length(self.told) >= 100 { return none }
+        self.told[e] := true
+        return self.o.say(e)
+    }
+
+    proc _do(what, nr, b) {
+        alloc fs := self.fs
+        if what == LOOKUP {
+            alloc n := 0
+            loop n < length(b) and b[n] != 0 { n += 1 }
+            alloc child := fs.look(nr, bytes_to_string(b[:n]))
+            # That there is nothing can be remembered as well: number 0.
+            if child == none { return [0, _none(16) + _le(FOREVER, 8) + _none(104)] }
+            return [0, _le(self._id(child), 8) + _le(0, 8) + _le(FOREVER, 8) + _le(FOREVER, 8) + _le(0, 8) + self._attr(child)]
+        }
+        if what == GETATTR { return [0, _le(FOREVER, 8) + _le(0, 8) + self._attr(nr)] }
+        if what == READLINK {
+            alloc t := self._target(nr)
+            return length(t) > LONGEST_LINK ? [ENAMETOOLONG, none] : [0, t]
+        }
+        if what == OPEN {
+            if u32(b, 0) & 3 != 0 { return [EROFS, none] }
+            fs.read(nr, 0, 1)           # whether that can be done at all is said now
+            return [0, _le(0, 8) + _le(KEEP, 4) + _le(0, 4)]
+        }
+        if what == READ {
+            alloc n := u32(b, 16)
+            return n > LARGEST_READ ? [EINVAL, none] : [0, fs.read(nr, _u64(b, 8), n)]
+        }
+        if what == OPENDIR {
+            self._list(nr)
+            return [0, _none(16)]
+        }
+        if what == READDIR { return [0, self._names(nr, _u64(b, 8), u32(b, 16))] }
+        if what == RELEASE or what == RELEASEDIR { return [0, to_bytes([])] }
+        if what == STATFS { return [0, self._space()] }
+        if what == INIT { return self._begin(b) }
+        if what == DESTROY {
+            self.ended := true
+            return [0, to_bytes([])]
+        }
+        return [what in CHANGES ? EROFS : ENOSYS, none]
+    }
+
+    proc _begin(b) {
+        if u32(b, 0) != 7 { return [EINVAL, none] }
+        alloc out := bytes_repeat(0, 64)
+        _put(out, 0, 7, 4)
+        _put(out, 4, 31, 4)
+        _put(out, 8, u32(b, 8), 4)                      # how far it may read ahead: as it likes
+        # Several reads at once, directories too, links are remembered, and up to 256 pages
+        # in one request.
+        _put(out, 12, u32(b, 12) & (1 | 1 << 18 | 1 << 22 | 1 << 23), 4)
+        _put(out, 16, 12, 2)
+        _put(out, 18, 9, 2)
+        _put(out, 20, 4096, 4)                          # the most to be written, which is refused
+        _put(out, 24, 1, 4)                             # times are exact to 1 ns
+        _put(out, 28, 256, 2)
+        return [0, out]
+    }
+
+    proc _attr(nr) {
+        alloc i := self.fs.info(nr)
+        alloc size := i.kind == "link" ? length(self._target(nr)) : i.size
+        alloc [mode, uid, gid] := [i.mode & 0o777, i.uid, i.gid]
+        if self.o.owner != none {
+            [uid, gid] := self.o.owner
+            mode := i.kind == "dir" ? 0o500 : (0o400 | (mode & 0o100))
+            if i.kind == "link" { mode := 0o777 }
+        }
+        alloc out := bytes_repeat(0, 88)
+        _put(out, 0, nr, 8)
+        _put(out, 8, size, 8)
+        _put(out, 16, i.blocks, 8)
+        for k, t in [i.atime, i.mtime, i.ctime] {
+            alloc s := t // SECOND
+            _put(out, 24 + k * 8, s, 8)
+            _put(out, 48 + k * 4, t - s * SECOND, 4)
+        }
+        _put(out, 60, (i.kind == "other" ? i.type : MODES[i.kind]) | mode, 4)
+        _put(out, 64, i.links, 4)
+        _put(out, 68, uid, 4)
+        _put(out, 72, gid, 4)
+        _put(out, 76, i.rdev, 4)
+        _put(out, 80, 4096, 4)
+        return out
+    }
+
+    # Absolute links of Windows count from the disk that they are on.
+    proc _target(nr) {
+        alloc t := self.fs.target(nr)
+        return self.fs.kind == "ntfs" and length(t) > 0 and t[0] == 47 ? string_bytes(self.o.at) + t : t
+    }
+
+    proc _list(nr) {
+        return self.lists.get(nr) ?? self.lists.put(nr, [[".", nr, "dir"], ["..", nr, "dir"], *self.fs.list(nr)])
+    }
+
+    # As many names as fit into n bytes, from the one with number `at` on.
+    proc _names(nr, at, n) {
+        alloc list := self._list(nr)
+        alloc out := to_bytes([])
+        loop at < length(list) {
+            alloc [name, child, kind] := list[at]
+            alloc b := string_bytes(name)
+            alloc long := (24 + length(b) + 7) // 8 * 8
+            if length(out) + long > n { break }
+            at += 1
+            out := out + _le(child, 8) + _le(at, 8) + _le(length(b), 4) + _le(TYPES[kind], 4) + b + bytes_repeat(0, long - 24 - length(b))
+        }
+        return out
+    }
+
+    proc _space() {
+        alloc out := bytes_repeat(0, 80)
+        _put(out, 0, self.fs.size // 4096, 8)
+        _put(out, 8, self.fs.free // 4096, 8)
+        _put(out, 16, 0, 8)                             # nobody can write any of that
+        _put(out, 40, 4096, 4)
+        _put(out, 44, 255, 4)
+        _put(out, 48, 4096, 4)
+        return out
+    }
+
+    # Until the disk is unmounted. `h` is /dev/fuse to read from, and `to` the same to write
+    # to. After the first answer, `begun` is called.
+    proc run(h, to, begun) {
+        loop not self.ended {
+            alloc b := none
+            try { b := file_read(h, REQUEST) } except e {
+                # Unmounted (ENODEV). Somebody who asked has given up (ENOENT, EINTR).
+                if str_find(e, "os error 2)") >= 0 or str_find(e, "os error 4)") >= 0 { continue }
+                return none
+            }
+            if length(b) == 0 { return none }
+            alloc a := self.answer(b)
+            if a == none { continue }
+            try { file_write(to, a) } except e {
+                # Whoever asked does not wait any more (ENOENT), or gets an error from the
+                # kernel because it does not like the answer (EINVAL).
+                if str_find(e, "os error 2)") < 0 and str_find(e, "os error 22)") < 0 { return none }
+            }
+            if begun != none {
+                begun()
+                begun := none
+            }
+        }
+        return none
+    }
+}

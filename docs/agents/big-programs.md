@@ -595,6 +595,12 @@ numbers of a whole disk, and never assume that the files are on partition 3.
 and writes through `kernel/efi.omg`. Never run either against the firmware of the
 computer that you work on: on any system but OMG OS both refuse.
 
+`tools/os/foreign/` reads the disks of Windows and Linux: ordinary programs
+(ADR 30) that answer FUSE, the protocol of Linux. Whatever such a disk says may
+be a lie: check every number before it is used, and end with a `panic` that begins
+with `damaged:`. Never give zeros for contents that cannot be read. Suite:
+`foreign`, which works without OMG OS; `tests/foreign/make.sh` makes its disks.
+
 Updates are `tools/os/update/` (ADR 12). What chooses between the two systems of
 a disk is written twice, `build_chooser` in `build_os.omg` for a BIOS and
 `efi/chooser.omg` for UEFI: change both, and the table in `osb_part_choose` of

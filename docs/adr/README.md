@@ -31,6 +31,7 @@ replaced it.
 | [27](0027-default-values-of-parameters.md) | A parameter can have a default value | accepted; built |
 | [28](0028-backups.md) | A backup is a directory of ZIP files that any computer can read | accepted; built |
 | [29](0029-beside-another-system.md) | OMG OS beside another system: three partitions of its own, and nothing else written | accepted; built |
+| [30](0030-filesystems-as-programs.md) | Filesystems of other systems are programs, which speak FUSE | accepted; the programs are built |
 | [32](0032-machine-code-for-arm.md) | Machine code for ARM comes from the same back end, with its instructions apart | accepted; built |
 | [33](0033-machine-code-for-macos.md) | Programs for macOS call its C library, and `omg` writes and signs the file | accepted; built |
 
