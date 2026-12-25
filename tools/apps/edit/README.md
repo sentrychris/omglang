@@ -84,10 +84,14 @@ Files up to 32 MB can be opened. In a program of 90,000 lines a key
 takes about 10 ms. One line of a megabyte, as in some generated files,
 works too, but a key takes nearly half a second there.
 
+Text in Arabic or Hebrew begins at the right in `.txt` and `.md` files.
+In a program every line begins at the left, and what is in its remarks
+and strings runs as it should.
+
 ## Not there yet
 
-Finding in many files, completing words, several views of one text,
-printing, and text that is written from right to left.
+Finding in many files, completing words, several views of one text, and
+printing.
 
 ## Files
 
