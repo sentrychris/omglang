@@ -31,7 +31,7 @@ for name in sticks_test window_test login_test; do
     fi
 done
 
-assert_eq "opening, ejecting, erasing, and every write that fails" "56/56" "$("$SK_W/sticks_test" 2>&1 | tr -d '\r')"
+assert_eq "opening, ejecting, erasing, other passwords, and every write that fails" "87/87" "$("$SK_W/sticks_test" 2>&1 | tr -d '\r')"
 sk_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts "$SK_W/window_test" 2>&1 | tr -d '\r')
 assert_eq "the window" "PASS" "$(printf '%s\n' "$sk_out" | sed "\$s/^PASS .*/PASS/")"
 mkdir "$SK_W/root"
