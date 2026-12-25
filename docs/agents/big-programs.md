@@ -369,7 +369,7 @@ What the screen reader speaks with
 
 ## Input methods: `tools/typing/`
 
-Chinese, Japanese and Korean from the keyboard
+Chinese, Japanese, Korean, Vietnamese, Amharic and Tamil99 from the keyboard
 ([its README](../../tools/typing/README.md),
 [ADR 21](../adr/0021-input-methods-in-the-program.md)).
 
