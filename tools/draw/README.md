@@ -10,8 +10,9 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`font.omg`](font.omg) | Fonts: finding them, how wide a text is, letters as pictures, lines of text of any direction |
 | [`truetype.omg`](truetype.omg) | Reads TrueType files |
 | [`shaping.omg`](shaping.omg) | Which outlines a font takes for a word, and where they go: letters that join, marks on letters |
+| [`syllables.omg`](syllables.omg), [`order.omg`](order.omg) | For scripts such as those of India: where the syllables of a text are, and the order in which their letters are drawn |
 | [`bidi.omg`](bidi.omg) | The order of a line in which some parts run from right to left |
-| [`unicode.omg`](unicode.omg) | What Unicode says about characters. Its tables, `unicode_data.omg`, are made by [`make_unicode.omg`](make_unicode.omg) |
+| [`unicode.omg`](unicode.omg) | What Unicode says about characters. Its tables, `unicode_data.omg` and `syllables_data.omg`, are made by [`make_unicode.omg`](make_unicode.omg) |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG and GIF files, animated ones too (`Film`), and scales pictures |
@@ -71,7 +72,9 @@ A text is a list of Unicode numbers; `utf8.cps("...")` in
 `canvas.write`, `canvas.text`, `font.measure` and `font.fit` take text of
 any script. Arabic and Hebrew run from right to left and numbers in them
 from left to right, letters of Arabic join, and marks go to their place
-on a letter. So where a character stands depends on the rest of the line,
+on a letter. In the scripts of India, Khmer, Burmese and about seventy
+others a vowel may stand before the consonant that it is spoken after, and
+consonants melt together. So where a character stands depends on the rest of the line,
 and a program with a caret, a selection or a mouse asks for the line:
 
 ```omg
@@ -84,8 +87,8 @@ font.spans(l, a, b)               # the characters a to b: pieces [left, right]
 
 `font.AUTO` takes the direction from the first letter. For a text that is
 broken into several lines, `font.paragraph` looks at all of it and
-`font.part_line` gives one of its lines. `unicode.breaks` says where a
-caret may stop: a letter with its marks is one character for a reader.
+`font.part_line` gives one of its lines; `font.wrap` says where they end.
+`unicode.breaks` says where a caret may stop: a letter with its marks is one character for a reader.
 
 Text without such letters takes the short way, and is as fast as it
 would be without all this.
@@ -112,17 +115,15 @@ over bytes: a pointer, a shadow.
 ## Limits
 
 - No hinting. Fonts with CFF outlines (most `.otf` files) cannot be read.
-- The scripts of India and of much of South East Asia (Devanagari,
-  Bengali, Tamil, Khmer, Burmese ...) are drawn letter by letter, which
-  is wrong for them: their letters change places and melt together by
-  rules of their own. OMG brings no fonts for them; those of the system
-  are used.
 - Han characters have the shapes of China in every language, and there is
   no writing from top to bottom.
 - Ligatures of Latin ("fi") are not used, and Arabic needs a font with
   OpenType's tables, which all have had since about 2005.
-- The library writes a line; it does not say where a line may be broken.
-  Thai has no spaces between words, and nothing here knows its words.
+- Thai, Lao, Khmer, Burmese and Javanese have no spaces between words, and
+  nothing here knows their words: a line ends where a syllable begins, in
+  Thai and Lao only before a vowel that is written in front of its letter.
+- Nobody who reads the scripts of India and South East Asia every day has
+  looked at them here yet. They are the same as HarfBuzz draws them.
 - Colour letters (emoji) are drawn in one colour, if a font has them.
 - `shape.cover` makes maps of up to 4,000 x 4,000 pixels, and nothing
   for larger ones.
@@ -132,7 +133,8 @@ over bytes: a pointer, a shadow.
 Built, on one core of a shared cloud machine (December 2026): about
 30,000 lines of 54 letters a second into a canvas, and 5 to 7 ms to copy
 1000 x 800 pixels to bytes. A line of Arabic as long takes half a
-millisecond the first time and as little as a Latin one after that,
-because the last 300 lines of each font are kept.
+millisecond the first time, one of Hindi 1 and one of Burmese 2, and as
+little as a Latin one after that, because the last 300 lines of each font
+are kept.
 
 Tests: `tests/run.sh draw` ([`tests/draw/`](../../tests/draw/README.md)).
