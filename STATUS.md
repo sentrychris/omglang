@@ -80,7 +80,9 @@ reference: the same file runs on both and must print the same.
 | Disk drivers | 3 | IDE, SATA, NVMe and USB sticks, with interrupts; retries, disks that report errors | |
 | File system (OMGFS 2) | 3 | Folders, long names, files of any size, links, owners; power cut in the middle of writes on every run of `os-boot`, and no older file was lost | No hard links, no checksums of what is in files |
 | Disks of other systems | 3 | FAT12, 16 and 32, MBR and GPT; `fsck.fat`, `mtools` and `sfdisk` are the judges | Not NTFS, exFAT or ext4 |
-| Network | 3 | DHCP, TCP with selective acknowledgements, UDP, DNS, sockets; a program at the other end of the cable loses, repeats and forges packets; `http_server.omg` serves pages to Linux | One card (K27), no IPv6, no firewall (K24) |
+| Network | 3 | IPv4 and IPv6, DHCP, TCP with selective acknowledgements, UDP, DNS; eight programs make the same socket calls here and on Linux and get the same answers; a program at the other end of the cable loses, repeats and forges packets; `ping`, `ip` and `netstat` of BusyBox run unchanged; `http_server.omg` serves pages to Linux | No multicast (K38), no DHCPv6; never in a real IPv6 network |
+| Firewall | 2 | Rules for who may call and be called, over both kinds of addresses; a whole system starts with one that lets nobody in; part of `os-net` | No review from outside |
+| Network cards | 2 | Intel, Realtek, virtio, and adapters on USB; one card of each family in QEMU passes the same tests | No real card, adapter or phone was tried (K27) |
 | Sound | 3 | HD Audio and Sound Blaster 16; [a sound server](tools/desktop/sound/README.md) mixes programs, with a volume for each. `os-system` finds two programs that play at once in the recording of the card | Never heard from a real sound chip |
 | Screen | 2 | A frame buffer at 1024 × 768, or what UEFI gives | One display, no choice of size, no acceleration |
 | First program and services | 3 | `init` suite on Linux: order, crashes, logs, nonsense requests; starts the desktop in `os-system` | |

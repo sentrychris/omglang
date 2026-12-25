@@ -31,8 +31,8 @@ and waiting for its pull request. Finished items move to
 | ---- | --- | ---- |
 | L | #167 | L22, L37 |
 | K | K31 | K29 |
-| D | | K27 |
-| G | G28, G26 | |
+| D | K36, K38, K39 | K37 |
+| G | G28, G26, G30 | |
 | I | | I9 |
 | T | T15 | T17 |
 
@@ -42,15 +42,13 @@ has to pass on top of the one before. In this order:
 | | Items | What |
 | - | ----- | ---- |
 | 1 | T16 | The fuzzer makes programs of several files |
-| 2 | G27 | The last commands of POSIX, job control in the shell |
-| 3 | K24, K32 | IPv6, `ping` and more for the network, disks and cards of virtual machines (#164) |
-| 4 | I3, I6 | Updates that can be undone, encrypted disks |
-| 5 | I7, I8, K33 | USB sticks, windows for updates and for the disk's password, exFAT |
-| 6 | T15 | The browser: Content-Security-Policy, and what it remembers |
-| 7 | G18, G19, G24 | Writing from right to left, a screen reader, Chinese, Japanese and Korean (#162) |
-| 8 | L16, I4 | Packages, and installing programs |
-| 9 | K28 | Threads, files in memory, shared libraries, a scheduler that knows priorities |
-| 10 | K11, G20 | The old desktop leaves the kernel, the screen at its real size |
+| 2 | I3, I6 | Updates that can be undone, encrypted disks |
+| 3 | I7, I8, K33 | USB sticks, windows for updates and for the disk's password, exFAT |
+| 4 | T15 | The browser: Content-Security-Policy, and what it remembers |
+| 5 | G18, G19, G24 | Writing from right to left, a screen reader, Chinese, Japanese and Korean (#162) |
+| 6 | L16, I4 | Packages, and installing programs |
+| 7 | K28 | Threads, files in memory, shared libraries, a scheduler that knows priorities |
+| 8 | K11, G20 | The old desktop leaves the kernel, the screen at its real size |
 
 ## Language
 
@@ -85,9 +83,10 @@ has to pass on top of the one before. In this order:
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K24 | M | finished, a pull request of its own | **More for the network**: IPv6, `ping` and `traceroute`, the settings of the network for programs of others. The time from the network and a firewall are left, as items of their own |
-| K32 | M | finished, a pull request of its own | **Disks and network cards of virtual machines** (virtio), which clouds and Proxmox offer first. Tried in QEMU only |
-| K27 | M | open | **Cards of real machines.** The one network driver is for Intel's e1000 family. Next Realtek's, which most cheap boards have. Needs somebody with the hardware to say that it works; QEMU has only an old one of them (`rtl8139`) |
+| K37 | S | finished, after #167 | **The time from the network.** A service that asks several servers, passes over those that are wrong, and steers the clock instead of setting it. It needs calls that #167 brings |
+| K38 | M | taken | **Groups of machines** (multicast) for programs: joining and leaving them over IPv4 and IPv6, and several programs on one port, as Linux does it |
+| K39 | M | taken, with K38 | **Names on the local network.** `ping kitchen.local` finds a machine without a server for names (multicast DNS), and this machine tells its own name |
+| K27 | M | needs hardware | **Cards of real machines.** Since #168 there are drivers for Realtek's RTL8168 family, for Intel's from the 82574 to the I210 and I350, and for adapters and phones on USB (ECM, NCM, RNDIS). QEMU has one card of each family. [The README](tools/os/README.md) lists those that nobody has tried: done when somebody has, for the commonest of them. Not there: cards with 2.5 Gbit/s, and wireless ones |
 | K36 | S | taken | **Disks with sectors of 4,096 bytes**, which some NVMe disks have. The drivers expect 512 |
 
 ## Desktop
@@ -102,12 +101,13 @@ server, types and clicks, and compares pictures.
 | ---- | ---- | ----- | ------------------------- |
 | G18 | L | finished, a pull request of its own | **Writing from right to left**: Arabic and Hebrew, shaped, both directions in one line, with fonts |
 | G19 | M | finished, with G18 | **A screen reader** with a voice, high contrast, a magnifier, and everything with the keyboard alone (ADR 19) |
-| G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: a page for the date and for the server that the time comes from, which comes with the rest of K24. The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
+| G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: a page for the date and for the server that the time comes from, which comes with K37. The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
 | G24 | L | finished, a pull request of its own | **Typing Chinese, Japanese and Korean** in every program of the toolkit, the terminal and the browser (ADR 21) |
 | G27 | S | mostly finished | **The commands of POSIX that are still missing**: `stty`, `nice`, `renice`, `mkfifo`, `link`, and with them `sync` and `truncate`, which wait for L39. `make`, which more builds need than anything else, and `lex`, `yacc`, `m4` if somebody misses them |
 | G26 | M | taken | **Help on the machine itself.** There is no `man`, and no window that explains the desktop. The guides are in the repository and could come along |
 | G28 | L | taken | **The desktop in other languages**: every word it shows from a file for each language, and dates and numbers as they are written there (ADR 26) |
 | G29 | M | finished, a pull request of its own | **Backups** to a stick, only what has changed since the last one, by themselves when the stick is plugged in, with a window that brings back single files |
+| G30 | M | taken | **Commands for the network** in the terminal of the whole system: `ip`, `ss`, `host`, `nc`, `wget`, `curl`, then `ping` and `traceroute`, which need a little more from the compiler after #167. So far only the kernel's own terminal has `ping` and `net` |
 
 ## Installing
 
