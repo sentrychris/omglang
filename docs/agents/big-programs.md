@@ -367,7 +367,8 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
-`fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`, `net.omg`, `ip.omg`,
+`fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`,
+`net.omg`, `ip.omg`, `ip6.omg`, `nd.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
@@ -440,15 +441,21 @@ screen as `[SCREEN] ...`, which is how `osb_look` in `tests/os-boot.sh` sees
 what a full-screen program has drawn.
 
 The network is `random.omg`, `pci.omg`, `e1000.omg`, `net.omg` (the task that
-does all the work on packets, and the lock), `ip.omg` (ARP, IP, ICMP, UDP),
+does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, ICMP, UDP),
+`ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours, groups),
 `tcp.omg`, `tcp_loss.omg` (what is lost, and how fast to send), `dns.omg`,
 `dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP);
-`syssock.omg` gives it to programs. All of it runs under `net_lock`, and
-nothing sleeps while it holds that. TLS stays in programs:
+`syssock.omg` gives it to programs. An address is 16 bytes in memory, passed as
+a pointer, and an IPv4 address starts with `::ffff:` (`addr_v4`,
+`addr_set_v4`); only ARP, DHCP and the settings have IPv4 addresses as numbers.
+All of it runs under `net_lock`, and nothing sleeps while it holds that. TLS stays in programs:
 `tools/os/programs/fetch.omg` uses `tools/browser/net.omg`. In
 `tests/run.sh os-net` an OMG program is the other end of the network cable,
 and `tests/os-net/usys.omg` makes the same socket calls on Linux and on
-OMG-OS, whose answers must be the same.
+OMG-OS, whose answers must be the same. `usys 6` does that with IPv6. A Linux in
+a container often has none, so what Linux 6.8 answers is in
+`usys6.expected`; to make it anew, run the program on a Linux with IPv6 and
+`ulimit -n 64`.
 
 The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
 there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same
