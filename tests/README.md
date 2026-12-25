@@ -85,6 +85,7 @@ take its place:
 | `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS; and that `side_by_side` adds up counts and notices a suite that stops early |
 | `tests/docs.sh`        | The Markdown pages: every relative link and heading exists, and no page holds a template tag that would stop the website from building (`tests/docs/check.omg`) |
 | `tests/process.sh`     | Programs that a program starts: `process_start`, `process_wait` and `process_stop` with pipes, files, a directory and an environment of their own, `std/process`, `fork` beside them; sockets that are a file on this machine; `tcp_poll` with pipes and files. On the VM, built, and through C (`tests/process/*.omg`) |
+| `tests/release.sh`     | The notes that `scripts/release-notes.omg` takes out of the changelog. The files of a release are built and tried by the Release workflow instead (`docs/agents/releasing.md`) |
 | `tests/raw.sh`         | Raw mode ([docs/12-raw-mode.md](../docs/12-raw-mode.md)): programs built with `--build --raw` and run on Linux, the bytes of the privileged instructions, the 256 interrupt stubs of a kernel image, and mistakes reported with their line |
 | `tests/bench.sh`       | The benchmark programs in `benchmarks/` build, run and give the right answers. It does not judge the times |
 | `tests/parity.sh`      | The compiler compiled vs interpreted (same bytecode for its own source); every example built vs interpreted, through C, and as JS |

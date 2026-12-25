@@ -1,0 +1,86 @@
+# Making a release
+
+A release is a tag `vX.Y.Z` on `main`. Pushing the tag starts
+[`.github/workflows/release.yml`](../../.github/workflows/release.yml),
+which builds the files, tries them on Linux, Windows and macOS, and only
+then puts them on a GitHub release.
+
+**Pushing a version tag publishes.** People can download the result
+minutes later, and what has been downloaded cannot be taken back. Do it
+only when the maintainer has said so for this version.
+
+## What is in one
+
+`scripts/release.sh` makes all of it in `dist/`:
+
+| File | For |
+| ---- | --- |
+| `omg-VERSION-linux-x64.tar.gz` | Linux x86-64: `bin/omg`, the runtime and standard library it needs beside it, the examples |
+| `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
+| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile |
+| `omg-os-VERSION.zip` | OMG OS: `omgos.img`, `omgos.vhd` and the scripts that start them |
+| `omg-language-support-N.vsix` | the VS Code extension |
+| `SHA256SUMS` | checksums of the files above |
+| `notes.md` | the text of the release. Not uploaded as a file |
+
+`VERSION` is the one in `src/omg.omg`, which `omg --version` prints. The
+extension has its own, in `vscode/package.json`, because it changes at
+its own pace.
+
+The script builds a clean export of the last commit in a fixed folder,
+so the same commit gives the same bytes on any Linux x86-64 machine with
+the same `tar`, `gzip` and `zip`. The extension is the exception.
+
+## Steps
+
+1. **Version.** Set `VERSION` in `src/omg.omg`, run `scripts/build.sh`,
+   and commit `bin/` in a commit of its own, as after any change to
+   `src/`. If `vscode/` changed since the last release, raise the version
+   in `vscode/package.json` too (`npm version --no-git-tag-version`).
+2. **Changelog.** In `CHANGELOG.md` turn `## Unreleased` into
+   `## X.Y.Z (YYYY-MM-DD)` and put a new, empty `## Unreleased` above it.
+   The heading has to start with the number: that is how the notes are
+   found. Read them the way they will look:
+
+   ```sh
+   bin/omg scripts/release-notes.omg CHANGELOG.md X.Y.Z
+   ```
+
+3. **Merge** both, and wait until CI has passed on `main`.
+4. **Dry run.** Start the Release workflow by hand on `main` (Actions,
+   Release, Run workflow). It does everything except publish, shows the
+   notes and keeps the files for a week.
+5. **Tag**, once the maintainer has agreed:
+
+   ```sh
+   git tag -a vX.Y.Z -m "OMG X.Y.Z" COMMIT
+   git push origin vX.Y.Z
+   ```
+
+The workflow stops before it builds anything if the tag is not the
+version in `src/omg.omg`, is not on `main`, or if CI has not passed on
+`main` for that commit. It stops before it publishes if a file does not
+work on one of the three systems, or if the changelog has nothing for the
+version. A version with a dash, such as `0.3.0-beta.1`, becomes a
+pre-release.
+
+## When it goes wrong
+
+- *Nothing is published yet:* start the failed run again if the fault was
+  not in the commit. Otherwise delete the tag
+  (`git push origin :vX.Y.Z`), mend it on `main`, and tag again.
+- *It is published:* never move a tag or replace a file, because someone
+  may have it already. Make the next patch version.
+
+## Trying it without GitHub
+
+```sh
+scripts/release.sh --draft     # --draft: notes from "Unreleased" if there is no heading yet
+scripts/check-release.sh       # unpack dist/ and use it like a download
+scripts/check-release.sh --c   # the C archive, on Linux too
+```
+
+`scripts/check-release.sh` boots the OS image if QEMU is installed.
+`--no-extension` leaves out the only part that needs node and the
+network. A pull request that touches what a release is made with runs the
+workflow as a dry run by itself.

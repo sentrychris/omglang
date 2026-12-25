@@ -1,0 +1,201 @@
+#!/bin/bash
+# Make the files of a release in dist/, from the last commit:
+#
+#   omg-VERSION-linux-x64.tar.gz      omg for Linux on x86-64
+#   omg-VERSION-windows-x64.zip       omg.exe for Windows on x86-64
+#   omg-VERSION-c.tar.gz              omg as one C file, for macOS, ARM
+#                                     and anything else with a compiler
+#   omg-os-VERSION.zip                disk images of OMG OS
+#   omg-language-support-VERSION.vsix the VS Code extension, which has a
+#                                     version of its own
+#   SHA256SUMS                        checksums of all of these
+#
+# and dist/notes.md, the version's part of CHANGELOG.md. Nothing is
+# published, tagged or uploaded: .github/workflows/release.yml does that,
+# for a tag, with what this script made. docs/agents/releasing.md has the
+# steps of a release.
+#
+# Usage: scripts/release.sh [--draft] [--no-extension]
+#   --draft         the notes may come from "Unreleased", for a try before
+#                   the changelog has a heading for the version
+#   --no-extension  leave the VS Code extension out (it is the only part
+#                   that needs node, npm and the network)
+#
+# VERSION is the one in src/omg.omg, which `omg --version` prints. It
+# runs on Linux x86-64, where omg can build for every system.
+#
+# Everything is built in one fixed folder from a clean export of the
+# commit, because a built program holds the paths of its sources. So the
+# same commit gives the same bytes on any machine, apart from the
+# extension, and anyone can check a release by making it again.
+set -eu
+cd "$(dirname "$0")/.."
+
+DRAFT=
+EXTENSION=1
+for arg in "$@"; do
+    case "$arg" in
+        --draft) DRAFT=1 ;;
+        --no-extension) EXTENSION= ;;
+        *) echo "usage: scripts/release.sh [--draft] [--no-extension]" >&2; exit 1 ;;
+    esac
+done
+
+if [ "$(uname -sm)" != "Linux x86_64" ]; then
+    echo "scripts/release.sh runs on Linux x86-64, not on $(uname -sm)." >&2
+    exit 1
+fi
+for tool in git tar gzip zip sha256sum ${EXTENSION:+npm}; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "scripts/release.sh needs $tool." >&2
+        exit 1
+    fi
+done
+
+VERSION=$(sed -n 's/^alloc VERSION := "\(.*\)"$/\1/p' src/omg.omg)
+if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+    echo "src/omg.omg has no VERSION like 1.2.3: '$VERSION'" >&2
+    exit 1
+fi
+if [ -n "$(git status --porcelain)" ]; then
+    echo "note: there are uncommitted changes here. They are not in the release."
+fi
+
+DIST="$PWD/dist"
+WORK="${OMG_RELEASE_WORK:-/tmp/omg-release}"
+SOURCE="$WORK/omg-$VERSION"
+WHEN=$(git log -1 --format=%ct)
+WEB=https://github.com/sentrychris/omglang
+
+rm -rf "$DIST" "$WORK"
+mkdir -p "$DIST" "$SOURCE"
+git archive HEAD | tar -x -C "$SOURCE"
+cd "$SOURCE"
+
+echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
+scripts/build.sh
+bin/omg --emit-c src/omg.omg "$WORK/omg.c"
+
+# What every archive of omg holds beside omg itself: it reads these from
+# the folder it is in.
+# folder NAME: start one, and print its path.
+folder() {
+    local dir="$WORK/$1"
+    mkdir -p "$dir/bin"
+    cp -R bin/std bin/x64 bin/omg_rt.h bin/omg_rt.js "$dir/bin/"
+    cp -R examples "$dir/"
+    cp LICENSE CHANGELOG.md "$dir/"
+    echo "$dir"
+}
+
+# readme DIR HOW-TO-START: the README of an archive.
+readme() {
+    cat > "$1/README.md" <<EOF_README
+# OMG $VERSION
+
+OMG is a small programming language. This folder has \`omg\`, which runs
+programs, builds them into executables and is the whole toolchain.
+
+$2
+
+Keep the files in \`bin/\` together: \`omg\` looks for its runtime and the
+standard library next to itself.
+
+\`\`\`sh
+omg examples/hello_world.omg            # run a program
+omg --build examples/hello_world.omg hello   # make it an executable
+omg                                     # try things out line by line
+omg --help
+\`\`\`
+
+- The manual: <$WEB/tree/v$VERSION/docs>
+- What is new: [CHANGELOG.md](CHANGELOG.md)
+- The source, and where to report a problem: <$WEB>
+EOF_README
+}
+
+# Archives list their files in one order, with one owner and the time of
+# the commit, so that they come out the same every time.
+stamp() { find "$1" -exec touch -h -d "@$WHEN" {} +; }
+pack_tar() {
+    stamp "$WORK/$1"
+    tar -C "$WORK" --sort=name --owner=0 --group=0 --numeric-owner --format=ustar -cf - "$1" |
+        gzip -9 -n > "$DIST/$1.tar.gz"
+}
+pack_zip() {
+    stamp "$WORK/$1"
+    (cd "$WORK" && find "$1" | LC_ALL=C sort | TZ=UTC zip -q -9 -X "$DIST/$1.zip" -@)
+}
+
+echo "== Linux x86-64"
+dir=$(folder "omg-$VERSION-linux-x64")
+cp bin/omg "$dir/bin/omg"
+readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH:
+
+\`\`\`sh
+export PATH=\"\$PWD/bin:\$PATH\"
+\`\`\`"
+pack_tar "omg-$VERSION-linux-x64"
+
+echo "== Windows x86-64"
+dir=$(folder "omg-$VERSION-windows-x64")
+cp bin/omg.exe "$dir/bin/omg.exe"
+readme "$dir" "Nothing has to be installed. Put \`bin\` on your PATH, in PowerShell:
+
+\`\`\`powershell
+\$env:Path = \"\$PWD\\bin;\$env:Path\"
+\`\`\`"
+pack_zip "omg-$VERSION-windows-x64"
+
+echo "== C source, for other systems"
+dir=$(folder "omg-$VERSION-c")
+cp "$WORK/omg.c" "$dir/omg.c"
+readme "$dir" "Here it is one C file, for macOS, Linux on ARM and other systems with a C
+compiler. Compile it once, which takes a few minutes, and put \`bin\` on
+your PATH:
+
+\`\`\`sh
+cc -O3 -w omg.c -o bin/omg -lm          # add -ldl if the linker asks for dlopen
+export PATH=\"\$PWD/bin:\$PATH\"
+\`\`\`
+
+\`omg --build\` uses the C compiler too on these systems."
+pack_tar "omg-$VERSION-c"
+
+echo "== OMG OS"
+dir="$WORK/omg-os-$VERSION"
+mkdir -p "$dir"
+# Built first and then run: the builder holds a compiler, and as machine
+# code it takes a second and not a minute.
+bin/omg --build tools/os/build_os.omg tools/os/build_os >/dev/null
+tools/os/build_os "$dir/omgos"
+cp tools/os/README.md tools/os/run-qemu.sh tools/os/run-vbox.ps1 LICENSE "$dir/"
+pack_zip "omg-os-$VERSION"
+
+if [ -n "$EXTENSION" ]; then
+    echo "== VS Code extension"
+    cd vscode
+    extension=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)
+    npm ci --no-audit --no-fund
+    npm run package
+    mv omg-language-support.vsix "$DIST/omg-language-support-$extension.vsix"
+    cd ..
+fi
+
+echo "== Checksums and notes"
+(
+    cd "$DIST"
+    shopt -s nullglob
+    LC_ALL=C
+    sha256sum -- *.tar.gz *.zip *.vsix > SHA256SUMS
+)
+heading=$VERSION
+if [ -n "$DRAFT" ] && ! grep -Eq "^## ${VERSION//./\\.}( |\$)" CHANGELOG.md; then
+    echo "note: CHANGELOG.md has no heading for $VERSION yet, so the notes come from Unreleased."
+    heading=Unreleased
+fi
+bin/omg scripts/release-notes.omg CHANGELOG.md "$heading" "$WEB/blob/v$VERSION/" > "$DIST/notes.md"
+
+rm -rf "$WORK"
+echo
+cat "$DIST/SHA256SUMS"

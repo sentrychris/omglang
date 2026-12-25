@@ -127,7 +127,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |
 | `std/` | The standard library, plain OMG. `build.sh` copies it to `bin/std/` |
-| `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh` |
+| `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh`, `release.sh` and `check-release.sh` |
 | `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
 | `examples/` | Small programs, `games/` (terminal games) |
 | `tools/` | Large programs in OMG: unix tools, HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
@@ -150,6 +150,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | work on the big programs in `tools/` | [docs/agents/big-programs.md](docs/agents/big-programs.md) |
 | know how the language and OMG OS fit together | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | know what is broken or differs between back ends | [docs/agents/known-issues.md](docs/agents/known-issues.md) |
+| make a release, or change how one is made | [docs/agents/releasing.md](docs/agents/releasing.md) |
 
 ## Delivering work
 
