@@ -91,15 +91,21 @@ not asked.
 
 ### Keyboards
 
-There are 47, by these names:
+There are 112, by these names:
 
 | | |
 | - | - |
 | English | `us`, `us-intl` (with dead keys), `us-dvorak`, `us-colemak`, `gb` |
-| West | `de`, `de-nodead` (without dead keys), `ch`, `ch-fr`, `fr`, `be`, `nl`, `ca`, `es`, `latam`, `pt`, `br`, `it` |
-| North | `dk`, `no`, `se`, `fi`, `is`, `ee`, `lv`, `lt` |
-| East and south | `pl`, `cz`, `sk`, `hu`, `ro`, `si`, `hr`, `tr` |
-| With a second alphabet | `bg`, `gr`, `ru`, `rs`, `ua`; `ara`, `ir` (Persian), `il` (Hebrew), `th` |
+| West | `de`, `de-nodead` (without dead keys), `ch`, `ch-fr`, `fr`, `be`, `nl`, `ca`, `es`, `es-cat` (Catalan), `latam`, `pt`, `br`, `it`, `mt`, `ie` |
+| North | `dk`, `no`, `se`, `fi`, `is`, `fo`, `ee`, `lv`, `lt` |
+| East and south | `pl`, `cz`, `sk`, `hu`, `ro`, `si`, `hr`, `ba`, `al`, `tr`, `az`, `tm`, `uz` |
+| Africa and the Pacific | `ng-ha`, `ng-ig`, `ng-yo` (Hausa, Igbo, Yoruba), `gh`, `ml`, `sn`, `tg`; `mi` (Māori), `haw` |
+| Of no country | `eo` (Esperanto) |
+| Greek, Cyrillic, Caucasus | `gr`; `bg`, `ru`, `rs`, `ua`, `by`, `mk`, `kz`, `kg`, `tj`, `mn`; `am`, `ge` |
+| From right to left | `ara`, `ir` (Persian), `af` (Dari), `af-ps` (Pashto), `pk` and `in-ur` (Urdu), `ku` (Sorani), `ug` (Uyghur); `il` (Hebrew), `syc` (Syriac), `dv` (Dhivehi), `nqo` (N'Ko) |
+| South Asia | `in-hi`, `in-hi-phonetic`, `in-mr`, `np`, `bd`, `in-bn`, `in-bn-probhat`, `in-as`, `in-pa`, `in-gu`, `in-or`, `in-ta`, `in-te`, `in-kn`, `in-ml`, `in-mni` (Manipuri), `in-sat` (Santali), `lk`, `bt`, `bo` (Tibetan) |
+| Southeast Asia | `th`, `la`, `kh`, `mm`, `mm-shn`, `mm-mnw` (Shan, Mon), `jv` (Javanese) |
+| Others | `zgh` (Tamazight), `iu` (Inuktitut), `chr` (Cherokee) |
 | With an [input method](../typing/README.md) | `cn` (Chinese, by pinyin), `jp`, `jp-us` (Japanese), `kr` (Korean) |
 
 - **Dead keys**: `´` writes nothing, and `e` after it becomes é. Two of
@@ -108,14 +114,17 @@ There are 47, by these names:
   letter that it does not go onto, both are written. On `us-intl` the
   keys with ' and " go onto vowels and c (ç) only, so "it's" and "don't"
   need no Space.
-- **A second alphabet**: these have the letters of `us` too, and start
+- **A second alphabet**: all from Greek on have one. They have the letters of `us` too, and start
   with them, because names and passwords mostly need those. The logo key
   with Space goes to the other alphabet and back, and so does a click on
   the sign in the bar that says which one is on (ABC or РУС). Shortcuts
   are always those of `us`: Ctrl+C is on the same key in both. A locked
-  screen begins with the letters of `us` as well. On an Arabic keyboard one
-  key writes the two letters لا, and in Persian Shift and Space write the
-  sign that keeps two letters apart.
+  screen begins with the letters of `us` as well.
+- **More than a letter to a key**: an Arabic keyboard has one that writes لا,
+  and a Khmer one some for two vowels. Shift or AltGr and Space write the
+  sign that keeps two letters apart in Persian, Hindi and others. In Khmer
+  Space alone writes the end of a word, which nobody sees and where a line
+  may break; Shift and Space write a space.
 - **An input method** is changed to in the same way, and on keyboards of
   Japan and Korea with 半角/全角, カタカナ/ひらがな and 한/영. The server only
   says that it is on (`_OMG_KEYBOARD`); each program turns the letters into
