@@ -281,6 +281,16 @@ Process 1 and the `service` command
 - Something that has to run in the background on OMG OS gets a file in
   `/usr/lib/services`, not a line of code in the kernel.
 
+The system monitor ([`monitor/`](../../tools/apps/monitor/README.md)) and
+the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
+
+- `system.omg` reads `/proc` and knows nothing of windows, and `tail.omg`
+  does the same for logs. Both take a folder to look in, so a test can
+  give them a machine and logs of its own.
+- The README of the monitor lists every file of `/proc` that it reads.
+  OMG OS has to offer the same ones: add to that list when you read more.
+- Suite: `tests/run.sh monitor`.
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),

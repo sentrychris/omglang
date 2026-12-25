@@ -1,0 +1,319 @@
+;;;omg
+
+# tools/apps/logs/tail.omg
+#
+# The end of a log, and what is written to it from then on:
+#
+#     alloc log := Log("/var/log/desktop.log", 4000000)
+#     emit log.lines                   # the last ones, in no more than 4 MB
+#     log.more()                       # how many have come, or -1: all is new
+#
+# A log that has grown too large is given another name and begun anew.
+# init and logrotate both call the older one NAME.1, so its lines come
+# before those of NAME. What was read is compared with what is there now,
+# since the new file may have more in it than the old one had.
+
+import "../../lib/utf8.omg" as utf8
+
+alloc TAIL := 64                   # so many bytes are compared
+alloc LONGEST := 100000            # nobody reads more of one line
+
+# A line as text: no colours for terminals, a tab as four spaces, and
+# what is no UTF-8 as Latin-1.
+proc line_text(b, from, to) {
+    alloc plain := true
+    for i in from..to {
+        if b[i] < 32 or b[i] >= 127 {
+            plain := false
+            break
+        }
+    }
+    if to - from > LONGEST { to := from + LONGEST }
+    if plain { return bytes_to_string(b[from:to]) }
+    alloc out := to_bytes([])
+    alloc i2 := from
+    alloc wide := false
+    loop i2 < to {
+        alloc c := b[i2]
+        i2 += 1
+        if c == 27 and i2 < to and b[i2] == 91 {                  # ESC [ ... a letter
+            i2 += 1
+            loop i2 < to and (b[i2] < 64 or b[i2] > 126) { i2 += 1 }
+            i2 += 1
+        } elif c == 9 {
+            for k in 0..4 { append(out, 32) }
+        } elif c >= 32 and c != 127 {
+            append(out, c)
+            if c >= 128 { wide := true }
+        } elif c != 13 and c != 27 {
+            append(out, 32)
+        }
+    }
+    return wide ? utf8.encode(utf8.decode_range(out, 0, length(out))) : bytes_to_string(out)
+}
+
+# What a file has from `at` on, at most `most` bytes.
+proc part_of(path, at, most) {
+    alloc f := file_open(path, "rb")
+    try {
+        if at > 0 { file_seek(f, at) }
+        alloc out := to_bytes([])
+        loop length(out) < most {
+            alloc b := file_read(f, most - length(out))
+            if length(b) == 0 { break }
+            out := length(out) == 0 ? b : out + b
+        }
+        return out
+    } finally {
+        file_close(f)
+    }
+}
+
+class Log {
+    alloc lines := []
+    alloc cut := false             # are there lines before these?
+    alloc wrong := ""              # why it cannot be read
+    alloc at := 0                  # how much of the file was read
+
+    proc init(path, most) {
+        self.path := path
+        self.most := most
+        self.tail := to_bytes([])
+        self.part := to_bytes([])  # a last line that may go on
+        self.load()
+    }
+
+    proc load() {
+        self.lines := []
+        self.part := to_bytes([])
+        self.tail := to_bytes([])
+        self.cut := false
+        self.wrong := ""
+        self.at := 0
+        try {
+            alloc size := file_size(self.path)
+            alloc older := self.path + ".1"
+            if size < self.most and file_exists(older) and not is_dir(older) {
+                try {
+                    alloc n := file_size(older)
+                    alloc from := n > self.most - size ? n - (self.most - size) : 0
+                    self.cut := from > 0
+                    self.take(self.whole_lines(part_of(older, from, n - from), from))
+                    self.end_line()
+                } except e { }
+            }
+            alloc from2 := size > self.most ? size - self.most : 0
+            if from2 > 0 { self.cut := true }
+            alloc b := part_of(self.path, from2, size - from2)
+            self.at := from2 + length(b)
+            self.keep_tail(b)
+            self.take(self.whole_lines(b, from2))
+        } except e2 {
+            self.wrong := e2
+        }
+        return none
+    }
+
+    # Without the rest of a line that began before `from`.
+    proc whole_lines(b, from) {
+        if from == 0 { return b }
+        for i, c in b {
+            if c == 10 { return b[i + 1:] }
+        }
+        return b
+    }
+
+    proc keep_tail(b) {
+        alloc n := length(b)
+        self.tail := n >= TAIL ? b[n - TAIL:] : self.tail + b
+        n := length(self.tail)
+        if n > TAIL { self.tail := self.tail[n - TAIL:] }
+        return none
+    }
+
+    # Add bytes to the lines. The last line is one even while nothing ends
+    # it; if more of it comes it takes its own place again.
+    proc take(b) {
+        if length(b) == 0 { return none }
+        if length(self.part) > 0 {
+            list_pop(self.lines)
+            b := self.part + b
+            self.part := to_bytes([])
+        }
+        alloc from := 0
+        for i, c in b {
+            if c == 10 {
+                append(self.lines, line_text(b, from, i))
+                from := i + 1
+            }
+        }
+        if from < length(b) {
+            self.part := b[from:]
+            append(self.lines, line_text(b, from, length(b)))
+        }
+        return none
+    }
+    # The last line of an older file does not go on in the next one.
+    proc end_line() {
+        self.part := to_bytes([])
+        return none
+    }
+
+    # Read what has come since. Returns the number of the first line that
+    # is new or has grown, or the number of lines when there is none, or
+    # -1 when they are not the lines from before: read them all again.
+    proc more() {
+        alloc n := length(self.lines)
+        alloc size := 0
+        try {
+            size := file_size(self.path)
+        } except e {
+            # Between two names there is none for a moment.
+            return n
+        }
+        if size == self.at and self.wrong == "" { return n }
+        alloc same := false
+        if size > self.at and self.wrong == "" and size - self.at <= self.most {
+            alloc t := length(self.tail)
+            try {
+                alloc b := part_of(self.path, self.at - t, size - self.at + t)
+                if length(b) >= t and b[0:t] == self.tail {
+                    same := true
+                    alloc first := length(self.part) > 0 ? n - 1 : n
+                    b := b[t:]
+                    self.at += length(b)
+                    self.keep_tail(b)
+                    self.take(b)
+                    n := first
+                }
+            } except e2 { }
+        }
+        if same { return n }
+        alloc was := [self.wrong, length(self.lines)]
+        self.load()
+        return self.wrong != "" and was[0] == self.wrong ? length(self.lines) : -1
+    }
+}
+
+# --- which logs there are -------------------------------------------------------------
+
+alloc PACKED := [".gz", ".xz", ".bz2", ".zst", ".lz4", ".zip"]
+
+proc ends(s, with) {
+    alloc n := length(s)
+    return n >= length(with) and s[n - length(with):] == with
+}
+
+# Can the start of this file be text? One that may not be read counts,
+# so that people see that it is there.
+proc is_text(path) {
+    try {
+        for c in part_of(path, 0, 512) {
+            if c == 0 { return false }
+        }
+    } except e { }
+    return true
+}
+
+# The logs in a folder and up to `deep` folders in it: [{path, name,
+# size, changed}, ...], in the order of their names, without those that
+# have nothing in them. `before` is an answer from earlier on; only files
+# that were not in it are opened.
+proc logs_in(folder, deep, before) {
+    alloc known := {}
+    for l in before { known[l.path] := true }
+    alloc out := []
+    look(folder, "", deep, known, out)
+    return out
+}
+
+proc look(folder, lead, deep, known, out) {
+    alloc names := []
+    try {
+        names := read_dir(folder)
+    } except e {
+        return none
+    }
+    alloc have := {}
+    for n in names { have[n] := true }
+    for name in names {
+        alloc path := f"{folder}/{name}"
+        if name[0:1] == "." { continue }
+        # comes with the one without .1
+        if ends(name, ".1") and has_key(have, name[0:length(name) - 2]) { continue }
+        alloc packed := false
+        for p in PACKED {
+            if ends(name, p) { packed := true }
+        }
+        if packed { continue }
+        try {
+            if is_dir(path) {
+                if deep > 0 { look(path, f"{lead}{name}/", deep - 1, known, out) }
+            } else {
+                alloc size := file_size(path)
+                if (size > 0 or has_key(have, name + ".1")) and (has_key(known, path) or is_text(path)) {
+                    append(out, {path: path, name: lead + name, size: size, changed: file_mtime(path)})
+                }
+            }
+        } except e2 { }                # it has gone since
+    }
+    return none
+}
+
+# --- how bad is it? ---------------------------------------------------------------------
+
+alloc FINE := 0
+alloc WARNING := 1
+alloc ERROR := 2
+
+alloc WORDS := {
+    warn: 1, warning: 1, warnings: 1, deprecated: 1,
+    err: 2, error: 2, errors: 2, fail: 2, fails: 2, failed: 2, failure: 2, failures: 2, failing: 2,
+    fatal: 2, panic: 2, crit: 2, critical: 2, emerg: 2, crash: 2, crashed: 2, segfault: 2, traceback: 2, exception: 2
+}
+
+# Those that can be counted: "failed: 0".
+alloc COUNTS := {warnings: 1, errors: 1, failed: 1, fails: 1, failures: 1}
+
+# How bad what a line tells is, by its words. Programs do not agree on
+# how to say it, so this is a guess: "0 errors", "errors: 0" and "no
+# error" are fine, and so are the names of files such as /tmp/error.log.
+proc level_of(line) {
+    alloc b := string_bytes(line)
+    alloc n := length(b)
+    alloc worst := FINE
+    alloc before := ""
+    alloc found := FINE            # what the word before said, unless there are 0 of it
+    alloc counted := false
+    alloc i := 0
+    loop i < n {
+        alloc from := i
+        alloc capital := -1        # where the last one in the word is
+        loop i < n and is_word(b[i]) {
+            if b[i] >= 65 and b[i] <= 90 {
+                b[i] := b[i] + 32
+                capital := i
+            }
+            i += 1
+        }
+        if i == from {
+            i += 1
+            continue
+        }
+        alloc word := bytes_to_string(b[from:i])
+        if found > worst and not (counted and word == "0") { worst := found }
+        found := FINE
+        # or the name of a kind of error: ValueError, IOException
+        alloc last := capital >= 0 ? bytes_to_string(b[capital:i]) : ""
+        alloc bad := has_key(WORDS, word) ? WORDS[word] : (last == "error" or last == "exception" ? ERROR : FINE)
+        if bad > FINE and before != "no" and before != "0" and before != "without" {
+            alloc file := from > 0 and b[from - 1] == 47 or i + 1 < n and b[i] == 46 and is_word(b[i + 1])
+            if not file { found := bad }
+            counted := has_key(COUNTS, word) or i < n and b[i] == 61             # "error=0"
+        }
+        before := word
+    }
+    return found > worst ? found : worst
+}
+
+proc is_word(c) { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 }

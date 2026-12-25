@@ -1,0 +1,409 @@
+;;;omg
+
+# tools/apps/monitor/graph.omg
+#
+# Numbers over time, drawn as lines:
+#
+#     alloc samples := []            # {at: ms, down: 1200.0, up: 80.0}, one after another
+#     alloc g := Graph("Network", [["Received", "down"], ["Sent", "up"]], samples)
+#     g.show_value := rate           # number -> text
+#     append(samples, {...})
+#     g.damage()
+#
+# The newest sample is at the right edge. Where there are more samples
+# than room, a point is the highest of those that it stands for, so that
+# a short peak is not lost. Under the pointer the graph says what the
+# numbers were then.
+#
+# There are colours for two lines. They differ in how light they are
+# too, for people who cannot tell the hues apart, and Key() puts the
+# name beside each.
+
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+
+alloc LINES := {light: [0xFF1F63D6, 0xFFC2570C], dark: [0xFF5690EA, 0xFFD9772B]}
+
+proc line_color(k) { return LINES[theme.now.name][k] }
+
+# The same colour, let through: `a` of 255.
+proc faint(color, a) { return (color & 0xFFFFFF) | (a << 24) }
+
+# --- numbers as text ----------------------------------------------------------------
+
+proc tenths(x) {
+    alloc t := floor(x * 10 + 0.5)
+    return f"{t // 10}.{t % 10}"
+}
+
+proc percent(x) { return f"{floor(x * 100 + 0.5)}%" }
+proc percent_fine(x) { return tenths(x * 100) + "%" }
+
+proc in_units(x, step, units) {
+    alloc k := 0
+    # 999.6 kB would become 1000 kB
+    loop x >= step - 0.5 and k < length(units) - 1 {
+        x := x / step
+        k += 1
+    }
+    alloc t := floor(x * 10 + 0.5)
+    return (t >= 100 or t % 10 == 0 or k == 0 ? f"{floor(x + 0.5)}" : tenths(x)) + " " + units[k]
+}
+
+# Memory comes in powers of two: 1 KB is 1024 bytes.
+proc size(n) { return in_units(n, 1024, ["B", "KB", "MB", "GB", "TB"]) }
+# Networks and disks are sold in powers of ten.
+proc amount(n) { return in_units(n, 1000, ["B", "kB", "MB", "GB", "TB"]) }
+proc rate(n) { return amount(n) + "/s" }
+
+# How long something takes: "2 days 3 h", "41 min", "7 s".
+proc span_text(seconds) {
+    alloc s := floor(seconds)
+    if s < 60 { return f"{s} s" }
+    if s < 3600 { return s % 60 == 0 or s >= 600 ? f"{s // 60} min" : f"{s // 60} min {s % 60} s" }
+    if s < 86400 { return f"{s // 3600} h {s // 60 % 60} min" }
+    alloc d := s // 86400
+    return f"{d} {d == 1 ? "day" : "days"} {s // 3600 % 24} h"
+}
+
+# The end of an axis that has room for v: 1, 2 or 5 and noughts.
+proc round_top(v) {
+    alloc t := 1.0
+    loop t < v {
+        if t * 2 >= v { return t * 2 }
+        if t * 5 >= v { return t * 5 }
+        t := t * 10
+    }
+    return t
+}
+
+# --- the graph -----------------------------------------------------------------------
+
+class Graph extends ui.Widget {
+    alloc role := "img"
+    alloc span := 60000            # how many ms it shows
+    alloc top := 0                 # the end of the axis, 0 for what the numbers need,
+    alloc least_top := 1           # which is at least this
+    alloc show_value := none       # proc(number) -> text
+    alloc at_x := -1               # where the pointer is
+    alloc fills := [true, true]
+
+    # lines: [[name, key in a sample], ...], one or two
+    proc init(name, lines, samples) {
+        super.init()
+        self.name := name
+        self.lines := lines
+        self.samples := samples
+    }
+
+    proc wide() { return [theme.px(160), theme.px(300)] }
+    proc tall(w) { return [theme.px(70), theme.px(130)] }
+
+    proc moved(x, y) {
+        self.at_x := x
+        self.damage()
+        return none
+    }
+    proc leave() {
+        self.at_x := -1
+        self.damage()
+        return super.leave()
+    }
+
+    proc text(v) { return self.show_value == none ? f"{v}" : self.show_value(v) }
+    proc value() {
+        alloc n := length(self.samples)
+        if n == 0 { return "" }
+        return list_join([f"{l[0]} {self.text(self.samples[n - 1][l[1]])}" for l in self.lines], ", ")
+    }
+
+    # Where the lines go: [x, y, w, h].
+    proc plot() {
+        alloc side := theme.px(62)
+        alloc below := theme.px(18)
+        alloc e := theme.px(1)
+        return [self.x + side, self.y + theme.px(5), self.w - side - e, self.h - theme.px(5) - below]
+    }
+
+    # Which samples are to be seen, and one more to the left of them.
+    proc first() {
+        alloc s := self.samples
+        alloc n := length(s)
+        if n == 0 { return 0 }
+        alloc from := s[n - 1].at - self.span
+        alloc i := n - 1
+        loop i > 0 and s[i].at > from { i -= 1 }
+        return i
+    }
+
+    # The points of a line, [x, y, x, y, ...], x from the left of the plot
+    # and y up from its bottom.
+    proc points(key, w, h, top) {
+        alloc s := self.samples
+        alloc n := length(s)
+        alloc end := s[n - 1].at
+        # Two pixels for a point. Which samples share one must not depend
+        # on where the graph has moved to, or the line would tremble.
+        alloc part := core.most_of(1, self.span * 2 // core.most_of(w, 1))
+        alloc out := []
+        alloc i := self.first()
+        loop i < n {
+            alloc at := s[i].at
+            alloc best := s[i][key]
+            alloc group := at // part
+            i += 1
+            loop i < n and s[i].at // part == group {
+                if s[i][key] > best {
+                    best := s[i][key]
+                    at := s[i].at
+                }
+                i += 1
+            }
+            if i == n { at := end }
+            append(out, w - (end - at) * 1.0 * w / self.span)
+            append(out, core.least_of(best / top, 1.0) * h)
+        }
+        return out
+    }
+
+    proc axis_top() {
+        if self.top > 0 { return self.top }
+        alloc most := self.least_top
+        for i in self.first()..length(self.samples) {
+            for l in self.lines { most := core.most_of(most, self.samples[i][l[1]]) }
+        }
+        return round_top(most)
+    }
+
+    # A line `t` pixels thick, and a hint of its colour below it. It is a
+    # function of x, so each column of pixels can be done on its own: from
+    # the lowest to the highest value near it, and half the line more.
+    proc draw_line(pts, p, t, color) {
+        alloc n := length(pts) // 2
+        alloc w := p[2]
+        # the height at every half pixel, -1 where there is none yet
+        alloc hs := list_repeat(-1.0, w * 2 + 1)
+        alloc k := 0
+        for i in 0..w * 2 + 1 {
+            alloc x := i / 2
+            loop k + 1 < n and pts[k * 2 + 2] < x { k += 1 }
+            if x < pts[k * 2] { continue }
+            if k + 1 >= n {
+                hs[i] := pts[k * 2 + 1]
+            } else {
+                alloc x0 := pts[k * 2]
+                alloc dx := pts[k * 2 + 2] - x0
+                alloc y0 := pts[k * 2 + 1]
+                hs[i] := dx <= 0 ? y0 : y0 + (pts[k * 2 + 3] - y0) * (x - x0) / dx
+            }
+        }
+        alloc base := p[1] + p[3]
+        alloc wash := faint(color, 26)
+        for column in 0..w {
+            alloc lo := 1000000.0
+            alloc hi := -1.0
+            for j in core.most_of(0, column * 2 + 1 - t)..=core.least_of(w * 2, column * 2 + 1 + t) {
+                alloc v := hs[j]
+                if v >= 0 {
+                    if v < lo { lo := v }
+                    if v > hi { hi := v }
+                }
+            }
+            if hi < 0 { continue }
+            alloc y0 := base - hi - t / 2
+            alloc y1 := base - lo + t / 2
+            alloc x := p[0] + column
+            alloc a := floor(y0)
+            alloc b := floor(y1)
+            if a == b {
+                canvas.dot(x, a, floor((y1 - y0) * 255), color)
+            } else {
+                canvas.dot(x, a, floor((a + 1 - y0) * 255), color)
+                canvas.fill(x, a + 1, 1, b - a - 1, color)
+                canvas.dot(x, b, floor((y1 - b) * 255), color)
+            }
+            canvas.fill(x, b + 1, 1, base - b - 1, wash)
+        }
+        return none
+    }
+
+    proc paint() {
+        alloc c := theme.color
+        alloc p := self.plot()
+        if p[2] < 4 or p[3] < 4 { return none }
+        alloc hair := theme.px(1)
+        alloc top := self.axis_top()
+        canvas.fill(p[0], p[1], p[2], p[3], c.surface)
+        for i in 0..=2 {
+            alloc y := p[1] + p[3] * i // 2
+            canvas.fill(p[0], y - (i == 2 ? hair : 0), p[2], hair, c.line)
+            alloc says := utf8.cps(self.text(top * (2 - i) / 2.0))
+            core.text_in(says, "small", self.x, y - theme.px(8), theme.px(56), theme.px(16), "end", c.muted)
+        }
+        alloc foot := p[1] + p[3] + theme.px(2)
+        core.text_in(utf8.cps(f"{span_text(self.span // 1000)} ago"), "small", p[0], foot, p[2], theme.px(16), "start", c.muted)
+        core.text_in(utf8.cps("now"), "small", p[0], foot, p[2], theme.px(16), "end", c.muted)
+        if length(self.samples) < 2 { return none }
+        alloc t := theme.px(2)
+        # the first line lies on top
+        alloc k := length(self.lines) - 1
+        loop k >= 0 {
+            self.draw_line(self.points(self.lines[k][1], p[2], p[3], top), p, t, line_color(k))
+            k -= 1
+        }
+        if self.at_x >= p[0] and self.at_x < p[0] + p[2] { self.paint_then(p, top) }
+        return none
+    }
+
+    # The sample under the pointer: none left of the first one.
+    proc under(p) {
+        alloc s := self.samples
+        alloc n := length(s)
+        alloc at := s[n - 1].at - (p[0] + p[2] - self.at_x) * self.span // p[2]
+        alloc i := n - 1
+        loop i > 0 and s[i - 1].at >= at { i -= 1 }
+        if i > 0 and at - s[i - 1].at < s[i].at - at { i -= 1 }
+        # further away than the next sample would be
+        if at < s[0].at - 1000 { return none }
+        return s[i]
+    }
+
+    proc paint_then(p, top) {
+        alloc s := self.under(p)
+        if s == none { return none }
+        alloc c := theme.color
+        alloc end := self.samples[length(self.samples) - 1].at
+        alloc x := core.most_of(p[0], p[0] + p[2] - 1 - floor((end - s.at) * 1.0 * p[2] / self.span))
+        canvas.fill(x, p[1], theme.px(1), p[3], c.edge)
+        alloc r := theme.px(4)
+        alloc ring := theme.px(2)
+        for i, l in self.lines {
+            alloc y := p[1] + p[3] - floor(core.least_of(s[l[1]] / top, 1.0) * p[3])
+            canvas.round_rect(x - r - ring, y - r - ring, (r + ring) * 2 + 1, (r + ring) * 2 + 1, r + ring, 0, c.surface)
+            canvas.round_rect(x - r, y - r, r * 2 + 1, r * 2 + 1, r, 0, line_color(i))
+        }
+        # what they were, on the side with more room
+        alloc ago := (end - s.at + 500) // 1000
+        alloc rows := [utf8.cps(ago == 0 ? "now" : f"{span_text(ago)} ago")]
+        alloc w := core.text_width(rows[0], "small")
+        for l2 in self.lines {
+            alloc says := utf8.cps(f"{l2[0]} {self.text(s[l2[1]])}")
+            w := core.most_of(w, core.text_width(says, "small") + theme.px(16))
+            append(rows, says)
+        }
+        w += theme.px(20)
+        alloc step := theme.px(17)
+        alloc h := step * length(rows) + theme.px(10)
+        alloc bx := x + theme.px(12)
+        if x - p[0] > p[2] // 2 { bx := x - theme.px(12) - w }
+        alloc by := core.most_of(self.y, core.least_of(p[1] + theme.px(6), self.y + self.h - h))
+        canvas.round_rect(bx, by, w, h, theme.px(5), 0, c.surface)
+        canvas.round_rect(bx, by, w, h, theme.px(5), theme.px(1), c.edge)
+        for j, row in rows {
+            alloc ry := by + theme.px(5) + step * j
+            alloc rx := bx + theme.px(10)
+            if j > 0 {
+                canvas.round_rect(rx, ry + step // 2 - theme.px(1), theme.px(10), theme.px(3), theme.px(1), 0, line_color(j - 1))
+                rx += theme.px(16)
+            }
+            core.text_in(row, "small", rx, ry, w, step, "start", j == 0 ? c.muted : c.text)
+        }
+        return none
+    }
+}
+
+# The name of a line and its newest value, with a piece of the line
+# before it unless `line` is -1.
+class Key extends ui.Widget {
+    alloc role := "text"
+    alloc fills := [false, false]
+
+    proc init(name, line) {
+        super.init()
+        self.says := name
+        self.line := line
+        self.now := ""
+    }
+    proc set_text(text) {
+        if text != self.now {
+            self.now := text
+            self.changed()
+        }
+        return none
+    }
+    proc label() { return self.says == "" ? self.now : f"{self.says} {self.now}" }
+    proc lead() { return self.line < 0 ? 0 : theme.px(18) }
+    proc wide() {
+        alloc gap := self.says == "" ? 0 : theme.px(5)
+        alloc w := self.lead() + core.text_width(utf8.cps(self.says), "small") + gap + core.text_width(utf8.cps(self.now), "small")
+        return [core.least_of(w, theme.px(40)), w]
+    }
+    proc tall(w) { return [theme.px(18), theme.px(18)] }
+    proc paint() {
+        alloc x := self.x
+        if self.line >= 0 {
+            canvas.round_rect(x, self.y + self.h // 2 - theme.px(1), theme.px(12), theme.px(3), theme.px(1), 0, line_color(self.line))
+            x += self.lead()
+        }
+        if self.says != "" {
+            alloc cps := utf8.cps(self.says)
+            core.text_in(cps, "small", x, self.y, self.x + self.w - x, self.h, "start", theme.color.muted)
+            x += core.text_width(cps, "small") + theme.px(5)
+        }
+        core.text_in(utf8.cps(self.now), "small", x, self.y, self.x + self.w - x, self.h, "start", theme.color.text)
+        return none
+    }
+}
+
+# How busy each processor is right now: a bar for each.
+class Bars extends ui.Widget {
+    alloc role := "img"
+    alloc shares := []
+    alloc fills := [true, false]
+
+    proc init(name) {
+        super.init()
+        self.name := name
+    }
+    proc set_shares(shares) {
+        alloc more := length(shares) != length(self.shares)
+        self.shares := shares
+        if more { self.changed() } else { self.damage() }
+        return none
+    }
+    proc value() { return list_join([percent(s) for s in self.shares], " ") }
+    proc wide() { return [theme.px(100), theme.px(300)] }
+    # [how many in a row, how wide each is with the gap after it]
+    proc fit(w) {
+        alloc n := core.most_of(1, length(self.shares))
+        alloc gap := theme.px(2)
+        alloc each := core.least_of((w + gap) // n, theme.px(26))
+        if each < theme.px(6) {
+            each := theme.px(6)
+            n := core.most_of(1, (w + gap) // each)
+        }
+        return [n, each]
+    }
+    proc tall(w) {
+        alloc n := self.fit(w)[0]
+        alloc rows := (core.most_of(1, length(self.shares)) + n - 1) // n
+        alloc h := rows * theme.px(26) - theme.px(4)
+        return [h, h]
+    }
+    proc paint() {
+        alloc f := self.fit(self.w)
+        alloc w := f[1] - theme.px(2)
+        alloc high := theme.px(22)
+        for i, s in self.shares {
+            alloc x := self.x + i % f[0] * f[1]
+            alloc y := self.y + i // f[0] * theme.px(26)
+            canvas.fill(x, y, w, high, theme.color.line)
+            alloc h := floor(high * s + 0.5)
+            canvas.fill(x, y + high - h, w, h, line_color(0))
+        }
+        return none
+    }
+}
