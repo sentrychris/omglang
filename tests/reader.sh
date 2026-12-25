@@ -15,6 +15,7 @@
 #   web       a page in the browser: page.html
 #   settings  the page of the settings for all of this
 #   edit      a text in the editor
+#   print     the same text on paper: a printer that is made up (tests/print)
 #   files     folders and files, chosen and searched for
 #   music     albums, and one of them opened
 #   long      a page with more in it than can be told at once
@@ -80,6 +81,9 @@ rd_run() {
         mkdir -p "$at/films/Long"
         head -c 3000000 /dev/urandom > "$at/films/Long/one.film"
         head -c 500000 /dev/urandom > "$at/films/short.film"
+    fi
+    if [ "$1" = print ]; then
+        printf '[printer."Office Laser"]\nuri = "ipp://127.0.0.1:%s/ipp/print"\n' "$PRINTER_PORT" > "$at/home/.config/omg/printers.toml"
     fi
     printf '#!/bin/sh\ncd "%s"; exec env -i PATH="$PATH" TERM=xterm PS1="\\$ " HISTFILE=/dev/null PROMPT_COMMAND="echo yes > ready" bash --norc --noprofile\n' "$at" > "$at/sh"
     printf '#!/bin/sh\necho "contrast = true" >> "%s/home/.config/omg/desktop.toml"\n' "$at" > "$at/more"
@@ -171,8 +175,25 @@ else
         rd_build user tests/braille/user.omg &
         rd_build soundd tools/desktop/sound/soundd.omg &
         rd_build speaking tests/reader/speaking.omg &
+        rd_build omg-print tools/print/print.omg &
+        rd_build printer tests/print/printer.omg &
         wait)"
     cp tests/desktop-shell/do.sh "$RD/bin/"
+
+    # nobody else's printers
+    export OMG_NAMES_PORT=9
+    mkdir -p "$RD/printer"
+    for try in 1 2 3 4 5; do
+        PRINTER_PORT=$((20000 + RANDOM % 20000))
+        "$RD/bin/printer" "$PRINTER_PORT" "$RD/printer" office > /dev/null 2>&1 < /dev/null &
+        PRINTER_PID=$!
+        disown "$PRINTER_PID"                  # not one that `wait` waits for
+        for _ in $(seq 50); do
+            grep -q ready "$RD/printer/log" 2> /dev/null && break 2
+            kill -0 "$PRINTER_PID" 2> /dev/null || break
+            sleep 0.1
+        done
+    done
 
     rd_run toolkit "$RD/bin/gallery" &
     rd_run shell "$RD/bin/omg-shell" &
@@ -200,7 +221,9 @@ else
     reader=false language=de rd_run braille-web "$RD/bin/browser" "$REPO_ROOT/tests/reader/page.html" &
     reader=false rd_run braille-term "$RD/bin/term" &
     reader=false rd_run braille-view "$RD/bin/edit" "$RD/braille-view/letter" &
+    rd_run print "$RD/bin/edit" "$RD/print/letter" &
     wait
+    kill "$PRINTER_PID"
     rd_check toolkit "every control says what it is, and what happens to it"
     rd_check shell "the launcher, the bar and messages; the reader's own keys"
     rd_check terminal "a terminal: typing, output, earlier commands"
@@ -208,6 +231,10 @@ else
     rd_check settings "the settings for it"
     rd_check signs "emoji and signs by their names"
     rd_check edit "a text in the editor, without the number of the line after each key"
+    # drawing the pages takes long enough to be said, or not
+    sed -i -E -e '/ (busy|[0-9]+%)$/d' -e 's/^[0-9]+ //' "$RD/print.out"
+    rd_check print "a text is printed, after a mistake that is said"
+    assert_contains "two copies of it come out" "copies=2" "$(cat "$RD/printer/log")"
     rd_check files "files: rows, several of them, a new folder, an empty one, a search"
     rd_check music "the music player: albums, and the songs of one"
     # whether the reader is there before the page is another matter each time
