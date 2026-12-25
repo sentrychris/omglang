@@ -167,11 +167,16 @@ assert_eq "a link that is too long harms nobody else" "tiny" "$($fg_root cat "$f
 $fg_root umount "$fg_dir"
 
 # What the kernel of OMG OS has to do as Linux does it: tests/os-boot.sh has the other half.
-{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufuse.omg; } > "$FG_W/ufuse.omg"
-"$OMG_NATIVE" --build --raw "$FG_W/ufuse.omg" "$FG_W/ufuse" > /dev/null 2>&1
-assert_eq "a filesystem that a program looks after, on Linux" "" \
-    "$(cd "$fg_dir" && $fg_root timeout 60 "$FG_W/ufuse" 2>&1 | diff "$REPO_ROOT/tests/fixtures/os/ufuse.out" - | head -8)"
-rmdir "$fg_dir/uf" 2> /dev/null
+# They are x86-64 programs.
+if [ "$(uname -m)" = x86_64 ]; then
+    for fg_p in ufuse ufwrite; do
+        { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$fg_p.omg"; } > "$FG_W/$fg_p.omg"
+        "$OMG_NATIVE" --build --raw "$FG_W/$fg_p.omg" "$FG_W/$fg_p" > /dev/null 2>&1
+        mkdir "$FG_W/$fg_p.d"
+        assert_eq "files of a program, on Linux ($fg_p)" "" \
+            "$(cd "$FG_W/$fg_p.d" && $fg_root timeout 60 "$FG_W/$fg_p" 2>&1 | diff "$REPO_ROOT/tests/fixtures/os/$fg_p.out" - | head -8)"
+    done
+fi
 
 # From a place where nobody else may go, and through the C back end.
 mkdir -m 700 "$FG_W/closed"

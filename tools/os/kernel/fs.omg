@@ -26,6 +26,10 @@
 
 alloc TIME_MAX         := 0x1FFFFFFFF
 
+# No times, but what a program can ask for instead of one: leave it as it is, or now.
+alloc TIME_SAME        := -1
+alloc TIME_NOW         := -2
+
 proc time_pack(seconds, nanos) {
     if seconds > TIME_MAX { seconds := TIME_MAX }
     if seconds < 0 - TIME_MAX { seconds := 0 - TIME_MAX }
@@ -666,6 +670,14 @@ proc fs_holders(v, e) {
     return __icall2(Kind(kind_of(v)).holders, v, e)
 }
 
+# Whether a directory has to stay because somebody is in it, or a volume.
+proc fs_in_use(v, idx) {
+    if fs_holders(v, fs_ent(v, idx)) == 0 {
+        return 0
+    }
+    return Kind(kind_of(v)).left == 0 or mount_in(fs_node(v, idx))
+}
+
 # === Paths ==================================================================
 
 alloc fs_named         := 0               # the place of the name that fs_child found
@@ -773,7 +785,12 @@ proc fs_walk_names(dir, path, n, last) {
             continue
         }
         if len == 2 and __peek8(path + at) == 46 and __peek8(path + at + 1) == 46 {
-            if cur != top { cur := fs_up(cur) }
+            if cur != top {
+                if (cur & NODE_MASK) != 0 and fs_links(cur) == 0 {
+                    return 0 - ENOENT           # removed, while somebody was in it: nothing knows where it was
+                }
+                cur := fs_up(cur)
+            }
             at += 2
             continue
         }
@@ -1057,7 +1074,7 @@ proc fs_rmdir(dir, path) {
             r := fs_no_dir(r)
         } elif fs_dir_empty(v, idx) == 0 {
             r := 0 - ENOTEMPTY
-        } elif fs_holders(v, fs_ent(v, idx)) != 0 {
+        } elif fs_in_use(v, idx) {
             r := 0 - EBUSY
         } else {
             alloc node := r
@@ -1191,6 +1208,9 @@ proc fs_rename_locked(old_dir, old_path, new_dir, new_path, over) {
         return fs_no_dir(node)
     }
     alloc named := fs_named
+    alloc m := Renaming(renaming)
+    m.old_len := min2(fs_leaf_len, NAME_MOST)
+    __memcpy(m + __sizeof(Renaming), fs_leaf, m.old_len)
     notify_moving(fs_leaf, fs_leaf_len)
     # Going along the other path must not make fat_forget forget this one.
     alloc v := fs_vol_of(node)
@@ -1271,6 +1291,7 @@ proc fs_rename_node(old_node, node, named, new_dir, new_path, over) {
     m.len := fs_leaf_len
     m.there := idx
     m.there_place := there_named
+    m.over := over
     if there == node and k.any_case == 0 {
         return over == 0 ? 0 - EEXIST : 0       # two names of one file: both stay
     }
@@ -1300,7 +1321,7 @@ proc fs_rename_node(old_node, node, named, new_dir, new_path, over) {
             if fs_dir_empty(v, there) == 0 {
                 return 0 - ENOTEMPTY
             }
-            if fs_holders(v, fs_ent(v, there)) != 0 {
+            if fs_in_use(v, there) {
                 return 0 - EBUSY
             }
         } elif kind == ENT_DIR {
@@ -1349,16 +1370,23 @@ proc fs_chmod_entry(node, mode) {
     return r
 }
 
-# Set when a file was changed last. What an open file still has to write goes to
-# the disk first, because writing it sets the time as well.
-proc fs_set_mtime(node, when) {
+# Set when a file was read and changed last. The first of the two is kept only by some kinds.
+# What an open file still has to write goes to the disk first, because writing it sets the
+# time as well.
+proc fs_set_times(node, read, written) {
     fs_enter()
     alloc v := fs_vol_of(node)
     alloc idx := node & NODE_MASK
+    alloc k := Kind(kind_of(v))
     alloc r := 0
-    alloc f := of_find(v, idx)
-    if f != 0 { r := of_sync(f) }
-    if r >= 0 { r := __icall3(Kind(kind_of(v)).set_mtime, v, idx, when) }
+    if k.set_times != 0 {
+        r := __icall4(k.set_times, v, idx, read, written)
+    } elif written != TIME_SAME {
+        if written == TIME_NOW { written := time_now() }
+        alloc f := of_find(v, idx)
+        if f != 0 { r := of_sync(f) }
+        if r >= 0 { r := __icall3(k.set_mtime, v, idx, written) }
+    }
     fs_leave()
     return r
 }
@@ -1414,14 +1442,23 @@ alloc MODE_SOCKET      := 0xC000
 
 proc fs_special_new(dir, path, mode, taken) {
     fs_enter()
+    alloc made := fuse_mine()                   # in this call, which has begun again
+    if made >= 0 {
+        made := of_get(fuse_mine_in, made)
+        fs_leave()
+        return made
+    }
     alloc r := fs_walk_parent(dir, path)
     if r == 0 - EBUSY {
         r := taken                              # "/" and ".."
     }
     if r >= 0 {
         alloc v := fs_vol_of(r)
-        if fs_child(r, fs_leaf, fs_leaf_len) >= 0 {
+        alloc there := fs_child(r, fs_leaf, fs_leaf_len)
+        if there >= 0 {
             r := taken
+        } elif there != 0 - ENOENT {
+            r := there
         } elif (mode & MODE_TYPE) != 0 and Kind(kind_of(v)).special == 0 {
             r := 0 - EPERM                      # there is no way to say it there
         } else {

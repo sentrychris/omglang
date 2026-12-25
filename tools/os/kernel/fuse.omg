@@ -2,42 +2,66 @@
 #
 # Filesystems that a program looks after (raw-mode x86-64): FUSE 7, the protocol of Linux
 # (include/uapi/linux/fuse.h). The program opens /dev/fuse, mounts it, reads there what the
-# kernel wants to know, and writes the answers. That is how NTFS and ext4 get here:
-# tools/os/foreign.
+# kernel wants to know or wants to have done, and writes the answers. That is how NTFS and
+# ext4 get here: tools/os/foreign. This file has the asking and what is known, fuse_change.omg
+# all that changes something, and fuse_dev.omg the side of the program.
 #
-# Files can only be read. So whatever the program has said once stays true: it is kept in
-# memory until something else needs the room, and nothing is asked twice before that.
+# What the program says is kept in memory, and is true for as long as it says, and for the
+# call that wanted to know it. Nothing that is changed stays here: each change goes to the
+# program at once, and whoever makes it waits until it is done.
 #
 # Nobody waits for the program with the lock of the filesystem, or it could stop everything.
 # What the kernel does not know it asks (fuse_ask), and gives up with some error. That goes
 # all the way back, as after a disk that could not be read, and gives the lock back on its
 # way. There the task waits (asked_end), and then the call begins once more and gets a step
 # further. A call must not have changed anything when it returns an error, and that was the
-# rule before. What a call has done stays if it returns something else.
+# rule before. What a call has done stays if it returns something else. A change is asked for
+# in the same way (fuse_do), and is the last that most calls do: then the call is over with
+# the answer.
 #
 # The waiting ends with an answer, with the program, with the volume (umount -f), and with a
-# signal to whoever waits.
+# signal to whoever waits, unless the program is about to change something for that call.
 #
 # Nothing in an answer is trusted: the program may be wrong, or not mean well.
 
 alloc FUSE_LOOKUP      := 1
 alloc FUSE_FORGET      := 2
 alloc FUSE_GETATTR     := 3
+alloc FUSE_SETATTR     := 4
 alloc FUSE_READLINK    := 5
+alloc FUSE_SYMLINK     := 6
+alloc FUSE_MKNOD       := 8
+alloc FUSE_MKDIR       := 9
+alloc FUSE_UNLINK      := 10
+alloc FUSE_RMDIR       := 11
+alloc FUSE_RENAME      := 12
+alloc FUSE_LINK        := 13
 alloc FUSE_OPEN        := 14
 alloc FUSE_READ        := 15
+alloc FUSE_WRITE       := 16
 alloc FUSE_STATFS      := 17
 alloc FUSE_RELEASE     := 18
+alloc FUSE_FSYNC       := 20
+alloc FUSE_FLUSH       := 25
 alloc FUSE_INIT        := 26
 alloc FUSE_OPENDIR     := 27
 alloc FUSE_READDIR     := 28
 alloc FUSE_RELEASEDIR  := 29
+alloc FUSE_FSYNCDIR    := 30
+alloc FUSE_CREATE      := 35
+alloc FUSE_RENAME2     := 45
 
 alloc FUSE_MAJOR       := 7
 alloc FUSE_MINOR       := 31
 alloc FUSE_LEAST_MINOR := 12              # before that its structs were smaller
-alloc FUSE_MAX_PAGES   := 1 << 22         # flags of FUSE_INIT: it says how many at once
-alloc FUSE_CAN         := 1 | 1 << 18 | FUSE_MAX_PAGES | 1 << 23
+
+# Flags of FUSE_INIT: several reads at once, writes of more than a page, a file is read again
+# when it has changed, no OPEN, several questions about directories at once, the program says
+# how many pages at once, links can be kept, no OPENDIR.
+alloc FUSE_MAX_PAGES   := 1 << 22
+alloc FUSE_KEEP_LINKS  := 1 << 23
+alloc FUSE_CAN         := 1 | 1 << 5 | 1 << 12 | 1 << 17 | 1 << 18 | FUSE_MAX_PAGES | FUSE_KEEP_LINKS | 1 << 24
+
 alloc FUSE_HEAD        := 40              # in front of a request
 alloc FUSE_REPLY       := 16              # and of an answer
 alloc FUSE_ATTR        := 88
@@ -46,6 +70,7 @@ alloc FUSE_PIECE       := 32              # pages of a file that are asked for a
 alloc FUSE_PIECES      := 64              # of directories that are in memory
 alloc FUSE_PLACE_MOST  := 1 << 59         # see Kind.next
 alloc FUSE_ROOT        := 1               # the number of the topmost directory
+alloc FUSE_EVER        := 0x7FFFFFFFFFFFFFFF
 
 # Something that the program was asked.
 alloc Request := __layout({
@@ -58,10 +83,22 @@ alloc Request := __layout({
     op: 4,
     error: 4,
     number: 8, idx: 8,                      # the file as the program knows it, and as we do
-    handle: 8,                              # what it said when that was opened
     at: 8,                                  # from which place on
-    size: 4,                                # how many bytes at most
-    len: 4,                                 # of the name that follows
+    size: 4,                                # how many bytes at most, or of WRITE how many
+    len: 4,                                 # of what follows:
+    whole: 4,                               # 0: a name. 1: all that the program gets, but for
+                                            # the data of WRITE. Only one call asks that
+    got: 4,                                 # WRITE: how much of it the program has taken
+    open: "Handle",                         # it is made with this, which stays until it is over,
+    fh: 8,                                  # and the program calls it that
+    opens: "Handle",                        # memory for what it opens
+    made: "Handle",                         # and that, until the call has taken it
+    node: "FNode",                          # the file, which stays until this is over
+    child: "FNode",                         # CREATE and MKNOD: the file that was made, which stays
+                                            # as long as `learnt`
+    when: 8,                                # Fuse.changes when it was asked
+    long: 8,                                # READ: how long the file was then
+    pages: 8,                               # WRITE: a page with the addresses of those with the data
     user: 4, group: 4, pid: 4, _: 4         # who wants to know
 })
 
@@ -71,7 +108,13 @@ alloc ASK_OVER         := 2               # there is an answer, or there will ne
 
 # In P_ASKED: what the call that a task makes has asked. Answers are in the volume, but errors
 # are not, and the call has to find them here.
-alloc Want := __layout({ next: "Want", ask: "Request" })
+alloc Want := __layout({
+    next: "Want", ask: "Request",
+    mine: 8                                 # 0: another call has asked it, and this one waits for
+                                            # the end of that
+})
+
+alloc WANT_FIRMLY      := 2               # Want.mine: a signal has to wait
 
 # An open /dev/fuse.
 alloc Talk := __layout({
@@ -82,8 +125,22 @@ alloc Talk := __layout({
     first: "Request", last: "Request",      # what has no answer yet, the oldest first
     fresh: 8,                               # how many of them the program has not read
     unique: 8,
-    piece: 8,                               # how many pages of a file it may be asked for
+    piece: 8,                               # how many pages of a file it may be asked for,
+    most: 8,                                # and how many bytes it takes in one WRITE
+    can: 8,                                 # its flags
     page: 8                                 # for short answers
+})
+
+# Something that is open, as the program knows it.
+alloc Handle := __layout({
+    next: "Handle",                         # of the same file
+    vol: 8, node: "FNode",                  # 0: they are gone
+    number: 8,
+    how: 4,                                 # O_ACCMODE and the like
+    users: 4,                               # the open file (FD_HANDLE), and what is asked with it
+    end: "Request",                         # memory to say that it is closed, whatever happens
+    wrote: 4,                               # since the last FLUSH
+    keeps: 4                                # of a directory: its names stay as they are
 })
 
 # What is known about a file. `ent` is as on OMGFS, and the same lists have it.
@@ -92,13 +149,20 @@ alloc FNode := __layout({
     number: 8,                              # the program's
     next_number: "FNode",                   # in its list of Fuse.numbers
     ino: 8,                                 # what stat shows as its number
-    handle: 8,                              # what the program said when it was opened, if
-    open: 4,                                # this is 1
     known: 4,                               # 0: the topmost directory, and nothing about it
+    mode: 4, user: 4, group: 4,             # `ent` has them only when they are still true
+    until: 8,                               # as long as that is the case: fuse_is_true
+    changed: 8,                             # Fuse.changes when we changed something of it last,
+    dropped: 8,                             # and when its pages or names were forgotten
     told: 8,                                # how often the program has given us the number
     names: "FName",                         # those that are in memory
     inside: 8,                              # of a directory: how many names in it are
-    text: 8, len: 8                         # where a link leads, if somebody has asked
+    asks: 8,                                # how many requests about it are not over
+    text: 8, len: 8, text_until: 8,         # where a link leads, if somebody has asked
+    handles: "Handle",
+    spare: "Handle",                        # one of them, for whoever has the file, but not open
+                                            # by a descriptor: a program that runs, or its memory
+    writer: 8                               # the task that writes to it
 })
 
 # A name that somebody has looked for.
@@ -109,6 +173,9 @@ alloc FName := __layout({
     newer: "FName", older: "FName",         # by when they were used
     wanted: 8,                              # how many questions of calls that are not over
                                             # had it for an answer
+    until: 8,                               # as FNode.until
+    changed: 8,                             # as FNode.changed
+    place: 8,                               # another number for each name
     len: 8                                  # the text and a NUL follow
 })
 
@@ -116,6 +183,8 @@ alloc FName := __layout({
 alloc Piece := __layout({
     next: "Piece",
     idx: 8, from: 8,
+    handle: 8,                              # who reads them. 0: they are for everybody
+    until: 8,                               # it is good so long, and for who is reading it
     end: 8,                                 # the place of the last one
     len: 8, page: 8,                        # nothing: this is the end of the directory
     place: 8, at: 8                         # where somebody has read on last time
@@ -125,48 +194,85 @@ alloc Piece := __layout({
 alloc Fuse := __layout({
     talk: "Talk",                           # 0: the program is gone
     source: 8,                              # what is mounted, for /proc/mounts,
-    user: 4, group: 4,                      # and for whom, by its options
+    user: 4, group: 4,                      # and for whom, by its options:
+    all: 4,                                 # 0: for nobody else, not even root
+    rules: 4,                               # 0: only the program knows who may do what
     numbers: 8, names: 8,                   # tables like V_LISTS
     newest: "FName", oldest: "FName",
     many: 8,                                # names
     learnt: "Request",                      # questions that have `learnt`
-    last: 8,                                # the idx that was given to a file last
+    last: 8,                                # the idx that was given to a file last, and the
+    last_place: 8,                          # FName.place to a name
     pieces: "Piece", npieces: 8,            # the newest first
-    counted: 8,                             # the next three are there
-    total: 8, free: 8, block: 8
+    counted: 8,                             # how long the next three are true
+    total: 8, free: 8, block: 8,
+    changes: 8,                             # counts what is changed
+    body: 8,                                # room to write a request down
+    no_open: 4, no_opendir: 4,              # what the program does not want to know,
+    no_create: 4, no_flush: 4,              # or cannot do
+    no_fsync: 4, no_fsyncdir: 4
 })
+
+alloc FUSE_BODY        := PATH_MAX + 1024
+alloc fuse_answers     := 0               # the program is just answering: nobody can wait now
 
 # === Asking =================================================================
 
-proc ask_is(a, op, number, at, size, name, len) {
+proc ask_is(a, op, number, at, size, text, len, fh) {
     a := Request(a)
     if a.op != op or a.number != number or a.at != at or a.size != size or a.len != len {
         return 0
     }
-    return len == 0 or __memcmp(a + __sizeof(Request), name, len) == 0
+    if op == FUSE_READDIR and a.fh != fh {
+        return 0                                # each has its own list of names
+    }
+    return len == 0 or __memcmp(a + __sizeof(Request), text, len) == 0
 }
 
-# A request behind the others. Nobody has to wait for it.
-proc ask_new(t, op, n, at, size, name, len) {
-    t := Talk(t)
-    n := FNode(n)
-    alloc a := Request(kcalloc(__sizeof(Request) + len + 1))
+# A request behind the others, with handle `h` if that is not 0. Nobody has to wait for it.
+proc ask_new(t, op, n, at, size, text, len, h) {
+    alloc a := kcalloc(__sizeof(Request) + len + 1)
     if a == 0 {
         return 0
     }
+    if op == FUSE_OPEN or op == FUSE_OPENDIR or op == FUSE_CREATE {
+        alloc opens := handle_new()
+        if opens == 0 {
+            kfree(a)
+            return 0
+        }
+        __poke64(a + Request.opens, opens)
+    }
+    return ask_add(t, a, op, n, at, size, text, len, h)
+}
+
+# The same with memory for it, `a`, that is all zeros.
+proc ask_add(t, a, op, n, at, size, text, len, h) {
+    t := Talk(t)
+    a := Request(a)
+    n := FNode(n)
+    h := Handle(h)
     t.unique := t.unique + 1
     a.vol := t.vol
     a.unique := t.unique
     a.op := op
+    a.when := Fuse(__peek64(t.vol + V_FUSE)).changes
     if n != 0 {
         a.number := n.number
         a.idx := n.ent.idx
-        a.handle := n.handle
+        a.long := n.ent.size
+        a.node := n
+        n.asks := n.asks + 1
+    }
+    if h != 0 {
+        a.open := h
+        a.fh := h.number
+        h.users := h.users + 1
     }
     a.at := at
     a.size := size
     a.len := len
-    __memcpy(a + __sizeof(Request), name, len)
+    __memcpy(a + __sizeof(Request), text, len)
     alloc p := proc_current()
     if p != 0 {
         a.user := __peek64(p + P_EUID)
@@ -204,20 +310,38 @@ proc ask_out(t, a) {
     return 0
 }
 
+proc ask_free(a) {
+    a := Request(a)
+    if a.made != 0 { handle_less(a.made) }      # the call did not want it any more
+    handle_free(a.opens)
+    if a.pages != 0 { data_free(a.pages) }
+    return kfree(a)
+}
+
 # There will be nothing more about it.
 proc ask_over(t, a, error) {
     a := Request(a)
     ask_out(t, a)
-    if a.users == 0 {
-        return kfree(a)
+    a.error := error
+    a.state := ASK_OVER
+    if a.open != 0 {
+        handle_less(a.open)
+        a.open := 0
     }
-    if a.learnt != 0 {
+    alloc n := a.node
+    if n != 0 {
+        a.node := 0
+        n.asks := n.asks - 1
+        fnode_let_go(a.vol, n)
+    }
+    if a.users == 0 {
+        return ask_free(a)
+    }
+    if a.learnt != 0 or a.child != 0 {
         alloc u := Fuse(__peek64(a.vol + V_FUSE))
         a.next := u.learnt
         u.learnt := a
     }
-    a.error := error
-    a.state := ASK_OVER
     return sched_wake(a)
 }
 
@@ -236,30 +360,60 @@ proc ask_learns(a, w) {
 
 proc ask_unlearns(a) {
     a := Request(a)
-    if a.learnt == 0 {
+    if a.learnt == 0 and a.child == 0 {
         return 0
     }
     alloc at := __peek64(a.vol + V_FUSE) + Fuse.learnt
     loop __peek64(at) != a { at := __peek64(at) + Request.next }
     __poke64(at, a.next)
-    a.learnt.wanted := a.learnt.wanted - 1
+    if a.learnt != 0 { a.learnt.wanted := a.learnt.wanted - 1 }
     a.learnt := 0
+    alloc n := a.child
+    if n != 0 {
+        a.child := 0
+        n.asks := n.asks - 1
+        fnode_let_go(a.vol, n)
+    }
     return 0
+}
+
+# The call of program p waits for the end of `a`. Returns an error, always.
+proc want_new(p, a, mine) {
+    a := Request(a)
+    alloc w := Want(kmalloc(__sizeof(Want)))
+    if w == 0 {
+        return 0 - ENOMEM
+    }
+    if __peek64(p + P_ASKED) == 0 { __poke64(p + P_ASK_SINCE, clock_ns()) }
+    a.users := a.users + 1
+    w.ask := a
+    w.mine := mine
+    w.next := __peek64(p + P_ASKED)
+    __poke64(p + P_ASKED, w)
+    __poke64(p + P_ASKS, 1)
+    return 0 - EIO
 }
 
 # Ask the program about file `n` of volume v, for the call that is going on. Returns an error:
 # what the program has said to that in this call, or some error until there is an answer.
-proc fuse_ask(v, op, n, at, size, name, len) {
+proc fuse_ask(v, op, n, at, size, text, len) {
+    return fuse_ask_by(v, op, n, at, size, text, len, 0)
+}
+
+proc fuse_ask_by(v, op, n, at, size, text, len, h) {
     alloc p := proc_current()
-    alloc t := Talk(Fuse(__peek64(v + V_FUSE)).talk)
-    if p == 0 or t == 0 {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    alloc t := Talk(u.talk)
+    if p == 0 or t == 0 or fuse_answers != 0 {
         return 0 - EIO                          # tasks of the kernel do not wait
     }
     alloc number := FNode(n).number
+    alloc fh := 0
+    if h != 0 { fh := Handle(h).number }
     alloc w := Want(__peek64(p + P_ASKED))
     loop w != 0 {
         alloc a := Request(w.ask)
-        if a.vol == v and ask_is(a, op, number, at, size, name, len) != 0 {
+        if a.vol == v and a.whole == 0 and ask_is(a, op, number, at, size, text, len, fh) != 0 {
             if a.state != ASK_OVER {
                 __poke64(p + P_ASKS, 1)
                 return 0 - EIO
@@ -268,61 +422,139 @@ proc fuse_ask(v, op, n, at, size, name, len) {
         }
         w := w.next
     }
+    # Perhaps somebody else has asked the same, and nothing was changed since then.
     alloc a := Request(t.first)
     loop a != 0 {
-        if ask_is(a, op, number, at, size, name, len) != 0 { break }
+        if a.whole == 0 and a.when == u.changes and ask_is(a, op, number, at, size, text, len, fh) != 0 { break }
         a := a.next
     }
-    w := Want(kmalloc(__sizeof(Want)))
-    if w != 0 and a == 0 { a := Request(ask_new(t, op, n, at, size, name, len)) }
-    if w == 0 or a == 0 {
-        kfree(w)
-        return 0 - ENOMEM
+    alloc fresh := a == 0
+    if fresh {
+        a := Request(ask_new(t, op, n, at, size, text, len, h))
+        if a == 0 { return 0 - ENOMEM }
     }
-    a.users := a.users + 1
-    w.ask := a
-    w.next := __peek64(p + P_ASKED)
-    __poke64(p + P_ASKED, w)
-    __poke64(p + P_ASKS, 1)
-    return 0 - EIO
+    alloc r := want_new(p, a, 1)
+    if fresh and r == 0 - ENOMEM { ask_over(t, a, 0) }
+    return r
 }
 
-# Tell it something that it does not answer.
-proc fuse_tell(t, op, n, at) {
+# Have something done, that the `len` bytes at `text` describe. As fuse_ask, but this returns 0
+# when it is done.
+proc fuse_do(v, op, n, text, len, h) {
+    alloc p := proc_current()
+    alloc t := Talk(Fuse(__peek64(v + V_FUSE)).talk)
+    if p == 0 or t == 0 or fuse_answers != 0 {
+        return 0 - EIO
+    }
+    alloc number := FNode(n).number
+    alloc w := Want(__peek64(p + P_ASKED))
+    loop w != 0 {
+        alloc a := Request(w.ask)
+        if a.vol == v and a.whole != 0 and w.mine != 0 and ask_is(a, op, number, 0, 0, text, len, 0) != 0 {
+            if a.state != ASK_OVER {
+                __poke64(p + P_ASKS, 1)
+                return 0 - EIO
+            }
+            return 0 - a.error
+        }
+        w := w.next
+    }
+    alloc a := Request(ask_new(t, op, n, 0, 0, text, len, h))
+    if a == 0 {
+        return 0 - ENOMEM
+    }
+    a.whole := 1
+    alloc r := want_new(p, a, 1)
+    if r == 0 - ENOMEM { ask_over(t, a, 0) }
+    return r
+}
+
+# Tell it something that it does not answer, or whose answer nobody waits for.
+proc fuse_tell(v, op, n, text, len, h) {
+    alloc t := Fuse(__peek64(v + V_FUSE)).talk
     if t == 0 {
         return 0
     }
-    return ask_new(t, op, n, at, 0, 0, 0)
+    alloc a := Request(ask_new(t, op, n, 0, 0, text, len, h))
+    if a != 0 { a.whole := 1 }
+    return a
 }
 
 # === Waiting ================================================================
 
 alloc CALL_ONCE_MORE   := -515            # syscall_dispatch makes the call again, at once
+alloc FUSE_NAMING      := 1 << FUSE_SYMLINK | 1 << FUSE_MKDIR | 1 << FUSE_UNLINK | 1 << FUSE_RMDIR | 1 << FUSE_RENAME | 1 << FUSE_LINK | 1 << FUSE_RENAME2
+alloc FUSE_CHANGES     := FUSE_NAMING | 1 << FUSE_SETATTR | 1 << FUSE_MKNOD | 1 << FUSE_WRITE | 1 << FUSE_CREATE
 
-# Wait until all is answered that the call has asked. Returns 1, or 0 when a signal comes
-# first.
-proc asked_again(p) {
-    alloc ok := 1
-    alloc flags := hal_irq_save()
+# Whether `op` changes something, so that it makes a difference if it is asked twice.
+proc op_changes(op) {
+    return (FUSE_CHANGES >> op) & 1
+}
+
+# Whether the call has changed something, or the program may be doing that right now. Called
+# with the lock.
+proc asked_changes(p) {
     alloc w := Want(__peek64(p + P_ASKED))
     loop w != 0 {
-        if Request(w.ask).state == ASK_OVER {
-            w := w.next
-        } elif called_away(p) != 0 {
-            ok := 0
-            break
-        } else {
-            sched_wait(w.ask, -1)
+        alloc a := Request(w.ask)
+        if w.mine == WANT_FIRMLY {
+            return 1
         }
+        if w.mine != 0 and a.whole != 0 and op_changes(a.op) != 0 {
+            if a.state == ASK_READ or (a.state == ASK_OVER and a.error == 0) { return 1 }
+        }
+        w := w.next
     }
-    hal_irq_restore(flags)
-    __poke64(p + P_ASKS, 0)
-    return ok
+    return 0
+}
+
+# Wait until all is answered that the call has asked. Returns 1, or 0 when a signal comes
+# first: then what was asked is forgotten.
+proc asked_again(p) {
+    loop 1 {
+        alloc left := 0
+        alloc flags := hal_irq_save()
+        alloc w := Want(__peek64(p + P_ASKED))
+        loop w != 0 and left == 0 {
+            if Request(w.ask).state == ASK_OVER {
+                w := w.next
+            } elif called_away(p) != 0 {
+                left := 1
+            } else {
+                sched_wait(w.ask, -1)
+            }
+        }
+        hal_irq_restore(flags)
+        if left == 0 {
+            __poke64(p + P_ASKS, 0)
+            return 1
+        }
+        fs_enter()
+        left := asked_changes(p) == 0 or __peek64(p + P_KILL) != 0
+        if left { asked_forget(p) }
+        fs_leave()
+        if left {
+            return 0
+        }
+        # The signal has to wait, or a file would be made or renamed twice.
+        flags := hal_irq_save()
+        w := Want(__peek64(p + P_ASKED))
+        loop w != 0 {
+            if Request(w.ask).state != ASK_OVER {
+                if __peek64(p + P_KILL) == 0 { sched_wait(w.ask, -1) }
+                break
+            }
+            w := w.next
+        }
+        hal_irq_restore(flags)
+    }
+    return 0
 }
 
 # The call is over, or begins as if nothing had been asked.
 proc asked_forget(p) {
     __poke64(p + P_ASKS, 0)
+    __poke64(p + P_DOUBT, 0)
     if __peek64(p + P_ASKED) == 0 {
         return 0
     }
@@ -333,16 +565,12 @@ proc asked_forget(p) {
         alloc next := w.next
         alloc a := Request(w.ask)
         a.users := a.users - 1
-        if a.users == 0 {
-            if a.state == ASK_OVER {
-                ask_unlearns(a)
-                kfree(a)
-            } elif a.state == ASK_NEW {
-                # The program need not hear of it.
-                alloc v := a.vol
-                ask_out(Fuse(__peek64(v + V_FUSE)).talk, a)
-                kfree(a)
-            }
+        if a.state == ASK_NEW and (a.users == 0 or (w.mine != 0 and a.whole != 0)) {
+            # The program need not hear of it.
+            ask_over(Fuse(__peek64(a.vol + V_FUSE)).talk, a, EINTR)
+        } elif a.state == ASK_OVER and a.users == 0 {
+            ask_unlearns(a)
+            ask_free(a)
         }
         kfree(w)
         w := Want(next)
@@ -353,14 +581,55 @@ proc asked_forget(p) {
 # A system call that has asked something returns r. This returns CALL_ONCE_MORE when it is to be
 # made again, or what the program gets.
 proc asked_end(p, r) {
-    if __peek64(p + P_ASKS) != 0 and r < 0 and r > -4096 {
-        if asked_again(p) != 0 {
-            return CALL_ONCE_MORE
+    if r < 0 and r > -4096 {
+        if __peek64(p + P_DOUBT) != 0 and __peek64(p + P_ASKS) == 0 and (r == 0 - EACCES or r == 0 - EPERM) { r := asked_doubt(p, r) }
+        if __peek64(p + P_ASKS) != 0 {
+            __poke64(p + P_DOUBT, 0)
+            r := CALL_AGAIN_ALWAYS
+            if asked_again(p) != 0 {
+                r := asked_last(p)
+                if r > 0 {
+                    return CALL_ONCE_MORE
+                }
+            }
         }
-        r := CALL_AGAIN_ALWAYS
     }
     asked_forget(p)
     return r
+}
+
+# The call was not allowed something, but it has seen a file whose owner and permissions are
+# not known for sure.
+proc asked_doubt(p, r) {
+    fs_enter()
+    alloc node := __peek64(p + P_DOUBT)
+    alloc v := fs_vol_of(node)
+    if v != 0 {
+        if kind_of(v) == kind_fuse and fuse_is_mine(v) != 0 {
+            alloc n := FNode(ent_known(v, node & NODE_MASK))
+            alloc sure := 0
+            if n != 0 { sure := fuse_sure(v, n) }
+            if sure != 0 { r := sure }
+        }
+    }
+    fs_leave()
+    return r
+}
+
+# What a call returns that has made its last change, or 1 when it has not. Such a change is all
+# that is left to do then, and to begin again would only find that it is done.
+proc asked_last(p) {
+    alloc w := Want(__peek64(p + P_ASKED))
+    loop w != 0 {
+        alloc a := Request(w.ask)
+        if w.mine != 0 and a.whole != 0 {
+            if ((FUSE_NAMING >> a.op) & 1) != 0 { return 0 - a.error }
+            # A file that gets another length may just be opened.
+            if a.op == FUSE_SETATTR and (__peek32(a + __sizeof(Request)) & SET_SIZE) == 0 { return 0 - a.error }
+        }
+        w := w.next
+    }
+    return 1
 }
 
 # Read on in a file, after of_move has returned r and something was asked: this waits here and
@@ -377,7 +646,9 @@ proc file_read_on(p, f, pos, ubuf, n, r) {
             r := CALL_AGAIN_ALWAYS
             break
         }
-        r := of_move(f, pos + done, __peek64(p + P_AS), ubuf + done, n - done, OF_READ, UVM_WRITE)
+        r := 0
+        if done == 0 { r := of_fresh(f) }
+        if r == 0 { r := of_move(f, pos + done, __peek64(p + P_AS), ubuf + done, n - done, OF_READ, UVM_WRITE) }
         if r > 0 { done += r }
     }
     asked_forget(p)
@@ -403,7 +674,8 @@ proc file_bring(p, f) {
     }
     alloc i := 0
     alloc r := 0
-    loop i < n and r == 0 {
+    # It can get shorter meanwhile.
+    loop r == 0 and i * FS_BLOCK < __peek64(f + OF_LEN) {
         fs_enter()
         r := of_page(f, i, 0)
         fs_leave()
@@ -447,6 +719,32 @@ proc map_bring(p, va, bytes, prot, f) {
 
 # === What Is Known ==========================================================
 
+# Whether what is good until `until` is still true. What a call has learnt itself is true for as
+# long as it lasts, even when the program says that it can change at any moment: otherwise a
+# call that asks twice would never end. The kernel itself cannot ask, and takes what there is.
+proc fuse_is_true(until) {
+    if until == FUSE_EVER {
+        return 1
+    }
+    alloc p := proc_current()
+    if p == 0 or fuse_answers != 0 {
+        return 1
+    }
+    if __peek64(p + P_ASKED) != 0 {
+        return until >= __peek64(p + P_ASK_SINCE)
+    }
+    return until >= clock_ns()
+}
+
+# Until when something is true, as answers say it.
+proc fuse_until(seconds, nanos) {
+    if __ult(1 << 32, seconds) != 0 {
+        return FUSE_EVER
+    }
+    if nanos >= 1_000_000_000 { nanos := 0 }
+    return clock_ns() + seconds * 1_000_000_000 + nanos
+}
+
 proc fnode_list(v, number) {
     return Fuse(__peek64(v + V_FUSE)).numbers + ((number ^ __lsr(number, 12) ^ __lsr(number, 32)) & (ents_lists - 1)) * 8
 }
@@ -483,19 +781,42 @@ proc fnode_new(v, number) {
 # Nothing has it any more.
 proc fnode_forget(v, n) {
     n := FNode(n)
-    alloc t := Talk(Fuse(__peek64(v + V_FUSE)).talk)
     if n.ent.file != 0 { of_drop_kept(n.ent.file) }
-    if n.open != 0 {
-        alloc op := FUSE_RELEASE
-        if n.ent.kind == ENT_DIR { op := FUSE_RELEASEDIR }
-        fuse_tell(t, op, n, 0)
-    }
-    if n.told != 0 { fuse_tell(t, FUSE_FORGET, n, n.told) }
+    notify_gone(fs_node(v, n.ent.idx))
+    if n.told != 0 { number_forget(v, n.number, n.told) }
+    if n.ent.kind == ENT_DIR { pieces_drop(v, n.ent.idx, -1) }
     alloc at := fnode_list(v, n.number)
     loop __peek64(at) != n { at := __peek64(at) + FNode.next_number }
     __poke64(at, n.next_number)
     kfree(n.text)
     return ent_forget(v, n)
+}
+
+# We do not know the number any more that the program has given us so many times.
+proc number_forget(v, number, times) {
+    alloc b := Fuse(__peek64(v + V_FUSE)).body
+    __poke64(b, times)
+    alloc a := Request(fuse_tell(v, FUSE_FORGET, 0, b, 8, 0))
+    if a != 0 { a.number := number }
+    return 0
+}
+
+# Whether somebody needs it, whatever its name is.
+proc fnode_is_used(v, n) {
+    n := FNode(n)
+    if n.ent.file != 0 {
+        if File(n.ent.file).refs != 0 { return 1 }
+    }
+    return n.ent.holds != 0 or n.inside != 0 or n.handles != 0 or n.asks != 0
+}
+
+# One that has no name is only there as long as somebody needs it.
+proc fnode_let_go(v, n) {
+    n := FNode(n)
+    if n.names != 0 or n.number == FUSE_ROOT or fnode_is_used(v, n) != 0 {
+        return 0
+    }
+    return fnode_forget(v, n)
 }
 
 # Whether a struct fuse_attr makes sense.
@@ -521,13 +842,21 @@ proc attr_time(at, which) {
     return time_pack(__peek64(at + 24 + which * 8), ns)
 }
 
-proc fnode_fill(n, at) {
+# Who may do what with it. A device, a pipe or a socket says so in its mode, as on OMGFS.
+proc fnode_rights(n, at) {
     n := FNode(n)
     alloc mode := __peek32(at + 60) & 0xFFFF
+    if attr_kind(at) != ENT_FILE or (mode & MODE_TYPE) == 0x8000 { mode := mode & 0xFFF }
+    n.mode := mode
+    n.user := __peek32(at + 68)
+    n.group := __peek32(at + 72)
+    return 0
+}
+
+proc fnode_fill(n, at) {
+    n := FNode(n)
+    fnode_rights(n, at)
     n.ent.kind := attr_kind(at)
-    # A device, a pipe or a socket says so in its mode, as on OMGFS.
-    if n.ent.kind != ENT_FILE or (mode & MODE_TYPE) == 0x8000 { mode := mode & 0xFFF }
-    n.ent.mode := mode
     n.ent.size := 0
     if n.ent.kind != ENT_DIR { n.ent.size := __peek64(at + 8) }
     n.ent.blocks := __peek64(at + 16)
@@ -535,12 +864,38 @@ proc fnode_fill(n, at) {
     n.ent.mtime := attr_time(at, 1)
     n.ent.ctime := attr_time(at, 2)
     n.ent.links := max2(__peek32(at + 64), 1)
-    n.ent.user := __peek32(at + 68)
-    n.ent.group := __peek32(at + 72)
     n.ent.device := __peek32(at + 76)
     if __peek64(at) != 0 { n.ino := __peek64(at) }
     n.known := 1
     return 0
+}
+
+# The program says this of file n, and was asked when Fuse.changes was `when`. If we have
+# changed the file since then, that can be how it was before, and we know it better.
+proc fnode_learn(v, n, at, until, when) {
+    n := FNode(n)
+    alloc known := n.known
+    if known != 0 and n.changed > when {
+        n.until := clock_ns()
+        return 0
+    }
+    alloc size := n.ent.size
+    alloc mtime := n.ent.mtime
+    fnode_fill(n, at)
+    n.until := until
+    if known != 0 and (n.ent.size != size or n.ent.mtime != mtime) {
+        # Somebody else has changed it. What was read of it is old.
+        fnode_old(v, n)
+    }
+    return 0
+}
+
+# What is in file n, or where the link leads, may be something else now.
+proc fnode_old(v, n) {
+    n := FNode(n)
+    n.text_until := -1
+    if n.ent.kind == ENT_DIR { return names_forget(v, n) }
+    return pages_forget(v, n)
 }
 
 # --- Names ---
@@ -587,8 +942,8 @@ proc fname_out(u, w) {
     return 0
 }
 
-# `child` is 0 for a name that there is not.
-proc fname_new(v, dir, name, len, child) {
+# A name that there is not, for now.
+proc fname_new(v, dir, name, len) {
     alloc u := Fuse(__peek64(v + V_FUSE))
     alloc w := FName(kcalloc(__sizeof(FName) + len + 1))
     if w == 0 {
@@ -597,20 +952,62 @@ proc fname_new(v, dir, name, len, child) {
     __memcpy(w + __sizeof(FName), name, len)
     w.len := len
     w.dir := dir
+    u.last_place := u.last_place + 1
+    w.place := u.last_place
     dir := FNode(dir)
     dir.inside := dir.inside + 1
-    child := FNode(child)
-    if child != 0 {
-        w.child := child
-        w.other := child.names
-        child.names := w
-    }
     alloc list := fname_list(v, dir.ent.idx, name, len)
     w.next := __peek64(list)
     __poke64(list, w)
     fname_first(u, w)
     u.many := u.many + 1
     return w
+}
+
+# Name w is that of file n from now on, or of nothing. What had it until now is only there
+# for those who use it.
+proc fname_point(v, w, n) {
+    w := FName(w)
+    n := FNode(n)
+    alloc old := FNode(w.child)
+    if old == n {
+        return 0
+    }
+    if old != 0 {
+        alloc at := old + FNode.names
+        loop __peek64(at) != w { at := __peek64(at) + FName.other }
+        __poke64(at, w.other)
+        w.other := 0
+        w.child := 0
+    }
+    if n != 0 {
+        w.child := n
+        w.other := n.names
+        n.names := w
+        if n.ent.file != 0 { __poke64(n.ent.file + File.gone, 0) }
+    }
+    if old != 0 {
+        if old.names == 0 {
+            if old.ent.file != 0 { of_unnamed(old.ent.file) }
+            if old.inside != 0 { dir_empties(v, old) }
+            fnode_let_go(v, old)
+        }
+    }
+    return 0
+}
+
+# Directory n has no name any more, so what is known about names in it is of no use.
+proc dir_empties(v, n) {
+    n := FNode(n)
+    n.asks := n.asks + 1                        # it stays until this is done
+    alloc w := FName(Fuse(__peek64(v + V_FUSE)).newest)
+    loop w != 0 {
+        alloc older := w.older
+        if w.dir == n and fname_is_used(v, w) == 0 { fname_forget(v, w) }
+        w := FName(older)
+    }
+    n.asks := n.asks - 1
+    return 0
 }
 
 # Whether something would lose its last name that somebody uses, or that has more in it.
@@ -625,34 +1022,26 @@ proc fname_is_used(v, w) {
     if FName(n.names).other != 0 {
         return 0
     }
-    if n.ent.file != 0 {
-        if File(n.ent.file).refs != 0 { return 1 }
-    }
     # It would come back as another file, and whoever watches this one would hear nothing.
     if notify_count != 0 {
         if notify_is_watched(fs_node(v, n.ent.idx)) { return 1 }
     }
-    return n.ent.holds != 0 or n.inside != 0
+    return fnode_is_used(v, n)
 }
 
 proc fname_forget(v, w) {
     w := FName(w)
     alloc u := Fuse(__peek64(v + V_FUSE))
     alloc dir := FNode(w.dir)
+    fname_point(v, w, 0)
     alloc at := fname_list(v, dir.ent.idx, w + __sizeof(FName), w.len)
     loop __peek64(at) != w { at := __peek64(at) + FName.next }
     __poke64(at, w.next)
     fname_out(u, w)
     u.many := u.many - 1
     dir.inside := dir.inside - 1
-    alloc n := FNode(w.child)
-    if n != 0 {
-        at := n + FNode.names
-        loop __peek64(at) != w { at := __peek64(at) + FName.other }
-        __poke64(at, w.other)
-        if n.names == 0 { fnode_forget(v, n) }
-    }
-    return kfree(w)
+    kfree(w)
+    return fnode_let_go(v, dir)
 }
 
 # Before something new is kept: let go of what nobody has used for the longest time. This is
@@ -710,17 +1099,48 @@ proc piece_free(c) {
     return kfree(c)
 }
 
-proc piece_find(v, idx, place) {
+# What handle h, or whoever has it if that is 0, can read from place `place` on. What the same
+# reader has not finished stays as it is, and so does what the call that is going on has asked for.
+proc piece_find(v, idx, place, h) {
     alloc c := Piece(Fuse(__peek64(v + V_FUSE)).pieces)
     loop c != 0 {
-        if c.idx == idx and (c.from == place or (c.from < place and place < c.end)) { break }
+        if c.idx == idx and c.handle == h and (c.from == place or (c.from < place and place < c.end)) {
+            if (place != 0 and c.place == place) or fuse_is_true(c.until) != 0 { break }
+        }
         c := c.next
     }
     return c
 }
 
+# Forget the names in a directory that handle h reads, that everybody reads (0), or all of
+# them (-1).
+proc pieces_drop(v, idx, h) {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    alloc at := u + Fuse.pieces
+    loop __peek64(at) != 0 {
+        alloc c := Piece(__peek64(at))
+        if c.idx == idx and (h < 0 or c.handle == h) {
+            __poke64(at, c.next)
+            u.npieces := u.npieces - 1
+            piece_free(c)
+        } else {
+            at := c + Piece.next
+        }
+    }
+    return 0
+}
+
+# What is known of the names in directory n is old now, and so is what is on its way.
+proc names_forget(v, n) {
+    n := FNode(n)
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    u.changes := u.changes + 1
+    n.dropped := u.changes
+    return pieces_drop(v, n.ent.idx, 0)
+}
+
 # With the page, which belongs to it from now on.
-proc piece_new(v, idx, from, end, len, page) {
+proc piece_new(v, idx, from, h, end, len, page, until) {
     alloc u := Fuse(__peek64(v + V_FUSE))
     alloc c := Piece(kcalloc(__sizeof(Piece)))
     if c == 0 {
@@ -728,6 +1148,8 @@ proc piece_new(v, idx, from, end, len, page) {
     }
     c.idx := idx
     c.from := from
+    c.handle := h
+    c.until := until
     c.end := end
     c.len := len
     c.page := page
@@ -748,14 +1170,53 @@ proc piece_new(v, idx, from, end, len, page) {
 #
 # What kind_fuse has. Entries are Ent, so the rest is from fsents.omg.
 
+# Who may do what is only told while it is still true. Until then nobody may do anything, and
+# then the call asks and begins again: asked_doubt.
 proc fuse_ent(v, idx) {
     alloc n := FNode(ent_known(v, idx))
     ent_error := 0
     if n != 0 {
-        # Until this is known nobody but root may do anything there.
-        if n.known == 0 { fuse_ask(v, FUSE_GETATTR, n, 0, 0, 0, 0) }
+        if n.known != 0 and fuse_is_true(n.until) != 0 {
+            n.ent.mode := n.mode
+            n.ent.user := n.user
+            n.ent.group := n.group
+        } else {
+            n.ent.mode := n.mode & MODE_TYPE
+            n.ent.user := FUSE_NOBODY
+            n.ent.group := FUSE_NOBODY
+            alloc p := proc_current()
+            if p != 0 and fuse_answers == 0 { __poke64(p + P_DOUBT, fs_node(v, idx)) }
+        }
     }
     return n
+}
+
+alloc FUSE_NOBODY      := 0xFFFFFFFF      # as owner_pack: neither is a user or a group
+
+proc fuse_owner(v, n) {
+    if FNode(n).ent.user == FUSE_NOBODY {
+        return FUSE_NOBODY                      # and not who comes for numbers that are too large
+    }
+    return ent_owner(n)
+}
+
+# What is known about file n is true, or this returns an error and asks.
+proc fuse_sure(v, n) {
+    n := FNode(n)
+    if n.known != 0 and fuse_is_true(n.until) != 0 {
+        return 0
+    }
+    return fuse_ask(v, FUSE_GETATTR, n, 0, 0, 0, 0)
+}
+
+# And how long an open file is.
+proc fuse_fresh(f) {
+    alloc v := File(f).vol
+    alloc n := FNode(ent_known(v, File(f).ent))
+    if n == 0 {
+        return 0 - EIO
+    }
+    return fuse_sure(v, n)
 }
 
 # The windows of the kernel cannot wait, so they do not show what is in such directories.
@@ -767,7 +1228,6 @@ proc fuse_look(v, dir) {
 }
 
 proc fuse_child(v, dir, name, len) {
-    found_place := 1
     alloc d := FNode(ent_known(v, dir))
     if d == 0 {
         return 0 - ENOENT
@@ -776,7 +1236,9 @@ proc fuse_child(v, dir, name, len) {
         return 0 - ENAMETOOLONG
     }
     alloc w := FName(fname_find(v, d, name, len))
-    if w == 0 {
+    alloc known := 0
+    if w != 0 { known := fuse_is_true(w.until) }
+    if known == 0 {
         return fuse_ask(v, FUSE_LOOKUP, d, 0, 0, name, len)
     }
     alloc u := Fuse(__peek64(v + V_FUSE))
@@ -785,29 +1247,36 @@ proc fuse_child(v, dir, name, len) {
     if w.child == 0 {
         return 0 - ENOENT
     }
+    found_place := w.place
     return w.child.ent.idx
 }
 
-# The program has to be told before the first look at what is in a file or directory.
-# Returns 0 or an error.
-proc fuse_begin(v, n, op) {
-    if FNode(n).open != 0 {
-        return 0
-    }
-    return fuse_ask(v, op, n, 0, 0, 0, 0)
-}
+alloc fuse_reader      := 0               # the open directory (d) that getdents reads
 
 proc fuse_next(v, dir, place) {
     alloc d := FNode(ent_known(v, dir))
-    if d == 0 {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    if d == 0 or fuse_reader == 0 {
         return 0 - ENOENT
     }
+    alloc r := dir_begin(v, d, fuse_reader)
+    if r != 0 {
+        return r
+    }
+    alloc h := Handle(__peek64(fuse_reader + FD_HANDLE))
+    alloc own := h                              # who the names are for
+    if h != 0 {
+        if h.keeps != 0 { own := 0 }
+    }
+    if own == 0 and place == 0 {
+        # What is in memory goes if this says that the directory has changed.
+        r := fuse_sure(v, d)
+        if r != 0 { return r }
+    }
     loop 1 {
-        alloc c := Piece(piece_find(v, dir, place))
+        alloc c := Piece(piece_find(v, dir, place, own))
         if c == 0 {
-            alloc r := fuse_begin(v, d, FUSE_OPENDIR)
-            if r != 0 { return r }
-            return fuse_ask(v, FUSE_READDIR, d, place, PAGE_SIZE, 0, 0)
+            return fuse_ask_by(v, FUSE_READDIR, d, place, PAGE_SIZE, 0, 0, h)
         }
         if c.len == 0 {
             return 0
@@ -820,9 +1289,9 @@ proc fuse_next(v, dir, place) {
             alloc rec := c.page + c.at
             alloc n := __peek32(rec + 16)
             alloc after := __peek64(rec + 8)
+            c.at := c.at + ((24 + n + 7) & (-8))
             if after > place {
                 c.place := after
-                c.at := c.at + ((24 + n + 7) & (-8))
                 place := after
                 alloc dots := __peek8(rec + 24) == 46 and (n == 1 or (n == 2 and __peek8(rec + 25) == 46))
                 if dots == 0 {
@@ -834,8 +1303,6 @@ proc fuse_next(v, dir, place) {
                     found_place := after
                     return 1
                 }
-            } else {
-                c.at := c.at + ((24 + n + 7) & (-8))
             }
         }
         place := c.end
@@ -859,11 +1326,29 @@ proc fuse_name(v, n) {
     return n.names + __sizeof(FName)
 }
 
+proc fuse_links(v, n) {
+    n := FNode(n)
+    if n.names == 0 and n.number != FUSE_ROOT {
+        return 0
+    }
+    return n.ent.links
+}
+
+# Nobody is in this directory any more, or one less.
+proc fuse_hold(v, n, holds) {
+    ent_hold(v, n, holds)
+    return fnode_let_go(v, n)
+}
+
 # What else stat says: `st` is its struct. Returns 0 or an error.
 proc fuse_stat(v, n, st) {
     n := FNode(n)
-    if n.known == 0 {
-        return fuse_ask(v, FUSE_GETATTR, n, 0, 0, 0, 0)
+    if fuse_is_mine(v) == 0 {
+        return 0 - EACCES
+    }
+    alloc r := fuse_sure(v, n)
+    if r != 0 {
+        return r
     }
     __poke64(st + 8, n.ino)
     __poke64(st + 40, n.ent.device)
@@ -876,6 +1361,32 @@ proc fuse_stat(v, n, st) {
 proc fuse_source(v) { return Fuse(__peek64(v + V_FUSE)).source }
 proc fuse_user(v) { return Fuse(__peek64(v + V_FUSE)).user }
 proc fuse_group(v) { return Fuse(__peek64(v + V_FUSE)).group }
+proc fuse_for_all(v) { return Fuse(__peek64(v + V_FUSE)).all }
+proc fuse_has_rules(v) { return Fuse(__peek64(v + V_FUSE)).rules }
+
+# Whether volume v is for the program that is running. A program of somebody else never waits
+# for an answer then, and tells whoever has the files nothing about itself.
+proc fuse_is_mine(v) {
+    alloc p := proc_current()
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    if u.all != 0 or p == 0 {
+        return 1
+    }
+    alloc user := __peek64(p + P_UID) == u.user and __peek64(p + P_EUID) == u.user and __peek64(p + P_SUID) == u.user
+    return user and __peek64(p + P_GID) == u.group and __peek64(p + P_EGID) == u.group and __peek64(p + P_SGID) == u.group
+}
+
+proc fuse_may(v, e, want) {
+    if fuse_is_mine(v) == 0 {
+        return 0
+    }
+    if fuse_has_rules(v) != 0 {
+        return -1
+    }
+    # The program says it when it is asked to do something. But what nobody may run is no program.
+    if (want & MAY_RUN) != 0 and Ent(e).kind == ENT_FILE { return (Ent(e).mode & 0x49) != 0 }
+    return 1
+}
 
 # Where a link leads.
 proc fuse_target(v, idx, buf) {
@@ -883,13 +1394,16 @@ proc fuse_target(v, idx, buf) {
     if n == 0 {
         return 0 - ENOENT
     }
-    if n.text == 0 {
+    alloc known := 0
+    if n.text != 0 { known := fuse_is_true(n.text_until) }
+    if known == 0 {
         return fuse_ask(v, FUSE_READLINK, n, 0, 0, 0, 0)
     }
     __memcpy(buf, n.text, n.len + 1)
     return n.len
 }
 
+# For a program that opens it, fuse_begin comes next.
 proc fuse_open(v, idx) {
     alloc n := FNode(ent_known(v, idx))
     if n == 0 {
@@ -898,7 +1412,7 @@ proc fuse_open(v, idx) {
     if n.ent.kind != ENT_FILE {
         return 0 - EINVAL
     }
-    alloc r := fuse_begin(v, n, FUSE_OPEN)
+    alloc r := fuse_sure(v, n)
     if r != 0 {
         return r
     }
@@ -907,50 +1421,76 @@ proc fuse_open(v, idx) {
 
 proc fuse_file(v, idx) {
     alloc f := File(of_open_known(v, idx))
-    if f > 0 { f.cut := 0 }                     # there is no tree
+    if f > 0 {
+        f.cut := 0                              # there is no tree
+        if FNode(f.entry).names == 0 { f.gone := 1 }
+    }
     return f
+}
+
+# The last one that had file f has gone.
+proc fuse_put(f, r) {
+    f := File(f)
+    alloc v := f.vol
+    alloc n := FNode(f.entry)
+    if n == 0 {
+        return of_free(f)                       # it never was a file
+    }
+    alloc gone := f.gone != 0 or f.ent < 0 or __peek64(v + V_DEAD) != 0
+    if gone or f.clean == 0 { of_free(f) } else { of_kept_in(f) }
+    alloc h := n.spare
+    if h != 0 {
+        n.spare := 0
+        return handle_less(h)                   # and this lets go of the file
+    }
+    return fnode_let_go(v, n)
 }
 
 # Block i of a file is not in memory.
 proc fuse_load(f, i) {
     f := File(f)
     alloc v := f.vol
+    alloc u := Fuse(__peek64(v + V_FUSE))
     alloc n := FNode(ent_known(v, f.ent))
-    alloc t := Talk(Fuse(__peek64(v + V_FUSE)).talk)
+    alloc t := Talk(u.talk)
     alloc p := proc_current()
-    if n == 0 or t == 0 or p == 0 {
+    if n == 0 or t == 0 or p == 0 or i * PAGE_SIZE >= f.len {
         return 0 - EIO
     }
-    alloc r := fuse_begin(v, n, FUSE_OPEN)
-    if r != 0 {
-        return r
+    alloc h := handle_for(n, O_RDONLY)
+    if h == 0 and u.no_open == 0 {
+        return fuse_ask(v, FUSE_OPEN, n, 0, 0, 0, 0)
     }
-    alloc piece := t.piece
-    alloc first := i & (0 - piece)
-    r := fuse_ask(v, FUSE_READ, n, first * PAGE_SIZE, piece * PAGE_SIZE, 0, 0)
+    alloc piece := t.piece * PAGE_SIZE
+    alloc first := (i * PAGE_SIZE) & (0 - piece)
+    alloc before := ask_before(t, n, FUSE_READ, first, piece)
+    if before != 0 {
+        return want_new(p, before, 0)
+    }
+    alloc r := fuse_ask_by(v, FUSE_READ, n, first, piece, 0, 0, h)
     if __peek64(p + P_ASKS) != 0 or r == 0 - ENOMEM {
         return r
     }
     # Some of it cannot be read. It may be another block.
-    return fuse_ask(v, FUSE_READ, n, i * PAGE_SIZE, PAGE_SIZE, 0, 0)
+    return fuse_ask_by(v, FUSE_READ, n, i * PAGE_SIZE, PAGE_SIZE, 0, 0, h)
 }
 
 proc fuse_space(v, out) {
     alloc u := Fuse(__peek64(v + V_FUSE))
+    if fuse_is_mine(v) == 0 {
+        __poke64(out, 0)
+        __poke64(out + 8, 0)
+        __poke64(out + 16, 512)
+        return 0
+    }
     __poke64(out, u.total)
     __poke64(out + 8, u.free)
     __poke64(out + 16, max2(u.block, 512))
-    if u.counted != 0 {
+    if u.block != 0 and fuse_is_true(u.counted) != 0 {
         return 0
     }
     return fuse_ask(v, FUSE_STATFS, ent_known(v, 0), 0, 0, 0, 0)
 }
-
-proc fuse_refuse2(v, a) { return 0 - EROFS }
-proc fuse_refuse3(v, a, b) { return 0 - EROFS }
-proc fuse_refuse4(v, a, b, c) { return 0 - EROFS }
-proc fuse_refuse5(v, a, b, c, d) { return 0 - EROFS }
-proc fuse_refuse6(v, a, b, c, d, e) { return 0 - EROFS }
 
 # The volume is not in the tree of files any more, or its program has ended. Nobody has to
 # wait now.
@@ -961,9 +1501,9 @@ proc fuse_gone(v) {
         return 0
     }
     u.talk := 0
+    loop t.first != 0 { ask_over(t, t.first, EIO) }
     t.vol := 0
     t.over := 1
-    loop t.first != 0 { ask_over(t, t.first, EIO) }
     return talk_news(t)
 }
 
@@ -986,12 +1526,21 @@ proc fuse_close(v) {
     alloc n := FNode(__peek64(v + V_NEWEST))
     loop n != 0 {
         kfree(n.text)
+        # Whoever still has something open there finds out that it is gone.
+        loop n.handles != 0 {
+            alloc h := Handle(n.handles)
+            n.handles := h.next
+            h.node := 0
+            h.vol := 0
+            if h == n.spare { handle_less(h) }
+        }
         n := FNode(n.ent.older)
     }
     ents_close(v)
     kfree(u.numbers)
     kfree(u.names)
     kfree(u.source)
+    kfree(u.body)
     kfree(u)
     return kfree(v)
 }
@@ -1004,7 +1553,9 @@ proc fuse_volume(source) {
     alloc lists := kcalloc(ents_lists * 8)
     alloc numbers := kcalloc(ents_lists * 8)
     alloc names := kcalloc(ents_lists * 8)
-    if v == 0 or u == 0 or lists == 0 or numbers == 0 or names == 0 {
+    alloc body := kcalloc(FUSE_BODY)
+    if v == 0 or u == 0 or lists == 0 or numbers == 0 or names == 0 or body == 0 {
+        kfree(body)
         kfree(names)
         kfree(numbers)
         kfree(lists)
@@ -1014,11 +1565,11 @@ proc fuse_volume(source) {
     }
     __poke64(v + V_KIND, kind_fuse)
     __poke64(v + V_MARK, -1)
-    __poke64(v + V_READONLY, 1)
     __poke64(v + V_LISTS, lists)
     __poke64(v + V_FUSE, u)
     u.numbers := numbers
     u.names := names
+    u.body := body
     alloc n := FNode(fnode_new(v, FUSE_ROOT))
     if n == 0 {
         fuse_close(v)
@@ -1092,11 +1643,10 @@ proc option_find(text, name, base) {
     return -1
 }
 
-# mount of type "fuse" or "fuse.NAME". The options are as on Linux. Everybody may use what
-# is there, as far as the owners and permissions of the files allow: `allow_other` and
-# `default_permissions` have to be given, because there is nothing else here. One option is ours:
-# with label=TEXT the volume does not cover the directory, but is in it, under that name or one
-# like it.
+# mount of type "fuse" or "fuse.NAME". The options are as on Linux: without `allow_other` the
+# files are only for the user, and without `default_permissions` the kernel does not look at
+# owners and permissions. One option is ours: with label=TEXT the volume does not cover the
+# directory, but is in it, under that name or one like it.
 proc fuse_mount(p, usource, utarget, flags, udata) {
     alloc space := __peek64(p + P_AS)
     alloc source := kcalloc(PATH_MAX)
@@ -1107,10 +1657,6 @@ proc fuse_mount(p, usource, utarget, flags, udata) {
         r := 0 - ENOMEM
     } elif copy_cstr_from_user(space, source, usource, PATH_MAX) < 0 or copy_cstr_from_user(space, text, udata, PATH_MAX) < 0 {
         r := 0 - EFAULT
-    } elif (flags & MS_RDONLY) == 0 {
-        r := 0 - EROFS
-    } elif option_find(text, "allow_other", 0) < 0 or option_find(text, "default_permissions", 0) < 0 {
-        r := 0 - EINVAL
     } elif option_find(text, "user_id=", 10) < 0 or option_find(text, "group_id=", 10) < 0 or (option_find(text, "rootmode=", 8) & MODE_TYPE) != 0x4000 {
         r := 0 - EINVAL
     }
@@ -1165,12 +1711,15 @@ proc fuse_mount(p, usource, utarget, flags, udata) {
                 u.talk := t
                 u.user := option_find(text, "user_id=", 10)
                 u.group := option_find(text, "group_id=", 10)
+                u.all := option_find(text, "allow_other", 0) >= 0
+                u.rules := option_find(text, "default_permissions", 0) >= 0
                 t.vol := v
+                __poke64(v + V_READONLY, flags & MS_RDONLY)
                 alloc root := ent_known(v, 0)
                 # These come in this order, and nobody has to ask for them first.
-                fuse_tell(t, FUSE_INIT, 0, 0)
-                fuse_tell(t, FUSE_GETATTR, root, 0)
-                fuse_tell(t, FUSE_STATFS, root, 0)
+                ask_new(t, FUSE_INIT, 0, 0, 0, 0, 0, 0)
+                ask_new(t, FUSE_GETATTR, root, 0, 0, 0, 0, 0)
+                ask_new(t, FUSE_STATFS, root, 0, 0, 0, 0, 0)
                 r := 0
             }
         }
@@ -1179,458 +1728,5 @@ proc fuse_mount(p, usource, utarget, flags, udata) {
     kfree(text)
     kfree(source)
     kfree(row)
-    return r
-}
-
-# === /dev/fuse ==============================================================
-
-alloc FD_FUSE          := 24              # FD_FILE: a Talk
-
-proc talk_open(p, flags) {
-    alloc t := Talk(kcalloc(__sizeof(Talk)))
-    if t == 0 {
-        return 0 - ENOMEM
-    }
-    t.piece := FUSE_PIECE
-    t.page := pmm_alloc_page()
-    alloc fd := 0 - ENOMEM
-    if t.page != 0 { fd := fd_open(p, FD_FUSE, flags, t) }
-    if fd < 0 { talk_free(t) }
-    return fd
-}
-
-proc talk_free(t) {
-    pmm_free_page(Talk(t).page)
-    return kfree(t)
-}
-
-# Nobody has it open any more: the program has ended, and so the files are gone.
-proc talk_close(t) {
-    t := Talk(t)
-    fs_enter()
-    alloc v := t.vol
-    if v != 0 {
-        ser_puts("[OMG-OS] the program behind ")
-        ser_puts_cstr(fuse_source(v))
-        ser_puts(" has ended, and its files are not there any more\n")
-        mount_drop(__peek64(v + V_ID), DROP_LOST)
-    }
-    fs_leave()
-    return talk_free(t)
-}
-
-proc talk_poll(t) {
-    t := Talk(t)
-    if t.vol == 0 {
-        return POLL_ERROR
-    }
-    if talk_has(t) != 0 {
-        return POLL_IN | POLL_OUT
-    }
-    return POLL_OUT
-}
-
-# Whether there is something to read. Before the program has answered the first request
-# there is no other.
-proc talk_has(t) {
-    t := Talk(t)
-    return t.fresh != 0 and (t.ready != 0 or t.begun == 0)
-}
-
-# What that is.
-proc talk_next(t) {
-    if talk_has(t) == 0 {
-        return 0
-    }
-    alloc a := Request(Talk(t).first)
-    loop a != 0 {
-        if a.state == ASK_NEW { break }
-        a := a.next
-    }
-    return a
-}
-
-# A request as the program gets it, in the page at `buf`. Returns its length.
-proc ask_put(a, buf) {
-    a := Request(a)
-    alloc body := buf + FUSE_HEAD
-    alloc op := a.op
-    alloc n := 0
-    __memset(buf, 0, FUSE_HEAD + 64)
-    if op == FUSE_LOOKUP {
-        __memcpy(body, a + __sizeof(Request), a.len + 1)
-        n := a.len + 1
-    } elif op == FUSE_GETATTR {
-        n := 16
-    } elif op == FUSE_OPEN or op == FUSE_OPENDIR {
-        n := 8
-    } elif op == FUSE_READ or op == FUSE_READDIR {
-        __poke64(body, a.handle)
-        __poke64(body + 8, a.at)
-        __poke32(body + 16, a.size)
-        n := 40
-    } elif op == FUSE_RELEASE or op == FUSE_RELEASEDIR {
-        __poke64(body, a.handle)
-        n := 24
-    } elif op == FUSE_FORGET {
-        __poke64(body, a.at)
-        n := 8
-    } elif op == FUSE_INIT {
-        __poke32(body, FUSE_MAJOR)
-        __poke32(body + 4, FUSE_MINOR)
-        __poke32(body + 8, FUSE_PIECE * PAGE_SIZE)
-        __poke32(body + 12, FUSE_CAN)
-        n := 16
-    }
-    __poke32(buf, FUSE_HEAD + n)
-    __poke32(buf + 4, op)
-    __poke64(buf + 8, a.unique)
-    __poke64(buf + 16, a.number)
-    __poke32(buf + 24, a.user)
-    __poke32(buf + 28, a.group)
-    __poke32(buf + 32, a.pid)
-    return FUSE_HEAD + n
-}
-
-# The program reads the next request, and waits until there is one.
-proc talk_read(p, d, ubuf, n) {
-    alloc t := Talk(__peek64(d + FD_FILE))
-    if n < FUSE_READ_LEAST {
-        return 0 - EINVAL
-    }
-    alloc r := 0
-    loop r == 0 {
-        fs_enter()
-        alloc a := Request(talk_next(t))
-        if t.vol == 0 {
-            r := 0 - EPERM                      # nothing is mounted yet
-            if t.over != 0 { r := 0 - ENODEV }
-        } elif a != 0 {
-            r := ask_put(a, __peek64(p + P_BUF))
-            if copy_to_user(__peek64(p + P_AS), ubuf, __peek64(p + P_BUF), r) == 0 {
-                r := 0 - EFAULT
-            } elif a.op == FUSE_FORGET or a.op == FUSE_RELEASE or a.op == FUSE_RELEASEDIR {
-                ask_over(t, a, 0)               # an answer would change nothing
-            } else {
-                t.fresh := t.fresh - 1
-                t.begun := 1
-                a.state := ASK_READ
-            }
-        } elif (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
-            r := 0 - EAGAIN
-        }
-        fs_leave()
-        if r != 0 {
-            return r
-        }
-        alloc flags := hal_irq_save()
-        loop t.vol != 0 and talk_has(t) == 0 and called_away(p) == 0 { sched_wait(t, -1) }
-        hal_irq_restore(flags)
-        if called_away(p) != 0 {
-            return CALL_AGAIN
-        }
-    }
-    return r
-}
-
-# What came of an answer: 0, a number of an error for whoever has asked, or one of these.
-alloc ANSWER_WRONG     := 1000            # it makes no sense
-alloc ANSWER_LATER     := 1001            # it could not be read, and may come again
-
-# The program writes an answer.
-proc talk_write(p, d, ubuf, n) {
-    alloc t := Talk(__peek64(d + FD_FILE))
-    alloc space := __peek64(p + P_AS)
-    alloc head := __peek64(p + P_BUF)
-    if t.vol == 0 and t.over == 0 {
-        return 0 - EPERM                        # nothing is mounted yet
-    }
-    if n < FUSE_REPLY {
-        return 0 - EINVAL
-    }
-    if copy_from_user(space, head, ubuf, FUSE_REPLY) == 0 {
-        return 0 - EFAULT
-    }
-    alloc error := (__peek32(head + 4) << 32) >> 32
-    alloc unique := __peek64(head + 8)
-    if __peek32(head) != n or error > 0 or error <= CALL_AGAIN or (error != 0 and n != FUSE_REPLY) {
-        return 0 - EINVAL
-    }
-    fs_enter()
-    alloc a := Request(t.first)
-    loop a != 0 {
-        if a.unique == unique and a.state == ASK_READ { break }
-        a := a.next
-    }
-    alloc r := n
-    if a == 0 {
-        r := 0 - ENOENT                         # nobody waits for it any more
-    } else {
-        alloc got := 0 - error
-        if error == 0 { got := answer_take(t, a, space, ubuf + FUSE_REPLY, n - FUSE_REPLY) }
-        if got == ANSWER_LATER {
-            r := 0 - EFAULT
-        } else {
-            alloc op := a.op
-            if got == ANSWER_WRONG {
-                r := 0 - EINVAL
-                got := EIO
-            }
-            got := answer_error(t.vol, a, got)
-            ask_over(t, a, got)
-            if op == FUSE_INIT {
-                if got == 0 {
-                    t.ready := 1
-                    talk_news(t)
-                } else {
-                    mount_drop(__peek64(t.vol + V_ID), DROP_LOST)
-                }
-            }
-        }
-    }
-    fs_leave()
-    return r
-}
-
-# Some errors are as good as an answer. Returns what is left of it.
-proc answer_error(v, a, error) {
-    a := Request(a)
-    alloc n := FNode(ent_known(v, a.idx))
-    if n == 0 {
-        return error
-    }
-    if error == ENOENT and a.op == FUSE_LOOKUP {
-        fuse_trim(v)
-        n := FNode(ent_known(v, a.idx))
-        if n == 0 { return 0 }
-        alloc w := fname_new(v, n, a + __sizeof(Request), a.len, 0)
-        if w == 0 { return ENOMEM }
-        return ask_learns(a, w)
-    }
-    if error == ENOSYS and (a.op == FUSE_OPEN or a.op == FUSE_OPENDIR) {
-        n.open := 1                             # it does not want to know
-        return 0
-    }
-    if error == ENOSYS and a.op == FUSE_STATFS {
-        alloc u := Fuse(__peek64(v + V_FUSE))
-        u.counted := 1
-        return 0
-    }
-    if error == ENOSYS {
-        return EIO                              # it is not the kernel that lacks something
-    }
-    return error
-}
-
-# Take the `len` bytes at `from`, which answer `a`, into what is known. All of that may have been
-# forgotten since somebody asked: then it does not matter.
-proc answer_take(t, a, space, from, len) {
-    t := Talk(t)
-    a := Request(a)
-    alloc v := t.vol
-    alloc op := a.op
-    if op == FUSE_READ {
-        return answer_pages(v, a, space, from, len)
-    }
-    if len > PAGE_SIZE {
-        return ANSWER_WRONG
-    }
-    alloc b := t.page
-    if copy_from_user(space, b, from, len) == 0 {
-        return ANSWER_LATER
-    }
-    if op == FUSE_INIT {
-        if len < 24 {
-            return ANSWER_WRONG
-        }
-        if __peek32(b) != FUSE_MAJOR or __peek32(b + 4) < FUSE_LEAST_MINOR {
-            return ANSWER_WRONG
-        }
-        if (__peek32(b + 12) & FUSE_MAX_PAGES) != 0 and len >= 30 {
-            loop t.piece > 1 and t.piece > __peek16(b + 28) { t.piece := __lsr(t.piece, 1) }
-        }
-        return 0
-    }
-    if op == FUSE_LOOKUP {
-        return answer_name(v, a, b, len)
-    }
-    alloc n := FNode(ent_known(v, a.idx))
-    if op == FUSE_STATFS {
-        return answer_space(v, b, len)
-    }
-    if op == FUSE_GETATTR {
-        if len != 16 + FUSE_ATTR {
-            return ANSWER_WRONG
-        }
-        if attr_is_right(b + 16) == 0 or attr_kind(b + 16) != ENT_DIR {
-            return ANSWER_WRONG
-        }
-        if n != 0 { fnode_fill(n, b + 16) }
-        return 0
-    }
-    if op == FUSE_OPEN or op == FUSE_OPENDIR {
-        if len != 16 {
-            return ANSWER_WRONG
-        }
-        if n != 0 {
-            n.handle := __peek64(b)
-            n.open := 1
-        }
-        return 0
-    }
-    if op == FUSE_READLINK {
-        if len == 0 or len >= PATH_MAX {
-            return ANSWER_WRONG
-        }
-        __poke8(b + len, 0)
-        if cstr_len(b) != len {
-            return ANSWER_WRONG
-        }
-        if n != 0 {
-            if n.text == 0 {
-                n.text := kmalloc(len + 1)
-                if n.text == 0 { return ENOMEM }
-                __memcpy(n.text, b, len + 1)
-                n.len := len
-            }
-        }
-        return 0
-    }
-    if op == FUSE_READDIR {
-        alloc end := piece_check(b, len, a.at)
-        if end < 0 {
-            return ANSWER_WRONG
-        }
-        if n != 0 and piece_find(v, a.idx, a.at) == 0 {
-            alloc page := pmm_alloc_page()
-            if page == 0 {
-                return ENOMEM
-            }
-            if piece_new(v, a.idx, a.at, end, len, b) == 0 {
-                pmm_free_page(page)
-                return ENOMEM
-            }
-            t.page := page
-        }
-        return 0
-    }
-    return ANSWER_WRONG
-}
-
-# What is behind a name.
-proc answer_name(v, a, b, len) {
-    a := Request(a)
-    if len != 40 + FUSE_ATTR {
-        return ANSWER_WRONG
-    }
-    alloc number := __peek64(b)
-    if number == FUSE_ROOT or (number != 0 and attr_is_right(b + 40) == 0) {
-        return ANSWER_WRONG
-    }
-    fuse_trim(v)
-    alloc name := a + __sizeof(Request)
-    alloc dir := FNode(ent_known(v, a.idx))
-    if dir == 0 {
-        return 0
-    }
-    alloc w := fname_find(v, dir, name, a.len)
-    if w != 0 {
-        return ask_learns(a, w)
-    }
-    alloc n := FNode(0)
-    if number != 0 {
-        n := FNode(fnode_find(v, number))
-        if n == 0 {
-            n := FNode(fnode_new(v, number))
-            if n == 0 {
-                return ENOMEM
-            }
-            fnode_fill(n, b + 40)
-        } elif n.ent.kind != attr_kind(b + 40) {
-            return ANSWER_WRONG                 # it was something else a moment ago
-        }
-        # A directory is in one other, or a path could go round in circles.
-        if n.ent.kind == ENT_DIR and n.names != 0 {
-            if n.names.dir != dir { return ANSWER_WRONG }
-        }
-        n.told := n.told + 1
-    }
-    w := fname_new(v, dir, name, a.len, n)
-    if w == 0 {
-        if n != 0 {
-            if n.names == 0 { fnode_forget(v, n) }
-        }
-        return ENOMEM
-    }
-    return ask_learns(a, w)
-}
-
-proc answer_space(v, b, len) {
-    alloc u := Fuse(__peek64(v + V_FUSE))
-    if len != 80 {
-        return ANSWER_WRONG
-    }
-    alloc size := __peek32(b + 48)
-    if size == 0 { size := __peek32(b + 40) }
-    alloc most := (1 << 62) // max2(size, 1)
-    if size < 512 or size > 1 << 24 or __ult(most, __peek64(b)) != 0 or __ult(most, __peek64(b + 8)) != 0 {
-        return ANSWER_WRONG
-    }
-    u.block := size
-    u.total := __peek64(b) * size
-    u.free := __peek64(b + 8) * size
-    u.counted := 1
-    return 0
-}
-
-# A piece of a file. Less than was asked for is right only at its end.
-proc answer_pages(v, a, space, from, len) {
-    a := Request(a)
-    alloc n := FNode(ent_known(v, a.idx))
-    if len > a.size {
-        return ANSWER_WRONG
-    }
-    if n == 0 {
-        return 0
-    }
-    alloc want := min2(a.size, max2(n.ent.size - a.at, 0))
-    alloc pages := (want + PAGE_SIZE - 1) >> 12
-    alloc most := of_make_room(pages)
-    # Whoever has asked may have closed it for now. Then it stays in memory for later.
-    alloc f := File(fuse_file(v, a.idx))
-    if f < 0 {
-        return ENOMEM
-    }
-    if f.clean + pages > most { of_trim(f, max2(most - pages, 0)) }
-    alloc r := 0
-    alloc done := 0
-    loop done < want and r == 0 {
-        alloc part := min2(PAGE_SIZE, want - done)
-        if len - done < part {
-            r := EIO
-            break
-        }
-        alloc page := pmm_alloc_page()
-        if page == 0 {
-            r := ENOMEM
-            break
-        }
-        if copy_from_user(space, page, from + done, part) == 0 {
-            pmm_free_page(page)
-            r := ANSWER_LATER
-            break
-        }
-        alloc i := (a.at + done) >> 12
-        alloc c := Chunk(chunk_get(f, i >> CHUNK_SHIFT, (i & (CHUNK_BLOCKS - 1)) + 1))
-        if c < 0 {
-            pmm_free_page(page)
-            r := ENOMEM
-            break
-        }
-        alloc rec := Rec(c.recs)[i & (CHUNK_BLOCKS - 1)]
-        if rec.page > REC_FLAGS { pmm_free_page(page) } else { of_loaded(f, c, rec, page) }
-        done += part
-    }
-    of_put(f)
     return r
 }

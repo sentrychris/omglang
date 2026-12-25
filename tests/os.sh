@@ -752,7 +752,7 @@ section "OMG-OS: the filesystem"
 kernel_files() {
     cat tests/raw/lib.omg
     sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    for file in ${2:-kinds writes checksum fstree fsfree fsents fsdisk files fs fat exfat memfs fuse mount}; do
+    for file in ${2:-kinds writes checksum fstree fsfree fsents fsdisk files fs fat exfat memfs fuse fuse_change fuse_dev mount}; do
         cat "tools/os/kernel/$file.omg"
     done
     [ -n "${2:-}" ] || cat tests/os/writer.omg
