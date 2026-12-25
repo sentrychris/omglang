@@ -41,6 +41,7 @@ BESIDE=(
     wifi
     shell
     unix
+    ssh
     tools
     http
     db
