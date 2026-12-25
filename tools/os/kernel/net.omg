@@ -1,0 +1,251 @@
+# tools/os/kernel/net.omg
+#
+# The network interface: one card, the task that takes frames from it, and the
+# lock that everything in the network code runs under.
+#
+# sys/netd owns the receiving side. It sleeps until the card interrupts, then
+# hands every frame to net_input. All state of the network code is guarded by
+# net_lock; a task holds it for short stretches and never sleeps with it.
+
+alloc ETH_HDR           := 14
+alloc ETH_MAX           := 1514            # header and 1500 bytes, no checksum
+
+# === State ==================================================================
+
+alloc net_present       := 0               # 1: a card was found and started
+alloc net_model         := 0               # its name, an OMG string
+alloc net_mac           := 0               # its address, 6 bytes
+alloc net_irq_line      := 0               # 0: the card is only polled
+alloc net_lock          := 0               # the holder's task slot + 1
+alloc net_pid           := 0
+
+alloc net_irqs          := 0
+alloc net_rx_frames     := 0
+alloc net_rx_bytes      := 0
+alloc net_rx_errors     := 0
+alloc net_tx_frames     := 0
+alloc net_tx_bytes      := 0
+alloc net_tx_dropped    := 0
+
+# === Lock ===================================================================
+
+proc net_acquire() {
+    loop 1 {
+        alloc flags := hal_irq_save()
+        if net_lock == 0 {
+            net_lock := sched_cur + 1       # whose it is: see sched_release_locks
+            hal_irq_restore(flags)
+            return 0
+        }
+        hal_irq_restore(flags)
+        sched_yield()
+    }
+    return 0
+}
+
+proc net_release() {
+    net_lock := 0
+    return 0
+}
+
+# === Frames =================================================================
+
+# Called by the driver's interrupt handler.
+proc net_on_irq() {
+    net_irqs += 1
+    return 0
+}
+
+# Send one Ethernet frame. Returns 0 when it was dropped: no card, a bad
+# length, or more waiting than the card has room for.
+proc net_send_frame(frame, len) {
+    if net_present == 0 or e1k_send(frame, len) == 0 {
+        net_tx_dropped += 1
+        return 0
+    }
+    net_tx_frames += 1
+    net_tx_bytes += len
+    return 1
+}
+
+# One received frame. The memory belongs to the card again on return.
+proc net_input(frame, len) {
+    net_rx_frames += 1
+    net_rx_bytes += len
+    return 0
+}
+
+proc net_link_up() {
+    return net_present != 0 and e1k_link_up() != 0
+}
+
+# === Task ===================================================================
+
+proc daemon_net() {
+    loop 1 {
+        net_acquire()
+        e1k_poll(net_input)
+        net_release()
+        sched_sleep(1)
+    }
+    return 0
+}
+
+# Find the card and start it. Interrupts and the scheduler must be running.
+proc net_init() {
+    alloc ent := e1k_find()
+    if ent == 0 {
+        ser_puts("[OMG-OS] Network: no supported card")
+        ser_nl()
+        return 0
+    }
+    net_model := e1k_model_omg(__peek16(ent + PCI_OFF_DEVICE))
+    net_mac := kcalloc(8)
+    if net_mac == 0 or e1k_init(ent, net_mac) == 0 {
+        ser_puts("[OMG-OS] Network: ")
+        ser_puts(net_model)
+        ser_puts(" did not start")
+        ser_nl()
+        return 0
+    }
+    net_present := 1
+    if e1k_irq_on() != 0 {
+        net_irq_line := __peek8(ent + PCI_OFF_IRQ)
+    }
+    net_pid := sched_spawn("sys/netd", daemon_net)
+
+    alloc text := kcalloc(24)
+    if text != 0 {
+        fmt_mac(text, net_mac)
+        ser_puts("[OMG-OS] Network: ")
+        ser_puts(net_model)
+        ser_puts(" ")
+        ser_puts_cstr(text)
+        ser_puts(" irq=")
+        ser_dec(net_irq_line)
+        ser_nl()
+        kfree(text)
+    }
+    return 1
+}
+
+# "52:54:00:12:34:56", 18 bytes with the final NUL.
+proc fmt_mac(dst, mac) {
+    alloc digits := omg_cstr("0123456789abcdef")
+    alloc i := 0
+    loop i < 6 {
+        alloc b := __peek8(mac + i)
+        __poke8(dst + i * 3, __peek8(digits + __lsr(b, 4)))
+        __poke8(dst + i * 3 + 1, __peek8(digits + (b & 15)))
+        __poke8(dst + i * 3 + 2, 58)
+        i += 1
+    }
+    __poke8(dst + 17, 0)
+    return 17
+}
+
+# === Self-Test ==============================================================
+#
+# The card sends frames to itself: 300 of them, more than either ring holds, of
+# every length class, checked byte by byte. Frames for somebody else must not
+# get through.
+
+alloc NET_TEST_TYPE     := 0xB588          # 0x88B5, for local experiments
+
+alloc net_test_next     := 0               # number of the frame expected next
+alloc net_test_bad      := 0
+
+proc net_test_len(n) {
+    return 60 + __umod(n * 97, ETH_MAX - 60 + 1)
+}
+
+proc net_test_fill(frame, n, len) {
+    __memcpy(frame, net_mac, 6)
+    __memcpy(frame + 6, net_mac, 6)
+    __poke16(frame + 12, NET_TEST_TYPE)
+    __poke16(frame + 14, n)
+    alloc i := 16
+    loop i < len {
+        __poke8(frame + i, (n * 31 + i * 7) & 0xFF)
+        i += 1
+    }
+    return 0
+}
+
+proc net_test_sink(frame, len) {
+    if __peek16(frame + 12) != NET_TEST_TYPE {
+        return 0                            # something else on the wire
+    }
+    alloc n := __peek16(frame + 14)
+    if n != net_test_next or len != net_test_len(n) or __memcmp(frame, net_mac, 6) != 0 {
+        net_test_bad += 1
+        return 0
+    }
+    alloc i := 16
+    loop i < len {
+        if __peek8(frame + i) != (n * 31 + i * 7) & 0xFF {
+            net_test_bad += 1
+            return 0
+        }
+        i += 1
+    }
+    net_test_next += 1
+    return 0
+}
+
+proc net_selftest_loopback() {
+    alloc frame := kcalloc(ETH_MAX + 2)
+    if frame == 0 {
+        return 0
+    }
+    alloc irqs0 := net_irqs
+    net_test_next := 0
+    net_test_bad := 0
+    net_acquire()
+    alloc ok := e1k_loopback(1)
+
+    # QEMU's 82540EM takes in nothing for a second after it is switched on, so
+    # knock until one frame comes back. It has a number no test frame gets.
+    alloc until := pit_ticks + 300
+    alloc before := 0
+    loop ok != 0 and net_test_bad == 0 and pit_ticks < until {
+        net_test_fill(frame, 0xFFFF, 60)
+        net_send_frame(frame, 60)
+        before := pit_ticks
+        loop pit_ticks == before {
+            e1k_poll(net_test_sink)
+        }
+    }
+    net_test_bad := 0
+
+    alloc n := 0
+    until := pit_ticks + 200
+    loop ok != 0 and n < 300 and pit_ticks < until {
+        # Never more on the way than the receive ring has room for.
+        if n - net_test_next < 32 {
+            alloc len := net_test_len(n)
+            net_test_fill(frame, n, len)
+            if net_send_frame(frame, len) != 0 {
+                n += 1
+            }
+        }
+        e1k_poll(net_test_sink)
+    }
+    # One for another card. It has the next number, so it would count.
+    net_test_fill(frame, n, net_test_len(n))
+    __poke8(frame + 5, __peek8(frame + 5) ^ 1)
+    net_send_frame(frame, net_test_len(n))
+    alloc t := pit_ticks + 3
+    loop pit_ticks < t {
+        e1k_poll(net_test_sink)
+    }
+    if e1k_loopback(0) == 0 {
+        ok := 0
+    }
+    net_release()
+    kfree(frame)
+    if net_irq_line != 0 and net_irqs == irqs0 {
+        ok := 0
+    }
+    return ok != 0 and net_test_next == 300 and net_test_bad == 0
+}
