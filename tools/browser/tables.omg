@@ -1,0 +1,1340 @@
+;;;omg
+
+# tools/browser/tables.omg
+#
+# Tables. The standard (CSS Tables 3) leaves much open; where it does, this
+# follows what Chromium does, because that is what pages are made for.
+#
+#   plan_of()   which cells there are and which rows and columns they cover,
+#               and how wide each column wants to be
+#   lay_table() how wide the columns get, how high the rows, and where
+#               everything stands
+#   lines_of()  with border-collapse, the lines that cells share
+#
+# layout.omg lays out what is inside the cells. It hands its procs over with
+# begin(), because modules cannot import each other in a circle.
+
+import "css.omg" as css
+import "util.omg" as u
+import "../../std/list.omg" as list
+
+alloc K_TEXT := 3
+alloc K_BR := 4
+alloc K_GROUP := 7
+alloc K_COLUMNS := 11
+alloc K_COLUMN := 12
+
+alloc LARGEST := 1000000       # a table that takes all the room there is
+alloc MOST_COLUMNS := 1000
+alloc MOST_ROWS := 65534
+alloc MOST_PLACES := 2000000   # with more places than these, no shared lines
+
+alloc lay := false
+alloc edges := false
+alloc spec := false
+alloc sized := false
+alloc intrinsic := false
+alloc contents := false
+alloc shared := false
+alloc find_baseline := false
+alloc measured := false
+alloc wants_height := false
+alloc resolve_abs := false
+alloc moved_by := false
+alloc shift_content := false
+alloc hmargins := false
+alloc all_ws := false
+
+proc begin(procs) {
+    lay := procs.lay
+    edges := procs.edges
+    spec := procs.spec
+    sized := procs.sized
+    intrinsic := procs.intrinsic
+    contents := procs.contents
+    shared := procs.shared
+    find_baseline := procs.find_baseline
+    measured := procs.measured
+    wants_height := procs.wants_height
+    resolve_abs := procs.resolve_abs
+    moved_by := procs.moved_by
+    shift_content := procs.shift_content
+    hmargins := procs.hmargins
+    all_ws := procs.all_ws
+    return true
+}
+
+proc max(a, b) { return a > b ? a : b }
+proc min(a, b) { return a < b ? a : b }
+
+# Lengths are held in 64ths of a pixel, as in other browsers.
+proc cut(v) { return floor(v * 64.0) / 64.0 }
+
+# --- which cells there are ----------------------------------------------------------------------
+
+# How many columns or rows an attribute says something covers.
+proc span_of(node, name, least, most) {
+    if node == false or not has_key(node.attrs, name) {
+        return 1
+    }
+    alloc n := u.to_int(node.attrs[name], 1)
+    return n < least ? 1 : min(n, most)
+}
+
+# A column: `lo` and `hi` are the narrowest and the widest it wants to be
+# (`hi` is false until something says so), `share` its part of the table in
+# percent (`pb`: without the borders and padding, which come on top), `held` that a length was given for it. A column in which no cell
+# starts is `lost`: it is nothing wide and has no space beside it. `shut` is
+# visibility: collapse.
+proc new_column(fixed) {
+    return {lo: 0, hi: false, share: false, pb: 0, held: false, lost: not fixed, shut: false, box: false, group: false}
+}
+
+proc plan_of(table) {
+    if has_key(table, "tg") {
+        return table.tg
+    }
+    alloc fixed := css.get(table.st, "table-layout") == "fixed" and css.get(table.st, "width")[0] != 3
+    alloc head := false
+    alloc foot := false
+    alloc bodies := []
+    alloc captions := []
+    alloc columns := []
+    for k in table.kids {
+        if k.kind == K_COLUMNS or k.kind == K_COLUMN {
+            columns_of(columns, k, fixed)
+        } elif k.kind != K_GROUP {
+            append(captions, k)
+        } elif k.d == "table-header-group" and head == false {
+            head := k
+        } elif k.d == "table-footer-group" and foot == false {
+            foot := k
+        } else {
+            append(bodies, k)
+        }
+    }
+    alloc groups := list.concat(list.concat(head == false ? [] : [head], bodies), foot == false ? [] : [foot])
+    alloc rows := []
+    alloc cells := []
+    alloc sections := []
+    alloc starts := length(columns)
+    for g in groups {
+        alloc from := length(rows)
+        alloc busy := []       # for how many more rows a column is taken
+        alloc rest := length(g.kids)
+        for r in g.kids {
+            alloc c := 0
+            for cell in r.kids {
+                loop c < length(busy) and busy[c] > 0 {
+                    c += 1
+                }
+                alloc across := span_of(cell.node, "colspan", 1, MOST_COLUMNS)
+                alloc down := span_of(cell.node, "rowspan", 0, MOST_ROWS)
+                down := down == 0 ? rest : min(down, rest)
+                loop length(busy) < c + across {
+                    append(busy, 0)
+                }
+                for i in c..c + across {
+                    busy[i] := max(busy[i], down)
+                }
+                append(cells, {box: cell, row: length(rows), col: c, down: down, across: across})
+                starts := max(starts, fixed ? c + across : c + 1)
+                c += across
+            }
+            for i in 0..length(busy) {
+                busy[i] := max(0, busy[i] - 1)
+            }
+            append(rows, {box: r, h: 0, share: false, held: false, spans: false, shut: css.get(r.st, "visibility") == "collapse", rise: 0, y: 0})
+            rest -= 1
+        }
+        append(sections, {box: g, from: from, to: length(rows), h: 0, share: false, held: false, body: g != head and g != foot})
+    }
+    loop length(columns) < starts {
+        append(columns, new_column(fixed))
+    }
+    for e in cells {
+        # what goes on behind the last cell that starts is not there
+        e.across := min(e.across, starts - e.col)
+        columns[e.col].lost := false
+    }
+    alloc plan := {rows: rows, cells: cells, columns: columns, captions: captions, sections: sections, fixed: fixed, joined: css.get(table.st, "border-collapse") == "collapse", gap_x: 0, gap_y: 0, sparse: 0, least: 0, most: 0, liked: 0, in_cell: in_cell}
+    table.tg := plan
+    if plan.joined {
+        lines_of(table, plan)
+    } else {
+        alloc gaps := css.get(table.st, "border-spacing")
+        plan.gap_x := starts == 0 ? 0 : gaps[0]
+        plan.gap_y := starts == 0 ? 0 : gaps[1]
+        plan.sparse := gaps[1]
+    }
+    wishes(table, plan)
+    return plan
+}
+
+# What <col> and <colgroup> say.
+proc columns_of(columns, box, fixed) {
+    if box.kind == K_COLUMNS and length(box.kids) > 0 {
+        for k in box.kids {
+            alloc from := length(columns)
+            columns_of(columns, k, fixed)
+            for i in from..length(columns) {
+                alloc c := columns[i]
+                c.group := box
+                c.shut := c.shut or css.get(box.st, "visibility") == "collapse"
+                alloc wide := css.get(box.st, "width")
+                if not fixed and not c.held and wide[0] == 0 {
+                    c.hi := wide[1]
+                    c.held := true
+                    c.lost := wide[1] == 0 and c.lost
+                }
+            }
+        }
+        return true
+    }
+    for i in 0..min(span_of(box.node, "span", 1, MOST_COLUMNS), MOST_COLUMNS - length(columns)) {
+        alloc c := new_column(fixed)
+        c[box.kind == K_COLUMN ? "box" : "group"] := box
+        c.shut := css.get(box.st, "visibility") == "collapse"
+        alloc wide := css.get(box.st, "width")
+        alloc least := css.get(box.st, "min-width")
+        c.lo := least[0] == 0 ? least[1] : 0
+        c.share := share_in(box.st)
+        if wide[0] == 0 {
+            c.hi := max(wide[1], c.lo)
+            c.held := true
+        }
+        c.lost := not fixed and (c.hi == false or c.hi == 0) and c.share == false
+        append(columns, c)
+    }
+    return true
+}
+
+# The part of the table that a cell or column asks for, in percent.
+proc share_in(st) {
+    alloc wide := css.get(st, "width")
+    if wide[0] != 1 {
+        return false
+    }
+    alloc part := wide[1]
+    alloc most := css.get(st, "max-width")
+    alloc least := css.get(st, "min-width")
+    part := most[0] == 1 ? min(part, most[1]) : part
+    part := least[0] == 1 ? max(part, least[1]) : part
+    return part > 0 ? part : false
+}
+
+# --- how wide the columns want to be --------------------------------------------------------------
+
+# Is this inside of a cell as wide as its content? There columns with a share
+# do not make a table wide enough for the shares to fit.
+alloc in_cell := false
+
+# What a cell says of its width: [least, most, share, whether a length was given].
+proc wish_of(cell) {
+    alloc st := cell.st
+    edges(cell, 0)
+    alloc pb := cell.bl + cell.br + cell.pl + cell.pr
+    alloc whole := css.get(st, "box-sizing") == "border-box"
+    alloc told := []
+    for name in ["width", "min-width", "max-width"] {
+        alloc v := css.get(st, name)
+        append(told, v[0] != 0 ? false : whole ? max(v[1], pb) : v[1] + pb)
+    }
+    alloc before := in_cell
+    in_cell := told[0] == false
+    contents(cell)
+    in_cell := before
+    alloc least := cell.cmin + pb
+    if told[1] != false {
+        least := max(least, told[1])
+    }
+    alloc most := told[0] == false ? cell.cmax + pb : told[0]
+    if told[2] != false {
+        most := min(most, told[2])
+    }
+    return [least, max(least, most), share_in(st), told[0] != false, whole ? 0 : pb]
+}
+
+# A cell in no other column than this one.
+proc takes(column, wish, fixed) {
+    if fixed and column.held {
+        return true
+    }
+    column.lost := false
+    column.lo := max(column.lo, wish[0])
+    if column.hi == false {
+        column.hi := wish[1]
+    } elif column.held == wish[3] {
+        column.hi := max(column.hi, wish[1])
+    } else {
+        # a length counts for more than what the others would like
+        column.hi := column.held ? max(column.hi, wish[0]) : max(column.lo, wish[1])
+    }
+    column.hi := max(column.hi, column.lo)
+    column.held := column.held or wish[3]
+    if wish[2] != false {
+        column.share := max(column.share == false ? 0 : column.share, wish[2])
+        column.pb := max(column.pb, wish[4])
+    }
+    return true
+}
+
+proc wishes(table, plan) {
+    alloc columns := plan.columns
+    alloc wide := []
+    for e in plan.cells {
+        if plan.fixed and e.row > 0 {
+            # only the first row counts
+            break
+        }
+        alloc wish := wish_of(e.box)
+        if e.across == 1 {
+            takes(columns[e.col], wish, plan.fixed)
+        } else {
+            append(wide, [e, wish])
+        }
+    }
+    wide := list.sort_by(wide, proc(a, b) { return a[0].across != b[0].across ? a[0].across - b[0].across : a[0].col - b[0].col })
+    for w in wide {
+        if plan.fixed {
+            wide_fixed(plan, w[0], w[1])
+        } else {
+            wide_auto(plan, w[0], w[1])
+        }
+    }
+    # all shares together are no more than the table
+    alloc all := 0
+    for c in columns {
+        if c.hi == false {
+            c.hi := c.lo
+        }
+        if c.share != false {
+            if not plan.fixed and all + c.share > 100 {
+                c.share := 100 - all
+            }
+            all += c.share
+        }
+    }
+    if plan.fixed and all > 100 {
+        for c in columns {
+            c.share := c.share == false ? false : c.share * 100.0 / all
+        }
+    }
+    alloc least := 0
+    alloc most := 0
+    alloc rest := 0
+    alloc shares := 0
+    alloc guess := 0
+    for c in columns {
+        least += plan.fixed and c.held and c.share == false ? c.hi : c.lo
+        most += c.hi
+        if c.share == false or c.share <= 0 {
+            rest += c.hi
+        } else {
+            shares += c.share
+            guess := max(guess, 100.0 / c.share * c.hi)
+        }
+    }
+    if rest > 0 {
+        guess := shares >= 100 ? LARGEST : max(guess, 100.0 / (100 - shares) * rest)
+    }
+    # (without any column there is no space, but the table asks for it)
+    alloc around := length(columns) == 0 and not plan.joined ? css.get(table.st, "border-spacing")[0] * 2 : plan.gap_x * (columns_there(columns, 0, length(columns)) + 1)
+    plan.around := around
+    plan.least := least + around
+    plan.liked := max(least, most) + around
+    plan.most := max(plan.liked, (shares > 0 ? min(LARGEST, guess) : 0) + around)
+    return true
+}
+
+proc columns_there(columns, from, to) {
+    alloc n := 0
+    for i in from..to {
+        n += columns[i].lost ? 0 : 1
+    }
+    return n
+}
+
+# A cell over several columns, when the first row alone counts.
+proc wide_fixed(plan, e, wish) {
+    alloc columns := plan.columns
+    alloc gaps := plan.gap_x * (e.across - 1)
+    for i in e.col..e.col + e.across {
+        alloc c := columns[i]
+        if c.hi == false {
+            c.held := c.held or wish[3]
+            c.lo := cut(max(0, wish[0] - gaps) / (e.across * 1.0))
+            c.hi := cut(max(0, wish[1] - gaps) / (e.across * 1.0))
+        }
+        if c.share == false and wish[2] != false {
+            c.share := wish[2] / (e.across * 1.0)
+        }
+    }
+    return true
+}
+
+# A cell over several columns widens them when they are too narrow for it.
+proc wide_auto(plan, e, wish) {
+    alloc columns := plan.columns
+    alloc to := e.col + e.across
+    alloc there := columns_there(columns, e.col, to)
+    alloc gaps := plan.gap_x * max(0, there - 1)
+    alloc shares := 0
+    alloc without := 0
+    alloc theirs := 0
+    for i in e.col..to {
+        alloc c := columns[i]
+        if c.hi == false {
+            c.hi := c.lo
+        }
+        if not c.lost {
+            if c.share == false {
+                without += 1
+                theirs += c.hi
+            } else {
+                shares += c.share
+            }
+        }
+    }
+    if wish[2] != false and wish[2] > shares and without > 0 {
+        alloc more := wish[2] - shares
+        for i in e.col..to {
+            alloc c := columns[i]
+            if c.share == false and not c.lost {
+                c.share := theirs > 0 ? more * 1.0 * c.hi / theirs : more * 1.0 / without
+            }
+        }
+    }
+    alloc sizes := share_auto(columns, e.col, to, max(0, wish[0] - gaps), true)
+    for i in e.col..to {
+        columns[i].lo := max(columns[i].lo, sizes[i - e.col])
+    }
+    sizes := share_auto(columns, e.col, to, max(0, wish[1] - gaps), wish[3])
+    for i in e.col..to {
+        alloc c := columns[i]
+        c.hi := max(c.lo, max(c.hi, sizes[i - e.col]))
+    }
+    return true
+}
+
+# --- how wide they get ---------------------------------------------------------------------------
+
+# Give those numbered in `who` more: in proportion to what is in `by`, or all
+# the same if that is nothing.
+proc hand_out(sizes, who, amount, by) {
+    if length(who) == 0 {
+        return true
+    }
+    alloc all := 0
+    for i in who {
+        all += by[i]
+    }
+    alloc left := amount
+    for i in who {
+        alloc part := cut(all > 0 ? amount * 1.0 * by[i] / all : amount * 1.0 / length(who))
+        sizes[i] += part
+        left -= part
+    }
+    sizes[who[-1]] += left
+    return true
+}
+
+# How wide the columns from..to are when all together are as wide as `target`.
+# There are four steps, and the first in which they fill it is where they
+# stop: as narrow as they can be; those with a share get it; those with a
+# length get that; the others get what they like. `hard`: the target may make
+# columns wider than the length that was given for them.
+proc share_auto(columns, from, to, target, hard) {
+    alloc lo := []
+    alloc want := []           # how much more each one gets in its own step
+    alloc hi := []
+    alloc shares := []
+    alloc by_share := []
+    alloc by_length := []
+    alloc others := []
+    alloc sum := 0
+    for i in from..to {
+        sum += columns[i].lost ? 0 : columns[i].lo
+    }
+    target := max(target, sum)
+    for i in from..to {
+        alloc c := columns[i]
+        alloc k := i - from
+        append(lo, c.lost ? 0 : c.lo)
+        append(shares, c.share == false ? 0 : c.share)
+        append(hi, c.lost ? 0 : c.share == false ? c.hi : max(c.lo, cut(c.share * target / 100.0)))
+        append(want, hi[k] - lo[k])
+        if c.lost {
+            continue
+        }
+        append(c.share != false ? by_share : c.held ? by_length : others, k)
+    }
+    alloc left := target - sum
+    for who in [by_share, by_length, others] {
+        alloc more := 0
+        for k in who {
+            more += want[k]
+        }
+        if more >= left {
+            if left > 0 {
+                hand_out(lo, who, left, want)
+            }
+            return lo
+        }
+        for k in who {
+            lo[k] := hi[k]
+        }
+        left -= more
+    }
+    # there is more room than anybody wants
+    if length(others) > 0 {
+        hand_out(lo, others, left, hi)
+    } elif length(by_length) > 0 and hard {
+        hand_out(lo, by_length, left, hi)
+    } elif length(by_share) > 0 {
+        hand_out(lo, by_share, left, shares)
+    }
+    return lo
+}
+
+# The same with table-layout: fixed.
+proc share_fixed(columns, target) {
+    alloc sizes := list_repeat(0, length(columns))
+    alloc wants := []
+    alloc by_share := []
+    alloc by_length := []
+    alloc others := []
+    alloc shares := 0
+    alloc lengths := 0
+    alloc some := false        # is there a column that nothing is said of?
+    for i, c in columns {
+        append(wants, c.share != false ? max(c.lo, cut(c.share * target / 100.0) + c.pb) : c.hi)
+        if c.share != false {
+            append(by_share, i)
+            shares += wants[i]
+        } elif c.held and c.hi > 0 {
+            append(by_length, i)
+            lengths += c.hi
+        } else {
+            append(others, i)
+            some := some or not c.held
+        }
+    }
+    alloc left := target
+    if length(by_length) > 0 {
+        alloc room := max(0, target - shares)
+        alloc times := lengths > target or lengths < room and not some ? room * 1.0 / lengths : 1.0
+        for i in by_length {
+            sizes[i] := cut(wants[i] * times)
+            left -= sizes[i]
+        }
+    }
+    if left > 0 and length(by_share) > 0 {
+        alloc fits := shares <= left and (some or shares == left)
+        alloc room := left
+        for i in by_share {
+            sizes[i] := fits ? wants[i] : cut(shares > 0 ? wants[i] * 1.0 * room / shares : room * 1.0 / length(by_share))
+            left -= sizes[i]
+        }
+    }
+    if left > 0 {
+        hand_out(sizes, others, left, list_repeat(0, length(columns)))
+    }
+    return sizes
+}
+
+# --- how high the rows get -------------------------------------------------------------------------
+
+proc is_baseline(v) { return v != "top" and v != "middle" and v != "bottom" }
+
+# How high a cell says it is, with its borders: false if it does not.
+proc told_height(cell) {
+    alloc v := css.get(cell.st, "height")
+    return v[0] == 0 ? spec(cell.st, "height", false, cell.bt + cell.bb + cell.pt + cell.pb) : false
+}
+
+# Where the first line of a cell stands. Without one it is where its content
+# ends.
+proc baseline_of(cell) {
+    alloc up := find_baseline(cell, false)
+    return up == false ? cell.ch - cell.pb - cell.bb : up
+}
+
+# How high the rows are by what is in them.
+proc heights(plan, colw, base) {
+    alloc rows := plan.rows
+    for r in rows {
+        alloc v := css.get(r.box.st, "height")
+        r.h := v[0] == 0 ? v[1] : 0
+        r.share := v[0] == 1 ? v[1] : false
+        r.held := v[0] == 0 or v[0] == 1
+        r.spans := false
+        r.up := false          # the highest baseline, and the most below it
+        r.down := false
+        r.foot := false
+    }
+    alloc tall := []
+    for e in plan.cells {
+        alloc cell := e.box
+        alloc r := rows[e.row]
+        e.w := 0
+        alloc seen := 0
+        for i in e.col..e.col + e.across {
+            alloc c := plan.columns[i]
+            if not c.lost and not c.shut {
+                e.w += colw[i] + (seen > 0 ? plan.gap_x : 0)
+                seen += 1
+            }
+        }
+        alloc high := measured(cell, base, false, e.w)
+        if not has_key(cell, "rise") or cell.rise[0] != e.w {
+            cell.rise := [e.w, baseline_of(cell)]
+        }
+        e.need := high
+        e.up := length(cell.kids) > 0 and is_baseline(css.get(cell.st, "vertical-align")) and css.get(cell.st, "align-content") == "normal" ? cell.rise[1] : false
+        alloc told := told_height(cell)
+        if told != false {
+            high := max(high, told)
+        }
+        if e.up != false {
+            r.up := r.up == false ? e.up : max(r.up, e.up)
+            alloc under := e.down > 1 ? 0 : e.need - e.up
+            r.down := r.down == false ? under : e.down > 1 ? r.down : max(r.down, under)
+        } else {
+            alloc foot := cell.pb + cell.bb
+            r.foot := r.foot == false ? foot : min(r.foot, foot)
+        }
+        if e.down > 1 {
+            r.spans := true
+            append(tall, [e, high])
+            continue
+        }
+        r.h := max(r.h, high)
+        alloc v := css.get(cell.st, "height")
+        r.held := r.held or v[0] == 0
+        if v[0] == 1 {
+            r.share := max(r.share == false ? 0 : r.share, v[1])
+        }
+    }
+    for r in rows {
+        if r.up != false {
+            r.h := max(r.h, r.up + r.down)
+        }
+        if r.shut {
+            r.h := 0
+        }
+    }
+    # cells over several rows make them higher when they must
+    tall := list.sort_by(tall, proc(a, b) { return a[0].down != b[0].down ? a[0].down - b[0].down : a[0].row - b[0].row })
+    for t in tall {
+        grow_rows(rows, t[0].row, t[0].row + t[0].down, t[1] - plan.gap_y * (t[0].down - 1), false, true)
+    }
+    return true
+}
+
+# Make the rows from..to as high as `target` together. `whole` is what their
+# shares are of, or false. `span`: it is for a cell over all of them.
+proc grow_rows(rows, from, to, target, whole, span) {
+    alloc n := to - from
+    if n <= 0 {
+        return true
+    }
+    alloc sizes := []
+    alloc lacks := []
+    alloc sum := 0
+    alloc short := 0
+    alloc with_span := []
+    alloc with_share := []
+    alloc free := []           # with something in them and no height given
+    alloc full := []
+    alloc empty := []
+    alloc empty_free := []
+    for i in from..to {
+        alloc r := rows[i]
+        alloc k := i - from
+        append(sizes, r.h)
+        append(lacks, 0)
+        sum += r.h
+        if span and k > 0 and r.spans {
+            append(with_span, k)
+        }
+        alloc none_in := r.h == 0
+        if r.share != false and r.share > 0 and whole != false {
+            lacks[k] := max(0, cut(r.share * whole / 100.0) - r.h)
+            if lacks[k] > 0 {
+                append(with_share, k)
+                short += lacks[k]
+                none_in := false
+            }
+        }
+        alloc held := r.held and (r.share == false or whole != false)
+        if none_in {
+            append(empty, k)
+            if not held {
+                append(empty_free, k)
+            }
+        } else {
+            append(full, k)
+            if not held {
+                append(free, k)
+            }
+        }
+    }
+    alloc left := target - sum
+    if left > 0 and length(with_share) > 0 {
+        alloc part := min(short, left)
+        hand_out(sizes, with_share, part, lacks)
+        left -= part
+    }
+    if left > 0 {
+        if length(with_span) > 0 {
+            hand_out(sizes, with_span, left, list_repeat(0, n))
+        } elif length(free) > 0 {
+            hand_out(sizes, free, left, sizes[:])
+        } elif length(empty) == n and span {
+            sizes[-1] += left
+        } elif length(empty) > 0 and not span {
+            hand_out(sizes, length(empty_free) > 0 ? empty_free : empty, left, list_repeat(0, n))
+        } elif length(full) > 0 {
+            hand_out(sizes, full, left, sizes[:])
+        }
+    }
+    for i in from..to {
+        rows[i].h := sizes[i - from]
+    }
+    return true
+}
+
+# The sections share the height that the table was told.
+proc grow_sections(plan, target) {
+    alloc rows := plan.rows
+    alloc sections := plan.sections
+    alloc sizes := []
+    alloc lacks := []
+    alloc sum := 0
+    alloc short := 0
+    alloc shares := []
+    alloc kinds := {free: [], held: [], other: []}
+    alloc bodies := false
+    for s in sections {
+        bodies := bodies or s.body
+    }
+    for k, s in sections {
+        append(sizes, s.h)
+        append(lacks, 0)
+        sum += s.h
+        if s.share != false {
+            lacks[k] := max(0, cut(s.share * target / 100.0) - s.h)
+            if lacks[k] > 0 {
+                append(shares, k)
+                short += lacks[k]
+            }
+        }
+        if s.body or not bodies {
+            append(s.share != false ? kinds.other : s.held ? kinds.held : kinds.free, k)
+        }
+    }
+    alloc left := target - sum
+    if left > 0 and length(shares) > 0 {
+        alloc part := min(short, left)
+        hand_out(sizes, shares, part, lacks)
+        left -= part
+    }
+    if left > 0 {
+        for who in [kinds.free, kinds.held, kinds.other] {
+            if length(who) > 0 {
+                hand_out(sizes, who, left, sizes[:])
+                break
+            }
+        }
+    }
+    for k, s in sections {
+        if sizes[k] > s.h {
+            s.h := sizes[k]
+            grow_rows(rows, s.from, s.to, s.h - plan.gap_y * max(0, s.to - s.from - 1), s.h, false)
+        }
+    }
+    return true
+}
+
+# --- putting it together ------------------------------------------------------------------------------
+
+proc lay_table(box, cbw, cbh, mode, fw, fh) {
+    alloc st := box.st
+    alloc plan := plan_of(box)
+    edges(box, cbw)
+    if plan.joined {
+        # the lines are half in the table and half around it
+        box.pt := 0
+        box.pr := 0
+        box.pb := 0
+        box.pl := 0
+    }
+    alloc hpb := box.bl + box.br + box.pl + box.pr
+    alloc vpb := box.bt + box.bb + box.pt + box.pb
+    alloc room := cbw - box.ml - box.mr
+    alloc least := plan.least + hpb
+    alloc w := mode == 2 ? fw : sized(box, "width", cbw, hpb, room)
+    if w == false {
+        w := length(plan.columns) == 0 ? hpb : min(plan.most + hpb, room)
+        least := length(plan.columns) == 0 ? hpb : least
+    }
+    if mode != 2 {
+        alloc most := sized(box, "max-width", cbw, hpb, room)
+        w := most != false and w > most ? most : w
+        alloc low := sized(box, "min-width", cbw, hpb, room)
+        w := low != false and w < low ? low : w
+    }
+    for cap in plan.captions {
+        intrinsic(cap)
+        least := max(least, cap.imin + hmargins(cap.st))
+    }
+    w := max(w, least)
+    alloc columns := plan.columns
+    alloc colw := plan.fixed ? share_fixed(columns, w - hpb - plan.around) : share_auto(columns, 0, length(columns), w - hpb - plan.around, true)
+    for i, c in columns {
+        if c.shut {
+            w -= colw[i] + plan.gap_x
+            colw[i] := 0
+        }
+    }
+    box.w := w
+    if mode == 0 {
+        alloc free := cbw - w - box.ml - box.mr
+        shared(box, free, 0)
+        if free > 0 {
+            alloc am := box.am
+            if (am & 3) == 3 {
+                box.ml := box.ml + floor(free / 2)
+            } elif (am & 1) != 0 {
+                box.ml := box.ml + free
+            } elif (am & 2) == 0 and has_key(box, "pc") {
+                box.ml := box.ml + floor(free / 2)
+            }
+        }
+    }
+    # where each column starts
+    alloc left := box.bl + box.pl
+    alloc colx := []
+    alloc x := left + plan.gap_x
+    for i, c in columns {
+        # one that is not there ends where the one before it does
+        append(colx, c.lost or c.shut ? x - plan.gap_x : x)
+        x += c.lost or c.shut ? 0 : colw[i] + plan.gap_x
+    }
+    alloc y := captions(plan, w, 0, "top")
+    alloc below := 0
+    for cap in plan.captions {
+        if css.get(cap.st, "caption-side") == "bottom" {
+            lay(cap, w, false, 0, false, false, 0, 0, false)
+            below += cap.mt + cap.h + cap.mb
+        }
+    }
+    alloc top := y
+    alloc base := w - hpb
+    heights(plan, colw, base)
+    alloc used := vpb
+    for s in plan.sections {
+        alloc v := css.get(s.box.st, "height")
+        s.held := v[0] == 0
+        s.share := v[0] == 1 ? v[1] : false
+        if s.held {
+            grow_rows(plan.rows, s.from, s.to, v[1] - plan.gap_y * max(0, s.to - s.from - 1), v[1], false)
+        }
+        section_height(plan, s)
+        s.h := s.held and s.to == s.from ? v[1] : s.h
+        used += s.h + (s.to > s.from ? plan.gap_y : 0)
+    }
+    used += length(plan.rows) > 0 ? plan.gap_y : 0
+    # a table that is told its height shares what is over
+    alloc told := fh == false ? spec(st, "height", cbh, vpb) : max(0, fh - top - below)
+    # (a percentage of a height that is not known counts as well)
+    alloc definite := fh == false ? css.get(st, "height")[0] != 3 : not box.vague
+    if fh == false {
+        alloc low := spec(st, "min-height", cbh, vpb)
+        alloc high := spec(st, "max-height", cbh, vpb)
+        told := told != false and high != false and told > high ? high : told
+        told := low != false and (told == false or told < low) ? low : told
+    }
+    if told != false and told > used {
+        alloc gaps := 0
+        for s in plan.sections {
+            gaps += s.to > s.from ? plan.sparse : 0
+        }
+        grow_sections(plan, told - vpb - gaps - plan.sparse)
+        for s in plan.sections {
+            if s.to > s.from {
+                section_height(plan, s)
+            }
+        }
+        used := told
+    }
+    y += box.bt + box.pt
+    box.stands := false
+    for s in plan.sections {
+        alloc g := s.box
+        y += s.to > s.from ? plan.gap_y : 0
+        g.x := left + plan.gap_x
+        g.y := y
+        g.w := base - plan.gap_x * 2
+        g.h := s.h
+        alloc at := 0
+        for i in s.from..s.to {
+            alloc r := plan.rows[i]
+            r.y := y + at
+            r.box.x := 0
+            r.box.y := at
+            r.box.w := g.w
+            r.box.h := r.h
+            r.again := false
+            r.rise := r.up != false ? r.up : r.foot != false ? max(0, r.h - r.foot) : 0
+            at += r.h + (r.shut ? 0 : plan.gap_y)
+            placed(r.box, base, false)
+        }
+        placed(g, base, false)
+        y += g.h
+    }
+    for e in plan.cells {
+        final_cell(plan, e, base, definite)
+    }
+    for r in plan.rows {
+        r.rise := r.again ? 0 : r.rise
+    }
+    for e in plan.cells {
+        alloc r := plan.rows[e.row]
+        if r.again and e.up != false {
+            r.rise := max(r.rise, e.up)
+        }
+    }
+    if length(plan.rows) > 0 {
+        box.stands := plan.rows[0].y + plan.rows[0].rise
+    }
+    for e in plan.cells {
+        place_cell(plan, e, colx)
+    }
+    column_boxes(box, plan, colx, colw, top, used, vpb)
+    behind(box, plan)
+    box.h := top + used + below
+    box.frame := length(plan.captions) > 0 ? [top, used] : false
+    captions(plan, w, top + used, "bottom")
+    if plan.joined {
+        box.strokes := strokes(plan, colx, colw)
+    }
+    return true
+}
+
+# Stands the captions of one side below each other, and says where they end.
+proc captions(plan, w, y, side) {
+    for cap in plan.captions {
+        if css.get(cap.st, "caption-side") == side {
+            lay(cap, w, false, 0, false, false, 0, 0, false)
+            cap.x := cap.ml
+            cap.y := y + cap.mt
+            y += cap.mt + cap.h + cap.mb
+        }
+    }
+    return y
+}
+
+proc section_height(plan, s) {
+    alloc h := 0
+    alloc there := 0
+    for i in s.from..s.to {
+        h += plan.rows[i].h
+        there += plan.rows[i].shut ? 0 : 1
+    }
+    s.h := h + plan.gap_y * max(0, there - 1)
+    return true
+}
+
+# Rows and groups of them can be moved, and can hold what is placed by position.
+proc placed(box, cbw, cbh) {
+    if box.pos == "relative" {
+        alloc by := moved_by(box.st, cbw, cbh)
+        box.rx := by[0]
+        box.ry := by[1]
+    }
+    if box.pos != "static" {
+        resolve_abs(box)
+    }
+    return true
+}
+
+# Lay out a cell now that its height is known. Percentages in it are of that
+# height if it was given one, or if the table was and the cell has become
+# higher than what is in it. Then its first line may stand elsewhere than it
+# seemed, and the others in the row go by it.
+proc final_cell(plan, e, base, definite) {
+    alloc cell := e.box
+    alloc r := plan.rows[e.row]
+    e.h := cell_height(plan, e)
+    alloc whole := (definite and e.h > e.need or css.get(cell.st, "height")[0] == 0) and wants_height(cell)
+    lay(cell, base, false, 2, e.w, whole ? e.h : false, 0, 0, false)
+    if whole and e.up != false {
+        e.up := baseline_of(cell) - cell.dy
+        r.again := true
+    }
+    return true
+}
+
+proc cell_height(plan, e) {
+    alloc rows := plan.rows
+    alloc h := 0
+    alloc there := 0
+    for i in e.row..e.row + e.down {
+        h += rows[i].h
+        there += rows[i].shut ? 0 : 1
+    }
+    return h + plan.gap_y * max(0, there - 1)
+}
+
+proc place_cell(plan, e, colx) {
+    alloc cell := e.box
+    alloc rows := plan.rows
+    alloc h := e.h
+    cell.ml := 0
+    cell.mr := 0
+    cell.mt := 0
+    cell.mb := 0
+    cell.x := colx[e.col] - colx[0]
+    cell.y := 0
+    cell.h := h
+    alloc spare := h - cell.ch
+    alloc va := css.get(cell.st, "vertical-align")
+    alloc dy := 0
+    if css.get(cell.st, "align-content") != "normal" {
+        dy := spare * part_of(css.get(cell.st, "align-content"))
+    } elif va == "middle" {
+        dy := cut(spare / 2.0)
+    } elif va == "bottom" {
+        dy := spare
+    } elif va != "top" {
+        dy := e.up == false ? 0 : rows[e.row].rise - e.up
+    }
+    dy := max(0, dy)
+    if dy != cell.dy {
+        shift_content(cell, dy - cell.dy)
+        cell.dy := dy
+    }
+    if cell.pos != "static" {
+        resolve_abs(cell)
+    }
+    return true
+}
+
+proc part_of(v) {
+    alloc word := v
+    loop type_of(word) == 5 {
+        word := word[-1]
+    }
+    return word == "center" or word == "space-around" or word == "space-evenly" ? 0.5 : word == "end" or word == "flex-end" or word == "last baseline" ? 1 : 0
+}
+
+# Columns have places too, though all that shows of them is their background
+# behind the cells.
+proc column_boxes(table, plan, colx, colw, top, used, vpb) {
+    alloc y := top + table.bt + table.pt + plan.gap_y
+    alloc h := max(0, used - vpb - plan.gap_y * 2)
+    for k in table.kids {
+        if k.kind == K_COLUMNS or k.kind == K_COLUMN {
+            k.w := 0
+            k.h := h
+            k.y := y
+            for kk in k.kids {
+                kk.within := k
+                kk.w := 0
+                kk.h := h
+                kk.y := 0
+            }
+        }
+    }
+    for i, c in plan.columns {
+        for b in [c.group, c.box] {
+            if b != false {
+                if b.w == 0 {
+                    b.x := colx[i] - (b == c.box and c.group != false ? c.group.x : 0)
+                    b.first := i
+                }
+                b.w := colx[i] + colw[i] - colx[b.first]
+                b.last := i
+            }
+        }
+    }
+    return true
+}
+
+# Something with a background shows it behind the cells that start in it, not
+# between them. Those that touch are one place.
+proc behind(table, plan) {
+    alloc of_rows := []
+    for r in plan.rows {
+        append(of_rows, r.box)
+    }
+    alloc of_groups := []
+    for s in plan.sections {
+        for i in s.from..s.to {
+            append(of_groups, s.box)
+        }
+    }
+    alloc of_columns := []
+    alloc of_sets := []
+    for c in plan.columns {
+        append(of_columns, c.box)
+        append(of_sets, c.group)
+    }
+    for part in [of_rows, of_groups, of_columns, of_sets] {
+        for b in part {
+            if b != false {
+                dict_delete(b, "shows")
+                if has_background(b.st) {
+                    b.shows := []
+                }
+            }
+        }
+    }
+    for e in plan.cells {
+        alloc r := plan.rows[e.row]
+        alloc x := e.box.x
+        alloc c := plan.columns[e.col]
+        shown(r.box, x, 0, e)
+        shown(of_groups[e.row], x, r.box.y, e)
+        alloc g := of_groups[e.row]
+        for b in [c.box, c.group] {
+            if b != false {
+                shown(b, x + g.x - b.x - (b == c.box and c.group != false ? c.group.x : 0), r.y - b.y - (b == c.box and c.group != false ? c.group.y : 0), e)
+            }
+        }
+        if css.get(e.box.st, "empty-cells") == "hide" and not plan.joined and not any_in(e.box) {
+            e.box.unseen := true
+        }
+    }
+    return true
+}
+
+proc has_background(st) {
+    return css.get(st, "background-image") != "none" or (css.color(st, "background-color") >> 24 & 255) > 0
+}
+
+proc shown(b, x, y, e) {
+    if not has_key(b, "shows") {
+        return false
+    }
+    if length(b.shows) > 0 {
+        alloc last := b.shows[-1]
+        if last[1] == y and last[3] == e.box.h and last[0] + last[2] == x {
+            last[2] += e.box.w
+            return true
+        }
+    }
+    append(b.shows, [x, y, e.box.w, e.box.h])
+    return true
+}
+
+# Is there anything in a cell but spaces?
+proc any_in(cell) {
+    for k in cell.kids {
+        if k.kind != K_TEXT or not all_ws(k.raw) {
+            return true
+        }
+    }
+    return false
+}
+
+# --- lines that cells share ----------------------------------------------------------------------------
+
+alloc STYLES := ["none", "groove", "ridge", "dotted", "dashed", "solid", "double"]
+
+# Does the side of a box win against what was there before? The wider one
+# does, and of two that are equally wide the one that is drawn stronger.
+proc stronger(old, st, side) {
+    alloc style := css.get(st, "border-" + side + "-style")
+    if style == "none" and old == false or old != false and old[1] == "hidden" {
+        return old
+    }
+    # where two share it, nothing can look pressed in
+    style := style == "inset" ? "ridge" : style == "outset" ? "groove" : style
+    alloc now := [style == "hidden" ? 0 : css.get(st, "border-" + side + "-width"), style, st, side]
+    if old == false or style == "hidden" or now[0] > old[0] {
+        return now
+    }
+    return now[0] == old[0] and list.index_of(STYLES, style) > list.index_of(STYLES, old[1]) ? now : old
+}
+
+# plan.upright[r][c] is the line left of column c in row r, plan.level[r][c]
+# the one above row r in column c: false, or [width, style, the style it
+# comes from, its side there]. Cells come before rows, rows before groups,
+# then columns, then the table.
+proc lines_of(table, plan) {
+    alloc nr := length(plan.rows)
+    alloc nc := length(plan.columns)
+    plan.upright := []
+    plan.level := []
+    table.fb := [0, 0, 0, 0]
+    if (nr + 1) * (nc + 1) > MOST_PLACES {
+        plan.joined := false
+        table.fb := [0, 0, 0, 0]
+        return false
+    }
+    for r in 0..nr + 1 {
+        append(plan.upright, list_repeat(false, nc + 1))
+        append(plan.level, list_repeat(false, nc + 1))
+    }
+    alloc upright := plan.upright
+    alloc level := plan.level
+    for e in plan.cells {
+        # what is further to the left or further up wins, so that asks first
+        frame_of(plan, e.box.st, e.row, e.row + e.down, e.col, e.col + e.across)
+    }
+    for i, r in plan.rows {
+        frame_of(plan, r.box.st, i, i + 1, 0, nc)
+    }
+    for s in plan.sections {
+        if s.to > s.from {
+            frame_of(plan, s.box.st, s.from, s.to, 0, nc)
+        }
+    }
+    for part in ["box", "group"] {
+        alloc from := 0
+        loop from < nc {
+            alloc b := plan.columns[from][part]
+            alloc to := from + 1
+            loop to < nc and b != false and part == "group" and plan.columns[to][part] == b {
+                to += 1
+            }
+            if b != false {
+                frame_of(plan, b.st, 0, nr, from, to)
+            }
+            from := to
+        }
+    }
+    frame_of(plan, table.st, 0, nr, 0, nc)
+    # inside of a cell over several places there are no lines
+    for e in plan.cells {
+        for r in e.row..e.row + e.down {
+            for c in e.col + 1..e.col + e.across {
+                upright[r][c] := false
+            }
+        }
+        for r in e.row + 1..e.row + e.down {
+            for c in e.col..e.col + e.across {
+                level[r][c] := false
+            }
+        }
+    }
+    for e in plan.cells {
+        alloc most := [0, 0, 0, 0]
+        for r in e.row..e.row + e.down {
+            most[3] := max(most[3], wide(upright[r][e.col]))
+            most[1] := max(most[1], wide(upright[r][e.col + e.across]))
+        }
+        for c in e.col..e.col + e.across {
+            most[0] := max(most[0], wide(level[e.row][c]))
+            most[2] := max(most[2], wide(level[e.row + e.down][c]))
+        }
+        e.box.fb := [most[0] / 2.0, most[1] / 2.0, most[2] / 2.0, most[3] / 2.0]
+    }
+    alloc around := [0, 0, 0, 0]
+    for r in 0..nr {
+        around[3] := max(around[3], wide(upright[r][0]))
+        around[1] := max(around[1], wide(upright[r][nc]))
+    }
+    for c in 0..nc {
+        around[0] := max(around[0], wide(level[0][c]))
+        around[2] := max(around[2], wide(level[nr][c]))
+    }
+    table.fb := [around[0] / 2.0, around[1] / 2.0, around[2] / 2.0, around[3] / 2.0]
+    return true
+}
+
+proc wide(line) { return line == false ? 0 : line[0] }
+
+# The four sides of something that covers these rows and columns.
+proc frame_of(plan, st, r0, r1, c0, c1) {
+    if r1 <= r0 or c1 <= c0 {
+        return true
+    }
+    for side in ["top", "bottom"] {
+        if css.get(st, "border-" + side + "-style") != "none" {
+            alloc line := plan.level[side == "top" ? r0 : r1]
+            for c in c0..c1 {
+                line[c] := stronger(line[c], st, side)
+            }
+        }
+    }
+    for side in ["left", "right"] {
+        if css.get(st, "border-" + side + "-style") != "none" {
+            alloc at := side == "left" ? c0 : c1
+            for r in r0..r1 {
+                plan.upright[r][at] := stronger(plan.upright[r][at], st, side)
+            }
+        }
+    }
+    return true
+}
+
+# The shared lines as they are drawn: [x, y, width, height, how thick, style,
+# colour, upright?], the thin ones first. Neighbours that look the same are
+# one line.
+proc strokes(plan, colx, colw) {
+    alloc out := []
+    alloc nr := length(plan.rows)
+    alloc nc := length(plan.columns)
+    if nr == 0 or nc == 0 {
+        return out
+    }
+    alloc xs := colx[:]
+    append(xs, colx[nc - 1] + colw[nc - 1])
+    alloc ys := []
+    for r in plan.rows {
+        append(ys, r.y)
+    }
+    append(ys, plan.rows[nr - 1].y + plan.rows[nr - 1].h)
+    for c in 0..nc + 1 {
+        alloc last := false
+        for r in 0..nr {
+            last := stroke(out, last, plan.upright[r][c], ys[r], ys[r + 1], xs[c], true, joint(plan, r, c), joint(plan, r + 1, c))
+        }
+    }
+    for r in 0..nr + 1 {
+        alloc last := false
+        for c in 0..nc {
+            last := stroke(out, last, plan.level[r][c], xs[c], xs[c + 1], ys[r], false, joint(plan, r, c), joint(plan, r, c + 1))
+        }
+    }
+    return list.sort_by(out, proc(a, b) { return a[4] < b[4] ? -1 : a[4] > b[4] ? 1 : 0 })
+}
+
+# How thick the lines are that meet at a corner: [level ones, upright ones].
+proc joint(plan, r, c) {
+    alloc across := wide(plan.level[r][c])
+    if c > 0 {
+        across := max(across, wide(plan.level[r][c - 1]))
+    }
+    alloc down := wide(plan.upright[r][c])
+    if r > 0 {
+        down := max(down, wide(plan.upright[r - 1][c]))
+    }
+    return [across, down]
+}
+
+proc stroke(out, last, line, from, to, at, up, one, other) {
+    if line == false or line[0] == 0 or line[1] == "hidden" or line[1] == "none" {
+        return false
+    }
+    alloc color := css.color(line[2], "border-" + line[3] + "-color")
+    from -= one[up ? 0 : 1] / 2.0
+    to += other[up ? 0 : 1] / 2.0
+    alloc thick := line[0]
+    if last != false and last[4] == thick and last[5] == line[1] and last[6] == color {
+        # it goes on
+        if up {
+            last[3] := to - last[1]
+        } else {
+            last[2] := to - last[0]
+        }
+        return last
+    }
+    alloc now := up ? [at - thick / 2.0, from, thick, to - from, thick, line[1], color, true] : [from, at - thick / 2.0, to - from, thick, thick, line[1], color, false]
+    append(out, now)
+    return now
+}
