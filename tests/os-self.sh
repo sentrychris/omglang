@@ -58,14 +58,15 @@ assert_eq "a disk with the toolchain and the sources is built" "0" "$?"
 [ -e "$OSF_W/os.img" ] || { echo "$osf_said" | tail -n 20; end_suite; }
 
 # osf_run <disk> <line>: start a machine from a disk and wait until it has said that, or
-# has switched itself off
+# has switched itself off. That takes a minute here, and took more than six in CI, on a
+# slow computer with seven other suites beside it.
 osf_run() {
     local log="$OSF_W/$1.log" pid i
     : > "$log"
-    "$OSF_QEMU" -m 1024M -display none -vga std -drive "format=raw,file=$OSF_W/$1.img" \
+    "$OSF_QEMU" -m 1024M -display none -vga std -drive "if=none,id=os,format=raw,file=$OSF_W/$1.img" -device nvme,serial=os,drive=os \
         -serial "file:$log" -monitor none > "$OSF_W/$1.qemu" 2>&1 &
     pid=$!
-    for ((i = 0; i < OSF_TIMEOUT * 40; i++)); do
+    for ((i = 0; i < OSF_TIMEOUT * 100; i++)); do
         kill -0 "$pid" 2> /dev/null || break
         [ -n "$2" ] && grep -a -q "$2" "$log" && break
         sleep 0.1
